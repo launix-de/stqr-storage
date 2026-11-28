@@ -46,6 +46,15 @@ func (r *rangeManager) collectAbortedImports() error {
 		return nil
 	}
 	store := managed.store
+	// A fresh pre-cleanup peer frame is not evidence that the pool is full.
+	// Publish reclaimed capacity through the existing coalesced RAM telemetry
+	// channel immediately, rather than leaving writers on its next 3s tick.
+	freeBefore := store.Stats().AdmissionFreePhysical
+	defer func() {
+		if store.Stats().AdmissionFreePhysical != freeBefore {
+			s.notifyStats()
+		}
+	}()
 	locallyOwned := func(key volume.Key) bool {
 		entry, known := s.placement.Load().lookup(client.ID(key.Bucket), client.ObjectID(key.Object))
 		if !known {

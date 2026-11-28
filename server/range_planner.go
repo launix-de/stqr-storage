@@ -275,39 +275,10 @@ func (r *rangeManager) rangeOnDraining(before client.MapPatch, draining map[volu
 		if !draining[v.Identity().VolumeID] {
 			continue
 		}
-		h, err := v.Open(false)
-		if err != nil {
-			continue
-		}
-		var found bool
-		_ = h.ScanRequests(func(record volume.RequestRecord) error {
-			if record.Key.Bucket == volume.ID(before.Bucket) && p.contains(record.Key.Object) {
-				found = true
-			}
-			return nil
-		})
-		if !found {
-			var after *volume.ObjectID
-			for {
-				records, err := p.scanObjects(h, after, 128)
-				if err != nil || len(records) == 0 {
-					break
-				}
-				for _, record := range records {
-					if p.contains(record.Key.Object) {
-						found = true
-						break
-					}
-				}
-				if found {
-					break
-				}
-				last := records[len(records)-1].Key.Object
-				after = &last
-			}
-		}
-		h.Close()
-		if found {
+		stats, known, err := v.QueryAccountingRange(volume.AccountingRange{Bucket: volume.ID(before.Bucket), Start: volume.ObjectID(p.Moving.Start), PrefixBits: p.Moving.PrefixBits})
+		// Unknown is not empty. A real transfer/administrative recovery may
+		// establish this scope; the planner must not scan to manufacture proof.
+		if err != nil || !known || stats.Ordinary.Records != 0 || stats.Imported.Records != 0 {
 			return true
 		}
 	}

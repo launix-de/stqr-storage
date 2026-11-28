@@ -4,11 +4,13 @@ package server
 import (
 	"encoding/binary"
 	"github.com/launix-de/stqr-storage/client"
+	"github.com/launix-de/stqr-storage/volume"
 )
 
 // Immutable telemetry avoids taking the range lock under CollectStats' node
 // lock. It describes durable participant state, not a speculative election.
 type rangeActivity struct {
+	Accounting  []volume.AccountingRange
 	Active      uint64
 	Coordinator client.ID
 	Round       client.RoundID
@@ -16,11 +18,21 @@ type rangeActivity struct {
 
 func (r *rangeManager) publishActivityLocked() {
 	status := &rangeActivity{}
+	if learned := r.learnedScopes.Load(); learned != nil {
+		status.Accounting = append(status.Accounting, (*learned)...)
+	}
 	for _, id := range r.order {
 		txn := r.txns[id]
+		// A sealed promotion is retired as a normal migration before its
+		// replacement membership/placement is installed. Its imported cut
+		// remains required accounting coverage throughout that interval.
+		if r.pendingForcePromotionAccounting(txn) {
+			status.Accounting = append(status.Accounting, volume.AccountingRange{Bucket: volume.ID(txn.plan.Before.Bucket), Start: volume.ObjectID(txn.plan.Moving.Start), PrefixBits: txn.plan.Moving.PrefixBits})
+		}
 		if !r.active(txn) {
 			continue
 		}
+		status.Accounting = append(status.Accounting, volume.AccountingRange{Bucket: volume.ID(txn.plan.Before.Bucket), Start: volume.ObjectID(txn.plan.Moving.Start), PrefixBits: txn.plan.Moving.PrefixBits})
 		status.Active++
 		if status.Active != 1 {
 			continue
