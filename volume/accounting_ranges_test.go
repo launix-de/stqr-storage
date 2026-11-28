@@ -270,3 +270,73 @@ func TestRangeAccountingCacheRestartAndOneTimeV1Bootstrap(t *testing.T) {
 		t.Fatal("one-time bootstrap not cached", err)
 	}
 }
+
+func TestRangeSplitUsesExactComplementAndZeroExclusion(t *testing.T) {
+	v, err := New("range-complements", 4<<20, RAM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	bucket := testID(940)
+	stamp := exactRangeStamp{bucket: bucket}
+	if err = v.SetOwnershipFilter(stamp, stamp.include); err != nil {
+		t.Fatal(err)
+	}
+	deep := AccountingRange{Bucket: bucket, Start: ObjectID{0x40}, PrefixBits: 3}
+	token, err := v.ObserveAccountingRange(deep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = testPut(v, Key{Bucket: bucket, Object: ObjectID{0x45}}, []byte("copied only here"), Options{Accepted: true, RequestID: testID(940)}); err != nil {
+		t.Fatal(err)
+	}
+	if err = v.ReleaseAccountingRange(token); err != nil {
+		t.Fatal(err)
+	}
+	before := v.IOStats()
+	for _, outside := range []AccountingRange{{Bucket: bucket, PrefixBits: 2}, {Bucket: bucket, Start: ObjectID{0x60}, PrefixBits: 3}, {Bucket: bucket, Start: ObjectID{0x80}, PrefixBits: 1}} {
+		got, known, err := v.QueryAccountingRange(outside)
+		if err != nil || !known || got != (AccountingRangeTotals{}) {
+			t.Fatal("empty sibling of imported deep prefix became unknown", outside, got, known, err)
+		}
+	}
+	if v.IOStats() != before {
+		t.Fatal("exact empty complement read storage")
+	}
+}
+
+func TestRangeRegistryPrunesRetiredEmptyBucketAndHonorsPins(t *testing.T) {
+	v, err := New("range-retirement", 4<<20, RAM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	old := exactRangeStamp{bucket: testID(950)}
+	if err = v.SetOwnershipFilter(old, old.include); err != nil {
+		t.Fatal(err)
+	}
+	r := AccountingRange{Bucket: old.bucket, PrefixBits: 3}
+	token, err := v.ObserveAccountingRange(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := exactRangeStamp{bucket: testID(951)}
+	if err = v.SetOwnershipFilter(next, next.include); err != nil {
+		t.Fatal(err)
+	}
+	if v.rangeAccounting.rows[r] == nil || v.rangeAccounting.rows[AccountingRange{Bucket: old.bucket}] == nil {
+		t.Fatal("active observation lost its zero-root proof")
+	}
+	if err = v.ReleaseAccountingRange(token); err != nil {
+		t.Fatal(err)
+	}
+	next.split = true
+	if err = v.SetOwnershipFilter(next, next.include); err != nil {
+		t.Fatal(err)
+	}
+	for key := range v.rangeAccounting.rows {
+		if key.Bucket == old.bucket {
+			t.Fatal("retired empty bucket retained historical prefix counters", key)
+		}
+	}
+}

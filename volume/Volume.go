@@ -44,6 +44,7 @@ import (
 // Cluster placement, authentication, quotas across volumes, and UI are outside
 // this package. They may reserve physical capacity and manage the lifecycle.
 type Volume struct {
+	accountProgress            *accountingWarmProgress
 	rangeBucketUsageGeneration uint64
 	rangeBucketUsage           map[ID]BucketStorage
 	rangeAccounting            *accountingRangeIndex
@@ -422,6 +423,7 @@ func (v *Volume) Close() error {
 		v.stageStore.close()
 	}
 	_ = v.saveAccountingCacheLocked()
+	v.accountProgress = nil
 	v.closed = true
 	v.state = Detached
 	e := v.dev.Close()

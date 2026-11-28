@@ -2,13 +2,13 @@
 package volume
 
 import (
-	"errors"
+	"fmt"
 	"math"
 	"math/bits"
 	"sort"
 )
 
-var ErrRangeAccountingUnknown = errors.New("volumes: exact range accounting is unavailable")
+var ErrRangeAccountingUnknown = fmt.Errorf("%w: exact range accounting is unavailable", ErrAccountingNotReady)
 
 type accountingRangeState struct {
 	totals         AccountingRangeTotals
@@ -151,13 +151,39 @@ func (a *accountingRangeIndex) query(r AccountingRange) (AccountingRangeTotals, 
 	if row := a.rows[r]; row != nil && row.known {
 		return row.totals, true, nil
 	}
+	// A prefix has one dyadic sibling. A known parent minus that exact sibling
+	// gives its exact complement without enumerating a single object.
+	if r.PrefixBits > 0 {
+		parent := r
+		parent.PrefixBits--
+		parent.Start = accountingPrefix(parent.Start, parent.PrefixBits)
+		sibling := r
+		sibling.Start[int(parent.PrefixBits/8)] ^= byte(1 << uint(7-parent.PrefixBits%8))
+		p, s := a.rows[parent], a.rows[sibling]
+		if p != nil && s != nil && p.known && s.known {
+			total, err := subRangeAccounting(p.totals, s.totals)
+			return total, err == nil, err
+		}
+	}
 	descendants := false
 	for key, row := range a.rows {
 		if key.Bucket != r.Bucket || !row.known {
 			continue
 		}
-		if key.PrefixBits < r.PrefixBits && accountingRangeContains(key, r.Start) && row.totals.Ordinary.Records == 0 && row.totals.Imported.Records == 0 {
-			return AccountingRangeTotals{}, true, nil
+		if key.PrefixBits < r.PrefixBits && accountingRangeContains(key, r.Start) {
+			if row.totals.Ordinary.Records == 0 && row.totals.Imported.Records == 0 {
+				return AccountingRangeTotals{}, true, nil
+			}
+			// A known descendant containing ALL of an ancestor's records proves
+			// every disjoint complement prefix is empty, even for a deep split.
+			for child, c := range a.rows {
+				if child.Bucket != r.Bucket || !c.known || child.PrefixBits <= key.PrefixBits || !accountingRangeContains(key, child.Start) || c.totals != row.totals {
+					continue
+				}
+				if !accountingRangeContains(child, r.Start) && !accountingRangeContains(r, child.Start) {
+					return AccountingRangeTotals{}, true, nil
+				}
+			}
 		}
 		if key.PrefixBits > r.PrefixBits && accountingRangeContains(r, key.Start) {
 			descendants = true
@@ -189,6 +215,9 @@ func (v *Volume) ObserveAccountingRange(r AccountingRange) (AccountingRangeToken
 	defer v.mu.Unlock()
 	if err := v.check(false); err != nil {
 		return AccountingRangeToken{}, err
+	}
+	if !v.AccountingReady() {
+		return AccountingRangeToken{}, ErrRangeAccountingUnknown
 	}
 	if v.rangeAccounting == nil {
 		v.rangeAccounting = newAccountingRangeIndex()
@@ -493,8 +522,21 @@ func (v *Volume) registerAccountingRanges(stamp any) error {
 	// Exact full-bucket counters are cheap roots for conservative parent bounds.
 	// Retain only current/active scopes plus pinned observations, never generation
 	// history or one row per object. Rebuild only the small prefix-level index.
+	wantedBuckets, pinnedBuckets := make(map[ID]bool), make(map[ID]bool)
+	for r := range wanted {
+		wantedBuckets[r.Bucket] = true
+	}
 	for r, row := range v.rangeAccounting.rows {
-		if r.PrefixBits != 0 && !wanted[r] && row.pins == 0 {
+		if row.pins != 0 {
+			pinnedBuckets[r.Bucket] = true
+		}
+	}
+	for r, row := range v.rangeAccounting.rows {
+		obsolete := r.PrefixBits != 0 && !wanted[r]
+		if r.PrefixBits == 0 && v.accounting != nil && v.accounting[r.Bucket].records == 0 && !wantedBuckets[r.Bucket] && !pinnedBuckets[r.Bucket] {
+			obsolete = true
+		}
+		if obsolete && row.pins == 0 {
 			delete(v.rangeAccounting.rows, r)
 		}
 	}
@@ -759,4 +801,14 @@ func (v *Volume) selectRangeOwnership(stamp any, r AccountingRange) (AccountingT
 	}
 	sum, err := addAccounting(a, b)
 	return sum, err == nil, err
+}
+
+func subRangeAccounting(a, b AccountingRangeTotals) (AccountingRangeTotals, error) {
+	var err error
+	a.Ordinary, err = subAccounting(a.Ordinary, b.Ordinary)
+	if err != nil {
+		return a, err
+	}
+	a.Imported, err = subAccounting(a.Imported, b.Imported)
+	return a, err
 }

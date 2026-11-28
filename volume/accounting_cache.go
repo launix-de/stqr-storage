@@ -105,77 +105,7 @@ func (v *Volume) AccountingReady() bool { return !v.accountManaged.Load() || v.a
 // takes the exclusive lock; cancellation/error leaves totals explicitly unknown.
 // No object directory or per-object accounting is retained. Context is checked
 // before every backend page read, as well as every canonical index entry.
-func (v *Volume) WarmAccounting(ctx context.Context) error {
-	if ctx == nil {
-		return ErrRange
-	}
-	v.accountWarm.Lock()
-	defer v.accountWarm.Unlock()
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	var epoch uint64
-	var sb Superblock
-	var all, owned map[ID]bucketAllocation
-	var ranges *accountingRangeIndex
-	alreadyReady := false
-	err := func() error {
-		v.mu.RLock()
-		defer v.mu.RUnlock()
-		if err := v.check(false); err != nil {
-			return err
-		}
-		if !v.accountManaged.Load() || v.accountReady.Load() {
-			alreadyReady = true
-			return nil
-		}
-		epoch, sb = v.accountEpoch, v.sb
-		// Never copy mutexes or populate a full object directory. Scan caches stay
-		// private and bounded, independently of foreground cache contents.
-		scan := &Volume{dev: &meteredIO{VolumeIO: &accountingContextIO{VolumeIO: v.dev, ctx: ctx}}, sb: sb, limit: v.limit, cache: newCache(256, 2<<20), nodes: newNodeCache(256, 2<<20), state: v.state, deferred: v.deferred, staging: v.staging, fence: v.fence, checkpointing: v.checkpointing}
-		var err error
-		all, owned, err = scan.scanAccountingContext(ctx, v.ownerStamp, v.ownerFilter)
-		ranges = scan.rangeAccounting
-		return err
-	}()
-	if err != nil {
-		return err
-	}
-	if alreadyReady {
-		return nil
-	}
-	if err = ctx.Err(); err != nil {
-		return err
-	}
-	err = func() error {
-		v.mu.Lock()
-		defer v.mu.Unlock()
-		// An existing reader may delay publication after the scan completed.
-		// Cancellation during that wait must not turn unknown totals ready.
-		if err = ctx.Err(); err != nil {
-			return err
-		}
-		if err = v.check(false); err != nil {
-			return err
-		}
-		if epoch != v.accountEpoch || sb != v.sb {
-			return ErrBusy
-		}
-		v.accounting, v.owned = all, owned
-		v.rangeAccounting = ranges
-		v.accountReady.Store(true)
-		if v.observer != nil {
-			v.observer(v.storageSnapshot(all, owned, v.sb))
-		}
-		return nil
-	}()
-	if err != nil {
-		return err
-	}
-	// Advisory filesystem work never holds the exclusive publication lock.
-	_ = v.SaveAccountingCache()
-	return nil
-}
+func (v *Volume) WarmAccounting(ctx context.Context) error { return v.warmAccountingPages(ctx) }
 
 type accountingContextIO struct {
 	VolumeIO
