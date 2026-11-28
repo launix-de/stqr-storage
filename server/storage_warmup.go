@@ -65,7 +65,9 @@ func (s *Server) storageCanFinishInline() bool {
 }
 func (s *Server) warmStorage(opts Options) error {
 	for _, v := range s.quotaVolumes() {
-		if v == s.system {
+		if v == s.system || v.AccountingReady() {
+			// Exact quotas suffice for ordinary startup. Missing advisory range
+			// coverage may be rebuilt only by an explicit bootstrap request.
 			continue
 		}
 		if err := v.WarmAccounting(s.ctx); err != nil {

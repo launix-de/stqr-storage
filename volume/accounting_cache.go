@@ -103,6 +103,9 @@ func (v *Volume) ConfigureAccounting(o AccountingOptions) (ready bool, err error
 		if root.level == 0 && len(root.entries) == 0 {
 			v.accounting = make(map[ID]bucketAllocation)
 			v.owned = make(map[ID]bucketAllocation)
+			if v.rangeAccounting == nil {
+				v.rangeAccounting = newAccountingRangeIndex()
+			}
 			v.accountReady.Store(true)
 		}
 	}
@@ -263,7 +266,7 @@ func (v *Volume) encodeAccountingCheckpointCacheLocked() (string, []byte, error)
 		}
 	}
 	rangeBytes, rangeErr := v.encodeAccountingRanges()
-	if rangeErr != nil {
+	if rangeErr != nil && !errors.Is(rangeErr, ErrRangeAccountingUnknown) {
 		return "", nil, rangeErr
 	}
 	if rangeBytes != nil {
@@ -351,6 +354,7 @@ func (v *Volume) decodeAccountingCacheLocked(b []byte) (map[ID]bucketAllocation,
 	}
 	maps := []map[ID]bucketAllocation{make(map[ID]bucketAllocation, int(n)), make(map[ID]bucketAllocation, int(m))}
 	pos := accountingCacheHeader
+	hasRecords := false
 	for which, count := range []uint64{n, m} {
 		for i := uint64(0); i < count; i++ {
 			var id ID
@@ -362,6 +366,9 @@ func (v *Volume) decodeAccountingCacheLocked(b []byte) (map[ID]bucketAllocation,
 				pos += 8
 			}
 			a := bucketAllocation{values[0], values[1], values[2], values[3], values[4]}
+			if which == 0 && a.records != 0 {
+				hasRecords = true
+			}
 			if _, dup := maps[which][id]; dup {
 				return nil, nil, false
 			}
@@ -391,8 +398,9 @@ func (v *Volume) decodeAccountingCacheLocked(b []byte) (map[ID]bucketAllocation,
 	if ranges != nil {
 		v.rangeAccounting = ranges
 	}
-	if _, needs := v.ownerStamp.(OwnershipRangePartition); needs && !version2 {
-		return maps[0], nil, false
+	if !version2 {
+		v.rangeAccounting = newAccountingRangeIndex()
+		v.rangeAccounting.cacheUnknown = hasRecords
 	}
 	return maps[0], maps[1], true
 }

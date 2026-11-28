@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 )
 
@@ -246,6 +247,7 @@ func TestRangeAccountingCacheRestartAndOneTimeV1Bootstrap(t *testing.T) {
 	if err != nil || !known || got != want || w.IOStats() != before {
 		t.Fatal("restart reread records or lost exact partition", got, known, err)
 	}
+	wantQuota := accountingUsage(t, w)
 	if err = w.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -265,8 +267,15 @@ func TestRangeAccountingCacheRestartAndOneTimeV1Bootstrap(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer x.Close()
-	if ready, err := x.ConfigureAccounting(cfg); err != nil || ready {
-		t.Fatal("legacy cache invented prefix counters", ready, err)
+	before = x.IOStats()
+	if ready, err := x.ConfigureAccounting(cfg); err != nil || !ready {
+		t.Fatal("legacy exact quota cache was discarded", ready, err)
+	}
+	if !reflect.DeepEqual(accountingUsage(t, x), wantQuota) || x.IOStats() != before {
+		t.Fatal("legacy quota load became a census or lost exact counters")
+	}
+	if _, known, err := x.QueryAccountingRange(left); err != nil || known {
+		t.Fatal("legacy cache invented prefix counters", known, err)
 	}
 	if err = x.WarmAccounting(context.Background()); err != nil {
 		t.Fatal(err)

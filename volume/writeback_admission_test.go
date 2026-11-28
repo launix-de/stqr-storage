@@ -257,30 +257,43 @@ func TestOptionalWritebackUnknownObservationCannotBreakAdmittedCut(t *testing.T)
 	if e != nil {
 		t.Fatal(e)
 	}
-	if ready, e := v.ConfigureAccounting(AccountingOptions{CachePath: t.TempDir() + "/c"}); e != nil || !ready {
+	cfg := AccountingOptions{CachePath: t.TempDir() + "/c"}
+	if ready, e := v.ConfigureAccounting(cfg); e != nil || !ready {
 		t.Fatal(ready, e)
+	}
+	if v.rangeAccounting == nil {
+		t.Fatal("empty bootstrap didnot initializeexactroottracking")
 	}
 	if _, e = testPut(v, testKey(1), []byte("accepted"), Options{Accepted: true}); e != nil {
 		t.Fatal(e)
 	}
-	if v.rangeAccounting != nil {
-		t.Fatal("fixture already hasrangeproof")
-	}
-	r := AccountingRange{Bucket: testKey(1).Bucket, PrefixBits: 16}
-	_, e = v.ObserveAccountingRange(r)
-	if e != nil && !errors.Is(e, ErrRangeAccountingUnknown) {
+	token, e := v.ObserveAccountingRange(AccountingRange{Bucket: testKey(1).Bucket, PrefixBits: 16})
+	if e != nil {
 		t.Fatal(e)
 	}
-	if !errors.Is(e, ErrRangeAccountingUnknown) || v.rangeAccounting != nil || len(v.rangeAccountingLeases) != 0 || !v.AccountingReady() {
-		t.Fatal("rejected advisory scope published state", e)
+	if _, known, e := v.QueryAccountingRange(token.Range); e != nil || known {
+		t.Fatal("unknownchildbecamezero", known, e)
 	}
-	mustGet(t, v, testKey(1), []byte("accepted"))
+	before := accountingUsage(t, v)
+	syncs := d.syncs
+	if e = v.WarmAccounting(context.Background()); e != nil {
+		t.Fatal(e)
+	}
+	if !reflect.DeepEqual(accountingUsage(t, v), before) || d.syncs != syncs {
+		t.Fatal("explicitcoveragebootstrapchangedquotaorsynced")
+	}
+	if totals, known, e := v.QueryAccountingRange(token.Range); e != nil || !known || totals.Ordinary.Logical != 8 {
+		t.Fatal("explicitWarmdidnotcollectregisteredchild", totals, known, e)
+	}
+	if e = v.ReleaseAccountingRange(token); e != nil {
+		t.Fatal("bootstrapinvalidatedobservationlease", e)
+	}
 	if _, e = testPut(v, testKey(2), []byte("data I/O stays healthy"), Options{Accepted: true}); e != nil {
-		t.Fatal("scope rejection poisoned data admission", e)
+		t.Fatal(e)
 	}
 	fact, e := v.CloseWithWritebackToken(ID{7})
 	if e != nil || !fact.Complete {
-		t.Fatal("unknown observation doomed acceptedcut", fact, e)
+		t.Fatal(fact, e)
 	}
 	reopened, e := Open(d, OpenOptions{})
 	if e != nil {
@@ -318,5 +331,150 @@ func TestOptionalWritebackExactReservationFitsWhenDoublingExceedsGuaranteeBudget
 	}
 	if after := v.ioStatsLocked(); after.WriteOps != before.WriteOps || after.SyncOps != before.SyncOps {
 		t.Fatal("reservation wrote or synced")
+	}
+}
+
+func TestOptionalWritebackLegacyQuotaCacheKeepsUnknownRangesAdvisory(t *testing.T) {
+	for _, pending := range []bool{false, true} {
+		t.Run(map[bool]string{false: "no-tail", true: "pending-tail"}[pending], func(t *testing.T) {
+			d := &writebackTestIO{crashIO: newCrash(4 << 20)}
+			v, e := Format(d, FormatOptions{Class: SSD})
+			if e != nil {
+				t.Fatal(e)
+			}
+			cfg := AccountingOptions{CachePath: t.TempDir() + "/c", Stamp: writebackGrowthStamp(4)}
+			if ready, e := v.ConfigureAccounting(cfg); e != nil || !ready {
+				t.Fatal(ready, e)
+			}
+			if _, e = testPut(v, testKey(1), []byte("confirmed"), Options{}); e != nil {
+				t.Fatal(e)
+			}
+			if pending {
+				if _, e = testPut(v, testKey(2), []byte("accepted"), Options{Accepted: true}); e != nil {
+					t.Fatal(e)
+				}
+			}
+			want := accountingUsage(t, v)
+			// Model the existing AC01 writer: its exact All/Owned/predicate has no
+			// representable ordinary/imported range split. All payload stays unchanged.
+			v.rangeAccounting = nil
+			token, e := v.ObserveAccountingRange(AccountingRange{Bucket: testKey(1).Bucket, PrefixBits: 16})
+			if e != nil {
+				t.Fatal("unknown registration rejected", e)
+			}
+			if e = v.ReleaseAccountingRange(token); e != nil {
+				t.Fatal(e)
+			}
+			syncs := d.syncs
+			fact, e := v.CloseWithWritebackToken(ID{1})
+			if e != nil || !fact.Complete || d.syncs != syncs {
+				t.Fatal("advisory range poisoned cut", fact, e)
+			}
+			v, e = Open(d, OpenOptions{})
+			if e != nil {
+				t.Fatal(e)
+			}
+			if string(v.writebackAccounting[:8]) != "STQRAC01" {
+				t.Fatal("unrepresentable split was not AC01fallback")
+			}
+			ioBefore := v.IOStats()
+			if ready, e := v.ConfigureAccounting(cfg); e != nil || !ready {
+				t.Fatal("exact quota cache treated as cold", ready, e)
+			}
+			if !reflect.DeepEqual(accountingUsage(t, v), want) || v.IOStats() != ioBefore {
+				t.Fatal("quota became zero or startup read a census")
+			}
+			root := AccountingRange{Bucket: testKey(1).Bucket}
+			if totals, known, e := v.QueryAccountingRange(root); e != nil || known || totals != (AccountingRangeTotals{}) {
+				t.Fatal("unknown split became exact/zero", totals, known, e)
+			}
+			if _, e = testPut(v, testKey(3), []byte("ordinary accepted I/O"), Options{Accepted: true}); e != nil {
+				t.Fatal("unknown telemetry poisoned data", e)
+			}
+			want = accountingUsage(t, v)
+			if e = v.Close(); e != nil || d.syncs != syncs {
+				t.Fatal("unknown telemetry poisoned nextClose", e)
+			}
+			v, e = Open(d, OpenOptions{})
+			if e != nil {
+				t.Fatal(e)
+			}
+			if ready, e := v.ConfigureAccounting(cfg); e != nil || !ready {
+				t.Fatal(ready, e)
+			}
+			child := AccountingRange{Bucket: testKey(1).Bucket, PrefixBits: 16}
+			observation, e := v.ObserveAccountingRange(child)
+			if e != nil {
+				t.Fatal(e)
+			}
+			before := d.reads
+			if e = v.WarmAccounting(context.Background()); e != nil {
+				t.Fatal("explicit existing bootstrap", e)
+			}
+			t.Logf("explicit bootstrap backend read bytes delta=%d (restored pages may already be in RAM)", d.reads-before)
+			if d.syncs != syncs || !reflect.DeepEqual(accountingUsage(t, v), want) {
+				t.Fatal("bootstrap didnotreadmetadata or changedquota/synced")
+			}
+			if totals, known, e := v.QueryAccountingRange(child); e != nil || !known || totals.Ordinary.Logical == 0 {
+				t.Fatal("explicit bootstrap left coverageunknown", totals, known, e)
+			}
+			if e = v.ReleaseAccountingRange(observation); e != nil {
+				t.Fatal("bootstrap invalidated observation", e)
+			}
+			mustGet(t, v, testKey(1), []byte("confirmed"))
+			mustGet(t, v, testKey(3), []byte("ordinary accepted I/O"))
+			if pending {
+				mustGet(t, v, testKey(2), []byte("accepted"))
+			}
+		})
+	}
+}
+
+func TestOptionalWritebackUnknownTelemetryBootstrapFailurePreservesExactQuota(t *testing.T) {
+	d := &writebackTestIO{crashIO: newCrash(4 << 20)}
+	v, e := Format(d, FormatOptions{Class: SSD})
+	if e != nil {
+		t.Fatal(e)
+	}
+	cfg := AccountingOptions{CachePath: t.TempDir() + "/c", Stamp: writebackGrowthStamp(0)}
+	if ready, e := v.ConfigureAccounting(cfg); e != nil || !ready {
+		t.Fatal(ready, e)
+	}
+	payload := bytes.Repeat([]byte{0x81}, (4<<20)-(192<<10))
+	if _, e = testPut(v, testKey(1), payload, Options{Accepted: true}); e != nil {
+		t.Fatal(e)
+	}
+	// Legacy All/Owned remains exact while the split is genuinely unavailable.
+	v.rangeAccounting = nil
+	cfg.Stamp = writebackGrowthStamp(2000)
+	if ready, e := v.ConfigureAccounting(cfg); e != nil || !ready {
+		t.Fatal("unknown telemetry became quota authority", ready, e)
+	}
+	quota := accountingUsage(t, v)
+	header := v.Header()
+	syncs := d.syncs
+	if e = v.WarmAccounting(context.Background()); !errors.Is(e, ErrFull) {
+		t.Fatal("known optional cache must reserve beforepublication", e)
+	}
+	if !v.AccountingReady() || !reflect.DeepEqual(accountingUsage(t, v), quota) || v.Header() != header || d.syncs != syncs {
+		t.Fatal("failed explicit bootstrap poisoned exactquota")
+	}
+	fact, e := v.CloseWithWritebackToken(ID{7})
+	if e != nil || !fact.Complete || d.syncs != syncs {
+		t.Fatal("telemetry failure doomed accepted data", fact, e)
+	}
+	r, e := Open(d, OpenOptions{})
+	if e != nil {
+		t.Fatal(e)
+	}
+	if ready, e := r.ConfigureAccounting(cfg); e != nil || !ready {
+		t.Fatal("AC01 quota not restored", ready, e)
+	}
+	if !reflect.DeepEqual(accountingUsage(t, r), quota) {
+		t.Fatal("AC01 quota changed")
+	}
+	mustGet(t, r, testKey(1), payload)
+	if _, known, e := r.QueryAccountingRange(AccountingRange{Bucket: testKey(1).Bucket}); e != nil || known {
+		t.Fatal("unsupported split invented knownzero", known, e)
 	}
 }

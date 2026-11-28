@@ -401,8 +401,8 @@ func (v *Volume) writebackAccountingSnapshotBytes(all, owned map[ID]bucketAlloca
 		return 0
 	}
 	bytes := uint64(accountingCacheHeader+sha256.Size) + uint64(2*len(all))*accountingCacheEntry
-	if ranges != nil {
-		bytes += 8 + uint64(len(ranges.rows))*accountingRangeCacheEntry
+	if ranges != nil && !ranges.cacheUnknown {
+		bytes += 8 + ranges.knownRows*accountingRangeCacheEntry
 	}
 	return bytes
 }
@@ -416,18 +416,11 @@ func (v *Volume) reserveWritebackAccountingRows(additional int) error {
 	if g == nil || g.store.noSpill {
 		return nil
 	}
-	// A first range index for already populated buckets has no authenticated
-	// ordinary/imported full-root split. Creating only an unknown child would
-	// make the formerly valid quota cache unserializable at Close. Bootstrap
-	// that new predicate separately; do not sacrifice an admitted payload cut.
-	if additional > 0 && v.rangeAccounting == nil && len(v.accounting) != 0 {
-		return ErrRangeAccountingUnknown
-	}
 	bytes := v.projectedWritebackAccountingBytes(v.accounting, v.owned)
 	if bytes == 0 {
 		return nil
 	}
-	if additional > 0 {
+	if additional > 0 && (v.rangeAccounting == nil && len(v.accounting) == 0 || v.rangeAccounting != nil && !v.rangeAccounting.cacheUnknown) {
 		bytes += uint64(additional) * accountingRangeCacheEntry
 		if v.rangeAccounting == nil {
 			bytes += 8
