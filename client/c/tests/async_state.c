@@ -685,6 +685,34 @@ static void retirement_owner_teardown_and_reuse(void) {
  for(unsigned i=0;i<SQ_CHANNEL_LIMIT;i++)assert(!sockets[i].calls[0x122]&&!sockets[i].calls[0x119]);
  puts("C UNSUB owner eviction/reuse and close unlink pending ownership without Sync");
 }
+static void retirement_mixed_owner_middle_unlink(void) {
+ struct stqr_socket sockets[3];memset(sockets,0,sizeof(sockets));struct sq_channel *owners[3];
+ stqr_client *c=sq_alloc(sizeof(*c));stqr_id ids[3];assert(c);
+ for(unsigned i=0;i<3;i++){
+  owners[i]=sq_alloc(sizeof(*owners[i]));assert(owners[i]);owners[i]->socket=&sockets[i];
+  owners[i]->capabilities=STQR_CAP_SUBSCRIPTIONS|STQR_CAP_DURABILITY|STQR_CAP_CONNECTION_SYNC;
+  owners[i]->pending.boot.bytes[0]=(stqr_u8)(i+1);owners[i]->pending.sequence=11*(i+1);owners[i]->next=c->channels;c->channels=owners[i];c->channel_count++;
+  sockets[i].send_error=SQ_SEND_NOT_SUBMITTED;
+ }
+ load_channel(c,owners[0]);
+ for(unsigned i=0;i<3;i++){
+  struct sq_binding *b=add_test_binding(c,owners[i],100+i);ids[i]=b->id;
+  assert(stqr_unsubscribe_discard(c,ids[i])==-EINTR&&c->active==owners[0]);
+ }
+ assert(c->retiring&&c->retiring->retire_next&&c->retiring->retire_next->retire_next);
+ // Real teardown removes the middle pending owner without unlinking either
+ // neighbour's hash/list identity or restoring the wrong active channel.
+ load_channel(c,owners[1]);broken(c);load_channel(c,owners[0]);
+ assert(sockets[1].closed&&!*binding_slot(c,ids[1])&&c->retiring->retire_next&&!c->retiring->retire_next->retire_next);
+ sockets[0].send_error=sockets[2].send_error=0;
+ assert(stqr_poll(c,0)>=0&&c->active==owners[0]&&!c->retiring&&!any_lost(c));
+ for(unsigned i=0;i<3;i++)assert(!*binding_slot(c,ids[i])&&sockets[i].calls[0x111]==(i==1?0U:1U));
+ assert(c->pending_mark.sequence==11&&owners[0]->pending.sequence==11&&owners[2]->pending.sequence==33);
+ assert(owners[1]->detached.sequence==22&&!owners[1]->pending.sequence);
+ stqr_close(c);
+ for(unsigned i=0;i<3;i++)assert(!sockets[i].calls[0x122]&&!sockets[i].calls[0x119]);
+ puts("C UNSUB mixed-owner middle teardown preserves both pending neighbours and active owner");
+}
 /* Fatal cancellation before the transport worker is dispatched must not make
  * unrelated accepted or in-flight operations permanently uncertain. A generic
  * EINTR cannot prove zero bytes, so that separate case stays conservative. */
@@ -793,7 +821,7 @@ static void space_send_cancellation(bool asynchronous) {
 int main(void) {
     discard_has_no_pending_or_fence();
     discard_no_send_preserves_other_write(1);discard_no_send_preserves_other_write(0);
-    retirement_drains_before_fresh_subscribe();retirement_owner_teardown_and_reuse();
+    retirement_drains_before_fresh_subscribe();retirement_owner_teardown_and_reuse();retirement_mixed_owner_middle_unlink();
     rejected_handshake();rejected_later_stream_frame(2);rejected_later_stream_frame(3);
     rejected_before_transport(0,SQ_SEND_NOT_SUBMITTED);rejected_before_transport(1,SQ_SEND_NOT_SUBMITTED);
     rejected_before_transport(0,-EINTR);rejected_before_transport(1,-EINTR);allocation_before_transport();
