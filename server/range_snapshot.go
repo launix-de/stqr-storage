@@ -143,7 +143,9 @@ func (r *rangeManager) receiveSnapshot(m client.Message, actor client.ID, force 
 		if err != nil {
 			return nil, err
 		}
-		accounting, err := observeRangeAccounting(store, t.plan, false)
+		// A same-node destination is also an existing physical source. Its
+		// complete local inventory below establishes the baseline before READY.
+		accounting, err := observeRangeAccounting(store, t.plan, t.plan.Source == r.node && t.plan.Target == r.node)
 		if err != nil {
 			return nil, err
 		}
@@ -749,6 +751,13 @@ func (r *rangeManager) sendSnapshot(ctx context.Context, p rangePlan, final bool
 				}
 				for _, record := range records {
 					if capacityErr == nil && record.Key.Bucket == volume.ID(p.Before.Bucket) && p.contains(record.Key.Object) {
+						owner, e := r.snapshotReceiptOwner(p, record)
+						if e != nil {
+							return e
+						}
+						if owner != v {
+							continue
+						}
 						if _, err := file.Write(encodeRangeReceipt(record)); err != nil {
 							return err
 						}
@@ -791,6 +800,30 @@ func (r *rangeManager) sendSnapshot(ctx context.Context, p rangePlan, final bool
 		if err != nil {
 			return [32]byte{}, client.Proof{}, err
 		}
+	}
+	if p.Source == p.Target {
+		local, err := r.destination(p)
+		if err != nil {
+			return [32]byte{}, client.Proof{}, err
+		}
+		seed, err := observeRangeAccounting(local, p, true)
+		if err != nil {
+			return [32]byte{}, client.Proof{}, err
+		}
+		seeds[local] = seed
+		defer func() {
+			if !seed.retained {
+				_ = local.ReleaseAccountingRange(seed.token)
+			}
+		}()
+		n, err := r.sendLocalSnapshotInventory(ctx, p, local, seed, digest, capacityErr != nil)
+		if err != nil {
+			return [32]byte{}, client.Proof{}, err
+		}
+		if n > math.MaxUint64-logicalUsed {
+			return [32]byte{}, client.Proof{}, volume.ErrRange
+		}
+		logicalUsed += n
 	}
 	for v, seed := range seeds {
 		if seed.needed {

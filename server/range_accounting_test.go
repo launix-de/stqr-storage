@@ -6,6 +6,8 @@ import (
 	"context"
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
+	"io"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -375,5 +377,148 @@ func TestRangeAccountingConcurrentBulkWriteInvalidatesOnlyOptionalSeed(t *testin
 	totals, known, err := src.QueryAccountingRange(accountingPrefix(plan))
 	if err != nil || !known || totals.Ordinary.Logical != 7*1024+uint64(len("changed during copy")) {
 		t.Fatal(totals, known, err)
+	}
+}
+
+func localRangeAccountingFixture(t *testing.T, extraShadow bool) (*Server, *volume.Volume, *Bucket, rangePlan) {
+	t.Helper()
+	node := startDaemonTestNode(t, filepath.Join(t.TempDir(), "node.yaml"), nil)
+	store := addReplicaDataVolume(t, node.node, "local-inventory", "hdd", 8<<20)
+	bucket, _ := createProtocolBucket(t, node.node, "local-inventory")
+	key := volume.ObjectID{0x90}
+	if _, err := bucket.Put(context.Background(), userPrincipal(t, node.node), key, []byte("canonical"), volume.Options{Accepted: true, RequestID: volume.ID(client.NewRequestID())}); err != nil {
+		t.Fatal(err)
+	}
+	if extraShadow {
+		h, err := store.Open(true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = h.Restore(volume.Key{Bucket: bucket.ID(), Object: volume.ObjectID{0x91}}, volume.Info{Length: 1}, func(yield func(uint64, io.Reader, uint64) error) error {
+			return yield(0, bytes.NewReader([]byte("x")), 1)
+		}, volume.Options{Accepted: true, ImportShadow: true})
+		h.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	before, ok := node.node.routingPatch(bucket.ID(), key)
+	if !ok {
+		t.Fatal("no local map")
+	}
+	if before.Entries[0].Locations[0].Volume != (client.ID{}) {
+		t.Fatal("fixture needs unbound local source")
+	}
+	_, moving, err := client.SplitRange(before.Entries[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := planRangeMove(before, moving, node.node.control.ledger.node, store.Identity().VolumeID, uint8(volume.HDD), volume.Raw, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return node.node, store, bucket, plan
+}
+
+func TestRangeAccountingLocalInventoryPinsExistingBytesWithoutReimport(t *testing.T) {
+	node, store, bucket, plan := localRangeAccountingFixture(t, false)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if err := node.scopes.move(ctx, plan); err != nil {
+		t.Fatal("local unbound-to-pinned handoff failed", err)
+	}
+	h, err := store.Open(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := volume.Key{Bucket: bucket.ID(), Object: volume.ObjectID{0x90}}
+	data, _, err := h.Get(key)
+	shadow, e := h.ImportShadow(key)
+	h.Close()
+	if err != nil || e != nil || shadow || !bytes.Equal(data, []byte("canonical")) {
+		t.Fatal("local canonical bytes were purged/reimported", string(data), shadow, err, e)
+	}
+	totals, known, err := store.QueryAccountingRange(accountingPrefix(plan))
+	if err != nil || !known || totals.Ordinary.Logical != 9 || totals.Ordinary.Objects != 1 || totals.Imported.Records != 0 {
+		t.Fatal(totals, known, err)
+	}
+	node.scopes.mu.Lock()
+	used := node.scopes.txns[plan.id()].logicalUsed
+	node.scopes.mu.Unlock()
+	if used != 9 {
+		t.Fatal("local canonical object omitted from commit usage", used)
+	}
+}
+
+func TestRangeAccountingLocalInventoryRejectsOrphanImportedBytes(t *testing.T) {
+	node, store, bucket, plan := localRangeAccountingFixture(t, true)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if err := node.scopes.move(ctx, plan); err == nil {
+		t.Fatal("orphan shadow became canonical without source proof")
+	}
+	current, ok := node.routingPatch(bucket.ID(), volume.ObjectID{0x90})
+	if !ok || !sameRangeAuthority(current.Entries[0], plan.Before.Entries[0]) {
+		t.Fatal("failed inventory published new authority")
+	}
+	h, err := store.Open(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shadow, err := h.ImportShadow(volume.Key{Bucket: bucket.ID(), Object: volume.ObjectID{0x91}})
+	h.Close()
+	if err != nil || !shadow {
+		t.Fatal("unproven shadow was promoted", shadow, err)
+	}
+}
+
+func TestRangeAccountingLocalInventoryDeduplicatesRetainedReceiptCopies(t *testing.T) {
+	node, store, _, plan := localRangeAccountingFixture(t, false)
+	duplicate := addReplicaDataVolume(t, node, "retained-receipt", "hdd", 8<<20)
+	h, err := store.Open(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	records, err := h.ScanRequestRecords(nil, 1)
+	h.Close()
+	if err != nil || len(records) != 1 {
+		t.Fatal(records, err)
+	}
+	record := records[0]
+	h, err = duplicate.Open(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = h.RestoreRequestWithOptions(record, volume.Options{Accepted: true})
+	h.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner, err := node.scopes.snapshotReceiptOwner(plan, record)
+	if err != nil || owner != store {
+		t.Fatal("selected a duplicate receipt instead of canonical owner", owner == store, err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if err = node.scopes.move(ctx, plan); err != nil {
+		t.Fatal("duplicate receipt changed transfer digest", err)
+	}
+	h, err = store.Open(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	actual, found, err := snapshotRequest(h, record.ID)
+	h.Close()
+	if err != nil || !found || actual != record {
+		t.Fatal("canonical retry result was lost", actual, found, err)
+	}
+	h, err = duplicate.Open(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, found, err = snapshotRequest(h, record.ID)
+	h.Close()
+	if err != nil || found {
+		t.Fatal("retired duplicate was not cleaned", found, err)
 	}
 }

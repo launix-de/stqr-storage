@@ -2,8 +2,13 @@
 package server
 
 import (
+	"context"
+	"errors"
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
+	"hash"
+	"math"
+	"sort"
 )
 
 func accountingPrefix(p rangePlan) volume.AccountingRange {
@@ -203,4 +208,285 @@ func appendAccountingChange(out []volume.AccountingOwnershipChange, c volume.Acc
 		out = append(out[:len(out)-2], a)
 	}
 	return out
+}
+
+// A local destination is an existing physical source too. It is deliberately
+// absent from sourceVolumes because its canonical bytes must never be purged
+// and imported onto themselves. Inventory it last, after other local volumes'
+// imports, and acknowledge canonical objects/receipts without rewriting them.
+func (r *rangeManager) sendLocalSnapshotInventory(ctx context.Context, p rangePlan, store *volume.Volume, seed *rangeAccountingSeed, digest hash.Hash, metadataOnly bool) (uint64, error) {
+	var used uint64
+	var after *volume.ObjectID
+	for {
+		if err := r.server.waitForUserIO(ctx); err != nil {
+			return 0, err
+		}
+		h, err := store.Open(false)
+		if err != nil {
+			return 0, err
+		}
+		records, err := p.scanObjects(h, after, 128)
+		if err == nil && seed.needed {
+			for _, record := range records {
+				row, e := h.AccountingForObject(record.Key)
+				if e != nil {
+					err = e
+					break
+				}
+				seed.add(row)
+			}
+		}
+		h.Close()
+		if err != nil {
+			return 0, err
+		}
+		if len(records) == 0 {
+			break
+		}
+		if !metadataOnly {
+			for _, record := range records {
+				if err := ctx.Err(); err != nil {
+					return 0, err
+				}
+				selected, err := r.selectSnapshotSource(p, record.Key)
+				if err != nil {
+					return 0, err
+				}
+				if selected != store {
+					continue
+				}
+				header, sum, info, err := r.ackLocalSnapshotObject(ctx, p, store, record.Key)
+				if err != nil {
+					return 0, err
+				}
+				digest.Write([]byte{0})
+				digest.Write(header)
+				digest.Write(sum[:])
+				if !info.Deleted {
+					if info.Length > math.MaxUint64-used {
+						return 0, volume.ErrRange
+					}
+					used += info.Length
+				}
+			}
+		}
+		next := records[len(records)-1].Key.Object
+		after = &next
+	}
+	var cursor *volume.ID
+	for {
+		if err := r.server.waitForUserIO(ctx); err != nil {
+			return 0, err
+		}
+		h, err := store.Open(false)
+		if err != nil {
+			return 0, err
+		}
+		records, err := h.ScanRequestRecords(cursor, 128)
+		if err == nil && seed.needed {
+			for _, record := range records {
+				if record.Key.Bucket != volume.ID(p.Before.Bucket) || !p.contains(record.Key.Object) {
+					continue
+				}
+				row, e := h.AccountingForRequest(record.ID)
+				if e != nil {
+					err = e
+					break
+				}
+				seed.add(row)
+			}
+		}
+		h.Close()
+		if err != nil {
+			return 0, err
+		}
+		if len(records) == 0 {
+			break
+		}
+		if !metadataOnly {
+			for _, record := range records {
+				if record.Key.Bucket != volume.ID(p.Before.Bucket) || !p.contains(record.Key.Object) {
+					continue
+				}
+				owner, err := r.snapshotReceiptOwner(p, record)
+				if err != nil {
+					return 0, err
+				}
+				if owner != store {
+					continue
+				}
+				if err = r.ackLocalSnapshotReceipt(p, store, record); err != nil {
+					return 0, err
+				}
+				digest.Write([]byte{1})
+				digest.Write(encodeRangeReceipt(record))
+			}
+		}
+		next := records[len(records)-1].ID
+		cursor = &next
+	}
+	return used, nil
+}
+
+func (r *rangeManager) ackLocalSnapshotObject(ctx context.Context, p rangePlan, store *volume.Volume, key volume.Key) ([]byte, [32]byte, volume.Info, error) {
+	_, snapshot, err := r.snapshot(p.id())
+	if err != nil {
+		return nil, [32]byte{}, volume.Info{}, err
+	}
+	if p.Source != r.node || p.Target != r.node || snapshot == nil {
+		return nil, [32]byte{}, volume.Info{}, errControlConflict
+	}
+	snapshot.mu.Lock()
+	defer snapshot.mu.Unlock()
+	h, err := store.Open(false)
+	if err != nil {
+		return nil, [32]byte{}, volume.Info{}, err
+	}
+	defer h.Close()
+	info, err := h.RecordInfo(key)
+	if err != nil {
+		return nil, [32]byte{}, info, err
+	}
+	shadow, err := h.ImportShadow(key)
+	if err != nil {
+		return nil, [32]byte{}, info, err
+	}
+	if shadow && p.Before.Entries[0].Locations[0].Volume == (client.ID{}) {
+		return nil, [32]byte{}, info, fail(503, "local snapshot no longer has canonical source bytes")
+	}
+	sum, err := rangeObjectDigest(ctx, h, key, info)
+	if err != nil {
+		return nil, [32]byte{}, info, err
+	}
+	e := client.Encoder{}
+	encodeRangeInfo(&e, key, info)
+	snapshot.digest.Write([]byte{0})
+	snapshot.digest.Write(e.B)
+	snapshot.digest.Write(sum[:])
+	if !info.Deleted {
+		if info.Length > math.MaxUint64-snapshot.logicalUsed {
+			return nil, [32]byte{}, info, volume.ErrRange
+		}
+		snapshot.logicalUsed += info.Length
+	}
+	generation, err := h.Generation()
+	if err != nil {
+		return nil, [32]byte{}, info, err
+	}
+	snapshot.generation = max(snapshot.generation, generation)
+	return e.B, sum, info, nil
+}
+
+// Request IDs have their own index. A bounded point lookup avoids keeping a
+// per-request seen set while choosing one authoritative copy for the digest.
+func snapshotRequest(h *volume.Handle, id volume.ID) (volume.RequestRecord, bool, error) {
+	cursor := id
+	for i := len(cursor) - 1; i >= 0; i-- {
+		if cursor[i] != 0 {
+			cursor[i]--
+			break
+		}
+		cursor[i] = 255
+	}
+	records, err := h.ScanRequestRecords(&cursor, 1)
+	if err != nil {
+		return volume.RequestRecord{}, false, err
+	}
+	if len(records) == 0 || records[0].ID != id {
+		return volume.RequestRecord{}, false, nil
+	}
+	return records[0], true, nil
+}
+func snapshotAuthoritativeRequest(h *volume.Handle, p rangePlan, id volume.ID) (volume.RequestRecord, bool, error) {
+	record, found, err := snapshotRequest(h, id)
+	if err != nil || !found {
+		return record, found, err
+	}
+	if p.Before.Entries[0].Locations[0].Volume == (client.ID{}) {
+		row, e := h.AccountingForRequest(id)
+		if e != nil {
+			return volume.RequestRecord{}, false, e
+		}
+		if row.Imported {
+			return volume.RequestRecord{}, false, nil
+		}
+	}
+	return record, true, nil
+}
+func (r *rangeManager) snapshotReceiptOwner(p rangePlan, record volume.RequestRecord) (*volume.Volume, error) {
+	if selected, err := r.selectSnapshotSource(p, record.Key); err == nil {
+		h, e := selected.Open(false)
+		if e != nil {
+			return nil, e
+		}
+		actual, found, e := snapshotAuthoritativeRequest(h, p, record.ID)
+		h.Close()
+		if e != nil {
+			return nil, e
+		}
+		if found {
+			if actual != record {
+				return nil, volume.ErrRequestID
+			}
+			return selected, nil
+		}
+	} else if !errors.Is(err, volume.ErrNotFound) {
+		return nil, err
+	}
+	stores := r.sourceVolumes(p)
+	if p.Source == p.Target {
+		local, err := r.destination(p)
+		if err != nil {
+			return nil, err
+		}
+		stores = append(stores, local)
+	}
+	sort.Slice(stores, func(i, j int) bool {
+		return stores[i].Identity().VolumeID.String() < stores[j].Identity().VolumeID.String()
+	})
+	for _, store := range stores {
+		h, err := store.Open(false)
+		if err != nil {
+			return nil, err
+		}
+		found, ok, err := snapshotAuthoritativeRequest(h, p, record.ID)
+		h.Close()
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			continue
+		}
+		if found != record {
+			return nil, volume.ErrRequestID
+		}
+		return store, nil
+	}
+	return nil, volume.ErrNotFound
+}
+func (r *rangeManager) ackLocalSnapshotReceipt(p rangePlan, store *volume.Volume, record volume.RequestRecord) error {
+	_, snapshot, err := r.snapshot(p.id())
+	if err != nil {
+		return err
+	}
+	if p.Source != r.node || p.Target != r.node || snapshot == nil {
+		return errControlConflict
+	}
+	snapshot.mu.Lock()
+	defer snapshot.mu.Unlock()
+	h, err := store.Open(false)
+	if err != nil {
+		return err
+	}
+	defer h.Close()
+	actual, ok, err := snapshotRequest(h, record.ID)
+	if err != nil {
+		return err
+	}
+	if !ok || actual != record {
+		return volume.ErrBusy
+	}
+	snapshot.digest.Write([]byte{1})
+	snapshot.digest.Write(encodeRangeReceipt(record))
+	return nil
 }
