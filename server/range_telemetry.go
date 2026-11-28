@@ -16,13 +16,10 @@ type rangeMetricKey struct {
 	bits   uint16
 }
 type rangeMetric struct {
-	read, write         atomic.Uint64
-	active              atomic.Int64
-	mu                  sync.Mutex
-	sampled             time.Time
-	lastRead, lastWrite uint64
-	readRate, writeRate float64
-	rateReady           bool
+	read, write atomic.Uint64
+	active      atomic.Int64
+	mu          sync.Mutex
+	traffic     [2]statisticsCounter
 }
 
 // Range telemetry is advisory. Keep snapshots comfortably below the existing
@@ -46,7 +43,7 @@ func (b *Bucket) recordRangeTraffic(p principal, id volume.ObjectID, read, write
 	now := time.Now()
 	value, exists := r.metrics.Load(key)
 	if !exists {
-		value, _ = r.metrics.LoadOrStore(key, &rangeMetric{sampled: now})
+		value, _ = r.metrics.LoadOrStore(key, newRangeMetric(now))
 	}
 	m := value.(*rangeMetric)
 	m.read.Add(read)
@@ -54,36 +51,51 @@ func (b *Bucket) recordRangeTraffic(p principal, id volume.ObjectID, read, write
 	m.active.Store(now.UnixNano())
 }
 
-func (r *rangeManager) rangeWorkload(key rangeMetricKey, halfLife time.Duration) (float64, float64) {
+func newRangeMetric(now time.Time) *rangeMetric {
+	m := &rangeMetric{}
+	for i := range m.traffic {
+		m.traffic[i].observe(now, 0, false)
+	}
+	return m
+}
+
+// Range aggregates are sampled by the existing node publisher, never a planner.
+func (r *rangeManager) sampleRangeStatistics(now time.Time, halfLife time.Duration) {
+	r.metrics.Range(func(_, v any) bool { v.(*rangeMetric).sample(now, halfLife); return true })
+}
+func (m *rangeMetric) sample(now time.Time, halfLife time.Duration) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.traffic[0].started {
+		m.traffic[0].observe(now, m.read.Load(), false, halfLife)
+		m.traffic[1].observe(now, m.write.Load(), false, halfLife)
+		return
+	}
+	if now.Sub(m.traffic[0].window.Snapshot().Switched) < time.Second {
+		return
+	}
+	for i, total := range [2]uint64{m.read.Load(), m.write.Load()} {
+		c := &m.traffic[i]
+		c.observe(now, total, true, halfLife)
+	}
+}
+func (r *rangeManager) rangeWorkload(key rangeMetricKey) (float64, float64) {
 	value, ok := r.metrics.Load(key)
 	if !ok {
 		return 0, 0
 	}
-	m := value.(*rangeMetric)
-	return m.workload(time.Now(), halfLife)
+	return value.(*rangeMetric).workload()
 }
-
-func (m *rangeMetric) workload(now time.Time, halfLife time.Duration) (float64, float64) {
+func (m *rangeMetric) workload() (read, write float64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	read, write := m.read.Load(), m.write.Load()
-	if m.sampled.IsZero() {
-		m.sampled = now
-		m.lastRead, m.lastWrite = read, write
-		return 0, 0
+	if pair := m.traffic[0].rate(); pair != nil {
+		read = pair.Average
 	}
-	seconds := now.Sub(m.sampled).Seconds()
-	if seconds >= 1 {
-		readRate, writeRate := float64(read-m.lastRead)/seconds, float64(write-m.lastWrite)/seconds
-		if !m.rateReady {
-			m.readRate, m.writeRate, m.rateReady = readRate, writeRate, true
-		} else {
-			m.readRate = statisticsRate(m.readRate, readRate, now.Sub(m.sampled), halfLife)
-			m.writeRate = statisticsRate(m.writeRate, writeRate, now.Sub(m.sampled), halfLife)
-		}
-		m.sampled, m.lastRead, m.lastWrite = now, read, write
+	if pair := m.traffic[1].rate(); pair != nil {
+		write = pair.Average
 	}
-	return m.readRate, m.writeRate
+	return
 }
 
 func (r *rangeManager) collectRangeTelemetry(snap *client.StatsSnapshot) {
