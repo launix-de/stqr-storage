@@ -132,6 +132,7 @@ static int async_submit(stqr_client *c,unsigned op,struct buf *body,stqr_id id,
                         stqr_object_id object,int mutation,int fire,
                         stqr_u64 off,stqr_u64 len,stqr_completion cb,void *arg) {
     struct sq_async *p;unsigned h;int err;
+    if(c&&c->retiring){int failed=0;err=drain_retirements(c,&failed);if(err&&(failed||op==0x110))return err;}
     if(!c || !c->socket || body->err)return body->err?body->err:-ENOTCONN;
     if(!cb && !fire)return -EINVAL;
     if(zero(id.bytes,16)) {err=stqr_request_id(&id);if(err)return err;}
@@ -245,7 +246,7 @@ static int async_dispatch(stqr_client *c,unsigned kind,unsigned op,const stqr_u8
     else if(!err&&p->op==0x11b)err=decode_space(m,p->space);
     else if(!err&&p->op==0x111){
         struct sq_binding **at=binding_slot(c,p->subscription);err=done(m);
-        if(!err&&*at){struct sq_binding *binding=*at;*at=binding->next;sq_free(binding);}
+        if(!err&&*at)unlink_binding(c,at);
     }
     else if(!err&&p->op==0x119){
         stqr_commit_mark durable;
