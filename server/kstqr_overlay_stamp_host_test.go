@@ -39,7 +39,7 @@ func TestKernelOverlayRootStampsHost(t *testing.T) {
 		return source[a : a+b]
 	}
 	stamp := span(cache, "bool ks_cache_stamp_bytes(", "bool ks_cache_stamp_current(")
-	stamp += span(cache, "bool ks_cache_stamp_current(", "int ks_cache_peek(")
+	stamp += span(cache, "bool ks_cache_stamp_current(", "/* Caller owns the shared SDK framing lock.")
 	acquire := span(overlay, "static struct ks_overlay_state *ov_cached_state(", "static int ov_state_once(")
 	cached := span(overlay, "static int ks_overlay_snapshot_cached(", "\nint ks_overlay_snapshot(")
 	once := span(overlay, "static int ov_state_once(", "static int ov_state(")

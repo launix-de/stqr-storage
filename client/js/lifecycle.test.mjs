@@ -25,7 +25,7 @@ class FakeWebSocket extends EventTarget {
     if (op !== 1) return;
     const result = new Writer()
         .u16(2)
-        .u64(8192)
+        .u64(8192n | (1n << 22n))
         .id("3".repeat(32))
         .id("4".repeat(32))
         .u64(1)
@@ -125,3 +125,13 @@ test("lease teardown close wait observes abort and default deadline", () =>
       FakeWebSocket.hangClose = false;
     }
   }));
+
+test("unknown additive capability preserves legacy connection behavior", async () => {
+  const { c, t } = await fixture();
+  try {
+    assert.equal(t.capabilities, 8192n | (1n << 22n));
+    assert.equal(c.clusterRouting, false);
+  } finally {
+    await c.close();
+  }
+});

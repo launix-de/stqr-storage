@@ -161,12 +161,20 @@ func (ws *wsSession) writeSubscriptionResync(write func([]byte) bool) bool {
 		}
 	}()
 	// Drain only the prefix already queued when these notices were selected.
-	// New traffic must not postpone invalidation forever.
+	// Keep earlier updates and SUB/UNSUB barriers in order, but postpone
+	// mutation replies until the invalidation has actually reached the wire.
+	// A writer may have freed a queue slot before selecting this mailbox,
+	// allowing the mutation's ACK to enter the otherwise older prefix.
+	var mutationReplies [][]byte
 	for n := len(ws.responses); n > 0; n-- {
 		select {
 		case <-ws.done:
 			return false
 		case wire := <-ws.responses:
+			if orderedMutationReply(wire) {
+				mutationReplies = append(mutationReplies, wire)
+				continue
+			}
 			if !write(wire) {
 				return false
 			}
@@ -183,7 +191,27 @@ func (ws *wsSession) writeSubscriptionResync(write func([]byte) bool) bool {
 		ws.subscriptionResync.finish(notice)
 		pending[i] = nil // Sent bytes must not remain retained after credit release.
 	}
+	for _, wire := range mutationReplies {
+		if !write(wire) {
+			return false
+		}
+	}
 	return true
+}
+
+// Only completed mutations participate in the visibility-cut contract. In
+// particular, subscription acknowledgements must precede a reused SID's notice.
+// The temporary reply list is bounded by the response queue's finite cut.
+func orderedMutationReply(wire []byte) bool {
+	m, err := client.DecodeMessage(wire)
+	if err != nil || m.Kind != client.Response {
+		return false
+	}
+	switch m.Opcode {
+	case 0x0102, 0x0103, 0x0104, 0x0105, 0x0106, 0x0108, client.ObjectReference, client.ObjectAccepted:
+		return true
+	}
+	return false
 }
 
 // Caller owns objectSubscriptionRegistry.mu. Any previously queued updates are

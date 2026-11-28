@@ -324,7 +324,9 @@ static int cas_object(struct ks_fs *f, stqr_object_id id, const void *p, size_t 
 {
 	struct ks_rpc *rpc;
 	stqr_options o = {0};
-	stqr_info info;
+	stqr_info info = {0};
+	stqr_transport_scope completed_scope = {0};
+	bool ordered;
 	int err;
 	if (f->readonly)
 		return -EROFS;
@@ -334,7 +336,9 @@ static int cas_object(struct ks_fs *f, stqr_object_id id, const void *p, size_t 
 	if (err)
 		return err;
 	rpc = ks_rpc_lock(f, id);
-	ks_cache_forget(f, id);
+	ordered = rpc->receive_started && ks_cache_cas_ordered(f, id);
+	if (!ordered)
+		ks_cache_forget(f, id);
 	atomic64_inc(&f->rpc_cas);
 	bool auth_retry = false, replayed = false;
     int status=0;
@@ -344,8 +348,9 @@ static int cas_object(struct ks_fs *f, stqr_object_id id, const void *p, size_t 
 		if (rpc->receive_started) {
             struct ks_async_result result = {0};
             init_completion(&result.done);
-            err = stqr_cas_async(rpc->client, id, 1, 0, expected, expected_size,
-                                 p, n, &o, ks_async_completed, &result);
+            memset(&completed_scope, 0, sizeof(completed_scope));
+            err = stqr_cas_scoped_async(rpc->client, id, 1, 0, expected, expected_size,
+                                 p, n, &o, &completed_scope, ks_async_completed, &result);
             mutex_unlock(&rpc->lock);
             if (!err) { wait_for_completion(&result.done); err = result.error; info = result.info; status=result.status; }
             sq_free(result.data);
@@ -376,7 +381,8 @@ static int cas_object(struct ks_fs *f, stqr_object_id id, const void *p, size_t 
 		if (status != 503)
             replayed = true;
 	}
-	ks_cache_forget(f, id);
+	if (!ordered || err || !ks_cache_cas_matches(f, id, p, n, &info, &completed_scope))
+		ks_cache_forget(f, id);
 	mutex_unlock(&rpc->lock);
 	return err;
 }
