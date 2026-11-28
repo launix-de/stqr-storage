@@ -468,3 +468,74 @@ func TestRangeEmptyComplementIncludesImportedAndReplicaCounters(t *testing.T) {
 		t.Fatal(got, known, err)
 	}
 }
+
+// Scope registration may be incomplete before the range journal is replayed,
+// while the ownership predicate itself is unchanged and its cache key is valid.
+type stagedRangeStamp struct{ exactRangeStamp }
+
+func (s stagedRangeStamp) OwnershipCheckpointKey() [32]byte {
+	return sha256.Sum256([]byte("staged-range-startup-same-owner"))
+}
+func (s stagedRangeStamp) ChangedOwnershipRanges(previous any) ([]AccountingOwnershipChange, bool) {
+	old, ok := previous.(stagedRangeStamp)
+	if !ok {
+		return nil, false
+	}
+	return s.exactRangeStamp.ChangedOwnershipRanges(old.exactRangeStamp)
+}
+func TestRangeStartupConfigurationPreservesCachedActiveScope(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "data")
+	cache := filepath.Join(t.TempDir(), "cache")
+	v, err := New(path, 8<<20, HDD)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bucket := testID(1050)
+	full := stagedRangeStamp{exactRangeStamp{bucket: bucket, split: true}}
+	early := stagedRangeStamp{exactRangeStamp{bucket: bucket}}
+	cfg := AccountingOptions{CachePath: cache, Stamp: full, Include: full.include}
+	if ready, e := v.ConfigureAccounting(cfg); e != nil || !ready {
+		t.Fatal(ready, e)
+	}
+	for _, id := range []ObjectID{{0x10}, {0x90}} {
+		if _, e := testPut(v, Key{Bucket: bucket, Object: id}, []byte("restart exact child"), Options{Accepted: true}); e != nil {
+			t.Fatal(e)
+		}
+	}
+	if err = v.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	child := AccountingRange{Bucket: bucket, PrefixBits: 1}
+	want, known, err := v.QueryAccountingRange(child)
+	if err != nil || !known {
+		t.Fatal(known, err)
+	}
+	if err = v.Close(); err != nil {
+		t.Fatal(err)
+	}
+	w, err := New(path, 0, HDD)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	before := w.IOStats()
+	earlyCfg := cfg
+	earlyCfg.Stamp = early
+	earlyCfg.Include = early.include
+	if ready, e := w.ConfigureAccounting(earlyCfg); e != nil || !ready {
+		t.Fatal("early owner cache miss", ready, e)
+	}
+	if ready, e := w.ConfigureAccounting(cfg); e != nil || !ready {
+		t.Fatal("replayed owner cache miss", ready, e)
+	}
+	got, known, err := w.QueryAccountingRange(child)
+	if err != nil || !known || got != want || w.IOStats() != before {
+		t.Fatal("startup discarded active prefix or reread native records", got, known, err, before, w.IOStats())
+	}
+	if err = w.SetOwnershipFilter(early, early.include); err != nil {
+		t.Fatal(err)
+	}
+	if _, known, err = w.QueryAccountingRange(child); err != nil || known {
+		t.Fatal("normal completed partition retained obsolete scope", known, err)
+	}
+}

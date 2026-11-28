@@ -84,7 +84,11 @@ func (v *Volume) ConfigureAccounting(o AccountingOptions) (bool, error) {
 		}
 	}
 	if v.accountReady.Load() {
-		if err := v.registerAccountingRanges(v.ownerStamp); err != nil {
+		// Startup configures ownership before and after replaying range journals.
+		// Exact cached scopes are facts, not permissions. Retain them through
+		// that incomplete first partition; the normal ownership installation
+		// prunes obsolete scopes once the full replayed partition is available.
+		if err := v.reconcileAccountingRanges(v.ownerStamp, true); err != nil {
 			return false, err
 		}
 	}

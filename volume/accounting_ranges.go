@@ -532,6 +532,10 @@ func (v *Volume) publishRangeAccounting(p accountingRangeProjection) {
 }
 
 func (v *Volume) registerAccountingRanges(stamp any) error {
+	return v.reconcileAccountingRanges(stamp, false)
+}
+
+func (v *Volume) reconcileAccountingRanges(stamp any, preserveKnown bool) error {
 	partitions, ok := stamp.(OwnershipRangePartition)
 	if !ok {
 		return nil
@@ -579,7 +583,7 @@ func (v *Volume) registerAccountingRanges(stamp any) error {
 		if r.PrefixBits == 0 && v.accounting != nil && v.accounting[r.Bucket].records == 0 && !wantedBuckets[r.Bucket] && !pinnedBuckets[r.Bucket] {
 			obsolete = true
 		}
-		if obsolete && row.pins == 0 {
+		if obsolete && row.pins == 0 && !(preserveKnown && row.known) {
 			delete(v.rangeAccounting.rows, r)
 		}
 	}
