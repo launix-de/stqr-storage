@@ -62,3 +62,12 @@ type AccountingRangeToken struct {
 	Range           AccountingRange
 	scope, sequence uint64
 }
+
+// AccountingRangeView is an advisory view of one stored exact basis scope.
+// Totals and portable Usage refer to Scope, which can be wider than the query.
+// Callers must retain that distinction; this cannot authorize narrower quotas.
+type AccountingRangeView struct {
+	Scope  AccountingRange
+	Totals AccountingRangeTotals
+	Usage  BucketStorage
+}

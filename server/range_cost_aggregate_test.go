@@ -176,3 +176,50 @@ func TestRangePlannerDoesNotEnumerateStoredObjects(t *testing.T) {
 		t.Fatal("draining planner enumerated objects or receipts", before, after)
 	}
 }
+
+type fastPlannerRangeFixture struct {
+	view  volume.AccountingRangeView
+	known bool
+	err   error
+	calls int
+}
+
+func (f *fastPlannerRangeFixture) QueryAccountingRange(volume.AccountingRange) (volume.AccountingRangeTotals, bool, error) {
+	panic("advisory planner called expensive exact range proof")
+}
+func (f *fastPlannerRangeFixture) QueryAccountingRangeUsage(volume.AccountingRange, bool) (volume.BucketStorage, bool, error) {
+	panic("advisory planner called expensive exact usage proof")
+}
+func (f *fastPlannerRangeFixture) QueryAccountingRangeBasis(volume.AccountingRange) (volume.AccountingRangeView, bool, error) {
+	f.calls++
+	return f.view, f.known, f.err
+}
+func TestRangePlannerUsesBoundedStoredBasis(t *testing.T) {
+	scope := volume.AccountingRange{Bucket: volume.ID{9}, Start: volume.ObjectID{0x80}, PrefixBits: 256}
+	f := &fastPlannerRangeFixture{known: true, view: volume.AccountingRangeView{
+		Scope:  volume.AccountingRange{Bucket: scope.Bucket, Start: volume.ObjectID{0x80}, PrefixBits: 1},
+		Totals: volume.AccountingRangeTotals{Ordinary: volume.AccountingTotals{Payload: 41, Metadata: 3, Records: 7}, Imported: volume.AccountingTotals{Payload: 11, Metadata: 2, Records: 2}},
+		Usage:  volume.BucketStorage{Physical: 99, Logical: 63},
+	}}
+	physical, logical, records, err := planningRangeEstimate(f, scope)
+	if err != nil || physical != 1 || logical != 1 || records != 9 {
+		t.Fatal(physical, logical, records, err)
+	}
+	physical, records, err = planningRangeCost(f, scope, true)
+	if err != nil || physical != 1 || records != 9 || f.calls != 2 {
+		t.Fatal(physical, records, f.calls, err)
+	}
+	f.known = false
+	if _, _, err = planningRangeCost(f, scope, false); !errors.Is(err, volume.ErrAccountingNotReady) {
+		t.Fatal(err)
+	}
+	f.err = volume.ErrCorrupt
+	if _, _, err = planningRangeCost(f, scope, true); !errors.Is(err, volume.ErrCorrupt) {
+		t.Fatal(err)
+	}
+	f.err, f.known = nil, true
+	f.view.Scope.Bucket = volume.ID{10}
+	if _, _, err = planningRangeCost(f, scope, false); !errors.Is(err, volume.ErrRange) {
+		t.Fatal(err)
+	}
+}

@@ -12,6 +12,43 @@ type rangeAccountingReader interface {
 	QueryAccountingRangeUsage(volume.AccountingRange, bool) (volume.BucketStorage, bool, error)
 }
 
+// Real volumes provide a bounded lookup that never runs exact complement
+// proofs for an advisory estimate. Legacy lightweight readers retain fallback.
+type rangeAccountingBasisReader interface {
+	QueryAccountingRangeBasis(volume.AccountingRange) (volume.AccountingRangeView, bool, error)
+}
+
+func planningRangeBasis(v rangeAccountingReader, scope volume.AccountingRange, withUsage bool) (volume.AccountingRangeView, bool, error) {
+	if fast, ok := v.(rangeAccountingBasisReader); ok {
+		view, known, err := fast.QueryAccountingRangeBasis(scope)
+		if err == nil && known && (view.Scope.Bucket != scope.Bucket || view.Scope.PrefixBits > scope.PrefixBits || accountingAncestor(scope, view.Scope.PrefixBits) != view.Scope) {
+			return volume.AccountingRangeView{}, false, volume.ErrRange
+		}
+		return view, known, err
+	}
+	for n := int(scope.PrefixBits); n >= 0; n-- {
+		parent := accountingAncestor(scope, uint16(n))
+		total, known, err := v.QueryAccountingRange(parent)
+		if err != nil {
+			return volume.AccountingRangeView{}, false, err
+		}
+		if !known {
+			continue
+		}
+		if !withUsage {
+			return volume.AccountingRangeView{Scope: parent, Totals: total}, true, nil
+		}
+		usage, known, err := v.QueryAccountingRangeUsage(parent, false)
+		if err != nil {
+			return volume.AccountingRangeView{}, false, err
+		}
+		if known {
+			return volume.AccountingRangeView{Scope: parent, Totals: total, Usage: usage}, true, nil
+		}
+	}
+	return volume.AccountingRangeView{}, false, nil
+}
+
 func costAdd(a, b uint64) (uint64, error) {
 	if b > ^uint64(0)-a {
 		return 0, volume.ErrRange
@@ -59,30 +96,26 @@ func planningRangeCost(v rangeAccountingReader, scope volume.AccountingRange, re
 	if _, _, err := client.RangeEnd(client.ObjectID(scope.Start), scope.PrefixBits); err != nil {
 		return 0, 0, err
 	}
-	for bits := int(scope.PrefixBits); bits >= 0; bits-- {
-		parent := accountingAncestor(scope, uint16(bits))
-		total, known, err := v.QueryAccountingRange(parent)
-		if err != nil {
-			return 0, 0, err
-		}
-		if !known {
-			continue
-		}
-		records, err := costAdd(total.Ordinary.Records, total.Imported.Records)
-		if err != nil {
-			return 0, 0, err
-		}
-		var physical uint64
-		for _, n := range []uint64{total.Ordinary.Payload, total.Ordinary.Metadata, total.Imported.Payload, total.Imported.Metadata} {
-			physical, err = costAdd(physical, n)
-			if err != nil {
-				return 0, 0, err
-			}
-		}
-
-		return planningFraction(physical, scope.PrefixBits-uint16(bits)), records, nil
+	view, known, err := planningRangeBasis(v, scope, false)
+	if err != nil {
+		return 0, 0, err
 	}
-	return 0, 0, volume.ErrAccountingNotReady
+	if !known {
+		return 0, 0, volume.ErrAccountingNotReady
+	}
+	total := view.Totals
+	records, err := costAdd(total.Ordinary.Records, total.Imported.Records)
+	if err != nil {
+		return 0, 0, err
+	}
+	var physical uint64
+	for _, n := range []uint64{total.Ordinary.Payload, total.Ordinary.Metadata, total.Imported.Payload, total.Imported.Metadata} {
+		physical, err = costAdd(physical, n)
+		if err != nil {
+			return 0, 0, err
+		}
+	}
+	return planningFraction(physical, scope.PrefixBits-view.Scope.PrefixBits), records, nil
 }
 
 // Capacity, pressure and drain use the same cost path as policy and periodic
@@ -139,24 +172,16 @@ func planningRangeEstimate(v rangeAccountingReader, scope volume.AccountingRange
 	if _, _, err = client.RangeEnd(client.ObjectID(scope.Start), scope.PrefixBits); err != nil {
 		return
 	}
-	for bits := int(scope.PrefixBits); bits >= 0; bits-- {
-		parent := accountingAncestor(scope, uint16(bits))
-		total, known, e := v.QueryAccountingRange(parent)
-		if e != nil {
-			return 0, 0, 0, e
-		}
-		if !known {
-			continue
-		}
-		usage, exact, e := v.QueryAccountingRangeUsage(parent, false)
-		if e != nil {
-			return 0, 0, 0, e
-		}
-		if !exact {
-			continue
-		}
-		records = addCapacity(total.Ordinary.Records, total.Imported.Records)
-		return planningFraction(usage.Physical, scope.PrefixBits-uint16(bits)), planningFraction(usage.Logical, scope.PrefixBits-uint16(bits)), records, nil
+	view, known, e := planningRangeBasis(v, scope, true)
+	if e != nil {
+		return 0, 0, 0, e
 	}
-	return 0, 0, 0, volume.ErrAccountingNotReady
+	if !known {
+		return 0, 0, 0, volume.ErrAccountingNotReady
+	}
+	records, e = costAdd(view.Totals.Ordinary.Records, view.Totals.Imported.Records)
+	if e != nil {
+		return 0, 0, 0, e
+	}
+	return planningFraction(view.Usage.Physical, scope.PrefixBits-view.Scope.PrefixBits), planningFraction(view.Usage.Logical, scope.PrefixBits-view.Scope.PrefixBits), records, nil
 }

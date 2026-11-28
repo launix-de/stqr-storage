@@ -371,6 +371,13 @@ func (v *Volume) QueryAccountingRangeUsage(r AccountingRange, authoritative bool
 	if err != nil || !known {
 		return BucketStorage{}, false, err
 	}
+	return v.accountingRangeUsageLocked(r, total, authoritative)
+}
+
+// accountingRangeUsageLocked applies the existing exact record-denominator
+// metadata attribution to already established counts. The caller holds mu.
+func (v *Volume) accountingRangeUsageLocked(r AccountingRange, total AccountingRangeTotals, authoritative bool) (BucketStorage, bool, error) {
+	var err error
 	var selected AccountingTotals
 	if authoritative && r.PrefixBits == 0 && v.owned != nil {
 		selected = publicAccounting(v.owned[r.Bucket])
@@ -395,6 +402,9 @@ func (v *Volume) QueryAccountingRangeUsage(r AccountingRange, authoritative bool
 	if err != nil {
 		return BucketStorage{}, false, err
 	}
+	if math.MaxUint64-selected.Payload < selected.Metadata {
+		return BucketStorage{}, false, ErrCorrupt
+	}
 	out := BucketStorage{Bucket: r.Bucket, Logical: selected.Logical, Objects: selected.Objects, Physical: selected.Payload + selected.Metadata}
 	if selected.Records == 0 {
 		return out, true, nil
@@ -405,6 +415,9 @@ func (v *Volume) QueryAccountingRangeUsage(r AccountingRange, authoritative bool
 	}
 	full, found := v.accountingBucketUsageLocked(r.Bucket)
 	if !found {
+		return BucketStorage{}, false, ErrCorrupt
+	}
+	if full.Physical < all.payload || full.Physical-all.payload < all.metadata {
 		return BucketStorage{}, false, ErrCorrupt
 	}
 	shared := full.Physical - all.payload - all.metadata
@@ -420,6 +433,46 @@ func (v *Volume) QueryAccountingRangeUsage(r AccountingRange, authoritative bool
 	return out, true, nil
 
 }
+
+// QueryAccountingRangeBasis returns the nearest STORED known ancestor for
+// advisory planning. Unlike exact quota queries, it never searches the prefix
+// book for descendant/complement proofs. At most 257 prefix-map probes occur;
+// Scope explicitly identifies which counts the caller is estimating from.
+// This view is not an exact admission proof for a narrower requested prefix.
+func (v *Volume) QueryAccountingRangeBasis(requested AccountingRange) (AccountingRangeView, bool, error) {
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	if !validAccountingRange(requested) {
+		return AccountingRangeView{}, false, ErrRange
+	}
+	if err := v.check(false); err != nil {
+		return AccountingRangeView{}, false, err
+	}
+	if v.accounting == nil {
+		return AccountingRangeView{}, false, nil
+	}
+	if v.rangeAccounting != nil {
+		for n := int(requested.PrefixBits); n >= 0; n-- {
+			scope := AccountingRange{Bucket: requested.Bucket, Start: accountingPrefix(requested.Start, uint16(n)), PrefixBits: uint16(n)}
+			row := v.rangeAccounting.rows[scope]
+			if row == nil || !row.known {
+				continue
+			}
+			usage, known, err := v.accountingRangeUsageLocked(scope, row.totals, false)
+			if err != nil || !known {
+				return AccountingRangeView{}, false, err
+			}
+			return AccountingRangeView{Scope: scope, Totals: row.totals, Usage: usage}, true, nil
+		}
+	}
+	// An initialized exact bucket aggregate with no records proves zero even
+	// when this empty bucket has not needed a registered placement scope yet.
+	if v.accounting[requested.Bucket].records == 0 {
+		return AccountingRangeView{Scope: requested, Usage: BucketStorage{Bucket: requested.Bucket}}, true, nil
+	}
+	return AccountingRangeView{}, false, nil
+}
+
 func (h *Handle) AccountingForObject(key Key) (AccountingRecord, error) {
 	return withHandle(h, false, func(v *Volume) (AccountingRecord, error) {
 		ptr, err := v.lookup(objectKey(key))

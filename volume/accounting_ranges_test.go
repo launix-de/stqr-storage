@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -541,5 +542,113 @@ func TestRangeStartupConfigurationPreservesCachedActiveScope(t *testing.T) {
 	}
 	if _, known, err = w.QueryAccountingRange(child); err != nil || known {
 		t.Fatal("normal completed partition retained obsolete scope", known, err)
+	}
+}
+
+func TestRangeAccountingBasisUsesStoredAncestorsAndExactUsage(t *testing.T) {
+	v, err := New(filepath.Join(t.TempDir(), "basis.stqr"), 4<<20, SSD)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	bucket := testID(980)
+	stamp := exactRangeStamp{bucket: bucket}
+	if err = v.SetOwnershipFilter(stamp, stamp.include); err != nil {
+		t.Fatal(err)
+	}
+	right := AccountingRange{Bucket: bucket, Start: ObjectID{0x80}, PrefixBits: 1}
+	token, err := v.ObserveAccountingRange(right)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.ReleaseAccountingRange(token)
+	if _, err = testPut(v, Key{Bucket: bucket, Object: ObjectID{0x10}}, []byte("ordinary"), Options{Accepted: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err = testRestore(v, Key{Bucket: bucket, Object: ObjectID{0x90}}, Info{}, func(func(uint64, io.Reader, uint64) error) error { return nil }, Options{Accepted: true, ImportShadow: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err = v.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	before := v.IOStats()
+	for _, scope := range []AccountingRange{{Bucket: bucket, Start: ObjectID{0x99}, PrefixBits: 256}, {Bucket: bucket, Start: ObjectID{0x20}, PrefixBits: 256}, right} {
+		view, known, err := v.QueryAccountingRangeBasis(scope)
+		if err != nil || !known {
+			t.Fatal(view, known, err)
+		}
+		wantScope := AccountingRange{Bucket: bucket}
+		if scope.Start[0] >= 0x80 {
+			wantScope = right
+		}
+		want, exact, err := v.QueryAccountingRangeUsage(wantScope, false)
+		if err != nil || !exact || view.Scope != wantScope || view.Usage != want {
+			t.Fatal(view, wantScope, want, exact, err)
+		}
+		if wantScope == right && view.Totals.Imported.Records != 1 {
+			t.Fatal("imported counts omitted", view)
+		}
+		if view.Usage.Physical <= view.Totals.Ordinary.Payload+view.Totals.Imported.Payload {
+			t.Fatal("metadata omitted", view)
+		}
+	}
+	if v.IOStats() != before {
+		t.Fatal("basis lookup read mmap/storage or synced")
+	}
+	point := AccountingRange{Bucket: bucket, Start: ObjectID{0x90}, PrefixBits: 256}
+	p, err := v.ObserveAccountingRange(point)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.ReleaseAccountingRange(p)
+	// Observation is unknown, so the nearest STORED known ancestor stays right;
+	// a known point can subsequently be seeded without changing hard queries.
+	counts := rangeOracle(t, v, point)
+	if err = v.SeedAccountingRange(p, counts); err != nil {
+		t.Fatal(err)
+	}
+	view, known, err := v.QueryAccountingRangeBasis(point)
+	if err != nil || !known || view.Scope != point || view.Totals != counts {
+		t.Fatal(view, known, err)
+	}
+}
+
+func TestRangeAccountingBasisRejectsUnknownCorruptAndInvalid(t *testing.T) {
+	v, err := NewRAM(4 << 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	r := AccountingRange{Bucket: testID(981)}
+	v.mu.Lock()
+	v.accounting = nil
+	v.mu.Unlock()
+	if _, known, err := v.QueryAccountingRangeBasis(r); err != nil || known {
+		t.Fatal(known, err)
+	}
+	v.mu.Lock()
+	v.accounting = make(map[ID]bucketAllocation)
+	v.rangeAccounting = newAccountingRangeIndex()
+	v.mu.Unlock()
+	if view, known, err := v.QueryAccountingRangeBasis(r); err != nil || !known || view.Scope != r || view.Totals != (AccountingRangeTotals{}) {
+		t.Fatal(view, known, err)
+	}
+	v.mu.Lock()
+	v.accounting[r.Bucket] = bucketAllocation{records: 1}
+	v.mu.Unlock()
+	if _, known, err := v.QueryAccountingRangeBasis(r); err != nil || known {
+		t.Fatal(known, err)
+	}
+	v.mu.Lock()
+	row := v.rangeAccounting.add(r)
+	row.known = true
+	row.totals.Ordinary = AccountingTotals{Payload: ^uint64(0), Metadata: 1, Records: 1}
+	v.mu.Unlock()
+	if _, known, err := v.QueryAccountingRangeBasis(r); !errors.Is(err, ErrCorrupt) || known {
+		t.Fatal(known, err)
+	}
+	r.PrefixBits = 257
+	if _, _, err := v.QueryAccountingRangeBasis(r); !errors.Is(err, ErrRange) {
+		t.Fatal(err)
 	}
 }
