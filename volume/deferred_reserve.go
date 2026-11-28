@@ -64,6 +64,9 @@ func (g *deferredGroup) reserveRedo(t *transaction, protected uint64) error {
 // reserveRedoBytes claims common-free writeback space before publication. It
 // never writes or flushes either the accepted overlay or the canonical image.
 func (g *deferredGroup) reserveRedoBytes(t *transaction, bytes uint64) error {
+	return g.reserveRedoBytesBudget(t, bytes, ^uint64(0))
+}
+func (g *deferredGroup) reserveRedoBytesBudget(t *transaction, bytes, maxFree uint64) error {
 	if bytes > ^uint64(0)-PageSize {
 		return ErrWritebackPressure
 	}
@@ -75,6 +78,9 @@ func (g *deferredGroup) reserveRedoBytes(t *transaction, bytes uint64) error {
 	// Extending in place avoids requiring both the old and new arena when free
 	// space is ample but fragmented. Neither arena has been written before Sync.
 	for _, n := range []uint64{size, needed} {
+		if n > maxFree {
+			continue
+		}
 		candidates := []uint64{g.journal.off}
 		if g.journal.off+g.journal.n >= n {
 			candidates = append(candidates, (g.journal.off+g.journal.n-n)/PageSize*PageSize)
@@ -105,6 +111,9 @@ func (g *deferredGroup) reserveRedoBytes(t *transaction, bytes uint64) error {
 	// by subtree maxima; failed baseline candidates advance by an extent, not by
 	// each byte/page of a large retired-but-not-durable interval.
 	for _, n := range []uint64{size, needed} {
+		if n > maxFree {
+			continue
+		}
 		minimum := uint64(0)
 		for minimum < t.sb.Identity.Size {
 			_, _, off, err := t.findSpace(n, PageSize, false, minimum)
@@ -209,8 +218,12 @@ func (g *deferredGroup) reserveAcceptedWitness(t *transaction, count, protected,
 		return ErrFull
 	}
 	bytes := uint64(PageSize+24) + protected*(PageSize+8) + (count-protected)*40 + accountingBytes
+	fence := t.v.fenceReservePhysicalLocked()
+	if protectedReserve > t.sb.FreeBytes || fence > t.sb.FreeBytes-protectedReserve {
+		return fmt.Errorf("%w: accepted writeback reservation", ErrFull)
+	}
 	previous := g.journal
-	err := g.reserveRedoBytes(t, bytes)
+	err := g.reserveRedoBytesBudget(t, bytes, t.sb.FreeBytes-protectedReserve-fence)
 	if err == nil && (protectedReserve > t.sb.FreeBytes || t.v.fenceReservePhysicalLocked() > t.sb.FreeBytes-protectedReserve || journalExtraPhysical(g.journal) > t.sb.FreeBytes-protectedReserve-t.v.fenceReservePhysicalLocked()) {
 		g.journal = previous
 		err = ErrWritebackPressure

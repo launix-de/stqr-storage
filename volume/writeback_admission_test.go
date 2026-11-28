@@ -289,3 +289,34 @@ func TestOptionalWritebackUnknownObservationCannotBreakAdmittedCut(t *testing.T)
 	mustGet(t, reopened, testKey(1), []byte("accepted"))
 	mustGet(t, reopened, testKey(2), []byte("data I/O stays healthy"))
 }
+
+func TestOptionalWritebackExactReservationFitsWhenDoublingExceedsGuaranteeBudget(t *testing.T) {
+	d := &writebackTestIO{crashIO: newCrash(4 << 20)}
+	v, e := Format(d, FormatOptions{Class: SSD})
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e = v.SetGuaranteedReserve(v.Header().FreeBytes - 12*PageSize); e != nil {
+		t.Fatal(e)
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if e = v.beginDeferred(); e != nil {
+		t.Fatal(e)
+	}
+	previous := v.deferred.journal.n
+	t0 := v.transaction()
+	defer t0.close()
+	before := v.ioStatsLocked()
+	// This prospective tail needs eleven WAL pages. The ordinary doubling policy
+	// asks for sixteen; guaranteed capacity leaves exactly twelve available.
+	if e = v.deferred.reserveAcceptedWitness(t0, 900, 1, 0, v.guaranteed); e != nil {
+		t.Fatal("exact arena fits but doubling falsely rejected", e)
+	}
+	if v.deferred.journal.n <= previous || v.deferred.journal.n > 12*PageSize {
+		t.Fatal("reservation ignored exact budget", v.deferred.journal)
+	}
+	if after := v.ioStatsLocked(); after.WriteOps != before.WriteOps || after.SyncOps != before.SyncOps {
+		t.Fatal("reservation wrote or synced")
+	}
+}
