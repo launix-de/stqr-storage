@@ -398,3 +398,25 @@ func (r *rangeManager) promoteForExclusion(claim controlClaim, p rangePlan) erro
 	}
 	return r.releaseReserveLocked(t)
 }
+
+// Called under r.mu; use immutable snapshots only, never the control ledger's
+// lock. currentSystem is published before its placement image during APPLY.
+// Dropping the scope at that first publication can discard the only exact
+// imported-range baseline while exclusion preparation still needs it.
+func (r *rangeManager) pendingForcePromotionAccounting(t *rangeTxn) bool {
+	if t.forcePromotion == nil {
+		return false
+	}
+	view := r.server.currentSystem.Load()
+	placement := r.server.placement.Load()
+	base := t.forcePromotion.Base.Membership.Epoch
+	if view == nil || placement == nil || view.manifest.Membership.Epoch <= base || placement.Membership < view.manifest.Membership.Epoch {
+		return true
+	}
+	for _, member := range view.manifest.Membership.Members {
+		if member.ID == t.plan.Source {
+			return true
+		}
+	}
+	return false
+}

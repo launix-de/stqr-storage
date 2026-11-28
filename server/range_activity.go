@@ -23,6 +23,12 @@ func (r *rangeManager) publishActivityLocked() {
 	}
 	for _, id := range r.order {
 		txn := r.txns[id]
+		// A sealed promotion is retired as a normal migration before its
+		// replacement membership/placement is installed. Its imported cut
+		// remains required accounting coverage throughout that interval.
+		if r.pendingForcePromotionAccounting(txn) {
+			status.Accounting = append(status.Accounting, volume.AccountingRange{Bucket: volume.ID(txn.plan.Before.Bucket), Start: volume.ObjectID(txn.plan.Moving.Start), PrefixBits: txn.plan.Moving.PrefixBits})
+		}
 		if !r.active(txn) {
 			continue
 		}
