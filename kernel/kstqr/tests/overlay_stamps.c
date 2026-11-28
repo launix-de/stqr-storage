@@ -14,7 +14,8 @@ typedef struct { stqr_id subscription; u64 cursor; } stqr_proof;
 typedef struct { stqr_id runtime; stqr_proof proof; } stqr_info;
 struct ks_cache_stamp { stqr_id subscription; u64 cursor; };
 struct mutex { unsigned held; };
-static unsigned locks, root_copies, root_compares, slow_reads, plain_reads;
+static unsigned locks, root_copies, root_compares, slow_reads, plain_reads, lru_touches;
+static void *mru;
 static void (*after_unlock)(void);
 static struct cached_inode *racing_entry;
 static unsigned root_size=1U<<20;
@@ -28,7 +29,7 @@ static void mutex_unlock(struct mutex *m) {
  assert(m->held&&locks==1);m->held=0;locks--;
  if(after_unlock){void (*run)(void)=after_unlock;after_unlock=NULL;run();}
 }
-static void list_move_tail(void *a,void *b) { (void)a;(void)b;assert(locks==1); }
+static void list_move_tail(void *a,void *b) { (void)b;assert(locks==1);mru=a;lru_touches++; }
 struct cached_inode {
  stqr_id subscription; stqr_info info; u64 cursor; bool valid,ready;
  size_t size; void *raw; unsigned lru;
@@ -67,12 +68,14 @@ static void capture(struct ks_fs *f,struct ks_overlay_state *s,const void *bytes
  s->root_stamp_valid=ks_cache_stamp_bytes(f,ks_root_id,&info,bytes,size,&s->root_stamp);
 }
 static void miss(struct ks_fs *f) {
+ unsigned before=lru_touches;
  assert(!ov_cached_state(f));
 #ifndef LEGACY_SOURCE
  struct ks_snapshot out={0};
  assert(ks_overlay_snapshot_cached(f,ks_root_id,&out)==-ENODATA);
 #endif
  assert(test_foreground_fast(f,&f->overlay_state)==-ENODATA);
+ assert(lru_touches==before);
 }
 int main(void) {
  void *bytes=malloc(root_size),*other=malloc(root_size);assert(bytes&&other);
@@ -83,13 +86,21 @@ int main(void) {
  struct ks_overlay_state s={.refs=1,.info=observed,.immutable=true,.root_head={bytes,root_size}};
  struct ks_fs lower={0},f={.cache=&c,.overlay_state=&s,.lower=&lower};
  capture(&f,&s,other,root_size,observed);assert(s.root_stamp_valid&&root_compares==1);
- root_compares=0;
+ root_compares=0;lru_touches=0;
+ unsigned other_lru;
  for(unsigned i=0;i<10000;i++) {
+  /* Unrelated entries may be most recent before each root access. */
+  mru=&other_lru;
   struct ks_snapshot out={0};assert(!ks_overlay_snapshot_cached(&f,ks_root_id,&out));
+#ifndef LEGACY_SOURCE
+  assert(mru==&e.lru);
+#endif
   assert(out.node.inherited&&out.node.upper_absent.cursor==41);ks_snapshot_free(&out);
+  mru=&other_lru;
   struct ks_overlay_state *held=NULL;assert(!test_foreground_fast(&f,&held));assert(held==&s);ov_put(held);
+  assert(mru==&e.lru);
  }
- assert(root_copies==0);assert(root_compares==0);assert(s.refs==1&&slow_reads==0);
+ assert(root_copies==0);assert(root_compares==0);assert(lru_touches==20000);assert(s.refs==1&&slow_reads==0);
  /* Snapshot copied at41, same bytes changed at42: never relabel old view. */
  e.cursor++;capture(&f,&s,other,root_size,observed);assert(!s.root_stamp_valid);miss(&f);
  observed.proof.cursor=e.cursor;capture(&f,&s,other,root_size,observed);assert(s.root_stamp_valid);
