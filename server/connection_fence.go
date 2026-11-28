@@ -272,7 +272,7 @@ func (ws *wsSession) executeConnectionSync(ctx context.Context, m client.Message
 		return client.ResponseBody(first.status, nil, fmt.Sprintf("request %s opcode %04x: %s", first.id.String(), first.opcode, first.detail)), first.status
 	}
 	e := client.Encoder{}
-	e.ID(ws.server.boot)
+	e.ID(ws.server.writeMarkEpoch())
 	e.U64(f.cut)
 	return client.ResponseBody(200, e.B, ""), 200
 }
