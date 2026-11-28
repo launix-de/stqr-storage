@@ -1629,13 +1629,20 @@ static void ks_invalidation_worker(struct work_struct *work)
 			cond_resched();
 			continue;
 		}
+		/* The retained anchor cannot be evicted or unlinked from mount_list.
+		 * Resume after it instead of rescanning every processed prefix. */
+		struct inode *cursor = NULL;
 		for (;;) {
 			struct inode *batch[32];
 			struct ks_inode *ki;
+			struct inode *previous = cursor;
+			struct list_head *position;
 			unsigned n = 0;
 			spin_lock(&f->inode_lock);
-			list_for_each_entry(ki, &f->inodes, mount_list)
-			{
+			position = cursor ? KS_I(cursor)->mount_list.next : f->inodes.next;
+			while (position != &f->inodes) {
+				ki = list_entry(position, struct ks_inode, mount_list);
+				position = position->next;
 				bool match = all;
 				if (inode_state_read_once(&ki->inode) & I_NEW)
 					continue;
@@ -1652,7 +1659,12 @@ static void ks_invalidation_worker(struct work_struct *work)
 						break;
 				}
 			}
+			/* The batch already owns this inode; the extra reference keeps
+			 * only the traversal anchor alive after its batch iput. */
+			cursor = n ? igrab(batch[n - 1]) : NULL;
 			spin_unlock(&f->inode_lock);
+			if (previous)
+				iput(previous);
 			if (!n)
 				break;
 			for (unsigned k = 0; k < n; k++) {
