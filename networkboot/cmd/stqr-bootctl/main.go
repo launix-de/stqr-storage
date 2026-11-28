@@ -12,11 +12,14 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/http/httptrace"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -54,19 +57,48 @@ func request(ctx context.Context, c config, op uint16, body []byte) ([]byte, err
 }
 func requestWithID(ctx context.Context, c config, op uint16, body []byte, id client.ID) ([]byte, error) {
 	m := client.Message{Kind: client.Request, Opcode: op, ID: id, Body: body}
-	req, err := http.NewRequestWithContext(ctx, "POST", strings.TrimRight(c.URI, "/")+"/api/message", bytes.NewReader(client.EncodeMessage(m)))
-	if err != nil {
-		return nil, err
-	}
-	req.SetBasicAuth(c.Username, c.Password)
-	req.Header.Set("Content-Type", "application/octet-stream")
+	encoded := client.EncodeMessage(m)
 	h := http.Client{Timeout: 24 * time.Hour, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	if op == client.BucketInfoGet {
 		h.Timeout = 30 * time.Second
 	}
-	r, err := h.Do(req)
-	if err != nil {
-		return nil, err
+	var r *http.Response
+	waiting := false
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		var connected atomic.Bool
+		trace := &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) { connected.Store(true) }}
+		attempt := httptrace.WithClientTrace(ctx, trace)
+		req, err := http.NewRequestWithContext(attempt, "POST", strings.TrimRight(c.URI, "/")+"/api/message", bytes.NewReader(encoded))
+		if err != nil {
+			return nil, err
+		}
+		req.SetBasicAuth(c.Username, c.Password)
+		req.Header.Set("Content-Type", "application/octet-stream")
+		r, err = h.Do(req)
+		if err == nil {
+			break
+		}
+		// Only a refused INITIAL TCP dial proves this message was not sent.
+		// Never retry an acquired connection, an HTTP/protocol failure, or a
+		// post-send disconnect: those may have provisioned boot resources.
+		var dial *net.OpError
+		if connected.Load() || !errors.As(err, &dial) || dial.Op != "dial" || !errors.Is(err, syscall.ECONNREFUSED) {
+			return nil, err
+		}
+		if !waiting {
+			fmt.Fprintln(os.Stderr, "stqr-bootctl: waiting for STQR node to accept connections")
+			waiting = true
+		}
+		timer := time.NewTimer(250 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
 	}
 	defer r.Body.Close()
 	b, err := io.ReadAll(io.LimitReader(r.Body, client.MaxMessage+1))
