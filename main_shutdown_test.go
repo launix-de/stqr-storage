@@ -41,25 +41,6 @@ func TestProcessSignalsPreserveVolumes(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			// Prepare durable fixture data before the node claims the volume.
-			// Once restart receipts exist, editing its native header through a
-			// second standalone owner deliberately has no proven boot lineage.
-			initial := readSignalConfig(t, path)
-			dataDir := initial.Node.DataDir
-			if !filepath.IsAbs(dataDir) {
-				dataDir = filepath.Join(filepath.Dir(path), dataDir)
-			}
-			volumeDir := initial.VolumesDir
-			if !filepath.IsAbs(volumeDir) {
-				volumeDir = filepath.Join(dataDir, volumeDir)
-			}
-			filename := filepath.Join(volumeDir, "keep")
-			key := volume.Key{Bucket: volume.ID{1}, Object: volume.ObjectID{2}}
-			payload := []byte("preserve me across supervisor restarts")
-			withSignalVolume(t, filename, func(h *volume.Handle) error {
-				_, e := h.Put(key, payload, volume.Options{})
-				return e
-			})
 			id, err := volume.NewID()
 			if err != nil {
 				s.Close()
@@ -71,7 +52,7 @@ func TestProcessSignalsPreserveVolumes(t *testing.T) {
 				t.Fatalf("prepare: add=%v close=%v", addErr, closeErr)
 			}
 			before := readSignalConfig(t, path)
-			filename = ""
+			var filename string
 			for _, v := range before.Volumes {
 				if v.Name == "keep" {
 					filename = v.Path
@@ -87,7 +68,12 @@ func TestProcessSignalsPreserveVolumes(t *testing.T) {
 				}
 				filename = filepath.Join(dataDir, before.VolumesDir, filename)
 			}
-
+			key := volume.Key{Bucket: volume.ID{1}, Object: volume.ObjectID{2}}
+			payload := []byte("preserve me across supervisor restarts")
+			withSignalVolume(t, filename, func(h *volume.Handle) error {
+				_, e := h.Put(key, payload, volume.Options{})
+				return e
+			})
 			// Restart twice: retaining config alone is insufficient if reopening
 			// then resumed a mistakenly initiated evacuation.
 			for i := 0; i < 2; i++ {
@@ -129,7 +115,7 @@ func readSignalConfig(t *testing.T, path string) server.Config {
 
 func withSignalVolume(t *testing.T, path string, fn func(*volume.Handle) error) {
 	t.Helper()
-	v, err := volume.New(path, 2<<20, volume.HDD)
+	v, err := volume.New(path, 0, volume.HDD)
 	if err != nil {
 		t.Fatal(err)
 	}
