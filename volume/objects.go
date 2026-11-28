@@ -195,11 +195,11 @@ func fingerprintCurrent(op uint8, k Key, offset, length uint64, opts Options, ex
 	}
 	return h
 }
-func validateCAS(offset uint64, expected, replacement []byte, opts Options) error {
-	if len(replacement) > 1<<20 || len(expected) > 1<<20 {
+func validateCAS(offset uint64, expected []byte, length uint64, opts Options) error {
+	if length > uint64(^uint64(0)>>1) {
 		return ErrRange
 	}
-	if !opts.WholeObject && len(expected) != len(replacement) {
+	if !opts.WholeObject && uint64(len(expected)) != length {
 		return ErrRange
 	}
 	if opts.WholeObject && offset != 0 {
@@ -399,7 +399,14 @@ func (v *Volume) mutateCore(op uint8, k Key, offset, length uint64, src io.Reade
 			return Result{}, e
 		}
 	}
-	h := fingerprint(op, k, offset, length, opts, expected)
+	// A zero-ID unprepared mutation records no replay receipt. Its byte CAS
+	// comparison and payload CRC remain mandatory, but a request fingerprint
+	// would never be stored or consulted. Keep both current/legacy hashes for
+	// every retained receipt and every prepared replica operation.
+	var h hash.Hash
+	if opts.RequestID != (ID{}) || opts.prepare != nil {
+		h = fingerprint(op, k, offset, length, opts, expected)
+	}
 	if opts.RequestID != (ID{}) {
 		r, found, err := v.loadReplica(opts.RequestID)
 		if err != nil {
@@ -530,7 +537,7 @@ func (v *Volume) mutateCore(op uint8, k Key, offset, length uint64, src io.Reade
 	t := v.transaction()
 	defer t.close()
 	reader := src
-	if payload && length > 0 {
+	if payload && length > 0 && h != nil {
 		reader = io.TeeReader(src, h)
 	}
 	if opts.prepare != nil {
@@ -686,7 +693,9 @@ func (v *Volume) mutateCore(op uint8, k Key, offset, length uint64, src io.Reade
 	}
 	result := Result{Info: o.Info, Offset: offset}
 	var fp [32]byte
-	copy(fp[:], h.Sum(nil))
+	if h != nil {
+		copy(fp[:], h.Sum(nil))
+	}
 	if e = t.saveReceipt(opts.RequestID, dedupe{Key: k, Fingerprint: fp, Result: result}); e != nil {
 		return Result{}, e
 	}
