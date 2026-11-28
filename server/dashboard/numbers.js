@@ -21,4 +21,4 @@ export function formatRate(value){
  while(index<units.length-1&&Math.abs(amount)>=1023.95){amount/=1024;index++}
  return `${formatNumber(amount)} ${units[index]}/s`;
 }
-export function formatRatePair(value){return `${formatRate(value?.last)} · ø ${formatRate(value?.average)}`}
+export function ratePairHTML(value){return `<strong class="rate-current">${formatRate(value?.last)}</strong><small class="rate-average">ø ${formatRate(value?.average)}</small>`}

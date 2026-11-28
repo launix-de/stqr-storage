@@ -2,7 +2,12 @@
 
 Every dashboard throughput value shows the same pair, in this order:
 
-`last completed amount / actual interval in seconds · ø weekly mean per second`
+**current value per second**
+
+ø weekly mean per second (normal weight, on the line below)
+
+The current value is the last completed amount divided by its actual interval in
+seconds. Explanatory measurement terminology appears only in tooltips.
 
 This covers the storage overview, node rows, volume rows, bucket overview,
 bucket rows, user overview and user rows. Static inventory (capacity, occupancy,
