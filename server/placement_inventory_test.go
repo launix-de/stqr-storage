@@ -212,11 +212,17 @@ func TestPlacementEstimatesRefreshFromMutationAccounting(t *testing.T) {
 	if after := v.IOStats(); testStorageReadOps(after) != testStorageReadOps(before) || after.WriteOps != before.WriteOps {
 		t.Fatal("refresh read storage", before, after)
 	}
-	// No statistics is unknown; it must not become a zero-byte placement offer.
+	// A missing projection does not erase the exact maintained volume source.
 	r.server.quotaUsage.Store(nil)
-	if _, ok = r.measuredPlacement(shape, p.Entries[0], d, weights); ok {
-		t.Fatal("missing aggregate fabricated as zero")
+	if current, known := r.measuredPlacement(shape, p.Entries[0], d, weights); !known || current.cost != second.cost {
+		t.Fatal("discarded authoritative range counters", current, known)
 	}
+	// Losing the actual source is unknown, never a zero-byte placement offer.
+	delete(r.server.volumes, v.Identity().VolumeID.String())
+	if _, ok = r.measuredPlacement(shape, p.Entries[0], d, weights); ok {
+		t.Fatal("missing storage fabricated as zero")
+	}
+
 }
 
 func TestPlacementEstimatesNormalizeSplitRanges(t *testing.T) {
@@ -320,9 +326,14 @@ func TestPlacementPendingDiffUsesRAMWithoutIO(t *testing.T) {
 		t.Fatal("pending difference read persistent metadata", before, after)
 	}
 	r.server.quotaUsage.Store(nil)
-	if _, _, err := r.policyPlacementCost(p, p.Entries[0], client.ID{9}, volume.ID{8}, volume.Raw); err == nil {
-		t.Fatal("missing counters fabricated as empty range")
+	if cost, _, err := r.policyPlacementCost(p, p.Entries[0], client.ID{9}, volume.ID{8}, volume.Raw); err != nil || cost == 0 {
+		t.Fatal("ignored maintained range counters", cost, err)
 	}
+	delete(r.server.volumes, v.Identity().VolumeID.String())
+	if _, _, err := r.policyPlacementCost(p, p.Entries[0], client.ID{9}, volume.ID{8}, volume.Raw); err == nil {
+		t.Fatal("missing source fabricated as empty range")
+	}
+
 }
 
 // In-place codec conversion retains the destination's existing allocation but

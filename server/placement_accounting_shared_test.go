@@ -4,6 +4,7 @@ package server
 import (
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
+	"path/filepath"
 	"testing"
 )
 
@@ -43,5 +44,30 @@ func TestPlacementStrategiesShareMaintainedRangeAccounting(t *testing.T) {
 	after := v.IOStats()
 	if testStorageReadOps(after) != testStorageReadOps(before) || after.WriteOps != before.WriteOps || after.SyncOps != before.SyncOps {
 		t.Fatal("planning touched storage", before, after)
+	}
+}
+
+func TestPlacementEmptyUnboundNodeDoesNotInventMissingPinnedData(t *testing.T) {
+	s := startDaemonTestNode(t, filepath.Join(t.TempDir(), "node.yaml"), nil, false).node
+	b, _ := createProtocolBucket(t, s, "empty-unbound-placement")
+	p, ok := s.routingPatch(b.ID(), volume.ObjectID{})
+	if !ok {
+		t.Fatal("missing empty placement")
+	}
+	before := s.system.IOStats()
+	physical, logical, records, err := s.scopes.placementCostTotals(p, p.Entries[0])
+	if err != nil || physical != 0 || logical != 0 || records != 0 {
+		t.Fatal("known empty node cannot hand off first write", physical, logical, records, err)
+	}
+	missing := p
+	missing.Entries = append([]client.RangeEntry(nil), p.Entries...)
+	missing.Entries[0].Locations = append([]client.Location(nil), p.Entries[0].Locations...)
+	missing.Entries[0].Locations[0].Volume = client.ID{0xfe}
+	if _, _, _, err = s.scopes.placementCostTotals(missing, missing.Entries[0]); err == nil {
+		t.Fatal("missing pinned volume was treated as empty")
+	}
+	after := s.system.IOStats()
+	if testStorageReadOps(after) != testStorageReadOps(before) || after.WriteOps != before.WriteOps || after.SyncOps != before.SyncOps {
+		t.Fatal("empty ownership planning accessed storage", before, after)
 	}
 }

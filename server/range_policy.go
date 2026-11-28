@@ -140,6 +140,15 @@ func (r *rangeManager) placementCostTotals(before client.MapPatch, moving client
 	}
 	stores := r.sourceVolumes(rangePlan{Before: before, Moving: moving, Source: r.node})
 	if len(stores) == 0 {
+		// A running node with only its bootstrap metadata volume can own an
+		// initial, unbound empty data range. Its complete local inventory is
+		// positive absence evidence, unlike an unreachable or missing pinned
+		// owner. Moving that empty range lets its first write use a peer disk.
+		b, e := r.server.Bucket(volume.ID(before.Bucket))
+		parent := before.Entries[0]
+		if e == nil && b != nil && volume.ID(before.Bucket) != systemBucket && r.server.system != nil && len(r.server.quotaVolumes()) == 0 && parent.Runtime == (client.ID{}) && len(parent.Locations) == 1 && parent.Locations[0].Node == r.node && parent.Locations[0].Volume == (client.ID{}) {
+			return 0, 0, 0, nil
+		}
 		return 0, 0, 0, fail(503, "source storage accounting is unavailable")
 	}
 	scope := volume.AccountingRange{Bucket: volume.ID(before.Bucket), Start: volume.ObjectID(moving.Start), PrefixBits: moving.PrefixBits}
