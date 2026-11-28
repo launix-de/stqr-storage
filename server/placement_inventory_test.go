@@ -153,7 +153,6 @@ func TestPlacementInventoryYieldsVolumeToQueuedWriter(t *testing.T) {
 
 func TestPlacementEstimatesUseRAMWithoutIO(t *testing.T) {
 	r, v, _, p, d := placementInventoryFixture(t)
-	weights := r.placementWeights(r.server.placement.Load(), map[client.ID]BucketDescription{p.Bucket: d})
 	for _, bits := range []uint16{0, 1, 8, 32, 256} {
 		shape := placementShape{bucket: p.Bucket, bits: bits, copies: 1}
 		for _, change := range []bool{false, true} {
@@ -164,10 +163,9 @@ func TestPlacementEstimatesUseRAMWithoutIO(t *testing.T) {
 				goal.Compression = "gzip"
 				next.DesiredPolicy = &goal
 			}
-			r.measurements.Store(rangeMetricKey{shape.bucket, shape.start, shape.bits}, placementMeasurement{at: time.Now().Add(-time.Hour)})
 			before := v.IOStats()
 			for i := 0; i < 20; i++ {
-				m, ok := r.measuredPlacement(shape, p.Entries[0], next, weights)
+				m, ok := r.measuredPlacement(shape, p.Entries[0])
 				if !ok || m.cost == 0 || !m.estimateOnly {
 					t.Fatal("missing RAM estimate", bits, change, m, ok)
 				}
@@ -188,10 +186,9 @@ func TestPlacementEstimatesUseRAMWithoutIO(t *testing.T) {
 }
 
 func TestPlacementEstimatesRefreshFromMutationAccounting(t *testing.T) {
-	r, v, _, p, d := placementInventoryFixture(t)
-	weights := r.placementWeights(r.server.placement.Load(), map[client.ID]BucketDescription{p.Bucket: d})
+	r, v, _, p, _ := placementInventoryFixture(t)
 	shape := placementShape{bucket: p.Bucket, copies: 1}
-	first, ok := r.measuredPlacement(shape, p.Entries[0], d, weights)
+	first, ok := r.measuredPlacement(shape, p.Entries[0])
 	if !ok {
 		t.Fatal("unknown initial accounting")
 	}
@@ -205,7 +202,7 @@ func TestPlacementEstimatesRefreshFromMutationAccounting(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := v.IOStats()
-	second, ok := r.measuredPlacement(shape, p.Entries[0], d, weights)
+	second, ok := r.measuredPlacement(shape, p.Entries[0])
 	if !ok || second.cost <= first.cost {
 		t.Fatal("ignored committed accounting", first.cost, second.cost, ok)
 	}
@@ -214,19 +211,19 @@ func TestPlacementEstimatesRefreshFromMutationAccounting(t *testing.T) {
 	}
 	// A missing projection does not erase the exact maintained volume source.
 	r.server.quotaUsage.Store(nil)
-	if current, known := r.measuredPlacement(shape, p.Entries[0], d, weights); !known || current.cost != second.cost {
+	if current, known := r.measuredPlacement(shape, p.Entries[0]); !known || current.cost != second.cost {
 		t.Fatal("discarded authoritative range counters", current, known)
 	}
 	// Losing the actual source is unknown, never a zero-byte placement offer.
 	delete(r.server.volumes, v.Identity().VolumeID.String())
-	if _, ok = r.measuredPlacement(shape, p.Entries[0], d, weights); ok {
+	if _, ok = r.measuredPlacement(shape, p.Entries[0]); ok {
 		t.Fatal("missing storage fabricated as zero")
 	}
 
 }
 
 func TestPlacementEstimatesNormalizeSplitRanges(t *testing.T) {
-	r, v, _, p, d := placementInventoryFixture(t)
+	r, v, _, p, _ := placementInventoryFixture(t)
 	left, right := p.Entries[0], p.Entries[0]
 	left.PrefixBits, right.PrefixBits = 1, 1
 	right.Start[0] = 128
@@ -236,11 +233,10 @@ func TestPlacementEstimatesNormalizeSplitRanges(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.server.placement.Store(image)
-	weights := r.placementWeights(image, map[client.ID]BucketDescription{p.Bucket: d})
 	before := v.IOStats()
 	var sum uint64
 	for _, entry := range p.Entries {
-		m, ok := r.measuredPlacement(placementShape{bucket: p.Bucket, start: entry.Start, bits: 1, copies: 1}, entry, d, weights)
+		m, ok := r.measuredPlacement(placementShape{bucket: p.Bucket, start: entry.Start, bits: 1, copies: 1}, entry)
 		if !ok || m.cost == 0 {
 			t.Fatal("split lacks aggregate estimate", m, ok)
 		}
@@ -283,12 +279,7 @@ func TestPlacementIdlePlanningDoesNotReadStorage(t *testing.T) {
 		}
 		before := v.IOStats()
 		for i := 0; i < 3; i++ {
-			r.measurements.Range(func(key, value any) bool {
-				m := value.(placementMeasurement)
-				m.at = time.Now().Add(-time.Hour)
-				r.measurements.Store(key, m)
-				return true
-			})
+
 			m := r.buildPlacementTargets("", []BucketDescription{next})
 			if m == nil {
 				t.Fatal("target planner skipped fixture")

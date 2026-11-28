@@ -50,6 +50,14 @@ func TestPlacementImproveUnboundDaemon(t *testing.T) {
 	for i := byte(0); i < 11; i++ {
 		put(hot, fixed.ID(), i)
 	}
+	// Apparent utilization imbalance is not a hardware bottleneck. Require an
+	// actual lazy free-space deficit before consolidating this valid cohort.
+	for i := byte(11); hot.Stats().AdmissionFreePhysical >= hot.Stats().CapacityPhysical/10; i++ {
+		if i == 32 {
+			t.Fatal("fixture did not reach real headroom pressure")
+		}
+		put(hot, fixed.ID(), i)
+	}
 	m = s.scopes.buildPlacementTargets(group.String(), s.bucketSnapshots())
 	p, ok := s.scopes.nextPlacementTarget(m)
 	if !ok || p.Volume != cold.Identity().VolumeID {
