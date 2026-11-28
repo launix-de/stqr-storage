@@ -391,12 +391,18 @@ func (v *Volume) restoreOptionalCandidate(anchor []byte) (err error) {
 // aggregate cache. Unknown range rows may be omitted by the eventual encoder,
 // so charging every registered row is conservative without scanning it.
 func (v *Volume) projectedWritebackAccountingBytes(all, owned map[ID]bucketAllocation) uint64 {
-	if v.accountCachePath == "" || !v.accountManaged.Load() || !v.accountReady.Load() || all == nil || owned == nil || !v.accountOwnerKnown {
+	if !v.accountReady.Load() {
+		return 0
+	}
+	return v.writebackAccountingSnapshotBytes(all, owned, v.rangeAccounting)
+}
+func (v *Volume) writebackAccountingSnapshotBytes(all, owned map[ID]bucketAllocation, ranges *accountingRangeIndex) uint64 {
+	if v.accountCachePath == "" || !v.accountManaged.Load() || all == nil || owned == nil || !v.accountOwnerKnown {
 		return 0
 	}
 	bytes := uint64(accountingCacheHeader+sha256.Size) + uint64(2*len(all))*accountingCacheEntry
-	if v.rangeAccounting != nil {
-		bytes += 8 + uint64(len(v.rangeAccounting.rows))*accountingRangeCacheEntry
+	if ranges != nil {
+		bytes += 8 + uint64(len(ranges.rows))*accountingRangeCacheEntry
 	}
 	return bytes
 }
@@ -419,6 +425,13 @@ func (v *Volume) reserveWritebackAccountingRows(additional int) error {
 		if v.rangeAccounting == nil {
 			bytes += 8
 		}
+	}
+	return v.reserveWritebackAccountingBytes(bytes)
+}
+func (v *Volume) reserveWritebackAccountingBytes(bytes uint64) error {
+	g := v.deferred
+	if g == nil || g.store.noSpill || bytes == 0 {
+		return nil
 	}
 	t := v.transaction()
 	defer t.close()

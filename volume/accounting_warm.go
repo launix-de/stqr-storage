@@ -148,6 +148,13 @@ func (v *Volume) warmAccountingPages(ctx context.Context) error {
 		v.mu.Unlock()
 		return ErrBusy
 	}
+	// A cold/admin census may introduce many newly known aggregate rows.
+	// Reserve their optional witness before publishing readiness, just like a
+	// foreground transaction; failed bootstrap must not doom accepted data.
+	if err := v.reserveWritebackAccountingBytes(v.writebackAccountingSnapshotBytes(p.all, p.owned, p.ranges)); err != nil {
+		v.mu.Unlock()
+		return err
+	}
 	v.accounting, v.owned, v.rangeAccounting = p.all, p.owned, p.ranges
 	v.accountReady.Store(true)
 	v.accountProgress = nil

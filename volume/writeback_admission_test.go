@@ -3,6 +3,7 @@ package volume
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"reflect"
 	"strings"
@@ -195,4 +196,57 @@ func TestOptionalWritebackPredicateGrowthReservesBeforePublish(t *testing.T) {
 		t.Fatal("predicate recovery scanned or invented counters")
 	}
 	mustGet(t, r, testKey(2), payload)
+}
+
+func TestOptionalWritebackColdAccountingCannotStealAdmittedWitness(t *testing.T) {
+	d := &writebackTestIO{crashIO: newCrash(4 << 20)}
+	v, e := Format(d, FormatOptions{Class: SSD})
+	if e != nil {
+		t.Fatal(e)
+	}
+	payload := bytes.Repeat([]byte{0xab}, (4<<20)-(192<<10))
+	if _, e = testPut(v, testKey(1), payload, Options{Accepted: true}); e != nil {
+		t.Fatal(e)
+	}
+	if ready, e := v.ConfigureAccounting(AccountingOptions{CachePath: t.TempDir() + "/c", Stamp: writebackGrowthStamp(2000)}); e != nil || ready {
+		t.Fatal("cold bootstrap fixture", ready, e)
+	}
+	before := v.Header()
+	syncs := d.syncs
+	if e = v.WarmAccounting(context.Background()); !errors.Is(e, ErrFull) {
+		t.Fatal("bootstrap must reserve before publishing", e)
+	}
+	if v.AccountingReady() || v.Header() != before || v.accounting != nil || v.owned != nil {
+		t.Fatal("partial bootstrap became authoritative")
+	}
+	fact, e := v.CloseWithWritebackToken(ID{6})
+	if e != nil || !fact.Complete || d.syncs != syncs {
+		t.Fatal("bootstrap doomed admitted payload", fact, e)
+	}
+	r, e := Open(d, OpenOptions{})
+	if e != nil {
+		t.Fatal(e)
+	}
+	mustGet(t, r, testKey(1), payload)
+}
+
+func TestOptionalWritebackLiveUnknownPredicatePreservesKnownQuota(t *testing.T) {
+	v, name, path, _ := accountingCacheFixture(t)
+	if _, e := testPut(v, testKey(2030), []byte("accepted"), Options{Accepted: true}); e != nil {
+		t.Fatal(e)
+	}
+	before := accountingUsage(t, v)
+	key, stamp := v.accountOwnerKey, v.ownerStamp
+	if _, e := v.ConfigureAccounting(AccountingOptions{CachePath: path, Stamp: cacheOwnershipStamp(99), Include: cacheInclude}); !errors.Is(e, ErrRangeAccountingUnknown) {
+		t.Fatal("unknown live predicate requires census", e)
+	}
+	if !v.AccountingReady() || v.accountOwnerKey != key || v.ownerStamp != stamp || !reflect.DeepEqual(accountingUsage(t, v), before) {
+		t.Fatal("known quota/predicate was discarded")
+	}
+	if e := v.Close(); e != nil {
+		t.Fatal(e)
+	}
+	v = reopenAccountingFile(t, name)
+	defer v.Close()
+	mustGet(t, v, testKey(2030), []byte("accepted"))
 }

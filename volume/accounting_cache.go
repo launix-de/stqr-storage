@@ -106,6 +106,11 @@ func (v *Volume) ConfigureAccounting(o AccountingOptions) (ready bool, err error
 			v.accountReady.Store(true)
 		}
 	}
+	if priorReady && v.deferred != nil && !v.accountReady.Load() {
+		// A live configuration change cannot discard maintained quota facts or
+		// demand a fresh object census to repair an unknown predicate.
+		return false, ErrRangeAccountingUnknown
+	}
 	if v.accountReady.Load() {
 		// Startup configures ownership before and after replaying range journals.
 		// Exact cached scopes are facts, not permissions. Retain them through
