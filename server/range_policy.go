@@ -156,17 +156,6 @@ func (r *rangeManager) placementCostTotals(before client.MapPatch, moving client
 	return
 }
 
-func placementCostShare(total uint64, share float64) uint64 {
-	if share >= 1 || total == 0 {
-		return total
-	}
-	estimate := math.Ceil(float64(total) * share)
-	if estimate >= float64(total) {
-		return total
-	}
-	return uint64(estimate)
-}
-
 func (r *rangeManager) policyPlacementCost(before client.MapPatch, moving client.RangeEntry, target client.ID, destination volume.ID, codec volume.Compression, retained ...map[volume.ID]uint64) (uint64, uint64, error) {
 	byVolume := make(map[volume.ID]uint64)
 	physical, logical, count, err := r.placementCostTotals(before, moving, byVolume)
