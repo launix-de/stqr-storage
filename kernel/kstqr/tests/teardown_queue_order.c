@@ -17,17 +17,25 @@ static struct ks_fs root,lower;
 static struct workqueue_struct reads,references;
 static struct work_struct cleanup;
 static bool read_pending,retirement_pending,orphans_stopped,cache_closed,lower_closed,freed;
-static unsigned retired,invalidations_stopped;
+static unsigned retired,invalidations_stopped,waiting_cleared;
 static void assert_transport(void){for(unsigned i=0;i<KS_RPC_SLOTS;i++)REQUIRE(root.rpc[i].alive,"RPC_CLOSED_BEFORE_REFERENCE_RETIREMENT");}
 static bool queue_work(struct workqueue_struct *q,struct work_struct *w){REQUIRE(q&&q->alive&&q->kind==2,"READ_PRODUCER_REQUIRES_REFERENCE_QUEUE");REQUIRE(w==&cleanup,"wrong_cleanup");retirement_pending=true;return true;}
 static void destroy_workqueue(struct workqueue_struct *q){
- REQUIRE(q&&q->alive&&root.stopping&&orphans_stopped,"queue_destroy_before_quiescence");
+ REQUIRE(q&&q->alive&&root.stopping&&orphans_stopped&&waiting_cleared==1,"queue_destroy_before_quiescence");
  if(root.lower)REQUIRE(root.lower->stopping,"lower_not_stopping");
  if(q->kind==1&&read_pending){assert_transport();REQUIRE(!cache_closed,"cache_closed_before_read_drain");queue_work(root.reference_queue,&cleanup);read_pending=false;}
  if(q->kind==2){REQUIRE(!read_pending,"REFERENCE_DRAIN_PRECEDED_READ_PRODUCER");assert_transport();if(retirement_pending){retired++;retirement_pending=false;}}
  q->alive=false;
 }
 static void cancel_delayed_work_sync(struct delayed_work *w){REQUIRE(w==&root.orphan_work&&root.stopping,"orphan_stop_order");orphans_stopped=true;}
+/* The orphan worker must be quiesced before its parked waiters are freed,
+ * while mount/transport/retirement queues are still alive. Actual wait-set
+ * behavior is covered separately by orphan_wake.c. */
+static void ks_orphan_clear_waiting(struct ks_fs *f){
+ REQUIRE(f==&root&&f->stopping&&orphans_stopped,"waiting_clear_before_worker_stop");
+ REQUIRE(!waiting_cleared&&!cache_closed&&reads.alive,"waiting_clear_after_mount_teardown");
+ assert_transport();waiting_cleared++;
+}
 static void ks_cache_stop(struct ks_fs *f){REQUIRE(f==&root&&!read_pending&&!retirement_pending&&!reads.alive&&!references.alive,"cache_close_before_queue_drain");assert_transport();cache_closed=true;}
 static void stqr_fence_close(void *fence){(void)fence;REQUIRE(cache_closed,"fence_close_before_cache");}
 static void cancel_work_sync(struct work_struct *w){REQUIRE(w==&root.invalidation_work&&root.stopping,"invalidation_stop_order");invalidations_stopped++;}
@@ -45,7 +53,7 @@ int main(int argc,char **argv){
  for(unsigned i=0;i<KS_RPC_SLOTS;i++)root.rpc[i].alive=true;
  read_pending=mode!=2;retirement_pending=false;struct super_block sb={.s_fs_info=&root};
  ks_put_super(&sb);
- REQUIRE(!sb.s_fs_info&&freed&&!read_pending&&!retirement_pending&&retired==(mode==2?0u:1u),"unfinished_teardown");
+ REQUIRE(!sb.s_fs_info&&freed&&waiting_cleared==1&&!read_pending&&!retirement_pending&&retired==(mode==2?0u:1u),"unfinished_teardown");
  ks_put_super(&sb); /* Idempotent missing-private-state path. */
  puts("KSTQR_TEARDOWN_QUEUE_PASS read_final_fput_before_reference_drain");return 0;
 }
