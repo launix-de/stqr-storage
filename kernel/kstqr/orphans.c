@@ -1,5 +1,99 @@
 // SPDX-License-Identifier: GPL-3.0-only
 /* Same STFS/STOL orphan queue as client/filesystem_open.go. */
+/* Advisory wake index: only IDs already observed busy in the existing orphan
+ * queue. It never authorizes deletion. Missing entries/allocation failures and
+ * remote releases are covered by the worker's existing HZ retry. */
+struct ks_orphan_waiter {
+	struct hlist_node hash;
+	stqr_object_id id;
+};
+static u32 orphan_wait_key(stqr_object_id id)
+{
+	u32 key;
+	memcpy(&key, id.bytes, sizeof(key));
+	return key;
+}
+static struct ks_orphan_waiter *orphan_wait_find(struct ks_fs *f, stqr_object_id id)
+{
+	struct ks_orphan_waiter *w;
+	hash_for_each_possible(f->orphan_waiting, w, hash, orphan_wait_key(id))
+		if (!memcmp(w->id.bytes, id.bytes, sizeof(id.bytes)))
+			return w;
+	return NULL;
+}
+static void orphan_wait_set(struct ks_fs *f, stqr_object_id id, bool waiting)
+{
+	struct ks_orphan_waiter *fresh, *w;
+	spin_lock(&f->orphan_wait_lock);
+	w = orphan_wait_find(f, id);
+	if (!waiting && w) {
+		hash_del(&w->hash);
+		kfree(w);
+	}
+	spin_unlock(&f->orphan_wait_lock);
+	if (!waiting || w)
+		return;
+	/* Allocation may sleep: no index lock is held across it or storage I/O. */
+	fresh = kmalloc(sizeof(*fresh), GFP_NOFS);
+	if (!fresh)
+		return;
+	spin_lock(&f->orphan_wait_lock);
+	if (!orphan_wait_find(f, id)) {
+		fresh->id = id;
+		hash_add(f->orphan_waiting, &fresh->hash, orphan_wait_key(id));
+		fresh = NULL;
+	}
+	spin_unlock(&f->orphan_wait_lock);
+	kfree(fresh);
+}
+void ks_orphan_released(struct ks_fs *f, stqr_object_id id)
+{
+	bool waiting;
+	spin_lock(&f->orphan_wait_lock);
+	waiting = orphan_wait_find(f, id) != NULL;
+	spin_unlock(&f->orphan_wait_lock);
+	if (waiting)
+		ks_schedule_orphans(f);
+}
+void ks_orphan_clear_waiting(struct ks_fs *f)
+{
+	struct ks_orphan_waiter *w;
+	struct hlist_node *next;
+	unsigned bucket;
+	spin_lock(&f->orphan_wait_lock);
+	hash_for_each_safe(f->orphan_waiting, bucket, next, w, hash)
+	{
+		hash_del(&w->hash);
+		kfree(w);
+	}
+	spin_unlock(&f->orphan_wait_lock);
+}
+/* Queue membership can disappear on another client. Retire stale advisory IDs
+ * using the already-read sorted STOL body, never another storage traversal. */
+static void orphan_wait_prune(struct ks_fs *f, const u8 *ids, size_t count)
+{
+	struct ks_orphan_waiter *w;
+	struct hlist_node *next;
+	unsigned bucket;
+	spin_lock(&f->orphan_wait_lock);
+	hash_for_each_safe(f->orphan_waiting, bucket, next, w, hash)
+	{
+		size_t lo = 0, hi = count;
+		while (lo < hi) {
+			size_t mid = lo + (hi - lo) / 2;
+			int order = memcmp(ids + mid * 32, w->id.bytes, 32);
+			if (order < 0)
+				lo = mid + 1;
+			else
+				hi = mid;
+		}
+		if (lo == count || memcmp(ids + lo * 32, w->id.bytes, 32)) {
+			hash_del(&w->hash);
+			kfree(w);
+		}
+	}
+	spin_unlock(&f->orphan_wait_lock);
+}
 static int orphan_root(stqr_object_id *id)
 {
 	static const char domain[] = "STQR filesystem orphans v1";
@@ -249,12 +343,14 @@ int ks_collect_orphans(struct ks_fs *f, bool *pending)
 	}
 	err = orphan_snapshot(f, false, s, &body);
 	if (err == -ENOENT) {
+		ks_orphan_clear_waiting(f);
 		err = 0;
 		goto out;
 	}
 	if (err)
 		goto out;
 	size_t count = (body.n - 10) / 32;
+	orphan_wait_prune(f, body.p + 10, count);
 	size_t start = count ? f->orphan_cursor % count : 0;
 	size_t batch = min_t(size_t, count, 64);
 	*pending = batch < count;
@@ -263,6 +359,7 @@ int ks_collect_orphans(struct ks_fs *f, bool *pending)
 		size_t at = 10 + ((start + index) % count) * 32;
 		memcpy(id.bytes, body.p + at, 32);
 		err = collect_orphan(f, id);
+		orphan_wait_set(f, id, err == -EBUSY || err == -EAGAIN);
 		if (err == -EBUSY || err == -EAGAIN) {
 			*pending = true;
 			err = 0;
