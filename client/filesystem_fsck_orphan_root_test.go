@@ -57,4 +57,10 @@ func TestFilesystemFsckInterruptedSweepPreservesOrphanQueueGraph(t *testing.T) {
 	if _, actual, err := f.orphanSnapshot(ctx, false); err != nil || len(actual) != len(ids) {
 		t.Fatal("finished sweep damaged queue", err, len(actual))
 	}
+	for id, want := range map[ObjectID][]byte{indexID: index, dataID: body, filesystemOrphansID: encodeFSNode(node)} {
+		got, _, err := store.Get(ctx, id)
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatal("resumed sweep changed orphan queue graph", id, err)
+		}
+	}
 }
