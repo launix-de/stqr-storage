@@ -2,91 +2,135 @@
 package server
 
 import (
+	"bytes"
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
 )
 
-type rangeCostRow struct {
-	id                        volume.ObjectID
-	physical, receipts, count uint64
-	volume                    volume.ID
-}
-type rangeCostEstimate struct {
-	rows rangeCostRows
-	err  error
+type rangeAccountingReader interface {
+	QueryAccountingRange(volume.AccountingRange) (volume.AccountingRangeTotals, bool, error)
+	QueryAccountingRangeUsage(volume.AccountingRange, bool) (volume.BucketStorage, bool, error)
 }
 
-// One lazy metadata pass per candidate parent, shared by all binary refinements
-// and destinations. Retry records have their own index ordering, so scan them
-// once rather than once per child prefix. No payload is read for planning.
-func (r *rangeManager) rangeCosts(before client.MapPatch) (func(client.RangeEntry, *volume.ID) (uint64, uint64, error), func()) {
-	var estimate *rangeCostEstimate
-	measure := func(entry client.RangeEntry, onlyVolume *volume.ID) (uint64, uint64, error) {
-		if estimate == nil {
-			estimate = &rangeCostEstimate{}
-			parent := rangePlan{Before: before, Moving: before.Entries[0]}
-			for _, v := range r.sourceVolumes(parent) {
-				id := v.Identity().VolumeID
-				var after *volume.ObjectID
-				for {
-					if e := r.server.ctx.Err(); e != nil {
-						estimate.err = e
-						break
-					}
-					h, e := v.Open(false)
-					if e != nil {
-						estimate.err = e
-						break
-					}
-					records, e := parent.scanObjects(h, after, 128)
-					if e != nil {
-						h.Close()
-						estimate.err = e
-						break
-					}
-					if len(records) == 0 {
-						h.Close()
-						break
-					}
-					for _, record := range records {
-						n, e := h.AllocatedPhysical(record.Key)
-						if e != nil {
-							estimate.err = e
-							break
-						}
-						if e := estimate.rows.add(rangeCostRow{id: record.Key.Object, physical: n, count: 1, volume: id}); e != nil {
-							estimate.err = e
-							break
-						}
-					}
-					h.Close()
-					if estimate.err != nil {
-						break
-					}
-					last := records[len(records)-1].Key.Object
-					after = &last
-				}
-				if estimate.err == nil {
-					estimate.err = scanRangeRequests(r.server.ctx, v, func(record volume.RequestRecord) error {
-						if record.Key.Bucket == volume.ID(before.Bucket) && parent.contains(record.Key.Object) {
-							return estimate.rows.add(rangeCostRow{id: record.Key.Object, receipts: 512, volume: id})
-						}
-						return nil
-					})
-				}
-				if estimate.err != nil {
-					break
+func costAdd(a, b uint64) (uint64, error) {
+	if b > ^uint64(0)-a {
+		return 0, volume.ErrRange
+	}
+	return a + b, nil
+}
+
+func accountingAncestor(r volume.AccountingRange, bits uint16) volume.AccountingRange {
+	r.PrefixBits = bits
+	if bits < 256 {
+		at := int(bits / 8)
+		r.Start[at] &= byte(0xff << uint(8-bits%8))
+		for i := at + 1; i < len(r.Start); i++ {
+			r.Start[i] = 0
+		}
+	}
+	return r
+}
+
+func planningFraction(n uint64, bits uint16) uint64 {
+	if bits == 0 || n == 0 {
+		return n
+	}
+	if bits >= 64 {
+		return 1
+	}
+	q := n >> bits
+	if n&((uint64(1)<<bits)-1) != 0 {
+		q++
+	}
+	return q
+}
+
+// Cost is advisory scheduling information, never quota admission or proof that
+// a destination can store the selected records. An unobserved child uses the
+// known ancestor's mean hash density. The actual transfer still checks space
+// and seeds exact counters from its existing enumeration before publication.
+// Keep the ancestor record count as an upper bound for unknown children so an
+// estimate cannot declare a nonempty range to be empty or indivisible.
+func planningRangeCost(v rangeAccountingReader, scope volume.AccountingRange, reclaim bool) (uint64, uint64, error) {
+	if _, _, err := client.RangeEnd(client.ObjectID(scope.Start), scope.PrefixBits); err != nil {
+		return 0, 0, err
+	}
+	for bits := int(scope.PrefixBits); bits >= 0; bits-- {
+		parent := accountingAncestor(scope, uint16(bits))
+		total, known, err := v.QueryAccountingRange(parent)
+		if err != nil {
+			return 0, 0, err
+		}
+		if !known {
+			continue
+		}
+		records, err := costAdd(total.Ordinary.Records, total.Imported.Records)
+		if err != nil {
+			return 0, 0, err
+		}
+		var physical uint64
+		if reclaim {
+			for _, n := range []uint64{total.Ordinary.Payload, total.Ordinary.Metadata, total.Imported.Payload, total.Imported.Metadata} {
+				physical, err = costAdd(physical, n)
+				if err != nil {
+					return 0, 0, err
 				}
 			}
+		} else {
+			usage, exact, e := v.QueryAccountingRangeUsage(parent, false)
+			if e != nil {
+				return 0, 0, e
+			}
+			if !exact {
+				continue
+			}
+			physical = usage.Physical
 		}
-		if estimate.err != nil {
-			return 0, 0, estimate.err
-		}
-		return estimate.rows.measure(entry, onlyVolume)
+		return planningFraction(physical, scope.PrefixBits-uint16(bits)), records, nil
 	}
-	return measure, func() {
-		if estimate != nil {
-			estimate.rows.close()
+	return 0, 0, volume.ErrAccountingNotReady
+}
+
+// Placement reads maintained aggregate counters only. It never builds an object
+// directory in RAM, spills a scratch index, or scans metadata/receipts to plan.
+func (r *rangeManager) rangeCosts(before client.MapPatch) (func(client.RangeEntry, *volume.ID) (uint64, uint64, error), func()) {
+	measure := func(entry client.RangeEntry, onlyVolume *volume.ID) (uint64, uint64, error) {
+		if err := r.server.ctx.Err(); err != nil {
+			return 0, 0, err
 		}
+		if len(before.Entries) != 1 {
+			return 0, 0, volume.ErrRange
+		}
+		parent := before.Entries[0]
+		if _, _, err := client.RangeEnd(entry.Start, entry.PrefixBits); err != nil {
+			return 0, 0, err
+		}
+		end, toEnd, err := client.RangeEnd(parent.Start, parent.PrefixBits)
+		if err != nil || entry.PrefixBits < parent.PrefixBits || bytes.Compare(entry.Start[:], parent.Start[:]) < 0 || !toEnd && bytes.Compare(entry.Start[:], end[:]) >= 0 {
+			return 0, 0, volume.ErrRange
+		}
+		var physical, records uint64
+		for _, v := range r.sourceVolumes(rangePlan{Before: before, Moving: parent}) {
+			if onlyVolume != nil && v.Identity().VolumeID != *onlyVolume {
+				continue
+			}
+			n, count, e := planningRangeCost(v, volume.AccountingRange{Bucket: volume.ID(before.Bucket), Start: volume.ObjectID(entry.Start), PrefixBits: entry.PrefixBits}, onlyVolume != nil)
+			if e != nil {
+				return 0, 0, e
+			}
+			physical, e = costAdd(physical, n)
+			if e != nil {
+				return 0, 0, e
+			}
+			records, e = costAdd(records, count)
+			if e != nil {
+				return 0, 0, e
+			}
+		}
+		if onlyVolume == nil {
+			physical, err = costAdd(physical, 64<<10)
+		}
+		return physical, records, err
 	}
+	return measure, func() {}
 }
