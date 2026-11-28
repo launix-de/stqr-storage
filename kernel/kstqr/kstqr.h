@@ -40,6 +40,10 @@ struct ks_directory_proof {
 	struct ks_cache_stamp root, lower;
 	stqr_object_id lower_id;
 	bool valid, has_lower;
+	/* Attribute-only certification of this directory's exact STOM row. Name
+	 * bindings still depend on the complete root proof above. */
+	bool attrs_valid, row_present;
+	u8 row_digest[32];
 };
 struct ks_node {
 	const struct ks_directory_proof *directory_proof;
@@ -132,6 +136,8 @@ static inline struct ks_inode *KS_I(struct inode *i)
 	return container_of(i, struct ks_inode, inode);
 }
 bool ks_cache_stamp(struct ks_fs *, stqr_object_id, const stqr_info *, struct ks_cache_stamp *);
+bool ks_cache_stamp_bytes(struct ks_fs *, stqr_object_id, const stqr_info *,
+                          const void *, size_t, struct ks_cache_stamp *);
 bool ks_cache_stamp_current(struct ks_fs *, stqr_object_id, const struct ks_cache_stamp *);
 int ks_checkpoint(struct ks_fs *);
 int ks_cache_fence_add(struct ks_fs *, stqr_fence *);
@@ -140,6 +146,8 @@ int ks_plain_snapshot(struct ks_fs *, stqr_object_id, struct ks_snapshot *);
 int ks_overlay_lookup(struct ks_fs *, stqr_object_id, const char *, stqr_object_id *,
 		      struct ks_directory_proof *);
 int ks_overlay_snapshot(struct ks_fs *, stqr_object_id, struct ks_snapshot *);
+int ks_overlay_refresh_directory_attrs(struct ks_fs *, stqr_object_id,
+	const struct ks_directory_proof *, struct ks_directory_proof *);
 int ks_overlay_initialize(struct ks_fs *, const char *);
 int ks_overlay_validate_policy(struct ks_fs *, const char *);
 int ks_overlay_check_write(struct ks_fs *, stqr_object_id);

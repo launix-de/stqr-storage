@@ -6,6 +6,7 @@
 static int ov_lower_reference_attr(struct ks_node *, stqr_id, struct buf *);
 struct ov_dir {
 	stqr_object_id id, lower;
+	u8 row_digest[32];
 	bool opaque, metadata;
 	struct ks_node node;
 	struct buf image;
@@ -15,6 +16,9 @@ struct ov_dir {
 struct ks_overlay_state {
 	refcount_t refs;
 	stqr_info info;
+	/* Immutable decoded state only; mutable edit clones never inherit this. */
+	struct ks_cache_stamp root_stamp;
+	bool root_stamp_valid;
 	struct buf root_head;
 	char **policy;
 	unsigned policies;
@@ -192,6 +196,7 @@ static int ov_decode(const void *raw, size_t length, struct ks_overlay_state **o
 		goto fail;
 	}
 	for (unsigned i = 0; i < count; i++) {
+		size_t row_start = b.pos;
 		struct ov_dir *d = sq_alloc(sizeof(*d));
 		const u8 *p;
 		size_t n;
@@ -255,6 +260,11 @@ static int ov_decode(const void *raw, size_t length, struct ks_overlay_state **o
 			if (p)
 				memcpy(d->entries[j].id.bytes, p, 32);
 		}
+		/* Hash the already validated canonical row once, including its exact
+		 * metadata, lower identity, flags and name bindings. No old map is pinned. */
+		err = sq_hash(256, b.p + row_start, b.pos - row_start, d->row_digest);
+		if (err)
+			goto fail;
 	}
 	if (done(&b) || !ov_find(s, ks_root_id) || ov_find(s, ks_root_id)->node.removed) {
 		err = -EUCLEAN;
@@ -297,6 +307,26 @@ static int ov_encode(struct ks_overlay_state *s, struct buf *b)
 	}
 	return b->err;
 }
+/* Retain under the overlay lock, then validate coverage without nesting locks.
+ * The immutable state/proof stays alive even if another reader replaces it.
+ * A changed cursor (including equal replacement bytes), eviction, or loss of
+ * subscription coverage takes the ordinary guarded snapshot path. */
+static struct ks_overlay_state *ov_cached_state(struct ks_fs *f)
+{
+	struct ks_overlay_state *s;
+	mutex_lock(&f->overlay_cache_lock);
+	s = f->overlay_state;
+	if (s && s->immutable && s->root_stamp_valid)
+		refcount_inc(&s->refs);
+	else
+		s = NULL;
+	mutex_unlock(&f->overlay_cache_lock);
+	if (s && !ks_cache_stamp_current(f, ks_root_id, &s->root_stamp)) {
+		ov_put(s);
+		s = NULL;
+	}
+	return s;
+}
 static int ov_state_once(struct ks_fs *f, struct ks_overlay_state **out)
 {
 	struct ks_snapshot root = {0};
@@ -308,6 +338,11 @@ static int ov_state_once(struct ks_fs *f, struct ks_overlay_state **out)
 	void *data = NULL;
 	struct ks_overlay_state *s = NULL;
 	int err;
+	s = ov_cached_state(f);
+	if (s) {
+		*out = s;
+		return 0;
+	}
 	// Resolve the same STFL/STFT intent as ordinary inode readers. A read-only
 	// mount observes committed redo virtually; a writer can finish the intent.
 	err = ks_plain_snapshot(f, ks_root_id, &root);
@@ -396,6 +431,10 @@ static int ov_state_once(struct ks_fs *f, struct ks_overlay_state **out)
 		ov_put(s);
 		goto done;
 	}
+	/* Capture only after payload, transaction guard, and decode validation.
+	 * Failure leaves an ordinary snapshot, never an optimistic certificate. */
+	s->root_stamp_valid = ks_cache_stamp_bytes(f, ks_root_id, &info,
+						 raw.p, raw.n, &s->root_stamp);
 	mutex_lock(&f->overlay_cache_lock);
 	struct ks_overlay_state *old = f->overlay_state;
 	f->overlay_state = s;
@@ -418,6 +457,36 @@ static int ov_state(struct ks_fs *f, struct ks_overlay_state **out)
 	}
 	return -EAGAIN;
 }
+/* A sibling edit replaces the global STOM head but does not change this
+ * directory's attributes or encoded size when its own row and lower directory
+ * remain identical. Upgrade only the inode attribute proof; lookup/readdir
+ * retain the existing complete namespace and cross-directory alias checks. */
+int ks_overlay_refresh_directory_attrs(struct ks_fs *f, stqr_object_id id,
+	const struct ks_directory_proof *before, struct ks_directory_proof *after)
+{
+	struct ks_overlay_state *state;
+	struct ov_dir *d;
+	int err;
+	if (!before->valid || !before->attrs_valid)
+		return 0;
+	err = ov_state(f, &state);
+	if (err)
+		return err;
+	d = ov_find(state, id);
+	if (before->row_present != (d != NULL) ||
+	    (d && (d->node.removed || memcmp(before->row_digest, d->row_digest, 32))) ||
+	    (before->has_lower &&
+	     (!eqid(before->lower_id, d ? d->lower : id) ||
+	      !ks_cache_stamp_current(f->lower, before->lower_id, &before->lower)))) {
+		ov_put(state);
+		return 0;
+	}
+	*after = *before;
+	err = ks_cache_stamp(f, ks_root_id, &state->info, &after->root) ? 1 : 0;
+	ov_put(state);
+	return err;
+}
+
 static int ov_edit(struct ks_fs *f, struct ks_overlay_state **out)
 {
 	struct ks_overlay_state *base, *s = NULL;
@@ -895,6 +964,10 @@ static int ov_snapshot(struct ks_fs *f, struct ks_overlay_state *state, stqr_obj
 		     ks_cache_stamp(f->lower, directory_proof.lower_id, &lower_info,
 				    &directory_proof.lower));
 		if (directory_proof.valid) {
+			directory_proof.attrs_valid = true;
+			directory_proof.row_present = d != NULL;
+			if (d)
+				memcpy(directory_proof.row_digest, d->row_digest, 32);
 			out->directory_proof =
 			    kmemdup(&directory_proof, sizeof(directory_proof), GFP_NOFS);
 			out->node.directory_proof = out->directory_proof;
@@ -921,28 +994,17 @@ done:
 static int ks_overlay_snapshot_cached(struct ks_fs *f, stqr_object_id id,
 				     struct ks_snapshot *out)
 {
-	struct ks_snapshot root = {0};
-	struct ks_overlay_state *state = NULL;
+	struct ks_overlay_state *state;
 	int err = -ENODATA;
 	memset(out, 0, sizeof(*out));
-	if (ks_cache_peek(f, ks_root_id, &root.raw, &root.raw_len, &root.info))
-		return err;
-	mutex_lock(&f->overlay_cache_lock);
-	state = f->overlay_state;
-	if (state && state->root_head.n == root.raw_len &&
-	    !memcmp(state->root_head.p, root.raw, root.raw_len) &&
-	    !memcmp(state->info.runtime.bytes, root.info.runtime.bytes, 16))
-		refcount_inc(&state->refs);
-	else
-		state = NULL;
-	mutex_unlock(&f->overlay_cache_lock);
+	state = ov_cached_state(f);
 	if (!state || ov_find(state, id))
 		goto done;
-	if (!ov_upper_ref(state, id) && ov_absent(f, id, root.info.proof)) {
+	if (!ov_upper_ref(state, id) && ov_absent(f, id, state->info.proof)) {
 		err = ks_plain_snapshot_cached(f->lower, id, out);
 		if (!err) {
 			out->node.inherited = true;
-			out->node.upper_absent = root.info.proof;
+			out->node.upper_absent = state->info.proof;
 		}
 	} else
 		err = ks_plain_snapshot_cached(f, id, out);
@@ -952,7 +1014,6 @@ static int ks_overlay_snapshot_cached(struct ks_fs *f, stqr_object_id id,
 		ks_snapshot_free(out);
 done:
 	ov_put(state);
-	ks_snapshot_free(&root);
 	return err;
 }
 int ks_overlay_snapshot(struct ks_fs *f, stqr_object_id id, struct ks_snapshot *out)

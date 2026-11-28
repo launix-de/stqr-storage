@@ -54,7 +54,7 @@ func (r *rangeManager) placementWeights(image *placementImage, buckets map[clien
 // Missing statistics mean unknown, not an empty range. No cache miss or timer
 // is permission to census object, request or replica indexes. Exact inventory
 // belongs to execution of a selected map difference, not optimization scoring.
-func (r *rangeManager) measuredPlacement(shape placementShape, entry client.RangeEntry, d BucketDescription, weights map[placementWeightKey]float64) (placementMeasurement, bool) {
+func (r *rangeManager) measuredPlacement(shape placementShape, entry client.RangeEntry, d BucketDescription, _ map[placementWeightKey]float64) (placementMeasurement, bool) {
 	key := rangeMetricKey{shape.bucket, shape.start, shape.bits}
 	var prior placementMeasurement
 	if value, ok := r.measurements.Load(key); ok {
@@ -64,37 +64,12 @@ func (r *rangeManager) measuredPlacement(shape placementShape, entry client.Rang
 	if !ok {
 		return placementMeasurement{}, false
 	}
-	usage := r.server.quotaUsage.Load()
-	if usage == nil {
-		return placementMeasurement{}, false
-	}
 	measurement := placementMeasurement{epoch: entry.OwnerEpoch, policy: entry.PolicyVersion, codec: bucketCodec(d.Policy), at: time.Now(), retained: make(map[volume.ID]uint64), estimateOnly: true}
-	stores := r.sourceVolumes(rangePlan{Before: before, Moving: entry, Source: r.node})
-	if len(stores) == 0 {
+	cost, _, _, err := r.placementCostTotals(before, entry, measurement.retained)
+	if err != nil {
 		return placementMeasurement{}, false
 	}
-	for _, store := range stores {
-		id := store.Identity().VolumeID
-		rows, known := usage.volumes[id]
-		if !known {
-			return placementMeasurement{}, false
-		}
-		total := sortedStoragePhysical(rows, volume.ID(shape.bucket))
-		weight := weights[placementWeightKey{shape.bucket, id}]
-		if weight <= 0 {
-			return placementMeasurement{}, false
-		}
-		share := math.Min(1, math.Ldexp(1, -int(shape.bits))/weight)
-		n := total
-		if share < 1 && total > 0 {
-			estimate := math.Ceil(float64(total) * share)
-			if estimate < float64(total) {
-				n = uint64(estimate)
-			}
-		}
-		measurement.cost = addCapacity(measurement.cost, n)
-		measurement.retained[id] = n
-	}
+	measurement.cost = cost
 	return r.storePlacementMeasurement(key, prior, measurement), true
 }
 

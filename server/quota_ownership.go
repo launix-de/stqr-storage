@@ -15,6 +15,7 @@ import (
 type quotaOwnershipStamp struct {
 	node, volume volume.ID
 	placement    *placementImage
+	activity     *rangeActivity
 	view         *systemView
 	legacy       uint64
 	general      bool
@@ -106,6 +107,9 @@ func (s *Server) quotaOwnership(v *volume.Volume) quotaOwnershipStamp {
 	general := managed != nil && !managed.config.RecoveryOnly
 	s.mu.RUnlock()
 	stamp := quotaOwnershipStamp{node: node, volume: id, placement: image, view: view, general: general, standalone: s.controller == nil}
+	if s.scopes != nil {
+		stamp.activity = s.scopes.activity.Load()
+	}
 	if s.controller == nil {
 		s.mu.RLock()
 		stamp.legacy = s.cfg.Generation
@@ -128,7 +132,16 @@ func (stamp quotaOwnershipStamp) includesRecord(k volume.Key, imported bool) boo
 		return false
 	}
 	entry, known := stamp.placement.lookup(client.ID(k.Bucket), client.ObjectID(k.Object))
-	if !known || entry.State == 4 || entry.State == 5 || len(entry.Locations) == 0 {
+	if !known {
+		return false
+	}
+	return stamp.includesEntry(k, imported, entry)
+}
+
+// The plan preflight uses exactly the same authority predicate before any map
+// publication, including unpinned recovery cohorts and imported shadow bytes.
+func (stamp quotaOwnershipStamp) includesEntry(k volume.Key, imported bool, entry client.RangeEntry) bool {
+	if entry.State == 4 || entry.State == 5 || len(entry.Locations) == 0 {
 		return false
 	}
 	if len(entry.Locations) > 1 {

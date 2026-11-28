@@ -135,64 +135,34 @@ func (r *rangeManager) planPolicyPlacement(description BucketDescription, draini
 // estimate. Only the selected transfer reads records as it actually copies them;
 // destination admission remains authoritative and rejects insufficient storage.
 func (r *rangeManager) placementCostTotals(before client.MapPatch, moving client.RangeEntry, retained ...map[volume.ID]uint64) (physical, logical, count uint64, err error) {
-	b, e := r.server.Bucket(volume.ID(before.Bucket))
-	if e != nil {
-		return 0, 0, 0, e
+	if err = validatePlanningRange(before, moving); err != nil {
+		return
 	}
-	image := r.server.placement.Load()
-	usage := r.server.quotaUsage.Load()
-	if image == nil || usage == nil {
-		return 0, 0, 0, fail(503, "placement accounting is unavailable")
-	}
-	weights := r.placementWeights(image, map[client.ID]BucketDescription{before.Bucket: b.storageDescription()})
-	// Account every authoritative source, including a retained destination.
-	// Excluding that destination here would erase in-place codec growth and
-	// make a wholly unavailable source indistinguishable from an empty range.
-	p := rangePlan{Before: before, Moving: moving, Source: r.node}
-	stores := r.sourceVolumes(p)
+	stores := r.sourceVolumes(rangePlan{Before: before, Moving: moving, Source: r.node})
 	if len(stores) == 0 {
+		// A running node with only its bootstrap metadata volume can own an
+		// initial, unbound empty data range. Its complete local inventory is
+		// positive absence evidence, unlike an unreachable or missing pinned
+		// owner. Moving that empty range lets its first write use a peer disk.
+		b, e := r.server.Bucket(volume.ID(before.Bucket))
+		parent := before.Entries[0]
+		if e == nil && b != nil && volume.ID(before.Bucket) != systemBucket && r.server.system != nil && len(r.server.quotaVolumes()) == 0 && parent.Runtime == (client.ID{}) && len(parent.Locations) == 1 && parent.Locations[0].Node == r.node && parent.Locations[0].Volume == (client.ID{}) {
+			return 0, 0, 0, nil
+		}
 		return 0, 0, 0, fail(503, "source storage accounting is unavailable")
 	}
+	scope := volume.AccountingRange{Bucket: volume.ID(before.Bucket), Start: volume.ObjectID(moving.Start), PrefixBits: moving.PrefixBits}
 	for _, store := range stores {
-		id := store.Identity().VolumeID
-		rows, known := usage.volumes[id]
-		if !known {
-			return 0, 0, 0, fail(503, "volume accounting is unavailable")
+		n, l, c, e := planningRangeEstimate(store, scope)
+		if e != nil {
+			return 0, 0, 0, e
 		}
-		weight := weights[placementWeightKey{before.Bucket, id}]
-		if weight <= 0 {
-			return 0, 0, 0, fail(503, "range accounting is unavailable")
-		}
-		share := math.Min(1, math.Ldexp(1, -int(moving.PrefixBits))/weight)
-		// A complete known volume snapshot may omit an empty bucket.
+		physical, logical, count = addCapacity(physical, n), addCapacity(logical, l), addCapacity(count, c)
 		if len(retained) > 0 {
-			retained[0][id] = 0
-		}
-		for _, row := range rows {
-			if row.Bucket != volume.ID(before.Bucket) {
-				continue
-			}
-			n := placementCostShare(row.Physical, share)
-			physical = addCapacity(physical, n)
-			logical = addCapacity(logical, placementCostShare(row.Logical, share))
-			count = addCapacity(count, placementCostShare(row.Objects, share))
-			if len(retained) > 0 {
-				retained[0][id] = n
-			}
-			break
+			retained[0][store.Identity().VolumeID] = n
 		}
 	}
 	return
-}
-func placementCostShare(total uint64, share float64) uint64 {
-	if share >= 1 || total == 0 {
-		return total
-	}
-	estimate := math.Ceil(float64(total) * share)
-	if estimate >= float64(total) {
-		return total
-	}
-	return uint64(estimate)
 }
 
 func (r *rangeManager) policyPlacementCost(before client.MapPatch, moving client.RangeEntry, target client.ID, destination volume.ID, codec volume.Compression, retained ...map[volume.ID]uint64) (uint64, uint64, error) {
@@ -205,21 +175,24 @@ func (r *rangeManager) policyPlacementCost(before client.MapPatch, moving client
 	if err != nil {
 		return 0, 0, err
 	}
-	codecChange := bucketCodec(b.storageDescription().Policy) != codec
-	if codecChange {
-		// A codec change may expand compressed data. Logical bytes provide a
-		// conservative planning bound; sparse ranges may therefore be overestimated.
-		physical = max(physical, addCapacity(addCapacity(logical, logical/16), saturatingProduct(count, 256)))
-	}
 	if len(retained) > 0 {
 		for id, n := range byVolume {
 			retained[0][id] = n
 		}
 	}
+	return placementPolicyBudget(physical, logical, count, target == r.node, destination, bucketCodec(b.storageDescription().Policy) != codec, byVolume), count, nil
+}
+
+func placementPolicyBudget(physical, logical, count uint64, localTarget bool, destination volume.ID, codecChange bool, byVolume map[volume.ID]uint64) uint64 {
+	if codecChange {
+		// A codec change may expand compressed data. Logical bytes provide a
+		// conservative planning bound; sparse ranges may therefore be overestimated.
+		physical = max(physical, addCapacity(addCapacity(logical, logical/16), saturatingProduct(count, 256)))
+	}
 	// Reuse an existing local copy, but subtract its existing allocation only
 	// after computing codec expansion. Retained bytes are not copied again;
 	// extra encoding headroom still belongs in the candidate budget.
-	if target == r.node && !(codecChange && physical == math.MaxUint64) {
+	if localTarget && !(codecChange && physical == math.MaxUint64) {
 		var copied uint64
 		for id, n := range byVolume {
 			if id != destination {
@@ -236,8 +209,9 @@ func (r *rangeManager) policyPlacementCost(before client.MapPatch, moving client
 	if physical > 0 {
 		physical = addCapacity(addCapacity(physical, saturatingProduct(count, 256)), 64<<10)
 	}
-	return physical, count, nil
+	return physical
 }
+
 func saturatingProduct(a, b uint64) uint64 {
 	if b != 0 && a > math.MaxUint64/b {
 		return math.MaxUint64

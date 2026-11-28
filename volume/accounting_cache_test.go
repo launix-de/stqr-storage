@@ -152,7 +152,7 @@ func TestAccountingCacheMissesNeverPublishZeroQuota(t *testing.T) {
 				copy(data[len(data)-32:], sum[:])
 				os.WriteFile(cache, data, 0600)
 			case "wrong-schema":
-				data[7] = '2'
+				data[7] = '9'
 				sum := sha256.Sum256(data[:len(data)-32])
 				copy(data[len(data)-32:], sum[:])
 				os.WriteFile(cache, data, 0600)

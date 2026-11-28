@@ -62,29 +62,14 @@ func replicaTopologyDigest(p rangePlan, used uint64) [32]byte {
 }
 
 func (r *rangeManager) replicaLogicalUsage(p rangePlan, store *volume.Volume) (uint64, error) {
-	h, err := store.Open(false)
+	totals, known, err := store.QueryAccountingRange(accountingPrefix(p))
 	if err != nil {
 		return 0, err
 	}
-	defer h.Close()
-	var total uint64
-	var after *volume.ObjectID
-	for {
-		records, err := p.scanObjects(h, after, 128)
-		if err != nil {
-			return 0, err
-		}
-		if len(records) == 0 {
-			return total, nil
-		}
-		for _, record := range records {
-			if p.contains(record.Key.Object) && !record.Info.Deleted {
-				total = addCapacity(total, record.Info.Length)
-			}
-		}
-		last := records[len(records)-1].Key.Object
-		after = &last
+	if !known {
+		return 0, fail(503, "replica range accounting is not yet established")
 	}
+	return addCapacity(totals.Ordinary.Logical, totals.Imported.Logical), nil
 }
 
 func (s *Server) replicaLocationAllowed(goal BucketPolicy, loc client.Location) bool {
