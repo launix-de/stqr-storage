@@ -28,7 +28,15 @@ func TestWritebackEpochCacheConsumedAndAuthenticated(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "proof")
 	proof := testEpochProof()
+	// A prior process may die mid-publication. One fixed scratch file is
+	// replaced, never accumulated or mistaken for the reusable descriptor.
+	if err := os.WriteFile(path+".publishing", []byte("partial"), 0644); err != nil {
+		t.Fatal(err)
+	}
 	publishWritebackEpoch(path, proof)
+	if _, err := os.Stat(path + ".publishing"); !os.IsNotExist(err) {
+		t.Fatal("publication scratch retained", err)
+	}
 	if stat, err := os.Stat(path); err != nil || stat.Mode().Perm() != 0600 {
 		t.Fatal("proof cache not private", stat, err)
 	}

@@ -8,9 +8,9 @@ import (
 	"encoding/json"
 	"io"
 	"os"
-	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
@@ -136,12 +136,19 @@ func publishWritebackEpoch(path string, proof *writebackEpochProof) {
 	if err != nil || len(raw) > maxWritebackEpochBytes {
 		return
 	}
-	f, err := os.CreateTemp(filepath.Dir(path), ".write-epoch-*")
+	// Config ownership serializes publication. A fixed scratch name also
+	// bounds crash leftovers to one optional file; it is never read as proof.
+	name := path + ".publishing"
+	f, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0600)
 	if err != nil {
 		return
 	}
-	name := f.Name()
 	defer os.Remove(name)
+	stat, err := f.Stat()
+	if err != nil || !stat.Mode().IsRegular() || f.Chmod(0600) != nil {
+		f.Close()
+		return
+	}
 	if _, err = f.Write(raw); err != nil {
 		f.Close()
 		return
