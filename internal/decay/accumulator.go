@@ -45,10 +45,13 @@ func (a *Accumulator) Add(amount int64) bool {
 		} else if amount < 0 && old < math.MinInt64-amount {
 			next, exact = math.MinInt64, false
 		}
+		// Publish invalidity before a concurrent Tick can consume the clamped
+		// amount. A racing failed overflow attempt may conservatively invalidate
+		// the accumulator; it must never publish a saturated amount as exact.
+		if !exact {
+			a.saturated.Store(true)
+		}
 		if a.current.CompareAndSwap(old, next) {
-			if !exact {
-				a.saturated.Store(true)
-			}
 			return exact
 		}
 	}
