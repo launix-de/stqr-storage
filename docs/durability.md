@@ -114,10 +114,33 @@ The server never periodically flushes accepted mutations. Its background cleanup
 only checks RAM durability generations and forgets references already confirmed
 by an explicit fence, a durable mutation, or a necessary bounded-buffer checkpoint.
 Busy volumes are skipped without waiting for their locks. Clean volume close
-flushes accepted state. Confirmed generation references are pruned, allowing
+submits accepted state to ordinary OS writeback without requesting Sync; this
+makes no new durability promise. Confirmed generation references are pruned, allowing
 closed/replaced volumes to be collected. A Go client retains at most 1,024 pending
 issuer receipts; exceeding that budget fails subsequent barriers rather than
 silently forgetting an unconfirmed dependency. C clients retain fixed-size marks.
+
+## Ordinary native writeback on close
+
+Persistent volumes retain their confirmed canonical checkpoint while Close
+submits an optional authenticated accepted cut through positioned writes. Open
+can restore that cut after verifying its canonical base, metadata, newly written
+payload and maintained accounting snapshot. A missing, invalid, incomplete or
+stale optional cut is a cache miss: Open uses the confirmed canonical state.
+Confirmed checkpoint corruption retains the existing strict recovery behavior.
+RAM and RAM-cache volumes keep their volatile contract.
+
+No Sync is issued by this path, and a complete native writeback fact is not a
+persistence receipt. OS writeback can be reordered or lost on a power failure;
+clients still need an explicit barrier for confirmed durability. No external
+restart image, required startup descriptor or new volume-format version is
+introduced. Reusing a node's old receipt domain requires an independent exact-cut
+reconciliation proof; this native mechanism alone does not provide it.
+
+Accepted mutation and accounting-scope admission reserve space for the optional
+witness before publication. Capacity rejection leaves the previously accepted
+state intact. A failed Close reports no complete cut; it must not trigger a hidden
+fence or make the optional data a prerequisite for opening canonical storage.
 
 ## Filesystem and S3 behavior
 
