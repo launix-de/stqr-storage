@@ -525,6 +525,10 @@ func TestRangeStartupConfigurationPreservesCachedActiveScope(t *testing.T) {
 	if ready, e := w.ConfigureAccounting(earlyCfg); e != nil || !ready {
 		t.Fatal("early owner cache miss", ready, e)
 	}
+	if got, known, e := w.QueryAccountingRange(child); e != nil || !known || got != want {
+		t.Fatal("early startup pruned cached fact before replay", got, known, e)
+	}
+
 	if ready, e := w.ConfigureAccounting(cfg); e != nil || !ready {
 		t.Fatal("replayed owner cache miss", ready, e)
 	}
