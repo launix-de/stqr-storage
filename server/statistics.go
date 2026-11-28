@@ -197,27 +197,42 @@ func (b *statisticsBook) observePeer(snap client.StatsSnapshot) {
 	source.observe(snap, nil)
 }
 
-func (b *statisticsBook) volumeForecast(node, boot, id client.ID, now time.Time) (read, write float64) {
+// A completed publisher frame, not a planner observation. Known distinguishes
+// measured zero traffic from missing, reset, saturated or stale observations.
+// Storage access includes mmap/RAM and migration; it is not device saturation.
+type placementVolumeSample struct {
+	Node, Boot  client.ID
+	Sequence    uint64
+	Captured    time.Time
+	Read, Write dashboardRatePair
+	Known       bool
+}
+
+func (b *statisticsBook) volumeSample(node, boot, id client.ID, now time.Time) placementVolumeSample {
 	b.mu.Lock()
 	if node != b.node {
 		source := b.peers[node]
 		b.mu.Unlock()
 		if source == nil {
-			return
+			return placementVolumeSample{}
 		}
-		return source.volumeForecast(node, boot, id, now)
+		return source.volumeSample(node, boot, id, now)
 	}
 	defer b.mu.Unlock()
-	if boot != b.boot || b.observed.IsZero() || now.Sub(b.received) >= 10*time.Second {
-		return
+	if boot != b.boot || b.observed.IsZero() || now.Before(b.received) || now.Sub(b.received) >= 10*time.Second {
+		return placementVolumeSample{}
 	}
-	if c := b.volumes[id.String()]; c != nil {
-		if pair := c.traffic[0].rate(); pair != nil {
-			read = pair.Average
-		}
-		if pair := c.traffic[1].rate(); pair != nil {
-			write = pair.Average
+	if c := b.volumes[id.String()]; c != nil && len(c.traffic) >= 2 {
+		read, write := c.traffic[0].rate(), c.traffic[1].rate()
+		if read != nil && write != nil {
+			return placementVolumeSample{Node: b.node, Boot: b.boot, Sequence: b.sequence,
+				Captured: b.observed, Read: *read, Write: *write, Known: true}
 		}
 	}
-	return
+	return placementVolumeSample{}
+}
+
+func (b *statisticsBook) volumeForecast(node, boot, id client.ID, now time.Time) (read, write float64) {
+	frame := b.volumeSample(node, boot, id, now)
+	return frame.Read.Average, frame.Write.Average
 }
