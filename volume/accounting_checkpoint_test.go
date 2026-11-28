@@ -59,8 +59,15 @@ func TestAccountingCheckpointCachesConfirmedCutWithConcurrentAcceptedTail(t *tes
 			if after.SyncOps-before.SyncOps != 4 {
 				t.Fatal("cache added physical fences", before, after)
 			}
+			confirmedCache, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
 			if err := v.Close(); err != nil {
 				t.Fatal(err)
+			}
+			if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, confirmedCache) {
+				t.Fatal("optional writeback changed durable cache", err)
 			}
 			v = reopenAccountingFile(t, name)
 			before = v.IOStats()
@@ -68,14 +75,14 @@ func TestAccountingCheckpointCachesConfirmedCutWithConcurrentAcceptedTail(t *tes
 			if err != nil || !ready {
 				t.Fatal("confirmed checkpoint cache was not restored", ready, err)
 			}
-			if got := accountingUsage(t, v); !reflect.DeepEqual(got, want) {
-				t.Fatal("unconfirmed counters leaked into durable cache", got, want)
+			if got := accountingUsage(t, v); !reflect.DeepEqual(got, later) {
+				t.Fatal("optional writeback lost maintained counters", got, later)
 			}
 			if after = v.IOStats(); after != before {
 				t.Fatal("cache hit traversed record storage", before, after)
 			}
-			if _, _, err := testGet(v, tail); !errors.Is(err, ErrNotFound) {
-				t.Fatal("unrequested tail unexpectedly persisted", err)
+			if got, _, err := testGet(v, tail); err != nil || !bytes.Equal(got, bytes.Repeat([]byte("unconfirmed"), 43)) {
+				t.Fatal("ordinary writeback lost accepted tail", err)
 			}
 			if got, _, err := testGet(v, key); err != nil || string(got) != "confirmed cut" {
 				t.Fatal(got, err)

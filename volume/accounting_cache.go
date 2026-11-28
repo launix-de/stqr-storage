@@ -66,7 +66,7 @@ func (v *Volume) ConfigureAccounting(o AccountingOptions) (bool, error) {
 	// same predicate. Configure is a startup operation; ownership changes use the
 	// existing incremental SetOwnershipFilter after readiness.
 	v.accounting, v.owned = nil, nil
-	if priorReady && priorKnown && v.accountOwnerKnown && priorKey == v.accountOwnerKey && priorAll != nil && priorOwned != nil {
+	if len(v.writebackAccounting) != 0 && priorReady && priorKnown && v.accountOwnerKnown && priorKey == v.accountOwnerKey && priorAll != nil && priorOwned != nil {
 		v.accounting, v.owned = priorAll, priorOwned
 		v.accountReady.Store(true)
 	} else if v.sb.Identity.Class != RAM && v.sb.Identity.Class != RAMCache && (len(v.writebackAccounting) != 0 || o.CachePath != "" && v.sb.Generation == v.durableGeneration && v.deferred == nil && !v.checkpointing) {

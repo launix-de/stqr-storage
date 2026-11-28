@@ -30,7 +30,12 @@ const writebackMagic = "STQRWBK2"
 func (v *Volume) writeOptionalWriteback(token ID) (WritebackFact, error) {
 	var fact WritebackFact
 	if v.failed != nil {
-		return fact, v.failed
+		// A previously failed checkpoint cannot produce optional coverage. Close
+		// still releases the backend; it does not repeat a failed mutation.
+		return fact, nil
+	}
+	if v.deferred == nil && token == (ID{}) {
+		return fact, nil
 	}
 	if v.sb.Identity.Class == RAM || v.sb.Identity.Class == RAMCache {
 		return fact, nil
