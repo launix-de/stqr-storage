@@ -4,7 +4,7 @@ import {bindSearch} from './endless.js';
 import {FormatPlugins} from './format-plugins.js';
 import {capacityKnown,capacityAdmissionKnown,renderCapacitySummary} from './capacity.js';
 import {setupVolumeGrowth} from './volume-growth.js';
-import {formatNumber,formatBytes,formatRatePair} from './numbers.js';
+import {formatNumber,formatBytes,ratePairHTML} from './numbers.js';
 import {setupClusterJoin} from './join.js';
 import {NodeConnection,newID} from './protocol.js';
 import {memberIDs,nodeMembership,currentSnapshots,seedMembers} from './membership.js';
@@ -116,9 +116,9 @@ function renderMetrics(){
  const active=volumes.filter(v=>v.state===1).length,draining=volumes.filter(v=>v.state===2).length;
  $('metric-active').textContent=`${active} aktiv${draining?` · ${draining} im Drain`:''}`;$('nav-count').textContent=formatNumber(volumes.length);
  for(const key of ['read','write']){
-  $('metric-'+key).textContent=formatRatePair(sumRatePairs(rateEntries.map(entry=>nodeRate(entry,key))));
+  $('metric-'+key).innerHTML=ratePairHTML(sumRatePairs(rateEntries.map(entry=>nodeRate(entry,key))));
   const logical=bucketTotals(rateEntries)[key==='read'?0:1];
-  $('bucket-metric-'+key).textContent=formatRatePair(logical);
+  $('bucket-metric-'+key).innerHTML=ratePairHTML(logical);
  }
  const count=memberCount===1?'1 Node':`${memberCount} Nodes`;$('node-count').textContent=count;$('topbar-node-count').textContent=count.toUpperCase();
  const mode=document.querySelector('.mode-card');mode.querySelector('strong').textContent=count;

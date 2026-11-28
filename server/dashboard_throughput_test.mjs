@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {entityRate,nodeRate,bucketThroughput,bucketTotals,bucketRates,recordRateSnapshot,recordAccumulatorRates,sumRatePairs,userTrafficSummary,RateRefreshQueue} from './dashboard/throughput.js';
-import {formatRate,formatRatePair} from './dashboard/numbers.js';
+import {formatRate,ratePairHTML} from './dashboard/numbers.js';
 import {NodeConnection,OP,Reader,Writer,envelope} from './dashboard/protocol.js';
 
 const pair=(last,average)=>({last,average});
@@ -22,8 +22,8 @@ test('rates use server completed frames, preserve fractions, and ignore cumulati
  assert.deepEqual(entityRate(entry,'volumes','v','write',1000),pair(0,0));
  assert.equal(nodeRate({received:1000,snapshot:entry.snapshot,previous:{boot:'a',captured:1000000000n,io:{read:0n}}},'read',1000),null);
  assert.equal(formatRate(123.5),'123,5 B/s');
- assert.equal(formatRatePair(pair(2048,1024)),'2 KiB/s · ø 1 KiB/s');
- assert.equal(formatRatePair(null),'— · ø —');
+ assert.equal(ratePairHTML(pair(2048,1024)),'<strong class="rate-current">2 KiB/s</strong><small class="rate-average">ø 1 KiB/s</small>');
+ assert.equal(ratePairHTML(null),'<strong class="rate-current">—</strong><small class="rate-average">ø —</small>');
 });
 
 test('missing, stale and wrong-source frames remain unknown, including weekly mean',()=>{
@@ -77,9 +77,9 @@ test('bucket rows and summaries aggregate both rate values and propagate missing
  assert.deepEqual(bucketRates([a,b],'b',1000),[pair(6000,2000),pair(8000,4000)]);
  assert.deepEqual(bucketTotals([a,b],1000),[pair(8000,3000),pair(12000,5500)]);
  const html=bucketThroughput([a,b],'b',1000);
- assert.match(html,/5,9 KiB\/s · ø 2 KiB\/s/);
- assert.match(html,/7,8 KiB\/s · ø 3,9 KiB\/s/);
- assert.match(bucketThroughput([a],'b',11000),/— · ø —/);
+ assert.match(html,/rate-current">5,9 KiB\/s<\/strong><small class="rate-average">ø 2 KiB\/s/);
+ assert.match(html,/rate-current">7,8 KiB\/s<\/strong><small class="rate-average">ø 3,9 KiB\/s/);
+ assert.match(bucketThroughput([a],'b',11000),/rate-current">—<\/strong><small class="rate-average">ø —/);
  assert.deepEqual(bucketTotals([a,{}],1000),[null,null]);
  assert.deepEqual(bucketTotals([],1000),[null,null]);
  assert.equal(sumRatePairs([pair(1,2),null]),null);
