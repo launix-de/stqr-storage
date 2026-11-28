@@ -18,6 +18,9 @@ type rangeActivity struct {
 
 func (r *rangeManager) publishActivityLocked() {
 	status := &rangeActivity{}
+	if learned := r.learnedScopes.Load(); learned != nil {
+		status.Accounting = append(status.Accounting, (*learned)...)
+	}
 	for _, id := range r.order {
 		txn := r.txns[id]
 		if !r.active(txn) {

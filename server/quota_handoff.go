@@ -2,7 +2,6 @@
 package server
 
 import (
-	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
 )
 
@@ -22,21 +21,14 @@ func (r *rangeManager) physicalFootprint(p rangePlan) (uint64, error) {
 		if err := r.server.refreshQuotaOwnership(v); err != nil {
 			return 0, err
 		}
-		h, err := v.Open(false)
+		debit, known, err := v.QueryAccountingRangeDebit(accountingPrefix(p))
 		if err != nil {
 			return 0, err
 		}
-		usage, err := h.OwnedStorageUsage()
-		if err != nil {
-			h.Close()
-			return 0, err
+		if !known {
+			return 0, fail(503, "physical handoff accounting is not yet established")
 		}
-		retained, err := h.StorageUsageWhere(func(k volume.Key) bool { return client.ID(k.Bucket) == p.Before.Bucket && !p.contains(k.Object) }, true)
-		h.Close()
-		if err != nil {
-			return 0, err
-		}
-		n = addCapacity(n, subtractCapacity(storagePhysical(usage, volume.ID(p.Before.Bucket)), retained))
+		n = addCapacity(n, debit)
 	}
 	return n, nil
 }
@@ -73,17 +65,14 @@ func (r *rangeManager) checkPhysicalActivationLocked(t *rangeTxn, transferred ui
 	if err != nil {
 		return err
 	}
-	h, err := store.Open(false)
+	incomingRow, known, err := store.QueryAccountingRangeUsage(accountingPrefix(t.plan), false)
 	if err != nil {
 		return err
 	}
-	incoming, err := h.StorageUsageWhere(func(k volume.Key) bool {
-		return client.ID(k.Bucket) == t.plan.Before.Bucket && t.plan.contains(k.Object)
-	})
-	h.Close()
-	if err != nil {
-		return err
+	if !known {
+		return fail(503, "incoming physical accounting is not yet established")
 	}
+	incoming := incomingRow.Physical
 	if t.plan.Source == t.plan.Target || t.plan.ReplicaRelocate {
 		retired := volume.ID{}
 		if t.plan.ReplicaRelocate {
@@ -99,12 +88,21 @@ func (r *rangeManager) checkPhysicalActivationLocked(t *rangeTxn, transferred ui
 			if err != nil {
 				return err
 			}
-			retained, err := h.StorageUsageWhere(func(k volume.Key) bool {
-				return k.Bucket == b.ID() && (retired != (volume.ID{}) && v.Identity().VolumeID != retired || !t.plan.contains(k.Object))
-			}, true)
+			all, err := h.OwnedStorageUsage()
 			h.Close()
 			if err != nil {
 				return err
+			}
+			retained := storagePhysical(all, b.ID())
+			if retired == (volume.ID{}) || v.Identity().VolumeID == retired {
+				debit, known, err := v.QueryAccountingRangeDebit(accountingPrefix(t.plan))
+				if err != nil {
+					return err
+				}
+				if !known {
+					return fail(503, "retained physical accounting is not yet established")
+				}
+				retained = subtractCapacity(retained, debit)
 			}
 			used = addCapacity(used, retained)
 		}

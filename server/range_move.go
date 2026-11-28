@@ -16,6 +16,7 @@ func (r *rangeManager) move(ctx context.Context, p rangePlan) error {
 }
 
 func (r *rangeManager) moveSerial(ctx context.Context, p rangePlan) (retErr error) {
+	defer r.pruneAccountingHints()
 	defer func() {
 		if retErr != nil {
 			cleanup, cancel := context.WithTimeout(r.server.ctx, 3*time.Second)
@@ -444,6 +445,14 @@ func (r *rangeManager) cleanupAllowed(p rangePlan) error {
 }
 
 func (r *rangeManager) close() error {
+	r.learnedMu.Lock()
+	hints := r.learned
+	r.learned = nil
+	r.publishAccountingHintsLocked()
+	r.learnedMu.Unlock()
+	for _, hint := range hints {
+		_ = hint.store.ReleaseAccountingRange(hint.token)
+	}
 	r.mu.Lock()
 	var snapshots []*rangeSnapshot
 	for _, t := range r.txns {

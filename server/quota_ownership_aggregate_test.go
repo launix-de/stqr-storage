@@ -2,6 +2,7 @@
 package server
 
 import (
+	"errors"
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
 	"testing"
@@ -92,8 +93,9 @@ func TestQuotaWholeBucketTransitionKeepsExistingAccounting(t *testing.T) {
 			t.Fatal("quota observer retained obsolete ownership", got, own)
 		}
 	}
-	// The selected object lies in the left half. A mixed-owner transition must
-	// retain the exact fallback and exclude that object's physical allocation.
+	// A mixed-owner change cannot silently launch a metadata census. Without
+	// transfer coverage it fails closed; the existing transfer inventory then
+	// supplies the exact child baseline before ownership can be updated.
 	next := patch
 	next.Revision = 4
 	left, right, err := client.SplitRange(patch.Entries[0])
@@ -106,12 +108,40 @@ func TestQuotaWholeBucketTransitionKeepsExistingAccounting(t *testing.T) {
 	next.Entries = []client.RangeEntry{left, right}
 	publish(next)
 	before := v.IOStats()
-	if err := s.refreshQuotaOwnership(v); err != nil {
+	if err := s.refreshQuotaOwnership(v); !errors.Is(err, volume.ErrRangeAccountingUnknown) {
+		t.Fatal("unknown range did not fail closed", err)
+	}
+	if testStorageReadOps(v.IOStats()) != testStorageReadOps(before) {
+		t.Fatal("unknown range launched a census")
+	}
+	token, err := v.ObserveAccountingRange(volume.AccountingRange{Bucket: bid, Start: volume.ObjectID(left.Start), PrefixBits: left.PrefixBits})
+	if err != nil {
 		t.Fatal(err)
 	}
-	if testStorageReadOps(v.IOStats()) == testStorageReadOps(before) || storagePhysical(s.quotaUsage.Load().volumes[vid], bid) != 0 {
-		t.Fatal("mixed ownership did not use exact recount")
+	defer v.ReleaseAccountingRange(token)
+	h, err := v.Open(false)
+	if err != nil {
+		t.Fatal(err)
 	}
+	// This fixture's selected bucket has exactly this one object and no retry
+	// records; the unrelated bucket's 2048 receipts must never be enumerated.
+	record, err := h.AccountingForObject(volume.Key{Bucket: bid, Object: volume.ObjectID{1}})
+	h.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	counts := volume.AccountingRangeTotals{Ordinary: record.Totals}
+	if err = v.SeedAccountingRange(token, counts); err != nil {
+		t.Fatal(err)
+	}
+	before = v.IOStats()
+	if err = s.refreshQuotaOwnership(v); err != nil {
+		t.Fatal(err)
+	}
+	if testStorageReadOps(v.IOStats()) != testStorageReadOps(before) || storagePhysical(s.quotaUsage.Load().volumes[vid], bid) != 0 {
+		t.Fatal("seeded ownership recounted storage or retained obsolete bytes")
+	}
+
 }
 
 func TestQuotaOwnershipPredicateIgnoresEpochLabelsAndSameOwnerSplits(t *testing.T) {

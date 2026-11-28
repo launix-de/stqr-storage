@@ -143,6 +143,13 @@ func (r *rangeManager) receiveSnapshot(m client.Message, actor client.ID, force 
 		if err != nil {
 			return nil, err
 		}
+		accounting, err := observeRangeAccounting(store, t.plan, false)
+		if err != nil {
+			return nil, err
+		}
+		if err = store.ReleaseAccountingRange(accounting.token); err != nil {
+			return nil, err
+		}
 		generation := store.Stats().Generation
 		r.mu.Lock()
 		defer r.mu.Unlock()
@@ -608,6 +615,26 @@ func (r *rangeManager) sendSnapshot(ctx context.Context, p rangePlan, final bool
 	if _, err := r.call(ctx, p.Target, peerRangeSnapshot, e.B); err != nil {
 		return [32]byte{}, client.Proof{}, err
 	}
+	seeds := map[*volume.Volume]*rangeAccountingSeed{}
+	{
+		for _, v := range r.sourceVolumes(p) {
+			seed, err := observeRangeAccounting(v, p, true)
+			if err != nil {
+				return [32]byte{}, client.Proof{}, err
+			}
+			seeds[v] = seed
+			defer func(v *volume.Volume, seed *rangeAccountingSeed) {
+				if !seed.retained {
+					_ = v.ReleaseAccountingRange(seed.token)
+				}
+			}(v, seed)
+		}
+	}
+	var capacityErr error
+	learnOnFailure := false
+	for _, seed := range seeds {
+		learnOnFailure = learnOnFailure || seed.needed
+	}
 	digest := sha256.New()
 	var logicalUsed uint64
 	for _, v := range r.sourceVolumes(p) {
@@ -618,6 +645,16 @@ func (r *rangeManager) sendSnapshot(ctx context.Context, p rangePlan, final bool
 				return [32]byte{}, client.Proof{}, err
 			}
 			records, err := p.scanObjects(h, after, 128)
+			if err == nil && seeds[v] != nil && seeds[v].needed {
+				for _, record := range records {
+					row, e := h.AccountingForObject(record.Key)
+					if e != nil {
+						err = e
+						break
+					}
+					seeds[v].add(row)
+				}
+			}
 			h.Close()
 			if err != nil {
 				return [32]byte{}, client.Proof{}, err
@@ -626,6 +663,14 @@ func (r *rangeManager) sendSnapshot(ctx context.Context, p rangePlan, final bool
 				break
 			}
 			for _, record := range records {
+				if err := ctx.Err(); err != nil {
+					return [32]byte{}, client.Proof{}, err
+				}
+				// Finish only this already-started metadata pass after a
+				// capacity refusal. Never read/send further object payloads.
+				if capacityErr != nil {
+					continue
+				}
 				if err := r.server.waitForUserIO(ctx); err != nil {
 					return [32]byte{}, client.Proof{}, err
 				}
@@ -641,6 +686,10 @@ func (r *rangeManager) sendSnapshot(ctx context.Context, p rangePlan, final bool
 				}
 				header, hash, err := r.sendObject(ctx, p, v, record.Key)
 				if err != nil {
+					if statusOf(err) == 507 && learnOnFailure {
+						capacityErr = err
+						continue
+					}
 					return [32]byte{}, client.Proof{}, err
 				}
 				digest.Write([]byte{0})
@@ -679,6 +728,18 @@ func (r *rangeManager) sendSnapshot(ctx context.Context, p rangePlan, final bool
 					return err
 				}
 				records, err := h.ScanRequestRecords(cursor, 128)
+				if err == nil && seeds[v] != nil && seeds[v].needed {
+					for _, record := range records {
+						if record.Key.Bucket == volume.ID(p.Before.Bucket) && p.contains(record.Key.Object) {
+							row, e := h.AccountingForRequest(record.ID)
+							if e != nil {
+								err = e
+								break
+							}
+							seeds[v].add(row)
+						}
+					}
+				}
 				h.Close()
 				if err != nil {
 					return err
@@ -687,7 +748,7 @@ func (r *rangeManager) sendSnapshot(ctx context.Context, p rangePlan, final bool
 					break
 				}
 				for _, record := range records {
-					if record.Key.Bucket == volume.ID(p.Before.Bucket) && p.contains(record.Key.Object) {
+					if capacityErr == nil && record.Key.Bucket == volume.ID(p.Before.Bucket) && p.contains(record.Key.Object) {
 						if _, err := file.Write(encodeRangeReceipt(record)); err != nil {
 							return err
 						}
@@ -697,6 +758,9 @@ func (r *rangeManager) sendSnapshot(ctx context.Context, p rangePlan, final bool
 				cursor = &next
 			}
 
+			if capacityErr != nil {
+				return nil
+			}
 			if _, err := file.Seek(0, io.SeekStart); err != nil {
 				return err
 			}
@@ -727,6 +791,28 @@ func (r *rangeManager) sendSnapshot(ctx context.Context, p rangePlan, final bool
 		if err != nil {
 			return [32]byte{}, client.Proof{}, err
 		}
+	}
+	for v, seed := range seeds {
+		if seed.needed {
+			if err := v.SeedAccountingRange(seed.token, seed.totals); err != nil {
+				if capacityErr != nil {
+					return [32]byte{}, client.Proof{}, capacityErr
+				}
+				// Concurrent source writes are permitted during the bulk pass.
+				// They invalidate its optional accounting observation; only
+				// the later frozen pass can authorize ownership publication.
+				if !final && errors.Is(err, volume.ErrPrecondition) {
+					continue
+				}
+				return [32]byte{}, client.Proof{}, err
+			}
+			if capacityErr != nil {
+				r.retainAccountingHint(p, v, seed)
+			}
+		}
+	}
+	if capacityErr != nil {
+		return [32]byte{}, client.Proof{}, capacityErr
 	}
 	var sum [32]byte
 	copy(sum[:], digest.Sum(nil))

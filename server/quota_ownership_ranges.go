@@ -9,6 +9,12 @@ import (
 	"github.com/launix-de/stqr-storage/volume"
 )
 
+var (
+	_ volume.OwnershipRangeDelta     = quotaOwnershipStamp{}
+	_ volume.OwnershipRangePartition = quotaOwnershipStamp{}
+	_ volume.OwnershipRangeTotals    = quotaOwnershipStamp{}
+)
+
 // AccountingRanges names the immutable placement partition, never its objects.
 // The volume reconstructs these counters during its existing startup census and
 // adjusts them with each accepted mutation thereafter.
@@ -111,25 +117,7 @@ func (stamp quotaOwnershipStamp) ChangedOwnershipRanges(previous any) ([]volume.
 			if c.BeforeOrdinary == c.AfterOrdinary && c.BeforeImported == c.AfterImported {
 				continue
 			}
-			out = append(out, c)
-			for len(out) > 1 {
-				a, b := out[len(out)-2], out[len(out)-1]
-				if a.Range.Bucket != b.Range.Bucket || a.Range.PrefixBits == 0 || a.Range.PrefixBits != b.Range.PrefixBits || a.BeforeOrdinary != b.BeforeOrdinary || a.BeforeImported != b.BeforeImported || a.AfterOrdinary != b.AfterOrdinary || a.AfterImported != b.AfterImported {
-					break
-				}
-				bit := a.Range.PrefixBits - 1
-				right := a.Range.Start
-				mask := byte(1 << (7 - bit%8))
-				if right[bit/8]&mask != 0 {
-					break
-				}
-				right[bit/8] |= mask
-				if right != b.Range.Start {
-					break
-				}
-				a.Range.PrefixBits--
-				out = append(out[:len(out)-2], a)
-			}
+			out = appendAccountingChange(out, c)
 		}
 	}
 	return out, true

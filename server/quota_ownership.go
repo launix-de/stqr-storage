@@ -132,7 +132,16 @@ func (stamp quotaOwnershipStamp) includesRecord(k volume.Key, imported bool) boo
 		return false
 	}
 	entry, known := stamp.placement.lookup(client.ID(k.Bucket), client.ObjectID(k.Object))
-	if !known || entry.State == 4 || entry.State == 5 || len(entry.Locations) == 0 {
+	if !known {
+		return false
+	}
+	return stamp.includesEntry(k, imported, entry)
+}
+
+// The plan preflight uses exactly the same authority predicate before any map
+// publication, including unpinned recovery cohorts and imported shadow bytes.
+func (stamp quotaOwnershipStamp) includesEntry(k volume.Key, imported bool, entry client.RangeEntry) bool {
+	if entry.State == 4 || entry.State == 5 || len(entry.Locations) == 0 {
 		return false
 	}
 	if len(entry.Locations) > 1 {

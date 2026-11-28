@@ -92,6 +92,9 @@ type rangeTxn struct {
 	remaining                                                     uint64
 }
 type rangeManager struct {
+	learnedMu        sync.Mutex
+	learned          map[rangeAccountingHintKey]rangeAccountingHint
+	learnedScopes    atomic.Pointer[[]volume.AccountingRange]
 	metrics          sync.Map
 	measurements     sync.Map
 	improveSequence  atomic.Uint64
@@ -718,7 +721,13 @@ func (r *rangeManager) commitAuthorityAttempt(c rangeCommit, force *controlClaim
 	activation := r.txns[c.ID]
 	needsActivation := activation != nil && activation.plan.Target == r.node && activation.decision == nil && !activation.plan.ReplicaRemove && !activation.plan.ReplicaPromote
 	needsSource := activation != nil && activation.plan.Source == r.node && activation.decision == nil
+	needsAccounting := activation != nil && activation.decision == nil
 	r.mu.Unlock()
+	if needsAccounting {
+		if err := r.checkAccountingActivation(activation.plan); err != nil {
+			return client.Proof{}, err
+		}
+	}
 	if needsSource {
 		if err := r.checkPhysicalSourceLocked(activation, c.QuotaUsed); err != nil {
 			return client.Proof{}, err
@@ -965,6 +974,12 @@ func (r *rangeManager) rebuildLocked() error {
 	}
 	r.server.resyncMovedSubscriptions(image)
 	r.server.placement.Store(image)
+	// Retire learned planning leases after publication without acquiring a
+	// volume mutex under this range/admission critical section.
+	if hints := r.learnedScopes.Load(); hints != nil && len(*hints) != 0 {
+		go r.pruneAccountingHints()
+	}
+
 	r.server.dirtyVolumeAuthority()
 	return nil
 }
