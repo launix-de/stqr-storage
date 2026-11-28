@@ -265,6 +265,45 @@ bool ks_cache_stamp_current(struct ks_fs *f, stqr_object_id id, const struct ks_
 	mutex_unlock(&c->lock);
 	return valid;
 }
+/* Caller owns the shared SDK framing lock. A separate cache connection cannot
+ * establish mutation/push FIFO ordering, even if both endpoints name one node. */
+bool ks_cache_cas_ordered(struct ks_fs *f, stqr_object_id id)
+{
+	struct ks_cache *c = f->cache;
+	struct cached_inode *e;
+	bool ordered = false;
+	if (!c || !c->shared)
+		return false;
+	mutex_lock(&c->lock);
+	e = find(c, id);
+	if (c->available && e && e->valid && e->ready && !e->early && !e->loading)
+		ordered = stqr_subscription_ordered(c->client, e->subscription);
+	mutex_unlock(&c->lock);
+	return ordered;
+}
+/* Byte equality alone is insufficient (B -> unseen A -> our B). The actual
+ * successful ACK must share the live SID's exact negotiated socket lifetime.
+ * That FIFO guarantees earlier pushes were processed before this completion.
+ * Cross-owner replies/reconnect/loss/legacy peers retain conservative forget.
+ * This preserves existing coverage only; it never re-arms an invalid entry. */
+bool ks_cache_cas_matches(struct ks_fs *f, stqr_object_id id, const void *bytes, size_t size,
+			  const stqr_info *info, const stqr_transport_scope *scope)
+{
+	struct ks_cache *c = f->cache;
+	struct cached_inode *e;
+	bool matches = false;
+	if (!c || !c->shared || !info || !scope)
+		return false;
+	mutex_lock(&c->lock);
+	e = find(c, id);
+	if (c->available && e && e->valid && e->ready && !e->early && !e->loading &&
+	    e->size == size && info->length == size &&
+	    !memcmp(e->info.runtime.bytes, info->runtime.bytes, 16) &&
+	    (!size || !memcmp(e->raw, bytes, size)))
+		matches = stqr_subscription_scope_matches(c->client, e->subscription, scope);
+	mutex_unlock(&c->lock);
+	return matches;
+}
 int ks_cache_peek(struct ks_fs *f, stqr_object_id id, void **p, size_t *n, stqr_info *info)
 {
 	struct ks_cache *c = f->cache;

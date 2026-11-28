@@ -15,6 +15,8 @@ struct sq_async {
     stqr_commit_mark mark;
     struct buf body;
     struct download stream;
+    stqr_transport_scope *scope;
+    stqr_u64 sent_session;
     stqr_completion complete;
     void *arg;
 };
@@ -41,6 +43,13 @@ static void async_sync_cancel(stqr_client *c,struct sq_channel *channel,int erro
 static void async_finish(stqr_client *c,struct sq_async *p,int error,int status,
                          void *data,size_t n,const stqr_info *info) {
     stqr_completion cb=p->complete;void *arg=p->arg;
+    if(p->scope) {
+        memset(p->scope,0,sizeof(*p->scope));
+        if(!error && p->channel==c->active && c->socket && p->sent_session &&
+           p->sent_session==c->scope_session && (c->capabilities&STQR_CAP_ORDERED_MUTATION_PUSH)) {
+            p->scope->client=c->scope_client;p->scope->session=p->sent_session;
+        }
+    }
     async_remove(c,p);async_free(p);
     if (cb) cb(arg,error,status,data,n,info);
     else sq_free(data);
@@ -117,7 +126,7 @@ static int async_send(stqr_client *c,struct sq_async *p) {
         put(&wrapped,body->p,80);number(&wrapped,p->op,2);put(&wrapped,body->p+80,body->n-80);
         body=&wrapped;p->wire_op=0x118;
     }
-    p->channel=c->active;
+    p->channel=c->active;p->sent_session=c->scope_session;
     p->channel->submitted=p->sequence;
     err=message_send_tracked(c,p->fire?0:1,p->wire_op,p->id,body,&submitted);
     drop(&wrapped);save_channel(c);
@@ -128,9 +137,9 @@ static int async_send(stqr_client *c,struct sq_async *p) {
     }
     return 0;
 }
-static int async_submit(stqr_client *c,unsigned op,struct buf *body,stqr_id id,
+static int async_submit_scoped(stqr_client *c,unsigned op,struct buf *body,stqr_id id,
                         stqr_object_id object,int mutation,int fire,
-                        stqr_u64 off,stqr_u64 len,stqr_completion cb,void *arg) {
+                        stqr_u64 off,stqr_u64 len,stqr_completion cb,void *arg,stqr_transport_scope *scope) {
     struct sq_async *p;unsigned h;int err;
     if(c&&c->retiring){int failed=0;err=drain_retirements(c,&failed);if(err&&(failed||op==0x110))return err;}
     if(!c || !c->socket || body->err)return body->err?body->err:-ENOTCONN;
@@ -139,7 +148,7 @@ static int async_submit(stqr_client *c,unsigned op,struct buf *body,stqr_id id,
     if(async_find(c,id.bytes))return -EBUSY;
     p=sq_alloc(sizeof(*p));if(!p)return -ENOMEM;
     p->id=id;p->object=object;p->op=op;p->mutation=mutation;p->fire=fire;
-    p->offset=off;p->length=len;p->complete=cb;p->arg=arg;
+    p->offset=off;p->length=len;p->complete=cb;p->arg=arg;p->scope=scope;
     p->sequence=++c->async_sequence;p->cut=p->sequence-1;
     if(op==0x122)p->mark=c->pending_mark;
     if(op==0x119){
@@ -152,6 +161,11 @@ static int async_submit(stqr_client *c,unsigned op,struct buf *body,stqr_id id,
     err=async_send(c,p);
     if(err){async_remove(c,p);async_free(p);}
     return err;
+}
+static int async_submit(stqr_client *c,unsigned op,struct buf *body,stqr_id id,
+                        stqr_object_id object,int mutation,int fire,
+                        stqr_u64 off,stqr_u64 len,stqr_completion cb,void *arg) {
+    return async_submit_scoped(c,op,body,id,object,mutation,fire,off,len,cb,arg,NULL);
 }
 static int async_headers(stqr_client *c,struct sq_async *p,struct buf *m,int *status) {
     struct buf headers={0};const stqr_u8 *raw;size_t n;stqr_u64 count,tags[64];unsigned i,j;
@@ -232,7 +246,7 @@ static int async_dispatch(stqr_client *c,unsigned kind,unsigned op,const stqr_u8
         if(!err) {
             struct sq_binding *binding=sq_alloc(sizeof(*binding));
             if(!binding)err=-ENOMEM;
-            else {binding->id=p->subscription;binding->channel=p->channel;binding->next=c->bindings[binding_bucket(binding->id)];c->bindings[binding_bucket(binding->id)]=binding;*p->cursor=cursor;}
+            else {binding->id=p->subscription;binding->channel=p->channel;binding->scope_session=p->sent_session;binding->next=c->bindings[binding_bucket(binding->id)];c->bindings[binding_bucket(binding->id)]=binding;*p->cursor=cursor;}
         }
     }
     else if(!err&&(p->op==0x100||p->op==0x101))err=async_decode_get(c,p,m,&data,&n,&info);
@@ -339,12 +353,21 @@ int stqr_stat_async(stqr_client *c,stqr_object_id id,stqr_completion cb,void *ar
     struct buf b={0};stqr_id rid={{0}};int err;if(!c)return -EINVAL;reference(c,&b,id);
     err=async_submit(c,0x107,&b,rid,id,0,0,0,0,cb,arg);drop(&b);return err;
 }
-int stqr_cas_async(stqr_client *c,stqr_object_id id,unsigned scope,stqr_u64 off,const void *expected,size_t en,const void *replacement,size_t rn,const stqr_options *o,stqr_completion cb,void *arg) {
+static int async_cas(stqr_client *c,stqr_object_id id,unsigned scope,stqr_u64 off,const void *expected,size_t en,const void *replacement,size_t rn,const stqr_options *o,stqr_transport_scope *completed,stqr_completion cb,void *arg) {
     struct buf b={0};int err;
     if(!c||!o||!cb||scope>1||en>SQ_CHUNK||rn>SQ_CHUNK||(en&&!expected)||(rn&&!replacement)||(scope==0&&en!=rn)||(scope==1&&off)||rn>~(stqr_u64)0-off)return -EINVAL;
     reference(c,&b,id);number(&b,scope,1);number(&b,off,8);err=options(&b,o);
-    if(!err){blob(&b,expected,en);blob(&b,replacement,rn);err=async_submit(c,0x108,&b,o->request_id,id,1+!!o->accepted,0,off,rn,cb,arg);}
+    if(!err){blob(&b,expected,en);blob(&b,replacement,rn);err=async_submit_scoped(c,0x108,&b,o->request_id,id,1+!!o->accepted,0,off,rn,cb,arg,completed);}
     drop(&b);return err;
+}
+int stqr_cas_async(stqr_client *c,stqr_object_id id,unsigned scope,stqr_u64 off,const void *expected,size_t en,const void *replacement,size_t rn,const stqr_options *o,stqr_completion cb,void *arg) {
+    return async_cas(c,id,scope,off,expected,en,replacement,rn,o,NULL,cb,arg);
+}
+int stqr_cas_scoped_async(stqr_client *c,stqr_object_id id,unsigned scope,stqr_u64 off,const void *expected,size_t en,const void *replacement,size_t rn,const stqr_options *o,stqr_transport_scope *completed,stqr_completion cb,void *arg) {
+    if(!completed)return -EINVAL;
+    memset(completed,0,sizeof(*completed));
+    if(!o || zero(o->request_id.bytes,16))return -EINVAL;
+    return async_cas(c,id,scope,off,expected,en,replacement,rn,o,completed,cb,arg);
 }
 static int async_put(stqr_client *c,stqr_object_id id,stqr_u64 off,const void *data,size_t n,const stqr_options *o,int ranged,stqr_completion cb,void *arg) {
     struct buf b={0};stqr_u8 hash[32];int err;

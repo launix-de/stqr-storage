@@ -13,6 +13,7 @@ const (
 	SubscriptionMoved             uint16 = 0x0113
 	SubscriptionAck               uint16 = 0x0114
 	CapabilityObjectSubscriptions uint64 = 512
+	CapabilityOrderedMutationPush uint64 = 1 << 22
 )
 const (
 	UpdateReplace uint8 = iota
