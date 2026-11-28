@@ -132,6 +132,8 @@ static inline struct ks_inode *KS_I(struct inode *i)
 	return container_of(i, struct ks_inode, inode);
 }
 bool ks_cache_stamp(struct ks_fs *, stqr_object_id, const stqr_info *, struct ks_cache_stamp *);
+bool ks_cache_stamp_bytes(struct ks_fs *, stqr_object_id, const stqr_info *,
+                          const void *, size_t, struct ks_cache_stamp *);
 bool ks_cache_stamp_current(struct ks_fs *, stqr_object_id, const struct ks_cache_stamp *);
 int ks_checkpoint(struct ks_fs *);
 int ks_cache_fence_add(struct ks_fs *, stqr_fence *);
