@@ -146,6 +146,25 @@ The published root uses a network-root fstab. The original disk fstab is restore
 on the temporary builder disk, allowing an unfinished build to be resumed. The root is
 served directly by kstqr; there is no SquashFS conversion or NFS root export.
 
+### Initial installed-system boot
+
+Before publishing an installation disk, preparation checks whether Snap's initial
+seed has finished. A pending seed is completed automatically in a bounded,
+headless boot of that same temporary disk, using its installed bootloader,
+networking, memory/CPU settings and optional UEFI firmware. No installer ISO or
+additional command is needed. The real installed snapd performs the work; no
+seed flags are fabricated and no snapd is run in an offline chroot. Other
+operating systems, and images already fully seeded, skip this boot.
+
+Publication requires both a per-attempt success receipt and the stopped disk's
+actual completed seed state. Failure, timeout or a firmware/bootloader problem
+keeps the installation disk and staging diagnostics and prevents publication.
+Temporary first-boot units are removed before export, including verified cleanup
+on retry. `--publish-only` skips the installer; it may still perform this required
+installed-system initialization. Old unpublished prepared archives without the
+validation stamp remain on disk and are rejected with instructions to re-extract
+from their recorded installation disk.
+
 ### Continue after an interruption
 
 If installation completed but extraction, publication or cleanup failed:
@@ -363,8 +382,12 @@ STQR account IDs. Identity collisions and existing template-account conflicts
 fail preparation instead of silently taking over local accounts. Usernames must
 fit the supported Unix name syntax (32 characters); other STQR names and `root`
 are reported and skipped. Template users remain available for local rescue but
-are hidden from the graphical account list. STQR administrator status does not
-grant Unix root/sudo access.
+are hidden from the graphical account list. A successfully authenticated STQR
+login also enables guest-local `sudo` for that account, using its own STQR
+password. This applies to private PXE overlays and maintenance sessions; the
+UID-scoped policy is removed when the last managed login closes. It grants no
+additional cluster or bucket permissions and installs no administrator secret.
+Ordinary host installation does not enable this prepared-guest option.
 
 The builder installs `pam_stqr`, `stqr-home`, the compatible boot client and a
 credential-free login manifest. The module is enabled in `common-auth` and before
@@ -628,3 +651,12 @@ editor user; their image bucket is never deleted. The same maintenance guard
 retains an orphan editor account while any client still has its image open;
 automatic retries finish that cleanup once the image becomes idle. Stop the gateway and keep its
 private cache if a member is unavailable; remaining records allow later retry.
+
+Temporary overlay boots disable automatic APT/unattended upgrades and apply a
+system-wide Snap auto-refresh hold before PID1 starts. Snap seeding, installation
+and explicit `snap refresh`/APT commands remain available. `edit-image` (including
+`test-boot --no-overlay` on its private writable copy) uses the authenticated edit
+claim and leaves automatic updates available; if its image inherited our overlay
+policy, it restores the previous Snap hold and removes only STQR's policy files.
+The shared published lower is never modified by an overlay boot. Snap requires
+2.58 or newer, including support for the global `refresh.hold=forever` setting.

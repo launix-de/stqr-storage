@@ -156,6 +156,12 @@ func TestRebuildYieldsWithoutStarvingUnderForegroundLoad(t *testing.T) {
 // A helper can select a live capacity offer before the worker rejects it, but
 // only acquire its execution gate after the rejection has been persisted.
 func TestRangeCapacityHelperRetriesAbortedHandoff(t *testing.T) {
+	testRangeCapacityHelperRetry(t, true)
+}
+func TestRangeCapacityHelperRetriesOwnRejectedHandoff(t *testing.T) {
+	testRangeCapacityHelperRetry(t, false)
+}
+func testRangeCapacityHelperRetry(t *testing.T, alreadyAborted bool) {
 	node := startDaemonTestNode(t, filepath.Join(t.TempDir(), "node.yaml"), nil, false)
 	s := node.node
 	a := addReplicaDataVolume(t, s, "source", "hdd", 8<<20)
@@ -185,6 +191,30 @@ func TestRangeCapacityHelperRetriesAbortedHandoff(t *testing.T) {
 	}
 	if err := s.scopes.reserve(p); err != nil {
 		t.Fatal(err)
+	}
+	if !alreadyAborted {
+		// Execute the real reserved handoff in the helper itself. Refusing
+		// the target's first storage mutation is a failed advisory candidate,
+		// not a proof that this caller's independent write cannot fit.
+		if err := target.SetAdmission(func(volume.StorageChange) (uint64, error) { return 0, volume.ErrFull }); err != nil {
+			t.Fatal(err)
+		}
+		helped, err := s.scopes.stealSpace(ctx, bucket.ID(), source)
+		response := httptest.NewRecorder()
+		s3Failure(response, err)
+		if !helped || objectStatus(err) != 503 || response.Code != 503 {
+			t.Fatalf("helper's rejected candidate must retry: helped=%v native=%d S3=%d err=%v", helped, objectStatus(err), response.Code, err)
+		}
+		h, e := a.Open(false)
+		if e != nil {
+			t.Fatal(e)
+		}
+		got, _, e := h.Get(volume.Key{Bucket: bucket.ID(), Object: object})
+		h.Close()
+		if e != nil || string(got) != "original" {
+			t.Fatal("rejected candidate changed canonical bytes", string(got), e)
+		}
+		return
 	}
 	// Hold the worker's gate at the exact selection/recheck boundary.
 	r := s.scopes

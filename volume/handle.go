@@ -282,10 +282,18 @@ func (h *Handle) Check(k Key, opts Options) error {
 // WholeObject also compares
 // the complete old length before replacing the object; CreateOnly requires absence.
 func (h *Handle) CAS(k Key, offset uint64, expected, replacement []byte, opts Options) (Info, error) {
-	if err := validateCAS(offset, expected, replacement, opts); err != nil {
+	return h.CASReader(k, offset, expected, bytes.NewReader(replacement), uint64(len(replacement)), opts)
+}
+
+// CASReader consumes exactly length replacement bytes under this handle's write
+// lock. The reader is borrowed only for this call. Comparison, source validation
+// and publication remain atomic: a short/failing source publishes no partial
+// replacement. Additional source bytes belong to the caller and are not read.
+func (h *Handle) CASReader(k Key, offset uint64, expected []byte, replacement io.Reader, length uint64, opts Options) (Info, error) {
+	if err := validateCAS(offset, expected, length, opts); err != nil {
 		return Info{}, err
 	}
-	r, err := h.mutate(opCAS, k, offset, uint64(len(replacement)), bytes.NewReader(replacement), expected, opts)
+	r, err := h.mutate(opCAS, k, offset, length, replacement, expected, opts)
 	return r.Info, err
 }
 
