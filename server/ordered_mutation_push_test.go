@@ -3,6 +3,7 @@ package server
 
 import (
 	"bytes"
+	"fmt"
 	"testing"
 
 	"github.com/launix-de/stqr-storage/client"
@@ -71,42 +72,46 @@ func TestOrderedMutationPushPrecedesSameSocketCASReply(t *testing.T) {
 }
 
 func TestOrderedMutationPushResyncPrecedesQueuedMutationReply(t *testing.T) {
-	_, ws, sub := deferSubscriptionResync(t)
-	// The writer selected one older normal frame while the publisher noticed
-	// a full queue. Its freed slot lets this CAS reply precede mailbox selection.
-	<-ws.responses
-	ackID := client.NewRequestID()
-	ws.responses <- client.EncodeMessage(client.Message{Kind: client.Response, Opcode: 0x0108,
-		ID: ackID, Body: client.ResponseBody(200, nil, "")})
-	var sent []client.Message
-	if !ws.writeSubscriptionResync(func(wire []byte) bool {
-		m, err := client.DecodeMessage(wire)
-		if err != nil {
-			t.Error(err)
-			return false
-		}
-		sent = append(sent, m)
-		return true
-	}) {
-		t.Fatal("writer failed")
-	}
-	resync, ack := -1, -1
-	for i, m := range sent {
-		if m.ID == ackID {
-			ack = i
-		}
-		if m.Opcode == client.ObjectUpdateMessage {
-			u, err := client.DecodeObjectUpdate(m.Body)
-			if err != nil || u.Subscription != sub.id || u.Change != client.UpdateResyncRequired {
-				t.Fatal(u, err)
+	for _, opcode := range []uint16{0x0108, client.ObjectAccepted} {
+		t.Run(fmt.Sprintf("opcode-%x", opcode), func(t *testing.T) {
+			_, ws, sub := deferSubscriptionResync(t)
+			// The writer selected one older normal frame while the publisher noticed
+			// a full queue. Its freed slot lets this CAS reply precede mailbox selection.
+			<-ws.responses
+			ackID := client.NewRequestID()
+			ws.responses <- client.EncodeMessage(client.Message{Kind: client.Response, Opcode: opcode,
+				ID: ackID, Body: client.ResponseBody(200, nil, "")})
+			var sent []client.Message
+			if !ws.writeSubscriptionResync(func(wire []byte) bool {
+				m, err := client.DecodeMessage(wire)
+				if err != nil {
+					t.Error(err)
+					return false
+				}
+				sent = append(sent, m)
+				return true
+			}) {
+				t.Fatal("writer failed")
 			}
-			resync = i
-		}
-	}
-	if resync < 0 || ack <= resync {
-		t.Fatal("mutation ACK overtook fail-closed invalidation", resync, ack)
-	}
-	if ws.subscriptionResync.count() != 0 {
-		t.Fatal("notice leaked")
+			resync, ack := -1, -1
+			for i, m := range sent {
+				if m.ID == ackID {
+					ack = i
+				}
+				if m.Opcode == client.ObjectUpdateMessage {
+					u, err := client.DecodeObjectUpdate(m.Body)
+					if err != nil || u.Subscription != sub.id || u.Change != client.UpdateResyncRequired {
+						t.Fatal(u, err)
+					}
+					resync = i
+				}
+			}
+			if resync < 0 || ack <= resync {
+				t.Fatal("mutation ACK overtook fail-closed invalidation", resync, ack)
+			}
+			if ws.subscriptionResync.count() != 0 {
+				t.Fatal("notice leaked")
+			}
+		})
 	}
 }
