@@ -16,6 +16,9 @@ struct ov_dir {
 struct ks_overlay_state {
 	refcount_t refs;
 	stqr_info info;
+	/* Immutable decoded state only; mutable edit clones never inherit this. */
+	struct ks_cache_stamp root_stamp;
+	bool root_stamp_valid;
 	struct buf root_head;
 	char **policy;
 	unsigned policies;
@@ -304,6 +307,26 @@ static int ov_encode(struct ks_overlay_state *s, struct buf *b)
 	}
 	return b->err;
 }
+/* Retain under the overlay lock, then validate coverage without nesting locks.
+ * The immutable state/proof stays alive even if another reader replaces it.
+ * A changed cursor (including equal replacement bytes), eviction, or loss of
+ * subscription coverage takes the ordinary guarded snapshot path. */
+static struct ks_overlay_state *ov_cached_state(struct ks_fs *f)
+{
+	struct ks_overlay_state *s;
+	mutex_lock(&f->overlay_cache_lock);
+	s = f->overlay_state;
+	if (s && s->immutable && s->root_stamp_valid)
+		refcount_inc(&s->refs);
+	else
+		s = NULL;
+	mutex_unlock(&f->overlay_cache_lock);
+	if (s && !ks_cache_stamp_current(f, ks_root_id, &s->root_stamp)) {
+		ov_put(s);
+		s = NULL;
+	}
+	return s;
+}
 static int ov_state_once(struct ks_fs *f, struct ks_overlay_state **out)
 {
 	struct ks_snapshot root = {0};
@@ -315,6 +338,11 @@ static int ov_state_once(struct ks_fs *f, struct ks_overlay_state **out)
 	void *data = NULL;
 	struct ks_overlay_state *s = NULL;
 	int err;
+	s = ov_cached_state(f);
+	if (s) {
+		*out = s;
+		return 0;
+	}
 	// Resolve the same STFL/STFT intent as ordinary inode readers. A read-only
 	// mount observes committed redo virtually; a writer can finish the intent.
 	err = ks_plain_snapshot(f, ks_root_id, &root);
@@ -403,6 +431,10 @@ static int ov_state_once(struct ks_fs *f, struct ks_overlay_state **out)
 		ov_put(s);
 		goto done;
 	}
+	/* Capture only after payload, transaction guard, and decode validation.
+	 * Failure leaves an ordinary snapshot, never an optimistic certificate. */
+	s->root_stamp_valid = ks_cache_stamp_bytes(f, ks_root_id, &info,
+						 raw.p, raw.n, &s->root_stamp);
 	mutex_lock(&f->overlay_cache_lock);
 	struct ks_overlay_state *old = f->overlay_state;
 	f->overlay_state = s;
@@ -962,28 +994,17 @@ done:
 static int ks_overlay_snapshot_cached(struct ks_fs *f, stqr_object_id id,
 				     struct ks_snapshot *out)
 {
-	struct ks_snapshot root = {0};
-	struct ks_overlay_state *state = NULL;
+	struct ks_overlay_state *state;
 	int err = -ENODATA;
 	memset(out, 0, sizeof(*out));
-	if (ks_cache_peek(f, ks_root_id, &root.raw, &root.raw_len, &root.info))
-		return err;
-	mutex_lock(&f->overlay_cache_lock);
-	state = f->overlay_state;
-	if (state && state->root_head.n == root.raw_len &&
-	    !memcmp(state->root_head.p, root.raw, root.raw_len) &&
-	    !memcmp(state->info.runtime.bytes, root.info.runtime.bytes, 16))
-		refcount_inc(&state->refs);
-	else
-		state = NULL;
-	mutex_unlock(&f->overlay_cache_lock);
+	state = ov_cached_state(f);
 	if (!state || ov_find(state, id))
 		goto done;
-	if (!ov_upper_ref(state, id) && ov_absent(f, id, root.info.proof)) {
+	if (!ov_upper_ref(state, id) && ov_absent(f, id, state->info.proof)) {
 		err = ks_plain_snapshot_cached(f->lower, id, out);
 		if (!err) {
 			out->node.inherited = true;
-			out->node.upper_absent = root.info.proof;
+			out->node.upper_absent = state->info.proof;
 		}
 	} else
 		err = ks_plain_snapshot_cached(f, id, out);
@@ -993,7 +1014,6 @@ static int ks_overlay_snapshot_cached(struct ks_fs *f, stqr_object_id id,
 		ks_snapshot_free(out);
 done:
 	ov_put(state);
-	ks_snapshot_free(&root);
 	return err;
 }
 int ks_overlay_snapshot(struct ks_fs *f, stqr_object_id id, struct ks_snapshot *out)

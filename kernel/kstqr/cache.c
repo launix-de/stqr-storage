@@ -217,6 +217,32 @@ bool ks_cache_stamp(struct ks_fs *f, stqr_object_id id, const stqr_info *observe
 	mutex_unlock(&c->lock);
 	return valid;
 }
+/* Associate decoded bytes with the exact live observation once. In particular,
+ * an update between the caller's copy and this check must never certify those
+ * old bytes with a newer cursor. Virtual transaction images cannot qualify. */
+bool ks_cache_stamp_bytes(struct ks_fs *f, stqr_object_id id, const stqr_info *observed,
+                          const void *bytes, size_t size, struct ks_cache_stamp *out)
+{
+	struct ks_cache *c = f->cache;
+	struct cached_inode *e;
+	bool valid = false;
+	if (!c)
+		return false;
+	mutex_lock(&c->lock);
+	e = find(c, id);
+	if (c->available && e && e->valid && e->ready &&
+	    e->cursor == observed->proof.cursor &&
+	    !memcmp(e->subscription.bytes, observed->proof.subscription.bytes, 16) &&
+	    !memcmp(e->info.runtime.bytes, observed->runtime.bytes, 16) &&
+	    e->size == size && !memcmp(e->raw, bytes, size)) {
+		out->subscription = e->subscription;
+		out->cursor = e->cursor;
+		list_move_tail(&e->lru, &c->lru);
+		valid = true;
+	}
+	mutex_unlock(&c->lock);
+	return valid;
+}
 bool ks_cache_stamp_current(struct ks_fs *f, stqr_object_id id, const struct ks_cache_stamp *stamp)
 {
 	struct ks_cache *c = f->cache;
