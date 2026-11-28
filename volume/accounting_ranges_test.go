@@ -349,3 +349,122 @@ func TestRangeRegistryPrunesRetiredEmptyBucketAndHonorsPins(t *testing.T) {
 		}
 	}
 }
+
+func TestRangeEmptyComplementCombinesDisjointMaintainedPrefixes(t *testing.T) {
+	v, err := New(filepath.Join(t.TempDir(), "multi-prefix.stqr"), 4<<20, SSD)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	bucket := testID(971)
+	stamp := exactRangeStamp{bucket: bucket}
+	if err = v.SetOwnershipFilter(stamp, stamp.include); err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range []AccountingRange{
+		{Bucket: bucket, PrefixBits: 2},
+		{Bucket: bucket, Start: ObjectID{0x80}, PrefixBits: 1},
+		// This overlapping child must not be counted again.
+		{Bucket: bucket, PrefixBits: 3},
+	} {
+		token, err := v.ObserveAccountingRange(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer v.ReleaseAccountingRange(token)
+	}
+	for i, object := range []ObjectID{{0x10}, {0x90}, {0xe0}} {
+		if _, err = testPut(v, Key{Bucket: bucket, Object: object}, []byte("canonical bytes"), Options{Accepted: true, RequestID: testID(uint64(972 + i))}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err = v.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	before := v.IOStats()
+	for _, start := range []byte{0x40, 0x60} {
+		got, known, err := v.QueryAccountingRange(AccountingRange{Bucket: bucket, Start: ObjectID{start}, PrefixBits: 3})
+		if err != nil || !known || got != (AccountingRangeTotals{}) {
+			t.Fatal("disjoint maintained prefixes did not prove empty remainder", got, known, err)
+		}
+	}
+	if v.IOStats() != before {
+		t.Fatal("empty-complement query read mmap/storage or synced")
+	}
+}
+
+func TestRangeEmptyComplementDoesNotDoubleCountOrIgnoreResidualKinds(t *testing.T) {
+	bucket := testID(975)
+	requested := AccountingRange{Bucket: bucket, Start: ObjectID{0x40}, PrefixBits: 3}
+	one := AccountingTotals{Logical: 7, Payload: 8, Metadata: 9, Records: 1, Objects: 1}
+	two, err := addAccounting(one, one)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"overlapping-parent-and-child", "imported-residual", "terminal-replica-residual", "partial-outside-cover"} {
+		t.Run(name, func(t *testing.T) {
+			a := newAccountingRangeIndex()
+			put := func(r AccountingRange, totals AccountingRangeTotals) {
+				row := a.add(r)
+				row.known, row.totals = true, totals
+			}
+			root := AccountingRangeTotals{Ordinary: two}
+			put(AccountingRange{Bucket: bucket, PrefixBits: 2}, AccountingRangeTotals{Ordinary: one})
+			if name == "overlapping-parent-and-child" {
+				put(AccountingRange{Bucket: bucket, PrefixBits: 3}, AccountingRangeTotals{Ordinary: one})
+			} else if name != "partial-outside-cover" {
+				put(AccountingRange{Bucket: bucket, Start: ObjectID{0x80}, PrefixBits: 1}, AccountingRangeTotals{Ordinary: one})
+				if name == "imported-residual" {
+					root.Imported = AccountingTotals{Payload: 3, Metadata: 4, Records: 1, Objects: 1}
+				} else {
+					root.Ordinary.Records++
+					root.Ordinary.Metadata++
+					root.Ordinary.ReplicaRecords++
+				}
+			}
+			put(AccountingRange{Bucket: bucket}, root)
+			_, known, err := a.query(requested)
+			if err != nil || known {
+				t.Fatal("incomplete proof invented empty range", known, err)
+			}
+		})
+	}
+}
+
+func TestRangeEmptyComplementRejectsCounterOverflow(t *testing.T) {
+	a := newAccountingRangeIndex()
+	bucket := testID(976)
+	for _, r := range []AccountingRange{{Bucket: bucket}, {Bucket: bucket, PrefixBits: 2}, {Bucket: bucket, Start: ObjectID{0x80}, PrefixBits: 1}} {
+		row := a.add(r)
+		row.known = true
+		row.totals.Ordinary = AccountingTotals{Logical: ^uint64(0), Records: 1, Objects: 1}
+	}
+	_, known, err := a.query(AccountingRange{Bucket: bucket, Start: ObjectID{0x40}, PrefixBits: 3})
+	if !errors.Is(err, ErrCorrupt) || known {
+		t.Fatal("overflow accepted as accounting proof", known, err)
+	}
+}
+
+func TestRangeEmptyComplementIncludesImportedAndReplicaCounters(t *testing.T) {
+	a := newAccountingRangeIndex()
+	bucket := testID(977)
+	part := AccountingRangeTotals{
+		Ordinary: AccountingTotals{Logical: 2, Payload: 3, Metadata: 4, Records: 2, Objects: 1, ReplicaRecords: 1},
+		Imported: AccountingTotals{Logical: 5, Payload: 6, Metadata: 7, Records: 3, Objects: 2, ReplicaRecords: 1},
+	}
+	total, err := addRangeAccounting(part, part)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range []AccountingRange{{Bucket: bucket}, {Bucket: bucket, PrefixBits: 2}, {Bucket: bucket, PrefixBits: 3}, {Bucket: bucket, Start: ObjectID{0x80}, PrefixBits: 1}} {
+		row := a.add(r)
+		row.known, row.totals = true, part
+		if r.PrefixBits == 0 {
+			row.totals = total
+		}
+	}
+	got, known, err := a.query(AccountingRange{Bucket: bucket, Start: ObjectID{0x60}, PrefixBits: 3})
+	if err != nil || !known || got != (AccountingRangeTotals{}) {
+		t.Fatal(got, known, err)
+	}
+}

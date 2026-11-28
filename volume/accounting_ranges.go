@@ -2,6 +2,7 @@
 package volume
 
 import (
+	"bytes"
 	"fmt"
 	"math"
 	"math/bits"
@@ -174,15 +175,12 @@ func (a *accountingRangeIndex) query(r AccountingRange) (AccountingRangeTotals, 
 			if row.totals.Ordinary.Records == 0 && row.totals.Imported.Records == 0 {
 				return AccountingRangeTotals{}, true, nil
 			}
-			// A known descendant containing ALL of an ancestor's records proves
-			// every disjoint complement prefix is empty, even for a deep split.
-			for child, c := range a.rows {
-				if child.Bucket != r.Bucket || !c.known || child.PrefixBits <= key.PrefixBits || !accountingRangeContains(key, child.Start) || c.totals != row.totals {
-					continue
-				}
-				if !accountingRangeContains(child, r.Start) && !accountingRangeContains(r, child.Start) {
-					return AccountingRangeTotals{}, true, nil
-				}
+			// All records may be spread across several known prefixes outside
+			// the requested child. Only their disjoint union is a proof: counting
+			// an ancestor and its descendant twice could invent an empty range.
+			zero, err := a.emptyComplement(r, key, row.totals)
+			if err != nil || zero {
+				return AccountingRangeTotals{}, zero, err
 			}
 		}
 		if key.PrefixBits > r.PrefixBits && accountingRangeContains(r, key.Start) {
@@ -207,6 +205,51 @@ func (a *accountingRangeIndex) query(r AccountingRange) (AccountingRangeTotals, 
 	total, err := addRangeAccounting(l, rr)
 	return total, err == nil, err
 }
+
+// emptyComplement uses only maintained prefix counters. Prefixes are dyadic,
+// so two overlapping prefixes always have an ancestor/descendant relationship.
+// Select parents first and skip their descendants to count every record at most
+// once. Equality of every ordinary/imported field proves the remainder empty;
+// neither partial sums nor proportional estimates can establish that proof.
+func (a *accountingRangeIndex) emptyComplement(requested, ancestor AccountingRange, total AccountingRangeTotals) (bool, error) {
+	outside := make([]AccountingRange, 0)
+	for key, row := range a.rows {
+		if key.Bucket != ancestor.Bucket || !row.known || key.PrefixBits <= ancestor.PrefixBits ||
+			!accountingRangeContains(ancestor, key.Start) || accountingRangeContains(key, requested.Start) || accountingRangeContains(requested, key.Start) {
+			continue
+		}
+		outside = append(outside, key)
+	}
+	sort.Slice(outside, func(i, j int) bool {
+		if outside[i].PrefixBits != outside[j].PrefixBits {
+			return outside[i].PrefixBits < outside[j].PrefixBits
+		}
+		return bytes.Compare(outside[i].Start[:], outside[j].Start[:]) < 0
+	})
+	selected := make(map[AccountingRange]struct{}, len(outside))
+	var sum AccountingRangeTotals
+	for _, key := range outside {
+		covered := false
+		for n := ancestor.PrefixBits + 1; n < key.PrefixBits; n++ {
+			parent := AccountingRange{Bucket: key.Bucket, Start: accountingPrefix(key.Start, n), PrefixBits: n}
+			if _, ok := selected[parent]; ok {
+				covered = true
+				break
+			}
+		}
+		if covered {
+			continue
+		}
+		var err error
+		sum, err = addRangeAccounting(sum, a.rows[key].totals)
+		if err != nil {
+			return false, err
+		}
+		selected[key] = struct{}{}
+	}
+	return sum == total, nil
+}
+
 func (v *Volume) ObserveAccountingRange(r AccountingRange) (AccountingRangeToken, error) {
 	if !validAccountingRange(r) {
 		return AccountingRangeToken{}, ErrRange
