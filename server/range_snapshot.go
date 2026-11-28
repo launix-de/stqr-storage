@@ -143,6 +143,15 @@ func (r *rangeManager) receiveSnapshot(m client.Message, actor client.ID, force 
 		if err != nil {
 			return nil, err
 		}
+		// A same-node destination is also an existing physical source. Its
+		// complete local inventory below establishes the baseline before READY.
+		accounting, err := observeRangeAccounting(store, t.plan, t.plan.Source == r.node && t.plan.Target == r.node)
+		if err != nil {
+			return nil, err
+		}
+		if err = store.ReleaseAccountingRange(accounting.token); err != nil {
+			return nil, err
+		}
 		generation := store.Stats().Generation
 		r.mu.Lock()
 		defer r.mu.Unlock()
@@ -608,6 +617,26 @@ func (r *rangeManager) sendSnapshot(ctx context.Context, p rangePlan, final bool
 	if _, err := r.call(ctx, p.Target, peerRangeSnapshot, e.B); err != nil {
 		return [32]byte{}, client.Proof{}, err
 	}
+	seeds := map[*volume.Volume]*rangeAccountingSeed{}
+	{
+		for _, v := range r.sourceVolumes(p) {
+			seed, err := observeRangeAccounting(v, p, true)
+			if err != nil {
+				return [32]byte{}, client.Proof{}, err
+			}
+			seeds[v] = seed
+			defer func(v *volume.Volume, seed *rangeAccountingSeed) {
+				if !seed.retained {
+					_ = v.ReleaseAccountingRange(seed.token)
+				}
+			}(v, seed)
+		}
+	}
+	var capacityErr error
+	learnOnFailure := false
+	for _, seed := range seeds {
+		learnOnFailure = learnOnFailure || seed.needed
+	}
 	digest := sha256.New()
 	var logicalUsed uint64
 	for _, v := range r.sourceVolumes(p) {
@@ -618,6 +647,16 @@ func (r *rangeManager) sendSnapshot(ctx context.Context, p rangePlan, final bool
 				return [32]byte{}, client.Proof{}, err
 			}
 			records, err := p.scanObjects(h, after, 128)
+			if err == nil && seeds[v] != nil && seeds[v].needed {
+				for _, record := range records {
+					row, e := h.AccountingForObject(record.Key)
+					if e != nil {
+						err = e
+						break
+					}
+					seeds[v].add(row)
+				}
+			}
 			h.Close()
 			if err != nil {
 				return [32]byte{}, client.Proof{}, err
@@ -626,6 +665,14 @@ func (r *rangeManager) sendSnapshot(ctx context.Context, p rangePlan, final bool
 				break
 			}
 			for _, record := range records {
+				if err := ctx.Err(); err != nil {
+					return [32]byte{}, client.Proof{}, err
+				}
+				// Finish only this already-started metadata pass after a
+				// capacity refusal. Never read/send further object payloads.
+				if capacityErr != nil {
+					continue
+				}
 				if err := r.server.waitForUserIO(ctx); err != nil {
 					return [32]byte{}, client.Proof{}, err
 				}
@@ -641,6 +688,10 @@ func (r *rangeManager) sendSnapshot(ctx context.Context, p rangePlan, final bool
 				}
 				header, hash, err := r.sendObject(ctx, p, v, record.Key)
 				if err != nil {
+					if statusOf(err) == 507 && learnOnFailure {
+						capacityErr = err
+						continue
+					}
 					return [32]byte{}, client.Proof{}, err
 				}
 				digest.Write([]byte{0})
@@ -679,6 +730,18 @@ func (r *rangeManager) sendSnapshot(ctx context.Context, p rangePlan, final bool
 					return err
 				}
 				records, err := h.ScanRequestRecords(cursor, 128)
+				if err == nil && seeds[v] != nil && seeds[v].needed {
+					for _, record := range records {
+						if record.Key.Bucket == volume.ID(p.Before.Bucket) && p.contains(record.Key.Object) {
+							row, e := h.AccountingForRequest(record.ID)
+							if e != nil {
+								err = e
+								break
+							}
+							seeds[v].add(row)
+						}
+					}
+				}
 				h.Close()
 				if err != nil {
 					return err
@@ -687,7 +750,14 @@ func (r *rangeManager) sendSnapshot(ctx context.Context, p rangePlan, final bool
 					break
 				}
 				for _, record := range records {
-					if record.Key.Bucket == volume.ID(p.Before.Bucket) && p.contains(record.Key.Object) {
+					if capacityErr == nil && record.Key.Bucket == volume.ID(p.Before.Bucket) && p.contains(record.Key.Object) {
+						owner, e := r.snapshotReceiptOwner(p, record)
+						if e != nil {
+							return e
+						}
+						if owner != v {
+							continue
+						}
 						if _, err := file.Write(encodeRangeReceipt(record)); err != nil {
 							return err
 						}
@@ -697,6 +767,9 @@ func (r *rangeManager) sendSnapshot(ctx context.Context, p rangePlan, final bool
 				cursor = &next
 			}
 
+			if capacityErr != nil {
+				return nil
+			}
 			if _, err := file.Seek(0, io.SeekStart); err != nil {
 				return err
 			}
@@ -728,10 +801,60 @@ func (r *rangeManager) sendSnapshot(ctx context.Context, p rangePlan, final bool
 			return [32]byte{}, client.Proof{}, err
 		}
 	}
+	if p.Source == p.Target {
+		local, err := r.destination(p)
+		if err != nil {
+			return [32]byte{}, client.Proof{}, err
+		}
+		seed, err := observeRangeAccounting(local, p, true)
+		if err != nil {
+			return [32]byte{}, client.Proof{}, err
+		}
+		seeds[local] = seed
+		defer func() {
+			if !seed.retained {
+				_ = local.ReleaseAccountingRange(seed.token)
+			}
+		}()
+		n, err := r.sendLocalSnapshotInventory(ctx, p, local, seed, digest, capacityErr != nil)
+		if err != nil {
+			return [32]byte{}, client.Proof{}, err
+		}
+		if n > math.MaxUint64-logicalUsed {
+			return [32]byte{}, client.Proof{}, volume.ErrRange
+		}
+		logicalUsed += n
+	}
+	for v, seed := range seeds {
+		if seed.needed {
+			if err := v.SeedAccountingRange(seed.token, seed.totals); err != nil {
+				if capacityErr != nil {
+					return [32]byte{}, client.Proof{}, capacityErr
+				}
+				// Concurrent source writes are permitted during the bulk pass.
+				// They invalidate its optional accounting observation; only
+				// the later frozen pass can authorize ownership publication.
+				if !final && errors.Is(err, volume.ErrBusy) {
+					continue
+				}
+				return [32]byte{}, client.Proof{}, err
+			}
+			if capacityErr != nil {
+				r.retainAccountingHint(p, v, seed)
+			}
+		}
+	}
+	if capacityErr != nil {
+		return [32]byte{}, client.Proof{}, capacityErr
+	}
 	var sum [32]byte
 	copy(sum[:], digest.Sum(nil))
 	quotaUsed := uint64(0)
 	if !final {
+		// Preserve the existing bulk credit contract with older peers. A
+		// finite physical-quota bucket may need a stable bulk observation
+		// before retrying: an invalidated observation cannot be replaced by
+		// estimated credit. The final frozen pass always requires exact data.
 		var err error
 		quotaUsed, err = r.physicalFootprint(p)
 		if err != nil {

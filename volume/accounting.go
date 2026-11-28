@@ -88,9 +88,10 @@ func (v *Volume) initAccounting() error {
 }
 
 type accountingRecord struct {
-	key        Key
-	allocation bucketAllocation
-	imported   bool
+	replicaRecords uint64
+	key            Key
+	allocation     bucketAllocation
+	imported       bool
 }
 
 type bucketOwnershipProof struct{ include, known bool }
@@ -116,6 +117,10 @@ func (v *Volume) scanAccountingWithContext(ctx context.Context, stamp any, inclu
 	selected := make(map[ID]bucketAllocation)
 	proofs := make(map[ID]bucketOwnershipProof)
 	totals, aggregate := stamp.(OwnershipBucketTotals)
+	ranges, rangeErr := newAccountingRangeBootstrap(stamp)
+	if rangeErr != nil {
+		return nil, nil, rangeErr
+	}
 	err := v.walkIndex(func(x indexEntry) error {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -125,6 +130,11 @@ func (v *Volume) scanAccountingWithContext(ctx context.Context, stamp any, inclu
 			return err
 		}
 		addAllocation(all, r.key.Bucket, r.allocation)
+		if ranges != nil {
+			if err := ranges.addRecord(r); err != nil {
+				return err
+			}
+		}
 		if !owned {
 			return nil
 		}
@@ -144,6 +154,9 @@ func (v *Volume) scanAccountingWithContext(ctx context.Context, stamp any, inclu
 		}
 		return nil
 	})
+	if err == nil && ranges != nil {
+		v.rangeAccounting = ranges
+	}
 	return all, selected, err
 }
 
@@ -188,6 +201,7 @@ func (v *Volume) accountRecordAt(x indexEntry) (accountingRecord, error) {
 		return r, nil
 	}
 	if k[0] == 2 {
+		r.replicaRecords = 1
 		replica, err := v.replicaAt(ptr)
 		if err != nil {
 			return r, err
@@ -463,6 +477,11 @@ func (v *Volume) SetOwnershipFilter(stamp any, include func(Key, bool) bool) err
 	}
 	if v.owned != nil && v.ownerStamp == stamp {
 		return nil
+	}
+	if v.accounting != nil {
+		if handled, err := v.setRangeOwnership(stamp, include); handled {
+			return err
+		}
 	}
 	if v.accounting == nil {
 		all, selected, err := v.scanAccounting(stamp, include, true)

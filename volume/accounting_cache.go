@@ -83,6 +83,15 @@ func (v *Volume) ConfigureAccounting(o AccountingOptions) (bool, error) {
 			v.accountReady.Store(true)
 		}
 	}
+	if v.accountReady.Load() {
+		// Startup configures ownership before and after replaying range journals.
+		// Exact cached scopes are facts, not permissions. Retain them through
+		// that incomplete first partition; the normal ownership installation
+		// prunes obsolete scopes once the full replayed partition is available.
+		if err := v.reconcileAccountingRanges(v.ownerStamp, true); err != nil {
+			return false, err
+		}
+	}
 	if v.accountReady.Load() && v.observer != nil {
 		v.observer(v.storageSnapshot(v.accounting, v.owned, v.sb))
 	}
@@ -100,74 +109,7 @@ func (v *Volume) AccountingReady() bool { return !v.accountManaged.Load() || v.a
 // takes the exclusive lock; cancellation/error leaves totals explicitly unknown.
 // No object directory or per-object accounting is retained. Context is checked
 // before every backend page read, as well as every canonical index entry.
-func (v *Volume) WarmAccounting(ctx context.Context) error {
-	if ctx == nil {
-		return ErrRange
-	}
-	v.accountWarm.Lock()
-	defer v.accountWarm.Unlock()
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	var epoch uint64
-	var sb Superblock
-	var all, owned map[ID]bucketAllocation
-	alreadyReady := false
-	err := func() error {
-		v.mu.RLock()
-		defer v.mu.RUnlock()
-		if err := v.check(false); err != nil {
-			return err
-		}
-		if !v.accountManaged.Load() || v.accountReady.Load() {
-			alreadyReady = true
-			return nil
-		}
-		epoch, sb = v.accountEpoch, v.sb
-		// Never copy mutexes or populate a full object directory. Scan caches stay
-		// private and bounded, independently of foreground cache contents.
-		scan := &Volume{dev: &meteredIO{VolumeIO: &accountingContextIO{VolumeIO: v.dev, ctx: ctx}}, sb: sb, limit: v.limit, cache: newCache(256, 2<<20), nodes: newNodeCache(256, 2<<20), state: v.state, deferred: v.deferred, staging: v.staging, fence: v.fence, checkpointing: v.checkpointing}
-		var err error
-		all, owned, err = scan.scanAccountingContext(ctx, v.ownerStamp, v.ownerFilter)
-		return err
-	}()
-	if err != nil {
-		return err
-	}
-	if alreadyReady {
-		return nil
-	}
-	if err = ctx.Err(); err != nil {
-		return err
-	}
-	err = func() error {
-		v.mu.Lock()
-		defer v.mu.Unlock()
-		// An existing reader may delay publication after the scan completed.
-		// Cancellation during that wait must not turn unknown totals ready.
-		if err = ctx.Err(); err != nil {
-			return err
-		}
-		if err = v.check(false); err != nil {
-			return err
-		}
-		if epoch != v.accountEpoch || sb != v.sb {
-			return ErrBusy
-		}
-		v.accounting, v.owned = all, owned
-		v.accountReady.Store(true)
-		if v.observer != nil {
-			v.observer(v.storageSnapshot(all, owned, v.sb))
-		}
-		return nil
-	}()
-	if err != nil {
-		return err
-	}
-	// Advisory filesystem work never holds the exclusive publication lock.
-	_ = v.SaveAccountingCache()
-	return nil
-}
+func (v *Volume) WarmAccounting(ctx context.Context) error { return v.warmAccountingPages(ctx) }
 
 type accountingContextIO struct {
 	VolumeIO
@@ -292,6 +234,17 @@ func (v *Volume) encodeAccountingCheckpointCacheLocked() (string, []byte, error)
 			}
 		}
 	}
+	rangeBytes, rangeErr := v.encodeAccountingRanges()
+	if rangeErr != nil {
+		return "", nil, rangeErr
+	}
+	if rangeBytes != nil {
+		if len(rangeBytes) > accountingCacheLimit-len(b)-sha256.Size {
+			return "", nil, ErrRange
+		}
+		copy(b, "STQRAC02")
+		b = append(b, rangeBytes...)
+	}
 	sum := sha256.Sum256(b)
 	b = append(b, sum[:]...)
 	return v.accountCachePath, b, nil
@@ -342,12 +295,20 @@ func (v *Volume) loadAccountingCacheLocked() (map[ID]bucketAllocation, map[ID]bu
 	}
 	sum := sha256.Sum256(b[:len(b)-sha256.Size])
 	digest, err := v.accountingDigest()
-	if err != nil || string(b[:8]) != "STQRAC01" || !bytes.Equal(sum[:], b[len(b)-sha256.Size:]) || !bytes.Equal(digest[:], b[8:40]) || !bytes.Equal(v.sb.Identity.VolumeID[:], b[40:56]) {
+	if err != nil || (string(b[:8]) != "STQRAC01" && string(b[:8]) != "STQRAC02") || !bytes.Equal(sum[:], b[len(b)-sha256.Size:]) || !bytes.Equal(digest[:], b[8:40]) || !bytes.Equal(v.sb.Identity.VolumeID[:], b[40:56]) {
 		return nil, nil, false
 	}
 	n, m := binary.LittleEndian.Uint64(b[88:96]), binary.LittleEndian.Uint64(b[96:104])
 	limit := uint64((len(b) - accountingCacheHeader - sha256.Size) / accountingCacheEntry)
-	if n > limit || m > limit-n || n+m != limit || uint64(len(b)) != accountingCacheHeader+(n+m)*accountingCacheEntry+sha256.Size {
+	if n > limit || m > limit-n {
+		return nil, nil, false
+	}
+	accountEnd := uint64(accountingCacheHeader) + (n+m)*accountingCacheEntry
+	version2 := string(b[:8]) == "STQRAC02"
+	if !version2 && (n+m != limit || uint64(len(b)) != accountEnd+sha256.Size) {
+		return nil, nil, false
+	}
+	if version2 && accountEnd+8 > uint64(len(b)-sha256.Size) {
 		return nil, nil, false
 	}
 	maps := []map[ID]bucketAllocation{make(map[ID]bucketAllocation, int(n)), make(map[ID]bucketAllocation, int(m))}
@@ -378,7 +339,21 @@ func (v *Volume) loadAccountingCacheLocked() (map[ID]bucketAllocation, map[ID]bu
 			return nil, nil, false
 		}
 	}
+	var ranges *accountingRangeIndex
+	if version2 {
+		var exact bool
+		ranges, exact = decodeAccountingRanges(b[accountEnd:len(b)-sha256.Size], maps[0])
+		if !exact {
+			return nil, nil, false
+		}
+	}
 	if !v.accountOwnerKnown || !bytes.Equal(v.accountOwnerKey[:], b[56:88]) {
+		return maps[0], nil, false
+	}
+	if ranges != nil {
+		v.rangeAccounting = ranges
+	}
+	if _, needs := v.ownerStamp.(OwnershipRangePartition); needs && !version2 {
 		return maps[0], nil, false
 	}
 	return maps[0], maps[1], true

@@ -79,11 +79,14 @@ func TestTicket32FilesystemPhysicalReclamation(t *testing.T) {
 		t.Fatal(err)
 	}
 	closeMount(c)
+	var reachable uint64
 	collect := func() volume.Stats {
 		maintenance := dial()
-		if _, err := maintenance.CheckFilesystem(ctx); err != nil {
+		report, err := maintenance.CheckFilesystem(ctx)
+		if err != nil {
 			t.Fatal(err)
 		}
+		reachable = report.Reachable
 		closeMount(maintenance)
 		return b.allVolumes()[0].Stats()
 	}
@@ -126,7 +129,9 @@ func TestTicket32FilesystemPhysicalReclamation(t *testing.T) {
 	}
 	closeMount(c)
 	final := collect()
-	if final.Objects != 1 || final.DataPhysical >= baseline.DataPhysical {
+	// The filesystem keeps its root and operational orphan-queue root. They
+	// must both be reachable; no unlinked file/data objects may remain.
+	if final.Objects != reachable || final.Objects > 2 || final.DataPhysical >= baseline.DataPhysical {
 		t.Fatalf("unlinked file payload retained: %+v", final)
 	}
 	t.Logf("after 100 native overwrite/collection cycles: live objects=%d data=%d metadata=%d admission-free=%d; settled operation metadata was reclaimed", last.Objects, last.DataPhysical, last.MetadataPhysical, last.AdmissionFreePhysical)

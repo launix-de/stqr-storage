@@ -506,8 +506,21 @@ func TestDaemonExclusionCancelsUncommittedHandoffs(t *testing.T) {
 			e.Bool(true)
 			e.U64(epoch)
 			m := client.Message{Kind: client.Request, Opcode: client.ForceDisconnect, ID: client.NewRequestID(), Body: e.B}
-			if status, reply := bucketHTTPReply(t, survivor.node, m, admin.Username, admin.Password); status != 200 {
-				t.Fatal("force interrupted handoff", status, string(reply.Body))
+			for {
+				status, _ := bucketHTTPReply(t, survivor.node, m, admin.Username, admin.Password)
+				if status == 200 {
+					break
+				}
+				if status != 202 {
+					t.Fatal("force interrupted handoff", status)
+				}
+				// Accepted asynchronous administration is not completion. Retry
+				// the same operation ID until its exclusion receipt is final.
+				select {
+				case <-ctx.Done():
+					t.Fatal("force operation did not complete", ctx.Err())
+				case <-time.After(25 * time.Millisecond):
+				}
 			}
 			survivor.node.scopes.mu.Lock()
 			tx := survivor.node.scopes.txns[p.id()]
@@ -1121,4 +1134,35 @@ func TestDaemonForceRetryAfterApplyResumesOriginalIntent(t *testing.T) {
 	if status, _ := bucketHTTPReply(t, target.node, request, admin.Username, admin.Password); status != 200 {
 		t.Fatal("completed retry after restart", status)
 	}
+}
+
+func TestForcePromotedAccountingLivesUntilPlacementInstalled(t *testing.T) {
+	source, target := client.ID{1}, client.ID{2}
+	bucket := client.ID{3}
+	p := rangePlan{Before: client.MapPatch{Bucket: bucket}, Moving: client.RangeEntry{Start: client.ObjectID{0x80}, PrefixBits: 1}, Source: source, Target: target}
+	id := [32]byte{4}
+	r := &rangeManager{node: target, server: &Server{}, order: [][32]byte{id}, txns: map[[32]byte]*rangeTxn{id: {plan: p, forceRetired: true, forcePromotion: &controlClaim{Base: controlBase{Membership: client.Membership{Epoch: 1}}}}}}
+	want := volume.AccountingRange{Bucket: volume.ID(bucket), Start: volume.ObjectID{0x80}, PrefixBits: 1}
+	check := func(epoch, placementEpoch uint64, members []client.Member, retained bool) {
+		t.Helper()
+		r.server.currentSystem.Store(&systemView{manifest: systemManifest{Membership: client.Membership{Epoch: epoch, Members: members}}})
+		r.server.placement.Store(&placementImage{Membership: placementEpoch})
+		r.publishActivityLocked()
+		got := r.activity.Load()
+		if got.Active != 0 {
+			t.Fatal("retired handoff became an active migration")
+		}
+		if retained {
+			if len(got.Accounting) != 1 || got.Accounting[0] != want {
+				t.Fatal("sealed promotion lost exact accounting before ownership apply", got.Accounting)
+			}
+		} else if len(got.Accounting) != 0 {
+			t.Fatal("installed ownership retained obsolete promotion scope", got.Accounting)
+		}
+	}
+	check(1, 1, []client.Member{{ID: source}, {ID: target}}, true)
+	check(2, 2, []client.Member{{ID: source}, {ID: target}}, true)
+	check(1, 1, []client.Member{{ID: target}}, true)
+	check(2, 1, []client.Member{{ID: target}}, true)
+	check(2, 2, []client.Member{{ID: target}}, false)
 }
