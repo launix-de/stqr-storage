@@ -543,3 +543,104 @@ func TestOptionalWritebackMalformedAnchorIsOnlyCacheMiss(t *testing.T) {
 		})
 	}
 }
+
+func TestOptionalWritebackFailedNewCutDoesNotRequireRecoveryState(t *testing.T) {
+	d := &writebackTestIO{crashIO: newCrash(4 << 20)}
+	v, e := Format(d, FormatOptions{Class: SSD})
+	if e != nil {
+		t.Fatal(e)
+	}
+	if _, e = testPut(v, testKey(1), []byte("confirmed"), Options{}); e != nil {
+		t.Fatal(e)
+	}
+	if _, e = testPut(v, testKey(1), []byte("accepted"), Options{Accepted: true}); e != nil {
+		t.Fatal(e)
+	}
+	// Simulate the transient ReadAt failure while preparing the new writeback cut.
+	// It must not leave a required record that prevents old canonical from opening.
+	d.failReadOffset = 0
+	d.failReadCount = 1
+	fact, e := v.CloseWithWritebackToken(ID{8})
+	if e == nil || fact.Complete {
+		t.Fatal("failed cut reported coverage", fact, e)
+	}
+	r, e := Open(d, OpenOptions{})
+	if e != nil {
+		t.Fatal("failed optional cut blocked startup", e)
+	}
+	mustGet(t, r, testKey(1), []byte("confirmed"))
+}
+
+func TestOptionalWritebackRestoreThenGrowCompactAndReuseWAL(t *testing.T) {
+	path := t.TempDir() + "/volume"
+	v, e := New(path, 16<<20, SSD)
+	if e != nil {
+		t.Fatal(e)
+	}
+	payload := bytes.Repeat([]byte("new-data"), 700000)
+	if _, e = testPut(v, testKey(1), payload, Options{Accepted: true}); e != nil {
+		t.Fatal(e)
+	}
+	if v.deferred.journal.n <= scratchPages*PageSize {
+		t.Log("protected-onlyredo still fits scratch; optional descriptor grows atClose")
+	}
+	fact, e := v.CloseWithWritebackToken(ID{1})
+	if e != nil {
+		t.Fatal(e)
+	}
+	v, e = New(path, 0, SSD)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if got, ok := v.RestoredWritebackFact(); !ok || got != fact {
+		t.Fatal("firstcut", got)
+	}
+	if v.deferred.journal.n <= scratchPages*PageSize {
+		t.Fatal("large optional descriptor did not grow WAL")
+	}
+	if e = v.Grow(32 << 20); e != nil {
+		t.Fatal(e)
+	}
+	if e = v.Compact(); e != nil {
+		t.Fatal(e)
+	}
+	if _, e = testPut(v, testKey(2), []byte("accepted after maintenance"), Options{Accepted: true}); e != nil {
+		t.Fatal(e)
+	}
+	before := v.IOStats().SyncOps
+	next, e := v.CloseWithWritebackToken(ID{2})
+	if e != nil {
+		t.Fatal(e)
+	}
+	if v.IOStats().SyncOps != before {
+		t.Fatal("close implicitly confirmed")
+	}
+	v, e = New(path, 0, SSD)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer v.Close()
+	if got, ok := v.RestoredWritebackFact(); !ok || got != next {
+		t.Fatal("reusedWALcut", got)
+	}
+	if v.Header().Identity.Size != 32<<20 {
+		t.Fatal("growth rolled back")
+	}
+	mustGet(t, v, testKey(1), payload)
+	mustGet(t, v, testKey(2), []byte("accepted after maintenance"))
+	if e = v.Sync(); e != nil {
+		t.Fatal(e)
+	}
+	if e = v.Close(); e != nil {
+		t.Fatal(e)
+	}
+	v, e = New(path, 0, SSD)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer v.Close()
+	if _, ok := v.RestoredWritebackFact(); ok {
+		t.Fatal("stale optionalcut survived newer canonical fingerprint")
+	}
+	mustGet(t, v, testKey(1), payload)
+}
