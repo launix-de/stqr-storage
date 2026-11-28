@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/launix-de/stqr-storage/internal/decay"
 	"github.com/launix-de/stqr-storage/volume"
 )
 
@@ -43,8 +44,15 @@ func BenchmarkStatisticsTraffic(b *testing.B) {
 }
 
 func BenchmarkStatisticsRate(b *testing.B) {
+	var accumulator decay.Accumulator
+	now := time.Now()
+	accumulator.Tick(now, defaultPlacementStatsHalfLife)
 	b.ReportAllocs()
+	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		statisticsRateSink = statisticsRate(100, 200, time.Second, defaultPlacementStatsHalfLife)
+		accumulator.Add(200)
+		now = now.Add(time.Second)
+		accumulator.Tick(now, defaultPlacementStatsHalfLife)
 	}
+	statisticsRateSink = accumulator.AveragePerSecond()
 }

@@ -12,11 +12,10 @@ import (
 type pgRebuildWorker struct{ wake, stop chan struct{} }
 
 type pgRebuildCatalog struct {
-	groups      map[string][]BucketDescription
-	captured    time.Time
-	snapshots   []client.StatsSnapshot
-	seen        map[client.ID]time.Time
-	volumeRates map[client.ID]placementVolumeRate
+	groups    map[string][]BucketDescription
+	captured  time.Time
+	snapshots []client.StatsSnapshot
+	seen      map[client.ID]time.Time
 }
 
 // Collect catalog/telemetry once per node tick; PG workers never enumerate the
@@ -49,7 +48,6 @@ func (r *rangeManager) startPGWorkers() {
 				}
 			}
 			s.peerStatsMu.RUnlock()
-			catalog.volumeRates = placementVolumeRates(catalog.snapshots, r.pgCatalog.Load(), s.placementStatsHalfLife())
 			for _, d := range s.bucketSnapshots() {
 				if d.ID == systemBucket.String() || d.DeletionComplete || d.State == BucketDeleting {
 					continue

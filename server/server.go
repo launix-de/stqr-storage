@@ -87,6 +87,7 @@ type Server struct {
 	sockets                map[*wsSession]struct{}
 	latest                 atomic.Pointer[client.StatsSnapshot]
 	retiredIO              client.IOStats
+	statistics             statisticsBook
 	userIO                 sync.Map
 	ioPriority             ioPriorities
 	cleanupMu              sync.Mutex
