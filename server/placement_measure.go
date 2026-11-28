@@ -54,7 +54,7 @@ func (r *rangeManager) placementWeights(image *placementImage, buckets map[clien
 // Missing statistics mean unknown, not an empty range. No cache miss or timer
 // is permission to census object, request or replica indexes. Exact inventory
 // belongs to execution of a selected map difference, not optimization scoring.
-func (r *rangeManager) measuredPlacement(shape placementShape, entry client.RangeEntry, d BucketDescription, weights map[placementWeightKey]float64) (placementMeasurement, bool) {
+func (r *rangeManager) measuredPlacement(shape placementShape, entry client.RangeEntry, d BucketDescription, _ map[placementWeightKey]float64) (placementMeasurement, bool) {
 	key := rangeMetricKey{shape.bucket, shape.start, shape.bits}
 	var prior placementMeasurement
 	if value, ok := r.measurements.Load(key); ok {

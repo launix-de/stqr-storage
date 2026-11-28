@@ -119,7 +119,7 @@ func planningRangeCost(v rangeAccountingReader, scope volume.AccountingRange, re
 }
 
 // Capacity, pressure and drain use the same cost path as policy and periodic
-// placement. Rates and forecasts remain owned by Server.statistics; exact
+// placement. Existing range telemetry retains demand and growth histories; exact
 // occupancy comes from maintained Volume aggregates, never another history.
 func (r *rangeManager) rangeCosts(before client.MapPatch) (func(client.RangeEntry, *volume.ID) (uint64, uint64, error), func()) {
 	measure := func(entry client.RangeEntry, onlyVolume *volume.ID) (uint64, uint64, error) {
