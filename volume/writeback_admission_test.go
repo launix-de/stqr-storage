@@ -250,3 +250,42 @@ func TestOptionalWritebackLiveUnknownPredicatePreservesKnownQuota(t *testing.T) 
 	defer v.Close()
 	mustGet(t, v, testKey(2030), []byte("accepted"))
 }
+
+func TestOptionalWritebackUnknownObservationCannotBreakAdmittedCut(t *testing.T) {
+	d := &writebackTestIO{crashIO: newCrash(4 << 20)}
+	v, e := Format(d, FormatOptions{Class: SSD})
+	if e != nil {
+		t.Fatal(e)
+	}
+	if ready, e := v.ConfigureAccounting(AccountingOptions{CachePath: t.TempDir() + "/c"}); e != nil || !ready {
+		t.Fatal(ready, e)
+	}
+	if _, e = testPut(v, testKey(1), []byte("accepted"), Options{Accepted: true}); e != nil {
+		t.Fatal(e)
+	}
+	if v.rangeAccounting != nil {
+		t.Fatal("fixture already hasrangeproof")
+	}
+	r := AccountingRange{Bucket: testKey(1).Bucket, PrefixBits: 16}
+	_, e = v.ObserveAccountingRange(r)
+	if e != nil && !errors.Is(e, ErrRangeAccountingUnknown) {
+		t.Fatal(e)
+	}
+	if !errors.Is(e, ErrRangeAccountingUnknown) || v.rangeAccounting != nil || len(v.rangeAccountingLeases) != 0 || !v.AccountingReady() {
+		t.Fatal("rejected advisory scope published state", e)
+	}
+	mustGet(t, v, testKey(1), []byte("accepted"))
+	if _, e = testPut(v, testKey(2), []byte("data I/O stays healthy"), Options{Accepted: true}); e != nil {
+		t.Fatal("scope rejection poisoned data admission", e)
+	}
+	fact, e := v.CloseWithWritebackToken(ID{7})
+	if e != nil || !fact.Complete {
+		t.Fatal("unknown observation doomed acceptedcut", fact, e)
+	}
+	reopened, e := Open(d, OpenOptions{})
+	if e != nil {
+		t.Fatal(e)
+	}
+	mustGet(t, reopened, testKey(1), []byte("accepted"))
+	mustGet(t, reopened, testKey(2), []byte("data I/O stays healthy"))
+}

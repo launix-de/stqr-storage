@@ -416,6 +416,13 @@ func (v *Volume) reserveWritebackAccountingRows(additional int) error {
 	if g == nil || g.store.noSpill {
 		return nil
 	}
+	// A first range index for already populated buckets has no authenticated
+	// ordinary/imported full-root split. Creating only an unknown child would
+	// make the formerly valid quota cache unserializable at Close. Bootstrap
+	// that new predicate separately; do not sacrifice an admitted payload cut.
+	if additional > 0 && v.rangeAccounting == nil && len(v.accounting) != 0 {
+		return ErrRangeAccountingUnknown
+	}
 	bytes := v.projectedWritebackAccountingBytes(v.accounting, v.owned)
 	if bytes == 0 {
 		return nil
