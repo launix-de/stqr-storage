@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-import {formatNumber,formatBytes,formatRatePair} from './numbers.js';
+import {formatNumber,formatBytes,ratePairHTML} from './numbers.js';
 import {entityRate,throughputHTML,userTrafficSummary,recordRateSnapshot,recordAccumulatorRates,sumRatePairs} from './throughput.js';
 import {EndlessList,bindSearch} from './endless.js';
 import {newID} from './protocol.js';
@@ -63,7 +63,7 @@ export function setupUserViews({connection,currentUsername,escape,toast,showView
   const summary=userTrafficSummary([...nodes].map(node=>({node,entry:traffic.get(node)})));
   $('user-metric-count').textContent=formatNumber(pageMeta.all_total??users.length);
   $('user-metric-total').textContent=summary.read==null||summary.write==null?'—':formatBytes(summary.read+summary.write);
-  $('user-metric-read').textContent=formatRatePair(summary.readRate);$('user-metric-write').textContent=formatRatePair(summary.writeRate);
+  $('user-metric-read').innerHTML=ratePairHTML(summary.readRate);$('user-metric-write').innerHTML=ratePairHTML(summary.writeRate);
   $('user-metric-read-total').textContent=formatBytes(summary.read);$('user-metric-write-total').textContent=formatBytes(summary.write);
  }
  function refreshThroughput(){refreshSummary();for(const cell of $('user-rows').querySelectorAll('[data-user-throughput]'))cell.innerHTML=userThroughput(cell.dataset.userThroughput)}
