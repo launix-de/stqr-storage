@@ -393,18 +393,19 @@ func TestPlacementMissingSourceIsUnknownButKnownEmptyIsZero(t *testing.T) {
 func TestPlacementRangeCostBoundsAtCounterLimit(t *testing.T) {
 	r, v, _, p, _ := placementInventoryFixture(t)
 	vid := v.Identity().VolumeID
-	// Exercise the arithmetic boundary of maintained uint64 counters directly;
-	// allocating MaxUint64 bytes is neither necessary nor possible in a fixture.
-	r.server.quotaUsage.Store(&quotaUsageImage{volumes: map[volume.ID][]volume.BucketStorage{vid: {{Bucket: volume.ID(p.Bucket), Physical: math.MaxUint64, Logical: math.MaxUint64, Objects: math.MaxUint64}}}})
+	// Budget arithmetic is independent of allocation size. Exact occupancy now
+	// comes directly from volume aggregates, not a separately edited quota image.
 	before := v.IOStats()
-	cost, count, err := r.policyPlacementCost(p, p.Entries[0], client.ID{9}, volume.ID{8}, volume.Gzip)
-	if err != nil || cost != math.MaxUint64 || count != math.MaxUint64 {
-		t.Fatal("full-range arithmetic wrapped", cost, count, err)
+	retained := map[volume.ID]uint64{vid: math.MaxUint64}
+	cost := placementPolicyBudget(math.MaxUint64, math.MaxUint64, math.MaxUint64, false, volume.ID{8}, true, retained)
+	if cost != math.MaxUint64 {
+		t.Fatal("full-range arithmetic wrapped", cost)
 	}
-	retainedCost, _, err := r.policyPlacementCost(p, p.Entries[0], r.node, vid, volume.Gzip)
-	if err != nil || retainedCost != math.MaxUint64 {
-		t.Fatal("retained subtraction erased saturated codec growth", retainedCost, err)
+	retainedCost := placementPolicyBudget(math.MaxUint64, math.MaxUint64, math.MaxUint64, true, vid, true, retained)
+	if retainedCost != math.MaxUint64 {
+		t.Fatal("retained subtraction erased saturated codec growth", retainedCost)
 	}
+
 	var prior uint64
 	for _, bits := range []uint16{256, 128, 64, 32, 8, 1, 0} {
 		moving := p.Entries[0]

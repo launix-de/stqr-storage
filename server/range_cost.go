@@ -52,6 +52,10 @@ func planningFraction(n uint64, bits uint16) uint64 {
 // Keep the ancestor record count as an upper bound for unknown children so an
 // estimate cannot declare a nonempty range to be empty or indivisible.
 func planningRangeCost(v rangeAccountingReader, scope volume.AccountingRange, reclaim bool) (uint64, uint64, error) {
+	if !reclaim {
+		physical, _, records, err := planningRangeEstimate(v, scope)
+		return physical, records, err
+	}
 	if _, _, err := client.RangeEnd(client.ObjectID(scope.Start), scope.PrefixBits); err != nil {
 		return 0, 0, err
 	}
@@ -69,68 +73,90 @@ func planningRangeCost(v rangeAccountingReader, scope volume.AccountingRange, re
 			return 0, 0, err
 		}
 		var physical uint64
-		if reclaim {
-			for _, n := range []uint64{total.Ordinary.Payload, total.Ordinary.Metadata, total.Imported.Payload, total.Imported.Metadata} {
-				physical, err = costAdd(physical, n)
-				if err != nil {
-					return 0, 0, err
-				}
+		for _, n := range []uint64{total.Ordinary.Payload, total.Ordinary.Metadata, total.Imported.Payload, total.Imported.Metadata} {
+			physical, err = costAdd(physical, n)
+			if err != nil {
+				return 0, 0, err
 			}
-		} else {
-			usage, exact, e := v.QueryAccountingRangeUsage(parent, false)
-			if e != nil {
-				return 0, 0, e
-			}
-			if !exact {
-				continue
-			}
-			physical = usage.Physical
 		}
+
 		return planningFraction(physical, scope.PrefixBits-uint16(bits)), records, nil
 	}
 	return 0, 0, volume.ErrAccountingNotReady
 }
 
-// Placement reads maintained aggregate counters only. It never builds an object
-// directory in RAM, spills a scratch index, or scans metadata/receipts to plan.
+// Capacity, pressure and drain use the same cost path as policy and periodic
+// placement. Rates and forecasts remain owned by Server.statistics; exact
+// occupancy comes from maintained Volume aggregates, never another history.
 func (r *rangeManager) rangeCosts(before client.MapPatch) (func(client.RangeEntry, *volume.ID) (uint64, uint64, error), func()) {
 	measure := func(entry client.RangeEntry, onlyVolume *volume.ID) (uint64, uint64, error) {
-		if err := r.server.ctx.Err(); err != nil {
+		if err := validatePlanningRange(before, entry); err != nil {
 			return 0, 0, err
-		}
-		if len(before.Entries) != 1 {
-			return 0, 0, volume.ErrRange
-		}
-		parent := before.Entries[0]
-		if _, _, err := client.RangeEnd(entry.Start, entry.PrefixBits); err != nil {
-			return 0, 0, err
-		}
-		end, toEnd, err := client.RangeEnd(parent.Start, parent.PrefixBits)
-		if err != nil || entry.PrefixBits < parent.PrefixBits || bytes.Compare(entry.Start[:], parent.Start[:]) < 0 || !toEnd && bytes.Compare(entry.Start[:], end[:]) >= 0 {
-			return 0, 0, volume.ErrRange
-		}
-		var physical, records uint64
-		for _, v := range r.sourceVolumes(rangePlan{Before: before, Moving: parent}) {
-			if onlyVolume != nil && v.Identity().VolumeID != *onlyVolume {
-				continue
-			}
-			n, count, e := planningRangeCost(v, volume.AccountingRange{Bucket: volume.ID(before.Bucket), Start: volume.ObjectID(entry.Start), PrefixBits: entry.PrefixBits}, onlyVolume != nil)
-			if e != nil {
-				return 0, 0, e
-			}
-			physical, e = costAdd(physical, n)
-			if e != nil {
-				return 0, 0, e
-			}
-			records, e = costAdd(records, count)
-			if e != nil {
-				return 0, 0, e
-			}
 		}
 		if onlyVolume == nil {
-			physical, err = costAdd(physical, 64<<10)
+			b, err := r.server.Bucket(volume.ID(before.Bucket))
+			if err != nil {
+				return 0, 0, err
+			}
+			return r.policyPlacementCost(before, entry, client.ID{}, volume.ID{}, bucketCodec(b.storageDescription().Policy))
 		}
-		return physical, records, err
+		var physical, records uint64
+		for _, v := range r.sourceVolumes(rangePlan{Before: before, Moving: before.Entries[0]}) {
+			if v.Identity().VolumeID != *onlyVolume {
+				continue
+			}
+			n, count, err := planningRangeCost(v, volume.AccountingRange{Bucket: volume.ID(before.Bucket), Start: volume.ObjectID(entry.Start), PrefixBits: entry.PrefixBits}, true)
+			if err != nil {
+				return 0, 0, err
+			}
+			physical = addCapacity(physical, n)
+			records = addCapacity(records, count)
+		}
+		return physical, records, nil
 	}
 	return measure, func() {}
+}
+
+func validatePlanningRange(before client.MapPatch, entry client.RangeEntry) error {
+	if len(before.Entries) != 1 {
+		return volume.ErrRange
+	}
+	parent := before.Entries[0]
+	if _, _, err := client.RangeEnd(entry.Start, entry.PrefixBits); err != nil {
+		return err
+	}
+	end, toEnd, err := client.RangeEnd(parent.Start, parent.PrefixBits)
+	if err != nil || entry.PrefixBits < parent.PrefixBits || bytes.Compare(entry.Start[:], parent.Start[:]) < 0 || !toEnd && bytes.Compare(entry.Start[:], end[:]) >= 0 {
+		return volume.ErrRange
+	}
+	return nil
+}
+
+// A single prefix query supplies policy, pressure and periodic estimates.
+// Unknown children use a known ancestor only for scoring; its record count
+// remains an upper bound so hash skew cannot manufacture an empty child.
+func planningRangeEstimate(v rangeAccountingReader, scope volume.AccountingRange) (physical, logical, records uint64, err error) {
+	if _, _, err = client.RangeEnd(client.ObjectID(scope.Start), scope.PrefixBits); err != nil {
+		return
+	}
+	for bits := int(scope.PrefixBits); bits >= 0; bits-- {
+		parent := accountingAncestor(scope, uint16(bits))
+		total, known, e := v.QueryAccountingRange(parent)
+		if e != nil {
+			return 0, 0, 0, e
+		}
+		if !known {
+			continue
+		}
+		usage, exact, e := v.QueryAccountingRangeUsage(parent, false)
+		if e != nil {
+			return 0, 0, 0, e
+		}
+		if !exact {
+			continue
+		}
+		records = addCapacity(total.Ordinary.Records, total.Imported.Records)
+		return planningFraction(usage.Physical, scope.PrefixBits-uint16(bits)), planningFraction(usage.Logical, scope.PrefixBits-uint16(bits)), records, nil
+	}
+	return 0, 0, 0, volume.ErrAccountingNotReady
 }
