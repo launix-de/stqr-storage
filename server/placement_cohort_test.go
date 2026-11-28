@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
@@ -42,7 +43,8 @@ func TestPlacementImproveUnboundDaemon(t *testing.T) {
 	if before.Locations[0].Volume != (client.ID{}) {
 		t.Fatal("fixture is not unpinned")
 	}
-	m := s.scopes.buildPlacementTargets(group.String(), s.bucketSnapshots())
+	now := time.Now()
+	m := s.scopes.buildPlacementTargetsAt(group.String(), s.bucketSnapshots(), now)
 	if p, ok := s.scopes.nextPlacementTarget(m); ok {
 		t.Fatal("healthy unpinned map was consolidated", p)
 	}
@@ -50,7 +52,11 @@ func TestPlacementImproveUnboundDaemon(t *testing.T) {
 	for i := byte(0); i < 11; i++ {
 		put(hot, fixed.ID(), i)
 	}
-	m = s.scopes.buildPlacementTargets(group.String(), s.bucketSnapshots())
+	m = s.scopes.buildPlacementTargetsAt(group.String(), s.bucketSnapshots(), now.Add(dashboardRateInterval))
+	if p, ok := s.scopes.nextPlacementTarget(m); ok {
+		t.Fatal("transient imbalance moved data", p)
+	}
+	m = s.scopes.buildPlacementTargetsAt(group.String(), s.bucketSnapshots(), now.Add(dashboardRateInterval+placementBalanceDwell))
 	p, ok := s.scopes.nextPlacementTarget(m)
 	if !ok || p.Volume != cold.Identity().VolumeID {
 		t.Fatal("did not retain the cold cohort", p, m.improvement)

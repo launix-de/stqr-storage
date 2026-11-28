@@ -202,9 +202,43 @@ func TestDaemonPlacementImprovement(t *testing.T) {
 		}
 		select {
 		case <-ctx.Done():
+			s.scopes.mu.Lock()
+			gate := s.scopes.balanceGroups[group.String()]
+			t.Logf("balance gate=%+v busy=%v rest=%v error=%v", gate, s.scopes.balanceBusy, s.scopes.balanceRestUntil, s.scopes.lastError)
+			s.scopes.mu.Unlock()
+			diagnostic := s.scopes.buildPlacementTargetsAt(group.String(), s.bucketSnapshots(), time.Now().Add(dashboardRateInterval))
+			t.Logf("candidate=%+v deferred=%v pending=%d", diagnostic.improvement, diagnostic.deferred, diagnostic.pending)
+			for _, destination := range available {
+				t.Logf("volume=%s free=%d growth=%g", destination.volume.ID, destination.free, s.statistics.volumeGrowthForecast(destination.node, destination.boot, destination.volume.ID, time.Now()))
+			}
 			t.Fatal("continuous worker did not finish unchanged-policy improvement", entry, "authority/handoff ready", ready)
 		case <-time.After(20 * time.Millisecond):
 		}
+	}
+	// One useful relocation must be followed by actual quiet, including all
+	// the other PG workers on this node. Replanning must not issue sendSnapshot
+	// attempts that merely fail before committing a visible map generation.
+	s.scopes.mu.Lock()
+	restUntil := s.scopes.balanceRestUntil
+	s.scopes.mu.Unlock()
+	if !restUntil.After(time.Now()) {
+		t.Fatal("completed relocation established no rest budget")
+	}
+	settled := entryForObject(t, s, b.ID(), object)
+	readsBefore := testStorageReadBytes(hot.IOStats()) + testStorageReadBytes(cold.IOStats())
+	for i := 0; i < 3; i++ {
+		select {
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case <-time.After(dashboardRateInterval):
+		}
+		if after := entryForObject(t, s, b.ID(), object); !reflect.DeepEqual(settled, after) {
+			t.Fatal("stationary workload kept relocating", settled, after)
+		}
+	}
+	readsAfter := testStorageReadBytes(hot.IOStats()) + testStorageReadBytes(cold.IOStats())
+	if readsAfter-readsBefore >= uint64(len(payload)) {
+		t.Fatal("quiet replanning recopied range payload", readsAfter-readsBefore)
 	}
 	if b.Describe().Policy != beforePolicy || b.Describe().DesiredPolicy != nil {
 		t.Fatal("improvement changed bucket configuration")
@@ -226,4 +260,13 @@ func TestDaemonPlacementImprovement(t *testing.T) {
 			t.Fatal("other PG lost bytes", i, err)
 		}
 	}
+}
+
+func entryForObject(t *testing.T, s *Server, bucket volume.ID, object volume.ObjectID) client.RangeEntry {
+	t.Helper()
+	entry, ok := s.placement.Load().lookup(client.ID(bucket), client.ObjectID(object))
+	if !ok {
+		t.Fatal("placement disappeared")
+	}
+	return entry
 }

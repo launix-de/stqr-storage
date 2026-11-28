@@ -103,14 +103,6 @@ func (r *rangeManager) collectRangeTelemetry(snap *client.StatsSnapshot) {
 	if image == nil {
 		return
 	}
-	r.measurements.Range(func(k, v any) bool {
-		key := k.(rangeMetricKey)
-		entry, ok := image.lookup(key.bucket, key.start)
-		if !ok || entry.Start != key.start || entry.PrefixBits != key.bits || len(entry.Locations) == 0 || entry.Locations[0].Node != r.node {
-			r.measurements.Delete(key)
-		}
-		return true
-	})
 	r.metrics.Range(func(k, v any) bool {
 		key, m := k.(rangeMetricKey), v.(*rangeMetric)
 		entry, ok := image.lookup(key.bucket, key.start)

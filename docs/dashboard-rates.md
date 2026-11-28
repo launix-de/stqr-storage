@@ -52,7 +52,9 @@ this node's configured half-life. Dashboard means remain exactly seven days;
 changing placement configuration never changes their meaning. Peer counters use
 the receiving planner's local configuration, matching the original behavior.
 Placement eligibility, reservations, hard constraints and movement rules are
-unchanged.
+unchanged. [Stable rebuild balancing](rebalance-stability.md) describes optional
+movement hysteresis and the shared growth/movement-duration forecasts. Capacity
+and range planners retain no separate delta counters or smoothing histories.
 
 The optional admin opcode `0x2040` returns cached rate frames as a native Text
 JSON body (request schema 1, up to 1000 user IDs). It is explicitly advertised for

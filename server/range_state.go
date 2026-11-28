@@ -96,7 +96,6 @@ type rangeManager struct {
 	learned          map[rangeAccountingHintKey]rangeAccountingHint
 	learnedScopes    atomic.Pointer[[]volume.AccountingRange]
 	metrics          sync.Map
-	measurements     sync.Map
 	improveSequence  atomic.Uint64
 	pgOffers         map[client.ID]rangePlan
 	pgCatalog        atomic.Pointer[pgRebuildCatalog]
@@ -108,7 +107,9 @@ type rangeManager struct {
 	lastError        error
 	pressures        []rangePressure
 	capacityGoals    map[volume.ID]*capacityGoal
-	capacityMoveTime time.Duration
+	balanceGroups    map[string]*placementBalanceGate
+	balanceBusy      bool
+	balanceRestUntil time.Time
 	mu               sync.Mutex
 	server           *Server
 	journal          *controlJournal

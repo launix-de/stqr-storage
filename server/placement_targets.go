@@ -22,6 +22,7 @@ type placementTarget struct {
 	shape       placementShape
 	description BucketDescription
 	locations   []client.Location
+	optional    bool
 }
 type placementTargetMap struct {
 	membership  uint64
@@ -29,6 +30,8 @@ type placementTargetMap struct {
 	cursor      int
 	pending     int
 	improvement placementImproveResult
+	optional    bool
+	deferred    bool
 }
 
 func (r *rangeManager) placementShapes(group string, descriptions []BucketDescription, image *placementImage) ([]placementShape, []client.RangeEntry, map[client.ID]BucketDescription) {
@@ -81,6 +84,9 @@ func (r *rangeManager) placementShapes(group string, descriptions []BucketDescri
 // owners retain their durable handoff authority; destination reservation still
 // rechecks live capacity and quota before accepting any of these decisions.
 func (r *rangeManager) buildPlacementTargets(group string, descriptions []BucketDescription) *placementTargetMap {
+	return r.buildPlacementTargetsAt(group, descriptions, time.Now())
+}
+func (r *rangeManager) buildPlacementTargetsAt(group string, descriptions []BucketDescription, now time.Time) *placementTargetMap {
 	s := r.server
 	image, view := s.placement.Load(), s.currentSystem.Load()
 	if image == nil || view == nil {
@@ -372,12 +378,23 @@ func (r *rangeManager) buildPlacementTargets(group string, descriptions []Bucket
 			}
 		}
 	}
-	input.BackgroundRead, input.BackgroundWrite = r.placementBackground(destinations)
-	budget := placementImproveBudget
-	if s.ioPriority.users.Load() > 0 {
-		budget = 5 * time.Millisecond
+	input.BackgroundRead, input.BackgroundWrite, input.BackgroundGrowth = r.placementBackground(destinations)
+	// Keep a complete valid solver seed. Rejecting a soft candidate must restore
+	// the WHOLE assignment, not mix rows from two different reservation solutions.
+	var seedAssignments [][]int
+	if r.proposeOptionalBalance(group, now, view.manifest.Membership.Epoch) {
+		seedAssignments = copyPlacementAssignments(solution.Assignments)
+		budget := placementImproveBudget
+		if s.ioPriority.users.Load() > 0 {
+			budget = 5 * time.Millisecond
+		}
+		result.improvement = improvePlacement(s.ctx, demands, resources, options, budgets, &solution, input, budget, mixed)
+		direction := placementBalanceChange(seedAssignments, solution.Assignments, options, destinations)
+		if !r.acceptOptionalBalance(group, now, direction, result.improvement, input.Weights) {
+			solution.Assignments = seedAssignments
+			result.deferred = result.improvement.Accepted > 0
+		}
 	}
-	result.improvement = improvePlacement(s.ctx, demands, resources, options, budgets, &solution, input, budget, mixed)
 	result.pending = len(solution.Pending)
 	for _, mandatory := range []bool{true, false} {
 		for _, i := range solution.Order {
@@ -385,7 +402,7 @@ func (r *rangeManager) buildPlacementTargets(group string, descriptions []Bucket
 				continue
 			}
 			shape := shapes[i]
-			target := placementTarget{shape: shape, description: byBucket[shape.bucket]}
+			target := placementTarget{shape: shape, description: byBucket[shape.bucket], optional: !required[i] && seedAssignments != nil && !samePlacementAssignments(seedAssignments[i], solution.Assignments[i])}
 			for _, option := range solution.Assignments[i] {
 				destination := destinations[options[option].Volume]
 				target.locations = append(target.locations, client.Location{Node: destination.node, Volume: destination.volume.ID, Class: destination.volume.Class, Role: 1})
@@ -406,6 +423,7 @@ func (r *rangeManager) nextPlacementTarget(m *placementTargetMap) (rangePlan, bo
 	if m == nil {
 		return rangePlan{}, false
 	}
+	m.optional = false
 	view := r.server.currentSystem.Load()
 	if view == nil || view.manifest.Membership.Epoch != m.membership {
 		m.cursor = len(m.targets)
@@ -434,6 +452,7 @@ func (r *rangeManager) nextPlacementTarget(m *placementTargetMap) (rangePlan, bo
 			continue
 		}
 		if p, ok := r.diffPlacementTarget(target, before); ok {
+			m.optional = target.optional
 			return p, true
 		}
 		if !placementTargetSatisfied(target, entry) {
