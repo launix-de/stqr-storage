@@ -40,12 +40,8 @@ Peer snapshots feed the same accumulator implementation, bound to source node,
 boot and ordered observations. Placement reads completed volume measurements
 instead of keeping its own deltas or means in rebuild catalogs. Maintained range
 counters are sampled by the publisher; planner reads cannot advance their clock.
-The existing `placement_stats_half_life` setting controls both range means and
-volume placement forecasts. Volume records use an additional physical read/write
-pair of the same accumulator, sampled from the same accepted source frames with
-this node's configured half-life. Dashboard means remain exactly seven days;
-changing placement configuration never changes their meaning. Peer counters use
-the receiving planner's local configuration, matching the original behavior.
+The existing `placement_stats_half_life` setting applies to these range means;
+volume background rates use the shared weekly measurements shown in the dashboard.
 Placement eligibility, reservations, hard constraints and movement rules are
 unchanged.
 

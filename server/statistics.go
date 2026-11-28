@@ -62,9 +62,6 @@ type dashboardIORates struct {
 type statisticsIOCounters struct {
 	traffic     []statisticsCounter
 	logicalOnly bool
-	// Only volume rows need configured placement forecasts. Dashboard traffic
-	// always keeps its independent, explicitly labelled seven-day mean.
-	placement *[2]statisticsCounter
 }
 
 func (c *statisticsIOCounters) observe(now time.Time, io client.IOStats) {
@@ -78,14 +75,6 @@ func (c *statisticsIOCounters) observe(now time.Time, io client.IOStats) {
 	}
 	for i, total := range values {
 		c.traffic[i].observe(now, total, true)
-	}
-}
-func (c *statisticsIOCounters) observePlacement(now time.Time, io client.IOStats, halfLife time.Duration) {
-	if c.placement == nil {
-		c.placement = new([2]statisticsCounter)
-	}
-	for i, total := range [2]uint64{io.PhysicalReadBytes, io.PhysicalWriteBytes} {
-		c.placement[i].observe(now, total, true, halfLife)
 	}
 }
 func (c *statisticsIOCounters) rates() dashboardIORates {
@@ -111,7 +100,7 @@ type statisticsBook struct {
 	volumes, buckets, users map[string]*statisticsIOCounters
 }
 
-func observeStatisticsEntities(records map[string]*statisticsIOCounters, totals map[string]client.IOStats, now time.Time, logicalOnly bool, placementHalfLives ...time.Duration) map[string]*statisticsIOCounters {
+func observeStatisticsEntities(records map[string]*statisticsIOCounters, totals map[string]client.IOStats, now time.Time, logicalOnly bool) map[string]*statisticsIOCounters {
 	if records == nil {
 		records = make(map[string]*statisticsIOCounters, len(totals))
 	}
@@ -122,9 +111,6 @@ func observeStatisticsEntities(records map[string]*statisticsIOCounters, totals 
 			records[id] = c
 		}
 		c.observe(now, io)
-		if len(placementHalfLives) > 0 {
-			c.observePlacement(now, io, placementHalfLives[0])
-		}
 	}
 	for id := range records {
 		if _, ok := totals[id]; !ok {
@@ -134,15 +120,11 @@ func observeStatisticsEntities(records map[string]*statisticsIOCounters, totals 
 	return records
 }
 
-func (b *statisticsBook) observe(snap client.StatsSnapshot, users map[string]client.IOStats, halfLives ...time.Duration) {
-	b.observeSnapshot(snap, func() map[string]client.IOStats { return users }, halfLives...)
+func (b *statisticsBook) observe(snap client.StatsSnapshot, users map[string]client.IOStats) {
+	b.observeSnapshot(snap, func() map[string]client.IOStats { return users })
 }
 
-func (b *statisticsBook) observeSnapshot(snap client.StatsSnapshot, readUsers func() map[string]client.IOStats, halfLives ...time.Duration) bool {
-	halfLife := defaultPlacementStatsHalfLife
-	if len(halfLives) > 0 && halfLives[0] > 0 {
-		halfLife = halfLives[0]
-	}
+func (b *statisticsBook) observeSnapshot(snap client.StatsSnapshot, readUsers func() map[string]client.IOStats) bool {
 	if snap.CapturedUnixNS > math.MaxInt64 {
 		return false
 	}
@@ -171,7 +153,7 @@ func (b *statisticsBook) observeSnapshot(snap client.StatsSnapshot, readUsers fu
 	for _, v := range snap.Buckets {
 		buckets[v.ID.String()] = v.IO
 	}
-	b.volumes = observeStatisticsEntities(b.volumes, volumes, now, false, halfLife)
+	b.volumes = observeStatisticsEntities(b.volumes, volumes, now, false)
 	b.buckets = observeStatisticsEntities(b.buckets, buckets, now, false)
 	b.users = observeStatisticsEntities(b.users, users, now, true)
 	var total client.IOStats
@@ -186,9 +168,6 @@ func (b *statisticsBook) observeSnapshot(snap client.StatsSnapshot, readUsers fu
 
 // Local publication and received peer frames are the only sampling owners.
 func (s *Server) observeStatistics(snap client.StatsSnapshot) {
-	// Read configuration before the book lock; neither forecasts nor dashboard
-	// readers acquire configuration locks or advance measurement clocks.
-	halfLife := s.placementStatsHalfLife()
 	sampled := s.statistics.observeSnapshot(snap, func() map[string]client.IOStats {
 		users := make(map[string]client.IOStats)
 		if accounts := s.accounts.Load(); accounts != nil {
@@ -198,13 +177,13 @@ func (s *Server) observeStatistics(snap client.StatsSnapshot) {
 			}
 		}
 		return users
-	}, halfLife)
+	})
 	if sampled && s.scopes != nil {
-		s.scopes.sampleRangeStatistics(time.Unix(0, int64(snap.CapturedUnixNS)), halfLife)
+		s.scopes.sampleRangeStatistics(time.Unix(0, int64(snap.CapturedUnixNS)), s.placementStatsHalfLife())
 	}
 }
 
-func (b *statisticsBook) observePeer(snap client.StatsSnapshot, halfLives ...time.Duration) {
+func (b *statisticsBook) observePeer(snap client.StatsSnapshot) {
 	b.mu.Lock()
 	if b.peers == nil {
 		b.peers = make(map[client.ID]*statisticsBook)
@@ -215,7 +194,7 @@ func (b *statisticsBook) observePeer(snap client.StatsSnapshot, halfLives ...tim
 		b.peers[snap.Node] = source
 	}
 	b.mu.Unlock()
-	source.observe(snap, nil, halfLives...)
+	source.observe(snap, nil)
 }
 
 func (b *statisticsBook) volumeForecast(node, boot, id client.ID, now time.Time) (read, write float64) {
@@ -232,11 +211,11 @@ func (b *statisticsBook) volumeForecast(node, boot, id client.ID, now time.Time)
 	if boot != b.boot || b.observed.IsZero() || now.Sub(b.received) >= 10*time.Second {
 		return
 	}
-	if c := b.volumes[id.String()]; c != nil && c.placement != nil {
-		if pair := c.placement[0].rate(); pair != nil {
+	if c := b.volumes[id.String()]; c != nil {
+		if pair := c.traffic[0].rate(); pair != nil {
 			read = pair.Average
 		}
-		if pair := c.placement[1].rate(); pair != nil {
+		if pair := c.traffic[1].rate(); pair != nil {
 			write = pair.Average
 		}
 	}

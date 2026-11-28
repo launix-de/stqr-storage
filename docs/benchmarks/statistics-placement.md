@@ -31,12 +31,10 @@ user traffic update first loads its existing counter and allocates only on a mis
 The earlier independent range/volume smoothing was replaced by the shared
 accumulator described in [Dashboard interval measurements](../dashboard-rates.md).
 The node publisher samples maintained range counters, and rebuild planners only
-read completed measurements. Volume placement forecasts and weekly dashboard means use the same accumulator
-implementation and source-frame cuts, without a private rebuild-catalog history.
-The existing `placement_stats_half_life` startup option continues to control
-both volume placement forecasts and range means; omission or zero selects one
-week and malformed/negative values remain invalid. Only volume records retain
-an additional configured physical read/write pair; dashboard means stay weekly.
+read completed measurements. Volume background rates use the same weekly frames
+as the dashboard, without a private rebuild-catalog history. The existing
+`placement_stats_half_life` startup option now controls the range means; omission
+or zero selects one week and malformed/negative values remain invalid.
 
 The byte counters on object operations and quota admission remain unchanged.
 Dashboard rates describe storage accesses or logical payload, not physical device
