@@ -113,6 +113,9 @@ func (s *Server) observePeer(p *peerConnection, observation *peerObservation) {
 		if !current {
 			return
 		}
+		// As before, this planner applies its local configuration to peer
+		// counters; the peer's dashboard retains its own weekly measurements.
+		s.statistics.observePeer(*snapshot, s.placementStatsHalfLife())
 		s.broadcastStats(*snapshot)
 	}
 }

@@ -31,6 +31,7 @@ const (
 	StatsSubscribe       uint16 = 0x0009
 	StatsUnsubscribe     uint16 = 0x000a
 	StatsSnapshotMessage uint16 = 0x000b
+	StatsRatesGet        uint16 = 0x2040 // optional admin completed-interval and weekly rates
 	BucketInfoGet        uint16 = 0x010c
 	BucketMaintenance    uint16 = 0x0115
 	BucketScan           uint16 = 0x0116

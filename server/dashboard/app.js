@@ -4,7 +4,7 @@ import {bindSearch} from './endless.js';
 import {FormatPlugins} from './format-plugins.js';
 import {capacityKnown,capacityAdmissionKnown,renderCapacitySummary} from './capacity.js';
 import {setupVolumeGrowth} from './volume-growth.js';
-import {formatNumber,formatBytes} from './numbers.js';
+import {formatNumber,formatBytes,formatRatePair} from './numbers.js';
 import {setupClusterJoin} from './join.js';
 import {NodeConnection,newID} from './protocol.js';
 import {memberIDs,nodeMembership,currentSnapshots,seedMembers} from './membership.js';
@@ -13,12 +13,12 @@ import {setupRecovery} from './recovery.js';
 import {setupForceDisconnect} from './force-disconnect.js';
 import {setupUserViews} from './users.js';
 import {setupPlacementGroups} from './placement-groups.js';
-import {entityRate,nodeRate,throughputHTML,bucketTotals,recordRateSnapshot} from './throughput.js';
+import {entityRate,nodeRate,throughputHTML,bucketTotals,recordRateSnapshot,recordAccumulatorRates,sumRatePairs,RateRefreshQueue} from './throughput.js';
 import {setupBucketViews} from './buckets.js';
 import {MIN_VOLUME_SIZE,parseSize,sizeSteps,sizeLimit,formatSize,sizeLabel} from './size.js';
 installDialogDismissal();
 const $=id=>document.getElementById(id),escape=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-let node,configView,snapshot,source=0,candidates=[],volumeNode,drainID,drainVolume,addRetry,addPending=false;
+let rateRefresh,node,configView,snapshot,source=0,candidates=[],volumeNode,drainID,drainVolume,addRetry,addPending=false;
 const nodeStates=new Map,fetchingConfigs=new Set;
 const localNode=()=>configView?.config.node.id;
 const volumeConnection=()=>volumeNode&&volumeNode!==localNode()?node.forNode(volumeNode):node;
@@ -28,9 +28,13 @@ export const bytes=formatBytes;
 function toast(message,error=false){const div=document.createElement('div');div.className='toast'+(error?' error-toast':'');div.textContent=message;while($('toasts').children.length>=3)$('toasts').firstElementChild.remove();$('toasts').append(div);setTimeout(()=>div.remove(),error?10000:5000)}
 function setConnected(connected){$('connection').classList.toggle('offline',!connected);$('connection').innerHTML=`<span class="dot"></span>${connected?'Live · alle 3 Sekunden':'Verbindung wird wiederhergestellt'}`;$('refresh').disabled=!connected}
 function beginSession(session){
- joinView.stop();formatPlugins.clear();
+ rateRefresh?.stop();joinView.stop();formatPlugins.clear();
  $('login').hidden=true;$('app').hidden=false;$('profile-name').textContent=session.username;volumeGrowth.clear();userViews.clear();bucketViews.clear();pgViews.clear();node?.stop();nodeStates.clear();fetchingConfigs.clear();snapshot=null;configView=null;volumeNode=null;
  const connection=node=new NodeConnection(session.csrf_token,connected=>{if(node===connection)setConnected(connected)},stats=>{if(node===connection)onStats(stats)});
+ rateRefresh=new RateRefreshQueue(id=>connection.forNode(id).getRates(),(id,rates)=>{
+  const entry=nodeStates.get(id);if(node!==connection||!entry)return;
+  if(recordAccumulatorRates(entry,rates)){delete entry.ratesError;renderMetrics();renderVolumes();bucketViews.refreshThroughput()}
+ },(id,error)=>{const entry=nodeStates.get(id);if(node===connection&&entry){entry.ratesError=error.message;renderVolumes()}});
  connection.onOpen=async()=>{try{const [cfg]=await Promise.all([connection.getConfig(),formatPlugins.refresh().catch(e=>{if(node===connection)toast(e.message,true)}),connection.subscribeVersions(),connection.subscribeStats(),userViews.load(),bucketViews.load()]);if(node===connection)applyConfig(cfg)}catch(e){if(node===connection)toast(e.message,true)}};
  connection.onVersions=versions=>{if(node===connection){if(configView)configView.node_versions=versions;renderVolumes()}};
  connection.onProtocolError=e=>{if(node===connection)toast('Protokollfehler: '+e.message,true)};
@@ -46,7 +50,7 @@ function beginSession(session){
 
 async function sessionFetch(method='GET',headers={}){return fetch('/api/session',{method,headers,credentials:'same-origin'})}
 $('login-form').addEventListener('submit',async e=>{e.preventDefault();const submit=e.submitter;submit.disabled=true;$('login-error').textContent='';try{const raw=new TextEncoder().encode(`${$('username').value}:${$('password').value}`);const response=await sessionFetch('POST',{Authorization:'Basic '+btoa(Array.from(raw,b=>String.fromCharCode(b)).join(''))});if(!response.ok){const failure=await response.json().catch(()=>({}));throw Error(response.status===503?'Die Node wartet auf die Aufnahme durch den Cluster. Bitte anschließend mit dem Zielkonto anmelden.':response.status===401?'Benutzername oder Passwort ist nicht korrekt.':response.status===403&&failure.error==='administrator required'?'Für das Dashboard ist ein Administratorkonto erforderlich.':response.status===403?'Zugriff auf das Dashboard verweigert.':'Anmeldung nicht möglich.')}const data=await response.json();$('password').value='';beginSession(data)}catch(e){$('login-error').textContent=e.message}finally{submit.disabled=false}});
-$('logout').addEventListener('click',async()=>{try{await sessionFetch('DELETE',{'X-CSRF-Token':node.csrf})}catch{}formatPlugins.clear();volumeGrowth.clear();node?.stop();$('app').hidden=true;$('login').hidden=false;$('password').focus()});
+$('logout').addEventListener('click',async()=>{rateRefresh?.stop();try{await sessionFetch('DELETE',{'X-CSRF-Token':node.csrf})}catch{}formatPlugins.clear();volumeGrowth.clear();node?.stop();$('app').hidden=true;$('login').hidden=false;$('password').focus()});
 function showView(view){
  for(const b of document.querySelectorAll('[data-view]'))b.classList.toggle('selected',b.dataset.view===view);
  for(const name of ['volumes','buckets','users','groups','settings'])$(name+'-view').hidden=view!==name;
@@ -55,13 +59,13 @@ function showView(view){
  if(view==='settings')node.getConfig().then(applyConfig).catch(e=>toast(e.message,true));if(view==='users')userViews.load();if(view==='buckets')bucketViews.load();
 }
 for(const button of document.querySelectorAll('[data-view]'))button.addEventListener('click',()=>showView(button.dataset.view));
-function requireLogin(message){formatPlugins.clear();volumeGrowth.clear();node?.stop();$('app').hidden=true;$('login').hidden=false;$('password').value='';$('login-error').textContent=message;$('password').focus()}
+function requireLogin(message){rateRefresh?.stop();formatPlugins.clear();volumeGrowth.clear();node?.stop();$('app').hidden=true;$('login').hidden=false;$('password').value='';$('login-error').textContent=message;$('password').focus()}
 const recoveryView=setupRecovery({connection:()=>node,config:()=>configView,states:nodeStates,toast,newID,refresh:target=>refreshConfig(target)});
 const forceView=setupForceDisconnect({connection:()=>node,config:()=>configView,states:nodeStates,toast,newID,refresh:()=>refreshConfig()});
 $('add-error').insertAdjacentHTML('beforebegin','<section id="volume-pg-selection" class="bucket-form-section"></section>');
 const pgViews=setupPlacementGroups({connection:()=>node,escape,toast,states:nodeStates});
 const formatPlugins=new FormatPlugins({toast,onChange:()=>bucketViews.render(),connect:async(bucket,{signal})=>{const {Client}=await import('/assets/sdk/index.mjs');return Client.connect({endpoint:location.origin,bucket:bucket.id,format:bucket.format,csrf:node.csrf,routing:'gateway',signal})}});
-const bucketViews=setupBucketViews({formatPlugins,onUsersChanged:()=>userViews.load(true),connection:()=>node,escape,toast,showView,statsEntries:()=>currentSnapshots(configView,nodeStates)});
+const bucketViews=setupBucketViews({formatPlugins,onUsersChanged:()=>userViews.load(true),connection:()=>node,escape,toast,showView,statsEntries:()=>currentSnapshots(configView,nodeStates,true)});
 const userViews=setupUserViews({connection:()=>node,currentUsername:()=>$('profile-name').textContent,escape,toast,showView,requireLogin,openBucketCreate:options=>bucketViews.openCreate(options),onUserDeleted:()=>bucketViews.load(),statsEntries:()=>currentSnapshots(configView,nodeStates,true)});
 
 const joinView=setupClusterJoin({connection:()=>node,onJoined:beginSession});
@@ -84,7 +88,7 @@ function onStats(s){
  joinView.refresh();
  const entry=nodeStates.get(s.node)??{};
  if(entry.snapshot&&s.boot===entry.snapshot.boot&&s.sequence<=entry.snapshot.sequence)return;
- recordRateSnapshot(entry,s);nodeStates.set(s.node,entry);
+ recordRateSnapshot(entry,s);nodeStates.set(s.node,entry);rateRefresh?.request(s.node);
  if(s.node===localNode()||!snapshot)snapshot=s;
  renderMetrics();renderVolumes();bucketViews.syncStats(s);bucketViews.refreshThroughput();
  const count=memberIDs(configView)?.size??nodeStates.size;
@@ -93,21 +97,28 @@ function onStats(s){
  const ids=new Set(entry.config?.config.volumes.map(v=>v.id)??[]);
  if(s.node===localNode()&&configView.membership_epoch!==undefined&&configView.membership_epoch!==String(s.membership)||!entry.config||s.volumes.length!==ids.size||s.volumes.some(v=>!ids.has(v.id))){fetchingConfigs.add(s.node);refreshConfig(s.node).finally(()=>fetchingConfigs.delete(s.node))}
 }
+// Expire a displayed frame even when its source stops pushing entirely.
+setInterval(()=>{
+ if(!node||node.stopped||$('app').hidden)return;
+ const now=Date.now();let changed=false;
+ for(const entry of nodeStates.values()){
+  const freshness=`${now-entry.received<10000}:${!!entry.rates&&now-entry.ratesReceived<10000}`;
+  if(entry.rateFreshness!==freshness){entry.rateFreshness=freshness;changed=true}
+ }
+ if(changed){renderMetrics();renderVolumes();bucketViews.refreshThroughput();userViews.refreshThroughput()}
+},1000);
 function totals(volumes){return volumes.reduce((a,v)=>({capacity:a.capacity+v.capacity,allocated:a.allocated+v.allocated,admission:a.admission+v.admission,reserved:a.reserved+v.operating+v.guaranteed+v.inFlightReserved}),{capacity:0n,allocated:0n,admission:0n,reserved:0n})}
 function renderMetrics(){
- const entries=currentSnapshots(configView,nodeStates);const memberCount=memberIDs(configView)?.size??entries.length;
+ const entries=currentSnapshots(configView,nodeStates),rateEntries=currentSnapshots(configView,nodeStates,true);const memberCount=memberIDs(configView)?.size??entries.length;
  const volumes=entries.flatMap(e=>e.snapshot.volumes),t=totals(volumes);
  for(const prefix of ['', 'bucket-'])renderCapacitySummary($(prefix+'capacity-summary'),t,capacityKnown(entries,memberCount),capacityAdmissionKnown(entries));
  $('metric-volumes').textContent=formatNumber(volumes.length);
  const active=volumes.filter(v=>v.state===1).length,draining=volumes.filter(v=>v.state===2).length;
  $('metric-active').textContent=`${active} aktiv${draining?` · ${draining} im Drain`:''}`;$('nav-count').textContent=formatNumber(volumes.length);
  for(const key of ['read','write']){
-  let sum=0n,count=0;
-  for(const {snapshot:s,previous:p,received}of entries){const seconds=p&&p.boot===s.boot?Number(s.captured-p.captured)/1e9:0;
-   if(seconds>0&&s.io[key]>=p.io[key]&&Date.now()-received<10000){sum+=BigInt(Math.round(Number(s.io[key]-p.io[key])/seconds));count++}}
-  $('metric-'+key).textContent=count?bytes(sum)+'/s':'—';
-  const logical=bucketTotals(entries)[key==='read'?0:1];
-  $('bucket-metric-'+key).textContent=logical==null?'—':bytes(logical)+'/s';
+  $('metric-'+key).textContent=formatRatePair(sumRatePairs(rateEntries.map(entry=>nodeRate(entry,key))));
+  const logical=bucketTotals(rateEntries)[key==='read'?0:1];
+  $('bucket-metric-'+key).textContent=formatRatePair(logical);
  }
  const count=memberCount===1?'1 Node':`${memberCount} Nodes`;$('node-count').textContent=count;$('topbar-node-count').textContent=count.toUpperCase();
  const mode=document.querySelector('.mode-card');mode.querySelector('strong').textContent=count;
