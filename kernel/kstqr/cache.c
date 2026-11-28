@@ -95,7 +95,13 @@ static void update(void *arg, const stqr_update *u)
 	struct cached_inode *e;
 	mutex_lock(&c->lock);
 	if (!u) {
-		list_for_each_entry(e, &c->lru, lru) discard_data(c, e);
+		/* Every entry has one unique SID and one loading lifetime. Marking
+		 * that lifetime early permanently rejects an ACK started before loss,
+		 * even if another fresh subscription restores availability first. */
+		list_for_each_entry(e, &c->lru, lru) {
+			e->early = true;
+			discard_data(c, e);
+		}
 		c->available = false;
 		ks_queue_invalidation(c->fs, NULL);
 		goto out;
@@ -354,6 +360,7 @@ int ks_cache_get(struct ks_fs *f, stqr_object_id id, void **p, size_t *n, stqr_i
 	u64 cursor;
 	stqr_info meta;
 	int err;
+	bool rearmed = false;
 	if (!c)
 		return -ENODATA;
 	mutex_lock(&c->lock);
@@ -372,7 +379,13 @@ int ks_cache_get(struct ks_fs *f, stqr_object_id id, void **p, size_t *n, stqr_i
 	mutex_unlock(&c->lock);
 	if (err != -ENODATA)
 		goto out;
-	if (!c->available) {
+	/* A shared SDK can lose one owner/subscription channel while other
+	 * channels keep serving GETs. It has no dedicated cache reader, so a
+	 * fresh SUBSCRIBE must be allowed to prove coverage again. Capability
+	 * bits alone never re-enable cached data; only its validated ACK may. */
+	if (READ_ONCE(f->stopping) ||
+	    !(stqr_capabilities(c->client) & STQR_CAP_SUBSCRIPTIONS) ||
+	    (!c->available && !c->shared)) {
 		err = -ENODATA;
 		goto out;
 	}
@@ -425,7 +438,10 @@ int ks_cache_get(struct ks_fs *f, stqr_object_id id, void **p, size_t *n, stqr_i
     e->loading=false;
 	if (!err && size <= (1U << 20)) {
 		mutex_lock(&c->lock);
-		if (!e->early && c->available && size <= c->fs->cache_budget - c->bytes) {
+		if (!e->early && (c->available || c->shared) &&
+		    !READ_ONCE(f->stopping) && size <= c->fs->cache_budget - c->bytes) {
+			rearmed = !c->available;
+			c->available = true;
 			e->raw = raw;
 			e->size = size;
 			e->info = meta;
@@ -437,6 +453,11 @@ int ks_cache_get(struct ks_fs *f, stqr_object_id id, void **p, size_t *n, stqr_i
 		} else
 			err = -ENODATA;
 		mutex_unlock(&c->lock);
+		/* Fallback page faults while unavailable lacked coverage. Publish
+		 * the safe fresh entry first, then invalidate those VFS pages once.
+		 * Old loading ACKs remain early and cannot restore old snapshots. */
+		if (rearmed)
+			ks_queue_invalidation(c->fs, NULL);
 	} else if (!err)
 		err = -ENODATA;
 	sq_free(raw);
