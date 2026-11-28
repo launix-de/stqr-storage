@@ -1,0 +1,198 @@
+// SPDX-License-Identifier: GPL-3.0-only
+package volume
+
+import (
+	"bytes"
+	"errors"
+	"reflect"
+	"strings"
+	"testing"
+)
+
+func TestOptionalWritebackPredictiveNearFullAdmission(t *testing.T) {
+	for _, kind := range []string{"PUT", "CAS", "APPEND"} {
+		t.Run(kind, func(t *testing.T) {
+			accepted, rejected, witnessRejected := 0, 0, 0
+			for slack := 256 << 10; slack >= 48<<10; slack -= 8 << 10 {
+				d := &writebackTestIO{crashIO: newCrash(4 << 20)}
+				v, e := Format(d, FormatOptions{Class: SSD})
+				if e != nil {
+					t.Fatal(e)
+				}
+				cfg := AccountingOptions{CachePath: t.TempDir() + "/counters"}
+				if ready, e := v.ConfigureAccounting(cfg); e != nil || !ready {
+					t.Fatal(ready, e)
+				}
+				old := []byte("before")
+				if _, e = testPut(v, testKey(1), old, Options{}); e != nil {
+					t.Fatal(e)
+				}
+				before := v.Header()
+				stats := v.Stats()
+				totals := accountingUsage(t, v)
+				syncs := d.syncs
+				payload := bytes.Repeat([]byte{0xa7}, (4<<20)-slack)
+				switch kind {
+				case "PUT":
+					_, e = testPut(v, testKey(2), payload, Options{Accepted: true})
+				case "CAS":
+					_, e = testCAS(v, testKey(1), uint64(len(old)), make([]byte, len(payload)), payload, Options{Accepted: true})
+				case "APPEND":
+					_, e = testAppend(v, testKey(1), payload, Options{Accepted: true})
+				}
+				if d.syncs != syncs {
+					t.Fatal("admission synced", slack)
+				}
+				if e != nil {
+					if !errors.Is(e, ErrFull) {
+						t.Fatal("capacity rejection must map507", slack, e)
+					}
+					rejected++
+					if strings.Contains(e.Error(), "writeback reservation") {
+						witnessRejected++
+					}
+					afterStats := v.Stats()
+					afterStats.IO = stats.IO
+					if v.Header() != before || afterStats != stats || !reflect.DeepEqual(accountingUsage(t, v), totals) {
+						t.Fatalf("failed admission published metadata/quota slack=%d err=%v headerBefore=%+v headerAfter=%+v statsBefore=%+v statsAfter=%+v totalsBefore=%+v totalsAfter=%+v", slack, e, before, v.Header(), stats, v.Stats(), totals, accountingUsage(t, v))
+					}
+					mustGet(t, v, testKey(1), old)
+					if kind == "PUT" {
+						if _, _, err := testGet(v, testKey(2)); !errors.Is(err, ErrNotFound) {
+							t.Fatal("rejected PUT ghost", err)
+						}
+					}
+				} else {
+					accepted++
+				}
+				fact, closeErr := v.CloseWithWritebackToken(ID{byte(slack >> 10)})
+				if closeErr != nil || !fact.Complete {
+					t.Fatal("admitted cut cannot Close", kind, slack, e, closeErr)
+				}
+				if d.syncs != syncs {
+					t.Fatal("Close synced", slack)
+				}
+				r, err := Open(d, OpenOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got, ok := r.RestoredWritebackFact(); !ok || got != fact {
+					t.Fatal("admitted cut cannot reopen", kind, slack)
+				}
+				if e != nil {
+					mustGet(t, r, testKey(1), old)
+				} else if kind == "PUT" {
+					mustGet(t, r, testKey(2), payload)
+				} else {
+					mustGet(t, r, testKey(1), append(bytes.Clone(old), payload...))
+				}
+			}
+			if accepted == 0 || rejected == 0 || witnessRejected == 0 {
+				t.Fatal("missing capacity controls", accepted, rejected, witnessRejected)
+			}
+			t.Logf("admitted=%d rejected507=%d predictiveWitness507=%d", accepted, rejected, witnessRejected)
+		})
+	}
+}
+
+func TestOptionalWritebackNearFullDeleteKeepsReservedWitness(t *testing.T) {
+	d := &writebackTestIO{crashIO: newCrash(4 << 20)}
+	v, e := Format(d, FormatOptions{Class: SSD})
+	if e != nil {
+		t.Fatal(e)
+	}
+	if _, e = testPut(v, testKey(1), []byte("confirmed old"), Options{}); e != nil {
+		t.Fatal(e)
+	}
+	payload := bytes.Repeat([]byte{0xac}, (4<<20)-(192<<10))
+	if _, e = testPut(v, testKey(2), payload, Options{Accepted: true}); e != nil {
+		t.Fatal(e)
+	}
+	syncs := d.syncs
+	if e = testDelete(v, testKey(1), Options{Accepted: true}); e != nil {
+		t.Fatal(e)
+	}
+	if e = testDelete(v, testKey(2), Options{Accepted: true}); e != nil {
+		t.Fatal(e)
+	}
+	fact, e := v.CloseWithWritebackToken(ID{4})
+	if e != nil || !fact.Complete || d.syncs != syncs {
+		t.Fatal("DELETE lost witness", fact, e)
+	}
+	r, e := Open(d, OpenOptions{})
+	if e != nil {
+		t.Fatal(e)
+	}
+	for _, k := range []Key{testKey(1), testKey(2)} {
+		if _, _, e = testGet(r, k); !errors.Is(e, ErrNotFound) {
+			t.Fatal("deleted data returned", e)
+		}
+	}
+}
+
+type writebackGrowthStamp int
+
+func (writebackGrowthStamp) OwnershipCheckpointKey() [32]byte { return [32]byte{7} }
+func (n writebackGrowthStamp) AccountingRanges() []AccountingRange {
+	out := []AccountingRange{{Bucket: testKey(1).Bucket}}
+	for i := 0; i < int(n); i++ {
+		r := AccountingRange{Bucket: ID{2}, PrefixBits: 16}
+		r.Start[0] = byte(i >> 8)
+		r.Start[1] = byte(i)
+		out = append(out, r)
+	}
+	return out
+}
+
+func TestOptionalWritebackPredicateGrowthReservesBeforePublish(t *testing.T) {
+	d := &writebackTestIO{crashIO: newCrash(4 << 20)}
+	v, e := Format(d, FormatOptions{Class: SSD})
+	if e != nil {
+		t.Fatal(e)
+	}
+	cfg := AccountingOptions{CachePath: t.TempDir() + "/counters", Stamp: writebackGrowthStamp(0)}
+	if ready, e := v.ConfigureAccounting(cfg); e != nil || !ready {
+		t.Fatal(ready, e)
+	}
+	if _, e = testPut(v, testKey(1), []byte("confirmed"), Options{}); e != nil {
+		t.Fatal(e)
+	}
+	payload := bytes.Repeat([]byte{0x45}, (4<<20)-(192<<10))
+	if _, e = testPut(v, testKey(2), payload, Options{Accepted: true}); e != nil {
+		t.Fatal(e)
+	}
+	cfg.Stamp = writebackGrowthStamp(50)
+	if ready, e := v.ConfigureAccounting(cfg); e != nil || !ready {
+		t.Fatal("small predicate growth", ready, e)
+	}
+	beforeHeader, beforeStats, beforeTotals := v.Header(), v.Stats(), accountingUsage(t, v)
+	rows := len(v.rangeAccounting.rows)
+	stamp := v.ownerStamp
+	cfg.Stamp = writebackGrowthStamp(2000)
+	if _, e = v.ConfigureAccounting(cfg); !errors.Is(e, ErrFull) {
+		t.Fatal("large predicate must reject507beforepublication", e)
+	}
+	after := v.Stats()
+	after.IO = beforeStats.IO
+	if v.Header() != beforeHeader || after != beforeStats || !reflect.DeepEqual(accountingUsage(t, v), beforeTotals) || v.ownerStamp != stamp || len(v.rangeAccounting.rows) != rows || !v.AccountingReady() {
+		t.Fatal("failed predicate changed quota/config/counters")
+	}
+	syncs := d.syncs
+	fact, e := v.CloseWithWritebackToken(ID{9})
+	if e != nil || !fact.Complete || d.syncs != syncs {
+		t.Fatal("accepted tail lost witness after config", fact, e)
+	}
+	r, e := Open(d, OpenOptions{})
+	if e != nil {
+		t.Fatal(e)
+	}
+	cfg.Stamp = writebackGrowthStamp(50)
+	beforeIO := r.IOStats()
+	if ready, e := r.ConfigureAccounting(cfg); e != nil || !ready {
+		t.Fatal("predicate counters require census", ready, e)
+	}
+	if r.IOStats() != beforeIO || !reflect.DeepEqual(accountingUsage(t, r), beforeTotals) {
+		t.Fatal("predicate recovery scanned or invented counters")
+	}
+	mustGet(t, r, testKey(2), payload)
+}

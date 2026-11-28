@@ -644,3 +644,72 @@ func TestOptionalWritebackRestoreThenGrowCompactAndReuseWAL(t *testing.T) {
 	}
 	mustGet(t, v, testKey(1), payload)
 }
+
+func TestOptionalWritebackValidatesActiveRootAfterCollapseAndReuse(t *testing.T) {
+	d := &writebackTestIO{crashIO: newCrash(8 << 20)}
+	v, e := Format(d, FormatOptions{Class: SSD})
+	if e != nil {
+		t.Fatal(e)
+	}
+	for n := uint64(1); n <= 180; n++ {
+		if _, e = testPut(v, testKey(n), []byte{byte(n)}, Options{Accepted: true}); e != nil {
+			t.Fatal(e)
+		}
+	}
+	if e = v.Sync(); e != nil {
+		t.Fatal(e)
+	}
+	oldRoot := v.Header().ObjectRoot
+	node, e := v.node(oldRoot)
+	if e != nil || node.level == 0 {
+		t.Fatal("fixture root didnot split", e)
+	}
+	records := make([]ObjectRecord, 0, 179)
+	for n := uint64(2); n <= 180; n++ {
+		records = append(records, ObjectRecord{Key: testKey(n)})
+	}
+	h, e := v.Open(true)
+	if e != nil {
+		t.Fatal(e)
+	}
+	_, e = h.PurgeBatchAccepted(records)
+	h.Close()
+	if e != nil {
+		t.Fatal(e)
+	}
+	if v.Header().ObjectRoot == oldRoot {
+		t.Fatal("fixture root didnot collapse")
+	}
+	reused := false
+	last := uint64(0)
+	for n := uint64(1000); n < 1200; n++ {
+		if _, e = testPut(v, testKey(n), bytes.Repeat([]byte{0xd3}, PageSize), Options{Accepted: true}); e != nil {
+			t.Fatal(e)
+		}
+		last = n
+		page, ok, err := v.deferred.store.get(oldRoot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ok && string(page[:4]) != "BPT2" {
+			reused = true
+			break
+		}
+	}
+	if !reused {
+		t.Fatal("fixture allocator didnot reuse formerroot")
+	}
+	fact, e := v.CloseWithWritebackToken(ID{3})
+	if e != nil {
+		t.Fatal(e)
+	}
+	r, e := Open(d, OpenOptions{})
+	if e != nil {
+		t.Fatal("valid activecut blocked by stale canonicalroot", e)
+	}
+	if got, ok := r.RestoredWritebackFact(); !ok || got != fact {
+		t.Fatal("lost valid reusedrootcut")
+	}
+	mustGet(t, r, testKey(1), []byte{1})
+	mustGet(t, r, testKey(last), bytes.Repeat([]byte{0xd3}, PageSize))
+}

@@ -262,6 +262,13 @@ func (v *Volume) ObserveAccountingRange(r AccountingRange) (AccountingRangeToken
 	if !v.AccountingReady() {
 		return AccountingRangeToken{}, ErrRangeAccountingUnknown
 	}
+	additional := 0
+	if v.rangeAccounting == nil || v.rangeAccounting.rows[r] == nil {
+		additional = 1
+	}
+	if err := v.reserveWritebackAccountingRows(additional); err != nil {
+		return AccountingRangeToken{}, err
+	}
 	if v.rangeAccounting == nil {
 		v.rangeAccounting = newAccountingRangeIndex()
 	}
@@ -593,11 +600,26 @@ func (v *Volume) reconcileAccountingRanges(stamp any, preserveKnown bool) error 
 	if !ok {
 		return nil
 	}
+	requested := partitions.AccountingRanges()
+	extra := make(map[AccountingRange]bool)
+	for _, r := range requested {
+		if !validAccountingRange(r) {
+			return ErrRange
+		}
+		for _, key := range []AccountingRange{r, {Bucket: r.Bucket}} {
+			if v.rangeAccounting == nil || v.rangeAccounting.rows[key] == nil {
+				extra[key] = true
+			}
+		}
+	}
+	if err := v.reserveWritebackAccountingRows(len(extra)); err != nil {
+		return err
+	}
 	if v.rangeAccounting == nil {
 		v.rangeAccounting = newAccountingRangeIndex()
 	}
 	wanted := make(map[AccountingRange]bool)
-	for _, r := range partitions.AccountingRanges() {
+	for _, r := range requested {
 		if !validAccountingRange(r) {
 			return ErrRange
 		}

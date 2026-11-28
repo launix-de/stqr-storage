@@ -43,7 +43,7 @@ type AccountingOptions struct {
 // be comparable; repeat calls while cold are permitted and invalidate a running
 // warmup. Once managed, synchronous census APIs return ErrAccountingNotReady
 // until WarmAccounting succeeds. A cache error is a miss, not data corruption.
-func (v *Volume) ConfigureAccounting(o AccountingOptions) (bool, error) {
+func (v *Volume) ConfigureAccounting(o AccountingOptions) (ready bool, err error) {
 	if o.Stamp != nil && !reflect.TypeOf(o.Stamp).Comparable() {
 		return false, ErrRange
 	}
@@ -52,6 +52,23 @@ func (v *Volume) ConfigureAccounting(o AccountingOptions) (bool, error) {
 	if err := v.check(false); err != nil {
 		return false, err
 	}
+	oldManaged, oldReady := v.accountManaged.Load(), v.accountReady.Load()
+	oldEpoch, oldPath := v.accountEpoch, v.accountCachePath
+	oldStamp, oldFilter := v.ownerStamp, v.ownerFilter
+	oldAdmission, oldObserver := v.admission, v.observer
+	oldKey, oldKnown := v.accountOwnerKey, v.accountOwnerKnown
+	oldAll, oldOwned, oldRanges := v.accounting, v.owned, v.rangeAccounting
+	defer func() {
+		if err != nil {
+			v.accountManaged.Store(oldManaged)
+			v.accountReady.Store(oldReady)
+			v.accountEpoch, v.accountCachePath = oldEpoch, oldPath
+			v.ownerStamp, v.ownerFilter = oldStamp, oldFilter
+			v.admission, v.observer = oldAdmission, oldObserver
+			v.accountOwnerKey, v.accountOwnerKnown = oldKey, oldKnown
+			v.accounting, v.owned, v.rangeAccounting = oldAll, oldOwned, oldRanges
+		}
+	}()
 	priorReady := v.accountManaged.Load() && v.accountReady.Load()
 	priorKey, priorKnown := v.accountOwnerKey, v.accountOwnerKnown
 	priorAll, priorOwned := v.accounting, v.owned
@@ -66,7 +83,7 @@ func (v *Volume) ConfigureAccounting(o AccountingOptions) (bool, error) {
 	// same predicate. Configure is a startup operation; ownership changes use the
 	// existing incremental SetOwnershipFilter after readiness.
 	v.accounting, v.owned = nil, nil
-	if len(v.writebackAccounting) != 0 && priorReady && priorKnown && v.accountOwnerKnown && priorKey == v.accountOwnerKey && priorAll != nil && priorOwned != nil {
+	if (v.deferred != nil || len(v.writebackAccounting) != 0) && priorReady && priorKnown && v.accountOwnerKnown && priorKey == v.accountOwnerKey && priorAll != nil && priorOwned != nil {
 		v.accounting, v.owned = priorAll, priorOwned
 		v.accountReady.Store(true)
 	} else if v.sb.Identity.Class != RAM && v.sb.Identity.Class != RAMCache && (len(v.writebackAccounting) != 0 || o.CachePath != "" && v.sb.Generation == v.durableGeneration && v.deferred == nil && !v.checkpointing) {

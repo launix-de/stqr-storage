@@ -88,9 +88,8 @@ func (v *Volume) writeOptionalWriteback(token ID) (WritebackFact, error) {
 	if length > v.limit*2 {
 		return fact, ErrWritebackPressure
 	}
-	pseudo := (length - PageSize - 8 + PageSize + 7) / (PageSize + 8)
 	t := v.transaction()
-	err = g.reserveRedo(t, pseudo)
+	err = g.reserveRedoBytes(t, length)
 	t.close()
 	if err != nil {
 		return fact, err
@@ -386,4 +385,45 @@ func (v *Volume) restoreOptionalCandidate(anchor []byte) (err error) {
 	copy(v.restoredWriteback.PayloadSHA[:], anchor[32:64])
 	complete = true
 	return nil
+}
+
+// projectedWritebackAccountingBytes is an O(1) upper bound on the maintained
+// aggregate cache. Unknown range rows may be omitted by the eventual encoder,
+// so charging every registered row is conservative without scanning it.
+func (v *Volume) projectedWritebackAccountingBytes(all, owned map[ID]bucketAllocation) uint64 {
+	if v.accountCachePath == "" || !v.accountManaged.Load() || !v.accountReady.Load() || all == nil || owned == nil || !v.accountOwnerKnown {
+		return 0
+	}
+	bytes := uint64(accountingCacheHeader+sha256.Size) + uint64(2*len(all))*accountingCacheEntry
+	if v.rangeAccounting != nil {
+		bytes += 8 + uint64(len(v.rangeAccounting.rows))*accountingRangeCacheEntry
+	}
+	return bytes
+}
+
+// RAM accounting scope/configuration changes must not consume the witness
+// headroom already promised to accepted persistent data. Preflight before rows,
+// ownership maps or observation leases are published. No aggregate serialization
+// or object traversal is needed; every possible owned map is a subset of all.
+func (v *Volume) reserveWritebackAccountingRows(additional int) error {
+	g := v.deferred
+	if g == nil || g.store.noSpill {
+		return nil
+	}
+	bytes := v.projectedWritebackAccountingBytes(v.accounting, v.owned)
+	if bytes == 0 {
+		return nil
+	}
+	if additional > 0 {
+		bytes += uint64(additional) * accountingRangeCacheEntry
+		if v.rangeAccounting == nil {
+			bytes += 8
+		}
+	}
+	t := v.transaction()
+	defer t.close()
+	if v.guaranteed > ^uint64(0)-v.inFlightReserved {
+		return ErrFull
+	}
+	return g.reserveAcceptedWitness(t, g.store.count, g.protectedPages, bytes, v.guaranteed+v.inFlightReserved)
 }
