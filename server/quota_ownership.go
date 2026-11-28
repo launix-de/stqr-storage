@@ -15,6 +15,7 @@ import (
 type quotaOwnershipStamp struct {
 	node, volume volume.ID
 	placement    *placementImage
+	activity     *rangeActivity
 	view         *systemView
 	legacy       uint64
 	general      bool
@@ -106,6 +107,9 @@ func (s *Server) quotaOwnership(v *volume.Volume) quotaOwnershipStamp {
 	general := managed != nil && !managed.config.RecoveryOnly
 	s.mu.RUnlock()
 	stamp := quotaOwnershipStamp{node: node, volume: id, placement: image, view: view, general: general, standalone: s.controller == nil}
+	if s.scopes != nil {
+		stamp.activity = s.scopes.activity.Load()
+	}
 	if s.controller == nil {
 		s.mu.RLock()
 		stamp.legacy = s.cfg.Generation

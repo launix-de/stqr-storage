@@ -4,11 +4,13 @@ package server
 import (
 	"encoding/binary"
 	"github.com/launix-de/stqr-storage/client"
+	"github.com/launix-de/stqr-storage/volume"
 )
 
 // Immutable telemetry avoids taking the range lock under CollectStats' node
 // lock. It describes durable participant state, not a speculative election.
 type rangeActivity struct {
+	Accounting  []volume.AccountingRange
 	Active      uint64
 	Coordinator client.ID
 	Round       client.RoundID
@@ -21,6 +23,7 @@ func (r *rangeManager) publishActivityLocked() {
 		if !r.active(txn) {
 			continue
 		}
+		status.Accounting = append(status.Accounting, volume.AccountingRange{Bucket: volume.ID(txn.plan.Before.Bucket), Start: volume.ObjectID(txn.plan.Moving.Start), PrefixBits: txn.plan.Moving.PrefixBits})
 		status.Active++
 		if status.Active != 1 {
 			continue
