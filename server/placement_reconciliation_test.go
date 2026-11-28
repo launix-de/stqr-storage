@@ -141,12 +141,30 @@ func TestDaemonReplicaPrimariesRotateWithoutPayloadCopies(t *testing.T) {
 		moved := false
 		for _, node := range nodes {
 			targetMap := node.node.scopes.buildPlacementTargets(group.String(), node.node.bucketSnapshots())
+			if targetMap.improvement.Attempts != 0 || len(targetMap.targets) > 1 {
+				t.Fatal("role-only balance entered payload optimizer or scheduled a burst", targetMap)
+			}
 			p, ok := node.node.scopes.nextPlacementTarget(targetMap)
 			if !ok {
 				continue
 			}
-			if !p.ReplicaPromote {
+			if !p.ReplicaPromote || p.ReplicaAdd || p.ReplicaRelocate || p.ReplicaRemove {
 				t.Fatal("role balancing requested payload copy")
+			}
+			// Every payload location remains present; the only difference is
+			// the fenced authority role. No copy budget is spent.
+			old, next := p.Before.Entries[0].Locations, p.After.Entries[0].Locations
+			if len(old) != len(next) {
+				t.Fatal("role balancing changed replica count")
+			}
+			for _, loc := range old {
+				found := false
+				for _, retained := range next {
+					found = found || loc.Node == retained.Node && loc.Volume == retained.Volume
+				}
+				if !found {
+					t.Fatal("role balancing relocated an existing copy", loc)
+				}
 			}
 			if err := node.node.scopes.move(ctx, p); err != nil {
 				t.Fatal(err)
@@ -171,9 +189,18 @@ func TestDaemonReplicaPrimariesRotateWithoutPayloadCopies(t *testing.T) {
 		if counts[node.node.control.ledger.node] != 1 {
 			t.Fatalf("primaries did not rotate: %+v", counts)
 		}
-		targetMap := node.node.scopes.buildPlacementTargets(group.String(), node.node.bucketSnapshots())
-		if _, ok := node.node.scopes.nextPlacementTarget(targetMap); ok {
-			t.Fatal("role assignment does not converge")
+		image := node.node.placement.Load()
+		for tick := 0; tick < 12; tick++ {
+			targetMap := node.node.scopes.buildPlacementTargets(group.String(), node.node.bucketSnapshots())
+			if targetMap.improvement.Attempts != 0 {
+				t.Fatal("settled roles entered optimizer")
+			}
+			if _, ok := node.node.scopes.nextPlacementTarget(targetMap); ok {
+				t.Fatal("role assignment does not converge")
+			}
+			if node.node.placement.Load() != image {
+				t.Fatal("settled role query changed placement")
+			}
 		}
 	}
 }
