@@ -277,3 +277,37 @@ func TestRangeAccountingActivationRequiresProofBeforeEveryQuotaMode(t *testing.T
 		t.Fatal("unchanged owner needed child census", err)
 	}
 }
+
+func TestRangeAccountingUnknownParentUsesOnlyRootTerminalZeroProof(t *testing.T) {
+	r, v, _, patch, _ := placementInventoryFixture(t)
+	r.server.cfg.Node.ID = r.node.String()
+	r.server.controller = &clusterController{}
+	if err := r.server.refreshQuotaOwnership(v); err != nil {
+		t.Fatal(err)
+	}
+	parent, _, err := client.SplitRange(patch.Entries[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	child, _, err := client.SplitRange(parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	patch.Entries = []client.RangeEntry{parent}
+	p := rangePlan{Before: patch, Moving: child}
+	if _, known, err := v.QueryAccountingRange(volume.AccountingRange{Bucket: volume.ID(patch.Bucket), PrefixBits: 1}); err != nil || known {
+		t.Fatal("parent should be unmeasured", known, err)
+	}
+	before := v.IOStats()
+	seed, err := observeRangeAccounting(v, p, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.ReleaseAccountingRange(seed.token)
+	if !seed.needed || seed.totals != (volume.AccountingRangeTotals{}) {
+		t.Fatal("root counts were substituted for unknown child", seed)
+	}
+	if testStorageReadOps(before) != testStorageReadOps(v.IOStats()) {
+		t.Fatal("root terminal zero proof scanned storage")
+	}
+}

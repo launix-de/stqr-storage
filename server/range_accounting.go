@@ -44,6 +44,16 @@ func observeRangeAccounting(v *volume.Volume, p rangePlan, source bool) (*rangeA
 		v.ReleaseAccountingRange(token)
 		return nil, err
 	}
+	if !known {
+		// An exact zero terminal-record count for the whole bucket is also
+		// a proof for this child, even when an earlier split left its current
+		// parent unmeasured. No other parent count is inferred from the root.
+		totals, known, err = v.QueryAccountingRange(volume.AccountingRange{Bucket: token.Range.Bucket})
+		if err != nil {
+			v.ReleaseAccountingRange(token)
+			return nil, err
+		}
+	}
 	// The object/request snapshot does not enumerate terminal replica metadata.
 	// Only an exact zero in the registered parent proves it contributes nothing
 	// to this child. Never replace already-known child counts with a partial sum.
