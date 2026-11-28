@@ -44,15 +44,21 @@ import (
 // Cluster placement, authentication, quotas across volumes, and UI are outside
 // this package. They may reserve physical capacity and manage the lifecycle.
 type Volume struct {
-	identity           atomic.Pointer[Identity]
-	keyMembership      atomic.Pointer[keyMembership]
-	keyMembershipEpoch atomic.Uint64
-	keyMembershipBuild sync.Mutex
-	deferred           *deferredGroup
-	fence              *writeFence
-	staging            map[uint64][]byte
-	stageStore         *dirtyStore
-	durableGeneration  uint64
+	accountProgress            *accountingWarmProgress
+	rangeBucketUsageGeneration uint64
+	rangeBucketUsage           map[ID]BucketStorage
+	rangeAccounting            *accountingRangeIndex
+	rangeAccountingScope       uint64
+	rangeAccountingLeases      map[uint64]accountingRangeLease
+	identity                   atomic.Pointer[Identity]
+	keyMembership              atomic.Pointer[keyMembership]
+	keyMembershipEpoch         atomic.Uint64
+	keyMembershipBuild         sync.Mutex
+	deferred                   *deferredGroup
+	fence                      *writeFence
+	staging                    map[uint64][]byte
+	stageStore                 *dirtyStore
+	durableGeneration          uint64
 
 	mu                sync.RWMutex
 	preparing         bool
@@ -417,6 +423,7 @@ func (v *Volume) Close() error {
 		v.stageStore.close()
 	}
 	_ = v.saveAccountingCacheLocked()
+	v.accountProgress = nil
 	v.closed = true
 	v.state = Detached
 	e := v.dev.Close()

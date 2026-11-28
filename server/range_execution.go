@@ -137,6 +137,15 @@ func (r *rangeManager) stealSpace(ctx context.Context, bucket volume.ID, failed 
 		return false, nil
 	}
 	err := r.executeMove(ctx, plan, true)
+	if statusOf(err) == 507 {
+		// A selected migration's estimate did not fit its destination. That
+		// does not prove the waiting object's write cannot fit the cluster.
+		// The completed inventory may have learned a narrower exact prefix;
+		// retry admission/placement instead of forwarding this different
+		// operation's capacity failure as the foreground write's outcome.
+		r.wakeCapacity()
+		return true, fail(503, "capacity handoff needs replanning; retry current placement")
+	}
 	if errors.Is(err, errControlConflict) {
 		// The worker may have durably cancelled this offer while the helper
 		// waited for its execution gate. Retry the original object against
