@@ -6,6 +6,7 @@ import (
 	"context"
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -309,5 +310,70 @@ func TestRangeAccountingUnknownParentUsesOnlyRootTerminalZeroProof(t *testing.T)
 	}
 	if testStorageReadOps(before) != testStorageReadOps(v.IOStats()) {
 		t.Fatal("root terminal zero proof scanned storage")
+	}
+}
+
+func TestRangeAccountingConcurrentBulkWriteInvalidatesOnlyOptionalSeed(t *testing.T) {
+	source, target := startAutomaticDaemonPair(t, false)
+	src := addReplicaDataVolume(t, source.node, "changing-source", "hdd", 16<<20)
+	dst := addReplicaDataVolume(t, target.node, "changing-target", "hdd", 16<<20)
+	b, _ := createProtocolBucket(t, source.node, "changing-range")
+	actor := userPrincipal(t, source.node)
+	for i := byte(1); i <= 8; i++ {
+		if _, err := b.Put(context.Background(), actor, volume.ObjectID{i}, bytes.Repeat([]byte{i}, 1<<10), volume.Options{Accepted: true, RequestID: volume.ID(client.NewRequestID())}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before, ok := source.node.routingPatch(b.ID(), volume.ObjectID{1})
+	if !ok {
+		t.Fatal("no source map")
+	}
+	left, _, err := client.SplitRange(before.Entries[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := planRangeMove(before, left, target.node.control.ledger.node, dst.Identity().VolumeID, uint8(volume.HDD), volume.Raw, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := source.node.scopes
+	if err = r.reserve(plan); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if _, err = r.call(ctx, plan.Target, peerRangeReserve, mustRangeWire(plan)); err != nil {
+		t.Fatal(err)
+	}
+	var once sync.Once
+	changed := make(chan error, 1)
+	err = dst.SetAdmission(func(change volume.StorageChange) (uint64, error) {
+		once.Do(func() {
+			_, e := b.Put(ctx, actor, volume.ObjectID{1}, []byte("changed during copy"), volume.Options{Accepted: true, RequestID: volume.ID(client.NewRequestID())})
+			changed <- e
+		})
+		return 0, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = r.sendSnapshot(ctx, plan, false); err != nil {
+		t.Fatal("concurrent write aborted bulk progress", err)
+	}
+	if err = <-changed; err != nil {
+		t.Fatal(err)
+	}
+	if _, known, err := src.QueryAccountingRange(accountingPrefix(plan)); err != nil || known {
+		t.Fatal("invalidated bulk observation became an exact baseline", known, err)
+	}
+	if err = r.fence(plan.id()); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = r.sendSnapshot(ctx, plan, true); err != nil {
+		t.Fatal("frozen pass could not establish exact accounting", err)
+	}
+	totals, known, err := src.QueryAccountingRange(accountingPrefix(plan))
+	if err != nil || !known || totals.Ordinary.Logical != 7*1024+uint64(len("changed during copy")) {
+		t.Fatal(totals, known, err)
 	}
 }

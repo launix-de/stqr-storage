@@ -801,7 +801,7 @@ func (r *rangeManager) sendSnapshot(ctx context.Context, p rangePlan, final bool
 				// Concurrent source writes are permitted during the bulk pass.
 				// They invalidate its optional accounting observation; only
 				// the later frozen pass can authorize ownership publication.
-				if !final && errors.Is(err, volume.ErrPrecondition) {
+				if !final && errors.Is(err, volume.ErrBusy) {
 					continue
 				}
 				return [32]byte{}, client.Proof{}, err
@@ -818,6 +818,10 @@ func (r *rangeManager) sendSnapshot(ctx context.Context, p rangePlan, final bool
 	copy(sum[:], digest.Sum(nil))
 	quotaUsed := uint64(0)
 	if !final {
+		// Preserve the existing bulk credit contract with older peers. A
+		// finite physical-quota bucket may need a stable bulk observation
+		// before retrying: an invalidated observation cannot be replaced by
+		// estimated credit. The final frozen pass always requires exact data.
 		var err error
 		quotaUsed, err = r.physicalFootprint(p)
 		if err != nil {
