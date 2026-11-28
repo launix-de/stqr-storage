@@ -84,7 +84,7 @@ func TestRangePlanningVolumeQueriesDoNotReadObjectMetadata(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer v.Abort()
+	defer v.Close()
 	if err := v.SetAdmission(nil); err != nil {
 		t.Fatal(err)
 	}
