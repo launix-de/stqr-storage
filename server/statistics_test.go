@@ -19,14 +19,13 @@ import (
 func TestStatisticsRangeSampling(t *testing.T) {
 	start := time.Unix(100, 0)
 	m := newRangeMetric(start)
-	m.read.Store(100)
-	m.write.Store(200)
+	m.addTraffic(100, 200)
 	m.sample(start.Add(10*time.Second), time.Minute)
 	read, write := m.workload()
 	if read != 10 || write != 20 {
 		t.Fatal("initial measured rate must not ramp from zero", read, write)
 	}
-	m.read.Add(100)
+	m.addTraffic(100, 0)
 	m.sample(start.Add(10500*time.Millisecond), time.Minute)
 	if r, w := m.workload(); r != read || w != write {
 		t.Fatal("short frame changed sampling cut", r, w)
@@ -37,7 +36,7 @@ func TestStatisticsRangeSampling(t *testing.T) {
 		t.Fatal(r, w)
 	}
 	// A planner read does not consume pending activity or move the sample clock.
-	m.read.Add(600)
+	m.addTraffic(600, 0)
 	for i := 0; i < 10; i++ {
 		if r2, w2 := m.workload(); r2 != r || w2 != w {
 			t.Fatal("read mutated history")
