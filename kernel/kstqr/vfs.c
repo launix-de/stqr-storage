@@ -1132,9 +1132,28 @@ static vm_fault_t ks_filemap_fault(struct vm_fault *vmf)
 	struct file *file = vmf->vma->vm_file;
 	if (READ_ONCE(KS_I(file_inode(file))->invalidate) ||
 	    READ_ONCE(KS_I(file_inode(file))->revalidate)) {
-		int err = ks_revalidate_cache(file);
-		if (err)
+		int err;
+		/* NOWAIT faults retain their fault lock on RETRY and must not
+		 * enter metadata I/O. Ordinary retryable faults release either
+		 * mmap_lock or the per-VMA lock before returning to the VM. */
+		if ((vmf->flags & FAULT_FLAG_ALLOW_RETRY) &&
+		    (vmf->flags & FAULT_FLAG_RETRY_NOWAIT))
+			return VM_FAULT_RETRY;
+		err = ks_revalidate_cache(file);
+		if (err) {
+			if ((vmf->flags & FAULT_FLAG_ALLOW_RETRY) &&
+			    (err == -EINTR || err == -ERESTARTSYS || err == -EAGAIN)) {
+				/* Do not turn a cancelled metadata refresh into SIGBUS.
+				 * The caller will handle signals and re-find the VMA.
+				 * No VMA or file access is valid after this release. */
+				release_fault_lock(vmf);
+				return VM_FAULT_RETRY;
+			}
+			/* Nonretryable GUP callers require the fault lock retained
+			 * and translate this error to errno; RETRY or fake success
+			 * would violate their locking/page-resolution contract. */
 			return vmf_error(err);
+		}
 	}
 	return filemap_fault(vmf);
 }
