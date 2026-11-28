@@ -1129,16 +1129,7 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 	case 0x0106:
 		err = h.Delete(key, opt)
 	case 0x0108:
-		if length > 1<<20 {
-			err = volume.ErrRange
-			quotaOutcome = err
-			return result, err
-		}
-		replacement := make([]byte, int(length))
-		_, err = io.ReadFull(src, replacement)
-		if err == nil {
-			result.Info, err = h.CAS(key, offset, expected, replacement, opt)
-		}
+		result.Info, err = h.CASReader(key, offset, expected, src, length, opt)
 	default:
 		err = volume.ErrUnsupported
 	}
