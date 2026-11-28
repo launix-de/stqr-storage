@@ -42,7 +42,7 @@ func TestKernelSharedCacheRecoveryHost(t *testing.T) {
 		t.Fatal("missing precise recovery/loss guards for negative controls")
 	}
 
-	for _, name := range []string{"plain", "sanitized", "old-unavailable-gate-negative", "old-loss-handler-negative"} {
+	for _, name := range []string{"plain", "sanitized", "old-unavailable-gate-negative", "old-loss-handler-negative", "invalid-ready-resurrection-negative"} {
 		sanitize := name == "sanitized"
 		actual := prefix + update + copyEntry + get
 		if name == "old-unavailable-gate-negative" {
@@ -50,6 +50,14 @@ func TestKernelSharedCacheRecoveryHost(t *testing.T) {
 		}
 		if name == "old-loss-handler-negative" {
 			actual = prefix + strings.Replace(update, "e->early = true;", "/* Old NULL handler did not reject an in-flight ACK. */", 1) + copyEntry + get
+		}
+		if name == "invalid-ready-resurrection-negative" {
+			guard := "if (e->valid && u->cursor"
+			if !strings.Contains(update, guard) {
+				t.Fatal("missing ready-update validity guard")
+			}
+			// Deliberate single-guard mutation, not a historical source claim.
+			actual = prefix + strings.Replace(update, guard, "if (u->cursor", 1) + copyEntry + get
 		}
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -74,10 +82,13 @@ func TestKernelSharedCacheRecoveryHost(t *testing.T) {
 				if name == "old-loss-handler-negative" {
 					want = "get(3)==-ENODATA"
 				}
-				if err == nil || !strings.Contains(string(out), want) {
-					t.Fatalf("old source control did not fail intended assertion %q: %v\n%s", want, err, out)
+				if name == "invalid-ready-resurrection-negative" {
+					want = "!old->valid && old->raw==NULL"
 				}
-				t.Logf("Exact old guard fails %s", want)
+				if err == nil || !strings.Contains(string(out), want) {
+					t.Fatalf("source guard control did not fail intended assertion %q: %v\n%s", want, err, out)
+				}
+				t.Logf("Source guard control fails %s", want)
 				return
 			}
 			if err != nil || !strings.Contains(string(out), "KSTQR_SHARED_CACHE_RECOVERY_PASS") {

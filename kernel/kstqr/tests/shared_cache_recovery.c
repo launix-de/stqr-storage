@@ -69,6 +69,19 @@ int main(void){
  stqr_client client={.capabilities=STQR_CAP_SUBSCRIPTIONS};struct ks_fs f={.cache_budget=8U<<20};struct ks_cache c={.fs=&f,.client=&client,.shared=true,.available=true};init_list(&c.lru);f.cache=&c;active_fs=&f;assert(stqr_capabilities(&client)==STQR_CAP_SUBSCRIPTIONS);
  assert(!get(1));assert(submits==1&&f.cache_hits==0);assert(!get(1));assert(f.cache_hits==1&&submits==1);
  lose();assert(!find(&c,(stqr_object_id){{1}})->valid);assert(!get(2));assert(c.available&&f.rearms==1);assert(!get(2));assert(submits==2&&f.cache_hits==2);
+ // A previously READY subscription can still deliver a queued push after
+ // another owner supplied fresh coverage. Early only guards loading ACKs:
+ // the existing valid-bit guard must also prevent old ready data resurrection.
+ struct cached_inode*old=find(&c,(stqr_object_id){{1}}),*fresh=find(&c,(stqr_object_id){{2}});
+ assert(old&&old->ready&&!old->valid&&fresh&&fresh->valid);
+ stqr_id fresh_sid=fresh->subscription;u64 fresh_cursor=fresh->cursor;
+ stqr_update late={.subscription=old->subscription,.cursor=old->cursor+1,.parts=1,.change=STQR_UPDATE_REPLACE,.size=4,.length=4,.data="late"};
+ mutex_lock(&c.wire);update(&c,&late);mutex_unlock(&c.wire);
+ assert(!old->valid && old->raw==NULL);
+ void*copy=NULL;size_t size=0;stqr_info info;
+ mutex_lock(&c.lock);assert(copy_entry(&c,old,&copy,&size,&info)==-ENODATA);
+ assert(!copy_entry(&c,fresh,&copy,&size,&info));mutex_unlock(&c.lock);
+ assert(size==4&&!memcmp(copy,"nnnn",4)&&!memcmp(info.proof.subscription.bytes,fresh_sid.bytes,16)&&info.proof.cursor==fresh_cursor);free(copy);
  // Three-way race: old ACK must remain rejected after another fresh ACK re-arms.
  nested_loss=true;assert(get(3)==-ENODATA);assert(c.available&&f.rearms==2);assert(!find(&c,(stqr_object_id){{3}}));assert(!get(4));assert(f.cache_hits==3);
  lose();assert(!find(&c,(stqr_object_id){{4}})->valid);unsigned calls=submits;
@@ -80,5 +93,5 @@ int main(void){
  f.cache_budget=c.bytes+sizeof(struct cached_inode)+2;assert(get(5)==-ENODATA&&!c.available);f.cache_budget=8U<<20;
  assert(!get(5));assert(c.available&&f.rearms==3);lose();assert(!c.available);assert(!get(6));assert(c.available&&f.rearms==4);
  assert(!pending_count&&!c.lock.held&&!c.wire.held);clear(&c);
- puts("KSTQR_SHARED_CACHE_RECOVERY_PASS loss_rearm=4 old_ack_rejected=1 unsupported_stopping_budget=1");return 0;
+ puts("KSTQR_SHARED_CACHE_RECOVERY_PASS loss_rearm=4 old_ack_rejected=1 old_ready_push_rejected=1 unsupported_stopping_budget=1");return 0;
 }
