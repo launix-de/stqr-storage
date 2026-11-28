@@ -21,7 +21,7 @@
 void *sq_alloc(size_t n);
 static int reject_allocation;
 void *policy_alloc(size_t n) {return reject_allocation?NULL:sq_alloc(n);}
-struct stqr_socket { struct buf replies,held,space_held; unsigned calls[512],pongs; stqr_u64 sequence,reply_length; unsigned boot,read_mark_tag,through_boots;int closed,hold,redirect,hold_through,through_status,hold_space,fail_space_send,fail_send,send_error,fail_call;unsigned sends; };
+struct stqr_socket { struct buf replies,held,space_held; unsigned calls[512],pongs; stqr_u64 sequence,reply_length; unsigned boot,read_mark_tag,through_boots;int closed,hold,redirect,hold_through,through_status,hold_space,fail_space_send,fail_send,send_error,fail_call,expect_retired_before_subscribe;unsigned sends; };
 int policy_connect(struct stqr_socket **out,const char *host,unsigned port,unsigned ms) {
     (void)out;(void)host;(void)port;(void)ms;return -EOPNOTSUPP;
 }
@@ -40,6 +40,7 @@ int policy_send(struct stqr_socket *socket,const void *data,size_t size) {
     assert(readnum(&input,1)==1);unsigned kind=(unsigned)readnum(&input,1);
     unsigned op=(unsigned)readnum(&input,2);const stqr_u8 *id=take(&input,16);assert(op<512 && id);
     socket->calls[op]++;
+    if(op==0x110&&socket->expect_retired_before_subscribe)assert(socket->calls[0x111]==(unsigned)socket->expect_retired_before_subscribe);
     if(op==0x11b && socket->fail_space_send){drop(&input);return -EINTR;}
     if(kind==0){
         assert(op==5 || op==6 || op==0x118 || op==0x111 || op==0x114);
@@ -61,14 +62,15 @@ int policy_send(struct stqr_socket *socket,const void *data,size_t size) {
         if(op==0x121)assert(input.p[input.n-1]==1); /* accepted reference trailer */
         stqr_u8 boot[16]={1};boot[0]=(stqr_u8)(socket->boot?socket->boot:1);put(&mark,boot,16);number(&mark,++socket->sequence,8);
     varint(&headers,1);varint(&headers,op==0x100?socket->read_mark_tag:48);blob(&headers,mark.p,mark.n);
-    }else { assert(op==0x122 || op==0x119 || op==0x11b || op==0x100);varint(&headers,0); }
+    }else { assert(op==0x122 || op==0x119 || op==0x11b || op==0x100 || op==0x110);varint(&headers,0); }
     blob(&message,headers.p,headers.n);
     if(redirected) { /* A rejected original owner publishes no object result. */ }
     else if(op==0x121)number(&message,1,1);
     else if(op==0x118) {
         stqr_u8 runtime[16]={0};number(&message,socket->reply_length?socket->reply_length:4,8);number(&message,0,1);number(&message,0,4);
         put(&message,runtime,16);number(&message,0,1);number(&message,0,2);
-    }else if(op==0x100) {
+    }else if(op==0x100 || op==0x110) {
+        if(op==0x110){put(&message,input.p+input.pos+80,16);number(&message,1,8);}
         const char *payload=socket->read_mark_tag?NULL:"new!";size_t length=socket->read_mark_tag?0:4;
         stqr_u8 runtime[16]={0},hash[32];assert(!sq_hash(256,payload,length,hash));
         number(&message,length,8);number(&message,0,1);number(&message,0,4);
@@ -583,7 +585,7 @@ static void discarded_coverage(void *arg,const stqr_update *update) {
 static void discard_has_no_pending_or_fence(void) {
  struct stqr_socket socket={0};stqr_client *c=sq_alloc(sizeof(*c));unsigned lost=0;
  assert(c);c->socket=&socket;
- assert(stqr_unsubscribe_discard(c,(stqr_id){{1}})==-EOPNOTSUPP && !socket.calls[0x111]);
+ assert(!stqr_unsubscribe_discard(c,(stqr_id){{1}}) && !socket.calls[0x111]);
  c->capabilities=STQR_CAP_SUBSCRIPTIONS;assert(!ensure_channel(c));
  stqr_set_update_handler(c,discarded_coverage,&lost);
  for(unsigned i=0;i<10000;i++) {
@@ -602,6 +604,86 @@ static void discard_has_no_pending_or_fence(void) {
  assert(!*binding_slot(c,sid) && !c->socket && socket.closed && lost==1);
  assert(!stqr_async_pending(c));stqr_close(c);
  puts("C discarded subscription retirement: 10000no-ACK/no-pending events; failed send loses coverage");
+}
+static struct sq_binding *add_test_binding(stqr_client *c,struct sq_channel *owner,unsigned n) {
+ struct sq_binding *b=sq_alloc(sizeof(*b));assert(b);memcpy(b->id.bytes,&n,sizeof(n));b->id.bytes[15]=1;b->channel=owner;
+ unsigned slot=binding_bucket(b->id);b->next=c->bindings[slot];c->bindings[slot]=b;return b;
+}
+static void count_retiring_updates(void *arg,const stqr_update *u) {unsigned *count=arg;if(u)(*count)++;}
+static void inject_retiring_update(stqr_client *c,stqr_id sid) {
+ struct buf body={0};stqr_u8 hash[32];assert(!sq_hash(256,"late",4,hash));
+ put(&body,sid.bytes,16);number(&body,1,8);number(&body,0,4);number(&body,1,4);number(&body,STQR_UPDATE_REPLACE,1);
+ number(&body,0,8);number(&body,4,8);number(&body,0,1);number(&body,4,8);put(&body,hash,32);blob(&body,"late",4);
+ assert(!dispatch_update(c,0x112,&body));drop(&body);
+}
+static void discard_no_send_preserves_other_write(int no_send) {
+ struct stqr_socket socket={0};stqr_client *c=sq_alloc(sizeof(*c));struct sq_channel *owner=sq_alloc(sizeof(*owner));struct result write={0},fence={0};
+ assert(c&&owner);c->bucket.bytes[0]=1;c->channels=owner;c->channel_count=1;owner->socket=&socket;
+ owner->capabilities=STQR_CAP_DURABILITY|STQR_CAP_CONNECTION_SYNC|STQR_CAP_SUBSCRIPTIONS;load_channel(c,owner);
+ stqr_options o={.accepted=1};o.request_id.bytes[0]=99;stqr_object_id object={{7}};
+ assert(!stqr_cas_async(c,object,1,0,"old!",4,"new!",4,&o,completed,&write));
+ struct sq_binding *b=add_test_binding(c,owner,55);stqr_id sid=b->id;socket.send_error=no_send?SQ_SEND_NOT_SUBMITTED:-EINTR;
+ assert(stqr_unsubscribe_discard(c,sid)==-EINTR);
+ if(no_send){
+  assert(c->socket==&socket&&!socket.closed&&!any_lost(c)&&c->async_count==1&&!write.called);
+  assert(*binding_slot(c,sid)==b&&b->retire_prev&&c->retiring==b&&!socket.calls[0x111]);
+  for(unsigned i=0;i<8;i++)assert(stqr_unsubscribe_discard(c,sid)==-EINTR);
+  assert(c->retiring==b&&!b->retire_next);
+  unsigned late=0;stqr_set_update_handler(c,count_retiring_updates,&late);inject_retiring_update(c,sid);
+  assert(!late&&!socket.calls[0x114]&&!socket.closed);stqr_set_update_handler(c,NULL,NULL);
+  // A normal result still completes while pending retirement is definitely unsent.
+  assert(stqr_poll(c,0)>0&&write.called==1&&!write.error&&!any_lost(c));
+  assert(c->retiring==b&&!socket.closed);
+  for(unsigned i=0;i<16;i++)assert(stqr_poll(c,0)==0);
+  socket.send_error=0;assert(stqr_poll(c,0)>=0);
+  assert(!c->retiring&&!*binding_slot(c,sid)&&socket.calls[0x111]==1);
+  assert(!stqr_connection_sync_async(c,completed,&fence));
+  for(unsigned i=0;i<8&&!fence.called;i++)assert(stqr_poll(c,0)>=0);
+  assert(fence.called&&!fence.error&&!any_lost(c)&&!c->async_count);
+ }else{
+  assert(socket.closed&&any_lost(c)&&!c->retiring&&!*binding_slot(c,sid));
+  assert(write.called&&write.error==-EINPROGRESS&&stqr_connection_sync_async(c,completed,&fence)==-ESTALE);
+ }
+ stqr_close(c);printf("C UNSUB sendDisposition=%s preserves_other_accepted_write=%d\n",no_send?"not-submitted":"unknown",no_send);
+}
+static void retirement_drains_before_fresh_subscribe(void) {
+ struct stqr_socket socket={0};stqr_client *c=sq_alloc(sizeof(*c));assert(c);c->socket=&socket;c->bucket.bytes[0]=1;c->capabilities=STQR_CAP_SUBSCRIPTIONS;assert(!ensure_channel(c));
+ socket.send_error=SQ_SEND_NOT_SUBMITTED;
+ for(unsigned i=1;i<=128;i++){struct sq_binding*b=add_test_binding(c,c->active,i);assert(stqr_unsubscribe_discard(c,b->id)==-EINTR);}
+ unsigned count=0;for(struct sq_binding*b=c->retiring;b;b=b->retire_next)count++;
+ assert(count==128&&!socket.closed&&!socket.calls[0x111]);
+ reject_allocation=1;assert(stqr_unsubscribe_discard(c,c->retiring->id)==-ENOMEM);reject_allocation=0;
+ assert(!socket.closed&&!any_lost(c));
+ socket.send_error=0;socket.expect_retired_before_subscribe=128;
+ struct result fresh={0};stqr_u64 cursor=0;stqr_id sid={{88}};
+ assert(!stqr_subscribe_async(c,(stqr_object_id){{7}},sid,&cursor,completed,&fresh));
+ assert(!c->retiring&&socket.calls[0x111]==128&&socket.calls[0x110]==1);
+ while(!fresh.called)assert(stqr_poll(c,0)>0);
+ assert(!fresh.error&&cursor==1&&*binding_slot(c,sid));
+ assert(!socket.calls[0x122]&&!socket.calls[0x119]);stqr_close(c);
+ assert(!socket.calls[0x122]&&!socket.calls[0x119]);
+ puts("C UNSUB pending128 retire before fresh SUB; local allocation failure and close never fence");
+}
+static void retirement_owner_teardown_and_reuse(void) {
+ struct stqr_socket sockets[SQ_CHANNEL_LIMIT];memset(sockets,0,sizeof(sockets));stqr_client *c=sq_alloc(sizeof(*c));assert(c);struct sq_channel*owners[SQ_CHANNEL_LIMIT];
+ for(unsigned i=0;i<SQ_CHANNEL_LIMIT;i++){owners[i]=sq_alloc(sizeof(*owners[i]));assert(owners[i]);owners[i]->socket=&sockets[i];owners[i]->capabilities=STQR_CAP_SUBSCRIPTIONS;snprintf(owners[i]->authority,sizeof(owners[i]->authority),"retire-%u:80",i);owners[i]->next=c->channels;c->channels=owners[i];c->channel_count++;}
+ load_channel(c,owners[0]);c->capabilities=0; /* Current owner is an older peer without subscriptions. */
+ struct sq_binding*b=add_test_binding(c,owners[1],77);stqr_id sid=b->id;sockets[1].send_error=SQ_SEND_NOT_SUBMITTED;
+ assert(stqr_unsubscribe_discard(c,sid)==-EINTR&&c->active==owners[0]&&c->retiring);
+ sockets[1].send_error=0;assert(!stqr_unsubscribe_discard(c,sid));
+ assert(c->active==owners[0]&&!c->capabilities&&!c->retiring&&sockets[1].calls[0x111]==1);
+ b=add_test_binding(c,owners[1],79);sid=b->id;sockets[1].send_error=SQ_SEND_NOT_SUBMITTED;
+ assert(stqr_unsubscribe_discard(c,sid)==-EINTR&&c->retiring);
+ // Candidate with the oldest use is the queued owner. Eviction is actual
+ // connection teardown and must remove both indexes before reusing its slot.
+ for(unsigned i=2;i<SQ_CHANNEL_LIMIT;i++)owners[i]->used=100;
+ owners[1]->used=0;
+ assert(select_endpoint(c,"http://new-retire-owner:80")==-EOPNOTSUPP);
+ assert(!c->retiring&&!*binding_slot(c,sid)&&sockets[1].closed&&!any_lost(c));
+ load_channel(c,owners[0]);c->capabilities=STQR_CAP_SUBSCRIPTIONS;b=add_test_binding(c,owners[0],78);sockets[0].send_error=SQ_SEND_NOT_SUBMITTED;
+ assert(stqr_unsubscribe_discard(c,b->id)==-EINTR&&c->retiring);stqr_close(c);
+ for(unsigned i=0;i<SQ_CHANNEL_LIMIT;i++)assert(!sockets[i].calls[0x122]&&!sockets[i].calls[0x119]);
+ puts("C UNSUB owner eviction/reuse and close unlink pending ownership without Sync");
 }
 /* Fatal cancellation before the transport worker is dispatched must not make
  * unrelated accepted or in-flight operations permanently uncertain. A generic
@@ -710,6 +792,8 @@ static void space_send_cancellation(bool asynchronous) {
 }
 int main(void) {
     discard_has_no_pending_or_fence();
+    discard_no_send_preserves_other_write(1);discard_no_send_preserves_other_write(0);
+    retirement_drains_before_fresh_subscribe();retirement_owner_teardown_and_reuse();
     rejected_handshake();rejected_later_stream_frame(2);rejected_later_stream_frame(3);
     rejected_before_transport(0,SQ_SEND_NOT_SUBMITTED);rejected_before_transport(1,SQ_SEND_NOT_SUBMITTED);
     rejected_before_transport(0,-EINTR);rejected_before_transport(1,-EINTR);allocation_before_transport();

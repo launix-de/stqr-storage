@@ -19,7 +19,7 @@ struct sq_channel {
     int lost;
     unsigned reply_waiters;
 };
-struct sq_binding { struct sq_binding *next; stqr_id id; struct sq_channel *channel; };
+struct sq_binding { struct sq_binding *next, *retire_next, **retire_prev; stqr_id id; struct sq_channel *channel; };
 struct sq_route {
     struct sq_route *child[2];
     char endpoint[512];
@@ -59,6 +59,8 @@ struct stqr_client {
     stqr_id redirect_runtime;
     struct sq_channel *channels, *active;
     struct sq_binding *bindings[SQ_BINDING_BUCKETS];
+    struct sq_binding *retiring;
+    unsigned retire_draining;
     unsigned channel_count;
     struct sq_channel *lease_owner;
     int lease_taken;
@@ -333,16 +335,26 @@ static struct sq_binding **binding_slot(stqr_client *c,stqr_id id) {
     while (*p && memcmp((*p)->id.bytes,id.bytes,16)) p=&(*p)->next;
     return p;
 }
+/* A definitely unsent retirement still owns its server subscription. Reuse
+ * its binding as an intrusive pending node; never allocate a tombstone/history.
+ * Both indexes are unlinked together on emission or actual owner teardown. */
+static void unlink_binding(stqr_client *c,struct sq_binding **at) {
+    struct sq_binding *b=*at;(void)c;
+    *at=b->next;
+    if(b->retire_prev){*b->retire_prev=b->retire_next;if(b->retire_next)b->retire_next->retire_prev=b->retire_prev;}
+    sq_free(b);
+}
 static void forget_bindings(stqr_client *c,struct sq_channel *channel) {
     for (unsigned i=0;i<SQ_BINDING_BUCKETS;i++) {
         struct sq_binding **p=&c->bindings[i];
         while (*p) {
             struct sq_binding *b=*p;
-            if (!channel || b->channel==channel) { *p=b->next; sq_free(b); }
+            if (!channel || b->channel==channel) unlink_binding(c,p);
             else p=&b->next;
         }
     }
 }
+static int drain_retirements(stqr_client *,int *);
 static int any_lost(stqr_client *c) {
     struct sq_channel *s;
     if (c->durability_lost) return 1;
@@ -606,11 +618,13 @@ static int dispatch_update(stqr_client *c, unsigned opcode, struct buf *m) {
     const stqr_u8 *p, *digest; stqr_u8 hash[32];
     unsigned mode; stqr_u64 total; int err;
     p = take(m, 16); if (p) memcpy(u.subscription.bytes, p, 16);
+    struct sq_binding *binding=*binding_slot(c,u.subscription);
+    int retiring=binding&&binding->retire_prev;
     if (opcode == 0x113) {
         /* Routing is deliberately not guessed by this non-routing C client. */
         if (m->err || zero(u.subscription.bytes, 16)) return -EPROTO;
         u.change = STQR_UPDATE_RESYNC;
-        if (c->update) c->update(c->update_arg, &u);
+        if (c->update && !retiring) c->update(c->update_arg, &u);
         return 0;
     }
     u.cursor = readnum(m, 8);
@@ -625,7 +639,8 @@ static int dispatch_update(stqr_client *c, unsigned opcode, struct buf *m) {
     err = sq_hash(256, u.data, u.size, hash);
     if (err) return err;
     if (memcmp(hash, digest, 32)) return -EBADMSG;
-    if (c->update) c->update(c->update_arg, &u);
+    if (c->update && !retiring) c->update(c->update_arg, &u);
+    if(retiring)return 0; /* The queued UNSUB will retire its credit. */
     {
         struct buf ack = {0}; stqr_id rid = {{0}};
         put(&ack, u.subscription.bytes, 16); number(&ack, u.cursor, 8);
@@ -814,6 +829,7 @@ static int send_payload(stqr_client *c, stqr_id id, const void *data, size_t n, 
 static int request_payload(stqr_client *c, unsigned op, struct buf *body, stqr_id id, int mutation, struct buf *result, struct download *s, const void *payload, size_t size, const stqr_u8 *hash) {
     int err;
     stqr_u64 started = sq_now_ms();
+    if(c && c->retiring){int failed=0;err=drain_retirements(c,&failed);if(err&&(failed||op==0x110))return err;}
     if (!c || !c->socket) return -ENOTCONN;
     if (mutation && any_lost(c) && !accepted_visibility_after_loss(c,op,mutation)) return -ESTALE;
     if (body->err) return body->err;
@@ -1165,6 +1181,8 @@ static int poll_active(stqr_client *c, unsigned ms) {
 int stqr_poll(stqr_client *c,unsigned ms) {
     stqr_u64 start=sq_now_ms();
     if (!c) return -EINVAL;
+    if(c->retiring){int failed=0,err=drain_retirements(c,&failed);if(err&&failed)return err;}
+
     if (!c->channels) return poll_active(c,ms);
     for (;;) {
         struct sq_channel *s,*original=c->active;
@@ -1241,30 +1259,48 @@ int stqr_unsubscribe(stqr_client *c, stqr_id sid) {
     if (!err) err = done(&r);
     if (!err) {
         struct sq_binding **at=binding_slot(c,sid);
-        if (*at) { struct sq_binding *item=*at; *at=item->next; sq_free(item); }
+        if (*at) unlink_binding(c,at);
     }
     drop(&b); drop(&r); return err;
 }
 
 
-int stqr_unsubscribe_discard(stqr_client *c, stqr_id sid) {
-    struct buf body={0}; stqr_id rid={{0}}; int err;
-    if (!c || zero(sid.bytes,16)) return -EINVAL;
-    struct sq_binding *binding=*binding_slot(c,sid);
-    if (binding) { save_channel(c); load_channel(c,binding->channel); }
-    if (!(c->capabilities&STQR_CAP_SUBSCRIPTIONS)) return -EOPNOTSUPP;
-    /* Older nodes account FF controls by message ID. Keep that ID unique
-     * without retaining a response waiter or persistence dependency here. */
-    err=stqr_request_id(&rid);
-    if (err) { broken(c); return err; }
-    put(&body,sid.bytes,16);
-    err=message_send(c,0,0x111,rid,&body); drop(&body);
-    if (err) { broken(c); return err; }
-    struct sq_binding **at=binding_slot(c,sid);
-    if (*at) { binding=*at; *at=binding->next; sq_free(binding); }
-    save_channel(c);
-    return 0;
+/* Drain only pending nodes, not the binding book. A pre-submit local error
+ * leaves the healthy socket, unrelated requests and this queue untouched.
+ * Partial/unknown sends still break the owner and retain normal lost-prefix
+ * semantics. Callers must not turn a deferred local error into transport loss. */
+static int drain_retirements(stqr_client *c,int *failed) {
+    struct sq_channel *original;int err=0;
+    *failed=0;
+    if(c->retire_draining)return 0;
+    c->retire_draining=1;save_channel(c);original=c->active;
+    while(c->retiring){
+        struct sq_binding *b=c->retiring;struct buf body={0};stqr_id rid={{0}};int submitted=0;
+        if(b->channel)load_channel(c,b->channel);
+        if(!c->socket){unlink_binding(c,binding_slot(c,b->id));continue;}
+        err=stqr_request_id(&rid);
+        if(!err){put(&body,b->id.bytes,16);err=message_send_tracked(c,0,0x111,rid,&body,&submitted);}
+        drop(&body);
+        if(err){if(submitted){*failed=1;broken(c);}break;}
+        unlink_binding(c,binding_slot(c,b->id));
+    }
+    save_channel(c);if(original)load_channel(c,original);
+    c->retire_draining=0;return err;
 }
+int stqr_unsubscribe_discard(stqr_client *c, stqr_id sid) {
+    struct sq_binding *binding;int failed;
+    if (!c || zero(sid.bytes,16)) return -EINVAL;
+    binding=*binding_slot(c,sid);
+    if(!binding)return 0; /* Already retired or forgotten with its owner. */
+    if(!((binding->channel&&binding->channel!=c->active?binding->channel->capabilities:c->capabilities)&STQR_CAP_SUBSCRIPTIONS))return -EOPNOTSUPP;
+    if(!binding->retire_prev){
+        binding->retire_next=c->retiring;binding->retire_prev=&c->retiring;
+        if(c->retiring)c->retiring->retire_prev=&binding->retire_next;
+        c->retiring=binding;
+    }
+    return drain_retirements(c,&failed);
+}
+
 
 static int merge_pending(stqr_commit_mark *out,const stqr_commit_mark *mark) {
     if(!mark->sequence)return 0;
