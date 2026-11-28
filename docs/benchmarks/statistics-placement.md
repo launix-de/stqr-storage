@@ -1,5 +1,9 @@
 # Low-overhead accounting and placement statistics
 
+This document records the earlier accounting optimization and its benchmarks.
+The subsequent shared accumulator dataflow and current rate semantics are
+described in [Dashboard interval measurements](../dashboard-rates.md).
+
 The change reduces work on existing aggregates before adding new measurements.
 There is no new per-object, client-to-node or latency matrix, no additional disk
 I/O, no statistics journal, and no protocol or volume-format change. Quota
@@ -24,30 +28,18 @@ user traffic update first loads its existing counter and allocates only on a mis
 
 ## Sampled rates
 
-Node YAML accepts `placement_stats_half_life: 168h` (the default is one week).
-It is a local startup setting; use the same value across nodes for comparable
-placement preferences. Zero/omission selects the default; negative or malformed
-durations are rejected. No new dashboard setting or administrative operation is
-introduced.
+The earlier independent range/volume smoothing was replaced by the shared
+accumulator described in [Dashboard interval measurements](../dashboard-rates.md).
+The node publisher samples maintained range counters, and rebuild planners only
+read completed measurements. Volume background rates use the same weekly frames
+as the dashboard, without a private rebuild-catalog history. The existing
+`placement_stats_half_life` startup option now controls the range means; omission
+or zero selects one week and malformed/negative values remain invalid.
 
-Existing volume and range byte-rate samples use an elapsed-time exponential
-average with `weight = 1 - exp(-ln(2) * elapsed / halfLife)`. Repeating the same
-snapshot does not decay or initialize a rate. The first valid counter interval
-seeds the average directly; a reboot or decreased volume counter starts a fresh
-observation. Reconnected peers' old-boot snapshots are retained for diagnostics
-but excluded from placement candidates until current-boot telemetry arrives.
-
-Range updates retain their existing atomics and memory bounds; smoothing runs
-when the planner samples a range, with at least one second between sample cuts.
-There is one additional initialization flag per existing range meter. The
-configuration lock is acquired once per target-map build, not per range or I/O.
-The short-term capacity-growth forecast and watermarks are independent: a long
-half-life cannot disable emergency capacity handling. Byte rates are advisory
-storage-access/payload rates, not measured device saturation or client locality.
-
-Range split/handoff history transfer, bottleneck-driven surplus replicas and
-scan-free pressure planning require separate work. In particular the legacy
-capacity-pressure costing path is not made scan-free by this change.
+The byte counters on object operations and quota admission remain unchanged.
+Dashboard rates describe storage accesses or logical payload, not physical device
+saturation or client locality. The benchmarks below describe the earlier change;
+they are not performance evidence for subsequent accumulator changes.
 
 ## Measurements
 

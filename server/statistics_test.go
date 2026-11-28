@@ -16,91 +16,85 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-func TestStatisticsHalfLife(t *testing.T) {
-	for _, halfLife := range []time.Duration{time.Second, time.Hour, defaultPlacementStatsHalfLife} {
-		if got := statisticsRate(100, 0, halfLife, halfLife); math.Abs(got-50) > 1e-10 {
-			t.Fatal(got)
-		}
-		whole := statisticsRate(100, 20, halfLife, halfLife)
-		parts := 100.0
-		for i := 0; i < 100; i++ {
-			parts = statisticsRate(parts, 20, halfLife/100, halfLife)
-		}
-		if math.Abs(whole-parts) > 1e-10 {
-			t.Fatal("sampling cadence changed weighting", whole, parts)
-		}
-	}
-	if statisticsRate(12, 100, 0, time.Hour) != 12 {
-		t.Fatal("zero interval changed rate")
-	}
-	if got := statisticsRate(100, 0, time.Nanosecond, defaultPlacementStatsHalfLife); got > 100 || got < 0 || math.IsNaN(got) {
-		t.Fatal(got)
-	}
-}
-
 func TestStatisticsRangeSampling(t *testing.T) {
 	start := time.Unix(100, 0)
-	m := &rangeMetric{sampled: start}
+	m := newRangeMetric(start)
 	m.read.Store(100)
 	m.write.Store(200)
-	read, write := m.workload(start.Add(10*time.Second), time.Minute)
+	m.sample(start.Add(10*time.Second), time.Minute)
+	read, write := m.workload()
 	if read != 10 || write != 20 {
 		t.Fatal("initial measured rate must not ramp from zero", read, write)
 	}
 	m.read.Add(100)
-	if r, w := m.workload(start.Add(10500*time.Millisecond), time.Minute); r != read || w != write {
+	m.sample(start.Add(10500*time.Millisecond), time.Minute)
+	if r, w := m.workload(); r != read || w != write {
 		t.Fatal("short frame changed sampling cut", r, w)
 	}
-	// The short call did not consume the new read bytes.
-	r, w := m.workload(start.Add(70*time.Second), time.Minute)
+	m.sample(start.Add(70*time.Second), time.Minute)
+	r, w := m.workload()
 	if math.Abs(r-(10+100.0/60)/2) > 1e-10 || math.Abs(w-10) > 1e-10 {
 		t.Fatal(r, w)
 	}
-	if r2, w2 := m.workload(start, time.Minute); r2 != r || w2 != w {
+	// A planner read does not consume pending activity or move the sample clock.
+	m.read.Add(600)
+	for i := 0; i < 10; i++ {
+		if r2, w2 := m.workload(); r2 != r || w2 != w {
+			t.Fatal("read mutated history")
+		}
+	}
+	m.sample(start, time.Minute)
+	if r2, w2 := m.workload(); r2 != r || w2 != w {
 		t.Fatal("clock rollback consumed counters")
 	}
 }
 
 func TestStatisticsVolumeFrames(t *testing.T) {
 	node, boot, disk := client.ID{1}, client.ID{2}, client.ID{3}
-	old := client.StatsSnapshot{Node: node, BootID: boot, Sequence: 1, CapturedUnixNS: uint64(time.Second), Volumes: []client.VolumeStats{{ID: disk}}}
-	previous := &pgRebuildCatalog{snapshots: []client.StatsSnapshot{old}, volumeRates: map[client.ID]placementVolumeRate{disk: {read: 100, write: 200}}}
-	next := old
-	next.Sequence++
-	next.CapturedUnixNS += uint64(time.Hour)
-	rates := placementVolumeRates([]client.StatsSnapshot{next}, previous, time.Hour)
-	if rates[disk].read != 50 || rates[disk].write != 100 {
-		t.Fatal(rates)
+	start := time.Now()
+	snap := client.StatsSnapshot{Node: node, BootID: boot, Sequence: 1, CapturedUnixNS: uint64(start.UnixNano()), Volumes: []client.VolumeStats{{ID: disk}}}
+	var book statisticsBook
+	book.observe(snap, nil)
+	snap.Sequence++
+	snap.CapturedUnixNS += uint64(3 * time.Second)
+	snap.Volumes = []client.VolumeStats{{ID: disk, IO: client.IOStats{PhysicalReadBytes: 300, PhysicalWriteBytes: 600}}}
+	book.observe(snap, nil)
+	read, write := book.volumeForecast(node, boot, disk, time.Now())
+	if read != 100 || write != 200 {
+		t.Fatal("initial interval lost", read, write)
 	}
-	duplicate := placementVolumeRates([]client.StatsSnapshot{old}, previous, time.Hour)
-	if duplicate[disk] != previous.volumeRates[disk] {
-		t.Fatal("duplicate frame decayed twice")
+	// A completed idle week halves the same mean consumed by the dashboard.
+	snap.Sequence++
+	snap.CapturedUnixNS += uint64(defaultPlacementStatsHalfLife)
+	book.observe(snap, nil)
+	read, write = book.volumeForecast(node, boot, disk, time.Now())
+	if read != 50 || write != 100 {
+		t.Fatal("weekly decay", read, write)
 	}
-	rollback := old
-	rollback.Sequence = 0
-	if got := placementVolumeRates([]client.StatsSnapshot{rollback}, previous, time.Hour); got[disk] != previous.volumeRates[disk] {
-		t.Fatal("out-of-order frame changed rates", got)
+	book.observe(snap, nil)
+	old := snap
+	old.CapturedUnixNS--
+	book.observe(old, nil)
+	if r, w := book.volumeForecast(node, boot, disk, time.Now()); r != read || w != write {
+		t.Fatal("duplicate or rollback changed history")
 	}
-	reboot := next
-	reboot.BootID = client.ID{9}
-	if got := placementVolumeRates([]client.StatsSnapshot{reboot}, previous, time.Hour); len(got) != 0 {
-		t.Fatal("cross-boot subtraction", got)
+	if r, w := book.volumeForecast(node, boot, disk, time.Now().Add(11*time.Second)); r != 0 || w != 0 {
+		t.Fatal("stale source supplied placement traffic")
 	}
-	initial := &pgRebuildCatalog{snapshots: []client.StatsSnapshot{old}}
-	if got := placementVolumeRates([]client.StatsSnapshot{old}, initial, time.Hour); len(got) != 0 {
-		t.Fatal("duplicate initial frame invented a zero-rate measurement", got)
+	snap.BootID = client.ID{9}
+	book.observe(snap, nil)
+	if r, w := book.volumeForecast(node, boot, disk, time.Now()); r != 0 || w != 0 {
+		t.Fatal("old boot supplied placement traffic")
 	}
-	next.Volumes = []client.VolumeStats{{ID: disk, IO: client.IOStats{PhysicalReadBytes: 3600, PhysicalWriteBytes: 7200}}}
-	got := placementVolumeRates([]client.StatsSnapshot{next}, initial, time.Hour)
-	if got[disk].read != 1 || got[disk].write != 2 {
-		t.Fatal("measured initial interval lost", got)
+	if pair := book.frames(nil).Volumes[disk.String()].Read; pair != nil {
+		t.Fatal("new boot reused old mean")
 	}
-	resetOld := old
-	resetOld.Volumes = []client.VolumeStats{{ID: disk, IO: client.IOStats{PhysicalReadBytes: 1000}}}
-	previous.snapshots = []client.StatsSnapshot{resetOld}
-	next.Volumes = []client.VolumeStats{{ID: disk}}
-	if got := placementVolumeRates([]client.StatsSnapshot{next}, previous, time.Hour); len(got) != 0 {
-		t.Fatal("reopened volume retained old counter rate", got)
+	snap.CapturedUnixNS += uint64(3 * time.Second)
+	snap.Sequence++
+	snap.Volumes = []client.VolumeStats{{ID: disk}}
+	book.observe(snap, nil)
+	if pair := book.frames(nil).Volumes[disk.String()].Read; pair != nil {
+		t.Fatal("counter reset retained an old rate")
 	}
 }
 

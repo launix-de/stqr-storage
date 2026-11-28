@@ -113,6 +113,7 @@ func (s *Server) observePeer(p *peerConnection, observation *peerObservation) {
 		if !current {
 			return
 		}
+		s.statistics.observePeer(*snapshot)
 		s.broadcastStats(*snapshot)
 	}
 }
