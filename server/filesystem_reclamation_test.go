@@ -4,6 +4,8 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"errors"
 	"net/http/httptest"
 	"testing"
 	"time"
@@ -79,9 +81,12 @@ func TestTicket32FilesystemPhysicalReclamation(t *testing.T) {
 		t.Fatal(err)
 	}
 	closeMount(c)
+	var collected client.FSCheckResult
 	collect := func() volume.Stats {
 		maintenance := dial()
-		if _, err := maintenance.CheckFilesystem(ctx); err != nil {
+		var err error
+		collected, err = maintenance.CheckFilesystem(ctx)
+		if err != nil {
 			t.Fatal(err)
 		}
 		closeMount(maintenance)
@@ -126,9 +131,42 @@ func TestTicket32FilesystemPhysicalReclamation(t *testing.T) {
 	}
 	closeMount(c)
 	final := collect()
-	if final.Objects != 1 || final.DataPhysical >= baseline.DataPhysical {
-		t.Fatalf("unlinked file payload retained: %+v", final)
+	// Both operational roots survive collection: the namespace and its valid
+	// empty orphan queue. Prove their identities and exact footprint rather
+	// than treating an arbitrary second retained object as acceptable.
+	if final.Objects != 2 || collected.Reachable != 2 || final.DataPhysical >= baseline.DataPhysical {
+		t.Fatalf("unlinked file payload retained: stats=%+v collection=%+v", final, collected)
 	}
+	c = dial()
+	f, err = client.OpenFilesystem(ctx, c, client.FSOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	queueID := client.ObjectID(sha256.Sum256([]byte("STQR filesystem orphans v1")))
+	emptyQueue := []byte{'S', 'T', 'O', 'L', 1, 0, 0, 0, 0, 0}
+	queueInfo, err := f.Stat(ctx, queueID)
+	if err != nil || queueInfo.Size != uint64(len(emptyQueue)) {
+		t.Fatal("retained operational queue is not a valid empty file", queueInfo, err)
+	}
+	queueBody := make([]byte, len(emptyQueue))
+	if n, err := f.ReadAt(ctx, queueID, queueBody, 0); err != nil || n != len(queueBody) || !bytes.Equal(queueBody, emptyQueue) {
+		t.Fatalf("retained orphan queue contents: %x length=%d err=%v", queueBody, n, err)
+	}
+	var rootBytes uint64
+	for _, id := range []client.ObjectID{client.FilesystemRootID(), queueID} {
+		raw, _, err := c.Get(ctx, id)
+		if err != nil {
+			t.Fatal("retained operational root missing", id, err)
+		}
+		rootBytes += uint64(len(raw))
+	}
+	if final.DataPhysical != rootBytes || final.LogicalBytes != rootBytes {
+		t.Fatalf("retained bytes do not belong exactly to operational roots: roots=%d stats=%+v", rootBytes, final)
+	}
+	if _, _, err := c.Get(ctx, file.ID); !errors.Is(err, client.ErrNotFound) {
+		t.Fatal("unlinked inode survived collection", err)
+	}
+	closeMount(c)
 	t.Logf("after 100 native overwrite/collection cycles: live objects=%d data=%d metadata=%d admission-free=%d; settled operation metadata was reclaimed", last.Objects, last.DataPhysical, last.MetadataPhysical, last.AdmissionFreePhysical)
 	if err := b.allVolumes()[0].Scrub(); err != nil {
 		t.Fatal(err)
