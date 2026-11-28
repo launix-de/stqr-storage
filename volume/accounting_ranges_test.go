@@ -3,7 +3,11 @@ package volume
 
 import (
 	"bytes"
+	"context"
+	"crypto/sha256"
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -179,5 +183,90 @@ func TestRangeObservationRejectsMutationAndReleaseABA(t *testing.T) {
 	got, known, err := v.QueryAccountingRange(r)
 	if err != nil || !known || got.Ordinary.Logical != 3 || got.Ordinary.Objects != 1 {
 		t.Fatal("zero-derived range not incrementally maintained", got, known, err)
+	}
+}
+
+func (s exactRangeStamp) OwnershipCheckpointKey() [32]byte {
+	b := append([]byte("exact-range-test-v1"), s.bucket[:]...)
+	if s.excludeLeft {
+		b = append(b, 1)
+	}
+	return sha256.Sum256(b)
+}
+func TestRangeAccountingCacheRestartAndOneTimeV1Bootstrap(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "volume")
+	cache := filepath.Join(t.TempDir(), "cache")
+	v, err := New(path, 8<<20, SSD)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bucket := testID(930)
+	stamp := exactRangeStamp{bucket: bucket, split: true}
+	cfg := AccountingOptions{CachePath: cache, Stamp: stamp, Include: stamp.include}
+	if ready, err := v.ConfigureAccounting(cfg); err != nil || !ready {
+		t.Fatal(ready, err)
+	}
+	if _, err = testPut(v, Key{Bucket: bucket, Object: ObjectID{1}}, []byte("cached"), Options{Accepted: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err = v.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	left := AccountingRange{Bucket: bucket, PrefixBits: 1}
+	want, known, err := v.QueryAccountingRange(left)
+	if err != nil || !known {
+		t.Fatal(known, err)
+	}
+	if err = v.Close(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(cache)
+	if err != nil || string(raw[:8]) != "STQRAC02" {
+		t.Fatal("new cache schema missing", err)
+	}
+	w, err := New(path, 0, SSD)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := w.IOStats()
+	if ready, err := w.ConfigureAccounting(cfg); err != nil || !ready {
+		t.Fatal("v2 exact counter cache missed", ready, err)
+	}
+	got, known, err := w.QueryAccountingRange(left)
+	if err != nil || !known || got != want || w.IOStats() != before {
+		t.Fatal("restart reread records or lost exact partition", got, known, err)
+	}
+	if err = w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Build a valid old cache with the same header/ownership proof, but no range
+	// counters. Startup must explicitly bootstrap once, never infer zeros.
+	n, m := diskOrder.Uint64(raw[88:]), diskOrder.Uint64(raw[96:])
+	end := accountingCacheHeader + int(n+m)*accountingCacheEntry
+	old := append([]byte(nil), raw[:end]...)
+	copy(old, "STQRAC01")
+	sum := sha256.Sum256(old)
+	old = append(old, sum[:]...)
+	if err = os.WriteFile(cache, old, 0600); err != nil {
+		t.Fatal(err)
+	}
+	x, err := New(path, 0, SSD)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer x.Close()
+	if ready, err := x.ConfigureAccounting(cfg); err != nil || ready {
+		t.Fatal("legacy cache invented prefix counters", ready, err)
+	}
+	if err = x.WarmAccounting(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	got, known, err = x.QueryAccountingRange(left)
+	if err != nil || !known || got != want {
+		t.Fatal("explicit bootstrap lost allocation", got, known, err)
+	}
+	upgraded, err := os.ReadFile(cache)
+	if err != nil || string(upgraded[:8]) != "STQRAC02" {
+		t.Fatal("one-time bootstrap not cached", err)
 	}
 }

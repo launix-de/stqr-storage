@@ -83,6 +83,11 @@ func (v *Volume) ConfigureAccounting(o AccountingOptions) (bool, error) {
 			v.accountReady.Store(true)
 		}
 	}
+	if v.accountReady.Load() {
+		if err := v.registerAccountingRanges(v.ownerStamp); err != nil {
+			return false, err
+		}
+	}
 	if v.accountReady.Load() && v.observer != nil {
 		v.observer(v.storageSnapshot(v.accounting, v.owned, v.sb))
 	}
@@ -295,6 +300,17 @@ func (v *Volume) encodeAccountingCheckpointCacheLocked() (string, []byte, error)
 			}
 		}
 	}
+	rangeBytes, rangeErr := v.encodeAccountingRanges()
+	if rangeErr != nil {
+		return "", nil, rangeErr
+	}
+	if rangeBytes != nil {
+		if len(rangeBytes) > accountingCacheLimit-len(b)-sha256.Size {
+			return "", nil, ErrRange
+		}
+		copy(b, "STQRAC02")
+		b = append(b, rangeBytes...)
+	}
 	sum := sha256.Sum256(b)
 	b = append(b, sum[:]...)
 	return v.accountCachePath, b, nil
@@ -345,12 +361,20 @@ func (v *Volume) loadAccountingCacheLocked() (map[ID]bucketAllocation, map[ID]bu
 	}
 	sum := sha256.Sum256(b[:len(b)-sha256.Size])
 	digest, err := v.accountingDigest()
-	if err != nil || string(b[:8]) != "STQRAC01" || !bytes.Equal(sum[:], b[len(b)-sha256.Size:]) || !bytes.Equal(digest[:], b[8:40]) || !bytes.Equal(v.sb.Identity.VolumeID[:], b[40:56]) {
+	if err != nil || (string(b[:8]) != "STQRAC01" && string(b[:8]) != "STQRAC02") || !bytes.Equal(sum[:], b[len(b)-sha256.Size:]) || !bytes.Equal(digest[:], b[8:40]) || !bytes.Equal(v.sb.Identity.VolumeID[:], b[40:56]) {
 		return nil, nil, false
 	}
 	n, m := binary.LittleEndian.Uint64(b[88:96]), binary.LittleEndian.Uint64(b[96:104])
 	limit := uint64((len(b) - accountingCacheHeader - sha256.Size) / accountingCacheEntry)
-	if n > limit || m > limit-n || n+m != limit || uint64(len(b)) != accountingCacheHeader+(n+m)*accountingCacheEntry+sha256.Size {
+	if n > limit || m > limit-n {
+		return nil, nil, false
+	}
+	accountEnd := uint64(accountingCacheHeader) + (n+m)*accountingCacheEntry
+	version2 := string(b[:8]) == "STQRAC02"
+	if !version2 && (n+m != limit || uint64(len(b)) != accountEnd+sha256.Size) {
+		return nil, nil, false
+	}
+	if version2 && accountEnd+8 > uint64(len(b)-sha256.Size) {
 		return nil, nil, false
 	}
 	maps := []map[ID]bucketAllocation{make(map[ID]bucketAllocation, int(n)), make(map[ID]bucketAllocation, int(m))}
@@ -381,7 +405,21 @@ func (v *Volume) loadAccountingCacheLocked() (map[ID]bucketAllocation, map[ID]bu
 			return nil, nil, false
 		}
 	}
+	var ranges *accountingRangeIndex
+	if version2 {
+		var exact bool
+		ranges, exact = decodeAccountingRanges(b[accountEnd:len(b)-sha256.Size], maps[0])
+		if !exact {
+			return nil, nil, false
+		}
+	}
 	if !v.accountOwnerKnown || !bytes.Equal(v.accountOwnerKey[:], b[56:88]) {
+		return maps[0], nil, false
+	}
+	if ranges != nil {
+		v.rangeAccounting = ranges
+	}
+	if _, needs := v.ownerStamp.(OwnershipRangePartition); needs && !version2 {
 		return maps[0], nil, false
 	}
 	return maps[0], maps[1], true
