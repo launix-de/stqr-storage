@@ -95,6 +95,11 @@ func TestRangeOwnershipCommitUsesExactSeedWithoutCensus(t *testing.T) {
 			}
 		}
 	}
+	// Establish a canonical backend so the old fallback's reads are measurable,
+	// rather than hidden in the still-accepted dirty overlay.
+	if err = v.Sync(); err != nil {
+		t.Fatal(err)
+	}
 	if err = v.SetOwnershipFilter(stamp, stamp.include); err != nil {
 		t.Fatal(err)
 	}
@@ -114,8 +119,12 @@ func TestRangeOwnershipCommitUsesExactSeedWithoutCensus(t *testing.T) {
 	v.SetCacheLimits(0, 0)
 	before := v.IOStats()
 	next := exactRangeStamp{bucket: bucket, split: true, excludeLeft: true}
-	if err = v.SetOwnershipFilter(next, next.include); err != nil {
+	predicateCalls := 0
+	if err = v.SetOwnershipFilter(next, func(k Key, imported bool) bool { predicateCalls++; return next.include(k, imported) }); err != nil {
 		t.Fatal(err)
+	}
+	if predicateCalls != 0 {
+		t.Fatal("normal ownership transition enumerated records", predicateCalls)
 	}
 	after := v.IOStats()
 	if after.ReadOps != before.ReadOps || after.ViewReadBytes != before.ViewReadBytes || after.WriteOps != before.WriteOps || after.SyncOps != before.SyncOps {
