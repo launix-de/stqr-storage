@@ -105,6 +105,39 @@ func placementTargetSeed(group string, membership uint64, shapes []placementShap
 	return h.Sum64()
 }
 
+// An authoritative map count is known even when rate telemetry is absent.
+// Only existing online/policy-valid replicas reach this helper. Unknown rate
+// samples are never treated as idle destinations and cannot create new copies.
+func placementPrimaryRoleTarget(image *placementImage, shapes []placementShape, current []client.RangeEntry, descriptions map[client.ID]BucketDescription) (placementTarget, bool) {
+	bestRange, bestSlot := -1, -1
+	var bestGap uint64
+	for i, entry := range current {
+		if len(entry.Locations) < 2 {
+			continue
+		}
+		source := image.primaries[entry.Locations[0].Node]
+		for slot := 1; slot < len(entry.Locations); slot++ {
+			target := image.primaries[entry.Locations[slot].Node]
+			if source <= target || source-target <= 1 {
+				continue
+			}
+			gap := source - target
+			if bestRange >= 0 && (gap < bestGap || gap == bestGap &&
+				(i != bestRange || bytes.Compare(entry.Locations[slot].Node[:], current[bestRange].Locations[bestSlot].Node[:]) >= 0)) {
+				continue
+			}
+			bestRange, bestSlot, bestGap = i, slot, gap
+		}
+	}
+	if bestRange < 0 {
+		return placementTarget{}, false
+	}
+	locations := append([]client.Location(nil), current[bestRange].Locations...)
+	locations[0], locations[bestSlot] = locations[bestSlot], locations[0]
+	locations[0].Role, locations[bestSlot].Role = 0, 1
+	return placementTarget{shape: shapes[bestRange], description: descriptions[shapes[bestRange].bucket], locations: locations}, true
+}
+
 func (r *rangeManager) placementRequired(d BucketDescription, entry client.RangeEntry, copies int, eligible, pressured map[client.ID]bool) bool {
 	goal := d.Policy
 	if d.DesiredPolicy != nil {
@@ -219,6 +252,12 @@ func (r *rangeManager) buildPlacementTargets(group string, descriptions []Bucket
 		anyRequired = anyRequired || required[i]
 	}
 	if !anyRequired {
+		// Spreading write authority among copies already present is not a
+		// payload-placement optimization. Repair only a count gap >1, one
+		// role at a time; ties retain the incumbent and require no scoring.
+		if target, ok := placementPrimaryRoleTarget(image, shapes, current, byBucket); ok {
+			result.targets = append(result.targets, target)
+		}
 		return result
 	}
 	// A node's total bucket usage is an upper bound on usage on any one of
