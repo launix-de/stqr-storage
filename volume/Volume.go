@@ -59,6 +59,8 @@ type Volume struct {
 	staging                    map[uint64][]byte
 	stageStore                 *dirtyStore
 	durableGeneration          uint64
+	restoredWriteback          WritebackFact
+	writebackAccounting        []byte
 
 	mu                sync.RWMutex
 	preparing         bool
@@ -281,6 +283,7 @@ func Open(dev VolumeIO, o OpenOptions) (*Volume, error) {
 		return nil, ErrIdentity
 	}
 	v := newVolume(dev, s, o)
+	v.restoreOptionalWriteback()
 	if _, e = v.node(s.ObjectRoot); e != nil {
 		return nil, e
 	}
@@ -400,10 +403,18 @@ func (v *Volume) Sync() error {
 	return v.syncVisible()
 }
 func (v *Volume) Close() error {
+	_, err := v.CloseWithWritebackToken(ID{})
+	return err
+}
+
+// CloseWithWritebackToken submits one accepted cut to ordinary OS writeback.
+// Complete reports recoverable coverage, never confirmed durability. The opaque
+// token belongs to the caller; the volume does not interpret node epochs.
+func (v *Volume) CloseWithWritebackToken(token ID) (WritebackFact, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	if v.closed {
-		return nil
+		return WritebackFact{}, nil
 	}
 	v.invalidateKeyMembership()
 	v.closing = true
@@ -411,11 +422,11 @@ func (v *Volume) Close() error {
 		v.prepareCond.Wait()
 	}
 	if v.closed {
-		return nil
+		return WritebackFact{}, nil
 	}
-	// Closing is NOT a durability request. Only a client's explicit fence may
-	// confirm accepted bytes; discard any unrequested tail after waiting for the
-	// already-running fence above.
+	// Ordinary writeback never confirms durability or overwrites canonical
+	// protected pages. Failure leaves the strict checkpoint available.
+	fact, writebackErr := v.writeOptionalWriteback(token)
 	if v.deferred != nil {
 		v.deferred.store.close()
 	}
@@ -431,7 +442,7 @@ func (v *Volume) Close() error {
 	if v.onClose != nil {
 		v.onClose()
 	}
-	return e
+	return fact, errors.Join(writebackErr, e)
 }
 
 // SetGuaranteedReserve protects aggregate physical capacity for bucket guarantees.

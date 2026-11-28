@@ -52,6 +52,9 @@ func (v *Volume) ConfigureAccounting(o AccountingOptions) (bool, error) {
 	if err := v.check(false); err != nil {
 		return false, err
 	}
+	priorReady := v.accountManaged.Load() && v.accountReady.Load()
+	priorKey, priorKnown := v.accountOwnerKey, v.accountOwnerKnown
+	priorAll, priorOwned := v.accounting, v.owned
 	v.accountManaged.Store(true)
 	v.accountReady.Store(false)
 	v.accountEpoch++
@@ -63,7 +66,10 @@ func (v *Volume) ConfigureAccounting(o AccountingOptions) (bool, error) {
 	// same predicate. Configure is a startup operation; ownership changes use the
 	// existing incremental SetOwnershipFilter after readiness.
 	v.accounting, v.owned = nil, nil
-	if v.sb.Identity.Class != RAM && v.sb.Identity.Class != RAMCache && o.CachePath != "" && v.sb.Generation == v.durableGeneration && v.deferred == nil && !v.checkpointing {
+	if priorReady && priorKnown && v.accountOwnerKnown && priorKey == v.accountOwnerKey && priorAll != nil && priorOwned != nil {
+		v.accounting, v.owned = priorAll, priorOwned
+		v.accountReady.Store(true)
+	} else if v.sb.Identity.Class != RAM && v.sb.Identity.Class != RAMCache && (len(v.writebackAccounting) != 0 || o.CachePath != "" && v.sb.Generation == v.durableGeneration && v.deferred == nil && !v.checkpointing) {
 		all, owned, ok := v.loadAccountingCacheLocked()
 		v.accounting, v.owned = all, owned
 		if ok {
@@ -280,6 +286,9 @@ func writeAccountingCache(path string, b []byte) error {
 	return os.Rename(name, path)
 }
 func (v *Volume) loadAccountingCacheLocked() (map[ID]bucketAllocation, map[ID]bucketAllocation, bool) {
+	if len(v.writebackAccounting) != 0 {
+		return v.decodeAccountingCacheLocked(v.writebackAccounting)
+	}
 	f, err := os.Open(v.accountCachePath)
 	if err != nil {
 		return nil, nil, false
@@ -291,6 +300,13 @@ func (v *Volume) loadAccountingCacheLocked() (map[ID]bucketAllocation, map[ID]bu
 	}
 	b, err := io.ReadAll(io.LimitReader(f, accountingCacheLimit+1))
 	if err != nil || len(b) > accountingCacheLimit || len(b) < accountingCacheHeader+sha256.Size {
+		return nil, nil, false
+	}
+	return v.decodeAccountingCacheLocked(b)
+}
+
+func (v *Volume) decodeAccountingCacheLocked(b []byte) (map[ID]bucketAllocation, map[ID]bucketAllocation, bool) {
+	if len(b) < accountingCacheHeader+sha256.Size || len(b) > accountingCacheLimit {
 		return nil, nil, false
 	}
 	sum := sha256.Sum256(b[:len(b)-sha256.Size])
