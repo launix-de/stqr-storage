@@ -13,7 +13,7 @@ type AccountingRange struct {
 // AccountingTotals excludes shared tree/free-list pages, which are apportioned
 // from the current superblock using the same record denominator as bucket quota.
 type AccountingTotals struct {
-	Logical, Payload, Metadata, Records, Objects uint64
+	Logical, Payload, Metadata, Records, Objects, ReplicaRecords uint64
 }
 
 // Imported and ordinary records must remain separate: a placement change can

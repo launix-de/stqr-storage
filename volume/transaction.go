@@ -498,6 +498,10 @@ func (t *transaction) commitReserved(useGuaranteed bool, allowance, guaranteedAl
 	if err != nil {
 		return err
 	}
+	rangeProjection, err := t.projectRangeAccounting()
+	if err != nil {
+		return err
+	}
 	if t.replaceAccounting {
 		accounts = t.replacementAll
 		owned = t.replacementOwned
@@ -578,6 +582,7 @@ func (t *transaction) commitReserved(useGuaranteed bool, allowance, guaranteedAl
 			return err
 		}
 		t.v.sb = t.sb
+		t.v.publishRangeAccounting(rangeProjection)
 		t.v.publishIdentity()
 		if accounts != nil {
 			t.v.accounting = accounts
@@ -692,6 +697,7 @@ func (t *transaction) commitReserved(useGuaranteed bool, allowance, guaranteedAl
 	}
 	fence.reserved = mergeAllocations(fence.reserved)
 	t.v.sb = t.sb
+	t.v.publishRangeAccounting(rangeProjection)
 	t.v.publishIdentity()
 	if accounts != nil {
 		t.v.accounting = accounts

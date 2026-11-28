@@ -112,6 +112,7 @@ func (v *Volume) WarmAccounting(ctx context.Context) error {
 	var epoch uint64
 	var sb Superblock
 	var all, owned map[ID]bucketAllocation
+	var ranges *accountingRangeIndex
 	alreadyReady := false
 	err := func() error {
 		v.mu.RLock()
@@ -129,6 +130,7 @@ func (v *Volume) WarmAccounting(ctx context.Context) error {
 		scan := &Volume{dev: &meteredIO{VolumeIO: &accountingContextIO{VolumeIO: v.dev, ctx: ctx}}, sb: sb, limit: v.limit, cache: newCache(256, 2<<20), nodes: newNodeCache(256, 2<<20), state: v.state, deferred: v.deferred, staging: v.staging, fence: v.fence, checkpointing: v.checkpointing}
 		var err error
 		all, owned, err = scan.scanAccountingContext(ctx, v.ownerStamp, v.ownerFilter)
+		ranges = scan.rangeAccounting
 		return err
 	}()
 	if err != nil {
@@ -155,6 +157,7 @@ func (v *Volume) WarmAccounting(ctx context.Context) error {
 			return ErrBusy
 		}
 		v.accounting, v.owned = all, owned
+		v.rangeAccounting = ranges
 		v.accountReady.Store(true)
 		if v.observer != nil {
 			v.observer(v.storageSnapshot(all, owned, v.sb))

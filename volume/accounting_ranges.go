@@ -1,0 +1,579 @@
+// SPDX-License-Identifier: GPL-3.0-only
+package volume
+
+import (
+	"errors"
+	"math"
+	"math/bits"
+	"sort"
+)
+
+var ErrRangeAccountingUnknown = errors.New("volumes: exact range accounting is unavailable")
+
+type accountingRangeState struct {
+	totals                AccountingRangeTotals
+	known                 bool
+	scope, sequence, pins uint64
+}
+type accountingRangeIndex struct {
+	rows   map[AccountingRange]*accountingRangeState
+	levels map[ID][]uint16
+}
+
+func newAccountingRangeIndex() *accountingRangeIndex {
+	return &accountingRangeIndex{rows: make(map[AccountingRange]*accountingRangeState), levels: make(map[ID][]uint16)}
+}
+func accountingPrefix(id ObjectID, n uint16) ObjectID {
+	out := id
+	if n < 256 {
+		i := int(n / 8)
+		if n%8 != 0 {
+			out[i] &= byte(0xff << uint(8-n%8))
+			i++
+		}
+		clear(out[i:])
+	}
+	return out
+}
+func validAccountingRange(r AccountingRange) bool {
+	return r.PrefixBits <= 256 && accountingPrefix(r.Start, r.PrefixBits) == r.Start
+}
+func accountingRangeContains(r AccountingRange, id ObjectID) bool {
+	return accountingPrefix(id, r.PrefixBits) == r.Start
+}
+func (a *accountingRangeIndex) add(r AccountingRange) *accountingRangeState {
+	if state := a.rows[r]; state != nil {
+		return state
+	}
+	state := &accountingRangeState{}
+	a.rows[r] = state
+	levels := a.levels[r.Bucket]
+	i := sort.Search(len(levels), func(i int) bool { return levels[i] >= r.PrefixBits })
+	if i == len(levels) || levels[i] != r.PrefixBits {
+		levels = append(levels, 0)
+		copy(levels[i+1:], levels[i:])
+		levels[i] = r.PrefixBits
+		a.levels[r.Bucket] = levels
+	}
+	return state
+}
+func (a *accountingRangeIndex) matching(k Key, fn func(AccountingRange, *accountingRangeState)) {
+	if a == nil {
+		return
+	}
+	for _, n := range a.levels[k.Bucket] {
+		r := AccountingRange{Bucket: k.Bucket, Start: accountingPrefix(k.Object, n), PrefixBits: n}
+		if row := a.rows[r]; row != nil {
+			fn(r, row)
+		}
+	}
+}
+func publicAccounting(a bucketAllocation) AccountingTotals {
+	return AccountingTotals{Logical: a.logical, Payload: a.payload, Metadata: a.metadata, Records: a.records, Objects: a.objects}
+}
+func privateAccounting(a AccountingTotals) bucketAllocation {
+	return bucketAllocation{a.Logical, a.Payload, a.Metadata, a.Records, a.Objects}
+}
+func addAccounting(a, b AccountingTotals) (AccountingTotals, error) {
+	old := a
+	av := []*uint64{&a.Logical, &a.Payload, &a.Metadata, &a.Records, &a.Objects, &a.ReplicaRecords}
+	bv := []uint64{b.Logical, b.Payload, b.Metadata, b.Records, b.Objects, b.ReplicaRecords}
+	for i, p := range av {
+		if math.MaxUint64-*p < bv[i] {
+			return old, ErrCorrupt
+		}
+		*p += bv[i]
+	}
+	return a, nil
+}
+func subAccounting(a, b AccountingTotals) (AccountingTotals, error) {
+	old := a
+	av := []*uint64{&a.Logical, &a.Payload, &a.Metadata, &a.Records, &a.Objects, &a.ReplicaRecords}
+	bv := []uint64{b.Logical, b.Payload, b.Metadata, b.Records, b.Objects, b.ReplicaRecords}
+	for i, p := range av {
+		if *p < bv[i] {
+			return old, ErrCorrupt
+		}
+		*p -= bv[i]
+	}
+	return a, nil
+}
+func addRangeAccounting(a, b AccountingRangeTotals) (AccountingRangeTotals, error) {
+	var err error
+	a.Ordinary, err = addAccounting(a.Ordinary, b.Ordinary)
+	if err != nil {
+		return a, err
+	}
+	a.Imported, err = addAccounting(a.Imported, b.Imported)
+	return a, err
+}
+func (a *accountingRangeIndex) addRecord(r accountingRecord) error {
+	if r.allocation.records == 0 {
+		return nil
+	}
+	root := a.add(AccountingRange{Bucket: r.key.Bucket})
+	root.known = true
+	var failure error
+	a.matching(r.key, func(_ AccountingRange, row *accountingRangeState) {
+		if failure != nil {
+			return
+		}
+		p := &row.totals.Ordinary
+		if r.imported {
+			p = &row.totals.Imported
+		}
+		*p, failure = addAccounting(*p, publicAccountingRecord(r))
+	})
+	return failure
+}
+func newAccountingRangeBootstrap(stamp any) (*accountingRangeIndex, error) {
+	partitions, ok := stamp.(OwnershipRangePartition)
+	if !ok {
+		return nil, nil
+	}
+	a := newAccountingRangeIndex()
+	for _, r := range partitions.AccountingRanges() {
+		if !validAccountingRange(r) {
+			return nil, ErrRange
+		}
+		a.add(r).known = true
+		a.add(AccountingRange{Bucket: r.Bucket}).known = true
+	}
+	return a, nil
+}
+
+// query never reads index/object pages. An unknown nonempty parent cannot stand
+// in for its child. Empty parents and complete exact child covers are proofs.
+func (a *accountingRangeIndex) query(r AccountingRange) (AccountingRangeTotals, bool, error) {
+	if a == nil {
+		return AccountingRangeTotals{}, false, nil
+	}
+	if row := a.rows[r]; row != nil && row.known {
+		return row.totals, true, nil
+	}
+	descendants := false
+	for key, row := range a.rows {
+		if key.Bucket != r.Bucket || !row.known {
+			continue
+		}
+		if key.PrefixBits < r.PrefixBits && accountingRangeContains(key, r.Start) && row.totals.Ordinary.Records == 0 && row.totals.Imported.Records == 0 {
+			return AccountingRangeTotals{}, true, nil
+		}
+		if key.PrefixBits > r.PrefixBits && accountingRangeContains(r, key.Start) {
+			descendants = true
+		}
+	}
+	if !descendants || r.PrefixBits == 256 {
+		return AccountingRangeTotals{}, false, nil
+	}
+	left := r
+	left.PrefixBits++
+	right := left
+	right.Start[int(r.PrefixBits/8)] |= byte(1 << uint(7-r.PrefixBits%8))
+	l, lk, err := a.query(left)
+	if err != nil || !lk {
+		return AccountingRangeTotals{}, false, err
+	}
+	rr, rk, err := a.query(right)
+	if err != nil || !rk {
+		return AccountingRangeTotals{}, false, err
+	}
+	total, err := addRangeAccounting(l, rr)
+	return total, err == nil, err
+}
+func (v *Volume) ObserveAccountingRange(r AccountingRange) (AccountingRangeToken, error) {
+	if !validAccountingRange(r) {
+		return AccountingRangeToken{}, ErrRange
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if err := v.check(false); err != nil {
+		return AccountingRangeToken{}, err
+	}
+	if v.rangeAccounting == nil {
+		v.rangeAccounting = newAccountingRangeIndex()
+	}
+	total, known, err := v.rangeAccounting.query(r)
+	if err != nil {
+		return AccountingRangeToken{}, err
+	}
+	if !known && v.accounting != nil && v.accounting[r.Bucket].records == 0 {
+		known = true
+	}
+	row := v.rangeAccounting.add(r)
+	if known && !row.known {
+		row.totals, row.known = total, true
+	}
+	if v.rangeAccountingScope == math.MaxUint64 {
+		return AccountingRangeToken{}, ErrRange
+	}
+	v.rangeAccountingScope++
+	if v.rangeAccountingLeases == nil {
+		v.rangeAccountingLeases = make(map[uint64]accountingRangeLease)
+	}
+	row.pins++
+	token := AccountingRangeToken{Range: r, scope: v.rangeAccountingScope, sequence: row.sequence}
+	v.rangeAccountingLeases[token.scope] = accountingRangeLease{r, row, token.sequence}
+	return token, nil
+}
+
+type accountingRangeLease struct {
+	r        AccountingRange
+	row      *accountingRangeState
+	sequence uint64
+}
+
+func (v *Volume) ReleaseAccountingRange(t AccountingRangeToken) error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	lease, ok := v.rangeAccountingLeases[t.scope]
+	if !ok || lease.r != t.Range || lease.sequence != t.sequence {
+		return ErrPrecondition
+	}
+	delete(v.rangeAccountingLeases, t.scope)
+	lease.row.pins--
+	return nil
+}
+func (v *Volume) SeedAccountingRange(t AccountingRangeToken, total AccountingRangeTotals) error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if err := v.check(false); err != nil {
+		return err
+	}
+	if v.rangeAccounting == nil {
+		return ErrPrecondition
+	}
+	lease, ok := v.rangeAccountingLeases[t.scope]
+	row := v.rangeAccounting.rows[t.Range]
+	if !ok || lease.r != t.Range || lease.sequence != t.sequence || row != lease.row || row.sequence != t.sequence {
+		return ErrBusy
+	}
+	for _, part := range []AccountingTotals{total.Ordinary, total.Imported} {
+		if part.Objects > part.Records || part.ReplicaRecords > part.Records {
+			return ErrCorrupt
+		}
+	}
+	if row.known && row.totals != total {
+		return ErrPrecondition
+	}
+	row.totals, row.known = total, true
+	return nil
+}
+
+func (v *Volume) QueryAccountingRange(r AccountingRange) (AccountingRangeTotals, bool, error) {
+	if !validAccountingRange(r) {
+		return AccountingRangeTotals{}, false, ErrRange
+	}
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	if err := v.check(false); err != nil {
+		return AccountingRangeTotals{}, false, err
+	}
+	total, known, err := v.rangeAccounting.query(r)
+	if !known && err == nil && v.accounting != nil && v.accounting[r.Bucket].records == 0 {
+		known = true
+	}
+	return total, known, err
+}
+func (v *Volume) QueryAccountingRangeUsage(r AccountingRange, authoritative bool) (BucketStorage, bool, error) {
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	if !validAccountingRange(r) {
+		return BucketStorage{}, false, ErrRange
+	}
+	if err := v.check(false); err != nil {
+		return BucketStorage{}, false, err
+	}
+	total, known, err := v.rangeAccounting.query(r)
+	if !known && err == nil && v.accounting != nil && v.accounting[r.Bucket].records == 0 {
+		known = true
+	}
+	if err != nil || !known {
+		return BucketStorage{}, false, err
+	}
+	var selected AccountingTotals
+	if authoritative && r.PrefixBits == 0 && v.owned != nil {
+		selected = publicAccounting(v.owned[r.Bucket])
+	} else if authoritative {
+		proof, ok := v.ownerStamp.(OwnershipRangeTotals)
+		if !ok {
+			return BucketStorage{}, false, nil
+		}
+		ordinary, imported, exact := proof.OwnershipForRange(r)
+		if !exact {
+			return BucketStorage{}, false, nil
+		}
+		if ordinary {
+			selected = total.Ordinary
+		}
+		if imported {
+			selected, err = addAccounting(selected, total.Imported)
+		}
+	} else {
+		selected, err = addAccounting(total.Ordinary, total.Imported)
+	}
+	if err != nil {
+		return BucketStorage{}, false, err
+	}
+	out := BucketStorage{Bucket: r.Bucket, Logical: selected.Logical, Objects: selected.Objects, Physical: selected.Payload + selected.Metadata}
+	if selected.Records == 0 {
+		return out, true, nil
+	}
+	all := v.accounting[r.Bucket]
+	if selected.Records > all.records || all.records == 0 {
+		return BucketStorage{}, false, ErrCorrupt
+	}
+	for _, full := range v.usage(v.accounting, v.sb) {
+		if full.Bucket != r.Bucket {
+			continue
+		}
+		shared := full.Physical - all.payload - all.metadata
+		hi, lo := bits.Mul64(shared, selected.Records)
+		q, rem := bits.Div64(hi, lo, all.records)
+		if !authoritative && rem != 0 {
+			q++
+		}
+		if math.MaxUint64-out.Physical < q {
+			return BucketStorage{}, false, ErrCorrupt
+		}
+		out.Physical += q
+		return out, true, nil
+	}
+	return BucketStorage{}, false, ErrCorrupt
+}
+func (h *Handle) AccountingForObject(key Key) (AccountingRecord, error) {
+	return withHandle(h, false, func(v *Volume) (AccountingRecord, error) {
+		ptr, err := v.lookup(objectKey(key))
+		if err != nil {
+			return AccountingRecord{}, err
+		}
+		r, err := v.accountRecordAt(indexEntry{Key: objectKey(key), Value: ptr})
+		return AccountingRecord{Key: r.key, Totals: publicAccountingRecord(r), Imported: r.imported}, err
+	})
+}
+func (h *Handle) AccountingForRequest(id ID) (AccountingRecord, error) {
+	return h.accountingForIndex(requestKey(id))
+}
+func (h *Handle) AccountingForReplica(id ID) (AccountingRecord, error) {
+	return h.accountingForIndex(replicaKey(id))
+}
+func (h *Handle) accountingForIndex(key indexKey) (AccountingRecord, error) {
+	return withHandle(h, false, func(v *Volume) (AccountingRecord, error) {
+		ptr, err := v.lookup(key)
+		if err != nil {
+			return AccountingRecord{}, err
+		}
+		r, err := v.accountRecordAt(indexEntry{Key: key, Value: ptr})
+		return AccountingRecord{Key: r.key, Totals: publicAccountingRecord(r), Imported: r.imported}, err
+	})
+}
+
+type accountingRangeProjection map[AccountingRange]accountingRangeState
+
+func (t *transaction) projectRangeAccounting() (accountingRangeProjection, error) {
+	a := t.v.rangeAccounting
+	if a == nil {
+		return nil, nil
+	}
+	out := make(accountingRangeProjection)
+	view := &Volume{dev: t.v.dev, sb: t.sb, limit: t.v.limit, overlay: t, cache: newCache(-1, 1), nodes: newNodeCache(-1, 1)}
+	for key := range t.changed {
+		oldPtr, err := t.v.lookup(key)
+		if err != nil {
+			return nil, err
+		}
+		old, err := t.v.accountRecordAt(indexEntry{Key: key, Value: oldPtr})
+		if err != nil {
+			return nil, err
+		}
+		newPtr, err := view.lookup(key)
+		if err != nil {
+			return nil, err
+		}
+		next, err := view.accountRecordAt(indexEntry{Key: key, Value: newPtr})
+		if err != nil {
+			return nil, err
+		}
+		touched := make(map[AccountingRange]bool)
+		for which, record := range []accountingRecord{old, next} {
+			if record.allocation.records == 0 {
+				continue
+			}
+			root := AccountingRange{Bucket: record.key.Bucket}
+			if a.rows[root] == nil {
+				row := a.add(root)
+				row.known = t.v.accounting != nil && t.v.accounting[root.Bucket].records == 0
+			}
+			var failure error
+			a.matching(record.key, func(r AccountingRange, row *accountingRangeState) {
+				if failure != nil {
+					return
+				}
+				projected, ok := out[r]
+				if !ok {
+					projected = *row
+				}
+				touched[r] = true
+				if projected.known {
+					part := &projected.totals.Ordinary
+					if record.imported {
+						part = &projected.totals.Imported
+					}
+					if which == 0 {
+						*part, failure = subAccounting(*part, publicAccountingRecord(record))
+					} else {
+						*part, failure = addAccounting(*part, publicAccountingRecord(record))
+					}
+				}
+				out[r] = projected
+			})
+			if failure != nil {
+				return nil, failure
+			}
+		}
+		for r := range touched {
+			row := out[r]
+			if row.sequence == math.MaxUint64 {
+				return nil, ErrRange
+			}
+			row.sequence++
+			out[r] = row
+		}
+	}
+	return out, nil
+}
+func (v *Volume) publishRangeAccounting(p accountingRangeProjection) {
+	if v.rangeAccounting == nil {
+		return
+	}
+	for r, projected := range p {
+		row := v.rangeAccounting.rows[r]
+		row.totals, row.known, row.sequence = projected.totals, projected.known, projected.sequence
+	}
+}
+
+func (v *Volume) registerAccountingRanges(stamp any) error {
+	partitions, ok := stamp.(OwnershipRangePartition)
+	if !ok {
+		return nil
+	}
+	if v.rangeAccounting == nil {
+		v.rangeAccounting = newAccountingRangeIndex()
+	}
+	wanted := make(map[AccountingRange]bool)
+	for _, r := range partitions.AccountingRanges() {
+		if !validAccountingRange(r) {
+			return ErrRange
+		}
+		wanted[r] = true
+		total, known, err := v.rangeAccounting.query(r)
+		if err != nil {
+			return err
+		}
+		if !known && v.accounting != nil && v.accounting[r.Bucket].records == 0 {
+			known = true
+		}
+		row := v.rangeAccounting.add(r)
+		if !row.known && known {
+			row.totals, row.known = total, true
+		}
+	}
+	// Exact full-bucket counters are cheap roots for conservative parent bounds.
+	// Retain only current/active scopes plus pinned observations, never generation
+	// history or one row per object. Rebuild only the small prefix-level index.
+	for r, row := range v.rangeAccounting.rows {
+		if r.PrefixBits != 0 && !wanted[r] && row.pins == 0 {
+			delete(v.rangeAccounting.rows, r)
+		}
+	}
+	levels := make(map[ID][]uint16)
+	for r := range v.rangeAccounting.rows {
+		set := levels[r.Bucket]
+		i := sort.Search(len(set), func(i int) bool { return set[i] >= r.PrefixBits })
+		if i == len(set) || set[i] != r.PrefixBits {
+			set = append(set, 0)
+			copy(set[i+1:], set[i:])
+			set[i] = r.PrefixBits
+			levels[r.Bucket] = set
+		}
+	}
+	v.rangeAccounting.levels = levels
+	return nil
+}
+
+// setRangeOwnership returns handled=true for range-aware live predicates. It
+// NEVER scans data or silently substitutes unknown totals for empty ranges.
+func (v *Volume) setRangeOwnership(stamp any, include func(Key, bool) bool) (handled bool, err error) {
+	delta, ok := stamp.(OwnershipRangeDelta)
+	if !ok {
+		return false, nil
+	}
+	if v.accounting == nil || v.owned == nil {
+		return true, ErrRangeAccountingUnknown
+	}
+	changes, known := delta.ChangedOwnershipRanges(v.ownerStamp)
+	if !known {
+		return true, ErrRangeAccountingUnknown
+	}
+	next := make(map[ID]bucketAllocation, len(v.owned))
+	for id, a := range v.owned {
+		next[id] = a
+	}
+	for i, change := range changes {
+		r := change.Range
+		if !validAccountingRange(r) {
+			return true, ErrRange
+		}
+		for j := 0; j < i; j++ {
+			other := changes[j].Range
+			if other.Bucket == r.Bucket && (accountingRangeContains(other, r.Start) || accountingRangeContains(r, other.Start)) {
+				return true, ErrRange
+			}
+		}
+		totals, exact, e := v.rangeAccounting.query(r)
+		if e != nil {
+			return true, e
+		}
+		if !exact && v.accounting[r.Bucket].records == 0 {
+			exact = true
+		}
+		if !exact {
+			return true, ErrRangeAccountingUnknown
+		}
+		current := publicAccounting(next[r.Bucket])
+		for _, part := range []struct {
+			before, after bool
+			count         AccountingTotals
+		}{{change.BeforeOrdinary, change.AfterOrdinary, totals.Ordinary}, {change.BeforeImported, change.AfterImported, totals.Imported}} {
+			part.count.ReplicaRecords = 0 // owned bucket allocation stores the five physical/quota counters only
+			if part.before == part.after {
+				continue
+			}
+			if part.after {
+				current, e = addAccounting(current, part.count)
+			} else {
+				current, e = subAccounting(current, part.count)
+			}
+			if e != nil {
+				return true, e
+			}
+		}
+		next[r.Bucket] = privateAccounting(current)
+	}
+	if err = v.registerAccountingRanges(stamp); err != nil {
+		return true, err
+	}
+	v.owned, v.ownerStamp, v.ownerFilter = next, stamp, include
+	key, known := ownershipKey(stamp, include)
+	v.accountOwnerKey, v.accountOwnerKnown = key, known
+	if v.observer != nil {
+		v.observer(v.storageSnapshot(v.accounting, v.owned, v.sb))
+	}
+	return true, nil
+}
+
+func publicAccountingRecord(r accountingRecord) AccountingTotals {
+	a := publicAccounting(r.allocation)
+	a.ReplicaRecords = r.replicaRecords
+	return a
+}
