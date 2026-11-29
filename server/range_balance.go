@@ -3,7 +3,6 @@ package server
 
 import (
 	"math"
-	"time"
 
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
@@ -27,51 +26,19 @@ func lazyFreeWatermarks(capacity, free uint64, poolCapacity, poolFree uint64) (u
 	return start, target
 }
 
-// Scheduling hints only: restarts may forget the forecast, never ownership.
+// Scheduling hints only: restarts may forget headroom targets, never ownership.
 // Once below the start watermark, continue until the goal is reached, even
 // after crossing the start watermark again. Ordinary writes do not start it.
-type capacityGoal struct {
-	sampled   time.Time
-	allocated uint64
-	growth    float64 // smoothed net allocation growth in bytes/second
-	target    uint64
-}
+type capacityGoal struct{ target uint64 }
 
-func (g *capacityGoal) observe(v rangeDestination, poolCapacity, poolFree uint64, now time.Time, horizon ...time.Duration) uint64 {
-	if !g.sampled.IsZero() && now.Sub(g.sampled) >= time.Second {
-		seconds := now.Sub(g.sampled).Seconds()
-		growth := float64(0)
-		if v.volume.AllocatedPhysical > g.allocated {
-			growth = float64(v.volume.AllocatedPhysical-g.allocated) / seconds
-		}
-		alpha := 1 - math.Exp(-seconds/10)
-		g.growth += alpha * (growth - g.growth)
-		g.sampled, g.allocated = now, v.volume.AllocatedPhysical
-	} else if g.sampled.IsZero() {
-		g.sampled, g.allocated = now, v.volume.AllocatedPhysical
-	}
+func (g *capacityGoal) observe(v rangeDestination, poolCapacity, poolFree uint64) uint64 {
 	_, target := lazyFreeWatermarks(v.capacity, v.free, poolCapacity, poolFree)
-	if g.target == 0 && target == 0 {
-		return 0
-	}
 	if g.target != 0 && v.free >= g.target {
 		g.target = 0
-		if target == 0 {
-			return 0
-		}
 	}
-	if poolCapacity == 0 || v.capacity == 0 {
-		return 0
-	}
-	// Forecast a 30-second burst, but never reserve most of an otherwise tight
-	// pool. Existing guarantees/in-flight reservations are excluded from free.
-	ceiling := uint64(float64(v.capacity) * math.Min(.75, .9*float64(poolFree)/float64(poolCapacity)))
-	seconds := 30.0
-	if len(horizon) > 0 {
-		seconds = max(seconds, horizon[0].Seconds())
-	}
-	forecast := uint64(math.Min(float64(ceiling), g.growth*seconds))
-	g.target = min(ceiling, max(g.target, target, forecast))
+	// Sampling/query cadence is not allocation growth. Only an actual crossed
+	// free-space watermark may start/extend a retained headroom goal.
+	g.target = max(g.target, target)
 	if g.target <= v.free {
 		g.target = 0
 		return 0
@@ -98,7 +65,7 @@ func (r *rangeManager) capacityNeed(v rangeDestination, destinations []rangeDest
 		g = &capacityGoal{}
 		r.capacityGoals[id] = g
 	}
-	return g.observe(v, total, free, time.Now(), 4*r.capacityMoveTime)
+	return g.observe(v, total, free)
 }
 
 // Evaluate a whole candidate pool once, rather than summing the same pool for
@@ -118,7 +85,6 @@ func (r *rangeManager) capacityNeeds(destinations []rangeDestination) map[client
 		r.capacityGoals = make(map[volume.ID]*capacityGoal)
 	}
 	needs := make(map[client.ID]uint64, len(destinations))
-	now := time.Now()
 	for _, d := range destinations {
 		id := volume.ID(d.volume.ID)
 		g := r.capacityGoals[id]
@@ -127,7 +93,7 @@ func (r *rangeManager) capacityNeeds(destinations []rangeDestination) map[client
 			r.capacityGoals[id] = g
 		}
 		pool := pools[d.volume.Class]
-		needs[d.volume.ID] = g.observe(d, pool.capacity, pool.free, now, 4*r.capacityMoveTime)
+		needs[d.volume.ID] = g.observe(d, pool.capacity, pool.free)
 	}
 	return needs
 }

@@ -120,7 +120,7 @@ func TestPlacementImproveUnboundTelemetryCodec(t *testing.T) {
 	}
 }
 
-func TestDaemonPlacementImprovement(t *testing.T) {
+func TestDaemonHealthyPlacementRemainsStableAndReadable(t *testing.T) {
 	source, peer := startAutomaticDaemonPair(t, false)
 	hot := addReplicaDataVolume(t, source.node, "hot", "hdd", 16<<20)
 	cold := addReplicaDataVolume(t, source.node, "cold", "hdd", 16<<20)
@@ -176,34 +176,17 @@ func TestDaemonPlacementImprovement(t *testing.T) {
 			t.Fatal("fixture already requires emergency rebalancing")
 		}
 	}
-	s.scopes.start()
-	peer.node.scopes.start()
-	for {
-		// Publishing the target map precedes the asynchronous authority cut.
-		// Wait for automatic handoff completion and its confirmed header before
-		// checking payloads and receipts directly through Bucket below.
-		s.opMu.RLock()
+	// No hardware bottleneck has been measured. A physically busier but still
+	// healthy volume must not grant permission for an additional payload copy.
+	for i := 0; i < 8; i++ {
+		s.publishStats()
+		m := s.scopes.buildPlacementTargets(group.String(), s.bucketSnapshots())
+		if p, ok := s.scopes.nextPlacementTarget(m); ok || m.improvement.Attempts != 0 {
+			t.Fatal("healthy load changes authorized optional movement", p, m.improvement)
+		}
 		entry, _ := s.placement.Load().lookup(client.ID(b.ID()), client.ObjectID(object))
-		ready := !s.authorityPending(b.ID(), object)
-		if a := s.authority; a != nil {
-			ready = ready && a.wanted != nil && a.wantedRevision == a.revision.Load()
-		}
-		s.scopes.mu.Lock()
-		for _, txn := range s.scopes.activeBucketLocked(b.ID()) {
-			if s.scopes.active(txn) && txn.plan.contains(object) {
-				ready = false
-				break
-			}
-		}
-		s.scopes.mu.Unlock()
-		s.opMu.RUnlock()
-		if len(entry.Locations) == 1 && entry.Locations[0].Volume == client.ID(cold.Identity().VolumeID) && ready {
-			break
-		}
-		select {
-		case <-ctx.Done():
-			t.Fatal("continuous worker did not finish unchanged-policy improvement", entry, "authority/handoff ready", ready)
-		case <-time.After(20 * time.Millisecond):
+		if len(entry.Locations) != 1 || entry.Locations[0].Volume != client.ID(hot.Identity().VolumeID) {
+			t.Fatal("healthy incumbent changed", entry)
 		}
 	}
 	if b.Describe().Policy != beforePolicy || b.Describe().DesiredPolicy != nil {
@@ -215,7 +198,7 @@ func TestDaemonPlacementImprovement(t *testing.T) {
 	}
 	data, _, err := b.Get(ctx, actor, object)
 	if err != nil || !bytes.Equal(data, payload) {
-		t.Fatal("payload after optional move", len(data), err)
+		t.Fatal("payload on healthy incumbent", len(data), err)
 	}
 	if again, err := b.Put(ctx, actor, object, payload, request); err != nil || again != first {
 		t.Fatal("move lost retry receipt", again, err)

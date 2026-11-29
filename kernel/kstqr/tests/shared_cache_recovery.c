@@ -9,6 +9,7 @@
 #include <errno.h>
 typedef uint8_t u8;typedef uint32_t u32;typedef uint64_t u64;
 typedef struct{u8 bytes[16];}stqr_id;typedef struct{u8 bytes[32];}stqr_object_id;
+static const stqr_object_id ks_root_id={{250}};
 typedef struct{stqr_id subscription;u64 cursor;}stqr_proof;
 typedef struct{u64 length;stqr_proof proof;}stqr_info;
 typedef struct{stqr_id subscription;u64 cursor,offset,length;unsigned parts,part,change;const void*data;size_t size;}stqr_update;
@@ -62,7 +63,7 @@ static void wait_for_completion(struct completion*done);
 #include "shared_cache_recovery_actual.h"
 static void lose(void){struct ks_cache*c=active_fs->cache;mutex_lock(&c->wire);update(c,NULL);mutex_unlock(&c->wire);assert(!c->available);}
 static void finish(struct pending p){if(stop_on_reply){active_fs->stopping=true;stop_on_reply=false;}void*data=NULL;stqr_info info={.length=reply_size};if(!reply_error){data=malloc(reply_size?reply_size:1);assert(data);memset(data,'n',reply_size);}*p.cursor=1;mutex_lock(&active_fs->cache->wire);p.fn(p.arg,reply_error,200,data,reply_size,&info);mutex_unlock(&active_fs->cache->wire);}
-static int get(unsigned id){void*raw=NULL;size_t n=0;stqr_info info;int err=ks_cache_get(active_fs,(stqr_object_id){{id}},&raw,&n,&info);if(!err){assert(n==reply_size);for(size_t i=0;i<n;i++)assert(((char*)raw)[i]=='n');}free(raw);return err;}
+static int get(unsigned id){stqr_object_id key={0};memcpy(key.bytes,&id,sizeof(id));void*raw=NULL;size_t n=0;stqr_info info;int err=ks_cache_get(active_fs,key,&raw,&n,&info);if(!err){assert(n==reply_size);for(size_t i=0;i<n;i++)assert(((char*)raw)[i]=='n');}free(raw);return err;}
 static void wait_for_completion(struct completion*done){assert(!active_fs->cache->wire.held);assert(pending_count);struct pending p=pending[--pending_count];if(nested_loss){nested_loss=false;lose();assert(!get(4));assert(active_fs->cache->available);assert(find(active_fs->cache,(stqr_object_id){{4}})->valid);}finish(p);assert(done->done);}
 static void clear(struct ks_cache*c){while(c->lru.next!=&c->lru){struct cached_inode*e=list_first_entry(&c->lru,struct cached_inode,lru);mutex_lock(&c->wire);remove_entry(c,e,false);mutex_unlock(&c->wire);}assert(!c->count&&!c->bytes);}
 int main(void){
@@ -93,5 +94,13 @@ int main(void){
  f.cache_budget=c.bytes+sizeof(struct cached_inode)+2;assert(get(5)==-ENODATA&&!c.available);f.cache_budget=8U<<20;
  assert(!get(5));assert(c.available&&f.rearms==3);lose();assert(!c.available);assert(!get(6));assert(c.available&&f.rearms==4);
  assert(!pending_count&&!c.lock.held&&!c.wire.held);clear(&c);
+ // The root is oldest, while unrelated observations cycle beyond the real
+ // 2048-entry cap. Preserve its exact SID/cursor, not a new equivalent ACK.
+ assert(!get(250));stqr_id root_sid=find(&c,ks_root_id)->subscription;
+ for(unsigned i=1000;i<4000;i++){assert(!get(i));assert(c.count<=KS_CACHE_ENTRIES);assert(c.bytes<=f.cache_budget);}
+ struct cached_inode*root=find(&c,ks_root_id);
+ assert(root && root->valid && root->ready && !memcmp(root->subscription.bytes,root_sid.bytes,16));
+ // A root alone cannot consume an extra reserved slot outside the budget.
+ clear(&c);f.cache_budget=sizeof(struct cached_inode)+4;assert(!get(250));assert(!get(77));assert(!find(&c,ks_root_id)&&c.count==1);clear(&c);
  puts("KSTQR_SHARED_CACHE_RECOVERY_PASS loss_rearm=4 old_ack_rejected=1 old_ready_push_rejected=1 unsupported_stopping_budget=1");return 0;
 }

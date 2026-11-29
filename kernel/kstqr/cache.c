@@ -401,6 +401,15 @@ int ks_cache_get(struct ks_fs *f, stqr_object_id id, void **p, size_t *n, stqr_i
 		e = (c->count >= KS_CACHE_ENTRIES || sizeof(*e) > c->fs->cache_budget - c->bytes)
 			? list_first_entry(&c->lru, struct cached_inode, lru)
 			: NULL;
+		/* Overlay namespace proofs depend on this one subscription. Evicting
+		 * it solely for LRU pressure invalidates every mapped inode. Prefer
+		 * the next ordinary victim while keeping the SAME byte/entry budget.
+		 * A lone root remains evictable; updates, loss and explicit forget
+		 * still invalidate it normally. No inode lifetime PIN is retained. */
+		if (e && e->valid && e->ready && !e->loading &&
+		    !memcmp(e->id.bytes, ks_root_id.bytes, sizeof(e->id.bytes)) &&
+		    e->lru.next != &c->lru)
+			e = list_first_entry(&e->lru, struct cached_inode, lru);
 		mutex_unlock(&c->lock);
 		if (!e)
 			break;
