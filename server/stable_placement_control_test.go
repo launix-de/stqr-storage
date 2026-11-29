@@ -34,9 +34,15 @@ func TestHealthyPlacementKeepsAuthorityBeforeOptionalDwell(t *testing.T) {
 			s.statistics.mu.Unlock()
 		}
 		r.pgCatalog.Store(&pgRebuildCatalog{captured: time.Now(), snapshots: []client.StatsSnapshot{snap}, seen: map[client.ID]time.Time{r.node: time.Now()}})
+		if i == 4 {
+			r.balanceRestUntil = time.Now().Add(time.Hour)
+		}
 		m := r.buildPlacementTargets("", []BucketDescription{d})
 		if m == nil || m.pending != 0 {
 			t.Fatalf("HEALTHY_PLACEMENT_PENDING frame%d: %+v", i, m)
+		}
+		if i >= 4 && (len(m.targets) != 0 || m.improvement.Attempts != 0) {
+			t.Fatal("rest compiled an optional graph", i, m)
 		}
 		if p, ok := r.nextPlacementTarget(m); ok {
 			t.Fatal("healthy map emits movement", p)

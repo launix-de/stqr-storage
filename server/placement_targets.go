@@ -257,12 +257,24 @@ func (r *rangeManager) buildPlacementTargetsAt(group string, descriptions []Buck
 		required[i] = r.placementRequired(byBucket[shape.bucket], current[i], shape.copies, eligibleVolumes[shape.bucket], pressured)
 		anyRequired = anyRequired || required[i]
 	}
+	optionalReady := false
 	if !anyRequired {
 		// Spreading write authority among copies already present is not a
 		// payload-placement optimization. Repair only a count gap >1, one
 		// role at a time; ties retain the incumbent and require no scoring.
 		if target, ok := placementPrimaryRoleTarget(image, shapes, current, byBucket); ok {
 			result.targets = append(result.targets, target)
+			return result
+		}
+		// Rest, missing telemetry and the proposal cadence gate before building
+		// the measurement/solver graph, not merely before its final optimizer.
+		_, _, _, known := r.placementBackgroundForecastKnown(destinations)
+		if !known {
+			r.resetOptionalObservation(group)
+			return result
+		}
+		optionalReady = r.proposeOptionalBalance(group, now, view.manifest.Membership.Epoch)
+		if !optionalReady {
 			return result
 		}
 	}
@@ -521,7 +533,7 @@ func (r *rangeManager) buildPlacementTargetsAt(group string, descriptions []Buck
 	// Keep a complete valid solver seed. Rejecting a soft candidate must restore
 	// the WHOLE assignment, not mix rows from two different reservation solutions.
 	var seedAssignments [][]int
-	if !anyRequired && known && r.proposeOptionalBalance(group, now, view.manifest.Membership.Epoch) {
+	if optionalReady && known {
 		seedAssignments = copyPlacementAssignments(solution.Assignments)
 		budget := placementImproveBudget
 		if s.ioPriority.users.Load() > 0 {

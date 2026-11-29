@@ -54,11 +54,17 @@ func TestPlacementImproveUnboundDaemon(t *testing.T) {
 	}
 	// Optional balancing requires completed, source-bound publisher frames.
 	snap := s.CollectStats(client.StatsFilter{})
+	// Earlier administrative fixture operations may already have started a frame.
+	// Advance the producer clock by one complete interval before each sample.
+	s.statistics.mu.Lock()
+	snap.CapturedUnixNS = max(snap.CapturedUnixNS, uint64(s.statistics.observed.Add(dashboardRateInterval).UnixNano()))
+	snap.Sequence = max(snap.Sequence, s.statistics.sequence+1)
+	s.statistics.mu.Unlock()
 	s.observeStatistics(snap)
 	snap.Sequence++
 	snap.CapturedUnixNS += uint64(dashboardRateInterval)
 	s.observeStatistics(snap)
-	s.scopes.pgCatalog.Store(&pgRebuildCatalog{snapshots: []client.StatsSnapshot{snap}})
+	s.scopes.pgCatalog.Store(&pgRebuildCatalog{captured: time.Now(), snapshots: []client.StatsSnapshot{snap}})
 	m = s.scopes.buildPlacementTargetsAt(group.String(), s.bucketSnapshots(), now.Add(dashboardRateInterval))
 	if p, ok := s.scopes.nextPlacementTarget(m); ok {
 		t.Fatal("transient imbalance moved data", p)
