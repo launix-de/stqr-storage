@@ -1,0 +1,50 @@
+func (ws *wsSession) writeSubscriptionResync(write func([]byte) bool) bool {
+	pending := ws.subscriptionResync.take()
+	defer func() {
+		// Includes canceled selected notices and all remaining entries if an
+		// actual socket error interrupts output. Neither path leaks credits.
+		for _, notice := range pending {
+			if notice != nil {
+				ws.subscriptionResync.finish(notice)
+			}
+		}
+	}()
+	// Drain only the prefix already queued when these notices were selected.
+	// Keep earlier updates and SUB/UNSUB barriers in order, but postpone
+	// mutation replies until the invalidation has actually reached the wire.
+	// A writer may have freed a queue slot before selecting this mailbox,
+	// allowing the mutation's ACK to enter the otherwise older prefix.
+	var mutationReplies [][]byte
+	for n := len(ws.responses); n > 0; n-- {
+		select {
+		case <-ws.done:
+			return false
+		case wire := <-ws.responses:
+			if orderedMutationReply(wire) {
+				mutationReplies = append(mutationReplies, wire)
+				continue
+			}
+			if !write(wire) {
+				return false
+			}
+		}
+	}
+	for i, notice := range pending {
+		// UNSUBSCRIBE can cancel after take() while queue draining is
+		// blocked. Recheck immediately before output. If it cancels after
+		// this check, the sole writer still orders the old notice before
+		// its ACK and any subsequently reused subscription ID.
+		if ws.subscriptionResync.live(notice) && !write(notice.wire) {
+			return false
+		}
+		ws.subscriptionResync.finish(notice)
+		pending[i] = nil // Sent bytes must not remain retained after credit release.
+	}
+	for _, wire := range mutationReplies {
+		if !write(wire) {
+			return false
+		}
+	}
+	return true
+}
+

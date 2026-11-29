@@ -323,12 +323,47 @@ func (ws *wsSession) writeLoop() {
 		return ws.conn.WriteMessage(websocket.BinaryMessage, wire) == nil
 	}
 	resyncReady := ws.subscriptionResync.ready()
+	var carried [][]byte
+	advance := func(replies [][]byte) bool {
+		var ok bool
+		carried, ok = ws.writeSubscriptionResyncStep(write, replies)
+		return ok
+	}
 	for {
+		if len(carried) != 0 {
+			// A continuous mutation producer must not monopolize the writer.
+			// Service shutdown and independent output between finite notice cuts.
+			select {
+			case <-ws.done:
+				return
+			case terminal := <-ws.terminal:
+				ws.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+				_ = ws.conn.WriteMessage(websocket.BinaryMessage, terminal.wire)
+				close(terminal.done)
+				return
+			default:
+			}
+			select {
+			case job := <-ws.borrowedWrites:
+				job.done <- job.run()
+			case <-ws.telemetry.wake:
+				for _, wire := range ws.telemetry.take() {
+					if !write(wire) {
+						return
+					}
+				}
+			default:
+			}
+			if !advance(carried) {
+				return
+			}
+			continue
+		}
 		// A busy stream of borrowed reads or normal replies must not starve
 		// invalidation. Each selected mailbox still drains only a finite cut.
 		select {
 		case <-resyncReady:
-			if !ws.writeSubscriptionResync(write) {
+			if !advance(nil) {
 				return
 			}
 			continue
@@ -349,7 +384,7 @@ func (ws *wsSession) writeLoop() {
 		case b := <-ws.responses:
 			batch = [][]byte{b}
 		case <-resyncReady:
-			if !ws.writeSubscriptionResync(write) {
+			if !advance(nil) {
 				return
 			}
 			continue
@@ -357,6 +392,18 @@ func (ws *wsSession) writeLoop() {
 			batch = ws.telemetry.take()
 		}
 		for _, b := range batch {
+			if orderedMutationReply(b) {
+				// Publication queued any RESYNC before this ACK. Recheck after
+				// selecting it: the mailbox may have filled since the fast check.
+				select {
+				case <-resyncReady:
+					if !advance([][]byte{b}) {
+						return
+					}
+					continue
+				default:
+				}
+			}
 			if !write(b) {
 				return
 			}
