@@ -25,6 +25,12 @@ type accountingWarmProgress struct {
 	hasCursor, done bool
 }
 
+// A cancelled bootstrap can resume only while its observation scopes still
+// match. Registration may change those scopes without changing the data header.
+func (p *accountingWarmProgress) matches(v *Volume) bool {
+	return p.epoch == v.accountEpoch && p.sb == v.sb && p.ownerStamp == v.ownerStamp && p.priorRanges == v.rangeAccounting && p.rangeScope == v.rangeAccountingScope && (v.rangeAccounting == nil || len(v.rangeAccounting.rows) == p.rangeRows)
+}
+
 // One-time recovery is bounded and resumable. A cancelled call keeps only its
 // cursor, O(bucket/range) counters and bounded private caches. Each page releases
 // the metadata lock; no partially counted state is made available to admission.
@@ -49,7 +55,7 @@ func (v *Volume) warmAccountingPages(ctx context.Context) error {
 		return nil
 	}
 	p := v.accountProgress
-	if p == nil || p.epoch != v.accountEpoch || p.sb != v.sb {
+	if p == nil || !p.matches(v) {
 		ranges, err := newAccountingRangeBootstrap(v.ownerStamp)
 		if err != nil {
 			v.mu.Unlock()
@@ -160,7 +166,8 @@ func (v *Volume) warmAccountingPages(ctx context.Context) error {
 		v.mu.Unlock()
 		return err
 	}
-	if p.epoch != v.accountEpoch || p.sb != v.sb || p.ownerStamp != v.ownerStamp || p.priorRanges != v.rangeAccounting || p.rangeScope != v.rangeAccountingScope || v.rangeAccounting != nil && len(v.rangeAccounting.rows) != p.rangeRows {
+	if !p.matches(v) {
+		v.accountProgress = nil
 		v.mu.Unlock()
 		return ErrBusy
 	}

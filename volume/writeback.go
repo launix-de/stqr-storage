@@ -378,7 +378,7 @@ func (v *Volume) restoreOptionalCandidate(anchor []byte) (err error) {
 	v.limit = next.Identity.Size
 	v.writebackAccounting = accounts
 	v.cache.clear()
-	v.nodes = newNodeCache(0, 0)
+	v.nodes.clear()
 	v.publishIdentity()
 	v.restoredWriteback = WritebackFact{VolumeID: next.Identity.VolumeID, AcceptedGeneration: generation, BaseCanonicalGeneration: diskOrder.Uint64(anchor[80:]), BaseCanonicalFingerprint: baseHash, Complete: true}
 	copy(v.restoredWriteback.CutToken[:], anchor[120:136])

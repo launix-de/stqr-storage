@@ -283,6 +283,14 @@ func Open(dev VolumeIO, o OpenOptions) (*Volume, error) {
 		return nil, ErrIdentity
 	}
 	v := newVolume(dev, s, o)
+	// Optional state cannot hide a failure that canonical Open would reject.
+	// Validate these roots before an accepted overlay can replace their pages.
+	if _, e = v.node(s.ObjectRoot); e != nil {
+		return nil, e
+	}
+	if _, e = v.node(s.FreeRoot); e != nil {
+		return nil, e
+	}
 	v.restoreOptionalWriteback()
 	if _, e = v.node(v.sb.ObjectRoot); e != nil {
 		return nil, e
