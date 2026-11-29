@@ -201,10 +201,7 @@ func (r *rangeManager) buildPlacementTargetsAt(group string, descriptions []Buck
 	pressured := make(map[client.ID]bool)
 	// Reuse equal policy pools across thousands of buckets. Quota backing is
 	// bucket-specific and is filled independently below.
-	type poolKey struct {
-		group, strategy string
-		version         uint64
-	}
+	type poolKey = capacityPolicyPool
 	pools := make(map[poolKey][]int)
 	poolVolumes := make(map[poolKey]map[client.ID]bool)
 	buckets := make([]client.ID, 0, len(byBucket))
@@ -226,7 +223,7 @@ func (r *rangeManager) buildPlacementTargetsAt(group string, descriptions []Buck
 		}
 		d.Policy = goal
 		available, _ := r.destinations(d)
-		for id, needed := range r.capacityNeeds(available) {
+		for id, needed := range r.capacityNeeds(available, goal) {
 			if needed > 0 {
 				pressured[id] = true
 			}
