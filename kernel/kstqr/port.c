@@ -72,7 +72,9 @@ static void sq_receive_timer(struct timer_list *timer)
 }
 void sq_receive_deadline(struct stqr_socket *s,unsigned ms)
 {
-    if(ms)mod_timer(&s->receive_deadline,jiffies+msecs_to_jiffies(ms));
+    /* Include the current fractional tick. An early one-shot wake could
+     * precede the parser's millisecond deadline and strand its next timeout. */
+    if(ms)mod_timer(&s->receive_deadline,jiffies+msecs_to_jiffies(ms)+1);
     else timer_delete_sync(&s->receive_deadline);
 }
 static void sq_data_ready(struct sock *sk)

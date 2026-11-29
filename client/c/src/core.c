@@ -1391,7 +1391,9 @@ static int poll_active(stqr_client *c, unsigned ms) {
     if(r->started&&c->timeout){stqr_u64 elapsed=sq_now_ms()-r->progressed;unsigned left=elapsed>=c->timeout?0:c->timeout-(unsigned)elapsed;if(ms>left)ms=left;}
     err = sq_wait(c->socket, ms);
     if(err<0){broken(c);return err;}
-    if(!err&&!r->started)return 0;
+    if(!err&&(!r->started||!c->timeout||sq_now_ms()-r->progressed<c->timeout))return 0;
+    /* At expiry try available bytes before declaring timeout: arrival may race
+     * readiness. Otherwise an idle owner needs no extra transport worker. */
     err = frame_recv(c, &m, 1);
     if(err==2){drop(&m);return 0;}
     /* A consumed Ping/Pong is progress too. Event-driven callers drain until

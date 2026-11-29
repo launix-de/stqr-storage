@@ -60,25 +60,32 @@ func TestKernelReceiveDeadlineHost(t *testing.T) {
 		return text[a : a+b]
 	}
 	actual := span("static void sq_receive_timer(", "static void sq_data_ready(") + span("void sq_disconnect(", "/* Wait without consuming")
-	for _, sanitize := range []bool{false, true} {
-		name := "plain"
-		if sanitize {
-			name = "sanitized"
-		}
+	for _, name := range []string{"plain", "sanitized", "early-wake-negative"} {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
-			if e := os.WriteFile(filepath.Join(dir, "receive_timer_actual.h"), []byte(actual), 0600); e != nil {
+			body := actual
+			if name == "early-wake-negative" {
+				body = strings.Replace(body, "+msecs_to_jiffies(ms)+1", "+msecs_to_jiffies(ms)", 1)
+			}
+			if e := os.WriteFile(filepath.Join(dir, "receive_timer_actual.h"), []byte(body), 0600); e != nil {
 				t.Fatal(e)
 			}
 			binary := filepath.Join(dir, "timer")
 			args := []string{"-std=c11", "-Wall", "-Wextra", "-Werror", "-O1", "-g", "-pthread", "-I" + dir, "../kernel/kstqr/tests/receive_deadline.c", "-o", binary}
-			if sanitize {
+			if name == "sanitized" {
 				args = append(args, "-fsanitize=address,undefined", "-fno-omit-frame-pointer")
 			}
 			if out, e := exec.Command(cc, args...).CombinedOutput(); e != nil {
 				t.Fatalf("compile actual timer: %v\n%s", e, out)
 			}
-			if out, e := exec.Command(binary).CombinedOutput(); e != nil || !strings.Contains(string(out), "KSTQR_RECEIVE_DEADLINE_PASS") {
+			out, e := exec.Command(binary).CombinedOutput()
+			if name == "early-wake-negative" {
+				if e == nil || !strings.Contains(string(out), "progress_ms+20") {
+					t.Fatalf("early timer must fail inactivity proof: %v\n%s", e, out)
+				}
+				return
+			}
+			if e != nil || !strings.Contains(string(out), "KSTQR_RECEIVE_DEADLINE_PASS") {
 				t.Fatalf("actual timer lifetime: %v\n%s", e, out)
 			}
 		})

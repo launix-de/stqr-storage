@@ -138,6 +138,7 @@ static int one_case(int eof)
     assert(!pthread_mutex_unlock(&o.event));
     int lock=pthread_mutex_trylock(&o.framing); if(!lock)assert(!pthread_mutex_unlock(&o.framing)); else assert(lock==EBUSY);
     printf("PARTIAL_FRAME eof=%d body_wait=%d framing_busy=%d callbacks_before_A=%d/%d\n",eof,blocked,lock==EBUSY,a_before,b_before);
+    if(!blocked){unsigned before=partial_reads;assert(!stqr_poll(c,0));assert(partial_reads==before);}
     /* Always release the peer and join, including the deliberately red gate. */
     if(eof==1)assert(!shutdown(a[1],SHUT_WR));else if(eof>=2)manual_clock=1020;else send_all(a[1],fa.p+prefix,fa.n-prefix);
     assert(!pthread_join(thread,NULL)); watch=NULL;

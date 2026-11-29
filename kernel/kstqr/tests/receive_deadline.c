@@ -16,7 +16,7 @@ struct stqr_socket {struct socket *sock;struct timer_list receive_deadline;void(
 static unsigned long jiffies;
 static atomic_int freed,shutdowns,notices,delete_done;
 #define timer_container_of(var,timer,field) ((struct stqr_socket *)((char *)(timer)-offsetof(struct stqr_socket,field)))
-static unsigned long msecs_to_jiffies(unsigned n){return n;}
+static unsigned long msecs_to_jiffies(unsigned n){return (n+9)/10;}
 static void mod_timer(struct timer_list *t,unsigned long due){assert(!pthread_mutex_lock(&t->lock));t->due=due;t->pending=1;assert(!pthread_mutex_unlock(&t->lock));}
 static void timer_delete_sync(struct timer_list *t){assert(!pthread_mutex_lock(&t->lock));t->pending=0;while(t->running)assert(!pthread_cond_wait(&t->done,&t->lock));assert(!pthread_mutex_unlock(&t->lock));}
 #define read_lock_bh(lock) assert(!pthread_rwlock_rdlock(lock))
@@ -32,7 +32,7 @@ static struct stqr_socket *fresh(void){struct stqr_socket *s=calloc(1,sizeof(*s)
 static void *fire(void *arg){struct stqr_socket *s=arg;struct timer_list *t=&s->receive_deadline;assert(!pthread_mutex_lock(&t->lock));assert(t->pending);t->pending=0;t->running=1;assert(!pthread_mutex_unlock(&t->lock));sq_receive_timer(t);assert(!pthread_mutex_lock(&t->lock));t->running=0;assert(!pthread_cond_broadcast(&t->done));assert(!pthread_mutex_unlock(&t->lock));return NULL;}
 static void *destroy(void *arg){sq_disconnect(arg);atomic_store(&delete_done,1);return NULL;}
 int main(void){
- struct stqr_socket *s=fresh();jiffies=100;sq_receive_deadline(s,20);assert(s->receive_deadline.pending&&s->receive_deadline.due==120);jiffies=119;sq_receive_deadline(s,20);assert(s->receive_deadline.due==139);sq_receive_deadline(s,0);assert(!s->receive_deadline.pending&&!atomic_load(&notices));
+ struct stqr_socket *s=fresh();unsigned long progress_ms=1009;jiffies=progress_ms/10;sq_receive_deadline(s,20);assert(s->receive_deadline.pending&&s->receive_deadline.due*10>=progress_ms+20);progress_ms=1199;jiffies=progress_ms/10;sq_receive_deadline(s,20);assert(s->receive_deadline.due*10>=progress_ms+20);sq_receive_deadline(s,0);assert(!s->receive_deadline.pending&&!atomic_load(&notices));
  struct gate g={.lock=PTHREAD_MUTEX_INITIALIZER,.changed=PTHREAD_COND_INITIALIZER};s->ready=ready;s->ready_arg=&g;sq_receive_deadline(s,20);pthread_t firing,deleting;assert(!pthread_create(&firing,NULL,fire,s));
  assert(!pthread_mutex_lock(&g.lock));while(!g.entered)assert(!pthread_cond_wait(&g.changed,&g.lock));assert(!pthread_mutex_unlock(&g.lock));
  assert(atomic_load(&notices)==1);assert(!pthread_create(&deleting,NULL,destroy,s));
