@@ -387,9 +387,9 @@ func (v *Volume) restoreOptionalCandidate(anchor []byte) (err error) {
 	return nil
 }
 
-// projectedWritebackAccountingBytes is an O(1) upper bound on the maintained
-// aggregate cache. Unknown range rows may be omitted by the eventual encoder,
-// so charging every registered row is conservative without scanning it.
+// projectedWritebackAccountingBytes sizes maintained quota/known-range facts
+// in O(1), plus only this operation's touched-scope projection. Unknown telemetry
+// is not charged as a serialized row; no registered-row census is performed.
 func (v *Volume) projectedWritebackAccountingBytes(all, owned map[ID]bucketAllocation, projections ...accountingRangeProjection) uint64 {
 	if !v.accountReady.Load() {
 		return 0
