@@ -462,7 +462,7 @@ func (h *Handle) ScanObjects(after *Key, limit int) ([]ObjectRecord, error) {
 				return nil
 			}
 			k := x.Key.object()
-			o, e := v.loadObject(k)
+			o, e := v.loadIndexedObject(k, x.Value)
 			if e != nil {
 				return e
 			}
