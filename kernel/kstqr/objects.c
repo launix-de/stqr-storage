@@ -2054,20 +2054,58 @@ static int entry_cmp(const void *a, const void *b)
 {
 	return strcmp(((const struct ks_entry *)a)->name, ((const struct ks_entry *)b)->name);
 }
+/* Extended directory links are the parent-CAS-protected 2 + subdirectory count.
+ * Older records (including metadata-only upgrades) use links == 1: only those
+ * require the existing child census before their first namespace publication.
+ * The affected child kinds are already captured by each namespace operation;
+ * unrelated children cannot change kind during their object lifetime. */
+static int directory_links(struct ks_fs *f, struct ks_node *node,
+			   const struct ks_entry *e, size_t n, int delta)
+{
+	u32 links = node->links;
+	size_t i;
+	if (links < 2) {
+		if (!links)
+			return -EUCLEAN;
+		links = 2;
+		for (i = 0; i < n; i++) {
+			struct ks_snapshot child;
+			int err = ks_snapshot(f, e[i].id, &child);
+			if (err)
+				return err;
+			if (child.node.kind == 2) {
+				ks_snapshot_free(&child);
+				if (links == U32_MAX)
+					return -EMLINK;
+				links++;
+			} else {
+				ks_snapshot_free(&child);
+			}
+		}
+	} else {
+		if (delta > 0 && links > U32_MAX - (unsigned)delta)
+			return -EMLINK;
+		if (delta < 0 && links - 2 < (unsigned)-delta)
+			return -EUCLEAN;
+		links += delta;
+	}
+	node->links = links;
+	return 0;
+}
+static void directory_rename_links(bool same, bool exchange, unsigned source_kind,
+				   unsigned dest_kind, bool exists, int *left, int *right)
+{
+	int source = source_kind == 2, dest = exists && dest_kind == 2;
+	*left = same ? (exchange ? 0 : -dest) : (exchange ? dest - source : -source);
+	*right = same ? 0 : source - dest;
+}
 static int directory_image(struct ks_fs *f, struct ks_node *node, struct ks_entry *e, size_t n,
-			   struct buf *content)
+			   int link_delta, struct buf *content)
 {
 	size_t i;
-	node->links = 2;
-	for (i = 0; i < n; i++) {
-		struct ks_snapshot child;
-		int err = ks_snapshot(f, e[i].id, &child);
-		if (err)
-			return err;
-		if (child.node.kind == 2)
-			node->links++;
-		ks_snapshot_free(&child);
-	}
+	int err = directory_links(f, node, e, n, link_delta);
+	if (err)
+		return err;
 	sort(e, n, sizeof(*e), entry_cmp, NULL);
 	put(content, "STDR\1\0", 6);
 	number(content, n, 8);
@@ -2176,7 +2214,7 @@ int ks_newnode(struct ks_fs *f, stqr_object_id parent, const char *name, unsigne
 		if (!err) {
 			entries[n].id = *created;
 			strscpy(entries[n++].name, name, 256);
-			err = directory_image(f, &next, entries, n, &content);
+			err = directory_image(f, &next, entries, n, kind == 2, &content);
 			if (!err)
 				err = node_cas(f, &old, &next);
 		}
@@ -2297,7 +2335,7 @@ int ks_remove(struct ks_fs *f, stqr_object_id parent, const char *name, bool dir
 		if (!err) {
 			memmove(entries + at, entries + at + 1, (n - at - 1) * sizeof(*entries));
 			n--;
-			err = directory_image(f, &next, entries, n, &content);
+			err = directory_image(f, &next, entries, n, -(child.node.kind == 2), &content);
 		}
 		if (!err) {
 			members = sq_alloc(3 * sizeof(*members));
@@ -2497,11 +2535,14 @@ int ks_rename(struct ks_fs *f, stqr_object_id from, const char *name, stqr_objec
 				be[bi].id = sid;
 				strscpy(be[bi].name, newname, 256);
 			}
-			err = directory_image(f, &an, ae, na, &ac);
+			int left_delta, right_delta;
+			directory_rename_links(same, flags & RENAME_EXCHANGE, source->node.kind,
+					       dest->node.kind, dest->raw != NULL, &left_delta, &right_delta);
+			err = directory_image(f, &an, ae, na, left_delta, &ac);
 			if (!err)
 				err = member_set(&m[count++], a, &an);
 			if (!err && !same) {
-				err = directory_image(f, &bn, be, nb, &bc);
+				err = directory_image(f, &bn, be, nb, right_delta, &bc);
 				if (!err)
 					err = member_set(&m[count++], b, &bn);
 			}
@@ -2593,7 +2634,7 @@ int ks_link(struct ks_fs *f, stqr_object_id parent, const char *name, stqr_objec
 			linked.ctime = ktime_get_real_ns();
 			entries[n].id = target;
 			strscpy(entries[n++].name, name, 256);
-			err = directory_image(f, &next, entries, n, &content);
+			err = directory_image(f, &next, entries, n, 0, &content);
 			if (!err)
 				err = member_set(m, &p, &next);
 			if (!err)

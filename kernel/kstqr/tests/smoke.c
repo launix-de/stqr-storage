@@ -54,6 +54,27 @@ int main(void)
     REQUIRE(!unlink("/mnt/setgid/file"));
     REQUIRE(!rmdir("/mnt/setgid/child"));
     REQUIRE(!rmdir("/mnt/setgid"));
+    puts("kstqr: incremental directory link counts");
+    REQUIRE(!mkdir("/mnt/nlink-left", 0755));
+    REQUIRE(!mkdir("/mnt/nlink-right", 0755));
+    REQUIRE(!mkdir("/mnt/nlink-left/child", 0755));
+    REQUIRE(!stat("/mnt/nlink-left", &st) && st.st_nlink == 3);
+    REQUIRE(!rename("/mnt/nlink-left/child", "/mnt/nlink-right/child"));
+    REQUIRE(!stat("/mnt/nlink-left", &st) && st.st_nlink == 2);
+    REQUIRE(!stat("/mnt/nlink-right", &st) && st.st_nlink == 3);
+    save("/mnt/nlink-left/file", "non-directory");
+    REQUIRE(!syscall(SYS_renameat2, AT_FDCWD, "/mnt/nlink-left/file", AT_FDCWD,
+                     "/mnt/nlink-right/child", RENAME_EXCHANGE));
+    REQUIRE(!stat("/mnt/nlink-left", &st) && st.st_nlink == 3);
+    REQUIRE(!stat("/mnt/nlink-right", &st) && st.st_nlink == 2);
+    REQUIRE(!mkdir("/mnt/nlink-left/replacement", 0755));
+    REQUIRE(!stat("/mnt/nlink-left", &st) && st.st_nlink == 4);
+    REQUIRE(!rename("/mnt/nlink-left/file", "/mnt/nlink-left/replacement"));
+    REQUIRE(!stat("/mnt/nlink-left", &st) && st.st_nlink == 3);
+    REQUIRE(!rmdir("/mnt/nlink-left/replacement"));
+    REQUIRE(!unlink("/mnt/nlink-right/child"));
+    REQUIRE(!rmdir("/mnt/nlink-left"));
+    REQUIRE(!rmdir("/mnt/nlink-right"));
     puts("kstqr: Go-format read and cross-mount visibility");
     fd = open("/mnt/go.txt", O_RDWR);
     REQUIRE(fd >= 0);
