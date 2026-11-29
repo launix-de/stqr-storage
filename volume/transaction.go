@@ -69,6 +69,17 @@ func (t *transaction) page(off uint64) ([]byte, error) {
 	}
 	return t.v.readPage(off)
 }
+
+// readOnlyPage lends immutable bytes only while the enclosing Volume operation
+// owns the mapping/overlay lifetime. Editors must retain page's owned-copy path.
+func (t *transaction) readOnlyPage(off uint64) ([]byte, error) {
+	page, local, err := t.nodePage(off)
+	if err != nil || local {
+		return page, err
+	}
+	return t.v.readOnlyPage(off)
+}
+
 func (t *transaction) spillPages() error {
 	if len(t.pages) <= 1024 {
 		return nil
