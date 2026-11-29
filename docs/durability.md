@@ -137,6 +137,11 @@ restart image, required startup descriptor or new volume-format version is
 introduced. Reusing a node's old receipt domain requires an independent exact-cut
 reconciliation proof; this native mechanism alone does not provide it.
 
+An authenticated quota-only accounting cache can keep exact bucket totals ready
+while missing per-range proofs remain explicitly unknown. Normal startup does
+not turn that state into a full object census. An explicit accounting bootstrap
+may rebuild the missing proofs; operations requiring them still fail closed.
+
 Accepted mutation and accounting-scope admission reserve space for the optional
 witness before publication. Capacity rejection leaves the previously accepted
 state intact. A failed Close reports no complete cut; it must not trigger a hidden
