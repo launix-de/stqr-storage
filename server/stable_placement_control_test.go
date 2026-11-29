@@ -10,7 +10,7 @@ import (
 	"github.com/launix-de/stqr-storage/volume"
 )
 
-func TestHealthyPlacementSkipsMeasurementAndRanking(t *testing.T) {
+func TestHealthyPlacementKeepsAuthorityBeforeOptionalDwell(t *testing.T) {
 	r, v, _, patch, d := placementInventoryFixture(t)
 	s := r.server
 	s.cfg.Node.ID = r.node.String()
@@ -34,9 +34,15 @@ func TestHealthyPlacementSkipsMeasurementAndRanking(t *testing.T) {
 			s.statistics.mu.Unlock()
 		}
 		r.pgCatalog.Store(&pgRebuildCatalog{captured: time.Now(), snapshots: []client.StatsSnapshot{snap}, seen: map[client.ID]time.Time{r.node: time.Now()}})
+		if i == 4 {
+			r.balanceRestUntil = time.Now().Add(time.Hour)
+		}
 		m := r.buildPlacementTargets("", []BucketDescription{d})
-		if m == nil || m.improvement.Attempts != 0 || m.pending != 0 || len(m.targets) != 0 {
-			t.Fatalf("HEALTHY_PLACEMENT_EVALUATED frame%d: %+v", i, m)
+		if m == nil || m.pending != 0 {
+			t.Fatalf("HEALTHY_PLACEMENT_PENDING frame%d: %+v", i, m)
+		}
+		if i >= 4 && (len(m.targets) != 0 || m.improvement.Attempts != 0) {
+			t.Fatal("rest compiled an optional graph", i, m)
 		}
 		if p, ok := r.nextPlacementTarget(m); ok {
 			t.Fatal("healthy map emits movement", p)
@@ -158,5 +164,16 @@ func TestUnboundPlacementRequiresRealPhysicalRepair(t *testing.T) {
 	entry.PrefixBits = 255
 	if !r.placementRequired(d, entry, 1, map[client.ID]bool{}, nil) {
 		t.Fatal("unknown child accounting declared healthy")
+	}
+}
+
+func TestPlacementMissingTelemetryResetsOptionalDwell(t *testing.T) {
+	r, _, _, _, d := placementInventoryFixture(t)
+	r.server.scopes = r
+	r.balanceGroups = map[string]*placementBalanceGate{"": {since: time.Now().Add(-placementBalanceDwell), active: true}}
+	r.buildPlacementTargets("", []BucketDescription{d})
+	gate := r.balanceGroups[""]
+	if gate.active || !gate.since.IsZero() {
+		t.Fatal("unknown interval retained optional admission", gate)
 	}
 }

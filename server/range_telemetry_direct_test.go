@@ -25,15 +25,24 @@ func TestRangeTelemetryAddsEventsBeforePublisherWithoutWireDelta(t *testing.T) {
 	m.write.Store(math.MaxUint64)
 	m.sample(start.Add(10*time.Second), decay.DefaultLongHalfLife)
 	r, w := m.workload()
-	if r != 10 || w != 20 {
+	want := 10 * (1 - math.Exp2(-10/decay.DefaultLongHalfLife.Seconds()))
+	if math.Abs(r-want) > 1e-10 || math.Abs(w-2*want) > 1e-10 || m.traffic[0].LastPerSecond() != 10 || m.traffic[1].LastPerSecond() != 20 {
 		t.Fatal("local mean derived from wire totals", r, w)
+	}
+	// Activity expiry only trims wire telemetry. Publisher sampling must still
+	// close an idle range interval and decay the local mean.
+	var ranges rangeManager
+	ranges.metrics.Store(rangeMetricKey{}, m)
+	ranges.sampleRangeStatistics(start.Add(10*time.Second+decay.DefaultLongHalfLife), decay.DefaultLongHalfLife)
+	if idle := m.traffic[0].Snapshot(); idle.Last != 0 || math.Abs(idle.Average-r/2) > 1e-10 {
+		t.Fatal("publisher filtered an inactive range", idle)
 	}
 	m.addTraffic(30, 60)
 	last := m.traffic[0].Snapshot()
 	for i := 0; i < 100; i++ {
 		m.workload()
 	}
-	m.sample(start.Add(10500*time.Millisecond), time.Minute)
+	m.sample(start.Add(decay.DefaultLongHalfLife+10500*time.Millisecond), time.Minute)
 	m.sample(start.Add(-time.Second), time.Minute)
 	after := m.traffic[0].Snapshot()
 	if after.Switched != last.Switched || after.Last != last.Last || after.Current != 30 {
@@ -89,7 +98,7 @@ func TestRangeTelemetryDirectZeroFutureAndSaturation(t *testing.T) {
 		t.Fatal("future baseline consumed pending events", sample)
 	}
 	future.sample(start.Add(10*time.Second), time.Minute)
-	if r, _ := future.workload(); r != 10 {
+	if r, _ := future.workload(); math.Abs(r-10*(1-math.Exp2(-10.0/60))) > 1e-10 {
 		t.Fatal(r)
 	}
 	oversized := newRangeMetric(start)

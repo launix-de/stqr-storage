@@ -59,6 +59,8 @@ type Volume struct {
 	staging                    map[uint64][]byte
 	stageStore                 *dirtyStore
 	durableGeneration          uint64
+	restoredWriteback          WritebackFact
+	writebackAccounting        []byte
 
 	mu                sync.RWMutex
 	preparing         bool
@@ -281,13 +283,22 @@ func Open(dev VolumeIO, o OpenOptions) (*Volume, error) {
 		return nil, ErrIdentity
 	}
 	v := newVolume(dev, s, o)
+	// Optional state cannot hide a failure that canonical Open would reject.
+	// Validate these roots before an accepted overlay can replace their pages.
 	if _, e = v.node(s.ObjectRoot); e != nil {
 		return nil, e
 	}
 	if _, e = v.node(s.FreeRoot); e != nil {
 		return nil, e
 	}
-	if s.Moving {
+	v.restoreOptionalWriteback()
+	if _, e = v.node(v.sb.ObjectRoot); e != nil {
+		return nil, e
+	}
+	if _, e = v.node(v.sb.FreeRoot); e != nil {
+		return nil, e
+	}
+	if v.sb.Moving {
 		v.mu.Lock()
 		e = v.resumeMoveLocked()
 		v.mu.Unlock()
@@ -400,10 +411,18 @@ func (v *Volume) Sync() error {
 	return v.syncVisible()
 }
 func (v *Volume) Close() error {
+	_, err := v.CloseWithWritebackToken(ID{})
+	return err
+}
+
+// CloseWithWritebackToken submits one accepted cut to ordinary OS writeback.
+// Complete reports recoverable coverage, never confirmed durability. The opaque
+// token belongs to the caller; the volume does not interpret node epochs.
+func (v *Volume) CloseWithWritebackToken(token ID) (WritebackFact, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	if v.closed {
-		return nil
+		return WritebackFact{}, nil
 	}
 	v.invalidateKeyMembership()
 	v.closing = true
@@ -411,11 +430,11 @@ func (v *Volume) Close() error {
 		v.prepareCond.Wait()
 	}
 	if v.closed {
-		return nil
+		return WritebackFact{}, nil
 	}
-	// Closing is NOT a durability request. Only a client's explicit fence may
-	// confirm accepted bytes; discard any unrequested tail after waiting for the
-	// already-running fence above.
+	// Ordinary writeback never confirms durability or overwrites canonical
+	// protected pages. Failure leaves the strict checkpoint available.
+	fact, writebackErr := v.writeOptionalWriteback(token)
 	if v.deferred != nil {
 		v.deferred.store.close()
 	}
@@ -431,7 +450,7 @@ func (v *Volume) Close() error {
 	if v.onClose != nil {
 		v.onClose()
 	}
-	return e
+	return fact, errors.Join(writebackErr, e)
 }
 
 // SetGuaranteedReserve protects aggregate physical capacity for bucket guarantees.
@@ -444,7 +463,8 @@ func (v *Volume) SetGuaranteedReserve(n uint64) error {
 	if e := v.check(false); e != nil {
 		return e
 	}
-	if n > v.sb.FreeBytes || v.inFlightReserved > v.sb.FreeBytes-n {
+	free := v.sb.FreeBytes - min(v.sb.FreeBytes, v.writebackReservePhysicalLocked())
+	if n > free || v.inFlightReserved > free-n {
 		return ErrFull
 	}
 	v.guaranteed = n
@@ -461,7 +481,8 @@ func (v *Volume) SetInFlightReserve(n uint64) error {
 	if err := v.check(false); err != nil {
 		return err
 	}
-	if n > v.sb.FreeBytes || v.guaranteed > v.sb.FreeBytes-n {
+	free := v.sb.FreeBytes - min(v.sb.FreeBytes, v.writebackReservePhysicalLocked())
+	if n > free || v.guaranteed > free-n {
 		return ErrFull
 	}
 	v.inFlightReserved = n
@@ -472,7 +493,7 @@ func (v *Volume) Stats() Stats {
 	defer v.mu.RUnlock()
 	s := v.sb
 	admit := v.admissionFreePhysicalLocked()
-	return Stats{IO: v.ioStatsLocked(), Identity: s.Identity, Generation: s.Generation, Objects: s.Objects, LogicalBytes: s.LogicalBytes, CapacityPhysical: s.Identity.Size, AllocatedPhysical: s.MetadataBytes + s.PayloadBytes, MetadataPhysical: s.MetadataBytes, DataPhysical: s.PayloadBytes, ArenaUnusedPhysical: s.ArenaUnused, OperatingReservePhysical: scratchPages * PageSize, GuaranteedRemainingPhysical: v.guaranteed, InFlightReservedPhysical: v.inFlightReserved, AdmissionFreePhysical: admit}
+	return Stats{IO: v.ioStatsLocked(), Identity: s.Identity, Generation: s.Generation, Objects: s.Objects, LogicalBytes: s.LogicalBytes, CapacityPhysical: s.Identity.Size, AllocatedPhysical: s.MetadataBytes + s.PayloadBytes, MetadataPhysical: s.MetadataBytes, DataPhysical: s.PayloadBytes, ArenaUnusedPhysical: s.ArenaUnused, OperatingReservePhysical: scratchPages*PageSize + v.writebackReservePhysicalLocked(), GuaranteedRemainingPhysical: v.guaranteed, InFlightReservedPhysical: v.inFlightReserved, AdmissionFreePhysical: admit}
 }
 func (v *Volume) SetCacheLimits(entries int, bytes uint64) {
 	v.mu.Lock()

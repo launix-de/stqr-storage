@@ -27,8 +27,8 @@ interval. Overflow saturates and is explicitly invalid, rather than wrapping.
 `Tick` computes the rate using the actual interval, then updates the mean with
 `alpha = -expm1(-ln(2) * elapsed / halfLife)`. The default half-life and every
 dashboard mean are exactly seven days. The first tick starts measurement; the
-first completed interval seeds the mean. Idle intervals contribute zero and
-decay it normally. Duplicate/backwards ticks do not consume pending additions.
+mean starts at zero and every completed interval, including the first, uses this
+formula. Idle intervals contribute zero and decay it normally. Duplicate/backwards ticks do not consume pending additions.
 
 ## Sampling and consumers
 
@@ -52,7 +52,9 @@ this node's configured half-life. Dashboard means remain exactly seven days;
 changing placement configuration never changes their meaning. Peer counters use
 the receiving planner's local configuration, matching the original behavior.
 Placement eligibility, reservations, hard constraints and movement rules are
-unchanged.
+unchanged. [Stable rebuild balancing](rebalance-stability.md) describes optional
+movement hysteresis and the shared growth/movement-duration forecasts. Capacity
+and range planners retain no separate delta counters or smoothing histories.
 
 The optional admin opcode `0x2040` returns cached rate frames as a native Text
 JSON body (request schema 1, up to 1000 user IDs). It is explicitly advertised for

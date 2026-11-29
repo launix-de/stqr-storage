@@ -3,6 +3,7 @@ package server
 
 import (
 	"math"
+	"time"
 
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
@@ -29,16 +30,35 @@ func lazyFreeWatermarks(capacity, free uint64, poolCapacity, poolFree uint64) (u
 // Scheduling hints only: restarts may forget headroom targets, never ownership.
 // Once below the start watermark, continue until the goal is reached, even
 // after crossing the start watermark again. Ordinary writes do not start it.
-type capacityGoal struct{ target uint64 }
+type capacityGoal struct {
+	target uint64
+	boot   client.ID
+}
 
-func (g *capacityGoal) observe(v rangeDestination, poolCapacity, poolFree uint64) uint64 {
+// Forecast input is sampled by the shared statistics publisher. This object
+// retains only the Schmitt trigger's goal, not counters, clocks or smoothing.
+func (g *capacityGoal) observe(v rangeDestination, poolCapacity, poolFree, forecast uint64) uint64 {
+	if g.boot != v.boot {
+		g.target = 0
+		g.boot = v.boot
+	}
 	_, target := lazyFreeWatermarks(v.capacity, v.free, poolCapacity, poolFree)
+	if g.target == 0 && target == 0 {
+		return 0
+	}
 	if g.target != 0 && v.free >= g.target {
 		g.target = 0
+		if target == 0 {
+			return 0
+		}
 	}
-	// Sampling/query cadence is not allocation growth. Only an actual crossed
-	// free-space watermark may start/extend a retained headroom goal.
-	g.target = max(g.target, target)
+	if poolCapacity == 0 || v.capacity == 0 {
+		return 0
+	}
+	// Forecast a 30-second burst, but never reserve most of an otherwise tight
+	// pool. Existing guarantees/in-flight reservations are excluded from free.
+	ceiling := uint64(float64(v.capacity) * math.Min(.75, .9*float64(poolFree)/float64(poolCapacity)))
+	g.target = min(ceiling, max(g.target, target, forecast))
 	if g.target <= v.free {
 		g.target = 0
 		return 0
@@ -54,6 +74,7 @@ func (r *rangeManager) capacityNeed(v rangeDestination, destinations []rangeDest
 			free = addCapacity(free, min(d.free, d.capacity))
 		}
 	}
+	forecast := r.capacityForecast(v, time.Now())
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.capacityGoals == nil {
@@ -65,7 +86,7 @@ func (r *rangeManager) capacityNeed(v rangeDestination, destinations []rangeDest
 		g = &capacityGoal{}
 		r.capacityGoals[id] = g
 	}
-	return g.observe(v, total, free)
+	return g.observe(v, total, free, forecast)
 }
 
 // Evaluate a whole candidate pool once, rather than summing the same pool for
@@ -78,6 +99,11 @@ func (r *rangeManager) capacityNeeds(destinations []rangeDestination) map[client
 		p.capacity = addCapacity(p.capacity, d.capacity)
 		p.free = addCapacity(p.free, min(d.free, d.capacity))
 		pools[d.volume.Class] = p
+	}
+	now := time.Now()
+	forecasts := make(map[client.ID]uint64, len(destinations))
+	for _, d := range destinations {
+		forecasts[d.volume.ID] = r.capacityForecast(d, now)
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -93,9 +119,19 @@ func (r *rangeManager) capacityNeeds(destinations []rangeDestination) map[client
 			r.capacityGoals[id] = g
 		}
 		pool := pools[d.volume.Class]
-		needs[d.volume.ID] = g.observe(d, pool.capacity, pool.free)
+		needs[d.volume.ID] = g.observe(d, pool.capacity, pool.free, forecasts[d.volume.ID])
 	}
 	return needs
+}
+
+func (r *rangeManager) capacityForecast(v rangeDestination, now time.Time) uint64 {
+	growth := r.server.statistics.volumeGrowthForecast(v.node, v.boot, v.volume.ID, now)
+	horizon := r.server.statistics.moveHorizon().Seconds()
+	forecast := math.Max(0, growth*horizon)
+	if forecast >= float64(v.capacity) {
+		return v.capacity
+	}
+	return uint64(forecast)
 }
 
 type capacityMove struct {

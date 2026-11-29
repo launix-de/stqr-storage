@@ -24,6 +24,7 @@ type placementTarget struct {
 	shape       placementShape
 	description BucketDescription
 	locations   []client.Location
+	optional    bool
 }
 type placementTargetMap struct {
 	membership  uint64
@@ -31,6 +32,8 @@ type placementTargetMap struct {
 	cursor      int
 	pending     int
 	improvement placementImproveResult
+	optional    bool
+	deferred    bool
 }
 
 func (r *rangeManager) placementShapes(group string, descriptions []BucketDescription, image *placementImage) ([]placementShape, []client.RangeEntry, map[client.ID]BucketDescription) {
@@ -176,6 +179,9 @@ func (r *rangeManager) placementRequired(d BucketDescription, entry client.Range
 // owners retain their durable handoff authority; destination reservation still
 // rechecks live capacity and quota before accepting any of these decisions.
 func (r *rangeManager) buildPlacementTargets(group string, descriptions []BucketDescription) *placementTargetMap {
+	return r.buildPlacementTargetsAt(group, descriptions, time.Now())
+}
+func (r *rangeManager) buildPlacementTargetsAt(group string, descriptions []BucketDescription, now time.Time) *placementTargetMap {
 	s := r.server
 	image, view := s.placement.Load(), s.currentSystem.Load()
 	if image == nil || view == nil {
@@ -251,14 +257,26 @@ func (r *rangeManager) buildPlacementTargets(group string, descriptions []Bucket
 		required[i] = r.placementRequired(byBucket[shape.bucket], current[i], shape.copies, eligibleVolumes[shape.bucket], pressured)
 		anyRequired = anyRequired || required[i]
 	}
+	optionalReady := false
 	if !anyRequired {
 		// Spreading write authority among copies already present is not a
 		// payload-placement optimization. Repair only a count gap >1, one
 		// role at a time; ties retain the incumbent and require no scoring.
 		if target, ok := placementPrimaryRoleTarget(image, shapes, current, byBucket); ok {
 			result.targets = append(result.targets, target)
+			return result
 		}
-		return result
+		// Rest, missing telemetry and the proposal cadence gate before building
+		// the measurement/solver graph, not merely before its final optimizer.
+		_, _, _, known := r.placementBackgroundForecastKnown(destinations)
+		if !known {
+			r.resetOptionalObservation(group)
+			return result
+		}
+		optionalReady = r.proposeOptionalBalance(group, now, view.manifest.Membership.Epoch)
+		if !optionalReady {
+			return result
+		}
 	}
 	// A node's total bucket usage is an upper bound on usage on any one of
 	// its volumes. Subtracting that bound is conservative for remote backing;
@@ -326,6 +344,7 @@ func (r *rangeManager) buildPlacementTargets(group string, descriptions []Bucket
 	for i, shape := range shapes {
 		input.Work[i].Read, input.Work[i].Write = r.rangeWorkload(rangeMetricKey{shape.bucket, shape.start, shape.bits})
 	}
+	weights := r.placementWeights(image, byBucket)
 	for i, shape := range shapes {
 		d, entry := byBucket[shape.bucket], current[i]
 		goal := d.Policy
@@ -354,7 +373,7 @@ func (r *rangeManager) buildPlacementTargets(group string, descriptions []Bucket
 		var cost uint64
 		var soleSource volume.ID
 		var retained map[volume.ID]uint64
-		measurement, measured := r.measuredPlacement(shape, entry)
+		measurement, measured := r.measuredPlacementWithGrowth(shape, entry, weights)
 		if measured {
 			cost, retained = measurement.cost, measurement.retained
 		} else if !valid {
@@ -390,7 +409,7 @@ func (r *rangeManager) buildPlacementTargets(group string, descriptions []Bucket
 			movement = addCapacity(movement, n)
 		}
 		read, write := input.Work[i].Read, input.Work[i].Write
-		input.Work[i] = placementWorkload{Physical: float64(movement), Read: read, Write: write, Primary: entry.Locations[0].Node, Replicated: len(entry.Locations) > 1}
+		input.Work[i] = placementWorkload{Physical: float64(movement), Read: read, Write: write, Growth: measurement.growth, Primary: entry.Locations[0].Node, Replicated: len(entry.Locations) > 1}
 		if unbound && valid {
 			key := volumeKey{r.node, client.ID{}}
 			virtual, exists := resourceIDs[key]
@@ -483,28 +502,49 @@ func (r *rangeManager) buildPlacementTargets(group string, descriptions []Bucket
 			}
 		}
 	}
-	// Only refine work the mandatory solver already selected. Preserve its
-	// exact copy/network budget and every untouched healthy range.
-	input.Movable = make([]bool, len(shapes))
-	input.LimitMoves = true
-	for i, ids := range solution.Assignments {
-		target := placementTarget{}
-		for _, option := range ids {
-			destination := destinations[options[option].Volume]
-			target.locations = append(target.locations, client.Location{Node: destination.node, Volume: destination.volume.ID})
-			input.CopyBudget = input.CopyBudget.add(placementAmount{lo: options[option].Move})
-			input.NetworkBudget = input.NetworkBudget.add(placementAmount{lo: input.Network[option]})
-		}
-		input.Movable[i] = required[i] || !placementTargetSatisfied(target, current[i])
-	}
 	var known bool
-	input.BackgroundRead, input.BackgroundWrite, known = r.placementBackgroundKnown(destinations)
-	budget := placementImproveBudget
-	if s.ioPriority.users.Load() > 0 {
-		budget = 5 * time.Millisecond
+	input.BackgroundRead, input.BackgroundWrite, input.BackgroundGrowth, known = r.placementBackgroundForecastKnown(destinations)
+	if !known || anyRequired {
+		r.resetOptionalObservation(group)
 	}
-	if known {
+	// Required work may be ranked only within the solver's exact copy budget.
+	// Optional optimization waits until mandatory repair has completed.
+	if anyRequired {
+		input.Movable = make([]bool, len(shapes))
+		input.LimitMoves = true
+		for i, ids := range solution.Assignments {
+			target := placementTarget{}
+			for _, option := range ids {
+				destination := destinations[options[option].Volume]
+				target.locations = append(target.locations, client.Location{Node: destination.node, Volume: destination.volume.ID})
+				input.CopyBudget = input.CopyBudget.add(placementAmount{lo: options[option].Move})
+				input.NetworkBudget = input.NetworkBudget.add(placementAmount{lo: input.Network[option]})
+			}
+			input.Movable[i] = required[i] || !placementTargetSatisfied(target, current[i])
+		}
+		if known {
+			budget := placementImproveBudget
+			if s.ioPriority.users.Load() > 0 {
+				budget = 5 * time.Millisecond
+			}
+			result.improvement = improvePlacement(s.ctx, demands, resources, options, budgets, &solution, input, budget, mixed)
+		}
+	}
+	// Keep a complete valid solver seed. Rejecting a soft candidate must restore
+	// the WHOLE assignment, not mix rows from two different reservation solutions.
+	var seedAssignments [][]int
+	if optionalReady && known {
+		seedAssignments = copyPlacementAssignments(solution.Assignments)
+		budget := placementImproveBudget
+		if s.ioPriority.users.Load() > 0 {
+			budget = 5 * time.Millisecond
+		}
 		result.improvement = improvePlacement(s.ctx, demands, resources, options, budgets, &solution, input, budget, mixed)
+		direction := placementBalanceChange(seedAssignments, solution.Assignments, options, destinations)
+		if !r.acceptOptionalBalance(group, now, direction, result.improvement, input.Weights) {
+			solution.Assignments = seedAssignments
+			result.deferred = result.improvement.Accepted > 0
+		}
 	}
 	result.pending = len(solution.Pending)
 	for _, mandatory := range []bool{true, false} {
@@ -513,7 +553,7 @@ func (r *rangeManager) buildPlacementTargets(group string, descriptions []Bucket
 				continue
 			}
 			shape := shapes[i]
-			target := placementTarget{shape: shape, description: byBucket[shape.bucket]}
+			target := placementTarget{shape: shape, description: byBucket[shape.bucket], optional: !required[i] && seedAssignments != nil && !samePlacementAssignments(seedAssignments[i], solution.Assignments[i])}
 			for _, option := range solution.Assignments[i] {
 				destination := destinations[options[option].Volume]
 				target.locations = append(target.locations, client.Location{Node: destination.node, Volume: destination.volume.ID, Class: destination.volume.Class, Role: 1})
@@ -534,6 +574,7 @@ func (r *rangeManager) nextPlacementTarget(m *placementTargetMap) (rangePlan, bo
 	if m == nil {
 		return rangePlan{}, false
 	}
+	m.optional = false
 	view := r.server.currentSystem.Load()
 	if view == nil || view.manifest.Membership.Epoch != m.membership {
 		m.cursor = len(m.targets)
@@ -562,6 +603,7 @@ func (r *rangeManager) nextPlacementTarget(m *placementTargetMap) (rangePlan, bo
 			continue
 		}
 		if p, ok := r.diffPlacementTarget(target, before); ok {
+			m.optional = target.optional
 			return p, true
 		}
 		if !placementTargetSatisfied(target, entry) {

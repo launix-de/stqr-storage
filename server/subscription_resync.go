@@ -150,53 +150,67 @@ func (q *subscriptionResyncMailbox) release(entry *subscriptionResyncNotice) {
 }
 
 func (ws *wsSession) writeSubscriptionResync(write func([]byte) bool) bool {
+	return ws.writeSubscriptionResyncBefore(write, nil)
+}
+
+// Each round selects notices after its carried replies were removed from the
+// response queue. Their publications therefore precede that notice selection.
+// Replies discovered while draining this round's finite queue cut wait for the
+// next selection; a new notice may have arrived just after the current take.
+// At most one queue cut and the previous cut are retained, without recursion.
+func (ws *wsSession) writeSubscriptionResyncBefore(write func([]byte) bool, carried [][]byte) bool {
+	for {
+		next, ok := ws.writeSubscriptionResyncStep(write, carried)
+		if !ok {
+			return false
+		}
+		if len(next) == 0 {
+			return true
+		}
+		carried = next
+	}
+}
+
+// The socket writer performs one finite step, retaining the returned reply cut
+// in its own state so shutdown and independent output can run between steps.
+func (ws *wsSession) writeSubscriptionResyncStep(write func([]byte) bool, carried [][]byte) (next [][]byte, ok bool) {
 	pending := ws.subscriptionResync.take()
 	defer func() {
-		// Includes canceled selected notices and all remaining entries if an
-		// actual socket error interrupts output. Neither path leaks credits.
 		for _, notice := range pending {
 			if notice != nil {
 				ws.subscriptionResync.finish(notice)
 			}
 		}
 	}()
-	// Drain only the prefix already queued when these notices were selected.
-	// Keep earlier updates and SUB/UNSUB barriers in order, but postpone
-	// mutation replies until the invalidation has actually reached the wire.
-	// A writer may have freed a queue slot before selecting this mailbox,
-	// allowing the mutation's ACK to enter the otherwise older prefix.
-	var mutationReplies [][]byte
+	// Earlier updates and SUB/UNSUB barriers stay before these notices.
+	// New mutation replies never borrow this step's older notice cut.
 	for n := len(ws.responses); n > 0; n-- {
 		select {
 		case <-ws.done:
-			return false
+			return nil, false
 		case wire := <-ws.responses:
 			if orderedMutationReply(wire) {
-				mutationReplies = append(mutationReplies, wire)
+				next = append(next, wire)
 				continue
 			}
 			if !write(wire) {
-				return false
+				return nil, false
 			}
 		}
 	}
 	for i, notice := range pending {
-		// UNSUBSCRIBE can cancel after take() while queue draining is
-		// blocked. Recheck immediately before output. If it cancels after
-		// this check, the sole writer still orders the old notice before
-		// its ACK and any subsequently reused subscription ID.
 		if ws.subscriptionResync.live(notice) && !write(notice.wire) {
-			return false
+			return nil, false
 		}
 		ws.subscriptionResync.finish(notice)
-		pending[i] = nil // Sent bytes must not remain retained after credit release.
+		pending[i] = nil
 	}
-	for _, wire := range mutationReplies {
+	for _, wire := range carried {
 		if !write(wire) {
-			return false
+			return nil, false
 		}
 	}
-	return true
+	return next, true
 }
 
 // Only completed mutations participate in the visibility-cut contract. In

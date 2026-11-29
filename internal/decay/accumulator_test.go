@@ -59,7 +59,7 @@ func TestAccumulatorExactCompletedFramesAndScaling(t *testing.T) {
 		t.Fatalf("bad completed frame: %+v", s)
 	}
 	closeValue(t, a.LastPerSecond(), float64(first+17)/2)
-	closeValue(t, a.AveragePerSecond(), float64(first+17)/2)
+	closeValue(t, a.AveragePerSecond(), .75*float64(first+17)/2)
 	a.Add(42)
 	if s = a.Snapshot(); s.Current != 42 || s.Last != first+17 {
 		t.Fatalf("current additions changed the completed interval: %+v", s)
@@ -72,14 +72,14 @@ func TestAccumulatorHalfLifeIdleAndChangingIntervals(t *testing.T) {
 	a.Tick(now, time.Second)
 	a.Add(300)
 	a.Tick(now.Add(3*time.Second), time.Second)
-	closeValue(t, a.AveragePerSecond(), 100)
+	closeValue(t, a.AveragePerSecond(), 87.5)
 	a.Tick(now.Add(4*time.Second), time.Second)
 	closeValue(t, a.LastPerSecond(), 0)
-	closeValue(t, a.AveragePerSecond(), 50)
+	closeValue(t, a.AveragePerSecond(), 43.75)
 	a.Add(200)
 	a.Tick(now.Add(6*time.Second), time.Second)
 	closeValue(t, a.LastPerSecond(), 100)
-	closeValue(t, a.AveragePerSecond(), 87.5)
+	closeValue(t, a.AveragePerSecond(), 85.9375)
 	before := a.Snapshot()
 	a.Add(7)
 	if a.Tick(now.Add(6*time.Second), time.Second) || a.Tick(now.Add(time.Second), time.Second) {
@@ -94,8 +94,9 @@ func TestAccumulatorHalfLifeIdleAndChangingIntervals(t *testing.T) {
 	weekly.Tick(now, 0)
 	weekly.Add(10)
 	weekly.Tick(now.Add(time.Second), 0)
+	firstMean := weekly.AveragePerSecond()
 	weekly.Tick(now.Add(time.Second+DefaultLongHalfLife), 0)
-	closeValue(t, weekly.AveragePerSecond(), 5)
+	closeValue(t, weekly.AveragePerSecond(), firstMean/2)
 }
 
 func TestAccumulatorSignedAmountsAndObservableSaturation(t *testing.T) {
@@ -105,7 +106,7 @@ func TestAccumulatorSignedAmountsAndObservableSaturation(t *testing.T) {
 	a.Add(-4)
 	a.Tick(now.Add(2*time.Second), time.Second)
 	closeValue(t, a.LastPerSecond(), -2)
-	closeValue(t, a.AveragePerSecond(), -2)
+	closeValue(t, a.AveragePerSecond(), -1.5)
 	if !a.Add(math.MaxInt64) || a.Add(1) || !a.Snapshot().Saturated || a.Snapshot().Current != math.MaxInt64 {
 		t.Fatal("positive overflow wrapped or was not observable")
 	}
@@ -190,5 +191,50 @@ func TestAccumulatorConcurrentTicksCloseOnce(t *testing.T) {
 	ticks.Wait()
 	if completed.Load() != 1 || a.Snapshot().Last != 123 || a.Snapshot().Current != 0 {
 		t.Fatal("concurrent ticks closed the same interval more than once")
+	}
+}
+
+func TestAccumulatorFormulaIncludesFirstAndZeroIntervals(t *testing.T) {
+	var a Accumulator
+	now := time.Unix(100, 0)
+	a.Tick(now, 0)
+	const peak = int64(1 << 30)
+	a.Add(3 * peak)
+	now = now.Add(3 * time.Second)
+	a.Tick(now, 0)
+	// Independent base-2 oracle, not the production Expm1 implementation.
+	expected := float64(peak) * (1 - math.Pow(0.5, 3/DefaultLongHalfLife.Seconds()))
+	closeValue(t, a.AveragePerSecond(), expected)
+	closeValue(t, a.LastPerSecond(), float64(peak))
+	if a.AveragePerSecond() >= 4000 {
+		t.Fatal("startup burst was installed as an unfiltered weekly mean", a.AveragePerSecond())
+	}
+	for i := 0; i < 10; i++ {
+		before := a.Snapshot()
+		now = now.Add(time.Hour)
+		a.Tick(now, 0)
+		after := a.Snapshot()
+		if after.Last != 0 || after.Interval != time.Hour || !after.Switched.Equal(now) {
+			t.Fatal("zero interval filtered out", after)
+		}
+		closeValue(t, after.Average, before.Average*math.Pow(0.5, time.Hour.Seconds()/DefaultLongHalfLife.Seconds()))
+	}
+}
+
+func TestAccumulatorFormulaConstantRateIndependentOfIntervalPartition(t *testing.T) {
+	for _, steps := range [][]time.Duration{{DefaultLongHalfLife}, {3 * time.Second, 9 * time.Second, time.Hour, DefaultLongHalfLife - time.Hour - 12*time.Second}} {
+		var a Accumulator
+		now := time.Unix(100, 0)
+		a.Tick(now, 0)
+		for _, interval := range steps {
+			a.Add(100 * int64(interval/time.Second))
+			now = now.Add(interval)
+			a.Tick(now, 0)
+		}
+		closeValue(t, a.LastPerSecond(), 100)
+		closeValue(t, a.AveragePerSecond(), 50)
+		now = now.Add(DefaultLongHalfLife)
+		a.Tick(now, 0)
+		closeValue(t, a.AveragePerSecond(), 25)
 	}
 }

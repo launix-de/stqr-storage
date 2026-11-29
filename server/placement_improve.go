@@ -19,22 +19,22 @@ type placementScore struct{ Move, Future, Traffic float64 }
 func (s placementScore) total() float64 { return s.Move + s.Future + s.Traffic }
 
 type placementWorkload struct {
-	Physical, Read, Write float64 // physical bytes; bytes/second
-	Primary               client.ID
-	Replicated            bool // whether CURRENT already has a replica set
+	Physical, Read, Write, Growth float64 // physical bytes; bytes/second
+	Primary                       client.ID
+	Replicated                    bool // whether CURRENT already has a replica set
 }
 type placementImproveInput struct {
-	Work                            []placementWorkload
-	BackgroundRead, BackgroundWrite []float64
-	Network                         []uint64 // copied bytes crossing a node boundary, per option
-	Held                            []uint64 // bytes already present, per option
-	Horizon                         float64
-	PrimaryLoads                    map[client.ID]float64
-	Weights                         *placementScore
-	now                             func() time.Time // deadline tests; production uses time.Now
-	Cohorts                         map[int][]placementCohort
-	Unbound                         []bool
-	// Production ranking refines only existing mandatory baseline work.
+	Work                                              []placementWorkload
+	BackgroundRead, BackgroundWrite, BackgroundGrowth []float64
+	Network                                           []uint64 // copied bytes crossing a node boundary, per option
+	Held                                              []uint64 // bytes already present, per option
+	Horizon                                           float64
+	PrimaryLoads                                      map[client.ID]float64
+	Weights                                           *placementScore
+	now                                               func() time.Time // deadline tests; production uses time.Now
+	Cohorts                                           map[int][]placementCohort
+	Unbound                                           []bool
+	// Mandatory ranking can freeze healthy ranges and retain exact copy budgets.
 	Movable                   []bool
 	LimitMoves                bool
 	CopyBudget, NetworkBudget placementAmount
@@ -78,23 +78,23 @@ func (a placementAmount) unreserved(n uint64) placementAmount {
 
 type placementEdit struct{ rangeID, slot, option int }
 type placementImproveState struct {
-	d                   []placementDemand
-	v                   []placementResource
-	o                   []placementOption
-	x                   *placementSolution
-	in                  placementImproveInput
-	allocated           map[placementAllocation]placementAmount
-	shared              []placementAmount
-	used, read, write   []float64
-	quota               map[client.ID]placementAmount
-	budgets             map[client.ID]uint64
-	loadScale           float64
-	roles, nodeCapacity map[client.ID]float64
-	score               placementScore
-	copied, network     placementAmount
-	touched             []int
-	stamps              []uint32
-	stamp               uint32
+	d                         []placementDemand
+	v                         []placementResource
+	o                         []placementOption
+	x                         *placementSolution
+	in                        placementImproveInput
+	allocated                 map[placementAllocation]placementAmount
+	shared                    []placementAmount
+	used, read, write, growth []float64
+	quota                     map[client.ID]placementAmount
+	budgets                   map[client.ID]uint64
+	loadScale                 float64
+	roles, nodeCapacity       map[client.ID]float64
+	score                     placementScore
+	copied, network           placementAmount
+	touched                   []int
+	stamps                    []uint32
+	stamp                     uint32
 }
 
 // A single valid incumbent, not an exponentially growing frontier. Every trial
@@ -129,7 +129,7 @@ func improvePlacement(ctx context.Context, d []placementDemand, v []placementRes
 	if uint64(len(d))*128+uint64(len(o))*96+uint64(len(v))*256+uint64(len(in.PrimaryLoads))*64 > 64<<20 {
 		return finish()
 	}
-	s := placementImproveState{d: d, v: v, o: o, x: x, in: in, budgets: budgets, allocated: make(map[placementAllocation]placementAmount), quota: make(map[client.ID]placementAmount), shared: make([]placementAmount, len(v)), used: make([]float64, len(v)), read: make([]float64, len(v)), write: make([]float64, len(v))}
+	s := placementImproveState{d: d, v: v, o: o, x: x, in: in, budgets: budgets, allocated: make(map[placementAllocation]placementAmount), quota: make(map[client.ID]placementAmount), shared: make([]placementAmount, len(v)), used: make([]float64, len(v)), read: make([]float64, len(v)), write: make([]float64, len(v)), growth: make([]float64, len(v))}
 	s.roles, s.nodeCapacity = make(map[client.ID]float64), make(map[client.ID]float64)
 	s.stamps = make([]uint32, len(v))
 	for option, cohort := range in.Cohorts {
@@ -151,6 +151,7 @@ func improvePlacement(ctx context.Context, d []placementDemand, v []placementRes
 		s.roles[node] = load
 	}
 	byRange := make([][]int, len(d))
+	heldRead, heldWrite, heldGrowth := make([]float64, len(v)), make([]float64, len(v)), make([]float64, len(v))
 	for i, option := range o {
 		if i&63 == 0 && stop() {
 			return finish()
@@ -186,6 +187,9 @@ func improvePlacement(ctx context.Context, d []placementDemand, v []placementRes
 		}
 		if i < len(in.BackgroundWrite) {
 			s.write[i] = in.BackgroundWrite[i] * in.Horizon
+		}
+		if i < len(in.BackgroundGrowth) {
+			s.growth[i] = in.BackgroundGrowth[i] * in.Horizon
 		}
 	}
 	// This initialization is advisory and bounded too. No assignment is changed
@@ -224,8 +228,16 @@ func improvePlacement(ctx context.Context, d []placementDemand, v []placementRes
 				fraction = float64(in.Held[i]) / math.Max(1, w.Physical)
 			}
 			s.write[option.Volume] -= fraction * w.Write * in.Horizon
+			heldWrite[option.Volume] += fraction * w.Write * in.Horizon
+			heldGrowth[option.Volume] += fraction * w.Growth * in.Horizon
+			// Background growth already includes the retained range. Move its
+			// contribution with the range; never charge it twice at the source.
+			if option.Volume < len(in.BackgroundGrowth) {
+				s.growth[option.Volume] -= fraction * w.Growth * in.Horizon
+			}
 			if v[option.Volume].Node == w.Primary {
 				s.read[option.Volume] -= fraction * w.Read * in.Horizon
+				heldRead[option.Volume] += fraction * w.Read * in.Horizon
 			}
 		}
 	}
@@ -236,6 +248,13 @@ func improvePlacement(ctx context.Context, d []placementDemand, v []placementRes
 		if !s.validVolume(i) {
 			return finish()
 		}
+		// Source windows can start at different times; compressed backend I/O
+		// can also be smaller than logical payload. Known resident work is a
+		// lower bound on the projected load, not a negative background to be
+		// subtracted a second time when that work moves to another volume.
+		s.read[i] = math.Max(s.read[i], heldRead[i])
+		s.write[i] = math.Max(s.write[i], heldWrite[i])
+		s.growth[i] = math.Max(s.growth[i], heldGrowth[i])
 		part := s.volumeScore(i)
 		s.score.Future += part.Future
 		// The scale is invariant under moves/role swaps; include fixed work.
@@ -331,6 +350,7 @@ func (s *placementImproveState) adjust(r, slot, id int, sign float64) {
 	apply := func(v int, size, fraction float64) {
 		s.used[v] += sign * size
 		s.write[v] += sign * w.Write * s.in.Horizon * fraction
+		s.growth[v] += sign * w.Growth * s.in.Horizon * fraction
 		if slot == 0 {
 			s.read[v] += sign * w.Read * s.in.Horizon * fraction
 		}
@@ -354,9 +374,9 @@ func (s *placementImproveState) validVolume(id int) bool {
 func (s *placementImproveState) volumeScore(id int) placementScore {
 	capacity := float64(max(uint64(1), s.v[id].Capacity))
 	used := math.Max(0, s.used[id])
-	// Static occupancy/headroom cost ranks already required alternatives.
-	// Planner query timing supplies no allocation-growth forecast.
-	return placementScore{Future: used*used/capacity + 4*math.Max(0, used-.85*capacity)}
+	// Squared utilization rewards balanced headroom; forecast deficit estimates
+	// bytes that would otherwise have to move again during the horizon.
+	return placementScore{Future: used*used/capacity + 4*math.Max(0, used+math.Max(0, s.growth[id])-.85*capacity)}
 }
 func (s *placementImproveState) trafficScore(id int) float64 {
 	read, write := math.Max(0, s.read[id]), math.Max(0, s.write[id])
@@ -470,9 +490,11 @@ func (s *placementImproveState) trial(edits []placementEdit, stop func() bool) b
 }
 
 func (s *placementImproveState) cost(score placementScore) float64 {
-	if s.in.Weights == nil {
+	return placementScoreCost(score, s.in.Weights)
+}
+func placementScoreCost(score placementScore, w *placementScore) float64 {
+	if w == nil {
 		return score.total()
 	}
-	w := s.in.Weights
 	return w.Move*score.Move + w.Future*score.Future + w.Traffic*score.Traffic
 }

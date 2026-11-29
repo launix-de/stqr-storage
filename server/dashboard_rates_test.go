@@ -33,22 +33,23 @@ func TestDashboardRatesCompletedFrames(t *testing.T) {
 		{frames.IO.Read, 1000}, {frames.Volumes[disk.String()].Read, 1000},
 		{frames.Buckets[bucket.String()].Read, 1000}, {frames.Users[user.String()].LogicalRead, 3000},
 	} {
-		if pair := check.pair; pair == nil || pair.Last != check.want || pair.Average != check.want {
-			t.Fatal("initial completed frame must be normalized and seeded", pair, check.want)
+		if pair := check.pair; pair == nil || pair.Last != check.want || math.Abs(pair.Average-check.want*(1-math.Exp2(-3/decay.DefaultLongHalfLife.Seconds()))) > 1e-9 {
+			t.Fatal("initial completed frame must be normalized and weighted from zero", pair, check.want)
 		}
 	}
-	if pair := frames.UserIO.LogicalWrite; pair == nil || pair.Last != 4000 || pair.Average != 4000 {
+	if pair := frames.UserIO.LogicalWrite; pair == nil || pair.Last != 4000 || math.Abs(pair.Average-4000*(1-math.Exp2(-3/decay.DefaultLongHalfLife.Seconds()))) > 1e-9 {
 		t.Fatal("all-account logical traffic lost", pair)
 	}
+	initialMean := frames.IO.Read.Average
 	// Current additions do not leak into the previous completed interval.
 	sample(start.Add(4*time.Second), 6100)
-	if pair := book.frames(nil).IO.Read; pair.Last != 1000 || pair.Average != 1000 {
+	if pair := book.frames(nil).IO.Read; pair.Last != 1000 || pair.Average != initialMean {
 		t.Fatal("current frame changed displayed interval", pair)
 	}
 	// Nine seconds since the last switch, regardless of configured cadence.
 	sample(start.Add(12*time.Second), 21100)
 	pair := book.frames(nil).IO.Read
-	want := 1000 + (2000-1000)*-math.Expm1(-math.Ln2*9/decay.DefaultLongHalfLife.Seconds())
+	want := initialMean + (2000-initialMean)*(1-math.Exp2(-9/decay.DefaultLongHalfLife.Seconds()))
 	if pair.Last != 2000 || math.Abs(pair.Average-want) > 1e-9 {
 		t.Fatal("variable interval scaled incorrectly", pair, want)
 	}
@@ -97,16 +98,17 @@ func TestDashboardRatesPeerSourcesAndPlannerShareFrames(t *testing.T) {
 	snap.CapturedUnixNS += uint64(3 * time.Second)
 	snap.Volumes = []client.VolumeStats{{ID: disk, IO: client.IOStats{PhysicalReadBytes: 900, PhysicalWriteBytes: 1800}}}
 	book.observePeer(snap)
+	want := 300 * (1 - math.Exp2(-3/decay.DefaultLongHalfLife.Seconds()))
 	for i := 0; i < 10; i++ {
 		read, write := book.volumeForecast(node, boot, disk, time.Now())
-		if read != 300 || write != 600 {
+		if math.Abs(read-want) > 1e-9 || math.Abs(write-2*want) > 1e-9 {
 			t.Fatal("planner did not read the existing source frame", read, write)
 		}
 	}
 	old := snap
 	old.CapturedUnixNS += uint64(3 * time.Second)
 	book.observePeer(old) // advancing time with a duplicate sequence is still a replay
-	if read, _ := book.volumeForecast(node, boot, disk, time.Now()); read != 300 {
+	if read, _ := book.volumeForecast(node, boot, disk, time.Now()); math.Abs(read-want) > 1e-9 {
 		t.Fatal("replay decayed the shared source")
 	}
 	snap.BootID = client.ID{9}

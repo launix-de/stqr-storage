@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
@@ -42,7 +43,8 @@ func TestPlacementImproveUnboundDaemon(t *testing.T) {
 	if before.Locations[0].Volume != (client.ID{}) {
 		t.Fatal("fixture is not unpinned")
 	}
-	m := s.scopes.buildPlacementTargets(group.String(), s.bucketSnapshots())
+	now := time.Now()
+	m := s.scopes.buildPlacementTargetsAt(group.String(), s.bucketSnapshots(), now)
 	if p, ok := s.scopes.nextPlacementTarget(m); ok {
 		t.Fatal("healthy unpinned map was consolidated", p)
 	}
@@ -50,15 +52,24 @@ func TestPlacementImproveUnboundDaemon(t *testing.T) {
 	for i := byte(0); i < 11; i++ {
 		put(hot, fixed.ID(), i)
 	}
-	// Apparent utilization imbalance is not a hardware bottleneck. Require an
-	// actual lazy free-space deficit before consolidating this valid cohort.
-	for i := byte(11); hot.Stats().AdmissionFreePhysical >= hot.Stats().CapacityPhysical/10; i++ {
-		if i == 32 {
-			t.Fatal("fixture did not reach real headroom pressure")
-		}
-		put(hot, fixed.ID(), i)
+	// Optional balancing requires completed, source-bound publisher frames.
+	snap := s.CollectStats(client.StatsFilter{})
+	// Earlier administrative fixture operations may already have started a frame.
+	// Advance the producer clock by one complete interval before each sample.
+	s.statistics.mu.Lock()
+	snap.CapturedUnixNS = max(snap.CapturedUnixNS, uint64(s.statistics.observed.Add(dashboardRateInterval).UnixNano()))
+	snap.Sequence = max(snap.Sequence, s.statistics.sequence+1)
+	s.statistics.mu.Unlock()
+	s.observeStatistics(snap)
+	snap.Sequence++
+	snap.CapturedUnixNS += uint64(dashboardRateInterval)
+	s.observeStatistics(snap)
+	s.scopes.pgCatalog.Store(&pgRebuildCatalog{captured: time.Now(), snapshots: []client.StatsSnapshot{snap}})
+	m = s.scopes.buildPlacementTargetsAt(group.String(), s.bucketSnapshots(), now.Add(dashboardRateInterval))
+	if p, ok := s.scopes.nextPlacementTarget(m); ok {
+		t.Fatal("transient imbalance moved data", p)
 	}
-	m = s.scopes.buildPlacementTargets(group.String(), s.bucketSnapshots())
+	m = s.scopes.buildPlacementTargetsAt(group.String(), s.bucketSnapshots(), now.Add(dashboardRateInterval+placementBalanceDwell))
 	p, ok := s.scopes.nextPlacementTarget(m)
 	if !ok || p.Volume != cold.Identity().VolumeID {
 		t.Fatal("did not retain the cold cohort", p, m.improvement)
