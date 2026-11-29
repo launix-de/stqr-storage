@@ -158,6 +158,12 @@ static int ks_object_reference(struct ks_fs *f, stqr_object_id id, stqr_id token
 	assert(action == 1);
 	return 0;
 }
+static void ks_object_reference_pair(struct ks_fs *a, stqr_id ta, struct ks_fs *b, stqr_id tb,
+				     stqr_object_id id, unsigned action, int outcome[2])
+{
+	outcome[0] = a ? ks_object_reference(a, id, ta, action) : 0;
+	outcome[1] = b ? ks_object_reference(b, id, tb, action) : 0;
+}
 #define pr_warn_ratelimited(...) ((void)0)
 #include "orphan_release_actual.h"
 static void release(struct ks_fs *f, unsigned id)

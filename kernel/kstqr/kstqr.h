@@ -203,6 +203,8 @@ int ks_rename(struct ks_fs *, stqr_object_id, const char *, stqr_object_id, cons
 int ks_write(struct ks_fs *, stqr_object_id, u64 *, const void *, size_t, bool);
 int ks_bucket_space(struct ks_fs *, stqr_space *);
 int ks_object_reference(struct ks_fs *, stqr_object_id, stqr_id, unsigned);
+void ks_object_reference_pair(struct ks_fs *, stqr_id, struct ks_fs *, stqr_id,
+			      stqr_object_id, unsigned, int[2]);
 int ks_collect_orphans(struct ks_fs *, bool *);
 void ks_schedule_orphans(struct ks_fs *);
 void ks_orphan_released(struct ks_fs *, stqr_object_id);

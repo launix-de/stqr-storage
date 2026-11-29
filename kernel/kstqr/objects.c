@@ -261,7 +261,8 @@ int ks_bucket_space(struct ks_fs *f, stqr_space *space)
 	return err;
 }
 
-int ks_object_reference(struct ks_fs *f, stqr_object_id id, stqr_id token, unsigned action)
+static int ks_object_reference_retry(struct ks_fs *f, stqr_object_id id, stqr_id token,
+				     unsigned action, bool auth_retry)
 {
 	struct ks_rpc *rpc = ks_rpc_lock(f, id);
 	int (*operation)(stqr_client *, stqr_object_id, stqr_id);
@@ -275,7 +276,6 @@ int ks_object_reference(struct ks_fs *f, stqr_object_id id, stqr_id token, unsig
 	case 5: operation = stqr_object_unpin_dependency; break;
 	default: mutex_unlock(&rpc->lock); return -EINVAL;
 	}
-	bool auth_retry = false;
 	for (;;) {
         u64 epoch = rpc->reconnect_epoch;
         int status = 0;
@@ -306,6 +306,86 @@ int ks_object_reference(struct ks_fs *f, stqr_object_id id, stqr_id token, unsig
 	}
 	mutex_unlock(&rpc->lock);
 	return err;
+}
+int ks_object_reference(struct ks_fs *f, stqr_object_id id, stqr_id token, unsigned action)
+{
+	return ks_object_reference_retry(f, id, token, action, false);
+}
+/* These are independent namespace clients, not a transaction. Submit every
+ * initial request before joining any callback; the two owned stack completions
+ * remain live until BOTH admitted requests finish, including partial failure.
+ * NULL skips a namespace. Every outcome is returned independently to VFS. */
+void ks_object_reference_pair(struct ks_fs *first, stqr_id first_token, struct ks_fs *second,
+			      stqr_id second_token, stqr_object_id id, unsigned action,
+			      int outcome[2])
+{
+	struct {
+		struct ks_fs *fs;
+		struct ks_rpc *rpc;
+		struct ks_async_result result;
+		stqr_id token;
+		u64 epoch;
+		int error, status;
+		bool submitted, legacy;
+	} jobs[2] = {{.fs = first, .token = first_token}, {.fs = second, .token = second_token}};
+	for (unsigned i = 0; i < 2; i++) {
+		outcome[i] = 0;
+		if (!jobs[i].fs)
+			continue;
+		if (action > 5) {
+			jobs[i].error = -EINVAL;
+			continue;
+		}
+		jobs[i].rpc = ks_rpc_lock(jobs[i].fs, id);
+		jobs[i].epoch = jobs[i].rpc->reconnect_epoch;
+		jobs[i].result.client = jobs[i].rpc->client;
+		init_completion(&jobs[i].result.done);
+		if (jobs[i].rpc->receive_started) {
+			jobs[i].error = stqr_object_reference_async(
+			    jobs[i].rpc->client, id, jobs[i].token, action, ks_async_completed,
+			    &jobs[i].result);
+			jobs[i].submitted = !jobs[i].error;
+			if (jobs[i].error)
+				stqr_failed_owner(jobs[i].rpc->client, &jobs[i].result.owner);
+		} else
+			jobs[i].legacy = true;
+		mutex_unlock(&jobs[i].rpc->lock);
+	}
+	/* No retry or legacy wait may strand the other admitted callback. A fatal
+	 * signal cannot authorize returning while its stack argument is still used. */
+	for (unsigned i = 0; i < 2; i++)
+		if (jobs[i].submitted) {
+			wait_for_completion(&jobs[i].result.done);
+			jobs[i].error = jobs[i].result.error;
+			jobs[i].status = jobs[i].result.status;
+			sq_free(jobs[i].result.data);
+		}
+	for (unsigned i = 0; i < 2; i++) {
+		int err = jobs[i].error, status = jobs[i].status;
+		if (!jobs[i].fs)
+			continue;
+		if (jobs[i].legacy) {
+			outcome[i] = ks_object_reference(jobs[i].fs, id, jobs[i].token, action);
+			continue;
+		}
+		if (err == -EREMOTEIO && status == 429)
+			err = -ENFILE;
+		if (err == -EACCES || (err == -EAGAIN ? (status == 0 || status == 503)
+						      : ks_transport_retryable(NULL, err))) {
+			struct ks_rpc *rpc = jobs[i].rpc;
+			mutex_lock(&rpc->lock);
+			if (jobs[i].result.owner.owner)
+				rpc->client->failed_owner = jobs[i].result.owner;
+			int retry = ks_rpc_retry(jobs[i].fs, rpc, jobs[i].epoch,
+						 err == -ENOBUFS ? -ENOBUFS : status);
+			mutex_unlock(&rpc->lock);
+			if (!retry)
+				retry = ks_object_reference_retry(jobs[i].fs, id, jobs[i].token,
+								  action, err == -EACCES);
+			err = retry;
+		}
+		outcome[i] = err;
+	}
 }
 static int get_object_locked(struct ks_fs *f, struct ks_rpc *rpc, stqr_object_id id,
 			     void **p, size_t *n, stqr_info *info)
