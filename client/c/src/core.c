@@ -12,8 +12,9 @@ struct sq_channel {
     struct stqr_socket *socket;
     char host[256], authority[272];
     unsigned port;
-    stqr_id runtime;
-    stqr_u64 capabilities, used, submitted, scope_session;
+    stqr_id runtime, node, cluster, process_boot, write_epoch;
+    int write_epoch_resumed;
+    stqr_u64 capabilities, used, submitted, scope_session, owner_id;
     stqr_commit_mark pending, synced, detached;
     struct sq_prefix *detached_extra; unsigned detached_count;
     int lost;
@@ -27,6 +28,7 @@ struct sq_route {
     stqr_id runtime;
 };
 struct sq_async;
+struct sq_unknown;
 struct async_sync_group;
 struct stqr_client {
     struct sq_async *async[64];
@@ -34,6 +36,8 @@ struct stqr_client {
     unsigned sync_progressing;
     struct sq_route *routes;
     unsigned async_count;
+    struct sq_unknown *unknown;
+    unsigned unknown_count;size_t unknown_bytes,mutation_bytes;
     stqr_u64 async_sequence;
     void (*readable)(void *);
     void *readable_arg;
@@ -45,8 +49,11 @@ struct stqr_client {
     size_t authorization_len;
     unsigned port, timeout;
     stqr_id bucket, runtime, lease, scope_client;
-    stqr_u64 scope_sequence, scope_session;
-    int status, accepted_references;
+    stqr_id node, cluster, process_boot, write_epoch;
+    int write_epoch_resumed;
+    stqr_u64 scope_sequence, scope_session, owner_sequence;
+    stqr_request_owner completing_owner, failed_owner;
+    int status, accepted_references, nonblocking_owners;
     stqr_u64 capabilities;
     stqr_update_handler update;
     void *update_arg;
@@ -79,8 +86,12 @@ static int references_accepted(stqr_client *c) {
  * even when an older prefix has unknown persistence. Keep that uncertainty
  * latched for explicit Sync; never extend this exception to durable operations
  * or a generic C connection which did not opt into the filesystem mode. */
+static int unknown_visibility_allowed(stqr_client *);
+static int unknown_blocks(stqr_client *);
+static int unknown_channel_pending(stqr_client *,struct sq_channel *);
+static void unknown_drop_all(stqr_client *);
 static int accepted_visibility_after_loss(stqr_client *c,unsigned op,int mutation) {
-    return references_accepted(c) && (op==0x121 || mutation>1);
+    return references_accepted(c) && (op==0x121 || mutation>1) && unknown_visibility_allowed(c);
 }
 static void async_fail(stqr_client *, struct sq_channel *, int);
 static int async_channel_pending(stqr_client *, struct sq_channel *);
@@ -307,12 +318,14 @@ static void save_channel(stqr_client *c) {
     if (!s) return;
     s->socket=c->socket; memcpy(s->host,c->host,sizeof(s->host));
     memcpy(s->authority,c->authority,sizeof(s->authority)); s->port=c->port;
+    s->node=c->node;s->cluster=c->cluster;s->process_boot=c->process_boot;s->write_epoch=c->write_epoch;s->write_epoch_resumed=c->write_epoch_resumed;
     s->runtime=c->runtime; s->capabilities=c->capabilities; s->scope_session=c->scope_session;
     s->pending=c->pending_mark; s->synced=c->synced_mark; s->detached=c->detached_mark; s->detached_extra=c->detached_extra; s->detached_count=c->detached_count; s->lost=c->durability_lost;
 }
 static void load_channel(stqr_client *c,struct sq_channel *s) {
     c->active=s; c->socket=s->socket; memcpy(c->host,s->host,sizeof(c->host));
     memcpy(c->authority,s->authority,sizeof(c->authority)); c->port=s->port;
+    c->node=s->node;c->cluster=s->cluster;c->process_boot=s->process_boot;c->write_epoch=s->write_epoch;c->write_epoch_resumed=s->write_epoch_resumed;
     c->runtime=s->runtime; c->capabilities=s->capabilities; c->scope_session=s->scope_session;
     c->pending_mark=s->pending; c->synced_mark=s->synced; c->detached_mark=s->detached; c->detached_extra=s->detached_extra; c->detached_count=s->detached_count; c->durability_lost=s->lost;
     s->used=++c->channel_clock;
@@ -377,9 +390,9 @@ static int any_lost(stqr_client *c) {
     struct sq_channel *s;
     if (c->durability_lost) return 1;
     for (s=c->channels;s;s=s->next) if (s!=c->active && s->lost) return 1;
-    return 0;
+    return unknown_blocks(c);
 }
-static int select_endpoint(stqr_client *c,const char *endpoint) {
+static int select_endpoint_mode(stqr_client *c,const char *endpoint,int connect) {
     stqr_client *parsed=sq_alloc(sizeof(*parsed));
     struct sq_channel *s,*original;
     int err;
@@ -392,7 +405,7 @@ static int select_endpoint(stqr_client *c,const char *endpoint) {
         if (c->channel_count>=SQ_CHANNEL_LIMIT) {
             struct sq_channel *candidate;
             for (candidate=c->channels;candidate;candidate=candidate->next)
-                if (candidate!=original && candidate!=c->lease_owner && !candidate->reply_waiters && !candidate->pending.sequence && !candidate->detached.sequence && !candidate->lost && !async_channel_pending(c,candidate) && (!s || candidate->used<s->used)) s=candidate;
+                if (candidate!=original && candidate!=c->lease_owner && !candidate->reply_waiters && !candidate->pending.sequence && !candidate->detached.sequence && !candidate->lost && !async_channel_pending(c,candidate) && !unknown_channel_pending(c,candidate) && (!s || candidate->used<s->used)) s=candidate;
             if (!s) { err=-ENOSPC; goto out; }
             /* A channel limit is backpressure, never permission to request
              * persistence. Retain dirty owners until an explicit caller fence. */
@@ -407,9 +420,14 @@ static int select_endpoint(stqr_client *c,const char *endpoint) {
         memcpy(s->authority,parsed->authority,sizeof(s->authority)); s->port=parsed->port;
     }
     load_channel(c,s);
-    err=c->socket?0:reconnect_active(c);
+    err=c->socket||!connect?0:reconnect_active(c);
 out:
     sq_free(parsed); return err;
+}
+static int select_endpoint(stqr_client *c,const char *endpoint) {
+    int err=select_endpoint_mode(c,endpoint,!c->nonblocking_owners);
+    if(!err&&c->nonblocking_owners&&!c->socket){stqr_current_owner(c,&c->failed_owner);return -ENOTCONN;}
+    return err;
 }
 static void disconnect_channels(stqr_client *c) {
     struct sq_channel *s;
@@ -737,6 +755,15 @@ static int redirect_patch(stqr_client *c, const stqr_u8 *raw, size_t size) {
 }
 static int async_dispatch(stqr_client *, unsigned, unsigned, const stqr_u8 *, struct buf *);
 static void async_fail(stqr_client *, struct sq_channel *, int);
+/* An opaque process identity is not an accepted/durable mark. It is usable
+ * for reconciliation only after HELLO also negotiated the capability and
+ * bound NodeID/ClusterID. Missing metadata is cleared on every reconnect. */
+static int observe_process_identity(stqr_client *c,const stqr_u8 *raw,size_t n) {
+    struct buf b={.p=(stqr_u8 *)raw,.n=n};const stqr_u8 *process,*epoch;
+    process=take(&b,16);epoch=take(&b,16);int resumed=boolean(&b);
+    if(done(&b)||!process||!epoch||zero(process,16)||zero(epoch,16))return -EPROTO;
+    memcpy(c->process_boot.bytes,process,16);memcpy(c->write_epoch.bytes,epoch,16);c->write_epoch_resumed=resumed;return 0;
+}
 static int reply_active(stqr_client *c, unsigned op, stqr_id id, struct buf *result, struct download *stream) {
     unsigned skipped = 0;
     struct sq_channel *owner=c->active;
@@ -795,6 +822,7 @@ static int reply_active(stqr_client *c, unsigned op, stqr_id id, struct buf *res
                     int decoded = redirect_patch(c,value,n);
                     if (decoded) headers.err = decoded;
                 }
+                if (tags[i] == 50 && op == 1 && !headers.err) headers.err=observe_process_identity(c,value,n);
                 if ((tags[i] == 48 || tags[i] == 49) && !headers.err) {
                     struct buf mark = {.p = (stqr_u8 *)value, .n = n};
                     int observed = tags[i]==48?observe_mark(c, &mark):confirm_mark(c, &mark);
@@ -824,6 +852,7 @@ static int reply(stqr_client *c, unsigned op, stqr_id id, struct buf *result, st
     return err;
 }
 static void broken(stqr_client *c) {
+    if(c->active)stqr_current_owner(c,&c->failed_owner);
     int notify=c->socket!=NULL;
     async_fail(c,c->active,-ECONNRESET);
     sq_disconnect(c->socket); c->socket = NULL;
@@ -932,15 +961,22 @@ static int reconnect_active(stqr_client *c) {
     if (!err) err = handshake(c);
     if (err) { broken(c); return err; }
     c->status = 0;
-    number(&body, 2, 2); number(&body, 2, 2); number(&body, STQR_CAP_DURABILITY|STQR_CAP_OBJECT_REFERENCES|STQR_CAP_CONNECTION_SYNC|STQR_CAP_ACCEPTED_REFERENCES|STQR_CAP_ACCEPTED_STREAMS|STQR_CAP_ORDERED_MUTATION_PUSH, 8); blob(&body, "stqr-c", 6);
+    memset(&c->process_boot,0,sizeof(c->process_boot));memset(&c->write_epoch,0,sizeof(c->write_epoch));c->write_epoch_resumed=0;
+    number(&body, 2, 2); number(&body, 2, 2); number(&body, STQR_CAP_DURABILITY|STQR_CAP_OBJECT_REFERENCES|STQR_CAP_CONNECTION_SYNC|STQR_CAP_ACCEPTED_REFERENCES|STQR_CAP_ACCEPTED_STREAMS|STQR_CAP_ORDERED_MUTATION_PUSH|STQR_CAP_RESTART_RECONCILIATION, 8); blob(&body, "stqr-c", 6);
     err = request(c, 1, &body, id, 0, &result, NULL);
     if (!err) {
         if (readnum(&result, 2) != 2) result.err = -EPROTO;
-        c->capabilities = readnum(&result, 8); take(&result, 48); err = done(&result);
+        c->capabilities = readnum(&result, 8);
+        const stqr_u8 *node=take(&result,16),*cluster=take(&result,16);take(&result,16);
+        if(node)memcpy(c->node.bytes,node,16);
+        if(cluster)memcpy(c->cluster.bytes,cluster,16);
+        err=done(&result);
+        if(!err&&(c->capabilities&STQR_CAP_RESTART_RECONCILIATION)&&(zero(c->process_boot.bytes,16)||zero(c->write_epoch.bytes,16)))err=-EPROTO;
+        if(!(c->capabilities&STQR_CAP_RESTART_RECONCILIATION)){memset(&c->process_boot,0,sizeof(c->process_boot));memset(&c->write_epoch,0,sizeof(c->write_epoch));c->write_epoch_resumed=0;}
     }
     drop(&body); drop(&result);
     if (err) broken(c);
-    else if (c->readable) sq_set_readable(c->socket,c->readable,c->readable_arg);
+    else { save_channel(c); if (c->readable) sq_set_readable(c->socket,c->readable,c->readable_arg); }
     return err;
 }
 int stqr_reconnect(stqr_client *c) {
@@ -999,22 +1035,101 @@ int stqr_bucket_id(const stqr_client *c,stqr_id *out) {
 void stqr_close(stqr_client *c) {
     if (!c) return;
     disconnect_channels(c);
+    unknown_drop_all(c);
     if(!c->channels)prefix_drop(c->detached_extra);
     while (c->channels) { struct sq_channel *next=c->channels->next; prefix_drop(c->channels->detached_extra); sq_free(c->channels); c->channels=next; }
     route_free(c->routes);
     sq_secret_free(c->authorization, c->authorization_len); sq_secret_free(c, sizeof(*c));
 }
-static void reference(stqr_client *c, struct buf *b, stqr_object_id id) {
+static void reference_mode(stqr_client *c, struct buf *b, stqr_object_id id,int connect) {
     struct sq_route *r=c->routes,*best=NULL;unsigned bit;
     for(bit=0;r&&bit<=256;bit++) {
         if(r->endpoint[0]&&(!best||r->revision>=best->revision))best=r;
         if(bit==256)break;
         r=r->child[(id.bytes[bit/8]>>(7-bit%8))&1];
     }
-    if(best) {int err=select_endpoint(c,best->endpoint);if(err){b->err=err;return;}}
+    if(best) {int err=select_endpoint_mode(c,best->endpoint,connect&&!c->nonblocking_owners);if(err){b->err=err;return;}}
+    if(connect&&c->nonblocking_owners&&!c->socket){stqr_current_owner(c,&c->failed_owner);b->err=-ENOTCONN;return;}
     put(b,c->bucket.bytes,16);put(b,id.bytes,32);
     number(b,best?best->revision:0,8);number(b,best?best->epoch:0,8);
     put(b,best?best->runtime.bytes:c->runtime.bytes,16);
+}
+static void reference(stqr_client *c,struct buf *b,stqr_object_id id) { reference_mode(c,b,id,1); }
+struct stqr_owner_reconnect { stqr_client *dial; stqr_request_owner ticket; int result, waited; };
+static struct sq_channel *owner_channel(stqr_client *c,const stqr_request_owner *ticket) {
+    if(!c||!ticket||!ticket->owner||memcmp(ticket->client.bytes,c->scope_client.bytes,16))return NULL;
+    for(struct sq_channel *s=c->channels;s;s=s->next)if(s->owner_id==ticket->owner)return s;
+    return NULL;
+}
+int stqr_current_owner(stqr_client *c,stqr_request_owner *out) {
+    int err;if(!c||!out)return -EINVAL;
+    memset(out,0,sizeof(*out));err=ensure_channel(c);if(err)return err;
+    if(zero(c->scope_client.bytes,16)){err=sq_random(c->scope_client.bytes,16);if(err)return err;}
+    if(!c->active->owner_id){if(c->owner_sequence==~(stqr_u64)0)return -EOVERFLOW;c->active->owner_id=++c->owner_sequence;}
+    out->client=c->scope_client;out->owner=c->active->owner_id;return 0;
+}
+int stqr_prepare_owner(stqr_client *c,stqr_object_id object,stqr_request_owner *out) {
+    struct buf b={0};if(!c||!out)return -EINVAL;
+    reference_mode(c,&b,object,0);int err=b.err;drop(&b);
+    return err?err:stqr_current_owner(c,out);
+}
+int stqr_completion_owner(const stqr_client *c,stqr_request_owner *out) {
+    if(!c||!out)return -EINVAL;
+    *out=c->completing_owner;return out->owner?0:-ENOENT;
+}
+int stqr_failed_owner(const stqr_client *c,stqr_request_owner *out) {
+    if(!c||!out)return -EINVAL;
+    *out=c->failed_owner;return out->owner?0:-ENOENT;
+}
+void stqr_owner_reconnect_cancel(stqr_owner_reconnect *p) {
+    if(p){stqr_close(p->dial);sq_free(p);}
+}
+int stqr_owner_reconnect_begin(stqr_client *c,const stqr_request_owner *ticket,stqr_owner_reconnect **out) {
+    struct sq_channel *s;stqr_owner_reconnect *p;stqr_client *d;
+    if(!out)return -EINVAL;
+    *out=NULL;
+    if(!(s=owner_channel(c,ticket)))return -ESTALE;
+    save_channel(c);
+    if(s->socket)return 0;
+    if(c->lease_taken)return -ESTALE;
+    if(c->scope_sequence==~(stqr_u64)0)return -EOVERFLOW;
+    p=sq_alloc(sizeof(*p));d=sq_alloc(sizeof(*d));
+    if(!p||!d){sq_free(p);sq_free(d);return -ENOMEM;}
+    p->dial=d;p->ticket=*ticket;
+    d->authorization_len=c->authorization_len;d->authorization=sq_alloc(d->authorization_len);
+    if(d->authorization_len&&!d->authorization){stqr_owner_reconnect_cancel(p);return -ENOMEM;}
+    if(d->authorization_len)memcpy(d->authorization,c->authorization,d->authorization_len);
+    memcpy(d->host,s->host,sizeof(d->host));memcpy(d->authority,s->authority,sizeof(d->authority));d->port=s->port;
+    memcpy(d->format,c->format,sizeof(d->format));memcpy(d->bucket_selector,c->bucket_selector,sizeof(d->bucket_selector));
+    d->bucket=c->bucket;d->timeout=c->timeout;d->accepted_references=c->accepted_references;
+    d->scope_client=c->scope_client;d->scope_sequence=c->scope_sequence++;
+    *out=p;return 0;
+}
+int stqr_owner_reconnect_wait(stqr_owner_reconnect *p) {
+    if(!p||p->waited)return -EINVAL;
+    p->waited=1;
+    p->result=reconnect_active(p->dial);return p->result;
+}
+int stqr_owner_reconnect_finish(stqr_client *c,stqr_owner_reconnect *p) {
+    struct sq_channel *s,*previous;int err;
+    if(!p)return 0;
+    err=p->waited?p->result:-EINVAL;
+    if(!err){
+        s=owner_channel(c,&p->ticket);
+        if(!s)err=-ESTALE;
+        else {
+            save_channel(c);
+            if(!s->socket){
+                stqr_client *d=p->dial;previous=c->active;
+                s->socket=d->socket;d->socket=NULL;save_channel(d);
+                s->runtime=d->runtime;s->capabilities=d->capabilities;s->scope_session=d->scope_session;
+                s->node=d->node;s->cluster=d->cluster;s->process_boot=d->process_boot;s->write_epoch=d->write_epoch;s->write_epoch_resumed=d->write_epoch_resumed;
+                if(c->readable)sq_set_readable(s->socket,c->readable,c->readable_arg);
+                if(previous==s)load_channel(c,s);
+            }
+        }
+    }
+    stqr_owner_reconnect_cancel(p);return err;
 }
 static int object_reference(stqr_client *c, stqr_object_id target, stqr_id token, unsigned action) {
     static const char domain[]="STQR object references v1";
@@ -1522,6 +1637,7 @@ static int fence_capture_prefixes(stqr_fence *f,const stqr_client *c,const char 
     return err;
 }
 int stqr_fence_add(stqr_client *c, stqr_fence *f) {
+    if(c&&c->unknown_count)return -ESTALE;
     struct sq_channel *s; int err=0;
     if (!c || !f) return -EINVAL;
     if (!c->channels)

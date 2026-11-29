@@ -22,6 +22,7 @@ const maxConnectionFailureDetail = 1024
 type connectionWork struct {
 	session     *wsSession
 	sequence    uint64
+	opcode      uint16
 	done        chan struct{}
 	touches     map[*volume.Volume]uint64 // session.fenceMu, immutable after done
 	headerReady chan struct{}
@@ -82,7 +83,7 @@ func (ws *wsSession) admitConnectionMessage(m client.Message) bool {
 		return true
 	}
 	ws.connectionSequence++
-	ws.connectionJobs[m.ID] = &connectionWork{session: ws, sequence: ws.connectionSequence, done: make(chan struct{}), headerReady: make(chan struct{}), touches: map[*volume.Volume]uint64{}}
+	ws.connectionJobs[m.ID] = &connectionWork{session: ws, sequence: ws.connectionSequence, opcode: m.Opcode, done: make(chan struct{}), headerReady: make(chan struct{}), touches: map[*volume.Volume]uint64{}}
 	return true
 }
 func (ws *wsSession) connectionContext(ctx context.Context, id client.ID) context.Context {

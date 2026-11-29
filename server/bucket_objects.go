@@ -179,6 +179,20 @@ func (b *Bucket) selectVolumeProof(d BucketDescription, key volume.Key, request 
 	for _, v := range volumes {
 		candidates = append(candidates, v)
 		if proof != nil && proof.absent[v] {
+			if proof.negativeRead != nil {
+				h, err := v.Open(false)
+				if err != nil {
+					return nil, latest, false, err
+				}
+				generation, err := h.Generation()
+				if err == nil {
+					proof.negativeRead(v, generation)
+				}
+				h.Close()
+				if err != nil {
+					return nil, latest, false, err
+				}
+			}
 			continue
 		}
 		h, err := v.Open(false)
@@ -223,6 +237,14 @@ func (b *Bucket) selectVolumeProof(d BucketDescription, key volume.Key, request 
 					err = volume.ErrNotFound
 				}
 			}
+		}
+		if errors.Is(err, volume.ErrNotFound) && proof != nil && proof.negativeRead != nil {
+			generation, generationErr := h.Generation()
+			if generationErr != nil {
+				h.Close()
+				return nil, latest, false, generationErr
+			}
+			proof.negativeRead(v, generation)
 		}
 		h.Close()
 		if err == nil {

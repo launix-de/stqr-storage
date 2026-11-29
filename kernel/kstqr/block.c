@@ -5,6 +5,8 @@
 #include <linux/blkdev.h>
 #include <linux/kref.h>
 #include <linux/completion.h>
+#include <linux/delay.h>
+#include <linux/sched/signal.h>
 #include <linux/hashtable.h>
 #include <linux/hex.h>
 #include <linux/module.h>
@@ -178,13 +180,27 @@ static void ks_bd_visible(struct ks_bd_pending *p)
  if(!p)return;
  hash_del(&p->hash);complete_all(&p->done);if(!--p->refs)kfree(p);
 }
+/* Definite SDK memory backpressure has sent no frame. Yield outside the
+ * common framing lock; it is neither transport failure nor permission to Sync. */
+static int ks_bd_backpressure_locked(struct ks_bd *b)
+{
+ mutex_unlock(&b->rpc.lock);
+ msleep(50);
+ mutex_lock(&b->rpc.lock);
+ if(READ_ONCE(b->stopping))return -ESHUTDOWN;
+ return fatal_signal_pending(current)?-EINTR:0;
+}
 static int ks_bd_put_async_locked(struct ks_bd *b,stqr_object_id id,u64 off,
                                   const void *data,size_t n,const stqr_options *o,
                                   stqr_info *info,bool full)
 {
  struct ks_bd_result r={0};int err;init_completion(&r.done);
- err=full?stqr_put_result_async(b->rpc.client,id,data,n,o,ks_bd_completed,&r):
-          stqr_put_range_result_async(b->rpc.client,id,off,data,n,o,ks_bd_completed,&r);
+ for(;;){
+  err=full?stqr_put_result_async(b->rpc.client,id,data,n,o,ks_bd_completed,&r):
+           stqr_put_range_result_async(b->rpc.client,id,off,data,n,o,ks_bd_completed,&r);
+  if(err!=-ENOBUFS)break;
+  err=ks_bd_backpressure_locked(b);if(err)break;
+ }
  mutex_unlock(&b->rpc.lock);
  if(!err){wait_for_completion(&r.done);err=r.error;}
  stqr_free(r.data);mutex_lock(&b->rpc.lock);if(info)*info=r.info;return err;
@@ -192,7 +208,11 @@ static int ks_bd_put_async_locked(struct ks_bd *b,stqr_object_id id,u64 off,
 static int ks_bd_delete_async_locked(struct ks_bd *b,stqr_object_id id,const stqr_options *o)
 {
  struct ks_bd_result r={0};int err;init_completion(&r.done);
- err=stqr_delete_async(b->rpc.client,id,o,ks_bd_completed,&r);
+ for(;;){
+  err=stqr_delete_async(b->rpc.client,id,o,ks_bd_completed,&r);
+  if(err!=-ENOBUFS)break;
+  err=ks_bd_backpressure_locked(b);if(err)break;
+ }
  mutex_unlock(&b->rpc.lock);
  if(!err){wait_for_completion(&r.done);err=r.error;}
  stqr_free(r.data);mutex_lock(&b->rpc.lock);return err;

@@ -80,6 +80,7 @@ type Server struct {
 	writeEpochOSBoot       client.ID
 	writeEpochProofPath    string
 	writeEpochReady        bool
+	writeEpochRestored     bool
 	started                time.Time
 	sequence               atomic.Uint64
 	statsWake              chan struct{}

@@ -273,4 +273,5 @@ func (s *Server) restoreWritebackEpoch(proof *writebackEpochProof) {
 	}
 	s.durability.buckets = states
 	s.writeEpoch = proof.Cut.Epoch
+	s.writeEpochRestored = true
 }

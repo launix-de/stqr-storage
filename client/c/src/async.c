@@ -2,17 +2,34 @@
 /* Included by core.c. One caller/event loop owns framing, while callbacks and
  * request identities let arbitrarily ordered completions progress independently.
  * No worker thread, second connection per request, or response sorting exists. */
+struct sq_unknown {
+    struct sq_unknown *next;
+    struct sq_async *allocation;
+    struct sq_channel *owner,*reconciled_owner;
+    stqr_id id,node,cluster,process,epoch;
+    stqr_object_id object;
+    stqr_commit_mark reconciled_mark;
+    struct buf body;
+    size_t memory_cost;
+    unsigned op;
+    stqr_u64 reconciled_sequence,reconciled_session;
+    int reconciled;
+};
 struct sq_async {
     struct sq_async *next;
+    struct sq_unknown retained;
+    size_t memory_cost;
     struct sq_channel *channel;
     stqr_id id, subscription;
+    stqr_id sent_node,sent_cluster,sent_process,sent_epoch;
+    stqr_u64 sent_capabilities;
     stqr_u64 *cursor;
     stqr_space *space;
     stqr_object_id object;
     unsigned op, wire_op, redirects;
     stqr_u64 offset, length, sequence, cut;
-    int mutation, fire, error, status;
-    stqr_commit_mark mark;
+    int mutation, fire, error, status, transport_failed;
+    stqr_commit_mark mark, receipt_mark;
     struct buf body;
     struct download stream;
     stqr_transport_scope *scope;
@@ -20,6 +37,146 @@ struct sq_async {
     stqr_completion complete;
     void *arg;
 };
+/* SPDX-License-Identifier: GPL-3.0-only */
+/* Included after sq_async is complete. This is bounded future-request state,
+ * not an outcome journal: original callbacks remain EINPROGRESS. A verified
+ * restart can permit proving CURRENT state, never historical CAS success. */
+#define SQ_MUTATION_MEMORY (64U << 20)
+#define SQ_RECONCILE_RESERVE (8U << 20)
+static int unknown_noop_matches(const struct sq_unknown *,const struct sq_async *);
+static int unknown_body_equal(const struct buf *a,const struct buf *b) {
+    return a->n>=80&&a->n==b->n&&!memcmp(a->p,b->p,48)&&!memcmp(a->p+80,b->p+80,a->n-80);
+}
+static struct sq_unknown *unknown_find(stqr_client *c,stqr_id id) {
+    for(struct sq_unknown *u=c->unknown;u;u=u->next)if(!memcmp(u->id.bytes,id.bytes,16))return u;
+    return NULL;
+}
+static int unknown_quiet(const struct sq_unknown *u,const struct sq_channel *s) {
+    return s&&(s->capabilities&STQR_CAP_RESTART_RECONCILIATION)&&s->write_epoch_resumed&&
+        !memcmp(u->node.bytes,s->node.bytes,16)&&!memcmp(u->cluster.bytes,s->cluster.bytes,16)&&
+        !memcmp(u->epoch.bytes,s->write_epoch.bytes,16)&&!zero(s->process_boot.bytes,16)&&
+        memcmp(u->process.bytes,s->process_boot.bytes,16);
+}
+static int unknown_visibility_allowed(stqr_client *c) {
+    for(struct sq_unknown *u=c->unknown;u;u=u->next)
+        if(!memcmp(u->node.bytes,c->node.bytes,16)&&!memcmp(u->cluster.bytes,c->cluster.bytes,16)&&!unknown_quiet(u,c->active))return 0;
+    return 1;
+}
+static int unknown_blocks(stqr_client *c) {
+    for(struct sq_unknown *u=c->unknown;u;u=u->next)if(!u->reconciled)return 1;
+    return 0;
+}
+static int unknown_channel_pending(stqr_client *c,struct sq_channel *s) {
+    for(struct sq_unknown *u=c->unknown;u;u=u->next)if(u->owner==s||u->reconciled_owner==s)return 1;
+    return 0;
+}
+static void unknown_drop_all(stqr_client *c) {
+    while(c->unknown){struct sq_unknown *u=c->unknown;c->unknown=u->next;drop(&u->body);sq_free(u->allocation);}
+    c->unknown_count=0;c->unknown_bytes=0;
+}
+static void unknown_cover(stqr_client *c,struct sq_channel *s,stqr_u64 sequence,stqr_u64 session) {
+    struct sq_unknown **at=&c->unknown;
+    while(*at){struct sq_unknown *u=*at;
+        if(u->reconciled&&u->reconciled_owner==s&&u->reconciled_session==session&&u->reconciled_sequence<=sequence){
+            *at=u->next;c->unknown_count--;c->unknown_bytes-=u->memory_cost;drop(&u->body);sq_free(u->allocation);
+        }else at=&u->next;
+    }
+}
+/* On legacy/identity failure, retain the existing permanent lost
+ * latch. Retention reuses the already admitted request allocation. Only the request-owned body moves; no callback, arg, scope-output or
+ * download pointer is retained after the original completion returns. */
+static void unknown_confirm(stqr_client *c,struct sq_channel *owner,const stqr_commit_mark *mark) {
+    struct sq_unknown **at=&c->unknown;
+    while(*at){struct sq_unknown *u=*at;
+        if(u->reconciled&&u->reconciled_mark.sequence&&owner&&
+           !memcmp(u->node.bytes,owner->node.bytes,16)&&!memcmp(u->cluster.bytes,owner->cluster.bytes,16)&&
+           !memcmp(u->reconciled_mark.boot.bytes,mark->boot.bytes,16)&&u->reconciled_mark.sequence<=mark->sequence){
+            *at=u->next;c->unknown_count--;c->unknown_bytes-=u->memory_cost;drop(&u->body);sq_free(u->allocation);
+        }else at=&u->next;
+    }
+}
+static int unknown_record(stqr_client *c,struct sq_async *p) {
+    if(!(p->sent_capabilities&STQR_CAP_RESTART_RECONCILIATION)||zero(p->sent_node.bytes,16)||zero(p->sent_cluster.bytes,16)||zero(p->sent_process.bytes,16)||zero(p->sent_epoch.bytes,16))return -1;
+    struct sq_unknown *u=unknown_find(c,p->id);
+    if(p->op==0x121&&!u)for(u=c->unknown;u;u=u->next)if(u->op==p->op&&unknown_body_equal(&u->body,&p->body))break;
+    if(u){
+        if(!((u->op==p->op&&unknown_body_equal(&u->body,&p->body))||unknown_noop_matches(u,p)))return -1;
+    }else{
+        u=&p->retained;u->allocation=p;u->memory_cost=p->memory_cost;
+        u->id=p->id;u->object=p->object;u->op=p->op;u->body=p->body;memset(&p->body,0,sizeof(p->body));
+        u->next=c->unknown;c->unknown=u;c->unknown_count++;c->unknown_bytes+=u->memory_cost;
+    }
+    u->owner=p->channel;u->node=p->sent_node;u->cluster=p->sent_cluster;u->process=p->sent_process;u->epoch=p->sent_epoch;
+    /* A retry whose response is also lost may still execute in its NEW
+     * process. Do not retain an earlier process's quiescence certificate. */
+    u->reconciled=0;u->reconciled_owner=NULL;memset(&u->reconciled_mark,0,sizeof(u->reconciled_mark));return 0;
+}
+/* Decode only a complete owned desired image. A full PUT can establish NEW
+ * desired state after quiescence through a guarded no-op CAS; it is never
+ * replayed unconditionally. Range writes lack a proven final object length. */
+static int unknown_cas_image(const struct sq_unknown *u,const stqr_u8 **image,size_t *n) {
+    struct buf b=u->body;size_t ignored;
+    if((u->op!=0x108&&u->op!=0x102)||b.n<83)return -EOPNOTSUPP;
+    b.pos=80;
+    if(u->op==0x108 && (readnum(&b,1)!=1||readnum(&b,8)))return -EOPNOTSUPP;
+    if(boolean(&b))readnum(&b,8);
+    boolean(&b);
+    if(boolean(&b)){readnum(&b,8);readblob(&b,&ignored);}
+    if(u->op==0x108){readblob(&b,&ignored);*image=readblob(&b,n);}
+    else {
+        stqr_u8 expected[32],actual[32];
+        if(readnum(&b,1)!=0)return -EOPNOTSUPP;
+        stqr_u64 length=readnum(&b,8);const stqr_u8 *hash=take(&b,32);
+        if(!hash)return -EOPNOTSUPP;
+        memcpy(expected,hash,32);*image=readblob(&b,n);
+        if(b.err||length!=*n||sq_hash(256,*image,*n,actual)||memcmp(actual,expected,32))return -EOPNOTSUPP;
+    }
+    return done(&b)?-EOPNOTSUPP:0;
+}
+static int unknown_noop_matches(const struct sq_unknown *u,const struct sq_async *p) {
+    const stqr_u8 *image,*expected,*replacement;size_t n,en,rn;
+    if(p->op!=0x108||memcmp(u->id.bytes,p->id.bytes,16)||u->body.n<48||p->body.n<48||memcmp(u->body.p,p->body.p,48)||unknown_cas_image(u,&image,&n))return 0;
+    struct buf b=p->body;b.pos=80;
+    if(b.n<89||readnum(&b,1)!=1||readnum(&b,8)||!boolean(&b)||readnum(&b,8)!=n||boolean(&b)||boolean(&b))return 0;
+    expected=readblob(&b,&en);replacement=readblob(&b,&rn);
+    return !done(&b)&&en==n&&rn==n&&!memcmp(expected,image,n)&&!memcmp(replacement,image,n);
+}
+static void unknown_note_success(stqr_client *c,struct sq_async *p) {
+    if(!references_accepted(c))return;
+    for(struct sq_unknown *u=c->unknown;u;u=u->next){
+        if(!unknown_quiet(u,p->channel)||memcmp(u->object.bytes,p->object.bytes,32))continue;
+        int matches=0;
+        if(u->op==0x121&&p->op==0x121)matches=unknown_body_equal(&u->body,&p->body);
+        if(p->op==0x108&&!memcmp(u->id.bytes,p->id.bytes,16))matches=(u->op==p->op&&unknown_body_equal(&u->body,&p->body))||unknown_noop_matches(u,p);
+        if(matches){u->reconciled=1;u->reconciled_owner=p->channel;u->reconciled_sequence=p->sequence;u->reconciled_session=p->sent_session;u->reconciled_mark=p->receipt_mark;}
+    }
+}
+unsigned stqr_uncertain_pending(const stqr_client *c){return c?c->unknown_count:0;}
+
+static int unknown_admission(stqr_client *c,unsigned op,stqr_id id,struct buf *body,int mutation) {
+    if(!mutation||!(c->capabilities&STQR_CAP_RESTART_RECONCILIATION))return 0;
+    size_t cost=sizeof(struct sq_async);
+    if(body->n>(SQ_MUTATION_MEMORY-cost-128)/2)return -ENOBUFS;
+    cost+=body->n*2+128;
+    size_t limit=SQ_MUTATION_MEMORY-SQ_RECONCILE_RESERVE;
+    struct sq_unknown *u=unknown_find(c,id);
+    if(u){
+        struct sq_async proof={.op=op,.id=id,.body=*body};
+        if(!((u->op==op&&unknown_body_equal(&u->body,body))||unknown_noop_matches(u,&proof)))return -ESTALE;
+    }
+    if(u && (u->op==0x102||u->op==0x103||u->op==0x106)) {
+        struct sq_async proof={.op=op,.id=id,.body=*body};
+        if(!unknown_noop_matches(u,&proof))return -ESTALE;
+    }
+    if(op==0x121&&!u)for(u=c->unknown;u;u=u->next)if(u->op==op&&unknown_body_equal(&u->body,body))break;
+    if(u&&unknown_quiet(u,c->active)){
+        struct sq_async probe={.op=op,.id=id,.body=*body};
+        if(unknown_body_equal(&u->body,body)||unknown_noop_matches(u,&probe))limit=SQ_MUTATION_MEMORY;
+    }
+    if(c->mutation_bytes>limit||c->unknown_bytes>limit-c->mutation_bytes||cost>limit-c->mutation_bytes-c->unknown_bytes)return -ENOBUFS;
+    return 0;
+}
+
 static unsigned async_hash(const stqr_u8 *id) {
     return (unsigned)(id[0]^id[5]^id[10]^id[15])&63;
 }
@@ -33,16 +190,25 @@ static struct sq_async *async_find(stqr_client *c,const stqr_u8 *id) {
 static void async_remove(stqr_client *c,struct sq_async *p) {
     struct sq_async **at=&c->async[async_hash(p->id.bytes)];
     while (*at && *at!=p) at=&(*at)->next;
-    if (*at) { *at=p->next; c->async_count--; }
+    if (*at) { *at=p->next; c->async_count--; if(p->mutation)c->mutation_bytes-=p->memory_cost; }
 }
 static void async_free(struct sq_async *p) {
-    drop(&p->body);drop(&p->stream.data);sq_free(p);
+    drop(&p->body);drop(&p->stream.data);
+    if(p->retained.allocation){
+        /* Keep only the embedded owned uncertainty record. All caller-owned
+         * callback, scope and output pointers expire with original completion. */
+        p->complete=NULL;p->arg=NULL;p->scope=NULL;p->cursor=NULL;p->space=NULL;p->next=NULL;p->channel=NULL;
+        return;
+    }
+    sq_free(p);
 }
 static void async_sync_progress(stqr_client *c);
 static void async_sync_cancel(stqr_client *c,struct sq_channel *channel,int error);
 static void async_finish(stqr_client *c,struct sq_async *p,int error,int status,
                          void *data,size_t n,const stqr_info *info) {
     stqr_completion cb=p->complete;void *arg=p->arg;
+    stqr_request_owner saved_owner=c->completing_owner;
+    c->completing_owner.client=c->scope_client;c->completing_owner.owner=p->channel?p->channel->owner_id:0;
     if(p->scope) {
         memset(p->scope,0,sizeof(*p->scope));
         if(!error && p->channel==c->active && c->socket && p->sent_session &&
@@ -53,6 +219,7 @@ static void async_finish(stqr_client *c,struct sq_async *p,int error,int status,
     async_remove(c,p);async_free(p);
     if (cb) cb(arg,error,status,data,n,info);
     else sq_free(data);
+    c->completing_owner=saved_owner;
     async_sync_progress(c);
 }
 static void async_fail(stqr_client *c,struct sq_channel *channel,int error) {
@@ -76,8 +243,10 @@ static void async_fail(stqr_client *c,struct sq_channel *channel,int error) {
     for (i=0;i<64;i++)
         for (struct sq_async *p=c->async[i];p;p=p->next)
             if (p->channel==channel && (p->mutation || p->fire)) {
-                if (channel) channel->lost=1;
-                if (channel==c->active) c->durability_lost=1;
+                if(unknown_record(c,p)) {
+                    if (channel) channel->lost=1;
+                    if (channel==c->active) c->durability_lost=1;
+                }
             }
     if (channel==c->active && channel && c->durability_lost) channel->lost=1;
     async_sync_cancel(c,channel,error);
@@ -126,13 +295,16 @@ static int async_send(stqr_client *c,struct sq_async *p) {
         put(&wrapped,body->p,80);number(&wrapped,p->op,2);put(&wrapped,body->p+80,body->n-80);
         body=&wrapped;p->wire_op=0x118;
     }
+    stqr_request_owner owner;err=stqr_current_owner(c,&owner);if(err){drop(&wrapped);return err;}
     p->channel=c->active;p->sent_session=c->scope_session;
+    p->sent_node=c->node;p->sent_cluster=c->cluster;p->sent_process=c->process_boot;p->sent_epoch=c->write_epoch;p->sent_capabilities=c->capabilities;
     p->channel->submitted=p->sequence;
     err=message_send_tracked(c,p->fire?0:1,p->wire_op,p->id,body,&submitted);
     drop(&wrapped);save_channel(c);
     if(err) {
         if(!submitted)return err;
-        if(p->mutation)c->durability_lost=1;
+        p->transport_failed=1;
+        if(p->mutation&&unknown_record(c,p))c->durability_lost=1;
         return p->mutation?-EINPROGRESS:err;
     }
     return 0;
@@ -146,6 +318,7 @@ static int async_submit_scoped(stqr_client *c,unsigned op,struct buf *body,stqr_
     if(!cb && !fire)return -EINVAL;
     if(zero(id.bytes,16)) {err=stqr_request_id(&id);if(err)return err;}
     if(async_find(c,id.bytes))return -EBUSY;
+    err=unknown_admission(c,op,id,body,mutation);if(err){c->status=0;return err;}
     p=sq_alloc(sizeof(*p));if(!p)return -ENOMEM;
     p->id=id;p->object=object;p->op=op;p->mutation=mutation;p->fire=fire;
     p->offset=off;p->length=len;p->complete=cb;p->arg=arg;p->scope=scope;
@@ -157,9 +330,11 @@ static int async_submit_scoped(stqr_client *c,unsigned op,struct buf *body,stqr_
     }
     put(&p->body,body->p,body->n);
     if(p->body.err){err=p->body.err;async_free(p);return err;}
+    p->memory_cost=sizeof(*p)+p->body.cap;
+    if(p->mutation)c->mutation_bytes+=p->memory_cost;
     h=async_hash(id.bytes);p->next=c->async[h];c->async[h]=p;c->async_count++;
     err=async_send(c,p);
-    if(err){async_remove(c,p);async_free(p);}
+    if(err){async_remove(c,p);if(p->channel && (p->transport_failed || err==-EINPROGRESS || err==-EPIPE || err==-ECONNRESET || err==-ENOTCONN || err==-ETIMEDOUT)){broken(c);}async_free(p);}
     return err;
 }
 static int async_submit(stqr_client *c,unsigned op,struct buf *body,stqr_id id,
@@ -176,7 +351,7 @@ static int async_headers(stqr_client *c,struct sq_async *p,struct buf *m,int *st
         tags[i]=readvar(&headers);for(j=0;j<i;j++)if(tags[j]==tags[i])headers.err=-EPROTO;
         raw=readblob(&headers,&n);
         if(tags[i]==2 && (*status==301||*status==302) && !headers.err)headers.err=redirect_patch(c,raw,n);
-        if((tags[i]==48||tags[i]==49) && !headers.err){struct buf mark={.p=(stqr_u8 *)raw,.n=n};headers.err=tags[i]==48?observe_mark(c,&mark):confirm_mark(c,&mark);}
+        if((tags[i]==48||tags[i]==49) && !headers.err){struct buf mark={.p=(stqr_u8 *)raw,.n=n};headers.err=tags[i]==48?observe_mark(c,&mark):confirm_mark(c,&mark);mark.pos=0;if(!headers.err)headers.err=decode_mark(&mark,&p->receipt_mark);}
     }
     if(m->err||done(&headers)||*status<100||*status>599)return -EPROTO;
     return 0;
@@ -266,7 +441,7 @@ static int async_dispatch(stqr_client *c,unsigned kind,unsigned op,const stqr_u8
         stqr_commit_mark durable;
         err=decode_mark(m,&durable);
         if(!err && (memcmp(durable.boot.bytes,p->mark.boot.bytes,16) || durable.sequence<p->mark.sequence))err=-EPROTO;
-        if(!err)note_active(c,&durable);
+        if(!err){note_active(c,&durable);unknown_confirm(c,p->channel,&durable);}
     }
     else if(p->op==0x122){
         stqr_id boot={{0}};
@@ -289,8 +464,11 @@ static int async_dispatch(stqr_client *c,unsigned kind,unsigned op,const stqr_u8
                 if(!prefix_contains(c->detached_mark,c->detached_extra,covered.boot.bytes))note_active(c,&covered);
             }
         }
+        if(!err&&(c->capabilities&STQR_CAP_RESTART_RECONCILIATION)&&memcmp(boot.bytes,c->write_epoch.bytes,16))err=-EPROTO;
+        if(!err)unknown_cover(c,p->channel,p->cut,p->sent_session);
         async_retire_fire(c,p,!err,&err,&status);
     }
+    if(!err&&p->mutation)unknown_note_success(c,p);
     async_finish(c,p,err,status,data,n,(p->op==0x100||p->op==0x101||p->op==0x107||p->op==0x108||p->op==0x110||p->op==0x102||p->op==0x103)?&info:NULL);
     return 1;
 }
@@ -486,4 +664,15 @@ static int async_connection_sync_cut(stqr_client *c,stqr_completion cb,void *arg
 }
 int stqr_connection_sync_async(stqr_client *c,stqr_completion cb,void *arg) {
     return async_connection_sync_cut(c,cb,arg,c?c->async_sequence:0);
+}
+
+int stqr_reconcile_cas_async(stqr_client *c,stqr_id original,stqr_completion cb,void *arg) {
+    const stqr_u8 *image;size_t n;stqr_options options={0};struct sq_unknown *u;
+    if(!c||!cb||!references_accepted(c))return -EINVAL;
+    u=unknown_find(c,original);
+    if(!u)return -ENOENT;
+    if(!unknown_quiet(u,c->active))return -ESTALE;
+    int err=unknown_cas_image(u,&image,&n);if(err)return err;
+    options.request_id=original;options.accepted=1;options.has_length=1;options.length=n;
+    return stqr_cas_async(c,u->object,1,0,image,n,image,n,&options,cb,arg);
 }

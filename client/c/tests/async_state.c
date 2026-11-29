@@ -41,7 +41,7 @@ int policy_send(struct stqr_socket *socket,const void *data,size_t size) {
     unsigned op=(unsigned)readnum(&input,2);const stqr_u8 *id=take(&input,16);assert(op<512 && id);
     socket->calls[op]++;
     if(op==0x110&&socket->expect_retired_before_subscribe)assert(socket->calls[0x111]==(unsigned)socket->expect_retired_before_subscribe);
-    if(op==0x11b && socket->fail_space_send){drop(&input);return -EINTR;}
+    if(op==0x11b && socket->fail_space_send){drop(&input);return socket->fail_space_send==1?SQ_SEND_NOT_SUBMITTED:-EINTR;}
     if(kind==0){
         assert(op==5 || op==6 || op==0x118 || op==0x111 || op==0x114);
         if(op==0x111){assert(!zero(id,16));assert(input.n-input.pos==16);}
@@ -799,15 +799,15 @@ static void space_wait_does_not_hold_other_results(void) {
  assert(!stqr_async_pending(c));stqr_close(c);
  puts("C delayed STATFS allows independent GET and CAS completions without fences");
 }
-static void space_send_cancellation(bool asynchronous) {
+static void space_send_cancellation(bool asynchronous,bool definitely_unsent) {
  struct stqr_socket socket={.hold=1};stqr_client *c=space_client(&socket);
  struct result capacity={0},write={0};stqr_space space={.total=99};
  stqr_object_id object={{7}};stqr_options options={.accepted=1};options.request_id.bytes[0]=1;
  assert(!stqr_cas_async(c,object,1,0,"old!",4,"new!",4,&options,completed,&write));
- socket.fail_space_send=1;
+ socket.fail_space_send=definitely_unsent?1:2;
  int err=asynchronous?stqr_bucket_space_async(c,&space,completed,&capacity):stqr_bucket_space(c,&space);
  assert(err==-EINTR && space.total==99 && !capacity.called);
- if(asynchronous) {
+ if(definitely_unsent) {
   assert(!write.called && !c->durability_lost && c->socket && stqr_async_pending(c)==1);
   put(&socket.replies,socket.held.p,socket.held.n);drop(&socket.held);
   while(!write.called)assert(stqr_poll(c,0)>0);
@@ -816,7 +816,7 @@ static void space_send_cancellation(bool asynchronous) {
   assert(write.called && write.error==-EINPROGRESS && c->durability_lost && !c->socket);
  }
  stqr_close(c);
- printf("C STATFS cancellation async=%d preserves_pending_mutation=%d\n",asynchronous,asynchronous);
+ printf("C STATFS cancellation async=%d definite_unsent=%d preserves_pending_mutation=%d\n",asynchronous,definitely_unsent,definitely_unsent);
 }
 static void ordered_update_frame(struct stqr_socket *socket,stqr_id sid,unsigned cursor,char value) {
     struct buf body={0},wire={0};stqr_u8 digest[32],rid[16]={99},frame[4]={0x82,0};size_t h=2;
@@ -881,7 +881,8 @@ int main(void) {
     rejected_handshake();rejected_later_stream_frame(2);rejected_later_stream_frame(3);
     rejected_before_transport(0,SQ_SEND_NOT_SUBMITTED);rejected_before_transport(1,SQ_SEND_NOT_SUBMITTED);
     rejected_before_transport(0,-EINTR);rejected_before_transport(1,-EINTR);allocation_before_transport();
-    space_wait_does_not_hold_other_results();space_send_cancellation(false);space_send_cancellation(true);
+    space_wait_does_not_hold_other_results();space_send_cancellation(false,false);space_send_cancellation(true,false);
+    space_send_cancellation(false,true);space_send_cancellation(true,true);
     control_before_cas_reply(9);control_before_cas_reply(10);
     control_without_reply(0x89,1);control_without_reply(0x8a,1);
     control_without_reply(0x88,-ECONNRESET);control_without_reply(0x09,-EPROTO);

@@ -24,7 +24,7 @@ static int object_stat(struct ks_fs *f, stqr_object_id id, stqr_info *info)
         u64 epoch = rpc->reconnect_epoch;
         int status = 0;
         if (rpc->receive_started) {
-            struct ks_async_result result = {0};
+            struct ks_async_result result = {.client=rpc->client};
             init_completion(&result.done);
             err = stqr_stat_async(rpc->client, id, ks_async_completed, &result);
             mutex_unlock(&rpc->lock);
@@ -36,6 +36,7 @@ static int object_stat(struct ks_fs *f, stqr_object_id id, stqr_info *info)
             }
             sq_free(result.data);
             mutex_lock(&rpc->lock);
+            if(result.owner.owner)rpc->client->failed_owner=result.owner;
         } else {
             err = stqr_stat(rpc->client, id, info);
             status = stqr_status(rpc->client);
@@ -238,7 +239,7 @@ struct ks_edit_completion {
  const void *data;
  size_t size;
  u64 offset, epoch;
- bool full, submitted;
+ bool full, submitted, uncertain;
 };
 /* Independent REDO edits keep their request identity and exact bytes while a
  * node is temporarily unavailable. Re-entering the whole filesystem append
@@ -251,11 +252,18 @@ static int edit_submit(struct ks_fs *f, struct ks_edit_completion *job)
  int err;
  memset(&job->result, 0, sizeof(job->result));
  init_completion(&job->result.done);
+ job->result.client=rpc->client;
  job->rpc = rpc;
  job->submitted = false;
  for (;;) {
   job->epoch = rpc->reconnect_epoch;
-  if (job->options.absent && job->full)
+  if(job->uncertain){
+   /* Old execution is quiescent only after a verified process restart. Never
+    * replay an unconditional PUT over an intervening newer writer. */
+   err=job->full?stqr_reconcile_cas_async(rpc->client,job->options.request_id,
+                                        ks_async_completed,&job->result):-ESTALE;
+   if(err==-ENOENT)err=-ESTALE;
+  }else if (job->options.absent && job->full)
    err = stqr_cas_async(rpc->client, job->id, 1, 0, NULL, 0,
                         job->data, job->size, &job->options,
                         ks_async_completed, &job->result);
@@ -267,8 +275,9 @@ static int edit_submit(struct ks_fs *f, struct ks_edit_completion *job)
                                      job->data, job->size, &job->options,
                                      ks_async_completed, &job->result);
   if (!err) { job->submitted = true; break; }
+  if(err==-EINPROGRESS)job->uncertain=true;
   if (!ks_transport_retryable(NULL, err)) break;
-  err = ks_rpc_retry(f, rpc, job->epoch, 0);
+  err = ks_rpc_retry(f, rpc, job->epoch, err==-ENOBUFS?-ENOBUFS:0);
   if (err) break;
  }
  mutex_unlock(&rpc->lock);
@@ -282,7 +291,9 @@ static int edit_wait(struct ks_fs *f, struct ks_edit_completion *job)
   err = job->result.error;
   if (!(err == -EAGAIN ? job->result.status == 0 || job->result.status == 503 :
           ks_transport_retryable(NULL, err))) return err;
+  if(err==-EINPROGRESS)job->uncertain=true;
   mutex_lock(&job->rpc->lock);
+  if(job->result.owner.owner)job->rpc->client->failed_owner=job->result.owner;
   err = ks_rpc_retry(f, job->rpc, job->epoch, job->result.status);
   mutex_unlock(&job->rpc->lock);
   if (err) return err;
@@ -329,13 +340,15 @@ static int apply_edits(struct ks_fs *f, stqr_object_id tx, const struct buf *enc
 		ks_cache_forget(f, id);
         /* Accepted replies establish visibility and expose operation errors;
          * physical durability is requested only by the caller's sync. */
-        if(results && !remove &&
+        if(!remove && rpc->receive_started &&
            (stqr_capabilities(rpc->client)&STQR_CAP_CONNECTION_SYNC)) {
-            struct ks_edit_completion *job=&results[i];
+            struct ks_edit_completion local={0};
+            struct ks_edit_completion *job=results?&results[i]:&local;
             job->id=id;job->data=data;job->size=n;
             job->offset=off;job->full=full;job->options=opt;
             mutex_unlock(&rpc->lock);
             err=edit_submit(f,job);
+            if(!err&&!results){err=edit_wait(f,job);sq_free(job->result.data);}
             if(err)goto complete;
             continue;
         }
