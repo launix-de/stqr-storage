@@ -144,18 +144,9 @@ func (r *rangeManager) runPGWorker(group string, worker pgRebuildWorker) {
 		var err error
 		if ok {
 			ctx, cancel := context.WithCancel(s.ctx)
-			started := time.Now()
 			err = r.move(ctx, plan)
 			cancel()
 			if err == nil {
-				r.mu.Lock()
-				elapsed := time.Since(started)
-				if r.capacityMoveTime == 0 {
-					r.capacityMoveTime = elapsed
-				} else {
-					r.capacityMoveTime = (r.capacityMoveTime*3 + elapsed) / 4
-				}
-				r.mu.Unlock()
 				select {
 				case worker.wake <- struct{}{}:
 				default:

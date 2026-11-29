@@ -3,6 +3,8 @@ package server
 
 import (
 	"bytes"
+	"encoding/binary"
+	"hash/fnv"
 	"sort"
 	"time"
 
@@ -77,6 +79,99 @@ func (r *rangeManager) placementShapes(group string, descriptions []BucketDescri
 	return shapes, current, byBucket
 }
 
+// Metadata identity, never a planner query clock, determines trial order.
+func placementTargetSeed(group string, membership uint64, shapes []placementShape, current []client.RangeEntry, descriptions map[client.ID]BucketDescription) uint64 {
+	h := fnv.New64a()
+	h.Write([]byte(group))
+	var word [8]byte
+	add := func(n uint64) { binary.LittleEndian.PutUint64(word[:], n); h.Write(word[:]) }
+	add(membership)
+	for i, shape := range shapes {
+		h.Write(shape.bucket[:])
+		h.Write(shape.start[:])
+		add(uint64(shape.bits))
+		add(uint64(shape.copies))
+		entry := current[i]
+		add(entry.OwnerEpoch)
+		add(entry.PolicyVersion)
+		add(descriptions[shape.bucket].Revision)
+		for _, loc := range entry.Locations {
+			h.Write(loc.Node[:])
+			h.Write(loc.Volume[:])
+			add(uint64(loc.Class))
+			add(uint64(loc.Role))
+		}
+	}
+	return h.Sum64()
+}
+
+// An authoritative map count is known even when rate telemetry is absent.
+// Only existing online/policy-valid replicas reach this helper. Unknown rate
+// samples are never treated as idle destinations and cannot create new copies.
+func placementPrimaryRoleTarget(image *placementImage, shapes []placementShape, current []client.RangeEntry, descriptions map[client.ID]BucketDescription) (placementTarget, bool) {
+	bestRange, bestSlot := -1, -1
+	var bestGap uint64
+	for i, entry := range current {
+		if len(entry.Locations) < 2 {
+			continue
+		}
+		source := image.primaries[entry.Locations[0].Node]
+		for slot := 1; slot < len(entry.Locations); slot++ {
+			target := image.primaries[entry.Locations[slot].Node]
+			if source <= target || source-target <= 1 {
+				continue
+			}
+			gap := source - target
+			if bestRange >= 0 && (gap < bestGap || gap == bestGap &&
+				(i != bestRange || bytes.Compare(entry.Locations[slot].Node[:], current[bestRange].Locations[bestSlot].Node[:]) >= 0)) {
+				continue
+			}
+			bestRange, bestSlot, bestGap = i, slot, gap
+		}
+	}
+	if bestRange < 0 {
+		return placementTarget{}, false
+	}
+	locations := append([]client.Location(nil), current[bestRange].Locations...)
+	locations[0], locations[bestSlot] = locations[bestSlot], locations[0]
+	locations[0].Role, locations[bestSlot].Role = 0, 1
+	return placementTarget{shape: shapes[bestRange], description: descriptions[shapes[bestRange].bucket], locations: locations}, true
+}
+
+func (r *rangeManager) placementRequired(d BucketDescription, entry client.RangeEntry, copies int, eligible, pressured map[client.ID]bool) bool {
+	goal := d.Policy
+	if d.DesiredPolicy != nil {
+		goal = *d.DesiredPolicy
+	}
+	valid := len(entry.Locations) == copies && r.server.replicaSetSatisfies(goal, entry.Locations)
+	if len(entry.Locations) == 1 && entry.Locations[0].Volume == (client.ID{}) && d.DesiredPolicy == nil && copies == 1 {
+		valid = true
+	}
+	for _, loc := range entry.Locations {
+		if pressured[loc.Volume] || loc.Volume != (client.ID{}) && !eligible[loc.Volume] {
+			valid = false
+		}
+	}
+	if valid && len(entry.Locations) == 1 && entry.Locations[0].Volume == (client.ID{}) {
+		// Unbound authority has no physical Volume field. Check exact RAM
+		// aggregates for old/ineligible/draining stores as well as pressure;
+		// filtering through the new policy could hide the data needing a move.
+		scope := volume.AccountingRange{Bucket: newVolumeID(d.ID), Start: volume.ObjectID(entry.Start), PrefixBits: entry.PrefixBits}
+		for _, store := range r.server.quotaVolumes() {
+			id := client.ID(store.Identity().VolumeID)
+			if eligible[id] && !pressured[id] {
+				continue
+			}
+			totals, known, err := store.QueryAccountingRange(scope)
+			if err != nil || !known || totals.Ordinary.Records != 0 || totals.Imported.Records != 0 {
+				valid = false
+				break
+			}
+		}
+	}
+	return !valid || d.DesiredPolicy != nil && entry.PolicyVersion != goal.Version
+}
+
 // Compile this source's PG work into one shared capacity problem. Other source
 // owners retain their durable handoff authority; destination reservation still
 // rechecks live capacity and quota before accepting any of these decisions.
@@ -147,6 +242,24 @@ func (r *rangeManager) buildPlacementTargets(group string, descriptions []Bucket
 		pools[key], eligible[bucket] = ids, ids
 		poolVolumes[key], eligibleVolumes[bucket] = pins, pins
 	}
+	// Storage-access bytes include RAM, coordination and migration, not a
+	// measured hardware bottleneck. Healthy maps are incumbents, not permission
+	// to copy data. Keep the cheap mandatory/capacity checks live on every wake.
+	required := make([]bool, len(shapes))
+	anyRequired := false
+	for i, shape := range shapes {
+		required[i] = r.placementRequired(byBucket[shape.bucket], current[i], shape.copies, eligibleVolumes[shape.bucket], pressured)
+		anyRequired = anyRequired || required[i]
+	}
+	if !anyRequired {
+		// Spreading write authority among copies already present is not a
+		// payload-placement optimization. Repair only a count gap >1, one
+		// role at a time; ties retain the incumbent and require no scoring.
+		if target, ok := placementPrimaryRoleTarget(image, shapes, current, byBucket); ok {
+			result.targets = append(result.targets, target)
+		}
+		return result
+	}
 	// A node's total bucket usage is an upper bound on usage on any one of
 	// its volumes. Subtracting that bound is conservative for remote backing;
 	// it never lends another bucket's guarantee to this one.
@@ -203,22 +316,16 @@ func (r *rangeManager) buildPlacementTargets(group string, descriptions []Bucket
 		budgets[bucket] = subtractCapacity(goal.Limits.Absolute, totalUsage[bucket])
 	}
 	demands := make([]placementDemand, len(shapes))
-	required := make([]bool, len(shapes))
 	var options []placementOption
 	input := placementImproveInput{Work: make([]placementWorkload, len(shapes)), Horizon: 30, Cohorts: make(map[int][]placementCohort), Unbound: make([]bool, len(shapes))}
 	input.PrimaryLoads = make(map[client.ID]float64)
 	for node, count := range image.primaries {
 		input.PrimaryLoads[node] = float64(count) * (1 << 20)
 	}
-	seed := r.improveSequence.Add(1)
-	mixed := seed * 0x9e3779b97f4a7c15
-	mixed ^= mixed >> 29
-	mixed *= 0xbf58476d1ce4e5b9
-	mixed ^= mixed >> 31
+	mixed := placementTargetSeed(group, result.membership, shapes, current, byBucket)
 	for i, shape := range shapes {
 		input.Work[i].Read, input.Work[i].Write = r.rangeWorkload(rangeMetricKey{shape.bucket, shape.start, shape.bits})
 	}
-	weights := r.placementWeights(image, byBucket)
 	for i, shape := range shapes {
 		d, entry := byBucket[shape.bucket], current[i]
 		goal := d.Policy
@@ -237,13 +344,17 @@ func (r *rangeManager) buildPlacementTargets(group string, descriptions []Bucket
 				valid = false
 			}
 		}
-		required[i] = !valid || d.DesiredPolicy != nil && entry.PolicyVersion != goal.Version
+		// The mandatory preflight also covers pressured physical members of
+		// an unbound cohort, which has no concrete Volume field in the map.
+		if required[i] {
+			valid = false
+		}
 		// All scoring is based on maintained RAM accounting. Invalid placements
 		// and desired policies do not turn an optimization tick into inventory.
 		var cost uint64
 		var soleSource volume.ID
 		var retained map[volume.ID]uint64
-		measurement, measured := r.measuredPlacement(shape, entry, d, weights)
+		measurement, measured := r.measuredPlacement(shape, entry)
 		if measured {
 			cost, retained = measurement.cost, measurement.retained
 		} else if !valid {
@@ -279,7 +390,7 @@ func (r *rangeManager) buildPlacementTargets(group string, descriptions []Bucket
 			movement = addCapacity(movement, n)
 		}
 		read, write := input.Work[i].Read, input.Work[i].Write
-		input.Work[i] = placementWorkload{Physical: float64(movement), Read: read, Write: write, Growth: measurement.growth, Primary: entry.Locations[0].Node, Replicated: len(entry.Locations) > 1}
+		input.Work[i] = placementWorkload{Physical: float64(movement), Read: read, Write: write, Primary: entry.Locations[0].Node, Replicated: len(entry.Locations) > 1}
 		if unbound && valid {
 			key := volumeKey{r.node, client.ID{}}
 			virtual, exists := resourceIDs[key]
@@ -372,12 +483,29 @@ func (r *rangeManager) buildPlacementTargets(group string, descriptions []Bucket
 			}
 		}
 	}
-	input.BackgroundRead, input.BackgroundWrite = r.placementBackground(destinations)
+	// Only refine work the mandatory solver already selected. Preserve its
+	// exact copy/network budget and every untouched healthy range.
+	input.Movable = make([]bool, len(shapes))
+	input.LimitMoves = true
+	for i, ids := range solution.Assignments {
+		target := placementTarget{}
+		for _, option := range ids {
+			destination := destinations[options[option].Volume]
+			target.locations = append(target.locations, client.Location{Node: destination.node, Volume: destination.volume.ID})
+			input.CopyBudget = input.CopyBudget.add(placementAmount{lo: options[option].Move})
+			input.NetworkBudget = input.NetworkBudget.add(placementAmount{lo: input.Network[option]})
+		}
+		input.Movable[i] = required[i] || !placementTargetSatisfied(target, current[i])
+	}
+	var known bool
+	input.BackgroundRead, input.BackgroundWrite, known = r.placementBackgroundKnown(destinations)
 	budget := placementImproveBudget
 	if s.ioPriority.users.Load() > 0 {
 		budget = 5 * time.Millisecond
 	}
-	result.improvement = improvePlacement(s.ctx, demands, resources, options, budgets, &solution, input, budget, mixed)
+	if known {
+		result.improvement = improvePlacement(s.ctx, demands, resources, options, budgets, &solution, input, budget, mixed)
+	}
 	result.pending = len(solution.Pending)
 	for _, mandatory := range []bool{true, false} {
 		for _, i := range solution.Order {
