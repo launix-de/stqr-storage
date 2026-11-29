@@ -144,8 +144,9 @@ may rebuild the missing proofs; operations requiring them still fail closed.
 
 Accepted mutation and accounting-scope admission reserve space for the optional
 witness before publication. Capacity rejection leaves the previously accepted
-state intact. A failed Close reports no complete cut; it must not trigger a hidden
-fence or make the optional data a prerequisite for opening canonical storage.
+state intact. Callers must reject a failed Close before using its returned cut, even if its
+Complete field is set after successful submission. Failure must not trigger a
+hidden fence or make optional data a prerequisite for opening canonical storage.
 
 ## Filesystem and S3 behavior
 

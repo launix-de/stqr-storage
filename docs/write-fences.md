@@ -56,8 +56,9 @@ confirm a previous incarnation's client receipts.
 
 Admission reserves the optional witness space before publishing accepted writes
 or growing maintained accounting metadata. Insufficient headroom returns capacity
-backpressure without an automatic fence or partial publication. A Close I/O error
-produces no complete writeback fact and leaves canonical recovery available.
+backpressure without an automatic fence or partial publication. Callers must
+reject any Close error before using its writeback fact; the Complete flag alone
+is not usable coverage when the call failed. Canonical recovery remains available.
 Explicit administrative allocator operations and durable control/history records
 retain their separate protocol contracts.
 
