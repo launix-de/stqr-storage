@@ -1139,6 +1139,20 @@ static vm_fault_t ks_filemap_fault(struct vm_fault *vmf)
 		if ((vmf->flags & FAULT_FLAG_ALLOW_RETRY) &&
 		    (vmf->flags & FAULT_FLAG_RETRY_NOWAIT))
 			return VM_FAULT_RETRY;
+		if (fault_flag_allow_retry_first(vmf->flags)) {
+			/* Refresh can wait for metadata transport, writeback and inode
+			 * invalidation. Do not hold the process mmap/per-VMA lock across
+			 * that wait: unrelated mmap/brk work must remain runnable. Pin
+			 * the file first; the VMA may disappear as soon as we unlock.
+			 * Retry re-finds the mapping and checks permissions/errors. A
+			 * successful refresh clears stale flags, avoiding a second RPC.
+			 */
+			struct file *pinned = get_file(file);
+			release_fault_lock(vmf);
+			ks_revalidate_cache(pinned);
+			fput(pinned);
+			return VM_FAULT_RETRY;
+		}
 		err = ks_revalidate_cache(file);
 		if (err) {
 			if ((vmf->flags & FAULT_FLAG_ALLOW_RETRY) &&
