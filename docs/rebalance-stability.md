@@ -4,17 +4,25 @@ Optional rebalancing is admitted inside the existing placement rebuild phase.
 Initial placement, replica/class/policy repair, explicit drain, accepted durable
 handoffs and actual capacity pressure continue through the existing solver,
 reservation and transfer paths. They never wait for the optional-balance gate.
+When required repair is present, advisory ranking freezes untouched healthy
+ranges and cannot enlarge the baseline solver's exact copy/network budgets;
+optional optimization resumes after required repair has completed.
 
 ## Schmitt trigger and rest
 
 An optional candidate must improve the existing byte-equivalent objective after
 copy and network costs have already been charged. Entry requires a net gain of
 at least 20% of additional copied bytes; continuation requires 5%. Metadata-only
-changes use a 64 KiB admission scale. The beneficial signal
+optimization changes use a 64 KiB admission scale. Existing-replica primary
+authority repair remains a separate metadata-only step: it reduces an exact
+primary-count gap greater than one without copying payload or inferring rates
+from missing telemetry. The beneficial signal
 must persist for nine seconds before entry. Small gains, interrupted signals,
 reversed directions and invalid scores cannot arm the gate. Equivalent target
 volumes can vary without starving progress on large pools. A membership change
-starts a new observation period. Proposal scoring
+starts a new observation period. Missing source frames reset optional admission; unavailable measurements
+never become idle destinations. Rest, unknown telemetry and proposal cadence
+are checked before constructing an optional measurement/solver graph. Scoring
 runs at most once per three-second measurement interval per placement group.
 
 There is at most one newly admitted optional transfer per source node, shared
