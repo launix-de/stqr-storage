@@ -472,15 +472,41 @@ static int async_dispatch(stqr_client *c,unsigned kind,unsigned op,const stqr_u8
     async_finish(c,p,err,status,data,n,(p->op==0x100||p->op==0x101||p->op==0x107||p->op==0x108||p->op==0x110||p->op==0x102||p->op==0x103)?&info:NULL);
     return 1;
 }
-int stqr_object_reference_async(stqr_client *c,stqr_object_id target,stqr_id token,unsigned action,stqr_completion cb,void *arg) {
-    static const char domain[]="STQR object references v1";
-    stqr_object_id root;stqr_id rid={{0}};struct buf b={0};int err;
-    if(!c||!cb||action>5||zero(token.bytes,16))return -EINVAL;
-    if(!(c->capabilities&STQR_CAP_OBJECT_REFERENCES))return -EOPNOTSUPP;
-    if(c->accepted_references && !references_accepted(c))return -EOPNOTSUPP;
-    err=sq_hash(256,domain,sizeof(domain)-1,root.bytes);if(err)return err;
-    reference(c,&b,root);put(&b,target.bytes,32);number(&b,action,1);put(&b,token.bytes,16);
-    err=async_submit(c,0x121,&b,rid,root,1,0,0,0,cb,arg);drop(&b);return err;
+int stqr_object_reference_async(stqr_client *c, stqr_object_id target, stqr_id token,
+                                unsigned action, stqr_completion cb, void *arg)
+{
+    static const char domain[] = "STQR object references v1";
+    stqr_object_id root;
+    stqr_id rid = {{0}};
+    struct buf b = {0};
+    int err;
+    if (!c || !cb || action > 5 || zero(token.bytes, 16))
+        return -EINVAL;
+    err = sq_hash(256, domain, sizeof(domain) - 1, root.bytes);
+    if (err)
+        return err;
+    reference(c, &b, root);
+    /* Route before checking the actual owner's negotiated capabilities. */
+    if (b.err) {
+        err = b.err;
+        goto out;
+    }
+    if (!c->socket) {
+        err = -ENOTCONN;
+        goto out;
+    }
+    if (!(c->capabilities & STQR_CAP_OBJECT_REFERENCES) ||
+        (c->accepted_references && !references_accepted(c))) {
+        err = -EOPNOTSUPP;
+        goto out;
+    }
+    put(&b, target.bytes, 32);
+    number(&b, action, 1);
+    put(&b, token.bytes, 16);
+    err = async_submit(c, 0x121, &b, rid, root, 1, 0, 0, 0, cb, arg);
+out:
+    drop(&b);
+    return err;
 }
 int stqr_delete_async(stqr_client *c,stqr_object_id id,const stqr_options *o,stqr_completion cb,void *arg) {
     struct buf b={0};int err;if(!c||!o||!cb)return -EINVAL;

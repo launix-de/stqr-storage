@@ -1131,29 +1131,51 @@ int stqr_owner_reconnect_finish(stqr_client *c,stqr_owner_reconnect *p) {
     }
     stqr_owner_reconnect_cancel(p);return err;
 }
-static int object_reference(stqr_client *c, stqr_object_id target, stqr_id token, unsigned action) {
-    static const char domain[]="STQR object references v1";
+static int object_reference(stqr_client *c, stqr_object_id target, stqr_id token, unsigned action)
+{
+    static const char domain[] = "STQR object references v1";
     stqr_object_id root;
     stqr_id request_id;
-    struct buf body={0}, result={0};
+    struct buf body = {0}, result = {0};
     int err;
-    if (!c || !c->socket) return -ENOTCONN;
-    if (!(c->capabilities & STQR_CAP_OBJECT_REFERENCES)) return -EOPNOTSUPP;
-    if (c->accepted_references && !references_accepted(c)) return -EOPNOTSUPP;
-    if (zero(token.bytes,sizeof(token.bytes))) return -EINVAL;
-    err=sq_hash(256,domain,sizeof(domain)-1,root.bytes);
-    if (err) return err;
-    err=stqr_request_id(&request_id);
-    if (err) return err;
-    reference(c,&body,root);
-    put(&body,target.bytes,sizeof(target.bytes));
-    number(&body,action,1);put(&body,token.bytes,sizeof(token.bytes));
-    err=request(c,0x121,&body,request_id,1,&result,NULL);
-    if (!err) {
-        if (readnum(&result,1)!=1) result.err=-EPROTO;
-        err=done(&result);
+    if (!c)
+        return -ENOTCONN;
+    if (zero(token.bytes, sizeof(token.bytes)))
+        return -EINVAL;
+    err = sq_hash(256, domain, sizeof(domain) - 1, root.bytes);
+    if (err)
+        return err;
+    err = stqr_request_id(&request_id);
+    if (err)
+        return err;
+    reference(c, &body, root);
+    /* Capabilities belong to the mapped owner socket selected above, not an
+     * unrelated active owner (or an unnegotiated closed route slot). */
+    if (body.err) {
+        err = body.err;
+        goto out;
     }
-    drop(&body);drop(&result);
+    if (!c->socket) {
+        err = -ENOTCONN;
+        goto out;
+    }
+    if (!(c->capabilities & STQR_CAP_OBJECT_REFERENCES) ||
+        (c->accepted_references && !references_accepted(c))) {
+        err = -EOPNOTSUPP;
+        goto out;
+    }
+    put(&body, target.bytes, sizeof(target.bytes));
+    number(&body, action, 1);
+    put(&body, token.bytes, sizeof(token.bytes));
+    err = request(c, 0x121, &body, request_id, 1, &result, NULL);
+    if (!err) {
+        if (readnum(&result, 1) != 1)
+            result.err = -EPROTO;
+        err = done(&result);
+    }
+out:
+    drop(&body);
+    drop(&result);
     return err;
 }
 int stqr_object_pin(stqr_client *c, stqr_object_id target, stqr_id token) { return object_reference(c,target,token,0); }
