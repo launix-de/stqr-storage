@@ -578,12 +578,8 @@ func (t *transaction) projectRangeAccounting() (accountingRangeProjection, error
 				continue
 			}
 			root := AccountingRange{Bucket: record.key.Bucket}
-			if a.rows[root] == nil {
-				row := a.add(root)
-				a.setKnown(row, t.v.accounting != nil && t.v.accounting[root.Bucket].records == 0)
-			}
 			var failure error
-			a.matching(record.key, func(r AccountingRange, row *accountingRangeState) {
+			apply := func(r AccountingRange, row *accountingRangeState) {
 				if failure != nil {
 					return
 				}
@@ -604,7 +600,14 @@ func (t *transaction) projectRangeAccounting() (accountingRangeProjection, error
 					}
 				}
 				out[r] = projected
-			})
+			}
+			// Projection is speculative until quota/admission and WAL capacity
+			// pass. An absent bucket root must never enter the live index here.
+			if a.rows[root] == nil {
+				synthetic := accountingRangeState{known: t.v.accounting != nil && t.v.accounting[root.Bucket].records == 0}
+				apply(root, &synthetic)
+			}
+			a.matching(record.key, apply)
 			if failure != nil {
 				return nil, failure
 			}
@@ -625,7 +628,7 @@ func (v *Volume) publishRangeAccounting(p accountingRangeProjection) {
 		return
 	}
 	for r, projected := range p {
-		row := v.rangeAccounting.rows[r]
+		row := v.rangeAccounting.add(r)
 		v.rangeAccounting.setKnown(row, projected.known)
 		row.totals, row.sequence = projected.totals, projected.sequence
 	}

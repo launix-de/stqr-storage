@@ -578,7 +578,7 @@ func (t *transaction) commitReserved(useGuaranteed bool, allowance, guaranteedAl
 			}
 		}
 
-		if err := t.v.deferred.publishStaging(t, t.v.projectedWritebackAccountingBytes(accounts, owned), protected); err != nil {
+		if err := t.v.deferred.publishStaging(t, t.v.projectedWritebackAccountingBytes(accounts, owned, rangeProjection), protected); err != nil {
 			return err
 		}
 		t.v.sb = t.sb

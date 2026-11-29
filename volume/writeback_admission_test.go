@@ -478,3 +478,90 @@ func TestOptionalWritebackUnknownTelemetryBootstrapFailurePreservesExactQuota(t 
 		t.Fatal("unsupported split invented knownzero", known, e)
 	}
 }
+
+func TestOptionalWritebackRejectedNewBucketsCannotConsumeAdmittedWitness(t *testing.T) {
+	d := &writebackTestIO{crashIO: newCrash(4 << 20)}
+	v, e := Format(d, FormatOptions{Class: SSD})
+	if e != nil {
+		t.Fatal(e)
+	}
+	cfg := AccountingOptions{CachePath: t.TempDir() + "/counters"}
+	if ready, e := v.ConfigureAccounting(cfg); e != nil || !ready {
+		t.Fatal(ready, e)
+	}
+	payload := bytes.Repeat([]byte{55}, (4<<20)-(192<<10))
+	if _, e = testPut(v, testKey(1), payload, Options{Accepted: true}); e != nil {
+		t.Fatal(e)
+	}
+	rows, known := len(v.rangeAccounting.rows), v.rangeAccounting.knownRows
+	quota := accountingUsage(t, v)
+	header := v.Header()
+	arena := v.deferred.journal
+	cfg.Admission = func(StorageChange) (uint64, error) { return 0, ErrFull }
+	if ready, e := v.ConfigureAccounting(cfg); e != nil || !ready {
+		t.Fatal(ready, e)
+	}
+	for i := 0; i < 2000; i++ {
+		key := testKey(2)
+		key.Bucket = testID(uint64(10000 + i))
+		if _, e = testPut(v, key, []byte("rejected"), Options{Accepted: true}); !errors.Is(e, ErrFull) {
+			t.Fatal(i, e)
+		}
+	}
+	if len(v.rangeAccounting.rows) != rows || v.rangeAccounting.knownRows != known || v.Header() != header || v.deferred.journal != arena || !reflect.DeepEqual(accountingUsage(t, v), quota) {
+		t.Fatal("rejected writes published speculative roots/quota/reservations")
+	}
+	syncs := d.syncs
+	fact, e := v.CloseWithWritebackToken(ID{9})
+	if e != nil || !fact.Complete || d.syncs != syncs {
+		t.Fatal("rejected roots consumed admitted writeback", fact, e)
+	}
+	r, e := Open(d, OpenOptions{})
+	if e != nil {
+		t.Fatal(e)
+	}
+	mustGet(t, r, testKey(1), payload)
+}
+
+func TestOptionalWritebackProjectedRootBudgetIncludesUnpublishedKnownRows(t *testing.T) {
+	d := &writebackTestIO{crashIO: newCrash(4 << 20)}
+	v, e := Format(d, FormatOptions{Class: SSD})
+	if e != nil {
+		t.Fatal(e)
+	}
+	cfg := AccountingOptions{CachePath: t.TempDir() + "/counters"}
+	if ready, e := v.ConfigureAccounting(cfg); e != nil || !ready {
+		t.Fatal(ready, e)
+	}
+	// Use the exact serialized cut as an independent budget oracle.
+	key := testKey(1)
+	if _, e = testPut(v, key, []byte("first new bucket"), Options{Accepted: true}); e != nil {
+		t.Fatal(e)
+	}
+	// Compare a later new bucket's projected witness with the exact aggregate
+	// encoding after publication. The predictive amount must cover its new root.
+	beforeRows := len(v.rangeAccounting.rows)
+	beforeKnown := v.rangeAccounting.knownRows
+	nextKey := testKey(2)
+	nextKey.Bucket = ID{9}
+	if _, e = testPut(v, nextKey, []byte("next new bucket"), Options{Accepted: true}); e != nil {
+		t.Fatal(e)
+	}
+	if len(v.rangeAccounting.rows) != beforeRows+1 || v.rangeAccounting.knownRows != beforeKnown+1 {
+		t.Fatal("committed root not published exactly once")
+	}
+	_, encoded, e := v.encodeAccountingCheckpointCacheLocked()
+	if e != nil {
+		t.Fatal(e)
+	}
+	// A withheld root contributes one serialized range entry independently of the
+	// two exact quota-map entries already present in the projected bucket maps.
+	root := AccountingRange{Bucket: nextKey.Bucket}
+	row := *v.rangeAccounting.rows[root]
+	v.rangeAccounting.setKnown(v.rangeAccounting.rows[root], false)
+	delete(v.rangeAccounting.rows, root)
+	budget := v.projectedWritebackAccountingBytes(v.accounting, v.owned, accountingRangeProjection{root: row})
+	if budget < uint64(len(encoded)) {
+		t.Fatal("unpublished root missing from predictive witness", budget, len(encoded))
+	}
+}

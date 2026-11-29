@@ -390,11 +390,25 @@ func (v *Volume) restoreOptionalCandidate(anchor []byte) (err error) {
 // projectedWritebackAccountingBytes is an O(1) upper bound on the maintained
 // aggregate cache. Unknown range rows may be omitted by the eventual encoder,
 // so charging every registered row is conservative without scanning it.
-func (v *Volume) projectedWritebackAccountingBytes(all, owned map[ID]bucketAllocation) uint64 {
+func (v *Volume) projectedWritebackAccountingBytes(all, owned map[ID]bucketAllocation, projections ...accountingRangeProjection) uint64 {
 	if !v.accountReady.Load() {
 		return 0
 	}
-	return v.writebackAccountingSnapshotBytes(all, owned, v.rangeAccounting)
+	bytes := v.writebackAccountingSnapshotBytes(all, owned, v.rangeAccounting)
+	if bytes != 0 && v.rangeAccounting != nil && !v.rangeAccounting.cacheUnknown {
+		for _, projection := range projections {
+			for r, next := range projection {
+				row := v.rangeAccounting.rows[r]
+				known := row != nil && row.known
+				if next.known && !known {
+					bytes += accountingRangeCacheEntry
+				} else if !next.known && known {
+					bytes -= accountingRangeCacheEntry
+				}
+			}
+		}
+	}
+	return bytes
 }
 func (v *Volume) writebackAccountingSnapshotBytes(all, owned map[ID]bucketAllocation, ranges *accountingRangeIndex) uint64 {
 	if v.accountCachePath == "" || !v.accountManaged.Load() || all == nil || owned == nil || !v.accountOwnerKnown {
