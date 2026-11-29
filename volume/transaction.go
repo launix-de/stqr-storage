@@ -77,6 +77,11 @@ func (t *transaction) readOnlyPage(off uint64) ([]byte, error) {
 	if err != nil || local {
 		return page, err
 	}
+	// A physical device may end partway through an aligned page. Preserve the
+	// existing owned, zero-padded tail read; complete pages can be borrowed.
+	if off%PageSize == 0 && off < t.v.limit && PageSize > t.v.limit-off {
+		return t.v.readPage(off)
+	}
 	return t.v.readOnlyPage(off)
 }
 

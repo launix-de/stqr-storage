@@ -300,3 +300,60 @@ func TestTransactionProjectionUnsupportedFallbackAndSpillErrors(t *testing.T) {
 		t.Fatal("failed transaction spill silently fell back to baseline")
 	}
 }
+
+type projectionPartialDevice struct {
+	VolumeIO
+	size int64
+}
+
+func (d *projectionPartialDevice) Size() (int64, error) { return d.size, nil }
+
+func TestTransactionProjectionPartialPhysicalTail(t *testing.T) {
+	// Public NewMemory/Grow deliberately align sizes. Format/Rescan also accept
+	// raw/custom devices whose actual size ends inside the final4KiB page.
+	memory, err := NewMemory(16 << 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	device := &projectionPartialDevice{VolumeIO: memory, size: (8 << 20) + 17}
+	v, err := Format(device, FormatOptions{Class: SSD})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	check := func(off uint64, length int) {
+		t.Helper()
+		pattern := bytes.Repeat([]byte{0x6d}, PageSize)
+		if _, err := memory.WriteAt(pattern, int64(off)); err != nil {
+			t.Fatal(err)
+		}
+		v.mu.Lock()
+		defer v.mu.Unlock()
+		tx := v.transaction()
+		defer tx.close()
+		view := projectionReadView(tx)
+		full, err := tx.readOnlyPage(off)
+		if err != nil {
+			t.Fatal("partial physical tail rejected", err)
+		}
+		if len(full) != PageSize || !bytes.Equal(full[:length], pattern[:length]) || !bytes.Equal(full[length:], make([]byte, PageSize-length)) {
+			t.Fatal("partial tail not zero padded")
+		}
+		got, n, _, err := view.visibleRegion(off, length)
+		if err != nil || n != length || !bytes.Equal(got, pattern[:length]) {
+			t.Fatal("read projection lost physical tail", n, err)
+		}
+		if _, _, _, err := view.visibleRegion(off, length+1); !errors.Is(err, ErrCorrupt) {
+			t.Fatal("projection exposed bytes beyond physical limit", err)
+		}
+		if _, err := view.rawTreePage(off); !errors.Is(err, ErrCorrupt) {
+			t.Fatal("partial physical tail accepted as complete Btree page", err)
+		}
+	}
+	check(8<<20, 17)
+	device.size = (9 << 20) + 23
+	if size, err := v.Rescan(); err != nil || size != uint64(device.size) {
+		t.Fatal("adopt partial raw growth", size, err)
+	}
+	check(9<<20, 23)
+}
