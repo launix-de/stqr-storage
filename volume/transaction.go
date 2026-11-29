@@ -559,12 +559,12 @@ func (t *transaction) commitReserved(useGuaranteed bool, allowance, guaranteedAl
 	}
 	if t.v.staging != nil {
 		if t.acceptedPages != nil {
-			if err := t.acceptedPages.each(func(off uint64, _ byte, p []byte) error { return t.v.stageWrite(p, off) }); err != nil {
+			if err := t.acceptedPages.each(func(off uint64, _ byte, p []byte) error { return t.v.stageOwnedPage(p, off) }); err != nil {
 				return err
 			}
 		}
 		for off := range t.pages {
-			if err := t.v.stageWrite(t.pages[off], off); err != nil {
+			if err := t.v.stageOwnedPage(t.pages[off], off); err != nil {
 				return err
 			}
 		}
@@ -573,7 +573,7 @@ func (t *transaction) commitReserved(useGuaranteed bool, allowance, guaranteedAl
 			if err != nil {
 				return err
 			}
-			if err = t.v.stageWrite(page, off); err != nil {
+			if err = t.v.stageOwnedPage(page, off); err != nil {
 				return err
 			}
 		}
