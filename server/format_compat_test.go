@@ -173,7 +173,11 @@ func TestFormatCompatibilityFixture(t *testing.T) {
 				t.Fatal(err)
 			}
 			_, info, found, err := b.selectVolume(b.Describe(), volume.Key{Bucket: b.ID(), Object: volume.ObjectID(c.Object)}, volume.ID{}, false)
-			if err != nil || !found || !info.Deleted {
+			// Cooperative DELETE may reclaim its marker once no copy needs it.
+			// Only the explicit native-retention case promises a physical record;
+			// every case already checked public NotFound above.
+			purged := errors.Is(err, volume.ErrNotFound) && !found && c.Request == (client.RequestID{})
+			if !purged && (err != nil || !found || !info.Deleted || info.Length != 0) {
 				t.Fatal("retained tombstone changed", info, err)
 			}
 		}
@@ -251,6 +255,21 @@ func seedFormatFixture(t *testing.T, ctx context.Context, s *Server, dial func(s
 			t.Fatal(err)
 		}
 		m.Cases = append(m.Cases, formatCase{Kind: "deleted", Bucket: bucket, Codec: codec, Name: "tombstone", Object: oid})
+		// Exercise retained native tombstones independently of cooperative
+		// WebSocket deletion, which intentionally releases historical results.
+		oid = client.ObjectID{5}
+		if _, err := c.Put(ctx, oid, []byte("retained deletion"), client.PutOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		b, err := s.Bucket(newVolumeID(bucket))
+		if err != nil {
+			t.Fatal(err)
+		}
+		retained := client.NewRequestID()
+		if err := b.Delete(ctx, quotaPrincipal(t, s), volume.ObjectID(oid), volume.Options{RequestID: volume.ID(retained)}); err != nil {
+			t.Fatal(err)
+		}
+		m.Cases = append(m.Cases, formatCase{Kind: "deleted", Bucket: bucket, Codec: codec, Name: "retained-tombstone", Object: oid, Request: retained})
 		if codec == "raw" {
 			for i := range m.Cases {
 				if m.Cases[i].Bucket == bucket {
