@@ -13,13 +13,13 @@ struct sq_channel {
     char host[256], authority[272];
     unsigned port;
     stqr_id runtime;
-    stqr_u64 capabilities, used, submitted;
+    stqr_u64 capabilities, used, submitted, scope_session;
     stqr_commit_mark pending, synced, detached;
     struct sq_prefix *detached_extra; unsigned detached_count;
     int lost;
     unsigned reply_waiters;
 };
-struct sq_binding { struct sq_binding *next, *retire_next, **retire_prev; stqr_id id; struct sq_channel *channel; };
+struct sq_binding { struct sq_binding *next, *retire_next, **retire_prev; stqr_id id; struct sq_channel *channel; stqr_u64 scope_session; };
 struct sq_route {
     struct sq_route *child[2];
     char endpoint[512];
@@ -44,7 +44,8 @@ struct stqr_client {
  char bucket_selector[261];
     size_t authorization_len;
     unsigned port, timeout;
-    stqr_id bucket, runtime, lease;
+    stqr_id bucket, runtime, lease, scope_client;
+    stqr_u64 scope_sequence, scope_session;
     int status, accepted_references;
     stqr_u64 capabilities;
     stqr_update_handler update;
@@ -306,13 +307,13 @@ static void save_channel(stqr_client *c) {
     if (!s) return;
     s->socket=c->socket; memcpy(s->host,c->host,sizeof(s->host));
     memcpy(s->authority,c->authority,sizeof(s->authority)); s->port=c->port;
-    s->runtime=c->runtime; s->capabilities=c->capabilities;
+    s->runtime=c->runtime; s->capabilities=c->capabilities; s->scope_session=c->scope_session;
     s->pending=c->pending_mark; s->synced=c->synced_mark; s->detached=c->detached_mark; s->detached_extra=c->detached_extra; s->detached_count=c->detached_count; s->lost=c->durability_lost;
 }
 static void load_channel(stqr_client *c,struct sq_channel *s) {
     c->active=s; c->socket=s->socket; memcpy(c->host,s->host,sizeof(c->host));
     memcpy(c->authority,s->authority,sizeof(c->authority)); c->port=s->port;
-    c->runtime=s->runtime; c->capabilities=s->capabilities;
+    c->runtime=s->runtime; c->capabilities=s->capabilities; c->scope_session=s->scope_session;
     c->pending_mark=s->pending; c->synced_mark=s->synced; c->detached_mark=s->detached; c->detached_extra=s->detached_extra; c->detached_count=s->detached_count; c->durability_lost=s->lost;
     s->used=++c->channel_clock;
 }
@@ -338,6 +339,23 @@ static struct sq_binding **binding_slot(stqr_client *c,stqr_id id) {
 /* A definitely unsent retirement still owns its server subscription. Reuse
  * its binding as an intrusive pending node; never allocate a tombstone/history.
  * Both indexes are unlinked together on emission or actual owner teardown. */
+/* Same-client, same live subscription-owner socket; capabilities from an
+ * unrelated active owner cannot certify ordering for this descriptor. */
+int stqr_subscription_ordered(stqr_client *c,stqr_id sid) {
+    struct sq_binding *b;struct sq_channel *owner;stqr_u64 caps,session;
+    if(!c || !(b=*binding_slot(c,sid)) || b->retire_prev || !(owner=b->channel))return 0;
+    caps=owner==c->active?c->capabilities:owner->capabilities;
+    session=owner==c->active?c->scope_session:owner->scope_session;
+    return (owner==c->active?c->socket:owner->socket) && session && b->scope_session==session &&
+           (caps&STQR_CAP_ORDERED_MUTATION_PUSH)!=0 && !zero(c->scope_client.bytes,16);
+}
+int stqr_subscription_scope_matches(stqr_client *c,stqr_id sid,const stqr_transport_scope *scope) {
+    struct sq_binding *b;
+    if(!scope || !scope->session || !stqr_subscription_ordered(c,sid) ||
+       memcmp(scope->client.bytes,c->scope_client.bytes,16))return 0;
+    b=*binding_slot(c,sid);
+    return b->scope_session==scope->session;
+}
 static void unlink_binding(stqr_client *c,struct sq_binding **at) {
     struct sq_binding *b=*at;(void)c;
     *at=b->next;
@@ -461,6 +479,13 @@ static int handshake(stqr_client *c) {
         line = next;
     }
     err = accept && protocol && upgrade && connection && !zero(c->bucket.bytes,16) ? 0 : -EPROTO;
+    if (!err) {
+        /* Every handshake has a fresh lifetime, including endpoint-slot reuse.
+         * Nonce + monotonic per-client counter avoids socket-address ABA. A
+         * saturated counter disables optimistic scope, never aliases a past one. */
+        if (zero(c->scope_client.bytes,16)) memcpy(c->scope_client.bytes,random,16);
+        c->scope_session=c->scope_sequence==~(stqr_u64)0?0:++c->scope_sequence;
+    }
 out:
     sq_secret_free(request, capacity); sq_free(headers); return err;
 }
@@ -907,7 +932,7 @@ static int reconnect_active(stqr_client *c) {
     if (!err) err = handshake(c);
     if (err) { broken(c); return err; }
     c->status = 0;
-    number(&body, 2, 2); number(&body, 2, 2); number(&body, STQR_CAP_DURABILITY|STQR_CAP_OBJECT_REFERENCES|STQR_CAP_CONNECTION_SYNC|STQR_CAP_ACCEPTED_REFERENCES|STQR_CAP_ACCEPTED_STREAMS, 8); blob(&body, "stqr-c", 6);
+    number(&body, 2, 2); number(&body, 2, 2); number(&body, STQR_CAP_DURABILITY|STQR_CAP_OBJECT_REFERENCES|STQR_CAP_CONNECTION_SYNC|STQR_CAP_ACCEPTED_REFERENCES|STQR_CAP_ACCEPTED_STREAMS|STQR_CAP_ORDERED_MUTATION_PUSH, 8); blob(&body, "stqr-c", 6);
     err = request(c, 1, &body, id, 0, &result, NULL);
     if (!err) {
         if (readnum(&result, 2) != 2) result.err = -EPROTO;
@@ -1241,7 +1266,7 @@ int stqr_subscribe(stqr_client *c, stqr_object_id id, stqr_id sid,
         struct sq_binding *binding=sq_alloc(sizeof(*binding));
         if (!binding) err=-ENOMEM;
         else { unsigned slot=binding_bucket(sid);
-            binding->id=sid; binding->channel=c->active;
+            binding->id=sid; binding->channel=c->active; binding->scope_session=c->scope_session;
             binding->next=c->bindings[slot]; c->bindings[slot]=binding; }
     }
     if (!err) { *data = stream.data.p; *actual = stream.data.n; stream.data.p = NULL; }
