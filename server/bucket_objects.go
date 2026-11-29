@@ -1168,7 +1168,9 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 		moving := false
 		if s.scopes != nil {
 			s.scopes.mu.Lock()
-			for _, txn := range s.scopes.txns {
+			// Completed migration history is not a deletion dependency. Use
+			// the replay-maintained active bucket index, as ordinary I/O does.
+			for _, txn := range s.scopes.activeBucketLocked(b.ID()) {
 				if s.scopes.active(txn) && txn.plan.Before.Bucket == client.ID(b.ID()) && txn.plan.contains(id) {
 					moving = true
 					break
