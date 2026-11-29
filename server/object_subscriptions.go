@@ -377,10 +377,8 @@ func (s *Server) executeObjectSubscription(m client.Message, ws *wsSession, p pr
 		}()
 	}
 
-	desc := op.bucket.storageDescription()
 	key := volume.Key{Bucket: op.bucket.ID(), Object: op.object}
-	v, prior, _, err := op.bucket.selectVolume(desc, key, volume.ID{}, false)
-	var h *volume.Handle
+	v, h, desc, prior, err := op.bucket.openSelectedRead(withMembershipRead(ctx), p, op.object)
 	var inherited *cowSnapshot
 	var info volume.Info
 	if errors.Is(err, volume.ErrNotFound) && len(desc.ClonePeers) > 0 {
@@ -397,11 +395,9 @@ func (s *Server) executeObjectSubscription(m client.Message, ws *wsSession, p pr
 		if err != nil {
 			return nil, 0, op.bucket.absenceError(op.object, prior, err)
 		}
-		h, err = v.Open(false)
-		if err != nil {
-			return nil, 0, err
-		}
 		defer h.Close()
+		// Subscriptions register only at the write owner, even though the shared
+		// read selector also permits ordinary GET snapshots from replicas.
 		if err = s.checkObjectBinding(ctx, key.Bucket, key.Object); err != nil {
 			return nil, 0, err
 		}
