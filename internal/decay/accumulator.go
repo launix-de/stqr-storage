@@ -58,8 +58,8 @@ func (a *Accumulator) Add(amount int64) bool {
 }
 
 // Tick closes the current interval, including idle intervals. The first call
-// establishes the start and preserves pending amounts. Unknown prehistory does
-// not seed the mean with zero. Subsequent means use the actual elapsed time:
+// establishes the start and preserves pending amounts. The mean starts at zero;
+// every completed interval, including the first and idle intervals, uses:
 // alpha = 1 - exp(-ln(2) * elapsed / halfLife).
 func (a *Accumulator) Tick(now time.Time, halfLife time.Duration) bool {
 	if now.IsZero() {
@@ -80,12 +80,8 @@ func (a *Accumulator) Tick(now time.Time, halfLife time.Duration) bool {
 	a.last = a.current.Swap(0)
 	a.interval = now.Sub(a.switched)
 	rate := float64(a.last) / a.interval.Seconds()
-	if !a.known {
-		a.average = rate
-	} else {
-		alpha := -math.Expm1(-math.Ln2 * a.interval.Seconds() / halfLife.Seconds())
-		a.average += alpha * (rate - a.average)
-	}
+	alpha := -math.Expm1(-math.Ln2 * a.interval.Seconds() / halfLife.Seconds())
+	a.average += alpha * (rate - a.average)
 	a.switched, a.known = now, true
 	return true
 }

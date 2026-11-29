@@ -22,8 +22,9 @@ func TestStatisticsRangeSampling(t *testing.T) {
 	m.addTraffic(100, 200)
 	m.sample(start.Add(10*time.Second), time.Minute)
 	read, write := m.workload()
-	if read != 10 || write != 20 {
-		t.Fatal("initial measured rate must not ramp from zero", read, write)
+	want := 10 * (1 - math.Exp2(-10.0/60))
+	if math.Abs(read-want) > 1e-10 || math.Abs(write-2*want) > 1e-10 {
+		t.Fatal("first interval did not use configured weighting", read, write, want)
 	}
 	m.addTraffic(100, 0)
 	m.sample(start.Add(10500*time.Millisecond), time.Minute)
@@ -32,7 +33,7 @@ func TestStatisticsRangeSampling(t *testing.T) {
 	}
 	m.sample(start.Add(70*time.Second), time.Minute)
 	r, w := m.workload()
-	if math.Abs(r-(10+100.0/60)/2) > 1e-10 || math.Abs(w-10) > 1e-10 {
+	if math.Abs(r-(read+100.0/60)/2) > 1e-10 || math.Abs(w-write/2) > 1e-10 {
 		t.Fatal(r, w)
 	}
 	// A planner read does not consume pending activity or move the sample clock.
@@ -59,7 +60,8 @@ func TestStatisticsVolumeFrames(t *testing.T) {
 	snap.Volumes = []client.VolumeStats{{ID: disk, IO: client.IOStats{PhysicalReadBytes: 300, PhysicalWriteBytes: 600}}}
 	book.observe(snap, nil)
 	read, write := book.volumeForecast(node, boot, disk, time.Now())
-	if read != 100 || write != 200 {
+	want := 100 * (1 - math.Exp2(-3/defaultPlacementStatsHalfLife.Seconds()))
+	if math.Abs(read-want) > 1e-10 || math.Abs(write-2*want) > 1e-10 {
 		t.Fatal("initial interval lost", read, write)
 	}
 	// A completed idle week halves the same mean consumed by the dashboard.
@@ -67,7 +69,7 @@ func TestStatisticsVolumeFrames(t *testing.T) {
 	snap.CapturedUnixNS += uint64(defaultPlacementStatsHalfLife)
 	book.observe(snap, nil)
 	read, write = book.volumeForecast(node, boot, disk, time.Now())
-	if read != 50 || write != 100 {
+	if math.Abs(read-want/2) > 1e-10 || math.Abs(write-want) > 1e-10 {
 		t.Fatal("weekly decay", read, write)
 	}
 	book.observe(snap, nil)

@@ -2,6 +2,7 @@
 package server
 
 import (
+	"math"
 	"testing"
 	"time"
 
@@ -60,7 +61,8 @@ func TestPlacementVolumeSampleUsesPublisherCutAndWeeklyMean(t *testing.T) {
 	snap.Volumes[0].IO = client.IOStats{PhysicalReadBytes: 300, PhysicalWriteBytes: 600}
 	book.observePeer(snap)
 	frame := book.volumeSample(node, boot, disk, time.Now())
-	if !frame.Known || frame.Read.Average != 100 || frame.Write.Average != 200 {
+	want := 100 * (1 - math.Exp2(-3/decay.DefaultLongHalfLife.Seconds()))
+	if !frame.Known || frame.Read.Last != 100 || frame.Write.Last != 200 || math.Abs(frame.Read.Average-want) > 1e-10 || math.Abs(frame.Write.Average-2*want) > 1e-10 {
 		t.Fatal("source weekly measurements were not exposed", frame)
 	}
 	// Neither a planner query nor an ignored replay can create another cut.
@@ -75,7 +77,7 @@ func TestPlacementVolumeSampleUsesPublisherCutAndWeeklyMean(t *testing.T) {
 	book.observePeer(snap)
 	idle := book.volumeSample(node, boot, disk, time.Now())
 	if !idle.Known || idle.Sequence != snap.Sequence || !idle.Captured.After(frame.Captured) ||
-		idle.Read.Last != 0 || idle.Read.Average != 50 || idle.Write.Average != 100 {
+		idle.Read.Last != 0 || math.Abs(idle.Read.Average-want/2) > 1e-10 || math.Abs(idle.Write.Average-want) > 1e-10 {
 		t.Fatal("long-term history and current inactivity were conflated", idle)
 	}
 	snap.Sequence++

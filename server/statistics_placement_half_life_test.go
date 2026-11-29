@@ -43,15 +43,16 @@ func TestPlacementForecastConfiguredAndWeeklyFrames(t *testing.T) {
 			observe()
 			sample(3*time.Second, 300, 600)
 			read, write := s.statistics.volumeForecast(node, boot, disk, time.Now())
-			if read != 100 || write != 200 {
+			initialMean := 100 * (1 - math.Exp2(-3/time.Hour.Seconds()))
+			if math.Abs(read-initialMean) > 1e-10 || math.Abs(write-2*initialMean) > 1e-10 {
 				t.Fatal("first real interval", read, write)
 			}
 			sample(3*time.Second+time.Hour, 300, 600)
 			read, write = s.statistics.volumeForecast(node, boot, disk, time.Now())
 			weekly := source().frames(nil).Volumes[disk.String()]
-			want := 100 * math.Pow(0.5, float64(time.Hour)/float64(decay.DefaultLongHalfLife))
-			if math.Abs(read-50) > 1e-10 || math.Abs(write-100) > 1e-10 {
-				t.Fatalf("configured1h placement mean: got%g/%g want50/100", read, write)
+			want := 100 * (1 - math.Exp2(-3/decay.DefaultLongHalfLife.Seconds())) * math.Pow(0.5, float64(time.Hour)/float64(decay.DefaultLongHalfLife))
+			if math.Abs(read-initialMean/2) > 1e-10 || math.Abs(write-initialMean) > 1e-10 {
+				t.Fatalf("configured1h placement mean: got%g/%g want%g/%g", read, write, initialMean/2, initialMean)
 			}
 			if weekly.Read == nil || weekly.Write == nil || math.Abs(weekly.Read.Average-want) > 1e-10 || math.Abs(weekly.Write.Average-2*want) > 1e-10 {
 				t.Fatal("weekly UI changed with placement configuration", weekly, want)
@@ -84,7 +85,7 @@ func TestPlacementForecastConfiguredAndWeeklyFrames(t *testing.T) {
 				t.Fatal("reset kept weekly mean", p)
 			}
 			sample(9*time.Second+time.Hour, 300, 600)
-			if r, _ := s.statistics.volumeForecast(node, boot, disk, time.Now()); r != 100 {
+			if r, _ := s.statistics.volumeForecast(node, boot, disk, time.Now()); math.Abs(r-initialMean) > 1e-10 {
 				t.Fatal("reset did not establish new interval", r)
 			}
 			snap.BootID = client.ID{9}
