@@ -2825,21 +2825,21 @@ int ks_checkpoint(struct ks_fs *f)
  struct ks_fence_work *jobs = NULL;
  unsigned count = 0;
  int err;
- mutex_lock(&f->sync_lock);
+ mutex_lock(&f->rpc[0].lock);
  /* Modern fences travel over the original owner sockets. Completion receives
   * all previously admitted work; no cloned connection or lock-held wait. */
  if (f->rpc[0].receive_started &&
      (stqr_capabilities(f->rpc[0].client) & STQR_CAP_CONNECTION_SYNC)) {
   struct ks_async_result result = {.client=f->rpc[0].client};
   init_completion(&result.done);
-  mutex_lock(&f->rpc[0].lock);
   err = stqr_connection_sync_async(f->rpc[0].client, ks_async_completed, &result);
   mutex_unlock(&f->rpc[0].lock);
   if (!err) { wait_for_completion(&result.done); err = result.error; }
   sq_free(result.data);
-  mutex_unlock(&f->sync_lock);
   return err;
  }
+ mutex_unlock(&f->rpc[0].lock);
+ mutex_lock(&f->sync_lock);
  err = stqr_fence_reset(&f->fence);
  // Capture local framing state only; merge marks from all slots and the
  // subscription reader so each owner receives one barrier, not five.

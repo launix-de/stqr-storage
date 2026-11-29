@@ -132,7 +132,7 @@ static int complete_claimed_intent(struct ks_fs *f, stqr_object_id id, stqr_id c
 	flush_work(&job.work);
 	return job.error;
 }
-/* Busy is evidence of a live dependency, never permission to reclaim it.
+/* Busy denotes an unresolved dependency, never permission to reclaim it.
  * Keep the first retry prompt, then bound repeated full-reference probes. */
 static int ks_reference_busy_pause(unsigned *delay)
 {
