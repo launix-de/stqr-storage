@@ -42,6 +42,7 @@ static bool nullid(stqr_object_id id)
 /* A single owner connection can carry many requests. Only encoding/framing
  * holds rpc->lock; reply callbacks complete independent callers and folios. */
 static int ks_reconnect_owner_wait(struct ks_fs *,struct ks_rpc *,const stqr_request_owner *);
+static void ks_rpc_readable(void *);
 /* Reauthentication may wait for an offline owner. Keep the receiver runnable
  * so the same client's healthy owner sockets still complete independently. */
 static void ks_rpc_reconnect(struct work_struct *work)
@@ -60,9 +61,9 @@ static void ks_rpc_receive(struct work_struct *work)
 	int result;
 	mutex_lock(&rpc->lock);
     if(rpc->reconnect_stopping){mutex_unlock(&rpc->lock);return;}
-	do {
-		result = rpc->client ? stqr_poll(rpc->client, 0) : 0;
-	} while (result > 0);
+    /* One sweep processes at most one complete frame per live owner. A busy
+     * reply/update stream must not retain framing until every socket is quiet. */
+    result = rpc->client ? stqr_poll(rpc->client, 0) : 0;
     /* The ticket belongs to the actual failed socket, not mutable active.
      * One existing workqueue job owns it until completion; repeated failure
      * callbacks cannot replace that ticket while its dial is in progress. */
@@ -74,6 +75,10 @@ static void ks_rpc_receive(struct work_struct *work)
         ks_queue_fence_work(&rpc->reconnect);
     }
 	mutex_unlock(&rpc->lock);
+    /* Readable is edge-triggered. Continue buffered progress even if no new
+     * socket callback arrives, after yielding framing to independent callers.
+     * Stop disables readable scheduling before cancel_work_sync drains us. */
+    if(result>0)ks_rpc_readable(rpc);
 }
 static void ks_rpc_readable(void *arg)
 {
