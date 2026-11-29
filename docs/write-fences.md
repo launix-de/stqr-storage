@@ -37,13 +37,30 @@ explicitly request Sync to release resources, or retain its unsynced state and
 handle pressure. Explicit checkpoint iteration/redo spooling is bounded in RAM;
 the existing on-volume format and four-stage crash-recovery order remain.
 
-Close waits only for an already-running explicit fence, then discards any later
-unrequested accepted tail. Such data is currently lost even on a clean same-host
-process restart; the private spill is not a startup recovery authority. Only
-completed explicit fences are promised across restart/power loss. An ambiguous
-checkpoint failure fences the volume until recovery. Explicit administrative
-allocator operations and durable control/history records retain their separate
-protocol contracts.
+Close waits for an already-running explicit fence, then submits the remaining
+accepted pages to ordinary OS writeback without calling Sync. Protected pages
+from the confirmed canonical image remain intact; an optional in-volume anchor
+names the unconfirmed metadata image and authenticates both protected pages and
+new payload. Open first performs strict canonical recovery, then restores an
+optional cut only after complete validation. Missing, stale, incomplete or torn
+optional state falls back to the confirmed canonical image. Strict corruption in
+that confirmed image still fails closed.
+
+This ordinary writeback is not a durability acknowledgement. Confirmed durable
+replies and completed explicit fences retain their persistence guarantees across
+power loss. The private spill is not
+a required startup authority, and there is no external restart image, required
+manifest, format-6 upgrade or historical receipt chain. A native writeback fact
+identifies a validated unconfirmed cut; it does not by itself authorize a node to
+confirm a previous incarnation's client receipts.
+
+Admission reserves the optional witness space before publishing accepted writes
+or growing maintained accounting metadata. Insufficient headroom returns capacity
+backpressure without an automatic fence or partial publication. Callers must
+reject any Close error before using its writeback fact; the Complete flag alone
+is not usable coverage when the call failed. Canonical recovery remains available.
+Explicit administrative allocator operations and durable control/history records
+retain their separate protocol contracts.
 
 ## Reclamation
 

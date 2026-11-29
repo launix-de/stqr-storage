@@ -43,7 +43,7 @@ type AccountingOptions struct {
 // be comparable; repeat calls while cold are permitted and invalidate a running
 // warmup. Once managed, synchronous census APIs return ErrAccountingNotReady
 // until WarmAccounting succeeds. A cache error is a miss, not data corruption.
-func (v *Volume) ConfigureAccounting(o AccountingOptions) (bool, error) {
+func (v *Volume) ConfigureAccounting(o AccountingOptions) (ready bool, err error) {
 	if o.Stamp != nil && !reflect.TypeOf(o.Stamp).Comparable() {
 		return false, ErrRange
 	}
@@ -52,6 +52,26 @@ func (v *Volume) ConfigureAccounting(o AccountingOptions) (bool, error) {
 	if err := v.check(false); err != nil {
 		return false, err
 	}
+	oldManaged, oldReady := v.accountManaged.Load(), v.accountReady.Load()
+	oldEpoch, oldPath := v.accountEpoch, v.accountCachePath
+	oldStamp, oldFilter := v.ownerStamp, v.ownerFilter
+	oldAdmission, oldObserver := v.admission, v.observer
+	oldKey, oldKnown := v.accountOwnerKey, v.accountOwnerKnown
+	oldAll, oldOwned, oldRanges := v.accounting, v.owned, v.rangeAccounting
+	defer func() {
+		if err != nil {
+			v.accountManaged.Store(oldManaged)
+			v.accountReady.Store(oldReady)
+			v.accountEpoch, v.accountCachePath = oldEpoch, oldPath
+			v.ownerStamp, v.ownerFilter = oldStamp, oldFilter
+			v.admission, v.observer = oldAdmission, oldObserver
+			v.accountOwnerKey, v.accountOwnerKnown = oldKey, oldKnown
+			v.accounting, v.owned, v.rangeAccounting = oldAll, oldOwned, oldRanges
+		}
+	}()
+	priorReady := v.accountManaged.Load() && v.accountReady.Load()
+	priorKey, priorKnown := v.accountOwnerKey, v.accountOwnerKnown
+	priorAll, priorOwned := v.accounting, v.owned
 	v.accountManaged.Store(true)
 	v.accountReady.Store(false)
 	v.accountEpoch++
@@ -63,7 +83,10 @@ func (v *Volume) ConfigureAccounting(o AccountingOptions) (bool, error) {
 	// same predicate. Configure is a startup operation; ownership changes use the
 	// existing incremental SetOwnershipFilter after readiness.
 	v.accounting, v.owned = nil, nil
-	if v.sb.Identity.Class != RAM && v.sb.Identity.Class != RAMCache && o.CachePath != "" && v.sb.Generation == v.durableGeneration && v.deferred == nil && !v.checkpointing {
+	if (v.deferred != nil || len(v.writebackAccounting) != 0) && priorReady && priorKnown && v.accountOwnerKnown && priorKey == v.accountOwnerKey && priorAll != nil && priorOwned != nil {
+		v.accounting, v.owned = priorAll, priorOwned
+		v.accountReady.Store(true)
+	} else if v.sb.Identity.Class != RAM && v.sb.Identity.Class != RAMCache && (len(v.writebackAccounting) != 0 || o.CachePath != "" && v.sb.Generation == v.durableGeneration && v.deferred == nil && !v.checkpointing) {
 		all, owned, ok := v.loadAccountingCacheLocked()
 		v.accounting, v.owned = all, owned
 		if ok {
@@ -80,8 +103,16 @@ func (v *Volume) ConfigureAccounting(o AccountingOptions) (bool, error) {
 		if root.level == 0 && len(root.entries) == 0 {
 			v.accounting = make(map[ID]bucketAllocation)
 			v.owned = make(map[ID]bucketAllocation)
+			if v.rangeAccounting == nil {
+				v.rangeAccounting = newAccountingRangeIndex()
+			}
 			v.accountReady.Store(true)
 		}
+	}
+	if priorReady && v.deferred != nil && !v.accountReady.Load() {
+		// A live configuration change cannot discard maintained quota facts or
+		// demand a fresh object census to repair an unknown predicate.
+		return false, ErrRangeAccountingUnknown
 	}
 	if v.accountReady.Load() {
 		// Startup configures ownership before and after replaying range journals.
@@ -235,7 +266,7 @@ func (v *Volume) encodeAccountingCheckpointCacheLocked() (string, []byte, error)
 		}
 	}
 	rangeBytes, rangeErr := v.encodeAccountingRanges()
-	if rangeErr != nil {
+	if rangeErr != nil && !errors.Is(rangeErr, ErrRangeAccountingUnknown) {
 		return "", nil, rangeErr
 	}
 	if rangeBytes != nil {
@@ -280,6 +311,9 @@ func writeAccountingCache(path string, b []byte) error {
 	return os.Rename(name, path)
 }
 func (v *Volume) loadAccountingCacheLocked() (map[ID]bucketAllocation, map[ID]bucketAllocation, bool) {
+	if len(v.writebackAccounting) != 0 {
+		return v.decodeAccountingCacheLocked(v.writebackAccounting)
+	}
 	f, err := os.Open(v.accountCachePath)
 	if err != nil {
 		return nil, nil, false
@@ -291,6 +325,13 @@ func (v *Volume) loadAccountingCacheLocked() (map[ID]bucketAllocation, map[ID]bu
 	}
 	b, err := io.ReadAll(io.LimitReader(f, accountingCacheLimit+1))
 	if err != nil || len(b) > accountingCacheLimit || len(b) < accountingCacheHeader+sha256.Size {
+		return nil, nil, false
+	}
+	return v.decodeAccountingCacheLocked(b)
+}
+
+func (v *Volume) decodeAccountingCacheLocked(b []byte) (map[ID]bucketAllocation, map[ID]bucketAllocation, bool) {
+	if len(b) < accountingCacheHeader+sha256.Size || len(b) > accountingCacheLimit {
 		return nil, nil, false
 	}
 	sum := sha256.Sum256(b[:len(b)-sha256.Size])
@@ -313,6 +354,7 @@ func (v *Volume) loadAccountingCacheLocked() (map[ID]bucketAllocation, map[ID]bu
 	}
 	maps := []map[ID]bucketAllocation{make(map[ID]bucketAllocation, int(n)), make(map[ID]bucketAllocation, int(m))}
 	pos := accountingCacheHeader
+	hasRecords := false
 	for which, count := range []uint64{n, m} {
 		for i := uint64(0); i < count; i++ {
 			var id ID
@@ -324,6 +366,9 @@ func (v *Volume) loadAccountingCacheLocked() (map[ID]bucketAllocation, map[ID]bu
 				pos += 8
 			}
 			a := bucketAllocation{values[0], values[1], values[2], values[3], values[4]}
+			if which == 0 && a.records != 0 {
+				hasRecords = true
+			}
 			if _, dup := maps[which][id]; dup {
 				return nil, nil, false
 			}
@@ -353,8 +398,9 @@ func (v *Volume) loadAccountingCacheLocked() (map[ID]bucketAllocation, map[ID]bu
 	if ranges != nil {
 		v.rangeAccounting = ranges
 	}
-	if _, needs := v.ownerStamp.(OwnershipRangePartition); needs && !version2 {
-		return maps[0], nil, false
+	if !version2 {
+		v.rangeAccounting = newAccountingRangeIndex()
+		v.rangeAccounting.cacheUnknown = hasRecords
 	}
 	return maps[0], maps[1], true
 }

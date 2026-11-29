@@ -366,8 +366,8 @@ func TestAcceptedSpillNoSafeRedoBackpressuresBeforePublication(t *testing.T) {
 	before := v.IOStats()
 	generation := v.Header().Generation
 	_, err = testPut(v, key, bytes.Repeat([]byte("n"), len(old)), Options{Accepted: true})
-	if !errors.Is(err, ErrWritebackPressure) {
-		t.Fatal("no safe redo space must backpressure", err)
+	if !errors.Is(err, ErrFull) {
+		t.Fatal("no safe persistent writeback space must return507", err)
 	}
 	if v.Header().Generation != generation {
 		t.Fatal("rejected overwrite published metadata")

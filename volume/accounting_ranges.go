@@ -17,8 +17,10 @@ type accountingRangeState struct {
 	sequence, pins uint64
 }
 type accountingRangeIndex struct {
-	rows   map[AccountingRange]*accountingRangeState
-	levels map[ID][]uint16
+	rows         map[AccountingRange]*accountingRangeState
+	levels       map[ID][]uint16
+	knownRows    uint64
+	cacheUnknown bool
 }
 
 func newAccountingRangeIndex() *accountingRangeIndex {
@@ -57,6 +59,17 @@ func (a *accountingRangeIndex) add(r AccountingRange) *accountingRangeState {
 		a.levels[r.Bucket] = levels
 	}
 	return state
+}
+func (a *accountingRangeIndex) setKnown(row *accountingRangeState, known bool) {
+	if row.known == known {
+		return
+	}
+	if known {
+		a.knownRows++
+	} else {
+		a.knownRows--
+	}
+	row.known = known
 }
 func (a *accountingRangeIndex) matching(k Key, fn func(AccountingRange, *accountingRangeState)) {
 	if a == nil {
@@ -113,7 +126,7 @@ func (a *accountingRangeIndex) addRecord(r accountingRecord) error {
 		return nil
 	}
 	root := a.add(AccountingRange{Bucket: r.key.Bucket})
-	root.known = true
+	a.setKnown(root, true)
 	var failure error
 	a.matching(r.key, func(_ AccountingRange, row *accountingRangeState) {
 		if failure != nil {
@@ -137,8 +150,8 @@ func newAccountingRangeBootstrap(stamp any) (*accountingRangeIndex, error) {
 		if !validAccountingRange(r) {
 			return nil, ErrRange
 		}
-		a.add(r).known = true
-		a.add(AccountingRange{Bucket: r.Bucket}).known = true
+		a.setKnown(a.add(r), true)
+		a.setKnown(a.add(AccountingRange{Bucket: r.Bucket}), true)
 	}
 	return a, nil
 }
@@ -262,19 +275,31 @@ func (v *Volume) ObserveAccountingRange(r AccountingRange) (AccountingRangeToken
 	if !v.AccountingReady() {
 		return AccountingRangeToken{}, ErrRangeAccountingUnknown
 	}
-	if v.rangeAccounting == nil {
-		v.rangeAccounting = newAccountingRangeIndex()
+	index := v.rangeAccounting
+	if index == nil {
+		index = newAccountingRangeIndex()
+		index.cacheUnknown = len(v.accounting) != 0
 	}
-	total, known, err := v.rangeAccounting.query(r)
+	total, known, err := index.query(r)
 	if err != nil {
 		return AccountingRangeToken{}, err
 	}
 	if !known && v.accounting != nil && v.accounting[r.Bucket].records == 0 {
 		known = true
 	}
+	additional := 0
+	if row := index.rows[r]; known && (row == nil || !row.known) {
+		additional = 1
+	}
+	if err := v.reserveWritebackAccountingRows(additional); err != nil {
+		return AccountingRangeToken{}, err
+	}
+	v.rangeAccounting = index
+
 	row := v.rangeAccounting.add(r)
 	if known && !row.known {
-		row.totals, row.known = total, true
+		row.totals = total
+		v.rangeAccounting.setKnown(row, true)
 	}
 	if v.rangeAccountingScope == math.MaxUint64 {
 		return AccountingRangeToken{}, ErrRange
@@ -336,7 +361,28 @@ func (v *Volume) SeedAccountingRange(t AccountingRangeToken, total AccountingRan
 	if row.known && row.totals != total {
 		return ErrPrecondition
 	}
-	row.totals, row.known = total, true
+	restoreCache := v.rangeAccounting.cacheUnknown && t.Range.PrefixBits == 0 && v.rangeAccounting.rootsWouldBeExact(v.accounting, t.Range, total)
+	if restoreCache {
+		// A newly proven full root may make all formerly unsupported facts
+		// serializable. Reserve them before publishing that admin result.
+		known := v.rangeAccounting.knownRows
+		if !row.known {
+			known++
+		}
+		bytes := v.writebackAccountingSnapshotBytes(v.accounting, v.owned, nil) + 8 + known*accountingRangeCacheEntry
+		if err := v.reserveWritebackAccountingBytes(bytes); err != nil {
+			return err
+		}
+	} else if !row.known {
+		if err := v.reserveWritebackAccountingRows(1); err != nil {
+			return err
+		}
+	}
+	row.totals = total
+	v.rangeAccounting.setKnown(row, true)
+	if restoreCache {
+		v.rangeAccounting.cacheUnknown = false
+	}
 	return nil
 }
 
@@ -532,12 +578,8 @@ func (t *transaction) projectRangeAccounting() (accountingRangeProjection, error
 				continue
 			}
 			root := AccountingRange{Bucket: record.key.Bucket}
-			if a.rows[root] == nil {
-				row := a.add(root)
-				row.known = t.v.accounting != nil && t.v.accounting[root.Bucket].records == 0
-			}
 			var failure error
-			a.matching(record.key, func(r AccountingRange, row *accountingRangeState) {
+			apply := func(r AccountingRange, row *accountingRangeState) {
 				if failure != nil {
 					return
 				}
@@ -558,7 +600,14 @@ func (t *transaction) projectRangeAccounting() (accountingRangeProjection, error
 					}
 				}
 				out[r] = projected
-			})
+			}
+			// Projection is speculative until quota/admission and WAL capacity
+			// pass. An absent bucket root must never enter the live index here.
+			if a.rows[root] == nil {
+				synthetic := accountingRangeState{known: t.v.accounting != nil && t.v.accounting[root.Bucket].records == 0}
+				apply(root, &synthetic)
+			}
+			a.matching(record.key, apply)
 			if failure != nil {
 				return nil, failure
 			}
@@ -579,8 +628,9 @@ func (v *Volume) publishRangeAccounting(p accountingRangeProjection) {
 		return
 	}
 	for r, projected := range p {
-		row := v.rangeAccounting.rows[r]
-		row.totals, row.known, row.sequence = projected.totals, projected.known, projected.sequence
+		row := v.rangeAccounting.add(r)
+		v.rangeAccounting.setKnown(row, projected.known)
+		row.totals, row.sequence = projected.totals, projected.sequence
 	}
 }
 
@@ -593,11 +643,40 @@ func (v *Volume) reconcileAccountingRanges(stamp any, preserveKnown bool) error 
 	if !ok {
 		return nil
 	}
+	requested := partitions.AccountingRanges()
+	index := v.rangeAccounting
+	if index == nil {
+		index = newAccountingRangeIndex()
+		index.cacheUnknown = len(v.accounting) != 0
+	}
+	extra := make(map[AccountingRange]bool)
+	for _, r := range requested {
+		if !validAccountingRange(r) {
+			return ErrRange
+		}
+		for _, key := range []AccountingRange{r, {Bucket: r.Bucket}} {
+			row := index.rows[key]
+			if row != nil && row.known {
+				continue
+			}
+			_, known, e := index.query(key)
+			if e != nil {
+				return e
+			}
+			if known || v.accounting != nil && v.accounting[key.Bucket].records == 0 {
+				extra[key] = true
+			}
+		}
+	}
+	if err := v.reserveWritebackAccountingRows(len(extra)); err != nil {
+		return err
+	}
+
 	if v.rangeAccounting == nil {
-		v.rangeAccounting = newAccountingRangeIndex()
+		v.rangeAccounting = index
 	}
 	wanted := make(map[AccountingRange]bool)
-	for _, r := range partitions.AccountingRanges() {
+	for _, r := range requested {
 		if !validAccountingRange(r) {
 			return ErrRange
 		}
@@ -605,7 +684,7 @@ func (v *Volume) reconcileAccountingRanges(stamp any, preserveKnown bool) error 
 		root := AccountingRange{Bucket: r.Bucket}
 		if v.rangeAccounting.rows[root] == nil {
 			row := v.rangeAccounting.add(root)
-			row.known = v.accounting != nil && v.accounting[r.Bucket].records == 0
+			v.rangeAccounting.setKnown(row, v.accounting != nil && v.accounting[r.Bucket].records == 0)
 		}
 		total, known, err := v.rangeAccounting.query(r)
 		if err != nil {
@@ -616,7 +695,8 @@ func (v *Volume) reconcileAccountingRanges(stamp any, preserveKnown bool) error 
 		}
 		row := v.rangeAccounting.add(r)
 		if !row.known && known {
-			row.totals, row.known = total, true
+			row.totals = total
+			v.rangeAccounting.setKnown(row, true)
 		}
 	}
 	// Exact full-bucket counters are cheap roots for conservative parent bounds.
@@ -637,6 +717,7 @@ func (v *Volume) reconcileAccountingRanges(stamp any, preserveKnown bool) error 
 			obsolete = true
 		}
 		if obsolete && row.pins == 0 && !(preserveKnown && row.known) {
+			v.rangeAccounting.setKnown(row, false)
 			delete(v.rangeAccounting.rows, r)
 		}
 	}
@@ -911,4 +992,28 @@ func subRangeAccounting(a, b AccountingRangeTotals) (AccountingRangeTotals, erro
 	}
 	a.Imported, err = subAccounting(a.Imported, b.Imported)
 	return a, err
+}
+
+// A root-coverage confirmation is explicit aggregate administration. Verify only
+// existing bucket totals here; never walk an object tree or infer a split.
+func (a *accountingRangeIndex) rootsWouldBeExact(all map[ID]bucketAllocation, override AccountingRange, total AccountingRangeTotals) bool {
+	for id, expected := range all {
+		if expected.records == 0 {
+			continue
+		}
+		root := AccountingRange{Bucket: id}
+		value := total
+		if root != override {
+			row := a.rows[root]
+			if row == nil || !row.known {
+				return false
+			}
+			value = row.totals
+		}
+		sum, err := addAccounting(value.Ordinary, value.Imported)
+		if err != nil || privateAccounting(sum) != expected {
+			return false
+		}
+	}
+	return true
 }

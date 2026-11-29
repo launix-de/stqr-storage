@@ -17,8 +17,18 @@ type accountingWarmProgress struct {
 	all, owned      map[ID]bucketAllocation
 	ranges          *accountingRangeIndex
 	proofs          map[ID]bucketOwnershipProof
+	ownerStamp      any
+	priorRanges     *accountingRangeIndex
+	rangeScope      uint64
+	rangeRows       int
 	cursor          indexKey
 	hasCursor, done bool
+}
+
+// A cancelled bootstrap can resume only while its observation scopes still
+// match. Registration may change those scopes without changing the data header.
+func (p *accountingWarmProgress) matches(v *Volume) bool {
+	return p.epoch == v.accountEpoch && p.sb == v.sb && p.ownerStamp == v.ownerStamp && p.priorRanges == v.rangeAccounting && p.rangeScope == v.rangeAccountingScope && (v.rangeAccounting == nil || len(v.rangeAccounting.rows) == p.rangeRows)
 }
 
 // One-time recovery is bounded and resumable. A cancelled call keeps only its
@@ -39,19 +49,31 @@ func (v *Volume) warmAccountingPages(ctx context.Context) error {
 		v.mu.Unlock()
 		return err
 	}
-	if !v.accountManaged.Load() || v.accountReady.Load() {
+	if !v.accountManaged.Load() || v.accountReady.Load() && (v.rangeAccounting == nil || !v.rangeAccounting.cacheUnknown && v.rangeAccounting.knownRows == uint64(len(v.rangeAccounting.rows))) {
 		v.accountProgress = nil
 		v.mu.Unlock()
 		return nil
 	}
 	p := v.accountProgress
-	if p == nil || p.epoch != v.accountEpoch || p.sb != v.sb {
+	if p == nil || !p.matches(v) {
 		ranges, err := newAccountingRangeBootstrap(v.ownerStamp)
 		if err != nil {
 			v.mu.Unlock()
 			return err
 		}
+		if v.rangeAccounting != nil {
+			if ranges == nil {
+				ranges = newAccountingRangeIndex()
+			}
+			for r := range v.rangeAccounting.rows {
+				ranges.setKnown(ranges.add(r), true)
+			}
+		}
 		p = &accountingWarmProgress{epoch: v.accountEpoch, sb: v.sb, all: make(map[ID]bucketAllocation), owned: make(map[ID]bucketAllocation), ranges: ranges, proofs: make(map[ID]bucketOwnershipProof)}
+		p.ownerStamp, p.priorRanges, p.rangeScope = v.ownerStamp, v.rangeAccounting, v.rangeAccountingScope
+		if v.rangeAccounting != nil {
+			p.rangeRows = len(v.rangeAccounting.rows)
+		}
 		p.scan = &Volume{sb: v.sb, limit: v.limit, cache: newCache(256, 2<<20), nodes: newNodeCache(256, 2<<20), state: v.state}
 		v.accountProgress = p
 	}
@@ -144,9 +166,32 @@ func (v *Volume) warmAccountingPages(ctx context.Context) error {
 		v.mu.Unlock()
 		return err
 	}
-	if p.epoch != v.accountEpoch || p.sb != v.sb {
+	if !p.matches(v) {
+		v.accountProgress = nil
 		v.mu.Unlock()
 		return ErrBusy
+	}
+	// A cold/admin census may introduce many newly known aggregate rows.
+	// Reserve their optional witness before publishing readiness, just like a
+	// foreground transaction; failed bootstrap must not doom accepted data.
+	if err := v.reserveWritebackAccountingBytes(v.writebackAccountingSnapshotBytes(p.all, p.owned, p.ranges)); err != nil {
+		v.mu.Unlock()
+		return err
+	}
+	// Keep observation identities alive across an explicit aggregate rebuild.
+	// The source header/predicate/scope is unchanged, so these are the same
+	// logical counters; only their completely verified index storage changes.
+	if p.ranges != nil && v.rangeAccounting != nil {
+		for r, old := range v.rangeAccounting.rows {
+			row := p.ranges.rows[r]
+			if row != nil {
+				row.pins, row.sequence = old.pins, old.sequence
+			}
+		}
+		for id, lease := range v.rangeAccountingLeases {
+			lease.row = p.ranges.rows[lease.r]
+			v.rangeAccountingLeases[id] = lease
+		}
 	}
 	v.accounting, v.owned, v.rangeAccounting = p.all, p.owned, p.ranges
 	v.accountReady.Store(true)
