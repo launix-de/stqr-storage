@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package volume
 
-import "fmt"
+import (
+	"errors"
+	"fmt"
+)
 
 // ErrWritebackPressure is bounded backpressure, never permission to flush. A
 // caller may explicitly SYNC or free capacity and retry; a server must not turn
@@ -55,7 +58,18 @@ func (g *deferredGroup) reserveRedo(t *transaction, protected uint64) error {
 	if protected > (^uint64(0)-PageSize-8)/(PageSize+8) {
 		return ErrWritebackPressure
 	}
-	bytes := PageSize + 8 + protected*(PageSize+8)
+	return g.reserveRedoBytes(t, PageSize+8+protected*(PageSize+8))
+}
+
+// reserveRedoBytes claims common-free writeback space before publication. It
+// never writes or flushes either the accepted overlay or the canonical image.
+func (g *deferredGroup) reserveRedoBytes(t *transaction, bytes uint64) error {
+	return g.reserveRedoBytesBudget(t, bytes, ^uint64(0))
+}
+func (g *deferredGroup) reserveRedoBytesBudget(t *transaction, bytes, maxFree uint64) error {
+	if bytes > ^uint64(0)-PageSize {
+		return ErrWritebackPressure
+	}
 	needed := (bytes + PageSize - 17) / (PageSize - 16) * PageSize
 	if needed <= g.journal.n {
 		return nil
@@ -64,6 +78,9 @@ func (g *deferredGroup) reserveRedo(t *transaction, protected uint64) error {
 	// Extending in place avoids requiring both the old and new arena when free
 	// space is ample but fragmented. Neither arena has been written before Sync.
 	for _, n := range []uint64{size, needed} {
+		if n > maxFree {
+			continue
+		}
 		candidates := []uint64{g.journal.off}
 		if g.journal.off+g.journal.n >= n {
 			candidates = append(candidates, (g.journal.off+g.journal.n-n)/PageSize*PageSize)
@@ -94,6 +111,9 @@ func (g *deferredGroup) reserveRedo(t *transaction, protected uint64) error {
 	// by subtree maxima; failed baseline candidates advance by an extent, not by
 	// each byte/page of a large retired-but-not-durable interval.
 	for _, n := range []uint64{size, needed} {
+		if n > maxFree {
+			continue
+		}
 		minimum := uint64(0)
 		for minimum < t.sb.Identity.Size {
 			_, _, off, err := t.findSpace(n, PageSize, false, minimum)
@@ -131,9 +151,10 @@ func (g *deferredGroup) reserveRedo(t *transaction, protected uint64) error {
 // publishStaging preflights every new protected address and WAL reservation
 // before modifying the accepted image. A private spill I/O failure while merging
 // fences this instance; reopening retains the previous durable volume image.
-func (g *deferredGroup) publishStaging(t *transaction) error {
+func (g *deferredGroup) publishStaging(t *transaction, accountingBytes, protectedReserve uint64) error {
 	staging := t.v.stageStore
 	protected := g.protectedPages
+	count := g.store.count
 	err := staging.each(func(off uint64, _ byte, _ []byte) error {
 		prior, err := g.store.flag(off)
 		if err != nil {
@@ -142,6 +163,7 @@ func (g *deferredGroup) publishStaging(t *transaction) error {
 		if prior != 0 {
 			return nil
 		}
+		count++
 		free, err := g.baselineFree(t.v, off, PageSize)
 		if err != nil {
 			return err
@@ -155,23 +177,16 @@ func (g *deferredGroup) publishStaging(t *transaction) error {
 		return err
 	}
 	if g.store.noSpill {
-		count := g.store.count
-		if err = staging.each(func(off uint64, _ byte, _ []byte) error {
-			flag, err := g.store.flag(off)
-			if err == nil && flag == 0 {
-				count++
-			}
-			return err
-		}); err != nil {
-			return err
-		}
 		if count > uint64(g.store.limit) {
 			return ErrWritebackPressure
 		}
-	}
-	if err = g.reserveRedo(t, protected); err != nil {
+		if err = g.reserveRedo(t, protected); err != nil {
+			return err
+		}
+	} else if err = g.reserveAcceptedWitness(t, count, protected, accountingBytes, protectedReserve); err != nil {
 		return err
 	}
+
 	err = staging.each(func(off uint64, _ byte, page []byte) error {
 		flag, err := g.store.flag(off)
 		if err != nil {
@@ -196,4 +211,25 @@ func (g *deferredGroup) publishStaging(t *transaction) error {
 	}
 	g.protectedPages = protected
 	return nil
+}
+
+func (g *deferredGroup) reserveAcceptedWitness(t *transaction, count, protected, accountingBytes, protectedReserve uint64) error {
+	if count < protected || count > t.sb.Identity.Size/PageSize || accountingBytes > accountingCacheLimit {
+		return ErrFull
+	}
+	bytes := uint64(PageSize+24) + protected*(PageSize+8) + (count-protected)*40 + accountingBytes
+	fence := t.v.fenceReservePhysicalLocked()
+	if protectedReserve > t.sb.FreeBytes || fence > t.sb.FreeBytes-protectedReserve {
+		return fmt.Errorf("%w: accepted writeback reservation", ErrFull)
+	}
+	previous := g.journal
+	err := g.reserveRedoBytesBudget(t, bytes, t.sb.FreeBytes-protectedReserve-fence)
+	if err == nil && (protectedReserve > t.sb.FreeBytes || t.v.fenceReservePhysicalLocked() > t.sb.FreeBytes-protectedReserve || journalExtraPhysical(g.journal) > t.sb.FreeBytes-protectedReserve-t.v.fenceReservePhysicalLocked()) {
+		g.journal = previous
+		err = ErrWritebackPressure
+	}
+	if errors.Is(err, ErrWritebackPressure) || errors.Is(err, ErrFull) {
+		return fmt.Errorf("%w: accepted writeback reservation: %v", ErrFull, err)
+	}
+	return err
 }

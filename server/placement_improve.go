@@ -34,6 +34,10 @@ type placementImproveInput struct {
 	now                                               func() time.Time // deadline tests; production uses time.Now
 	Cohorts                                           map[int][]placementCohort
 	Unbound                                           []bool
+	// Mandatory ranking can freeze healthy ranges and retain exact copy budgets.
+	Movable                   []bool
+	LimitMoves                bool
+	CopyBudget, NetworkBudget placementAmount
 }
 type placementCohort struct {
 	volume int
@@ -87,6 +91,7 @@ type placementImproveState struct {
 	loadScale                 float64
 	roles, nodeCapacity       map[client.ID]float64
 	score                     placementScore
+	copied, network           placementAmount
 	touched                   []int
 	stamps                    []uint32
 	stamp                     uint32
@@ -146,6 +151,7 @@ func improvePlacement(ctx context.Context, d []placementDemand, v []placementRes
 		s.roles[node] = load
 	}
 	byRange := make([][]int, len(d))
+	heldRead, heldWrite, heldGrowth := make([]float64, len(v)), make([]float64, len(v)), make([]float64, len(v))
 	for i, option := range o {
 		if i&63 == 0 && stop() {
 			return finish()
@@ -157,6 +163,9 @@ func improvePlacement(ctx context.Context, d []placementDemand, v []placementRes
 	}
 	var movable []int
 	for r := range d {
+		if in.Movable != nil && (r >= len(in.Movable) || !in.Movable[r]) {
+			continue
+		}
 		if r&63 == 0 && stop() {
 			return finish()
 		}
@@ -219,8 +228,16 @@ func improvePlacement(ctx context.Context, d []placementDemand, v []placementRes
 				fraction = float64(in.Held[i]) / math.Max(1, w.Physical)
 			}
 			s.write[option.Volume] -= fraction * w.Write * in.Horizon
+			heldWrite[option.Volume] += fraction * w.Write * in.Horizon
+			heldGrowth[option.Volume] += fraction * w.Growth * in.Horizon
+			// Background growth already includes the retained range. Move its
+			// contribution with the range; never charge it twice at the source.
+			if option.Volume < len(in.BackgroundGrowth) {
+				s.growth[option.Volume] -= fraction * w.Growth * in.Horizon
+			}
 			if v[option.Volume].Node == w.Primary {
 				s.read[option.Volume] -= fraction * w.Read * in.Horizon
+				heldRead[option.Volume] += fraction * w.Read * in.Horizon
 			}
 		}
 	}
@@ -231,6 +248,13 @@ func improvePlacement(ctx context.Context, d []placementDemand, v []placementRes
 		if !s.validVolume(i) {
 			return finish()
 		}
+		// Source windows can start at different times; compressed backend I/O
+		// can also be smaller than logical payload. Known resident work is a
+		// lower bound on the projected load, not a negative background to be
+		// subtracted a second time when that work moves to another volume.
+		s.read[i] = math.Max(s.read[i], heldRead[i])
+		s.write[i] = math.Max(s.write[i], heldWrite[i])
+		s.growth[i] = math.Max(s.growth[i], heldGrowth[i])
 		part := s.volumeScore(i)
 		s.score.Future += part.Future
 		// The scale is invariant under moves/role swaps; include fixed work.
@@ -311,9 +335,13 @@ func (s *placementImproveState) adjust(r, slot, id int, sign float64) {
 	reserve := s.v[o.Volume].Reserved[bucket]
 	allocate, charge := placementAmount{lo: o.Allocate}, placementAmount{lo: o.Quota}
 	if sign > 0 {
+		s.copied = s.copied.add(placementAmount{lo: o.Move})
+		s.network = s.network.add(placementAmount{lo: s.in.Network[id]})
 		s.allocated[k] = old.add(allocate)
 		s.quota[bucket] = s.quota[bucket].add(charge)
 	} else {
+		s.copied = s.copied.sub(placementAmount{lo: o.Move})
+		s.network = s.network.sub(placementAmount{lo: s.in.Network[id]})
 		s.allocated[k] = old.sub(allocate)
 		s.quota[bucket] = s.quota[bucket].sub(charge)
 	}
@@ -348,7 +376,7 @@ func (s *placementImproveState) volumeScore(id int) placementScore {
 	used := math.Max(0, s.used[id])
 	// Squared utilization rewards balanced headroom; forecast deficit estimates
 	// bytes that would otherwise have to move again during the horizon.
-	return placementScore{Future: used*used/capacity + 4*math.Max(0, used+s.growth[id]-.85*capacity)}
+	return placementScore{Future: used*used/capacity + 4*math.Max(0, used+math.Max(0, s.growth[id])-.85*capacity)}
 }
 func (s *placementImproveState) trafficScore(id int) float64 {
 	read, write := math.Max(0, s.read[id]), math.Max(0, s.write[id])
@@ -419,7 +447,8 @@ func (s *placementImproveState) trial(edits []placementEdit, stop func() bool) b
 		s.adjust(e.rangeID, e.slot, e.option, 1)
 		s.x.Assignments[e.rangeID][e.slot] = e.option
 	}
-	valid := true
+	valid := !s.in.LimitMoves || (s.copied.hi < s.in.CopyBudget.hi || s.copied.hi == s.in.CopyBudget.hi && s.copied.lo <= s.in.CopyBudget.lo) &&
+		(s.network.hi < s.in.NetworkBudget.hi || s.network.hi == s.in.NetworkBudget.hi && s.network.lo <= s.in.NetworkBudget.lo)
 	for _, e := range edits {
 		placed := s.v[s.o[s.x.Assignments[e.rangeID][e.slot]].Volume].Node
 		for index, id := range s.x.Assignments[e.rangeID] {
@@ -461,9 +490,11 @@ func (s *placementImproveState) trial(edits []placementEdit, stop func() bool) b
 }
 
 func (s *placementImproveState) cost(score placementScore) float64 {
-	if s.in.Weights == nil {
+	return placementScoreCost(score, s.in.Weights)
+}
+func placementScoreCost(score placementScore, w *placementScore) float64 {
+	if w == nil {
 		return score.total()
 	}
-	w := s.in.Weights
 	return w.Move*score.Move + w.Future*score.Future + w.Traffic*score.Traffic
 }

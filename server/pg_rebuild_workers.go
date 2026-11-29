@@ -4,6 +4,7 @@ package server
 import (
 	"context"
 	"github.com/launix-de/stqr-storage/client"
+	"github.com/launix-de/stqr-storage/volume"
 	"log"
 	"runtime"
 	"time"
@@ -61,12 +62,28 @@ func (r *rangeManager) startPGWorkers() {
 				}
 				catalog.groups[group] = append(catalog.groups[group], d)
 			}
+			knownVolumes := make(map[volume.ID]bool)
+			for _, snapshot := range catalog.snapshots {
+				for _, disk := range snapshot.Volumes {
+					knownVolumes[volume.ID(disk.ID)] = true
+				}
+			}
 			r.mu.Lock()
 			for group, state := range r.pgStates {
 				if state.Active != nil {
 					if _, ok := catalog.groups[group.String()]; !ok {
 						catalog.groups[group.String()] = nil
 					}
+				}
+			}
+			for disk := range r.capacityGoals {
+				if !knownVolumes[disk] {
+					delete(r.capacityGoals, disk)
+				}
+			}
+			for group := range r.balanceGroups {
+				if _, ok := catalog.groups[group]; !ok {
+					delete(r.balanceGroups, group)
 				}
 			}
 			r.mu.Unlock()
@@ -124,6 +141,7 @@ func (r *rangeManager) runPGWorker(group string, worker pgRebuildWorker) {
 			continue
 		}
 		descriptions := catalog.groups[group]
+		optional := false
 		plan, ok := r.pendingPGPlan(group)
 		if !ok {
 			plan, ok = r.nextPressureGroup(group)
@@ -133,6 +151,7 @@ func (r *rangeManager) runPGWorker(group string, worker pgRebuildWorker) {
 				targets = r.buildPlacementTargets(group, descriptions)
 			}
 			plan, ok = r.nextPlacementTarget(targets)
+			optional = ok && targets.optional
 		}
 		if !ok {
 			// RAM recovery and bounded capacity splits retain their existing
@@ -143,19 +162,23 @@ func (r *rangeManager) runPGWorker(group string, worker pgRebuildWorker) {
 		}
 		var err error
 		if ok {
+			if optional && !r.beginOptionalBalance(time.Now()) {
+				targets = nil
+				continue
+			}
 			ctx, cancel := context.WithCancel(s.ctx)
 			started := time.Now()
 			err = r.move(ctx, plan)
 			cancel()
+			elapsed := time.Since(started)
+			if optional || err == nil {
+				r.finishBalanceStep(time.Now(), elapsed, optional)
+			}
+			if optional {
+				targets = nil
+			}
 			if err == nil {
-				r.mu.Lock()
-				elapsed := time.Since(started)
-				if r.capacityMoveTime == 0 {
-					r.capacityMoveTime = elapsed
-				} else {
-					r.capacityMoveTime = (r.capacityMoveTime*3 + elapsed) / 4
-				}
-				r.mu.Unlock()
+				s.statistics.recordMove(elapsed)
 				select {
 				case worker.wake <- struct{}{}:
 				default:

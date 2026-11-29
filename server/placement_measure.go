@@ -14,13 +14,10 @@ import (
 // Live RAM accounting estimates are inputs for optimization, never authority
 // for PREPARE. The existing executor always measures/reserves the actual move.
 type placementMeasurement struct {
-	epoch, policy uint64
-	codec         volume.Compression
-	at            time.Time
-	cost          uint64
-	retained      map[volume.ID]uint64
-	growth        float64
-	estimateOnly  bool
+	cost         uint64
+	retained     map[volume.ID]uint64
+	growth       float64
+	estimateOnly bool
 }
 
 // placementWeight is bounded by map entries and volumes, never object count.
@@ -54,23 +51,28 @@ func (r *rangeManager) placementWeights(image *placementImage, buckets map[clien
 // Missing statistics mean unknown, not an empty range. No cache miss or timer
 // is permission to census object, request or replica indexes. Exact inventory
 // belongs to execution of a selected map difference, not optimization scoring.
-func (r *rangeManager) measuredPlacement(shape placementShape, entry client.RangeEntry, d BucketDescription, _ map[placementWeightKey]float64) (placementMeasurement, bool) {
-	key := rangeMetricKey{shape.bucket, shape.start, shape.bits}
-	var prior placementMeasurement
-	if value, ok := r.measurements.Load(key); ok {
-		prior = value.(placementMeasurement)
-	}
+func (r *rangeManager) measuredPlacement(shape placementShape, entry client.RangeEntry) (placementMeasurement, bool) {
+	return r.measuredPlacementWithGrowth(shape, entry, nil)
+}
+
+func (r *rangeManager) measuredPlacementWithGrowth(shape placementShape, entry client.RangeEntry, weights map[placementWeightKey]float64) (placementMeasurement, bool) {
 	before, ok := r.server.routingPatch(volume.ID(shape.bucket), volume.ObjectID(shape.start))
 	if !ok {
 		return placementMeasurement{}, false
 	}
-	measurement := placementMeasurement{epoch: entry.OwnerEpoch, policy: entry.PolicyVersion, codec: bucketCodec(d.Policy), at: time.Now(), retained: make(map[volume.ID]uint64), estimateOnly: true}
+	measurement := placementMeasurement{retained: make(map[volume.ID]uint64), estimateOnly: true}
 	cost, _, _, err := r.placementCostTotals(before, entry, measurement.retained)
 	if err != nil {
 		return placementMeasurement{}, false
 	}
 	measurement.cost = cost
-	return r.storePlacementMeasurement(key, prior, measurement), true
+	for disk := range measurement.retained {
+		weight := weights[placementWeightKey{shape.bucket, disk}]
+		if weight > 0 {
+			measurement.growth += r.server.statistics.allocationGrowth(shape.bucket, disk, time.Now()) * math.Min(1, math.Ldexp(1, -int(shape.bits))/weight)
+		}
+	}
+	return measurement, true
 }
 
 // Local quota images originate in volume.usage and are sorted by bucket. Keep
@@ -83,12 +85,4 @@ func sortedStoragePhysical(rows []volume.BucketStorage, bucket volume.ID) uint64
 		return rows[i].Physical
 	}
 	return 0
-}
-
-func (r *rangeManager) storePlacementMeasurement(key rangeMetricKey, prior, measurement placementMeasurement) placementMeasurement {
-	if prior.epoch == measurement.epoch && prior.policy == measurement.policy && prior.codec == measurement.codec && prior.estimateOnly == measurement.estimateOnly && prior.at.Before(measurement.at) && !prior.at.IsZero() && measurement.cost > prior.cost {
-		measurement.growth = float64(measurement.cost-prior.cost) / measurement.at.Sub(prior.at).Seconds()
-	}
-	r.measurements.Store(key, measurement)
-	return measurement
 }

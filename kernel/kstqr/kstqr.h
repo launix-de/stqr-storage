@@ -3,6 +3,7 @@
 #define KSTQR_H
 #include "stqr.h"
 #include <linux/fs.h>
+#include <linux/hashtable.h>
 #include <linux/list.h>
 #include <linux/mutex.h>
 #include <linux/spinlock.h>
@@ -109,6 +110,8 @@ struct ks_fs {
 	bool readonly, failed, stopping, references;
 	struct delayed_work orphan_work;
 	unsigned orphan_cursor;
+	spinlock_t orphan_wait_lock;
+	DECLARE_HASHTABLE(orphan_waiting, 6);
 	atomic64_t cache_hits, cache_misses, rpc_gets, rpc_ranges, rpc_cas, read_windows;
 	atomic64_t read_bytes, read_ns, read_queue_ns;
 	atomic64_t writeback_batches, writeback_folios, writeback_bytes, writeback_errors,
@@ -171,6 +174,9 @@ int ks_snapshot_cached(struct ks_fs *, stqr_object_id, struct ks_snapshot *);
 int ks_cache_get(struct ks_fs *, stqr_object_id, void **, size_t *, stqr_info *);
 bool ks_cache_proof(struct ks_fs *, stqr_object_id, stqr_proof *);
 void ks_cache_forget(struct ks_fs *, stqr_object_id);
+bool ks_cache_cas_ordered(struct ks_fs *, stqr_object_id);
+bool ks_cache_cas_matches(struct ks_fs *, stqr_object_id, const void *, size_t,
+                          const stqr_info *, const stqr_transport_scope *);
 int ks_cache_directory_get(struct ks_fs *, const struct ks_node *, struct ks_entry **, size_t *);
 void ks_cache_directory_put(struct ks_fs *, const struct ks_node *, const struct ks_entry *, size_t);
 void ks_queue_invalidation(struct ks_fs *, const stqr_object_id *);
@@ -197,5 +203,7 @@ int ks_bucket_space(struct ks_fs *, stqr_space *);
 int ks_object_reference(struct ks_fs *, stqr_object_id, stqr_id, unsigned);
 int ks_collect_orphans(struct ks_fs *, bool *);
 void ks_schedule_orphans(struct ks_fs *);
+void ks_orphan_released(struct ks_fs *, stqr_object_id);
+void ks_orphan_clear_waiting(struct ks_fs *);
 int ks_setattr(struct ks_fs *, stqr_object_id, struct iattr *);
 #endif

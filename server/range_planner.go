@@ -12,6 +12,7 @@ import (
 
 type rangeDestination struct {
 	node           client.ID
+	boot           client.ID
 	volume         client.VolumeStats
 	capacity, free uint64
 	observed       time.Time
@@ -68,7 +69,7 @@ func (r *rangeManager) destinations(d BucketDescription, fresh ...bool) ([]range
 					own = addCapacity(own, reserve.Backing)
 				}
 			}
-			out = append(out, rangeDestination{node: snapshot.Node, volume: v, capacity: v.CapacityPhysical, free: addCapacity(v.AdmissionFreePhysical, min(own, v.GuaranteedRemainingPhysical)), observed: seen[snapshot.Node]})
+			out = append(out, rangeDestination{node: snapshot.Node, boot: snapshot.BootID, volume: v, capacity: v.CapacityPhysical, free: addCapacity(v.AdmissionFreePhysical, min(own, v.GuaranteedRemainingPhysical)), observed: seen[snapshot.Node]})
 		}
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -104,21 +105,12 @@ func (r *rangeManager) planNextGroup(group string, descriptions []BucketDescript
 	s.mu.RLock()
 	drainingNode := s.cfg.Node.Draining
 	draining := make(map[volume.ID]bool)
-	localVolumes := make(map[volume.ID]bool)
 	for _, managed := range s.volumes {
-		localVolumes[managed.store.Identity().VolumeID] = true
 		if managed.config.State == "draining" {
 			draining[managed.store.Identity().VolumeID] = true
 		}
 	}
 	s.mu.RUnlock()
-	r.mu.Lock()
-	for id := range r.capacityGoals {
-		if !localVolumes[id] {
-			delete(r.capacityGoals, id)
-		}
-	}
-	r.mu.Unlock()
 	var balance capacityMove
 	var balancing bool
 	for _, d := range descriptions {

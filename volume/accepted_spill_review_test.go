@@ -213,8 +213,8 @@ func TestAcceptedSpillFileOverwriteCASAndAppendRetry(t *testing.T) {
 			if err = v.Close(); err != nil {
 				t.Fatal(err)
 			}
-			if after := v.IOStats(); after.WriteOps != beforeClose.WriteOps || after.SyncOps != beforeClose.SyncOps {
-				t.Fatal("close wrote/synced an unrequested tail", beforeClose, after)
+			if after := v.IOStats(); after.SyncOps != beforeClose.SyncOps {
+				t.Fatal("ordinary close synced an unrequested tail", beforeClose, after)
 			}
 			reopened, err := New(name, 0, SSD)
 			if err != nil {
@@ -222,7 +222,7 @@ func TestAcceptedSpillFileOverwriteCASAndAppendRetry(t *testing.T) {
 			}
 			defer reopened.Close()
 			if !explicit {
-				mustGet(t, reopened, key, old)
+				mustGet(t, reopened, key, want)
 				return
 			}
 			mustGet(t, reopened, key, want)

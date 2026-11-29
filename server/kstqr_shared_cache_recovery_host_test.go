@@ -42,7 +42,7 @@ func TestKernelSharedCacheRecoveryHost(t *testing.T) {
 		t.Fatal("missing precise recovery/loss guards for negative controls")
 	}
 
-	for _, name := range []string{"plain", "sanitized", "old-unavailable-gate-negative", "old-loss-handler-negative", "invalid-ready-resurrection-negative"} {
+	for _, name := range []string{"plain", "sanitized", "old-unavailable-gate-negative", "old-loss-handler-negative", "invalid-ready-resurrection-negative", "old-root-victim-negative"} {
 		sanitize := name == "sanitized"
 		actual := prefix + update + copyEntry + get
 		if name == "old-unavailable-gate-negative" {
@@ -58,6 +58,17 @@ func TestKernelSharedCacheRecoveryHost(t *testing.T) {
 			}
 			// Deliberate single-guard mutation, not a historical source claim.
 			actual = prefix + strings.Replace(update, guard, "if (u->cursor", 1) + copyEntry + get
+		}
+		if name == "old-root-victim-negative" {
+			begin := strings.Index(actual, "\t\t/* Overlay namespace proofs")
+			if begin < 0 {
+				t.Fatal("missing root pressure selection")
+			}
+			end := strings.Index(actual[begin:], "\n\t\tmutex_unlock(&c->lock);")
+			if end < 0 {
+				t.Fatal("missing root selection boundary")
+			}
+			actual = actual[:begin] + actual[begin+end:]
 		}
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -84,6 +95,9 @@ func TestKernelSharedCacheRecoveryHost(t *testing.T) {
 				}
 				if name == "invalid-ready-resurrection-negative" {
 					want = "!old->valid && old->raw==NULL"
+				}
+				if name == "old-root-victim-negative" {
+					want = "root && root->valid"
 				}
 				if err == nil || !strings.Contains(string(out), want) {
 					t.Fatalf("source guard control did not fail intended assertion %q: %v\n%s", want, err, out)

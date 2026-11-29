@@ -150,6 +150,9 @@ func TestPlacementTargetMapExecutesStorageClassDiff(t *testing.T) {
 	centralPGRequest(t, source.node, group, 1, PlacementMask{NodeSelection: "list", Storage: &storage, Nodes: []PlacementNode{whitelistReplicaMask(source.node, x), whitelistReplicaMask(target.node, y)}})
 	// The plan is solved once. Executing the second difference must not
 	// reconstruct or rescore the first range after its first copy has moved.
+	// A busy optional transfer and node rest must never delay class/replica repair.
+	source.node.scopes.balanceBusy = true
+	source.node.scopes.balanceRestUntil = time.Now().Add(time.Hour)
 	m := source.node.scopes.buildPlacementTargets(group.String(), source.node.bucketSnapshots())
 	if m == nil || m.pending != 0 || len(m.targets) != 1 {
 		t.Fatalf("target map %+v", m)
@@ -159,6 +162,9 @@ func TestPlacementTargetMapExecutesStorageClassDiff(t *testing.T) {
 		p, ok := source.node.scopes.nextPlacementTarget(m)
 		if !ok || !p.ReplicaRelocate {
 			t.Fatal("missing required class move", i, p)
+		}
+		if m.optional {
+			t.Fatal("required class repair entered optional admission")
 		}
 		if moved[client.ID(p.Volume)] {
 			t.Fatal("copied the same target twice")

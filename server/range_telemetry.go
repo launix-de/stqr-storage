@@ -2,11 +2,13 @@
 package server
 
 import (
+	"math"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/launix-de/stqr-storage/client"
+	"github.com/launix-de/stqr-storage/internal/decay"
 	"github.com/launix-de/stqr-storage/volume"
 )
 
@@ -16,10 +18,14 @@ type rangeMetricKey struct {
 	bits   uint16
 }
 type rangeMetric struct {
+	// Lifetime totals exist only for the cumulative peer wire schema. Local
+	// rates consume event amounts directly, never total-minus-previous deltas.
 	read, write atomic.Uint64
 	active      atomic.Int64
 	mu          sync.Mutex
-	traffic     [2]statisticsCounter
+	born        time.Time
+	started     bool
+	traffic     [2]decay.Accumulator
 }
 
 // Range telemetry is advisory. Keep snapshots comfortably below the existing
@@ -46,17 +52,37 @@ func (b *Bucket) recordRangeTraffic(p principal, id volume.ObjectID, read, write
 		value, _ = r.metrics.LoadOrStore(key, newRangeMetric(now))
 	}
 	m := value.(*rangeMetric)
-	m.read.Add(read)
-	m.write.Add(write)
+	m.addTraffic(read, write)
 	m.active.Store(now.UnixNano())
 }
 
 func newRangeMetric(now time.Time) *rangeMetric {
-	m := &rangeMetric{}
-	for i := range m.traffic {
-		m.traffic[i].observe(now, 0, false)
+	return &rangeMetric{born: now}
+}
+
+func (m *rangeMetric) addTraffic(read, write uint64) {
+	if read != 0 {
+		m.read.Add(read)
 	}
-	return m
+	if write != 0 {
+		m.write.Add(write)
+	}
+	for i, amount := range [2]uint64{read, write} {
+		if amount == 0 {
+			continue
+		}
+		if amount <= math.MaxInt64 {
+			m.traffic[i].Add(int64(amount))
+			continue
+		}
+		// An unrepresentable amount invalidates the shared rate, never wraps
+		// into negative traffic. Only this invalid-input path takes the sample
+		// lock, preventing a Tick between the two saturating additions.
+		m.mu.Lock()
+		m.traffic[i].Add(math.MaxInt64)
+		m.traffic[i].Add(1)
+		m.mu.Unlock()
+	}
 }
 
 // Range aggregates are sampled by the existing node publisher, never a planner.
@@ -66,17 +92,23 @@ func (r *rangeManager) sampleRangeStatistics(now time.Time, halfLife time.Durati
 func (m *rangeMetric) sample(now time.Time, halfLife time.Duration) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if !m.traffic[0].started {
-		m.traffic[0].observe(now, m.read.Load(), false, halfLife)
-		m.traffic[1].observe(now, m.write.Load(), false, halfLife)
+	if !m.started {
+		start := m.born
+		if start.IsZero() {
+			start = now
+		}
+		// Establish the actual producer lifetime only from the publisher. The
+		// first Tick preserves every event already added before this baseline.
+		for i := range m.traffic {
+			m.traffic[i].Tick(start, halfLife)
+		}
+		m.started = true
+	}
+	if now.Sub(m.traffic[0].Snapshot().Switched) < time.Second {
 		return
 	}
-	if now.Sub(m.traffic[0].window.Snapshot().Switched) < time.Second {
-		return
-	}
-	for i, total := range [2]uint64{m.read.Load(), m.write.Load()} {
-		c := &m.traffic[i]
-		c.observe(now, total, true, halfLife)
+	for i := range m.traffic {
+		m.traffic[i].Tick(now, halfLife)
 	}
 }
 func (r *rangeManager) rangeWorkload(key rangeMetricKey) (float64, float64) {
@@ -89,11 +121,11 @@ func (r *rangeManager) rangeWorkload(key rangeMetricKey) (float64, float64) {
 func (m *rangeMetric) workload() (read, write float64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if pair := m.traffic[0].rate(); pair != nil {
-		read = pair.Average
+	if sample := m.traffic[0].Snapshot(); sample.Known && !sample.Saturated {
+		read = sample.Average
 	}
-	if pair := m.traffic[1].rate(); pair != nil {
-		write = pair.Average
+	if sample := m.traffic[1].Snapshot(); sample.Known && !sample.Saturated {
+		write = sample.Average
 	}
 	return
 }
@@ -103,14 +135,6 @@ func (r *rangeManager) collectRangeTelemetry(snap *client.StatsSnapshot) {
 	if image == nil {
 		return
 	}
-	r.measurements.Range(func(k, v any) bool {
-		key := k.(rangeMetricKey)
-		entry, ok := image.lookup(key.bucket, key.start)
-		if !ok || entry.Start != key.start || entry.PrefixBits != key.bits || len(entry.Locations) == 0 || entry.Locations[0].Node != r.node {
-			r.measurements.Delete(key)
-		}
-		return true
-	})
 	r.metrics.Range(func(k, v any) bool {
 		key, m := k.(rangeMetricKey), v.(*rangeMetric)
 		entry, ok := image.lookup(key.bucket, key.start)

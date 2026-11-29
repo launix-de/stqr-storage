@@ -818,7 +818,63 @@ static void space_send_cancellation(bool asynchronous) {
  stqr_close(c);
  printf("C STATFS cancellation async=%d preserves_pending_mutation=%d\n",asynchronous,asynchronous);
 }
+static void ordered_update_frame(struct stqr_socket *socket,stqr_id sid,unsigned cursor,char value) {
+    struct buf body={0},wire={0};stqr_u8 digest[32],rid[16]={99},frame[4]={0x82,0};size_t h=2;
+    assert(!sq_hash(256,&value,1,digest));put(&body,sid.bytes,16);number(&body,cursor,8);
+    number(&body,0,4);number(&body,1,4);number(&body,0,1);number(&body,0,8);number(&body,1,8);
+    number(&body,0,1);number(&body,1,8);put(&body,digest,32);blob(&body,&value,1);
+    number(&wire,1,1);number(&wire,3,1);number(&wire,0x112,2);put(&wire,rid,16);put(&wire,body.p,body.n);
+    if(wire.n<126)frame[1]=(stqr_u8)wire.n;else{frame[1]=126;frame[2]=(stqr_u8)(wire.n>>8);frame[3]=(stqr_u8)wire.n;h=4;}
+    put(&socket->replies,frame,h);put(&socket->replies,wire.p,wire.n);drop(&body);drop(&wire);
+}
+struct ordered_view {unsigned cursor;char value;};
+static void ordered_update(void *arg,const stqr_update *u) {
+    struct ordered_view *view=arg;if(!u)return;assert(u->change==0&&u->cursor==view->cursor+1&&u->size==1);
+    view->cursor=(unsigned)u->cursor;view->value=*(const char*)u->data;
+}
+struct scoped_result {struct result result;stqr_transport_scope *scope;};
+static void scoped_completed(void *arg,int error,int status,void *data,size_t n,const stqr_info *info) {
+    struct scoped_result *r=arg;assert(!error&&r->scope->session==1);
+    completed(&r->result,error,status,data,n,info);
+}
+static void scoped_mutation_push_order(void) {
+    struct stqr_socket socket={0},other_socket={0};stqr_client *c=sq_alloc(sizeof(*c));
+    struct result sub={0},reply={0};stqr_object_id object={{17}};stqr_id sid={{19}};stqr_u64 cursor=0;
+    stqr_options options={.accepted=1};stqr_transport_scope scope={0};struct ordered_view view={1,'B'};
+    assert(c);c->socket=&socket;c->bucket.bytes[0]=1;c->scope_client.bytes[0]=91;c->scope_sequence=c->scope_session=1;
+    c->capabilities=STQR_CAP_DURABILITY|STQR_CAP_SUBSCRIPTIONS|STQR_CAP_ORDERED_MUTATION_PUSH;
+    assert(!stqr_subscribe_async(c,object,sid,&cursor,completed,&sub));while(!sub.called)assert(stqr_poll(c,0)>0);
+    assert(!sub.error&&stqr_subscription_ordered(c,sid));stqr_set_update_handler(c,ordered_update,&view);
+    options.request_id.bytes[0]=81;socket.hold=1;struct scoped_result first={.scope=&scope};
+    assert(!stqr_cas_scoped_async(c,object,1,0,"A",1,"B",1,&options,&scope,scoped_completed,&first));
+    ordered_update_frame(&socket,sid,2,'A');ordered_update_frame(&socket,sid,3,'B');
+    put(&socket.replies,socket.held.p,socket.held.n);drop(&socket.held);socket.hold=0;
+    while(!first.result.called)assert(stqr_poll(c,0)>0);
+    assert(!first.result.error&&view.cursor==3&&view.value=='B'&&scope.session==1&&stqr_subscription_scope_matches(c,sid,&scope));
+    struct sq_channel *original=c->active,*other=sq_alloc(sizeof(*other));assert(other);save_channel(c);
+    other->socket=&other_socket;other->scope_session=2;other->capabilities=c->capabilities;other->next=c->channels;c->channels=other;c->channel_count++;
+    load_channel(c,other);memset(&reply,0,sizeof(reply));options.request_id.bytes[0]=82;
+    assert(!stqr_cas_scoped_async(c,object,1,0,"A",1,"B",1,&options,&scope,completed,&reply));
+    while(!reply.called)assert(stqr_poll(c,0)>0);
+    // Identical bytes and zero HDD runtime do not certify another owner's SID.
+    assert(!reply.error&&scope.session==2&&!stqr_subscription_scope_matches(c,sid,&scope));
+    load_channel(c,original);assert(stqr_subscription_ordered(c,sid));
+    scope.client=c->scope_client;scope.session=1;assert(stqr_subscription_scope_matches(c,sid,&scope));
+    c->scope_session=3;assert(!stqr_subscription_scope_matches(c,sid,&scope));c->scope_session=1;
+    c->capabilities&=~(stqr_u64)STQR_CAP_ORDERED_MUTATION_PUSH;assert(!stqr_subscription_ordered(c,sid)&&!stqr_subscription_scope_matches(c,sid,&scope));
+    memset(&reply,0,sizeof(reply));options.request_id.bytes[0]=83;
+    assert(!stqr_cas_scoped_async(c,object,1,0,"A",1,"B",1,&options,&scope,completed,&reply));while(!reply.called)assert(stqr_poll(c,0)>0);assert(!scope.session);
+    c->capabilities|=STQR_CAP_ORDERED_MUTATION_PUSH;memset(&reply,0,sizeof(reply));options.request_id.bytes[0]=84;socket.hold=1;
+    assert(!stqr_cas_scoped_async(c,object,1,0,"A",1,"B",1,&options,&scope,completed,&reply));c->scope_session=4;
+    put(&socket.replies,socket.held.p,socket.held.n);drop(&socket.held);socket.hold=0;while(!reply.called)assert(stqr_poll(c,0)>0);assert(!scope.session);
+    scope.session=99;memset(scope.client.bytes,99,16);
+    assert(stqr_cas_scoped_async(c,object,1,0,"A",1,"B",1,NULL,&scope,completed,&reply)==-EINVAL && !scope.session && zero(scope.client.bytes,16));
+    assert(!socket.calls[0x122]&&!socket.calls[0x119]&&!other_socket.calls[0x122]&&!other_socket.calls[0x119]);
+    stqr_close(c);
+    puts("C ordered scoped CAS dispatches A2/B3 before ACK; owner/session/cap/invalid-argument fallbacks are conservative; no fences");
+}
 int main(void) {
+    scoped_mutation_push_order();
     discard_has_no_pending_or_fence();
     discard_no_send_preserves_other_write(1);discard_no_send_preserves_other_write(0);
     retirement_drains_before_fresh_subscribe();retirement_owner_teardown_and_reuse();retirement_mixed_owner_middle_unlink();

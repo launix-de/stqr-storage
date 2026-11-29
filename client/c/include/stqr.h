@@ -80,6 +80,7 @@ void stqr_free(void *data);
  * Transport failure of a possibly sent write reports -EINPROGRESS. */
 #define STQR_CAP_CONNECTION_SYNC 524288U
 #define STQR_CAP_ACCEPTED_STREAMS (1U << 21)
+#define STQR_CAP_ORDERED_MUTATION_PUSH (1U << 22)
 #define STQR_CAP_ACCEPTED_REFERENCES 1048576U
 /* Filesystem-only opt-in; defaults to durable references. Persists across
  * owner routing/reconnect; unsupported accepted-reference peers reject it. */
@@ -93,6 +94,22 @@ int stqr_stat_async(stqr_client *, stqr_object_id, stqr_completion, void *);
 int stqr_cas_async(stqr_client *, stqr_object_id, unsigned, stqr_u64,
                   const void *, size_t, const void *, size_t,
                   const stqr_options *, stqr_completion, void *);
+/* LOCAL transport identity, never an object version or a persistence proof.
+ * Only compare using stqr_subscription_scope_matches under normal framing
+ * serialization. These accessors perform no I/O. A match certifies transport
+ * ordering only: the caller must still validate object, after-image and cache
+ * coverage. Never persist a scope or use it after its binding is lost/retired.
+ * Scoped CAS requires a nonzero request_id; output storage lives until callback.
+ * Any submission/completion error or unsupported peer leaves output zero, while
+ * ordinary CAS behavior remains unchanged. This does not request a sync. */
+typedef struct { stqr_id client; stqr_u64 session; } stqr_transport_scope;
+int stqr_subscription_scope_matches(stqr_client *, stqr_id subscription,
+                                    const stqr_transport_scope *);
+int stqr_subscription_ordered(stqr_client *, stqr_id subscription);
+int stqr_cas_scoped_async(stqr_client *, stqr_object_id, unsigned, stqr_u64,
+                         const void *, size_t, const void *, size_t,
+                         const stqr_options *, stqr_transport_scope *,
+                         stqr_completion, void *);
 /* No individual success reply: explicit sync confirms these enqueued writes.
  * Errors (including redirects which cannot be completed) survive until sync.
  * Payload is copied/framed before submission returns; maximum one MiB. */

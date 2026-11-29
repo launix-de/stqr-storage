@@ -15,6 +15,9 @@ func (v *Volume) encodeAccountingRanges() ([]byte, error) {
 	if v.rangeAccounting == nil {
 		return nil, nil
 	}
+	if v.rangeAccounting.cacheUnknown {
+		return nil, ErrRangeAccountingUnknown
+	}
 	keys := make([]AccountingRange, 0, len(v.rangeAccounting.rows))
 	for r, row := range v.rangeAccounting.rows {
 		if row.known {
@@ -89,7 +92,7 @@ func decodeAccountingRanges(raw []byte, all map[ID]bucketAllocation) (*accountin
 			return nil, false
 		}
 		row := result.add(r)
-		row.known = true
+		result.setKnown(row, true)
 		pos := 56
 		for _, a := range []*AccountingTotals{&row.totals.Ordinary, &row.totals.Imported} {
 			values := []*uint64{&a.Logical, &a.Payload, &a.Metadata, &a.Records, &a.Objects, &a.ReplicaRecords}

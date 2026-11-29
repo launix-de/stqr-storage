@@ -1227,7 +1227,7 @@ static void ks_release_reference(struct work_struct *work)
 	if (err)
 		pr_warn_ratelimited("kstqr: retaining open reference after asynchronous close error: %d\n", err);
 	else
-		ks_schedule_orphans(f);
+		ks_orphan_released(f, ref->id);
 	leave_fs(f, saved);
 	kfree(ref);
 }
@@ -1739,6 +1739,7 @@ static void ks_put_super(struct super_block *sb)
 		return;
 	WRITE_ONCE(f->stopping, true);
 	cancel_delayed_work_sync(&f->orphan_work);
+	ks_orphan_clear_waiting(f);
 	if (f->lower)
 		WRITE_ONCE(f->lower->stopping, true);
 	/* Read/writeback jobs can finish by retiring a PIN or completing an
@@ -1908,6 +1909,8 @@ static int ks_fill_super(struct super_block *sb, struct fs_context *fc)
 	mutex_init(&f->overlay_lock);
 	mutex_init(&f->overlay_cache_lock);
 	spin_lock_init(&f->inode_lock);
+	spin_lock_init(&f->orphan_wait_lock);
+	hash_init(f->orphan_waiting);
 	INIT_LIST_HEAD(&f->inodes);
 	INIT_WORK(&f->invalidation_work, ks_invalidation_worker);
 	INIT_DELAYED_WORK(&f->orphan_work, ks_orphan_worker);
