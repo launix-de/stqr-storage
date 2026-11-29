@@ -841,7 +841,11 @@ static ssize_t ks_write_iter(struct kiocb *iocb, struct iov_iter *from)
  }
  job->iocb = iocb; job->file = get_file(iocb->ki_filp); job->length = length;
  INIT_WORK(&job->work, ks_write_request_worker);
- queue_work(((struct ks_fs *)file_inode(job->file)->i_sb->s_fs_info)->read_queue, &job->work);
+ /* This outer job can wait for dirty-folio writeback on read_queue. Keep
+  * it outside that queue's active-slot budget: enough concurrent writes
+  * could otherwise occupy every slot while their completion is queued behind
+  * them. get_file above pins the mount until the worker's final fput. */
+ queue_work(system_unbound_wq, &job->work);
  return -EIOCBQUEUED;
 }
 /* Queue contiguous windows without waiting in the caller. A bounded worker
