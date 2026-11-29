@@ -27,8 +27,8 @@ interval. Overflow saturates and is explicitly invalid, rather than wrapping.
 `Tick` computes the rate using the actual interval, then updates the mean with
 `alpha = -expm1(-ln(2) * elapsed / halfLife)`. The default half-life and every
 dashboard mean are exactly seven days. The first tick starts measurement; the
-first completed interval seeds the mean. Idle intervals contribute zero and
-decay it normally. Duplicate/backwards ticks do not consume pending additions.
+mean starts at zero and every completed interval, including the first, uses this
+formula. Idle intervals contribute zero and decay it normally. Duplicate/backwards ticks do not consume pending additions.
 
 ## Sampling and consumers
 

@@ -29,15 +29,16 @@ func TestStatisticsPlacementVolumeRetainsConfiguredHalfLife(t *testing.T) {
 			halfLife := s.placementStatsHalfLife()
 			sample(3, start.Add(3*time.Second+halfLife), 300)
 			read, write := s.statistics.volumeForecast(node, boot, disk, time.Now())
-			if math.Abs(read-50) > 1e-9 || math.Abs(write-100) > 1e-9 {
-				t.Fatalf("configured volume half-life ignored: got read=%g write=%g; want 50/100", read, write)
+			initialMean := 100 * (1 - math.Exp2(-3/halfLife.Seconds()))
+			if math.Abs(read-initialMean/2) > 1e-9 || math.Abs(write-initialMean) > 1e-9 {
+				t.Fatalf("configured volume half-life ignored: got read=%g write=%g; want %g/%g", read, write, initialMean/2, initialMean)
 			}
 			rangeRead, rangeWrite := s.scopes.rangeWorkload(key)
 			if math.Abs(rangeRead-read) > 1e-9 || math.Abs(rangeWrite-write) > 1e-9 {
 				t.Fatal("volume and range configuration diverged", read, write, rangeRead, rangeWrite)
 			}
 			displayed := s.statistics.frames(nil).Volumes[disk.String()]
-			want := 100 * math.Exp2(-halfLife.Seconds()/decay.DefaultLongHalfLife.Seconds())
+			want := 100 * (1 - math.Exp2(-3/decay.DefaultLongHalfLife.Seconds())) * math.Exp2(-halfLife.Seconds()/decay.DefaultLongHalfLife.Seconds())
 			if displayed.Read == nil || math.Abs(displayed.Read.Average-want) > 1e-9 || displayed.Read.Last != 0 {
 				t.Fatal("dashboard weekly history changed with placement config", displayed.Read, want)
 			}

@@ -30,15 +30,16 @@ func TestSharedForecastGrowthExactIdleShrinkAndBoot(t *testing.T) {
 			}
 			observe(0, base)
 			observe(3*time.Second, base+300)
-			if rate := b.volumeGrowthForecast(node, boot, disk, time.Now()); rate != 100 {
+			want := 100 * (1 - math.Exp2(-3/time.Hour.Seconds()))
+			if rate := b.volumeGrowthForecast(node, boot, disk, time.Now()); math.Abs(rate-want) > 1e-10 {
 				t.Fatal("integer delta or second scaling lost", rate)
 			}
 			observe(3*time.Second+time.Hour, base)
-			if rate := b.volumeGrowthForecast(node, boot, disk, time.Now()); math.Abs(rate-50) > 1e-10 {
+			if rate := b.volumeGrowthForecast(node, boot, disk, time.Now()); math.Abs(rate-want/2) > 1e-10 {
 				t.Fatal("shrink reset mean instead of contributing measured zero", rate)
 			}
 			for i := 0; i < 10; i++ {
-				if rate := b.volumeGrowthForecast(node, boot, disk, time.Now()); rate != 50 {
+				if rate := b.volumeGrowthForecast(node, boot, disk, time.Now()); math.Abs(rate-want/2) > 1e-10 {
 					t.Fatal("getter modified mean", rate)
 				}
 			}
@@ -67,8 +68,9 @@ func TestSharedForecastAllocationSourceAndPruning(t *testing.T) {
 	}
 	observe(0, 100)
 	observe(3, 400)
+	want := 100 * (1 - math.Exp2(-3/defaultPlacementStatsHalfLife.Seconds()))
 	for i := 0; i < 100; i++ {
-		if rate := s.statistics.allocationGrowth(client.ID(bucket), disk, time.Now()); rate != 100 {
+		if rate := s.statistics.allocationGrowth(client.ID(bucket), disk, time.Now()); math.Abs(rate-want) > 1e-10 {
 			t.Fatal("shared bucket/volume growth lost", rate)
 		}
 	}
