@@ -734,7 +734,11 @@ func (s *Server) execute(m client.Message, ws *wsSession) ([]byte, int, error) {
 		} else {
 			e.U16(1)
 		}
-		caps, membership, revision := capabilityAcceptedStreams|client.CapabilityAcceptedReferences|client.CapabilityConnectionSync|client.CapabilityBucketFormat|client.CapabilityObjectReferences|client.CapabilityPeerTransport|client.CapabilityNodeAdmin|client.CapabilityObjectSubscriptions|client.CapabilityDurability, uint64(1), c.Generation
+		// On an uninterrupted direct-owner WebSocket, publication queues the
+		// mutation's update (or a fail-closed RESYNC) before its reply. This is
+		// a visibility cut, not durability or ordering across owner sessions.
+		// Consumers must bind both the subscription and reply to that session.
+		caps, membership, revision := client.CapabilityOrderedMutationPush|capabilityAcceptedStreams|client.CapabilityAcceptedReferences|client.CapabilityConnectionSync|client.CapabilityBucketFormat|client.CapabilityObjectReferences|client.CapabilityPeerTransport|client.CapabilityNodeAdmin|client.CapabilityObjectSubscriptions|client.CapabilityDurability, uint64(1), c.Generation
 		if !referenceSupported {
 			caps &^= client.CapabilityObjectReferences | client.CapabilityAcceptedReferences
 		}
