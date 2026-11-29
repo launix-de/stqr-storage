@@ -22,7 +22,9 @@ struct ks_rpc {
     struct ks_fs *fs;
 	struct mutex lock;
 	stqr_client *client;
-	struct work_struct receive;
+	struct work_struct receive, reconnect;
+    stqr_request_owner reconnect_owner;
+    bool reconnect_scheduled, reconnect_stopping; /* rpc.lock */
 	bool receive_started;
 	u64 reconnect_epoch; /* Protected by lock; coalesces concurrent recovery. */
 };

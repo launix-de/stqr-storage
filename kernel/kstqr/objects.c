@@ -41,28 +41,45 @@ static bool nullid(stqr_object_id id)
 }
 /* A single owner connection can carry many requests. Only encoding/framing
  * holds rpc->lock; reply callbacks complete independent callers and folios. */
+static int ks_reconnect_owner_wait(struct ks_fs *,struct ks_rpc *,const stqr_request_owner *);
+/* Reauthentication may wait for an offline owner. Keep the receiver runnable
+ * so the same client's healthy owner sockets still complete independently. */
+static void ks_rpc_reconnect(struct work_struct *work)
+{
+    struct ks_rpc *rpc=container_of(work,struct ks_rpc,reconnect);
+    mutex_lock(&rpc->lock);
+    stqr_request_owner owner=rpc->reconnect_owner;
+    if(!rpc->reconnect_stopping&&rpc->fs&&!READ_ONCE(rpc->fs->stopping))
+        ks_reconnect_owner_wait(rpc->fs,rpc,&owner);
+    rpc->reconnect_scheduled=false;
+    mutex_unlock(&rpc->lock);
+}
 static void ks_rpc_receive(struct work_struct *work)
 {
 	struct ks_rpc *rpc = container_of(work, struct ks_rpc, receive);
 	int result;
 	mutex_lock(&rpc->lock);
+    if(rpc->reconnect_stopping){mutex_unlock(&rpc->lock);return;}
 	do {
 		result = rpc->client ? stqr_poll(rpc->client, 0) : 0;
 	} while (result > 0);
-    /* Socket loss also removes subscription coverage. Reconnect from this
-     * existing event worker so an idle mmap can regain coverage without a new
-     * application read and without introducing another socket or polling loop. */
-    if(result<0 && rpc->fs && !READ_ONCE(rpc->fs->stopping))
-    {
+    /* The ticket belongs to the actual failed socket, not mutable active.
+     * One existing workqueue job owns it until completion; repeated failure
+     * callbacks cannot replace that ticket while its dial is in progress. */
+    if(result<0 && rpc->fs && !rpc->reconnect_stopping &&
+       !READ_ONCE(rpc->fs->stopping) && !rpc->reconnect_scheduled &&
+       !stqr_failed_owner(rpc->client,&rpc->reconnect_owner)) {
         rpc->reconnect_epoch++;
-        ks_reconnect_wait(rpc->fs,rpc->client);
+        rpc->reconnect_scheduled=true;
+        ks_queue_fence_work(&rpc->reconnect);
     }
 	mutex_unlock(&rpc->lock);
 }
 static void ks_rpc_readable(void *arg)
 {
 	struct ks_rpc *rpc = arg;
-	ks_queue_fence_work(&rpc->receive);
+	if(READ_ONCE(rpc->receive_started)&&!READ_ONCE(rpc->reconnect_stopping))
+        ks_queue_fence_work(&rpc->receive);
 }
 void ks_rpc_start(struct ks_rpc *rpc,struct ks_fs *fs)
 {
@@ -70,6 +87,8 @@ void ks_rpc_start(struct ks_rpc *rpc,struct ks_fs *fs)
 	stqr_set_accepted_references(rpc->client,1);
     rpc->client->nonblocking_owners=fs!=NULL;
     INIT_WORK(&rpc->receive, ks_rpc_receive);
+    INIT_WORK(&rpc->reconnect,ks_rpc_reconnect);
+    rpc->reconnect_scheduled=rpc->reconnect_stopping=false;
 	rpc->receive_started = true;
 	stqr_set_readable_handler(rpc->client, ks_rpc_readable, rpc);
 	ks_rpc_readable(rpc);
@@ -79,10 +98,12 @@ void ks_rpc_stop(struct ks_rpc *rpc)
 	if (!rpc->receive_started)
 		return;
 	mutex_lock(&rpc->lock);
+    rpc->reconnect_stopping=true;
+    rpc->receive_started=false;
 	stqr_set_readable_handler(rpc->client, NULL, NULL);
 	mutex_unlock(&rpc->lock);
 	cancel_work_sync(&rpc->receive);
-	rpc->receive_started = false;
+    cancel_work_sync(&rpc->reconnect);
 }
 struct ks_async_result {
     stqr_client *client;
@@ -139,26 +160,22 @@ bool ks_transport_retryable(stqr_client *client, int err)
 }
 /* Entry/return holds framing. Socket deadlines and retry waits belong to a
  * private owner dial, never the shared client lock or another healthy owner. */
-int ks_reconnect_wait(struct ks_fs *f, stqr_client *client)
+static int ks_reconnect_owner_wait(struct ks_fs *f,struct ks_rpc *rpc,const stqr_request_owner *owner)
 {
-    struct ks_rpc *rpc=NULL;
-    stqr_request_owner owner={0};
+    stqr_client *client=rpc->client;
     unsigned pause=20;
-    for(unsigned i=0;i<KS_RPC_SLOTS;i++)if(f->rpc[i].client==client){rpc=&f->rpc[i];break;}
-    if(!rpc)return -EINVAL;
-    if(stqr_failed_owner(client,&owner)&&stqr_current_owner(client,&owner))return -ENOTCONN;
     for(;;){
         stqr_owner_reconnect *attempt=NULL;
         int err;
-        if(READ_ONCE(f->stopping))return -ESHUTDOWN;
+        if(READ_ONCE(f->stopping)||rpc->reconnect_stopping)return -ESHUTDOWN;
         if(fatal_signal_pending(current))return -EINTR;
-        err=stqr_owner_reconnect_begin(client,&owner,&attempt);
+        err=stqr_owner_reconnect_begin(client,owner,&attempt);
         if(!err&&!attempt)return 0;
         if(!err){
             mutex_unlock(&rpc->lock);
             err=stqr_owner_reconnect_wait(attempt);
             mutex_lock(&rpc->lock);
-            if(READ_ONCE(f->stopping)){stqr_owner_reconnect_cancel(attempt);return -ESHUTDOWN;}
+            if(READ_ONCE(f->stopping)||rpc->reconnect_stopping){stqr_owner_reconnect_cancel(attempt);return -ESHUTDOWN;}
             /* finish disposes the independent dial on every path. */
             err=stqr_owner_reconnect_finish(client,attempt);
             if(!err){if(client==f->rpc[0].client)ks_cache_reconnected(f);return 0;}
@@ -169,6 +186,14 @@ int ks_reconnect_wait(struct ks_fs *f, stqr_client *client)
         mutex_lock(&rpc->lock);
         pause=min(pause*2,1000U);
     }
+}
+int ks_reconnect_wait(struct ks_fs *f,stqr_client *client)
+{
+    struct ks_rpc *rpc=NULL;stqr_request_owner owner={0};
+    for(unsigned i=0;i<KS_RPC_SLOTS;i++)if(f->rpc[i].client==client){rpc=&f->rpc[i];break;}
+    if(!rpc)return -EINVAL;
+    if(stqr_failed_owner(client,&owner)&&stqr_current_owner(client,&owner))return -ENOTCONN;
+    return ks_reconnect_owner_wait(f,rpc,&owner);
 }
 /* Software contract: a completed 503 rejects just this request, not the
  * transport. Retry it with the same identity after yielding outside framing.
