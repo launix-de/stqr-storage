@@ -5,6 +5,7 @@
 #define sq_alloc policy_alloc
 #define sq_send policy_send
 #define sq_recv policy_recv
+#define sq_recv_some policy_recv_some
 #define sq_wait policy_wait
 #define sq_connect policy_connect
 #define sq_disconnect policy_disconnect
@@ -12,6 +13,7 @@
 #undef sq_alloc
 #undef sq_send
 #undef sq_recv
+#undef sq_recv_some
 #undef sq_wait
 #undef sq_connect
 #undef sq_disconnect
@@ -101,6 +103,12 @@ int policy_send(struct stqr_socket *socket,const void *data,size_t size) {
 int policy_recv(struct stqr_socket *socket,void *out,size_t n) {
     if(n>socket->replies.n-socket->replies.pos)return -EIO;
     memcpy(out,socket->replies.p+socket->replies.pos,n);socket->replies.pos+=n;return 0;
+}
+int policy_recv_some(struct stqr_socket *socket,void *out,size_t n) {
+    size_t available=socket->replies.n-socket->replies.pos;
+    if(!available)return -EAGAIN;
+    if(n>available)n=available;
+    int err=policy_recv(socket,out,n);return err?err:(int)n;
 }
 int policy_wait(struct stqr_socket *socket,unsigned ms) {
     (void)ms;return socket->replies.pos<socket->replies.n;
