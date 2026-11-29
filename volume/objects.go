@@ -215,6 +215,12 @@ func (v *Volume) loadDedupe(id ID) (dedupe, bool, error) {
 	if id == (ID{}) {
 		return d, false, nil
 	}
+	// The completed membership filter is maintained before index publication.
+	// A negative proves this receipt is absent; it does not prove that the
+	// request never executed. Unknown and positive hints still use the index.
+	if !v.MayContainRequest(id) {
+		return d, false, nil
+	}
 	ptr, e := v.lookup(requestKey(id))
 	if e != nil || ptr == 0 {
 		return d, false, e
