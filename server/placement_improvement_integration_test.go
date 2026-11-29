@@ -197,6 +197,10 @@ func TestDaemonPlacementImprovement(t *testing.T) {
 				break
 			}
 		}
+		// sourceDone retires the handoff before move returns from finishPG.
+		// Rest is published at worker completion; map/authority readiness alone
+		// cannot establish that the optional worker has released its lease.
+		ready = ready && !s.scopes.balanceBusy
 		s.scopes.mu.Unlock()
 		s.opMu.RUnlock()
 		if len(entry.Locations) == 1 && entry.Locations[0].Volume == client.ID(cold.Identity().VolumeID) && ready {
