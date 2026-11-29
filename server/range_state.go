@@ -11,6 +11,7 @@ import (
 	"sort"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
@@ -91,30 +92,33 @@ type rangeTxn struct {
 	remaining                                                     uint64
 }
 type rangeManager struct {
-	learnedMu     sync.Mutex
-	learned       map[rangeAccountingHintKey]rangeAccountingHint
-	learnedScopes atomic.Pointer[[]volume.AccountingRange]
-	metrics       sync.Map
-	pgOffers      map[client.ID]rangePlan
-	pgCatalog     atomic.Pointer[pgRebuildCatalog]
-	pgRuntime     pgRebuildRuntime
-	pgStates      map[client.ID]*pgRebuildState
-	pgRounds      map[[32]byte]pgRebuildRound
-	pgOrder       [][32]byte
-	activity      atomic.Pointer[rangeActivity]
-	lastError     error
-	pressures     []rangePressure
-	capacityGoals map[volume.ID]*capacityGoal
-	mu            sync.Mutex
-	server        *Server
-	journal       *controlJournal
-	node          client.ID
-	txns          map[[32]byte]*rangeTxn
-	activeTxns    map[volume.ID]map[[32]byte]*rangeTxn
-	order         [][32]byte
-	initialized   bool
-	memoCursor    *volume.Key
-	capacityWake  chan struct{}
+	learnedMu        sync.Mutex
+	learned          map[rangeAccountingHintKey]rangeAccountingHint
+	learnedScopes    atomic.Pointer[[]volume.AccountingRange]
+	metrics          sync.Map
+	pgOffers         map[client.ID]rangePlan
+	pgCatalog        atomic.Pointer[pgRebuildCatalog]
+	pgRuntime        pgRebuildRuntime
+	pgStates         map[client.ID]*pgRebuildState
+	pgRounds         map[[32]byte]pgRebuildRound
+	pgOrder          [][32]byte
+	activity         atomic.Pointer[rangeActivity]
+	lastError        error
+	pressures        []rangePressure
+	capacityGoals    map[volume.ID]*capacityGoal
+	balanceGroups    map[string]*placementBalanceGate
+	balanceBusy      bool
+	balanceRestUntil time.Time
+	mu               sync.Mutex
+	server           *Server
+	journal          *controlJournal
+	node             client.ID
+	txns             map[[32]byte]*rangeTxn
+	activeTxns       map[volume.ID]map[[32]byte]*rangeTxn
+	order            [][32]byte
+	initialized      bool
+	memoCursor       *volume.Key
+	capacityWake     chan struct{}
 }
 
 func (s *Server) initRanges(dataDir string) error {

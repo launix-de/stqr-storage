@@ -26,13 +26,23 @@ func (c *statisticsCounter) observe(now time.Time, total uint64, tick bool, half
 	if len(halfLives) > 0 {
 		halfLife = halfLives[0]
 	}
-	if !c.started || total < c.previous || total-c.previous > math.MaxInt64 {
+	c.observeChange(now, total, tick, halfLife, false)
+}
+
+// Gauges contribute only measured positive growth. Shrinkage advances the
+// baseline and contributes zero; it is not a producer reset or a negative write.
+func (c *statisticsCounter) observeGrowth(now time.Time, total uint64, halfLife time.Duration) {
+	c.observeChange(now, total, true, halfLife, true)
+}
+func (c *statisticsCounter) observeChange(now time.Time, total uint64, tick bool, halfLife time.Duration, positiveOnly bool) {
+	delta := subtractCapacity(total, c.previous)
+	if !c.started || !positiveOnly && total < c.previous || delta > math.MaxInt64 {
 		c.previous, c.started = total, true
 		c.window = decay.Accumulator{}
 		c.window.Tick(now, halfLife)
 		return
 	}
-	c.window.Add(int64(total - c.previous))
+	c.window.Add(int64(delta))
 	c.previous = total
 	if tick {
 		c.window.Tick(now, halfLife)
@@ -109,29 +119,39 @@ type statisticsBook struct {
 	peers                   map[client.ID]*statisticsBook
 	io, userIO              statisticsIOCounters
 	volumes, buckets, users map[string]*statisticsIOCounters
+	volumeGrowth            map[string]*statisticsCounter
+	allocations             map[statisticsAllocationKey]*statisticsCounter
+	moveNS, moveCount       decay.Accumulator
 }
 
-func observeStatisticsEntities(records map[string]*statisticsIOCounters, totals map[string]client.IOStats, now time.Time, logicalOnly bool, placementHalfLives ...time.Duration) map[string]*statisticsIOCounters {
+// One keyed update/prune path for every aggregate dimension.
+func observeStatisticsRecords[K comparable, C any, T any](records map[K]*C, totals map[K]T, observe func(*C, T)) map[K]*C {
 	if records == nil {
-		records = make(map[string]*statisticsIOCounters, len(totals))
+		records = make(map[K]*C, len(totals))
 	}
-	for id, io := range totals {
-		c := records[id]
-		if c == nil {
-			c = &statisticsIOCounters{logicalOnly: logicalOnly}
-			records[id] = c
+	for key, total := range totals {
+		record := records[key]
+		if record == nil {
+			record = new(C)
+			records[key] = record
 		}
+		observe(record, total)
+	}
+	for key := range records {
+		if _, ok := totals[key]; !ok {
+			delete(records, key)
+		}
+	}
+	return records
+}
+func observeStatisticsEntities(records map[string]*statisticsIOCounters, totals map[string]client.IOStats, now time.Time, logicalOnly bool, placementHalfLives ...time.Duration) map[string]*statisticsIOCounters {
+	return observeStatisticsRecords(records, totals, func(c *statisticsIOCounters, io client.IOStats) {
+		c.logicalOnly = logicalOnly
 		c.observe(now, io)
 		if len(placementHalfLives) > 0 {
 			c.observePlacement(now, io, placementHalfLives[0])
 		}
-	}
-	for id := range records {
-		if _, ok := totals[id]; !ok {
-			delete(records, id)
-		}
-	}
-	return records
+	})
 }
 
 func (b *statisticsBook) observe(snap client.StatsSnapshot, users map[string]client.IOStats, halfLives ...time.Duration) {
@@ -150,11 +170,15 @@ func (b *statisticsBook) observeSnapshot(snap client.StatsSnapshot, readUsers fu
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.node != snap.Node || b.boot != snap.BootID {
+		if !b.observed.IsZero() {
+			b.moveNS, b.moveCount = decay.Accumulator{}, decay.Accumulator{}
+		}
 		// Reset in place under the book lock, never copy its mutex.
 		b.node, b.boot, b.observed = snap.Node, snap.BootID, time.Time{}
 		b.sequence = 0
 		b.io, b.userIO = statisticsIOCounters{}, statisticsIOCounters{}
 		b.volumes, b.buckets, b.users = nil, nil, nil
+		b.volumeGrowth, b.allocations = nil, nil
 	}
 	if !b.observed.IsZero() && (now.Sub(b.observed) < dashboardRateInterval || snap.Sequence != 0 && snap.Sequence <= b.sequence) {
 		return false
@@ -164,14 +188,19 @@ func (b *statisticsBook) observeSnapshot(snap client.StatsSnapshot, readUsers fu
 	users := readUsers()
 	b.io.observe(now, snap.IO)
 	volumes := make(map[string]client.IOStats, len(snap.Volumes))
+	growth := make(map[string]uint64, len(snap.Volumes))
 	for _, v := range snap.Volumes {
 		volumes[v.ID.String()] = v.IO
+		growth[v.ID.String()] = v.AllocatedPhysical
 	}
 	buckets := make(map[string]client.IOStats, len(snap.Buckets))
 	for _, v := range snap.Buckets {
 		buckets[v.ID.String()] = v.IO
 	}
 	b.volumes = observeStatisticsEntities(b.volumes, volumes, now, false, halfLife)
+	b.volumeGrowth = observeGrowthEntities(b.volumeGrowth, growth, now, halfLife)
+	b.moveNS.Tick(now, halfLife)
+	b.moveCount.Tick(now, halfLife)
 	b.buckets = observeStatisticsEntities(b.buckets, buckets, now, false)
 	b.users = observeStatisticsEntities(b.users, users, now, true)
 	var total client.IOStats
@@ -199,6 +228,9 @@ func (s *Server) observeStatistics(snap client.StatsSnapshot) {
 		}
 		return users
 	}, halfLife)
+	if sampled {
+		s.statistics.observeAllocationGrowth(time.Unix(0, int64(snap.CapturedUnixNS)), s.quotaUsage.Load(), halfLife)
+	}
 	if sampled && s.scopes != nil {
 		s.scopes.sampleRangeStatistics(time.Unix(0, int64(snap.CapturedUnixNS)), halfLife)
 	}
@@ -218,9 +250,23 @@ func (b *statisticsBook) observePeer(snap client.StatsSnapshot, halfLives ...tim
 	source.observe(snap, nil, halfLives...)
 }
 
-// A completed publisher frame, not a planner observation. Known distinguishes
-// measured zero traffic from missing, reset, saturated or stale observations.
-// Storage access includes mmap/RAM and migration; it is not device saturation.
+// All planning consumers share the same source/boot/freshness check.
+func (b *statisticsBook) readSource(node, boot client.ID, now time.Time, read func(*statisticsBook)) bool {
+	b.mu.Lock()
+	if node != b.node {
+		source := b.peers[node]
+		b.mu.Unlock()
+		return source != nil && source.readSource(node, boot, now, read)
+	}
+	defer b.mu.Unlock()
+	if boot != b.boot || b.observed.IsZero() || now.Before(b.received) || now.Sub(b.received) >= 10*time.Second {
+		return false
+	}
+	read(b)
+	return true
+}
+
+// Known distinguishes an observed idle frame from absent or stale telemetry.
 type placementVolumeSample struct {
 	Node, Boot  client.ID
 	Sequence    uint64
@@ -229,30 +275,17 @@ type placementVolumeSample struct {
 	Known       bool
 }
 
-func (b *statisticsBook) volumeSample(node, boot, id client.ID, now time.Time) placementVolumeSample {
-	b.mu.Lock()
-	if node != b.node {
-		source := b.peers[node]
-		b.mu.Unlock()
-		if source == nil {
-			return placementVolumeSample{}
+func (b *statisticsBook) volumeSample(node, boot, id client.ID, now time.Time) (frame placementVolumeSample) {
+	b.readSource(node, boot, now, func(source *statisticsBook) {
+		if c := source.volumes[id.String()]; c != nil && c.placement != nil {
+			read, write := c.placement[0].rate(), c.placement[1].rate()
+			if read != nil && write != nil {
+				frame = placementVolumeSample{Node: node, Boot: boot, Sequence: source.sequence, Captured: source.observed, Read: *read, Write: *write, Known: true}
+			}
 		}
-		return source.volumeSample(node, boot, id, now)
-	}
-	defer b.mu.Unlock()
-	if boot != b.boot || b.observed.IsZero() || now.Before(b.received) || now.Sub(b.received) >= 10*time.Second {
-		return placementVolumeSample{}
-	}
-	if c := b.volumes[id.String()]; c != nil && c.placement != nil {
-		read, write := c.placement[0].rate(), c.placement[1].rate()
-		if read != nil && write != nil {
-			return placementVolumeSample{Node: b.node, Boot: b.boot, Sequence: b.sequence,
-				Captured: b.observed, Read: *read, Write: *write, Known: true}
-		}
-	}
-	return placementVolumeSample{}
+	})
+	return
 }
-
 func (b *statisticsBook) volumeForecast(node, boot, id client.ID, now time.Time) (read, write float64) {
 	frame := b.volumeSample(node, boot, id, now)
 	return frame.Read.Average, frame.Write.Average
