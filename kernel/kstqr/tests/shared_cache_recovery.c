@@ -22,7 +22,6 @@ typedef struct{unsigned capabilities;}stqr_client;
 struct ks_cache{struct ks_fs*fs;struct mutex lock,wire;struct list_head lru;stqr_client*client;unsigned count;size_t bytes;bool shared,available;int objects,subscriptions;};
 struct ks_subscribe_result{struct completion done;int error;void*data;size_t size;stqr_info info;};
 #define GFP_NOFS 0
-#define KS_CACHE_ENTRIES 2048
 #define STQR_CAP_SUBSCRIPTIONS 1
 #define STQR_UPDATE_REPLACE 0
 #define READ_ONCE(x) (x)
@@ -40,7 +39,8 @@ static void list_move_tail(struct list_head*n,struct list_head*h){list_del(n);li
 #define hash_add(t,h,key) ((void)(t),(void)(h),(void)(key))
 #define hash_for_each_possible(t,e,m,key) for(struct list_head*_it=((void)(t),(void)(key),c->lru.next);_it!=&c->lru&&((e)=container_of(_it,struct cached_inode,lru),1);_it=_it->next)
 static void*kmemdup(const void*p,size_t n,int flags){(void)flags;void*q=malloc(n?n:1);if(q&&n)memcpy(q,p,n);return q;}
-static void*kzalloc(size_t n,int flags){(void)flags;return calloc(1,n);}
+static bool fail_descriptor_alloc;
+static void*kzalloc(size_t n,int flags){(void)flags;if(fail_descriptor_alloc)return NULL;return calloc(1,n);}
 #define sq_free free
 #define kfree free
 static unsigned next_sid,submits,pending_count;static bool nested_loss,stop_on_reply;static size_t reply_size=4;static int reply_error;
@@ -94,10 +94,26 @@ int main(void){
  f.cache_budget=c.bytes+sizeof(struct cached_inode)+2;assert(get(5)==-ENODATA&&!c.available);f.cache_budget=8U<<20;
  assert(!get(5));assert(c.available&&f.rearms==3);lose();assert(!c.available);assert(!get(6));assert(c.available&&f.rearms==4);
  assert(!pending_count&&!c.lock.held&&!c.wire.held);clear(&c);
- // The root is oldest, while unrelated observations cycle beyond the real
- // 2048-entry cap. Preserve its exact SID/cursor, not a new equivalent ACK.
+ // More than 2048 small descriptors must fit when the byte budget permits.
+ unsigned before=submits;
+ for(unsigned i=10000;i<13000;i++)assert(!get(i));
+ assert(c.count==3000 && c.bytes==3000*(sizeof(struct cached_inode)+4));
+ for(unsigned i=10000;i<13000;i++)assert(!get(i));
+ assert(submits==before+3000);
+ clear(&c);
+ // Descriptor OOM declines caching without publishing a half-entry.
+ fail_descriptor_alloc=true;before=submits;assert(get(42)==-ENODATA);
+ assert(!c.count&&!c.bytes&&submits==before);fail_descriptor_alloc=false;
+ // An in-flight entry must never be reclaimed under byte pressure.
+ assert(!get(42));struct cached_inode*loading=find(&c,(stqr_object_id){{42}});
+ loading->loading=true;f.cache_budget=c.bytes;
+ assert(get(43)==-ENODATA&&c.count==1&&find(&c,(stqr_object_id){{42}})==loading);
+ loading->loading=false;clear(&c);
+ // The root is oldest under real byte pressure. Preserve its exact SID/cursor,
+ // not a new equivalent ACK. Entry count is not an independent admission cap.
+ f.cache_budget=512*(sizeof(struct cached_inode)+4);
  assert(!get(250));stqr_id root_sid=find(&c,ks_root_id)->subscription;
- for(unsigned i=1000;i<4000;i++){assert(!get(i));assert(c.count<=KS_CACHE_ENTRIES);assert(c.bytes<=f.cache_budget);}
+ for(unsigned i=1000;i<4000;i++){assert(!get(i));assert(c.count<=512);assert(c.bytes<=f.cache_budget);}
  struct cached_inode*root=find(&c,ks_root_id);
  assert(root && root->valid && root->ready && !memcmp(root->subscription.bytes,root_sid.bytes,16));
  // A root alone cannot consume an extra reserved slot outside the budget.

@@ -15,11 +15,9 @@ import (
 	"github.com/launix-de/stqr-storage/volume"
 )
 
-// Retention is deliberately bounded. A slow subscriber is told to resnapshot;
+// Payload retention is byte-bounded. A slow subscriber is told to resnapshot;
 // a full socket queue retains a bounded, payload-free resnapshot notice without
 // disconnecting unrelated object operations on that socket.
-const maxObjectSubscriptions = 16384
-const maxSessionObjectSubscriptions = 2048
 const maxSubscriptionJournalBytes = 64 << 20
 const maxSubscriptionEntryBytes = 1 << 20
 const maxSubscriptionJournalEvents = 16
@@ -109,16 +107,16 @@ func (r *objectSubscriptionRegistry) add(sub *objectSubscription) error {
 	if old := r.sessions[sub.ws][sub.id]; old != nil {
 		return fail(409, "subscription ID is already active; unsubscribe before reusing it")
 	}
-	pending, conflict, closed := sub.ws.subscriptionResync.registration(sub.id)
+	_, conflict, closed := sub.ws.subscriptionResync.registration(sub.id)
 	if closed {
 		return context.Canceled
 	}
 	if conflict {
 		return fail(409, "subscription ID is awaiting resnapshot; unsubscribe before reusing it")
 	}
-	if r.count+int(r.resyncCount.Load()) >= maxObjectSubscriptions || len(r.sessions[sub.ws])+pending >= maxSessionObjectSubscriptions {
-		return fail(507, "object subscription budget exhausted")
-	}
+	// Watch descriptors have no object-count quota: they live in indexed RAM
+	// maps until unsubscribe/disconnect. Existing request/connection admission
+	// and snapshot/journal byte budgets govern processing and retained payloads.
 	if r.objects[sub.key] == nil {
 		r.objects[sub.key] = map[*objectSubscription]struct{}{}
 	}

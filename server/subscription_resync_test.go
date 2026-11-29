@@ -198,7 +198,7 @@ func TestSubscriptionResyncClosedSessionRejectsLatePublisher(t *testing.T) {
 	}
 }
 
-func TestSubscriptionResyncRetentionSharesSubscriptionBudgets(t *testing.T) {
+func TestSubscriptionResyncRetentionFollowsWatchLifetime(t *testing.T) {
 	s := &Server{}
 	r := &s.objectSubscriptions
 	var sessions []*wsSession
@@ -210,12 +210,12 @@ func TestSubscriptionResyncRetentionSharesSubscriptionBudgets(t *testing.T) {
 			t.Error("session teardown leaked global invalidation credits")
 		}
 	}()
-	for n := 0; n < maxObjectSubscriptions/maxSessionObjectSubscriptions; n++ {
+	for n := 0; n < 3; n++ {
 		ws := connectionTestSession(s)
 		ws.authorization = &connectionAuthorization{bucket: &Bucket{}}
 		sessions = append(sessions, ws)
 		fillSubscriptionResponseQueue(ws)
-		for i := 0; i < maxSessionObjectSubscriptions; i++ {
+		for i := 0; i < 2200; i++ {
 			key := volume.Key{Object: volume.ObjectID{byte(i), byte(i >> 8), byte(n)}}
 			sub := &objectSubscription{ws: ws, id: client.NewRequestID(), key: key, cursor: 1}
 			if err := r.add(sub); err != nil {
@@ -223,42 +223,45 @@ func TestSubscriptionResyncRetentionSharesSubscriptionBudgets(t *testing.T) {
 			}
 			r.publish(key, volume.Info{Deleted: true}, nil)
 		}
-		if ws.subscriptionResync.count() != maxSessionObjectSubscriptions {
+		if ws.subscriptionResync.count() != 2200 {
 			t.Fatal("pending notices did not replace active descriptors")
 		}
 		extra := &objectSubscription{ws: ws, id: client.NewRequestID()}
-		if err := r.add(extra); statusOf(err) != 507 {
-			t.Fatal("retired descriptors escaped the session budget", err)
+		if err := r.add(extra); err != nil {
+			t.Fatal("pending notices imposed a watch-count quota", err)
 		}
+		r.mu.Lock()
+		r.removeLocked(extra)
+		r.mu.Unlock()
 	}
-	if r.count != 0 || r.resyncCount.Load() != maxObjectSubscriptions {
+	if r.count != 0 || r.resyncCount.Load() != 6600 {
 		t.Fatal("global active/pending accounting is inconsistent", r.count, r.resyncCount.Load())
 	}
 	other := connectionTestSession(s)
 	other.authorization = &connectionAuthorization{bucket: &Bucket{}}
 	defer other.close()
-	if err := r.add(&objectSubscription{ws: other, id: client.NewRequestID()}); statusOf(err) != 507 {
-		t.Fatal("pending notices escaped the global subscription budget", err)
+	if err := r.add(&objectSubscription{ws: other, id: client.NewRequestID()}); err != nil {
+		t.Fatal("pending notices imposed a global watch-count quota", err)
 	}
 }
 
-func TestSubscriptionResyncCanceledSelectionRetainsSessionCredit(t *testing.T) {
+func TestSubscriptionResyncCanceledSelectionRetiresExactlyOnce(t *testing.T) {
 	s, ws, sub := deferSubscriptionResync(t)
 	selected := ws.subscriptionResync.take()
 	resyncControl(t, s, ws, sub, client.ObjectUnsubscribe)
-	for i := 0; i < maxSessionObjectSubscriptions-1; i++ {
+	for i := 0; i < 2200-1; i++ {
 		if err := s.objectSubscriptions.add(&objectSubscription{ws: ws, id: client.NewRequestID()}); err != nil {
-			t.Fatal("valid remaining session credit rejected", i, err)
+			t.Fatal("unrelated watch registration rejected", i, err)
 		}
 	}
 	extra := &objectSubscription{ws: ws, id: client.NewRequestID()}
-	if err := s.objectSubscriptions.add(extra); statusOf(err) != 507 {
-		t.Fatal("canceled selected bytes escaped the session retention budget", err)
+	if err := s.objectSubscriptions.add(extra); err != nil {
+		t.Fatal("canceled selected notice blocked unrelated watch", err)
 	}
 	for _, notice := range selected {
 		ws.subscriptionResync.finish(notice)
 	}
-	if err := s.objectSubscriptions.add(extra); err != nil {
-		t.Fatal("writer retirement did not return the retained session credit", err)
+	if s.objectSubscriptions.resyncCount.Load() != 0 {
+		t.Fatal("writer retirement leaked canceled notice accounting")
 	}
 }
