@@ -11,10 +11,13 @@ import (
 // its participants. Each message starts independently; coordinator gates enforce
 // real per-PG dependencies without a separate transport worker budget.
 func (s *Server) launchPGRequest(ctx context.Context, m client.Message, p principal, reply func([]byte)) bool {
-	if s.storageWarming.Load() {
+	// Transfer CLOSE must overtake an OPEN blocked in destination negotiation,
+	// including reverse requests on the serial outgoing-peer request queue.
+	transferControl := m.Opcode == peerTransferOpen || m.Opcode == peerTransferClose
+	if s.storageWarming.Load() && !transferControl {
 		return false
 	}
-	if !(m.Opcode >= peerPGRebuildRequest && m.Opcode <= peerPGRebuildRanges || m.Opcode == peerBucketLease) || m.Kind != client.Request || s.scopes == nil {
+	if !(m.Opcode >= peerPGRebuildRequest && m.Opcode <= peerPGRebuildRanges || m.Opcode == peerBucketLease || transferControl) || m.Kind != client.Request || s.scopes == nil && !transferControl {
 		return false
 	}
 	s.mu.Lock()
@@ -26,7 +29,15 @@ func (s *Server) launchPGRequest(ctx context.Context, m client.Message, p princi
 	s.mu.Unlock()
 	go func() {
 		defer s.workers.Done()
-		request, cancel := context.WithTimeout(ctx, 15*time.Second)
+		var request context.Context
+		var cancel context.CancelFunc
+		if transferControl {
+			// OPEN is cancelled by peer lifetime or explicit CLOSE, not an
+			// arbitrary whole-transfer timeout. The worker outlives this call.
+			request, cancel = context.WithCancel(ctx)
+		} else {
+			request, cancel = context.WithTimeout(ctx, 15*time.Second)
+		}
 		defer cancel()
 		p.requestContext = request
 		body, _ := s.dispatchAs(m, nil, p)

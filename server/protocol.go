@@ -152,7 +152,11 @@ func (s *Server) dispatchAs(m client.Message, ws *wsSession, p principal) ([]byt
 			if view == nil || !hasControlNode(membershipIDs(view.manifest.Membership), client.ID(actor)) {
 				return client.ResponseBody(403, nil, "admitted transfer peer required"), 403
 			}
-			result, err := s.transferPeer(s.ctx, m)
+			request := p.requestContext
+			if request == nil {
+				request = s.ctx
+			}
+			result, err := s.transferPeer(request, m)
 			if err != nil {
 				status := objectStatus(err)
 				return client.ResponseBody(status, nil, err.Error()), status

@@ -96,6 +96,11 @@ func (s *Server) transferPeer(ctx context.Context, m client.Message) ([]byte, er
 			return nil, fail(409, "source lease changed")
 		}
 		openCtx, cancel := context.WithCancel(s.ctx)
+		// A local coordinator invokes OPEN directly: cancellation must abort its
+		// in-progress destination handshake before deferred worker/lease cleanup
+		// can run. After OPEN returns, the joined worker retains server lifetime.
+		stopOpen := context.AfterFunc(ctx, cancel)
+		defer stopOpen()
 		w := &transferWorker{source: source, job: id, token: sourceToken, cancel: cancel, ctx: openCtx}
 		s.transfers.mu.Lock()
 		if s.transfers.workers == nil {
