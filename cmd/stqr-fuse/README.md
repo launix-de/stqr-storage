@@ -2,6 +2,10 @@
 
 Writable mounts initialize a missing native root automatically; existing or
 malformed content is never reset. Readonly mounts and exports never initialize.
+A filesystem bucket is format-pinned on first use. If its root is absent, writable
+initialization creates only the missing root with create-if-absent CAS and keeps
+existing objects; fsck can subsequently reclaim dangling metadata from a damaged
+filesystem. No bucket inventory is required to initialize the root.
 `--init` has been removed. Examples use a one-line password file rather than
 putting a password in the process arguments.
 
@@ -29,6 +33,10 @@ is refused rather than deleting its unarchived children. Parent symlinks are
 never followed; hardlinks, symlink text, FIFO nodes, modes, numeric ownership,
 nanosecond timestamps and supported xattrs are preserved. Unsupported node types
 or POSIX ACL records return an error rather than being silently discarded.
+
+An existing shared inode is separated before an update could change another
+name's contents or metadata. Explicit tar hardlinks establish the archive's
+desired sharing; an unchanged incremental hardlink group keeps its existing IDs.
 
 Use a quiescent source or COW snapshot for a consistent tar export. Imports are
 normal filesystem/block writes, not a whole-archive transaction: interrupted
