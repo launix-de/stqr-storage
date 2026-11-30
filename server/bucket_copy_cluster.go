@@ -187,10 +187,10 @@ func (s *Server) receiveBucketCopy(ctx context.Context, body []byte, actor clien
 		return nil, ErrBucketForbidden
 	}
 	user, e := s.findAccount(request.Username)
-	if e != nil || user.ID != request.Actor.String() || user.Role != "ADMIN" || user.Disabled {
+	if e != nil || user.ID != request.Actor.String() || (user.Role != "ADMIN" && (user.Role != "USER" || request.Opcode != client.BucketClone)) || user.Disabled {
 		return nil, ErrBucketForbidden
 	}
-	return s.clusterBucketCopy(ctx, client.Message{Kind: client.Request, Opcode: request.Opcode, ID: request.Operation, Body: request.Body}, principal{User: user})
+	return s.executeBucketCopy(ctx, client.Message{Kind: client.Request, Opcode: request.Opcode, ID: request.Operation, Body: request.Body}, principal{User: user})
 }
 func (s *Server) saveClusterCopyReceipt(ctx context.Context, destination volume.ID, receipt BucketReceipt) error {
 	c := s.controller

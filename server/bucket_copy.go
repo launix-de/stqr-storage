@@ -13,7 +13,10 @@ import (
 // maintenance; its durable intent prevents a lost response from replaying a later
 // clear. Both retain independent bucket grants.
 func (s *Server) executeBucketCopy(ctx context.Context, m client.Message, p principal) (out []byte, err error) {
-	if err = s.requireAdmin(p); err != nil {
+	s.opMu.Lock()
+	_, err = s.requireBucketAdminOperation(m, p)
+	s.opMu.Unlock()
+	if err != nil {
 		return nil, err
 	}
 	d := client.Decoder{B: m.Body}
