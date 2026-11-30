@@ -20,6 +20,42 @@
 #include <linux/completion.h>
 #include <net/net_namespace.h>
 #include <net/sock.h>
+/* Unkeyed transforms are immutable after module initialization. Every caller
+ * owns a distinct descriptor; sharing a transform never serializes hash work.
+ * Module/fs/block lifetimes exclude direct callers at stop, and transport work
+ * is drained before the algorithm references below are released.
+ */
+static struct crypto_shash *sq_sha1, *sq_sha256;
+
+static void sq_hash_stop(void)
+{
+	if (sq_sha256)
+		crypto_free_shash(sq_sha256);
+	if (sq_sha1)
+		crypto_free_shash(sq_sha1);
+	sq_sha1 = sq_sha256 = NULL;
+}
+
+static int sq_hash_start(void)
+{
+	int err;
+
+	sq_sha1 = crypto_alloc_shash("sha1", 0, 0);
+	if (IS_ERR(sq_sha1)) {
+		err = PTR_ERR(sq_sha1);
+		sq_sha1 = NULL;
+		return err;
+	}
+	sq_sha256 = crypto_alloc_shash("sha256", 0, 0);
+	if (IS_ERR(sq_sha256)) {
+		err = PTR_ERR(sq_sha256);
+		sq_sha256 = NULL;
+		sq_hash_stop();
+		return err;
+	}
+	return 0;
+}
+
 /* Filesystem reclaim/read-ahead and writeback may synchronously wait for
  * these jobs. Both levels need reclaim rescuers; fences use a separate queue
  * because their workers themselves wait for transport jobs. Never flush work
@@ -28,13 +64,20 @@
 static struct workqueue_struct *sq_transport_wq, *sq_fence_wq;
 int ks_transport_start(void)
 {
+	int err = sq_hash_start();
+
+	if (err)
+		return err;
 	sq_transport_wq = alloc_workqueue("kstqr-net", WQ_UNBOUND | WQ_MEM_RECLAIM, 0);
-	if (!sq_transport_wq)
+	if (!sq_transport_wq) {
+		sq_hash_stop();
 		return -ENOMEM;
+	}
 	sq_fence_wq = alloc_workqueue("kstqr-fence", WQ_UNBOUND | WQ_MEM_RECLAIM, 0);
 	if (!sq_fence_wq) {
 		destroy_workqueue(sq_transport_wq);
 		sq_transport_wq = NULL;
+		sq_hash_stop();
 		return -ENOMEM;
 	}
 	return 0;
@@ -45,6 +88,7 @@ void ks_transport_stop(void)
 	destroy_workqueue(sq_fence_wq);
 	destroy_workqueue(sq_transport_wq);
 	sq_fence_wq = sq_transport_wq = NULL;
+	sq_hash_stop();
 }
 void ks_queue_fence_work(struct work_struct *work)
 {
@@ -157,23 +201,21 @@ int sq_random(void *p, size_t n)
 }
 int sq_hash(unsigned bits, const void *p, size_t n, stqr_u8 *out)
 {
-	struct crypto_shash *tfm;
-	struct shash_desc *desc;
-	int err;
-	tfm = crypto_alloc_shash(bits == 160 ? "sha1" : "sha256", 0, 0);
-	if (IS_ERR(tfm))
-		return PTR_ERR(tfm);
-	desc = kmalloc(sizeof(*desc) + crypto_shash_descsize(tfm), GFP_NOFS);
-	if (!desc) {
-		crypto_free_shash(tfm);
-		return -ENOMEM;
+	struct crypto_shash *tfm = bits == 160 ? sq_sha1 : sq_sha256;
+
+	if (!tfm)
+		return -ENODEV;
+	{
+		SHASH_DESC_ON_STACK(desc, tfm);
+		int err;
+
+		desc->tfm = tfm;
+		err = crypto_shash_digest(desc, p, n, out);
+		shash_desc_zero(desc);
+		return err;
 	}
-	desc->tfm = tfm;
-	err = crypto_shash_digest(desc, p, n, out);
-	kfree_sensitive(desc);
-	crypto_free_shash(tfm);
-	return err;
 }
+
 static int sq_connect_direct(struct stqr_socket **out, const char *host, unsigned port,
 			     unsigned ms)
 {

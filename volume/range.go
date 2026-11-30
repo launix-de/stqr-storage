@@ -2,6 +2,7 @@
 package volume
 
 import (
+	"hash/crc32"
 	"io"
 	"sort"
 )
@@ -101,29 +102,34 @@ func (t *transaction) patchRaw(s *dataSpan, offset, length uint64, src io.Reader
 	for length > 0 {
 		index, within := position/BlockSize, position%BlockSize
 		size := min(uint64(BlockSize), s.Stored-index*BlockSize)
-		raw := make([]byte, size)
-		if err := t.readBytes(raw, s.Location+index*BlockSize); err != nil {
-			return err
-		}
-		crc := s.CRC
+		storedCRC := s.CRC
 		if s.Checksums != 0 {
 			var b [4]byte
 			if err := t.readBytes(b[:], s.Checksums+index*4); err != nil {
 				return err
 			}
-			crc = diskOrder.Uint32(b[:])
-		}
-		if checksum(raw) != crc {
-			return ErrCorrupt
+			storedCRC = diskOrder.Uint32(b[:])
 		}
 		n := min(length, size-within)
-		if _, err := io.ReadFull(src, raw[within:within+n]); err != nil {
+		// Only replacement bytes need writable ownership. Hash immutable pages
+		// directly from the transaction's current overlay/mmap view, checking
+		// the ENTIRE old checksum chunk before publishing any changed page.
+		// Reading the input first changes no storage if it fails or old data is
+		// corrupt; callers never observe a partially verified replacement.
+		replacement := make([]byte, n)
+		if _, err := io.ReadFull(src, replacement); err != nil {
 			return err
 		}
-		if err := t.patch(s.Location+position, raw[within:within+n]); err != nil {
+		oldCRC, crc, err := t.patchedRawCRC(s.Location+index*BlockSize, size, within, replacement)
+		if err != nil {
 			return err
 		}
-		crc = checksum(raw)
+		if oldCRC != storedCRC {
+			return ErrCorrupt
+		}
+		if err := t.patch(s.Location+position, replacement); err != nil {
+			return err
+		}
 		if s.Checksums == 0 {
 			s.CRC = crc
 		} else {
@@ -137,6 +143,49 @@ func (t *transaction) patchRaw(s *dataSpan, offset, length uint64, src io.Reader
 		length -= n
 	}
 	return nil
+}
+
+// patchedRawCRC computes old and prospective checksums in one read traversal.
+// Each page is borrowed only until the next iteration; no pointer escapes and
+// no borrowed bytes are modified. Private transaction pages/spills and published
+// deferred/fence overlays retain readOnlyPage's existing precedence. This is a
+// checksum observation, not a bypass of corruption checks or an object revision.
+func (t *transaction) patchedRawCRC(location, size, within uint64, replacement []byte) (oldCRC, nextCRC uint32, err error) {
+	if location > t.v.limit || size > t.v.limit-location || within > size || uint64(len(replacement)) > size-within {
+		return 0, 0, ErrCorrupt
+	}
+	end := within + uint64(len(replacement))
+	whole := within == 0 && uint64(len(replacement)) == size
+	if whole {
+		// The replacement already owns the complete chunk. Hash it once as a
+		// contiguous slice while still verifying every old borrowed page.
+		nextCRC = checksum(replacement)
+	}
+	for off := uint64(0); off < size; {
+		position := location + off
+		page, err := t.readOnlyPage(position / PageSize * PageSize)
+		if err != nil {
+			return 0, 0, err
+		}
+		at := position % PageSize
+		n := min(size-off, uint64(PageSize)-at)
+		data := page[at : at+n]
+		oldCRC = crc32.Update(oldCRC, crcTable, data)
+		if whole {
+			off += n
+			continue
+		}
+		first, last := max(off, within), min(off+n, end)
+		if first < last {
+			nextCRC = crc32.Update(nextCRC, crcTable, data[:first-off])
+			nextCRC = crc32.Update(nextCRC, crcTable, replacement[first-within:last-within])
+			nextCRC = crc32.Update(nextCRC, crcTable, data[last-off:])
+		} else {
+			nextCRC = crc32.Update(nextCRC, crcTable, data)
+		}
+		off += n
+	}
+	return oldCRC, nextCRC, nil
 }
 
 // unpackChunks retains encoded payload addresses. The caller retires the old

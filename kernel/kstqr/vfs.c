@@ -192,7 +192,7 @@ static struct dentry *ks_lookup(struct inode *parent, struct dentry *d, unsigned
 	struct ks_fs *f = parent->i_sb->s_fs_info;
 	struct ks_snapshot s = {0}, child = {0};
 	struct ks_directory_proof lookup_proof = {0};
-	struct ks_entry *entries = NULL;
+	struct ks_entry plain, *entries = NULL;
 	struct inode *i = NULL;
 	size_t n, k;
 	unsigned saved = enter_fs(f);
@@ -216,8 +216,16 @@ static struct dentry *ks_lookup(struct inode *parent, struct dentry *d, unsigned
 		}
 	} else {
 		err = ks_snapshot(f, KS_I(parent)->id, &s);
-		if (!err)
-			err = ks_directory(f, &s.node, &entries, &n);
+		if (!err) {
+			bool found;
+			err = ks_directory_lookup(f, &s.node, d->d_name.name,
+						  d->d_name.len, &plain.id, &found);
+			if (!err) {
+				entries = &plain;
+				n = found ? 1 : 0;
+				strscpy(plain.name, d->d_name.name, sizeof(plain.name));
+			}
+		}
 	}
 	if (!err)
 		for (k = 0; k < n; k++)
@@ -245,7 +253,8 @@ static struct dentry *ks_lookup(struct inode *parent, struct dentry *d, unsigned
 	}
 	ks_snapshot_free(&s);
 	ks_snapshot_free(&child);
-	sq_free(entries);
+	if (entries != &plain)
+		sq_free(entries);
 	leave_fs(f, saved);
 	if (err)
 		return ERR_PTR(err);
@@ -295,23 +304,15 @@ static int ks_revalidate(struct inode *parent, const struct qstr *name, struct d
 	if (!proof || !ks_cache_proof(f, KS_I(parent)->id, &cached_proof) ||
 	    memcmp(&cached_proof, &parent_proof, sizeof(cached_proof))) {
 		struct ks_snapshot s = {0};
-		struct ks_entry *entries = NULL;
-		size_t count = 0, k;
+		stqr_object_id child_id;
 		bool found = false, same = !d_inode(d);
 		int err = ks_snapshot(f, KS_I(parent)->id, &s);
 		if (!err)
-			err = ks_directory(f, &s.node, &entries, &count);
-		if (!err)
-			for (k = 0; k < count; k++)
-				/* qstr can point into a longer pathname, e.g. usr/lib.
-				 * Compare this component, not the nonterminated suffix. */
-				if (strlen(entries[k].name) == name->len &&
-				    !memcmp(entries[k].name, name->name, name->len)) {
-					found = true;
-					same = d_inode(d) && !memcmp(entries[k].id.bytes,
-						KS_I(d_inode(d))->id.bytes, 32);
-					break;
-				}
+			err = ks_directory_lookup(f, &s.node, name->name, name->len,
+						  &child_id, &found);
+		if (!err && found)
+			same = d_inode(d) && !memcmp(child_id.bytes,
+						     KS_I(d_inode(d))->id.bytes, 32);
 		if (!found && d_inode(d))
 			same = false;
 		/* A sibling edit changes the parent proof, not this binding. Dropping
@@ -322,7 +323,6 @@ static int ks_revalidate(struct inode *parent, const struct qstr *name, struct d
 				((struct ks_dentry *)d->d_fsdata)->parent_proof = s.info.proof;
 			spin_unlock(&d->d_lock);
 		}
-		sq_free(entries);
 		ks_snapshot_free(&s);
 		if (err || !same)
 			return err ? err : 0;

@@ -51,6 +51,12 @@ func (s delayedReadClient) GetRange(ctx context.Context, id client.ObjectID, off
 
 func nativeReadBenchmarkClient(b testing.TB, format string) *client.Client {
 	b.Helper()
+	c, _ := nativeReadBenchmarkState(b, format)
+	return c
+}
+
+func nativeReadBenchmarkState(b testing.TB, format string) (*client.Client, *Server) {
+	b.Helper()
 	path := filepath.Join(b.TempDir(), "node.yaml")
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -92,7 +98,7 @@ func nativeReadBenchmarkClient(b testing.TB, format string) *client.Client {
 		b.Fatal(err)
 	}
 	b.Cleanup(func() { c.Close() })
-	return c
+	return c, s
 }
 
 // Real HTTP/WebSocket/placement/volume paths on an isolated RAM-backed node.
