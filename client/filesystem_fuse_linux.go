@@ -30,6 +30,8 @@ type FSNode struct {
 	coherent    *atomic.Bool
 	openedProof atomic.Pointer[SnapshotProof]
 	id          ObjectID
+	ioOnce      sync.Once
+	localIO     *fsInodeNumbers
 }
 
 func (n *FSNode) Statfs(ctx context.Context, out *fuse.StatfsOut) syscall.Errno {
@@ -49,10 +51,13 @@ func (n *FSNode) Statfs(ctx context.Context, out *fuse.StatfsOut) syscall.Errno 
 }
 
 type fsInodeNumbers struct {
-	mu    sync.Mutex
-	next  uint64
-	ids   map[ObjectID]weak.Pointer[fsInodeIdentity]
-	nodes map[ObjectID]weak.Pointer[FSNode]
+	// Serialize buffered publication with operations which depend on it.
+	ioMu   sync.Mutex
+	buffer *FileWriteBuffer
+	mu     sync.Mutex
+	next   uint64
+	ids    map[ObjectID]weak.Pointer[fsInodeIdentity]
+	nodes  map[ObjectID]weak.Pointer[FSNode]
 }
 type fsInodeIdentity struct {
 	ino   uint64
@@ -101,7 +106,7 @@ func (f *Filesystem) FUSERoot() *FSNode {
 	return NewFUSERoot(f)
 }
 func NewFUSERoot(view FilesystemView) *FSNode {
-	numbers := &fsInodeNumbers{next: 1, ids: map[ObjectID]weak.Pointer[fsInodeIdentity]{}, nodes: map[ObjectID]weak.Pointer[FSNode]{}}
+	numbers := &fsInodeNumbers{buffer: NewFileWriteBuffer(view.WriteAt), next: 1, ids: map[ObjectID]weak.Pointer[fsInodeIdentity]{}, nodes: map[ObjectID]weak.Pointer[FSNode]{}}
 	root := &FSNode{coherent: &atomic.Bool{}, filesystem: view, id: FilesystemRootID(), numbers: numbers, identity: numbers.acquire(FilesystemRootID())}
 	numbers.nodes[root.id] = weak.Make(root)
 	return root
@@ -119,6 +124,7 @@ type fsOpenFile struct {
 	writable bool
 	append   bool
 	identity *fsInodeIdentity
+	publish  func(context.Context) error
 }
 
 func (h *fsOpenFile) Release(ctx context.Context) syscall.Errno {
@@ -127,10 +133,19 @@ func (h *fsOpenFile) Release(ctx context.Context) syscall.Errno {
 	if h.closed {
 		return 0
 	}
-	h.closed = true
-	if h.view != nil {
-		return fsErrno(h.view.Release(context.WithoutCancel(ctx), h.id, h.token))
+	ctx = context.WithoutCancel(ctx)
+	if h.publish != nil {
+		if err := h.publish(ctx); err != nil {
+			// Keep both staged bytes and the open reference after failure.
+			return fsErrno(err)
+		}
 	}
+	if h.view != nil {
+		if err := h.view.Release(ctx, h.id, h.token); err != nil {
+			return fsErrno(err)
+		}
+	}
+	h.closed = true
 	return 0
 }
 
@@ -244,7 +259,12 @@ func (f *Filesystem) Mount(mountpoint string, debug bool) (*fuse.Server, error) 
 	return MountFilesystem(f, mountpoint, FSMountOptions{Debug: debug, ReadOnly: f.readOnly})
 }
 
-type FSMountOptions struct{ Debug, ReadOnly, AllowOther bool }
+type FSMountOptions struct {
+	Debug, ReadOnly, AllowOther bool
+	// Optional owner-supplied buffer allows an executable to drain pending
+	// accepted writes before shutting down its bucket connections.
+	WriteBuffer *FileWriteBuffer
+}
 
 func MountFilesystem(view FilesystemView, mountpoint string, opt FSMountOptions) (*fuse.Server, error) {
 	zero := time.Duration(0)
@@ -253,6 +273,9 @@ func MountFilesystem(view FilesystemView, mountpoint string, opt FSMountOptions)
 		options = append(options, "ro")
 	}
 	root := NewFUSERoot(view)
+	if opt.WriteBuffer != nil {
+		root.numbers.buffer = opt.WriteBuffer
+	}
 	mounted, err := fusefs.Mount(mountpoint, root, &fusefs.Options{
 		MountOptions: fuse.MountOptions{FsName: "stqr", Name: "stqr", Debug: opt.Debug, AllowOther: opt.AllowOther, Options: options, MaxWrite: 1 << 20, MaxReadAhead: 1 << 20},
 		EntryTimeout: &zero, AttrTimeout: &zero, NegativeTimeout: &zero, NullPermissions: true,
@@ -336,25 +359,61 @@ func (n *FSNode) child(ctx context.Context, info FSInfo, out *fuse.EntryOut) *fu
 	n.numbers.mu.Unlock()
 	return child
 }
+
+// Callback-only users may construct a node without the mount's inode table.
+func (n *FSNode) ioState() *fsInodeNumbers {
+	if n.numbers != nil {
+		return n.numbers
+	}
+	n.ioOnce.Do(func() { n.localIO = &fsInodeNumbers{buffer: NewFileWriteBuffer(n.filesystem.WriteAt)} })
+	return n.localIO
+}
+func (n *FSNode) pendingInfo(info FSInfo) FSInfo {
+	if end, stamp, ok := n.ioState().buffer.Pending(info.ID); ok {
+		info.Size = max(info.Size, end)
+		info.MtimeNS, info.CtimeNS = stamp, stamp
+	}
+	return info
+}
+func (n *FSNode) publish(ctx context.Context) error {
+	n.ioState().ioMu.Lock()
+	defer n.ioState().ioMu.Unlock()
+	return n.ioState().buffer.Flush(ctx, n.id)
+}
+func (n *FSNode) prepareHandle(h *fsOpenFile) {
+	h.mu.Lock()
+	if !h.closed && h.publish == nil {
+		h.publish = n.publish
+	}
+	h.mu.Unlock()
+}
+
 func (n *FSNode) Getattr(ctx context.Context, fh fusefs.FileHandle, out *fuse.AttrOut) syscall.Errno {
+	if h, ok := fh.(*fsOpenFile); ok {
+		n.prepareHandle(h)
+	}
 	release, errno := fsOpenOperation(fh)
 	if errno != 0 {
 		return errno
 	}
 	defer release()
+	n.ioState().ioMu.Lock()
+	defer n.ioState().ioMu.Unlock()
 	info, err := n.filesystem.Stat(ctx, n.id)
 	if err != nil {
 		return fsErrno(err)
 	}
-	fillFSAttr(&out.Attr, info)
+	fillFSAttr(&out.Attr, n.pendingInfo(info))
 	return 0
 }
 func (n *FSNode) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (*fusefs.Inode, syscall.Errno) {
+	n.ioState().ioMu.Lock()
+	defer n.ioState().ioMu.Unlock()
 	info, err := n.filesystem.Lookup(ctx, n.id, name)
 	if err != nil {
 		return nil, fsErrno(err)
 	}
-	return n.child(ctx, info, out), 0
+	return n.child(ctx, n.pendingInfo(info), out), 0
 }
 func (n *FSNode) Readdir(ctx context.Context) (fusefs.DirStream, syscall.Errno) {
 	entries, err := n.filesystem.ReadDir(ctx, n.id)
@@ -419,17 +478,23 @@ func (n *FSNode) Create(ctx context.Context, name string, flags, mode uint32, ou
 			return nil, nil, 0, syscall.EISDIR
 		}
 		if err == nil && flags&syscall.O_TRUNC != 0 {
-			info, err = n.filesystem.Truncate(ctx, info.ID, 0)
+			n.ioState().ioMu.Lock()
+			err = n.ioState().buffer.Flush(ctx, info.ID)
+			if err == nil {
+				info, err = n.filesystem.Truncate(ctx, info.ID, 0)
+			}
+			n.ioState().ioMu.Unlock()
 		}
 	}
 	if err != nil {
 		return nil, nil, 0, fsErrno(err)
 	}
-	child := n.child(ctx, info, out)
+	child := n.child(ctx, n.pendingInfo(info), out)
 	h := &fsOpenFile{sync: flags&(syscall.O_SYNC|syscall.O_DSYNC) != 0, writable: true, append: flags&syscall.O_APPEND != 0, identity: child.Operations().(*FSNode).identity}
 	if err := fsRetainOpen(ctx, n.filesystem, info.ID, h); err != nil {
 		return nil, nil, 0, fsErrno(err)
 	}
+	child.Operations().(*FSNode).prepareHandle(h)
 	return child, h, fuse.FOPEN_DIRECT_IO, 0
 }
 func (n *FSNode) Open(ctx context.Context, flags uint32) (fusefs.FileHandle, uint32, syscall.Errno) {
@@ -456,7 +521,13 @@ func (n *FSNode) Open(ctx context.Context, flags uint32) (fusefs.FileHandle, uin
 		}
 	}
 	if flags&syscall.O_TRUNC != 0 {
-		if _, err = n.filesystem.Truncate(ctx, n.id, 0); err != nil {
+		n.ioState().ioMu.Lock()
+		err = n.ioState().buffer.Flush(ctx, n.id)
+		if err == nil {
+			_, err = n.filesystem.Truncate(ctx, n.id, 0)
+		}
+		n.ioState().ioMu.Unlock()
+		if err != nil {
 			return nil, 0, fsErrno(err)
 		}
 	}
@@ -475,15 +546,24 @@ func (n *FSNode) Open(ctx context.Context, flags uint32) (fusefs.FileHandle, uin
 			}
 		}
 	}
+	n.prepareHandle(h)
 	opened = true
 	return h, openFlags, 0
 }
 func (n *FSNode) Read(ctx context.Context, fh fusefs.FileHandle, dst []byte, offset int64) (fuse.ReadResult, syscall.Errno) {
+	if h, ok := fh.(*fsOpenFile); ok {
+		n.prepareHandle(h)
+	}
 	release, errno := fsOpenOperation(fh)
 	if errno != 0 {
 		return nil, errno
 	}
 	defer release()
+	n.ioState().ioMu.Lock()
+	defer n.ioState().ioMu.Unlock()
+	if err := n.ioState().buffer.Flush(ctx, n.id); err != nil {
+		return nil, fsErrno(err)
+	}
 	count, err := n.filesystem.ReadAt(ctx, n.id, dst, offset)
 	if errors.Is(err, io.EOF) {
 		err = nil
@@ -494,37 +574,71 @@ func (n *FSNode) Read(ctx context.Context, fh fusefs.FileHandle, dst []byte, off
 	return fuse.ReadResultData(dst[:count]), 0
 }
 func (n *FSNode) Write(ctx context.Context, fh fusefs.FileHandle, data []byte, offset int64) (uint32, syscall.Errno) {
+	if h, ok := fh.(*fsOpenFile); ok {
+		n.prepareHandle(h)
+	}
 	release, errno := fsOpenOperation(fh)
 	if errno != 0 {
 		return 0, errno
 	}
 	defer release()
+	n.ioState().ioMu.Lock()
+	defer n.ioState().ioMu.Unlock()
+	if err := n.filesystem.CheckWrite(ctx, n.id); err != nil {
+		return 0, fsErrno(err)
+	}
 	var count int
 	var err error
-	if h, ok := fh.(*fsOpenFile); ok && h.append {
-		count, err = n.filesystem.Append(ctx, n.id, data)
+	h, _ := fh.(*fsOpenFile)
+	if h != nil && h.append {
+		err = n.ioState().buffer.Flush(ctx, n.id)
+		if err == nil {
+			count, err = n.filesystem.Append(ctx, n.id, data)
+		}
 	} else {
-		count, err = n.filesystem.WriteAt(ctx, n.id, data, offset)
+		count, err = n.ioState().buffer.Write(ctx, n.id, data, offset)
+		if count > 0 && err != nil && (h == nil || !h.sync) {
+			// The prefix remains owned by the buffer even if publication at
+			// the capacity boundary failed. Report it as a short write.
+			return uint32(count), 0
+		}
 	}
-	if err == nil {
-		if h, ok := fh.(*fsOpenFile); ok && h.sync {
+	if err == nil && h != nil && h.sync {
+		err = n.ioState().buffer.Flush(ctx, n.id)
+		if err == nil {
 			err = n.filesystem.Sync(ctx, n.id)
 		}
 	}
 	return uint32(count), fsErrno(err)
 }
 func (n *FSNode) Fsync(ctx context.Context, fh fusefs.FileHandle, flags uint32) syscall.Errno {
+	if h, ok := fh.(*fsOpenFile); ok {
+		n.prepareHandle(h)
+	}
 	release, errno := fsOpenOperation(fh)
 	if errno != 0 {
 		return errno
 	}
 	defer release()
+	n.ioState().ioMu.Lock()
+	defer n.ioState().ioMu.Unlock()
+	if err := n.ioState().buffer.Flush(ctx, n.id); err != nil {
+		return fsErrno(err)
+	}
 	return fsErrno(n.filesystem.Sync(ctx, n.id))
 }
 
 // FUSE FLUSH also runs on ordinary close; it is not a durability barrier.
 func (n *FSNode) Flush(ctx context.Context, fh fusefs.FileHandle) syscall.Errno {
-	return fsErrno(ctx.Err())
+	if h, ok := fh.(*fsOpenFile); ok {
+		n.prepareHandle(h)
+	}
+	release, errno := fsOpenOperation(fh)
+	if errno != 0 {
+		return errno
+	}
+	defer release()
+	return fsErrno(n.publish(ctx))
 }
 func (n *FSNode) Unlink(ctx context.Context, name string) syscall.Errno {
 	return fsErrno(n.filesystem.Unlink(ctx, n.id, name))
@@ -540,11 +654,19 @@ func (n *FSNode) Rename(ctx context.Context, name string, newParent fusefs.Inode
 	return fsErrno(n.filesystem.RenameWithFlags(ctx, n.id, name, other.id, newName, flags))
 }
 func (n *FSNode) Setattr(ctx context.Context, fh fusefs.FileHandle, in *fuse.SetAttrIn, out *fuse.AttrOut) syscall.Errno {
+	if h, ok := fh.(*fsOpenFile); ok {
+		n.prepareHandle(h)
+	}
 	release, errno := fsOpenOperation(fh)
 	if errno != 0 {
 		return errno
 	}
 	defer release()
+	n.ioState().ioMu.Lock()
+	defer n.ioState().ioMu.Unlock()
+	if err := n.ioState().buffer.Flush(ctx, n.id); err != nil {
+		return fsErrno(err)
+	}
 	a := FSAttributes{}
 	if x, ok := in.GetATime(); ok {
 		if x.UnixNano() < 0 {

@@ -614,18 +614,17 @@ static int ks_setattr_vfs(struct mnt_idmap *idmap, struct dentry *d, struct iatt
 	err = setattr_prepare(idmap, d, attr);
 	if (err)
 		return err;
-	if (resize) {
+	/* Publish before explicit metadata updates so late data writeback cannot
+	 * overwrite an application's timestamps. Shrink must also drain pages
+	 * before discarding them. Growth keeps every queued batch inside EOF and
+	 * deliberately retains the existing journald/mmap growth fast path. */
+	if (resize)
 		filemap_invalidate_lock(i->i_mapping);
-		/* Only shrink can discard bytes from an outstanding mmap writeback.
-		 * Growth keeps every queued batch inside the new EOF; ks_write merges
-		 * against the current inode head and never reduces its size. Forcing
-		 * dirty pages out on every allocation growth makes append/mmap users
-		 * such as journald repeatedly write their entire dirty working set. */
-		if (attr->ia_size < i_size_read(i)) {
-			err = filemap_write_and_wait(i->i_mapping);
-			if (err)
-				goto out_resize;
-		}
+	if (!resize || attr->ia_size < i_size_read(i) ||
+	    (attr->ia_valid & (ATTR_MTIME_SET | ATTR_ATIME_SET))) {
+		err = filemap_write_and_wait(i->i_mapping);
+		if (err)
+			goto out_resize;
 	}
 	saved = enter_fs(f);
 	err = ks_setattr(f, KS_I(i)->id, attr);
@@ -713,7 +712,9 @@ static ssize_t ks_read_iter(struct kiocb *iocb, struct iov_iter *to)
 	err = ks_revalidate_cache(iocb->ki_filp);
 	return err ? err : generic_file_read_iter(iocb, to);
 }
-static ssize_t ks_write_iter_sync(struct kiocb *iocb, struct iov_iter *from)
+/* Append must choose its offset against the shared remote inode, not only
+ * this mount's cached EOF. Preserve the atomic accepted append transaction. */
+static ssize_t ks_write_iter_append(struct kiocb *iocb, struct iov_iter *from)
 {
 	struct inode *i = file_inode(iocb->ki_filp);
 	struct ks_fs *f = i->i_sb->s_fs_info;
@@ -797,6 +798,74 @@ out:
 	}
 	return total ? total : err;
 }
+/* Ordinary writes dirty Linux folios; completion does not wait for object
+ * publication. Copy sources before taking inode/folio locks: the source may
+ * itself fault a kstqr mapping, including this file. Keep staging bounded for
+ * large writes and consume user iterators only in their submitting task. */
+static ssize_t ks_write_iter_sync(struct kiocb *iocb, struct iov_iter *from)
+{
+	struct inode *inode = file_inode(iocb->ki_filp);
+	struct ks_fs *f = inode->i_sb->s_fs_info;
+	struct kiocb local = *iocb;
+	ssize_t total = 0;
+	size_t chunk;
+	void *buffer;
+	int err = 0;
+
+	if (iocb->ki_flags & IOCB_APPEND)
+		return ks_write_iter_append(iocb, from);
+	if (iocb->ki_flags & IOCB_NOWAIT)
+		return -EAGAIN;
+	if (iocb->ki_flags & IOCB_DIRECT)
+		return -EOPNOTSUPP;
+	if (f->readonly)
+		return -EROFS;
+	if (!iov_iter_count(from))
+		return 0;
+	if (f->lower) {
+		err = ks_overlay_check_write(f, KS_I(inode)->id);
+		if (err)
+			return err;
+	}
+	err = ks_revalidate_cache(iocb->ki_filp);
+	if (err)
+		return err;
+	chunk = min_t(size_t, iov_iter_count(from), 1U << 20);
+	buffer = sq_alloc(chunk);
+	if (!buffer)
+		return -ENOMEM;
+	/* Sync once for the completed syscall, after dropping all write locks. */
+	local.ki_flags &= ~(IOCB_DSYNC | IOCB_SYNC);
+	while (iov_iter_count(from)) {
+		size_t n = min_t(size_t, chunk, iov_iter_count(from));
+		size_t copied = copy_from_iter(buffer, n, from);
+		struct kvec vector = {.iov_base = buffer, .iov_len = n};
+		struct iov_iter source;
+		ssize_t written;
+
+		if (copied != n) {
+			iov_iter_revert(from, copied);
+			err = -EFAULT;
+			break;
+		}
+		iov_iter_kvec(&source, ITER_SOURCE, &vector, 1, n);
+		written = generic_file_write_iter(&local, &source);
+		if (written < 0) {
+			iov_iter_revert(from, n);
+			err = written;
+			break;
+		}
+		iocb->ki_pos = local.ki_pos;
+		total += written;
+		if (written != n) {
+			iov_iter_revert(from, n - written);
+			break;
+		}
+	}
+	sq_free(buffer);
+	return total ? generic_write_sync(iocb, total) : err;
+}
+
 /* Asynchronous kiocbs retain their file and copied source until completion.
  * Userspace iterators must be consumed in the submitting task, never retained
  * by a work item. The completion callback runs with no inode/RPC locks held. */
@@ -941,6 +1010,79 @@ static int ks_read_folio(struct file *file, struct folio *folio)
 	queue_work(f->read_queue, &job->work);
 	return 0;
 }
+/* Called with the inode locked by generic_file_write_iter. A partial write
+ * must retain existing bytes in an uncached page; pages beyond the local EOF
+ * start as zeroes. Read the remote snapshot directly, without recursively
+ * faulting this mapping or depending on the read worker pool. */
+static int ks_write_begin(const struct kiocb *iocb, struct address_space *mapping,
+			  loff_t pos, unsigned len, struct folio **foliop, void **fsdata)
+{
+	struct inode *inode = mapping->host;
+	struct ks_fs *f = inode->i_sb->s_fs_info;
+	struct folio *folio = write_begin_get_folio(iocb, mapping, pos >> PAGE_SHIFT, len);
+	struct ks_snapshot snapshot = {0};
+	void *data;
+	unsigned saved;
+	int err = 0;
+
+	(void)fsdata;
+	if (IS_ERR(folio))
+		return PTR_ERR(folio);
+	if (!folio_test_uptodate(folio)) {
+		data = sq_alloc(folio_size(folio));
+		if (!data) {
+			err = -ENOMEM;
+			goto out;
+		}
+		saved = enter_fs(f);
+		if (folio_pos(folio) < i_size_read(inode)) {
+			err = ks_snapshot(f, KS_I(inode)->id, &snapshot);
+			if (!err && folio_pos(folio) < snapshot.node.size) {
+				size_t n = min_t(u64, folio_size(folio),
+						 snapshot.node.size - folio_pos(folio));
+				err = ks_read(f, &snapshot.node, data, n, folio_pos(folio));
+			}
+			ks_snapshot_free(&snapshot);
+		}
+		leave_fs(f, saved);
+		if (!err) {
+			memcpy_to_folio(folio, 0, data, folio_size(folio));
+			folio_mark_uptodate(folio);
+		}
+		sq_free(data);
+	}
+out:
+	if (err) {
+		folio_unlock(folio);
+		folio_put(folio);
+	} else
+		*foliop = folio;
+	return err;
+}
+static int ks_write_end(const struct kiocb *iocb, struct address_space *mapping,
+			loff_t pos, unsigned len, unsigned copied, struct folio *folio,
+			void *fsdata)
+{
+	struct inode *inode = mapping->host;
+
+	(void)iocb;
+	(void)len;
+	(void)fsdata;
+	if (copied) {
+		/* A metadata refresh cannot replace the locally extended EOF in the
+		 * interval between publishing its size and setting the dirty tag. */
+		mutex_lock(&KS_I(inode)->metadata_lock);
+		folio_mark_dirty(folio);
+		if (pos + copied > i_size_read(inode))
+			i_size_write(inode, pos + copied);
+		inode->i_blocks = DIV_ROUND_UP_ULL(i_size_read(inode), 512);
+		mutex_unlock(&KS_I(inode)->metadata_lock);
+	}
+	folio_unlock(folio);
+	folio_put(folio);
+	return copied;
+}
+
 #define KS_WRITEBACK_BYTES (1U << 20)
 #define KS_WRITEBACK_FOLIOS (KS_WRITEBACK_BYTES / PAGE_SIZE)
 struct ks_write_batch {
@@ -1434,6 +1576,8 @@ static void ks_orphan_worker(struct work_struct *work)
 }
 static const struct address_space_operations ks_aops = {.read_folio = ks_read_folio,
 							.readahead = ks_readahead,
+							.write_begin = ks_write_begin,
+							.write_end = ks_write_end,
 							.writepages = ks_writepages,
 							.dirty_folio = filemap_dirty_folio};
 /* sendfile/splice bypass read_iter but must obey the same foreground metadata

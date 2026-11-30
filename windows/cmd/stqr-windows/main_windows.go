@@ -258,6 +258,16 @@ func mount(ctx context.Context, c mountConfig, initialize bool, installation ins
 		return e
 	}
 	adapter := &winfs.Adapter{FS: winfs.New(ctx, fs, c.ReadOnly)}
+	// Native cleanup normally publishes every open file. Also drain staged
+	// bytes with a live context after cancellation, before the connection's
+	// existing final durability fence (registered earlier) runs.
+	defer func() {
+		publishCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if err := adapter.FS.Publish(publishCtx); err != nil {
+			result = errors.Join(result, fmt.Errorf("%w: %w", errFinalSync, err))
+		}
+	}()
 	root, e := fs.Stat(ctx, client.FilesystemRootID())
 	if e != nil {
 		return e

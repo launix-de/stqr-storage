@@ -234,7 +234,8 @@ func run(ctx context.Context, opt options, out io.Writer) error {
 	if err = ctx.Err(); err != nil {
 		return err
 	}
-	mounted, err := client.MountFilesystem(filesystem, opt.mountpoint, client.FSMountOptions{Debug: opt.debug, ReadOnly: conn == nil, AllowOther: opt.allowOther})
+	writeBuffer := client.NewFileWriteBuffer(filesystem.WriteAt)
+	mounted, err := client.MountFilesystem(filesystem, opt.mountpoint, client.FSMountOptions{WriteBuffer: writeBuffer, Debug: opt.debug, ReadOnly: conn == nil, AllowOther: opt.allowOther})
 	if err != nil {
 		return fmt.Errorf("mount: %w", err)
 	}
@@ -243,7 +244,7 @@ func run(ctx context.Context, opt options, out io.Writer) error {
 	go func() { mounted.Wait(); close(done) }()
 	select {
 	case <-done: // Includes external fusermount -u.
-		return nil
+		return writeBuffer.FlushAll(context.WithoutCancel(ctx))
 	case <-ctx.Done():
 		if err = mounted.Unmount(); err != nil {
 			// Keep serving a busy mount; closing the bucket connection here would
@@ -251,7 +252,7 @@ func run(ctx context.Context, opt options, out io.Writer) error {
 			fmt.Fprintln(out, "stqr-fuse: unmount:", err, "(still serving; unmount externally)")
 		}
 		<-done
-		return nil
+		return writeBuffer.FlushAll(context.WithoutCancel(ctx))
 	}
 }
 

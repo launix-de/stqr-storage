@@ -319,3 +319,245 @@ func TestTicket32FUSEReleaseReclaimsOnlyAfterLastHandle(t *testing.T) {
 		t.Fatal("directory release retained inode", err)
 	}
 }
+
+// Exercise cached readonly descriptors and mmap alongside a staged direct-I/O
+// writer. Kernel invalidation must force these readers through Read, which
+// publishes the exact pending byte range before fetching its contents.
+func TestFilesystemFUSEBufferedKernelReads(t *testing.T) {
+	if os.Getenv("STQR_TEST_FUSE") != "1" {
+		t.Skip("set STQR_TEST_FUSE=1 to exercise a real kernel mount")
+	}
+	ctx := context.Background()
+	filesystem, err := OpenFilesystem(ctx, NewMemoryFilesystemStore(), FSOptions{Create: true, UID: uint32(os.Getuid()), GID: uint32(os.Getgid())})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mountpoint := t.TempDir()
+	mounted, err := filesystem.Mount(mountpoint, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := mounted.Unmount(); err != nil {
+			t.Error(err)
+		}
+		mounted.Wait()
+	})
+	path := filepath.Join(mountpoint, "buffered-read")
+	writer, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	if _, err = writer.Write(bytes.Repeat([]byte("a"), 4096)); err != nil {
+		t.Fatal(err)
+	}
+	if err = writer.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	reader, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	buf := make([]byte, 8)
+	if _, err = reader.ReadAt(buf, 0); err != nil || string(buf) != "aaaaaaaa" {
+		t.Fatal(string(buf), err)
+	}
+	mapping, err := unix.Mmap(int(reader.Fd()), 0, 4096, unix.PROT_READ, unix.MAP_SHARED)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Munmap(mapping)
+	if string(mapping[:8]) != "aaaaaaaa" {
+		t.Fatal("initial mapping", string(mapping[:8]))
+	}
+	if _, err = writer.WriteAt([]byte("buffered"), 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = reader.ReadAt(buf, 0); err != nil || string(buf) != "buffered" {
+		t.Fatal("cached descriptor after buffered write", string(buf), err)
+	}
+	if _, err = writer.WriteAt([]byte("mapped!!"), 0); err != nil {
+		t.Fatal(err)
+	}
+	if string(mapping[:8]) != "mapped!!" {
+		t.Fatal("cached mapping after buffered write", string(mapping[:8]))
+	}
+	// Leave the final write pending: ordinary close must publish without fsync.
+	if _, err = writer.WriteAt([]byte("close!!!"), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err = writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = reader.ReadAt(buf, 0); err != nil || string(buf) != "close!!!" {
+		t.Fatal("close publication", string(buf), err)
+	}
+}
+
+type fuseBufferedTestView struct {
+	*Filesystem
+	writes, syncs, releases int
+	fail                    bool
+}
+
+func (v *fuseBufferedTestView) WriteAt(ctx context.Context, id ObjectID, p []byte, off int64) (int, error) {
+	v.writes++
+	if v.fail {
+		return 0, syscall.EIO
+	}
+	return v.Filesystem.WriteAt(ctx, id, p, off)
+}
+func (v *fuseBufferedTestView) Sync(ctx context.Context, id ObjectID) error {
+	v.syncs++
+	return v.Filesystem.Sync(ctx, id)
+}
+func (v *fuseBufferedTestView) Release(ctx context.Context, id ObjectID, token RequestID) error {
+	v.releases++
+	return v.Filesystem.Release(ctx, id, token)
+}
+func TestFilesystemFUSEBufferedWritesAndFailedClose(t *testing.T) {
+	ctx := context.Background()
+	filesystem, store := newTestFS(t)
+	view := &fuseBufferedTestView{Filesystem: filesystem}
+	root := NewFUSERoot(view)
+	fusefs.NewNodeFS(root, &fusefs.Options{NullPermissions: true})
+	var entry fuse.EntryOut
+	inode, h, _, errno := root.Create(ctx, "buffered", syscall.O_RDWR, 0600, &entry)
+	if errno != 0 {
+		t.Fatal(errno)
+	}
+	node := inode.Operations().(*FSNode)
+	for i := 0; i < 16; i++ {
+		if n, errno := node.Write(ctx, h, []byte("data"), int64(i*4)); n != 4 || errno != 0 {
+			t.Fatal(n, errno)
+		}
+	}
+	var attr fuse.AttrOut
+	if errno = node.Getattr(ctx, h, &attr); errno != 0 || attr.Size != 64 {
+		t.Fatal(attr, errno)
+	}
+	if _, errno = root.Lookup(ctx, "buffered", &entry); errno != 0 || entry.Size != 64 {
+		t.Fatal(entry, errno)
+	}
+	if view.writes != 0 || view.syncs != 0 {
+		t.Fatal("write or getattr published eagerly", view.writes, view.syncs)
+	}
+	if info, err := filesystem.Stat(ctx, node.id); err != nil || info.Size != 0 {
+		t.Fatal("underlying inode changed before publication", info, err)
+	}
+	// A direct close callback must retain both the retry bytes and open pin on
+	// publication failure, even if unlink has already removed its namespace.
+	if errno = root.Unlink(ctx, "buffered"); errno != 0 {
+		t.Fatal(errno)
+	}
+	view.fail = true
+	if errno = h.(*fsOpenFile).Release(ctx); errno != syscall.EIO {
+		t.Fatal(errno)
+	}
+	if view.releases != 0 || h.(*fsOpenFile).closed {
+		t.Fatal("failed close dropped its pin")
+	}
+	if _, _, err := store.Get(ctx, node.id); err != nil {
+		t.Fatal("failed close reclaimed inode", err)
+	}
+	if end, _, ok := root.numbers.buffer.Pending(node.id); !ok || end != 64 {
+		t.Fatal(end, ok)
+	}
+	view.fail = false
+	if errno = h.(*fsOpenFile).Release(ctx); errno != 0 {
+		t.Fatal(errno)
+	}
+	if view.releases != 1 || view.syncs != 0 {
+		t.Fatal("ordinary close durability/reference contract", view.releases, view.syncs)
+	}
+	if _, _, err := store.Get(ctx, node.id); !errors.Is(err, ErrNotFound) {
+		t.Fatal("last successful release did not reclaim", err)
+	}
+	if _, _, ok := root.numbers.buffer.Pending(node.id); ok {
+		t.Fatal("successful close retained bytes")
+	}
+}
+func TestFilesystemFUSEBufferedMetadataAppendAndFsync(t *testing.T) {
+	ctx := context.Background()
+	filesystem, _ := newTestFS(t)
+	view := &fuseBufferedTestView{Filesystem: filesystem}
+	root := NewFUSERoot(view)
+	fusefs.NewNodeFS(root, &fusefs.Options{NullPermissions: true})
+	var entry fuse.EntryOut
+	inode, h, _, errno := root.Create(ctx, "ordered", syscall.O_RDWR, 0600, &entry)
+	if errno != 0 {
+		t.Fatal(errno)
+	}
+	node := inode.Operations().(*FSNode)
+	defer h.(*fsOpenFile).Release(ctx)
+	if _, errno = node.Write(ctx, h, []byte("hello"), 0); errno != 0 {
+		t.Fatal(errno)
+	}
+	appendHandle, _, errno := node.Open(ctx, syscall.O_WRONLY|syscall.O_APPEND)
+	if errno != 0 {
+		t.Fatal(errno)
+	}
+	defer appendHandle.(*fsOpenFile).Release(ctx)
+	if _, errno = node.Write(ctx, appendHandle, []byte("!"), 0); errno != 0 {
+		t.Fatal(errno)
+	}
+	data := make([]byte, 6)
+	if n, err := filesystem.ReadAt(ctx, node.id, data, 0); n != 6 || err != nil || string(data) != "hello!" {
+		t.Fatal(n, string(data), err)
+	}
+	if _, errno = node.Write(ctx, h, []byte("timestamp"), 0); errno != 0 {
+		t.Fatal(errno)
+	}
+	in := fuse.SetAttrIn{}
+	in.Valid = fuse.FATTR_MTIME
+	in.Mtime = 1234567890
+	var attr fuse.AttrOut
+	if errno = node.Setattr(ctx, h, &in, &attr); errno != 0 || attr.Mtime != 1234567890 {
+		t.Fatal(attr, errno)
+	}
+	if view.syncs != 0 {
+		t.Fatal("metadata introduced durability fence", view.syncs)
+	}
+	if _, errno = node.Write(ctx, h, []byte("new"), 0); errno != 0 {
+		t.Fatal(errno)
+	}
+	view.fail = true
+	if errno = node.Fsync(ctx, h, 0); errno != syscall.EIO || view.syncs != 0 {
+		t.Fatal("failed publication incorrectly synced", errno, view.syncs)
+	}
+	view.fail = false
+	if errno = node.Fsync(ctx, h, 0); errno != 0 || view.syncs != 1 {
+		t.Fatal(errno, view.syncs)
+	}
+}
+
+func TestFilesystemFUSEOSyncCapacityFailure(t *testing.T) {
+	ctx := context.Background()
+	filesystem, _ := newTestFS(t)
+	view := &fuseBufferedTestView{Filesystem: filesystem}
+	root := NewFUSERoot(view)
+	fusefs.NewNodeFS(root, &fusefs.Options{NullPermissions: true})
+	var entry fuse.EntryOut
+	inode, h, _, errno := root.Create(ctx, "sync-capacity", syscall.O_RDWR|syscall.O_SYNC, 0600, &entry)
+	if errno != 0 {
+		t.Fatal(errno)
+	}
+	node := inode.Operations().(*FSNode)
+	view.fail = true
+	count, errno := node.Write(ctx, h, make([]byte, fileWriteBufferLimit+1), 0)
+	if errno != syscall.EIO || count != fileWriteBufferLimit || view.syncs != 0 {
+		t.Fatal("O_SYNC must report failed acceptance, not a successful staged prefix", count, errno, view.syncs)
+	}
+	if end, _, ok := root.numbers.buffer.Pending(node.id); !ok || end != fileWriteBufferLimit {
+		t.Fatal(end, ok)
+	}
+	view.fail = false
+	if errno = node.Fsync(ctx, h, 0); errno != 0 || view.syncs != 1 {
+		t.Fatal(errno, view.syncs)
+	}
+	if errno = h.(*fsOpenFile).Release(ctx); errno != 0 {
+		t.Fatal(errno)
+	}
+}

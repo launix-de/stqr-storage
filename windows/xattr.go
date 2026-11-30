@@ -81,6 +81,11 @@ func (f *Filesystem) SetXattr(p, name string, value []byte, flags int) error {
 	if !ok {
 		return syscall.EOPNOTSUPP
 	}
+	f.ioMu.Lock()
+	defer f.ioMu.Unlock()
+	if err := f.publishLocked(f.Context, info.ID); err != nil {
+		return err
+	}
 	return x.SetXattr(f.Context, info.ID, name, value, uint32(flags))
 }
 func (f *Filesystem) RemoveXattr(p, name string) error {
@@ -97,6 +102,11 @@ func (f *Filesystem) RemoveXattr(p, name string) error {
 	x, ok := f.Volume.(xattrWriter)
 	if !ok {
 		return syscall.EOPNOTSUPP
+	}
+	f.ioMu.Lock()
+	defer f.ioMu.Unlock()
+	if err := f.publishLocked(f.Context, info.ID); err != nil {
+		return err
 	}
 	return x.RemoveXattr(f.Context, info.ID, name)
 }
