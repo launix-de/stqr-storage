@@ -785,9 +785,9 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 		if known && len(entry.Locations) > 1 {
 			replicatedEntry = entry
 		}
-		if known && len(entry.Locations) < s.requiredReplicas(d.Policy, s.currentSystem.Load().manifest.Membership) {
-			return volume.Result{}, fail(503, "required replica set is being built")
-		}
+		// The committed map is the active write set. Missing target replicas
+		// remain rebuild work; every mapped copy still participates in the
+		// existing ALL-ACK protocol and the mapped primary remains mandatory.
 		if known && len(entry.Locations) > 1 && d.Policy.StorageStrategy == "ram" {
 			return volume.Result{}, fail(501, "RAM replica runtime restore is not implemented")
 		}

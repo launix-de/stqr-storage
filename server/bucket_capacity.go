@@ -50,7 +50,7 @@ func unusedGuarantee(p BucketPolicy, used uint64) uint64 {
 // stay on SSD; HDD reservations consume HDD first and spill to SSD. RAM has a
 // separate pool. Volume reservations are already included in Free and are
 // protected once, rather than deducted again alongside the bucket policy.
-func quotaCapacity(nodes []quotaNodeCapacity, strategy uint8, used uint64, guarantees [3]uint64) bucketQuotaCapacity {
+func quotaCapacity(nodes []quotaNodeCapacity, strategy uint8, used uint64, guarantees [3]uint64, replication ...int) bucketQuotaCapacity {
 	var free, reserved [3]uint64
 	for _, node := range nodes {
 		for i := range free {
@@ -70,6 +70,19 @@ func quotaCapacity(nodes []quotaNodeCapacity, strategy uint8, used uint64, guara
 	for _, i := range indices {
 		out.Available = addCapacity(out.Available, subtractCapacity(free[i], reserved[i]))
 		out.ReservedOther = addCapacity(out.ReservedOther, min(free[i], reserved[i]))
+	}
+	copies := 1
+	if len(replication) > 0 {
+		copies = min(max(1, replication[0]), max(1, len(nodes)))
+	}
+	if copies > 1 {
+		perNode := make([]uint64, len(nodes))
+		for n, node := range nodes {
+			for _, i := range indices {
+				perNode[n] = addCapacity(perNode[n], subtractCapacity(node.Free[i], node.Reserved[i]))
+			}
+		}
+		out.Available = min(out.Available/uint64(copies), placementCopyCapacity(perNode, copies))
 	}
 	out.Maximum = addCapacity(used, out.Available)
 	return out

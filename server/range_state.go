@@ -972,6 +972,7 @@ func (r *rangeManager) rebuildLocked() error {
 	if err != nil {
 		return err
 	}
+	image.prepareReplicationStatus(r.server.currentSystem.Load())
 	r.server.resyncMovedSubscriptions(image)
 	r.server.placement.Store(image)
 	// Retire learned planning leases after publication without acquiring a

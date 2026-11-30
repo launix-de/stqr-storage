@@ -855,11 +855,18 @@ func TestDaemonReplicaEverywhereNodeDrain(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(nextPrimary.currentSystem.Load().manifest.Membership.Members) != 3 {
-		t.Fatal("fixture left membership before verifying the ACK barrier")
+		t.Fatal("fixture left membership before verifying the active set")
 	}
-	blocked, _ := nextPrimary.Bucket(b.ID())
-	if _, err := blocked.Append(ctx, actor, volume.ObjectID{1}, []byte("must wait"), volume.Options{RequestID: volume.ID(client.NewRequestID())}); statusOf(err) != 503 {
-		t.Fatal("EVERYWHERE write acknowledged before membership shrink", err)
+	active, _ := nextPrimary.Bucket(b.ID())
+	if _, err := active.Append(ctx, actor, volume.ObjectID{1}, []byte("-active"), volume.Options{RequestID: volume.ID(client.NewRequestID())}); err != nil {
+		t.Fatal("EVERYWHERE committed surviving set cannot accept writes", err)
+	}
+	for _, node := range []*Server{target.node, third.node} {
+		copy, _ := node.Bucket(b.ID())
+		data, _, err := copy.Get(ctx, actor, volume.ObjectID{1})
+		if err != nil || string(data) != "before-active" {
+			t.Fatalf("active EVERYWHERE copy missed acknowledged write: %q %v", data, err)
+		}
 	}
 	for _, node := range []*daemonTestNode{source, target, third} {
 		node.node.scopes.start()
@@ -885,7 +892,7 @@ func TestDaemonReplicaEverywhereNodeDrain(t *testing.T) {
 	for _, node := range []*Server{target.node, third.node} {
 		copy, _ := node.Bucket(b.ID())
 		data, _, err := copy.Get(ctx, actor, volume.ObjectID{1})
-		if err != nil || string(data) != "before!?" {
+		if err != nil || string(data) != "before-active!?" {
 			t.Fatalf("surviving EVERYWHERE copy %q %v", data, err)
 		}
 	}

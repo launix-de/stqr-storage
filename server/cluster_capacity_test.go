@@ -159,3 +159,43 @@ func TestClusterQuotaDisplayUsesAllMembersWithoutBlockingLocalWrites(t *testing.
 	}
 
 }
+
+func TestClusterReplicaCapacityUsesSelectedNodesAndAllLocalVolumes(t *testing.T) {
+	source, target := startAutomaticDaemonPair(t, false)
+	third := addReplicaThirdNode(t, source)
+	addTestVolume(t, source.node, "stripe-a", "hdd", 8<<20)
+	addTestVolume(t, source.node, "stripe-b", "hdd", 8<<20)
+	addTestVolume(t, target.node, "data", "hdd", 24<<20)
+	addTestVolume(t, third.node, "excluded", "hdd", 32<<20)
+	awaitReplicaDestinations(t, source.node, 3)
+	storage := storagePolicy(DefaultBucketPolicy())
+	storage.Redundancy = BucketRedundancy{Mode: "replication", Replicas: 3, ACK: "all"}
+	group := volume.ID(client.NewRequestID())
+	mask := PlacementMask{NodeSelection: "list", Storage: &storage, Nodes: []PlacementNode{
+		{NodeID: source.node.control.ledger.node.String(), Mode: VolumesAll},
+		{NodeID: target.node.control.ledger.node.String(), Mode: VolumesAll},
+	}}
+	centralPGRequest(t, source.node, group, 0, mask)
+	policy, err := source.node.policyForGroup(DefaultBucketPolicy(), group.String(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	actor := userPrincipal(t, source.node)
+	physical := policy
+	physical.Limits.Accounting = "physical"
+	raw, err := source.node.quotaCapacitySnapshot(ctx, volume.ID{}, 0, actor, false, physical)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logical, err := source.node.quotaCapacitySnapshot(ctx, volume.ID{}, 0, actor, false, policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Three requested copies on two selected nodes use two physical copies.
+	// The smaller node contains two volumes, and both must contribute.
+	if raw.Nodes != 2 || logical.Nodes != 2 || raw.Available < 35<<20 || raw.Available > 40<<20 || logical.Available < 14<<20 || logical.Available > 16<<20 || logical.Available*2 > raw.Available {
+		t.Fatalf("incorrect selected/striped/replicated pool: raw=%+v logical=%+v", raw, logical)
+	}
+}

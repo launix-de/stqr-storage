@@ -81,10 +81,21 @@ func (s *Server) replicaSetSatisfies(goal BucketPolicy, locations []client.Locat
 	if view == nil || len(locations) != s.requiredReplicas(goal, view.manifest.Membership) {
 		return false
 	}
-	for _, loc := range locations {
-		if !s.replicaLocationAllowed(goal, loc) {
+	return s.replicaLocationsSatisfy(goal, locations)
+}
+
+// Placement validity is independent of the requested target count. Partial
+// generations must retain one primary and distinct replica nodes.
+func (s *Server) replicaLocationsSatisfy(goal BucketPolicy, locations []client.Location) bool {
+	if len(locations) == 0 || locations[0].Role != 0 {
+		return false
+	}
+	seen := make(map[client.ID]bool, len(locations))
+	for i, loc := range locations {
+		if !s.replicaLocationAllowed(goal, loc) || seen[loc.Node] || i > 0 && loc.Role != 1 {
 			return false
 		}
+		seen[loc.Node] = true
 	}
 	return true
 }
@@ -147,8 +158,8 @@ func (r *rangeManager) replicaSetOnline(entry client.RangeEntry) bool {
 }
 
 // EVERYWHERE shrinks only as part of an explicitly requested membership leave.
-// Until that ALL-member leave commits, writes still enforce the old membership
-// count and therefore wait. No successful write gets a weaker ACK contract.
+// Each removal commits a smaller active set through the existing fenced
+// handoff. Writes still require the mapped primary and every active replica.
 func (r *rangeManager) replicaRemovalCount(goal BucketPolicy) int {
 	s := r.server
 	view := s.currentSystem.Load()

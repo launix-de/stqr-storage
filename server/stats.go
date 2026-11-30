@@ -70,15 +70,19 @@ func (s *Server) CollectStats(filter client.StatsFilter) client.StatsSnapshot {
 		snap.MembershipEpoch = view.manifest.Membership.Epoch
 		snap.Generation = view.manifest.Generation
 		snap.MapRevision = view.manifest.Revision
-		for _, description := range view.descriptions {
-			if description.DesiredPolicy != nil {
-				snap.NeedRebuild = true
-				snap.ReasonBits |= 1 << 6
-			}
-			if description.State == BucketDeleting && !description.DeletionComplete {
-				// Background reclamation is carried by the catalog, not a generation barrier.
-				snap.ReasonBits |= 1 << 8
-			}
+		s.bucketMu.RLock()
+		pendingPolicies, pendingDeletions := s.pendingBucketPolicies, s.pendingBucketDeletions
+		s.bucketMu.RUnlock()
+		if pendingPolicies > 0 {
+			snap.NeedRebuild = true
+			snap.ReasonBits |= 1 << 6
+		}
+		if pendingDeletions > 0 {
+			snap.ReasonBits |= 1 << 8
+		}
+		if image := s.placement.Load(); image != nil && (image.underreplicatedBuckets > 0 || image.failedRanges > 0) {
+			snap.NeedRebuild = true
+			snap.ReasonBits |= 1 << 6
 		}
 	}
 	if joinPending {
@@ -87,14 +91,11 @@ func (s *Server) CollectStats(filter client.StatsFilter) client.StatsSnapshot {
 		snap.NeedRebuild = true
 		snap.ReasonBits |= 1 // JOIN; pending until committed membership activation
 	}
-	if groups := s.placementGroups.Load(); groups != nil {
-		for _, group := range groups.object.Groups {
-			if group.Desired != nil {
-				snap.NeedRebuild = true
-				snap.ReasonBits |= 1 << 6 // POLICY; storing desired is not applying it
-			}
-		}
+	if groups := s.placementGroups.Load(); groups != nil && groups.pending > 0 {
+		snap.NeedRebuild = true
+		snap.ReasonBits |= 1 << 6
 	}
+
 	if s.storageWarming.Load() {
 		snap.NodeState = 2         // runtime pause only; never persistent drain/admin intent
 		snap.ReasonBits |= 1 << 10 // accounting/recovery warmup
