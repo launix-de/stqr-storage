@@ -21,12 +21,16 @@ type bucketUsage struct {
 	reservedGrowth        uint64
 	activeTickets         uint64
 	activeAdmissions      uint64
+	bootstrapActive       bool
+	bootstrapPending      bool
 	replicaProofSequence  uint64
 	replicaProofPlacement *placementImage
 	replicaProofRevision  uint64
 	replicaProofValid     bool
 	placement             *placementImage
 	generation            uint64 // bucket catalog revision; never an object-content counter
+	scope                 [32]byte
+	scopeKnown            bool
 }
 
 // Observation must never reconstruct a COW namespace while holding node
@@ -39,8 +43,10 @@ func (b *Bucket) observedCOWLogicalUsage() (uint64, error) {
 	}
 	defer u.mu.Unlock()
 	placement, revision := b.usageStamp()
-	if !u.valid || u.placement != placement || u.generation != revision {
-		return 0, fail(503, "inherited bucket logical usage is not available")
+	if current, err := b.refreshLogicalUsageStampLocked(placement, revision); err != nil {
+		return 0, err
+	} else if !current {
+		return 0, fail(503, "bucket logical usage is not available")
 	}
 	return u.bytes, nil
 }
@@ -57,11 +63,22 @@ func (b *Bucket) logicalUsage() (uint64, error) {
 	if b.server.storageWarming.Load() {
 		return 0, b.server.storageUnavailable()
 	}
+	return b.primeLogicalUsage()
+}
+
+// Explicit bootstrap/admin recovery may populate a missing scalar. Normal user
+// quota admission calls observedCOWLogicalUsage instead and never enters here.
+func (b *Bucket) primeLogicalUsage() (uint64, error) {
+	if b.storageDescription().PrefixOwnerID != "" {
+		return b.bootstrapUserLogicalUsage()
+	}
 	u := &b.usage
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	placement, generation := b.usageStamp()
-	if u.valid && u.placement == placement && u.generation == generation {
+	if current, err := b.refreshLogicalUsageStampLocked(placement, generation); err != nil {
+		return 0, err
+	} else if current {
 		return u.bytes, nil
 	}
 	// Never scan volumes while a parallel publisher can need this mutex to
@@ -70,10 +87,19 @@ func (b *Bucket) logicalUsage() (uint64, error) {
 	if u.activeAdmissions != 0 {
 		return 0, fail(503, "bucket usage awaits active publishers")
 	}
+	scope, err := b.currentLogicalUsageScope()
+	if err != nil {
+		return 0, err
+	}
 	var value uint64
-	var err error
 	if len(b.storageDescription().ClonePeers) > 0 {
 		value, err = b.cowLogicalUsage()
+	} else if b.server.storageWarming.Load() {
+		var exact bool
+		value, exact, err = b.pinnedLogicalUsageReady()
+		if err == nil && !exact {
+			value, err = b.scanLogicalObjectUsage()
+		}
 	} else {
 		value, err = b.scanLogicalUsage()
 	}
@@ -85,6 +111,7 @@ func (b *Bucket) logicalUsage() (uint64, error) {
 		return 0, fail(503, "bucket placement changed during usage measurement")
 	}
 	u.valid, u.bytes, u.placement, u.generation = true, value, placement, generation
+	u.scope, u.scopeKnown = scope, true
 	return value, nil
 }
 
@@ -124,6 +151,9 @@ func (b *Bucket) pinnedLogicalUsage() (uint64, bool, error) {
 	if b.server.storageWarming.Load() {
 		return 0, true, b.server.storageUnavailable()
 	}
+	return b.pinnedLogicalUsageReady()
+}
+func (b *Bucket) pinnedLogicalUsageReady() (uint64, bool, error) {
 	s := b.server
 	if s.controller == nil || len(b.storageDescription().ClonePeers) != 0 {
 		return 0, false, nil
@@ -170,4 +200,85 @@ func (b *Bucket) pinnedLogicalUsage() (uint64, bool, error) {
 		return 0, true, fail(503, "bucket ownership changed during usage measurement")
 	}
 	return total, true, nil
+}
+
+// Prefix bootstrap excludes publishers only in this namespace. The mutex is
+// never held during metadata RPCs, so range/admin/global quota locks cannot be
+// held waiting on an offline ancestor. Identity changes discard the cold cut.
+func (b *Bucket) bootstrapUserLogicalUsage() (uint64, error) {
+	u := &b.usage
+	u.mu.Lock()
+	placement, revision := b.usageStamp()
+	current, err := b.refreshLogicalUsageStampLocked(placement, revision)
+	if err != nil {
+		u.mu.Unlock()
+		return 0, err
+	}
+	if current {
+		n := u.bytes
+		u.mu.Unlock()
+		return n, nil
+	}
+	if u.bootstrapActive {
+		u.mu.Unlock()
+		return 0, fail(503, "account usage bootstrap is in progress")
+	}
+	if u.activeAdmissions != 0 {
+		u.bootstrapPending = true
+		u.mu.Unlock()
+		return 0, fail(503, "account usage bootstrap awaits active publishers")
+	}
+	scope, err := b.currentLogicalUsageScope()
+	if err != nil {
+		u.mu.Unlock()
+		return 0, err
+	}
+	u.bootstrapActive = true
+	u.bootstrapPending = false
+	u.valid = false
+	u.mu.Unlock()
+	var n uint64
+	if len(b.storageDescription().ClonePeers) > 0 {
+		n, err = b.cowLogicalUsage()
+	} else if b.server.storageWarming.Load() {
+		var exact bool
+		n, exact, err = b.pinnedLogicalUsageReady()
+		if err == nil && !exact {
+			n, err = b.scanLogicalObjectUsage()
+		}
+	} else {
+		n, err = b.scanLogicalUsage()
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.bootstrapActive = false
+	if err != nil {
+		return 0, err
+	}
+	after, afterRevision := b.usageStamp()
+	afterScope, scopeErr := b.currentLogicalUsageScope()
+	if scopeErr != nil {
+		return 0, scopeErr
+	}
+	if after != placement || afterRevision != revision || afterScope != scope || u.activeAdmissions != 0 {
+		return 0, fail(503, "account usage scope changed during bootstrap")
+	}
+	u.valid, u.bytes, u.placement, u.generation = true, n, placement, revision
+	u.scope, u.scopeKnown = scope, true
+	return n, nil
+}
+
+// The last publisher wakes only a bootstrap that actually observed its active
+// publication. Call after releasing node/quota/usage critical sections.
+func (b *Bucket) wakePendingUserQuotaBootstrap() {
+	u := &b.usage
+	u.mu.Lock()
+	wake := u.bootstrapPending && u.activeAdmissions == 0
+	if wake {
+		u.bootstrapPending = false
+	}
+	u.mu.Unlock()
+	if wake {
+		b.server.requestUserQuotaBootstrap()
+	}
 }

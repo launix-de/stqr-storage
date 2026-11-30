@@ -2168,6 +2168,11 @@ ADMIN oder ausdrücklich ADMIN_READ für reine Leseoperationen. `C` bedeutet glo
 | 0x2025 | USER_S3_KEY_LIST / Q | `user_id:ID` => `access_key_ids:Vec(Text)`; nur IDs, keine Secrets |
 | 0x2026 | USER_S3_KEY_SET / Q | `user_id:ID, access_key:Text, secret_key:Text` => ACK; anlegen/rotieren, eindeutige ID, idempotente Operation-ID |
 | 0x2027 | USER_S3_KEY_DELETE / Q | `user_id:ID, access_key:Text` => ACK; idempotent widerrufen |
+| 0x2041 | USER_QUOTA_GET / Q | `user:ID` => `quota:i64` (Zweierkomplement, little-endian); 0 gesperrt, -1 unbegrenzt, sonst gemeinsames Präfix-Budget in logischen Bytes |
+| 0x2042 | USER_QUOTA_SET / Q / C | `user:ID,quota:i64` => `ack:AdminAck`; stabile Request-ID; Aktivierung nur bei kompatiblen Mitgliedern |
+| 0x2043 | BUCKET_TRANSFER_START / Q / L | `schema:u16=1,source:ID,endpoint:Text,username:Text,password:Text,destination:Text,create:Bool` => 202 + `Text(JSON TransferStatus)`; geheimnisfreier Vorgangsbeleg, Zugangsdaten nur im RAM |
+| 0x2044 | BUCKET_TRANSFER_STATUS / Q / L | `job:ID` => `Text(JSON TransferStatus)`; lokaler Koordinator, auch aus wiederhergestelltem Beleg |
+| 0x2045 | BUCKET_TRANSFER_CANCEL / Q / L | `job:ID` => `Text(JSON TransferStatus)`; asynchroner Abbruch, Teilziel bleibt erkennbar |
 
 `NODE_ADMIN_REQUEST` erlaubt ausschließlich Volume-Anlegen/-Entfernen/-Rescan/
 -Vergrößern, Volume-Kandidaten/Kapazität/Wachstumsgrenzen, lokale Config-Ansicht/
@@ -3046,3 +3051,60 @@ Volume-Format, Placement und der Storage-Server interpretieren deren interne
 Strukturen weiterhin nicht. Unbekannte Formate behalten die allgemeine
 Bucket-Ansicht. Diese Hooks und Format-Menüs sind hier nur vorgeplant und noch
 nicht Bestandteil dieses Bedienbarkeits-PRs.
+
+
+## 27. Benutzerkontingente, Objekttransfer und Formatwerkzeuge
+
+Benutzer dürfen ohne Administratorrolle neue Buckets unter ihrem eigenen
+kanonischen Präfix `benutzername-…` anlegen. Die Anzahl ist nicht begrenzt.
+Ein administrativ eingestelltes gemeinsames Byte-Kontingent gilt für diese
+serverseitig dem Ersteller zugeordneten Buckets: `0` erlaubt keine neuen
+Präfix-Buckets, `-1` bedeutet unbegrenzt. Normale ACL-Freigaben auf andere
+Buckets bleiben davon unabhängig. Die Zuordnung zur Benutzer-ID wird bei der
+Erstellung festgehalten und darf nicht durch Umbenennen oder alte
+Metadaten-Encoder verloren gehen. Das Budget wird logisch gerechnet;
+Replikate verbrauchen es nicht mehrfach, COW-geerbte Inhalte zählen zur
+jeweiligen logischen Bucket-Sicht. Physischer Platzmangel ergibt weiterhin 507.
+
+Das Dashboard bietet die Kontingent-Einstellung mit derselben exponentiellen
+Größenwahl wie bei Volumes/Buckets: beidseitig gebundener Schieberegler und
+K/M/G/T/P-Eingabe, Untergrenze 0, verfügbarer physischer Platz als Obergrenze
+sowie separate Checkbox für unbegrenzt. Benutzerrechte und Budget dürfen
+nicht allein in der Oberfläche geprüft werden.
+
+Das Dashboard kann einen Objekttransfer anhand von Ziel-URI, Benutzername,
+Passwort und Ziel-Bucket starten. Die Quell-Nodes binden dafür die normale
+Client-Library ein und übertragen ihre Objekte unmittelbar an die anhand der
+Ziel-Placement-Map zuständigen Nodes. Eine explizite administrative Inventur
+liest die beteiligten Volumes parallel und seitenweise; sie ist kein periodischer
+Rebalancing- oder Statistikscan. COW-Vererbung, Tombstones und Replikate müssen
+zu einer vollständigen logischen Sicht ohne doppelte Objekte zusammengeführt
+werden. Die Koordination führt keine Formatinterpretation durch und muss keine
+Nutzdaten aller Nodes durch einen zentralen Server schleusen.
+
+Die erste Transfer-Version verlangt ausgehängte Quelle und ein leeres,
+ausgehängtes Ziel; bestehende exklusive Objekt-Leases schützen den Vorgang.
+Schreibgeschützte Quellen erlauben einen ausschließlich lesenden Lease.
+Objekt-IDs und Inhalte bleiben erhalten. Bis zum Abschluss werden nur
+angenommene Schreibvorgänge gezählt. Erst nach den expliziten abschließenden
+Syncs aller beteiligten Ziel-Verbindungen und bestätigter Lease-Freigabe darf
+Erfolg gemeldet werden; kein expliziter Sync pro Objekt. Fehler oder Abbruch
+können einen unvollständigen Ziel-Bucket hinterlassen und dürfen keinen Erfolg
+vortäuschen. Geheime Zugangsdaten bleiben im RAM; dauerhafte, geheimnisfreie
+Vorgangs-Receipts verhindern unkontrollierte Wiederholungen nach einem Neustart.
+Die binären Nachrichten und Grenzen sind in `docs/bucket-transfer.md` beschrieben.
+
+Formatkonvertierungen bleiben Client-Aufgabe. Das FUSE-Werkzeug bietet neben
+Mounts auch Tar-Import/-Export für Dateisysteme und Raw-Import/-Export für
+Blockdevices. Inkrementeller Tar-Import vergleicht Typ, Größe und Zeitstempel,
+behält neuere Zieldateien und löscht keine im Archiv fehlenden Namen. Es handelt
+sich um einen Metadaten-Schnellvergleich, nicht um einen Inhalts-Hashvergleich.
+Bestehende passende Inode-/Payload-IDs bleiben beim Aktualisieren stabil.
+Sync wird nur auf ausdrücklichen Wunsch, gebündelt am Ende, angefordert.
+
+FUSE, Windows-Client und Kernel-Dateisystem initialisieren einen beschreibbaren
+Bucket automatisch, wenn sein Root-Objekt tatsächlich fehlt. Ein vorhandener,
+leerer oder beschädigter Root sowie Zugriffs-/Netzwerkfehler erlauben keine
+Neuformatierung. Konkurrierende Initialisierungen verwenden CAS-if-absent;
+Verlierer lesen den veröffentlichten Root erneut. Read-only-Zugriffe initialisieren
+niemals. Ein destruktives `--init` ist kein Bestandteil dieses Vertrags.

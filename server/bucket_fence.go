@@ -19,7 +19,7 @@ func (s *Server) bucketFrozen(bucket volume.ID) bool {
 	l := s.control.ledger
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.slot != nil && (l.slot.Claim.Exclusion != nil || hasControlNode(l.slot.Claim.FrozenBuckets, client.ID(bucket)) || l.slot.Proposal != nil && l.slot.Proposal.Kind == controlShutdown)
+	return l.slot != nil && (l.slot.Claim.Exclusion != nil || s.quotaClaimFreezesBucket(l.slot.Claim, client.ID(bucket)) || l.slot.Proposal != nil && l.slot.Proposal.Kind == controlShutdown)
 }
 
 // The slot itself durably carries the fence. Reserve drains in-flight local

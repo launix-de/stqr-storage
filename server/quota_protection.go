@@ -135,15 +135,20 @@ func (s *Server) ensureQuotaPolicies() *quotaPolicyImage {
 // admission/stats need only these scalar policy fields, never ACLs, receipts,
 // clone graphs or local placement arrays. DesiredPolicy is separately owned.
 func (s *Server) publishQuotaPoliciesLocked() *quotaPolicyImage {
-	image := &quotaPolicyImage{source: s.currentSystem.Load(), descriptions: make([]BucketDescription, 0, len(s.bucketsByID))}
+	image := &quotaPolicyImage{prefixBuckets: make(map[string][]volume.ID), prefixDomains: make(map[client.ID]client.ID), source: s.currentSystem.Load(), descriptions: make([]BucketDescription, 0, len(s.bucketsByID))}
 	for _, b := range s.bucketsByID {
 		d := b.storageDescription()
-		compact := BucketDescription{ID: d.ID, Policy: d.Policy, DeletionComplete: d.DeletionComplete}
+		compact := BucketDescription{ID: d.ID, PrefixOwnerID: d.PrefixOwnerID, Policy: d.Policy, DeletionComplete: d.DeletionComplete}
 		if d.DesiredPolicy != nil {
 			desired := *d.DesiredPolicy
 			compact.DesiredPolicy = &desired
 		}
 		image.descriptions = append(image.descriptions, compact)
+		if d.PrefixOwnerID != "" && d.State != BucketDeleting && !d.DeletionComplete {
+			id, _ := bucketID(d.ID)
+			image.prefixBuckets[d.PrefixOwnerID] = append(image.prefixBuckets[d.PrefixOwnerID], id)
+			image.prefixDomains[client.ID(id)] = userQuotaDomain(d.PrefixOwnerID)
+		}
 	}
 	s.quotaPolicies.Store(image)
 	return image

@@ -1,0 +1,73 @@
+// SPDX-License-Identifier: GPL-3.0-only
+package server
+
+import (
+	"context"
+	"github.com/launix-de/stqr-storage/client"
+)
+
+func (s *Server) requireUserQuotaActivation(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if s.protocolVersion().semantics(client.UserQuotaSet).Max < 1 {
+		return fail(426, "user quotas are not supported")
+	}
+	if s.controller == nil {
+		return nil
+	}
+	view := s.currentSystem.Load()
+	if view == nil {
+		return fail(503, "user quota membership unavailable")
+	}
+	for _, member := range view.manifest.Membership.Members {
+		if s.issuerProfile(member.ID).semantics(client.UserQuotaSet).Max < 1 {
+			return fail(426, "all members must support aggregate user quotas")
+		}
+	}
+	if s.currentSystem.Load() != view {
+		return fail(503, "user quota membership changed")
+	}
+	return nil
+}
+func (s *Server) requireUserQuotaCompatibility(ctx context.Context) error {
+	index, err := s.accountIndex()
+	if err != nil {
+		return err
+	}
+	for _, u := range index.image.Users {
+		if u.PrefixQuota != 0 {
+			return s.requireUserQuotaActivation(ctx)
+		}
+	}
+	for _, d := range s.bucketSnapshots() {
+		if d.PrefixOwnerID != "" {
+			return s.requireUserQuotaActivation(ctx)
+		}
+	}
+	return nil
+}
+func (s *Server) userQuotaImageNeedsCheckpoint(before *systemView, accounts accountsImage, after []BucketDescription) bool {
+	if before == nil {
+		for _, u := range accounts.Users {
+			if u.PrefixQuota > 0 {
+				return true
+			}
+		}
+		return false
+	}
+	old, err := viewAccounts(before)
+	if err != nil {
+		return true
+	}
+	prior := make(map[string]int64, len(old.Users))
+	for _, u := range old.Users {
+		prior[u.ID] = u.PrefixQuota
+	}
+	for _, u := range accounts.Users {
+		if u.PrefixQuota >= 0 && (u.PrefixQuota > 0 || len(userQuotaMembers(after, u.ID)) > 0) && (prior[u.ID] != u.PrefixQuota || !userDomainMembersEqual(before.descriptions, after, u.ID)) {
+			return true
+		}
+	}
+	return false
+}

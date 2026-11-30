@@ -122,11 +122,32 @@ func (s *Server) quotaAllowance(bucket client.ID) (uint64, error) {
 	}
 	value.Add(value, delta)
 	if rangeImage != nil {
+		userOwner := ""
+		if a.Accounting == userQuotaAccounting {
+			if u, ok := s.quotaDomainAccount(bucket); ok {
+				userOwner = u.ID
+			} else {
+				return 0, fail(503, "user quota owner unavailable")
+			}
+			if policies := s.quotaPolicies.Load(); policies != nil {
+				for _, id := range policies.prefixBuckets[userOwner] {
+					if rangeImage.blocked[client.ID(id)] {
+						return 0, fail(503, "user quota awaits RAM handoff recovery")
+					}
+				}
+			}
+		}
 		if rangeImage.blocked[bucket] {
 			return 0, fail(503, "RAM handoff must recover before quota admission")
 		}
 		for _, d := range rangeImage.deltas {
-			if d.bucket != bucket || d.sequence <= base.Ranges {
+			belongs := d.bucket == bucket
+			if userOwner != "" {
+				if policies := s.quotaPolicies.Load(); policies != nil {
+					belongs = policies.prefixDomains[d.bucket] == bucket
+				}
+			}
+			if !belongs || d.sequence <= base.Ranges {
 				continue
 			}
 			used := d.logical

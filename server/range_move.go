@@ -82,6 +82,13 @@ func (r *rangeManager) moveSerial(ctx context.Context, p rangePlan) (retErr erro
 				used = addCapacity(used, n)
 			}
 		}
+		if p.ReplicaPromote {
+			var err error
+			used, err = r.handoffLogicalUsage(ctx, p, used)
+			if err != nil {
+				return err
+			}
+		}
 		if err := r.sendReplicaAbortHistory(ctx, p); err != nil {
 			return err
 		}

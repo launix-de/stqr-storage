@@ -157,7 +157,18 @@ func (s *Server) cowDetachStep(ctx context.Context, bucket volume.ID) (bool, err
 			}
 			changes = append(changes, d)
 		}
-		return target.buckets.saveBatch(changes)
+		preserved := target.captureKnownUserQuotaViews()
+		if err := target.buckets.saveBatch(changes); err != nil {
+			return err
+		}
+		if !target.metadataPreview {
+			if entry, err := target.Bucket(bucket); err == nil && entry.storageDescription().State == BucketDeleting {
+				target.restampPreservedUserQuotaViews(preserved, bucket)
+			} else {
+				target.restampPreservedUserQuotaViews(preserved)
+			}
+		}
+		return nil
 	}
 	if s.controller == nil {
 		s.opMu.Lock()

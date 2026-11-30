@@ -44,3 +44,32 @@ func (s *Server) deleteExclusiveUserBuckets(user string) error {
 	}
 	return nil
 }
+
+// Account authority may disappear only when no live prefix namespace survives.
+// Deleting namespaces retain physical/COW cleanup evidence, but deny ordinary
+// client access and no longer participate in the user's logical quota domain.
+func (s *Server) validatePrefixUserDeletion(user string, deleteBuckets bool) error {
+	for _, d := range s.bucketSnapshots() {
+		if d.PrefixOwnerID != user || d.State == BucketDeleting || d.DeletionComplete {
+			continue
+		}
+		if !deleteBuckets {
+			return fail(409, "delete or transfer prefix buckets before removing their owner")
+		}
+		owned, shared := false, false
+		for _, grant := range d.Grants {
+			if grant.Permissions == 0 {
+				continue
+			}
+			if grant.UserID == user {
+				owned = true
+			} else {
+				shared = true
+			}
+		}
+		if !owned || shared {
+			return fail(409, "shared prefix buckets must be deleted or transferred before removing their owner")
+		}
+	}
+	return nil
+}

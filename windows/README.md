@@ -23,7 +23,7 @@ uses the installed copy. An unavailable server is retried in the background.
 Startup failures are logged in `%LOCALAPPDATA%\STQR\mount-S.log` (one per drive).
 
 Without that checkbox, the drive is mounted for the current run. The dialog can
-initialize an empty bucket; it rejects buckets containing other application data.
+initialize a missing filesystem root automatically without replacing existing objects.
 Readonly mounts never initialize a filesystem. The bucket and user grants must
 already exist on the server.
 
@@ -54,8 +54,8 @@ The command line remains available:
 ```
 
 For automation, `--password-stdin` reads one bounded line from redirected input.
-Use `--readonly` for a readonly drive, or `--init` to initialize an empty bucket
-from the CLI. An existing filesystem opens without `--init`. `-h` lists options.
+Use `--readonly` for a readonly drive. Writable mounts automatically initialize a
+missing filesystem root; existing roots are preserved. `-h` lists options.
 Ctrl+C unmounts a console mount and synchronizes pending writes. The stop action
 and Windows close/logoff notifications request the same cleanup; abrupt process
 termination or forced shutdown cannot guarantee a completed flush.

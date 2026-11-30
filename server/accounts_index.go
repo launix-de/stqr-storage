@@ -3,6 +3,7 @@ package server
 
 import (
 	"errors"
+	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
 )
 
@@ -17,6 +18,7 @@ type accountsIndex struct {
 	image                accountsImage
 	byName               map[string]int
 	byID                 map[string]int
+	byQuotaDomain        map[client.ID]int
 	byAccessKey          map[string]accountAccessKey
 	byReceipt            map[string]int
 	admin                int
@@ -48,8 +50,11 @@ func newAccountsIndex(image accountsImage) (*accountsIndex, error) {
 	if image.Schema != 1 {
 		return nil, errors.New("invalid system account image")
 	}
-	x := &accountsIndex{referenceOwners: make(map[volume.ID]struct{}, len(image.Users)), referenceOwnersKnown: true, referenceAuth: make([]*referenceAccountStamp, len(image.Users)), image: cloneAccountsImage(image), byName: make(map[string]int, len(image.Users)), byID: make(map[string]int, len(image.Users)), byAccessKey: make(map[string]accountAccessKey), byReceipt: make(map[string]int, len(image.Receipts)), admin: -1}
+	x := &accountsIndex{referenceOwners: make(map[volume.ID]struct{}, len(image.Users)), referenceOwnersKnown: true, referenceAuth: make([]*referenceAccountStamp, len(image.Users)), image: cloneAccountsImage(image), byName: make(map[string]int, len(image.Users)), byID: make(map[string]int, len(image.Users)), byQuotaDomain: make(map[client.ID]int, len(image.Users)), byAccessKey: make(map[string]accountAccessKey), byReceipt: make(map[string]int, len(image.Receipts)), admin: -1}
 	for i, u := range x.image.Users {
+		if u.PrefixQuota < -1 {
+			return nil, errors.New("invalid prefix quota")
+		}
 		x.referenceAuth[i] = new(referenceAccountStamp)
 		if id, err := parseID(u.ID); err == nil {
 			x.referenceOwners[id] = struct{}{}
@@ -63,6 +68,11 @@ func newAccountsIndex(image accountsImage) (*accountsIndex, error) {
 			return nil, errors.New("duplicate account ID")
 		}
 		x.byName[u.Name], x.byID[u.ID] = i, i
+		domain := userQuotaDomain(u.ID)
+		if _, exists := x.byQuotaDomain[domain]; exists {
+			return nil, errors.New("duplicate account quota domain")
+		}
+		x.byQuotaDomain[domain] = i
 		if x.admin < 0 && u.Role == "ADMIN" && !u.Disabled {
 			x.admin = i
 		}

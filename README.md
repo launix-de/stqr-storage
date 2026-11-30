@@ -288,18 +288,18 @@ through another cluster node. Buckets remain object namespaces.
 
 ### Mount a bucket
 
-Use the bucket's **32-character hexadecimal ID**, not its display name. Replace
+Use the bucket name or its **32-character hexadecimal ID**. Replace
 the example values below with a bucket and credentials created in the dashboard.
 
 ```sh
 mkdir -p ./mnt
 ./stqr-fuse --uri http://localhost:7419 \
   --username alice --password 'PASSWORD' \
-  --bucket BUCKET_ID --init ./mnt
+  --bucket BUCKET_ID ./mnt
 ```
 
-`--init` creates a missing filesystem root and preserves an existing one. The
-bucket must already exist. The mount process runs in the foreground; unmount
+Writable mounts initialize a missing filesystem root automatically and preserve
+existing content; readonly mounts never initialize. The bucket must already exist. The mount process runs in the foreground; unmount
 from another terminal with `fusermount3 -u ./mnt` (or `fusermount -u ./mnt`).
 
 There are three mount modes:
@@ -317,7 +317,7 @@ create a separate empty upper bucket. Then mount with:
 ./stqr-fuse --uri http://localhost:7419 \
   --username alice --password 'PASSWORD' \
   --readonly-bucket LOWER_ID --bucket UPPER_ID \
-  --whitelist=conf.json,fop-files/ --init ./mnt
+  --whitelist=conf.json,fop-files/ ./mnt
 ```
 
 An initialized overlay upper must be mounted with its matching lower. Separate
@@ -331,6 +331,15 @@ For automation, `--password-stdin` reads the password from standard input instea
 of a command-line argument. `df` reports the mounted bucket's usage and available
 eligible cluster capacity, capped by its quota; an overlay reports its upper.
 These figures are advisory snapshots, described in [capacity reporting](docs/space.md).
+
+`stqr-fuse` also imports/exports native filesystem tar archives and named
+blockdevices without mounting. Use `--export-tar FILE`, `--import-tar FILE`,
+`--export-raw FILE --device NAME`, or `--import-raw FILE --device NAME` instead
+of a mountpoint (`-` streams through stdin/stdout). Tar extraction keeps
+unarchived paths, skips unchanged files and preserves newer destination files;
+`--incremental=false` forces payload replacement. Add `--sync` to an import for
+one explicit final durability fence. See the [archive and raw transfer guide](cmd/stqr-fuse/README.md)
+for examples, password files, size checks and incremental-transfer semantics.
 
 Linux also has a standalone [kernel client](docs/kstqr.md) with no resident FUSE
 process. It shares normal filesystem buckets with FUSE and supports native page

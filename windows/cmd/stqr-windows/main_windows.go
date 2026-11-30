@@ -41,7 +41,7 @@ func run() error {
 	ro := flags.Bool("readonly", false, "readonly mount")
 	lowerBucket := flags.String("lower-bucket", "", "optional readonly native-overlay base bucket")
 	whitelist := flags.String("writable-paths", "", "newline-separated writable overlay paths; directories end in /")
-	initialize := flags.Bool("init", false, "initialize an empty filesystem bucket")
+	initialize := flags.Bool("init", false, "deprecated: missing roots are initialized automatically on writable mounts")
 	stdin := flags.Bool("password-stdin", false, "read password from redirected standard input")
 	uid := flags.Uint64("uid", ^uint64(0), "Unix owner for new files (default: root inode owner)")
 	gid := flags.Uint64("gid", ^uint64(0), "Unix group for new files (default: root inode group)")
@@ -118,9 +118,7 @@ func run() error {
 	if e = c.validate(); e != nil {
 		return e
 	}
-	if *initialize && c.ReadOnly {
-		return fmt.Errorf("--init requires a writable mount")
-	}
+
 	if *background {
 		hideConsole()
 	}
@@ -183,7 +181,7 @@ func run() error {
 	return mountResult(ctx, e)
 }
 
-func mount(ctx context.Context, c mountConfig, initialize bool, installation installation, persist, forget bool) (result error) {
+func mount(ctx context.Context, c mountConfig, _ bool, installation installation, persist, forget bool) (result error) {
 	if err := ensureWinFsp(); err != nil {
 		return err
 	}
@@ -201,7 +199,6 @@ func mount(ctx context.Context, c mountConfig, initialize bool, installation ins
 	if e != nil {
 		return e
 	}
-	initialize = initialize && !c.ReadOnly
 	if notify, ok := ctx.Value(uiAccessKey{}).(func(bool)); ok {
 		notify(c.ReadOnly)
 	}
@@ -215,25 +212,12 @@ func mount(ctx context.Context, c mountConfig, initialize bool, installation ins
 			result = errors.Join(result, fmt.Errorf("%w: %w", errFinalSync, err))
 		}
 	}()
-	options := client.FSOptions{Create: initialize, ReadOnly: c.ReadOnly}
+	options := client.FSOptions{ReadOnly: c.ReadOnly}
 	if c.UID != nil {
 		options.UID = *c.UID
 	}
 	if c.GID != nil {
 		options.GID = *c.GID
-	}
-	if initialize {
-		if _, e := conn.Stat(ctx, client.FilesystemRootID()); errors.Is(e, client.ErrNotFound) {
-			objects, _, e := conn.ScanObjects(ctx, nil, 1)
-			if e != nil {
-				return e
-			}
-			if len(objects) != 0 {
-				return fmt.Errorf("--init requires an empty filesystem bucket")
-			}
-		} else if e != nil {
-			return e
-		}
 	}
 	stores := []*client.SubscriptionStore{store}
 	var fs winfs.FilesystemView
@@ -252,7 +236,7 @@ func mount(ctx context.Context, c mountConfig, initialize bool, installation ins
 		lowerStore := client.NewSubscriptionStore(lowerConn, 8<<20)
 		defer lowerStore.Close()
 		stores = append(stores, lowerStore)
-		fs, e = client.OpenOverlayFilesystem(ctx, lowerStore, store, client.OverlayOptions{Create: initialize, ReadOnly: c.ReadOnly, LowerBucketID: lowerID, Whitelist: c.Whitelist})
+		fs, e = client.OpenOverlayFilesystem(ctx, lowerStore, store, client.OverlayOptions{ReadOnly: c.ReadOnly, LowerBucketID: lowerID, Whitelist: c.Whitelist})
 	}
 	if e != nil {
 		return e

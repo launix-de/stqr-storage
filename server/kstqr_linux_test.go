@@ -1018,7 +1018,7 @@ ip addr add 10.0.2.15/24 dev eth0
 ip route add default via 10.0.2.2
 insmod /kstqr.ko
 for attempt in 1 2 3 4; do
-  if /mount.kstqr --uri @@URL@@ --bucket @@CORRUPT@@ --credentials /credentials --init /mnt; then exit 1; fi
+  if /mount.kstqr --uri @@URL@@ --bucket @@CORRUPT@@ --credentials /credentials /mnt; then exit 1; fi
 done
 if /mount.kstqr --uri @@URL@@ --bucket @@BUCKET@@ --credentials /insecure-credentials /mnt; then exit 1; fi
 if /mount.kstqr --uri @@URL@@ --bucket @@BUCKET@@ --credentials /wrong-credentials /mnt; then exit 1; fi
@@ -1028,7 +1028,7 @@ umount /readonly
 /mount.kstqr --uri @@URL@@ --bucket @@BUCKET@@ --credentials /credentials /mnt
 /mount.kstqr --uri @@URL@@ --bucket @@BUCKET@@ --credentials /credentials /other
 /mount.kstqr --uri @@URL@@ --bucket @@BUCKET@@ --credentials /readonly-credentials --readonly /readonly
-/mount.kstqr --uri @@URL@@ --bucket @@EMPTY@@ --credentials /credentials --init /fresh
+/mount.kstqr --uri @@URL@@ --bucket @@EMPTY@@ --credentials /credentials /fresh
 echo initialized-by-kernel > /fresh/new.txt
 umount /fresh
 if pidof mount.kstqr; then exit 1; fi

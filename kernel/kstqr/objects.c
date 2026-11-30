@@ -1981,6 +1981,29 @@ int ks_initialize(struct ks_fs *f, u32 uid, u32 gid)
 	drop(&raw);
 	return err;
 }
+/* Mount initialization needs direct root absence, not ENOENT from resolving
+ * an existing intent/lower object. Only the absence CAS may publish a root;
+ * racing initializers reopen the winning root without replacing it. */
+int ks_open_root(struct ks_fs *f, u32 uid, u32 gid, const char *whitelist,
+                 struct ks_snapshot *root)
+{
+	void *raw = NULL;
+	size_t length = 0;
+	stqr_info info;
+	int err = ks_snapshot(f, ks_root_id, root);
+	if (err != -ENOENT || f->readonly)
+		return err;
+	err = get_object(f, ks_root_id, &raw, &length, &info);
+	sq_free(raw);
+	if (!err)
+		return -ENOENT; /* Existing but unresolved: never initialize over it. */
+	if (err != -ENOENT)
+		return err;
+	err = f->lower ? ks_overlay_initialize(f, whitelist) : ks_initialize(f, uid, gid);
+	if (!err || err == -EAGAIN)
+		err = ks_snapshot(f, ks_root_id, root);
+	return err;
+}
 int ks_create(struct ks_fs *f, stqr_object_id parent, const char *name, unsigned mode, u32 uid,
 	      u32 gid, bool dir, stqr_object_id *created)
 {

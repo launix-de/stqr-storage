@@ -4,10 +4,12 @@ import {entityRate,throughputHTML,userTrafficSummary,recordRateSnapshot,recordAc
 import {EndlessList,bindSearch} from './endless.js';
 import {newID} from './protocol.js';
 import {setupS3Keys} from './s3-keys.js';
+import {setupUserQuota} from './user-quota.js';
 const $=id=>document.getElementById(id);
 export function setupUserViews({connection,currentUsername,escape,toast,showView,requireLogin,openBucketCreate,onUserDeleted=()=>{},statsEntries=()=>[]}){
  let users=[],createRetry,passwordRetry,selected,deleteRetry,loading=0,pageMeta={};
  const keys=setupS3Keys({connection});
+ const quota=setupUserQuota({connection,toast});
  const traffic=new Map();let trafficPoll;
  const roleRetries=new Map(),deleteJobs=new Map();
  const utf8=new TextEncoder();
@@ -18,9 +20,10 @@ export function setupUserViews({connection,currentUsername,escape,toast,showView
   refreshSummary();
   const html=(append?added:users).map(u=>{
    const self=u.name===currentUsername(),job=deleteJobs.get(u.id),pending=job?.state==='pending';
-   return `<tr data-user="${u.id}"><td><div class="user-cell"><span class="user-avatar">${escape(u.name.slice(0,1).toUpperCase())}</span><div><div class="volume-name">${escape(u.name)}${self?'<span class="system-label">DU</span>':''}</div><div class="volume-path">${escape(u.id)}</div></div></div></td><td><select class="user-role-select" data-user-role="${u.id}" ${self?'disabled title="Die eigene Rolle kann nicht geändert werden"':pending?'disabled':''} aria-label="Rolle für ${escape(u.name)}"><option value="0" ${u.role===0?'selected':''}>User</option><option value="1" ${u.role===1?'selected':''}>Administrator</option></select></td><td data-user-throughput="${u.id}">${userThroughput(u.id)}</td><td><span class="state-badge ${pending?'draining':job?.state==='failed'?'failed':u.disabled?'detached':''}"><i></i>${pending?'Löschung ausstehend':job?.state==='failed'?'Löschung fehlgeschlagen':u.disabled?'Deaktiviert':'Aktiv'}</span>${job?.state==='failed'?'<div class="error deletion-error">'+escape(job.error)+'</div>':''}</td><td><div class="row-actions"><button class="row-action" data-user-s3="${u.id}" ${pending?'disabled':''}>S3-Schlüssel</button><button class="row-action" data-user-password="${u.id}" ${pending?'disabled':''}>Passwort ändern</button><button class="row-action danger-action" data-user-delete="${u.id}" ${self?'disabled title="Das eigene Konto kann nicht gelöscht werden"':pending?'disabled':''}>${job?.state==='failed'?'Erneut versuchen':'Löschen'}</button></div></td></tr>`;
+   return `<tr data-user="${u.id}"><td><div class="user-cell"><span class="user-avatar">${escape(u.name.slice(0,1).toUpperCase())}</span><div><div class="volume-name">${escape(u.name)}${self?'<span class="system-label">DU</span>':''}</div><div class="volume-path">${escape(u.id)}</div></div></div></td><td><select class="user-role-select" data-user-role="${u.id}" ${self?'disabled title="Die eigene Rolle kann nicht geändert werden"':pending?'disabled':''} aria-label="Rolle für ${escape(u.name)}"><option value="0" ${u.role===0?'selected':''}>User</option><option value="1" ${u.role===1?'selected':''}>Administrator</option></select></td><td data-user-throughput="${u.id}">${userThroughput(u.id)}</td><td><span class="state-badge ${pending?'draining':job?.state==='failed'?'failed':u.disabled?'detached':''}"><i></i>${pending?'Löschung ausstehend':job?.state==='failed'?'Löschung fehlgeschlagen':u.disabled?'Deaktiviert':'Aktiv'}</span>${job?.state==='failed'?'<div class="error deletion-error">'+escape(job.error)+'</div>':''}</td><td><div class="row-actions"><button class="row-action" data-user-quota="${u.id}" ${pending?'disabled':''}>Kontingent</button><button class="row-action" data-user-s3="${u.id}" ${pending?'disabled':''}>S3-Schlüssel</button><button class="row-action" data-user-password="${u.id}" ${pending?'disabled':''}>Passwort ändern</button><button class="row-action danger-action" data-user-delete="${u.id}" ${self?'disabled title="Das eigene Konto kann nicht gelöscht werden"':pending?'disabled':''}>${job?.state==='failed'?'Erneut versuchen':'Löschen'}</button></div></td></tr>`;
   }).join('');if(append)$('user-rows').insertAdjacentHTML('beforeend',html);else $('user-rows').innerHTML=html||'<tr><td colspan="5">Keine passenden Benutzer.</td></tr>';
   for(const select of document.querySelectorAll('[data-user-role]'))select.onchange=()=>changeRole(select);
+  for(const b of document.querySelectorAll('[data-user-quota]'))b.onclick=()=>quota.open(users.find(u=>u.id===b.dataset.userQuota));
   for(const b of document.querySelectorAll('[data-user-s3]'))b.onclick=()=>keys.open(users.find(u=>u.id===b.dataset.userS3));
   for(const b of document.querySelectorAll('[data-user-password]'))b.onclick=()=>openPassword(b.dataset.userPassword);
   for(const b of document.querySelectorAll('[data-user-delete]'))b.onclick=()=>openDelete(b.dataset.userDelete);
@@ -95,7 +98,7 @@ export function setupUserViews({connection,currentUsername,escape,toast,showView
   const name=$('user-name').value,password=$('user-password').value,bucket=$('user-create-bucket').checked,role=$('user-admin').checked?1:0,signature=JSON.stringify([name,password,role]);
   if(createRetry?.signature!==signature)createRetry={signature,id:newID(),userID:newID()};
   const retry=createRetry;e.submitter.disabled=true;$('user-add-error').textContent='';
-  try{await connection().createUser({id:retry.userID,name,role},password,retry.id);$('user-add-dialog').close();toast(`User „${name}“ wurde angelegt.`);await load();if(bucket)await openBucketCreate({name,userID:retry.userID})}
+  try{await connection().createUser({id:retry.userID,name,role},password,retry.id);$('user-add-dialog').close();toast(`User „${name}“ wurde angelegt.`);await load();if(bucket)await openBucketCreate({name,userID:retry.userID});else await quota.open({id:retry.userID,name,role})}
   catch(e){$('user-add-error').textContent=e.message}finally{e.submitter.disabled=false}
  });
  async function changeRole(select){
@@ -128,5 +131,5 @@ export function setupUserViews({connection,currentUsername,escape,toast,showView
   if(connection()!==owner)return;deleteJobs.delete(user.id);toast(`User „${user.name}“ wurde gelöscht.`);
   await Promise.allSettled([load(true),onUserDeleted()]);
  });
- return {load,refreshThroughput,clear(){keys.clear();loading++;clearTimeout(trafficPoll);traffic.clear();search.clear();pager.clear();pageMeta={};roleRetries.clear();deleteJobs.clear();users=[];render()}};
+ return {load,refreshThroughput,clear(){quota.clear();keys.clear();loading++;clearTimeout(trafficPoll);traffic.clear();search.clear();pager.clear();pageMeta={};roleRetries.clear();deleteJobs.clear();users=[];render()}};
 }

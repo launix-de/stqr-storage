@@ -33,12 +33,14 @@ type Server struct {
 	storageWarmDone         chan struct{}
 	storageWarmDoneOnce     sync.Once
 	storageWarmError        atomic.Pointer[storageWarmFailure]
+	userQuotaBootstrap      userQuotaBootstrap
 	accountingDir           string
 
 	joinHosted       bool
 	joinRequested    atomic.Bool
 	joinSignal       chan struct{}
 	leaseGate        chan struct{}
+	transfers        transferRegistry
 	copyCoordinator  sync.Mutex
 	cow              cowTransfers
 	cowTopologyCache cowTopologyCache

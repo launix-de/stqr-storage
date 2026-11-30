@@ -57,7 +57,9 @@ var SoftwareRevision = "unknown"
 // Never derive it from build time, commit count, package version or Git hash.
 // v4 introduces directed COW catalog edges (bucket schema 3). Old nodes must
 // reject affected control/COW exchanges before interpreting that catalog.
-const ProtocolVersion uint64 = 4
+// v5 adds shared logical account quota domains. Activation requires explicit
+// per-operation support from every member; ordinary compatible reads continue.
+const ProtocolVersion uint64 = 5
 
 type operationSemantics struct {
 	Emit uint16 `json:"emit"`
@@ -347,6 +349,12 @@ func baselineOpcode(op uint16) bool {
 // Safe unchanged messages (PING, stats, directory, config) remain revision 1.
 func currentOperationSemantics() map[string]operationSemantics {
 	result := map[string]operationSemantics{}
+	for _, op := range []uint16{client.UserQuotaGet, client.UserQuotaSet} {
+		result[fmt.Sprintf("%04x", op)] = operationSemantics{Emit: 1, Min: 1, Max: 1}
+	}
+	for op := peerTransferOpen; op <= peerTransferClose; op++ {
+		result[fmt.Sprintf("%04x", op)] = operationSemantics{Emit: 1, Min: 1, Max: 1}
+	}
 	result[fmt.Sprintf("%04x", client.StatsRatesGet)] = operationSemantics{Emit: 1, Min: 1, Max: 1}
 	result[fmt.Sprintf("%04x", client.ConnectionSync)] = operationSemantics{Emit: 1, Min: 1, Max: 1}
 	result[fmt.Sprintf("%04x", client.BucketFormatOpen)] = operationSemantics{Emit: 1, Min: 1, Max: 1}

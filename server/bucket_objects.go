@@ -552,7 +552,7 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 			requestRelease()
 		}
 	}()
-	physicalOnly := opt.Accepted && parallelReferenceCoordination(b, p, id)
+	physicalOnly := opt.Accepted && parallelUsageUnbounded(b, p, id)
 	parallel := (!parallelReferenceCoordination(b, p, id) || physicalOnly) && !parallelForcedExclusive(ctx) && (opt.Accepted || length <= 1<<20 && opcode != cowRestoreOpcode) && s.parallelMutationCandidate(b, p, id)
 	lockObjectIO, unlockObjectIO := s.lockUserObjectIO, s.unlockUserObjectIO
 	if parallel {
@@ -575,7 +575,7 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 	if parallel {
 		// Policy may have changed while acquiring admission. The physical-only
 		// exception must be classified again under the lifetime barrier.
-		physicalOnly = opt.Accepted && parallelReferenceCoordination(b, p, id)
+		physicalOnly = opt.Accepted && parallelUsageUnbounded(b, p, id)
 		membership = b.membershipProof(b.storageDescription(), volume.Key{Bucket: b.ID(), Object: id}, opt.RequestID)
 	}
 	if parallel {
@@ -794,12 +794,33 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 	}
 	// Persist the first local placement before acknowledging any object bytes.
 	if len(d.LocalVolumes) == 0 && s.controller == nil {
+		beforePin := d
 		d.LocalVolumes = []string{v.Identity().VolumeID.String()}
 		saved, e := s.buckets.Save(d, d.Revision)
 		if e != nil {
 			return volume.Result{}, e
 		}
 		d = saved.Describe()
+		if d.PrefixOwnerID != "" {
+			if err := b.rebindUserQuotaUsageAfterInitialPin(beforePin, d); err != nil {
+				return volume.Result{}, err
+			}
+		}
+	}
+	if !parallel && d.PrefixOwnerID != "" {
+		// Cold bootstrap may hold usage.mu across an unavailable ancestor.
+		// Never wait for it under node admission, and exclude bootstrap from
+		// every admitted publisher, including legacy replica publication.
+		if !b.usage.mu.TryLock() {
+			return volume.Result{}, fail(503, "prefix logical usage bootstrap is busy")
+		}
+		if b.usage.bootstrapActive {
+			b.usage.mu.Unlock()
+			return volume.Result{}, fail(503, "prefix logical usage bootstrap is active")
+		}
+		b.usage.activeAdmissions++
+		b.usage.mu.Unlock()
+		defer b.endParallelUsage()
 	}
 	if !parallel {
 		if err := s.refreshQuotaProtectionLocked(); err != nil {
@@ -874,6 +895,19 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 		}
 		src = spool
 	}
+	if !parallel && !p.cowInternal && !repeated && d.PrefixOwnerID != "" {
+		next, e := nextMutationLength(opcode, offset, length, old, opt)
+		if e != nil {
+			return volume.Result{}, e
+		}
+		prior := old.Length
+		if old.Deleted {
+			prior = 0
+		}
+		if e = s.admitUserQuota(d, id, prior, next); e != nil {
+			return volume.Result{}, e
+		}
+	}
 	if !parallel && !p.cowInternal && !repeated && !d.Policy.Limits.Unlimited && d.Policy.Limits.Accounting == "logical" {
 		oldLength := old.Length
 		if old.Deleted {
@@ -909,7 +943,13 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 				next = max(next, offset+length)
 			}
 		}
-		usage, e := b.logicalUsage()
+		var usage uint64
+		var e error
+		if d.PrefixOwnerID != "" {
+			usage, e = b.observedCOWLogicalUsage()
+		} else {
+			usage, e = b.logicalUsage()
+		}
 		if e != nil {
 			return volume.Result{}, e
 		}
@@ -1024,9 +1064,11 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 				s.objectSubscriptions.publish(key, result.Info, h, v)
 			}
 			h.Close()
-			b.usage.mu.Lock()
-			b.usage.valid = false
-			b.usage.mu.Unlock()
+			if !s.applyUserQuotaReplicaPublication(b, current, result.Info) {
+				b.usage.mu.Lock()
+				b.usage.valid = false
+				b.usage.mu.Unlock()
+			}
 		}
 		if e == nil && releaseResult {
 			unlockObjectIO()
@@ -1041,7 +1083,7 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 	}
 	var publishedGeneration uint64
 	usageLocked := false
-	if !parallel {
+	if !parallel && d.PrefixOwnerID == "" {
 		b.usage.mu.Lock()
 		usageLocked = true
 	}
@@ -1203,7 +1245,13 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 		newLength = 0
 	}
 	if !parallel && !p.cowInternal {
+		if !usageLocked {
+			b.usage.mu.Lock()
+		}
 		b.updateUsage(oldLength, newLength, repeated, err)
+		if !usageLocked {
+			b.usage.mu.Unlock()
+		}
 	}
 	if usageLocked {
 		b.usage.mu.Unlock()

@@ -104,6 +104,7 @@ type BucketDescription struct {
 	ID            string        `json:"id"`
 	Name          string        `json:"name"`
 	Format        string        `json:"format,omitempty"`
+	PrefixOwnerID string        `json:"prefix_owner_id,omitempty"`
 	State         BucketState   `json:"state"`
 	Revision      uint64        `json:"revision"`
 	Policy        BucketPolicy  `json:"policy"`
@@ -262,6 +263,11 @@ func normalizeBucketDescription(d BucketDescription) (BucketDescription, error) 
 	id, err := bucketID(d.ID)
 	if err != nil || (d.Schema != 1 && d.Schema != 2 && d.Schema != 3) || d.Revision == 0 || len(d.Name) == 0 || len(d.Name) > 255 || !utf8.ValidString(d.Name) || strings.ContainsRune(d.Name, 0) {
 		return d, ErrBucketInvalid
+	}
+	if d.PrefixOwnerID != "" {
+		if _, e := bucketID(d.PrefixOwnerID); e != nil {
+			return d, ErrBucketInvalid
+		}
 	}
 	if !validBucketFormat(d.Format, true) || d.Format != "" && d.Schema < 2 || d.Schema == 2 && d.Format == "" {
 		return d, ErrBucketInvalid

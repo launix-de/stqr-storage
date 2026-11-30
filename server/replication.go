@@ -784,6 +784,7 @@ func (r *replicaManager) start() {
 					h, err := v.Open(true)
 					if err == nil {
 						published := false
+						var publishedInfo volume.Info
 						current, known, e := h.ReplicaStatus(record.Request.ID)
 						if e == nil && known {
 							if record.State == volume.ReplicaAborted {
@@ -792,6 +793,7 @@ func (r *replicaManager) start() {
 								result, e := h.PublishReplica(record.Request.ID, record.Binding)
 								if e == nil {
 									published = true
+									publishedInfo = result.Info
 									if !current.IsSnapshot() {
 										s.objectSubscriptions.publish(record.Request.Key, result.Info, h, v)
 									}
@@ -801,9 +803,11 @@ func (r *replicaManager) start() {
 						h.Close()
 						if published {
 							if b, e := s.Bucket(record.Request.Key.Bucket); e == nil {
-								b.usage.mu.Lock()
-								b.usage.valid = false
-								b.usage.mu.Unlock()
+								if !s.applyUserQuotaReplicaPublication(b, current, publishedInfo) {
+									b.usage.mu.Lock()
+									b.usage.valid = false
+									b.usage.mu.Unlock()
+								}
 							}
 						}
 					}

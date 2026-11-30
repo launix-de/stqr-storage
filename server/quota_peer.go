@@ -43,6 +43,9 @@ func decodeQuotaGrant(body []byte) (quotaGrant, error) {
 func (s *Server) quotaControlBusy(bucket client.ID) bool {
 	b, err := s.Bucket(volume.ID(bucket))
 	global := err != nil || b.Describe().Policy.PlacementGroup == ""
+	if _, domain := s.quotaDomainAccount(bucket); domain {
+		global = true
+	}
 	l := s.control.ledger
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -100,18 +103,20 @@ func (s *Server) quotaPeerMessage(m client.Message, actor client.ID) ([]byte, er
 		if s.quotaControlBusy(bucket) || s.shortStopping.Load() {
 			return nil, fail(503, "quota grants are paused")
 		}
-		b, err := s.Bucket(volume.ID(bucket))
-		if err != nil {
-			return nil, err
-		}
-		if b.Describe().State == BucketDeleting {
-			return nil, errControlConflict
+		if _, domain := s.quotaDomainAccount(bucket); !domain {
+			b, err := s.Bucket(volume.ID(bucket))
+			if err != nil {
+				return nil, err
+			}
+			if b.Describe().State == BucketDeleting {
+				return nil, errControlConflict
+			}
 		}
 		allowance, err := s.quotaAllowance(bucket)
 		if err != nil {
 			return nil, err
 		}
-		used, err := b.accountedUsage()
+		used, err := s.quotaDomainUsage(bucket)
 		if err != nil {
 			return nil, err
 		}
@@ -223,26 +228,28 @@ func (s *Server) fulfillQuotaDemand(h quotaDemand) {
 		s.opMu.Unlock()
 		return
 	}
-	physicalReplica := false
-	if bucket, err := s.Bucket(h.bucket); err == nil {
-		physicalReplica = quotaPolicy(bucket.storageDescription()).Limits.Accounting == "physical"
-	}
-	if err := s.checkObjectOwner(h.bucket, h.object, physicalReplica); err != nil && !h.activation {
-		s.opMu.Unlock()
-		q.fulfilled(h.bucket, h.object)
-		return
-	}
-	b, err := s.Bucket(h.bucket)
-	if err != nil {
-		s.opMu.Unlock()
-		return
+	_, userDomain := s.quotaDomainAccount(client.ID(h.bucket))
+	if !userDomain {
+		physicalReplica := false
+		if bucket, err := s.Bucket(h.bucket); err == nil {
+			physicalReplica = quotaPolicy(bucket.storageDescription()).Limits.Accounting == "physical"
+		}
+		if err := s.checkObjectOwner(h.bucket, h.object, physicalReplica); err != nil && !h.activation {
+			s.opMu.Unlock()
+			q.fulfilled(h.bucket, h.object)
+			return
+		}
+		if _, err := s.Bucket(h.bucket); err != nil {
+			s.opMu.Unlock()
+			return
+		}
 	}
 	allowance, err := s.quotaAllowance(client.ID(h.bucket))
 	if err != nil {
 		s.opMu.Unlock()
 		return
 	}
-	used, err := b.accountedUsage()
+	used, err := s.quotaDomainUsage(client.ID(h.bucket))
 	s.opMu.Unlock()
 	if err != nil {
 		return

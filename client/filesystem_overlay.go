@@ -15,9 +15,11 @@ import (
 )
 
 type OverlayOptions struct {
-	Create        bool
-	ReadOnly      bool
-	LowerBucketID BucketID
+	// Create is deprecated: writable opens initialize an absent upper root.
+	Create          bool
+	RequireExisting bool
+	ReadOnly        bool
+	LowerBucketID   BucketID
 	// nil adopts an existing upper's policy. Directory rules end in '/'.
 	Whitelist []string
 }
@@ -86,8 +88,10 @@ func OpenOverlayFilesystem(ctx context.Context, lowerStore, upperStore Filesyste
 	upperStore = filesystemDeferredStore(upperStore)
 	o.upper = &Filesystem{directoryCache: newFilesystemDirectoryCache(), store: upperStore, lower: lower, directoryMemoryLimit: 64 << 20, readOnly: opt.ReadOnly}
 	o.upper.orphanCollector = o.CollectOrphans
-	_, _, _, err = o.state(ctx)
-	if errors.Is(err, ErrNotFound) && opt.Create {
+	// A resolver may fail because an existing root references missing metadata;
+	// only a direct upper-root absence can authorize initial publication.
+	_, _, err = upperStore.Get(ctx, FilesystemRootID())
+	if errors.Is(err, ErrNotFound) && !opt.ReadOnly && !opt.RequireExisting {
 		n, _, e := lower.load(ctx, FilesystemRootID())
 		if e != nil {
 			return nil, e

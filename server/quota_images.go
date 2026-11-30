@@ -14,8 +14,10 @@ type quotaUsageImage struct {
 	all     map[volume.ID][]volume.BucketStorage
 }
 type quotaPolicyImage struct {
-	source       *systemView // identifies bulk control installs which bypass publishBucket
-	descriptions []BucketDescription
+	source        *systemView // identifies bulk control installs which bypass publishBucket
+	descriptions  []BucketDescription
+	prefixBuckets map[string][]volume.ID
+	prefixDomains map[client.ID]client.ID
 }
 
 func (s *Server) publishQuotaUsage(id volume.ID, usage []volume.BucketStorage, all []volume.BucketStorage) {

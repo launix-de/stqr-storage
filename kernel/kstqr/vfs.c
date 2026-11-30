@@ -2001,14 +2001,8 @@ static int ks_fill_super(struct super_block *sb, struct fs_context *fc)
 	}
 
 	if (!err)
-		err = ks_snapshot(f, ks_root_id, &root);
-	if (err == -ENOENT && c->create) {
-		err = f->lower ? ks_overlay_initialize(f, c->whitelist)
-			       : ks_initialize(f, from_kuid(&init_user_ns, current_fsuid()),
-					       from_kgid(&init_user_ns, current_fsgid()));
-		if (!err || err == -EAGAIN)
-			err = ks_snapshot(f, ks_root_id, &root);
-	}
+		err = ks_open_root(f, from_kuid(&init_user_ns, current_fsuid()),
+				   from_kgid(&init_user_ns, current_fsgid()), c->whitelist, &root);
 	if (!err && f->lower) {
 		err = ks_overlay_validate_policy(f, c->whitelist);
 		if (err)

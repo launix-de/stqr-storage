@@ -31,6 +31,7 @@ type account struct {
 	Disabled     bool          `json:"disabled"`
 	PasswordHash string        `json:"password_hash"`
 	S3Keys       []s3AccessKey `json:"s3_keys,omitempty"`
+	PrefixQuota  int64         `json:"prefix_quota,omitempty"`
 }
 type accountsImage struct {
 	Schema   int              `json:"schema"`

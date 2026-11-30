@@ -23,18 +23,21 @@ import (
 )
 
 type options struct {
-	uri, username, password, mountpoint             string
-	bucket                                          string
-	readonlyBucket                                  string
-	readonlyURI, readonlyUsername, readonlyPassword string
-	whitelist                                       []string
-	allowOther                                      bool
-	create, debug                                   bool
-	fsck                                            bool
-	passwordStdin                                   bool
-	passwordFile                                    string
-	connectTimeout                                  time.Duration
-	metadataCacheBytes                              uint64
+	uri, username, password, mountpoint                string
+	bucket                                             string
+	readonlyBucket                                     string
+	readonlyURI, readonlyUsername, readonlyPassword    string
+	whitelist                                          []string
+	allowOther                                         bool
+	debug                                              bool
+	fsck                                               bool
+	exportTar, importTar, exportRaw, importRaw, device string
+	rawSize                                            uint64
+	incremental, archiveSync                           bool
+	passwordStdin                                      bool
+	passwordFile                                       string
+	connectTimeout                                     time.Duration
+	metadataCacheBytes                                 uint64
 }
 
 func parseOptions(args []string, out io.Writer) (options, error) {
@@ -54,13 +57,20 @@ func parseOptions(args []string, out io.Writer) (options, error) {
 	flags.StringVar(&opt.readonlyPassword, "readonly-password", "", "readonly password (defaults to --password)")
 	flags.StringVar(&whitelist, "whitelist", "", "overlay writable paths, e.g. conf.json,fop-files/; persisted in the upper")
 	flags.BoolVar(&opt.allowOther, "allow-other", false, "allow other local UIDs (e.g. PHP workers); normal file permissions still apply")
-	flags.BoolVar(&opt.create, "init", false, "initialize a missing filesystem root; preserve an existing root")
+	flags.StringVar(&opt.exportTar, "export-tar", "", "export the native filesystem to a tar FILE, or - for stdout")
+	flags.StringVar(&opt.importTar, "import-tar", "", "extract tar FILE (or - for stdin) into the native filesystem; absent paths are retained")
+	flags.BoolVar(&opt.incremental, "incremental", true, "tar extraction: skip unchanged files and preserve newer destinations")
+	flags.StringVar(&opt.exportRaw, "export-raw", "", "export --device NAME to raw FILE, or - for stdout")
+	flags.StringVar(&opt.importRaw, "import-raw", "", "import raw FILE (or - for stdin) into --device NAME")
+	flags.StringVar(&opt.device, "device", "", "named native block device for raw transfer")
+	flags.Uint64Var(&opt.rawSize, "raw-size", 0, "raw import size in bytes (required for stdin; otherwise inferred from a regular input file)")
+	flags.BoolVar(&opt.archiveSync, "sync", false, "explicitly request remote persistence once after successful archive import")
 	flags.BoolVar(&opt.debug, "debug", false, "enable FUSE protocol logging")
 	flags.BoolVar(&opt.fsck, "fsck", false, "validate the filesystem, delete unreachable bucket objects, then exit; all mounts must be closed")
 	flags.Uint64Var(&opt.metadataCacheBytes, "metadata-cache-bytes", 32<<20, "subscription-backed metadata cache budget per bucket in bytes; 0 disables caching")
 	flags.DurationVar(&opt.connectTimeout, "connect-timeout", 30*time.Second, "connection and filesystem initialization timeout")
 	flags.Usage = func() {
-		fmt.Fprintln(out, "Usage: stqr-fuse --uri URI --username USER {--password PASSWORD | --password-stdin | --password-file FILE} [--readonly-bucket NAME_OR_ID] [--bucket NAME_OR_ID] [--init] MOUNTPOINT\n       stqr-fuse --uri URI --username USER {--password PASSWORD | --password-stdin | --password-file FILE} --bucket NAME_OR_ID [--readonly-bucket NAME_OR_ID] --fsck [MOUNTPOINT]\nOnly --readonly-bucket: readonly; only --bucket: read/write; both: native overlay.")
+		fmt.Fprintln(out, "Usage: stqr-fuse --uri URI --username USER {--password PASSWORD | --password-stdin | --password-file FILE} [--readonly-bucket NAME_OR_ID] [--bucket NAME_OR_ID] MOUNTPOINT\n       stqr-fuse --uri URI --username USER {--password PASSWORD | --password-stdin | --password-file FILE} --bucket NAME_OR_ID [--readonly-bucket NAME_OR_ID] --fsck [MOUNTPOINT]\nOnly --readonly-bucket: readonly; only --bucket: read/write (missing roots initialize automatically); both: native overlay.\nArchive actions: --export-tar FILE | --import-tar FILE | --export-raw FILE | --import-raw FILE (no mountpoint); raw actions require --device NAME.")
 		var defaults bytes.Buffer
 		flags.SetOutput(&defaults)
 		flags.PrintDefaults()
@@ -70,7 +80,7 @@ func parseOptions(args []string, out io.Writer) (options, error) {
 	if err := flags.Parse(args); err != nil {
 		return opt, err
 	}
-	if (!opt.fsck && flags.NArg() != 1 || opt.fsck && flags.NArg() > 1) || opt.uri == "" || opt.username == "" || opt.password == "" && !opt.passwordStdin && opt.passwordFile == "" {
+	if (archiveMode(opt) == "" && !opt.fsck && flags.NArg() != 1 || archiveMode(opt) == "" && opt.fsck && flags.NArg() > 1 || archiveMode(opt) != "" && flags.NArg() != 0) || opt.uri == "" || opt.username == "" || opt.password == "" && !opt.passwordStdin && opt.passwordFile == "" {
 		return opt, errors.New("URI, username, password and bucket name or ID are required; supply one mountpoint unless using --fsck (see --help)")
 	}
 	sources := 0
@@ -86,8 +96,32 @@ func parseOptions(args []string, out io.Writer) (options, error) {
 	if sources > 1 {
 		return opt, errors.New("use exactly one of --password, --password-stdin or --password-file")
 	}
-	if opt.fsck && opt.create {
-		return opt, errors.New("--fsck and --init cannot be combined")
+	actions := 0
+	for _, value := range []string{opt.exportTar, opt.importTar, opt.exportRaw, opt.importRaw} {
+		if value != "" {
+			actions++
+		}
+	}
+	if actions > 1 || actions > 0 && opt.fsck {
+		return opt, errors.New("choose one archive action or --fsck")
+	}
+	if opt.archiveSync && opt.importTar == "" && opt.importRaw == "" {
+		return opt, errors.New("--sync requires an import action")
+	}
+	if opt.rawSize != 0 && opt.importRaw == "" {
+		return opt, errors.New("--raw-size requires --import-raw")
+	}
+	if (opt.device != "" || opt.rawSize != 0) && opt.importRaw == "" && opt.exportRaw == "" {
+		return opt, errors.New("--device and --raw-size require raw transfer")
+	}
+	if (opt.importRaw != "" || opt.exportRaw != "") && (opt.device == "" || bucket == "" || readonlyBucket != "") {
+		return opt, errors.New("raw transfer requires --bucket and --device without an overlay")
+	}
+	if opt.importTar != "" && (bucket == "" || readonlyBucket != "") {
+		return opt, errors.New("tar extraction requires one writable --bucket")
+	}
+	if opt.passwordStdin && (opt.importTar == "-" || opt.importRaw == "-") {
+		return opt, errors.New("stdin cannot contain both the password and archive; use --password-file")
 	}
 	validateSelector := func(raw string) error {
 		if raw == "" {
@@ -113,8 +147,8 @@ func parseOptions(args []string, out io.Writer) (options, error) {
 	if bucket == "" && readonlyBucket == "" {
 		return opt, errors.New("--bucket or --readonly-bucket is required")
 	}
-	if bucket == "" && (opt.create || opt.fsck) {
-		return opt, errors.New("--init and --fsck require a writable --bucket")
+	if bucket == "" && opt.fsck {
+		return opt, errors.New("--fsck requires a writable --bucket")
 	}
 	whitelistSet := false
 	flags.Visit(func(f *flag.Flag) {
@@ -151,6 +185,9 @@ func parseOptions(args []string, out io.Writer) (options, error) {
 }
 
 func run(ctx context.Context, opt options, out io.Writer) error {
+	if archiveMode(opt) != "" {
+		return runArchive(ctx, opt, out)
+	}
 	if !opt.fsck {
 		stat, err := os.Stat(opt.mountpoint)
 		if err != nil {
@@ -218,7 +255,7 @@ func run(ctx context.Context, opt options, out io.Writer) error {
 	}
 	var filesystem client.FilesystemView
 	if conn != nil && lower != nil {
-		filesystem, err = client.OpenOverlayFilesystem(startup, lowerStore, upperStore, client.OverlayOptions{Create: opt.create, LowerBucketID: lowerID, Whitelist: opt.whitelist})
+		filesystem, err = client.OpenOverlayFilesystem(startup, lowerStore, upperStore, client.OverlayOptions{LowerBucketID: lowerID, Whitelist: opt.whitelist})
 	} else {
 		store := upperStore
 		readonly := false
@@ -226,10 +263,10 @@ func run(ctx context.Context, opt options, out io.Writer) error {
 			store = lowerStore
 			readonly = true
 		}
-		filesystem, err = client.OpenFilesystem(startup, store, client.FSOptions{Create: opt.create, ReadOnly: readonly, UID: uint32(os.Getuid()), GID: uint32(os.Getgid())})
+		filesystem, err = client.OpenFilesystem(startup, store, client.FSOptions{ReadOnly: readonly, UID: uint32(os.Getuid()), GID: uint32(os.Getgid())})
 	}
 	if err != nil {
-		return fmt.Errorf("open filesystem (use --init for a new root): %w", err)
+		return fmt.Errorf("open filesystem: %w", err)
 	}
 	if err = ctx.Err(); err != nil {
 		return err

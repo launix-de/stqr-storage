@@ -101,7 +101,7 @@ func (s *Server) executeMaintenance(ctx context.Context, op *objectMutation, d *
 	if err != nil {
 		return nil, 0, err
 	}
-	if description.State != BucketActive || description.DesiredPolicy != nil {
+	if (description.State != BucketActive && description.State != BucketLocked) || description.DesiredPolicy != nil {
 		return nil, 0, fail(409, "bucket lifecycle transition in progress")
 	}
 	if op.message.Opcode == client.BucketMaintenance {
@@ -128,6 +128,9 @@ func (s *Server) executeMaintenance(ctx context.Context, op *objectMutation, d *
 		}
 		if d.Done() != nil {
 			return nil, 0, fail(400, "invalid maintenance request")
+		}
+		if description.State == BucketLocked && !(objectIO && readonly) {
+			return nil, 0, fail(409, "locked bucket permits only a readonly object lease")
 		}
 		permission := BucketDelete
 		if objectIO {
