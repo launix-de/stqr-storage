@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {Writer,Reader,NodeConnection,OP} from './dashboard/protocol.js';
+import {Writer,Reader,NodeConnection,OP,envelope} from './dashboard/protocol.js';
 import {writeBucketPolicy,writeBucketQuota,parseBucketPage,parseQuota,defaultBucketPolicy} from './dashboard/bucket-codec.js';
+import {backupBucketName} from './dashboard/buckets.js';
 const draft=()=>({id:'01000000000000000000000000000000',name:'example',state:'active',policy:defaultBucketPolicy()});
 test('dashboard Policy bytes match native BucketInfo.MarshalBinary without permission suffix',()=>{
  assert.equal(Buffer.from(writeBucketPolicy(new Writer(),draft()).bytes()).toString('hex'),'010000000000000000000000000000000100000000000000076578616d706c65000000000001000000000000000000000000000000000000000000000000000100000000000000001c020000');
@@ -34,6 +35,37 @@ test('bucket copy sends native source and destination IDs with a stable operatio
  const connection=Object.create(NodeConnection.prototype);let call;connection.request=(...args)=>{call=args;return Promise.resolve({})};
  const source='01000000000000000000000000000000',destination='02000000000000000000000000000000';
  await connection.cloneBucket(source,destination,'copy-request');
- assert.equal(call[0],OP.BUCKET_CLONE);assert.equal(call[2],'copy-request');
+ assert.equal(call[0],0x2029);assert.equal(OP.BUCKET_CLONE,0x2029);assert.equal(call[2],'copy-request');
  const r=new Reader(call[1]);assert.equal(r.id(),source);assert.equal(r.id(),destination);r.done();
+});
+
+test('native clone response matches the sent opcode and preserves its request identity',async()=>{
+ const connection=Object.create(NodeConnection.prototype);connection.pending=new Map;
+ const source='01'.repeat(16),destination='02'.repeat(16),operation='03'.repeat(16);
+ let sent;
+ connection.request=(op,body,id)=>{
+  sent=envelope(op,body,id);
+  return new Promise((resolve,reject)=>connection.pending.set(id,{op,resolve,reject}));
+ };
+ const response=connection.cloneBucket(source,destination,operation);
+ const wire=new Reader(sent.bytes);assert.equal(wire.u8(),1);assert.equal(wire.u8(),1);assert.equal(wire.u16(),0x2029);assert.equal(wire.id(),operation);assert.equal(wire.id(),source);assert.equal(wire.id(),destination);wire.done();
+ connection.receive(envelope(0x2029,new Writer().v(200).blob(new Writer().v(0).bytes()).u64(0).bytes(),operation,2).bytes);
+ const result=new Reader(await response);assert.equal(result.u64(),0n);result.done();
+ const mismatched=connection.cloneBucket(source,destination,operation);
+ connection.receive(envelope(0,new Writer().v(200).blob(new Writer().v(0).bytes()).bytes(),operation,2).bytes);
+ await assert.rejects(mismatched,error=>error.message==='Antwort-Opcode stimmt nicht'&&error.operationID===operation);
+});
+
+test('backup names use local year month day and minute, omitting seconds',()=>{
+ assert.equal(backupBucketName('data',new Date(2026,10,30,14,5,59)),'data-2026-11-30_14-05');
+ assert.equal(backupBucketName('data',new Date(2027,0,2,3,4,1)),'data-2027-01-02_03-04');
+});
+test('backup names preserve the timestamp within the native UTF-8 name limit',()=>{
+ const date=new Date(2026,10,30,14,5);
+ for(const name of ['a'.repeat(255),'ä'.repeat(127),'😀'.repeat(63)]){
+  const backup=backupBucketName(name,date);
+  assert(backup.endsWith('-2026-11-30_14-05'));
+  assert(Buffer.byteLength(backup)<=255);
+  assert(!backup.includes('�'));
+ }
 });
