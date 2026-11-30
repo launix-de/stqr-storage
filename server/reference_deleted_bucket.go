@@ -183,6 +183,11 @@ func (s *Server) referenceLineageCreationAllowed() bool {
 // marker is conservative; restoring it on an existing row needs a separate
 // explicit offline provenance reconstruction, which normal edits do not offer.
 func validateReferenceLineageEdit(before, after BucketDescription) error {
+	// Quota ownership is server-assigned lineage. An older coordinator must
+	// not erase it by decoding and re-encoding an unfamiliar optional field.
+	if before.PrefixOwnerID != "" && after.PrefixOwnerID != before.PrefixOwnerID {
+		return ErrBucketInvalid
+	}
 	if !before.ReferenceLineageComplete && after.ReferenceLineageComplete {
 		return ErrBucketInvalid
 	}

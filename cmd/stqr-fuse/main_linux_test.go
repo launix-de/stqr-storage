@@ -20,9 +20,9 @@ import (
 )
 
 func TestOptions(t *testing.T) {
-	args := []string{"-uri", "http://localhost:7419", "-username", "alice", "-password", "secret", "-bucket", "0123456789abcdef0123456789abcdef", "-init", "/mnt/stqr"}
+	args := []string{"-uri", "http://localhost:7419", "-username", "alice", "-password", "secret", "-bucket", "0123456789abcdef0123456789abcdef", "/mnt/stqr"}
 	opt, err := parseOptions(args, io.Discard)
-	if err != nil || opt.bucket != args[7] || !opt.create || opt.mountpoint != "/mnt/stqr" || opt.connectTimeout != 30*time.Second {
+	if err != nil || opt.bucket != args[7] || opt.mountpoint != "/mnt/stqr" || opt.connectTimeout != 30*time.Second {
 		t.Fatalf("unexpected options: %v", err)
 	}
 	for _, tail := range [][]string{nil, {"/mnt/a", "/mnt/b"}, {"-connect-timeout", "0", "/mnt/a"}} {
@@ -194,5 +194,23 @@ func TestOverlaySelectorsUseCanonicalIdentity(t *testing.T) {
 				t.Fatalf("run error = %v, want %q", err, want)
 			}
 		})
+	}
+}
+
+func TestArchiveOptionsAndRemovedInit(t *testing.T) {
+	base := []string{"--uri=http://localhost:7419", "--username=user", "--password-file=/run/stqr-password", "--bucket=files"}
+	for _, tail := range [][]string{{"--export-tar=-"}, {"--import-tar=input.tar", "--sync"}, {"--import-tar=-", "--incremental=false"}, {"--export-raw=disk.img", "--device=root"}, {"--import-raw=-", "--device=root", "--raw-size=512"}} {
+		o, e := parseOptions(append(append([]string{}, base...), tail...), io.Discard)
+		if e != nil || archiveMode(o) == "" || o.mountpoint != "" {
+			t.Fatal(tail, o, e)
+		}
+	}
+	for _, tail := range [][]string{{"--init", "/mnt"}, {"--export-tar=x", "/mnt"}, {"--export-tar=x", "--import-tar=y"}, {"--export-tar=x", "--sync"}, {"--import-tar=x", "--readonly-bucket=lower"}, {"--export-raw=x"}, {"--import-raw=x", "--device=root", "--fsck"}, {"--export-raw=x", "--device=root", "--raw-size=512"}} {
+		if _, e := parseOptions(append(append([]string{}, base...), tail...), io.Discard); e == nil {
+			t.Fatal("accepted incompatible archive options", tail)
+		}
+	}
+	if _, e := parseOptions([]string{"--uri=http://localhost:7419", "--username=user", "--password-stdin", "--bucket=files", "--import-tar=-"}, io.Discard); e == nil {
+		t.Fatal("stdin password/archive conflict")
 	}
 }

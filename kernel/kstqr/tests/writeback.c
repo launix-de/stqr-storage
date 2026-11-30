@@ -90,6 +90,9 @@ static void correctness(void) {
     /* Gaps, clipped msync ranges, partial EOF and a batch crossing 1 MiB. */
     size_t length=(2U<<20)+37; char *expected=malloc(length); CHECK(expected); memset(expected,'B',length);
     int fd=newfile("edges",0,length); CHECK(pwrite(fd,expected,length,0)==(ssize_t)length);
+    /* Establish the remote baseline before testing clipped mmap writeback;
+     * ordinary writes now remain dirty locally until publication. */
+    CHECK(!fsync(fd));
     char *p=mmap(NULL,length,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0); CHECK(p!=MAP_FAILED);
     memset(p,'A',4096); memset(expected,'A',4096);
     memset(p+8192,'C',4096); memset(expected+8192,'C',4096);

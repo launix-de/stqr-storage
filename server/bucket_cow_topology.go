@@ -21,16 +21,28 @@ type cowTopologyCache struct {
 	build    sync.Mutex
 }
 type cowTopologySnapshot struct {
-	revision   uint64
-	graph      cowGraph
-	proofs     map[volume.ID][32]byte
-	readPeers  map[volume.ID][]volume.ID
-	writePeers map[volume.ID][]volume.ID
-	err        error
+	revision      uint64
+	graph         cowGraph
+	proofs        map[volume.ID][32]byte
+	logicalProofs map[volume.ID][32]byte
+	readPeers     map[volume.ID][]volume.ID
+	writePeers    map[volume.ID][]volume.ID
+	err           error
 }
 
 func (g *cowTopologySnapshot) proof(bucket volume.ID) ([32]byte, error) {
 	proof, ok := g.proofs[bucket]
+	if !ok {
+		return [32]byte{}, ErrBucketNotFound
+	}
+	return proof, nil
+}
+
+// Logical counters depend on read ancestors and their sharing tokens, never
+// on directed descendants which only receive preimages. Legacy symmetric
+// components deliberately retain the conservative whole-component proof.
+func (g *cowTopologySnapshot) logicalReadProof(bucket volume.ID) ([32]byte, error) {
+	proof, ok := g.logicalProofs[bucket]
 	if !ok {
 		return [32]byte{}, ErrBucketNotFound
 	}
@@ -75,7 +87,7 @@ func (s *Server) cowTopology() (*cowTopologySnapshot, error) {
 	return nil, fail(503, "clone graph changed repeatedly during publication")
 }
 func buildCowTopology(descriptions []BucketDescription) *cowTopologySnapshot {
-	image := &cowTopologySnapshot{proofs: make(map[volume.ID][32]byte, len(descriptions)), readPeers: make(map[volume.ID][]volume.ID), writePeers: make(map[volume.ID][]volume.ID)}
+	image := &cowTopologySnapshot{logicalProofs: make(map[volume.ID][32]byte, len(descriptions)), proofs: make(map[volume.ID][32]byte, len(descriptions)), readPeers: make(map[volume.ID][]volume.ID), writePeers: make(map[volume.ID][]volume.ID)}
 	image.graph, image.err = cowGraphDescriptions(descriptions)
 	if image.err != nil {
 		return image
@@ -113,6 +125,7 @@ func buildCowTopology(descriptions []BucketDescription) *cowTopologySnapshot {
 		}
 		component := image.graph.component(start)
 		e := client.Encoder{}
+		legacy := false
 		for _, id := range component {
 			d, ok := live[id]
 			if !ok {
@@ -121,6 +134,7 @@ func buildCowTopology(descriptions []BucketDescription) *cowTopologySnapshot {
 			}
 			e.ID(client.ID(id))
 			for _, edge := range d.ClonePeers {
+				legacy = legacy || edge.Direction == ""
 				peer, err := bucketID(edge.Bucket)
 				if err != nil {
 					image.err = err
@@ -140,6 +154,63 @@ func buildCowTopology(descriptions []BucketDescription) *cowTopologySnapshot {
 		proof := sha256.Sum256(e.B)
 		for _, id := range component {
 			image.proofs[id] = proof
+			if legacy {
+				image.logicalProofs[id] = proof
+			}
+		}
+	}
+	// Memoized iterative parent walks avoid per-request ancestry traversal and
+	// recursion-depth limits. Every directed namespace is hashed once per image.
+	for start := range live {
+		if _, known := image.logicalProofs[start]; known {
+			continue
+		}
+		var path []volume.ID
+		seen := map[volume.ID]bool{}
+		at := start
+		for {
+			if _, known := image.logicalProofs[at]; known {
+				break
+			}
+			if seen[at] {
+				image.err = fail(503, "clone read dependency cycle")
+				return image
+			}
+			seen[at] = true
+			path = append(path, at)
+			var parent volume.ID
+			for _, edge := range live[at].ClonePeers {
+				if edge.Direction == "parent" {
+					parent, _ = bucketID(edge.Bucket)
+					break
+				}
+			}
+			if parent == (volume.ID{}) {
+				break
+			}
+			at = parent
+		}
+		for i := len(path) - 1; i >= 0; i-- {
+			id := path[i]
+			e := client.Encoder{}
+			e.Text("STQR logical read dependencies")
+			e.ID(client.ID(id))
+			var parent, link volume.ID
+			for _, edge := range live[id].ClonePeers {
+				if edge.Direction == "parent" {
+					parent, _ = bucketID(edge.Bucket)
+					link, _ = bucketID(edge.Link)
+					break
+				}
+			}
+			e.Bool(parent != (volume.ID{}))
+			if parent != (volume.ID{}) {
+				e.ID(client.ID(parent))
+				e.ID(client.ID(link))
+				proof := image.logicalProofs[parent]
+				e.B = append(e.B, proof[:]...)
+			}
+			image.logicalProofs[id] = sha256.Sum256(e.B)
 		}
 	}
 	return image

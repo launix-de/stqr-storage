@@ -38,16 +38,19 @@ type Filesystem struct {
 	lower                *Filesystem
 }
 type FSOptions struct {
-	Create         bool
-	Mode, UID, GID uint32
-	ReadOnly       bool
+	// Create is deprecated: writable opens initialize a missing root automatically.
+	Create bool
+	// RequireExisting disables automatic initialization for validation tools.
+	RequireExisting bool
+	Mode, UID, GID  uint32
+	ReadOnly        bool
 	// DirectoryMemoryLimit bounds materialized directory content. Zero selects
 	// 64 MiB. Storage remains segmented; larger directories need a future
 	// incremental directory editor or an explicitly increased memory budget.
 	DirectoryMemoryLimit uint64
 }
 
-// OpenFilesystem opens a root, creating it only when explicitly requested.
+// OpenFilesystem automatically initializes an absent root on writable opens.
 // Existing malformed roots are never reformatted.
 func OpenFilesystem(ctx context.Context, store FilesystemStore, opt FSOptions) (*Filesystem, error) {
 	if store == nil {
@@ -62,11 +65,16 @@ func OpenFilesystem(ctx context.Context, store FilesystemStore, opt FSOptions) (
 	}
 	store = filesystemDeferredStore(store)
 	f := &Filesystem{directoryCache: newFilesystemDirectoryCache(), store: store, directoryMemoryLimit: limit, readOnly: opt.ReadOnly}
-	if raw, _, err := store.Get(ctx, FilesystemRootID()); err == nil && len(raw) >= 4 && string(raw[:4]) == "STOR" {
+	// Only the root object's own absence is authority to initialize. A missing
+	// intent or payload while resolving an existing root must remain an error.
+	raw, _, err := store.Get(ctx, FilesystemRootID())
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		return nil, err
+	}
+	if err == nil && len(raw) >= 4 && string(raw[:4]) == "STOR" {
 		return nil, ErrOverlayNeedsLower
 	}
-	_, _, err := f.load(ctx, FilesystemRootID())
-	if errors.Is(err, ErrNotFound) && opt.Create {
+	if errors.Is(err, ErrNotFound) && !opt.ReadOnly && !opt.RequireExisting {
 		mode := opt.Mode
 		if mode == 0 {
 			mode = 0755

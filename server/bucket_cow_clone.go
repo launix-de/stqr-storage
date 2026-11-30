@@ -194,7 +194,18 @@ func (s *Server) cloneCow(ctx context.Context, m client.Message, p principal) ([
 		receipt.Objects = 0
 		a.Receipts = append(a.Receipts, receipt) // both endpoints retain external-reference sharing evidence
 		b.Receipts = append(b.Receipts, receipt)
-		return target.buckets.saveBatch([]BucketDescription{a, b})
+		if err := target.validateUserQuotaClone([]BucketDescription{a, b}); err != nil {
+			return err
+		}
+		preserved := target.captureKnownUserQuotaViews()
+		if err := target.buckets.saveBatch([]BucketDescription{a, b}); err != nil {
+			return err
+		}
+		if !target.metadataPreview {
+			target.restampPreservedUserQuotaViews(preserved, destination)
+			return target.primeUserQuotaBuckets(destination)
+		}
+		return nil
 	}
 	if s.controller == nil {
 		s.opMu.Lock()
@@ -206,6 +217,9 @@ func (s *Server) cloneCow(ctx context.Context, m client.Message, p principal) ([
 		if previous != nil {
 			if receipt.Status != 200 {
 				return nil, fail(409, "previous clone failed")
+			}
+			if err := s.primeUserQuotaBuckets(destination); err != nil {
+				return nil, err
 			}
 			return result.B, nil
 		}

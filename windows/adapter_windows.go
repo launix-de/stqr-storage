@@ -92,13 +92,16 @@ func (a *Adapter) Read(_ string, data []byte, off int64, h uint64) int {
 }
 func (a *Adapter) Write(_ string, data []byte, off int64, h uint64) int {
 	n, e := a.FS.Write(h, data, off)
+	if n > 0 {
+		return n
+	}
 	if e != nil {
 		return errno(e)
 	}
 	return n
 }
-func (a *Adapter) Release(_ string, h uint64) int       { return errno(a.FS.Close(h)) }
-func (a *Adapter) Flush(_ string, h uint64) int         { _, e := a.FS.get(h); return errno(e) }
+func (a *Adapter) Release(_ string, h uint64) int       { return errno(a.FS.nativeClose(h)) }
+func (a *Adapter) Flush(_ string, h uint64) int         { return errno(a.FS.nativeFlush(h)) }
 func (a *Adapter) Fsync(p string, _ bool, h uint64) int { return errno(a.FS.Sync(p, h)) }
 func (a *Adapter) Truncate(p string, size int64, h uint64) int {
 	if size < 0 {

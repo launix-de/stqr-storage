@@ -68,6 +68,7 @@ type rangeEvent struct {
 	TargetDone        client.Proof
 }
 type rangeTxn struct {
+	usageApplied                                                  bool // RAM-only: this causal decision has reached the published usage cut.
 	sourceBoot, targetBoot                                        client.ID
 	logicalUsed, pendingUsed                                      uint64
 	quotaUsed, pendingQuota                                       uint64
@@ -927,6 +928,9 @@ func (r *rangeManager) rebuildLocked() error {
 	if view == nil {
 		return nil
 	}
+	beforePlacement := r.server.placement.Load()
+	var usageCuts []userQuotaHandoffCut
+	var usageApplied []*rangeTxn
 	patches := append([]client.MapPatch{}, view.patches...)
 	// Journal arrival order is not causal order after a partition. Index
 	// transitions by their complete BEFORE binding and replay descendants as
@@ -959,6 +963,10 @@ func (r *rangeManager) rebuildLocked() error {
 			queue = queue[1:]
 			k := key(patch.Bucket, entry)
 			if t := waiting[k]; t != nil {
+				if !t.usageApplied {
+					usageCuts = append(usageCuts, userQuotaHandoffCut{Plan: t.plan, LogicalUsed: t.decision.LogicalUsed, Sequence: t.commitProof.RecordSequence})
+					usageApplied = append(usageApplied, t)
+				}
 				delete(waiting, k)
 				queue = append(queue, t.plan.After.Entries...)
 			} else {
@@ -975,6 +983,10 @@ func (r *rangeManager) rebuildLocked() error {
 	image.prepareReplicationStatus(r.server.currentSystem.Load())
 	r.server.resyncMovedSubscriptions(image)
 	r.server.placement.Store(image)
+	r.server.applyUserQuotaHandoffCuts(beforePlacement, image, usageCuts)
+	for _, t := range usageApplied {
+		t.usageApplied = true
+	}
 	// Retire learned planning leases after publication without acquiring a
 	// volume mutex under this range/admission critical section.
 	if hints := r.learnedScopes.Load(); hints != nil && len(*hints) != 0 {

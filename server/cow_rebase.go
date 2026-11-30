@@ -305,5 +305,12 @@ func (s *Server) publishCowRebase(bucket volume.ID, proof [32]byte, plan cowReba
 	for _, id := range plan.endpoints(bucket) {
 		batch = append(batch, changes[id])
 	}
-	return s.buckets.saveBatch(batch)
+	preserved := s.captureKnownUserQuotaViews()
+	if err := s.buckets.saveBatch(batch); err != nil {
+		return err
+	}
+	if !s.metadataPreview {
+		s.restampPreservedUserQuotaViews(preserved, bucket)
+	}
+	return nil
 }

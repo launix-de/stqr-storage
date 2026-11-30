@@ -98,7 +98,7 @@ struct ks_fs {
 	stqr_fence *fence;
 	stqr_commit_mark durable;
 	struct ks_cache *cache;
-	struct workqueue_struct *read_queue;
+	struct workqueue_struct *read_queue, *write_queue;
 	struct workqueue_struct *reference_queue;
 	size_t cache_budget;
 	struct super_block *sb;
@@ -187,6 +187,7 @@ void ks_snapshot_free(struct ks_snapshot *s);
 int ks_snapshot(struct ks_fs *, stqr_object_id, struct ks_snapshot *);
 int ks_validate_open_cache(struct ks_fs *, stqr_object_id);
 int ks_initialize(struct ks_fs *, u32 uid, u32 gid);
+int ks_open_root(struct ks_fs *, u32, u32, const char *, struct ks_snapshot *);
 int ks_read(struct ks_fs *, const struct ks_node *, void *, size_t, u64);
 int ks_directory(struct ks_fs *, const struct ks_node *, struct ks_entry **, size_t *);
 int ks_create(struct ks_fs *, stqr_object_id, const char *, unsigned, u32, u32, bool,

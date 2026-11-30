@@ -47,6 +47,13 @@ func (s *Server) replicaTopologyMessage(m client.Message, actor client.ID) ([]by
 				return nil, err
 			}
 		}
+		if t.plan.ReplicaPromote {
+			var err error
+			used, err = r.handoffLogicalUsage(s.ctx, t.plan, used)
+			if err != nil {
+				return nil, err
+			}
+		}
 		proof, err := r.ready(id, replicaTopologyDigest(t.plan, used), false, used, 0)
 		if err != nil {
 			return nil, err

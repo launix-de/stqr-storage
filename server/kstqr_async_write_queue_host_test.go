@@ -35,7 +35,7 @@ func TestKernelAsyncWriteQueueDependencyHost(t *testing.T) {
 		t.Fatal("missing actual async write boundary")
 	}
 	body := source[start : start+end]
-	old := strings.Replace(body, "queue_work(system_unbound_wq, &job->work)", "queue_work(((struct ks_fs *)file_inode(job->file)->i_sb->s_fs_info)->read_queue, &job->work)", 1)
+	old := strings.Replace(body, "queue_work(((struct ks_fs *)file_inode(job->file)->i_sb->s_fs_info)->write_queue, &job->work)", "queue_work(((struct ks_fs *)file_inode(job->file)->i_sb->s_fs_info)->read_queue, &job->work)", 1)
 	if body == old {
 		t.Fatal("outer write is not scheduled separately from its writeback dependency")
 	}

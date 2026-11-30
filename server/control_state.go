@@ -68,7 +68,8 @@ type controlProposal struct {
 }
 
 type controlSlot struct {
-	Suspended                 *controlSlot `json:",omitempty"`
+	userQuotaUsage            map[volume.ID]userQuotaUsageStage `json:"-"`
+	Suspended                 *controlSlot                      `json:",omitempty"`
 	ConstructionStarted       bool
 	Claim                     controlClaim
 	Proposal                  *controlProposal
@@ -299,7 +300,7 @@ func (l *controlLedger) checkClaimShape(c controlClaim) bool {
 			}
 		}
 	}
-	if len(c.FrozenBuckets) > 64 {
+	if len(c.FrozenBuckets) > client.MaxMessage/16 {
 		return false
 	}
 	for i, id := range c.FrozenBuckets {

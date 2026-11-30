@@ -178,6 +178,7 @@ func (r *controlRuntime) applyLocked(decision client.Decision) (client.Proof, er
 		return proof, nil
 	}
 	root := volume.ObjectID(slot.Proposal.Image)
+	round := slot.Claim.Round
 	r.ledger.mu.Unlock()
 	if r.install == nil {
 		return client.Proof{}, fail(503, "runtime system image installer is not ready")
@@ -189,6 +190,7 @@ func (r *controlRuntime) applyLocked(decision client.Decision) (client.Proof, er
 	if err = r.install(view); err != nil {
 		return client.Proof{}, err
 	}
+	r.server.promoteUserQuotaUsage(round, view)
 	return r.ledger.markApplied(decision)
 }
 

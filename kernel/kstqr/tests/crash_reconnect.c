@@ -25,6 +25,9 @@ int main(int argc,char **argv){
  CHECK(!close(readonly));
  control(argv[1],"checkpoint-image");
  CHECK(!ftruncate(fd,8192));CHECK(pwrite(fd,"unconfirmed",11,0)==11);
+ /* Test rollback of server-accepted bytes, not unsubmitted dirty cache data.
+  * sync_file_range publishes and waits for writeback without a disk fence. */
+ CHECK(!sync_file_range(fd,0,0,SYNC_FILE_RANGE_WAIT_BEFORE|SYNC_FILE_RANGE_WRITE|SYNC_FILE_RANGE_WAIT_AFTER));
  struct stat st;CHECK(!fstat(fd,&st)&&st.st_size==8192);
  control(argv[1],"restart-checkpoint-image");
  double end=test_monotonic()+4;

@@ -191,7 +191,10 @@ func (s *Server) cowCaptureLocal(ctx context.Context, bucket volume.ID, object v
 			return nil, fail(503, "clone object owner changed")
 		}
 	}
-	if s.scopes != nil {
+	// A metadata-only read holds a native snapshot handle and revalidates its
+	// owner binding below. It can linearize before a fenced ownership commit;
+	// unlike payload/preimage capture it creates no transfer needing a guard.
+	if !metadata && s.scopes != nil {
 		release, e := s.scopes.guard(bucket, object)
 		if e != nil {
 			return nil, e

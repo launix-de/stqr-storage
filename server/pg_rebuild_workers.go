@@ -249,7 +249,7 @@ func (r *rangeManager) blocksGlobalLocked(claim controlClaim) bool {
 		}
 	}
 	for _, p := range r.pgOffers {
-		if claim.Exclusion != nil || hasControlNode(claim.FrozenBuckets, p.Before.Bucket) {
+		if claim.Exclusion != nil || r.server.quotaClaimFreezesBucket(claim, p.Before.Bucket) {
 			return true
 		}
 	}
@@ -258,7 +258,7 @@ func (r *rangeManager) blocksGlobalLocked(claim controlClaim) bool {
 			continue
 		}
 		b, err := r.server.Bucket(newVolumeID(t.plan.Before.Bucket.String()))
-		if err != nil || b.Describe().Policy.PlacementGroup == "" || claim.Exclusion != nil || hasControlNode(claim.FrozenBuckets, t.plan.Before.Bucket) {
+		if err != nil || b.Describe().Policy.PlacementGroup == "" || claim.Exclusion != nil || r.server.quotaClaimFreezesBucket(claim, t.plan.Before.Bucket) {
 			return true
 		}
 	}
@@ -267,7 +267,7 @@ func (r *rangeManager) blocksGlobalLocked(claim controlClaim) bool {
 			continue
 		}
 		p, _ := decodeRangePlan(state.Active.Round.Plan)
-		if claim.Exclusion != nil || hasControlNode(claim.FrozenBuckets, p.Before.Bucket) {
+		if claim.Exclusion != nil || r.server.quotaClaimFreezesBucket(claim, p.Before.Bucket) {
 			return true
 		}
 	}

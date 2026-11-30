@@ -537,7 +537,11 @@ func (r *rangeManager) receiveSnapshot(m client.Message, actor client.ID, force 
 		}
 		var sum [32]byte
 		copy(sum[:], digest)
-		proof, err := r.readyWithForce(id, sum, false, force, snapshot.logicalUsed, quotaUsed)
+		logicalUsed, err := r.handoffLogicalUsage(r.server.ctx, t.plan, snapshot.logicalUsed)
+		if err != nil {
+			return nil, err
+		}
+		proof, err := r.readyWithForce(id, sum, false, force, logicalUsed, quotaUsed)
 		if err != nil {
 			return nil, err
 		}
@@ -863,6 +867,10 @@ func (r *rangeManager) sendSnapshot(ctx context.Context, p rangePlan, final bool
 	}
 	if final {
 		var err error
+		logicalUsed, err = r.handoffLogicalUsage(ctx, p, logicalUsed)
+		if err != nil {
+			return sum, client.Proof{}, err
+		}
 		r.mu.Lock()
 		ready := r.txns[id].sourceReady.RecordSequence != 0
 		priorQuota := r.txns[id].quotaUsed

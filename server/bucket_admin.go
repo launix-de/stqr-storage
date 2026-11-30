@@ -83,7 +83,7 @@ func (s *Server) bucketReceipt(p principal, m client.Message) (BucketReceipt, *B
 	if m.ID == (client.ID{}) {
 		return BucketReceipt{}, nil, fail(400, "operation ID is required")
 	}
-	if err := s.requireAdmin(p); err != nil {
+	if _, err := s.requireBucketAdminOperation(m, p); err != nil {
 		return BucketReceipt{}, nil, err
 	}
 	digest := sha256.New()
@@ -241,12 +241,23 @@ func (s *Server) executeBuckets(m client.Message, p principal) ([]byte, int, err
 		if d.Done() != nil || state != BucketActive {
 			return nil, 0, ErrBucketInvalid
 		}
+		if _, reserved := s.quotaDomainAccount(client.ID(id)); reserved {
+			return nil, 0, fail(409, "bucket ID is reserved for an account quota")
+		}
 		b, err = NewBucket(id, name)
 		if err != nil {
 			return nil, 0, err
 		}
 		description = b.Describe()
 		description.Policy = policy
+		creator, e := s.requireBucketAdminOperation(m, p)
+		if e != nil {
+			return nil, 0, e
+		}
+		if creator.Role != "ADMIN" {
+			description.PrefixOwnerID = creator.ID
+			description.Grants = []BucketGrant{{UserID: creator.ID, Permissions: BucketAllPermissions}}
+		}
 		// A metadata draft carries the actual creator's ALL-member admission
 		// proof; an isolated preview cannot certify a cluster by itself.
 		description.ReferenceLineageComplete = s.referenceLineageCreationAllowed()
@@ -436,6 +447,13 @@ func (s *Server) executeBuckets(m client.Message, p principal) ([]byte, int, err
 	saved, err := s.buckets.Save(description, revision)
 	if err != nil {
 		return nil, 0, err
+	}
+	if (m.Opcode == client.BucketCreate || m.Opcode == client.BucketCreateInGroup) && saved.Describe().PrefixOwnerID != "" && !s.metadataPreview {
+		if created, e := s.Bucket(target); e == nil {
+			if e = created.seedFreshUserQuotaUsage(); e != nil {
+				return nil, 0, e
+			}
+		}
 	}
 	if orphanAccounts != nil {
 		if err = s.writeBlob("accounts", *orphanAccounts); err != nil {

@@ -14,13 +14,14 @@
 #include <unistd.h>
 static void usage(FILE *out)
 {
-    fputs("Usage: mount.kstqr --uri URI --bucket NAME_OR_ID --credentials FILE [--init] [--readonly] "
+    fputs("Usage: mount.kstqr --uri URI --bucket NAME_OR_ID --credentials FILE [--readonly] "
           "MOUNTPOINT\n"
-          "       mount -t kstqr URI MOUNTPOINT -o bucket=NAME_OR_ID,credentials=FILE[,init][,ro]\n"
+          "       mount -t kstqr URI MOUNTPOINT -o bucket=NAME_OR_ID,credentials=FILE[,ro]\n"
           "Options: --timeout-ms N; --metadata-cache-bytes N (default 8388608, 0 disables).\n"
           "Overlay: --readonly-bucket LOWER_NAME_OR_ID [--whitelist paths].\n"
           "Block devices: --bd [--device NAME], or -o bd[,device=NAME].\n"
           "Credentials file: username=... and password=... on separate lines, mode 0600.\n"
+          "Writable filesystem mounts initialize a missing root automatically; existing roots are preserved.\n"
           "This helper exits after mounting; the kernel maintains the connection.\n",
           out);
 }

@@ -121,6 +121,9 @@ func (s *Server) finishStorageWarmup(opts Options) error {
 	s.storageWarmDoneOnce.Do(func() { close(s.storageWarmDone) })
 	s.publishStats()
 	s.startStorageWorkers(opts)
+	// Remote logical ancestry is an account-local proof, never a prerequisite
+	// for physical recovery or unrelated namespaces becoming writable.
+	s.requestUserQuotaBootstrap()
 	return nil
 }
 func (s *Server) installWarmReserves() error {

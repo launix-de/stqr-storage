@@ -190,9 +190,7 @@ func runUIRPC() error {
 		if _, statErr := os.Stat(c.Drive + `\`); statErr == nil {
 			return fmt.Errorf("Laufwerk %s ist bereits belegt", c.Drive)
 		}
-		if request.Initialize && c.ReadOnly {
-			return fmt.Errorf("Ein schreibgeschütztes Laufwerk kann kein Dateisystem initialisieren")
-		}
+
 		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer cancel()
 		go func() {

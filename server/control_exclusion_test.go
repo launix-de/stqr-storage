@@ -164,7 +164,13 @@ func TestExclusionReservationConflictReleasesOnlyItsOwnPromises(t *testing.T) {
 		t.Fatal(err)
 	}
 	participants := &controlTestParticipants{fixtures: map[client.ID]*controlLedgerFixture{{1}: a, {2}: b}}
-	controller := &clusterController{server: &Server{}, coordinator: &controlCoordinator{ledger: a.ledger, participants: participants}}
+	server := &Server{}
+	accounts, err := newAccountsIndex(accountsImage{Schema: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	server.accounts.Store(accounts)
+	controller := &clusterController{server: server, coordinator: &controlCoordinator{ledger: a.ledger, participants: participants}}
 	if _, _, err := controller.changeWithExclusion(context.Background(), p.NextMembership, nil, nil, p.Claim.Exclusion); !errors.Is(err, errControlConflict) {
 		t.Fatal("expected old promise conflict", err)
 	}

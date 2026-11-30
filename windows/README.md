@@ -23,7 +23,7 @@ uses the installed copy. An unavailable server is retried in the background.
 Startup failures are logged in `%LOCALAPPDATA%\STQR\mount-S.log` (one per drive).
 
 Without that checkbox, the drive is mounted for the current run. The dialog can
-initialize an empty bucket; it rejects buckets containing other application data.
+initialize a missing filesystem root automatically without replacing existing objects.
 Readonly mounts never initialize a filesystem. The bucket and user grants must
 already exist on the server.
 
@@ -54,8 +54,8 @@ The command line remains available:
 ```
 
 For automation, `--password-stdin` reads one bounded line from redirected input.
-Use `--readonly` for a readonly drive, or `--init` to initialize an empty bucket
-from the CLI. An existing filesystem opens without `--init`. `-h` lists options.
+Use `--readonly` for a readonly drive. Writable mounts automatically initialize a
+missing filesystem root; existing roots are preserved. `-h` lists options.
 Ctrl+C unmounts a console mount and synchronizes pending writes. The stop action
 and Windows close/logoff notifications request the same cleanup; abrupt process
 termination or forced shutdown cannot guarantee a completed flush.
@@ -97,6 +97,25 @@ storing an empty Linux attribute, following WinFsp/Windows EA semantics.
 Alternate data streams and Windows security descriptors are not implemented. WinFsp itself does not support Windows hardlink
 creation; the adapter returns an explicit unsupported error for that operation.
 Existing Linux hardlinks share their inode and content when read from Windows.
+
+Ordinary adjacent writes are staged as exact byte ranges in a buffer with at most
+1 MiB of pending payload across the mount. Getattr reports the pending EOF and
+timestamps without draining the buffer. Reads, metadata changes, append,
+cleanup/close and a one-second background worker publish pending bytes to the
+shared filesystem core. Publication waits for accepted results, with no physical
+durability fence; `FlushFileBuffers`/Fsync requests publication followed by Sync.
+Append keeps the remote atomic EOF selection. Native close/cleanup cannot return
+a writeback failure to the application, so close completion alone is not an
+accepted-publication guarantee. Failed publication retains its bytes and inode
+reference for background retry; successful publication retires the closed handle's
+reference. Unreportable cleanup errors survive a successful retry until a
+foreground operation, explicit FlushFileBuffers/Fsync or shutdown reports them.
+Graceful
+shutdown drains the buffer with a live context before the final connection Sync.
+Abrupt termination can lose locally staged data, just as other buffered writes.
+The shared Go core still performs inode/index transactions for each published
+range; this adapter change coalesces ranges but does not redesign large-file index
+updates.
 
 The client uses a bounded subscription cache. WinFsp file and directory cache
 timeouts are explicitly zero to avoid a second cache hiding remote changes.

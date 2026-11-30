@@ -248,6 +248,9 @@ func TestRepeatedWindowsOverwriteKeepsGraphAndGoInteroperability(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := filesystem.Flush(handle); err != nil {
+		t.Fatal(err)
+	}
 	before := store.persistentIDs()
 	for iteration := 0; iteration < 100; iteration++ {
 		for i := range payload {
@@ -255,6 +258,9 @@ func TestRepeatedWindowsOverwriteKeepsGraphAndGoInteroperability(t *testing.T) {
 		}
 		if n, err := filesystem.Write(handle, payload, 0); err != nil || n != len(payload) {
 			t.Fatalf("iteration %d: %d %v", iteration, n, err)
+		}
+		if err := filesystem.Flush(handle); err != nil {
+			t.Fatal(err)
 		}
 		after := store.persistentIDs()
 		if len(after) != len(before) {

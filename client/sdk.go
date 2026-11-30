@@ -93,7 +93,7 @@ func DialBucket(ctx context.Context, rawURL, username, password, selector, forma
 // BucketID is the immutable bucket selected when the connection was opened.
 func (c *Client) BucketID() BucketID { return c.bucket }
 
-func dialBucket(ctx context.Context, rawURL, username, password string, bucket BucketID, selector, format string) (*Client, error) {
+func dialBucket(ctx context.Context, rawURL, username, password string, bucket BucketID, selector, format string, lease ...ID) (*Client, error) {
 	if e := ctx.Err(); e != nil {
 		return nil, e
 	}
@@ -112,6 +112,9 @@ func dialBucket(ctx context.Context, rawURL, username, password string, bucket B
 		return nil, errors.New("client: a nonempty bucket format is required")
 	}
 	c := &Client{endpoint: u.String(), username: username, password: password, bucket: bucket, bucketSelector: selector, format: format, done: make(chan struct{}), dialGate: make(chan struct{}, 1), life: life, cancel: cancel}
+	if len(lease) > 0 {
+		c.maintenanceToken, c.distributedMaintenance = lease[0], true
+	}
 	t, e := c.connect(ctx)
 	if e != nil {
 		cancel()

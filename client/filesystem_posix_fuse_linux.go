@@ -142,6 +142,11 @@ func (n *FSNode) Setxattr(ctx context.Context, name string, data []byte, flags u
 	if !ok {
 		return syscall.EOPNOTSUPP
 	}
+	n.ioState().ioMu.Lock()
+	defer n.ioState().ioMu.Unlock()
+	if err := n.ioState().buffer.Flush(ctx, n.id); err != nil {
+		return fsErrno(err)
+	}
 	return fsErrno(f.SetXattr(ctx, n.id, name, data, flags))
 }
 func (n *FSNode) Removexattr(ctx context.Context, name string) syscall.Errno {
@@ -151,6 +156,11 @@ func (n *FSNode) Removexattr(ctx context.Context, name string) syscall.Errno {
 	f, ok := n.filesystem.(*Filesystem)
 	if !ok {
 		return syscall.EOPNOTSUPP
+	}
+	n.ioState().ioMu.Lock()
+	defer n.ioState().ioMu.Unlock()
+	if err := n.ioState().buffer.Flush(ctx, n.id); err != nil {
+		return fsErrno(err)
 	}
 	return fsErrno(f.RemoveXattr(ctx, n.id, name))
 }

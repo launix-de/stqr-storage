@@ -27,7 +27,28 @@ func (*exclusiveMutationRetry) Error() string { return "mutation needs exclusive
 // requires Accepted; a legacy durable operation keeps exclusive admission.
 func parallelReferenceCoordination(b *Bucket, p principal, id volume.ObjectID) bool {
 	d := b.storageDescription()
+	if d.PrefixOwnerID != "" {
+		owner, err := b.server.findAccountID(d.PrefixOwnerID)
+		if err != nil || owner.PrefixQuota >= 0 {
+			return false
+		}
+	}
 	return p.internalCoordination && !p.cowInternal && bucketLocalReferenceRoot(id) && d.Policy.Limits.Unlimited && d.Policy.Limits.Accounting == "logical"
+}
+
+// An ordinary Accepted plain write has no logical ceiling when its creator
+// budget is unlimited and its own bucket limit is unlimited or physical.
+// Keep physical admission, but never demand an unused logical scalar.
+func (s *Server) prefixLogicalQuotaUnbounded(b *Bucket) bool {
+	d := b.storageDescription()
+	if d.PrefixOwnerID == "" || len(d.ClonePeers) != 0 || !d.Policy.Limits.Unlimited && d.Policy.Limits.Accounting != "physical" {
+		return false
+	}
+	owner, err := s.findAccountID(d.PrefixOwnerID)
+	return err == nil && owner.PrefixQuota < 0
+}
+func parallelUsageUnbounded(b *Bucket, p principal, id volume.ObjectID) bool {
+	return parallelReferenceCoordination(b, p, id) || !p.cowInternal && b.server.prefixLogicalQuotaUnbounded(b)
 }
 
 func (s *Server) parallelMutationCandidate(b *Bucket, p principal, id volume.ObjectID) bool {
@@ -79,8 +100,11 @@ func (s *Server) parallelMutationReadyProof(b *Bucket, p principal, id volume.Ob
 	if image == nil {
 		return false
 	}
-	if parallelReferenceCoordination(b, p, id) {
+	if parallelUsageUnbounded(b, p, id) {
 		return true
+	}
+	if d.PrefixOwnerID != "" && !s.parallelUserQuotaReady(d.PrefixOwnerID) {
+		return false
 	}
 	u := &b.usage
 	u.mu.Lock()
@@ -96,7 +120,7 @@ func (b *Bucket) beginParallelUsage(physicalOnly bool) bool {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	placement, revision := b.usageStamp()
-	if !physicalOnly && (!u.valid || u.placement != placement || u.generation != revision) {
+	if u.bootstrapActive || !physicalOnly && (!u.valid || u.placement != placement || u.generation != revision) {
 		return false
 	}
 	u.activeAdmissions++
@@ -107,6 +131,7 @@ func (b *Bucket) endParallelUsage() {
 	u.mu.Lock()
 	u.activeAdmissions--
 	u.mu.Unlock()
+	b.wakePendingUserQuotaBootstrap()
 }
 
 // Called only under exclusive admission. A cold usage measurement sees no
@@ -114,10 +139,30 @@ func (b *Bucket) endParallelUsage() {
 // admission; map changes invalidate the zero-pending proof as well. Followers
 // cannot introduce primary growth without a placement publication.
 func (s *Server) prepareParallelMutation(b *Bucket, p principal, id volume.ObjectID) error {
-	if !s.parallelMutationCandidate(b, p, id) || parallelReferenceCoordination(b, p, id) {
+	if !s.parallelMutationCandidate(b, p, id) || parallelUsageUnbounded(b, p, id) {
 		return nil
 	}
-	if _, err := b.logicalUsage(); err != nil {
+	if owner := b.storageDescription().PrefixOwnerID; owner != "" {
+		members, _, err := s.parallelUserQuotaMembers(owner)
+		if err != nil {
+			return err
+		}
+		for _, member := range members {
+			if err := s.prepareParallelUsageProof(member); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return s.prepareParallelUsageProof(b)
+}
+
+func (s *Server) prepareParallelUsageProof(b *Bucket) error {
+	if b.storageDescription().PrefixOwnerID != "" {
+		if _, err := b.observedCOWLogicalUsage(); err != nil {
+			return err
+		}
+	} else if _, err := b.logicalUsage(); err != nil {
 		return err
 	}
 	growth, err := s.pendingReplicaGrowth(b.ID())
@@ -141,14 +186,15 @@ func (s *Server) prepareParallelMutation(b *Bucket, p principal, id volume.Objec
 // waiting for storage/network I/O. Admission and observer callbacks may use it
 // under their existing Volume lock; no reverse acquisition is permitted.
 type parallelQuotaState struct {
-	mu         sync.Mutex
-	slots      map[volume.ID]*mutationQuotaTicket
-	physical   map[volume.ID]uint64
-	quarantine map[volume.ID]map[volume.ID]uint64
+	mu           sync.Mutex
+	slots        map[volume.ID]*mutationQuotaTicket
+	physical     map[volume.ID]uint64
+	quarantine   map[volume.ID]map[volume.ID]uint64
+	userReserved map[client.ID]uint64 // only admitted in-flight logical growth
 }
 
 // The physical-only kind skips no engine admission callback. It omits only a
-// meaningless logical-growth reservation for the private unlimited root.
+// meaningless logical-growth reservation when no logical ceiling exists.
 type mutationQuotaKind uint8
 
 const (
@@ -157,11 +203,13 @@ const (
 )
 
 type mutationQuotaTicket struct {
-	kind     mutationQuotaKind
-	bucket   *Bucket
-	volume   volume.ID
-	growth   uint64
-	physical map[volume.ID]uint64
+	kind       mutationQuotaKind
+	bucket     *Bucket
+	volume     volume.ID
+	growth     uint64
+	physical   map[volume.ID]uint64
+	userDomain client.ID
+	userGrowth uint64
 }
 
 func nextMutationLength(op uint16, off, n uint64, old volume.Info, opt volume.Options) (uint64, error) {
@@ -199,8 +247,15 @@ func nextMutationLength(op uint16, off, n uint64, old volume.Info, opt volume.Op
 }
 
 func (s *Server) reserveMutationQuota(b *Bucket, d BucketDescription, device volume.ID, key volume.Key, op uint16, off, n uint64, old volume.Info, repeated bool, opt volume.Options, kind mutationQuotaKind) (*mutationQuotaTicket, error) {
-	if kind == mutationPhysicalOnlyQuota && (!opt.Accepted || !bucketLocalReferenceRoot(key.Object) || !d.Policy.Limits.Unlimited || d.Policy.Limits.Accounting != "logical") {
+	privateUnlimitedRoot := bucketLocalReferenceRoot(key.Object) && d.Policy.Limits.Unlimited && d.Policy.Limits.Accounting == "logical"
+	if kind == mutationPhysicalOnlyQuota && (!opt.Accepted || !privateUnlimitedRoot && !s.prefixLogicalQuotaUnbounded(b)) {
 		return nil, &exclusiveMutationRetry{}
+	}
+	if kind == mutationPhysicalOnlyQuota && d.PrefixOwnerID != "" {
+		owner, err := s.findAccountID(d.PrefixOwnerID)
+		if err != nil || owner.PrefixQuota >= 0 {
+			return nil, &exclusiveMutationRetry{}
+		}
 	}
 	next, err := nextMutationLength(op, off, n, old, opt)
 	if err != nil {
@@ -214,9 +269,49 @@ func (s *Server) reserveMutationQuota(b *Bucket, d BucketDescription, device vol
 	if kind != mutationPhysicalOnlyQuota && !repeated && next > prior {
 		growth = next - prior
 	}
+	// Resolve immutable membership before the reservation lock: no server,
+	// range or Volume lock may be acquired beneath q.mu.
+	var members []*Bucket
+	var owner account
+	if d.PrefixOwnerID != "" {
+		members, owner, err = s.parallelUserQuotaMembers(d.PrefixOwnerID)
+		if err != nil {
+			return nil, err
+		}
+	}
+	q := &s.parallelQuota
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	var domain client.ID
+	if owner.ID != "" && owner.PrefixQuota >= 0 && growth > 0 {
+		domain = userQuotaDomain(owner.ID)
+		used, e := s.parallelUserQuotaUsedLocked(members)
+		if e != nil {
+			return nil, e
+		}
+		used, e = checkedUserQuotaSum(used, q.userReserved[domain])
+		if e != nil {
+			return nil, e
+		}
+		limit, e := s.quotaAllowance(domain)
+		if e != nil {
+			return nil, e
+		}
+		if used > limit || growth > limit-used {
+			if used < uint64(owner.PrefixQuota) && growth <= uint64(owner.PrefixQuota)-used && s.quotas != nil && s.quotas.request(volume.ID(domain), userQuotaDemandObject(b.ID(), key.Object), growth) {
+				return nil, fail(503, "waiting for user quota growth credits")
+			}
+			return nil, &prepublicationQuotaFull{}
+		}
+	}
 	u := &b.usage
-	u.mu.Lock()
+	if !u.mu.TryLock() {
+		return nil, &exclusiveMutationRetry{}
+	}
 	defer u.mu.Unlock()
+	if u.bootstrapActive {
+		return nil, &exclusiveMutationRetry{}
+	}
 	placement, revision := b.usageStamp()
 	if kind != mutationPhysicalOnlyQuota && (!u.valid || u.placement != placement || u.generation != revision) {
 		return nil, &exclusiveMutationRetry{}
@@ -244,14 +339,18 @@ func (s *Server) reserveMutationQuota(b *Bucket, d BucketDescription, device vol
 		return nil, volume.ErrRange
 	}
 	t := &mutationQuotaTicket{kind: kind, bucket: b, volume: device, growth: growth}
-	q := &s.parallelQuota
-	q.mu.Lock()
-	defer q.mu.Unlock()
 	if q.slots == nil {
 		q.slots = make(map[volume.ID]*mutationQuotaTicket)
 	}
 	if q.slots[device] != nil {
 		return nil, volume.ErrBusy
+	}
+	if domain != (client.ID{}) {
+		t.userDomain, t.userGrowth = domain, growth
+		if q.userReserved == nil {
+			q.userReserved = make(map[client.ID]uint64)
+		}
+		q.userReserved[domain] += growth
 	}
 	q.slots[device] = t
 	u.reservedGrowth += growth
@@ -290,13 +389,24 @@ func (s *Server) finishMutationQuota(t *mutationQuotaTicket, old, next uint64, r
 			q.releasePhysicalLocked(t)
 		}
 	}
-	q.mu.Unlock()
+	// Settlement and reservation release are one atomic account-domain cut.
+	// updateUsage is RAM-only and cannot acquire storage locks.
+	defer q.mu.Unlock()
 	u := &t.bucket.usage
+	// This ticket owns activeAdmissions from before opening its native handle.
+	// Bootstrap must reject that state before any storage/network work under u.
+	// Thus settlement waits only for short RAM readers, never a cold census.
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	u.reservedGrowth -= t.growth
 	u.activeTickets--
 	t.bucket.updateUsage(old, next, repeated, logicalErr)
+	if t.userGrowth != 0 {
+		q.userReserved[t.userDomain] -= t.userGrowth
+		if q.userReserved[t.userDomain] == 0 {
+			delete(q.userReserved, t.userDomain)
+		}
+	}
 }
 
 // Shared callers must never run the all-volume refresh or authority planner.

@@ -28,7 +28,7 @@ func (d *adminDraft) close() error {
 }
 
 func globalAdminMutation(opcode uint16) bool {
-	return userOpcode(opcode) && opcode != client.UserList && opcode != client.UserListPage && opcode != client.UserS3KeyList || bucketAdminOpcode(opcode) && opcode != client.BucketList && opcode != client.BucketListPage && opcode != client.BucketQuotaCapacity && opcode != client.BucketGroupCapacity || placementAdminOpcode(opcode) && opcode != placementGroupList
+	return userOpcode(opcode) && opcode != client.UserQuotaGet && opcode != client.UserList && opcode != client.UserListPage && opcode != client.UserS3KeyList || bucketAdminOpcode(opcode) && opcode != client.BucketList && opcode != client.BucketListPage && opcode != client.BucketQuotaCapacity && opcode != client.BucketGroupCapacity || placementAdminOpcode(opcode) && opcode != placementGroupList
 }
 
 // The caller binds a global round before preparing a draft. opMu gives a
@@ -40,7 +40,7 @@ func (s *Server) prepareAdminDraft(m client.Message, actor principal) (_ *adminD
 		return nil, fail(400, "global administrative mutation required")
 	}
 	s.opMu.Lock()
-	if err := s.requireAdmin(actor); err != nil {
+	if _, err := s.requireBucketAdminOperation(m, actor); err != nil {
 		s.opMu.Unlock()
 		return nil, err
 	}
@@ -56,7 +56,7 @@ func (s *Server) prepareAdminDraft(m client.Message, actor principal) (_ *adminD
 		}
 	}()
 	current, err := preview.findAccount(actor.User.Name)
-	if err != nil || current.ID != actor.User.ID || current.Role != "ADMIN" || current.Disabled || (actor.connection == nil && !constantEqual(current.PasswordHash, actor.User.PasswordHash) || actor.connection != nil && (actor.connection.accountID != current.ID || actor.connection.accountRevision != frontendAccountRevision(current))) {
+	if err != nil || current.ID != actor.User.ID || (current.Role != "ADMIN" && !prefixBucketCreateOpcode(m.Opcode)) || current.Disabled || (actor.connection == nil && !constantEqual(current.PasswordHash, actor.User.PasswordHash) || actor.connection != nil && (actor.connection.accountID != current.ID || actor.connection.accountRevision != frontendAccountRevision(current))) {
 		return nil, fail(403, "current administrator required")
 	}
 	// Socket verifiers are deliberately erased after upgrade. requireAdmin above

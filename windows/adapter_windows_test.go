@@ -103,3 +103,30 @@ func TestWindowsDeleteAccessReadonly(t *testing.T) {
 		t.Fatal("readonly read denied", code)
 	}
 }
+
+func TestWindowsBufferedCallbacks(t *testing.T) {
+	f, view, h := bufferedFixture(t)
+	a := &Adapter{FS: f}
+	if n := a.Write("/buffered", []byte("buffered"), 0, h); n != 8 {
+		t.Fatal(n)
+	}
+	var info fuse.Stat_t
+	if code := a.Getattr("/buffered", &info, h); code != 0 || info.Size != 8 {
+		t.Fatal(code, info.Size)
+	}
+	if writes, syncs := view.observed(); writes != 0 || syncs != 0 {
+		t.Fatal("Getattr defeated Windows write coalescing", writes, syncs)
+	}
+	if code := a.Flush("/buffered", h); code != 0 {
+		t.Fatal(code)
+	}
+	if writes, syncs := view.observed(); writes != 1 || syncs != 0 {
+		t.Fatal("native cleanup added a durability fence", writes, syncs)
+	}
+	if code := a.Fsync("/buffered", false, h); code != 0 {
+		t.Fatal(code)
+	}
+	if _, syncs := view.observed(); syncs != 1 {
+		t.Fatal("Fsync omitted durability fence", syncs)
+	}
+}

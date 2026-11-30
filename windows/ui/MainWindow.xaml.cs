@@ -194,7 +194,7 @@ public sealed partial class MainWindow : Window
             var config = ReadConfig();
             InvalidateProfileLoad();
             Notice.IsOpen = false; workerDrive = config.Drive; SetState(false, true);
-            await foreach (var reply in backend.Stream(new Request("mount", Config: config, Persist: Remember.IsChecked == true, Initialize: !config.ReadOnly)))
+            await foreach (var reply in backend.Stream(new Request("mount", Config: config, Persist: Remember.IsChecked == true)))
             {
                 if (reply.Type == "error") throw new InvalidOperationException(reply.Message);
                 if (reply.Type == "access") ApplyAccessMode(reply.ReadOnly);

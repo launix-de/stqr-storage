@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/launix-de/stqr-storage/client"
 )
@@ -46,10 +47,16 @@ type Filesystem struct {
 	next        uint64
 	handles     map[uint64]handle
 	directories map[string][]Entry
+	// ioMu orders accepted byte-range publication against reads, metadata,
+	// atomic append and dropping an inode's final open reference.
+	ioMu         sync.Mutex
+	writes       *client.FileWriteBuffer
+	writeback    *time.Timer
+	writebackErr error
 }
 
 func New(ctx context.Context, f FilesystemView, readonly bool) *Filesystem {
-	return &Filesystem{Context: ctx, Volume: f, ReadOnly: readonly, handles: map[uint64]handle{}, directories: map[string][]Entry{}}
+	return &Filesystem{Context: ctx, Volume: f, ReadOnly: readonly, handles: map[uint64]handle{}, directories: map[string][]Entry{}, writes: client.NewFileWriteBuffer(f.WriteAt)}
 }
 func clean(p string) (string, error) {
 	if strings.ContainsAny(p, "\x00\\") || !strings.HasPrefix(p, "/") {
@@ -58,6 +65,8 @@ func clean(p string) (string, error) {
 	return path.Clean(p), nil
 }
 func (f *Filesystem) Lookup(p string) (client.FSInfo, error) {
+	f.ioMu.Lock()
+	defer f.ioMu.Unlock()
 	p, e := clean(p)
 	if e != nil {
 		return client.FSInfo{}, e
@@ -75,7 +84,7 @@ func (f *Filesystem) Lookup(p string) (client.FSInfo, error) {
 			return info, e
 		}
 	}
-	return info, nil
+	return f.pendingInfo(info), nil
 }
 func (f *Filesystem) parent(p string) (client.ObjectID, string, error) {
 	p, e := clean(p)
@@ -172,7 +181,13 @@ func (f *Filesystem) Open(p string, o OpenOptions, mode uint32) (uint64, error) 
 		if !o.Write {
 			return 0, syscall.EACCES
 		}
-		if _, e = f.Volume.Truncate(f.Context, info.ID, 0); e != nil {
+		f.ioMu.Lock()
+		e = f.publishLocked(f.Context, info.ID)
+		if e == nil {
+			_, e = f.Volume.Truncate(f.Context, info.ID, 0)
+		}
+		f.ioMu.Unlock()
+		if e != nil {
 			return 0, e
 		}
 	}
@@ -233,6 +248,16 @@ func (f *Filesystem) acquire(h uint64) (handle, func(), error) {
 }
 
 func (f *Filesystem) Close(h uint64) error {
+	return f.closeHandle(h, false)
+}
+
+// Native release has no application-visible failure status and is never
+// retried with the same handle. Transfer unfinished work to the shared buffer.
+func (f *Filesystem) nativeClose(h uint64) error {
+	return f.closeHandle(h, true)
+}
+
+func (f *Filesystem) closeHandle(h uint64, native bool) error {
 	f.mu.Lock()
 	v, ok := f.handles[h]
 	if !ok {
@@ -243,6 +268,36 @@ func (f *Filesystem) Close(h uint64) error {
 	f.mu.Unlock()
 	v.active.Lock()
 	defer v.active.Unlock()
+	f.ioMu.Lock()
+	defer f.ioMu.Unlock()
+	deferNative := func(err error) error {
+		id, token, view := v.id, v.token, f.Volume
+		f.writes.DeferRelease(id, token, func(ctx context.Context) error { return view.Release(ctx, id, token) })
+		f.rememberNativeErrorLocked(err)
+		f.startWritebackLocked()
+		return err
+	}
+	if native {
+		prior := f.takeWritebackErrorLocked()
+		if err := f.writes.Flush(f.Context, v.id); err != nil {
+			return deferNative(errors.Join(prior, err))
+		}
+		if err := f.Volume.Release(f.Context, v.id, v.token); err != nil {
+			return deferNative(errors.Join(prior, err))
+		}
+		// A prior failure on another inode remains reportable, but must not
+		// keep this successfully published and released inode pinned.
+		f.rememberNativeErrorLocked(prior)
+		return prior
+	}
+	if err := f.publishLocked(f.Context, v.id); err != nil {
+		// Do not drop the reference protecting dirty data. A direct caller can
+		// retry Close while its registered handle still owns the pin.
+		f.mu.Lock()
+		f.handles[h] = v
+		f.mu.Unlock()
+		return err
+	}
 	return f.Volume.Release(f.Context, v.id, v.token)
 }
 func (f *Filesystem) Stat(p string, h uint64) (client.FSInfo, error) {
@@ -254,7 +309,10 @@ func (f *Filesystem) Stat(p string, h uint64) (client.FSInfo, error) {
 		return client.FSInfo{}, e
 	}
 	defer release()
-	return f.Volume.Stat(f.Context, v.id)
+	f.ioMu.Lock()
+	defer f.ioMu.Unlock()
+	info, err := f.Volume.Stat(f.Context, v.id)
+	return f.pendingInfo(info), err
 }
 func (f *Filesystem) Read(h uint64, data []byte, off int64) (int, error) {
 	v, release, e := f.acquire(h)
@@ -264,6 +322,11 @@ func (f *Filesystem) Read(h uint64, data []byte, off int64) (int, error) {
 	defer release()
 	if !v.options.Read {
 		return 0, syscall.EBADF
+	}
+	f.ioMu.Lock()
+	defer f.ioMu.Unlock()
+	if err := f.publishLocked(f.Context, v.id); err != nil {
+		return 0, err
 	}
 	return f.Volume.ReadAt(f.Context, v.id, data, off)
 }
@@ -279,10 +342,24 @@ func (f *Filesystem) Write(h uint64, data []byte, off int64) (int, error) {
 	if !v.options.Write {
 		return 0, syscall.EBADF
 	}
+	f.ioMu.Lock()
+	defer f.ioMu.Unlock()
+	if err := f.takeWritebackErrorLocked(); err != nil {
+		return 0, err
+	}
 	if v.options.Append {
+		if err := f.publishLocked(f.Context, v.id); err != nil {
+			return 0, err
+		}
+		// The remote transaction chooses EOF on every CAS attempt. Never turn
+		// distributed append into a write at this mount's cached size.
 		return f.Volume.Append(f.Context, v.id, data)
 	}
-	return f.Volume.WriteAt(f.Context, v.id, data, off)
+	n, err := f.writes.Write(f.Context, v.id, data, off)
+	if n > 0 {
+		f.startWritebackLocked()
+	}
+	return n, err
 }
 func (f *Filesystem) Setattr(p string, h uint64, a client.FSAttributes) error {
 	if e := f.writable(); e != nil {
@@ -297,11 +374,21 @@ func (f *Filesystem) Setattr(p string, h uint64, a client.FSAttributes) error {
 		if a.Size != nil && !v.options.Write {
 			return syscall.EBADF
 		}
+		f.ioMu.Lock()
+		defer f.ioMu.Unlock()
+		if e = f.publishLocked(f.Context, v.id); e != nil {
+			return e
+		}
 		_, e = f.Volume.SetAttributes(f.Context, v.id, a)
 		return e
 	}
 	info, e := f.Stat(p, h)
 	if e != nil {
+		return e
+	}
+	f.ioMu.Lock()
+	defer f.ioMu.Unlock()
+	if e = f.publishLocked(f.Context, info.ID); e != nil {
 		return e
 	}
 	_, e = f.Volume.SetAttributes(f.Context, info.ID, a)
@@ -325,10 +412,20 @@ func (f *Filesystem) Sync(p string, h uint64) error {
 			return e
 		}
 		defer release()
+		f.ioMu.Lock()
+		defer f.ioMu.Unlock()
+		if e = f.publishLocked(f.Context, v.id); e != nil {
+			return e
+		}
 		return f.Volume.Sync(f.Context, v.id)
 	}
 	info, e := f.Stat(p, h)
 	if e != nil {
+		return e
+	}
+	f.ioMu.Lock()
+	defer f.ioMu.Unlock()
+	if e = f.publishLocked(f.Context, info.ID); e != nil {
 		return e
 	}
 	return f.Volume.Sync(f.Context, info.ID)

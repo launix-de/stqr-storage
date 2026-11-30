@@ -35,6 +35,7 @@ type connectionAuthorization struct {
 	invalid                    atomic.Bool
 	peerProfile                protocolProfile // immutable authenticated upgrade offer; trusted after NODE_HELLO
 	peerVerified               atomic.Bool
+	userQuotaOperational       atomic.Bool
 	peerBoot                   client.ID // fixed by NODE_HELLO before peerVerified publication
 	expires                    time.Time
 }

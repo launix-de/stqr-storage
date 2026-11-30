@@ -5,12 +5,14 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"sort"
 	"strings"
 	"unicode"
 	"unicode/utf8"
 
 	"github.com/launix-de/stqr-storage/client"
+	"github.com/launix-de/stqr-storage/volume"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -26,7 +28,7 @@ type accountReceipt struct {
 }
 
 func userOpcode(op uint16) bool {
-	return op == client.UserListPage || op == client.UserS3KeyList || op == client.UserS3KeySet || op == client.UserS3KeyDelete || op == client.UserList || op == client.UserCreate || op == client.UserUpdate || op == client.UserSetPassword || op == client.UserDelete
+	return op == client.UserQuotaGet || op == client.UserQuotaSet || op == client.UserListPage || op == client.UserS3KeyList || op == client.UserS3KeySet || op == client.UserS3KeyDelete || op == client.UserList || op == client.UserCreate || op == client.UserUpdate || op == client.UserSetPassword || op == client.UserDelete
 }
 func encodeUser(e *client.Encoder, u account) {
 	id, _ := parseID(u.ID)
@@ -66,6 +68,20 @@ func (s *Server) executeUsers(m client.Message, p principal) ([]byte, int, error
 
 	if !authorized {
 		return nil, 0, fail(403, "administrator required")
+	}
+	if m.Opcode == client.UserQuotaGet {
+		d := client.Decoder{B: m.Body}
+		target := d.ID()
+		if d.Done() != nil {
+			return nil, 0, client.ErrProtocol
+		}
+		i, ok := index.byID[target.String()]
+		if !ok {
+			return nil, 0, fail(404, "user not found")
+		}
+		e := client.Encoder{}
+		e.U64(uint64(image.Users[i].PrefixQuota))
+		return e.B, 200, nil
 	}
 	if m.Opcode == client.UserListPage {
 		return userListPage(m.Body, image, s)
@@ -121,7 +137,13 @@ func (s *Server) executeUsers(m client.Message, p principal) ([]byte, int, error
 	var role uint8
 	var disabled bool
 	var deleteBuckets bool
-	if m.Opcode == client.UserCreate || m.Opcode == client.UserUpdate {
+	var prefixQuota int64
+	if m.Opcode == client.UserQuotaSet {
+		prefixQuota = int64(d.U64())
+		if prefixQuota < -1 {
+			return nil, 0, fail(400, "invalid user quota")
+		}
+	} else if m.Opcode == client.UserCreate || m.Opcode == client.UserUpdate {
 		name = d.Text()
 		role = d.U8()
 		disabled = d.Bool()
@@ -147,6 +169,11 @@ func (s *Server) executeUsers(m client.Message, p principal) ([]byte, int, error
 	if m.Opcode == client.UserCreate || m.Opcode == client.UserUpdate {
 		if !validUsername(name) || role > 1 {
 			return nil, 0, fail(400, "invalid username or role")
+		}
+		if m.Opcode == client.UserCreate {
+			if _, e := s.Bucket(volume.ID(userQuotaDomain(target.String()))); !errors.Is(e, ErrBucketNotFound) {
+				return nil, 0, fail(409, "user quota domain collides with a bucket")
+			}
 		}
 		_, duplicateID := index.byID[target.String()]
 		nameIndex, duplicateName := index.byName[name]
@@ -199,6 +226,13 @@ func (s *Server) executeUsers(m client.Message, p principal) ([]byte, int, error
 		}
 		image.Users = append(image.Users, account{ID: target.String(), Name: name, Role: roleName, Disabled: disabled, PasswordHash: string(hash)})
 		status = 201
+	case client.UserQuotaSet:
+		if !s.metadataPreview {
+			if err := s.validateUserQuotaLimit(target.String(), prefixQuota); err != nil {
+				return nil, 0, err
+			}
+		}
+		image.Users[targetIndex].PrefixQuota = prefixQuota
 	case client.UserUpdate:
 		u := &image.Users[targetIndex]
 		u.Name, u.Role, u.Disabled = name, "USER", disabled
@@ -238,6 +272,9 @@ func (s *Server) executeUsers(m client.Message, p principal) ([]byte, int, error
 			}
 		}
 	case client.UserDelete:
+		if err := s.validatePrefixUserDeletion(target.String(), deleteBuckets); err != nil {
+			return nil, 0, err
+		}
 		if deleteBuckets {
 			if err := s.deleteExclusiveUserBuckets(target.String()); err != nil {
 				return nil, 0, err

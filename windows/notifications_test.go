@@ -53,6 +53,10 @@ func TestRemoteDirectoryChanges(t *testing.T) {
 	if _, err = other.Write(h, []byte("remote data"), 0); err != nil {
 		t.Fatal(err)
 	}
+	// Remote mounts observe an explicit accepted publication boundary.
+	if err = other.Flush(h); err != nil {
+		t.Fatal(err)
+	}
 	assertChange("/remote.txt", false, false)
 	if err = other.Close(h); err != nil {
 		t.Fatal(err)

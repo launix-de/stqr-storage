@@ -403,7 +403,7 @@ func (s *Server) reserveLeaseLocked(b *Bucket, l bucketLease) error {
 		}
 	}
 	d := b.Describe()
-	if d.State != BucketActive || d.DesiredPolicy != nil {
+	if (d.State != BucketActive && !(d.State == BucketLocked && l.ObjectIO && l.ReadOnly)) || d.DesiredPolicy != nil {
 		return fail(409, "bucket lifecycle transition in progress")
 	}
 	user, e := s.findAccount(l.Username)

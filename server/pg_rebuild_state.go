@@ -734,7 +734,7 @@ func (s *Server) controlBlocksPG(bucket client.ID) bool {
 		return false
 	}
 	claim := l.slot.Claim
-	return claim.GlobalBarrier || claim.Exclusion != nil || hasControlNode(claim.FrozenBuckets, bucket) || l.slot.Proposal != nil && (l.slot.Proposal.Kind == controlMembership || l.slot.Proposal.Kind == controlShutdown)
+	return claim.GlobalBarrier || claim.Exclusion != nil || s.quotaClaimFreezesBucket(claim, bucket) || l.slot.Proposal != nil && (l.slot.Proposal.Kind == controlMembership || l.slot.Proposal.Kind == controlShutdown)
 }
 
 // Reconnection retries archive catch-up independently of telemetry and other

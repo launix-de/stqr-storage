@@ -41,6 +41,8 @@ const (
 	// Deprecated: use BucketObjectLease; the server does not interpret device formats.
 	BucketBlockMaintenance         = BucketObjectLease
 	BucketMaintenanceEnd    uint16 = 0x011d
+	UserQuotaGet            uint16 = 0x2041
+	UserQuotaSet            uint16 = 0x2042
 	UserListPage            uint16 = 0x2038
 	BucketListPage          uint16 = 0x2039
 	VolumeAddWithGroups     uint16 = 0x2036

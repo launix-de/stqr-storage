@@ -49,7 +49,7 @@ func (s *Server) quotaCheckpoint(body []byte, actor client.ID) ([]byte, error) {
 	if schema >= 2 {
 		copy(planned[:], d.Take(32))
 	}
-	count := d.Count(10000)
+	count := d.Count(client.MaxMessage / 16)
 	var buckets []client.ID
 	var usage []bool
 	var physical []bool
@@ -111,6 +111,26 @@ func (s *Server) quotaCheckpoint(body []byte, actor client.ID) ([]byte, error) {
 				return nil, err
 			}
 		}
+		accountImage := s.accounts.Load().image
+		if plannedView != nil {
+			accountImage, err = viewAccounts(plannedView)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if u, domain := userQuotaAccount(accountImage, bucket); domain {
+			if usage[i] {
+				if claim.Exclusion == nil && !hasControlNode(claim.FrozenBuckets, bucket) {
+					return nil, errControlConflict
+				}
+				entry.Used, err = s.plannedUserQuotaUsage(plannedView, u.ID)
+				if err != nil {
+					return nil, err
+				}
+			}
+			snap.Buckets = append(snap.Buckets, entry)
+			continue
+		}
 		if usage[i] {
 			if claim.Exclusion == nil && !hasControlNode(claim.FrozenBuckets, bucket) {
 				// A new bucket is still absent from the live catalog; its
@@ -149,8 +169,13 @@ func (s *Server) quotaCheckpoint(body []byte, actor client.ID) ([]byte, error) {
 // ALL reservations exclude both scoped handoffs and incomplete grants. The
 // resulting balances and per-node journal watermarks therefore describe the
 // same map checkpoint. Ordinary writes can continue unless a limit changes.
-func (c *clusterController) captureQuotaAllocations(ctx context.Context, claim controlClaim, membership client.Membership, descriptions []BucketDescription, groups *placementGroupImage, planned ...volume.ObjectID) ([]quotaAllocation, error) {
+func (c *clusterController) captureQuotaAllocations(ctx context.Context, claim controlClaim, membership client.Membership, descriptions []BucketDescription, groups *placementGroupImage, accounts accountsImage, planned ...volume.ObjectID) ([]quotaAllocation, error) {
 	view := c.server.currentSystem.Load()
+	var err error
+	descriptions, err = userQuotaDescriptions(accounts, descriptions)
+	if err != nil {
+		return nil, err
+	}
 	var allocations []quotaAllocation
 	var preserved []quotaAllocation
 	var measure []bool
@@ -165,7 +190,17 @@ func (c *clusterController) captureQuotaAllocations(ctx context.Context, claim c
 		}
 		old := findQuota(view, client.ID(id))
 		a := quotaAllocation{Bucket: client.ID(id), Limit: p.Limits.Absolute}
-		changed := claim.Exclusion != nil || old == nil || old.Limit != a.Limit || quotaAccounting(old.Accounting) != p.Limits.Accounting
+		userDomain := isUserQuotaDescription(description)
+		if userDomain {
+			a.Accounting = userQuotaAccounting
+		}
+		changed := claim.Exclusion != nil || old == nil || old.Limit != a.Limit || !userDomain && quotaAccounting(old.Accounting) != p.Limits.Accounting
+		if userDomain && view != nil && !userDomainMembersEqual(view.descriptions, descriptions, description.PrefixOwnerID) {
+			changed = true
+		}
+		if userDomain && old != nil && old.Accounting != userQuotaAccounting {
+			changed = true
+		}
 		if view != nil {
 			for _, before := range view.descriptions {
 				if before.ID == description.ID && (!slices.Equal(before.ClonePeers, description.ClonePeers) || quotaPolicy(before).PlacementGroup != p.PlacementGroup || quotaPolicy(before).PlacementMaskVersion != p.PlacementMaskVersion) {
@@ -177,7 +212,11 @@ func (c *clusterController) captureQuotaAllocations(ctx context.Context, claim c
 		// Unrelated metadata must not checkpoint a moving PG's balances.
 		// Keep its exact prior base and watermarks; subsequent grant/range
 		// deltas remain authoritative, even while this global slot waits.
-		if !changed && description.Policy.PlacementGroup != "" && !claim.GlobalBarrier && claim.Exclusion == nil && !hasControlNode(claim.FrozenBuckets, a.Bucket) && reflect.DeepEqual(membership, view.manifest.Membership) {
+		// A conservative user-domain freeze alone does not change that base:
+		// unavailable RAM usage is not a metadata/accounting transition. Its
+		// recovery coordinator restores the scalar independently; writers fail
+		// closed until then, even if unused ledger credits are available.
+		if !changed && (description.Policy.PlacementGroup != "" || userDomain) && !claim.GlobalBarrier && claim.Exclusion == nil && (userDomain || !hasControlNode(claim.FrozenBuckets, a.Bucket)) && reflect.DeepEqual(membership, view.manifest.Membership) {
 			preserved = append(preserved, *old)
 			continue
 		}
@@ -335,6 +374,10 @@ func setBundleQuotas(bundle *systemBundle, allocations []quotaAllocation) error 
 }
 
 func validateQuotaAllocations(view *systemView) error {
+	accounts, err := viewAccounts(view)
+	if err != nil {
+		return err
+	}
 	seen := map[client.ID]bool{}
 	for _, a := range view.manifest.Quotas {
 		if a.Bucket == (client.ID{}) || a.Epoch == (client.ID{}) || seen[a.Bucket] || len(a.Nodes) != len(view.manifest.Membership.Members) {
@@ -342,6 +385,15 @@ func validateQuotaAllocations(view *systemView) error {
 		}
 		seen[a.Bucket] = true
 		found := false
+		if a.Accounting == userQuotaAccounting {
+			u, ok := userQuotaAccount(accounts, a.Bucket)
+			found = ok && u.PrefixQuota >= 0 && uint64(u.PrefixQuota) == a.Limit
+			for _, d := range view.descriptions {
+				if d.ID == a.Bucket.String() {
+					return volume.ErrCorrupt
+				}
+			}
+		}
 		for _, description := range view.descriptions {
 			if description.ID == a.Bucket.String() && !description.DeletionComplete {
 				p := quotaPolicy(description)
@@ -374,7 +426,10 @@ func (c *clusterController) ensureQuotaAllocations(ctx context.Context) {
 	busy := l.slot != nil || l.request != nil
 	members := membershipIDs(l.current.Membership)
 	l.mu.Unlock()
-	if busy || len(members) == 0 || c.server.quotaRefreshCoordinator(members) != l.node {
+	if busy || len(members) == 0 {
+		return
+	}
+	if c.server.quotaRefreshCoordinator(members) != l.node {
 		return
 	}
 	var frozen []client.ID

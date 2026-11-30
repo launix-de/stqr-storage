@@ -110,6 +110,40 @@ all owners; visiting a different owner does not invalidate existing inode proofs
 implemented. Transport is plain HTTP/WebSocket, matching the current
 server; use it on loopback or an appropriately protected network.
 
+## Updating a loaded module
+
+Build and validate the replacement against the running kernel first, and keep
+its previous DKMS package/module available for rollback. Replacing a loaded
+filesystem module requires a maintenance window; there is no live replacement
+of its open file operations.
+
+1. Finish database restores, or arrange application-specific restore checkpoints.
+   Stop database/web writers cleanly. Interrupt copy jobs in a controlled way;
+   restart rsync afterwards with the same source/destination and `--partial` or
+   `--partial-dir` to reuse partial transfers. Completed files remain available.
+   `SIGSTOP` alone keeps descriptors and mappings open and cannot permit unmount.
+2. With writers stopped and handles closed, run `sync -f` on each mount and
+   unmount every filesystem/block-device user of kstqr normally. Check for other
+   mount namespaces and dependent mounts if unmount reports the filesystem busy.
+   Do not use lazy unmount or forced module removal to bypass live users.
+3. Unload the old module, install the tested DKMS build, load it and remount using
+   the saved mount configuration. Verify the mount identities and module/kernel
+   versions before allowing writers back in.
+4. Restart services, then resume copy jobs by restarting their original rsync
+   commands. A paused SQL input pipeline needs its restore-specific recovery
+   procedure after its database connection closes; it cannot simply continue
+   across a database shutdown.
+
+This buffering change adds no wire operation, capability requirement or
+filesystem-format migration. It must still flush both locally buffered data and
+server-accepted data before unload. A build from a newer repository revision
+also includes that revision's other client/protocol changes: successful tests
+with its matching test server do not establish compatibility with an older
+production server binary. Validate that exact client/server combination in an
+isolated environment, use a tested matching release, or backport the buffering
+changes to the deployed baseline. Keep rollback artifacts for both sides; do not
+infer full-release downgrade compatibility from this patch's unchanged format.
+
 ## Filesystem behavior
 
 The module reads and writes the normal Go/FUSE filesystem format: `STFS` inodes,
@@ -122,7 +156,7 @@ Implemented operations include regular files, directories, symlinks, hardlinks,
 FIFO/Unix-socket nodes, user/trusted xattrs, lookup/readdir,
 read/write, atomic per-chunk append, truncate, sparse spans, chmod/chown,
 explicit timestamp changes, fsync, unlink, rmdir and rename with replacement,
-`NOREPLACE` or `EXCHANGE`. Cross-directory rename/rmdir use durable multi-inode
+`NOREPLACE` or `EXCHANGE`. Cross-directory rename/rmdir use recoverable multi-inode
 CAS intents. Destination ancestry is validated and enrolled when moving directories
 so competing clients cannot silently introduce a directory cycle. Pending intents
 can be helped after interruption without recursive kernel-stack traversal.
@@ -131,27 +165,37 @@ Ordinary data and index objects retain their IDs and are edited in place under
 recoverable inode intents. A byte-compared inode CAS publishes the decided
 metadata image. Partial writes preserve unaffected data; sparse extensions store
 zero spans. Read-only lower references remain protected by the overlay protocol. Open-unlinked files remain usable until close.
-Successful `write`/`pwrite` chunks are atomically accepted by the server before
-returning; on capable nodes their persistence can be deferred until a barrier.
-`fsync`, `fdatasync`, `msync(MS_SYNC)`, synchronous writes and waiting `syncfs`
-confirm the observed bucket prefix across the mount's connections. Shared writable mappings use the kernel page cache: `msync(MS_SYNC)`
-and `fsync` flush dirty pages through the same durable object CAS path. Background
-writeback and unmount also flush these pages; `munmap` alone is not a durability
-barrier. Failed writeback reports an error and retains dirty pages for retry.
+Ordinary `write`/`pwrite` copy into the mount's Linux page cache. Successful
+completion means the bytes are locally buffered; it does not promise server
+acceptance or physical durability. Linux dirty-page limits provide backpressure,
+and writeback publishes contiguous ranges of up to 1 MiB through accepted object
+transactions. Reads, mappings and stat on the same mount see local writes and
+extensions immediately. Other clients observe the data after publication.
+`O_APPEND` retains immediate accepted transactions to select EOF atomically
+against competing mounts; larger appends may interleave at 1 MiB boundaries.
+
+`fsync`, `fdatasync`, `msync(MS_SYNC)`, `O_SYNC`/`O_DSYNC` writes and waiting
+`syncfs` flush dirty data and confirm the observed prefix across the mount's
+connections. Background writeback and descriptor close (including dup-close)
+transfer dirty data without requesting a durability fence. Close reports publication
+errors and retains dirty data for retry through another open descriptor. Final
+file release also drains writes before releasing its inode pin; mappings and
+asynchronous requests can outlive descriptor close. `munmap` alone is not a durability barrier. Failed writeback reports an error
+and retains dirty pages for retry. Metadata changes publish preceding dirty data
+before applying explicit timestamps or shrinking, so later writeback cannot
+replace those timestamps.
 A transport interruption during CAS is retried once with the same request ID
 after reconnect, preserving server
 retry deduplication. An unresolved outcome is returned as an I/O error.
 
-Each mount uses four authenticated RPC connections, selected by object ID and
-serialized independently. Operations on independent objects can proceed in
-parallel; CAS conflicts reload the inode and retry. A separate subscription
-connection and kernel thread receive changes even when applications are idle.
-No resident userspace process is introduced. Normal writes publish chunks of up
-to 1 MiB with synchronous acknowledgements. Competing larger append syscalls may
-interleave at chunk boundaries; they do not reserve an entire syscall as one
-operation. Mapped writeback collects contiguous dirty folios into batches of
-at most 1 MiB. Gaps and the requested writeback range split batches; partial EOF
-pages are clipped. Pages remain under writeback until their batch is acknowledged.
+Each mount uses an authenticated RPC client with retained owner connections.
+Independent requests can remain in flight while their result acknowledgements
+are pending; CAS conflicts reload the inode and retry. Subscription callbacks
+receive changes even when applications are idle. No resident userspace process
+is introduced. Ordinary and mapped writeback collect contiguous dirty folios into
+batches of at most 1 MiB. Gaps and the requested writeback range split batches;
+partial EOF pages are clipped. Pages remain under writeback until their batch is
+acknowledged.
 A failed batch redirties all of its pages and reports the error, preserving them
 for a later retry. Writeback completion alone is an accepted ACK on capable nodes; filesystem sync
 also confirms the server checkpoint. Nodes lacking the capability retain the
@@ -160,6 +204,13 @@ previous durable-per-mutation path. `MAP_SHARED` supports reads and writes;
 Mappings and ordinary I/O share the page cache within a mount. Truncation flushes
 dirty data before resizing; access to pages beyond the new EOF raises `SIGBUS`.
 `O_DIRECT` is unsupported. Locks are local kernel locks, not distributed locks.
+
+Buffering reduces the number of object transactions for small adjacent writes;
+it does not remove the current full file-index preparation/retirement work for
+each published batch. Large-file index amplification and frequent explicit
+fsync calls can therefore still limit sustained throughput. Automatic server
+mtime/ctime are assigned during publication, as for existing mmap writeback;
+explicit timestamp changes are ordered after prior local data publication.
 
 Ordinary reads validate their inode through a live object subscription. Inode
 snapshots are retained in a bounded LRU: 8 MiB for snapshots and their entry descriptors, with at most 2048
@@ -188,7 +239,13 @@ fall back to native reads.
 Notification handling queues targeted inode invalidation on a separate worker;
 it never waits for page-cache locks while receiving a protocol message. Clean
 mmap pages are unmapped and invalidated after updates. Dirty local mapped pages
-are preserved for writeback. Notifications are asynchronous: a writer ACK on one
+are preserved for writeback. While a mount has dirty pages, metadata refreshes
+keep its local EOF and cached bytes. Publishing a dirty prefix merges against the
+current remote inode and preserves a tail appended beyond that prefix. Concurrent
+writes within the same dirty page have page-granularity last-publication behavior;
+a remote truncate does not cancel local dirty data, so later local writeback can
+regrow the file to a dirty page's end. Applications needing stronger ordering
+must coordinate writers across mounts. Notifications are asynchronous: a writer ACK on one
 connection does not imply another mount has already processed its update.
 Mappings without subscription coverage (cache disabled, unsupported server or
 an uncacheable inode) retain the previous limitation: a long-lived mapping may

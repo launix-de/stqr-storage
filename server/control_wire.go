@@ -114,7 +114,7 @@ func decodeControlClaim(body []byte) (controlClaim, error) {
 		}
 	}
 	if schema >= 2 {
-		n := d.Count(64)
+		n := d.Count(client.MaxMessage / 16)
 		if schema == 2 && n == 0 || n > len(d.B)/16 {
 			return controlClaim{}, client.ErrProtocol
 		}

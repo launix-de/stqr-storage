@@ -345,6 +345,16 @@ func (c *clusterController) changeWithExclusion(ctx context.Context, next *clien
 		membership = *next
 		kind = controlMembership
 	}
+	if index, err := c.server.accountIndex(); err == nil {
+		for _, u := range index.image.Users {
+			if u.PrefixQuota >= 0 && (u.PrefixQuota > 0 || len(userQuotaMembers(c.server.bucketSnapshots(), u.ID)) > 0) {
+				domain := userQuotaDomain(u.ID)
+				if !hasControlNode(frozen, domain) {
+					frozen = append(frozen, domain)
+				}
+			}
+		}
+	}
 	// Older checkpoints predate transferable quotas. Freeze existing finite
 	// buckets while establishing their first exact allocation.
 	for _, d := range c.server.bucketSnapshots() {
@@ -365,6 +375,11 @@ func (c *clusterController) changeWithExclusion(ctx context.Context, next *clien
 	if exclusion != nil {
 		required = membershipIDs(membership)
 		kind = controlForceDisconnect
+	}
+	// Check the exact ALL participants before binding any promises. Current
+	// membership alone misses a freshly authenticated incompatible candidate.
+	if err := c.server.requireUserQuotaCompatibility(ctx, required...); err != nil {
+		return nil, 0, err
 	}
 	sort.Slice(required, func(i, j int) bool { return bytes.Compare(required[i][:], required[j][:]) < 0 })
 	sort.Slice(frozen, func(i, j int) bool { return bytes.Compare(frozen[i][:], frozen[j][:]) < 0 })
@@ -561,7 +576,7 @@ func (c *clusterController) finishReservedChange(ctx context.Context, claim cont
 	}
 	var planned volume.ObjectID
 	currentImage := c.server.currentSystem.Load()
-	if exclusion != nil || currentImage != nil && cloneQuotaCheckpointNeeded(currentImage.descriptions, descriptions) {
+	if exclusion != nil || c.server.userQuotaImageNeedsCheckpoint(currentImage, source.accounts.Load().image, descriptions) || currentImage != nil && cloneQuotaCheckpointNeeded(currentImage.descriptions, descriptions) {
 		if err := c.server.stageSystemBundle(bundle); err != nil {
 			return nil, 0, err
 		}
@@ -574,7 +589,7 @@ func (c *clusterController) finishReservedChange(ctx context.Context, claim cont
 		}
 		planned = bundle.Root
 	}
-	allocations, err := c.captureQuotaAllocations(ctx, claim, membership, descriptions, source.placementGroups.Load(), planned)
+	allocations, err := c.captureQuotaAllocations(ctx, claim, membership, descriptions, source.placementGroups.Load(), source.accounts.Load().image, planned)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -680,6 +695,17 @@ func (s *Server) executeGlobalAdmin(m client.Message, actor principal) ([]byte, 
 		}
 	}
 	var frozen []client.ID
+	if m.Opcode == client.UserQuotaSet {
+		d := client.Decoder{B: m.Body}
+		owner := d.ID()
+		if d.Err != nil {
+			return nil, 0, client.ErrProtocol
+		}
+		frozen = append(frozen, userQuotaDomain(owner.String()))
+		if err := s.requireUserQuotaActivation(s.ctx); err != nil {
+			return nil, 0, err
+		}
+	}
 	if m.Opcode == client.BucketSetQuota || m.Opcode == client.BucketSetPolicy {
 		if len(m.Body) < 16 {
 			return nil, 0, client.ErrProtocol
@@ -729,6 +755,9 @@ func (s *Server) executeGlobalAdmin(m client.Message, actor principal) ([]byte, 
 			}
 		}
 		for _, id := range frozen {
+			if _, domain := s.quotaDomainAccount(id); domain {
+				continue
+			} // Account budgets are captured by the shared domain checkpoint.
 			usage, err := c.frozenUsage(s.ctx, id)
 			if err != nil {
 				draft.close()

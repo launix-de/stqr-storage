@@ -118,6 +118,7 @@ func TestKSTQRVirtualMachine(t *testing.T) {
 	run("cc", "-static", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-o", filepath.Join(initrdRoot, "shared-pins"), filepath.Join(root, "tests/shared_pins.c"))
 	run("cc", "-static", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-o", filepath.Join(initrdRoot, "postrestart-pin"), filepath.Join(root, "tests/postrestart_pin.c"))
 	run("cc", "-static", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-o", filepath.Join(initrdRoot, "writeback"), filepath.Join(root, "tests/writeback.c"))
+	run("cc", "-static", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-o", filepath.Join(initrdRoot, "buffered-write"), filepath.Join(root, "tests/buffered.c"))
 	run("cc", "-static", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-o", filepath.Join(initrdRoot, "edit-retry"), filepath.Join(root, "tests/edit_retry.c"))
 	run("cc", "-static", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-o", filepath.Join(initrdRoot, "crash-reconnect"), filepath.Join(root, "tests/crash_reconnect.c"))
 	run("cc", "-static", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-o", filepath.Join(initrdRoot, "mmap-test"), filepath.Join(root, "tests/mmap.c"), "-lsqlite3", "-lm", "-ldl", "-lpthread")
@@ -547,6 +548,26 @@ func TestKSTQRVirtualMachine(t *testing.T) {
 				http.Error(w, err.Error(), 500)
 			} else {
 				w.WriteHeader(200)
+			}
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, "/__kstqr_test/buffered-coherence/") {
+			file, err := subscriptionFS.Lookup(r.Context(), client.FilesystemRootID(), "buffered-coherence")
+			if err == nil {
+				switch strings.TrimPrefix(r.URL.Path, "/__kstqr_test/buffered-coherence/") {
+				case "attributes":
+					mode := uint32(0640)
+					_, err = subscriptionFS.SetAttributes(r.Context(), file.ID, client.FSAttributes{Mode: &mode})
+				case "append":
+					_, err = subscriptionFS.Append(r.Context(), file.ID, []byte("REMOTE"))
+				case "truncate":
+					_, err = subscriptionFS.Truncate(r.Context(), file.ID, 0)
+				default:
+					err = errors.New("unknown buffered coherence action")
+				}
+			}
+			if err != nil {
+				http.Error(w, err.Error(), 500)
 			}
 			return
 		}
@@ -1018,7 +1039,7 @@ ip addr add 10.0.2.15/24 dev eth0
 ip route add default via 10.0.2.2
 insmod /kstqr.ko
 for attempt in 1 2 3 4; do
-  if /mount.kstqr --uri @@URL@@ --bucket @@CORRUPT@@ --credentials /credentials --init /mnt; then exit 1; fi
+  if /mount.kstqr --uri @@URL@@ --bucket @@CORRUPT@@ --credentials /credentials /mnt; then exit 1; fi
 done
 if /mount.kstqr --uri @@URL@@ --bucket @@BUCKET@@ --credentials /insecure-credentials /mnt; then exit 1; fi
 if /mount.kstqr --uri @@URL@@ --bucket @@BUCKET@@ --credentials /wrong-credentials /mnt; then exit 1; fi
@@ -1028,11 +1049,11 @@ umount /readonly
 /mount.kstqr --uri @@URL@@ --bucket @@BUCKET@@ --credentials /credentials /mnt
 /mount.kstqr --uri @@URL@@ --bucket @@BUCKET@@ --credentials /credentials /other
 /mount.kstqr --uri @@URL@@ --bucket @@BUCKET@@ --credentials /readonly-credentials --readonly /readonly
-/mount.kstqr --uri @@URL@@ --bucket @@EMPTY@@ --credentials /credentials --init /fresh
+/mount.kstqr --uri @@URL@@ --bucket @@EMPTY@@ --credentials /credentials /fresh
 echo initialized-by-kernel > /fresh/new.txt
 umount /fresh
 if pidof mount.kstqr; then exit 1; fi
-
+/buffered-write @@URL@@
 /signal-rpc
 mkdir /statfs
 /mount.kstqr --uri @@URL@@ --bucket @@BUCKET@@ --credentials /credentials --metadata-cache-bytes 0 /statfs
@@ -1748,12 +1769,10 @@ poweroff -f
 	if err != nil {
 		t.Fatalf("cpio: %v %s", err, packErr.String())
 	}
-	guestMemory := "512M"
-	if os.Getenv("STQR_KERNEL_EDIT_RETRY") == "1" || os.Getenv("STQR_KERNEL_PLAIN_BIND") == "1" || os.Getenv("STQR_KERNEL_CACHE_NEGATIVE") == "1" || os.Getenv("STQR_KERNEL_OVERLAY") == "1" || os.Getenv("STQR_KERNEL_OVERLAY_PROOF") == "1" || os.Getenv("STQR_KERNEL_REFERENCE_LIMIT") == "1" {
-		// These fixtures need 1 GiB to unpack their static test binaries and
-		// debug module, including the longer-path original-source control.
-		guestMemory = "1024M"
-	}
+	// The complete static probe set and debug module no longer fit while
+	// unpacking into the old 512 MiB guest. Keep room for the AIO stress
+	// buffers as well as initramfs and the running kernel.
+	guestMemory := "1024M"
 	args := []string{"-machine", "q35", "-m", guestMemory, "-smp", "2", "-display", "none", "-serial", "stdio", "-monitor", "none", "-no-reboot", "-kernel", image, "-initrd", archive, "-append", "console=ttyS0 panic=1 oops=panic panic_on_warn=1 rdinit=/init loglevel=6", "-nic", "user,model=virtio-net-pci"}
 	if os.Getenv("STQR_KERNEL_TCG") != "1" {
 		args = append(args, "-enable-kvm", "-cpu", "host")

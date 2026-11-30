@@ -140,6 +140,29 @@ func (s *Server) dispatchAs(m client.Message, ws *wsSession, p principal) ([]byt
 				return client.ResponseBody(403, nil, "peer is excluded from committed membership"), 403
 			}
 		}
+		if m.Kind == client.Request {
+			node, _ := parseID(p.User.ID)
+			if view := s.currentSystem.Load(); view != nil && hasControlNode(membershipIDs(view.manifest.Membership), client.ID(node)) {
+				s.userQuotaPeerOperational(p.connection)
+			}
+		}
+		if m.Opcode >= peerTransferOpen && m.Opcode <= peerTransferClose {
+			actor, _ := parseID(p.User.ID)
+			view := s.currentSystem.Load()
+			if view == nil || !hasControlNode(membershipIDs(view.manifest.Membership), client.ID(actor)) {
+				return client.ResponseBody(403, nil, "admitted transfer peer required"), 403
+			}
+			request := p.requestContext
+			if request == nil {
+				request = s.ctx
+			}
+			result, err := s.transferPeer(request, m)
+			if err != nil {
+				status := objectStatus(err)
+				return client.ResponseBody(status, nil, err.Error()), status
+			}
+			return client.ResponseBody(200, result, ""), 200
+		}
 		if m.Opcode == peerBucketFormat {
 			result, err := s.receiveBucketFormat(s.ctx, m.Body)
 			if err != nil {
@@ -437,10 +460,18 @@ func (s *Server) dispatchAs(m client.Message, ws *wsSession, p principal) ([]byt
 		return client.ResponseBody(403, nil, "cluster peer operation required"), 403
 	}
 
-	if !p.isAdmin() && m.Opcode != client.Hello && m.Opcode != client.Ping && !(m.Opcode >= 0x0100 && m.Opcode <= client.BucketObjectList || m.Opcode == client.ObjectAccepted || m.Opcode == client.BucketObjectLease || m.Opcode == client.BucketMaintenanceEnd || m.Opcode == client.BucketStatFS || m.Opcode == client.BucketSync || m.Opcode == client.ConnectionSync || m.Opcode == client.ObjectReference) {
+	if !p.isAdmin() && m.Opcode != client.BucketCreate && m.Opcode != client.BucketCreateInGroup && m.Opcode != client.Hello && m.Opcode != client.Ping && !(m.Opcode >= 0x0100 && m.Opcode <= client.BucketObjectList || m.Opcode == client.ObjectAccepted || m.Opcode == client.BucketObjectLease || m.Opcode == client.BucketMaintenanceEnd || m.Opcode == client.BucketStatFS || m.Opcode == client.BucketSync || m.Opcode == client.ConnectionSync || m.Opcode == client.ObjectReference) {
 		return client.ResponseBody(403, nil, "administrator required"), 403
 	}
 
+	if m.Opcode >= client.BucketTransferStart && m.Opcode <= client.BucketTransferCancel {
+		result, status, err := s.executeTransfer(m, p)
+		if err != nil {
+			status = objectStatus(err)
+			return client.ResponseBody(status, nil, err.Error()), status
+		}
+		return client.ResponseBody(status, result, ""), status
+	}
 	if s.clusterPaused() || s.forceFrozen() {
 		switch m.Opcode {
 		case client.VolumeAddWithGroups, client.VolumePlacementRelease, client.VolumeAdd, client.VolumeRemove, client.VolumeRescan, client.VolumeGrow, client.NodeConfigSet, client.NodeDrain:
