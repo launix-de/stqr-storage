@@ -32,6 +32,7 @@ type objectSubscription struct {
 	runtime                client.ID
 	journal                []subscriptionJournalEntry
 	bytes                  int
+	memory                 *subscriptionMemoryCredit
 }
 type subscriptionJournalEntry struct {
 	cursor uint64
@@ -39,12 +40,13 @@ type subscriptionJournalEntry struct {
 	update client.ObjectUpdate
 }
 type objectSubscriptionRegistry struct {
-	mu            sync.Mutex
-	objects       map[volume.Key]map[*objectSubscription]struct{}
-	sessions      map[*wsSession]map[client.ID]*objectSubscription
-	count, bytes  int
-	resyncCount   atomic.Int64
-	snapshotBytes uint64
+	mu              sync.Mutex
+	objects         map[volume.Key]map[*objectSubscription]struct{}
+	sessions        map[*wsSession]map[client.ID]*objectSubscription
+	count, bytes    int
+	resyncCount     atomic.Int64
+	descriptorBytes atomic.Int64
+	snapshotBytes   uint64
 }
 
 // Snapshot payloads are transient RAM, never temporary files or durable state.
@@ -80,6 +82,8 @@ func (r *objectSubscriptionRegistry) removeLocked(sub *objectSubscription) {
 	}
 	r.count--
 	r.bytes -= sub.bytes
+	sub.memory.release()
+	sub.memory = nil
 }
 func (r *objectSubscriptionRegistry) closeSession(ws *wsSession) {
 	r.mu.Lock()
@@ -114,9 +118,13 @@ func (r *objectSubscriptionRegistry) add(sub *objectSubscription) error {
 	if conflict {
 		return fail(409, "subscription ID is awaiting resnapshot; unsubscribe before reusing it")
 	}
-	// Watch descriptors have no object-count quota: they live in indexed RAM
-	// maps until unsubscribe/disconnect. Existing request/connection admission
-	// and snapshot/journal byte budgets govern processing and retained payloads.
+	// Byte admission includes empty descriptors, indexes and deferred invalidations;
+	// neither a zero-byte snapshot nor a drained journal makes a watch free.
+	memory, err := r.reserveDescriptorLocked()
+	if err != nil {
+		return err
+	}
+	sub.memory = memory
 	if r.objects[sub.key] == nil {
 		r.objects[sub.key] = map[*objectSubscription]struct{}{}
 	}
@@ -224,7 +232,7 @@ func (r *objectSubscriptionRegistry) publishCaptured(key volume.Key, info volume
 			n = 0
 		}
 		cost := int(n) + 128
-		if sub.cursor == math.MaxUint64 || len(sub.journal) >= maxSubscriptionJournalEvents || sub.bytes+cost > maxSubscriptionEntryBytes || r.bytes+cost > maxSubscriptionJournalBytes {
+		if sub.cursor == math.MaxUint64 || len(sub.journal) >= maxSubscriptionJournalEvents || sub.bytes+cost > maxSubscriptionEntryBytes || r.retainedBytesLocked()+cost > maxSubscriptionJournalBytes {
 			u.Change = client.UpdateResyncRequired
 			n = 0
 		}
@@ -277,7 +285,7 @@ func (r *objectSubscriptionRegistry) publishCaptured(key volume.Key, info volume
 		}
 		// ACKs and other publications may have changed credits during capture.
 		cost = len(u.Data) + 128
-		if sub.cursor == math.MaxUint64 || len(sub.journal) >= maxSubscriptionJournalEvents || sub.bytes+cost > maxSubscriptionEntryBytes || r.bytes+cost > maxSubscriptionJournalBytes {
+		if sub.cursor == math.MaxUint64 || len(sub.journal) >= maxSubscriptionJournalEvents || sub.bytes+cost > maxSubscriptionEntryBytes || r.retainedBytesLocked()+cost > maxSubscriptionJournalBytes {
 			u.Change = client.UpdateResyncRequired
 			u.Data = nil
 			cost = 128

@@ -14,7 +14,7 @@ import (
 
 func TestSubscriptionRegistryHasNoWatchCountQuota(t *testing.T) {
 	s := &Server{}
-	const n = 65537
+	const n = 20000
 	const perSession = 1024
 	var sessions []*wsSession
 	var first *objectSubscription
