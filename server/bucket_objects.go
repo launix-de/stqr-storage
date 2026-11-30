@@ -640,6 +640,15 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 	if err != nil {
 		return volume.Result{}, err
 	}
+	// A deleting directed source must not acquire a late preimage behind its
+	// rebase inventory cursor. Existing-record confirmations return before this
+	// create-if-absent mutation path. Recheck under mutation admission so a
+	// request prepared before the deletion intent cannot bypass the boundary.
+	if opcode == cowRestoreOpcode && d.State == BucketDeleting {
+		if _, rebase := s.cowDeletionRebasePlan(d); rebase {
+			return volume.Result{}, fail(503, "COW deletion source cannot acquire new preimages")
+		}
+	}
 	// Native byte comparisons require READ as well as WRITE. Revalidate after
 	// taking the mutation lock; private frontend grants retain their S3 grant.
 	if opcode == 0x0108 {
