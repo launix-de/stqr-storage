@@ -65,6 +65,7 @@ type placementGroupImage struct {
 	filters   map[string]map[string]placementNodeFilter
 	versions  map[string]map[uint64]map[string]placementNodeFilter
 	masks     map[string]map[uint64]PlacementMask
+	pending   uint64
 	effective map[string]uint64
 }
 
@@ -164,6 +165,7 @@ func compilePlacementGroups(object placementGroupsObject) (*placementGroupImage,
 			return nil, err
 		}
 		if g.Desired != nil {
+			image.pending++
 			desired, err := normalizePlacementMask(*g.Desired)
 			if err != nil || desired.Version <= g.Effective.Version {
 				return nil, ErrBucketInvalid
@@ -204,6 +206,26 @@ func compilePlacementGroups(object placementGroupsObject) (*placementGroupImage,
 
 func (p *placementGroupImage) allows(group, node, vol string) bool {
 	return p.allowsVersion(group, 0, node, vol)
+}
+
+// The node must admit at least one possible volume. This is a mask check,
+// independent of transient liveness, measured free space or local striping.
+func (p *placementGroupImage) allowsNodeVersion(group string, version uint64, node string) bool {
+	if group == "" {
+		return true
+	}
+	if p == nil {
+		return false
+	}
+	if mask, ok := p.mask(group, version); ok && mask.NodeSelection == "all" {
+		return true
+	}
+	nodes := p.filters[group]
+	if version != 0 {
+		nodes = p.versions[group][version]
+	}
+	f, ok := nodes[node]
+	return ok && (f.mode != VolumesWhitelist || len(f.volumes) > 0)
 }
 
 func (p *placementGroupImage) allowsVersion(group string, version uint64, node, vol string) bool {

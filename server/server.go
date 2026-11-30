@@ -61,6 +61,9 @@ type Server struct {
 	volumes                map[string]*managedVolume
 	system                 *volume.Volume
 	buckets                *BucketCatalog
+	bucketGroupCounts      map[string]bucketGroupCount
+	pendingBucketPolicies  uint64
+	pendingBucketDeletions uint64
 	bucketMu               sync.RWMutex
 	bucketsByID            map[volume.ID]*Bucket
 	bucketsByName          map[string]*Bucket
@@ -112,9 +115,10 @@ type Server struct {
 	directory              atomic.Pointer[peerDirectoryImage]
 	placementGroups        atomic.Pointer[placementGroupImage]
 	accounts               atomic.Pointer[accountsIndex]
-	control                *controlRuntime // initialized before accepting control RPCs
-	lineageCreationProof   bool            // private draft: creator verified receipt semantics on every member
-	metadataPreview        bool            // isolated metadata draft; never owns data volumes
+	control                *controlRuntime    // initialized before accepting control RPCs
+	lineageCreationProof   bool               // private draft: creator verified receipt semantics on every member
+	admissionMembers       *client.Membership // immutable source membership for private metadata drafts
+	metadataPreview        bool               // isolated metadata draft; never owns data volumes
 	controller             *clusterController
 	currentSystem          atomic.Pointer[systemView]
 	placement              atomic.Pointer[placementImage]

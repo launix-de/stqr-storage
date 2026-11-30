@@ -288,7 +288,7 @@ func (c *clusterController) patches(membership client.Membership, descriptions [
 						seen[target.node] = true
 					}
 				}
-				if len(copies) == need && need > 1 {
+				if len(copies) > 0 && need > 1 {
 					copies[0].Role = 0
 					patch.Entries[0].Locations = copies
 				}

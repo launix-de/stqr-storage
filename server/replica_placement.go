@@ -7,26 +7,24 @@ import (
 )
 
 func (s *Server) requiredReplicas(p BucketPolicy, membership client.Membership) int {
+	return requiredReplicas(p, membership, s.placementGroups.Load())
+}
+
+func requiredReplicas(p BucketPolicy, membership client.Membership, groups *placementGroupImage) int {
 	if p.Redundancy.Mode != "replication" {
 		return 1
 	}
 	if p.PlacementMode != "everywhere" {
 		return int(p.Redundancy.Replicas)
 	}
-	mask, ok := s.placementGroups.Load().mask(p.PlacementGroup, p.PlacementMaskVersion)
+	_, ok := groups.mask(p.PlacementGroup, p.PlacementMaskVersion)
 	if !ok {
-		return len(membership.Members)
-	}
-	if mask.NodeSelection == "all" {
 		return len(membership.Members)
 	}
 	n := 0
 	for _, member := range membership.Members {
-		for _, node := range mask.Nodes {
-			if node.NodeID == member.ID.String() {
-				n++
-				break
-			}
+		if groups.allowsNodeVersion(p.PlacementGroup, p.PlacementMaskVersion, member.ID.String()) {
+			n++
 		}
 	}
 	return n
@@ -57,10 +55,10 @@ func (s *Server) replicaPolicyInPlace(d BucketDescription) bool {
 		return false
 	}
 	for _, entry := range entries {
-		if entry.State != 0 || len(entry.Locations) != need {
+		if entry.State != 0 || len(entry.Locations) < 2 || len(entry.Locations) > need {
 			return false
 		}
-		if !s.replicaSetSatisfies(goal, entry.Locations) {
+		if !s.replicaLocationsSatisfy(goal, entry.Locations) {
 			return false
 		}
 	}

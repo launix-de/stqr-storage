@@ -404,6 +404,9 @@ func decodeSystemView(root volume.ObjectID, load func(volume.ObjectID) ([]byte, 
 		}
 	}
 	view.placement, err = buildPlacement(view.patches)
+	if err == nil {
+		view.placement.prepareReplicationStatus(view)
+	}
 	if err != nil {
 		return nil, err
 	}

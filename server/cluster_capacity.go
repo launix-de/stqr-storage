@@ -146,6 +146,7 @@ func (s *Server) quotaCapacitySnapshotMode(ctx context.Context, id volume.ID, st
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	var used uint64
+	targetPolicy := DefaultBucketPolicy()
 	group := ""
 	maskVersion := uint64(0)
 	if id != (volume.ID{}) {
@@ -154,7 +155,11 @@ func (s *Server) quotaCapacitySnapshotMode(ctx context.Context, id volume.ID, st
 			return bucketQuotaCapacity{}, err
 		}
 		description := b.Describe()
-		group, maskVersion = description.Policy.PlacementGroup, description.Policy.PlacementMaskVersion
+		targetPolicy = description.Policy
+		if description.DesiredPolicy != nil {
+			targetPolicy = *description.DesiredPolicy
+		}
+		group, maskVersion = targetPolicy.PlacementGroup, targetPolicy.PlacementMaskVersion
 		accounting := description.Policy.Limits.Accounting
 		if len(selection) > 0 {
 			accounting = selection[0].Limits.Accounting
@@ -167,6 +172,7 @@ func (s *Server) quotaCapacitySnapshotMode(ctx context.Context, id volume.ID, st
 		}
 	}
 	if len(selection) > 0 {
+		targetPolicy = selection[0]
 		group, maskVersion = selection[0].PlacementGroup, selection[0].PlacementMaskVersion
 	}
 	shares, err := s.quotaPreviewShares(ctx, view, id)
@@ -185,6 +191,9 @@ func (s *Server) quotaCapacitySnapshotMode(ctx context.Context, id volume.ID, st
 	groups := s.placementGroups.Load()
 	var nodes []quotaNodeCapacity
 	for _, member := range view.manifest.Membership.Members {
+		if !groups.allowsNodeVersion(group, maskVersion, member.ID.String()) {
+			continue
+		}
 		image, known := images[member.ID]
 		if !known {
 			return bucketQuotaCapacity{}, fail(503, "volume statistics for a cluster member are not available")
@@ -216,5 +225,9 @@ func (s *Server) quotaCapacitySnapshotMode(ctx context.Context, id volume.ID, st
 	if s.currentSystem.Load() != view {
 		return bucketQuotaCapacity{}, fail(503, "cluster configuration changed during capacity measurement")
 	}
-	return quotaCapacity(nodes, strategy, used, guarantees), nil
+	copies := 1
+	if !physicalPool && targetPolicy.Limits.Accounting != "physical" {
+		copies = s.requiredReplicas(targetPolicy, view.manifest.Membership)
+	}
+	return quotaCapacity(nodes, strategy, used, guarantees, copies), nil
 }

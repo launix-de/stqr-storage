@@ -37,6 +37,8 @@ func (s *Server) initBuckets() error {
 		return fmt.Errorf("load bucket catalog: %w", err)
 	}
 	s.buckets = catalog
+	s.bucketGroupCounts = nil
+	s.pendingBucketPolicies, s.pendingBucketDeletions = 0, 0
 	s.bucketsByID = make(map[volume.ID]*Bucket)
 	s.bucketsByName = make(map[string]*Bucket)
 	for _, b := range loaded {
@@ -134,9 +136,11 @@ func (s *Server) publishBucket(d BucketDescription) {
 		if s.bucketsByName[old.Name] == b {
 			delete(s.bucketsByName, old.Name)
 		}
+		s.changeBucketGroupCounts(old, false)
 		b.setDescription(d)
 		b.mu.Unlock()
 	}
+	s.changeBucketGroupCounts(d, true)
 	if !d.DeletionComplete {
 		s.bucketsByName[d.Name] = b
 	}

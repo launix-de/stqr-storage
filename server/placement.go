@@ -21,12 +21,17 @@ type placementImage struct {
 	pins                             map[placementNodeKey][]client.ID
 	bounds                           map[client.ID][2]int
 	primaries                        map[client.ID]uint64
+	counters                         map[client.ID]placementBucketCounters
+	replication                      map[client.ID]bucketReplicationStatus
+	underreplicatedBuckets           uint64
+	failedRanges                     uint64
+	replicationGroups                map[string]groupReplicationStatus
 }
 
 type placementNodeKey struct{ bucket, node client.ID }
 
 func buildPlacement(patches []client.MapPatch) (*placementImage, error) {
-	image := &placementImage{pins: make(map[placementNodeKey][]client.ID), bounds: make(map[client.ID][2]int), primaries: make(map[client.ID]uint64)}
+	image := &placementImage{pins: make(map[placementNodeKey][]client.ID), bounds: make(map[client.ID][2]int), primaries: make(map[client.ID]uint64), counters: make(map[client.ID]placementBucketCounters)}
 	pinned := make(map[placementNodeKey]map[client.ID]bool)
 	type item struct {
 		bucket client.ID
@@ -86,6 +91,25 @@ func buildPlacement(patches []client.MapPatch) (*placementImage, error) {
 	at := len(entries) * placementHeaderBytes
 	for i, item := range entries {
 		r := item.entry
+		counters := image.counters[item.bucket]
+		if counters.copies == nil {
+			counters.copies = make(map[int]uint64)
+			counters.versions = make(map[uint64]uint64)
+		}
+		copies := 0
+		if r.State != 4 && r.State != 5 {
+			for _, loc := range r.Locations {
+				if loc.Role <= 1 {
+					copies++
+				}
+			}
+		}
+		counters.copies[copies]++
+		if int(r.State) < len(counters.states) {
+			counters.states[r.State]++
+		}
+		counters.versions[r.PolicyVersion]++
+		image.counters[item.bucket] = counters
 		span, exists := image.bounds[item.bucket]
 		if !exists {
 			span[0] = i

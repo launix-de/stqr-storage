@@ -235,6 +235,9 @@ func (s *Server) legacyStorageGroup(base BucketPolicy) (BucketPolicy, error) {
 		mask.Version = 1
 		mask.Storage = &policy
 	}
+	if err := s.admitPlacementReplication(mask); err != nil {
+		return base, err
+	}
 	standard, ok := image.mask(defaultPlacementGroup.String(), 0)
 	if ok && standard.Storage != nil && *standard.Storage == policy && mask.NodeSelection == "all" && standard.NodeSelection == "all" {
 		return s.policyForGroup(base, "", false)

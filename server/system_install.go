@@ -72,8 +72,11 @@ func (s *Server) installSystemAuthorityAttempt(view *systemView) error {
 	if s.bucketsByID == nil {
 		s.bucketsByID = make(map[volume.ID]*Bucket)
 	}
+	s.bucketGroupCounts = nil
+	s.pendingBucketPolicies, s.pendingBucketDeletions = 0, 0
 	names := make(map[string]*Bucket)
 	for _, d := range view.descriptions {
+		s.changeBucketGroupCounts(d, true)
 		id, _ := bucketID(d.ID)
 		b := s.bucketsByID[id]
 		if b == nil {

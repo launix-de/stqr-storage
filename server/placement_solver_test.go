@@ -200,3 +200,25 @@ func BenchmarkPlacementSolver(b *testing.B) {
 		})
 	}
 }
+
+func TestPlacementSolverPartialReplicaGenerationKeepsTarget(t *testing.T) {
+	bucket := client.ID{1}
+	resources := []placementResource{{Node: client.ID{1}, Capacity: 100, Free: 100}, {Node: client.ID{2}, Capacity: 100, Free: 100}}
+	options := []placementOption{{Range: 0, Volume: 0, Current: true, Existing: true}, {Range: 0, Volume: 1, Allocate: 10, Move: 10, Quota: 10}}
+	demands := []placementDemand{{Bucket: bucket, Copies: 3, MinimumCopies: 1}}
+	got := solvePlacement(demands, resources, options, nil)
+	if len(got.Assignments[0]) != 2 || len(got.Order) != 1 || len(got.Pending) != 1 || demands[0].Copies != 3 {
+		t.Fatal("partial replica generation lost target or runnable work", got)
+	}
+	resources = append(resources, placementResource{Node: client.ID{3}, Capacity: 100, Free: 100})
+	options = append(options, placementOption{Range: 0, Volume: 2, Allocate: 10, Move: 10, Quota: 10})
+	got = solvePlacement(demands, resources, options, nil)
+	if len(got.Assignments[0]) != 3 || len(got.Pending) != 0 {
+		t.Fatal("next generation did not fill missing replica", got)
+	}
+	// Actual allocation/quota budgets remain hard even for partial generations.
+	got = solvePlacement(demands, resources, options, map[client.ID]uint64{bucket: 10})
+	if len(got.Assignments[0]) != 2 || len(got.Pending) != 1 {
+		t.Fatal("partial generation ignored physical quota", got)
+	}
+}

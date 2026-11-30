@@ -348,7 +348,7 @@ func (r *rangeManager) buildPlacementTargetsAt(group string, descriptions []Buck
 		if d.DesiredPolicy != nil {
 			goal = *d.DesiredPolicy
 		}
-		demands[i] = placementDemand{Bucket: shape.bucket, Copies: shape.copies}
+		demands[i] = placementDemand{Bucket: shape.bucket, Copies: shape.copies, MinimumCopies: min(shape.copies, max(1, len(entry.Locations)))}
 		valid := len(entry.Locations) == shape.copies && s.replicaSetSatisfies(goal, entry.Locations)
 		unbound := len(entry.Locations) == 1 && entry.Locations[0].Volume == (client.ID{})
 		input.Unbound[i] = unbound
@@ -682,7 +682,7 @@ func (r *rangeManager) diffPlacementTarget(target placementTarget, before client
 			if err != nil {
 				return rangePlan{}, false
 			}
-			if target.shape.copies == 1 {
+			if len(target.locations) == 1 {
 				p.After.Entries[0].PolicyVersion = goal.Version
 			}
 			return p, p.validate() == nil
@@ -690,7 +690,7 @@ func (r *rangeManager) diffPlacementTarget(target placementTarget, before client
 		after := entry
 		after.OwnerEpoch++
 		after.Locations = next
-		if goal.Compression == d.Policy.Compression && r.server.replicaSetSatisfies(goal, next) {
+		if goal.Compression == d.Policy.Compression && len(next) >= len(target.locations) && r.server.replicaLocationsSatisfy(goal, next) {
 			after.PolicyVersion = goal.Version
 		}
 		p := rangePlan{Attempt: client.NewRequestID(), Before: before, After: before, Source: r.node, Target: loc.Node, Volume: volume.ID(loc.Volume), Moving: entry, Compression: bucketCodec(d.Policy), Physical: cost, ReplicaAdd: add, ReplicaRemove: remove, ReplicaPromote: promote, ReplicaRelocate: relocate}
