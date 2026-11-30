@@ -244,6 +244,31 @@ static void failed_owner_ready_peer(void) {
     puts("PARTIAL_ERROR_FAIRNESS_PASS EOF/timeout_ready_peer_same_sweep actual_failed_owner");
 }
 static void notified(void *arg){(*(unsigned *)arg)++;}
+/* Only the initial readable event is external. Subsequent finite sweeps must
+ * re-arm themselves even while another owner keeps reporting transport loss. */
+static void failed_owner_buffered_backlog(void) {
+    int a[2],b[2];stqr_client *c=one_owner(a);struct result failed={0},ready[3]={{0}};
+    struct sq_channel *ca=c->active,*cb=sq_alloc(sizeof(*cb));assert(cb);
+    assert(!socketpair(AF_UNIX,SOCK_STREAM,0,b));cb->socket=sq_alloc(sizeof(*cb->socket));assert(cb->socket);
+    cb->socket->fd=b[0];ca->next=cb;c->channel_count=2;
+    assert(!stqr_get_async(c,(stqr_object_id){{1}},completed,&failed));save_channel(c);
+    load_channel(c,cb);
+    for(unsigned i=0;i<3;i++) {
+        assert(!stqr_get_async(c,(stqr_object_id){{2}},completed,&ready[i]));
+        struct buf reply=response(request_id(b[1],0x100),"ready",0x100);
+        send_all(b[1],reply.p,reply.n);drop(&reply);
+    }
+    save_channel(c);load_channel(c,ca);assert(!shutdown(a[1],SHUT_WR));
+    unsigned wakes=1,turns=0;stqr_set_readable_handler(c,notified,&wakes);
+    while(wakes) {
+        wakes--;assert(++turns<=4);
+        assert(stqr_poll(c,0)==-ECONNRESET);
+    }
+    assert(turns==4&&atomic_load(&failed.called)==1);
+    for(unsigned i=0;i<3;i++)assert(atomic_load(&ready[i].called)==1&&!ready[i].error);
+    assert(!stqr_async_pending(c));stqr_close(c);close(a[1]);close(b[1]);
+    puts("PARTIAL_FAILED_OWNER_BACKLOG_PASS finite_event_driven_sweeps_no_idle_spin");
+}
 /* Supply an already negotiated replacement socket to the actual public finish
  * operation. Existing live-server tests separately cover HTTP/auth negotiation. */
 static void replace_owner(stqr_client *c,const stqr_request_owner *ticket,int fd) {
@@ -302,6 +327,6 @@ int main(int argc,char **argv)
     int require_fair=argc==2&&!strcmp(argv[1],"--require-fair"); assert(argc==1||require_fair);
     int fair=one_case(0);
     if(require_fair&&!fair){fputs("FAIL: ready owner B was blocked behind owner A partial frame\n",stderr);return 1;}
-    (void)one_case(1);assert(one_case(2));assert(one_case(3));partial_boundaries();fragments_and_controls();rejected_frames();failed_owner_ready_peer();multiple_failed_owners();inactivity_and_reuse();
+    (void)one_case(1);assert(one_case(2));assert(one_case(3));partial_boundaries();fragments_and_controls();rejected_frames();failed_owner_ready_peer();failed_owner_buffered_backlog();multiple_failed_owners();inactivity_and_reuse();
     puts("PARTIAL_OWNER_FRAME_PASS: owner progress, payloads and EOF callbacks exactly once"); return 0;
 }

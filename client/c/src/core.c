@@ -1441,6 +1441,11 @@ int stqr_poll(stqr_client *c,unsigned ms) {
             err=s->receive_error;c->failed_owner.client=c->scope_client;c->failed_owner.owner=s->owner_id;break;
         }
         if (!open&&!err) return -ENOTCONN;
+        /* Error reporting must not consume the only readable notification for
+         * healthy owners. Their next buffered frame still needs another finite
+         * sweep even while this failed owner is reconnecting. Idle error-only
+         * sweeps do not re-arm, so an offline owner cannot cause a busy loop. */
+        if(err && result && c->readable)c->readable(c->readable_arg);
         if (err || result || sq_now_ms()-start>=ms) return err?err:result;
         err=sq_pause(1); if (err) return err;
     }
