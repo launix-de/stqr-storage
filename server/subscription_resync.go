@@ -12,7 +12,7 @@ import (
 // the connection carrying independent object writes. The descriptor is retired
 // under the registry lock, and its existing wire-format RESYNC is retained here
 // until the sole socket writer sends it. Entries contain no object payload.
-// Active descriptors and retained notices share the session subscription limit.
+// One payload-free notice replaces each affected watch until delivery or close.
 // Lock order is registry -> mailbox; the writer never takes the registry lock.
 type subscriptionResyncMailbox struct {
 	mu       sync.Mutex
@@ -28,6 +28,7 @@ type subscriptionResyncNotice struct {
 	canceled bool // mailbox.mu, including notices already selected by the writer
 	selected bool
 	credit   *atomic.Int64
+	memory   *subscriptionMemoryCredit
 }
 
 func (q *subscriptionResyncMailbox) ready() <-chan struct{} {
@@ -51,22 +52,22 @@ func (q *subscriptionResyncMailbox) count() int {
 	return len(q.entries)
 }
 
-func (q *subscriptionResyncMailbox) put(id client.ID, wire []byte, credit *atomic.Int64) bool {
+func (q *subscriptionResyncMailbox) put(id client.ID, wire []byte, credit *atomic.Int64, memory *subscriptionMemoryCredit) bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.closed {
 		return false
 	}
-	if q.entries[id] != nil {
+	if old := q.entries[id]; old != nil {
+		if old.memory != memory {
+			memory.release()
+		}
 		return true
-	}
-	if q.retained >= maxSessionObjectSubscriptions {
-		return false
 	}
 	if q.entries == nil {
 		q.entries = make(map[client.ID]*subscriptionResyncNotice)
 	}
-	q.entries[id] = &subscriptionResyncNotice{id: id, wire: wire, credit: credit}
+	q.entries[id] = &subscriptionResyncNotice{id: id, wire: wire, credit: credit, memory: memory}
 	credit.Add(1)
 	q.retained++
 	if q.wake == nil {
@@ -138,15 +139,17 @@ func (q *subscriptionResyncMailbox) finish(entry *subscriptionResyncNotice) {
 	q.release(entry)
 }
 
-// mailbox.mu protects this one-shot release. Atomic accounting lets admission
-// preserve the global retention budget without a network writer taking the
-// registry mutex or publishers retaining any lock across socket output.
+// mailbox.mu protects this one-shot release. Atomic accounting tracks retained
+// notices without a network writer taking the registry mutex or publishers
+// retaining any lock across socket output.
 func (q *subscriptionResyncMailbox) release(entry *subscriptionResyncNotice) {
 	if entry.credit != nil {
 		entry.credit.Add(-1)
 		entry.credit = nil
 		q.retained--
 	}
+	entry.memory.release()
+	entry.memory = nil
 }
 
 func (ws *wsSession) writeSubscriptionResync(write func([]byte) bool) bool {
@@ -241,12 +244,13 @@ func (r *objectSubscriptionRegistry) deferResyncLocked(sub *objectSubscription, 
 		return false
 	}
 	wire := client.EncodeMessage(client.Message{Kind: client.Push, Opcode: client.ObjectUpdateMessage, ID: client.NewRequestID(), Body: body})
-	if !sub.ws.subscriptionResync.put(sub.id, wire, &r.resyncCount) {
-		// The active + pending admission limit makes this unreachable for a
-		// valid session. Never silently discard an invalidation if corrupted
-		// accounting or an unbounded fixture violates that invariant.
+	if !sub.ws.subscriptionResync.put(sub.id, wire, &r.resyncCount, sub.memory) {
+		// The session was already retired. Keep transport teardown idempotent;
+		// there is no live receiver to accept this invalidation.
 		sub.ws.close()
 		return false
 	}
+	// The notice now owns this credit, including cancellation after selection.
+	sub.memory = nil
 	return false
 }

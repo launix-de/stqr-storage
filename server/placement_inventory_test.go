@@ -33,7 +33,8 @@ func (p *placementReceiptProbe) ReadAt(data []byte, offset int64) (int, error) {
 		frames := runtime.CallersFrames(pcs[:runtime.Callers(2, pcs[:])])
 		for {
 			frame, more := frames.Next()
-			if strings.HasSuffix(frame.Function, ".loadDedupe") {
+			// ScanRequestRecords now decodes the located entry directly.
+			if strings.HasSuffix(frame.Function, ".dedupeAt") {
 				p.reads.Add(1)
 				p.once.Do(func() { close(p.entered); <-p.resume })
 				break
@@ -95,9 +96,10 @@ func TestPlacementInventoryYieldsVolumeToQueuedWriter(t *testing.T) {
 	var resume sync.Once
 	defer resume.Do(func() { close(probe.resume) })
 	probe.armed.Store(true)
+	var scanned atomic.Uint64
 	done := make(chan error, 1)
 	go func() {
-		err := scanRangeRequests(r.server.ctx, v, func(volume.RequestRecord) error { return nil })
+		err := scanRangeRequests(r.server.ctx, v, func(volume.RequestRecord) error { scanned.Add(1); return nil })
 		done <- err
 	}()
 	select {
@@ -135,7 +137,7 @@ func TestPlacementInventoryYieldsVolumeToQueuedWriter(t *testing.T) {
 	resume.Do(func() { close(probe.resume) })
 	select {
 	case reads := <-writer:
-		if reads > 512 {
+		if reads == 0 || reads > 512 {
 			t.Errorf("receipt census blocked writer through %d reads", reads)
 		}
 	case <-time.After(5 * time.Second):
@@ -149,6 +151,10 @@ func TestPlacementInventoryYieldsVolumeToQueuedWriter(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("inventory did not complete")
 	}
+	if scanned.Load() != 2048 || probe.reads.Load() < 2048 {
+		t.Fatal("inventory positive control did not decode every receipt", scanned.Load(), probe.reads.Load())
+	}
+
 }
 
 func TestPlacementEstimatesUseRAMWithoutIO(t *testing.T) {

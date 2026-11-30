@@ -6,10 +6,9 @@
 #include <linux/hashtable.h>
 #include <linux/kthread.h>
 #include <linux/slab.h>
-// Match the current server per-session subscription ceiling. Payload and entry
-// descriptors both consume metadata_cache_bytes; tiny inode sets must not thrash
-// merely because they exceed the old unrelated 512-entry cap.
-#define KS_CACHE_ENTRIES 2048
+/* Retained inode descriptors, raw snapshots and decoded directories share
+ * metadata_cache_bytes. Hash bucket count is unrelated to entry admission.
+ * SDK subscription bookkeeping is separately owned by the connection. */
 struct cached_inode {
 	struct hlist_node hash, subscription_hash;
 	struct list_head lru;
@@ -437,7 +436,7 @@ int ks_cache_get(struct ks_fs *f, stqr_object_id id, void **p, size_t *n, stqr_i
 	}
 	for (;;) {
 		mutex_lock(&c->lock);
-		e = (c->count >= KS_CACHE_ENTRIES || sizeof(*e) > c->fs->cache_budget - c->bytes)
+		e = (sizeof(*e) > c->fs->cache_budget - c->bytes)
 			? list_first_entry(&c->lru, struct cached_inode, lru)
 			: NULL;
 		/* Overlay namespace proofs depend on this one subscription. Evicting
@@ -457,7 +456,8 @@ int ks_cache_get(struct ks_fs *f, stqr_object_id id, void **p, size_t *n, stqr_i
 	}
 	e = kzalloc(sizeof(*e), GFP_NOFS);
 	if (!e) {
-		err = -ENOMEM;
+		/* Cache allocation is optional; the caller can perform an uncached read. */
+		err = -ENODATA;
 		goto out;
 	}
 	e->id = id;

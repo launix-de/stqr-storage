@@ -124,7 +124,7 @@ func (v *Volume) visibleRegion(off uint64, n int) ([]byte, int, bool, error) {
 	}
 	page, at := off/PageSize*PageSize, int(off%PageSize)
 	if v.overlay != nil {
-		data, err := v.overlay.page(page)
+		data, err := v.overlay.readOnlyPage(page)
 		if err != nil {
 			return nil, 0, false, err
 		}

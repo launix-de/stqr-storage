@@ -4,6 +4,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"io"
 	"net"
@@ -35,6 +36,25 @@ func (b *blockedCensusIO) ReadAt(p []byte, off int64) (int, error) {
 	}
 	return n, err
 }
+
+// canonicalWarmupFixture selects the legacy canonical+sidecar recovery path
+// deliberately. Ordinary graceful Close now also writes an optional native cut
+// carrying aggregate facts, so removing just the sidecar is not a cold fixture.
+// This barrier and disabling the optional node token are test setup only; the
+// ordinary writeback/epoch lifecycle is covered by its own restart tests.
+func canonicalWarmupFixture(t *testing.T, s *Server) {
+	t.Helper()
+	for _, v := range s.quotaVolumes() {
+		if err := v.Sync(); err != nil {
+			t.Fatal(err)
+		}
+		if !v.IsDurableThrough(v.Stats().Generation) {
+			t.Fatal("fixture is not canonical/durable")
+		}
+	}
+	s.writeEpochReady = false
+}
+
 func warmupFixture(t *testing.T) (string, client.ID, client.ObjectID, string, string) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "node.yaml")
@@ -57,6 +77,7 @@ func warmupFixture(t *testing.T) (string, client.ID, client.ObjectID, string, st
 	}
 	c.Close()
 	accountingDir := d.node.accountingDir
+	canonicalWarmupFixture(t, d.node)
 	d.close()
 	// A legacy/unclean deployment may lack this derived sidecar. Its absence
 	// must not prevent the real daemon listener from becoming available.
@@ -229,6 +250,7 @@ func TestStorageWarmupCacheHitAndExactCounters(t *testing.T) {
 		t.Fatal("inexact restored counters", wantLogical, wantPhysical, wantObjects)
 	}
 	dir := s.accountingDir
+	canonicalWarmupFixture(t, s)
 	if err = s.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -236,12 +258,30 @@ func TestStorageWarmupCacheHitAndExactCounters(t *testing.T) {
 	if err != nil || len(files) == 0 {
 		t.Fatal("no derived checkpoint sidecar", err)
 	}
+	for _, file := range files {
+		raw, e := os.ReadFile(filepath.Join(dir, file.Name()))
+		if e != nil {
+			t.Fatal(e)
+		}
+		if len(raw) < 136 || string(raw[:8]) != "STQRAC02" {
+			t.Fatal("fixture lacks current exact range cache", file.Name())
+		}
+		digest := sha256.Sum256(raw[:len(raw)-32])
+		if !bytes.Equal(digest[:], raw[len(raw)-32:]) {
+			t.Fatal("invalid fixture cache checksum")
+		}
+	}
 	var recordReads atomic.Uint64
 	s, err = Open(Options{ConfigPath: path, manualRanges: true, wrapDataVolumeIO: func(v volume.VolumeIO) volume.VolumeIO { return &countCensusIO{VolumeIO: v, records: &recordReads} }})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer s.Close()
+	for _, v := range s.quotaVolumes() {
+		if _, restored := v.RestoredWritebackFact(); restored {
+			t.Fatal("cache-hit fixture used optional native cut instead of canonical sidecar")
+		}
+	}
 	if err = s.WaitStorageReady(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -385,6 +425,7 @@ func TestStorageWarmupReplaysSourceFenceBeforeReads(t *testing.T) {
 	}
 	r.mu.Unlock()
 	dir := s.accountingDir
+	canonicalWarmupFixture(t, s)
 	if e := s.Close(); err == nil {
 		err = e
 	}

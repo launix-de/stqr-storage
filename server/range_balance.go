@@ -30,6 +30,30 @@ func lazyFreeWatermarks(capacity, free uint64, poolCapacity, poolFree uint64) (u
 // Scheduling hints only: restarts may forget headroom targets, never ownership.
 // Once below the start watermark, continue until the goal is reached, even
 // after crossing the start watermark again. Ordinary writes do not start it.
+// A goal belongs to the policy pool whose remaining capacity justified it.
+// Another PG/mask/class query must not clear that latch. This identity excludes
+// changing samples, forecasts and object IDs; only current policy pools persist.
+type capacityPolicyPool struct {
+	group, strategy string
+	version         uint64
+}
+
+func capacityPoolForPolicy(policy BucketPolicy) capacityPolicyPool {
+	return capacityPolicyPool{policy.PlacementGroup, policy.StorageStrategy, policy.PlacementMaskVersion}
+}
+
+type capacityGoalKey struct {
+	pool   capacityPolicyPool
+	volume volume.ID
+}
+
+func capacityGoalScope(policies []BucketPolicy) capacityPolicyPool {
+	if len(policies) == 0 {
+		return capacityPolicyPool{}
+	}
+	return capacityPoolForPolicy(policies[0])
+}
+
 type capacityGoal struct {
 	target uint64
 	boot   client.ID
@@ -66,7 +90,7 @@ func (g *capacityGoal) observe(v rangeDestination, poolCapacity, poolFree, forec
 	return g.target - v.free
 }
 
-func (r *rangeManager) capacityNeed(v rangeDestination, destinations []rangeDestination) uint64 {
+func (r *rangeManager) capacityNeed(v rangeDestination, destinations []rangeDestination, policies ...BucketPolicy) uint64 {
 	var total, free uint64
 	for _, d := range destinations {
 		if d.volume.Class == v.volume.Class {
@@ -78,20 +102,20 @@ func (r *rangeManager) capacityNeed(v rangeDestination, destinations []rangeDest
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.capacityGoals == nil {
-		r.capacityGoals = make(map[volume.ID]*capacityGoal)
+		r.capacityGoals = make(map[capacityGoalKey]*capacityGoal)
 	}
-	id := volume.ID(v.volume.ID)
-	g := r.capacityGoals[id]
+	key := capacityGoalKey{capacityGoalScope(policies), volume.ID(v.volume.ID)}
+	g := r.capacityGoals[key]
 	if g == nil {
 		g = &capacityGoal{}
-		r.capacityGoals[id] = g
+		r.capacityGoals[key] = g
 	}
 	return g.observe(v, total, free, forecast)
 }
 
 // Evaluate a whole candidate pool once, rather than summing the same pool for
 // every range/replica. The resulting thresholds are advisory placement input.
-func (r *rangeManager) capacityNeeds(destinations []rangeDestination) map[client.ID]uint64 {
+func (r *rangeManager) capacityNeeds(destinations []rangeDestination, policies ...BucketPolicy) map[client.ID]uint64 {
 	type totals struct{ capacity, free uint64 }
 	pools := make(map[uint8]totals)
 	for _, d := range destinations {
@@ -108,15 +132,15 @@ func (r *rangeManager) capacityNeeds(destinations []rangeDestination) map[client
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.capacityGoals == nil {
-		r.capacityGoals = make(map[volume.ID]*capacityGoal)
+		r.capacityGoals = make(map[capacityGoalKey]*capacityGoal)
 	}
 	needs := make(map[client.ID]uint64, len(destinations))
 	for _, d := range destinations {
-		id := volume.ID(d.volume.ID)
-		g := r.capacityGoals[id]
+		key := capacityGoalKey{capacityGoalScope(policies), volume.ID(d.volume.ID)}
+		g := r.capacityGoals[key]
 		if g == nil {
 			g = &capacityGoal{}
-			r.capacityGoals[id] = g
+			r.capacityGoals[key] = g
 		}
 		pool := pools[d.volume.Class]
 		needs[d.volume.ID] = g.observe(d, pool.capacity, pool.free, forecasts[d.volume.ID])
@@ -156,7 +180,7 @@ func (r *rangeManager) planLazyCapacity(d BucketDescription, before client.MapPa
 			if candidate.node != r.node || candidate.volume.ID != client.ID(id) {
 				continue
 			}
-			deficit := r.capacityNeed(candidate, destinations)
+			deficit := r.capacityNeed(candidate, destinations, d.Policy)
 			if deficit > need {
 				hot, need = id, deficit
 				targetFraction = float64(addCapacity(candidate.free, deficit)) / float64(candidate.capacity)
@@ -227,4 +251,15 @@ func (r *rangeManager) planLazyCapacity(d BucketDescription, before client.MapPa
 		}
 	}
 	return best, known
+}
+
+// Caller holds r.mu. Retain current/desired policy pools only, independently of
+// their samples; departed groups, retired masks and removed volumes leave no
+// history. Offline inventory may forget advisory goals, never ownership.
+func (r *rangeManager) pruneCapacityGoalsLocked(pools map[capacityPolicyPool]bool, volumes map[volume.ID]bool) {
+	for key := range r.capacityGoals {
+		if !pools[key.pool] || !volumes[key.volume] {
+			delete(r.capacityGoals, key)
+		}
+	}
 }

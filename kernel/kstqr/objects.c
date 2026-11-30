@@ -41,34 +41,59 @@ static bool nullid(stqr_object_id id)
 }
 /* A single owner connection can carry many requests. Only encoding/framing
  * holds rpc->lock; reply callbacks complete independent callers and folios. */
+static int ks_reconnect_owner_wait(struct ks_fs *,struct ks_rpc *,const stqr_request_owner *);
+static void ks_rpc_readable(void *);
+/* Reauthentication may wait for an offline owner. Keep the receiver runnable
+ * so the same client's healthy owner sockets still complete independently. */
+static void ks_rpc_reconnect(struct work_struct *work)
+{
+    struct ks_rpc *rpc=container_of(work,struct ks_rpc,reconnect);
+    mutex_lock(&rpc->lock);
+    stqr_request_owner owner=rpc->reconnect_owner;
+    if(!rpc->reconnect_stopping&&rpc->fs&&!READ_ONCE(rpc->fs->stopping))
+        ks_reconnect_owner_wait(rpc->fs,rpc,&owner);
+    rpc->reconnect_scheduled=false;
+    mutex_unlock(&rpc->lock);
+}
 static void ks_rpc_receive(struct work_struct *work)
 {
 	struct ks_rpc *rpc = container_of(work, struct ks_rpc, receive);
 	int result;
 	mutex_lock(&rpc->lock);
-	do {
-		result = rpc->client ? stqr_poll(rpc->client, 0) : 0;
-	} while (result > 0);
-    /* Socket loss also removes subscription coverage. Reconnect from this
-     * existing event worker so an idle mmap can regain coverage without a new
-     * application read and without introducing another socket or polling loop. */
-    if(result<0 && rpc->fs && !READ_ONCE(rpc->fs->stopping))
-    {
+    if(rpc->reconnect_stopping){mutex_unlock(&rpc->lock);return;}
+    /* One sweep processes at most one complete frame per live owner. A busy
+     * reply/update stream must not retain framing until every socket is quiet. */
+    result = rpc->client ? stqr_poll(rpc->client, 0) : 0;
+    /* The ticket belongs to the actual failed socket, not mutable active.
+     * One existing workqueue job owns it until completion; repeated failure
+     * callbacks cannot replace that ticket while its dial is in progress. */
+    if(result<0 && rpc->fs && !rpc->reconnect_stopping &&
+       !READ_ONCE(rpc->fs->stopping) && !rpc->reconnect_scheduled &&
+       !stqr_failed_owner(rpc->client,&rpc->reconnect_owner)) {
         rpc->reconnect_epoch++;
-        ks_reconnect_wait(rpc->fs,rpc->client);
+        rpc->reconnect_scheduled=true;
+        ks_queue_fence_work(&rpc->reconnect);
     }
 	mutex_unlock(&rpc->lock);
+    /* Readable is edge-triggered. Continue buffered progress even if no new
+     * socket callback arrives, after yielding framing to independent callers.
+     * Stop disables readable scheduling before cancel_work_sync drains us. */
+    if(result>0)ks_rpc_readable(rpc);
 }
 static void ks_rpc_readable(void *arg)
 {
 	struct ks_rpc *rpc = arg;
-	ks_queue_fence_work(&rpc->receive);
+	if(READ_ONCE(rpc->receive_started)&&!READ_ONCE(rpc->reconnect_stopping))
+        ks_queue_fence_work(&rpc->receive);
 }
 void ks_rpc_start(struct ks_rpc *rpc,struct ks_fs *fs)
 {
     rpc->fs=fs;
 	stqr_set_accepted_references(rpc->client,1);
+    rpc->client->nonblocking_owners=fs!=NULL;
     INIT_WORK(&rpc->receive, ks_rpc_receive);
+    INIT_WORK(&rpc->reconnect,ks_rpc_reconnect);
+    rpc->reconnect_scheduled=rpc->reconnect_stopping=false;
 	rpc->receive_started = true;
 	stqr_set_readable_handler(rpc->client, ks_rpc_readable, rpc);
 	ks_rpc_readable(rpc);
@@ -78,12 +103,16 @@ void ks_rpc_stop(struct ks_rpc *rpc)
 	if (!rpc->receive_started)
 		return;
 	mutex_lock(&rpc->lock);
+    rpc->reconnect_stopping=true;
+    rpc->receive_started=false;
 	stqr_set_readable_handler(rpc->client, NULL, NULL);
 	mutex_unlock(&rpc->lock);
 	cancel_work_sync(&rpc->receive);
-	rpc->receive_started = false;
+    cancel_work_sync(&rpc->reconnect);
 }
 struct ks_async_result {
+    stqr_client *client;
+    stqr_request_owner owner;
 	struct completion done;
 	int error, status;
 	void *data;
@@ -94,7 +123,8 @@ static void ks_async_completed(void *arg, int error, int status, void *data,
 			       size_t length, const stqr_info *info)
 {
 	struct ks_async_result *result = arg;
-	result->error = error;
+	if(result->client)stqr_completion_owner(result->client,&result->owner);
+    result->error = error;
 	result->status = status;
 	result->data = data;
 	result->length = length;
@@ -125,6 +155,7 @@ bool ks_transport_retryable(stqr_client *client, int err)
 	case -ENETUNREACH:
 	case -ENETDOWN:
 	case -EINPROGRESS:
+    case -ENOBUFS:
 		return true;
 	case -EAGAIN:
 		return stqr_status(client) == 0 || stqr_status(client) == 503;
@@ -132,28 +163,42 @@ bool ks_transport_retryable(stqr_client *client, int err)
 		return false;
 	}
 }
-int ks_reconnect_wait(struct ks_fs *f, stqr_client *client)
+/* Entry/return holds framing. Socket deadlines and retry waits belong to a
+ * private owner dial, never the shared client lock or another healthy owner. */
+static int ks_reconnect_owner_wait(struct ks_fs *f,struct ks_rpc *rpc,const stqr_request_owner *owner)
 {
-	unsigned pause = 20;
-	for (;;) {
-		int err;
-		if (READ_ONCE(f->stopping))
-			return -ESHUTDOWN;
-		if (fatal_signal_pending(current))
-			return -EINTR;
-		err = stqr_reconnect(client);
-        if(!err) {
-            /* A foreground request may win the reconnect race against the
-             * receiver. Restore coverage in either path while framing is held. */
-            if (client == f->rpc[0].client)
-                ks_cache_reconnected(f);
-            return 0;
+    stqr_client *client=rpc->client;
+    unsigned pause=20;
+    for(;;){
+        stqr_owner_reconnect *attempt=NULL;
+        int err;
+        if(READ_ONCE(f->stopping)||rpc->reconnect_stopping)return -ESHUTDOWN;
+        if(fatal_signal_pending(current))return -EINTR;
+        err=stqr_owner_reconnect_begin(client,owner,&attempt);
+        if(!err&&!attempt)return 0;
+        if(!err){
+            mutex_unlock(&rpc->lock);
+            err=stqr_owner_reconnect_wait(attempt);
+            mutex_lock(&rpc->lock);
+            if(READ_ONCE(f->stopping)||rpc->reconnect_stopping){stqr_owner_reconnect_cancel(attempt);return -ESHUTDOWN;}
+            /* finish disposes the independent dial on every path. */
+            err=stqr_owner_reconnect_finish(client,attempt);
+            if(!err){if(client==f->rpc[0].client)ks_cache_reconnected(f);return 0;}
         }
-		if (!ks_transport_retryable(client, err))
-			return err;
-		msleep(pause);
-		pause = min(pause * 2, 1000U);
-	}
+        if(!ks_transport_retryable(client,err))return err;
+        mutex_unlock(&rpc->lock);
+        msleep(pause);
+        mutex_lock(&rpc->lock);
+        pause=min(pause*2,1000U);
+    }
+}
+int ks_reconnect_wait(struct ks_fs *f,stqr_client *client)
+{
+    struct ks_rpc *rpc=NULL;stqr_request_owner owner={0};
+    for(unsigned i=0;i<KS_RPC_SLOTS;i++)if(f->rpc[i].client==client){rpc=&f->rpc[i];break;}
+    if(!rpc)return -EINVAL;
+    if(stqr_failed_owner(client,&owner)&&stqr_current_owner(client,&owner))return -ENOTCONN;
+    return ks_reconnect_owner_wait(f,rpc,&owner);
 }
 /* Software contract: a completed 503 rejects just this request, not the
  * transport. Retry it with the same identity after yielding outside framing.
@@ -170,7 +215,7 @@ int ks_rpc_retry(struct ks_fs *f, struct ks_rpc *rpc, u64 epoch, int status)
         return -EINTR;
     /* Synchronous SDK entry can reject an already closed socket before
      * replacing its previous status. Such a stale503 is transport loss. */
-    if (status == 503 && rpc->client && rpc->client->socket) {
+    if (status == -ENOBUFS || (status == 503 && rpc->client && rpc->client->socket)) {
         mutex_unlock(&rpc->lock);
         msleep(50);
         mutex_lock(&rpc->lock);
@@ -191,7 +236,7 @@ int ks_bucket_space(struct ks_fs *f, stqr_space *space)
 	int err;
 	mutex_lock(&rpc->lock);
 	for (;;) {
-		struct ks_async_result result = {0};
+		struct ks_async_result result = {.client=rpc->client};
 		u64 epoch = rpc->reconnect_epoch;
 		int status = 0;
 		init_completion(&result.done);
@@ -204,10 +249,11 @@ int ks_bucket_space(struct ks_fs *f, stqr_space *space)
 		}
 		sq_free(result.data);
 		mutex_lock(&rpc->lock);
+        if(result.owner.owner)rpc->client->failed_owner=result.owner;
 		if (!(err == -EAGAIN ? (status == 0 || status == 503) :
 					ks_transport_retryable(NULL, err)))
 			break;
-		err = ks_rpc_retry(f, rpc, epoch, status);
+		err = ks_rpc_retry(f, rpc, epoch, err==-ENOBUFS?-ENOBUFS:status);
 		if (err)
 			break;
 	}
@@ -215,7 +261,8 @@ int ks_bucket_space(struct ks_fs *f, stqr_space *space)
 	return err;
 }
 
-int ks_object_reference(struct ks_fs *f, stqr_object_id id, stqr_id token, unsigned action)
+static int ks_object_reference_retry(struct ks_fs *f, stqr_object_id id, stqr_id token,
+				     unsigned action, bool auth_retry)
 {
 	struct ks_rpc *rpc = ks_rpc_lock(f, id);
 	int (*operation)(stqr_client *, stqr_object_id, stqr_id);
@@ -229,16 +276,16 @@ int ks_object_reference(struct ks_fs *f, stqr_object_id id, stqr_id token, unsig
 	case 5: operation = stqr_object_unpin_dependency; break;
 	default: mutex_unlock(&rpc->lock); return -EINVAL;
 	}
-	bool auth_retry = false;
 	for (;;) {
         u64 epoch = rpc->reconnect_epoch;
         int status = 0;
 		if(rpc->receive_started) {
-            struct ks_async_result result={0};init_completion(&result.done);
+            struct ks_async_result result={.client=rpc->client};init_completion(&result.done);
             err=stqr_object_reference_async(rpc->client,id,token,action,ks_async_completed,&result);
             mutex_unlock(&rpc->lock);
             if(!err){wait_for_completion(&result.done);err=result.error;status=result.status;}
             sq_free(result.data);mutex_lock(&rpc->lock);
+            if(result.owner.owner)rpc->client->failed_owner=result.owner;
         }else { err = operation(rpc->client, id, token); status = stqr_status(rpc->client); }
         /* Reference status 429 reports global/account table capacity. Expose ENFILE
          * to VFS for this operation only. Remap only the SDK's server-status
@@ -253,12 +300,92 @@ int ks_object_reference(struct ks_fs *f, stqr_object_id id, stqr_id token, unsig
 			break;
 		/* Tokens are idempotent across reconnect; only an explicit kernel
          * sync promises their persistence across server restart. */
-		err = ks_rpc_retry(f, rpc, epoch, status);
+		err = ks_rpc_retry(f, rpc, epoch, err==-ENOBUFS?-ENOBUFS:status);
 		if (err)
 			break;
 	}
 	mutex_unlock(&rpc->lock);
 	return err;
+}
+int ks_object_reference(struct ks_fs *f, stqr_object_id id, stqr_id token, unsigned action)
+{
+	return ks_object_reference_retry(f, id, token, action, false);
+}
+/* These are independent namespace clients, not a transaction. Submit every
+ * initial request before joining any callback; the two owned stack completions
+ * remain live until BOTH admitted requests finish, including partial failure.
+ * NULL skips a namespace. Every outcome is returned independently to VFS. */
+void ks_object_reference_pair(struct ks_fs *first, stqr_id first_token, struct ks_fs *second,
+			      stqr_id second_token, stqr_object_id id, unsigned action,
+			      int outcome[2])
+{
+	struct {
+		struct ks_fs *fs;
+		struct ks_rpc *rpc;
+		struct ks_async_result result;
+		stqr_id token;
+		u64 epoch;
+		int error, status;
+		bool submitted, legacy;
+	} jobs[2] = {{.fs = first, .token = first_token}, {.fs = second, .token = second_token}};
+	for (unsigned i = 0; i < 2; i++) {
+		outcome[i] = 0;
+		if (!jobs[i].fs)
+			continue;
+		if (action > 5) {
+			jobs[i].error = -EINVAL;
+			continue;
+		}
+		jobs[i].rpc = ks_rpc_lock(jobs[i].fs, id);
+		jobs[i].epoch = jobs[i].rpc->reconnect_epoch;
+		jobs[i].result.client = jobs[i].rpc->client;
+		init_completion(&jobs[i].result.done);
+		if (jobs[i].rpc->receive_started) {
+			jobs[i].error = stqr_object_reference_async(
+			    jobs[i].rpc->client, id, jobs[i].token, action, ks_async_completed,
+			    &jobs[i].result);
+			jobs[i].submitted = !jobs[i].error;
+			if (jobs[i].error)
+				stqr_failed_owner(jobs[i].rpc->client, &jobs[i].result.owner);
+		} else
+			jobs[i].legacy = true;
+		mutex_unlock(&jobs[i].rpc->lock);
+	}
+	/* No retry or legacy wait may strand the other admitted callback. A fatal
+	 * signal cannot authorize returning while its stack argument is still used. */
+	for (unsigned i = 0; i < 2; i++)
+		if (jobs[i].submitted) {
+			wait_for_completion(&jobs[i].result.done);
+			jobs[i].error = jobs[i].result.error;
+			jobs[i].status = jobs[i].result.status;
+			sq_free(jobs[i].result.data);
+		}
+	for (unsigned i = 0; i < 2; i++) {
+		int err = jobs[i].error, status = jobs[i].status;
+		if (!jobs[i].fs)
+			continue;
+		if (jobs[i].legacy) {
+			outcome[i] = ks_object_reference(jobs[i].fs, id, jobs[i].token, action);
+			continue;
+		}
+		if (err == -EREMOTEIO && status == 429)
+			err = -ENFILE;
+		if (err == -EACCES || (err == -EAGAIN ? (status == 0 || status == 503)
+						      : ks_transport_retryable(NULL, err))) {
+			struct ks_rpc *rpc = jobs[i].rpc;
+			mutex_lock(&rpc->lock);
+			if (jobs[i].result.owner.owner)
+				rpc->client->failed_owner = jobs[i].result.owner;
+			int retry = ks_rpc_retry(jobs[i].fs, rpc, jobs[i].epoch,
+						 err == -ENOBUFS ? -ENOBUFS : status);
+			mutex_unlock(&rpc->lock);
+			if (!retry)
+				retry = ks_object_reference_retry(jobs[i].fs, id, jobs[i].token,
+								  action, err == -EACCES);
+			err = retry;
+		}
+		outcome[i] = err;
+	}
 }
 static int get_object_locked(struct ks_fs *f, struct ks_rpc *rpc, stqr_object_id id,
 			     void **p, size_t *n, stqr_info *info)
@@ -288,6 +415,7 @@ static int get_object(struct ks_fs *f, stqr_object_id id, void **p, size_t *n, s
 		struct ks_async_result result = {0};
 		init_completion(&result.done);
 		rpc = ks_rpc_lock(f, id);
+        result.client=rpc->client;
         epoch = rpc->reconnect_epoch;
 		if (!rpc->receive_started) {
 			err = get_object_locked(f, rpc, id, p, n, info);
@@ -308,7 +436,8 @@ static int get_object(struct ks_fs *f, stqr_object_id id, void **p, size_t *n, s
 		if (!(err==-EAGAIN ? (result.status==0||result.status==503) :
               ks_transport_retryable(NULL,err)))return err;
 		mutex_lock(&rpc->lock);
-		err = ks_rpc_retry(f, rpc, epoch, result.status);
+        if(result.owner.owner)rpc->client->failed_owner=result.owner;
+		err = ks_rpc_retry(f, rpc, epoch, err==-ENOBUFS?-ENOBUFS:result.status);
 		mutex_unlock(&rpc->lock);
 		if (err)
 			return err;
@@ -346,7 +475,7 @@ static int cas_object(struct ks_fs *f, stqr_object_id id, const void *p, size_t 
         u64 epoch = rpc->reconnect_epoch;
         status = 0;
 		if (rpc->receive_started) {
-            struct ks_async_result result = {0};
+            struct ks_async_result result = {.client=rpc->client};
             init_completion(&result.done);
             memset(&completed_scope, 0, sizeof(completed_scope));
             err = stqr_cas_scoped_async(rpc->client, id, 1, 0, expected, expected_size,
@@ -355,27 +484,29 @@ static int cas_object(struct ks_fs *f, stqr_object_id id, const void *p, size_t 
             if (!err) { wait_for_completion(&result.done); err = result.error; info = result.info; status=result.status; }
             sq_free(result.data);
             mutex_lock(&rpc->lock);
+            if(result.owner.owner)rpc->client->failed_owner=result.owner;
         } else {
             err = stqr_cas(rpc->client, id, 1, 0, expected, expected_size, p, n, &o, &info);
             status=stqr_status(rpc->client);
         }
-		if (replayed && f->references && err == -EAGAIN && status == 412) {
-			void *observed = NULL;
-			size_t size = 0;
-			int check = get_object_locked(f, rpc, id, &observed, &size, &info);
-			/* Modern peers need no native CAS history. Resolve an uncertain
-			 * retry only by its exact after-image, never by replaying an entire
-			 * filesystem append against a newer inode snapshot. */
-			err = !check && size == n && !memcmp(observed, p, n) ? 0 : -EIO;
-			sq_free(observed);
-			break;
-		}
+        if(replayed && f->references && err==-EAGAIN && status==412 && stqr_uncertain_pending(rpc->client)) {
+            struct ks_async_result result={.client=rpc->client};
+            init_completion(&result.done);
+            err=stqr_reconcile_cas_async(rpc->client,o.request_id,ks_async_completed,&result);
+            if(err==-ENOENT){err=-EAGAIN;break;}
+            mutex_unlock(&rpc->lock);
+            if(!err){wait_for_completion(&result.done);err=result.error;status=result.status;info=result.info;}
+            sq_free(result.data);
+            mutex_lock(&rpc->lock);
+            if(result.owner.owner)rpc->client->failed_owner=result.owner;
+            if(!err)break;
+        }
 		if (err == -EACCES && !auth_retry)
 			auth_retry = true;
 		else if (!(err==-EAGAIN ? (status==0||status==503) : ks_transport_retryable(NULL,err)))
 			break;
 		// Retain the same request identity throughout a temporary outage.
-		err = ks_rpc_retry(f, rpc, epoch, status);
+		err = ks_rpc_retry(f, rpc, epoch, err==-ENOBUFS?-ENOBUFS:status);
 		if (err)
 			break;
 		if (status != 503)
@@ -391,7 +522,7 @@ static int cas_object(struct ks_fs *f, stqr_object_id id, const void *p, size_t 
 static int ks_delete_locked(struct ks_rpc *rpc, stqr_object_id id,
                             const stqr_options *opt, int *status)
 {
-    struct ks_async_result result = {0};
+    struct ks_async_result result = {.client=rpc->client};
     stqr_options accepted = *opt;
     int err;
     accepted.accepted = 1;
@@ -415,6 +546,8 @@ static int ks_delete_locked(struct ks_rpc *rpc, stqr_object_id id,
     }
     sq_free(result.data);
     mutex_lock(&rpc->lock);
+    if(result.owner.owner)rpc->client->failed_owner=result.owner;
+    if(err==-ENOBUFS&&status)*status=-ENOBUFS;
     return err;
 }
 static int immutable(struct ks_fs *f, const void *p, size_t n, stqr_object_id *id)
@@ -1137,6 +1270,7 @@ static int range_read_submit(struct ks_range_read *job)
 	job->pending = false;
 	memset(&job->result, 0, sizeof(job->result));
 	init_completion(&job->result.done);
+    job->result.client=rpc->client;
 	if (rpc->receive_started) {
 		err = stqr_get_range_async(rpc->client, job->id, job->offset, job->length,
 					   ks_async_completed, &job->result);
@@ -1263,7 +1397,8 @@ static int range_read_finish(struct ks_range_read *jobs, unsigned count)
 					retry_owner = false;
 			if (retry_owner) {
 				mutex_lock(&job->rpc->lock);
-				err = ks_rpc_retry(job->store, job->rpc, job->epoch, job->result.status);
+				if(job->result.owner.owner)job->rpc->client->failed_owner=job->result.owner;
+                err = ks_rpc_retry(job->store, job->rpc, job->epoch, job->result.status);
 				mutex_unlock(&job->rpc->lock);
 				if (err)
 					goto out;
@@ -1919,20 +2054,58 @@ static int entry_cmp(const void *a, const void *b)
 {
 	return strcmp(((const struct ks_entry *)a)->name, ((const struct ks_entry *)b)->name);
 }
+/* Extended directory links are the parent-CAS-protected 2 + subdirectory count.
+ * Older records (including metadata-only upgrades) use links == 1: only those
+ * require the existing child census before their first namespace publication.
+ * The affected child kinds are already captured by each namespace operation;
+ * unrelated children cannot change kind during their object lifetime. */
+static int directory_links(struct ks_fs *f, struct ks_node *node,
+			   const struct ks_entry *e, size_t n, int delta)
+{
+	u32 links = node->links;
+	size_t i;
+	if (links < 2) {
+		if (!links)
+			return -EUCLEAN;
+		links = 2;
+		for (i = 0; i < n; i++) {
+			struct ks_snapshot child;
+			int err = ks_snapshot(f, e[i].id, &child);
+			if (err)
+				return err;
+			if (child.node.kind == 2) {
+				ks_snapshot_free(&child);
+				if (links == U32_MAX)
+					return -EMLINK;
+				links++;
+			} else {
+				ks_snapshot_free(&child);
+			}
+		}
+	} else {
+		if (delta > 0 && links > U32_MAX - (unsigned)delta)
+			return -EMLINK;
+		if (delta < 0 && links - 2 < (unsigned)-delta)
+			return -EUCLEAN;
+		links += delta;
+	}
+	node->links = links;
+	return 0;
+}
+static void directory_rename_links(bool same, bool exchange, unsigned source_kind,
+				   unsigned dest_kind, bool exists, int *left, int *right)
+{
+	int source = source_kind == 2, dest = exists && dest_kind == 2;
+	*left = same ? (exchange ? 0 : -dest) : (exchange ? dest - source : -source);
+	*right = same ? 0 : source - dest;
+}
 static int directory_image(struct ks_fs *f, struct ks_node *node, struct ks_entry *e, size_t n,
-			   struct buf *content)
+			   int link_delta, struct buf *content)
 {
 	size_t i;
-	node->links = 2;
-	for (i = 0; i < n; i++) {
-		struct ks_snapshot child;
-		int err = ks_snapshot(f, e[i].id, &child);
-		if (err)
-			return err;
-		if (child.node.kind == 2)
-			node->links++;
-		ks_snapshot_free(&child);
-	}
+	int err = directory_links(f, node, e, n, link_delta);
+	if (err)
+		return err;
 	sort(e, n, sizeof(*e), entry_cmp, NULL);
 	put(content, "STDR\1\0", 6);
 	number(content, n, 8);
@@ -2041,7 +2214,7 @@ int ks_newnode(struct ks_fs *f, stqr_object_id parent, const char *name, unsigne
 		if (!err) {
 			entries[n].id = *created;
 			strscpy(entries[n++].name, name, 256);
-			err = directory_image(f, &next, entries, n, &content);
+			err = directory_image(f, &next, entries, n, kind == 2, &content);
 			if (!err)
 				err = node_cas(f, &old, &next);
 		}
@@ -2162,7 +2335,7 @@ int ks_remove(struct ks_fs *f, stqr_object_id parent, const char *name, bool dir
 		if (!err) {
 			memmove(entries + at, entries + at + 1, (n - at - 1) * sizeof(*entries));
 			n--;
-			err = directory_image(f, &next, entries, n, &content);
+			err = directory_image(f, &next, entries, n, -(child.node.kind == 2), &content);
 		}
 		if (!err) {
 			members = sq_alloc(3 * sizeof(*members));
@@ -2362,11 +2535,14 @@ int ks_rename(struct ks_fs *f, stqr_object_id from, const char *name, stqr_objec
 				be[bi].id = sid;
 				strscpy(be[bi].name, newname, 256);
 			}
-			err = directory_image(f, &an, ae, na, &ac);
+			int left_delta, right_delta;
+			directory_rename_links(same, flags & RENAME_EXCHANGE, source->node.kind,
+					       dest->node.kind, dest->raw != NULL, &left_delta, &right_delta);
+			err = directory_image(f, &an, ae, na, left_delta, &ac);
 			if (!err)
 				err = member_set(&m[count++], a, &an);
 			if (!err && !same) {
-				err = directory_image(f, &bn, be, nb, &bc);
+				err = directory_image(f, &bn, be, nb, right_delta, &bc);
 				if (!err)
 					err = member_set(&m[count++], b, &bn);
 			}
@@ -2458,7 +2634,7 @@ int ks_link(struct ks_fs *f, stqr_object_id parent, const char *name, stqr_objec
 			linked.ctime = ktime_get_real_ns();
 			entries[n].id = target;
 			strscpy(entries[n++].name, name, 256);
-			err = directory_image(f, &next, entries, n, &content);
+			err = directory_image(f, &next, entries, n, 0, &content);
 			if (!err)
 				err = member_set(m, &p, &next);
 			if (!err)
@@ -2690,21 +2866,21 @@ int ks_checkpoint(struct ks_fs *f)
  struct ks_fence_work *jobs = NULL;
  unsigned count = 0;
  int err;
- mutex_lock(&f->sync_lock);
+ mutex_lock(&f->rpc[0].lock);
  /* Modern fences travel over the original owner sockets. Completion receives
   * all previously admitted work; no cloned connection or lock-held wait. */
  if (f->rpc[0].receive_started &&
      (stqr_capabilities(f->rpc[0].client) & STQR_CAP_CONNECTION_SYNC)) {
-  struct ks_async_result result = {0};
+  struct ks_async_result result = {.client=f->rpc[0].client};
   init_completion(&result.done);
-  mutex_lock(&f->rpc[0].lock);
   err = stqr_connection_sync_async(f->rpc[0].client, ks_async_completed, &result);
   mutex_unlock(&f->rpc[0].lock);
   if (!err) { wait_for_completion(&result.done); err = result.error; }
   sq_free(result.data);
-  mutex_unlock(&f->sync_lock);
   return err;
  }
+ mutex_unlock(&f->rpc[0].lock);
+ mutex_lock(&f->sync_lock);
  err = stqr_fence_reset(&f->fence);
  // Capture local framing state only; merge marks from all slots and the
  // subscription reader so each owner receives one barrier, not five.

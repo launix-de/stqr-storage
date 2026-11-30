@@ -31,7 +31,9 @@ func (p *cleanupProbeIO) ReadAt(b []byte, off int64) (int, error) {
 		frames := runtime.CallersFrames(pcs[:runtime.Callers(2, pcs[:])])
 		for {
 			f, more := frames.Next()
-			if strings.HasSuffix(f.Function, ".loadDedupe") {
+			// Receipt scans reuse the index entry and call dedupeAt directly.
+			// Count actual decoding I/O, not the removed lookup wrapper.
+			if strings.HasSuffix(f.Function, ".dedupeAt") {
 				p.reads.Add(1)
 				break
 			}
@@ -120,6 +122,12 @@ func seedCleanup(t *testing.T, s *Server, v *volume.Volume, receipts int) {
 func TestCleanupSharedReceiptSweep(t *testing.T) {
 	s, v, probe := cleanupFixture(t, 8)
 	seedCleanup(t, s, v, 256)
+	// This test measures backend receipt work. Publish the accepted fixture
+	// first so reads cannot be satisfied solely by its deferred RAM overlay.
+	// The explicit barrier is test setup, not part of the cleanup protocol.
+	if err := v.Sync(); err != nil {
+		t.Fatal(err)
+	}
 	// Positive control: separate traversals, identical data/cache/instrumentation.
 	probe.count.Store(true)
 	for i := 0; i < 8; i++ {
@@ -139,6 +147,9 @@ func TestCleanupSharedReceiptSweep(t *testing.T) {
 		}
 	}
 	control := probe.reads.Swap(0)
+	if control == 0 {
+		t.Fatal("positive control observed no native receipt decoding")
+	}
 	for i := 0; i < 200; i++ {
 		s.reclaimBucketStep()
 		done := len(s.cleanupJobs) == 8
