@@ -2,11 +2,15 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/aio_abi.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include "subscription_wait.h"
@@ -24,6 +28,84 @@ static void contents(int fd, const char *expected, size_t length)
     char *actual=malloc(length); CHECK(actual);
     CHECK(pread(fd,actual,length,0)==(ssize_t)length);
     CHECK(!memcmp(actual,expected,length)); free(actual);
+}
+static void dirty_coherence(const char *endpoint)
+{
+    const size_t length=3*4096+37;
+    char *expected=calloc(1,length+6); CHECK(expected);
+    memset(expected,'A',8192);
+    int fd=open("/mnt/buffered-coherence",O_CREAT|O_TRUNC|O_RDWR,0600); CHECK(fd>=0);
+    CHECK(write(fd,expected,8192)==8192); CHECK(!fsync(fd));
+    /* A remote metadata notification/open lookup cannot erase a locally
+     * extended dirty EOF or its bytes using the still-short remote head. */
+    CHECK(pwrite(fd,"LOC!",4,length-4)==4); memcpy(expected+length-4,"LOC!",4);
+    control(endpoint,"buffered-coherence/attributes");
+    struct stat st;
+    CHECK(!fstat(fd,&st) && st.st_size==(off_t)length);
+    int local=open("/mnt/buffered-coherence",O_RDONLY); CHECK(local>=0);
+    contents(local,expected,length); CHECK(!close(local));
+    CHECK(!fsync(fd));
+    /* Appending on another client must survive publishing an older mount's
+     * dirty prefix. ks_write merges current remote size rather than truncating
+     * to the writeback mapping's cached EOF. */
+    CHECK(pwrite(fd,"P",1,0)==1); expected[0]='P';
+    control(endpoint,"buffered-coherence/append");
+    CHECK(!fstat(fd,&st) && st.st_size>=(off_t)length);
+    CHECK(!fsync(fd)); memcpy(expected+length,"REMOTE",6);
+    contents(fd,expected,length+6);
+    /* Remote truncate does not discard local dirty pages. A subsequent local
+     * publication can regrow to that dirty page's end; unmodified remote pages
+     * remain truncated, and reads refresh them after writeback. */
+    CHECK(pwrite(fd,"DIRTY",5,4096+7)==5);
+    control(endpoint,"buffered-coherence/truncate");
+    char bytes[5]; CHECK(pread(fd,bytes,5,4096+7)==5 && !memcmp(bytes,"DIRTY",5));
+    CHECK(!fstat(fd,&st) && st.st_size>=(off_t)length);
+    CHECK(!fsync(fd));
+    CHECK(!fstat(fd,&st) && st.st_size==8192);
+    memset(expected,0,4096); memset(expected+4096,'A',4096); memcpy(expected+4096+7,"DIRTY",5);
+    contents(fd,expected,8192); CHECK(!close(fd)); free(expected);
+    puts("KSTQR_BUFFERED_DIRTY_COHERENCE_PASS");
+}
+static void asynchronous_writes(void)
+{
+    /* More submitters than either the bounded submit pool or the default
+     * workqueue active limit. Synchronous AIO completion must not starve the
+     * separate workers responsible for dirty folios and stable-page waits. */
+    enum { count=544, unit=4096 };
+    aio_context_t context=0;
+    struct iocb *calls=calloc(count,sizeof(*calls));
+    struct iocb **requests=calloc(count,sizeof(*requests));
+    struct io_event *events=calloc(count,sizeof(*events));
+    char *data=malloc(count*unit); CHECK(calls && requests && events && data);
+    int fd=open("/mnt/buffered-aio",O_CREAT|O_TRUNC|O_RDWR,0600); CHECK(fd>=0);
+    CHECK(!syscall(SYS_io_setup,count,&context));
+    for(unsigned i=0;i<count;i++) {
+        memset(data+i*unit,'a'+i%26,unit);
+        calls[i].aio_data=i;
+        calls[i].aio_lio_opcode=IOCB_CMD_PWRITE;
+        calls[i].aio_fildes=fd;
+        calls[i].aio_buf=(uintptr_t)(data+i*unit);
+        calls[i].aio_nbytes=unit;
+        calls[i].aio_offset=i*unit;
+        calls[i].aio_rw_flags=RWF_DSYNC;
+        requests[i]=&calls[i];
+    }
+    unsigned submitted=0,completed=0;
+    while(submitted<count) {
+        long n=syscall(SYS_io_submit,context,count-submitted,requests+submitted);
+        CHECK(n>0); submitted+=n;
+    }
+    while(completed<count) {
+        struct timespec timeout={.tv_sec=30};
+        long n=syscall(SYS_io_getevents,context,1,count-completed,events,&timeout);
+        CHECK(n>0);
+        for(long i=0;i<n;i++) CHECK(events[i].res==unit && !events[i].res2);
+        completed+=n;
+    }
+    CHECK(!syscall(SYS_io_destroy,context));
+    contents(fd,data,count*unit); CHECK(!close(fd));
+    free(data); free(events); free(requests); free(calls);
+    puts("KSTQR_BUFFERED_AIO_PASS");
 }
 int main(int argc,char **argv)
 {
@@ -73,6 +155,8 @@ int main(int argc,char **argv)
     CHECK(!close(fd));
     fd=open("/mnt/buffered-write",O_RDONLY); CHECK(fd>=0); contents(fd,expected,length); CHECK(!close(fd));
     free(expected);
+    dirty_coherence(argv[1]);
+    asynchronous_writes();
     puts("KSTQR_BUFFERED_WRITE_PASS");
     return 0;
 }

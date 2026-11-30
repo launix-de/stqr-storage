@@ -551,6 +551,26 @@ func TestKSTQRVirtualMachine(t *testing.T) {
 			}
 			return
 		}
+		if strings.HasPrefix(r.URL.Path, "/__kstqr_test/buffered-coherence/") {
+			file, err := subscriptionFS.Lookup(r.Context(), client.FilesystemRootID(), "buffered-coherence")
+			if err == nil {
+				switch strings.TrimPrefix(r.URL.Path, "/__kstqr_test/buffered-coherence/") {
+				case "attributes":
+					mode := uint32(0640)
+					_, err = subscriptionFS.SetAttributes(r.Context(), file.ID, client.FSAttributes{Mode: &mode})
+				case "append":
+					_, err = subscriptionFS.Append(r.Context(), file.ID, []byte("REMOTE"))
+				case "truncate":
+					_, err = subscriptionFS.Truncate(r.Context(), file.ID, 0)
+				default:
+					err = errors.New("unknown buffered coherence action")
+				}
+			}
+			if err != nil {
+				http.Error(w, err.Error(), 500)
+			}
+			return
+		}
 		if r.URL.Path == "/__kstqr_test/subscription-update" || r.URL.Path == "/__kstqr_test/subscription-delete" {
 			file, err := subscriptionFS.Lookup(r.Context(), client.FilesystemRootID(), "subscription.txt")
 			if err == nil && r.URL.Path == "/__kstqr_test/subscription-update" {
@@ -1749,12 +1769,10 @@ poweroff -f
 	if err != nil {
 		t.Fatalf("cpio: %v %s", err, packErr.String())
 	}
-	guestMemory := "512M"
-	if os.Getenv("STQR_KERNEL_EDIT_RETRY") == "1" || os.Getenv("STQR_KERNEL_PLAIN_BIND") == "1" || os.Getenv("STQR_KERNEL_CACHE_NEGATIVE") == "1" || os.Getenv("STQR_KERNEL_OVERLAY") == "1" || os.Getenv("STQR_KERNEL_OVERLAY_PROOF") == "1" || os.Getenv("STQR_KERNEL_REFERENCE_LIMIT") == "1" {
-		// These fixtures need 1 GiB to unpack their static test binaries and
-		// debug module, including the longer-path original-source control.
-		guestMemory = "1024M"
-	}
+	// The complete static probe set and debug module no longer fit while
+	// unpacking into the old 512 MiB guest. Keep room for the AIO stress
+	// buffers as well as initramfs and the running kernel.
+	guestMemory := "1024M"
 	args := []string{"-machine", "q35", "-m", guestMemory, "-smp", "2", "-display", "none", "-serial", "stdio", "-monitor", "none", "-no-reboot", "-kernel", image, "-initrd", archive, "-append", "console=ttyS0 panic=1 oops=panic panic_on_warn=1 rdinit=/init loglevel=6", "-nic", "user,model=virtio-net-pci"}
 	if os.Getenv("STQR_KERNEL_TCG") != "1" {
 		args = append(args, "-enable-kvm", "-cpu", "host")

@@ -134,8 +134,15 @@ of its open file operations.
    procedure after its database connection closes; it cannot simply continue
    across a database shutdown.
 
-This buffering change does not migrate the filesystem format. The update must
-still flush both locally buffered data and server-accepted data before unload.
+This buffering change adds no wire operation, capability requirement or
+filesystem-format migration. It must still flush both locally buffered data and
+server-accepted data before unload. A build from a newer repository revision
+also includes that revision's other client/protocol changes: successful tests
+with its matching test server do not establish compatibility with an older
+production server binary. Validate that exact client/server combination in an
+isolated environment, use a tested matching release, or backport the buffering
+changes to the deployed baseline. Keep rollback artifacts for both sides; do not
+infer full-release downgrade compatibility from this patch's unchanged format.
 
 ## Filesystem behavior
 
@@ -149,7 +156,7 @@ Implemented operations include regular files, directories, symlinks, hardlinks,
 FIFO/Unix-socket nodes, user/trusted xattrs, lookup/readdir,
 read/write, atomic per-chunk append, truncate, sparse spans, chmod/chown,
 explicit timestamp changes, fsync, unlink, rmdir and rename with replacement,
-`NOREPLACE` or `EXCHANGE`. Cross-directory rename/rmdir use durable multi-inode
+`NOREPLACE` or `EXCHANGE`. Cross-directory rename/rmdir use recoverable multi-inode
 CAS intents. Destination ancestry is validated and enrolled when moving directories
 so competing clients cannot silently introduce a directory cycle. Pending intents
 can be helped after interruption without recursive kernel-stack traversal.
@@ -196,6 +203,13 @@ Mappings and ordinary I/O share the page cache within a mount. Truncation flushe
 dirty data before resizing; access to pages beyond the new EOF raises `SIGBUS`.
 `O_DIRECT` is unsupported. Locks are local kernel locks, not distributed locks.
 
+Buffering reduces the number of object transactions for small adjacent writes;
+it does not remove the current full file-index preparation/retirement work for
+each published batch. Large-file index amplification and frequent explicit
+fsync calls can therefore still limit sustained throughput. Automatic server
+mtime/ctime are assigned during publication, as for existing mmap writeback;
+explicit timestamp changes are ordered after prior local data publication.
+
 Ordinary reads validate their inode through a live object subscription. Inode
 snapshots are retained in a bounded LRU: 8 MiB for snapshots and their entry descriptors, with at most 2048
 entries per mount (the current server subscription ceiling). Configure it with
@@ -223,7 +237,13 @@ fall back to native reads.
 Notification handling queues targeted inode invalidation on a separate worker;
 it never waits for page-cache locks while receiving a protocol message. Clean
 mmap pages are unmapped and invalidated after updates. Dirty local mapped pages
-are preserved for writeback. Notifications are asynchronous: a writer ACK on one
+are preserved for writeback. While a mount has dirty pages, metadata refreshes
+keep its local EOF and cached bytes. Publishing a dirty prefix merges against the
+current remote inode and preserves a tail appended beyond that prefix. Concurrent
+writes within the same dirty page have page-granularity last-publication behavior;
+a remote truncate does not cancel local dirty data, so later local writeback can
+regrow the file to a dirty page's end. Applications needing stronger ordering
+must coordinate writers across mounts. Notifications are asynchronous: a writer ACK on one
 connection does not imply another mount has already processed its update.
 Mappings without subscription coverage (cache disabled, unsupported server or
 an uncacheable inode) retain the previous limitation: a long-lived mapping may

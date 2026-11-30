@@ -910,7 +910,7 @@ static ssize_t ks_write_iter(struct kiocb *iocb, struct iov_iter *from)
  }
  job->iocb = iocb; job->file = get_file(iocb->ki_filp); job->length = length;
  INIT_WORK(&job->work, ks_write_request_worker);
- queue_work(((struct ks_fs *)file_inode(job->file)->i_sb->s_fs_info)->read_queue, &job->work);
+ queue_work(((struct ks_fs *)file_inode(job->file)->i_sb->s_fs_info)->write_queue, &job->work);
  return -EIOCBQUEUED;
 }
 /* Queue contiguous windows without waiting in the caller. A bounded worker
@@ -1886,6 +1886,12 @@ static void ks_put_super(struct super_block *sb)
 	ks_orphan_clear_waiting(f);
 	if (f->lower)
 		WRITE_ONCE(f->lower->stopping, true);
+	/* Submission workers may wait for stable folios or dirty throttling.
+	 * Drain them while their independent read/writeback workers are alive. */
+	if (f->write_queue) {
+		destroy_workqueue(f->write_queue);
+		f->write_queue = NULL;
+	}
 	/* Read/writeback jobs can finish by retiring a PIN or completing an
 	 * interrupted intent. Keep the mount-owned retirement queue and both
 	 * connections alive until all of those producers have exited. */
@@ -2090,6 +2096,10 @@ static int ks_fill_super(struct super_block *sb, struct fs_context *fc)
 	set_default_d_op(sb, &ks_dentry_ops);
  f->read_queue = alloc_workqueue("kstqr-read", WQ_UNBOUND | WQ_MEM_RECLAIM, 0);
  if (!f->read_queue) { ks_put_super(sb); return -ENOMEM; }
+ /* Never queue AIO submitters on the pool which must complete the
+  * writeback they can wait for (including O_SYNC and stable folios). */
+ f->write_queue = alloc_workqueue("kstqr-write", WQ_UNBOUND | WQ_MEM_RECLAIM, 32);
+ if (!f->write_queue) { ks_put_super(sb); return -ENOMEM; }
  f->reference_queue = alloc_workqueue("kstqr-unpin", WQ_UNBOUND | WQ_MEM_RECLAIM, 0);
  if (!f->reference_queue) { ks_put_super(sb); return -ENOMEM; }
 
