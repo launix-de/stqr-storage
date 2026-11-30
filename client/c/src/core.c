@@ -1040,6 +1040,7 @@ static int connect_active_once(stqr_client *c) {
     struct buf body = {0}, result = {0}; stqr_id id = {{0}}; int err;
     if (!c) return -EINVAL;
     stqr_id previous_node=c->node, previous_cluster=c->cluster;
+    stqr_u64 previous_capabilities=c->capabilities;
     broken(c); c->status = 0;
     err = sq_connect(&c->socket, c->host, c->port, c->timeout);
     if (!err) err = handshake(c);
@@ -1070,7 +1071,13 @@ static int connect_active_once(stqr_client *c) {
         if(!(c->capabilities&STQR_CAP_RESTART_RECONCILIATION)){memset(&c->process_boot,0,sizeof(c->process_boot));memset(&c->write_epoch,0,sizeof(c->write_epoch));c->write_epoch_resumed=0;}
     }
     drop(&body); drop(&result);
-    if (err) broken(c);
+    if (err) {
+        /* An unverified HELLO must not replace the identity expected by the
+         * next attempt or enable restart proofs from this failed handshake. */
+        c->node=previous_node;c->cluster=previous_cluster;c->capabilities=previous_capabilities;
+        memset(&c->process_boot,0,sizeof(c->process_boot));memset(&c->write_epoch,0,sizeof(c->write_epoch));c->write_epoch_resumed=0;
+        broken(c);
+    }
     else { if(c->active)c->active->receive_error=0;save_channel(c); if (c->readable) {
         sq_set_readable(c->socket,c->readable,c->readable_arg);
         c->readable(c->readable_arg); /* Notification only, like a socket edge. */

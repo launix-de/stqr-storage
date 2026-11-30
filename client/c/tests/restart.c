@@ -18,6 +18,11 @@ int main(void){
  CHECK(stqr_put(c,oid,"before",6,&o,&info));CHECK(stqr_sync(c));
  puts("LEASE_READY");fflush(stdout);if(!fgets(line,sizeof(line),stdin))return 1;
  /* No caller-side reconnect: an ordinary read must restore its own channel. */
+ if(getenv("STQR_TEST_BAD_HELLO")){
+  int failed=stqr_get(c,oid,&data,&n,&info);
+  if(failed!=-ESTALE){fprintf(stderr,"bad HELLO accepted: %d\n",failed);return 1;}
+ }
+
  CHECK(stqr_get(c,oid,&data,&n,&info));
  if(n!=6 || memcmp(data,"before",6))return 1;
  stqr_free(data);

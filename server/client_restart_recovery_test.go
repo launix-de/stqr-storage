@@ -106,15 +106,19 @@ func TestGoClientRestartRecoveryResumableLease(t *testing.T) {
 	t.Log("CLIENT_RESTART_RECOVERY_VERIFIED")
 }
 
-func crossLanguageRestart(t *testing.T, language string, loseGrant ...bool) {
+func crossLanguageRestart(t *testing.T, language string, fault ...string) {
 	t.Helper()
 	source, target := startAutomaticDaemonPair(t, false)
 	addTestVolume(t, source.node, "reconnect", "hdd", 32<<20)
 	b, _ := createProtocolBucket(t, source.node, "resume-"+language)
 	a := source.node.cfg.Auth.BootstrapAdmin
 	endpoint := source.node.cfg.Node.Advertise
-	if len(loseGrant) > 0 && loseGrant[0] {
-		proxy, dropped := lostLeaseReplyProxy(t, endpoint, len(loseGrant) > 1 && loseGrant[1])
+	mode := ""
+	if len(fault) > 0 {
+		mode = fault[0]
+	}
+	if mode != "" {
+		proxy, dropped := lostLeaseReplyProxy(t, endpoint, mode)
 		endpoint = proxy.URL
 		t.Cleanup(func() {
 			if !dropped.Load() {
@@ -136,9 +140,12 @@ func crossLanguageRestart(t *testing.T, language string, loseGrant ...bool) {
 		cmd = exec.CommandContext(ctx, "node", "js_client_restart.mjs")
 	}
 	cmd.Env = append(os.Environ(), "STQR_TEST_URL="+endpoint, "STQR_TEST_USER="+a.Username, "STQR_TEST_PASSWORD="+a.Password, "STQR_TEST_BUCKET="+b.ID().String())
-	corrupt := len(loseGrant) > 1 && loseGrant[1]
+	corrupt := mode == "corrupt-grant"
 	if corrupt {
 		cmd.Env = append(cmd.Env, "STQR_TEST_BAD_GRANT=1")
+	}
+	if mode == "corrupt-hello" {
+		cmd.Env = append(cmd.Env, "STQR_TEST_BAD_HELLO=1")
 	}
 
 	in, e := cmd.StdinPipe()
@@ -285,11 +292,16 @@ func TestResumableLeaseSecurity(t *testing.T) {
 
 // Transparent native relay, dropping exactly one successful lease reply after
 // the server completed acquisition. Requests and later reconnects are unchanged.
-func lostLeaseReplyProxy(t *testing.T, endpoint string, corrupt ...bool) (*httptest.Server, *atomic.Bool) {
+func lostLeaseReplyProxy(t *testing.T, endpoint string, fault ...string) (*httptest.Server, *atomic.Bool) {
 	t.Helper()
 	target, _ := url.Parse(endpoint)
 	httpProxy := httputil.NewSingleHostReverseProxy(target)
 	dropped := new(atomic.Bool)
+	mode := "drop-grant"
+	if len(fault) > 0 {
+		mode = fault[0]
+	}
+	granted := new(atomic.Bool)
 	host := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !websocket.IsWebSocketUpgrade(r) {
 			httpProxy.ServeHTTP(w, r)
@@ -344,8 +356,23 @@ func lostLeaseReplyProxy(t *testing.T, endpoint string, corrupt ...bool) (*httpt
 					return
 				}
 				m, e := client.DecodeMessage(data)
-				if e == nil && m.Kind == client.Response && m.Opcode == client.BucketObjectLease && dropped.CompareAndSwap(false, true) {
-					if len(corrupt) > 0 && corrupt[0] {
+				if e == nil && m.Kind == client.Response && m.Opcode == client.BucketObjectLease {
+					granted.Store(true)
+				}
+				if e == nil && m.Kind == client.Response && m.Opcode == client.Hello && mode == "corrupt-hello" && granted.Load() && dropped.CompareAndSwap(false, true) {
+					d := client.Decoder{B: m.Body}
+					d.V()
+					d.Blob()
+					at := len(m.Body) - len(d.B) + 10
+					if d.Err != nil || len(d.B) < 42 {
+						return
+					}
+					m.Body = bytes.Clone(m.Body)
+					m.Body[at] ^= 1
+					data = client.EncodeMessage(m)
+				}
+				if e == nil && m.Kind == client.Response && m.Opcode == client.BucketObjectLease && mode != "corrupt-hello" && dropped.CompareAndSwap(false, true) {
+					if mode == "corrupt-grant" {
 						m.Body = bytes.Clone(m.Body)
 						m.Body[len(m.Body)-1] ^= 1
 						data = client.EncodeMessage(m)
@@ -397,7 +424,7 @@ func TestResumableLeaseLostReply(t *testing.T) {
 		t.Log("CLIENT_RESTART_RECOVERY_VERIFIED lost-grant")
 	})
 	for _, language := range []string{"c", "js"} {
-		t.Run(language, func(t *testing.T) { crossLanguageRestart(t, language, true) })
+		t.Run(language, func(t *testing.T) { crossLanguageRestart(t, language, "drop-grant") })
 	}
 }
 
@@ -527,7 +554,7 @@ func TestResumableLeaseInvalidGrantReply(t *testing.T) {
 		addTestVolume(t, source.node, "invalid-grant", "hdd", 8<<20)
 		b, _ := createProtocolBucket(t, source.node, "invalid-grant")
 		a := source.node.cfg.Auth.BootstrapAdmin
-		proxy, exercised := lostLeaseReplyProxy(t, source.node.cfg.Node.Advertise, true)
+		proxy, exercised := lostLeaseReplyProxy(t, source.node.cfg.Node.Advertise, "corrupt-grant")
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
 		c, e := client.Dial(ctx, proxy.URL, a.Username, a.Password, client.ID(b.ID()), "opaque-recovery")
@@ -547,7 +574,7 @@ func TestResumableLeaseInvalidGrantReply(t *testing.T) {
 		t.Log("CLIENT_RESTART_RECOVERY_VERIFIED invalid-grant")
 	})
 	for _, language := range []string{"c", "js"} {
-		t.Run(language, func(t *testing.T) { crossLanguageRestart(t, language, true, true) })
+		t.Run(language, func(t *testing.T) { crossLanguageRestart(t, language, "corrupt-grant") })
 	}
 }
 
@@ -603,4 +630,8 @@ func TestResumableLeaseAcquisitionExcludesConcurrentOperations(t *testing.T) {
 		t.Fatal("excluded mutation changed storage", e)
 	}
 	t.Log("CLIENT_RESTART_RECOVERY_VERIFIED acquisition-barrier")
+}
+
+func TestResumableLeaseCFailedHelloKeepsIdentity(t *testing.T) {
+	crossLanguageRestart(t, "c", "corrupt-hello")
 }
