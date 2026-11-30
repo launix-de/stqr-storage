@@ -28,6 +28,7 @@ type subscriptionResyncNotice struct {
 	canceled bool // mailbox.mu, including notices already selected by the writer
 	selected bool
 	credit   *atomic.Int64
+	memory   *subscriptionMemoryCredit
 }
 
 func (q *subscriptionResyncMailbox) ready() <-chan struct{} {
@@ -51,19 +52,22 @@ func (q *subscriptionResyncMailbox) count() int {
 	return len(q.entries)
 }
 
-func (q *subscriptionResyncMailbox) put(id client.ID, wire []byte, credit *atomic.Int64) bool {
+func (q *subscriptionResyncMailbox) put(id client.ID, wire []byte, credit *atomic.Int64, memory *subscriptionMemoryCredit) bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.closed {
 		return false
 	}
-	if q.entries[id] != nil {
+	if old := q.entries[id]; old != nil {
+		if old.memory != memory {
+			memory.release()
+		}
 		return true
 	}
 	if q.entries == nil {
 		q.entries = make(map[client.ID]*subscriptionResyncNotice)
 	}
-	q.entries[id] = &subscriptionResyncNotice{id: id, wire: wire, credit: credit}
+	q.entries[id] = &subscriptionResyncNotice{id: id, wire: wire, credit: credit, memory: memory}
 	credit.Add(1)
 	q.retained++
 	if q.wake == nil {
@@ -144,6 +148,8 @@ func (q *subscriptionResyncMailbox) release(entry *subscriptionResyncNotice) {
 		entry.credit = nil
 		q.retained--
 	}
+	entry.memory.release()
+	entry.memory = nil
 }
 
 func (ws *wsSession) writeSubscriptionResync(write func([]byte) bool) bool {
@@ -238,11 +244,13 @@ func (r *objectSubscriptionRegistry) deferResyncLocked(sub *objectSubscription, 
 		return false
 	}
 	wire := client.EncodeMessage(client.Message{Kind: client.Push, Opcode: client.ObjectUpdateMessage, ID: client.NewRequestID(), Body: body})
-	if !sub.ws.subscriptionResync.put(sub.id, wire, &r.resyncCount) {
+	if !sub.ws.subscriptionResync.put(sub.id, wire, &r.resyncCount, sub.memory) {
 		// The session was already retired. Keep transport teardown idempotent;
 		// there is no live receiver to accept this invalidation.
 		sub.ws.close()
 		return false
 	}
+	// The notice now owns this credit, including cancellation after selection.
+	sub.memory = nil
 	return false
 }
