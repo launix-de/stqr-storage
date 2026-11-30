@@ -73,7 +73,7 @@ static void discard_directory(struct ks_cache *c, struct cached_inode *e)
 	if (!e->directory)
 		return;
 	c->bytes -= (e->directory_count + 1) * sizeof(*e->directory);
-	kfree(e->directory);
+	sq_free(e->directory);
 	e->directory = NULL;
 	e->directory_count = 0;
 }
@@ -119,7 +119,11 @@ static void update(void *arg, const stqr_update *u)
 		if (e->valid && u->cursor == e->cursor + 1 && u->parts == 1 && !u->part &&
 		    u->change == STQR_UPDATE_REPLACE && !u->offset && u->size == u->length &&
 		    u->size <= (1U << 20) && u->size <= c->fs->cache_budget - (c->bytes - e->size))
-			raw = kmemdup(u->data, u->size, GFP_NOFS);
+		{
+			raw = sq_alloc(u->size);
+			if (raw && u->size)
+				memcpy(raw, u->data, u->size);
+		}
 		discard_data(c, e);
 		if (raw) {
 			e->raw = raw;
@@ -189,9 +193,11 @@ static int copy_entry(struct ks_cache *c, struct cached_inode *e, void **p, size
 {
 	if (!c->available || !e || !e->valid)
 		return -ENODATA;
-	*p = kmemdup(e->raw, e->size, GFP_NOFS);
+	*p = sq_alloc(e->size);
 	if (!*p)
 		return -ENOMEM;
+	if (e->size)
+		memcpy(*p, e->raw, e->size);
 	*n = e->size;
 	*info = e->info;
 	info->proof.subscription = e->subscription;
@@ -347,14 +353,52 @@ int ks_cache_directory_get(struct ks_fs *f, const struct ks_node *node,
 	e = find(c, node->identity);
 	if (c->available && e && e->valid && e->ready && !e->loading && e->directory &&
 	    !memcmp(e->directory_head, node->head_digest, 32)) {
-		*out = kmemdup(e->directory,
-			       (e->directory_count + 1) * sizeof(*e->directory), GFP_NOFS);
+		size_t bytes = (e->directory_count + 1) * sizeof(*e->directory);
+		*out = sq_alloc(bytes);
 		if (*out) {
+			memcpy(*out, e->directory, bytes);
 			*count = e->directory_count;
 			list_move_tail(&e->lru, &c->lru);
 			err = 0;
-		} else
-			err = -ENOMEM;
+		} /* An optional copy failure is a cache miss, not filesystem failure. */
+	}
+	mutex_unlock(&c->lock);
+	return err;
+}
+/* Borrow only under the data lock: invalidation cannot free the immutable
+ * array until this O(log N) search has copied its single object ID. No pointer
+ * escapes and no cache lock is held during the caller's owner-side head guard. */
+int ks_cache_directory_lookup(struct ks_fs *f, const struct ks_node *node, const char *name,
+			      size_t length, stqr_object_id *id, bool *found)
+{
+	struct ks_cache *c = f->cache;
+	struct cached_inode *e;
+	int err = -ENODATA;
+	*found = false;
+	if (!c)
+		return err;
+	mutex_lock(&c->lock);
+	e = find(c, node->identity);
+	if (c->available && e && e->valid && e->ready && !e->loading && e->directory &&
+	    !memcmp(e->directory_head, node->head_digest, 32)) {
+		size_t lo = 0, hi = e->directory_count;
+		while (lo < hi) {
+			size_t mid = lo + (hi - lo) / 2, n = strlen(e->directory[mid].name);
+			int cmp = memcmp(e->directory[mid].name, name, min(n, length));
+			if (!cmp)
+				cmp = n < length ? -1 : n > length ? 1 : 0;
+			if (!cmp) {
+				*id = e->directory[mid].id;
+				*found = true;
+				break;
+			}
+			if (cmp < 0)
+				lo = mid + 1;
+			else
+				hi = mid;
+		}
+		list_move_tail(&e->lru, &c->lru);
+		err = 0;
 	}
 	mutex_unlock(&c->lock);
 	return err;
@@ -371,9 +415,10 @@ void ks_cache_directory_put(struct ks_fs *f, const struct ks_node *node,
 	 * keep the ordinary guarded read instead of growing the configured cache. */
 	if (!c || cost > f->cache_budget / 4)
 		return;
-	copy = kmemdup(entries, cost, GFP_NOFS);
+	copy = sq_alloc(cost);
 	if (!copy)
 		return;
+	memcpy(copy, entries, cost);
 	mutex_lock(&c->lock);
 	e = find(c, node->identity);
 	if (c->available && e && e->valid && e->ready && !e->loading && !e->directory &&
@@ -387,7 +432,7 @@ void ks_cache_directory_put(struct ks_fs *f, const struct ks_node *node,
 		copy = NULL;
 	}
 	mutex_unlock(&c->lock);
-	kfree(copy);
+	sq_free(copy);
 }
 int ks_cache_get(struct ks_fs *f, stqr_object_id id, void **p, size_t *n, stqr_info *info)
 {

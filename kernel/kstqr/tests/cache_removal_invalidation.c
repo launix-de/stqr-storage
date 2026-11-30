@@ -81,7 +81,7 @@ typedef struct {
 } stqr_update;
 #define STQR_UPDATE_REPLACE 0
 #define GFP_NOFS 0
-static void *kmemdup(const void *p,size_t n,int flags) { void *copy=malloc(n);if(copy)memcpy(copy,p,n);return copy; }
+static void *sq_alloc(size_t n) { return calloc(1, n ? n : 1); }
 #define hash_for_each_possible(table,e,member,key) for((void)(key),(e)=(table);(e);(e)=NULL)
 #define list_for_each_entry(e,head,member) for((e)=*(head);(e);(e)=NULL)
 #ifndef UPDATE_SOURCE

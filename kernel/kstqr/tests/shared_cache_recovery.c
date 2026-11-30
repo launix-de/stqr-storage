@@ -38,9 +38,9 @@ static void list_move_tail(struct list_head*n,struct list_head*h){list_del(n);li
 #define list_for_each_entry(e,h,m) for(struct list_head*_it=(h)->next;_it!=(h)&&((e)=container_of(_it,struct cached_inode,m),1);_it=_it->next)
 #define hash_add(t,h,key) ((void)(t),(void)(h),(void)(key))
 #define hash_for_each_possible(t,e,m,key) for(struct list_head*_it=((void)(t),(void)(key),c->lru.next);_it!=&c->lru&&((e)=container_of(_it,struct cached_inode,lru),1);_it=_it->next)
-static void*kmemdup(const void*p,size_t n,int flags){(void)flags;void*q=malloc(n?n:1);if(q&&n)memcpy(q,p,n);return q;}
 static bool fail_descriptor_alloc;
 static void*kzalloc(size_t n,int flags){(void)flags;if(fail_descriptor_alloc)return NULL;return calloc(1,n);}
+static void *sq_alloc(size_t n) { return calloc(1,n?n:1); }
 #define sq_free free
 #define kfree free
 static unsigned next_sid,submits,pending_count;static bool nested_loss,stop_on_reply;static size_t reply_size=4;static int reply_error;

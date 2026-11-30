@@ -1033,13 +1033,15 @@ int ks_validate_open_cache(struct ks_fs *f, stqr_object_id id)
 	int err = ks_cache_peek(f, id, &cached, &cached_size, &info);
 	if (err == -ENODATA || err == -ENOENT)
 		return 0;
-	if (err)
+	bool copy_failed = err == -ENOMEM;
+	if (err && !copy_failed)
 		return err;
 	err = get_object(f, id, &fresh, &fresh_size, &info);
 	if (err == -ENOENT) {
 		ks_cache_forget(f, id);
 		err = 0;
-	} else if (!err && (fresh_size != cached_size || memcmp(cached, fresh, fresh_size))) {
+	} else if (!err && (copy_failed || fresh_size != cached_size ||
+			    memcmp(cached, fresh, fresh_size))) {
 		ks_cache_forget(f, id);
 	}
 	sq_free(cached);
@@ -1059,7 +1061,7 @@ int ks_plain_snapshot(struct ks_fs *f, stqr_object_id id, struct ks_snapshot *s)
 	for (attempt = 0; attempt < 128; attempt++) {
 		stqr_object_id txid;
 		err = ks_cache_get(f, id, &s->raw, &s->raw_len, &s->info);
-		if (err == -ENODATA)
+		if (err == -ENODATA || err == -ENOMEM)
 			err = get_object(f, id, &s->raw, &s->raw_len, &s->info);
 		if (err)
 			return err;
@@ -1990,7 +1992,7 @@ int ks_directory(struct ks_fs *f, const struct ks_node *node, struct ks_entry **
 			*count = 0;
 			if (err != -EAGAIN)
 				return err;
-		} else if (err != -ENODATA)
+		} else if (err != -ENODATA && err != -ENOMEM)
 			return err;
 	}
 	b.p = sq_alloc(node->size);
@@ -2047,6 +2049,45 @@ int ks_directory(struct ks_fs *f, const struct ks_node *node, struct ks_entry **
 out:
 	sq_free(entries);
 	drop(&b);
+	return err;
+}
+/* Read-only lookup keeps the mutable directory API's owned-array contract.
+ * A cached ID/absence is exposed only after the same exact owner-head guard;
+ * subscription loss, a changed head or an optional miss uses the full resolver. */
+int ks_directory_lookup(struct ks_fs *f, const struct ks_node *node, const char *name,
+			size_t length, stqr_object_id *id, bool *found)
+{
+	struct ks_entry *entries = NULL;
+	size_t count = 0;
+	int err;
+	*found = false;
+	if (node->kind != 2)
+		return -ENOTDIR;
+	if (node->removed)
+		return -ENOENT;
+	if (node->size > KS_DIR_LIMIT || node->size < 14)
+		return -E2BIG;
+	if (directory_cacheable(node)) {
+		err = ks_cache_directory_lookup(f, node, name, length, id, found);
+		if (!err) {
+			err = directory_cache_guard(f, node);
+			if (!err)
+				return 0;
+			*found = false;
+			if (err != -EAGAIN)
+				return err;
+		}
+	}
+	err = ks_directory(f, node, &entries, &count);
+	if (!err)
+		for (size_t i = 0; i < count; i++)
+			if (strlen(entries[i].name) == length &&
+			    !memcmp(entries[i].name, name, length)) {
+				*id = entries[i].id;
+				*found = true;
+				break;
+			}
+	sq_free(entries);
 	return err;
 }
 #include "directory_lookup.h"

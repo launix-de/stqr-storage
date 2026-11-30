@@ -179,6 +179,7 @@ void ks_cache_forget(struct ks_fs *, stqr_object_id);
 bool ks_cache_cas_ordered(struct ks_fs *, stqr_object_id);
 bool ks_cache_cas_matches(struct ks_fs *, stqr_object_id, const void *, size_t,
                           const stqr_info *, const stqr_transport_scope *);
+int ks_cache_directory_lookup(struct ks_fs *, const struct ks_node *, const char *, size_t, stqr_object_id *, bool *);
 int ks_cache_directory_get(struct ks_fs *, const struct ks_node *, struct ks_entry **, size_t *);
 void ks_cache_directory_put(struct ks_fs *, const struct ks_node *, const struct ks_entry *, size_t);
 void ks_queue_invalidation(struct ks_fs *, const stqr_object_id *);
@@ -189,6 +190,7 @@ int ks_validate_open_cache(struct ks_fs *, stqr_object_id);
 int ks_initialize(struct ks_fs *, u32 uid, u32 gid);
 int ks_open_root(struct ks_fs *, u32, u32, const char *, struct ks_snapshot *);
 int ks_read(struct ks_fs *, const struct ks_node *, void *, size_t, u64);
+int ks_directory_lookup(struct ks_fs *, const struct ks_node *, const char *, size_t, stqr_object_id *, bool *);
 int ks_directory(struct ks_fs *, const struct ks_node *, struct ks_entry **, size_t *);
 int ks_create(struct ks_fs *, stqr_object_id, const char *, unsigned, u32, u32, bool,
 	      stqr_object_id *);

@@ -173,13 +173,35 @@ func (s *Server) executeSync(ctx context.Context, m client.Message, ws *wsSessio
 	}
 	s.durability.mu.Unlock()
 	s.opMu.Unlock()
-	for _, v := range volumes {
-		if err := ctx.Err(); err != nil {
-			return nil, 0, err
-		}
-		if err := v.v.CheckpointThrough(v.generation); err != nil {
-			return nil, 0, err
-		}
+	if err := ctx.Err(); err != nil {
+		return nil, 0, err
+	}
+	// Independent local volumes share a logical cut, not an IO dependency.
+	// Start their explicit checkpoints together, as ConnectionSync already
+	// does. Each volume still coalesces its own captured generation and retains
+	// the unchanged WAL publication ordering. No peer broadcast is involved.
+	var wait sync.WaitGroup
+	failures := make(chan error, len(volumes))
+	for _, ref := range volumes {
+		wait.Add(1)
+		go func(ref durabilityVolume) {
+			defer wait.Done()
+			if err := ctx.Err(); err != nil {
+				failures <- err
+				return
+			}
+			if err := ref.v.CheckpointThrough(ref.generation); err != nil {
+				failures <- err
+			}
+		}(ref)
+	}
+	wait.Wait()
+	close(failures)
+	for err := range failures {
+		return nil, 0, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, 0, err
 	}
 	s.durability.mu.Lock()
 	for _, ref := range volumes {
