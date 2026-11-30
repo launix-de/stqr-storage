@@ -133,6 +133,16 @@ func (s *Server) cloneCow(ctx context.Context, m client.Message, p principal) ([
 			e.ID(m.ID)
 			e.U16(m.Opcode)
 			e.Blob(m.Body)
+			// Bind ordinary-user delegation to the exact ingress capability.
+			// Loading a fresh account at the receiver must not revive a request
+			// whose password, role or other account revision was revoked in flight.
+			if !p.isAdmin() {
+				revision := frontendAccountRevision(p.User)
+				if p.connection != nil {
+					revision = p.connection.accountRevision
+				}
+				e.B = append(e.B, revision[:]...)
+			}
 			return (peerControlParticipants{runtime: s.control}).call(ctx, members[0], peerBucketCopy, e.B)
 		}
 	}
