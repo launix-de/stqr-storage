@@ -16,6 +16,7 @@
 #include <linux/vmalloc.h>
 #include <linux/wait.h>
 #include <linux/workqueue.h>
+#include <linux/timer.h>
 #include <linux/completion.h>
 #include <net/net_namespace.h>
 #include <net/sock.h>
@@ -51,12 +52,31 @@ void ks_queue_fence_work(struct work_struct *work)
 }
 struct stqr_socket {
 	struct socket *sock;
+	struct timer_list receive_deadline;
 	void (*ready)(void *);
 	void *ready_arg;
 	void (*previous_ready)(struct sock *);
 	void (*previous_state_change)(struct sock *);
 	void (*previous_error_report)(struct sock *);
 };
+/* A partial frame has no further TCP edge when the peer stalls. Wake only the
+ * existing receive work, never read/socket-fail in timer context. The parser
+ * checks its inactivity clock and classifies the actual owner normally. */
+static void sq_receive_timer(struct timer_list *timer)
+{
+    struct stqr_socket *s=timer_container_of(s,timer,receive_deadline);
+    struct sock *sk=s->sock->sk;
+    read_lock_bh(&sk->sk_callback_lock);
+    if(s->ready)s->ready(s->ready_arg);
+    read_unlock_bh(&sk->sk_callback_lock);
+}
+void sq_receive_deadline(struct stqr_socket *s,unsigned ms)
+{
+    /* Include the current fractional tick. An early one-shot wake could
+     * precede the parser's millisecond deadline and strand its next timeout. */
+    if(ms)mod_timer(&s->receive_deadline,jiffies+msecs_to_jiffies(ms)+1);
+    else timer_delete_sync(&s->receive_deadline);
+}
 static void sq_data_ready(struct sock *sk)
 {
 	struct stqr_socket *s;
@@ -181,6 +201,7 @@ static int sq_connect_direct(struct stqr_socket **out, const char *host, unsigne
 	s = kzalloc(sizeof(*s), GFP_NOFS);
 	if (!s)
 		return -ENOMEM;
+	timer_setup(&s->receive_deadline,sq_receive_timer,0);
 	err = sock_create_kern(&init_net, family, SOCK_STREAM, IPPROTO_TCP, &s->sock);
 	if (err) {
 		kfree(s);
@@ -286,21 +307,26 @@ struct sq_transfer_work {
 	struct stqr_socket *socket;
 	void *data;
 	size_t length;
-	bool send;
+	bool send, nonblocking;
 	int result;
 };
 static void sq_transfer_worker(struct work_struct *work)
 {
 	struct sq_transfer_work *job = container_of(work, struct sq_transfer_work, work);
 	unsigned nofs = memalloc_nofs_save();
-	job->result = job->send ? sq_send_direct(job->socket, job->data, job->length)
-			       : sq_recv_direct(job->socket, job->data, job->length);
+	if(job->nonblocking) {
+        struct msghdr msg={.msg_flags=MSG_DONTWAIT};
+        struct kvec vec={.iov_base=job->data,.iov_len=job->length};
+        int n=kernel_recvmsg(job->socket->sock,&msg,&vec,1,job->length,MSG_DONTWAIT);
+        job->result=n?n:-ECONNRESET;
+    }else job->result = job->send ? sq_send_direct(job->socket, job->data, job->length)
+                               : sq_recv_direct(job->socket, job->data, job->length);
 	memalloc_nofs_restore(nofs);
 	complete(&job->done);
 }
-static int sq_transfer(struct stqr_socket *s, void *p, size_t n, bool send)
+static int sq_transfer(struct stqr_socket *s, void *p, size_t n, bool send, bool nonblocking)
 {
-	struct sq_transfer_work job = {.socket = s, .data = p, .length = n, .send = send};
+	struct sq_transfer_work job = {.socket = s, .data = p, .length = n, .send = send, .nonblocking=nonblocking};
 	if (fatal_signal_pending(current))
 		return send ? SQ_SEND_NOT_SUBMITTED : -EINTR;
 	INIT_WORK(&job.work, sq_transfer_worker);
@@ -312,15 +338,21 @@ static int sq_transfer(struct stqr_socket *s, void *p, size_t n, bool send)
 }
 int sq_send(struct stqr_socket *s, const void *p, size_t n)
 {
-	return sq_transfer(s, (void *)p, n, true);
+	return sq_transfer(s, (void *)p, n, true, false);
 }
 int sq_recv(struct stqr_socket *s, void *p, size_t n)
 {
-	return sq_transfer(s, p, n, false);
+	return sq_transfer(s, p, n, false, false);
+}
+int sq_recv_some(struct stqr_socket *s,void *p,size_t n)
+{
+    if(!n || n>INT_MAX)return -EINVAL;
+    return sq_transfer(s,p,n,false,true);
 }
 void sq_disconnect(struct stqr_socket *s)
 {
 	if (s) {
+		timer_delete_sync(&s->receive_deadline);
 		sq_set_readable(s, NULL, NULL);
 		kernel_sock_shutdown(s->sock, SHUT_RDWR);
 		sock_release(s->sock);

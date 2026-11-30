@@ -67,8 +67,11 @@ forecast.
 
 The scoring projection conserves known resident work when node and range frames
 start at different times or compressed backend I/O is smaller than logical
-payload. Resident load is a lower bound on projected source demand. Growth
-already contained in volume totals is not added twice. These are bounded
+payload. Resident load is removed from CURRENT before projecting the solver
+assignment.
+Only residual background is clamped to zero, so a required seed relocation does
+not leave phantom traffic or growth at its retired source. Growth already
+contained in volume totals is not added twice. These are bounded
 projections of collected measurements, not independent sampling windows.
 
 ## Validation

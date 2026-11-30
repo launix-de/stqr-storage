@@ -116,6 +116,8 @@ func (v *Volume) CheckEmpty() error {
 func (v *Volume) JoinEmptyCluster(previous, next, node, id ID) error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	v.beginMaintenance()
+	defer v.endMaintenance()
 	if err := v.check(true); err != nil {
 		return err
 	}
@@ -130,6 +132,24 @@ func (v *Volume) JoinEmptyCluster(previous, next, node, id ID) error {
 	}
 	if identity.ClusterID == next {
 		return nil
+	}
+	// This explicit administrative identity change is durable. An ordinary
+	// close may have restored an accepted management cut even when the object
+	// index is empty. Drain that cut before building the durable metadata
+	// replacement; never discard it or attempt a transaction over its pages.
+	// The maintenance reservation blocks new ordinary mutations while physical
+	// checkpoint I/O releases mu. Revalidate after reacquiring it as well.
+	if err := v.flushDeferred(); err != nil {
+		return err
+	}
+	if err := v.check(true); err != nil {
+		return err
+	}
+	if v.sb.Identity != identity {
+		return ErrPrecondition
+	}
+	if err := v.walkIndex(func(indexEntry) error { return ErrBusy }); err != nil {
+		return err
 	}
 	// Old local ownership provenance belongs to the abandoned empty cluster.
 	if err := v.setLocalMetadataLocked(nil, Options{}, nil); err != nil {

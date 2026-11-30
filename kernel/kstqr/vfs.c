@@ -910,6 +910,8 @@ static ssize_t ks_write_iter(struct kiocb *iocb, struct iov_iter *from)
  }
  job->iocb = iocb; job->file = get_file(iocb->ki_filp); job->length = length;
  INIT_WORK(&job->work, ks_write_request_worker);
+ /* This bounded submit pool is separate from read_queue's dirty-folio
+  * completion budget. get_file above pins the mount until final fput. */
  queue_work(((struct ks_fs *)file_inode(job->file)->i_sb->s_fs_info)->write_queue, &job->work);
  return -EIOCBQUEUED;
 }
@@ -1281,6 +1283,20 @@ static vm_fault_t ks_filemap_fault(struct vm_fault *vmf)
 		if ((vmf->flags & FAULT_FLAG_ALLOW_RETRY) &&
 		    (vmf->flags & FAULT_FLAG_RETRY_NOWAIT))
 			return VM_FAULT_RETRY;
+		if (fault_flag_allow_retry_first(vmf->flags)) {
+			/* Refresh can wait for metadata transport, writeback and inode
+			 * invalidation. Do not hold the process mmap/per-VMA lock across
+			 * that wait: unrelated mmap/brk work must remain runnable. Pin
+			 * the file first; the VMA may disappear as soon as we unlock.
+			 * Retry re-finds the mapping and checks permissions/errors. A
+			 * successful refresh clears stale flags, avoiding a second RPC.
+			 */
+			struct file *pinned = get_file(file);
+			release_fault_lock(vmf);
+			ks_revalidate_cache(pinned);
+			fput(pinned);
+			return VM_FAULT_RETRY;
+		}
 		err = ks_revalidate_cache(file);
 		if (err) {
 			if ((vmf->flags & FAULT_FLAG_ALLOW_RETRY) &&
@@ -1361,13 +1377,14 @@ static void ks_release_reference(struct work_struct *work)
 	struct ks_file_reference *ref = container_of(work, struct ks_file_reference, cleanup);
 	struct ks_fs *f = ref->fs;
 	unsigned saved = enter_fs(f);
-	int err = 0;
-	if (ref->lower_pinned)
-		err = ks_object_reference(f->lower, ref->id, ref->lower, 1);
-	if (!err && ref->upper_pinned)
-		err = ks_object_reference(f, ref->id, ref->upper, 1);
+	int outcome[2], err;
+	ks_object_reference_pair(ref->upper_pinned ? f : NULL, ref->upper,
+				 ref->lower_pinned ? f->lower : NULL, ref->lower, ref->id, 1,
+				 outcome);
+	err = outcome[0] ? outcome[0] : outcome[1];
 	if (err)
-		pr_warn_ratelimited("kstqr: retaining open reference after asynchronous close error: %d\n", err);
+		pr_warn_ratelimited(
+		    "kstqr: retaining open reference after asynchronous close error: %d\n", err);
 	else
 		ks_orphan_released(f, ref->id);
 	leave_fs(f, saved);
@@ -1407,22 +1424,18 @@ static void ks_put_reference(struct inode *inode, struct ks_file_reference *ref,
 static int ks_refresh_reference(struct ks_file_reference *ref)
 {
 	struct ks_fs *f = ref->fs;
-	u64 epoch = READ_ONCE(f->rpc[0].reconnect_epoch);
-	int err;
-	if (ref->upper_pinned && ref->upper_epoch != epoch) {
-		err = ks_object_reference(f, ref->id, ref->upper, 0);
-		if (err)
-			return err;
-		ref->upper_epoch = epoch;
-	}
-	epoch = f->lower ? READ_ONCE(f->lower->rpc[0].reconnect_epoch) : 0;
-	if (ref->lower_pinned && ref->lower_epoch != epoch) {
-		err = ks_object_reference(f->lower, ref->id, ref->lower, 0);
-		if (err)
-			return err;
-		ref->lower_epoch = epoch;
-	}
-	return 0;
+	u64 upper_epoch = READ_ONCE(f->rpc[0].reconnect_epoch);
+	u64 lower_epoch = f->lower ? READ_ONCE(f->lower->rpc[0].reconnect_epoch) : 0;
+	bool upper = ref->upper_pinned && ref->upper_epoch != upper_epoch;
+	bool lower = ref->lower_pinned && ref->lower_epoch != lower_epoch;
+	int outcome[2];
+	ks_object_reference_pair(upper ? f : NULL, ref->upper, lower ? f->lower : NULL, ref->lower,
+				 ref->id, 0, outcome);
+	if (upper && !outcome[0])
+		ref->upper_epoch = upper_epoch;
+	if (lower && !outcome[1])
+		ref->lower_epoch = lower_epoch;
+	return outcome[0] ? outcome[0] : outcome[1];
 }
 static int ks_open_file(struct inode *inode, struct file *file)
 {
@@ -1459,16 +1472,19 @@ static int ks_open_file(struct inode *inode, struct file *file)
 		if (f->references) {
 			ref->upper_epoch = READ_ONCE(f->rpc[0].reconnect_epoch);
 			err = stqr_request_id(&ref->upper);
-			if (!err)
-				err = ks_object_reference(f, id, ref->upper, 0);
-			ref->upper_pinned = !err;
 		}
 		if (!err && f->lower && f->lower->references) {
 			ref->lower_epoch = READ_ONCE(f->lower->rpc[0].reconnect_epoch);
 			err = stqr_request_id(&ref->lower);
-			if (!err)
-				err = ks_object_reference(f->lower, id, ref->lower, 0);
-			ref->lower_pinned = !err;
+		}
+		if (!err) {
+			int outcome[2];
+			ks_object_reference_pair(f->references ? f : NULL, ref->upper,
+						 f->lower && f->lower->references ? f->lower : NULL,
+						 ref->lower, id, 0, outcome);
+			ref->upper_pinned = f->references && !outcome[0];
+			ref->lower_pinned = f->lower && f->lower->references && !outcome[1];
+			err = outcome[0] ? outcome[0] : outcome[1];
 		}
 		if (err) {
 			/* Never publish a group until every required PIN is acknowledged.
@@ -1508,10 +1524,10 @@ static int ks_open_file(struct inode *inode, struct file *file)
 		if (err)
 			break;
 		mutex_lock(&ki->reference_lock);
-		renewed = (ref->upper_pinned && upper_epoch !=
-			   READ_ONCE(f->rpc[0].reconnect_epoch)) ||
-			  (ref->lower_pinned && lower_epoch !=
-			   READ_ONCE(f->lower->rpc[0].reconnect_epoch));
+		renewed =
+		    (ref->upper_pinned && upper_epoch != READ_ONCE(f->rpc[0].reconnect_epoch)) ||
+		    (ref->lower_pinned &&
+		     lower_epoch != READ_ONCE(f->lower->rpc[0].reconnect_epoch));
 		if (renewed)
 			err = ks_refresh_reference(ref);
 		mutex_unlock(&ki->reference_lock);
@@ -1534,7 +1550,6 @@ unlock:
 	leave_fs(f, saved);
 	return err;
 }
-
 static int ks_release_file(struct inode *inode, struct file *file)
 {
 	struct ks_file_reference *ref = file->private_data;

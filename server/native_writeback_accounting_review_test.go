@@ -49,12 +49,8 @@ func TestOptionalWritebackQuotaOnlyCacheStartupAvoidsCensus(t *testing.T) {
 	}
 	// Build a canonical legacy-sidecar fixture with an explicit test fence, not
 	// reliance on ordinary Close or on an optional in-volume snapshot.
-	for _, v := range s.quotaVolumes() {
-		if err = v.Sync(); err != nil {
-			s.Close()
-			t.Fatal(err)
-		}
-	}
+	canonicalWarmupFixture(t, s)
+
 	dir := s.accountingDir
 	if err = s.Close(); err != nil {
 		t.Fatal(err)
@@ -111,6 +107,9 @@ func TestOptionalWritebackQuotaOnlyCacheStartupAvoidsCensus(t *testing.T) {
 		t.Fatal("unexpected fixture volumes", len(stores))
 	}
 	v := stores[0]
+	if _, restored := v.RestoredWritebackFact(); restored {
+		t.Fatal("legacy sidecar fixture unexpectedly restored an optional native cut")
+	}
 	root := volume.AccountingRange{Bucket: volume.ID(bucket)}
 	if !v.AccountingReady() {
 		t.Fatal("authenticated exact quota was advertised as cold")

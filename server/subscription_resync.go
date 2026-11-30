@@ -12,7 +12,7 @@ import (
 // the connection carrying independent object writes. The descriptor is retired
 // under the registry lock, and its existing wire-format RESYNC is retained here
 // until the sole socket writer sends it. Entries contain no object payload.
-// Active descriptors and retained notices share the session subscription limit.
+// One payload-free notice replaces each affected watch until delivery or close.
 // Lock order is registry -> mailbox; the writer never takes the registry lock.
 type subscriptionResyncMailbox struct {
 	mu       sync.Mutex
@@ -59,9 +59,6 @@ func (q *subscriptionResyncMailbox) put(id client.ID, wire []byte, credit *atomi
 	}
 	if q.entries[id] != nil {
 		return true
-	}
-	if q.retained >= maxSessionObjectSubscriptions {
-		return false
 	}
 	if q.entries == nil {
 		q.entries = make(map[client.ID]*subscriptionResyncNotice)
@@ -138,9 +135,9 @@ func (q *subscriptionResyncMailbox) finish(entry *subscriptionResyncNotice) {
 	q.release(entry)
 }
 
-// mailbox.mu protects this one-shot release. Atomic accounting lets admission
-// preserve the global retention budget without a network writer taking the
-// registry mutex or publishers retaining any lock across socket output.
+// mailbox.mu protects this one-shot release. Atomic accounting tracks retained
+// notices without a network writer taking the registry mutex or publishers
+// retaining any lock across socket output.
 func (q *subscriptionResyncMailbox) release(entry *subscriptionResyncNotice) {
 	if entry.credit != nil {
 		entry.credit.Add(-1)
@@ -242,9 +239,8 @@ func (r *objectSubscriptionRegistry) deferResyncLocked(sub *objectSubscription, 
 	}
 	wire := client.EncodeMessage(client.Message{Kind: client.Push, Opcode: client.ObjectUpdateMessage, ID: client.NewRequestID(), Body: body})
 	if !sub.ws.subscriptionResync.put(sub.id, wire, &r.resyncCount) {
-		// The active + pending admission limit makes this unreachable for a
-		// valid session. Never silently discard an invalidation if corrupted
-		// accounting or an unbounded fixture violates that invariant.
+		// The session was already retired. Keep transport teardown idempotent;
+		// there is no live receiver to accept this invalidation.
 		sub.ws.close()
 		return false
 	}

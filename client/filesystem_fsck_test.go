@@ -196,7 +196,7 @@ func TestFilesystemFsckNeverSweepsBrokenGraphs(t *testing.T) {
 			case "missing-inode":
 				delete(store.objects, file.ID)
 			case "cycle":
-				err = f.editDirectory(ctx, FilesystemRootID(), func(entries []FSEntry) ([]FSEntry, error) {
+				err = f.editDirectory(ctx, FilesystemRootID(), 1, func(entries []FSEntry) ([]FSEntry, error) {
 					return append(entries, FSEntry{Name: "cycle", ID: FilesystemRootID()}), nil
 				})
 				if err != nil {

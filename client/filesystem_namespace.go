@@ -45,7 +45,7 @@ func (f *Filesystem) Rmdir(ctx context.Context, parent ObjectID, name string) er
 		if len(contents) != 0 {
 			return syscall.ENOTEMPTY
 		}
-		next, err := f.directoryImage(ctx, p.node, append(entries[:i], entries[i+1:]...))
+		next, err := f.directoryImage(ctx, p.node, append(entries[:i], entries[i+1:]...), -1)
 		if err != nil {
 			return err
 		}
@@ -69,7 +69,7 @@ func (f *Filesystem) Rmdir(ctx context.Context, parent ObjectID, name string) er
 	return syscall.EAGAIN
 }
 
-func (f *Filesystem) directoryImage(ctx context.Context, n fsNode, entries []FSEntry) (next fsNode, err error) {
+func (f *Filesystem) directoryImage(ctx context.Context, n fsNode, entries []FSEntry, linkDelta int64) (next fsNode, err error) {
 	defer func() {
 		if err != nil && errors.Is(f.checkNodeView(ctx, n), ErrPrecondition) {
 			err = ErrPrecondition
@@ -82,7 +82,7 @@ func (f *Filesystem) directoryImage(ctx context.Context, n fsNode, entries []FSE
 	if uint64(len(data)) > f.directoryMemoryLimit {
 		return n, syscall.ENOMEM
 	}
-	if err = f.directoryLinks(ctx, &n, entries); err != nil {
+	if err = f.adjustDirectoryLinks(ctx, &n, entries, linkDelta); err != nil {
 		return n, err
 	}
 	err = f.stableBody(ctx, &n, data)
@@ -274,20 +274,38 @@ func (f *Filesystem) planRename(ctx context.Context, parent ObjectID, name strin
 			nextP = append(nextP, FSEntry{Name: name, ID: target.id})
 		}
 	}
+	sourceDir, targetDir := int64(0), int64(0)
+	if source.node.kind == fsDirectory {
+		sourceDir = 1
+	}
+	if j >= 0 && target.node.kind == fsDirectory {
+		targetDir = 1
+	}
+	pDelta, qDelta := -sourceDir, sourceDir-targetDir
+	if flags == FSRenameExchange {
+		pDelta += targetDir
+		qDelta = -pDelta
+	}
+	if parent == newParent {
+		pDelta = -targetDir
+		if flags == FSRenameExchange {
+			pDelta = 0
+		}
+	}
 	replacements := map[ObjectID]fsNode{}
 	if parent == newParent {
-		n, e := f.directoryImage(ctx, p.node, nextQ)
+		n, e := f.directoryImage(ctx, p.node, nextQ, pDelta)
 		if e != nil {
 			return nil, false, e
 		}
 		replacements[parent] = n
 	} else {
-		n, e := f.directoryImage(ctx, p.node, nextP)
+		n, e := f.directoryImage(ctx, p.node, nextP, pDelta)
 		if e != nil {
 			return nil, false, e
 		}
 		replacements[parent] = n
-		n, e = f.directoryImage(ctx, q.node, nextQ)
+		n, e = f.directoryImage(ctx, q.node, nextQ, qDelta)
 		if e != nil {
 			return nil, false, e
 		}
