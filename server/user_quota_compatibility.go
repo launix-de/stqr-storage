@@ -6,7 +6,7 @@ import (
 	"github.com/launix-de/stqr-storage/client"
 )
 
-func (s *Server) requireUserQuotaActivation(ctx context.Context) error {
+func (s *Server) requireUserQuotaActivation(ctx context.Context, required ...client.ID) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -20,8 +20,14 @@ func (s *Server) requireUserQuotaActivation(ctx context.Context) error {
 	if view == nil {
 		return fail(503, "user quota membership unavailable")
 	}
-	for _, member := range view.manifest.Membership.Members {
-		if s.issuerProfile(member.ID).semantics(client.UserQuotaSet).Max < 1 {
+	// Ordinary activation covers the current membership. A membership change
+	// supplies its full actual participant set, including joining members and
+	// excluding forced-out peers which cannot participate in that transaction.
+	if len(required) == 0 {
+		required = membershipIDs(view.manifest.Membership)
+	}
+	for _, member := range required {
+		if s.issuerProfile(member).semantics(client.UserQuotaSet).Max < 1 {
 			return fail(426, "all members must support aggregate user quotas")
 		}
 	}
@@ -30,19 +36,19 @@ func (s *Server) requireUserQuotaActivation(ctx context.Context) error {
 	}
 	return nil
 }
-func (s *Server) requireUserQuotaCompatibility(ctx context.Context) error {
+func (s *Server) requireUserQuotaCompatibility(ctx context.Context, required ...client.ID) error {
 	index, err := s.accountIndex()
 	if err != nil {
 		return err
 	}
 	for _, u := range index.image.Users {
 		if u.PrefixQuota != 0 {
-			return s.requireUserQuotaActivation(ctx)
+			return s.requireUserQuotaActivation(ctx, required...)
 		}
 	}
 	for _, d := range s.bucketSnapshots() {
 		if d.PrefixOwnerID != "" {
-			return s.requireUserQuotaActivation(ctx)
+			return s.requireUserQuotaActivation(ctx, required...)
 		}
 	}
 	return nil
