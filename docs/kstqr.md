@@ -176,9 +176,11 @@ against competing mounts; larger appends may interleave at 1 MiB boundaries.
 
 `fsync`, `fdatasync`, `msync(MS_SYNC)`, `O_SYNC`/`O_DSYNC` writes and waiting
 `syncfs` flush dirty data and confirm the observed prefix across the mount's
-connections. Background writeback and final close transfer dirty data without
-requesting a durability fence; final close does so before releasing its inode
-pin. `munmap` alone is not a durability barrier. Failed writeback reports an error
+connections. Background writeback and descriptor close (including dup-close)
+transfer dirty data without requesting a durability fence. Close reports publication
+errors and retains dirty data for retry through another open descriptor. Final
+file release also drains writes before releasing its inode pin; mappings and
+asynchronous requests can outlive descriptor close. `munmap` alone is not a durability barrier. Failed writeback reports an error
 and retains dirty pages for retry. Metadata changes publish preceding dirty data
 before applying explicit timestamps or shrinking, so later writeback cannot
 replace those timestamps.

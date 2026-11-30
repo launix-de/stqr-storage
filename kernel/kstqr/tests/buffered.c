@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <arpa/inet.h>
+#include <sys/socket.h>
 #include <fcntl.h>
 #include <linux/aio_abi.h>
 #include <stdint.h>
@@ -15,13 +17,34 @@
 #include <unistd.h>
 #include "subscription_wait.h"
 #define CHECK(x) do { if (!(x)) { fprintf(stderr,"buffered line %d: %s (%s)\n",__LINE__,#x,strerror(errno)); exit(1); } } while(0)
+/* Perform control HTTP in this process. A fork/exec wget helper would close
+ * inherited file descriptors, correctly triggering close publication before
+ * the intended remote dirty-page race can be exercised. */
 static void control(const char *endpoint, const char *action)
 {
-    char url[512]; int status;
-    CHECK(snprintf(url,sizeof(url),"%s/__kstqr_test/%s",endpoint,action)<(int)sizeof(url));
-    pid_t child=fork(); CHECK(child>=0);
-    if(!child){execl("/bin/wget","wget","-q","-O","/dev/null",url,(char *)NULL);_exit(127);}
-    CHECK(waitpid(child,&status,0)==child && WIFEXITED(status) && !WEXITSTATUS(status));
+    char host[64],request[1024],reply[1024];unsigned port;size_t got=0;
+    CHECK(sscanf(endpoint,"http://%63[^:]:%u",host,&port)==2 && port<=65535);
+    struct sockaddr_in address={.sin_family=AF_INET,.sin_port=htons(port)};
+    CHECK(inet_pton(AF_INET,host,&address.sin_addr)==1);
+    int fd=socket(AF_INET,SOCK_STREAM|SOCK_CLOEXEC,0); CHECK(fd>=0);
+    CHECK(!connect(fd,(struct sockaddr *)&address,sizeof(address)));
+    int length=snprintf(request,sizeof(request),
+        "GET /__kstqr_test/%s HTTP/1.1\r\nHost: %s:%u\r\nConnection: close\r\n\r\n",action,host,port);
+    CHECK(length>0 && length<(int)sizeof(request));
+    for(size_t sent=0;sent<(size_t)length;) {
+        ssize_t n=send(fd,request+sent,length-sent,MSG_NOSIGNAL);
+        if(n<0 && errno==EINTR)continue;
+        CHECK(n>0);sent+=n;
+    }
+    for(;;) {
+        char bytes[512];ssize_t n=recv(fd,bytes,sizeof(bytes),0);
+        if(n<0 && errno==EINTR)continue;
+        CHECK(n>=0);if(!n)break;
+        size_t copy=(size_t)n<sizeof(reply)-1-got?(size_t)n:sizeof(reply)-1-got;
+        memcpy(reply+got,bytes,copy);got+=copy;
+    }
+    reply[got]=0;CHECK(!close(fd));int status=0;
+    CHECK(sscanf(reply,"HTTP/%*s %d",&status)==1 && status==200);
 }
 static void contents(int fd, const char *expected, size_t length)
 {
@@ -34,7 +57,7 @@ static void dirty_coherence(const char *endpoint)
     const size_t length=3*4096+37;
     char *expected=calloc(1,length+6); CHECK(expected);
     memset(expected,'A',8192);
-    int fd=open("/mnt/buffered-coherence",O_CREAT|O_TRUNC|O_RDWR,0600); CHECK(fd>=0);
+    int fd=open("/mnt/buffered-coherence",O_CREAT|O_TRUNC|O_RDWR|O_CLOEXEC,0600); CHECK(fd>=0);
     CHECK(write(fd,expected,8192)==8192); CHECK(!fsync(fd));
     /* A remote metadata notification/open lookup cannot erase a locally
      * extended dirty EOF or its bytes using the still-short remote head. */
@@ -42,7 +65,7 @@ static void dirty_coherence(const char *endpoint)
     control(endpoint,"buffered-coherence/attributes");
     struct stat st;
     CHECK(!fstat(fd,&st) && st.st_size==(off_t)length);
-    int local=open("/mnt/buffered-coherence",O_RDONLY); CHECK(local>=0);
+    int local=open("/mnt/buffered-coherence",O_RDONLY|O_CLOEXEC); CHECK(local>=0);
     contents(local,expected,length); CHECK(!close(local));
     CHECK(!fsync(fd));
     /* Appending on another client must survive publishing an older mount's
@@ -66,6 +89,28 @@ static void dirty_coherence(const char *endpoint)
     contents(fd,expected,8192); CHECK(!close(fd)); free(expected);
     puts("KSTQR_BUFFERED_DIRTY_COHERENCE_PASS");
 }
+/* Closing a descriptor is a publication/error boundary, including dup-close.
+ * Keep another descriptor alive so failed publication can be retried without
+ * discarding dirty bytes or their object-reference protection. */
+static void close_publication(const char *endpoint)
+{
+    int fd=open("/mnt/buffered-close",O_CREAT|O_TRUNC|O_RDWR|O_CLOEXEC,0600); CHECK(fd>=0);
+    int duplicate=fcntl(fd,F_DUPFD_CLOEXEC,0); CHECK(duplicate>=0);
+    control(endpoint,"writeback-fail");
+    CHECK(write(fd,"close-data",10)==10);
+    CHECK(close(duplicate)<0 && errno==EREMOTEIO);
+    contents(fd,"close-data",10);
+    control(endpoint,"writeback-retry");
+    int err=-1;
+    for(unsigned attempt=0;attempt<3;attempt++) {
+        err=fsync(fd); if(!err)break; CHECK(errno==EREMOTEIO);
+    }
+    CHECK(!err); CHECK(!close(fd));
+    int other=test_open_eventually("/other/buffered-close",O_RDONLY|O_CLOEXEC); CHECK(other>=0);
+    char bytes[10]; CHECK(test_pread_eventually(other,bytes,sizeof(bytes),0,"close-data")==10);
+    CHECK(!close(other));
+    puts("KSTQR_BUFFERED_CLOSE_PASS publication_error_retry_retained_bytes");
+}
 static void asynchronous_writes(void)
 {
     /* More submitters than either the bounded submit pool or the default
@@ -77,7 +122,7 @@ static void asynchronous_writes(void)
     struct iocb **requests=calloc(count,sizeof(*requests));
     struct io_event *events=calloc(count,sizeof(*events));
     char *data=malloc(count*unit); CHECK(calls && requests && events && data);
-    int fd=open("/mnt/buffered-aio",O_CREAT|O_TRUNC|O_RDWR,0600); CHECK(fd>=0);
+    int fd=open("/mnt/buffered-aio",O_CREAT|O_TRUNC|O_RDWR|O_CLOEXEC,0600); CHECK(fd>=0);
     CHECK(!syscall(SYS_io_setup,count,&context));
     for(unsigned i=0;i<count;i++) {
         memset(data+i*unit,'a'+i%26,unit);
@@ -112,7 +157,7 @@ int main(int argc,char **argv)
     const size_t length=3*4096+37;
     char *expected=calloc(1,length); CHECK(expected); CHECK(argc==2);
     setvbuf(stdout,NULL,_IOLBF,0);
-    int fd=open("/mnt/buffered-write",O_CREAT|O_TRUNC|O_RDWR,0600); CHECK(fd>=0);
+    int fd=open("/mnt/buffered-write",O_CREAT|O_TRUNC|O_RDWR|O_CLOEXEC,0600); CHECK(fd>=0);
     /* Decisive negative control: a write-through implementation receives an
      * immediate EREMOTEIO here. Buffered writes must succeed even while the
      * server refuses object mutations; the explicit fsync reports the error. */
@@ -134,7 +179,7 @@ int main(int argc,char **argv)
         err=fsync(fd); if(!err)break; CHECK(errno==EREMOTEIO);
     }
     CHECK(!err); control(argv[1],"writeback-verified");
-    int other=test_open_eventually("/other/buffered-write",O_RDONLY); CHECK(other>=0);
+    int other=test_open_eventually("/other/buffered-write",O_RDONLY|O_CLOEXEC); CHECK(other>=0);
     char *observed=malloc(length); CHECK(observed);
     CHECK(test_pread_eventually(other,observed,length,0,expected)==(ssize_t)length);
     CHECK(!close(other)); free(observed);
@@ -153,8 +198,9 @@ int main(int argc,char **argv)
     CHECK(!ftruncate(fd,4096+19)); CHECK(!ftruncate(fd,length));
     memset(expected+4096+19,0,length-4096-19); contents(fd,expected,length);
     CHECK(!close(fd));
-    fd=open("/mnt/buffered-write",O_RDONLY); CHECK(fd>=0); contents(fd,expected,length); CHECK(!close(fd));
+    fd=open("/mnt/buffered-write",O_RDONLY|O_CLOEXEC); CHECK(fd>=0); contents(fd,expected,length); CHECK(!close(fd));
     free(expected);
+    close_publication(argv[1]);
     dirty_coherence(argv[1]);
     asynchronous_writes();
     puts("KSTQR_BUFFERED_WRITE_PASS");

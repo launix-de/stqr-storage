@@ -1358,6 +1358,15 @@ static int ks_fsync(struct file *file, loff_t start, loff_t end, int datasync)
 	int err = file_write_and_wait_range(file, start, end);
 	return err ? err : ks_checkpoint(file_inode(file)->i_sb->s_fs_info);
 }
+/* VFS propagates flush errors from close(), including dup-close. The final
+ * release return value is ignored, so release alone cannot report publication
+ * failure. Retain its lifetime check too: mmap and in-flight AIO can outlive
+ * descriptor close and dirty more pages before their final fput. */
+static int ks_flush_file(struct file *file, fl_owner_t owner)
+{
+    (void)owner;
+    return file_write_and_wait_range(file, 0, LLONG_MAX);
+}
 struct ks_file_reference {
 	struct work_struct cleanup;
 	struct ks_fs *fs;
@@ -1607,6 +1616,7 @@ static ssize_t ks_splice_read(struct file *file, loff_t *pos, struct pipe_inode_
 static const struct file_operations ks_file_fops = {
     .owner = THIS_MODULE,
     .open = ks_open_file,
+    .flush = ks_flush_file,
     .release = ks_release_file,
     .llseek = generic_file_llseek,
     .read_iter = ks_read_iter,
