@@ -8,7 +8,9 @@ characters do not match that prefix.
 
 The account budget is a signed byte quantity:
 
-- `0`: no new prefix buckets or additional logical growth.
+- `0`: a zero-byte budget, with no new prefix buckets or additional logical growth.
+  Like any finite cap, it can be set only when existing logical usage is zero;
+  setting it below nonzero usage returns409 and leaves the prior budget intact.
 - `-1`: unlimited account budget, subject to physical capacity and bucket limits.
 - Positive: the combined logical size of all creator-owned prefix namespaces.
 

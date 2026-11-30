@@ -106,7 +106,8 @@ func userControlRequest(ctx context.Context, endpoint, username, password string
 }
 
 // GetUserQuota reads an administrator-managed prefix-bucket byte budget.
-// Zero disables prefix creation/growth; minus one is unlimited.
+// Zero is a zero-byte budget; reducing a finite cap below existing usage is
+// rejected. Minus one is unlimited.
 func GetUserQuota(ctx context.Context, endpoint, username, password string, user ID) (int64, error) {
 	e := Encoder{}
 	e.ID(user)

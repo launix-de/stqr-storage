@@ -396,7 +396,11 @@ func (b *Bucket) rebindUserQuotaUsageAfterInitialPin(before, after BucketDescrip
 	}
 	defer b.usage.mu.Unlock()
 	u := &b.usage
-	if !u.valid || !u.scopeKnown || u.scope != oldScope || u.placement != nil || u.generation != before.Revision {
+	// ACLs, names and other metadata-only edits may have advanced the catalog
+	// revision before the first write. The exact old logical scope certifies
+	// unchanged contents; requiring an identical revision would strand this
+	// scalar after the already-published physical pin. Never accept a future cut.
+	if !u.valid || !u.scopeKnown || u.scope != oldScope || u.placement != nil || u.generation > before.Revision {
 		return fail(503, "account initial usage is unavailable")
 	}
 	u.scope, u.generation = nextScope, after.Revision
