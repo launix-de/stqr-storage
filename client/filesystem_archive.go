@@ -46,7 +46,8 @@ func archivePath(name string) (string, error) {
 	return name, nil
 }
 func archiveTime(t time.Time) (uint64, error) {
-	if t.Unix() < 0 || t.Unix() > math.MaxInt64/1_000_000_000 {
+	seconds := t.Unix()
+	if seconds < 0 || seconds > math.MaxInt64/1_000_000_000 || seconds == math.MaxInt64/1_000_000_000 && int64(t.Nanosecond()) > math.MaxInt64%1_000_000_000 {
 		return 0, ErrFSFormat
 	}
 	return uint64(t.UnixNano()), nil
@@ -153,7 +154,7 @@ func archiveRemove(ctx context.Context, f *Filesystem, parent FSInfo, name strin
 	}
 	return f.Unlink(ctx, parent.ID, name)
 }
-func archiveMetadata(ctx context.Context, f *Filesystem, id ObjectID, h *tar.Header) (bool, error) {
+func archiveMetadata(ctx context.Context, f *Filesystem, id ObjectID, h *tar.Header, apply bool) (bool, error) {
 	old, _, err := f.load(ctx, id)
 	if err != nil {
 		return false, err
@@ -175,8 +176,8 @@ func archiveMetadata(ctx context.Context, f *Filesystem, id ObjectID, h *tar.Hea
 			changed = changed || !bytes.Equal(old.xattrs[name], []byte(v)) || !present
 		}
 	}
-	if !changed {
-		return false, nil
+	if !changed || !apply {
+		return changed, nil
 	}
 	// Archive restoration is a format-client metadata operation, equivalent to
 	// the fresh tar importer. Preserve valid security xattrs too, without changing
@@ -233,6 +234,7 @@ func ExtractFilesystemTar(ctx context.Context, f *Filesystem, source io.Reader, 
 	}
 	var fileMetadata []inodeMetadata
 	seen := map[string]FSKind{}
+	independent := map[ObjectID]bool{}
 	reader := tar.NewReader(source)
 	buffer := make([]byte, FSObjectSize)
 	for {
@@ -287,11 +289,8 @@ func ExtractFilesystemTar(ctx context.Context, f *Filesystem, source io.Reader, 
 		}
 		mtime, _ := archiveTime(h.ModTime)
 		if exists && info.Kind == kind && kind != FSDirectory && opt.Incremental && info.MtimeNS > mtime {
-			if kind == FSDirectory {
-				directories = append(directories, pending{name: name, h: *h})
-			} else {
-				result.Skipped++
-			}
+			independent[info.ID] = true
+			result.Skipped++
 			continue
 		}
 		if exists && info.Kind != kind {
@@ -302,6 +301,34 @@ func ExtractFilesystemTar(ctx context.Context, f *Filesystem, source io.Reader, 
 				return result, e
 			}
 			exists = false
+		}
+		var retainedAttrs map[string][]byte
+		if exists && kind != FSDirectory && info.Nlink > 1 {
+			same := kind != FSRegular || opt.Incremental && info.Size == uint64(h.Size) && info.MtimeNS == mtime
+			if kind == FSSymlink {
+				target, re := f.Readlink(ctx, info.ID)
+				if re != nil {
+					return result, re
+				}
+				same = string(target) == h.Linkname
+			}
+			meta, re := archiveMetadata(ctx, f, info.ID, h, false)
+			if re != nil {
+				return result, re
+			}
+			if !same || meta || independent[info.ID] {
+				// A tar hardlink is explicit. Updating one independent entry must
+				// not overwrite another name through an existing shared inode.
+				old, _, re := f.load(ctx, info.ID)
+				if re != nil {
+					return result, re
+				}
+				retainedAttrs = old.xattrs
+				if re = archiveRemove(ctx, f, parent, path.Base(name), info); re != nil {
+					return result, re
+				}
+				exists = false
+			}
 		}
 		created := !exists
 		if !exists {
@@ -316,11 +343,23 @@ func ExtractFilesystemTar(ctx context.Context, f *Filesystem, source io.Reader, 
 			if e != nil {
 				return result, e
 			}
+			if len(retainedAttrs) != 0 {
+				if _, e = f.mutate(ctx, info.ID, func(n *fsNode) error {
+					n.xattrs = make(map[string][]byte, len(retainedAttrs))
+					for key, value := range retainedAttrs {
+						n.xattrs[key] = bytes.Clone(value)
+					}
+					return nil
+				}); e != nil {
+					return result, e
+				}
+			}
 		}
 		if kind == FSDirectory {
 			directories = append(directories, pending{name: name, h: *h, created: created})
 			continue
 		}
+		independent[info.ID] = true
 		changed := created
 		switch kind {
 		case FSRegular:
@@ -373,7 +412,7 @@ func ExtractFilesystemTar(ctx context.Context, f *Filesystem, source io.Reader, 
 			}
 		}
 		fileMetadata = append(fileMetadata, inodeMetadata{info.ID, *h})
-		meta, e := archiveMetadata(ctx, f, info.ID, h)
+		meta, e := archiveMetadata(ctx, f, info.ID, h, true)
 		if e != nil {
 			return result, e
 		}
@@ -447,7 +486,7 @@ func ExtractFilesystemTar(ctx context.Context, f *Filesystem, source io.Reader, 
 	// after deferred hardlinks, without changing its stable identity.
 	for _, entry := range fileMetadata {
 		if linked[entry.id] {
-			if _, e := archiveMetadata(ctx, f, entry.id, &entry.h); e != nil {
+			if _, e := archiveMetadata(ctx, f, entry.id, &entry.h, true); e != nil {
 				return result, e
 			}
 		}
@@ -462,7 +501,7 @@ func ExtractFilesystemTar(ctx context.Context, f *Filesystem, source io.Reader, 
 			return result, e
 		}
 
-		changed, e := archiveMetadata(ctx, f, info.ID, &d.h)
+		changed, e := archiveMetadata(ctx, f, info.ID, &d.h, true)
 		if e != nil {
 			return result, e
 		}
