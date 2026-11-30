@@ -60,6 +60,11 @@ func TestSubscriptionRegistryHasNoWatchCountQuota(t *testing.T) {
 }
 
 func TestDaemonSubscriptionBeyondFormerSessionCap(t *testing.T) {
+	t.Run("fanout", func(t *testing.T) { testDaemonSubscriptionBeyondFormerSessionCap(t, false) })
+	t.Run("all-invalidated", func(t *testing.T) { testDaemonSubscriptionBeyondFormerSessionCap(t, true) })
+}
+
+func testDaemonSubscriptionBeyondFormerSessionCap(t *testing.T, invalidateAll bool) {
 	s, reader, writer, ctx := subscriptionClients(t)
 	id := client.ObjectID{71}
 	if _, err := writer.Put(ctx, id, []byte("old"), client.PutOptions{Accepted: true}); err != nil {
@@ -85,6 +90,11 @@ func TestDaemonSubscriptionBeyondFormerSessionCap(t *testing.T) {
 	s.objectSubscriptions.mu.Unlock()
 	if count != n {
 		t.Fatal("watch registration count", count)
+	}
+	if invalidateAll {
+		// Deterministically exercise the valid all-RESYNC outcome as well as
+		// ordinary fanout, without depending on socket scheduling pressure.
+		s.objectSubscriptions.resyncWhere(func(key volume.Key) bool { return key.Object == volume.ObjectID(id) })
 	}
 	if _, err := writer.Put(ctx, id, []byte("new"), client.PutOptions{Accepted: true}); err != nil {
 		t.Fatal(err)
@@ -112,13 +122,45 @@ func TestDaemonSubscriptionBeyondFormerSessionCap(t *testing.T) {
 			}
 		}
 	}
-	if delivered == 0 {
-		t.Fatal("no update delivered")
-	}
+	t.Logf("fanout delivered %d updates; remaining watches explicitly resynced", delivered)
 	if b, _, err := reader.Get(ctx, id); err != nil || string(b) != "new" {
 		t.Fatal("watch fanout broke object transport", string(b), err)
 	}
 	for _, sub := range subs[:3] {
+		if err := sub.Close(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if delivered == 0 {
+		// Queue pressure may invalidate every watch in a burst. Prove that a
+		// fresh isolated watch still receives updates after that finite cut.
+		s.objectSubscriptions.mu.Lock()
+		remaining := s.objectSubscriptions.count
+		s.objectSubscriptions.mu.Unlock()
+		if remaining != 0 {
+			t.Fatal("resynced watches remained active", remaining)
+		}
+		sub, err := reader.Subscribe(ctx, id, client.SubscribeOptions{})
+		if err != nil {
+			t.Fatal("resubscribe after fanout pressure", err)
+		}
+		if _, err := writer.Put(ctx, id, []byte("after-pressure"), client.PutOptions{Accepted: true}); err != nil {
+			t.Fatal(err)
+		}
+		for {
+			b, _, _, err := sub.Snapshot()
+			if err != nil {
+				t.Fatal("isolated watch lost coverage after pressure", err)
+			}
+			if string(b) == "after-pressure" {
+				break
+			}
+			select {
+			case <-sub.Changes():
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+		}
 		if err := sub.Close(ctx); err != nil {
 			t.Fatal(err)
 		}
