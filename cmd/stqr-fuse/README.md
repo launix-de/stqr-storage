@@ -20,8 +20,10 @@ publication for every query.
 Publication and durability are separate:
 
 - Ordinary write completion can mean data is in the bounded client buffer.
-- FUSE `Flush` and final `Release`/close wait for accepted object publication,
-  including its errors, without a disk checkpoint.
+- FUSE `Flush` waits for accepted object publication and reports errors to
+  `close`, without a disk checkpoint. Native `Release` is one-shot and cannot
+  report a later error to the application; failed final cleanup transfers its
+  bytes and inode protection to the mount for retry on publication/shutdown.
 - `fsync`, `fdatasync`, `O_SYNC` and `O_DSYNC` publish first and then request the
   existing filesystem durability fence.
 - Append publishes pending ranges first, then chooses EOF in the remote atomic
@@ -29,8 +31,9 @@ Publication and durability are separate:
 
 Other clients see data after accepted publication. Failed publication retains
 its exact bytes for retry; failed close publication retains the open inode pin
-rather than permitting orphan reclamation. A successful retry can publish the
-bytes, and the ordinary explicit sync path then confirms durability. Unsynced
+rather than permitting orphan reclamation. A successful retry publishes the
+bytes and retires the closed handle's pin; the ordinary explicit sync path
+then confirms durability. Unsynced
 buffered data has no client-process crash durability guarantee.
 
 This batches the filesystem's transaction overhead. It does not change the

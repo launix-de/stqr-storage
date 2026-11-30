@@ -104,8 +104,13 @@ timestamps without draining the buffer. Reads, metadata changes, append,
 cleanup/close and a one-second background worker publish pending bytes to the
 shared filesystem core. Publication waits for accepted results, with no physical
 durability fence; `FlushFileBuffers`/Fsync requests publication followed by Sync.
-Append keeps the remote atomic EOF selection. Failed publication retains its
-bytes and open reference and reports the error at a foreground boundary. Graceful
+Append keeps the remote atomic EOF selection. Native close/cleanup cannot return
+a writeback failure to the application, so close completion alone is not an
+accepted-publication guarantee. Failed publication retains its bytes and inode
+reference for background retry; successful publication retires the closed handle's
+reference. Unreportable cleanup errors survive a successful retry until a
+foreground operation, explicit FlushFileBuffers/Fsync or shutdown reports them.
+Graceful
 shutdown drains the buffer with a live context before the final connection Sync.
 Abrupt termination can lose locally staged data, just as other buffered writes.
 The shared Go core still performs inode/index transactions for each published

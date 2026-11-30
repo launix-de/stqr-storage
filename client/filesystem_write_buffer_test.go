@@ -172,3 +172,35 @@ func TestFileWriteBufferConcurrentPublish(t *testing.T) {
 		}
 	}
 }
+
+func TestFileWriteBufferRetainsFinalReferenceUntilPublicationAndRelease(t *testing.T) {
+	ctx := context.Background()
+	id := ObjectID{9}
+	token := RequestID{8}
+	writeErr, releaseErr := error(syscall.EIO), error(syscall.EIO)
+	released := 0
+	b := NewFileWriteBuffer(func(_ context.Context, _ ObjectID, p []byte, _ int64) (int, error) {
+		if writeErr != nil {
+			return 0, writeErr
+		}
+		return len(p), nil
+	})
+	if _, err := b.Write(ctx, id, []byte("owned"), 0); err != nil {
+		t.Fatal(err)
+	}
+	b.DeferRelease(id, token, func(context.Context) error { released++; return releaseErr })
+	if err := b.FlushAll(ctx); !errors.Is(err, syscall.EIO) || released != 0 {
+		t.Fatal("unpublished data lost its pin", released, err)
+	}
+	writeErr = nil
+	if err := b.FlushAll(ctx); !errors.Is(err, syscall.EIO) || released != 1 || b.bytes != 0 {
+		t.Fatal("release failure lost retry state", released, b.bytes, err)
+	}
+	releaseErr = nil
+	if err := b.FlushAll(ctx); err != nil || released != 2 {
+		t.Fatal("release did not recover", released, err)
+	}
+	if err := b.FlushAll(ctx); err != nil || released != 2 {
+		t.Fatal("retired pin released again", released, err)
+	}
+}

@@ -125,6 +125,7 @@ type fsOpenFile struct {
 	append   bool
 	identity *fsInodeIdentity
 	publish  func(context.Context) error
+	buffer   *FileWriteBuffer
 }
 
 func (h *fsOpenFile) Release(ctx context.Context) syscall.Errno {
@@ -134,15 +135,24 @@ func (h *fsOpenFile) Release(ctx context.Context) syscall.Errno {
 		return 0
 	}
 	ctx = context.WithoutCancel(ctx)
+	failed := func(err error) syscall.Errno {
+		if h.buffer != nil && h.view != nil {
+			view, id, token := h.view, h.id, h.token
+			h.buffer.DeferRelease(id, token, func(ctx context.Context) error { return view.Release(ctx, id, token) })
+		}
+		// The native bridge drops this handle regardless of the return value.
+		// The shared buffer now owns the remaining publication/reference work.
+		h.closed = true
+		return fsErrno(err)
+	}
 	if h.publish != nil {
 		if err := h.publish(ctx); err != nil {
-			// Keep both staged bytes and the open reference after failure.
-			return fsErrno(err)
+			return failed(err)
 		}
 	}
 	if h.view != nil {
 		if err := h.view.Release(ctx, h.id, h.token); err != nil {
-			return fsErrno(err)
+			return failed(err)
 		}
 	}
 	h.closed = true
@@ -384,6 +394,7 @@ func (n *FSNode) prepareHandle(h *fsOpenFile) {
 	h.mu.Lock()
 	if !h.closed && h.publish == nil {
 		h.publish = n.publish
+		h.buffer = n.ioState().buffer
 	}
 	h.mu.Unlock()
 }

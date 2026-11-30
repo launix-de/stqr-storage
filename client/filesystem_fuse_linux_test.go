@@ -456,7 +456,7 @@ func TestFilesystemFUSEBufferedWritesAndFailedClose(t *testing.T) {
 	if errno = h.(*fsOpenFile).Release(ctx); errno != syscall.EIO {
 		t.Fatal(errno)
 	}
-	if view.releases != 0 || h.(*fsOpenFile).closed {
+	if view.releases != 0 || !h.(*fsOpenFile).closed {
 		t.Fatal("failed close dropped its pin")
 	}
 	if _, _, err := store.Get(ctx, node.id); err != nil {
@@ -466,8 +466,8 @@ func TestFilesystemFUSEBufferedWritesAndFailedClose(t *testing.T) {
 		t.Fatal(end, ok)
 	}
 	view.fail = false
-	if errno = h.(*fsOpenFile).Release(ctx); errno != 0 {
-		t.Fatal(errno)
+	if err := root.numbers.buffer.FlushAll(ctx); err != nil {
+		t.Fatal(err)
 	}
 	if view.releases != 1 || view.syncs != 0 {
 		t.Fatal("ordinary close durability/reference contract", view.releases, view.syncs)

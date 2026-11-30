@@ -26,10 +26,11 @@ type fileBufferedRange struct {
 // All methods are concurrency safe; adapters serialize Flush plus a dependent
 // operation to prevent a concurrent Write from slipping between them.
 type FileWriteBuffer struct {
-	mu      sync.Mutex
-	write   func(context.Context, ObjectID, []byte, int64) (int, error)
-	pending map[ObjectID]*fileBufferedRange
-	bytes   int
+	mu       sync.Mutex
+	write    func(context.Context, ObjectID, []byte, int64) (int, error)
+	pending  map[ObjectID]*fileBufferedRange
+	releases map[ObjectID]map[RequestID]func(context.Context) error
+	bytes    int
 }
 
 func NewFileWriteBuffer(write func(context.Context, ObjectID, []byte, int64) (int, error)) *FileWriteBuffer {
@@ -38,23 +39,51 @@ func NewFileWriteBuffer(write func(context.Context, ObjectID, []byte, int64) (in
 
 func (b *FileWriteBuffer) flush(ctx context.Context, id ObjectID) error {
 	r := b.pending[id]
-	if r == nil {
-		return nil
+	if r != nil {
+		n, err := b.write(ctx, id, r.data, r.offset)
+		if err != nil {
+			return err
+		}
+		if n != len(r.data) {
+			return io.ErrShortWrite
+		}
+		b.bytes -= len(r.data)
+		delete(b.pending, id)
 	}
-	n, err := b.write(ctx, id, r.data, r.offset)
-	if err != nil {
-		return err
+	for token, release := range b.releases[id] {
+		if err := release(ctx); err != nil {
+			return err
+		}
+		delete(b.releases[id], token)
 	}
-	if n != len(r.data) {
-		return io.ErrShortWrite
-	}
-	b.bytes -= len(r.data)
-	delete(b.pending, id)
+	delete(b.releases, id)
 	return nil
+}
+
+// DeferRelease takes ownership of a failed final-handle release. Native close
+// callbacks are one-shot; retaining only the callback's handle would lose the
+// ability to unpin after publication recovers. Callbacks must not reenter b.
+// Their inode reference remains held until its bytes have published and the
+// callback succeeds, including when no payload remains after an UNPIN error.
+func (b *FileWriteBuffer) DeferRelease(id ObjectID, token RequestID, release func(context.Context) error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.releases == nil {
+		b.releases = make(map[ObjectID]map[RequestID]func(context.Context) error)
+	}
+	if b.releases[id] == nil {
+		b.releases[id] = make(map[RequestID]func(context.Context) error)
+	}
+	b.releases[id][token] = release
 }
 
 func (b *FileWriteBuffer) flushAll(ctx context.Context) error {
 	for id := range b.pending {
+		if err := b.flush(ctx, id); err != nil {
+			return err
+		}
+	}
+	for id := range b.releases {
 		if err := b.flush(ctx, id); err != nil {
 			return err
 		}

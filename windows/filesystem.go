@@ -248,6 +248,16 @@ func (f *Filesystem) acquire(h uint64) (handle, func(), error) {
 }
 
 func (f *Filesystem) Close(h uint64) error {
+	return f.closeHandle(h, false)
+}
+
+// Native release has no application-visible failure status and is never
+// retried with the same handle. Transfer unfinished work to the shared buffer.
+func (f *Filesystem) nativeClose(h uint64) error {
+	return f.closeHandle(h, true)
+}
+
+func (f *Filesystem) closeHandle(h uint64, native bool) error {
 	f.mu.Lock()
 	v, ok := f.handles[h]
 	if !ok {
@@ -260,10 +270,29 @@ func (f *Filesystem) Close(h uint64) error {
 	defer v.active.Unlock()
 	f.ioMu.Lock()
 	defer f.ioMu.Unlock()
+	deferNative := func(err error) error {
+		id, token, view := v.id, v.token, f.Volume
+		f.writes.DeferRelease(id, token, func(ctx context.Context) error { return view.Release(ctx, id, token) })
+		f.rememberNativeErrorLocked(err)
+		f.startWritebackLocked()
+		return err
+	}
+	if native {
+		prior := f.takeWritebackErrorLocked()
+		if err := f.writes.Flush(f.Context, v.id); err != nil {
+			return deferNative(errors.Join(prior, err))
+		}
+		if err := f.Volume.Release(f.Context, v.id, v.token); err != nil {
+			return deferNative(errors.Join(prior, err))
+		}
+		// A prior failure on another inode remains reportable, but must not
+		// keep this successfully published and released inode pinned.
+		f.rememberNativeErrorLocked(prior)
+		return prior
+	}
 	if err := f.publishLocked(f.Context, v.id); err != nil {
 		// Do not drop the reference protecting dirty data. A direct caller can
-		// retry Close; native release errors retain the pin for final drain or
-		// offline recovery instead of reclaiming an unwritten unlinked file.
+		// retry Close while its registered handle still owns the pin.
 		f.mu.Lock()
 		f.handles[h] = v
 		f.mu.Unlock()
