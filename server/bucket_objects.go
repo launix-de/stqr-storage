@@ -179,6 +179,20 @@ func (b *Bucket) selectVolumeProof(d BucketDescription, key volume.Key, request 
 	for _, v := range volumes {
 		candidates = append(candidates, v)
 		if proof != nil && proof.absent[v] {
+			if proof.negativeRead != nil {
+				h, err := v.Open(false)
+				if err != nil {
+					return nil, latest, false, err
+				}
+				generation, err := h.Generation()
+				if err == nil {
+					proof.negativeRead(v, generation)
+				}
+				h.Close()
+				if err != nil {
+					return nil, latest, false, err
+				}
+			}
 			continue
 		}
 		h, err := v.Open(false)
@@ -223,6 +237,14 @@ func (b *Bucket) selectVolumeProof(d BucketDescription, key volume.Key, request 
 					err = volume.ErrNotFound
 				}
 			}
+		}
+		if errors.Is(err, volume.ErrNotFound) && proof != nil && proof.negativeRead != nil {
+			generation, generationErr := h.Generation()
+			if generationErr != nil {
+				h.Close()
+				return nil, latest, false, generationErr
+			}
+			proof.negativeRead(v, generation)
 		}
 		h.Close()
 		if err == nil {
@@ -755,7 +777,7 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 	if opcode == 0x0105 || opcode == 0x0106 {
 		payloadLength = 0
 	}
-	if generation, pending := v.PendingCheckpoint(opt.Accepted || payloadLength <= 1<<20 && opcode != cowRestoreOpcode, payloadLength); pending {
+	if generation, pending := v.PendingCheckpoint(opt.Accepted || payloadLength <= 1<<20, payloadLength); pending {
 		if generation == 0 {
 			// Waiting for an already requested fence never starts a new checkpoint.
 			return volume.Result{}, &acceptedCheckpoint{v, 0}
@@ -1077,7 +1099,7 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 		}
 		return result, e
 	}
-	durableAck := !opt.Accepted && payloadLength <= 1<<20 && opcode != cowRestoreOpcode
+	durableAck := !opt.Accepted && payloadLength <= 1<<20
 	if durableAck {
 		opt.Accepted = true
 	}
@@ -1197,7 +1219,9 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 		moving := false
 		if s.scopes != nil {
 			s.scopes.mu.Lock()
-			for _, txn := range s.scopes.txns {
+			// Completed migration history is not a deletion dependency. Use
+			// the replay-maintained active bucket index, as ordinary I/O does.
+			for _, txn := range s.scopes.activeBucketLocked(b.ID()) {
 				if s.scopes.active(txn) && txn.plan.Before.Bucket == client.ID(b.ID()) && txn.plan.contains(id) {
 					moving = true
 					break

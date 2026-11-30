@@ -60,6 +60,20 @@ int stqr_dial_bucket(stqr_client **out,const char *url,const char *username,
 int stqr_bucket_id(const stqr_client *,stqr_id *out);
 void stqr_close(stqr_client *client);
 int stqr_reconnect(stqr_client *client);
+/* Owner tickets contain no borrowed pointers. Begin/finish are serialized with
+ * framing; wait owns a private connection and MUST run outside that lock.
+ * finish never replaces a concurrently reopened owner or another live owner. */
+typedef struct { stqr_id client; stqr_u64 owner; } stqr_request_owner;
+typedef struct stqr_owner_reconnect stqr_owner_reconnect;
+int stqr_prepare_owner(stqr_client *,stqr_object_id,stqr_request_owner *);
+int stqr_current_owner(stqr_client *,stqr_request_owner *);
+int stqr_completion_owner(const stqr_client *,stqr_request_owner *);
+int stqr_failed_owner(const stqr_client *,stqr_request_owner *);
+int stqr_owner_reconnect_begin(stqr_client *,const stqr_request_owner *,stqr_owner_reconnect **);
+int stqr_owner_reconnect_wait(stqr_owner_reconnect *);
+int stqr_owner_reconnect_finish(stqr_client *,stqr_owner_reconnect *);
+void stqr_owner_reconnect_cancel(stqr_owner_reconnect *);
+
 int stqr_status(const stqr_client *client);
 /* Exclusive opaque-object bucket lease. Call on a fresh dedicated client before
  * accessing other owners. Retained owner sessions carry the lease token; close
@@ -81,6 +95,7 @@ void stqr_free(void *data);
 #define STQR_CAP_CONNECTION_SYNC 524288U
 #define STQR_CAP_ACCEPTED_STREAMS (1U << 21)
 #define STQR_CAP_ORDERED_MUTATION_PUSH (1U << 22)
+#define STQR_CAP_RESTART_RECONCILIATION (1U << 23)
 #define STQR_CAP_ACCEPTED_REFERENCES 1048576U
 /* Filesystem-only opt-in; defaults to durable references. Persists across
  * owner routing/reconnect; unsupported accepted-reference peers reject it. */
@@ -106,6 +121,16 @@ typedef struct { stqr_id client; stqr_u64 session; } stqr_transport_scope;
 int stqr_subscription_scope_matches(stqr_client *, stqr_id subscription,
                                     const stqr_transport_scope *);
 int stqr_subscription_ordered(stqr_client *, stqr_id subscription);
+/* Future requests only: unresolved outcomes survive reconnect in bounded RAM.
+ * This count includes current-state proofs still awaiting explicit Sync.
+ * Existing legacy lost-state sessions cannot be reconstructed. */
+unsigned stqr_uncertain_pending(const stqr_client *);
+/* After SAME owner/cluster, DIFFERENT process incarnation and validated resumed
+ * write epoch, prove an unknown whole-object CAS/full PUT's CURRENT desired image via an
+ * ordinary desired->desired CAS. No historical success or durability is
+ * fabricated. Its actual through-generations require explicit Sync to retire.
+ * Same-process loss, changed state and unsupported operations remain errors. */
+int stqr_reconcile_cas_async(stqr_client *,stqr_id original,stqr_completion,void *);
 int stqr_cas_scoped_async(stqr_client *, stqr_object_id, unsigned, stqr_u64,
                          const void *, size_t, const void *, size_t,
                          const stqr_options *, stqr_transport_scope *,

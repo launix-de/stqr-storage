@@ -200,3 +200,45 @@ func TestRebalanceMembershipChangeStartsNewObservation(t *testing.T) {
 		t.Fatal("new membership reused old stability proof")
 	}
 }
+
+func TestSharedForecastOptimizerConservesGrowthAfterRequiredSeedMove(t *testing.T) {
+	d := []placementDemand{{Copies: 1}}
+	v := []placementResource{{Node: client.ID{1}, Capacity: 1000, Free: 100}, {Node: client.ID{2}, Capacity: 1000, Free: 900}}
+	options := []placementOption{{Range: 0, Volume: 0, Existing: true}, {Range: 0, Volume: 1, Allocate: 100, Move: 100}}
+	// The hard-constraint solver has already chosen the destination. Held and
+	// background measurements still describe CURRENT, not that proposed seed.
+	x := placementSolution{Assignments: [][]int{{1}}, Order: []int{0}}
+	input := improvementInput(d, options)
+	input.Horizon = 30
+	input.Weights = &placementScore{Move: 1, Future: 1}
+	input.Work[0] = placementWorkload{Physical: 100, Growth: 10}
+	input.Held[0] = 100
+	input.BackgroundGrowth = []float64{10, 0}
+	result := improvePlacement(context.Background(), d, v, options, nil, &x, input, placementImproveBudget, 9)
+	if result.Before.Future != 680 {
+		t.Fatalf("seed relocation left phantom growth on source: got %v, want 680", result.Before.Future)
+	}
+	assertImprovementValid(t, d, v, options, nil, x)
+}
+
+func TestSharedForecastOptimizerConservesTrafficAfterRequiredSeedMove(t *testing.T) {
+	d := []placementDemand{{Copies: 1}}
+	v := []placementResource{{Node: client.ID{1}, Capacity: 1000, Free: 100}, {Node: client.ID{2}, Capacity: 1000, Free: 900}}
+	options := []placementOption{{Range: 0, Volume: 0, Existing: true}, {Range: 0, Volume: 1, Allocate: 100, Move: 100}}
+	x := placementSolution{Assignments: [][]int{{1}}, Order: []int{0}}
+	input := improvementInput(d, options)
+	input.Horizon = 30
+	input.Work[0] = placementWorkload{Physical: 100, Read: 20, Write: 20, Primary: client.ID{1}}
+	input.Held[0] = 100
+	// Existing unrelated reads on the destination must survive projection.
+	// Source I/O is smaller than logical range I/O (e.g. compression).
+	input.BackgroundRead = []float64{0, 20}
+	input.BackgroundWrite = []float64{0, 0}
+	result := improvePlacement(context.Background(), d, v, options, nil, &x, input, placementImproveBudget, 9)
+	// Destination: 1200 read + 600 write bytes across the horizon; source: 0.
+	// The byte-equivalent objective is (1200² + 600²) / 1800 = 1000.
+	if math.Abs(result.Before.Traffic-1000) > 1e-9 {
+		t.Fatalf("seed relocation invented resident traffic: got %v, want 1000", result.Before.Traffic)
+	}
+	assertImprovementValid(t, d, v, options, nil, x)
+}

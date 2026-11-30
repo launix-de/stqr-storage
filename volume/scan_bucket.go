@@ -45,7 +45,7 @@ func (h *Handle) ScanBucketRange(bucket ID, start, end ObjectID, toEnd bool, aft
 				return nil
 			}
 			k := x.Key.object()
-			o, e := v.loadObject(k)
+			o, e := v.loadIndexedObject(k, x.Value)
 			if e != nil {
 				return e
 			}
@@ -81,12 +81,12 @@ func (h *Handle) ScanRequestRecords(after *ID, limit int) ([]RequestRecord, erro
 			}
 			var id ID
 			copy(id[:], x.Key[1:17])
-			receipt, found, err := v.loadDedupe(id)
+			if id == (ID{}) {
+				return ErrCorrupt
+			}
+			receipt, err := v.dedupeAt(x.Value)
 			if err != nil {
 				return err
-			}
-			if !found {
-				return ErrCorrupt
 			}
 			out = append(out, RequestRecord{ID: id, Key: receipt.Key, Fingerprint: receipt.Fingerprint, Result: receipt.Result})
 			if len(out) == limit {
@@ -131,4 +131,19 @@ func (h *Handle) ScanReplicaRecords(after *ID, limit int) ([]ReplicaRecord, erro
 		}
 		return out, err
 	})
+}
+
+// loadIndexedObject reuses an entry already located by the checked index walk.
+// The caller holds a read handle (or an immutable transaction view), so its
+// pointer and the bounded object cache describe the same published snapshot.
+// Cache misses retain the ordinary descriptor bounds/checksum/codec validation.
+func (v *Volume) loadIndexedObject(k Key, pointer uint64) (*object, error) {
+	if o := v.cache.get(k); o != nil {
+		return o, nil
+	}
+	o, err := v.loadObjectAt(pointer)
+	if err == nil {
+		v.cache.put(k, o)
+	}
+	return o, err
 }

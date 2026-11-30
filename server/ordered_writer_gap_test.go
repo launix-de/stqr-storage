@@ -9,10 +9,26 @@ import (
 	"testing"
 )
 
+func writerMemoryCreditSource(t *testing.T) string {
+	t.Helper()
+	raw, err := os.ReadFile("subscription_memory.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := string(raw)
+	start := strings.Index(source, "// Reserve metadata")
+	end := strings.Index(source, "// Caller holds the registry mutex")
+	if start < 0 || end <= start {
+		t.Fatal("actual memory credit boundary missing")
+	}
+	return source[start:end]
+}
+
 // Compile the actual sole-writer and mailbox code with deterministic gates at
 // the two scheduling boundaries. Socket writes are captured, not modeled by a
 // different selection algorithm. No gate or callback is added to production.
 func TestOrderedMutationWriterSchedulingGaps(t *testing.T) {
+	memory := writerMemoryCreditSource(t)
 	transport, err := os.ReadFile("transport.go")
 	if err != nil {
 		t.Fatal(err)
@@ -72,7 +88,7 @@ func TestOrderedMutationWriterSchedulingGaps(t *testing.T) {
 			code = strings.Replace(code, needle, needle+"\nws.takeGap()", 1)
 			dir := t.TempDir()
 			path := filepath.Join(dir, "writer.go")
-			if err := os.WriteFile(path, []byte(writerGapTypes+code+"\n"+loop+"\n"+entry), 0600); err != nil {
+			if err := os.WriteFile(path, []byte(writerGapTypes+memory+code+"\n"+loop+"\n"+entry), 0600); err != nil {
 				t.Fatal(err)
 			}
 			out, err := exec.Command("go", "run", path).CombinedOutput()
@@ -111,7 +127,7 @@ for trial:=0;trial<64;trial++{
  go func(){ws.writeLoop();close(finished)}();<-entered
  sid:=client.ID{1};var credit atomic.Int64
  notice:=client.EncodeMessage(client.Message{Kind:client.Push,Opcode:client.ObjectUpdateMessage,ID:client.ID{2}})
- if !ws.subscriptionResync.put(sid,notice,&credit){panic("notice rejected")}
+ if !ws.subscriptionResync.put(sid,notice,&credit,nil){panic("notice rejected")}
  ws.responses<-client.EncodeMessage(client.Message{Kind:client.Response,Opcode:client.ObjectAccepted,ID:client.ID{3},Body:client.ResponseBody(200,nil,"")})
  close(release);first:=<-ws.conn.sent;second:=<-ws.conn.sent;_,_=second,sid;ws.close();<-finished
  m,e:=client.DecodeMessage(first);if e!=nil{panic(e)}
@@ -125,10 +141,10 @@ const writerTakeGapMain = `func main(){
  ws:=&wsSession{conn:&fakeConn{make(chan []byte,8)},done:make(chan struct{}),responses:make(chan []byte,3)}
  var credit atomic.Int64
  notice:=func(id byte)[]byte{return client.EncodeMessage(client.Message{Kind:client.Push,Opcode:client.ObjectUpdateMessage,ID:client.ID{id}})}
- if !ws.subscriptionResync.put(client.ID{1},notice(11),&credit){panic("old notice rejected")}
+ if !ws.subscriptionResync.put(client.ID{1},notice(11),&credit,nil){panic("old notice rejected")}
  ws.responses<-client.EncodeMessage(client.Message{Kind:client.Response,Opcode:client.Ping,ID:client.ID{12}})
  var once sync.Once;ws.takeGap=func(){once.Do(func(){
- if !ws.subscriptionResync.put(client.ID{2},notice(22),&credit){panic("new notice rejected")}
+ if !ws.subscriptionResync.put(client.ID{2},notice(22),&credit,nil){panic("new notice rejected")}
  ws.responses<-client.EncodeMessage(client.Message{Kind:client.Response,Opcode:client.ObjectAccepted,ID:client.ID{33},Body:client.ResponseBody(200,nil,"")})
  })}
  var sent []client.Message
@@ -142,6 +158,7 @@ const writerTakeGapMain = `func main(){
 `
 
 func TestOrderedMutationWriterContinuousProducerProgress(t *testing.T) {
+	memory := writerMemoryCreditSource(t)
 	transport, err := os.ReadFile("transport.go")
 	if err != nil {
 		t.Fatal(err)
@@ -177,7 +194,7 @@ func TestOrderedMutationWriterContinuousProducerProgress(t *testing.T) {
 				loop = string(previous)
 			}
 			path := filepath.Join(t.TempDir(), "progress.go")
-			if err := os.WriteFile(path, []byte(types+q+"\n"+loop+"\n"+writerProgressMain), 0600); err != nil {
+			if err := os.WriteFile(path, []byte(types+memory+q+"\n"+loop+"\n"+writerProgressMain), 0600); err != nil {
 				t.Fatal(err)
 			}
 			out, err := exec.Command("go", "run", path).CombinedOutput()
@@ -197,7 +214,7 @@ const writerProgressMain = `func main(){
  ws:=&wsSession{conn:&fakeConn{},done:make(chan struct{}),responses:make(chan []byte,4),terminal:make(chan terminalReply,1),borrowedWrites:make(chan borrowedWrite,1),telemetry:telemetry{make(chan struct{},1)}}
  ws.gap=func(){};ws.takeGap=func(){}
  var credit atomic.Int64
- if !ws.subscriptionResync.put(client.ID{1},client.EncodeMessage(client.Message{Kind:client.Push,Opcode:client.ObjectUpdateMessage,ID:client.ID{2}}),&credit){panic("notice rejected")}
+ if !ws.subscriptionResync.put(client.ID{1},client.EncodeMessage(client.Message{Kind:client.Push,Opcode:client.ObjectUpdateMessage,ID:client.ID{2}}),&credit,nil){panic("notice rejected")}
  ack:=client.EncodeMessage(client.Message{Kind:client.Response,Opcode:client.ObjectAccepted,ID:client.ID{3},Body:client.ResponseBody(200,nil,"")})
  refill:=func(){for len(ws.responses)<cap(ws.responses){ws.responses<-ack}}
  var acknowledgements,borrowed,telemetrySent int

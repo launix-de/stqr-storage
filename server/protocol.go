@@ -711,6 +711,14 @@ func (s *Server) dispatch(m client.Message, ws *wsSession) ([]byte, int) {
 		status = statusOf(err)
 		return client.ResponseBody(status, nil, err.Error()), status
 	}
+	if m.Opcode == client.Hello {
+		d := client.Decoder{B: m.Body}
+		d.U16()
+		d.U16()
+		if d.U64()&capabilityRestartReconciliation != 0 {
+			return s.processIdentityResponse(status, result), status
+		}
+	}
 	if m.Opcode == client.StatsGet {
 		e := client.Encoder{}
 		e.V(uint64(status))
@@ -769,7 +777,7 @@ func (s *Server) execute(m client.Message, ws *wsSession) ([]byte, int, error) {
 		// mutation's update (or a fail-closed RESYNC) before its reply. This is
 		// a visibility cut, not durability or ordering across owner sessions.
 		// Consumers must bind both the subscription and reply to that session.
-		caps, membership, revision := client.CapabilityOrderedMutationPush|capabilityAcceptedStreams|client.CapabilityAcceptedReferences|client.CapabilityConnectionSync|client.CapabilityBucketFormat|client.CapabilityObjectReferences|client.CapabilityPeerTransport|client.CapabilityNodeAdmin|client.CapabilityObjectSubscriptions|client.CapabilityDurability, uint64(1), c.Generation
+		caps, membership, revision := client.CapabilityOrderedMutationPush|capabilityRestartReconciliation|capabilityAcceptedStreams|client.CapabilityAcceptedReferences|client.CapabilityConnectionSync|client.CapabilityBucketFormat|client.CapabilityObjectReferences|client.CapabilityPeerTransport|client.CapabilityNodeAdmin|client.CapabilityObjectSubscriptions|client.CapabilityDurability, uint64(1), c.Generation
 		if !referenceSupported {
 			caps &^= client.CapabilityObjectReferences | client.CapabilityAcceptedReferences
 		}

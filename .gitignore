@@ -51,3 +51,7 @@ __pycache__/
 # Generated UI resource included in the single Windows executable.
 /windows/cmd/stqr-windows/assets/
 /windows/cmd/stqr-windows/ui_payload_generated_windows.go
+# Optional node write-mark proof cache (metadata only, never data recovery authority).
+writeback-epoch.cache
+writeback-epoch.cache.publishing
+writeback-epoch.cache.consumed

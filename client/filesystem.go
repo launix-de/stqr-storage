@@ -271,7 +271,7 @@ func (f *Filesystem) Lookup(ctx context.Context, parent ObjectID, name string) (
 	}
 	return info, err
 }
-func (f *Filesystem) editDirectory(ctx context.Context, id ObjectID, fn func([]FSEntry) ([]FSEntry, error)) error {
+func (f *Filesystem) editDirectory(ctx context.Context, id ObjectID, linkDelta int64, fn func([]FSEntry) ([]FSEntry, error)) error {
 	_, err := f.mutate(ctx, id, func(n *fsNode) error {
 		entries, err := f.directory(ctx, *n)
 		if err != nil {
@@ -288,7 +288,7 @@ func (f *Filesystem) editDirectory(ctx context.Context, id ObjectID, fn func([]F
 		if uint64(len(data)) > f.directoryMemoryLimit {
 			return syscall.ENOMEM
 		}
-		if err = f.directoryLinks(ctx, n, entries); err != nil {
+		if err = f.adjustDirectoryLinks(ctx, n, entries, linkDelta); err != nil {
 			return err
 		}
 		err = f.stableBody(ctx, n, data)
@@ -340,7 +340,11 @@ func (f *Filesystem) createNode(ctx context.Context, parent ObjectID, name strin
 	if err != nil {
 		return FSInfo{}, err
 	}
-	err = f.editDirectory(ctx, parent, func(entries []FSEntry) ([]FSEntry, error) {
+	linkDelta := int64(0)
+	if kind == fsDirectory {
+		linkDelta = 1
+	}
+	err = f.editDirectory(ctx, parent, linkDelta, func(entries []FSEntry) ([]FSEntry, error) {
 		if findFSEntry(entries, name) >= 0 {
 			return nil, syscall.EEXIST
 		}

@@ -49,6 +49,7 @@ func (r *rangeManager) startPGWorkers() {
 				}
 			}
 			s.peerStatsMu.RUnlock()
+			policyPools := make(map[capacityPolicyPool]bool)
 			for _, d := range s.bucketSnapshots() {
 				if d.ID == systemBucket.String() || d.DeletionComplete || d.State == BucketDeleting {
 					continue
@@ -61,6 +62,10 @@ func (r *rangeManager) startPGWorkers() {
 					}
 				}
 				catalog.groups[group] = append(catalog.groups[group], d)
+				policyPools[capacityPoolForPolicy(d.Policy)] = true
+				if d.DesiredPolicy != nil {
+					policyPools[capacityPoolForPolicy(*d.DesiredPolicy)] = true
+				}
 			}
 			knownVolumes := make(map[volume.ID]bool)
 			for _, snapshot := range catalog.snapshots {
@@ -76,11 +81,7 @@ func (r *rangeManager) startPGWorkers() {
 					}
 				}
 			}
-			for disk := range r.capacityGoals {
-				if !knownVolumes[disk] {
-					delete(r.capacityGoals, disk)
-				}
-			}
+			r.pruneCapacityGoalsLocked(policyPools, knownVolumes)
 			for group := range r.balanceGroups {
 				if _, ok := catalog.groups[group]; !ok {
 					delete(r.balanceGroups, group)

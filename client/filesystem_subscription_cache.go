@@ -38,7 +38,6 @@ type subscriptionCacheEntry struct {
 	cost  uint64
 }
 
-const maxFilesystemSubscriptions = 1024
 const subscriptionCacheOverhead = 512
 
 func NewSubscriptionStore(c *Client, budget uint64) *SubscriptionStore {
@@ -194,7 +193,7 @@ func (c *SubscriptionStore) load(ctx context.Context, id ObjectID) ([]byte, Obje
 }
 func (c *SubscriptionStore) trimLocked() []*subscriptionCacheEntry {
 	var out []*subscriptionCacheEntry
-	for c.used > c.budget || len(c.entries) > maxFilesystemSubscriptions {
+	for c.used > c.budget {
 		el := c.lru.Back()
 		if el == nil {
 			break

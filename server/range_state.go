@@ -106,7 +106,7 @@ type rangeManager struct {
 	activity         atomic.Pointer[rangeActivity]
 	lastError        error
 	pressures        []rangePressure
-	capacityGoals    map[volume.ID]*capacityGoal
+	capacityGoals    map[capacityGoalKey]*capacityGoal
 	balanceGroups    map[string]*placementBalanceGate
 	balanceBusy      bool
 	balanceRestUntil time.Time

@@ -165,7 +165,7 @@ func TestFilesystemLargeDirectory(t *testing.T) {
 		}
 		entries[i] = FSEntry{Name: fmt.Sprintf("entry-%016d", i), ID: id}
 	}
-	if err := f.editDirectory(ctx, FilesystemRootID(), func([]FSEntry) ([]FSEntry, error) { return entries, nil }); err != nil {
+	if err := f.editDirectory(ctx, FilesystemRootID(), 0, func([]FSEntry) ([]FSEntry, error) { return entries, nil }); err != nil {
 		t.Fatal(err)
 	}
 	root, _, err := f.load(ctx, FilesystemRootID())

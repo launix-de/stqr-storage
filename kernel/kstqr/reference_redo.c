@@ -132,15 +132,26 @@ static int complete_claimed_intent(struct ks_fs *f, stqr_object_id id, stqr_id c
 	flush_work(&job.work);
 	return job.error;
 }
+/* Busy denotes an unresolved dependency, never permission to reclaim it.
+ * Keep the first retry prompt, then bound repeated full-reference probes. */
+static int ks_reference_busy_pause(unsigned *delay)
+{
+	int err = sq_pause(*delay);
+
+	if (*delay < 32)
+		*delay *= 2;
+	return err;
+}
 static int help_tx_pinned(struct ks_fs *f, stqr_object_id first, stqr_id *origin)
 {
 	stqr_object_id *stack = sq_alloc(128 * sizeof(*stack));
-	unsigned depth = 0;
+	unsigned depth = 0, pin_delay = 1;
 	int err = 0, result = -EAGAIN;
 	bool observed = false;
 	if (!stack)
 		return -ENOMEM;
 	stack[0] = first;
+	/* This is an algorithm retry bound, not an outage/ownership deadline. */
 	for (unsigned round = 0; round < 8192; round++) {
 		struct buf raw = {0}, journal = {0};
 		struct member *m = NULL;
@@ -161,7 +172,7 @@ static int help_tx_pinned(struct ks_fs *f, stqr_object_id first, stqr_id *origin
 			if (!err)
 				err = ks_object_reference(f, id, pin, 0);
 			if (err == -EBUSY) {
-				err = sq_pause(1);
+				err = ks_reference_busy_pause(&pin_delay);
 				if (!err)
 					continue;
 			}
@@ -169,6 +180,7 @@ static int help_tx_pinned(struct ks_fs *f, stqr_object_id first, stqr_id *origin
 				break;
 			pinned = true;
 		}
+		pin_delay = 1;
 		err = intent_get(f, id, &raw, &journal, &info);
 		if (err == -ENOENT && !own) {
 			err = 0;
@@ -221,11 +233,12 @@ static int help_tx_pinned(struct ks_fs *f, stqr_object_id first, stqr_id *origin
 			 * exactly as the Go filesystem helper does. A dependency still
 			 * blocks retirement; cancellation is an error, never permission to
 			 * replay REDO or publish heads without the exclusive claim. */
+			unsigned claim_delay = 1;
 			while (!err) {
 				err = ks_object_reference(f, id, claim, 2);
 				if (err != -EBUSY)
 					break;
-				err = sq_pause(1);
+				err = ks_reference_busy_pause(&claim_delay);
 			}
 			if (err)
 				goto cleanup;

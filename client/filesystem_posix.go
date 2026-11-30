@@ -29,6 +29,26 @@ func fsLinks(n fsNode) uint32 {
 	return 1
 }
 func setFSLinks(n *fsNode, count uint32) { n.links = count; n.extended = true }
+
+// adjustDirectoryLinks uses the child kinds already validated by the namespace
+// mutation. Legacy nodes, including legacy metadata rewritten with links=1,
+// acquire an authoritative count once when their next directory edit commits.
+func (f *Filesystem) adjustDirectoryLinks(ctx context.Context, n *fsNode, entries []FSEntry, delta int64) error {
+	if n.extended && n.links == 0 {
+		return ErrFSFormat
+	}
+	if !n.extended || n.links < 2 {
+		return f.directoryLinks(ctx, n, entries)
+	}
+	if delta < -int64(n.links-2) {
+		return ErrFSFormat
+	}
+	if delta > int64(math.MaxUint32-n.links) {
+		return syscall.EMLINK
+	}
+	setFSLinks(n, uint32(int64(n.links)+delta))
+	return nil
+}
 func (f *Filesystem) directoryLinks(ctx context.Context, n *fsNode, entries []FSEntry) error {
 	count := uint32(2)
 	for _, entry := range entries {
@@ -101,7 +121,7 @@ func (f *Filesystem) Link(ctx context.Context, parent ObjectID, name string, tar
 		if count == math.MaxUint32 {
 			return FSInfo{}, syscall.EMLINK
 		}
-		nextP, err := f.directoryImage(ctx, p.node, append(entries, FSEntry{Name: name, ID: target}))
+		nextP, err := f.directoryImage(ctx, p.node, append(entries, FSEntry{Name: name, ID: target}), 0)
 		if err != nil {
 			return FSInfo{}, err
 		}
@@ -156,7 +176,7 @@ func (f *Filesystem) unlinkNode(ctx context.Context, parent ObjectID, name strin
 			}
 			return ErrFSFormat
 		}
-		nextP, err := f.directoryImage(ctx, p.node, append(entries[:at], entries[at+1:]...))
+		nextP, err := f.directoryImage(ctx, p.node, append(entries[:at], entries[at+1:]...), 0)
 		if err != nil {
 			return err
 		}
