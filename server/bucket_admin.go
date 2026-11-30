@@ -421,6 +421,13 @@ func (s *Server) executeBuckets(m client.Message, p principal) ([]byte, int, err
 		}
 	}
 	description.Receipts = append(description.Receipts, receipt)
+	if m.Opcode == client.BucketDelete && !s.metadataPreview {
+		if _, rebase := s.cowDeletionRebasePlan(description); rebase {
+			if err := s.requireCOWRebaseCompatibility(s.ctx); err != nil {
+				return nil, 0, err
+			}
+		}
+	}
 	revision := description.Revision
 	if m.Opcode == client.BucketCreate || m.Opcode == client.BucketCreateInGroup {
 		revision = 0

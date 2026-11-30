@@ -49,6 +49,11 @@ func newBackupDeletionFixture(t *testing.T) *backupDeletionFixture {
 	f.remove("data", "1")
 	f.put("data", "new-day-2", []byte("created before second backup"))
 	f.clone("data", "backup-2.12")
+	// Preserve more than one page of physical middle-backup deltas. A
+	// sharing-preserving detach scans M's records rather than the whole graph.
+	for i := 20; i < 60; i++ {
+		f.put("data", fmt.Sprint(i), []byte(fmt.Sprintf("day-3/object-%d", i)))
+	}
 	f.put("data", "0", []byte("day-3"))
 	f.put("data", "2", []byte("changed after second backup"))
 	f.put("data", "new-day-3", []byte("not in second backup"))
@@ -225,6 +230,48 @@ func (f *backupDeletionFixture) startDeletion() client.ID {
 	return m.ID
 }
 
+// Validate sharing independently of the logical read oracle: copying all bytes
+// would preserve values but defeat removal of an intermediate COW namespace.
+func (f *backupDeletionFixture) checkSharing(stage string) {
+	f.t.Helper()
+	data, err := f.s.Bucket(f.buckets["data"].ID())
+	if err != nil {
+		f.t.Fatal(stage, err)
+	}
+	child, err := f.s.Bucket(f.buckets["data2"].ID())
+	if err != nil {
+		f.t.Fatal(stage, err)
+	}
+	physical, err := (cowServerObjects{server: f.s, metadata: true}).capture(f.ctx, child.ID(), backupObject("payload"))
+	if err != nil {
+		f.t.Fatal(stage, "capture unchanged child payload", err)
+	}
+	if physical != nil {
+		physical.close()
+		f.t.Fatal(stage, "unchanged payload was physically copied into data2 instead of remaining shared")
+	}
+	var parentLink string
+	parents := 0
+	for _, edge := range child.Describe().ClonePeers {
+		if edge.Bucket == data.ID().String() && edge.Direction == "parent" {
+			parents++
+			parentLink = edge.Link
+		}
+	}
+	if parents != 1 || parentLink == "" {
+		f.t.Fatal(stage, "data2 must retain exactly one directed parent edge to data", child.Describe().ClonePeers)
+	}
+	children := 0
+	for _, edge := range data.Describe().ClonePeers {
+		if edge.Bucket == child.ID().String() && edge.Direction == "child" && edge.Link == parentLink {
+			children++
+		}
+	}
+	if children != 1 {
+		f.t.Fatal(stage, "data must retain the reciprocal child edge to data2 with the same link identity", data.Describe().ClonePeers)
+	}
+}
+
 func (f *backupDeletionFixture) finishDeletion(operation client.ID) {
 	f.t.Helper()
 	deadline := time.Now().Add(30 * time.Second)
@@ -258,6 +305,7 @@ func (f *backupDeletionFixture) finishDeletion(operation client.ID) {
 		}
 	}
 	f.check("after completed deletion")
+	f.checkSharing("after completed deletion")
 	// A rewired or materialized graph must remain isolated on subsequent edits.
 	f.put("data", "0", []byte("live after deletion"))
 	f.rangePut("data2", "2", 0, []byte("restored after deletion"))
@@ -272,6 +320,7 @@ func TestCOWBackupDeletionAfterRestore(t *testing.T) {
 	f.sync()
 	f.restart()
 	f.check("restart after completed deletion")
+	f.checkSharing("restart after completed deletion")
 }
 
 func TestCOWBackupDeletionResumesAfterRestart(t *testing.T) {
@@ -279,7 +328,8 @@ func TestCOWBackupDeletionResumesAfterRestart(t *testing.T) {
 	f.sync()
 	operation := f.startDeletion()
 	// Observe actual per-object progress rather than interrupting before the
-	// worker ever started. 82 initial records require multiple 32-object pages.
+	// worker ever started. More than 32 preserved middle-backup deltas require
+	// multiple pages even when detach never inventories the unchanged ancestors.
 	deadline := time.Now().Add(10 * time.Second)
 	id := f.buckets["backup-2.12"].ID()
 	for {
@@ -306,4 +356,5 @@ func TestCOWBackupDeletionResumesAfterRestart(t *testing.T) {
 	f.sync()
 	f.restart()
 	f.check("second restart after completed deletion")
+	f.checkSharing("second restart after completed deletion")
 }

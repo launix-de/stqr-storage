@@ -660,6 +660,25 @@ func (s *Server) executeGlobalAdmin(m client.Message, actor principal) ([]byte, 
 	if _, err := c.resume(s.ctx); err != nil {
 		return nil, 0, err
 	}
+	if m.Opcode == client.BucketDelete && len(m.Body) >= 16 {
+		if err := s.requireAdmin(actor); err != nil {
+			return nil, 0, err
+		}
+		var id volume.ID
+		copy(id[:], m.Body[:16])
+		if b, err := s.Bucket(id); err == nil {
+			d := b.Describe()
+			d.State = BucketDeleting
+			// The actual delete receipt is added by the draft below. Only its
+			// actor is needed to classify this prospective directed rebase.
+			d.Receipts = append(d.Receipts, BucketReceipt{Actor: actor.User.ID, Opcode: client.BucketDelete})
+			if _, rebase := s.cowDeletionRebasePlan(d); rebase {
+				if err := s.requireCOWRebaseCompatibility(s.ctx); err != nil {
+					return nil, 0, err
+				}
+			}
+		}
+	}
 	var frozen []client.ID
 	if m.Opcode == client.BucketSetQuota || m.Opcode == client.BucketSetPolicy {
 		if len(m.Body) < 16 {
