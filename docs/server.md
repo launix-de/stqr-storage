@@ -1166,6 +1166,10 @@ account/grant revocation retires the token; unavailable metadata retains the fen
 Go, C and JavaScript recover at the SDK layer. They retain request IDs and prior
 write/receipt histories: reconnect requests no implicit durability fence and never
 converts an unanswered write or an obsolete server cut into successful Sync.
+An acknowledged accepted write can be fenced after restart only when the server
+proves its original boot-qualified mark. C synchronous Sync retries that explicit
+fence within its timeout; independently captured fences join with the same lease
+token without taking ownership or releasing the source grant.
 Buffered reads can retry; tentative bytes already delivered to a JavaScript sink
 cannot be replayed safely and surface an error. Application deadlines still apply.
 Offline FSCK stays pinned to its original session. Explicit lease end reports its

@@ -76,10 +76,17 @@ func TestGoClientRestartRecoveryResumableLease(t *testing.T) {
 	if data, _, e := c.Get(ctx, oid); e != nil || string(data) != "before" {
 		t.Fatal("socket reconnect", string(data), e)
 	}
+	// A normal block-device write has a visibility ACK but no prior FLUSH.
+	if _, err = c.Put(ctx, oid, []byte("accepted-before-restart"), client.PutOptions{RequestID: client.NewRequestID(), Accepted: true}); err != nil {
+		t.Fatal(err)
+	}
 	// Restart the actual persisted daemon, not a mock transport.
 	source = restartDaemonTestNode(t, source)
 	target = restartDaemonTestNode(t, target)
-	if data, _, e := c.Get(ctx, oid); e != nil || string(data) != "before" {
+	if err = c.Sync(ctx); err != nil {
+		t.Fatal("acknowledged pre-restart write fence", err)
+	}
+	if data, _, e := c.Get(ctx, oid); e != nil || string(data) != "accepted-before-restart" {
 		t.Fatal("daemon restart", string(data), e)
 	}
 	b, _ = source.node.Bucket(b.ID())
@@ -117,7 +124,7 @@ func crossLanguageRestart(t *testing.T, language string, fault ...string) {
 	if len(fault) > 0 {
 		mode = fault[0]
 	}
-	if mode != "" {
+	if mode != "" && mode != "pending-ack" {
 		proxy, dropped := lostLeaseReplyProxy(t, endpoint, mode)
 		endpoint = proxy.URL
 		t.Cleanup(func() {
@@ -146,6 +153,9 @@ func crossLanguageRestart(t *testing.T, language string, fault ...string) {
 	}
 	if mode == "corrupt-hello" {
 		cmd.Env = append(cmd.Env, "STQR_TEST_BAD_HELLO=1")
+	}
+	if mode == "pending-ack" {
+		cmd.Env = append(cmd.Env, "STQR_TEST_PENDING_ACK=1")
 	}
 
 	in, e := cmd.StdinPipe()
@@ -888,5 +898,11 @@ func TestResumableLeaseFailedAcquireRetainsLocalClaim(t *testing.T) {
 func TestResumableLeaseLostAcquisitionRequest(t *testing.T) {
 	for _, language := range []string{"c", "js"} {
 		t.Run(language, func(t *testing.T) { crossLanguageRestart(t, language, "drop-before-grant") })
+	}
+}
+
+func TestResumableLeaseAcknowledgedWritesAcrossRestart(t *testing.T) {
+	for _, language := range []string{"c", "js"} {
+		t.Run(language, func(t *testing.T) { crossLanguageRestart(t, language, "pending-ack") })
 	}
 }

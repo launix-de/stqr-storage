@@ -110,6 +110,7 @@ static int accepted_visibility_after_loss(stqr_client *c,unsigned op,int mutatio
 }
 static void async_fail(stqr_client *, struct sq_channel *, int);
 static int async_channel_pending(stqr_client *, struct sq_channel *);
+static int async_connection_sync_cut(stqr_client *,stqr_completion,void *,stqr_u64);
 static void route_free(struct sq_route *r) {
     if (!r) return;
     route_free(r->child[0]); route_free(r->child[1]); sq_free(r);
@@ -1727,19 +1728,44 @@ static void sync_async_complete(void *arg,int error,int status,void *data,size_t
     struct async_sync_wait *w=arg;(void)status;(void)n;(void)info;sq_free(data);w->error=error;w->done=1;
 }
 int stqr_sync(stqr_client *c) {
-    struct async_sync_wait wait={0};int result;
+    struct async_sync_wait wait;struct sq_channel *s,*original;
+    int result;unsigned budget;stqr_u64 started,cut;
     if(!c)return -EINVAL;
-    /* The asynchronous barrier joins prior logical completions on modern and
-     * legacy owners alike before taking their explicit persistence cut. */
-    result=stqr_connection_sync_async(c,sync_async_complete,&wait);
-    if(result)return result;
-    while(!wait.done) {
-        result=stqr_poll(c,c->timeout);
-        /* Broken channels cancel deferred joins and their pending callbacks.
-         * Drain other owners before this stack completion context expires. */
-        if(result<0 && !wait.done)broken(c);
+    budget=c->timeout;started=sq_now_ms();cut=c->async_sequence;
+    for(;;) {
+        memset(&wait,0,sizeof(wait));
+        /* Join the same logical prefix on each attempt. A transport retry is
+         * safe only for known ACKs: unknown mutations remain latched below. */
+        result=async_connection_sync_cut(c,sync_async_complete,&wait,cut);
+        if(!result) {
+            while(!wait.done) {
+                result=stqr_poll(c,c->timeout);
+                /* Drain every owner before the stack completion expires. */
+                if(result<0 && !wait.done)broken(c);
+            }
+            result=wait.error;
+        }
+        if(result!=-ECONNRESET && result!=-ENOTCONN && result!=-EPIPE && result!=-ETIMEDOUT)break;
+        if(any_lost(c) || !budget)break;
+        save_channel(c);original=c->active;
+        /* Retain every boot-qualified mark. Reconnect alone proves nothing;
+         * the next explicit barrier must obtain proof for the old prefixes. */
+        for(s=c->channels;s;s=s->next) {
+            if(s->socket)continue;
+            if(!(s->capabilities&STQR_CAP_RESUMABLE_LEASE)){result=-ENOTCONN;break;}
+            stqr_u64 elapsed=sq_now_ms()-started;
+            if(elapsed>=budget){result=-ETIMEDOUT;break;}
+            c->timeout=budget-(unsigned)elapsed;
+            load_channel(c,s);result=reconnect_active(c);save_channel(c);
+            if(result)break;
+        }
+        load_channel(c,original);
+        if(s)break;
+        stqr_u64 elapsed=sq_now_ms()-started;
+        if(elapsed>=budget){result=-ETIMEDOUT;break;}
+        c->timeout=budget-(unsigned)elapsed;
     }
-    return wait.error;
+    c->timeout=budget;return result;
 }
 
 static int decode_space(struct buf *r, stqr_space *space) {
@@ -1806,6 +1832,7 @@ static int fence_capture_owner(stqr_fence *f, const stqr_client *source,
         if (!strcmp(f->entries[i].client->authority,authority) &&
             (!f->entries[i].active || !memcmp(f->entries[i].target.boot.bytes,target.boot.bytes,16)) &&
             !memcmp(f->entries[i].client->bucket.bytes,source->bucket.bytes,16) &&
+            !memcmp(f->entries[i].client->lease.bytes,source->lease.bytes,16) &&
             f->entries[i].client->authorization_len==source->authorization_len &&
             (!source->authorization_len || !memcmp(f->entries[i].client->authorization,source->authorization,source->authorization_len))) {
             e=&f->entries[i]; break;
@@ -1826,6 +1853,11 @@ static int fence_capture_owner(stqr_fence *f, const stqr_client *source,
         memcpy(e->client->authority,authority,sizeof(e->client->authority));
         e->client->port=port; e->client->timeout=source->timeout;
         e->client->bucket=source->bucket;
+        /* Independent fences join the existing lease without owning it. A
+         * stale cached session must never cross a lease-token boundary. */
+        e->client->lease=source->lease;
+        e->client->lease_resumable=source->lease_resumable;
+        e->client->capabilities=source->capabilities;
         memcpy(e->client->format,source->format,sizeof(e->client->format));
         e->client->authorization=sq_alloc(source->authorization_len+1);
         if (!e->client->authorization) {

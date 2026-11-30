@@ -11,9 +11,11 @@ try {
   console.log('GRANT_REJECTED');
  } else {
  await c.beginObjectLease(false,{requestId:"1".repeat(32)});
- await c.put(oid,enc.encode('before'),{requestId:newID()});await c.sync();
+ await c.put(oid,enc.encode('before'),{requestId:newID(),accepted:!!env.STQR_TEST_PENDING_ACK});
+ if(!env.STQR_TEST_PENDING_ACK)await c.sync();
  const input=createInterface({input:process.stdin});
  console.log('LEASE_READY');for await(const line of input){assert.equal(line,'continue');break;}input.close();
+ if(env.STQR_TEST_PENDING_ACK)await c.sync();
  assert.equal(dec.decode((await c.get(oid)).data),'before');
  await c.put(oid,enc.encode('after'),{requestId:newID()});await c.sync();
  await c.endMaintenance();
