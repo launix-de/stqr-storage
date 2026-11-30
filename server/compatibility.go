@@ -395,6 +395,10 @@ func currentOperationSemantics() map[string]operationSemantics {
 	// installed catalogs. Keep emitting revision 3 so ordinary mixed-cluster
 	// requests continue unchanged; fresh provenance requires every Max >= 4.
 	result[fmt.Sprintf("%04x", peerControlInfo)] = operationSemantics{Emit: 3, Min: 3, Max: 4}
+	// Revision 4 guarantees the deleting-source admission fence used by COW
+	// rebase. The body is unchanged; keep emitting 3 for mixed-cluster ordinary
+	// preservation. Rebase activation requires every member's Max >= 4.
+	result[fmt.Sprintf("%04x", peerCowMaterialize)] = operationSemantics{Emit: 3, Min: 3, Max: 4}
 
 	return result
 }

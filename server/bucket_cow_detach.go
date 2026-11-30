@@ -14,6 +14,7 @@ type cowDetachProgress struct {
 	proof    [32]byte
 	after    *volume.ObjectID
 	complete bool
+	rebase   bool
 }
 
 // Work proceeds in bounded metadata pages. Progress is advisory RAM state:
@@ -39,10 +40,16 @@ func (s *Server) cowDetachStep(ctx context.Context, bucket volume.ID) (bool, err
 	if err != nil {
 		return false, err
 	}
+	if plan, ok := s.cowDeletionRebasePlan(description); ok {
+		if err := s.requireCOWRebaseCompatibility(ctx); err != nil {
+			return false, err
+		}
+		return s.cowRebaseStep(ctx, bucket, g, proof, plan)
+	}
 	s.cow.mu.Lock()
 	progress := s.cow.detaches[bucket]
 	s.cow.mu.Unlock()
-	if progress.proof != proof {
+	if progress.proof != proof || progress.rebase {
 		progress = cowDetachProgress{proof: proof}
 	}
 	endpoints := append([]volume.ID{bucket}, g.graph[bucket]...)
@@ -198,7 +205,7 @@ func (c *clusterController) finishCowDetaches(ctx context.Context) {
 		if err != nil {
 			return
 		}
-		step, cancel := context.WithTimeout(ctx, 5*time.Second)
+		step, cancel := s.cowDetachWorkContext(ctx, description)
 		_, err = s.cowDetachStep(step, id)
 		cancel()
 		if err != nil {
@@ -220,7 +227,7 @@ func (s *Server) cowLocalDetachStep(id volume.ID) error {
 	if !d.CloneDetach && d.DesiredPolicy == nil && d.State != BucketDeleting {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
+	ctx, cancel := s.cowDetachWorkContext(s.ctx, d)
 	defer cancel()
 	done, err := s.cowDetachStep(ctx, id)
 	if err != nil {
@@ -230,4 +237,15 @@ func (s *Server) cowLocalDetachStep(id volume.ID) error {
 		return errors.New("clone materialization is still in progress")
 	}
 	return nil
+}
+
+func (s *Server) cowDetachWorkContext(parent context.Context, d BucketDescription) (context.Context, context.CancelFunc) {
+	if _, rebase := s.cowDeletionRebasePlan(d); rebase {
+		// Copying still yields after32 records. Its final read-only coverage
+		// pass grows with the delta inventory; a fixed5s deadline would keep
+		// restarting a healthy large rebase forever. Preserve parent/SHORT
+		// cancellation instead, including throughout the scoped ALL decision.
+		return context.WithCancel(parent)
+	}
+	return context.WithTimeout(parent, 5*time.Second)
 }
