@@ -4,6 +4,7 @@ package winfs
 import (
 	"context"
 	"errors"
+	"syscall"
 	"time"
 
 	"github.com/launix-de/stqr-storage/client"
@@ -30,6 +31,15 @@ func (f *Filesystem) takeWritebackErrorLocked() error {
 	return err
 }
 
+func (f *Filesystem) rememberNativeErrorLocked(err error) {
+	if err == nil || errors.Is(err, syscall.EBADF) || f.Context.Err() != nil && errors.Is(err, f.Context.Err()) {
+		return
+	}
+	if f.writebackErr == nil {
+		f.writebackErr = err
+	}
+}
+
 // publishLocked confirms visibility, not physical durability. A failed buffer
 // remains owned by the shared write buffer; errors from background publication
 // are reported at the next write/flush/close boundary even after a later retry.
@@ -52,6 +62,19 @@ func (f *Filesystem) Flush(h uint64) error {
 	f.ioMu.Lock()
 	defer f.ioMu.Unlock()
 	return f.publishLocked(f.Context, v.id)
+}
+
+// Native cleanup may discard Flush's result. Preserve it until an operation
+// with a reportable result (including explicit Sync or shutdown Publish) sees it.
+func (f *Filesystem) nativeFlush(h uint64) error {
+	err := f.Flush(h)
+	if err != nil {
+		f.ioMu.Lock()
+		f.rememberNativeErrorLocked(err)
+		f.startWritebackLocked()
+		f.ioMu.Unlock()
+	}
+	return err
 }
 
 // Publish drains all locally staged data without a durability fence. Shutdown
