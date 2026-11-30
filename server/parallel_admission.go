@@ -36,12 +36,12 @@ func parallelReferenceCoordination(b *Bucket, p principal, id volume.ObjectID) b
 	return p.internalCoordination && !p.cowInternal && bucketLocalReferenceRoot(id) && d.Policy.Limits.Unlimited && d.Policy.Limits.Accounting == "logical"
 }
 
-// An ordinary Accepted plain write has no logical ceiling when both the
-// bucket and its creator budget are unlimited. Keep physical admission, but
-// do not demand or reconstruct an unused logical scalar after restart.
+// An ordinary Accepted plain write has no logical ceiling when its creator
+// budget is unlimited and its own bucket limit is unlimited or physical.
+// Keep physical admission, but never demand an unused logical scalar.
 func (s *Server) prefixLogicalQuotaUnbounded(b *Bucket) bool {
 	d := b.storageDescription()
-	if d.PrefixOwnerID == "" || len(d.ClonePeers) != 0 || !d.Policy.Limits.Unlimited || d.Policy.Limits.Accounting != "logical" {
+	if d.PrefixOwnerID == "" || len(d.ClonePeers) != 0 || !d.Policy.Limits.Unlimited && d.Policy.Limits.Accounting != "physical" {
 		return false
 	}
 	owner, err := s.findAccountID(d.PrefixOwnerID)
@@ -194,7 +194,7 @@ type parallelQuotaState struct {
 }
 
 // The physical-only kind skips no engine admission callback. It omits only a
-// meaningless logical-growth reservation for the private unlimited root.
+// meaningless logical-growth reservation when no logical ceiling exists.
 type mutationQuotaKind uint8
 
 const (
@@ -247,7 +247,8 @@ func nextMutationLength(op uint16, off, n uint64, old volume.Info, opt volume.Op
 }
 
 func (s *Server) reserveMutationQuota(b *Bucket, d BucketDescription, device volume.ID, key volume.Key, op uint16, off, n uint64, old volume.Info, repeated bool, opt volume.Options, kind mutationQuotaKind) (*mutationQuotaTicket, error) {
-	if kind == mutationPhysicalOnlyQuota && (!opt.Accepted || (!bucketLocalReferenceRoot(key.Object) && !s.prefixLogicalQuotaUnbounded(b)) || !d.Policy.Limits.Unlimited || d.Policy.Limits.Accounting != "logical") {
+	privateUnlimitedRoot := bucketLocalReferenceRoot(key.Object) && d.Policy.Limits.Unlimited && d.Policy.Limits.Accounting == "logical"
+	if kind == mutationPhysicalOnlyQuota && (!opt.Accepted || !privateUnlimitedRoot && !s.prefixLogicalQuotaUnbounded(b)) {
 		return nil, &exclusiveMutationRetry{}
 	}
 	if kind == mutationPhysicalOnlyQuota && d.PrefixOwnerID != "" {
