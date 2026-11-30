@@ -90,3 +90,23 @@ func TestUnusedGuaranteeSubtractsUsedBytes(t *testing.T) {
 		t.Fatal("used guarantee was deducted again")
 	}
 }
+
+func TestReplicaCapacityCountsCopiesAndNodeBottlenecks(t *testing.T) {
+	for _, tc := range []struct {
+		free   []uint64
+		copies int
+		want   uint64
+	}{
+		{[]uint64{100, 100}, 1, 200}, {[]uint64{100, 100}, 2, 100},
+		{[]uint64{100, 10}, 2, 10}, {[]uint64{100, 100, 1}, 2, 100},
+		{[]uint64{100, 100, 100}, 3, 100}, {[]uint64{100, 0}, 2, 0},
+	} {
+		if got := placementCopyCapacity(tc.free, tc.copies); got != tc.want {
+			t.Fatal(tc, got)
+		}
+	}
+	nodes := []quotaNodeCapacity{{Free: [3]uint64{100}}, {Free: [3]uint64{10}}}
+	if got := quotaCapacity(nodes, 0, 7, [3]uint64{}, 3); got.Available != 10 || got.Maximum != 17 {
+		t.Fatal("three-target/two-node current capacity", got)
+	}
+}

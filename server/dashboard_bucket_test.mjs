@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {Writer,Reader,NodeConnection,OP,envelope} from './dashboard/protocol.js';
 import {writeBucketPolicy,writeBucketQuota,parseBucketPage,parseQuota,defaultBucketPolicy} from './dashboard/bucket-codec.js';
-import {backupBucketName} from './dashboard/buckets.js';
+import {backupBucketName,replicationWarning} from './dashboard/buckets.js';
 const draft=()=>({id:'01000000000000000000000000000000',name:'example',state:'active',policy:defaultBucketPolicy()});
 test('dashboard Policy bytes match native BucketInfo.MarshalBinary without permission suffix',()=>{
  assert.equal(Buffer.from(writeBucketPolicy(new Writer(),draft()).bytes()).toString('hex'),'010000000000000000000000000000000100000000000000076578616d706c65000000000001000000000000000000000000000000000000000000000000000100000000000000001c020000');
@@ -68,4 +68,11 @@ test('backup names preserve the timestamp within the native UTF-8 name limit',()
   assert(Buffer.byteLength(backup)<=255);
   assert(!backup.includes('�'));
  }
+});
+
+test('replication warning renders cached deficits without changing the requested target',()=>{
+ const status={required_copies:3,minimum_copies:2,ranges:12,underreplicated_ranges:12,missing_copies:12,failed_ranges:0};
+ assert.match(replicationWarning(status),/^2\/3 Kopien/);
+ assert.equal(status.required_copies,3);
+ assert.equal(replicationWarning({...status,minimum_copies:3,underreplicated_ranges:0,missing_copies:0}),'');
 });

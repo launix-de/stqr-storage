@@ -1,8 +1,9 @@
 # Disk replication
 
 The PG's storage policy controls count/ALL replication and EVERYWHERE. The
-placement map records one primary and the required full replicas on distinct
-nodes. EVERYWHERE includes every member admitted by the PG's node mask,
+placement map records one primary and the active full replicas on distinct
+nodes. The configured target count can exceed the currently achievable count;
+missing copies remain work for later rebuild generations. EVERYWHERE includes every member admitted by the PG's node mask,
 including offline members. An unavailable required volume blocks dependent
 writes; transport failure never changes placement or elects another writer.
 
@@ -58,9 +59,26 @@ the PG node selection. Changing compression or masks preserves the selected
 count. EVERYWHERE encodes zero as the count and disables the count input. The
 editor limits RAM to one copy in count mode until RAM replication is available.
 
-Empty buckets can begin with their complete pinned replica set. If the required
-set cannot yet be built, writes wait rather than acknowledging one copy. An
-addition to existing data uses the durable range handoff journal: bulk COPY
+New count replication requires at least two distinct selected committed nodes;
+local volumes provide striping, not independent node replicas. A target of three
+copies on two nodes produces a primary plus one replica and retains target three.
+The dashboard marks the deficient bucket red. Status and failure counters are
+prepared when placement/catalog state is published, never by query-time scans.
+
+Empty buckets begin with the feasible pinned replica set. Writes use ALL ACKs of
+the active committed map; a missing future target copy does not block that map.
+An unavailable active copy still blocks its dependent writes, and primary
+unavailability never authorizes a replacement writer. Adding a node lets later
+native placement generations fill the missing copies automatically.
+
+Logical usable capacity accounts for copies on distinct node pools, with all
+internal volumes combined per node. Unequal pools are constrained by the nodes
+needed for replication, not merely aggregate free bytes divided by the copy
+count. Physical usage counts all stored copies; logical usage counts each object
+once. A three-copy target on two nodes reports the feasible two-copy pool while
+retaining the red target deficit.
+
+An addition to existing data uses the durable range handoff journal: bulk COPY
 while the old set accepts writes, a range fence for final CATCH_UP, then ACTIVATE.
 The primary retains its data and original retry receipts. Existing replicas
 learn the new map before the primary releases the fence.

@@ -4,6 +4,7 @@ package server
 import (
 	"bytes"
 	"math"
+	"math/bits"
 	"sort"
 
 	"github.com/launix-de/stqr-storage/client"
@@ -15,7 +16,9 @@ import (
 type placementDemand struct {
 	Bucket client.ID
 	Copies int
-	Bytes  uint64
+	// MinimumCopies permits a partial generation; zero requires the full target.
+	MinimumCopies int
+	Bytes         uint64
 }
 type placementResource struct {
 	Node           client.ID
@@ -194,7 +197,12 @@ func solvePlacement(demands []placementDemand, resources []placementResource, op
 		id := ranges.pop()
 		done[id] = true
 		demand := demands[id]
-		if demand.Copies < 1 || available[id] < demand.Copies {
+		minimumCopies := demand.MinimumCopies
+		if minimumCopies == 0 {
+			minimumCopies = demand.Copies
+		}
+		plannedCopies := min(demand.Copies, available[id])
+		if minimumCopies < 1 || minimumCopies > demand.Copies || plannedCopies < minimumCopies {
 			result.Pending = append(result.Pending, id)
 			continue
 		}
@@ -240,7 +248,20 @@ func solvePlacement(demands []placementDemand, resources []placementResource, op
 			ranks[cost.node] = rank
 			f.change(rank, 1, cost.cost)
 		}
-		least, ok := f.cheapest(demand.Copies)
+		// Choose the largest feasible copy count without changing the requested
+		// target. Pending work survives to the next placement generation.
+		low, high := minimumCopies, plannedCopies
+		for low < high {
+			mid := low + (high-low+1)/2
+			cost, known := f.cheapest(mid)
+			if known && cost <= budgetOf(demand.Bucket) {
+				low = mid
+			} else {
+				high = mid - 1
+			}
+		}
+		plannedCopies = low
+		least, ok := f.cheapest(plannedCopies)
 		if !ok || least > budgetOf(demand.Bucket) {
 			result.Pending = append(result.Pending, id)
 			continue
@@ -282,7 +303,7 @@ func solvePlacement(demands []placementDemand, resources []placementResource, op
 			}
 			rank := ranks[node]
 			f.change(rank, -1, minimum[node])
-			needed, ok := f.cheapest(demand.Copies - len(selected) - 1)
+			needed, ok := f.cheapest(plannedCopies - len(selected) - 1)
 			if !ok || needed > remaining-o.Quota {
 				f.change(rank, 1, minimum[node])
 				continue
@@ -290,13 +311,16 @@ func solvePlacement(demands []placementDemand, resources []placementResource, op
 			selected = append(selected, edge)
 			used[node] = true
 			remaining -= o.Quota
-			if len(selected) == demand.Copies {
+			if len(selected) == plannedCopies {
 				break
 			}
 		}
-		if len(selected) != demand.Copies {
+		if len(selected) != plannedCopies {
 			result.Pending = append(result.Pending, id)
 			continue
+		}
+		if plannedCopies < demand.Copies {
+			result.Pending = append(result.Pending, id)
 		}
 		result.Assignments[id] = selected
 		result.Order = append(result.Order, id)
@@ -305,4 +329,30 @@ func solvePlacement(demands []placementDemand, resources []placementResource, op
 		}
 	}
 	return result
+}
+
+// placementCopyCapacity is the pool capacity for equal-sized copies on distinct
+// nodes. Multiple local volumes are already summed into each node. The smallest
+// node can constrain a replicated pool; total/copies alone would overstate it.
+func placementCopyCapacity(nodeFree []uint64, copies int) uint64 {
+	if copies < 1 || len(nodeFree) < copies {
+		return 0
+	}
+	free := append([]uint64(nil), nodeFree...)
+	sort.Slice(free, func(i, j int) bool { return free[i] < free[j] })
+	var sum placementAmount
+	for _, n := range free {
+		sum = sum.add(placementAmount{lo: n})
+	}
+	limit := uint64(math.MaxUint64)
+	for removed := 0; removed < copies; removed++ {
+		divisor := uint64(copies - removed)
+		value := uint64(math.MaxUint64)
+		if sum.hi < divisor {
+			value, _ = bits.Div64(sum.hi, sum.lo, divisor)
+		}
+		limit = min(limit, value)
+		sum = sum.sub(placementAmount{lo: free[len(free)-1-removed]})
+	}
+	return limit
 }

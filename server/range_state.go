@@ -980,6 +980,7 @@ func (r *rangeManager) rebuildLocked() error {
 	if err != nil {
 		return err
 	}
+	image.prepareReplicationStatus(r.server.currentSystem.Load())
 	r.server.resyncMovedSubscriptions(image)
 	r.server.placement.Store(image)
 	r.server.applyUserQuotaHandoffCuts(beforePlacement, image, usageCuts)

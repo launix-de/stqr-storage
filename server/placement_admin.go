@@ -19,9 +19,10 @@ const (
 
 type placementGroupListEntry struct {
 	PlacementGroup
-	BucketCount    uint64         `json:"bucket_count"`
-	PendingBuckets uint64         `json:"pending_buckets"`
-	Rebuild        *pgRebuildInfo `json:"rebuild,omitempty"`
+	Replication    groupReplicationStatus `json:"replication"`
+	BucketCount    uint64                 `json:"bucket_count"`
+	PendingBuckets uint64                 `json:"pending_buckets"`
+	Rebuild        *pgRebuildInfo         `json:"rebuild,omitempty"`
 }
 
 type placementGroupReceipt struct {
@@ -65,22 +66,6 @@ func (s *Server) executePlacementAdmin(m client.Message, p principal) ([]byte, i
 		if d.Done() != nil || limit == 0 || limit > 1000 {
 			return nil, 0, client.ErrProtocol
 		}
-		counts, pending := map[string]uint64{}, map[string]uint64{}
-		for _, b := range s.bucketSnapshots() {
-			if b.DeletionComplete {
-				continue
-			}
-			ids := map[string]bool{b.Policy.PlacementGroup: true}
-			if b.DesiredPolicy != nil {
-				ids[b.DesiredPolicy.PlacementGroup] = true
-			}
-			for id := range ids {
-				counts[id]++
-				if b.DesiredPolicy != nil {
-					pending[id]++
-				}
-			}
-		}
 		page := []placementGroupListEntry{}
 		next := ""
 		budget := client.MaxMessage - 1024
@@ -92,7 +77,11 @@ func (s *Server) executePlacementAdmin(m client.Message, p principal) ([]byte, i
 				next = page[len(page)-1].ID
 				break
 			}
-			entry := placementGroupListEntry{PlacementGroup: g, BucketCount: counts[g.ID], PendingBuckets: pending[g.ID]}
+			count := s.cachedBucketGroupCount(g.ID)
+			entry := placementGroupListEntry{PlacementGroup: g, BucketCount: count.Buckets, PendingBuckets: count.Pending}
+			if image := s.placement.Load(); image != nil {
+				entry.Replication = image.replicationGroups[g.ID]
+			}
 			if s.scopes != nil && g.ID != systemPlacementGroup.String() {
 				entry.Rebuild = s.scopes.pgInfo(g.ID)
 			}
@@ -311,13 +300,10 @@ func (s *Server) executePlacementAdmin(m client.Message, p principal) ([]byte, i
 				return nil, 0, ErrBucketConflict
 			}
 			settings.Version = 1
-			settings.Nodes = nodes
 			if schema == 1 {
 				p := storagePolicy(DefaultBucketPolicy())
 				settings.Storage = &p
 			}
-			object.Groups = append(object.Groups, PlacementGroup{ID: id.String(), Name: name, Revision: 1, Effective: settings})
-			receipt.Status = 201
 		} else {
 			g := object.Groups[index]
 			if g.Revision != expected || g.Desired != nil {
@@ -330,11 +316,20 @@ func (s *Server) executePlacementAdmin(m client.Message, p principal) ([]byte, i
 				settings = g.Effective
 			}
 			settings.Version = g.Effective.Version + 1
-			settings.Nodes = nodes
-			mask, err := normalizePlacementMask(settings)
-			if err != nil {
-				return nil, 0, err
-			}
+		}
+		settings.Nodes = nodes
+		mask, err := normalizePlacementMask(settings)
+		if err != nil {
+			return nil, 0, err
+		}
+		if err := s.admitPlacementReplication(mask); err != nil {
+			return nil, 0, err
+		}
+		if index < 0 {
+			object.Groups = append(object.Groups, PlacementGroup{ID: id.String(), Name: name, Revision: 1, Effective: mask})
+			receipt.Status = 201
+		} else {
+			g := object.Groups[index]
 			g.Revision++
 			g.Name = name
 			if !reflect.DeepEqual(mask.Nodes, g.Effective.Nodes) || mask.NodeSelection != g.Effective.NodeSelection || !reflect.DeepEqual(mask.Storage, g.Effective.Storage) || !reflect.DeepEqual(mask.FailureDomains, g.Effective.FailureDomains) {

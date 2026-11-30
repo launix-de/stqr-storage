@@ -86,8 +86,15 @@ func TestDaemonReplicaLossRebuildsRequiredCopies(t *testing.T) {
 			}
 			primary := byID[entry.Locations[0].Node].node
 			live, _ := primary.Bucket(bucket.ID())
-			if _, err := live.Append(ctx, actor, object, []byte("too-early"), volume.Options{RequestID: volume.ID(client.NewRequestID())}); statusOf(err) != 503 {
-				t.Fatal("acknowledged write before required replicas were restored", err)
+			if _, err := live.Append(ctx, actor, object, []byte("-active"), volume.Options{RequestID: volume.ID(client.NewRequestID())}); err != nil {
+				t.Fatal("committed surviving set cannot accept writes", err)
+			}
+			for _, loc := range entry.Locations {
+				copy, _ := byID[loc.Node].node.Bucket(bucket.ID())
+				data, _, err := copy.Get(ctx, actor, object)
+				if err != nil || string(data) != "once-active" {
+					t.Fatal("active replica missed acknowledged write", string(data), err)
+				}
 			}
 			awaitReplicaDestinations(t, primary, 3)
 			targetMap := primary.scopes.buildPlacementTargets(group.String(), primary.bucketSnapshots())
@@ -111,7 +118,7 @@ func TestDaemonReplicaLossRebuildsRequiredCopies(t *testing.T) {
 			for _, loc := range entry.Locations {
 				copy, _ := byID[loc.Node].node.Bucket(bucket.ID())
 				data, _, err := copy.Get(ctx, actor, object)
-				if err != nil || string(data) != "once" {
+				if err != nil || string(data) != "once-active" {
 					t.Fatal("replacement data", string(data), err)
 				}
 			}

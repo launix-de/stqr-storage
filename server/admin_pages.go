@@ -180,7 +180,7 @@ func (s *Server) executeBucketListPage(body []byte, p principal) ([]byte, int, e
 			continue
 		}
 		b.Receipts = nil
-		entry := bucketListEntry{BucketDescription: b}
+		entry := bucketListEntry{BucketDescription: b, Replication: s.bucketReplicationStatus(client.ID(newVolumeID(b.ID)))}
 		if !b.Policy.Limits.Unlimited {
 			bucket, e := s.Bucket(mustBucketID(b.ID))
 			if e != nil {

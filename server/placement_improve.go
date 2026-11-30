@@ -228,7 +228,7 @@ func improvePlacement(ctx context.Context, d []placementDemand, v []placementRes
 		if r&63 == 0 && stop() {
 			return finish()
 		}
-		if r >= len(d) || len(ids) != d[r].Copies {
+		if r >= len(d) || len(ids) > d[r].Copies || len(ids) < max(1, d[r].MinimumCopies) || d[r].MinimumCopies == 0 && len(ids) != d[r].Copies {
 			return finish()
 		}
 		seen := make(map[client.ID]bool, len(ids))

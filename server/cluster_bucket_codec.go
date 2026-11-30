@@ -30,15 +30,8 @@ func (c *clusterController) finishBucketPolicies(ctx context.Context) {
 			continue
 		}
 		id, _ := bucketID(description.ID)
-		need := s.requiredReplicas(*description.DesiredPolicy, s.currentSystem.Load().manifest.Membership)
-		countsReady := true
-		for _, entry := range s.placement.Load().bucketEntries(client.ID(id)) {
-			if len(entry.Locations) != need {
-				countsReady = false
-				break
-			}
-		}
-		if !countsReady {
+		status := s.bucketReplicationStatus(client.ID(id))
+		if status == nil || status.Ranges == 0 || status.MinimumCopies == 0 {
 			continue
 		}
 		if description.Policy.PlacementGroup != "" {
@@ -207,14 +200,6 @@ func (s *Server) policyRangesReady(bucket volume.ID, version uint64) bool {
 	if image == nil {
 		return false
 	}
-	entries := image.bucketEntries(client.ID(bucket))
-	if len(entries) == 0 {
-		return false
-	}
-	for _, entry := range entries {
-		if entry.PolicyVersion != version {
-			return false
-		}
-	}
-	return true
+	counters, ok := image.counters[client.ID(bucket)]
+	return ok && len(counters.versions) == 1 && counters.versions[version] > 0
 }

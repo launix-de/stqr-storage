@@ -19,11 +19,12 @@ import (
 // TODO(multinode): combine admitted peers using the same accounting as admission.
 type bucketListEntry struct {
 	BucketDescription
-	UsedBytes                   *uint64 `json:"used_bytes,omitempty"`
-	OccupiedPhysicalBytes       *uint64 `json:"occupied_physical_bytes,omitempty"`
-	UsageError                  string  `json:"usage_error,omitempty"`
-	GuaranteedRemainingPhysical *uint64 `json:"guaranteed_remaining_physical,omitempty"`
-	GuaranteeEstimateShortfall  *uint64 `json:"guarantee_estimate_shortfall,omitempty"`
+	Replication                 *bucketReplicationStatus `json:"replication,omitempty"`
+	UsedBytes                   *uint64                  `json:"used_bytes,omitempty"`
+	OccupiedPhysicalBytes       *uint64                  `json:"occupied_physical_bytes,omitempty"`
+	UsageError                  string                   `json:"usage_error,omitempty"`
+	GuaranteedRemainingPhysical *uint64                  `json:"guaranteed_remaining_physical,omitempty"`
+	GuaranteeEstimateShortfall  *uint64                  `json:"guarantee_estimate_shortfall,omitempty"`
 }
 
 func bucketAdminOpcode(op uint16) bool {
@@ -152,7 +153,7 @@ func (s *Server) executeBuckets(m client.Message, p principal) ([]byte, int, err
 				break
 			}
 			b.Receipts = nil
-			entry := bucketListEntry{BucketDescription: b}
+			entry := bucketListEntry{BucketDescription: b, Replication: s.bucketReplicationStatus(client.ID(newVolumeID(b.ID)))}
 			if !b.Policy.Limits.Unlimited {
 				id, e := bucketID(b.ID)
 				if e != nil {
