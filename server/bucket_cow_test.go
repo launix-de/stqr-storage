@@ -726,8 +726,17 @@ func TestBucketCOWDeletingIntermediateBucketPreservesDifferentNeighborViews(t *t
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if len(a.Describe().ClonePeers) > 0 || len(c.Describe().ClonePeers) > 0 {
-		t.Fatal("deleted clone connection survived cleanup")
+	left, right := a.Describe().ClonePeers, c.Describe().ClonePeers
+	if len(left) != 1 || len(right) != 1 || left[0].Bucket != c.ID().String() || right[0].Bucket != a.ID().String() || left[0].Direction != "child" || right[0].Direction != "parent" || left[0].Link != right[0].Link {
+		t.Fatal("middle deletion did not retain reciprocal inheritance", left, right)
+	}
+	put(a, "source after rebase")
+	if data, _, err := c.Get(ctx, actor, id); err != nil || string(data) != "second" {
+		t.Fatal("reparented child lost its delta", string(data), err)
+	}
+	put(c, "child after rebase")
+	if data, _, err := a.Get(ctx, actor, id); err != nil || string(data) != "source after rebase" {
+		t.Fatal("reparented child changed its parent", string(data), err)
 	}
 }
 
