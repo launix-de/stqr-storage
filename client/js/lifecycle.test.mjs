@@ -135,3 +135,22 @@ test("unknown additive capability preserves legacy connection behavior", async (
     await c.close();
   }
 });
+
+test("recovery never replays tentative read bytes into a sink", () =>
+  alive(async () => {
+    const { c, t } = await fixture(2000);
+    const failure = new Error("connection reset after a partial stream");
+    let submissions = 0;
+    const delivered = [];
+    t.request = async (_op, _body, options) => {
+      submissions++;
+      await options.sink(new Uint8Array([1, 2, 3]));
+      throw failure;
+    };
+    try {
+      await assert.rejects(c.getTo("0".repeat(64), (part) => delivered.push(...part)),
+        (error) => error === failure);
+      assert.equal(submissions, 1);
+      assert.deepEqual(delivered, [1, 2, 3]);
+    } finally { await c.close(); }
+  }));

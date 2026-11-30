@@ -345,7 +345,10 @@ int main(void) {
             CHECK(!stqr_get(c,id,&data,&n,&info));
             CHECK(n==6 && !memcmp(data,"leased",6));stqr_free(data);
         }
-        CHECK(!stqr_sync(c));CHECK(stqr_reconnect(c)==-ESTALE);
+        CHECK(!stqr_sync(c));CHECK(!stqr_reconnect(c));
+        CHECK(!stqr_get(c,id,&data,&n,&info));
+        CHECK(n==6 && !memcmp(data,"leased",6));stqr_free(data);
+        CHECK(!stqr_object_lease_end(c));
         stqr_close(c);puts("cluster lease owner redirects passed");return 0;
     }
     if (mode && !strcmp(mode,"routing")) {

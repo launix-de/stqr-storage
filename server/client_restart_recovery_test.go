@@ -1,0 +1,474 @@
+// SPDX-License-Identifier: GPL-3.0-only
+package server
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"fmt"
+	"github.com/gorilla/websocket"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/launix-de/stqr-storage/client"
+)
+
+func closeLeaseSockets(s *Server) {
+	s.wsMu.Lock()
+	defer s.wsMu.Unlock()
+	for ws := range s.sockets {
+		if ws.authorization != nil && ws.authorization.leaseOwner.Load() {
+			ws.close()
+		}
+	}
+}
+
+func TestGoClientRestartRecoveryResumableLease(t *testing.T) {
+	source, target := startAutomaticDaemonPair(t, false)
+	addTestVolume(t, source.node, "reconnect", "hdd", 32<<20)
+	b, _ := createProtocolBucket(t, source.node, "resume-go")
+	a := source.node.cfg.Auth.BootstrapAdmin
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	c, err := client.Dial(ctx, source.node.cfg.Node.Advertise, a.Username, a.Password, client.ID(b.ID()), "opaque-recovery")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if err = c.BeginObjectLease(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	oid := client.ObjectID{1}
+	if _, err = c.Put(ctx, oid, []byte("before"), client.PutOptions{RequestID: client.NewRequestID()}); err != nil {
+		t.Fatal(err)
+	}
+	if err = c.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	before := source.node.leaseRecord(b)
+	if before == nil || !before.Resumable || !before.Confirmed {
+		t.Fatal("resumable grant absent", before)
+	}
+	// Wait beyond the old orphan timer: disconnect is not permission to unlock.
+	closeLeaseSockets(source.node)
+	time.Sleep(1200 * time.Millisecond)
+	if !b.underMaintenance() {
+		t.Fatal("socket loss released the lease")
+	}
+	for _, s := range []*Server{source.node, target.node} {
+		other, e := client.Dial(ctx, s.cfg.Node.Advertise, a.Username, a.Password, client.ID(b.ID()), "opaque-recovery")
+		if e == nil {
+			other.Close()
+			t.Fatal("competing holder admitted")
+		}
+	}
+	if data, _, e := c.Get(ctx, oid); e != nil || string(data) != "before" {
+		t.Fatal("socket reconnect", string(data), e)
+	}
+	// Restart the actual persisted daemon, not a mock transport.
+	source = restartDaemonTestNode(t, source)
+	target = restartDaemonTestNode(t, target)
+	if data, _, e := c.Get(ctx, oid); e != nil || string(data) != "before" {
+		t.Fatal("daemon restart", string(data), e)
+	}
+	b, _ = source.node.Bucket(b.ID())
+	after := source.node.leaseRecord(b)
+	if after == nil || after.Token != before.Token || after.Sequence != before.Sequence || after.Released {
+		t.Fatal("lease identity changed", after)
+	}
+	if _, err = c.Put(ctx, oid, []byte("after"), client.PutOptions{RequestID: client.NewRequestID(), Accepted: true}); err != nil {
+		t.Fatal("resumed write", err)
+	}
+	if err = c.Sync(ctx); err != nil {
+		t.Fatal("resumed fence", err)
+	}
+	if data, _, e := c.Get(ctx, oid); e != nil || string(data) != "after" {
+		t.Fatal("resumed readback", e)
+	}
+	closeLeaseSockets(source.node) // Exercise a transport-loss race during Close.
+	if err = c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if b.underMaintenance() {
+		t.Fatal("explicit close retained grant")
+	}
+	t.Log("CLIENT_RESTART_RECOVERY_VERIFIED")
+}
+
+func crossLanguageRestart(t *testing.T, language string, loseGrant ...bool) {
+	t.Helper()
+	source, target := startAutomaticDaemonPair(t, false)
+	addTestVolume(t, source.node, "reconnect", "hdd", 32<<20)
+	b, _ := createProtocolBucket(t, source.node, "resume-"+language)
+	a := source.node.cfg.Auth.BootstrapAdmin
+	endpoint := source.node.cfg.Node.Advertise
+	if len(loseGrant) > 0 && loseGrant[0] {
+		proxy, dropped := lostLeaseReplyProxy(t, endpoint)
+		endpoint = proxy.URL
+		t.Cleanup(func() {
+			if !dropped.Load() {
+				t.Error("grant reply fault was not exercised")
+			}
+		})
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 55*time.Second)
+	defer cancel()
+	var cmd *exec.Cmd
+	if language == "c" {
+		binary := filepath.Join(t.TempDir(), "restart-client")
+		args := []string{"-std=c11", "-Wall", "-Wextra", "-Werror", "-I../client/c/include", "-I../client/c/src", "../client/c/src/core.c", "../client/c/src/posix.c", "../client/c/tests/restart.c", "-lcrypto", "-o", binary}
+		if out, e := exec.CommandContext(ctx, "cc", args...).CombinedOutput(); e != nil {
+			t.Fatalf("compile: %v\n%s", e, out)
+		}
+		cmd = exec.CommandContext(ctx, binary)
+	} else {
+		cmd = exec.CommandContext(ctx, "node", "js_client_restart.mjs")
+	}
+	cmd.Env = append(os.Environ(), "STQR_TEST_URL="+endpoint, "STQR_TEST_USER="+a.Username, "STQR_TEST_PASSWORD="+a.Password, "STQR_TEST_BUCKET="+b.ID().String())
+	in, e := cmd.StdinPipe()
+	if e != nil {
+		t.Fatal(e)
+	}
+	out, e := cmd.StdoutPipe()
+	if e != nil {
+		t.Fatal(e)
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if e = cmd.Start(); e != nil {
+		t.Fatal(e)
+	}
+	defer func() {
+		in.Close()
+		if cmd.ProcessState == nil {
+			cmd.Process.Kill()
+			cmd.Wait()
+		}
+	}()
+	scanner := bufio.NewScanner(out)
+	if !scanner.Scan() || scanner.Text() != "LEASE_READY" {
+		cmd.Process.Kill()
+		cmd.Wait()
+		t.Fatalf("client readiness %q: %s", scanner.Text(), stderr.String())
+	}
+	old := source.node.leaseRecord(b)
+	if old == nil || !old.Resumable || !old.Confirmed {
+		t.Fatal("client failed to negotiate resumable grant")
+	}
+	source = restartDaemonTestNode(t, source)
+	target = restartDaemonTestNode(t, target)
+	fmt.Fprintln(in, "continue")
+	var lines []string
+	for scanner.Scan() {
+		lines = append(lines, scanner.Text())
+	}
+	if e = cmd.Wait(); e != nil {
+		t.Fatalf("%s client: %v\n%s\n%s", language, e, strings.Join(lines, "\n"), stderr.String())
+	}
+	if !strings.Contains(strings.Join(lines, "\n"), "CLIENT_RESUMED") {
+		t.Fatal(lines, stderr.String())
+	}
+	b, _ = source.node.Bucket(b.ID())
+	if b.underMaintenance() {
+		t.Fatal("client close failed to release lease")
+	}
+	t.Log("CROSS_LANGUAGE_RESTART_RECOVERY_VERIFIED", language)
+}
+func TestCClientRestartRecovery(t *testing.T)  { crossLanguageRestart(t, "c") }
+func TestJSClientRestartRecovery(t *testing.T) { crossLanguageRestart(t, "js") }
+
+func TestResumableLeaseSecurity(t *testing.T) {
+	source, target := startAutomaticDaemonPair(t, false)
+	addTestVolume(t, source.node, "security", "hdd", 16<<20)
+	b, _ := createProtocolBucket(t, source.node, "resume-security")
+	other, _ := createProtocolBucket(t, source.node, "other-scope")
+	create, uid := createUserMessage("resume-user", "resume-password")
+	if _, status := source.node.dispatchAs(create, nil, userPrincipal(t, source.node)); status != 201 {
+		t.Fatal(status)
+	}
+	grantUserDeleteBucket(t, source.node, b, uid, BucketAllPermissions)
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+	c, e := client.Dial(ctx, source.node.cfg.Node.Advertise, "resume-user", "resume-password", client.ID(b.ID()), "opaque-recovery")
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer c.Close()
+	if e = c.BeginObjectLease(ctx, true); e != nil {
+		t.Fatal(e)
+	}
+	token, e := c.ObjectLeaseToken()
+	if e != nil {
+		t.Fatal(e)
+	}
+	if joined, e := client.DialObjectLease(ctx, source.node.cfg.Node.Advertise, "resume-user", "resume-password", client.ID(b.ID()), "opaque-recovery", client.NewRequestID()); e == nil {
+		joined.Close()
+		t.Fatal("wrong token admitted")
+	}
+	a := source.node.cfg.Auth.BootstrapAdmin
+	if joined, e := client.DialObjectLease(ctx, source.node.cfg.Node.Advertise, a.Username, a.Password, client.ID(other.ID()), "opaque-recovery", token); e == nil {
+		joined.Close()
+		t.Fatal("cross-bucket token admitted")
+	}
+	if joined, e := client.DialObjectLease(ctx, target.node.cfg.Node.Advertise, "resume-user", "resume-password", client.ID(b.ID()), "opaque-recovery", token); e != nil {
+		t.Fatal("joined route", e)
+	} else {
+		if e = joined.EndObjectLease(ctx); e == nil {
+			t.Fatal("joined route released owner's lease")
+		}
+		joined.Close()
+	}
+	closeLeaseSockets(source.node)
+	if _, e = c.Put(ctx, client.ObjectID{1}, []byte("forbidden"), client.PutOptions{RequestID: client.NewRequestID()}); e == nil {
+		t.Fatal("read-only lease became writable after reconnect")
+	}
+	// Revocation must reject the retained token as well as an already-open socket.
+	if _, status := source.node.dispatchAs(updateUserRole(uid, "resume-user", 0, true), nil, userPrincipal(t, source.node)); status != 200 {
+		t.Fatal("disable", status)
+	}
+	closeLeaseSockets(source.node)
+	short, stop := context.WithTimeout(ctx, 2*time.Second)
+	defer stop()
+	if _, _, e = c.Get(short, client.ObjectID{1}); e == nil {
+		t.Fatal("revoked holder resumed")
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for b.underMaintenance() && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if b.underMaintenance() {
+		t.Fatal("explicit account revocation stranded the fence")
+	}
+	if _, status := source.node.dispatchAs(updateUserRole(uid, "resume-user", 0, false), nil, userPrincipal(t, source.node)); status != 200 {
+		t.Fatal("enable", status)
+	}
+	if stale, e := client.DialObjectLease(ctx, source.node.cfg.Node.Advertise, "resume-user", "resume-password", client.ID(b.ID()), "opaque-recovery", token); e == nil {
+		stale.Close()
+		t.Fatal("revoked token resurrected")
+	}
+	t.Log("CLIENT_RESTART_RECOVERY_VERIFIED security")
+}
+
+// Transparent native relay, dropping exactly one successful lease reply after
+// the server completed acquisition. Requests and later reconnects are unchanged.
+func lostLeaseReplyProxy(t *testing.T, endpoint string) (*httptest.Server, *atomic.Bool) {
+	t.Helper()
+	target, _ := url.Parse(endpoint)
+	httpProxy := httputil.NewSingleHostReverseProxy(target)
+	dropped := new(atomic.Bool)
+	host := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !websocket.IsWebSocketUpgrade(r) {
+			httpProxy.ServeHTTP(w, r)
+			return
+		}
+		headers := http.Header{}
+		for _, key := range []string{"Authorization", client.BucketHeader, client.FormatHeader, bucketLeaseHeader, "X-STQR-Lease-Owner", "Cookie", "Origin"} {
+			if value := r.Header.Get(key); value != "" {
+				headers.Set(key, value)
+			}
+		}
+		dialer := websocket.Dialer{Subprotocols: websocket.Subprotocols(r)}
+		up, response, err := dialer.DialContext(r.Context(), "ws://"+target.Host+r.URL.RequestURI(), headers)
+		if err != nil {
+			status := 503
+			if response != nil {
+				status = response.StatusCode
+				response.Body.Close()
+			}
+			http.Error(w, "upgrade rejected", status)
+			return
+		}
+		defer up.Close()
+		extra := http.Header{}
+		if response != nil {
+			extra.Set(client.BucketHeader, response.Header.Get(client.BucketHeader))
+		}
+		upgrader := websocket.Upgrader{Subprotocols: []string{"stqr.v2"}, CheckOrigin: func(*http.Request) bool { return true }}
+		down, err := upgrader.Upgrade(w, r, extra)
+		if err != nil {
+			return
+		}
+		defer down.Close()
+		finished := make(chan struct{}, 2)
+		go func() {
+			defer func() { finished <- struct{}{} }()
+			for {
+				kind, data, e := down.ReadMessage()
+				if e != nil {
+					return
+				}
+				if up.WriteMessage(kind, data) != nil {
+					return
+				}
+			}
+		}()
+		go func() {
+			defer func() { finished <- struct{}{} }()
+			for {
+				kind, data, e := up.ReadMessage()
+				if e != nil {
+					return
+				}
+				m, e := client.DecodeMessage(data)
+				if e == nil && m.Kind == client.Response && m.Opcode == client.BucketObjectLease && dropped.CompareAndSwap(false, true) {
+					return
+				}
+				if down.WriteMessage(kind, data) != nil {
+					return
+				}
+			}
+		}()
+		<-finished
+	}))
+	t.Cleanup(host.Close)
+	return host, dropped
+}
+func TestResumableLeaseLostReply(t *testing.T) {
+	t.Run("go", func(t *testing.T) {
+		source, _ := startAutomaticDaemonPair(t, false)
+		addTestVolume(t, source.node, "lost-grant", "hdd", 16<<20)
+		b, _ := createProtocolBucket(t, source.node, "lost-grant-go")
+		a := source.node.cfg.Auth.BootstrapAdmin
+		proxy, dropped := lostLeaseReplyProxy(t, source.node.cfg.Node.Advertise)
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		c, e := client.Dial(ctx, proxy.URL, a.Username, a.Password, client.ID(b.ID()), "opaque-recovery")
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer c.Close()
+		if e = c.BeginObjectLease(ctx, false); e != nil {
+			t.Fatal("lost grant reply", e)
+		}
+		if !dropped.Load() {
+			t.Fatal("reply loss was not exercised")
+		}
+		token, e := c.ObjectLeaseToken()
+		if e != nil {
+			t.Fatal(e)
+		}
+		lease := source.node.leaseRecord(b)
+		if lease == nil || lease.Token != token || !lease.Confirmed {
+			t.Fatal("retry changed the grant")
+		}
+		if _, e = c.Put(ctx, client.ObjectID{1}, []byte("after-grant"), client.PutOptions{RequestID: client.NewRequestID()}); e != nil {
+			t.Fatal(e)
+		}
+		t.Log("CLIENT_RESTART_RECOVERY_VERIFIED lost-grant")
+	})
+	for _, language := range []string{"c", "js"} {
+		t.Run(language, func(t *testing.T) { crossLanguageRestart(t, language, true) })
+	}
+}
+
+func TestResumableLeaseUnconfirmedCannotServeObjects(t *testing.T) {
+	source, target := startAutomaticDaemonPair(t, false)
+	addTestVolume(t, source.node, "partial", "hdd", 16<<20)
+	b, _ := createProtocolBucket(t, source.node, "partial-grant")
+	a := source.node.cfg.Auth.BootstrapAdmin
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	c, e := client.Dial(ctx, source.node.cfg.Node.Advertise, a.Username, a.Password, client.ID(b.ID()), "fs")
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer c.Close()
+	if e = c.BeginObjectLease(ctx, false); e != nil {
+		t.Fatal(e)
+	}
+	lease := source.node.leaseRecord(b)
+	for _, s := range []*Server{source.node, target.node} {
+		local, _ := s.Bucket(b.ID())
+		pending := *lease
+		pending.Confirmed = false
+		s.opMu.Lock()
+		e = s.storeLease(local, pending)
+		s.opMu.Unlock()
+		if e != nil {
+			t.Fatal(e)
+		}
+	}
+	var owner *wsSession
+	source.node.wsMu.Lock()
+	for ws := range source.node.sockets {
+		if ws.authorization != nil && ws.authorization.leaseOwner.Load() {
+			owner = ws
+			break
+		}
+	}
+	source.node.wsMu.Unlock()
+	if owner == nil {
+		t.Fatal("owner socket absent")
+	}
+	// Assert the precise temporary failure, not fabricated absence or empty bytes.
+	req := client.Encoder{}
+	req.ID(client.ID(b.ID()))
+	req.B = append(req.B, make([]byte, 64)...)
+	m := client.Message{Kind: client.Request, Opcode: 0x100, ID: client.NewRequestID(), Body: req.B}
+	if _, _, e = source.node.parseObject(m, owner, owner.principal); statusOf(e) != 503 {
+		t.Fatal("unconfirmed object access", e)
+	}
+	if e = source.node.beginClusterLease(ctx, b, owner, owner.principal, lease.Request, true, false, true); e != nil {
+		t.Fatal("idempotent confirmation", e)
+	}
+	for _, s := range []*Server{source.node, target.node} {
+		local, _ := s.Bucket(b.ID())
+		actual := s.leaseRecord(local)
+		if actual == nil || !actual.Confirmed || actual.Token != lease.Token || actual.Sequence != lease.Sequence {
+			t.Fatal("partial grant was replaced", actual)
+		}
+	}
+	t.Log("CLIENT_RESTART_RECOVERY_VERIFIED partial-grant")
+}
+
+func TestResumableLeaseLegacyOrphanRelease(t *testing.T) {
+	source, _ := startAutomaticDaemonPair(t, false)
+	addTestVolume(t, source.node, "legacy", "hdd", 8<<20)
+	b, _ := createProtocolBucket(t, source.node, "legacy-orphan")
+	a := source.node.cfg.Auth.BootstrapAdmin
+	conn, _, e := dialTestSocket(t, source.node.cfg.Node.Advertise, a.Username, a.Password, b.ID().String())
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer conn.Close()
+	body := client.Encoder{}
+	body.ID(client.ID(b.ID()))
+	body.B = append(body.B, make([]byte, 64)...)
+	body.Bool(false)
+	request := client.Message{Kind: client.Request, Opcode: client.BucketObjectLease, ID: client.NewRequestID(), Body: body.B}
+	if e = conn.WriteMessage(websocket.BinaryMessage, client.EncodeMessage(request)); e != nil {
+		t.Fatal(e)
+	}
+	conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_, raw, e := conn.ReadMessage()
+	if e != nil {
+		t.Fatal(e)
+	}
+	reply, e := client.DecodeMessage(raw)
+	if e != nil {
+		t.Fatal(e)
+	}
+	bucketReplyResult(t, reply, 200)
+	lease := source.node.leaseRecord(b)
+	if lease == nil || lease.Resumable {
+		t.Fatal("legacy request silently upgraded")
+	}
+	conn.Close()
+	deadline := time.Now().Add(5 * time.Second)
+	for b.underMaintenance() && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if b.underMaintenance() {
+		t.Fatal("legacy orphan fence was not released")
+	}
+	t.Log("CLIENT_RESTART_RECOVERY_VERIFIED legacy")
+}

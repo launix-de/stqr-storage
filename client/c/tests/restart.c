@@ -1,0 +1,20 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
+#include "stqr.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#define CHECK(x) do {int e=(x);if(e){fprintf(stderr,"line %d: error %d: %s\n",__LINE__,e,#x);return 1;}}while(0)
+int main(void){
+ stqr_client *c=NULL;stqr_id bucket;stqr_object_id oid={{1}};stqr_options o={0};stqr_info info;void *data=NULL;size_t n=0;char line[32];
+ CHECK(stqr_parse_id(getenv("STQR_TEST_BUCKET"),&bucket));
+ CHECK(stqr_dial(&c,getenv("STQR_TEST_URL"),getenv("STQR_TEST_USER"),getenv("STQR_TEST_PASSWORD"),bucket,"opaque-recovery",15000));
+ CHECK(stqr_object_lease(c,0));CHECK(stqr_request_id(&o.request_id));
+ CHECK(stqr_put(c,oid,"before",6,&o,&info));CHECK(stqr_sync(c));
+ puts("LEASE_READY");fflush(stdout);if(!fgets(line,sizeof(line),stdin))return 1;
+ /* No caller-side reconnect: an ordinary read must restore its own channel. */
+ CHECK(stqr_get(c,oid,&data,&n,&info));
+ if(n!=6 || memcmp(data,"before",6))return 1;
+ stqr_free(data);
+ CHECK(stqr_request_id(&o.request_id));CHECK(stqr_put(c,oid,"after",5,&o,&info));CHECK(stqr_sync(c));
+ CHECK(stqr_object_lease_end(c));stqr_close(c);puts("CLIENT_RESUMED");return 0;
+}

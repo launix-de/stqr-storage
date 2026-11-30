@@ -74,13 +74,17 @@ func (s *Server) executeMaintenance(ctx context.Context, op *objectMutation, d *
 			}
 		}
 		readonly := false
+		resumable := false
 		if objectIO {
 			readonly = d.Bool()
+			if len(d.B) > 0 {
+				resumable = d.Bool()
+			}
 		}
 		if d.Done() != nil {
 			return nil, 0, client.ErrProtocol
 		}
-		if err := s.beginClusterLease(ctx, b, ws, p, op.message.ID, objectIO, readonly); err != nil {
+		if err := s.beginClusterLease(ctx, b, ws, p, op.message.ID, objectIO, readonly, resumable); err != nil {
 			return nil, 0, err
 		}
 		e := client.Encoder{B: []byte{1}}

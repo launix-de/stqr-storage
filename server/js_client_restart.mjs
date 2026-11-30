@@ -1,0 +1,17 @@
+// SPDX-License-Identifier: GPL-3.0-only
+import assert from 'node:assert/strict';
+import {createInterface} from 'node:readline';
+import {Client, newID} from '../client/js/index.mjs';
+const env=process.env, enc=new TextEncoder(), dec=new TextDecoder();
+const c=await Client.connect({endpoint:env.STQR_TEST_URL,username:env.STQR_TEST_USER,password:env.STQR_TEST_PASSWORD,bucket:env.STQR_TEST_BUCKET,format:'opaque-recovery',routing:'direct',requestTimeout:30000});
+const oid='01'+'00'.repeat(31);
+try {
+ await c.beginObjectLease();
+ await c.put(oid,enc.encode('before'),{requestId:newID()});await c.sync();
+ const input=createInterface({input:process.stdin});
+ console.log('LEASE_READY');for await(const line of input){assert.equal(line,'continue');break;}input.close();
+ assert.equal(dec.decode((await c.get(oid)).data),'before');
+ await c.put(oid,enc.encode('after'),{requestId:newID()});await c.sync();
+ await c.endMaintenance();
+ console.log('CLIENT_RESUMED');
+} finally {await c.close();}

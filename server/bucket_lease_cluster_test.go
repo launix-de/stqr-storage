@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
 	"path/filepath"
@@ -186,7 +185,7 @@ func TestClusterBlockMaintenanceRoutesAndFences(t *testing.T) {
 
 }
 
-func TestClusterMaintenanceRetainsFenceAndReleasesOrphan(t *testing.T) {
+func TestClusterMaintenanceRetainsFenceAndResumesOwner(t *testing.T) {
 	source, target := startAutomaticDaemonPair(t, false)
 	addTestVolume(t, source.node, "lease-data", "hdd", 8<<20)
 	addTestVolume(t, target.node, "lease-data", "hdd", 8<<20)
@@ -259,19 +258,14 @@ func TestClusterMaintenanceRetainsFenceAndReleasesOrphan(t *testing.T) {
 		}
 	}
 	source.node.wsMu.Unlock()
-	deadline := time.Now().Add(12 * time.Second)
-	for {
-		if !b.underMaintenance() && !remote.underMaintenance() {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("orphan lease was not released")
-		}
-		time.Sleep(20 * time.Millisecond)
+	// New SDKs retain the fence and reattach the same authenticated holder.
+	if data, _, e := c.Get(ctx, client.ObjectID{0x81}); e != nil || string(data) != "persistent" {
+		t.Fatal("lost owner socket did not resume", e)
 	}
-	if _, _, e := c.Get(ctx, client.ObjectID{0x81}); !errors.Is(e, client.ErrClosed) {
-		t.Fatal("lost owner socket silently reconnected", e)
+	if !b.underMaintenance() || !remote.underMaintenance() {
+		t.Fatal("resume lost exclusion")
 	}
+
 	c.Close()
 	// Released high-water marks reject delayed participant prepares.
 	ids, _, _ := source.node.leaseMembers()

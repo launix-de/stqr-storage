@@ -77,8 +77,11 @@ void stqr_owner_reconnect_cancel(stqr_owner_reconnect *);
 int stqr_status(const stqr_client *client);
 /* Exclusive opaque-object bucket lease. Call on a fresh dedicated client before
  * accessing other owners. Retained owner sessions carry the lease token; close
- * releases it. Reconnect cannot safely reacquire it and returns -ESTALE. */
+ * releases it. Negotiated resumable leases reconnect with the same token;
+ * legacy leases still return -ESTALE after loss of their owner session. */
 int stqr_object_lease(stqr_client *, int readonly);
+/* Explicit release without a persistence fence; failure retains the token. */
+int stqr_object_lease_end(stqr_client *);
 /* A failed, possibly sent mutation returns -EINPROGRESS. Reconnect and retry
  * with identical arguments and the same caller-owned request_id. No blind retry.
  */
@@ -96,6 +99,7 @@ void stqr_free(void *data);
 #define STQR_CAP_ACCEPTED_STREAMS (1U << 21)
 #define STQR_CAP_ORDERED_MUTATION_PUSH (1U << 22)
 #define STQR_CAP_RESTART_RECONCILIATION (1U << 23)
+#define STQR_CAP_RESUMABLE_LEASE (1U << 24)
 #define STQR_CAP_ACCEPTED_REFERENCES 1048576U
 /* Filesystem-only opt-in; defaults to durable references. Persists across
  * owner routing/reconnect; unsupported accepted-reference peers reject it. */
