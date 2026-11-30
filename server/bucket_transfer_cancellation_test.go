@@ -155,3 +155,50 @@ func decodeTransferTestPeerReply(m client.Message) ([]byte, error) {
 	r := decodePeerReply(m, m.Opcode)
 	return r.body, r.err
 }
+
+// OPEN can complete as its request lifetime is cancelled. Once registered, an
+// already-cancelled worker must retire rather than skip its periodic probes and
+// retain the joined SDK connection indefinitely.
+func TestBucketTransferCancelledWorkerRetires(t *testing.T) {
+	s := testServer(t)
+	addTestVolume(t, s, "cancelled-worker", "hdd", 8<<20)
+	bucket, _ := createProtocolBucket(t, s, "cancelled-worker")
+	host := httptest.NewServer(s.Handler())
+	defer host.Close()
+	auth := s.cfg.Auth.BootstrapAdmin
+	target, err := client.Dial(context.Background(), host.URL, auth.Username, auth.Password, client.ID(bucket.ID()), "transfer-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Close()
+	ctx, cancel := context.WithCancel(s.ctx)
+	job := client.NewRequestID()
+	worker := &transferWorker{target: target, job: job, ctx: ctx, cancel: cancel}
+	s.transfers.mu.Lock()
+	s.transfers.workers = map[client.ID]*transferWorker{job: worker}
+	s.transfers.mu.Unlock()
+	cancel()
+	s.workers.Add(1)
+	done := make(chan struct{})
+	go func() { s.watchTransferWorker(worker); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("cancelled worker did not stop")
+	}
+	s.transfers.mu.Lock()
+	retained := s.transfers.workers[job]
+	s.transfers.mu.Unlock()
+	if retained != nil {
+		t.Fatal("cancelled worker retained destination connection without authorization probes")
+	}
+	worker.mu.RLock()
+	closed, connection := worker.closed, worker.target
+	worker.mu.RUnlock()
+	if !closed || connection != nil {
+		t.Fatal("cancelled worker did not release destination connection")
+	}
+	if closed, err := s.transferWorkerClosed(job); err != nil || !closed {
+		t.Fatal("cancelled worker missing late-OPEN fence", closed, err)
+	}
+}

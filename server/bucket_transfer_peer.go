@@ -373,6 +373,10 @@ func (s *Server) transferLocalInventory(ctx context.Context, bucket volume.ID, a
 // Failure aborts this administrative job; it never declares a node/data lost.
 func (s *Server) watchTransferWorker(w *transferWorker) {
 	defer s.workers.Done()
+	// OPEN may finish concurrently with request cancellation. Every watcher
+	// exit must release its connection and retain the late-OPEN fence, even
+	// when cancellation wins before the first periodic authorization probe.
+	defer func() { _ = s.retireTransferWorker(w.job, w) }()
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
 	for {
@@ -393,7 +397,6 @@ func (s *Server) watchTransferWorker(w *transferWorker) {
 		w.mu.RUnlock()
 		cancel()
 		if err != nil {
-			_ = s.retireTransferWorker(w.job, w)
 			return
 		}
 	}
