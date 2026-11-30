@@ -32,6 +32,9 @@ func (s *Server) requireBucketAdminOperation(m client.Message, p principal) (acc
 		return account{}, ErrBucketForbidden
 	}
 	if m.Opcode == client.BucketClone {
+		if p.connection == nil && frontendAccountRevision(current) != frontendAccountRevision(p.User) {
+			return account{}, ErrBucketForbidden
+		}
 		return s.authorizePrefixClone(m, current)
 	}
 	d := client.Decoder{B: m.Body}
