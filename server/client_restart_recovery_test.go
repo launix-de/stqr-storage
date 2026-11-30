@@ -5,6 +5,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"github.com/gorilla/websocket"
 	"net/http"
@@ -386,6 +387,23 @@ func TestResumableLeaseUnconfirmedCannotServeObjects(t *testing.T) {
 		t.Fatal(e)
 	}
 	lease := source.node.leaseRecord(b)
+	// Reusing the acquisition ID with a different wire mode must not be
+	// accepted as an idempotent retry of the original request.
+	bad := *lease
+	bad.Resumable = false
+	wire, _ := json.Marshal(leaseRequest{Action: 0, Lease: bad})
+	ids, _, e := source.node.leaseMembers(b)
+	if e != nil {
+		t.Fatal(e)
+	}
+	coordinator := source.node
+	if coordinator.control.ledger.node != ids[0] {
+		coordinator = target.node
+	}
+	if _, e = coordinator.receiveBucketLease(ctx, wire, lease.Owner); statusOf(e) != 409 {
+		t.Fatal("changed acquisition mode reused its request ID", e)
+	}
+
 	for _, s := range []*Server{source.node, target.node} {
 		local, _ := s.Bucket(b.ID())
 		pending := *lease
