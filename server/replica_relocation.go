@@ -108,7 +108,7 @@ func (r *rangeManager) replicaLocationNeedsMove(goal BucketPolicy, loc client.Lo
 	}
 	for _, destination := range destinations {
 		if destination.node == loc.Node && destination.volume.ID == loc.Volume {
-			return r.capacityNeed(destination, destinations) > 0
+			return r.capacityNeed(destination, destinations, goal) > 0
 		}
 	}
 	return false

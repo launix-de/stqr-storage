@@ -28,6 +28,13 @@ int sq_hash(unsigned bits, const void *p, size_t n, stqr_u8 *out);
 int sq_connect(struct stqr_socket **out, const char *host, unsigned port, unsigned ms);
 int sq_send(struct stqr_socket *, const void *, size_t);
 int sq_recv(struct stqr_socket *, void *, size_t);
+/* Nonblocking receive: positive actual bytes, -EAGAIN idle, EOF/error negative.
+ * Never wait for the requested length; n must be nonzero. */
+int sq_recv_some(struct stqr_socket *, void *, size_t);
+/* Partial-frame inactivity wakeup, refreshed only after positive bytes. Zero
+ * cancels. Event-loop ports may check time on poll; kernel wakes existing ready
+ * work. Cancellation must finish before socket memory is freed. */
+void sq_receive_deadline(struct stqr_socket *, unsigned ms);
 /* Wait for readable bytes or disconnect: 0 timeout, 1 ready, negative errno. */
 int sq_wait(struct stqr_socket *, unsigned ms);
 /* Monotonic retry budget and interruptible backoff; neither touches framing. */

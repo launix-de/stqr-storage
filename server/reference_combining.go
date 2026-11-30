@@ -256,7 +256,7 @@ func (s *Server) executeCombinedReferences(requests []*combinedReferenceRequest)
 		ws.connectionTouches = make(map[*volume.Volume]uint64)
 	}
 	ws.fenceMu.Unlock()
-	collector := &connectionWork{session: ws, touches: map[*volume.Volume]uint64{}}
+	collector := &connectionWork{session: ws, opcode: client.ObjectReference, touches: map[*volume.Volume]uint64{}}
 	// This also runs for failed reads, retry exhaustion and individual fallback:
 	// no selected job may retire before its known observations are retained.
 	defer fanoutCombinedReferenceTouches(ws, collector, requests)

@@ -38,18 +38,29 @@ func TestKernelFilemapFaultRetryHost(t *testing.T) {
  return filemap_fault(vmf);
  }
  `
-	for _, mode := range []string{"actual", "sanitized", "legacy-negative"} {
+	for _, mode := range []string{"actual", "sanitized", "legacy-negative", "locking-negative"} {
 		t.Run(mode, func(t *testing.T) {
 			dir := t.TempDir()
 			body := actual
 			if mode == "legacy-negative" {
 				body = legacy
 			}
+			if mode == "locking-negative" {
+				start := strings.Index(body, "\t\tif (fault_flag_allow_retry_first(vmf->flags)) {")
+				if start < 0 {
+					t.Fatal("early-unlock branch missing")
+				}
+				end := strings.Index(body[start:], "\t\terr = ks_revalidate_cache(file);")
+				if end < 0 {
+					t.Fatal("early-unlock branch missing")
+				}
+				body = body[:start] + body[start+end:]
+			}
 			if err := os.WriteFile(filepath.Join(dir, "filemap_fault_actual.h"), []byte(body), 0600); err != nil {
 				t.Fatal(err)
 			}
 			bin := filepath.Join(dir, "fault-retry")
-			args := []string{"-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-I" + dir, "../kernel/kstqr/tests/filemap_fault_retry.c", "-o", bin}
+			args := []string{"-std=c11", "-pthread", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-I" + dir, "../kernel/kstqr/tests/filemap_fault_retry.c", "-o", bin}
 			if mode == "sanitized" {
 				args = append(args, "-fsanitize=address,undefined", "-fno-omit-frame-pointer")
 			}
@@ -57,13 +68,20 @@ func TestKernelFilemapFaultRetryHost(t *testing.T) {
 				t.Fatalf("compile actual callback: %v\n%s", err, out)
 			}
 			cmd := exec.Command(bin)
+			if mode == "locking-negative" {
+				cmd = exec.Command(bin, "writer-negative")
+			}
 			cmd.Env = append(os.Environ(), "ASAN_OPTIONS=detect_leaks=0")
 			out, err := cmd.CombinedOutput()
-			if mode == "legacy-negative" {
-				if err == nil || !strings.Contains(string(out), "got==VM_FAULT_RETRY") {
+			if mode == "legacy-negative" || mode == "locking-negative" {
+				marker := "METADATA_WITH_FAULT_LOCK"
+				if mode == "locking-negative" {
+					marker = "MMAP_WRITER_BLOCKED_BY_METADATA"
+				}
+				if err == nil || !strings.Contains(string(out), marker) {
 					t.Fatalf("old callback must fail transient-retry contract: %v\n%s", err, out)
 				}
-				t.Log("Old callback fails transient-retry contract")
+				t.Log("Old callback blocks metadata under the fault lock")
 			} else if err != nil || !strings.Contains(string(out), "FILEMAP_FAULT_RETRY_PASS 336 cases") {
 				t.Fatalf("actual callback: %v\n%s", err, out)
 			} else {

@@ -54,6 +54,12 @@ func replicaKey(id ID) indexKey   { k := requestKey(id); k[0] = 2; return k }
 func pendingKey(key Key) indexKey { k := objectKey(key); k[0] = 3; return k }
 
 func (v *Volume) loadReplica(id ID) (ReplicaRecord, bool, error) {
+	// Share the index's bounded membership hint with receipt lookups. A new
+	// request normally has neither record: avoid two B-tree walks per write
+	// when absence is proven, without weakening retry or outage semantics.
+	if !v.MayContainReplica(id) {
+		return ReplicaRecord{}, false, nil
+	}
 	ptr, err := v.lookup(replicaKey(id))
 	if err != nil || ptr == 0 {
 		return ReplicaRecord{}, false, err

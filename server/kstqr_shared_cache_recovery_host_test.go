@@ -42,7 +42,7 @@ func TestKernelSharedCacheRecoveryHost(t *testing.T) {
 		t.Fatal("missing precise recovery/loss guards for negative controls")
 	}
 
-	for _, name := range []string{"plain", "sanitized", "old-unavailable-gate-negative", "old-loss-handler-negative", "invalid-ready-resurrection-negative", "old-root-victim-negative"} {
+	for _, name := range []string{"plain", "sanitized", "old-unavailable-gate-negative", "old-loss-handler-negative", "invalid-ready-resurrection-negative", "old-root-victim-negative", "old-entry-cap-negative"} {
 		sanitize := name == "sanitized"
 		actual := prefix + update + copyEntry + get
 		if name == "old-unavailable-gate-negative" {
@@ -58,6 +58,13 @@ func TestKernelSharedCacheRecoveryHost(t *testing.T) {
 			}
 			// Deliberate single-guard mutation, not a historical source claim.
 			actual = prefix + strings.Replace(update, guard, "if (u->cursor", 1) + copyEntry + get
+		}
+		if name == "old-entry-cap-negative" {
+			guard := "e = (sizeof(*e) > c->fs->cache_budget - c->bytes)"
+			if !strings.Contains(actual, guard) {
+				t.Fatal("missing byte-only admission guard")
+			}
+			actual = strings.Replace(actual, guard, "e = (c->count >= 2048 || sizeof(*e) > c->fs->cache_budget - c->bytes)", 1)
 		}
 		if name == "old-root-victim-negative" {
 			begin := strings.Index(actual, "\t\t/* Overlay namespace proofs")
@@ -90,6 +97,9 @@ func TestKernelSharedCacheRecoveryHost(t *testing.T) {
 			out, err := run.CombinedOutput()
 			if strings.HasSuffix(name, "negative") {
 				want := "!get(2)"
+				if name == "old-entry-cap-negative" {
+					want = "c.count==3000"
+				}
 				if name == "old-loss-handler-negative" {
 					want = "get(3)==-ENODATA"
 				}

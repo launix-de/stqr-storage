@@ -82,6 +82,25 @@ func (v *Volume) endStaging() {
 		v.stageStore = nil
 	}
 }
+
+// stageOwnedPage consumes a final, private full-page image. The caller must
+// retain only read-only references afterward: staging and the accepted group
+// may keep this slice without copying it. In particular this is never used for
+// arbitrary caller payloads or a borrowed mmap/checkpoint page. Transaction WAL
+// reservation may still read these images, but cannot modify them after transfer.
+func (v *Volume) stageOwnedPage(p []byte, off uint64) error {
+	if off%PageSize != 0 || len(p) != PageSize || off >= v.limit {
+		return ErrCorrupt
+	}
+	if err := v.stageStore.put(off, p, 1); err != nil {
+		if errors.Is(err, ErrBusy) {
+			return ErrWritebackPressure
+		}
+		return err
+	}
+	return nil
+}
+
 func (v *Volume) stageWrite(b []byte, off uint64) error {
 	for len(b) > 0 {
 		page, at := off/PageSize*PageSize, off%PageSize

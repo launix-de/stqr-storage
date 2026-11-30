@@ -15,11 +15,9 @@ import (
 	"github.com/launix-de/stqr-storage/volume"
 )
 
-// Retention is deliberately bounded. A slow subscriber is told to resnapshot;
+// Payload retention is byte-bounded. A slow subscriber is told to resnapshot;
 // a full socket queue retains a bounded, payload-free resnapshot notice without
 // disconnecting unrelated object operations on that socket.
-const maxObjectSubscriptions = 16384
-const maxSessionObjectSubscriptions = 2048
 const maxSubscriptionJournalBytes = 64 << 20
 const maxSubscriptionEntryBytes = 1 << 20
 const maxSubscriptionJournalEvents = 16
@@ -34,6 +32,7 @@ type objectSubscription struct {
 	runtime                client.ID
 	journal                []subscriptionJournalEntry
 	bytes                  int
+	memory                 *subscriptionMemoryCredit
 }
 type subscriptionJournalEntry struct {
 	cursor uint64
@@ -41,12 +40,13 @@ type subscriptionJournalEntry struct {
 	update client.ObjectUpdate
 }
 type objectSubscriptionRegistry struct {
-	mu            sync.Mutex
-	objects       map[volume.Key]map[*objectSubscription]struct{}
-	sessions      map[*wsSession]map[client.ID]*objectSubscription
-	count, bytes  int
-	resyncCount   atomic.Int64
-	snapshotBytes uint64
+	mu              sync.Mutex
+	objects         map[volume.Key]map[*objectSubscription]struct{}
+	sessions        map[*wsSession]map[client.ID]*objectSubscription
+	count, bytes    int
+	resyncCount     atomic.Int64
+	descriptorBytes atomic.Int64
+	snapshotBytes   uint64
 }
 
 // Snapshot payloads are transient RAM, never temporary files or durable state.
@@ -82,6 +82,8 @@ func (r *objectSubscriptionRegistry) removeLocked(sub *objectSubscription) {
 	}
 	r.count--
 	r.bytes -= sub.bytes
+	sub.memory.release()
+	sub.memory = nil
 }
 func (r *objectSubscriptionRegistry) closeSession(ws *wsSession) {
 	r.mu.Lock()
@@ -109,16 +111,20 @@ func (r *objectSubscriptionRegistry) add(sub *objectSubscription) error {
 	if old := r.sessions[sub.ws][sub.id]; old != nil {
 		return fail(409, "subscription ID is already active; unsubscribe before reusing it")
 	}
-	pending, conflict, closed := sub.ws.subscriptionResync.registration(sub.id)
+	_, conflict, closed := sub.ws.subscriptionResync.registration(sub.id)
 	if closed {
 		return context.Canceled
 	}
 	if conflict {
 		return fail(409, "subscription ID is awaiting resnapshot; unsubscribe before reusing it")
 	}
-	if r.count+int(r.resyncCount.Load()) >= maxObjectSubscriptions || len(r.sessions[sub.ws])+pending >= maxSessionObjectSubscriptions {
-		return fail(507, "object subscription budget exhausted")
+	// Byte admission includes empty descriptors, indexes and deferred invalidations;
+	// neither a zero-byte snapshot nor a drained journal makes a watch free.
+	memory, err := r.reserveDescriptorLocked()
+	if err != nil {
+		return err
 	}
+	sub.memory = memory
 	if r.objects[sub.key] == nil {
 		r.objects[sub.key] = map[*objectSubscription]struct{}{}
 	}
@@ -226,7 +232,7 @@ func (r *objectSubscriptionRegistry) publishCaptured(key volume.Key, info volume
 			n = 0
 		}
 		cost := int(n) + 128
-		if sub.cursor == math.MaxUint64 || len(sub.journal) >= maxSubscriptionJournalEvents || sub.bytes+cost > maxSubscriptionEntryBytes || r.bytes+cost > maxSubscriptionJournalBytes {
+		if sub.cursor == math.MaxUint64 || len(sub.journal) >= maxSubscriptionJournalEvents || sub.bytes+cost > maxSubscriptionEntryBytes || r.retainedBytesLocked()+cost > maxSubscriptionJournalBytes {
 			u.Change = client.UpdateResyncRequired
 			n = 0
 		}
@@ -279,7 +285,7 @@ func (r *objectSubscriptionRegistry) publishCaptured(key volume.Key, info volume
 		}
 		// ACKs and other publications may have changed credits during capture.
 		cost = len(u.Data) + 128
-		if sub.cursor == math.MaxUint64 || len(sub.journal) >= maxSubscriptionJournalEvents || sub.bytes+cost > maxSubscriptionEntryBytes || r.bytes+cost > maxSubscriptionJournalBytes {
+		if sub.cursor == math.MaxUint64 || len(sub.journal) >= maxSubscriptionJournalEvents || sub.bytes+cost > maxSubscriptionEntryBytes || r.retainedBytesLocked()+cost > maxSubscriptionJournalBytes {
 			u.Change = client.UpdateResyncRequired
 			u.Data = nil
 			cost = 128
@@ -379,10 +385,8 @@ func (s *Server) executeObjectSubscription(m client.Message, ws *wsSession, p pr
 		}()
 	}
 
-	desc := op.bucket.storageDescription()
 	key := volume.Key{Bucket: op.bucket.ID(), Object: op.object}
-	v, prior, _, err := op.bucket.selectVolume(desc, key, volume.ID{}, false)
-	var h *volume.Handle
+	v, h, desc, prior, err := op.bucket.openSelectedRead(withMembershipRead(ctx), p, op.object)
 	var inherited *cowSnapshot
 	var info volume.Info
 	if errors.Is(err, volume.ErrNotFound) && len(desc.ClonePeers) > 0 {
@@ -399,11 +403,9 @@ func (s *Server) executeObjectSubscription(m client.Message, ws *wsSession, p pr
 		if err != nil {
 			return nil, 0, op.bucket.absenceError(op.object, prior, err)
 		}
-		h, err = v.Open(false)
-		if err != nil {
-			return nil, 0, err
-		}
 		defer h.Close()
+		// Subscriptions register only at the write owner, even though the shared
+		// read selector also permits ordinary GET snapshots from replicas.
 		if err = s.checkObjectBinding(ctx, key.Bucket, key.Object); err != nil {
 			return nil, 0, err
 		}

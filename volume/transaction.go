@@ -69,6 +69,22 @@ func (t *transaction) page(off uint64) ([]byte, error) {
 	}
 	return t.v.readPage(off)
 }
+
+// readOnlyPage lends immutable bytes only while the enclosing Volume operation
+// owns the mapping/overlay lifetime. Editors must retain page's owned-copy path.
+func (t *transaction) readOnlyPage(off uint64) ([]byte, error) {
+	page, local, err := t.nodePage(off)
+	if err != nil || local {
+		return page, err
+	}
+	// A physical device may end partway through an aligned page. Preserve the
+	// existing owned, zero-padded tail read; complete pages can be borrowed.
+	if off%PageSize == 0 && off < t.v.limit && PageSize > t.v.limit-off {
+		return t.v.readPage(off)
+	}
+	return t.v.readOnlyPage(off)
+}
+
 func (t *transaction) spillPages() error {
 	if len(t.pages) <= 1024 {
 		return nil
@@ -559,12 +575,12 @@ func (t *transaction) commitReserved(useGuaranteed bool, allowance, guaranteedAl
 	}
 	if t.v.staging != nil {
 		if t.acceptedPages != nil {
-			if err := t.acceptedPages.each(func(off uint64, _ byte, p []byte) error { return t.v.stageWrite(p, off) }); err != nil {
+			if err := t.acceptedPages.each(func(off uint64, _ byte, p []byte) error { return t.v.stageOwnedPage(p, off) }); err != nil {
 				return err
 			}
 		}
 		for off := range t.pages {
-			if err := t.v.stageWrite(t.pages[off], off); err != nil {
+			if err := t.v.stageOwnedPage(t.pages[off], off); err != nil {
 				return err
 			}
 		}
@@ -573,7 +589,7 @@ func (t *transaction) commitReserved(useGuaranteed bool, allowance, guaranteedAl
 			if err != nil {
 				return err
 			}
-			if err = t.v.stageWrite(page, off); err != nil {
+			if err = t.v.stageOwnedPage(page, off); err != nil {
 				return err
 			}
 		}

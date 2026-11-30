@@ -9,12 +9,13 @@
 typedef uint8_t u8;typedef uint64_t u64;
 typedef struct{u8 bytes[16];}stqr_id;typedef struct{u8 bytes[32];}stqr_object_id;
 typedef struct{stqr_id client;u64 session;}stqr_transport_scope;
+typedef struct{stqr_id client;u64 owner;}stqr_request_owner;
 typedef struct{u64 length;stqr_id runtime;}stqr_info;
 typedef struct{stqr_id request_id;int accepted,absent;}stqr_options;
 struct mutex{bool held;};struct completion{bool done;};
-struct ks_async_result{struct completion done;int error,status;void*data;size_t length;stqr_info info;};
+struct ks_async_result{void*client;stqr_request_owner owner;struct completion done;int error,status;void*data;size_t length;stqr_info info;};
 struct cached_inode{stqr_object_id id;stqr_id subscription;bool valid,ready,early,loading;size_t size;void*raw;stqr_info info;u64 cursor;};
-typedef struct{bool capable,live;stqr_id nonce;u64 binding;}stqr_client;
+typedef struct{bool capable,live;stqr_id nonce;u64 binding;stqr_request_owner failed_owner;}stqr_client;
 struct ks_fs;struct ks_rpc{struct mutex lock;bool receive_started;u64 reconnect_epoch;stqr_client*client;};
 struct ks_cache{struct mutex lock;bool shared,available;stqr_client*client;struct cached_inode entry;};
 struct ks_fs{struct ks_cache*cache;struct ks_rpc rpc;bool readonly,references;unsigned rpc_cas,forgets;};
@@ -41,6 +42,8 @@ static int stqr_cas_scoped_async(stqr_client*c,stqr_object_id id,unsigned whole,
  stqr_info info={.length=1};cb(arg,mode==6?-EAGAIN:0,mode==6?412:200,NULL,0,&info);return 0;
 }
 static int stqr_cas(stqr_client*c,stqr_object_id id,unsigned w,u64 off,const void*e,size_t en,const void*n,size_t nn,const stqr_options*o,stqr_info*i){(void)c;(void)id;(void)w;(void)off;(void)e;(void)en;(void)n;(void)nn;(void)o;i->length=1;return 0;}
+static unsigned stqr_uncertain_pending(stqr_client*c){(void)c;return 0;}
+static int stqr_reconcile_cas_async(stqr_client*c,stqr_id id,void(*cb)(void*,int,int,void*,size_t,const stqr_info*),void*arg){(void)c;(void)id;(void)cb;(void)arg;assert(false);return -EIO;}
 static int stqr_status(stqr_client*c){(void)c;return 200;}
 static bool ks_transport_retryable(stqr_client*c,int e){(void)c;(void)e;return false;}
 static int ks_rpc_retry(struct ks_fs*f,struct ks_rpc*r,u64 ep,int status){(void)f;(void)r;(void)ep;(void)status;assert(false);return-EIO;}

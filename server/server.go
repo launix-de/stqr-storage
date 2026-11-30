@@ -79,6 +79,11 @@ type Server struct {
 	drainClosing           atomic.Bool
 	closed                 bool
 	boot                   client.ID
+	writeEpoch             client.ID
+	writeEpochOSBoot       client.ID
+	writeEpochProofPath    string
+	writeEpochReady        bool
+	writeEpochRestored     bool
 	started                time.Time
 	sequence               atomic.Uint64
 	statsWake              chan struct{}
@@ -184,6 +189,10 @@ func Open(opts Options) (s *Server, err error) {
 	cluster, _ := parseID(c.ClusterID)
 	boot, _ := volume.NewID()
 	s.boot = client.ID(boot)
+	s.writeEpoch = s.boot
+	s.writeEpochOSBoot = trustedWritebackOSBoot()
+	s.writeEpochProofPath = filepath.Join(dataDir, "writeback-epoch.cache")
+	epochProof := consumeWritebackEpoch(s.writeEpochProofPath)
 	for i := range s.cfg.Volumes {
 		vc := &s.cfg.Volumes[i]
 		if vc.Name == "" {
@@ -274,6 +283,7 @@ func Open(opts Options) (s *Server, err error) {
 			s.volumes[vc.ID].config = *vc
 		}
 	}
+	s.restoreWritebackEpoch(epochProof)
 	newSystem := s.system == nil
 	if newSystem {
 		v, e := volume.New(filepath.Join(s.volumesDir, "admin"), c.SystemVolumeBytes, volume.HDD)
@@ -405,6 +415,7 @@ func Open(opts Options) (s *Server, err error) {
 		s.startPeerContactsLocked([]PeerConfig{{URL: hint}})
 		s.mu.Unlock()
 	}
+	s.writeEpochReady = true
 	return s, nil
 }
 func (s *Server) Close() error {
@@ -424,10 +435,17 @@ func (s *Server) Close() error {
 		defer s.opMu.Unlock()
 		s.mu.Lock()
 		defer s.mu.Unlock()
+		proof := s.captureWritebackEpoch()
+		facts := make(map[volume.ID]volume.WritebackFact, len(s.volumes))
 		for _, v := range s.volumes {
-			if e := v.store.Close(); e != nil {
-				result = errors.Join(result, e)
+			if proof == nil {
+				result = errors.Join(result, v.store.Close())
+				continue
 			}
+			fact, e := v.store.CloseWithWritebackToken(proof.Token)
+			result = errors.Join(result, e)
+			proof.Facts = append(proof.Facts, fact)
+			facts[fact.VolumeID] = fact
 		}
 		for _, staged := range s.recoveryVolumes {
 			result = errors.Join(result, staged.store.Close())
@@ -440,6 +458,9 @@ func (s *Server) Close() error {
 		}
 		if s.scopes != nil {
 			result = errors.Join(result, s.scopes.close())
+		}
+		if result == nil && writebackFactsMatch(proof, facts) {
+			publishWritebackEpoch(s.writeEpochProofPath, proof)
 		}
 		if s.lock != nil {
 			result = errors.Join(result, s.lock.Close())

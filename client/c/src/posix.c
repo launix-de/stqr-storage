@@ -83,6 +83,15 @@ int sq_recv(struct stqr_socket *s, void *p, size_t n) {
     }
     return 0;
 }
+int sq_recv_some(struct stqr_socket *s, void *p, size_t n) {
+    ssize_t k;
+    if(!n || n>0x7fffffff)return -EINVAL;
+    do{k=recv(s->fd,p,n,MSG_DONTWAIT);}while(k<0&&errno==EINTR);
+    return k>0?(int)k:k?-errno:-ECONNRESET;
+}
+/* Userspace's caller-owned event loop checks inactivity when it polls. */
+void sq_receive_deadline(struct stqr_socket *s,unsigned ms){(void)s;(void)ms;}
+
 void sq_disconnect(struct stqr_socket *s) { if (s) { close(s->fd); free(s); } }
 
 int sq_wait(struct stqr_socket *s, unsigned ms) {

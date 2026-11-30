@@ -75,7 +75,7 @@ func (s *Server) acceptedMark(bucket volume.ID) (client.CommitMark, bool) {
 	if b == nil || b.sequence <= b.durable {
 		return client.CommitMark{}, false
 	}
-	return client.CommitMark{Boot: s.boot, Sequence: b.sequence}, true
+	return client.CommitMark{Boot: s.writeMarkEpoch(), Sequence: b.sequence}, true
 }
 
 // Optional confirmation accompanies existing accepted marks. Unknown response
@@ -92,7 +92,7 @@ func (s *Server) durabilityResponse(status int, result []byte, bucket volume.ID)
 		d.mu.Unlock()
 		return client.ResponseBody(status, result, "")
 	}
-	mark := client.CommitMark{Boot: s.boot, Sequence: b.sequence}
+	mark := client.CommitMark{Boot: s.writeMarkEpoch(), Sequence: b.sequence}
 	pending := b.sequence > b.durable
 	refs := make([]durabilityVolume, 0, len(b.volumes))
 	for v, g := range b.volumes {
@@ -136,7 +136,7 @@ func (s *Server) executeSync(ctx context.Context, m client.Message, ws *wsSessio
 	if d.Done() != nil || seq == 0 || boot == (client.ID{}) {
 		return nil, 0, fail(400, "invalid durability mark")
 	}
-	if boot != s.boot {
+	if boot != s.writeMarkEpoch() {
 		return nil, 410, fail(410, "durability mark belongs to another server incarnation")
 	}
 	b, err := s.Bucket(bucket)
@@ -191,7 +191,7 @@ func (s *Server) executeSync(ctx context.Context, m client.Message, ws *wsSessio
 		state.durable = cut
 	}
 	s.durability.mu.Unlock()
-	return (client.CommitMark{Boot: s.boot, Sequence: cut}).MarshalBinary(), 200, nil
+	return (client.CommitMark{Boot: s.writeMarkEpoch(), Sequence: cut}).MarshalBinary(), 200, nil
 }
 
 // pruneDurability only forgets generations already persisted by an explicit

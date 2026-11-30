@@ -32,11 +32,12 @@ func membershipReadEnabled(ctx context.Context) bool {
 // but cannot invalidate a guarded negative decision for these relevant keys.
 // Never pass a proof to an unguarded caller or retain it after releasing guards.
 type cohortMembershipProof struct {
-	description BucketDescription
-	class       volume.Class
-	volumes     []*volume.Volume
-	absent      map[*volume.Volume]bool
-	possible    []*volume.Volume
+	description  BucketDescription
+	class        volume.Class
+	volumes      []*volume.Volume
+	absent       map[*volume.Volume]bool
+	possible     []*volume.Volume
+	negativeRead func(*volume.Volume, uint64)
 }
 
 func (b *Bucket) probeCohort(d BucketDescription, key volume.Key) (BucketDescription, volume.Class, []*volume.Volume) {
@@ -202,6 +203,15 @@ func (b *Bucket) openSelectedRead(ctx context.Context, p principal, id volume.Ob
 	var proof *cohortMembershipProof
 	if guarded {
 		proof = b.membershipProof(d, key, volume.ID{})
+	}
+	if work := connectionWorkFrom(ctx); work != nil && (work.opcode == client.ObjectAccepted || work.opcode == client.ObjectReference || work.opcode >= 0x0102 && work.opcode <= 0x0108) {
+		// Successful mutations may depend on negative reads. Preserve the
+		// native through-generation without making ordinary GETs writes.
+		if proof == nil {
+			cohortDescription, class, stores := b.probeCohort(d, key)
+			proof = &cohortMembershipProof{description: cohortDescription, class: class, volumes: stores}
+		}
+		proof.negativeRead = func(store *volume.Volume, generation uint64) { touchConnectionVolume(ctx, store, generation) }
 	}
 	v, prior, _, err := b.selectVolumeProof(d, key, volume.ID{}, false, proof)
 	if err != nil {

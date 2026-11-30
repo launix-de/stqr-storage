@@ -151,7 +151,6 @@ func improvePlacement(ctx context.Context, d []placementDemand, v []placementRes
 		s.roles[node] = load
 	}
 	byRange := make([][]int, len(d))
-	heldRead, heldWrite, heldGrowth := make([]float64, len(v)), make([]float64, len(v)), make([]float64, len(v))
 	for i, option := range o {
 		if i&63 == 0 && stop() {
 			return finish()
@@ -192,6 +191,37 @@ func improvePlacement(ctx context.Context, d []placementDemand, v []placementRes
 			s.growth[i] = in.BackgroundGrowth[i] * in.Horizon
 		}
 	}
+	for i, option := range o {
+		if i&63 == 0 && stop() {
+			return finish()
+		}
+		s.used[option.Volume] -= float64(in.Held[i])
+		if in.Held[i] > 0 {
+			w := in.Work[option.Range]
+			fraction := 1.0
+			if option.Range < len(in.Unbound) && in.Unbound[option.Range] {
+				fraction = float64(in.Held[i]) / math.Max(1, w.Physical)
+			}
+			s.write[option.Volume] -= fraction * w.Write * in.Horizon
+			// Background growth already includes the retained range. Move its
+			// contribution with the range; never charge it twice at the source.
+			if option.Volume < len(in.BackgroundGrowth) {
+				s.growth[option.Volume] -= fraction * w.Growth * in.Horizon
+			}
+			if v[option.Volume].Node == w.Primary {
+				s.read[option.Volume] -= fraction * w.Read * in.Horizon
+			}
+		}
+	}
+	// Measurements describe CURRENT, whereas the hard solver's seed may
+	// already move a range. Remove CURRENT's resident work and clamp only the
+	// residual background before adding that seed. A floor based on CURRENT
+	// after adding the seed would leave phantom load at retired locations.
+	for i := range v {
+		s.read[i] = math.Max(0, s.read[i])
+		s.write[i] = math.Max(0, s.write[i])
+		s.growth[i] = math.Max(0, s.growth[i])
+	}
 	// This initialization is advisory and bounded too. No assignment is changed
 	// until every initial hard constraint has been checked.
 	for r, ids := range x.Assignments {
@@ -216,31 +246,6 @@ func improvePlacement(ctx context.Context, d []placementDemand, v []placementRes
 			s.adjust(r, slot, id, 1)
 		}
 	}
-	for i, option := range o {
-		if i&63 == 0 && stop() {
-			return finish()
-		}
-		s.used[option.Volume] -= float64(in.Held[i])
-		if in.Held[i] > 0 {
-			w := in.Work[option.Range]
-			fraction := 1.0
-			if option.Range < len(in.Unbound) && in.Unbound[option.Range] {
-				fraction = float64(in.Held[i]) / math.Max(1, w.Physical)
-			}
-			s.write[option.Volume] -= fraction * w.Write * in.Horizon
-			heldWrite[option.Volume] += fraction * w.Write * in.Horizon
-			heldGrowth[option.Volume] += fraction * w.Growth * in.Horizon
-			// Background growth already includes the retained range. Move its
-			// contribution with the range; never charge it twice at the source.
-			if option.Volume < len(in.BackgroundGrowth) {
-				s.growth[option.Volume] -= fraction * w.Growth * in.Horizon
-			}
-			if v[option.Volume].Node == w.Primary {
-				s.read[option.Volume] -= fraction * w.Read * in.Horizon
-				heldRead[option.Volume] += fraction * w.Read * in.Horizon
-			}
-		}
-	}
 	for i := range v {
 		if i&63 == 0 && stop() {
 			return finish()
@@ -248,13 +253,6 @@ func improvePlacement(ctx context.Context, d []placementDemand, v []placementRes
 		if !s.validVolume(i) {
 			return finish()
 		}
-		// Source windows can start at different times; compressed backend I/O
-		// can also be smaller than logical payload. Known resident work is a
-		// lower bound on the projected load, not a negative background to be
-		// subtracted a second time when that work moves to another volume.
-		s.read[i] = math.Max(s.read[i], heldRead[i])
-		s.write[i] = math.Max(s.write[i], heldWrite[i])
-		s.growth[i] = math.Max(s.growth[i], heldGrowth[i])
 		part := s.volumeScore(i)
 		s.score.Future += part.Future
 		// The scale is invariant under moves/role swaps; include fixed work.
