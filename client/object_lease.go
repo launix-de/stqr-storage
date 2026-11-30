@@ -85,12 +85,18 @@ func (c *Client) beginMaintenanceCommand(ctx context.Context, opcode uint16, rea
 	defer r.close()
 	if err == nil {
 		if len(r.result) == 17 && r.result[0] == 1 {
-			c.mu.Lock()
-			copy(c.maintenanceToken[:], r.result[1:])
-			c.distributedMaintenance = true
-			c.resumableMaintenance = opcode == BucketObjectLease && t.capabilities&CapabilityResumableLease != 0
-			c.mu.Unlock()
-		} else if len(r.result) != 0 {
+			var granted ID
+			copy(granted[:], r.result[1:])
+			if granted == (ID{}) || (resumable && granted != token) {
+				err = ErrProtocol
+			} else {
+				c.mu.Lock()
+				c.maintenanceToken = granted
+				c.distributedMaintenance = true
+				c.resumableMaintenance = resumable
+				c.mu.Unlock()
+			}
+		} else if len(r.result) != 0 || resumable {
 			err = ErrProtocol
 		}
 	}

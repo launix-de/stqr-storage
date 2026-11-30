@@ -1493,9 +1493,14 @@ export class Client {
         r = new Reader(reply.result);
       if (reply.result.length) {
         invariant(r.u8() === 1);
-        this.lease = r.id();
+        const granted = r.id();
         r.done();
-      } else this.lease = "local";
+        invariant(granted !== ZERO && (!resumable || granted === requestId), "Lease grant identity mismatch");
+        this.lease = granted;
+      } else {
+        invariant(!resumable, "Missing resumable lease token");
+        this.lease = "local";
+      }
       this.leaseTransport = reply.transport;
       this.resumableLease = resumable && this.lease !== "local";
     } catch (error) {

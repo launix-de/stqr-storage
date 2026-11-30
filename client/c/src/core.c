@@ -1339,10 +1339,13 @@ int stqr_object_lease(stqr_client *c, int readonly) {
     if (!err && r.n) {
         const stqr_u8 *token;
         if (readnum(&r, 1) != 1) r.err = -EPROTO;
-        token = take(&r, 16); if (token) memcpy(c->lease.bytes, token, 16);
+        token = take(&r, 16);
+        if (token && resumable && memcmp(token,id.bytes,16)) r.err=-EPROTO;
+        if (token && !r.err) memcpy(c->lease.bytes, token, 16);
         err = done(&r);
         if (!err && zero(c->lease.bytes, 16)) err = -EPROTO;
     }
+    else if (!err && resumable) err=-EPROTO;
     if (!err) { c->lease_taken = 1; c->lease_owner = c->active; c->lease_resumable = !zero(c->lease.bytes,16) && !!(c->capabilities & STQR_CAP_RESUMABLE_LEASE); }
     if (err && resumable) {
         unsigned timeout=c->timeout;

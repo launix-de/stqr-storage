@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"github.com/gorilla/websocket"
 	"net/http"
@@ -113,7 +114,7 @@ func crossLanguageRestart(t *testing.T, language string, loseGrant ...bool) {
 	a := source.node.cfg.Auth.BootstrapAdmin
 	endpoint := source.node.cfg.Node.Advertise
 	if len(loseGrant) > 0 && loseGrant[0] {
-		proxy, dropped := lostLeaseReplyProxy(t, endpoint)
+		proxy, dropped := lostLeaseReplyProxy(t, endpoint, len(loseGrant) > 1 && loseGrant[1])
 		endpoint = proxy.URL
 		t.Cleanup(func() {
 			if !dropped.Load() {
@@ -135,6 +136,11 @@ func crossLanguageRestart(t *testing.T, language string, loseGrant ...bool) {
 		cmd = exec.CommandContext(ctx, "node", "js_client_restart.mjs")
 	}
 	cmd.Env = append(os.Environ(), "STQR_TEST_URL="+endpoint, "STQR_TEST_USER="+a.Username, "STQR_TEST_PASSWORD="+a.Password, "STQR_TEST_BUCKET="+b.ID().String())
+	corrupt := len(loseGrant) > 1 && loseGrant[1]
+	if corrupt {
+		cmd.Env = append(cmd.Env, "STQR_TEST_BAD_GRANT=1")
+	}
+
 	in, e := cmd.StdinPipe()
 	if e != nil {
 		t.Fatal(e)
@@ -156,10 +162,24 @@ func crossLanguageRestart(t *testing.T, language string, loseGrant ...bool) {
 		}
 	}()
 	scanner := bufio.NewScanner(out)
-	if !scanner.Scan() || scanner.Text() != "LEASE_READY" {
+	expected := "LEASE_READY"
+	if corrupt {
+		expected = "GRANT_REJECTED"
+	}
+	if !scanner.Scan() || scanner.Text() != expected {
 		cmd.Process.Kill()
 		cmd.Wait()
 		t.Fatalf("client readiness %q: %s", scanner.Text(), stderr.String())
+	}
+	if corrupt {
+		if e = cmd.Wait(); e != nil {
+			t.Fatalf("invalid grant: %v: %s", e, stderr.String())
+		}
+		if b.underMaintenance() {
+			t.Fatal("invalid reply lost the cleanup token")
+		}
+		t.Log("CROSS_LANGUAGE_RESTART_RECOVERY_VERIFIED invalid-grant", language)
+		return
 	}
 	old := source.node.leaseRecord(b)
 	if old == nil || !old.Resumable || !old.Confirmed {
@@ -261,7 +281,7 @@ func TestResumableLeaseSecurity(t *testing.T) {
 
 // Transparent native relay, dropping exactly one successful lease reply after
 // the server completed acquisition. Requests and later reconnects are unchanged.
-func lostLeaseReplyProxy(t *testing.T, endpoint string) (*httptest.Server, *atomic.Bool) {
+func lostLeaseReplyProxy(t *testing.T, endpoint string, corrupt ...bool) (*httptest.Server, *atomic.Bool) {
 	t.Helper()
 	target, _ := url.Parse(endpoint)
 	httpProxy := httputil.NewSingleHostReverseProxy(target)
@@ -321,7 +341,13 @@ func lostLeaseReplyProxy(t *testing.T, endpoint string) (*httptest.Server, *atom
 				}
 				m, e := client.DecodeMessage(data)
 				if e == nil && m.Kind == client.Response && m.Opcode == client.BucketObjectLease && dropped.CompareAndSwap(false, true) {
-					return
+					if len(corrupt) > 0 && corrupt[0] {
+						m.Body = bytes.Clone(m.Body)
+						m.Body[len(m.Body)-1] ^= 1
+						data = client.EncodeMessage(m)
+					} else {
+						return
+					}
 				}
 				if down.WriteMessage(kind, data) != nil {
 					return
@@ -489,4 +515,34 @@ func TestResumableLeaseLegacyOrphanRelease(t *testing.T) {
 		t.Fatal("legacy orphan fence was not released")
 	}
 	t.Log("CLIENT_RESTART_RECOVERY_VERIFIED legacy")
+}
+
+func TestResumableLeaseInvalidGrantReply(t *testing.T) {
+	t.Run("go", func(t *testing.T) {
+		source, _ := startAutomaticDaemonPair(t, false)
+		addTestVolume(t, source.node, "invalid-grant", "hdd", 8<<20)
+		b, _ := createProtocolBucket(t, source.node, "invalid-grant")
+		a := source.node.cfg.Auth.BootstrapAdmin
+		proxy, exercised := lostLeaseReplyProxy(t, source.node.cfg.Node.Advertise, true)
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		c, e := client.Dial(ctx, proxy.URL, a.Username, a.Password, client.ID(b.ID()), "opaque-recovery")
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer c.Close()
+		if e = c.BeginObjectLease(ctx, false); !errors.Is(e, client.ErrProtocol) {
+			t.Fatal("mismatched token accepted", e)
+		}
+		if !exercised.Load() {
+			t.Fatal("corruption fault was not exercised")
+		}
+		if b.underMaintenance() {
+			t.Fatal("protocol rejection lost the original cleanup token")
+		}
+		t.Log("CLIENT_RESTART_RECOVERY_VERIFIED invalid-grant")
+	})
+	for _, language := range []string{"c", "js"} {
+		t.Run(language, func(t *testing.T) { crossLanguageRestart(t, language, true, true) })
+	}
 }
