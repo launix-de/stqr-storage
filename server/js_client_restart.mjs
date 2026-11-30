@@ -7,10 +7,10 @@ const c=await Client.connect({endpoint:env.STQR_TEST_URL,username:env.STQR_TEST_
 const oid='01'+'00'.repeat(31);
 try {
  if(env.STQR_TEST_BAD_GRANT){
-  await assert.rejects(c.beginObjectLease(),{name:'ProtocolError'});
+  await assert.rejects(c.beginObjectLease(false,{requestId:"1".repeat(32)}),{name:'ProtocolError'});
   console.log('GRANT_REJECTED');
  } else {
- await c.beginObjectLease();
+ await c.beginObjectLease(false,{requestId:"1".repeat(32)});
  await c.put(oid,enc.encode('before'),{requestId:newID()});await c.sync();
  const input=createInterface({input:process.stdin});
  console.log('LEASE_READY');for await(const line of input){assert.equal(line,'continue');break;}input.close();

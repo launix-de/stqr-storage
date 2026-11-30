@@ -1324,15 +1324,16 @@ int stqr_object_release_claim(stqr_client *c, stqr_object_id target, stqr_id tok
 int stqr_object_pin_dependency(stqr_client *c, stqr_object_id target, stqr_id token) { return object_reference(c,target,token,4); }
 int stqr_object_unpin_dependency(stqr_client *c, stqr_object_id target, stqr_id token) { return object_reference(c,target,token,5); }
 int stqr_object_lease(stqr_client *c, int readonly) {
-    struct buf b = {0}, r = {0}; stqr_id id; int err;
+    struct buf b = {0}, r = {0}; stqr_id id, resume_token={{0}}; int err;
     if (!c || !c->socket) return -ENOTCONN;
     if (c->lease_taken || c->channel_count > 1) return -EBUSY;
     err = ensure_channel(c); if (err) return err;
     err = stqr_request_id(&id); if (err) return err;
+    if(c->capabilities & STQR_CAP_RESUMABLE_LEASE){err=stqr_request_id(&resume_token);if(err)return err;}
     reference(c, &b, (stqr_object_id){{0}}); number(&b, !!readonly, 1);
     int resumable=!!(c->capabilities & STQR_CAP_RESUMABLE_LEASE);
     if (resumable) {
-        number(&b,1,1);c->lease=id;c->lease_owner=c->active;
+        number(&b,1,1);put(&b,resume_token.bytes,16);c->lease=resume_token;c->lease_owner=c->active;
         c->lease_taken=c->lease_resumable=c->lease_acquiring=1;
     }
     err = request(c, 0x11c, &b, id, 0, &r, NULL);
@@ -1340,7 +1341,7 @@ int stqr_object_lease(stqr_client *c, int readonly) {
         const stqr_u8 *token;
         if (readnum(&r, 1) != 1) r.err = -EPROTO;
         token = take(&r, 16);
-        if (token && resumable && memcmp(token,id.bytes,16)) r.err=-EPROTO;
+        if (token && resumable && memcmp(token,resume_token.bytes,16)) r.err=-EPROTO;
         if (token && !r.err) memcpy(c->lease.bytes, token, 16);
         err = done(&r);
         if (!err && zero(c->lease.bytes, 16)) err = -EPROTO;

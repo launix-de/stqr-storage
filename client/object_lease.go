@@ -37,15 +37,17 @@ func (c *Client) beginMaintenanceCommand(ctx context.Context, opcode uint16, rea
 	}
 	c.maintenance = t
 	c.mu.Unlock()
+	token := NewRequestID()
+	requestID := NewRequestID()
 	e := Encoder{}
 	c.objectRef(&e, ObjectID{})
 	if opcode == BucketObjectLease {
 		e.Bool(readonly)
 		if t.capabilities&CapabilityResumableLease != 0 {
 			e.Bool(true)
+			e.ID(token)
 		}
 	}
-	token := NewRequestID()
 	c.mu.Lock()
 	c.maintenanceToken = token
 	resumable := opcode == BucketObjectLease && t.capabilities&CapabilityResumableLease != 0
@@ -62,7 +64,7 @@ func (c *Client) beginMaintenanceCommand(ctx context.Context, opcode uint16, rea
 	}()
 	var r wireReply
 	for {
-		r, err = c.do(ctx, opcode, e.B, token, false, nil)
+		r, err = c.do(ctx, opcode, e.B, requestID, false, nil)
 		var status *StatusError
 		if !errors.As(err, &status) || status.Status != 503 {
 			break
@@ -101,8 +103,8 @@ func (c *Client) beginMaintenanceCommand(ctx context.Context, opcode uint16, rea
 		}
 	}
 	if err != nil && resumable {
-		// A missing grant reply is not proof of failure. The chosen request ID
-		// is also the resume token; attempt an authenticated explicit release.
+		// A missing grant reply is not proof of failure. Retain the private
+		// token for an authenticated explicit release.
 		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		_ = c.EndObjectLease(cleanup)
 		cancel()

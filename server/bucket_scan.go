@@ -75,16 +75,20 @@ func (s *Server) executeMaintenance(ctx context.Context, op *objectMutation, d *
 		}
 		readonly := false
 		resumable := false
+		var resumeToken client.ID
 		if objectIO {
 			readonly = d.Bool()
 			if len(d.B) > 0 {
 				resumable = d.Bool()
+				if resumable {
+					resumeToken = d.ID()
+				}
 			}
 		}
-		if d.Done() != nil {
+		if d.Done() != nil || (resumable && resumeToken == (client.ID{})) {
 			return nil, 0, client.ErrProtocol
 		}
-		if err := s.beginClusterLease(ctx, b, ws, p, op.message.ID, objectIO, readonly, resumable); err != nil {
+		if err := s.beginClusterLease(ctx, b, ws, p, op.message.ID, objectIO, readonly, resumeToken); err != nil {
 			return nil, 0, err
 		}
 		e := client.Encoder{B: []byte{1}}

@@ -1480,9 +1480,10 @@ export class Client {
       const body = this.ref(OZERO).bool(readonly);
       const resumable = !!(owner.capabilities & 16777216n);
       const requestId = o.requestId ?? newID();
+      const resumeToken = newID();
       if (resumable) {
-        body.bool(true);
-        this.lease = requestId;
+        body.bool(true).id(resumeToken);
+        this.lease = resumeToken;
         this.resumableLease = true;
       }
       const reply = await this.call(
@@ -1495,7 +1496,7 @@ export class Client {
         invariant(r.u8() === 1);
         const granted = r.id();
         r.done();
-        invariant(granted !== ZERO && (!resumable || granted === requestId), "Lease grant identity mismatch");
+        invariant(granted !== ZERO && (!resumable || granted === resumeToken), "Lease grant identity mismatch");
         this.lease = granted;
       } else {
         invariant(!resumable, "Missing resumable lease token");

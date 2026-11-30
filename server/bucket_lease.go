@@ -567,14 +567,15 @@ func (s *Server) retirePreviousEpochLeases(epoch uint64) error {
 	return nil
 }
 
-func (s *Server) beginClusterLease(ctx context.Context, b *Bucket, ws *wsSession, p principal, id client.ID, objectIO, readonly bool, resumable ...bool) error {
+func (s *Server) beginClusterLease(ctx context.Context, b *Bucket, ws *wsSession, p principal, id client.ID, objectIO, readonly bool, resumeToken ...client.ID) error {
 	ids, epoch, e := s.leaseMembers(b)
 	if e != nil {
 		return e
 	}
 	l := bucketLease{ReferenceAware: ws.authorization.objectReferences.Load(), Bucket: b.ID(), Epoch: epoch, Token: id, Request: id, Owner: s.control.ledger.node, Boot: s.boot, User: p.User.ID, Username: p.User.Name, ObjectIO: objectIO, ReadOnly: readonly}
-	l.Resumable = objectIO && len(resumable) == 1 && resumable[0]
+	l.Resumable = objectIO && len(resumeToken) == 1 && resumeToken[0] != (client.ID{})
 	if l.Resumable {
+		l.Token = resumeToken[0]
 		l.Authority = ws.authorization.accountLeaseRevision
 		for _, node := range ids {
 			probe, err := s.callLease(ctx, node, 4, bucketLease{Epoch: epoch, Token: id})

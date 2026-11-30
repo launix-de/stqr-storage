@@ -185,6 +185,10 @@ func crossLanguageRestart(t *testing.T, language string, loseGrant ...bool) {
 	if old == nil || !old.Resumable || !old.Confirmed {
 		t.Fatal("client failed to negotiate resumable grant")
 	}
+	if old.Token == old.Request {
+		t.Fatal("resume token reused a public request ID")
+	}
+
 	source = restartDaemonTestNode(t, source)
 	target = restartDaemonTestNode(t, target)
 	fmt.Fprintln(in, "continue")
@@ -384,7 +388,7 @@ func TestResumableLeaseLostReply(t *testing.T) {
 			t.Fatal(e)
 		}
 		lease := source.node.leaseRecord(b)
-		if lease == nil || lease.Token != token || !lease.Confirmed {
+		if lease == nil || lease.Token != token || lease.Token == lease.Request || !lease.Confirmed {
 			t.Fatal("retry changed the grant")
 		}
 		if _, e = c.Put(ctx, client.ObjectID{1}, []byte("after-grant"), client.PutOptions{RequestID: client.NewRequestID()}); e != nil {
@@ -461,7 +465,7 @@ func TestResumableLeaseUnconfirmedCannotServeObjects(t *testing.T) {
 	if _, _, e = source.node.parseObject(m, owner, owner.principal); statusOf(e) != 503 {
 		t.Fatal("unconfirmed object access", e)
 	}
-	if e = source.node.beginClusterLease(ctx, b, owner, owner.principal, lease.Request, true, false, true); e != nil {
+	if e = source.node.beginClusterLease(ctx, b, owner, owner.principal, lease.Request, true, false, lease.Token); e != nil {
 		t.Fatal("idempotent confirmation", e)
 	}
 	for _, s := range []*Server{source.node, target.node} {
@@ -545,4 +549,58 @@ func TestResumableLeaseInvalidGrantReply(t *testing.T) {
 	for _, language := range []string{"c", "js"} {
 		t.Run(language, func(t *testing.T) { crossLanguageRestart(t, language, true, true) })
 	}
+}
+
+func TestResumableLeaseAcquisitionExcludesConcurrentOperations(t *testing.T) {
+	source, _ := startAutomaticDaemonPair(t, false)
+	addTestVolume(t, source.node, "pending-acquire", "hdd", 8<<20)
+	b, _ := createProtocolBucket(t, source.node, "pending-acquire")
+	a := source.node.cfg.Auth.BootstrapAdmin
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	c, e := client.Dial(ctx, source.node.cfg.Node.Advertise, a.Username, a.Password, client.ID(b.ID()), "fs")
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer c.Close()
+	source.node.opMu.Lock()
+	locked := true
+	defer func() {
+		if locked {
+			source.node.opMu.Unlock()
+		}
+	}()
+	acquired := make(chan error, 1)
+	go func() { acquired <- c.BeginObjectLease(ctx, false) }()
+	observed := false
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		short, stop := context.WithTimeout(ctx, 10*time.Millisecond)
+		_, _, err := c.Get(short, client.ObjectID{1})
+		stop()
+		var status *client.StatusError
+		if errors.As(err, &status) && status.Status == 409 {
+			observed = true
+			break
+		}
+	}
+	if !observed {
+		t.Fatal("concurrent request was not excluded during acquisition")
+	}
+	short, stop := context.WithTimeout(ctx, 100*time.Millisecond)
+	_, e = c.Put(short, client.ObjectID{1}, []byte("must-not-be-sent"), client.PutOptions{RequestID: client.NewRequestID()})
+	stop()
+	var status *client.StatusError
+	if !errors.As(e, &status) || status.Status != 409 {
+		t.Fatal("mutation entered an unacknowledged grant", e)
+	}
+	source.node.opMu.Unlock()
+	locked = false
+	if e = <-acquired; e != nil {
+		t.Fatal("acquisition", e)
+	}
+	if _, _, e = c.Get(ctx, client.ObjectID{1}); !errors.Is(e, client.ErrNotFound) {
+		t.Fatal("excluded mutation changed storage", e)
+	}
+	t.Log("CLIENT_RESTART_RECOVERY_VERIFIED acquisition-barrier")
 }

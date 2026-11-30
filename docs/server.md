@@ -1136,15 +1136,17 @@ integrated S3 frontend also uses those object methods.
 read-only mode and routed auxiliary connections. `BeginBlockMaintenance` remains
 a source-compatible Go alias for `BeginObjectLease`. Existing persisted leases
 retain the historical `Block` JSON key; it denotes this generic I/O mode. There
-is no persisted format change or object-content version number.
+is no native volume-format change or object-content version number.
 
 Capability bit 24 (`RESUMABLE_LEASE`) opts a generic object lease into restart
-continuation. Its request appends `true` after the existing read-only boolean;
+continuation. Its request appends `true` and a private random 16-byte resume token after the
+existing read-only boolean;
 the 17-byte version-1 token reply is unchanged. Every required member must pass an
 authenticated feature probe before acquisition. Mixed-version clusters return 501
 without granting a resumable lease; old request bodies keep their pinned behavior.
-The original request ID is also the negotiated grant token, so a lost acquisition
-reply can be retried without inventing a second owner. The coordinator installs
+The request ID and private token are independent: caller-provided/logged request
+IDs never grant access to a lease. Both remain stable across a lost acquisition
+reply, so retry does not invent a second owner. The coordinator installs
 all participant fences before confirming any for object I/O. Unconfirmed records
 reject ordinary object requests with 503; retry repeats participant installation
 and confirmation rather than trusting a coordinator-local partial reservation.

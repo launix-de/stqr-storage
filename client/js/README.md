@@ -129,7 +129,7 @@ with that ID rather than inventing a new append. Negotiated object leases (capab
 bit 24) resume their existing authenticated token after socket/server loss; they
 never acquire a new grant on reconnect. Acquire/release use a dedicated coordinator
 and drain the client's own auxiliary connections; unrelated clients still block
-exclusivity. A lost acquisition reply is retried using the same request ID/token.
+exclusivity. A lost acquisition reply is retried using the same request ID and separate private token.
 Cancellation attempts an explicit release; an unproven release retains the token
 for `endMaintenance` retry. Offline maintenance and legacy object leases remain
 pinned and fail closed on owner loss. Retries observe `requestTimeout` and caller

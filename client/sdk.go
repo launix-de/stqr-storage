@@ -460,7 +460,11 @@ func (c *Client) do(ctx context.Context, opcode uint16, body []byte, id RequestI
 	maintenance := c.maintenance
 	distributed := c.distributedMaintenance
 	resumable := c.resumableMaintenance
+	acquiring := c.maintenanceAcquiring
 	c.mu.Unlock()
+	if acquiring && opcode != BucketObjectLease && opcode != BucketMaintenanceEnd {
+		return wireReply{}, &StatusError{Status: 409, Message: "client: object lease acquisition in progress"}
+	}
 	if maintenance != nil && distributed && !resumable && !transportAlive(maintenance) {
 		return wireReply{}, ErrClosed
 	}
