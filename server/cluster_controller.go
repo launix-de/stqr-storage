@@ -345,9 +345,6 @@ func (c *clusterController) changeWithExclusion(ctx context.Context, next *clien
 		membership = *next
 		kind = controlMembership
 	}
-	if err := c.server.requireUserQuotaCompatibility(ctx); err != nil {
-		return nil, 0, err
-	}
 	if index, err := c.server.accountIndex(); err == nil {
 		for _, u := range index.image.Users {
 			if u.PrefixQuota >= 0 && (u.PrefixQuota > 0 || len(userQuotaMembers(c.server.bucketSnapshots(), u.ID)) > 0) {
@@ -378,6 +375,11 @@ func (c *clusterController) changeWithExclusion(ctx context.Context, next *clien
 	if exclusion != nil {
 		required = membershipIDs(membership)
 		kind = controlForceDisconnect
+	}
+	// Check the exact ALL participants before binding any promises. Current
+	// membership alone misses a freshly authenticated incompatible candidate.
+	if err := c.server.requireUserQuotaCompatibility(ctx, required...); err != nil {
+		return nil, 0, err
 	}
 	sort.Slice(required, func(i, j int) bool { return bytes.Compare(required[i][:], required[j][:]) < 0 })
 	sort.Slice(frozen, func(i, j int) bool { return bytes.Compare(frozen[i][:], frozen[j][:]) < 0 })

@@ -759,7 +759,9 @@ func TestUserQuotaBootstrapReleasesUsageLockAndRejectsChangedScope(t *testing.T)
 	d := child.Describe()
 	d.Revision++
 	d.Name = "changed-during-cold-capture"
+	child.mu.Lock()
 	child.setDescription(d)
+	child.mu.Unlock()
 	h.Close()
 	if err := <-done; statusOf(err) != 503 {
 		t.Fatal("stale cold cut was published", err)
