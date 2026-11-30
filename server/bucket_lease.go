@@ -274,7 +274,7 @@ func (s *Server) receiveBucketLease(ctx context.Context, body []byte, actor clie
 		if req.Action == 0 {
 			s.opMu.Lock()
 			prior := s.leaseRecord(b)
-			idempotent := prior != nil && prior.Resumable && !prior.Released && prior.Request == l.Request && prior.Token == l.Token && prior.User == l.User && prior.Owner == l.Owner && prior.ReadOnly == l.ReadOnly && prior.ObjectIO == l.ObjectIO
+			idempotent := l.Resumable && prior != nil && prior.Resumable && !prior.Released && prior.Request == l.Request && prior.Token == l.Token && prior.User == l.User && prior.Owner == l.Owner && prior.ReadOnly == l.ReadOnly && prior.ObjectIO == l.ObjectIO
 			if idempotent {
 				l = *prior
 			} else {
