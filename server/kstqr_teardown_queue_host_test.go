@@ -52,14 +52,16 @@ func TestKernelTeardownQueueOrderHost(t *testing.T) {
 	body := source[start : start+end]
 	a, b := teardownQueueBlock(t, body, "if (f->read_queue)")
 	c, d := teardownQueueBlock(t, body, "if (f->reference_queue)")
-	if a >= c {
+	w, x := teardownQueueBlock(t, body, "if (f->write_queue)")
+	if w >= a || a >= c {
 		t.Fatal("production producer drain still follows its consumer")
 	}
 	old := body[:a] + body[c:d] + body[b:c] + body[a:b] + body[d:]
+	lateSubmit := body[:w] + body[a:b] + body[x:a] + body[w:x] + body[b:]
 	for _, scenario := range []struct {
 		name, body string
-		old        bool
-	}{{"actual", body, false}, {"old-consumer-first-control", old, true}} {
+		failure    string
+	}{{"actual", body, ""}, {"old-consumer-first-control", old, "REFERENCE_DRAIN_PRECEDED_READ_PRODUCER"}, {"late-submitter-control", lateSubmit, "READ_DRAIN_PRECEDED_WRITE_SUBMITTER"}} {
 		t.Run(scenario.name, func(t *testing.T) {
 			dir := t.TempDir()
 			if err := os.WriteFile(filepath.Join(dir, "teardown_caller.h"), []byte(scenario.body), 0600); err != nil {
@@ -72,8 +74,8 @@ func TestKernelTeardownQueueOrderHost(t *testing.T) {
 			}
 			for mode := 0; mode < 3; mode++ {
 				output, err := exec.Command(binary, strconv.Itoa(mode)).CombinedOutput()
-				if scenario.old && mode != 2 {
-					if err == nil || !strings.Contains(string(output), "REFERENCE_DRAIN_PRECEDED_READ_PRODUCER") {
+				if scenario.failure != "" && mode != 2 {
+					if err == nil || !strings.Contains(string(output), scenario.failure) {
 						t.Fatalf("old order did not demonstrate pending producer: %v\n%s", err, output)
 					}
 				} else if err != nil || !strings.Contains(string(output), "KSTQR_TEARDOWN_QUEUE_PASS") {

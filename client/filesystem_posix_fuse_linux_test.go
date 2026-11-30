@@ -6,6 +6,7 @@ package client
 import (
 	"bytes"
 	"context"
+	"errors"
 	"golang.org/x/sys/unix"
 	"os"
 	"os/exec"
@@ -83,7 +84,31 @@ func TestFilesystemPOSIXKernelMount(t *testing.T) {
 	if err != nil || alias.Sys().(*syscall.Stat_t).Nlink != 1 {
 		t.Fatal(alias, err)
 	}
-	if err = unix.Mkfifo(path("fifo"), 0600); err != nil {
+	interrupted := false
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		err = unix.Mkfifo(path("fifo"), 0600)
+		if errors.Is(err, syscall.EINTR) {
+			interrupted = true
+		} else if !(interrupted && errors.Is(err, syscall.EEXIST)) {
+			break
+		}
+		// A signal can interrupt before or after the FUSE callback commits.
+		// Never assume EINTR means that the named pipe was not created.
+		if info, statErr := os.Lstat(path("fifo")); statErr == nil {
+			if info.Mode()&os.ModeNamedPipe == 0 || info.Mode().Perm() != 0600 {
+				t.Fatal("interrupted creation left the wrong inode", info.Mode())
+			}
+			err = nil
+			break
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatal(statErr)
+		}
+		if time.Now().After(deadline) {
+			break
+		}
+	}
+	if err != nil {
 		t.Fatal(err)
 	}
 	// Go runtime signals can interrupt open(2) while FUSE resolves the FIFO.

@@ -98,6 +98,25 @@ Alternate data streams and Windows security descriptors are not implemented. Win
 creation; the adapter returns an explicit unsupported error for that operation.
 Existing Linux hardlinks share their inode and content when read from Windows.
 
+Ordinary adjacent writes are staged as exact byte ranges in a buffer with at most
+1 MiB of pending payload across the mount. Getattr reports the pending EOF and
+timestamps without draining the buffer. Reads, metadata changes, append,
+cleanup/close and a one-second background worker publish pending bytes to the
+shared filesystem core. Publication waits for accepted results, with no physical
+durability fence; `FlushFileBuffers`/Fsync requests publication followed by Sync.
+Append keeps the remote atomic EOF selection. Native close/cleanup cannot return
+a writeback failure to the application, so close completion alone is not an
+accepted-publication guarantee. Failed publication retains its bytes and inode
+reference for background retry; successful publication retires the closed handle's
+reference. Unreportable cleanup errors survive a successful retry until a
+foreground operation, explicit FlushFileBuffers/Fsync or shutdown reports them.
+Graceful
+shutdown drains the buffer with a live context before the final connection Sync.
+Abrupt termination can lose locally staged data, just as other buffered writes.
+The shared Go core still performs inode/index transactions for each published
+range; this adapter change coalesces ranges but does not redesign large-file index
+updates.
+
 The client uses a bounded subscription cache. WinFsp file and directory cache
 timeouts are explicitly zero to avoid a second cache hiding remote changes.
 Subscription events refresh visited directory snapshots and notify WinFsp about

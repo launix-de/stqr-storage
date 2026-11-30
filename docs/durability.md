@@ -150,13 +150,24 @@ hidden fence or make optional data a prerequisite for opening canonical storage.
 
 ## Filesystem and S3 behavior
 
-- The FUSE CLI opts filesystem writes into accepted ACKs after negotiation.
-  `fsync`/`fdatasync` and synchronous-open writes call a real barrier. Ordinary
-  close/FUSE FLUSH and connection close do not request a final sync. `--fsck` continues to use durable mutations.
-- The kernel client uses accepted mutations, batches mmap writeback and confirms
-  its pooled-connection marks for `fsync`, `msync(MS_SYNC)`, O_SYNC/O_DSYNC and the
-  waiting phase of `syncfs`/`sync`. Clean unmount also attempts a checkpoint.
-  Dirty mmap pages retain the existing retry/error behavior.
+- Kernel, FUSE and Windows ordinary write completion may acknowledge bytes
+  buffered **only on the client**. This is separate from a server **accepted**
+  result (visible but not yet durable), and from an explicit **durable** fence.
+  Raw filesystem/object client APIs retain their existing contracts.
+- FUSE and Windows coalesce adjacent exact byte ranges in a mount-wide buffer
+  with at most 1 MiB of payload. Reads, append, metadata changes, ordinary close
+  and FUSE/native FLUSH publish those bytes through accepted object operations;
+  they do not request persistence. Getattr can show locally buffered EOF and
+  timestamps. Windows also publishes in the background. Explicit Fsync/Sync and
+  FUSE synchronous-open writes publish first, then request a real barrier.
+  The Windows CLI retains its explicit final connection Sync after draining
+  client buffers on shutdown. `--fsck` continues to use durable mutations.
+- The kernel client buffers ordinary writes and mmap stores in Linux folios,
+  publishes them in batches and confirms its connection marks for `fsync`,
+  `msync(MS_SYNC)`, O_SYNC/O_DSYNC and the waiting phase of `syncfs`/`sync`.
+  O_APPEND keeps immediate remote atomic accepted transactions. Final close
+  publishes pending pages before releasing the open reference; clean unmount
+  also attempts a checkpoint. Writeback errors retain dirty pages for retry.
 - Loss invalidates cached snapshots/pages. An accepted version may roll back to
   a lower durable version after restart, so authoritative inode refreshes must
   permit that decrease instead of retaining a vanished volatile size forever.
@@ -186,15 +197,16 @@ checkpoint I/O without holding the volume metadata lock.
 
 ## Filesystem adapters: explicit sync only
 
-Native filesystem adapters use accepted results for all ordinary data, inode,
+After local buffering, native filesystem adapters use accepted results for ordinary data, inode,
 directory, recovery-intent, decision, deletion and reference changes. Ownership
 reads must be fresh; that does not require durable mutation ACKs. Independent
 object requests overlap, while actual CAS results and same-object visibility
 keep their causal order. There are no automatic publication-phase fences.
 
 Only explicit fsync/fdatasync/msync(MS_SYNC), O_SYNC/O_DSYNC, filesystem sync and
-block FLUSH/FUA request persistence. Close discards connection tracking without a
-fence. Necessary bounded-buffer checkpoints may still cause backend
+block FLUSH/FUA request persistence. Ordinary file close publishes pending
+client data without a fence; the Windows CLI additionally retains its explicit
+shutdown barrier. Raw connection close discards tracking without a fence. Necessary bounded-buffer checkpoints may still cause backend
 Sync calls; those are distinct from a filesystem requesting durability.
 
 CapabilityAcceptedReferences (1<<20) permits an optional trailing accepted Bool
