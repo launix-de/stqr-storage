@@ -6,8 +6,10 @@ package client
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"syscall"
@@ -327,6 +329,50 @@ func TestFilesystemFUSEBufferedKernelReads(t *testing.T) {
 	if os.Getenv("STQR_TEST_FUSE") != "1" {
 		t.Skip("set STQR_TEST_FUSE=1 to exercise a real kernel mount")
 	}
+	// go-fuse documents that faults in self-served mmap memory can deadlock
+	// the Go runtime. Keep the cached fd and mapping in a separate process.
+	// Start it before mounting/opening FUSE files: fork/exec fd remapping can
+	// otherwise implicitly close a FUSE fd and deadlock on its FLUSH request.
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	readerProcess := exec.Command(executable, "-test.run=^TestFilesystemFUSEBufferedReaderProcess$")
+	readerProcess.Env = append(os.Environ(), "STQR_FUSE_BUFFERED_READER=1")
+	readerProcess.Stderr = os.Stderr
+	requests, err := readerProcess.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer requests.Close()
+	responses, err := readerProcess.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer responses.Close()
+	if err := readerProcess.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if readerProcess.ProcessState == nil {
+			readerProcess.Process.Kill()
+			readerProcess.Wait()
+		}
+	}()
+	encoder, decoder := json.NewEncoder(requests), json.NewDecoder(responses)
+	checkReader := func(request fuseBufferedReaderRequest) {
+		t.Helper()
+		if err := encoder.Encode(request); err != nil {
+			t.Fatal("reader request", err)
+		}
+		var result string
+		if err := decoder.Decode(&result); err != nil {
+			t.Fatal("reader response", err)
+		}
+		if result != "ok" {
+			t.Fatal(result)
+		}
+	}
 	ctx := context.Background()
 	filesystem, err := OpenFilesystem(ctx, NewMemoryFilesystemStore(), FSOptions{Create: true, UID: uint32(os.Getuid()), GID: uint32(os.Getgid())})
 	if err != nil {
@@ -355,35 +401,15 @@ func TestFilesystemFUSEBufferedKernelReads(t *testing.T) {
 	if err = writer.Sync(); err != nil {
 		t.Fatal(err)
 	}
-	reader, err := os.Open(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer reader.Close()
-	buf := make([]byte, 8)
-	if _, err = reader.ReadAt(buf, 0); err != nil || string(buf) != "aaaaaaaa" {
-		t.Fatal(string(buf), err)
-	}
-	mapping, err := unix.Mmap(int(reader.Fd()), 0, 4096, unix.PROT_READ, unix.MAP_SHARED)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer unix.Munmap(mapping)
-	if string(mapping[:8]) != "aaaaaaaa" {
-		t.Fatal("initial mapping", string(mapping[:8]))
-	}
+	checkReader(fuseBufferedReaderRequest{Path: path, View: "open", Want: "aaaaaaaa"})
 	if _, err = writer.WriteAt([]byte("buffered"), 0); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = reader.ReadAt(buf, 0); err != nil || string(buf) != "buffered" {
-		t.Fatal("cached descriptor after buffered write", string(buf), err)
-	}
+	checkReader(fuseBufferedReaderRequest{View: "fd", Want: "buffered"})
 	if _, err = writer.WriteAt([]byte("mapped!!"), 0); err != nil {
 		t.Fatal(err)
 	}
-	if string(mapping[:8]) != "mapped!!" {
-		t.Fatal("cached mapping after buffered write", string(mapping[:8]))
-	}
+	checkReader(fuseBufferedReaderRequest{View: "mmap", Want: "mapped!!"})
 	// Leave the final write pending: ordinary close must publish without fsync.
 	if _, err = writer.WriteAt([]byte("close!!!"), 0); err != nil {
 		t.Fatal(err)
@@ -391,8 +417,78 @@ func TestFilesystemFUSEBufferedKernelReads(t *testing.T) {
 	if err = writer.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = reader.ReadAt(buf, 0); err != nil || string(buf) != "close!!!" {
-		t.Fatal("close publication", string(buf), err)
+	checkReader(fuseBufferedReaderRequest{View: "fd", Want: "close!!!"})
+	checkReader(fuseBufferedReaderRequest{View: "close"})
+	if err := readerProcess.Wait(); err != nil {
+		t.Fatal("reader process", err)
+	}
+}
+
+// The helper retains the same readonly descriptor and shared mapping across all
+// parent writes. No filesystem operation is served by this process.
+type fuseBufferedReaderRequest struct {
+	Path, View, Want string
+}
+
+func TestFilesystemFUSEBufferedReaderProcess(t *testing.T) {
+	if os.Getenv("STQR_FUSE_BUFFERED_READER") != "1" {
+		return
+	}
+	decoder, encoder := json.NewDecoder(os.Stdin), json.NewEncoder(os.Stdout)
+	var reader *os.File
+	var mapping []byte
+	defer func() {
+		if mapping != nil {
+			unix.Munmap(mapping)
+		}
+		if reader != nil {
+			reader.Close()
+		}
+	}()
+	for {
+		var request fuseBufferedReaderRequest
+		if err := decoder.Decode(&request); err != nil {
+			t.Fatal(err)
+		}
+		if request.View == "close" {
+			if err := unix.Munmap(mapping); err != nil {
+				t.Fatal(err)
+			}
+			mapping = nil
+			if err := reader.Close(); err != nil {
+				t.Fatal(err)
+			}
+			reader = nil
+			if err := encoder.Encode("ok"); err != nil {
+				t.Fatal(err)
+			}
+			return
+		}
+		if request.View == "open" {
+			var err error
+			reader, err = os.Open(request.Path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			mapping, err = unix.Mmap(int(reader.Fd()), 0, 4096, unix.PROT_READ, unix.MAP_SHARED)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		if request.View == "open" || request.View == "fd" {
+			buf := make([]byte, len(request.Want))
+			if _, err := reader.ReadAt(buf, 0); err != nil || string(buf) != request.Want {
+				t.Fatalf("cached descriptor: got %q, want %q, error %v", buf, request.Want, err)
+			}
+		}
+		if request.View == "open" || request.View == "mmap" {
+			if got := string(mapping[:len(request.Want)]); got != request.Want {
+				t.Fatalf("cached mapping: got %q, want %q", got, request.Want)
+			}
+		}
+		if err := encoder.Encode("ok"); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
