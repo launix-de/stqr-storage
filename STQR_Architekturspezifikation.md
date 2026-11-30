@@ -3066,6 +3066,17 @@ Metadaten-Encoder verloren gehen. Das Budget wird logisch gerechnet;
 Replikate verbrauchen es nicht mehrfach, COW-geerbte Inhalte zählen zur
 jeweiligen logischen Bucket-Sicht. Physischer Platzmangel ergibt weiterhin 507.
 
+Normale Benutzer dürfen außerdem den bestehenden `BUCKET_CLONE`-Befehl nutzen:
+Die Quelle muss für sie lesbar sein, das frische leere Ziel ihrer unveränderlichen
+Ersteller-ID gehören und weiterhin ihr aktuelles Namenspräfix tragen. Sie
+benötigen Schreibrecht am Ziel und ein von null verschiedenes Benutzerkontingent.
+Die geerbten logischen Bytes zählen gemeinsam mit den übrigen Präfix-Buckets;
+bei Überschreitung wird vor Veröffentlichung der COW-Verknüpfungen abgelehnt.
+Quell-ACLs werden nicht kopiert und Quell-Schreibrechte nicht erweitert. Die
+Prüfungen erfolgen auch am empfangenden Koordinator und erneut vor Veröffentlichung.
+Eine bestehende Kopie bleibt nach späterem Entzug der Quell-Leserechte erhalten.
+Bucket-gebundene Objektverbindungen bleiben auf Objektoperationen beschränkt.
+
 Das Dashboard bietet die Kontingent-Einstellung mit derselben exponentiellen
 Größenwahl wie bei Volumes/Buckets: beidseitig gebundener Schieberegler und
 K/M/G/T/P-Eingabe, Untergrenze 0, verfügbarer physischer Platz als Obergrenze

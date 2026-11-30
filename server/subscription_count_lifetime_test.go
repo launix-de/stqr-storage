@@ -2,6 +2,7 @@
 package server
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
@@ -87,6 +88,14 @@ func testDaemonSubscriptionBeyondFormerSessionCap(t *testing.T, invalidateAll bo
 	}
 	s.objectSubscriptions.mu.Lock()
 	count := s.objectSubscriptions.count
+	// Keep the original session identity: a later GET may reconnect, while
+	// Close must still unsubscribe on the session that owned each watch.
+	sources := make(map[client.ID]*wsSession, n)
+	for ws, watches := range s.objectSubscriptions.sessions {
+		for sid := range watches {
+			sources[sid] = ws
+		}
+	}
 	s.objectSubscriptions.mu.Unlock()
 	if count != n {
 		t.Fatal("watch registration count", count)
@@ -126,8 +135,24 @@ func testDaemonSubscriptionBeyondFormerSessionCap(t *testing.T, invalidateAll bo
 	if b, _, err := reader.Get(ctx, id); err != nil || string(b) != "new" {
 		t.Fatal("watch fanout broke object transport", string(b), err)
 	}
+	settled := make(map[*wsSession]bool)
 	for _, sub := range subs[:3] {
-		if err := sub.Close(ctx); err != nil {
+		source := sources[sub.ID()]
+		if _, _, _, err := sub.Snapshot(); errors.Is(err, client.ErrSubscriptionResync) && source != nil && !settled[source] {
+			// Client transport failure reaches the server asynchronously. Allow
+			// teardown to settle before Close, so Close's own cleanup cannot
+			// turn a live-session error into an accepted terminal outcome.
+			timer := time.NewTimer(3 * time.Second)
+			select {
+			case <-source.done:
+			case <-timer.C:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			timer.Stop()
+			settled[source] = true
+		}
+		if err := closeFanoutSubscription(ctx, sub, sources[sub.ID()]); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -184,6 +209,26 @@ func testDaemonSubscriptionBeyondFormerSessionCap(t *testing.T, invalidateAll bo
 			t.Fatal("subscription lifecycle implicitly synced storage", old.SyncOps, now.SyncOps)
 		}
 	}
+}
+
+// A failed source invalidates every watch and Close still reports that source's
+// terminal error, even after an independent GET has reconnected successfully.
+// A live-session Close failure or any other error remains a test failure.
+func closeFanoutSubscription(ctx context.Context, sub *client.Subscription, source *wsSession) error {
+	_, _, _, snapshotErr := sub.Snapshot()
+	sourceClosed := false
+	if source != nil {
+		select {
+		case <-source.done:
+			sourceClosed = true
+		default:
+		}
+	}
+	err := sub.Close(ctx)
+	if err == client.ErrWouldBlock && errors.Is(snapshotErr, client.ErrSubscriptionResync) && sourceClosed {
+		return nil
+	}
+	return err
 }
 
 // Exercise the same subscription cache used by Go filesystem frontends over a

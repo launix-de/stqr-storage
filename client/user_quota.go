@@ -132,3 +132,36 @@ func SetUserQuota(ctx context.Context, endpoint, username, password string, user
 	_, err := userControlRequest(ctx, endpoint, username, password, UserQuotaSet, e.B, operation)
 	return err
 }
+
+// ClonePrefixBucket links a readable source into an existing fresh prefix bucket
+// owned by this account. Its inherited logical bytes consume the shared account
+// budget. Source grants are not copied. Reuse operation after an uncertain reply;
+// it identifies this same snapshot and must never be reused with other inputs.
+// This control request does not change a bucket-bound Client's capabilities.
+func ClonePrefixBucket(ctx context.Context, endpoint, username, password string, source, destination BucketID, operation ID) error {
+	if operation == (ID{}) || source == destination {
+		return ErrRange
+	}
+	e := Encoder{}
+	e.ID(ID(source))
+	e.ID(ID(destination))
+	raw, err := userControlRequest(ctx, endpoint, username, password, BucketClone, e.B, operation)
+	if err != nil {
+		return err
+	}
+	d := Decoder{B: raw}
+	d.U64()
+	return d.Done()
+}
+
+// CreatePrefixBucketCopy creates name and links a COW snapshot from source.
+// On failure destination is returned for reconciliation and may be absent/empty;
+// creation and cloning are two explicit operations, not a cross-request atomic
+// transaction. Retry only ClonePrefixBucket with operation=ID(destination).
+func CreatePrefixBucketCopy(ctx context.Context, endpoint, username, password, name string, source BucketID) (BucketID, error) {
+	destination, err := CreatePrefixBucket(ctx, endpoint, username, password, name)
+	if err != nil {
+		return destination, err
+	}
+	return destination, ClonePrefixBucket(ctx, endpoint, username, password, source, destination, ID(destination))
+}

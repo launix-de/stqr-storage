@@ -106,8 +106,11 @@ func (b *Bucket) cowTransferableLogicalUsage(ctx context.Context) (uint64, error
 }
 
 func (s *Server) cloneCow(ctx context.Context, m client.Message, p principal) ([]byte, error) {
-	if err := s.requireAdmin(p); err != nil {
-		return nil, err
+	s.opMu.Lock()
+	_, authErr := s.requireBucketAdminOperation(m, p)
+	s.opMu.Unlock()
+	if authErr != nil {
+		return nil, authErr
 	}
 	d := client.Decoder{B: m.Body}
 	source, destination := volume.ID(d.ID()), volume.ID(d.ID())
@@ -130,6 +133,16 @@ func (s *Server) cloneCow(ctx context.Context, m client.Message, p principal) ([
 			e.ID(m.ID)
 			e.U16(m.Opcode)
 			e.Blob(m.Body)
+			// Bind ordinary-user delegation to the exact ingress capability.
+			// Loading a fresh account at the receiver must not revive a request
+			// whose password, role or other account revision was revoked in flight.
+			if !p.isAdmin() {
+				revision := frontendAccountRevision(p.User)
+				if p.connection != nil {
+					revision = p.connection.accountRevision
+				}
+				e.B = append(e.B, revision[:]...)
+			}
 			return (peerControlParticipants{runtime: s.control}).call(ctx, members[0], peerBucketCopy, e.B)
 		}
 	}

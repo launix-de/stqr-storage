@@ -10,14 +10,14 @@ func prefixBucketCreateOpcode(op uint16) bool {
 	return op == client.BucketCreate || op == client.BucketCreateInGroup
 }
 
-// Only CREATE gets the narrow ordinary-account exception. Never elevate the
-// principal or reuse this check as permission to edit grants, users or policy.
+// CREATE and readable-source COW clones get narrow ordinary-account exceptions.
+// Never elevate the principal or allow it to edit grants, users or policy.
 // Caller holds node admission, so revocation and quota edits cannot race it.
 func (s *Server) requireBucketAdminOperation(m client.Message, p principal) (account, error) {
 	if err := s.requireAdmin(p); err == nil {
 		return s.findAccountID(p.User.ID)
 	}
-	if !prefixBucketCreateOpcode(m.Opcode) || p.ClusterPeer {
+	if (!prefixBucketCreateOpcode(m.Opcode) && m.Opcode != client.BucketClone) || p.ClusterPeer {
 		return account{}, ErrBucketForbidden
 	}
 	current, err := s.findAccountID(p.User.ID)
@@ -25,11 +25,17 @@ func (s *Server) requireBucketAdminOperation(m client.Message, p principal) (acc
 		return account{}, ErrBucketForbidden
 	}
 	if p.connection != nil {
-		if p.connection.invalid.Load() || p.connection.accountID != current.ID || p.connection.accountRevision != frontendAccountRevision(current) {
+		if p.connection.bucket != nil || p.connection.invalid.Load() || p.connection.accountID != current.ID || p.connection.accountRevision != frontendAccountRevision(current) {
 			return account{}, ErrBucketForbidden
 		}
 	} else if !constantEqual(current.PasswordHash, p.User.PasswordHash) {
 		return account{}, ErrBucketForbidden
+	}
+	if m.Opcode == client.BucketClone {
+		if p.connection == nil && frontendAccountRevision(current) != frontendAccountRevision(p.User) {
+			return account{}, ErrBucketForbidden
+		}
+		return s.authorizePrefixClone(m, current)
 	}
 	d := client.Decoder{B: m.Body}
 	var name string
