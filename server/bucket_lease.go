@@ -40,6 +40,7 @@ type bucketLease struct {
 	// sweep, loss of a socket/owner boot is not proof that this holder is dead.
 	Resumable      bool     `json:",omitempty"`
 	Confirmed      bool     `json:",omitempty"`
+	Aborted        bool     `json:",omitempty"` // failed, never-confirmed reservation; not an explicit END
 	ResumeProtocol bool     `json:",omitempty"` // authenticated capability probe only
 	Authority      [32]byte `json:",omitempty"`
 }
@@ -123,6 +124,12 @@ func (s *Server) storeLease(b *Bucket, l bucketLease) error {
 				claim := ws.authorization.lease.Load()
 				if claim != nil && claim.Token == l.Token && ws.authorization.bucketID == l.Bucket {
 					ws.authorization.invalid.Store(true)
+					if l.Resumable && l.Aborted && !l.Confirmed {
+						// Preliminary sessions cannot reuse a released reservation.
+						// Closing, rather than disguising permission errors as retries,
+						// makes the SDK reauthenticate its retained private token.
+						ws.close()
+					}
 				}
 			}
 		}
@@ -272,13 +279,20 @@ func (s *Server) receiveBucketLease(ctx context.Context, body []byte, actor clie
 			return nil, ctx.Err()
 		}
 		if req.Action == 0 {
-			s.opMu.Lock()
 			prior := s.leaseRecord(b)
+			if prior != nil && prior.Resumable && prior.Aborted && !prior.Confirmed && !prior.Released && prior.Token == l.Token && prior.Request == l.Request && prior.Owner == l.Owner && prior.User == l.User && prior.Authority == l.Authority {
+				if err := s.finishLeaseAbort(ctx, b, *prior); err != nil {
+					return nil, err
+				}
+			}
+			s.opMu.Lock()
+			prior = s.leaseRecord(b)
 			idempotent := l.Resumable && prior != nil && prior.Resumable && !prior.Released && prior.Request == l.Request && prior.Token == l.Token && prior.User == l.User && prior.Owner == l.Owner && prior.ReadOnly == l.ReadOnly && prior.ObjectIO == l.ObjectIO
+			retryAborted := l.Resumable && prior != nil && prior.Resumable && prior.Released && prior.Aborted && !prior.Confirmed && prior.Request == l.Request && prior.Token == l.Token && prior.User == l.User && prior.Owner == l.Owner && prior.ReadOnly == l.ReadOnly && prior.ObjectIO == l.ObjectIO && prior.Authority == l.Authority
 			if idempotent {
 				l = *prior
 			} else {
-				if prior != nil && (!prior.Released || prior.Token == l.Token) {
+				if prior != nil && (!prior.Released || prior.Token == l.Token && !retryAborted) {
 					s.opMu.Unlock()
 					return nil, fail(409, "bucket has an exclusive owner")
 				}
@@ -295,6 +309,7 @@ func (s *Server) receiveBucketLease(ctx context.Context, body []byte, actor clie
 				}
 			}
 			l.Released = false
+			l.Aborted = false
 			e = s.reserveLeaseLocked(b, l)
 			s.opMu.Unlock()
 			if e != nil {
@@ -305,9 +320,22 @@ func (s *Server) receiveBucketLease(ctx context.Context, body []byte, actor clie
 					continue
 				}
 				if _, e = s.callLease(ctx, node, 1, l); e != nil {
-					cleanup, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-					_ = s.releaseLeaseParticipants(cleanup, ids, l)
-					cancel()
+					if !l.Resumable || !l.Confirmed {
+						l.Aborted = l.Resumable
+						if l.Resumable {
+							// Persist abort intent before releasing any participant.
+							// Restart/retry can finish a partially delivered abort.
+							s.opMu.Lock()
+							persistErr := s.storeLease(b, l)
+							s.opMu.Unlock()
+							if persistErr != nil {
+								return nil, persistErr
+							}
+						}
+						cleanup, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+						_ = s.releaseLeaseParticipants(cleanup, ids, l)
+						cancel()
+					}
 					return nil, e
 				}
 			}
@@ -329,10 +357,11 @@ func (s *Server) receiveBucketLease(ctx context.Context, body []byte, actor clie
 			return json.Marshal(l)
 		}
 		current := s.leaseRecord(b)
-		if current == nil || current.Token != l.Token || current.Sequence != l.Sequence || current.Epoch != l.Epoch || current.Released {
+		if current == nil || current.Token != l.Token || current.Sequence != l.Sequence || current.Epoch != l.Epoch || current.Released && !current.Aborted {
 			return json.Marshal(l)
 		}
 		l = *current
+		l.Aborted = false // explicit END is stronger than an acquisition abort
 		if e = s.releaseLeaseParticipants(ctx, ids, l); e != nil {
 			return nil, e
 		}
@@ -370,7 +399,7 @@ func (s *Server) receiveBucketLease(ctx context.Context, body []byte, actor clie
 	defer s.opMu.Unlock()
 	if req.Action == 7 {
 		prior := s.leaseRecord(b)
-		if prior == nil || prior.Released || !prior.Resumable || !l.Confirmed || prior.Token != l.Token || prior.Sequence != l.Sequence || prior.Epoch != l.Epoch || prior.User != l.User || prior.Owner != l.Owner {
+		if prior == nil || prior.Released || prior.Aborted || !prior.Resumable || !l.Confirmed || prior.Token != l.Token || prior.Sequence != l.Sequence || prior.Epoch != l.Epoch || prior.User != l.User || prior.Owner != l.Owner {
 			return nil, ErrBucketForbidden
 		}
 		prior.Confirmed = true
@@ -383,6 +412,16 @@ func (s *Server) receiveBucketLease(ctx context.Context, body []byte, actor clie
 		e = s.reserveLeaseLocked(b, l)
 	} else if req.Action == 3 {
 		prior := s.leaseRecord(b)
+		if l.Aborted && prior != nil && prior.Epoch == l.Epoch && prior.Sequence == l.Sequence && prior.Token == l.Token {
+			// A delayed abort can never downgrade a confirmed grant or a
+			// completed explicit END into a retryable acquisition tombstone.
+			if prior.Released && !prior.Aborted {
+				return json.Marshal(prior)
+			}
+			if prior.Confirmed {
+				return nil, ErrBucketForbidden
+			}
+		}
 		// Remember an abort even if the corresponding reserve was delayed/lost.
 		if prior == nil || prior.Epoch < l.Epoch || prior.Epoch == l.Epoch && prior.Sequence <= l.Sequence {
 			l.Released = true
@@ -418,6 +457,23 @@ func (s *Server) releaseLeaseParticipants(ctx context.Context, ids []client.ID, 
 	}
 	l.Released = true
 	return s.storeLease(b, l)
+}
+
+func (s *Server) finishLeaseAbort(ctx context.Context, b *Bucket, l bucketLease) error {
+	if !l.Resumable || !l.Aborted || l.Confirmed || l.Released {
+		return client.ErrProtocol
+	}
+	ids, _, err := s.leaseMembers(b)
+	if l.Group != (client.ID{}) {
+		ids = append([]client.ID(nil), l.Members...)
+	}
+	if err != nil {
+		return err
+	}
+	if len(ids) == 0 || ids[0] != s.control.ledger.node {
+		return fail(503, "lease abort awaits its coordinator")
+	}
+	return s.releaseLeaseParticipants(ctx, ids, l)
 }
 func (s *Server) reserveLeaseLocked(b *Bucket, l bucketLease) error {
 	if err := s.checkPendingReplicas(func(k volume.Key) bool { return k.Bucket == l.Bucket }); err != nil {
@@ -602,6 +658,15 @@ func (s *Server) beginClusterLease(ctx context.Context, b *Bucket, ws *wsSession
 	ws.authorization.lease.Store(&l)
 	granted, e := s.callLease(ctx, ids[0], 0, l)
 	if e != nil {
+		// A failed confirmation can leave an installed reservation. Keep its
+		// authenticated local claim so retries/explicit cleanup remain legal;
+		// unconfirmed object I/O is still rejected by parseObject.
+		if current := s.leaseRecord(b); l.Resumable && current != nil && !current.Released && current.Resumable && current.Token == l.Token && current.Request == l.Request && current.User == l.User && current.Owner == l.Owner && current.Authority == l.Authority && current.ObjectIO == objectIO && current.ReadOnly == readonly {
+			ws.authorization.lease.Store(current)
+			ws.authorization.objectLease.Store(current.ObjectIO)
+			ws.authorization.leaseReadOnly.Store(current.ReadOnly)
+			return e
+		}
 		ws.authorization.leaseOwner.Store(false)
 		ws.authorization.lease.Store(nil)
 		return e
@@ -632,7 +697,16 @@ func (s *Server) startLeaseRecovery() {
 			}
 			for _, b := range s.leaseBuckets(true) {
 				l := s.leaseRecord(b)
-				if l == nil || l.Released || l.Owner != s.control.ledger.node {
+				if l == nil || l.Released {
+					continue
+				}
+				if l.Resumable && l.Aborted && !l.Confirmed {
+					ctx, cancel := context.WithTimeout(s.ctx, 3*time.Second)
+					_ = s.finishLeaseAbort(ctx, b, *l)
+					cancel()
+					continue
+				}
+				if l.Owner != s.control.ledger.node {
 					continue
 				}
 				if l.Resumable {

@@ -1150,6 +1150,9 @@ reply, so retry does not invent a second owner. The coordinator installs
 all participant fences before confirming any for object I/O. Unconfirmed records
 reject ordinary object requests with 503; retry repeats participant installation
 and confirmation rather than trusting a coordinator-local partial reservation.
+A never-confirmed reservation aborted by the coordinator retains an explicit abort
+marker: retry advances its sequence with the same private token. Explicit END or
+revocation does not set that marker and cannot resurrect the released grant.
 
 Resumable records survive transport/server restart. A valid holder is never
 unlocked by a timer or missing socket. The holder reauthenticates with

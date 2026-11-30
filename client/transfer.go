@@ -20,7 +20,7 @@ const (
 func (c *Client) ObjectLeaseToken() (ID, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.closed || !c.distributedMaintenance || c.maintenanceToken == (ID{}) {
+	if c.closed || c.maintenanceAcquiring || !c.distributedMaintenance || c.maintenanceToken == (ID{}) {
 		return ID{}, errors.New("client: distributed object lease required")
 	}
 	return c.maintenanceToken, nil

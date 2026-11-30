@@ -343,6 +343,12 @@ func lostLeaseReplyProxy(t *testing.T, endpoint string, fault ...string) (*httpt
 				if e != nil {
 					return
 				}
+				if mode == "drop-before-grant" {
+					request, decodeErr := client.DecodeMessage(data)
+					if decodeErr == nil && request.Kind == client.Request && request.Opcode == client.BucketObjectLease && dropped.CompareAndSwap(false, true) {
+						return
+					}
+				}
 				if up.WriteMessage(kind, data) != nil {
 					return
 				}
@@ -614,6 +620,10 @@ func TestResumableLeaseAcquisitionExcludesConcurrentOperations(t *testing.T) {
 	if !observed {
 		t.Fatal("concurrent request was not excluded during acquisition")
 	}
+	if _, err := c.ObjectLeaseToken(); err == nil {
+		t.Fatal("unacknowledged grant exposed a join capability")
+	}
+
 	short, stop := context.WithTimeout(ctx, 100*time.Millisecond)
 	_, e = c.Put(short, client.ObjectID{1}, []byte("must-not-be-sent"), client.PutOptions{RequestID: client.NewRequestID()})
 	stop()
@@ -634,4 +644,249 @@ func TestResumableLeaseAcquisitionExcludesConcurrentOperations(t *testing.T) {
 
 func TestResumableLeaseCFailedHelloKeepsIdentity(t *testing.T) {
 	crossLanguageRestart(t, "c", "corrupt-hello")
+}
+
+func TestResumableLeaseExplicitEndCannotRetryUnconfirmed(t *testing.T) {
+	source, target := startAutomaticDaemonPair(t, false)
+	addTestVolume(t, source.node, "ended-unconfirmed", "hdd", 8<<20)
+	b, _ := createProtocolBucket(t, source.node, "ended-unconfirmed")
+	a := source.node.cfg.Auth.BootstrapAdmin
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	c, e := client.Dial(ctx, source.node.cfg.Node.Advertise, a.Username, a.Password, client.ID(b.ID()), "fs")
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer c.Close()
+	if e = c.BeginObjectLease(ctx, false); e != nil {
+		t.Fatal(e)
+	}
+	lease := source.node.leaseRecord(b)
+	for _, s := range []*Server{source.node, target.node} {
+		local, _ := s.Bucket(b.ID())
+		pending := *lease
+		pending.Confirmed = false
+		s.opMu.Lock()
+		e = s.storeLease(local, pending)
+		s.opMu.Unlock()
+		if e != nil {
+			t.Fatal(e)
+		}
+	}
+	if e = c.EndObjectLease(ctx); e != nil {
+		t.Fatal("explicit end", e)
+	}
+	ended := source.node.leaseRecord(b)
+	if ended == nil || !ended.Released || ended.Aborted || ended.Confirmed {
+		t.Fatal("explicit END became a retryable abort", ended)
+	}
+	request := *lease
+	request.Confirmed = false
+	wire, _ := json.Marshal(leaseRequest{Action: 0, Lease: request})
+	ids, _, e := source.node.leaseMembers(b)
+	if e != nil {
+		t.Fatal(e)
+	}
+	coordinator := source.node
+	if coordinator.control.ledger.node != ids[0] {
+		coordinator = target.node
+	}
+	if _, e = coordinator.receiveBucketLease(ctx, wire, lease.Owner); statusOf(e) != 409 {
+		t.Fatal("ended unconfirmed grant resurrected", e)
+	}
+	t.Log("CLIENT_RESTART_RECOVERY_VERIFIED explicit-end")
+}
+
+func TestResumableLeasePendingAbortRecovery(t *testing.T) {
+	source, target := startAutomaticDaemonPair(t, false)
+	addTestVolume(t, source.node, "pending-abort", "hdd", 8<<20)
+	b, _ := createProtocolBucket(t, source.node, "pending-abort")
+	ids, _, e := source.node.leaseMembers(b)
+	if e != nil {
+		t.Fatal(e)
+	}
+	coordinator, owner := source, target
+	if coordinator.node.control.ledger.node != ids[0] {
+		coordinator, owner = target, source
+	}
+	a := source.node.cfg.Auth.BootstrapAdmin
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	c, e := client.Dial(ctx, owner.node.cfg.Node.Advertise, a.Username, a.Password, client.ID(b.ID()), "fs")
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer c.Close()
+	if e = c.BeginObjectLease(ctx, false); e != nil {
+		t.Fatal(e)
+	}
+	local, _ := coordinator.node.Bucket(b.ID())
+	initial := coordinator.node.leaseRecord(local)
+	// Recreate a durable abort intent before all releases have arrived. Keep
+	// the owner different from the coordinator to exercise independent recovery.
+	pending := *initial
+	pending.Confirmed = false
+	pending.Aborted = false
+	for _, s := range []*Server{source.node, target.node} {
+		bucket, _ := s.Bucket(b.ID())
+		s.opMu.Lock()
+		e = s.storeLease(bucket, pending)
+		s.opMu.Unlock()
+		if e != nil {
+			t.Fatal(e)
+		}
+	}
+	pending.Aborted = true
+	coordinator.node.opMu.Lock()
+	e = coordinator.node.storeLease(local, pending)
+	coordinator.node.opMu.Unlock()
+	if e != nil {
+		t.Fatal(e)
+	}
+	lateConfirm := pending
+	lateConfirm.Confirmed = true
+	lateConfirm.Aborted = false
+	confirmWire, _ := json.Marshal(leaseRequest{Action: 7, Lease: lateConfirm})
+	if _, err := coordinator.node.receiveBucketLease(ctx, confirmWire, ids[0]); err == nil {
+		t.Fatal("late confirmation revived an abort intent")
+	}
+	deadline := time.Now().Add(6 * time.Second)
+	for time.Now().Before(deadline) {
+		if current := coordinator.node.leaseRecord(local); current != nil && current.Released {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	aborted := coordinator.node.leaseRecord(local)
+	if aborted == nil || !aborted.Released || !aborted.Aborted || aborted.Confirmed {
+		t.Fatal("pending abort was not recovered", aborted)
+	}
+	// The same pending acquisition can advance its sequence after a proven abort.
+	retry := *initial
+	retry.Confirmed = false
+	retry.Released = false
+	retry.Aborted = false
+	wire, _ := json.Marshal(leaseRequest{Action: 0, Lease: retry})
+	if _, e = coordinator.node.receiveBucketLease(ctx, wire, initial.Owner); e != nil {
+		t.Fatal("retry aborted acquire", e)
+	}
+	granted := coordinator.node.leaseRecord(local)
+	if granted == nil || granted.Sequence != initial.Sequence+1 || granted.Token != initial.Token || !granted.Confirmed || granted.Released || granted.Aborted {
+		t.Fatal("abort retry identity/high-water", granted)
+	}
+	// A delayed old abort cannot release the new sequence, even with its token.
+	wire, _ = json.Marshal(leaseRequest{Action: 3, Lease: pending})
+	if _, e = coordinator.node.receiveBucketLease(ctx, wire, ids[0]); e != nil {
+		t.Fatal(e)
+	}
+	if current := coordinator.node.leaseRecord(local); current.Released || current.Sequence != granted.Sequence {
+		t.Fatal("delayed abort released the new grant", current)
+	}
+	// Nor may an abort of this sequence downgrade its confirmed state.
+	invalid := *granted
+	invalid.Aborted = true
+	invalid.Confirmed = false
+	wire, _ = json.Marshal(leaseRequest{Action: 3, Lease: invalid})
+	if _, e = coordinator.node.receiveBucketLease(ctx, wire, ids[0]); e == nil {
+		t.Fatal("confirmed grant accepted an abort")
+	}
+	if _, e = owner.node.callLease(ctx, ids[0], 2, *granted); e != nil {
+		t.Fatal("end replayed grant", e)
+	}
+	// A late abort must not weaken the explicit-END tombstone either.
+	wire, _ = json.Marshal(leaseRequest{Action: 3, Lease: invalid})
+	if _, e = coordinator.node.receiveBucketLease(ctx, wire, ids[0]); e != nil {
+		t.Fatal(e)
+	}
+	ended := coordinator.node.leaseRecord(local)
+	if ended == nil || !ended.Released || ended.Aborted || !ended.Confirmed {
+		t.Fatal("END tombstone was weakened", ended)
+	}
+	t.Log("CLIENT_RESTART_RECOVERY_VERIFIED pending-abort")
+}
+
+func TestResumableLeaseFailedAcquireRetainsLocalClaim(t *testing.T) {
+	source, target := startAutomaticDaemonPair(t, false)
+	addTestVolume(t, source.node, "retained-claim", "hdd", 8<<20)
+	b, _ := createProtocolBucket(t, source.node, "retained-claim")
+	ids, _, e := source.node.leaseMembers(b)
+	if e != nil {
+		t.Fatal(e)
+	}
+	coordinator, owner := source, target
+	if coordinator.node.control.ledger.node != ids[0] {
+		coordinator, owner = target, source
+	}
+	a := source.node.cfg.Auth.BootstrapAdmin
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	c, e := client.Dial(ctx, owner.node.cfg.Node.Advertise, a.Username, a.Password, client.ID(b.ID()), "fs")
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer c.Close()
+	if e = c.BeginObjectLease(ctx, false); e != nil {
+		t.Fatal(e)
+	}
+	local, _ := owner.node.Bucket(b.ID())
+	lease := owner.node.leaseRecord(local)
+	for _, s := range []*Server{source.node, target.node} {
+		bucket, _ := s.Bucket(b.ID())
+		pending := *lease
+		pending.Confirmed = false
+		s.opMu.Lock()
+		e = s.storeLease(bucket, pending)
+		s.opMu.Unlock()
+		if e != nil {
+			t.Fatal(e)
+		}
+	}
+	var wsOwner *wsSession
+	owner.node.wsMu.Lock()
+	for ws := range owner.node.sockets {
+		if ws.authorization != nil && ws.authorization.leaseOwner.Load() {
+			wsOwner = ws
+			break
+		}
+	}
+	owner.node.wsMu.Unlock()
+	if wsOwner == nil {
+		t.Fatal("owner session missing")
+	}
+	coordinator.node.leaseMu.Lock()
+	gate := coordinator.node.leaseGate
+	coordinator.node.leaseMu.Unlock()
+	if lease.Group != (client.ID{}) {
+		value, exists := coordinator.node.scopes.pgRuntime.leaseGates.Load(lease.Bucket)
+		if !exists {
+			t.Fatal("placement-group acquisition gate missing")
+		}
+		gate = value.(chan struct{})
+	}
+	gate <- struct{}{}
+	locked := true
+	defer func() {
+		if locked {
+			<-gate
+		}
+	}()
+	short, stop := context.WithTimeout(ctx, 2*time.Second)
+	e = owner.node.beginClusterLease(short, local, wsOwner, wsOwner.principal, lease.Request, true, false, lease.Token)
+	stop()
+	if e == nil {
+		t.Fatal("coordinator gate did not interrupt acquisition")
+	}
+	claim := wsOwner.authorization.lease.Load()
+	if claim == nil || claim.Sequence != lease.Sequence || claim.Token != lease.Token || !wsOwner.authorization.leaseOwner.Load() || !local.leaseAllows(wsOwner.authorization) {
+		t.Fatal("retry/cleanup lost its installed reservation", claim)
+	}
+	<-gate
+	locked = false
+	t.Log("CLIENT_RESTART_RECOVERY_VERIFIED retained-claim")
+}
+
+func TestResumableLeaseLostAcquisitionRequest(t *testing.T) {
+	for _, language := range []string{"c", "js"} {
+		t.Run(language, func(t *testing.T) { crossLanguageRestart(t, language, "drop-before-grant") })
+	}
 }
