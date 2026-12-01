@@ -281,9 +281,9 @@ func TestBufferedWindowsPartialWriteReportsAcceptedPrefix(t *testing.T) {
 	view.mu.Lock()
 	view.writeErr = syscall.EIO
 	view.mu.Unlock()
-	data := bytes.Repeat([]byte("p"), (1<<20)+1)
+	data := bytes.Repeat([]byte("p"), (8<<20)+1)
 	n, err := f.Write(h, data, 0)
-	if n != 1<<20 || !errors.Is(err, syscall.EIO) {
+	if n != 8<<20 || !errors.Is(err, syscall.EIO) {
 		t.Fatalf("lost staged prefix on publication failure: n=%d err=%v", n, err)
 	}
 	view.mu.Lock()
@@ -376,5 +376,27 @@ func TestBufferedWindowsCancellationDuringBackgroundPublication(t *testing.T) {
 	got := make([]byte, len("retry during shutdown"))
 	if n, err := view.ReadAt(context.Background(), info.ID, got, 0); err != nil || n != len(got) || string(got) != "retry during shutdown" {
 		t.Fatal(n, string(got), err)
+	}
+}
+
+func TestWindowsBuffersSeveralBlocksBeforePublication(t *testing.T) {
+	f, view, h := bufferedFixture(t)
+	f.ioMu.Lock()
+	f.writeback = time.NewTimer(time.Hour)
+	f.ioMu.Unlock()
+	defer f.writeback.Stop()
+	for i := 0; i < 2; i++ {
+		if n, err := f.Write(h, bytes.Repeat([]byte{byte(i + 1)}, client.FSObjectSize), int64(i*client.FSObjectSize)); err != nil || n != client.FSObjectSize {
+			t.Fatal(n, err)
+		}
+	}
+	if writes, syncs := view.observed(); writes != 0 || syncs != 0 {
+		t.Fatal("WinFsp waited for a prior block publication", writes, syncs)
+	}
+	if err := f.Flush(h); err != nil {
+		t.Fatal(err)
+	}
+	if writes, syncs := view.observed(); writes != 1 || syncs != 0 {
+		t.Fatal("WinFsp did not publish a multi-block window", writes, syncs)
 	}
 }
