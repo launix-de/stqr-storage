@@ -16,6 +16,18 @@ const (
 	BucketPermissionDelete
 )
 
+// Bucket access levels are the grant presets offered by the protocol and the
+// dashboard. They are encoded in the unchanged four permission bits. The server
+// always treats WRITE as READ+WRITE; APPEND and DELETE remain independent, so
+// append-only writers (e.g. log producers) never read existing objects.
+const (
+	BucketAccessNone       BucketPermissions = 0
+	BucketAccessRead                         = BucketPermissionRead
+	BucketAccessAppendOnly                   = BucketPermissionAppend
+	BucketAccessReadAppend                   = BucketPermissionRead | BucketPermissionAppend
+	BucketAccessReadWrite                    = BucketPermissionRead | BucketPermissionWrite | BucketPermissionAppend | BucketPermissionDelete
+)
+
 // BucketAccess returns the authenticated connection's effective permissions.
 // Locked buckets already have their write permissions removed by the server.
 // No object is created or changed to probe write access.

@@ -4,6 +4,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"os"
 	"path/filepath"
 	"sort"
 	"testing"
@@ -60,6 +61,7 @@ func TestRecoveryOnNewNodeThroughDashboardPeer(t *testing.T) {
 		status, _ := bucketHTTPReply(t, survivor.node, client.Message{Kind: client.Request, Opcode: client.NodeAdminRequest, ID: id, Body: wire}, admin.Username, admin.Password)
 		return status
 	}
+	path = rescueVolumeFile(t, target.node, path)
 	e := client.Encoder{}
 	e.Text("saved")
 	e.Text(path)
@@ -115,7 +117,7 @@ func TestRecoveryQuotaRejectionDoesNotFreezeCluster(t *testing.T) {
 	}
 	c.Close()
 	beginTestNodeRecovery(t, source, target)
-	id, err := target.node.StageRecoveryVolume("saved", path)
+	id, err := target.node.StageRecoveryVolume("saved", rescueVolumeFile(t, target.node, path))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -183,7 +185,7 @@ func TestRecoveryRejectsUnresolvedSourceFence(t *testing.T) {
 	source.node.opMu.Unlock()
 	admin := source.node.cfg.Auth.BootstrapAdmin
 	beginTestNodeRecovery(t, source, target)
-	id, err := target.node.StageRecoveryVolume("saved", path)
+	id, err := target.node.StageRecoveryVolume("saved", rescueVolumeFile(t, target.node, path))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -256,7 +258,7 @@ func TestRecoveryBeginPreservesUnavailableRanges(t *testing.T) {
 	if status, _ := bucketHTTPReply(t, target.node, message, admin.Username, admin.Password); status != 200 {
 		t.Fatal("recovery receipt not repeatable", status)
 	}
-	id, err := target.node.StageRecoveryVolume("saved", path)
+	id, err := target.node.StageRecoveryVolume("saved", rescueVolumeFile(t, target.node, path))
 	if err != nil {
 		t.Fatal("stage rescued disk", err)
 	}
@@ -349,7 +351,7 @@ func TestRecoveryRequiresCompleteCohort(t *testing.T) {
 	c.Close()
 	paths := []string{source.node.volumes[first.VolumeID].config.Path, source.node.volumes[second.VolumeID].config.Path}
 	beginTestNodeRecovery(t, source, target)
-	one, err := target.node.StageRecoveryVolume("one", paths[0])
+	one, err := target.node.StageRecoveryVolume("one", rescueVolumeFile(t, target.node, paths[0]))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -360,7 +362,7 @@ func TestRecoveryRequiresCompleteCohort(t *testing.T) {
 		t.Fatal("failed validation stranded control")
 	}
 	target = restartDaemonTestNode(t, target)
-	two, err := target.node.StageRecoveryVolume("two", paths[1])
+	two, err := target.node.StageRecoveryVolume("two", rescueVolumeFile(t, target.node, paths[1]))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -428,7 +430,7 @@ func TestRecoveredStaleCopiesCannotOverrideOtherRanges(t *testing.T) {
 	}
 	h.Close()
 	beginTestNodeRecovery(t, source, target)
-	id, err := target.node.StageRecoveryVolume("rescued", path)
+	id, err := target.node.StageRecoveryVolume("rescued", rescueVolumeFile(t, target.node, path))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -503,7 +505,7 @@ func TestRecoveryResumesCommittedTakeoverAfterRestart(t *testing.T) {
 	}
 	c.Close()
 	beginTestNodeRecovery(t, source, target)
-	id, err := target.node.StageRecoveryVolume("saved", path)
+	id, err := target.node.StageRecoveryVolume("saved", rescueVolumeFile(t, target.node, path))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -537,4 +539,26 @@ func TestRecoveryResumesCommittedTakeoverAfterRestart(t *testing.T) {
 	if err != nil || string(got) != "retained" {
 		t.Fatal("committed takeover lost data", err)
 	}
+}
+
+// rescueVolumeFile attaches a rescued disk file the way an operator does:
+// staging only admits files directly inside the replacement's VOLUMES_DIR.
+func rescueVolumeFile(t *testing.T, node *Server, path string) string {
+	t.Helper()
+	dir, err := filepath.Abs(node.volumesDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	attached := filepath.Join(dir, "rescued-"+filepath.Base(path))
+	if err = os.Link(path, attached); err != nil {
+		source, sourceErr := os.Stat(path)
+		existing, existingErr := os.Stat(attached)
+		if sourceErr != nil || existingErr != nil || !os.SameFile(source, existing) {
+			t.Fatal(err)
+		}
+	}
+	return attached
 }

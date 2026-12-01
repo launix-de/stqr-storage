@@ -79,6 +79,11 @@ func TestVolumeAuthorityCompactFencesWithoutTemporarySpace(t *testing.T) {
 	if err := writeVolumeAuthorityBudget(v, r, 0, true); err != nil {
 		t.Fatal(err)
 	}
+	// This native authority-operator fixture owns the reserve directly. The
+	// real server callback otherwise restores its empty canonical quota policy.
+	if err := v.SetAdmission(nil); err != nil {
+		t.Fatal(err)
+	}
 	free := v.Stats().AdmissionFreePhysical
 	if err := v.SetGuaranteedReserve(free); err != nil {
 		t.Fatal(err)
@@ -129,6 +134,11 @@ func TestVolumeAuthorityInsertionAndRetirementKeepOtherSlots(t *testing.T) {
 	r.Node = client.ID(v.Identity().NodeID)
 	r.Volume = client.ID(v.Identity().VolumeID)
 	if err := writeVolumeAuthorityBudget(v, r, 0, true); err != nil {
+		t.Fatal(err)
+	}
+	// This native authority-operator fixture owns the reserve directly. The
+	// real server callback otherwise restores its empty canonical quota policy.
+	if err := v.SetAdmission(nil); err != nil {
 		t.Fatal(err)
 	}
 	free := v.Stats().AdmissionFreePhysical

@@ -29,7 +29,7 @@ struct ks_context {
 	char *whitelist, *device;
 	struct file *boot_lifetime;
 	unsigned timeout, cache_bytes;
-	bool create, readonly, bd;
+	bool create, readonly, bd, log_format;
 };
 static const struct inode_operations ks_dir_ops, ks_file_ops, ks_symlink_ops;
 static const struct xattr_handler *const ks_xattrs[];
@@ -1085,7 +1085,7 @@ static int ks_write_end(const struct kiocb *iocb, struct address_space *mapping,
 	return copied;
 }
 
-#define KS_WRITEBACK_BYTES (1U << 20)
+#define KS_WRITEBACK_BYTES (8U << 20)
 #define KS_WRITEBACK_FOLIOS (KS_WRITEBACK_BYTES / PAGE_SIZE)
 struct ks_write_batch {
     struct work_struct work;
@@ -1167,7 +1167,7 @@ static int ks_writepages(struct address_space *mapping, struct writeback_control
 	int error = 0, first_error = 0;
 	if (!batch)
 		return -ENOMEM;
-	/* Keep small-file fsync inexpensive while bounding large writes at 1 MiB. */
+	/* Keep small-file fsync inexpensive while bounding large writes at 8 MiB. */
 	batch->limit = min_t(u64, KS_WRITEBACK_BYTES,
 			     max_t(u64, PAGE_SIZE, (u64)READ_ONCE(mapping->nrpages) << PAGE_SHIFT));
 	batch->data = sq_alloc(batch->limit);
@@ -1954,6 +1954,8 @@ static int ks_show_options(struct seq_file *m, struct dentry *root)
 {
 	struct ks_fs *f = root->d_sb->s_fs_info;
 	char bucket[33];
+	if (f->log_format)
+		seq_puts(m, ",format=fs-log");
 	bin2hex(bucket, f->bucket.bytes, 16);
 	bucket[32] = 0;
 	seq_show_option(m, "url", f->url);
@@ -2002,7 +2004,7 @@ static int ks_statfs(struct dentry *d, struct kstatfs *s)
 	s->f_type = KS_MAGIC;
 	s->f_bsize = 4096;
 	s->f_frsize = 4096;
-	s->f_namelen = 255;
+	s->f_namelen = f->log_format ? 32 : 255;
 	s->f_blocks = space.total / 4096;
 	s->f_bfree = space.free / 4096;
 	s->f_bavail = space.available / 4096;
@@ -2032,6 +2034,7 @@ static const struct super_operations ks_super_ops = {
     .show_stats = ks_show_stats,
     .statfs = ks_statfs,
 };
+#include "fslog_vfs.c"
 static int ks_fill_super(struct super_block *sb, struct fs_context *fc)
 {
 	struct ks_context *c = fc->fs_private;
@@ -2042,6 +2045,10 @@ static int ks_fill_super(struct super_block *sb, struct fs_context *fc)
 	unsigned saved;
 	if (!c->url || !c->username || !c->password || (!c->bucket_name && !memcmp(c->bucket.bytes, (u8[16]){0}, 16)))
 		return -EINVAL;
+	if (c->log_format &&
+	    (c->bd || c->device || c->create || c->whitelist || c->lower_name || c->boot_lifetime ||
+	     memcmp(c->lower.bytes, (u8[16]){0}, 16)))
+		return -EINVAL;
 	if (current->nsproxy->net_ns != &init_net)
 		return -EOPNOTSUPP;
     // Name resolution is connection bootstrap only. Persisted filesystem and
@@ -2049,7 +2056,7 @@ static int ks_fill_super(struct super_block *sb, struct fs_context *fc)
     if(c->bucket_name || c->lower_name) {
         stqr_client *resolver=NULL;
         if(c->bucket_name) {
-            err=stqr_dial_bucket(&resolver,c->url,c->username,c->password,c->bucket_name,c->bd?"bd":"fs",c->timeout);
+            err=stqr_dial_bucket(&resolver,c->url,c->username,c->password,c->bucket_name,c->log_format?"fs-log":c->bd?"bd":"fs",c->timeout);
             if(err)return err;
             stqr_bucket_id(resolver,&c->bucket);stqr_close(resolver);
         }
@@ -2090,6 +2097,9 @@ static int ks_fill_super(struct super_block *sb, struct fs_context *fc)
 	INIT_WORK(&f->invalidation_work, ks_invalidation_worker);
 	INIT_DELAYED_WORK(&f->orphan_work, ks_orphan_worker);
 	f->sb = sb;
+	f->log_format = c->log_format;
+	f->log_uid = from_kuid(&init_user_ns, current_fsuid());
+	f->log_gid = from_kgid(&init_user_ns, current_fsgid());
 	sb->s_bdi->ra_pages = (1U << 20) / PAGE_SIZE;
 	f->readonly = c->readonly || !!(fc->sb_flags & SB_RDONLY);
 	if (f->readonly && c->create) {
@@ -2107,7 +2117,7 @@ static int ks_fill_super(struct super_block *sb, struct fs_context *fc)
 		kfree(f);
 		return -ENOMEM;
 	}
-	sb->s_xattr = ks_xattrs;
+	sb->s_xattr = c->log_format ? NULL : ks_xattrs;
 	sb->s_fs_info = f;
 	sb->s_op = &ks_super_ops;
 	sb->s_blocksize = PAGE_SIZE;
@@ -2118,7 +2128,7 @@ static int ks_fill_super(struct super_block *sb, struct fs_context *fc)
 	sb->s_flags |= SB_NOATIME;
 	if (f->readonly)
 		sb->s_flags |= SB_RDONLY;
-	set_default_d_op(sb, &ks_dentry_ops);
+	set_default_d_op(sb, c->log_format ? &log_dentry_ops : &ks_dentry_ops);
  f->read_queue = alloc_workqueue("kstqr-read", WQ_UNBOUND | WQ_MEM_RECLAIM, 0);
  if (!f->read_queue) { ks_put_super(sb); return -ENOMEM; }
  /* Never queue AIO submitters on the pool which must complete the
@@ -2131,11 +2141,30 @@ static int ks_fill_super(struct super_block *sb, struct fs_context *fc)
 	saved = enter_fs(f);
 	err = 0;
 	for (unsigned slot = 0; slot < KS_RPC_SLOTS && !err; slot++)
-		err = stqr_dial(&f->rpc[slot].client, c->url, c->username, c->password, c->bucket, "fs",
-				c->timeout);
+		err = stqr_dial(&f->rpc[slot].client, c->url, c->username, c->password, c->bucket,
+				c->log_format ? "fs-log" : "fs", c->timeout);
 	if (!err)
 		for (unsigned slot = 0; slot < KS_RPC_SLOTS; slot++)
 			ks_rpc_start(&f->rpc[slot],f);
+	if (!err && c->log_format) {
+		stqr_object_id zero = {0};
+		/* A synthetic root has no object, root record, cache subscription or
+		 * PIN. All entries directly address their literal filename object. */
+		err = ks_log_rpc(f, 0, zero, 0, NULL, 0, NULL, &f->log_permissions, NULL);
+		if (!err && !(f->log_permissions & (LOG_READ | LOG_WRITE | LOG_APPEND)))
+			err = -EACCES;
+		if (!err) {
+			inode = log_inode(sb, zero, NULL, true);
+			if (IS_ERR(inode))
+				err = PTR_ERR(inode);
+			else if (!(sb->s_root = d_make_root(inode)))
+				err = -ENOMEM;
+		}
+		leave_fs(f, saved);
+		if (err)
+			ks_put_super(sb);
+		return err;
+	}
 	if (!err)
 		f->references = !!(stqr_capabilities(f->rpc[0].client) & STQR_CAP_OBJECT_REFERENCES);
 	if (!err)
@@ -2222,7 +2251,8 @@ enum {
 	Opt_whitelist,
 	Opt_boot_lifetime,
 	Opt_bd,
-	Opt_device
+	Opt_device,
+	Opt_format
 };
 static const struct fs_parameter_spec ks_parameters[] = {
     fsparam_string("url", Opt_url),
@@ -2235,6 +2265,7 @@ static const struct fs_parameter_spec ks_parameters[] = {
     fsparam_fd("boot_lifetime", Opt_boot_lifetime),
     fsparam_flag("bd", Opt_bd),
     fsparam_string("device", Opt_device),
+    fsparam_string("format", Opt_format),
     fsparam_flag("init", Opt_init),
     fsparam_flag("readonly", Opt_readonly),
     {}};
@@ -2344,6 +2375,11 @@ static int ks_parse(struct fs_context *fc, struct fs_parameter *param)
 		if (result.uint_32 > (64U << 20))
 			return -EINVAL;
 		c->cache_bytes = result.uint_32;
+		break;
+	case Opt_format:
+		if (strcmp(param->string, "fs") && strcmp(param->string, "fs-log"))
+			return -EINVAL;
+		c->log_format = !strcmp(param->string, "fs-log");
 		break;
 	case Opt_bd:
 		c->bd = true;

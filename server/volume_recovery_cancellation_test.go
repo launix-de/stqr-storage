@@ -92,7 +92,7 @@ func checkRecoveryCancelledSourceFence(t *testing.T, interrupt bool) {
 			t.Fatal("injected recovery interruption", status)
 		}
 		// Staging must remain fenced while the exclusion decision is pending.
-		if _, err := target.node.StageRecoveryVolume("rescued", path); statusOf(err) != 503 {
+		if _, err := target.node.StageRecoveryVolume("rescued", rescueVolumeFile(t, target.node, path)); statusOf(err) != 503 {
 			t.Fatal("pending recovery allowed volume staging", err)
 		}
 		target = restartDaemonTestNode(t, target)
@@ -139,7 +139,7 @@ func checkRecoveryCancelledSourceFence(t *testing.T, interrupt bool) {
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
-	id, err := target.node.StageRecoveryVolume("rescued", path)
+	id, err := target.node.StageRecoveryVolume("rescued", rescueVolumeFile(t, target.node, path))
 	if err != nil {
 		t.Fatal(err)
 	}

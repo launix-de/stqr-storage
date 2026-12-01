@@ -79,6 +79,11 @@ func membershipFixture(t *testing.T) (*Server, *Bucket, *volume.Volume, *volume.
 	}
 	err = s.refreshQuotaProtectionLocked()
 	if err == nil {
+		// Direct native seeding and manual placement edits bypass the admin
+		// bootstrap boundary. Establish that explicit cut before testing hints.
+		_, err = bucket.primeLogicalUsage()
+	}
+	if err == nil {
 		err = s.prepareParallelMutation(bucket, quotaPrincipal(t, s), volume.ObjectID{1})
 	}
 	s.opMu.Unlock()
@@ -360,6 +365,9 @@ func TestMembershipRealFalsepositiveCannotSelectCreateOwner(t *testing.T) {
 	b.usage.valid = false
 	b.usage.mu.Unlock()
 	err = s.refreshQuotaProtectionLocked()
+	if err == nil {
+		_, err = b.primeLogicalUsage()
+	}
 	if err == nil {
 		err = s.prepareParallelMutation(b, p, key.Object)
 	}

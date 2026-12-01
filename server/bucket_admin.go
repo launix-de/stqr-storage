@@ -217,16 +217,23 @@ func (s *Server) executeBuckets(m client.Message, p principal) ([]byte, int, err
 		state := BucketActive
 		var policy BucketPolicy
 		if m.Opcode == client.BucketCreateInGroup {
-			if d.U16() != 1 {
+			schema := d.U16()
+			if schema != 1 && schema != 2 {
 				return nil, 0, client.ErrProtocol
 			}
 			id, name = volume.ID(d.ID()), d.Text()
 			group := d.ID().String()
 			policy = DefaultBucketPolicy()
 			policy.Limits = decodePGLimits(&d)
+			if schema == 2 {
+				policy.ReplicaOverride = d.U16()
+			}
 			var e error
 			policy, e = s.policyForGroup(policy, group, true)
 			if e != nil {
+				return nil, 0, e
+			}
+			if e = s.validateBucketReplicaRequest(policy, policy.ReplicaOverride); e != nil {
 				return nil, 0, e
 			}
 		} else {
@@ -274,6 +281,7 @@ func (s *Server) executeBuckets(m client.Message, p principal) ([]byte, int, err
 				description = b.Describe()
 				// The existing object-client Policy wire schema does not edit PG
 				// references. Preserve the committed mask on ordinary policy changes.
+				policy.ReplicaOverride = description.Policy.ReplicaOverride
 				policy.PlacementGroup = description.Policy.PlacementGroup
 				policy.PlacementMaskVersion = description.Policy.PlacementMaskVersion
 				if storagePolicy(policy) != storagePolicy(description.Policy) {
@@ -339,7 +347,7 @@ func (s *Server) executeBuckets(m client.Message, p principal) ([]byte, int, err
 				case client.BucketGrant:
 					user := d.ID()
 					grantedUser = user.String()
-					permissions := BucketPermissions(d.U32())
+					permissions := BucketPermissions(d.U32()).effective()
 					found := false
 					for i := range description.Grants {
 						if description.Grants[i].UserID == user.String() {
@@ -410,7 +418,7 @@ func (s *Server) executeBuckets(m client.Message, p principal) ([]byte, int, err
 	if !description.Policy.Limits.Unlimited && !s.metadataPreview {
 		usage := uint64(0)
 		if m.Opcode != client.BucketCreate && m.Opcode != client.BucketCreateInGroup {
-			usage, err = b.accountedUsageFor(description.Policy)
+			usage, err = b.primeAccountedUsageFor(description.Policy)
 			if err != nil {
 				return nil, 0, err
 			}

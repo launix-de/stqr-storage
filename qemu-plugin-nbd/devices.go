@@ -273,6 +273,10 @@ func (c *Catalog) ReadAt(ctx context.Context, m Metadata, dst []byte, off uint64
 		return err
 	}
 	defer complete()
+	return c.readAt(ctx, m, dst, off)
+}
+
+func (c *Catalog) readAt(ctx context.Context, m Metadata, dst []byte, off uint64) error {
 	clear(dst)
 	parallel, ok := c.store.(interface{ ConcurrentObjectRequests() bool })
 	if !ok || !parallel.ConcurrentObjectRequests() {
@@ -352,6 +356,10 @@ func (c *Catalog) WriteAt(ctx context.Context, m Metadata, data []byte, off uint
 		return err
 	}
 	defer complete()
+	return c.writeBlocks(ctx, m, data, off)
+}
+
+func (c *Catalog) writeBlocks(ctx context.Context, m Metadata, data []byte, off uint64) error {
 	parallel, ok := c.store.(interface{ ConcurrentObjectRequests() bool })
 	concurrent := ok && parallel.ConcurrentObjectRequests()
 	var calls sync.WaitGroup
@@ -408,6 +416,16 @@ func (c *Catalog) Sync(ctx context.Context) error {
 // later overlapping operation waits for actual results; disjoint ranges proceed.
 // The global form is used only for explicit flush or administrative inventory.
 func (c *Catalog) beginOperation(ctx context.Context, device client.ID, begin, end uint64, write, all bool) (func(), error) {
+	wait, complete := c.reserveOperation(device, begin, end, write, all)
+	if err := wait(ctx); err != nil {
+		complete()
+		return nil, err
+	}
+	return complete, nil
+}
+
+// reserveOperation must be called in request admission order, before dispatch.
+func (c *Catalog) reserveOperation(device client.ID, begin, end uint64, write, all bool) (func(context.Context) error, func()) {
 	op := &blockOperation{device: device, begin: begin, end: end, write: write, all: all, done: make(chan struct{})}
 	c.writeMu.Lock()
 	var predecessors []<-chan struct{}
@@ -425,19 +443,17 @@ func (c *Catalog) beginOperation(ctx context.Context, device client.ID, begin, e
 	complete := func() {
 		once.Do(func() { c.writeMu.Lock(); delete(c.operations, op); close(op.done); c.writeMu.Unlock() })
 	}
-	for _, prior := range predecessors {
-		select {
-		case <-prior:
-		case <-ctx.Done():
-			complete()
-			return nil, ctx.Err()
+	wait := func(ctx context.Context) error {
+		for _, prior := range predecessors {
+			select {
+			case <-prior:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
 		}
+		return ctx.Err()
 	}
-	if err := ctx.Err(); err != nil {
-		complete()
-		return nil, err
-	}
-	return complete, nil
+	return wait, complete
 }
 
 // Trim deletes complete 1-MiB stripes and zeroes only the stored portion of
@@ -452,6 +468,10 @@ func (c *Catalog) Trim(ctx context.Context, m Metadata, off, length uint64) erro
 		return err
 	}
 	defer complete()
+	return c.trim(ctx, m, off, length)
+}
+
+func (c *Catalog) trim(ctx context.Context, m Metadata, off, length uint64) error {
 	var zeros []byte
 	for length > 0 {
 		if err := ctx.Err(); err != nil {

@@ -45,6 +45,8 @@ func (s *Server) frozenBucketUsage(body []byte, actor client.ID) ([]byte, error)
 	if err != nil {
 		return nil, err
 	}
+	// This durable control claim is an explicit administrative measurement,
+	// separate from the observational BucketUsage/STATFS protocol.
 	used, err := b.logicalUsage()
 	if err != nil {
 		return nil, err

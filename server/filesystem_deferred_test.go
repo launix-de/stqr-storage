@@ -56,9 +56,17 @@ func replaceTestVolumeIO(t *testing.T, s *Server, name string, wrap func(volume.
 	if err != nil {
 		t.Fatal(err)
 	}
+	s.opMu.Lock()
 	s.mu.Lock()
 	managed.store = v
 	s.mu.Unlock()
+	// Replacing a native handle bypasses the real AddVolume boundary. Install
+	// its accounting/admission hooks before tests arm the persistence fault.
+	err = s.installQuotaVolumeProtectionLocked(v)
+	s.opMu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
 	return v
 }
 func referenceRequest(b *Bucket, target client.ObjectID, token client.ID, trailer *bool) client.Message {

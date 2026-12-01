@@ -81,6 +81,9 @@ func (v *Volume) addMembershipKey(key indexKey) {
 // Incomplete/cancelled builds, failed/closed volumes and root replacements
 // fall back to ordinary lookups. A new/reopened volume is UNKNOWN until this
 // method succeeds. Invalidating an index also rejects any obsolete collector.
+// This optional scan yields ErrBusy instead of queueing behind native lock
+// contention; its caller may schedule a new attempt on explicit activation, but
+// must not turn a busy/cancelled census into a periodic full-index scan.
 func (v *Volume) WarmKeyMembership(ctx context.Context) error {
 	return v.warmKeyMembership(ctx, nil)
 }
@@ -97,7 +100,10 @@ func (v *Volume) warmKeyMembership(ctx context.Context, afterBatch func()) error
 	}
 	var f *keyMembership
 	err := func() error {
-		v.mu.Lock()
+		// Optional acceleration must not queue a writer behind active readers.
+		if !v.mu.TryLock() {
+			return ErrBusy
+		}
 		defer v.mu.Unlock()
 		if err := ctx.Err(); err != nil {
 			return err
@@ -133,7 +139,12 @@ func (v *Volume) warmKeyMembership(ctx context.Context, afterBatch func()) error
 		}
 		count := 0
 		err := func() error {
-			v.mu.RLock()
+			// A queued native writer (including authority's wait token) takes
+			// precedence over another optional batch. Leave hints UNKNOWN rather
+			// than repeatedly reclaiming the read lock between writer retries.
+			if !v.mu.TryRLock() {
+				return ErrBusy
+			}
 			defer v.mu.RUnlock()
 			if err := ctx.Err(); err != nil {
 				return err
@@ -148,7 +159,15 @@ func (v *Volume) warmKeyMembership(ctx context.Context, afterBatch func()) error
 			if haveCursor {
 				lower = &cursor
 			}
-			return v.walkIndexView(lower, nil, func(entry indexEntry) error {
+			// Index keys are scattered metadata, not sequential payload. Keep
+			// foreground mmap advice untouched and check cancellation before each
+			// backend page via the same private metadata path as cold accounting.
+			// Forward through v.dev so its existing I/O/view counters remain live.
+			scan := &Volume{sb: v.sb, limit: v.limit,
+				dev:     &meteredIO{VolumeIO: &accountingContextIO{VolumeIO: v.dev, ctx: ctx}},
+				overlay: v.overlay, deferred: v.deferred, staging: v.staging,
+				stageStore: v.stageStore, fence: v.fence, checkpointing: v.checkpointing}
+			return scan.walkIndexView(lower, nil, func(entry indexEntry) error {
 				if err := ctx.Err(); err != nil {
 					return err
 				}

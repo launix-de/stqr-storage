@@ -657,3 +657,34 @@ func TestFilesystemFUSEOSyncCapacityFailure(t *testing.T) {
 		t.Fatal(errno)
 	}
 }
+
+func TestFilesystemFUSEBuffersSeveralBlocksBeforePublication(t *testing.T) {
+	ctx := context.Background()
+	filesystem, _ := newTestFS(t)
+	view := &fuseBufferedTestView{Filesystem: filesystem}
+	root := NewFUSERoot(view)
+	fusefs.NewNodeFS(root, &fusefs.Options{NullPermissions: true})
+	var entry fuse.EntryOut
+	inode, h, _, errno := root.Create(ctx, "pipeline", syscall.O_RDWR, 0600, &entry)
+	if errno != 0 {
+		t.Fatal(errno)
+	}
+	node := inode.Operations().(*FSNode)
+	for i := 0; i < 2; i++ {
+		if n, e := node.Write(ctx, h, bytes.Repeat([]byte{byte(i + 1)}, FSObjectSize), int64(i*FSObjectSize)); e != 0 || n != FSObjectSize {
+			t.Fatal(n, e)
+		}
+	}
+	if view.writes != 0 || view.syncs != 0 {
+		t.Fatal("FUSE waited for a prior block publication", view.writes, view.syncs)
+	}
+	if errno = node.Flush(ctx, h); errno != 0 {
+		t.Fatal(errno)
+	}
+	if view.writes != 1 || view.syncs != 0 {
+		t.Fatal("FUSE did not publish a multi-block window", view.writes, view.syncs)
+	}
+	if errno = h.(*fsOpenFile).Release(ctx); errno != 0 {
+		t.Fatal(errno)
+	}
+}

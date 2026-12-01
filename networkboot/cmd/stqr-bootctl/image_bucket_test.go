@@ -281,23 +281,27 @@ func TestPublishedRootfsAndArtifactsUseNamedBucket(t *testing.T) {
 	if len(*creates) != 1 {
 		t.Fatal("retry created another root bucket", *creates)
 	}
-	session, err := newBootSession(ctx, cfg, lower.String(), 8<<20, "")
+	// Publication and disposable session retirement are separate workflows.
+	// Keep both bounded without charging prior imports/GC against the session.
+	sessionCtx, sessionCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer sessionCancel()
+	session, err := newBootSession(sessionCtx, cfg, lower.String(), 8<<20, "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if session.Lower != lower || session.Upper == lower {
 		t.Fatal("invalid upper/lower scope")
 	}
-	if err = removeBootSession(ctx, cfg, session.User, session.Upper, session.Lower, filepath.Join(t.TempDir(), "retirement.json")); err != nil {
+	if err = removeBootSession(sessionCtx, cfg, session.User, session.Upper, session.Lower, filepath.Join(t.TempDir(), "retirement.json")); err != nil {
 		t.Fatal(err)
 	}
 	// Session deletion must never delete or revoke the actual published image.
-	conn, err = connectImage(ctx, cfg, "ubuntu", false)
+	conn, err = connectImage(sessionCtx, cfg, "ubuntu", false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	if _, _, err = conn.Get(ctx, client.FilesystemRootID()); err != nil {
+	if _, _, err = conn.Get(sessionCtx, client.FilesystemRootID()); err != nil {
 		t.Fatal(err)
 	}
 }

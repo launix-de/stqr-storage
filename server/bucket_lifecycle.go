@@ -104,6 +104,7 @@ func (s *Server) bucketLifecycleOnce(id volume.ID) error {
 						if err != nil {
 							return err
 						}
+						s.noteBucketUsagePublication(r.Key.Bucket)
 						err = h.Delete(r.Key, volume.Options{})
 						h.Close()
 						if err != nil {

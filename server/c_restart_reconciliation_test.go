@@ -126,7 +126,7 @@ func TestKernelRedoReconciliationHost(t *testing.T) {
 	}
 	source := string(raw)
 	start := strings.Index(source, "struct ks_edit_completion {")
-	end := strings.Index(source, "static int apply_edits(")
+	end := strings.Index(source, "static int edit_complete(")
 	if start < 0 || end < start {
 		t.Fatal("source boundaries")
 	}

@@ -7,6 +7,11 @@ export const OP={USER_QUOTA_GET:0x2041,USER_QUOTA_SET:0x2042,STATS_RATES:0x2040,
 const utf8=new TextEncoder(),text=new TextDecoder('utf-8',{fatal:true});
 const storageJSON=value=>JSON.stringify(value).replace(/"(version|cache_bytes_budget)":"(\d+)"/g,(_,key,n)=>{if(BigInt(n)>0xffffffffffffffffn)throw Error('u64 overflow');return `"${key}":${n}`});
 const writeLimits=(w,l)=>w.u8(l.quota_accounting==='logical'?0:1).u64(l.guaranteed_quota_bytes).bool(l.absolute_unlimited).u64(l.absolute_quota_bytes).u32(l.metadata_reserve_ppm);
+// Grant presets of the access model. The wire keeps four permission bits
+// (1 read, 2 write, 4 append, 8 delete); the server treats WRITE as READ+WRITE.
+export const ACCESS={NONE:0,READ:1,APPEND_ONLY:4,READ_APPEND:5,READ_WRITE:15};
+export const ACCESS_LEVELS=[[ACCESS.NONE,'Kein Zugriff'],[ACCESS.READ,'Lesen'],[ACCESS.READ_APPEND,'Lesen & Anhängen'],[ACCESS.APPEND_ONLY,'Nur Anhängen'],[ACCESS.READ_WRITE,'Lesen & Schreiben']];
+export const effectiveAccess=mask=>mask&2?mask|1:mask;
 export const newID=()=>Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,'0')).join('');
 export class Writer{
  constructor(){this.a=[]}u8(v){this.a.push(Number(v));return this}bool(v){return this.u8(v?1:0)}
@@ -102,13 +107,13 @@ export class NodeConnection{
  commitRecoveredVolumes(volumes,epoch,id){const ids=[...new Set(volumes)].sort(),w=new Writer().u64(epoch).v(ids.length);for(const v of ids)w.id(v);return this.request(OP.VOLUME_RECOVERY_COMMIT,w.bytes(),id)}
  clusterShutdown(id){return this.request(OP.CLUSTER_SHUTDOWN,new Writer().u8(2).bytes(),id)}
  getConfig(){return this.request(OP.CONFIG_GET)}setConfig(fields){return this.request(OP.CONFIG_SET,new Writer().text(JSON.stringify(fields)).bytes())}
- bucketQuotaCapacity(bucket,strategy,profile=255,overhead=0,group,accounting="logical"){const w=new Writer(),physical=accounting==="physical";if(group)w.u16(physical?2:1).id(group);w.id(bucket).u8({hdd:0,ssd:1,ram:2}[strategy]).u8(profile).u32(overhead);if(group&&physical)w.u8(1);return this.request(group?OP.BUCKET_GROUP_CAPACITY:OP.BUCKET_QUOTA_CAPACITY,w.bytes())}
+ bucketQuotaCapacity(bucket,strategy,profile=255,overhead=0,group,accounting="logical",copies){const w=new Writer(),physical=accounting==="physical";if(group)w.u16(copies!==undefined?3:physical?2:1).id(group);w.id(bucket).u8({hdd:0,ssd:1,ram:2}[strategy]).u8(profile).u32(overhead);if(group&&(physical||copies!==undefined))w.u8(physical?1:0);if(group&&copies!==undefined)w.u16(copies);return this.request(group?OP.BUCKET_GROUP_CAPACITY:OP.BUCKET_QUOTA_CAPACITY,w.bytes())}
  listPlacementGroups(after='',limit=100){return this.request(OP.PG_LIST,new Writer().u16(1).text(after).u32(limit).bytes())}
  setPlacementGroup(group,expected,name,settings,id){return this.request(OP.PG_SET,new Writer().u16(2).id(group).u64(expected).text(name).text(storageJSON(settings)).bytes(),id)}
  deletePlacementGroup(group,expected,id){return this.request(OP.PG_DELETE,new Writer().u16(1).id(group).u64(expected).bytes(),id)}
- setBucketPlacementGroup(bucket,expected,group,id,limits){const w=new Writer().u16(limits?2:1).id(bucket).u64(expected).bool(!!group);if(group)w.id(group);if(limits)writeLimits(w,limits);return this.request(OP.BUCKET_SET_PG,w.bytes(),id)}
+ setBucketPlacementGroup(bucket,expected,group,id,limits,copies){const w=new Writer().u16(copies!==undefined?3:limits?2:1).id(bucket).u64(expected).bool(!!group);if(group)w.id(group);if(limits)writeLimits(w,limits);if(copies!==undefined)w.u16(copies);return this.request(OP.BUCKET_SET_PG,w.bytes(),id)}
  listBuckets(after='',limit=100){return this.request(OP.BUCKET_LIST,new Writer().text(after).u32(limit).bytes())}
- createBucket(bucket,id){if(bucket.policy.placement_group)return this.request(OP.BUCKET_CREATE_PG,writeLimits(new Writer().u16(1).id(bucket.id).text(bucket.name).id(bucket.policy.placement_group),bucket.policy.limits).bytes(),id);return this.request(OP.BUCKET_CREATE,writeBucketPolicy(new Writer(),bucket).bytes(),id)}
+ createBucket(bucket,id){if(bucket.policy.placement_group){const copies=bucket.policy.replica_override??0,w=writeLimits(new Writer().u16(copies?2:1).id(bucket.id).text(bucket.name).id(bucket.policy.placement_group),bucket.policy.limits);if(copies)w.u16(copies);return this.request(OP.BUCKET_CREATE_PG,w.bytes(),id);}return this.request(OP.BUCKET_CREATE,writeBucketPolicy(new Writer(),bucket).bytes(),id)}
  setBucketPolicy(bucket,expected,id){return this.request(OP.BUCKET_SET_POLICY,writeBucketPolicy(new Writer(),bucket).u64(expected).bytes(),id)}
  setBucketQuota(bucket,expected,id){return this.request(OP.BUCKET_SET_QUOTA,writeBucketQuota(new Writer(),bucket,expected).bytes(),id)}
  cloneBucket(source,destination,id){return this.request(OP.BUCKET_CLONE,new Writer().id(source).id(destination).bytes(),id)}

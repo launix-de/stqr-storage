@@ -470,6 +470,17 @@ func (v *Volume) SetOwnershipFilter(stamp any, include func(Key, bool) bool) err
 	if !v.AccountingReady() {
 		return ErrAccountingNotReady
 	}
+	// An identical immutable stamp changes neither the predicate nor registered
+	// range partitions. Prove that no-op under a shared lock, so quota refresh
+	// does not queue a native writer behind background readers. Changed stamps
+	// still take exclusive admission and recheck all ownership/partition state.
+	v.mu.RLock()
+	if v.owned != nil && v.ownerStamp == stamp {
+		err := v.check(false)
+		v.mu.RUnlock()
+		return err
+	}
+	v.mu.RUnlock()
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	if err := v.check(false); err != nil {

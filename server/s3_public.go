@@ -25,7 +25,7 @@ func (s *Server) publicS3Principal(b *Bucket) (principal, error) {
 		return principal{}, err
 	}
 	for _, grant := range d.Grants {
-		if grant.Permissions&BucketRead == 0 {
+		if grant.Permissions.effective()&BucketRead == 0 {
 			continue
 		}
 		if i, exists := x.byID[grant.UserID]; exists {

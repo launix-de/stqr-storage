@@ -100,6 +100,9 @@ func TestClusterQuotaDisplayUsesAllMembersWithoutBlockingLocalWrites(t *testing.
 		body, status := source.node.dispatchAs(query, nil, actor)
 		done <- result{body, status}
 	}()
+	var response result
+	completed := false
+waitForOwnerOrScalar:
 	for {
 		pending := false
 		source.node.peerStatsMu.RLock()
@@ -114,8 +117,11 @@ func TestClusterQuotaDisplayUsesAllMembersWithoutBlockingLocalWrites(t *testing.
 			break
 		}
 		select {
-		case result := <-done:
-			t.Fatal("quota query did not wait for its owner", result.status)
+		case response = <-done:
+			// Maintained exact counters can answer while the native volume is
+			// busy. Waiting for that lock is no longer required or desirable.
+			completed = true
+			break waitForOwnerOrScalar
 		default:
 		}
 		if ctx.Err() != nil {
@@ -130,11 +136,12 @@ func TestClusterQuotaDisplayUsesAllMembersWithoutBlockingLocalWrites(t *testing.
 		t.Fatal("remote quota display held the local mutation lock", err)
 	}
 	handle.Close()
-	var response result
-	select {
-	case response = <-done:
-	case <-ctx.Done():
-		t.Fatal(ctx.Err())
+	if !completed {
+		select {
+		case response = <-done:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
 	}
 	if response.status != 200 {
 		t.Fatal("cluster capacity", response.status)

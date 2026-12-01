@@ -181,7 +181,7 @@ func (r *rangeManager) placementRequired(d BucketDescription, entry client.Range
 func (r *rangeManager) buildPlacementTargets(group string, descriptions []BucketDescription) *placementTargetMap {
 	return r.buildPlacementTargetsAt(group, descriptions, time.Now())
 }
-func (r *rangeManager) buildPlacementTargetsAt(group string, descriptions []BucketDescription, now time.Time) *placementTargetMap {
+func (r *rangeManager) buildPlacementTargetsAt(group string, descriptions []BucketDescription, now time.Time, fresh ...bool) *placementTargetMap {
 	s := r.server
 	image, view := s.placement.Load(), s.currentSystem.Load()
 	if image == nil || view == nil {
@@ -222,7 +222,7 @@ func (r *rangeManager) buildPlacementTargetsAt(group string, descriptions []Buck
 			continue
 		}
 		d.Policy = goal
-		available, _ := r.destinations(d)
+		available, _ := r.destinations(d, fresh...)
 		for id, needed := range r.capacityNeeds(available, goal) {
 			if needed > 0 {
 				pressured[id] = true
@@ -280,7 +280,7 @@ func (r *rangeManager) buildPlacementTargetsAt(group string, descriptions []Buck
 	// it never lends another bucket's guarantee to this one.
 	type usageKey struct{ node, bucket client.ID }
 	usage := make(map[usageKey]uint64)
-	if catalog := r.pgCatalog.Load(); catalog != nil {
+	if catalog := r.pgCatalog.Load(); catalog != nil && len(fresh) == 0 {
 		for _, snapshot := range catalog.snapshots {
 			for _, b := range snapshot.Buckets {
 				usage[usageKey{snapshot.Node, b.ID}] = b.AttributedPhysical

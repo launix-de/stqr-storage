@@ -718,7 +718,7 @@ func (s *Server) executeGlobalAdmin(m client.Message, actor principal) ([]byte, 
 		d := client.Decoder{B: m.Body}
 		schema := d.U16()
 		id := d.ID()
-		if d.Err != nil || schema != 1 && schema != 2 {
+		if d.Err != nil || schema != 1 && schema != 2 && schema != 3 {
 			return nil, 0, client.ErrProtocol
 		}
 		frozen = append(frozen, id)

@@ -25,6 +25,9 @@ struct sq_async {
     stqr_u64 sent_capabilities;
     stqr_u64 *cursor;
     stqr_space *space;
+    stqr_object_page *page;
+    stqr_u32 *permissions;
+    stqr_u64 *append_start;
     stqr_object_id object;
     unsigned op, wire_op, redirects;
     stqr_u64 offset, length, sequence, cut;
@@ -391,6 +394,36 @@ static void async_retire_fire(stqr_client *c,struct sq_async *fence,int confirme
         }
     }
 }
+void stqr_object_page_free(stqr_object_page *page) {
+    if(page){sq_free(page->entries);memset(page,0,sizeof(*page));}
+}
+static int async_decode_page(stqr_client *c,struct sq_async *p,struct buf *m) {
+    stqr_object_page page={0};stqr_object_id previous={{0}};int have=!!p->offset;
+    if(have)memcpy(previous.bytes,p->body.p+81,32);
+    stqr_u64 count=readnum(m,4);
+    if(m->err||count>p->length)return -EPROTO;
+    if(count){page.entries=sq_alloc((size_t)count*sizeof(*page.entries));if(!page.entries)return -ENOMEM;}
+    for(size_t i=0;i<(size_t)count;i++){
+        const stqr_u8 *id=take(m,32);if(!id){stqr_object_page_free(&page);return -EPROTO;}
+        memcpy(page.entries[i].id.bytes,id,32);info_decode(m,&page.entries[i].info);
+        if(m->err||(have&&memcmp(previous.bytes,id,32)>=0)){stqr_object_page_free(&page);return -EPROTO;}
+        previous=page.entries[i].id;have=1;page.count++;
+    }
+    page.more=(int)readnum(m,1);if(page.more>1)m->err=-EPROTO;
+    if(page.more){const stqr_u8 *id=take(m,32);if(!id)m->err=-EPROTO;else {memcpy(page.next.bytes,id,32);if((p->offset&&memcmp(id,p->body.p+81,32)<=0)||(have&&memcmp(id,previous.bytes,32)<0))m->err=-EPROTO;}}
+    int err=done(m);for(size_t i=0;!err&&i<page.count;i++)err=accept_info(c,&page.entries[i].info);
+    if(err){stqr_object_page_free(&page);return err;}*p->page=page;return 0;
+}
+static int async_decode_access(stqr_client *c,struct sq_async *p,struct buf *m) {
+    const stqr_u8 *id=take(m,16);if(!id||memcmp(id,c->bucket.bytes,16))return -EPROTO;
+    readnum(m,8);size_t ignored;readblob(m,&ignored);unsigned state=(unsigned)readnum(m,1);
+    for(unsigned i=0;i<4;i++)readnum(m,1);
+    for(unsigned i=0;i<3;i++)readnum(m,2);
+    readnum(m,1);readnum(m,2);readnum(m,8);boolean(m);readnum(m,8);
+    boolean(m);readnum(m,8);readnum(m,4);stqr_u32 permissions=(stqr_u32)readnum(m,4);
+    int err=done(m);if(err||state>2||(permissions&~15U)||(state&&(permissions&~1U)))return -EPROTO;
+    *p->permissions=permissions;return 0;
+}
 static int async_dispatch(stqr_client *c,unsigned kind,unsigned op,const stqr_u8 *id,struct buf *m) {
     struct sq_async *p;int err,status=0;stqr_info info={0};void *data=NULL;size_t n=0;
     if(kind==3&&(op==5||op==6||op==13)) {
@@ -425,11 +458,14 @@ static int async_dispatch(stqr_client *c,unsigned kind,unsigned op,const stqr_u8
         }
     }
     else if(!err&&(p->op==0x100||p->op==0x101))err=async_decode_get(c,p,m,&data,&n,&info);
-    else if(!err&&(p->op==0x107||p->op==0x108||p->op==0x102||p->op==0x103)){
+    else if(!err&&(p->op==0x107||p->op==0x108||p->op==0x102||p->op==0x103||p->op==0x104||p->op==0x105)){
         info_decode(m,&info);
         if(p->op==0x103 && (readnum(m,8)!=p->offset || readnum(m,8)!=p->length || readnum(m,8)!=info.length))m->err=-EPROTO;
-        err=done(m);if(!err)err=accept_info(c,&info);
+        stqr_u64 start=0;if(p->op==0x104){start=readnum(m,8);if(start>info.length||p->length!=info.length-start)m->err=-EPROTO;}
+        err=done(m);if(!err)err=accept_info(c,&info);if(!err&&p->append_start)*p->append_start=start;
     }
+    else if(!err&&p->op==0x117)err=async_decode_page(c,p,m);
+    else if(!err&&p->op==0x10c)err=async_decode_access(c,p,m);
     else if(!err&&p->op==0x121){if(readnum(m,1)!=1)m->err=-EPROTO;err=done(m);}
     else if(!err&&p->op==0x106)err=done(m);
     else if(!err&&p->op==0x11b)err=decode_space(m,p->space);
@@ -469,7 +505,7 @@ static int async_dispatch(stqr_client *c,unsigned kind,unsigned op,const stqr_u8
         async_retire_fire(c,p,!err,&err,&status);
     }
     if(!err&&p->mutation)unknown_note_success(c,p);
-    async_finish(c,p,err,status,data,n,(p->op==0x100||p->op==0x101||p->op==0x107||p->op==0x108||p->op==0x110||p->op==0x102||p->op==0x103)?&info:NULL);
+    async_finish(c,p,err,status,data,n,(p->op==0x100||p->op==0x101||p->op==0x107||p->op==0x108||p->op==0x110||p->op==0x102||p->op==0x103||p->op==0x104||p->op==0x105)?&info:NULL);
     return 1;
 }
 int stqr_object_reference_async(stqr_client *c, stqr_object_id target, stqr_id token,
@@ -701,4 +737,36 @@ int stqr_reconcile_cas_async(stqr_client *c,stqr_id original,stqr_completion cb,
     int err=unknown_cas_image(u,&image,&n);if(err)return err;
     options.request_id=original;options.accepted=1;options.has_length=1;options.length=n;
     return stqr_cas_async(c,u->object,1,0,image,n,image,n,&options,cb,arg);
+}
+
+int stqr_append_async(stqr_client *c,stqr_object_id id,const void *data,size_t n,const stqr_options *o,stqr_u64 *start,stqr_completion cb,void *arg) {
+    struct buf b={0};stqr_u8 hash[32];int err;
+    if(!c||!o||!start||!cb||(n&&!data)||n>SQ_CHUNK)return -EINVAL;
+    reference(c,&b,id);err=options(&b,o);if(!err)err=sq_hash(256,data,n,hash);
+    if(!err){number(&b,0,1);number(&b,n,8);put(&b,hash,32);blob(&b,data,n);err=async_submit(c,0x104,&b,o->request_id,id,1+!!o->accepted,0,0,n,cb,arg);}
+    if(!err)async_find(c,o->request_id.bytes)->append_start=start;
+    drop(&b);return err;
+}
+int stqr_trunc_async(stqr_client *c,stqr_object_id id,stqr_u64 n,const stqr_options *o,stqr_completion cb,void *arg) {
+    struct buf b={0};int err;if(!c||!o||!cb)return -EINVAL;
+    reference(c,&b,id);number(&b,n,8);err=options(&b,o);
+    if(!err)err=async_submit(c,0x105,&b,o->request_id,id,1+!!o->accepted,0,0,n,cb,arg);
+    drop(&b);return err;
+}
+int stqr_scan_objects_async(stqr_client *c,const stqr_object_id *after,unsigned limit,stqr_object_page *out,stqr_completion cb,void *arg) {
+    struct buf b={0};stqr_id rid={{0}};int err;
+    if(!c||!out||!cb||!limit||limit>1000)return -EINVAL;
+    err=stqr_request_id(&rid);if(err)return err;
+    reference(c,&b,(stqr_object_id){{0}});number(&b,!!after,1);if(after)put(&b,after->bytes,32);number(&b,limit,4);
+    err=async_submit(c,0x117,&b,rid,(stqr_object_id){{0}},0,0,!!after,limit,cb,arg);
+    if(!err)async_find(c,rid.bytes)->page=out;
+    drop(&b);return err;
+}
+int stqr_bucket_access_async(stqr_client *c,stqr_u32 *out,stqr_completion cb,void *arg) {
+    struct buf b={0};stqr_id rid={{0}};char selector[33];int err;
+    if(!c||!out||!cb)return -EINVAL;
+    err=stqr_request_id(&rid);if(err)return err;hex(c->bucket.bytes,16,selector);blob(&b,selector,32);
+    err=async_submit(c,0x10c,&b,rid,(stqr_object_id){{0}},0,0,0,0,cb,arg);
+    if(!err)async_find(c,rid.bytes)->permissions=out;
+    drop(&b);return err;
 }

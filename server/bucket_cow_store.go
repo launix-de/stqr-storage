@@ -269,13 +269,18 @@ func (s *Server) cowPeerMutation(ctx context.Context, m client.Message, bucket v
 		if err != nil {
 			return nil, err
 		}
+		if s.controller != nil {
+			if err := b.validateUsageOwners(s.placement.Load().bucketEntries(client.ID(bucket))); err != nil {
+				return nil, err
+			}
+		}
 		var after *volume.ObjectID
 		if hasAfter {
 			after = &object
 		}
 		seen := map[volume.ObjectID]bool{}
 		for _, v := range b.allVolumes() {
-			h, err := v.Open(false)
+			h, err := openUsageReadContext(ctx, v)
 			if err != nil {
 				return nil, err
 			}
@@ -382,6 +387,13 @@ func (s *Server) cowPeerMutation(ctx context.Context, m client.Message, bucket v
 func (s *Server) cowPrepareWrite(ctx context.Context, b *Bucket, id volume.ObjectID, p principal, accepted bool) ([32]byte, bool, error) {
 	if p.cowInternal || bucketLocalReferenceRoot(id) || len(b.storageDescription().ClonePeers) == 0 {
 		return [32]byte{}, false, nil
+	}
+	// Protocol routing normally proves this first. Internal Bucket callers must
+	// not materialize preimages on a follower before the later mutation fence.
+	if s.controller != nil {
+		if err := s.checkObjectOwner(b.ID(), id, false); err != nil {
+			return [32]byte{}, false, err
+		}
 	}
 	g, err := s.cowTopology()
 	if err != nil {

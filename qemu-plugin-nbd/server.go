@@ -191,6 +191,20 @@ func nbdNegotiate(ctx context.Context, c net.Conn, catalog *Catalog, opt Options
 	}
 }
 func nbdSession(ctx context.Context, c net.Conn, catalog *Catalog, opt Options) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stopPeerWatch := watchPeerClose(ctx, c, cancel)
+	defer stopPeerWatch()
+	stopped := make(chan struct{})
+	defer close(stopped)
+	go func() {
+		select {
+		case <-ctx.Done():
+			c.Close()
+		case <-stopped:
+		}
+	}()
+
 	disk, release, err := nbdNegotiate(ctx, c, catalog, opt)
 	if release != nil {
 		defer release()
@@ -198,6 +212,12 @@ func nbdSession(ctx context.Context, c net.Conn, catalog *Catalog, opt Options) 
 	if err != nil {
 		return err
 	}
+	var workers sync.WaitGroup
+	// Close transport before joining: workers may be writing replies to a client
+	// which disconnected or stopped reading. Export ownership outlives every worker.
+	defer func() { cancel(); c.Close(); workers.Wait() }()
+	var replies sync.Mutex
+	budget := newRequestBudget(opt)
 	readonly := opt.ReadOnly
 	c.SetDeadline(time.Time{})
 	for {
@@ -216,77 +236,104 @@ func nbdSession(ctx context.Context, c net.Conn, catalog *Catalog, opt Options) 
 		if (cmd == 0 || cmd == 1) && length > 32<<20 {
 			return errors.New("NBD request exceeds negotiated maximum")
 		}
+		if cmd == 2 {
+			return nil
+		}
+		charge := uint64(0)
+		if cmd == 0 || cmd == 1 {
+			charge = uint64(length)
+		}
+		if err := budget.acquire(ctx, charge); err != nil {
+			return err
+		}
 		var payload []byte
 		if cmd == 0 || cmd == 1 {
 			payload = make([]byte, length)
 		}
 		if cmd == 1 {
 			if _, err := io.ReadFull(c, payload); err != nil {
+				budget.release(charge)
 				return err
 			}
 		}
-		if cmd == 2 {
-			return nil
-		}
-		code := uint32(0)
-		var err error
-		if flags&^uint16(1) != 0 {
-			code = 22
-		}
-		if cmd == 0 || cmd == 1 || cmd == 4 {
-			if off > disk.Size || uint64(length) > disk.Size-off || off%512 != 0 || length%512 != 0 {
+		// Register in wire order, before starting the worker. FUA owns one
+		// global reservation spanning both mutation and explicit native fence.
+		all := cmd == 3 || (cmd == 1 || cmd == 4) && flags&1 != 0
+		wait, complete := catalog.reserveOperation(disk.ID, off, off+uint64(length), cmd != 0, all)
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			defer budget.release(charge)
+			defer complete()
+			code := uint32(0)
+			var err error
+			if flags&^uint16(1) != 0 {
 				code = 22
 			}
-			if cmd == 4 && length == 0 {
-				code = 22
-			}
-		}
-		if code == 0 {
-			switch cmd {
-			case 0:
-				err = catalog.ReadAt(ctx, disk, payload, off)
-			case 1:
-				if readonly {
-					code = 30
-				} else {
-					err = catalog.WriteAt(ctx, disk, payload, off)
-					if err == nil && flags&1 != 0 {
-						err = catalog.Sync(ctx)
-					}
-				}
-			case 3:
-				if off != 0 || length != 0 {
+			if cmd == 0 || cmd == 1 || cmd == 4 {
+				if off > disk.Size || uint64(length) > disk.Size-off || off%512 != 0 || length%512 != 0 {
 					code = 22
-				} else {
-					err = catalog.Sync(ctx)
 				}
-			case 4: // NBD_CMD_TRIM has no payload.
-				if readonly {
-					code = 30
-				} else {
-					err = catalog.Trim(ctx, disk, off, uint64(length))
-					if err == nil && flags&1 != 0 {
-						err = catalog.Sync(ctx)
+				if cmd == 4 && length == 0 {
+					code = 22
+				}
+			}
+			if err = wait(ctx); err != nil {
+				return
+			}
+			if code == 0 {
+				switch cmd {
+				case 0:
+					err = catalog.readAt(ctx, disk, payload, off)
+				case 1:
+					if readonly {
+						code = 30
+					} else {
+						err = catalog.writeBlocks(ctx, disk, payload, off)
+						if flags&1 != 0 && ctx.Err() == nil {
+							err = errors.Join(err, catalog.store.Sync(ctx))
+						}
 					}
+				case 3:
+					if off != 0 || length != 0 {
+						code = 22
+					} else {
+						err = catalog.store.Sync(ctx)
+					}
+				case 4: // NBD_CMD_TRIM has no payload.
+					if readonly {
+						code = 30
+					} else {
+						err = catalog.trim(ctx, disk, off, uint64(length))
+						if flags&1 != 0 && ctx.Err() == nil {
+							err = errors.Join(err, catalog.store.Sync(ctx))
+						}
+					}
+				default:
+					code = 22
 				}
-			default:
-				code = 22
 			}
-		}
-		if err != nil {
-			code = 5
-			if errors.Is(err, client.ErrFull) {
-				code = 28
+			if err != nil {
+				code = 5
+				if errors.Is(err, client.ErrFull) {
+					code = 28
+				}
 			}
-		}
-		if err := send(c, uint32(0x67446698), code, handle); err != nil {
-			return err
-		}
-		if code == 0 && cmd == 0 {
-			if _, err := c.Write(payload); err != nil {
-				return err
+			// Causal completion depends on backend results, never on a slow reply reader.
+			complete()
+			replies.Lock()
+			defer replies.Unlock()
+			if err := send(c, uint32(0x67446698), code, handle); err != nil {
+				cancel()
+				return
 			}
-		}
+			if code == 0 && cmd == 0 {
+				if _, err := c.Write(payload); err != nil {
+					cancel()
+					return
+				}
+			}
+		}()
 	}
 }
 
@@ -296,6 +343,11 @@ type Options struct {
 	DefaultExport  string
 	ReadOnly       bool
 	MaxConnections int
+	// MaxInFlightRequests defaults to 16.
+	MaxInFlightRequests int
+	// MaxInFlightBytes bounds owned read/write buffers, including pending replies.
+	// Values below the maximum request size (32 MiB) use 32 MiB.
+	MaxInFlightBytes uint64
 }
 
 func Serve(ctx context.Context, path string, catalog *Catalog, opt Options) error {

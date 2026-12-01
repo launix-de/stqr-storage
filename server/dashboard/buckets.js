@@ -6,7 +6,7 @@ import {ui} from './plugin-ui.js';
 import {copyText} from './clipboard.js';
 import {bucketThroughput} from './throughput.js';
 import {EndlessList,bindSearch} from './endless.js';
-import {newID,Writer} from './protocol.js';
+import {newID,Writer,ACCESS_LEVELS,effectiveAccess} from './protocol.js';
 import {writeBucketPolicy,parseQuota,defaultBucketPolicy} from './bucket-codec.js';
 import {formatSize,sizeLabel,sizeSteps} from './size.js';
 const $=id=>document.getElementById(id),SYSTEM='53545152535953010000000000000000';
@@ -43,7 +43,11 @@ export function replicationWarning(status){
  if(status.failed_ranges>0)return `${status.failed_ranges} Bereich(e) nicht verfügbar`;
  return '';
 }
-const permissions=[[1,'Lesen'],[2,'Schreiben'],[4,'Anhängen'],[8,'Löschen']];
+const permissionLabels=[[1,'Lesen'],[2,'Schreiben'],[4,'Anhängen'],[8,'Löschen']];
+const customAccess=mask=>'Benutzerdefiniert ('+permissionLabels.filter(([bit])=>mask&bit).map(([,label])=>label).join(', ')+')';
+// Grants are chosen as access levels. Stored masks outside the presets remain
+// visible as a custom level until an administrator picks a preset.
+export function accessOptions(mask,escape){mask=effectiveAccess(mask);const preset=ACCESS_LEVELS.some(([level])=>level===mask);return (preset?'':`<option value="${mask}" selected disabled>${escape(customAccess(mask))}</option>`)+ACCESS_LEVELS.map(([level,label])=>`<option value="${level}" ${level===mask?'selected':''}>${escape(label)}</option>`).join('')}
 export function setupBucketViews({connection,escape,toast,showView,onUsersChanged=()=>{},statsEntries=()=>[],formatPlugins}){
  const transfer=setupBucketTransfer({connection,toast});
  const seenStats=new Set(),checkedCatalog=new Set(),pendingCatalog=new Set();let syncingCatalog=false;
@@ -51,7 +55,7 @@ export function setupBucketViews({connection,escape,toast,showView,onUsersChange
  let pageMeta={},userChoices=[],userSearchTimer,userSearchEpoch=0;
  let quotaInfo=null,quotaSteps=[],quotaEpoch=0,quotaPoll,grantRows=[],lockRetry;
  async function fetchGroups(){const out=[];let after='';const seen=new Set;for(;;){const page=await connection().listPlacementGroups(after);out.push(...page.groups);if(!page.next)return out;if(seen.has(page.next))throw Error('Ungültige PG-Folgeseite.');seen.add(page.next);after=page.next}}
- function applyGroup(){const g=groups.find(g=>g.id===$('bucket-pg').value);if(!g)return;const p=(g.desired??g.effective).storage;$('bucket-storage').value=p.storage_strategy;$('bucket-compression').value=p.compression;$('bucket-placement').value=p.placement_mode;$('bucket-replicas').value=p.redundancy.replicas||1;updateFields()}
+ function applyGroup(){const g=groups.find(g=>g.id===$('bucket-pg').value);if(!g)return;const p=(g.desired??g.effective).storage;$('bucket-storage').value=p.storage_strategy;$('bucket-compression').value=p.compression;$('bucket-placement').value=p.placement_mode;const minimum=p.redundancy.replicas||1;$('bucket-replicas').min=String(minimum);if($('bucket-inherit-replicas').checked||Number($('bucket-replicas').value)<minimum)$('bucket-replicas').value=minimum;$('bucket-replicas-note').textContent=`Minimum der PG: ${minimum}. Zusätzliche Kopien benötigen geeignete Nodes und freien Platz.`;updateFields()}
  $('bucket-pg').onchange=()=>{applyGroup();refreshQuota()};
  const deletionJobs=new Map();
  const pager=new EndlessList({container:$('bucket-rows').closest('.storage-panel'),visible:()=>!$('buckets-view').hidden,fetchPage:(after,limit,query)=>connection().listBucketsPage(after,limit,query),entries:page=>page.buckets,onUpdate:(items,state)=>{buckets=items;pageMeta=state.meta;render(state);schedulePoll();syncStats()},onError:e=>{$('buckets-error').textContent=e.message},onLoading:busy=>{$('refresh-buckets').disabled=busy}});
@@ -96,12 +100,12 @@ export function setupBucketViews({connection,escape,toast,showView,onUsersChange
  async function refreshFormats(draft){try{await formatPlugins?.refresh();if(editor?.bucket!==draft||!$('bucket-create-dialog').open)return;renderFormatChoices();$('bucket-format-note').textContent='Ohne Auswahl wird das Format beim ersten Client-Zugriff festgelegt.'}catch(e){if(editor?.bucket===draft){$('bucket-format').value='';$('bucket-format-note').textContent='Formatliste nicht verfügbar. Ein Bucket ohne Format kann trotzdem angelegt werden: '+e.message}}}
  function fillEditor(b,create){
   const p=b.policy,l=p.limits;editor={bucket:b,create,ready:!create};createProgress=null;
- $('bucket-pg').innerHTML=groups.filter(g=>g.id!=='53545152535953504701000000000000').map(g=>`<option value="${g.id}">${escape(g.name)}</option>`).join('');$('bucket-pg').value=p.placement_group??groups.find(g=>g.name==='Standard')?.id??groups[0]?.id??'';
+ $('bucket-pg').innerHTML=groups.filter(g=>g.id!=='53545152535953504701000000000000').map(g=>`<option value="${g.id}">${escape(g.name)}</option>`).join('');
   quotaInfo=null;quotaEpoch++;clearTimeout(quotaPoll);$('bucket-create-form').reset();userChoices=[];userSearchEpoch++;$('bucket-policy-fields').disabled=false;$('bucket-create-error').textContent='';$('bucket-editor-note').textContent='';
   $('bucket-editor-title').textContent=create?'Bucket anlegen':`Einstellungen · ${b.name}`;$('bucket-create-submit').textContent=create?'Bucket anlegen':'Änderungen speichern';$('bucket-create-submit').disabled=true;
   $('bucket-format-field').hidden=!create;renderFormatChoices();$('bucket-format').value='';$('bucket-format-note').textContent='Ohne Auswahl wird das Format beim ersten Client-Zugriff festgelegt.';
   $('bucket-name').value=b.name;$('bucket-name').readOnly=!create;$('bucket-storage').value=p.storage_strategy;$('bucket-compression').value=p.compression;$('bucket-placement').value=p.placement_mode;
-  $('bucket-replicas').value=String(p.redundancy.replicas||1);$('bucket-unlimited').checked=l.absolute_unlimited;$('bucket-quota').value=l.absolute_unlimited&&BigInt(l.absolute_quota_bytes)===0n?'1G':quotaText(l.absolute_quota_bytes);$('bucket-quota').setCustomValidity('');
+  $('bucket-pg').value=p.placement_group??groups.find(g=>g.name==='Standard')?.id??groups[0]?.id??'';$('bucket-inherit-replicas').checked=!(p.replica_override??0);$('bucket-replicas').value=String(p.redundancy.replicas||1);$('bucket-unlimited').checked=l.absolute_unlimited;$('bucket-quota').value=l.absolute_unlimited&&BigInt(l.absolute_quota_bytes)===0n?'1G':quotaText(l.absolute_quota_bytes);$('bucket-quota').setCustomValidity('');
   $('bucket-accounting').value=l.quota_accounting;$('bucket-guaranteed').value=quotaText(l.guaranteed_quota_bytes);$('bucket-object-size').innerHTML=(create||l.metadata_reserve_ppm===150000)?'<option value="5">1M (Blockdevices)</option>':'<option value="255">Bestehende Einstellung</option>';$('bucket-owner-section').hidden=!create;
   $('bucket-owner').innerHTML='<option value="">Keine zusätzliche Freigabe</option>';
   $('bucket-access-section').hidden=create;$('bucket-state-section').hidden=create;access=null;grantRetry=null;
@@ -139,15 +143,17 @@ export function setupBucketViews({connection,escape,toast,showView,onUsersChange
   const ram=$('bucket-storage').value==='ram';$('bucket-storage-note').textContent=ram?'RAM-Inhalte bleiben nur erhalten, solange eine Replik lebt.':'HDD darf bei Bedarf auf SSD liegen. SSD bleibt auf SSD.';
   const unlimited=$('bucket-unlimited').checked;$('bucket-quota').disabled=unlimited;$('bucket-quota').required=!unlimited;if(unlimited)$('bucket-quota').setCustomValidity('');
   $('bucket-object-size').disabled=$('bucket-accounting').value==='physical';
-  $('bucket-replicas-field').hidden=$('bucket-placement').value==='everywhere';syncQuota();
+  $('bucket-replicas-field').hidden=$('bucket-placement').value==='everywhere';$('bucket-replicas').disabled=$('bucket-inherit-replicas').checked;syncQuota();
  }
+ $('bucket-inherit-replicas').onchange=()=>{applyGroup();refreshQuota()};$('bucket-replicas').oninput=()=>{if($('bucket-replicas').validity.valid)refreshQuota()};
  $('bucket-storage').onchange=()=>{updateFields();refreshQuota()};$('bucket-object-size').onchange=()=>refreshQuota();$('bucket-accounting').onchange=()=>{updateFields();refreshQuota()};for(const id of ['bucket-unlimited','bucket-placement'])$(id).onchange=updateFields;
+ function replicaOverride(){const base=editor.bucket.policy,requested=Number($('bucket-replicas').value);if($('bucket-inherit-replicas').checked)return 0;return $('bucket-pg').value===base.placement_group&&requested===base.redundancy.replicas?(base.replica_override??requested):requested}
  async function refreshQuota(){
   clearTimeout(quotaPoll);const seq=++quotaEpoch,owner=editor,strategy=$('bucket-storage').value,profile=Number($('bucket-object-size').value);
   quotaInfo=null;syncQuota();$('bucket-create-submit').disabled=true;
-  try{const info=await connection().bucketQuotaCapacity(owner.create?'0'.repeat(32):owner.bucket.id,strategy,profile,owner.bucket.policy.limits.metadata_reserve_ppm,$('bucket-pg').value,$('bucket-accounting').value);
+  try{const info=await connection().bucketQuotaCapacity(owner.create?'0'.repeat(32):owner.bucket.id,strategy,profile,owner.bucket.policy.limits.metadata_reserve_ppm,$('bucket-pg').value,$('bucket-accounting').value,replicaOverride());
    if(seq!==quotaEpoch||editor!==owner||!$('bucket-create-dialog').open)return;
-   quotaInfo=info;const match=info.profiles.find(p=>p.overhead===info.overhead),selected=profile===255&&match?match.key:profile;
+   quotaInfo=info;$('bucket-replicas').max=String($('bucket-storage').value==='ram'?1:Math.max(Number($('bucket-replicas').min),info.nodes,owner.bucket.policy.redundancy.replicas||1));const match=info.profiles.find(p=>p.overhead===info.overhead),selected=profile===255&&match?match.key:profile;
    $('bucket-object-size').innerHTML=(selected===255?'<option value="255">Bestehende Einstellung</option>':'')+info.profiles.map(p=>`<option value="${p.key}">${escape(p.label)}</option>`).join('');$('bucket-object-size').value=String(selected);
    if(owner.create&&!owner.initialCapacity&&parseQuota($('bucket-quota').value)>info.maximum)$('bucket-quota').value=quotaText(info.maximum);
    owner.initialCapacity=true;syncQuota();$('bucket-create-submit').disabled=editorPending||(owner.create&&!owner.ready);
@@ -172,7 +178,7 @@ export function setupBucketViews({connection,escape,toast,showView,onUsersChange
 
  function readEditor(){
   if(!quotaInfo)throw Error('Kapazität wird noch ermittelt.');const base=editor.bucket,p=structuredClone(base.policy),unlimited=$('bucket-unlimited').checked;
-  const group=groups.find(g=>g.id===$('bucket-pg').value);if(!group)throw Error('Bitte eine Placement Group auswählen.');Object.assign(p,structuredClone((group.desired??group.effective).storage));p.placement_group=group.id;
+  const group=groups.find(g=>g.id===$('bucket-pg').value);if(!group)throw Error('Bitte eine Placement Group auswählen.');Object.assign(p,structuredClone((group.desired??group.effective).storage));p.placement_group=group.id;p.replica_override=replicaOverride();if(p.placement_mode==='count'&&p.replica_override>p.redundancy.replicas)p.redundancy={...p.redundancy,mode:'replication',replicas:p.replica_override};
   p.limits={...p.limits,quota_accounting:$('bucket-accounting').value,absolute_unlimited:unlimited,absolute_quota_bytes:unlimited?base.policy.limits.absolute_quota_bytes:parseQuota($('bucket-quota').value).toString(),metadata_reserve_ppm:quotaInfo.overhead,guaranteed_quota_bytes:parseQuota($('bucket-guaranteed').value).toString()};
   if(!unlimited&&BigInt(p.limits.guaranteed_quota_bytes)>BigInt(p.limits.absolute_quota_bytes))throw Error('Garantierter Platz darf die maximale Größe nicht überschreiten.');
   const name=$('bucket-name').value;if(!name||new TextEncoder().encode(name).length>255||name.includes('\0'))throw Error('Der Name muss 1 bis 255 UTF-8-Bytes lang sein.');
@@ -185,18 +191,18 @@ export function setupBucketViews({connection,escape,toast,showView,onUsersChange
   try{
    if(!createProgress?.created){await refreshQuota();if(!$('bucket-unlimited').checked&&!$('bucket-quota').reportValidity())return}
    const b=createProgress?.created?createProgress.bucket:readEditor(),owner=createProgress?.created?createProgress.owner:$('bucket-owner').value;
-   const signature=JSON.stringify([policyBytes(b),b.policy.placement_group,owner,b.format]);if(createProgress?.signature!==signature)createProgress={signature,id:newID(),grantID:newID(),initializationID:newID(),initializationState:{},bucket:b,owner,created:false,initialized:false,granted:false};
+   const signature=JSON.stringify([policyBytes(b),b.policy.placement_group,b.policy.replica_override??0,owner,b.format]);if(createProgress?.signature!==signature)createProgress={signature,id:newID(),grantID:newID(),initializationID:newID(),initializationState:{},bucket:b,owner,created:false,initialized:false,granted:false};
    let result;
    if(editor.create){
     await finishBucketCreation({connection:connection(),plugins:formatPlugins,progress:createProgress,onCreated:()=>{$('bucket-policy-fields').disabled=true}});
    }else{
     const base=editor.bucket;
-    if(policyBytes(b)===policyBytes(base)&&b.policy.placement_group===base.policy.placement_group){$('bucket-create-dialog').close();return}
+    if(policyBytes(b)===policyBytes(base)&&b.policy.placement_group===base.policy.placement_group&&(b.policy.replica_override??0)===(base.policy.replica_override??0)){$('bucket-create-dialog').close();return}
     // A quota-only edit does not need a data/policy migration.
     const withoutQuota={...b,policy:{...b.policy,limits:base.policy.limits}};
-    if(b.policy.placement_group!==base.policy.placement_group)result=await connection().setBucketPlacementGroup(b.id,base.policy.version,b.policy.placement_group,createProgress.id,b.policy.limits);
-    else if(policyBytes(withoutQuota)===policyBytes(base))result=await connection().setBucketQuota(b,base.policy.version,createProgress.id);
-    else result=await connection().setBucketPlacementGroup(b.id,base.policy.version,b.policy.placement_group,createProgress.id,b.policy.limits)
+    if(b.policy.placement_group!==base.policy.placement_group)result=await connection().setBucketPlacementGroup(b.id,base.policy.version,b.policy.placement_group,createProgress.id,b.policy.limits,b.policy.replica_override??0);
+    else if(policyBytes(withoutQuota)===policyBytes(base)&&(b.policy.replica_override??0)===(base.policy.replica_override??0))result=await connection().setBucketQuota(b,base.policy.version,createProgress.id);
+    else result=await connection().setBucketPlacementGroup(b.id,base.policy.version,b.policy.placement_group,createProgress.id,b.policy.limits,b.policy.replica_override??0)
    }
    $('bucket-create-dialog').close();toast(editor.create?'Bucket wurde angelegt.':result?.state==='running'?'Bucket wird umgestellt.':'Bucket-Einstellungen gespeichert.');await load();
   }catch(err){$('bucket-create-error').textContent=createProgress?.created?'Bucket ist angelegt. '+(!createProgress.initialized?'Formatbindung oder Initialisierung fehlt noch: ':'Die Benutzerfreigabe fehlt noch: ')+err.message:err.message;if(createProgress?.created){submit.textContent=createProgress.initialized?'Freigabe erneut versuchen':'Initialisierung erneut versuchen';await load()};if(err.status===409&&!editor.create){$('bucket-editor-note').textContent='Die Konfiguration wurde zwischenzeitlich geändert. Bitte schließen und erneut öffnen.';await load()}}
@@ -204,20 +210,20 @@ export function setupBucketViews({connection,escape,toast,showView,onUsersChange
  });
  async function openAccess(id){
   const b=buckets.find(b=>b.id===id);if(!b||b.id===SYSTEM||b.state==='deleting')return;
-  access=b;grantRows=[];grantRetry=new Map();$('bucket-access-error').textContent='';$('bucket-grant-add').disabled=true;$('bucket-grants').innerHTML='<tr><td colspan="6" class="field-note">Benutzer werden geladen …</td></tr>';
-  try{const result=await userCandidates('',(b.grants??[]).map(g=>g.user_id));if(access?.id!==id||!$('bucket-create-dialog').open)return;rememberUsers(result);grantRows=(b.grants??[]).map(g=>({user:g.user_id,mask:g.permissions}));renderAccess()}catch(e){$('bucket-access-error').textContent=e.message}
+  access=b;grantRows=[];grantRetry=new Map();$('bucket-access-error').textContent='';$('bucket-grant-add').disabled=true;$('bucket-grants').innerHTML='<tr><td colspan="3" class="field-note">Benutzer werden geladen …</td></tr>';
+  try{const result=await userCandidates('',(b.grants??[]).map(g=>g.user_id));if(access?.id!==id||!$('bucket-create-dialog').open)return;rememberUsers(result);grantRows=(b.grants??[]).map(g=>({user:g.user_id,mask:effectiveAccess(g.permissions)}));renderAccess()}catch(e){$('bucket-access-error').textContent=e.message}
  }
  function availableUsers(row){const choices=userChoices.filter(u=>!grantRows.some(other=>other!==row&&other.user===u.id));if(row?.user&&!choices.some(u=>u.id===row.user)){const current=users.find(u=>u.id===row.user);if(current)choices.unshift(current)}return choices}
  function renderAccess(){
   $('bucket-grants').innerHTML=grantRows.length?grantRows.map((row,i)=>{
    const u=users.find(u=>u.id===row.user),name=u?.name??'Gelöschter User';
    const user=row.draft?`<select data-grant-user="${i}" aria-label="Benutzer auswählen">${availableUsers(row).map(u=>`<option value="${u.id}" ${u.id===row.user?'selected':''}>${escape(u.name)}${u.disabled?' (deaktiviert)':''}</option>`).join('')}</select>`:`<strong>${escape(name)}</strong>`;
-   return `<tr data-grant-row="${i}"><td>${user}</td>${permissions.map(([bit,label])=>`<td><input type="checkbox" data-grant-permission="${bit}" aria-label="${escape(label+' für '+name)}" ${row.mask&bit?'checked':''}></td>`).join('')}<td><button type="button" class="icon-button danger-action" data-grant-remove="${i}" aria-label="${escape('Zugriff für '+name+' entfernen')}" title="Benutzer entfernen">×</button></td></tr>`;
-  }).join(''):'<tr><td colspan="6" class="field-note">Noch keine Benutzer freigegeben.</td></tr>';
+   return `<tr data-grant-row="${i}"><td>${user}</td><td><select data-grant-level aria-label="${escape('Zugriff für '+name)}">${accessOptions(row.mask,escape)}</select></td><td><button type="button" class="icon-button danger-action" data-grant-remove="${i}" aria-label="${escape('Zugriff für '+name+' entfernen')}" title="Benutzer entfernen">×</button></td></tr>`;
+  }).join(''):'<tr><td colspan="3" class="field-note">Noch keine Benutzer freigegeben.</td></tr>';
   $('bucket-grant-add').disabled=!availableUsers(null).length;
   for(const select of document.querySelectorAll('[data-grant-user]'))select.onchange=()=>{grantRows[Number(select.dataset.grantUser)].user=select.value;renderAccess()};
-  for(const control of document.querySelectorAll('[data-grant-permission]'))control.onchange=()=>{
-   const tr=control.closest('[data-grant-row]'),i=Number(tr.dataset.grantRow),mask=[...tr.querySelectorAll('[data-grant-permission]:checked')].reduce((n,c)=>n|Number(c.dataset.grantPermission),0);saveGrant(i,mask,false);
+  for(const control of document.querySelectorAll('[data-grant-level]'))control.onchange=()=>{
+   const i=Number(control.closest('[data-grant-row]').dataset.grantRow),mask=Number(control.value);saveGrant(i,mask,!mask);
   };
   for(const button of document.querySelectorAll('[data-grant-remove]'))button.onclick=()=>saveGrant(Number(button.dataset.grantRemove),0,true);
  }

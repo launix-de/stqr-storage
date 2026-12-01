@@ -10,7 +10,9 @@ import (
 	"time"
 )
 
-const fileWriteBufferLimit = 1 << 20
+// A window spans multiple 1 MiB format blocks, so a flush can use the native
+// independent-write burst instead of forcing an ACK after each block.
+const fileWriteBufferLimit = 8 << 20
 
 type fileBufferedRange struct {
 	offset int64

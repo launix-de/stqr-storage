@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"regexp"
 	"strconv"
 
@@ -34,6 +33,13 @@ func statusOf(e error) int {
 	var a *apiError
 	if errors.As(e, &a) {
 		return a.status
+	}
+	// Native metadata contention is a local retry signal for mutations. Read,
+	// reference and COW paths can expose it too; clients must retry, not treat
+	// ordinary lock contention as a permanent storage/remote-I/O failure.
+	var metadata *metadataAdmissionWait
+	if errors.As(e, &metadata) {
+		return 503
 	}
 	switch {
 	case errors.Is(e, ErrBucketCatalogMissing), errors.Is(e, ErrBucketCatalogCorrupt):
@@ -229,14 +235,15 @@ func (s *Server) AddVolume(id string, r AddVolumeRequest) (op Operation, err err
 		if class == volume.RAM {
 			return op, fail(400, "use the RAM source for RAM volumes")
 		}
-		path = filepath.Join(s.volumesDir, r.Name)
-		if r.Path != "" && filepath.Clean(r.Path) != path {
-			return op, fail(400, "file volumes must be directly inside VOLUMES_DIR under their name")
+		if path, _, e = s.volumeLocation(r.Name); e != nil {
+			return op, e
+		}
+		if r.Path != "" {
+			if requested, device, e := s.volumeLocation(r.Path); e != nil || device || requested != path {
+				return op, fail(400, "file volumes must be directly inside VOLUMES_DIR under their name")
+			}
 		}
 		if st, e := os.Lstat(path); e == nil {
-			if !st.Mode().IsRegular() {
-				return op, fail(400, "target must be a regular file, not a symlink")
-			}
 			if r.SizeBytes != 0 && r.SizeBytes != st.Size() {
 				return op, fail(409, "an existing file cannot be resized implicitly")
 			}
@@ -255,24 +262,12 @@ func (s *Server) AddVolume(id string, r AddVolumeRequest) (op Operation, err err
 		if class == volume.RAM {
 			return op, fail(400, "a blockdevice must be HDD or SSD")
 		}
-		candidates, e := volume.ListBlockdevices(s.volumesDir)
-		if e != nil {
+		device := false
+		path, device, e = s.volumeLocation(r.Path)
+		if e != nil && statusOf(e) != 400 {
 			return op, e
 		}
-		for _, v := range candidates {
-			if v.Type == "file" {
-				continue
-			}
-			if v.Path == r.Path {
-				path = v.Path
-			}
-			for _, alias := range v.Aliases {
-				if alias == r.Path {
-					path = v.Path
-				}
-			}
-		}
-		if path == "" {
+		if e != nil || !device {
 			return op, fail(409, "blockdevice is mounted, claimed or no longer available; refresh device discovery")
 		}
 	case 2:
@@ -341,6 +336,23 @@ func (s *Server) AddVolume(id string, r AddVolumeRequest) (op Operation, err err
 	s.volumes[vid] = &managedVolume{config: vc, store: v}
 	s.mu.Unlock()
 	keep = true
+	// Attach is an explicit administration boundary. Install maintained
+	// accounting before exposing the new volume to foreground admission.
+	if e = s.installQuotaVolumeProtectionLocked(v); e != nil {
+		return op, e
+	}
+	// Existing native records may extend an unbound namespace even though its
+	// catalog/map scope did not change. Invalidate only affected scalars.
+	h, e := v.Open(false)
+	if e != nil {
+		return op, e
+	}
+	rows, e := h.StorageUsage()
+	h.Close()
+	if e != nil {
+		return op, e
+	}
+	s.invalidateAttachedLogicalUsage(rows)
 	s.startVolumeMembership(v)
 	op.VolumeID = vid
 	op, err = s.finishOperation(op, nil)

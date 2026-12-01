@@ -167,3 +167,29 @@ crash/restart and reads while the primary is offline. Run that test with `STQR_T
 `go test ./server -run '^TestSSHReplicationAcceptance$' -v -count=1`. The binary
 must be built from the same source. The fixture owns a unique temporary remote
 directory and never stops an existing daemon or PM2 service.
+
+A PG's count is a minimum. A bucket may persist `replica_override` above that
+minimum; zero follows the PG. Its effective count is the larger of the PG count
+and its own request. Raising or lowering the PG minimum preserves that request,
+while buckets without an override continue to follow the PG. The bucket editor
+shows the minimum and offers “PG-Minimum übernehmen” to reset the override.
+Fixed-count overrides must be reset before switching the PG to EVERYWHERE;
+unsupported RAM replication remains rejected.
+
+An explicit increase must fit distinct eligible nodes and available volume
+capacity. The existing ALL-member READY phase runs the native placement solver
+on each primary's maintained range aggregates before accepting the metadata
+change. It does not scan objects or start copies. The normal rebuild then adds
+copies and uses its existing durable handoff and reservation checks; changing
+capacity can still delay completion. An administrative capacity observation is
+not a permanent reservation of future free space.
+
+Only the mapped primary performs COW preimage preparation for a client mutation.
+The guard also applies to direct internal `Bucket` callers before any COW work.
+Replica peer handlers stage and publish the supplied mutation directly in the
+volume, without entering the bucket COW path. The current replica transport uses
+its existing prepare/commit protocol, and the primary publishes success only
+after the active copies acknowledge it. Clients using `PutAsync` omit individual
+success replies; connection fences retain asynchronous errors and `Sync`
+provides the durability boundary. Acknowledged `Put` still returns object info;
+large/exclusive async writes retain their existing acknowledged fallback.

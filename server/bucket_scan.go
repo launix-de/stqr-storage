@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"sort"
+	"time"
 
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
@@ -259,11 +260,11 @@ func (b *Bucket) scanPlacement(ctx context.Context, description BucketDescriptio
 		if err := ctx.Err(); err != nil {
 			return nil, volume.ObjectID{}, false, err
 		}
-		h, err := v.Open(false)
+		h, err := openUsageReadContext(ctx, v)
 		if err != nil {
 			return nil, volume.ObjectID{}, false, err
 		}
-		page, err := h.ScanBucketObjects(b.ID(), after, limit+1)
+		page, err := h.ScanBucketObjectsContext(ctx, b.ID(), after, limit+1)
 		h.Close()
 		if err != nil {
 			return nil, volume.ObjectID{}, false, err
@@ -314,9 +315,14 @@ func (b *Bucket) scanPlacement(ctx context.Context, description BucketDescriptio
 // Read-only native inventory: no S3 names, no maintenance capability and no
 // lexicographic key engine. Namespace frontends interpret their own records.
 func (s *Server) executeObjectList(ctx context.Context, op *objectMutation, d *client.Decoder, p principal, runtime client.ID) ([]byte, int, error) {
-	description, err := op.bucket.authorize(p, BucketRead)
+	description, permission, err := op.bucket.authorizeObjectMetadata(p)
 	if err != nil {
 		return nil, 0, err
+	}
+	// Peer inventory carries one concrete permission, rechecked by the owner.
+	// Never delegate READ for an append-only connection.
+	if p.frontendPermission == 0 {
+		p.frontendPermission = permission
 	}
 	var after *volume.ObjectID
 	if d.Bool() {
@@ -356,4 +362,31 @@ func (s *Server) executeObjectList(ctx context.Context, op *objectMutation, d *c
 		e.B = append(e.B, next[:]...)
 	}
 	return e.B, 200, nil
+}
+
+// Metadata reads must observe cancellation even while another request owns the
+// volume. No goroutine is left behind waiting for an uncancellable lock.
+func openUsageReadContext(ctx context.Context, v *volume.Volume) (*volume.Handle, error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		h, acquired, err := v.TryOpen(false)
+		if err != nil || acquired {
+			return h, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(time.Millisecond):
+		}
+	}
+}
+
+func tryUsageRead(v *volume.Volume) (*volume.Handle, error) {
+	h, acquired, err := v.TryOpen(false)
+	if err == nil && !acquired {
+		return nil, &metadataAdmissionWait{v}
+	}
+	return h, err
 }

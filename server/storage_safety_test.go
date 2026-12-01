@@ -17,7 +17,7 @@ import (
 )
 
 func TestStorageSafetyCASPermissions(t *testing.T) {
-	for _, perm := range []BucketPermissions{BucketRead, BucketWrite, BucketRead | BucketWrite} {
+	for _, perm := range []BucketPermissions{BucketRead, BucketAppend | BucketDelete, BucketWrite, BucketRead | BucketWrite} {
 		s, b, user := s3TestSetup(t)
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
@@ -40,7 +40,7 @@ func TestStorageSafetyCASPermissions(t *testing.T) {
 		for _, guess := range []string{"xxxxxx", "secret"} {
 			_, direct := b.CAS(ctx, principal{User: user}, id, 0, []byte(guess), []byte("secret"), volume.Options{RequestID: volume.ID(client.NewRequestID())})
 			_, wire := c.CAS(ctx, client.ObjectID(id), 0, []byte(guess), []byte("secret"), client.CASOptions{})
-			if perm != BucketRead|BucketWrite {
+			if perm.effective() != BucketRead|BucketWrite { // WRITE implies READ
 				if !errors.Is(direct, ErrBucketForbidden) || !errors.Is(wire, client.ErrUnauthorized) {
 					t.Fatalf("permissions %d: direct=%v socket=%v", perm, direct, wire)
 				}

@@ -61,18 +61,7 @@ func (s *Server) receiveBucketUsage(ctx context.Context, body []byte, actor clie
 	}
 	policy := b.storageDescription().Policy
 	policy.Limits.Accounting = accounting
-	var used uint64
-	var exact bool
-	if accounting == "logical" {
-		used, exact, err = b.pinnedLogicalUsage()
-	}
-	if !exact && err == nil {
-		if accounting == "logical" && len(b.storageDescription().ClonePeers) > 0 {
-			used, err = b.observedCOWLogicalUsage()
-		} else {
-			used, err = b.accountedUsageFor(policy)
-		}
-	}
+	used, err := b.accountedUsageFor(policy)
 	if err != nil {
 		return nil, err
 	}

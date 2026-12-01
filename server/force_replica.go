@@ -140,6 +140,7 @@ func (s *Server) forceReplicaState(body []byte, actor client.ID) ([]byte, error)
 			if err := h.DecideReplica(request, record.Binding); err != nil {
 				return nil, err
 			}
+			s.noteBucketUsagePublication(record.Request.Key.Bucket)
 			_, err = h.PublishReplica(request, record.Binding)
 		} else {
 			if abortStatus < 400 || abortStatus > 599 {

@@ -106,6 +106,22 @@ void stqr_free(void *data);
 void stqr_set_accepted_references(stqr_client *, int enabled);
 typedef void (*stqr_completion)(void *arg, int error, int status,
                                 void *data, size_t length, const stqr_info *info);
+/* Generic metadata operations on bucket objects. Outputs are assigned only
+ * after a validated successful reply. LIST transfers ownership of page.entries
+ * to the caller on success; free it with stqr_object_page_free.
+ * The output storage must outlive completion; free a previous LIST page before
+ * reusing its output with stqr_object_page_free. APPEND accepts at most 1 MiB
+ * per submission; retries retain request_id. */
+typedef struct { stqr_object_id id; stqr_info info; } stqr_object_entry;
+typedef struct { stqr_object_entry *entries; size_t count; int more; stqr_object_id next; } stqr_object_page;
+void stqr_object_page_free(stqr_object_page *);
+int stqr_scan_objects_async(stqr_client *, const stqr_object_id *after, unsigned limit,
+                            stqr_object_page *, stqr_completion, void *);
+int stqr_bucket_access_async(stqr_client *, stqr_u32 *, stqr_completion, void *);
+int stqr_append_async(stqr_client *, stqr_object_id, const void *, size_t,
+                      const stqr_options *, stqr_u64 *start, stqr_completion, void *);
+int stqr_trunc_async(stqr_client *, stqr_object_id, stqr_u64,
+                     const stqr_options *, stqr_completion, void *);
 int stqr_get_async(stqr_client *, stqr_object_id, stqr_completion, void *);
 int stqr_get_range_async(stqr_client *, stqr_object_id, stqr_u64, stqr_u64,
                         stqr_completion, void *);

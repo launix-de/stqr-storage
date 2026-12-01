@@ -3130,3 +3130,23 @@ leerer oder beschädigter Root sowie Zugriffs-/Netzwerkfehler erlauben keine
 Neuformatierung. Konkurrierende Initialisierungen verwenden CAS-if-absent;
 Verlierer lesen den veröffentlichten Root erneut. Read-only-Zugriffe initialisieren
 niemals. Ein destruktives `--init` ist kein Bestandteil dieses Vertrags.
+
+
+### Flaches Log-Dateisystem `fs-log` (Ticket #220)
+
+Linux-FUSE und der Kernel-Treiber unterstützen das explizit gewählte Format
+`fs-log`; `fs` bleibt Standard. Es gibt ausschließlich Dateien, ein Objekt je
+Datei, ohne Root-Objekt, zusätzliche Metadaten oder Header. Dateinamen bestehen
+aus höchstens 32 Bytes; die Objekt-ID enthält den Namen, rechts mit Nullbytes
+aufgefüllt. Die Kodierung bleibt bei Bucket-Umbenennung und COW unverändert.
+Dateimodi und Eigentümer werden nicht gespeichert.
+
+Append-only erlaubt Verzeichnisauflistung, Objektlängen und Öffnen, auch mit
+O_RDWR; unerlaubte Lesezugriffe werden abgewiesen. O_TRUNC ist nur bei leerer
+Datei erlaubt und muss atomar gegen konkurrierendes APPEND geprüft werden.
+Schreibzugriffe dürfen ausschließlich am Ende erfolgen und werden auf APPEND
+abgebildet, bei positionierten Writes mit erwarteter Länge gleich Offset.
+O_APPEND verwendet das atomare Objektende. GET und überschreibende Operationen
+bleiben durch die generischen serverseitigen Bucket-Rechte geschützt. Sync
+erfolgt ausschließlich auf ausdrückliche Anforderung. Die Server kennen keine
+Dateisystemstruktur. Details und Linux-Aufrufe stehen in `docs/fs-log.md`.

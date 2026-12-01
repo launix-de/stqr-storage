@@ -153,7 +153,7 @@ jobs:
       - run: make networkboot
       - name: Real native clients against disposable localhost fixtures
         # Kernel here means FUSE/VFS mounts, not loading the kstqr module.
-        run: go test -race ./client ./server -p=1 -run 'Test(CClient|.*Networkboot.*|.*Kernel.*|.*Rsync.*|BucketNativeOverlayPHPCluster)$' -count=1 -v -timeout=15m
+        run: go test -race ./client ./server -p=1 -run 'Test(CClient|.*Networkboot.*|.*Kernel.*|.*Rsync.*|FSLogMountedFuse|BucketNativeOverlayPHPCluster)$' -count=1 -v -timeout=15m
 
   windows:
     name: Windows / native callbacks and setup
