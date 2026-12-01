@@ -15,7 +15,7 @@ var defaultPlacementGroup = volume.ID{0xff, 'S', 'T', 'Q', 'R', 'D', 'E', 'F', '
 
 // StoragePolicy is owned by an immutable PG version. BucketPolicy's storage
 // fields are a materialized projection for existing object and range codecs.
-// Administrative callers cannot edit that projection independently.
+// A bucket may request more copies; the PG remains its minimum.
 type StoragePolicy struct {
 	StorageStrategy  string                 `json:"storage_strategy"`
 	Compression      string                 `json:"compression"`
@@ -30,7 +30,14 @@ func storagePolicy(p BucketPolicy) StoragePolicy {
 func (p StoragePolicy) project(b BucketPolicy) BucketPolicy {
 	b.StorageStrategy, b.Compression, b.PlacementMode = p.StorageStrategy, p.Compression, p.PlacementMode
 	b.Redundancy, b.ReadAcceleration = p.Redundancy, p.ReadAcceleration
+	if b.PlacementMode == "count" && b.ReplicaOverride > b.Redundancy.Replicas {
+		b.Redundancy.Replicas = b.ReplicaOverride
+		b.Redundancy.Mode = "replication"
+	}
 	return b
+}
+func (p StoragePolicy) matchesBucket(b BucketPolicy) bool {
+	return storagePolicy(p.project(b)) == storagePolicy(b)
 }
 func (p StoragePolicy) validate() error {
 	return validateBucketPolicy(p.project(DefaultBucketPolicy()))
@@ -209,7 +216,7 @@ func (s *Server) validatePGProjections() error {
 				continue
 			}
 			mask, ok := s.placementGroups.Load().mask(p.PlacementGroup, p.PlacementMaskVersion)
-			if !ok || mask.Storage == nil || *mask.Storage != storagePolicy(*p) {
+			if !ok || mask.Storage == nil || !mask.Storage.matchesBucket(*p) {
 				return fmt.Errorf("bucket %s has inconsistent PG storage projection", d.Name)
 			}
 		}
@@ -267,6 +274,15 @@ func (s *Server) checkPGTransition(d BucketDescription, mask PlacementMask) erro
 		return nil
 	}
 	target := mask.Storage.project(d.Policy)
+	if target.ReplicaOverride > 0 && target.PlacementMode != "count" {
+		return fail(409, "reset bucket copy overrides before switching the PG to EVERYWHERE")
+	}
+	if target.ReplicaOverride > 1 && target.StorageStrategy == "ram" {
+		return fail(501, "RAM replication is not implemented")
+	}
+	if err := validateBucketPolicy(target); err != nil {
+		return err
+	}
 	if err := bucketLocalPolicy(target); err != nil {
 		return err
 	}
