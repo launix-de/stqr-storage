@@ -910,6 +910,39 @@ func (r *rangeManager) guard(bucket volume.ID, object volume.ObjectID) (func(), 
 	}
 	return release, nil
 }
+
+// guardSnapshot is the nonblocking guard for a caller already pinning a native
+// read handle. Administrative range transitions may hold r.mu while updating
+// native volume reservations; waiting for r.mu here would invert those locks.
+// A busy guard is retryable, and the caller must close its handle before retry.
+func (r *rangeManager) guardSnapshot(bucket volume.ID, object volume.ObjectID) (func(), error) {
+	if !r.mu.TryLock() {
+		return nil, fail(503, "range state is busy; retry subscription snapshot")
+	}
+	defer r.mu.Unlock()
+	var held []*rangeTxn
+	release := func() {
+		for _, t := range held {
+			t.lease.RUnlock()
+		}
+	}
+	for _, t := range r.activeBucketLocked(bucket) {
+		if !r.active(t) || volume.ID(t.plan.Before.Bucket) != bucket || !t.plan.contains(object) {
+			continue
+		}
+		if !t.lease.TryRLock() {
+			release()
+			return nil, fail(503, "range fence is busy; retry subscription snapshot")
+		}
+		held = append(held, t)
+		if t.plan.Source == r.node && (t.fenced || t.fencing) && !(t.plan.Target == r.node && t.decision != nil) {
+			release()
+			return nil, fail(503, "range is fenced for durable handoff")
+		}
+	}
+	return release, nil
+}
+
 func (r *rangeManager) incoming(bucket volume.ID, object volume.ObjectID) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()

@@ -373,17 +373,15 @@ func (s *Server) executeObjectSubscription(m client.Message, ws *wsSession, p pr
 	}
 	ctx := bindObjectRequest(ws.objectContext(m.ID), m)
 	var release func()
-	if s.scopes != nil {
-		release, err = s.scopes.guard(op.bucket.ID(), op.object)
-		if err != nil {
-			return nil, 0, err
+	defer func() {
+		if release != nil {
+			release()
 		}
-		defer func() {
-			if release != nil {
-				release()
-			}
-		}()
-	}
+	}()
+	// Selection may wait for an object-key guard or node admission. Never hold
+	// a range lease across it: a handoff fences under node admission before
+	// waiting for those leases. Acquire the lease only after selection has
+	// released its temporary guards and pinned the native snapshot instead.
 
 	key := volume.Key{Bucket: op.bucket.ID(), Object: op.object}
 	v, h, desc, prior, err := op.bucket.openSelectedRead(withMembershipRead(ctx), p, op.object)
@@ -404,6 +402,15 @@ func (s *Server) executeObjectSubscription(m client.Message, ws *wsSession, p pr
 			return nil, 0, op.bucket.absenceError(op.object, prior, err)
 		}
 		defer h.Close()
+		// Do not wait for range state while pinning native bytes: range
+		// administration may hold that state while changing Volume reservations.
+		// Busy state/fences require a retry after this handle has been closed.
+		if s.scopes != nil {
+			release, err = s.scopes.guardSnapshot(key.Bucket, key.Object)
+			if err != nil {
+				return nil, 0, err
+			}
+		}
 		// Subscriptions register only at the write owner, even though the shared
 		// read selector also permits ordinary GET snapshots from replicas.
 		if err = s.checkObjectBinding(ctx, key.Bucket, key.Object); err != nil {
@@ -452,10 +459,6 @@ func (s *Server) executeObjectSubscription(m client.Message, ws *wsSession, p pr
 	if err = ctx.Err(); err != nil {
 		return nil, 0, err
 	}
-	if patch, known := s.routingPatch(key.Bucket, key.Object); known {
-		sub.epoch = patch.Entries[0].OwnerEpoch
-		sub.runtime = patch.Entries[0].Runtime
-	}
 	initialCursor := sub.cursor
 	if inherited != nil {
 		// All logical publications and first materializations take opMu. If no
@@ -463,7 +466,16 @@ func (s *Server) executeObjectSubscription(m client.Message, ws *wsSession, p pr
 		// namespace's contents. A later materialization preserves these same bytes;
 		// a later logical write is queued after this initial subscription cursor.
 		s.opMu.Lock()
-		if err = s.checkObjectBinding(ctx, key.Bucket, key.Object); err == nil {
+		// Inherited data has no local read handle to serialize registration
+		// against materialization. Follow the mutation order: node admission,
+		// then range lease. No range lease survives a wait for node admission.
+		if s.scopes != nil {
+			release, err = s.scopes.guard(key.Bucket, key.Object)
+		}
+		if err == nil {
+			err = s.checkObjectBinding(ctx, key.Bucket, key.Object)
+		}
+		if err == nil {
 			_, _, found, e := op.bucket.selectVolume(op.bucket.storageDescription(), key, volume.ID{}, false)
 			if e != nil && !errors.Is(e, volume.ErrNotFound) {
 				err = e
@@ -472,13 +484,25 @@ func (s *Server) executeObjectSubscription(m client.Message, ws *wsSession, p pr
 			}
 		}
 		if err == nil {
+			if patch, known := s.routingPatch(key.Bucket, key.Object); known {
+				sub.epoch = patch.Entries[0].OwnerEpoch
+				sub.runtime = patch.Entries[0].Runtime
+			}
 			err = r.add(sub)
+		}
+		if release != nil {
+			release()
+			release = nil
 		}
 		s.opMu.Unlock()
 		if err != nil {
 			return nil, 0, err
 		}
 	} else {
+		if patch, known := s.routingPatch(key.Bucket, key.Object); known {
+			sub.epoch = patch.Entries[0].OwnerEpoch
+			sub.runtime = patch.Entries[0].Runtime
+		}
 		if err = r.add(sub); err != nil {
 			return nil, 0, err
 		}
