@@ -45,7 +45,7 @@ func (s *Server) frozenBucketUsage(body []byte, actor client.ID) ([]byte, error)
 	if err != nil {
 		return nil, err
 	}
-	used, err := b.logicalUsage()
+	used, err := b.observedLogicalUsage()
 	if err != nil {
 		return nil, err
 	}

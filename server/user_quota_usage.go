@@ -509,14 +509,14 @@ func (s *Server) applyUserQuotaHandoffCuts(before, after *placementImage, cuts [
 		b.usage.mu.Lock()
 		u := &b.usage
 		if !valid || !u.valid || !u.scopeKnown || u.scope != oldScope || u.activeAdmissions != 0 {
-			u.valid = false
+			u.invalidate()
 			b.usage.mu.Unlock()
 			continue
 		}
 		total := new(big.Int).SetUint64(u.bytes)
 		total.Add(total, &value.delta)
 		if !total.IsUint64() {
-			u.valid = false
+			u.invalidate()
 			b.usage.mu.Unlock()
 			continue
 		}

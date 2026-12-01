@@ -74,6 +74,7 @@ type Server struct {
 	ctx                    context.Context
 	cancel                 context.CancelFunc
 	workers                sync.WaitGroup
+	usageBootstrapSlot     chan struct{}
 	closeOnce              sync.Once
 	stopRequest            chan struct{}
 	stopOnce               sync.Once

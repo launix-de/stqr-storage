@@ -426,6 +426,7 @@ func (s *Server) cleanupObjectPage(overdue bool) bool {
 				p.objectsDone = true
 				return true
 			}
+			s.noteRecordUsagePublication(records)
 			generation, err := h.PurgeBatchAccepted(records)
 			if errors.Is(err, volume.ErrBusy) || errors.Is(err, volume.ErrFull) {
 				// The current accepted group may fill the metadata budget. Capture

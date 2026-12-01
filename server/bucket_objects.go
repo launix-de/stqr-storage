@@ -180,7 +180,7 @@ func (b *Bucket) selectVolumeProof(d BucketDescription, key volume.Key, request 
 		candidates = append(candidates, v)
 		if proof != nil && proof.absent[v] {
 			if proof.negativeRead != nil {
-				h, err := v.Open(false)
+				h, err := tryUsageRead(v)
 				if err != nil {
 					return nil, latest, false, err
 				}
@@ -195,7 +195,7 @@ func (b *Bucket) selectVolumeProof(d BucketDescription, key volume.Key, request 
 			}
 			continue
 		}
-		h, err := v.Open(false)
+		h, err := tryUsageRead(v)
 		if err != nil {
 			return nil, latest, false, err
 		}
@@ -279,8 +279,18 @@ func (b *Bucket) selectVolumeProof(d BucketDescription, key volume.Key, request 
 			allocatable = managed != nil && managed.config.State == "active"
 			b.server.mu.RUnlock()
 		}
-		if allocatable && v.State() == volume.Active && class.Allows(v.Identity().Class) {
-			free := v.AdmissionFreePhysical()
+		if !allocatable || !class.Allows(v.Identity().Class) {
+			continue
+		}
+		stats, state, capacityErr := v.TryCapacityStats()
+		if errors.Is(capacityErr, volume.ErrBusy) {
+			return nil, latest, false, &metadataAdmissionWait{v}
+		}
+		if capacityErr != nil {
+			return nil, latest, false, capacityErr
+		}
+		if state == volume.Active {
+			free := stats.AdmissionFreePhysical
 			if target == nil || free > bestFree {
 				target, bestFree = v, free
 			}
@@ -304,11 +314,14 @@ func (b *Bucket) scanLogicalUsage() (uint64, error) {
 }
 
 func (b *Bucket) scanLogicalObjectUsage() (uint64, error) {
+	return b.scanLogicalObjectUsageContext(context.Background())
+}
+func (b *Bucket) scanLogicalObjectUsageContext(ctx context.Context) (uint64, error) {
 	var total uint64
 	description := b.Describe()
 	var after *volume.ObjectID
 	for {
-		records, next, more, err := b.scan(context.Background(), description, after, 128)
+		records, next, more, err := b.scan(ctx, description, after, 128)
 		if err != nil {
 			return 0, err
 		}
@@ -322,6 +335,12 @@ func (b *Bucket) scanLogicalObjectUsage() (uint64, error) {
 			return total, nil
 		}
 		after = &next
+		// Yield between bounded pages, allowing queued foreground work to run.
+		select {
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		case <-time.After(time.Millisecond):
+		}
 	}
 }
 func (b *Bucket) Get(ctx context.Context, p principal, id volume.ObjectID) ([]byte, volume.Info, error) {
@@ -495,7 +514,11 @@ func (b *Bucket) mutateUnmetered(ctx context.Context, p principal, id volume.Obj
 			if err = ctx.Err(); err != nil {
 				return volume.Result{}, err
 			}
-			admission.volume.WaitForMetadata()
+			h, waitErr := openUsageReadContext(ctx, admission.volume)
+			if waitErr != nil {
+				return volume.Result{}, waitErr
+			}
+			h.Close()
 			continue
 		}
 		var wait *acceptedCheckpoint
@@ -845,7 +868,7 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 		defer b.endParallelUsage()
 	}
 	if !parallel {
-		if err := s.refreshQuotaProtectionLocked(); err != nil {
+		if err := s.refreshQuotaProtectionForegroundLocked(v); err != nil {
 			return volume.Result{}, err
 		}
 		if err := s.ensureObjectAuthorityLocked(volume.Key{Bucket: b.ID(), Object: id}); err != nil {
@@ -970,7 +993,7 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 		if d.PrefixOwnerID != "" {
 			usage, e = b.observedCOWLogicalUsage()
 		} else {
-			usage, e = b.logicalUsage()
+			usage, e = b.observedLogicalUsage()
 		}
 		if e != nil {
 			return volume.Result{}, e
@@ -1080,6 +1103,7 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 		if statusErr != nil {
 			return result, statusErr
 		}
+		s.noteBucketUsagePublication(key.Bucket)
 		result, e = h.PublishReplica(opt.RequestID, record.Binding)
 		if e == nil {
 			if !p.cowInternal && current.State != volume.ReplicaPublished && s.objectSubscriptions.watched(key) {
@@ -1088,7 +1112,7 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 			h.Close()
 			if !s.applyUserQuotaReplicaPublication(b, current, result.Info) {
 				b.usage.mu.Lock()
-				b.usage.valid = false
+				b.usage.invalidate()
 				b.usage.mu.Unlock()
 			}
 		}
@@ -1106,8 +1130,14 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 	var publishedGeneration uint64
 	usageLocked := false
 	if !parallel && d.PrefixOwnerID == "" {
-		b.usage.mu.Lock()
+		if !b.usage.mu.TryLock() {
+			return volume.Result{}, fail(503, "bucket logical usage is busy")
+		}
 		usageLocked = true
+		if b.usage.bootstrapActive {
+			b.usage.mu.Unlock()
+			return volume.Result{}, fail(503, "bucket logical usage bootstrap is active")
+		}
 	}
 	defer func() {
 		if usageLocked {

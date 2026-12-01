@@ -88,6 +88,7 @@ func (r *rangeManager) clearRAMStagingLocked(store *volume.Volume, p rangePlan) 
 				obsolete = append(obsolete, record)
 			}
 		}
+		r.server.noteRecordUsagePublication(obsolete)
 		if err := h.PurgeBatch(obsolete); err != nil {
 			return err
 		}

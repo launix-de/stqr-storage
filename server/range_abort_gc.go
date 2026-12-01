@@ -100,6 +100,7 @@ func (r *rangeManager) collectAbortedImports() error {
 		if err != nil {
 			return err
 		}
+		s.noteRecordUsagePublication(obsolete)
 		err = h.PurgeBatch(obsolete)
 		h.Close()
 		if err != nil {

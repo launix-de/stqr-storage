@@ -34,6 +34,12 @@ func (s *Server) executeBucketStatFS(ctx context.Context, m client.Message, p pr
 	// requires a known exact bucket usage measurement and must never use this
 	// physical pool count in logical quota admission.
 	physicalPool := desc.Policy.Limits.Unlimited && len(desc.ClonePeers) > 0
+	if desc.Policy.Limits.Unlimited && !physicalPool {
+		// Preserve known logical occupancy; a cold unlimited probe can use its
+		// physical pool immediately without scheduling a namespace census.
+		_, usageErr := b.observedLogicalUsageMode(false)
+		physicalPool = usageErr != nil
+	}
 	c, err := s.quotaCapacitySnapshotMode(ctx, id, uint8(bucketClass(desc.Policy)), principal{}, true, physicalPool)
 	if err != nil {
 		return nil, err

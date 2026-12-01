@@ -219,6 +219,7 @@ func (s *Server) purgeUnownedLostRange(bucket client.ID, entry client.RangeEntry
 			if err == nil {
 				for _, record := range records {
 					if p.contains(record.Key.Object) {
+						s.noteBucketUsagePublication(record.Key.Bucket)
 						err = h.Purge(record.Key)
 						if err != nil {
 							break

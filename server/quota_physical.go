@@ -4,6 +4,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"sort"
 
 	"github.com/launix-de/stqr-storage/client"
@@ -32,20 +33,18 @@ func (b *Bucket) physicalUsage() (uint64, error) {
 	if b.server.storageWarming.Load() {
 		return 0, b.server.storageUnavailable()
 	}
+	if b.server.controller != nil {
+		if err := b.validateUsageOwners(b.server.placement.Load().bucketEntries(client.ID(b.ID()))); err != nil {
+			return 0, err
+		}
+	}
 	var total uint64
 	for _, v := range b.server.quotaVolumes() {
-		if err := b.server.refreshQuotaOwnership(v); err != nil {
-			return 0, err
-		}
-		h, err := v.Open(false)
+		snapshot, err := v.TryUsageSnapshot(b.server.quotaOwnership(v))
 		if err != nil {
-			return 0, err
+			return 0, foregroundUsageError(err)
 		}
-		usage, err := h.OwnedStorageUsage()
-		h.Close()
-		if err != nil {
-			return 0, err
-		}
+		usage := snapshot.Owned
 		total = addCapacity(total, storagePhysical(usage, b.ID()))
 	}
 	return total, nil
@@ -60,7 +59,7 @@ func (b *Bucket) accountedUsageFor(p BucketPolicy) (uint64, error) {
 	if p.Limits.Accounting == "physical" {
 		return b.physicalUsage()
 	}
-	return b.logicalUsage()
+	return b.observedLogicalUsage()
 }
 func storagePhysical(usage []volume.BucketStorage, id volume.ID) uint64 {
 	for _, u := range usage {
@@ -445,6 +444,13 @@ func (s *Server) preserveQuotaProtocol(bundle *systemBundle, descriptions []Buck
 	raw, err := json.Marshal(m)
 	if err == nil {
 		bundle.Root = bundle.add(raw)
+	}
+	return err
+}
+
+func foregroundUsageError(err error) error {
+	if errors.Is(err, volume.ErrBusy) || errors.Is(err, volume.ErrAccountingNotReady) {
+		return fail(503, "volume usage is not available: "+err.Error())
 	}
 	return err
 }

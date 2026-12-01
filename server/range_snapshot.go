@@ -395,6 +395,7 @@ func (r *rangeManager) receiveSnapshot(m client.Message, actor client.ID, force 
 					at += int64(length)
 				}
 			}
+			r.server.noteBucketUsagePublication(o.key.Bucket)
 			if o.baseDigest != ([32]byte{}) {
 				var patches []volume.RestorePatch
 				e := source(func(offset uint64, reader io.Reader, length uint64) error {

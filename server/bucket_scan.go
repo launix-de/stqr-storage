@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"sort"
+	"time"
 
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
@@ -259,7 +260,7 @@ func (b *Bucket) scanPlacement(ctx context.Context, description BucketDescriptio
 		if err := ctx.Err(); err != nil {
 			return nil, volume.ObjectID{}, false, err
 		}
-		h, err := v.Open(false)
+		h, err := openUsageReadContext(ctx, v)
 		if err != nil {
 			return nil, volume.ObjectID{}, false, err
 		}
@@ -356,4 +357,31 @@ func (s *Server) executeObjectList(ctx context.Context, op *objectMutation, d *c
 		e.B = append(e.B, next[:]...)
 	}
 	return e.B, 200, nil
+}
+
+// Metadata reads must observe cancellation even while another request owns the
+// volume. No goroutine is left behind waiting for an uncancellable lock.
+func openUsageReadContext(ctx context.Context, v *volume.Volume) (*volume.Handle, error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		h, acquired, err := v.TryOpen(false)
+		if err != nil || acquired {
+			return h, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(time.Millisecond):
+		}
+	}
+}
+
+func tryUsageRead(v *volume.Volume) (*volume.Handle, error) {
+	h, acquired, err := v.TryOpen(false)
+	if err == nil && !acquired {
+		return nil, &metadataAdmissionWait{v}
+	}
+	return h, err
 }

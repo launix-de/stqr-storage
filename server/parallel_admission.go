@@ -107,7 +107,9 @@ func (s *Server) parallelMutationReadyProof(b *Bucket, p principal, id volume.Ob
 		return false
 	}
 	u := &b.usage
-	u.mu.Lock()
+	if !u.mu.TryLock() {
+		return false
+	}
 	defer u.mu.Unlock()
 	placement, revision := b.usageStamp()
 	return u.valid && u.placement == placement && u.generation == revision && u.replicaProofValid && u.replicaProofSequence == s.replicas.sequence.Load() && u.replicaProofPlacement == placement && u.replicaProofRevision == d.Revision
@@ -117,7 +119,9 @@ func (s *Server) parallelMutationReadyProof(b *Bucket, p principal, id volume.Ob
 // cannot hold usage.mu while waiting for this publisher's Volume lock.
 func (b *Bucket) beginParallelUsage(physicalOnly bool) bool {
 	u := &b.usage
-	u.mu.Lock()
+	if !u.mu.TryLock() {
+		return false
+	}
 	defer u.mu.Unlock()
 	placement, revision := b.usageStamp()
 	if u.bootstrapActive || !physicalOnly && (!u.valid || u.placement != placement || u.generation != revision) {
@@ -162,7 +166,7 @@ func (s *Server) prepareParallelUsageProof(b *Bucket) error {
 		if _, err := b.observedCOWLogicalUsage(); err != nil {
 			return err
 		}
-	} else if _, err := b.logicalUsage(); err != nil {
+	} else if _, err := b.observedLogicalUsage(); err != nil {
 		return err
 	}
 	growth, err := s.pendingReplicaGrowth(b.ID())
@@ -170,7 +174,9 @@ func (s *Server) prepareParallelUsageProof(b *Bucket) error {
 		return err
 	}
 	u := &b.usage
-	u.mu.Lock()
+	if !u.mu.TryLock() {
+		return fail(503, "bucket logical usage is busy")
+	}
 	defer u.mu.Unlock()
 	placement, revision := b.usageStamp()
 	u.replicaProofSequence = s.replicas.sequence.Load()
