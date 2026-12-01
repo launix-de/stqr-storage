@@ -4,7 +4,6 @@ package server
 import (
 	"errors"
 	"fmt"
-	"path/filepath"
 	"reflect"
 	"sort"
 
@@ -77,7 +76,7 @@ func (s *Server) stageRecoveryVolumeLocked(name, path string, actor *principal, 
 	if !validName.MatchString(name) || name == "admin" {
 		return volume.ID{}, fail(400, "choose a valid recovery volume name")
 	}
-	absolute, err := filepath.Abs(path)
+	absolute, _, err := s.volumeLocation(path)
 	if err != nil {
 		return volume.ID{}, err
 	}
