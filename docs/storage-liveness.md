@@ -71,14 +71,15 @@ the correctness contract, not optional throughput optimizations.
 ## Relation to other changes
 
 This work starts from master and does not incorporate the implementations of
-these pending PRs:
+these independently reviewed PRs:
 
 - #211: accounting-cache recovery/reprojection, private metadata read-ahead
-  advice, optional membership work, idle draining, and native failure status.
+  advice, optional membership work, idle draining, native failure status, and
+  Go upgrade cancellation normalization.
 - #212 (now merged): boot provisioning cleanup and local receive-spool error classification.
-- #215: administrator volume-path confinement and bucket access levels.
+- #215 (now merged): administrator volume-path confinement and bucket access levels.
 - #216: per-bucket replica overrides above placement-group minimums.
-- #217: FUSE/Windows/kstqr multi-block filesystem writeback and REDO pipelining.
+- #217 (now merged): FUSE/Windows/kstqr multi-block filesystem writeback and REDO pipelining.
 
 Those changes do not replace request-level usage observation or NBD request
 pipelining. The separate volume-only file-access rewrite is not copied into
