@@ -221,7 +221,7 @@ func (s *Server) executePlacementAdmin(m client.Message, p principal) ([]byte, i
 				return nil, 0, err
 			}
 			if schema == 1 { // Bind an unused legacy mask to its first bucket's contract.
-				if mask, ok := s.placementGroups.Load().mask(group, maskVersion); ok && mask.Storage == nil {
+				if mask, ok := s.placementGroups.Load().mask(group, maskVersion); !ok || mask.Storage == nil || !mask.Storage.matchesBucket(policy) {
 					if err := s.bindLegacyGroupStorage(group, storagePolicy(policy)); err != nil {
 						return nil, 0, err
 					}

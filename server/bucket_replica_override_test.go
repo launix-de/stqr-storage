@@ -269,6 +269,25 @@ func TestBucketReplicaOverrideCreationCapacityAndLegacyPolicy(t *testing.T) {
 	if b.Describe().Policy.PlacementGroup != group.String() {
 		t.Fatal("legacy policy request forked the PG")
 	}
+	// Legacy assignment must retain the bucket request without raising the PG floor.
+	nextGroup := volume.ID(client.NewRequestID())
+	centralPGRequest(t, source.node, nextGroup, 0, PlacementMask{NodeSelection: "all", Storage: &storage})
+	e = client.Encoder{}
+	e.U16(1)
+	e.ID(id)
+	e.U64(b.Describe().Policy.Version)
+	e.Bool(true)
+	e.ID(client.ID(nextGroup))
+	_, status, reply = adminBucketMessage(t, source.node, bucketSetPlacementGroup, e.B)
+	if status != 202 {
+		t.Fatal(status, reply)
+	}
+	awaitBucketCopies(t, b, 2, 2)
+	mask, _ := source.node.placementGroups.Load().mask(nextGroup.String(), 0)
+	if b.Describe().Policy.PlacementGroup != nextGroup.String() || mask.Storage.Redundancy.Replicas != 1 {
+		t.Fatal("legacy assignment changed the PG minimum", b.Describe(), mask)
+	}
+
 }
 
 func TestBucketReplicaOverrideCOWRetainsSharedData(t *testing.T) {
