@@ -35,6 +35,7 @@ func testResumableLeaseTemporaryConnect(t *testing.T, ownerIsCoordinator bool) {
 	source, target := startAutomaticDaemonPair(t, false)
 	addTestVolume(t, source.node, "wait-connect", "hdd", 8<<20)
 	b, _ := createProtocolBucket(t, source.node, "wait-connect")
+	admin := source.node.cfg.Auth.BootstrapAdmin
 	ids, _, err := source.node.leaseMembers(b)
 	if err != nil {
 		t.Fatal(err)
@@ -42,7 +43,6 @@ func testResumableLeaseTemporaryConnect(t *testing.T, ownerIsCoordinator bool) {
 	if (source.node.control.ledger.node == ids[0]) != ownerIsCoordinator {
 		source = target
 	}
-	admin := source.node.cfg.Auth.BootstrapAdmin
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 	binary := filepath.Join(t.TempDir(), "wait-client")
