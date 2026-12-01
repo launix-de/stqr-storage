@@ -20,8 +20,21 @@ quota, and publication rules. Its scan pages honor cancellation, release native
 handles between pages, and leave the owning volume alive until all work ends.
 A cold bucket cannot hold global mutation admission while waiting for its own
 usage census. Ordinary quota refresh must not wait on a busy native volume while
-holding node admission. These rules preserve progress for independent buckets;
-they do not promise service from an unavailable sole data owner.
+holding node admission. Reads retry contended metadata selection only after
+releasing temporary admission and key guards; cancellation reaches the native
+handle wait. Existing explicit administrative policy/control measurements retain
+their validated bootstrap path rather than being replaced with an advisory
+unknown result. These rules preserve progress for independent buckets; they do
+not promise service from an unavailable sole data owner.
+
+The automatic COW path reuses the existing merged namespace census. Local
+ancestor topology participates in the publication cut, and attaching existing
+native records invalidates affected local linked components. Remote ancestry
+must have stable, pinned primary locations and current availability evidence.
+Legacy remote unbound ancestry has no authoritative topology token in the
+existing protocol, so it remains unavailable to automatic reconstruction and
+requires the existing explicit administration/recovery path. This change does
+not claim to repair that older explicit-admin remote-attachment proof gap.
 
 ## NBD submission, visibility, and durability
 

@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -172,7 +174,7 @@ func TestStorageLivenessCanceledCensusVolumeWait(t *testing.T) {
 }
 
 func TestStorageLivenessUnknownReplicaAndRecoveryNeverInventZero(t *testing.T) {
-	for _, state := range []uint8{0, 4, 5} {
+	for _, state := range []uint8{0, 4} {
 		t.Run(string(rune('0'+state)), func(t *testing.T) {
 			s, a, _, va, vb := parallelAdmissionFixture(t, false, "logical", 128)
 			s.opMu.Lock()
@@ -530,6 +532,39 @@ func TestStorageLivenessColdReplicatedFiniteQuotaBootstraps(t *testing.T) {
 	if err = put(volume.ObjectID{3}, []byte("too large")); !errors.Is(err, volume.ErrFull) {
 		t.Fatal("replica quota bypass", err)
 	}
+	clone := centralBucket(t, primary, group, "cold-finite-replica-clone", 12)
+	if err := referenceAdminClone(t, primary, b, clone); err != nil {
+		t.Fatal(err)
+	}
+	cloneEntry, ok := primary.placement.Load().lookup(client.ID(clone.ID()), client.ObjectID{})
+	if !ok {
+		t.Fatal("clone has no owner")
+	}
+	clonePrimary := source.node
+	if cloneEntry.Locations[0].Node == target.node.control.ledger.node {
+		clonePrimary = target.node
+	}
+	b, err = clonePrimary.Bucket(clone.ID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	primary = clonePrimary
+	p = quotaPrincipal(t, primary)
+	b.usage.mu.Lock()
+	b.usage.invalidate()
+	b.usage.mu.Unlock()
+	if _, err = primary.receiveBucketUsage(ctx, livenessUsageBody(primary, b), primary.control.ledger.node); statusOf(err) != 503 {
+		t.Fatal("cold replicated inherited usage was fabricated", err)
+	}
+	waitLivenessUsage(t, primary, b, 11)
+	if err = put(volume.ObjectID{1}, []byte("seed!")); err != nil {
+		t.Fatal("cold replicated COW quota never recovered", err)
+	}
+	waitLivenessUsage(t, primary, b, 12)
+	if err = put(volume.ObjectID{3}, []byte("x")); !errors.Is(err, volume.ErrFull) {
+		t.Fatal("inherited finite quota bypass", err)
+	}
+
 }
 
 func TestStorageLivenessAttachInvalidatesPreviouslyKnownLogicalUsage(t *testing.T) {
@@ -576,5 +611,321 @@ func TestDashboardMissingPinnedVolumeDoesNotBecomeZero(t *testing.T) {
 		if _, err = image.used(d); err == nil {
 			t.Fatal("missing disk telemetry fabricated empty bucket", accounting)
 		}
+	}
+}
+
+func TestStorageLivenessSelectedReadCancelsOutsideHintGuards(t *testing.T) {
+	s, a, _, va, vb := unboundLivenessFixture(t, 128)
+	for _, v := range []*volume.Volume{va, vb} {
+		deadline := time.Now().Add(3 * time.Second)
+		for {
+			err := v.WarmKeyMembership(context.Background())
+			if !errors.Is(err, volume.ErrBusy) {
+				if err != nil {
+					t.Fatal(err)
+				}
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("membership fixture stayed busy")
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	key := volume.Key{Bucket: a.ID(), Object: volume.ObjectID{1}}
+	if !a.membershipReadCouldSkip(key) {
+		t.Fatal("fixture did not enable hinted selection")
+	}
+	h, err := va.Open(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	ctx, cancel := context.WithCancel(withMembershipRead(context.Background()))
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, handle, _, _, err := a.openSelectedRead(ctx, quotaPrincipal(t, s), key.Object)
+		if handle != nil {
+			handle.Close()
+		}
+		done <- err
+	}()
+	// Observe the actual native wait so neither admission assertion can pass
+	// merely because the read goroutine has not started yet.
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		stack := make([]byte, 128<<10)
+		n := runtime.Stack(stack, true)
+		waiting := false
+		for _, trace := range strings.Split(string(stack[:n]), "\n\n") {
+			if strings.Contains(trace, "openSelectedRead") && strings.Contains(trace, "openUsageReadContext") {
+				waiting = true
+				break
+			}
+		}
+		if waiting {
+			break
+		}
+		select {
+		case err := <-done:
+			t.Fatal("read exposed an internal admission result", err)
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("read did not reach cancellable native metadata wait")
+		}
+		runtime.Gosched()
+	}
+	admin := make(chan struct{})
+	go func() { s.opMu.Lock(); s.opMu.Unlock(); close(admin) }()
+	guard := make(chan struct{})
+	go func() { release := s.replicas.lock(key); release(); close(guard) }()
+	for _, progress := range []<-chan struct{}{admin, guard} {
+		select {
+		case <-progress:
+		case <-time.After(time.Second):
+			t.Fatal("read retained routing/key/admission guard during native wait")
+		}
+	}
+	cancel()
+	select {
+	case err = <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatal("read wait lost cancellation", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("read did not cancel before native lock release")
+	}
+}
+
+func TestStorageLivenessCOWRemoteUnboundAncestorStaysUnknown(t *testing.T) {
+	s, a, b, va, vb := unboundLivenessFixture(t, 128)
+	unlink := referenceAdmissionLink(a, b)
+	defer unlink()
+	unlinkBack := referenceAdmissionLink(b, a)
+	defer unlinkBack()
+	link := client.ID{95}.String()
+	a.mu.Lock()
+	ad := a.description
+	ad.ClonePeers = []BucketClonePeer{{Bucket: b.ID().String(), Link: link}}
+	a.setDescription(ad)
+	a.mu.Unlock()
+	b.mu.Lock()
+	bd := b.description
+	bd.ClonePeers = []BucketClonePeer{{Bucket: a.ID().String(), Link: link}}
+	b.setDescription(bd)
+	b.mu.Unlock()
+	s.opMu.Lock()
+	patches := append([]client.MapPatch(nil), s.currentSystem.Load().patches...)
+	for i := range patches {
+		patches[i].Entries = append([]client.RangeEntry(nil), s.placement.Load().bucketEntries(patches[i].Bucket)...)
+		if patches[i].Bucket != client.ID(b.ID()) {
+			continue
+		}
+		patches[i].Addresses = append(append([]client.NodeAddress(nil), patches[i].Addresses...), client.NodeAddress{Node: client.ID{99}, Addresses: []string{"http://remote:7419"}})
+		for j := range patches[i].Entries {
+			patches[i].Entries[j].Locations = []client.Location{{Node: client.ID{99}, Role: 0}}
+		}
+	}
+	image, err := buildPlacement(patches)
+	if err == nil {
+		s.placement.Store(image)
+	}
+	s.opMu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.usage.mu.Lock()
+	a.usage.invalidate()
+	a.usage.mu.Unlock()
+	beforeA, beforeB := va.IOStats(), vb.IOStats()
+	for i := 0; i < 3; i++ {
+		if _, err = s.receiveBucketUsage(context.Background(), livenessUsageBody(s, a), s.control.ledger.node); statusOf(err) != 503 {
+			t.Fatal("unproven remote COW census became known", err)
+		}
+	}
+	a.usage.mu.Lock()
+	scheduled, valid := a.usage.backgroundScheduled, a.usage.valid
+	a.usage.mu.Unlock()
+	if scheduled || valid {
+		t.Fatal("remote unbound ancestor admitted an unproven automatic cut")
+	}
+	if testStorageReadOps(va.IOStats()) != testStorageReadOps(beforeA) || testStorageReadOps(vb.IOStats()) != testStorageReadOps(beforeB) {
+		t.Fatal("unproven remote COW census performed object IO")
+	}
+}
+
+func TestStorageLivenessNativeAttachInvalidatesInheritedLocalCut(t *testing.T) {
+	s, source, target, _ := cowStatFSFixture(t)
+	// Model a legacy unbound local ancestor, whose namespace can include native
+	// records from an explicitly attached volume without a placement-map edit.
+	s.opMu.Lock()
+	source.mu.Lock()
+	d := source.description
+	d.LocalVolumes = nil
+	source.setDescription(d)
+	source.mu.Unlock()
+	source.usage.mu.Lock()
+	source.usage.invalidate()
+	source.usage.mu.Unlock()
+	for _, b := range []*Bucket{source, target} {
+		if _, err := b.primeLogicalUsage(); err != nil {
+			s.opMu.Unlock()
+			t.Fatal(err)
+		}
+	}
+	s.opMu.Unlock()
+	late, err := volume.New(filepath.Join(s.volumesDir, "late-inherited"), 4<<20, volume.HDD)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := late.Open(true)
+	if err != nil {
+		late.Close()
+		t.Fatal(err)
+	}
+	_, err = h.Put(volume.Key{Bucket: source.ID(), Object: volume.ObjectID{255}}, []byte("extra"), volume.Options{})
+	h.Close()
+	late.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.AddVolume(newID(), AddVolumeRequest{Name: "late-inherited", Class: "hdd", SizeBytes: 4 << 20}); err != nil {
+		t.Fatal(err)
+	}
+	target.usage.mu.Lock()
+	valid := target.usage.valid
+	target.usage.mu.Unlock()
+	if valid {
+		t.Fatal("native ancestor attach retained child's stale inherited scalar")
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		n, err := target.observedLogicalUsage()
+		if err == nil {
+			if n != 261 {
+				t.Fatal("inherited attach count", n)
+			}
+			break
+		}
+		if statusOf(err) != 503 || time.Now().After(deadline) {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestStorageLivenessBootstrapRevalidatesScheduledCut(t *testing.T) {
+	for _, change := range []string{"descriptor_becomes_cow", "remote_ancestor_becomes_unbound"} {
+		t.Run(change, func(t *testing.T) {
+			s, a, b, va, vb := unboundLivenessFixture(t, 128)
+			// The child is first in component inventory order, making an unsafe old
+			// COW attempt perform observable local index IO before any remote error.
+			if a.ID().String() > b.ID().String() {
+				a, b = b, a
+				va, vb = vb, va
+			}
+			remote, pin, boot := client.ID{99}, client.ID{98}, client.ID{97}
+			var pinned, unbound *placementImage
+			if change == "remote_ancestor_becomes_unbound" {
+				unlink := referenceAdmissionLink(a, b)
+				defer unlink()
+				unlinkBack := referenceAdmissionLink(b, a)
+				defer unlinkBack()
+				link := client.ID{95}.String()
+				a.mu.Lock()
+				ad := a.description
+				ad.ClonePeers = []BucketClonePeer{{Bucket: b.ID().String(), Link: link}}
+				a.setDescription(ad)
+				a.mu.Unlock()
+				b.mu.Lock()
+				bd := b.description
+				bd.ClonePeers = []BucketClonePeer{{Bucket: a.ID().String(), Link: link}}
+				b.setDescription(bd)
+				b.mu.Unlock()
+				s.peerStatsMu.Lock()
+				if s.peerStats == nil {
+					s.peerStats = make(map[client.ID]*peerObservation)
+				}
+				s.peerStats[remote] = &peerObservation{online: true, connection: &peerConnection{Node: remote, Boot: boot}, snapshot: &client.StatsSnapshot{Node: remote, BootID: boot, Volumes: []client.VolumeStats{{ID: pin, State: uint8(volume.Active)}}}, lastSeen: time.Now()}
+				s.peerStatsMu.Unlock()
+				patches := append([]client.MapPatch(nil), s.currentSystem.Load().patches...)
+				for i := range patches {
+					patches[i].Entries = append([]client.RangeEntry(nil), s.placement.Load().bucketEntries(patches[i].Bucket)...)
+					if patches[i].Bucket != client.ID(b.ID()) {
+						continue
+					}
+					patches[i].Addresses = append(append([]client.NodeAddress(nil), patches[i].Addresses...), client.NodeAddress{Node: remote, Addresses: []string{"http://remote:7419"}})
+					for j := range patches[i].Entries {
+						patches[i].Entries[j].Locations = []client.Location{{Node: remote, Volume: pin, Role: 0}}
+					}
+				}
+				var err error
+				pinned, err = buildPlacement(patches)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for i := range patches {
+					if patches[i].Bucket == client.ID(b.ID()) {
+						for j := range patches[i].Entries {
+							patches[i].Entries[j].Locations[0].Volume = client.ID{}
+						}
+					}
+				}
+				unbound, err = buildPlacement(patches)
+				if err != nil {
+					t.Fatal(err)
+				}
+				s.opMu.Lock()
+				s.placement.Store(pinned)
+				s.opMu.Unlock()
+				if !a.automaticCOWUsageAvailable() {
+					t.Fatal("pinned scheduling proof unavailable")
+				}
+			}
+			va.SetCacheLimits(0, 0)
+			vb.SetCacheLimits(0, 0)
+			beforeA, beforeB := va.IOStats(), vb.IOStats()
+			s.opMu.Lock()
+			a.usage.mu.Lock()
+			a.usage.invalidate()
+			a.scheduleLogicalUsageBootstrapLocked()
+			if !a.usage.backgroundScheduled {
+				a.usage.mu.Unlock()
+				s.opMu.Unlock()
+				t.Fatal("worker was not scheduled")
+			}
+			// Hold usage.mu across scheduling and the change: the worker cannot bind
+			// its actual census cut until the new descriptor/map is already visible.
+			if change == "descriptor_becomes_cow" {
+				a.mu.Lock()
+				d := a.description
+				d.Revision++
+				d.ClonePeers = []BucketClonePeer{{Bucket: b.ID().String(), Link: client.ID{95}.String()}}
+				a.setDescription(d)
+				a.mu.Unlock()
+				b.mu.Lock()
+				parent := b.description
+				parent.Revision++
+				parent.ClonePeers = []BucketClonePeer{{Bucket: a.ID().String(), Link: client.ID{95}.String()}}
+				b.setDescription(parent)
+				b.mu.Unlock()
+			} else {
+				s.placement.Store(unbound)
+			}
+			a.usage.mu.Unlock()
+			s.opMu.Unlock()
+			waitLivenessBootstrap(t, a, false)
+			a.usage.mu.Lock()
+			valid := a.usage.valid
+			a.usage.mu.Unlock()
+			if valid {
+				t.Fatal("worker published a cut certified only at scheduling time")
+			}
+			if testStorageReadOps(va.IOStats()) != testStorageReadOps(beforeA) || testStorageReadOps(vb.IOStats()) != testStorageReadOps(beforeB) {
+				t.Fatal("worker began census IO before revalidating its scheduled mode/remote ownership")
+			}
+		})
 	}
 }

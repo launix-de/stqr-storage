@@ -3,6 +3,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"sync"
 
 	"github.com/launix-de/stqr-storage/client"
@@ -166,6 +167,22 @@ func (s *Server) lockRequestID(ctx context.Context, id volume.ID) (func(), error
 // into payload copy/network output. Missing-local/COW recursion happens only
 // after this function unwinds every guard.
 func (b *Bucket) openSelectedRead(ctx context.Context, p principal, id volume.ObjectID) (*volume.Volume, *volume.Handle, BucketDescription, volume.Info, error) {
+	for {
+		v, h, d, prior, err := b.openSelectedReadAttempt(ctx, p, id)
+		var wait *metadataAdmissionWait
+		if !errors.As(err, &wait) {
+			return v, h, d, prior, err
+		}
+		// Attempt defers have released routing/key/admission guards. Wait only
+		// on this physical metadata lock, then rebuild every authority proof.
+		ready, waitErr := b.server.waitUserMetadata(ctx, wait.volume)
+		if waitErr != nil {
+			return nil, nil, d, prior, waitErr
+		}
+		ready.Close()
+	}
+}
+func (b *Bucket) openSelectedReadAttempt(ctx context.Context, p principal, id volume.ObjectID) (*volume.Volume, *volume.Handle, BucketDescription, volume.Info, error) {
 	s := b.server
 	if s == nil {
 		return nil, nil, BucketDescription{}, volume.Info{}, fail(503, "bucket not attached")
@@ -213,14 +230,14 @@ func (b *Bucket) openSelectedRead(ctx context.Context, p principal, id volume.Ob
 		}
 		proof.negativeRead = func(store *volume.Volume, generation uint64) { touchConnectionVolume(ctx, store, generation) }
 	}
-	v, prior, _, err := b.selectVolumeProof(d, key, volume.ID{}, false, proof)
+	v, prior, _, err := b.selectVolumeProofTry(d, key, volume.ID{}, false, proof)
 	if err != nil {
 		if bindingErr := s.checkObjectBinding(ctx, b.ID(), id, true); bindingErr != nil {
 			err = bindingErr
 		}
 		return nil, nil, d, prior, err
 	}
-	h, err := v.Open(false)
+	h, err := tryUsageRead(v)
 	if err != nil {
 		return nil, nil, d, prior, err
 	}
@@ -229,4 +246,25 @@ func (b *Bucket) openSelectedRead(ctx context.Context, p principal, id volume.Ob
 		return nil, nil, d, prior, err
 	}
 	return v, h, d, prior, nil
+}
+
+// Internal COW metadata selection has no membership hint guards. Keep private
+// native wait tokens inside this boundary and reselect after each cancellable
+// wait; callers still validate their existing graph/ownership proof afterward.
+func (b *Bucket) selectVolumeContext(ctx context.Context, key volume.Key, request volume.ID, create bool) (*volume.Volume, volume.Info, bool, error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, volume.Info{}, false, err
+		}
+		v, prior, found, err := b.selectVolumeProofTry(b.storageDescription(), key, request, create, nil)
+		var wait *metadataAdmissionWait
+		if !errors.As(err, &wait) {
+			return v, prior, found, err
+		}
+		ready, err := openUsageReadContext(ctx, wait.volume)
+		if err != nil {
+			return nil, prior, false, err
+		}
+		ready.Close()
+	}
 }

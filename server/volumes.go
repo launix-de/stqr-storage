@@ -357,15 +357,7 @@ func (s *Server) AddVolume(id string, r AddVolumeRequest) (op Operation, err err
 	if e != nil {
 		return op, e
 	}
-	for _, row := range rows {
-		b, lookupErr := s.Bucket(row.Bucket)
-		if lookupErr != nil {
-			continue
-		}
-		b.usage.mu.Lock()
-		b.usage.invalidate()
-		b.usage.mu.Unlock()
-	}
+	s.invalidateAttachedLogicalUsage(rows)
 	s.startVolumeMembership(v)
 	op.VolumeID = vid
 	op, err = s.finishOperation(op, nil)

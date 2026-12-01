@@ -108,6 +108,16 @@ func (b *Bucket) observedLogicalUsageMode(bootstrap bool) (uint64, error) {
 		return 0, err
 	}
 	if !exact {
+		var empty bool
+		empty, err = b.maintainedZeroLogicalUsage()
+		if err != nil {
+			return 0, err
+		}
+		if empty {
+			n, exact = 0, true
+		}
+	}
+	if !exact {
 		if bootstrap {
 			b.scheduleLogicalUsageBootstrapLocked()
 		}
@@ -219,7 +229,7 @@ func (b *Bucket) pinnedLogicalUsageReady() (uint64, bool, error) {
 		return 0, false, nil
 	}
 	if s.controller == nil {
-		stores := s.quotaVolumes()
+		stores := b.volumesFor(b.storageDescription())
 		if len(stores) != 1 {
 			return 0, false, nil
 		}
@@ -372,7 +382,10 @@ func (b *Bucket) scheduleLogicalUsageBootstrapLocked() {
 	u := &b.usage
 	s := b.server
 	d := b.storageDescription()
-	if u.backgroundScheduled || u.activeAdmissions != 0 || d.PrefixOwnerID != "" || len(d.ClonePeers) != 0 || s.ctx == nil || s.ctx.Err() != nil {
+	if u.backgroundScheduled || u.activeAdmissions != 0 || d.PrefixOwnerID != "" || s.ctx == nil || s.ctx.Err() != nil {
+		return
+	}
+	if len(d.ClonePeers) != 0 && !b.automaticCOWUsageAvailable() {
 		return
 	}
 	if s.controller != nil {
@@ -381,7 +394,9 @@ func (b *Bucket) scheduleLogicalUsageBootstrapLocked() {
 			return
 		}
 		for _, e := range entries {
-			if e.State != 0 {
+			// Lost ranges retain a repair owner. Their surviving/new canonical
+			// records still count toward quota; HOLD/recovery transitions do not.
+			if e.State != 0 && e.State != 5 {
 				return
 			}
 			primaries := 0
@@ -424,6 +439,13 @@ func (b *Bucket) scheduleLogicalUsageBootstrapLocked() {
 			return
 		}
 		placement, revision := b.usageStamp()
+		// Scheduling never certifies a later descriptor or read graph. A new
+		// namespace/prefix mode must be scheduled afresh with its own proof.
+		if revision != d.Revision {
+			u.backgroundScheduled = false
+			u.mu.Unlock()
+			return
+		}
 		if current, err := b.refreshLogicalUsageStampLocked(placement, revision); current || err != nil {
 			u.backgroundScheduled = false
 			u.mu.Unlock()
@@ -431,6 +453,18 @@ func (b *Bucket) scheduleLogicalUsageBootstrapLocked() {
 		}
 		scope, err := b.currentLogicalUsageScope()
 		if err != nil {
+			u.backgroundScheduled = false
+			u.mu.Unlock()
+			return
+		}
+		if len(d.ClonePeers) != 0 && !b.automaticCOWUsageAvailable() {
+			u.backgroundScheduled = false
+			u.mu.Unlock()
+			return
+		}
+		currentPlacement, currentRevision := b.usageStamp()
+		currentScope, scopeErr := b.currentLogicalUsageScope()
+		if scopeErr != nil || currentPlacement != placement || currentRevision != revision || currentScope != scope {
 			u.backgroundScheduled = false
 			u.mu.Unlock()
 			return
@@ -443,7 +477,12 @@ func (b *Bucket) scheduleLogicalUsageBootstrapLocked() {
 		// storage IO while holding node admission, and every page releases handles.
 		ctx, cancel := context.WithTimeout(s.ctx, time.Hour)
 		defer cancel()
-		n, err := b.scanLogicalObjectUsageContext(ctx)
+		var n uint64
+		if len(d.ClonePeers) != 0 {
+			n, err = b.cowLogicalUsageContext(ctx)
+		} else {
+			n, err = b.scanLogicalObjectUsageContext(ctx)
+		}
 		// Retry only the short publication cut after unrelated contention;
 		// never throw away a completed census merely because another bucket
 		// was publishing at that instant.
@@ -452,7 +491,7 @@ func (b *Bucket) scheduleLogicalUsageBootstrapLocked() {
 				if u.mu.TryLock() {
 					after, afterRevision := b.usageStamp()
 					afterScope, scopeErr := b.currentLogicalUsageScope()
-					if scopeErr == nil && ctx.Err() == nil && u.changeSerial == serial && after == placement && afterRevision == revision && afterScope == scope && sameCensusTopology(topology, b.logicalCensusTopology()) {
+					if scopeErr == nil && ctx.Err() == nil && u.changeSerial == serial && after == placement && afterRevision == revision && afterScope == scope && sameCensusTopology(topology, b.logicalCensusTopology()) && (len(d.ClonePeers) == 0 || b.automaticCOWUsageAvailable()) {
 						u.valid, u.bytes, u.placement, u.generation = true, n, placement, revision
 						u.scope, u.scopeKnown = scope, true
 					}
@@ -482,7 +521,11 @@ type usageCensusTopology struct {
 
 func (b *Bucket) logicalCensusTopology() usageCensusTopology {
 	stores := make(map[*volume.Volume]struct{})
-	for _, v := range b.volumesFor(b.storageDescription()) {
+	candidates := b.volumesFor(b.storageDescription())
+	if len(b.storageDescription().ClonePeers) != 0 {
+		candidates = b.server.quotaVolumes()
+	}
+	for _, v := range candidates {
 		stores[v] = struct{}{}
 	}
 	b.server.mu.RLock()
@@ -553,4 +596,143 @@ func (b *Bucket) validateUsageOwners(entries []client.RangeEntry) error {
 		}
 	}
 	return nil
+}
+
+// Aggregate zero is an exact logical zero even when copies cannot otherwise
+// be deduplicated. This proves fresh empty namespaces without a cold scan;
+// neither a missing owner nor unaccounted repaired/lost range can qualify.
+func (b *Bucket) maintainedZeroLogicalUsage() (bool, error) {
+	s := b.server
+	if len(b.storageDescription().ClonePeers) != 0 {
+		return false, nil
+	}
+	if s.controller != nil {
+		entries := s.placement.Load().bucketEntries(client.ID(b.ID()))
+		if len(entries) == 0 {
+			return false, nil
+		}
+		for _, e := range entries {
+			if e.State != 0 {
+				return false, nil
+			}
+		}
+	}
+	stores := s.quotaVolumes()
+	if len(stores) == 0 {
+		return false, nil
+	}
+	for _, v := range stores {
+		snap, err := v.TryUsageSnapshot(s.quotaOwnership(v))
+		if errors.Is(err, volume.ErrBusy) {
+			return false, nil
+		}
+		if err != nil {
+			return false, foregroundUsageError(err)
+		}
+		for _, row := range snap.Owned {
+			if row.Bucket == b.ID() && row.Logical != 0 {
+				return false, nil
+			}
+		}
+	}
+	return true, nil
+}
+
+// A pinned remote read ancestor cannot gain newly visible native records when
+// another volume attaches. Unbound remote ancestors have no topology cut in
+// this protocol, so only existing explicit administration may measure them.
+func (b *Bucket) automaticCOWUsageAvailable() bool {
+	s := b.server
+	if s.controller == nil {
+		return true
+	}
+	graph, err := s.cowTopology()
+	if err != nil {
+		return false
+	}
+	placement := s.placement.Load()
+	if placement == nil {
+		return false
+	}
+	pending := []volume.ID{b.ID()}
+	seen := make(map[volume.ID]bool)
+	for len(pending) > 0 {
+		id := pending[len(pending)-1]
+		pending = pending[:len(pending)-1]
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		entries := placement.bucketEntries(client.ID(id))
+		if len(entries) == 0 {
+			return false
+		}
+		for _, entry := range entries {
+			if entry.State != 0 {
+				return false
+			}
+			primaries := 0
+			for _, loc := range entry.Locations {
+				if loc.Role != 0 {
+					continue
+				}
+				primaries++
+				if loc.Node == s.control.ledger.node {
+					continue
+				}
+				if loc.Volume == (client.ID{}) {
+					return false
+				}
+				s.peerStatsMu.RLock()
+				peer := s.peerStats[loc.Node]
+				available := false
+				if peer != nil && peer.online && peer.connection != nil && peer.snapshot != nil && peer.snapshot.Node == peer.connection.Node && peer.snapshot.BootID == peer.connection.Boot && time.Since(peer.lastSeen) < 10*time.Second {
+					for _, v := range peer.snapshot.Volumes {
+						if v.ID == loc.Volume && (v.State == uint8(volume.Active) || v.State == uint8(volume.Draining)) {
+							available = true
+							break
+						}
+					}
+				}
+				s.peerStatsMu.RUnlock()
+				if !available {
+					return false
+				}
+			}
+			if primaries != 1 {
+				return false
+			}
+		}
+		pending = append(pending, graph.readPeers[id]...)
+	}
+	return true
+}
+
+// Attaching native records can extend inherited namespaces without changing
+// clone graph metadata. Invalidate every local logical view in that component.
+func (s *Server) invalidateAttachedLogicalUsage(rows []volume.BucketStorage) {
+	affected := make(map[volume.ID]bool)
+	graph, err := s.cowTopology()
+	for _, row := range rows {
+		affected[row.Bucket] = true
+		if err == nil {
+			for _, id := range graph.graph.component(row.Bucket) {
+				affected[id] = true
+			}
+		}
+	}
+	if err != nil {
+		for _, d := range s.bucketSnapshots() {
+			affected[mustBucketID(d.ID)] = true
+		}
+	}
+	for id := range affected {
+		bucket, err := s.Bucket(id)
+		if err != nil {
+			continue
+		}
+		bucket.usage.mu.Lock()
+		bucket.usage.invalidate()
+		bucket.usage.mu.Unlock()
+	}
 }

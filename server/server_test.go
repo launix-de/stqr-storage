@@ -109,6 +109,23 @@ func addTestVolume(t *testing.T, s *Server, name, class string, size int64) Oper
 	if e != nil {
 		t.Fatal(e)
 	}
+	// AddVolume starts optional native membership recovery. Ordinary test
+	// fixtures finish that job before taking IO baselines or installing gates;
+	// asynchronous lifecycle tests call AddVolume directly instead.
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		s.mu.RLock()
+		m := s.volumes[op.VolumeID]
+		running := m != nil && s.membershipJobs[m.store] != nil
+		s.mu.RUnlock()
+		if !running {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("volume fixture membership warm did not finish")
+		}
+		time.Sleep(time.Millisecond)
+	}
 	return op
 }
 func waitOperation(t *testing.T, s *Server, id, state string) Operation {

@@ -296,7 +296,7 @@ func testReplicaNodeReplacementQuota(t *testing.T, retireCredits bool) {
 				donor.opMu.Unlock()
 				t.Fatal("donor state", allowanceErr, bucketErr)
 			}
-			used, usedErr := copy.accountedUsage()
+			used, usedErr := copy.primeAccountedUsageFor(quotaPolicy(copy.storageDescription()))
 			if usedErr != nil || used > allowance {
 				donor.opMu.Unlock()
 				t.Fatal("donor usage", used, allowance, usedErr)
@@ -365,7 +365,7 @@ func testReplicaNodeReplacementQuota(t *testing.T, retireCredits bool) {
 				var used, pending uint64
 				var usedErr, pendingErr error
 				if bucketErr == nil {
-					used, usedErr = copy.accountedUsage()
+					used, usedErr = copy.primeAccountedUsageFor(quotaPolicy(copy.storageDescription()))
 					pending, pendingErr = node.pendingReplicaGrowth(b.ID())
 				}
 				node.opMu.Unlock()
@@ -388,7 +388,20 @@ func testReplicaNodeReplacementQuota(t *testing.T, retireCredits bool) {
 			t.Fatalf("replacement %q %v", data, err)
 		}
 	}
-	usage, err := primary.clusterUsageAs(ctx, actor, "logical")
+	var usage uint64
+	for {
+		usage, err = primary.clusterUsageAs(ctx, actor, "logical")
+		if statusOf(err) != 503 {
+			break
+		}
+		// A cold owner may still be reconstructing its maintained scalar.
+		// Retry the whole snapshot; never add a partial/unknown contribution.
+		select {
+		case <-ctx.Done():
+			t.Fatal("logical owner usage remained unavailable", ctx.Err())
+		case <-time.After(25 * time.Millisecond):
+		}
+	}
 	if err != nil || usage != uint64(len("Confirmed!?")) {
 		t.Fatalf("logical usage counted replicas: %d %v", usage, err)
 	}

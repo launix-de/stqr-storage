@@ -171,6 +171,11 @@ func (s *Server) cowCaptureLocal(ctx context.Context, bucket volume.ID, object v
 	if err != nil {
 		return nil, err
 	}
+	if s.controller != nil {
+		if err := b.validateUsageOwners(s.placement.Load().bucketEntries(client.ID(bucket))); err != nil {
+			return nil, err
+		}
+	}
 	owner, err := s.cowOwner(bucket, object)
 	if err != nil {
 		return nil, err
@@ -206,14 +211,14 @@ func (s *Server) cowCaptureLocal(ctx context.Context, bucket volume.ID, object v
 	s.ioPriority.users.Add(1)
 	defer s.ioPriority.users.Add(-1)
 	key := volume.Key{Bucket: bucket, Object: object}
-	v, _, found, err := b.selectVolume(b.storageDescription(), key, volume.ID{}, false)
+	v, _, found, err := b.selectVolumeContext(ctx, key, volume.ID{}, false)
 	if errors.Is(err, volume.ErrNotFound) || !found && err == nil {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	h, err := v.Open(false)
+	h, err := openUsageReadContext(ctx, v)
 	if err != nil {
 		return nil, err
 	}

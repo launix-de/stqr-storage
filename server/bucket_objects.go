@@ -163,6 +163,18 @@ func (b *Bucket) selectVolume(d BucketDescription, key volume.Key, request volum
 	return b.selectVolumeProof(d, key, request, create, nil)
 }
 func (b *Bucket) selectVolumeProof(d BucketDescription, key volume.Key, request volume.ID, create bool, proof *cohortMembershipProof) (*volume.Volume, volume.Info, bool, error) {
+	return b.selectVolumeProofMode(d, key, request, create, proof, false)
+}
+func (b *Bucket) selectVolumeProofTry(d BucketDescription, key volume.Key, request volume.ID, create bool, proof *cohortMembershipProof) (*volume.Volume, volume.Info, bool, error) {
+	return b.selectVolumeProofMode(d, key, request, create, proof, true)
+}
+func (b *Bucket) selectVolumeProofMode(d BucketDescription, key volume.Key, request volume.ID, create bool, proof *cohortMembershipProof, nonblocking bool) (*volume.Volume, volume.Info, bool, error) {
+	openRead := func(v *volume.Volume) (*volume.Handle, error) {
+		if nonblocking {
+			return tryUsageRead(v)
+		}
+		return v.Open(false)
+	}
 	var class volume.Class
 	var volumes []*volume.Volume
 	if proof == nil {
@@ -180,7 +192,7 @@ func (b *Bucket) selectVolumeProof(d BucketDescription, key volume.Key, request 
 		candidates = append(candidates, v)
 		if proof != nil && proof.absent[v] {
 			if proof.negativeRead != nil {
-				h, err := tryUsageRead(v)
+				h, err := openRead(v)
 				if err != nil {
 					return nil, latest, false, err
 				}
@@ -195,7 +207,7 @@ func (b *Bucket) selectVolumeProof(d BucketDescription, key volume.Key, request 
 			}
 			continue
 		}
-		h, err := tryUsageRead(v)
+		h, err := openRead(v)
 		if err != nil {
 			return nil, latest, false, err
 		}
@@ -282,7 +294,15 @@ func (b *Bucket) selectVolumeProof(d BucketDescription, key volume.Key, request 
 		if !allocatable || !class.Allows(v.Identity().Class) {
 			continue
 		}
-		stats, state, capacityErr := v.TryCapacityStats()
+		var stats volume.Stats
+		var state volume.State
+		var capacityErr error
+		if nonblocking {
+			stats, state, capacityErr = v.TryCapacityStats()
+		} else {
+			stats = v.Stats()
+			state = v.State()
+		}
 		if errors.Is(capacityErr, volume.ErrBusy) {
 			return nil, latest, false, &metadataAdmissionWait{v}
 		}
@@ -307,6 +327,14 @@ func (b *Bucket) selectVolumeProof(d BucketDescription, key volume.Key, request 
 // even when the index cache cannot hold the bucket's complete object set.
 // Callers serialize quota decisions with the local mutation/admin lock.
 func (b *Bucket) scanLogicalUsage() (uint64, error) {
+	// Only explicit bootstrap/admin callers reach this function. Refresh a
+	// changed ownership predicate before consulting its maintained counters;
+	// normal observedLogicalUsage must never start that reconstruction.
+	for _, v := range b.server.quotaVolumes() {
+		if err := b.server.refreshQuotaOwnership(v); err != nil {
+			return 0, err
+		}
+	}
 	if used, exact, err := b.pinnedLogicalUsage(); exact || err != nil {
 		return used, err
 	}
@@ -514,7 +542,7 @@ func (b *Bucket) mutateUnmetered(ctx context.Context, p principal, id volume.Obj
 			if err = ctx.Err(); err != nil {
 				return volume.Result{}, err
 			}
-			h, waitErr := openUsageReadContext(ctx, admission.volume)
+			h, waitErr := b.server.waitUserMetadata(ctx, admission.volume)
 			if waitErr != nil {
 				return volume.Result{}, waitErr
 			}
@@ -774,7 +802,7 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 	if parallel && len(membership.volumes) > 1 {
 		create = false
 	}
-	v, old, exists, err := b.selectVolumeProof(d, key, opt.RequestID, create, membership)
+	v, old, exists, err := b.selectVolumeProofTry(d, key, opt.RequestID, create, membership)
 	if parallel && len(membership.volumes) > 1 && (errors.Is(err, volume.ErrNotFound) || err == nil && (!exists || len(membership.possible) != 1 || v != membership.possible[0])) {
 		return volume.Result{}, &exclusiveMutationRetry{}
 	}
@@ -846,10 +874,8 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 			return volume.Result{}, e
 		}
 		d = saved.Describe()
-		if d.PrefixOwnerID != "" {
-			if err := b.rebindUserQuotaUsageAfterInitialPin(beforePin, d); err != nil {
-				return volume.Result{}, err
-			}
+		if err := b.rebindLogicalUsageAfterInitialPin(beforePin, d); err != nil {
+			return volume.Result{}, err
 		}
 	}
 	if !parallel && d.PrefixOwnerID != "" {

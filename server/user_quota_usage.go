@@ -353,12 +353,29 @@ func (b *Bucket) seedFreshUserQuotaUsage() error {
 // Generic standalone publication pins its first local volume before any bytes
 // are acknowledged (ordinary and preservation writes share that path). For a
 // server-issued fresh prefix namespace this changes physical routing, never its
-// already measured logical image. Preserve that scalar, including inherited
-// bytes, rather than incorrectly reseeding it to zero or scanning on a write.
-func (b *Bucket) rebindUserQuotaUsageAfterInitialPin(before, after BucketDescription) error {
+// already measured logical image. Other namespaces additionally prove that no
+// excluded disk contains any bucket record (including tombstones). Preserve
+// that scalar, including inherited bytes, without scanning on a write.
+func (b *Bucket) rebindLogicalUsageAfterInitialPin(before, after BucketDescription) error {
 	s := b.server
-	if s.controller != nil || before.PrefixOwnerID == "" || before.PrefixOwnerID != after.PrefixOwnerID || before.ID != after.ID || !slices.Equal(before.ClonePeers, after.ClonePeers) || len(before.LocalVolumes) != 0 || len(after.LocalVolumes) != 1 {
+	if s.controller != nil || before.PrefixOwnerID != after.PrefixOwnerID || before.ID != after.ID || !slices.Equal(before.ClonePeers, after.ClonePeers) || len(before.LocalVolumes) != 0 || len(after.LocalVolumes) != 1 {
 		return fail(503, "account initial placement proof unavailable")
+	}
+	if before.PrefixOwnerID == "" {
+		for _, v := range b.volumesFor(before) {
+			if v.Identity().VolumeID.String() == after.LocalVolumes[0] {
+				continue
+			}
+			snapshot, err := v.TryUsageSnapshot(s.quotaOwnership(v))
+			if err != nil {
+				return nil
+			} // Keep the old scope UNKNOWN; never invent a cut.
+			for _, row := range snapshot.All {
+				if row.Bucket == b.ID() && row.Physical != 0 {
+					return nil
+				}
+			}
+		}
 	}
 	g, err := s.cowTopology()
 	if err != nil {
@@ -401,6 +418,9 @@ func (b *Bucket) rebindUserQuotaUsageAfterInitialPin(before, after BucketDescrip
 	// unchanged contents; requiring an identical revision would strand this
 	// scalar after the already-published physical pin. Never accept a future cut.
 	if !u.valid || !u.scopeKnown || u.scope != oldScope || u.placement != nil || u.generation > before.Revision {
+		if before.PrefixOwnerID == "" {
+			return nil
+		}
 		return fail(503, "account initial usage is unavailable")
 	}
 	u.scope, u.generation = nextScope, after.Revision

@@ -36,9 +36,15 @@ func TestDurableACKDoesNotBlockPublishedReadsOrLaterWrites(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	s.opMu.Lock()
 	s.mu.Lock()
 	managed.store = v
 	s.mu.Unlock()
+	err = s.installQuotaVolumeProtectionLocked(v)
+	s.opMu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
 	bucket, _ := createProtocolBucket(t, s, "fence-client")
 	bucket.mu.Lock()
 	bucket.description.LocalVolumes = []string{identity.VolumeID.String()}
