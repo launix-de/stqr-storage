@@ -26,8 +26,10 @@ type bootSession struct {
 	Upper    client.ID `json:"upper"`
 }
 
-// Global control can be briefly fenced while a newly allocated range moves.
-// Rejected requests have no effect; retain the same body while waiting.
+// Global control may return 503 while a range moves or a durable decision waits
+// for required peers. Retry the same body with one stable operation ID so the
+// server can replay an already accepted result. Neither 503 nor a timeout proves
+// non-execution; provisioning journals retain outcomes that remain uncertain.
 func control(ctx context.Context, c config, op uint16, body []byte) ([]byte, error) {
 	id := client.NewRequestID()
 	var reported time.Time
@@ -99,6 +101,9 @@ func newImageSession(ctx context.Context, c config, lowerName, imageName string,
 	if _, err = client.OpenFilesystem(ctx, lower, client.FSOptions{ReadOnly: true}); err != nil {
 		return s, fmt.Errorf("read published rootfs %s: %w", s.Lower, err)
 	}
+	if err = waitImageSessionReady(ctx, c); err != nil {
+		return s, err
+	}
 	s.User = client.NewRequestID()
 	s.Upper = client.NewRequestID()
 	if edit {
@@ -106,19 +111,32 @@ func newImageSession(ctx context.Context, c config, lowerName, imageName string,
 	}
 	s.Username = "boot-" + s.User.String()
 	s.Password = client.NewRequestID().String() + client.NewRequestID().String()
+	releaseRecord, err := lockSessionRecord(record)
+	if err != nil {
+		return s, err
+	}
+	defer releaseRecord()
 	if record != "" {
 		f, e := os.OpenFile(record, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 		if e != nil {
 			err = e
 			return
 		}
-		e = json.NewEncoder(f).Encode(map[string]string{"user": s.User.String(), "upper": s.Upper.String(), "lower": s.Lower.String(), "mode": s.Mode})
+		fields := map[string]string{"user": s.User.String(), "upper": s.Upper.String(), "lower": s.Lower.String(), "mode": s.Mode}
+		fields["user_creation"] = sessionUserNotStarted
+		if !edit {
+			fields["upper_creation"] = sessionUpperNotStarted
+		}
+		e = json.NewEncoder(f).Encode(fields)
 		if e == nil {
 			e = f.Sync()
 		}
 		closeErr := f.Close()
 		if e == nil {
 			e = closeErr
+		}
+		if e == nil {
+			e = syncSessionRecordDirectory(record)
 		}
 		if e != nil {
 			err = e
@@ -127,6 +145,9 @@ func newImageSession(ctx context.Context, c config, lowerName, imageName string,
 	}
 	defer func() {
 		if err != nil {
+			// No more provisioning is possible on this return path. End its
+			// lock lifetime before entering the ordinary locked cleanup path.
+			releaseRecord()
 			cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			if removeImageSession(cleanupCtx, c, s.User, s.Upper, s.Lower, edit, record) == nil && record != "" {
@@ -141,7 +162,13 @@ func newImageSession(ctx context.Context, c config, lowerName, imageName string,
 	e.U8(0)
 	e.Bool(false)
 	e.Text(s.Password)
+	if err = markSessionUserPhase(record, s.User, s.Upper, s.Lower, sessionUserStarted); err != nil {
+		return
+	}
 	if _, err = control(ctx, c, client.UserCreate, e.B); err != nil {
+		return
+	}
+	if err = markSessionUserPhase(record, s.User, s.Upper, s.Lower, sessionUserCreated); err != nil {
 		return
 	}
 	if edit {
@@ -155,6 +182,9 @@ func newImageSession(ctx context.Context, c config, lowerName, imageName string,
 			return
 		}
 	} else {
+		if err = markSessionUpperStarted(record, s.User, s.Upper, s.Lower); err != nil {
+			return
+		}
 		s.Upper, err = createIDWithQuota(ctx, c, imageName+"-"+s.Upper.String(), s.Upper, quota)
 		if err != nil {
 			return
@@ -198,8 +228,13 @@ func removeImageSession(ctx context.Context, c config, user, upper, lower client
 	if len(records) > 0 {
 		record = records[0]
 	}
+	releaseRecord, err := lockSessionRecord(record)
+	if err != nil {
+		return err
+	}
+	defer releaseRecord()
 	var retirement *sessionDependencyRetirement
-	var err error
+	var neverStarted bool
 	if !edit {
 		if record == "" {
 			return errors.New("session record required for recoverable overlay retirement; use --session-record")
@@ -210,6 +245,10 @@ func removeImageSession(ctx context.Context, c config, user, upper, lower client
 		}
 		if retirement != nil && retirement.Complete {
 			return nil
+		}
+		neverStarted, err = sessionUpperNeverStarted(record, user, upper, lower)
+		if err != nil {
+			return err
 		}
 	}
 	// Claim EOF or gateway death does not prove that a guest has stopped:
@@ -242,14 +281,39 @@ func removeImageSession(ctx context.Context, c config, user, upper, lower client
 	} else if !errors.Is(err, client.ErrNotFound) && !(retirement != nil && errors.Is(err, client.ErrUnauthorized)) {
 		return err
 	} else if !edit && retirement == nil {
-		return errors.New("deleted upper has no recorded dependency plan; retain record for explicit graph-aware repair")
+		if !neverStarted {
+			return errors.New("deleted upper has no recorded dependency plan; retain record for explicit graph-aware repair")
+		}
+		// With the creator excluded by the record lock, this durable phase
+		// proves no upper request was submitted and no lower token exists.
+		retirement = &sessionDependencyRetirement{Plan: client.OverlayDependencyRetirementPlan{Version: 1, Upper: upper, Lower: lower}}
+		if err = saveSessionRetirement(record, user, upper, lower, retirement); err != nil {
+			return err
+		}
 	}
 	// Delete the account while maintenance excludes reconnect. Revoke its
 	// stale ACL entry only after releasing the lease: a bucket's configuration
 	// cannot change while it is under maintenance (especially editor==image).
+	userPhase := ""
+	if record != "" {
+		userPhase, err = sessionUserCreationPhase(record, user, upper, lower)
+		if err != nil {
+			return err
+		}
+	}
+	pendingUser := userPhase == sessionUserStarted || neverStarted && userPhase == ""
 	if err := byID(ctx, c, client.UserDelete, user); err != nil {
 		var a *apiError
 		if !errors.As(err, &a) || a.Status != 404 {
+			return err
+		}
+		if pendingUser {
+			return errSessionProvisioningPending
+		}
+	} else if pendingUser {
+		// A confirmed deletion proves this unique identity was created. Its
+		// original request's durable replay receipt prevents late recreation.
+		if err = markSessionUserPhase(record, user, upper, lower, sessionUserCreated); err != nil {
 			return err
 		}
 	}
