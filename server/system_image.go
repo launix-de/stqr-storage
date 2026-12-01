@@ -343,7 +343,7 @@ func decodeSystemView(root volume.ObjectID, load func(volume.ObjectID) ([]byte, 
 		for _, policy := range []*BucketPolicy{&d.Policy, d.DesiredPolicy} {
 			if groups.Schema >= 2 && !d.DeletionComplete && policy != nil {
 				mask, ok := view.groupImage.mask(policy.PlacementGroup, policy.PlacementMaskVersion)
-				if !ok || mask.Storage == nil || *mask.Storage != storagePolicy(*policy) {
+				if !ok || mask.Storage == nil || !mask.Storage.matchesBucket(*policy) {
 					return nil, volume.ErrCorrupt
 				}
 			}
@@ -564,6 +564,9 @@ func (s *Server) prepareSystemImage(ledger *controlLedger, proposal controlPropo
 		return client.Proof{}, err
 	}
 	if err := s.validateSystemProposal(view, proposal, ledger.node); err != nil {
+		return client.Proof{}, err
+	}
+	if err := s.requireBucketReplicaIncreases(view); err != nil {
 		return client.Proof{}, err
 	}
 	if err := s.prepareVolumeTakeover(view, proposal); err != nil {

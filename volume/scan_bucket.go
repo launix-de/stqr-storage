@@ -1,18 +1,49 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package volume
 
-import "errors"
+import (
+	"context"
+	"errors"
+)
 
 // ScanBucketObjects pages live objects and tombstones in one bucket, strictly
 // after the optional cursor. A nil cursor includes the zero object address.
 func (h *Handle) ScanBucketObjects(bucket ID, after *ObjectID, limit int) ([]ObjectRecord, error) {
-	return h.ScanBucketRange(bucket, ObjectID{}, ObjectID{}, true, after, limit)
+	return h.ScanBucketObjectsContext(context.Background(), bucket, after, limit)
+}
+
+// ScanBucketObjectsContext is the cancellable form of ScanBucketObjects.
+// A cancelled scan returns no partial page. The caller still owns the handle
+// and must close it; cancellation never releases another operation's lock.
+func (h *Handle) ScanBucketObjectsContext(ctx context.Context, bucket ID, after *ObjectID, limit int) ([]ObjectRecord, error) {
+	return h.ScanBucketRangeContext(ctx, bucket, ObjectID{}, ObjectID{}, true, after, limit)
 }
 
 // ScanBucketRange seeks directly to [start,end), avoiding unrelated object
 // descriptors. toEnd denotes the end of this bucket's 256-bit address space.
 func (h *Handle) ScanBucketRange(bucket ID, start, end ObjectID, toEnd bool, after *ObjectID, limit int) ([]ObjectRecord, error) {
+	return h.ScanBucketRangeContext(context.Background(), bucket, start, end, toEnd, after, limit)
+}
+
+// ScanBucketRangeContext reads only the requested bounded metadata page. The
+// original handle pins all borrowed mmap and overlay bytes. A separate metadata
+// view avoids payload read-ahead and checks cancellation before backend reads;
+// it neither starts a census nor changes the foreground mapping's advice.
+func (h *Handle) ScanBucketRangeContext(ctx context.Context, bucket ID, start, end ObjectID, toEnd bool, after *ObjectID, limit int) ([]ObjectRecord, error) {
+	if ctx == nil {
+		return nil, ErrRange
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	return withHandle(h, false, func(v *Volume) ([]ObjectRecord, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		scan := &Volume{sb: v.sb, limit: v.limit,
+			dev:   &meteredIO{VolumeIO: &accountingContextIO{VolumeIO: v.dev, ctx: ctx}},
+			cache: v.cache, nodes: v.nodes, overlay: v.overlay, deferred: v.deferred,
+			staging: v.staging, stageStore: v.stageStore, fence: v.fence, checkpointing: v.checkpointing}
 		if limit < 1 || limit > 4096 || !toEnd && !lessKey(objectKey(Key{Bucket: bucket, Object: start}), objectKey(Key{Bucket: bucket, Object: end})) {
 			return nil, ErrRange
 		}
@@ -40,14 +71,20 @@ func (h *Handle) ScanBucketRange(bucket ID, start, end ObjectID, toEnd bool, aft
 		}
 		out := make([]ObjectRecord, 0, limit)
 		stop := errors.New("range scan page complete")
-		err := v.walkIndexBounds(lower, upper, func(x indexEntry) error {
+		err := scan.walkIndexBounds(lower, upper, func(x indexEntry) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if x.Key[0] != 0 || exclusive && !lessKey(lower, x.Key) {
 				return nil
 			}
 			k := x.Key.object()
-			o, e := v.loadIndexedObject(k, x.Value)
+			o, e := scan.loadIndexedObject(k, x.Value)
 			if e != nil {
 				return e
+			}
+			if err := ctx.Err(); err != nil {
+				return err
 			}
 			out = append(out, ObjectRecord{Key: k, Info: o.Info})
 			if len(out) == limit {
@@ -58,7 +95,13 @@ func (h *Handle) ScanBucketRange(bucket ID, start, end ObjectID, toEnd bool, aft
 		if errors.Is(err, stop) {
 			err = nil
 		}
-		return out, err
+		if err != nil {
+			return nil, err
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return out, nil
 	})
 }
 

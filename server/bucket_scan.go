@@ -263,7 +263,7 @@ func (b *Bucket) scanPlacement(ctx context.Context, description BucketDescriptio
 		if err != nil {
 			return nil, volume.ObjectID{}, false, err
 		}
-		page, err := h.ScanBucketObjects(b.ID(), after, limit+1)
+		page, err := h.ScanBucketObjectsContext(ctx, b.ID(), after, limit+1)
 		h.Close()
 		if err != nil {
 			return nil, volume.ObjectID{}, false, err
