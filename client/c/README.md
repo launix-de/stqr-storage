@@ -215,9 +215,15 @@ the original request ID when reconnecting. Permanent errors are returned directl
 
 `stqr_object_lease(client, readonly)` acquires the server's exclusive opaque-object
 bucket lease on a fresh dedicated connection. Owner redirects carry the returned
-lease authorization and retain the original owning session. `stqr_close` releases
-it; explicit reconnect returns `-ESTALE` because it cannot safely reacquire a lost
-lease. The kernel block-device adapter uses this API; the server still only sees
+lease authorization. With capability bit 24, the grant remains fenced across
+socket and server restarts, buffered reads reconnect within the configured timeout,
+and `stqr_reconnect` resumes the same authenticated token. It never acquires a
+replacement lease. Legacy leases still fail with `-ESTALE` after owner loss.
+`stqr_object_lease_end` explicitly releases the grant and reports errors without
+syncing; `stqr_close` makes a bounded release attempt. A failed release retains the
+fence; retain the client and retry the explicit release when its ACK matters.
+Unanswered writes still return `-EINPROGRESS`, and their existing uncertainty is
+preserved for explicit reconciliation/fences. The kernel block-device adapter uses this API; the server still only sees
 ordinary object operations and does not interpret device metadata.
 
 Response durability headers use a 16-byte server boot ID and 64-bit sequence.

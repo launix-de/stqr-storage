@@ -44,7 +44,10 @@ func TestBlockLeaseRangesAndReadonly(t *testing.T) {
 	if e != nil || !bytes.Equal(got, payload) || info.Length != 4608 {
 		t.Fatal("ranged read", info, e)
 	}
-	if other, e := client.Dial(ctx, host.URL, a.Username, a.Password, client.ID(b.ID()), "bd"); e == nil {
+	short, stop := context.WithTimeout(ctx, 100*time.Millisecond)
+	other, e := client.Dial(short, host.URL, a.Username, a.Password, client.ID(b.ID()), "bd")
+	stop()
+	if e == nil {
 		other.Close()
 		t.Fatal("exclusive bucket opened elsewhere")
 	}

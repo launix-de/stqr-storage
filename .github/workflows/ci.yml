@@ -180,7 +180,9 @@ jobs:
         shell: pwsh
         run: |
           $installer = Join-Path $env:RUNNER_TEMP 'winfsp-2.2.26323.msi'
-          Invoke-WebRequest 'https://github.com/winfsp/winfsp/releases/download/v2.2/winfsp-2.2.26323.msi' -OutFile $installer
+          # Avoid cached release redirects whose signed asset token has expired.
+          $download = 'https://github.com/winfsp/winfsp/releases/download/v2.2/winfsp-2.2.26323.msi?stqr-run={0}-{1}' -f $env:GITHUB_RUN_ID, $env:GITHUB_RUN_ATTEMPT
+          Invoke-WebRequest $download -OutFile $installer -MaximumRetryCount 3 -RetryIntervalSec 2
           $expected = '36ce01f9eedbbe6842b7fb4bedc79d7d4f71983e8aceb6877b46a07b331c7e19'
           if ((Get-FileHash $installer -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expected) {
             throw 'WinFsp installer SHA256 mismatch'

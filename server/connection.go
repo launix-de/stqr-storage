@@ -27,6 +27,7 @@ type connectionAuthorization struct {
 	offlineCopy                bool // private offline clear/clone owner; never accepted from wire
 	accountID                  string
 	accountRevision            [32]byte
+	accountLeaseRevision       [32]byte
 	bucket                     *Bucket
 	bucketID                   volume.ID
 	permissions                BucketPermissions
@@ -92,6 +93,7 @@ func (s *Server) authorizeConnection(r *http.Request, p principal, allowUnboundF
 		p.User = current
 		auth.accountID = current.ID
 		auth.accountRevision = frontendAccountRevision(current)
+		auth.accountLeaseRevision = objectLeaseAuthority(current)
 		auth.admin = current.Role == "ADMIN"
 	}
 	if p.Cookie {
@@ -141,15 +143,24 @@ func (s *Server) authorizeConnection(r *http.Request, p principal, allowUnboundF
 			if l == nil || l.Released || !bytesEqualLeaseToken(raw, l.Token) || l.User != auth.accountID {
 				return nil, p, ErrBucketForbidden
 			}
+			if l.Resumable && l.Authority != auth.accountLeaseRevision {
+				return nil, p, ErrBucketForbidden
+			}
 			auth.lease.Store(l)
 			auth.objectLease.Store(l.ObjectIO)
 			auth.leaseReadOnly.Store(l.ReadOnly)
-		}
-		if b.underMaintenance() && !b.leaseAllows(auth) {
-			return nil, p, fail(409, "bucket is under exclusive maintenance")
+			if r.Header.Get("X-STQR-Lease-Owner") != "" {
+				if r.Header.Get("X-STQR-Lease-Owner") != "resume" || !l.Resumable || !l.ObjectIO || s.control == nil || l.Owner != s.control.ledger.node {
+					return nil, p, ErrBucketForbidden
+				}
+				auth.leaseOwner.Store(true)
+			}
 		}
 		if info.Permissions == 0 || b.Describe().State == BucketDeleting {
 			return nil, p, ErrBucketForbidden
+		}
+		if b.underMaintenance() && !b.leaseAllows(auth) {
+			return nil, p, fail(503, "bucket is under exclusive maintenance")
 		}
 		auth.bucket = b
 		auth.bucketID = id

@@ -60,7 +60,7 @@ func browserHeaders(r *http.Request) error {
 	}
 	seen := map[string]bool{}
 	for _, value := range websocket.Subprotocols(r) {
-		for prefix, header := range map[string]string{"bucket.": client.BucketHeader, "format.": client.FormatHeader, "auth.": "Authorization", "maintenance.": bucketLeaseHeader} {
+		for prefix, header := range map[string]string{"bucket.": client.BucketHeader, "format.": client.FormatHeader, "auth.": "Authorization", "maintenance.": bucketLeaseHeader, "lease-owner.": "X-STQR-Lease-Owner"} {
 			if !strings.HasPrefix(value, prefix) {
 				continue
 			}

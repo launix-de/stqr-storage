@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
 	"path/filepath"
@@ -84,7 +83,10 @@ func TestClusterBlockMaintenanceRoutesAndFences(t *testing.T) {
 		t.Fatal("cluster begin", e)
 	}
 	for _, s := range []*Server{source.node, target.node} {
-		if other, e := client.Dial(ctx, s.cfg.Node.Advertise, admin.Username, admin.Password, client.ID(bucket.ID()), "fs"); e == nil {
+		short, stop := context.WithTimeout(ctx, 100*time.Millisecond)
+		other, e := client.Dial(short, s.cfg.Node.Advertise, admin.Username, admin.Password, client.ID(bucket.ID()), "fs")
+		stop()
+		if e == nil {
 			other.Close()
 			t.Fatal("another client entered cluster lease")
 		}
@@ -186,7 +188,7 @@ func TestClusterBlockMaintenanceRoutesAndFences(t *testing.T) {
 
 }
 
-func TestClusterMaintenanceRetainsFenceAndReleasesOrphan(t *testing.T) {
+func TestClusterMaintenanceRetainsFenceAndResumesOwner(t *testing.T) {
 	source, target := startAutomaticDaemonPair(t, false)
 	addTestVolume(t, source.node, "lease-data", "hdd", 8<<20)
 	addTestVolume(t, target.node, "lease-data", "hdd", 8<<20)
@@ -244,7 +246,10 @@ func TestClusterMaintenanceRetainsFenceAndReleasesOrphan(t *testing.T) {
 	if data, _, e := c.Get(ctx, client.ObjectID{0x81}); e != nil || string(data) != "persistent" {
 		t.Fatal("auxiliary socket did not reauthenticate after passive restart", e)
 	}
-	if other, e := client.Dial(ctx, target.node.cfg.Node.Advertise, a.Username, a.Password, client.ID(b.ID()), "fs"); e == nil {
+	short, stop := context.WithTimeout(ctx, 100*time.Millisecond)
+	other, e := client.Dial(short, target.node.cfg.Node.Advertise, a.Username, a.Password, client.ID(b.ID()), "fs")
+	stop()
+	if e == nil {
 		other.Close()
 		t.Fatal("participant restart admitted another client")
 	}
@@ -259,19 +264,14 @@ func TestClusterMaintenanceRetainsFenceAndReleasesOrphan(t *testing.T) {
 		}
 	}
 	source.node.wsMu.Unlock()
-	deadline := time.Now().Add(12 * time.Second)
-	for {
-		if !b.underMaintenance() && !remote.underMaintenance() {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("orphan lease was not released")
-		}
-		time.Sleep(20 * time.Millisecond)
+	// New SDKs retain the fence and reattach the same authenticated holder.
+	if data, _, e := c.Get(ctx, client.ObjectID{0x81}); e != nil || string(data) != "persistent" {
+		t.Fatal("lost owner socket did not resume", e)
 	}
-	if _, _, e := c.Get(ctx, client.ObjectID{0x81}); !errors.Is(e, client.ErrClosed) {
-		t.Fatal("lost owner socket silently reconnected", e)
+	if !b.underMaintenance() || !remote.underMaintenance() {
+		t.Fatal("resume lost exclusion")
 	}
+
 	c.Close()
 	// Released high-water marks reject delayed participant prepares.
 	ids, _, _ := source.node.leaseMembers()

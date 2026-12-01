@@ -96,7 +96,7 @@ func (s *Server) Handler() http.Handler {
 				w.Header().Set("Access-Control-Allow-Origin", origin)
 				w.Header().Set("Vary", "Origin")
 				w.Header().Set("Access-Control-Allow-Credentials", "true")
-				w.Header().Set("Access-Control-Allow-Headers", "Authorization, X-STQR-Bucket, X-STQR-Format, X-CSRF-Token")
+				w.Header().Set("Access-Control-Allow-Headers", "Authorization, X-STQR-Bucket, X-STQR-Format, X-STQR-Maintenance, X-CSRF-Token")
 				w.Header().Set("Access-Control-Allow-Methods", "POST, GET, OPTIONS")
 			}
 			if r.Method == "OPTIONS" {

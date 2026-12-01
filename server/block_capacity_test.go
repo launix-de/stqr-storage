@@ -104,7 +104,10 @@ func TestBlockMaintenanceWaitsForCapacityHandoff(t *testing.T) {
 	if current.Token != lease.Token || current.Released {
 		t.Fatal("handoff ended block lease")
 	}
-	if other, e := client.Dial(ctx, target.node.cfg.Node.Advertise, a.Username, a.Password, client.ID(b.ID()), "bd"); e == nil {
+	short, stop := context.WithTimeout(ctx, 100*time.Millisecond)
+	other, e := client.Dial(short, target.node.cfg.Node.Advertise, a.Username, a.Password, client.ID(b.ID()), "bd")
+	stop()
+	if e == nil {
 		other.Close()
 		t.Fatal("handoff admitted competing client")
 	}
