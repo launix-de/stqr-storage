@@ -34,6 +34,13 @@ func statusOf(e error) int {
 	if errors.As(e, &a) {
 		return a.status
 	}
+	// Native metadata contention is a local retry signal for mutations. Read,
+	// reference and COW paths can expose it too; clients must retry, not treat
+	// ordinary lock contention as a permanent storage/remote-I/O failure.
+	var metadata *metadataAdmissionWait
+	if errors.As(e, &metadata) {
+		return 503
+	}
 	switch {
 	case errors.Is(e, ErrBucketCatalogMissing), errors.Is(e, ErrBucketCatalogCorrupt):
 		return 503
