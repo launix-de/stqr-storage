@@ -282,11 +282,23 @@ func (r *rangeManager) rangeOnDraining(before client.MapPatch, draining map[volu
 // receipts count too; logical byte totals alone cannot establish emptiness.
 func (r *rangeManager) finishEmptyDrains() error {
 	s := r.server
+	// The idle PG worker calls this even without administrative drain intent.
+	// Do not queue node admission or native quota writers for that no-op. A
+	// newly requested drain wakes the worker and is revalidated on its next turn.
+	s.mu.RLock()
+	hasCandidate := false
+	for _, v := range s.volumes {
+		if v.config.State == "draining" && !v.config.System {
+			hasCandidate = true
+			break
+		}
+	}
+	s.mu.RUnlock()
+	if !hasCandidate {
+		return nil
+	}
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
-	if err := s.refreshQuotaProtectionLocked(); err != nil {
-		return err
-	}
 	s.mu.RLock()
 	var candidates []*managedVolume
 	for _, v := range s.volumes {
@@ -295,6 +307,13 @@ func (r *rangeManager) finishEmptyDrains() error {
 		}
 	}
 	s.mu.RUnlock()
+	if len(candidates) == 0 {
+		return nil
+	}
+	// Real detach still needs exact current guarantee/ownership protection.
+	if err := s.refreshQuotaProtectionLocked(); err != nil {
+		return err
+	}
 	for _, v := range candidates {
 		id := v.store.Identity().VolumeID
 		if s.volumeBacksGuarantee(id) {

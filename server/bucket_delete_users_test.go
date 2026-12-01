@@ -3,6 +3,7 @@ package server
 
 import (
 	"testing"
+	"time"
 
 	"github.com/launix-de/stqr-storage/client"
 )
@@ -172,6 +173,36 @@ func TestDaemonBucketDeleteUsersAcrossClusterAndRestart(t *testing.T) {
 	awaitPeerObservation(t, source.node, client.ID(targetID), func(o *peerObservation) bool { return o.online && o.snapshot != nil })
 	if _, err := source.node.findAccount("orphan"); err == nil {
 		t.Fatal("orphan resurrected after restart")
+	}
+	// Peer discovery can finish before the asynchronous purge publishes its
+	// completion round. Replay the durable receipt after that round releases
+	// on both members; keep the restart itself inside the pending-delete path.
+	for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(25 * time.Millisecond) {
+		settled := true
+		var base controlBase
+		for i, n := range []*daemonTestNode{source, target} {
+			n.node.bucketMu.RLock()
+			local := n.node.bucketsByID[bucket.ID()]
+			n.node.bucketMu.RUnlock()
+			if local == nil {
+				t.Fatal("deleted bucket lost its retained receipt record")
+			}
+			l := n.node.control.ledger
+			l.mu.Lock()
+			current := cloneControlBase(l.current)
+			idle := l.slot == nil && l.request == nil
+			l.mu.Unlock()
+			if i == 0 {
+				base = current
+			}
+			settled = settled && local.Describe().DeletionComplete && idle && equalControlBase(base, current)
+		}
+		if settled {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("bucket deletion control did not settle on both members")
+		}
 	}
 	if body, status := source.node.dispatchAs(request, nil, userPrincipal(t, source.node)); status != 202 && status != 200 {
 		t.Fatalf("replay after restart: %d %x", status, body)

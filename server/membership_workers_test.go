@@ -4,6 +4,7 @@ package server
 import (
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -50,19 +51,42 @@ func TestMembershipAdminAttachStartsOptionalWarm(t *testing.T) {
 	}
 }
 
+type membershipWorkerReadGate struct {
+	volume.VolumeIO
+	armed   atomic.Bool
+	once    sync.Once
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (g *membershipWorkerReadGate) ReadAt(p []byte, off int64) (int, error) {
+	if g.armed.Load() {
+		g.once.Do(func() { close(g.entered); <-g.release })
+	}
+	return g.VolumeIO.ReadAt(p, off)
+}
+
 func TestMembershipWorkerRegistrationCoalescesAndCloseJoins(t *testing.T) {
 	s := testServer(t)
-	op := addTestVolume(t, s, "membership-workers", "hdd", 8<<20)
-	s.mu.RLock()
-	v := s.volumes[op.VolumeID].store
-	s.mu.RUnlock()
-	// Hold the native handle so a new optional warm attempt cannot finish until
-	// we explicitly release it. Existing completed Bloom data remains harmless.
-	h, err := v.Open(true)
-	if err != nil {
-		t.Fatal(err)
-	}
+	addTestVolume(t, s, "membership-workers", "hdd", 8<<20)
+	// Block actual read I/O after the collector has acquired its admission.
+	// Lock contention is now an intentional ErrBusy deferral, not an in-flight
+	// job, so retaining a native writer no longer proves registration coalescing.
+	var gate *membershipWorkerReadGate
+	v := replaceTestVolumeIO(t, s, "membership-workers", func(dev volume.VolumeIO) volume.VolumeIO {
+		gate = &membershipWorkerReadGate{VolumeIO: dev, entered: make(chan struct{}), release: make(chan struct{})}
+		return gate
+	})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(gate.release) }) }
+	defer release()
+	gate.armed.Store(true)
 	s.startVolumeMembership(v)
+	select {
+	case <-gate.entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("membership collector never reached actual backend read")
+	}
 	for i := 0; i < 32; i++ {
 		s.startVolumeMembership(v)
 	}
@@ -70,7 +94,6 @@ func TestMembershipWorkerRegistrationCoalescesAndCloseJoins(t *testing.T) {
 	jobs := len(s.membershipJobs)
 	s.mu.RUnlock()
 	if jobs != 1 {
-		h.Close()
 		t.Fatal("warm attempts were not coalesced", jobs)
 	}
 	var callers sync.WaitGroup
@@ -81,7 +104,7 @@ func TestMembershipWorkerRegistrationCoalescesAndCloseJoins(t *testing.T) {
 	closed := make(chan error, 1)
 	go func() { closed <- s.Close() }()
 	callers.Wait()
-	h.Close()
+	release()
 	awaitParallel(t, closed)
 	s.mu.RLock()
 	jobs = len(s.membershipJobs)
