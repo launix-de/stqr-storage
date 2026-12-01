@@ -244,3 +244,22 @@ errors, including `EINTR` after transport dispatch, remain uncertain for mutatio
 This proof applies to one frame: failure of a later upload chunk cannot undo an
 already submitted request header or earlier chunks. No cancellation initiates a
 sync, and only explicit caller sync confirms persistence.
+
+Explicit asynchronous connection fences retain their original logical cut when
+an owner returns temporary `503`. The event loop retries the same barrier ID
+with a 50 ms readiness wakeup; callbacks and ordinary replies keep progressing.
+A deferred mutation failure is reported through the fence instead of being
+retried away. A zero socket timeout retains the existing one-attempt behavior.
+The synchronous `stqr_sync` wrapper bounds repeated `503` replies by its
+configured timeout; this is not a new whole-response timeout for silent async
+peers.
+
+When a callback-based fence loses an owner connection, acknowledged prefixes
+remain pending until the normal `stqr_poll` failed-owner notification is handled
+with `stqr_reconnect` or the owner-reconnect API and polling resumes. Recovery
+sends each captured boot-qualified prefix to its original owner. It does not
+use an empty fence on a replacement socket as proof of old writes, replay
+mutations, or certify unanswered/no-ACK mutations. Client close cancels retained
+callbacks exactly once. Permanent owner/authentication failures and missing
+prefix proofs remain errors. No background reconnect thread or ordinary-write
+persistence barrier is introduced.

@@ -23,7 +23,7 @@
 void *sq_alloc(size_t n);
 static int reject_allocation;
 void *policy_alloc(size_t n) {return reject_allocation?NULL:sq_alloc(n);}
-struct stqr_socket { struct buf replies,held,space_held; unsigned calls[512],pongs; stqr_u64 sequence,reply_length; unsigned boot,read_mark_tag,through_boots;int closed,hold,redirect,hold_through,through_status,hold_space,fail_space_send,fail_send,send_error,fail_call,expect_retired_before_subscribe;unsigned sends; };
+struct stqr_socket { struct buf replies,held,space_held; unsigned calls[512],pongs; stqr_u64 sequence,reply_length; unsigned boot,read_mark_tag,through_boots;int closed,hold,redirect,hold_through,through_status,hold_space,fail_space_send,fail_send,send_error,fail_call,expect_retired_before_subscribe;unsigned sends; int fence_status,hold_fence,through_exact; unsigned fence_failures,through_failures; stqr_u8 fence_id[16],through_id[16],through_body[40]; int fence_id_changed,through_id_changed,through_body_changed; };
 int policy_connect(struct stqr_socket **out,const char *host,unsigned port,unsigned ms) {
     (void)out;(void)host;(void)port;(void)ms;return -EOPNOTSUPP;
 }
@@ -51,7 +51,17 @@ int policy_send(struct stqr_socket *socket,const void *data,size_t size) {
     }
     assert(kind==1);
     int redirected=socket->redirect && op==0x118;
-    number(&message,1,1);number(&message,2,1);number(&message,op,2);put(&message,id,16);varint(&message,redirected?301:(op==0x119 && socket->through_status?socket->through_status:200));
+    number(&message,1,1);number(&message,2,1);number(&message,op,2);put(&message,id,16);int response_status=redirected?301:(op==0x119 && socket->through_status?socket->through_status:200);
+    if(op==0x122) {
+        if(socket->calls[op]==1)memcpy(socket->fence_id,id,16);else if(memcmp(socket->fence_id,id,16))socket->fence_id_changed=1;
+        if(socket->fence_status || socket->fence_failures){response_status=socket->fence_status?socket->fence_status:503;if(socket->fence_failures)socket->fence_failures--;}
+    }
+    if(op==0x119) {
+        if(socket->calls[op]==1){memcpy(socket->through_id,id,16);memcpy(socket->through_body,input.p+input.pos,40);}
+        else {if(memcmp(socket->through_id,id,16))socket->through_id_changed=1;if(memcmp(socket->through_body,input.p+input.pos,40))socket->through_body_changed=1;}
+        if(socket->through_failures){response_status=503;socket->through_failures--;}
+    }
+    varint(&message,response_status);
     if(redirected) {
         struct buf patch={0};stqr_u8 zeroes[32]={0},node[16]={2},volume[16]={3},runtime[16]={9};
         number(&patch,1,8);number(&patch,1,8);number(&patch,1,8);put(&patch,input.p+input.pos,16);
@@ -88,7 +98,7 @@ int policy_send(struct stqr_socket *socket,const void *data,size_t size) {
         if(op==0x119){
             struct buf target={.p=input.p+input.pos+16,.n=24};stqr_commit_mark requested;
             assert(!decode_mark(&target,&requested));
-            if(memcmp(requested.boot.bytes,boot,16)||sequence<requested.sequence)sequence=requested.sequence;
+            if(socket->through_exact||memcmp(requested.boot.bytes,boot,16)||sequence<requested.sequence)sequence=requested.sequence;
             memcpy(boot,requested.boot.bytes,16);if(boot[0]<32)socket->through_boots|=1U<<boot[0];
         }
         put(&message,boot,16);number(&message,sequence,8);
@@ -96,7 +106,7 @@ int policy_send(struct stqr_socket *socket,const void *data,size_t size) {
     stqr_u8 frame[4]={0x82,0};size_t h=2;
     if(message.n<126)frame[1]=(stqr_u8)message.n;
     else{frame[1]=126;frame[2]=(stqr_u8)(message.n>>8);frame[3]=(stqr_u8)message.n;h=4;}
-    struct buf *output=op==0x11b&&socket->hold_space?&socket->space_held:((socket->hold && op!=0x122 && op!=0x119) || (socket->hold_through && op==0x119)?&socket->held:&socket->replies);
+    struct buf *output=op==0x122&&socket->hold_fence?&socket->held:op==0x11b&&socket->hold_space?&socket->space_held:((socket->hold && op!=0x122 && op!=0x119) || (socket->hold_through && op==0x119)?&socket->held:&socket->replies);
     put(output,frame,h);put(output,message.p,message.n);
     drop(&input);drop(&message);drop(&headers);drop(&mark);return 0;
 }

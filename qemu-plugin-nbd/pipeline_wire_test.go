@@ -63,8 +63,8 @@ func (s *wireFUAStore) GetRange(ctx context.Context, id client.ObjectID, off, n 
 // connection fence against busy/redirect responses and applied-but-unanswered
 // mutations. A timeout is an unknown outcome even if a later fence succeeds.
 func TestNBDPipelineFUARealSDKWire(t *testing.T) {
-	for _, retryStatus := range []int{0, 503, 301, -1} {
-		t.Run(map[int]string{0: "visible_after_fence", 503: "retryable_busy_each_stripe", 301: "redirect_each_stripe", -1: "unknown_applied_without_ack"}[retryStatus], func(t *testing.T) {
+	for _, retryStatus := range []int{0, 503, 301, -1, -2} {
+		t.Run(map[int]string{0: "visible_after_fence", 503: "retryable_busy_each_stripe", 301: "redirect_each_stripe", -1: "unknown_applied_without_ack", -2: "retryable_busy_fence"}[retryStatus], func(t *testing.T) {
 			var puts, fences, noACK atomic.Int64
 			var host *httptest.Server
 			host = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -186,7 +186,11 @@ func TestNBDPipelineFUARealSDKWire(t *testing.T) {
 					case 7: // Cancel cannot undo the mutation already applied by this peer.
 						continue
 					case client.ConnectionSync:
-						fences.Add(1)
+						fenceAttempt := fences.Add(1)
+						if retryStatus == -2 && fenceAttempt == 1 {
+							respond(m, 503, nil)
+							continue
+						}
 						if noACK.Load() != 0 && rejected {
 							respond(m, 503, nil)
 							continue
@@ -259,7 +263,11 @@ func TestNBDPipelineFUARealSDKWire(t *testing.T) {
 			if retryStatus > 0 {
 				expectedPuts = 4
 			}
-			if puts.Load() != expectedPuts || fences.Load() != 1 || noACK.Load() != 0 {
+			expectedFences := int64(1)
+			if retryStatus == -2 {
+				expectedFences = 2
+			}
+			if puts.Load() != expectedPuts || fences.Load() != expectedFences || noACK.Load() != 0 {
 				t.Fatal("unexpected SDK submission/fence count", puts.Load(), fences.Load())
 			}
 			if retryStatus == -1 {

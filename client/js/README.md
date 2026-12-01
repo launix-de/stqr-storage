@@ -152,6 +152,14 @@ cursors describe subscription progress, never object versions. `close()` is
 idempotent, releases local leases by socket close and distributed leases by native
 release, and should be awaited. It is not a durability barrier.
 
+Explicit fences retry their own temporary `503` replies within one
+`requestTimeout`/caller-abort scope. A connection fence retains its captured
+no-ACK cut and request ID; deferred write errors remain visible. A known
+boot-qualified prefix can reconnect to its original owner after transport loss
+and request that same proof. Unanswered mutations, missing incarnation proofs,
+protocol/authorization errors and local validation errors remain failures. No
+mutation is replayed by fence recovery and ordinary writes add no implicit sync.
+
 ## Verification
 
 ```sh
