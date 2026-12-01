@@ -159,6 +159,9 @@ func crossLanguageRestart(t *testing.T, language string, fault ...string) {
 	if mode == "pending-ack" {
 		cmd.Env = append(cmd.Env, "STQR_TEST_PENDING_ACK=1")
 	}
+	if mode == "drop-worker-upgrade" {
+		cmd.Env = append(cmd.Env, "STQR_TEST_OWNER_WORKER=1")
+	}
 
 	in, e := cmd.StdinPipe()
 	if e != nil {
@@ -325,6 +328,13 @@ func lostLeaseReplyProxy(t *testing.T, endpoint string, fault ...string) (*httpt
 				headers.Set(key, value)
 			}
 		}
+		if mode == "drop-worker-upgrade" && granted.Load() && dropped.CompareAndSwap(false, true) {
+			conn, _, err := w.(http.Hijacker).Hijack()
+			if err == nil {
+				conn.Close()
+			}
+			return
+		}
 		dialer := websocket.Dialer{Subprotocols: websocket.Subprotocols(r)}
 		up, response, err := dialer.DialContext(r.Context(), "ws://"+target.Host+r.URL.RequestURI(), headers)
 		if err != nil {
@@ -387,13 +397,16 @@ func lostLeaseReplyProxy(t *testing.T, endpoint string, fault ...string) (*httpt
 					return
 				}
 				m, e := client.DecodeMessage(data)
+				successfulLease := false
 				if e == nil && m.Kind == client.Response && m.Opcode == client.BucketObjectLease {
-					granted.Store(true)
-					if mode == "observe-busy" {
-						d := client.Decoder{B: m.Body}
-						if d.V() == 503 {
-							dropped.Store(true)
-						}
+					d := client.Decoder{B: m.Body}
+					status := d.V()
+					successfulLease = d.Err == nil && status == 200
+					if successfulLease {
+						granted.Store(true)
+					}
+					if mode == "observe-busy" && status == 503 {
+						dropped.Store(true)
 					}
 				}
 				if e == nil && m.Kind == client.Response && m.Opcode == client.Hello && mode == "corrupt-hello" && granted.Load() && dropped.CompareAndSwap(false, true) {
@@ -408,7 +421,7 @@ func lostLeaseReplyProxy(t *testing.T, endpoint string, fault ...string) (*httpt
 					m.Body[at] ^= 1
 					data = client.EncodeMessage(m)
 				}
-				if e == nil && m.Kind == client.Response && m.Opcode == client.BucketObjectLease && mode != "corrupt-hello" && mode != "observe-busy" && dropped.CompareAndSwap(false, true) {
+				if e == nil && m.Kind == client.Response && m.Opcode == client.BucketObjectLease && successfulLease && mode != "corrupt-hello" && mode != "observe-busy" && mode != "drop-worker-upgrade" && dropped.CompareAndSwap(false, true) {
 					if mode == "corrupt-grant" {
 						m.Body = bytes.Clone(m.Body)
 						m.Body[len(m.Body)-1] ^= 1
@@ -926,4 +939,8 @@ func TestResumableLeaseAcknowledgedWritesAcrossRestart(t *testing.T) {
 	for _, language := range []string{"c", "js"} {
 		t.Run(language, func(t *testing.T) { crossLanguageRestart(t, language, "pending-ack") })
 	}
+}
+
+func TestResumableLeaseCOwnerWorkerRetriesTransport(t *testing.T) {
+	crossLanguageRestart(t, "c", "drop-worker-upgrade")
 }

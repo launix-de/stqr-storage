@@ -1244,6 +1244,9 @@ int stqr_owner_reconnect_begin(stqr_client *c,const stqr_request_owner *ticket,s
     d->bucket=c->bucket;d->timeout=c->timeout;d->accepted_references=c->accepted_references;
     d->lease=c->lease;d->lease_resumable=c->lease_resumable;d->resume_owner=s==c->lease_owner;
     d->node=s->node;d->cluster=c->cluster;
+    /* The private dial inherits this owner's negotiated retry policy even
+     * before its first replacement HELLO can be received. */
+    d->capabilities=s->capabilities;
     d->scope_client=c->scope_client;d->scope_sequence=c->scope_sequence++;
     *out=p;return 0;
 }
