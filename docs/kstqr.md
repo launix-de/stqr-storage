@@ -168,7 +168,7 @@ zero spans. Read-only lower references remain protected by the overlay protocol.
 Ordinary `write`/`pwrite` copy into the mount's Linux page cache. Successful
 completion means the bytes are locally buffered; it does not promise server
 acceptance or physical durability. Linux dirty-page limits provide backpressure,
-and writeback publishes contiguous ranges of up to 1 MiB through accepted object
+and writeback publishes contiguous ranges of up to 8 MiB through accepted object
 transactions. Reads, mappings and stat on the same mount see local writes and
 extensions immediately. Other clients observe the data after publication.
 `O_APPEND` retains immediate accepted transactions to select EOF atomically
@@ -193,7 +193,7 @@ Independent requests can remain in flight while their result acknowledgements
 are pending; CAS conflicts reload the inode and retry. Subscription callbacks
 receive changes even when applications are idle. No resident userspace process
 is introduced. Ordinary and mapped writeback collect contiguous dirty folios into
-batches of at most 1 MiB. Gaps and the requested writeback range split batches;
+batches of at most 8 MiB. Gaps and the requested writeback range split batches;
 partial EOF pages are clipped. Pages remain under writeback until their batch is
 acknowledged.
 A failed batch redirties all of its pages and reports the error, preserving them

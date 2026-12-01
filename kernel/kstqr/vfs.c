@@ -1085,7 +1085,7 @@ static int ks_write_end(const struct kiocb *iocb, struct address_space *mapping,
 	return copied;
 }
 
-#define KS_WRITEBACK_BYTES (1U << 20)
+#define KS_WRITEBACK_BYTES (8U << 20)
 #define KS_WRITEBACK_FOLIOS (KS_WRITEBACK_BYTES / PAGE_SIZE)
 struct ks_write_batch {
     struct work_struct work;
@@ -1167,7 +1167,7 @@ static int ks_writepages(struct address_space *mapping, struct writeback_control
 	int error = 0, first_error = 0;
 	if (!batch)
 		return -ENOMEM;
-	/* Keep small-file fsync inexpensive while bounding large writes at 1 MiB. */
+	/* Keep small-file fsync inexpensive while bounding large writes at 8 MiB. */
 	batch->limit = min_t(u64, KS_WRITEBACK_BYTES,
 			     max_t(u64, PAGE_SIZE, (u64)READ_ONCE(mapping->nrpages) << PAGE_SHIFT));
 	batch->data = sq_alloc(batch->limit);
