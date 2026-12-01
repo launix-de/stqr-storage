@@ -142,10 +142,10 @@ func TestStorageLivenessCanceledUsageAndColdUnlimitedStatFSDoNotScan(t *testing.
 		t.Fatal(err)
 	}
 	a.usage.mu.Lock()
-	scheduled, valid := a.usage.backgroundScheduled, a.usage.valid
+	scheduled, valid, used := a.usage.backgroundScheduled, a.usage.valid, a.usage.bytes
 	a.usage.mu.Unlock()
-	if scheduled || valid {
-		t.Fatal("cold unlimited pool invented logical usage or scheduled a census")
+	if scheduled || !valid || used != 4 {
+		t.Fatal("exact zero-candidate proof did not preserve logical usage without a census", scheduled, valid, used)
 	}
 	if testStorageReadOps(va.IOStats()) != testStorageReadOps(beforeA) || testStorageReadOps(vb.IOStats()) != testStorageReadOps(beforeB) {
 		t.Fatal("capacity probe performed object IO")
@@ -255,7 +255,8 @@ func waitLivenessBootstrap(t *testing.T, b *Bucket, active bool) {
 }
 
 func TestStorageLivenessConcurrentAttachRejectsStaleCensus(t *testing.T) {
-	s, a, _, va, _ := unboundLivenessFixture(t, 128)
+	s, a, _, va, vb := unboundLivenessFixture(t, 128)
+	addLivenessAmbiguousZeroRecord(t, a, vb)
 	// Prepare an attachable native file with pre-existing records. The public
 	// AddVolume path must not wait on a different busy volume during hook setup.
 	late, err := volume.New(filepath.Join(s.volumesDir, "late-census"), 4<<20, volume.HDD)
@@ -283,6 +284,9 @@ func TestStorageLivenessConcurrentAttachRejectsStaleCensus(t *testing.T) {
 	if _, err = s.receiveBucketUsage(context.Background(), livenessUsageBody(s, a), s.control.ledger.node); statusOf(err) != 503 {
 		t.Fatal(err)
 	}
+	a.usage.mu.Lock()
+	a.scheduleLogicalUsageBootstrapLocked()
+	a.usage.mu.Unlock()
 	waitLivenessBootstrap(t, a, true)
 	attached := make(chan error, 1)
 	go func() {
@@ -309,7 +313,8 @@ func TestStorageLivenessConcurrentAttachRejectsStaleCensus(t *testing.T) {
 }
 
 func TestStorageLivenessBootstrapSurvivesUnrelatedWritesOnSameVolume(t *testing.T) {
-	s, a, b, va, _ := unboundLivenessFixture(t, 16<<30)
+	s, a, b, va, vb := unboundLivenessFixture(t, 16<<30)
+	addLivenessAmbiguousZeroRecord(t, a, vb)
 	s.opMu.Lock()
 	patches := append([]client.MapPatch(nil), s.currentSystem.Load().patches...)
 	for i := range patches {
@@ -366,6 +371,9 @@ func TestStorageLivenessBootstrapSurvivesUnrelatedWritesOnSameVolume(t *testing.
 	if _, err = s.receiveBucketUsage(context.Background(), livenessUsageBody(s, a), s.control.ledger.node); statusOf(err) != 503 {
 		t.Fatal(err)
 	}
+	a.usage.mu.Lock()
+	a.scheduleLogicalUsageBootstrapLocked()
+	a.usage.mu.Unlock()
 	waitLivenessBootstrap(t, a, true)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -927,5 +935,26 @@ func TestStorageLivenessBootstrapRevalidatesScheduledCut(t *testing.T) {
 				t.Fatal("worker began census IO before revalidating its scheduled mode/remote ownership")
 			}
 		})
+	}
+}
+
+// A zero-byte ordinary record owns metadata, so two candidate volumes remain
+// ambiguous even though their payload totals would happen to add up here.
+func addLivenessAmbiguousZeroRecord(t *testing.T, b *Bucket, v *volume.Volume) {
+	t.Helper()
+	h, err := v.Open(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = h.Put(volume.Key{Bucket: b.ID(), Object: volume.ObjectID{17}}, nil, volume.Options{})
+	h.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.usage.mu.Lock()
+	b.usage.invalidate()
+	b.usage.mu.Unlock()
+	if _, exact, err := b.pinnedLogicalUsageReady(); err != nil || exact {
+		t.Fatal("fixture did not require a deduplicating census", exact, err)
 	}
 }

@@ -103,6 +103,11 @@ func (b *Bucket) observedLogicalUsageMode(bootstrap bool) (uint64, error) {
 	if u.activeAdmissions != 0 {
 		return 0, fail(503, "bucket usage awaits publishers")
 	}
+	scope, err := b.currentLogicalUsageScope()
+	if err != nil {
+		return 0, err
+	}
+	proof := logicalUsageObservation{placement, revision, scope, u.changeSerial, b.logicalCensusTopology()}
 	n, exact, err := b.pinnedLogicalUsageReady()
 	if err != nil {
 		return 0, err
@@ -123,12 +128,33 @@ func (b *Bucket) observedLogicalUsageMode(bootstrap bool) (uint64, error) {
 		}
 		return 0, fail(503, "bucket logical usage requires bootstrap")
 	}
+	return b.publishLogicalUsageObservationLocked(proof, n)
+}
+
+// The proof describes the cut before sampling maintained counters. Keep its
+// original scope: a later placement/attach must not label old bytes with a new
+// scope and thereby make a stale count reusable by refreshLogicalUsageStampLocked.
+type logicalUsageObservation struct {
+	placement *placementImage
+	revision  uint64
+	scope     [32]byte
+	serial    uint64
+	topology  usageCensusTopology
+}
+
+// Caller holds usage.mu; publication/invalidation serials share that mutex.
+func (b *Bucket) publishLogicalUsageObservationLocked(proof logicalUsageObservation, n uint64) (uint64, error) {
+	u := &b.usage
 	scope, err := b.currentLogicalUsageScope()
 	if err != nil {
 		return 0, err
 	}
-	u.valid, u.bytes, u.placement, u.generation = true, n, placement, revision
-	u.scope, u.scopeKnown = scope, true
+	placement, revision := b.usageStamp()
+	if placement != proof.placement || revision != proof.revision || scope != proof.scope || u.changeSerial != proof.serial || !sameCensusTopology(proof.topology, b.logicalCensusTopology()) {
+		return 0, fail(503, "bucket usage changed during observation")
+	}
+	u.valid, u.bytes, u.placement, u.generation = true, n, proof.placement, proof.revision
+	u.scope, u.scopeKnown = proof.scope, true
 	return n, nil
 }
 
@@ -261,14 +287,14 @@ func (b *Bucket) pinnedLogicalUsageReady() (uint64, bool, error) {
 		}
 	}
 	// Unbound placement may contain interrupted copies on multiple volumes.
-	// Aggregate counters cannot deduplicate those copies. Only a sole eligible
-	// volume proves the unbound namespace has one physical record per object.
+	// Exact zero counters exclude candidates without reading object descriptors.
+	// At most one nonempty candidate then proves there are no duplicate copies.
 	stores := s.quotaVolumes()
+	unbound := false
 	for _, entry := range entries {
-		if entry.Locations[0].Volume == (client.ID{}) && len(stores) != 1 {
-			return 0, false, nil
-		}
+		unbound = unbound || entry.Locations[0].Volume == (client.ID{})
 	}
+	nonempty := 0
 	stamp := inventoryStamp(entries, client.ID{})
 	var total uint64
 	for _, v := range stores {
@@ -279,6 +305,14 @@ func (b *Bucket) pinnedLogicalUsageReady() (uint64, bool, error) {
 		for _, u := range snapshot.Owned {
 			if u.Bucket != b.ID() {
 				continue
+			}
+			// Objects excludes tombstones; physical metadata includes them and
+			// zero-length objects, so neither can falsely certify an empty disk.
+			if u.Physical != 0 || u.Logical != 0 || u.Objects != 0 {
+				nonempty++
+			}
+			if unbound && nonempty > 1 {
+				return 0, false, nil
 			}
 			if u.Logical > math.MaxUint64-total {
 				return 0, true, volume.ErrRange
