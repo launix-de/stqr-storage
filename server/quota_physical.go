@@ -75,6 +75,20 @@ func (b *Bucket) primeAccountedUsageFor(p BucketPolicy) (uint64, error) {
 // Explicit native/bootstrap measurement refreshes ownership and may wait for
 // the existing publication cut. Normal observations use observedPhysicalUsage.
 func (b *Bucket) physicalUsage() (uint64, error) {
+	if b.server.metadataPreview {
+		// A private draft borrows the source's accounting cut; it must never
+		// reinstall an older predicate if live ownership has since changed.
+		if source := b.server.draftSource; source != nil && source.controller != nil {
+			live, err := source.Bucket(b.ID())
+			if err != nil {
+				return 0, err
+			}
+			if err := live.validateUsageOwners(source.placement.Load().bucketEntries(client.ID(b.ID()))); err != nil {
+				return 0, err
+			}
+		}
+		return b.observedPhysicalUsage()
+	}
 	if b.server.storageWarming.Load() {
 		return 0, b.server.storageUnavailable()
 	}
