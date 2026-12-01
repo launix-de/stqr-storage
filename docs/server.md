@@ -83,7 +83,12 @@ state. File volumes support a slider or case-insensitive sizes such as `50M` /
 Unmounted/unclaimed raw devices, LVM aliases and unclaimed files are discovered by
 `volume.ListBlockdevices`; the constructor rechecks and exclusively claims the
 actual target before formatting/opening it. Existing files are not implicitly
-resized by add. RAM volume sizes are limited by available system RAM (`MemAvailable`) and, if positive, the remaining RAM budget configured at process start.
+resized by add. Every administrator-supplied volume location (add and recovery
+staging) is either a discovered, unmounted and unclaimed blockdevice (by path or
+alias) or a regular file directly inside `VOLUMES_DIR`, named without `/` or `..`
+(the absolute path of exactly that entry is accepted as well). Symlinks and any
+other path are rejected with 400, so no request can create, format, lock or open a
+file elsewhere. RAM volume sizes are limited by available system RAM (`MemAvailable`) and, if positive, the remaining RAM budget configured at process start.
 
 The admin volume is a regular file that automatically doubles when a system-object
 write needs more capacity. There is no fixed configured maximum; actual backend
@@ -185,6 +190,16 @@ Bucket administration implements the specification's `BUCKET_CREATE` (0x2003),
 and user grant/revoke (0x2009–0x200a). `Grants` is the persisted per-bucket user
 sub-array of stable account IDs and permission bits; credentials remain solely in
 the account objects. These operations require ADMIN and a nonzero request ID.
+
+Access is modelled as levels, not as independent READ/WRITE flags. The four
+permission bits (1 READ, 2 WRITE, 4 APPEND, 8 DELETE) stay the storage and wire
+format; WRITE always implies READ. `BUCKET_GRANT` stores WRITE grants with READ
+set, and grants stored before this rule are evaluated the same way without a
+migration. APPEND and DELETE stay independent. The dashboard and the client
+libraries offer the presets `client.BucketAccess*` / `ACCESS` in
+`dashboard/protocol.js`: none (revoke), read (1), read & append (5), append-only
+(4, e.g. log producers that must not read) and read & write (15, including append
+and delete). Other stored masks are shown as custom until a preset is chosen.
 Their receipts commit with the changed description, so a lost reply can be
 recovered without repeating the operation. The system bucket is protected.
 
@@ -609,7 +624,7 @@ source shutdown cancels them, and DRAIN waits for active frontend operations
 before withdrawing their issuer. A departed issuer invalidates its sessions.
 `TestDaemonS3ExtendsAndReadsThroughEitherNode` stores six MiB on two four-MiB data
 volumes, reads through the other endpoint, lists both owners, checks HTTP 507 on
-physical exhaustion and exercises write-only/delete-only HTTP grants.
+physical exhaustion and exercises WRITE (implying READ) and delete-only HTTP grants.
 `TestFrontendCredentialsStayPrivateAndBucketBound` covers forged operation IDs,
 wrong credentials/bucket, administrative HTTP denial and account revocation.
 
@@ -847,8 +862,9 @@ loss. Other ranges remain available and a new replacement can join normally.
 The remaining cluster must retain its committed system state.
 
 Attach the old disks to a surviving/new node and choose **Gerettete Volumes**.
-Vormerken sends `VOLUME_RECOVERY_STAGE` (0x2015) with a name and existing absolute
-path. No creation or formatting occurs. Select the full set and take it over
+Vormerken sends `VOLUME_RECOVERY_STAGE` (0x2015) with a name and an existing
+location: an unmounted blockdevice or a file directly inside `VOLUMES_DIR`
+(rescued disk images are moved there first). No creation or formatting occurs. Select the full set and take it over
 with `VOLUME_RECOVERY_COMMIT` (0x2016). Unpinned ranges can span multiple drives;
 all cohort members need matching durable ownership witnesses. Missing media,
 missing provenance or an unresolved source-migration fence are rejected with

@@ -42,6 +42,17 @@ const (
 	BucketAllPermissions = BucketRead | BucketWrite | BucketAppend | BucketDelete
 )
 
+// effective applies the access model to stored grant bits: WRITE always
+// implies READ. APPEND and DELETE stay independent, so append-only (e.g. log
+// writers) and delete-only grants keep working. Stored bits are unchanged, so
+// existing grants need no migration.
+func (p BucketPermissions) effective() BucketPermissions {
+	if p&BucketWrite != 0 {
+		p |= BucketRead
+	}
+	return p
+}
+
 type BucketState string
 
 const (
@@ -395,7 +406,7 @@ func (b *Bucket) setDescription(d BucketDescription) {
 	b.description = cloneBucketDescription(d)
 	b.grants = make(map[string]BucketPermissions, len(d.Grants))
 	for _, grant := range d.Grants {
-		b.grants[grant.UserID] = grant.Permissions
+		b.grants[grant.UserID] = grant.Permissions.effective()
 	}
 	if changed && b.server != nil {
 		b.server.cowTopologyCache.revision.Add(1)

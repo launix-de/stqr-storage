@@ -6,7 +6,7 @@ import {ui} from './plugin-ui.js';
 import {copyText} from './clipboard.js';
 import {bucketThroughput} from './throughput.js';
 import {EndlessList,bindSearch} from './endless.js';
-import {newID,Writer} from './protocol.js';
+import {newID,Writer,ACCESS_LEVELS,effectiveAccess} from './protocol.js';
 import {writeBucketPolicy,parseQuota,defaultBucketPolicy} from './bucket-codec.js';
 import {formatSize,sizeLabel,sizeSteps} from './size.js';
 const $=id=>document.getElementById(id),SYSTEM='53545152535953010000000000000000';
@@ -43,7 +43,11 @@ export function replicationWarning(status){
  if(status.failed_ranges>0)return `${status.failed_ranges} Bereich(e) nicht verfügbar`;
  return '';
 }
-const permissions=[[1,'Lesen'],[2,'Schreiben'],[4,'Anhängen'],[8,'Löschen']];
+const permissionLabels=[[1,'Lesen'],[2,'Schreiben'],[4,'Anhängen'],[8,'Löschen']];
+const customAccess=mask=>'Benutzerdefiniert ('+permissionLabels.filter(([bit])=>mask&bit).map(([,label])=>label).join(', ')+')';
+// Grants are chosen as access levels. Stored masks outside the presets remain
+// visible as a custom level until an administrator picks a preset.
+export function accessOptions(mask,escape){mask=effectiveAccess(mask);const preset=ACCESS_LEVELS.some(([level])=>level===mask);return (preset?'':`<option value="${mask}" selected disabled>${escape(customAccess(mask))}</option>`)+ACCESS_LEVELS.map(([level,label])=>`<option value="${level}" ${level===mask?'selected':''}>${escape(label)}</option>`).join('')}
 export function setupBucketViews({connection,escape,toast,showView,onUsersChanged=()=>{},statsEntries=()=>[],formatPlugins}){
  const transfer=setupBucketTransfer({connection,toast});
  const seenStats=new Set(),checkedCatalog=new Set(),pendingCatalog=new Set();let syncingCatalog=false;
@@ -206,20 +210,20 @@ export function setupBucketViews({connection,escape,toast,showView,onUsersChange
  });
  async function openAccess(id){
   const b=buckets.find(b=>b.id===id);if(!b||b.id===SYSTEM||b.state==='deleting')return;
-  access=b;grantRows=[];grantRetry=new Map();$('bucket-access-error').textContent='';$('bucket-grant-add').disabled=true;$('bucket-grants').innerHTML='<tr><td colspan="6" class="field-note">Benutzer werden geladen …</td></tr>';
-  try{const result=await userCandidates('',(b.grants??[]).map(g=>g.user_id));if(access?.id!==id||!$('bucket-create-dialog').open)return;rememberUsers(result);grantRows=(b.grants??[]).map(g=>({user:g.user_id,mask:g.permissions}));renderAccess()}catch(e){$('bucket-access-error').textContent=e.message}
+  access=b;grantRows=[];grantRetry=new Map();$('bucket-access-error').textContent='';$('bucket-grant-add').disabled=true;$('bucket-grants').innerHTML='<tr><td colspan="3" class="field-note">Benutzer werden geladen …</td></tr>';
+  try{const result=await userCandidates('',(b.grants??[]).map(g=>g.user_id));if(access?.id!==id||!$('bucket-create-dialog').open)return;rememberUsers(result);grantRows=(b.grants??[]).map(g=>({user:g.user_id,mask:effectiveAccess(g.permissions)}));renderAccess()}catch(e){$('bucket-access-error').textContent=e.message}
  }
  function availableUsers(row){const choices=userChoices.filter(u=>!grantRows.some(other=>other!==row&&other.user===u.id));if(row?.user&&!choices.some(u=>u.id===row.user)){const current=users.find(u=>u.id===row.user);if(current)choices.unshift(current)}return choices}
  function renderAccess(){
   $('bucket-grants').innerHTML=grantRows.length?grantRows.map((row,i)=>{
    const u=users.find(u=>u.id===row.user),name=u?.name??'Gelöschter User';
    const user=row.draft?`<select data-grant-user="${i}" aria-label="Benutzer auswählen">${availableUsers(row).map(u=>`<option value="${u.id}" ${u.id===row.user?'selected':''}>${escape(u.name)}${u.disabled?' (deaktiviert)':''}</option>`).join('')}</select>`:`<strong>${escape(name)}</strong>`;
-   return `<tr data-grant-row="${i}"><td>${user}</td>${permissions.map(([bit,label])=>`<td><input type="checkbox" data-grant-permission="${bit}" aria-label="${escape(label+' für '+name)}" ${row.mask&bit?'checked':''}></td>`).join('')}<td><button type="button" class="icon-button danger-action" data-grant-remove="${i}" aria-label="${escape('Zugriff für '+name+' entfernen')}" title="Benutzer entfernen">×</button></td></tr>`;
-  }).join(''):'<tr><td colspan="6" class="field-note">Noch keine Benutzer freigegeben.</td></tr>';
+   return `<tr data-grant-row="${i}"><td>${user}</td><td><select data-grant-level aria-label="${escape('Zugriff für '+name)}">${accessOptions(row.mask,escape)}</select></td><td><button type="button" class="icon-button danger-action" data-grant-remove="${i}" aria-label="${escape('Zugriff für '+name+' entfernen')}" title="Benutzer entfernen">×</button></td></tr>`;
+  }).join(''):'<tr><td colspan="3" class="field-note">Noch keine Benutzer freigegeben.</td></tr>';
   $('bucket-grant-add').disabled=!availableUsers(null).length;
   for(const select of document.querySelectorAll('[data-grant-user]'))select.onchange=()=>{grantRows[Number(select.dataset.grantUser)].user=select.value;renderAccess()};
-  for(const control of document.querySelectorAll('[data-grant-permission]'))control.onchange=()=>{
-   const tr=control.closest('[data-grant-row]'),i=Number(tr.dataset.grantRow),mask=[...tr.querySelectorAll('[data-grant-permission]:checked')].reduce((n,c)=>n|Number(c.dataset.grantPermission),0);saveGrant(i,mask,false);
+  for(const control of document.querySelectorAll('[data-grant-level]'))control.onchange=()=>{
+   const i=Number(control.closest('[data-grant-row]').dataset.grantRow),mask=Number(control.value);saveGrant(i,mask,!mask);
   };
   for(const button of document.querySelectorAll('[data-grant-remove]'))button.onclick=()=>saveGrant(Number(button.dataset.grantRemove),0,true);
  }

@@ -47,6 +47,7 @@ func TestDashboardVolumeRecoveryBrowser(t *testing.T) {
 	}
 	c.Close()
 	source.close()
+	path = rescueVolumeFile(t, target.node, path)
 	input, err := json.Marshal(map[string]string{"url": target.node.cfg.Node.Advertise, "username": admin.Username, "password": admin.Password, "source": source.node.cfg.Node.ID, "target": target.node.cfg.Node.ID, "path": path, "volume": v.VolumeID})
 	if err != nil {
 		t.Fatal(err)

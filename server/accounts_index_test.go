@@ -272,7 +272,8 @@ func TestSystemMetadataRAMGrantsUpdateTogether(t *testing.T) {
 	if _, err = s.buckets.Save(d, d.Revision); err != nil {
 		t.Fatal(err)
 	}
-	if info, e := live.Info(userID, false); e != nil || info.Permissions != BucketWrite {
+	// A stored WRITE bit is effective as READ+WRITE: write implies read.
+	if info, e := live.Info(userID, false); e != nil || info.Permissions != BucketRead|BucketWrite {
 		t.Fatal("ACL did not update with description", e)
 	}
 	d = live.Describe()
@@ -280,8 +281,8 @@ func TestSystemMetadataRAMGrantsUpdateTogether(t *testing.T) {
 	if _, err = s.buckets.Save(d, d.Revision); err != nil {
 		t.Fatal(err)
 	}
-	if info, e := live.Info(userID, false); e != nil || info.Permissions != 0 {
-		t.Fatal("locked ACL gave write rights", e)
+	if info, e := live.Info(userID, false); e != nil || info.Permissions != BucketRead {
+		t.Fatal("locked ACL gave write rights or lost implied READ", e)
 	}
 }
 
