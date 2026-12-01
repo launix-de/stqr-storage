@@ -102,3 +102,26 @@ func (d *meteredIO) borrowAt(off uint64, n int) ([]byte, int, error) {
 	}
 	return data, read, err
 }
+
+// Metadata advice is optional and accounting-only. Keep its accesses in the
+// same view counters as ordinary mmap reads; neither counts physical I/O.
+func (d *meteredIO) borrowMetadataAt(off uint64, n int) ([]byte, int, error) {
+	reader, ok := d.VolumeIO.(interface {
+		borrowMetadataAt(uint64, int) ([]byte, int, error)
+	})
+	if !ok {
+		return nil, 0, ErrUnsupported
+	}
+	data, read, err := reader.borrowMetadataAt(off, n)
+	if err == ErrUnsupported {
+		return nil, 0, err
+	}
+	d.counts.viewReadOps.Add(1)
+	if read > 0 {
+		d.counts.viewReadBytes.Add(uint64(read))
+	}
+	if err != nil {
+		d.counts.errors.Add(1)
+	}
+	return data, read, err
+}

@@ -31,5 +31,6 @@ func syncVolumeFile(f *os.File) error { return f.Sync() }
 
 // Platforms without the Linux mapping/device contract keep their bounded
 // positioned-read fallback. No Linux syscall or unsafe pointer escapes here.
-func mapVolumeFile(file *os.File, size int64) ([]byte, error) { return nil, nil }
-func unmapVolumeFile(data []byte) error                       { return nil }
+func mapVolumeFile(file *os.File, size int64) ([]byte, error)         { return nil, nil }
+func unmapVolumeFile(data []byte) error                               { return nil }
+func mapMetadataVolumeFile(file *os.File, size int64) ([]byte, error) { return nil, nil }

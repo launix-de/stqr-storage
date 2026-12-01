@@ -134,3 +134,17 @@ func unmapVolumeFile(data []byte) error {
 	}
 	return syscall.Munmap(data)
 }
+
+func mapMetadataVolumeFile(file *os.File, size int64) ([]byte, error) {
+	data, err := mapVolumeFile(file, size)
+	if err != nil || data == nil {
+		return data, err
+	}
+	// Advice belongs to this VMA, not the normal payload VMA or file-wide
+	// descriptor state. Sparse object headers must not prefetch their payloads.
+	if err = syscall.Madvise(data, syscall.MADV_RANDOM); err != nil {
+		_ = unmapVolumeFile(data)
+		return nil, err
+	}
+	return data, nil
+}
