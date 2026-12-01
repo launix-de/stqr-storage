@@ -65,6 +65,26 @@ func replicaPGRevision(t *testing.T, s *Server, group volume.ID) uint64 {
 	}
 }
 
+// A published bucket policy precedes ALL release of its control round. Restart
+// persistence checks must not race that separate, still-running release phase.
+func awaitReplicaControlIdle(t *testing.T, nodes ...*daemonTestNode) {
+	t.Helper()
+	for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(25 * time.Millisecond) {
+		idle := true
+		for _, n := range nodes {
+			n.node.control.ledger.mu.Lock()
+			idle = idle && n.node.control.ledger.slot == nil && n.node.control.ledger.request == nil
+			n.node.control.ledger.mu.Unlock()
+		}
+		if idle {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("previous control round did not finish releasing")
+		}
+	}
+}
+
 func TestBucketReplicaOverrideProjection(t *testing.T) {
 	storage := storagePolicy(DefaultBucketPolicy())
 	b := DefaultBucketPolicy()
@@ -111,10 +131,12 @@ func TestBucketReplicaOverrideLifecycle(t *testing.T) {
 	awaitBucketCopies(t, b, 2, 2)
 	awaitBucketCopies(t, inherited, 1, 0)
 	id := b.ID()
+	awaitReplicaControlIdle(t, source, target)
 	source = restartDaemonTestNode(t, source)
 	awaitReplicaDestinations(t, source.node, 2)
 	b, _ = source.node.Bucket(id)
 	awaitBucketCopies(t, b, 2, 2)
+	awaitReplicaControlIdle(t, source, target)
 	if status := requestBucketCopies(t, source.node, b, 0); status != 202 {
 		t.Fatal(status)
 	}
