@@ -21,11 +21,29 @@ import (
 )
 
 func TestResumableLeaseTemporaryConnect(t *testing.T) {
-	source, _ := startAutomaticDaemonPair(t, false)
+	for _, ownerIsCoordinator := range []bool{true, false} {
+		name := "remote-owner"
+		if ownerIsCoordinator {
+			name = "coordinator-owner"
+		}
+		t.Run(name, func(t *testing.T) { testResumableLeaseTemporaryConnect(t, ownerIsCoordinator) })
+	}
+}
+
+func testResumableLeaseTemporaryConnect(t *testing.T, ownerIsCoordinator bool) {
+	t.Helper()
+	source, target := startAutomaticDaemonPair(t, false)
 	addTestVolume(t, source.node, "wait-connect", "hdd", 8<<20)
 	b, _ := createProtocolBucket(t, source.node, "wait-connect")
+	ids, _, err := source.node.leaseMembers(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if (source.node.control.ledger.node == ids[0]) != ownerIsCoordinator {
+		source = target
+	}
 	admin := source.node.cfg.Auth.BootstrapAdmin
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 	binary := filepath.Join(t.TempDir(), "wait-client")
 	args := []string{"-std=c11", "-Wall", "-Wextra", "-Werror", "-I../client/c/include", "-I../client/c/src", "../client/c/src/core.c", "../client/c/src/posix.c", "../client/c/tests/wait_bucket.c", "-lcrypto", "-o", binary}
@@ -88,7 +106,7 @@ func TestResumableLeaseTemporaryConnect(t *testing.T) {
 				started := time.Now()
 				if language == "go" {
 					go func() {
-						timeout := 5 * time.Second
+						timeout := 20 * time.Second
 						if mode == "cancel" {
 							timeout = 150 * time.Millisecond
 						}
@@ -159,7 +177,7 @@ func TestResumableLeaseTemporaryConnect(t *testing.T) {
 				}
 				select {
 				case err = <-done:
-				case <-time.After(8 * time.Second):
+				case <-time.After(25 * time.Second):
 					t.Fatal("dial did not finish")
 				}
 				if err != nil {

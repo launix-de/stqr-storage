@@ -348,12 +348,19 @@ func lostLeaseReplyProxy(t *testing.T, endpoint string, fault ...string) (*httpt
 		}
 		defer down.Close()
 		finished := make(chan struct{}, 2)
+		attempted := new(atomic.Bool)
 		go func() {
 			defer func() { finished <- struct{}{} }()
 			for {
 				kind, data, e := down.ReadMessage()
 				if e != nil {
 					return
+				}
+				if mode == "observe-busy" {
+					request, decodeErr := client.DecodeMessage(data)
+					if decodeErr == nil && request.Kind == client.Request && request.Opcode == client.BucketObjectLease {
+						attempted.Store(true)
+					}
 				}
 				if mode == "drop-before-grant" {
 					request, decodeErr := client.DecodeMessage(data)
@@ -371,6 +378,12 @@ func lostLeaseReplyProxy(t *testing.T, endpoint string, fault ...string) (*httpt
 			for {
 				kind, data, e := up.ReadMessage()
 				if e != nil {
+					// With a remote coordinator, abort closes the owner's
+					// preliminary session before its 503 can be delivered. The
+					// waiter must survive that authenticated reconnect path too.
+					if mode == "observe-busy" && attempted.Load() {
+						dropped.Store(true)
+					}
 					return
 				}
 				m, e := client.DecodeMessage(data)

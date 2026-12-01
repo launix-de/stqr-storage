@@ -4,7 +4,7 @@ import {Client, StatusError} from '../client/js/index.mjs';
 const env=process.env;
 let c;
 try {
- c=await Client.connect({endpoint:env.STQR_TEST_URL,username:env.STQR_TEST_USER,password:env.STQR_TEST_PASSWORD,bucket:env.STQR_TEST_BUCKET,format:env.STQR_TEST_FORMAT,routing:'direct',requestTimeout:env.STQR_TEST_MODE==='cancel'?150:5000});
+ c=await Client.connect({endpoint:env.STQR_TEST_URL,username:env.STQR_TEST_USER,password:env.STQR_TEST_PASSWORD,bucket:env.STQR_TEST_BUCKET,format:env.STQR_TEST_FORMAT,routing:'direct',requestTimeout:env.STQR_TEST_MODE==='cancel'?150:20000});
  assert.ok(['release','acquire'].includes(env.STQR_TEST_MODE));
  if(env.STQR_TEST_MODE==='acquire')await c.beginObjectLease(false);
 } catch(error) {

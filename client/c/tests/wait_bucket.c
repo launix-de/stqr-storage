@@ -8,7 +8,7 @@ int main(void) {
  stqr_client *c=NULL;stqr_id bucket;
  const char *mode=getenv("STQR_TEST_MODE");
  if(stqr_parse_id(getenv("STQR_TEST_BUCKET"),&bucket))return 1;
- int err=stqr_dial(&c,getenv("STQR_TEST_URL"),getenv("STQR_TEST_USER"),getenv("STQR_TEST_PASSWORD"),bucket,getenv("STQR_TEST_FORMAT"),!strcmp(mode,"cancel")?150:5000);
+ int err=stqr_dial(&c,getenv("STQR_TEST_URL"),getenv("STQR_TEST_USER"),getenv("STQR_TEST_PASSWORD"),bucket,getenv("STQR_TEST_FORMAT"),!strcmp(mode,"cancel")?150:20000);
  if(!strcmp(mode,"cancel")){if(err!=-ETIMEDOUT&&err!=-EHOSTUNREACH&&err!=-EAGAIN)goto fail;}
  else if(!strcmp(mode,"auth")){if(err!=-EACCES)goto fail;}
  else if(!strcmp(mode,"format")){if(err!=-EBUSY)goto fail;}
