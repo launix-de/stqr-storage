@@ -117,6 +117,9 @@ func (s *Server) parseObject(m client.Message, ws *wsSession, p principal) (*obj
 	if s.controller != nil {
 		permission := BucketRead
 		switch m.Opcode {
+		case 0x0107, client.BucketObjectList:
+			// Object identity and length are visible to log producers, not payload.
+			permission = BucketRead | BucketAppend
 		case 0x0102, 0x0103, 0x0105, 0x0108:
 			permission = BucketWrite
 		case 0x0104:
@@ -129,10 +132,16 @@ func (s *Server) parseObject(m client.Message, ws *wsSession, p principal) (*obj
 				return nil, d, err
 			}
 		}
-		if _, err := b.authorize(p, permission); err != nil {
+		if permission == BucketRead|BucketAppend {
+			var metadataErr error
+			_, permission, metadataErr = b.authorizeObjectMetadata(p)
+			if metadataErr != nil {
+				return nil, d, metadataErr
+			}
+		} else if _, err := b.authorize(p, permission); err != nil {
 			return nil, d, err
 		}
-		if err := s.checkObjectOwner(bucketID, oid, permission == BucketRead && m.Opcode != client.ObjectSubscribe); err != nil && !bucketScoped {
+		if err := s.checkObjectOwner(bucketID, oid, (permission&BucketRead != 0 || m.Opcode == 0x0107) && m.Opcode != client.ObjectSubscribe); err != nil && !bucketScoped {
 			return nil, d, err
 		}
 		patch, known := s.routingPatch(bucketID, oid)

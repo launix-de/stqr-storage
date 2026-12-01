@@ -167,8 +167,14 @@ func (s *Server) lockRequestID(ctx context.Context, id volume.ID) (func(), error
 // into payload copy/network output. Missing-local/COW recursion happens only
 // after this function unwinds every guard.
 func (b *Bucket) openSelectedRead(ctx context.Context, p principal, id volume.ObjectID) (*volume.Volume, *volume.Handle, BucketDescription, volume.Info, error) {
+	return b.openSelectedReadPermission(ctx, p, id, BucketRead)
+}
+
+// Metadata-only callers may admit APPEND without granting any payload access.
+// Every retry rechecks the same concrete permission after all guards unwind.
+func (b *Bucket) openSelectedReadPermission(ctx context.Context, p principal, id volume.ObjectID, permission BucketPermissions) (*volume.Volume, *volume.Handle, BucketDescription, volume.Info, error) {
 	for {
-		v, h, d, prior, err := b.openSelectedReadAttempt(ctx, p, id)
+		v, h, d, prior, err := b.openSelectedReadAttempt(ctx, p, id, permission)
 		var wait *metadataAdmissionWait
 		if !errors.As(err, &wait) {
 			return v, h, d, prior, err
@@ -182,7 +188,7 @@ func (b *Bucket) openSelectedRead(ctx context.Context, p principal, id volume.Ob
 		ready.Close()
 	}
 }
-func (b *Bucket) openSelectedReadAttempt(ctx context.Context, p principal, id volume.ObjectID) (*volume.Volume, *volume.Handle, BucketDescription, volume.Info, error) {
+func (b *Bucket) openSelectedReadAttempt(ctx context.Context, p principal, id volume.ObjectID, permission BucketPermissions) (*volume.Volume, *volume.Handle, BucketDescription, volume.Info, error) {
 	s := b.server
 	if s == nil {
 		return nil, nil, BucketDescription{}, volume.Info{}, fail(503, "bucket not attached")
@@ -210,7 +216,7 @@ func (b *Bucket) openSelectedReadAttempt(ctx context.Context, p principal, id vo
 			guarded = false
 		}
 	}
-	d, err := b.authorize(p, BucketRead)
+	d, err := b.authorize(p, permission)
 	if err != nil {
 		return nil, nil, d, volume.Info{}, err
 	}

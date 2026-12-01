@@ -33,6 +33,7 @@ __pycache__/
 /client/c/libstqr.a
 /client/c/libstqr.so
 /client/c/tests/integration
+/client/c/tests/fslog_protocol
 /kernel/kstqr/*.o
 /kernel/kstqr/*.ko
 /kernel/kstqr/*.mod

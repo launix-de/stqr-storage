@@ -16,8 +16,14 @@ libstqr.so: $(OBJECTS)
 	$(CC) -shared -Wl,-soname,libstqr.so -o $@ $^ $(LDLIBS)
 tests/integration: tests/integration.c libstqr.a
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) -o $@ $< libstqr.a $(LDLIBS) -pthread
-check: tests/integration
+check: tests/integration check-fslog
 	./tests/integration
 clean:
-	rm -f $(OBJECTS) libstqr.a libstqr.so tests/integration
-.PHONY: all check clean
+	rm -f $(OBJECTS) libstqr.a libstqr.so tests/integration tests/fslog_protocol
+.PHONY: all check clean check-fslog
+
+tests/fslog_protocol: tests/fslog_protocol.c src/core.c src/async.c src/posix.c include/stqr.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) -o $@ tests/fslog_protocol.c src/posix.c $(LDLIBS)
+
+check-fslog: tests/fslog_protocol
+	./tests/fslog_protocol

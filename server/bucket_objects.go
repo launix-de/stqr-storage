@@ -83,6 +83,20 @@ func (b *Bucket) authorize(p principal, permission BucketPermissions) (BucketDes
 	}
 	return d, nil
 }
+
+// authorizeObjectMetadata admits names and lengths to append-only producers.
+// A concrete permission is returned for owner-side inventory revalidation;
+// payload paths continue to require READ. Prefer READ to preserve maintenance
+// lease semantics for existing readers. Never hide a lifecycle/availability error.
+func (b *Bucket) authorizeObjectMetadata(p principal) (BucketDescription, BucketPermissions, error) {
+	d, err := b.authorize(p, BucketRead)
+	if err == nil || !errors.Is(err, ErrBucketForbidden) {
+		return d, BucketRead, err
+	}
+	d, err = b.authorize(p, BucketAppend)
+	return d, BucketAppend, err
+}
+
 func (b *Bucket) allVolumes() []*volume.Volume {
 	p := b.storageDescription().Policy
 	return b.withPinnedVolumes(b.server.placementVolumesAt(p.PlacementGroup, p.PlacementMaskVersion))
@@ -487,7 +501,11 @@ func (b *Bucket) Stat(ctx context.Context, p principal, id volume.ObjectID) (vol
 	if err := ctx.Err(); err != nil {
 		return volume.Info{}, err
 	}
-	v, h, d, info, err := b.openSelectedRead(ctx, p, id)
+	_, permission, err := b.authorizeObjectMetadata(p)
+	if err != nil {
+		return volume.Info{}, err
+	}
+	v, h, d, info, err := b.openSelectedReadPermission(ctx, p, id, permission)
 	if err == nil && v != nil {
 		info, err = h.Stat(volume.Key{Bucket: b.ID(), Object: id})
 		if err == nil {
@@ -600,8 +618,9 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 		if _, err := b.authorize(p, permission); err != nil {
 			return volume.Result{}, err
 		}
+		// Byte comparisons are a content-read oracle, even on an empty APPEND.
 		// Check before COW preparation can inspect or materialize the contents.
-		if opcode == 0x0108 {
+		if opcode == 0x0108 || opt.Compare != nil {
 			if _, err := b.authorize(p, BucketRead); err != nil {
 				return volume.Result{}, err
 			}
@@ -709,7 +728,7 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 	}
 	// Native byte comparisons require READ as well as WRITE. Revalidate after
 	// taking the mutation lock; private frontend grants retain their S3 grant.
-	if opcode == 0x0108 {
+	if opcode == 0x0108 || opt.Compare != nil {
 		if _, err := b.authorize(p, BucketRead); err != nil {
 			return volume.Result{}, err
 		}
