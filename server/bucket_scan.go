@@ -314,9 +314,14 @@ func (b *Bucket) scanPlacement(ctx context.Context, description BucketDescriptio
 // Read-only native inventory: no S3 names, no maintenance capability and no
 // lexicographic key engine. Namespace frontends interpret their own records.
 func (s *Server) executeObjectList(ctx context.Context, op *objectMutation, d *client.Decoder, p principal, runtime client.ID) ([]byte, int, error) {
-	description, err := op.bucket.authorize(p, BucketRead)
+	description, permission, err := op.bucket.authorizeObjectMetadata(p)
 	if err != nil {
 		return nil, 0, err
+	}
+	// Peer inventory carries one concrete permission, rechecked by the owner.
+	// Never delegate READ for an append-only connection.
+	if p.frontendPermission == 0 {
+		p.frontendPermission = permission
 	}
 	var after *volume.ObjectID
 	if d.Bool() {

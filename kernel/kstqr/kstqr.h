@@ -109,7 +109,8 @@ struct ks_fs {
 	u64 invalidation_generation;
 	char *url;
 	stqr_id bucket;
-	bool readonly, failed, stopping, references;
+	bool readonly, failed, stopping, references, log_format;
+	u32 log_permissions, log_uid, log_gid;
 	struct delayed_work orphan_work;
 	unsigned orphan_cursor;
 	spinlock_t orphan_wait_lock;
@@ -213,4 +214,6 @@ void ks_schedule_orphans(struct ks_fs *);
 void ks_orphan_released(struct ks_fs *, stqr_object_id);
 void ks_orphan_clear_waiting(struct ks_fs *);
 int ks_setattr(struct ks_fs *, stqr_object_id, struct iattr *);
+int ks_log_rpc(struct ks_fs *, unsigned, stqr_object_id, u64, void *, size_t,
+	       stqr_options *, void *, stqr_info *);
 #endif

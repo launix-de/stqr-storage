@@ -23,6 +23,7 @@ import (
 )
 
 type options struct {
+	format                                             string
 	uri, username, password, mountpoint                string
 	bucket                                             string
 	readonlyBucket                                     string
@@ -45,6 +46,7 @@ func parseOptions(args []string, out io.Writer) (options, error) {
 	var bucket, readonlyBucket, whitelist string
 	flags := flag.NewFlagSet("stqr-fuse", flag.ContinueOnError)
 	flags.SetOutput(out)
+	flags.StringVar(&opt.format, "format", "fs", "client filesystem format: fs or fs-log (flat object files)")
 	flags.StringVar(&opt.uri, "uri", "", "STQR node URI (http://host:7419 or ws://host:7419/api/ws)")
 	flags.StringVar(&opt.username, "username", "", "STQR username")
 	flags.StringVar(&opt.password, "password", "", "STQR password")
@@ -79,6 +81,12 @@ func parseOptions(args []string, out io.Writer) (options, error) {
 	}
 	if err := flags.Parse(args); err != nil {
 		return opt, err
+	}
+	if opt.format != "fs" && opt.format != client.FSLogFormat {
+		return opt, errors.New("format must be fs or fs-log")
+	}
+	if opt.format == client.FSLogFormat && (bucket != "" && readonlyBucket != "" || whitelist != "" || opt.fsck || archiveMode(opt) != "") {
+		return opt, errors.New("fs-log requires one bucket and a mountpoint; overlays, fsck and archive operations use fs")
 	}
 	if (archiveMode(opt) == "" && !opt.fsck && flags.NArg() != 1 || archiveMode(opt) == "" && opt.fsck && flags.NArg() > 1 || archiveMode(opt) != "" && flags.NArg() != 0) || opt.uri == "" || opt.username == "" || opt.password == "" && !opt.passwordStdin && opt.passwordFile == "" {
 		return opt, errors.New("URI, username, password and bucket name or ID are required; supply one mountpoint unless using --fsck (see --help)")
@@ -199,6 +207,9 @@ func run(ctx context.Context, opt options, out io.Writer) error {
 	}
 	startup, cancel := context.WithTimeout(ctx, opt.connectTimeout)
 	defer cancel()
+	if opt.format == client.FSLogFormat {
+		return runFSLog(ctx, startup, opt, out)
+	}
 	var conn, lower *client.Client
 	var err error
 	var lowerID client.BucketID

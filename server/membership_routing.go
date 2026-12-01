@@ -166,6 +166,12 @@ func (s *Server) lockRequestID(ctx context.Context, id volume.ID) (func(), error
 // into payload copy/network output. Missing-local/COW recursion happens only
 // after this function unwinds every guard.
 func (b *Bucket) openSelectedRead(ctx context.Context, p principal, id volume.ObjectID) (*volume.Volume, *volume.Handle, BucketDescription, volume.Info, error) {
+	return b.openSelectedReadPermission(ctx, p, id, BucketRead)
+}
+
+// Metadata-only callers may admit APPEND without granting any payload access.
+// Keep the normal read entry point above strictly READ-only.
+func (b *Bucket) openSelectedReadPermission(ctx context.Context, p principal, id volume.ObjectID, permission BucketPermissions) (*volume.Volume, *volume.Handle, BucketDescription, volume.Info, error) {
 	s := b.server
 	if s == nil {
 		return nil, nil, BucketDescription{}, volume.Info{}, fail(503, "bucket not attached")
@@ -193,7 +199,7 @@ func (b *Bucket) openSelectedRead(ctx context.Context, p principal, id volume.Ob
 			guarded = false
 		}
 	}
-	d, err := b.authorize(p, BucketRead)
+	d, err := b.authorize(p, permission)
 	if err != nil {
 		return nil, nil, d, volume.Info{}, err
 	}

@@ -19,6 +19,7 @@ static void usage(FILE *out)
           "       mount -t kstqr URI MOUNTPOINT -o bucket=NAME_OR_ID,credentials=FILE[,ro]\n"
           "Options: --timeout-ms N; --metadata-cache-bytes N (default 8388608, 0 disables).\n"
           "Overlay: --readonly-bucket LOWER_NAME_OR_ID [--whitelist paths].\n"
+          "Formats: --format fs|fs-log (default fs), or -o format=fs-log.\n"
           "Block devices: --bd [--device NAME], or -o bd[,device=NAME].\n"
           "Credentials file: username=... and password=... on separate lines, mode 0600.\n"
           "Writable filesystem mounts initialize a missing root automatically; existing roots are preserved.\n"
@@ -117,7 +118,7 @@ static int resolve(const char *url, char out[512])
 int main(int argc, char **argv)
 {
     const char *uri = NULL, *bucket = NULL, *path = NULL, *target = NULL, *timeout = "30000",
-               *cache_bytes = NULL, *lower = NULL, *whitelist = NULL, *device = NULL;
+               *format = "fs", *cache_bytes = NULL, *lower = NULL, *whitelist = NULL, *device = NULL;
     char *option_text = NULL, resolved[512];
     int lifetime = -1;
     int create = 0, readonly = 0, bd = 0, opt, fsfd = -1, cred = -1, mountfd = -1, result = 1;
@@ -134,6 +135,7 @@ int main(int argc, char **argv)
                                          {"metadata-cache-bytes", required_argument, NULL, 'm'},
                                          {"bd", no_argument, NULL, 1003},
                                          {"device", required_argument, NULL, 1004},
+                                         {"format", required_argument, NULL, 1005},
                                          {"help", no_argument, NULL, 'h'},
                                          {NULL, 0, NULL, 0}};
     while ((opt = getopt_long(argc, argv, "o:h", opts, NULL)) != -1) {
@@ -156,6 +158,9 @@ int main(int argc, char **argv)
         }
         case 1003:
             bd = 1;
+            break;
+        case 1005:
+            format = optarg;
             break;
         case 1004:
             device = optarg;
@@ -202,7 +207,9 @@ int main(int argc, char **argv)
     if (option_text) {
         char *cursor = option_text, *token;
         while ((token = strsep(&cursor, ","))) {
-            if (!strncmp(token, "bucket=", 7))
+            if (!strncmp(token, "format=", 7))
+                format = token + 7;
+            else if (!strncmp(token, "bucket=", 7))
                 bucket = token + 7;
             else if (!strncmp(token, "readonly_bucket=", 16))
                 lower = token + 16;
@@ -251,6 +258,11 @@ int main(int argc, char **argv)
         usage(stderr);
         goto out;
     }
+    if ((strcmp(format, "fs") && strcmp(format, "fs-log")) ||
+        (!strcmp(format, "fs-log") && (bd || lower || create || whitelist || lifetime >= 0))) {
+        errno = EINVAL;
+        goto fail;
+    }
     if (resolve(uri, resolved))
         goto fail;
     cred = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
@@ -273,6 +285,7 @@ int main(int argc, char **argv)
         goto fail;
     if (configure(fsfd, FSCONFIG_SET_STRING, "url", resolved, 0) ||
         configure(fsfd, FSCONFIG_SET_STRING, "bucket", bucket, 0) ||
+        configure(fsfd, FSCONFIG_SET_STRING, "format", format, 0) ||
         configure(fsfd, FSCONFIG_SET_STRING, "timeout_ms", timeout, 0) ||
         configure(fsfd, FSCONFIG_SET_FD, "credentials", NULL, cred) ||
         (bd && configure(fsfd, FSCONFIG_SET_FLAG, "bd", NULL, 0)) ||

@@ -97,3 +97,25 @@ STQR_TEST_FUSE=1 go test ./client -run '^(TestFilesystemKernelMount|TestFilesyst
 The last command mounts only fresh temporary test filesystems. It covers cached
 readonly descriptors and readonly mmap read-after-write beside a staged writer,
 ordinary close publication, and existing POSIX operations.
+
+## Flat log files
+
+```sh
+stqr-fuse --format=fs-log --uri=http://node:7419 --username=logger --password-file=/run/stqr-password --bucket=logs /mnt/logs
+```
+
+`fs-log` maps each filename directly to one bucket object. Names contain at most
+32 bytes; there are no subdirectories or hidden filesystem metadata objects.
+Use `--readonly-bucket=logs` instead of `--bucket=logs` for an explicitly readonly
+mount. The default format remains `fs`.
+
+An append-only bucket permits listing, metadata and opening files, including
+`O_RDWR`. Payload reads and interior writes are denied. `O_APPEND` uses atomic
+object APPEND; positioned writes by append-only users compare the expected EOF
+inside that operation. Creating an empty file also uses APPEND. Opening with
+`O_TRUNC` succeeds for an append-only user only while the file remains empty.
+Ordinary writes and close do not sync; `fsync`, `fdatasync` and `O_SYNC` do.
+
+Modes, owners and timestamps are synthesized for the mount rather than stored.
+Directory creation, rename, links and persistent attribute changes are not
+supported. Tar/fsck operations and overlays use the normal `fs` format.
