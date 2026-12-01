@@ -229,7 +229,7 @@ func (s *Server) invalidateBucketConnections(b *Bucket, d BucketDescription) {
 		} else {
 			for _, g := range d.Grants {
 				if g.UserID == ws.principal.User.ID {
-					permissions = g.Permissions
+					permissions = g.Permissions.effective()
 					break
 				}
 			}

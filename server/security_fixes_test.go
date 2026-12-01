@@ -25,7 +25,9 @@ func TestSecurityNativeCASRequiresRead(t *testing.T) {
 		t.Fatal(err)
 	}
 	d := b.Describe()
-	d.Grants = []BucketGrant{{UserID: user.ID, Permissions: BucketWrite}}
+	// WRITE implies READ, so the remaining grants without READ are
+	// append-only and delete-only ones. They never observe comparison results.
+	d.Grants = []BucketGrant{{UserID: user.ID, Permissions: BucketAppend | BucketDelete}}
 	if _, err := s.buckets.Save(d, d.Revision); err != nil {
 		t.Fatal(err)
 	}
