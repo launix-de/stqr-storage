@@ -12,7 +12,10 @@ import (
 // of the durable checkpoint is touched until the complete group has a synced redo
 // image. The temporary WAL region is free in both the old and new checkpoints and
 // is excluded from every allocation while the group is open.
-const deferredPageLimit = (4 << 20) / PageSize
+// Retained (partial or protected) pages per accepted group. Fresh payload is
+// written in place and never counts; 16 MiB keeps every write below 8 MiB
+// acceptable even when it rewrites durable bytes in place.
+const deferredPageLimit = (16 << 20) / PageSize
 const deferredJournalBytes = 8 * PageSize // start small; grow for protected redo only
 
 type deferredGroup struct {
@@ -83,6 +86,49 @@ func (v *Volume) endStaging() {
 	}
 }
 
+// directPage reports whether a staged full page may go straight to its final
+// volume location instead of RAM. The page must be wholly free in the durable
+// image and untouched by every earlier mutation of this accepted group: then it
+// is free or reserved by the current transaction, so neither a crash nor an
+// aborted transaction can expose the bytes. No running checkpoint may depend on
+// it, and the redo journal or a relocation in progress are never targets.
+// Checkpoints sync direct pages before their anchor.
+func (v *Volume) directPage(off uint64) (bool, error) {
+	g := v.deferred
+	if g == nil || v.fence != nil || v.checkpointing || v.overlay != nil || v.sb.Moving || off%PageSize != 0 || off < treeStart || off+PageSize > v.limit {
+		return false, nil
+	}
+	if overlap(allocation{off, PageSize, false}, g.journal) {
+		return false, nil
+	}
+	if flag, err := g.store.flag(off); err != nil || flag != 0 {
+		return false, err
+	}
+	return g.baselineFree(v, off, PageSize)
+}
+
+// stagePage records one full page image: written in place when directPage
+// allows it, otherwise retained (bounded) until the checkpoint.
+func (v *Volume) stagePage(p []byte, off uint64) error {
+	direct, err := v.directPage(off)
+	if err != nil {
+		return err
+	}
+	if direct {
+		if err = v.rawWrite(p, off); err != nil {
+			return err
+		}
+		return v.stageStore.put(off, nil, dirtyDirect)
+	}
+	if err = v.stageStore.put(off, p, dirtyFree); err != nil {
+		if errors.Is(err, ErrBusy) {
+			return ErrWritebackPressure
+		}
+		return err
+	}
+	return nil
+}
+
 // stageOwnedPage consumes a final, private full-page image. The caller must
 // retain only read-only references afterward: staging and the accepted group
 // may keep this slice without copying it. In particular this is never used for
@@ -92,18 +138,29 @@ func (v *Volume) stageOwnedPage(p []byte, off uint64) error {
 	if off%PageSize != 0 || len(p) != PageSize || off >= v.limit {
 		return ErrCorrupt
 	}
-	if err := v.stageStore.put(off, p, 1); err != nil {
-		if errors.Is(err, ErrBusy) {
-			return ErrWritebackPressure
-		}
-		return err
-	}
-	return nil
+	return v.stagePage(p, off)
 }
 
 func (v *Volume) stageWrite(b []byte, off uint64) error {
 	for len(b) > 0 {
 		page, at := off/PageSize*PageSize, off%PageSize
+		n := min(len(b), PageSize-int(at))
+		if at == 0 && n == PageSize {
+			// Full caller pages never need a private RAM copy when direct.
+			if direct, err := v.directPage(page); err != nil {
+				return err
+			} else if direct {
+				if err = v.rawWrite(b[:PageSize], page); err != nil {
+					return err
+				}
+				if err = v.stageStore.put(page, nil, dirtyDirect); err != nil {
+					return err
+				}
+				off += PageSize
+				b = b[PageSize:]
+				continue
+			}
+		}
 		p, ok, err := v.stageStore.get(page)
 		if err != nil {
 			return err
@@ -114,12 +171,8 @@ func (v *Volume) stageWrite(b []byte, off uint64) error {
 				return err
 			}
 		}
-		n := min(len(b), PageSize-int(at))
 		copy(p[at:], b[:n])
-		if err = v.stageStore.put(page, p, 1); err != nil {
-			if err == ErrBusy {
-				return ErrWritebackPressure
-			}
+		if err = v.stagePage(p, page); err != nil {
 			return err
 		}
 		off += uint64(n)
@@ -310,7 +363,7 @@ func (v *Volume) flushDeferredIO() error {
 	}
 	// The private redo spool is bounded in RAM and never synced itself. Only
 	// explicit Sync reaches this function; all recovery authority stays on-volume.
-	payload := &encodedSpool{noSpill: v.sb.Identity.Class == RAM || v.sb.Identity.Class == RAMCache}
+	payload := &encodedSpool{}
 	defer payload.Close()
 	digest := sha256.New()
 	writer := io.MultiWriter(payload, digest)
@@ -324,10 +377,13 @@ func (v *Volume) flushDeferredIO() error {
 	}
 	var protected uint64
 	err = g.store.eachSorted(func(off uint64, flag byte, page []byte) error {
-		if flag == 1 {
+		if flag == dirtyDirect {
+			return nil // already at its final location; the fence below syncs it
+		}
+		if flag == dirtyFree {
 			return v.rawWrite(page[:min(uint64(PageSize), v.limit-off)], off)
 		}
-		if flag != 2 || off < treeStart {
+		if flag != dirtyProtected || off < treeStart {
 			return ErrCorrupt
 		}
 		protected++

@@ -121,7 +121,7 @@ func TestUploadFrameAdmissionBackpressure(t *testing.T) {
 			case <-time.After(time.Second):
 				t.Fatal("release did not wake receiver")
 			}
-			if ws.pendingUploadFrames != limit || ws.pendingUploadFrameBytes != limit*bytes {
+			if count, pending := ws.uploadFrames.usage(); count != limit || pending != limit*bytes {
 				t.Fatal("incorrect accounting")
 			}
 			blocked := make(chan bool, 1)
@@ -179,9 +179,7 @@ func TestUploadFrameBudgetIncludesWaitingCallbacks(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("waiting callbacks did not stop on disconnect")
 	}
-	ws.frameMu.Lock()
-	defer ws.frameMu.Unlock()
-	if ws.pendingUploadFrames != 0 || ws.pendingUploadFrameBytes != 0 {
+	if count, pending := ws.uploadFrames.usage(); count != 0 || pending != 0 {
 		t.Fatal("callback reservations leaked")
 	}
 }

@@ -90,14 +90,10 @@ func (t *transaction) spillPages() error {
 		return nil
 	}
 	if t.v.staging != nil {
-		if t.acceptedPages == nil {
-			t.acceptedPages = newDirtyStore(deferredPageLimit, t.sb.Identity.Class == RAM || t.sb.Identity.Class == RAMCache)
-		}
+		// Hand owned pages to the private staging layer early: fresh pages go
+		// in place, the rest stay bounded there. Later edits reread them.
 		for off, page := range t.pages {
-			if err := t.acceptedPages.put(off, page, 1); err != nil {
-				if errors.Is(err, ErrBusy) {
-					return ErrWritebackPressure
-				}
+			if err := t.v.stageOwnedPage(page, off); err != nil {
 				return err
 			}
 			delete(t.pages, off)
@@ -105,7 +101,7 @@ func (t *transaction) spillPages() error {
 		return nil
 	}
 	if t.spool == nil {
-		t.spool = &encodedSpool{noSpill: t.sb.Identity.Class == RAM || t.sb.Identity.Class == RAMCache}
+		t.spool = &encodedSpool{}
 		t.spilled = map[uint64]int64{}
 	}
 	for off, b := range t.pages {
@@ -647,7 +643,7 @@ func (t *transaction) commitReserved(useGuaranteed bool, allowance, guaranteedAl
 		offsets = append(offsets, off)
 	}
 	sort.Slice(offsets, func(i, j int) bool { return offsets[i] < offsets[j] })
-	payload := &encodedSpool{noSpill: t.sb.Identity.Class == RAM || t.sb.Identity.Class == RAMCache}
+	payload := &encodedSpool{}
 	defer payload.Close()
 	digest := sha256.New()
 	writer := io.MultiWriter(payload, digest)
@@ -831,7 +827,7 @@ func recoverWAL(dev VolumeIO, s Superblock) (Superblock, error) {
 	if length > uint64(size)*2 || length < PageSize+8 {
 		return s, ErrCorrupt
 	}
-	payload := &encodedSpool{noSpill: s.Identity.Class == RAM}
+	payload := &encodedSpool{}
 	defer payload.Close()
 	digest := sha256.New()
 	off := diskOrder.Uint64(anchor[16:])

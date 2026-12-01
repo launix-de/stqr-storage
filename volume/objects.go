@@ -621,7 +621,7 @@ func (v *Volume) mutateCore(op uint8, k Key, offset, length uint64, src io.Reade
 		}
 		return result, nil
 	}
-	if replace && reusableReplacement(old, codec, length) {
+	if replace && reusableReplacement(old, codec, length) && v.staging == nil {
 		if e = t.writeRange(o, 0, length, reader, codec); e != nil {
 			return Result{}, e
 		}
@@ -712,6 +712,9 @@ func (v *Volume) mutateCore(op uint8, k Key, offset, length uint64, src io.Reade
 	return result, nil
 }
 
+// Accepted whole replacements never reuse the old allocation: the new payload
+// gets a fresh reservation written in place, and the same publication releases
+// the old bytes. Reuse would turn the overwrite into retained redo pages.
 // Reuse independently owned payload allocations under the volume write lock.
 // Compressed chunks stay at their address when their new encoding fits.
 // Whole RAW PUT/CAS represents one packed payload, not an append arena. Reuse

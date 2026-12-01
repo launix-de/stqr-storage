@@ -68,7 +68,7 @@ func (v *Volume) writeOptionalWriteback(token ID) (WritebackFact, error) {
 	var protected, free uint64
 	if err = g.store.eachSorted(func(_ uint64, flag byte, _ []byte) error {
 		switch flag {
-		case 1:
+		case dirtyFree, dirtyDirect:
 			free++
 		case 2:
 			protected++
@@ -123,11 +123,17 @@ func (v *Volume) writeOptionalWriteback(token ID) (WritebackFact, error) {
 		return fact, err
 	}
 	if err = g.store.eachSorted(func(off uint64, flag byte, page []byte) error {
-		if flag != 1 {
+		if flag != dirtyFree && flag != dirtyDirect {
 			return nil
 		}
 		n := min(uint64(PageSize), v.limit-off)
-		if e := v.rawWrite(page[:n], off); e != nil {
+		if flag == dirtyDirect {
+			// Already in place: witness the device bytes the cut references.
+			page = make([]byte, PageSize)
+			if e := readFullAt(v.dev, page[:n], off); e != nil {
+				return e
+			}
+		} else if e := v.rawWrite(page[:n], off); e != nil {
 			return e
 		}
 		diskOrder.PutUint64(address[:], off)
@@ -315,14 +321,14 @@ func (v *Volume) restoreOptionalCandidate(anchor []byte) (err error) {
 				return ErrCorrupt
 			}
 			page := make([]byte, PageSize)
-			flag := byte(2)
+			flag := dirtyProtected
 			if which == 0 {
 				if _, err = payload.ReadAt(page, pos); err != nil {
 					return err
 				}
 				pos += PageSize
 			} else {
-				flag = 1
+				flag = dirtyDirect
 				var want [32]byte
 				if _, err = payload.ReadAt(want[:], pos); err != nil {
 					return err
@@ -342,6 +348,8 @@ func (v *Volume) restoreOptionalCandidate(anchor []byte) (err error) {
 				if !ok {
 					return ErrCorrupt
 				}
+				// Authenticated and already in place: keep only its address.
+				page = nil
 			}
 			if err = g.store.put(off, page, flag); err != nil {
 				return err
@@ -427,7 +435,7 @@ func (v *Volume) writebackAccountingSnapshotBytes(all, owned map[ID]bucketAlloca
 // or object traversal is needed; every possible owned map is a subset of all.
 func (v *Volume) reserveWritebackAccountingRows(additional int) error {
 	g := v.deferred
-	if g == nil || g.store.noSpill {
+	if g == nil || g.store.ram {
 		return nil
 	}
 	bytes := v.projectedWritebackAccountingBytes(v.accounting, v.owned)
@@ -444,7 +452,7 @@ func (v *Volume) reserveWritebackAccountingRows(additional int) error {
 }
 func (v *Volume) reserveWritebackAccountingBytes(bytes uint64) error {
 	g := v.deferred
-	if g == nil || g.store.noSpill || bytes == 0 {
+	if g == nil || g.store.ram || bytes == 0 {
 		return nil
 	}
 	t := v.transaction()

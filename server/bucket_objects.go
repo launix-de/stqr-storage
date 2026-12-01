@@ -465,6 +465,13 @@ func (b *Bucket) Stat(ctx context.Context, p principal, id volume.ObjectID) (vol
 	}
 	return info, b.absenceError(id, info, err)
 }
+
+// A byte predicate answers whether stored bytes equal caller-chosen bytes. CAS
+// always compares; any other mutation compares when it carries one. Without READ
+// an APPEND- or DELETE-only grant could read objects through 412 vs success.
+func mutationComparesContent(opcode uint16, opt volume.Options) bool {
+	return opcode == 0x0108 || opt.Compare != nil
+}
 func (b *Bucket) mutateUnmetered(ctx context.Context, p principal, id volume.ObjectID, opcode uint16, offset, length uint64, src io.Reader, expected []byte, opt volume.Options) (volume.Result, error) {
 	// This is a cooperative local-work budget, never a timer-driven unlock in
 	// the middle of an atomic storage transaction. Caller IO was staged first.
@@ -543,7 +550,7 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 			return volume.Result{}, err
 		}
 		// Check before COW preparation can inspect or materialize the contents.
-		if opcode == 0x0108 {
+		if mutationComparesContent(opcode, opt) {
 			if _, err := b.authorize(p, BucketRead); err != nil {
 				return volume.Result{}, err
 			}
@@ -651,7 +658,7 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 	}
 	// Native byte comparisons require READ as well as WRITE. Revalidate after
 	// taking the mutation lock; private frontend grants retain their S3 grant.
-	if opcode == 0x0108 {
+	if mutationComparesContent(opcode, opt) {
 		if _, err := b.authorize(p, BucketRead); err != nil {
 			return volume.Result{}, err
 		}

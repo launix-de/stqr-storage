@@ -5,10 +5,26 @@ import (
 	"bytes"
 	"errors"
 	"io"
-	"os"
 	"testing"
 )
 
+// directPages counts accepted pages already written in place (no RAM copy).
+func directPages(t *testing.T, s *dirtyStore) int {
+	t.Helper()
+	n := 0
+	if err := s.each(func(_ uint64, flag byte, p []byte) error {
+		if flag == dirtyDirect {
+			if p != nil {
+				t.Fatal("direct page retained RAM")
+			}
+			n++
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
 func fragmentedAcceptedFixture(t *testing.T) (*Volume, *MemoryIO, Key, []byte) {
 	t.Helper()
 	v, d := memoryVolume(t, 64<<20)
@@ -55,7 +71,7 @@ func TestAcceptedSpillFragmentedGrowingCASNeedsOnlyExplicitSync(t *testing.T) {
 		expected = next
 	}
 	after := v.IOStats()
-	if after.SyncOps != before.SyncOps || after.WriteOps != before.WriteOps {
+	if after.SyncOps != before.SyncOps {
 		t.Fatal("fragmentation forced unsolicited durability", before, after)
 	}
 	mustGet(t, v, key, expected)
@@ -90,12 +106,14 @@ func TestAcceptedSpillOversizedReadAfterWriteAndCloseWithoutSync(t *testing.T) {
 			if _, err = testPut(v, key, payload, Options{Accepted: true}); err != nil {
 				t.Fatal(err)
 			}
-			if v.deferred.store.data == nil || len(v.deferred.pages) > deferredPageLimit || len(v.deferred.store.flags) > deferredPageLimit {
-				t.Fatal("oversized accepted write did not use bounded spill")
+			// Payload goes straight to free volume space: no RAM copy, no file,
+			// no Sync. Only partial/protected pages stay in bounded RAM.
+			if v.deferred.store.held > deferredPageLimit || directPages(t, v.deferred.store) < len(payload)/PageSize-2 {
+				t.Fatal("oversized accepted write was buffered instead of written in place", v.deferred.store.held)
 			}
 			mustGet(t, v, key, payload)
-			if got := v.IOStats(); got.SyncOps != before.SyncOps || got.WriteOps != before.WriteOps {
-				t.Fatal("oversized write reached durability backend", before, got)
+			if got := v.IOStats(); got.SyncOps != before.SyncOps {
+				t.Fatal("oversized write requested durability", before, got)
 			}
 			recovered, err := Open(d.crash(), OpenOptions{})
 			if err != nil {
@@ -139,13 +157,14 @@ func TestAcceptedSpillDynamicRedoAndBackpressure(t *testing.T) {
 	}
 	replacement := bytes.Repeat([]byte("b"), len(payload))
 	before := v.IOStats()
-	if _, err = testPut(v, key, replacement, Options{Accepted: true}); err != nil {
+	// A ranged rewrite of durable bytes stays in place: those pages need redo.
+	if _, err = testPutRange(v, key, 0, replacement, Options{Accepted: true}); err != nil {
 		t.Fatal("ample safe space must grow beyond initial8MiB redo", err)
 	}
 	if v.deferred.journal.n <= 8<<20 {
 		t.Fatal("redo reservation did not grow")
 	}
-	if got := v.IOStats(); got.SyncOps != before.SyncOps || got.WriteOps != before.WriteOps {
+	if got := v.IOStats(); got.SyncOps != before.SyncOps {
 		t.Fatal("redo growth Sync", got)
 	}
 	if err = v.Sync(); err != nil {
@@ -157,21 +176,38 @@ func TestAcceptedSpillDynamicRedoAndBackpressure(t *testing.T) {
 	}
 	mustGet(t, recovered, key, replacement)
 }
-func TestAcceptedSpillRAMBackpressureDoesNotCreateFilesOrSync(t *testing.T) {
+func TestAcceptedSpillRAMWritesInPlaceWithoutCopiesOrSync(t *testing.T) {
 	v, _ := memoryVolume(t, 32<<20)
 	key := testKey(1)
 	if _, err := testPut(v, key, []byte("keep"), Options{Accepted: true}); err != nil {
 		t.Fatal(err)
 	}
 	before := v.IOStats()
-	_, err := testPut(v, key, bytes.Repeat([]byte("z"), 8<<20), Options{Accepted: true})
-	if !errors.Is(err, ErrBusy) {
-		t.Fatal("RAM oversized write should report bounded backpressure", err)
+	payload := bytes.Repeat([]byte("z"), 8<<20)
+	if _, err := testPut(v, key, payload, Options{Accepted: true}); err != nil {
+		t.Fatal("in-place RAM payload needs no staging budget", err)
 	}
-	mustGet(t, v, key, []byte("keep"))
-	if v.deferred.store.data != nil || v.IOStats().SyncOps != before.SyncOps {
-		t.Fatal("RAM write spilled/synced")
+	mustGet(t, v, key, payload)
+	if v.deferred.store.held > deferredPageLimit || v.IOStats().SyncOps != before.SyncOps {
+		t.Fatal("RAM write buffered/synced", v.deferred.store.held)
 	}
+	// Rewriting durable bytes in place needs retained redo pages. That budget
+	// stays bounded: exhausting it is backpressure, never a spill.
+	durable := bytes.Repeat([]byte("d"), 3*PageSize)
+	if _, err := testPut(v, testKey(2), durable, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	v.mu.Lock()
+	if err := v.beginDeferred(); err != nil {
+		t.Fatal(err)
+	}
+	v.deferred.store.limit = v.deferred.store.held
+	v.mu.Unlock()
+	if _, err := testCAS(v, testKey(2), PageSize, []byte("dd"), []byte("EE"), Options{Accepted: true}); !errors.Is(err, ErrBusy) {
+		t.Fatal("exhausted retained budget did not backpressure", err)
+	}
+	mustGet(t, v, key, payload)
+	mustGet(t, v, testKey(2), durable)
 }
 func TestAcceptedSpillMetadataAndInputFailureDoNotSync(t *testing.T) {
 	d := newCrash(16 << 20)
@@ -199,7 +235,7 @@ func TestAcceptedSpillMetadataAndInputFailureDoNotSync(t *testing.T) {
 	}
 	h.Close()
 	mustGet(t, v, key, []byte("bytes"))
-	if got := v.IOStats(); got.SyncOps != before.SyncOps || got.WriteOps != before.WriteOps {
+	if got := v.IOStats(); got.SyncOps != before.SyncOps {
 		t.Fatal("metadata/failure implicitly synced", got)
 	}
 }
@@ -207,20 +243,43 @@ func TestAcceptedSpillDirtyIndexIsBoundedAndSorted(t *testing.T) {
 	s := newDirtyStore(4, false)
 	defer s.close()
 	for i := 200; i >= 0; i-- {
-		if err := s.put(uint64(i)*PageSize, bytes.Repeat([]byte{byte(i)}, PageSize), 1); err != nil {
+		// Direct pages keep only their address and never consume retained RAM.
+		if err := s.put(uint64(i)*PageSize, nil, dirtyDirect); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if len(s.pages) > 4 || len(s.flags) > 4 || s.count != 201 {
-		t.Fatal("unbounded index", len(s.pages), len(s.flags), s.count)
+	for i := uint64(0); i < 4; i++ {
+		if err := s.put((300+i)*PageSize, bytes.Repeat([]byte{byte(i)}, PageSize), dirtyFree); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.put(400*PageSize, make([]byte, PageSize), dirtyProtected); !errors.Is(err, ErrBusy) {
+		t.Fatal("retained RAM is unbounded", err)
+	}
+	if s.held != 4 || s.count != 205 {
+		t.Fatal("incorrect accounting", s.held, s.count)
 	}
 	for i := 0; i < 300; i++ {
-		if err := s.put(0, bytes.Repeat([]byte("q"), PageSize), 1); err != nil {
+		if err := s.put(300*PageSize, bytes.Repeat([]byte("q"), PageSize), dirtyFree); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if s.count != 201 {
+	if s.count != 205 || s.held != 4 {
 		t.Fatal("overwriting a hot page grew the dirty index")
+	}
+	// A retained free page may be written in place later, releasing its RAM.
+	if err := s.put(300*PageSize, nil, dirtyDirect); err != nil || s.held != 3 {
+		t.Fatal("direct rewrite kept RAM", s.held, err)
+	}
+	if err := s.put(PageSize, make([]byte, PageSize), dirtyProtected); !errors.Is(err, ErrCorrupt) {
+		t.Fatal("baseline class changed", err)
+	}
+	s = newDirtyStore(4, false)
+	defer s.close()
+	for i := 200; i >= 0; i-- {
+		if err := s.put(uint64(i)*PageSize, nil, dirtyDirect); err != nil {
+			t.Fatal(err)
+		}
 	}
 	last := uint64(0)
 	count := 0
@@ -237,12 +296,6 @@ func TestAcceptedSpillDirtyIndexIsBoundedAndSorted(t *testing.T) {
 	if count != 201 {
 		t.Fatal(count)
 	}
-	for _, f := range []*os.File{s.data, s.index, s.log} {
-		st, err := f.Stat()
-		if err != nil || st.Mode().Perm() != 0600 {
-			t.Fatal("spill permissions", st, err)
-		}
-	}
 }
 
 func TestAcceptedSpillCrashAtEveryExplicitCheckpointStep(t *testing.T) {
@@ -257,6 +310,17 @@ func TestAcceptedSpillCrashAtEveryExplicitCheckpointStep(t *testing.T) {
 	if _, err = testPut(v, key, old, Options{}); err != nil {
 		t.Fatal(err)
 	}
+	// Ranged edits of a durable object remain protected redo pages, so the
+	// checkpoint still crosses its journal, anchor and in-place fault points.
+	ranged := testKey(2)
+	durable := bytes.Repeat([]byte("d"), 64<<10)
+	if _, err = testPut(v, ranged, durable, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	edited := bytes.Clone(durable)
+	for page := 0; page < 16; page++ {
+		copy(edited[page*PageSize+7:], "EE")
+	}
 	for _, through := range []bool{false, true} {
 		for _, persist := range []bool{false, true} {
 			failures := 0
@@ -266,21 +330,29 @@ func TestAcceptedSpillCrashAtEveryExplicitCheckpointStep(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				w.mu.Lock()
-				if err = w.beginDeferred(); err != nil {
-					t.Fatal(err)
-				}
-				w.deferred.store.limit = 2
-				w.mu.Unlock()
+				syncs := w.IOStats().SyncOps
 				if _, err = testPut(w, key, next, Options{Accepted: true}); err != nil {
 					t.Fatal(err)
 				}
-				if w.deferred.store.data == nil {
-					t.Fatal("fault test did not enter private spill path")
+				if directPages(t, w.deferred.store) == 0 {
+					t.Fatal("fault test did not write payload in place")
 				}
-				if d.steps != 0 {
-					t.Fatal("accepted preparation wrote/synced backend", d.steps)
+				for page := 0; page < 16; page++ {
+					if _, err = testCAS(w, ranged, uint64(page*PageSize+7), []byte("dd"), []byte("EE"), Options{Accepted: true}); err != nil {
+						t.Fatal(err)
+					}
 				}
+				if w.IOStats().SyncOps != syncs {
+					t.Fatal("accepted preparation synced backend")
+				}
+				// Unsynced in-place payload must not survive as a confirmed image.
+				if early, err := Open(d.crash(), OpenOptions{}); err != nil {
+					t.Fatal(err)
+				} else {
+					mustGet(t, early, key, old)
+					early.Close()
+				}
+				d.steps = 0
 				d.fail = step
 				d.writeThrough = through
 				d.persistFailedSync = persist
@@ -302,6 +374,12 @@ func TestAcceptedSpillCrashAtEveryExplicitCheckpointStep(t *testing.T) {
 				if !bytes.Equal(got, old) && !bytes.Equal(got, next) || commitErr == nil && !bytes.Equal(got, next) {
 					t.Fatalf("step=%d mixed or lost confirmed image", step)
 				}
+				// Both objects belong to one accepted group: all or nothing.
+				want := durable
+				if bytes.Equal(got, next) {
+					want = edited
+				}
+				mustGet(t, recovered, ranged, want)
 				w.Close()
 				recovered.Close()
 				if commitErr == nil {
@@ -328,19 +406,22 @@ func TestAcceptedSpillFailureFencesWithoutSync(t *testing.T) {
 	if _, err = testPut(v, key, payload, Options{Accepted: true}); err != nil {
 		t.Fatal(err)
 	}
-	if v.deferred.store.data == nil {
-		t.Fatal("missing private spill")
+	if directPages(t, v.deferred.store) == 0 {
+		t.Fatal("payload was not written in place")
 	}
-	// A failed private-cache eviction is an ambiguous volatile publication and
+	// A failed in-place payload write is an ambiguous volatile publication and
 	// fences this instance. It cannot Sync accepted bytes to repair the failure.
-	v.deferred.store.data.Close()
+	d.steps, d.fail = 0, 1
 	before := v.IOStats()
-	_, err = testPut(v, testKey(9), []byte("must not publish"), Options{Accepted: true})
+	_, err = testPut(v, testKey(9), bytes.Repeat([]byte("must not publish"), 1<<16), Options{Accepted: true})
 	if !errors.Is(err, ErrRecovery) {
-		t.Fatal("private spill write failure not fenced", err)
+		t.Fatal("in-place write failure not fenced", err)
 	}
-	if after := v.IOStats(); after.SyncOps != before.SyncOps || after.WriteOps != before.WriteOps {
-		t.Fatal("spill failure forced durable fallback", before, after)
+	if _, err = testPut(v, testKey(10), []byte("later"), Options{Accepted: true}); !errors.Is(err, ErrRecovery) {
+		t.Fatal("fenced instance accepted another write", err)
+	}
+	if after := v.IOStats(); after.SyncOps != before.SyncOps {
+		t.Fatal("write failure forced durable fallback", before, after)
 	}
 	recovered, err := Open(d.crash(), OpenOptions{})
 	if err != nil {
@@ -373,7 +454,7 @@ func TestAcceptedSpillNoSafeRedoBackpressuresBeforePublication(t *testing.T) {
 		t.Fatal("rejected overwrite published metadata")
 	}
 	mustGet(t, v, key, old)
-	if after := v.IOStats(); after.SyncOps != before.SyncOps || after.WriteOps != before.WriteOps {
+	if after := v.IOStats(); after.SyncOps != before.SyncOps {
 		t.Fatal("redo pressure forced Sync", after)
 	}
 	v.Close()
@@ -395,7 +476,6 @@ func TestAcceptedSpillReadersAndLaterTailDuringExplicitFence(t *testing.T) {
 	if err = v.beginDeferred(); err != nil {
 		t.Fatal(err)
 	}
-	v.deferred.store.limit = 2
 	v.mu.Unlock()
 	if _, err = testPut(v, key, next, Options{Accepted: true}); err != nil {
 		t.Fatal(err)
@@ -431,45 +511,36 @@ func TestAcceptedSpillReadersAndLaterTailDuringExplicitFence(t *testing.T) {
 	}
 }
 
+// Retained pages never move to a temporary file. A poisoned store stays
+// poisoned: an inconsistent class change cannot be followed by silent reuse.
 func TestAcceptedSpillInitialMigrationFailureNeverReusesPartialIndex(t *testing.T) {
 	s := newDirtyStore(2, false)
 	defer s.close()
 	old := bytes.Repeat([]byte("old"), PageSize/3+1)[:PageSize]
 	for _, off := range []uint64{PageSize, 2 * PageSize} {
-		if err := s.put(off, old, 2); err != nil {
+		if err := s.put(off, old, dirtyProtected); err != nil {
 			t.Fatal(err)
 		}
 	}
-	calls := 0
-	s.createTemp = func() (*os.File, error) {
-		calls++
-		f, err := os.CreateTemp(t.TempDir(), "initial-spill-*")
-		if err != nil {
-			return nil, err
-		}
-		if calls == 3 {
-			name := f.Name()
-			f.Close()
-			return os.Open(name)
-		}
-		return f, nil
+	if err := s.put(3*PageSize, old, dirtyProtected); !errors.Is(err, ErrBusy) {
+		t.Fatal("bounded store spilled instead of backpressure", err)
 	}
-	if err := s.put(3*PageSize, old, 2); err == nil {
-		t.Fatal("read-only spill log did not fail")
+	if p, ok, err := s.get(PageSize); err != nil || !ok || !bytes.Equal(p, old) {
+		t.Fatal("backpressure lost a retained page", ok, err)
 	}
-	data, _ := s.data.Stat()
-	index, _ := s.index.Stat()
-	log, _ := s.log.Stat()
-	if data.Size() == 0 || index.Size() == 0 || log.Size() != 0 {
-		t.Fatal("did not reach partial initial data/index migration", data.Size(), index.Size(), log.Size())
+	if err := s.put(PageSize, nil, dirtyDirect); !errors.Is(err, ErrCorrupt) {
+		t.Fatal("protected page became direct", err)
 	}
 	if p, ok, err := s.get(PageSize); err == nil || p != nil || ok {
-		t.Fatal("half-indexed spill looked usable", ok, err)
+		t.Fatal("poisoned store looked usable", ok, err)
 	}
-	if err := s.put(4*PageSize, old, 2); err == nil {
-		t.Fatal("poisoned spill reused")
+	if err := s.put(4*PageSize, nil, dirtyDirect); err == nil {
+		t.Fatal("poisoned store reused")
 	}
 }
+
+// Exhausting retained RAM rejects the new mutation before its publication; the
+// earlier accepted image stays readable and nothing is synced or fenced.
 func TestAcceptedSpillPartialParentMergeIsFenced(t *testing.T) {
 	d := newCrash(8 << 20)
 	v, err := Format(d, FormatOptions{Class: SSD})
@@ -485,64 +556,56 @@ func TestAcceptedSpillPartialParentMergeIsFenced(t *testing.T) {
 		t.Fatal(err)
 	}
 	group := v.deferred
-	group.store.limit = len(group.store.pages)
-	calls := 0
-	group.store.createTemp = func() (*os.File, error) {
-		calls++
-		f, e := os.CreateTemp(t.TempDir(), "parent-merge-*")
-		if e != nil {
-			return nil, e
-		}
-		if calls == 3 {
-			name := f.Name()
-			f.Close()
-			return os.Open(name)
-		}
-		return f, nil
-	}
+	group.store.limit = group.store.held
 	before := v.IOStats()
 	generation := v.Header().Generation
 	_, err = testPut(v, testKey(77), []byte("new object"), Options{Accepted: true})
-	if !errors.Is(err, ErrRecovery) {
-		t.Fatal("partially indexed parent was not fenced", err)
+	if !errors.Is(err, ErrWritebackPressure) {
+		t.Fatal("exhausted retained RAM was not backpressure", err)
 	}
 	if v.Header().Generation != generation {
-		t.Fatal("failed parent merge published generation")
+		t.Fatal("rejected merge published generation")
 	}
-	if _, _, err = testGet(v, key); !errors.Is(err, ErrRecovery) {
-		t.Fatal("previous accepted bytes silently became zero/readable through poisoned spill", err)
+	mustGet(t, v, key, accepted)
+	if after := v.IOStats(); after.SyncOps != before.SyncOps {
+		t.Fatal("pressure forced Sync", after)
 	}
-	if after := v.IOStats(); after.SyncOps != before.SyncOps || after.WriteOps != before.WriteOps {
-		t.Fatal("failure forced Sync", after)
+	if err = v.Sync(); err != nil {
+		t.Fatal(err)
 	}
 	v.Close()
 	recovered, err := Open(d.crash(), OpenOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	mustGet(t, recovered, key, []byte("durable old"))
+	mustGet(t, recovered, key, accepted)
 }
+
 func TestAcceptedSpillExternalMergePassesAreBounded(t *testing.T) {
-	s := newDirtyStore(2, false)
-	s.sortRun = 3
+	s := newDirtyStore(3, false)
 	defer s.close()
 	for i := 200; i >= 0; i-- {
-		if err := s.put(uint64(i)*PageSize, make([]byte, PageSize), 1); err != nil {
+		var page []byte
+		flag := dirtyDirect
+		if i%100 == 0 {
+			page, flag = make([]byte, PageSize), dirtyFree
+		}
+		if err := s.put(uint64(i)*PageSize, page, flag); err != nil {
 			t.Fatal(err)
 		}
 	}
 	count := 0
-	if err := s.eachSorted(func(off uint64, _ byte, _ []byte) error {
-		if off != uint64(count)*PageSize {
-			t.Fatal("multi-pass merge lost ordering", off, count)
+	if err := s.eachSorted(func(off uint64, flag byte, p []byte) error {
+		if off != uint64(count)*PageSize || (flag == dirtyDirect) != (p == nil) {
+			t.Fatal("sorted iteration lost ordering or page class", off, count)
 		}
 		count++
 		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if count != 201 || len(s.pages) > 2 || len(s.flags) > 2 {
-		t.Fatal("external merge changed memory/directory bound", count)
+	if count != 201 || s.held != 3 {
+		t.Fatal("iteration changed memory bound", count, s.held)
 	}
 }
 
@@ -570,7 +633,7 @@ func TestAcceptedSpillFullVolumeDeleteUsesScratchWithoutSync(t *testing.T) {
 	if err != nil {
 		t.Fatal("full accepted delete should use fixed scratch", err)
 	}
-	if got := v.IOStats(); got.SyncOps != before.SyncOps || got.WriteOps != before.WriteOps {
+	if got := v.IOStats(); got.SyncOps != before.SyncOps {
 		t.Fatal("accepted delete synced/wrote backend", before, got)
 	}
 	old, err := Open(d.crash(), OpenOptions{})

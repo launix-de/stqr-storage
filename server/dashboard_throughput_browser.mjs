@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import {createRequire} from 'node:module';
+import {mkdir} from 'node:fs/promises';
+import {join} from 'node:path';
 const require=createRequire(import.meta.url),{chromium}=require(process.env.STQR_TEST_BROWSER_MODULE);
 let input='';for await(const chunk of process.stdin)input+=chunk;
 const config=JSON.parse(input),browser=await chromium.launch({executablePath:process.env.STQR_TEST_BROWSER_EXECUTABLE??'/usr/bin/google-chrome',headless:true,args:['--no-sandbox']});
+const output=process.env.STQR_TEST_BROWSER_OUTPUT_DIR??join(process.cwd(),'browser-output');await mkdir(output,{recursive:true});
 try{
  const page=await browser.newPage({bypassCSP:true,viewport:{width:1700,height:1050}}),errors=[];page.on('pageerror',e=>errors.push(e.message));
  await page.goto(config.url);await page.locator('#username').fill(config.username);await page.locator('#password').fill(config.password);await page.locator('#login-form button[type=submit]').click();
@@ -16,10 +19,10 @@ try{
   return {bold:Number(getComputedStyle(current).fontWeight),normal:Number(getComputedStyle(average).fontWeight),below:average.getBoundingClientRect().top>=current.getBoundingClientRect().bottom,text:element.textContent};
  });
  if(layout.bold<600||layout.normal>400||!layout.below||/Intervall|abgeschlossen/.test(layout.text))throw Error('Rate layout must show a bold value and a normal-weight average below: '+JSON.stringify(layout));
- await page.screenshot({path:'/tmp/stqr-throughput-volumes.png'});
+ await page.screenshot({path:join(output,'stqr-throughput-volumes.png')});
  await page.locator('[data-view="buckets"]').click();
  await page.waitForFunction(id=>{const cell=document.querySelector(`[data-bucket-throughput="${id}"]`);return cell&&!cell.textContent.includes('—')&&!cell.textContent.includes(' 0 B/s')&&cell.querySelectorAll('.rate-average').length===2},config.bucket);
- await page.screenshot({path:'/tmp/stqr-throughput-buckets.png'});
+ await page.screenshot({path:join(output,'stqr-throughput-buckets.png')});
  const occupancy=page.locator(`[data-bucket="${config.bucket}"] .bucket-usage`);
  await occupancy.waitFor();
  const occupiedText=await occupancy.innerText();
@@ -41,7 +44,7 @@ try{
  await page.waitForFunction(()=>['read','write'].every(key=>{const metric=document.querySelector('#user-metric-'+key);return ['.rate-current','.rate-average'].every(selector=>{const text=metric.querySelector(selector)?.textContent;return text&&!text.includes('—')&&!text.endsWith('0 B/s')})}));
  if(await page.locator('#user-metric-count').textContent()!=='4')throw Error('User summary has the wrong total count');
  for(const key of ['read','write'])if((await page.locator('#user-metric-'+key+'-total').textContent())==='—')throw Error('Cumulative user '+key+' total is missing');
- await page.screenshot({path:'/tmp/stqr-throughput-users.png'});
+ await page.screenshot({path:join(output,'stqr-throughput-users.png')});
  if(errors.length)throw Error(errors.join('\n'));
  console.log('Nonzero volume storage-access and logical bucket/user rates, unlimited occupancy and all-user summaries render correctly; labels distinguish RAM/mmap from disk I/O.');
 }finally{await browser.close()}

@@ -5,7 +5,7 @@ import {join} from 'node:path';
 const require=createRequire(import.meta.url),{chromium}=require(process.env.STQR_TEST_BROWSER_MODULE);
 let input='';for await(const chunk of process.stdin)input+=chunk;
 const cfg=JSON.parse(input),browser=await chromium.launch({executablePath:process.env.STQR_TEST_BROWSER_EXECUTABLE??'/usr/bin/google-chrome',headless:true,args:['--no-sandbox']});
-const output=process.env.STQR_TEST_BROWSER_OUTPUT_DIR??'/tmp';await mkdir(output,{recursive:true});
+const output=process.env.STQR_TEST_BROWSER_OUTPUT_DIR??join(process.cwd(),'browser-output');await mkdir(output,{recursive:true});
 try{
  const page=await browser.newPage({viewport:{width:1500,height:1100}}),errors=[];page.on('pageerror',e=>errors.push(e.message));
  await page.goto(cfg.url);await page.locator('#username').fill(cfg.username);await page.locator('#password').fill(cfg.password);await page.locator('#login-form button[type=submit]').click();

@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
-	"os"
 )
 
 func (v *Volume) Checkpoint() error {
@@ -359,18 +358,9 @@ func (v *Volume) Import(src io.Reader, codec *Compression) error {
 	if e := d.Decode(&f); e != nil || f.Kind != "STQR-SNAPSHOT-2" {
 		return ErrCorrupt
 	}
-	file, e := os.CreateTemp("", "stqr-import-*")
-	if e != nil {
-		return e
-	}
-	path := file.Name()
-	defer os.Remove(path)
-	if e = file.Truncate(int64(v.sb.Identity.Size)); e != nil {
-		file.Close()
-		return e
-	}
-	file.Close()
-	dev, e := OpenFile(path)
+	// Validate in a sparse RAM device: only written pages occupy memory, and
+	// nothing is ever staged in a temporary file.
+	dev, e := NewMemory(int64(v.sb.Identity.Size))
 	if e != nil {
 		return e
 	}

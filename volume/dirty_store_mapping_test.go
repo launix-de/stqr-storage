@@ -2,33 +2,23 @@
 package volume
 
 import (
-	"os"
-	"sync"
 	"testing"
 )
 
-func spillIndexFixture(t testing.TB) *dirtyStore {
-	t.Helper()
-	s := newDirtyStore(1, false)
-	s.createTemp = func() (*os.File, error) { return os.CreateTemp(t.TempDir(), "index-map-*") }
-	if err := s.openSpill(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(s.close)
-	return s
-}
-
+// The writeback directory has no file-backed index anymore. Sparse direct
+// addresses must still answer exact flags with holes, without retaining pages.
 func TestDirtyIndexMappedGrowthAndHoles(t *testing.T) {
-	s := spillIndexFixture(t)
+	s := newDirtyStore(1, false)
+	defer s.close()
 	for _, at := range []uint64{3, 5000, 1 << 20} {
-		if err := s.addIndex(at*PageSize, 2); err != nil {
+		if err := s.put(at*PageSize, nil, dirtyDirect); err != nil {
 			t.Fatal(err)
 		}
 		for _, prior := range []uint64{3, 5000, 1 << 20} {
 			got, err := s.flag(prior * PageSize)
 			want := byte(0)
 			if prior <= at {
-				want = 2
+				want = dirtyDirect
 			}
 			if err != nil || got != want {
 				t.Fatalf("at=%d prior=%d flag=%d want=%d err=%v", at, prior, got, want, err)
@@ -41,70 +31,61 @@ func TestDirtyIndexMappedGrowthAndHoles(t *testing.T) {
 			}
 		}
 	}
-	if len(s.pages) != 0 || len(s.flags) != 0 {
-		t.Fatal("mapped index populated heap directory")
+	if s.held != 0 {
+		t.Fatal("direct addresses retained pages")
 	}
-	if err := s.addIndex(3*PageSize, 1); err != nil {
+	if err := s.put(3*PageSize, make([]byte, PageSize), dirtyFree); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := s.flag(3 * PageSize); err != nil || got != 1 {
-		t.Fatal("mapping did not observe positioned overwrite", got, err)
+	if got, err := s.flag(3 * PageSize); err != nil || got != dirtyFree || s.held != 1 {
+		t.Fatal("retained rewrite of a direct page", got, err)
 	}
 	s.close()
-	if s.indexMapping != nil {
-		t.Fatal("close retained mapping")
+	if _, err := s.flag(3 * PageSize); err != ErrClosed {
+		t.Fatal("closed store answered", err)
 	}
 }
 
+// Checkpoint views read flags while the owner is blocked; reads only happen
+// under the owning lock, so concurrent readers of a stable store never race.
 func TestDirtyIndexMappingConcurrentReadsAndGrowth(t *testing.T) {
-	s := spillIndexFixture(t)
-	if err := s.addIndex(PageSize, 1); err != nil {
-		t.Fatal(err)
+	s := newDirtyStore(1, false)
+	defer s.close()
+	for i := uint64(1); i < 32; i++ {
+		if err := s.put(i*1024*PageSize, nil, dirtyDirect); err != nil {
+			t.Fatal(err)
+		}
 	}
-	var wg sync.WaitGroup
+	done := make(chan struct{}, 4)
 	for n := 0; n < 4; n++ {
-		wg.Add(1)
 		go func() {
-			defer wg.Done()
+			defer func() { done <- struct{}{} }()
 			for i := 0; i < 4000; i++ {
-				got, err := s.flag(PageSize)
-				if err != nil || got != 1 {
-					t.Errorf("read during remap %d %v", got, err)
+				if got, err := s.flag(1024 * PageSize); err != nil || got != dirtyDirect {
+					t.Errorf("concurrent read %d %v", got, err)
 					return
 				}
 			}
 		}()
 	}
-	for i := uint64(2); i < 32; i++ {
-		if err := s.addIndex(i*1024*PageSize, 2); err != nil {
-			t.Fatal(err)
-		}
+	for n := 0; n < 4; n++ {
+		<-done
 	}
-	wg.Wait()
 }
 
 func BenchmarkDirtyIndexFlag(b *testing.B) {
-	for _, mode := range []string{"positioned-byte", "mapped-flag"} {
-		b.Run(mode, func(b *testing.B) {
-			s := spillIndexFixture(b)
-			if err := s.addIndex(8191*PageSize, 2); err != nil {
-				b.Fatal(err)
-			}
-			b.ReportAllocs()
-			b.ResetTimer()
-			for i := 0; i < b.N; i++ {
-				at := uint64(i % 8192)
-				if mode == "positioned-byte" {
-					var p [1]byte
-					if _, err := s.index.ReadAt(p[:], int64(at)); err != nil {
-						b.Fatal(err)
-					}
-				} else {
-					if _, err := s.flag(at * PageSize); err != nil {
-						b.Fatal(err)
-					}
-				}
-			}
-		})
+	s := newDirtyStore(1, false)
+	defer s.close()
+	for i := uint64(0); i < 8192; i++ {
+		if err := s.put(i*PageSize, nil, dirtyDirect); err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := s.flag(uint64(i%8192) * PageSize); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

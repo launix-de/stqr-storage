@@ -6,7 +6,6 @@ package volume
 import (
 	"bytes"
 	"errors"
-	"os"
 	"testing"
 )
 
@@ -99,7 +98,7 @@ func TestTransactionProjectionBorrowsBaselinePages(t *testing.T) {
 }
 
 func TestTransactionProjectionLocalOverlayPrecedence(t *testing.T) {
-	for _, mode := range []string{"dirty", "accepted", "accepted-hot", "spilled", "accepted-spill"} {
+	for _, mode := range []string{"dirty", "accepted", "accepted-hot", "spilled"} {
 		t.Run(mode, func(t *testing.T) {
 			v, err := NewRAM(16 << 20)
 			if err != nil {
@@ -124,7 +123,7 @@ func TestTransactionProjectionLocalOverlayPrecedence(t *testing.T) {
 			switch mode {
 			case "dirty":
 				tx.pages[off] = page
-			case "accepted", "accepted-hot", "accepted-spill":
+			case "accepted", "accepted-hot":
 				tx.acceptedPages = newDirtyStore(1, false)
 				if err := tx.acceptedPages.put(off, page, 1); err != nil {
 					t.Fatal(err)
@@ -135,21 +134,8 @@ func TestTransactionProjectionLocalOverlayPrecedence(t *testing.T) {
 					diskOrder.PutUint32(want[PageSize-4:], checksum(want[:PageSize-4]))
 					tx.pages[off] = want
 				}
-				if mode == "accepted-spill" {
-					if err := tx.acceptedPages.put(off+PageSize, bytes.Clone(page), 1); err != nil {
-						t.Fatal(err)
-					}
-					if tx.acceptedPages.data == nil {
-						t.Fatal("did not force spill")
-					}
-					borrowed = false
-				}
 			case "spilled":
-				file, err := os.CreateTemp(t.TempDir(), "transaction-page")
-				if err != nil {
-					t.Fatal(err)
-				}
-				tx.spool = &encodedSpool{file: file}
+				tx.spool = &encodedSpool{}
 				if _, err := tx.spool.Write(page); err != nil {
 					t.Fatal(err)
 				}
@@ -284,18 +270,12 @@ func TestTransactionProjectionUnsupportedFallbackAndSpillErrors(t *testing.T) {
 	if allocations != 1 {
 		t.Fatalf("fallback must own one bounded page, got %.0f allocations", allocations)
 	}
-	file, err := os.CreateTemp(t.TempDir(), "broken-spill")
-	if err != nil {
-		t.Fatal(err)
-	}
-	tx.spool = &encodedSpool{file: file}
-	if _, err := tx.spool.Write(expected); err != nil {
+	// A truncated transaction page spool is an error, never the baseline page.
+	tx.spool = &encodedSpool{}
+	if _, err := tx.spool.Write(expected[:PageSize/2]); err != nil {
 		t.Fatal(err)
 	}
 	tx.spilled = map[uint64]int64{off: 0}
-	if err := file.Close(); err != nil {
-		t.Fatal(err)
-	}
 	if _, err := view.readOnlyPage(off); err == nil {
 		t.Fatal("failed transaction spill silently fell back to baseline")
 	}

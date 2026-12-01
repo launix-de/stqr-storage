@@ -105,6 +105,19 @@ func TestOptionalWritebackFailureAtEveryWrite(t *testing.T) {
 		if _, e = testPut(v, testKey(1), []byte("confirmed"), Options{}); e != nil {
 			t.Fatal(e)
 		}
+		// Ranged edits of durable payload stay protected redo pages, so Close
+		// still crosses many write boundaries although new payload is in place.
+		durable := bytes.Repeat([]byte("d"), 64<<10)
+		if _, e = testPut(v, testKey(3), durable, Options{}); e != nil {
+			t.Fatal(e)
+		}
+		edited := bytes.Clone(durable)
+		for _, at := range []int{100, 20000, 40000, 60000} {
+			if _, e = testCAS(v, testKey(3), uint64(at), []byte("dd"), []byte("EE"), Options{Accepted: true}); e != nil {
+				t.Fatal(e)
+			}
+			copy(edited[at:], "EE")
+		}
 		target := bytes.Repeat([]byte("accepted"), 9000)
 		if _, e = testPut(v, testKey(1), []byte("changed"), Options{Accepted: true}); e != nil {
 			t.Fatal(e)
@@ -128,11 +141,13 @@ func TestOptionalWritebackFailureAtEveryWrite(t *testing.T) {
 			}
 			mustGet(t, r, testKey(1), []byte("changed"))
 			mustGet(t, r, testKey(2), target)
+			mustGet(t, r, testKey(3), edited)
 		} else {
 			if closeErr == nil {
 				t.Fatal("successfulClose failedrestoration", cut)
 			}
 			mustGet(t, r, testKey(1), []byte("confirmed"))
+			mustGet(t, r, testKey(3), durable)
 			if _, _, e = testGet(r, testKey(2)); !errors.Is(e, ErrNotFound) {
 				t.Fatalf("hybrid cut%d: %v", cut, e)
 			}
@@ -259,7 +274,7 @@ func TestOptionalWritebackFreePayloadMustAuthenticate(t *testing.T) {
 	}
 	var off uint64
 	v.deferred.store.eachSorted(func(pos uint64, flag byte, _ []byte) error {
-		if flag == 1 {
+		if flag == dirtyFree || flag == dirtyDirect {
 			off = pos
 		}
 		return nil
@@ -412,8 +427,8 @@ func TestOptionalWritebackLargerTailIsBoundedAndAuthenticated(t *testing.T) {
 		t.Fatal(e)
 	}
 	defer v.Close()
-	t.Logf("file pending-tail validation: payload=%d readBytes=%d elapsed=%s cachedPages=%d cap=%d", len(payload), v.IOStats().ReadBytes+v.IOStats().ViewReadBytes, time.Since(start), len(v.deferred.store.pages), deferredPageLimit)
-	if len(v.deferred.store.pages) > deferredPageLimit {
+	t.Logf("file pending-tail validation: payload=%d readBytes=%d elapsed=%s cachedPages=%d cap=%d", len(payload), v.IOStats().ReadBytes+v.IOStats().ViewReadBytes, time.Since(start), v.deferred.store.held, deferredPageLimit)
+	if v.deferred.store.held > deferredPageLimit {
 		t.Fatal("unbounded restored payload RAM")
 	}
 	got, ok := v.RestoredWritebackFact()

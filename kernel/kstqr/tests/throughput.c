@@ -17,9 +17,9 @@ static unsigned long long backend_syncs(void) {
     if(!endpoint)return 0;
     CHECK(snprintf(address,sizeof(address),"%s/__kstqr_test/io-stats",endpoint)<(int)sizeof(address));
     pid_t child=fork();CHECK(child>=0);
-    if(!child){execl("/bin/busybox","wget","-q","-O","/tmp/stqr-read-bench-io.json",address,NULL);_exit(127);}
+    if(!child){execl("/bin/busybox","wget","-q","-O","/run/stqr-read-bench-io.json",address,NULL);_exit(127);}
     CHECK(waitpid(child,&status,0)==child&&WIFEXITED(status)&&!WEXITSTATUS(status));
-    FILE *f=fopen("/tmp/stqr-read-bench-io.json","r");CHECK(f);
+    FILE *f=fopen("/run/stqr-read-bench-io.json","r");CHECK(f);
     size_t n=fread(json,1,sizeof(json)-1,f);json[n]=0;CHECK(!ferror(f));CHECK(!fclose(f));
     const char *p=strstr(json,"\"sync_ops\":");CHECK(p);
     return strtoull(p+strlen("\"sync_ops\":"),NULL,10);

@@ -34,20 +34,18 @@ type terminalFrame struct {
 }
 
 type wsSession struct {
-	acceptedReferencesCap   atomic.Bool
-	acceptedStreamsCap      atomic.Bool
-	connectionFenceCap      atomic.Bool
-	fenceMu                 sync.Mutex
-	connectionSequence      uint64
-	connectionJobs          map[client.ID]*connectionWork
-	connectionTouches       map[*volume.Volume]uint64
-	connectionFences        map[client.ID]*connectionFence
-	connectionFailures      []connectionFailure
-	uploadTails             map[client.ID]chan struct{}
-	frameMu                 sync.Mutex
-	pendingUploadFrames     int
-	pendingUploadFrameBytes int
-	frameWake               chan struct{}
+	acceptedReferencesCap atomic.Bool
+	acceptedStreamsCap    atomic.Bool
+	connectionFenceCap    atomic.Bool
+	fenceMu               sync.Mutex
+	connectionSequence    uint64
+	connectionJobs        map[client.ID]*connectionWork
+	connectionTouches     map[*volume.Volume]uint64
+	connectionFences      map[client.ID]*connectionFence
+	connectionFailures    []connectionFailure
+	uploadTails           map[client.ID]chan struct{}
+	uploadFrames          connectionBudget
+	requestBudget         connectionBudget
 
 	durabilityCap      atomic.Bool
 	versionsSubscribed bool   // guarded by subMu
@@ -279,7 +277,7 @@ func (s *Server) serveWebSocket(w http.ResponseWriter, r *http.Request, p princi
 			continue
 		}
 		if m.Opcode != 5 && m.Opcode != 6 && m.Opcode != 7 {
-			if !ws.admitConnectionMessage(m) {
+			if !ws.admitClientMessage(m) {
 				return
 			}
 		}
@@ -657,40 +655,6 @@ func (ws *wsSession) auxiliaryRequestLoop(queue <-chan client.Message) {
 // one budget. Only upload frame admission waits; storage calls keep independent
 // goroutines. The receiver holds at most one additional decoded frame.
 func (ws *wsSession) reserveUploadFrame(n int) bool {
-	if n > maxPendingUploadFrameBytes {
-		return false
-	}
-	for {
-		ws.frameMu.Lock()
-		select {
-		case <-ws.done:
-			ws.frameMu.Unlock()
-			return false
-		default:
-		}
-		if ws.frameWake == nil {
-			ws.frameWake = make(chan struct{})
-		}
-		if ws.pendingUploadFrames < maxPendingUploadFrames && n <= maxPendingUploadFrameBytes-ws.pendingUploadFrameBytes {
-			ws.pendingUploadFrames++
-			ws.pendingUploadFrameBytes += n
-			ws.frameMu.Unlock()
-			return true
-		}
-		wake := ws.frameWake
-		ws.frameMu.Unlock()
-		select {
-		case <-wake:
-		case <-ws.done:
-			return false
-		}
-	}
+	return ws.uploadFrames.reserve(ws.done, n, maxPendingUploadFrames, maxPendingUploadFrameBytes)
 }
-func (ws *wsSession) releaseUploadFrame(n int) {
-	ws.frameMu.Lock()
-	ws.pendingUploadFrames--
-	ws.pendingUploadFrameBytes -= n
-	close(ws.frameWake)
-	ws.frameWake = make(chan struct{})
-	ws.frameMu.Unlock()
-}
+func (ws *wsSession) releaseUploadFrame(n int) { ws.uploadFrames.release(n) }

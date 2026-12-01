@@ -28,6 +28,8 @@ type connectionWork struct {
 	headerReady chan struct{}
 	headerOnce  sync.Once
 	failure     *connectionFailure
+	budgeted    bool // receiver reserved budget bytes in requestBudget
+	budget      int
 }
 type connectionFailure struct {
 	sequence uint64
@@ -71,6 +73,9 @@ func (ws *wsSession) admitConnectionMessage(m client.Message) bool {
 		return false
 	}
 	if m.Opcode == client.ConnectionSync {
+		if len(ws.connectionFences) >= maxPendingConnectionFences {
+			return false
+		}
 		f := &connectionFence{cut: ws.connectionSequence, touches: map[*volume.Volume]uint64{}}
 		for v, g := range ws.connectionTouches {
 			f.touches[v] = g
@@ -168,6 +173,9 @@ func (ws *wsSession) completeConnectionMessage(m client.Message, status int, bod
 	delete(ws.connectionJobs, m.ID)
 	job.headerOnce.Do(func() { close(job.headerReady) })
 	close(job.done)
+	if job.budgeted {
+		ws.requestBudget.release(job.budget)
+	}
 }
 
 // Called in receiver order for upload frames. The predecessor is only the

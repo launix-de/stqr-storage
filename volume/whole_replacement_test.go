@@ -72,25 +72,39 @@ func TestWholeRawGrowthStaysPacked(t *testing.T) {
 	}
 }
 
+// A durable whole replacement reuses a fitting allocation. An accepted one is
+// written into a fresh reservation (never into bytes the durable image still
+// references) and releases the old span in the same publication.
 func TestWholeRawSameSizeAndShrinkReuseExistingSpan(t *testing.T) {
-	v, _ := memoryVolume(t, 4<<20)
-	defer v.Close()
-	k := testKey(1)
-	old := bytes.Repeat([]byte("x"), 64<<10)
-	if _, err := testPut(v, k, old, Options{}); err != nil {
-		t.Fatal(err)
-	}
-	at := assertPackedRaw(t, v, k, uint64(len(old)))
-	for _, size := range []int{len(old), len(old) - 1, 5, 1, 0} {
-		next := bytes.Repeat([]byte("n"), size)
-		if _, err := testPut(v, k, next, Options{Accepted: true}); err != nil {
-			t.Fatal(err)
-		}
-		got := assertPackedRaw(t, v, k, uint64(size))
-		if size > 0 && got != at {
-			t.Fatal("fitting whole replacement moved its allocation")
-		}
-		mustGet(t, v, k, next)
+	for _, accepted := range []bool{false, true} {
+		t.Run(map[bool]string{false: "durable-reuse", true: "accepted-fresh"}[accepted], func(t *testing.T) {
+			v, _ := memoryVolume(t, 4<<20)
+			defer v.Close()
+			k := testKey(1)
+			old := bytes.Repeat([]byte("x"), 64<<10)
+			if _, err := testPut(v, k, old, Options{}); err != nil {
+				t.Fatal(err)
+			}
+			at := assertPackedRaw(t, v, k, uint64(len(old)))
+			free := v.Header().FreeBytes
+			for _, size := range []int{len(old), len(old) - 1, 5, 1, 0} {
+				next := bytes.Repeat([]byte("n"), size)
+				if _, err := testPut(v, k, next, Options{Accepted: accepted}); err != nil {
+					t.Fatal(err)
+				}
+				got := assertPackedRaw(t, v, k, uint64(size))
+				if !accepted && size > 0 && got != at {
+					t.Fatal("fitting whole replacement moved its allocation")
+				}
+				if accepted && size == len(old) && got == at {
+					t.Fatal("accepted replacement overwrote durably referenced payload")
+				}
+				mustGet(t, v, k, next)
+			}
+			if accepted && v.Header().FreeBytes < free {
+				t.Fatal("old payload was not released", free, v.Header().FreeBytes)
+			}
+		})
 	}
 }
 

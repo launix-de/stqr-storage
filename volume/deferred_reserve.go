@@ -149,13 +149,23 @@ func (g *deferredGroup) reserveRedoBytesBudget(t *transaction, bytes, maxFree ui
 }
 
 // publishStaging preflights every new protected address and WAL reservation
-// before modifying the accepted image. A private spill I/O failure while merging
-// fences this instance; reopening retains the previous durable volume image.
+// and the bounded RAM budget before modifying the accepted image. Direct pages
+// are already in place; only their addresses join the accepted image.
 func (g *deferredGroup) publishStaging(t *transaction, accountingBytes, protectedReserve uint64) error {
 	staging := t.v.stageStore
 	protected := g.protectedPages
 	count := g.store.count
-	err := staging.each(func(off uint64, _ byte, _ []byte) error {
+	held := g.store.held
+	err := staging.each(func(off uint64, flag byte, page []byte) error {
+		_, retained, err := g.store.get(off)
+		if err != nil {
+			return err
+		}
+		if page != nil && !retained {
+			held++
+		} else if page == nil && retained {
+			held--
+		}
 		prior, err := g.store.flag(off)
 		if err != nil {
 			return err
@@ -164,6 +174,9 @@ func (g *deferredGroup) publishStaging(t *transaction, accountingBytes, protecte
 			return nil
 		}
 		count++
+		if flag == dirtyDirect {
+			return nil // directPage proved it free in the durable image
+		}
 		free, err := g.baselineFree(t.v, off, PageSize)
 		if err != nil {
 			return err
@@ -176,10 +189,11 @@ func (g *deferredGroup) publishStaging(t *transaction, accountingBytes, protecte
 	if err != nil {
 		return err
 	}
-	if g.store.noSpill {
-		if count > uint64(g.store.limit) {
-			return ErrWritebackPressure
-		}
+	// Retained pages never spill: reject before modifying the accepted image.
+	if held > g.store.limit {
+		return ErrWritebackPressure
+	}
+	if g.store.ram {
 		if err = g.reserveRedo(t, protected); err != nil {
 			return err
 		}
@@ -187,10 +201,16 @@ func (g *deferredGroup) publishStaging(t *transaction, accountingBytes, protecte
 		return err
 	}
 
-	err = staging.each(func(off uint64, _ byte, page []byte) error {
+	err = staging.each(func(off uint64, staged byte, page []byte) error {
+		if staged == dirtyDirect {
+			return g.store.put(off, nil, dirtyDirect)
+		}
 		flag, err := g.store.flag(off)
 		if err != nil {
 			return err
+		}
+		if flag == dirtyDirect {
+			flag = dirtyFree // a partial rewrite of a direct page is retained again
 		}
 		if flag == 0 {
 			free, err := g.baselineFree(t.v, off, PageSize)
@@ -210,6 +230,14 @@ func (g *deferredGroup) publishStaging(t *transaction, accountingBytes, protecte
 		return fmt.Errorf("%w: unsynced spill: %v", ErrRecovery, err)
 	}
 	g.protectedPages = protected
+	// Whole pages this transaction released are unused by the new image.
+	for _, r := range t.retired {
+		for off := (r.off + PageSize - 1) / PageSize * PageSize; off+PageSize <= r.off+r.n; off += PageSize {
+			if err = g.store.forget(off); err != nil {
+				return err
+			}
+		}
+	}
 	return nil
 }
 

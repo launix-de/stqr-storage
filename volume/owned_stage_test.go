@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"errors"
 	"io"
-	"os"
 	"testing"
 )
 
@@ -106,20 +105,18 @@ func TestOwnedStageFenceKeepsEarlierFullCASImage(t *testing.T) {
 }
 
 type ownedStageFaultSource struct {
-	v       *Volume
-	r       io.Reader
-	noSpill bool
+	v *Volume
+	r io.Reader
 }
 
+// Exhaust the retained-page budget while the transaction is still staging.
 func (s *ownedStageFaultSource) Read(p []byte) (int, error) {
 	s.v.stageStore.limit = 1
-	s.v.stageStore.noSpill = s.noSpill
-	s.v.stageStore.createTemp = func() (*os.File, error) { return nil, io.ErrClosedPipe }
 	return s.r.Read(p)
 }
-func TestOwnedStagePrivateSpillFailurePreservesEarlierAcceptedImage(t *testing.T) {
+func TestOwnedStageExhaustedBudgetPreservesEarlierAcceptedImage(t *testing.T) {
 	for _, ram := range []bool{false, true} {
-		t.Run(map[bool]string{false: "disk-spill-failure", true: "ram-backpressure"}[ram], func(t *testing.T) {
+		t.Run(map[bool]string{false: "disk-backpressure", true: "ram-backpressure"}[ram], func(t *testing.T) {
 			dev, err := NewMemory(16 << 20)
 			if err != nil {
 				t.Fatal(err)
@@ -143,13 +140,11 @@ func TestOwnedStagePrivateSpillFailurePreservesEarlierAcceptedImage(t *testing.T
 				t.Fatal(err)
 			}
 			data := bytes.Repeat([]byte{'x'}, PageSize)
-			_, err = h.PutReader(key, &ownedStageFaultSource{v: v, r: bytes.NewReader(data), noSpill: ram}, uint64(len(data)), Options{Accepted: true})
+			_, err = h.PutReader(key, &ownedStageFaultSource{v: v, r: bytes.NewReader(data)}, uint64(len(data)), Options{Accepted: true})
 			h.Close()
-			if err == nil {
-				t.Fatal("private spill failure published")
-			}
-			if ram && !errors.Is(err, ErrWritebackPressure) {
-				t.Fatal("RAM tried spilling", err)
+			// Neither class may spill: exhausted retained RAM is backpressure.
+			if !errors.Is(err, ErrWritebackPressure) {
+				t.Fatal("exhausted staging budget did not backpressure", err)
 			}
 			if v.Header().Generation != generation {
 				t.Fatal("failed transaction published generation")
@@ -229,8 +224,8 @@ func TestOwnedStageSpilledTransactionPages(t *testing.T) {
 	if _, err = testCAS(v, key, 0, a, b, Options{Accepted: true, WholeObject: true}); err != nil {
 		t.Fatal(err)
 	}
-	if v.deferred.store.data == nil {
-		t.Fatal("fixture did not spill its accepted image")
+	if directPages(t, v.deferred.store) == 0 || v.deferred.store.held > deferredPageLimit {
+		t.Fatal("fixture retained its accepted image instead of writing in place")
 	}
 	if v.IOStats().SyncOps != before {
 		t.Fatal("spill implicitly synced")

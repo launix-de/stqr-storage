@@ -92,9 +92,9 @@ static void directory_mounts(void) {
 int main(void) {
  directory_mounts();
  CHECK(!mkdir("/mnt/bind-proof", 0700));
- put("/tmp/bind-source", "bound-payload");
+ put("/run/bind-source", "bound-payload");
  put("/mnt/bind-proof/leaf", "underlying");
- CHECK(!mount("/tmp/bind-source", "/mnt/bind-proof/leaf", NULL, MS_BIND, NULL));
+ CHECK(!mount("/run/bind-source", "/mnt/bind-proof/leaf", NULL, MS_BIND, NULL));
  expect("/mnt/bind-proof/leaf", "bound-payload");
  /* Local and independently mounted writers each change the parent proof. */
  put("/mnt/bind-proof/local-sibling", "local");

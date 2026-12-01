@@ -69,6 +69,11 @@ func (ws *wsSession) beginObjectUpload(op *objectMutation, p principal) error {
 	if _, err := op.bucket.authorize(p, permission); err != nil {
 		return err
 	}
+	if mutationComparesContent(op.message.Opcode, op.options) {
+		if _, err := op.bucket.authorize(p, BucketRead); err != nil {
+			return err
+		}
+	}
 	if len(ws.uploads) >= maxObjectStagingTransfers || op.length > maxObjectStagingBytes-ws.stagedBytes {
 		return fail(507, "upload staging budget exhausted")
 	}

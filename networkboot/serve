@@ -201,7 +201,7 @@ def main():
         work = Path(temporary)
         digest,release,lower=cache_release(args)
         active_release = (digest, lower)
-        tftp_directory = tempfile.TemporaryDirectory(prefix='stqr-tftp-')
+        tftp_directory = tempfile.TemporaryDirectory(prefix='stqr-tftp-', dir=args.cache)
         tftp = Path(tftp_directory.name)
         os.chmod(tftp, 0o755)
         if not args.no_dhcp:
