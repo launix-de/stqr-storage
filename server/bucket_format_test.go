@@ -280,7 +280,8 @@ func TestBucketFormatDeniedUpgradeDoesNotBind(t *testing.T) {
 						t.Error(err)
 					}
 				}
-				want = 409
+				// Temporary exclusion is retryable even before the first format bind.
+				want = 503
 			case "shutdown":
 				s.shortStopping.Store(true)
 				reset = func() { s.shortStopping.Store(false) }
