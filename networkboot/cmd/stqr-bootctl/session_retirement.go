@@ -110,7 +110,11 @@ func saveSessionRetirement(path string, user, upper, lower client.ID, saved *ses
 	if err != nil {
 		return err
 	}
-	temporary, err := os.CreateTemp(filepath.Dir(path), ".session-retirement-*")
+	return saveSessionRecordFields(path, fields)
+}
+
+func saveSessionRecordFields(path string, fields map[string]json.RawMessage) error {
+	temporary, err := os.CreateTemp(filepath.Dir(path), ".session-record-*")
 	if err != nil {
 		return err
 	}
@@ -128,16 +132,7 @@ func saveSessionRetirement(path string, user, upper, lower client.ID, saved *ses
 	if err = os.Rename(temporary.Name(), path); err != nil {
 		return err
 	}
-	dir, err := os.Open(filepath.Dir(path))
-	if err != nil {
-		return err
-	}
-	err = dir.Sync()
-	closed = dir.Close()
-	if err != nil {
-		return err
-	}
-	return closed
+	return syncSessionRecordDirectory(path)
 }
 
 // Each bounded chunk is fenced before its cursor is journaled. Cancellation can
