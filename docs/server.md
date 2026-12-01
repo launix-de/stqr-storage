@@ -1287,3 +1287,23 @@ active or locked bucket. The dashboard enables this option by default. Users wit
 another valid bucket, administrators and unrelated accounts remain unchanged.
 Legacy native `BUCKET_DELETE` requests omit the optional boolean and retain all
 accounts. Both account removal and the bucket deletion intent publish atomically.
+
+### Bucket replica minimum overrides
+
+The bucket policy's optional JSON `replica_override` is a requested count;
+zero inherits its PG minimum. Materialized count placement uses
+`max(PG minimum, replica_override)`, retaining the request across later PG edits.
+Storage class, codec, masks and read acceleration remain PG-owned.
+
+The existing administrative operations gain backward-compatible request schemas:
+
+- BUCKET_CREATE_PG schema 2: schema-1 fields followed by `u16 replica_override`.
+- BUCKET_SET_PG schema 3: schema-2 fields followed by `u16 replica_override`;
+  zero explicitly resets inheritance. Schemas 1/2 preserve the existing request.
+- BUCKET_GROUP_CAPACITY schema 3: schema-2 fields (including accounting, also
+  for logical accounting) followed by `u16 replica_override`. The response is
+  unchanged; the logical capacity preview uses the effective copy count.
+
+Object-client Policy and Map bytes remain unchanged. Old metadata readers reject
+unknown policy fields before READY, so mixed versions cannot commit an override
+that an older participant would silently discard.

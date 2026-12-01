@@ -72,6 +72,8 @@ type BucketLimits struct {
 	Unlimited          bool   `json:"absolute_unlimited"`
 }
 type BucketPolicy struct {
+	ReplicaOverride uint16 `json:"replica_override,omitempty"` // zero inherits the PG minimum
+
 	Version              uint64                 `json:"version"`
 	StorageStrategy      string                 `json:"storage_strategy"` // hdd | ssd | ram; cache reserved
 	Compression          string                 `json:"compression"`      // raw | gzip | lz4 | xz
@@ -209,6 +211,10 @@ func bucketEnum(value string, values ...string) (uint8, bool) {
 	return 0, false
 }
 func validateBucketPolicy(p BucketPolicy) error {
+	if p.ReplicaOverride != 0 && (p.PlacementMode != "count" || p.Redundancy.Replicas < p.ReplicaOverride) {
+		return ErrBucketInvalid
+	}
+
 	if p.PlacementGroup == "" && p.PlacementMaskVersion != 0 {
 		return ErrBucketInvalid
 	}
