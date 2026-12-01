@@ -7,6 +7,11 @@ export const OP={USER_QUOTA_GET:0x2041,USER_QUOTA_SET:0x2042,STATS_RATES:0x2040,
 const utf8=new TextEncoder(),text=new TextDecoder('utf-8',{fatal:true});
 const storageJSON=value=>JSON.stringify(value).replace(/"(version|cache_bytes_budget)":"(\d+)"/g,(_,key,n)=>{if(BigInt(n)>0xffffffffffffffffn)throw Error('u64 overflow');return `"${key}":${n}`});
 const writeLimits=(w,l)=>w.u8(l.quota_accounting==='logical'?0:1).u64(l.guaranteed_quota_bytes).bool(l.absolute_unlimited).u64(l.absolute_quota_bytes).u32(l.metadata_reserve_ppm);
+// Grant presets of the access model. The wire keeps four permission bits
+// (1 read, 2 write, 4 append, 8 delete); the server treats WRITE as READ+WRITE.
+export const ACCESS={NONE:0,READ:1,APPEND_ONLY:4,READ_APPEND:5,READ_WRITE:15};
+export const ACCESS_LEVELS=[[ACCESS.NONE,'Kein Zugriff'],[ACCESS.READ,'Lesen'],[ACCESS.READ_APPEND,'Lesen & Anhängen'],[ACCESS.APPEND_ONLY,'Nur Anhängen'],[ACCESS.READ_WRITE,'Lesen & Schreiben']];
+export const effectiveAccess=mask=>mask&2?mask|1:mask;
 export const newID=()=>Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,'0')).join('');
 export class Writer{
  constructor(){this.a=[]}u8(v){this.a.push(Number(v));return this}bool(v){return this.u8(v?1:0)}

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+import { ACCESS } from './protocol.js';
 // Administrative creation remains format-neutral. Native format binding and any
 // initialization are delegated to the plugin host after the bare bucket exists.
 export async function finishBucketCreation({
@@ -28,7 +29,7 @@ export async function finishBucketCreation({
     progress.initialized = true;
   }
   if (owner && !progress.granted) {
-    await connection.grantBucket(bucket.id, owner, 15, progress.grantID);
+    await connection.grantBucket(bucket.id, owner, ACCESS.READ_WRITE, progress.grantID);
     progress.granted = true;
   }
   return bucket;
