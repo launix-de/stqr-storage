@@ -17,6 +17,9 @@ func TestIdleDrainCheckDoesNotQueueNodeOrVolumeAdmission(t *testing.T) {
 	if v == nil {
 		t.Fatal("missing data fixture")
 	}
+	// This unit measurement excludes background statistics and warmup reads.
+	s.cancel()
+	s.workers.Wait()
 	before := v.store.IOStats()
 	h, err := v.store.Open(true)
 	if err != nil {
