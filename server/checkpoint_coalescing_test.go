@@ -312,9 +312,17 @@ func TestConnectionCheckpointConcurrentCapturedCut(t *testing.T) {
 			t.Fatal("connection cut did not parallelize owners")
 		}
 	}
+	// TryOpenBuffered may lose the metadata TryLock to another captured-cut
+	// waiter. Require progress while physical IO is still gated, not success
+	// on one opportunistic admission attempt.
+	deadline := time.Now().Add(5 * time.Second)
 	h, ok, err := stores[0].TryOpenBuffered()
+	for err == nil && !ok && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+		h, ok, err = stores[0].TryOpenBuffered()
+	}
 	if err != nil || !ok {
-		t.Fatal("later buffered write could not proceed", ok, err)
+		t.Fatal("later buffered write could not proceed while checkpoint blocked", ok, err)
 	}
 	_, err = h.Put(volume.Key{Bucket: b.ID(), Object: volume.ObjectID{1}}, []byte("later"), volume.Options{Accepted: true})
 	later, genErr := h.Generation()

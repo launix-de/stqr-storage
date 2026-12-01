@@ -13,13 +13,14 @@ const (
 )
 
 // ObjectLeaseToken returns the capability for additional authenticated sessions
-// of the SAME user and bucket. The owning connection must remain open until all
-// joined sessions have finished and explicitly synced. Closing a joined session
+// of the SAME user and bucket. The owning Client must remain alive until all
+// joined sessions have finished and explicitly synced. A negotiated resumable
+// lease survives replacement of its transport. Closing a joined session
 // does not release the lease. Never persist or log this bearer token.
 func (c *Client) ObjectLeaseToken() (ID, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.closed || !c.distributedMaintenance || c.maintenanceToken == (ID{}) {
+	if c.closed || c.maintenanceAcquiring || !c.distributedMaintenance || c.maintenanceToken == (ID{}) {
 		return ID{}, errors.New("client: distributed object lease required")
 	}
 	return c.maintenanceToken, nil
@@ -45,6 +46,13 @@ func (c *Client) EndObjectLease(ctx context.Context) error {
 	if owner == nil || !distributed {
 		return errors.New("client: an owned distributed object lease is required")
 	}
+	if !transportAlive(owner) {
+		var err error
+		owner, err = c.connection(ctx)
+		if err != nil {
+			return err
+		}
+	}
 	e := Encoder{}
 	c.objectRef(&e, ObjectID{})
 	r, err := owner.roundTrip(ctx, Message{Kind: Request, Opcode: BucketMaintenanceEnd, ID: NewRequestID(), Body: e.B}, false, nil)
@@ -57,6 +65,7 @@ func (c *Client) EndObjectLease(ctx context.Context) error {
 		c.maintenance = nil
 		c.maintenanceToken = ID{}
 		c.distributedMaintenance = false
+		c.resumableMaintenance = false
 	}
 	c.mu.Unlock()
 	return nil

@@ -547,7 +547,16 @@ export class Client {
     if (this.transports.get(key) && !this.transports.get(key).closed)
       return this.transports.get(key);
     if (this.connecting.has(key)) return this.connecting.get(key);
-    const promise = this.open(endpoint, { node, signal });
+    signal = AbortSignal.any([this.life.signal, ...(signal ? [signal] : []), AbortSignal.timeout(this.requestTimeout)]);
+    const promise = (async () => {
+      for (let backoff = 50; ; backoff = Math.min(backoff * 2, 1000)) {
+        try { return await this.open(endpoint, { node, signal }); }
+        catch (error) {
+          if (!(error instanceof StatusError && error.status === 503) && !error.retryUpgrade) throw error;
+          await delay(backoff, signal);
+        }
+      }
+    })();
     this.connecting.set(key, promise);
     try {
       const t = await promise;
@@ -557,7 +566,7 @@ export class Client {
       this.connecting.delete(key);
     }
   }
-  async open(endpoint, { node, signal }) {
+  async open(endpoint, { node, signal, skipLease = false }) {
     signal = AbortSignal.any([
       this.life.signal,
       ...(signal ? [signal] : []),
@@ -566,13 +575,17 @@ export class Client {
     checkSignal(signal);
     const authorization = await this.authorization(),
       csrf = typeof this.csrf === "function" ? this.csrf() : this.csrf;
-    if (!this.bucket) {
-      const u = new URL("/api/bucket-connect", this.endpoint),
+    // Browser upgrades hide their HTTP rejection status. On upgrade failure,
+    // this authenticated native preflight distinguishes temporary exclusion
+    // from credentials/format errors instead of retrying every opaque failure.
+    const preflight = async () => {
+      const u = new URL("/api/bucket-connect", this.routing === "gateway" ? this.endpoint : endpoint),
         headers = {
-          "X-STQR-Bucket": utf8Header(this.selector),
+          "X-STQR-Bucket": utf8Header(this.bucket ?? this.selector),
           "X-STQR-Format": utf8Header(this.format),
         };
       if (authorization) headers.Authorization = authorization;
+      if (!skipLease && this.lease && this.lease !== "local") headers["X-STQR-Maintenance"] = this.lease;
       if (csrf) headers["X-CSRF-Token"] = csrf;
       const response = await this.fetch(u, {
         method: "POST",
@@ -586,8 +599,10 @@ export class Client {
       const result = await response.json();
       unhex(result.bucket, 16);
       invariant(result.bucket !== ZERO);
+      invariant(!this.bucket || this.bucket === result.bucket, "Bucket identity mismatch");
       this.bucket = result.bucket;
-    }
+    };
+    if (!this.bucket) await preflight();
     const u = new URL(this.routing === "gateway" ? this.endpoint : endpoint);
     u.protocol = u.protocol === "https:" ? "wss:" : "ws:";
     u.pathname =
@@ -601,10 +616,12 @@ export class Client {
     ];
     if (authorization) protocols.push("auth." + token(authorization));
     if (csrf) protocols.push("csrf." + csrf);
-    if (this.lease && this.lease !== "local")
+    if (!skipLease && this.lease && this.lease !== "local")
       protocols.push("maintenance." + token(this.lease));
+    if (!skipLease && this.resumableLease && endpoint === this.endpoint && !node)
+      protocols.push("lease-owner." + token("resume"));
     const ws = new this.WebSocket(u.href, protocols);
-    await new Promise((resolve, reject) => {
+    try { await new Promise((resolve, reject) => {
       const abort = () => {
           ws.close();
           reject(signal.reason);
@@ -623,7 +640,14 @@ export class Client {
         cleanup();
         reject(Error("WebSocket upgrade rejected"));
       };
-    });
+    }); } catch (error) {
+      ws.close();
+      if (!skipLease && this.acquiringLease && this.resumableLease && !signal.aborted)
+        return this.open(endpoint, {node, signal, skipLease: true});
+      await preflight();
+      error.retryUpgrade = true;
+      throw error;
+    }
     invariant(ws.protocol === "stqr.v2");
     const t = new Transport(ws, this);
     t.endpoint = endpoint;
@@ -646,7 +670,7 @@ export class Client {
           new Writer()
             .u16(2)
             .u16(2)
-            .u64(8192n | 262144n | 2097152n | 524288n | 512n)
+            .u64(8192n | 262144n | 2097152n | 524288n | 512n | 16777216n)
             .text("stqr-js")
             .bytes(),
           { signal },
@@ -654,6 +678,7 @@ export class Client {
         r = new Reader(reply.result);
       invariant(r.u16() === 2);
       t.capabilities = r.u64();
+      invariant(!this.resumableLease || !!(t.capabilities & 16777216n), "Resumable lease capability was lost");
       t.node = r.id();
       const cluster = r.id();
       t.membership = r.u64();
@@ -703,14 +728,18 @@ export class Client {
           op === OP.REFERENCE ||
           op === OP.ACCEPTED),
       oid = routed ? hex(body.subarray(16, 48)) : null;
-    for (let attempt = 0; attempt < 16; attempt++) {
+    for (let attempt = 0, redirects = 0; ; attempt++) {
       checkSignal(signal);
-      if (this.leaseTransport?.closed)
+      if (this.leaseTransport?.closed && !this.resumableLease)
         throw new StatusError(
           410,
           "Exclusive lease connection was lost",
           requestId,
         );
+      let submitted = false;
+      try {
+        if (this.resumableLease && this.leaseTransport?.closed)
+          this.leaseTransport = await this.establish(this.endpoint, { signal });
       let outgoing = body.slice();
       if (routed) {
         if (this.clusterRouting && !this.route(oid))
@@ -729,8 +758,8 @@ export class Client {
           );
         }
       }
-      try {
         const t = await this.establish(endpoint, { node, signal });
+        submitted = true;
         const reply = await t.request(op, outgoing, {
           requestId,
           signal,
@@ -740,31 +769,35 @@ export class Client {
         });
         return reply;
       } catch (error) {
+        // A sink may already contain tentative bytes. Replaying into it would
+        // duplicate a prefix; surface the failure and recover on the next call.
+        if (submitted && o.sink) throw error;
+
         if (
           error instanceof StatusError &&
           (error.status === 301 || error.status === 302) &&
           routed
         ) {
+          if (++redirects > 16) throw new StatusError(503, "Routing did not converge", requestId);
           this.learn(error.headers.get(2), oid);
           continue;
         }
         if (
           error instanceof StatusError &&
           error.status === 503 &&
-          attempt < 15
+          !signal.aborted
         ) {
-          await delay(Math.min(100 * 2 ** attempt, 1000), signal);
+          await delay(Math.min(100 * 2 ** Math.min(attempt, 4), 1000), signal);
           continue;
         }
         if (
           !(error instanceof StatusError) &&
           !(error instanceof ProtocolError) &&
           !signal.aborted &&
-          !this.leaseTransport &&
-          attempt < 15
+          (!this.leaseTransport || this.resumableLease)
         ) {
           this.routes = this.routes.filter((route) => route.node !== node);
-          await delay(Math.min(100 * 2 ** attempt, 1000), signal);
+          await delay(Math.min(100 * 2 ** Math.min(attempt, 4), 1000), signal);
           continue;
         }
         if (!(error instanceof StatusError) && o.mutation)
@@ -772,7 +805,6 @@ export class Client {
         throw error;
       }
     }
-    throw new StatusError(503, "Routing did not converge", requestId);
   }
   async ensureRoute(oid, signal) {
     let last;
@@ -1158,10 +1190,11 @@ export class Client {
     return true;
   }
   async reconnect(o = {}) {
-    if (this.leaseTransport)
+    if (this.leaseTransport && !this.resumableLease)
       throw new StatusError(410, "Cannot reconnect an exclusive lease");
     for (const t of this.transports.values()) t.fail(abortError());
-    await this.establish(this.endpoint, o);
+    const seed = await this.establish(this.endpoint, o);
+    if (this.resumableLease) this.leaseTransport = seed;
   }
   async syncConnection(t, o = {}, cut = [...t.noAck.keys()]) {
     if (t.closed && cut.length)
@@ -1461,20 +1494,35 @@ export class Client {
     const owner = await this.prepareLease(o);
     this.leaseTransport = owner;
     try {
+      const body = this.ref(OZERO).bool(readonly);
+      const resumable = !!(owner.capabilities & 16777216n);
+      const requestId = o.requestId ?? newID();
+      const resumeToken = newID();
+      if (resumable) {
+        body.bool(true).id(resumeToken);
+        this.lease = resumeToken;
+        this.resumableLease = true;
+      }
       const reply = await this.call(
           OP.LEASE,
-          this.ref(OZERO).bool(readonly).bytes(),
-          { ...o, mutation: true, requestId: o.requestId ?? newID() },
+          body.bytes(),
+          { ...o, mutation: true, requestId },
         ),
         r = new Reader(reply.result);
       if (reply.result.length) {
         invariant(r.u8() === 1);
-        this.lease = r.id();
+        const granted = r.id();
         r.done();
-      } else this.lease = "local";
+        invariant(granted !== ZERO && (!resumable || granted === resumeToken), "Lease grant identity mismatch");
+        this.lease = granted;
+      } else {
+        invariant(!resumable, "Missing resumable lease token");
+        this.lease = "local";
+      }
       this.leaseTransport = reply.transport;
+      this.resumableLease = resumable && this.lease !== "local";
     } catch (error) {
-      this.failedLease(owner, error);
+      await this.failedLease(owner, error);
       throw error;
     } finally {
       this.acquiringLease = false;
@@ -1497,13 +1545,28 @@ export class Client {
       }
       this.leaseTransport = reply.transport;
     } catch (error) {
-      this.failedLease(owner, error);
+      await this.failedLease(owner, error);
       throw error;
     } finally {
       this.acquiringLease = false;
     }
   }
-  failedLease(owner, error) {
+  async failedLease(owner, error) {
+    if (this.resumableLease) {
+      owner.fail(error);
+      try {
+        const signal = AbortSignal.timeout(5000);
+        const replacement = await this.establish(this.endpoint, {signal});
+        await replacement.request(OP.END_LEASE, this.ref(OZERO).bytes(), {signal});
+        this.lease = null;
+        this.resumableLease = false;
+        this.leaseTransport = null;
+      } catch {
+        // Retain the known token if release cannot be proven. The caller can
+        // retry endMaintenance; losing a reply is not permission to unlock.
+      }
+      return;
+    }
     if (error instanceof StatusError) {
       this.leaseTransport = null;
       return;
@@ -1514,13 +1577,16 @@ export class Client {
     this.lease = null;
   }
   async endMaintenance(o = {}) {
-    const owner = this.leaseTransport;
+    let owner = this.leaseTransport;
     if (!owner) return;
+    if (owner.closed && this.resumableLease)
+      owner = this.leaseTransport = await this.establish(this.endpoint, o);
     await this.sync(o);
     if (this.lease !== "local")
       await owner.request(OP.END_LEASE, this.ref(OZERO).bytes(), o);
     this.lease = null;
     this.leaseTransport = null;
+    this.resumableLease = false;
     for (const t of this.transports.values()) {
       await closeTransport(t, o.signal);
     }
@@ -1707,7 +1773,7 @@ export class Client {
       for (const sub of this.subscriptions.values()) sub.fail(abortError());
       this.subscriptions.clear();
     };
-    if (this.leaseTransport && !this.leaseTransport.closed) {
+    if (this.leaseTransport && (!this.leaseTransport.closed || this.resumableLease)) {
       this.closing = this.endMaintenance({ signal: AbortSignal.timeout(5000) })
         .catch(() => {})
         .finally(finish);

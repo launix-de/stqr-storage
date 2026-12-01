@@ -125,12 +125,16 @@ Requests default to a 30-second deadline (`requestTimeout`). Automatic transport
 and 503 retries preserve logical request identities. `StatusError` retains native
 status, headers and request ID. `UnknownOutcomeError` carries the request ID when
 cancellation/network loss cannot prove a mutation absent; retry identical input
-with that ID rather than inventing a new append. A lost lease coordinator is never
-silently reacquired. Acquire/release use a dedicated pinned coordinator and drain
-the client's own auxiliary connections; unrelated clients still block exclusivity.
-Cancellation sends native CANCEL. If acquisition has an unknown outcome, its
-coordinator is closed so a granted lease cannot remain hidden behind a lost reply;
-create a new Client after losing that coordinator.
+with that ID rather than inventing a new append. Negotiated object leases (capability
+bit 24) resume their existing authenticated token after socket/server loss; they
+never acquire a new grant on reconnect. Acquire/release use a dedicated coordinator
+and drain the client's own auxiliary connections; unrelated clients still block
+exclusivity. A lost acquisition reply is retried using the same request ID and separate private token.
+Cancellation attempts an explicit release; an unproven release retains the token
+for `endMaintenance` retry. Offline maintenance and legacy object leases remain
+pinned and fail closed on owner loss. Retries observe `requestTimeout` and caller
+abort; a read sink that may already contain tentative bytes is never replayed.
+
 
 Buffered reads are limited to 16 MiB. Sink methods consume native frames with an
 incremental SHA-256 and await the sink; delivered bytes are tentative until the

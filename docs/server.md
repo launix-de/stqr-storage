@@ -1136,7 +1136,64 @@ integrated S3 frontend also uses those object methods.
 read-only mode and routed auxiliary connections. `BeginBlockMaintenance` remains
 a source-compatible Go alias for `BeginObjectLease`. Existing persisted leases
 retain the historical `Block` JSON key; it denotes this generic I/O mode. There
-is no persisted format change or object-content version number.
+is no native volume-format change or object-content version number.
+
+Capability bit 24 (`RESUMABLE_LEASE`) opts a generic object lease into restart
+continuation. Its request appends `true` and a private random 16-byte resume token after the
+existing read-only boolean;
+the 17-byte version-1 token reply is unchanged. Every required member must pass an
+authenticated feature probe before acquisition. Mixed-version clusters return 501
+without granting a resumable lease; old request bodies keep their pinned behavior.
+The request ID and private token are independent: caller-provided/logged request
+IDs never grant access to a lease. Both remain stable across a lost acquisition
+reply, so retry does not invent a second owner. The coordinator installs
+all participant fences before confirming any for object I/O. Unconfirmed records
+reject ordinary object requests with 503; retry repeats participant installation
+and confirmation rather than trusting a coordinator-local partial reservation.
+A never-confirmed reservation aborted by the coordinator retains an explicit abort
+marker: retry advances its sequence with the same private token. Explicit END or
+revocation does not set that marker and cannot resurrect the released grant.
+The coordinator persists its unfinished acquisition before reservation fanout and
+an explicit releasing phase before any release fanout. Recovery serializes with
+foreground acquisition on the same lease gate. It aborts an unfinished acquisition
+or completes an explicit release even if the owner never reserved anything or
+already persisted its released tombstone. An unreachable active holder is still
+not permission for takeover. Token, epoch and sequence checks reject stale cleanup.
+
+Temporary bucket exclusion is status 503, including authenticated connection
+preflight and WebSocket upgrade. Go, C and JavaScript wait with bounded backoff
+until release or the caller's cancellation/deadline. Authentication failures,
+format mismatches, ended token reuse and actual CAS conflicts remain terminal.
+Browser upgrades hide HTTP rejection status; the JavaScript SDK uses the existing
+authenticated bucket-connect preflight on upgrade failure to classify retries.
+It carries the retained lease token in that check and does not infer a retryable
+condition from an error string. Waiting holds no admission or volume lock.
+
+Resumable records survive transport/server restart. A valid holder is never
+unlocked by a timer or missing socket. The holder reauthenticates with
+`X-STQR-Maintenance` plus `X-STQR-Lease-Owner: resume` at its original owner node;
+browser clients encode the latter as `lease-owner.<base64url("resume")>` in the
+WebSocket subprotocols. Token, account revision, bucket, owner and existing grants
+are checked again. Routed auxiliary sessions carry the token without owner status
+and cannot release it. Read-only and placement fences remain unchanged. Explicit
+account/grant revocation retires the token; unavailable metadata retains the fence.
+
+Go, C and JavaScript recover at the SDK layer. They retain request IDs and prior
+write/receipt histories: reconnect requests no implicit durability fence and never
+converts an unanswered write or an obsolete server cut into successful Sync.
+An acknowledged accepted write can be fenced after restart only when the server
+proves its original boot-qualified mark. C synchronous Sync retries that explicit
+fence within its timeout; independently captured fences join with the same lease
+token without taking ownership or releasing the source grant.
+Buffered reads can retry; tentative bytes already delivered to a JavaScript sink
+cannot be replayed safely and surface an error. Application deadlines still apply.
+Offline FSCK stays pinned to its original session. Explicit lease end reports its
+ACK; Close attempts release with a bounded timeout. Neither Go nor C release adds
+an implicit Sync. A lost holder process or unreachable release leaves the exclusive
+fence in place; another client cannot silently take it over. Keep the owning SDK
+alive to retry release, or explicitly revoke its account/grant administratively.
+There is no Rust SDK implementation in this repository; this change covers its
+three implemented SDKs.
 
 An exclusive lease does not expand operation grants. DELETE always requires its
 DELETE grant. A WRITE-only NBD client handles full-stripe trim by PUTting an empty

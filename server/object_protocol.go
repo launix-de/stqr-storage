@@ -101,6 +101,13 @@ func (s *Server) parseObject(m client.Message, ws *wsSession, p principal) (*obj
 			return nil, d, err
 		}
 	}
+	b.mu.RLock()
+	unconfirmedLease := b.lease != nil && !b.lease.Released && b.lease.Resumable && !b.lease.Confirmed
+	b.mu.RUnlock()
+	if unconfirmedLease && m.Opcode != client.BucketObjectLease && m.Opcode != client.BucketMaintenanceEnd {
+		return nil, d, fail(503, "object lease acquisition is not confirmed")
+	}
+
 	description := b.storageDescription()
 	bucketScoped := m.Opcode == client.BucketMaintenance || m.Opcode == client.BucketObjectLease || m.Opcode == client.BucketMaintenanceEnd || m.Opcode == client.BucketScan || m.Opcode == client.BucketObjectList
 	// No caller may enter the reserved metadata namespace through object RPCs.

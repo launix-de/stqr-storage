@@ -782,6 +782,7 @@ func (s *Server) execute(m client.Message, ws *wsSession) ([]byte, int, error) {
 			caps &^= client.CapabilityObjectReferences | client.CapabilityAcceptedReferences
 		}
 		if s.control != nil {
+			caps |= client.CapabilityResumableLease
 			caps |= client.CapabilityClusterControl
 			s.control.ledger.mu.Lock()
 			membership = s.control.ledger.current.Membership.Epoch
