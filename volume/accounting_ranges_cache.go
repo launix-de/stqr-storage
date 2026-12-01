@@ -120,6 +120,12 @@ func decodeAccountingRanges(raw []byte, all map[ID]bucketAllocation) (*accountin
 	}
 	for r, row := range result.rows {
 		if r.PrefixBits == 0 {
+			// The physical map is exhaustive. An absent physical bucket can
+			// retain a redundant zero scope, but never nonzero range facts.
+			total, err := addAccounting(row.totals.Ordinary, row.totals.Imported)
+			if err != nil || privateAccounting(total) != all[r.Bucket] {
+				return nil, false
+			}
 			continue
 		}
 		root := result.rows[AccountingRange{Bucket: r.Bucket}]

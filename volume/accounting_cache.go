@@ -294,7 +294,13 @@ func (v *Volume) encodeAccountingCheckpointCacheLocked() (string, []byte, error)
 	if !known || v.accounting == nil || v.owned == nil {
 		return "", nil, nil
 	}
-	count := len(v.accounting) + len(v.owned)
+	ownedCount := 0
+	for id, a := range v.owned {
+		if _, present := v.accounting[id]; present || a != (bucketAllocation{}) {
+			ownedCount++
+		}
+	}
+	count := len(v.accounting) + ownedCount
 	if count > (accountingCacheLimit-accountingCacheHeader-sha256.Size)/accountingCacheEntry {
 		return "", nil, ErrRange
 	}
@@ -308,10 +314,15 @@ func (v *Volume) encodeAccountingCheckpointCacheLocked() (string, []byte, error)
 	copy(b[40:56], v.sb.Identity.VolumeID[:])
 	copy(b[56:88], key[:])
 	binary.LittleEndian.PutUint64(b[88:96], uint64(len(v.accounting)))
-	binary.LittleEndian.PutUint64(b[96:104], uint64(len(v.owned)))
-	for _, accounts := range []map[ID]bucketAllocation{v.accounting, v.owned} {
+	binary.LittleEndian.PutUint64(b[96:104], uint64(ownedCount))
+	for which, accounts := range []map[ID]bucketAllocation{v.accounting, v.owned} {
 		ids := make([]ID, 0, len(accounts))
-		for id := range accounts {
+		for id, a := range accounts {
+			if which == 1 && a == (bucketAllocation{}) {
+				if _, present := v.accounting[id]; !present {
+					continue
+				}
+			}
 			ids = append(ids, id)
 		}
 		sort.Slice(ids, func(i, j int) bool { return bytes.Compare(ids[i][:], ids[j][:]) < 0 })
@@ -438,6 +449,13 @@ func (v *Volume) decodeAccountingCacheLocked(b []byte) (map[ID]bucketAllocation,
 	}
 	for id, a := range maps[1] {
 		all, ok := maps[0][id]
+		// A drained/deleted bucket can leave a zero owned accumulator after its
+		// last physical row disappears. Older writers serialize that harmless
+		// empty row; normalize it rather than discarding every exact cache fact.
+		if !ok && a == (bucketAllocation{}) {
+			delete(maps[1], id)
+			continue
+		}
 		if !ok || a.logical > all.logical || a.payload > all.payload || a.metadata > all.metadata || a.records > all.records || a.objects > all.objects {
 			return nil, nil, false
 		}
