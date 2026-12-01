@@ -33,7 +33,7 @@ func (b *Bucket) authorize(p principal, permission BucketPermissions) (BucketDes
 		return BucketDescription{}, ErrBucketForbidden
 	}
 	if maintenance != nil && (p.connection != maintenance && !b.leaseAllows(p.connection) || permission != BucketRead && permission != BucketDelete && permission != BucketWrite) {
-		return BucketDescription{}, fail(409, "bucket is under exclusive maintenance")
+		return BucketDescription{}, fail(503, "bucket is under exclusive maintenance")
 	}
 	d := b.storageDescription()
 	if p.connection != nil {

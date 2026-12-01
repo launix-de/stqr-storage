@@ -547,7 +547,16 @@ export class Client {
     if (this.transports.get(key) && !this.transports.get(key).closed)
       return this.transports.get(key);
     if (this.connecting.has(key)) return this.connecting.get(key);
-    const promise = this.open(endpoint, { node, signal });
+    signal = AbortSignal.any([this.life.signal, ...(signal ? [signal] : []), AbortSignal.timeout(this.requestTimeout)]);
+    const promise = (async () => {
+      for (let backoff = 50; ; backoff = Math.min(backoff * 2, 1000)) {
+        try { return await this.open(endpoint, { node, signal }); }
+        catch (error) {
+          if (!(error instanceof StatusError && error.status === 503) && !error.retryUpgrade) throw error;
+          await delay(backoff, signal);
+        }
+      }
+    })();
     this.connecting.set(key, promise);
     try {
       const t = await promise;
@@ -566,13 +575,17 @@ export class Client {
     checkSignal(signal);
     const authorization = await this.authorization(),
       csrf = typeof this.csrf === "function" ? this.csrf() : this.csrf;
-    if (!this.bucket) {
-      const u = new URL("/api/bucket-connect", this.endpoint),
+    // Browser upgrades hide their HTTP rejection status. On upgrade failure,
+    // this authenticated native preflight distinguishes temporary exclusion
+    // from credentials/format errors instead of retrying every opaque failure.
+    const preflight = async () => {
+      const u = new URL("/api/bucket-connect", this.routing === "gateway" ? this.endpoint : endpoint),
         headers = {
-          "X-STQR-Bucket": utf8Header(this.selector),
+          "X-STQR-Bucket": utf8Header(this.bucket ?? this.selector),
           "X-STQR-Format": utf8Header(this.format),
         };
       if (authorization) headers.Authorization = authorization;
+      if (!skipLease && this.lease && this.lease !== "local") headers["X-STQR-Maintenance"] = this.lease;
       if (csrf) headers["X-CSRF-Token"] = csrf;
       const response = await this.fetch(u, {
         method: "POST",
@@ -586,8 +599,10 @@ export class Client {
       const result = await response.json();
       unhex(result.bucket, 16);
       invariant(result.bucket !== ZERO);
+      invariant(!this.bucket || this.bucket === result.bucket, "Bucket identity mismatch");
       this.bucket = result.bucket;
-    }
+    };
+    if (!this.bucket) await preflight();
     const u = new URL(this.routing === "gateway" ? this.endpoint : endpoint);
     u.protocol = u.protocol === "https:" ? "wss:" : "ws:";
     u.pathname =
@@ -629,6 +644,8 @@ export class Client {
       ws.close();
       if (!skipLease && this.acquiringLease && this.resumableLease && !signal.aborted)
         return this.open(endpoint, {node, signal, skipLease: true});
+      await preflight();
+      error.retryUpgrade = true;
       throw error;
     }
     invariant(ws.protocol === "stqr.v2");

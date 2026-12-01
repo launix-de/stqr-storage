@@ -129,7 +129,23 @@ func (c *Client) connect(ctx context.Context) (*objectTransport, error) {
 	return c.connectEndpoint(ctx, c.endpoint)
 }
 func (c *Client) connectEndpoint(ctx context.Context, endpoint string) (*objectTransport, error) {
-	return c.connectEndpointLease(ctx, endpoint, true)
+	for backoff := 50 * time.Millisecond; ; backoff = min(backoff*2, time.Second) {
+		t, err := c.connectEndpointLease(ctx, endpoint, true)
+		var status *StatusError
+		if !errors.As(err, &status) || status.Status != 503 {
+			return t, err
+		}
+		timer := time.NewTimer(backoff)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-c.done:
+			timer.Stop()
+			return nil, ErrClosed
+		case <-timer.C:
+		}
+	}
 }
 func (c *Client) connectEndpointLease(ctx context.Context, endpoint string, useLease bool) (*objectTransport, error) {
 	merged, cancel := context.WithCancel(ctx)

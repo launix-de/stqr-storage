@@ -83,7 +83,10 @@ func TestClusterBlockMaintenanceRoutesAndFences(t *testing.T) {
 		t.Fatal("cluster begin", e)
 	}
 	for _, s := range []*Server{source.node, target.node} {
-		if other, e := client.Dial(ctx, s.cfg.Node.Advertise, admin.Username, admin.Password, client.ID(bucket.ID()), "fs"); e == nil {
+		short, stop := context.WithTimeout(ctx, 100*time.Millisecond)
+		other, e := client.Dial(short, s.cfg.Node.Advertise, admin.Username, admin.Password, client.ID(bucket.ID()), "fs")
+		stop()
+		if e == nil {
 			other.Close()
 			t.Fatal("another client entered cluster lease")
 		}
@@ -243,7 +246,10 @@ func TestClusterMaintenanceRetainsFenceAndResumesOwner(t *testing.T) {
 	if data, _, e := c.Get(ctx, client.ObjectID{0x81}); e != nil || string(data) != "persistent" {
 		t.Fatal("auxiliary socket did not reauthenticate after passive restart", e)
 	}
-	if other, e := client.Dial(ctx, target.node.cfg.Node.Advertise, a.Username, a.Password, client.ID(b.ID()), "fs"); e == nil {
+	short, stop := context.WithTimeout(ctx, 100*time.Millisecond)
+	other, e := client.Dial(short, target.node.cfg.Node.Advertise, a.Username, a.Password, client.ID(b.ID()), "fs")
+	stop()
+	if e == nil {
 		other.Close()
 		t.Fatal("participant restart admitted another client")
 	}

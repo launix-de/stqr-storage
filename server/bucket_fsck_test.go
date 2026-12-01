@@ -180,7 +180,9 @@ func TestBucketFsckNetworkExclusiveSweep(t *testing.T) {
 	if _, err = c.Put(ctx, client.ObjectID{5}, []byte("blocked"), client.PutOptions{RequestID: client.NewRequestID()}); err == nil {
 		t.Fatal("maintenance connection can write new references")
 	}
-	newClient, err := client.Dial(ctx, host.URL, admin.Username, admin.Password, client.ID(b.ID()), "fs")
+	short, stop := context.WithTimeout(ctx, 100*time.Millisecond)
+	newClient, err := client.Dial(short, host.URL, admin.Username, admin.Password, client.ID(b.ID()), "fs")
+	stop()
 	if err == nil {
 		newClient.Close()
 		t.Fatal("another mount entered during fsck")
@@ -193,7 +195,7 @@ func TestBucketFsckNetworkExclusiveSweep(t *testing.T) {
 	e.U64(0)
 	e.ID(client.ID{})
 	status, _ := bucketHTTPReply(t, s, client.Message{Kind: client.Request, Opcode: 0x0107, ID: client.NewRequestID(), Body: e.B}, admin.Username, admin.Password)
-	if status != 409 {
+	if status != 503 {
 		t.Fatalf("HTTP bypass status %d", status)
 	}
 	e = client.Encoder{}

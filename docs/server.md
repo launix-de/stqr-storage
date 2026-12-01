@@ -1153,6 +1153,21 @@ and confirmation rather than trusting a coordinator-local partial reservation.
 A never-confirmed reservation aborted by the coordinator retains an explicit abort
 marker: retry advances its sequence with the same private token. Explicit END or
 revocation does not set that marker and cannot resurrect the released grant.
+The coordinator persists its unfinished acquisition before reservation fanout and
+an explicit releasing phase before any release fanout. Recovery serializes with
+foreground acquisition on the same lease gate. It aborts an unfinished acquisition
+or completes an explicit release even if the owner never reserved anything or
+already persisted its released tombstone. An unreachable active holder is still
+not permission for takeover. Token, epoch and sequence checks reject stale cleanup.
+
+Temporary bucket exclusion is status 503, including authenticated connection
+preflight and WebSocket upgrade. Go, C and JavaScript wait with bounded backoff
+until release or the caller's cancellation/deadline. Authentication failures,
+format mismatches, ended token reuse and actual CAS conflicts remain terminal.
+Browser upgrades hide HTTP rejection status; the JavaScript SDK uses the existing
+authenticated bucket-connect preflight on upgrade failure to classify retries.
+It carries the retained lease token in that check and does not infer a retryable
+condition from an error string. Waiting holds no admission or volume lock.
 
 Resumable records survive transport/server restart. A valid holder is never
 unlocked by a timer or missing socket. The holder reauthenticates with

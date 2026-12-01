@@ -160,7 +160,11 @@ func (s *Server) executeMaintenance(ctx context.Context, op *objectMutation, d *
 		}
 		s.wsMu.Unlock()
 		if busy {
-			return nil, 0, fail(409, "bucket is connected elsewhere; close other clients before acquiring an exclusive lease")
+			status := 409
+			if objectIO {
+				status = 503
+			}
+			return nil, 0, fail(status, "bucket is connected elsewhere; close other clients before acquiring an exclusive lease")
 		}
 		b.mu.Lock()
 		b.maintenance = ws.authorization

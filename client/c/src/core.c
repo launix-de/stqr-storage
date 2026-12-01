@@ -1101,7 +1101,7 @@ static int reconnect_active(stqr_client *c) {
         err=connect_active_once(c);
         c->timeout=budget;
         if(!err)return 0;
-        if(!(c->capabilities&STQR_CAP_RESUMABLE_LEASE))return err;
+        if(c->status!=503 && !(c->capabilities&STQR_CAP_RESUMABLE_LEASE))return err;
         if(c->status && c->status!=503)return err;
         if(err!=-ECONNRESET && err!=-ECONNREFUSED && err!=-ETIMEDOUT && err!=-EPIPE && err!=-ENOTCONN && err!=-EHOSTUNREACH && err!=-ENETUNREACH && c->status!=503)return err;
         elapsed=sq_now_ms()-started;

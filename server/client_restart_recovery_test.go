@@ -67,7 +67,9 @@ func TestGoClientRestartRecoveryResumableLease(t *testing.T) {
 		t.Fatal("socket loss released the lease")
 	}
 	for _, s := range []*Server{source.node, target.node} {
-		other, e := client.Dial(ctx, s.cfg.Node.Advertise, a.Username, a.Password, client.ID(b.ID()), "opaque-recovery")
+		short, stop := context.WithTimeout(ctx, 100*time.Millisecond)
+		other, e := client.Dial(short, s.cfg.Node.Advertise, a.Username, a.Password, client.ID(b.ID()), "opaque-recovery")
+		stop()
 		if e == nil {
 			other.Close()
 			t.Fatal("competing holder admitted")
@@ -374,6 +376,12 @@ func lostLeaseReplyProxy(t *testing.T, endpoint string, fault ...string) (*httpt
 				m, e := client.DecodeMessage(data)
 				if e == nil && m.Kind == client.Response && m.Opcode == client.BucketObjectLease {
 					granted.Store(true)
+					if mode == "observe-busy" {
+						d := client.Decoder{B: m.Body}
+						if d.V() == 503 {
+							dropped.Store(true)
+						}
+					}
 				}
 				if e == nil && m.Kind == client.Response && m.Opcode == client.Hello && mode == "corrupt-hello" && granted.Load() && dropped.CompareAndSwap(false, true) {
 					d := client.Decoder{B: m.Body}
@@ -387,7 +395,7 @@ func lostLeaseReplyProxy(t *testing.T, endpoint string, fault ...string) (*httpt
 					m.Body[at] ^= 1
 					data = client.EncodeMessage(m)
 				}
-				if e == nil && m.Kind == client.Response && m.Opcode == client.BucketObjectLease && mode != "corrupt-hello" && dropped.CompareAndSwap(false, true) {
+				if e == nil && m.Kind == client.Response && m.Opcode == client.BucketObjectLease && mode != "corrupt-hello" && mode != "observe-busy" && dropped.CompareAndSwap(false, true) {
 					if mode == "corrupt-grant" {
 						m.Body = bytes.Clone(m.Body)
 						m.Body[len(m.Body)-1] ^= 1

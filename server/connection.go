@@ -156,11 +156,11 @@ func (s *Server) authorizeConnection(r *http.Request, p principal, allowUnboundF
 				auth.leaseOwner.Store(true)
 			}
 		}
-		if b.underMaintenance() && !b.leaseAllows(auth) {
-			return nil, p, fail(409, "bucket is under exclusive maintenance")
-		}
 		if info.Permissions == 0 || b.Describe().State == BucketDeleting {
 			return nil, p, ErrBucketForbidden
+		}
+		if b.underMaintenance() && !b.leaseAllows(auth) {
+			return nil, p, fail(503, "bucket is under exclusive maintenance")
 		}
 		auth.bucket = b
 		auth.bucketID = id
