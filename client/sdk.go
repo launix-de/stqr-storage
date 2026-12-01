@@ -190,6 +190,14 @@ func (c *Client) connectEndpointLease(ctx context.Context, endpoint string, useL
 	}
 	conn, response, e := dialer.DialContext(ctx, endpoint, headers)
 	if e != nil {
+		// Cancellation closes a pending upgrade socket. Its read may report the
+		// resulting network close before DialContext returns the context cause.
+		if err := ctx.Err(); err != nil {
+			if response != nil && response.Body != nil {
+				response.Body.Close()
+			}
+			return nil, err
+		}
 		if response != nil {
 			detail, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
 			response.Body.Close()

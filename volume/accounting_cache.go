@@ -86,12 +86,15 @@ func (v *Volume) ConfigureAccounting(o AccountingOptions) (ready bool, err error
 	if (v.deferred != nil || len(v.writebackAccounting) != 0) && priorReady && priorKnown && v.accountOwnerKnown && priorKey == v.accountOwnerKey && priorAll != nil && priorOwned != nil {
 		v.accounting, v.owned = priorAll, priorOwned
 		v.accountReady.Store(true)
-	} else if v.sb.Identity.Class != RAM && v.sb.Identity.Class != RAMCache && (len(v.writebackAccounting) != 0 || o.CachePath != "" && v.sb.Generation == v.durableGeneration && v.deferred == nil && !v.checkpointing) {
+	} else if v.sb.Identity.Class != RAM && v.sb.Identity.Class != RAMCache && (len(v.writebackAccounting) != 0 || o.CachePath != "" && v.accountingCanonicalCacheEligible()) {
 		all, owned, ok := v.loadAccountingCacheLocked()
 		v.accounting, v.owned = all, owned
 		if ok {
 			v.accountReady.Store(true)
 		}
+	}
+	if !v.accountReady.Load() && v.restoreAccountingOwnershipFromRanges() {
+		v.accountReady.Store(true)
 	}
 	if !v.accountReady.Load() {
 		// Objects==0 alone is insufficient: receipts and tombstones also count.
@@ -129,6 +132,53 @@ func (v *Volume) ConfigureAccounting(o AccountingOptions) (ready bool, err error
 	return v.accountReady.Load(), nil
 }
 
+// An authenticated optional restart cut can be empty: it has exactly the
+// canonical header and no protected OR free dirty pages. Merely allocating its
+// deferred-group container must not hide an exact canonical accounting sidecar.
+// Nonempty overlays and changed headers still require their own aggregate cut.
+func (v *Volume) accountingCanonicalCacheEligible() bool {
+	if v.sb.Generation != v.durableGeneration || v.checkpointing || v.fence != nil || v.staging != nil {
+		return false
+	}
+	if v.deferred == nil {
+		return true
+	}
+	g, fact := v.deferred, v.restoredWriteback
+	if !fact.Complete || fact.AcceptedGeneration != v.durableGeneration || fact.BaseCanonicalGeneration != v.durableGeneration || g.store == nil || g.store.count != 0 || g.protectedPages != 0 {
+		return false
+	}
+	digest, err := v.accountingDigest()
+	return err == nil && digest == fact.BaseCanonicalFingerprint
+}
+
+// Physical range counters are tied to the native header, not to placement.
+// Re-select them under the CURRENT ownership proof; never reuse old owned sums
+// after its key changes. Unknown split coverage remains cold, without an index
+// scan or a guessed zero. The new map is published only when every bucket is
+// proven, leaving ConfigureAccounting's normal rollback/publication in charge.
+func (v *Volume) restoreAccountingOwnershipFromRanges() bool {
+	if !v.accountOwnerKnown || v.accounting == nil || v.owned != nil || v.rangeAccounting == nil || v.rangeAccounting.cacheUnknown {
+		return false
+	}
+	selected := make(map[ID]bucketAllocation, len(v.accounting))
+	for id, all := range v.accounting {
+		if all.records == 0 {
+			continue
+		}
+		count, exact, err := v.selectRangeOwnership(v.ownerStamp, AccountingRange{Bucket: id})
+		if err != nil || !exact {
+			return false
+		}
+		a := privateAccounting(count)
+		if a.logical > all.logical || a.payload > all.payload || a.metadata > all.metadata || a.records > all.records || a.objects > all.objects {
+			return false
+		}
+		selected[id] = a
+	}
+	v.owned = selected
+	return true
+}
+
 // AccountingReady is lock-free. Unconfigured volumes retain their legacy lazy
 // accounting API. Servers must gate writes BEFORE acquiring a write handle:
 // queued RWMutex writers would otherwise also delay fresh readers during census.
@@ -154,13 +204,21 @@ func (d *accountingContextIO) ReadAt(p []byte, off int64) (int, error) {
 	return d.VolumeIO.ReadAt(p, off)
 }
 
-// The census holds the source volume's shared lock for the entire scan. Forward
-// its read-only view capability without extending that lifetime or bypassing
-// cancellation. Hiding this optional capability would allocate and copy a whole
-// page for every small object header, even on a mapped backend.
+// Each bounded census page holds the source volume's shared lock. Forward its
+// read-only metadata view without extending that lifetime or bypassing
+// cancellation. The optional private mapping avoids payload readahead for the
+// scattered census; other backends retain their ordinary borrowed/read fallback.
 func (d *accountingContextIO) borrowAt(off uint64, n int) ([]byte, int, error) {
 	if err := d.ctx.Err(); err != nil {
 		return nil, 0, err
+	}
+	if reader, ok := d.VolumeIO.(interface {
+		borrowMetadataAt(uint64, int) ([]byte, int, error)
+	}); ok {
+		data, read, err := reader.borrowMetadataAt(off, n)
+		if err != ErrUnsupported {
+			return data, read, err
+		}
 	}
 	if reader, ok := d.VolumeIO.(interface {
 		borrowAt(uint64, int) ([]byte, int, error)
@@ -236,7 +294,13 @@ func (v *Volume) encodeAccountingCheckpointCacheLocked() (string, []byte, error)
 	if !known || v.accounting == nil || v.owned == nil {
 		return "", nil, nil
 	}
-	count := len(v.accounting) + len(v.owned)
+	ownedCount := 0
+	for id, a := range v.owned {
+		if _, present := v.accounting[id]; present || a != (bucketAllocation{}) {
+			ownedCount++
+		}
+	}
+	count := len(v.accounting) + ownedCount
 	if count > (accountingCacheLimit-accountingCacheHeader-sha256.Size)/accountingCacheEntry {
 		return "", nil, ErrRange
 	}
@@ -250,10 +314,15 @@ func (v *Volume) encodeAccountingCheckpointCacheLocked() (string, []byte, error)
 	copy(b[40:56], v.sb.Identity.VolumeID[:])
 	copy(b[56:88], key[:])
 	binary.LittleEndian.PutUint64(b[88:96], uint64(len(v.accounting)))
-	binary.LittleEndian.PutUint64(b[96:104], uint64(len(v.owned)))
-	for _, accounts := range []map[ID]bucketAllocation{v.accounting, v.owned} {
+	binary.LittleEndian.PutUint64(b[96:104], uint64(ownedCount))
+	for which, accounts := range []map[ID]bucketAllocation{v.accounting, v.owned} {
 		ids := make([]ID, 0, len(accounts))
-		for id := range accounts {
+		for id, a := range accounts {
+			if which == 1 && a == (bucketAllocation{}) {
+				if _, present := v.accounting[id]; !present {
+					continue
+				}
+			}
 			ids = append(ids, id)
 		}
 		sort.Slice(ids, func(i, j int) bool { return bytes.Compare(ids[i][:], ids[j][:]) < 0 })
@@ -380,6 +449,13 @@ func (v *Volume) decodeAccountingCacheLocked(b []byte) (map[ID]bucketAllocation,
 	}
 	for id, a := range maps[1] {
 		all, ok := maps[0][id]
+		// A drained/deleted bucket can leave a zero owned accumulator after its
+		// last physical row disappears. Older writers serialize that harmless
+		// empty row; normalize it rather than discarding every exact cache fact.
+		if !ok && a == (bucketAllocation{}) {
+			delete(maps[1], id)
+			continue
+		}
 		if !ok || a.logical > all.logical || a.payload > all.payload || a.metadata > all.metadata || a.records > all.records || a.objects > all.objects {
 			return nil, nil, false
 		}
@@ -392,15 +468,15 @@ func (v *Volume) decodeAccountingCacheLocked(b []byte) (map[ID]bucketAllocation,
 			return nil, nil, false
 		}
 	}
-	if !v.accountOwnerKnown || !bytes.Equal(v.accountOwnerKey[:], b[56:88]) {
-		return maps[0], nil, false
-	}
 	if ranges != nil {
 		v.rangeAccounting = ranges
 	}
 	if !version2 {
 		v.rangeAccounting = newAccountingRangeIndex()
 		v.rangeAccounting.cacheUnknown = hasRecords
+	}
+	if !v.accountOwnerKnown || !bytes.Equal(v.accountOwnerKey[:], b[56:88]) {
+		return maps[0], nil, false
 	}
 	return maps[0], maps[1], true
 }

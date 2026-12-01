@@ -113,3 +113,33 @@ metadata/payload accesses, OS/device traffic, checkpoint count, physical barrier
 count and summed flush time. Legacy wire fields named `PhysicalReadBytes`
 include mmap/RAM views and are not measurements of disk reads. Summed flush time
 can overlap across volumes and is not elapsed wall-clock stall time.
+
+## Cold accounting reads
+
+Before starting a census, startup reuses an exact header-bound accounting
+witness. A restored optional cut with no protected or free dirty pages and an
+unchanged canonical header does not invalidate its sidecar merely by retaining
+an empty deferred container. Generation equality alone is insufficient.
+
+Cached ordinary/imported range totals describe physical records independently
+of placement. When the ownership key changes, startup may select a fresh owned
+map from those exact totals under the current range proof. It never trusts the
+old owned map or invents missing split counts. Unknown coverage stays cold;
+corrupt or header-mismatched witnesses remain cache misses.
+
+An absent accounting witness still requires one bounded, resumable metadata
+census before quota admission. On Linux, that census borrows from a separate
+read-only mapping with `MADV_RANDOM`. Sparse object headers therefore do not
+trigger speculative reads of nearby payload pages. Ordinary payload reads keep
+their existing mapping and sequential readahead policy.
+
+The second mapping is lazy virtual address space, not a second resident copy or
+an object index. Each scan page retains the owning Volume's shared lifetime lock;
+resize and close invalidate both mappings under the exclusive lifetime contract.
+Unsupported mappings/advice retain the existing read path. No volume format,
+additional census, foreground metadata cache or persistence barrier is added.
+
+Tests inspect the actual Linux VMA flags and exercise grow/rescan/shrink, borrow
+lifetimes, cancellation, fallback and accounting equality. Cold-device wall time
+and physical read amplification must be measured separately from mmap access
+counters; these tests do not establish a hardware throughput figure.
