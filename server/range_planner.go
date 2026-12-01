@@ -402,6 +402,7 @@ func (r *rangeManager) finishEmptyDrains() error {
 			}
 			records, err := h.ScanObjects(nil, 128)
 			if err == nil {
+				s.noteRecordUsagePublication(records)
 				err = h.PurgeBatch(records)
 			}
 			if err == nil && len(records) == 0 {

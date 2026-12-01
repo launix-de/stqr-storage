@@ -418,7 +418,7 @@ func (s *Server) executeBuckets(m client.Message, p principal) ([]byte, int, err
 	if !description.Policy.Limits.Unlimited && !s.metadataPreview {
 		usage := uint64(0)
 		if m.Opcode != client.BucketCreate && m.Opcode != client.BucketCreateInGroup {
-			usage, err = b.accountedUsageFor(description.Policy)
+			usage, err = b.primeAccountedUsageFor(description.Policy)
 			if err != nil {
 				return nil, 0, err
 			}

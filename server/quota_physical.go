@@ -4,6 +4,8 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"sort"
 
 	"github.com/launix-de/stqr-storage/client"
@@ -28,9 +30,72 @@ type quotaPhysicalSnapshot struct {
 	Volumes []quotaPhysicalVolume
 }
 
-func (b *Bucket) physicalUsage() (uint64, error) {
+func (b *Bucket) observedPhysicalUsage() (uint64, error) {
 	if b.server.storageWarming.Load() {
 		return 0, b.server.storageUnavailable()
+	}
+	if b.server.controller != nil {
+		if err := b.validateUsageOwners(b.server.placement.Load().bucketEntries(client.ID(b.ID()))); err != nil {
+			return 0, err
+		}
+	}
+	var total uint64
+	for _, v := range b.server.quotaVolumes() {
+		snapshot, err := v.TryUsageSnapshot(b.server.quotaOwnership(v))
+		if err != nil {
+			return 0, foregroundUsageError(err)
+		}
+		usage := snapshot.Owned
+		total = addCapacity(total, storagePhysical(usage, b.ID()))
+	}
+	return total, nil
+}
+func (b *Bucket) accountedUsage() (uint64, error) {
+	return b.accountedUsageFor(quotaPolicy(b.storageDescription()))
+}
+func (b *Bucket) accountedUsageFor(p BucketPolicy) (uint64, error) {
+	if b.server.storageWarming.Load() {
+		return 0, b.server.storageUnavailable()
+	}
+	if p.Limits.Accounting == "physical" {
+		return b.observedPhysicalUsage()
+	}
+	return b.observedLogicalUsage()
+}
+
+// Explicit policy/quota administration may bootstrap an authoritative cut.
+// Observation and ordinary mutation admission use accountedUsageFor instead.
+func (b *Bucket) primeAccountedUsageFor(p BucketPolicy) (uint64, error) {
+	if p.Limits.Accounting == "physical" {
+		return b.physicalUsage()
+	}
+	return b.logicalUsage()
+}
+
+// Explicit native/bootstrap measurement refreshes ownership and may wait for
+// the existing publication cut. Normal observations use observedPhysicalUsage.
+func (b *Bucket) physicalUsage() (uint64, error) {
+	if b.server.metadataPreview {
+		// A private draft borrows the source's accounting cut; it must never
+		// reinstall an older predicate if live ownership has since changed.
+		if source := b.server.draftSource; source != nil && source.controller != nil {
+			live, err := source.Bucket(b.ID())
+			if err != nil {
+				return 0, err
+			}
+			if err := live.validateUsageOwners(source.placement.Load().bucketEntries(client.ID(b.ID()))); err != nil {
+				return 0, err
+			}
+		}
+		return b.observedPhysicalUsage()
+	}
+	if b.server.storageWarming.Load() {
+		return 0, b.server.storageUnavailable()
+	}
+	if b.server.controller != nil {
+		if err := b.validateUsageOwners(b.server.placement.Load().bucketEntries(client.ID(b.ID()))); err != nil {
+			return 0, err
+		}
 	}
 	var total uint64
 	for _, v := range b.server.quotaVolumes() {
@@ -50,18 +115,7 @@ func (b *Bucket) physicalUsage() (uint64, error) {
 	}
 	return total, nil
 }
-func (b *Bucket) accountedUsage() (uint64, error) {
-	return b.accountedUsageFor(quotaPolicy(b.storageDescription()))
-}
-func (b *Bucket) accountedUsageFor(p BucketPolicy) (uint64, error) {
-	if b.server.storageWarming.Load() {
-		return 0, b.server.storageUnavailable()
-	}
-	if p.Limits.Accounting == "physical" {
-		return b.physicalUsage()
-	}
-	return b.logicalUsage()
-}
+
 func storagePhysical(usage []volume.BucketStorage, id volume.ID) uint64 {
 	for _, u := range usage {
 		if u.Bucket == id {
@@ -445,6 +499,13 @@ func (s *Server) preserveQuotaProtocol(bundle *systemBundle, descriptions []Buck
 	raw, err := json.Marshal(m)
 	if err == nil {
 		bundle.Root = bundle.add(raw)
+	}
+	return err
+}
+
+func foregroundUsageError(err error) error {
+	if errors.Is(err, volume.ErrBusy) || errors.Is(err, volume.ErrAccountingNotReady) {
+		return fmt.Errorf("%w: %w", fail(503, "volume usage is not available"), err)
 	}
 	return err
 }

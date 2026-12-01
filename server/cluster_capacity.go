@@ -128,7 +128,22 @@ func (b *Bucket) clusterUsageMode(ctx context.Context, p principal, accounting s
 }
 
 func (s *Server) administrativeQuotaCapacity(id volume.ID, strategy uint8, p principal, selection ...BucketPolicy) (bucketQuotaCapacity, error) {
-	return s.quotaCapacitySnapshot(s.ctx, id, strategy, p, false, selection...)
+	// Optional maintenance can briefly contend for the metadata mutex just
+	// after attach. Retry only busy observations outside node admission; the
+	// bounded preview still never reconstructs an object namespace.
+	ctx, cancel := context.WithTimeout(s.ctx, 3*time.Second)
+	defer cancel()
+	for {
+		snapshot, err := s.quotaCapacitySnapshot(ctx, id, strategy, p, false, selection...)
+		if !errors.Is(err, volume.ErrBusy) {
+			return snapshot, err
+		}
+		select {
+		case <-ctx.Done():
+			return bucketQuotaCapacity{}, ctx.Err()
+		case <-time.After(time.Millisecond):
+		}
+	}
 }
 
 func (s *Server) quotaCapacitySnapshot(ctx context.Context, id volume.ID, strategy uint8, p principal, internal bool, selection ...BucketPolicy) (bucketQuotaCapacity, error) {

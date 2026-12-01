@@ -121,10 +121,42 @@ reads go to STQR. Guest operating systems can use their normal caches.
 
 ## Durability and exclusion
 
-Writes and catalog create/resize/cleanup use native accepted operations. Only
+Writes and catalog create/resize/cleanup use native accepted operations. An
+ordinary write acknowledgement confirms visibility, not physical persistence.
 NBD FLUSH and FUA request explicit bucket Sync barriers. Ordinary writes, resize,
 NBD DISC, connection close and exporter shutdown do not flush. A later FLUSH/FUA
 is required for durable completion; disconnecting is not a substitute for it.
+
+Each connection pipelines up to 16 requests with at most 32 MiB of owned request
+and reply buffers by default. `Options.MaxInFlightRequests` and
+`Options.MaxInFlightBytes` configure those limits (the byte minimum is one 32-MiB
+maximum request). The reader applies backpressure before allocating a payload.
+Independent ranges proceed while another request waits for storage. Overlapping
+mutations/reads retain wire admission order; complete reply frames can arrive out
+of order and are identified by their NBD handles. Slow reply readers retain their
+buffer budget but do not retain completed storage dependencies.
+
+FLUSH captures preceding admitted work across every export sharing the catalog;
+subsequent operations wait for the barrier. FUA holds one global reservation over
+its mutation and its single explicit fence. All stripe writes use accepted ACKs,
+including FUA, preserving the SDK's per-request busy/redirect retries and stable
+request identities. Errors remain NBD errors, including ENOSPC; the exporter
+never replays an uncertain mutation or an entire partly completed FUA request.
+
+The existing `PutAsync`/`PutRangeAsync` success-free API was evaluated and is not
+used here. It requires physical Sync before dependent reads/overlapping writes,
+which would add unwanted ordinary I/O barriers. It also exposes only the first
+aggregated deferred failure, without the complete failed subset needed to retry
+a multi-stripe FUA safely after busy/placement responses. Replaying all stripes
+could repeat successful or uncertain writes; ignoring failures could acknowledge
+lost data. Accepted ACKs retain visibility and individual retry results without
+a physical fence per ordinary write. There is no payload cache hiding these
+dependencies. Cancellation joins all admitted workers before
+releasing export ownership and never adds a close-time Sync. On Linux, native
+sockets also watch hang-up/error events without consuming input, so peer closure
+cancels work even while admission is waiting for its buffer budget. Other
+platforms and custom transports detect closure through normal I/O; server context
+cancellation still wakes blocked admission and joins workers.
 
 One exporter holds a socket-scoped generic exclusive object lease (`0x011c`), with
 READ+WRITE or READ-only authorization. It admits one writer per named device;

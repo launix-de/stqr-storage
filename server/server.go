@@ -74,6 +74,7 @@ type Server struct {
 	ctx                    context.Context
 	cancel                 context.CancelFunc
 	workers                sync.WaitGroup
+	usageBootstrapSlot     chan struct{}
 	closeOnce              sync.Once
 	stopRequest            chan struct{}
 	stopOnce               sync.Once
@@ -117,10 +118,12 @@ type Server struct {
 	directory              atomic.Pointer[peerDirectoryImage]
 	placementGroups        atomic.Pointer[placementGroupImage]
 	accounts               atomic.Pointer[accountsIndex]
-	control                *controlRuntime    // initialized before accepting control RPCs
-	lineageCreationProof   bool               // private draft: creator verified receipt semantics on every member
-	admissionMembers       *client.Membership // immutable source membership for private metadata drafts
-	metadataPreview        bool               // isolated metadata draft; never owns data volumes
+	control                *controlRuntime                        // initialized before accepting control RPCs
+	lineageCreationProof   bool                                   // private draft: creator verified receipt semantics on every member
+	admissionMembers       *client.Membership                     // immutable source membership for private metadata drafts
+	metadataPreview        bool                                   // isolated metadata draft; never owns data volumes
+	draftOwnership         map[*volume.Volume]quotaOwnershipStamp // immutable proofs for borrowed draft volumes
+	draftSource            *Server                                // live authority for draft owner availability
 	controller             *clusterController
 	currentSystem          atomic.Pointer[systemView]
 	placement              atomic.Pointer[placementImage]

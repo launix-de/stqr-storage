@@ -152,7 +152,7 @@ func (s *Server) reclaimBucketMetadataLocked(ctx context.Context, b *Bucket, pha
 		}
 	}
 	b.usage.mu.Lock()
-	b.usage.valid = false
+	b.usage.invalidate()
 	b.usage.mu.Unlock()
 	return nil
 }

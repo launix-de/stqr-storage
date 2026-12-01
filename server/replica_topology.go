@@ -121,6 +121,7 @@ func (s *Server) replicaTopologyMessage(m client.Message, actor client.ID) ([]by
 				obsolete = append(obsolete, record)
 			}
 		}
+		s.noteRecordUsagePublication(obsolete)
 		if err = h.PurgeBatch(obsolete); err != nil {
 			return nil, err
 		}

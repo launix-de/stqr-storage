@@ -134,10 +134,13 @@ func (s *Server) bucketQuotaCapacityMode(id volume.ID, strategy uint8, physicalP
 	}
 	var node quotaNodeCapacity
 	for _, store := range s.placementVolumesAt(group, maskVersion) {
-		if store.State() != volume.Active {
+		stats, state, err := store.TryCapacityStats()
+		if err != nil {
+			return bucketQuotaCapacity{}, foregroundUsageError(err)
+		}
+		if state != volume.Active {
 			continue
 		}
-		stats := store.Stats()
 		class := int(stats.Identity.Class)
 		if class > 2 {
 			continue
@@ -148,15 +151,11 @@ func (s *Server) bucketQuotaCapacityMode(id volume.ID, strategy uint8, physicalP
 		node.Free[class] = addCapacity(node.Free[class], addCapacity(stats.AdmissionFreePhysical, stats.GuaranteedRemainingPhysical))
 		own := uint64(0)
 		if view := s.currentSystem.Load(); view != nil && id != (volume.ID{}) {
-			h, err := store.Open(false)
+			snapshot, err := store.TryUsageSnapshot(s.quotaOwnership(store))
 			if err != nil {
-				return bucketQuotaCapacity{}, err
+				return bucketQuotaCapacity{}, foregroundUsageError(err)
 			}
-			u, err := h.StorageUsage()
-			h.Close()
-			if err != nil {
-				return bucketQuotaCapacity{}, err
-			}
+			u := snapshot.All
 			for _, r := range view.manifest.QuotaReserves {
 				if r.Bucket == client.ID(id) && r.Node == s.quotaNode && r.Volume == client.ID(stats.Identity.VolumeID) {
 					own = addCapacity(own, subtractCapacity(r.Backing, storagePhysical(u, id)))
@@ -191,7 +190,7 @@ func (s *Server) bucketQuotaCapacityMode(id volume.ID, strategy uint8, physicalP
 		} else if len(b.storageDescription().ClonePeers) > 0 {
 			usage, e = b.observedCOWLogicalUsage()
 		} else {
-			usage, e = b.logicalUsage()
+			usage, e = b.observedLogicalUsage()
 		}
 		if e != nil {
 			return bucketQuotaCapacity{}, e

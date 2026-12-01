@@ -3,6 +3,7 @@ package server
 
 import (
 	"context"
+	"github.com/launix-de/stqr-storage/volume"
 	"runtime"
 	"sync/atomic"
 	"time"
@@ -67,4 +68,12 @@ func (s *Server) lockParallelUserObjectIO() {
 func (s *Server) unlockParallelUserObjectIO() {
 	s.opMu.RUnlock()
 	s.ioPriority.users.Add(-1)
+}
+
+// Queued foreground metadata work retains priority without holding node
+// admission or routing guards while the native lock is unavailable.
+func (s *Server) waitUserMetadata(ctx context.Context, v *volume.Volume) (*volume.Handle, error) {
+	s.ioPriority.users.Add(1)
+	defer s.ioPriority.users.Add(-1)
+	return openUsageReadContext(ctx, v)
 }

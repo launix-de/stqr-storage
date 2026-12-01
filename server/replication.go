@@ -237,7 +237,10 @@ func (s *Server) checkPendingReplicas(include func(volume.Key) bool) error {
 func (s *Server) pendingReplicaGrowth(bucket volume.ID) (uint64, error) {
 	var growth uint64
 	for _, v := range s.quotaVolumes() {
-		h, err := v.Open(false)
+		h, acquired, err := v.TryOpen(false)
+		if err == nil && !acquired {
+			return 0, fail(503, "replica usage is busy")
+		}
 		if err != nil {
 			return 0, err
 		}
@@ -586,6 +589,7 @@ func (s *Server) replicaAuthorityAttempt(m client.Message, actor client.ID) ([]b
 		if err = h.DecideReplica(header.Request.ID, header.Binding); err != nil {
 			return nil, err
 		}
+		s.noteBucketUsagePublication(header.Request.Key.Bucket)
 		result, err := h.PublishReplica(header.Request.ID, header.Binding)
 		if err == nil && s.objectSubscriptions.watched(header.Request.Key) {
 			if !record.IsSnapshot() {
@@ -790,6 +794,7 @@ func (r *replicaManager) start() {
 							if record.State == volume.ReplicaAborted {
 								_ = h.FinishReplicaAbort(record.Request.ID, record.Binding)
 							} else if current.State == volume.ReplicaDecided {
+								s.noteBucketUsagePublication(record.Request.Key.Bucket)
 								result, e := h.PublishReplica(record.Request.ID, record.Binding)
 								if e == nil {
 									published = true
@@ -805,7 +810,7 @@ func (r *replicaManager) start() {
 							if b, e := s.Bucket(record.Request.Key.Bucket); e == nil {
 								if !s.applyUserQuotaReplicaPublication(b, current, publishedInfo) {
 									b.usage.mu.Lock()
-									b.usage.valid = false
+									b.usage.invalidate()
 									b.usage.mu.Unlock()
 								}
 							}

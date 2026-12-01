@@ -6,6 +6,7 @@ import (
 	"context"
 	"github.com/launix-de/stqr-storage/client"
 	"io"
+	"time"
 
 	"github.com/launix-de/stqr-storage/volume"
 )
@@ -116,14 +117,15 @@ func (s *Server) cowLogicalPage(ctx context.Context, bucket volume.ID, after *vo
 	}
 	return out, next, more, nil
 }
-func (b *Bucket) cowLogicalUsage() (uint64, error) {
+func (b *Bucket) cowLogicalUsage() (uint64, error) { return b.cowLogicalUsageContext(b.server.ctx) }
+func (b *Bucket) cowLogicalUsageContext(ctx context.Context) (uint64, error) {
 	var used uint64
 	var after *volume.ObjectID
 	for {
-		if err := b.server.ctx.Err(); err != nil {
+		if err := ctx.Err(); err != nil {
 			return 0, err
 		}
-		page, next, more, err := b.server.cowLogicalPage(b.server.ctx, b.ID(), after, 128, true)
+		page, next, more, err := b.server.cowLogicalPage(ctx, b.ID(), after, 128, true)
 		if err != nil {
 			return 0, err
 		}
@@ -137,6 +139,11 @@ func (b *Bucket) cowLogicalUsage() (uint64, error) {
 			return used, nil
 		}
 		after = &next
+		select {
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		case <-time.After(time.Millisecond):
+		}
 	}
 }
 

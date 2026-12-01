@@ -98,6 +98,9 @@ func (stamp quotaOwnershipStamp) OwnershipForEntireBucket(bucket volume.ID) (boo
 }
 
 func (s *Server) quotaOwnership(v *volume.Volume) quotaOwnershipStamp {
+	if stamp, borrowed := s.draftOwnership[v]; borrowed {
+		return stamp
+	}
 	image := s.placement.Load()
 	view := s.currentSystem.Load()
 	id := v.Identity().VolumeID

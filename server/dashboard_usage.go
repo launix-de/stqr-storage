@@ -13,16 +13,31 @@ import (
 // scans or per-bucket peer RPCs. One page shares one immutable telemetry image.
 // Missing/stale owners remain unknown; they are not zero bytes of usage.
 type dashboardBucketUsage struct {
-	controller bool
-	placement  *placementImage
-	values     map[client.ID]map[client.ID]client.BucketStats
-	local      client.ID
-	system     volume.Stats
+	controller     bool
+	placement      *placementImage
+	values         map[client.ID]map[client.ID]client.BucketStats
+	local          client.ID
+	system         volume.Stats
+	localLogical   map[client.ID]uint64
+	localAmbiguous bool
+	ownerVolumes   map[client.ID]map[client.ID]bool
 }
 
 func (s *Server) dashboardBucketUsage() dashboardBucketUsage {
 	local := s.CollectStats(client.StatsFilter{})
 	image := dashboardBucketUsage{controller: s.controller != nil, placement: s.placement.Load(), values: make(map[client.ID]map[client.ID]client.BucketStats), local: local.Node, system: s.system.Stats()}
+	image.ownerVolumes = make(map[client.ID]map[client.ID]bool)
+	image.localLogical = make(map[client.ID]uint64)
+	image.localAmbiguous = len(s.quotaVolumes()) > 1
+	for _, b := range s.bucketSnapshots() {
+		bucket, err := s.Bucket(mustBucketID(b.ID))
+		if err != nil {
+			continue
+		}
+		if n, err := bucket.observedCOWLogicalUsage(); err == nil {
+			image.localLogical[client.ID(bucket.ID())] = n
+		}
+	}
 	add := func(snapshot client.StatsSnapshot) {
 		if snapshot.MembershipEpoch != local.MembershipEpoch || snapshot.Generation != local.Generation || snapshot.MapRevision != local.MapRevision {
 			return
@@ -31,6 +46,11 @@ func (s *Server) dashboardBucketUsage() dashboardBucketUsage {
 		for _, b := range snapshot.Buckets {
 			entries[b.ID] = b
 		}
+		volumes := make(map[client.ID]bool, len(snapshot.Volumes))
+		for _, v := range snapshot.Volumes {
+			volumes[v.ID] = true
+		}
+		image.ownerVolumes[snapshot.Node] = volumes
 		image.values[snapshot.Node] = entries
 	}
 	// Legacy telemetry represents unavailable local quota accounting as zero
@@ -80,6 +100,7 @@ func (image dashboardBucketUsage) used(d BucketDescription) (uint64, error) {
 		return 0, errors.New("Belegung des COW-Verbunds noch nicht als Statistik verfügbar")
 	}
 	owners := map[client.ID]bool{image.local: true}
+	unbound := !image.controller && image.localAmbiguous
 	if image.controller {
 		owners = map[client.ID]bool{}
 		replicated := false
@@ -96,7 +117,12 @@ func (image dashboardBucketUsage) used(d BucketDescription) (uint64, error) {
 			}
 			primaries := 0
 			for _, location := range entry.Locations {
+				counted := location.Role == 0 || d.Policy.Limits.Accounting == "physical" && location.Role == 1
+				if counted && location.Volume != (client.ID{}) && image.ownerVolumes != nil && !image.ownerVolumes[location.Node][location.Volume] {
+					return 0, errors.New("Statistik eines zuständigen Volumes nicht verfügbar")
+				}
 				if location.Role == 0 {
+					unbound = unbound || location.Volume == (client.ID{})
 					primaries++
 					owners[location.Node] = true
 				}
@@ -117,6 +143,27 @@ func (image dashboardBucketUsage) used(d BucketDescription) (uint64, error) {
 		if replicated && d.Policy.Limits.Accounting == "logical" && len(owners) > 1 {
 			return 0, errors.New("Logische Belegung benötigt getrennte Range-Statistiken")
 		}
+	}
+	if unbound && d.Policy.Limits.Accounting == "logical" {
+		if len(owners) == 1 && owners[image.local] {
+			if n, known := image.localLogical[client.ID(id)]; known {
+				return n, nil
+			}
+		}
+		// Exact maintained zero on every owner is also a deduplicated zero:
+		// repeated zero-length records cannot hide positive logical bytes.
+		allZero := true
+		for node := range owners {
+			value, known := image.values[node][client.ID(id)]
+			if !known || value.LogicalBytes != 0 {
+				allZero = false
+				break
+			}
+		}
+		if allZero {
+			return 0, nil
+		}
+		return 0, errors.New("Logische Belegung ungepinnter Kopien noch nicht verfügbar")
 	}
 	var total uint64
 	for node := range owners {

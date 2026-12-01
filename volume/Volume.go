@@ -459,6 +459,21 @@ func (v *Volume) CloseWithWritebackToken(token ID) (WritebackFact, error) {
 // before accepting writes after reopen. Mutations consume only their explicitly
 // granted GuaranteedAllowance; the owner accounts that exact physical decrease.
 func (v *Volume) SetGuaranteedReserve(n uint64) error {
+	// Reinstalling an unchanged reserve needs only shared admission. Preserve
+	// the ordinary failure/capacity checks even for an unchanged zero value.
+	v.mu.RLock()
+	if v.guaranteed == n {
+		err := v.check(false)
+		if err == nil {
+			free := v.sb.FreeBytes - min(v.sb.FreeBytes, v.writebackReservePhysicalLocked())
+			if n > free || v.inFlightReserved > free-n {
+				err = ErrFull
+			}
+		}
+		v.mu.RUnlock()
+		return err
+	}
+	v.mu.RUnlock()
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	if e := v.check(false); e != nil {

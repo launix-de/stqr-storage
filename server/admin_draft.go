@@ -23,7 +23,11 @@ type adminDraft struct {
 }
 
 func (d *adminDraft) close() error {
+	d.server.mu.Lock()
+	d.server.closed = true
+	d.server.mu.Unlock()
 	d.server.cancel()
+	d.server.workers.Wait()
 	return d.server.system.Close()
 }
 
@@ -116,6 +120,16 @@ func (s *Server) newAdminPreview() (_ *Server, err error) {
 		preview.volumes[id] = &copy
 	}
 	s.mu.RUnlock()
+	// Data volumes retain the live node's installed ownership predicate. A
+	// controller-free preview must never reproject those borrowed counters as
+	// standalone ownership or invent its own proof for an existing cluster cut.
+	preview.draftOwnership = make(map[*volume.Volume]quotaOwnershipStamp)
+	preview.draftSource = s
+	for _, managed := range preview.volumes {
+		if managed.store != root {
+			preview.draftOwnership[managed.store] = s.quotaOwnership(managed.store)
+		}
+	}
 	if view := s.currentSystem.Load(); view != nil {
 		preview.admissionMembers = &view.manifest.Membership
 	}
