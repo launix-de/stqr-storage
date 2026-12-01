@@ -11,6 +11,34 @@ already published under a different upper name, directory lookup fails with
 `EOPNOTSUPP`; it never exposes the upper content through that protected alias.
 This prevents hardlinks from bypassing a path-based overlay whitelist.
 
+## Buffered writes and independent block submission
+
+Linux FUSE and Windows/WinFsp share the Go `FileWriteBuffer`. It owns up to
+8 MiB of staged bytes across the adapter. Contiguous writes can therefore span
+several 1-MiB format blocks before publication. On flush, the existing Go
+filesystem transaction submits independent object edits before joining their
+results. Direct Go API callers can use the same buffer; `Filesystem.WriteAt`
+itself still waits for publication before returning.
+
+The standalone Linux `kstqr` driver uses the Linux page cache and batches up to
+8 MiB of contiguous dirty data. Both its independent data edits and the payload
+chunks of a large REDO intent are submitted before waiting for their replies.
+The intent descriptor and dependent inode metadata wait for all required chunks.
+Repeated edits of one object retain their ordering, and older transports retain
+the existing serial fallback. Object IDs, 1-MiB format blocks and recovery formats
+are unchanged.
+
+Buffer pressure, noncontiguous writes and dependent operations can require a
+flush. Reads through the same adapter observe its preceding writes; failed
+publication retains data for retry. Ordinary buffered writes and close add no
+implicit durability fence. Explicit sync operations flush preceding data and
+confirm persistence under the adapter's existing contract.
+
+Native overlay mounts use their corresponding Go/FUSE, Windows or kernel
+writeback path. The browser filesystem plugin currently reads files and can
+initialize a root; it has no file-write operation. The boot NFS service exposes
+boot images, rather than a separate writable STFS implementation.
+
 ## Incremental backups
 
 Normal filesystem buckets support `rsync -aH --link-dest=...` in both Linux

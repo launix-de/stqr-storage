@@ -303,6 +303,24 @@ static int edit_wait(struct ks_fs *f, struct ks_edit_completion *job)
   if (err) return err;
  }
 }
+/* Joining is separate from submission: callers send their independent window
+ * before waiting for a single reply. Drain every admitted request before the
+ * payload memory or its publication marker can be released. */
+static int edit_complete(struct ks_fs *f, struct ks_edit_completion *job)
+{
+ int result = edit_wait(f, job);
+ if(result==-EAGAIN && job->result.status==412 && f->references) {
+  void *observed=NULL;size_t size=0;stqr_info info;
+  int check=get_object(f,job->id,&observed,&size,&info);
+  result=-EIO;
+  if(!check && ((job->full&&size==job->size&&!memcmp(observed,job->data,size)) ||
+     (!job->full&&job->offset<=size&&job->size<=size-job->offset&&
+      !memcmp((u8 *)observed+job->offset,job->data,job->size))))result=0;
+  sq_free(observed);
+ }
+ sq_free(job->result.data);
+ return result;
+}
 static int apply_edits(struct ks_fs *f, stqr_object_id tx, const struct buf *encoded, bool legacy,
 		       u64 *index)
 {
@@ -397,18 +415,7 @@ static int apply_edits(struct ks_fs *f, stqr_object_id tx, const struct buf *enc
     err=done(&d);
 complete:
     if(results)for(unsigned j=0;j<count;j++)if(results[j].submitted) {
-        struct ks_edit_completion *job=&results[j];int result;
-        result=edit_wait(f,job);
-        if(result==-EAGAIN && job->result.status==412 && f->references) {
-            void *observed=NULL;size_t size=0;stqr_info info;
-            int check=get_object(f,job->id,&observed,&size,&info);
-            result=-EIO;
-            if(!check && ((job->full&&size==job->size&&!memcmp(observed,job->data,size)) ||
-               (!job->full&&job->offset<=size&&job->size<=size-job->offset&&
-                !memcmp((u8 *)observed+job->offset,job->data,job->size))))result=0;
-            sq_free(observed);
-        }
-        sq_free(job->result.data);if(!err)err=result;
+        int result=edit_complete(f,&results[j]);if(!err)err=result;
     }
     kfree(results);
     return err;
@@ -486,13 +493,35 @@ static int intent_store_at(struct ks_fs *f, struct buf *raw, stqr_object_id id)
 	number(&head, 0, 1);
 	number(&head, raw->n, 4);
 	number(&head, (raw->n + SQ_CHUNK - 1) / SQ_CHUNK, 4);
-	for (at = 0; at < raw->n; at += SQ_CHUNK) {
-		stqr_object_id part;
-		err = immutable(f, raw->p + at, min_t(size_t, SQ_CHUNK, raw->n - at), &part);
-		if (err)
-			break;
-		put(&head, part.bytes, 32);
-	}
+ /* REDO payload blocks are independent, just like the decided data edits.
+  * Keep their replies off the submission path, but never publish the descriptor
+  * before all parts are visible. Older transports retain the serial fallback. */
+ size_t count=(raw->n+SQ_CHUNK-1)/SQ_CHUNK;
+ struct ks_edit_completion *parts=kcalloc(count,sizeof(*parts),GFP_NOFS);
+ for (at = 0; at < raw->n; at += SQ_CHUNK) {
+  stqr_object_id part;
+  size_t n=min_t(size_t,SQ_CHUNK,raw->n-at);
+  err=sq_random(part.bytes,32);
+  if(err)break;
+  struct ks_rpc *rpc=ks_rpc_lock(f,part);
+  bool capable=parts && rpc->receive_started &&
+               (stqr_capabilities(rpc->client)&STQR_CAP_CONNECTION_SYNC);
+  mutex_unlock(&rpc->lock);
+  if(capable) {
+   struct ks_edit_completion *job=&parts[at/SQ_CHUNK];
+   job->id=part;job->data=raw->p+at;job->size=n;job->full=true;
+   job->options.accepted=1;job->options.absent=1;
+   err=stqr_request_id(&job->options.request_id);
+   if(!err)err=edit_submit(f,job);
+  } else err=cas_object(f,part,raw->p+at,n,NULL,0,true);
+  if(err)break;
+  put(&head,part.bytes,32);
+  if(head.err){err=head.err;break;}
+ }
+ if(parts)for(size_t i=0;i<count;i++)if(parts[i].submitted) {
+  int result=edit_complete(f,&parts[i]);if(!err)err=result;
+ }
+ kfree(parts);
 	if (!err)
 		err = head.err ? head.err : cas_object(f, id, head.p, head.n, NULL, 0, true);
 	drop(&head);
