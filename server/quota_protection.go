@@ -2,9 +2,13 @@
 package server
 
 import (
+	"context"
+	"errors"
+	"path/filepath"
+	"time"
+
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
-	"path/filepath"
 )
 
 func (s *Server) remainingPhysical(view *systemView, node, device client.ID, usage []volume.BucketStorage) uint64 {
@@ -128,10 +132,43 @@ func (s *Server) refreshQuotaProtectionForegroundLocked(stores ...*volume.Volume
 			return fail(503, "volume quota protection requires bootstrap")
 		}
 		if err := v.TryRefreshGuaranteedReserve(s.quotaOwnership(v), func(u []volume.BucketStorage) uint64 { return s.quotaReserve(client.ID(id), u) }); err != nil {
+			if errors.Is(err, volume.ErrBusy) {
+				return &quotaProtectionWait{v}
+			}
 			return foregroundUsageError(err)
 		}
 	}
 	return nil
+}
+
+// A reserve refresh needs exclusive metadata admission even when selection
+// succeeded under a native reader. Wait outside node/routing/key guards, without
+// requesting durability or consuming the operation's payload. The next attempt
+// must rebuild all authority and accounting proofs.
+type quotaProtectionWait struct{ volume *volume.Volume }
+
+func (*quotaProtectionWait) Error() string { return "waiting for quota reserve metadata admission" }
+
+func (s *Server) waitQuotaProtection(ctx context.Context, v *volume.Volume) error {
+	s.ioPriority.users.Add(1)
+	defer s.ioPriority.users.Add(-1)
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		h, acquired, err := v.TryOpenBuffered()
+		if err == nil && acquired {
+			return h.Close()
+		}
+		if err != nil && !errors.Is(err, volume.ErrBusy) {
+			return foregroundUsageError(err)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Millisecond):
+		}
+	}
 }
 
 // ensureQuotaPolicies is allocation-free between catalog/control publications.

@@ -537,6 +537,13 @@ func (b *Bucket) mutateUnmetered(ctx context.Context, p principal, id volume.Obj
 			// outside node admission, without replaying the mutation/payload.
 			return result, published.volume.CheckpointThrough(published.generation)
 		}
+		var quotaWait *quotaProtectionWait
+		if errors.As(err, &quotaWait) {
+			if err = b.server.waitQuotaProtection(ctx, quotaWait.volume); err != nil {
+				return volume.Result{}, err
+			}
+			continue
+		}
 		var admission *metadataAdmissionWait
 		if errors.As(err, &admission) {
 			if err = ctx.Err(); err != nil {
