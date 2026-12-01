@@ -104,9 +104,10 @@ func TestPrefixCOWAuthorizationBoundaries(t *testing.T) {
 	source, _ := createProtocolBucket(t, s, "source")
 	own := prefixCreate(t, s, alice, "alice-own")
 	foreign := prefixCreate(t, s, bob, "bob-own")
-	prefixReadGrant(t, s, source, alice, BucketWrite)
+	// WRITE implies READ; an append-only grant is a source without READ.
+	prefixReadGrant(t, s, source, alice, BucketAppend)
 	if _, status := s.dispatchAs(prefixCloneMessage(source.ID(), own.ID()), nil, alice); status != 403 {
-		t.Fatal("write-only source", status)
+		t.Fatal("append-only source", status)
 	}
 	prefixReadGrant(t, s, source, alice, BucketRead)
 	prefixReadGrant(t, s, foreign, alice, BucketAllPermissions)

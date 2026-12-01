@@ -388,6 +388,13 @@ func (s *Server) cowPrepareWrite(ctx context.Context, b *Bucket, id volume.Objec
 	if p.cowInternal || bucketLocalReferenceRoot(id) || len(b.storageDescription().ClonePeers) == 0 {
 		return [32]byte{}, false, nil
 	}
+	// Protocol routing normally proves this first. Internal Bucket callers must
+	// not materialize preimages on a follower before the later mutation fence.
+	if s.controller != nil {
+		if err := s.checkObjectOwner(b.ID(), id, false); err != nil {
+			return [32]byte{}, false, err
+		}
+	}
 	g, err := s.cowTopology()
 	if err != nil {
 		return [32]byte{}, false, err

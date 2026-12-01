@@ -226,7 +226,7 @@ func (s *Server) executeBucketQuotaCapacity(m client.Message, p principal) ([]by
 	accounting := "logical"
 	if m.Opcode == client.BucketGroupCapacity {
 		schema = d.U16()
-		if schema != 1 && schema != 2 {
+		if schema != 1 && schema != 2 && schema != 3 {
 			return nil, 0, client.ErrProtocol
 		}
 		group = d.ID().String()
@@ -235,12 +235,16 @@ func (s *Server) executeBucketQuotaCapacity(m client.Message, p principal) ([]by
 	strategy := d.U8()
 	profile := d.U8()
 	ppm := d.U32()
-	if schema == 2 {
+	if schema >= 2 {
 		a := d.U8()
 		if a > 1 {
 			return nil, 0, client.ErrProtocol
 		}
 		accounting = []string{"logical", "physical"}[a]
+	}
+	var copies uint16
+	if schema == 3 {
+		copies = d.U16()
 	}
 	if d.Done() != nil {
 		return nil, 0, fail(400, "invalid bucket capacity request")
@@ -253,9 +257,23 @@ func (s *Server) executeBucketQuotaCapacity(m client.Message, p principal) ([]by
 	}
 	var selection []BucketPolicy
 	if group != "" {
-		policy, err := s.policyForGroup(DefaultBucketPolicy(), group, true)
+		base := DefaultBucketPolicy()
+		if id != (volume.ID{}) {
+			if bucket, err := s.Bucket(id); err == nil {
+				base = bucket.Describe().Policy
+			}
+		}
+		if schema == 3 {
+			base.ReplicaOverride = copies
+		}
+		policy, err := s.policyForGroup(base, group, true)
 		if err != nil {
 			return nil, 0, err
+		}
+		if schema == 3 {
+			if err := s.validateBucketReplicaRequest(policy, copies); err != nil {
+				return nil, 0, err
+			}
 		}
 		strategy = uint8(bucketClass(policy))
 		policy.Limits.Accounting = accounting

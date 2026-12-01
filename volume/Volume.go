@@ -333,7 +333,8 @@ func (v *Volume) check(write bool) error {
 		return ErrClosed
 	}
 	if v.failed != nil {
-		return fmt.Errorf("%w: %v", ErrRecovery, v.failed)
+		// Keep the capacity/I/O cause discoverable while retaining the recovery fence.
+		return fmt.Errorf("%w: %w", ErrRecovery, v.failed)
 	}
 	if write && v.state == Draining {
 		return ErrDraining

@@ -57,7 +57,7 @@ func (s *Server) executePlacementAdmin(m client.Message, p principal) ([]byte, i
 	}
 	d := client.Decoder{B: m.Body}
 	schema := d.U16()
-	if schema != 1 && schema != 2 {
+	if schema != 1 && schema != 2 && !(schema == 3 && m.Opcode == bucketSetPlacementGroup) {
 		return nil, 0, client.ErrProtocol
 	}
 	object := s.placementGroups.Load().object
@@ -130,9 +130,14 @@ func (s *Server) executePlacementAdmin(m client.Message, p principal) ([]byte, i
 			group = d.ID().String()
 		}
 		var limits *BucketLimits
-		if schema == 2 {
+		if schema >= 2 {
 			l := decodePGLimits(&d)
 			limits = &l
+		}
+		var copies *uint16
+		if schema == 3 {
+			n := d.U16()
+			copies = &n
 		}
 		if d.Done() != nil || bucket == systemBucket {
 			return nil, 0, ErrBucketInvalid
@@ -154,7 +159,7 @@ func (s *Server) executePlacementAdmin(m client.Message, p principal) ([]byte, i
 						return nil, 0, ErrBucketConflict
 					}
 					maskVersion = g.Effective.Version
-					if schema == 2 && g.Desired != nil {
+					if schema >= 2 && g.Desired != nil {
 						maskVersion = g.Desired.Version
 					}
 					found = true
@@ -173,7 +178,7 @@ func (s *Server) executePlacementAdmin(m client.Message, p principal) ([]byte, i
 		}
 		if schema == 1 && group == defaultPlacementGroup.String() {
 			mask, _ := s.placementGroups.Load().mask(group, maskVersion)
-			if mask.Storage != nil && *mask.Storage != storagePolicy(description.Policy) {
+			if mask.Storage != nil && !mask.Storage.matchesBucket(description.Policy) {
 				base := description.Policy
 				base.PlacementGroup = ""
 				base.PlacementMaskVersion = 0
@@ -184,17 +189,25 @@ func (s *Server) executePlacementAdmin(m client.Message, p principal) ([]byte, i
 				group, maskVersion = compatible.PlacementGroup, compatible.PlacementMaskVersion
 			}
 		}
-		if description.Policy.PlacementGroup != group || description.Policy.PlacementMaskVersion != maskVersion || limits != nil && *limits != description.Policy.Limits {
+		if description.Policy.PlacementGroup != group || description.Policy.PlacementMaskVersion != maskVersion || limits != nil && *limits != description.Policy.Limits || copies != nil && *copies != description.Policy.ReplicaOverride {
 			if description.Policy.Version == ^uint64(0) {
 				return nil, 0, volume.ErrRange
 			}
 			policy := description.Policy
 			policy.Version++
 			policy.PlacementGroup, policy.PlacementMaskVersion = group, maskVersion
-			if schema == 2 {
+			if copies != nil {
+				policy.ReplicaOverride = *copies
+			}
+			if schema >= 2 {
 				var err error
 				policy, err = s.policyForGroup(policy, group, true)
 				if err != nil {
+					return nil, 0, err
+				}
+			}
+			if copies != nil {
+				if err := s.validateBucketReplicaRequest(policy, *copies); err != nil {
 					return nil, 0, err
 				}
 			}
@@ -208,12 +221,14 @@ func (s *Server) executePlacementAdmin(m client.Message, p principal) ([]byte, i
 				return nil, 0, err
 			}
 			if schema == 1 { // Bind an unused legacy mask to its first bucket's contract.
-				if err := s.bindLegacyGroupStorage(group, storagePolicy(policy)); err != nil {
-					return nil, 0, err
+				if mask, ok := s.placementGroups.Load().mask(group, maskVersion); !ok || mask.Storage == nil || !mask.Storage.matchesBucket(policy) {
+					if err := s.bindLegacyGroupStorage(group, storagePolicy(policy)); err != nil {
+						return nil, 0, err
+					}
 				}
 				object = s.placementGroups.Load().object
 				mask, _ := s.placementGroups.Load().mask(group, maskVersion)
-				if mask.Storage != nil && *mask.Storage != storagePolicy(policy) {
+				if mask.Storage != nil && !mask.Storage.matchesBucket(policy) {
 					return nil, 0, fail(409, "use schema 2 to select the group's storage policy")
 				}
 			}

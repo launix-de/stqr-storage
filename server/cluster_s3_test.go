@@ -94,16 +94,16 @@ func TestDaemonS3ExtendsAndReadsThroughEitherNode(t *testing.T) {
 	if response.Code != 404 {
 		t.Fatal("rejected S3 PUT published an object", response.Code)
 	}
-	// Frontend internals need GET/CAS even for write-only or delete-only HTTP
-	// grants. Their private sessions must retain that original grant throughout.
+	// WRITE always implies READ. Frontend internals need GET/CAS even for a
+	// delete-only HTTP grant; private sessions retain that original grant.
 	grant(BucketWrite)
 	response = s3TestRequest(t, source.node, http.MethodPut, "/s3/cluster-s3/write-only", []byte("write-only value"), nil)
 	if response.Code != 200 {
 		t.Fatal("write-only S3 internals", response.Code, response.Body.String())
 	}
 	response = s3TestRequest(t, target.node, http.MethodGet, "/s3/cluster-s3/write-only", nil, nil)
-	if response.Code != 403 {
-		t.Fatal("write-only grant acquired public READ", response.Code)
+	if response.Code != 200 {
+		t.Fatal("WRITE grant did not imply READ", response.Code)
 	}
 	grant(BucketDelete)
 	response = s3TestRequest(t, target.node, http.MethodDelete, "/s3/cluster-s3/write-only", nil, nil)
