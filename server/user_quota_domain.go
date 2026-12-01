@@ -305,12 +305,12 @@ func (s *Server) applyUserQuotaReplicaPublication(b *Bucket, prior volume.Replic
 		return true
 	}
 	if s.control == nil {
-		b.usage.valid = false
+		b.usage.invalidate()
 		return true
 	}
 	entry, known := s.placement.Load().lookup(client.ID(b.ID()), client.ObjectID(prior.Request.Key.Object))
 	if !known || len(entry.Locations) == 0 {
-		b.usage.valid = false
+		b.usage.invalidate()
 		return true
 	}
 	if entry.Locations[0].Node != s.control.ledger.node {

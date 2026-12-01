@@ -665,6 +665,16 @@ func TestParallelAdmissionUnpinnedMultipleVolumeCohortUsesExclusiveFallback(t *t
 	if ready {
 		t.Fatal("absent/unknown physical lookup admitted parallel fast path")
 	}
+	// Real control publication installs ownership before admitting clients.
+	// This fixture edits the placement directly, so perform that admin step
+	// explicitly. Cold logical reconstruction now runs outside admission.
+	s.opMu.Lock()
+	err = s.refreshQuotaProtectionLocked()
+	s.opMu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitLivenessUsage(t, s, b, 8)
 	gate := &parallelPayloadGate{Reader: bytes.NewReader([]byte("first")), entered: make(chan struct{}), release: make(chan struct{})}
 	var once sync.Once
 	release := func() { once.Do(func() { close(gate.release) }) }

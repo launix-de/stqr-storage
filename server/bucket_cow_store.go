@@ -269,13 +269,18 @@ func (s *Server) cowPeerMutation(ctx context.Context, m client.Message, bucket v
 		if err != nil {
 			return nil, err
 		}
+		if s.controller != nil {
+			if err := b.validateUsageOwners(s.placement.Load().bucketEntries(client.ID(bucket))); err != nil {
+				return nil, err
+			}
+		}
 		var after *volume.ObjectID
 		if hasAfter {
 			after = &object
 		}
 		seen := map[volume.ObjectID]bool{}
 		for _, v := range b.allVolumes() {
-			h, err := v.Open(false)
+			h, err := openUsageReadContext(ctx, v)
 			if err != nil {
 				return nil, err
 			}

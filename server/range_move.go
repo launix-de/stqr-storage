@@ -397,6 +397,7 @@ func (r *rangeManager) cleanupBatch(ctx context.Context, p rangePlan, v *volume.
 		}
 		var generation uint64
 		if len(objects) > 0 {
+			r.server.noteRecordUsagePublication(objects)
 			generation, err = h.PurgeBatchAccepted(objects)
 		} else {
 			generation, err = h.ForgetRequestsAccepted(ids)
@@ -421,6 +422,7 @@ func (r *rangeManager) cleanupBatch(ctx context.Context, p rangePlan, v *volume.
 			h, err := v.Open(true)
 			if err == nil {
 				if len(objects) > 0 {
+					r.server.noteRecordUsagePublication(objects)
 					err = h.PurgeBatch(objects)
 				} else {
 					err = h.ForgetRequests(ids)

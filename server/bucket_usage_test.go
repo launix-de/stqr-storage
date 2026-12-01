@@ -27,13 +27,22 @@ func TestBucketUsageCountsCommitsWithoutRepeatedIndexScans(t *testing.T) {
 	}
 	v := s.volumes[op.VolumeID].store
 	v.SetCacheLimits(-1, 0)
+	// Positive control: an explicit census really traverses the cold index.
+	// Maintained usage itself is now allowed to avoid that IO even when cold.
 	before := v.IOStats()
+	if counted, err := b.scanLogicalObjectUsage(); err != nil || counted != total {
+		t.Fatal("explicit census", counted, total, err)
+	}
+	if testStorageReadOps(v.IOStats()) <= testStorageReadOps(before) {
+		t.Fatal("explicit census did not exercise a cold volume index")
+	}
+	before = v.IOStats()
 	if used, err := b.logicalUsage(); err != nil || used != total {
 		t.Fatal("initial count", used, err)
 	}
 	warm := v.IOStats()
-	if testStorageReadOps(warm) <= testStorageReadOps(before) {
-		t.Fatal("test did not exercise a cold volume index")
+	if testStorageReadOps(warm) != testStorageReadOps(before) {
+		t.Fatal("maintained usage unexpectedly traversed the object index")
 	}
 	for i := 0; i < 20; i++ {
 		if used, err := b.logicalUsage(); err != nil || used != total {

@@ -329,6 +329,23 @@ func (s *Server) AddVolume(id string, r AddVolumeRequest) (op Operation, err err
 	s.volumes[vid] = &managedVolume{config: vc, store: v}
 	s.mu.Unlock()
 	keep = true
+	// Attach is an explicit administration boundary. Install maintained
+	// accounting before exposing the new volume to foreground admission.
+	if e = s.installQuotaVolumeProtectionLocked(v); e != nil {
+		return op, e
+	}
+	// Existing native records may extend an unbound namespace even though its
+	// catalog/map scope did not change. Invalidate only affected scalars.
+	h, e := v.Open(false)
+	if e != nil {
+		return op, e
+	}
+	rows, e := h.StorageUsage()
+	h.Close()
+	if e != nil {
+		return op, e
+	}
+	s.invalidateAttachedLogicalUsage(rows)
 	s.startVolumeMembership(v)
 	op.VolumeID = vid
 	op, err = s.finishOperation(op, nil)

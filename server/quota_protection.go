@@ -2,9 +2,13 @@
 package server
 
 import (
+	"context"
+	"errors"
+	"path/filepath"
+	"time"
+
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
-	"path/filepath"
 )
 
 func (s *Server) remainingPhysical(view *systemView, node, device client.ID, usage []volume.BucketStorage) uint64 {
@@ -115,6 +119,58 @@ func (s *Server) refreshQuotaProtectionLocked() error {
 	return s.applyQuotaProtectionLocked()
 }
 
+// Foreground refresh uses only already installed accounting and callbacks.
+// Bootstrap/control publication installs ownership before admitting clients.
+func (s *Server) refreshQuotaProtectionForegroundLocked(stores ...*volume.Volume) error {
+	if s.metadataPreview {
+		return nil
+	}
+	s.ensureQuotaPolicies()
+	for _, v := range stores {
+		id := v.Identity().VolumeID
+		if s.quotaHooked[id] != v {
+			return fail(503, "volume quota protection requires bootstrap")
+		}
+		if err := v.TryRefreshGuaranteedReserve(s.quotaOwnership(v), func(u []volume.BucketStorage) uint64 { return s.quotaReserve(client.ID(id), u) }); err != nil {
+			if errors.Is(err, volume.ErrBusy) {
+				return &quotaProtectionWait{v}
+			}
+			return foregroundUsageError(err)
+		}
+	}
+	return nil
+}
+
+// A reserve refresh needs exclusive metadata admission even when selection
+// succeeded under a native reader. Wait outside node/routing/key guards, without
+// requesting durability or consuming the operation's payload. The next attempt
+// must rebuild all authority and accounting proofs.
+type quotaProtectionWait struct{ volume *volume.Volume }
+
+func (*quotaProtectionWait) Error() string { return "waiting for quota reserve metadata admission" }
+
+func (s *Server) waitQuotaProtection(ctx context.Context, v *volume.Volume) error {
+	s.ioPriority.users.Add(1)
+	defer s.ioPriority.users.Add(-1)
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		h, acquired, err := v.TryOpenBuffered()
+		if err == nil && acquired {
+			return h.Close()
+		}
+		if err != nil && !errors.Is(err, volume.ErrBusy) {
+			return foregroundUsageError(err)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Millisecond):
+		}
+	}
+}
+
 // ensureQuotaPolicies is allocation-free between catalog/control publications.
 // Usage, allowances and physical reservations are deliberately NOT cached here.
 func (s *Server) ensureQuotaPolicies() *quotaPolicyImage {
@@ -191,25 +247,7 @@ func (s *Server) applyQuotaProtectionLocked() error {
 			// configured data volumes have exact, published counters.
 			continue
 		}
-		if err := s.refreshQuotaOwnership(v); err != nil {
-			return err
-		}
-		if s.quotaHooked[id] != v {
-			if err := v.SetAdmission(s.quotaAdmission(v, client.ID(id)), func(usage volume.StorageSnapshot) { s.publishQuotaUsage(id, usage.Owned, usage.All) }); err != nil {
-				return err
-			}
-			s.quotaHooked[id] = v
-		}
-		h, err := v.Open(false)
-		if err != nil {
-			return err
-		}
-		u, err := h.StorageUsage()
-		h.Close()
-		if err != nil {
-			return err
-		}
-		if err := v.SetGuaranteedReserve(s.quotaReserve(client.ID(id), u)); err != nil {
+		if err := s.installQuotaVolumeProtectionLocked(v); err != nil {
 			return err
 		}
 	}
@@ -299,3 +337,41 @@ type physicalQuotaFull struct {
 
 func (e *physicalQuotaFull) Error() string { return "bucket physical quota is exhausted" }
 func (e *physicalQuotaFull) Unwrap() error { return volume.ErrFull }
+
+// Called at explicit bootstrap/control/attach boundaries, never ordinary
+// mutation admission. Only this target volume may initialize/reproject here.
+func (s *Server) installQuotaVolumeProtectionLocked(v *volume.Volume) error {
+	s.ensureQuotaPolicies()
+	if s.quotaNode == (client.ID{}) {
+		s.mu.RLock()
+		node, _ := parseID(s.cfg.Node.ID)
+		s.mu.RUnlock()
+		s.quotaNode = client.ID(node)
+	}
+	if s.quotaHooked == nil {
+		s.quotaHooked = make(map[volume.ID]*volume.Volume)
+	}
+	id := v.Identity().VolumeID
+	if err := s.refreshQuotaOwnership(v); err != nil {
+		return err
+	}
+	if s.quotaHooked[id] != v {
+		if err := v.SetAdmission(s.quotaAdmission(v, client.ID(id)), func(usage volume.StorageSnapshot) { s.publishQuotaUsage(id, usage.Owned, usage.All) }); err != nil {
+			return err
+		}
+		s.quotaHooked[id] = v
+	}
+	h, err := v.Open(false)
+	if err != nil {
+		return err
+	}
+	u, err := h.StorageUsage()
+	h.Close()
+	if err != nil {
+		return err
+	}
+	if err := v.SetGuaranteedReserve(s.quotaReserve(client.ID(id), u)); err != nil {
+		return err
+	}
+	return nil
+}

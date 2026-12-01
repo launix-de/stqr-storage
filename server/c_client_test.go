@@ -174,9 +174,15 @@ func TestCClient(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		s.opMu.Lock()
 		s.mu.Lock()
 		managed.store = v
 		s.mu.Unlock()
+		err = s.installQuotaVolumeProtectionLocked(v)
+		s.opMu.Unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
 		b, _ := createProtocolBucket(t, s, "c-progress")
 		raw, err := hex.DecodeString("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
 		if err != nil {
