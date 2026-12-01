@@ -116,6 +116,17 @@ can overlap across volumes and is not elapsed wall-clock stall time.
 
 ## Cold accounting reads
 
+Before starting a census, startup reuses an exact header-bound accounting
+witness. A restored optional cut with no protected or free dirty pages and an
+unchanged canonical header does not invalidate its sidecar merely by retaining
+an empty deferred container. Generation equality alone is insufficient.
+
+Cached ordinary/imported range totals describe physical records independently
+of placement. When the ownership key changes, startup may select a fresh owned
+map from those exact totals under the current range proof. It never trusts the
+old owned map or invents missing split counts. Unknown coverage stays cold;
+corrupt or header-mismatched witnesses remain cache misses.
+
 An absent accounting witness still requires one bounded, resumable metadata
 census before quota admission. On Linux, that census borrows from a separate
 read-only mapping with `MADV_RANDOM`. Sparse object headers therefore do not

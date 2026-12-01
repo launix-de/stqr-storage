@@ -86,12 +86,15 @@ func (v *Volume) ConfigureAccounting(o AccountingOptions) (ready bool, err error
 	if (v.deferred != nil || len(v.writebackAccounting) != 0) && priorReady && priorKnown && v.accountOwnerKnown && priorKey == v.accountOwnerKey && priorAll != nil && priorOwned != nil {
 		v.accounting, v.owned = priorAll, priorOwned
 		v.accountReady.Store(true)
-	} else if v.sb.Identity.Class != RAM && v.sb.Identity.Class != RAMCache && (len(v.writebackAccounting) != 0 || o.CachePath != "" && v.sb.Generation == v.durableGeneration && v.deferred == nil && !v.checkpointing) {
+	} else if v.sb.Identity.Class != RAM && v.sb.Identity.Class != RAMCache && (len(v.writebackAccounting) != 0 || o.CachePath != "" && v.accountingCanonicalCacheEligible()) {
 		all, owned, ok := v.loadAccountingCacheLocked()
 		v.accounting, v.owned = all, owned
 		if ok {
 			v.accountReady.Store(true)
 		}
+	}
+	if !v.accountReady.Load() && v.restoreAccountingOwnershipFromRanges() {
+		v.accountReady.Store(true)
 	}
 	if !v.accountReady.Load() {
 		// Objects==0 alone is insufficient: receipts and tombstones also count.
@@ -127,6 +130,53 @@ func (v *Volume) ConfigureAccounting(o AccountingOptions) (ready bool, err error
 		v.observer(v.storageSnapshot(v.accounting, v.owned, v.sb))
 	}
 	return v.accountReady.Load(), nil
+}
+
+// An authenticated optional restart cut can be empty: it has exactly the
+// canonical header and no protected OR free dirty pages. Merely allocating its
+// deferred-group container must not hide an exact canonical accounting sidecar.
+// Nonempty overlays and changed headers still require their own aggregate cut.
+func (v *Volume) accountingCanonicalCacheEligible() bool {
+	if v.sb.Generation != v.durableGeneration || v.checkpointing || v.fence != nil || v.staging != nil {
+		return false
+	}
+	if v.deferred == nil {
+		return true
+	}
+	g, fact := v.deferred, v.restoredWriteback
+	if !fact.Complete || fact.AcceptedGeneration != v.durableGeneration || fact.BaseCanonicalGeneration != v.durableGeneration || g.store == nil || g.store.count != 0 || g.protectedPages != 0 {
+		return false
+	}
+	digest, err := v.accountingDigest()
+	return err == nil && digest == fact.BaseCanonicalFingerprint
+}
+
+// Physical range counters are tied to the native header, not to placement.
+// Re-select them under the CURRENT ownership proof; never reuse old owned sums
+// after its key changes. Unknown split coverage remains cold, without an index
+// scan or a guessed zero. The new map is published only when every bucket is
+// proven, leaving ConfigureAccounting's normal rollback/publication in charge.
+func (v *Volume) restoreAccountingOwnershipFromRanges() bool {
+	if !v.accountOwnerKnown || v.accounting == nil || v.owned != nil || v.rangeAccounting == nil || v.rangeAccounting.cacheUnknown {
+		return false
+	}
+	selected := make(map[ID]bucketAllocation, len(v.accounting))
+	for id, all := range v.accounting {
+		if all.records == 0 {
+			continue
+		}
+		count, exact, err := v.selectRangeOwnership(v.ownerStamp, AccountingRange{Bucket: id})
+		if err != nil || !exact {
+			return false
+		}
+		a := privateAccounting(count)
+		if a.logical > all.logical || a.payload > all.payload || a.metadata > all.metadata || a.records > all.records || a.objects > all.objects {
+			return false
+		}
+		selected[id] = a
+	}
+	v.owned = selected
+	return true
 }
 
 // AccountingReady is lock-free. Unconfigured volumes retain their legacy lazy
@@ -400,15 +450,15 @@ func (v *Volume) decodeAccountingCacheLocked(b []byte) (map[ID]bucketAllocation,
 			return nil, nil, false
 		}
 	}
-	if !v.accountOwnerKnown || !bytes.Equal(v.accountOwnerKey[:], b[56:88]) {
-		return maps[0], nil, false
-	}
 	if ranges != nil {
 		v.rangeAccounting = ranges
 	}
 	if !version2 {
 		v.rangeAccounting = newAccountingRangeIndex()
 		v.rangeAccounting.cacheUnknown = hasRecords
+	}
+	if !v.accountOwnerKnown || !bytes.Equal(v.accountOwnerKey[:], b[56:88]) {
+		return maps[0], nil, false
 	}
 	return maps[0], maps[1], true
 }
