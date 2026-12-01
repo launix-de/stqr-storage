@@ -16,6 +16,22 @@ const transferChunk = 1 << 20
 
 var errEarlyReply = errors.New("client: upload stopped by terminal reply")
 
+// A local receive failure is not a failed owner or a reconnect opportunity.
+// os.PathError implements net.Error even for permanent filesystem errors; keep
+// its origin explicit so quota/permission failures do not replay reads forever.
+type incomingTransferError struct{ Cause error }
+
+func (e *incomingTransferError) Error() string { return "client: receive stream: " + e.Cause.Error() }
+func (e *incomingTransferError) Unwrap() error { return e.Cause }
+
+func (e *incomingTransferError) outcome(id RequestID, mutation bool) error {
+	if mutation {
+		// Closing a shared transport does not settle another request's write.
+		return &UnknownOutcomeError{RequestID: id, Cause: e.Cause}
+	}
+	return e.Cause
+}
+
 type incomingTransfer struct {
 	file               *os.File
 	memory             *bytes.Buffer
@@ -84,7 +100,7 @@ func (t *objectTransport) streamMessage(m Message) error {
 		} else {
 			f, e := os.CreateTemp("", "stqr-client-transfer-*")
 			if e != nil {
-				return e
+				return &incomingTransferError{Cause: e}
 			}
 			s.file = f
 		}
@@ -101,7 +117,7 @@ func (t *objectTransport) streamMessage(m Message) error {
 			dst = s.memory
 		}
 		if _, e := dst.Write(data); e != nil {
-			return e
+			return &incomingTransferError{Cause: e}
 		}
 		s.hash.Write(data)
 		s.next += uint64(len(data))
@@ -115,7 +131,7 @@ func (t *objectTransport) streamMessage(m Message) error {
 		}
 		if s.file != nil {
 			if _, e := s.file.Seek(0, io.SeekStart); e != nil {
-				return e
+				return &incomingTransferError{Cause: e}
 			}
 		}
 		s.ended = true

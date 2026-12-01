@@ -508,6 +508,10 @@ func (c *Client) do(ctx context.Context, opcode uint16, body []byte, id RequestI
 				}
 			}
 		}
+		var receive *incomingTransferError
+		if errors.As(err, &receive) {
+			return wireReply{}, receive.outcome(id, mutation)
+		}
 		return r, err
 	}
 	backoff := 100 * time.Millisecond
@@ -583,6 +587,10 @@ func (c *Client) do(ctx context.Context, opcode uint16, body []byte, id RequestI
 				return wireReply{}, ErrClosed
 			default:
 			}
+		}
+		var receive *incomingTransferError
+		if errors.As(e, &receive) {
+			return wireReply{}, receive.outcome(id, mutation)
 		}
 		var local *uploadError
 		if errors.As(e, &local) {
