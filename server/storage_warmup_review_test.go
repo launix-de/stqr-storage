@@ -253,7 +253,7 @@ func TestStorageWarmupEmbeddedRecoveryStageRejectsBeforeControlLock(t *testing.T
 	}
 	// A cold embedded control call must return before entering opMu, just like
 	// AddVolume/GrowVolume; no backing path should be opened while unavailable.
-	missing := filepath.Join(t.TempDir(), "not-an-existing-volume")
+	missing := filepath.Join(s.volumesDir, "not-an-existing-volume")
 	s.opMu.Lock()
 	done := make(chan error, 1)
 	go func() { _, err := s.StageRecoveryVolume("rescued", missing); done <- err }()

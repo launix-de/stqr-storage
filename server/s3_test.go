@@ -226,7 +226,7 @@ func TestS3AuthenticationGrantsAndKeyPersistence(t *testing.T) {
 		}
 		if permission == BucketWrite {
 			requireS3Status(t, s3TestRequest(t, s, "PUT", "/s3/fop-files/private", []byte("private"), nil), 200)
-			requireS3Status(t, s3TestRequest(t, s, "GET", "/s3/fop-files/private", nil, nil), 403)
+			requireS3Status(t, s3TestRequest(t, s, "GET", "/s3/fop-files/private", nil, nil), 200) // WRITE implies READ
 		}
 		if permission == BucketRead {
 			requireS3Status(t, s3TestRequest(t, s, "GET", "/s3/fop-files/private", nil, nil), 200)

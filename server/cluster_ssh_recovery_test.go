@@ -91,7 +91,7 @@ func runSSHRecoveryFence(t *testing.T, f sshRecoveryFixture) {
 	if _, status, err := f.request(f.remote.Node.Advertise, client.Message{Kind: client.Request, Opcode: client.NodeRecoveryBegin, ID: client.NewRequestID(), Body: e.B}); err != nil || status != 200 {
 		t.Fatal("remote recovery begin", status, err)
 	}
-	recoveredPath := f.remoteDir + "/rescued-source"
+	recoveredPath := f.remoteDir + "/volumes/rescued-source" // staging admits only VOLUMES_DIR files
 	if out, err := exec.CommandContext(ctx, "scp", path, f.sshTarget+":"+recoveredPath).CombinedOutput(); err != nil {
 		t.Fatalf("move stopped data volume: %v %s", err, out)
 	}

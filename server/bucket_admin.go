@@ -339,7 +339,7 @@ func (s *Server) executeBuckets(m client.Message, p principal) ([]byte, int, err
 				case client.BucketGrant:
 					user := d.ID()
 					grantedUser = user.String()
-					permissions := BucketPermissions(d.U32())
+					permissions := BucketPermissions(d.U32()).effective()
 					found := false
 					for i := range description.Grants {
 						if description.Grants[i].UserID == user.String() {

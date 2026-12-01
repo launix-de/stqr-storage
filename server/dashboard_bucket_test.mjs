@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {Writer,Reader,NodeConnection,OP,envelope} from './dashboard/protocol.js';
+import {Writer,Reader,NodeConnection,OP,envelope,ACCESS,ACCESS_LEVELS,effectiveAccess} from './dashboard/protocol.js';
 import {writeBucketPolicy,writeBucketQuota,parseBucketPage,parseQuota,defaultBucketPolicy} from './dashboard/bucket-codec.js';
-import {backupBucketName,replicationWarning} from './dashboard/buckets.js';
+import {backupBucketName,replicationWarning,accessOptions} from './dashboard/buckets.js';
 const draft=()=>({id:'01000000000000000000000000000000',name:'example',state:'active',policy:defaultBucketPolicy()});
 test('dashboard Policy bytes match native BucketInfo.MarshalBinary without permission suffix',()=>{
  assert.equal(Buffer.from(writeBucketPolicy(new Writer(),draft()).bytes()).toString('hex'),'010000000000000000000000000000000100000000000000076578616d706c65000000000001000000000000000000000000000000000000000000000000000100000000000000001c020000');
@@ -75,4 +75,17 @@ test('replication warning renders cached deficits without changing the requested
  assert.match(replicationWarning(status),/^2\/3 Kopien/);
  assert.equal(status.required_copies,3);
  assert.equal(replicationWarning({...status,minimum_copies:3,underreplicated_ranges:0,missing_copies:0}),'');
+});
+test('grants are chosen as access levels; write always implies read',()=>{
+ assert.deepEqual(ACCESS_LEVELS.map(([mask])=>mask),[ACCESS.NONE,ACCESS.READ,ACCESS.READ_APPEND,ACCESS.APPEND_ONLY,ACCESS.READ_WRITE]);
+ assert.equal(ACCESS.READ_WRITE,15);assert.equal(ACCESS.APPEND_ONLY,4);
+ for(const [mask]of ACCESS_LEVELS)assert.equal(mask&2?mask&1:1,1,'a preset grants WRITE without READ');
+ assert.equal(effectiveAccess(2),3);assert.equal(effectiveAccess(4),4);
+ const escape=s=>s;
+ const selected=html=>[...html.matchAll(/<option value="(\d+)"[^>]*selected[^>]*>([^<]*)</g)].map(m=>[Number(m[1]),m[2]]);
+ assert.deepEqual(selected(accessOptions(5,escape)),[[5,'Lesen & Anhängen']]);
+ // Legacy write-only masks display their effective READ+WRITE meaning.
+ assert.deepEqual(selected(accessOptions(2,escape)),[[3,'Benutzerdefiniert (Lesen, Schreiben)']]);
+ assert.match(accessOptions(9,escape),/<option value="9" selected disabled>Benutzerdefiniert \(Lesen, Löschen\)</);
+ assert.equal((accessOptions(15,escape).match(/<option/g)??[]).length,ACCESS_LEVELS.length);
 });
