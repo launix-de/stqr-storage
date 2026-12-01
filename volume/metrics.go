@@ -103,7 +103,7 @@ func (d *meteredIO) borrowAt(off uint64, n int) ([]byte, int, error) {
 	return data, read, err
 }
 
-// Metadata advice is optional and accounting-only. Keep its accesses in the
+// Metadata advice is optional and cold-census-only. Keep its accesses in the
 // same view counters as ordinary mmap reads; neither counts physical I/O.
 func (d *meteredIO) borrowMetadataAt(off uint64, n int) ([]byte, int, error) {
 	reader, ok := d.VolumeIO.(interface {
