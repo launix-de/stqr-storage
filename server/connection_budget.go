@@ -9,8 +9,9 @@ import (
 
 // Admitted-but-unfinished messages of one client socket. Every storage message
 // still runs in its own goroutine; this bounds only how much decoded input and
-// how many workers a single socket may pin. Exhaustion blocks the receiver,
-// which is TCP backpressure: no reply, no reordering, no dropped request.
+// how many workers a single socket may pin. Production admission is nonblocking:
+// actual exhaustion returns a retryable failure so Sync/peer replies can still
+// reach the sole decoder. A scheduler-delayed handoff is not budget exhaustion.
 // ConnectionSync waits for prior work and upload frames wait for their header,
 // so neither consumes this budget; they are bounded separately.
 const maxPendingRequests = 1024

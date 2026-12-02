@@ -25,7 +25,6 @@ import (
 // failures individually and through ConnectionSync; successful writes need no
 // reply. Closing a socket discards its RAM-only tracking without a checkpoint.
 // Telemetry keeps the latest complete snapshot. Delivery classes are future work.
-const receiveQueueCapacity = 16
 const sendQueueCapacity = 32
 const maxPendingUploadFrames = 64
 const maxPendingUploadFrameBytes = 16 << 20
@@ -33,6 +32,15 @@ const maxPendingUploadFrameBytes = 16 << 20
 type terminalFrame struct {
 	wire []byte
 	done chan struct{}
+}
+
+// queuedRequest owns no payload copy. Its descriptor is covered by the frame's
+// precharged 4 KiB input bookkeeping, retained until the worker completes.
+// Real node/connection and request budgets bound this FIFO, not scheduler timing.
+type queuedRequest struct {
+	message   client.Message
+	auxiliary bool
+	next      *queuedRequest
 }
 
 type wsSession struct {
@@ -80,14 +88,16 @@ type wsSession struct {
 	borrowedWrites     chan borrowedWriteJob
 	subscriptionResync subscriptionResyncMailbox
 	telemetry          *statsSendQueue
-	requests           chan client.Message
-	controlRequests    chan client.Message
-	leaseRequests      chan client.Message
 	subMu              sync.Mutex
 	subscription       client.ID
 	filter             client.StatsFilter
 	peerMu             sync.Mutex
 	peerPending        map[client.ID]peerPending
+
+	requestQueueMu           sync.Mutex
+	requestHead, requestTail *queuedRequest
+	requestWake              chan struct{}
+	requestStopped           bool
 }
 
 func (ws *wsSession) close() {
@@ -254,12 +264,7 @@ func (s *Server) serveWebSocket(w http.ResponseWriter, r *http.Request, p princi
 	ws.responses = make(chan []byte, sendQueueCapacity)
 	ws.borrowedWrites = make(chan borrowedWriteJob)
 	ws.telemetry = newStatsSendQueue()
-	ws.requests = make(chan client.Message, receiveQueueCapacity)
 	ws.invalidateBeforeCloseReply()
-	if p.isPeer() {
-		ws.controlRequests = make(chan client.Message, receiveQueueCapacity)
-		ws.leaseRequests = make(chan client.Message, receiveQueueCapacity)
-	}
 	s.mu.Lock()
 	if s.closed || (s.shortStopping.Load() || s.drainClosing.Load()) && !p.isPeer() {
 		s.mu.Unlock()
@@ -269,9 +274,6 @@ func (s *Server) serveWebSocket(w http.ResponseWriter, r *http.Request, p princi
 		return
 	}
 	s.workers.Add(2)
-	if ws.controlRequests != nil {
-		s.workers.Add(2)
-	}
 	s.wsMu.Lock()
 	s.sockets[ws] = struct{}{}
 	s.wsMu.Unlock()
@@ -293,11 +295,6 @@ func (s *Server) serveWebSocket(w http.ResponseWriter, r *http.Request, p princi
 	ws.loops.Add(2)
 	go func() { defer ws.loops.Done(); defer s.workers.Done(); ws.writeLoop() }()
 	go func() { defer ws.loops.Done(); defer s.workers.Done(); ws.requestLoop() }()
-	if ws.controlRequests != nil {
-		ws.loops.Add(2)
-		go func() { defer ws.loops.Done(); defer s.workers.Done(); ws.controlRequestLoop() }()
-		go func() { defer ws.loops.Done(); defer s.workers.Done(); ws.auxiliaryRequestLoop(ws.leaseRequests) }()
-	}
 	for {
 		kind, reader, e := conn.NextReader()
 		if e != nil || kind != websocket.BinaryMessage {
@@ -346,27 +343,9 @@ func (s *Server) serveWebSocket(w http.ResponseWriter, r *http.Request, p princi
 			ws.releaseInputMemory(m)
 			continue
 		}
-		if isLeaseCoordinatorRequest(m) && ws.leaseRequests != nil && authorization.peerVerified.Load() {
-			select {
-			case ws.leaseRequests <- m:
-			case <-ws.done:
+		if (isLeaseCoordinatorRequest(m) || isControlPeerRequest(m)) && p.isPeer() && authorization.peerVerified.Load() {
+			if !ws.enqueueRequestRoute(m, true) {
 				return
-			default:
-				if !ws.rejectMemoryMessage(m) {
-					return
-				}
-			}
-			continue
-		}
-		if isControlPeerRequest(m) && ws.controlRequests != nil && authorization.peerVerified.Load() {
-			select {
-			case ws.controlRequests <- m:
-			case <-ws.done:
-				return
-			default:
-				if !ws.rejectMemoryMessage(m) {
-					return
-				}
 			}
 			continue
 		}
@@ -392,8 +371,8 @@ func (s *Server) serveWebSocket(w http.ResponseWriter, r *http.Request, p princi
 			}
 			ws.cancelObjectContext(id)
 		}
-		// Upload chunks use TCP backpressure when staging falls behind. Closing
-		// every full queue would make a valid large upload retry forever.
+		// Frame admission counts callbacks waiting for their own parent as well
+		// as active staging. The paid FIFO itself never rejects scheduling gaps.
 		if m.Opcode == 5 || m.Opcode == 6 || m.Opcode == 7 {
 			if !ws.uploadFrames.tryReserve(ws.done, len(m.Body), maxPendingUploadFrames, maxPendingUploadFrameBytes) {
 				ws.rejectUploadMemoryOrdered(memory.parent)
@@ -401,28 +380,77 @@ func (s *Server) serveWebSocket(w http.ResponseWriter, r *http.Request, p princi
 				continue
 			}
 			ws.markUploadFrame(m, memory.parent)
-			select {
-			case ws.requests <- m:
-			case <-ws.done:
+			if !ws.enqueueRequest(m) {
 				return
-			default:
-				ws.releaseUploadFrame(len(m.Body))
-				previous, finished := ws.takeUploadFrame(m, memory.parent)
-				ws.rejectUploadMemoryAfter(memory.parent, previous, finished)
-				ws.releaseInputMemory(m)
 			}
 			continue
 		}
-		select {
-		case ws.requests <- m:
-		case <-ws.done:
+		if !ws.enqueueRequest(m) {
 			return
-		default:
-			if !ws.rejectAdmittedMemoryMessage(m) {
-				return
-			}
 		}
 	}
+}
+
+// Only bounded RAM bookkeeping runs on the sole socket reader. A short FIFO
+// handoff cannot reject valid work merely because requestLoop lost a timeslice.
+func (ws *wsSession) requestSignal() <-chan struct{} {
+	ws.requestQueueMu.Lock()
+	defer ws.requestQueueMu.Unlock()
+	if ws.requestWake == nil {
+		ws.requestWake = make(chan struct{}, 1)
+	}
+	return ws.requestWake
+}
+func (ws *wsSession) enqueueRequest(m client.Message) bool { return ws.enqueueRequestRoute(m, false) }
+func (ws *wsSession) enqueueRequestRoute(m client.Message, auxiliary bool) bool {
+	ws.requestQueueMu.Lock()
+	defer ws.requestQueueMu.Unlock()
+	if ws.requestStopped {
+		return false
+	}
+	select {
+	case <-ws.done:
+		return false
+	default:
+	}
+	if ws.requestWake == nil {
+		ws.requestWake = make(chan struct{}, 1)
+	}
+	n := &queuedRequest{message: m, auxiliary: auxiliary}
+	if ws.requestTail == nil {
+		ws.requestHead = n
+	} else {
+		ws.requestTail.next = n
+	}
+	ws.requestTail = n
+	select {
+	case ws.requestWake <- struct{}{}:
+	default:
+	}
+	return true
+}
+func (ws *wsSession) takeQueuedRequest() (client.Message, bool) {
+	m, _, ok := ws.takeQueuedRequestItem()
+	return m, ok
+}
+func (ws *wsSession) takeQueuedRequestItem() (client.Message, bool, bool) {
+	ws.requestQueueMu.Lock()
+	defer ws.requestQueueMu.Unlock()
+	if ws.requestHead == nil {
+		return client.Message{}, false, false
+	}
+	n := ws.requestHead
+	ws.requestHead = n.next
+	if ws.requestHead == nil {
+		ws.requestTail = nil
+	}
+	return n.message, n.auxiliary, true
+}
+func (ws *wsSession) discardQueuedRequests() {
+	ws.requestQueueMu.Lock()
+	ws.requestStopped = true
+	ws.requestHead, ws.requestTail = nil, nil
+	ws.requestQueueMu.Unlock()
 }
 func (ws *wsSession) writeLoop() {
 	defer func() { ws.close(); ws.clearTelemetryMemory(); ws.releaseQueuedOutputMemory() }()
@@ -519,7 +547,10 @@ func (ws *wsSession) writeLoop() {
 		}
 	}
 }
+
 func (ws *wsSession) requestLoop() {
+	wake := ws.requestSignal()
+	defer ws.discardQueuedRequests()
 	defer ws.close()
 	defer ws.releaseMaintenance()
 	defer ws.server.objectSubscriptions.closeSession(ws)
@@ -563,13 +594,40 @@ func (ws *wsSession) requestLoop() {
 		return true
 	}
 	for {
-		select {
-		case <-ws.done:
-			return
-		case m := <-ws.requests:
+		m, auxiliary, queued := ws.takeQueuedRequestItem()
+		if !queued {
+			select {
+			case <-ws.done:
+				return
+			case <-wake:
+				continue
+			}
+		}
+		{
 			p, ok := ws.principalNow()
 			if !ok {
 				return
+			}
+			if auxiliary {
+				// These authenticated peer operations bypass client fence admission,
+				// but retain the same paid frame and worker lifetime as other routes.
+				startCall(func() {
+					calls.Add(1)
+					if ws.server.launchPGRequest(ws.ctx, m, p, func(body []byte) {
+						defer calls.Done()
+						defer ws.releaseInputMemory(m)
+						_ = ws.sendMessage(client.Message{Kind: client.Response, Opcode: m.Opcode, ID: m.ID, Body: body})
+					}) {
+						return
+					}
+					calls.Done()
+					defer ws.releaseInputMemory(m)
+					body, status := ws.server.dispatchAs(m, ws, p)
+					if status != 0 && (m.Kind == client.Request || status >= 300) {
+						_ = ws.sendMessage(client.Message{Kind: client.Response, Opcode: m.Opcode, ID: m.ID, Body: body})
+					}
+				})
+				continue
 			}
 			if m.Opcode == 5 || m.Opcode == 6 || m.Opcode == 7 {
 				d := client.Decoder{B: m.Body}
@@ -741,43 +799,6 @@ func (ws *wsSession) pushStats(snapshot client.StatsSnapshot) {
 		// The consumer must reconnect/resubscribe rather than receiving silently
 		// incomplete cluster telemetry when its bounded budget is exhausted.
 		ws.close()
-	}
-}
-
-// Peer framing channels are drained independently; each storage-bearing
-// callback runs in its own goroutine, exactly like ordinary client messages.
-func (ws *wsSession) controlRequestLoop() { ws.auxiliaryRequestLoop(ws.controlRequests) }
-func (ws *wsSession) auxiliaryRequestLoop(queue <-chan client.Message) {
-	var calls sync.WaitGroup
-	defer func() { ws.close(); calls.Wait() }()
-	for {
-		select {
-		case <-ws.done:
-			return
-		case m := <-queue:
-			p, ok := ws.principalNow()
-			if !ok {
-				return
-			}
-			calls.Add(1)
-			go func() {
-				defer calls.Done()
-				calls.Add(1)
-				if ws.server.launchPGRequest(ws.ctx, m, p, func(body []byte) {
-					defer calls.Done()
-					defer ws.releaseInputMemory(m)
-					_ = ws.sendMessage(client.Message{Kind: client.Response, Opcode: m.Opcode, ID: m.ID, Body: body})
-				}) {
-					return
-				}
-				calls.Done()
-				defer ws.releaseInputMemory(m)
-				body, status := ws.server.dispatchAs(m, ws, p)
-				if status != 0 && (m.Kind == client.Request || status >= 300) {
-					_ = ws.sendMessage(client.Message{Kind: client.Response, Opcode: m.Opcode, ID: m.ID, Body: body})
-				}
-			}()
-		}
 	}
 }
 

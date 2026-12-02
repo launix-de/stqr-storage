@@ -62,13 +62,30 @@ func (ws *wsSession) requestPeer(ctx context.Context, opcode uint16, body []byte
 }
 
 func (ws *wsSession) requestDuplex(ctx context.Context, opcode uint16, body []byte) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	select {
+	case <-ws.done:
+		return nil, context.Canceled
+	default:
+	}
+	credit, ok := ws.reserveControlMemory(256)
+	if !ok {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		select {
+		case <-ws.done:
+			return nil, context.Canceled
+		default:
+		}
+		return nil, client.ErrWouldBlock
+	}
+	defer credit.Release()
 	id := client.NewRequestID()
 	pending := peerPending{opcode: opcode, result: make(chan peerReply, 1)}
 	ws.peerMu.Lock()
-	if len(ws.peerPending) >= receiveQueueCapacity {
-		ws.peerMu.Unlock()
-		return nil, client.ErrWouldBlock
-	}
 	if ws.peerPending == nil {
 		ws.peerPending = make(map[client.ID]peerPending)
 	}
@@ -127,9 +144,11 @@ func (ws *wsSession) receivePeerReplyMemory(m client.Message, release func()) bo
 	return true
 }
 
-func (p *peerConnection) requestLoop()        { p.dispatchRequestQueue(p.incoming) }
-func (p *peerConnection) controlRequestLoop() { p.dispatchRequestQueue(p.controlIncoming) }
-func (p *peerConnection) dispatchRequestQueue(queue <-chan client.Message) {
+// Framing never queues behind storage or peer ACKs. All decoded requests own
+// their input credits while this FIFO hands each to its independent callback.
+func (p *peerConnection) requestLoop() {
+	wake := p.memory.requestSignal()
+	defer p.memory.discardQueuedRequests()
 	var calls sync.WaitGroup
 	defer func() { p.close(); calls.Wait() }()
 	select {
@@ -140,38 +159,45 @@ func (p *peerConnection) dispatchRequestQueue(queue <-chan client.Message) {
 	identity := principal{User: account{ID: p.Node.String(), Name: "node-" + p.Node.String(), Role: "NODE"}, ClusterPeer: true, connection: &connectionAuthorization{clusterPeer: true, peerBoot: p.Boot, peerProfile: p.Profile}}
 	identity.connection.peerVerified.Store(true)
 	for {
-		select {
-		case <-p.ctx.Done():
+		if p.ctx.Err() != nil {
 			return
-		case m := <-queue:
-			calls.Add(1)
-			go func() {
-				defer calls.Done()
-				release := func() {
-					if p.memory != nil {
-						p.memory.releaseInputMemory(m)
-					}
-				}
-				calls.Add(1)
-				if p.server.launchPGRequest(p.ctx, m, identity, func(body []byte) {
-					defer calls.Done()
-					defer release()
-					if err := p.queueMessage(p.ctx, client.Message{Kind: client.Response, Opcode: m.Opcode, ID: m.ID, Body: body}); err != nil {
-						p.close()
-					}
-				}) {
-					return
-				}
-				calls.Done()
-				defer release()
-				body, _ := p.server.dispatchAs(m, nil, identity)
-				if m.Kind == client.Request {
-					if err := p.queueMessage(p.ctx, client.Message{Kind: client.Response, Opcode: m.Opcode, ID: m.ID, Body: body}); err != nil {
-						p.close()
-					}
-				}
-			}()
 		}
+		m, queued := p.memory.takeQueuedRequest()
+		if !queued {
+			select {
+			case <-p.ctx.Done():
+				return
+			case <-wake:
+				continue
+			}
+		}
+		calls.Add(1)
+		go func() {
+			defer calls.Done()
+			release := func() {
+				if p.memory != nil {
+					p.memory.releaseInputMemory(m)
+				}
+			}
+			calls.Add(1)
+			if p.server.launchPGRequest(p.ctx, m, identity, func(body []byte) {
+				defer calls.Done()
+				defer release()
+				if err := p.queueMessage(p.ctx, client.Message{Kind: client.Response, Opcode: m.Opcode, ID: m.ID, Body: body}); err != nil {
+					p.close()
+				}
+			}) {
+				return
+			}
+			calls.Done()
+			defer release()
+			body, _ := p.server.dispatchAs(m, nil, identity)
+			if m.Kind == client.Request {
+				if err := p.queueMessage(p.ctx, client.Message{Kind: client.Response, Opcode: m.Opcode, ID: m.ID, Body: body}); err != nil {
+					p.close()
+				}
+			}
+		}()
 	}
 }
 

@@ -2,6 +2,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"net/http"
 	"net/http/httptest"
@@ -106,14 +107,21 @@ func TestBucketTransferPeerCloseOvertakesOpeningHandshake(t *testing.T) {
 	defer cancel()
 	ready := make(chan struct{})
 	close(ready)
-	peer := &peerConnection{server: s, ctx: ctx, cancel: cancel, ready: ready, Node: remote.node.control.ledger.node, Profile: s.protocolVersion(), outgoing: make(chan client.Message, 4)}
-	// This queue fixture owns no WebSocket. Drain the actual request loop while
-	// keeping its transport-close defer from dereferencing an unowned connection.
-	peer.once.Do(func() {})
-	queue := make(chan client.Message, 2)
+	memory := &wsSession{server: s, ctx: ctx, done: make(chan struct{}), responses: make(chan []byte, 4)}
+	defer memory.releaseRemainingInputMemory()
+	defer memory.releaseQueuedOutputMemory()
+	peer := &peerConnection{server: s, memory: memory, ctx: ctx, cancel: cancel, ready: ready, Node: remote.node.control.ledger.node, Profile: s.protocolVersion()}
+	// Parse and retain actual input credits before the asynchronous handoff.
+	enqueue := func(m client.Message) {
+		t.Helper()
+		parsed, credit, err := memory.readMemoryMessage(bytes.NewReader(client.EncodeMessage(m)))
+		if err != nil || !memory.retainInputMemory(parsed, credit) || !memory.enqueueRequest(parsed) {
+			t.Fatal("peer input admission", err)
+		}
+	}
 	exited := make(chan struct{})
-	go func() { peer.dispatchRequestQueue(queue); close(exited) }()
-	queue <- client.Message{Kind: client.Request, Opcode: peerTransferOpen, ID: client.NewRequestID(), Body: e.B}
+	go func() { peer.requestLoop(); close(exited) }()
+	enqueue(client.Message{Kind: client.Request, Opcode: peerTransferOpen, ID: client.NewRequestID(), Body: e.B})
 	select {
 	case <-entered:
 	case <-time.After(5 * time.Second):
@@ -125,20 +133,26 @@ func TestBucketTransferPeerCloseOvertakesOpeningHandshake(t *testing.T) {
 	closeBody := client.Encoder{}
 	closeBody.ID(job)
 	closeID := client.NewRequestID()
-	queue <- client.Message{Kind: client.Request, Opcode: peerTransferClose, ID: closeID, Body: closeBody.B}
+	enqueue(client.Message{Kind: client.Request, Opcode: peerTransferClose, ID: closeID, Body: closeBody.B})
 	closed := false
 	timer := time.NewTimer(time.Second)
 wait:
 	for {
 		select {
-		case reply := <-peer.outgoing:
+		case wire := <-memory.responses:
+			reply, decodeErr := client.DecodeMessage(wire)
+			if decodeErr != nil {
+				t.Fatal(decodeErr)
+			}
 			if reply.ID == closeID {
 				if _, err := decodeTransferTestPeerReply(reply); err != nil {
 					t.Error(err)
 				}
 				closed = true
+				memory.releaseOutputMemory(wire)
 				break wait
 			}
+			memory.releaseOutputMemory(wire)
 		case <-timer.C:
 			break wait
 		}
