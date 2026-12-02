@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"path/filepath"
 	"sync"
 )
 
@@ -12,6 +13,7 @@ import (
 // files are never resized by OpenFile. Creation is exclusive and explicit.
 type FileIO struct {
 	file                   *os.File
+	path                   string // absolute original name; never follow a replacement inode
 	mapMu                  sync.RWMutex
 	mapping                []byte // demand-paged, read-only; mapping changes require Volume exclusivity
 	metadataMapping        []byte // independent random-access view used only by cold accounting
@@ -94,8 +96,16 @@ func (f *FileIO) ReadAt(p []byte, off int64) (int, error) {
 	return n, nil
 }
 func (f *FileIO) WriteAt(p []byte, off int64) (int, error) { return f.file.WriteAt(p, off) }
-func (f *FileIO) Sync() error                              { return syncVolumeFile(f.file) }
-func (f *FileIO) Size() (int64, error)                     { return fileSize(f.file) }
+func (f *FileIO) Sync() error {
+	if err := f.backingError(); err != nil {
+		return err
+	}
+	if err := syncVolumeFile(f.file); err != nil {
+		return err
+	}
+	return f.backingError()
+}
+func (f *FileIO) Size() (int64, error) { return fileSize(f.file) }
 func (f *FileIO) Close() error {
 	f.once.Do(func() {
 		f.mapMu.Lock()
@@ -222,7 +232,12 @@ func (m *MemoryIO) grow(size int64) error {
 // its file while a Volume (and any of its handles) is alive. On failure, callers
 // remain responsible for closing the FileIO.
 func newFileIO(file *os.File, size int64) (*FileIO, error) {
-	f := &FileIO{file: file, size: size}
+	path, err := filepath.Abs(file.Name())
+	if err != nil {
+		file.Close()
+		return nil, err
+	}
+	f := &FileIO{file: file, path: path, size: size}
 	if err := f.remap(size); err != nil {
 		file.Close()
 		return nil, err
