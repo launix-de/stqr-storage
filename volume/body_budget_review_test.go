@@ -66,3 +66,43 @@ func TestBodyPrefixRebindReservesHashWorkspace(t *testing.T) {
 		t.Fatal("failed prefix binding was publishable", err)
 	}
 }
+
+func TestBodyCompositionAccountsExpandedLegacySpans(t *testing.T) {
+	v, _ := memoryVolume(t, 16<<20)
+	t.Cleanup(func() { v.Close() })
+	key := testKey(716)
+	payload := bytes.Repeat([]byte("p"), 4*BlockSize)
+	v.mu.Lock()
+	_, err := v.mutateWithRetryLocked(opPut, key, 0, uint64(len(payload)), bytes.NewReader(payload), nil, Options{Compression: Codec(Gzip)})
+	v.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := memorybudget.New(32 << 20)
+	if err = v.SetMemoryBudget(pool); err != nil {
+		t.Fatal(err)
+	}
+	prior, err := v.PinRead(key, 0, ^uint64(0), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer prior.Close()
+	if len(prior.object.Spans) != 1 || prior.object.Spans[0].Direct {
+		t.Fatal("legacy fixture did not contain a packed chunk table")
+	}
+	opts := Options{Accepted: true, Compression: Codec(Gzip)}
+	r, err := v.BeginBody(key, 4, 32, opts, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Abort()
+	if _, err = r.WriteAt([]byte("tail"), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err = r.SetComposition([]byte("head"), prior, []BodyRange{{Length: uint64(len(payload))}, {Body: true, Length: 4}}, opts); err != nil {
+		t.Fatal(err)
+	}
+	if len(r.spans) != 6 || r.compositionCredit.Bytes() < uint64(len(r.spans))*160+512 {
+		t.Fatal("expanded legacy chunk descriptors escape retained budget", len(r.spans), r.compositionCredit.Bytes())
+	}
+}
