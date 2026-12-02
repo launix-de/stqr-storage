@@ -243,6 +243,7 @@ func (s *Server) cowCaptureLocal(ctx context.Context, bucket volume.ID, object v
 			description := b.storageDescription()
 			proof := b.membershipProof(description, key, volume.ID{})
 			proof.bind(admission)
+			proof.trackNegativeReads(ctx)
 			var info volume.Info
 			var found bool
 			var e error

@@ -52,18 +52,18 @@ func parallelUsageUnbounded(b *Bucket, p principal, id volume.ObjectID) bool {
 
 // Register before acquiring any Volume handle so a cold logicalUsage reader
 // cannot hold usage.mu while waiting for this publisher's Volume lock.
-func (b *Bucket) beginParallelUsage(physicalOnly bool) bool {
+func (b *Bucket) beginParallelUsage(physicalOnly bool) error {
 	u := &b.usage
 	if !u.mu.TryLock() {
-		return false
+		return &usageAdmissionWait{bucket: b}
 	}
 	defer u.mu.Unlock()
 	placement, revision := b.usageStamp()
 	if u.bootstrapActive || !physicalOnly && (!u.valid || u.placement != placement || u.generation != revision) {
-		return false
+		return &exclusiveMutationRetry{}
 	}
 	u.activeAdmissions++
-	return true
+	return nil
 }
 func (b *Bucket) endParallelUsage() {
 	u := &b.usage
@@ -224,7 +224,7 @@ func (s *Server) reserveMutationQuota(b *Bucket, d BucketDescription, device vol
 	}
 	u := &b.usage
 	if !u.mu.TryLock() {
-		return nil, &exclusiveMutationRetry{}
+		return nil, &usageAdmissionWait{bucket: b}
 	}
 	defer u.mu.Unlock()
 	if u.bootstrapActive {

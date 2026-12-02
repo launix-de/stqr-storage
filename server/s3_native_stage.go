@@ -4,6 +4,7 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httputil"
@@ -123,6 +124,9 @@ type s3MemoryStage struct {
 	length, position int64
 	class, node      *memorybudget.Credit
 	closed           bool
+	growLimit        uint64
+	dynamic          bool
+	release          func()
 }
 
 func newS3MemoryStage(ctx context.Context, node *memorybudget.Pool, capacity uint64) (*s3MemoryStage, error) {
@@ -134,14 +138,46 @@ func newS3MemoryStage(ctx context.Context, node *memorybudget.Pool, capacity uin
 		return nil, fail(503, "S3 control body memory budget is busy")
 	}
 	var local *memorybudget.Credit
-	if node != nil {
+	var release func()
+	if ctx.Value(httpMemoryKey{}) != nil {
+		var err error
+		release, err = reserveHTTPMetadata(ctx, capacity+1024)
+		if err != nil {
+			class.Release()
+			return nil, err
+		}
+	} else if node != nil {
 		local, ok = node.TryReserve(nil, capacity+1024)
 		if !ok {
 			class.Release()
 			return nil, fail(503, "S3 control body node memory budget is busy")
 		}
 	}
-	return &s3MemoryStage{ctx: ctx, data: make([]byte, int(capacity)), class: class, node: local}, nil
+	return &s3MemoryStage{ctx: ctx, data: make([]byte, int(capacity)), class: class, node: local, release: release}, nil
+}
+
+// Unknown-length bodies cannot reserve final native extents yet. Grow only
+// after obtaining cumulative HTTP/node credit; no payload cap replaces quota or
+// actual memory admission. Standalone library tests use the finite control pool.
+func s3StageMemory(ctx context.Context, n uint64) (func(), error) {
+	if ctx.Value(httpMemoryKey{}) != nil {
+		return reserveHTTPMetadata(ctx, n)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	c, ok := s3ControlMemory.TryReserve(nil, n)
+	if !ok {
+		return nil, fail(503, "S3 staging memory is busy; retry")
+	}
+	return c.Release, nil
+}
+func newS3GrowingMemoryStage(ctx context.Context, limit uint64) (*s3MemoryStage, error) {
+	release, err := s3StageMemory(ctx, 1024)
+	if err != nil {
+		return nil, err
+	}
+	return &s3MemoryStage{ctx: ctx, dynamic: true, growLimit: limit, release: release}, nil
 }
 func (s *s3MemoryStage) Write(p []byte) (int, error) {
 	if s.closed {
@@ -149,6 +185,24 @@ func (s *s3MemoryStage) Write(p []byte) (int, error) {
 	}
 	if e := s.ctx.Err(); e != nil {
 		return 0, e
+	}
+	if s.dynamic && s.position >= 0 {
+		need := uint64(s.position) + uint64(len(p))
+		if need < uint64(s.position) || need > s.growLimit || need > uint64(^uint(0)>>1) {
+			return 0, volume.ErrFull
+		}
+		if need > uint64(len(s.data)) {
+			capacity := min(s.growLimit, max(need, max(uint64(4096), uint64(len(s.data))*2)))
+			release, err := s3StageMemory(s.ctx, capacity+1024)
+			if err != nil {
+				return 0, err
+			}
+			next := make([]byte, int(capacity))
+			copy(next, s.data)
+			s.data = next
+			s.release()
+			s.release = release
+		}
 	}
 	if s.position < 0 || s.position > int64(len(s.data)) || int64(len(p)) > int64(len(s.data))-s.position {
 		return 0, client.ErrRange
@@ -208,6 +262,10 @@ func (s *s3MemoryStage) Close() error {
 		s.data = nil
 		s.class.Release()
 		s.node.Release()
+		if s.release != nil {
+			s.release()
+			s.release = nil
+		}
 	}
 	return nil
 }
@@ -412,9 +470,10 @@ func (s *Server) newS3NativeBodyWithPrefix(ctx context.Context, b *Bucket, p pri
 	}}
 	payload, err := store.BeginBody(key, length, maxPrefix, options, nil)
 	if err != nil {
+		busy := errors.Is(err, volume.ErrBusy) && !errors.Is(err, volume.ErrRecovery)
 		err = s.s3PayloadAdmissionError(ctx, b, id, addCapacity(length, maxPrefix), store, err)
-		if errors.Is(err, volume.ErrBusy) {
-			err = fail(503, "native S3 body reservation is busy")
+		if busy {
+			err = &s3BeforeBodyRetry{cause: fail(503, "native S3 body reservation is busy")}
 		}
 		return nil, err
 	}
@@ -559,10 +618,10 @@ func (s *s3NativeBody) publish(ctx context.Context, target client.ObjectID, opts
 	// Durability is the hybrid store's single explicit outer S3 fence.
 	options.Accepted = true
 	if err = bind(options); err != nil {
-		return client.ObjectInfo{}, s3NativeError(err)
+		return client.ObjectInfo{}, fmt.Errorf("S3 native prefix binding: %w", s3NativeError(err))
 	}
 	if err = s.payload.Seal(); err != nil {
-		return client.ObjectInfo{}, s3NativeError(err)
+		return client.ObjectInfo{}, fmt.Errorf("S3 native payload sealing: %w", s3NativeError(err))
 	}
 	length := s.payload.Length()
 	source := &reservedObjectSource{SectionReader: io.NewSectionReader(s.payload, 0, int64(length))}
@@ -571,7 +630,10 @@ func (s *s3NativeBody) publish(ctx context.Context, target client.ObjectID, opts
 	if errors.As(err, &redirect) {
 		err = client.ErrNativePayloadUnavailable
 	}
-	return s3Info(info), s3NativeError(err)
+	if err != nil {
+		return s3Info(info), fmt.Errorf("S3 native publication: %w", s3NativeError(err))
+	}
+	return s3Info(info), nil
 }
 
 // COPY part reads the conditional source once into the final new-body extent;

@@ -547,6 +547,30 @@ func (b *Bucket) mutateUnmetered(ctx context.Context, p principal, id volume.Obj
 		if errors.As(err, &restart) {
 			continue
 		}
+		var nativeBusy *volume.AdmissionBusyError
+		var mayPublish interface{ MayHavePublished() bool }
+		if errors.As(err, &nativeBusy) && !errors.Is(err, volume.ErrRecovery) &&
+			!(errors.As(err, &mayPublish) && mayPublish.MayHavePublished()) {
+			if src != nil && length != 0 {
+				if rewind == nil {
+					return result, err
+				}
+				if e := rewind(); e != nil {
+					return result, e
+				}
+			}
+			if waitErr := b.server.waitQuotaProtection(ctx, nativeBusy.Volume()); waitErr != nil {
+				return result, waitErr
+			}
+			continue
+		}
+		var usage *usageAdmissionWait
+		if errors.As(err, &usage) {
+			if waitErr := usage.wait(ctx); waitErr != nil {
+				return result, waitErr
+			}
+			continue
+		}
 		var exclusive *exclusiveMutationRetry
 		if errors.As(err, &exclusive) {
 			return result, fail(503, "quota usage is not ready; retry")
@@ -708,8 +732,8 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 				return volume.Result{}, e
 			}
 		}
-		if !b.beginParallelUsage(physicalOnly) {
-			return volume.Result{}, fail(503, "bucket usage is not ready; retry")
+		if err := b.beginParallelUsage(physicalOnly); err != nil {
+			return volume.Result{}, err
 		}
 		defer b.endParallelUsage()
 	}
@@ -936,8 +960,20 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 			return volume.Result{}, fmt.Errorf("initial placement publication: %w", e)
 		}
 		d = saved.Describe()
-		if err := b.rebindLogicalUsageAfterInitialPin(beforePin, d); err != nil {
-			return volume.Result{}, err
+		// Keep the exact pre/post publication cut while waiting: restarting the
+		// outer mutation here would lose the already committed initial pin.
+		for {
+			err := b.rebindLogicalUsageAfterInitialPin(beforePin, d)
+			var wait *usageAdmissionWait
+			if !errors.As(err, &wait) {
+				if err != nil {
+					return volume.Result{}, err
+				}
+				break
+			}
+			if err = wait.wait(ctx); err != nil {
+				return volume.Result{}, err
+			}
 		}
 		return volume.Result{}, &objectAdmissionRestart{}
 	}

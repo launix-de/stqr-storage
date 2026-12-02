@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
 )
 
@@ -195,7 +196,7 @@ func TestSelectVolumeCapacityDoesNotReenterUnrelatedWriter(t *testing.T) {
 			gate := &selectionReadGate{entered: make(chan struct{}), release: make(chan struct{})}
 			var releaseProbe sync.Once
 			defer releaseProbe.Do(func() { close(gate.release) })
-			_, b, vs, key := capacitySelectionWithGate(t, 2, gate)
+			s, b, vs, key := capacitySelectionWithGate(t, 2, gate)
 			selectionPut(t, vs[1], key, volume.ID{})
 			vs[0].SetCacheLimits(-1, 1)
 			gate.armed.Store(true)
@@ -221,6 +222,7 @@ func TestSelectVolumeCapacityDoesNotReenterUnrelatedWriter(t *testing.T) {
 				t.Fatal("required probe not reached")
 			}
 			writerEntered := make(chan struct{})
+			var firstObservation sync.Once
 			releaseWriter := make(chan struct{})
 			writerDone := make(chan error, 1)
 			defer func() {
@@ -232,16 +234,19 @@ func TestSelectVolumeCapacityDoesNotReenterUnrelatedWriter(t *testing.T) {
 					t.Error("writer cleanup timed out")
 				}
 			}()
+			// An idle write handle retains no mutex. SetAdmission's initial
+			// observer is a real metadata W phase, queued behind the cold
+			// existence probe and then held while selection finds its owner.
+			id := vs[0].Identity().VolumeID
+			actual := s.quotaAdmission(vs[0], client.ID(id))
 			go func() {
-				h, e := vs[0].Open(true)
-				if e != nil {
-					writerDone <- e
-					return
-				}
-				close(writerEntered)
-				<-releaseWriter
-				h.Close()
-				writerDone <- nil
+				writerDone <- vs[0].SetAdmission(actual, func(snapshot volume.StorageSnapshot) {
+					s.publishQuotaUsageSnapshot(id, snapshot)
+					firstObservation.Do(func() {
+						close(writerEntered)
+						<-releaseWriter
+					})
+				})
 			}()
 			// The first probe still holds RLock. A failed TryOpen(false) therefore proves
 			// the writer is queued rather than relying on a scheduling delay.

@@ -191,7 +191,7 @@ func withHandleGuardMode[T any](h *Handle, write, buffered bool, guard *stripelo
 	if write {
 		if l.try {
 			if !v.mu.TryLock() {
-				return zero, ErrBusy
+				return zero, &AdmissionBusyError{volume: v}
 			}
 		} else {
 			v.mu.Lock()
@@ -199,14 +199,14 @@ func withHandleGuardMode[T any](h *Handle, write, buffered bool, guard *stripelo
 		defer v.mu.Unlock()
 		for v.maintenance != 0 || v.preparing {
 			if l.try {
-				return zero, ErrBusy
+				return zero, &AdmissionBusyError{volume: v}
 			}
 			v.prepareCond.Wait()
 		}
 	} else {
 		if l.try {
 			if !v.mu.TryRLock() {
-				return zero, ErrBusy
+				return zero, &AdmissionBusyError{volume: v}
 			}
 		} else {
 			v.mu.RLock()
@@ -227,6 +227,9 @@ func withHandleGuardMode[T any](h *Handle, write, buffered bool, guard *stripelo
 		err = l.v.check(write)
 	}
 	if err != nil {
+		if write && err == ErrBusy {
+			err = &AdmissionBusyError{volume: v}
+		}
 		return zero, err
 	}
 	if write && !buffered {

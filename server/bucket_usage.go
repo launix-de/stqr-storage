@@ -47,7 +47,7 @@ func (u *bucketUsage) invalidate() { u.valid = false; u.changeSerial++ }
 func (b *Bucket) observedCOWLogicalUsage() (uint64, error) {
 	u := &b.usage
 	if !u.mu.TryLock() {
-		return 0, fail(503, "bucket logical usage is being updated")
+		return 0, &usageAdmissionWait{bucket: b}
 	}
 	defer u.mu.Unlock()
 	placement, revision := b.usageStamp()
@@ -88,7 +88,7 @@ func (b *Bucket) observedLogicalUsageMode(bootstrap bool) (uint64, error) {
 	}
 	u := &b.usage
 	if !u.mu.TryLock() {
-		return 0, fail(503, "bucket logical usage is busy")
+		return 0, &usageAdmissionWait{bucket: b}
 	}
 	defer u.mu.Unlock()
 	placement, revision := b.usageStamp()

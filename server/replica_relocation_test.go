@@ -14,6 +14,7 @@ import (
 
 func retryReplicaMutation(t *testing.T, ctx context.Context, f func() (volume.Result, error)) volume.Result {
 	t.Helper()
+	attempt := 0
 	for {
 		result, err := f()
 		if err == nil {
@@ -22,6 +23,10 @@ func retryReplicaMutation(t *testing.T, ctx context.Context, f func() (volume.Re
 		if statusOf(err) != 503 || ctx.Err() != nil {
 			t.Fatal(err)
 		}
+		if attempt < 3 {
+			t.Logf("retrying replica operation: %v", err)
+		}
+		attempt++
 		time.Sleep(25 * time.Millisecond)
 	}
 }

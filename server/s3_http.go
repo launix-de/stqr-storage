@@ -169,11 +169,6 @@ func (s *Server) serveS3(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if r.Method == http.MethodPut || r.Method == http.MethodPost {
-		objectBody := r.Method == http.MethodPut && key != "" && r.Header.Get("X-Amz-Copy-Source") == "" && (s3OrdinaryObjectPut(q) || q.Get("uploadId") != "")
-		if objectBody && r.ContentLength < 0 && !strings.HasPrefix(bodySHA, "STREAMING-") {
-			s3Error(w, 411, "MissingContentLength", "Object payload requires Content-Length or an AWS decoded content length")
-			return
-		}
 		// Payload admission is native physical/quota admission, not a staging
 		// file size cap. io.Reader offsets are signed 64-bit.
 		limit := uint64(1<<63 - 1)

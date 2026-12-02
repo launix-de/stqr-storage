@@ -201,9 +201,15 @@ func (v *Volume) TryOpenBuffered() (h *Handle, acquired bool, err error) {
 	}
 	if err = v.checkBuffered(); err != nil {
 		v.mu.Unlock()
+		if err == ErrBusy {
+			err = &AdmissionBusyError{volume: v}
+		}
 		return nil, false, err
 	}
 	h, err = v.openHandleLocked(true)
+	if h != nil {
+		h.lease.try = true
+	}
 	return h, true, err
 }
 

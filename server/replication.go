@@ -701,6 +701,18 @@ func (r *replicaManager) call(ctx context.Context, node client.ID, op uint16, bo
 }
 
 func (r *replicaManager) preparePeers(ctx context.Context, entry client.RangeEntry, header replicaHeader, src io.ReadSeeker) error {
+	// Reserve the caller-owned payload/header builders before allocation. The
+	// socket separately owns its encoded output. A tiny APPEND must not allocate
+	// a fixed 1 MiB buffer for each concurrently prepared replica operation.
+	var chunkSize uint64
+	if header.Opcode != 4 && header.Opcode != 5 {
+		chunkSize = min(header.Length, uint64(1<<20))
+	}
+	credit, ok := r.server.reserveOperationMemory(ctx, 3*chunkSize+(16<<10))
+	if !ok {
+		return client.ErrWouldBlock
+	}
+	defer credit.Release()
 	for _, loc := range entry.Locations {
 		if loc.Role != 1 {
 			continue
@@ -721,7 +733,7 @@ func (r *replicaManager) preparePeers(ctx context.Context, entry client.RangeEnt
 			if _, err = src.Seek(0, io.SeekStart); err != nil {
 				return err
 			}
-			buf := make([]byte, 1<<20)
+			buf := make([]byte, int(chunkSize))
 			for offset := uint64(0); offset < header.Length; {
 				n := min(uint64(len(buf)), header.Length-offset)
 				if _, err = io.ReadFull(src, buf[:n]); err != nil {

@@ -24,6 +24,7 @@ type volumeAuthorityRecord struct {
 	Entries               []volumeAuthorityEntry
 }
 type volumeAuthorityState struct {
+	wake           chan struct{} // coalesced topology events; initialized before workers start
 	dirty          atomic.Bool
 	revision       atomic.Uint64
 	pending        atomic.Pointer[authorityPendingView]
@@ -63,6 +64,10 @@ func (s *Server) dirtyVolumeAuthority() {
 	if s.authority != nil {
 		s.authority.revision.Add(1)
 		s.authority.dirty.Store(true)
+		select {
+		case s.authority.wake <- struct{}{}:
+		default:
+		}
 	}
 }
 

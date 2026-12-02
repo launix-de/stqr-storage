@@ -54,6 +54,16 @@ func (p *cohortMembershipProof) bind(a *objectAdmission) {
 		p.guard = a.guard
 	}
 }
+
+// A successful mutation can depend on an already-absent root. Preserve that
+// native cut even when the guarded membership hint avoids a B-tree probe.
+// Ordinary absent GETs impose no obligation to flush unrelated accepted data.
+func (p *cohortMembershipProof) trackNegativeReads(ctx context.Context) {
+	if work := connectionWorkFrom(ctx); work != nil && (work.opcode == client.ObjectAccepted || work.opcode == client.ObjectReference || work.opcode >= 0x0102 && work.opcode <= 0x0108) {
+		p.negativeRead = func(store *volume.Volume, generation uint64) { touchConnectionVolume(ctx, store, generation) }
+	}
+}
+
 func (p *cohortMembershipProof) protected(b *Bucket, key volume.Key, request volume.ID) bool {
 	a := p.admission
 	return a != nil && a.server == b.server && a.key == key && a.request == request && p.key == key && p.request == request && a.guard != nil && a.guard == p.guard && a.guard.Covers(stripelock.Object(key.Bucket, key.Object), false) && p.description.Revision == b.storageDescription().Revision
@@ -169,15 +179,7 @@ func (b *Bucket) openSelectedReadAttempt(ctx context.Context, p principal, id vo
 	}
 	proof := b.membershipProof(d, key, volume.ID{})
 	proof.bind(admission)
-	if work := connectionWorkFrom(ctx); work != nil && (work.opcode == client.ObjectAccepted || work.opcode == client.ObjectReference || work.opcode >= 0x0102 && work.opcode <= 0x0108) {
-		// Successful mutations may depend on negative reads. Preserve the
-		// native through-generation without making ordinary GETs writes.
-		if proof == nil {
-			cohortDescription, class, stores := b.probeCohort(d, key)
-			proof = &cohortMembershipProof{key: key, description: cohortDescription, class: class, volumes: stores}
-		}
-		proof.negativeRead = func(store *volume.Volume, generation uint64) { touchConnectionVolume(ctx, store, generation) }
-	}
+	proof.trackNegativeReads(ctx)
 	v, prior, _, err := b.selectVolumeProofTry(d, key, volume.ID{}, false, proof)
 	if err != nil {
 		if bindingErr := s.checkObjectBinding(ctx, b.ID(), id, true); bindingErr != nil {

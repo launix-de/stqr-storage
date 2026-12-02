@@ -448,7 +448,7 @@ func TestS3NativeStageRelocationFallbackPreservesRequestIdentity(t *testing.T) {
 	}
 }
 
-func TestS3NativeStageUnknownPayloadLengthIsExplicitlyRejected(t *testing.T) {
+func TestS3NativeStageUnknownPayloadLengthRoundTrips(t *testing.T) {
 	s, b, _ := s3TestSetup(t)
 	payload := []byte("unframed object payload")
 	req := httptest.NewRequest("PUT", "http://localhost/s3/fop-files/unknown-length", io.NopCloser(bytes.NewReader(payload)))
@@ -457,8 +457,13 @@ func TestS3NativeStageUnknownPayloadLengthIsExplicitlyRejected(t *testing.T) {
 	signS3Test(req, payload, testS3Secret)
 	response := httptest.NewRecorder()
 	s.Handler().ServeHTTP(response, req)
-	requireS3Status(t, response, 411)
-	if _, _, err := b.Get(context.Background(), userPrincipal(t, s), volume.ObjectID(client.S3MetadataID("unknown-length"))); !errors.Is(err, volume.ErrNotFound) {
-		t.Fatal("length rejection published object", err)
+	requireS3Status(t, response, 200)
+	get := s3TestRequest(t, s, "GET", "/s3/fop-files/unknown-length", nil, nil)
+	requireS3Status(t, get, 200)
+	if !bytes.Equal(get.Body.Bytes(), payload) {
+		t.Fatal("unknown-length body changed", get.Body.String())
+	}
+	if _, _, err := b.Get(context.Background(), userPrincipal(t, s), volume.ObjectID(client.S3MetadataID("unknown-length"))); err != nil {
+		t.Fatal("unknown-length object was not published", err)
 	}
 }

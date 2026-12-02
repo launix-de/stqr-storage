@@ -115,7 +115,20 @@ func s3DecodeChunks(r *http.Request, dst io.Writer) (uint64, error) {
 		}
 		name, value, ok := strings.Cut(line, ":")
 		name = strings.ToLower(name)
-		if !ok || values[name] != "" {
+		_, duplicate := values[name]
+		if !ok || duplicate {
+			return total, client.ErrRange
+		}
+		// Validate the finite supported trailer vocabulary before growing the
+		// map. The byte limit alone permits thousands of tiny unknown names.
+		if name != "x-amz-trailer-signature" {
+			if !strings.HasPrefix(name, "x-amz-checksum-") {
+				return total, client.ErrRange
+			}
+			if _, err := client.S3Checksum(strings.ToUpper(strings.TrimPrefix(name, "x-amz-checksum-"))); err != nil {
+				return total, client.ErrRange
+			}
+		} else if !signed || !trailers {
 			return total, client.ErrRange
 		}
 		values[name] = strings.TrimSpace(value)
@@ -204,12 +217,10 @@ func s3StageRequest(r *http.Request, payload string, limit uint64, factories ...
 	var e error
 	if len(factories) > 0 && known {
 		f, e = factories[0](declared)
+	} else if !known {
+		f, e = newS3GrowingMemoryStage(r.Context(), limit)
 	} else {
-		capacity := min(limit, s3ControlBodyLimit)
-		if known {
-			capacity = declared
-		}
-		f, e = newS3MemoryStage(r.Context(), nil, capacity)
+		f, e = newS3MemoryStage(r.Context(), nil, declared)
 	}
 	if e != nil {
 		return nil, 0, e
@@ -220,6 +231,15 @@ func s3StageRequest(r *http.Request, payload string, limit uint64, factories ...
 			f.Close()
 		}
 	}()
+	scratchBytes := uint64(40 << 10) // copy buffer, hashes and bounded descriptors
+	if streaming {
+		scratchBytes = 128 << 10
+	} // decoder/line and signed trailer canonicalization peaks
+	releaseScratch, e := s3StageMemory(r.Context(), scratchBytes)
+	if e != nil {
+		return nil, 0, e
+	}
+	defer releaseScratch()
 	md, sha := md5.New(), sha256.New()
 	writers := []io.Writer{f, md, sha}
 	checks := map[string]hash.Hash{}
@@ -235,7 +255,7 @@ func s3StageRequest(r *http.Request, payload string, limit uint64, factories ...
 		size, e = s3DecodeChunks(r, dst)
 		n = int64(size)
 	} else {
-		n, e = io.Copy(dst, io.LimitReader(bucketContextReader{ctx: r.Context(), r: r.Body}, int64(min(limit, uint64(1<<63-2)))+1))
+		n, e = io.CopyBuffer(dst, io.LimitReader(bucketContextReader{ctx: r.Context(), r: r.Body}, int64(min(limit, uint64(1<<63-2)))+1), make([]byte, 32<<10))
 		if e == nil && r.ContentLength >= 0 && n != r.ContentLength {
 			e = io.ErrUnexpectedEOF
 		}

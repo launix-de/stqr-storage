@@ -177,7 +177,7 @@ func Open(opts Options) (s *Server, err error) {
 	s.storageWarming.Store(!opts.transportOnly)
 	s.storageWarmDone = make(chan struct{})
 	s.cfg = c
-	s.authority = &volumeAuthorityState{records: make(map[volume.ID]volumeAuthorityRecord)}
+	s.authority = &volumeAuthorityState{records: make(map[volume.ID]volumeAuthorityRecord), wake: make(chan struct{}, 1)}
 	s.authority.dirty.Store(true)
 	s.running = c
 	if e = s.initMemoryBudget(); e != nil {
@@ -434,6 +434,7 @@ func Open(opts Options) (s *Server, err error) {
 		s.startPeerContactsLocked([]PeerConfig{{URL: hint}})
 		s.mu.Unlock()
 	}
+	s.startAuthorityWorker()
 	s.writeEpochReady = true
 	return s, nil
 }

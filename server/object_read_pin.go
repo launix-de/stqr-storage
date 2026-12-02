@@ -137,6 +137,7 @@ func (b *Bucket) pinLocalRead(ctx context.Context, p principal, id volume.Object
 			key := volume.Key{Bucket: b.ID(), Object: id}
 			proof := b.membershipProof(description, key, volume.ID{})
 			proof.bind(admission)
+			proof.trackNegativeReads(ctx)
 			v, prior, _, e := b.selectVolumeProofTry(description, key, volume.ID{}, false, proof)
 			if e != nil {
 				return nil, description, prior, e

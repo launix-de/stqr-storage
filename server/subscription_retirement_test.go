@@ -2,6 +2,7 @@
 package server
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -12,7 +13,19 @@ import (
 func publicationFixture(t *testing.T) (*Server, *wsSession, *objectSubscription) {
 	t.Helper()
 	s := &Server{}
+	s.ctx, s.cancel = context.WithCancel(context.Background())
 	ws := connectionTestSession(s)
+	ws.ctx, ws.cancel = context.WithCancel(s.ctx)
+	t.Cleanup(func() {
+		s.objectSubscriptions.closeSession(ws)
+		ws.close()
+		// This fixture has no socket writer/request loop to retire credits.
+		ws.releaseQueuedOutputMemory()
+		ws.fenceMu.Lock()
+		ws.releaseConnectionTrackingMemory()
+		ws.fenceMu.Unlock()
+		s.cancel()
+	})
 	ws.authorization = &connectionAuthorization{bucket: &Bucket{}}
 	sub := &objectSubscription{ws: ws, id: client.ID{1}, key: volume.Key{Bucket: volume.ID{2}, Object: volume.ObjectID{3}}, cursor: 7, epoch: 4, runtime: client.ID{5}}
 	if err := s.objectSubscriptions.add(sub); err != nil {

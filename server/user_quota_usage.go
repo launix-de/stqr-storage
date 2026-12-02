@@ -409,7 +409,7 @@ func (b *Bucket) rebindLogicalUsageAfterInitialPin(before, after BucketDescripti
 		return fail(503, "account namespace changed while pinning placement")
 	}
 	if !b.usage.mu.TryLock() {
-		return fail(503, "account usage bootstrap is in progress")
+		return &usageAdmissionWait{bucket: b}
 	}
 	defer b.usage.mu.Unlock()
 	u := &b.usage
