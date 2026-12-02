@@ -4,7 +4,10 @@ package server
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
+	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -31,10 +34,79 @@ func referenceAdmissionLink(b, peer *Bucket) func() {
 	return func() { b.mu.Lock(); b.setDescription(old); b.mu.Unlock() }
 }
 
+// Preserve random request identities while selecting their lock requirement.
+// This also exercises collision coalescing of object and request slots.
+func referenceRequestAtStripe(index stripelock.Index) volume.ID {
+	id := volume.ID(client.NewRequestID())
+	word := binary.BigEndian.Uint64(id[8:])
+	binary.BigEndian.PutUint64(id[8:], word&^uint64(stripelock.Count-1)|uint64(index))
+	return id
+}
+
+//go:noinline
+func referenceAdmissionWrite(b *Bucket, p principal, object volume.ObjectID, options volume.Options, done chan<- error) {
+	_, err := b.Put(context.Background(), p, object, []byte("independent"), options)
+	done <- err
+}
+
 func TestReferenceSharedAdmissionColdCloneDoesNotBlockIndependentVolume(t *testing.T) {
+	referenceColdCloneAdmission(t, false)
+}
+
+func TestReferenceSharedAdmissionCollisionResumesAfterPublisher(t *testing.T) {
+	referenceColdCloneAdmission(t, true)
+}
+
+func referenceColdCloneAdmission(t *testing.T, collision bool) {
 	s, a, b, va, vb := parallelAdmissionFixture(t, false, "logical", 0)
 	p := referenceAdmissionPrincipal(t, s)
 	root := volume.ObjectID(client.ObjectReferenceRootID())
+	var firstOptions, otherOptions volume.Options
+	var otherObject volume.ObjectID
+	for attempt := 0; ; attempt++ {
+		firstStripe := stripelock.Object(a.ID(), root)
+		if collision {
+			bucketID := b.ID()
+			firstStripe = stripelock.Identity(bucketID[:])
+		}
+		firstOptions = volume.Options{Accepted: true, WholeObject: true, RequestID: referenceRequestAtStripe(firstStripe)}
+		admission, err := acquireObjectAdmission(context.Background(), a, p, root, firstOptions.RequestID, true, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		actor, _ := bucketID(p.User.ID)
+		conflict := admission.guard.Covers(stripelock.Identity(actor[:]), true) || admission.guard.Covers(stripelock.Object(b.ID(), volume.ObjectID{}), true) || admission.guard.Covers(s.inventoryStripe(), true)
+		if conflict && !collision {
+			// Random bucket/node/user identities can legitimately alias the fixed
+			// root stripe. That cohort cannot demonstrate independent progress.
+			admission.Close()
+			if attempt == 15 {
+				t.Fatal("could not construct independent identity cohort")
+			}
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+			s, a, b, va, vb = parallelAdmissionFixture(t, false, "logical", 0)
+			p = referenceAdmissionPrincipal(t, s)
+			continue
+		}
+		for i := stripelock.Index(0); i < stripelock.Count; i++ {
+			if admission.guard.Covers(i, false) {
+				continue
+			}
+			otherObject = volume.ObjectID{130}
+			bucketID := b.ID()
+			binary.BigEndian.PutUint64(otherObject[24:], binary.BigEndian.Uint64(bucketID[8:])^uint64(i))
+			otherOptions = parallelOpts()
+			otherOptions.RequestID = referenceRequestAtStripe(i)
+			break
+		}
+		admission.Close()
+		if otherOptions.RequestID == (volume.ID{}) {
+			t.Fatal("no independent stripe")
+		}
+		break
+	}
 	old := []byte("old holders")
 	if _, err := a.Put(context.Background(), p, root, old, parallelOpts()); err != nil {
 		t.Fatal(err)
@@ -51,7 +123,7 @@ func TestReferenceSharedAdmissionColdCloneDoesNotBlockIndependentVolume(t *testi
 	beforeA, beforeB := va.IOStats(), vb.IOStats()
 	first := make(chan error, 1)
 	go func() {
-		_, err := a.mutateUnmetered(context.Background(), p, root, 0x0108, 0, 11, gate, old, volume.Options{Accepted: true, WholeObject: true, RequestID: volume.ID(client.NewRequestID())})
+		_, err := a.mutateUnmetered(context.Background(), p, root, 0x0108, 0, 11, gate, old, firstOptions)
 		first <- err
 	}()
 	select {
@@ -61,11 +133,41 @@ func TestReferenceSharedAdmissionColdCloneDoesNotBlockIndependentVolume(t *testi
 	}
 	other := make(chan error, 1)
 	otherPrincipal := quotaPrincipal(t, s)
-	go func() {
-		_, err := b.Put(context.Background(), otherPrincipal, volume.ObjectID{130}, []byte("independent"), parallelOpts())
-		other <- err
-	}()
-	awaitParallel(t, other)
+	go referenceAdmissionWrite(b, otherPrincipal, otherObject, otherOptions, other)
+	if collision {
+		// Positive control: this request must wait on the publisher's exclusive
+		// alias of its bucket-identity reader, despite independent payload keys.
+		stack := make([]byte, 1<<20)
+		deadline := time.Now().Add(3 * time.Second)
+		for {
+			n := runtime.Stack(stack, true)
+			if n == len(stack) {
+				stack = make([]byte, len(stack)*2)
+				continue
+			}
+			found := false
+			for _, frame := range strings.Split(string(stack[:n]), "\n\n") {
+				if strings.Contains(frame, "referenceAdmissionWrite") && strings.Contains(frame, "stripelock.Acquire") {
+					found = true
+					break
+				}
+			}
+			if found {
+				break
+			}
+			select {
+			case err := <-other:
+				t.Fatal("colliding writer crossed publisher", err)
+			default:
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("colliding writer never reached stripe wait")
+			}
+			runtime.Gosched()
+		}
+	} else {
+		awaitParallel(t, other)
+	}
 	a.usage.mu.Lock()
 	admissions, tickets, reserved, valid := a.usage.activeAdmissions, a.usage.activeTickets, a.usage.reservedGrowth, a.usage.valid
 	a.usage.mu.Unlock()
@@ -99,6 +201,9 @@ func TestReferenceSharedAdmissionColdCloneDoesNotBlockIndependentVolume(t *testi
 	}
 	release()
 	awaitParallel(t, first)
+	if collision {
+		awaitParallel(t, other)
+	}
 	select {
 	case <-admin:
 	case <-time.After(3 * time.Second):

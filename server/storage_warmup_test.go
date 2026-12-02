@@ -37,6 +37,29 @@ func (b *blockedCensusIO) ReadAt(p []byte, off int64) (int, error) {
 	return n, err
 }
 
+// waitWarmupAuthority finishes asynchronous topology-header work before a
+// fixture captures a canonical device image. Data readiness does not imply that
+// the latest range fence's authority header has reached its durable cut.
+func waitWarmupAuthority(t *testing.T, s *Server) {
+	t.Helper()
+	if s.controller == nil {
+		return // Isolated transport fixtures have no topology worker.
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		s.opMu.Lock()
+		ready := s.authority == nil || s.authority.batch == nil && !s.authority.dirty.Load() && len(s.authority.staged) == 0
+		s.opMu.Unlock()
+		if ready {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("fixture authority header did not reach its canonical cut")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 // canonicalWarmupFixture selects the legacy canonical+sidecar recovery path
 // deliberately. Ordinary graceful Close now also writes an optional native cut
 // carrying aggregate facts, so removing just the sidecar is not a cold fixture.
@@ -44,6 +67,7 @@ func (b *blockedCensusIO) ReadAt(p []byte, off int64) (int, error) {
 // ordinary writeback/epoch lifecycle is covered by its own restart tests.
 func canonicalWarmupFixture(t *testing.T, s *Server) {
 	t.Helper()
+	waitWarmupAuthority(t, s)
 	for _, v := range s.quotaVolumes() {
 		if err := v.Sync(); err != nil {
 			t.Fatal(err)
@@ -424,6 +448,12 @@ func TestStorageWarmupReplaysSourceFenceBeforeReads(t *testing.T) {
 		_, err = r.persist(rangeFenced, rangeEvent{ID: plan.id()})
 	}
 	r.mu.Unlock()
+	// This fixture injects journal transitions directly rather than running
+	// the normal source-fence driver, which dirties the authority image before
+	// publishing its fence. Capture that same header alongside the journal.
+	if err == nil {
+		s.dirtyVolumeAuthority()
+	}
 	dir := s.accountingDir
 	canonicalWarmupFixture(t, s)
 	if e := s.Close(); err == nil {

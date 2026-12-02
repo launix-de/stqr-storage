@@ -22,16 +22,29 @@ func TestLargeMutationAfterRejectedBufferedWrite(t *testing.T) {
 		t.Fatal(err)
 	}
 	v := b.allVolumes()[0]
+	waitWarmupAuthority(t, s)
 	h, err := v.Open(true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// A rejected conditional buffered write reserves a group but publishes no
-	// new generation. It is valid for its current generation to be durable.
+	// Prepared PUT now rejects its precondition before claiming native staging.
+	// It must publish no generation. A no-op accepted cleanup still creates a
+	// real empty buffered group, so exercise large-write progress through that
+	// public path rather than relying on rejected PUT's old allocator side effect.
+	beforeGeneration := v.Stats().Generation
+	beforeSync := v.IOStats().SyncOps
 	_, err = h.Put(volume.Key{Bucket: b.ID(), Object: id}, []byte("rejected"), volume.Options{RequestID: volume.ID(client.NewRequestID()), Accepted: true, CreateOnly: true})
-	h.Close()
 	if !errors.Is(err, volume.ErrPrecondition) {
+		h.Close()
 		t.Fatal("expected rejected buffered write", err)
+	}
+	if g, e := h.ForgetRequestsAccepted(nil); e != nil || g != beforeGeneration {
+		h.Close()
+		t.Fatal("no-op cleanup did not retain the published generation", g, beforeGeneration, e)
+	}
+	h.Close()
+	if v.IOStats().SyncOps != beforeSync || v.Stats().Generation != beforeGeneration {
+		t.Fatal("rejection or no-op cleanup published or synced")
 	}
 	payload := bytes.Repeat([]byte{0x72}, 2<<20)
 	g, pending := v.PendingCheckpoint(false, uint64(len(payload)))
