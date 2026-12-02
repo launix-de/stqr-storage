@@ -62,7 +62,11 @@ var SoftwareRevision = "unknown"
 // reject affected control/COW exchanges before interpreting that catalog.
 // v5 adds shared logical account quota domains. Activation requires explicit
 // per-operation support from every member; ordinary compatible reads continue.
-const ProtocolVersion uint64 = 5
+// v6 adds the cluster maxram percentage to the system manifest. Strict
+// manifest decoding makes older members reject that administration image;
+// the ALL-member control protocol cannot publish it until every required
+// member can read it. Existing compatible object operations remain available.
+const ProtocolVersion uint64 = 6
 
 type operationSemantics struct {
 	Emit uint16 `json:"emit"`
