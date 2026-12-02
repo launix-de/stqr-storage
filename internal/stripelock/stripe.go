@@ -32,6 +32,13 @@ func Object(bucket [16]byte, object [32]byte) Index {
 	return Index((binary.BigEndian.Uint64(bucket[8:]) ^ binary.BigEndian.Uint64(object[24:])) & (Count - 1))
 }
 
+// Page selects a native storage page's stripe in the same process-wide pool.
+// pageIndex is a page number, not a byte offset. Native callers supply their
+// page size; this package knows neither the volume layout nor its contents.
+func Page(volume [16]byte, pageIndex uint64) Index {
+	return Index((binary.BigEndian.Uint64(volume[8:]) ^ pageIndex ^ 0x91e10da5c79e7b1d) & (Count - 1))
+}
+
 // Identity selects a stripe for another distributed identity (bucket, upload or
 // commit). A shorter identity is interpreted as an unsigned big-endian number.
 func Identity(identity []byte) Index {

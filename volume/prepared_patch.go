@@ -3,7 +3,6 @@ package volume
 
 import (
 	"bytes"
-	"encoding/binary"
 	"github.com/launix-de/stqr-storage/internal/memorybudget"
 	"github.com/launix-de/stqr-storage/internal/stripelock"
 	"hash"
@@ -41,9 +40,7 @@ func (p *preparedPatch) close() {
 	}
 }
 func physicalStripe(id ID, page uint64) stripelock.Index {
-	var b [8]byte
-	binary.BigEndian.PutUint64(b[:], binary.BigEndian.Uint64(id[8:])^(page/PageSize)^0x91e10da5c79e7b1d)
-	return stripelock.Identity(b[:])
+	return stripelock.Page(id, page/PageSize)
 }
 
 // All packed-page editors honor this nonblocking extension. A conflicting

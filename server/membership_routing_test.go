@@ -17,12 +17,16 @@ import (
 	"github.com/launix-de/stqr-storage/volume"
 )
 
-func membershipFixture(t *testing.T) (*Server, *Bucket, *volume.Volume, *volume.Volume) {
+func membershipFixture(t *testing.T, smallB ...bool) (*Server, *Bucket, *volume.Volume, *volume.Volume) {
 	t.Helper()
 	n := startDaemonTestNode(t, filepath.Join(t.TempDir(), "node.yaml"), nil, false)
 	s := n.node
 	a := addReplicaDataVolume(t, s, "membership-a", "hdd", 16<<20)
-	b := addReplicaDataVolume(t, s, "membership-b", "hdd", 16<<20)
+	secondSize := int64(16 << 20)
+	if len(smallB) > 0 && smallB[0] {
+		secondSize = volume.MinVolumeSize
+	}
+	b := addReplicaDataVolume(t, s, "membership-b", "hdd", secondSize)
 	group := volume.ID{0x13}
 	policy := storagePolicy(DefaultBucketPolicy())
 	centralPGRequest(t, s, group, 0, PlacementMask{Storage: &policy, Nodes: []PlacementNode{{NodeID: s.cfg.Node.ID, Mode: VolumesWhitelist, Volumes: []string{a.Identity().VolumeID.String(), b.Identity().VolumeID.String()}}}})
@@ -118,9 +122,10 @@ func membershipFixture(t *testing.T) (*Server, *Bucket, *volume.Volume, *volume.
 }
 
 func TestMembershipExistingUnpinnedVolumeProgress(t *testing.T) {
-	s, b, a, other := membershipFixture(t)
-	p := quotaPrincipal(t, s)
-	firstID, secondID := quotaSpreadID(1), quotaSpreadID(2)
+	s, b, _, a, other, p, firstID, secondID := parallelIndependentFixture(t, func() (*Server, *Bucket, *Bucket, *volume.Volume, *volume.Volume, principal) {
+		s, b, a, other := membershipFixture(t, true)
+		return s, b, b, a, other, quotaPrincipal(t, s)
+	}, quotaSpreadID(1), quotaSpreadID(2))
 	for _, seed := range []struct {
 		store *volume.Volume
 		id    volume.ObjectID
@@ -156,16 +161,18 @@ func TestMembershipExistingUnpinnedVolumeProgress(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("first writer did not enter")
 	}
+	// Whole-page replacement avoids a legitimate late packed-page stripe alias.
+	secondPayload := bytes.Repeat([]byte{'s'}, 2*volume.PageSize)
 	update := make(chan error, 1)
 	go func() {
-		_, err := b.Put(context.Background(), p, secondID, []byte("second"), quotaStripeOptions(b.ID(), secondID))
+		_, err := b.Put(context.Background(), p, secondID, secondPayload, quotaStripeOptions(b.ID(), secondID))
 		update <- err
 	}()
 	awaitParallel(t, update)
 	read := make(chan error, 1)
 	go func() {
 		got, _, err := b.Get(withMembershipRead(context.Background()), p, secondID)
-		if err == nil && string(got) != "second" {
+		if err == nil && !bytes.Equal(got, secondPayload) {
 			err = errors.New("wrong read data")
 		}
 		read <- err

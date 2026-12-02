@@ -31,16 +31,30 @@ func (r *parallelPayloadGate) Read(b []byte) (int, error) {
 	r.once.Do(func() { close(r.entered); <-r.release })
 	return r.Reader.Read(b)
 }
+
+// These fixtures own their source and may replay after a definite native
+// prepublication stripe-discovery error. Forward Seek explicitly: embedding a
+// bytes.Reader would also promote WriteTo and let io.Copy bypass the Read gate.
+func (r *parallelPayloadGate) Seek(offset int64, whence int) (int64, error) {
+	if source, ok := r.Reader.(io.Seeker); ok {
+		return source.Seek(offset, whence)
+	}
+	return 0, errors.ErrUnsupported
+}
 func parallelOpts() volume.Options {
 	return volume.Options{Accepted: true, RequestID: volume.ID(client.NewRequestID())}
 }
 
-func parallelAdmissionFixture(t *testing.T, same bool, accounting string, limit uint64) (*Server, *Bucket, *Bucket, *volume.Volume, *volume.Volume) {
+func parallelAdmissionFixture(t *testing.T, same bool, accounting string, limit uint64, smallB ...bool) (*Server, *Bucket, *Bucket, *volume.Volume, *volume.Volume) {
 	t.Helper()
 	n := startDaemonTestNode(t, filepath.Join(t.TempDir(), "node.yaml"), nil, false)
 	s := n.node
 	va := addReplicaDataVolume(t, s, "parallel-a", "hdd", 16<<20)
-	vb := addReplicaDataVolume(t, s, "parallel-b", "hdd", 16<<20)
+	secondSize := int64(16 << 20)
+	if len(smallB) > 0 && smallB[0] {
+		secondSize = volume.MinVolumeSize
+	}
+	vb := addReplicaDataVolume(t, s, "parallel-b", "hdd", secondSize)
 	a := createQuotaBucket(t, s, "parallel-a", accounting, 0, limit)
 	b := a
 	if !same {
@@ -169,6 +183,91 @@ func parallelDisjointObjects(t *testing.T, a, b *Bucket, p principal, first, oth
 	return parallelObjectAtStripe(a.ID(), first, slots[0]), parallelObjectAtStripe(b.ID(), other, slots[1])
 }
 
+// parallelNativeDomainDisjoint proves exclusion for every possible physical
+// page on this actual native volume, including packed object descriptors. It
+// uses the very same hash function as native page guards, without inspecting
+// payloads, guessing allocator offsets or depending on metadata layout.
+func parallelNativeDomainDisjoint(guard *stripelock.Guard, v *volume.Volume) bool {
+	if guard == nil || v == nil {
+		return false
+	}
+	identity := v.Identity()
+	pages := (identity.Size + volume.PageSize - 1) / volume.PageSize
+	for page := uint64(0); page < pages; page++ {
+		if guard.Covers(stripelock.Page(identity.VolumeID, page), false) {
+			return false
+		}
+	}
+	return true
+}
+
+func TestParallelNativeDomainRequiresEveryPage(t *testing.T) {
+	memory, err := volume.NewMemory(volume.MinVolumeSize)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, err := volume.Format(memory, volume.FormatOptions{Class: volume.HDD})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	identity := v.Identity()
+	last := (identity.Size - 1) / volume.PageSize
+	guard := stripelock.RLock(stripelock.Page(identity.VolumeID, last))
+	if parallelNativeDomainDisjoint(guard, v) {
+		guard.Close()
+		t.Fatal("last physical-page writer can conflict with A's reader")
+	}
+	guard.Close()
+	var occupied [stripelock.Count]bool
+	for page := uint64(0); page <= last; page++ {
+		occupied[stripelock.Page(identity.VolumeID, page)] = true
+	}
+	for index, used := range occupied {
+		if used {
+			continue
+		}
+		guard = stripelock.RLock(stripelock.Index(index))
+		independent := parallelNativeDomainDisjoint(guard, v)
+		guard.Close()
+		if !independent {
+			t.Fatal("stripe outside entire native domain rejected")
+		}
+		return
+	}
+	t.Fatal("small native fixture unexpectedly spans entire stripe pool")
+}
+
+type parallelFixtureBuilder func() (*Server, *Bucket, *Bucket, *volume.Volume, *volume.Volume, principal)
+
+// A fresh small B volume permits proving its ENTIRE physical-page domain is
+// disjoint from A's complete initial mask. A 16-MiB domain spans every pool slot,
+// so initial object/request selection or whole-page payloads alone cannot prove
+// independence. The builder applies any prefix-owner identities before capture.
+func parallelIndependentFixture(t *testing.T, build parallelFixtureBuilder, firstBase, otherBase volume.ObjectID) (*Server, *Bucket, *Bucket, *volume.Volume, *volume.Volume, principal, volume.ObjectID, volume.ObjectID) {
+	t.Helper()
+	for attempt := 0; attempt < 32; attempt++ {
+		s, a, b, va, vb, actor := build()
+		first, other := parallelDisjointObjects(t, a, b, actor, firstBase, otherBase)
+		admission, err := acquireObjectAdmission(context.Background(), a, actor, first, quotaStripeOptions(a.ID(), first).RequestID, true, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		independent := parallelNativeDomainDisjoint(admission.guard, vb)
+		admission.Close()
+		if independent {
+			return s, a, b, va, vb, actor, first, other
+		}
+		// Random node, actor, bucket or volume identities can legitimately
+		// alias this bounded physical domain. Rebuild, never skip assertions.
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Fatal("could not construct complete native-independent fixture after 32 attempts")
+	return nil, nil, nil, nil, nil, principal{}, volume.ObjectID{}, volume.ObjectID{}
+}
+
 //go:noinline
 func parallelAdmissionOtherProbe(b *Bucket, p principal, object volume.ObjectID, payload []byte, done chan<- error) {
 	_, err := b.Put(context.Background(), p, object, payload, quotaStripeOptions(b.ID(), object))
@@ -211,14 +310,21 @@ func TestParallelAdmissionIdentityCollisionSerializes(t *testing.T) {
 	parallelAdmissionIndependentVolumesCase(t, false, true)
 }
 func parallelAdmissionIndependentVolumesCase(t *testing.T, same, collision bool) {
-	s, a, b, va, vb := parallelAdmissionFixture(t, same, "logical", 16<<30)
-	p := quotaPrincipal(t, s)
+	var s *Server
+	var a, b *Bucket
+	var va, vb *volume.Volume
+	var p principal
 	firstID, otherID := quotaSpreadID(2), quotaSpreadID(130)
 	if collision {
+		s, a, b, va, vb = parallelAdmissionFixture(t, same, "logical", 16<<30)
+		p = quotaPrincipal(t, s)
 		bucketID := b.ID()
 		firstID = parallelObjectAtStripe(a.ID(), firstID, stripelock.Identity(bucketID[:]))
 	} else {
-		firstID, otherID = parallelDisjointObjects(t, a, b, p, firstID, otherID)
+		s, a, b, va, vb, p, firstID, otherID = parallelIndependentFixture(t, func() (*Server, *Bucket, *Bucket, *volume.Volume, *volume.Volume, principal) {
+			s, a, b, va, vb := parallelAdmissionFixture(t, same, "logical", 16<<30, true)
+			return s, a, b, va, vb, quotaPrincipal(t, s)
+		}, firstID, otherID)
 	}
 	gate := &parallelPayloadGate{Reader: bytes.NewReader([]byte("staged payload")), entered: make(chan struct{}), release: make(chan struct{})}
 	var once sync.Once
@@ -316,8 +422,10 @@ func assertParallelReservationsEmpty(t *testing.T, s *Server, b *Bucket) {
 
 func TestParallelLogicalQuotaReservesConcurrentGrowth(t *testing.T) {
 	const limit = 128 << 10
-	s, b, _, va, vb := parallelAdmissionFixture(t, true, "logical", limit)
-	p := quotaPrincipal(t, s)
+	s, b, _, va, vb, p, firstID, secondID := parallelIndependentFixture(t, func() (*Server, *Bucket, *Bucket, *volume.Volume, *volume.Volume, principal) {
+		s, a, b, va, vb := parallelAdmissionFixture(t, true, "logical", limit, true)
+		return s, a, b, va, vb, quotaPrincipal(t, s)
+	}, quotaSpreadID(2), quotaSpreadID(130))
 	gate := &parallelPayloadGate{Reader: bytes.NewReader(bytes.Repeat([]byte{'a'}, 80<<10)), entered: make(chan struct{}), release: make(chan struct{})}
 	var once sync.Once
 	release := func() { once.Do(func() { close(gate.release) }) }
@@ -325,7 +433,7 @@ func TestParallelLogicalQuotaReservesConcurrentGrowth(t *testing.T) {
 	beforeA, beforeB := va.IOStats(), vb.IOStats()
 	first := make(chan error, 1)
 	go func() {
-		_, err := b.mutateUnmetered(context.Background(), p, quotaSpreadID(2), 0x0102, 0, 80<<10, gate, nil, quotaStripeOptions(b.ID(), quotaSpreadID(2)))
+		_, err := b.mutateUnmetered(context.Background(), p, firstID, 0x0102, 0, 80<<10, gate, nil, quotaStripeOptions(b.ID(), firstID))
 		first <- err
 	}()
 	select {
@@ -335,7 +443,7 @@ func TestParallelLogicalQuotaReservesConcurrentGrowth(t *testing.T) {
 	}
 	second := make(chan error, 1)
 	go func() {
-		_, err := b.Put(context.Background(), p, quotaSpreadID(130), bytes.Repeat([]byte{'b'}, 80<<10), quotaStripeOptions(b.ID(), quotaSpreadID(130)))
+		_, err := b.Put(context.Background(), p, secondID, bytes.Repeat([]byte{'b'}, 80<<10), quotaStripeOptions(b.ID(), secondID))
 		second <- err
 	}()
 	select {
@@ -351,7 +459,7 @@ func TestParallelLogicalQuotaReservesConcurrentGrowth(t *testing.T) {
 	if used, err := b.logicalUsage(); err != nil || used != 80<<10+8 || used > limit {
 		t.Fatal("wrong committed logical usage", used, err)
 	}
-	if _, err := b.Put(context.Background(), p, quotaSpreadID(130), []byte("fits"), parallelOpts()); err != nil {
+	if _, err := b.Put(context.Background(), p, secondID, []byte("fits"), parallelOpts()); err != nil {
 		t.Fatal(err)
 	}
 	if va.IOStats().SyncOps != beforeA.SyncOps || vb.IOStats().SyncOps != beforeB.SyncOps {
@@ -362,8 +470,10 @@ func TestParallelLogicalQuotaReservesConcurrentGrowth(t *testing.T) {
 
 func TestParallelPhysicalQuotaReservesBeforePublication(t *testing.T) {
 	const limit = 128 << 10
-	s, b, _, va, vb := parallelAdmissionFixture(t, true, "physical", limit)
-	p := quotaPrincipal(t, s)
+	s, b, _, va, vb, p, firstID, secondID := parallelIndependentFixture(t, func() (*Server, *Bucket, *Bucket, *volume.Volume, *volume.Volume, principal) {
+		s, a, b, va, vb := parallelAdmissionFixture(t, true, "physical", limit, true)
+		return s, a, b, va, vb, quotaPrincipal(t, s)
+	}, quotaSpreadID(2), quotaSpreadID(130))
 	entered, release := make(chan struct{}), make(chan struct{})
 	var once sync.Once
 	unblock := func() { once.Do(func() { close(release) }) }
@@ -383,7 +493,7 @@ func TestParallelPhysicalQuotaReservesBeforePublication(t *testing.T) {
 	beforeA, beforeB := va.IOStats(), vb.IOStats()
 	first := make(chan error, 1)
 	go func() {
-		_, err := b.Put(context.Background(), p, quotaSpreadID(2), bytes.Repeat([]byte{'a'}, 80<<10), quotaStripeOptions(b.ID(), quotaSpreadID(2)))
+		_, err := b.Put(context.Background(), p, firstID, bytes.Repeat([]byte{'a'}, 80<<10), quotaStripeOptions(b.ID(), firstID))
 		first <- err
 	}()
 	select {
@@ -399,7 +509,7 @@ func TestParallelPhysicalQuotaReservesBeforePublication(t *testing.T) {
 	}
 	second := make(chan error, 1)
 	go func() {
-		_, err := b.Put(context.Background(), p, quotaSpreadID(130), bytes.Repeat([]byte{'b'}, 80<<10), quotaStripeOptions(b.ID(), quotaSpreadID(130)))
+		_, err := b.Put(context.Background(), p, secondID, bytes.Repeat([]byte{'b'}, 80<<10), quotaStripeOptions(b.ID(), secondID))
 		second <- err
 	}()
 	select {
@@ -416,7 +526,7 @@ func TestParallelPhysicalQuotaReservesBeforePublication(t *testing.T) {
 	if err != nil || used > limit || used < 80<<10 {
 		t.Fatal("wrong physical usage", used, err)
 	}
-	if _, _, err = b.Get(context.Background(), p, quotaSpreadID(130)); !errors.Is(err, volume.ErrNotFound) {
+	if _, _, err = b.Get(context.Background(), p, secondID); !errors.Is(err, volume.ErrNotFound) {
 		t.Fatal("rejected physical write published", err)
 	}
 	if va.IOStats().SyncOps != beforeA.SyncOps || vb.IOStats().SyncOps != beforeB.SyncOps {

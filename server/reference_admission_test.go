@@ -44,8 +44,8 @@ func referenceRequestAtStripe(index stripelock.Index) volume.ID {
 }
 
 //go:noinline
-func referenceAdmissionWrite(b *Bucket, p principal, object volume.ObjectID, options volume.Options, done chan<- error) {
-	_, err := b.Put(context.Background(), p, object, []byte("independent"), options)
+func referenceAdmissionWrite(b *Bucket, p principal, object volume.ObjectID, payload []byte, options volume.Options, done chan<- error) {
+	_, err := b.Put(context.Background(), p, object, payload, options)
 	done <- err
 }
 
@@ -58,7 +58,7 @@ func TestReferenceSharedAdmissionCollisionResumesAfterPublisher(t *testing.T) {
 }
 
 func referenceColdCloneAdmission(t *testing.T, collision bool) {
-	s, a, b, va, vb := parallelAdmissionFixture(t, false, "logical", 0)
+	s, a, b, va, vb := parallelAdmissionFixture(t, false, "logical", 0, !collision)
 	p := referenceAdmissionPrincipal(t, s)
 	root := volume.ObjectID(client.ObjectReferenceRootID())
 	var firstOptions, otherOptions volume.Options
@@ -76,17 +76,21 @@ func referenceColdCloneAdmission(t *testing.T, collision bool) {
 		}
 		actor, _ := bucketID(p.User.ID)
 		conflict := admission.guard.Covers(stripelock.Identity(actor[:]), true) || admission.guard.Covers(stripelock.Object(b.ID(), volume.ObjectID{}), true) || admission.guard.Covers(s.inventoryStripe(), true)
+		if !collision && !parallelNativeDomainDisjoint(admission.guard, vb) {
+			conflict = true
+		}
 		if conflict && !collision {
-			// Random bucket/node/user identities can legitimately alias the fixed
-			// root stripe. That cohort cannot demonstrate independent progress.
+			// Initial identities and any B metadata/payload page can legitimately
+			// alias the paused fixed-root mask. Select a cohort whose complete
+			// small-volume page domain proves independent native progress.
 			admission.Close()
-			if attempt == 15 {
-				t.Fatal("could not construct independent identity cohort")
+			if attempt == 31 {
+				t.Fatal("could not construct independent native cohort")
 			}
 			if err := s.Close(); err != nil {
 				t.Fatal(err)
 			}
-			s, a, b, va, vb = parallelAdmissionFixture(t, false, "logical", 0)
+			s, a, b, va, vb = parallelAdmissionFixture(t, false, "logical", 0, !collision)
 			p = referenceAdmissionPrincipal(t, s)
 			continue
 		}
@@ -133,7 +137,21 @@ func referenceColdCloneAdmission(t *testing.T, collision bool) {
 	}
 	other := make(chan error, 1)
 	otherPrincipal := quotaPrincipal(t, s)
-	go referenceAdmissionWrite(b, otherPrincipal, otherObject, otherOptions, other)
+	otherPayload := []byte("independent")
+	if !collision {
+		// Keep the full-page payload assertion alongside the complete native
+		// page-domain proof above: descriptor metadata can need a physical
+		// writer too, so alignment alone never proves independent admission.
+		otherPayload = bytes.Repeat([]byte{0x49}, 2*volume.PageSize)
+	}
+	checkOther := func() {
+		t.Helper()
+		got, _, err := b.Get(context.Background(), otherPrincipal, otherObject)
+		if err != nil || !bytes.Equal(got, otherPayload) {
+			t.Fatal("independent payload mismatch", len(got), err)
+		}
+	}
+	go referenceAdmissionWrite(b, otherPrincipal, otherObject, otherPayload, otherOptions, other)
 	if collision {
 		// Positive control: this request must wait on the publisher's exclusive
 		// alias of its bucket-identity reader, despite independent payload keys.
@@ -167,6 +185,7 @@ func referenceColdCloneAdmission(t *testing.T, collision bool) {
 		}
 	} else {
 		awaitParallel(t, other)
+		checkOther() // The exact independent bytes are readable while A is paused.
 	}
 	a.usage.mu.Lock()
 	admissions, tickets, reserved, valid := a.usage.activeAdmissions, a.usage.activeTickets, a.usage.reservedGrowth, a.usage.valid
@@ -203,6 +222,7 @@ func referenceColdCloneAdmission(t *testing.T, collision bool) {
 	awaitParallel(t, first)
 	if collision {
 		awaitParallel(t, other)
+		checkOther()
 	}
 	select {
 	case <-admin:
