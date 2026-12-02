@@ -5,13 +5,17 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/gorilla/websocket"
 	"github.com/launix-de/stqr-storage/client"
 	nbd "github.com/launix-de/stqr-storage/qemu-plugin-nbd"
 )
@@ -20,13 +24,46 @@ func TestDashboardBucketFormatCreateBrowser(t *testing.T) {
 	if os.Getenv("STQR_TEST_BROWSER_MODULE") == "" {
 		t.Skip("set STQR_TEST_BROWSER_MODULE for Playwright")
 	}
-	s := testServer(t)
-	addTestVolume(t, s, "bucket-format-create", "hdd", 64<<20)
+	for _, entry := range []string{"coordinator", "follower"} {
+		t.Run(entry, func(t *testing.T) { testDashboardBucketFormatCreateBrowser(t, entry) })
+	}
+}
+
+func testDashboardBucketFormatCreateBrowser(t *testing.T, entry string) {
+	source, target := startAutomaticDaemonPair(t)
+	bootstrap := source.node
+	a := source.node.cfg.Auth.BootstrapAdmin
+	if source.node.cfg.Node.ID > target.node.cfg.Node.ID {
+		source, target = target, source
+	}
+	s := source.node
+	if entry == "follower" {
+		s = target.node
+	}
+	addTestVolume(t, source.node, "bucket-format-create", "hdd", 64<<20)
+	addTestVolume(t, target.node, "bucket-format-create", "hdd", 64<<20)
+	storage := storagePolicy(DefaultBucketPolicy())
+	storage.Redundancy.Mode = "replication"
+	storage.Redundancy.Replicas = 2
+	mask := PlacementMask{Storage: &storage, Nodes: []PlacementNode{{NodeID: source.node.cfg.Node.ID, Mode: VolumesAll}, {NodeID: target.node.cfg.Node.ID, Mode: VolumesAll}}}
+	raw, err := json.Marshal(mask)
+	if err != nil {
+		t.Fatal(err)
+	}
+	group := client.NewRequestID()
+	e := client.Encoder{}
+	e.U16(2)
+	e.ID(group)
+	e.U64(0)
+	e.Text("issue-214")
+	e.Blob(raw)
+	if _, status, reply := adminBucketMessage(t, bootstrap, placementGroupSet, e.B); status != 201 {
+		t.Fatalf("create replicated placement group: %d, %+v", status, reply)
+	}
 	user := bucketProtocolUser(t, s)
 	dir := t.TempDir()
 	s.mu.Lock()
 	s.cfg.FormatPluginsDir = dir
-	a := s.cfg.Auth.BootstrapAdmin
 	s.mu.Unlock()
 	custom := `export const apiVersion=1;export function open(){};export async function initialize({connect,state,initializationID,signal}){state.attempts=(state.attempts??0)+1;const client=await connect();await client.put('a'.repeat(64),new TextEncoder().encode('initialized'),{requestId:initializationID,signal});if(state.attempts===1)throw Error('Bitte Initialisierung wiederholen');}`
 	for name, source := range map[string]string{"custom-init.mjs": custom, "broken.mjs": `export const apiVersion=1;export function open(){};export const initialize=true;`} {
@@ -34,11 +71,23 @@ func TestDashboardBucketFormatCreateBrowser(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	host := httptest.NewServer(s.Handler())
+	// Browsers hide the HTTP rejection status. A transient cluster exclusion
+	// during the first format bind must be retried without recreating the bucket.
+	var rejected atomic.Bool
+	handler := s.Handler()
+	host := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		for _, protocol := range websocket.Subprotocols(r) {
+			if strings.HasPrefix(protocol, "bucket.") && rejected.CompareAndSwap(false, true) {
+				httpError(w, 503, fail(503, "temporary cluster exclusion"))
+				return
+			}
+		}
+		handler.ServeHTTP(w, r)
+	}))
 	defer host.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
-	input, _ := json.Marshal(map[string]string{"url": host.URL, "username": a.Username, "password": a.Password, "ownerID": user.ID})
+	input, _ := json.Marshal(map[string]string{"url": host.URL, "username": a.Username, "password": a.Password, "ownerID": user.ID, "groupID": group.String()})
 	cmd := exec.CommandContext(ctx, "node", "dashboard_bucket_format_browser.mjs")
 	cmd.Stdin = bytes.NewReader(input)
 	out, err := cmd.CombinedOutput()
@@ -46,6 +95,9 @@ func TestDashboardBucketFormatCreateBrowser(t *testing.T) {
 		t.Fatalf("bucket format creation: %v\n%s", err, out)
 	}
 	t.Log(string(out))
+	if !rejected.Load() {
+		t.Fatal("browser never exercised the rejected bucket upgrade")
+	}
 	for _, format := range []string{"", "bd", "s3", "fs", "custom-init"} {
 		name := "created-" + format
 		if format == "" {
