@@ -92,6 +92,11 @@ func changeAuthorityEpoch(t *testing.T, s *Server, b *Bucket) {
 	t.Helper()
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
+	changeAuthorityEpochLocked(t, s, b)
+}
+
+func changeAuthorityEpochLocked(t *testing.T, s *Server, b *Bucket) {
+	t.Helper()
 	patches := append([]client.MapPatch{}, s.currentSystem.Load().patches...)
 	for i := range patches {
 		if patches[i].Bucket == client.ID(b.ID()) {
@@ -491,7 +496,6 @@ func TestAuthorityFenceRequiresEveryCohortHeader(t *testing.T) {
 
 func TestAuthorityFenceRecoverySubsetCannotConfirmOtherPendingHeader(t *testing.T) {
 	s, _, probe, a, _ := authorityFenceFixture(t)
-	changeAuthorityEpoch(t, s, a)
 	// A separately recovered device can finish its owner fence while a topology
 	// header on another device is not staged yet. Both obligations must survive.
 	memory, err := volume.NewMemory(2 << 20)
@@ -522,7 +526,11 @@ func TestAuthorityFenceRecoverySubsetCannotConfirmOtherPendingHeader(t *testing.
 	probe.entered = entered
 	probe.release = release
 	probe.mu.Unlock()
+	// Publish both pending obligations atomically before the topology worker
+	// can start the deliberately blocked header's batch. The recovered subset
+	// must finish independently of that different physical fence.
 	s.opMu.Lock()
+	changeAuthorityEpochLocked(t, s, a)
 	if _, err = s.planVolumeAuthorityLocked(); err != nil {
 		s.opMu.Unlock()
 		t.Fatal(err)
