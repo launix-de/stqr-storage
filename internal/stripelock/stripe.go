@@ -8,6 +8,7 @@ package stripelock
 
 import (
 	"encoding/binary"
+	"math/bits"
 	"sync"
 	"unsafe"
 )
@@ -69,7 +70,7 @@ func (s *Set) Add(index Index, write bool) {
 	}
 }
 
-func (s Set) mode(i int) (present, write bool) {
+func (s *Set) mode(i int) (present, write bool) {
 	bit := uint64(1) << (i % 64)
 	return (s.read[i/64]|s.write[i/64])&bit != 0, s.write[i/64]&bit != 0
 }
@@ -80,12 +81,17 @@ func (s Set) mode(i int) (present, write bool) {
 type Guard struct{ held Set }
 
 func Acquire(want Set) *Guard {
-	for i := 0; i < Count; i++ {
-		if present, write := want.mode(i); present {
-			if write {
-				pool[i].mu.Lock()
+	// Most operations need only a few stripes. Visit occupied bits directly;
+	// scanning all 1024 slots also copied the complete Set for each mode check.
+	for word := range want.read {
+		writes := want.write[word]
+		for pending := want.read[word] | writes; pending != 0; pending &= pending - 1 {
+			bit := bits.TrailingZeros64(pending)
+			index := word*64 + bit
+			if writes&(uint64(1)<<bit) != 0 {
+				pool[index].mu.Lock()
 			} else {
-				pool[i].mu.RLock()
+				pool[index].mu.RLock()
 			}
 		}
 	}
@@ -120,29 +126,36 @@ func (g *Guard) TryExtend(want Set) bool {
 		return false
 	}
 	var added Set
-	for i := 0; i < Count; i++ {
-		present, write := want.mode(i)
-		if !present {
-			continue
-		}
-		if held, exclusive := g.held.mode(i); held {
-			if write && !exclusive {
+	for word := range want.read {
+		writes := want.write[word]
+		for pending := want.read[word] | writes; pending != 0; pending &= pending - 1 {
+			bit := bits.TrailingZeros64(pending)
+			mask := uint64(1) << bit
+			write := writes&mask != 0
+			if (g.held.read[word]|g.held.write[word])&mask != 0 {
+				if write && g.held.write[word]&mask == 0 {
+					release(added)
+					return false
+				}
+				continue
+			}
+			index := word*64 + bit
+			var ok bool
+			if write {
+				ok = pool[index].mu.TryLock()
+			} else {
+				ok = pool[index].mu.TryRLock()
+			}
+			if !ok {
 				release(added)
 				return false
 			}
-			continue
+			if write {
+				added.write[word] |= mask
+			} else {
+				added.read[word] |= mask
+			}
 		}
-		ok := false
-		if write {
-			ok = pool[i].mu.TryLock()
-		} else {
-			ok = pool[i].mu.TryRLock()
-		}
-		if !ok {
-			release(added)
-			return false
-		}
-		added.Add(Index(i), write)
 	}
 	for i := range g.held.read {
 		g.held.read[i] |= added.read[i]
@@ -152,13 +165,19 @@ func (g *Guard) TryExtend(want Set) bool {
 }
 
 func release(held Set) {
-	for i := Count - 1; i >= 0; i-- {
-		if present, write := held.mode(i); present {
-			if write {
-				pool[i].mu.Unlock()
+	for word := len(held.read) - 1; word >= 0; word-- {
+		writes := held.write[word]
+		pending := held.read[word] | writes
+		for pending != 0 {
+			bit := 63 - bits.LeadingZeros64(pending)
+			mask := uint64(1) << bit
+			index := word*64 + bit
+			if writes&mask != 0 {
+				pool[index].mu.Unlock()
 			} else {
-				pool[i].mu.RUnlock()
+				pool[index].mu.RUnlock()
 			}
+			pending &^= mask
 		}
 	}
 }

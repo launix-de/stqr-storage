@@ -160,68 +160,92 @@ func (ws *wsSession) connectionHeaderReady(id client.ID) {
 	}
 }
 func (ws *wsSession) completeConnectionMessage(m client.Message, status int, body []byte) {
-	defer ws.releaseInputMemory(m)
-	if isObjectSubscriptionControl(m.Opcode) {
-		return
+	ws.completeConnectionMessageBeforeReply(m, status, body, nil)
+}
+
+// A visible terminal response permits immediate request-ID reuse. Retire the
+// exact ledger entry before exposing that response, but keep input and reply
+// credits alive until the sender has copied their bytes into its paid wire.
+// Detached ownership also prevents old cleanup from releasing a reused ID's
+// newly admitted input. No fence mutex is held during the send callback.
+func (ws *wsSession) completeConnectionMessageBeforeReply(m client.Message, status int, body []byte, reply func()) {
+	if release := ws.detachInputMemory(m); release != nil {
+		defer release()
 	}
-	ws.fenceMu.Lock()
-	defer ws.fenceMu.Unlock()
-	if m.Opcode == client.ConnectionSync {
-		if f := ws.connectionFences[m.ID]; f != nil {
-			ws.releaseConnectionFenceMemory(f)
+	var completed *connectionWork
+	var releaseHeader func()
+	func() {
+		if isObjectSubscriptionControl(m.Opcode) {
+			return
 		}
-		delete(ws.connectionFences, m.ID)
-		return
-	}
-	job := ws.connectionJobs[m.ID]
-	if job == nil {
-		return
-	}
-	defer job.replyMemory.close()
-	defer ws.releaseInputMemoryKey(job.inputKey)
-	job.inputKey = transportMessageKey{} // fences retain only job metadata, never parser backing
-	if m.Kind == client.FireAndForget && ws.connectionFenceCap.Load() && status >= 300 {
-		detail := "asynchronous object request failed"
-		d := client.Decoder{B: body}
-		d.V()
-		headers := client.Decoder{B: d.Blob()}
-		count := headers.V()
-		for i := uint64(0); i < count && headers.Err == nil; i++ {
-			tag := headers.V()
-			data := headers.Blob()
-			if tag == 3 {
-				text := client.Decoder{B: data}
-				if value := text.Text(); text.Done() == nil {
-					detail = value
+		ws.fenceMu.Lock()
+		defer ws.fenceMu.Unlock()
+		if m.Opcode == client.ConnectionSync {
+			if f := ws.connectionFences[m.ID]; f != nil {
+				ws.releaseConnectionFenceMemory(f)
+			}
+			delete(ws.connectionFences, m.ID)
+			return
+		}
+		job := ws.connectionJobs[m.ID]
+		if job == nil {
+			return
+		}
+		completed = job
+		releaseHeader = ws.detachInputMemoryKey(job.inputKey)
+		job.inputKey = transportMessageKey{} // fences retain only job metadata, never parser backing
+		if m.Kind == client.FireAndForget && ws.connectionFenceCap.Load() && status >= 300 {
+			detail := "asynchronous object request failed"
+			d := client.Decoder{B: body}
+			d.V()
+			headers := client.Decoder{B: d.Blob()}
+			count := headers.V()
+			for i := uint64(0); i < count && headers.Err == nil; i++ {
+				tag := headers.V()
+				data := headers.Blob()
+				if tag == 3 {
+					text := client.Decoder{B: data}
+					if value := text.Text(); text.Done() == nil {
+						detail = value
+					}
 				}
 			}
+			if len(detail) > maxConnectionFailureDetail {
+				detail = detail[:maxConnectionFailureDetail]
+			}
+			credit, ok := ws.reserveControlMemory(uint64(len(detail)) + 128)
+			failure := connectionFailure{sequence: job.sequence, id: m.ID, opcode: m.Opcode, status: status}
+			if !ok {
+				ws.close()
+			} else {
+				failure.detail = strings.Clone(detail)
+				failure.memory = &connectionFailureMemory{credit: credit, refs: 1 + job.fenceRefs}
+				job.failure = &failure
+			}
+			if len(ws.connectionFailures) >= maxConnectionFailures {
+				// Never forget a covering error to make room. Disconnect makes the
+				// unfinished prefix uncertain to clients; no successful fence follows.
+				ws.close()
+				failure.memory.release() // no global ledger ownership; prior fences retain theirs
+			} else if failure.memory != nil {
+				ws.connectionFailures = append(ws.connectionFailures, failure)
+			}
 		}
-		if len(detail) > maxConnectionFailureDetail {
-			detail = detail[:maxConnectionFailureDetail]
+		delete(ws.connectionJobs, m.ID)
+		job.headerOnce.Do(func() { close(job.headerReady) })
+		close(job.done)
+		if job.budgeted {
+			ws.requestBudget.release(job.budget)
 		}
-		credit, ok := ws.reserveControlMemory(uint64(len(detail)) + 128)
-		failure := connectionFailure{sequence: job.sequence, id: m.ID, opcode: m.Opcode, status: status}
-		if !ok {
-			ws.close()
-		} else {
-			failure.detail = strings.Clone(detail)
-			failure.memory = &connectionFailureMemory{credit: credit, refs: 1 + job.fenceRefs}
-			job.failure = &failure
-		}
-		if len(ws.connectionFailures) >= maxConnectionFailures {
-			// Never forget a covering error to make room. Disconnect makes the
-			// unfinished prefix uncertain to clients; no successful fence follows.
-			ws.close()
-			failure.memory.release() // no global ledger ownership; prior fences retain theirs
-		} else if failure.memory != nil {
-			ws.connectionFailures = append(ws.connectionFailures, failure)
-		}
+	}()
+	if completed != nil {
+		defer completed.replyMemory.close()
 	}
-	delete(ws.connectionJobs, m.ID)
-	job.headerOnce.Do(func() { close(job.headerReady) })
-	close(job.done)
-	if job.budgeted {
-		ws.requestBudget.release(job.budget)
+	if releaseHeader != nil {
+		defer releaseHeader()
+	}
+	if reply != nil {
+		reply()
 	}
 }
 

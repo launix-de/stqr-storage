@@ -538,6 +538,13 @@ func (b *Bucket) mutateUnmetered(ctx context.Context, p principal, id volume.Obj
 	ctx = context.WithValue(ctx, objectAdmissionRetryKey{}, &required)
 	for {
 		result, err := b.mutateAttempt(ctx, p, id, opcode, offset, length, src, expected, opt)
+		// Retry certificates describe one native call, not the complete attempt.
+		// A later metadata/cleanup failure must never replay an earlier published
+		// operation merely because its later metadata read could not proceed.
+		var publication interface{ MayHavePublished() bool }
+		if errors.As(err, &publication) && publication.MayHavePublished() {
+			return result, err
+		}
 		if required.include(err) {
 			// Native discovery may occur after it read an immutable source.
 			// Replay only a source whose starting position we actually own;
@@ -1393,7 +1400,7 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 		// recording the generation before housekeeping could ACK an older cut.
 		generation, gerr := h.Generation()
 		if gerr != nil {
-			return result, gerr
+			return result, &volume.PublicationError{Cause: gerr}
 		}
 		s.recordAccepted(b.ID(), v, generation)
 		touchConnectionVolume(ctx, v, generation)
@@ -1410,6 +1417,11 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 	// Settle this exact operation after all native publication/cleanup callbacks;
 	// other operations may already own distinct tickets on the same volume.
 	closeMutationHandle()
+	if mutationPublished && err != nil {
+		// Optional tombstone reclamation may fail after DELETE succeeded. Its
+		// prepublication retry certificate cannot undo the earlier publication.
+		return result, &volume.PublicationError{Cause: err}
+	}
 	var quotaFull *physicalQuotaFull
 	if errors.As(err, &quotaFull) {
 		if quotaFull.Waiting {

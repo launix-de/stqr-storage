@@ -869,7 +869,30 @@ func (h *Handle) ScanObjects(after *Key, limit int) ([]ObjectRecord, error) {
 	})
 }
 
-// Generation identifies the full local checkpoint covering the handle's snapshot.
+// Generation returns the current published local cut, including accepted writes
+// not yet durable. It does not retain the cut from Open or request a checkpoint.
+// A receipt after publication must not fail merely because another operation
+// currently owns metadata admission: callers could otherwise replay a mutation
+// that already succeeded. The immutable published view supplies this scalar
+// without taking the volume mutex or acquiring any object stripes.
 func (h *Handle) Generation() (uint64, error) {
-	return withHandle(h, false, func(v *Volume) (uint64, error) { return v.sb.Generation, nil })
+	defer runtime.KeepAlive(h)
+	if h == nil || h.lease == nil {
+		return 0, ErrClosed
+	}
+	lease := h.lease
+	lease.mu.Lock()
+	defer lease.mu.Unlock()
+	if lease.closed {
+		return 0, ErrClosed
+	}
+	state, err := lease.v.acquirePublishedRead()
+	if err != nil {
+		return 0, err
+	}
+	defer state.release()
+	if err := state.view.check(false); err != nil {
+		return 0, err
+	}
+	return state.view.sb.Generation, nil
 }

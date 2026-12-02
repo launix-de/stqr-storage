@@ -653,10 +653,11 @@ func (ws *wsSession) requestLoop() {
 			calls.Add(1)
 			if ws.server.launchPGRequest(ws.ctx, m, p, func(body []byte) {
 				defer calls.Done()
-				defer ws.completeConnectionMessage(m, 200, body)
-				if err := ws.queueMessage(ws.ctx, client.Message{Kind: client.Response, Opcode: m.Opcode, ID: m.ID, Body: body}); err != nil {
-					ws.close()
-				}
+				ws.completeConnectionMessageBeforeReply(m, 200, body, func() {
+					if err := ws.queueMessage(ws.ctx, client.Message{Kind: client.Response, Opcode: m.Opcode, ID: m.ID, Body: body}); err != nil {
+						ws.close()
+					}
+				})
 			}) {
 				continue
 			}
@@ -675,7 +676,16 @@ func (ws *wsSession) requestLoop() {
 }
 func (ws *wsSession) executeRequest(m client.Message, p principal) {
 	if !isObjectSubscriptionControl(m.Opcode) {
-		defer ws.connectionHeaderReady(m.ID)
+		ws.fenceMu.Lock()
+		header := ws.connectionJobs[m.ID]
+		ws.fenceMu.Unlock()
+		// Capture this incarnation: a queued response can let the peer reuse
+		// its ID before this worker's deferred cleanup runs.
+		defer func() {
+			if header != nil {
+				header.headerOnce.Do(func() { close(header.headerReady) })
+			}
+		}()
 	}
 	var body []byte
 	var status int
@@ -700,18 +710,19 @@ func (ws *wsSession) executeRequest(m client.Message, p principal) {
 	if alreadySent {
 		status = -status
 	}
-	defer ws.completeConnectionMessage(m, status, body)
 	if usesObjectRequestContext(m.Opcode) {
 		ws.releaseObjectContext(m.ID)
 	}
-	if alreadySent {
-		return
-	}
-	if m.Kind == client.Request || m.Kind == client.FireAndForget && ws.connectionFenceCap.Load() && (status >= 300 || m.Opcode == 0x0100 || m.Opcode == 0x0101 || m.Opcode == 0x0107 || m.Opcode == client.ConnectionSync) {
-		if err := ws.queueMessage(ws.ctx, client.Message{Kind: client.Response, Opcode: m.Opcode, ID: m.ID, Body: body}); err != nil {
-			ws.close()
+	ws.completeConnectionMessageBeforeReply(m, status, body, func() {
+		if alreadySent {
+			return
 		}
-	}
+		if m.Kind == client.Request || m.Kind == client.FireAndForget && ws.connectionFenceCap.Load() && (status >= 300 || m.Opcode == 0x0100 || m.Opcode == 0x0101 || m.Opcode == 0x0107 || m.Opcode == client.ConnectionSync) {
+			if err := ws.queueMessage(ws.ctx, client.Message{Kind: client.Response, Opcode: m.Opcode, ID: m.ID, Body: body}); err != nil {
+				ws.close()
+			}
+		}
+	})
 }
 func (ws *wsSession) subscribe(id client.ID, f client.StatsFilter) {
 	ws.subMu.Lock()

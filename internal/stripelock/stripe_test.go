@@ -130,3 +130,115 @@ func TestOppositeOrderAndConcurrentWriters(t *testing.T) {
 		t.Fatalf("lost updates: %d", value)
 	}
 }
+
+func TestEveryStripeMixedModesAndRelease(t *testing.T) {
+	var want Set
+	for i := 0; i < Count; i++ {
+		want.Add(Index(i), i%3 == 0)
+	}
+	g := Acquire(want)
+	defer g.Close()
+	for i := 0; i < Count; i++ {
+		index := Index(i)
+		if !g.Covers(index, false) || g.Covers(index, true) != (i%3 == 0) {
+			t.Fatalf("incorrect coverage at stripe %d", i)
+		}
+		var exclusive Set
+		exclusive.Add(index, true)
+		probe := &Guard{}
+		if probe.TryExtend(exclusive) {
+			probe.Close()
+			t.Fatalf("stripe %d was not actually held", i)
+		}
+		var shared Set
+		shared.Add(index, false)
+		acquired := probe.TryExtend(shared)
+		if acquired {
+			probe.Close()
+		}
+		if acquired != (i%3 != 0) {
+			t.Fatalf("stripe %d has wrong actual mutex mode", i)
+		}
+	}
+	g.Close()
+	g.Close()
+	var exclusive Set
+	for i := 0; i < Count; i++ {
+		exclusive.Add(Index(i), true)
+	}
+	probe := &Guard{}
+	if !probe.TryExtend(exclusive) {
+		t.Fatal("dense release retained a stripe")
+	}
+	probe.Close()
+}
+
+func TestCrossWordUpgradeRollback(t *testing.T) {
+	g := RLock(1023)
+	defer g.Close()
+	var upgrade Set
+	upgrade.Add(0, true)
+	upgrade.Add(63, false)
+	upgrade.Add(64, true)
+	upgrade.Add(511, false)
+	upgrade.Add(512, true)
+	upgrade.Add(1023, true)
+	if g.TryExtend(upgrade) {
+		t.Fatal("shared upgrade succeeded after crossing word boundaries")
+	}
+	var released Set
+	for _, i := range []Index{0, 63, 64, 511, 512} {
+		if g.Covers(i, false) {
+			t.Fatal("failed upgrade changed original guard", i)
+		}
+		released.Add(i, true)
+	}
+	probe := &Guard{}
+	if !probe.TryExtend(released) {
+		t.Fatal("failed upgrade retained an earlier acquired word")
+	}
+	probe.Close()
+	if !g.Covers(1023, false) || g.Covers(1023, true) {
+		t.Fatal("failed upgrade changed original high-word reader")
+	}
+	g.Close()
+	if !probe.TryExtend(upgrade) {
+		t.Fatal("guard release did not make all requested words available")
+	}
+	probe.Close()
+}
+
+func TestCrossWordOppositeOrdering(t *testing.T) {
+	keys := [...]Index{0, 63, 64, 127, 511, 512, 1023}
+	var wg sync.WaitGroup
+	var value int
+	for worker := 0; worker < 8; worker++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for j := 0; j < 100; j++ {
+				var want Set
+				for k := range keys {
+					if worker%2 == 0 {
+						want.Add(keys[k], true)
+					} else {
+						want.Add(keys[len(keys)-k-1], true)
+					}
+				}
+				g := Acquire(want)
+				value++
+				g.Close()
+			}
+		}(worker)
+	}
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("cross-word ascending acquisition deadlocked")
+	}
+	if value != 800 {
+		t.Fatal("cross-word exclusion lost updates", value)
+	}
+}

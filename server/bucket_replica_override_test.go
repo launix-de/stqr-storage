@@ -5,11 +5,13 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/launix-de/stqr-storage/client"
+	"github.com/launix-de/stqr-storage/internal/stripelock"
 	"github.com/launix-de/stqr-storage/volume"
 )
 
@@ -225,6 +227,10 @@ func TestBucketReplicaOverrideRejectsInsufficientSpace(t *testing.T) {
 
 func TestBucketReplicaOverrideCreationCapacityAndLegacyPolicy(t *testing.T) {
 	source, target := startAutomaticDaemonPair(t, true)
+	c := source.node.controller.coordinator
+	c.mu.Lock()
+	c.participants = replicaOverridePhaseDiagnostic{controlParticipants: c.participants}
+	c.mu.Unlock()
 	for _, n := range []*daemonTestNode{source, target} {
 		addTestVolume(t, n.node, "data", "hdd", 8<<20)
 	}
@@ -310,6 +316,120 @@ func TestBucketReplicaOverrideCreationCapacityAndLegacyPolicy(t *testing.T) {
 		t.Fatal("legacy assignment changed the PG minimum", b.Describe(), mask)
 	}
 
+}
+
+type replicaOverridePhaseDiagnostic struct{ controlParticipants }
+
+func (p replicaOverridePhaseDiagnostic) Reserve(ctx context.Context, node client.ID, claim controlClaim) error {
+	if err := p.controlParticipants.Reserve(ctx, node, claim); err != nil {
+		return fmt.Errorf("replica override RESERVE %s: %w", node, err)
+	}
+	return nil
+}
+func (p replicaOverridePhaseDiagnostic) Prepare(ctx context.Context, node client.ID, proposal controlProposal) (client.Proof, error) {
+	proof, err := p.controlParticipants.Prepare(ctx, node, proposal)
+	if err != nil {
+		err = fmt.Errorf("replica override PREPARE %s: %w", node, err)
+	}
+	return proof, err
+}
+func (p replicaOverridePhaseDiagnostic) Commit(ctx context.Context, node client.ID, decision client.Decision, cert client.Certificate) (client.Proof, error) {
+	proof, err := p.controlParticipants.Commit(ctx, node, decision, cert)
+	if err != nil {
+		err = fmt.Errorf("replica override COMMIT %s: %w", node, err)
+	}
+	return proof, err
+}
+func (p replicaOverridePhaseDiagnostic) Apply(ctx context.Context, node client.ID, decision client.Decision) (client.Proof, error) {
+	proof, err := p.controlParticipants.Apply(ctx, node, decision)
+	if err != nil {
+		err = fmt.Errorf("replica override APPLY %s: %w", node, err)
+	}
+	return proof, err
+}
+func (p replicaOverridePhaseDiagnostic) Release(ctx context.Context, node client.ID, decision client.Decision, cert client.Certificate) (client.Proof, error) {
+	proof, err := p.controlParticipants.Release(ctx, node, decision, cert)
+	if err != nil {
+		err = fmt.Errorf("replica override RELEASE %s: %w", node, err)
+	}
+	return proof, err
+}
+
+func TestBucketReplicaOverrideGuardedMetadataAdmissionIsRetryable(t *testing.T) {
+	s := testServer(t)
+	store, err := s.metadataStore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := systemKey("replica-override-admission")
+	var mask stripelock.Set
+	mask.Add(stripelock.Object(key.Bucket, key.Object), true)
+	guard := stripelock.Acquire(mask)
+	defer guard.Close()
+	before := store.IOStats()
+	called, published := false, false
+	var held *nativeMetadataBarrier
+	err = s.metadataWriteAndPublishGuarded(guard, func(h *volume.Handle) error {
+		called = true
+		// Race a real native metadata owner AFTER TryOpen succeeded. No
+		// fabricated Busy is injected: Delete must fail its metadata TryLock
+		// before it can enter the mutator or publish any tombstone.
+		held = holdNativeMetadata(t, s, store)
+		return h.Delete(key, volume.Options{Accepted: true})
+	}, func() { published = true })
+	if held == nil {
+		t.Fatal("native metadata race was not exercised", err)
+	}
+	defer held.Close()
+	var wait *authorityWait
+	if !called || published || !errors.As(err, &wait) || wait.store != store {
+		t.Fatalf("definite native metadata admission escaped guarded publication: %T %v", err, err)
+	}
+	// The caller's identity guard is explicit; release it before waiting.
+	guard.Close()
+	held.Close()
+	if err := wait.wait(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if after := store.IOStats(); after.WriteOps != before.WriteOps || after.SyncOps != before.SyncOps {
+		t.Fatal("prepublication contention wrote or synced metadata", before, after)
+	}
+	h, err := store.Open(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	if _, err := h.RecordInfo(key); !errors.Is(err, volume.ErrNotFound) {
+		t.Fatal("failed metadata admission published a tombstone", err)
+	}
+}
+
+func TestBucketReplicaOverrideGuardedMetadataBusyPreservesAmbiguity(t *testing.T) {
+	s := testServer(t)
+	key := systemKey("replica-override-ambiguous")
+	var mask stripelock.Set
+	mask.Add(stripelock.Object(key.Bucket, key.Object), true)
+	for _, cause := range []error{
+		volume.ErrBusy,
+		volume.ErrWritebackPressure,
+		fmt.Errorf("%w: %w", volume.ErrRecovery, volume.ErrBusy),
+		&volume.PublicationError{Cause: volume.ErrBusy},
+		&volume.PublicationError{Cause: &volume.AdmissionBusyError{}},
+		fmt.Errorf("%w: %w", volume.ErrRecovery, &volume.AdmissionBusyError{}),
+	} {
+		guard := stripelock.Acquire(mask)
+		published := false
+		err := s.metadataWriteAndPublishGuarded(guard, func(*volume.Handle) error {
+			// These are explicit negative controls for error classification.
+			// Unlike the real TryLock race above, none certifies nonexecution.
+			return cause
+		}, func() { published = true })
+		guard.Close()
+		var wait *authorityWait
+		if published || !errors.Is(err, cause) || errors.As(err, &wait) {
+			t.Fatal("ambiguous/resource failure became definite admission retry", cause, err)
+		}
+	}
 }
 
 func TestBucketReplicaOverrideCOWRetainsSharedData(t *testing.T) {

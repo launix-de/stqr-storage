@@ -211,15 +211,18 @@ func (ws *wsSession) finishUploadOnce(u *serverObjectUpload, result []byte, stat
 			body = client.ResponseBody(status, result, detail)
 		}
 	}
-	defer ws.completeConnectionMessage(u.op.message, status, body)
-	if u.op.message.Kind != client.Request && (!ws.connectionFenceCap.Load() || status < 300) {
-		return nil
-	}
-	opcode := u.op.message.Opcode
-	if u.op.accepted {
-		opcode = client.ObjectAccepted
-	}
-	return ws.sendMessage(client.Message{Kind: client.Response, Opcode: opcode, ID: u.op.message.ID, Body: body})
+	var sendErr error
+	ws.completeConnectionMessageBeforeReply(u.op.message, status, body, func() {
+		if u.op.message.Kind != client.Request && (!ws.connectionFenceCap.Load() || status < 300) {
+			return
+		}
+		opcode := u.op.message.Opcode
+		if u.op.accepted {
+			opcode = client.ObjectAccepted
+		}
+		sendErr = ws.sendMessage(client.Message{Kind: client.Response, Opcode: opcode, ID: u.op.message.ID, Body: body})
+	})
+	return sendErr
 }
 func (ws *wsSession) objectTransfer(m client.Message, p principal, startCall func(func()) bool) error {
 	d := client.Decoder{B: m.Body}

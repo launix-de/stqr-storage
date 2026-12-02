@@ -465,7 +465,9 @@ func statsMemoryBound(snapshot client.StatsSnapshot) (uint64, bool) {
 }
 
 func (ws *wsSession) detachInputMemory(m client.Message) func() {
-	key := messageMemoryKey(m)
+	return ws.detachInputMemoryKey(messageMemoryKey(m))
+}
+func (ws *wsSession) detachInputMemoryKey(key transportMessageKey) func() {
 	s := &ws.memory
 	s.mu.Lock()
 	b := s.input[key]

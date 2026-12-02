@@ -134,10 +134,25 @@ func (s *Server) metadataWriteAndPublishGuarded(guard *stripelock.Guard, write f
 			h, err = store.Open(true)
 		}
 		if err != nil {
+			// This exact constructor refusal precedes the callback. Resource
+			// pressure and recovery errors also unwrap Busy, but are distinct.
+			if guard != nil && err == volume.ErrBusy {
+				return &authorityWait{store: store}
+			}
 			return err
 		}
 		err = write(h)
 		h.Close()
+		var admission *volume.AdmissionBusyError
+		var published interface{ MayHavePublished() bool }
+		if guard != nil && errors.As(err, &admission) && !errors.Is(err, volume.ErrRecovery) &&
+			!(errors.As(err, &published) && published.MayHavePublished()) {
+			// TryOpen grants a handle, not a retained metadata lock. A later
+			// native phase may still refuse admission before publication. Fixed
+			// mirror writers unwind their whole identity cut, wait, and rebuild
+			// the same candidate; never replay an arbitrary Busy or a failed ACK.
+			return &authorityWait{store: admission.Volume()}
+		}
 		if !errors.Is(err, volume.ErrFull) || errors.Is(err, volume.ErrRecovery) {
 			if err == nil && publish != nil {
 				publish()
