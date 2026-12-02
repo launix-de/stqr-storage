@@ -43,6 +43,7 @@ struct sq_async;
 struct sq_unknown;
 struct async_sync_group;
 struct stqr_client {
+    unsigned closing,breaking;
     struct sq_async *async[64];
     struct async_sync_group *sync_waiting;
     unsigned sync_progressing;
@@ -110,7 +111,13 @@ static int accepted_visibility_after_loss(stqr_client *c,unsigned op,int mutatio
 }
 static void async_fail(stqr_client *, struct sq_channel *, int);
 static int async_channel_pending(stqr_client *, struct sq_channel *);
-static int async_connection_sync_cut(stqr_client *,stqr_completion,void *,stqr_u64);
+static int async_connection_sync_cut(stqr_client *,stqr_completion,void *,stqr_u64,int,stqr_u64);
+static void async_sync_progress(stqr_client *);
+static void async_sync_cancel_all(stqr_client *,int);
+static void async_sync_reconnect_failure(stqr_client *,struct sq_channel *,int);
+static void async_arm_deadline(stqr_client *);
+static unsigned async_retry_wait(stqr_client *,unsigned);
+static int async_retry_progress(stqr_client *);
 static void route_free(struct sq_route *r) {
     if (!r) return;
     route_free(r->child[0]); route_free(r->child[1]); sq_free(r);
@@ -334,6 +341,7 @@ static int parse_url(stqr_client *c, const char *url) {
 static int reconnect_active(stqr_client *);
 static int sync_active(stqr_client *);
 static void broken(stqr_client *);
+static void broken_error(stqr_client *,int);
 static void save_channel(stqr_client *c) {
     struct sq_channel *s=c->active;
     if (!s) return;
@@ -454,12 +462,17 @@ static void disconnect_channels(stqr_client *c) {
     struct sq_channel *s;
     int notify=0;
     if (!c->channels) { broken(c); return; }
+    c->breaking++;
     save_channel(c);
     for (s=c->channels;s;s=s->next) {
-        notify|=s->socket!=NULL; async_fail(c,s,-ECONNRESET); if(s==c->active)save_channel(c); receive_drop(&s->receive,s->socket);sq_disconnect(s->socket); s->socket=NULL;s->receive_error=0;
+        notify|=s->socket!=NULL; async_fail(c,s,-ECONNRESET); if(s==c->active)save_channel(c); receive_drop(&s->receive,s->socket);sq_disconnect(s->socket); s->socket=NULL;
+        /* A global reconnect only replaces its seed/lease owner. Keep a
+         * failed-owner notification for other unproved accepted prefixes. */
+        s->receive_error=!c->closing&&(s->pending.sequence||s->detached.sequence)?-ENOTCONN:0;
     }
     receive_drop(&c->receive,NULL);
     c->socket=NULL; forget_bindings(c,NULL);
+    c->breaking--;
     if (notify && c->update) c->update(c->update_arg,NULL);
 }
 static int handshake(stqr_client *c) {
@@ -596,7 +609,7 @@ static int frame_recv(stqr_client *c, struct buf *m, int polling) {
             if(err<=0)return err?err:-ECONNRESET;
             if((size_t)err>wanted)return -EPROTO;
             progress=1;r->started=1;r->progressed=sq_now_ms();
-            sq_receive_deadline(c->socket,c->timeout);
+            async_arm_deadline(c);
             if(!r->body)r->have+=(size_t)err;
             else {r->remaining-=(size_t)err;if(r->opcode>=8)r->control_have+=(size_t)err;else r->message.n+=(size_t)err;}
         }
@@ -636,10 +649,10 @@ static int frame_recv(stqr_client *c, struct buf *m, int polling) {
             if(opcode==8)return -ECONNRESET;
             if(opcode==9){if((err=frame_send(c,10,r->control,n)))return err;}
             else if(opcode!=10)return -EPROTO;
-            if(!r->fragmented){r->started=0;sq_receive_deadline(c->socket,0);if(polling){r->controls=0;return 1;}}
+            if(!r->fragmented){r->started=0;async_arm_deadline(c);if(polling){r->controls=0;return 1;}}
         }else if(fin) {
             *m=r->message;memset(&r->message,0,sizeof(r->message));
-            receive_drop(r,c->socket);return 0;
+            receive_drop(r,c->socket);async_arm_deadline(c);return 0;
         }else {
             r->fragmented=1;if(++r->controls>64)return -EPROTO;
         }
@@ -917,15 +930,18 @@ static int reply(stqr_client *c, unsigned op, stqr_id id, struct buf *result, st
     }
     return err;
 }
-static void broken(stqr_client *c) {
+static void broken_error(stqr_client *c,int error) {
     if(c->active)stqr_current_owner(c,&c->failed_owner);
     int notify=c->socket!=NULL;
-    async_fail(c,c->active,-ECONNRESET);
+    c->breaking++;
+    async_fail(c,c->active,error);
     receive_drop(receive_state(c),c->socket);
     sq_disconnect(c->socket); c->socket = NULL;
     forget_bindings(c,c->active);save_channel(c);
+    c->breaking--;
     if (notify && c->update) c->update(c->update_arg, NULL);
 }
+static void broken(stqr_client *c) {broken_error(c,-ECONNRESET);}
 static int send_payload(stqr_client *c, stqr_id id, const void *data, size_t n, const stqr_u8 hash[32]) {
     size_t pos = 0; stqr_u64 part = 0; int err = 0;
     while (!err && pos < n) {
@@ -1035,7 +1051,7 @@ static int request_payload(stqr_client *c, unsigned op, struct buf *body, stqr_i
         }
         if (err && !c->status) {
             if (mutation) c->durability_lost=1;
-            broken(c);
+            broken_error(c,err);
             /* Reads may be retried under the original ID. A submitted write
              * remains uncertain; reconnect must never erase its fence error. */
             if (!mutation && op != 1 && (c->capabilities & STQR_CAP_RESUMABLE_LEASE) && err!=-EPROTO && err!=-EBADMSG && sq_now_ms()-started < c->timeout) {
@@ -1049,7 +1065,7 @@ static int request_payload(stqr_client *c, unsigned op, struct buf *body, stqr_i
             }
             return mutation ? -EINPROGRESS : err;
         }
-        if (err==-EPROTO || err==-EBADMSG) { if (mutation) c->durability_lost=1; broken(c); }
+        if (err==-EPROTO || err==-EBADMSG) { if (mutation) c->durability_lost=1; broken_error(c,err); }
         return err;
     }
     return -ELOOP;
@@ -1189,6 +1205,7 @@ int stqr_bucket_id(const stqr_client *c,stqr_id *out) {
 
 void stqr_close(stqr_client *c) {
     if (!c) return;
+    c->closing=1;async_sync_cancel_all(c,-ECONNRESET);
     if (c->lease_taken && c->lease_resumable) {
         unsigned timeout=c->timeout;
         if(c->timeout>5000)c->timeout=5000;
@@ -1298,6 +1315,7 @@ int stqr_owner_reconnect_finish(stqr_client *c,stqr_owner_reconnect *p) {
             }
         }
     }
+    if(err)async_sync_reconnect_failure(c,owner_channel(c,&p->ticket),err);
     stqr_owner_reconnect_cancel(p);
     if(!err&&installed&&c->readable)c->readable(c->readable_arg);
     return err;
@@ -1457,7 +1475,7 @@ static int get(stqr_client *c, stqr_object_id id, int ranged, stqr_u64 offset, s
     err = accept_info(c, info);
     if (!err) { *data = s.data.p; *actual = s.data.n; s.data.p = NULL; }
 out:
-    if (err == -EPROTO || err == -EBADMSG || (err == -E2BIG && s.started && !s.ended)) broken(c);
+    if (err == -EPROTO || err == -EBADMSG || (err == -E2BIG && s.started && !s.ended)) broken_error(c,err);
     drop(&body); drop(&r); drop(&s.data); return err;
 }
 int stqr_get(stqr_client *c, stqr_object_id id, void **data, size_t *n, stqr_info *info) { return get(c,id,0,0,0,data,n,info); }
@@ -1483,7 +1501,7 @@ static int write_payload(stqr_client *c, unsigned op, stqr_object_id id, stqr_u6
         err = done(&r); if (!err) err = accept_info(c, info);
     }
 out:
-    if (err == -EPROTO || err == -EBADMSG) broken(c);
+    if (err == -EPROTO || err == -EBADMSG) broken_error(c,err);
     drop(&b); drop(&r); return err;
 }
 int stqr_put(stqr_client *c, stqr_object_id id, const void *p, size_t n, const stqr_options *o, stqr_info *i) { return write_payload(c,0x102,id,0,p,n,o,i,NULL); }
@@ -1525,10 +1543,13 @@ stqr_u64 stqr_capabilities(const stqr_client *c) { return c ? c->capabilities : 
 static int poll_active(stqr_client *c, unsigned ms) {
     struct buf m = {0}; unsigned opcode, kind; int err;
     if (!c || !c->socket) return -ENOTCONN;
+    int retry=async_retry_progress(c);if(retry)return retry;
+    ms=async_retry_wait(c,ms);
     struct sq_receive *r=receive_state(c);
     if(r->started&&c->timeout){stqr_u64 elapsed=sq_now_ms()-r->progressed;unsigned left=elapsed>=c->timeout?0:c->timeout-(unsigned)elapsed;if(ms>left)ms=left;}
     err = sq_wait(c->socket, ms);
-    if(err<0){broken(c);return err;}
+    if(err<0){broken_error(c,err);return err;}
+    if(!err){retry=async_retry_progress(c);if(retry)return retry;}
     if(!err&&(!r->started||!c->timeout||sq_now_ms()-r->progressed<c->timeout))return 0;
     /* At expiry try available bytes before declaring timeout: arrival may race
      * readiness. Otherwise an idle owner needs no extra transport worker. */
@@ -1547,12 +1568,13 @@ static int poll_active(stqr_client *c, unsigned ms) {
         else { err = async_dispatch(c,kind,opcode,id,&m); if (!err) err=-EPROTO; else if (err>0) err=0; }
     }
     drop(&m);
-    if (err) { broken(c); return err; }
+    if (err) { broken_error(c,err); return err; }
     return 1;
 }
 int stqr_poll(stqr_client *c,unsigned ms) {
     stqr_u64 start=sq_now_ms();
     if (!c) return -EINVAL;
+    async_sync_progress(c);
     if(c->retiring){int failed=0,err=drain_retirements(c,&failed);if(err&&failed)return err;}
 
     if (!c->channels) return poll_active(c,ms);
@@ -1633,7 +1655,7 @@ int stqr_subscribe(stqr_client *c, stqr_object_id id, stqr_id sid,
     if (!err) { *data = stream.data.p; *actual = stream.data.n; stream.data.p = NULL; }
 out:
     /* An incomplete snapshot must not leave an invisible descriptor behind. */
-    if (err && c->socket && (c->status < 300 || err == -EPROTO || err == -EBADMSG)) broken(c);
+    if (err && c->socket && (c->status < 300 || err == -EPROTO || err == -EBADMSG)) broken_error(c,err);
     drop(&b); drop(&r); drop(&stream.data); return err;
 }
 int stqr_unsubscribe(stqr_client *c, stqr_id sid) {
@@ -1667,7 +1689,7 @@ static int drain_retirements(stqr_client *c,int *failed) {
         err=stqr_request_id(&rid);
         if(!err){put(&body,b->id.bytes,16);err=message_send_tracked(c,0,0x111,rid,&body,&submitted);}
         drop(&body);
-        if(err){if(submitted){*failed=1;broken(c);}break;}
+        if(err){if(submitted){*failed=1;broken_error(c,err);}break;}
         unlink_binding(c,binding_slot(c,b->id));
     }
     save_channel(c);if(original)load_channel(c,original);
@@ -1760,12 +1782,12 @@ int stqr_sync(stqr_client *c) {
         memset(&wait,0,sizeof(wait));
         /* Join the same logical prefix on each attempt. A transport retry is
          * safe only for known ACKs: unknown mutations remain latched below. */
-        result=async_connection_sync_cut(c,sync_async_complete,&wait,cut);
+        result=async_connection_sync_cut(c,sync_async_complete,&wait,cut,0,budget?started+budget:0);
         if(!result) {
             while(!wait.done) {
                 result=stqr_poll(c,c->timeout);
                 /* Drain every owner before the stack completion expires. */
-                if(result<0 && !wait.done)broken(c);
+                if(result<0 && !wait.done)broken_error(c,result);
             }
             result=wait.error;
         }

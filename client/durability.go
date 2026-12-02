@@ -4,6 +4,7 @@ package client
 import (
 	"context"
 	"encoding/binary"
+	"time"
 )
 
 const (
@@ -111,27 +112,37 @@ func (c *Client) syncExcept(ctx context.Context, except *objectTransport) error 
 	return nil
 }
 func (c *Client) syncDurabilityPrefix(ctx context.Context, p pendingDurability) error {
-	t, err := c.connectionFor(ctx, p.endpoint, p.node)
-	if err != nil {
-		return err
-	}
+	// The old boot-qualified prefix stays identical across reconnects. A new
+	// connection's own fence cannot substitute for proving this receipt.
 	e := Encoder{}
 	e.ID(c.bucket)
 	e.B = append(e.B, p.mark.MarshalBinary()...)
-	r, err := t.roundTrip(ctx, Message{Kind: Request, Opcode: BucketSync, ID: NewRequestID(), Body: e.B}, false, nil)
-	if err != nil {
-		r.close()
-		return err
+	message := Message{Kind: Request, Opcode: BucketSync, ID: NewRequestID(), Body: e.B}
+	for backoff := 100 * time.Millisecond; ; backoff = min(backoff*2, 3*time.Second) {
+		t, err := c.connectionFor(ctx, p.endpoint, p.node)
+		if err == nil {
+			r, failure := t.roundTrip(ctx, message, false, nil)
+			err = failure
+			if err == nil {
+				durable, decodeErr := DecodeCommitMark(r.result)
+				r.close()
+				if decodeErr != nil {
+					return decodeErr
+				}
+				if durable.Boot != p.mark.Boot || durable.Sequence < p.mark.Sequence {
+					return ErrGone
+				}
+				return nil
+			}
+			r.close()
+		}
+		if !retryableFenceError(err) {
+			return err
+		}
+		if err = waitFenceRetry(ctx, c.done, backoff); err != nil {
+			return err
+		}
 	}
-	durable, err := DecodeCommitMark(r.result)
-	r.close()
-	if err != nil {
-		return err
-	}
-	if durable.Boot != p.mark.Boot || durable.Sequence < p.mark.Sequence {
-		return ErrGone
-	}
-	return nil
 }
 
 func acceptedMessage(m Message) Message {

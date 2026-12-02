@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"sort"
 	"sync"
+	"time"
 )
 
 // ConnectionSync fences earlier messages on one directly connected owner.
@@ -44,7 +45,10 @@ type connectionReceipt struct {
 	confirmed bool
 }
 
-type connectionCut struct{ sequence, readSequence uint64 }
+type connectionCut struct {
+	sequence, readSequence uint64
+	captured               bool
+}
 type connectionCutKey struct{}
 
 func (c *Client) rememberConnection(t *objectTransport) {
@@ -125,9 +129,10 @@ func (t *objectTransport) enqueueOperation(ctx context.Context, m Message, mutat
 		tracked = &connectionSubmission{credit: receiptCredit, sequence: t.connectionSequence, noAck: m.Kind == FireAndForget, accepted: m.Opcode == ObjectAccepted || m.Opcode == ObjectReference, message: ref}
 		t.connectionWrites[m.ID] = tracked
 	}
-	if cut, _ := ctx.Value(connectionCutKey{}).(*connectionCut); cut != nil && m.Opcode == ConnectionSync {
+	if cut, _ := ctx.Value(connectionCutKey{}).(*connectionCut); cut != nil && !cut.captured && m.Opcode == ConnectionSync {
 		cut.sequence = t.connectionSequence
 		cut.readSequence = t.connectionReadSequence
+		cut.captured = true
 	}
 	t.mu.Unlock()
 	if mutation && t.subscriptionClient != nil {
@@ -212,8 +217,33 @@ func (t *objectTransport) hasConnectionWork() bool {
 	return len(t.connectionWrites) > 0 || len(t.connectionReceipts) > 0 || t.connectionReceiptErr != nil || t.connectionReadSequence > t.connectionReadSynced
 }
 func (t *objectTransport) syncConnection(ctx context.Context) error {
-	t.connectionSyncMu.Lock()
+	// One caller owns this transport's captured cut while retrying. Waiting
+	// callers retain their own cancellation/deadline instead of queueing on an
+	// uninterruptible mutex behind a potentially indefinite owner outage.
+	var done <-chan struct{}
+	if t.subscriptionClient != nil {
+		done = t.subscriptionClient.done
+	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if t.connectionSyncMu.TryLock() {
+			break
+		}
+		if err := waitFenceRetry(ctx, done, time.Millisecond); err != nil {
+			return err
+		}
+	}
 	defer t.connectionSyncMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case <-done:
+		return ErrClosed
+	default:
+	}
 	if !t.hasConnectionWork() {
 		return nil
 	}
@@ -222,19 +252,46 @@ func (t *objectTransport) syncConnection(ctx context.Context) error {
 	// Sync asks the owner to recover and certify that exact prefix.
 	select {
 	case <-t.done:
-		return t.syncDisconnected(ctx)
+		return t.recoverDisconnectedFence(ctx, nil)
 	default:
 	}
 	cut := &connectionCut{}
-	r, err := t.roundTrip(context.WithValue(ctx, connectionCutKey{}, cut), Message{Kind: Request, Opcode: ConnectionSync, ID: NewRequestID()}, false, nil)
-	defer r.close()
-	if err != nil {
+	message := Message{Kind: Request, Opcode: ConnectionSync, ID: NewRequestID()}
+	var r wireReply
+	var err error
+	for backoff := 100 * time.Millisecond; ; backoff = min(backoff*2, 3*time.Second) {
+		r, err = t.roundTrip(context.WithValue(ctx, connectionCutKey{}, cut), message, false, nil)
+		if err == nil {
+			break
+		}
+		r.close()
+		// A deferred no-ACK mutation failure must be surfaced, not hidden by
+		// retrying the fence. This path never resubmits mutations.
+		if failure, reported := t.connectionFenceFailure(cut, err); reported {
+			return failure
+		}
+		// A protocol/status/cancellation failure does not become an outage
+		// merely because the same reply also closed its transport.
+		if terminalFenceError(err) {
+			return err
+		}
 		select {
 		case <-t.done:
-			return t.syncDisconnected(ctx)
+			return t.recoverDisconnectedFence(ctx, cut)
 		default:
 		}
+		if !retryableFenceError(err) {
+			return err
+		}
+		var done <-chan struct{}
+		if t.subscriptionClient != nil {
+			done = t.subscriptionClient.done
+		}
+		if err = waitFenceRetry(ctx, done, backoff); err != nil {
+			return err
+		}
 	}
+	defer r.close()
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	var first *connectionSubmission
@@ -242,21 +299,6 @@ func (t *objectTransport) syncConnection(ctx context.Context) error {
 		if work.sequence <= cut.sequence && work.noAck && work.err != nil && (first == nil || work.sequence < first.sequence) {
 			first = work
 		}
-	}
-	if err != nil {
-		var status *StatusError
-		var prior *StatusError
-		if errors.As(err, &status) && first != nil && errors.As(first.err, &prior) && status.Status == prior.Status && (status.Message == prior.Message || status.Message == fmt.Sprintf("request %s opcode %04x: %s", first.message.ID.String(), ObjectAccepted, prior.Message)) {
-			// All prior errors precede the fence response. Surface each failed write
-			// through this fence once, retaining successful tickets for a later ACK.
-			for id, work := range t.connectionWrites {
-				if work.sequence <= cut.sequence && work.noAck && work.err != nil {
-					t.forgetConnectionWriteLocked(id)
-				}
-			}
-			return first.err
-		}
-		return err
 	}
 	d := Decoder{B: r.result}
 	boot := d.ID()
@@ -284,18 +326,58 @@ func (t *objectTransport) syncConnection(ctx context.Context) error {
 	return nil
 }
 
+// Preserve the existing deferred failure contract before considering a
+// transient fence retry. Caller-visible mutation failures are never replayed.
+func (t *objectTransport) connectionFenceFailure(cut *connectionCut, err error) (error, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	var first *connectionSubmission
+	for _, work := range t.connectionWrites {
+		if work.sequence <= cut.sequence && work.noAck && work.err != nil && (first == nil || work.sequence < first.sequence) {
+			first = work
+		}
+	}
+	var status, prior *StatusError
+	if errors.As(err, &status) && first != nil && errors.As(first.err, &prior) && status.Status == prior.Status && (status.Message == prior.Message || status.Message == fmt.Sprintf("request %s opcode %04x: %s", first.message.ID.String(), ObjectAccepted, prior.Message)) {
+		for id, work := range t.connectionWrites {
+			if work.sequence <= cut.sequence && work.noAck && work.err != nil {
+				t.forgetConnectionWriteLocked(id)
+			}
+		}
+		return first.err, true
+	}
+	return err, false
+}
+
+// A known receipt can recover an interrupted transport, not an explicit
+// terminal failure of that transport. Inspect the latched cause even when no
+// ConnectionSync frame can be sent on the already-dead socket.
+func (t *objectTransport) recoverDisconnectedFence(ctx context.Context, cut *connectionCut) error {
+	if cause := t.failure(); terminalFenceError(cause) {
+		return cause
+	}
+	return t.syncDisconnectedCut(ctx, cut)
+}
+
 // syncDisconnected never retries mutations or equates readable data with
 // durability. An unanswered/no-ACK mutation remains uncertain even when other
 // accepted writes have recoverable receipts.
 func (t *objectTransport) syncDisconnected(ctx context.Context) error {
+	return t.syncDisconnectedCut(ctx, nil)
+}
+func (t *objectTransport) syncDisconnectedCut(ctx context.Context, requested *connectionCut) error {
 	t.mu.Lock()
 	if t.connectionReceiptErr != nil {
 		err := t.connectionReceiptErr
 		t.mu.Unlock()
 		return err
 	}
+	cut, readCut := t.connectionSequence, t.connectionReadSequence
+	if requested != nil && requested.captured {
+		cut, readCut = requested.sequence, requested.readSequence
+	}
 	for id, work := range t.connectionWrites {
-		if !work.acknowledged {
+		if (requested == nil || !requested.captured || work.sequence <= cut) && !work.acknowledged {
 			err := work.err
 			if err == nil {
 				err = &UnknownOutcomeError{RequestID: id, Cause: t.cause}
@@ -304,7 +386,6 @@ func (t *objectTransport) syncDisconnected(ctx context.Context) error {
 			return err
 		}
 	}
-	cut := t.connectionSequence
 	receipts := make([]connectionReceipt, 0, len(t.connectionReceipts))
 	for _, receipt := range t.connectionReceipts {
 		receipts = append(receipts, receipt)
@@ -336,8 +417,8 @@ func (t *objectTransport) syncDisconnected(ctx context.Context) error {
 			t.forgetConnectionWriteLocked(id)
 		}
 	}
-	if t.connectionReadSynced < cut {
-		t.connectionReadSynced = cut
+	if t.connectionReadSynced < readCut {
+		t.connectionReadSynced = readCut
 	}
 	return nil
 }

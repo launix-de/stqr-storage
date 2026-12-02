@@ -659,6 +659,42 @@ func (c *Client) do(ctx context.Context, opcode uint16, body []byte, id RequestI
 	}
 }
 
+// A durability fence is idempotent, but a failed mutation is not a fence.
+// Keep unknown outcomes and terminal protocol/status failures outside retries.
+func terminalFenceError(err error) bool {
+	var unknown *UnknownOutcomeError
+	if errors.As(err, &unknown) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrProtocol) || errors.Is(err, ErrWouldBlock) || errors.Is(err, ErrGone) || errors.Is(err, ErrFull) {
+		return true
+	}
+	var status *StatusError
+	return errors.As(err, &status) && status.Status != 503
+}
+func retryableFenceError(err error) bool {
+	if terminalFenceError(err) {
+		return false
+	}
+	var status *StatusError
+	if errors.As(err, &status) {
+		return status.Status == 503
+	}
+
+	var network net.Error
+	var closed *websocket.CloseError
+	return errors.As(err, &network) || errors.As(err, &closed) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, ErrClosed) || errors.Is(err, websocket.ErrCloseSent)
+}
+func waitFenceRetry(ctx context.Context, done <-chan struct{}, delay time.Duration) error {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-done:
+		return ErrClosed
+	case <-timer.C:
+		return nil
+	}
+}
+
 // StatusError retains the original protocol status and optional follow headers.
 // Redirects carry validated bucket-specific map segments; authenticated
 // destinations are selected independently for each learned range.
