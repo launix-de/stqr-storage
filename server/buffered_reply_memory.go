@@ -22,6 +22,12 @@ type bufferedReplyMemory struct {
 	closed  bool
 }
 
+type mutationReplyMemoryKey struct{}
+
+// Mutation results are fixed-size metadata. Pay for their response envelope
+// before execution so memory pressure cannot turn a published write into a503.
+const mutationReplyMemoryBound uint64 = 1024
+
 func (m *bufferedReplyMemory) retain(c *memorybudget.Credit) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -120,9 +126,16 @@ func (s *Server) bufferedObjectResponse(ctx context.Context, ws *wsSession, stat
 	if uint64(len(result)) > (math.MaxUint64-512)/2 {
 		return client.ResponseBody(503, nil, "reply memory is busy; retry"), 503
 	}
-	if err := s.retainBufferedReply(ctx, ws, 2*uint64(len(result))+512); err != nil {
-		code := objectStatus(err)
-		return client.ResponseBody(code, nil, err.Error()), code
+	needed := 2*uint64(len(result)) + 512
+	var paid uint64
+	if ctx != nil {
+		paid, _ = ctx.Value(mutationReplyMemoryKey{}).(uint64)
+	}
+	if paid < needed {
+		if err := s.retainBufferedReply(ctx, ws, needed); err != nil {
+			code := objectStatus(err)
+			return client.ResponseBody(code, nil, err.Error()), code
+		}
 	}
 	return s.durabilityResponse(status, result, bucket), status
 }

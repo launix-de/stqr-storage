@@ -631,6 +631,14 @@ func (s *Server) dispatchAs(m client.Message, ws *wsSession, p principal) ([]byt
 	if (m.Opcode == client.ObjectAccepted || m.Opcode == client.BucketSync || m.Opcode == client.ConnectionSync || m.Opcode == client.ObjectReference) && (ws == nil || !ws.durabilityCap.Load()) {
 		return s.bufferedResponse(ctx, ws, 501, nil, "durability capability was not negotiated")
 	}
+	if m.Opcode == client.ObjectAccepted || m.Opcode == client.ObjectReference ||
+		m.Opcode >= 0x0102 && m.Opcode <= 0x0108 && m.Opcode != 0x0107 {
+		if err := s.retainBufferedReply(ctx, ws, mutationReplyMemoryBound); err != nil {
+			return s.bufferedResponse(ctx, ws, objectStatus(err), nil, err.Error())
+		}
+		ctx = context.WithValue(ctx, mutationReplyMemoryKey{}, mutationReplyMemoryBound)
+		p.requestContext = ctx
+	}
 	if m.Opcode == client.ObjectReference {
 		ctx := s.ctx
 		if ws != nil {
