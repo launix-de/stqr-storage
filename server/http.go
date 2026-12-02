@@ -213,6 +213,10 @@ func (s *Server) Handler() http.Handler {
 			s.serveS3Keys(w, r, p)
 		case r.URL.Path == "/api/health" && r.Method == "GET":
 			state := "active"
+			if err := s.storageHealth(); err != nil {
+				writeJSON(w, 503, map[string]string{"state": "storage-failed", "error": err.Error()})
+				return
+			}
 			if s.storageWarming.Load() {
 				state = "warming"
 			}

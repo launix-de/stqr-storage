@@ -136,14 +136,14 @@ func (s *Server) collectStatsMetadata(ctx context.Context, filter client.StatsFi
 		id := client.ID(v.Identity.VolumeID)
 		io := volumeAccessIO(v.IO)
 		state := uint8(m.store.State())
-		if s.storageWarming.Load() || m.pending {
+		if state != uint8(volume.Failed) && (s.storageWarming.Load() || m.pending) {
 			state = 0
 		}
-		if hasController && m.draining {
+		if state != uint8(volume.Failed) && hasController && m.draining {
 			state = 2
 		}
 		health := uint8(0)
-		if state == 4 {
+		if state == uint8(volume.Failed) {
 			health = 2
 		}
 		if matches(filter.Volumes, id) {

@@ -376,7 +376,7 @@ func (v *Volume) check(write bool) error {
 	if v.state == Detached || v.state == Failed {
 		return ErrClosed
 	}
-	return nil
+	return v.backingError()
 }
 func (v *Volume) write(b []byte, off uint64) error {
 	if v.staging != nil {
@@ -616,7 +616,7 @@ func (v *Volume) Header() Superblock { v.mu.RLock(); defer v.mu.RUnlock(); retur
 func (v *Volume) State() State {
 	v.mu.RLock()
 	defer v.mu.RUnlock()
-	if v.failed != nil && !v.closed {
+	if !v.closed && (v.failed != nil || v.backingError() != nil) {
 		return Failed
 	}
 	return v.state
