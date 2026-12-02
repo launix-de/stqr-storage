@@ -159,6 +159,13 @@ func (b *Bucket) pinLocalRead(ctx context.Context, p principal, id volume.Object
 			touchConnectionVolume(ctx, v, pin.Generation())
 			return pin, description, pin.Info(), nil
 		}()
+		var rangeWait *rangeSnapshotWait
+		if errors.As(err, &rangeWait) {
+			if e := rangeWait.wait(ctx); e != nil {
+				return nil, d, prior, e
+			}
+			continue // Reacquire the complete mask and recheck owner/ACL.
+		}
 		var wait *metadataAdmissionWait
 		if !errors.As(err, &wait) {
 			return pin, d, prior, err

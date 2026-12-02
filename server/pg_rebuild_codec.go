@@ -222,6 +222,18 @@ func (s *Server) applyPGCodec(ctx context.Context, body []byte, actor client.ID)
 func (r *rangeManager) codecFence(bucket volume.ID, object volume.ObjectID) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	return r.codecFenceLocked(bucket, object)
+}
+
+func (r *rangeManager) tryCodecFence(bucket volume.ID, object volume.ObjectID) (bool, error) {
+	if !r.mu.TryLock() {
+		return false, &rangeSnapshotWait{manager: r}
+	}
+	defer r.mu.Unlock()
+	return r.codecFenceLocked(bucket, object), nil
+}
+
+func (r *rangeManager) codecFenceLocked(bucket volume.ID, object volume.ObjectID) bool {
 	for _, state := range r.pgStates {
 		if state.Active == nil || !state.Active.Started {
 			continue

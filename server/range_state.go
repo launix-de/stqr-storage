@@ -956,10 +956,10 @@ func (w *rangeSnapshotWait) wait(ctx context.Context) error {
 	}
 }
 
-// guardSnapshot is the nonblocking guard for a caller already pinning a native
-// read handle. Administrative range transitions may hold r.mu while updating
-// native volume reservations; waiting for r.mu here would invert those locks.
-// A busy guard is retryable, and the caller must close its handle before retry.
+// guardSnapshot is nonblocking for callers already owning object stripes or a
+// native handle. Range transitions may hold r.mu while persisting through the
+// same global stripe pool or updating native reservations. A busy caller must
+// drop its complete admission before waiting and revalidating the snapshot.
 func (r *rangeManager) guardSnapshot(bucket volume.ID, object volume.ObjectID) (func(), error) {
 	if !r.mu.TryLock() {
 		return nil, &rangeSnapshotWait{manager: r}
@@ -991,6 +991,21 @@ func (r *rangeManager) guardSnapshot(bucket volume.ID, object volume.ObjectID) (
 func (r *rangeManager) incoming(bucket volume.ID, object volume.ObjectID) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	return r.incomingLocked(bucket, object)
+}
+
+// Object admission already owns process-wide stripes. Control transitions may
+// hold mu while persisting a journal through that same pool, so it must never
+// wait for mu here. A miss is unknown authority, not an absent incoming move.
+func (r *rangeManager) tryIncoming(bucket volume.ID, object volume.ObjectID) (bool, error) {
+	if !r.mu.TryLock() {
+		return false, &rangeSnapshotWait{manager: r}
+	}
+	defer r.mu.Unlock()
+	return r.incomingLocked(bucket, object), nil
+}
+
+func (r *rangeManager) incomingLocked(bucket volume.ID, object volume.ObjectID) bool {
 	for _, t := range r.activeBucketLocked(bucket) {
 		if !t.plan.ReplicaRemove && !t.plan.ReplicaPromote && !t.plan.ReplicaRelocate && r.active(t) && t.plan.Target == r.node && t.plan.Source != r.node && t.decision == nil && volume.ID(t.plan.Before.Bucket) == bucket && t.plan.contains(object) {
 			return true

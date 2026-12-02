@@ -143,6 +143,13 @@ func (b *Bucket) openSelectedRead(ctx context.Context, p principal, id volume.Ob
 func (b *Bucket) openSelectedReadPermission(ctx context.Context, p principal, id volume.ObjectID, permission BucketPermissions) (*volume.Volume, *volume.Handle, BucketDescription, volume.Info, error) {
 	for {
 		v, h, d, prior, err := b.openSelectedReadAttempt(ctx, p, id, permission)
+		var rangeWait *rangeSnapshotWait
+		if errors.As(err, &rangeWait) {
+			if waitErr := rangeWait.wait(ctx); waitErr != nil {
+				return nil, nil, d, prior, waitErr
+			}
+			continue
+		}
 		var wait *metadataAdmissionWait
 		if !errors.As(err, &wait) {
 			return v, h, d, prior, err

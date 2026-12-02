@@ -14,6 +14,19 @@ func (r *rangeManager) ramAvailable(bucket volume.ID, object volume.ObjectID, en
 	defer r.mu.Unlock()
 	return r.ramAvailableLocked(bucket, object, entry)
 }
+
+// The caller may own an object/identity guard. Never turn manager contention
+// into a missing RAM era, or wait for a control journal's colliding stripe.
+func (r *rangeManager) tryRAMAvailable(bucket volume.ID, object volume.ObjectID, entry client.RangeEntry) (bool, error) {
+	if entry.Runtime == r.server.boot {
+		return true, nil
+	}
+	if !r.mu.TryLock() {
+		return false, &rangeSnapshotWait{manager: r}
+	}
+	defer r.mu.Unlock()
+	return r.ramAvailableLocked(bucket, object, entry), nil
+}
 func (r *rangeManager) ramAvailableLocked(bucket volume.ID, object volume.ObjectID, entry client.RangeEntry) bool {
 	if entry.Runtime == r.server.boot {
 		return true

@@ -36,14 +36,20 @@ func (s *Server) checkObjectOwner(bucket volume.ID, id volume.ObjectID, replicaR
 	if s.storageWarming.Load() && s.scopes != nil {
 		// The system head may precede a durable source fence. A warmup read
 		// cannot treat the old head's location as independent authority.
-		release, err := s.scopes.guard(bucket, id)
+		release, err := s.scopes.guardSnapshot(bucket, id)
 		if err != nil {
 			return err
 		}
 		release()
 	}
-	if s.scopes != nil && s.scopes.incoming(bucket, id) {
-		return fail(503, "target handoff is not yet committed")
+	if s.scopes != nil {
+		incoming, err := s.scopes.tryIncoming(bucket, id)
+		if err != nil {
+			return err
+		}
+		if incoming {
+			return fail(503, "target handoff is not yet committed")
+		}
 	}
 	patch, ok := s.routingPatch(bucket, id)
 	if !ok {
@@ -81,8 +87,14 @@ func (s *Server) checkObjectOwner(bucket volume.ID, id volume.ObjectID, replicaR
 					}
 				}
 			}
-			if patch.Entries[0].Runtime != (client.ID{}) && !s.scopes.ramAvailable(bucket, id, patch.Entries[0]) {
-				return fail(503, "RAM runtime recovery is not yet committed")
+			if patch.Entries[0].Runtime != (client.ID{}) {
+				available, err := s.scopes.tryRAMAvailable(bucket, id, patch.Entries[0])
+				if err != nil {
+					return err
+				}
+				if !available {
+					return fail(503, "RAM runtime recovery is not yet committed")
+				}
 			}
 			return nil
 		}
@@ -140,8 +152,14 @@ func (s *Server) getObjectMap(m client.Message, p principal) ([]byte, error) {
 	}
 	if entry := patch.Entries[0]; entry.Runtime != (client.ID{}) {
 		for _, loc := range entry.Locations {
-			if loc.Role == 0 && loc.Node == s.control.ledger.node && !s.scopes.ramAvailable(bucket, object, entry) {
-				return nil, fail(503, "RAM runtime recovery is not yet committed")
+			if loc.Role == 0 && loc.Node == s.control.ledger.node {
+				available, err := s.scopes.tryRAMAvailable(bucket, object, entry)
+				if err != nil {
+					return nil, err
+				}
+				if !available {
+					return nil, fail(503, "RAM runtime recovery is not yet committed")
+				}
 			}
 		}
 	}

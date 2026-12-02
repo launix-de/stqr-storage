@@ -556,6 +556,15 @@ func (b *Bucket) mutateUnmetered(ctx context.Context, p principal, id volume.Obj
 		if errors.As(err, &restart) {
 			continue
 		}
+		var rangeWait *rangeSnapshotWait
+		if errors.As(err, &rangeWait) {
+			// Range admission is checked before consuming input or publishing.
+			// Attempt defers have dropped every stripe and native/range guard.
+			if waitErr := rangeWait.wait(ctx); waitErr != nil {
+				return result, waitErr
+			}
+			continue
+		}
 		var nativeBusy *volume.AdmissionBusyError
 		var mayPublish interface{ MayHavePublished() bool }
 		if errors.As(err, &nativeBusy) && !errors.Is(err, volume.ErrRecovery) &&
@@ -831,15 +840,21 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 	if err := s.checkObjectBinding(ctx, b.ID(), id); err != nil {
 		return volume.Result{}, err
 	}
-	if s.scopes != nil && s.scopes.codecFence(b.ID(), id) {
-		return volume.Result{}, fail(503, "PG codec generation is committing")
+	if s.scopes != nil {
+		fenced, err := s.scopes.tryCodecFence(b.ID(), id)
+		if err != nil {
+			return volume.Result{}, err
+		}
+		if fenced {
+			return volume.Result{}, fail(503, "PG codec generation is committing")
+		}
 	}
 	if s.bucketFrozen(b.ID()) {
 		return volume.Result{}, fail(503, "bucket quota/policy change is in progress")
 	}
 	var mutationRelease func()
 	if s.scopes != nil {
-		release, err := s.scopes.guard(b.ID(), id)
+		release, err := s.scopes.guardSnapshot(b.ID(), id)
 		if err != nil {
 			return volume.Result{}, err
 		}
@@ -1347,19 +1362,24 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 	if err == nil && opcode == 0x0106 && !retainResult && !p.cowInternal && len(d.ClonePeers) == 0 && !b.lostRange(id) {
 		moving := false
 		if s.scopes != nil {
-			s.scopes.mu.Lock()
-			// Completed migration history is not a deletion dependency. Use
-			// the replay-maintained active bucket index, as ordinary I/O does.
-			for _, txn := range s.scopes.activeBucketLocked(b.ID()) {
-				if s.scopes.active(txn) && txn.plan.Before.Bucket == client.ID(b.ID()) && txn.plan.contains(id) {
-					moving = true
-					break
+			if !s.scopes.mu.TryLock() {
+				// DELETE is already published: do not wait under its stripes or
+				// replay it. Retaining the tombstone is safe optional housekeeping.
+				moving = true
+			} else {
+				// Completed migration history is not a deletion dependency. Use
+				// the replay-maintained active bucket index, as ordinary I/O does.
+				for _, txn := range s.scopes.activeBucketLocked(b.ID()) {
+					if s.scopes.active(txn) && txn.plan.Before.Bucket == client.ID(b.ID()) && txn.plan.contains(id) {
+						moving = true
+						break
+					}
 				}
+				s.scopes.mu.Unlock()
 			}
-			s.scopes.mu.Unlock()
 		}
-		// No copy/clone can still need this deletion marker. The node's
-		// admission lock prevents a new handoff from starting in this gap.
+		// The current object/range admission excludes a competing snapshot
+		// until this local deletion completes. Unknown movement retains the marker.
 		if !moving {
 			if opt.Accepted {
 				_, err = h.PurgeAcceptedWithOptions(key, opt)
