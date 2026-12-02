@@ -1,103 +1,144 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-only
-"""Reject any code that stages data in /tmp or the system temporary directory.
+"""Reject system-temporary payload staging in tracked code.
 
-STQR never buffers payload, metadata or requests outside its volumes. Data is
-reserved in the target volume and written there directly (mmap/positioned
-writes, synced only when the client asks); reads stream from the volume
-without copies. RAM use is bounded by the maxram setting and per-connection
-in-flight budgets, which apply backpressure instead of spilling anywhere.
-
-A temporary file in /tmp (or $TMPDIR, os.TempDir(), tmpfile(), ...) bypasses
-all of that: it is frequently tmpfs (hidden RAM use), it escapes bucket and
-user quotas and maxram, one client can fill it and take the node down, it
-duplicates every byte, and crash recovery cannot account for it.
-
-Tests are covered too: CI points TMPDIR away from /tmp, and no code may name
-/tmp literally. Atomic replacement files next to their target (an explicit,
-non-empty directory) are fine.
+Explicit nonempty directories allow adjacent atomic replacements and owned
+build workspaces. Tests may use environment-based temporary helpers because
+CI relocates TMPDIR. No code, including tests and this checker, may hardcode
+the system's conventional temporary path. This is a conservative static guard,
+not a proof about runtime directory values or dynamically constructed calls.
 """
+import ast
 import re
 import subprocess
 import sys
+from pathlib import Path
 
-WHY = __doc__.strip()
-
-SKIP = re.compile(r'(\.md$|^benchmarks/|^docs/|node_modules/|package-lock\.json$|^tools/ci/no-tmp\.py$|\.(png|jpg|svg|ico|woff2?|gz|xz|iso|img|bin)$)')
-LITERAL_TMP = re.compile(r'(?<![\w./~-])/tmp(?![\w-])')
-# Tests may use TMPDIR-based helpers (t.TempDir, TemporaryDirectory): CI moves
-# TMPDIR out of /tmp. They may never name /tmp literally.
-TEST = re.compile(r'(_test\.go$|\.test\.m?js$|_test\.mjs$|(^|/)tests?/|(^|/)test_[^/]*\.py$)')
-GO = [
-    (re.compile(r'\bos\.CreateTemp\(\s*""'), 'os.CreateTemp("") uses the system temp dir'),
-    (re.compile(r'\bos\.MkdirTemp\(\s*""'), 'os.MkdirTemp("") uses the system temp dir'),
-    (re.compile(r'\bos\.TempDir\('), 'os.TempDir() is the system temp dir'),
-    (re.compile(r'\bioutil\.Temp(File|Dir)\(\s*""'), 'ioutil temp helpers use the system temp dir'),
-]
-C = [
-    (re.compile(r'\b(tmpfile|tmpnam|tempnam)\s*\('), 'C temp helpers use the system temp dir'),
-    (re.compile(r'\bP_tmpdir\b'), 'P_tmpdir is the system temp dir'),
-]
-PY_TEMP = re.compile(r'\btempfile\.(mkstemp|mkdtemp|NamedTemporaryFile|TemporaryFile|TemporaryDirectory|SpooledTemporaryFile)\(([^)]*)')
-PY_GETTEMP = re.compile(r'\btempfile\.gettempdir\(')
-JS = [(re.compile(r'\b(os\.)?tmpdir\(\)'), 'os.tmpdir() is the system temp dir')]
-SH_MKTEMP = re.compile(r'\bmktemp\b(?![^\n]*(\s-p\s|--tmpdir=|\s"?\$\{?\w+\}?/))')
+LITERAL_TMP = re.compile(r'(?<![\w./~-])/' + r'tmp(?![\w-])')
+TEST = re.compile(r'(_test\.go$|[._]test\.m?js$|(^|/)tests?/|(^|/)(test[-_][^/]*|[^/]*[-_]test)\.py$|(^|/)test[-_][^/]*$)')
+PY_HELPERS = {'mkstemp', 'mkdtemp', 'NamedTemporaryFile', 'TemporaryFile',
+              'TemporaryDirectory', 'SpooledTemporaryFile'}
 
 
 def kind(path, first):
-    if path.endswith('.go'):
-        return 'go'
-    if path.endswith(('.c', '.h')):
-        return 'c'
-    if path.endswith(('.js', '.mjs')):
-        return 'js'
-    if path.endswith('.py') or first.startswith('#!') and 'python' in first:
-        return 'py'
-    if path.endswith('.sh') or first.startswith('#!') and re.search(r'\b(ba|da)?sh\b', first):
-        return 'sh'
+    for suffixes, language in [(('.go',), 'go'), (('.c', '.h', '.cc', '.cpp', '.hpp'), 'c'),
+                                (('.js', '.mjs', '.cjs', '.ts', '.tsx'), 'js'),
+                                (('.rs',), 'rust'), (('.py',), 'py'), (('.sh', '.bash'), 'sh')]:
+        if path.endswith(suffixes):
+            return language
+    if first.startswith('#!'):
+        if 'python' in first:
+            return 'py'
+        if re.search(r'\b(?:ba|da|z)?sh\b', first):
+            return 'sh'
     return None
 
 
-def main():
-    files = subprocess.check_output(['git', 'ls-files'], text=True).splitlines()
-    violations = []
-    for path in files:
-        if SKIP.search(path):
+def python_calls(text):
+    """Resolve ordinary import aliases; AST handles multiline and nested args."""
+    try:
+        tree = ast.parse(text)
+    except SyntaxError as error:
+        return [(error.lineno or 1, 'cannot parse Python source for temporary helpers')]
+    modules, names = {'tempfile'}, {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            modules.update(a.asname or a.name for a in node.names if a.name == 'tempfile')
+        elif isinstance(node, ast.ImportFrom) and node.module == 'tempfile':
+            names.update({a.asname or a.name: a.name for a in node.names})
+            if any(a.name == '*' for a in node.names):
+                names.update({n: n for n in PY_HELPERS | {'gettempdir', 'gettempdirb'}})
+    out = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
             continue
+        fn = node.func
+        name = names.get(fn.id) if isinstance(fn, ast.Name) else None
+        if isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Name) and fn.value.id in modules:
+            name = fn.attr
+        if name in {'gettempdir', 'gettempdirb'}:
+            out.append((node.lineno, 'tempfile system-directory lookup'))
+        elif name in PY_HELPERS:
+            directory = next((kw.value for kw in node.keywords if kw.arg == 'dir'), None)
+            # Python tempfile positional signatures differ by helper.
+            position = {'mkstemp': 2, 'mkdtemp': 2, 'TemporaryDirectory': 2,
+                        'TemporaryFile': 6, 'NamedTemporaryFile': 6,
+                        'SpooledTemporaryFile': 7}[name]
+            if directory is None and len(node.args) > position:
+                directory = node.args[position]
+            if directory is None or isinstance(directory, ast.Constant) and directory.value in (None, '', b''):
+                out.append((node.lineno, 'tempfile without a nonempty explicit directory'))
+    return out
+
+
+def matching(text, pattern, why):
+    rule = re.compile(pattern, re.MULTILINE) if isinstance(pattern, str) else pattern
+    return [(text.count('\n', 0, m.start()) + 1, why) for m in rule.finditer(text)]
+
+
+def scan_source(path, text):
+    language = kind(path, text.split('\n', 1)[0])
+    if language is None:
+        return []
+    out = matching(text, LITERAL_TMP, 'literal system temporary path')
+    if TEST.search(path):
+        return sorted(set(out))
+    if language == 'py':
+        out += python_calls(text)
+    elif language == 'go':
+        aliases = {'os', 'ioutil'}
+        aliases.update(re.findall(r'\b(\w+)\s+"(?:os|io/ioutil)"', text))
+        names = '|'.join(re.escape(a) for a in aliases)
+        out += matching(text, rf'\b(?:{names})\s*\.\s*(?:CreateTemp|MkdirTemp|TempFile|TempDir)\s*\(\s*(?:""|``)', 'Go temporary helper defaults to system directory')
+        out += matching(text, rf'\b(?:{names})\s*\.\s*TempDir\s*\(\s*\)', 'Go system-directory lookup')
+        if re.search(r'\.\s+"(?:os|io/ioutil)"', text):
+            out += matching(text, r'(?<![\w.])(?:CreateTemp|MkdirTemp|TempFile|TempDir)\s*\(\s*(?:""|``|\))', 'dot-imported Go temporary helper')
+    elif language == 'c':
+        out += matching(text, r'\b(?:tmpfile|tmpfile64|tmpnam|tmpnam_r|tempnam)\s*\(|\bP_tmpdir\b', 'C system temporary helper')
+    elif language == 'js':
+        out += matching(text, r'\b(?:\w+\s*\.\s*)?tmpdir\s*\(', 'JavaScript system-directory lookup')
+        aliases = re.findall(r'\btmpdir\s+as\s+(\w+)', text) + re.findall(r'\btmpdir\s*:\s*(\w+)', text)
+        for alias in aliases:
+            out += matching(text, rf'\b{re.escape(alias)}\s*\(', 'aliased JavaScript system-directory lookup')
+        out += matching(text, r'\b(?:tmp|temp)\s*\.\s*(?:file|dir|tmpName)(?:Sync)?\s*\(', 'JavaScript temporary helper requires explicit owned-directory review')
+    elif language == 'rust':
+        out += matching(text, r'\btemp_dir\s*\(|\b(?:tempfile|tempdir)\s*\(|\b(?:NamedTempFile|TempDir)\s*::\s*new\s*\(', 'Rust system temporary helper')
+        aliases = re.findall(r'\b(?:temp_dir|tempfile|tempdir)\s+as\s+(\w+)', text)
+        types = re.findall(r'\b(?:NamedTempFile|TempDir)\s+as\s+(\w+)', text)
+        for alias in types:
+            out += matching(text, rf'\b{re.escape(alias)}\s*::\s*new\s*\(', 'aliased Rust temporary type')
+        for alias in aliases:
+            out += matching(text, rf'\b{re.escape(alias)}\s*\(', 'aliased Rust system temporary helper')
+    elif language == 'sh':
+        # Join continuations without changing line count for diagnostics.
+        joined = re.sub(r'\\\n', '  ', text)
+        for m in re.finditer(r'(?<![\w/-])mktemp\b([^\n;|]*)', joined):
+            args = m.group(1).split(')', 1)[0]
+            explicit = re.search(r'''(?:^|\s)(?:-p\s+|--tmpdir(?:=|\s+))(["'][^"']*["']|[^\s]+)''', args)
+            if explicit and explicit.group(1).strip("\"'") == '':
+                explicit = None
+            template = re.search(r'(?:^|\s)[\'\"]?[^\s]*[/$][^\s]*X{3}', args)
+            if not explicit and not template:
+                line = text.count('\n', 0, m.start()) + 1
+                out.append((line, 'mktemp without explicit owned directory/template'))
+    return sorted(set(out))
+
+
+def main():
+    paths = subprocess.check_output(['git', 'ls-files', '-z']).decode().split('\0')
+    violations = []
+    for path in filter(None, paths):
         try:
-            with open(path, encoding='utf-8') as f:
-                text = f.read()
+            text = Path(path).read_text(encoding='utf-8')
         except (UnicodeDecodeError, FileNotFoundError, IsADirectoryError):
             continue
-        language = kind(path, text.split('\n', 1)[0])
-        if language is None:
-            continue
-        test = bool(TEST.search(path))
-        for number, line in enumerate(text.splitlines(), 1):
-            found = []
-            if LITERAL_TMP.search(line):
-                found.append('literal /tmp path')
-            if language == 'go' and not test:
-                found += [why for rule, why in GO if rule.search(line)]
-            elif language == 'c' and not test:
-                found += [why for rule, why in C if rule.search(line)]
-            elif language == 'js' and not test:
-                found += [why for rule, why in JS if rule.search(line)]
-            elif language == 'py' and not test:
-                m = PY_TEMP.search(line)
-                if m and 'dir=' not in m.group(2):
-                    found.append('tempfile without an explicit dir= uses the system temp dir')
-                if PY_GETTEMP.search(line):
-                    found.append('tempfile.gettempdir() is the system temp dir')
-            elif language == 'sh' and SH_MKTEMP.search(line):
-                found.append('mktemp without an explicit directory uses the system temp dir')
-            violations += [f'{path}:{number}: {why}: {line.strip()}' for why in found]
+        for number, why in scan_source(path, text):
+            violations.append(f'{path}:{number}: {why}')
     if violations:
         print('\n'.join(violations), file=sys.stderr)
-        print(f'\n{len(violations)} forbidden temporary-file use(s).\n\n'
-              'This change must not be submitted as a pull request.\n\n' + WHY, file=sys.stderr)
+        print(f'\n{len(violations)} forbidden temporary uses; replace payload staging with accounted storage.', file=sys.stderr)
         return 1
-    print('no /tmp or system temp-dir usage found')
+    print('No forbidden temporary staging found in tracked code.')
     return 0
 
 

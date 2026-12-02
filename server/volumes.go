@@ -2,14 +2,17 @@
 package server
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"reflect"
 	"regexp"
 	"strconv"
+	"time"
 
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
@@ -56,7 +59,9 @@ func statusOf(e error) int {
 		return 507
 	case errors.Is(e, volume.ErrNotFound):
 		return 404
-	case errors.Is(e, volume.ErrBusy), errors.Is(e, volume.ErrIdentity), errors.Is(e, volume.ErrPrecondition):
+	case errors.Is(e, volume.ErrBusy):
+		return 503
+	case errors.Is(e, volume.ErrIdentity), errors.Is(e, volume.ErrPrecondition):
 		return 409
 	case errors.Is(e, volume.ErrUnsupported):
 		return 501
@@ -306,6 +311,9 @@ func (s *Server) AddVolume(id string, r AddVolumeRequest) (op Operation, err err
 	if e = v.Bind(cluster, node); e != nil {
 		return op, e
 	}
+	if e = s.configureVolumeMemory(v); e != nil {
+		return op, e
+	}
 	vid := v.Identity().VolumeID.String()
 	if _, ok := s.volumes[vid]; ok {
 		return op, fail(409, "volume is already attached")
@@ -331,18 +339,30 @@ func (s *Server) AddVolume(id string, r AddVolumeRequest) (op Operation, err err
 	if e = v.SetState(volume.Active); e != nil {
 		return op, e
 	}
-	s.mu.Lock()
-	s.cfg = c
-	s.volumes[vid] = &managedVolume{config: vc, store: v}
-	s.mu.Unlock()
-	keep = true
-	// Attach is an explicit administration boundary. Install maintained
-	// accounting before exposing the new volume to foreground admission.
-	if e = s.installQuotaVolumeProtectionLocked(v); e != nil {
+	// An explicitly reattached volume can contain accepted replica operations.
+	// Reconstruct their RAM quota promises BEFORE it becomes a placement target.
+	// Native recovery must not acquire object stripes underneath inventory W.
+	defer func() {
+		if !keep {
+			// Counter readers are finite. Keep the volume alive until all promises
+			// adopted from this exact instance have been refunded; cancellation
+			// cannot turn a still referenced reservation into freed storage.
+			for s.rollbackRestoredMutationQuotas(v) != nil {
+				time.Sleep(time.Millisecond)
+			}
+		}
+	}()
+	if e = s.restorePendingMutationQuotas(s.ctx, v); e != nil {
 		return op, e
 	}
-	// Existing native records may extend an unbound namespace even though its
-	// catalog/map scope did not change. Invalidate only affected scalars.
+	// Prepare native accounting without pooled inventory locks: installing the
+	// hooks may itself claim native metadata stripes. The new device remains
+	// invisible to all normal cohort selection until these steps succeed.
+	stamp := s.quotaOwnership(v)
+	stamp.general = true // prospective non-recovery inventory member
+	if e = s.installQuotaVolumeProtectionWithStampLocked(v, stamp); e != nil {
+		return op, e
+	}
 	h, e := v.Open(false)
 	if e != nil {
 		return op, e
@@ -352,7 +372,16 @@ func (s *Server) AddVolume(id string, r AddVolumeRequest) (op Operation, err err
 	if e != nil {
 		return op, e
 	}
+	// The short RAM publication cut excludes normal cohort proofs. Release it
+	// before membership workers or operation journaling can acquire native keys.
+	inventory := s.lockInventoryPublication()
+	s.mu.Lock()
+	s.cfg = c
+	s.volumes[vid] = &managedVolume{config: vc, store: v}
+	s.mu.Unlock()
+	keep = true
 	s.invalidateAttachedLogicalUsage(rows)
+	inventory.Close()
 	s.startVolumeMembership(v)
 	op.VolumeID = vid
 	op, err = s.finishOperation(op, nil)
@@ -391,6 +420,8 @@ func (s *Server) RemoveVolume(id, vid string) (Operation, error) {
 	if m.config.State == "draining" {
 		return s.finishOperation(op, fail(409, "volume is already draining"))
 	}
+	inventory := s.lockInventoryPublication()
+	defer inventory.Close()
 	for i := range c.Volumes {
 		if c.Volumes[i].ID == vid {
 			c.Volumes[i].State = "draining"
@@ -424,10 +455,40 @@ func (s *Server) RemoveVolume(id, vid string) (Operation, error) {
 func (s *Server) candidates() ([]volume.BlockDevice, error) {
 	return volume.ListBlockdevices(s.volumesDir)
 }
-func (s *Server) configView() map[string]any {
+func (s *Server) candidatesMetadata(ctx context.Context) ([]volume.BlockDevice, func(), error) {
+	return volume.ListBlockdevicesContext(ctx, func(n uint64) (func(), error) { return s.metadataScratch(ctx, n) }, s.volumesDir)
+}
+
+func (s *Server) configView() map[string]any { view, _ := s.configViewMetadata(nil); return view }
+func (s *Server) configViewMetadata(ctx context.Context) (map[string]any, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	n, workspace, err := metadataJSONEstimate(s.cfg)
+	if err != nil {
+		return nil, err
+	}
+	image := s.currentSystem.Load()
+	extra := uint64(4096) + 2*uint64(len(s.cfg.RecoveryVolumes)+len(s.cfg.Volumes))*uint64(reflect.TypeFor[VolumeConfig]().Size()) + 2*uint64(len(s.cfg.Peers))*uint64(reflect.TypeFor[PeerConfig]().Size()) + 32*uint64(len(s.cfg.AllowSubnets)+len(s.cfg.BrowserOrigins))
+	if image != nil {
+		extra += uint64(len(image.manifest.Membership.Members)+len(image.manifest.Membership.Excluded))*128 + uint64(len(image.manifest.VolumeRecoveries))*768
+		for _, r := range image.manifest.VolumeRecoveries {
+			extra += uint64(len(r.Volumes)) * 128
+		}
+	}
+	if err := s.metadataProjection(ctx, 3*n+workspace+extra); err != nil {
+		return nil, err
+	}
+	versions, err := s.versionsViewMetadata(ctx)
+	if err != nil {
+		return nil, err
+	}
 	c := copyConfig(s.cfg)
+	if system := s.currentSystem.Load(); system != nil {
+		c.MaxRAMPercent = system.manifest.MaxRAMPercent
+		if c.MaxRAMPercent == 0 {
+			c.MaxRAMPercent = defaultMemoryPercent
+		}
+	}
 	restart := c.Node.Listen != s.running.Node.Listen || c.Node.DataDir != s.running.Node.DataDir || c.VolumesDir != s.running.VolumesDir || c.RAMBytes != s.running.RAMBytes || c.RAMCacheBytes != s.running.RAMCacheBytes
 	mode := "single-node"
 	if c.JoinPending {
@@ -435,7 +496,7 @@ func (s *Server) configView() map[string]any {
 	} else if len(c.Peers) > 0 {
 		mode = "cluster-preparation"
 	}
-	view := map[string]any{"config": c, "config_path": s.configPath, "active_listen": s.running.Node.Listen, "active_volumes_dir": s.volumesDir, "restart_required": restart, "mode": mode, "system_bucket_placement": "everywhere", "node_versions": s.versionsView()}
+	view := map[string]any{"config": c, "config_path": s.configPath, "active_listen": s.running.Node.Listen, "active_volumes_dir": s.volumesDir, "restart_required": restart, "mode": mode, "system_bucket_placement": "everywhere", "node_versions": versions, "memory": s.memoryBudgetView()}
 	if image := s.currentSystem.Load(); image != nil {
 		members, excluded := []string{}, []string{}
 		for _, member := range image.manifest.Membership.Members {
@@ -461,7 +522,7 @@ func (s *Server) configView() map[string]any {
 			view["mode"] = "single-node"
 		}
 	}
-	return view
+	return view, nil
 }
 func (s *Server) updateConfig(patch map[string]json.RawMessage) error {
 	if s.storageWarming.Load() {
@@ -488,6 +549,8 @@ func (s *Server) updateConfig(patch map[string]json.RawMessage) error {
 		}
 		var dst any
 		switch key {
+		case "maxram":
+			return fail(400, "maxram is a cluster-managed setting; submit it separately")
 		case "name":
 			dst = &c.Node.Name
 		case "listen":

@@ -60,7 +60,7 @@ func (s *Server) executeVolumeRecovery(m client.Message, p principal) ([]byte, i
 			return nil, 0, err
 		}
 		if exists && op.State == "fulfilled" {
-			return jsonText(map[string]string{"volume_id": op.VolumeID, "state": "recovery"}), 201, nil
+			return s.metadataResult(adminRequestContext(s, p), map[string]string{"volume_id": op.VolumeID, "state": "recovery"}, 201)
 		}
 		id, err := s.stageRecoveryVolumeLocked(name, path, &p, m.ID.String())
 		if err == nil {
@@ -69,7 +69,7 @@ func (s *Server) executeVolumeRecovery(m client.Message, p principal) ([]byte, i
 		if _, err = s.finishOperation(op, err); err != nil {
 			return nil, 0, err
 		}
-		return jsonText(map[string]string{"volume_id": id.String(), "state": "recovery"}), 201, nil
+		return s.metadataResult(adminRequestContext(s, p), map[string]string{"volume_id": id.String(), "state": "recovery"}, 201)
 	case client.VolumeRecoveryRelease:
 		d := client.Decoder{B: m.Body}
 		id := volume.ID(d.ID())
@@ -89,7 +89,7 @@ func (s *Server) executeVolumeRecovery(m client.Message, p principal) ([]byte, i
 			return nil, 0, err
 		}
 		if exists && op.State == "fulfilled" {
-			return jsonText(map[string]bool{"released": true}), 200, nil
+			return s.metadataResult(adminRequestContext(s, p), map[string]bool{"released": true}, 200)
 		}
 		staged := s.recoveryVolumes[id]
 		if staged == nil {
@@ -122,7 +122,7 @@ func (s *Server) executeVolumeRecovery(m client.Message, p principal) ([]byte, i
 		if _, err := s.finishOperation(op, nil); err != nil {
 			return nil, 0, err
 		}
-		return jsonText(map[string]bool{"released": true}), 200, nil
+		return s.metadataResult(adminRequestContext(s, p), map[string]bool{"released": true}, 200)
 	case client.VolumeRecoveryCommit:
 		return s.commitRecoveredVolumes(m, p)
 	}

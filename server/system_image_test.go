@@ -65,7 +65,7 @@ func TestSystemImageCopyNeedsCompleteGraphAndAllCommit(t *testing.T) {
 	}
 	required := []client.ID{client.ID(sourceID), client.ID(targetID)}
 	sort.Slice(required, func(i, j int) bool { return bytes.Compare(required[i][:], required[j][:]) < 0 })
-	proposal := controlProposal{Claim: controlClaim{Round: client.RoundID{Membership: 1, Generation: 1, Initiator: client.ID(sourceID), Attempt: 1}, Base: base, Required: required}, Kind: controlMembership, Image: [32]byte(bundle.Root), NextMembership: &next}
+	proposal := controlProposal{Claim: controlClaim{GlobalBarrier: true, Round: client.RoundID{Membership: 1, Generation: 1, Initiator: client.ID(sourceID), Attempt: 1}, Base: base, Required: required}, Kind: controlMembership, Image: [32]byte(bundle.Root), NextMembership: &next}
 	decision, err := proposal.decision()
 	if err != nil {
 		t.Fatal(err)

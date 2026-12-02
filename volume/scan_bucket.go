@@ -36,14 +36,15 @@ func (h *Handle) ScanBucketRangeContext(ctx context.Context, bucket ID, start, e
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return withHandle(h, false, func(v *Volume) ([]ObjectRecord, error) {
+	return withReadResolver(h, func(v *Volume) ([]ObjectRecord, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		scan := &Volume{sb: v.sb, limit: v.limit,
 			dev:   &meteredIO{VolumeIO: &accountingContextIO{VolumeIO: v.dev, ctx: ctx}},
 			cache: v.cache, nodes: v.nodes, overlay: v.overlay, deferred: v.deferred,
-			staging: v.staging, stageStore: v.stageStore, fence: v.fence, checkpointing: v.checkpointing}
+			staging: v.staging, stageStore: v.stageStore, fence: v.fence, checkpointing: v.checkpointing, pinnedLayers: v.pinnedLayers, immutableMetadata: v.immutableMetadata, canonicalMetadataGeneration: v.canonicalMetadataGeneration, metadataLease: v.metadataLease}
+		scan.memoryBudget.Store(v.memoryBudget.Load())
 		if limit < 1 || limit > 4096 || !toEnd && !lessKey(objectKey(Key{Bucket: bucket, Object: start}), objectKey(Key{Bucket: bucket, Object: end})) {
 			return nil, ErrRange
 		}
@@ -108,7 +109,7 @@ func (h *Handle) ScanBucketRangeContext(ctx context.Context, bucket ID, start, e
 // ScanRequestRecords pages retry metadata without scanning preceding requests
 // or the payload-object namespace. The optional cursor is strictly exclusive.
 func (h *Handle) ScanRequestRecords(after *ID, limit int) ([]RequestRecord, error) {
-	return withHandle(h, false, func(v *Volume) ([]RequestRecord, error) {
+	return withReadResolver(h, func(v *Volume) ([]RequestRecord, error) {
 		if limit < 1 || limit > 4096 {
 			return nil, ErrRange
 		}
@@ -145,7 +146,7 @@ func (h *Handle) ScanRequestRecords(after *ID, limit int) ([]RequestRecord, erro
 }
 
 func (h *Handle) ScanReplicaRecords(after *ID, limit int) ([]ReplicaRecord, error) {
-	return withHandle(h, false, func(v *Volume) ([]ReplicaRecord, error) {
+	return withReadResolver(h, func(v *Volume) ([]ReplicaRecord, error) {
 		if limit < 1 || limit > 4096 {
 			return nil, ErrRange
 		}
@@ -162,6 +163,9 @@ func (h *Handle) ScanReplicaRecords(after *ID, limit int) ([]ReplicaRecord, erro
 			record, err := v.replicaAt(x.Value)
 			if err != nil {
 				return err
+			}
+			if x.Key != replicaKey(record.Request.ID) {
+				return ErrCorrupt
 			}
 			out = append(out, record)
 			if len(out) == limit {
@@ -181,12 +185,13 @@ func (h *Handle) ScanReplicaRecords(after *ID, limit int) ([]ReplicaRecord, erro
 // pointer and the bounded object cache describe the same published snapshot.
 // Cache misses retain the ordinary descriptor bounds/checksum/codec validation.
 func (v *Volume) loadIndexedObject(k Key, pointer uint64) (*object, error) {
-	if o := v.cache.get(k); o != nil {
+	tag := v.metadataIdentity(pointer)
+	if o := v.cache.getTagged(k, tag); o != nil {
 		return o, nil
 	}
 	o, err := v.loadObjectAt(pointer)
 	if err == nil {
-		v.cache.put(k, o)
+		v.cache.putTagged(k, o, tag)
 	}
 	return o, err
 }

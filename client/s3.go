@@ -2,6 +2,7 @@
 package client
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/md5"
@@ -11,7 +12,6 @@ import (
 	"errors"
 	"hash"
 	"io"
-	"os"
 	"sort"
 	"strings"
 	"time"
@@ -27,6 +27,20 @@ type S3Store interface {
 	GetRangeToMatching(context.Context, ObjectID, uint64, uint64, ReadCondition, io.Writer) (ObjectInfo, error)
 	Delete(context.Context, ObjectID, DeleteOptions) error
 	ScanObjects(context.Context, *ObjectID, uint32) ([]ObjectEntry, *ObjectID, error)
+}
+
+// ErrNativePayloadUnavailable requests bounded materialization through the
+// ordinary object store when a private immutable native body cannot be adopted
+// at its current location. The same request ID and predicates must be retained.
+var ErrNativePayloadUnavailable = errors.New("native payload adoption unavailable at current location")
+
+// NativePrefixPublisher is an optional opaque object reservation supplied by
+// an embedding store. The format client creates prefix bytes; the publisher
+// adopts those bytes and the received body through ordinary object admission.
+// Publication is accepted/visible only; S3's outer store.Sync confirms durability.
+// A failed precondition must leave the body reusable until Close.
+type NativePrefixPublisher interface {
+	PublishPrefix(context.Context, ObjectID, []byte, PutOptions) (ObjectInfo, error)
 }
 type S3 struct{ store S3Store }
 
@@ -44,6 +58,7 @@ func NewS3(store S3Store) *S3 {
 }
 
 type S3Object struct {
+	memory        *s3MetadataLease
 	PublicRead    bool
 	Schema        int
 	Key           string
@@ -77,25 +92,78 @@ var ErrS3Checksum = errors.New("client: S3 payload checksum mismatch")
 func S3MetadataID(key string) ObjectID { return sha256.Sum256([]byte("stqr:s3:meta:v1:\x00" + key)) }
 func validS3Key(key string) bool       { return len(key) > 0 && len(key) <= 1024 && utf8.ValidString(key) }
 func (s *S3) load(ctx context.Context, key string) (S3Object, ObjectInfo, error) {
-	var o S3Object
 	if !validS3Key(key) {
-		return o, ObjectInfo{}, ErrRange
+		return S3Object{}, ObjectInfo{}, ErrRange
 	}
-	raw, info, err := s.store.GetRange(ctx, S3MetadataID(key), 0, 64<<10)
-	if err != nil {
-		return o, info, err
+	for attempt := 0; attempt < 128; attempt++ {
+		object, info, retry, err := s.loadS3Metadata(ctx, key)
+		if !retry {
+			return object, info, err
+		}
 	}
-	o, err = decodeS3Object(raw)
-	if err != nil || o.Key != key || o.Payload != S3MetadataID(key) || o.PayloadOffset+o.Size != info.Length {
-		return o, info, ErrS3Format
-	}
-	o.header = append([]byte(nil), raw[:o.PayloadOffset]...)
-	return o, info, nil
+	return S3Object{}, ObjectInfo{}, ErrPrecondition
 }
+func (s *S3) loadS3Metadata(ctx context.Context, key string) (S3Object, ObjectInfo, bool, error) {
+	return s.loadS3MetadataID(ctx, S3MetadataID(key), key)
+}
+func (s *S3) loadS3MetadataID(ctx context.Context, id ObjectID, key string) (S3Object, ObjectInfo, bool, error) {
+	fixed, info, probe, err := s3MetadataGet(ctx, s.store, id, 0, 512)
+	if err != nil {
+		return S3Object{}, info, false, err
+	}
+	defer probe.Release()
+	scratch, err := reserveS3Metadata(ctx, 1024)
+	if err != nil {
+		return S3Object{}, info, false, err
+	}
+	defer scratch.Release()
+	if key == "" && (len(fixed) < 4 || string(fixed[:4]) != "STS3") {
+		return S3Object{}, info, false, ErrNotFound
+	}
+	header, err := decodeS3Header(fixed)
+	if err != nil {
+		return S3Object{}, info, false, err
+	}
+	raw, next := fixed, info
+	var source *s3MetadataLease
+	if header.PayloadOffset > uint64(len(fixed)) {
+		raw, next, source, err = s3MetadataGet(ctx, s.store, id, 0, header.PayloadOffset)
+		if err != nil {
+			return S3Object{}, next, false, err
+		}
+		defer source.Release()
+		if next.Length != info.Length || len(raw) < S3HeaderSize || !bytes.Equal(raw[:S3HeaderSize], fixed[:S3HeaderSize]) {
+			return S3Object{}, next, true, nil
+		}
+	}
+	if uint64(len(raw)) < header.PayloadOffset {
+		return S3Object{}, next, false, ErrS3Format
+	}
+	raw = raw[:header.PayloadOffset]
+
+	cost, err := s3ObjectMetadataCost(raw)
+	if err != nil {
+		return S3Object{}, next, false, err
+	}
+	retained, err := reserveS3Metadata(ctx, cost)
+	if err != nil {
+		return S3Object{}, next, false, err
+	}
+	object, err := decodeS3Object(raw)
+	if err != nil || key != "" && object.Key != key || S3MetadataID(object.Key) != id || object.Payload != id || object.PayloadOffset+object.Size != next.Length {
+		retained.Release()
+		return S3Object{}, next, false, ErrS3Format
+	}
+	object.header = append([]byte(nil), raw[:object.PayloadOffset]...)
+	object.memory = retained
+	return object, next, false, nil
+}
+
 func (s *S3) Head(ctx context.Context, key string) (S3Object, error) {
 	o, _, err := s.load(ctx, key)
 	if err == nil && o.Deleted {
-		err = ErrNotFound
+		o.ReleaseMetadata()
+		return S3Object{}, ErrNotFound
 	}
 	return o, err
 }
@@ -106,41 +174,76 @@ func (s *S3) Stat(ctx context.Context, key string) (S3Object, error) {
 	if !validS3Key(key) {
 		return S3Object{}, ErrRange
 	}
-	raw, info, err := s.store.GetRange(ctx, S3MetadataID(key), 0, S3HeaderSize)
+	raw, info, source, err := s3MetadataGet(ctx, s.store, S3MetadataID(key), 0, S3HeaderSize)
 	if err != nil {
 		return S3Object{}, err
 	}
-	o, err := decodeS3Header(raw)
-	o.Key = key
-	o.header = append([]byte(nil), raw...)
-	if err == nil && (o.Payload != S3MetadataID(key) || o.PayloadOffset+o.Size != info.Length) {
+	defer source.Release()
+	retained, err := reserveS3Metadata(ctx, 512+uint64(len(key)+len(raw)))
+	if err != nil {
+		return S3Object{}, err
+	}
+	object, err := decodeS3Header(raw)
+	if err == nil && (object.Payload != S3MetadataID(key) || object.PayloadOffset+object.Size != info.Length) {
 		err = ErrS3Format
 	}
-	if err == nil && o.Deleted {
+	if err == nil && object.Deleted {
 		err = ErrNotFound
 	}
-	return o, err
+	if err != nil {
+		retained.Release()
+		return S3Object{}, err
+	}
+	object.Key = key
+	object.header = append([]byte(nil), raw...)
+	object.memory = retained
+	return object, nil
 }
 
-func (s *S3) Put(ctx context.Context, key string, src io.Reader, size uint64, opt S3PutOptions) (_ S3Object, resultErr error) {
+// Put validates checksums before publishing the stable native object. Sources
+// above16MiB must be immutable io.ReadSeekers; smaller one-shot input uses the
+// bounded shared compatibility pool. Large rewindable bodies are not buffered.
+func (s *S3) Put(ctx context.Context, key string, src io.Reader, size uint64, opt S3PutOptions) (published S3Object, resultErr error) {
 	ctx, finish := s.beginWrite(ctx)
-	defer finish(&resultErr)
+	defer func() {
+		finish(&resultErr)
+		if resultErr != nil {
+			published.ReleaseMetadata()
+			published = S3Object{}
+		}
+	}()
+	parent := ctx
+	ctx, finishMemory := MetadataMemoryScope(ctx)
+	defer finishMemory()
+	defer func() {
+		if resultErr == nil {
+			published, resultErr = retainS3Object(parent, published)
+		}
+	}()
 	if !validS3Key(key) {
 		return S3Object{}, ErrRange
 	}
-	opt.Headers = copyS3Map(opt.Headers)
-	opt.Metadata = copyS3Map(opt.Metadata)
-	opt.Checksums = copyS3Map(opt.Checksums)
-	// Stage before touching the native object. Checksums and the complete header
-	// are known before publication; cancellation/failure removes staging only.
-	staged, err := os.CreateTemp("", "stqr-s3-body-*")
+	cost, err := s3PutMetadataCost(key, opt)
 	if err != nil {
 		return S3Object{}, err
 	}
-	// Unlink immediately: the open descriptor remains usable, and even SIGKILL
-	// cannot strand this staging file in the filesystem.
-	if err = os.Remove(staged.Name()); err != nil {
-		staged.Close()
+	retained, err := reserveS3Metadata(ctx, cost)
+	if err != nil {
+		return S3Object{}, err
+	}
+	defer func() {
+		if resultErr != nil {
+			retained.Release()
+		}
+	}()
+	native, _ := src.(NativePrefixPublisher)
+	opt.Headers = copyS3Map(opt.Headers)
+	opt.Metadata = copyS3Map(opt.Metadata)
+	opt.Checksums = copyS3Map(opt.Checksums)
+	// Validate before atomic publication; seekable sources use constant memory,
+	// one-shot sources have the explicit compatibility memory bound.
+	staged, err := newReplaySource(ctx, src, size)
+	if err != nil {
 		return S3Object{}, err
 	}
 	defer staged.Close()
@@ -158,7 +261,7 @@ func (s *S3) Put(ctx context.Context, key string, src io.Reader, size uint64, op
 	if size > uint64(^uint64(0)>>1) {
 		return S3Object{}, ErrRange
 	}
-	n, err := io.CopyN(io.MultiWriter(append(writers, staged)...), contextReader{ctx, src}, int64(size))
+	n, err := io.CopyN(io.MultiWriter(writers...), contextReader{ctx, staged}, int64(size))
 	if err != nil {
 		if err == io.EOF {
 			err = io.ErrUnexpectedEOF
@@ -183,7 +286,7 @@ func (s *S3) Put(ctx context.Context, key string, src io.Reader, size uint64, op
 	if opt.ContentMD5 != "" && !strings.EqualFold(opt.ContentMD5, etag) || opt.SHA256 != "" && !strings.EqualFold(opt.SHA256, digest) {
 		return S3Object{}, ErrS3Checksum
 	}
-	o := S3Object{Schema: 2, PublicRead: opt.PublicRead, Key: key, Payload: S3MetadataID(key), Size: size, ETag: etag, Modified: time.Now().UTC(), Headers: opt.Headers, Metadata: opt.Metadata}
+	o := S3Object{memory: retained, Schema: 2, PublicRead: opt.PublicRead, Key: key, Payload: S3MetadataID(key), Size: size, ETag: etag, Modified: time.Now().UTC(), Headers: opt.Headers, Metadata: opt.Metadata}
 	if opt.ETag != "" {
 		o.ETag = opt.ETag
 	}
@@ -201,7 +304,18 @@ func (s *S3) Put(ctx context.Context, key string, src io.Reader, size uint64, op
 		if _, err = staged.Seek(0, io.SeekStart); err != nil {
 			return o, err
 		}
-		_, e := s.store.PutFrom(ctx, o.Payload, io.MultiReader(strings.NewReader(string(raw)), staged), uint64(len(raw))+size, durableS3Publication(*opt.Publication))
+		var e error
+		if native != nil {
+			_, e = native.PublishPrefix(ctx, o.Payload, raw, durableS3Publication(*opt.Publication))
+		}
+		if native == nil || errors.Is(e, ErrNativePayloadUnavailable) {
+			combined, err := s3HeaderSource(raw, staged, size, ctx)
+			if err != nil {
+				return o, err
+			}
+			_, e = s.store.PutFrom(ctx, o.Payload, combined, uint64(len(raw))+size, durableS3Publication(*opt.Publication))
+			_ = combined.Close()
+		}
 		o.header = append([]byte(nil), raw...)
 		o.PayloadOffset = uint64(len(raw))
 		return o, e
@@ -213,6 +327,7 @@ func (s *S3) Put(ctx context.Context, key string, src io.Reader, size uint64, op
 			return o, err
 		}
 		if opt.IfNoneMatch && !absent && !old.Deleted || opt.IfMatch != "" && (absent || old.Deleted || opt.IfMatch != "*" && strings.Trim(opt.IfMatch, "\"") != old.ETag) {
+			old.ReleaseMetadata()
 			return o, ErrPrecondition
 		}
 		co := PutOptions{RequestID: NewRequestID(), Absent: absent}
@@ -223,7 +338,18 @@ func (s *S3) Put(ctx context.Context, key string, src io.Reader, size uint64, op
 		if _, err = staged.Seek(0, io.SeekStart); err != nil {
 			return o, err
 		}
-		_, err = s.store.PutFrom(ctx, S3MetadataID(key), io.MultiReader(strings.NewReader(string(raw)), staged), uint64(len(raw))+size, co)
+		if native != nil {
+			_, err = native.PublishPrefix(ctx, S3MetadataID(key), raw, co)
+		}
+		if native == nil || errors.Is(err, ErrNativePayloadUnavailable) {
+			combined, e := s3HeaderSource(raw, staged, size, ctx)
+			if e != nil {
+				return o, e
+			}
+			_, err = s.store.PutFrom(ctx, S3MetadataID(key), combined, uint64(len(raw))+size, co)
+			_ = combined.Close()
+		}
+		old.ReleaseMetadata()
 		o.header = append([]byte(nil), raw...)
 		o.PayloadOffset = uint64(len(raw))
 		if errors.Is(err, ErrPrecondition) {
@@ -245,6 +371,7 @@ func (s *S3) Delete(ctx context.Context, key string) (resultErr error) {
 			return err
 		}
 		err = s.store.Delete(ctx, S3MetadataID(key), DeleteOptions{RequestID: NewRequestID(), ExpectedLength: uint64Pointer(o.PayloadOffset + o.Size), Compare: o.header})
+		o.ReleaseMetadata()
 		if errors.Is(err, ErrPrecondition) {
 			continue
 		}
@@ -268,47 +395,110 @@ func (s *S3) ReadTo(ctx context.Context, o S3Object, off, length uint64, dst io.
 
 // Keys enumerates native live objects. No separately persisted name index can
 // retain deleted names or lose discoverability around a crashed publication.
+// Keys is the full archive API. Bound the returned array/string lifetime with
+// MetadataMemoryScope and close that scope only after the archive consumer ends.
 func (s *S3) Keys(ctx context.Context, prefix string) ([]string, error) {
-	keys := []string{}
+	var keys []string
+	var capacity *s3MetadataLease
+	var keyCredits []*s3MetadataLease
+	complete := false
+	defer func() {
+		if !complete {
+			capacity.Release()
+			for _, credit := range keyCredits {
+				credit.Release()
+			}
+		}
+	}()
+	appendKey := func(key string) error {
+		if len(keys) == cap(keys) {
+			size := max(16, cap(keys)*2)
+			credit, err := reserveS3Metadata(ctx, uint64(size)*16)
+			if err != nil {
+				return err
+			}
+			next := make([]string, len(keys), size)
+			copy(next, keys)
+			capacity.Release()
+			capacity = credit
+			keys = next
+		}
+		credit, err := reserveS3Metadata(ctx, uint64(len(key))+96)
+		if err != nil {
+			return err
+		}
+		keyCredits = append(keyCredits, credit)
+		keys = append(keys, strings.Clone(key))
+		return nil
+	}
 	var after *ObjectID
 	for {
-		records, next, err := s.store.ScanObjects(ctx, after, 512)
+		scanContext, finishScan := MetadataMemoryScope(ctx)
+		records, next, err := s.store.ScanObjects(scanContext, after, 128)
 		if err != nil {
+			finishScan()
 			return nil, err
 		}
 		for _, record := range records {
-			raw, info, err := s.store.GetRange(ctx, record.ID, 0, 64<<10)
+			var object S3Object
+			var retry bool
+			for attempt := 0; attempt < 128; attempt++ {
+				object, _, retry, err = s.loadS3MetadataID(ctx, record.ID, "")
+				if !retry {
+					break
+				}
+			}
+			if retry {
+				err = ErrPrecondition
+			}
 			if errors.Is(err, ErrNotFound) {
 				continue
 			}
 			if err != nil {
+				finishScan()
 				return nil, err
 			}
-			if len(raw) < 4 || string(raw[:4]) != "STS3" {
-				continue
+			if !object.Deleted && strings.HasPrefix(object.Key, prefix) {
+				err = appendKey(object.Key)
 			}
-			o, err := decodeS3Object(raw)
-			if err != nil || o.Payload != record.ID || S3MetadataID(o.Key) != record.ID || o.PayloadOffset+o.Size != info.Length {
-				return nil, ErrS3Format
-			}
-			if !o.Deleted && strings.HasPrefix(o.Key, prefix) {
-				keys = append(keys, o.Key)
+			object.ReleaseMetadata()
+			if err != nil {
+				finishScan()
+				return nil, err
 			}
 		}
+		finishScan()
 		if next == nil {
 			break
 		}
 		after = next
 	}
 	sort.Strings(keys)
+	complete = true
 	return keys, nil
 }
+
 func (s *S3) List(ctx context.Context, prefix string) ([]S3Object, error) {
-	keys, err := s.Keys(ctx, prefix)
+	keysContext, finishKeys := MetadataMemoryScope(ctx)
+	defer finishKeys()
+	keys, err := s.Keys(keysContext, prefix)
+	if err != nil {
+		return nil, err
+	}
+	descriptor, err := reserveS3Metadata(ctx, uint64(len(keys))*256+128)
 	if err != nil {
 		return nil, err
 	}
 	out := make([]S3Object, 0, len(keys))
+	complete := false
+	defer func() {
+		if !complete {
+			descriptor.Release()
+			for i := range out {
+				out[i].ReleaseMetadata()
+			}
+		}
+	}()
 	for _, key := range keys {
 		o, err := s.Head(ctx, key)
 		if errors.Is(err, ErrNotFound) {
@@ -319,6 +509,7 @@ func (s *S3) List(ctx context.Context, prefix string) ([]S3Object, error) {
 		}
 		out = append(out, o)
 	}
+	complete = true
 	return out, nil
 }
 

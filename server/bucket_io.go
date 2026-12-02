@@ -39,7 +39,8 @@ func (b *Bucket) mutate(ctx context.Context, p principal, id volume.ObjectID, op
 		if opcode == 0x0104 {
 			permission = BucketAppend
 		}
-		if _, err := b.authorize(p, permission); err != nil {
+		description, err := b.authorize(p, permission)
+		if err != nil {
 			return volume.Result{}, err
 		}
 		if opcode == 0x0108 || opt.Compare != nil {
@@ -47,21 +48,29 @@ func (b *Bucket) mutate(ctx context.Context, p principal, id volume.ObjectID, op
 				return volume.Result{}, err
 			}
 		}
-		if length > maxObjectStagingBytes {
-			return volume.Result{}, volume.ErrFull
+		operation := volume.PayloadPut
+		switch opcode {
+		case 0x0103:
+			operation = volume.PayloadPutRange
+		case 0x0104:
+			operation = volume.PayloadAppend
+		case 0x0108:
+			operation = volume.PayloadCAS
 		}
-		spool, err := newReplicaSpool(b.storageDescription().Policy.StorageStrategy == "ram")
+		var payload *volume.PayloadReservation
+		payload, opt, err = b.beginMutationPayload(ctx, description, volume.Key{Bucket: b.ID(), Object: id}, operation, offset, length, opt, expected)
 		if err != nil {
 			return volume.Result{}, err
 		}
-		defer spool.Close()
-		if _, err = io.CopyN(spool, bucketContextReader{ctx: ctx, r: src}, int64(length)); err != nil {
+		defer payload.Abort()
+		if _, err := io.CopyN(io.NewOffsetWriter(payload, 0), bucketContextReader{ctx: ctx, r: src}, int64(length)); err != nil {
 			return volume.Result{}, err
 		}
-		if _, err = spool.Seek(0, io.SeekStart); err != nil {
+		if err := payload.Seal(); err != nil {
 			return volume.Result{}, err
 		}
-		src = spool
+		opt = opt.WithPayloadReservation(payload)
+		src = &reservedObjectSource{io.NewSectionReader(payload, 0, int64(length))}
 	}
 	result, err := b.mutateUnmetered(ctx, p, id, opcode, offset, length, src, expected, opt)
 	if err == nil && (opcode == 0x0102 || opcode == 0x0103 || opcode == 0x0104 || opcode == 0x0108) {
@@ -71,12 +80,12 @@ func (b *Bucket) mutate(ctx context.Context, p principal, id volume.ObjectID, op
 	return result, err
 }
 
-// Only server-owned, locally bounded sources may be read under a volume lock.
-// Network handlers stage their inputs before reaching this boundary. Generic
-// Reader callbacks are captured outside every mutation/admission/volume lock.
+// Native reservations and local sources are replayable without a network wait.
+// Unknown readers are written into final native allocations before admission;
+// no arbitrary Reader callback runs under a volume metadata or object guard.
 func localMutationSource(src io.Reader) bool {
 	switch r := src.(type) {
-	case *bytes.Reader, *bytes.Buffer, *replicaSpool:
+	case *bytes.Reader, *bytes.Buffer, *replicaSpool, *reservedObjectSource:
 		return true
 	case *os.File:
 		info, err := r.Stat()

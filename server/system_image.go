@@ -22,6 +22,7 @@ import (
 // Local volume configuration, local admin-operation receipts and the mergeable
 // discovery directory are not copied into another node's configuration.
 type systemManifest struct {
+	MaxRAMPercent        uint64                     `json:",omitempty"`
 	VolumeRecoveries     []volumeRecoveryOrigin     `json:",omitempty"`
 	QuotaReserves        []quotaPhysicalReservation `json:",omitempty"`
 	QuotaProtocol        uint16                     `json:",omitempty"`
@@ -171,7 +172,18 @@ func (s *Server) captureSystemImage(membership client.Membership, sequence, gene
 		manifest.QuotaProtocol = view.manifest.QuotaProtocol
 		manifest.ReplicationProtocol = view.manifest.ReplicationProtocol
 		manifest.Shutdown = view.manifest.Shutdown
+		manifest.MaxRAMPercent = view.manifest.MaxRAMPercent
 		manifest.VolumeRecoveries = cloneRecoveryOrigins(view.manifest.VolumeRecoveries)
+	}
+	if manifest.MaxRAMPercent == 0 {
+		// Bootstrap resolves the default percentage. Later joins and local
+		// YAML/CLI overrides must not change the committed cluster percentage.
+		s.mu.RLock()
+		manifest.MaxRAMPercent = s.cfg.MaxRAMPercent
+		s.mu.RUnlock()
+		if manifest.MaxRAMPercent == 0 {
+			manifest.MaxRAMPercent = 25
+		}
 	}
 	if quotaPoliciesRequired(s.bucketSnapshots()) {
 		manifest.QuotaProtocol = 1
@@ -296,6 +308,10 @@ func decodeSystemView(root volume.ObjectID, load func(volume.ObjectID) ([]byte, 
 	if err = decodeControlRecord(raw, &view.manifest); err != nil {
 		return nil, err
 	}
+	if view.manifest.MaxRAMPercent > 50 {
+		return nil, volume.ErrCorrupt
+	}
+
 	m := view.manifest
 	if (m.Schema != 1 && m.Schema != 2) || m.Sequence == 0 || m.Generation == 0 || m.Revision == 0 || m.Cluster != m.Membership.Cluster || !validateControlMembership(m.Membership) || m.Membership.Epoch == 0 {
 		return nil, volume.ErrCorrupt
@@ -556,6 +572,12 @@ func (s *Server) prepareSystemImage(ledger *controlLedger, proposal controlPropo
 		return proof, nil
 	}
 	ledger.mu.Unlock()
+	// Legacy journal entries may still replay their recorded proof above. A
+	// NEW membership/shutdown promise must prove a global data drain at RESERVE;
+	// discovering its scope only now, after PREPARE, would be too late.
+	if (proposal.Kind == controlMembership || proposal.Kind == controlShutdown) && !proposal.Claim.GlobalBarrier {
+		return client.Proof{}, fail(409, "membership and shutdown require a global reservation barrier")
+	}
 	if proposal.Kind == controlMembership && s.anyBucketLease() {
 		return client.Proof{}, fail(409, "release exclusive buckets before changing membership")
 	}

@@ -115,7 +115,7 @@ func (s *Server) executeTransfer(m client.Message, p principal) ([]byte, int, er
 		if m.Opcode == client.BucketTransferCancel {
 			j.cancel()
 		}
-		return jsonText(j.snapshot()), 200, nil
+		return s.metadataResult(adminRequestContext(s, p), j.snapshot(), 200)
 	}
 	r, err := decodeTransferRequest(m.Body)
 	if err != nil {
@@ -150,7 +150,7 @@ func (s *Server) executeTransfer(m client.Message, p principal) ([]byte, int, er
 		if old.digest != digest || old.actor != p.User.ID {
 			return nil, 0, fail(409, "transfer ID reused with different input")
 		}
-		return jsonText(old.snapshot()), 202, nil
+		return s.metadataResult(adminRequestContext(s, p), old.snapshot(), 202)
 	}
 	if s.transfers.jobs == nil {
 		s.transfers.jobs = map[client.ID]*transferJob{}
@@ -209,7 +209,7 @@ func (s *Server) executeTransfer(m client.Message, p principal) ([]byte, int, er
 		j.status = final
 		j.mu.Unlock()
 	}()
-	return jsonText(j.snapshot()), 202, nil
+	return s.metadataResult(adminRequestContext(s, p), j.snapshot(), 202)
 }
 func safeTransferError(err error, _ transferRequest) string {
 	// Even apiError may wrap a remote peer's untrusted response body. Never

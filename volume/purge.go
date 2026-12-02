@@ -6,16 +6,36 @@ import "errors"
 // Purge removes a physical copy under the volume write lock. The caller must
 // hold a durable ownership/maintenance fence for the key. Missing is idempotent.
 func (h *Handle) Purge(k Key) error {
-	return h.PurgeBatch([]ObjectRecord{{Key: k}})
+	return h.PurgeWithOptions(k, Options{})
+}
+
+// PurgeWithOptions carries transient admission identity through cleanup.
+func (h *Handle) PurgeWithOptions(k Key, opts Options) error {
+	if opts.Accepted {
+		_, err := h.PurgeAcceptedWithOptions(k, opts)
+		return err
+	}
+	_, err := withKeyHandle(h, k, true, ID{}, func(v *Volume) (struct{}, error) {
+		return struct{}{}, v.purgeBatchLocked([]ObjectRecord{{Key: k}}, opts.AdmissionTag)
+	})
+	return err
 }
 
 // PurgeBatch requires the same externally verified ownership fence for every
 // key. Duplicate keys abort the batch; retry receipts remain independently owned.
 func (h *Handle) PurgeBatch(records []ObjectRecord) error {
-	return h.do(true, func(v *Volume) error { return v.purgeBatchLocked(records) })
+	if len(records) > 4096 {
+		return ErrRange
+	}
+	keys := make([]Key, len(records))
+	for i, record := range records {
+		keys[i] = record.Key
+	}
+	_, err := withIdentitySetHandle(h, keys, nil, false, func(v *Volume) (struct{}, error) { return struct{}{}, v.purgeBatchLocked(records) })
+	return err
 }
 
-func (v *Volume) purgeBatchLocked(records []ObjectRecord) error {
+func (v *Volume) purgeBatchLocked(records []ObjectRecord, tags ...uint64) error {
 	if len(records) > 4096 {
 		return ErrRange
 	}
@@ -40,6 +60,10 @@ func (v *Volume) purgeBatchLocked(records []ObjectRecord) error {
 		}
 	}
 	t := v.transaction()
+	defer t.close()
+	if len(tags) > 0 {
+		t.admissionTag = tags[0]
+	}
 	changed := false
 	for _, record := range records {
 		o, err := v.loadObject(record.Key)

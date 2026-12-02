@@ -194,15 +194,21 @@ func (s *Server) quotaCapacitySnapshotMode(ctx context.Context, id volume.ID, st
 	if err != nil {
 		return bucketQuotaCapacity{}, err
 	}
-	local := s.CollectStats(client.StatsFilter{})
-	images := map[client.ID]client.StatsSnapshot{local.Node: local}
-	s.peerStatsMu.RLock()
-	for node, observation := range s.peerStats {
-		if observation.snapshot != nil && (!internal || observation.online) {
-			images[node] = *observation.snapshot
-		}
+	statsCtx, cleanupStats, err := s.withNodeMemory(ctx)
+	if err != nil {
+		return bucketQuotaCapacity{}, err
 	}
-	s.peerStatsMu.RUnlock()
+	defer cleanupStats()
+	local, err := s.collectStatsMetadata(statsCtx, client.StatsFilter{})
+	if err != nil {
+		return bucketQuotaCapacity{}, err
+	}
+	images, releaseImages, err := s.retainPeerImages(statsCtx, internal)
+	if err != nil {
+		return bucketQuotaCapacity{}, err
+	}
+	defer releaseImages()
+	images[local.Node] = local
 	groups := s.placementGroups.Load()
 	var nodes []quotaNodeCapacity
 	for _, member := range view.manifest.Membership.Members {

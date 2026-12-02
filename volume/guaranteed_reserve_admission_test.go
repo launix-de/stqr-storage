@@ -33,6 +33,7 @@ func TestUnchangedGuaranteedReserveDoesNotQueueWriter(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("unchanged reserve waited behind native read handle")
 	}
+	v.mu.RLock() // Exercise an actual short native metadata snapshot, not an idle handle.
 	changed := make(chan error, 1)
 	go func() { changed <- v.SetGuaranteedReserve(PageSize) }()
 	select {
@@ -40,6 +41,7 @@ func TestUnchangedGuaranteedReserveDoesNotQueueWriter(t *testing.T) {
 		t.Fatalf("changed reserve passed native read handle: %v", err)
 	case <-time.After(25 * time.Millisecond):
 	}
+	v.mu.RUnlock()
 	h.Close()
 	select {
 	case err := <-changed:

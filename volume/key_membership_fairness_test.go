@@ -11,11 +11,8 @@ import (
 func TestKeyMembershipInitialAdmissionNeverQueuesWriter(t *testing.T) {
 	v, _ := memoryVolume(t, 4<<20)
 	defer v.Close()
-	h, err := v.Open(false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer h.Close()
+	v.mu.RLock()
+	var err error
 	done := make(chan error, 1)
 	go func() { done <- v.WarmKeyMembership(context.Background()) }()
 	var finished bool
@@ -24,7 +21,7 @@ func TestKeyMembershipInitialAdmissionNeverQueuesWriter(t *testing.T) {
 		finished = true
 	case <-time.After(time.Second):
 	}
-	h.Close()
+	v.mu.RUnlock()
 	if !finished {
 		err = <-done
 		t.Fatal("optional membership queued a writer behind a native reader", err)

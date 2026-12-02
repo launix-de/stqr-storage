@@ -69,13 +69,13 @@ func (v *Volume) beginDeferred() error {
 		}
 		size = size / 2 / PageSize * PageSize
 	}
-	limit := deferredPageLimit
-	store := newDirtyStore(deferredPageLimit, v.sb.Identity.Class == RAM || v.sb.Identity.Class == RAMCache)
+	limit := v.retainedPagesLocked()
+	store := v.newDirtyStore(limit, v.sb.Identity.Class == RAM || v.sb.Identity.Class == RAMCache)
 	v.deferred = &deferredGroup{journal: allocation{off, size, false}, pageLimit: limit, pages: store.pages, store: store, baseFreeRoot: v.sb.FreeRoot, baseNodes: newNodeCache(128, 1<<20)}
 	return nil
 }
 func (v *Volume) beginStaging() {
-	v.stageStore = newDirtyStore(deferredPageLimit, v.sb.Identity.Class == RAM || v.sb.Identity.Class == RAMCache)
+	v.stageStore = v.newDirtyStore(v.retainedPagesLocked(), v.sb.Identity.Class == RAM || v.sb.Identity.Class == RAMCache)
 	v.staging = v.stageStore.pages
 }
 func (v *Volume) endStaging() {
@@ -95,6 +95,11 @@ func (v *Volume) endStaging() {
 // Checkpoints sync direct pages before their anchor.
 func (v *Volume) directPage(off uint64) (bool, error) {
 	g := v.deferred
+	for _, pinned := range v.readPins.ranges() {
+		if overlap(allocation{off, PageSize, false}, pinned) {
+			return false, nil
+		}
+	}
 	if g == nil || v.fence != nil || v.checkpointing || v.overlay != nil || v.sb.Moving || off%PageSize != 0 || off < treeStart || off+PageSize > v.limit {
 		return false, nil
 	}
@@ -331,9 +336,13 @@ func (v *Volume) syncVisible() error {
 
 func (v *Volume) checkpointIO(run func(*Volume) error) error {
 	g := v.deferred
-	ioView := &Volume{dev: v.dev, sb: v.sb, limit: v.limit, deferred: g,
+	ioView := &Volume{readPins: v.readPins, dev: v.dev, sb: v.sb, limit: v.limit, deferred: g,
 		durableGeneration: v.durableGeneration}
+	ioView.memoryBudget.Store(v.memoryBudget.Load())
 	f := &writeFence{group: g}
+	if err := v.prepareFenceRoot(f); err != nil {
+		return err
+	}
 	if g != nil {
 		f.reserved = []allocation{g.journal}
 	}
@@ -361,45 +370,41 @@ func (v *Volume) flushDeferredIO() error {
 	if err != nil {
 		return err
 	}
-	// The private redo spool is bounded in RAM and never synced itself. Only
-	// explicit Sync reaches this function; all recovery authority stays on-volume.
-	payload := &encodedSpool{}
-	defer payload.Close()
-	digest := sha256.New()
-	writer := io.MultiWriter(payload, digest)
-	if _, err = writer.Write(header); err != nil {
-		return err
-	}
-	var raw [8]byte
-	diskOrder.PutUint64(raw[:], g.protectedPages)
-	if _, err = writer.Write(raw[:]); err != nil {
-		return err
-	}
-	var protected uint64
+	offsets := make([]uint64, 0, g.protectedPages)
 	err = g.store.eachSorted(func(off uint64, flag byte, page []byte) error {
-		if flag == dirtyDirect {
-			return nil // already at its final location; the fence below syncs it
-		}
-		if flag == dirtyFree {
+		switch flag {
+		case dirtyDirect:
+			return nil
+		case dirtyFree:
+			if overlap(allocation{off, PageSize, false}, g.journal) {
+				return nil
+			}
 			return v.rawWrite(page[:min(uint64(PageSize), v.limit-off)], off)
-		}
-		if flag != dirtyProtected || off < treeStart {
+		case dirtyProtected:
+			if off < treeStart {
+				return ErrCorrupt
+			}
+			offsets = append(offsets, off)
+			return nil
+		default:
 			return ErrCorrupt
 		}
-		protected++
-		diskOrder.PutUint64(raw[:], off)
-		if _, err := writer.Write(raw[:]); err != nil {
-			return err
-		}
-		_, err := writer.Write(page)
-		return err
 	})
 	if err != nil {
 		return err
 	}
-	if protected != g.protectedPages {
+	if uint64(len(offsets)) != g.protectedPages {
 		return ErrCorrupt
 	}
+	payload := newRedoImage(header, offsets, func(off uint64) ([]byte, error) { page, _, err := g.store.get(off); return page, err })
+	credit, err := v.reserveControl(uint64(3*PageSize + len(offsets)*16))
+	if err != nil {
+		return err
+	}
+	if credit != nil {
+		defer credit.Release()
+	}
+	digest := sha256.New()
 	count := (payload.size + PageSize - 17) / (PageSize - 16)
 	if uint64(count)*PageSize > g.journal.n {
 		return ErrCorrupt
@@ -414,6 +419,7 @@ func (v *Volume) flushDeferredIO() error {
 		if _, err = payload.ReadAt(page[16:16+size], from); err != nil {
 			return err
 		}
+		digest.Write(page[16 : 16+size])
 		diskOrder.PutUint32(page[8:], uint32(size))
 		diskOrder.PutUint32(page[12:], checksum(page[16:]))
 		if err = v.rawWrite(page, g.journal.off+uint64(i)*PageSize); err != nil {

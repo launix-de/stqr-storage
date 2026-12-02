@@ -17,7 +17,7 @@ const MaxLocalMetadataBytes = 64 << 20
 // points to a checksummed, volume-bound page chain. Callers own its schema and
 // authority semantics; merely finding this record never grants write authority.
 func (h *Handle) LocalMetadata() ([]byte, error) {
-	return withHandle(h, false, func(v *Volume) ([]byte, error) { b, _, e := v.localMetadataLocked(); return b, e })
+	return withReadResolver(h, func(v *Volume) ([]byte, error) { b, _, e := v.localMetadataLocked(); return b, e })
 }
 
 func (v *Volume) localMetadataLocked() ([]byte, []uint64, error) {
@@ -30,6 +30,9 @@ func (v *Volume) localMetadataLocked() ([]byte, []uint64, error) {
 	}
 	if size > v.sb.Identity.Size || size > MaxLocalMetadataBytes {
 		return nil, nil, ErrCorrupt
+	}
+	if err := v.metadataLease.reserve(size + ((size+localMetadataPayload-1)/localMetadataPayload)*16 + PageSize); err != nil {
+		return nil, nil, err
 	}
 	out := make([]byte, 0, int(size))
 	pages := make([]uint64, 0, (size+localMetadataPayload-1)/localMetadataPayload)
@@ -96,6 +99,9 @@ func (v *Volume) setLocalMetadataLocked(data []byte, options Options, node *ID) 
 		offsets = append(offsets, off)
 	}
 	for i, off := range offsets {
+		if err := t.reservePage(off); err != nil {
+			return err
+		}
 		b := make([]byte, PageSize)
 		copy(b, "STQRMET1")
 		copy(b[8:24], v.sb.Identity.VolumeID[:])

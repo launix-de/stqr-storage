@@ -2,6 +2,9 @@
 package server
 
 import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -190,8 +193,16 @@ func (s *Server) rememberVersion(id client.ID, p protocolProfile) {
 	}
 }
 func (s *Server) versionsView() map[string]nodeVersionStatus {
+	view, _ := s.versionsViewMetadata(nil)
+	return view
+}
+func (s *Server) versionsViewMetadata(ctx context.Context) (map[string]nodeVersionStatus, error) {
 	local := s.protocolVersion()
 	s.versions.Lock()
+	if err := s.metadataProjection(ctx, uint64(len(s.versions.peers)+1)*768+256); err != nil {
+		s.versions.Unlock()
+		return nil, err
+	}
 	profiles := make(map[string]protocolProfile, len(s.versions.peers)+1)
 	for id, p := range s.versions.peers {
 		profiles[id] = p
@@ -227,14 +238,27 @@ func (s *Server) versionsView() map[string]nodeVersionStatus {
 		}
 		result[id] = v
 	}
-	return result
+	return result, nil
 }
 
 // Push the complete small status view to dashboard subscribers. Bounded queues
 // never block storage; a full queue retries on the next ordinary stats publish.
 func (s *Server) publishVersions() {
-	body := jsonText(s.versionsView())
-	wire := client.EncodeMessage(client.Message{Kind: client.Push, Opcode: nodeVersionsMessage, Body: body})
+	ctx, cleanup, err := s.withNodeMemory(s.ctx)
+	if err != nil {
+		return
+	}
+	defer cleanup()
+	view, err := s.versionsViewMetadata(ctx)
+	if err != nil {
+		return
+	}
+	body, err := s.metadataJSON(ctx, view)
+	if err != nil {
+		return
+	}
+	digest := sha256.Sum256(body)
+	versionDigest := hex.EncodeToString(digest[:])
 	s.wsMu.Lock()
 	defer s.wsMu.Unlock()
 	for ws := range s.sockets {
@@ -242,11 +266,9 @@ func (s *Server) publishVersions() {
 			continue
 		}
 		ws.subMu.Lock()
-		if ws.versionsSubscribed && ws.versionSent != string(body) {
-			select {
-			case ws.responses <- wire:
-				ws.versionSent = string(body)
-			default:
+		if ws.versionsSubscribed && ws.versionSent != versionDigest {
+			if ws.tryQueueMessage(client.Message{Kind: client.Push, Opcode: nodeVersionsMessage, Body: body}) {
+				ws.versionSent = versionDigest
 			}
 		}
 		ws.subMu.Unlock()

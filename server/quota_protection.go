@@ -36,7 +36,10 @@ func (s *Server) quotaAdmission(store *volume.Volume, device client.ID) volume.A
 		q := &s.parallelQuota
 		q.mu.Lock()
 		defer q.mu.Unlock()
-		ticket := q.slots[volume.ID(device)]
+		ticket := q.slots[change.AdmissionTag]
+		if change.AdmissionTag != 0 && (ticket == nil || ticket.finished || ticket.volume != volume.ID(device)) {
+			return 0, volume.ErrPrecondition
+		}
 		var planned map[volume.ID]uint64
 		policies := s.quotaPolicies.Load()
 		if policies == nil {
@@ -128,7 +131,7 @@ func (s *Server) refreshQuotaProtectionForegroundLocked(stores ...*volume.Volume
 	s.ensureQuotaPolicies()
 	for _, v := range stores {
 		id := v.Identity().VolumeID
-		if s.quotaHooked[id] != v {
+		if !s.quotaVolumeHooked(id, v) {
 			return fail(503, "volume quota protection requires bootstrap")
 		}
 		if err := v.TryRefreshGuaranteedReserve(s.quotaOwnership(v), func(u []volume.BucketStorage) uint64 { return s.quotaReserve(client.ID(id), u) }); err != nil {
@@ -218,9 +221,6 @@ func (s *Server) applyQuotaProtectionLocked() error {
 		s.mu.RUnlock()
 		s.quotaNode = client.ID(node)
 	}
-	if s.quotaHooked == nil {
-		s.quotaHooked = make(map[volume.ID]*volume.Volume)
-	}
 	s.mu.RLock()
 	stores := make([]*volume.Volume, 0, len(s.volumes))
 	for _, m := range s.volumes {
@@ -237,12 +237,12 @@ func (s *Server) applyQuotaProtectionLocked() error {
 				CachePath: filepath.Join(s.accountingDir, id.String()+".cache"),
 				Stamp:     stamp, Include: stamp.includesRecord,
 				Admission: s.quotaAdmission(v, client.ID(id)),
-				Observer:  func(usage volume.StorageSnapshot) { s.publishQuotaUsage(id, usage.Owned, usage.All) },
+				Observer:  func(usage volume.StorageSnapshot) { s.publishQuotaUsageSnapshot(id, usage) },
 			})
 			if err != nil {
 				return err
 			}
-			s.quotaHooked[id] = v
+			s.publishQuotaVolumeHook(v)
 			// Unknown is never zero. No reserve/admission writes until all
 			// configured data volumes have exact, published counters.
 			continue
@@ -341,6 +341,12 @@ func (e *physicalQuotaFull) Unwrap() error { return volume.ErrFull }
 // Called at explicit bootstrap/control/attach boundaries, never ordinary
 // mutation admission. Only this target volume may initialize/reproject here.
 func (s *Server) installQuotaVolumeProtectionLocked(v *volume.Volume) error {
+	return s.installQuotaVolumeProtectionWithStampLocked(v, s.quotaOwnership(v))
+}
+
+// A not-yet-exposed attach uses its prospective inventory role. Never install
+// a filter derived from absence in s.volumes and then publish a different role.
+func (s *Server) installQuotaVolumeProtectionWithStampLocked(v *volume.Volume, stamp quotaOwnershipStamp) error {
 	s.ensureQuotaPolicies()
 	if s.quotaNode == (client.ID{}) {
 		s.mu.RLock()
@@ -348,18 +354,15 @@ func (s *Server) installQuotaVolumeProtectionLocked(v *volume.Volume) error {
 		s.mu.RUnlock()
 		s.quotaNode = client.ID(node)
 	}
-	if s.quotaHooked == nil {
-		s.quotaHooked = make(map[volume.ID]*volume.Volume)
-	}
 	id := v.Identity().VolumeID
-	if err := s.refreshQuotaOwnership(v); err != nil {
+	if err := v.SetOwnershipFilter(stamp, stamp.includesRecord); err != nil {
 		return err
 	}
-	if s.quotaHooked[id] != v {
-		if err := v.SetAdmission(s.quotaAdmission(v, client.ID(id)), func(usage volume.StorageSnapshot) { s.publishQuotaUsage(id, usage.Owned, usage.All) }); err != nil {
+	if !s.quotaVolumeHooked(id, v) {
+		if err := v.SetAdmission(s.quotaAdmission(v, client.ID(id)), func(usage volume.StorageSnapshot) { s.publishQuotaUsageSnapshot(id, usage) }); err != nil {
 			return err
 		}
-		s.quotaHooked[id] = v
+		s.publishQuotaVolumeHook(v)
 	}
 	h, err := v.Open(false)
 	if err != nil {

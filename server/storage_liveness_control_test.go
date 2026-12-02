@@ -36,11 +36,11 @@ func TestStorageLivenessBusyUsageDoesNotHoldNodeAdmission(t *testing.T) {
 
 func TestStorageLivenessBlockedVolumeMutationCancelsOutsideAdmission(t *testing.T) {
 	s, a, b, va, _ := parallelAdmissionFixture(t, false, "logical", 128)
-	h, err := va.Open(true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer h.Close()
+	// An idle handle no longer owns metadata admission. Pause an actual
+	// publication at its native admission hook to exercise cancellable waits.
+	barrier := holdNativeMetadata(t, s, va)
+	defer barrier.Close()
+	var err error
 	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 	defer cancel()
 	first := make(chan error, 1)

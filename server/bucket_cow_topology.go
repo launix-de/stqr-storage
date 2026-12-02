@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 
 	"github.com/launix-de/stqr-storage/client"
+	"github.com/launix-de/stqr-storage/internal/stripelock"
 	"github.com/launix-de/stqr-storage/volume"
 )
 
@@ -27,6 +28,7 @@ type cowTopologySnapshot struct {
 	logicalProofs map[volume.ID][32]byte
 	readPeers     map[volume.ID][]volume.ID
 	writePeers    map[volume.ID][]volume.ID
+	identityMasks map[volume.ID]*stripelock.Set
 	err           error
 }
 
@@ -88,6 +90,7 @@ func (s *Server) cowTopology() (*cowTopologySnapshot, error) {
 }
 func buildCowTopology(descriptions []BucketDescription) *cowTopologySnapshot {
 	image := &cowTopologySnapshot{logicalProofs: make(map[volume.ID][32]byte, len(descriptions)), proofs: make(map[volume.ID][32]byte, len(descriptions)), readPeers: make(map[volume.ID][]volume.ID), writePeers: make(map[volume.ID][]volume.ID)}
+	image.identityMasks = make(map[volume.ID]*stripelock.Set, len(descriptions))
 	image.graph, image.err = cowGraphDescriptions(descriptions)
 	if image.err != nil {
 		return image
@@ -124,6 +127,11 @@ func buildCowTopology(descriptions []BucketDescription) *cowTopologySnapshot {
 			continue
 		}
 		component := image.graph.component(start)
+		// One metadata lifetime identity covers the graph component. Reading
+		// every member stripe would saturate the pool for large clone families
+		// and serialize otherwise independent payload objects.
+		lifetime := &stripelock.Set{}
+		lifetime.Add(stripelock.Identity(component[0][:]), false)
 		e := client.Encoder{}
 		legacy := false
 		for _, id := range component {
@@ -154,6 +162,7 @@ func buildCowTopology(descriptions []BucketDescription) *cowTopologySnapshot {
 		proof := sha256.Sum256(e.B)
 		for _, id := range component {
 			image.proofs[id] = proof
+			image.identityMasks[id] = lifetime
 			if legacy {
 				image.logicalProofs[id] = proof
 			}

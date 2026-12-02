@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
@@ -14,10 +15,12 @@ import (
 // the validated runtime metadata view before APPLIED; leaving it nil never
 // grants a candidate data authority. Journal replay itself does no callbacks.
 type controlRuntime struct {
-	server  *Server
-	ledger  *controlLedger
-	applyMu sync.Mutex
-	install func(*systemView) error
+	server    *Server
+	ledger    *controlLedger
+	applyMu   sync.Mutex
+	install   func(*systemView) error
+	admission atomic.Pointer[controlAdmission]
+	followup  atomic.Pointer[controlAdmission]
 }
 
 func controlPeerOpcode(op uint16) bool {
@@ -78,20 +81,7 @@ func (r *controlRuntime) execute(op uint16, body []byte, actor client.ID) ([]byt
 			}
 			r.server.opMu.Lock()
 			defer r.server.opMu.Unlock()
-			if err := r.server.checkPendingReplicas(nil); err != nil {
-				return nil, err
-			}
-			if claim.Exclusion == nil && len(r.server.pendingQuotaGrants()) != 0 {
-				return nil, fail(503, "quota grants must settle before global control")
-			}
-			if scopes := r.server.scopes; scopes != nil {
-				scopes.mu.Lock()
-				defer scopes.mu.Unlock()
-				if scopes.blocksGlobalLocked(claim) && claim.Exclusion == nil {
-					return nil, fail(503, "range handoff must finish before global control")
-				}
-			}
-			err = r.ledger.reserve(claim)
+			err = r.reserveAdmission(claim, body)
 			if err == nil && claim.Exclusion != nil {
 				r.server.closeExcludedTransports(client.Membership{Excluded: claim.Exclusion.Nodes})
 			}

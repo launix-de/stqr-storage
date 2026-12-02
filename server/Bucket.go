@@ -645,9 +645,12 @@ func (c *BucketCatalog) Save(d BucketDescription, expectedRevision uint64) (*Buc
 			return nil, err
 		}
 		index := -1
+		var previous *BucketDescription
 		candidate := cloneBucketDescription(d)
 		for i, current := range descriptions {
 			if current.ID == d.ID {
+				copy := cloneBucketDescription(current)
+				previous = &copy
 				index = i
 				// Cleanup relies on a committed deletion being irreversible even
 				// when physical I/O runs outside node admission.
@@ -696,19 +699,14 @@ func (c *BucketCatalog) Save(d BucketDescription, expectedRevision uint64) (*Buc
 		if len(list) > volume.MaxBufferedRead {
 			return nil, volume.ErrRange
 		}
-		err = c.write(func(h *volume.Handle) error {
-			_, err := h.CAS(BucketCatalogKey(), 0, before, list, volume.Options{WholeObject: true})
-			return err
-		})
+		err = c.publishCandidate(candidate, previous, descriptions, before, list)
 		if errors.Is(err, volume.ErrPrecondition) {
 			continue
 		}
 		if err != nil {
 			return nil, err
 		}
-		if c.onSave != nil {
-			c.onSave(cloneBucketDescription(candidate))
-		}
+
 		return bucketSnapshot(candidate), nil
 	}
 	return nil, ErrBucketConflict
@@ -757,6 +755,22 @@ func (c *BucketCatalog) persistDescription(d BucketDescription) (volume.ObjectID
 			return err
 		}
 		_, err = h.CAS(key, 0, nil, data, volume.Options{WholeObject: true, CreateOnly: true})
+		var publication *volume.PublicationError
+		if errors.Is(err, volume.ErrPrecondition) && !errors.Is(err, volume.ErrRecovery) && !errors.As(err, &publication) {
+			// Handles are idle capabilities, not locks spanning Get+CAS.
+			// Concurrent catalog writers can prepare the identical immutable
+			// description. A definite CreateOnly loser is idempotent only
+			// after verifying the complete existing content; never mask an
+			// ambiguous/durability failure or accept a hash/content mismatch.
+			existing, _, readErr := h.Get(key)
+			if readErr != nil {
+				return readErr
+			}
+			if !bytes.Equal(existing, data) {
+				return ErrBucketCatalogCorrupt
+			}
+			return nil
+		}
 		return err
 	})
 	return hash, err

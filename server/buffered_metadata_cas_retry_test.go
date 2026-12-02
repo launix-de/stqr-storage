@@ -13,10 +13,9 @@ import (
 	"github.com/launix-de/stqr-storage/volume"
 )
 
-// Unlike a scheduling-delay assertion, the first attempt here MUST encounter a
-// failed exclusive TryOpenBuffered: the test owns a read lease throughout that
-// attempt. Initial shared inspection can proceed, and no CAS bytes are consumed
-// until the caller has released admission and retried the complete operation.
+// The initial native admission observer pauses the real metadata mutex without
+// holding any object/page stripe. The first CAS attempt must return a metadata
+// retry token without consuming its source; retry cannot await the I/O fence.
 func TestAcceptedCASMetadataRetryDoesNotConsumePayloadOrAwaitFence(t *testing.T) {
 	s, v, probe, b, _ := authorityFenceFixture(t)
 	gate := &probe.serverFlushGate
@@ -29,17 +28,19 @@ func TestAcceptedCASMetadataRetryDoesNotConsumePayloadOrAwaitFence(t *testing.T)
 	if _, err := b.Put(ctx, p, id, []byte("before"), volume.Options{Accepted: true, RequestID: volume.ID(client.NewRequestID())}); err != nil {
 		t.Fatal(err)
 	}
-	s.opMu.Lock()
-	err := s.prepareParallelMutation(b, p, id)
-	s.opMu.Unlock()
-	if err != nil {
-		t.Fatal(err)
+	// The IO wrapper replaces a store outside AddVolume. Refresh its real
+	// accounting/admission hook after the bucket fixture's administrative setup.
+	if err := s.installQuotaVolumeProtectionLocked(v); err != nil {
+		t.Fatal("warm quota protection", err)
 	}
-	s.opMu.RLock()
-	ready := s.parallelMutationReady(b, p, id)
-	s.opMu.RUnlock()
-	if !ready {
-		t.Fatal("fixture must enable warm parallel admission before holding reader")
+	opt := volume.Options{Accepted: true, WholeObject: true, RequestID: volume.ID(client.NewRequestID())}
+	warm, err := acquireObjectAdmission(ctx, b, p, id, opt.RequestID, true, nil)
+	if err != nil {
+		t.Fatal("warm object admission", err)
+	}
+	warm.Close()
+	if !v.AccountingReady() || !s.quotaVolumeHooked(v.Identity().VolumeID, v) {
+		t.Fatalf("fixture did not warm real native quota admission: ready=%v hooked=%v", v.AccountingReady(), s.quotaVolumeHooked(v.Identity().VolumeID, v))
 	}
 	cut := v.Header().Generation
 	entered, release := make(chan struct{}), make(chan struct{})
@@ -56,14 +57,19 @@ func TestAcceptedCASMetadataRetryDoesNotConsumePayloadOrAwaitFence(t *testing.T)
 	case <-time.After(2 * time.Second):
 		t.Fatal("explicit checkpoint did not reach controlled Sync")
 	}
-	reader, err := v.Open(false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer reader.Close()
+	barrier := holdNativeMetadata(t, s, v)
+	defer barrier.Close()
 	payload := bytes.NewReader([]byte("after"))
-	opt := volume.Options{Accepted: true, WholeObject: true, RequestID: volume.ID(client.NewRequestID())}
-	_, err = b.mutateAttempt(ctx, p, id, 0x0108, 0, 5, payload, []byte("before"), opt)
+	first := make(chan error, 1)
+	go func() {
+		_, err := b.mutateAttempt(ctx, p, id, 0x0108, 0, 5, payload, []byte("before"), opt)
+		first <- err
+	}()
+	select {
+	case err = <-first:
+	case <-time.After(2 * time.Second):
+		t.Fatal("metadata contention did not return a CAS retry token")
+	}
 	var metadata *metadataAdmissionWait
 	var persistence *acceptedCheckpoint
 	if !errors.As(err, &metadata) || errors.As(err, &persistence) || metadata.volume != v {
@@ -72,7 +78,7 @@ func TestAcceptedCASMetadataRetryDoesNotConsumePayloadOrAwaitFence(t *testing.T)
 	if payload.Len() != 5 {
 		t.Fatal("failed first CAS attempt consumed source bytes", payload.Len())
 	}
-	reader.Close()
+	barrier.Close()
 	admitted := make(chan struct{})
 	go func() { metadata.volume.WaitForMetadata(); close(admitted) }()
 	select {

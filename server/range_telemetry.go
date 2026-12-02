@@ -2,13 +2,16 @@
 package server
 
 import (
+	"context"
 	"math"
+	"reflect"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/internal/decay"
+	"github.com/launix-de/stqr-storage/internal/memorybudget"
 	"github.com/launix-de/stqr-storage/volume"
 )
 
@@ -131,10 +134,20 @@ func (m *rangeMetric) workload() (read, write float64) {
 }
 
 func (r *rangeManager) collectRangeTelemetry(snap *client.StatsSnapshot) {
+	_ = r.collectRangeTelemetryMetadata(nil, snap)
+}
+func (r *rangeManager) collectRangeTelemetryMetadata(ctx context.Context, snap *client.StatsSnapshot) error {
 	image := r.server.placement.Load()
 	if image == nil {
-		return
+		return nil
 	}
+	var memoryErr error
+	var current *memorybudget.Credit
+	defer func() {
+		if current != nil {
+			current.Release()
+		}
+	}()
 	r.metrics.Range(func(k, v any) bool {
 		key, m := k.(rangeMetricKey), v.(*rangeMetric)
 		entry, ok := image.lookup(key.bucket, key.start)
@@ -167,7 +180,31 @@ func (r *rangeManager) collectRangeTelemetry(snap *client.StatsSnapshot) {
 		if len(snap.Ranges) >= maxRangeTelemetry {
 			return true
 		}
+		if len(snap.Ranges) == cap(snap.Ranges) {
+			size := min(maxRangeTelemetry, max(1, cap(snap.Ranges)*2))
+			var nextCredit *memorybudget.Credit
+			if ctx != nil {
+				var ok bool
+				nextCredit, ok = r.server.reserveOperationMemory(ctx, uint64(size)*uint64(reflect.TypeFor[client.RangeStats]().Size())+128)
+				if !ok {
+					memoryErr = fail(503, "range metadata memory is busy; retry")
+					return false
+				}
+			}
+			next := make([]client.RangeStats, len(snap.Ranges), size)
+			copy(next, snap.Ranges)
+			snap.Ranges = next
+			if current != nil {
+				current.Release()
+			}
+			current = nextCredit
+		}
 		snap.Ranges = append(snap.Ranges, client.RangeStats{Bucket: key.bucket, Start: key.start, PrefixBits: key.bits, Volume: local.Volume, Role: local.Role, State: entry.State, ActualClass: local.Class, RuntimeID: entry.Runtime, OwnerEpoch: entry.OwnerEpoch, IO: client.IOStats{LogicalReadBytes: m.read.Load(), LogicalWriteBytes: m.write.Load()}})
 		return true
 	})
+	if memoryErr == nil && current != nil {
+		memoryErr = r.server.retainOperationCredit(ctx, current)
+		current = nil
+	}
+	return memoryErr
 }

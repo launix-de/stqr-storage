@@ -247,8 +247,11 @@ func TestReplicaReadersContinueWhilePrepareStreamsPayload(t *testing.T) {
 	}()
 	select {
 	case err := <-writer:
-		t.Fatalf("blocking writer did not wait for private payload staging: %v", err)
-	case <-time.After(30 * time.Millisecond):
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("independent writer waited for private payload receive")
 	}
 	release.Do(func() { close(reader.release) })
 	select {
@@ -259,7 +262,6 @@ func TestReplicaReadersContinueWhilePrepareStreamsPayload(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("prepare did not finish")
 	}
-	awaitCheckpointTest(t, writer)
 	mustGet(t, v, testKey(2), []byte("independent"))
 	mustGet(t, v, k, []byte("committed"))
 }

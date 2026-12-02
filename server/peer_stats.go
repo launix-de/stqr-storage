@@ -3,7 +3,10 @@ package server
 
 import (
 	"context"
+	"github.com/launix-de/stqr-storage/internal/memorybudget"
 	"sort"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/launix-de/stqr-storage/client"
@@ -18,51 +21,155 @@ type peerObservation struct {
 	snapshot   *client.StatsSnapshot
 	lastSeen   time.Time
 	online     bool
+	owner      *peerStatsOwner
+	memory     *memorybudget.Credit
+	workerDone bool
 }
 
 // startPeerObservation owns consumption of this peer's telemetry push stream.
 // It may be reattached after reconnect. An obsolete observer cannot overwrite
 // the snapshot or offline status of a newer connection.
+// A cache image and every planner pin share one owner. Dropping cache base
+// ownership never refunds vectors/strings while a borrowed projection survives.
+type peerStatsOwner struct {
+	mu     sync.Mutex
+	refs   uint64
+	finish func()
+}
+
+func newPeerStatsOwner(finish func()) *peerStatsOwner {
+	return &peerStatsOwner{refs: 1, finish: finish}
+}
+func (o *peerStatsOwner) retain() func() {
+	o.mu.Lock()
+	o.refs++
+	o.mu.Unlock()
+	var once sync.Once
+	return func() { once.Do(o.drop) }
+}
+func (o *peerStatsOwner) drop() {
+	o.mu.Lock()
+	o.refs--
+	last := o.refs == 0
+	finish := o.finish
+	if last {
+		o.finish = nil
+	}
+	o.mu.Unlock()
+	if last && finish != nil {
+		finish()
+	}
+}
+
+// Caller holds peerStatsMu while obtaining a pin. Its descriptor is part of the
+// caller's projection/catalog budget. Manually injected test images are owned
+// by their test caller and therefore have no cache credit to pin.
+func (o *peerObservation) retainSnapshot() func() {
+	if o == nil || o.owner == nil {
+		return func() {}
+	}
+	return o.owner.retain()
+}
+
 func (s *Server) startPeerObservation(p *peerConnection) error {
+	memory, ok := s.reserveControlAdmission(512)
+	if !ok {
+		return fail(503, "peer telemetry descriptor memory is busy")
+	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.closed || p.server != s || p.Node == (client.ID{}) || p.ctx.Err() != nil {
+		s.mu.Unlock()
+		memory.Release()
 		return fail(503, "peer is not connected")
 	}
+	// Close cannot begin Wait before this registration. Do NOT retain s.mu
+	// underneath peerStatsMu: replay encoders may borrow stats then read config.
+	s.workers.Add(1)
+	s.mu.Unlock()
 	s.peerStatsMu.Lock()
-	defer s.peerStatsMu.Unlock()
+	reject := func(err error) error { s.peerStatsMu.Unlock(); s.workers.Done(); memory.Release(); return err }
+	if p.ctx.Err() != nil {
+		return reject(fail(503, "peer is not connected"))
+	}
 	if s.peerStats == nil {
 		s.peerStats = make(map[client.ID]*peerObservation)
 	}
 	prior := s.peerStats[p.Node]
 	if prior != nil && prior.online && prior.connection != p && prior.connection.ctx.Err() == nil {
-		return fail(409, "peer already has a telemetry connection")
+		return reject(fail(409, "peer already has a telemetry connection"))
 	}
 	if prior != nil && prior.connection == p {
-		return fail(409, "peer telemetry already started")
+		return reject(fail(409, "peer telemetry already started"))
 	}
 	if prior == nil && len(s.peerStats) >= 10000 {
-		return fail(507, "peer telemetry source budget exhausted")
+		return reject(fail(507, "peer telemetry source budget exhausted"))
 	}
-	observation := &peerObservation{connection: p, online: true}
+	observation := &peerObservation{connection: p, online: true, memory: memory}
 	if prior != nil {
-		observation.snapshot, observation.lastSeen = prior.snapshot, prior.lastSeen
+		observation.snapshot, observation.lastSeen, observation.owner = prior.snapshot, prior.lastSeen, prior.owner
+		prior.snapshot, prior.owner = nil, nil
+		if prior.workerDone && prior.memory != nil {
+			prior.memory.Release()
+			prior.memory = nil
+		}
 	}
 	s.peerStats[p.Node] = observation
-	s.workers.Add(1)
+	s.peerStatsMu.Unlock()
 	go func() {
 		defer s.workers.Done()
 		defer func() {
 			p.close()
 			s.peerStatsMu.Lock()
+			observation.workerDone = true
 			if s.peerStats[p.Node] == observation {
 				observation.online = false
+			} else if observation.memory != nil {
+				observation.memory.Release()
+				observation.memory = nil
 			}
 			s.peerStatsMu.Unlock()
 		}()
 		s.observePeer(p, observation)
 	}()
 	return nil
+}
+
+// Snapshot completion transfers the entire decode scope into cache ownership.
+// Return a pin for processing/encoding outside the peer map lock.
+func (s *Server) replacePeerSnapshot(node client.ID, observation *peerObservation, snapshot *client.StatsSnapshot, finish func()) (func(), bool) {
+	owner := newPeerStatsOwner(finish)
+	s.peerStatsMu.Lock()
+	if s.peerStats[node] != observation {
+		s.peerStatsMu.Unlock()
+		owner.drop()
+		return nil, false
+	}
+	old := observation.owner
+	observation.snapshot, observation.owner, observation.lastSeen = snapshot, owner, time.Now()
+	pin := owner.retain()
+	s.peerStatsMu.Unlock()
+	if old != nil {
+		old.drop()
+	}
+	return pin, true
+}
+
+func (s *Server) closePeerStats() {
+	s.peerStatsMu.Lock()
+	for _, observation := range s.peerStats {
+		if observation.owner != nil {
+			observation.owner.drop()
+			observation.owner = nil
+		}
+		observation.snapshot = nil
+		observation.online = false
+		if observation.workerDone && observation.memory != nil {
+			observation.memory.Release()
+			observation.memory = nil
+		}
+	}
+	s.peerStats = nil
+	s.peerStatsMu.Unlock()
 }
 
 func (s *Server) observePeer(p *peerConnection, observation *peerObservation) {
@@ -86,55 +193,94 @@ func (s *Server) observePeer(p *peerConnection, observation *peerObservation) {
 	if d.ID() != sub || d.Done() != nil {
 		return
 	}
-	assembler := client.NewStatsAssembler(1)
+	assemblyContext, closeAssembly, err := s.withNodeMemory(p.ctx)
+	if err != nil {
+		return
+	}
+	defer closeAssembly()
+	assembler := client.NewOwnedStatsAssembler(1,
+		func(n uint64) (func(), error) { return reserveHTTPMetadata(assemblyContext, n) },
+		func(n uint64) (func(), error) {
+			// One owner scope per decoded image, independent of the transport scope.
+			ctx, closeImage, err := s.withNodeMemory(p.ctx)
+			if err != nil {
+				return nil, err
+			}
+			release, err := reserveHTTPMetadata(ctx, n)
+			if err != nil {
+				closeImage()
+				return nil, err
+			}
+			return func() { release(); closeImage() }, nil
+		})
+	defer assembler.Close()
 	for {
-		m, err := p.nextPush(p.ctx)
-		if err != nil || m.Opcode != client.StatsSnapshotMessage {
+		m, releaseFrame, err := p.nextPushOwned(p.ctx)
+		if err != nil {
+			return
+		}
+		if m.Opcode != client.StatsSnapshotMessage {
+			releaseFrame()
 			return
 		}
 		id, part, err := client.DecodeStatsPush(m.Body)
 		if err != nil || id != sub || part.Source != p.Node {
+			releaseFrame()
 			return
 		}
-		snapshot, err := assembler.Add(part)
+		owned, err := assembler.AddOwned(part)
+		releaseFrame()
 		if err != nil {
 			return
 		}
-		if snapshot == nil {
+		if owned == nil {
 			continue
 		}
-		s.peerStatsMu.Lock()
-		current := s.peerStats[p.Node] == observation
-		if current {
-			observation.snapshot = snapshot
-			observation.lastSeen = time.Now()
-		}
-		s.peerStatsMu.Unlock()
+		pin, current := s.replacePeerSnapshot(p.Node, observation, &owned.Snapshot, owned.Close)
 		if !current {
 			return
 		}
-		// As before, this planner applies its local configuration to peer
-		// counters; the peer's dashboard retains its own weekly measurements.
-		s.statistics.observePeer(*snapshot, s.placementStatsHalfLife())
-		s.broadcastStats(*snapshot)
+		s.statistics.observePeer(owned.Snapshot, s.placementStatsHalfLife())
+		s.broadcastStats(owned.Snapshot)
+		pin()
 	}
 }
 
-func (s *Server) statsSnapshots(f client.StatsFilter) []client.StatsSnapshot {
-	var snapshots []client.StatsSnapshot
-	local := s.latest.Load()
-	if local != nil && matches(f.Nodes, local.Node) {
-		snapshots = append(snapshots, *local)
-	}
+// The callback borrows images only through encoding/scalar projection. It must
+// not retain any referenced vectors/strings or perform network I/O. Planner
+// consumers needing longer lifetimes use observation.retainSnapshot instead.
+func (s *Server) withStatsSnapshots(f client.StatsFilter, consume func(client.StatsSnapshot)) {
+	s.withLatestStats(func(snapshot *client.StatsSnapshot) {
+		if snapshot != nil && matches(f.Nodes, snapshot.Node) {
+			consume(*snapshot)
+		}
+	})
 	if f.Scope == 1 {
 		s.peerStatsMu.RLock()
+		defer s.peerStatsMu.RUnlock()
 		for _, observation := range s.peerStats {
 			if snapshot := observation.snapshot; snapshot != nil && matches(f.Nodes, snapshot.Node) {
-				snapshots = append(snapshots, *snapshot)
+				consume(*snapshot)
 			}
 		}
-		s.peerStatsMu.RUnlock()
 	}
+}
+
+// Compatibility/test helper returning independent caller-owned values. Serving
+// subscriptions use withStatsSnapshots so no shallow slice escapes cache credit.
+
+func (s *Server) statsSnapshots(f client.StatsFilter) []client.StatsSnapshot {
+	var snapshots []client.StatsSnapshot
+	s.withStatsSnapshots(f, func(snapshot client.StatsSnapshot) {
+		copy := snapshot
+		copy.Volumes = append([]client.VolumeStats(nil), snapshot.Volumes...)
+		for i := range copy.Volumes {
+			copy.Volumes[i].Path = strings.Clone(copy.Volumes[i].Path)
+		}
+		copy.Buckets = append([]client.BucketStats(nil), snapshot.Buckets...)
+		copy.Ranges = append([]client.RangeStats(nil), snapshot.Ranges...)
+		snapshots = append(snapshots, copy)
+	})
 	sort.Slice(snapshots, func(i, j int) bool { return snapshots[i].Node.String() < snapshots[j].Node.String() })
 	return snapshots
 }

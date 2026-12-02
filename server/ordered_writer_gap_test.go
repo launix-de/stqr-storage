@@ -21,7 +21,10 @@ func writerMemoryCreditSource(t *testing.T) string {
 	if start < 0 || end <= start {
 		t.Fatal("actual memory credit boundary missing")
 	}
-	return source[start:end]
+	// The scheduler harness has no node budget: all fixture notices supply a
+	// nil node credit. Keep the actual session-counter/release algorithm and
+	// replace only its opaque external credit dependency with a local stub.
+	return strings.ReplaceAll(source[start:end], "memorybudget.Credit", "writerNodeCredit")
 }
 
 // Compile the actual sole-writer and mailbox code with deterministic gates at
@@ -108,6 +111,11 @@ const writerGapTypes = `package main
 import("fmt";"os";"sync";"sync/atomic";"time";"github.com/gorilla/websocket";"github.com/launix-de/stqr-storage/client")
 const maxSessionObjectSubscriptions=2048
 var _=websocket.BinaryMessage
+type writerNodeCredit struct{}
+func(*writerNodeCredit)Release(){panic("unexpected node credit in scheduler-only harness")}
+func(*wsSession)clearTelemetryMemory(){}
+func(*wsSession)releaseQueuedOutputMemory(){}
+func(*wsSession)releaseOutputMemory([]byte){}
 type fakeConn struct { sent chan []byte }
 func(c *fakeConn)SetWriteDeadline(time.Time)error{return nil}
 func(c *fakeConn)WriteMessage(_ int,b []byte)error{c.sent<-b;return nil}

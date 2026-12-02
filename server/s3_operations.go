@@ -2,6 +2,8 @@
 package server
 
 import (
+	"bytes"
+	"context"
 	"encoding/xml"
 	"errors"
 	"io"
@@ -25,9 +27,69 @@ func s3ReadXML(r *http.Request, dst any, limit int64) error {
 	if r.ContentLength > limit {
 		return client.ErrRange
 	}
-	d := xml.NewDecoder(io.LimitReader(r.Body, limit+1))
-	if e := d.Decode(dst); e != nil {
-		return e
+	raw, release, err := s3ReadMetadataBody(r.Context(), r.Body, limit)
+	if err != nil {
+		return err
+	}
+	defer release()
+	// Attribute vectors are bounded BEFORE invoking stdlib. Credit its text
+	// buffer/copy peak and bounded token/name scratch proportionally to this body.
+	if err := s3XMLMarkupBound(raw); err != nil {
+		return err
+	}
+	scratch, err := reserveHTTPMetadata(r.Context(), uint64(len(raw))*4+8192)
+	if err != nil {
+		return err
+	}
+	d := xml.NewDecoder(bytes.NewReader(raw))
+	depth, objects, parts, tags := 0, 0, 0, 0
+	cost := uint64(512 + 2*len(raw))
+	for {
+		token, e := d.Token()
+		if e == io.EOF {
+			break
+		}
+		if e != nil {
+			scratch()
+			return e
+		}
+		switch token := token.(type) {
+		case xml.StartElement:
+			depth++
+			if depth > 64 {
+				scratch()
+				return client.ErrRange
+			}
+			switch token.Name.Local {
+			case "Object":
+				objects++
+			case "Part":
+				parts++
+			case "Tag":
+				tags++
+			}
+			if objects > 1000 || parts > 10000 || tags > 10 || len(token.Attr) > 64 {
+				scratch()
+				return client.ErrRange
+			}
+			cost += 256 + uint64(len(token.Attr))*128
+		case xml.EndElement:
+			depth--
+		case xml.CharData:
+			cost += uint64(len(token))
+		}
+	}
+	d = nil
+	scratch()
+	retained, err := reserveHTTPMetadata(r.Context(), cost)
+	if err != nil {
+		return err
+	}
+	// The HTTP scope, rather than this parser stack frame, owns decoded data.
+	d = xml.NewDecoder(bytes.NewReader(raw))
+	if err := d.Decode(dst); err != nil {
+		retained()
+		return err
 	}
 	for {
 		token, e := d.Token()
@@ -35,13 +97,23 @@ func s3ReadXML(r *http.Request, dst any, limit int64) error {
 			return nil
 		}
 		if e != nil {
+			retained()
 			return e
 		}
 		if text, ok := token.(xml.CharData); !ok || strings.TrimSpace(string(text)) != "" {
+			retained()
 			return client.ErrRange
 		}
 	}
 }
+func s3XMLPressure(w http.ResponseWriter, err error) bool {
+	if err != nil && (statusOf(err) == 503 || errors.Is(err, client.ErrWouldBlock) || errors.Is(err, context.Canceled)) {
+		s3Failure(w, err)
+		return true
+	}
+	return false
+}
+
 func (s *Server) s3ListBuckets(w http.ResponseWriter, r *http.Request, p principal) {
 	if r.Method != "GET" {
 		s3Error(w, 501, "NotImplemented", "Unsupported service operation")
@@ -109,6 +181,9 @@ func (s *Server) s3DeleteObjects(w http.ResponseWriter, r *http.Request, api *cl
 		Quiet bool
 	}
 	if e := s3ReadXML(r, &request, 2<<20); e != nil || len(request.Objects) == 0 || len(request.Objects) > 1000 {
+		if s3XMLPressure(w, e) {
+			return
+		}
 		s3Error(w, 400, "MalformedXML", "Delete requires 1 to 1000 keys")
 		return
 	}
@@ -234,25 +309,25 @@ func (s *Server) s3Copy(w http.ResponseWriter, r *http.Request, p principal, des
 			s3Error(w, 400, "EntityTooLarge", "Use multipart copy above 5 GiB")
 			return
 		}
-		snapshot, e := s3Temp("stqr-s3-copy-*")
-		if e != nil {
-			s3Failure(w, e)
-			return
-		}
-		e = source.ReadTo(r.Context(), o, off, n, snapshot)
-		if errors.Is(e, client.ErrPrecondition) {
-			snapshot.Close()
-			continue
-		}
-		if e != nil {
-			snapshot.Close()
-			s3Failure(w, e)
-			return
-		}
-		snapshot.Seek(0, io.SeekStart)
+		snapshot := &s3ConditionalCopySource{ctx: r.Context(), source: source, object: o, offset: off, length: n}
+
 		if upload != "" {
-			partResult, e := dest.UploadPart(r.Context(), upload, part, snapshot, n, client.S3PutOptions{})
+			stage, stageErr := s.stageS3CopyPart(r, dest, upload, snapshot, n, p)
+			if stageErr != nil {
+				var changed *s3CopySourceChanged
+				if errors.As(stageErr, &changed) {
+					continue
+				}
+				s3Failure(w, stageErr)
+				return
+			}
+			partResult, e := dest.UploadPart(r.Context(), upload, part, stage, n, client.S3PutOptions{})
+			stage.Close()
 			snapshot.Close()
+			var changed *s3CopySourceChanged
+			if errors.As(e, &changed) {
+				continue
+			}
 			if e != nil {
 				s3Failure(w, e)
 				return
@@ -303,6 +378,10 @@ func (s *Server) s3Copy(w http.ResponseWriter, r *http.Request, p principal, des
 		}
 		result, e := dest.Put(r.Context(), key, snapshot, n, opt)
 		snapshot.Close()
+		var changed *s3CopySourceChanged
+		if errors.As(e, &changed) {
+			continue
+		}
 		if e != nil {
 			s3Failure(w, e)
 			return
@@ -341,6 +420,9 @@ func s3EmptyTagging(w http.ResponseWriter, r *http.Request, api *client.S3, key 
 			Tags    []struct{ Key, Value string } `xml:"TagSet>Tag"`
 		}
 		if e := s3ReadXML(r, &body, 16384); e != nil {
+			if s3XMLPressure(w, e) {
+				return
+			}
 			s3Error(w, 400, "MalformedXML", "Invalid tagging document")
 			return
 		}

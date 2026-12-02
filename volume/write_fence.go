@@ -7,6 +7,9 @@ import "sync"
 // live volume already publishes these bytes; later buffered writes overlay them.
 // Only durability waiters wait for I/O. No disk format or object version is added.
 type writeFence struct {
+	nextRead *publishedRead
+	root     *immutablePages
+
 	group    *deferredGroup
 	image    *transaction
 	reserved []allocation
@@ -90,14 +93,56 @@ func (v *Volume) runFence(f *writeFence, ioView *Volume, run func() error) (err 
 	// the sidecar for this checkpoint. Encoding/cache failures are advisory.
 	cacheGeneration := v.sb.Generation
 	cachePath, cacheData, _ := v.encodeAccountingCheckpointCacheLocked()
+	if f.group != nil {
+		f.root = pageRetain(f.group.store.root)
+	}
+	if f.image != nil {
+		for _, guard := range f.image.pageGuards {
+			guard.Close()
+		}
+		f.image.pageGuards = nil
+	}
+	if f.image != nil && f.image.pageGuard != nil {
+		f.image.pageGuard.Close()
+		f.image.pageGuard = nil
+	}
 	v.fence, v.checkpointing = f, true
+	ownGuard := v.operationGuard
+	ownMetadata := v.metadataLease
+	v.metadataLease = nil
+	v.operationGuard = nil
 	completed := false
+	pinCut := v.readPins.cut()
+	var physicalWrites []allocation
+	if f.group != nil {
+		for off, flag := range f.group.store.flags {
+			if flag != dirtyDirect {
+				physicalWrites = append(physicalWrites, allocation{off, PageSize, false})
+			}
+		}
+	} else if f.image != nil {
+		for off := range f.image.pages {
+			physicalWrites = append(physicalWrites, allocation{off, PageSize, false})
+		}
+		for off := range f.image.spilled {
+			physicalWrites = append(physicalWrites, allocation{off, PageSize, false})
+		}
+	}
+	cut := uint64(0)
+	if current := v.publishedRead.Load(); current != nil {
+		cut = current.epoch
+	}
+	oldLookups := v.lookupEpochs.before(cut)
 	v.mu.Unlock()
 	defer func() {
 		v.mu.Lock()
+		v.operationGuard = ownGuard
+		v.metadataLease = ownMetadata
 		if f.group != nil {
 			f.group.store.close()
 		}
+		pageRelease(f.root)
+		f.root = nil
 		v.fence, v.checkpointing = nil, false
 		if !completed {
 			v.invalidateKeyMembership()
@@ -111,8 +156,20 @@ func (v *Volume) runFence(f *writeFence, ioView *Volume, run func() error) (err 
 		} else {
 			v.durableGeneration = max(v.durableGeneration, ioView.durableGeneration)
 		}
+		v.publishRead(f.nextRead)
+		f.nextRead = nil
 		v.prepareCond.Broadcast()
 	}()
+	for _, done := range oldLookups {
+		<-done
+	}
+	changed, compareErr := v.changedPinnedWrites(pinCut, f.root, physicalWrites)
+	if compareErr != nil {
+		err = compareErr
+		completed = true
+		return err
+	}
+	v.readPins.waitOverlaps(pinCut, changed)
 	err = run()
 	completed = true
 	if err == nil && ioView.durableGeneration >= cacheGeneration {
@@ -162,6 +219,70 @@ func (v *Volume) checkpointLockedThrough(generation uint64) error {
 			return err
 		}
 		if err := v.flushDeferred(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Metadata remains available while management waits for borrowed mappings.
+// A maintenance/closing owner excludes new pins before using this barrier.
+func (v *Volume) waitReadPinsLocked() {
+	cut := v.readPins.cut()
+	payloadCut := v.payloads.cut()
+	v.mu.Unlock()
+	v.readPins.wait(cut)
+	v.payloads.wait(payloadCut)
+	v.mu.Lock()
+}
+
+// prepareFenceRoot charges and freezes every private image before its metadata
+// cut can become visible. Failure cannot publish a partially budgeted state.
+func (v *Volume) prepareFenceRoot(f *writeFence) error {
+	if f.nextRead == nil {
+		var err error
+		f.nextRead, err = v.newPublishedRead()
+		if err != nil {
+			return err
+		}
+	}
+	if f.image == nil {
+		return nil
+	}
+	install := func(off uint64, page []byte) error {
+		var owner *retainedPage
+		if f.image.acceptedPages != nil {
+			if node := pageLookupNode(f.image.acceptedPages.root, off); node != nil && len(node.page) > 0 && &node.page[0] == &page[0] {
+				owner = node.owner
+			}
+		}
+		next, err := pageSetBudget(f.root, off, page, dirtyProtected, owner, v.memoryBudget.Load())
+		if err != nil {
+			return err
+		}
+		pageRelease(f.root)
+		f.root = next
+		return nil
+	}
+	for off, page := range f.image.pages {
+		if err := install(off, page); err != nil {
+			pageRelease(f.root)
+			f.root = nil
+			f.nextRead.release()
+			f.nextRead = nil
+			return err
+		}
+	}
+	for off := range f.image.spilled {
+		page, err := f.image.page(off)
+		if err == nil {
+			err = install(off, page)
+		}
+		if err != nil {
+			pageRelease(f.root)
+			f.root = nil
+			f.nextRead.release()
+			f.nextRead = nil
 			return err
 		}
 	}

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/launix-de/stqr-storage/client"
+	"github.com/launix-de/stqr-storage/internal/stripelock"
 	"github.com/launix-de/stqr-storage/volume"
 )
 
@@ -72,7 +73,7 @@ func TestReferenceSharedAdmissionColdCloneDoesNotBlockIndependentVolume(t *testi
 		t.Fatal("unknown usage was invented or admission untracked", admissions, tickets, reserved, valid)
 	}
 	s.parallelQuota.mu.Lock()
-	ticket := s.parallelQuota.slots[va.Identity().VolumeID]
+	ticket := onlyQuotaTicketForVolume(&s.parallelQuota, va.Identity().VolumeID)
 	s.parallelQuota.mu.Unlock()
 	if ticket == nil || ticket.kind != mutationPhysicalOnlyQuota {
 		t.Fatal("missing independent physical admission ticket")
@@ -90,7 +91,7 @@ func TestReferenceSharedAdmissionColdCloneDoesNotBlockIndependentVolume(t *testi
 
 	// Shared admission still pins configuration/placement for the whole operation.
 	admin := make(chan struct{})
-	go func() { s.opMu.Lock(); s.opMu.Unlock(); close(admin) }()
+	go func() { id := a.ID(); g := stripelock.Lock(stripelock.Identity(id[:])); g.Close(); close(admin) }()
 	select {
 	case <-admin:
 		t.Fatal("exclusive admin crossed reference publisher")
@@ -130,6 +131,11 @@ func TestReferenceSharedAdmissionKnownUsageAndFailureSettlement(t *testing.T) {
 			old := []byte("old")
 			if _, err := a.Put(context.Background(), p, root, old, parallelOpts()); err != nil {
 				t.Fatal(err)
+			}
+			if !cold {
+				if _, e := a.primeLogicalUsage(); e != nil {
+					t.Fatal("known scalar fixture", e)
+				}
 			}
 			restore := referenceAdmissionLink(a, b)
 			defer restore()
@@ -228,7 +234,7 @@ func TestReferenceSharedAdmissionStillUsesPhysicalGuaranteeAdmission(t *testing.
 			return reserve, err
 		}
 		s.parallelQuota.mu.Lock()
-		ticket := s.parallelQuota.slots[va.Identity().VolumeID]
+		ticket := s.parallelQuota.slots[change.AdmissionTag]
 		s.parallelQuota.mu.Unlock()
 		if ticket == nil || ticket.kind != mutationPhysicalOnlyQuota {
 			return 0, errors.New("physical-only mutation bypassed quota ticket")

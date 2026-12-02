@@ -2,8 +2,10 @@
 package server
 
 import (
+	"context"
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
+	"reflect"
 )
 
 // Existing heartbeat BucketStats carry maintained counters, not an additional
@@ -11,18 +13,43 @@ import (
 // required: images are atomically published and immutable; traffic reads use
 // bucketMu plus atomic counters. Never acquire a Volume lock on this path.
 func (s *Server) collectQuotaStats(snap *client.StatsSnapshot, filter client.StatsFilter) {
+	_ = s.collectQuotaStatsMetadata(nil, snap, filter)
+}
+func (s *Server) collectQuotaStatsMetadata(ctx context.Context, snap *client.StatsSnapshot, filter client.StatsFilter) error {
 	// Cold usage is unknown, never an empty bucket or spendable allowance.
 	if s.storageWarming.Load() {
-		return
+		return nil
 	}
 	image := s.quotaUsage.Load()
 	view := s.currentSystem.Load()
 	policies := s.quotaPolicies.Load()
 	if policies == nil {
-		return
+		return nil
 	}
 	if image == nil {
 		image = &quotaUsageImage{}
+	}
+	var count uint64
+	for _, values := range image.volumes {
+		count += uint64(len(values))
+	}
+	reservedCount := 0
+	if view != nil {
+		reservedCount = len(view.manifest.QuotaReserves)
+	}
+	mapRelease, err := s.metadataScratch(ctx, count*160+uint64(reservedCount)*96+256)
+	if err != nil {
+		return err
+	}
+	defer mapRelease()
+	capacity := len(snap.Buckets) + len(policies.descriptions)
+	if cap(snap.Buckets) < capacity {
+		if err := s.metadataProjection(ctx, uint64(capacity)*uint64(reflect.TypeFor[client.BucketStats]().Size())+128); err != nil {
+			return err
+		}
+		next := make([]client.BucketStats, len(snap.Buckets), capacity)
+		copy(next, snap.Buckets)
+		snap.Buckets = next
 	}
 	usage := make(map[volume.ID]volume.BucketStorage)
 	for _, values := range image.volumes {
@@ -62,31 +89,34 @@ func (s *Server) collectQuotaStats(snap *client.StatsSnapshot, filter client.Sta
 		s.bucketMu.RUnlock()
 		snap.Buckets = append(snap.Buckets, client.BucketStats{ID: client.ID(id), IO: traffic, Accounting: accounting, Strategy: uint8(bucketClass(p)), LogicalBytes: u.Logical, AttributedPhysical: u.Physical, ObjectCount: u.Objects, Guaranteed: p.Limits.Guaranteed, Absolute: p.Limits.Absolute, AbsoluteUnlimited: p.Limits.Unlimited, GuaranteedReservedPhysical: reserved[client.ID(id)]})
 	}
+	return nil
 }
 
 // A missing/stale member image is unknown, never a fabricated zero. These are
 // advisory diagnostics; READY and mutation admission always use local proofs.
 func (s *Server) addQuotaDiagnostics(entry *bucketListEntry) {
+	s.withLatestStats(func(local *client.StatsSnapshot) { s.addQuotaDiagnosticsFrom(entry, local) })
+}
+func (s *Server) addQuotaDiagnosticsFrom(entry *bucketListEntry, local *client.StatsSnapshot) {
 	p := entry.Policy
 	if p.Limits.Guaranteed == 0 {
 		return
 	}
 	view := s.currentSystem.Load()
-	local := s.latest.Load()
 	if view == nil || local == nil {
 		return
 	}
-	images := map[client.ID]*client.StatsSnapshot{local.Node: local}
 	s.peerStatsMu.RLock()
-	for id, o := range s.peerStats {
-		if o.snapshot != nil {
-			images[id] = o.snapshot
-		}
-	}
-	s.peerStatsMu.RUnlock()
+	defer s.peerStatsMu.RUnlock()
 	var logical, reserved uint64
 	for _, m := range view.manifest.Membership.Members {
-		image := images[m.ID]
+		var image *client.StatsSnapshot
+		if m.ID == local.Node {
+			image = local
+		}
+		if peer := s.peerStats[m.ID]; peer != nil && peer.snapshot != nil {
+			image = peer.snapshot
+		}
 		if image == nil || image.MembershipEpoch != view.manifest.Membership.Epoch {
 			return
 		}

@@ -72,8 +72,12 @@ func TestReadViewPackedCompressedPartialChunkMemory(t *testing.T) {
 	v, _ := memoryVolume(t, 8<<20)
 	key := testKey(1)
 	want := bytes.Repeat([]byte("p"), BlockSize)
-	if _, err := testPut(v, key, want, Options{Compression: Codec(Gzip)}); err != nil {
-		t.Fatal(err)
+	// Explicit legacy packed fixture; ordinary new PUTs use direct final chunks.
+	v.mu.Lock()
+	_, fixtureErr := v.mutateWithRetryLocked(opPut, key, 0, uint64(len(want)), bytes.NewReader(want), nil, Options{Compression: Codec(Gzip)})
+	v.mu.Unlock()
+	if fixtureErr != nil {
+		t.Fatal(fixtureErr)
 	}
 	object, err := v.loadObject(key)
 	if err != nil {

@@ -3,6 +3,7 @@ package volume
 
 import (
 	"errors"
+	"github.com/launix-de/stqr-storage/internal/memorybudget"
 	"sort"
 )
 
@@ -15,6 +16,9 @@ import (
 // Owning Volume/transaction locking serializes puts; immutable checkpoint views
 // permit concurrent gets/iteration. Returned pages are immutable after publish.
 type dirtyStore struct {
+	root *immutablePages
+	pool *memorybudget.Pool
+
 	pages  map[uint64][]byte // nil for direct (flag 3) pages
 	flags  map[uint64]byte
 	limit  int // RAM pages; direct addresses are not counted
@@ -43,6 +47,8 @@ func (s *dirtyStore) close() {
 	}
 	s.closed = true
 	s.pages, s.flags = nil, nil
+	pageRelease(s.root)
+	s.root = nil
 }
 func (s *dirtyStore) usable() error {
 	if s.closed {
@@ -75,6 +81,9 @@ func (s *dirtyStore) get(off uint64) ([]byte, bool, error) {
 // A flag is fixed by this group's baseline: free pages (1, 3) may switch
 // between retained and direct, protected pages never change their class.
 func (s *dirtyStore) put(off uint64, p []byte, flag byte) (resultErr error) {
+	return s.putShared(off, p, flag, nil)
+}
+func (s *dirtyStore) putShared(off uint64, p []byte, flag byte, owner *retainedPage) (resultErr error) {
 	if err := s.usable(); err != nil {
 		return err
 	}
@@ -94,6 +103,10 @@ func (s *dirtyStore) put(off uint64, p []byte, flag byte) (resultErr error) {
 	if p != nil && !had && s.held >= s.limit {
 		return ErrBusy
 	}
+	next, err := pageSetBudget(s.root, off, p, flag, owner, s.pool)
+	if err != nil {
+		return err
+	}
 	if prior == 0 {
 		s.count++
 	}
@@ -102,6 +115,9 @@ func (s *dirtyStore) put(off uint64, p []byte, flag byte) (resultErr error) {
 	} else if p == nil && had {
 		s.held--
 	}
+	old := s.root
+	s.root = next
+	pageRelease(old)
 	s.pages[off], s.flags[off] = p, flag
 	return nil
 }
@@ -118,9 +134,16 @@ func (s *dirtyStore) forget(off uint64) error {
 	case 0, dirtyProtected:
 		return nil
 	}
+	next, err := pageDeleteBudget(s.root, off, s.pool)
+	if err != nil {
+		return err
+	}
 	if s.pages[off] != nil {
 		s.held--
 	}
+	old := s.root
+	s.root = next
+	pageRelease(old)
 	delete(s.pages, off)
 	delete(s.flags, off)
 	s.count--

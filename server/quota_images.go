@@ -21,12 +21,16 @@ type quotaPolicyImage struct {
 }
 
 func (s *Server) publishQuotaUsage(id volume.ID, usage []volume.BucketStorage, all []volume.BucketStorage) {
+	s.publishQuotaUsageSnapshot(id, volume.StorageSnapshot{Owned: usage, All: all})
+}
+func (s *Server) publishQuotaUsageSnapshot(id volume.ID, snapshot volume.StorageSnapshot) {
+	usage, all := snapshot.Owned, snapshot.All
 	q := &s.parallelQuota
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	// Convert exactly this publication's reservations into committed usage in
 	// one critical section. Other volumes cannot see both or neither charge.
-	if t := q.slots[id]; t != nil {
+	if t := q.slots[snapshot.AdmissionTag]; snapshot.AdmissionTag != 0 && t != nil && !t.finished && t.volume == id {
 		q.releasePhysicalLocked(t)
 	}
 	if charges := q.quarantine[id]; charges != nil {
@@ -37,6 +41,7 @@ func (s *Server) publishQuotaUsage(id volume.ID, usage []volume.BucketStorage, a
 			}
 		}
 		delete(q.quarantine, id)
+		q.releaseQuarantineMemoryLocked(id)
 	}
 	for {
 		prior := s.quotaUsage.Load()

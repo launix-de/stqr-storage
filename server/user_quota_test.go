@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/launix-de/stqr-storage/client"
+	"github.com/launix-de/stqr-storage/internal/stripelock"
 	"github.com/launix-de/stqr-storage/volume"
 	"net/http/httptest"
 	"os"
@@ -219,7 +220,14 @@ func TestUserQuotaParallelIndependentVolumes(t *testing.T) {
 		t.Fatalf("in-flight account growth was spendable: %v", err)
 	}
 	admin := make(chan struct{})
-	go func() { s.opMu.Lock(); s.opMu.Unlock(); close(admin) }()
+	ownerID := newVolumeID(owner.User.ID)
+	go func() {
+		// Quota/identity edits fence this actor in the shared pool. The node
+		// planner mutex intentionally no longer serializes payload requests.
+		guard := stripelock.Lock(stripelock.Identity(ownerID[:]))
+		guard.Close()
+		close(admin)
+	}()
 	select {
 	case <-admin:
 		t.Fatal("admin freeze passed active writer")

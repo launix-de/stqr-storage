@@ -64,10 +64,15 @@ func TestRangePUTCompressedChunksKeepUnchangedPayload(t *testing.T) {
 				t.Fatal(err)
 			}
 			old, _ := v.loadObject(key)
-			s := old.Spans[0]
-			table := make([]byte, 8+3*32)
-			v.readBytes(table, s.Location)
-			unchanged := []uint64{s.Location + diskOrder.Uint64(table[8:]), s.Location + diskOrder.Uint64(table[8+2*32:])}
+			unchanged := []uint64{old.Spans[0].Location, old.Spans[len(old.Spans)-1].Location}
+			if !old.Spans[0].Direct { // Legacy packed chunk-table fixture.
+				s := old.Spans[0]
+				table := make([]byte, 8+3*32)
+				if err := v.readBytes(table, s.Location); err != nil {
+					t.Fatal(err)
+				}
+				unchanged = []uint64{s.Location + diskOrder.Uint64(table[8:]), s.Location + diskOrder.Uint64(table[8+2*32:])}
+			}
 			update := []byte("changed")
 			if _, err := testPutRange(v, key, BlockSize+31, update, Options{}); err != nil {
 				t.Fatal(err)

@@ -2,7 +2,9 @@
 package server
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -13,8 +15,8 @@ import (
 )
 
 // A foreground accepted write can lose the metadata TryLock while an explicit
-// checkpoint has released that lock for physical I/O. Releasing the reader must
-// let the write publish in the next overlay, without releasing the I/O fence.
+// checkpoint has released that lock for physical I/O. Releasing the actual
+// metadata observer must admit the next overlay without releasing the I/O fence.
 func TestAcceptedMutationMetadataContentionDoesNotWaitForCheckpoint(t *testing.T) {
 	s := startDaemonTestNode(t, filepath.Join(t.TempDir(), "node.yaml"), nil, false).node
 	addTestVolume(t, s, "buffered-contention", "hdd", 32<<20)
@@ -29,6 +31,20 @@ func TestAcceptedMutationMetadataContentionDoesNotWaitForCheckpoint(t *testing.T
 	}
 	if _, err := b.Put(ctx, p, id, []byte("before"), volume.Options{RequestID: volume.ID(client.NewRequestID()), Accepted: true}); err != nil {
 		t.Fatal(err)
+	}
+	// The IO wrapper replaces a store outside AddVolume. Refresh its real
+	// accounting/admission hook after the bucket fixture's administrative setup.
+	if err := s.installQuotaVolumeProtectionLocked(v); err != nil {
+		t.Fatal("warm quota protection", err)
+	}
+	opt := volume.Options{RequestID: volume.ID(client.NewRequestID()), Accepted: true}
+	warm, err := acquireObjectAdmission(ctx, b, p, id, opt.RequestID, true, nil)
+	if err != nil {
+		t.Fatal("warm object admission", err)
+	}
+	warm.Close()
+	if !v.AccountingReady() || !s.quotaVolumeHooked(v.Identity().VolumeID, v) {
+		t.Fatalf("fixture did not warm real native quota admission: ready=%v hooked=%v", v.AccountingReady(), s.quotaVolumeHooked(v.Identity().VolumeID, v))
 	}
 	generation := connectionTestPut(t, v, volume.Key{Bucket: b.ID(), Object: volume.ObjectID{18}}, "cut")
 	entered, release := make(chan struct{}), make(chan struct{})
@@ -46,31 +62,43 @@ func TestAcceptedMutationMetadataContentionDoesNotWaitForCheckpoint(t *testing.T
 	case <-time.After(2 * time.Second):
 		t.Fatal("checkpoint did not enter controlled I/O")
 	}
-	reader, err := v.Open(false)
-	if err != nil {
-		t.Fatal(err)
+	barrier := holdNativeMetadata(t, s, v)
+	defer barrier.Close()
+	payload := bytes.NewReader([]byte("after"))
+	first := make(chan error, 1)
+	go func() {
+		_, err := b.mutateAttempt(ctx, p, id, 0x0102, 0, 5, payload, nil, opt)
+		first <- err
+	}()
+	select {
+	case err := <-first:
+		var metadata *metadataAdmissionWait
+		if !errors.As(err, &metadata) || metadata.volume != v {
+			t.Fatalf("actual metadata pause was not observed: %T %v", err, err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("metadata contention did not return retry token")
 	}
-	defer reader.Close()
+	if payload.Len() != 5 {
+		t.Fatal("metadata rejection consumed PUT bytes", payload.Len())
+	}
+	barrier.Close()
+	before := v.IOStats()
 	done := make(chan error, 1)
 	go func() {
-		_, err := b.Put(ctx, p, id, []byte("after"), volume.Options{RequestID: volume.ID(client.NewRequestID()), Accepted: true})
+		_, err := b.Put(ctx, p, id, []byte("after"), opt)
 		done <- err
 	}()
-	// Read handles may coexist with pre-admission inspection, but prevent the
-	// final exclusive TryOpenBuffered. Leave enough time to encounter contention.
-	select {
-	case err := <-done:
-		t.Fatalf("mutation unexpectedly completed while reader owns metadata: %v", err)
-	case <-time.After(100 * time.Millisecond):
-	}
-	reader.Close()
 	select {
 	case err := <-done:
 		if err != nil {
 			t.Fatal(err)
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatal("accepted mutation waited for physical checkpoint after metadata reader closed")
+		t.Fatal("accepted mutation waited for physical checkpoint after metadata pause released")
+	}
+	if after := v.IOStats(); after.SyncOps != before.SyncOps {
+		t.Fatal("accepted metadata retry added a physical fence", before, after)
 	}
 	select {
 	case err := <-checkpoint:

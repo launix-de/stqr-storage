@@ -5,7 +5,8 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"errors"
-	"io"
+	"github.com/launix-de/stqr-storage/internal/memorybudget"
+	"github.com/launix-de/stqr-storage/internal/stripelock"
 	"slices"
 	"sort"
 )
@@ -15,6 +16,15 @@ type allocation struct {
 	meta   bool
 }
 type transaction struct {
+	prepaid      bool
+	prepaidPages map[uint64]bool
+	pageCredits  map[uint64]*memorybudget.Credit
+	resourceErr  error
+	pageGuards   []*stripelock.Guard
+	admissionTag uint64
+	nextRead     *publishedRead
+	pageGuard    *stripelock.Guard
+
 	v                                *Volume
 	changed                          map[indexKey]bool
 	replaceAccounting                bool
@@ -38,9 +48,25 @@ func (v *Volume) transaction() *transaction {
 	return &transaction{v: v, sb: v.sb, pages: map[uint64][]byte{}}
 }
 
-// Large in-place writes retain dirty page images in a bounded temporary spool,
-// rather than keeping a second object-sized payload in the Go heap.
+// Private transaction images are node-budgeted before allocation. They never
+// spill to an OS file or an unaccounted object-sized RAM buffer.
 func (t *transaction) close() {
+	for _, credit := range t.pageCredits {
+		credit.Release()
+	}
+	t.pageCredits = nil
+	for _, guard := range t.pageGuards {
+		guard.Close()
+	}
+	t.pageGuards = nil
+	if t.nextRead != nil {
+		t.nextRead.release()
+		t.nextRead = nil
+	}
+	if t.pageGuard != nil {
+		t.pageGuard.Close()
+		t.pageGuard = nil
+	}
 	if t.acceptedPages != nil {
 		t.acceptedPages.close()
 		t.acceptedPages = nil
@@ -51,6 +77,9 @@ func (t *transaction) close() {
 	}
 }
 func (t *transaction) page(off uint64) ([]byte, error) {
+	if err := t.reservePage(off); err != nil {
+		return nil, err
+	}
 	if t.acceptedPages != nil {
 		if p, ok, err := t.acceptedPages.get(off); err != nil || ok {
 			if hot := t.pages[off]; hot != nil {
@@ -85,42 +114,35 @@ func (t *transaction) readOnlyPage(off uint64) ([]byte, error) {
 	return t.v.readOnlyPage(off)
 }
 
-func (t *transaction) spillPages() error {
-	if len(t.pages) <= 1024 {
+// reservePage accounts both the owned page and its map/address bookkeeping.
+// A sticky error also protects putNode, whose tree-building interface is void.
+func (t *transaction) reservePage(off uint64) error {
+	if t.resourceErr != nil {
+		return t.resourceErr
+	}
+	if t.prepaid || t.prepaidPages[off] {
 		return nil
 	}
-	if t.v.staging != nil {
-		// Hand owned pages to the private staging layer early: fresh pages go
-		// in place, the rest stay bounded there. Later edits reread them.
-		for off, page := range t.pages {
-			if err := t.v.stageOwnedPage(page, off); err != nil {
-				return err
-			}
-			delete(t.pages, off)
-		}
+	pool := t.v.memoryBudget.Load()
+	if pool == nil {
 		return nil
 	}
-	if t.spool == nil {
-		t.spool = &encodedSpool{}
-		t.spilled = map[uint64]int64{}
+	if _, ok := t.pageCredits[off]; ok {
+		return nil
 	}
-	for off, b := range t.pages {
-		at, ok := t.spilled[off]
-		if ok {
-			if _, e := t.spool.WriteAt(b, at); e != nil {
-				return e
-			}
-		} else {
-			at = t.spool.size
-			if _, e := t.spool.Write(b); e != nil {
-				return e
-			}
-			t.spilled[off] = at
-		}
-		delete(t.pages, off)
+	credit, ok := reserveRetained(pool, PageSize+128)
+	if !ok {
+		t.resourceErr = ErrWritebackPressure
+		return t.resourceErr
 	}
+	if t.pageCredits == nil {
+		t.pageCredits = make(map[uint64]*memorybudget.Credit)
+	}
+	t.pageCredits[off] = credit
 	return nil
 }
+func (t *transaction) spillPages() error { return t.resourceErr }
+
 func overlap(a, b allocation) bool { return a.off < b.off+b.n && b.off < a.off+a.n }
 func (t *transaction) candidate(start, length, n, alignment, minimum uint64) (uint64, bool) {
 	end := start + length
@@ -135,7 +157,7 @@ func (t *transaction) candidate(start, length, n, alignment, minimum uint64) (ui
 		if t.v.fence != nil {
 			fenced = t.v.fence.reserved
 		}
-		for _, list := range [][]allocation{fenced, t.busy, t.retired} {
+		for _, list := range [][]allocation{fenced, t.busy, t.retired, t.v.readPins.ranges(), t.v.payloads.ranges()} {
 			for _, x := range list {
 				if t.reusable.n > 0 && x.off >= t.reusable.off && x.off+x.n <= t.reusable.off+t.reusable.n {
 					continue
@@ -391,7 +413,16 @@ func (v *Volume) readPage(off uint64) ([]byte, error) {
 	}
 	b := make([]byte, PageSize)
 	var e error
-	if v.deferred != nil || v.staging != nil || v.fence != nil {
+	if v.pinnedLayers != nil {
+		for _, root := range v.pinnedLayers {
+			page, _ := pageLookup(root, off)
+			if page != nil {
+				copy(b, page)
+				return b, nil
+			}
+		}
+		e = readFullAt(v.dev, b[:min(uint64(PageSize), v.limit-off)], off)
+	} else if v.deferred != nil || v.staging != nil || v.fence != nil {
 		e = v.readLayer(b[:min(uint64(PageSize), v.limit-off)], off)
 	} else {
 		e = readFullAt(v.dev, b[:min(uint64(PageSize), v.limit-off)], off)
@@ -455,6 +486,9 @@ func (t *transaction) writeBytes(off uint64, b []byte) error {
 			continue
 		}
 		page := off - at
+		if err := t.guardPage(page); err != nil {
+			return err
+		}
 		p := t.pages[page]
 		if p == nil {
 			var e error
@@ -472,6 +506,11 @@ func (t *transaction) writeBytes(off uint64, b []byte) error {
 	return t.spillPages()
 }
 func (t *transaction) patch(off uint64, b []byte) error {
+	for page := off / PageSize * PageSize; page < off+uint64(len(b)); page += PageSize {
+		if err := t.guardPage(page); err != nil {
+			return err
+		}
+	}
 	for len(b) > 0 {
 		page := off / PageSize * PageSize
 		p := t.pages[page]
@@ -494,8 +533,27 @@ func (t *transaction) patch(off uint64, b []byte) error {
 func (t *transaction) commit(useGuaranteed bool) error {
 	return t.commitReserved(useGuaranteed, 0, 0)
 }
-func (t *transaction) commitReserved(useGuaranteed bool, allowance, guaranteedAllowance uint64) error {
+func (t *transaction) commitReserved(useGuaranteed bool, allowance, guaranteedAllowance uint64) (err error) {
+	if t.resourceErr != nil {
+		return t.resourceErr
+	}
+	for off := range t.pages {
+		if err := t.reservePage(off); err != nil {
+			return err
+		}
+	}
+	published := false
+	defer func() {
+		if published && err != nil {
+			err = publicationFailure(err)
+		}
+	}()
 	defer t.close()
+	var stateErr error
+	t.nextRead, stateErr = t.v.newPublishedRead()
+	if stateErr != nil {
+		return stateErr
+	}
 	if t.v.staging == nil && (t.v.deferred != nil || t.v.checkpointing) {
 		return ErrBusy
 	}
@@ -522,6 +580,7 @@ func (t *transaction) commitReserved(useGuaranteed bool, allowance, guaranteedAl
 	var afterUsage StorageSnapshot
 	if t.v.admission != nil || accounts != nil && t.v.observer != nil {
 		afterUsage = t.v.storageSnapshot(accounts, owned, t.sb)
+		afterUsage.AdmissionTag = t.admissionTag
 	}
 	if t.v.admission != nil {
 		beforeUsage := t.v.storageSnapshot(t.v.accounting, t.v.owned, t.v.sb)
@@ -532,7 +591,7 @@ func (t *transaction) commitReserved(useGuaranteed bool, allowance, guaranteedAl
 			admissionAfter.All = slices.Clone(afterUsage.All)
 			admissionAfter.Owned = slices.Clone(afterUsage.Owned)
 		}
-		dynamicReserve, err = t.v.admission(StorageChange{Before: beforeUsage.All, After: admissionAfter.All, BeforeOwned: beforeUsage.Owned, AfterOwned: admissionAfter.Owned, Temporary: allowance != 0})
+		dynamicReserve, err = t.v.admission(StorageChange{AdmissionTag: t.admissionTag, Before: beforeUsage.All, After: admissionAfter.All, BeforeOwned: beforeUsage.Owned, AfterOwned: admissionAfter.Owned, Temporary: allowance != 0})
 		if err != nil {
 			return err
 		}
@@ -594,8 +653,12 @@ func (t *transaction) commitReserved(useGuaranteed bool, allowance, guaranteedAl
 			return err
 		}
 		t.v.sb = t.sb
+		published = true
 		t.v.publishRangeAccounting(rangeProjection)
+		t.v.invalidatePublishedPins(t.changed)
 		t.v.publishIdentity()
+		t.v.publishRead(t.nextRead)
+		t.nextRead = nil
 		if accounts != nil {
 			t.v.accounting = accounts
 			t.v.owned = owned
@@ -622,8 +685,9 @@ func (t *transaction) commitReserved(useGuaranteed bool, allowance, guaranteedAl
 		all[off] = true
 	}
 	offsets := make([]uint64, 0, len(all))
+	var directOffsets []uint64
 	for off := range all {
-		page, err := t.page(off)
+		_, err := t.page(off)
 		if err != nil {
 			return err
 		}
@@ -635,39 +699,21 @@ func (t *transaction) commitReserved(useGuaranteed bool, allowance, guaranteedAl
 		}
 		start := keyOffset(span.key)
 		if ok && start <= off && off-start <= span.value && PageSize <= span.value-(off-start) {
-			if err = t.v.write(page, off); err != nil {
-				return err
-			}
+			directOffsets = append(directOffsets, off)
 			continue
 		}
 		offsets = append(offsets, off)
 	}
 	sort.Slice(offsets, func(i, j int) bool { return offsets[i] < offsets[j] })
-	payload := &encodedSpool{}
-	defer payload.Close()
+	payload := newRedoImage(header, offsets, t.page)
+	credit, e := t.v.reserveControl(uint64(4*PageSize + len(all)*32))
+	if e != nil {
+		return e
+	}
+	if credit != nil {
+		defer credit.Release()
+	}
 	digest := sha256.New()
-	writer := io.MultiWriter(payload, digest)
-	if _, e = writer.Write(header); e != nil {
-		return e
-	}
-	var n [8]byte
-	diskOrder.PutUint64(n[:], uint64(len(offsets)))
-	if _, e = writer.Write(n[:]); e != nil {
-		return e
-	}
-	for _, off := range offsets {
-		diskOrder.PutUint64(n[:], off)
-		if _, e = writer.Write(n[:]); e != nil {
-			return e
-		}
-		page, err := t.page(off)
-		if err != nil {
-			return err
-		}
-		if _, e = writer.Write(page); e != nil {
-			return e
-		}
-	}
 	count := (payload.size + PageSize - 17) / (PageSize - 16)
 	extra := uint64(max(int64(0), count-scratchPages)) * PageSize
 	if extra > t.sb.FreeBytes-protected {
@@ -702,15 +748,24 @@ func (t *transaction) commitReserved(useGuaranteed bool, allowance, guaranteedAl
 		i += run
 	}
 	live := t.v
-	ioView := &Volume{dev: live.dev, sb: live.sb, limit: live.limit, durableGeneration: live.durableGeneration}
+	ioView := &Volume{readPins: live.readPins, dev: live.dev, sb: live.sb, limit: live.limit, durableGeneration: live.durableGeneration}
+	ioView.memoryBudget.Store(live.memoryBudget.Load())
 	fence := &writeFence{image: t}
 	for _, off := range logPages {
 		fence.reserved = append(fence.reserved, allocation{off, PageSize, false})
 	}
 	fence.reserved = mergeAllocations(fence.reserved)
+	if err := live.prepareFenceRoot(fence); err != nil {
+		return err
+	}
+	t.v.fence = fence
 	t.v.sb = t.sb
+	published = true
 	t.v.publishRangeAccounting(rangeProjection)
+	t.v.invalidatePublishedPins(t.changed)
 	t.v.publishIdentity()
+	t.v.publishRead(t.nextRead)
+	t.nextRead = nil
 	if accounts != nil {
 		t.v.accounting = accounts
 		t.v.owned = owned
@@ -747,6 +802,15 @@ func (t *transaction) commitReserved(useGuaranteed bool, allowance, guaranteedAl
 	t.v = ioView
 	defer func() { t.v = live }()
 	return live.runFence(fence, ioView, func() error {
+		for _, off := range directOffsets {
+			page, err := t.page(off)
+			if err != nil {
+				return err
+			}
+			if err = t.v.rawWrite(page, off); err != nil {
+				return err
+			}
+		}
 		for i, off := range logPages {
 			p := make([]byte, PageSize)
 			if i+1 < len(logPages) {
@@ -758,6 +822,7 @@ func (t *transaction) commitReserved(useGuaranteed bool, allowance, guaranteedAl
 			if _, e = payload.ReadAt(p[16:16+size], from); e != nil {
 				return e
 			}
+			digest.Write(p[16 : 16+size])
 			diskOrder.PutUint32(p[12:], checksum(p[16:]))
 			if e = t.v.write(p, off); e != nil {
 				return e
@@ -827,12 +892,12 @@ func recoverWAL(dev VolumeIO, s Superblock) (Superblock, error) {
 	if length > uint64(size)*2 || length < PageSize+8 {
 		return s, ErrCorrupt
 	}
-	payload := &encodedSpool{}
-	defer payload.Close()
+	payload := &journalPayloadReader{dev: dev, start: diskOrder.Uint64(anchor[16:]), length: length, limit: uint64(size)}
 	digest := sha256.New()
 	off := diskOrder.Uint64(anchor[16:])
 	seen := map[uint64]bool{}
-	for uint64(payload.size) < length {
+	var consumed uint64
+	for consumed < length {
 		if off < PageSize*4 || off%PageSize != 0 || off+PageSize > uint64(size) || seen[off] {
 			return s, ErrCorrupt
 		}
@@ -842,12 +907,13 @@ func recoverWAL(dev VolumeIO, s Superblock) (Superblock, error) {
 			return s, e
 		}
 		used := diskOrder.Uint32(p[8:])
-		if used > PageSize-16 || used == 0 || uint64(used) > length-uint64(payload.size) || checksum(p[16:]) != diskOrder.Uint32(p[12:]) {
+		if used > PageSize-16 || used == 0 || uint64(used) > length-consumed || checksum(p[16:]) != diskOrder.Uint32(p[12:]) {
 			return s, ErrCorrupt
 		}
-		if _, e = io.MultiWriter(payload, digest).Write(p[16 : 16+used]); e != nil {
+		if _, e = digest.Write(p[16 : 16+used]); e != nil {
 			return s, e
 		}
+		consumed += uint64(used)
 		off = diskOrder.Uint64(p)
 	}
 	if !bytes.Equal(digest.Sum(nil), anchor[32:64]) {
@@ -866,7 +932,7 @@ func recoverWAL(dev VolumeIO, s Superblock) (Superblock, error) {
 		return s, e
 	}
 	count := diskOrder.Uint64(n[:])
-	if count > (uint64(payload.size)-PageSize-8)/(PageSize+8) || uint64(payload.size) != PageSize+8+count*(PageSize+8) {
+	if count > (length-PageSize-8)/(PageSize+8) || length != PageSize+8+count*(PageSize+8) {
 		return s, ErrCorrupt
 	}
 	at := int64(PageSize + 8)

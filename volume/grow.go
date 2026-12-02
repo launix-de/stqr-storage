@@ -10,8 +10,20 @@ import "fmt"
 func (v *Volume) Grow(sizeBytes int64) error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	if v.compacting || v.preparing || v.maintenance != 0 {
+		return ErrBusy
+	}
 	v.beginMaintenance()
 	defer v.endMaintenance()
+	nextRead, stateErr := v.newPublishedRead()
+	if stateErr != nil {
+		return stateErr
+	}
+	v.mappingMaintenance++
+	v.retirePublishedRead()
+	v.waitLookupEpochsLocked()
+	defer func() { v.mappingMaintenance--; v.publishRead(nextRead) }()
+	v.waitReadPinsLocked()
 	if e := v.check(true); e != nil {
 		return e
 	}
@@ -66,8 +78,20 @@ func (v *Volume) Grow(sizeBytes int64) error {
 func (v *Volume) Rescan() (uint64, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	if v.compacting || v.preparing || v.maintenance != 0 {
+		return 0, ErrBusy
+	}
 	v.beginMaintenance()
 	defer v.endMaintenance()
+	nextRead, stateErr := v.newPublishedRead()
+	if stateErr != nil {
+		return 0, stateErr
+	}
+	v.mappingMaintenance++
+	v.retirePublishedRead()
+	v.waitLookupEpochsLocked()
+	defer func() { v.mappingMaintenance--; v.publishRead(nextRead) }()
+	v.waitReadPinsLocked()
 	if e := v.check(true); e != nil {
 		return 0, e
 	}
@@ -139,19 +163,62 @@ func (v *Volume) BackingSize() (uint64, error) {
 // It never truncates raw devices. An occupied tail that cannot be evacuated
 // with the available workspace returns ErrFull without discarding data.
 func (v *Volume) Shrink(sizeBytes int64) error {
+	n, err := alignedSize(sizeBytes)
+	if err != nil {
+		return err
+	}
+	// Reject unsupported/growing/no-op requests before any compaction I/O.
+	v.mu.RLock()
+	err = v.check(true)
+	current := v.sb.Identity.Size
+	if err == nil && uint64(n) > current {
+		err = ErrRange
+	}
+	if err == nil {
+		switch d := v.dev.(*meteredIO).VolumeIO.(type) {
+		case *MemoryIO:
+		case *FileIO:
+			st, e := d.file.Stat()
+			if e != nil {
+				err = e
+			} else if !st.Mode().IsRegular() {
+				err = ErrUnsupported
+			}
+		default:
+			err = ErrUnsupported
+		}
+	}
+	v.mu.RUnlock()
+	if err != nil {
+		return err
+	}
+	if uint64(n) == current {
+		return nil
+	}
+	if err := v.Compact(); err != nil {
+		return err
+	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	if v.compacting || v.preparing || v.maintenance != 0 {
+		return ErrBusy
+	}
 	v.beginMaintenance()
 	defer v.endMaintenance()
+	nextRead, stateErr := v.newPublishedRead()
+	if stateErr != nil {
+		return stateErr
+	}
+	v.mappingMaintenance++
+	v.retirePublishedRead()
+	v.waitLookupEpochsLocked()
+	defer func() { v.mappingMaintenance--; v.publishRead(nextRead) }()
+	v.waitReadPinsLocked()
 	if e := v.check(true); e != nil {
 		return e
 	}
 	if err := v.flushDeferred(); err != nil {
 		return err
-	}
-	n, e := alignedSize(sizeBytes)
-	if e != nil {
-		return e
 	}
 	size := uint64(n)
 	if size > v.sb.Identity.Size {
@@ -173,9 +240,6 @@ func (v *Volume) Shrink(sizeBytes int64) error {
 	}
 	if size == v.sb.Identity.Size {
 		return nil
-	}
-	if e = v.compactLocked(); e != nil {
-		return e
 	}
 	tail, found, e := treeNeighbor(v.node, v.sb.FreeRoot, spaceKey(size), false)
 	if e != nil {
@@ -206,6 +270,10 @@ func (v *Volume) Shrink(sizeBytes int64) error {
 		for page := range d.pages {
 			if page >= n/PageSize {
 				delete(d.pages, page)
+				if credit := d.credits[page]; credit != nil {
+					credit.Release()
+					delete(d.credits, page)
+				}
 			}
 		}
 		d.mu.Unlock()

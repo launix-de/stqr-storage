@@ -139,6 +139,9 @@ func (s *Server) serveS3ACL(w http.ResponseWriter, r *http.Request, api *client.
 	} else {
 		var policy s3ACLPolicy
 		if err := s3ReadXML(r, &policy, 64<<10); err != nil {
+			if s3XMLPressure(w, err) {
+				return
+			}
 			s3Error(w, 400, "MalformedACLError", "Invalid ACL XML")
 			return
 		}

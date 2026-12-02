@@ -2,6 +2,7 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"reflect"
@@ -33,6 +34,10 @@ func (s *Server) openStagedRecoveryVolumes() error {
 		store, err := volume.Open(dev, volume.OpenOptions{})
 		if err != nil {
 			dev.Close()
+			return err
+		}
+		if err = s.configureVolumeMemory(store); err != nil {
+			store.Close()
 			return err
 		}
 		identity := store.Identity()
@@ -113,6 +118,10 @@ func (s *Server) stageRecoveryVolumeLocked(name, path string, actor *principal, 
 	store, err := volume.Open(dev, volume.OpenOptions{})
 	if err != nil {
 		dev.Close()
+		return volume.ID{}, err
+	}
+	if err = s.configureVolumeMemory(store); err != nil {
+		store.Close()
 		return volume.ID{}, err
 	}
 	keep := false
@@ -251,116 +260,23 @@ func (s *Server) recoveryStore(id volume.ID) *volume.Volume {
 	return nil
 }
 
+// Compatibility entry point for callers already holding the control planner.
+// Native preparation always precedes acquiring the inventory publication stripe.
 func (s *Server) activateRecoveredVolumesLocked(view *systemView) error {
-	l := s.control.ledger
-	l.mu.Lock()
-	var takeover *volumeTakeover
-	if slot := l.slot; slot != nil && slot.Proposal != nil && slot.Proposal.Image == [32]byte(view.root) && slot.Committed.RecordSequence != 0 && slot.Applied.RecordSequence == 0 && slot.Claim.Exclusion != nil {
-		takeover = slot.Claim.Exclusion.Restore
-	}
-	l.mu.Unlock()
-	needed := map[volume.ID]bool{}
-	for _, origin := range view.manifest.VolumeRecoveries {
-		if origin.Complete && origin.Target == l.node {
-			for _, id := range origin.Volumes {
-				needed[volume.ID(id)] = true
-			}
-		}
-	}
-	s.mu.RLock()
-	cfg := copyConfig(s.cfg)
-	s.mu.RUnlock()
-	var activated []*stagedRecoveryVolume
-	for id := range needed {
-		store := s.recoveryStore(id)
-		required := takeover != nil && hasControlNode(takeover.Volumes, client.ID(id))
-		if store == nil {
-			if required {
-				return fail(503, "committed recovered volume is unavailable")
-			}
-			continue
-		}
-		if required {
-			record, err := readVolumeAuthority(store)
-			if err != nil {
-				return err
-			}
-			record.Node = l.node
-			for _, origin := range view.manifest.VolumeRecoveries {
-				selected := false
-				for _, originID := range takeover.Origins {
-					if origin.ID == originID {
-						selected = true
-					}
-				}
-				if !selected || !hasControlNode(origin.Volumes, client.ID(id)) {
-					continue
-				}
-				var kept []volumeAuthorityEntry
-				for _, claim := range record.Entries {
-					if claim.Bucket == origin.Before.Bucket && (sameRangeAuthority(claim.Entry, origin.Before.Entries[0]) || sameRangeAuthority(claim.Entry, origin.After)) {
-						continue
-					}
-					kept = append(kept, claim)
-				}
-				record.Entries = append(kept, volumeAuthorityEntry{Bucket: origin.Before.Bucket, Entry: origin.After, Cohort: origin.Volumes, Active: true})
-			}
-			compact, err := authorityEncodingForStore(store, s.compactAuthorityReady())
-			if err != nil {
-				return err
-			}
-			raw, err := marshalVolumeAuthority(record, compact)
-			if err != nil {
-				return err
-			}
-			if err := s.reassignVolumeAuthorityLocked(store, record, volume.ID(l.node), raw); err != nil {
-				return err
-			}
-		}
-		if s.volumes[id.String()] != nil {
-			continue
-		}
-		staged := s.recoveryVolumes[id]
-		if store.Identity().NodeID != volume.ID(l.node) {
-			return fail(503, "staged volume has not committed its new owner")
-		}
-		entry := staged.config
-		entry.State = "active"
-		entry.RecoveryOnly = true
-		cfg.Volumes = append(cfg.Volumes, entry)
-		activated = append(activated, staged)
-	}
-	if len(activated) == 0 {
-		return nil
-	}
-	var remaining []VolumeConfig
-	for _, entry := range cfg.RecoveryVolumes {
-		found := false
-		for _, staged := range activated {
-			if entry.ID == staged.config.ID {
-				found = true
-			}
-		}
-		if !found {
-			remaining = append(remaining, entry)
-		}
-	}
-	cfg.RecoveryVolumes = remaining
-	if err := saveConfig(s.configPath, cfg); err != nil {
+	draft, err := s.prepareRecoveredVolumes(view)
+	if err != nil {
 		return err
 	}
-	s.mu.Lock()
-	s.cfg = cfg
-	for _, staged := range activated {
-		entry := staged.config
-		entry.State = "active"
-		s.volumes[entry.ID] = &managedVolume{config: entry, store: staged.store}
-		delete(s.recoveryVolumes, staged.store.Identity().VolumeID)
+	defer draft.Close()
+	guard := s.lockInventoryPublication()
+	err = draft.Publish(guard)
+	guard.Close()
+	if err != nil {
+		return err
 	}
-	s.mu.Unlock()
-	s.dirtyVolumeAuthority()
-	for _, staged := range activated {
-		s.startVolumeMembership(staged.store)
+	ctx := s.ctx
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	return nil
+	return draft.RestorePending(ctx)
 }

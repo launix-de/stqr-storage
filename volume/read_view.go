@@ -87,28 +87,16 @@ func (view ReadView) WriteTo(dst io.Writer) (int64, error) {
 // Software contract: fn must not modify/retain segment bytes, close/reenter this
 // handle or call management methods on its volume. The handle's operation lock
 // prevents a concurrent Close; KeepAlive in withHandle prevents cleanup while fn
-// runs. The Volume RWLock pins the mapping and immutable overlay pages. Physical
-// checkpoints may proceed: their published RAM pages override the physical map
-// until the final fence has acquired the exclusive lock again. No object ID or
-// version changes are introduced by this read capability.
+// runs. An immutable published-root reference and exact payload pin own mapping
+// and overlay lifetimes. Checkpoints may proceed around unchanged pinned bytes;
+// no metadata mutex is held during the callback. Object IDs remain stable.
 func (h *Handle) WithReadView(k Key, offset, length uint64, fn func(ReadView) error) (Info, error) {
 	if fn == nil {
 		return Info{}, ErrRange
 	}
-	return withHandle(h, false, func(v *Volume) (Info, error) {
-		object, err := v.loadObject(k)
-		if err != nil {
-			return Info{}, err
-		}
-		if object.Info.Deleted {
-			return Info{}, ErrNotFound
-		}
-		view, err := v.objectReadView(object, offset, length)
-		if err != nil {
-			return object.Info, err
-		}
-		return object.Info, fn(view)
-	})
+	var info Info
+	err := withPinnedHandle(h, k, offset, length, Options{}, func(pin *PinnedRead) error { info = pin.Info(); return pin.WithReadView(fn) })
+	return info, err
 }
 
 // visibleRegion returns one immutable region. The caller holds the Volume lock.
@@ -123,6 +111,16 @@ func (v *Volume) visibleRegion(off uint64, n int) ([]byte, int, bool, error) {
 		return nil, 0, false, nil
 	}
 	page, at := off/PageSize*PageSize, int(off%PageSize)
+	if v.pinnedLayers != nil {
+		n = min(n, PageSize-at)
+		for _, root := range v.pinnedLayers {
+			data, _ := pageLookup(root, page)
+			if data != nil {
+				return data[at : at+n : at+n], n, true, nil
+			}
+		}
+		return v.borrowPinnedPhysical(off, n)
+	}
 	if v.overlay != nil {
 		data, err := v.overlay.readOnlyPage(page)
 		if err != nil {
@@ -161,6 +159,10 @@ func (v *Volume) visibleRegion(off uint64, n int) ([]byte, int, bool, error) {
 			return data[at : at+n : at+n], n, true, nil
 		}
 	}
+	return v.borrowPinnedPhysical(off, n)
+}
+func (v *Volume) borrowPinnedPhysical(off uint64, n int) ([]byte, int, bool, error) {
+	page, at := off/PageSize*PageSize, int(off%PageSize)
 	data, read, err := v.dev.(*meteredIO).borrowAt(off, n)
 	if err == nil {
 		return data, read, true, nil

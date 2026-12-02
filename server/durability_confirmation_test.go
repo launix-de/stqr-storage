@@ -65,10 +65,8 @@ func TestDurabilityResponseConfirmsOnlyCheckpointedPrefix(t *testing.T) {
 	// An already-durable prefix is still only a best-effort response hint.
 	// A locked unrelated volume must suppress confirmation rather than queue
 	// the response behind its storage work.
-	hold, err := stores[0].Open(true)
-	if err != nil {
-		t.Fatal(err)
-	}
+	hold := holdNativeMetadata(t, s, stores[0])
+	defer hold.Close()
 	response := make(chan []byte, 1)
 	go func() { response <- s.durabilityResponse(200, nil, bucket) }()
 	select {

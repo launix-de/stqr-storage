@@ -4,6 +4,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"io"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/launix-de/stqr-storage/client"
+	"github.com/launix-de/stqr-storage/internal/stripelock"
 	"github.com/launix-de/stqr-storage/volume"
 )
 
@@ -134,7 +136,7 @@ func TestParallelAdmissionIndependentVolumesFiniteLogicalQuota(t *testing.T) {
 			beforeA, beforeB := va.IOStats(), vb.IOStats()
 			first := make(chan error, 1)
 			go func() {
-				_, err := a.mutateUnmetered(context.Background(), p, volume.ObjectID{2}, 0x0102, 0, 14, gate, nil, parallelOpts())
+				_, err := a.mutateUnmetered(context.Background(), p, quotaSpreadID(2), 0x0102, 0, 14, gate, nil, quotaStripeOptions(a.ID(), quotaSpreadID(2)))
 				first <- err
 			}()
 			select {
@@ -144,18 +146,18 @@ func TestParallelAdmissionIndependentVolumesFiniteLogicalQuota(t *testing.T) {
 			}
 			other := make(chan error, 1)
 			go func() {
-				_, err := b.Put(context.Background(), p, volume.ObjectID{130}, []byte("parallel B"), parallelOpts())
+				_, err := b.Put(context.Background(), p, quotaSpreadID(130), []byte("parallel B"), quotaStripeOptions(b.ID(), quotaSpreadID(130)))
 				other <- err
 			}()
 			awaitParallel(t, other)
-			got, _, err := b.Get(context.Background(), p, volume.ObjectID{130})
+			got, _, err := b.Get(context.Background(), p, quotaSpreadID(130))
 			if err != nil || string(got) != "parallel B" {
 				t.Fatal(got, err)
 			}
-			// Administrative state, new range binding and Close retain the exclusive
-			// lifetime barrier, so they cannot invalidate A's admitted authority.
+			// Administrative state and new range binding retain the affected bucket
+			// identity barrier, so they cannot invalidate A's admitted authority.
 			admin := make(chan struct{})
-			go func() { s.opMu.Lock(); s.opMu.Unlock(); close(admin) }()
+			go func() { id := a.ID(); g := stripelock.Lock(stripelock.Identity(id[:])); g.Close(); close(admin) }()
 			select {
 			case <-admin:
 				t.Fatal("admin barrier passed a live publisher")
@@ -216,7 +218,7 @@ func TestParallelLogicalQuotaReservesConcurrentGrowth(t *testing.T) {
 	beforeA, beforeB := va.IOStats(), vb.IOStats()
 	first := make(chan error, 1)
 	go func() {
-		_, err := b.mutateUnmetered(context.Background(), p, volume.ObjectID{2}, 0x0102, 0, 80<<10, gate, nil, parallelOpts())
+		_, err := b.mutateUnmetered(context.Background(), p, quotaSpreadID(2), 0x0102, 0, 80<<10, gate, nil, quotaStripeOptions(b.ID(), quotaSpreadID(2)))
 		first <- err
 	}()
 	select {
@@ -226,7 +228,7 @@ func TestParallelLogicalQuotaReservesConcurrentGrowth(t *testing.T) {
 	}
 	second := make(chan error, 1)
 	go func() {
-		_, err := b.Put(context.Background(), p, volume.ObjectID{130}, bytes.Repeat([]byte{'b'}, 80<<10), parallelOpts())
+		_, err := b.Put(context.Background(), p, quotaSpreadID(130), bytes.Repeat([]byte{'b'}, 80<<10), quotaStripeOptions(b.ID(), quotaSpreadID(130)))
 		second <- err
 	}()
 	select {
@@ -242,7 +244,7 @@ func TestParallelLogicalQuotaReservesConcurrentGrowth(t *testing.T) {
 	if used, err := b.logicalUsage(); err != nil || used != 80<<10+8 || used > limit {
 		t.Fatal("wrong committed logical usage", used, err)
 	}
-	if _, err := b.Put(context.Background(), p, volume.ObjectID{130}, []byte("fits"), parallelOpts()); err != nil {
+	if _, err := b.Put(context.Background(), p, quotaSpreadID(130), []byte("fits"), parallelOpts()); err != nil {
 		t.Fatal(err)
 	}
 	if va.IOStats().SyncOps != beforeA.SyncOps || vb.IOStats().SyncOps != beforeB.SyncOps {
@@ -274,7 +276,7 @@ func TestParallelPhysicalQuotaReservesBeforePublication(t *testing.T) {
 	beforeA, beforeB := va.IOStats(), vb.IOStats()
 	first := make(chan error, 1)
 	go func() {
-		_, err := b.Put(context.Background(), p, volume.ObjectID{2}, bytes.Repeat([]byte{'a'}, 80<<10), parallelOpts())
+		_, err := b.Put(context.Background(), p, quotaSpreadID(2), bytes.Repeat([]byte{'a'}, 80<<10), quotaStripeOptions(b.ID(), quotaSpreadID(2)))
 		first <- err
 	}()
 	select {
@@ -290,7 +292,7 @@ func TestParallelPhysicalQuotaReservesBeforePublication(t *testing.T) {
 	}
 	second := make(chan error, 1)
 	go func() {
-		_, err := b.Put(context.Background(), p, volume.ObjectID{130}, bytes.Repeat([]byte{'b'}, 80<<10), parallelOpts())
+		_, err := b.Put(context.Background(), p, quotaSpreadID(130), bytes.Repeat([]byte{'b'}, 80<<10), quotaStripeOptions(b.ID(), quotaSpreadID(130)))
 		second <- err
 	}()
 	select {
@@ -307,7 +309,7 @@ func TestParallelPhysicalQuotaReservesBeforePublication(t *testing.T) {
 	if err != nil || used > limit || used < 80<<10 {
 		t.Fatal("wrong physical usage", used, err)
 	}
-	if _, _, err = b.Get(context.Background(), p, volume.ObjectID{130}); !errors.Is(err, volume.ErrNotFound) {
+	if _, _, err = b.Get(context.Background(), p, quotaSpreadID(130)); !errors.Is(err, volume.ErrNotFound) {
 		t.Fatal("rejected physical write published", err)
 	}
 	if va.IOStats().SyncOps != beforeA.SyncOps || vb.IOStats().SyncOps != beforeB.SyncOps {
@@ -515,6 +517,9 @@ func TestParallelAdmissionMapChangeWaitsAndRevalidatesAuthority(t *testing.T) {
 	go func() {
 		s.opMu.Lock()
 		defer s.opMu.Unlock()
+		id := b.ID()
+		guard := stripelock.Lock(stripelock.Identity(id[:]))
+		defer guard.Close()
 		patches := append([]client.MapPatch{}, s.currentSystem.Load().patches...)
 		for i := range patches {
 			if patches[i].Bucket == client.ID(b.ID()) {
@@ -545,9 +550,16 @@ func TestParallelAdmissionMapChangeWaitsAndRevalidatesAuthority(t *testing.T) {
 	if ready {
 		t.Fatal("stale authority proof admitted new map")
 	}
-	// The cold retry leaves shared admission before staging/waiting for the new
-	// header fence, then reauthorizes under exclusive admission.
-	if _, err := b.Put(context.Background(), p, volume.ObjectID{130}, []byte("new epoch"), parallelOpts()); err != nil {
+	// Foreground admission cannot stage a whole authority plan. Explicit
+	// administration/recovery publishes that proof before new writes resume.
+	opts := parallelOpts()
+	if _, err := b.Put(context.Background(), p, volume.ObjectID{130}, []byte("new epoch"), opts); statusOf(err) != 503 {
+		t.Fatal("stale header admitted normal write", err)
+	}
+	if err := s.ensureVolumeAuthority(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Put(context.Background(), p, volume.ObjectID{130}, []byte("new epoch"), opts); err != nil {
 		t.Fatal(err)
 	}
 	assertParallelReservationsEmpty(t, s, b)
@@ -622,7 +634,7 @@ func TestParallelAmbiguousPhysicalPlanRemainsConservativeUntilExactObserver(t *t
 	// A verified accounting publication replaces the uncertain charge. In real
 	// backend failures SetAdmission itself is fenced until storage is recovered.
 	id := va.Identity().VolumeID
-	if err := va.SetAdmission(actual, func(usage volume.StorageSnapshot) { s.publishQuotaUsage(id, usage.Owned, usage.All) }); err != nil {
+	if err := va.SetAdmission(actual, func(usage volume.StorageSnapshot) { s.publishQuotaUsageSnapshot(id, usage) }); err != nil {
 		t.Fatal(err)
 	}
 	assertParallelReservationsEmpty(t, s, b)
@@ -632,7 +644,7 @@ func TestParallelAmbiguousPhysicalPlanRemainsConservativeUntilExactObserver(t *t
 	assertParallelReservationsEmpty(t, s, b)
 }
 
-func TestParallelAdmissionUnpinnedMultipleVolumeCohortUsesExclusiveFallback(t *testing.T) {
+func TestParallelAdmissionUnpinnedCohortUsesScopedPublication(t *testing.T) {
 	s, b, _, _, _ := parallelAdmissionFixture(t, true, "logical", 16<<30)
 	p := quotaPrincipal(t, s)
 	s.opMu.Lock()
@@ -687,12 +699,12 @@ func TestParallelAdmissionUnpinnedMultipleVolumeCohortUsesExclusiveFallback(t *t
 	select {
 	case <-gate.entered:
 	case <-time.After(3 * time.Second):
-		t.Fatal("fallback never reached payload")
+		t.Fatal("scoped publication never reached payload")
 	}
-	if s.opMu.TryRLock() {
-		s.opMu.RUnlock()
-		t.Fatal("cold/multi-cohort path did not retain exclusive admission")
+	if !s.opMu.TryLock() {
+		t.Fatal("multi-cohort publication retained node-wide admission")
 	}
+	s.opMu.Unlock()
 	release()
 	awaitParallel(t, done)
 	assertParallelReservationsEmpty(t, s, b)
@@ -722,8 +734,8 @@ func TestParallelQuotaLogicalPublicationSurvivesLaterPhysicalCleanupFailure(t *t
 	b.usage.activeTickets = 1
 	device := volume.ID{1}
 	bucket := volume.ID{2}
-	ticket := &mutationQuotaTicket{bucket: b, volume: device, physical: map[volume.ID]uint64{bucket: 100}}
-	s.parallelQuota.slots = map[volume.ID]*mutationQuotaTicket{device: ticket}
+	ticket := &mutationQuotaTicket{tag: 1, bucket: b, volume: device, physical: map[volume.ID]uint64{bucket: 100}}
+	s.parallelQuota.slots = map[uint64]*mutationQuotaTicket{1: ticket}
 	s.parallelQuota.physical = map[volume.ID]uint64{bucket: 100}
 	s.finishMutationQuota(ticket, 10, 0, false, nil, errors.Join(volume.ErrRecovery, volume.ErrFull))
 	if b.usage.bytes != 10 || b.usage.activeTickets != 0 {
@@ -734,7 +746,7 @@ func TestParallelQuotaLogicalPublicationSurvivesLaterPhysicalCleanupFailure(t *t
 	}
 }
 
-func TestParallelAdmissionLinkedCOWAlwaysUsesExclusiveFallback(t *testing.T) {
+func TestParallelAdmissionFixtureRequiresInheritedLogicalProof(t *testing.T) {
 	s, b, _, _, _ := parallelAdmissionFixture(t, true, "logical", 16<<30)
 	p := quotaPrincipal(t, s)
 	ids := []volume.ObjectID{{2}, volume.ObjectID(client.ObjectReferenceRootID())}
@@ -762,4 +774,139 @@ func TestParallelAdmissionLinkedCOWAlwaysUsesExclusiveFallback(t *testing.T) {
 	if eligible {
 		t.Fatal("linked COW bucket assumed local metadata equals inherited logical usage")
 	}
+}
+
+// These tests isolate cross-volume quota admission from intended hash-stripe
+// collisions. Prefix still picks the same range; low words distribute keys.
+func quotaSpreadID(prefix byte) volume.ObjectID {
+	id := volume.ObjectID{prefix}
+	id[31] = prefix
+	return id
+}
+func quotaStripeOptions(bucket volume.ID, id volume.ObjectID) volume.Options {
+	opts := volume.Options{Accepted: true, RequestID: volume.ID{0x71}}
+	binary.BigEndian.PutUint16(opts.RequestID[14:], uint16(stripelock.Object(bucket, id)))
+	return opts
+}
+
+// Legacy readiness fixtures explicitly prepare scalar proofs during test setup.
+// Production admission has no eligibility switch or exclusive-lock fallback.
+type exclusiveMutationKey struct{}
+
+func (s *Server) parallelMutationCandidate(b *Bucket, p principal, id volume.ObjectID) bool {
+	if p.cowInternal || s.controller == nil || s.control == nil || s.replicas == nil || b.underMaintenance() {
+		return false
+	}
+	d := b.storageDescription()
+	// Ordinary inherited logical bytes require the exclusive COW proof. The
+	// private unlimited reference root has no inherited contents or logical cap.
+	if (len(d.ClonePeers) != 0 && !parallelReferenceCoordination(b, p, id)) || d.DesiredPolicy != nil || d.State != BucketActive || d.Policy.PlacementMode == "everywhere" {
+		return false
+	}
+	entry, ok := s.placement.Load().lookup(client.ID(b.ID()), client.ObjectID(id))
+	return ok && entry.State == 0 && len(entry.Locations) == 1 && entry.Locations[0].Role == 0 && entry.Locations[0].Node == s.control.ledger.node
+}
+
+// Caller holds shared admission: publication of a changed map, authority plan,
+// hooks or policy requires exclusive admission. This check does no Volume I/O.
+func (s *Server) parallelMutationReady(b *Bucket, p principal, id volume.ObjectID) bool {
+	return s.parallelMutationReadyProof(b, p, id, b.membershipProof(b.storageDescription(), volume.Key{Bucket: b.ID(), Object: id}, volume.ID{}))
+}
+func (s *Server) parallelMutationReadyProof(b *Bucket, p principal, id volume.ObjectID, proof *cohortMembershipProof) bool {
+	if !s.parallelMutationCandidate(b, p, id) {
+		return false
+	}
+	a := s.authority
+	if a == nil || a.wanted == nil || a.wantedRevision != a.revision.Load() || s.authorityPending(b.ID(), id) {
+		return false
+	}
+	d := b.storageDescription()
+	entry, _ := s.placement.Load().lookup(client.ID(b.ID()), client.ObjectID(id))
+	device := volume.ID(entry.Locations[0].Volume)
+	if device == (volume.ID{}) {
+		if len(proof.volumes) == 1 {
+			device = proof.volumes[0].Identity().VolumeID
+		} else if len(proof.possible) == 1 {
+			device = proof.possible[0].Identity().VolumeID
+		} else {
+			return false
+		}
+	}
+	s.mu.RLock()
+	m := s.volumes[device.String()]
+	s.mu.RUnlock()
+	if m == nil || !s.quotaVolumeHooked(device, m.store) || !m.store.AccountingReady() {
+		return false
+	}
+	image := s.quotaPolicies.Load()
+	if image == nil {
+		return false
+	}
+	if parallelUsageUnbounded(b, p, id) {
+		return true
+	}
+	if d.PrefixOwnerID != "" && !s.parallelUserQuotaReady(d.PrefixOwnerID) {
+		return false
+	}
+	u := &b.usage
+	if !u.mu.TryLock() {
+		return false
+	}
+	defer u.mu.Unlock()
+	placement, revision := b.usageStamp()
+	return u.valid && u.placement == placement && u.generation == revision && u.replicaProofValid && u.replicaProofSequence == s.replicas.sequence.Load() && u.replicaProofPlacement == placement && u.replicaProofRevision == d.Revision
+}
+
+// Called only under exclusive admission. A cold usage measurement sees no
+// parallel publishers. Primary prepares increment sequence under exclusive
+// admission; map changes invalidate the zero-pending proof as well. Followers
+// cannot introduce primary growth without a placement publication.
+func (s *Server) prepareParallelMutation(b *Bucket, p principal, id volume.ObjectID) error {
+	if !s.parallelMutationCandidate(b, p, id) || parallelUsageUnbounded(b, p, id) {
+		return nil
+	}
+	if owner := b.storageDescription().PrefixOwnerID; owner != "" {
+		members, _, err := s.parallelUserQuotaMembers(owner)
+		if err != nil {
+			return err
+		}
+		for _, member := range members {
+			if err := s.prepareParallelUsageProof(member); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return s.prepareParallelUsageProof(b)
+}
+
+func (s *Server) prepareParallelUsageProof(b *Bucket) error {
+	if b.storageDescription().PrefixOwnerID != "" {
+		if _, err := b.observedCOWLogicalUsage(); err != nil {
+			return err
+		}
+	} else if _, err := b.observedLogicalUsage(); err != nil {
+		return err
+	}
+	growth, err := s.pendingReplicaGrowth(b.ID())
+	if err != nil {
+		return err
+	}
+	u := &b.usage
+	if !u.mu.TryLock() {
+		return fail(503, "bucket logical usage is busy")
+	}
+	defer u.mu.Unlock()
+	placement, revision := b.usageStamp()
+	u.replicaProofSequence = s.replicas.sequence.Load()
+	u.replicaProofPlacement, u.replicaProofRevision = placement, revision
+	u.replicaProofValid = growth == 0
+	return nil
+}
+
+// Shared callers must never run the all-volume refresh or authority planner.
+// Any stale proof restarts before payload consumption under exclusive admission.
+func parallelForcedExclusive(ctx context.Context) bool {
+	forced, _ := ctx.Value(exclusiveMutationKey{}).(bool)
+	return forced
 }

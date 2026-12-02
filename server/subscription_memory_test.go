@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/launix-de/stqr-storage/client"
+	"github.com/launix-de/stqr-storage/internal/memorybudget"
 )
 
 func TestSubscriptionEmptySnapshotsConsumeMetadataBudget(t *testing.T) {
@@ -99,5 +100,38 @@ func TestSubscriptionMetadataCreditSurvivesSelectedCancellation(t *testing.T) {
 	r.closeSession(ws)
 	if r.descriptorBytes.Load() != 0 {
 		t.Fatal("fresh descriptor leaked after close")
+	}
+}
+
+func TestSubscriptionDescriptorUsesSharedNodeBudget(t *testing.T) {
+	pool := memorybudget.New(4 * subscriptionDescriptorBytes)
+	s := &Server{}
+	s.memory = memoryBudgetState{physical: 32 << 20, configured: 1, pool: pool}
+	ws := &wsSession{server: s}
+	var registry objectSubscriptionRegistry
+	registry.mu.Lock()
+	credit, err := registry.reserveDescriptorLocked(ws)
+	registry.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if used, _ := pool.Usage(); used != subscriptionDescriptorBytes {
+		t.Fatalf("descriptor bypassed shared pool: %d", used)
+	}
+	credit.release()
+	credit.release()
+	if used, _ := pool.Usage(); used != 0 || registry.descriptorBytes.Load() != 0 {
+		t.Fatal("descriptor double-release leaked or underflowed")
+	}
+	blocker, ok := pool.TryReserve(nil, 4*subscriptionDescriptorBytes)
+	if !ok {
+		t.Fatal("positive control reservation")
+	}
+	defer blocker.Release()
+	registry.mu.Lock()
+	refused, err := registry.reserveDescriptorLocked(ws)
+	registry.mu.Unlock()
+	if refused != nil || statusOf(err) != 503 || registry.descriptorBytes.Load() != 0 {
+		t.Fatalf("node pressure escaped descriptor admission: %v", err)
 	}
 }

@@ -158,8 +158,12 @@ func TestAcceptedSpillDynamicRedoAndBackpressure(t *testing.T) {
 	replacement := bytes.Repeat([]byte("b"), len(payload))
 	before := v.IOStats()
 	// A ranged rewrite of durable bytes stays in place: those pages need redo.
-	if _, err = testPutRange(v, key, 0, replacement, Options{Accepted: true}); err != nil {
-		t.Fatal("ample safe space must grow beyond initial8MiB redo", err)
+	// Bounded ranged edits patch published pages rather than replacing the
+	// complete large input with a fresh private payload claim.
+	for off := 0; off < len(replacement); off += BlockSize / 2 {
+		if _, err = testPutRange(v, key, uint64(off), replacement[off:min(len(replacement), off+BlockSize/2)], Options{Accepted: true}); err != nil {
+			t.Fatal("ample safe space must grow beyond initial8MiB redo", err)
+		}
 	}
 	if v.deferred.journal.n <= 8<<20 {
 		t.Fatal("redo reservation did not grow")
@@ -414,11 +418,22 @@ func TestAcceptedSpillFailureFencesWithoutSync(t *testing.T) {
 	d.steps, d.fail = 0, 1
 	before := v.IOStats()
 	_, err = testPut(v, testKey(9), bytes.Repeat([]byte("must not publish"), 1<<16), Options{Accepted: true})
-	if !errors.Is(err, ErrRecovery) {
-		t.Fatal("in-place write failure not fenced", err)
+	if !errors.Is(err, ErrRecovery) && !errors.Is(err, io.ErrShortWrite) {
+		t.Fatal("unexpected private write failure", err)
 	}
-	if _, err = testPut(v, testKey(10), []byte("later"), Options{Accepted: true}); !errors.Is(err, ErrRecovery) {
-		t.Fatal("fenced instance accepted another write", err)
+	if errors.Is(err, ErrRecovery) {
+		if _, err = testPut(v, testKey(10), []byte("later"), Options{Accepted: true}); !errors.Is(err, ErrRecovery) {
+			t.Fatal("fenced instance accepted another write", err)
+		}
+	} else {
+		// Unpublished private bytes cannot corrupt any earlier accepted object.
+		mustGet(t, v, key, payload)
+		if _, _, e := testGet(v, testKey(9)); !errors.Is(e, ErrNotFound) {
+			t.Fatal("failed private payload became visible", e)
+		}
+		if _, err = testPut(v, testKey(10), []byte("later"), Options{Accepted: true}); err != nil {
+			t.Fatal("private abort fenced published state", err)
+		}
 	}
 	if after := v.IOStats(); after.SyncOps != before.SyncOps {
 		t.Fatal("write failure forced durable fallback", before, after)

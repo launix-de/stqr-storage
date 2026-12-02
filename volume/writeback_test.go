@@ -695,24 +695,33 @@ func TestOptionalWritebackValidatesActiveRootAfterCollapseAndReuse(t *testing.T)
 	if v.Header().ObjectRoot == oldRoot {
 		t.Fatal("fixture root didnot collapse")
 	}
-	reused := false
-	last := uint64(0)
-	for n := uint64(1000); n < 1200; n++ {
-		if _, e = testPut(v, testKey(n), bytes.Repeat([]byte{0xd3}, PageSize), Options{Accepted: true}); e != nil {
-			t.Fatal(e)
-		}
-		last = n
-		page, ok, err := v.deferred.store.get(oldRoot)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if ok && string(page[:4]) != "BPT2" {
-			reused = true
-			break
-		}
+	// New PUTs reserve only durable-free final payload locations. Force metadata
+	// reuse explicitly so the test still exercises a retired canonical root page,
+	// without depending on the old whole-PUT allocator overwriting that page.
+	v.mu.Lock()
+	v.beginStaging()
+	tx := v.transaction()
+	currentRoot := tx.sb.ObjectRoot
+	activeNode, moveErr := tx.node(currentRoot)
+	if moveErr == nil {
+		tx.pending = append(tx.pending, allocation{oldRoot, PageSize, true})
+		tx.busy = append(tx.busy, allocation{oldRoot, PageSize, true})
+		tx.sb.FreeBytes -= PageSize
+		tx.sb.MetadataBytes += PageSize
+		tx.putNode(oldRoot, activeNode)
+		tx.sb.ObjectRoot = oldRoot
+		tx.release(currentRoot, PageSize, true)
+		moveErr = tx.commit(false)
 	}
-	if !reused {
-		t.Fatal("fixture allocator didnot reuse formerroot")
+	tx.close()
+	v.endStaging()
+	v.mu.Unlock()
+	if moveErr != nil {
+		t.Fatal("reuse former root as active metadata", moveErr)
+	}
+	last := uint64(1000)
+	if _, e = testPut(v, testKey(last), bytes.Repeat([]byte{0xd3}, PageSize), Options{Accepted: true}); e != nil {
+		t.Fatal(e)
 	}
 	fact, e := v.CloseWithWritebackToken(ID{3})
 	if e != nil {

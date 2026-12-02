@@ -218,11 +218,17 @@ func (b *Bucket) updateUsage(old, next uint64, repeated bool, err error) {
 	u := &b.usage
 	u.changeSerial++
 	if err != nil {
+		var published interface{ MayHavePublished() bool }
+		if errors.As(err, &published) && published.MayHavePublished() {
+			u.invalidate()
+			return
+		}
+
 		// Rejected preconditions/capacity do not change logical lengths.
 		// Immutable create-if-absent probes and capacity handoff retries are
 		// common; invalidating here turns each retry into a full bucket scan.
 		// Ambiguous backend errors still invalidate the count conservatively.
-		if !errors.Is(err, volume.ErrPrecondition) &&
+		if !errors.Is(err, volume.ErrPrecondition) && !errors.Is(err, volume.ErrBusy) &&
 			!(errors.Is(err, volume.ErrFull) && !errors.Is(err, volume.ErrRecovery)) {
 			u.invalidate()
 		}
@@ -521,7 +527,12 @@ func (b *Bucket) scheduleLogicalUsageBootstrapLocked() {
 		// never throw away a completed census merely because another bucket
 		// was publishing at that instant.
 		for err == nil && ctx.Err() == nil {
-			if s.opMu.TryLock() {
+			admission, admitErr := acquireObjectAdmission(ctx, b, principal{cowInternal: true}, volume.ObjectID{}, volume.ID{}, false, nil)
+			if admitErr != nil {
+				err = admitErr
+				break
+			}
+			{
 				if u.mu.TryLock() {
 					after, afterRevision := b.usageStamp()
 					afterScope, scopeErr := b.currentLogicalUsageScope()
@@ -530,10 +541,10 @@ func (b *Bucket) scheduleLogicalUsageBootstrapLocked() {
 						u.scope, u.scopeKnown = scope, true
 					}
 					u.mu.Unlock()
-					s.opMu.Unlock()
+					admission.Close()
 					break
 				}
-				s.opMu.Unlock()
+				admission.Close()
 			}
 			select {
 			case <-ctx.Done():

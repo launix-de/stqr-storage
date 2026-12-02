@@ -367,14 +367,14 @@ static int async_decode_get(stqr_client *c,struct sq_async *p,struct buf *r,void
         range=readnum(r,8);
         if(readnum(r,8)!=info->length||range>p->length||p->offset>info->length||range>info->length-p->offset)r->err=-EPROTO;
     }
-    mode=(unsigned)readnum(r,1);total=readnum(r,8);digest=take(r,32);in=readblob(r,&n);
-    if(done(r)||mode>1||total!=(p->op==0x101?range:info->length)||total>STQR_BUFFER_LIMIT)return -EPROTO;
+    mode=(unsigned)readnum(r,1);total=readnum(r,8);digest=mode==2?NULL:take(r,32);in=readblob(r,&n);
+    if(done(r)||mode>2||(mode==2&&!(p->sent_capabilities&STQR_CAP_DIGEST_TRAILER))||total!=(p->op==0x101?range:info->length)||total>STQR_BUFFER_LIMIT)return -EPROTO;
     if(!mode) {
         stqr_u8 hash[32];if(p->stream.started||n!=total)return -EPROTO;
         err=sq_hash(256,in,n,hash);if(err)return err;
         if(memcmp(hash,digest,32))return -EBADMSG;
         put(&p->stream.data,in,n);if(p->stream.data.err)return p->stream.data.err;
-    } else if(n||!p->stream.ended||total!=p->stream.length||memcmp(digest,p->stream.digest,32))return -EPROTO;
+    } else if(n||!p->stream.ended||total!=p->stream.length||p->stream.digest_trailer!=(mode==2)||(mode==1&&memcmp(digest,p->stream.digest,32)))return -EPROTO;
     err=accept_info(c,info);if(err)return err;
     *data=p->stream.data.p;*actual=p->stream.data.n;p->stream.data.p=NULL;return 0;
 }
@@ -429,7 +429,7 @@ static int async_dispatch(stqr_client *c,unsigned kind,unsigned op,const stqr_u8
     if(kind==3&&(op==5||op==6||op==13)) {
         const stqr_u8 *parent=take(m,16);p=async_find(c,parent);
         if(!p)return 0;
-        err=stream_push(&p->stream,op,m);return err?err:1;
+        err=stream_push(&p->stream,op,m,!!(p->sent_capabilities&STQR_CAP_DIGEST_TRAILER));return err?err:1;
     }
     if(kind!=2 || !(p=async_find(c,id)))return 0;
     if(op!=p->wire_op)return -EPROTO;

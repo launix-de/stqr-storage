@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package server
 
-import "sync/atomic"
+import (
+	"github.com/launix-de/stqr-storage/internal/memorybudget"
+	"sync/atomic"
+)
 
 // Reserve metadata even for empty snapshots and ACKed journals. This covers
 // the descriptor, registry indexes and its possible payload-free RESYNC notice.
@@ -11,12 +14,16 @@ const subscriptionDescriptorBytes = 1024
 
 type subscriptionMemoryCredit struct {
 	counter  *atomic.Int64
+	node     *memorybudget.Credit
 	released atomic.Bool
 }
 
 func (c *subscriptionMemoryCredit) release() {
 	if c != nil && c.released.CompareAndSwap(false, true) {
 		c.counter.Add(-subscriptionDescriptorBytes)
+		if c.node != nil {
+			c.node.Release()
+		}
 	}
 }
 
@@ -25,10 +32,14 @@ func (c *subscriptionMemoryCredit) release() {
 func (r *objectSubscriptionRegistry) retainedBytesLocked() int {
 	return r.bytes + int(r.descriptorBytes.Load())
 }
-func (r *objectSubscriptionRegistry) reserveDescriptorLocked() (*subscriptionMemoryCredit, error) {
+func (r *objectSubscriptionRegistry) reserveDescriptorLocked(ws *wsSession) (*subscriptionMemoryCredit, error) {
 	if r.retainedBytesLocked() > maxSubscriptionJournalBytes-subscriptionDescriptorBytes {
 		return nil, fail(507, "subscription metadata memory budget exhausted")
 	}
+	credit, ok := ws.reserveMemory(subscriptionDescriptorBytes)
+	if !ok {
+		return nil, fail(503, "subscription descriptor memory budget busy; retry")
+	}
 	r.descriptorBytes.Add(subscriptionDescriptorBytes)
-	return &subscriptionMemoryCredit{counter: &r.descriptorBytes}, nil
+	return &subscriptionMemoryCredit{counter: &r.descriptorBytes, node: credit}, nil
 }

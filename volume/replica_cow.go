@@ -26,7 +26,7 @@ func (v *Volume) stageReplicaAppend(t *transaction, old *object, offset, length 
 		}
 		if len(o.Spans) > 0 {
 			last := o.Spans[len(o.Spans)-1]
-			if !last.Direct && last.Codec == Raw && last.Skip == 0 && last.Length == last.Stored && last.Capacity <= BlockSize && last.Checksums == 0 && last.Offset+last.Length == offset && length <= last.Capacity-last.Stored {
+			if !v.readPins.any() && !last.Direct && last.Codec == Raw && last.Skip == 0 && last.Length == last.Stored && last.Capacity <= BlockSize && last.Checksums == 0 && last.Offset+last.Length == offset && length <= last.Capacity-last.Stored {
 				// Only unused bytes beyond the visible CRC prefix are written. The
 				// new prefix CRC lives in the private descriptor, not a shared table.
 				if err := t.appendPayload(o, offset, src, length); err != nil {
@@ -53,13 +53,17 @@ func (v *Volume) stageReplicaData(t *transaction, produce func() ([]dataSpan, er
 	if v.prepareCond == nil {
 		v.prepareCond = sync.NewCond(&v.mu)
 	}
-	shadow := &Volume{dev: v.dev, sb: v.sb, limit: v.limit, cache: v.cache, nodes: v.nodes, state: v.state}
+	shadow := &Volume{readPins: v.readPins, payloads: v.payloads, dev: v.dev, sb: v.sb, limit: v.limit, cache: v.cache, nodes: v.nodes, state: v.state, metadataLease: v.metadataLease, operationGuard: v.operationGuard}
+	shadow.memoryBudget.Store(v.memoryBudget.Load())
+	ownMetadata := v.metadataLease
+	v.metadataLease = nil
 	v.preparing = true
 	t.v = shadow
 	v.mu.Unlock()
 	defer func() {
 		v.mu.Lock()
 		v.preparing = false
+		v.metadataLease = ownMetadata
 		t.v = v
 		if shadow.failed != nil {
 			v.invalidateKeyMembership()
@@ -204,6 +208,9 @@ func (v *Volume) retainSpans(old *object, limit, cutStart, cutEnd uint64) ([]dat
 // remain allocated until publication retires the old descriptor. Direct chunk
 // references can then retain just the unchanged encoded bytes.
 func (v *Volume) packedChunkReferences(s dataSpan) ([]dataSpan, error) {
+	if s.Direct {
+		return []dataSpan{s}, nil
+	}
 	var head [8]byte
 	if s.Stored < 8 {
 		return nil, ErrCorrupt
@@ -214,6 +221,12 @@ func (v *Volume) packedChunkReferences(s dataSpan) ([]dataSpan, error) {
 	count := diskOrder.Uint64(head[:])
 	if s.Skip != 0 || count == 0 || count > (s.Stored-8)/32 || count != (s.Length+BlockSize-1)/BlockSize {
 		return nil, ErrCorrupt
+	}
+	if count > (^uint64(0)-512)/160 {
+		return nil, ErrCorrupt
+	}
+	if err := v.metadataLease.reserve(count*160 + 512); err != nil {
+		return nil, err
 	}
 	previous := uint64(8) + count*32
 	var out []dataSpan

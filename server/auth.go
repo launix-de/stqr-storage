@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/launix-de/stqr-storage/client"
+	"github.com/launix-de/stqr-storage/internal/stripelock"
 	"github.com/launix-de/stqr-storage/volume"
 	"golang.org/x/crypto/bcrypt"
 )
@@ -88,14 +89,13 @@ func (s *Server) writeBlob(name string, value any) error {
 			return e
 		}
 	}
+	if index != nil {
+		return s.publishLocalAccounts(b, index)
+	}
 	return s.metadataWriteAndPublish(func(h *volume.Handle) error {
 		_, e := h.Put(systemKey(name), b, volume.Options{})
 		return e
-	}, func() {
-		if index != nil {
-			s.publishAccountIndex(index)
-		}
-	})
+	}, nil)
 }
 
 func (s *Server) metadataWrite(write func(*volume.Handle) error) error {
@@ -104,51 +104,100 @@ func (s *Server) metadataWrite(write func(*volume.Handle) error) error {
 
 // Keep persistence and RAM publication in the same writer critical section.
 func (s *Server) metadataWriteAndPublish(write func(*volume.Handle) error, publish func()) error {
-	s.systemMu.Lock()
+	return s.metadataWriteAndPublishGuarded(nil, write, publish)
+}
+
+// The caller owns the complete identity/mirror mask. Late native stripe
+// requirements and metadata waits escape to its outer, fully unwound retry.
+func (s *Server) metadataWriteAndPublishGuarded(guard *stripelock.Guard, write func(*volume.Handle) error, publish func()) error {
+	if guard != nil {
+		if !s.systemMu.TryLock() {
+			return &systemMirrorWait{server: s}
+		}
+	} else {
+		s.systemMu.Lock()
+	}
 	defer s.systemMu.Unlock()
-	store, e := s.metadataStore()
-	if e != nil {
-		return e
+	store, err := s.metadataStore()
+	if err != nil {
+		return err
 	}
 	for {
-		h, e := store.Open(true)
-		if e != nil {
-			return e
+		var h *volume.Handle
+		if guard != nil {
+			var acquired bool
+			h, acquired, err = store.TryOpenGuarded(true, guard)
+			if err == nil && !acquired {
+				return &authorityWait{store: store}
+			}
+		} else {
+			h, err = store.Open(true)
 		}
-		e = write(h)
+		if err != nil {
+			return err
+		}
+		err = write(h)
 		h.Close()
-		if !errors.Is(e, volume.ErrFull) || errors.Is(e, volume.ErrRecovery) {
-			if e == nil && publish != nil {
+		if !errors.Is(err, volume.ErrFull) || errors.Is(err, volume.ErrRecovery) {
+			if err == nil && publish != nil {
 				publish()
 			}
-			return e
+			return err
 		}
-		current := store.Size()
-		if current > uint64(^uint64(0)>>1)/2 {
-			return volume.ErrFull
+		if guard != nil {
+			return &metadataGrowthRequired{store: store}
 		}
-		if e = store.Grow(int64(current * 2)); e != nil {
-			return e
-		}
-		s.mu.Lock()
-		c := copyConfig(s.cfg)
-		for i := range c.Volumes {
-			if c.Volumes[i].ID == store.Identity().VolumeID.String() {
-				c.Volumes[i].SizeBytes = int64(store.Size())
-				if m := s.volumes[c.Volumes[i].ID]; m != nil {
-					m.config.SizeBytes = c.Volumes[i].SizeBytes
-				}
-			}
-		}
-		s.cfg = c
-		if !s.metadataPreview {
-			e = saveConfig(s.configPath, c)
-		}
-		s.mu.Unlock()
-		if e != nil {
-			return e
+		if err = s.growMetadataStoreLocked(store); err != nil {
+			return err
 		}
 	}
+}
+
+// A legacy mirror writer can own systemMu while waiting for one of our
+// native stripes. Never wait for that mutex beneath an inherited guard.
+type systemMirrorWait struct{ server *Server }
+
+func (*systemMirrorWait) Error() string { return "system mirror publication admission is busy" }
+func (*systemMirrorWait) Unwrap() error {
+	return fail(503, "system mirror publication admission is busy")
+}
+func (w *systemMirrorWait) wait() { w.server.systemMu.Lock(); w.server.systemMu.Unlock() }
+
+type metadataGrowthRequired struct{ store *volume.Volume }
+
+func (*metadataGrowthRequired) Error() string {
+	return "system metadata volume needs growth outside identity publication"
+}
+func (*metadataGrowthRequired) Unwrap() error { return volume.ErrFull }
+func (s *Server) growMetadataStore(store *volume.Volume) error {
+	s.systemMu.Lock()
+	defer s.systemMu.Unlock()
+	return s.growMetadataStoreLocked(store)
+}
+func (s *Server) growMetadataStoreLocked(store *volume.Volume) error {
+	current := store.Size()
+	if current > uint64(^uint64(0)>>1)/2 {
+		return volume.ErrFull
+	}
+	if err := store.Grow(int64(current * 2)); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cfg := copyConfig(s.cfg)
+	for i := range cfg.Volumes {
+		if cfg.Volumes[i].ID == store.Identity().VolumeID.String() {
+			cfg.Volumes[i].SizeBytes = int64(store.Size())
+			if managed := s.volumes[cfg.Volumes[i].ID]; managed != nil {
+				managed.config.SizeBytes = cfg.Volumes[i].SizeBytes
+			}
+		}
+	}
+	s.cfg = cfg
+	if !s.metadataPreview {
+		return saveConfig(s.configPath, cfg)
+	}
+	return nil
 }
 func (s *Server) initAccounts(allowBootstrap bool) error {
 	var users accountsImage
@@ -223,6 +272,68 @@ type principal struct {
 }
 
 func (s *Server) authenticate(r *http.Request) (principal, error) {
+	// Password work and issuer RPCs precede admission. Only a fresh immutable
+	// account/session cut may become the returned authority afterwards.
+	var networkBefore *accountsIndex
+	networkCredential := false
+	if name, _, ok := r.BasicAuth(); ok && (strings.HasPrefix(name, browserCredentialPrefix) || strings.HasPrefix(name, frontendCredentialPrefix)) {
+		networkCredential = true
+		networkBefore = s.accounts.Load()
+	}
+	p, err := s.authenticateUnchecked(r)
+	if err != nil || p.ClusterPeer {
+		return p, err
+	}
+	actor, err := parseID(p.User.ID)
+	if err != nil {
+		return principal{}, ErrBucketForbidden
+	}
+	guard := stripelock.Acquire(systemIdentityReadMask(actor, volume.ID{}))
+	defer guard.Close()
+	p, err = s.revalidateAuthenticationGuarded(p, guard)
+	if err == nil && networkCredential && !networkAuthenticationUnchanged(networkBefore, p) {
+		return principal{}, ErrBucketForbidden
+	}
+	return p, err
+}
+
+// Called inside the actor read cut, after issuer RPC and fresh local account
+// validation. An equivalent row from a new incarnation is not the old grant.
+func networkAuthenticationUnchanged(before *accountsIndex, p principal) bool {
+	if before == nil || p.referenceAuth == nil {
+		return false
+	}
+	index, known := before.byID[p.User.ID]
+	return known && index < len(before.referenceAuth) && before.referenceAuth[index] != nil && before.referenceAuth[index] == p.referenceAuth
+}
+func (s *Server) revalidateAuthenticationGuarded(p principal, guard *stripelock.Guard) (principal, error) {
+	actor, err := parseID(p.User.ID)
+	if err != nil || guard == nil || !guard.Covers(stripelock.Identity(actor[:]), false) {
+		return principal{}, ErrBucketForbidden
+	}
+	current, stamp, err := s.findAccountWithReferenceStamp(p.User.Name)
+	if err != nil || !sameReferenceAuth(current, p.User) || stamp == nil || p.referenceAuth != nil && p.referenceAuth != stamp || current.Role != "ADMIN" && current.Role != "USER" {
+		return principal{}, ErrBucketForbidden
+	}
+	if p.frontendPermission != 0 && frontendAccountRevision(current) != frontendAccountRevision(p.User) {
+		return principal{}, ErrBucketForbidden
+	}
+	if p.connection != nil && p.connection.invalid.Load() {
+		return principal{}, ErrBucketForbidden
+	}
+	if p.Cookie {
+		s.authMu.Lock()
+		session, ok := s.sessions[p.SessionToken]
+		s.authMu.Unlock()
+		if !ok || session.UserID != current.ID || session.Username != current.Name || session.referenceAuth != stamp || session.CSRF != p.CSRF || !time.Now().Before(session.Expires) {
+			return principal{}, ErrBucketForbidden
+		}
+	}
+	p.User = current
+	p.referenceAuth = stamp
+	return p, nil
+}
+func (s *Server) authenticateUnchecked(r *http.Request) (principal, error) {
 	if name, password, ok := r.BasicAuth(); ok {
 		if strings.HasPrefix(name, browserCredentialPrefix) {
 			return s.authenticateBrowserTunnel(r, name, password)
@@ -281,23 +392,51 @@ func (s *Server) authenticate(r *http.Request) (principal, error) {
 func constantEqual(a, b string) bool { return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1 }
 func (s *Server) createSession(w http.ResponseWriter, p principal) {
 	s.opMu.Lock()
-	defer s.opMu.Unlock()
+	locked := true
+	var guard *stripelock.Guard
+	release := func() {
+		if guard != nil {
+			guard.Close()
+		}
+		if locked {
+			s.opMu.Unlock()
+			locked = false
+		}
+	}
+	defer release()
+	actor, err := parseID(p.User.ID)
+	if err != nil {
+		release()
+		httpError(w, 403, ErrBucketForbidden)
+		return
+	}
+	guard = stripelock.Acquire(systemIdentityReadMask(actor, volume.ID{}))
+	p, err = s.revalidateAuthenticationGuarded(p, guard)
+	if err != nil {
+		release()
+		httpError(w, 403, err)
+		return
+	}
 	if err := s.requireAdmin(p); err != nil {
+		release()
 		httpError(w, 403, err)
 		return
 	}
 	_, stamp, authErr := s.referenceAccountSnapshot(p)
 	if authErr != nil || p.referenceAuth == nil {
+		release()
 		httpError(w, 403, ErrBucketForbidden)
 		return
 	}
 	token, e := randomSecret()
 	if e != nil {
+		release()
 		httpError(w, 500, e)
 		return
 	}
 	csrf, e := randomSecret()
 	if e != nil {
+		release()
 		httpError(w, 500, e)
 		return
 	}
@@ -310,11 +449,13 @@ func (s *Server) createSession(w http.ResponseWriter, p principal) {
 	}
 	if len(s.sessions) >= 1024 {
 		s.authMu.Unlock()
+		release()
 		httpError(w, 503, errors.New("session limit reached"))
 		return
 	}
 	s.sessions[token] = ss
 	s.authMu.Unlock()
+	release()
 	http.SetCookie(w, &http.Cookie{Name: "stqr_session", Value: token, Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode, MaxAge: 12 * 3600})
 	writeJSON(w, 200, map[string]any{"username": p.User.Name, "csrf_token": csrf})
 }

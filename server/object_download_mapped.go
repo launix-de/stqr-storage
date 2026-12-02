@@ -11,6 +11,7 @@ import (
 
 	"github.com/gorilla/websocket"
 	"github.com/launix-de/stqr-storage/client"
+	"github.com/launix-de/stqr-storage/internal/stripelock"
 	"github.com/launix-de/stqr-storage/volume"
 )
 
@@ -86,43 +87,28 @@ func (ws *wsSession) writeMappedObject(ctx context.Context, m client.Message, p 
 	// Match checked copies: local physical records remain authoritative even
 	// when the bucket has clone dependents. Only missing inherited objects
 	// defer to COW resolution after all local guards have unwound.
-	v, h, description, prior, err := b.openSelectedRead(withMembershipRead(ctx), p, op.object)
+	pin, description, prior, err := b.pinLocalRead(withMembershipRead(ctx), p, op.object, op.offset, min(length, uint64(inlineObjectDownload+1)), condition)
 	if err != nil {
-		if errors.Is(err, volume.ErrNotFound) && len(description.ClonePeers) != 0 {
+		if errors.Is(err, volume.ErrNotFound) && !prior.Deleted && len(description.ClonePeers) != 0 {
 			return false, 0, nil
 		}
 		return false, 0, b.absenceError(op.object, prior, err)
 	}
-	defer h.Close()
-	// Match checked copies: revalidate local ownership/epoch after pinning bytes.
-	// This consults only the RAM placement image; it never contacts a peer.
-	if err := b.server.checkObjectBinding(ctx, b.ID(), op.object, true); err != nil {
-		return false, 0, err
-	}
-	key := volume.Key{Bucket: b.ID(), Object: op.object}
-	info, err := h.Stat(key)
-	if err != nil {
-		return false, 0, err
-	}
-	// Preserve CopyTo RPC semantics: EOF itself is empty, offsets past it fail.
-	if op.offset > info.Length {
-		return false, 0, volume.ErrRange
-	}
-	n := uint64(0)
-	if op.offset < info.Length {
-		n = min(length, info.Length-op.offset)
-	}
+	defer pin.Close()
+	info := pin.Info()
+	n := min(length, info.Length-op.offset)
 	if n > inlineObjectDownload {
 		return false, 0, nil
 	}
-	if condition != nil {
-		if err := h.Check(key, *condition); err != nil {
-			return false, 0, err
-		}
+	// Include codec scratch and the bounded partial-send suffix before any
+	// capture/allocation. Under pressure dispatch may select the bounded owned
+	// path instead; the zero-copy optimization is never a reason to fail a GET.
+	credit, ok := ws.reserveMemory(3*n + objectDownloadHeader + (64 << 10))
+	if !ok {
+		return false, 0, nil
 	}
-	if g, err := h.Generation(); err == nil {
-		touchConnectionVolume(ctx, v, g)
-	}
+	defer credit.Release()
+
 	ws.server.ioPriority.users.Add(1)
 	defer ws.server.ioPriority.users.Add(-1)
 	status := 200
@@ -152,7 +138,12 @@ func (ws *wsSession) writeMappedObject(ctx context.Context, m client.Message, p 
 		transferred, err = writeMappedFrame(writer, header, view)
 		return err
 	}
-	_, err = h.WithReadView(key, op.offset, length, func(view volume.ReadView) error {
+	guard := stripelock.RLock(stripelock.Object(pin.Key().Bucket, pin.Key().Object))
+	if !pin.Valid() {
+		guard.Close()
+		return false, 0, fail(503, "object changed before download; retry")
+	}
+	err = pin.WithReadView(func(view volume.ReadView) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -187,7 +178,8 @@ func (ws *wsSession) writeMappedObject(ctx context.Context, m client.Message, p 
 		}
 		return send(view)
 	})
-	h.Close() // Never close a handle inside its WithReadView callback.
+	guard.Close() // Waiting output below must not retain an object stripe.
+	pin.Close()   // Release the pin only after its consumer callback returns.
 	if err == nil && captured != nil {
 		// The captured view is now owned. Network backpressure no longer holds
 		// the volume lock, and concurrent writes cannot alter this response.

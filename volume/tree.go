@@ -127,7 +127,8 @@ func validateTreeChild(parent, child treeNode) error {
 }
 
 func (v *Volume) node(off uint64) (treeNode, error) {
-	if n, ok := v.nodes.get(off); ok {
+	tag := v.metadataIdentity(off)
+	if n, ok := v.nodes.getTagged(off, tag); ok {
 		return n, nil
 	}
 	b, e := v.readOnlyPage(off)
@@ -136,7 +137,7 @@ func (v *Volume) node(off uint64) (treeNode, error) {
 	}
 	n, e := decodeNode(b, v.sb.Identity.VolumeID)
 	if e == nil {
-		v.nodes.put(off, n)
+		v.nodes.putTagged(off, n, tag)
 	}
 	return n, e
 }
@@ -200,6 +201,10 @@ func (t *transaction) loadNode(off uint64, mutable bool) (treeNode, error) {
 }
 
 func (t *transaction) putNode(off uint64, n treeNode) {
+	delete(t.prepaidPages, off) // Re-encoding allocates a new image; external preimages remain owned.
+	if t.reservePage(off) != nil {
+		return
+	}
 	t.pages[off] = encodeNode(n, t.sb.Identity.VolumeID, t.sb.Generation+1)
 }
 func childIndex(n treeNode, key indexKey) int {
@@ -289,7 +294,15 @@ func (t *transaction) insertAt(off uint64, key indexKey, value uint64) (treeEntr
 	r := t.summary(rightOff, right)
 	return t.summary(off, n), &r, nil
 }
-func (t *transaction) set(root *uint64, key indexKey, value uint64) error {
+func (t *transaction) set(root *uint64, key indexKey, value uint64) (err error) {
+	defer func() {
+		if t.resourceErr != nil {
+			err = t.resourceErr
+		}
+	}()
+	if t.resourceErr != nil {
+		return t.resourceErr
+	}
 	if root == &t.sb.ObjectRoot {
 		t.v.addMembershipKey(key)
 		if t.changed == nil {
@@ -430,7 +443,15 @@ func (t *transaction) deleteAt(off uint64, key indexKey) (treeEntry, error) {
 	t.putNode(off, n)
 	return t.summary(off, n), nil
 }
-func (t *transaction) remove(root *uint64, key indexKey) error {
+func (t *transaction) remove(root *uint64, key indexKey) (err error) {
+	defer func() {
+		if t.resourceErr != nil {
+			err = t.resourceErr
+		}
+	}()
+	if t.resourceErr != nil {
+		return t.resourceErr
+	}
 	if root == &t.sb.ObjectRoot {
 		if t.changed == nil {
 			t.changed = make(map[indexKey]bool)

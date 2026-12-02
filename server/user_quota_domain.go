@@ -352,15 +352,20 @@ func (s *Server) parallelUserQuotaUsedLocked(members []*Bucket) (uint64, error) 
 			return 0, &exclusiveMutationRetry{}
 		}
 		placement, revision := b.usageStamp()
-		valid := !u.bootstrapActive && u.valid && u.placement == placement && u.generation == revision &&
-			u.replicaProofValid && u.replicaProofPlacement == placement &&
-			u.replicaProofRevision == revision && u.replicaProofSequence == s.replicas.sequence.Load()
+		current, err := b.refreshLogicalUsageStampLocked(placement, revision)
+		if err != nil {
+			u.mu.Unlock()
+			return 0, err
+		}
+		// Unpublished replicated growth is already retained in q.userReserved.
+		// Requiring a zero-pending receipt census would reject every concurrent
+		// prefix write and force normal requests back into disk scans.
+		valid := !u.bootstrapActive && current
 		value := u.bytes
 		u.mu.Unlock()
 		if !valid {
 			return 0, &exclusiveMutationRetry{}
 		}
-		var err error
 		used, err = checkedUserQuotaSum(used, value)
 		if err != nil {
 			return 0, err

@@ -3,7 +3,8 @@ package volume
 
 import (
 	"bytes"
-	"encoding/json"
+	"errors"
+	"github.com/launix-de/stqr-storage/internal/stripelock"
 	"io"
 )
 
@@ -15,87 +16,159 @@ func (v *Volume) Checkpoint() error {
 	}
 	return v.sync()
 }
+
+// Compact uses bounded per-object phases. Normal object operations can run
+// between moves. A crash-resumable move briefly fences this volume's writes,
+// but never takes a process-wide or whole-volume object-stripe mask.
 func (v *Volume) Compact() error {
 	v.mu.Lock()
-	defer v.mu.Unlock()
-	v.beginMaintenance()
-	defer v.endMaintenance()
-	if e := v.check(false); e != nil {
-		return e
-	}
-	if err := v.flushDeferred(); err != nil {
+	if err := v.check(false); err != nil {
+		v.mu.Unlock()
 		return err
 	}
-	return v.compactLocked()
-}
-
-// Defragmentation moves one object per committed transaction. The source is
-// released only after payload, index and byte-exact free ranges commit together.
-// It requires a suitable free destination; no permanent second bank is reserved.
-func (v *Volume) compactLocked() error {
-	if v.preparing {
+	if v.compacting || v.preparing || v.maintenance != 0 || v.payloads.any() {
+		v.mu.Unlock()
 		return ErrBusy
 	}
-	if err := v.walkIndexBounds(indexKey{3}, indexKey{4}, func(indexEntry) error { return ErrBusy }); err != nil {
+	v.compacting = true
+	v.beginMaintenance()
+	err := v.flushDeferred()
+	v.endMaintenance()
+	v.mu.Unlock()
+	defer func() { v.mu.Lock(); v.compacting = false; v.mu.Unlock() }()
+	if err != nil {
 		return err
 	}
-	if v.sb.Moving {
-		if e := v.resumeMoveLocked(); e != nil {
-			return e
+	h, err := v.Open(false)
+	if err != nil {
+		return err
+	}
+	defer h.Close()
+	for {
+		v.mu.RLock()
+		moving, key := v.sb.Moving, v.sb.MoveKey
+		v.mu.RUnlock()
+		if !moving {
+			break
+		}
+		if _, err = runGuardedAction(h, key, ID{}, func(g *stripelock.Guard) (struct{}, error) { return struct{}{}, v.compactMoveStep(g) }); err != nil {
+			return err
 		}
 	}
 	for {
 		moved := false
 		var cursor *Key
 		for {
-			records, e := v.scanObjectPage(cursor, 128)
-			if e != nil {
-				return e
+			records, err := h.ScanObjects(cursor, 128)
+			if err != nil {
+				return err
 			}
 			if len(records) == 0 {
 				break
 			}
-			for _, r := range records {
-				o, e := v.loadObject(r.Key)
-				if e != nil {
-					return e
+			for _, record := range records {
+				didMove, err := runGuardedAction(h, record.Key, ID{}, func(g *stripelock.Guard) (bool, error) { return v.compactStartObject(record.Key, g) })
+				if err != nil {
+					return err
 				}
-				if objectAliases(o) {
-					if e = v.rewriteObject(r.Key, o, o.Info.Compression, Options{}); e != nil {
-						return e
+				moved = moved || didMove
+				for {
+					v.mu.RLock()
+					moving, key := v.sb.Moving, v.sb.MoveKey
+					v.mu.RUnlock()
+					if !moving {
+						break
 					}
-					o, e = v.loadObject(r.Key)
-					if e != nil {
-						return e
-					}
-				}
-				if !o.Info.Deleted {
-					for i := range o.Spans {
-						target, found, e := v.moveTarget(o.Spans[i])
-						if e != nil {
-							return e
-						}
-						if found {
-							if e = v.beginMove(r.Key, i, target); e != nil {
-								return e
-							}
-							moved = true
-							o, e = v.loadObject(r.Key)
-							if e != nil {
-								return e
-							}
-						}
+					if _, err = runGuardedAction(h, key, ID{}, func(g *stripelock.Guard) (struct{}, error) { return struct{}{}, v.compactMoveStep(g) }); err != nil {
+						return err
 					}
 				}
-				k := r.Key
-				cursor = &k
 			}
+			key := records[len(records)-1].Key
+			cursor = &key
 		}
 		if !moved {
 			return nil
 		}
 	}
 }
+
+func (v *Volume) compactStartObject(key Key, guard *stripelock.Guard) (bool, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if err := v.check(false); err != nil {
+		return false, err
+	}
+	if v.preparing || v.maintenance != 0 || v.checkpointing || v.payloads.any() {
+		return false, ErrBusy
+	}
+	v.beginMaintenance()
+	defer v.endMaintenance()
+	oldGuard := v.operationGuard
+	v.operationGuard = guard
+	defer func() { v.operationGuard = oldGuard }()
+	done := v.scopedMetadata()
+	defer done()
+	if err := v.walkIndexBounds(indexKey{3}, indexKey{4}, func(indexEntry) error { return ErrBusy }); err != nil {
+		return false, err
+	}
+	object, err := v.loadObject(key)
+	if errors.Is(err, ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if objectAliases(object) {
+		if err = v.rewriteObject(key, object, object.Info.Compression, Options{}); err != nil {
+			return false, err
+		}
+		object, err = v.loadObject(key)
+		if err != nil {
+			return false, err
+		}
+	}
+	if object.Info.Deleted {
+		return false, nil
+	}
+	for i, span := range object.Spans {
+		target, found, err := v.moveTarget(span)
+		if err != nil {
+			return false, err
+		}
+		if !found {
+			continue
+		}
+		if err = v.beginMove(key, i, target); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	return false, nil
+}
+
+func (v *Volume) compactMoveStep(guard *stripelock.Guard) error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if err := v.check(false); err != nil {
+		return err
+	}
+	if !v.sb.Moving {
+		return nil
+	}
+	if v.preparing || v.maintenance != 0 || v.checkpointing {
+		return ErrBusy
+	}
+	v.beginMaintenance()
+	defer v.endMaintenance()
+	oldGuard := v.operationGuard
+	v.operationGuard = guard
+	defer func() { v.operationGuard = oldGuard }()
+	done := v.scopedMetadata()
+	defer done()
+	return v.moveStepLocked()
+}
+
 func (v *Volume) scanObjectPage(after *Key, limit int) ([]ObjectRecord, error) {
 	var out []ObjectRecord
 	var cursor indexKey
@@ -125,7 +198,7 @@ func (v *Volume) scanObjectPage(after *Key, limit int) ([]ObjectRecord, error) {
 func (v *Volume) rewriteObject(k Key, old *object, codec Compression, opts Options) error {
 	t := v.transaction()
 	pieces := oldPieces(v, old, old.Info.Length, 0, 0)
-	spans, e := t.storePacked(pieces, codec)
+	spans, e := v.stageReplicaPayload(t, pieces, codec)
 	if e != nil {
 		return e
 	}
@@ -193,73 +266,6 @@ func (v *Volume) scanLocked(bucket ID, start, end ObjectID, fn func(Key, Info) e
 		return fn(k, o.Info)
 	})
 }
-func (v *Volume) Scrub() error {
-	v.mu.RLock()
-	defer v.mu.RUnlock()
-	if e := v.check(false); e != nil {
-		return e
-	}
-	v.cache.clear()
-	v.nodes.clear()
-	return v.scrubLocked()
-}
-func (v *Volume) scrubLocked() error {
-	if err := treeWalk(v.node, v.sb.FreeRoot, func(treeEntry) error { return nil }); err != nil {
-		return err
-	}
-	if _, _, err := v.localMetadataLocked(); err != nil {
-		return err
-	}
-	buf := make([]byte, BlockSize)
-	return v.walkIndex(func(x indexEntry) error {
-		if x.Key[0] == 3 {
-			return nil
-		}
-		if x.Key[0] == 2 {
-			r, e := v.replicaAt(x.Value)
-			if e != nil {
-				return e
-			}
-			if r.object == 0 {
-				return nil
-			}
-			o, e := v.loadObjectAt(r.object)
-			if e != nil {
-				return e
-			}
-			for _, s := range o.Spans {
-				for off := uint64(0); off < s.Length; {
-					n := min(uint64(len(buf)), s.Length-off)
-					if e = v.readSpan(s, buf[:n], off); e != nil {
-						return e
-					}
-					off += n
-				}
-			}
-			return nil
-		}
-		if x.Key[0] == 1 {
-			var id ID
-			copy(id[:], x.Key[1:17])
-			_, _, e := v.loadDedupe(id)
-			return e
-		}
-		o, e := v.loadObject(x.Key.object())
-		if e != nil {
-			return e
-		}
-		for _, s := range o.Spans {
-			for off := uint64(0); off < s.Length; {
-				n := min(uint64(len(buf)), s.Length-off)
-				if e = v.readSpan(s, buf[:n], off); e != nil {
-					return e
-				}
-				off += n
-			}
-		}
-		return nil
-	})
-}
 
 // Snapshot frames carry logical ranges, never physical offsets. Keeping a fixed
 // chunk size also makes semantic export digests stable across format revisions.
@@ -272,228 +278,6 @@ type snapshotFrame struct {
 	Request      RequestRecord `json:",omitzero"`
 	Segmented    bool          `json:",omitzero"`
 	ImportShadow bool          `json:",omitzero"`
-}
-
-func (v *Volume) Export(dst io.Writer) error {
-	v.mu.RLock()
-	defer v.mu.RUnlock()
-	if e := v.check(false); e != nil {
-		return e
-	}
-	if err := v.walkIndexBounds(indexKey{3}, indexKey{4}, func(indexEntry) error { return ErrBusy }); err != nil {
-		return err
-	}
-	enc := json.NewEncoder(dst)
-	if e := enc.Encode(snapshotFrame{Kind: "STQR-SNAPSHOT-2"}); e != nil {
-		return e
-	}
-	metadata, _, err := v.localMetadataLocked()
-	if err != nil {
-		return err
-	}
-	if len(metadata) > 0 {
-		if err := enc.Encode(snapshotFrame{Kind: "local-metadata", Data: metadata}); err != nil {
-			return err
-		}
-	}
-	e := v.walkIndex(func(x indexEntry) error {
-		if x.Key[0] != 0 {
-			return nil
-		}
-		k := x.Key.object()
-		o, e := v.loadObject(k)
-		if e != nil {
-			return e
-		}
-		if e = enc.Encode(snapshotFrame{Kind: "object", Key: k, Info: o.Info, Segmented: o.Segmented, ImportShadow: o.importShadow}); e != nil {
-			return e
-		}
-		buf := make([]byte, 64<<10)
-		for _, s := range o.Spans {
-			for off := uint64(0); off < s.Length; {
-				n := min(uint64(len(buf)), s.Length-off)
-				if e = v.readSpan(s, buf[:n], off); e != nil {
-					return e
-				}
-				if e = enc.Encode(snapshotFrame{Kind: "data", Offset: s.Offset + off, Data: buf[:n]}); e != nil {
-					return e
-				}
-				off += n
-			}
-		}
-		return enc.Encode(snapshotFrame{Kind: "end"})
-	})
-	if e != nil {
-		return e
-	}
-	if e = v.scanRequestsLocked(func(r RequestRecord) error {
-		d, _, err := v.loadDedupe(r.ID)
-		if err != nil {
-			return err
-		}
-		return enc.Encode(snapshotFrame{Kind: "request", Request: r, ImportShadow: d.importShadow})
-	}); e != nil {
-		return e
-	}
-	return enc.Encode(snapshotFrame{Kind: "complete"})
-}
-
-// Import validates the complete stream in a temporary volume before publishing
-// records to the empty destination. The destination transaction is staged until
-// the stream's end marker, so malformed input cannot expose partial objects.
-func (v *Volume) Import(src io.Reader, codec *Compression) error {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	if e := v.check(true); e != nil {
-		return e
-	}
-	if v.sb.Objects != 0 || v.sb.Sequence != 0 {
-		return ErrBusy
-	}
-	if codec != nil && !codec.valid() {
-		return ErrRange
-	}
-	d := json.NewDecoder(src)
-	var f snapshotFrame
-	if e := d.Decode(&f); e != nil || f.Kind != "STQR-SNAPSHOT-2" {
-		return ErrCorrupt
-	}
-	// Validate in a sparse RAM device: only written pages occupy memory, and
-	// nothing is ever staged in a temporary file.
-	dev, e := NewMemory(int64(v.sb.Identity.Size))
-	if e != nil {
-		return e
-	}
-	identity := v.sb.Identity
-	temp, e := Format(dev, FormatOptions{ClusterID: identity.ClusterID, NodeID: identity.NodeID, VolumeID: identity.VolumeID, Class: identity.Class})
-	if e != nil {
-		dev.Close()
-		return e
-	}
-	defer temp.Close()
-	for {
-		f = snapshotFrame{}
-		if e = d.Decode(&f); e != nil {
-			return ErrCorrupt
-		}
-		if f.Kind == "complete" {
-			var extra any
-			if e = d.Decode(&extra); e != io.EOF {
-				return ErrCorrupt
-			}
-			break
-		}
-		h, e := temp.Open(true)
-		if e != nil {
-			return e
-		}
-		switch f.Kind {
-		case "local-metadata":
-			if temp.sb.LocalMetadataRoot != 0 || len(f.Data) == 0 {
-				e = ErrCorrupt
-			} else {
-				e = h.SetLocalMetadata(f.Data)
-			}
-		case "object":
-			key, info := f.Key, f.Info
-			if codec != nil {
-				info.Compression = *codec
-			}
-			e = h.Restore(key, info, func(yield func(uint64, io.Reader, uint64) error) error {
-				for {
-					var frame snapshotFrame
-					if err := d.Decode(&frame); err != nil {
-						return ErrCorrupt
-					}
-					if frame.Kind == "end" {
-						return nil
-					}
-					if frame.Kind != "data" || len(frame.Data) == 0 {
-						return ErrCorrupt
-					}
-					if err := yield(frame.Offset, bytes.NewReader(frame.Data), uint64(len(frame.Data))); err != nil {
-						return err
-					}
-				}
-			}, Options{restoreSegmented: f.Segmented, ImportShadow: f.ImportShadow})
-		case "request":
-			e = h.RestoreRequestWithOptions(f.Request, Options{ImportShadow: f.ImportShadow})
-		default:
-			e = ErrCorrupt
-		}
-		h.Close()
-		if e != nil {
-			return e
-		}
-	}
-	// Import swaps a separately built key index; invalidate any prior empty
-	// membership proof before copying/publishing that new index.
-	v.invalidateKeyMembership()
-	// The destination is empty: its data area is entirely unreferenced.
-	// Stream the validated allocated pages there without retaining an entire
-	// snapshot/directory in RAM. Only its two existing root pages need redo.
-	buffer := make([]byte, BlockSize)
-	copiedUntil := dataStart
-	copyRegion := func(begin, end uint64) error {
-		start := max(begin/PageSize*PageSize, copiedUntil)
-		stop := min(align(end), identity.Size)
-		for start < stop {
-			n := min(uint64(len(buffer)), stop-start)
-			if err := readFullAt(temp.dev, buffer[:n], start); err != nil {
-				return err
-			}
-			if err := v.write(buffer[:n], start); err != nil {
-				return err
-			}
-			start += n
-		}
-		copiedUntil = max(copiedUntil, stop)
-		return nil
-	}
-	previous := dataStart
-	e = treeWalk(temp.node, temp.sb.FreeRoot, func(x treeEntry) error {
-		off := keyOffset(x.key)
-		if off > previous {
-			if err := copyRegion(previous, off); err != nil {
-				return err
-			}
-		}
-		previous = off + x.value
-		return nil
-	})
-	if e != nil {
-		return e
-	}
-	if previous < identity.Size {
-		if e = copyRegion(previous, identity.Size); e != nil {
-			return e
-		}
-	}
-	t := v.transaction()
-	if v.accounting != nil {
-		if err := temp.initAccounting(); err != nil {
-			return err
-		}
-		t.replaceAccounting = true
-		t.replacementAll = temp.accounting
-		if v.owned != nil {
-			if err := temp.SetOwnershipFilter(v.ownerStamp, v.ownerFilter); err != nil {
-				return err
-			}
-			t.replacementOwned = temp.owned
-		}
-	}
-	t.sb = temp.sb
-	t.sb.Generation = max(v.sb.Generation, temp.sb.Generation)
-	t.sb.Sequence = max(v.sb.Sequence, temp.sb.Sequence)
-	for _, off := range []uint64{treeStart, treeStart + PageSize} {
-		page, e := temp.readPage(off)
-		if e != nil {
-			return e
-		}
-		t.pages[off] = page
-	}
-	return t.commit(false)
 }
 
 func (v *Volume) copyToLocked(k Key, offset, length uint64, dst io.Writer) (uint64, error) {

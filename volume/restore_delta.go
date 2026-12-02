@@ -5,93 +5,154 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"io"
+	"sort"
 )
 
-// RestorePatch is one changed logical interval of a fenced migration shadow.
-// Intervals must be disjoint and sorted. The complete source contents is published
-// atomically with all patches; intermediate objects are never visible.
+// RestorePatch is one sorted, disjoint changed interval of a migration shadow.
 type RestorePatch struct {
 	Offset uint64
 	Data   []byte
 }
 
-// RestoreDelta patches an existing non-authoritative raw snapshot in place. It
-// requires the exact previously imported bytes and unchanged logical length.
-// Ordinary client mutations must use PUT_RANGE rather than this trusted import operation.
 func (h *Handle) RestoreDelta(k Key, base [32]byte, info Info, patches []RestorePatch, opts Options) error {
-	return h.doAcceptedOptions(opts, func(v *Volume) error {
-		if opts.RequestID != (ID{}) || opts.Compression != nil && *opts.Compression != Raw {
-			return ErrRange
+	source := func(yield func(uint64, io.Reader, uint64) error) error {
+		for _, patch := range patches {
+			if len(patch.Data) == 0 {
+				return ErrRange
+			}
+			if err := yield(patch.Offset, bytes.NewReader(patch.Data), uint64(len(patch.Data))); err != nil {
+				return err
+			}
 		}
-		old, err := v.loadObject(k)
+		return nil
+	}
+	return h.RestoreDeltaSource(k, base, info, source, opts)
+}
+
+// RestoreDeltaSource hashes the immutable base outside v.mu, receives changed
+// extents into their final private locations, and retains every unchanged old
+// span. It never buffers or recopies the complete base. Only fenced raw import
+// shadows of unchanged logical length accept this trusted operation.
+func (h *Handle) RestoreDeltaSource(k Key, base [32]byte, info Info, source ExtentSource, opts Options) error {
+	if opts.RequestID != (ID{}) || opts.Compression != nil && *opts.Compression != Raw || !opts.ImportShadow || info.Compression != Raw || info.Deleted {
+		return ErrRange
+	}
+	pin, err := h.PinRead(k, 0, ^uint64(0))
+	if err != nil {
+		return err
+	}
+	defer pin.Close()
+	if !pin.object.importShadow || pin.info != info {
+		return ErrPrecondition
+	}
+	if err = pin.shadow.precondition(pin.object, opts); err != nil {
+		return err
+	}
+	digest := sha256.New()
+	if _, err = pin.WriteTo(digest); err != nil {
+		return err
+	}
+	if !bytes.Equal(digest.Sum(nil), base[:]) || !pin.Valid() {
+		return ErrPrecondition
+	}
+	v, err := h.operationVolume(true)
+	if err != nil {
+		return err
+	}
+	if opts.importReservation == nil {
+		reservation, err := v.BeginImport(k, info, opts, h.borrowedGuard())
 		if err != nil {
 			return err
 		}
-		if err = v.precondition(old, opts); err != nil {
+		defer reservation.Abort()
+		if source != nil {
+			if err = source(func(offset uint64, reader io.Reader, length uint64) error {
+				if reader == nil {
+					return ErrRange
+				}
+				child, err := reservation.beginExtentGuarded(offset, length, h.borrowedGuard())
+				if err != nil {
+					return err
+				}
+				return child.WriteFrom(reader)
+			}); err != nil {
+				return err
+			}
+		}
+		if err = reservation.Seal(); err != nil {
 			return err
 		}
-		if !old.importShadow || !opts.ImportShadow || info.Deleted || old.Info.Deleted || info.Length != old.Info.Length || info.Compression != Raw || old.Info.Compression != Raw {
-			return ErrPrecondition
-		}
-		hash := sha256.New()
-		var preimage bytes.Buffer
-		var dst io.Writer = hash
-		// Optional delta manifests are bounded to 64 MiB. Reuse these verified bytes
-		// when updating checksums, rather than reading each checksum block twice.
-		if old.Info.Length <= 64<<20 {
-			dst = io.MultiWriter(hash, &preimage)
-		}
-		if _, e := v.copyToLocked(k, 0, old.Info.Length, dst); e != nil {
-			return e
-		}
-		if !bytes.Equal(hash.Sum(nil), base[:]) {
-			return ErrPrecondition
-		}
-		if busy, e := v.pending(k); e != nil {
-			return e
-		} else if busy {
-			return ErrBusy
-		}
-		var end uint64
-		for _, p := range patches {
-			if len(p.Data) == 0 || p.Offset < end || p.Offset > info.Length || uint64(len(p.Data)) > info.Length-p.Offset {
+		opts = opts.WithImportReservation(reservation)
+	}
+	reservation := opts.importReservation
+	_, err = withPreparedKeyHandle(h, k, opts.Accepted, ID{}, reservation.preparePublication, reservation.clearPrepared, func(v *Volume) (struct{}, error) {
+		run := func() (err error) {
+			if !pin.Valid() {
+				return ErrPrecondition
+			}
+			if err = reservation.acquire(v, k, info, opts); err != nil {
+				return err
+			}
+			defer func() { reservation.finish(err == nil) }()
+			if busy, e := v.pending(k); e != nil {
+				return e
+			} else if busy {
+				return ErrBusy
+			}
+			checked := opts
+			checked.Compare = nil // bytes were checked against this still-valid immutable base.
+			if err = v.precondition(pin.object, checked); err != nil {
+				return err
+			}
+			if reservation.encoded {
 				return ErrRange
 			}
-			end = p.Offset + uint64(len(p.Data))
-		}
-		t := v.transaction()
-		defer t.close()
-		o := cloneObject(old)
-		dense := true
-		var covered uint64
-		for _, span := range o.Spans {
-			if span.Offset != covered || span.Direct || span.Codec != Raw {
-				dense = false
+			tx := v.transaction()
+			tx.admissionTag = opts.AdmissionTag
+			defer tx.close()
+			next, err := tx.adoptImport(reservation)
+			if err != nil {
+				return err
 			}
-			covered = span.Offset + span.Length
-		}
-		dense = dense && covered == info.Length
-		if dense {
-			for i := range o.Spans {
-				if err = t.patchRawBatch(&o.Spans[i], patches, preimage.Bytes()); err != nil {
-					return err
+			for _, span := range pin.object.Spans {
+				cursor, end := span.Offset, span.Offset+span.Length
+				first := sort.Search(len(reservation.extents), func(i int) bool { part := reservation.extents[i]; return part.offset+part.data.length > cursor })
+				keep := func(from, to uint64) {
+					if from < to {
+						copy := span
+						copy.Skip += from - span.Offset
+						copy.Offset = from
+						copy.Length = to - from
+						next = append(next, copy)
+					}
 				}
-			}
-		} else {
-			for _, p := range patches {
-				if err = t.writeRange(o, p.Offset, uint64(len(p.Data)), bytes.NewReader(p.Data), Raw); err != nil {
-					return err
+				for i := first; i < len(reservation.extents) && reservation.extents[i].offset < end; i++ {
+					part := reservation.extents[i]
+					keep(cursor, min(end, part.offset))
+					cursor = max(cursor, part.offset+part.data.length)
 				}
+				keep(cursor, end)
 			}
+			sort.Slice(next, func(i, j int) bool { return next[i].Offset < next[j].Offset })
+			object := cloneObject(pin.object)
+			object.Spans = next
+			object.Info = info
+			object.Segmented = object.Segmented || len(next) > 1
+			object.dirtyFrom = -1
+			releaseUnsharedData(tx, pin.object, object)
+			if err = tx.saveObject(k, object); err != nil {
+				return err
+			}
+			if err = tx.commitReserved(opts.UseGuaranteed, opts.InFlightAllowance, opts.GuaranteedAllowance); err != nil {
+				return err
+			}
+			v.cache.remove(k)
+			return nil
 		}
-		o.Info = info
-		if err = t.saveObject(k, o); err != nil {
-			return err
+		if opts.Accepted {
+			return struct{}{}, v.acceptedBuild(run)
 		}
-		if err = t.commitReserved(opts.UseGuaranteed, opts.InFlightAllowance, opts.GuaranteedAllowance); err != nil {
-			return err
-		}
-		v.cache.remove(k)
-		return nil
+		return struct{}{}, run()
 	})
+	return err
 }

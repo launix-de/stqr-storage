@@ -380,6 +380,12 @@ func (s *Server) cowPeerMutation(ctx context.Context, m client.Message, bucket v
 	// every volume checkpoint, not merely a flag on this RPC.
 	acceptedBucket, accepted := ctx.Value(cowAcceptedBucketKey{}).(volume.ID)
 	opt := volume.Options{RequestID: request, Accepted: accepted && acceptedBucket == bucket}
+	reservation, opt, err := b.stageCOWImport(ctx, volume.Key{Bucket: bucket, Object: object}, snapshot, opt)
+	if err != nil {
+		return nil, err
+	}
+	defer reservation.Abort()
+	stream.data = reservation
 	_, err = b.mutate(ctx, principal{cowInternal: true}, object, cowRestoreOpcode, 0, uint64(stream.length), stream, nil, opt)
 	return nil, err
 }

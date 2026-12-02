@@ -138,8 +138,10 @@ func (s *Server) combineObjectReference(ctx context.Context, m client.Message, w
 	if release == nil {
 		return q.result.body, q.result.err
 	}
-	defer release()
 	followers := s.referenceCoordination.take(bucket, q)
+	// Election/batch selection is complete. Native CAS is the storage cut;
+	// another batch must not wait on this batch's peer acknowledgments.
+	release()
 	if len(followers) == 0 {
 		return s.executeObjectReferenceHeld(ctx, m, ws, p, true)
 	}

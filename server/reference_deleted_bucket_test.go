@@ -343,11 +343,8 @@ func TestDeletedBucketProvenanceCannotLoseReceiptHistory(t *testing.T) {
 
 func TestDeletedBucketProofDoesNotWaitForReferenceMutation(t *testing.T) {
 	f := newCombiningFixture(t)
-	release, err := f.s.referenceCoordination.acquire(context.Background(), f.b.ID())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer release()
+	barrier := holdReferenceRoot(f.b, true)
+	defer barrier.Close()
 	var target client.ObjectID
 	target[0] = 77
 	message := referenceRequest(f.b, target, client.NewRequestID(), nil)
@@ -356,6 +353,6 @@ func TestDeletedBucketProofDoesNotWaitForReferenceMutation(t *testing.T) {
 	defer cancel()
 	body, err := f.s.executeObjectReference(ctx, message, f.ws, f.p)
 	if err != nil || !bytes.Equal(body, []byte{0}) {
-		t.Fatal("readonly proof queued behind ORF1 mutation gate", body, err)
+		t.Fatal("readonly proof queued behind root publication stripe", body, err)
 	}
 }

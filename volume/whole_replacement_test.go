@@ -93,8 +93,8 @@ func TestWholeRawSameSizeAndShrinkReuseExistingSpan(t *testing.T) {
 					t.Fatal(err)
 				}
 				got := assertPackedRaw(t, v, k, uint64(size))
-				if !accepted && size > 0 && got != at {
-					t.Fatal("fitting whole replacement moved its allocation")
+				if size == len(old) && got == at {
+					t.Fatal("whole replacement overwrote the published allocation")
 				}
 				if accepted && size == len(old) && got == at {
 					t.Fatal("accepted replacement overwrote durably referenced payload")

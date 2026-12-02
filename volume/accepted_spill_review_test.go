@@ -33,7 +33,7 @@ func TestAcceptedSpillEncodedPartialPagesBoundedDuringImport(t *testing.T) {
 	source := func(yield func(EncodedChunk) error) error {
 		passes++
 		var before runtime.MemStats
-		if passes == 2 {
+		if passes == 1 {
 			runtime.GC()
 			runtime.ReadMemStats(&before)
 		}
@@ -42,7 +42,7 @@ func TestAcceptedSpillEncodedPartialPagesBoundedDuringImport(t *testing.T) {
 				return err
 			}
 		}
-		if passes == 2 {
+		if passes == 1 {
 			runtime.GC()
 			var after runtime.MemStats
 			runtime.ReadMemStats(&after)
@@ -65,7 +65,7 @@ func TestAcceptedSpillEncodedPartialPagesBoundedDuringImport(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Logf("32-MiB partial-page import retained %d bytes in active source callback", retained)
-	if passes != 2 || retained > 16<<20 {
+	if passes != 1 || retained > 16<<20 {
 		t.Fatal("encoded partial-page staging retained an object-sized page directory", passes, retained)
 	}
 	if directPages(t, v.deferred.store) == 0 || v.deferred.store.held > deferredPageLimit {
@@ -289,11 +289,8 @@ func TestAcceptedSpillReadViewStableUntilFencePublication(t *testing.T) {
 		case <-time.After(3 * time.Second):
 			return errors.New("physical checkpoint did not finish while view was pinned")
 		}
-		select {
-		case <-fenced:
-			return errors.New("fence publication completed while its read view was pinned")
-		default:
-		}
+		// Immutable overlay page ownership permits fence completion before view.Close.
+		// The bytes below must still equal the captured cut.
 		var got bytes.Buffer
 		if _, err := view.WriteTo(&got); err != nil {
 			return err

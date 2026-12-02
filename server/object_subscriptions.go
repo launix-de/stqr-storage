@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 
 	"github.com/launix-de/stqr-storage/client"
+	"github.com/launix-de/stqr-storage/internal/memorybudget"
 	"github.com/launix-de/stqr-storage/volume"
 )
 
@@ -38,6 +39,7 @@ type subscriptionJournalEntry struct {
 	cursor uint64
 	bytes  int
 	update client.ObjectUpdate
+	memory *memorybudget.Credit
 }
 type objectSubscriptionRegistry struct {
 	mu              sync.Mutex
@@ -80,6 +82,12 @@ func (r *objectSubscriptionRegistry) removeLocked(sub *objectSubscription) {
 	if len(r.objects[sub.key]) == 0 {
 		delete(r.objects, sub.key)
 	}
+	for _, entry := range sub.journal {
+		if entry.memory != nil {
+			entry.memory.Release()
+		}
+	}
+	sub.journal = nil
 	r.count--
 	r.bytes -= sub.bytes
 	sub.memory.release()
@@ -120,7 +128,7 @@ func (r *objectSubscriptionRegistry) add(sub *objectSubscription) error {
 	}
 	// Byte admission includes empty descriptors, indexes and deferred invalidations;
 	// neither a zero-byte snapshot nor a drained journal makes a watch free.
-	memory, err := r.reserveDescriptorLocked()
+	memory, err := r.reserveDescriptorLocked(sub.ws)
 	if err != nil {
 		return err
 	}
@@ -142,6 +150,11 @@ func (r *objectSubscriptionRegistry) watched(key volume.Key) bool {
 	return len(r.objects[key]) != 0
 }
 func (r *objectSubscriptionRegistry) sendLocked(sub *objectSubscription, u client.ObjectUpdate) bool {
+	temporary, ok := sub.ws.reserveMemory(uint64(len(u.Data)) + 256)
+	if !ok {
+		return r.deferResyncLocked(sub, u)
+	}
+	defer temporary.Release()
 	body, err := u.MarshalBinary()
 	if err != nil {
 		sub.ws.close()
@@ -149,25 +162,19 @@ func (r *objectSubscriptionRegistry) sendLocked(sub *objectSubscription, u clien
 	}
 	if sub.ws.durabilityCap.Load() {
 		if mark, ok := sub.ws.server.acceptedMark(sub.key.Bucket); ok {
-			notice := client.EncodeMessage(client.Message{Kind: client.Push, Opcode: client.DurabilityNotice, Body: mark.MarshalBinary()})
-			select {
-			case sub.ws.responses <- notice:
-			default:
+			if !sub.ws.tryQueueMessage(client.Message{Kind: client.Push, Opcode: client.DurabilityNotice, Body: mark.MarshalBinary()}) {
 				return r.deferResyncLocked(sub, u)
 			}
 		}
 	}
-	frame := client.EncodeMessage(client.Message{Kind: client.Push, Opcode: client.ObjectUpdateMessage, ID: client.NewRequestID(), Body: body})
-	select {
-	case sub.ws.responses <- frame:
+	if sub.ws.tryQueueMessage(client.Message{Kind: client.Push, Opcode: client.ObjectUpdateMessage, ID: client.NewRequestID(), Body: body}) {
 		return true
-	default:
-		return r.deferResyncLocked(sub, u)
 	}
+	return r.deferResyncLocked(sub, u)
 }
 
-// Called under the same native write handle which committed the mutation. The
-// reader registers under a native read handle, closing the snapshot/listen gap.
+// Called under the same explicit object guard that committed the mutation.
+// Readers register under a matching shared guard, closing the snapshot/listen gap.
 func (r *objectSubscriptionRegistry) publish(key volume.Key, info volume.Info, h *volume.Handle, volumes ...*volume.Volume) {
 	var generation uint64
 	if h != nil {
@@ -190,6 +197,12 @@ func (r *objectSubscriptionRegistry) publish(key volume.Key, info volume.Info, h
 func (r *objectSubscriptionRegistry) publishCaptured(key volume.Key, info volume.Info, generation uint64, capture func(uint64, uint64) ([]byte, error), volumes ...*volume.Volume) {
 	r.mu.Lock()
 	var reserved uint64
+	var captureCredits []*memorybudget.Credit
+	defer func() {
+		for _, credit := range captureCredits {
+			credit.Release()
+		}
+	}()
 	defer func() { r.snapshotBytes -= reserved; r.mu.Unlock() }()
 	type ticket struct {
 		sub           *objectSubscription
@@ -249,7 +262,10 @@ func (r *objectSubscriptionRegistry) publishCaptured(key volume.Key, info volume
 			if !ok {
 				if n > maxObjectStagingBytes-r.snapshotBytes {
 					snap.err = fail(507, "subscription publication memory budget exhausted")
+				} else if credit, ok := sub.ws.reserveMemory(n + (64 << 10)); !ok {
+					snap.err = fail(503, "subscription capture memory budget busy; retry")
 				} else {
+					captureCredits = append(captureCredits, credit)
 					// Reserve before allocation. Cached windows retain their reservation
 					// until this publisher exits; uncached bytes transfer to journal credits.
 					r.snapshotBytes += n
@@ -290,15 +306,23 @@ func (r *objectSubscriptionRegistry) publishCaptured(key volume.Key, info volume
 			u.Data = nil
 			cost = 128
 		}
+		journalCredit, admitted := sub.ws.reserveMemory(uint64(cost))
+		if !admitted {
+			u.Change = client.UpdateResyncRequired
+			u.Data = nil
+		}
 		sub.cursor++
 		u.Cursor = sub.cursor
 		if len(volumes) > 0 {
 			sub.ws.observeConnectionVolume(volumes[0], generation)
 		}
 		if !r.sendLocked(sub, u) || u.Change == client.UpdateResyncRequired {
+			if journalCredit != nil {
+				journalCredit.Release()
+			}
 			r.removeLocked(sub)
 		} else {
-			sub.journal = append(sub.journal, subscriptionJournalEntry{sub.cursor, cost, u})
+			sub.journal = append(sub.journal, subscriptionJournalEntry{cursor: sub.cursor, bytes: cost, update: u, memory: journalCredit})
 			sub.bytes += cost
 			r.bytes += cost
 		}
@@ -348,6 +372,9 @@ func (s *Server) executeObjectSubscription(m client.Message, ws *wsSession, p pr
 		for i < len(sub.journal) && sub.journal[i].cursor <= cursor {
 			sub.bytes -= sub.journal[i].bytes
 			r.bytes -= sub.journal[i].bytes
+			if sub.journal[i].memory != nil {
+				sub.journal[i].memory.Release()
+			}
 			i++
 		}
 		sub.journal = append([]subscriptionJournalEntry(nil), sub.journal[i:]...)
@@ -386,8 +413,24 @@ func (s *Server) executeObjectSubscription(m client.Message, ws *wsSession, p pr
 	key := volume.Key{Bucket: op.bucket.ID(), Object: op.object}
 	v, h, desc, prior, err := op.bucket.openSelectedRead(withMembershipRead(ctx), p, op.object)
 	var inherited *cowSnapshot
+	var localPin *volume.PinnedRead
+	var registrationAdmission *objectAdmission
+	var inheritedProof [32]byte
+	defer func() {
+		if registrationAdmission != nil {
+			registrationAdmission.Close()
+		}
+	}()
 	var info volume.Info
 	if errors.Is(err, volume.ErrNotFound) && len(desc.ClonePeers) > 0 {
+		topology, e := s.cowTopology()
+		if e != nil {
+			return nil, 0, e
+		}
+		inheritedProof, e = topology.proof(key.Bucket)
+		if e != nil {
+			return nil, 0, e
+		}
 		inherited, err = s.cowLogicalSnapshot(ctx, key.Bucket, key.Object, false)
 		if err != nil {
 			return nil, 0, err
@@ -405,24 +448,35 @@ func (s *Server) executeObjectSubscription(m client.Message, ws *wsSession, p pr
 		// Do not wait for range state while pinning native bytes: range
 		// administration may hold that state while changing Volume reservations.
 		// Busy state/fences require a retry after this handle has been closed.
+		// Subscriptions register only at the write owner, even though the shared
+		// read selector also permits ordinary GET snapshots from replicas.
+		if err = s.checkObjectBinding(ctx, key.Bucket, key.Object); err != nil {
+			return nil, 0, err
+		}
+		localPin, err = h.PinRead(key, 0, math.MaxUint64)
+		if err != nil {
+			return nil, 0, err
+		}
+		defer localPin.Close()
+		h.Close()
+		registrationAdmission, err = acquireObjectAdmission(ctx, op.bucket, p, op.object, volume.ID{}, false, nil)
+		if err != nil {
+			return nil, 0, err
+		}
+		if _, err = op.bucket.authorize(p, BucketRead); err != nil {
+			return nil, 0, err
+		}
 		if s.scopes != nil {
 			release, err = s.scopes.guardSnapshot(key.Bucket, key.Object)
 			if err != nil {
 				return nil, 0, err
 			}
 		}
-		// Subscriptions register only at the write owner, even though the shared
-		// read selector also permits ordinary GET snapshots from replicas.
-		if err = s.checkObjectBinding(ctx, key.Bucket, key.Object); err != nil {
-			return nil, 0, err
+		if !localPin.Valid() {
+			return nil, 0, fail(503, "object changed before subscription registration; retry")
 		}
-		info, err = h.Stat(key)
-		if err != nil {
-			return nil, 0, err
-		}
-		if generation, e := h.Generation(); e == nil {
-			touchConnectionVolume(ctx, v, generation)
-		}
+		info = localPin.Info()
+		touchConnectionVolume(ctx, v, localPin.Generation())
 	}
 	offset, n := uint64(0), info.Length
 	if ranged {
@@ -432,18 +486,26 @@ func (s *Server) executeObjectSubscription(m client.Message, ws *wsSession, p pr
 		return nil, 0, volume.ErrRange
 	}
 	n = min(n, info.Length-offset)
+	credit, ok := ws.reserveMemory(n + objectDownloadHeader + (64 << 10))
+	if !ok {
+		return nil, 0, fail(503, "subscription snapshot memory budget busy; retry")
+	}
+	defer credit.Release()
 	if err = r.reserveSnapshot(n); err != nil {
 		return nil, 0, err
 	}
 	defer r.releaseSnapshot(n)
-	// Preallocate exactly once; the native volume handle still protects snapshot
-	// capture and registration, and is released before any socket output.
+	// Pin and shared object guard protect the snapshot/registration cut; an
+	// idle Handle does not retain the metadata mutex. No socket output happens
+	// until the registration guard has been released.
 	snapshot := bytes.NewBuffer(make([]byte, 0, int(n)))
 	hash := sha256.New()
 	var copied uint64
 	writer := &objectBudgetWriter{dst: bucketContextWriter{ctx: ctx, w: io.MultiWriter(snapshot, hash)}, remaining: maxObjectStagingBytes}
-	if h != nil {
-		copied, err = h.CopyTo(key, offset, n, writer)
+	if localPin != nil {
+		var count int64
+		count, err = io.CopyN(writer, io.NewSectionReader(localPin, int64(offset), int64(n)), int64(n))
+		copied = uint64(count)
 	} else {
 		if offset > info.Length {
 			return nil, 0, volume.ErrRange
@@ -461,22 +523,42 @@ func (s *Server) executeObjectSubscription(m client.Message, ws *wsSession, p pr
 	}
 	initialCursor := sub.cursor
 	if inherited != nil {
-		// All logical publications and first materializations take opMu. If no
-		// local record exists at this barrier, our captured fallback is still the
+		// Logical publications and first materializations use the same object
+		// write stripe. If no local record exists at this barrier, the captured
+		// topology proof and fallback still describe the
 		// namespace's contents. A later materialization preserves these same bytes;
 		// a later logical write is queued after this initial subscription cursor.
-		s.opMu.Lock()
+		registrationAdmission, err = acquireObjectAdmission(ctx, op.bucket, p, op.object, volume.ID{}, false, nil)
+		if err != nil {
+			return nil, 0, err
+		}
+		if _, err = op.bucket.authorize(p, BucketRead); err != nil {
+			return nil, 0, err
+		}
+		topology, e := s.cowTopology()
+		if e != nil {
+			return nil, 0, e
+		}
+		proof, e := topology.proof(key.Bucket)
+		if e != nil {
+			return nil, 0, e
+		}
+		if proof != inheritedProof {
+			return nil, 0, fail(503, "clone graph changed during subscription; retry")
+		}
 		// Inherited data has no local read handle to serialize registration
 		// against materialization. Follow the mutation order: node admission,
 		// then range lease. No range lease survives a wait for node admission.
 		if s.scopes != nil {
-			release, err = s.scopes.guard(key.Bucket, key.Object)
+			release, err = s.scopes.guardSnapshot(key.Bucket, key.Object)
 		}
 		if err == nil {
 			err = s.checkObjectBinding(ctx, key.Bucket, key.Object)
 		}
 		if err == nil {
-			_, _, found, e := op.bucket.selectVolume(op.bucket.storageDescription(), key, volume.ID{}, false)
+			membership := op.bucket.membershipProof(op.bucket.storageDescription(), key, volume.ID{})
+			membership.bind(registrationAdmission)
+			_, _, found, e := op.bucket.selectVolumeProofTry(op.bucket.storageDescription(), key, volume.ID{}, false, membership)
 			if e != nil && !errors.Is(e, volume.ErrNotFound) {
 				err = e
 			} else if found {
@@ -494,7 +576,7 @@ func (s *Server) executeObjectSubscription(m client.Message, ws *wsSession, p pr
 			release()
 			release = nil
 		}
-		s.opMu.Unlock()
+
 		if err != nil {
 			return nil, 0, err
 		}
@@ -507,6 +589,10 @@ func (s *Server) executeObjectSubscription(m client.Message, ws *wsSession, p pr
 			return nil, 0, err
 		}
 		h.Close()
+	}
+	if registrationAdmission != nil {
+		registrationAdmission.Close()
+		registrationAdmission = nil
 	}
 	// Only local snapshot I/O is inside the storage barrier, never network.
 	if release != nil {
@@ -532,7 +618,7 @@ func (s *Server) executeObjectSubscription(m client.Message, ws *wsSession, p pr
 	} else {
 		err = ws.sendObjectStream(m.ID, snapshot, copied, digest)
 		if err == nil {
-			encodeObjectTransfer(&e, 1, copied, digest, nil)
+			encodeObjectTransfer(&e, ws.streamTransferMode(), copied, digest, nil)
 		}
 	}
 

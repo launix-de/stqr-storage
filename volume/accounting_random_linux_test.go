@@ -76,7 +76,7 @@ func TestMetadataMappingBorrowLifetimeAndResize(t *testing.T) {
 	if _, err := testPut(v, key, []byte("kept"), Options{}); err != nil {
 		t.Fatal(err)
 	}
-	h, err := v.Open(false)
+	h, err := v.PinRead(key, 0, 4, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

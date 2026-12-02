@@ -77,10 +77,24 @@ func (b *connectionBudget) usage() (count, bytes int) {
 // Peer sockets are duplex: their workers may wait for replies read by this same
 // receiver, so authenticated cluster nodes are not budgeted as clients.
 func (ws *wsSession) admitClientMessage(m client.Message) bool {
+	return ws.admitClientMessageMode(m, true)
+}
+func (ws *wsSession) tryAdmitClientMessage(m client.Message) bool {
+	return ws.admitClientMessageMode(m, false)
+}
+func (ws *wsSession) admitClientMessageMode(m client.Message, wait bool) bool {
 	budgeted := !ws.principal.isPeer() && m.Opcode != client.ConnectionSync
 	n := len(m.Body)
-	if budgeted && !ws.requestBudget.reserve(ws.done, n, maxPendingRequests, maxPendingRequestBytes) {
-		return false
+	if budgeted {
+		var admitted bool
+		if wait {
+			admitted = ws.requestBudget.reserve(ws.done, n, maxPendingRequests, maxPendingRequestBytes)
+		} else {
+			admitted = ws.requestBudget.tryReserve(ws.done, n, maxPendingRequests, maxPendingRequestBytes)
+		}
+		if !admitted {
+			return false
+		}
 	}
 	if !ws.admitConnectionMessage(m) {
 		if budgeted {
@@ -94,6 +108,38 @@ func (ws *wsSession) admitClientMessage(m client.Message) bool {
 		job := ws.connectionJobs[m.ID]
 		job.budgeted, job.budget = true, n
 		ws.fenceMu.Unlock()
+	}
+	return true
+}
+
+// Refusal never waits in the sole receiver: it must still read Sync, upload
+// completions and peer replies. Clients receive retryable503, never a false ACK.
+func (b *connectionBudget) tryReserve(done <-chan struct{}, n, maxCount, maxBytes int) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	select {
+	case <-done:
+		return false
+	default:
+	}
+	if n < 0 || n > maxBytes || b.count >= maxCount || n > maxBytes-b.bytes {
+		return false
+	}
+	b.count++
+	b.bytes += n
+	return true
+}
+func (ws *wsSession) rejectMemoryMessage(m client.Message) bool {
+	if !ws.admitConnectionMessage(m) {
+		return false
+	}
+	return ws.rejectAdmittedMemoryMessage(m)
+}
+func (ws *wsSession) rejectAdmittedMemoryMessage(m client.Message) bool {
+	body := client.ResponseBody(503, nil, "connection memory budget busy; retry")
+	ws.completeConnectionMessage(m, 503, body)
+	if m.Kind == client.Request || ws.connectionFenceCap.Load() {
+		return ws.tryQueueMessage(client.Message{Kind: client.Response, Opcode: m.Opcode, ID: m.ID, Body: body})
 	}
 	return true
 }

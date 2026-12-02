@@ -194,16 +194,14 @@ func (s *Server) applyPGCodec(ctx context.Context, body []byte, actor client.ID)
 					return nil, err
 				}
 				s.opMu.Lock()
-				h, e = store.Open(true)
-				if e == nil {
-					e = h.RecompressWithOptions(record.Key, p.Compression, volume.Options{Accepted: true})
-					if e == nil {
-						var cut uint64
-						cut, e = h.Generation()
-						generation = max(generation, cut)
+				e = s.publishObjectLocally(ctx, store, record.Key, volume.ID{}, func(h *volume.Handle) error {
+					if e := h.RecompressWithOptions(record.Key, p.Compression, volume.Options{Accepted: true}); e != nil {
+						return e
 					}
-					h.Close()
-				}
+					cut, e := h.Generation()
+					generation = max(generation, cut)
+					return e
+				})
 				s.opMu.Unlock()
 				if e != nil {
 					return nil, e

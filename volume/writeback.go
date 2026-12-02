@@ -94,8 +94,33 @@ func (v *Volume) writeOptionalWriteback(token ID) (WritebackFact, error) {
 	if err != nil {
 		return fact, err
 	}
-	payload := &encodedSpool{}
-	defer payload.Close()
+	// Retired baseline-free pages may still have advisory direct-page entries.
+	// A later journal can reclaim them: never witness bytes overwritten by the
+	// witness itself. The chosen journal is free in the current and durable cuts.
+	free = 0
+	if err = g.store.eachSorted(func(off uint64, flag byte, _ []byte) error {
+		if overlap(allocation{off, PageSize, false}, g.journal) {
+			if flag == dirtyProtected {
+				return ErrCorrupt
+			}
+			return nil
+		}
+		if flag == dirtyFree || flag == dirtyDirect {
+			free++
+		}
+		return nil
+	}); err != nil {
+		return fact, err
+	}
+	length = uint64(PageSize+24) + protected*(PageSize+8) + free*40 + uint64(len(accounts))
+	scratch, err := v.reserveControl(PageSize * 2)
+	if err != nil {
+		return fact, err
+	}
+	if scratch != nil {
+		defer scratch.Release()
+	}
+	payload := &journalStreamWriter{v: v, start: g.journal.off, length: length}
 	digest := sha256.New()
 	writer := io.MultiWriter(payload, digest)
 	if _, err = writer.Write(header); err != nil {
@@ -126,6 +151,9 @@ func (v *Volume) writeOptionalWriteback(token ID) (WritebackFact, error) {
 		if flag != dirtyFree && flag != dirtyDirect {
 			return nil
 		}
+		if overlap(allocation{off, PageSize, false}, g.journal) {
+			return nil
+		}
 		n := min(uint64(PageSize), v.limit-off)
 		if flag == dirtyDirect {
 			// Already in place: witness the device bytes the cut references.
@@ -149,28 +177,8 @@ func (v *Volume) writeOptionalWriteback(token ID) (WritebackFact, error) {
 	if _, err = writer.Write(accounts); err != nil {
 		return fact, err
 	}
-	if uint64(payload.size) != length {
-		return fact, ErrCorrupt
-	}
-	count := (length + PageSize - 17) / (PageSize - 16)
-	if count*PageSize > g.journal.n {
-		return fact, ErrCorrupt
-	}
-	for i := uint64(0); i < count; i++ {
-		page := make([]byte, PageSize)
-		if i+1 < count {
-			diskOrder.PutUint64(page, g.journal.off+(i+1)*PageSize)
-		}
-		start := i * (PageSize - 16)
-		n := min(uint64(PageSize-16), length-start)
-		if _, err = payload.ReadAt(page[16:16+n], int64(start)); err != nil {
-			return fact, err
-		}
-		diskOrder.PutUint32(page[8:], uint32(n))
-		diskOrder.PutUint32(page[12:], checksum(page[16:]))
-		if err = v.rawWrite(page, g.journal.off+i*PageSize); err != nil {
-			return fact, err
-		}
+	if err = payload.finish(); err != nil {
+		return fact, err
 	}
 	fact = WritebackFact{VolumeID: base.Identity.VolumeID, CutToken: token, AcceptedGeneration: v.sb.Generation, BaseCanonicalGeneration: base.Generation, BaseCanonicalFingerprint: sha256.Sum256(baseline), Complete: true}
 	copy(fact.PayloadSHA[:], digest.Sum(nil))
@@ -233,10 +241,10 @@ func (v *Volume) restoreOptionalCandidate(anchor []byte) (err error) {
 	if generation < v.sb.Generation || length < PageSize+24 || length > v.limit*2 || start < 4*PageSize || start%PageSize != 0 || arena == 0 || arena%PageSize != 0 || start > v.limit || arena > v.limit-start || (length+PageSize-17)/(PageSize-16) > arena/PageSize {
 		return ErrCorrupt
 	}
-	payload := &encodedSpool{}
-	defer payload.Close()
+	payload := &journalPayloadReader{dev: v.dev, start: start, length: length, limit: v.limit}
 	digest := sha256.New()
-	for i := uint64(0); uint64(payload.size) < length; i++ {
+	var consumed uint64
+	for i := uint64(0); consumed < length; i++ {
 		if i >= arena/PageSize {
 			return ErrCorrupt
 		}
@@ -246,7 +254,7 @@ func (v *Volume) restoreOptionalCandidate(anchor []byte) (err error) {
 			return err
 		}
 		used := uint64(diskOrder.Uint32(page[8:]))
-		remaining := length - uint64(payload.size)
+		remaining := length - consumed
 		if used != min(uint64(PageSize-16), remaining) || checksum(page[16:]) != diskOrder.Uint32(page[12:]) {
 			return ErrCorrupt
 		}
@@ -257,9 +265,10 @@ func (v *Volume) restoreOptionalCandidate(anchor []byte) (err error) {
 		if diskOrder.Uint64(page) != expected {
 			return ErrCorrupt
 		}
-		if _, err = io.MultiWriter(payload, digest).Write(page[16 : 16+used]); err != nil {
+		if _, err = digest.Write(page[16 : 16+used]); err != nil {
 			return err
 		}
+		consumed += used
 	}
 	if !bytes.Equal(digest.Sum(nil), anchor[32:64]) {
 		return ErrCorrupt
@@ -280,7 +289,7 @@ func (v *Volume) restoreOptionalCandidate(anchor []byte) (err error) {
 	if protected > v.limit/PageSize || free > v.limit/PageSize-protected || accountLen > accountingCacheLimit || uint64(PageSize+24)+protected*(PageSize+8)+free*40+accountLen != length {
 		return ErrCorrupt
 	}
-	g := &deferredGroup{journal: allocation{start, arena, false}, pageLimit: deferredPageLimit, store: newDirtyStore(deferredPageLimit, false), protectedPages: protected, baseFreeRoot: v.sb.FreeRoot, baseNodes: newNodeCache(128, 1<<20)}
+	g := &deferredGroup{journal: allocation{start, arena, false}, pageLimit: deferredPageLimit, store: v.newDirtyStore(v.retainedPagesLocked(), false), protectedPages: protected, baseFreeRoot: v.sb.FreeRoot, baseNodes: newNodeCache(128, 1<<20)}
 	g.pages = g.store.pages
 	complete := false
 	defer func() {

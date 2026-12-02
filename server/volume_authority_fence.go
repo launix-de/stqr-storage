@@ -35,7 +35,9 @@ type authorityInterval struct {
 	toEnd      bool
 }
 type authorityPendingView struct {
-	buckets map[volume.ID][]authorityInterval
+	buckets  map[volume.ID][]authorityInterval
+	revision uint64
+	batch    *authorityBatch
 }
 
 // A stage failure is scoped only after a complete desired-image calculation.
@@ -84,6 +86,28 @@ func (s *Server) authorityPending(bucket volume.ID, object volume.ObjectID) bool
 	ranges := p.buckets[bucket]
 	at := sort.Search(len(ranges), func(i int) bool { return bytes.Compare(ranges[i].begin[:], object[:]) > 0 }) - 1
 	return at >= 0 && (ranges[at].toEnd || bytes.Compare(object[:], ranges[at].end[:]) < 0)
+}
+
+// Normal object admission only observes a published RAM proof. Planning,
+// device-header I/O and durability work belong to control/recovery workers.
+// The caller holds its object, bucket and inventory identity admission cut.
+func (s *Server) checkObjectAuthorityReady(key volume.Key) error {
+	if s.controller == nil || s.authority == nil {
+		return nil
+	}
+	view := s.authority.pending.Load()
+	if view == nil || view.revision != s.authority.revision.Load() {
+		return fail(503, "range authority image is being prepared; retry")
+	}
+	ranges := view.buckets[key.Bucket]
+	at := sort.Search(len(ranges), func(i int) bool { return bytes.Compare(ranges[i].begin[:], key.Object[:]) > 0 }) - 1
+	if at >= 0 && (ranges[at].toEnd || bytes.Compare(key.Object[:], ranges[at].end[:]) < 0) {
+		if view.batch != nil {
+			return &authorityWait{batch: view.batch}
+		}
+		return fail(503, "range authority checkpoint is pending; retry")
+	}
+	return nil
 }
 func authorityScopeAdd(out map[volume.ID][]authorityInterval, record volumeAuthorityRecord) {
 	for _, claim := range record.Entries {
@@ -159,11 +183,7 @@ func (s *Server) publishAuthorityPendingLocked() {
 		}
 		pending[bucket] = merged
 	}
-	if len(pending) == 0 {
-		a.pending.Store(nil)
-	} else {
-		a.pending.Store(&authorityPendingView{buckets: pending})
-	}
+	a.pending.Store(&authorityPendingView{buckets: pending, revision: a.wantedRevision, batch: a.batch})
 }
 
 // ensureVolumeAuthorityLocked never waits for a device. Successful staging

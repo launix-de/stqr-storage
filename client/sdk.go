@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/launix-de/stqr-storage/internal/memorybudget"
 	"io"
 	"net"
 	"net/http"
@@ -26,6 +27,7 @@ import (
 // cluster statistics. IDs are native 256-bit object addresses, never rehashed.
 // It is safe to call methods concurrently; Close is idempotent.
 type Client struct {
+	memory          *memorybudget.Pool
 	durabilityError error
 
 	durability map[ID]pendingDurability
@@ -113,7 +115,7 @@ func dialBucket(ctx context.Context, rawURL, username, password string, bucket B
 		cancel()
 		return nil, errors.New("client: a nonempty bucket format is required")
 	}
-	c := &Client{endpoint: u.String(), username: username, password: password, bucket: bucket, bucketSelector: selector, format: format, done: make(chan struct{}), dialGate: make(chan struct{}, 1), life: life, cancel: cancel}
+	c := &Client{memory: contextMemory(ctx), endpoint: u.String(), username: username, password: password, bucket: bucket, bucketSelector: selector, format: format, done: make(chan struct{}), dialGate: make(chan struct{}, 1), life: life, cancel: cancel}
 	if len(lease) > 0 {
 		c.maintenanceToken, c.distributedMaintenance = lease[0], true
 	}
@@ -245,7 +247,7 @@ func (c *Client) connectEndpointLease(ctx context.Context, endpoint string, useL
 	hello := Encoder{}
 	hello.U16(2)
 	hello.U16(2)
-	hello.U64(CapabilityDurability | CapabilityObjectReferences | CapabilityConnectionSync | CapabilityAcceptedReferences | CapabilityAcceptedStreams | CapabilityResumableLease)
+	hello.U64(CapabilityDurability | CapabilityObjectReferences | CapabilityConnectionSync | CapabilityAcceptedReferences | CapabilityAcceptedStreams | CapabilityResumableLease | CapabilityDigestTrailer)
 	hello.Text("stqr-go")
 	r, e := t.roundTrip(ctx, Message{Kind: Request, Opcode: Hello, ID: NewRequestID(), Body: hello.B}, false, nil)
 	if e == nil {
@@ -342,6 +344,9 @@ func (c *Client) Close() error {
 		for _, transport := range c.routed {
 			routed = append(routed, transport)
 		}
+		for old := range c.connectionTransports {
+			routed = append(routed, old)
+		}
 		// Closing discards volatile durability tracking; it is never an implicit Sync.
 		c.connectionTransports = nil
 		c.durability = nil
@@ -349,10 +354,12 @@ func (c *Client) Close() error {
 		if t != nil {
 			t.fail(ErrClosed)
 			t.workers.Wait()
+			t.forgetConnectionWrites()
 		}
 		for _, transport := range routed {
 			transport.fail(ErrClosed)
 			transport.workers.Wait()
+			transport.forgetConnectionWrites()
 		}
 	})
 	return nil
@@ -564,6 +571,11 @@ func (c *Client) do(ctx context.Context, opcode uint16, body []byte, id RequestI
 				return r, nil
 			}
 			e = er
+			if !mutation {
+				if partial := partialStreamError(ctx, e); partial != nil {
+					return wireReply{}, partial
+				}
+			}
 			var status *StatusError
 			if errors.As(e, &status) && (status.Status == 301 || status.Status == 302) {
 				if err := c.learnRedirect(m, status); err != nil {

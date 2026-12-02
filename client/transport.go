@@ -3,6 +3,8 @@ package client
 
 import (
 	"context"
+	"github.com/launix-de/stqr-storage/internal/memorybudget"
+	"io"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -17,6 +19,7 @@ const maxFilesystemPendingRequests = 8
 type filesystemWaitKey struct{}
 
 type wireReply struct {
+	credit   *sdkCredit
 	source   *objectTransport
 	status   int
 	headers  map[uint64][]byte
@@ -26,29 +29,46 @@ type wireReply struct {
 }
 
 func (r *wireReply) close() {
+	r.credit.Release()
+	r.credit = nil
 	if r.transfer != nil {
 		r.transfer.close()
 		r.transfer = nil
 	}
 }
 
+type queuedReply struct {
+	next    *queuedReply
+	message Message
+	credit  *sdkCredit
+}
 type pendingObject struct {
-	opcode         uint16
-	reply          chan wireReply
-	sent           bool
-	uploadFinished atomic.Bool
-	completed      atomic.Bool
-	canceled       bool
-	upload         bool
-	streamMu       sync.Mutex
-	transfer       *incomingTransfer
+	context                  context.Context
+	deliveryMu               sync.Mutex
+	deliveryClosed           bool
+	stopDelivery             context.CancelFunc
+	messageReady             chan struct{}
+	messageHead, messageTail *queuedReply
+	sink                     io.Writer
+	opcode                   uint16
+	reply                    chan wireReply
+	sent                     bool
+	uploadFinished           atomic.Bool
+	completed                atomic.Bool
+	canceled                 bool
+	upload                   bool
+	streamMu                 sync.Mutex
+	transfer                 *incomingTransfer
 }
 type outboundObject struct {
+	credit  *sdkCredit
 	message Message
 	parent  ID
 }
 type uploadFunc func(context.Context, *objectTransport, *pendingObject, ID) error
 type objectTransport struct {
+	memory *memorybudget.Pool
+	sendMu sync.RWMutex
 	// Initial messages and a connection fence share one admission order. Chunk
 	// frames retain their existing parent IDs and may follow a submitted fence.
 	submitMu               sync.Mutex
@@ -80,6 +100,9 @@ type objectTransport struct {
 
 func newObjectTransport(conn *websocket.Conn, owner *Client, goAway ...func(Message) error) *objectTransport {
 	t := &objectTransport{subscriptionClient: owner, conn: conn, pending: map[ID]*pendingObject{}, send: make(chan outboundObject, objectSendQueue), done: make(chan struct{})}
+	if owner != nil {
+		t.memory = owner.memory
+	}
 	if len(goAway) != 0 {
 		t.goAway = goAway[0]
 	}
@@ -96,7 +119,7 @@ func (t *objectTransport) fail(e error) {
 		close(t.done)
 		for id, work := range t.connectionWrites {
 			if !work.noAck && !work.accepted {
-				delete(t.connectionWrites, id)
+				t.forgetConnectionWriteLocked(id)
 			} else if work.err == nil && !work.acknowledged {
 				work.err = &UnknownOutcomeError{RequestID: id, Cause: e}
 			}
@@ -115,10 +138,34 @@ func (t *objectTransport) fail(e error) {
 		t.subscriptionClient.failSubscriptions(t)
 	}
 }
-func (t *objectTransport) enqueue(ctx context.Context, out outboundObject, wait bool) error {
+func (t *objectTransport) enqueue(ctx context.Context, out outboundObject, wait bool) (result error) {
+	ctx = t.memoryContext(ctx)
+	if out.credit == nil {
+		credit, err := reserveSDKMemory(ctx, wireMemory, uint64(2*(len(out.message.Body)+64)), wait)
+		if err != nil {
+			return err
+		}
+		out.credit = credit
+	}
+
+	t.sendMu.RLock()
+	defer t.sendMu.RUnlock()
+	select {
+	case <-t.done:
+		out.credit.Release()
+		return t.failure()
+	default:
+	}
+	sent := false
+	defer func() {
+		if !sent {
+			out.credit.Release()
+		}
+	}()
 	if wait {
 		select {
 		case t.send <- out:
+			sent = true
 			return nil
 		case <-ctx.Done():
 			return ctx.Err()
@@ -133,6 +180,7 @@ func (t *objectTransport) enqueue(ctx context.Context, out outboundObject, wait 
 	}
 	select {
 	case t.send <- out:
+		sent = true
 		return nil
 	default:
 		return ErrWouldBlock
@@ -147,17 +195,22 @@ func (t *objectTransport) failure() error {
 	return t.cause
 }
 func (t *objectTransport) roundTrip(ctx context.Context, m Message, mutation bool, upload uploadFunc) (wireReply, error) {
+	ctx = t.memoryContext(ctx)
 	if e := ctx.Err(); e != nil {
 		return wireReply{}, e
 	}
-	p := &pendingObject{opcode: m.Opcode, reply: make(chan wireReply, 1), upload: upload != nil}
+	p := &pendingObject{context: ctx, opcode: m.Opcode, reply: make(chan wireReply, 1), upload: upload != nil, messageReady: make(chan struct{}, 1)}
+	deliveryContext, stopDelivery := context.WithCancel(ctx)
+	p.stopDelivery = stopDelivery
+	defer stopDelivery()
+	p.sink, _ = ctx.Value(incomingSinkKey{}).(io.Writer)
 	t.mu.Lock()
 	wait, _ := ctx.Value(filesystemWaitKey{}).(bool)
 	limit := maxPendingObjectRequests
 	if wait {
 		limit = maxFilesystemPendingRequests
 	}
-	for len(t.pending) >= limit && t.capabilities&CapabilityConnectionSync == 0 {
+	for len(t.pending) >= limit {
 		if !wait {
 			t.mu.Unlock()
 			return wireReply{}, ErrWouldBlock
@@ -192,7 +245,14 @@ func (t *objectTransport) roundTrip(ctx context.Context, m Message, mutation boo
 	}
 	t.pending[m.ID] = p
 	t.mu.Unlock()
+	go t.requestReplies(deliveryContext, m.ID, p)
 	cleanup := func() {
+		stopDelivery()
+		if p.upload && !p.completed.Load() {
+			cancel := Encoder{}
+			cancel.ID(m.ID)
+			_ = t.enqueue(context.Background(), outboundObject{message: Message{Kind: FireAndForget, Opcode: 7, ID: NewRequestID(), Body: cancel.B}}, false)
+		}
 		t.mu.Lock()
 		if t.pending[m.ID] == p {
 			t.dropPendingLocked(m.ID)
@@ -249,6 +309,20 @@ func (t *objectTransport) roundTrip(ctx context.Context, m Message, mutation boo
 	}
 }
 func (t *objectTransport) writeLoop() {
+	defer func() {
+		t.sendMu.Lock()
+		defer t.sendMu.Unlock()
+		for {
+			select {
+			case out := <-t.send:
+				if out.credit != nil {
+					out.credit.Release()
+				}
+			default:
+				return
+			}
+		}
+	}()
 	for {
 		select {
 		case <-t.done:
@@ -272,10 +346,13 @@ func (t *objectTransport) writeLoop() {
 			}
 			t.mu.Unlock()
 			if !valid {
+				out.credit.Release()
 				continue
 			}
 			t.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-			if e := t.conn.WriteMessage(websocket.BinaryMessage, EncodeMessage(out.message)); e != nil {
+			err := t.conn.WriteMessage(websocket.BinaryMessage, EncodeMessage(out.message))
+			out.credit.Release()
+			if e := err; e != nil {
 				t.fail(e)
 				return
 			}
@@ -329,10 +406,13 @@ func (t *objectTransport) readLoop() {
 				continue
 			}
 			if m.Opcode >= 5 && m.Opcode <= 6 || m.Opcode == 13 {
-				if e = t.streamMessage(m); e != nil {
-					t.fail(e)
+				d := Decoder{B: m.Body}
+				id := d.ID()
+				if d.Err != nil {
+					t.fail(ErrProtocol)
 					return
 				}
+				t.queueReply(id, m)
 			}
 			continue
 		}
@@ -340,51 +420,179 @@ func (t *objectTransport) readLoop() {
 			t.fail(ErrProtocol)
 			return
 		}
+		t.queueReply(m.ID, m)
+	}
+}
+
+// Each request has a bounded mailbox and one delivery worker. A slow sink never
+// runs in the WebSocket reader; overflow terminates that stream, not the socket.
+func (t *objectTransport) queueReply(id ID, m Message) {
+	t.mu.Lock()
+	p := t.pending[id]
+	t.mu.Unlock()
+	if p == nil {
+		if m.Kind == Response {
+			if err := t.receiveConnectionError(m); err != nil {
+				t.fail(err)
+			}
+		}
+		return
+	}
+	p.deliveryMu.Lock()
+	defer p.deliveryMu.Unlock()
+	if p.deliveryClosed {
+		return
+	}
+	budgetContext := p.context
+	if budgetContext == nil {
+		budgetContext = context.Background()
+	}
+	credit, budgetErr := reserveSDKMemory(budgetContext, receiveMemory, uint64(len(m.Body)+256), false)
+	if budgetErr == nil {
+		// The shared byte budget is the bound, not a scheduler-sensitive
+		// four-frame limit. One slow sink never blocks the socket reader.
+		queued := &queuedReply{message: m, credit: credit}
+		if p.messageTail == nil {
+			p.messageHead = queued
+		} else {
+			p.messageTail.next = queued
+		}
+		p.messageTail = queued
+		select {
+		case p.messageReady <- struct{}{}:
+		default:
+		}
+		return
+	}
+	{
+		p.deliveryClosed = true
+		p.stopDelivery()
 		t.mu.Lock()
-		p := t.pending[m.ID]
-		if p != nil {
-			t.dropPendingLocked(m.ID)
+		if t.pending[id] == p {
+			t.dropPendingLocked(id)
+			p.reply <- wireReply{err: &incomingTransferError{Cause: ErrWouldBlock}}
 		}
 		t.mu.Unlock()
-		if p == nil {
-			if err := t.receiveConnectionError(m); err != nil {
+		cancel := Encoder{}
+		cancel.ID(id)
+		_ = t.enqueue(context.Background(), outboundObject{message: Message{Kind: FireAndForget, Opcode: 7, ID: NewRequestID(), Body: cancel.B}}, false)
+	}
+}
+
+// popReply returns one FIFO frame while releasing its queue node. The frame
+// credit moves to the consumer and remains live through sink/codec processing.
+func (p *pendingObject) popReply() *queuedReply {
+	p.deliveryMu.Lock()
+	defer p.deliveryMu.Unlock()
+	q := p.messageHead
+	if q != nil {
+		p.messageHead = q.next
+		q.next = nil
+		if p.messageHead == nil {
+			p.messageTail = nil
+		}
+	}
+	return q
+}
+func (p *pendingObject) discardReplies() {
+	p.deliveryMu.Lock()
+	defer p.deliveryMu.Unlock()
+	p.deliveryClosed = true
+	for p.messageHead != nil {
+		q := p.messageHead
+		p.messageHead = q.next
+		q.credit.Release()
+	}
+	p.messageTail = nil
+}
+func (t *objectTransport) requestReplies(ctx context.Context, id ID, p *pendingObject) {
+	defer p.discardReplies()
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		select {
+		case <-t.done:
+			return
+		default:
+		}
+		queued := p.popReply()
+		if queued == nil {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.done:
+				return
+			case <-p.messageReady:
+				continue
+			}
+		}
+		m := queued.message
+		if m.Kind == Push {
+			err := t.streamMessage(m)
+			queued.credit.Release()
+			if err != nil {
 				t.fail(err)
 				return
 			}
-			continue
-		}
-		if p.opcode != m.Opcode {
-			p.reply <- wireReply{err: ErrProtocol}
-			t.fail(ErrProtocol)
+		} else {
+			if !t.completeReply(m, queued.credit) {
+				queued.credit.Release()
+			}
 			return
 		}
-		r, e := decodeWireReply(m)
-		r.source = t
-		if e == nil && r.status >= 300 {
-			e = &StatusError{Status: r.status, Message: responseDetail(r.headers), RequestID: m.ID, Headers: r.headers}
-		}
-		t.finishConnectionRequest(m.ID, r, e)
-		p.streamMu.Lock()
-		if p.canceled {
-			p.streamMu.Unlock()
-			continue
-		}
-		if e == nil && p.upload && !p.uploadFinished.Load() {
-			e = ErrProtocol
-		}
-		if e == nil && p.transfer != nil {
-			if !p.transfer.ended {
-				e = ErrProtocol
-			} else {
-				r.transfer = p.transfer
-				p.transfer = nil
-			}
-		}
-		r.err = e
-		p.completed.Store(true)
-		p.reply <- r
-		p.streamMu.Unlock()
 	}
+}
+
+func (t *objectTransport) completeReply(m Message, credit *sdkCredit) bool {
+	t.mu.Lock()
+	p := t.pending[m.ID]
+	if p != nil {
+		t.dropPendingLocked(m.ID)
+	}
+	t.mu.Unlock()
+	if p == nil {
+		if err := t.receiveConnectionError(m); err != nil {
+			t.fail(err)
+			return false
+		}
+		return false
+	}
+	if p.opcode != m.Opcode {
+		p.reply <- wireReply{err: ErrProtocol}
+		t.fail(ErrProtocol)
+		return false
+	}
+	r, e := decodeWireReply(m)
+	r.source = t
+	if e == nil && r.status >= 300 {
+		e = &StatusError{Status: r.status, Message: responseDetail(r.headers), RequestID: m.ID, Headers: r.headers}
+	}
+	t.finishConnectionRequest(m.ID, r, e)
+	p.streamMu.Lock()
+	if p.canceled {
+		p.streamMu.Unlock()
+		return false
+	}
+	if e == nil && p.upload && !p.uploadFinished.Load() {
+		e = ErrProtocol
+	}
+	if e == nil && p.transfer != nil {
+		if !p.transfer.ended {
+			e = ErrProtocol
+		} else {
+			r.transfer = p.transfer
+			p.transfer = nil
+		}
+	}
+	if e == nil {
+		r.credit = credit
+	}
+	r.err = e
+	p.completed.Store(true)
+	p.reply <- r
+	p.streamMu.Unlock()
+	return e == nil
 }
 func decodeWireReply(m Message) (wireReply, error) {
 	d := Decoder{B: m.Body}

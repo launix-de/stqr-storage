@@ -16,6 +16,7 @@ import (
 
 	"github.com/launix-de/stqr-storage/client"
 	jssdk "github.com/launix-de/stqr-storage/client/js"
+	"github.com/launix-de/stqr-storage/internal/stripelock"
 )
 
 //go:embed dashboard/*
@@ -77,6 +78,17 @@ func (s *Server) Handler() http.Handler {
 	assets, _ := fs.Sub(dashboard, "dashboard")
 	files := http.FileServer(http.FS(assets))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Upgraded sockets own a separate long-lived connection scope. All
+		// ordinary HTTP consumers share one cumulative request lifetime.
+		if !(strings.EqualFold(r.Header.Get("Upgrade"), "websocket") && (r.URL.Path == "/api/ws" || r.URL.Path == "/api/bucket-tunnel")) {
+			ctx, cleanup, err := s.withHTTPMemory(r.Context())
+			if err != nil {
+				httpError(w, 503, err)
+				return
+			}
+			defer cleanup()
+			r = r.WithContext(ctx)
+		}
 		styleNonce := client.NewRequestID().String()
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "same-origin")
@@ -178,6 +190,8 @@ func (s *Server) Handler() http.Handler {
 				s.createSession(w, p)
 			case "DELETE":
 				s.opMu.Lock()
+				actor, _ := parseID(p.User.ID)
+				guard := stripelock.Lock(stripelock.Identity(actor[:]))
 				s.authMu.Lock()
 				token := p.SessionToken
 				if token == "" {
@@ -188,6 +202,7 @@ func (s *Server) Handler() http.Handler {
 				delete(s.sessions, token)
 				s.authMu.Unlock()
 				s.invalidateSessionConnections(token)
+				guard.Close()
 				s.opMu.Unlock()
 				http.SetCookie(w, &http.Cookie{Name: "stqr_session", Path: "/", MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteStrictMode})
 				writeJSON(w, 200, map[string]bool{"ok": true})
@@ -208,9 +223,9 @@ func (s *Server) Handler() http.Handler {
 		case r.URL.Path == "/api/ws" && r.Method == "GET":
 			s.serveWebSocket(w, r, p)
 		case r.URL.Path == "/api/message" && r.Method == "POST":
-			b, e := io.ReadAll(http.MaxBytesReader(w, r.Body, client.MaxMessage))
+			b, e := readHTTPMessage(r)
 			if e != nil {
-				httpError(w, 413, e)
+				httpError(w, objectStatus(e), e)
 				return
 			}
 			m, e := client.DecodeMessage(b)
@@ -240,17 +255,14 @@ func (s *Server) Handler() http.Handler {
 				bucket := id.ID()
 				if err := s.openBucketFormat(r.Context(), bucket.String(), r.Header.Get(client.FormatHeader), p); err != nil {
 					status := statusOf(err)
-					w.Header().Set("Content-Type", "application/octet-stream")
-					w.WriteHeader(status)
-					w.Write(client.EncodeMessage(client.Message{Kind: client.Response, Opcode: m.Opcode, ID: m.ID, Body: client.ResponseBody(status, nil, err.Error())}))
+					writeHTTPBinary(w, status, client.Message{Kind: client.Response, Opcode: m.Opcode, ID: m.ID, Body: client.ResponseBody(status, nil, err.Error())})
 					return
 				}
 			}
 
+			p.requestContext = r.Context()
 			body, status := s.dispatchAs(m, nil, p)
-			w.Header().Set("Content-Type", "application/octet-stream")
-			w.WriteHeader(status)
-			w.Write(client.EncodeMessage(client.Message{Kind: client.Response, Opcode: m.Opcode, ID: m.ID, Body: body}))
+			writeHTTPBinary(w, status, client.Message{Kind: client.Response, Opcode: m.Opcode, ID: m.ID, Body: body})
 			if m.Opcode == clusterJoinPrepare && status == 202 {
 				if f, ok := w.(http.Flusher); ok {
 					f.Flush()
@@ -261,7 +273,27 @@ func (s *Server) Handler() http.Handler {
 				}
 			}
 		case r.URL.Path == "/api/volumes" && r.Method == "GET":
-			writeJSON(w, 200, s.CollectStats(client.StatsFilter{}))
+			snapshot, err := s.collectStatsMetadata(r.Context(), client.StatsFilter{})
+			if err != nil {
+				httpError(w, objectStatus(err), err)
+				return
+			}
+			encoded, err := s.metadataJSON(r.Context(), snapshot)
+			if err != nil {
+				httpError(w, objectStatus(err), err)
+				return
+			}
+			// metadataJSON owns both encoded buffers until handler completion;
+			// unwrap its binary Blob without another JSON allocation/copy.
+			d := client.Decoder{B: encoded}
+			raw := d.Blob()
+			if err = d.Done(); err != nil {
+				httpError(w, 500, err)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(200)
+			_, _ = w.Write(raw)
 		case r.URL.Path == "/api/volumes" && r.Method == "POST":
 			var q AddVolumeRequest
 			if e = readJSON(w, r, &q); e != nil {

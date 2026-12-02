@@ -41,12 +41,14 @@ type wireObjectPeer struct {
 	corruptRead      atomic.Bool
 	readGate         chan struct{}
 	commits          atomic.Int64
+	cancels          atomic.Int64
 }
 type wireFixtureResult struct {
 	opcode uint16
 	result []byte
 }
 type fixtureUpload struct {
+	trailer  bool
 	message  Message
 	object   ObjectID
 	offset   uint64
@@ -100,6 +102,7 @@ func (p *wireObjectPeer) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	defer c.Close()
 	uploads := map[ID]*fixtureUpload{}
+	trailer := false
 	acceptedIDs := map[ID]bool{}
 	send := func(m Message, status int, result []byte) error {
 		body := ResponseBody(status, result, "")
@@ -204,7 +207,8 @@ func (p *wireObjectPeer) serve(w http.ResponseWriter, r *http.Request) {
 		if m.Opcode == Hello {
 			d.U16()
 			d.U16()
-			d.U64()
+			requested := d.U64()
+			trailer = p.helloCaps.Load()&requested&CapabilityDigestTrailer != 0
 			d.Text()
 			if d.Done() != nil {
 				p.t.Error("invalid hello")
@@ -221,6 +225,8 @@ func (p *wireObjectPeer) serve(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		if m.Opcode == 7 {
+			delete(uploads, d.ID())
+			p.cancels.Add(1)
 			continue
 		}
 		if m.Opcode == 5 || m.Opcode == 6 {
@@ -246,7 +252,7 @@ func (p *wireObjectPeer) serve(w http.ResponseWriter, r *http.Request) {
 				length := d.U64()
 				digest := d.Take(32)
 				sum := sha256.Sum256(stage.bytes.Bytes())
-				if length != stage.expected || uint64(stage.bytes.Len()) != length || !bytes.Equal(digest, sum[:]) || sum != stage.digest {
+				if length != stage.expected || uint64(stage.bytes.Len()) != length || !bytes.Equal(digest, sum[:]) || !stage.trailer && sum != stage.digest {
 					p.t.Error("upload digest/length")
 					return
 				}
@@ -290,12 +296,16 @@ func (p *wireObjectPeer) serve(w http.ResponseWriter, r *http.Request) {
 				p.t.Error(d.Done())
 				return
 			}
-			if mode == 1 {
+			if mode == 1 || mode == 2 {
+				if mode == 2 && !trailer {
+					p.t.Error("unnegotiated trailer upload")
+					return
+				}
 				if len(data) != 0 {
 					p.t.Error("stream mode with inline payload")
 					return
 				}
-				uploads[m.ID] = &fixtureUpload{message: m, object: id, offset: off, expected: length, digest: digest}
+				uploads[m.ID] = &fixtureUpload{trailer: mode == 2, message: m, object: id, offset: off, expected: length, digest: digest}
 				continue
 			}
 			if length != uint64(len(data)) || sha256.Sum256(data) != digest {
@@ -351,7 +361,9 @@ func (p *wireObjectPeer) serve(w http.ResponseWriter, r *http.Request) {
 				begin := Encoder{}
 				begin.ID(m.ID)
 				begin.U64(uint64(len(payload)))
-				begin.B = append(begin.B, digest[:]...)
+				if !trailer {
+					begin.B = append(begin.B, digest[:]...)
+				}
 				begin.Bool(false)
 				begin.Bool(false)
 				c.WriteMessage(websocket.BinaryMessage, EncodeMessage(Message{Kind: Push, Opcode: 13, ID: NewRequestID(), Body: begin.B}))
@@ -376,9 +388,15 @@ func (p *wireObjectPeer) serve(w http.ResponseWriter, r *http.Request) {
 					end.B[len(end.B)-1] ^= 1
 				}
 				c.WriteMessage(websocket.BinaryMessage, EncodeMessage(Message{Kind: Push, Opcode: 6, ID: NewRequestID(), Body: end.B}))
-				result.U8(1)
+				if trailer {
+					result.U8(2)
+				} else {
+					result.U8(1)
+				}
 				result.U64(uint64(len(payload)))
-				result.B = append(result.B, digest[:]...)
+				if !trailer {
+					result.B = append(result.B, digest[:]...)
+				}
 				result.Blob(nil)
 			} else {
 				result.U8(0)
@@ -517,7 +535,7 @@ type failingReader struct{}
 
 func (failingReader) Read([]byte) (int, error) { panic("closed/canceled connection consumed source") }
 
-func TestStreamCancellationAndDigestFailureRemoveSpoolFiles(t *testing.T) {
+func TestStreamCancellationAndDigestFailureUseNoSpoolFiles(t *testing.T) {
 	temp := t.TempDir()
 	t.Setenv("TMPDIR", temp)
 	peer, server := newWirePeer(t)
@@ -538,9 +556,29 @@ func TestStreamCancellationAndDigestFailureRemoveSpoolFiles(t *testing.T) {
 	found := false
 	until := time.Now().Add(2 * time.Second)
 	for time.Now().Before(until) {
+		c.mu.Lock()
+		transport := c.transport
+		c.mu.Unlock()
+		transport.mu.Lock()
+		pending := make([]*pendingObject, 0, len(transport.pending))
+		for _, p := range transport.pending {
+			pending = append(pending, p)
+		}
+		transport.mu.Unlock()
+		for _, p := range pending {
+			p.streamMu.Lock()
+			active := p.transfer != nil
+			p.streamMu.Unlock()
+			if active {
+				found = true
+				break
+			}
+		}
 		files, _ := os.ReadDir(temp)
-		if len(files) > 0 {
-			found = true
+		if len(files) != 0 {
+			t.Fatal("stream created an OS spool")
+		}
+		if found {
 			break
 		}
 		time.Sleep(time.Millisecond)

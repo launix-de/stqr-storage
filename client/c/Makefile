@@ -16,10 +16,10 @@ libstqr.so: $(OBJECTS)
 	$(CC) -shared -Wl,-soname,libstqr.so -o $@ $^ $(LDLIBS)
 tests/integration: tests/integration.c libstqr.a
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) -o $@ $< libstqr.a $(LDLIBS) -pthread
-check: tests/integration check-fslog
+check: tests/integration check-fslog check-trailer check-async
 	./tests/integration
 clean:
-	rm -f $(OBJECTS) libstqr.a libstqr.so tests/integration tests/fslog_protocol
+	rm -f $(OBJECTS) libstqr.a libstqr.so tests/integration tests/fslog_protocol tests/digest_trailer tests/async_state
 .PHONY: all check clean check-fslog
 
 tests/fslog_protocol: tests/fslog_protocol.c src/core.c src/async.c src/posix.c include/stqr.h
@@ -27,3 +27,17 @@ tests/fslog_protocol: tests/fslog_protocol.c src/core.c src/async.c src/posix.c 
 
 check-fslog: tests/fslog_protocol
 	./tests/fslog_protocol
+
+tests/digest_trailer: tests/digest_trailer.c src/core.c src/async.c src/posix.c include/stqr.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) -o $@ tests/digest_trailer.c src/posix.c $(LDLIBS)
+
+check-trailer: tests/digest_trailer
+	./tests/digest_trailer
+.PHONY: check-trailer
+
+tests/async_state: tests/async_state.c src/core.c src/async.c src/posix.c include/stqr.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) -o $@ tests/async_state.c src/posix.c $(LDLIBS)
+
+check-async: tests/async_state
+	./tests/async_state
+.PHONY: check-async

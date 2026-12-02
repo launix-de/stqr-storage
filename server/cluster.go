@@ -159,7 +159,7 @@ func (s *Server) completeDetach(id, vid string, src *managedVolume) error {
 	// a file or wipes a raw device. Library Close releases the exclusive device claim.
 	s.stopVolumeMembership(src.store)
 	counters := volumeAccessIO(src.store.IOStats())
-	e := src.store.Close()
+	inventory := s.lockInventoryPublication()
 	s.mu.Lock()
 	s.retiredIO.PhysicalReadBytes += counters.PhysicalReadBytes
 	s.retiredIO.PhysicalWriteBytes += counters.PhysicalWriteBytes
@@ -169,6 +169,10 @@ func (s *Server) completeDetach(id, vid string, src *managedVolume) error {
 	s.cfg = c
 	delete(s.volumes, vid)
 	s.mu.Unlock()
+	inventory.Close()
+	// Existing pins may still complete output. They must be able to acquire
+	// their object stripes while Close waits for their storage lifetime.
+	e := src.store.Close()
 	op, er := s.operation(id)
 	if er != nil {
 		return er

@@ -64,7 +64,7 @@ func accountingUsage(t *testing.T, v *Volume) StorageSnapshot {
 	if e1 != nil || e2 != nil {
 		t.Fatal(e1, e2)
 	}
-	return StorageSnapshot{all, owned}
+	return StorageSnapshot{All: all, Owned: owned}
 }
 func reopenAccountingFile(t *testing.T, name string) *Volume {
 	t.Helper()
@@ -120,7 +120,7 @@ func TestAccountingCheckpointCacheHitHasZeroIndexReads(t *testing.T) {
 	got := accountingUsage(t, v)
 	v.mu.RLock()
 	all, owned, err := v.scanAccounting(cacheOwnershipStamp(1), cacheInclude, true)
-	want = StorageSnapshot{v.usage(all, v.sb), v.ownedUsage(owned, all, v.sb)}
+	want = StorageSnapshot{All: v.usage(all, v.sb), Owned: v.ownedUsage(owned, all, v.sb)}
 	v.mu.RUnlock()
 	if err != nil || !reflect.DeepEqual(got, want) {
 		t.Fatal("restored delta diverged from census", got, want, err)

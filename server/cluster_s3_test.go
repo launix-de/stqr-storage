@@ -40,8 +40,8 @@ func TestDaemonS3ExtendsAndReadsThroughEitherNode(t *testing.T) {
 	e.ID(client.ID(uid))
 	e.Text(testS3Access)
 	e.Text(testS3Secret)
-	if _, status := source.node.dispatchAs(userMessage(client.UserS3KeySet, e), nil, userPrincipal(t, source.node)); status != 200 {
-		t.Fatal("global S3 key", status)
+	if body, status := source.node.dispatchAs(userMessage(client.UserS3KeySet, e), nil, userPrincipal(t, source.node)); status != 200 {
+		t.Fatalf("global S3 key status %d: %q", status, body)
 	}
 	payload := bytes.Repeat([]byte{0x5c}, 1<<20)
 	for i := 0; i < 6; i++ {

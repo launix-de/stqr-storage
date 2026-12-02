@@ -78,12 +78,12 @@ func restartDaemonTestNode(t *testing.T, d *daemonTestNode) *daemonTestNode {
 	d.close()
 	ln, err := net.Listen("tcp", address)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal("restart listener:", err)
 	}
 	s, err := Open(Options{ConfigPath: d.path, manualRanges: !d.automatic})
 	if err != nil {
 		ln.Close()
-		t.Fatal(err)
+		t.Fatal("restart open:", err)
 	}
 	// Most daemon fixtures require a write-ready node. Availability during
 	// cold recovery is tested independently through the real Run listener.
@@ -93,7 +93,7 @@ func restartDaemonTestNode(t *testing.T, d *daemonTestNode) *daemonTestNode {
 	if err != nil {
 		ln.Close()
 		s.Close()
-		t.Fatal(err)
+		t.Fatal("restart storage readiness:", err)
 	}
 	h := &http.Server{Handler: s.Handler()}
 	go h.Serve(ln)

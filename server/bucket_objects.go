@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"time"
@@ -183,7 +184,22 @@ func (b *Bucket) selectVolumeProofTry(d BucketDescription, key volume.Key, reque
 	return b.selectVolumeProofMode(d, key, request, create, proof, true)
 }
 func (b *Bucket) selectVolumeProofMode(d BucketDescription, key volume.Key, request volume.ID, create bool, proof *cohortMembershipProof, nonblocking bool) (*volume.Volume, volume.Info, bool, error) {
+	if proof != nil && !proof.protected(b, key, request) {
+		if proof.guard != nil {
+			return nil, volume.Info{}, false, fail(503, "membership admission changed; retry")
+		}
+		// An unguarded hint can choose an optimization, never prove absence.
+		// Fall back to the full native probe rather than fabricating NotFound.
+		proof = nil
+	}
 	openRead := func(v *volume.Volume) (*volume.Handle, error) {
+		if proof != nil && proof.guard != nil {
+			h, ok, err := v.TryOpenGuarded(false, proof.guard)
+			if err == nil && !ok {
+				err = &metadataAdmissionWait{v}
+			}
+			return h, err
+		}
 		if nonblocking {
 			return tryUsageRead(v)
 		}
@@ -389,89 +405,45 @@ func (b *Bucket) Get(ctx context.Context, p principal, id volume.ObjectID) ([]by
 	return b.GetRange(ctx, p, id, 0, math.MaxUint64)
 }
 func (b *Bucket) getRange(ctx context.Context, p principal, id volume.ObjectID, offset, length uint64) ([]byte, volume.Info, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, volume.Info{}, err
-	}
-	v, h, d, prior, err := b.openSelectedRead(ctx, p, id)
+	pin, err := b.pinRead(ctx, p, id, offset, length, nil)
 	if err != nil {
-		if errors.Is(err, volume.ErrNotFound) && len(d.ClonePeers) > 0 {
-			var data bytes.Buffer
-			info, _, e := b.cowCopyTo(withoutMembershipRead(ctx), id, offset, min(length, uint64(volume.MaxBufferedRead)+1), &data, nil)
-			if data.Len() > volume.MaxBufferedRead {
-				return nil, info, volume.ErrRange
-			}
-			return data.Bytes(), info, e
-		}
-		return nil, volume.Info{}, b.absenceError(id, prior, err)
-	}
-	b.server.ioPriority.users.Add(1)
-	defer b.server.ioPriority.users.Add(-1)
-	defer h.Close()
-	if err := b.server.checkObjectBinding(ctx, b.ID(), id, true); err != nil {
 		return nil, volume.Info{}, err
 	}
-	data, info, err := h.GetRange(volume.Key{Bucket: b.ID(), Object: id}, offset, length)
-	if err == nil {
-		generation, _ := h.Generation()
-		touchConnectionVolume(ctx, v, generation)
+	defer pin.Close()
+	if pin.length > uint64(volume.MaxBufferedRead) {
+		return nil, pin.info, volume.ErrRange
 	}
-	return data, info, err
+	if err := b.server.retainBufferedReply(ctx, nil, 2*pin.length+64); err != nil {
+		return nil, pin.info, err
+	}
+	var out bytes.Buffer
+	out.Grow(int(pin.length))
+	_, err = pin.WriteTo(bucketContextWriter{ctx: ctx, w: &out})
+	return out.Bytes(), pin.info, err
 }
 
-// CopyTo captures a bounded local snapshot before invoking the caller writer.
-// A stalled client cannot hold a volume handle through network backpressure.
+// CopyTo owns a pinned read state while invoking the caller. Network waits
+// retain only byte lifetime, never a volume metadata mutex or a payload spool.
 func (b *Bucket) CopyTo(ctx context.Context, p principal, id volume.ObjectID, offset, length uint64, dst io.Writer) (volume.Info, uint64, error) {
-	file, err := s3Temp("stqr-bucket-read-*")
-	if err != nil {
-		return volume.Info{}, 0, err
-	}
-	defer file.Close()
-	info, n, err := b.copyToChecked(ctx, p, id, offset, length, &objectBudgetWriter{dst: file, remaining: maxObjectStagingBytes}, nil)
-	if err != nil {
-		return info, 0, err
-	}
-	if _, err = file.Seek(0, io.SeekStart); err != nil {
-		return info, 0, err
-	}
-	copied, err := io.CopyN(bucketContextWriter{ctx: ctx, w: dst}, file, int64(n))
-	return info, uint64(copied), err
+	return b.copyToChecked(ctx, p, id, offset, length, dst, nil)
 }
 
-// Check while holding the same native read handle that copies the data.
+// Conditions and bytes come from the same pinned object state.
 func (b *Bucket) copyToCheckedUnmetered(ctx context.Context, p principal, id volume.ObjectID, offset, length uint64, dst io.Writer, condition *volume.Options) (volume.Info, uint64, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	if err := ctx.Err(); err != nil {
 		return volume.Info{}, 0, err
 	}
-	key := volume.Key{Bucket: b.ID(), Object: id}
-	v, h, d, prior, err := b.openSelectedRead(ctx, p, id)
+	pin, err := b.pinRead(ctx, p, id, offset, length, condition)
 	if err != nil {
-		if errors.Is(err, volume.ErrNotFound) && len(d.ClonePeers) > 0 {
-			return b.cowCopyTo(withoutMembershipRead(ctx), id, offset, length, dst, condition)
-		}
-		return volume.Info{}, 0, b.absenceError(id, prior, err)
+		return volume.Info{}, 0, err
 	}
 	b.server.ioPriority.users.Add(1)
 	defer b.server.ioPriority.users.Add(-1)
-	defer h.Close()
-	if err := b.server.checkObjectBinding(ctx, b.ID(), id, true); err != nil {
-		return volume.Info{}, 0, err
-	}
-	info, err := h.Stat(key)
-	if err != nil {
-		return info, 0, err
-	}
-	if g, e := h.Generation(); e == nil {
-		touchConnectionVolume(ctx, v, g)
-	}
-	if condition != nil {
-		if err := h.Check(key, *condition); err != nil {
-			return info, 0, err
-		}
-	}
-	n, err := h.CopyTo(key, offset, length, bucketContextWriter{ctx: ctx, w: dst})
-	return info, n, err
+	defer pin.Close()
+	n, err := pin.WriteTo(bucketContextWriter{ctx: ctx, w: dst})
+	return pin.info, uint64(n), err
 }
 
 type bucketContextWriter struct {
@@ -542,12 +514,42 @@ func (b *Bucket) mutateUnmetered(ctx context.Context, p principal, id volume.Obj
 	// the middle of an atomic storage transaction. Caller IO was staged first.
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
+	if buffer, ok := src.(*bytes.Buffer); ok {
+		src = bytes.NewReader(buffer.Bytes())
+	}
+	var rewind func() error
+	if seeker, ok := src.(io.ReadSeeker); ok {
+		start, e := seeker.Seek(0, io.SeekCurrent)
+		if e != nil {
+			return volume.Result{}, e
+		}
+		rewind = func() error { _, e := seeker.Seek(start, io.SeekStart); return e }
+	}
+	var required objectAdmissionRetry
+	ctx = context.WithValue(ctx, objectAdmissionRetryKey{}, &required)
 	for {
 		result, err := b.mutateAttempt(ctx, p, id, opcode, offset, length, src, expected, opt)
+		if required.include(err) {
+			// Native discovery may occur after it read an immutable source.
+			// Replay only a source whose starting position we actually own;
+			// a nonseekable caller gets a definite prepublication retry error.
+			if src != nil && length != 0 {
+				if rewind == nil {
+					return result, err
+				}
+				if e := rewind(); e != nil {
+					return result, e
+				}
+			}
+			continue
+		}
+		var restart *objectAdmissionRestart
+		if errors.As(err, &restart) {
+			continue
+		}
 		var exclusive *exclusiveMutationRetry
 		if errors.As(err, &exclusive) {
-			ctx = context.WithValue(ctx, exclusiveMutationKey{}, true)
-			continue
+			return result, fail(503, "quota usage is not ready; retry")
 		}
 		var authority *authorityWait
 		if errors.As(err, &authority) {
@@ -637,56 +639,77 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 	if cowErr != nil {
 		return volume.Result{}, cowErr
 	}
-	var replicaRelease func()
-	if s.replicas != nil {
-		replicaRelease = s.replicas.lock(volume.Key{Bucket: b.ID(), Object: id})
-		defer func() {
-			if replicaRelease != nil {
-				replicaRelease()
+	required, _ := ctx.Value(objectAdmissionRetryKey{}).(*objectAdmissionRetry)
+	admission, admissionErr := acquireObjectAdmission(ctx, b, p, id, opt.RequestID, true, required)
+	if admissionErr != nil {
+		return volume.Result{}, admissionErr
+	}
+	defer func() { admission.Close() }()
+	publicationGuard := admission.guard
+	var preparedBinding *volume.ReplicaBinding
+	var preparedStore *volume.Volume
+	releaseReplicaWaitGuards := func() { admission.Close(); publicationGuard = nil }
+	reacquireReplicaPublicationGuards := func() error {
+		var e error
+		// The native prepare is an authorized semantic operation. Account
+		// revocation blocks new admission, but cannot undo its distributed
+		// decision. Reacquire identities without rebinding a fresh actor.
+		certified := p
+		certified.cowInternal = true
+		admission, e = acquireObjectAdmission(ctx, b, certified, id, opt.RequestID, true, required)
+		if e != nil {
+			return e
+		}
+		publicationGuard = admission.guard
+		entry, known := s.placement.Load().lookup(client.ID(b.ID()), client.ObjectID(id))
+		if !known || len(entry.Locations) == 0 || entry.Locations[0].Node != s.control.ledger.node || preparedBinding != nil && (entry.OwnerEpoch != preparedBinding.Epoch || replicaSetHash(b.ID(), entry) != preparedBinding.SetHash) {
+			releaseReplicaWaitGuards()
+			return fail(503, "prepared operation ownership changed; retry")
+		}
+		if e = s.checkObjectAuthorityReady(volume.Key{Bucket: b.ID(), Object: id}); e != nil {
+			releaseReplicaWaitGuards()
+			return e
+		}
+		if preparedStore != nil {
+			s.mu.RLock()
+			managed := s.volumes[preparedStore.Identity().VolumeID.String()]
+			available := managed != nil && managed.store == preparedStore
+			s.mu.RUnlock()
+			if !available {
+				releaseReplicaWaitGuards()
+				return fail(503, "prepared operation volume is unavailable; retry")
 			}
-		}()
-	}
-	// Only buffered publication keeps the quota slot under one uninterrupted
-	// Volume write handle. Large legacy durable mutations can release that
-	// lock inside their WAL fence and retain the exclusive fallback instead.
-	requestRelease, requestErr := s.lockRequestID(ctx, opt.RequestID)
-	if requestErr != nil {
-		return volume.Result{}, requestErr
-	}
-	defer func() {
-		if requestRelease != nil {
-			requestRelease()
 		}
-	}()
-	physicalOnly := opt.Accepted && parallelUsageUnbounded(b, p, id)
-	parallel := (!parallelReferenceCoordination(b, p, id) || physicalOnly) && !parallelForcedExclusive(ctx) && (opt.Accepted || length <= 1<<20 && opcode != cowRestoreOpcode) && s.parallelMutationCandidate(b, p, id)
-	lockObjectIO, unlockObjectIO := s.lockUserObjectIO, s.unlockUserObjectIO
-	if parallel {
-		lockObjectIO, unlockObjectIO = s.lockParallelUserObjectIO, s.unlockParallelUserObjectIO
-	}
-	lockObjectIO()
-	opLocked := true
-	defer func() {
-		if opLocked {
-			unlockObjectIO()
+		if b.storageDescription().DeletionComplete {
+			releaseReplicaWaitGuards()
+			return fail(503, "prepared namespace is no longer active")
 		}
-	}()
-	// Account deletion/publication takes exclusive node admission. Revalidate
-	// reference actor continuity and any pruning absence proof while this exact
-	// R/W admission remains held through the ordinary Volume CAS publication.
-	if err := s.validateReferenceMutation(ctx, p, id, b); err != nil {
+		return nil
+	}
+	trackLogical := !p.cowInternal
+	physicalOnly := parallelUsageUnbounded(b, p, id)
+	// Account/bucket publication takes its matching identity W stripes.
+	// Revalidate actor continuity and pruning absence under this exact mask.
+	if err := s.validateReferenceMutation(ctx, p, id, b, publicationGuard); err != nil {
 		return volume.Result{}, err
 	}
-	var membership *cohortMembershipProof
-	if parallel {
-		// Policy may have changed while acquiring admission. The physical-only
-		// exception must be classified again under the lifetime barrier.
-		physicalOnly = opt.Accepted && parallelUsageUnbounded(b, p, id)
-		membership = b.membershipProof(b.storageDescription(), volume.Key{Bucket: b.ID(), Object: id}, opt.RequestID)
-	}
-	if parallel {
-		if !s.parallelMutationReadyProof(b, p, id, membership) || !b.beginParallelUsage(physicalOnly) {
-			return volume.Result{}, &exclusiveMutationRetry{}
+	membership := b.membershipProof(b.storageDescription(), volume.Key{Bucket: b.ID(), Object: id}, opt.RequestID)
+	membership.bind(admission)
+	if trackLogical {
+		physicalOnly = parallelUsageUnbounded(b, p, id)
+		if !physicalOnly {
+			var e error
+			if b.storageDescription().PrefixOwnerID != "" {
+				_, e = b.observedCOWLogicalUsage()
+			} else {
+				_, e = b.observedLogicalUsage()
+			}
+			if e != nil {
+				return volume.Result{}, e
+			}
+		}
+		if !b.beginParallelUsage(physicalOnly) {
+			return volume.Result{}, fail(503, "bucket usage is not ready; retry")
 		}
 		defer b.endParallelUsage()
 	}
@@ -766,6 +789,9 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 			return volume.Result{}, err
 		}
 	}
+	if err := s.checkObjectAuthorityReady(volume.Key{Bucket: b.ID(), Object: id}); err != nil {
+		return volume.Result{}, err
+	}
 	if err := s.checkObjectOwner(b.ID(), id); err != nil {
 		return volume.Result{}, err
 	}
@@ -792,24 +818,18 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 		}()
 	}
 	requestSpace := func(needed uint64, failed volume.ID) (bool, error) {
+		if publicationGuard != nil {
+			publicationGuard.Close()
+			publicationGuard = nil
+		}
 		// A helper must not wait on its own range lease, object lock, or
 		// foreground I/O counter while executing the already planned move.
 		if mutationRelease != nil {
 			mutationRelease()
 			mutationRelease = nil
 		}
-		if opLocked {
-			unlockObjectIO()
-			opLocked = false
-		}
-		if requestRelease != nil {
-			requestRelease()
-			requestRelease = nil
-		}
-		if replicaRelease != nil {
-			replicaRelease()
-			replicaRelease = nil
-		}
+		releaseReplicaWaitGuards()
+
 		if helped, err := s.scopes.stealSpace(ctx, b.ID(), failed); helped {
 			return true, err
 		}
@@ -831,14 +851,7 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 		return volume.Result{}, fail(400, "mutation request ID is required")
 	}
 	key := volume.Key{Bucket: b.ID(), Object: id}
-	create := true
-	if parallel && len(membership.volumes) > 1 {
-		create = false
-	}
-	v, old, exists, err := b.selectVolumeProofTry(d, key, opt.RequestID, create, membership)
-	if parallel && len(membership.volumes) > 1 && (errors.Is(err, volume.ErrNotFound) || err == nil && (!exists || len(membership.possible) != 1 || v != membership.possible[0])) {
-		return volume.Result{}, &exclusiveMutationRetry{}
-	}
+	v, old, exists, err := b.selectVolumeProofTry(d, key, opt.RequestID, true, membership)
 	if err != nil {
 		if errors.Is(err, volume.ErrFull) && s.scopes != nil {
 			failed := volume.ID{}
@@ -854,6 +867,10 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 		}
 		return volume.Result{}, err
 	}
+	if pv := opt.PayloadVolume(); pv != nil && pv != v {
+		return volume.Result{}, fail(503, "payload reservation placement changed; retry")
+	}
+	opt = b.payloadQuotaOptions(v, key, opt)
 	if opcode == cowRestoreOpcode && exists {
 		return volume.Result{Info: old}, nil
 	}
@@ -901,17 +918,30 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 	// Persist the first local placement before acknowledging any object bytes.
 	if len(d.LocalVolumes) == 0 && s.controller == nil {
 		beforePin := d
+		if mutationRelease != nil {
+			mutationRelease()
+			mutationRelease = nil
+		}
+		releaseReplicaWaitGuards()
 		d.LocalVolumes = []string{v.Identity().VolumeID.String()}
 		saved, e := s.buckets.Save(d, d.Revision)
+		if errors.Is(e, ErrBucketConflict) {
+			// Another first write (or admin edit) won the metadata cut after
+			// we dropped admission. No object bytes were published here.
+			// Replan against the current pin/ACL instead of failing healthy
+			// concurrent creates or overwriting the winner's placement.
+			return volume.Result{}, &objectAdmissionRestart{}
+		}
 		if e != nil {
-			return volume.Result{}, e
+			return volume.Result{}, fmt.Errorf("initial placement publication: %w", e)
 		}
 		d = saved.Describe()
 		if err := b.rebindLogicalUsageAfterInitialPin(beforePin, d); err != nil {
 			return volume.Result{}, err
 		}
+		return volume.Result{}, &objectAdmissionRestart{}
 	}
-	if !parallel && d.PrefixOwnerID != "" {
+	if !trackLogical && d.PrefixOwnerID != "" {
 		// Cold bootstrap may hold usage.mu across an unavailable ancestor.
 		// Never wait for it under node admission, and exclude bootstrap from
 		// every admitted publisher, including legacy replica publication.
@@ -926,16 +956,11 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 		b.usage.mu.Unlock()
 		defer b.endParallelUsage()
 	}
-	if !parallel {
+	if !trackLogical {
 		if err := s.refreshQuotaProtectionForegroundLocked(v); err != nil {
 			return volume.Result{}, err
 		}
-		if err := s.ensureObjectAuthorityLocked(volume.Key{Bucket: b.ID(), Object: id}); err != nil {
-			return volume.Result{}, err
-		}
-		if err := s.prepareParallelMutation(b, p, id); err != nil {
-			return volume.Result{}, err
-		}
+
 	}
 	// Cooperative clients keep filesystem lifetime outside the engine. Only
 	// APPEND needs a durable replay result after a completed ordinary write.
@@ -946,7 +971,7 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 	}
 	// Inspect retry presence before applying current admission. The volume still
 	// validates the complete original fingerprint; status alone is not a success.
-	h, err := v.Open(false)
+	h, err := tryObjectHandle(v, false, false, publicationGuard)
 	if err != nil {
 		return volume.Result{}, err
 	}
@@ -982,113 +1007,118 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 	}
 
 	if len(replicatedEntry.Locations) > 1 {
-		// Capture an incoming stream once. The primary and every follower hash
-		// the identical original operation; retries retain its APPEND offset.
-		spool, e := newReplicaSpool(v.Identity().Class == volume.RAM)
+		// Network input already owns a final native reservation. Local input
+		// must remain immutable for this call. Rewind that exact source for
+		// followers instead of copying the primary payload into an OS spool.
+		if src == nil || opcode == 0x0105 || opcode == 0x0106 {
+			src = bytes.NewReader(nil)
+		}
+		if buffer, ok := src.(*bytes.Buffer); ok {
+			src = bytes.NewReader(buffer.Bytes())
+		}
+		seeker, ok := src.(io.ReadSeeker)
+		if !ok {
+			return volume.Result{}, fail(503, "replica payload source is not replayable")
+		}
+		start, e := seeker.Seek(0, io.SeekCurrent)
 		if e != nil {
 			return volume.Result{}, e
 		}
-		defer spool.Close()
-		if opcode != 0x0105 && opcode != 0x0106 && length > 0 {
-			if _, e = io.CopyN(spool, bucketContextReader{ctx: ctx, r: src}, int64(length)); e != nil {
-				return volume.Result{}, e
-			}
+		if start < 0 {
+			return volume.Result{}, volume.ErrRange
 		}
-		if _, e = spool.Seek(0, io.SeekStart); e != nil {
-			return volume.Result{}, e
+		replayLength := length
+		if opcode == 0x0105 || opcode == 0x0106 {
+			replayLength = 0
 		}
-		src = spool
-	}
-	if !parallel && !p.cowInternal && !repeated && d.PrefixOwnerID != "" {
-		next, e := nextMutationLength(opcode, offset, length, old, opt)
-		if e != nil {
-			return volume.Result{}, e
+		if replayLength > math.MaxInt64 {
+			return volume.Result{}, volume.ErrRange
 		}
-		prior := old.Length
-		if old.Deleted {
-			prior = 0
-		}
-		if e = s.admitUserQuota(d, id, prior, next); e != nil {
-			return volume.Result{}, e
-		}
-	}
-	if !parallel && !p.cowInternal && !repeated && !d.Policy.Limits.Unlimited && d.Policy.Limits.Accounting == "logical" {
-		oldLength := old.Length
-		if old.Deleted {
-			oldLength = 0
-		}
-		next := oldLength
-		switch opcode {
-		case cowRestoreOpcode:
-			next = ctx.Value(cowRestoreKey{}).(cowRestore).info.Length
-		case 0x0102:
-			next = length
-		case 0x0103:
-			if length > math.MaxUint64-offset {
-				return volume.Result{}, volume.ErrRange
-			}
-			next = max(next, offset+length)
-		case 0x0104:
-			if length > math.MaxUint64-next {
-				return volume.Result{}, volume.ErrRange
-			}
-			next += length
-		case 0x0105:
-			next = length
-		case 0x0106:
-			next = 0
-		case 0x0108:
-			if opt.WholeObject {
-				next = length
-			} else {
-				if length > math.MaxUint64-offset {
-					return volume.Result{}, volume.ErrRange
-				}
-				next = max(next, offset+length)
-			}
-		}
-		var usage uint64
-		var e error
-		if d.PrefixOwnerID != "" {
-			usage, e = b.observedCOWLogicalUsage()
+		if reader, ok := src.(io.ReaderAt); ok {
+			src = io.NewSectionReader(reader, start, int64(replayLength))
 		} else {
-			usage, e = b.observedLogicalUsage()
-		}
-		if e != nil {
-			return volume.Result{}, e
-		}
-		if s.controller != nil {
-			pending, e := s.pendingReplicaGrowth(b.ID())
-			if e != nil {
-				return volume.Result{}, e
-			}
-			usage = addCapacity(usage, pending)
-		}
-		limit := d.Policy.Limits.Absolute
-		if s.controller != nil {
-			limit, e = s.quotaAllowance(client.ID(b.ID()))
-			if e != nil {
-				return volume.Result{}, e
-			}
-		}
-		if next > oldLength && (usage > limit || next-oldLength > limit-usage) {
-			// Local committed usage is a lower bound on global usage. Once even
-			// that lower bound cannot fit, borrowing can never make the write legal.
-			if usage >= d.Policy.Limits.Absolute || next-oldLength > d.Policy.Limits.Absolute-usage {
-				return volume.Result{}, &prepublicationQuotaFull{}
-			}
-			if s.quotas != nil && s.quotas.request(b.ID(), id, next-oldLength) {
-				return volume.Result{}, fail(503, "waiting for bucket growth credits")
-			}
-			return volume.Result{}, &prepublicationQuotaFull{}
+			src = &relativeReplayReader{ReadSeeker: seeker, base: start, length: int64(replayLength)}
 		}
 	}
+
+	var ticket *mutationQuotaTicket
+	quotaOld := old.Length
+	if old.Deleted {
+		quotaOld = 0
+	}
+	retained := false
 	if len(replicatedEntry.Locations) > 1 {
-		result, e := b.prepareReplicated(ctx, v, key, replicatedEntry, opcode, offset, length, src, expected, opt)
+		ticket, err = s.pendingMutationQuota(opt.RequestID, key)
+		if err != nil {
+			return volume.Result{}, err
+		}
+		retained = ticket != nil
+	}
+	if ticket == nil {
+		if p.cowInternal {
+			ticket, err = s.reservePhysicalQuotaTicket(v.Identity().VolumeID)
+		} else {
+			kind := mutationLogicalQuota
+			if physicalOnly {
+				kind = mutationPhysicalOnlyQuota
+			}
+			ticket, err = s.reserveMutationQuota(b, d, v.Identity().VolumeID, key, opcode, offset, length, old, repeated, opt, kind)
+		}
+		if err != nil {
+			return volume.Result{}, err
+		}
+	}
+	opt.AdmissionTag = ticket.tag
+	// Prepared native records retain their ticket over guard-free network gaps.
+	// Before prepare, any exit simply abandons this attempt's local reservation.
+	var result volume.Result
+	quotaOutcome := error(volume.ErrBusy)
+	defer func() {
+		if ticket == nil || retained {
+			return
+		}
+		if ticket.bucket == nil {
+			s.finishPhysicalQuotaTicket(ticket, quotaOutcome)
+		} else {
+			next := result.Info.Length
+			if opcode == 0x0106 || result.Info.Deleted {
+				next = 0
+			}
+			s.finishMutationQuota(ticket, quotaOld, next, repeated, quotaOutcome, err)
+		}
+	}()
+	if len(replicatedEntry.Locations) > 1 {
+		var e error
+		result, e = b.prepareReplicated(ctx, v, key, replicatedEntry, opcode, offset, length, src, expected, opt, publicationGuard)
 		if e != nil {
+			quotaOutcome = e
+			if mutationQuotaAmbiguous(e) {
+				// Until native absence/abort is proved, uncertainty is not
+				// permission to donate this already admitted logical growth.
+				if keepErr := s.retainPendingMutationQuota(opt.RequestID, key, quotaOld, ticket); keepErr == nil {
+					retained = true
+				}
+			}
+			// A durability failure may follow a successful native prepare.
+			// Its logical reservation must survive the uncertain reply too.
+			if inspect, inspectErr := tryObjectHandle(v, false, false, publicationGuard); inspectErr == nil {
+				record, known, recordErr := inspect.ReplicaStatus(opt.RequestID)
+				inspect.Close()
+				if recordErr == nil && known && record.Request.Key == key && record.State != volume.ReplicaAborted && record.State != volume.ReplicaPublished {
+					if keepErr := s.retainPendingMutationQuota(opt.RequestID, key, record.PreviousLength, ticket); keepErr == nil {
+						retained = true
+					}
+				}
+			}
 			return result, e
 		}
-		h, e := v.Open(false)
+		if !repeated && !retained {
+			if keepErr := s.retainPendingMutationQuota(opt.RequestID, key, quotaOld, ticket); keepErr != nil {
+				return result, keepErr
+			}
+			retained = true
+		}
+		h, e := tryObjectHandle(v, false, false, publicationGuard)
 		if e != nil {
 			return result, e
 		}
@@ -1103,9 +1133,16 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 			}
 			return result, volume.ErrRecovery
 		}
+		binding := record.Binding
+		preparedBinding = &binding
+		preparedStore = v
 		header := replicaHeader{Volume: v.Identity().VolumeID, Request: record.Request, Binding: record.Binding, Opcode: replicaOpcode(opcode), Offset: offset, Length: length, Expected: expected, Options: opt, Snapshot: snapshotInfo}
 		releaseResult := !retainResult && s.referenceCapableReplicas(replicatedEntry)
 		if record.State == volume.ReplicaPublished {
+			quotaOutcome = nil
+			if retained {
+				s.finishPendingMutationQuota(opt.RequestID, key, record.Request.Result.Info, nil)
+			}
 			if !releaseResult {
 				return result, nil
 			}
@@ -1113,16 +1150,24 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 				mutationRelease()
 				mutationRelease = nil
 			}
-			unlockObjectIO()
-			opLocked = false
+			releaseReplicaWaitGuards()
 			return result, b.releaseCompletedResult(ctx, v, replicatedEntry, header)
+		}
+		if !retained {
+			if e = s.retainPendingMutationQuota(opt.RequestID, key, record.PreviousLength, ticket); e != nil {
+				return result, e
+			}
+			retained = true
 		}
 		if mutationRelease != nil {
 			mutationRelease()
 			mutationRelease = nil
 		}
-		unlockObjectIO()
-		opLocked = false
+		releaseReplicaWaitGuards()
+
+		// The native PREPARED/pending-key record prevents a different operation
+		// overtaking this one. Its private payload is pinned by the source owner.
+		// Waiting for peer ACKs needs neither object/request guards nor opMu.
 		if record.State == volume.ReplicaPrepared {
 			if e = s.replicas.preparePeers(ctx, replicatedEntry, header, src.(io.ReadSeeker)); e != nil {
 				if status := statusOf(e); status == 507 || status == 412 || status == 409 {
@@ -1130,17 +1175,19 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 				}
 				return result, fail(503, "waiting for required replicas: "+e.Error())
 			}
-			lockObjectIO()
+			if err := reacquireReplicaPublicationGuards(); err != nil {
+				return result, err
+			}
 			if s.forceFrozen() {
-				unlockObjectIO()
+				releaseReplicaWaitGuards()
 				return result, fail(503, "replica decision is frozen for explicit exclusion")
 			}
-			h, e = v.Open(true)
+			h, e = tryObjectHandle(v, true, false, publicationGuard)
 			if e == nil {
 				e = h.DecideReplica(opt.RequestID, record.Binding)
 				h.Close()
 			}
-			unlockObjectIO()
+			releaseReplicaWaitGuards()
 			if e != nil {
 				return result, e
 			}
@@ -1148,12 +1195,14 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 		if e = s.replicas.commitPeers(ctx, replicatedEntry, header); e != nil {
 			return result, fail(503, "commit is waiting for required replicas: "+e.Error())
 		}
-		lockObjectIO()
-		opLocked = true
+		if err := reacquireReplicaPublicationGuards(); err != nil {
+			return result, err
+		}
+
 		if s.forceFrozen() {
 			return result, fail(503, "replica publication is frozen for explicit exclusion")
 		}
-		h, e = v.Open(true)
+		h, e = tryObjectHandle(v, true, false, publicationGuard)
 		if e != nil {
 			return result, e
 		}
@@ -1163,21 +1212,22 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 			return result, statusErr
 		}
 		s.noteBucketUsagePublication(key.Bucket)
-		result, e = h.PublishReplica(opt.RequestID, record.Binding)
+		result, e = h.PublishReplicaWithOptions(opt.RequestID, record.Binding, opt)
 		if e == nil {
 			if !p.cowInternal && current.State != volume.ReplicaPublished && s.objectSubscriptions.watched(key) {
 				s.objectSubscriptions.publish(key, result.Info, h, v)
 			}
 			h.Close()
-			if !s.applyUserQuotaReplicaPublication(b, current, result.Info) {
+			settled := s.finishPendingMutationQuota(opt.RequestID, key, result.Info, nil)
+			if !settled && current.State != volume.ReplicaPublished && !s.applyUserQuotaReplicaPublication(b, current, result.Info) {
 				b.usage.mu.Lock()
 				b.usage.invalidate()
 				b.usage.mu.Unlock()
 			}
 		}
 		if e == nil && releaseResult {
-			unlockObjectIO()
-			opLocked = false
+			h.Close()
+			releaseReplicaWaitGuards()
 			e = b.releaseCompletedResult(ctx, v, replicatedEntry, header)
 		}
 		return result, e
@@ -1186,80 +1236,25 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 	if durableAck {
 		opt.Accepted = true
 	}
+	// Quota inspection, native publication and subscription registration share
+	// one object cut. Handle no longer retains the volume mutex between calls.
+	// Include the retry identity in this ONE set to deduplicate stripe collisions.
 	var publishedGeneration uint64
-	usageLocked := false
-	if !parallel && d.PrefixOwnerID == "" {
-		if !b.usage.mu.TryLock() {
-			return volume.Result{}, fail(503, "bucket logical usage is busy")
-		}
-		usageLocked = true
-		if b.usage.bootstrapActive {
-			b.usage.mu.Unlock()
-			return volume.Result{}, fail(503, "bucket logical usage bootstrap is active")
-		}
-	}
-	defer func() {
-		if usageLocked {
-			b.usage.mu.Unlock()
-		}
-	}()
 	var acquired bool
 	if opt.Accepted {
-		h, acquired, err = v.TryOpenBuffered()
+		h, acquired, err = v.TryOpenBufferedGuarded(publicationGuard)
 	} else {
-		h, acquired, err = v.TryOpen(true)
+		h, acquired, err = v.TryOpenGuarded(true, publicationGuard)
 	}
 	if err != nil {
 		return volume.Result{}, err
 	}
 	if !acquired {
-		// Retry after only the contended metadata lock, outside node admission.
-		// CheckpointThrough(0) would additionally wait for physical I/O, even
-		// when this accepted mutation can use the live fence's next overlay.
 		return volume.Result{}, &metadataAdmissionWait{v}
 	}
-	var result volume.Result
-	var ticket *mutationQuotaTicket
-	quotaOutcome := error(volume.ErrRecovery)
-	quotaOld := old.Length
-	if old.Deleted {
-		quotaOld = 0
-	}
-	closeMutationHandle := func() {
-		if ticket != nil {
-			next := result.Info.Length
-			if opcode == 0x0106 || result.Info.Deleted {
-				next = 0
-			}
-			s.finishMutationQuota(ticket, quotaOld, next, repeated, quotaOutcome, err)
-			ticket = nil
-		}
-		h.Close()
-	}
+
+	closeMutationHandle := func() { h.Close() }
 	defer closeMutationHandle()
-	if parallel {
-		// Re-read under the selected volume's write lock. A previous same-object
-		// publisher may have completed since placement/precondition inspection.
-		current, e := h.RecordInfo(key)
-		if errors.Is(e, volume.ErrNotFound) {
-			current = volume.Info{Deleted: true}
-		} else if e != nil {
-			return volume.Result{}, e
-		}
-		old = current
-		quotaOld = old.Length
-		if old.Deleted {
-			quotaOld = 0
-		}
-		kind := mutationLogicalQuota
-		if physicalOnly {
-			kind = mutationPhysicalOnlyQuota
-		}
-		ticket, err = s.reserveMutationQuota(b, d, v.Identity().VolumeID, key, opcode, offset, length, old, repeated, opt, kind)
-		if err != nil {
-			return volume.Result{}, err
-		}
-	}
 	if src != nil {
 		if seeker, ok := src.(io.ReadSeeker); ok {
 			src = bucketContextReadSeeker{bucketContextReader{ctx: ctx, r: src}, seeker}
@@ -1322,9 +1317,9 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 		// admission lock prevents a new handoff from starting in this gap.
 		if !moving {
 			if opt.Accepted {
-				_, err = h.PurgeAccepted(key)
+				_, err = h.PurgeAcceptedWithOptions(key, opt)
 			} else {
-				err = h.Purge(key)
+				err = h.PurgeWithOptions(key, opt)
 			}
 		}
 	}
@@ -1347,29 +1342,9 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 			s.objectSubscriptions.resyncWhere(func(k volume.Key) bool { return k == key })
 		}
 	}
-	// Clear quota slots while still holding the write handle, before another
-	// publisher on this volume can install its own ticket.
+	// Settle this exact operation after all native publication/cleanup callbacks;
+	// other operations may already own distinct tickets on the same volume.
 	closeMutationHandle()
-	oldLength, newLength := old.Length, result.Info.Length
-	if old.Deleted {
-		oldLength = 0
-	}
-	if opcode == 0x0106 || result.Info.Deleted {
-		newLength = 0
-	}
-	if !parallel && !p.cowInternal {
-		if !usageLocked {
-			b.usage.mu.Lock()
-		}
-		b.updateUsage(oldLength, newLength, repeated, err)
-		if !usageLocked {
-			b.usage.mu.Unlock()
-		}
-	}
-	if usageLocked {
-		b.usage.mu.Unlock()
-		usageLocked = false
-	}
 	var quotaFull *physicalQuotaFull
 	if errors.As(err, &quotaFull) {
 		if quotaFull.Waiting {

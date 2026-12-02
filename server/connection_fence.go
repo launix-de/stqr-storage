@@ -8,6 +8,7 @@ import (
 	"sync"
 
 	"github.com/launix-de/stqr-storage/client"
+	"github.com/launix-de/stqr-storage/internal/memorybudget"
 	"github.com/launix-de/stqr-storage/volume"
 )
 
@@ -20,7 +21,9 @@ const maxConnectionFailures = 256
 const maxConnectionFailureDetail = 1024
 
 type connectionWork struct {
+	replyMemory bufferedReplyMemory
 	session     *wsSession
+	inputKey    transportMessageKey
 	sequence    uint64
 	opcode      uint16
 	done        chan struct{}
@@ -30,6 +33,7 @@ type connectionWork struct {
 	failure     *connectionFailure
 	budgeted    bool // receiver reserved budget bytes in requestBudget
 	budget      int
+	fenceRefs   int
 }
 type connectionFailure struct {
 	sequence uint64
@@ -37,8 +41,24 @@ type connectionFailure struct {
 	opcode   uint16
 	status   int
 	detail   string
+	memory   *connectionFailureMemory
 }
+type connectionFailureMemory struct {
+	credit *memorybudget.Credit
+	refs   int
+}
+
+func (m *connectionFailureMemory) release() {
+	if m != nil {
+		m.refs--
+		if m.refs == 0 {
+			m.credit.Release()
+		}
+	}
+}
+
 type connectionFence struct {
+	memory   *memorybudget.Credit
 	cut      uint64
 	prior    []*connectionWork
 	failures []connectionFailure
@@ -76,19 +96,29 @@ func (ws *wsSession) admitConnectionMessage(m client.Message) bool {
 		if len(ws.connectionFences) >= maxPendingConnectionFences {
 			return false
 		}
-		f := &connectionFence{cut: ws.connectionSequence, touches: map[*volume.Volume]uint64{}}
+		credit, ok := ws.reserveControlMemory(uint64(len(ws.connectionJobs))*1024 + uint64(len(ws.connectionTouches))*160 + uint64(len(ws.connectionFailures))*128 + 256)
+		if !ok {
+			return false
+		}
+		f := &connectionFence{memory: credit, cut: ws.connectionSequence, touches: map[*volume.Volume]uint64{}}
 		for v, g := range ws.connectionTouches {
 			f.touches[v] = g
 		}
 		f.failures = append(f.failures, ws.connectionFailures...)
+		for _, failure := range f.failures {
+			if failure.memory != nil {
+				failure.memory.refs++
+			}
+		}
 		for _, job := range ws.connectionJobs {
+			job.fenceRefs++
 			f.prior = append(f.prior, job)
 		}
 		ws.connectionFences[m.ID] = f
 		return true
 	}
 	ws.connectionSequence++
-	ws.connectionJobs[m.ID] = &connectionWork{session: ws, sequence: ws.connectionSequence, opcode: m.Opcode, done: make(chan struct{}), headerReady: make(chan struct{}), touches: map[*volume.Volume]uint64{}}
+	ws.connectionJobs[m.ID] = &connectionWork{session: ws, inputKey: messageMemoryKey(m), sequence: ws.connectionSequence, opcode: m.Opcode, done: make(chan struct{}), headerReady: make(chan struct{}), touches: map[*volume.Volume]uint64{}}
 	return true
 }
 func (ws *wsSession) connectionContext(ctx context.Context, id client.ID) context.Context {
@@ -116,8 +146,10 @@ func touchConnectionVolume(ctx context.Context, v *volume.Volume, g uint64) {
 	ws := job.session
 	ws.fenceMu.Lock()
 	defer ws.fenceMu.Unlock()
+	if !ws.touchConnectionVolumeLocked(v, g) {
+		return
+	}
 	job.touches[v] = max(job.touches[v], g)
-	ws.connectionTouches[v] = max(ws.connectionTouches[v], g)
 }
 func (ws *wsSession) connectionHeaderReady(id client.ID) {
 	ws.fenceMu.Lock()
@@ -128,12 +160,16 @@ func (ws *wsSession) connectionHeaderReady(id client.ID) {
 	}
 }
 func (ws *wsSession) completeConnectionMessage(m client.Message, status int, body []byte) {
+	defer ws.releaseInputMemory(m)
 	if isObjectSubscriptionControl(m.Opcode) {
 		return
 	}
 	ws.fenceMu.Lock()
 	defer ws.fenceMu.Unlock()
 	if m.Opcode == client.ConnectionSync {
+		if f := ws.connectionFences[m.ID]; f != nil {
+			ws.releaseConnectionFenceMemory(f)
+		}
 		delete(ws.connectionFences, m.ID)
 		return
 	}
@@ -141,6 +177,9 @@ func (ws *wsSession) completeConnectionMessage(m client.Message, status int, bod
 	if job == nil {
 		return
 	}
+	defer job.replyMemory.close()
+	defer ws.releaseInputMemoryKey(job.inputKey)
+	job.inputKey = transportMessageKey{} // fences retain only job metadata, never parser backing
 	if m.Kind == client.FireAndForget && ws.connectionFenceCap.Load() && status >= 300 {
 		detail := "asynchronous object request failed"
 		d := client.Decoder{B: body}
@@ -157,16 +196,24 @@ func (ws *wsSession) completeConnectionMessage(m client.Message, status int, bod
 				}
 			}
 		}
-		failure := connectionFailure{job.sequence, m.ID, m.Opcode, status, detail}
-		job.failure = &failure
 		if len(detail) > maxConnectionFailureDetail {
-			failure.detail = strings.Clone(detail[:maxConnectionFailureDetail])
+			detail = detail[:maxConnectionFailureDetail]
+		}
+		credit, ok := ws.reserveControlMemory(uint64(len(detail)) + 128)
+		failure := connectionFailure{sequence: job.sequence, id: m.ID, opcode: m.Opcode, status: status}
+		if !ok {
+			ws.close()
+		} else {
+			failure.detail = strings.Clone(detail)
+			failure.memory = &connectionFailureMemory{credit: credit, refs: 1 + job.fenceRefs}
+			job.failure = &failure
 		}
 		if len(ws.connectionFailures) >= maxConnectionFailures {
 			// Never forget a covering error to make room. Disconnect makes the
 			// unfinished prefix uncertain to clients; no successful fence follows.
 			ws.close()
-		} else {
+			failure.memory.release() // no global ledger ownership; prior fences retain theirs
+		} else if failure.memory != nil {
 			ws.connectionFailures = append(ws.connectionFailures, failure)
 		}
 	}
@@ -184,6 +231,9 @@ func (ws *wsSession) completeConnectionMessage(m client.Message, status int, bod
 func (ws *wsSession) connectionUploadFrame(id client.ID) (<-chan struct{}, chan struct{}) {
 	ws.fenceMu.Lock()
 	defer ws.fenceMu.Unlock()
+	if ws.uploadTails == nil {
+		ws.uploadTails = make(map[client.ID]chan struct{})
+	}
 	previous := ws.uploadTails[id]
 	if previous == nil {
 		if job := ws.connectionJobs[id]; job != nil {
@@ -258,6 +308,10 @@ func (ws *wsSession) executeConnectionSync(ctx context.Context, m client.Message
 	for v, g := range touches {
 		if current := ws.connectionTouches[v]; current <= g {
 			delete(ws.connectionTouches, v)
+			if credit := ws.connectionTouchCredits[v]; credit != nil {
+				credit.Release()
+				delete(ws.connectionTouchCredits, v)
+			}
 		}
 	}
 	var first *connectionFailure
@@ -273,6 +327,8 @@ func (ws *wsSession) executeConnectionSync(ctx context.Context, m client.Message
 		failure := ws.connectionFailures[i]
 		if failure.sequence > f.cut {
 			retained = append(retained, failure)
+		} else {
+			failure.memory.release()
 		}
 	}
 	ws.connectionFailures = retained
@@ -295,8 +351,83 @@ func (ws *wsSession) observeConnectionVolume(v *volume.Volume, g uint64) {
 	}
 	ws.fenceMu.Lock()
 	defer ws.fenceMu.Unlock()
-	if ws.connectionTouches == nil {
-		ws.connectionTouches = map[*volume.Volume]uint64{}
+	ws.touchConnectionVolumeLocked(v, g)
+}
+
+// The sole receiver establishes transfer order before enqueueing. In particular,
+// an admission refusal must not overtake an earlier frame still in the mailbox.
+type uploadFrameOrder struct {
+	previous <-chan struct{}
+	finished chan struct{}
+}
+
+func (ws *wsSession) markUploadFrame(m client.Message, parent client.ID) {
+	previous, finished := ws.connectionUploadFrame(parent)
+	ws.fenceMu.Lock()
+	defer ws.fenceMu.Unlock()
+	if ws.uploadOrder == nil {
+		ws.uploadOrder = make(map[transportMessageKey]uploadFrameOrder)
+	}
+	ws.uploadOrder[messageMemoryKey(m)] = uploadFrameOrder{previous, finished}
+}
+func (ws *wsSession) takeUploadFrame(m client.Message, parent client.ID) (<-chan struct{}, chan struct{}) {
+	ws.fenceMu.Lock()
+	order, ok := ws.uploadOrder[messageMemoryKey(m)]
+	delete(ws.uploadOrder, messageMemoryKey(m))
+	ws.fenceMu.Unlock()
+	if ok {
+		return order.previous, order.finished
+	}
+	return ws.connectionUploadFrame(parent) // direct protocol unit fixtures
+}
+
+// All references are serialized by fenceMu; an earlier Sync may remove the
+// global failure entry while another admitted fence still reads its detail.
+func (ws *wsSession) releaseConnectionFenceMemory(f *connectionFence) {
+	for _, job := range f.prior {
+		job.fenceRefs--
+		if job.failure != nil {
+			job.failure.memory.release()
+		}
+	}
+	for _, failure := range f.failures {
+		failure.memory.release()
+	}
+	if f.memory != nil {
+		f.memory.Release()
+	}
+}
+func (ws *wsSession) releaseConnectionTrackingMemory() {
+	for _, job := range ws.connectionJobs {
+		job.replyMemory.close()
+	}
+	for _, f := range ws.connectionFences {
+		ws.releaseConnectionFenceMemory(f)
+	}
+	for _, failure := range ws.connectionFailures {
+		failure.memory.release()
+	}
+	for _, credit := range ws.connectionTouchCredits {
+		credit.Release()
+	}
+	ws.connectionTouchCredits = nil
+}
+
+func (ws *wsSession) touchConnectionVolumeLocked(v *volume.Volume, g uint64) bool {
+	if _, exists := ws.connectionTouches[v]; !exists {
+		credit, ok := ws.reserveControlMemory(512)
+		if !ok {
+			ws.close()
+			return false
+		}
+		if ws.connectionTouchCredits == nil {
+			ws.connectionTouchCredits = make(map[*volume.Volume]*memorybudget.Credit)
+		}
+		if ws.connectionTouches == nil {
+			ws.connectionTouches = make(map[*volume.Volume]uint64)
+		}
+		ws.connectionTouchCredits[v] = credit
 	}
 	ws.connectionTouches[v] = max(ws.connectionTouches[v], g)
+	return true
 }

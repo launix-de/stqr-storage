@@ -9,9 +9,11 @@ import (
 	"math"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/launix-de/stqr-storage/client"
+	"github.com/launix-de/stqr-storage/internal/memorybudget"
 	"github.com/launix-de/stqr-storage/volume"
 )
 
@@ -26,9 +28,25 @@ const (
 const cowRestoreOpcode uint16 = 0xf001 // internal only; never a client opcode
 
 type cowTransfer struct {
+	mu       sync.RWMutex
+	closed   bool
 	snapshot *cowSnapshot
-	touched  time.Time
+	touched  atomic.Int64
+	credit   *memorybudget.Credit
 }
+
+func (t *cowTransfer) close() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.closed {
+		return
+	}
+	t.closed = true
+	t.snapshot.close()
+	t.snapshot = nil
+	t.credit.Release()
+}
+
 type cowTransfers struct {
 	once     sync.Once
 	mu       sync.Mutex
@@ -158,14 +176,19 @@ func (s *Server) cowStartTransfers() {
 }
 func (s *Server) cowExpire(all bool) {
 	s.cow.mu.Lock()
-	defer s.cow.mu.Unlock()
+	var expired []*cowTransfer
 	for id, t := range s.cow.entries {
-		if all || time.Since(t.touched) > time.Minute {
+		if all || time.Since(time.Unix(0, t.touched.Load())) > time.Minute {
 			delete(s.cow.entries, id)
-			t.snapshot.close()
+			expired = append(expired, t)
 		}
 	}
+	s.cow.mu.Unlock()
+	for _, t := range expired {
+		t.close()
+	}
 }
+
 func (s *Server) cowCaptureLocal(ctx context.Context, bucket volume.ID, object volume.ObjectID, metadata bool, replicaRead ...bool) (out *cowSnapshot, err error) {
 	b, err := s.Bucket(bucket)
 	if err != nil {
@@ -196,123 +219,112 @@ func (s *Server) cowCaptureLocal(ctx context.Context, bucket volume.ID, object v
 			return nil, fail(503, "clone object owner changed")
 		}
 	}
-	// A metadata-only read holds a native snapshot handle and revalidates its
-	// owner binding below. It can linearize before a fenced ownership commit;
-	// unlike payload/preimage capture it creates no transfer needing a guard.
-	if !metadata && s.scopes != nil {
-		release, e := s.scopes.guard(bucket, object)
+	ctx = context.WithValue(ctx, objectBindingKey{}, struct{}{})
+	key := volume.Key{Bucket: bucket, Object: object}
+	var pin *volume.PinnedRead
+	var v *volume.Volume
+	for {
+		admission, e := acquireObjectAdmission(ctx, b, principal{cowInternal: true}, object, volume.ID{}, false, nil)
 		if e != nil {
 			return nil, e
 		}
-		defer release()
-	}
-	ctx = context.WithValue(ctx, objectBindingKey{}, struct{}{})
-	// Copy-before-write captures belong to their query. No peer wait occurs here.
-	s.ioPriority.users.Add(1)
-	defer s.ioPriority.users.Add(-1)
-	key := volume.Key{Bucket: bucket, Object: object}
-	v, _, found, err := b.selectVolumeContext(ctx, key, volume.ID{}, false)
-	if errors.Is(err, volume.ErrNotFound) || !found && err == nil {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	h, err := openUsageReadContext(ctx, v)
-	if err != nil {
-		return nil, err
-	}
-	defer h.Close()
-	if err := s.checkObjectBinding(ctx, bucket, object, len(replicaRead) > 0 && replicaRead[0]); err != nil {
-		return nil, err
-	}
-	info, err := h.RecordInfo(key)
-	if err != nil {
-		return nil, err
-	}
-	if info.Deleted || metadata {
-		generation, err := h.Generation()
+		var snapshot *cowSnapshot
+		err = func() error {
+			defer admission.Close()
+			// Acquire the object/identity cut first; range transition admission is
+			// strictly nonblocking so it cannot invert the shared stripe order.
+			if !metadata && s.scopes != nil {
+				release, e := s.scopes.guardSnapshot(bucket, object)
+				if e != nil {
+					return e
+				}
+				defer release()
+			}
+			description := b.storageDescription()
+			proof := b.membershipProof(description, key, volume.ID{})
+			proof.bind(admission)
+			var info volume.Info
+			var found bool
+			var e error
+			v, info, found, e = b.selectVolumeProofTry(description, key, volume.ID{}, false, proof)
+			if errors.Is(e, volume.ErrNotFound) || !found && e == nil {
+				return volume.ErrNotFound
+			}
+			if e != nil {
+				return e
+			}
+			if e = s.checkObjectBinding(ctx, bucket, object, len(replicaRead) > 0 && replicaRead[0]); e != nil {
+				return e
+			}
+			if info.Deleted || metadata {
+				h, acquired, e := v.TryOpenGuarded(false, admission.guard)
+				if e != nil {
+					return e
+				}
+				if !acquired {
+					return &metadataAdmissionWait{volume: v}
+				}
+				defer h.Close()
+				generation, e := h.Generation()
+				if e == nil {
+					snapshot = &cowSnapshot{Info: info, store: v, generation: generation}
+				}
+				return e
+			}
+			pin, e = v.PinRead(key, 0, math.MaxUint64, admission.guard)
+			return e
+		}()
+		var rangeWait *rangeSnapshotWait
+		if errors.As(err, &rangeWait) {
+			if err := rangeWait.wait(ctx); err != nil {
+				return nil, err
+			}
+			continue // Reacquire the complete admission and revalidate every proof.
+		}
+		var wait *metadataAdmissionWait
+		if errors.As(err, &wait) {
+			ready, e := s.waitUserMetadata(ctx, wait.volume)
+			if e != nil {
+				return nil, e
+			}
+			ready.Close()
+			continue
+		}
+		if errors.Is(err, volume.ErrNotFound) {
+			return nil, nil
+		}
 		if err != nil {
 			return nil, err
 		}
-		return &cowSnapshot{Info: info, store: v, generation: generation}, nil
+		if snapshot != nil {
+			return snapshot, nil
+		}
+		break
 	}
-	extents, err := h.Extents(key)
-	if err != nil {
+	// The immutable pin, not the admission locks, now owns the physical bytes.
+	if err := ctx.Err(); err != nil {
+		pin.Close()
 		return nil, err
 	}
+	extents := pin.Extents()
 	if ranges, ok := ctx.Value(cowCaptureRangesKey{}).([]volume.Extent); ok {
 		extents = cowReadExtents(extents, ranges)
-	}
-	var captureBytes uint64
-	for _, extent := range extents {
-		if !extent.Zero {
-			if extent.Length > math.MaxInt64-captureBytes {
-				return nil, volume.ErrRange
+	} else {
+		// COW wire extents describe allocated bytes only; that wire tuple has
+		// no Zero bit. Omitting holes preserves sparse multi-terabyte objects
+		// instead of asking the receiver to reserve/transfer their zero gaps.
+		real := extents[:0]
+		for _, extent := range extents {
+			if !extent.Zero {
+				real = append(real, extent)
 			}
-			captureBytes += extent.Length
 		}
+		extents = real
 	}
-	// Native filesystem/block clients use at most 1-MiB objects. Their COW
-	// read-through captures must not introduce a hidden disk spool underneath
-	// an otherwise RAM-only subscription. Keep these bounded captures in RAM;
-	// large general-purpose preservation transfers retain their disk path.
-	memory := v.Identity().Class == volume.RAM || captureBytes <= maxSubscriptionEntryBytes
-	reserved := false
-	if memory && captureBytes <= maxObjectStagingBytes {
-		if err = s.objectSubscriptions.reserveSnapshot(captureBytes); err != nil {
-			return nil, err
-		}
-		reserved = true
-	}
-	file, err := newReplicaSpool(memory)
-	if err != nil {
-		if reserved {
-			s.objectSubscriptions.releaseSnapshot(captureBytes)
-		}
-		return nil, err
-	}
-	if reserved {
-		file.memory = make([]byte, 0, int(captureBytes))
-	}
-	var closeOnce sync.Once
-	closeSnapshot := func() error {
-		closeOnce.Do(func() {
-			file.Close()
-			if reserved {
-				s.objectSubscriptions.releaseSnapshot(captureBytes)
-			}
-		})
-		return nil
-	}
-	success := false
-	defer func() {
-		if !success {
-			closeSnapshot()
-		}
-	}()
-	packed := &cowPackedReader{file: file, length: info.Length}
-	var kept []volume.Extent
-	var physical uint64
-	for _, extent := range extents {
-		if extent.Zero {
-			continue
-		}
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		if extent.Length > math.MaxInt64-physical {
-			return nil, volume.ErrRange
-		}
-		if _, err = h.CopyTo(key, extent.Offset, extent.Length, file); err != nil {
-			return nil, err
-		}
-		packed.spans = append(packed.spans, cowPackedExtent{extent.Offset, physical, extent.Length})
-		kept = append(kept, extent)
-		physical += extent.Length
-	}
-	success = true
-	return &cowSnapshot{Info: info, Data: packed, Extents: kept, Close: closeSnapshot}, nil
+	// The snapshot owns physical/overlay lifetimes directly. Its logical
+	// ReaderAt synthesizes sparse zeros, so neither packing nor a payload spool
+	// is necessary, even for large inherited objects or remote preservation.
+	return &cowSnapshot{Info: pin.Info(), Data: pin, Extents: extents, Close: pin.Close, store: v, generation: pin.Generation()}, nil
 }
 func writeCowInfo(e *client.Encoder, info volume.Info) {
 	e.U64(info.Length)
@@ -329,16 +341,21 @@ func (s *Server) cowRegister(snapshot *cowSnapshot) (client.ID, error) {
 	if s.closed || s.ctx.Err() != nil {
 		return client.ID{}, fail(503, "server is stopping")
 	}
+	pool := s.memoryBudgetPool()
+	_, limit := pool.Usage()
+	credit, ok := pool.TryReserveFloor(nil, 1024+64*uint64(len(snapshot.Extents)), min(limit/8, 1<<20))
+	if !ok {
+		return client.ID{}, fail(503, "clone snapshot memory budget busy; retry")
+	}
 	s.cow.mu.Lock()
 	defer s.cow.mu.Unlock()
-	if len(s.cow.entries) >= maxObjectStagingTransfers {
-		return client.ID{}, fail(503, "clone snapshot slots exhausted")
-	}
 	if s.cow.entries == nil {
 		s.cow.entries = map[client.ID]*cowTransfer{}
 	}
 	id := client.NewRequestID()
-	s.cow.entries[id] = &cowTransfer{snapshot: snapshot, touched: time.Now()}
+	transfer := &cowTransfer{snapshot: snapshot, credit: credit}
+	transfer.touched.Store(time.Now().UnixNano())
+	s.cow.entries[id] = transfer
 	return id, nil
 }
 func (s *Server) cowPeerMessage(ctx context.Context, m client.Message) ([]byte, error) {
@@ -357,20 +374,34 @@ func (s *Server) cowPeerMessage(ctx context.Context, m client.Message) ([]byte, 
 			return nil, client.ErrProtocol
 		}
 		s.cow.mu.Lock()
-		defer s.cow.mu.Unlock()
-		t := s.cow.entries[id]
-		if t == nil {
-			return nil, fail(503, "clone read snapshot expired")
-		}
-		t.touched = time.Now()
+		transfer := s.cow.entries[id]
 		if m.Opcode == peerCowClose {
 			delete(s.cow.entries, id)
-			t.snapshot.close()
+		}
+		s.cow.mu.Unlock()
+		if transfer == nil {
+			return nil, fail(503, "clone read snapshot expired")
+		}
+		if m.Opcode == peerCowClose {
+			transfer.close()
 			return nil, nil
 		}
+		t := transfer
+		t.mu.RLock()
+		defer t.mu.RUnlock()
+		if t.closed {
+			return nil, fail(503, "clone read snapshot expired")
+		}
+		t.touched.Store(time.Now().UnixNano())
+
 		if t.snapshot.Info.Deleted || off > t.snapshot.Info.Length || n > t.snapshot.Info.Length-off {
 			return nil, volume.ErrRange
 		}
+		credit, ok := s.reserveOperationMemory(ctx, 2*n+64)
+		if !ok {
+			return nil, fail(503, "clone read memory budget busy; retry")
+		}
+		defer credit.Release()
 		data := make([]byte, int(n))
 		if n > 0 {
 			actual, err := t.snapshot.Data.ReadAt(data, int64(off))

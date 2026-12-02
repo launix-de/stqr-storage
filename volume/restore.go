@@ -2,7 +2,6 @@
 package volume
 
 import (
-	"errors"
 	"io"
 )
 
@@ -14,7 +13,20 @@ type RequestRecord struct {
 	Result      Result
 }
 
-func (v *Volume) restoreLocked(k Key, info Info, source ExtentSource, opts Options, replayable bool) error {
+func (v *Volume) restoreLocked(k Key, info Info, source ExtentSource, opts Options, replayable bool) (err error) {
+	if opts.importReservation == nil {
+		return ErrPrecondition
+	}
+	if opts.importReservation != nil {
+		r := opts.importReservation
+		if err = r.acquire(v, k, info, opts); err != nil {
+			return err
+		}
+		defer func() { r.finish(err == nil) }()
+	}
+	return v.restoreCoreLocked(k, info, source, opts, replayable)
+}
+func (v *Volume) restoreCoreLocked(k Key, info Info, source ExtentSource, opts Options, replayable bool) error {
 	var prepared ReplicaRecord
 	var havePrepared bool
 	if opts.prepare != nil {
@@ -46,68 +58,15 @@ func (v *Volume) restoreLocked(k Key, info Info, source ExtentSource, opts Optio
 	if e != nil {
 		return e
 	}
+	if opts.importReservation.requireShadow && old != nil && !old.importShadow {
+		return ErrPrecondition
+	}
 	if !retry && !havePrepared {
 		if e = v.precondition(old, opts); e != nil {
 			return e
 		}
 	}
-	// Trusted migration sources need not be seekable. Stage logical payload only,
-	// never sparse zero ranges, then allocate its final packed region exactly once.
-	var spool *encodedSpool
-	if !replayable {
-		spool = &encodedSpool{}
-		defer spool.Close()
-	}
-	h := fingerprint(opSnapshot, k, 0, info.Length, opts, nil)
-	flags := byte(0)
-	if info.Deleted {
-		flags = 1
-	}
-	h.Write([]byte{flags, byte(info.Compression)})
-	var pieces []payloadPiece
-	var last, physical uint64
-	if source != nil {
-		e = source(func(off uint64, r io.Reader, n uint64) error {
-			if info.Deleted || n == 0 || r == nil || off < last || off > info.Length || n > info.Length-off || n > uint64(^uint64(0)>>1) {
-				return ErrRange
-			}
-			var b [16]byte
-			diskOrder.PutUint64(b[:], off)
-			diskOrder.PutUint64(b[8:], n)
-			h.Write(b[:])
-			if replayable {
-				section, ok := r.(interface {
-					io.Reader
-					io.Seeker
-				})
-				if !ok {
-					return ErrUnsupported
-				}
-				position, err := section.Seek(0, io.SeekCurrent)
-				if err != nil {
-					return err
-				}
-				if _, err = io.CopyN(h, section, int64(n)); err != nil {
-					return err
-				}
-				if _, err = section.Seek(position, io.SeekStart); err != nil {
-					return err
-				}
-				pieces = append(pieces, payloadPiece{off, n, section})
-			} else {
-				if _, e := io.CopyN(io.MultiWriter(spool, h), r, int64(n)); e != nil {
-					return e
-				}
-				pieces = append(pieces, payloadPiece{off, n, io.NewSectionReader(spool, int64(physical), int64(n))})
-			}
-			last = off + n
-			physical += n
-			return nil
-		})
-		if e != nil {
-			return e
-		}
-	}
+	h := opts.importReservation.hash
 	var fp [32]byte
 	copy(fp[:], h.Sum(nil))
 	if havePrepared {
@@ -126,8 +85,9 @@ func (v *Volume) restoreLocked(k Key, info Info, source ExtentSource, opts Optio
 		return nil
 	}
 	t := v.transaction()
+	t.admissionTag = opts.AdmissionTag
 	defer t.close()
-	spans, e := t.storePacked(pieces, info.Compression)
+	spans, e := t.adoptImport(opts.importReservation)
 	if e != nil {
 		return e
 	}
@@ -198,6 +158,7 @@ func (v *Volume) restoreRequestLocked(x RequestRecord, opts Options) error {
 		return nil
 	}
 	t := v.transaction()
+	t.admissionTag = opts.AdmissionTag
 	defer t.close()
 	if e = t.saveReceipt(x.ID, dedupe{importShadow: opts.ImportShadow, Key: x.Key, Fingerprint: x.Fingerprint, Result: x.Result}); e != nil {
 		return e
@@ -225,13 +186,8 @@ func (v *Volume) scanRequestsLocked(fn func(RequestRecord) error) error {
 // PrepareRestore stages a sparse trusted snapshot using the same durable ALL
 // decision protocol as ordinary mutations. No content becomes visible at prepare.
 func (h *Handle) PrepareRestore(k Key, info Info, source ExtentSource, opts Options, binding ReplicaBinding) (Result, error) {
-	return withHandle(h, true, func(v *Volume) (Result, error) {
-		opts.prepare = &binding
-		opts.Accepted = false
-		err := v.restoreLocked(k, info, source, opts, false)
-		if errors.Is(err, ErrBusy) {
-			return Result{}, err
-		}
-		return Result{Info: info}, err
-	})
+	opts.prepare = &binding
+	opts.Accepted = false
+	err := h.restoreWithImport(k, info, source, opts)
+	return Result{Info: info}, err
 }

@@ -2,6 +2,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net/http/httptest"
@@ -86,14 +87,22 @@ func TestConnectionFenceBypassesRequestBudgetButIsBounded(t *testing.T) {
 			t.Fatal("admission within budget")
 		}
 	}
-	for range maxPendingConnectionFences {
+	fences := 0
+	for ; fences <= maxPendingConnectionFences; fences++ {
 		if !ws.admitClientMessage(connectionTestMessage(client.ConnectionSync, client.Request)) {
-			t.Fatal("fence waited for request budget")
+			break
 		}
 	}
-	if ws.admitClientMessage(connectionTestMessage(client.ConnectionSync, client.Request)) {
-		t.Fatal("pending fences are unbounded")
+	if fences == 0 || fences > maxPendingConnectionFences {
+		t.Fatal("fences bypassed request count but not finite metadata/count limits", fences)
 	}
+	if ws.admitClientMessage(connectionTestMessage(client.ConnectionSync, client.Request)) {
+		t.Fatal("pending fence budget grew without release")
+	}
+	ws.fenceMu.Lock()
+	ws.releaseConnectionTrackingMemory()
+	ws.connectionFences = nil
+	ws.fenceMu.Unlock()
 	other := connectionTestSession(nil)
 	m := connectionTestMessage(0x0107, client.Request)
 	if !other.admitClientMessage(m) || other.admitClientMessage(m) {
@@ -162,5 +171,48 @@ func TestClientRequestBudgetReturnsOnEveryReply(t *testing.T) {
 			t.Fatal("request reservations leaked", used)
 		}
 		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestConnectionBudgetProductionAdmissionNeverWaitsForSync(t *testing.T) {
+	ws := connectionTestSession(nil)
+	for range maxPendingRequests {
+		if !ws.tryAdmitClientMessage(connectionTestMessage(0x107, client.Request)) {
+			t.Fatal("initial admission")
+		}
+	}
+	result := make(chan bool, 1)
+	go func() { result <- ws.tryAdmitClientMessage(connectionTestMessage(0x107, client.Request)) }()
+	select {
+	case ok := <-result:
+		if ok {
+			t.Fatal("full budget admitted")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("sole receiver blocked")
+	}
+	fence := connectionTestMessage(client.ConnectionSync, client.Request)
+	if !ws.tryAdmitClientMessage(fence) {
+		t.Fatal("Sync blocked by request count")
+	}
+	ws.completeConnectionMessage(fence, 200, nil)
+}
+func TestConnectionBudgetAcceptedInnerCompletionReturnsOriginalInput(t *testing.T) {
+	ws := transportMemorySession(t, 1<<30, 1)
+	original := connectionTestMessage(client.ObjectAccepted, client.Request)
+	original.Body = make([]byte, 128)
+	m, buffer, err := ws.readMemoryMessage(bytes.NewReader(client.EncodeMessage(original)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ws.retainInputMemory(m, buffer) || !ws.tryAdmitClientMessage(m) {
+		t.Fatal("admit")
+	}
+	inner := m
+	inner.Opcode = 0x102
+	inner.Body = append([]byte(nil), m.Body...)
+	ws.completeConnectionMessage(inner, 201, nil)
+	if used := transportMemoryUsed(ws); used != 0 {
+		t.Fatal("inner opcode/body detached original credit", used)
 	}
 }

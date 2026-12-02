@@ -100,6 +100,9 @@ func (s *Server) finishStorageWarmup(opts Options) error {
 	if err := s.initReplicas(); err != nil {
 		return err
 	}
+	if err := s.restorePendingMutationQuotas(s.ctx); err != nil {
+		return err
+	}
 	if err := s.recoverOperations(); err != nil {
 		return err
 	}

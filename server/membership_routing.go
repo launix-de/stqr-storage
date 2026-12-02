@@ -4,9 +4,9 @@ package server
 import (
 	"context"
 	"errors"
-	"sync"
 
 	"github.com/launix-de/stqr-storage/client"
+	"github.com/launix-de/stqr-storage/internal/stripelock"
 	"github.com/launix-de/stqr-storage/volume"
 )
 
@@ -33,12 +33,30 @@ func membershipReadEnabled(ctx context.Context) bool {
 // but cannot invalidate a guarded negative decision for these relevant keys.
 // Never pass a proof to an unguarded caller or retain it after releasing guards.
 type cohortMembershipProof struct {
+	key          volume.Key
+	request      volume.ID
+	admission    *objectAdmission
+	guard        *stripelock.Guard
 	description  BucketDescription
 	class        volume.Class
 	volumes      []*volume.Volume
 	absent       map[*volume.Volume]bool
 	possible     []*volume.Volume
 	negativeRead func(*volume.Volume, uint64)
+}
+
+// Bind only a live certificate produced by complete object admission. Merely
+// supplying a stripe pointer (or an old opMu convention) cannot certify a cached
+// negative; pool-index collisions also cannot bind it to a different object.
+func (p *cohortMembershipProof) bind(a *objectAdmission) {
+	p.admission = a
+	if a != nil {
+		p.guard = a.guard
+	}
+}
+func (p *cohortMembershipProof) protected(b *Bucket, key volume.Key, request volume.ID) bool {
+	a := p.admission
+	return a != nil && a.server == b.server && a.key == key && a.request == request && p.key == key && p.request == request && a.guard != nil && a.guard == p.guard && a.guard.Covers(stripelock.Object(key.Bucket, key.Object), false) && p.description.Revision == b.storageDescription().Revision
 }
 
 func (b *Bucket) probeCohort(d BucketDescription, key volume.Key) (BucketDescription, volume.Class, []*volume.Volume) {
@@ -70,7 +88,7 @@ func (b *Bucket) probeCohort(d BucketDescription, key volume.Key) (BucketDescrip
 }
 func (b *Bucket) membershipProof(d BucketDescription, key volume.Key, request volume.ID) *cohortMembershipProof {
 	d, class, cohort := b.probeCohort(d, key)
-	proof := &cohortMembershipProof{description: d, class: class, volumes: cohort, absent: make(map[*volume.Volume]bool)}
+	proof := &cohortMembershipProof{key: key, request: request, description: d, class: class, volumes: cohort, absent: make(map[*volume.Volume]bool)}
 	for _, v := range cohort {
 		maybe := v.MayContainObject(key) || v.MayContainPending(key)
 		if request != (volume.ID{}) {
@@ -83,59 +101,6 @@ func (b *Bucket) membershipProof(d BucketDescription, key volume.Key, request vo
 		}
 	}
 	return proof
-}
-
-// requestIDCoordination is a separate node-local namespace containing only
-// live holders/waiters. Receipt identity remains stored and checked by Volumes;
-// this gate merely prevents a guarded negative receipt proof racing another
-// normal data request with the same ID on a different object/volume.
-type requestIDCoordination struct {
-	mu    sync.Mutex
-	gates map[volume.ID]*requestIDGate
-}
-type requestIDGate struct {
-	token chan struct{}
-	refs  int
-}
-
-func (r *requestIDCoordination) acquire(ctx context.Context, id volume.ID) (func(), error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	r.mu.Lock()
-	if r.gates == nil {
-		r.gates = make(map[volume.ID]*requestIDGate)
-	}
-	gate := r.gates[id]
-	if gate == nil {
-		gate = &requestIDGate{token: make(chan struct{}, 1)}
-		r.gates[id] = gate
-	}
-	gate.refs++
-	r.mu.Unlock()
-	drop := func() {
-		r.mu.Lock()
-		defer r.mu.Unlock()
-		gate.refs--
-		if gate.refs == 0 {
-			delete(r.gates, id)
-			if len(r.gates) == 0 {
-				r.gates = nil
-			}
-		}
-	}
-	select {
-	case gate.token <- struct{}{}:
-		if err := ctx.Err(); err != nil {
-			<-gate.token
-			drop()
-			return nil, err
-		}
-		return func() { <-gate.token; drop() }, nil
-	case <-ctx.Done():
-		drop()
-		return nil, ctx.Err()
-	}
 }
 
 // This unlocked preflight chooses an optimization, never routing authority.
@@ -153,13 +118,6 @@ func (b *Bucket) membershipReadCouldSkip(key volume.Key) bool {
 		}
 	}
 	return false
-}
-
-func (s *Server) lockRequestID(ctx context.Context, id volume.ID) (func(), error) {
-	if id == (volume.ID{}) {
-		return func() {}, nil
-	}
-	return s.requestCoordination.acquire(ctx, id)
 }
 
 // A read takes routing guards only through selection + acquiring the physical
@@ -197,25 +155,11 @@ func (b *Bucket) openSelectedReadAttempt(ctx context.Context, p principal, id vo
 	if err := ctx.Err(); err != nil {
 		return nil, nil, BucketDescription{}, volume.Info{}, err
 	}
-	guarded := membershipReadEnabled(ctx) && b.membershipReadCouldSkip(key)
-	if guarded {
-		release := func() {}
-		if s.replicas != nil {
-			release = s.replicas.lock(key)
-		}
-		// Hints are an optional acceleration, not permission to make reads
-		// wait for unrelated administrative/legacy writers. Without immediate
-		// shared admission, discard every hint and retain the exact old probe.
-		// Release the temporary key guard too: internal exclusive publishers
-		// may otherwise wait for it while the full probe waits for their I/O.
-		if s.opMu.TryRLock() {
-			defer release()
-			defer s.opMu.RUnlock()
-		} else {
-			release()
-			guarded = false
-		}
+	admission, err := acquireObjectAdmission(ctx, b, p, id, volume.ID{}, false, nil)
+	if err != nil {
+		return nil, nil, BucketDescription{}, volume.Info{}, err
 	}
+	defer admission.Close()
 	d, err := b.authorize(p, permission)
 	if err != nil {
 		return nil, nil, d, volume.Info{}, err
@@ -223,16 +167,14 @@ func (b *Bucket) openSelectedReadAttempt(ctx context.Context, p principal, id vo
 	if err = s.checkObjectOwner(b.ID(), id, true); err != nil {
 		return nil, nil, d, volume.Info{}, err
 	}
-	var proof *cohortMembershipProof
-	if guarded {
-		proof = b.membershipProof(d, key, volume.ID{})
-	}
+	proof := b.membershipProof(d, key, volume.ID{})
+	proof.bind(admission)
 	if work := connectionWorkFrom(ctx); work != nil && (work.opcode == client.ObjectAccepted || work.opcode == client.ObjectReference || work.opcode >= 0x0102 && work.opcode <= 0x0108) {
 		// Successful mutations may depend on negative reads. Preserve the
 		// native through-generation without making ordinary GETs writes.
 		if proof == nil {
 			cohortDescription, class, stores := b.probeCohort(d, key)
-			proof = &cohortMembershipProof{description: cohortDescription, class: class, volumes: stores}
+			proof = &cohortMembershipProof{key: key, description: cohortDescription, class: class, volumes: stores}
 		}
 		proof.negativeRead = func(store *volume.Volume, generation uint64) { touchConnectionVolume(ctx, store, generation) }
 	}

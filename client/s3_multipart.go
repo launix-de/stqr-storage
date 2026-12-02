@@ -12,7 +12,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"sort"
 	"strings"
 	"syscall"
@@ -35,6 +34,7 @@ var ErrS3PartSmall = errors.New("client: multipart part smaller than 5 MiB")
 var ErrS3UploadBusy = errors.New("client: multipart completion in progress")
 
 type S3Part struct {
+	memory    *s3MetadataLease
 	Number    uint32
 	Size      uint64
 	ETag      string
@@ -47,6 +47,7 @@ type S3CompletedPart struct {
 	Checksums map[string]string
 }
 type S3Upload struct {
+	memory                     *s3MetadataLease
 	PublicRead                 bool
 	ID, Key, Owner             string
 	State                      uint32
@@ -67,6 +68,9 @@ type S3Upload struct {
 	storedLength               uint64
 }
 
+// S3UploadObjectID identifies the opaque native object holding a multipart upload.
+// Storage routing may use it without decoding upload metadata.
+func S3UploadObjectID(id string) (ObjectID, error) { return s3UploadID(id) }
 func s3UploadID(id string) (ObjectID, error) {
 	b, e := hex.DecodeString(id)
 	if e != nil || len(b) != 16 || id != strings.ToLower(id) {
@@ -87,9 +91,14 @@ func s3WriteMap(e *Encoder, m map[string]string) {
 	}
 }
 func s3ReadMap(d *Decoder) map[string]string {
-	m := map[string]string{}
+	n := d.Count(4096)
+	if d.Err != nil || n > len(d.B)/3 {
+		d.Err = ErrS3Format
+		return nil
+	}
+	m := make(map[string]string, n)
 	previous := ""
-	for n := d.Count(4096); n > 0; n-- {
+	for ; n > 0; n-- {
 		k, v := d.Text(), d.Text()
 		if k == "" || previous != "" && k <= previous {
 			d.Err = ErrS3Format
@@ -185,7 +194,12 @@ func decodeS3Upload(raw []byte, info ObjectInfo) (S3Upload, error) {
 	u.Metadata = s3ReadMap(&d)
 	u.Algorithm = d.Text()
 	u.ChecksumType = d.Text()
-	for n := d.Count(10000); n > 0; n-- {
+	parts := d.Count(10000)
+	if d.Err != nil || parts > len(d.B)/54 {
+		return u, ErrS3Format
+	}
+	u.Parts = make([]S3Part, 0, parts)
+	for n := parts; n > 0; n-- {
 		p := S3Part{Number: d.U32(), Size: d.U64(), ETag: d.Text(), Modified: time.Unix(0, int64(d.U64())).UTC(), Checksums: s3ReadMap(&d)}
 		if p.Number == 0 || p.Number > 10000 || len(u.Parts) > 0 && u.Parts[len(u.Parts)-1].Number >= p.Number || p.Size > 5<<30 || len(p.ETag) != 32 {
 			return u, ErrS3Format
@@ -193,8 +207,13 @@ func decodeS3Upload(raw []byte, info ObjectInfo) (S3Upload, error) {
 		u.PayloadSize += p.Size
 		u.Parts = append(u.Parts, p)
 	}
-	for n := d.Count(10000); n > 0; n-- {
-		u.Selected = append(u.Selected, d.U32())
+	selected := d.Count(10000)
+	if d.Err != nil || selected > len(d.B)/4 {
+		return u, ErrS3Format
+	}
+	u.Selected = make([]uint32, selected)
+	for i := range u.Selected {
+		u.Selected[i] = d.U32()
 	}
 	copy(u.Recipe[:], d.Take(32))
 	u.Publication.RequestID = d.ID()
@@ -224,34 +243,67 @@ func decodeS3Upload(raw []byte, info ObjectInfo) (S3Upload, error) {
 }
 func (s *S3) readUpload(ctx context.Context, oid ObjectID) (S3Upload, error) {
 	for attempt := 0; attempt < 128; attempt++ {
-		header, info, e := s.store.GetRange(ctx, oid, 0, s3UploadHeader)
-		if errors.Is(e, ErrNotFound) {
-			e = ErrS3Upload
+		u, retry, err := s.readUploadAttempt(ctx, oid)
+		if !retry {
+			return u, err
 		}
-		if e != nil {
-			return S3Upload{}, e
-		}
-		if len(header) != s3UploadHeader || string(header[:4]) != "STMU" {
-			return S3Upload{}, ErrS3Format
-		}
-		size := binary.LittleEndian.Uint32(header[12:16])
-		if size > s3UploadMetadataLimit-s3UploadHeader {
-			return S3Upload{}, ErrS3Format
-		}
-		raw, next, e := s.store.GetRange(ctx, oid, 0, s3UploadHeader+uint64(size))
-		if errors.Is(e, ErrNotFound) {
-			e = ErrS3Upload
-		}
-		if e != nil {
-			return S3Upload{}, e
-		}
-		if next.Length != info.Length || len(raw) < len(header) || !bytes.Equal(header, raw[:len(header)]) {
-			continue
-		}
-		return decodeS3Upload(raw, next)
 	}
 	return S3Upload{}, ErrPrecondition
 }
+func (s *S3) readUploadAttempt(ctx context.Context, oid ObjectID) (S3Upload, bool, error) {
+	header, info, probe, err := s3MetadataGet(ctx, s.store, oid, 0, 512)
+	if errors.Is(err, ErrNotFound) {
+		err = ErrS3Upload
+	}
+	if err != nil {
+		return S3Upload{}, false, err
+	}
+	defer probe.Release()
+	if len(header) < s3UploadHeader || string(header[:4]) != "STMU" {
+		return S3Upload{}, false, ErrS3Format
+	}
+	size := binary.LittleEndian.Uint32(header[12:16])
+	if size > s3UploadMetadataLimit-s3UploadHeader {
+		return S3Upload{}, false, ErrS3Format
+	}
+	length := s3UploadHeader + uint64(size)
+	raw, next := header, info
+	var source *s3MetadataLease
+	if length > uint64(len(header)) {
+		raw, next, source, err = s3MetadataGet(ctx, s.store, oid, 0, length)
+		if errors.Is(err, ErrNotFound) {
+			err = ErrS3Upload
+		}
+		if err != nil {
+			return S3Upload{}, false, err
+		}
+		defer source.Release()
+		if next.Length != info.Length || len(raw) < s3UploadHeader || !bytes.Equal(header[:s3UploadHeader], raw[:s3UploadHeader]) {
+			return S3Upload{}, true, nil
+		}
+	}
+	if uint64(len(raw)) < length {
+		return S3Upload{}, false, ErrS3Format
+	}
+	raw = raw[:length]
+
+	cost, err := s3UploadMetadataCost(raw)
+	if err != nil {
+		return S3Upload{}, false, err
+	}
+	retained, err := reserveS3Metadata(ctx, cost)
+	if err != nil {
+		return S3Upload{}, false, err
+	}
+	u, err := decodeS3Upload(raw, next)
+	if err != nil {
+		retained.Release()
+		return S3Upload{}, false, err
+	}
+	u.memory = retained
+	return u, false, nil
+}
+
 func (s *S3) Multipart(ctx context.Context, id string) (S3Upload, error) {
 	oid, e := s3UploadID(id)
 	if e != nil {
@@ -259,12 +311,45 @@ func (s *S3) Multipart(ctx context.Context, id string) (S3Upload, error) {
 	}
 	u, e := s.readUpload(ctx, oid)
 	if e == nil && u.ID != id {
-		e = ErrS3Format
+		u.ReleaseMetadata()
+		return S3Upload{}, ErrS3Format
 	}
 	return u, e
 }
 
+// NativeComposeRange addresses either the unpublished received body or a
+// conditional range of the previous serialized object with the same ID. The
+// format supplies opaque byte ranges; native storage need not parse S3 data.
+type NativeComposeRange struct {
+	Body           bool
+	Offset, Length uint64
+}
+
+// NativeComposePublisher retains same-key native ranges rather than rewriting
+// every earlier multipart body. The previous object is guarded by PutOptions.
+// Publication remains accepted-only; the outer S3 write boundary fences it.
+type NativeComposePublisher interface {
+	PublishComposition(context.Context, ObjectID, []byte, []NativeComposeRange, PutOptions) (ObjectInfo, error)
+}
+
 func (s *S3) saveUpload(ctx context.Context, u S3Upload, body io.Reader, absent bool) (S3Upload, error) {
+	return s.saveUploadComposition(ctx, u, body, absent, nil, nil)
+}
+func (s *S3) saveUploadComposition(ctx context.Context, u S3Upload, body io.Reader, absent bool, native NativeComposePublisher, ranges []NativeComposeRange) (S3Upload, error) {
+	cost, e := s3UploadEncodeCost(u)
+	if e != nil {
+		return u, e
+	}
+	retained, e := reserveS3Metadata(ctx, cost)
+	if e != nil {
+		return u, e
+	}
+	success := false
+	defer func() {
+		if !success {
+			retained.Release()
+		}
+	}()
 	raw, e := encodeS3Upload(u)
 	if e != nil {
 		return u, e
@@ -275,18 +360,36 @@ func (s *S3) saveUpload(ctx context.Context, u S3Upload, body io.Reader, absent 
 		opt.ExpectedLength = uint64Pointer(u.storedLength)
 		opt.Compare = u.header
 	}
-	_, e = s.store.PutFrom(ctx, oid, io.MultiReader(strings.NewReader(string(raw)), body), uint64(len(raw))+u.PayloadSize, opt)
+	if native != nil {
+		_, e = native.PublishComposition(ctx, oid, raw, ranges, opt)
+	}
+	if native == nil || errors.Is(e, ErrNativePayloadUnavailable) {
+		combined, err := s3HeaderSource(raw, body, u.PayloadSize, ctx)
+		if err != nil {
+			return u, err
+		}
+		defer combined.Close()
+		_, e = s.store.PutFrom(ctx, oid, combined, uint64(len(raw))+u.PayloadSize, opt)
+	}
 	if e != nil {
 		return u, e
 	}
 	u.storedLength = uint64(len(raw)) + u.PayloadSize
 	u.header = append([]byte(nil), raw...)
 	u.PayloadOffset = uint64(len(raw))
+	u.memory = retained
+	success = true
 	return u, e
 }
-func (s *S3) CreateMultipart(ctx context.Context, key, owner, algorithm, checksumType string, opt S3PutOptions) (_ S3Upload, resultErr error) {
+func (s *S3) CreateMultipart(ctx context.Context, key, owner, algorithm, checksumType string, opt S3PutOptions) (published S3Upload, resultErr error) {
 	ctx, finish := s.beginWrite(ctx)
-	defer finish(&resultErr)
+	defer func() {
+		finish(&resultErr)
+		if resultErr != nil {
+			published.ReleaseMetadata()
+			published = S3Upload{}
+		}
+	}()
 	if !validS3Key(key) {
 		return S3Upload{}, ErrRange
 	}
@@ -310,29 +413,29 @@ func (s *S3) CreateMultipart(ctx context.Context, key, owner, algorithm, checksu
 	u := S3Upload{PublicRead: opt.PublicRead, ID: NewRequestID().String(), Key: key, Owner: owner, Created: now, Updated: now, Headers: opt.Headers, Metadata: opt.Metadata, Algorithm: algorithm, ChecksumType: checksumType}
 	return s.saveUpload(ctx, u, strings.NewReader(""), true)
 }
-func multipartTemp() (*os.File, error) {
-	f, e := os.CreateTemp("", "stqr-s3-multipart-*")
-	if e != nil {
-		return nil, e
+
+// MultipartPrefixBound returns a bounded native prefix reservation hint. It
+// includes space for one new part and checksum metadata. Concurrent additions
+// may outgrow the hint; publication must then fail without changing the upload
+// so the caller can retry with a fresh hint rather than copy received bodies.
+func (s *S3) MultipartPrefixBound(ctx context.Context, id string) (uint64, error) {
+	u, err := s.Multipart(ctx, id)
+	if err != nil {
+		return 0, err
 	}
-	if e = os.Remove(f.Name()); e != nil {
-		f.Close()
-		return nil, e
+	defer u.ReleaseMetadata()
+	if u.State != S3UploadOpen {
+		return 0, ErrS3UploadBusy
 	}
-	return f, nil
+	return min(uint64(s3UploadMetadataLimit), max(uint64(64<<10), uint64(len(u.header))+4096)), nil
 }
-func (s *S3) uploadSnapshot(ctx context.Context, u S3Upload) (*os.File, error) {
-	f, e := multipartTemp()
-	if e != nil {
-		return nil, e
+
+func (s *S3) uploadSnapshot(ctx context.Context, u S3Upload) (*conditionalS3Source, error) {
+	oid, err := s3UploadID(u.ID)
+	if err != nil {
+		return nil, err
 	}
-	oid, _ := s3UploadID(u.ID)
-	_, e = s.store.GetRangeToMatching(ctx, oid, u.PayloadOffset, u.PayloadSize, ReadCondition{Bytes: u.header, Length: uint64Pointer(u.PayloadOffset + u.PayloadSize)}, f)
-	if e != nil {
-		f.Close()
-		return nil, e
-	}
-	return f, nil
+	return &conditionalS3Source{ctx: ctx, store: s.store, id: oid, condition: ReadCondition{Bytes: append([]byte(nil), u.header...), Length: uint64Pointer(u.PayloadOffset + u.PayloadSize)}, offset: u.PayloadOffset, length: u.PayloadSize}, nil
 }
 func copyS3Map(m map[string]string) map[string]string {
 	n := map[string]string{}
@@ -341,20 +444,42 @@ func copyS3Map(m map[string]string) map[string]string {
 	}
 	return n
 }
-func (s *S3) UploadPart(ctx context.Context, id string, number uint32, src io.Reader, size uint64, opt S3PutOptions) (_ S3Part, resultErr error) {
+func (s *S3) UploadPart(ctx context.Context, id string, number uint32, src io.Reader, size uint64, opt S3PutOptions) (published S3Part, resultErr error) {
 	ctx, finish := s.beginWrite(ctx)
-	defer finish(&resultErr)
+	defer func() {
+		finish(&resultErr)
+		if resultErr != nil {
+			published.ReleaseMetadata()
+			published = S3Part{}
+		}
+	}()
+	parent := ctx
+	ctx, finishMemory := MetadataMemoryScope(ctx)
+	defer finishMemory()
+	defer func() {
+		if resultErr == nil {
+			published, resultErr = retainS3Part(parent, published)
+		}
+	}()
+	optionCost, err := s3PutMetadataCost("", opt)
+	if err != nil {
+		return S3Part{}, err
+	}
+	if _, err := reserveS3Metadata(ctx, optionCost); err != nil {
+		return S3Part{}, err
+	}
 	if number == 0 || number > 10000 || size > 5<<30 {
 		return S3Part{}, ErrRange
 	}
-	f, e := multipartTemp()
+	native, _ := src.(NativeComposePublisher)
+	f, e := newReplaySource(ctx, src, size)
 	if e != nil {
 		return S3Part{}, e
 	}
 	defer f.Close()
 	md := md5.New()
 	hashes := map[string]string{}
-	writers := []io.Writer{f, md}
+	writers := []io.Writer{md}
 	u, e := s.Multipart(ctx, id)
 	if e != nil {
 		return S3Part{}, e
@@ -379,7 +504,7 @@ func (s *S3) UploadPart(ctx context.Context, id string, number uint32, src io.Re
 	}
 	sha := sha256.New()
 	writers = append(writers, sha)
-	if _, e = io.CopyN(io.MultiWriter(writers...), contextReader{ctx, src}, int64(size)); e != nil {
+	if _, e = io.CopyN(io.MultiWriter(writers...), contextReader{ctx, f}, int64(size)); e != nil {
 		return S3Part{}, e
 	}
 	for algo, h := range sums {
@@ -409,24 +534,28 @@ func (s *S3) UploadPart(ctx context.Context, id string, number uint32, src io.Re
 		if e != nil {
 			return part, e
 		}
-		readers := []io.Reader{}
+		readers := []*io.SectionReader{}
+		ranges := []NativeComposeRange{}
 		parts := []S3Part{}
 		var offset int64
 		inserted := false
 		for _, old := range u.Parts {
 			if !inserted && old.Number >= number {
 				readers = append(readers, io.NewSectionReader(f, 0, int64(size)))
+				ranges = append(ranges, NativeComposeRange{Body: true, Length: size})
 				parts = append(parts, part)
 				inserted = true
 			}
 			if old.Number != number {
 				readers = append(readers, io.NewSectionReader(snapshot, offset, int64(old.Size)))
+				ranges = append(ranges, NativeComposeRange{Offset: u.PayloadOffset + uint64(offset), Length: old.Size})
 				parts = append(parts, old)
 			}
 			offset += int64(old.Size)
 		}
 		if !inserted {
 			readers = append(readers, io.NewSectionReader(f, 0, int64(size)))
+			ranges = append(ranges, NativeComposeRange{Body: true, Length: size})
 			parts = append(parts, part)
 		}
 		u.Parts = parts
@@ -435,7 +564,7 @@ func (s *S3) UploadPart(ctx context.Context, id string, number uint32, src io.Re
 			u.PayloadSize += p.Size
 		}
 		u.Updated = time.Now().UTC()
-		_, e = s.saveUpload(ctx, u, io.MultiReader(readers...), false)
+		_, e = s.saveUploadComposition(ctx, u, chainSources(readers...), false, native, ranges)
 		snapshot.Close()
 		if errors.Is(e, ErrPrecondition) {
 			continue
@@ -457,9 +586,37 @@ func completeRecipe(parts []S3CompletedPart, opt S3PutOptions) [32]byte {
 	s3WriteMap(&e, opt.Checksums)
 	return sha256.Sum256(e.B)
 }
-func (s *S3) CompleteMultipart(ctx context.Context, id string, parts []S3CompletedPart, opt S3PutOptions) (_ S3Object, resultErr error) {
+func (s *S3) CompleteMultipart(ctx context.Context, id string, parts []S3CompletedPart, opt S3PutOptions) (published S3Object, resultErr error) {
 	ctx, finish := s.beginWrite(ctx)
-	defer finish(&resultErr)
+	defer func() {
+		finish(&resultErr)
+		if resultErr != nil {
+			published.ReleaseMetadata()
+			published = S3Object{}
+		}
+	}()
+	parent := ctx
+	ctx, finishMemory := MetadataMemoryScope(ctx)
+	defer finishMemory()
+	defer func() {
+		if resultErr == nil {
+			published, resultErr = retainS3Object(parent, published)
+		}
+	}()
+	if len(parts) == 0 || len(parts) > 10000 {
+		return S3Object{}, ErrS3Part
+	}
+	recipeCost := uint64(len(parts))*512 + 4096
+	for _, part := range parts {
+		cost, err := s3MapEncodeCost(part.Checksums)
+		if err != nil {
+			return S3Object{}, err
+		}
+		recipeCost += cost + uint64(len(part.ETag))*4
+	}
+	if _, err := reserveS3Metadata(ctx, recipeCost); err != nil {
+		return S3Object{}, err
+	}
 	recipe := completeRecipe(parts, opt)
 	for attempt := 0; attempt < 128; attempt++ {
 		u, e := s.Multipart(ctx, id)
@@ -536,9 +693,30 @@ func (s *S3) CompleteMultipart(ctx context.Context, id string, parts []S3Complet
 	}
 	return S3Object{}, ErrPrecondition
 }
-func (s *S3) FinishMultipart(ctx context.Context, u S3Upload) (_ S3Object, resultErr error) {
+func (s *S3) FinishMultipart(ctx context.Context, u S3Upload) (published S3Object, resultErr error) {
 	ctx, finish := s.beginWrite(ctx)
-	defer finish(&resultErr)
+	defer func() {
+		finish(&resultErr)
+		if resultErr != nil {
+			published.ReleaseMetadata()
+			published = S3Object{}
+		}
+	}()
+	parent := ctx
+	ctx, finishMemory := MetadataMemoryScope(ctx)
+	defer finishMemory()
+	defer func() {
+		if resultErr == nil {
+			published, resultErr = retainS3Object(parent, published)
+		}
+	}()
+	scratchCost, err := s3UploadEncodeCost(u)
+	if err != nil {
+		return S3Object{}, err
+	}
+	if _, err := reserveS3Metadata(ctx, scratchCost); err != nil {
+		return S3Object{}, err
+	}
 	result := S3Object{Key: u.Key, ETag: u.ResultETag, Size: u.ResultSize, Modified: u.PublishTime, Headers: u.ResultHeaders}
 	if u.State == S3UploadDone {
 		return result, nil
@@ -557,7 +735,7 @@ func (s *S3) FinishMultipart(ctx context.Context, u S3Upload) (_ S3Object, resul
 		return result, e
 	}
 	defer snapshot.Close()
-	readers := []io.Reader{}
+	readers := []*io.SectionReader{}
 	md := md5.New()
 	checks := map[string][]byte{}
 	var offset int64
@@ -600,7 +778,7 @@ func (s *S3) FinishMultipart(ctx context.Context, u S3Upload) (_ S3Object, resul
 		}
 	}
 	etag := hex.EncodeToString(md.Sum(nil)) + fmt.Sprintf("-%d", index)
-	result, e = s.Put(ctx, u.Key, io.MultiReader(readers...), size, S3PutOptions{PublicRead: u.PublicRead, Headers: headers, Metadata: u.Metadata, Checksums: expected, Publication: &u.Publication, Modified: u.PublishTime, ETag: etag})
+	result, e = s.Put(ctx, u.Key, chainSources(readers...), size, S3PutOptions{PublicRead: u.PublicRead, Headers: headers, Metadata: u.Metadata, Checksums: expected, Publication: &u.Publication, Modified: u.PublishTime, ETag: etag})
 	if errors.Is(e, ErrS3Checksum) || errors.Is(e, ErrRange) || errors.Is(e, ErrFull) || errors.Is(e, syscall.ENOSPC) || errors.Is(e, syscall.EDQUOT) {
 		return result, s.restoreMultipartOpen(ctx, u, snapshot, e)
 	}
@@ -640,6 +818,8 @@ func (s *S3) FinishMultipart(ctx context.Context, u S3Upload) (_ S3Object, resul
 	return result, nil
 }
 func (s *S3) AbortMultipart(ctx context.Context, id string) (resultErr error) {
+	ctx, finishMemory := MetadataMemoryScope(ctx)
+	defer finishMemory()
 	ctx, finish := s.beginWrite(ctx)
 	defer finish(&resultErr)
 	for i := 0; i < 128; i++ {
@@ -663,6 +843,8 @@ func (s *S3) AbortMultipart(ctx context.Context, id string) (resultErr error) {
 	return ErrPrecondition
 }
 
+// MultipartUploadsPage inspects one bounded native inventory page. Results must
+// remain inside MetadataMemoryScope or be released after their final consumer.
 // MultipartUploadsPage inspects one bounded native inventory page. byteBudget
 // estimates checksum-block reads (at most 1 MiB per object); zero removes that
 // additional budget. At least one candidate is inspected to guarantee progress.
@@ -671,11 +853,26 @@ func (s *S3) MultipartUploadsPage(ctx context.Context, after *ObjectID, limit ui
 	if limit == 0 || limit > 1000 {
 		return nil, nil, ErrRange
 	}
-	records, next, e := s.store.ScanObjects(ctx, after, limit)
+	scanContext, finishScan := MetadataMemoryScope(ctx)
+	defer finishScan()
+	records, next, e := s.store.ScanObjects(scanContext, after, limit)
 	if e != nil {
 		return nil, nil, e
 	}
-	out := []S3Upload{}
+	descriptor, e := reserveS3Metadata(ctx, uint64(len(records))*512+128)
+	if e != nil {
+		return nil, nil, e
+	}
+	success := false
+	out := make([]S3Upload, 0, len(records))
+	defer func() {
+		if !success {
+			descriptor.Release()
+			for i := range out {
+				out[i].ReleaseMetadata()
+			}
+		}
+	}()
 	var spent uint64
 	for i, r := range records {
 		if r.Info.Length < s3UploadHeader+33 {
@@ -690,7 +887,7 @@ func (s *S3) MultipartUploadsPage(ctx context.Context, after *ObjectID, limit ui
 			break
 		}
 		spent += cost
-		raw, _, e := s.store.GetRange(ctx, r.ID, 0, s3UploadHeader+33)
+		raw, _, probe, e := s3MetadataGet(ctx, s.store, r.ID, 0, s3UploadHeader+33)
 		if errors.Is(e, ErrNotFound) {
 			continue
 		}
@@ -698,10 +895,12 @@ func (s *S3) MultipartUploadsPage(ctx context.Context, after *ObjectID, limit ui
 			return nil, nil, e
 		}
 		if len(raw) < s3UploadHeader+33 || string(raw[:4]) != "STMU" {
+			probe.Release()
 			continue
 		}
 		identity := Decoder{B: raw[s3UploadHeader:]}
 		candidate, e := s3UploadID(identity.Text())
+		probe.Release()
 		if identity.Err != nil || e != nil || candidate != r.ID {
 			continue
 		}
@@ -714,19 +913,57 @@ func (s *S3) MultipartUploadsPage(ctx context.Context, after *ObjectID, limit ui
 		}
 		id, _ := s3UploadID(u.ID)
 		if id != r.ID {
+			u.ReleaseMetadata()
+			for i := range out {
+				out[i].ReleaseMetadata()
+			}
 			return nil, nil, ErrS3Format
 		}
 		out = append(out, u)
 	}
+	success = true
 	return out, next, nil
 }
+
+// MultipartUploads is the full archive API. Its returned arrays/maps/parts
+// require an enclosing MetadataMemoryScope through the archive consumer.
 func (s *S3) MultipartUploads(ctx context.Context) ([]S3Upload, error) {
-	out := []S3Upload{}
+	var out []S3Upload
+	var capacity *s3MetadataLease
+	complete := false
+	defer func() {
+		if !complete {
+			capacity.Release()
+			for i := range out {
+				out[i].ReleaseMetadata()
+			}
+		}
+	}()
 	var after *ObjectID
 	for {
 		page, next, e := s.MultipartUploadsPage(ctx, after, 512, 0)
 		if e != nil {
 			return nil, e
+		}
+		if len(out)+len(page) > cap(out) {
+			size := max(len(out)+len(page), max(16, cap(out)*2))
+			credit, err := reserveS3Metadata(ctx, uint64(size)*512)
+			if err != nil {
+				for i := range page {
+					page[i].ReleaseMetadata()
+				}
+				for i := range out {
+					out[i].ReleaseMetadata()
+				}
+				return nil, err
+			}
+			next := make([]S3Upload, len(out), size)
+			copy(next, out)
+			if capacity != nil {
+				capacity.Release()
+			}
+			capacity = credit
+			out = next
 		}
 		out = append(out, page...)
 		if next == nil {
@@ -740,6 +977,7 @@ func (s *S3) MultipartUploads(ctx context.Context) ([]S3Upload, error) {
 		}
 		return out[i].Key < out[j].Key
 	})
+	complete = true
 	return out, nil
 }
 
@@ -755,6 +993,8 @@ func (s *S3) ExpireMultipart(ctx context.Context, now time.Time, idle, receipts 
 	return s.maintainMultipart(ctx, now, idle, receipts, false)
 }
 func (s *S3) maintainMultipart(ctx context.Context, now time.Time, idle, receipts time.Duration, recover bool) error {
+	ctx, finishMemory := MetadataMemoryScope(ctx)
+	defer finishMemory()
 	uploads, e := s.MultipartUploads(ctx)
 	if e != nil {
 		return e
@@ -801,7 +1041,7 @@ func (s *S3) ExpireMultipartUpload(ctx context.Context, u S3Upload, now time.Tim
 	return e
 }
 
-func (s *S3) restoreMultipartOpen(ctx context.Context, u S3Upload, _ *os.File, reason error) error {
+func (s *S3) restoreMultipartOpen(ctx context.Context, u S3Upload, _ io.Closer, reason error) error {
 	// Keep the parts intact and re-open the upload with a four-byte CAS. This
 	// also works when there is insufficient disk/quota to rewrite its data.
 	id, _ := s3UploadID(u.ID)
@@ -818,6 +1058,8 @@ func (s *S3) restoreMultipartOpen(ctx context.Context, u S3Upload, _ *os.File, r
 // DiscardMultipart records a failed pending completion and frees its parts.
 // Used by administrative maintenance after the owner's write grant is revoked.
 func (s *S3) DiscardMultipart(ctx context.Context, u S3Upload) error {
+	ctx, finishMemory := MetadataMemoryScope(ctx)
+	defer finishMemory()
 	if u.State != S3UploadPublishing {
 		return ErrRange
 	}

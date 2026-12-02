@@ -63,6 +63,7 @@ type VolumeConfig struct {
 	OperationID            string   `yaml:"operation_id,omitempty" json:"operation_id,omitempty"`
 }
 type Config struct {
+	MaxRAMPercent          uint64         `yaml:"maxram,omitempty" json:"maxram"`
 	PlacementStatsHalfLife time.Duration  `yaml:"placement_stats_half_life,omitempty" json:"placement_stats_half_life,omitempty"`
 	FormatPluginsDir       string         `yaml:"format_plugins_dir,omitempty" json:"format_plugins_dir,omitempty"`
 	BrowserOrigins         []string       `yaml:"browser_origins,omitempty" json:"browser_origins,omitempty"`
@@ -105,8 +106,8 @@ func ParseOptions(args []string, output io.Writer) (Options, error) {
 	f.SetOutput(output)
 	o := Options{values: map[string]string{}}
 	f.StringVar(&o.ConfigPath, "config", "stqr.yaml", "node configuration file (YAML)")
-	defaults := map[string]string{"port": "7419", "listen": "", "connect": "", "advertise": "", "name": "", "data-dir": "", "volumes-dir": "", "ram-bytes": "", "ramcache-bytes": "", "system-volume-bytes": "", "allow-subnet": ""}
-	descriptions := map[string]string{"port": "HTTP/WebSocket port", "listen": "HTTP bind address, e.g. 127.0.0.1:7419", "connect": "existing cluster seed URL (multinode stub)", "advertise": "advertised http:// address", "name": "display name of this node", "data-dir": "local node data directory", "volumes-dir": "volume directory (also VOLUMES_DIR)", "ram-bytes": "optional RAM budget in bytes; 0 uses available system RAM", "ramcache-bytes": "read-cache budget in bytes (reserved)", "system-volume-bytes": "initial admin volume size in bytes", "allow-subnet": "allowed IPv4/IPv6 CIDRs, comma separated; empty allows all"}
+	defaults := map[string]string{"maxram": "", "port": "7419", "listen": "", "connect": "", "advertise": "", "name": "", "data-dir": "", "volumes-dir": "", "ram-bytes": "", "ramcache-bytes": "", "system-volume-bytes": "", "allow-subnet": ""}
+	descriptions := map[string]string{"maxram": "bootstrap working-memory percentage (1-50; 0/default uses 25); minimum 16 MiB; committed cluster policy wins", "port": "HTTP/WebSocket port", "listen": "HTTP bind address, e.g. 127.0.0.1:7419", "connect": "existing cluster seed URL (multinode stub)", "advertise": "advertised http:// address", "name": "display name of this node", "data-dir": "local node data directory", "volumes-dir": "volume directory (also VOLUMES_DIR)", "ram-bytes": "optional RAM budget in bytes; 0 uses available system RAM", "ramcache-bytes": "read-cache budget in bytes (reserved)", "system-volume-bytes": "initial admin volume size in bytes", "allow-subnet": "allowed IPv4/IPv6 CIDRs, comma separated; empty allows all"}
 	refs := map[string]*string{}
 	for k, v := range defaults {
 		refs[k] = f.String(k, v, descriptions[k])
@@ -163,6 +164,55 @@ func classFromString(s string) (volume.Class, error) {
 	}
 }
 
+// YAML may classify an overflowing integer as float64 before assigning a
+// uint64 field. Validate its exact scalar spelling first, including aliases and
+// merge mappings, while retaining the strict KnownFields decoder below.
+func validateMaxRAMYAML(raw []byte) error {
+	var document yaml.Node
+	if err := yaml.Unmarshal(raw, &document); err != nil {
+		return err
+	}
+	seen := make(map[*yaml.Node]bool)
+	var walk func(*yaml.Node) error
+	walk = func(n *yaml.Node) error {
+		if n == nil || seen[n] {
+			return nil
+		}
+		seen[n] = true
+		if n.Kind == yaml.MappingNode {
+			for i := 0; i+1 < len(n.Content); i += 2 {
+				if n.Content[i].Value != "maxram" {
+					continue
+				}
+				value := n.Content[i+1]
+				aliases := make(map[*yaml.Node]bool)
+				for value != nil && value.Kind == yaml.AliasNode {
+					if aliases[value] {
+						return errors.New("invalid maxram alias")
+					}
+					aliases[value] = true
+					value = value.Alias
+				}
+				if value == nil || value.Kind != yaml.ScalarNode || value.Tag != "!!int" {
+					return errors.New("maxram must be an integer percentage from 0 to 50")
+				}
+				if n, err := strconv.ParseUint(strings.ReplaceAll(value.Value, "_", ""), 0, 64); err != nil {
+					return fmt.Errorf("invalid maxram: %w", err)
+				} else if n > 50 {
+					return errors.New("maxram must be at most 50 percent")
+				}
+			}
+		}
+		for _, child := range n.Content {
+			if err := walk(child); err != nil {
+				return err
+			}
+		}
+		return walk(n.Alias)
+	}
+	return walk(&document)
+}
+
 func loadConfig(path string, o Options) (Config, error) {
 	var c Config
 	b, e := os.ReadFile(path)
@@ -170,6 +220,9 @@ func loadConfig(path string, o Options) (Config, error) {
 		return c, e
 	}
 	if len(b) > 0 {
+		if e = validateMaxRAMYAML(b); e != nil {
+			return c, e
+		}
 		d := yaml.NewDecoder(strings.NewReader(string(b)))
 		d.KnownFields(true)
 		if e = d.Decode(&c); e != nil {
@@ -201,7 +254,7 @@ func loadConfig(path string, o Options) (Config, error) {
 	if c.AllowSubnets == nil {
 		c.AllowSubnets = []string{"127.0.0.0/8", "::1/128"}
 	}
-	for _, k := range []string{"listen", "port", "connect", "advertise", "name", "data-dir", "volumes-dir", "ram-bytes", "ramcache-bytes", "system-volume-bytes", "allow-subnet"} {
+	for _, k := range []string{"maxram", "listen", "port", "connect", "advertise", "name", "data-dir", "volumes-dir", "ram-bytes", "ramcache-bytes", "system-volume-bytes", "allow-subnet"} {
 		v, ok := o.values[k]
 		if !ok {
 			continue
@@ -241,6 +294,12 @@ func loadConfig(path string, o Options) (Config, error) {
 				}
 				c.Peers = append(c.Peers, PeerConfig{URL: v})
 			}
+		case "maxram":
+			n, e := strconv.ParseUint(v, 10, 64)
+			if e != nil {
+				return c, fmt.Errorf("maxram: %w", e)
+			}
+			c.MaxRAMPercent = n
 		case "ram-bytes", "ramcache-bytes", "system-volume-bytes":
 			n, e := strconv.ParseInt(v, 10, 64)
 			if e != nil {
@@ -291,6 +350,9 @@ func loadConfig(path string, o Options) (Config, error) {
 	return c, nil
 }
 func validateConfig(c Config) error {
+	if c.MaxRAMPercent > 50 {
+		return errors.New("maxram must be at most 50 percent")
+	}
 	if c.PlacementStatsHalfLife < 0 {
 		return errors.New("placement_stats_half_life must be positive")
 	}

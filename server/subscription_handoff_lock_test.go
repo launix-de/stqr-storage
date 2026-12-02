@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/launix-de/stqr-storage/client"
+	"github.com/launix-de/stqr-storage/internal/stripelock"
 	"github.com/launix-de/stqr-storage/volume"
 )
 
@@ -47,6 +48,13 @@ func subscriptionLockFixture(t *testing.T, inherited bool) (*Server, *Bucket, pr
 	if !b.membershipReadCouldSkip(volume.Key{Bucket: b.ID(), Object: object}) {
 		t.Fatalf("fixture must exercise guarded key selection: cohort=%d description=%+v", len(b.localVolumes()), b.storageDescription())
 	}
+	// This facade swaps private routing managers. Stop serving background
+	// workers first, so statistics never races the test-owned pointer swap.
+	s.cancel()
+	s.workers.Wait()
+	// The local handler facade has an independent lifetime; no serving loops
+	// are restarted, and Close still cancels this test-owned context.
+	s.ctx, s.cancel = context.WithCancel(context.Background())
 	previousReplicas := s.replicas
 	s.replicas = newReplicaManager(s)
 	node := client.ID{1}
@@ -93,15 +101,10 @@ func awaitSubscriptionLockStack(t *testing.T, contains string) {
 			continue
 		}
 		for _, stack := range strings.Split(string(buf[:n]), "\n\n") {
-			if !strings.Contains(stack, "subscriptionHandoffProbe") || !strings.Contains(stack, contains) || !strings.Contains(stack, "sync.(*Mutex).Lock") {
+			if !strings.Contains(stack, "subscriptionHandoffProbe") || !strings.Contains(stack, contains) || !strings.Contains(stack, "sync.") {
 				continue
 			}
-			if contains == "executeObjectSubscription" && (!strings.Contains(stack, "sync.(*RWMutex).Lock(") || strings.Contains(stack, "cowLogicalSnapshot")) {
-				// COW capture has its own short-lived range guards and native
-				// locks. Observe the final direct node-admission wait, not a
-				// transient capture lock reached earlier in the handler.
-				continue
-			}
+
 			return
 		}
 		if time.Now().After(deadline) {
@@ -120,7 +123,8 @@ func TestSubscriptionKeyWaitDoesNotHoldHandoffLease(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			s, b, p, ws, m, txn := subscriptionLockFixture(t, false)
 			key := volume.Key{Bucket: b.ID(), Object: volume.ObjectID{17}}
-			releaseKey := s.replicas.lock(key)
+			keyGuard := stripelock.Lock(stripelock.Object(key.Bucket, key.Object))
+			releaseKey := keyGuard.Close
 			defer func() {
 				if releaseKey != nil {
 					releaseKey()
@@ -128,7 +132,7 @@ func TestSubscriptionKeyWaitDoesNotHoldHandoffLease(t *testing.T) {
 			}()
 			done := make(chan error, 1)
 			go subscriptionHandoffProbe(s, m, ws, p, done)
-			awaitSubscriptionLockStack(t, "replicaManager).lock")
+			awaitSubscriptionLockStack(t, "stripelock.Acquire")
 			// This is the fence's actual node->lease order. TryLock makes a
 			// regression fail without deadlocking and hiding the evidence.
 			s.opMu.Lock()
@@ -179,17 +183,18 @@ func TestInheritedSubscriptionNodeWaitDoesNotHoldHandoffLease(t *testing.T) {
 			name = "handoff-fenced"
 		}
 		t.Run(name, func(t *testing.T) {
-			s, _, p, ws, m, txn := subscriptionLockFixture(t, true)
-			s.opMu.Lock()
+			s, b, p, ws, m, txn := subscriptionLockFixture(t, true)
+			identity := b.ID()
+			identityGuard := stripelock.Lock(stripelock.Identity(identity[:]))
 			locked := true
 			defer func() {
 				if locked {
-					s.opMu.Unlock()
+					identityGuard.Close()
 				}
 			}()
 			done := make(chan error, 1)
 			go subscriptionHandoffProbe(s, m, ws, p, done)
-			awaitSubscriptionLockStack(t, "executeObjectSubscription")
+			awaitSubscriptionLockStack(t, "stripelock.Acquire")
 			canFence := txn.lease.TryLock()
 			if canFence {
 				if fence {
@@ -199,7 +204,7 @@ func TestInheritedSubscriptionNodeWaitDoesNotHoldHandoffLease(t *testing.T) {
 				}
 				txn.lease.Unlock()
 			}
-			s.opMu.Unlock()
+			identityGuard.Close()
 			locked = false
 			err := <-done
 			if !canFence {

@@ -111,7 +111,7 @@ type ownedStageFaultSource struct {
 
 // Exhaust the retained-page budget while the transaction is still staging.
 func (s *ownedStageFaultSource) Read(p []byte) (int, error) {
-	s.v.stageStore.limit = 1
+	s.v.SetRetainedPageLimit(1)
 	return s.r.Read(p)
 }
 func TestOwnedStageExhaustedBudgetPreservesEarlierAcceptedImage(t *testing.T) {

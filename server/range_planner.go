@@ -3,6 +3,7 @@ package server
 
 import (
 	"bytes"
+	"reflect"
 	"sort"
 	"time"
 
@@ -24,21 +25,37 @@ func (r *rangeManager) destinations(d BucketDescription, fresh ...bool) ([]range
 	s := r.server
 	var snapshots []client.StatsSnapshot
 	seen := map[client.ID]time.Time{}
-	if catalog := r.pgCatalog.Load(); catalog != nil && len(fresh) == 0 && time.Since(catalog.captured) < 1500*time.Millisecond {
+	catalog, releaseCatalog := r.pinPGCatalog()
+	defer releaseCatalog()
+	if catalog != nil && len(fresh) == 0 && time.Since(catalog.captured) < 1500*time.Millisecond {
 		snapshots = catalog.snapshots
 		seen = catalog.seen
 	} else {
-		local := s.CollectStats(client.StatsFilter{})
-		snapshots = []client.StatsSnapshot{local}
-		seen[local.Node] = time.Now()
+		statsCtx, cleanupStats, err := s.withNodeMemory(s.ctx)
+		if err != nil {
+			return nil, nil
+		}
+		defer cleanupStats()
+		local, err := s.collectStatsMetadata(statsCtx, client.StatsFilter{})
+		if err != nil {
+			return nil, nil
+		}
 		s.peerStatsMu.RLock()
+		// Fresh images are borrowed only during scalar projection/sorting;
+		// no network or native payload operation occurs under this read pin.
+		defer s.peerStatsMu.RUnlock()
+		if err := s.metadataProjection(statsCtx, uint64(len(s.peerStats)+1)*(uint64(reflect.TypeFor[client.StatsSnapshot]().Size())+128)); err != nil {
+			return nil, nil
+		}
+		snapshots = make([]client.StatsSnapshot, 1, len(s.peerStats)+1)
+		snapshots[0] = local
+		seen[local.Node] = time.Now()
 		for _, observation := range s.peerStats {
 			if observation.online && observation.snapshot != nil && observation.snapshot.BootID == observation.connection.Boot && observation.connection.Capabilities&client.CapabilityRangeHandoff != 0 {
 				snapshots = append(snapshots, *observation.snapshot)
 				seen[observation.snapshot.Node] = observation.lastSeen
 			}
 		}
-		s.peerStatsMu.RUnlock()
 	}
 	view := s.currentSystem.Load()
 	if view == nil {

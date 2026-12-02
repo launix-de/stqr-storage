@@ -31,8 +31,11 @@ func (v *Volume) bufferCleanupMode(run func() error, continuation bool) (uint64,
 // budget still bounds the transaction; the soft half-full threshold must not
 // force an intervening checkpoint between DELETE and its small index cleanup.
 func (h *Handle) PurgeAccepted(k Key) (uint64, error) {
-	return withHandleMode(h, true, true, func(v *Volume) (uint64, error) {
-		return v.bufferCleanupMode(func() error { return v.purgeBatchLocked([]ObjectRecord{{Key: k}}) }, true)
+	return h.PurgeAcceptedWithOptions(k, Options{})
+}
+func (h *Handle) PurgeAcceptedWithOptions(k Key, opts Options) (uint64, error) {
+	return withKeyHandleMode(h, k, true, true, ID{}, func(v *Volume) (uint64, error) {
+		return v.bufferCleanupMode(func() error { return v.purgeBatchLocked([]ObjectRecord{{Key: k}}, opts.AdmissionTag) }, true)
 	})
 }
 

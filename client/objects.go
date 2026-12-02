@@ -36,7 +36,7 @@ var (
 	ErrWouldBlock     = errors.New("client: send queue full")
 	ErrUnauthorized   = errors.New("client: unauthorized")
 	ErrRedirect       = errors.New("client: object routing redirect")
-	ErrTooLarge       = errors.New("client: use a streaming read for payloads above 16 MiB")
+	ErrTooLarge       = errors.New("client: buffered payload exceeds 16 MiB; use streaming reads or an immutable io.ReadSeeker for large writes")
 	ErrRange          = errors.New("client: invalid object range or precondition")
 	ErrGone           = errors.New("client: object range or bucket runtime no longer valid")
 )
