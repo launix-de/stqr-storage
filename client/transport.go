@@ -553,6 +553,15 @@ func (t *objectTransport) requestReplies(ctx context.Context, id ID, p *pendingO
 			err := t.streamMessage(m)
 			queued.credit.Release()
 			if err != nil {
+				// An invalid stream frame takes precedence over a later queued
+				// terminal response. Deliver its error even if EOF has already
+				// left this pending request to its delivery worker.
+				t.mu.Lock()
+				if t.pending[id] == p {
+					t.dropPendingLocked(id)
+					p.reply <- wireReply{err: err}
+				}
+				t.mu.Unlock()
 				t.fail(err)
 				return
 			}
