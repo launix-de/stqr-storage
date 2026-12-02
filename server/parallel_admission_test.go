@@ -122,7 +122,9 @@ func awaitParallel(t *testing.T, done <-chan error) {
 			t.Fatal(err)
 		}
 	case <-time.After(3 * time.Second):
-		t.Fatal("independent operation blocked")
+		stack := make([]byte, 4<<20)
+		n := runtime.Stack(stack, true)
+		t.Fatalf("independent operation blocked\n%s", stack[:n])
 	}
 }
 
@@ -168,8 +170,8 @@ func parallelDisjointObjects(t *testing.T, a, b *Bucket, p principal, first, oth
 }
 
 //go:noinline
-func parallelAdmissionOtherProbe(b *Bucket, p principal, object volume.ObjectID, done chan<- error) {
-	_, err := b.Put(context.Background(), p, object, []byte("parallel B"), quotaStripeOptions(b.ID(), object))
+func parallelAdmissionOtherProbe(b *Bucket, p principal, object volume.ObjectID, payload []byte, done chan<- error) {
+	_, err := b.Put(context.Background(), p, object, payload, quotaStripeOptions(b.ID(), object))
 	done <- err
 }
 
@@ -234,11 +236,20 @@ func parallelAdmissionIndependentVolumesCase(t *testing.T, same, collision bool)
 		t.Fatal("A did not reach its payload phase")
 	}
 	other := make(chan error, 1)
-	go parallelAdmissionOtherProbe(b, p, otherID, other)
+	otherPayload := []byte("parallel B")
+	if !collision {
+		// Whole-page contiguous PUTs have no packed payload page to edit.
+		// A tiny PUT can discover a physical page writer whose shared-pool
+		// hash legitimately aliases A's identities even across volumes. Such
+		// a pair is not an independent-admission fixture. Keep packed writes
+		// in the deliberate collision case and native packed-page regressions.
+		otherPayload = bytes.Repeat([]byte{'B'}, 2*volume.PageSize)
+	}
+	go parallelAdmissionOtherProbe(b, p, otherID, otherPayload, other)
 	checkOther := func() {
 		t.Helper()
 		got, _, err := b.Get(context.Background(), p, otherID)
-		if err != nil || string(got) != "parallel B" {
+		if err != nil || !bytes.Equal(got, otherPayload) {
 			t.Fatal(got, err)
 		}
 	}

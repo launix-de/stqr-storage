@@ -116,12 +116,19 @@ func TestPlacementAdminReplyUsesOriginalRequestDeadline(t *testing.T) {
 	go placementAdminLegacyReplyProbe(legacy, oldDone)
 	go placementAdminReplyProbe(ctx, socket, newDone)
 	waitPlacementAdminReaders(t, "placementAdminLegacyReplyProbe", "placementAdminReplyProbe")
-	// Both readers have established their cuts. Delay the real responses beyond
-	// the old rolling10s cut but remain within the original total35s budget.
+	// Observe the actual legacy timeout before releasing either response.
+	// Sleeping exactly10s races socket readiness against deadline delivery;
+	// an already-readable reply can legitimately win that boundary race.
 	select {
-	case <-time.After(10 * time.Second):
+	case err := <-oldDone:
+		var timeout net.Error
+		if !errors.As(err, &timeout) || !timeout.Timeout() {
+			t.Fatal("legacy10s cut did not time out", err)
+		}
+	case err := <-newDone:
+		t.Fatal("original request ended before controlled response", err)
 	case <-ctx.Done():
-		t.Fatal(ctx.Err())
+		t.Fatal("legacy negative control stalled", ctx.Err())
 	}
 	select {
 	case err := <-newDone:
@@ -130,15 +137,6 @@ func TestPlacementAdminReplyUsesOriginalRequestDeadline(t *testing.T) {
 	}
 	releaseLegacy()
 	release()
-	select {
-	case err := <-oldDone:
-		var timeout net.Error
-		if !errors.As(err, &timeout) || !timeout.Timeout() {
-			t.Fatal("legacy10s cut did not time out", err)
-		}
-	case <-ctx.Done():
-		t.Fatal("legacy negative control stalled", ctx.Err())
-	}
 	select {
 	case err := <-newDone:
 		if err != nil {
