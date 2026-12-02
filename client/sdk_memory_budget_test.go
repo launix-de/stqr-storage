@@ -473,3 +473,69 @@ func TestReceiveBurstIsBoundedByBytesNotFourFrames(t *testing.T) {
 		t.Fatal("consumed burst leaked", before, after)
 	}
 }
+
+// Public nil/closed receiver errors must precede buffer/source work. Budget
+// context propagation is optional setup, not an earlier receiver dereference.
+func TestSDKMemoryNilClientPreservesReadyErrorsWithoutIO(t *testing.T) {
+	node := memorybudget.New(4096)
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	for _, receiver := range []struct {
+		name   string
+		client *Client
+	}{
+		{"nil", nil}, {"zero", &Client{}}, {"closed", &Client{closed: true, memory: node}},
+	} {
+		for _, request := range []struct {
+			name string
+			ctx  context.Context
+			want error
+		}{
+			{"open", context.Background(), ErrClosed}, {"cancelled", cancelled, context.Canceled},
+			{"budgeted-open", WithMemoryBudget(context.Background(), node), ErrClosed},
+			{"budgeted-cancelled", WithMemoryBudget(cancelled, node), context.Canceled},
+		} {
+			t.Run(receiver.name+"/"+request.name, func(t *testing.T) {
+				c := receiver.client
+				source := bytes.NewReader([]byte("payload"))
+				var sink bytes.Buffer
+				operations := []struct {
+					name string
+					call func() error
+				}{
+					{"get", func() error { _, _, e := c.Get(request.ctx, ObjectID{}); return e }},
+					{"get-range", func() error { _, _, e := c.GetRange(request.ctx, ObjectID{}, 0, 7); return e }},
+					{"get-to", func() error { _, e := c.GetTo(request.ctx, ObjectID{}, &sink); return e }},
+					{"get-range-to", func() error { _, e := c.GetRangeTo(request.ctx, ObjectID{}, 0, 7, &sink); return e }},
+					{"get-range-matching", func() error {
+						_, e := c.GetRangeToMatching(request.ctx, ObjectID{}, 0, 7, ReadCondition{}, &sink)
+						return e
+					}},
+					{"put", func() error { _, e := c.PutFrom(request.ctx, ObjectID{}, source, 7, PutOptions{}); return e }},
+					{"put-range", func() error { _, e := c.PutRangeFrom(request.ctx, ObjectID{}, 0, source, 7, PutOptions{}); return e }},
+					{"append", func() error { _, e := c.AppendFrom(request.ctx, ObjectID{}, source, 7, AppendOptions{}); return e }},
+				}
+				for _, op := range operations {
+					if err := op.call(); !errors.Is(err, request.want) {
+						t.Fatalf("%s: %v, want %v", op.name, err, request.want)
+					}
+					if source.Len() != 7 || sink.Len() != 0 {
+						t.Fatal("rejected operation performed source/sink I/O", op.name, source.Len(), sink.Len())
+					}
+					if used, _ := node.Usage(); used != 0 {
+						t.Fatal("rejected operation retained node credit", op.name, used)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestSDKMemoryNilTransportPreservesCancelledRequest(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	var transport *objectTransport
+	if _, err := transport.roundTrip(ctx, Message{Kind: Request, Opcode: Hello, ID: NewRequestID()}, false, nil); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+}

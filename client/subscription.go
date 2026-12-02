@@ -41,6 +41,7 @@ type subscriptionCleanup struct {
 	retention *subscriptionRetention
 	client    *Client
 	id        ID
+	target    weak.Pointer[Subscription]
 }
 
 func (c *Client) Subscribe(ctx context.Context, id ObjectID, opt SubscribeOptions) (*Subscription, error) {
@@ -67,9 +68,13 @@ func (c *Client) Subscribe(ctx context.Context, id ObjectID, opt SubscribeOption
 		c.subMu.Unlock()
 		return nil, ErrPrecondition
 	}
-	c.subscriptions[opt.ID] = weak.Make(sub)
+	target := weak.Make(sub)
+	c.subscriptions[opt.ID] = target
 	c.subMu.Unlock()
-	sub.cleanup = runtime.AddCleanup(sub, func(arg subscriptionCleanup) { arg.retention.release(); arg.client.abandonSubscription(arg.id) }, subscriptionCleanup{retention: sub.retention, client: c, id: opt.ID})
+	sub.cleanup = runtime.AddCleanup(sub, func(arg subscriptionCleanup) {
+		arg.retention.release()
+		arg.client.abandonSubscriptionMatching(arg.id, arg.target)
+	}, subscriptionCleanup{retention: sub.retention, client: c, id: opt.ID, target: target})
 	e := Encoder{}
 	c.objectRef(&e, id)
 	e.ID(opt.ID)
@@ -162,7 +167,11 @@ func (c *Client) Subscribe(ctx context.Context, id ObjectID, opt SubscribeOption
 	if c.subscriptionSources == nil {
 		c.subscriptionSources = map[ID]*objectTransport{}
 	}
-	c.subscriptionSources[opt.ID] = r.source
+	// A terminal push may overtake the initial snapshot reply. A present nil
+	// binding records server-confirmed retirement; never resurrect its cleanup.
+	if prior, known := c.subscriptionSources[opt.ID]; !known || prior != nil {
+		c.subscriptionSources[opt.ID] = r.source
+	}
 	c.subMu.Unlock()
 	// The initial snapshot has no retained journal entry. A redundant ACK
 	// for each cold load can flood the bounded request queue while other
@@ -354,10 +363,12 @@ func (s *Subscription) Close(ctx context.Context) error {
 	s.cleanup.Stop()
 	s.client.subMu.Lock()
 	delete(s.client.subscriptions, s.id)
+	bound, known := s.client.subscriptionSources[s.id]
+	remoteRetired := known && bound == nil
 	delete(s.client.subscriptionSources, s.id)
 	s.client.subMu.Unlock()
 	s.notify()
-	if t == nil {
+	if t == nil || remoteRetired {
 		return nil
 	}
 	e := Encoder{}
@@ -372,22 +383,27 @@ func (s *Subscription) Close(ctx context.Context) error {
 	return err
 }
 func (c *Client) abandonSubscription(id ID) {
+	c.abandonSubscriptionMatching(id, weak.Pointer[Subscription]{})
+}
+
+// A queued cleanup belongs to one weak incarnation. Stop does not wait for an
+// already running cleanup, so it must never remove a later reuse of the ID.
+func (c *Client) abandonSubscriptionMatching(id ID, target weak.Pointer[Subscription]) {
 	c.subMu.Lock()
 	ptr, ok := c.subscriptions[id]
-	delete(c.subscriptions, id)
-	c.subMu.Unlock()
-	if !ok {
+	if !ok || target != (weak.Pointer[Subscription]{}) && target != ptr {
+		c.subMu.Unlock()
 		return
 	}
-	// If the weak target has already been collected, the transport binding is
-	// kept separately so cleanup still sends its unsubscribe.
-	c.subMu.Lock()
-	t := c.subscriptionSources[id]
+	delete(c.subscriptions, id)
+	// Remove the weak entry and its binding in one critical section: a new
+	// incarnation must not lose its binding to an already queued cleanup.
+	t, bound := c.subscriptionSources[id]
 	delete(c.subscriptionSources, id)
 	c.subMu.Unlock()
 	if sub := ptr.Value(); sub != nil {
 		sub.mu.RLock()
-		if t == nil {
+		if t == nil && !bound {
 			t = sub.source
 		}
 		sub.mu.RUnlock()
@@ -413,7 +429,16 @@ func (c *Client) receiveSubscription(t *objectTransport, m Message) error {
 		}
 		c.rememberRouters(patch)
 		c.subMu.Lock()
-		sub := c.subscriptions[id].Value()
+		ptr, registered := c.subscriptions[id]
+		sub := ptr.Value()
+		if bound, known := c.subscriptionSources[id]; known && bound != t {
+			sub = nil // a stale transport cannot retire a different incarnation
+		} else if registered {
+			if c.subscriptionSources == nil {
+				c.subscriptionSources = map[ID]*objectTransport{}
+			}
+			c.subscriptionSources[id] = nil
+		}
 		c.subMu.Unlock()
 		if sub != nil {
 			sub.invalidate()
@@ -425,12 +450,22 @@ func (c *Client) receiveSubscription(t *objectTransport, m Message) error {
 		return err
 	}
 	c.subMu.Lock()
-	sub := c.subscriptions[u.Subscription].Value()
+	ptr, registered := c.subscriptions[u.Subscription]
+	sub := ptr.Value()
 	if c.subscriptionSources == nil {
 		c.subscriptionSources = map[ID]*objectTransport{}
 	}
-	if sub != nil {
-		c.subscriptionSources[u.Subscription] = t
+	if bound, known := c.subscriptionSources[u.Subscription]; known && bound != t {
+		sub = nil // includes a present nil terminal binding
+	} else if registered {
+		if u.Change == UpdateResyncRequired {
+			// The server has already removed this listener. Keep a nil marker
+			// until Close/GC removes the weak entry, so optional cleanup cannot
+			// flood a live connection with redundant UNSUBSCRIBE messages.
+			c.subscriptionSources[u.Subscription] = nil
+		} else {
+			c.subscriptionSources[u.Subscription] = t
+		}
 	}
 	c.subMu.Unlock()
 	if sub != nil {
@@ -455,9 +490,16 @@ func (c *Client) failSubscriptions(t *objectTransport) {
 	}
 }
 
-func (c *Client) bindSubscriptionTransport(id ID, t *objectTransport) {
+func (c *Client) bindSubscriptionTransport(id ID, t *objectTransport) error {
 	c.subMu.Lock()
 	sub := c.subscriptions[id].Value()
+	if bound, known := c.subscriptionSources[id]; known && bound == nil {
+		// A failed initial reply may trigger do's automatic transport retry.
+		// The previous listener has retired: sending another SUBSCRIBE would
+		// create a listener whose cleanup the terminal marker would suppress.
+		c.subMu.Unlock()
+		return ErrSubscriptionResync
+	}
 	if sub != nil {
 		if c.subscriptionSources == nil {
 			c.subscriptionSources = map[ID]*objectTransport{}
@@ -472,4 +514,5 @@ func (c *Client) bindSubscriptionTransport(id ID, t *objectTransport) {
 		}
 		sub.mu.Unlock()
 	}
+	return nil
 }

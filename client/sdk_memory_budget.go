@@ -35,13 +35,13 @@ func contextMemory(ctx context.Context) *memorybudget.Pool {
 	return pool
 }
 func (c *Client) memoryContext(ctx context.Context) context.Context {
-	if contextMemory(ctx) == nil && c.memory != nil {
+	if c != nil && contextMemory(ctx) == nil && c.memory != nil {
 		return WithMemoryBudget(ctx, c.memory)
 	}
 	return ctx
 }
 func (t *objectTransport) memoryContext(ctx context.Context) context.Context {
-	if contextMemory(ctx) == nil && t.memory != nil {
+	if t != nil && contextMemory(ctx) == nil && t.memory != nil {
 		return WithMemoryBudget(ctx, t.memory)
 	}
 	return ctx

@@ -11,7 +11,10 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -212,5 +215,44 @@ func TestArchiveOptionsAndRemovedInit(t *testing.T) {
 	}
 	if _, e := parseOptions([]string{"--uri=http://localhost:7419", "--username=user", "--password-stdin", "--bucket=files", "--import-tar=-"}, io.Discard); e == nil {
 		t.Fatal("stdin password/archive conflict")
+	}
+}
+
+func TestRunCancelledSkipsLocalAndRemoteStartup(t *testing.T) {
+	var requests atomic.Int64
+	host := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer host.Close()
+	mount := t.TempDir()
+	output := filepath.Join(t.TempDir(), "cancelled.tar")
+	base := options{uri: host.URL, username: "alice", password: "credential", bucket: "example", mountpoint: mount, connectTimeout: time.Second}
+	for _, mode := range []string{"fs", "missing-mountpoint", "fs-log", "fsck", "archive"} {
+		t.Run(mode, func(t *testing.T) {
+			opt := base
+			switch mode {
+			case "missing-mountpoint":
+				opt.mountpoint = filepath.Join(mount, "does-not-exist")
+			case "fs-log":
+				opt.format = client.FSLogFormat
+			case "fsck":
+				opt.fsck = true
+			case "archive":
+				opt.exportTar = output
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			var out bytes.Buffer
+			if err := run(ctx, opt, &out); !errors.Is(err, context.Canceled) {
+				t.Fatalf("canceled %s startup: %v", mode, err)
+			}
+			if out.Len() != 0 || requests.Load() != 0 {
+				t.Fatal("cancelled startup produced output or contacted server", out.String(), requests.Load())
+			}
+			if _, err := os.Stat(output); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("cancelled startup created archive", err)
+			}
+		})
 	}
 }

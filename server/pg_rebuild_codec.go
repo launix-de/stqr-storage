@@ -200,7 +200,10 @@ func (s *Server) applyPGCodec(ctx context.Context, body []byte, actor client.ID)
 					}
 					cut, e := h.Generation()
 					generation = max(generation, cut)
-					return e
+					if e != nil {
+						return &volume.PublicationError{Cause: e}
+					}
+					return nil
 				})
 				s.opMu.Unlock()
 				if e != nil {

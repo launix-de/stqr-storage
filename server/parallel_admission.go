@@ -755,3 +755,83 @@ func (q *parallelQuotaState) releaseQuarantineMemoryLocked(device volume.ID) {
 	}
 	delete(q.quarantineMemory, device)
 }
+
+// quotaDonationUsage runs under the domain identity stripe and ledger mutex.
+// Native physical measurements precede q.mu (native callbacks use v.mu -> q.mu).
+// Logical usage and ticket settlement share q.mu, preventing a mixed cut that
+// loses a reserved growth while its committed scalar has not yet been observed.
+func (s *Server) quotaDonationUsage(domain client.ID, accounting string) (uint64, error) {
+	if s.storageWarming.Load() {
+		return 0, s.storageUnavailable()
+	}
+	var members []*Bucket
+	var err error
+	user := accounting == userQuotaAccounting
+	if user {
+		owner, ok := s.quotaDomainAccount(domain)
+		if !ok {
+			return 0, fail(503, "user quota owner unavailable")
+		}
+		members, _, err = s.parallelUserQuotaMembers(owner.ID)
+	} else {
+		var b *Bucket
+		b, err = s.Bucket(volume.ID(domain))
+		members = []*Bucket{b}
+	}
+	if err != nil {
+		return 0, err
+	}
+	if s.controller != nil {
+		for _, b := range members {
+			if err := b.validateUsageOwners(s.placement.Load().bucketEntries(client.ID(b.ID()))); err != nil {
+				return 0, err
+			}
+		}
+	}
+	var used uint64
+	if accounting == "physical" {
+		used, err = members[0].observedPhysicalUsage()
+		if err != nil {
+			return 0, err
+		}
+	}
+	// A credit owner need not currently hold this bucket's objects. Establish
+	// a cold scalar from maintained native aggregates before q.mu; false
+	// forbids scheduling a census when the aggregate cut is unavailable.
+	if accounting != "physical" && !user {
+		if _, err := members[0].observedLogicalUsageMode(false); err != nil {
+			return 0, err
+		}
+	}
+	q := &s.parallelQuota
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if accounting == "physical" {
+		used = addCapacity(used, q.physical[volume.ID(domain)])
+		for _, held := range q.quarantine {
+			used = addCapacity(used, held[volume.ID(domain)])
+		}
+		return used, nil
+	}
+	used, err = s.parallelUserQuotaUsedLocked(members)
+	if err != nil {
+		return 0, err
+	}
+	if user {
+		return checkedUserQuotaSum(used, q.userReserved[domain])
+	}
+	u := &members[0].usage
+	if !u.mu.TryLock() {
+		return 0, &usageAdmissionWait{bucket: members[0]}
+	}
+	// Re-read committed and reserved together: settlement may have happened
+	// between the readiness check above and this final scalar cut.
+	placement, revision := members[0].usageStamp()
+	current, err := members[0].refreshLogicalUsageStampLocked(placement, revision)
+	if err == nil && (!current || u.bootstrapActive) {
+		err = &exclusiveMutationRetry{}
+	}
+	used = addCapacity(u.bytes, u.reservedGrowth)
+	u.mu.Unlock()
+	return used, err
+}

@@ -572,6 +572,27 @@ func (b *Bucket) mutateUnmetered(ctx context.Context, p principal, id volume.Obj
 			}
 			continue
 		}
+		var ledgerWait *quotaLedgerWait
+		if errors.As(err, &ledgerWait) {
+			if errors.Is(err, volume.ErrRecovery) {
+				return result, err
+			}
+			// Native quota admission runs after payload consumption, but before
+			// publication. Retry only an owned, rewindable source, after the
+			// entire native/object admission and quota ticket have unwound.
+			if src != nil && length != 0 {
+				if rewind == nil {
+					return result, err
+				}
+				if e := rewind(); e != nil {
+					return result, e
+				}
+			}
+			if e := ledgerWait.wait(ctx); e != nil {
+				return result, e
+			}
+			continue
+		}
 		var nativeBusy *volume.AdmissionBusyError
 		var mayPublish interface{ MayHavePublished() bool }
 		if errors.As(err, &nativeBusy) && !errors.Is(err, volume.ErrRecovery) &&

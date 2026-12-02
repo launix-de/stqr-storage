@@ -193,6 +193,9 @@ func parseOptions(args []string, out io.Writer) (options, error) {
 }
 
 func run(ctx context.Context, opt options, out io.Writer) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if archiveMode(opt) != "" {
 		return runArchive(ctx, opt, out)
 	}

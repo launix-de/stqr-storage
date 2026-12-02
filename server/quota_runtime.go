@@ -3,6 +3,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"math/big"
 	"path/filepath"
 	"sort"
@@ -75,7 +76,35 @@ func findQuota(view *systemView, bucket client.ID) *quotaAllocation {
 	return nil
 }
 
-// Caller holds opMu. A handoff debits exactly the live bytes in its sealed
+// A quota journal can wait on the shared object stripe while holding its ledger
+// mutex. Native allocation callbacks must never wait for that mutex while they
+// own object/volume admission. Only a prepublication check produces this token.
+type quotaLedgerWait struct{ ledger *quotaLedger }
+
+func (*quotaLedgerWait) Error() string { return "quota ledger admission is busy" }
+func (*quotaLedgerWait) Unwrap() error { return volume.ErrBusy }
+func (w *quotaLedgerWait) wait(ctx context.Context) error {
+	tick := time.NewTicker(time.Millisecond)
+	defer tick.Stop()
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if w.ledger.mu.TryLock() {
+			w.ledger.mu.Unlock()
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-tick.C:
+		}
+	}
+}
+
+// Background callers hold opMu; foreground callers own object admission. A
+// contended ledger is a definite prepublication retry, never a stale cached
+// allowance. A handoff debits exactly the live bytes in its sealed
 // snapshot at source COMMIT, and credits them at target COMMIT. The period
 // between those commits can reduce availability, never increase the total.
 func (s *Server) quotaAllowance(bucket client.ID) (uint64, error) {
@@ -87,11 +116,19 @@ func (s *Server) quotaAllowance(bucket client.ID) (uint64, error) {
 	if s.quotas == nil {
 		return 0, fail(503, "quota ledger is not ready")
 	}
-	node := s.quotas.ledger.node
 	l := s.quotas.ledger
-	l.mu.Lock()
+	if !l.mu.TryLock() {
+		return 0, &quotaLedgerWait{ledger: l}
+	}
+	defer l.mu.Unlock()
+	return s.quotaAllowanceLocked(bucket, view, a)
+}
+
+// quotaAllowanceLocked shares the donor's coherent ledger cut; caller owns l.mu.
+func (s *Server) quotaAllowanceLocked(bucket client.ID, view *systemView, a *quotaAllocation) (uint64, error) {
+	l := s.quotas.ledger
+	node := l.node
 	grantSequence := l.sequence
-	l.mu.Unlock()
 	rangeImage := s.quotaRanges.Load()
 	var rangeSequence uint64
 	if rangeImage != nil {
@@ -114,9 +151,7 @@ func (s *Server) quotaAllowance(bucket client.ID) (uint64, error) {
 	// Combine signed deltas before checking the bound: a node can receive
 	// credits and subsequently hand their objects to a third node.
 	value := new(big.Int).SetUint64(base.Bytes)
-	l.mu.Lock()
 	delta, err := l.deltaLocked(bucket, a.Epoch, base.Grants)
-	l.mu.Unlock()
 	if err != nil {
 		return 0, err
 	}

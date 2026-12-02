@@ -32,7 +32,8 @@ func (s *Server) quotaAdmission(store *volume.Volume, device client.ID) volume.A
 	return func(change volume.StorageChange) (uint64, error) {
 		before, after := change.BeforeOwned, change.AfterOwned
 		// Exact cross-volume budget admission: callbacks hold their Volume lock,
-		// then this short reservation mutex. No storage/node lock is acquired here.
+		// then this short reservation mutex. Ledger allowance checks are strictly
+		// nonblocking: a journal may own its mutex while waiting for our stripe.
 		q := &s.parallelQuota
 		q.mu.Lock()
 		defer q.mu.Unlock()

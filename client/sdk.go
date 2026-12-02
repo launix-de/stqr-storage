@@ -554,7 +554,9 @@ func (c *Client) do(ctx context.Context, opcode uint16, body []byte, id RequestI
 			if m.Opcode == ObjectSubscribe && len(m.Body) >= 96 {
 				var subscription ID
 				copy(subscription[:], m.Body[80:96])
-				c.bindSubscriptionTransport(subscription, t)
+				if err := c.bindSubscriptionTransport(subscription, t); err != nil {
+					return wireReply{}, err
+				}
 			}
 			outgoing, referenceAccepted, err := outgoingMutation(ctx, t, m, mutation, upload)
 			if err != nil {

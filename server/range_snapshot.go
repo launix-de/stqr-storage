@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"hash"
 	"io"
 	"math"
@@ -444,7 +445,10 @@ func (r *rangeManager) receiveSnapshot(m client.Message, actor client.ID, force 
 					}
 					var e error
 					generation, e = h.Generation()
-					return e
+					if e != nil {
+						return &volume.PublicationError{Cause: e}
+					}
+					return nil
 				})
 				r.consumed(t, store, before)
 				if err != nil {
@@ -569,7 +573,15 @@ func (r *rangeManager) sourceVolumes(p rangePlan) []*volume.Volume {
 	return out
 }
 
-func (r *rangeManager) sendSnapshot(ctx context.Context, p rangePlan, final bool) ([32]byte, client.Proof, error) {
+func (r *rangeManager) sendSnapshot(ctx context.Context, p rangePlan, final bool) (_ [32]byte, _ client.Proof, retErr error) {
+	phase := "target initialization"
+	storeID := p.Volume
+	var object volume.ObjectID
+	defer func() {
+		if retErr != nil {
+			retErr = fmt.Errorf("snapshot %s volume=%s object=%x: %w", phase, storeID, object, retErr)
+		}
+	}()
 	id := p.id()
 	e := rangeMessage(peerRangeSnapshot, id)
 	e.Bool(final)
@@ -579,6 +591,7 @@ func (r *rangeManager) sendSnapshot(ctx context.Context, p rangePlan, final bool
 	seeds := map[*volume.Volume]*rangeAccountingSeed{}
 	{
 		for _, v := range r.sourceVolumes(p) {
+			phase, storeID = "source accounting observation", v.Identity().VolumeID
 			seed, err := observeRangeAccounting(v, p, true)
 			if err != nil {
 				return [32]byte{}, client.Proof{}, err
@@ -601,6 +614,7 @@ func (r *rangeManager) sendSnapshot(ctx context.Context, p rangePlan, final bool
 	for _, v := range r.sourceVolumes(p) {
 		var after *volume.ObjectID
 		for {
+			phase, storeID = "source object inventory", v.Identity().VolumeID
 			h, err := v.Open(false)
 			if err != nil {
 				return [32]byte{}, client.Proof{}, err
@@ -638,6 +652,7 @@ func (r *rangeManager) sendSnapshot(ctx context.Context, p rangePlan, final bool
 				if !p.contains(record.Key.Object) {
 					continue
 				}
+				phase, object = "source selection", record.Key.Object
 				selected, err := r.selectSnapshotSource(p, record.Key)
 				if err != nil {
 					return [32]byte{}, client.Proof{}, err
@@ -645,6 +660,7 @@ func (r *rangeManager) sendSnapshot(ctx context.Context, p rangePlan, final bool
 				if selected != v {
 					continue
 				}
+				phase = "object transfer"
 				header, hash, err := r.sendObject(ctx, p, v, record.Key)
 				if err != nil {
 					if statusOf(err) == 507 && learnOnFailure {
@@ -673,6 +689,7 @@ func (r *rangeManager) sendSnapshot(ctx context.Context, p rangePlan, final bool
 		}
 	}
 	for _, v := range r.sourceVolumes(p) {
+		phase, storeID = "receipt transfer", v.Identity().VolumeID
 		if err := r.sendSnapshotReceipts(ctx, p, v, seeds[v], capacityErr != nil, digest); err != nil {
 			return [32]byte{}, client.Proof{}, err
 		}
@@ -683,6 +700,7 @@ func (r *rangeManager) sendSnapshot(ctx context.Context, p rangePlan, final bool
 		if err != nil {
 			return [32]byte{}, client.Proof{}, err
 		}
+		phase, storeID = "local accounting observation", local.Identity().VolumeID
 		seed, err := observeRangeAccounting(local, p, true)
 		if err != nil {
 			return [32]byte{}, client.Proof{}, err
@@ -693,6 +711,7 @@ func (r *rangeManager) sendSnapshot(ctx context.Context, p rangePlan, final bool
 				_ = local.ReleaseAccountingRange(seed.token)
 			}
 		}()
+		phase = "local inventory"
 		n, err := r.sendLocalSnapshotInventory(ctx, p, local, seed, digest, capacityErr != nil)
 		if err != nil {
 			return [32]byte{}, client.Proof{}, err
@@ -704,6 +723,7 @@ func (r *rangeManager) sendSnapshot(ctx context.Context, p rangePlan, final bool
 	}
 	for v, seed := range seeds {
 		if seed.needed {
+			phase, storeID = "accounting seed publication", v.Identity().VolumeID
 			if err := v.SeedAccountingRange(seed.token, seed.totals); err != nil {
 				if capacityErr != nil {
 					return [32]byte{}, client.Proof{}, capacityErr
@@ -733,6 +753,7 @@ func (r *rangeManager) sendSnapshot(ctx context.Context, p rangePlan, final bool
 		// before retrying: an invalidated observation cannot be replaced by
 		// estimated credit. The final frozen pass always requires exact data.
 		var err error
+		phase = "bulk physical footprint"
 		quotaUsed, err = r.physicalFootprint(p)
 		if err != nil {
 			return sum, client.Proof{}, err
@@ -740,6 +761,7 @@ func (r *rangeManager) sendSnapshot(ctx context.Context, p rangePlan, final bool
 	}
 	if final {
 		var err error
+		phase = "logical handoff proof"
 		logicalUsed, err = r.handoffLogicalUsage(ctx, p, logicalUsed)
 		if err != nil {
 			return sum, client.Proof{}, err
@@ -772,6 +794,7 @@ func (r *rangeManager) sendSnapshot(ctx context.Context, p rangePlan, final bool
 		e.B[0] = 2
 		e.U64(quotaUsed)
 	}
+	phase = "target final proof"
 	body, err := r.call(ctx, p.Target, peerRangeSnapshotEnd, e.B)
 	if err != nil {
 		return sum, client.Proof{}, err
