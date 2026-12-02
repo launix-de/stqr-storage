@@ -221,11 +221,6 @@ func (v *Volume) PinReadChecked(k Key, offset, length uint64, opts Options, guar
 		v.readPins.release(token)
 		return nil, ErrNotFound
 	}
-	if offset > object.Info.Length {
-		v.readPins.release(token)
-		return nil, ErrRange
-	}
-	length = min(length, object.Info.Length-offset)
 	layers, err := view.pinObjectLayers(object)
 	if err != nil {
 		v.readPins.release(token)
@@ -252,6 +247,12 @@ func (v *Volume) PinReadChecked(k Key, offset, length uint64, opts Options, guar
 	if err == nil {
 		err = shadow.precondition(object, opts)
 	}
+	// The requested range belongs to the predicate's object state. A shrink
+	// invalidates a stale condition even when its old offset is now past EOF.
+	// Keep predicate reads under the immutable layers and registered pins above.
+	if err == nil && offset > object.Info.Length {
+		err = ErrRange
+	}
 	if err != nil {
 		for _, root := range layers {
 			pageRelease(root)
@@ -262,6 +263,7 @@ func (v *Volume) PinReadChecked(k Key, offset, length uint64, opts Options, guar
 		}
 		return nil, err
 	}
+	length = min(length, object.Info.Length-offset)
 	return &PinnedRead{metadataCredit: metadataCredit, key: k, valid: valid, registry: v.readPins, token: token, info: object.Info, shadow: shadow, object: object, offset: offset, length: length}, nil
 }
 

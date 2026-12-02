@@ -69,9 +69,6 @@ func (b *Bucket) pinRead(ctx context.Context, p principal, id volume.ObjectID, o
 		}
 	}()
 	info := snapshot.Info
-	if offset > info.Length {
-		return nil, volume.ErrRange
-	}
 	if condition != nil {
 		if condition.ExpectedLength != nil && *condition.ExpectedLength != info.Length {
 			return nil, volume.ErrPrecondition
@@ -102,6 +99,11 @@ func (b *Bucket) pinRead(ctx context.Context, p principal, id volume.ObjectID, o
 				at += count
 			}
 		}
+	}
+	// Match native conditional reads: validate the captured object's predicates
+	// before range bounds, while the inherited snapshot still owns its bytes.
+	if offset > info.Length {
+		return nil, volume.ErrRange
 	}
 	length = min(length, info.Length-offset)
 	if snapshot.store != nil {
