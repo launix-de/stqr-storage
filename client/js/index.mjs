@@ -83,6 +83,17 @@ const envelope = (op, body, id = newID(), kind = 1) =>
 function checkSignal(signal) {
   signal?.throwIfAborted();
 }
+function waitForConnection(promise, signal) {
+  checkSignal(signal);
+  return new Promise((resolve, reject) => {
+    const finish = (settle, value) => {
+      signal.removeEventListener("abort", abort);
+      settle(value);
+    }, abort = () => finish(reject, signal.reason);
+    signal.addEventListener("abort", abort, { once: true });
+    promise.then((value) => finish(resolve, value), (error) => finish(reject, error));
+  });
+}
 function range(v) {
   if (typeof v === "number" && !Number.isSafeInteger(v))
     throw RangeError("Unsafe integer");
@@ -543,11 +554,13 @@ export class Client {
   }
   async establish(endpoint, { node, signal } = {}) {
     if (this.closed) throw abortError();
+    signal = AbortSignal.any([this.life.signal, ...(signal ? [signal] : []), AbortSignal.timeout(this.requestTimeout)]);
+    checkSignal(signal);
     const key = this.routing === "gateway" ? node ?? "seed" : endpoint;
     if (this.transports.get(key) && !this.transports.get(key).closed)
       return this.transports.get(key);
-    if (this.connecting.has(key)) return this.connecting.get(key);
-    signal = AbortSignal.any([this.life.signal, ...(signal ? [signal] : []), AbortSignal.timeout(this.requestTimeout)]);
+    // This caller can stop waiting without canceling another caller's dial.
+    if (this.connecting.has(key)) return waitForConnection(this.connecting.get(key), signal);
     const promise = (async () => {
       for (let backoff = 50; ; backoff = Math.min(backoff * 2, 1000)) {
         try { return await this.open(endpoint, { node, signal }); }

@@ -309,3 +309,37 @@ test("malformed native JSON after a failed upgrade is terminal", async () => {
     assert.equal(t.durability.get(BOOT), 7n);
   } finally { FakeWebSocket.failOpens = 0; await c.close(); }
 });
+
+test("a prefix fence can stop waiting for another caller's reconnect", () => alive(async () => {
+  for (const callerAbort of [true, false]) {
+    const { c, t } = await fixture(50);
+    t.durability.set(BOOT, 7n);
+    t.fail(new DOMException("socket lost", "AbortError"));
+    let finishConnect;
+    const shared = new Promise((resolve) => { finishConnect = resolve; });
+    const key = c.routing === "gateway" ? t.proxyNode ?? "seed" : t.endpoint;
+    c.connecting.set(key, shared);
+    const controller = new AbortController();
+    let outcome = "pending";
+    const pending = c.syncThrough(c.pendingMark(), { signal: controller.signal })
+      .then(() => { outcome = "success"; }, (error) => { outcome = error.name; });
+    if (callerAbort) controller.abort();
+    try {
+      await Promise.race([pending, new Promise((resolve) => setTimeout(resolve, 250))]);
+      assert.equal(outcome, callerAbort ? "AbortError" : "TimeoutError");
+      assert.equal(t.durability.get(BOOT), 7n);
+      assert.equal(c.connecting.get(key), shared);
+      // Stopping this waiter must not cancel the shared reconnect or a peer
+      // waiter whose own deadline still permits it to finish.
+      const peer = c.establish(t.endpoint);
+      const replacement = { request: async () => markReply() };
+      finishConnect(replacement);
+      assert.equal(await peer, replacement);
+    } finally {
+      finishConnect({ request: async () => markReply() });
+      await pending;
+      c.connecting.delete(key);
+      await c.close();
+    }
+  }
+}));
