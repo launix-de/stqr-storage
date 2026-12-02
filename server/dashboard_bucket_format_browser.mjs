@@ -57,6 +57,8 @@ try {
       ["", ...index.plugins.map((p) => p.format)].sort(),
     );
     await page.locator("#bucket-format").selectOption(format);
+    await page.locator("#bucket-pg").selectOption(cfg.groupID);
+    assert.equal(await page.locator("#bucket-replicas").inputValue(), "2");
   };
   for (const format of ["", "bd", "s3", "fs"]) {
     const name = "created-" + (format || "bare");
