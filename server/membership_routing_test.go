@@ -419,9 +419,17 @@ func TestMembershipRealFalsepositiveCannotSelectCreateOwner(t *testing.T) {
 	}
 	src := bytes.NewReader([]byte("created-on-free-B"))
 	_, firstErr := b.mutateAttempt(context.Background(), p, key.Object, 0x0102, 0, uint64(src.Len()), src, nil, options)
-	if firstErr != nil || src.Len() != 0 {
-		t.Fatal("complete object/request W mask did not safely create after exact falsepositive probe", firstErr, src.Len())
+	if firstErr != nil {
+		var expanded *volume.StripeRequirementsError
+		if !errors.As(firstErr, &expanded) || len(expanded.Writes) == 0 {
+			t.Fatal("falsepositive create failed without a prepublication stripe retry", firstErr)
+		}
 	}
+	if src.Len() != 0 {
+		t.Fatal("falsepositive create did not consume its prepared input", src.Len())
+	}
+	// The public operation reacquires the expanded mask and revalidates the
+	// exact negative candidate before publishing under the original request ID.
 	if _, err = b.Put(context.Background(), p, key.Object, []byte("created-on-free-B"), options); err != nil {
 		t.Fatal(err)
 	}

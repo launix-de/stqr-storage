@@ -20,7 +20,7 @@ import (
 func TestDaemonS3ExtendsAndReadsThroughEitherNode(t *testing.T) {
 	source, target := startAutomaticDaemonPair(t)
 	for _, n := range []*daemonTestNode{source, target} {
-		addTestVolume(t, n.node, "data", "hdd", 4<<20)
+		addTestVolume(t, n.node, "data", "hdd", 8<<20)
 	}
 	bucket, _ := createProtocolBucket(t, source.node, "cluster-s3")
 	user := bucketProtocolUser(t, source.node)
@@ -44,7 +44,7 @@ func TestDaemonS3ExtendsAndReadsThroughEitherNode(t *testing.T) {
 		t.Fatalf("global S3 key status %d: %q", status, body)
 	}
 	payload := bytes.Repeat([]byte{0x5c}, 1<<20)
-	for i := 0; i < 6; i++ {
+	for i := 0; i < 9; i++ {
 		path := fmt.Sprintf("/s3/cluster-s3/key-%d", i)
 		response := s3TestRequest(t, source.node, http.MethodPut, path, payload, nil)
 		if response.Code != 200 {
@@ -52,7 +52,7 @@ func TestDaemonS3ExtendsAndReadsThroughEitherNode(t *testing.T) {
 			t.Fatalf("S3 PUT %d: status=%d body=%s", i, response.Code, response.Body.String())
 		}
 	}
-	for i := 0; i < 6; i++ {
+	for i := 0; i < 9; i++ {
 		path := fmt.Sprintf("/s3/cluster-s3/key-%d", i)
 		response := s3TestRequest(t, target.node, http.MethodGet, path, nil, nil)
 		if response.Code != 200 || !bytes.Equal(response.Body.Bytes(), payload) {
@@ -63,7 +63,7 @@ func TestDaemonS3ExtendsAndReadsThroughEitherNode(t *testing.T) {
 	if response.Code != 200 {
 		t.Fatal("S3 global LIST", response.Code, response.Body.String())
 	}
-	for i := 0; i < 6; i++ {
+	for i := 0; i < 9; i++ {
 		if !strings.Contains(response.Body.String(), fmt.Sprintf("<Key>key-%d</Key>", i)) {
 			t.Fatal("S3 LIST omitted remote key", i)
 		}
@@ -83,10 +83,10 @@ func TestDaemonS3ExtendsAndReadsThroughEitherNode(t *testing.T) {
 		}
 		logical += local
 	}
-	if logical <= 4<<20 {
+	if logical <= 8<<20 {
 		t.Fatal("S3 test did not exceed a single node")
 	}
-	response = s3TestRequest(t, source.node, http.MethodPut, "/s3/cluster-s3/does-not-fit", bytes.Repeat([]byte{0x2a}, 2<<20), nil)
+	response = s3TestRequest(t, source.node, http.MethodPut, "/s3/cluster-s3/does-not-fit", bytes.Repeat([]byte{0x2a}, 8<<20), nil)
 	if response.Code != 507 {
 		t.Fatal("physical capacity failure lost its 507 status", response.Code, response.Body.String())
 	}
