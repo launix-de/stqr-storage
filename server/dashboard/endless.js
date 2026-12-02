@@ -40,11 +40,23 @@ export class EndlessList {
     container.append(this.sentinel);
     this.observer = new IntersectionObserver(
       (entries) => {
-        if (entries.some((e) => e.isIntersecting)) this.loadMore();
+        // Queued entries describe past geometry: rendering can already have
+        // moved the sentinel below the viewport before this callback runs.
+        if (entries.some((e) => e.isIntersecting) && this.nearViewport())
+          this.loadMore();
       },
       { root, rootMargin: "400px" },
     );
     this.observer.observe(this.sentinel);
+  }
+  nearViewport() {
+    if (this.destroyed || !this.visible()) return false;
+    const rect = this.sentinel.getBoundingClientRect(),
+      bounds = this.root?.getBoundingClientRect() ?? {
+        top: 0,
+        bottom: innerHeight,
+      };
+    return rect.top < bounds.bottom + 400 && rect.bottom >= bounds.top;
   }
   async reset(query = "") {
     if (this.destroyed) return;
@@ -140,13 +152,7 @@ export class EndlessList {
         if (!this.error && this.more)
           requestAnimationFrame(() => {
             if (epoch !== this.epoch || this.destroyed) return;
-            const rect = this.sentinel.getBoundingClientRect(),
-              bounds = this.root?.getBoundingClientRect() ?? {
-                top: 0,
-                bottom: innerHeight,
-              };
-            if (rect.top < bounds.bottom + 400 && rect.bottom >= bounds.top)
-              this.loadMore();
+            if (this.nearViewport()) this.loadMore();
           });
       }
     }
