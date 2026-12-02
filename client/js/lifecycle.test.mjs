@@ -343,3 +343,31 @@ test("a prefix fence can stop waiting for another caller's reconnect", () => ali
     }
   }
 }));
+
+test("a terminal connection fence retires its reported no-ACK cut", async () => {
+  const { c, t } = await fixture(2000);
+  const id = "a".repeat(32);
+  t.noAck.set(id, { oid: "b".repeat(64), error: null });
+  c.fenceRequest = async () => {
+    throw new StatusError(412, `request ${id} opcode 0118: volumes: precondition failed`, "c".repeat(32));
+  };
+  try {
+    await assert.rejects(c.sync(), (error) =>
+      error instanceof StatusError && error.status === 412 && error.requestId === id);
+    assert.equal(t.noAck.size, 0);
+    await c.sync();
+  } finally { await c.close(); }
+});
+
+test("an unadmitted connection fence preserves its uncertain no-ACK cut", async () => {
+  const { c, t } = await fixture(2000);
+  const id = "a".repeat(32);
+  t.noAck.set(id, { oid: "b".repeat(64), error: null });
+  c.fenceRequest = async () => {
+    throw new StatusError(412, "connection fence was not admitted", "c".repeat(32));
+  };
+  try {
+    await assert.rejects(c.sync(), { status: 412 });
+    assert(t.noAck.has(id));
+  } finally { await c.close(); }
+});

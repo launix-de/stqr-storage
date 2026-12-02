@@ -352,9 +352,14 @@ func testReplicaNodeReplacementQuota(t *testing.T, retireCredits bool) {
 			t.Fatal("unused credits allowed the retired node to write", err)
 		}
 	}
-	retry, err := primary.Append(ctx, actor, id, []byte("confirmed"), request)
-	if err != nil || retry != original {
-		t.Fatalf("handoff retry %+v %v", retry, err)
+	// The published PG version precedes asynchronous authority preparation.
+	// Model the normal retry contract with the ORIGINAL request identity; the
+	// returned result must still prove that handoff never reapplies the append.
+	retry := retryReplicaMutation(t, ctx, func() (volume.Result, error) {
+		return primary.Append(ctx, actor, id, []byte("confirmed"), request)
+	})
+	if retry != original {
+		t.Fatalf("handoff retry %+v, original %+v", retry, original)
 	}
 	growth := volume.Options{RequestID: volume.ID(client.NewRequestID())}
 	retryReplicaMutation(t, ctx, func() (volume.Result, error) {

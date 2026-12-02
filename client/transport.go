@@ -55,6 +55,7 @@ type pendingObject struct {
 	sent                     bool
 	uploadFinished           atomic.Bool
 	completed                atomic.Bool
+	terminalQueued           atomic.Bool
 	canceled                 bool
 	upload                   bool
 	streamMu                 sync.Mutex
@@ -125,6 +126,12 @@ func (t *objectTransport) fail(e error) {
 			}
 		}
 		for id, p := range t.pending {
+			// An admitted complete response precedes this transport failure.
+			// Its delivery worker owns the result and charged FIFO until it
+			// finishes or the caller cancels; EOF cannot replace that result.
+			if p.terminalQueued.Load() {
+				continue
+			}
 			t.dropPendingLocked(id)
 			p.reply <- wireReply{err: e}
 		}
@@ -449,6 +456,12 @@ func (t *objectTransport) queueReply(id ID, m Message) {
 	}
 	credit, budgetErr := reserveSDKMemory(budgetContext, receiveMemory, uint64(len(m.Body)+256), false)
 	if budgetErr == nil {
+		t.mu.Lock()
+		if t.pending[id] != p {
+			t.mu.Unlock()
+			credit.Release()
+			return
+		}
 		// The shared byte budget is the bound, not a scheduler-sensitive
 		// four-frame limit. One slow sink never blocks the socket reader.
 		queued := &queuedReply{message: m, credit: credit}
@@ -458,6 +471,10 @@ func (t *objectTransport) queueReply(id ID, m Message) {
 			p.messageTail.next = queued
 		}
 		p.messageTail = queued
+		if m.Kind == Response {
+			p.terminalQueued.Store(true)
+		}
+		t.mu.Unlock()
 		select {
 		case p.messageReady <- struct{}{}:
 		default:
@@ -513,7 +530,9 @@ func (t *objectTransport) requestReplies(ctx context.Context, id ID, p *pendingO
 		}
 		select {
 		case <-t.done:
-			return
+			if !p.terminalQueued.Load() {
+				return
+			}
 		default:
 		}
 		queued := p.popReply()
@@ -522,10 +541,12 @@ func (t *objectTransport) requestReplies(ctx context.Context, id ID, p *pendingO
 			case <-ctx.Done():
 				return
 			case <-t.done:
-				return
+				if !p.terminalQueued.Load() {
+					return
+				}
 			case <-p.messageReady:
-				continue
 			}
+			continue
 		}
 		m := queued.message
 		if m.Kind == Push {

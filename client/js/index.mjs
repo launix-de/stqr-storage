@@ -1284,6 +1284,18 @@ export class Client {
       reply = await this.fenceRequest(t, OP.CONNECTION_SYNC, new Uint8Array(), o,
         () => !cut.some((id) => t.noAck.get(id)?.error));
     } catch (error) {
+      // A server-reported no-ACK failure is returned only after the captured
+      // connection cut has finished. Retire that cut even if its individual
+      // error response arrives after the fence response.
+      const reported = error instanceof StatusError && error.status !== 503
+        ? /^request ([0-9a-f]{32}) opcode 0118: (.*)$/.exec(error.message)
+        : null;
+      if (reported && cut.includes(reported[1])) {
+        const prior = t.noAck.get(reported[1])?.error;
+        for (const id of cut) t.noAck.delete(id);
+        throw prior instanceof StatusError && prior.status === error.status
+          ? prior : new StatusError(error.status, reported[2], reported[1], error.headers);
+      }
       const prior = cut.map((id) => t.noAck.get(id)?.error).find(Boolean);
       for (const id of cut) if (t.noAck.get(id)?.error) t.noAck.delete(id);
       throw prior ?? error;
