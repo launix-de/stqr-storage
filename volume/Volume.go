@@ -515,8 +515,7 @@ func (v *Volume) SetGuaranteedReserve(n uint64) error {
 	if v.guaranteed == n {
 		err := v.check(false)
 		if err == nil {
-			free := v.sb.FreeBytes - min(v.sb.FreeBytes, v.writebackReservePhysicalLocked())
-			if n > free || v.inFlightReserved > free-n {
+			if !v.reserveFitsLocked(n, v.inFlightReserved) {
 				err = ErrFull
 			}
 		}
@@ -529,8 +528,7 @@ func (v *Volume) SetGuaranteedReserve(n uint64) error {
 	if e := v.check(false); e != nil {
 		return e
 	}
-	free := v.sb.FreeBytes - min(v.sb.FreeBytes, v.writebackReservePhysicalLocked())
-	if n > free || v.inFlightReserved > free-n {
+	if !v.reserveFitsLocked(n, v.inFlightReserved) {
 		return ErrFull
 	}
 	v.guaranteed = n
@@ -547,8 +545,7 @@ func (v *Volume) SetInFlightReserve(n uint64) error {
 	if err := v.check(false); err != nil {
 		return err
 	}
-	free := v.sb.FreeBytes - min(v.sb.FreeBytes, v.writebackReservePhysicalLocked())
-	if n > free || v.guaranteed > free-n {
+	if !v.reserveFitsLocked(v.guaranteed, n) {
 		return ErrFull
 	}
 	v.inFlightReserved = n
@@ -558,8 +555,9 @@ func (v *Volume) Stats() Stats {
 	v.mu.RLock()
 	defer v.mu.RUnlock()
 	s := v.sb
-	admit := v.admissionFreePhysicalLocked()
-	return Stats{IO: v.ioStatsLocked(), Identity: s.Identity, Generation: s.Generation, Objects: s.Objects, LogicalBytes: s.LogicalBytes, CapacityPhysical: s.Identity.Size, AllocatedPhysical: s.MetadataBytes + s.PayloadBytes, MetadataPhysical: s.MetadataBytes, DataPhysical: s.PayloadBytes, ArenaUnusedPhysical: s.ArenaUnused, OperatingReservePhysical: scratchPages*PageSize + v.writebackReservePhysicalLocked(), GuaranteedRemainingPhysical: v.guaranteed, InFlightReservedPhysical: v.inFlightReserved, AdmissionFreePhysical: admit}
+	pending := v.nativeReserve.snapshot()
+	admit := v.admissionFreeWithPendingLocked(pending)
+	return Stats{IO: v.ioStatsLocked(), Identity: s.Identity, Generation: s.Generation, Objects: s.Objects, LogicalBytes: s.LogicalBytes, CapacityPhysical: s.Identity.Size, AllocatedPhysical: s.MetadataBytes + s.PayloadBytes, MetadataPhysical: s.MetadataBytes, DataPhysical: s.PayloadBytes, ArenaUnusedPhysical: s.ArenaUnused, OperatingReservePhysical: scratchPages*PageSize + v.writebackReservePhysicalLocked(), GuaranteedRemainingPhysical: v.guaranteed, InFlightReservedPhysical: v.inFlightReserved + pending.uncovered(v.guaranteed, v.inFlightReserved), AdmissionFreePhysical: admit}
 }
 func (v *Volume) SetCacheLimits(entries int, bytes uint64) {
 	v.mu.Lock()

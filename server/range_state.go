@@ -509,13 +509,14 @@ func (r *rangeManager) reserve(p rangePlan, sourceBoot ...client.ID) error {
 		if err := store.SetGuaranteedReserve(subtractCapacity(stats.GuaranteedRemainingPhysical, discount)); err != nil {
 			return err
 		}
-		if err := store.SetInFlightReserve(addCapacity(stats.InFlightReservedPhysical, p.Physical)); err != nil {
+		importReserveBefore := store.ImportReservedPhysical()
+		if err := store.SetInFlightReserve(addCapacity(importReserveBefore, p.Physical)); err != nil {
 			_ = store.SetGuaranteedReserve(stats.GuaranteedRemainingPhysical)
 			return err
 		}
 		_, err = r.persist(rangeReserved, rangeEvent{ID: id, Plan: wire, SourceBoot: boot})
 		if err != nil {
-			_ = store.SetInFlightReserve(stats.InFlightReservedPhysical)
+			_ = store.SetInFlightReserve(importReserveBefore)
 			_ = store.SetGuaranteedReserve(stats.GuaranteedRemainingPhysical)
 		}
 		return err
@@ -758,7 +759,7 @@ func (r *rangeManager) commitAuthorityAttempt(c rangeCommit, force *controlClaim
 			store, _ = r.destination(txn.plan)
 			budget = txn.remaining
 			if store != nil {
-				before = store.Stats().InFlightReservedPhysical
+				before = store.ImportReservedPhysical()
 			}
 		}
 		r.mu.Unlock()

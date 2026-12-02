@@ -183,7 +183,16 @@ func (b *Bucket) selectVolumeProof(d BucketDescription, key volume.Key, request 
 func (b *Bucket) selectVolumeProofTry(d BucketDescription, key volume.Key, request volume.ID, create bool, proof *cohortMembershipProof) (*volume.Volume, volume.Info, bool, error) {
 	return b.selectVolumeProofMode(d, key, request, create, proof, true)
 }
-func (b *Bucket) selectVolumeProofMode(d BucketDescription, key volume.Key, request volume.ID, create bool, proof *cohortMembershipProof, nonblocking bool) (*volume.Volume, volume.Info, bool, error) {
+func (b *Bucket) selectVolumeProofMode(d BucketDescription, key volume.Key, request volume.ID, create bool, proof *cohortMembershipProof, nonblocking bool) (outVolume *volume.Volume, outInfo volume.Info, outFound bool, outErr error) {
+	// Try-open handles may encounter a later short metadata collision during
+	// receipt/shadow/generation lookup. Return it to the outer admission owner,
+	// which releases its complete mask before waiting and selecting again.
+	defer func() {
+		var busy *volume.AdmissionBusyError
+		if errors.As(outErr, &busy) {
+			outErr = &metadataAdmissionWait{busy.Volume()}
+		}
+	}()
 	if proof != nil && !proof.protected(b, key, request) {
 		if proof.guard != nil {
 			return nil, volume.Info{}, false, fail(503, "membership admission changed; retry")

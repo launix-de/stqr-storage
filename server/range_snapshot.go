@@ -356,7 +356,7 @@ func (r *rangeManager) receiveSnapshot(m client.Message, actor client.ID, force 
 		}
 		defer end()
 		r.server.opMu.Lock()
-		reservedBefore := store.Stats().InFlightReservedPhysical
+		reservedBefore := store.ImportReservedPhysical()
 		allowance, err := r.allowance(t, force)
 		if err != nil {
 			r.server.opMu.Unlock()
@@ -432,7 +432,7 @@ func (r *rangeManager) receiveSnapshot(m client.Message, actor client.ID, force 
 				defer end()
 				r.server.opMu.Lock()
 				defer r.server.opMu.Unlock()
-				before := store.Stats().InFlightReservedPhysical
+				before := store.ImportReservedPhysical()
 				allowance, err := r.allowance(t, force)
 				if err != nil {
 					return err

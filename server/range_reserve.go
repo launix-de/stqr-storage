@@ -25,7 +25,7 @@ func (r *rangeManager) allowance(t *rangeTxn, force ...*controlClaim) (uint64, e
 // physical reserve consumption with the import; this mirrors the exact delta
 // into the participant's working state without a per-object control log entry.
 func (r *rangeManager) consumed(t *rangeTxn, store *volume.Volume, before uint64) {
-	after := store.Stats().InFlightReservedPhysical
+	after := store.ImportReservedPhysical()
 	if after >= before {
 		return
 	}

@@ -9,7 +9,28 @@ func (v *Volume) AdmissionFreePhysical() uint64 {
 	defer v.mu.RUnlock()
 	return v.admissionFreePhysicalLocked()
 }
+
+// ImportReservedPhysical returns only the control protocol's outstanding import
+// reserve. Stats.InFlightReservedPhysical additionally includes private payload
+// claims, which must not be reinstalled or debited as a range import budget.
+func (v *Volume) ImportReservedPhysical() uint64 {
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	return v.inFlightReserved
+}
+
 func (v *Volume) admissionFreePhysicalLocked() uint64 {
+	return v.admissionFreeWithPendingLocked(v.nativeReserve.snapshot())
+}
+func (v *Volume) admissionFreeWithPendingLocked(pending nativeReserveSnapshot) uint64 {
+	free := v.unclaimedAdmissionFreePhysicalLocked()
+	return free - min(free, pending.uncovered(v.guaranteed, v.inFlightReserved))
+}
+
+// Native claims use this baseline; their book subtracts outstanding claims
+// atomically while classifying their funding. External observers use the
+// projection above, which also includes those pending claims.
+func (v *Volume) unclaimedAdmissionFreePhysicalLocked() uint64 {
 	free := v.sb.FreeBytes
 	extra := v.writebackReservePhysicalLocked()
 	if extra >= free {
@@ -52,4 +73,19 @@ func (v *Volume) fenceReservePhysicalLocked() uint64 {
 		}
 	}
 	return total
+}
+
+// Installing a public reserve cannot spend an already admitted private claim.
+// A smaller reserve is legal: still-live protected claims retain their bytes as
+// uncovered private reservations until publication/abort releases the lease.
+func (v *Volume) reserveFitsLocked(guarantee, flight uint64) bool {
+	free := v.sb.FreeBytes - min(v.sb.FreeBytes, v.writebackReservePhysicalLocked())
+	pending := v.nativeReserve.snapshot()
+	for _, n := range []uint64{pending.common, max(guarantee, pending.guaranteed), max(flight, pending.inFlight)} {
+		if n > free {
+			return false
+		}
+		free -= n
+	}
+	return true
 }
