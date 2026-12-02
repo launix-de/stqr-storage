@@ -90,28 +90,9 @@ func (r *PayloadReservation) ReadBodyAt(dst []byte, offset int64) (int, error) {
 }
 func (r *PayloadReservation) readSpans(dst []byte, offset uint64, spans []dataSpan) error {
 	shadow := &Volume{dev: &meteredIO{VolumeIO: reservedReadIO{VolumeIO: r.v.dev, r: r}}, limit: r.limit}
-	done := uint64(0)
-	for _, span := range spans {
-		if offset >= span.Offset+span.Length {
-			continue
-		}
-		if offset < span.Offset {
-			return ErrCorrupt
-		}
-		n := min(uint64(len(dst))-done, span.Length-(offset-span.Offset))
-		if err := shadow.readSpan(span, dst[done:done+n], offset-span.Offset); err != nil {
-			return err
-		}
-		offset += n
-		done += n
-		if done == uint64(len(dst)) {
-			return nil
-		}
-	}
-	if len(dst) == 0 {
-		return nil
-	}
-	return io.ErrUnexpectedEOF
+	shadow.memoryBudget.Store(r.budget)
+	_, err := shadow.readObjectViewAt(&object{Info: Info{Length: r.bodyLength}, Spans: spans}, dst, offset)
+	return err
 }
 func (r *PayloadReservation) sealBodyLocked() error {
 	if r.bodySealed {
@@ -206,18 +187,11 @@ func (r *PayloadReservation) SetPrefix(prefix []byte, opts Options) error {
 	h := fingerprint(opPut, r.key, 0, r.length, opts, nil)
 	h.Write(prefix)
 	shadow := &Volume{dev: &meteredIO{VolumeIO: reservedReadIO{VolumeIO: r.v.dev, r: r}}, limit: r.limit}
+	shadow.memoryBudget.Store(r.budget)
 	bodyObject := &object{Info: Info{Length: r.bodyLength}, Spans: r.bodySpans}
-	for off := uint64(0); off < r.bodyLength; {
-		n := min(r.bodyLength-off, uint64(BlockSize))
-		view, err := shadow.objectReadView(bodyObject, off, n)
-		if err != nil {
-			r.failed = err
-			return err
-		}
-		if _, err = view.WriteTo(h); err != nil {
-			return err
-		}
-		off += n
+	if err := shadow.hashObjectViews(h, bodyObject); err != nil {
+		r.failed = err
+		return err
 	}
 	r.hash = h
 	return nil

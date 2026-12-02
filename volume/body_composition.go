@@ -150,14 +150,28 @@ func (r *PayloadReservation) hashCompositionLocked(h hash.Hash) error {
 	// prior.mu is already held, so route old reads through its immutable resolver
 	// directly rather than recursively taking the pin's lifetime mutex.
 	shadow := &Volume{dev: &meteredIO{VolumeIO: compositionReadIO{VolumeIO: r.v.dev, r: r}}, limit: r.limit}
+	shadow.memoryBudget.Store(r.budget)
 	object := &object{Info: Info{Length: r.length}, Spans: r.spans}
-	for offset := uint64(0); offset < r.length; {
-		n := min(r.length-offset, uint64(BlockSize))
-		view, err := shadow.objectReadView(object, offset, n)
+	return shadow.hashObjectViews(h, object)
+}
+
+// Reservation hashing borrows the same bounded views as ordinary reads and
+// must fund decoder/output workspace before touching each payload chunk.
+func (v *Volume) hashObjectViews(h hash.Hash, object *object) error {
+	for offset := uint64(0); offset < object.Info.Length; {
+		n := min(object.Info.Length-offset, uint64(BlockSize))
+		credit, err := v.reserveReadView(object, offset, n)
 		if err != nil {
 			return err
 		}
-		if _, err = view.WriteTo(h); err != nil {
+		view, err := v.objectReadView(object, offset, n)
+		if err == nil {
+			_, err = view.WriteTo(h)
+		}
+		if credit != nil {
+			credit.Release()
+		}
+		if err != nil {
 			return err
 		}
 		offset += n
