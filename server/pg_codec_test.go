@@ -4,6 +4,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"errors"
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
 	"testing"
@@ -50,6 +51,30 @@ func TestPGReplicaCodecUsesLocalGeneration(t *testing.T) {
 		}
 	}
 	awaitPGVersion(t, source.node, group, 2)
+	// A published PG version is not a per-volume authority receipt. Exercise
+	// that separate readiness phase while the worker is excluded from staging.
+	source.node.opMu.Lock()
+	source.node.dirtyVolumeAuthority()
+	pending := source.node.checkObjectAuthorityReady(volume.Key{Bucket: b.ID(), Object: id})
+	source.node.opMu.Unlock()
+	if statusOf(pending) != 503 {
+		t.Fatal("fixture did not expose unpublished authority image", pending)
+	}
+	for {
+		source.node.opMu.Lock()
+		err := source.node.ensureVolumeAuthorityLocked()
+		source.node.opMu.Unlock()
+		var wait *authorityWait
+		if !errors.As(err, &wait) {
+			if err != nil {
+				t.Fatal("codec authority readiness", err)
+			}
+			break
+		}
+		if err = wait.wait(ctx); err != nil {
+			t.Fatal("codec authority receipt", err)
+		}
+	}
 	if _, err := b.PutRange(ctx, userPrincipal(t, source.node), id, 3, []byte("new"), volume.Options{RequestID: volume.ID(client.NewRequestID())}); err != nil {
 		t.Fatal("writes did not resume", err)
 	}

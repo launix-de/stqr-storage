@@ -9,6 +9,8 @@ import (
 	"errors"
 	"io"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -124,70 +126,164 @@ func awaitParallel(t *testing.T, done <-chan error) {
 	}
 }
 
+// Keep placement prefixes while selecting a shared-pool slot explicitly.
+func parallelObjectAtStripe(bucket volume.ID, object volume.ObjectID, slot stripelock.Index) volume.ObjectID {
+	binary.BigEndian.PutUint64(object[24:], binary.BigEndian.Uint64(bucket[8:])^uint64(slot))
+	return object
+}
+
+// Probe complete masks one at a time: holding both probes would itself block
+// on a legitimate alias. Shared identity readers are harmless, but neither
+// selected object/request writer may alias any initial identity requirement.
+func parallelDisjointObjects(t *testing.T, a, b *Bucket, p principal, first, other volume.ObjectID) (volume.ObjectID, volume.ObjectID) {
+	t.Helper()
+	var occupied [stripelock.Count]bool
+	for _, item := range []struct {
+		bucket *Bucket
+		object volume.ObjectID
+	}{{a, first}, {b, other}} {
+		options := quotaStripeOptions(item.bucket.ID(), item.object)
+		admission, err := acquireObjectAdmission(context.Background(), item.bucket, p, item.object, options.RequestID, true, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := range occupied {
+			occupied[i] = occupied[i] || admission.guard.Covers(stripelock.Index(i), false)
+		}
+		admission.Close()
+	}
+	var slots []stripelock.Index
+	for i, used := range occupied {
+		if !used {
+			slots = append(slots, stripelock.Index(i))
+			if len(slots) == 2 {
+				break
+			}
+		}
+	}
+	if len(slots) != 2 {
+		t.Fatal("no disjoint admission slots")
+	}
+	return parallelObjectAtStripe(a.ID(), first, slots[0]), parallelObjectAtStripe(b.ID(), other, slots[1])
+}
+
+//go:noinline
+func parallelAdmissionOtherProbe(b *Bucket, p principal, object volume.ObjectID, done chan<- error) {
+	_, err := b.Put(context.Background(), p, object, []byte("parallel B"), quotaStripeOptions(b.ID(), object))
+	done <- err
+}
+
+func waitParallelAdmissionCollision(t *testing.T, done <-chan error) {
+	t.Helper()
+	stack := make([]byte, 1<<20)
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		n := runtime.Stack(stack, true)
+		if n == len(stack) {
+			stack = make([]byte, len(stack)*2)
+			continue
+		}
+		for _, frame := range strings.Split(string(stack[:n]), "\n\n") {
+			if strings.Contains(frame, "parallelAdmissionOtherProbe") && strings.Contains(frame, "stripelock.Acquire") {
+				return
+			}
+		}
+		select {
+		case err := <-done:
+			t.Fatal("colliding operation crossed publisher", err)
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("colliding operation did not reach actual stripe wait")
+		}
+		runtime.Gosched()
+	}
+}
+
 func TestParallelAdmissionIndependentVolumesFiniteLogicalQuota(t *testing.T) {
 	for _, same := range []bool{false, true} {
-		t.Run(map[bool]string{false: "different-buckets", true: "same-bucket"}[same], func(t *testing.T) {
-			s, a, b, va, vb := parallelAdmissionFixture(t, same, "logical", 16<<30)
-			p := quotaPrincipal(t, s)
-			gate := &parallelPayloadGate{Reader: bytes.NewReader([]byte("staged payload")), entered: make(chan struct{}), release: make(chan struct{})}
-			var once sync.Once
-			release := func() { once.Do(func() { close(gate.release) }) }
-			defer release()
-			beforeA, beforeB := va.IOStats(), vb.IOStats()
-			first := make(chan error, 1)
-			go func() {
-				_, err := a.mutateUnmetered(context.Background(), p, quotaSpreadID(2), 0x0102, 0, 14, gate, nil, quotaStripeOptions(a.ID(), quotaSpreadID(2)))
-				first <- err
-			}()
-			select {
-			case <-gate.entered:
-			case <-time.After(3 * time.Second):
-				t.Fatal("A did not reach its payload phase")
-			}
-			other := make(chan error, 1)
-			go func() {
-				_, err := b.Put(context.Background(), p, quotaSpreadID(130), []byte("parallel B"), quotaStripeOptions(b.ID(), quotaSpreadID(130)))
-				other <- err
-			}()
-			awaitParallel(t, other)
-			got, _, err := b.Get(context.Background(), p, quotaSpreadID(130))
-			if err != nil || string(got) != "parallel B" {
-				t.Fatal(got, err)
-			}
-			// Administrative state and new range binding retain the affected bucket
-			// identity barrier, so they cannot invalidate A's admitted authority.
-			admin := make(chan struct{})
-			go func() { id := a.ID(); g := stripelock.Lock(stripelock.Identity(id[:])); g.Close(); close(admin) }()
-			select {
-			case <-admin:
-				t.Fatal("admin barrier passed a live publisher")
-			case <-time.After(20 * time.Millisecond):
-			}
-			release()
-			awaitParallel(t, first)
-			select {
-			case <-admin:
-			case <-time.After(3 * time.Second):
-				t.Fatal("admin did not resume")
-			}
-			if va.IOStats().SyncOps != beforeA.SyncOps || vb.IOStats().SyncOps != beforeB.SyncOps {
-				t.Fatal("accepted burst started a physical Sync")
-			}
-			for _, bucket := range []*Bucket{a, b} {
-				bucket.usage.mu.Lock()
-				active, reserved := bucket.usage.activeAdmissions, bucket.usage.reservedGrowth
-				bucket.usage.mu.Unlock()
-				if active != 0 || reserved != 0 {
-					t.Fatal("logical reservations leaked", active, reserved)
-				}
-			}
-			s.parallelQuota.mu.Lock()
-			slots, physical := len(s.parallelQuota.slots), len(s.parallelQuota.physical)
-			s.parallelQuota.mu.Unlock()
-			if slots != 0 || physical != 0 {
-				t.Fatal("physical reservations leaked", slots, physical)
-			}
-		})
+		t.Run(map[bool]string{false: "different-buckets", true: "same-bucket"}[same], func(t *testing.T) { parallelAdmissionIndependentVolumesCase(t, same, false) })
+	}
+}
+func TestParallelAdmissionIdentityCollisionSerializes(t *testing.T) {
+	parallelAdmissionIndependentVolumesCase(t, false, true)
+}
+func parallelAdmissionIndependentVolumesCase(t *testing.T, same, collision bool) {
+	s, a, b, va, vb := parallelAdmissionFixture(t, same, "logical", 16<<30)
+	p := quotaPrincipal(t, s)
+	firstID, otherID := quotaSpreadID(2), quotaSpreadID(130)
+	if collision {
+		bucketID := b.ID()
+		firstID = parallelObjectAtStripe(a.ID(), firstID, stripelock.Identity(bucketID[:]))
+	} else {
+		firstID, otherID = parallelDisjointObjects(t, a, b, p, firstID, otherID)
+	}
+	gate := &parallelPayloadGate{Reader: bytes.NewReader([]byte("staged payload")), entered: make(chan struct{}), release: make(chan struct{})}
+	var once sync.Once
+	release := func() { once.Do(func() { close(gate.release) }) }
+	defer release()
+	beforeA, beforeB := va.IOStats(), vb.IOStats()
+	first := make(chan error, 1)
+	go func() {
+		_, err := a.mutateUnmetered(context.Background(), p, firstID, 0x0102, 0, 14, gate, nil, quotaStripeOptions(a.ID(), firstID))
+		first <- err
+	}()
+	select {
+	case <-gate.entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("A did not reach its payload phase")
+	}
+	other := make(chan error, 1)
+	go parallelAdmissionOtherProbe(b, p, otherID, other)
+	checkOther := func() {
+		t.Helper()
+		got, _, err := b.Get(context.Background(), p, otherID)
+		if err != nil || string(got) != "parallel B" {
+			t.Fatal(got, err)
+		}
+	}
+	if collision {
+		waitParallelAdmissionCollision(t, other)
+	} else {
+		awaitParallel(t, other)
+		checkOther() // The unrelated write AND read finish while A is paused.
+	}
+	// Administrative state and new range binding retain the affected bucket
+	// identity barrier, so they cannot invalidate A's admitted authority.
+	admin := make(chan struct{})
+	go func() { id := a.ID(); g := stripelock.Lock(stripelock.Identity(id[:])); g.Close(); close(admin) }()
+	select {
+	case <-admin:
+		t.Fatal("admin barrier passed a live publisher")
+	case <-time.After(20 * time.Millisecond):
+	}
+	release()
+	awaitParallel(t, first)
+	if collision {
+		awaitParallel(t, other)
+		checkOther()
+	}
+	select {
+	case <-admin:
+	case <-time.After(3 * time.Second):
+		t.Fatal("admin did not resume")
+	}
+	if va.IOStats().SyncOps != beforeA.SyncOps || vb.IOStats().SyncOps != beforeB.SyncOps {
+		t.Fatal("accepted burst started a physical Sync")
+	}
+	for _, bucket := range []*Bucket{a, b} {
+		bucket.usage.mu.Lock()
+		active, reserved := bucket.usage.activeAdmissions, bucket.usage.reservedGrowth
+		bucket.usage.mu.Unlock()
+		if active != 0 || reserved != 0 {
+			t.Fatal("logical reservations leaked", active, reserved)
+		}
+	}
+	s.parallelQuota.mu.Lock()
+	slots, physical := len(s.parallelQuota.slots), len(s.parallelQuota.physical)
+	s.parallelQuota.mu.Unlock()
+	if slots != 0 || physical != 0 {
+		t.Fatal("physical reservations leaked", slots, physical)
 	}
 }
 
