@@ -573,6 +573,13 @@ func (c *Client) do(ctx context.Context, opcode uint16, body []byte, id RequestI
 				return r, nil
 			}
 			e = er
+			// A local reply-admission failure can happen after publication.
+			// Preserve its request identity before classifying the wrapped
+			// budget error as ordinary pre-dispatch backpressure.
+			var receive *incomingTransferError
+			if errors.As(e, &receive) {
+				return wireReply{}, receive.outcome(id, mutation)
+			}
 			if !mutation {
 				if partial := partialStreamError(ctx, e); partial != nil {
 					return wireReply{}, partial
