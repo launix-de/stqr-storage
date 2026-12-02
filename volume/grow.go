@@ -168,7 +168,9 @@ func (v *Volume) Shrink(sizeBytes int64) error {
 		return err
 	}
 	// Reject unsupported/growing/no-op requests before any compaction I/O.
-	v.mu.RLock()
+	// Write admission can wait on prepareCond, whose locker is v.mu's
+	// exclusive mode even though the preflight only inspects metadata.
+	v.mu.Lock()
 	err = v.check(true)
 	current := v.sb.Identity.Size
 	if err == nil && uint64(n) > current {
@@ -188,7 +190,7 @@ func (v *Volume) Shrink(sizeBytes int64) error {
 			err = ErrUnsupported
 		}
 	}
-	v.mu.RUnlock()
+	v.mu.Unlock()
 	if err != nil {
 		return err
 	}
