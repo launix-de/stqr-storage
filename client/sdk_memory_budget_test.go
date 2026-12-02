@@ -5,10 +5,16 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"github.com/launix-de/stqr-storage/internal/memorybudget"
 	"io"
+	"net"
+	"net/http"
+	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/gorilla/websocket"
+	"github.com/launix-de/stqr-storage/internal/memorybudget"
 )
 
 func TestCompatibilityMemoryAdmissionPrecedesSourceConsumption(t *testing.T) {
@@ -234,6 +240,7 @@ func TestDialRetainsEmbeddingBudgetForSubsequentOperations(t *testing.T) {
 		t.Fatal(e)
 	}
 	defer c.Close()
+	beforeClass, _ := compatibilityMemory.Usage()
 	node.SetLimit(0)
 	_, e = c.PutFrom(context.Background(), ObjectID{62}, failingReader{}, 1024, PutOptions{})
 	if !errors.Is(e, ErrWouldBlock) {
@@ -242,9 +249,132 @@ func TestDialRetainsEmbeddingBudgetForSubsequentOperations(t *testing.T) {
 	if peer.nativeHeaders.Load() != 0 {
 		t.Fatal("node budget rejected after submitting mutation")
 	}
+	if afterClass, _ := compatibilityMemory.Usage(); afterClass != beforeClass {
+		t.Fatal("failed node admission retained class credit", beforeClass, afterClass)
+	}
+	// The HELLO writer may still be returning from WriteMessage after its
+	// response reached Dial. Keep that in-flight frame charged until it returns;
+	// Close joins the socket workers and establishes the exact zero-use boundary.
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
 	used, _ := node.Usage()
 	if used != 0 {
-		t.Fatalf("failed node admission retained bytes: %d", used)
+		t.Fatalf("failed node admission retained bytes after Close: %d", used)
+	}
+}
+
+// sdkPostWriteConn makes the legal scheduling gap deterministic: the peer has
+// received the frame, while the client's WriteMessage still owns its buffers.
+type sdkPostWriteConn struct {
+	net.Conn
+	armed            bool
+	entered, release chan struct{}
+	unblock          sync.Once
+}
+
+func (c *sdkPostWriteConn) Write(b []byte) (int, error) {
+	n, err := c.Conn.Write(b)
+	if c.armed && err == nil && n == len(b) {
+		c.armed = false
+		close(c.entered)
+		<-c.release
+	}
+	return n, err
+}
+func (c *sdkPostWriteConn) resume() { c.unblock.Do(func() { close(c.release) }) }
+
+func TestSDKHandshakeWireCreditLivesUntilWriterReturns(t *testing.T) {
+	node := memorybudget.New(8 << 20)
+	peer, host := newWirePeer(t)
+	ctx, cancel := context.WithTimeout(WithMemoryBudget(context.Background(), node), 3*time.Second)
+	defer cancel()
+	gate := &sdkPostWriteConn{entered: make(chan struct{}), release: make(chan struct{})}
+	dialer := websocket.Dialer{Subprotocols: []string{"stqr.v2"}, NetDialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+		conn, err := (&net.Dialer{}).DialContext(ctx, network, address)
+		if err != nil {
+			return nil, err
+		}
+		gate.Conn = conn
+		return gate, nil
+	}}
+	request := &http.Request{Header: make(http.Header)}
+	request.SetBasicAuth("user", "credential")
+	request.Header.Set(BucketHeader, peer.bucket.String())
+	request.Header.Set(FormatHeader, "fs")
+	conn, _, err := dialer.DialContext(ctx, strings.Replace(host.URL, "http://", "ws://", 1)+"/api/ws", request.Header)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gate.armed = true // HTTP upgrade has completed; only the transport writer follows.
+	life, stop := context.WithCancel(context.Background())
+	c := &Client{memory: node, bucket: peer.bucket, done: make(chan struct{}), life: life, cancel: stop}
+	transport := newObjectTransport(conn, c)
+	c.transport = transport
+	hello := Encoder{}
+	hello.U16(2)
+	hello.U16(2)
+	hello.U64(CapabilityDurability | CapabilityObjectReferences | CapabilityConnectionSync | CapabilityAcceptedReferences | CapabilityAcceptedStreams | CapabilityResumableLease | CapabilityDigestTrailer)
+	hello.Text("stqr-go")
+	type result struct {
+		reply wireReply
+		err   error
+	}
+	done := make(chan result, 1)
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		r, err := transport.roundTrip(ctx, Message{Kind: Request, Opcode: Hello, ID: NewRequestID(), Body: hello.B}, false, nil)
+		done <- result{r, err}
+	}()
+	defer func() {
+		gate.resume()
+		c.Close()
+		<-finished
+		select {
+		case leftover := <-done:
+			leftover.reply.close()
+		default:
+		}
+	}()
+	select {
+	case <-gate.entered:
+	case <-ctx.Done():
+		t.Fatal("writer did not reach post-write gate", ctx.Err())
+	}
+	select {
+	case result := <-done:
+		if result.err != nil {
+			t.Fatal(result.err)
+		}
+		if result.reply.status != 200 {
+			result.reply.close()
+			t.Fatal("HELLO status", result.reply.status)
+		}
+		result.reply.close()
+	case <-ctx.Done():
+		t.Fatal("reply waited for writer retirement", ctx.Err())
+	}
+	want := uint64(2 * (len(hello.B) + 64))
+	if used, _ := node.Usage(); used != want || want != 168 {
+		t.Fatal("in-flight HELLO wire is not charged", used, want)
+	}
+	node.SetLimit(0)
+	if _, err := c.PutFrom(context.Background(), ObjectID{62}, failingReader{}, 1024, PutOptions{}); !errors.Is(err, ErrWouldBlock) {
+		t.Fatal("pressure escaped before source consumption", err)
+	}
+	if used, _ := node.Usage(); used != want || peer.nativeHeaders.Load() != 0 {
+		t.Fatal("rejected operation changed paid frame or reached peer", used, want, peer.nativeHeaders.Load())
+	}
+	gate.resume()
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if used, _ := node.Usage(); used != 0 {
+		t.Fatal("Close retained retired frame credit", used)
+	}
+	if peer.fences.Load() != 0 {
+		t.Fatal("Close implicitly synced")
 	}
 }
 
