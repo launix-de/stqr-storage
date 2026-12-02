@@ -178,12 +178,15 @@ func (b *Bucket) selectVolume(d BucketDescription, key volume.Key, request volum
 	return b.selectVolumeProof(d, key, request, create, nil)
 }
 func (b *Bucket) selectVolumeProof(d BucketDescription, key volume.Key, request volume.ID, create bool, proof *cohortMembershipProof) (*volume.Volume, volume.Info, bool, error) {
-	return b.selectVolumeProofMode(d, key, request, create, proof, false)
+	return b.selectVolumeProofMode(d, key, request, create, proof, false, nil)
 }
 func (b *Bucket) selectVolumeProofTry(d BucketDescription, key volume.Key, request volume.ID, create bool, proof *cohortMembershipProof) (*volume.Volume, volume.Info, bool, error) {
-	return b.selectVolumeProofMode(d, key, request, create, proof, true)
+	return b.selectVolumeProofMode(d, key, request, create, proof, true, nil)
 }
-func (b *Bucket) selectVolumeProofMode(d BucketDescription, key volume.Key, request volume.ID, create bool, proof *cohortMembershipProof, nonblocking bool) (outVolume *volume.Volume, outInfo volume.Info, outFound bool, outErr error) {
+func (b *Bucket) selectMutationVolumeProofTry(d BucketDescription, key volume.Key, request volume.ID, proof *cohortMembershipProof, reserved *volume.Volume) (*volume.Volume, volume.Info, bool, error) {
+	return b.selectVolumeProofMode(d, key, request, true, proof, true, reserved)
+}
+func (b *Bucket) selectVolumeProofMode(d BucketDescription, key volume.Key, request volume.ID, create bool, proof *cohortMembershipProof, nonblocking bool, reserved *volume.Volume) (outVolume *volume.Volume, outInfo volume.Info, outFound bool, outErr error) {
 	// Try-open handles may encounter a later short metadata collision during
 	// receipt/shadow/generation lookup. Return it to the outer admission owner,
 	// which releases its complete mask before waiting and selecting again.
@@ -319,6 +322,42 @@ func (b *Bucket) selectVolumeProofMode(d BucketDescription, key volume.Key, requ
 	}
 	if !create {
 		return nil, latest, false, volume.ErrNotFound
+	}
+	if reserved != nil {
+		// A private final allocation is already funded on this volume. Its own
+		// claim lowers AdmissionFreePhysical, so ranking again can otherwise
+		// alternate owners forever. Existing objects/receipts above still win.
+		// Preference grants no placement authority: require the exact current
+		// cohort and managed instance, class and active state. A later native
+		// publication still validates the reservation and metadata/quota budget.
+		eligible := false
+		for _, v := range candidates {
+			eligible = eligible || v == reserved
+		}
+		b.server.mu.RLock()
+		managed := b.server.volumes[reserved.Identity().VolumeID.String()]
+		current := managed != nil && managed.store == reserved && (b.server.controller == nil || managed.config.State == "active")
+		b.server.mu.RUnlock()
+		if !eligible || !current || !class.Allows(reserved.Identity().Class) {
+			return nil, latest, false, fail(503, "payload reservation placement changed; retry")
+		}
+		var state volume.State
+		if nonblocking {
+			_, observed, err := reserved.TryCapacityStats()
+			if errors.Is(err, volume.ErrBusy) {
+				return nil, latest, false, &metadataAdmissionWait{reserved}
+			}
+			if err != nil {
+				return nil, latest, false, err
+			}
+			state = observed
+		} else {
+			state = reserved.State()
+		}
+		if state != volume.Active {
+			return nil, latest, false, fail(503, "payload reservation volume is not active; retry")
+		}
+		return reserved, latest, false, nil
 	}
 	var target *volume.Volume
 	var bestFree uint64
@@ -927,7 +966,7 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 		return volume.Result{}, fail(400, "mutation request ID is required")
 	}
 	key := volume.Key{Bucket: b.ID(), Object: id}
-	v, old, exists, err := b.selectVolumeProofTry(d, key, opt.RequestID, true, membership)
+	v, old, exists, err := b.selectMutationVolumeProofTry(d, key, opt.RequestID, membership, opt.PayloadVolume())
 	if err != nil {
 		if errors.Is(err, volume.ErrFull) && s.scopes != nil {
 			failed := volume.ID{}
