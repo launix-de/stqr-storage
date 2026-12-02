@@ -418,7 +418,22 @@ func (e *s3BeforeBodyRetry) Unwrap() error { return e.cause }
 
 func (s *Server) s3PayloadAdmissionError(ctx context.Context, b *Bucket, id client.ObjectID, length uint64, store *volume.Volume, err error) error {
 	full := errors.Is(err, volume.ErrFull) && !errors.Is(err, volume.ErrRecovery)
+	// The factory has not consumed input. A native reservation can fail after
+	// the earlier owner check, while a handoff has already changed node or
+	// volume. Capacity on that obsolete store is not this object's capacity.
+	if full && store != nil {
+		if changed := s.s3NativeOwner(b, id, store); changed != nil {
+			return &s3BeforeBodyRetry{cause: changed}
+		}
+	}
 	err = b.payloadCapacityError(ctx, volume.Key{Bucket: b.ID(), Object: volume.ObjectID(id)}, length, store, err)
+	// Placement assistance also runs without an ownership guard and may race
+	// a completed handoff. Recheck before reporting a definitive full result.
+	if full && store != nil && statusOf(err) == 507 {
+		if changed := s.s3NativeOwner(b, id, store); changed != nil {
+			return &s3BeforeBodyRetry{cause: changed}
+		}
+	}
 	if full && statusOf(err) == 503 {
 		return &s3BeforeBodyRetry{cause: err}
 	}
