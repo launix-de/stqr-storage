@@ -30,6 +30,12 @@ qemu-system-x86_64 \
 `--config` is optional: by default the tool reads the existing `./stqr.yaml`
 (node listen address and bootstrap administrator credentials). The private JSON
 shown above can be used for a dedicated non-administrator.
+Startup waits at most 25 seconds to connect and acquire its exclusive bucket
+lease. `--connect-timeout DURATION` adjusts that limit. The limit applies only
+before the export starts; a running NBD service is not stopped by it. If startup
+times out, inspect the bucket's active lease and any other exporter before
+retrying. An administrator may use `BUCKET_LEASE_STATUS` and the exact-match
+`BUCKET_LEASE_REVOKE` operation documented in `docs/bucket-maintenance.md`.
 
 Create the bucket and grant the user READ+WRITE first. Names resolve through
 the authenticated WebSocket upgrade; `--bucket-id` accepts a hexadecimal bucket ID instead. Flags precede
