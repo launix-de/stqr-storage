@@ -303,6 +303,35 @@ test('subscription snapshots verify the same negotiated END and reject missing c
     c.close();
   }
 });
+test('ranged INVALIDATE returns data once and retires on a payload-free update', async () => {
+  const { c, t } = await fixture();
+  try {
+    const initial = new Uint8Array([98]), empty = new Uint8Array();
+    c.call = async (op, body) => {
+      assert.equal(op, OP.INVALIDATE);
+      const request = new Reader(body);
+      request.take(80);
+      assert.equal(request.id(), ID);
+      assert.equal(request.bool(), true);
+      assert.equal(request.u64(), 1n);
+      assert.equal(request.u64(), 1n);
+      return { result: info(new Writer().id(ID).u64(1), 3).u8(0).u64(1)
+        .raw(sha256(initial)).blob(initial).bytes(), transport: t };
+    };
+    const sub = await c.invalidate(OID, { id: ID, ranged: true, offset: 1n, length: 1n });
+    assert.deepEqual(sub.snapshot().data, initial);
+    c.update(t, new Writer().id(ID).u64(2).u32(0).u32(1).u8(6)
+      .u64(0).u64(3).u8(0).u64(0).raw(sha256(empty)).blob(empty).bytes());
+    assert.equal((await sub.next()).value.change, 6);
+    assert.deepEqual(await sub.next(), { done: true });
+    assert.throws(() => sub.snapshot(), /invalidated/);
+    assert.equal(c.subscriptions.size, 0);
+    await sub.close();
+  } finally {
+    c.subscriptions.clear();
+    c.close();
+  }
+});
 test('inline final replies cannot follow a streamed snapshot', async () => {
   const {
     c,

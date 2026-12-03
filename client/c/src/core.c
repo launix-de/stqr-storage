@@ -32,7 +32,7 @@ struct sq_channel {
     int receive_error; /* Retained until this owner has a new live socket. */
     unsigned reply_waiters;
 };
-struct sq_binding { struct sq_binding *next, *retire_next, **retire_prev; stqr_id id; struct sq_channel *channel; stqr_u64 scope_session; };
+struct sq_binding { struct sq_binding *next, *retire_next, **retire_prev; stqr_id id; struct sq_channel *channel; stqr_u64 scope_session; int invalidate, pending, invalidated; };
 struct sq_route {
     struct sq_route *child[2];
     char endpoint[512];
@@ -756,11 +756,26 @@ static int dispatch_update(stqr_client *c, unsigned opcode, struct buf *m) {
     mode = (unsigned)readnum(m, 1); total = readnum(m, 8);
     digest = take(m, 32); u.data = readblob(m, &u.size);
     if (done(m) || mode || total != u.size || !u.cursor || !u.parts ||
-        u.part >= u.parts || u.change > STQR_UPDATE_RESYNC ||
+        u.part >= u.parts || u.change > STQR_UPDATE_INVALIDATED ||
         zero(u.subscription.bytes, 16) || u.size > ~(stqr_u64)0-u.offset) return -EPROTO;
     err = sq_hash(256, u.data, u.size, hash);
     if (err) return err;
     if (memcmp(hash, digest, 32)) return -EBADMSG;
+    if (u.change == STQR_UPDATE_INVALIDATED) {
+        if (u.size || u.part || u.parts != 1 || !binding || !binding->invalidate) return -EPROTO;
+        binding->invalidated = 1;
+        if (binding->pending) return 0;
+        if (c->update && !retiring) c->update(c->update_arg, &u);
+        unlink_binding(c,binding_slot(c,u.subscription));
+        return 0;
+    }
+    if (u.change == STQR_UPDATE_RESYNC && binding && binding->invalidate) {
+        binding->invalidated = 1;
+        if (binding->pending) return 0;
+        if (c->update && !retiring) c->update(c->update_arg, &u);
+        unlink_binding(c,binding_slot(c,u.subscription));
+        return 0;
+    }
     if (c->update && !retiring) c->update(c->update_arg, &u);
     if(retiring)return 0; /* The queued UNSUB will retire its credit. */
     {
@@ -978,7 +993,7 @@ static int trailer_upload_header(struct buf *out,const struct buf *legacy,size_t
 static int request_payload(stqr_client *c, unsigned op, struct buf *body, stqr_id id, int mutation, struct buf *result, struct download *s, const void *payload, size_t size, const stqr_u8 *hash) {
     int err;
     stqr_u64 started = sq_now_ms();
-    if(c && c->retiring){int failed=0;err=drain_retirements(c,&failed);if(err&&(failed||op==0x110))return err;}
+    if(c && c->retiring){int failed=0;err=drain_retirements(c,&failed);if(err&&(failed||op==0x110||op==0x123))return err;}
     if (!c) return -EINVAL;
     if (!c->socket && op != 1) {
         if (!(c->capabilities & STQR_CAP_RESUMABLE_LEASE)) return -ENOTCONN;
@@ -1002,7 +1017,7 @@ static int request_payload(stqr_client *c, unsigned op, struct buf *body, stqr_i
             wire_body=&trailer_body;
         }
         c->status=0; c->redirect[0]=0;
-        c->query_valid=((op>=0x100 && op<=0x110) || op==0x121) && body->n>=80;
+        c->query_valid=((op>=0x100 && op<=0x110) || op==0x121 || op==0x123) && body->n>=80;
         if (c->query_valid) memcpy(c->query.bytes,body->p+16,32);
         if(op==0x121 && references_accepted(c)) {
             put(&wrapped,body->p,body->n);number(&wrapped,1,1);wire_body=&wrapped;
@@ -1610,22 +1625,34 @@ int stqr_poll(stqr_client *c,unsigned ms) {
         err=sq_pause(1); if (err) return err;
     }
 }
-int stqr_subscribe(stqr_client *c, stqr_object_id id, stqr_id sid,
+static int subscribe(stqr_client *c, stqr_object_id id, stqr_id sid,
                    int ranged, stqr_u64 offset, stqr_u64 length,
                    const stqr_u64 *resume, void **data, size_t *actual,
-                   stqr_info *info, stqr_u64 *cursor) {
+                   stqr_info *info, stqr_u64 *cursor, unsigned op) {
     struct buf b = {0}, r = {0}; struct download stream = {0}; stqr_id rid = {{0}};
     const stqr_u8 *p, *digest, *payload; stqr_u8 hash[32]; size_t n;
     stqr_u64 total, expected; unsigned mode; int err;
+    struct sq_binding *pending = NULL;
     if (!data || !actual || !info || !cursor) return -EINVAL;
     *data = NULL; *actual = 0; *cursor = 0;
     if (!c || zero(sid.bytes, 16) || length > ~(stqr_u64)0-offset) return -EINVAL;
     if (*binding_slot(c,sid)) return -EBUSY;
     if (!(c->capabilities & STQR_CAP_SUBSCRIPTIONS)) return -EOPNOTSUPP;
+    if (op == 0x123) {
+        pending=sq_alloc(sizeof(*pending));
+        if (!pending) return -ENOMEM;
+        pending->id=sid;pending->invalidate=1;pending->pending=1;
+        pending->channel=c->active;pending->scope_session=c->scope_session;
+        {unsigned slot=binding_bucket(sid);pending->next=c->bindings[slot];c->bindings[slot]=pending;}
+    }
     reference(c, &b, id); put(&b, sid.bytes, 16); number(&b, !!ranged, 1);
     number(&b, offset, 8); number(&b, length, 8); number(&b, !!resume, 1);
     if (resume) number(&b, *resume, 8);
-    err = request(c, 0x110, &b, rid, 0, &r, &stream);
+    err = request(c, op, &b, rid, 0, &r, &stream);
+    if (op == 0x123) {
+        pending=*binding_slot(c,sid);
+        if (!err && !pending) err=-ESTALE;
+    }
     if (err) goto out;
     p = take(&r, 16);
     if (p && memcmp(p, sid.bytes, 16)) r.err = -EPROTO;
@@ -1645,7 +1672,10 @@ int stqr_subscribe(stqr_client *c, stqr_object_id id, stqr_id sid,
     } else if (n || !stream.ended || total != stream.length || stream.digest_trailer != (mode == 2) || (mode == 1 && memcmp(digest, stream.digest, 32))) err = -EPROTO;
     if (!err) err = accept_info(c, info);
     if (!err) err=ensure_channel(c);
-    if (!err) {
+    if (!err && pending && pending->invalidated) err=-ESTALE;
+    if (!err && pending) {
+        pending->pending=0;pending->channel=c->active;pending->scope_session=c->scope_session;
+    } else if (!err) {
         struct sq_binding *binding=sq_alloc(sizeof(*binding));
         if (!binding) err=-ENOMEM;
         else { unsigned slot=binding_bucket(sid);
@@ -1654,9 +1684,22 @@ int stqr_subscribe(stqr_client *c, stqr_object_id id, stqr_id sid,
     }
     if (!err) { *data = stream.data.p; *actual = stream.data.n; stream.data.p = NULL; }
 out:
+    if (err && pending && *binding_slot(c,sid)==pending) unlink_binding(c,binding_slot(c,sid));
     /* An incomplete snapshot must not leave an invisible descriptor behind. */
-    if (err && c->socket && (c->status < 300 || err == -EPROTO || err == -EBADMSG)) broken_error(c,err);
+    if (err && err != -ESTALE && c->socket && (c->status < 300 || err == -EPROTO || err == -EBADMSG)) broken_error(c,err);
     drop(&b); drop(&r); drop(&stream.data); return err;
+}
+int stqr_subscribe(stqr_client *c, stqr_object_id id, stqr_id sid,
+                   int ranged, stqr_u64 offset, stqr_u64 length,
+                   const stqr_u64 *resume, void **data, size_t *actual,
+                   stqr_info *info, stqr_u64 *cursor) {
+    return subscribe(c,id,sid,ranged,offset,length,resume,data,actual,info,cursor,0x110);
+}
+int stqr_invalidate(stqr_client *c, stqr_object_id id, stqr_id sid,
+                    int ranged, stqr_u64 offset, stqr_u64 length,
+                    const stqr_u64 *resume, void **data, size_t *actual,
+                    stqr_info *info, stqr_u64 *cursor) {
+    return subscribe(c,id,sid,ranged,offset,length,resume,data,actual,info,cursor,0x123);
 }
 int stqr_unsubscribe(stqr_client *c, stqr_id sid) {
     struct buf b = {0}, r = {0}; stqr_id rid = {{0}}; int err;

@@ -152,7 +152,7 @@ func (s *Server) parseObjectEnvelope(m client.Message, ws *wsSession, p principa
 		} else if _, err := b.authorize(p, permission); err != nil {
 			return nil, d, err
 		}
-		if err := s.checkObjectOwner(bucketID, oid, (permission&BucketRead != 0 || m.Opcode == 0x0107) && m.Opcode != client.ObjectSubscribe); err != nil && !bucketScoped {
+		if err := s.checkObjectOwner(bucketID, oid, (permission&BucketRead != 0 || m.Opcode == 0x0107) && m.Opcode != client.ObjectSubscribe && m.Opcode != client.ObjectInvalidate); err != nil && !bucketScoped {
 			return nil, d, err
 		}
 		patch, known := s.routingPatch(bucketID, oid)

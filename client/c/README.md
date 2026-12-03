@@ -206,6 +206,14 @@ session. There is no automatic alternate-address failover. A rejected chunked
 mutation replays its complete payload with the original logical request ID; a
 transport failure with an uncertain outcome is never replayed automatically.
 
+`stqr_get`/`stqr_get_range` return one snapshot. `stqr_subscribe` returns a
+whole-object or ranged snapshot and streams replacement data after changes.
+`stqr_invalidate` returns the same initial snapshot, then sends one
+`STQR_UPDATE_INVALIDATED` notice without data after the first change and retires
+the subscription. The application must discard its snapshot and create a new
+listener before using the data again. The async invalidation API supports both
+scopes; loss of transport or a resync notice also ends coverage.
+
 The unversioned object schema uses WebSocket subprotocol `stqr.v2` and HELLO
 version 2; v1 native object messages are rejected. PG-local rebuild coordination
 is internal to nodes and does not require another native client wire version.

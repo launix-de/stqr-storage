@@ -529,6 +529,33 @@ int main(void) {
         CHECK(offset > cursor && n == 5 && !memcmp(data,"hello",5)); stqr_free(data);
         CHECK(stqr_subscribe(watch,id,sid,0,0,0,NULL,&data,&n,&info,&offset) == -EBUSY);
         CHECK(!stqr_unsubscribe(watch,sid));
+        for (int ranged = 0; ranged <= 1; ranged++) {
+            unsigned before = events.changes;
+            CHECK(!stqr_request_id(&sid));
+            CHECK(!stqr_invalidate(watch,id,sid,ranged,ranged ? 1 : 0,
+                                   ranged ? 3 : 0,NULL,&data,&n,&info,&cursor));
+            CHECK(n == (size_t)(ranged ? 3 : 5));
+            CHECK(!memcmp(data,ranged ? "ell" : "hello",n));stqr_free(data);
+            o=fresh();CHECK(!stqr_put(c,id,"HELLO",5,&o,&info));
+            wait_change(watch,&events,before+1);
+            CHECK(events.last.change == STQR_UPDATE_INVALIDATED && events.last.size == 0);
+            CHECK(!stqr_unsubscribe(watch,sid));
+            o=fresh();CHECK(!stqr_put(c,id,"hello",5,&o,&info));
+            CHECK(!stqr_poll(watch,10));
+            CHECK(events.changes == before+1);
+        }
+        {
+            struct async_result result={0};unsigned before=events.changes;
+            CHECK(!stqr_request_id(&sid));
+            CHECK(!stqr_invalidate_async(watch,id,sid,1,1,3,NULL,&cursor,async_completed,&result));
+            async_wait(watch,&result,1);
+            CHECK(!result.error && result.size==3 && !memcmp(result.data,"ell",3));
+            stqr_free(result.data);
+            o=fresh();CHECK(!stqr_put(c,id,"HELLO",5,&o,&info));
+            wait_change(watch,&events,before+1);
+            CHECK(events.last.change == STQR_UPDATE_INVALIDATED && events.last.size == 0);
+            o=fresh();CHECK(!stqr_put(c,id,"hello",5,&o,&info));
+        }
         stqr_close(watch); CHECK(events.lost == 2);
     }
     o = fresh();

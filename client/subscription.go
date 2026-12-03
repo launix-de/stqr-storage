@@ -11,6 +11,7 @@ import (
 )
 
 var ErrSubscriptionResync = errors.New("client: subscription requires a fresh snapshot")
+var ErrSubscriptionInvalidated = errors.New("client: subscribed snapshot was invalidated")
 
 // Subscription owns a versioned snapshot and its ordered update stream. The
 // transport retains only a weak reference. Close releases it deterministically;
@@ -45,6 +46,16 @@ type subscriptionCleanup struct {
 }
 
 func (c *Client) Subscribe(ctx context.Context, id ObjectID, opt SubscribeOptions) (*Subscription, error) {
+	return c.subscribe(ctx, id, opt, ObjectSubscribe)
+}
+
+// Invalidate returns the same initial whole-object or ranged snapshot as
+// Subscribe. Its first later publication sends only a terminal invalidation.
+func (c *Client) Invalidate(ctx context.Context, id ObjectID, opt InvalidateOptions) (*Subscription, error) {
+	return c.subscribe(ctx, id, opt, ObjectInvalidate)
+}
+
+func (c *Client) subscribe(ctx context.Context, id ObjectID, opt SubscribeOptions, opcode uint16) (*Subscription, error) {
 	ctx = c.memoryContext(ctx)
 	if err := c.ready(ctx); err != nil {
 		return nil, err
@@ -85,7 +96,7 @@ func (c *Client) Subscribe(ctx context.Context, id ObjectID, opt SubscribeOption
 	if opt.Resume != nil {
 		e.U64(*opt.Resume)
 	}
-	r, err := c.do(ctx, ObjectSubscribe, e.B, ID{}, false, nil)
+	r, err := c.do(ctx, opcode, e.B, ID{}, false, nil)
 	if err != nil {
 		sub.cleanup.Stop()
 		sub.retention.release()
@@ -199,11 +210,11 @@ func (s *Subscription) Snapshot() ([]byte, ObjectInfo, uint64, error) {
 	if s.closed {
 		return nil, s.info, s.cursor, ErrClosed
 	}
-	if !s.valid {
-		return nil, s.info, s.cursor, ErrSubscriptionResync
-	}
 	if s.err != nil {
 		return nil, s.info, s.cursor, s.err
+	}
+	if !s.valid {
+		return nil, s.info, s.cursor, ErrSubscriptionResync
 	}
 	info := s.info
 	info.Proof = SnapshotProof{Subscription: s.id, Cursor: s.cursor}
@@ -236,6 +247,13 @@ func (s *Subscription) applyLocked(u ObjectUpdate) {
 		}
 	}()
 	if s.closed || u.Cursor <= s.cursor {
+		return
+	}
+	if u.Change == UpdateInvalidated && u.Part == 0 && u.Parts == 1 && u.Cursor == s.cursor+1 && len(u.Data) == 0 {
+		s.cursor = u.Cursor
+		s.valid = false
+		s.err = ErrSubscriptionInvalidated
+		s.data = nil
 		return
 	}
 	if u.Change == UpdateResyncRequired || u.Part != 0 || u.Parts != 1 || u.Cursor != s.cursor+1 {
@@ -458,7 +476,7 @@ func (c *Client) receiveSubscription(t *objectTransport, m Message) error {
 	if bound, known := c.subscriptionSources[u.Subscription]; known && bound != t {
 		sub = nil // includes a present nil terminal binding
 	} else if registered {
-		if u.Change == UpdateResyncRequired {
+		if u.Change == UpdateResyncRequired || u.Change == UpdateInvalidated {
 			// The server has already removed this listener. Keep a nil marker
 			// until Close/GC removes the weak entry, so optional cleanup cannot
 			// flood a live connection with redundant UNSUBSCRIBE messages.
