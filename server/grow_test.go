@@ -32,7 +32,14 @@ func TestManualGrowthAndBounds(t *testing.T) {
 		if source == 2 && info.Maximum != 4<<20 {
 			t.Fatalf("RAM maximum counts existing size twice or omits it: %+v", info)
 		}
-		for _, size := range []int64{512 << 10, (1 << 20) + 1, int64(info.Maximum) + volume.PageSize} {
+		// Filesystem free space can increase after the preview when concurrent
+		// tests remove files. Use an aligned impossible file size, not that
+		// volatile snapshot plus one page. RAM's configured budget is fixed.
+		tooLarge := int64(math.MaxInt64 - math.MaxInt64%volume.PageSize)
+		if source == 2 {
+			tooLarge = int64(info.Maximum) + volume.PageSize
+		}
+		for _, size := range []int64{512 << 10, (1 << 20) + 1, tooLarge} {
 			bad, e := s.GrowVolume(newID(), id, size)
 			if e == nil && bad.State != "failed" {
 				t.Fatal("invalid growth accepted", size)

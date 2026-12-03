@@ -8,6 +8,7 @@ import (
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
 	"math"
+	"sync"
 	"testing"
 	"time"
 )
@@ -721,6 +722,18 @@ func TestUserQuotaBootstrapReleasesUsageLockAndRejectsChangedScope(t *testing.T)
 	if _, err := s.executeBucketCopy(context.Background(), client.Message{Kind: client.Request, Opcode: client.BucketClone, ID: client.NewRequestID(), Body: e.B}, userPrincipal(t, s)); err != nil {
 		t.Fatal(err)
 	}
+	// Let the clone's initial bootstrap finish before deliberately making its
+	// scalar cold; otherwise that startup worker could consume this test's cut.
+	s.userQuotaBootstrap.mu.Lock()
+	initialBootstrap := s.userQuotaBootstrap.done
+	s.userQuotaBootstrap.mu.Unlock()
+	if initialBootstrap != nil {
+		select {
+		case <-initialBootstrap:
+		case <-time.After(3 * time.Second):
+			t.Fatal("initial account bootstrap did not finish")
+		}
+	}
 	child.usage.mu.Lock()
 	child.usage.valid = false
 	child.usage.mu.Unlock()
@@ -728,11 +741,54 @@ func TestUserQuotaBootstrapReleasesUsageLockAndRejectsChangedScope(t *testing.T)
 	if len(vols) == 0 {
 		t.Fatal("no source volume")
 	}
-	h, err := vols[0].Open(true)
-	if err != nil {
+	// Idle handles no longer retain a native mutex. Pause an actual native
+	// publication callback instead; indexed ScanObjects still needs this metadata
+	// cut, while ordinary lock-free Stat/PinRead are intentionally not asserted.
+	store := vols[0]
+	actual := s.quotaAdmission(store, client.ID(store.Identity().VolumeID))
+	entered, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	unblock := func() { once.Do(func() { close(release) }) }
+	defer unblock()
+	if err := store.SetAdmission(func(change volume.StorageChange) (uint64, error) {
+		protected, err := actual(change)
+		if err == nil {
+			select {
+			case <-entered:
+			default:
+				close(entered)
+			}
+			<-release
+		}
+		return protected, err
+	}, func(snapshot volume.StorageSnapshot) {
+		s.publishQuotaUsageSnapshot(store.Identity().VolumeID, snapshot)
+	}); err != nil {
 		t.Fatal(err)
 	}
-	defer h.Close()
+	nativeDone := make(chan error, 1)
+	go func() {
+		h, err := store.Open(true)
+		if err == nil {
+			_, err = h.Put(volume.Key{Bucket: volume.ID{0xe7}, Object: volume.ObjectID{0x9a}}, []byte("metadata IO barrier"), volume.Options{Accepted: true})
+			h.Close()
+		}
+		nativeDone <- err
+		close(nativeDone)
+	}()
+	defer func() {
+		unblock()
+		select {
+		case <-nativeDone:
+		case <-time.After(3 * time.Second):
+			t.Error("native barrier cleanup blocked")
+		}
+	}()
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("native metadata publication did not reach callback")
+	}
 	done := make(chan error, 1)
 	go func() { _, err := child.primeLogicalUsage(); done <- err }()
 	deadline := time.Now().Add(time.Second)
@@ -745,7 +801,7 @@ func TestUserQuotaBootstrapReleasesUsageLockAndRejectsChangedScope(t *testing.T)
 			}
 		}
 		if time.Now().After(deadline) {
-			h.Close()
+			unblock()
 			<-done
 			t.Fatal("cold metadata IO retained account usage mutex")
 		}
@@ -762,7 +818,10 @@ func TestUserQuotaBootstrapReleasesUsageLockAndRejectsChangedScope(t *testing.T)
 	child.mu.Lock()
 	child.setDescription(d)
 	child.mu.Unlock()
-	h.Close()
+	unblock()
+	if err := <-nativeDone; err != nil {
+		t.Fatal("native barrier publication", err)
+	}
 	if err := <-done; statusOf(err) != 503 {
 		t.Fatal("stale cold cut was published", err)
 	}

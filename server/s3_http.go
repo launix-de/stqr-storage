@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -29,6 +30,8 @@ func s3Error(w http.ResponseWriter, status int, code, message string) {
 }
 func s3Failure(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, client.ErrWouldBlock):
+		s3Error(w, 503, "ServiceUnavailable", "Working memory is busy; retry")
 	case errors.Is(err, client.ErrS3Upload):
 		s3Error(w, 404, "NoSuchUpload", "The multipart upload does not exist")
 	case errors.Is(err, client.ErrS3Part):
@@ -81,6 +84,21 @@ func (s *Server) serveS3(w http.ResponseWriter, r *http.Request) {
 	stop := context.AfterFunc(s.ctx, cancel)
 	defer stop()
 	defer cancel()
+	ctx, finishMemory, memoryErr := s.withHTTPMemory(ctx)
+	if memoryErr != nil {
+		s3Failure(w, memoryErr)
+		return
+	}
+	defer finishMemory()
+	// Account stdlib XML/header encoder/decoder scratch before allocating it.
+	releaseScratch, memoryErr := reserveHTTPMetadata(ctx, 8<<10)
+	if memoryErr != nil {
+		s3Failure(w, memoryErr)
+		return
+	}
+	defer releaseScratch()
+	ctx = client.WithMemoryBudget(ctx, s.memoryBudgetPool())
+	ctx = client.WithMetadataMemory(ctx, reserveHTTPMetadata)
 	r = r.WithContext(ctx)
 	if s.drainClosing.Load() || s.shortStopping.Load() {
 		s3Error(w, 503, "ServiceUnavailable", "Node is finishing shutdown")
@@ -135,8 +153,25 @@ func (s *Server) serveS3(w http.ResponseWriter, r *http.Request) {
 		s3Failure(w, err)
 		return
 	}
+	p.frontendPermission = permission
+	if key != "" && (r.Method == http.MethodPut || r.Method == http.MethodPost && q.Get("uploadId") != "") {
+		target := client.S3MetadataID(key)
+		if upload := q.Get("uploadId"); upload != "" {
+			var e error
+			target, e = client.S3UploadObjectID(upload)
+			if e != nil {
+				s3Failure(w, e)
+				return
+			}
+		}
+		if s.forwardS3Owner(w, r, b, target) {
+			return
+		}
+	}
 	if r.Method == http.MethodPut || r.Method == http.MethodPost {
-		limit := uint64(maxObjectStagingBytes)
+		// Payload admission is native physical/quota admission, not a staging
+		// file size cap. io.Reader offsets are signed 64-bit.
+		limit := uint64(1<<63 - 1)
 		// Object/part bodies cannot exceed a finite logical bucket quota.
 		// Physical quotas cannot bound decoded bytes when compression is used.
 		limits := b.storageDescription().Policy.Limits
@@ -146,17 +181,64 @@ func (s *Server) serveS3(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost {
 			limit = min(limit, uint64(4<<20)) // multipart completion / delete XML
 		}
-		staged, n, e := s3StageRequest(r, bodySHA, limit)
+		var staged s3BodyStage
+		var n int64
+		var e error
+		for {
+			staged, n, e = s3StageRequest(r, bodySHA, limit, func(n uint64) (s3BodyStage, error) {
+				if r.Method == http.MethodPut && key != "" && q.Get("uploadId") != "" && r.Header.Get("X-Amz-Copy-Source") == "" {
+					api := client.NewS3(s3Store{b: b, p: p})
+					upload, err := api.Multipart(r.Context(), q.Get("uploadId"))
+					if err != nil {
+						return nil, err
+					}
+					if upload.Key != key || upload.Owner != p.User.ID && !p.isAdmin() {
+						return nil, fail(403, "upload belongs to another user or key")
+					}
+					prefix, err := api.MultipartPrefixBound(r.Context(), q.Get("uploadId"))
+					if err != nil {
+						return nil, err
+					}
+					target, err := client.S3UploadObjectID(q.Get("uploadId"))
+					if err != nil {
+						return nil, err
+					}
+					return s.newS3NativeBodyWithPrefix(r.Context(), b, p, target, n, prefix)
+				}
+				if r.Method == http.MethodPut && key != "" && s3OrdinaryObjectPut(q) && r.Header.Get("X-Amz-Copy-Source") == "" {
+					return s.newS3NativeBody(r.Context(), b, p, client.S3MetadataID(key), n)
+				}
+				return newS3MemoryStage(r.Context(), s.memoryBudgetPool(), n)
+			})
+			var retry *s3BeforeBodyRetry
+			if !errors.As(e, &retry) {
+				break
+			}
+			target := client.S3MetadataID(key)
+			if upload := q.Get("uploadId"); upload != "" {
+				target, _ = client.S3UploadObjectID(upload)
+			}
+			if s.forwardS3Owner(w, r, b, target) {
+				return
+			}
+			timer := time.NewTimer(20 * time.Millisecond)
+			select {
+			case <-r.Context().Done():
+				timer.Stop()
+				s3Failure(w, r.Context().Err())
+				return
+			case <-timer.C:
+			}
+		}
 		if e != nil {
 			s3Failure(w, e)
 			return
 		}
 		defer staged.Close()
-		r.Body = io.NopCloser(staged)
+		r.Body = staged
 		r.ContentLength = n
 		bodySHA = ""
 	}
-	p.frontendPermission = permission
 	api, closeAPI, err := s.openS3(r.Context(), b, p)
 	if err != nil {
 		s3Failure(w, err)
@@ -393,6 +475,31 @@ func s3Range(header string, size uint64) (uint64, uint64, error) {
 	return start, end - start + 1, nil
 }
 func s3PutOptions(r *http.Request) (client.S3PutOptions, error) {
+	// Bound and charge new maps/lowercased names/joined values before building
+	// them. Request headers themselves remain owned by net/http's request.
+	cost := uint64(2048)
+	metadataBytes := 0
+	for key, values := range r.Header {
+		if len(key) < 11 || !strings.EqualFold(key[:11], "x-amz-meta-") {
+			continue
+		}
+		n := len(key) - 11 + max(0, len(values)-1)
+		for _, value := range values {
+			n += len(value)
+		}
+		metadataBytes += n
+		if metadataBytes > 2048 {
+			return client.S3PutOptions{}, client.ErrRange
+		}
+		cost += uint64(n)*3 + 192
+	}
+	for _, key := range []string{"Content-Type", "Content-Encoding", "Content-Disposition", "Content-Language", "Cache-Control", "Expires"} {
+		cost += uint64(len(r.Header.Get(key)))*3 + 128
+	}
+	if _, err := reserveHTTPMetadata(r.Context(), cost); err != nil {
+		return client.S3PutOptions{}, err
+	}
+
 	opt := client.S3PutOptions{Headers: map[string]string{}, Metadata: map[string]string{}, Checksums: map[string]string{}, IfMatch: r.Header.Get("If-Match")}
 	if acl := r.Header.Get("X-Amz-Acl"); acl != "" && acl != "private" && acl != "public-read" {
 		return opt, fail(501, "supported canned ACLs are private and public-read")
@@ -469,4 +576,18 @@ func (s *Server) serveS3Put(w http.ResponseWriter, r *http.Request, api *client.
 		}
 	}
 	w.WriteHeader(200)
+}
+
+// Authentication query parameters and ordinary signed URL parameters do not
+// turn an object PUT into a control-body operation.
+func s3OrdinaryObjectPut(q url.Values) bool {
+	if q.Get("uploadId") != "" {
+		return false
+	}
+	for _, selector := range []string{"uploads", "acl", "tagging", "delete", "versionId", "versions", "policy", "lifecycle"} {
+		if _, ok := q[selector]; ok {
+			return false
+		}
+	}
+	return true
 }

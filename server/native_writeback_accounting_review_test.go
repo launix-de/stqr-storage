@@ -30,6 +30,24 @@ func TestOptionalWritebackQuotaOnlyCacheStartupAvoidsCensus(t *testing.T) {
 		s.Close()
 		t.Fatal(err)
 	}
+	// Keep one independent descriptor cold even after proving that ordinary
+	// reads work before the missing range proof is bootstrapped.
+	stores := s.quotaVolumes()
+	if len(stores) != 1 {
+		s.Close()
+		t.Fatal("unexpected fixture volumes", len(stores))
+	}
+	h, err := stores[0].Open(true)
+	if err != nil {
+		s.Close()
+		t.Fatal(err)
+	}
+	_, err = h.Put(volume.Key{Bucket: volume.ID(bucket), Object: volume.ObjectID{43}}, []byte("independent cold census record"), volume.Options{Accepted: true})
+	h.Close()
+	if err != nil {
+		s.Close()
+		t.Fatal(err)
+	}
 	totals := func(s *Server) (logical, physical, objects uint64) {
 		for _, rows := range s.quotaUsage.Load().volumes {
 			for _, r := range rows {
@@ -43,7 +61,7 @@ func TestOptionalWritebackQuotaOnlyCacheStartupAvoidsCensus(t *testing.T) {
 		return
 	}
 	wl, wp, wo := totals(s)
-	if wl == 0 || wp == 0 || wo != 1 {
+	if wl == 0 || wp == 0 || wo != 2 {
 		s.Close()
 		t.Fatal("fixture lacks exact nonempty quota", wl, wp, wo)
 	}
@@ -102,7 +120,7 @@ func TestOptionalWritebackQuotaOnlyCacheStartupAvoidsCensus(t *testing.T) {
 	if gl != wl || gp != wp || goj != wo {
 		t.Fatal("quota-only cache changed exact usage", gl, gp, goj, wl, wp, wo)
 	}
-	stores := s.quotaVolumes()
+	stores = s.quotaVolumes()
 	if len(stores) != 1 {
 		t.Fatal("unexpected fixture volumes", len(stores))
 	}
@@ -117,7 +135,7 @@ func TestOptionalWritebackQuotaOnlyCacheStartupAvoidsCensus(t *testing.T) {
 	if _, known, e := v.QueryAccountingRange(root); e != nil || known {
 		t.Fatal("missing range coverage must be unknown", known, e)
 	}
-	h, err := v.Open(false)
+	h, err = v.Open(false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -126,12 +144,19 @@ func TestOptionalWritebackQuotaOnlyCacheStartupAvoidsCensus(t *testing.T) {
 	if err != nil || string(raw) != "persistent warmup payload" {
 		t.Fatal("ordinary read failed with quota-only proof", string(raw), err)
 	}
+	// The independent second object remains cold, so this positive control
+	// observes actual canonical OBJ2 reads rather than cache reuse of Get.
 	before := reads.Load()
+	ioBefore := v.IOStats()
 	if err = v.WarmAccounting(ctx); err != nil {
 		t.Fatal("explicit range bootstrap", err)
 	}
 	if reads.Load() <= before {
 		t.Fatal("explicit WarmAccounting did not perform the required census")
+	}
+	ioAfter := v.IOStats()
+	if ioAfter.WriteOps != ioBefore.WriteOps || ioAfter.SyncOps != ioBefore.SyncOps {
+		t.Fatal("explicit accounting census wrote or synced the volume", ioBefore, ioAfter)
 	}
 	if _, known, e := v.QueryAccountingRange(root); e != nil || !known {
 		t.Fatal("explicit bootstrap did not restore range proof", known, e)

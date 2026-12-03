@@ -12,7 +12,6 @@ import (
 	"hash"
 	"io"
 	"net/http"
-	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -27,17 +26,6 @@ type s3Signing struct {
 	date, scope, seed string
 }
 
-func s3Temp(prefix string) (*os.File, error) {
-	f, e := os.CreateTemp("", prefix)
-	if e != nil {
-		return nil, e
-	}
-	if e = os.Remove(f.Name()); e != nil {
-		f.Close()
-		return nil, e
-	}
-	return f, nil
-}
 func s3Line(r *bufio.Reader) (string, error) {
 	b, e := r.ReadSlice('\n')
 	if e != nil {
@@ -127,7 +115,20 @@ func s3DecodeChunks(r *http.Request, dst io.Writer) (uint64, error) {
 		}
 		name, value, ok := strings.Cut(line, ":")
 		name = strings.ToLower(name)
-		if !ok || values[name] != "" {
+		_, duplicate := values[name]
+		if !ok || duplicate {
+			return total, client.ErrRange
+		}
+		// Validate the finite supported trailer vocabulary before growing the
+		// map. The byte limit alone permits thousands of tiny unknown names.
+		if name != "x-amz-trailer-signature" {
+			if !strings.HasPrefix(name, "x-amz-checksum-") {
+				return total, client.ErrRange
+			}
+			if _, err := client.S3Checksum(strings.ToUpper(strings.TrimPrefix(name, "x-amz-checksum-"))); err != nil {
+				return total, client.ErrRange
+			}
+		} else if !signed || !trailers {
 			return total, client.ErrRange
 		}
 		values[name] = strings.TrimSpace(value)
@@ -179,14 +180,20 @@ func boolInt(v bool) int {
 }
 
 // No backend mutation starts until signatures, trailers and checksums validate.
-func s3StageRequest(r *http.Request, payload string, limit uint64) (*os.File, int64, error) {
-	limit = min(limit, uint64(maxObjectStagingBytes))
+func s3StageRequest(r *http.Request, payload string, limit uint64, factories ...s3StageFactory) (s3BodyStage, int64, error) {
+	declared := uint64(0)
+	known := r.ContentLength >= 0
+	if known {
+		declared = uint64(r.ContentLength)
+	}
 	streaming := strings.HasPrefix(payload, "STREAMING-")
 	if streaming {
 		n, err := strconv.ParseUint(r.Header.Get("X-Amz-Decoded-Content-Length"), 10, 63)
 		if err != nil {
 			return nil, 0, client.ErrRange
 		}
+		declared = n
+		known = true
 		if n > limit {
 			return nil, 0, volume.ErrFull
 		}
@@ -206,7 +213,15 @@ func s3StageRequest(r *http.Request, payload string, limit uint64) (*os.File, in
 			return nil, 0, fail(501, "unsupported checksum algorithm")
 		}
 	}
-	f, e := s3Temp("stqr-s3-request-*")
+	var f s3BodyStage
+	var e error
+	if len(factories) > 0 && known {
+		f, e = factories[0](declared)
+	} else if !known {
+		f, e = newS3GrowingMemoryStage(r.Context(), limit)
+	} else {
+		f, e = newS3MemoryStage(r.Context(), nil, declared)
+	}
 	if e != nil {
 		return nil, 0, e
 	}
@@ -216,6 +231,15 @@ func s3StageRequest(r *http.Request, payload string, limit uint64) (*os.File, in
 			f.Close()
 		}
 	}()
+	scratchBytes := uint64(40 << 10) // copy buffer, hashes and bounded descriptors
+	if streaming {
+		scratchBytes = 128 << 10
+	} // decoder/line and signed trailer canonicalization peaks
+	releaseScratch, e := s3StageMemory(r.Context(), scratchBytes)
+	if e != nil {
+		return nil, 0, e
+	}
+	defer releaseScratch()
 	md, sha := md5.New(), sha256.New()
 	writers := []io.Writer{f, md, sha}
 	checks := map[string]hash.Hash{}
@@ -231,7 +255,7 @@ func s3StageRequest(r *http.Request, payload string, limit uint64) (*os.File, in
 		size, e = s3DecodeChunks(r, dst)
 		n = int64(size)
 	} else {
-		n, e = io.Copy(dst, io.LimitReader(bucketContextReader{ctx: r.Context(), r: r.Body}, int64(limit)+1))
+		n, e = io.CopyBuffer(dst, io.LimitReader(bucketContextReader{ctx: r.Context(), r: r.Body}, int64(min(limit, uint64(1<<63-2)))+1), make([]byte, 32<<10))
 		if e == nil && r.ContentLength >= 0 && n != r.ContentLength {
 			e = io.ErrUnexpectedEOF
 		}

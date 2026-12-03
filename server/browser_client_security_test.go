@@ -4,6 +4,7 @@ package server
 import (
 	"context"
 	"encoding/base64"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -132,7 +133,9 @@ func TestJSClientTunnelRevocation(t *testing.T) {
 			ws, response, err := (&websocket.Dialer{Subprotocols: []string{"stqr.v2"}}).Dial("ws"+strings.TrimPrefix(source.node.cfg.Node.Advertise, "http")+"/api/bucket-tunnel?node="+target.node.cfg.Node.ID, headers)
 			if err != nil {
 				if response != nil {
-					t.Fatalf("open tunnel %d: %v", response.StatusCode, err)
+					detail, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
+					response.Body.Close()
+					t.Fatalf("open tunnel %d: %v: %q", response.StatusCode, err, detail)
 				}
 				t.Fatal(err)
 			}
@@ -141,8 +144,8 @@ func TestJSClientTunnelRevocation(t *testing.T) {
 				revoke := client.Encoder{}
 				revoke.ID(client.ID(b.ID()))
 				revoke.ID(client.ID(uid))
-				if _, status, _ := adminBucketMessage(t, source.node, client.BucketRevoke, revoke.B); status != 200 {
-					t.Fatal("revoke", status)
+				if _, status, reply := adminBucketMessage(t, source.node, client.BucketRevoke, revoke.B); status != 200 {
+					t.Fatalf("revoke status %d: %q", status, reply.Body)
 				}
 			} else {
 				update := client.Encoder{}

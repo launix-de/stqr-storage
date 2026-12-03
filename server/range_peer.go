@@ -122,7 +122,10 @@ func (s *Server) rangePeerMessagePermitted(m client.Message, actor client.ID, so
 		if p.Source != actor {
 			return nil, fail(403, "range abort source identity mismatch")
 		}
-		return nil, r.abort(p)
+		if err := r.abort(p); err != nil {
+			return nil, err
+		}
+		return nil, r.finishAbortedImport(s.ctx, p.id())
 	}
 	if m.Opcode == peerRangeReserve {
 		p, err := decodeRangePlan(m.Body)

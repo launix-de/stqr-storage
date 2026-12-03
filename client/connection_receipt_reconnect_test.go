@@ -20,14 +20,12 @@ func TestAcknowledgedReceiptReconnectExplicitOnly(t *testing.T) {
 	}
 	old := c.transport
 	old.mu.Lock()
-	acknowledged := false
-	for _, work := range old.connectionWrites {
-		acknowledged = acknowledged || work.acknowledged
-	}
+	acknowledged := len(old.connectionReceipts) > 0 && len(old.connectionWrites) == 0
 	old.mu.Unlock()
 	if !acknowledged {
-		t.Fatal("ACK was not recorded before result delivery")
+		t.Fatal("ACK prefix was not recorded before result delivery")
 	}
+
 	old.fail(errors.New("EOF after accepted reply"))
 	if p.fences.Load() != 0 || p.receiptFences.Load() != 0 {
 		t.Fatal("acceptance or disconnect synced implicitly")
@@ -84,7 +82,7 @@ func TestReceiptRecordedBeforeCallerObservation(t *testing.T) {
 	tpt := &objectTransport{capabilities: CapabilityConnectionSync, connectionSequence: 1, connectionWrites: map[ID]*connectionSubmission{id: {sequence: 1, accepted: true}}}
 	mark := CommitMark{Boot: boot, Sequence: 91}
 	tpt.finishConnectionRequest(id, wireReply{headers: map[uint64][]byte{DurabilityHeader: mark.MarshalBinary()}}, nil)
-	if !tpt.connectionWrites[id].acknowledged || tpt.connectionReceipts[boot].mark != mark {
+	if tpt.connectionWrites[id] != nil || tpt.connectionReceipts[boot].mark != mark || !tpt.hasConnectionWork() {
 		t.Fatal("ACK/EOF window lacks exact receipt")
 	}
 }

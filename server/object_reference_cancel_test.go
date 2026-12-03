@@ -75,15 +75,8 @@ func TestObjectReferenceWebSocketCancelBeforeGate(t *testing.T) {
 				if ws == nil {
 					t.Fatal("socket not registered")
 				}
-				release, err := s.referenceCoordination.acquire(context.Background(), b.ID())
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer func() {
-					if release != nil {
-						release()
-					}
-				}()
+				barrier := holdReferenceRoot(b, true)
+				defer barrier.Close()
 				var trailer *bool
 				if accepted {
 					trailer = &accepted
@@ -93,10 +86,15 @@ func TestObjectReferenceWebSocketCancelBeforeGate(t *testing.T) {
 				backend := b.allVolumes()[0]
 				before := backend.IOStats()
 				connectionTestSend(t, conn, m)
-				referenceGateWaiters(t, &s.referenceCoordination, b.ID(), 2)
+				waitReferenceAdmission(t)
 				cancel := client.Encoder{}
 				cancel.ID(m.ID)
 				connectionTestSend(t, conn, client.Message{Kind: client.FireAndForget, Opcode: 7, ID: client.NewRequestID(), Body: cancel.B})
+				// Shared-stripe acquisition is deliberately not interruptible. The
+				// read loop records CANCEL independently; release the fixture before
+				// requiring the worker to observe it and answer without publication.
+				waitReferenceContextCanceled(t, ws, m.ID)
+				barrier.Close()
 				if err = conn.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
 					t.Fatal(err)
 				}
@@ -119,8 +117,6 @@ func TestObjectReferenceWebSocketCancelBeforeGate(t *testing.T) {
 				if err != nil || !bytes.Equal(got, original) {
 					t.Fatal("cancel changed root", err)
 				}
-				release()
-				release = nil
 				// Retirement completes independently of the response writer. Await it before
 				// deliberately reusing this ID, so retry must obtain a fresh request context.
 				deadline := time.Now().Add(time.Second)
@@ -190,10 +186,7 @@ func TestObjectRequestContextStreamHeaderLifetime(t *testing.T) {
 	s := testServer(t)
 	addTestVolume(t, s, "context-stream", "hdd", 8<<20)
 	b, _ := createProtocolBucket(t, s, "context-stream")
-	ws := connectionTestSession(s)
-	ws.authorization = &connectionAuthorization{bucket: b, bucketID: b.ID()}
-	ws.durabilityCap.Store(true)
-	ws.connectionFenceCap.Store(true)
+	ws := referenceTestSession(s, b, quotaPrincipal(t, s))
 	payload := bytes.Repeat([]byte("x"), 4096)
 	e := connectionTestRef(b, client.ObjectID{7})
 	e.Bool(false)

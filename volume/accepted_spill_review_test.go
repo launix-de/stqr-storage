@@ -33,7 +33,7 @@ func TestAcceptedSpillEncodedPartialPagesBoundedDuringImport(t *testing.T) {
 	source := func(yield func(EncodedChunk) error) error {
 		passes++
 		var before runtime.MemStats
-		if passes == 2 {
+		if passes == 1 {
 			runtime.GC()
 			runtime.ReadMemStats(&before)
 		}
@@ -42,7 +42,7 @@ func TestAcceptedSpillEncodedPartialPagesBoundedDuringImport(t *testing.T) {
 				return err
 			}
 		}
-		if passes == 2 {
+		if passes == 1 {
 			runtime.GC()
 			var after runtime.MemStats
 			runtime.ReadMemStats(&after)
@@ -65,14 +65,14 @@ func TestAcceptedSpillEncodedPartialPagesBoundedDuringImport(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Logf("32-MiB partial-page import retained %d bytes in active source callback", retained)
-	if passes != 2 || retained > 16<<20 {
+	if passes != 1 || retained > 16<<20 {
 		t.Fatal("encoded partial-page staging retained an object-sized page directory", passes, retained)
 	}
-	if v.deferred.store.data == nil {
-		t.Fatal("large import did not reach disposable spill")
+	if directPages(t, v.deferred.store) == 0 || v.deferred.store.held > deferredPageLimit {
+		t.Fatal("large import was buffered instead of written in place", v.deferred.store.held)
 	}
-	if after := v.IOStats(); after.WriteOps != before.WriteOps || after.SyncOps != before.SyncOps {
-		t.Fatal("accepted encoded import wrote/synced volume", before, after)
+	if after := v.IOStats(); after.SyncOps != before.SyncOps {
+		t.Fatal("accepted encoded import synced volume", before, after)
 	}
 	for _, start := range []uint64{0, PageSize - 9, length / 2, length - 1024} {
 		got, info, err := testGetRange(v, key, start, 1024)
@@ -87,6 +87,8 @@ func TestAcceptedSpillEncodedPartialPagesBoundedDuringImport(t *testing.T) {
 	}
 }
 
+// Partial-page chunks are assembled into whole free pages and written in place:
+// a RAM volume imports them without retained RAM, temporary files or Sync.
 func TestAcceptedSpillEncodedPartialPagesRAMBackpressureBeforeFullImport(t *testing.T) {
 	scratch := t.TempDir()
 	for _, name := range []string{"TMPDIR", "TMP", "TEMP"} {
@@ -95,53 +97,39 @@ func TestAcceptedSpillEncodedPartialPagesRAMBackpressureBeforeFullImport(t *test
 	v, _ := memoryVolume(t, 64<<20)
 	defer v.Close()
 	key := testKey(1)
-	seed, err := v.Open(true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	err = seed.RestoreEncoded(key, Info{Length: 4, Compression: Raw}, func(yield func(EncodedChunk) error) error {
-		data := []byte("keep")
-		return yield(EncodedChunk{Length: 4, Data: data, DecodedLength: 4, Codec: Raw, RawCRC: checksum(data), EncodedCRC: checksum(data)})
-	}, Options{ImportShadow: true})
-	seed.Close()
-	if err != nil {
-		t.Fatal(err)
-	}
 	const chunks = 8192
 	chunk := bytes.Repeat([]byte{'x'}, PageSize-1)
 	crc := checksum(chunk)
-	passes, consumed := 0, 0
 	source := func(yield func(EncodedChunk) error) error {
-		passes++
 		for i := 0; i < chunks; i++ {
 			if err := yield(EncodedChunk{Offset: uint64(i * len(chunk)), Length: uint64(len(chunk)), Data: chunk, DecodedLength: uint32(len(chunk)), Codec: Raw, RawCRC: crc, EncodedCRC: crc}); err != nil {
 				return err
 			}
-			if passes == 2 {
-				consumed++
-			}
 		}
 		return nil
 	}
-	before, generation := v.IOStats(), v.Header().Generation
+	before := v.IOStats()
 	h, err := v.Open(true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = h.RestoreEncoded(key, Info{Length: uint64(chunks * len(chunk)), Compression: Raw}, source, Options{Accepted: true, ImportShadow: true})
+	length := uint64(chunks * len(chunk))
+	err = h.RestoreEncoded(key, Info{Length: length, Compression: Raw}, source, Options{Accepted: true, ImportShadow: true})
 	h.Close()
-	if !errors.Is(err, ErrWritebackPressure) || passes != 2 || consumed >= chunks/2 {
-		t.Fatal("RAM import did not backpressure during bounded partial-page staging", err, passes, consumed)
+	if err != nil {
+		t.Fatal("in-place RAM import", err)
 	}
-	mustGet(t, v, key, []byte("keep"))
-	if after := v.IOStats(); after.WriteOps != before.WriteOps || after.SyncOps != before.SyncOps || v.Header().Generation != generation {
-		t.Fatal("rejected RAM import changed publication/durability", before, after)
+	if v.deferred.store.held > deferredPageLimit || v.IOStats().SyncOps != before.SyncOps {
+		t.Fatal("RAM import retained/synced", v.deferred.store.held)
+	}
+	got, info, err := testGetRange(v, key, length-1024, 1024)
+	if err != nil || info.Length != length || !bytes.Equal(got, bytes.Repeat([]byte{'x'}, 1024)) {
+		t.Fatal("imported tail", info, err)
 	}
 	files, err := os.ReadDir(scratch)
 	if err != nil || len(files) != 0 {
 		t.Fatal("RAM import used disk staging", files, err)
 	}
-	t.Logf("RAM backpressured after %d second-pass chunks without disk spill or publication", consumed)
 }
 
 // Use a real file and reopen it without a simulated power cut: even an orderly
@@ -166,8 +154,8 @@ func TestAcceptedSpillFileOverwriteCASAndAppendRetry(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if v.deferred.store.data == nil {
-				t.Fatal("mixed-operation fixture did not spill")
+			if directPages(t, v.deferred.store) == 0 {
+				t.Fatal("mixed-operation fixture did not write in place")
 			}
 			want := bytes.Repeat([]byte{'b'}, 5<<20)
 			appendOptions := Options{Accepted: true, RequestID: testID(9001)}
@@ -198,8 +186,8 @@ func TestAcceptedSpillFileOverwriteCASAndAppendRetry(t *testing.T) {
 			if !bytes.Equal(got, want) {
 				t.Fatal("view did not contain the latest overwrite/CAS and exactly one append")
 			}
-			if after := v.IOStats(); after.WriteOps != before.WriteOps || after.SyncOps != before.SyncOps {
-				t.Fatal("mixed accepted operations wrote/synced volume", before, after)
+			if after := v.IOStats(); after.SyncOps != before.SyncOps {
+				t.Fatal("mixed accepted operations synced volume", before, after)
 			}
 			if explicit {
 				if err = v.Sync(); err != nil {
@@ -259,7 +247,7 @@ func (d *spillReviewFenceIO) Sync() error {
 	return err
 }
 
-func TestAcceptedSpillReadViewPinsFilesUntilFencePublication(t *testing.T) {
+func TestAcceptedSpillReadViewStableUntilFencePublication(t *testing.T) {
 	memory, err := NewMemory(8 << 20)
 	if err != nil {
 		t.Fatal(err)
@@ -275,21 +263,11 @@ func TestAcceptedSpillReadViewPinsFilesUntilFencePublication(t *testing.T) {
 	if _, err = testPut(v, key, bytes.Repeat([]byte{'o'}, len(want)), Options{}); err != nil {
 		t.Fatal(err)
 	}
-	v.mu.Lock()
-	err = v.beginDeferred()
-	if err == nil {
-		v.deferred.store.limit = 2
-	}
-	v.mu.Unlock()
-	if err != nil {
-		t.Fatal(err)
-	}
 	if _, err = testPut(v, key, want, Options{Accepted: true}); err != nil {
 		t.Fatal(err)
 	}
-	spill := v.deferred.store.data
-	if spill == nil {
-		t.Fatal("view fixture did not spill")
+	if directPages(t, v.deferred.store) == 0 {
+		t.Fatal("view fixture did not write in place")
 	}
 	d.entered, d.release, d.finished = make(chan struct{}), make(chan struct{}), make(chan struct{})
 	fenced := make(chan error, 1)
@@ -311,20 +289,14 @@ func TestAcceptedSpillReadViewPinsFilesUntilFencePublication(t *testing.T) {
 		case <-time.After(3 * time.Second):
 			return errors.New("physical checkpoint did not finish while view was pinned")
 		}
-		if _, err := spill.Stat(); err != nil {
-			return errors.New("fence closed the spill before read-view release")
-		}
-		select {
-		case <-fenced:
-			return errors.New("fence publication completed while its read view was pinned")
-		default:
-		}
+		// Immutable overlay page ownership permits fence completion before view.Close.
+		// The bytes below must still equal the captured cut.
 		var got bytes.Buffer
 		if _, err := view.WriteTo(&got); err != nil {
 			return err
 		}
 		if !bytes.Equal(got.Bytes(), want) {
-			return errors.New("spilled view changed across physical checkpoint")
+			return errors.New("in-place view changed across physical checkpoint")
 		}
 		return nil
 	})
@@ -333,11 +305,5 @@ func TestAcceptedSpillReadViewPinsFilesUntilFencePublication(t *testing.T) {
 		t.Fatal(err)
 	}
 	awaitCheckpointTest(t, fenced)
-	if _, err = spill.Stat(); !errors.Is(err, os.ErrClosed) {
-		t.Fatal("completed checkpoint retained its spill handle", err)
-	}
-	if _, err = os.Stat(spill.Name()); !errors.Is(err, os.ErrNotExist) {
-		t.Fatal("completed checkpoint retained its spill file", err)
-	}
 	mustGet(t, v, key, want)
 }

@@ -9,31 +9,25 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"path/filepath"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/gorilla/websocket"
 )
 
-func TestIncomingTransferLocalSpoolFailureIsNotRetried(t *testing.T) {
-	testIncomingTransferLocalSpoolFailure(t, false, false)
+func TestIncomingTransferLocalSinkFailureIsNotRetried(t *testing.T) {
+	testIncomingTransferLocalSinkFailure(t, false, false)
 }
-func TestIncomingTransferLocalSpoolFailureKeepsWriteOutcomeUnknown(t *testing.T) {
-	testIncomingTransferLocalSpoolFailure(t, true, false)
+func TestIncomingTransferLocalSinkFailureKeepsWriteOutcomeUnknown(t *testing.T) {
+	testIncomingTransferLocalSinkFailure(t, true, false)
 }
-func TestIncomingTransferLocalSpoolFailureKeepsMaintenanceWriteUnknown(t *testing.T) {
-	testIncomingTransferLocalSpoolFailure(t, true, true)
+func TestIncomingTransferLocalSinkFailureKeepsMaintenanceWriteUnknown(t *testing.T) {
+	testIncomingTransferLocalSinkFailure(t, true, true)
 }
-func testIncomingTransferLocalSpoolFailure(t *testing.T, pendingWrite, maintenance bool) {
-	// A regular file cannot hold a spool file. This deterministically exercises
-	// the local storage failure without filling a filesystem or using its quota.
-	badTemp := filepath.Join(t.TempDir(), "not-a-directory")
-	if err := os.WriteFile(badTemp, nil, 0600); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("TMPDIR", badTemp)
+func testIncomingTransferLocalSinkFailure(t *testing.T, pendingWrite, maintenance bool) {
+	failure := &os.PathError{Op: "write", Path: "memory-sink", Err: syscall.ENOSPC}
 	var requests, writes atomic.Int64
 	writeSeen := make(chan struct{}, 1)
 	host := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -82,6 +76,15 @@ func testIncomingTransferLocalSpoolFailure(t *testing.T, pendingWrite, maintenan
 				if err = conn.WriteMessage(websocket.BinaryMessage, EncodeMessage(Message{Kind: Push, Opcode: 13, ID: NewRequestID(), Body: begin.B})); err != nil {
 					return
 				}
+				chunk := Encoder{}
+				chunk.ID(m.ID)
+				chunk.U64(0)
+				chunk.U64(0)
+				chunk.Blob([]byte("x"))
+				if err = conn.WriteMessage(websocket.BinaryMessage, EncodeMessage(Message{Kind: Push, Opcode: 5, ID: NewRequestID(), Body: chunk.B})); err != nil {
+					return
+				}
+
 			case 7:
 				// Cancellation after a failed local receive never authorizes replay.
 			default:
@@ -118,7 +121,7 @@ func testIncomingTransferLocalSpoolFailure(t *testing.T, pendingWrite, maintenan
 			t.Fatal("write did not reach peer")
 		}
 	}
-	_, err = c.GetRangeTo(ctx, ObjectID{9}, 0, 2<<20, io.Discard)
+	_, err = c.GetRangeTo(ctx, ObjectID{9}, 0, 2<<20, failingStreamWriter{failure})
 	var pathErr *os.PathError
 	if !errors.As(err, &pathErr) {
 		t.Fatalf("local spool error was hidden or retried: %v", err)
@@ -126,7 +129,7 @@ func testIncomingTransferLocalSpoolFailure(t *testing.T, pendingWrite, maintenan
 	if errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("waited for deadline instead of reporting local storage failure: %v", err)
 	}
-	if pathErr.Op != "open" {
+	if pathErr.Op != "write" {
 		t.Fatalf("unexpected local operation: %v", pathErr)
 	}
 	if n := requests.Load(); n != 1 {
@@ -149,38 +152,24 @@ func testIncomingTransferLocalSpoolFailure(t *testing.T, pendingWrite, maintenan
 	}
 }
 
-func TestIncomingTransferSpoolIOErrorsKeepLocalOrigin(t *testing.T) {
-	for _, operation := range []string{"write", "seek"} {
-		t.Run(operation, func(t *testing.T) {
-			f, err := os.CreateTemp(t.TempDir(), "closed-spool-")
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err = f.Close(); err != nil {
-				t.Fatal(err)
-			}
+type failingStreamWriter struct{ err error }
+
+func (w failingStreamWriter) Write([]byte) (int, error) { return 0, w.err }
+func TestIncomingTransferSinkIOErrorsKeepLocalOrigin(t *testing.T) {
+	for _, cause := range []error{syscall.ENOSPC, io.ErrClosedPipe} {
+		t.Run(cause.Error(), func(t *testing.T) {
 			id := NewRequestID()
-			transfer := &incomingTransfer{file: f, hash: sha256.New()}
+			transfer := &incomingTransfer{sink: failingStreamWriter{cause}, length: 1, hash: sha256.New()}
 			body := Encoder{}
 			body.ID(id)
-			opcode := uint16(5)
-			if operation == "write" {
-				transfer.length = 1
-				body.U64(0)
-				body.U64(0)
-				body.Blob([]byte("x"))
-			} else {
-				opcode = 6
-				transfer.digest = sha256.Sum256(nil)
-				body.U64(0)
-				body.B = append(body.B, transfer.digest[:]...)
-			}
+			body.U64(0)
+			body.U64(0)
+			body.Blob([]byte("x"))
 			transport := &objectTransport{pending: map[ID]*pendingObject{id: {opcode: objectGetRange, transfer: transfer}}}
-			err = transport.streamMessage(Message{Kind: Push, Opcode: opcode, Body: body.B})
+			err := transport.streamMessage(Message{Kind: Push, Opcode: 5, Body: body.B})
 			var local *incomingTransferError
-			var pathErr *os.PathError
-			if !errors.As(err, &local) || !errors.As(err, &pathErr) || pathErr.Op != operation || !errors.Is(err, os.ErrClosed) {
-				t.Fatalf("local %s failure lost its origin/cause: %v", operation, err)
+			if !errors.As(err, &local) || !errors.Is(err, cause) {
+				t.Fatalf("local sink failure lost provenance: %v", err)
 			}
 		})
 	}

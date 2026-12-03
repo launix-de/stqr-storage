@@ -55,11 +55,7 @@ func newCombiningFixture(t testing.TB) *combiningFixture {
 		t.Fatal(e)
 	}
 	v := b.allVolumes()[0]
-	ws := connectionTestSession(s)
-	ws.authorization = &connectionAuthorization{bucket: b, bucketID: id, permissions: BucketAllPermissions}
-	ws.authorization.objectReferences.Store(true)
-	ws.durabilityCap.Store(true)
-	ws.acceptedReferencesCap.Store(true)
+	ws := referenceTestSession(s, b, p)
 	entries := make([]objectReferenceEntry, 3218)
 	for i := range entries {
 		entries[i] = objectReferenceEntry{object: volume.ObjectID{byte(i), byte(i >> 8)}, proof: sha256.Sum256([]byte(fmt.Sprint(i))), account: volume.ID{0xee}}

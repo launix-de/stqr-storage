@@ -15,6 +15,9 @@ import (
 )
 
 func objectStatus(err error) int {
+	if errors.Is(err, client.ErrWouldBlock) || errors.Is(err, volume.ErrBusy) {
+		return 503
+	}
 	var redirect *objectRedirect
 	if errors.As(err, &redirect) {
 		return 301
@@ -53,7 +56,7 @@ func decodeObjectOptions(d *client.Decoder, id client.ID) volume.Options {
 	opt.CreateOnly = d.Bool()
 	if d.Bool() {
 		opt.CompareOffset = d.U64()
-		opt.Compare = append([]byte{}, d.Blob()...)
+		opt.Compare = d.Blob()
 		if len(opt.Compare) > 1<<20 {
 			d.Err = volume.ErrRange
 		}
@@ -71,10 +74,15 @@ type objectMutation struct {
 	digest         [32]byte
 	inline         []byte
 	stream         bool
+	trailerDigest  bool
 	accepted       bool
 }
 
 func (s *Server) parseObject(m client.Message, ws *wsSession, p principal) (*objectMutation, *client.Decoder, error) {
+	return s.parseObjectEnvelope(m, ws, p, false)
+}
+
+func (s *Server) parseObjectEnvelope(m client.Message, ws *wsSession, p principal, accepted bool) (*objectMutation, *client.Decoder, error) {
 	d := &client.Decoder{B: m.Body}
 	bucketID := volume.ID(d.ID())
 	var oid volume.ObjectID
@@ -82,6 +90,9 @@ func (s *Server) parseObject(m client.Message, ws *wsSession, p principal) (*obj
 	revision := d.U64()
 	epoch := d.U64()
 	runtime := d.ID()
+	if accepted && d.U16() != m.Opcode {
+		return nil, d, fail(400, "invalid accepted mutation opcode")
+	}
 	if d.Err != nil {
 		return nil, d, fail(400, "invalid object reference")
 	}
@@ -193,14 +204,16 @@ func (s *Server) executeObjects(m client.Message, ws *wsSession, p principal) ([
 		if m.Opcode < 0x102 || m.Opcode > 0x108 || m.Opcode == 0x107 {
 			return nil, 0, fail(400, "accepted wrapper requires mutation")
 		}
-		m.Body = append(append([]byte{}, m.Body[:80]...), m.Body[82:]...)
 	}
-	op, d, err := s.parseObject(m, ws, p)
+	op, d, err := s.parseObjectEnvelope(m, ws, p, accepted)
 	if err != nil {
 		return nil, 0, err
 	}
 	op.accepted = accepted
 	ctx := s.ctx
+	if p.requestContext != nil {
+		ctx = p.requestContext
+	}
 	if ws != nil {
 		ctx = ws.objectContext(m.ID)
 	}
@@ -240,7 +253,7 @@ func (s *Server) executeObjects(m client.Message, ws *wsSession, p principal) ([
 				condition.ExpectedLength = &n
 			}
 			condition.CompareOffset = d.U64()
-			condition.Compare = append([]byte{}, d.Blob()...)
+			condition.Compare = d.Blob()
 			if len(condition.Compare) > 1<<20 {
 				d.Err = volume.ErrRange
 			}
@@ -257,17 +270,22 @@ func (s *Server) executeObjects(m client.Message, ws *wsSession, p principal) ([
 				return nil, 0, err
 			}
 		}
-		// Capture exactly one snapshot. Small replies own their memory; large
-		// replies spill lazily. Both release the volume before socket output.
-		snapshot := objectDownload{streaming: ws != nil}
-		defer snapshot.Close()
-		hash := sha256.New()
-		info, n, err := op.bucket.copyToChecked(withMembershipRead(ctx), p, op.object, op.offset, length, &objectBudgetWriter{dst: io.MultiWriter(&snapshot, hash), remaining: maxObjectStagingBytes}, condition)
+		read, err := op.bucket.pinRead(withMembershipRead(ctx), p, op.object, op.offset, length, condition)
 		if err != nil {
 			return nil, 0, err
 		}
-		var digest [32]byte
-		copy(digest[:], hash.Sum(nil))
+		defer read.Close()
+		info, n := read.info, read.length
+		if n > inlineObjectDownload && ws == nil {
+			return nil, 0, fail(400, "large GET requires WebSocket streaming")
+		}
+		replyBytes := uint64(2 * objectDownloadHeader)
+		if n <= inlineObjectDownload {
+			replyBytes += n
+		}
+		if err := s.retainBufferedReply(ctx, ws, replyBytes); err != nil {
+			return nil, 0, err
+		}
 		e := client.Encoder{B: make([]byte, 0, objectDownloadHeader)}
 		encodeObjectInfo(&e, info, runtime)
 		if m.Opcode == 0x0101 {
@@ -276,23 +294,27 @@ func (s *Server) executeObjects(m client.Message, ws *wsSession, p principal) ([
 			e.U64(info.Length)
 		}
 		if n <= inlineObjectDownload {
-			// Encode Blob's length now, then reuse the owned payload's prefix.
+			snapshot := objectDownload{memory: make([]byte, objectDownloadHeader, int(n)+objectDownloadHeader)}
+			hash := sha256.New()
+			copied, copyErr := read.WriteTo(bucketContextWriter{ctx: ctx, w: io.MultiWriter(&snapshot, hash)})
+			if copyErr != nil {
+				return nil, 0, copyErr
+			}
+			op.bucket.recordTraffic(p, uint64(copied), 0)
+			op.bucket.recordRangeTraffic(p, op.object, uint64(copied), 0)
 			e.U8(0)
 			e.U64(n)
-			e.B = append(e.B, digest[:]...)
+			e.B = append(e.B, hash.Sum(nil)...)
 			e.V(n)
 			e.B = snapshot.inline(e.B)
 		} else {
-			if ws == nil {
-				return nil, 0, fail(400, "large GET requires WebSocket streaming")
+			digest, sendErr := ws.sendPinnedObjectStream(ctx, m.ID, read)
+			if sendErr != nil {
+				return nil, 0, sendErr
 			}
-			if _, err := snapshot.file.Seek(0, io.SeekStart); err != nil {
-				return nil, 0, err
-			}
-			if err = ws.sendObjectStream(m.ID, snapshot.file, n, digest); err != nil {
-				return nil, 0, err
-			}
-			encodeObjectTransfer(&e, 1, n, digest, nil)
+			op.bucket.recordTraffic(p, n, 0)
+			op.bucket.recordRangeTraffic(p, op.object, n, 0)
+			encodeObjectTransfer(&e, ws.streamTransferMode(), n, digest, nil)
 		}
 		status := 200
 		if m.Opcode == 0x0101 {
@@ -317,10 +339,16 @@ func (s *Server) executeObjects(m client.Message, ws *wsSession, p principal) ([
 		op.options = decodeObjectOptions(d, m.ID)
 		mode := d.U8()
 		op.length = d.U64()
-		copy(op.digest[:], d.Take(32))
+		op.trailerDigest = mode == 2
+		if !op.trailerDigest {
+			copy(op.digest[:], d.Take(32))
+		}
 		op.inline = d.Blob()
-		op.stream = mode == 1
-		if d.Done() != nil || mode > 1 || op.length > math.MaxInt64 || op.length > math.MaxUint64-op.offset {
+		op.stream = mode == 1 || mode == 2
+		if mode == 2 && (ws == nil || !ws.digestTrailerCap.Load()) {
+			return nil, 0, fail(400, "digest trailer capability was not negotiated")
+		}
+		if d.Done() != nil || mode > 2 || op.length > math.MaxInt64 || op.length > math.MaxUint64-op.offset {
 			return nil, 0, fail(400, "invalid mutation transfer")
 		}
 		if op.stream {
@@ -366,7 +394,9 @@ func (s *Server) executeObjects(m client.Message, ws *wsSession, p principal) ([
 func encodeObjectTransfer(e *client.Encoder, mode uint8, length uint64, digest [32]byte, data []byte) {
 	e.U8(mode)
 	e.U64(length)
-	e.B = append(e.B, digest[:]...)
+	if mode != 2 {
+		e.B = append(e.B, digest[:]...)
+	}
 	e.Blob(data)
 }
 func (op *objectMutation) commit(ctx context.Context, p principal, src io.Reader, runtime client.ID) ([]byte, int, error) {

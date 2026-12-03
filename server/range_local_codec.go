@@ -68,7 +68,7 @@ func (r *rangeManager) reencodeLocalDestination(ctx context.Context, p rangePlan
 				if err != nil {
 					return err
 				}
-				before := store.Stats().InFlightReservedPhysical
+				before := store.ImportReservedPhysical()
 				h, err := store.Open(true)
 				if err != nil {
 					return err

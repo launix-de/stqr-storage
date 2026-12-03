@@ -3,6 +3,7 @@ package volume
 
 import (
 	"errors"
+	"github.com/launix-de/stqr-storage/internal/memorybudget"
 	"io"
 	"os"
 	"path/filepath"
@@ -121,6 +122,9 @@ func (f *FileIO) Close() error {
 // MemoryIO is a bounded, sparse RAM device. Closing it discards every page.
 // It intentionally has no eviction policy and no disk-persistence claim.
 type MemoryIO struct {
+	budget  *memorybudget.Pool
+	credits map[int64]*memorybudget.Credit
+
 	mu     sync.RWMutex
 	size   int64
 	pages  map[int64][]byte
@@ -185,6 +189,26 @@ func (m *MemoryIO) WriteAt(p []byte, off int64) (int, error) {
 	if off < 0 || off > m.size || int64(len(p)) > m.size-off {
 		return 0, ErrFull
 	}
+	// Charge every missing canonical RAM page before modifying any byte. A
+	// pressure rejection is definitely not executed and needs no recovery fence.
+	if m.budget != nil && len(p) > 0 {
+		added := make(map[int64]*memorybudget.Credit)
+		for page := off / PageSize; page <= (off+int64(len(p))-1)/PageSize; page++ {
+			if m.pages[page] == nil {
+				credit, ok := reserveRetained(m.budget, PageSize+128)
+				if !ok {
+					for _, c := range added {
+						c.Release()
+					}
+					return 0, ErrWritebackPressure
+				}
+				added[page] = credit
+			}
+		}
+		for page, c := range added {
+			m.credits[page] = c
+		}
+	}
 	n := 0
 	for n < len(p) {
 		i := off / PageSize
@@ -206,6 +230,10 @@ func (m *MemoryIO) Close() error {
 	defer m.mu.Unlock()
 	m.closed = true
 	m.pages = nil
+	for _, credit := range m.credits {
+		credit.Release()
+	}
+	m.credits = nil
 	return nil
 }
 

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/launix-de/stqr-storage/client"
+	"github.com/launix-de/stqr-storage/internal/stripelock"
 	"github.com/launix-de/stqr-storage/volume"
 )
 
@@ -41,15 +42,22 @@ func decodeQuotaGrant(body []byte) (quotaGrant, error) {
 }
 
 func (s *Server) quotaControlBusy(bucket client.ID) bool {
-	b, err := s.Bucket(volume.ID(bucket))
-	global := err != nil || b.Describe().Policy.PlacementGroup == ""
-	if _, domain := s.quotaDomainAccount(bucket); domain {
-		global = true
+	if s.control == nil {
+		return false
+	}
+	reserve := s.control.admission.Load()
+	for _, f := range []*controlAdmission{reserve, s.control.followup.Load()} {
+		if f != nil && (s.controlQuotaClaimWrites(f.claim, bucket) || f == reserve && f.priorExists && (s.controlQuotaClaimWrites(f.priorClaim, bucket) || f.priorShutdown)) {
+			return true
+		}
+	}
+	if reserve != nil {
+		return false
 	}
 	l := s.control.ledger
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.slot != nil && (global || l.slot.Claim.GlobalBarrier || l.slot.Claim.Exclusion != nil || hasControlNode(l.slot.Claim.FrozenBuckets, bucket))
+	return l.slot != nil && (s.controlQuotaClaimWrites(l.slot.Claim, bucket) || l.slot.Proposal != nil && l.slot.Proposal.Kind == controlShutdown)
 }
 
 func (s *Server) quotaPeerMessage(m client.Message, actor client.ID) ([]byte, error) {
@@ -112,24 +120,13 @@ func (s *Server) quotaPeerMessage(m client.Message, actor client.ID) ([]byte, er
 				return nil, errControlConflict
 			}
 		}
-		allowance, err := s.quotaAllowance(bucket)
+		g, amount, err := s.donateQuota(id, bucket, epoch, actor, needed, view, a)
 		if err != nil {
 			return nil, err
 		}
-		used, err := s.quotaDomainUsage(bucket)
-		if err != nil {
-			return nil, err
-		}
-		used = max(used, s.heldPhysicalQuota(bucket))
-		free := q.lendable(volume.ID(bucket), actor, allowance, used)
-		amount := min(needed, free)
 		e := client.Encoder{}
 		e.Bool(amount != 0)
 		if amount != 0 {
-			g, err := q.ledger.debit(quotaGrant{ID: id, Bucket: bucket, Epoch: epoch, Source: q.ledger.node, Target: actor, Bytes: amount}, free)
-			if err != nil {
-				return nil, err
-			}
 			wire, err := encodeQuotaGrant(g)
 			if err != nil {
 				return nil, err
@@ -359,4 +356,43 @@ func (s *Server) pendingQuotaGrants() []quotaGrant {
 		}
 	}
 	return pending
+}
+
+// Freeze this semantic quota domain while measuring committed usage and pending
+// reservations. Native admission only TryLocks ledger.mu, so retaining the
+// ledger cut after releasing the stripe prevents spending the old allowance.
+// Never retain a stripe over journal I/O: its shared pool index may alias it.
+func (s *Server) donateQuota(id, bucket, epoch, actor client.ID, needed uint64, view *systemView, allocation *quotaAllocation) (quotaGrant, uint64, error) {
+	identity := volume.ID(bucket)
+	if owner, ok := s.quotaDomainAccount(bucket); ok {
+		var err error
+		identity, err = bucketID(owner.ID)
+		if err != nil {
+			return quotaGrant{}, 0, err
+		}
+	}
+	guard := stripelock.Lock(stripelock.Identity(identity[:]))
+	defer guard.Close()
+	l := s.quotas.ledger
+	if !l.mu.TryLock() {
+		return quotaGrant{}, 0, &quotaLedgerWait{ledger: l}
+	}
+	defer l.mu.Unlock()
+	allowance, err := s.quotaAllowanceLocked(bucket, view, allocation)
+	if err != nil {
+		return quotaGrant{}, 0, err
+	}
+	used, err := s.quotaDonationUsage(bucket, allocation.Accounting)
+	if err != nil {
+		return quotaGrant{}, 0, err
+	}
+	used = max(used, s.heldPhysicalQuota(bucket))
+	free := s.quotas.lendable(volume.ID(bucket), actor, allowance, used)
+	amount := min(needed, free)
+	if amount == 0 {
+		return quotaGrant{}, 0, nil
+	}
+	guard.Close()
+	g, err := l.debitLocked(quotaGrant{ID: id, Bucket: bucket, Epoch: epoch, Source: l.node, Target: actor, Bytes: amount}, free)
+	return g, amount, err
 }

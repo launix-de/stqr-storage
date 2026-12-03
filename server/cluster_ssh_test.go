@@ -59,10 +59,16 @@ func runSSHClusterAcceptance(t *testing.T, usePM2 bool, recovery ...bool) {
 		return cmd.Output()
 	}
 	quote := func(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\"'\"'") + "'" }
-	remoteDir := "/tmp/stqr-acceptance-" + newID()
-	pm2Name := filepath.Base(remoteDir)
-	if _, err := ssh(nil, "umask 077; mkdir "+quote(remoteDir)); err != nil {
+	// Below the remote home, never the shared system temp directory. Resolve
+	// it to an absolute path: cleanup compares it with /proc/<pid>/exe.
+	pm2Name := "stqr-acceptance-" + newID()
+	resolved, err := ssh(nil, "umask 077; mkdir "+quote(pm2Name)+" && cd "+quote(pm2Name)+" && pwd -P")
+	if err != nil {
 		t.Fatal("remote fixture directory", err)
+	}
+	remoteDir := strings.TrimSpace(string(resolved))
+	if !strings.HasPrefix(remoteDir, "/") || filepath.Base(remoteDir) != pm2Name {
+		t.Fatal("remote fixture directory", remoteDir)
 	}
 	// Cleanup uses a fresh context even when the test's own deadline expires.
 	t.Cleanup(func() {

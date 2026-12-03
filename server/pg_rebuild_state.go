@@ -840,6 +840,12 @@ func (r *rangeManager) retirePGMembership() error {
 	if view == nil {
 		return nil
 	}
+	return r.retirePGMembershipFor(view)
+}
+func (r *rangeManager) retirePGMembershipFor(view *systemView) error {
+	if view == nil {
+		return nil
+	}
 	epoch := view.manifest.Membership.Epoch
 	r.mu.Lock()
 	defer r.mu.Unlock()

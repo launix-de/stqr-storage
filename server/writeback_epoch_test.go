@@ -5,12 +5,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -357,6 +359,14 @@ func TestNodeWritebackEpochConsumedBeforeHigherACKsAndProcessExit(t *testing.T) 
 		t.Fatal("child did not reuse verified epoch then issue higher ACK", old, higher)
 	}
 	next, err := openTransportTestNode(Options{ConfigPath: path})
+	// This real-exit fixture can briefly observe EAGAIN after child reaping.
+	// Wait only for that explicit OS lock-busy result, never for corruption,
+	// identity failures or an arbitrary startup/recovery error.
+	deadline := time.Now().Add(time.Second)
+	for errors.Is(err, syscall.EAGAIN) && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+		next, err = openTransportTestNode(Options{ConfigPath: path})
+	}
 	if err != nil {
 		t.Fatal("unclean process exit blocked canonical availability", err)
 	}

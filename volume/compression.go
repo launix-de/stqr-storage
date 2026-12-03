@@ -24,9 +24,21 @@ func compressBlock(c Compression, b []byte) ([]byte, error) {
 	case Gzip:
 		w, e = gzip.NewWriterLevel(&out, gzip.BestSpeed)
 	case LZ4:
-		w = lz4.NewWriter(&out)
+		// The default LZ4 frame allocates multi-megabyte buffers even for a
+		// one-byte object. Keep codec workspace inside the admitted envelope;
+		// frame blocks remain self-describing and old readers accept this size.
+		z := lz4.NewWriter(&out)
+		e = z.Apply(lz4.BlockSizeOption(lz4.Block64Kb), lz4.ConcurrencyOption(1))
+		w = z
 	case XZ:
-		w, e = (xz.WriterConfig{DictCap: 1 << 20}).NewWriter(&out)
+		// LZMA's matcher owns tables proportional to its dictionary, not the
+		// input length. A fixed 1 MiB dictionary substantially exceeds a tiny
+		// write's workspace credit. Bound those tables with the input size.
+		dictionary := 1 << 12
+		for dictionary < 1<<16 && dictionary*2 <= len(b)/16 {
+			dictionary *= 2
+		}
+		w, e = (xz.WriterConfig{DictCap: dictionary}).NewWriter(&out)
 	}
 	if e != nil {
 		return nil, e
@@ -63,7 +75,9 @@ func decompressBlock(c Compression, b []byte, size uint32) ([]byte, error) {
 	case LZ4:
 		r = lz4.NewReader(bytes.NewReader(b))
 	case XZ:
-		r, e = (xz.ReaderConfig{DictCap: 1 << 20, SingleStream: true}).NewReader(bytes.NewReader(b))
+		// ReaderConfig supplies a minimum dictionary, not a maximum. The
+		// frame raises it when required, preserving existing 1 MiB frames.
+		r, e = (xz.ReaderConfig{DictCap: 1 << 12, SingleStream: true}).NewReader(bytes.NewReader(b))
 	}
 	if e != nil {
 		return nil, fmt.Errorf("%w: %v", ErrCorrupt, e)

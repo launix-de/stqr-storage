@@ -28,6 +28,7 @@ type managedVolume struct {
 // its shared side pins their lifetime for independently admitted object writes.
 // It is not a distributed lock or a substitute for placement/Volume authority.
 type Server struct {
+	memory                  memoryBudgetState
 	storageWarming          atomic.Bool
 	storageAccountingWarmed atomic.Bool
 	storageWarmDone         chan struct{}
@@ -48,7 +49,6 @@ type Server struct {
 	activeLeases     map[volume.ID]*Bucket
 	durability       durabilityState
 
-	requestCoordination   requestIDCoordination
 	membershipJobs        map[*volume.Volume]*membershipJob
 	referenceCoordination referenceCoordination
 
@@ -97,6 +97,8 @@ type Server struct {
 	wsMu                   sync.Mutex
 	sockets                map[*wsSession]struct{}
 	latest                 atomic.Pointer[client.StatsSnapshot]
+	statsMemoryMu          sync.RWMutex
+	latestStatsRelease     func()
 	retiredIO              client.IOStats
 	statistics             statisticsBook
 	userIO                 sync.Map
@@ -133,7 +135,7 @@ type Server struct {
 	quotaRanges            atomic.Pointer[quotaRangeImage]
 	quotaImports           atomic.Pointer[quotaImportImage]
 	pendingQuotas          atomic.Pointer[systemView]
-	quotaHooked            map[volume.ID]*volume.Volume
+	quotaHooked            atomic.Pointer[quotaHookImage]
 	quotas                 *quotaManager
 	scopes                 *rangeManager
 	replicas               *replicaManager
@@ -175,9 +177,13 @@ func Open(opts Options) (s *Server, err error) {
 	s.storageWarming.Store(!opts.transportOnly)
 	s.storageWarmDone = make(chan struct{})
 	s.cfg = c
-	s.authority = &volumeAuthorityState{records: make(map[volume.ID]volumeAuthorityRecord)}
+	s.authority = &volumeAuthorityState{records: make(map[volume.ID]volumeAuthorityRecord), wake: make(chan struct{}, 1)}
 	s.authority.dirty.Store(true)
 	s.running = c
+	if e = s.initMemoryBudget(); e != nil {
+		return s, fmt.Errorf("memory budget: %w", e)
+	}
+	s.ctx = client.WithMemoryBudget(s.ctx, s.memoryBudgetPool())
 	if c.Node.DrainComplete {
 		return s, ErrNodeDrained
 	}
@@ -243,7 +249,7 @@ func Open(opts Options) (s *Server, err error) {
 			}
 		}
 		if e != nil {
-			return s, e
+			return s, fmt.Errorf("open configured volume %s: %w", vc.Name, e)
 		}
 		if e = v.VerifyIdentity(cluster, node, expected); e != nil && class != volume.RAM {
 			v.Close()
@@ -264,6 +270,10 @@ func Open(opts Options) (s *Server, err error) {
 		if _, ok := s.volumes[vc.ID]; ok {
 			v.Close()
 			return s, errors.New("duplicate volume identity")
+		}
+		if e = s.configureVolumeMemory(v); e != nil {
+			v.Close()
+			return s, e
 		}
 		s.volumes[vc.ID] = &managedVolume{config: *vc, store: v}
 		if vc.System {
@@ -301,6 +311,10 @@ func Open(opts Options) (s *Server, err error) {
 		}
 		id := v.Identity().VolumeID.String()
 		vc := VolumeConfig{ID: id, Name: "admin", Path: filepath.Join(s.volumesDir, "admin"), Class: "hdd", SizeBytes: int64(v.Size()), State: "active", System: true}
+		if e = s.configureVolumeMemory(v); e != nil {
+			v.Close()
+			return s, e
+		}
 		s.system = v
 		s.volumes[id] = &managedVolume{config: vc, store: v}
 		s.cfg.Volumes = append(s.cfg.Volumes, vc)
@@ -311,14 +325,14 @@ func Open(opts Options) (s *Server, err error) {
 		newSystem = true
 	}
 	if e = s.openStagedRecoveryVolumes(); e != nil {
-		return s, e
+		return s, fmt.Errorf("openStagedRecoveryVolumes: %w", e)
 	}
 	if e = s.bootstrapPlacementGroups(); e != nil {
-		return s, e
+		return s, fmt.Errorf("bootstrapPlacementGroups: %w", e)
 	}
 	if !opts.transportOnly {
 		if e = s.initClusterControl(dataDir); e != nil {
-			return s, e
+			return s, fmt.Errorf("initClusterControl: %w", e)
 		}
 	}
 	if s.cfg.JoinPending {
@@ -334,40 +348,40 @@ func Open(opts Options) (s *Server, err error) {
 		e = s.initAccounts(newSystem)
 	}
 	if e != nil {
-		return s, e
+		return s, fmt.Errorf("initAccounts: %w", e)
 	}
 	if e = s.initPlacementGroups(); e != nil {
-		return s, e
+		return s, fmt.Errorf("initPlacementGroups: %w", e)
 	}
 	if e = s.initBuckets(); e != nil {
-		return s, e
+		return s, fmt.Errorf("initBuckets: %w", e)
 	}
 	if e = s.upgradePGStorage(); e != nil {
-		return s, e
+		return s, fmt.Errorf("upgradePGStorage: %w", e)
 	}
 	if e = s.initPeerDirectory(); e != nil {
-		return s, e
+		return s, fmt.Errorf("initPeerDirectory: %w", e)
 	}
 	// Configure bounded accounting/cache hooks before any initial checkpoint
 	// can ask a legacy data volume for usage. Unknown usage stays gated.
 	if e = s.restoreQuotaProtection(); e != nil {
-		return s, e
+		return s, fmt.Errorf("restoreQuotaProtection: %w", e)
 	}
 	if s.controller != nil {
 		if e = s.initQuota(dataDir); e != nil {
-			return s, e
+			return s, fmt.Errorf("initQuota: %w", e)
 		}
 		if s.storageAllAccountingReady() {
 			if e = s.controller.initialCheckpoint(); e != nil {
-				return s, e
+				return s, fmt.Errorf("initialCheckpoint: %w", e)
 			}
 		}
 		if e = s.initRanges(dataDir); e != nil {
-			return s, e
+			return s, fmt.Errorf("initRanges: %w", e)
 		}
 	}
 	if e = s.restoreQuotaProtection(); e != nil {
-		return s, e
+		return s, fmt.Errorf("restoreQuotaProtection: %w", e)
 	}
 	// A durable STOP received by the preceding process is fulfilled by this
 	// restart. A merely prepared/paused process must continue waiting for STOP.
@@ -391,7 +405,7 @@ func Open(opts Options) (s *Server, err error) {
 		}
 	}
 	if e = s.loadBucketLeases(); e != nil {
-		return s, e
+		return s, fmt.Errorf("loadBucketLeases: %w", e)
 	}
 	// Restore transport-visible identities before launching the read-safe census.
 	s.replicas = newReplicaManager(s)
@@ -400,7 +414,7 @@ func Open(opts Options) (s *Server, err error) {
 	s.startKnownPeers()
 	if opts.transportOnly || s.storageCanFinishInline() {
 		if e = s.finishStorageWarmup(opts); e != nil {
-			return s, e
+			return s, fmt.Errorf("finishStorageWarmup: %w", e)
 		}
 	} else {
 		s.workers.Add(1)
@@ -420,6 +434,7 @@ func Open(opts Options) (s *Server, err error) {
 		s.startPeerContactsLocked([]PeerConfig{{URL: hint}})
 		s.mu.Unlock()
 	}
+	s.startAuthorityWorker()
 	s.writeEpochReady = true
 	return s, nil
 }
@@ -436,13 +451,37 @@ func (s *Server) Close() error {
 		}
 		s.wsMu.Unlock()
 		s.workers.Wait()
+		if s.scopes != nil {
+			s.scopes.replacePGCatalog(nil)
+			s.scopes.closeTransient()
+		}
+		s.replaceLatestStats(nil, nil)
+		s.closePeerStats()
 		s.opMu.Lock()
 		defer s.opMu.Unlock()
+		if s.control != nil {
+			// Planners and request workers are stopped. Transient uncertainty
+			// fences can now relinquish RAM; durable journal claims survive.
+			s.control.closeAdmission()
+		}
+		inventory := s.lockInventoryPublication()
 		s.mu.Lock()
-		defer s.mu.Unlock()
 		proof := s.captureWritebackEpoch()
-		facts := make(map[volume.ID]volume.WritebackFact, len(s.volumes))
-		for _, v := range s.volumes {
+		stores := make([]*managedVolume, 0, len(s.volumes))
+		for _, store := range s.volumes {
+			stores = append(stores, store)
+		}
+		recovered := make([]*stagedRecoveryVolume, 0, len(s.recoveryVolumes))
+		for _, store := range s.recoveryVolumes {
+			recovered = append(recovered, store)
+		}
+		s.mu.Unlock()
+		// No new admission may enter after closed=true. Release inventory
+		// stripes before Close waits for immutable readers: an existing read
+		// can share their index and must be able to finish its final chunk.
+		inventory.Close()
+		facts := make(map[volume.ID]volume.WritebackFact, len(stores))
+		for _, v := range stores {
 			if proof == nil {
 				result = errors.Join(result, v.store.Close())
 				continue
@@ -452,7 +491,7 @@ func (s *Server) Close() error {
 			proof.Facts = append(proof.Facts, fact)
 			facts[fact.VolumeID] = fact
 		}
-		for _, staged := range s.recoveryVolumes {
+		for _, staged := range recovered {
 			result = errors.Join(result, staged.store.Close())
 		}
 		if s.control != nil {

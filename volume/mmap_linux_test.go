@@ -118,7 +118,7 @@ func TestMmapGrowthRescanShrinkAndBorrowLifetime(t *testing.T) {
 	if _, err := testPut(v, key, []byte("kept"), Options{}); err != nil {
 		t.Fatal(err)
 	}
-	h, err := v.Open(false)
+	pin, err := v.PinRead(key, 0, 4, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -129,10 +129,12 @@ func TestMmapGrowthRescanShrinkAndBorrowLifetime(t *testing.T) {
 		t.Fatal("Grow remapped while a read handle was alive", err)
 	case <-time.After(20 * time.Millisecond):
 	}
-	if string(readViewBytes(t, h, key, 0, 4)) != "kept" {
+	var pinned bytes.Buffer
+	pin.WriteTo(&pinned)
+	if pinned.String() != "kept" {
 		t.Fatal("pinned view changed")
 	}
-	h.Close()
+	pin.Close()
 	if err = <-grew; err != nil {
 		t.Fatal(err)
 	}
@@ -297,11 +299,9 @@ func TestMmapReadViewCoherentDuringOutsideLockCheckpoint(t *testing.T) {
 		if !bytes.Equal(second.Bytes(), want) {
 			return errors.New("physical overwrite tore borrowed data")
 		}
-		select {
-		case <-fence:
-			return errors.New("fence publication escaped an active handle")
-		default:
-		}
+		// Finishing a physical fence may retire the store while a borrowed RAM
+		// page is still used. The pinned immutable root must retain its ownership.
+
 		return nil
 	})
 	h.Close()

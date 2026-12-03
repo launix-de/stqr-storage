@@ -105,6 +105,19 @@ func TestOptionalWritebackFailureAtEveryWrite(t *testing.T) {
 		if _, e = testPut(v, testKey(1), []byte("confirmed"), Options{}); e != nil {
 			t.Fatal(e)
 		}
+		// Ranged edits of durable payload stay protected redo pages, so Close
+		// still crosses many write boundaries although new payload is in place.
+		durable := bytes.Repeat([]byte("d"), 64<<10)
+		if _, e = testPut(v, testKey(3), durable, Options{}); e != nil {
+			t.Fatal(e)
+		}
+		edited := bytes.Clone(durable)
+		for _, at := range []int{100, 20000, 40000, 60000} {
+			if _, e = testCAS(v, testKey(3), uint64(at), []byte("dd"), []byte("EE"), Options{Accepted: true}); e != nil {
+				t.Fatal(e)
+			}
+			copy(edited[at:], "EE")
+		}
 		target := bytes.Repeat([]byte("accepted"), 9000)
 		if _, e = testPut(v, testKey(1), []byte("changed"), Options{Accepted: true}); e != nil {
 			t.Fatal(e)
@@ -128,11 +141,13 @@ func TestOptionalWritebackFailureAtEveryWrite(t *testing.T) {
 			}
 			mustGet(t, r, testKey(1), []byte("changed"))
 			mustGet(t, r, testKey(2), target)
+			mustGet(t, r, testKey(3), edited)
 		} else {
 			if closeErr == nil {
 				t.Fatal("successfulClose failedrestoration", cut)
 			}
 			mustGet(t, r, testKey(1), []byte("confirmed"))
+			mustGet(t, r, testKey(3), durable)
 			if _, _, e = testGet(r, testKey(2)); !errors.Is(e, ErrNotFound) {
 				t.Fatalf("hybrid cut%d: %v", cut, e)
 			}
@@ -259,7 +274,7 @@ func TestOptionalWritebackFreePayloadMustAuthenticate(t *testing.T) {
 	}
 	var off uint64
 	v.deferred.store.eachSorted(func(pos uint64, flag byte, _ []byte) error {
-		if flag == 1 {
+		if flag == dirtyFree || flag == dirtyDirect {
 			off = pos
 		}
 		return nil
@@ -412,8 +427,8 @@ func TestOptionalWritebackLargerTailIsBoundedAndAuthenticated(t *testing.T) {
 		t.Fatal(e)
 	}
 	defer v.Close()
-	t.Logf("file pending-tail validation: payload=%d readBytes=%d elapsed=%s cachedPages=%d cap=%d", len(payload), v.IOStats().ReadBytes+v.IOStats().ViewReadBytes, time.Since(start), len(v.deferred.store.pages), deferredPageLimit)
-	if len(v.deferred.store.pages) > deferredPageLimit {
+	t.Logf("file pending-tail validation: payload=%d readBytes=%d elapsed=%s cachedPages=%d cap=%d", len(payload), v.IOStats().ReadBytes+v.IOStats().ViewReadBytes, time.Since(start), v.deferred.store.held, deferredPageLimit)
+	if v.deferred.store.held > deferredPageLimit {
 		t.Fatal("unbounded restored payload RAM")
 	}
 	got, ok := v.RestoredWritebackFact()
@@ -680,24 +695,33 @@ func TestOptionalWritebackValidatesActiveRootAfterCollapseAndReuse(t *testing.T)
 	if v.Header().ObjectRoot == oldRoot {
 		t.Fatal("fixture root didnot collapse")
 	}
-	reused := false
-	last := uint64(0)
-	for n := uint64(1000); n < 1200; n++ {
-		if _, e = testPut(v, testKey(n), bytes.Repeat([]byte{0xd3}, PageSize), Options{Accepted: true}); e != nil {
-			t.Fatal(e)
-		}
-		last = n
-		page, ok, err := v.deferred.store.get(oldRoot)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if ok && string(page[:4]) != "BPT2" {
-			reused = true
-			break
-		}
+	// New PUTs reserve only durable-free final payload locations. Force metadata
+	// reuse explicitly so the test still exercises a retired canonical root page,
+	// without depending on the old whole-PUT allocator overwriting that page.
+	v.mu.Lock()
+	v.beginStaging()
+	tx := v.transaction()
+	currentRoot := tx.sb.ObjectRoot
+	activeNode, moveErr := tx.node(currentRoot)
+	if moveErr == nil {
+		tx.pending = append(tx.pending, allocation{oldRoot, PageSize, true})
+		tx.busy = append(tx.busy, allocation{oldRoot, PageSize, true})
+		tx.sb.FreeBytes -= PageSize
+		tx.sb.MetadataBytes += PageSize
+		tx.putNode(oldRoot, activeNode)
+		tx.sb.ObjectRoot = oldRoot
+		tx.release(currentRoot, PageSize, true)
+		moveErr = tx.commit(false)
 	}
-	if !reused {
-		t.Fatal("fixture allocator didnot reuse formerroot")
+	tx.close()
+	v.endStaging()
+	v.mu.Unlock()
+	if moveErr != nil {
+		t.Fatal("reuse former root as active metadata", moveErr)
+	}
+	last := uint64(1000)
+	if _, e = testPut(v, testKey(last), bytes.Repeat([]byte{0xd3}, PageSize), Options{Accepted: true}); e != nil {
+		t.Fatal(e)
 	}
 	fact, e := v.CloseWithWritebackToken(ID{3})
 	if e != nil {

@@ -2,6 +2,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"strings"
 	"testing"
@@ -121,7 +122,7 @@ func TestUploadFrameAdmissionBackpressure(t *testing.T) {
 			case <-time.After(time.Second):
 				t.Fatal("release did not wake receiver")
 			}
-			if ws.pendingUploadFrames != limit || ws.pendingUploadFrameBytes != limit*bytes {
+			if count, pending := ws.uploadFrames.usage(); count != limit || pending != limit*bytes {
 				t.Fatal("incorrect accounting")
 			}
 			blocked := make(chan bool, 1)
@@ -142,7 +143,6 @@ func TestUploadFrameAdmissionBackpressure(t *testing.T) {
 func TestUploadFrameBudgetIncludesWaitingCallbacks(t *testing.T) {
 	ws := connectionTestSession(testServer(t))
 	ws.authorization = &connectionAuthorization{}
-	ws.requests = make(chan client.Message)
 	work := connectionTestMessage(client.ObjectAccepted, client.FireAndForget)
 	ws.admitConnectionMessage(work) // Keep headerReady blocked for every frame.
 	e := client.Encoder{}
@@ -154,10 +154,32 @@ func TestUploadFrameBudgetIncludesWaitingCallbacks(t *testing.T) {
 		if !ws.reserveUploadFrame(len(frame.Body)) {
 			t.Fatal("frame reservation")
 		}
-		ws.requests <- frame
+		m, memory, err := ws.readMemoryMessage(bytes.NewReader(client.EncodeMessage(frame)))
+		if err != nil || !ws.retainInputMemory(m, memory) {
+			t.Fatal("paid frame input", err)
+		}
+		ws.markUploadFrame(m, work.ID)
+		if !ws.enqueueRequest(m) {
+			t.Fatal("frame enqueue")
+		}
 	}
-	// Unbuffered delivery proves the receive queue drained into callbacks, whose
-	// blocked predecessor must still consume the same admission credits.
+	// An inline Ping behind all frames proves the FIFO dispatched every waiting
+	// callback. Their blocked header must still consume frame and input credits.
+	ping := connectionTestMessage(client.Ping, client.Request)
+	m, memory, err := ws.readMemoryMessage(bytes.NewReader(client.EncodeMessage(ping)))
+	if err != nil || !ws.retainInputMemory(m, memory) || !ws.admitConnectionMessage(m) || !ws.enqueueRequest(m) {
+		t.Fatal("paid dispatcher barrier", err)
+	}
+	select {
+	case wire := <-ws.responses:
+		reply, err := client.DecodeMessage(wire)
+		if err != nil || reply.ID != ping.ID {
+			t.Fatal("dispatcher barrier reply", reply, err)
+		}
+		ws.releaseOutputMemory(wire)
+	case <-time.After(time.Second):
+		t.Fatal("dispatcher did not pass waiting callbacks")
+	}
 	blocked := make(chan bool, 1)
 	go func() { blocked <- ws.reserveUploadFrame(len(frame.Body)) }()
 	select {
@@ -179,9 +201,8 @@ func TestUploadFrameBudgetIncludesWaitingCallbacks(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("waiting callbacks did not stop on disconnect")
 	}
-	ws.frameMu.Lock()
-	defer ws.frameMu.Unlock()
-	if ws.pendingUploadFrames != 0 || ws.pendingUploadFrameBytes != 0 {
+	if count, pending := ws.uploadFrames.usage(); count != 0 || pending != 0 {
 		t.Fatal("callback reservations leaked")
 	}
+	ws.releaseRemainingInputMemory()
 }

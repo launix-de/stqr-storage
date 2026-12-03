@@ -5,9 +5,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"math"
+	"reflect"
 	"sort"
 	"time"
 
@@ -130,7 +130,7 @@ func (s *Server) executeBuckets(m client.Message, p principal) ([]byte, int, err
 		if err := s.requireAdmin(p); err != nil {
 			return nil, 0, err
 		}
-		usageContext, cancelUsage := context.WithTimeout(s.ctx, 3*time.Second)
+		usageContext, cancelUsage := context.WithTimeout(adminRequestContext(s, p), 3*time.Second)
 		defer cancelUsage()
 		d := client.Decoder{B: m.Body}
 		after := d.Text()
@@ -138,10 +138,23 @@ func (s *Server) executeBuckets(m client.Message, p principal) ([]byte, int, err
 		if d.Done() != nil || limit == 0 || limit > 1000 {
 			return nil, 0, fail(400, "BUCKET_LIST requires after-name Text and limit 1..1000")
 		}
-		list := s.bucketSnapshots()
-		usageImage := s.dashboardBucketUsage()
+		list, listRelease, listErr := s.metadataBucketSnapshots(usageContext)
+		if listErr != nil {
+			return nil, 0, listErr
+		}
+		defer listRelease()
+		usageImage, usageErr := s.dashboardBucketUsageMetadata(usageContext)
+		if usageErr != nil {
+			return nil, 0, usageErr
+		}
 		sort.Slice(list, func(i, j int) bool { return list[i].Name < list[j].Name })
-		page := []bucketListEntry{}
+		pageCapacity := min(int(limit), len(list))
+		projection, projectionErr := s.metadataScratch(usageContext, uint64(pageCapacity)*uint64(reflect.TypeFor[bucketListEntry]().Size())+128)
+		if projectionErr != nil {
+			return nil, 0, projectionErr
+		}
+		defer projection()
+		page := make([]bucketListEntry, 0, pageCapacity)
 		budget := client.MaxMessage - 1024
 		next := ""
 		for _, b := range list {
@@ -173,24 +186,26 @@ func (s *Server) executeBuckets(m client.Message, p principal) ([]byte, int, err
 				usageImage.annotate(&entry)
 			}
 			s.addQuotaDiagnostics(&entry)
-			encoded, e := json.Marshal(entry)
+			encoded, rowRelease, e := s.metadataRow(usageContext, entry)
 			if e != nil {
 				return nil, 0, e
 			}
-			if len(encoded)+1 > budget {
+			rowSize := len(encoded)
+			rowRelease()
+			if rowSize+1 > budget {
 				if len(page) == 0 {
 					return nil, 0, fail(413, "bucket description exceeds a response page")
 				}
 				next = page[len(page)-1].Name
 				break
 			}
-			budget -= len(encoded) + 1
+			budget -= rowSize + 1
 			page = append(page, entry)
 		}
-		return jsonText(struct {
+		return s.metadataResult(usageContext, struct {
 			Buckets []bucketListEntry `json:"buckets"`
 			Next    string            `json:"next"`
-		}{page, next}), 200, nil
+		}{page, next}, 200)
 	}
 	receipt, replay, err := s.bucketReceipt(p, m)
 	if err != nil {
@@ -433,9 +448,8 @@ func (s *Server) executeBuckets(m client.Message, p principal) ([]byte, int, err
 		receipt.Status = 201
 	}
 	var orphanAccounts *accountsImage
-	var orphanIDs []string
 	if m.Opcode == client.BucketDelete && deleteUsers {
-		orphanAccounts, orphanIDs, err = s.bucketOrphanAccounts(description)
+		orphanAccounts, _, err = s.bucketOrphanAccounts(description)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -467,20 +481,6 @@ func (s *Server) executeBuckets(m client.Message, p principal) ([]byte, int, err
 		if err = s.writeBlob("accounts", *orphanAccounts); err != nil {
 			return nil, 0, err
 		}
-		for _, id := range orphanIDs {
-			s.invalidateUserConnections(id)
-		}
-		removed := make(map[string]bool, len(orphanIDs))
-		for _, id := range orphanIDs {
-			removed[id] = true
-		}
-		s.authMu.Lock()
-		for key, session := range s.sessions {
-			if removed[session.UserID] {
-				delete(s.sessions, key)
-			}
-		}
-		s.authMu.Unlock()
 	}
 	s.updateAdminCapacity()
 	if m.Opcode == client.BucketDelete || description.DesiredPolicy != nil {

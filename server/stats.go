@@ -2,7 +2,9 @@
 package server
 
 import (
+	"context"
 	"os"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -16,6 +18,10 @@ import (
 // CollectStats is shared by dashboard and placement planning. The peer transport
 // pushes these same source-bound snapshots; liveness never changes membership.
 func (s *Server) CollectStats(filter client.StatsFilter) client.StatsSnapshot {
+	snap, _ := s.collectStatsMetadata(nil, filter)
+	return snap
+}
+func (s *Server) collectStatsMetadata(ctx context.Context, filter client.StatsFilter) (client.StatsSnapshot, error) {
 	// Pin the configuration/cohort and retired counters together, then release
 	// the node lock before native Volume accessors can wait for storage locks.
 	// Otherwise a writer holding a Volume handle and needing node admission can
@@ -32,13 +38,24 @@ func (s *Server) CollectStats(filter client.StatsFilter) client.StatsSnapshot {
 	cfgNode, generation, joinPending := s.cfg.Node, s.cfg.Generation, s.cfg.JoinPending
 	retired := s.retiredIO
 	control, scopes, hasController := s.control, s.scopes, s.controller != nil
+	count := uint64(len(s.volumes))
+	cohortRelease, err := s.metadataScratch(ctx, count*uint64(reflect.TypeFor[volumeInput]().Size())+4096)
+	if err != nil {
+		s.mu.RUnlock()
+		return client.StatsSnapshot{}, err
+	}
+	defer cohortRelease()
+	if err := s.metadataProjection(ctx, count*uint64(reflect.TypeFor[client.VolumeStats]().Size())+256); err != nil {
+		s.mu.RUnlock()
+		return client.StatsSnapshot{}, err
+	}
 	volumes := make([]volumeInput, 0, len(s.volumes))
 	for _, m := range s.volumes {
 		volumes = append(volumes, volumeInput{store: m.store, path: m.config.Path, draining: m.config.State == "draining", pending: len(m.config.PlacementGroupsPending) > 0})
 	}
 	s.mu.RUnlock()
 	node, _ := parseID(cfgNode.ID)
-	snap := client.StatsSnapshot{Schema: 1, Node: client.ID(node), BootID: s.boot, Sequence: s.sequence.Add(1), CapturedUnixNS: uint64(time.Now().UnixNano()), WindowNS: uint64(3 * time.Second), MembershipEpoch: 1, Generation: generation, MapRevision: generation, Volumes: []client.VolumeStats{}, Buckets: []client.BucketStats{}, Ranges: []client.RangeStats{}}
+	snap := client.StatsSnapshot{Schema: 1, Node: client.ID(node), BootID: s.boot, Sequence: s.sequence.Add(1), CapturedUnixNS: uint64(time.Now().UnixNano()), WindowNS: uint64(3 * time.Second), MembershipEpoch: 1, Generation: generation, MapRevision: generation, Volumes: make([]client.VolumeStats, 0, len(volumes)), Buckets: []client.BucketStats{}, Ranges: []client.RangeStats{}}
 	snap.IO = retired
 	if scopes != nil {
 		if activity := scopes.activity.Load(); activity != nil && activity.Active > 0 {
@@ -112,7 +129,7 @@ func (s *Server) CollectStats(filter client.StatsFilter) client.StatsSnapshot {
 		}
 	}
 	if !matches(filter.Nodes, snap.Node) {
-		return snap
+		return snap, nil
 	}
 	for _, m := range volumes {
 		v := m.store.Stats()
@@ -142,12 +159,16 @@ func (s *Server) CollectStats(filter client.StatsFilter) client.StatsSnapshot {
 			snap.ReasonBits |= 1 << 3
 		}
 	}
-	s.collectQuotaStats(&snap, filter)
+	if err := s.collectQuotaStatsMetadata(ctx, &snap, filter); err != nil {
+		return client.StatsSnapshot{}, err
+	}
 	if filter.IncludeRanges && scopes != nil {
-		scopes.collectRangeTelemetry(&snap)
+		if err := scopes.collectRangeTelemetryMetadata(ctx, &snap); err != nil {
+			return client.StatsSnapshot{}, err
+		}
 	}
 	sort.Slice(snap.Volumes, func(i, j int) bool { return snap.Volumes[i].ID.String() < snap.Volumes[j].ID.String() })
-	return snap
+	return snap, nil
 }
 func matches(ids []client.ID, id client.ID) bool {
 	if len(ids) == 0 {
@@ -189,14 +210,37 @@ func filterSnapshot(snap client.StatsSnapshot, f client.StatsFilter) client.Stat
 }
 func (s *Server) publishStats() {
 	s.publishVersions()
-	snap := s.CollectStats(client.StatsFilter{IncludeRanges: true})
+	ctx, cleanup, err := s.withNodeMemory(s.ctx)
+	if err != nil {
+		return
+	}
+	snap, err := s.collectStatsMetadata(ctx, client.StatsFilter{IncludeRanges: true})
+	if err != nil {
+		cleanup()
+		return
+	}
 	s.observeStatistics(snap)
-	s.latest.Store(&snap)
-	s.broadcastStats(snap)
+	s.replaceLatestStats(&snap, cleanup)
+	// The cache read pin permits only paid RAM capture/queueing, never socket I/O.
+	// A concurrent newer publication may coalesce this push to the newer image.
+	s.withLatestStats(func(latest *client.StatsSnapshot) {
+		if latest != nil {
+			s.broadcastStats(*latest)
+		}
+	})
 }
 
 func (s *Server) broadcastStats(snap client.StatsSnapshot) {
+	ctx, cleanup, err := s.withNodeMemory(s.ctx)
+	if err != nil {
+		return
+	}
+	defer cleanup()
 	s.wsMu.Lock()
+	if err = s.metadataProjection(ctx, uint64(len(s.sockets))*16+128); err != nil {
+		s.wsMu.Unlock()
+		return
+	}
 	sockets := make([]*wsSession, 0, len(s.sockets))
 	for ws := range s.sockets {
 		sockets = append(sockets, ws)

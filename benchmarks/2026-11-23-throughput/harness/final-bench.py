@@ -1,5 +1,5 @@
 from pathlib import Path
-s=Path('/tmp/stqr-throughput-benchmark/bench.py').read_text().split('\ntry:\n lower=',1)[0]
+s=Path(__file__).resolve().with_name('bench.py').read_text().split('\ntry:\n lower=',1)[0]
 s='\n'.join(line for line in s.splitlines() if not line.startswith('with urllib.request.urlopen('))
 exec(compile(s,'bench.py','exec'))
 rows=json.loads((W/'results.json').read_text());B=json.loads((W/'buckets.json').read_text());lower=B['lower']

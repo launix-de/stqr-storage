@@ -17,12 +17,28 @@ const ConnectionSync uint16 = 0x0122
 const CapabilityConnectionSync uint64 = 1 << 19
 
 type connectionSubmission struct {
+	credit          *sdkCredit
 	sequence        uint64
 	noAck, accepted bool
 	acknowledged    bool
 	message         Message // routing reference only; payload ownership stays with send queue
 	err             error
 }
+
+func (t *objectTransport) forgetConnectionWriteLocked(id ID) {
+	if work := t.connectionWrites[id]; work != nil {
+		work.credit.Release()
+		delete(t.connectionWrites, id)
+	}
+}
+func (t *objectTransport) forgetConnectionWrites() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for id := range t.connectionWrites {
+		t.forgetConnectionWriteLocked(id)
+	}
+}
+
 type connectionReceipt struct {
 	mark      CommitMark
 	sequence  uint64
@@ -97,6 +113,12 @@ func (t *objectTransport) enqueueOperation(ctx context.Context, m Message, mutat
 			t.mu.Unlock()
 			return ErrWouldBlock
 		}
+		receiptCredit, creditErr := reserveSDKMemory(ctx, receiptMemory, 256, false)
+		if creditErr != nil {
+			t.mu.Unlock()
+			return ErrWouldBlock
+		}
+		t.forgetConnectionWriteLocked(m.ID)
 		t.connectionSequence++
 		ref := m
 		ref.Body = append([]byte(nil), m.Body[:min(80, len(m.Body))]...)
@@ -104,7 +126,7 @@ func (t *objectTransport) enqueueOperation(ctx context.Context, m Message, mutat
 		if m.Opcode == ObjectAccepted && len(m.Body) >= 82 {
 			ref.Opcode = uint16(m.Body[80]) | uint16(m.Body[81])<<8
 		}
-		tracked = &connectionSubmission{sequence: t.connectionSequence, noAck: m.Kind == FireAndForget, accepted: m.Opcode == ObjectAccepted || m.Opcode == ObjectReference, message: ref}
+		tracked = &connectionSubmission{credit: receiptCredit, sequence: t.connectionSequence, noAck: m.Kind == FireAndForget, accepted: m.Opcode == ObjectAccepted || m.Opcode == ObjectReference, message: ref}
 		t.connectionWrites[m.ID] = tracked
 	}
 	if cut, _ := ctx.Value(connectionCutKey{}).(*connectionCut); cut != nil && !cut.captured && m.Opcode == ConnectionSync {
@@ -120,7 +142,7 @@ func (t *objectTransport) enqueueOperation(ctx context.Context, m Message, mutat
 		if tracked != nil {
 			t.mu.Lock()
 			if t.connectionWrites[m.ID] == tracked {
-				delete(t.connectionWrites, m.ID)
+				t.forgetConnectionWriteLocked(m.ID)
 			}
 			t.mu.Unlock()
 		}
@@ -142,7 +164,7 @@ func (t *objectTransport) finishConnectionRequest(id ID, r wireReply, err error)
 			confirmed = len(receipt) != 0
 		}
 		if err != nil || !work.accepted && len(receipt) == 0 {
-			delete(t.connectionWrites, id)
+			t.forgetConnectionWriteLocked(id)
 		} else if mark, decodeErr := DecodeCommitMark(receipt); decodeErr == nil {
 			// Header 49 confirms only its own boot-qualified prefix. An
 			// independent unacknowledged mutation still has an unknown outcome.
@@ -152,6 +174,10 @@ func (t *objectTransport) finishConnectionRequest(id ID, r wireReply, err error)
 			// Record the result before delivering it: EOF can race the caller receiving its ACK.
 			work.acknowledged = true
 			t.recordConnectionReceiptLocked(mark, confirmed)
+			// The boot-qualified cumulative prefix replaces this individual
+			// answered request. Retaining every ACK until an optional Sync
+			// would exhaust receipt memory in otherwise healthy long sessions.
+			t.forgetConnectionWriteLocked(id)
 		}
 	}
 }
@@ -188,7 +214,7 @@ func (t *objectTransport) receiveConnectionError(m Message) error {
 func (t *objectTransport) hasConnectionWork() bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return len(t.connectionWrites) > 0 || t.connectionReadSequence > t.connectionReadSynced
+	return len(t.connectionWrites) > 0 || len(t.connectionReceipts) > 0 || t.connectionReceiptErr != nil || t.connectionReadSequence > t.connectionReadSynced
 }
 func (t *objectTransport) syncConnection(ctx context.Context) error {
 	// One caller owns this transport's captured cut while retrying. Waiting
@@ -288,7 +314,7 @@ func (t *objectTransport) syncConnection(ctx context.Context) error {
 	}
 	for id, work := range t.connectionWrites {
 		if work.sequence <= cut.sequence {
-			delete(t.connectionWrites, id)
+			t.forgetConnectionWriteLocked(id)
 		}
 	}
 	if t.connectionReadSynced < cut.readSequence {
@@ -315,7 +341,7 @@ func (t *objectTransport) connectionFenceFailure(cut *connectionCut, err error) 
 	if errors.As(err, &status) && first != nil && errors.As(first.err, &prior) && status.Status == prior.Status && (status.Message == prior.Message || status.Message == fmt.Sprintf("request %s opcode %04x: %s", first.message.ID.String(), ObjectAccepted, prior.Message)) {
 		for id, work := range t.connectionWrites {
 			if work.sequence <= cut.sequence && work.noAck && work.err != nil {
-				delete(t.connectionWrites, id)
+				t.forgetConnectionWriteLocked(id)
 			}
 		}
 		return first.err, true
@@ -388,7 +414,7 @@ func (t *objectTransport) syncDisconnectedCut(ctx context.Context, requested *co
 	}
 	for id, work := range t.connectionWrites {
 		if work.sequence <= cut {
-			delete(t.connectionWrites, id)
+			t.forgetConnectionWriteLocked(id)
 		}
 	}
 	if t.connectionReadSynced < readCut {
@@ -418,7 +444,7 @@ func (c *Client) syncConnections(ctx context.Context, except *objectTransport) e
 			// transport. Admission and dependency observation use submitMu too.
 			t.submitMu.Lock()
 			t.mu.Lock()
-			if len(t.connectionWrites) == 0 && t.connectionReadSequence <= t.connectionReadSynced {
+			if len(t.connectionWrites) == 0 && len(t.connectionReceipts) == 0 && t.connectionReceiptErr == nil && t.connectionReadSequence <= t.connectionReadSynced {
 				c.mu.Lock()
 				delete(c.connectionTransports, t)
 				c.mu.Unlock()
@@ -454,6 +480,7 @@ func (c *Client) PutRangeAsync(ctx context.Context, id ObjectID, off uint64, dat
 	return c.putAsync(ctx, objectPutRange, id, off, data, opt)
 }
 func (c *Client) putAsync(ctx context.Context, op uint16, id ObjectID, off uint64, data []byte, opt PutOptions) error {
+	ctx = c.memoryContext(ctx)
 	if err := c.ready(ctx); err != nil {
 		return err
 	}
@@ -481,6 +508,11 @@ func (c *Client) putAsync(ctx context.Context, op uint16, id ObjectID, off uint6
 		_, err := c.PutRange(ctx, id, off, data, opt)
 		return err
 	}
+	credit, err := reserveSDKMemory(ctx, compatibilityMemory, uint64(2*(len(data)+128)), true)
+	if err != nil {
+		return err
+	}
+	defer credit.Release()
 	e := Encoder{}
 	c.objectRef(&e, id)
 	if op == objectPutRange {
@@ -511,6 +543,7 @@ func (c *Client) putAsync(ctx context.Context, op uint16, id ObjectID, off uint6
 		return err
 	}
 	if t.capabilities&CapabilityConnectionSync == 0 {
+		credit.Release() // fallback obtains its own compatibility allocation
 		opt.Accepted = true
 		opt.RequestID = request
 		if op == objectPut {

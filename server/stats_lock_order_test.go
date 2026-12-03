@@ -67,15 +67,19 @@ func TestCollectStatsReleasesNodeLockBeforeNativeVolumeWait(t *testing.T) {
 	m := &managedVolume{store: v, config: VolumeConfig{ID: id, Path: "before", State: "active"}}
 	s := &Server{cfg: Config{Node: NodeConfig{ID: newID()}, Generation: 7}, volumes: map[string]*managedVolume{id: m}}
 	s.retiredIO.PhysicalReadBytes = 11
+	// Warm the admission aggregate before measuring history; installing the
+	// blocking observer below must not introduce bootstrap index reads.
+	if err := v.SetAdmission(nil); err != nil {
+		t.Fatal(err)
+	}
 	nativeIO := volumeAccessIO(v.IOStats())
 	if nativeIO.PhysicalWriteBytes == 0 {
 		t.Fatal("fixture has no native I/O history positive control")
 	}
-	h, err := v.Open(true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer h.Close()
+	// Handles no longer hold a metadata lock while idle. Pause the actual
+	// metadata cut so the lock-order assertion still observes a real wait.
+	resume := pauseCleanupMetadata(t, v)
+	defer resume()
 	stats := make(chan client.StatsSnapshot, 1)
 	go collectStatsNativeLockProbe(s, stats)
 	awaitStatsNativeWait(t)
@@ -96,7 +100,7 @@ func TestCollectStatsReleasesNodeLockBeforeNativeVolumeWait(t *testing.T) {
 	select {
 	case <-changed:
 	case <-time.After(time.Second):
-		h.Close()
+		resume()
 		<-stats
 		<-changed
 		t.Fatal("stats held node lock while waiting for the native volume")
@@ -107,7 +111,7 @@ func TestCollectStatsReleasesNodeLockBeforeNativeVolumeWait(t *testing.T) {
 		t.Fatal("stats skipped the held volume")
 	default:
 	}
-	h.Close()
+	resume()
 	snap := <-stats
 	if snap.Generation != 7 || snap.NodeState != 0 || len(snap.Volumes) != 1 || snap.Volumes[0].Path != "before" || snap.Volumes[0].State == 0 {
 		t.Fatalf("configuration escaped its coherent snapshot: %+v", snap)

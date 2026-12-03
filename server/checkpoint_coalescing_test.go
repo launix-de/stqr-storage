@@ -3,6 +3,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -313,22 +314,31 @@ func TestConnectionCheckpointConcurrentCapturedCut(t *testing.T) {
 		}
 	}
 	// TryOpenBuffered may lose the metadata TryLock to another captured-cut
-	// waiter. Require progress while physical IO is still gated, not success
-	// on one opportunistic admission attempt.
+	// waiter. Its later Put can also lose a TryLock during private preparation.
+	// Require progress while physical IO is still gated, not success on one
+	// opportunistic admission attempt.
 	deadline := time.Now().Add(5 * time.Second)
-	h, ok, err := stores[0].TryOpenBuffered()
-	for err == nil && !ok && time.Now().Before(deadline) {
+	var later uint64
+	for {
+		h, ok, err := stores[0].TryOpenBuffered()
+		if err == nil && ok {
+			_, err = h.Put(volume.Key{Bucket: b.ID(), Object: volume.ObjectID{1}}, []byte("later"), volume.Options{Accepted: true})
+			if err == nil {
+				var generationErr error
+				later, generationErr = h.Generation()
+				h.Close()
+				if generationErr != nil {
+					t.Fatal("published write lost its generation", generationErr)
+				}
+				break
+			}
+			h.Close()
+		}
+		var published interface{ MayHavePublished() bool }
+		if err != nil && (!errors.Is(err, volume.ErrBusy) || errors.As(err, &published) && published.MayHavePublished()) || time.Now().After(deadline) {
+			t.Fatal("later buffered write could not proceed while checkpoint blocked", ok, err)
+		}
 		time.Sleep(time.Millisecond)
-		h, ok, err = stores[0].TryOpenBuffered()
-	}
-	if err != nil || !ok {
-		t.Fatal("later buffered write could not proceed while checkpoint blocked", ok, err)
-	}
-	_, err = h.Put(volume.Key{Bucket: b.ID(), Object: volume.ObjectID{1}}, []byte("later"), volume.Options{Accepted: true})
-	later, genErr := h.Generation()
-	h.Close()
-	if err != nil || genErr != nil {
-		t.Fatal(err, genErr)
 	}
 	ws.observeConnectionVolume(stores[0], later)
 	unblock()

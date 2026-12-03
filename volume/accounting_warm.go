@@ -13,7 +13,6 @@ var errAccountingWarmPage = errors.New("accounting bootstrap page complete")
 type accountingWarmProgress struct {
 	epoch           uint64
 	sb              Superblock
-	scan            *Volume
 	all, owned      map[ID]bucketAllocation
 	ranges          *accountingRangeIndex
 	proofs          map[ID]bucketOwnershipProof
@@ -32,7 +31,7 @@ func (p *accountingWarmProgress) matches(v *Volume) bool {
 }
 
 // One-time recovery is bounded and resumable. A cancelled call keeps only its
-// cursor, O(bucket/range) counters and bounded private caches. Each page releases
+// cursor and O(bucket/range) counters. Existing bounded caches are shared. Each page releases
 // the metadata lock; no partially counted state is made available to admission.
 // A changed native header/predicate epoch invalidates the partial proof.
 func (v *Volume) warmAccountingPages(ctx context.Context) error {
@@ -74,7 +73,6 @@ func (v *Volume) warmAccountingPages(ctx context.Context) error {
 		if v.rangeAccounting != nil {
 			p.rangeRows = len(v.rangeAccounting.rows)
 		}
-		p.scan = &Volume{sb: v.sb, limit: v.limit, cache: newCache(256, 2<<20), nodes: newNodeCache(256, 2<<20), state: v.state}
 		v.accountProgress = p
 	}
 	v.mu.Unlock()
@@ -91,20 +89,22 @@ func (v *Volume) warmAccountingPages(ctx context.Context) error {
 			if p.epoch != v.accountEpoch || p.sb != v.sb {
 				return ErrBusy
 			}
-			// A physical checkpoint may replace a retained view between pages without
-			// changing visible content. Rebind under its lifetime lock and discard only
-			// the bounded page/object caches that might reference the old mapping.
-			scan := p.scan
-			if scan.deferred != v.deferred || scan.fence != v.fence {
-				scan.cache = newCache(256, 2<<20)
-				scan.nodes = newNodeCache(256, 2<<20)
+			// Own this batch's immutable metadata and decoded descriptors;
+			// reuse only the node's already bounded/prepaid metadata caches.
+			state, err := v.acquirePublishedRead()
+			if err != nil {
+				return err
 			}
+			defer state.release()
+			scope := v.newMetadataLease()
+			defer scope.close()
+			scan := metadataResolver(&state.view, scope)
 			scan.dev = &meteredIO{VolumeIO: &accountingContextIO{VolumeIO: v.dev, ctx: ctx}}
-			scan.deferred, scan.staging, scan.fence, scan.checkpointing = v.deferred, v.staging, v.fence, v.checkpointing
+
 			totals, aggregate := v.ownerStamp.(OwnershipBucketTotals)
 			count := 0
 			lower := p.cursor
-			err := scan.walkIndexBounds(lower, indexKey{0xff}, func(x indexEntry) error {
+			err = scan.walkIndexBounds(lower, indexKey{0xff}, func(x indexEntry) error {
 				if p.hasCursor && !lessKey(p.cursor, x.Key) {
 					return nil
 				}

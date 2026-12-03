@@ -68,6 +68,7 @@ func TestChangedOwnershipStampStillWaitsForNativeSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer h.Close()
+	v.mu.RLock() // Actual metadata snapshot lifetime.
 	done := make(chan error, 1)
 	go changeOwnershipAdmissionProbe(v, done)
 	buf := make([]byte, 128<<10)
@@ -83,6 +84,7 @@ func TestChangedOwnershipStampStillWaitsForNativeSnapshot(t *testing.T) {
 		}
 		runtime.Gosched()
 	}
+	v.mu.RUnlock()
 	h.Close()
 	if err = <-done; err != nil {
 		t.Fatal(err)

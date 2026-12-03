@@ -13,15 +13,20 @@ import (
 	"time"
 
 	"github.com/launix-de/stqr-storage/client"
+	"github.com/launix-de/stqr-storage/internal/stripelock"
 	"github.com/launix-de/stqr-storage/volume"
 )
 
-func membershipFixture(t *testing.T) (*Server, *Bucket, *volume.Volume, *volume.Volume) {
+func membershipFixture(t *testing.T, smallB ...bool) (*Server, *Bucket, *volume.Volume, *volume.Volume) {
 	t.Helper()
 	n := startDaemonTestNode(t, filepath.Join(t.TempDir(), "node.yaml"), nil, false)
 	s := n.node
 	a := addReplicaDataVolume(t, s, "membership-a", "hdd", 16<<20)
-	b := addReplicaDataVolume(t, s, "membership-b", "hdd", 16<<20)
+	secondSize := int64(16 << 20)
+	if len(smallB) > 0 && smallB[0] {
+		secondSize = volume.MinVolumeSize
+	}
+	b := addReplicaDataVolume(t, s, "membership-b", "hdd", secondSize)
 	group := volume.ID{0x13}
 	policy := storagePolicy(DefaultBucketPolicy())
 	centralPGRequest(t, s, group, 0, PlacementMask{Storage: &policy, Nodes: []PlacementNode{{NodeID: s.cfg.Node.ID, Mode: VolumesWhitelist, Volumes: []string{a.Identity().VolumeID.String(), b.Identity().VolumeID.String()}}}})
@@ -117,8 +122,30 @@ func membershipFixture(t *testing.T) (*Server, *Bucket, *volume.Volume, *volume.
 }
 
 func TestMembershipExistingUnpinnedVolumeProgress(t *testing.T) {
-	s, b, a, other := membershipFixture(t)
-	p := quotaPrincipal(t, s)
+	s, b, _, a, other, p, firstID, secondID := parallelIndependentFixture(t, func() (*Server, *Bucket, *Bucket, *volume.Volume, *volume.Volume, principal) {
+		s, b, a, other := membershipFixture(t, true)
+		return s, b, b, a, other, quotaPrincipal(t, s)
+	}, quotaSpreadID(1), quotaSpreadID(2))
+	for _, seed := range []struct {
+		store *volume.Volume
+		id    volume.ObjectID
+	}{{a, firstID}, {other, secondID}} {
+		h, e := seed.store.Open(true)
+		if e != nil {
+			t.Fatal(e)
+		}
+		_, e = h.Put(volume.Key{Bucket: b.ID(), Object: seed.id}, []byte("seed"), volume.Options{Accepted: true})
+		h.Close()
+		if e != nil {
+			t.Fatal(e)
+		}
+	}
+	b.usage.mu.Lock()
+	b.usage.invalidate()
+	b.usage.mu.Unlock()
+	if _, e := b.primeLogicalUsage(); e != nil {
+		t.Fatal(e)
+	}
 	gate := &parallelPayloadGate{Reader: bytes.NewReader([]byte("first")), entered: make(chan struct{}), release: make(chan struct{})}
 	var once sync.Once
 	release := func() { once.Do(func() { close(gate.release) }) }
@@ -126,7 +153,7 @@ func TestMembershipExistingUnpinnedVolumeProgress(t *testing.T) {
 	beforeA, beforeB := a.IOStats(), other.IOStats()
 	first := make(chan error, 1)
 	go func() {
-		_, err := b.mutateUnmetered(context.Background(), p, volume.ObjectID{1}, 0x0102, 0, 5, gate, nil, parallelOpts())
+		_, err := b.mutateUnmetered(context.Background(), p, firstID, 0x0102, 0, 5, gate, nil, quotaStripeOptions(b.ID(), firstID))
 		first <- err
 	}()
 	select {
@@ -134,16 +161,18 @@ func TestMembershipExistingUnpinnedVolumeProgress(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("first writer did not enter")
 	}
+	// Whole-page replacement avoids a legitimate late packed-page stripe alias.
+	secondPayload := bytes.Repeat([]byte{'s'}, 2*volume.PageSize)
 	update := make(chan error, 1)
 	go func() {
-		_, err := b.Put(context.Background(), p, volume.ObjectID{2}, []byte("second"), parallelOpts())
+		_, err := b.Put(context.Background(), p, secondID, secondPayload, quotaStripeOptions(b.ID(), secondID))
 		update <- err
 	}()
 	awaitParallel(t, update)
 	read := make(chan error, 1)
 	go func() {
-		got, _, err := b.Get(withMembershipRead(context.Background()), p, volume.ObjectID{2})
-		if err == nil && string(got) != "second" {
+		got, _, err := b.Get(withMembershipRead(context.Background()), p, secondID)
+		if err == nil && !bytes.Equal(got, secondPayload) {
 			err = errors.New("wrong read data")
 		}
 		read <- err
@@ -200,12 +229,14 @@ func TestMembershipRequestIdentityGuardAcrossExistingObjects(t *testing.T) {
 	if err != nil || string(got) != "seed" {
 		t.Fatal("reused request changed B", string(got), err)
 	}
-	s.requestCoordination.mu.Lock()
-	left := len(s.requestCoordination.gates)
-	s.requestCoordination.mu.Unlock()
-	if left != 0 {
-		t.Fatal("request registry leak", left)
+	assertObjectStripeFree(t, volume.Key{Bucket: b.ID(), Object: volume.ObjectID{1}}, true)
+	var requestMask stripelock.Set
+	requestMask.Add(stripelock.Identity(id[:]), true)
+	probe := &stripelock.Guard{}
+	if !probe.TryExtend(requestMask) {
+		t.Fatal("request stripe leaked")
 	}
+	probe.Close()
 	assertParallelReservationsEmpty(t, s, b)
 }
 
@@ -247,12 +278,7 @@ func TestMembershipReadGuardsEndBefore32PayloadCopies(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("payload held administrative admission")
 	}
-	s.replicas.mu.Lock()
-	held := s.replicas.locks[volume.Key{Bucket: b.ID(), Object: volume.ObjectID{2}}] != nil
-	s.replicas.mu.Unlock()
-	if held {
-		t.Fatal("payload held object-key coordination")
-	}
+	assertObjectStripeFree(t, volume.Key{Bucket: b.ID(), Object: volume.ObjectID{2}}, true)
 	unblock()
 	for i := 0; i < 32; i++ {
 		awaitParallel(t, done)
@@ -262,15 +288,20 @@ func TestMembershipReadGuardsEndBefore32PayloadCopies(t *testing.T) {
 func TestMembershipInternalReadDoesNotAcquireOuterLocks(t *testing.T) {
 	s, b, _, _ := membershipFixture(t)
 	p := quotaPrincipal(t, s)
-	release := s.replicas.lock(volume.Key{Bucket: b.ID(), Object: volume.ObjectID{2}})
-	defer release()
+	key := volume.Key{Bucket: b.ID(), Object: volume.ObjectID{2}}
+	guard := stripelock.Lock(stripelock.Object(key.Bucket, key.Object))
+	defer guard.Close()
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
-	for _, ctx := range []context.Context{context.Background(), withoutMembershipRead(withMembershipRead(context.Background()))} {
-		done := make(chan error, 1)
-		go func(ctx context.Context) { _, _, err := b.Get(ctx, p, volume.ObjectID{2}); done <- err }(ctx)
-		awaitParallel(t, done)
+	done := make(chan error, 1)
+	go func() { _, _, e := b.Get(context.Background(), p, key.Object); done <- e }()
+	select {
+	case e := <-done:
+		t.Fatal("read bypassed object write cut", e)
+	case <-time.After(20 * time.Millisecond):
 	}
+	guard.Close()
+	awaitParallel(t, done)
 }
 
 func TestMembershipRelevantNamespacesRetainExactProbes(t *testing.T) {
@@ -388,10 +419,17 @@ func TestMembershipRealFalsepositiveCannotSelectCreateOwner(t *testing.T) {
 	}
 	src := bytes.NewReader([]byte("created-on-free-B"))
 	_, firstErr := b.mutateAttempt(context.Background(), p, key.Object, 0x0102, 0, uint64(src.Len()), src, nil, options)
-	var retry *exclusiveMutationRetry
-	if !errors.As(firstErr, &retry) || src.Len() != len("created-on-free-B") {
-		t.Fatal("Bloom-positive absent object created under R admission", firstErr, src.Len())
+	if firstErr != nil {
+		var expanded *volume.StripeRequirementsError
+		if !errors.As(firstErr, &expanded) || len(expanded.Writes) == 0 {
+			t.Fatal("falsepositive create failed without a prepublication stripe retry", firstErr)
+		}
 	}
+	if src.Len() != 0 {
+		t.Fatal("falsepositive create did not consume its prepared input", src.Len())
+	}
+	// The public operation reacquires the expanded mask and revalidates the
+	// exact negative candidate before publishing under the original request ID.
 	if _, err = b.Put(context.Background(), p, key.Object, []byte("created-on-free-B"), options); err != nil {
 		t.Fatal(err)
 	}
@@ -463,13 +501,12 @@ func TestMembershipDuplicateAndShadowCopiesKeepOriginalRules(t *testing.T) {
 		t.Fatal("uncommitted shadow replaced original", string(got), err)
 	}
 	// Nonzero receipt guards must remain independent of this object's data key.
-	release, err := s.lockRequestID(context.Background(), volume.ID{1})
-	if err != nil {
-		t.Fatal(err)
-	}
+	requestID := volume.ID{1}
+	requestGuard := stripelock.Lock(stripelock.Identity(requestID[:]))
+	release := requestGuard.Close
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err = s.lockRequestID(ctx, volume.ID{1}); !errors.Is(err, context.Canceled) {
+	if _, err = acquireObjectAdmission(ctx, b, p, volume.ObjectID{2}, requestID, true, nil); !errors.Is(err, context.Canceled) {
 		release()
 		t.Fatal("request guard ignored cancellation", err)
 	}
@@ -508,12 +545,7 @@ func TestMembershipHintedReadFallsBackInsteadOfWaitingForAdmission(t *testing.T)
 	awaitParallel(t, done)
 	// Fallback must also release its transient key coordination, not retain it
 	// while an exclusive caller may need that key for internal publication.
-	s.replicas.mu.Lock()
-	retained := s.replicas.locks[key] != nil
-	s.replicas.mu.Unlock()
-	if retained {
-		t.Fatal("full-probe fallback retained an object guard")
-	}
+	assertObjectStripeFree(t, key, true)
 	s.opMu.Unlock()
 	locked = false
 }

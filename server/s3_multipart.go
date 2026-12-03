@@ -115,9 +115,18 @@ func (s *Server) serveS3Multipart(w http.ResponseWriter, r *http.Request, p prin
 			Parts   []s3XMLPart `xml:"Part"`
 		}
 		if e := s3ReadXML(r, &request, 4<<20); e != nil {
+			if s3XMLPressure(w, e) {
+				return true
+			}
 			s3Error(w, 400, "MalformedXML", "Invalid completion document")
 			return true
 		}
+		releaseParts, e := reserveHTTPMetadata(r.Context(), uint64(len(request.Parts))*512+128)
+		if e != nil {
+			s3Failure(w, e)
+			return true
+		}
+		defer releaseParts()
 		parts := make([]client.S3CompletedPart, len(request.Parts))
 		for i, v := range request.Parts {
 			parts[i] = client.S3CompletedPart{Number: v.PartNumber, ETag: v.ETag, Checksums: v.checksums()}
@@ -249,11 +258,6 @@ func (s *Server) s3ListUploads(w http.ResponseWriter, r *http.Request, p princip
 		s3Failure(w, e)
 		return
 	}
-	uploads, e := api.MultipartUploads(r.Context())
-	if e != nil {
-		s3Failure(w, e)
-		return
-	}
 	type upload struct {
 		Key          string
 		ID           string `xml:"UploadId"`
@@ -294,36 +298,34 @@ func (s *Server) s3ListUploads(w http.ResponseWriter, r *http.Request, p princip
 		s3XML(w, result)
 		return
 	}
-	seen := map[string]bool{}
-	count := 0
-	for _, u := range uploads {
-		if u.State != client.S3UploadOpen && u.State != client.S3UploadPublishing || u.Owner != p.User.ID && !p.isAdmin() || !strings.HasPrefix(u.Key, prefix) || u.Key < keyMarker || u.Key == keyMarker && (idMarker == "" || u.ID <= idMarker) {
-			continue
-		}
-		key := u.Key
-		common := false
-		if delimiter != "" {
-			if i := strings.Index(strings.TrimPrefix(key, prefix), delimiter); i >= 0 {
-				key = key[:len(prefix)+i+len(delimiter)]
-				common = true
-			}
-		}
-		if common && (seen[key] || key <= keyMarker) {
-			continue
-		}
-		if count == limit {
-			result.IsTruncated = true
-			break
-		}
-		if common {
-			seen[key] = true
-			result.CommonPrefixes = append(result.CommonPrefixes, s3ListPrefix{Prefix: encode(key)})
+	page, e := api.UploadsListPage(r.Context(), client.S3UploadPageOptions{Prefix: prefix, Delimiter: delimiter, KeyMarker: keyMarker, IDMarker: idMarker, Owner: p.User.ID, Admin: p.isAdmin(), Limit: limit})
+	if e != nil {
+		s3Failure(w, e)
+		return
+	}
+	defer page.Release()
+	cost := uint64(len(page.Entries))*512 + 256
+	for _, entry := range page.Entries {
+		cost += uint64(len(entry.Key)) * 4
+	}
+	release, e := reserveHTTPMetadata(r.Context(), cost)
+	if e != nil {
+		s3Failure(w, e)
+		return
+	}
+	defer release()
+	result.Uploads = make([]upload, 0, len(page.Entries))
+	result.CommonPrefixes = make([]s3ListPrefix, 0, len(page.Entries))
+	result.IsTruncated = page.Truncated
+	for _, entry := range page.Entries {
+		if entry.Prefix {
+			result.CommonPrefixes = append(result.CommonPrefixes, s3ListPrefix{Prefix: encode(entry.Key)})
 		} else {
+			u := entry.Upload
 			result.Uploads = append(result.Uploads, upload{encode(u.Key), u.ID, u.Created.Format(time.RFC3339Nano), "STANDARD"})
 		}
-		count++
-		result.NextKeyMarker = encode(key)
-		result.NextUploadIDMarker = u.ID
+		result.NextKeyMarker = encode(entry.Key)
+		result.NextUploadIDMarker = entry.Upload.ID
 	}
 	s3XML(w, result)
 }

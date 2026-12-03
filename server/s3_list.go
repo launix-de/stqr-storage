@@ -4,11 +4,8 @@ package server
 import (
 	"encoding/base64"
 	"encoding/xml"
-	"errors"
 	"net/http"
-	"sort"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/launix-de/stqr-storage/client"
@@ -91,62 +88,38 @@ func (s *Server) serveS3List(w http.ResponseWriter, r *http.Request, api *client
 		result.Marker = &m
 	}
 	if maxKeys > 0 {
-		keys, err := api.Keys(r.Context(), prefix)
+		page, err := api.ListPage(r.Context(), client.S3ListPageOptions{Prefix: prefix, Delimiter: delimiter, Marker: marker, Limit: maxKeys})
 		if err != nil {
 			s3Failure(w, err)
 			return
 		}
-		type entry struct {
-			key    string
-			prefix bool
-			object client.S3Object
+		defer page.Release()
+		cost := uint64(len(page.Entries))*512 + 256
+		for _, entry := range page.Entries {
+			cost += uint64(len(entry.Key)) * 4
 		}
-		entries := []entry{}
-		seen := map[string]bool{}
-		for _, originalKey := range keys {
-			key := originalKey
-			isPrefix := false
-			if delimiter != "" {
-				if i := strings.Index(strings.TrimPrefix(key, prefix), delimiter); i >= 0 {
-					key = key[:len(prefix)+i+len(delimiter)]
-					isPrefix = true
-				}
-			}
-			if key <= marker || seen[key] {
-				continue
-			}
-			o, err := api.Stat(r.Context(), originalKey)
-			if errors.Is(err, client.ErrNotFound) {
-				continue
-			}
-			if err != nil {
-				s3Failure(w, err)
-				return
-			}
-			seen[key] = true
-			entries = append(entries, entry{key, isPrefix, o})
-			if len(entries) > maxKeys {
-				break
-			}
+		release, err := reserveHTTPMetadata(r.Context(), cost)
+		if err != nil {
+			s3Failure(w, err)
+			return
 		}
-		sort.Slice(entries, func(i, j int) bool { return entries[i].key < entries[j].key })
-		result.IsTruncated = len(entries) > maxKeys
-		if result.IsTruncated {
-			entries = entries[:maxKeys]
-		}
-		for _, e := range entries {
-			if e.prefix {
-				result.CommonPrefixes = append(result.CommonPrefixes, s3ListPrefix{encode(e.key)})
+		defer release()
+		result.Contents = make([]s3ListContent, 0, len(page.Entries))
+		result.CommonPrefixes = make([]s3ListPrefix, 0, len(page.Entries))
+		result.IsTruncated = page.Truncated
+		for _, entry := range page.Entries {
+			if entry.Prefix {
+				result.CommonPrefixes = append(result.CommonPrefixes, s3ListPrefix{encode(entry.Key)})
 			} else {
-				o := e.object
-				result.Contents = append(result.Contents, s3ListContent{encode(o.Key), o.Modified.Format(time.RFC3339Nano), "\"" + o.ETag + "\"", o.Size, "STANDARD"})
+				object := entry.Object
+				result.Contents = append(result.Contents, s3ListContent{encode(object.Key), object.Modified.Format(time.RFC3339Nano), "\"" + object.ETag + "\"", object.Size, "STANDARD"})
 			}
 		}
 		if result.KeyCount != nil {
-			*result.KeyCount = len(entries)
+			*result.KeyCount = len(page.Entries)
 		}
-		if result.IsTruncated {
-			last := entries[len(entries)-1].key
+		if result.IsTruncated && len(page.Entries) > 0 {
+			last := page.Entries[len(page.Entries)-1].Key
 			if version == "2" {
 				result.NextContinuationToken = base64.RawURLEncoding.EncodeToString([]byte(last))
 			} else {

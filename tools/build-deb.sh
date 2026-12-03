@@ -18,7 +18,7 @@ case "$arch" in amd64) goarch=amd64;; arm64) goarch=arm64;; *) echo "Unsupported
 out=${2:-"$root/dist"}
 mkdir -p "$out"
 out=$(CDPATH= cd -- "$out" && pwd)
-stage=$(mktemp -d)
+stage=$(mktemp -d "$out/.stqr-deb.XXXXXXXX")
 chmod 0755 "$stage"
 trap 'rm -rf "$stage"' EXIT HUP INT TERM
 revision=$(git -C "$root" rev-parse HEAD)

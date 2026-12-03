@@ -9,7 +9,7 @@ import (
 	"hash"
 	"io"
 	"math"
-	"os"
+	"sync/atomic"
 )
 
 const transferChunk = 1 << 20
@@ -17,8 +17,7 @@ const transferChunk = 1 << 20
 var errEarlyReply = errors.New("client: upload stopped by terminal reply")
 
 // A local receive failure is not a failed owner or a reconnect opportunity.
-// os.PathError implements net.Error even for permanent filesystem errors; keep
-// its origin explicit so quota/permission failures do not replay reads forever.
+// Keep its origin explicit so memory/sink failures never replay reads forever.
 type incomingTransferError struct{ Cause error }
 
 func (e *incomingTransferError) Error() string { return "client: receive stream: " + e.Cause.Error() }
@@ -33,7 +32,8 @@ func (e *incomingTransferError) outcome(id RequestID, mutation bool) error {
 }
 
 type incomingTransfer struct {
-	file               *os.File
+	credit             *sdkCredit
+	sink               io.Writer
 	memory             *bytes.Buffer
 	length, next, part uint64
 	digest             [32]byte
@@ -41,15 +41,34 @@ type incomingTransfer struct {
 	ended              bool
 }
 
-func (t *incomingTransfer) close() {
-	t.memory = nil
-	if t.file != nil {
-		name := t.file.Name()
-		t.file.Close()
-		os.Remove(name)
-		t.file = nil
-	}
+func (t *incomingTransfer) close() { t.credit.Release(); t.credit = nil; t.memory = nil; t.sink = nil }
+
+type incomingSinkKey struct{}
+type observedSink struct {
+	ctx     context.Context
+	dst     io.Writer
+	written atomic.Uint64
 }
+
+func (s *observedSink) Write(p []byte) (int, error) {
+	if err := s.ctx.Err(); err != nil {
+		return 0, err
+	}
+	n, e := s.dst.Write(p)
+	if n > 0 {
+		s.written.Add(uint64(n))
+	}
+	return n, e
+}
+func partialStreamError(ctx context.Context, err error) error {
+	if sink, ok := ctx.Value(incomingSinkKey{}).(*observedSink); ok && sink.written.Load() != 0 {
+		return &incomingTransferError{Cause: err}
+	}
+	return nil
+}
+
+type payloadEncodingKey struct{}
+
 func (t *objectTransport) streamMessage(m Message) error {
 	d := Decoder{B: m.Body}
 	id := d.ID()
@@ -77,7 +96,9 @@ func (t *objectTransport) streamMessage(m Message) error {
 		}
 		total := d.U64()
 		var digest [32]byte
-		copy(digest[:], d.Take(32))
+		if t.capabilities&CapabilityDigestTrailer == 0 {
+			copy(digest[:], d.Take(32))
+		}
 		if d.Bool() {
 			readObjectInfo(&d)
 		}
@@ -90,19 +111,23 @@ func (t *objectTransport) streamMessage(m Message) error {
 			return ErrProtocol
 		}
 		s := &incomingTransfer{length: total, digest: digest, hash: sha256.New()}
-		if p.opcode == ObjectSubscribe {
-			// The buffered subscription API already has a 16-MiB limit. Its
-			// snapshot is cache state, so never spill it into a filesystem.
-			if total > 16<<20 {
-				return ErrRange
-			}
-			s.memory = bytes.NewBuffer(make([]byte, 0, int(total)))
+		if p.sink != nil {
+			s.sink = p.sink
 		} else {
-			f, e := os.CreateTemp("", "stqr-client-transfer-*")
-			if e != nil {
-				return &incomingTransferError{Cause: e}
+			if total > maxBufferedObject {
+				return &incomingTransferError{Cause: ErrTooLarge}
 			}
-			s.file = f
+			budgetContext := p.context
+			if budgetContext == nil {
+				budgetContext = context.Background()
+			}
+			credit, err := reserveSDKMemory(budgetContext, subscriptionMemory, total+128, false)
+			if err != nil {
+				return &incomingTransferError{Cause: err}
+			}
+			s.credit = credit
+			s.memory = bytes.NewBuffer(make([]byte, 0, int(total)))
+			s.sink = s.memory
 		}
 		p.transfer = s
 	case 5:
@@ -112,11 +137,11 @@ func (t *objectTransport) streamMessage(m Message) error {
 		if d.Done() != nil || s == nil || s.ended || len(data) > transferChunk || part != s.part || offset != s.next || uint64(len(data)) > s.length-s.next {
 			return ErrProtocol
 		}
-		var dst io.Writer = s.file
-		if s.memory != nil {
-			dst = s.memory
-		}
-		if _, e := dst.Write(data); e != nil {
+		dst := s.sink
+		if n, e := dst.Write(data); e != nil || n != len(data) {
+			if e == nil {
+				e = io.ErrShortWrite
+			}
 			return &incomingTransferError{Cause: e}
 		}
 		s.hash.Write(data)
@@ -126,14 +151,10 @@ func (t *objectTransport) streamMessage(m Message) error {
 		length := d.U64()
 		digest := d.Take(32)
 		s := p.transfer
-		if d.Done() != nil || s == nil || s.ended || length != s.length || s.next != s.length || !equalBytes(digest, s.digest[:]) || !equalBytes(s.hash.Sum(nil), s.digest[:]) {
+		if d.Done() != nil || s == nil || s.ended || length != s.length || s.next != s.length || t.capabilities&CapabilityDigestTrailer == 0 && !equalBytes(digest, s.digest[:]) || !equalBytes(s.hash.Sum(nil), digest) {
 			return ErrProtocol
 		}
-		if s.file != nil {
-			if _, e := s.file.Seek(0, io.SeekStart); e != nil {
-				return &incomingTransferError{Cause: e}
-			}
-		}
+		copy(s.digest[:], digest)
 		s.ended = true
 	default:
 		return ErrProtocol
@@ -165,90 +186,127 @@ func (r contextReader) Read(b []byte) (int, error) {
 }
 
 type preparedPayload struct {
+	credit *sdkCredit
 	length uint64
 	digest [32]byte
 	inline []byte
-	file   *os.File
+	source *replaySource
+	hashed bool
 }
 
 func (p *preparedPayload) close() {
-	if p.file != nil {
-		name := p.file.Name()
-		p.file.Close()
-		os.Remove(name)
+	if p.credit != nil {
+		p.credit.Release()
+		p.credit = nil
+		p.inline = nil
+	}
+	if p.source != nil {
+		_ = p.source.Close()
 	}
 }
 func preparePayload(ctx context.Context, src io.Reader, length uint64) (*preparedPayload, error) {
 	if length > math.MaxInt64 || length > 0 && src == nil {
 		return nil, ErrRange
 	}
-	p := &preparedPayload{length: length}
 	if length <= transferChunk {
-		p.inline = make([]byte, int(length))
+		credit, err := reserveSDKMemory(ctx, compatibilityMemory, 2*length+128, true)
+		if err != nil {
+			return nil, err
+		}
+		p := &preparedPayload{length: length, credit: credit, inline: make([]byte, int(length))}
 		if length > 0 {
-			if _, e := io.ReadFull(contextReader{ctx, src}, p.inline); e != nil {
-				return nil, e
+			if _, err = io.ReadFull(contextReader{ctx, src}, p.inline); err != nil {
+				p.close()
+				return nil, err
 			}
 		}
 		p.digest = sha256.Sum256(p.inline)
 		return p, nil
 	}
-	f, e := os.CreateTemp("", "stqr-client-upload-*")
-	if e != nil {
-		return nil, e
+	source, err := newReplaySource(ctx, src, length)
+	if err != nil {
+		return nil, err
 	}
-	p.file = f
-	h := sha256.New()
-	_, e = io.CopyBuffer(io.MultiWriter(f, h), io.LimitReader(contextReader{ctx, src}, int64(length)), make([]byte, 64<<10))
-	if e != nil {
-		p.close()
-		return nil, e
-	}
-	pos, e := f.Seek(0, io.SeekCurrent)
-	if e != nil || uint64(pos) != length {
-		p.close()
-		if e != nil {
-			return nil, e
-		}
-		return nil, io.ErrUnexpectedEOF
-	}
-	copy(p.digest[:], h.Sum(nil))
+	p := &preparedPayload{length: length, source: source}
 	return p, nil
 }
-func (p *preparedPayload) encode(e *Encoder) {
-	if p.file != nil {
-		e.U8(1)
+func (p *preparedPayload) ensureDigest(ctx context.Context) error {
+	if p.source == nil || p.hashed {
+		return nil
+	}
+	if _, err := p.source.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	scratch, err := reserveSDKMemory(ctx, uploadScratchMemory, 64<<10, true)
+	if err != nil {
+		return err
+	}
+	defer scratch.Release()
+	h := sha256.New()
+	n, err := io.CopyBuffer(h, io.LimitReader(contextReader{ctx, p.source}, int64(p.length)), make([]byte, 64<<10))
+	if err != nil {
+		return err
+	}
+	if uint64(n) != p.length {
+		return io.ErrUnexpectedEOF
+	}
+	copy(p.digest[:], h.Sum(nil))
+	p.hashed = true
+	return nil
+}
+
+func (p *preparedPayload) encode(e *Encoder) { p.encodeFor(e, false) }
+func (p *preparedPayload) encodeFor(e *Encoder, trailer bool) {
+	if p.source != nil {
+		if trailer {
+			e.U8(2)
+		} else {
+			e.U8(1)
+		}
 	} else {
 		e.U8(0)
 	}
 	e.U64(p.length)
-	e.B = append(e.B, p.digest[:]...)
+	if !trailer || p.source == nil {
+		e.B = append(e.B, p.digest[:]...)
+	}
 	e.Blob(p.inline)
 }
 func (p *preparedPayload) uploader() uploadFunc {
-	if p.file == nil {
+	if p.source == nil {
 		return nil
 	}
 	return func(ctx context.Context, t *objectTransport, pending *pendingObject, id ID) error {
-		if _, e := p.file.Seek(0, io.SeekStart); e != nil {
+		if _, e := p.source.Seek(0, io.SeekStart); e != nil {
 			return e
 		}
+		scratch, err := reserveSDKMemory(ctx, uploadScratchMemory, transferChunk, true)
+		if err != nil {
+			return err
+		}
+		defer scratch.Release()
 		buffer := make([]byte, transferChunk)
+		streamHash := sha256.New()
 		var off, part uint64
 		for off < p.length {
 			if pending.completed.Load() {
 				return errEarlyReply
 			}
 			n := min(uint64(len(buffer)), p.length-off)
-			if _, e := io.ReadFull(contextReader{ctx, p.file}, buffer[:n]); e != nil {
+			if _, e := io.ReadFull(contextReader{ctx, p.source}, buffer[:n]); e != nil {
 				return e
+			}
+			streamHash.Write(buffer[:n])
+			frameCredit, err := reserveSDKMemory(ctx, wireMemory, 2*(n+128), true)
+			if err != nil {
+				return err
 			}
 			e := Encoder{}
 			e.ID(id)
 			e.U64(part)
 			e.U64(off)
 			e.Blob(buffer[:n])
-			if err := t.enqueue(ctx, outboundObject{message: Message{Kind: FireAndForget, Opcode: 5, ID: NewRequestID(), Body: e.B}, parent: id}, true); err != nil {
+			if err := t.enqueue(ctx, outboundObject{credit: frameCredit, message: Message{Kind: FireAndForget, Opcode: 5, ID: NewRequestID(), Body: e.B}, parent: id}, true); err != nil {
 				select {
 				case <-t.done:
 					return errEarlyReply
@@ -262,11 +320,12 @@ func (p *preparedPayload) uploader() uploadFunc {
 		end := Encoder{}
 		end.ID(id)
 		end.U64(p.length)
-		end.B = append(end.B, p.digest[:]...)
+		end.B = append(end.B, streamHash.Sum(nil)...)
 		return t.enqueue(ctx, outboundObject{message: Message{Kind: FireAndForget, Opcode: 6, ID: NewRequestID(), Body: end.B}, parent: id}, true)
 	}
 }
 func (c *Client) writePayload(ctx context.Context, opcode uint16, id ObjectID, off uint64, src io.Reader, length uint64, opt MutationOptions) (AppendResult, error) {
+	ctx = c.memoryContext(ctx)
 	if e := c.ready(ctx); e != nil {
 		return AppendResult{}, e
 	}
@@ -286,7 +345,20 @@ func (c *Client) writePayload(ctx context.Context, opcode uint16, id ObjectID, o
 		return AppendResult{}, err
 	}
 	defer p.close()
+	base := append([]byte(nil), e.B...)
 	p.encode(&e)
+	ctx = context.WithValue(ctx, payloadEncodingKey{}, func(m Message, t *objectTransport) (Message, error) {
+		trailer := t.capabilities&CapabilityDigestTrailer != 0
+		if !trailer {
+			if err := p.ensureDigest(ctx); err != nil {
+				return m, err
+			}
+		}
+		rebuilt := Encoder{B: append([]byte(nil), base...)}
+		p.encodeFor(&rebuilt, trailer)
+		m.Body = rebuilt.B
+		return m, nil
+	})
 	r, err := c.do(withAccepted(ctx, opt.Accepted), opcode, e.B, opt.RequestID, true, p.uploader())
 	if err != nil {
 		return AppendResult{}, err

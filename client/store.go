@@ -110,6 +110,13 @@ func (c *Client) getBuffered(ctx context.Context, id ObjectID, off, length uint6
 	}
 	return b.Bytes(), info, nil
 }
+
+// GetTo sends tentative validated chunks directly to dst; an END digest must
+// still succeed before the operation is complete. On error discard the partial
+// output: it is never automatically replayed into the same sink. Slow sinks
+// exceeding the bounded per-request mailbox receive ErrWouldBlock. Prefer
+// bounded GetRangeTo chunks for large slow destinations (with application read
+// conditions if consistency across separate requests is required).
 func (c *Client) GetTo(ctx context.Context, id ObjectID, dst io.Writer) (ObjectInfo, error) {
 	return c.getTo(ctx, id, 0, 0, false, dst)
 }
@@ -125,6 +132,7 @@ func (c *Client) getTo(ctx context.Context, id ObjectID, off, length uint64, ran
 	return c.getToChecked(ctx, id, off, length, ranged, dst, nil)
 }
 func (c *Client) getToChecked(ctx context.Context, id ObjectID, off, length uint64, ranged bool, dst io.Writer, condition *ReadCondition) (ObjectInfo, error) {
+	ctx = c.memoryContext(ctx)
 	if e := c.ready(ctx); e != nil {
 		return ObjectInfo{}, e
 	}
@@ -148,7 +156,7 @@ func (c *Client) getToChecked(ctx context.Context, id ObjectID, off, length uint
 		e.U64(condition.Offset)
 		e.Blob(condition.Bytes)
 	}
-	r, err := c.do(ctx, op, e.B, ID{}, false, nil)
+	r, err := c.do(context.WithValue(ctx, incomingSinkKey{}, &observedSink{ctx: ctx, dst: dst}), op, e.B, ID{}, false, nil)
 	if err != nil {
 		return ObjectInfo{}, err
 	}
@@ -190,21 +198,22 @@ func (c *Client) getToChecked(ctx context.Context, id ObjectID, off, length uint
 		}
 		return info, err
 	}
-	if mode != 1 || len(data) != 0 || r.transfer == nil || r.transfer.length != total || r.transfer.digest != digest {
+	if (mode != 1 && mode != 2) || len(data) != 0 || r.transfer == nil || !r.transfer.ended || r.transfer.length != total || (mode == 1 && r.transfer.digest != digest) || mode == 2 && (r.source == nil || r.source.capabilities&CapabilityDigestTrailer == 0) {
 		return info, ErrProtocol
 	}
 	if err := c.acceptObjectInfo(info); err != nil {
 		return info, err
 	}
-	_, err = io.CopyBuffer(dst, contextReader{ctx, r.transfer.file}, make([]byte, 64<<10))
-	return info, err
+	return info, nil // the request worker delivered bounded chunks before END validation
 }
 func decodeTransfer(d *Decoder) (mode uint8, total uint64, digest [32]byte, inline []byte) {
 	mode = d.U8()
 	total = d.U64()
-	copy(digest[:], d.Take(32))
+	if mode != 2 {
+		copy(digest[:], d.Take(32))
+	}
 	inline = d.Blob()
-	if mode > 1 {
+	if mode > 2 {
 		d.Err = ErrProtocol
 	}
 	return
@@ -241,6 +250,11 @@ func (c *Client) PutRange(ctx context.Context, id ObjectID, off uint64, data []b
 func (c *Client) Append(ctx context.Context, id ObjectID, data []byte, opt AppendOptions) (AppendResult, error) {
 	return c.writePayload(ctx, objectAppend, id, 0, bytes.NewReader(data), uint64(len(data)), opt)
 }
+
+// PutFrom consumes exactly length bytes. Sources above16MiB must implement
+// io.ReadSeeker and remain immutable until return; one-shot sources use finite
+// shared compatibility RAM and never spill to a temporary file. Retries reuse
+// the same request ID and regenerate wire mode for the selected owner's caps.
 func (c *Client) PutFrom(ctx context.Context, id ObjectID, src io.Reader, length uint64, opt PutOptions) (ObjectInfo, error) {
 	r, e := c.writePayload(ctx, objectPut, id, 0, src, length, opt)
 	return r.ObjectInfo, e

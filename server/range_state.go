@@ -3,6 +3,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -508,13 +509,14 @@ func (r *rangeManager) reserve(p rangePlan, sourceBoot ...client.ID) error {
 		if err := store.SetGuaranteedReserve(subtractCapacity(stats.GuaranteedRemainingPhysical, discount)); err != nil {
 			return err
 		}
-		if err := store.SetInFlightReserve(addCapacity(stats.InFlightReservedPhysical, p.Physical)); err != nil {
+		importReserveBefore := store.ImportReservedPhysical()
+		if err := store.SetInFlightReserve(addCapacity(importReserveBefore, p.Physical)); err != nil {
 			_ = store.SetGuaranteedReserve(stats.GuaranteedRemainingPhysical)
 			return err
 		}
 		_, err = r.persist(rangeReserved, rangeEvent{ID: id, Plan: wire, SourceBoot: boot})
 		if err != nil {
-			_ = store.SetInFlightReserve(stats.InFlightReservedPhysical)
+			_ = store.SetInFlightReserve(importReserveBefore)
 			_ = store.SetGuaranteedReserve(stats.GuaranteedRemainingPhysical)
 		}
 		return err
@@ -602,6 +604,15 @@ func (r *rangeManager) fenceAuthorityAttempt(id [32]byte) error {
 		return err
 	}
 	t.lease.Lock()
+	// Ordinary preparation no longer takes opMu. Drain its local range lease
+	// first, then repeat the pending proof: a PREPARE may have published after
+	// the optimistic check above and released its lease for peer ACK waits.
+	if err := r.server.checkPendingReplicas(func(k volume.Key) bool {
+		return client.ID(k.Bucket) == t.plan.Before.Bucket && t.plan.contains(k.Object)
+	}); err != nil {
+		t.lease.Unlock()
+		return err
+	}
 	r.mu.Lock()
 	if err := r.server.scopedTransition(nil); err != nil {
 		r.mu.Unlock()
@@ -748,7 +759,7 @@ func (r *rangeManager) commitAuthorityAttempt(c rangeCommit, force *controlClaim
 			store, _ = r.destination(txn.plan)
 			budget = txn.remaining
 			if store != nil {
-				before = store.Stats().InFlightReservedPhysical
+				before = store.ImportReservedPhysical()
 			}
 		}
 		r.mu.Unlock()
@@ -911,13 +922,47 @@ func (r *rangeManager) guard(bucket volume.ID, object volume.ObjectID) (func(), 
 	return release, nil
 }
 
-// guardSnapshot is the nonblocking guard for a caller already pinning a native
-// read handle. Administrative range transitions may hold r.mu while updating
-// native volume reservations; waiting for r.mu here would invert those locks.
-// A busy guard is retryable, and the caller must close its handle before retry.
+// A transient local lock miss is distinct from an authoritative handoff fence.
+// A caller may wait only AFTER dropping its complete object/identity guard,
+// then plan and validate again. Subscriptions may also return the503 directly.
+type rangeSnapshotWait struct {
+	manager     *rangeManager
+	transaction *rangeTxn
+}
+
+func (*rangeSnapshotWait) Error() string { return "range snapshot admission is busy; retry" }
+func (*rangeSnapshotWait) Unwrap() error { return volume.ErrBusy }
+func (w *rangeSnapshotWait) wait(ctx context.Context) error {
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if w.transaction != nil {
+			if w.transaction.lease.TryRLock() {
+				w.transaction.lease.RUnlock()
+				return nil
+			}
+		} else if w.manager.mu.TryLock() {
+			w.manager.mu.Unlock()
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		}
+	}
+}
+
+// guardSnapshot is nonblocking for callers already owning object stripes or a
+// native handle. Range transitions may hold r.mu while persisting through the
+// same global stripe pool or updating native reservations. A busy caller must
+// drop its complete admission before waiting and revalidating the snapshot.
 func (r *rangeManager) guardSnapshot(bucket volume.ID, object volume.ObjectID) (func(), error) {
 	if !r.mu.TryLock() {
-		return nil, fail(503, "range state is busy; retry subscription snapshot")
+		return nil, &rangeSnapshotWait{manager: r}
 	}
 	defer r.mu.Unlock()
 	var held []*rangeTxn
@@ -932,7 +977,7 @@ func (r *rangeManager) guardSnapshot(bucket volume.ID, object volume.ObjectID) (
 		}
 		if !t.lease.TryRLock() {
 			release()
-			return nil, fail(503, "range fence is busy; retry subscription snapshot")
+			return nil, &rangeSnapshotWait{transaction: t}
 		}
 		held = append(held, t)
 		if t.plan.Source == r.node && (t.fenced || t.fencing) && !(t.plan.Target == r.node && t.decision != nil) {
@@ -946,6 +991,21 @@ func (r *rangeManager) guardSnapshot(bucket volume.ID, object volume.ObjectID) (
 func (r *rangeManager) incoming(bucket volume.ID, object volume.ObjectID) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	return r.incomingLocked(bucket, object)
+}
+
+// Object admission already owns process-wide stripes. Control transitions may
+// hold mu while persisting a journal through that same pool, so it must never
+// wait for mu here. A miss is unknown authority, not an absent incoming move.
+func (r *rangeManager) tryIncoming(bucket volume.ID, object volume.ObjectID) (bool, error) {
+	if !r.mu.TryLock() {
+		return false, &rangeSnapshotWait{manager: r}
+	}
+	defer r.mu.Unlock()
+	return r.incomingLocked(bucket, object), nil
+}
+
+func (r *rangeManager) incomingLocked(bucket volume.ID, object volume.ObjectID) bool {
 	for _, t := range r.activeBucketLocked(bucket) {
 		if !t.plan.ReplicaRemove && !t.plan.ReplicaPromote && !t.plan.ReplicaRelocate && r.active(t) && t.plan.Target == r.node && t.plan.Source != r.node && t.decision == nil && volume.ID(t.plan.Before.Bucket) == bucket && t.plan.contains(object) {
 			return true
@@ -956,10 +1016,23 @@ func (r *rangeManager) incoming(bucket volume.ID, object volume.ObjectID) bool {
 
 // A global checkpoint may already contain older handoffs. Replay never rolls
 // their descendants back. Missing lineage is retained for later peer catchup.
+type rangePlacementPublication struct {
+	before, image *placementImage
+	cuts          []userQuotaHandoffCut
+	applied       []*rangeTxn
+}
+
 func (r *rangeManager) rebuildLocked() error {
-	view := r.server.currentSystem.Load()
+	publication, err := r.preparePlacementLocked(r.server.currentSystem.Load())
+	if err != nil {
+		return err
+	}
+	r.publishPlacementLocked(publication)
+	return nil
+}
+func (r *rangeManager) preparePlacementLocked(view *systemView) (*rangePlacementPublication, error) {
 	if view == nil {
-		return nil
+		return nil, nil
 	}
 	beforePlacement := r.server.placement.Load()
 	var usageCuts []userQuotaHandoffCut
@@ -984,7 +1057,7 @@ func (r *rangeManager) rebuildLocked() error {
 		}
 		k := key(t.plan.Before.Bucket, t.plan.Before.Entries[0])
 		if previous := waiting[k]; previous != nil && !reflect.DeepEqual(previous.plan.After.Entries, t.plan.After.Entries) {
-			return volume.ErrCorrupt
+			return nil, volume.ErrCorrupt
 		}
 		waiting[k] = t
 	}
@@ -1011,13 +1084,19 @@ func (r *rangeManager) rebuildLocked() error {
 	}
 	image, err := buildPlacement(patches)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	image.prepareReplicationStatus(r.server.currentSystem.Load())
-	r.server.resyncMovedSubscriptions(image)
-	r.server.placement.Store(image)
-	r.server.applyUserQuotaHandoffCuts(beforePlacement, image, usageCuts)
-	for _, t := range usageApplied {
+	image.prepareReplicationStatus(view)
+	return &rangePlacementPublication{before: beforePlacement, image: image, cuts: usageCuts, applied: usageApplied}, nil
+}
+func (r *rangeManager) publishPlacementLocked(p *rangePlacementPublication) {
+	if p == nil {
+		return
+	}
+	r.server.resyncMovedSubscriptions(p.image)
+	r.server.placement.Store(p.image)
+	r.server.applyUserQuotaHandoffCuts(p.before, p.image, p.cuts)
+	for _, t := range p.applied {
 		t.usageApplied = true
 	}
 	// Retire learned planning leases after publication without acquiring a
@@ -1027,5 +1106,4 @@ func (r *rangeManager) rebuildLocked() error {
 	}
 
 	r.server.dirtyVolumeAuthority()
-	return nil
 }

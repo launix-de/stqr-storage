@@ -4,12 +4,16 @@ package server
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
+	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/launix-de/stqr-storage/client"
+	"github.com/launix-de/stqr-storage/internal/stripelock"
 	"github.com/launix-de/stqr-storage/volume"
 )
 
@@ -30,10 +34,83 @@ func referenceAdmissionLink(b, peer *Bucket) func() {
 	return func() { b.mu.Lock(); b.setDescription(old); b.mu.Unlock() }
 }
 
+// Preserve random request identities while selecting their lock requirement.
+// This also exercises collision coalescing of object and request slots.
+func referenceRequestAtStripe(index stripelock.Index) volume.ID {
+	id := volume.ID(client.NewRequestID())
+	word := binary.BigEndian.Uint64(id[8:])
+	binary.BigEndian.PutUint64(id[8:], word&^uint64(stripelock.Count-1)|uint64(index))
+	return id
+}
+
+//go:noinline
+func referenceAdmissionWrite(b *Bucket, p principal, object volume.ObjectID, payload []byte, options volume.Options, done chan<- error) {
+	_, err := b.Put(context.Background(), p, object, payload, options)
+	done <- err
+}
+
 func TestReferenceSharedAdmissionColdCloneDoesNotBlockIndependentVolume(t *testing.T) {
-	s, a, b, va, vb := parallelAdmissionFixture(t, false, "logical", 0)
+	referenceColdCloneAdmission(t, false)
+}
+
+func TestReferenceSharedAdmissionCollisionResumesAfterPublisher(t *testing.T) {
+	referenceColdCloneAdmission(t, true)
+}
+
+func referenceColdCloneAdmission(t *testing.T, collision bool) {
+	s, a, b, va, vb := parallelAdmissionFixture(t, false, "logical", 0, !collision)
 	p := referenceAdmissionPrincipal(t, s)
 	root := volume.ObjectID(client.ObjectReferenceRootID())
+	var firstOptions, otherOptions volume.Options
+	var otherObject volume.ObjectID
+	for attempt := 0; ; attempt++ {
+		firstStripe := stripelock.Object(a.ID(), root)
+		if collision {
+			bucketID := b.ID()
+			firstStripe = stripelock.Identity(bucketID[:])
+		}
+		firstOptions = volume.Options{Accepted: true, WholeObject: true, RequestID: referenceRequestAtStripe(firstStripe)}
+		admission, err := acquireObjectAdmission(context.Background(), a, p, root, firstOptions.RequestID, true, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		actor, _ := bucketID(p.User.ID)
+		conflict := admission.guard.Covers(stripelock.Identity(actor[:]), true) || admission.guard.Covers(stripelock.Object(b.ID(), volume.ObjectID{}), true) || admission.guard.Covers(s.inventoryStripe(), true)
+		if !collision && !parallelNativeDomainDisjoint(admission.guard, vb) {
+			conflict = true
+		}
+		if conflict && !collision {
+			// Initial identities and any B metadata/payload page can legitimately
+			// alias the paused fixed-root mask. Select a cohort whose complete
+			// small-volume page domain proves independent native progress.
+			admission.Close()
+			if attempt == 31 {
+				t.Fatal("could not construct independent native cohort")
+			}
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+			s, a, b, va, vb = parallelAdmissionFixture(t, false, "logical", 0, !collision)
+			p = referenceAdmissionPrincipal(t, s)
+			continue
+		}
+		for i := stripelock.Index(0); i < stripelock.Count; i++ {
+			if admission.guard.Covers(i, false) {
+				continue
+			}
+			otherObject = volume.ObjectID{130}
+			bucketID := b.ID()
+			binary.BigEndian.PutUint64(otherObject[24:], binary.BigEndian.Uint64(bucketID[8:])^uint64(i))
+			otherOptions = parallelOpts()
+			otherOptions.RequestID = referenceRequestAtStripe(i)
+			break
+		}
+		admission.Close()
+		if otherOptions.RequestID == (volume.ID{}) {
+			t.Fatal("no independent stripe")
+		}
+		break
+	}
 	old := []byte("old holders")
 	if _, err := a.Put(context.Background(), p, root, old, parallelOpts()); err != nil {
 		t.Fatal(err)
@@ -50,7 +127,7 @@ func TestReferenceSharedAdmissionColdCloneDoesNotBlockIndependentVolume(t *testi
 	beforeA, beforeB := va.IOStats(), vb.IOStats()
 	first := make(chan error, 1)
 	go func() {
-		_, err := a.mutateUnmetered(context.Background(), p, root, 0x0108, 0, 11, gate, old, volume.Options{Accepted: true, WholeObject: true, RequestID: volume.ID(client.NewRequestID())})
+		_, err := a.mutateUnmetered(context.Background(), p, root, 0x0108, 0, 11, gate, old, firstOptions)
 		first <- err
 	}()
 	select {
@@ -60,11 +137,56 @@ func TestReferenceSharedAdmissionColdCloneDoesNotBlockIndependentVolume(t *testi
 	}
 	other := make(chan error, 1)
 	otherPrincipal := quotaPrincipal(t, s)
-	go func() {
-		_, err := b.Put(context.Background(), otherPrincipal, volume.ObjectID{130}, []byte("independent"), parallelOpts())
-		other <- err
-	}()
-	awaitParallel(t, other)
+	otherPayload := []byte("independent")
+	if !collision {
+		// Keep the full-page payload assertion alongside the complete native
+		// page-domain proof above: descriptor metadata can need a physical
+		// writer too, so alignment alone never proves independent admission.
+		otherPayload = bytes.Repeat([]byte{0x49}, 2*volume.PageSize)
+	}
+	checkOther := func() {
+		t.Helper()
+		got, _, err := b.Get(context.Background(), otherPrincipal, otherObject)
+		if err != nil || !bytes.Equal(got, otherPayload) {
+			t.Fatal("independent payload mismatch", len(got), err)
+		}
+	}
+	go referenceAdmissionWrite(b, otherPrincipal, otherObject, otherPayload, otherOptions, other)
+	if collision {
+		// Positive control: this request must wait on the publisher's exclusive
+		// alias of its bucket-identity reader, despite independent payload keys.
+		stack := make([]byte, 1<<20)
+		deadline := time.Now().Add(3 * time.Second)
+		for {
+			n := runtime.Stack(stack, true)
+			if n == len(stack) {
+				stack = make([]byte, len(stack)*2)
+				continue
+			}
+			found := false
+			for _, frame := range strings.Split(string(stack[:n]), "\n\n") {
+				if strings.Contains(frame, "referenceAdmissionWrite") && strings.Contains(frame, "stripelock.Acquire") {
+					found = true
+					break
+				}
+			}
+			if found {
+				break
+			}
+			select {
+			case err := <-other:
+				t.Fatal("colliding writer crossed publisher", err)
+			default:
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("colliding writer never reached stripe wait")
+			}
+			runtime.Gosched()
+		}
+	} else {
+		awaitParallel(t, other)
+		checkOther() // The exact independent bytes are readable while A is paused.
+	}
 	a.usage.mu.Lock()
 	admissions, tickets, reserved, valid := a.usage.activeAdmissions, a.usage.activeTickets, a.usage.reservedGrowth, a.usage.valid
 	a.usage.mu.Unlock()
@@ -72,7 +194,7 @@ func TestReferenceSharedAdmissionColdCloneDoesNotBlockIndependentVolume(t *testi
 		t.Fatal("unknown usage was invented or admission untracked", admissions, tickets, reserved, valid)
 	}
 	s.parallelQuota.mu.Lock()
-	ticket := s.parallelQuota.slots[va.Identity().VolumeID]
+	ticket := onlyQuotaTicketForVolume(&s.parallelQuota, va.Identity().VolumeID)
 	s.parallelQuota.mu.Unlock()
 	if ticket == nil || ticket.kind != mutationPhysicalOnlyQuota {
 		t.Fatal("missing independent physical admission ticket")
@@ -90,7 +212,7 @@ func TestReferenceSharedAdmissionColdCloneDoesNotBlockIndependentVolume(t *testi
 
 	// Shared admission still pins configuration/placement for the whole operation.
 	admin := make(chan struct{})
-	go func() { s.opMu.Lock(); s.opMu.Unlock(); close(admin) }()
+	go func() { id := a.ID(); g := stripelock.Lock(stripelock.Identity(id[:])); g.Close(); close(admin) }()
 	select {
 	case <-admin:
 		t.Fatal("exclusive admin crossed reference publisher")
@@ -98,6 +220,10 @@ func TestReferenceSharedAdmissionColdCloneDoesNotBlockIndependentVolume(t *testi
 	}
 	release()
 	awaitParallel(t, first)
+	if collision {
+		awaitParallel(t, other)
+		checkOther()
+	}
 	select {
 	case <-admin:
 	case <-time.After(3 * time.Second):
@@ -130,6 +256,11 @@ func TestReferenceSharedAdmissionKnownUsageAndFailureSettlement(t *testing.T) {
 			old := []byte("old")
 			if _, err := a.Put(context.Background(), p, root, old, parallelOpts()); err != nil {
 				t.Fatal(err)
+			}
+			if !cold {
+				if _, e := a.primeLogicalUsage(); e != nil {
+					t.Fatal("known scalar fixture", e)
+				}
 			}
 			restore := referenceAdmissionLink(a, b)
 			defer restore()
@@ -228,7 +359,7 @@ func TestReferenceSharedAdmissionStillUsesPhysicalGuaranteeAdmission(t *testing.
 			return reserve, err
 		}
 		s.parallelQuota.mu.Lock()
-		ticket := s.parallelQuota.slots[va.Identity().VolumeID]
+		ticket := s.parallelQuota.slots[change.AdmissionTag]
 		s.parallelQuota.mu.Unlock()
 		if ticket == nil || ticket.kind != mutationPhysicalOnlyQuota {
 			return 0, errors.New("physical-only mutation bypassed quota ticket")

@@ -675,14 +675,15 @@ static int accept_info(stqr_client *c, const stqr_info *info) {
     if (!zero(c->runtime.bytes, 16) && memcmp(c->runtime.bytes, info->runtime.bytes, 16)) return -ESTALE;
     c->runtime = info->runtime; return 0;
 }
-struct download { struct buf data; stqr_u64 length, part; stqr_u8 digest[32]; int started, ended; };
-static int stream_push(struct download *s, unsigned op, struct buf *d) {
+struct download { struct buf data; stqr_u64 length, part; stqr_u8 digest[32]; int started, ended, digest_trailer; };
+static int stream_push(struct download *s, unsigned op, struct buf *d, int digest_trailer) {
     stqr_u64 len, part, off; const stqr_u8 *p; size_t n;
     if (op == 13) {
         stqr_info ignored;
         if (s->started) return -EPROTO;
         s->started = 1; s->length = readnum(d, 8);
-        p = take(d, 32); if (p) memcpy(s->digest, p, 32);
+        s->digest_trailer = digest_trailer;
+        if (!digest_trailer) { p = take(d, 32); if (p) memcpy(s->digest, p, 32); }
         if (boolean(d)) info_decode(d, &ignored);
         if (boolean(d)) { readnum(d, 8); readnum(d, 8); readnum(d, 8); }
         if (s->length > STQR_BUFFER_LIMIT) return -E2BIG;
@@ -697,10 +698,13 @@ static int stream_push(struct download *s, unsigned op, struct buf *d) {
     if (op == 6) {
         stqr_u8 digest[32]; int err;
         len = readnum(d, 8); p = take(d, 32);
-        if (done(d) || len != s->length || s->data.n != len || memcmp(p, s->digest, 32)) return -EPROTO;
+        if (done(d) || len != s->length || s->data.n != len || (!s->digest_trailer && memcmp(p, s->digest, 32))) return -EPROTO;
+        /* The buffered API already owns these bytes. Hash once at END before
+         * success/callback publication, without a second copy or port API. */
         err = sq_hash(256, s->data.p, s->data.n, digest);
         if (err) return err;
-        if (memcmp(digest, s->digest, 32)) return -EBADMSG;
+        if (memcmp(digest, p, 32)) return -EBADMSG;
+        if (s->digest_trailer) memcpy(s->digest, p, 32);
         s->ended = 1; return 0;
     }
     return -EPROTO;
@@ -871,7 +875,7 @@ static int reply_active(stqr_client *c, unsigned op, stqr_id id, struct buf *res
                     if (!err) return -EPROTO;
                     continue;
                 }
-                err = stream_push(stream, opcode, &m);
+                err = stream_push(stream, opcode, &m, !!(c->capabilities & STQR_CAP_DIGEST_TRAILER));
                 drop(&m); if (err) return err;
                 continue;
             }
@@ -959,6 +963,18 @@ static int send_payload(stqr_client *c, stqr_id id, const void *data, size_t n, 
     }
     return err;
 }
+/* Canonical retry bodies retain legacy framing. Re-encode only their tiny
+ * streamed tuple after selecting the actual owner, since redirects may change
+ * the negotiated capabilities. Request IDs and replay semantics are unchanged. */
+static int trailer_upload_header(struct buf *out,const struct buf *legacy,size_t size) {
+    if (legacy->n < 42) return -EPROTO;
+    struct buf tuple=*legacy;tuple.pos=legacy->n-42;
+    if (readnum(&tuple,1)!=1 || readnum(&tuple,8)!=size) return -EPROTO;
+    take(&tuple,32);size_t n;readblob(&tuple,&n);
+    if (done(&tuple) || n) return -EPROTO;
+    put(out,legacy->p,legacy->n-42);number(out,2,1);number(out,size,8);blob(out,NULL,0);
+    return out->err;
+}
 static int request_payload(stqr_client *c, unsigned op, struct buf *body, stqr_id id, int mutation, struct buf *result, struct download *s, const void *payload, size_t size, const stqr_u8 *hash) {
     int err;
     stqr_u64 started = sq_now_ms();
@@ -974,12 +990,17 @@ static int request_payload(stqr_client *c, unsigned op, struct buf *body, stqr_i
     if (body->err) return body->err;
     if (zero(id.bytes,16)) { if (mutation) return -EINVAL; if ((err=stqr_request_id(&id))) return err; }
     for (unsigned redirects=0;redirects<16;) {
-        struct buf wrapped={0}; unsigned wire_op=op; struct buf *wire_body=body; int submitted=0;
+        struct buf wrapped={0},trailer_body={0}; unsigned wire_op=op; struct buf *wire_body=body; int submitted=0;
         /* Redirect/reconnect can change the peer's accepted capabilities. */
         if(mutation && any_lost(c) && !accepted_visibility_after_loss(c,op,mutation))return -ESTALE;
         if (mutation>1 && !(c->capabilities&STQR_CAP_DURABILITY)) return -EOPNOTSUPP;
         if (payload && mutation>1 && !(c->capabilities&STQR_CAP_ACCEPTED_STREAMS)) return -EOPNOTSUPP;
         if (op==0x121 && c->accepted_references && !references_accepted(c)) return -EOPNOTSUPP;
+        if (payload && (c->capabilities & STQR_CAP_DIGEST_TRAILER)) {
+            err=trailer_upload_header(&trailer_body,body,size);
+            if (err) {drop(&trailer_body);return err;}
+            wire_body=&trailer_body;
+        }
         c->status=0; c->redirect[0]=0;
         c->query_valid=((op>=0x100 && op<=0x110) || op==0x121) && body->n>=80;
         if (c->query_valid) memcpy(c->query.bytes,body->p+16,32);
@@ -987,15 +1008,15 @@ static int request_payload(stqr_client *c, unsigned op, struct buf *body, stqr_i
             put(&wrapped,body->p,body->n);number(&wrapped,1,1);wire_body=&wrapped;
         }
         if (mutation>1 && (c->capabilities & STQR_CAP_DURABILITY)) {
-            if (body->n<80) return -EINVAL;
-            put(&wrapped,body->p,80); number(&wrapped,op,2); put(&wrapped,body->p+80,body->n-80);
+            if (body->n<80) {drop(&trailer_body);return -EINVAL;}
+            put(&wrapped,wire_body->p,80); number(&wrapped,op,2); put(&wrapped,wire_body->p+80,wire_body->n-80);
             wire_op=0x118; wire_body=&wrapped;
         }
         if(c->active)c->active->submitted=++c->async_sequence;
         err=message_send_tracked(c,1,wire_op,id,wire_body,&submitted);
         if (!err && payload) err=send_payload(c,id,payload,size,hash);
         if (!err) err=reply(c,wire_op,id,result,s);
-        drop(&wrapped);
+        drop(&wrapped); drop(&trailer_body);
         /* Definite local rejection leaves this socket and unrelated requests
          * intact. Once the first frame was submitted, every later error can
          * have an unknown outcome (including streaming payload failures). */
@@ -1073,7 +1094,7 @@ static int connect_active_once(stqr_client *c) {
     if (err) { broken(c); return err; }
     c->status = 0;
     memset(&c->process_boot,0,sizeof(c->process_boot));memset(&c->write_epoch,0,sizeof(c->write_epoch));c->write_epoch_resumed=0;
-    number(&body, 2, 2); number(&body, 2, 2); number(&body, STQR_CAP_DURABILITY|STQR_CAP_OBJECT_REFERENCES|STQR_CAP_CONNECTION_SYNC|STQR_CAP_ACCEPTED_REFERENCES|STQR_CAP_ACCEPTED_STREAMS|STQR_CAP_ORDERED_MUTATION_PUSH|STQR_CAP_RESTART_RECONCILIATION|STQR_CAP_RESUMABLE_LEASE, 8); blob(&body, "stqr-c", 6);
+    number(&body, 2, 2); number(&body, 2, 2); number(&body, STQR_CAP_DURABILITY|STQR_CAP_OBJECT_REFERENCES|STQR_CAP_CONNECTION_SYNC|STQR_CAP_ACCEPTED_REFERENCES|STQR_CAP_ACCEPTED_STREAMS|STQR_CAP_ORDERED_MUTATION_PUSH|STQR_CAP_RESTART_RECONCILIATION|STQR_CAP_RESUMABLE_LEASE|STQR_CAP_DIGEST_TRAILER, 8); blob(&body, "stqr-c", 6);
     err = request(c, 1, &body, id, 0, &result, NULL);
     if (!err) {
         if (readnum(&result, 2) != 2) result.err = -EPROTO;
@@ -1438,9 +1459,9 @@ static int get(stqr_client *c, stqr_object_id id, int ranged, stqr_u64 offset, s
         range_length = readnum(&r, 8);
         if (readnum(&r, 8) != info->length || range_length > length || offset > info->length || range_length > info->length-offset) r.err = -EPROTO;
     }
-    mode = (unsigned)readnum(&r, 1); total = readnum(&r, 8); digest = take(&r, 32); inline_data = readblob(&r, &n);
+    mode = (unsigned)readnum(&r, 1); total = readnum(&r, 8); digest = mode == 2 ? NULL : take(&r, 32); inline_data = readblob(&r, &n);
     err = done(&r);
-    if (err || mode > 1 || total != (ranged ? range_length : info->length)) { err = -EPROTO; goto out; }
+    if (err || mode > 2 || (mode == 2 && !(c->capabilities & STQR_CAP_DIGEST_TRAILER)) || total != (ranged ? range_length : info->length)) { err = -EPROTO; goto out; }
     if (total > STQR_BUFFER_LIMIT) { err = -E2BIG; goto out; }
     if (mode == 0) {
         stqr_u8 hash[32];
@@ -1450,7 +1471,7 @@ static int get(stqr_client *c, stqr_object_id id, int ranged, stqr_u64 offset, s
         if (memcmp(hash, digest, 32)) { err = -EBADMSG; goto out; }
         put(&s.data, inline_data, n);
         if (s.data.err) { err = s.data.err; goto out; }
-    } else if (n || !s.ended || total != s.length || memcmp(digest, s.digest, 32)) { err = -EPROTO; goto out; }
+    } else if (n || !s.ended || total != s.length || s.digest_trailer != (mode == 2) || (mode == 1 && memcmp(digest, s.digest, 32))) { err = -EPROTO; goto out; }
     err = accept_info(c, info);
     if (!err) { *data = s.data.p; *actual = s.data.n; s.data.p = NULL; }
 out:
@@ -1610,10 +1631,10 @@ int stqr_subscribe(stqr_client *c, stqr_object_id id, stqr_id sid,
     if (p && memcmp(p, sid.bytes, 16)) r.err = -EPROTO;
     *cursor = readnum(&r, 8); info_decode(&r, info);
     mode = (unsigned)readnum(&r, 1); total = readnum(&r, 8);
-    digest = take(&r, 32); payload = readblob(&r, &n);
+    digest = mode == 2 ? NULL : take(&r, 32); payload = readblob(&r, &n);
     expected = info->length;
     if (ranged) expected = offset < expected ? (length < expected-offset ? length : expected-offset) : 0;
-    if (done(&r) || !*cursor || total != expected || mode > 1) { err = -EPROTO; goto out; }
+    if (done(&r) || !*cursor || total != expected || mode > 2 || (mode == 2 && !(c->capabilities & STQR_CAP_DIGEST_TRAILER))) { err = -EPROTO; goto out; }
     if (total > STQR_BUFFER_LIMIT) { err = -E2BIG; goto out; }
     if (!mode) {
         if (stream.started || n != total) { err = -EPROTO; goto out; }
@@ -1621,7 +1642,7 @@ int stqr_subscribe(stqr_client *c, stqr_object_id id, stqr_id sid,
         if (err) goto out;
         if (memcmp(hash, digest, 32)) { err = -EBADMSG; goto out; }
         put(&stream.data, payload, n); err = stream.data.err;
-    } else if (n || !stream.ended || total != stream.length || memcmp(digest, stream.digest, 32)) err = -EPROTO;
+    } else if (n || !stream.ended || total != stream.length || stream.digest_trailer != (mode == 2) || (mode == 1 && memcmp(digest, stream.digest, 32))) err = -EPROTO;
     if (!err) err = accept_info(c, info);
     if (!err) err=ensure_channel(c);
     if (!err) {

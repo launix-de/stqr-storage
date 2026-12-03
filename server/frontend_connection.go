@@ -262,6 +262,7 @@ func (s *Server) frontendEndpoint(ctx context.Context) (string, error) {
 }
 
 func (s *Server) openFrontend(ctx context.Context, bucket volume.ID, p principal, declared ...string) (*frontendClient, error) {
+	ctx = client.WithMemoryBudget(ctx, s.memoryBudgetPool())
 	format := internalObjectFormat
 	if len(declared) > 0 {
 		format = declared[0]

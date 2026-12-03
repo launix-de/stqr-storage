@@ -7,7 +7,6 @@ import (
 	"crypto/sha256"
 	"errors"
 	"io"
-	"os"
 
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
@@ -169,24 +168,25 @@ func (s *Server) putSystemChunk(id volume.ObjectID, offset, total uint64, data [
 		if info.Length != total {
 			return volume.ErrCorrupt
 		}
-		file, err := os.CreateTemp("", "stqr-system-content-*")
+		// The staged object is already native storage. Pin its immutable bytes
+		// for validation and final contiguous publication; never copy through an
+		// OS temporary file. The pin outlives PutReader, including its fence.
+		pin, err := h.PinRead(tmp, 0, total)
 		if err != nil {
 			return err
 		}
-		defer func() { file.Close(); os.Remove(file.Name()) }()
+		defer pin.Close()
 		hash := sha256.New()
-		if _, err := h.CopyTo(tmp, 0, total, io.MultiWriter(file, hash)); err != nil {
+		if _, err := pin.WriteTo(hash); err != nil {
 			return err
 		}
 		if !bytes.Equal(hash.Sum(nil), id[:]) {
 			return volume.ErrCorrupt
 		}
-		if _, err := file.Seek(0, io.SeekStart); err != nil {
+		if _, err := h.PutReader(key, io.NewSectionReader(pin, 0, int64(total)), total, volume.Options{CreateOnly: true}); err != nil {
 			return err
 		}
-		if _, err := h.PutReader(key, file, total, volume.Options{CreateOnly: true}); err != nil {
-			return err
-		}
+
 		return h.Delete(tmp, volume.Options{})
 	})
 }

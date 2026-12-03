@@ -26,7 +26,7 @@ func TestWholeObjectCASComparesBytesAndLength(t *testing.T) {
 	mustGet(t, v, k, []byte("new"))
 }
 
-func TestFullPUTReusesRawAllocationForShorterPayload(t *testing.T) {
+func TestFullPUTUsesPrivateRawAllocationForShorterPayload(t *testing.T) {
 	v, d := memoryVolume(t, 2<<20)
 	k := testKey(1)
 	before := bytes.Repeat([]byte("a"), 1500<<10)
@@ -49,8 +49,8 @@ func TestFullPUTReusesRawAllocationForShorterPayload(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	if len(state.Spans) != 1 || state.Spans[0].Location != location {
-		t.Fatal("full PUT relocated payload")
+	if len(state.Spans) != 1 || state.Spans[0].Location == location {
+		t.Fatal("full PUT overwrote its published payload")
 	}
 	mustGet(t, reopen(t, v, d), k, next)
 	assertFreeTree(t, v)
@@ -60,7 +60,7 @@ func TestFullPUTReuseAcrossLengths(t *testing.T) {
 	v, _ := memoryVolume(t, 4<<20)
 	k := testKey(1)
 	var location uint64
-	priorLength := 0
+
 	for _, length := range []int{128 << 10, 64 << 10, 192 << 10, 0, 24 << 10} {
 		data := bytes.Repeat([]byte{byte(length / 1024)}, length)
 		if _, e := testPut(v, k, data, Options{}); e != nil {
@@ -77,14 +77,13 @@ func TestFullPUTReuseAcrossLengths(t *testing.T) {
 			}
 			// A fitting replacement stays in place. Growth may relocate the
 			// payload to retain the whole-object contiguous-storage contract.
-			if location != 0 && length <= priorLength && state.Spans[0].Location != location {
-				t.Fatal("fitting replacement relocated", length)
+			if location != 0 && state.Spans[0].Location == location {
+				t.Fatal("replacement reused its published physical bytes", length)
 			}
 			location = state.Spans[0].Location
 		} else {
 			location = 0
 		}
-		priorLength = length
 		assertFreeTree(t, v)
 	}
 	if e := testDelete(v, k, Options{}); e != nil {
@@ -95,7 +94,7 @@ func TestFullPUTReuseAcrossLengths(t *testing.T) {
 	}
 }
 
-func TestReplicaCommitAppliesRawMutationsInPlace(t *testing.T) {
+func TestReplicaCommitAdoptsPreparedRawPayload(t *testing.T) {
 	for _, op := range []uint8{opPut, opPutRange, opCAS} {
 		t.Run(string(rune('0'+op)), func(t *testing.T) {
 			v, disk := memoryVolume(t, 8<<20)
@@ -146,8 +145,22 @@ func TestReplicaCommitAppliesRawMutationsInPlace(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			record, found, e := h.ReplicaStatus(id)
+			if e != nil || !found {
+				t.Fatal("missing prepared record", e)
+			}
+			staged, e := v.loadObjectAt(record.object)
+			if e != nil {
+				t.Fatal(e)
+			}
+			stagedLocation := staged.Spans[0].Location
+			beforePublish := v.IOStats()
 			_, err = h.PublishReplica(id, binding)
 			h.Close()
+			afterPublish := v.IOStats()
+			if afterPublish.ReadBytes-beforePublish.ReadBytes > 128<<10 || afterPublish.WriteBytes-beforePublish.WriteBytes > 128<<10 {
+				t.Fatal("publish recopied prepared payload", beforePublish, afterPublish)
+			}
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -158,8 +171,14 @@ func TestReplicaCommitAppliesRawMutationsInPlace(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if current.Spans[0].Location != location {
-				t.Fatal("replica commit relocated existing RAW payload")
+			if current.Spans[0].Location != stagedLocation {
+				t.Fatal("publish discarded final prepared allocation")
+			}
+			if op == opPut && current.Spans[0].Location == location {
+				t.Fatal("whole PUT reused published physical bytes")
+			}
+			if op != opPut && current.Spans[0].Location != location {
+				t.Fatal("range publication moved unchanged prefix")
 			}
 			h, err = v.Open(true)
 			if err != nil {
@@ -261,8 +280,8 @@ func TestCompressedFullPUTReusesEncodedPayloadChunks(t *testing.T) {
 				t.Fatal("unexpected chunk layout", len(object.Spans), len(chunks))
 			}
 			for i, span := range object.Spans {
-				if span.Location != chunks[i].Location {
-					t.Fatal("full PUT relocated a fitting encoded chunk", i, span.Location, chunks[i].Location)
+				if span.Location == chunks[i].Location {
+					t.Fatal("full PUT overwrote an encoded published chunk", i, span.Location, chunks[i].Location)
 				}
 			}
 			mustGet(t, reopen(t, v, disk), key, after)

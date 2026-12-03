@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package volume
 
+import (
+	"errors"
+	"github.com/launix-de/stqr-storage/internal/stripelock"
+)
+
 // beginMove reserves only the free prefix of a leftward move. Source/destination
 // may overlap: each page and the move cursor commit in one redo transaction.
 // A power cut resumes the cursor before any client can access the volume.
@@ -31,25 +36,100 @@ func (v *Volume) beginMove(k Key, index int, destination uint64) error {
 	if e = t.commit(true); e != nil {
 		return e
 	}
-	return v.resumeMoveLocked()
+	return nil
 }
+
+// Startup owns the unopened volume exclusively; live compaction instead
+// releases/reacquires its object mask between bounded moveStepLocked calls.
 func (v *Volume) resumeMoveLocked() error {
-	for v.sb.Moving && v.sb.MoveDone < v.sb.MoveLength {
-		s := v.sb
-		n := min(uint64(PageSize), s.MoveLength-s.MoveDone)
-		b := make([]byte, n)
-		if e := v.readBytes(b, s.MoveFrom+s.MoveDone); e != nil {
-			return e
-		}
-		t := v.transaction()
-		if e := t.patch(s.MoveTo+s.MoveDone, b); e != nil {
-			return e
-		}
-		t.sb.MoveDone += n
-		if e := t.commit(true); e != nil {
-			return e
+	for v.sb.Moving {
+		var mask stripelock.Set
+		mask.Add(stripelock.Object(v.sb.MoveKey.Bucket, v.sb.MoveKey.Object), true)
+		for {
+			ownMetadata := v.metadataLease
+			v.metadataLease = nil
+			v.mu.Unlock()
+			guard := stripelock.Acquire(mask)
+			v.mu.Lock()
+			v.metadataLease = ownMetadata
+			oldGuard := v.operationGuard
+			v.operationGuard = guard
+			err := v.moveStepLocked()
+			v.operationGuard = oldGuard
+			guard.Close()
+			var required *StripeRequirementsError
+			var published *PublicationError
+			if errors.As(err, &required) && !errors.As(err, &published) {
+				for _, index := range required.Writes {
+					mask.Add(index, true)
+				}
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			break
 		}
 	}
+	return nil
+}
+
+func (v *Volume) moveStepLocked() error {
+	if v.sb.Moving && v.sb.MoveDone < v.sb.MoveLength {
+		s := v.sb
+		n := min(uint64(PageSize), s.MoveLength-s.MoveDone)
+		scratch, err := v.reserveControl(n + 3*PageSize)
+		if err != nil {
+			return err
+		}
+		if scratch != nil {
+			defer scratch.Release()
+		}
+		shadow, err := v.pinPayloadResolver(nil, 0, 0)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			for _, root := range shadow.pinnedLayers {
+				pageRelease(root)
+			}
+		}()
+		shadow.operationParentGuard = v.operationGuard
+		shadow.metadataLease = v.metadataLease
+		shadow.memoryBudget.Store(v.memoryBudget.Load())
+		sourcePin := v.readPins.add([]allocation{{s.MoveFrom + s.MoveDone, n, false}})
+		ownedMetadata := v.metadataLease
+		v.metadataLease = nil
+		v.mu.Unlock()
+		bytes := make([]byte, n)
+		err = shadow.readBytes(bytes, s.MoveFrom+s.MoveDone)
+		private := shadow.transaction()
+		if err == nil {
+			err = private.patch(s.MoveTo+s.MoveDone, bytes)
+		}
+		v.mu.Lock()
+		v.metadataLease = ownedMetadata
+		v.readPins.release(sourcePin)
+		defer private.close()
+		if err != nil {
+			return err
+		}
+		if err = v.check(false); err != nil {
+			return err
+		}
+		if v.sb.MoveKey != s.MoveKey || v.sb.MoveDone != s.MoveDone || v.sb.MoveFrom != s.MoveFrom || v.sb.MoveTo != s.MoveTo || !v.sb.Moving {
+			return ErrBusy
+		}
+		t := v.transaction()
+		defer t.close()
+		t.pages = private.pages
+		private.pages = nil
+		t.pageGuard = private.pageGuard
+		private.pageGuard = nil
+		t.sb.MoveDone += n
+		return t.commit(true)
+	}
+
 	if !v.sb.Moving {
 		return nil
 	}
@@ -104,6 +184,13 @@ func (v *Volume) moveTarget(s dataSpan) (uint64, bool, error) {
 			return stopTree
 		}
 		if start < end && (s.Capacity <= end-start || end == s.Location) {
+			reserve := min(s.Capacity, s.Location-start)
+			if len(v.readPins.overlaps(start, reserve, ^uint64(0))) > 0 || len(v.payloads.overlaps(start, reserve, ^uint64(0))) > 0 {
+				return nil
+			}
+			if start+s.Capacity > s.Location && len(v.readPins.overlaps(s.Location, s.Stored, ^uint64(0))) > 0 {
+				return nil
+			}
 			target = start
 			found = true
 			return stopTree

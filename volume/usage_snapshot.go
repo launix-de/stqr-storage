@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package volume
 
+import "fmt"
+
 // TryUsageSnapshot reads maintained accounting only. It never waits for a
 // publisher, initializes counters, or reprojects ownership. The caller supplies
 // the same comparable ownership stamp used by SetOwnershipFilter. Unknown or
@@ -18,7 +20,7 @@ func (v *Volume) TryUsageSnapshot(stamp any) (StorageSnapshot, error) {
 		return StorageSnapshot{}, err
 	}
 	if !v.AccountingReady() || v.accounting == nil || v.owned == nil || !v.usageOwnershipMatches(stamp) {
-		return StorageSnapshot{}, ErrAccountingNotReady
+		return StorageSnapshot{}, v.accountingReadinessError(stamp)
 	}
 	return v.storageSnapshot(v.accounting, v.owned, v.sb), nil
 }
@@ -39,11 +41,10 @@ func (v *Volume) TryRefreshGuaranteedReserve(stamp any, reserve func([]BucketSto
 		return err
 	}
 	if !v.AccountingReady() || v.accounting == nil || v.owned == nil || !v.usageOwnershipMatches(stamp) {
-		return ErrAccountingNotReady
+		return v.accountingReadinessError(stamp)
 	}
 	n := reserve(v.usage(v.accounting, v.sb))
-	free := v.sb.FreeBytes - min(v.sb.FreeBytes, v.writebackReservePhysicalLocked())
-	if n > free || v.inFlightReserved > free-n {
+	if !v.reserveFitsLocked(n, v.inFlightReserved) {
 		return ErrFull
 	}
 	v.guaranteed = n
@@ -72,5 +73,11 @@ func (v *Volume) TryCapacityStats() (Stats, State, error) {
 		return Stats{}, 0, err
 	}
 	s := v.sb
-	return Stats{IO: v.ioStatsLocked(), Identity: s.Identity, Generation: s.Generation, Objects: s.Objects, LogicalBytes: s.LogicalBytes, CapacityPhysical: s.Identity.Size, AllocatedPhysical: s.MetadataBytes + s.PayloadBytes, MetadataPhysical: s.MetadataBytes, DataPhysical: s.PayloadBytes, ArenaUnusedPhysical: s.ArenaUnused, OperatingReservePhysical: scratchPages*PageSize + v.writebackReservePhysicalLocked(), GuaranteedRemainingPhysical: v.guaranteed, InFlightReservedPhysical: v.inFlightReserved, AdmissionFreePhysical: v.admissionFreePhysicalLocked()}, v.state, nil
+	pending := v.nativeReserve.snapshot()
+	return Stats{IO: v.ioStatsLocked(), Identity: s.Identity, Generation: s.Generation, Objects: s.Objects, LogicalBytes: s.LogicalBytes, CapacityPhysical: s.Identity.Size, AllocatedPhysical: s.MetadataBytes + s.PayloadBytes, MetadataPhysical: s.MetadataBytes, DataPhysical: s.PayloadBytes, ArenaUnusedPhysical: s.ArenaUnused, OperatingReservePhysical: scratchPages*PageSize + v.writebackReservePhysicalLocked(), GuaranteedRemainingPhysical: v.guaranteed, InFlightReservedPhysical: v.inFlightReserved + pending.uncovered(v.guaranteed, v.inFlightReserved), AdmissionFreePhysical: v.admissionFreeWithPendingLocked(pending)}, v.state, nil
+}
+
+// Reports only readiness dimensions, never bucket names, users or stamp data.
+func (v *Volume) accountingReadinessError(stamp any) error {
+	return fmt.Errorf("%w (ready=%t aggregate=%t owned=%t ownership=%t)", ErrAccountingNotReady, v.AccountingReady(), v.accounting != nil, v.owned != nil, v.usageOwnershipMatches(stamp))
 }

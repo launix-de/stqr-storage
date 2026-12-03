@@ -2,6 +2,7 @@
 package server
 
 import (
+	"context"
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
 )
@@ -10,12 +11,21 @@ import (
 // at most one bounded page per tick. New active handoffs and authoritative local
 // versions/receipts always take precedence over collecting abandoned copies.
 func (r *rangeManager) collectAbortedImports() error {
+	return r.collectAbortedImport(nil)
+}
+
+// A supplied transaction ID makes abort completion help only that exact plan.
+// Each call retains the existing bounded, resumable cleanup page.
+func (r *rangeManager) collectAbortedImport(only *[32]byte) error {
 	s := r.server
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
 	r.mu.Lock()
 	var txn *rangeTxn
 	for _, id := range r.order {
+		if only != nil && id != *only {
+			continue
+		}
 		t := r.txns[id]
 		if !t.aborted || t.plan.Target != r.node || t.abortObjectsDone && t.abortRequestsDone && t.abortReplicasDone {
 			continue
@@ -208,4 +218,47 @@ func (r *rangeManager) collectAbortedImports() error {
 		txn.abortRequestCursor = &next
 	}
 	return nil
+}
+
+// finishAbortedImport makes a successful target ABORT mean that its discarded
+// copies no longer consume capacity. Otherwise a fresh capacity frame can turn
+// transient duplicate occupancy into a terminal 507. This is explicit migration
+// cleanup, not a foreground placement census. Pages are bounded and resumable;
+// no admission lock survives between pages or across a peer response.
+func (r *rangeManager) finishAbortedImport(ctx context.Context, id [32]byte) error {
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		r.server.opMu.Lock()
+		r.mu.Lock()
+		t := r.txns[id]
+		valid := t != nil && t.aborted && t.plan.Target == r.node
+		done, blocked := false, false
+		if valid {
+			done = t.abortObjectsDone && t.abortRequestsDone && t.abortReplicasDone
+			if !done {
+				for _, other := range r.txns {
+					if r.active(other) && rangePlansOverlap(t.plan, other.plan) {
+						blocked = true
+						break
+					}
+				}
+			}
+		}
+		r.mu.Unlock()
+		r.server.opMu.Unlock()
+		if !valid {
+			return errControlConflict
+		}
+		if done {
+			return nil
+		}
+		if blocked {
+			return fail(503, "aborted import cleanup waits for an overlapping handoff")
+		}
+		if err := r.collectAbortedImport(&id); err != nil {
+			return err
+		}
+	}
 }

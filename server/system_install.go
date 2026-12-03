@@ -3,8 +3,8 @@ package server
 
 import (
 	"errors"
-	"reflect"
 
+	"github.com/launix-de/stqr-storage/internal/stripelock"
 	"github.com/launix-de/stqr-storage/volume"
 )
 
@@ -13,8 +13,52 @@ import (
 // ordinary object-backed accounts/catalog APIs while a crash between mirror
 // writes can never make a partial mirror authoritative at the next startup.
 func (s *Server) installSystemView(view *systemView) error {
+	var writes []stripelock.Index
+	seen := map[stripelock.Index]bool{}
 	for {
-		err := s.installSystemAuthorityAttempt(view)
+		if s.ctx != nil {
+			if err := s.ctx.Err(); err != nil {
+				return err
+			}
+		}
+		err := s.installSystemAuthorityAttemptMask(view, writes)
+		var required *volume.StripeRequirementsError
+		if errors.As(err, &required) {
+			added := false
+			for _, index := range required.Writes {
+				if int(index) >= stripelock.Count {
+					return volume.ErrPrecondition
+				}
+				if !seen[index] {
+					seen[index] = true
+					writes = append(writes, index)
+					added = true
+				}
+			}
+			if !added {
+				return err
+			}
+			continue
+		}
+		var placementWait *systemPlacementWait
+		if errors.As(err, &placementWait) {
+			if err = placementWait.wait(s.ctx); err != nil {
+				return err
+			}
+			continue
+		}
+		var mirrors *systemMirrorWait
+		if errors.As(err, &mirrors) {
+			mirrors.wait()
+			continue
+		}
+		var grow *metadataGrowthRequired
+		if errors.As(err, &grow) {
+			if err = s.growMetadataStore(grow.store); err != nil {
+				return err
+			}
+			continue
+		}
 		var wait *authorityWait
 		if !errors.As(err, &wait) {
 			return err
@@ -25,6 +69,9 @@ func (s *Server) installSystemView(view *systemView) error {
 	}
 }
 func (s *Server) installSystemAuthorityAttempt(view *systemView) error {
+	return s.installSystemAuthorityAttemptMask(view, nil)
+}
+func (s *Server) installSystemAuthorityAttemptMask(view *systemView, writes []stripelock.Index) error {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
 	s.mu.RLock()
@@ -34,11 +81,9 @@ func (s *Server) installSystemAuthorityAttempt(view *systemView) error {
 	if view.manifest.Cluster != [16]byte(cluster) {
 		return volume.ErrIdentity
 	}
-	if prior := s.currentSystem.Load(); prior != nil && (prior.manifest.Sequence > view.manifest.Sequence || prior.manifest.Sequence == view.manifest.Sequence && prior.root != view.root) {
+	prior := s.currentSystem.Load()
+	if prior != nil && (prior.manifest.Sequence > view.manifest.Sequence || prior.manifest.Sequence == view.manifest.Sequence && prior.root != view.root) {
 		return errControlConflict
-	}
-	if err := s.activateRecoveredVolumesLocked(view); err != nil {
-		return err
 	}
 	var old accountsImage
 	_ = s.readBlob("accounts", &old) // mirrors may be absent/damaged during recovery
@@ -54,7 +99,57 @@ func (s *Server) installSystemAuthorityAttempt(view *systemView) error {
 	for _, id := range view.manifest.Buckets {
 		list = append(list, id[:]...)
 	}
-	if err := s.metadataWriteAndPublish(func(h *volume.Handle) error {
+	if s.scopes != nil {
+		if err := s.scopes.retirePGMembershipFor(view); err != nil {
+			return err
+		}
+	}
+	recovered, err := s.prepareRecoveredVolumes(view)
+	if err != nil {
+		return err
+	}
+	defer recovered.Close()
+	mask, err := systemIdentityMask(prior, view)
+	if err != nil {
+		return err
+	}
+	// Bootstrap/catch-up may replace an already loaded recovery account
+	// index before it has a currentSystem pointer. Its removed actors are
+	// real serving-capability dependencies too, never inferred absent.
+	if err := addChangedAccountIdentities(&mask, old, next); err != nil {
+		return err
+	}
+	for _, index := range writes {
+		mask.Add(index, true)
+	}
+	if s.systemRecoveryNeedsInventory(view, node) {
+		mask.Add(s.inventoryStripe(), true)
+	}
+	// Catch-up can install a committed view after its original control slot
+	// was retired. Bridge the RAM policy cut to native guaranteed-reserve
+	// installation with a process-local fence, independently of that slot.
+	followup, err := s.control.prepareFollowupAdmission(controlClaim{GlobalBarrier: true})
+	if err != nil {
+		return err
+	}
+	defer s.control.discardFollowupAdmission(followup)
+	mask.Merge(followup.mask)
+	identityGuard := stripelock.Acquire(mask)
+	defer identityGuard.Close()
+	if err := s.control.publishFollowupAdmission(followup, identityGuard); err != nil {
+		return err
+	}
+	if s.ctx != nil {
+		if err := s.ctx.Err(); err != nil {
+			return err
+		}
+	}
+	// opMu still serializes planners; every retry rebuilt the exact immutable
+	// committed-view diff before obtaining this local publication mask.
+	if err := recovered.Publish(identityGuard); err != nil {
+		return err
+	}
+	if err := s.metadataWriteAndPublishGuarded(identityGuard, func(h *volume.Handle) error {
 		for _, item := range []struct {
 			key  volume.Key
 			data []byte
@@ -64,9 +159,23 @@ func (s *Server) installSystemAuthorityAttempt(view *systemView) error {
 			}
 		}
 		return nil
-	}, func() { s.publishAccountIndex(accounts) }); err != nil {
+	}, nil); err != nil {
 		return err
 	}
+	var placement *systemPlacementGuard
+	if s.scopes != nil {
+		placement, err = s.scopes.trySystemPlacement(view)
+		if err != nil {
+			return err
+		}
+		defer placement.Close()
+	}
+	if err := s.retireRemovedSystemBuckets(prior, view, identityGuard); err != nil {
+		return err
+	}
+	// Every fallible storage/placement preparation finished. The account,
+	// bucket, committed-head and placement pointers share this identity cut.
+	s.publishAccountIndex(accounts)
 	s.placementGroups.Store(view.groupImage)
 	s.bucketMu.Lock()
 	if s.bucketsByID == nil {
@@ -93,23 +202,21 @@ func (s *Server) installSystemAuthorityAttempt(view *systemView) error {
 	}
 	s.bucketsByName = names
 	s.bucketMu.Unlock()
-	current := make(map[string]account, len(next.Users))
-	for _, user := range next.Users {
-		current[user.ID] = user
-	}
-	for _, user := range old.Users {
-		if n, exists := current[user.ID]; !exists || !reflect.DeepEqual(user, n) {
-			s.invalidateUserConnections(user.ID)
-			s.authMu.Lock()
-			for token, session := range s.sessions {
-				if session.UserID == user.ID {
-					delete(s.sessions, token)
-				}
-			}
-			s.authMu.Unlock()
-		}
-	}
+	s.invalidateAccountChanges(old, next)
+	s.invalidateFrontendIssuers(view.manifest.Membership)
 	s.currentSystem.Store(view)
+	if placement != nil {
+		placement.Publish()
+		placement.Close()
+	} else {
+		s.resyncMovedSubscriptions(view.placement)
+		s.placement.Store(view.placement)
+	}
+	// Native authority/config follow-up may discover independent keys. The
+	// complete RAM authority cut is published; no pooled guard crosses I/O.
+	identityGuard.Close()
+	s.applyMemoryPolicy(view.manifest.MaxRAMPercent)
+	s.resizeVolumeMemoryLimits()
 	s.pendingQuotas.Store(nil)
 	if err := s.retirePreviousEpochLeases(view.manifest.Membership.Epoch); err != nil {
 		return err
@@ -120,25 +227,14 @@ func (s *Server) installSystemAuthorityAttempt(view *systemView) error {
 		q.balances = nil
 		q.mu.Unlock()
 	}
-	s.invalidateFrontendIssuers(view.manifest.Membership)
 	s.closeExcludedTransports(view.manifest.Membership)
-	if s.scopes != nil {
-		if err := s.scopes.retirePGMembership(); err != nil {
-			return err
-		}
-		s.scopes.mu.Lock()
-		err := s.scopes.rebuildLocked()
-		s.scopes.mu.Unlock()
-		if err != nil {
-			return err
-		}
-	} else {
-		s.resyncMovedSubscriptions(view.placement)
-		s.placement.Store(view.placement)
-	}
 	if err := s.applyQuotaProtectionLocked(); err != nil {
 		return err
 	}
+	if err := recovered.RestorePending(s.ctx); err != nil {
+		return err
+	}
+	s.control.clearFollowupAdmission(followup)
 	if s.scopes != nil && !s.storageWarming.Load() {
 		if err := s.ensureVolumeAuthorityLocked(); err != nil {
 			return err

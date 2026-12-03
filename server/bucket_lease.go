@@ -94,9 +94,11 @@ func (s *Server) leaseRecord(b *Bucket) *bucketLease {
 	return &copy
 }
 func (s *Server) storeLease(b *Bucket, l bucketLease) error {
-	if e := s.writeBlob(leaseName(l.Bucket), l); e != nil {
-		return e
-	}
+	return s.publishLeaseRecord(b, l, func() { s.publishLeaseRAM(b, l) })
+}
+
+// Called only in the complete local lease identity/mirror publication cut.
+func (s *Server) publishLeaseRAM(b *Bucket, l bucketLease) {
 	b.mu.Lock()
 	b.lease = &l
 	if l.Released {
@@ -137,7 +139,6 @@ func (s *Server) storeLease(b *Bucket, l bucketLease) error {
 		}
 		s.wsMu.Unlock()
 	}
-	return nil
 }
 func (s *Server) loadBucketLeases() error {
 	for _, b := range s.leaseBuckets(false) {

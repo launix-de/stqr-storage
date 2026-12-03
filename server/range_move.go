@@ -272,10 +272,7 @@ func (r *rangeManager) announce(p rangePlan, c rangeCommit) {
 			continue
 		}
 		peer := observation.connection
-		select {
-		case peer.outgoing <- client.Message{Kind: client.FireAndForget, Opcode: peerRangeObserve, Body: e.B}:
-		default:
-		}
+		peer.tryQueueMessage(client.Message{Kind: client.FireAndForget, Opcode: peerRangeObserve, Body: e.B})
 	}
 }
 
@@ -454,7 +451,10 @@ func (r *rangeManager) cleanupAllowed(p rangePlan) error {
 	return nil
 }
 
-func (r *rangeManager) close() error {
+// closeTransient releases native reservations only after all request and range
+// workers have stopped. It does not change durable transaction outcomes.
+// Volumes must remain open until these owners have released their pins.
+func (r *rangeManager) closeTransient() {
 	r.learnedMu.Lock()
 	hints := r.learned
 	r.learned = nil
@@ -479,5 +479,9 @@ func (r *rangeManager) close() error {
 		}
 		snapshot.mu.Unlock()
 	}
+}
+
+func (r *rangeManager) close() error {
+	r.closeTransient()
 	return r.journal.close()
 }

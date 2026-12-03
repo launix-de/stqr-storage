@@ -3,7 +3,6 @@ package server
 
 import (
 	"context"
-	"encoding/json"
 	"reflect"
 
 	"github.com/launix-de/stqr-storage/client"
@@ -66,7 +65,13 @@ func (s *Server) executePlacementAdmin(m client.Message, p principal) ([]byte, i
 		if d.Done() != nil || limit == 0 || limit > 1000 {
 			return nil, 0, client.ErrProtocol
 		}
-		page := []placementGroupListEntry{}
+		pageCapacity := min(int(limit), len(object.Groups))
+		projection, err := s.metadataScratch(adminRequestContext(s, p), uint64(pageCapacity)*uint64(reflect.TypeFor[placementGroupListEntry]().Size())+128)
+		if err != nil {
+			return nil, 0, err
+		}
+		defer projection()
+		page := make([]placementGroupListEntry, 0, pageCapacity)
 		next := ""
 		budget := client.MaxMessage - 1024
 		for _, g := range object.Groups {
@@ -85,24 +90,26 @@ func (s *Server) executePlacementAdmin(m client.Message, p principal) ([]byte, i
 			if s.scopes != nil && g.ID != systemPlacementGroup.String() {
 				entry.Rebuild = s.scopes.pgInfo(g.ID)
 			}
-			raw, err := json.Marshal(entry)
+			raw, rowRelease, err := s.metadataRow(adminRequestContext(s, p), entry)
 			if err != nil {
 				return nil, 0, err
 			}
-			if len(raw) > budget {
+			rowSize := len(raw)
+			rowRelease()
+			if rowSize > budget {
 				if len(page) == 0 {
 					return nil, 0, fail(413, "placement group exceeds response limit")
 				}
 				next = page[len(page)-1].ID
 				break
 			}
-			budget -= len(raw) + 1
+			budget -= rowSize + 1
 			page = append(page, entry)
 		}
-		return jsonText(struct {
+		return s.metadataResult(adminRequestContext(s, p), struct {
 			Groups []placementGroupListEntry `json:"groups"`
 			Next   string                    `json:"next"`
-		}{page, next}), 200, nil
+		}{page, next}, 200)
 	}
 	if m.Kind != client.Request || m.ID == (client.ID{}) {
 		return nil, 0, fail(400, "placement changes require a request ID")

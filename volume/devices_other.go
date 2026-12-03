@@ -15,3 +15,6 @@ func sortDevices(d []BlockDevice) {
 func probeUnclaimed(path string) bool       { return false }
 func backingFileMounted(path string) bool   { return true }
 func checkDeviceAvailable(f *os.File) error { return ErrUnsupported }
+
+func listSystemDevicesMemory(m *discoveryMemory) ([]BlockDevice, error) { return nil, m.check() }
+func backingFileMountedMemory(path string, m *discoveryMemory) bool     { return true }

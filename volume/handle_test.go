@@ -23,62 +23,53 @@ func mustOpenHandle(t *testing.T, v *Volume, write bool) *Handle {
 
 func TestHandleMetadataAndRepeatedCopy(t *testing.T) {
 	v, _ := memoryVolume(t, 4<<20)
-	k := testKey(1)
+	key := testKey(1)
 	data := bytes.Repeat([]byte("original"), BlockSize/4)
-	want, e := testPut(v, k, data, Options{Compression: Codec(LZ4)})
-	if e != nil {
-		t.Fatal(e)
+	info, err := testPut(v, key, data, Options{Compression: Codec(LZ4)})
+	if err != nil {
+		t.Fatal(err)
 	}
 	h := mustOpenHandle(t, v, false)
-	if v.mu.TryLock() {
-		v.mu.Unlock()
-		t.Fatal("read handle did not exclude writers")
+	if !v.mu.TryLock() {
+		t.Fatal("idle handle retained metadata mutex")
 	}
-	if !v.mu.TryRLock() {
-		t.Fatal("read handle did not allow another reader")
+	v.mu.Unlock()
+	pin, err := h.PinRead(key, 0, ^uint64(0))
+	if err != nil {
+		t.Fatal(err)
 	}
-	v.mu.RUnlock()
-	info, e := h.Stat(k)
-	if e != nil || info != want {
-		t.Fatalf("stat: %+v %v", info, e)
+	defer pin.Close()
+	done := make(chan error, 1)
+	go func() { _, err := testPut(v, key, []byte("new"), Options{}); done <- err }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("idle handle/read pin excluded replacement")
 	}
-	writerDone := make(chan error, 1)
-	go func() {
-		_, e := testPut(v, k, []byte("new"), Options{})
-		writerDone <- e
-	}()
-	for _, offset := range []uint64{0, BlockSize - 3, uint64(len(data)) - 2} {
+	for _, off := range []uint64{0, BlockSize - 3, uint64(len(data)) - 2} {
 		var out bytes.Buffer
-		n, e := h.CopyTo(k, offset, BlockSize, &out)
-		end := min(uint64(len(data)), offset+BlockSize)
-		if e != nil || n != end-offset || !bytes.Equal(out.Bytes(), data[offset:end]) {
-			t.Fatalf("copy %d: %d %v", offset, n, e)
+		err := pin.WithRangeView(off, BlockSize, func(view ReadView) error { _, err := view.WriteTo(&out); return err })
+		end := min(uint64(len(data)), off+BlockSize)
+		if err != nil || !bytes.Equal(out.Bytes(), data[off:end]) {
+			t.Fatal("snapshot copy", off, err)
 		}
 	}
-	info, e = h.Stat(k)
-	if e != nil || info != want {
-		t.Fatalf("metadata changed while open: %+v %v", info, e)
+	if pin.Info() != info {
+		t.Fatal("snapshot descriptor changed")
 	}
-	select {
-	case e := <-writerDone:
-		t.Fatalf("writer completed while handle open: %v", e)
-	default:
+	got, err := h.Stat(key)
+	if err != nil || got.Length != 3 {
+		t.Fatal("ordinary stat did not observe latest metadata", got, err)
 	}
 	h.Close()
-	select {
-	case e := <-writerDone:
-		if e != nil {
-			t.Fatal(e)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("Close did not release writer")
+	if _, err := h.CopyTo(key, 0, 1, io.Discard); !errors.Is(err, ErrClosed) {
+		t.Fatal(err)
 	}
-	mustGet(t, v, k, []byte("new"))
-	if _, e := h.CopyTo(k, 0, 1, io.Discard); !errors.Is(e, ErrClosed) {
-		t.Fatalf("closed CopyTo: %v", e)
-	}
-	if _, e := h.Stat(k); !errors.Is(e, ErrClosed) {
-		t.Fatalf("closed Stat: %v", e)
+	if _, err := h.Stat(key); !errors.Is(err, ErrClosed) {
+		t.Fatal(err)
 	}
 }
 
@@ -106,10 +97,10 @@ func TestHandleCopyFailuresKeepSessionOpen(t *testing.T) {
 		}()
 		h.CopyTo(k, 0, 3, handleWriter(func([]byte) (int, error) { panic("writer panic") }))
 	}()
-	if v.mu.TryLock() {
-		v.mu.Unlock()
-		t.Fatal("CopyTo released the session on failure")
+	if !v.mu.TryLock() {
+		t.Fatal("failed copy retained metadata mutex")
 	}
+	v.mu.Unlock()
 	var out bytes.Buffer
 	if n, e := h.CopyTo(k, 0, 3, &out); n != 3 || e != nil || out.String() != "abc" {
 		t.Fatalf("reuse after failures: %d %v %q", n, e, out.String())
@@ -131,10 +122,10 @@ func TestWriteHandleMutations(t *testing.T) {
 	v, _ := memoryVolume(t, 4<<20)
 	k := testKey(1)
 	h := mustOpenHandle(t, v, true)
-	if v.mu.TryRLock() {
-		v.mu.RUnlock()
-		t.Fatal("write handle allowed another reader")
+	if !v.mu.TryRLock() {
+		t.Fatal("idle write handle excluded metadata readers")
 	}
+	v.mu.RUnlock()
 	if _, e := h.Put(k, []byte("abc"), Options{}); e != nil {
 		t.Fatal(e)
 	}
@@ -304,9 +295,13 @@ func TestHandleCloseWaitsForCopy(t *testing.T) {
 		go func() { defer wg.Done(); h.Close() }()
 	}
 	runtime.GC()
-	if v.mu.TryRLock() {
-		v.mu.RUnlock()
-		t.Fatal("Close unlocked during CopyTo")
+	if !v.mu.TryLock() {
+		t.Fatal("blocked copy retained metadata mutex")
+	}
+	v.mu.Unlock()
+	if h.lease.mu.TryLock() {
+		h.lease.mu.Unlock()
+		t.Fatal("active consumer lost lifetime protection")
 	}
 	unblock()
 	if e := <-copied; e != nil {
@@ -316,9 +311,8 @@ func TestHandleCloseWaitsForCopy(t *testing.T) {
 	// Double/concurrent Close must not unlock a later, unrelated session.
 	next := mustOpenHandle(t, v, true)
 	h.Close()
-	if v.mu.TryRLock() {
-		v.mu.RUnlock()
-		t.Fatal("old Close unlocked a new session")
+	if _, err := next.Stat(k); err != nil {
+		t.Fatal("old Close invalidated a new handle", err)
 	}
 	next.Close()
 }
@@ -386,9 +380,12 @@ func TestHandleAliveThroughoutCopy(t *testing.T) {
 	<-entered
 	for i := 0; i < 5; i++ {
 		runtime.GC()
-		if v.mu.TryLock() {
-			v.mu.Unlock()
-			t.Fatal("cleanup ran while CopyTo was active")
+		if !v.mu.TryLock() {
+			t.Fatal("active copy retained metadata mutex")
+		}
+		v.mu.Unlock()
+		if !v.readPins.any() {
+			t.Fatal("cleanup released active borrowed storage")
 		}
 	}
 	unblock()

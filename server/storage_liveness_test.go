@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/launix-de/stqr-storage/client"
+	"github.com/launix-de/stqr-storage/internal/stripelock"
 	"github.com/launix-de/stqr-storage/volume"
 )
 
@@ -91,10 +92,8 @@ func waitLivenessUsage(t *testing.T, s *Server, b *Bucket, expected uint64) {
 func TestStorageLivenessUnboundUsageBootstrapAndFiniteQuota(t *testing.T) {
 	s, a, b, va, _ := unboundLivenessFixture(t, 12)
 	// The census must run outside admission and have cancellable lock waits.
-	h, err := va.Open(true)
-	if err != nil {
-		t.Fatal(err)
-	}
+	var err error
+	h := holdNativeMetadata(t, s, va)
 	defer h.Close()
 	done := make(chan error, 1)
 	go func() {
@@ -153,11 +152,9 @@ func TestStorageLivenessCanceledUsageAndColdUnlimitedStatFSDoNotScan(t *testing.
 }
 
 func TestStorageLivenessCanceledCensusVolumeWait(t *testing.T) {
-	_, a, _, va, _ := unboundLivenessFixture(t, 128)
-	h, err := va.Open(true)
-	if err != nil {
-		t.Fatal(err)
-	}
+	s, a, _, va, _ := unboundLivenessFixture(t, 128)
+	var err error
+	h := holdNativeMetadata(t, s, va)
 	defer h.Close()
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
@@ -276,10 +273,7 @@ func TestStorageLivenessConcurrentAttachRejectsStaleCensus(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h, err := va.Open(true)
-	if err != nil {
-		t.Fatal(err)
-	}
+	h := holdNativeMetadata(t, s, va)
 	defer h.Close()
 	if _, err = s.receiveBucketUsage(context.Background(), livenessUsageBody(s, a), s.control.ledger.node); statusOf(err) != 503 {
 		t.Fatal(err)
@@ -363,11 +357,8 @@ func TestStorageLivenessBootstrapSurvivesUnrelatedWritesOnSameVolume(t *testing.
 	a.usage.mu.Lock()
 	a.usage.invalidate()
 	a.usage.mu.Unlock()
-	h, err = va.Open(true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer h.Close()
+	barrier := holdNativeMetadata(t, s, va)
+	defer barrier.Close()
 	if _, err = s.receiveBucketUsage(context.Background(), livenessUsageBody(s, a), s.control.ledger.node); statusOf(err) != 503 {
 		t.Fatal(err)
 	}
@@ -393,7 +384,7 @@ func TestStorageLivenessBootstrapSurvivesUnrelatedWritesOnSameVolume(t *testing.
 		}
 		wrote <- nil
 	}()
-	h.Close()
+	barrier.Close()
 	waitLivenessUsage(t, s, a, 1028)
 	if writes.Load() == 0 {
 		t.Fatal("independent bucket made no progress during census")
@@ -644,10 +635,8 @@ func TestStorageLivenessSelectedReadCancelsOutsideHintGuards(t *testing.T) {
 	if !a.membershipReadCouldSkip(key) {
 		t.Fatal("fixture did not enable hinted selection")
 	}
-	h, err := va.Open(true)
-	if err != nil {
-		t.Fatal(err)
-	}
+	var err error
+	h := holdNativeMetadata(t, s, va)
 	defer h.Close()
 	ctx, cancel := context.WithCancel(withMembershipRead(context.Background()))
 	defer cancel()
@@ -688,7 +677,7 @@ func TestStorageLivenessSelectedReadCancelsOutsideHintGuards(t *testing.T) {
 	admin := make(chan struct{})
 	go func() { s.opMu.Lock(); s.opMu.Unlock(); close(admin) }()
 	guard := make(chan struct{})
-	go func() { release := s.replicas.lock(key); release(); close(guard) }()
+	go func() { g := stripelock.Lock(stripelock.Object(key.Bucket, key.Object)); g.Close(); close(guard) }()
 	for _, progress := range []<-chan struct{}{admin, guard} {
 		select {
 		case <-progress:

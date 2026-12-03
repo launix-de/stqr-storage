@@ -4,6 +4,8 @@ package volume
 import (
 	"errors"
 	"fmt"
+	"github.com/launix-de/stqr-storage/internal/memorybudget"
+	"github.com/launix-de/stqr-storage/internal/stripelock"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -16,27 +18,27 @@ import (
 //   - A volume belongs exclusively to one node. Callers must not share its
 //     backing bytes with other processes/nodes. File constructors additionally
 //     hold an exclusive OS lock; mounted Linux block devices are rejected.
-//   - Volume is I/O-bound, not a lock-free data structure. All public operations
-//     use its RWMutex: readers may run concurrently; mutation, GC, and close are
-//     exclusive. This is also the contract for parallel server/WebSocket calls.
-//     Open returns a handle retaining that lock across multiple operations until
-//     Handle.Close, except that pinned checkpoints admit readers during I/O.
-//     Use defer Close; CopyTo does not release the handle. Never
-//     reenter Volume methods while holding a handle. Neither type may be copied.
+//   - The private RWMutex protects metadata lookup, allocation and publication,
+//     not a handle's idle lifetime or a consumer's data transfer. The single
+//     process-wide stripe pool orders keyed operations; guarded APIs propagate
+//     explicit capabilities instead of recursively acquiring the same stripe.
+//     Operations commit independently; use PinRead for a stable multi-read cut.
+//     Neither Volume nor Handle may be copied or reentered from callbacks.
 //   - Linux files/devices use read-only, demand-paged mmap; private RAM devices
 //     borrow their existing sparse pages. No eager preload or complete object
 //     directory is required. Metadata caches and decompression remain bounded.
 //     Unsupported backends retain bounded positioned reads.
 //   - Borrowed read slices are read-only and valid only inside WithReadView's
-//     callback. The Handle and its private lock pin mapping/overlay lifetimes;
-//     Grow, Rescan, Shrink and Close cannot unmap an active read handle. An
+//     callback. Explicit read pins retain mapping/immutable overlay lifetimes;
+//     Grow, Rescan, Shrink and Close cannot unmap an active read pin. An
 //     independently resized/truncated backing device violates exclusive ownership.
 //   - Checkpoint I/O runs against a pinned, immutable accepted-write buffer
 //     outside the metadata lock. Readers may continue; subsequent in-place
 //     writers use a separate bounded overlay until the WAL space is reusable.
 //   - Durable mutations/explicit Sync use ordered payload and redo WAL fences.
 //     Accepted mutations never Sync, including on size/pressure/error paths.
-//     They spill unsynced or backpressure; Close discards an unrequested tail.
+//     They use final private addresses or bounded RAM and backpressure. Close
+//     may retain an unsynced recovery witness but adds no durability guarantee.
 //     RAM has the same visibility/atomicity, but no disk spill/restart durability.
 //   - After an ambiguous I/O/flush failure the instance is fenced until reopened.
 //     A retry with the same nonzero RequestID recovers its original result.
@@ -44,6 +46,28 @@ import (
 // Cluster placement, authentication, quotas across volumes, and UI are outside
 // this package. They may reserve physical capacity and manage the lifecycle.
 type Volume struct {
+	publishedRead               atomic.Pointer[publishedRead]
+	readFailure                 atomic.Pointer[readFailure]
+	lookupEpochs                readEpochs
+	immutableMetadata           bool
+	canonicalMetadataGeneration uint64
+	nativeReserve               nativeReserveBook
+
+	cacheCredit *memorybudget.Credit
+	cacheBudget uint64
+
+	operationGuard       *stripelock.Guard
+	operationParentGuard *stripelock.Guard
+
+	memoryBudget atomic.Pointer[memorybudget.Pool]
+
+	pinnedLayers []*immutablePages
+
+	readPins *readPins
+	payloads *readPins
+
+	retainedPageLimit int
+
 	accountProgress            *accountingWarmProgress
 	rangeBucketUsageGeneration uint64
 	rangeBucketUsage           map[ID]BucketStorage
@@ -62,39 +86,42 @@ type Volume struct {
 	restoredWriteback          WritebackFact
 	writebackAccounting        []byte
 
-	mu                sync.RWMutex
-	preparing         bool
-	checkpointing     bool
-	prepareCond       *sync.Cond
-	accountWarm       sync.Mutex
-	accountManaged    atomic.Bool
-	accountReady      atomic.Bool
-	accountEpoch      uint64
-	accountCachePath  string
-	accountOwnerKey   [32]byte
-	accountOwnerKnown bool
-	accountMu         sync.Mutex
-	accounting        map[ID]bucketAllocation
-	owned             map[ID]bucketAllocation
-	ownerStamp        any
-	ownerFilter       func(Key, bool) bool
-	admission         Admission
-	observer          func(StorageSnapshot)
-	overlay           *transaction
-	dev               VolumeIO
-	sb                Superblock
-	cache             *objectCache
-	nodes             *nodeCache
-	failed            error
-	closed            bool
-	closing           bool
-	maintenance       uint64
-	name              string
-	state             State
-	guaranteed        uint64
-	inFlightReserved  uint64
-	onClose           func()
-	limit             uint64
+	mu                 sync.RWMutex
+	compacting         bool
+	metadataLease      *metadataLease
+	preparing          bool
+	checkpointing      bool
+	prepareCond        *sync.Cond
+	accountWarm        sync.Mutex
+	accountManaged     atomic.Bool
+	accountReady       atomic.Bool
+	accountEpoch       uint64
+	accountCachePath   string
+	accountOwnerKey    [32]byte
+	accountOwnerKnown  bool
+	accountMu          sync.Mutex
+	accounting         map[ID]bucketAllocation
+	owned              map[ID]bucketAllocation
+	ownerStamp         any
+	ownerFilter        func(Key, bool) bool
+	admission          Admission
+	observer           func(StorageSnapshot)
+	overlay            *transaction
+	dev                VolumeIO
+	sb                 Superblock
+	cache              *objectCache
+	nodes              *nodeCache
+	failed             error
+	closed             bool
+	closing            bool
+	maintenance        uint64
+	mappingMaintenance uint64
+	name               string
+	state              State
+	guaranteed         uint64
+	inFlightReserved   uint64
+	onClose            func()
+	limit              uint64
 }
 
 type State uint8
@@ -241,8 +268,10 @@ func newVolume(dev VolumeIO, s Superblock, o OpenOptions) *Volume {
 	if _, ok := dev.(*meteredIO); !ok {
 		dev = &meteredIO{VolumeIO: dev}
 	}
-	v := &Volume{dev: dev, sb: s, durableGeneration: s.Generation, limit: s.Identity.Size, cache: newCache(o.CacheEntries, o.CacheBytes), nodes: newNodeCache(o.CacheEntries, o.CacheBytes), state: Active}
+	v := &Volume{readPins: &readPins{}, payloads: &readPins{}, dev: dev, sb: s, durableGeneration: s.Generation, limit: s.Identity.Size, cache: newCache(o.CacheEntries, o.CacheBytes), nodes: newNodeCache(o.CacheEntries, o.CacheBytes), state: Active}
 	v.publishIdentity()
+	p, _ := v.newPublishedRead()
+	v.publishRead(p)
 	return v
 }
 func Open(dev VolumeIO, o OpenOptions) (*Volume, error) {
@@ -306,6 +335,11 @@ func Open(dev VolumeIO, o OpenOptions) (*Volume, error) {
 			return nil, e
 		}
 	}
+	p, err := v.newPublishedRead()
+	if err != nil {
+		return nil, err
+	}
+	v.publishRead(p)
 	return v, nil
 }
 func (v *Volume) publish(s Superblock) error {
@@ -326,7 +360,7 @@ func (v *Volume) check(write bool) error {
 	for write && v.checkpointing {
 		v.prepareCond.Wait()
 	}
-	if write && v.preparing {
+	if write && (v.preparing || v.sb.Moving) {
 		return ErrBusy
 	}
 	if v.closed || v.closing {
@@ -356,9 +390,13 @@ func (v *Volume) write(b []byte, off uint64) error {
 	return v.rawWrite(b, off)
 }
 func (v *Volume) rawWrite(b []byte, off uint64) error {
-	if e := writeFullAt(v.dev, b, off); e != nil {
+	if e := v.writeAroundPins(b, off); e != nil {
+		if errors.Is(e, ErrWritebackPressure) {
+			return e
+		}
 		v.invalidateKeyMembership()
 		v.failed = e
+		v.readFailure.Store(&readFailure{fmt.Errorf("%w: %w", ErrRecovery, e)})
 		if errors.Is(e, syscall.ENOSPC) || errors.Is(e, syscall.EDQUOT) || errors.Is(e, ErrFull) {
 			return fmt.Errorf("%w: %w: %v", ErrRecovery, ErrFull, e)
 		}
@@ -378,6 +416,7 @@ func (v *Volume) rawSync() error {
 	if e := v.dev.Sync(); e != nil {
 		v.invalidateKeyMembership()
 		v.failed = e
+		v.readFailure.Store(&readFailure{fmt.Errorf("%w: %w", ErrRecovery, e)})
 		if errors.Is(e, syscall.ENOSPC) || errors.Is(e, syscall.EDQUOT) || errors.Is(e, ErrFull) {
 			return fmt.Errorf("%w: %w: %v", ErrRecovery, ErrFull, e)
 		}
@@ -427,6 +466,10 @@ func (v *Volume) CloseWithWritebackToken(token ID) (WritebackFact, error) {
 	}
 	v.invalidateKeyMembership()
 	v.closing = true
+	v.readFailure.Store(&readFailure{ErrClosed})
+	v.retirePublishedRead()
+	v.waitLookupEpochsLocked()
+	v.waitReadPinsLocked()
 	for v.preparing || v.checkpointing {
 		v.prepareCond.Wait()
 	}
@@ -445,6 +488,13 @@ func (v *Volume) CloseWithWritebackToken(token ID) (WritebackFact, error) {
 	_ = v.saveAccountingCacheLocked()
 	v.accountProgress = nil
 	v.closed = true
+	v.retirePublishedRead()
+	v.cache.clear()
+	v.nodes.clear()
+	if v.cacheCredit != nil {
+		v.cacheCredit.Release()
+		v.cacheCredit = nil
+	}
 	v.state = Detached
 	e := v.dev.Close()
 	v.deferred, v.staging = nil, nil
@@ -465,8 +515,7 @@ func (v *Volume) SetGuaranteedReserve(n uint64) error {
 	if v.guaranteed == n {
 		err := v.check(false)
 		if err == nil {
-			free := v.sb.FreeBytes - min(v.sb.FreeBytes, v.writebackReservePhysicalLocked())
-			if n > free || v.inFlightReserved > free-n {
+			if !v.reserveFitsLocked(n, v.inFlightReserved) {
 				err = ErrFull
 			}
 		}
@@ -479,8 +528,7 @@ func (v *Volume) SetGuaranteedReserve(n uint64) error {
 	if e := v.check(false); e != nil {
 		return e
 	}
-	free := v.sb.FreeBytes - min(v.sb.FreeBytes, v.writebackReservePhysicalLocked())
-	if n > free || v.inFlightReserved > free-n {
+	if !v.reserveFitsLocked(n, v.inFlightReserved) {
 		return ErrFull
 	}
 	v.guaranteed = n
@@ -497,8 +545,7 @@ func (v *Volume) SetInFlightReserve(n uint64) error {
 	if err := v.check(false); err != nil {
 		return err
 	}
-	free := v.sb.FreeBytes - min(v.sb.FreeBytes, v.writebackReservePhysicalLocked())
-	if n > free || v.guaranteed > free-n {
+	if !v.reserveFitsLocked(v.guaranteed, n) {
 		return ErrFull
 	}
 	v.inFlightReserved = n
@@ -508,14 +555,21 @@ func (v *Volume) Stats() Stats {
 	v.mu.RLock()
 	defer v.mu.RUnlock()
 	s := v.sb
-	admit := v.admissionFreePhysicalLocked()
-	return Stats{IO: v.ioStatsLocked(), Identity: s.Identity, Generation: s.Generation, Objects: s.Objects, LogicalBytes: s.LogicalBytes, CapacityPhysical: s.Identity.Size, AllocatedPhysical: s.MetadataBytes + s.PayloadBytes, MetadataPhysical: s.MetadataBytes, DataPhysical: s.PayloadBytes, ArenaUnusedPhysical: s.ArenaUnused, OperatingReservePhysical: scratchPages*PageSize + v.writebackReservePhysicalLocked(), GuaranteedRemainingPhysical: v.guaranteed, InFlightReservedPhysical: v.inFlightReserved, AdmissionFreePhysical: admit}
+	pending := v.nativeReserve.snapshot()
+	admit := v.admissionFreeWithPendingLocked(pending)
+	return Stats{IO: v.ioStatsLocked(), Identity: s.Identity, Generation: s.Generation, Objects: s.Objects, LogicalBytes: s.LogicalBytes, CapacityPhysical: s.Identity.Size, AllocatedPhysical: s.MetadataBytes + s.PayloadBytes, MetadataPhysical: s.MetadataBytes, DataPhysical: s.PayloadBytes, ArenaUnusedPhysical: s.ArenaUnused, OperatingReservePhysical: scratchPages*PageSize + v.writebackReservePhysicalLocked(), GuaranteedRemainingPhysical: v.guaranteed, InFlightReservedPhysical: v.inFlightReserved + pending.uncovered(v.guaranteed, v.inFlightReserved), AdmissionFreePhysical: admit}
 }
 func (v *Volume) SetCacheLimits(entries int, bytes uint64) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	v.cache = newCache(entries, bytes)
-	v.nodes = newNodeCache(entries, bytes)
+	if v.cacheBudget != 0 {
+		if bytes == 0 {
+			bytes = v.cacheBudget
+		}
+		bytes = min(bytes, v.cacheBudget)
+	}
+	v.cache.resize(entries, bytes)
+	v.nodes.resize(entries, bytes)
 }
 
 func alignedSize(n int64) (int64, error) {

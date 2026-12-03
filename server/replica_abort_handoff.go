@@ -125,7 +125,7 @@ func (s *Server) receiveReplicaAbortHistory(m client.Message, actor client.ID) (
 		if err != nil {
 			return nil, err
 		}
-		before := store.Stats().InFlightReservedPhysical
+		before := store.ImportReservedPhysical()
 		h, err := store.Open(true)
 		if err != nil {
 			return nil, err

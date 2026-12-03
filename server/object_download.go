@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package server
 
-import "os"
-
 const inlineObjectDownload = 1 << 20
 
 // Enough space for ObjectInfo, optional range metadata and the inline transfer
@@ -10,21 +8,16 @@ const inlineObjectDownload = 1 << 20
 // buffer, rather than copying the snapshot again during protocol encoding.
 const objectDownloadHeader = 128
 
-// objectDownload captures one checked object snapshot. Small replies stay in a
-// bounded owned buffer; only crossing the inline limit creates a file. It never
-// retains a borrowed volume slice and never sends to a socket under its lock.
+// objectDownload is an inline-only owned response buffer. Larger replies use
+// pinned object streams directly; crossing this bound never creates a file.
 type objectDownload struct {
 	memory    []byte // header reserve followed by payload
-	file      *os.File
-	streaming bool // HTTP has no large-response chunk transport
+	streaming bool   // HTTP has no large-response chunk transport
 }
 
 func (d *objectDownload) Write(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
-	}
-	if d.file != nil {
-		return d.file.Write(p)
 	}
 	used := max(0, len(d.memory)-objectDownloadHeader)
 	if len(p) <= inlineObjectDownload-used {
@@ -38,21 +31,7 @@ func (d *objectDownload) Write(p []byte) (int, error) {
 		d.memory = append(d.memory, p...)
 		return len(p), nil
 	}
-	if !d.streaming {
-		return 0, fail(400, "large GET requires WebSocket streaming")
-	}
-	f, err := os.CreateTemp("", "stqr-server-download-*")
-	if err != nil {
-		return 0, err
-	}
-	d.file = f // Close also cleans up a failed prefix write.
-	if used != 0 {
-		if _, err = f.Write(d.memory[objectDownloadHeader:]); err != nil {
-			return 0, err
-		}
-	}
-	d.memory = nil
-	return f.Write(p)
+	return 0, fail(400, "large responses require direct pinned streaming")
 }
 
 func (d *objectDownload) inline(header []byte) []byte {
@@ -69,11 +48,5 @@ func (d *objectDownload) inline(header []byte) []byte {
 	return out
 }
 
-func (d *objectDownload) Close() {
-	if d.file != nil {
-		file := d.file
-		d.file = nil
-		file.Close()
-		os.Remove(file.Name())
-	}
-}
+// Close releases the owned inline buffer; no filesystem staging ever exists.
+func (d *objectDownload) Close() { d.memory = nil }

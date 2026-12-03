@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"io"
-	"os"
 
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
@@ -30,7 +29,7 @@ func (s *Server) openS3(ctx context.Context, b *Bucket, p principal) (*client.S3
 		if err != nil {
 			return nil, nil, err
 		}
-		return client.NewS3(connection), func() { _ = connection.Close() }, nil
+		return client.NewS3(s3HybridStore{S3Store: connection, native: s3Store{b: b, p: p}}), func() { _ = connection.Close() }, nil
 	}
 	return client.NewS3(s3Store{b: b, p: p}), func() {}, nil
 }
@@ -54,12 +53,22 @@ func s3Info(i volume.Info) client.ObjectInfo {
 	return client.ObjectInfo{Length: i.Length}
 }
 func (s s3Store) Get(ctx context.Context, id client.ObjectID) ([]byte, client.ObjectInfo, error) {
-	b, i, e := s.b.Get(ctx, s.p, volume.ObjectID(id))
-	return b, s3Info(i), s3NativeError(e)
+	buffer := &s3MetadataBuffer{ctx: ctx}
+	i, _, e := s.b.CopyTo(ctx, s.p, volume.ObjectID(id), 0, ^uint64(0), buffer)
+	if e != nil {
+		buffer.Close()
+		return nil, s3Info(i), s3NativeError(e)
+	}
+	return buffer.data, s3Info(i), nil
 }
 func (s s3Store) GetRange(ctx context.Context, id client.ObjectID, off, n uint64) ([]byte, client.ObjectInfo, error) {
-	b, i, e := s.b.GetRange(ctx, s.p, volume.ObjectID(id), off, n)
-	return b, s3Info(i), s3NativeError(e)
+	buffer := &s3MetadataBuffer{ctx: ctx}
+	i, _, e := s.b.CopyTo(ctx, s.p, volume.ObjectID(id), off, n, buffer)
+	if e != nil {
+		buffer.Close()
+		return nil, s3Info(i), s3NativeError(e)
+	}
+	return buffer.data, s3Info(i), nil
 }
 func (s s3Store) CAS(ctx context.Context, id client.ObjectID, off uint64, expected, replacement []byte, opt client.CASOptions) (client.ObjectInfo, error) {
 	i, e := s.b.CAS(ctx, s.p, volume.ObjectID(id), off, expected, replacement, volume.Options{RequestID: volume.ID(opt.RequestID), Accepted: opt.Accepted, ExpectedLength: opt.ExpectedLength, CompareOffset: opt.CompareOffset, Compare: opt.Compare, CreateOnly: opt.Absent, WholeObject: opt.Scope == client.CASObject})
@@ -75,31 +84,20 @@ func (s s3Store) GetRangeTo(ctx context.Context, id client.ObjectID, off, n uint
 }
 
 func (s s3Store) GetRangeToMatching(ctx context.Context, id client.ObjectID, off, n uint64, condition client.ReadCondition, dst io.Writer) (client.ObjectInfo, error) {
-	snapshot, e := os.CreateTemp("", "stqr-s3-read-*")
-	if e != nil {
-		return client.ObjectInfo{}, e
-	}
-	if e = os.Remove(snapshot.Name()); e != nil {
-		snapshot.Close()
-		return client.ObjectInfo{}, e
-	}
-	defer snapshot.Close()
-	i, _, e := s.b.copyToChecked(ctx, s.p, volume.ObjectID(id), off, n, snapshot, &volume.Options{ExpectedLength: condition.Length, CompareOffset: condition.Offset, Compare: condition.Bytes})
-	if e != nil {
-		return s3Info(i), s3NativeError(e)
-	}
-	if _, e = snapshot.Seek(0, io.SeekStart); e != nil {
-		return s3Info(i), e
-	}
-	_, e = io.Copy(bucketContextWriter{ctx: ctx, w: dst}, snapshot)
-	return s3Info(i), e
+	i, _, e := s.b.copyToChecked(ctx, s.p, volume.ObjectID(id), off, n, dst, &volume.Options{ExpectedLength: condition.Length, CompareOffset: condition.Offset, Compare: condition.Bytes})
+	return s3Info(i), s3NativeError(e)
 }
 func (s s3Store) Delete(ctx context.Context, id client.ObjectID, opt client.DeleteOptions) error {
 	return s3NativeError(s.b.Delete(ctx, s.p, volume.ObjectID(id), volume.Options{RequestID: volume.ID(opt.RequestID), Accepted: opt.Accepted, ExpectedLength: opt.ExpectedLength, CompareOffset: opt.CompareOffset, Compare: opt.Compare}))
 }
 func (s s3Store) ScanObjects(ctx context.Context, after *client.ObjectID, limit uint32) ([]client.ObjectEntry, *client.ObjectID, error) {
+	release, e := client.ReserveMetadataMemory(ctx, uint64(limit)*256+512)
+	if e != nil {
+		return nil, nil, e
+	}
 	d, e := s.b.authorize(s.p, BucketRead)
 	if e != nil {
+		release()
 		return nil, nil, e
 	}
 	var cursor *volume.ObjectID
@@ -109,6 +107,7 @@ func (s s3Store) ScanObjects(ctx context.Context, after *client.ObjectID, limit 
 	}
 	records, next, more, e := s.b.scanCluster(ctx, d, s.p, cursor, int(limit))
 	if e != nil {
+		release()
 		return nil, nil, e
 	}
 	out := make([]client.ObjectEntry, 0, len(records))

@@ -324,8 +324,23 @@ func TestReferenceExplicitPruneUnsupportedScopeKeepsRoot(t *testing.T) {
 				messages := []client.Message{adminPruneMessage(f)}
 				var results []error
 				if combined {
+					// Unsupported repair scopes reject before entering the combiner.
+					// Submit competing candidates together without forcing a queue
+					// entry that the admission contract explicitly forbids.
 					messages = append(messages, adminPruneMessage(f))
-					results = f.burst(t, messages, false, nil)
+					start := make(chan struct{})
+					done := make(chan error, len(messages))
+					for _, message := range messages {
+						go func() {
+							<-start
+							_, err := f.s.executeObjectReference(context.Background(), message, f.ws, f.p)
+							done <- err
+						}()
+					}
+					close(start)
+					for range messages {
+						results = append(results, <-done)
+					}
 				} else {
 					_, err := f.s.executeObjectReference(context.Background(), messages[0], f.ws, f.p)
 					results = []error{err}

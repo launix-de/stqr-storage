@@ -26,10 +26,14 @@ type BucketStorage struct {
 // aborts the whole transaction. The owner must serialize cross-volume budgets.
 // Slices are sorted by Bucket and are valid only during the callback.
 type StorageChange struct {
+	AdmissionTag                           uint64 `json:"-"`
 	Before, After, BeforeOwned, AfterOwned []BucketStorage
 	Temporary                              bool
 }
-type StorageSnapshot struct{ All, Owned []BucketStorage }
+type StorageSnapshot struct {
+	All, Owned   []BucketStorage
+	AdmissionTag uint64 `json:"-"`
+}
 type Admission func(change StorageChange) (protected uint64, err error)
 
 type bucketAllocation struct{ logical, payload, metadata, records, objects uint64 }
@@ -164,6 +168,11 @@ func (v *Volume) scanAccountingWithContext(ctx context.Context, stamp any, inclu
 // searching the B-tree again, or rereading a receipt once for its bucket, again
 // for its imported flag, and a third time for its footprint.
 func (v *Volume) accountRecordAt(x indexEntry) (accountingRecord, error) {
+	if v.metadataLease == nil && v.memoryBudget.Load() != nil {
+		scope := v.newMetadataLease()
+		defer scope.close()
+		return metadataResolver(v, scope).accountRecordAt(x)
+	}
 	var r accountingRecord
 	k, ptr := x.Key, x.Value
 	if k[0] == 3 {
@@ -175,14 +184,15 @@ func (v *Volume) accountRecordAt(x indexEntry) (accountingRecord, error) {
 		if ptr == 0 {
 			return r, nil
 		}
-		o := v.cache.get(r.key)
+		tag := v.metadataIdentity(ptr)
+		o := v.cache.getTagged(r.key, tag)
 		if o == nil || o.Base != ptr {
 			var err error
 			o, err = v.loadObjectAt(ptr)
 			if err != nil {
 				return r, err
 			}
-			v.cache.put(r.key, o)
+			v.cache.putTagged(r.key, o, tag)
 		}
 		r.imported = o.importShadow
 		r.allocation = accountObject(o)
@@ -322,7 +332,8 @@ func (t *transaction) projectAccounts(base map[ID]bucketAllocation, include func
 	for id, a := range base {
 		next[id] = a
 	}
-	view := &Volume{dev: t.v.dev, sb: t.sb, limit: t.v.limit, overlay: t, cache: newCache(-1, 1), nodes: newNodeCache(-1, 1)}
+	view := &Volume{dev: t.v.dev, sb: t.sb, limit: t.v.limit, overlay: t, cache: newCache(-1, 1), nodes: newNodeCache(-1, 1), metadataLease: t.v.metadataLease}
+	view.memoryBudget.Store(t.v.memoryBudget.Load())
 	for key := range t.changed {
 		id, old, err := t.v.accountRecord(key)
 		if err != nil {

@@ -6,7 +6,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
-	"io"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -24,8 +23,9 @@ func objectDownloadTempDir(t *testing.T, path string) {
 	}
 }
 
-func TestObjectDownloadMemoryAndSpill(t *testing.T) {
-	objectDownloadTempDir(t, t.TempDir())
+func TestObjectDownloadInlineBoundNeverSpills(t *testing.T) {
+	root := t.TempDir()
+	objectDownloadTempDir(t, root)
 	snapshot := objectDownload{streaming: true}
 	defer snapshot.Close()
 	payload := bytes.Repeat([]byte("snapshot"), inlineObjectDownload/8)
@@ -34,36 +34,27 @@ func TestObjectDownloadMemoryAndSpill(t *testing.T) {
 			t.Fatal(n, err)
 		}
 	}
-	if snapshot.file != nil || cap(snapshot.memory) > inlineObjectDownload+objectDownloadHeader {
-		t.Fatal("inline boundary spilled or exceeded its memory bound")
+	if cap(snapshot.memory) > inlineObjectDownload+objectDownloadHeader {
+		t.Fatal("inline capture exceeded its memory bound")
 	}
 	header := []byte("response header")
 	response := snapshot.inline(header)
-	if !bytes.Equal(response[:len(header)], header) || !bytes.Equal(response[len(header):], payload) ||
-		&response[len(header)] != &snapshot.memory[objectDownloadHeader] {
-		t.Fatal("inline response did not reuse its owned payload")
+	if !bytes.Equal(response[:len(header)], header) || !bytes.Equal(response[len(header):], payload) || &response[len(header)] != &snapshot.memory[objectDownloadHeader] {
+		t.Fatal("inline response copied its owned payload")
 	}
-	if n, err := snapshot.Write([]byte{'!'}); n != 1 || err != nil {
-		t.Fatal(n, err)
+	if n, err := snapshot.Write([]byte{'!'}); n != 0 || err == nil {
+		t.Fatal("inline overflow must use pinned streaming", n, err)
 	}
-	if snapshot.file == nil || snapshot.memory != nil {
-		t.Fatal("crossing the inline boundary must spill and release memory")
+	if !bytes.Equal(snapshot.inline(nil), payload) {
+		t.Fatal("overflow changed accepted inline bytes")
 	}
-	if _, err := snapshot.file.Seek(0, io.SeekStart); err != nil {
-		t.Fatal(err)
-	}
-	got, err := io.ReadAll(snapshot.file)
-	if err != nil || !bytes.Equal(got, append(payload, '!')) {
-		t.Fatal("spill changed snapshot bytes", err)
-	}
-	name := snapshot.file.Name()
-	snapshot.Close()
-	if _, err = os.Stat(name); !errors.Is(err, os.ErrNotExist) {
-		t.Fatal("snapshot file remained after close", err)
+	entries, err := os.ReadDir(root)
+	if err != nil || len(entries) != 0 {
+		t.Fatal("inline overflow created staging files", entries, err)
 	}
 }
 
-func TestObjectDownloadOwnsMemoryAndCleansFailedSpill(t *testing.T) {
+func TestObjectDownloadOwnsMemoryAndRejectsCaptureOverflow(t *testing.T) {
 	objectDownloadTempDir(t, filepath.Join(t.TempDir(), "unavailable"))
 	snapshot := objectDownload{streaming: true}
 	defer snapshot.Close()
@@ -77,10 +68,10 @@ func TestObjectDownloadOwnsMemoryAndCleansFailedSpill(t *testing.T) {
 		t.Fatal("snapshot retained the volume's borrowed slice")
 	}
 	if n, err := snapshot.Write(make([]byte, inlineObjectDownload)); n != 0 || err == nil {
-		t.Fatal("failed spill was reported as successful", n, err)
+		t.Fatal("capture overflow was reported as successful", n, err)
 	}
 	if got := snapshot.inline(nil); !bytes.Equal(got, want) {
-		t.Fatal("failed spill changed buffered data")
+		t.Fatal("capture overflow changed buffered data")
 	}
 }
 
@@ -140,8 +131,8 @@ func TestObjectDownloadSmallProtocolReadsNeedNoTempDirectory(t *testing.T) {
 			t.Fatal("rejected condition emitted data", out.Len(), err)
 		}
 	}
-	if _, _, err = reader.Get(ctx, client.ObjectID{5}); err == nil {
-		t.Fatal("large GET unexpectedly succeeded without spill storage")
+	if got, _, err := reader.Get(ctx, client.ObjectID{5}); err != nil || !bytes.Equal(got, payloads[4]) {
+		t.Fatal("large pinned GET depended on a temp directory", len(got), err)
 	}
 	if got, _, err := reader.Get(ctx, client.ObjectID{2}); err != nil || !bytes.Equal(got, payloads[1]) {
 		t.Fatal("spill error damaged subsequent request", err)
@@ -240,5 +231,43 @@ func TestObjectDownloadProtocolSnapshotAndStream(t *testing.T) {
 	case err := <-writeErrors:
 		t.Fatal(err)
 	default:
+	}
+}
+
+func TestObjectDownloadRetainedTombstoneIsNotRetryableRace(t *testing.T) {
+	s, reader, writer, ctx := subscriptionClients(t)
+	id := client.ObjectID{0x4d}
+	if _, err := writer.Put(ctx, id, []byte("deleted"), client.PutOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	var bucket *Bucket
+	s.wsMu.Lock()
+	for ws := range s.sockets {
+		if ws.authorization != nil && ws.authorization.bucket != nil {
+			bucket = ws.authorization.bucket
+			break
+		}
+	}
+	s.wsMu.Unlock()
+	if bucket == nil {
+		t.Fatal("missing test bucket")
+	}
+	// A legacy/native caller retains its explicit deletion receipt and tombstone;
+	// cooperative clients are separately allowed to reclaim completed results.
+	actor := userPrincipal(t, s)
+	if err := bucket.Delete(ctx, actor, volume.ObjectID(id), volume.Options{Accepted: true, RequestID: volume.ID(client.NewRequestID())}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := reader.Get(ctx, id); !errors.Is(err, client.ErrNotFound) {
+		t.Fatalf("retained tombstone GET: %v", err)
+	}
+	// The native direct pin path is also used by builtin S3 and COW readers.
+	pin, _, prior, err := bucket.pinLocalRead(context.Background(), actor, volume.ObjectID(id), 0, 1, nil)
+	if pin != nil {
+		pin.Close()
+		t.Fatal("tombstone exposed a payload")
+	}
+	if !prior.Deleted || !errors.Is(err, volume.ErrNotFound) {
+		t.Fatalf("tombstone pin: prior=%+v error=%v", prior, err)
 	}
 }

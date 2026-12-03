@@ -106,6 +106,19 @@ func TestIssue199PendingPGResumesAfterShortRestart(t *testing.T) {
 }
 
 func TestIssue199LegacyInfeasiblePGAvailability(t *testing.T) {
+	for _, pauseFinalization := range []bool{false, true} {
+		name := "automatic"
+		if pauseFinalization {
+			name = "pending-across-restart"
+		}
+		t.Run(name, func(t *testing.T) {
+			issue199LegacyInfeasiblePGAvailability(t, pauseFinalization)
+		})
+	}
+}
+
+func issue199LegacyInfeasiblePGAvailability(t *testing.T, pauseFinalization bool) {
+	t.Helper()
 	node := startDaemonTestNode(t, filepath.Join(t.TempDir(), "node.yaml"), nil, true)
 	s := node.node
 	addTestVolume(t, s, "first", "hdd", 16<<20)
@@ -124,7 +137,15 @@ func TestIssue199LegacyInfeasiblePGAvailability(t *testing.T) {
 	}
 	before, _ := s.placement.Load().lookup(client.ID(b.ID()), client.ObjectID(id))
 	storage.Redundancy = BucketRedundancy{Mode: "replication", Replicas: 3, ACK: "all"}
-	installIssue199LegacyReplicaGoal(t, s, group, b, mask)
+	// One case runs the normal automatic worker. The other retains the same
+	// valid pending goal through SHORT by pausing administrative finalization;
+	// ordinary object I/O must remain independent of that coordinator mutex.
+	releasePhase := installIssue199LegacyReplicaGoal(t, s, group, b, mask, pauseFinalization)
+	defer func() {
+		if releasePhase != nil {
+			releasePhase()
+		}
+	}()
 	// Give the production worker an opportunity to encounter the infeasible goal.
 	time.Sleep(1500 * time.Millisecond)
 	probe := make(chan error, 1)
@@ -163,16 +184,36 @@ func TestIssue199LegacyInfeasiblePGAvailability(t *testing.T) {
 	if err := s.prepareShortShutdown(ctx); err != nil {
 		t.Fatal(err)
 	}
+	if releasePhase != nil {
+		releasePhase()
+		releasePhase = nil
+	}
 	node = restartDaemonTestNode(t, node)
 	s = node.node
 	b, _ = s.Bucket(b.ID())
-	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+	pollInterval := 50 * time.Millisecond
+	if pauseFinalization {
+		// Observe the bucket-publication/PG-finalization interval instead of
+		// letting a coarse poll accidentally hide a stale-revision request.
+		pollInterval = time.Millisecond
+	}
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(pollInterval) {
 		data, _, err := b.Get(ctx, actor, id)
-		if err == nil && string(data) == "still live" && b.Describe().DesiredPolicy == nil {
+		description := b.Describe()
+		groupFinalized := false
+		for _, g := range s.placementGroups.Load().object.Groups {
+			if g.ID == group.String() {
+				// Bucket policy and central PG completion are separate committed
+				// transitions. A bucket can already serve the new policy while
+				// PG finalization still has to advance its optimistic revision.
+				groupFinalized = g.Desired == nil && g.Effective.Version == description.Policy.PlacementMaskVersion
+			}
+		}
+		if err == nil && string(data) == "still live" && description.DesiredPolicy == nil && groupFinalized {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("legacy configuration did not resume after restart", string(data), err, b.Describe())
+			t.Fatal("legacy configuration did not resume after restart", string(data), err, description, s.placementGroups.Load().object.Groups)
 		}
 	}
 	status := s.bucketReplicationStatus(client.ID(b.ID()))
@@ -183,11 +224,22 @@ func TestIssue199LegacyInfeasiblePGAvailability(t *testing.T) {
 	storage.Redundancy = DefaultBucketPolicy().Redundancy
 	mask.Storage = &storage
 	var revision, version uint64
+	var correctionSnapshot PlacementGroup
 	for _, g := range s.placementGroups.Load().object.Groups {
 		if g.ID == group.String() {
 			revision, version = g.Revision, g.Effective.Version+1
+			correctionSnapshot = g
 		}
 	}
+	defer func() {
+		if t.Failed() {
+			for _, g := range s.placementGroups.Load().object.Groups {
+				if g.ID == group.String() {
+					t.Logf("correction sampled revision=%d effective=%d desired=%v; final revision=%d effective=%d desired=%v; bucket=%+v", correctionSnapshot.Revision, correctionSnapshot.Effective.Version, correctionSnapshot.Desired, g.Revision, g.Effective.Version, g.Desired, b.Describe())
+				}
+			}
+		}
+	}()
 	centralPGRequest(t, s, group, revision, mask)
 	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(50 * time.Millisecond) {
 		pg, _ := s.placementGroups.Load().mask(group.String(), 0)
@@ -203,10 +255,17 @@ func TestIssue199LegacyInfeasiblePGAvailability(t *testing.T) {
 
 // Install the catalog accepted by the old version. This fixture deliberately
 // bypasses new request admission, not the normal committed metadata protocol.
-func installIssue199LegacyReplicaGoal(t *testing.T, s *Server, group volume.ID, bucket *Bucket, mask PlacementMask) {
+// A paused case receives ownership of the already-held coordinator mutex so
+// the worker cannot finalize the goal in a gap between setup and the barrier.
+func installIssue199LegacyReplicaGoal(t *testing.T, s *Server, group volume.ID, bucket *Bucket, mask PlacementMask, pauseFinalization bool) func() {
 	t.Helper()
 	s.controller.mu.Lock()
-	defer s.controller.mu.Unlock()
+	retainLock := false
+	defer func() {
+		if !retainLock {
+			s.controller.mu.Unlock()
+		}
+	}()
 	_, _, err := s.controller.change(s.ctx, nil, func() (*adminDraft, error) {
 		s.opMu.Lock()
 		preview, e := s.newAdminPreview()
@@ -248,6 +307,11 @@ func installIssue199LegacyReplicaGoal(t *testing.T, s *Server, group volume.ID, 
 	if err != nil {
 		t.Fatal("install legacy replica target", err)
 	}
+	if pauseFinalization {
+		retainLock = true
+		return s.controller.mu.Unlock
+	}
+	return nil
 }
 
 func TestIssue199NewReplicationNeedsMoreThanOneNode(t *testing.T) {

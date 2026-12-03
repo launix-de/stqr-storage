@@ -4,6 +4,7 @@
 package volume
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -63,12 +64,26 @@ func TestDeviceDiscoveryMountedPartitionsLVMAndAliases(t *testing.T) {
 	if !found {
 		t.Fatal("mapper alias absent")
 	}
+	checkBudgeted := func(want []BlockDevice) {
+		t.Helper()
+		budget := &discoveryTestBudget{limit: 16 << 20}
+		memory := &discoveryMemory{ctx: context.Background(), reserve: budget.reserve}
+		tracked, err := availableDevicePaths(p, memory)
+		defer memory.close()
+		a, _ := json.Marshal(want)
+		b, _ := json.Marshal(tracked)
+		if err != nil || string(a) != string(b) {
+			t.Fatalf("budgeted discovery changed mounted/LVM filtering: %s vs %s (%v)", a, b, err)
+		}
+	}
+	checkBudgeted(got)
 	// Even an unmounted mapper holder claims its underlying physical volume.
 	fixtureFile(t, filepath.Join(p.sys, "sdb/holders/dm-0"), "")
 	got, e = availableDevicePaths(p)
 	if e != nil || len(got) != 1 {
 		t.Fatalf("holder filtering %+v %v", got, e)
 	}
+	checkBudgeted(got)
 }
 func TestDiscoveryUnclaimedFilesAndJSON(t *testing.T) {
 	dir := t.TempDir()

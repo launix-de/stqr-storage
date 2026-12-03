@@ -3,7 +3,7 @@ package volume
 
 import "bytes"
 
-// compareObject uses the caller's existing volume lock and never retains a
+// compareObject uses an immutable snapshot or a caller-owned metadata cut and never retains a
 // borrowed mmap/overlay slice. Construct the entire checked view before testing
 // equality: corruption in a later chunk must still win over an earlier byte
 // mismatch, exactly as the previous readObject-then-Equal comparison did.
@@ -11,42 +11,59 @@ func (v *Volume) compareObject(o *object, offset uint64, expected []byte) (bool,
 	if offset > o.Info.Length || uint64(len(expected)) > o.Info.Length-offset {
 		return false, ErrRange
 	}
-	view, err := v.objectReadView(o, offset, uint64(len(expected)))
-	if err != nil {
-		return false, err
-	}
-	if view.Length != uint64(len(expected)) {
-		return false, ErrCorrupt
-	}
-	at := 0
-	for _, part := range view.Segments {
-		if part.Length > uint64(len(expected)-at) {
+	equal := true
+	for at := uint64(0); at < uint64(len(expected)); {
+		n := min(uint64(BlockSize), uint64(len(expected))-at)
+		credit, err := v.reserveReadView(o, offset+at, n)
+		if err != nil {
+			return false, err
+		}
+		view, err := v.objectReadView(o, offset+at, n)
+		if err != nil {
+			if credit != nil {
+				credit.Release()
+			}
+			return false, err
+		}
+		if view.Length != n {
+			if credit != nil {
+				credit.Release()
+			}
 			return false, ErrCorrupt
 		}
-		n := int(part.Length)
-		want := expected[at : at+n]
-		if part.Data != nil {
-			if len(part.Data) != n {
+		consumed := uint64(0)
+		for _, part := range view.Segments {
+			if part.Length > n-consumed {
+				if credit != nil {
+					credit.Release()
+				}
 				return false, ErrCorrupt
 			}
-			if !bytes.Equal(part.Data, want) {
-				return false, nil
-			}
-		} else {
-			for len(want) > 0 {
-				n := min(len(want), len(readViewZeros))
-				if !bytes.Equal(want[:n], readViewZeros[:n]) {
-					return false, nil
+			want := expected[at+consumed : at+consumed+part.Length]
+			if part.Data != nil {
+				if uint64(len(part.Data)) != part.Length {
+					if credit != nil {
+						credit.Release()
+					}
+					return false, ErrCorrupt
 				}
-				want = want[n:]
+				equal = bytes.Equal(part.Data, want) && equal
+			} else {
+				for _, b := range want {
+					equal = (b == 0) && equal
+				}
 			}
+			consumed += part.Length
+		}
+		if credit != nil {
+			credit.Release()
+		}
+		if consumed != n {
+			return false, ErrCorrupt
 		}
 		at += n
 	}
-	if at != len(expected) {
-		return false, ErrCorrupt
-	}
-	return true, nil
+	return equal, nil
 }
 
 // compareObjectZeroExtended compares the selected stored prefix with the same

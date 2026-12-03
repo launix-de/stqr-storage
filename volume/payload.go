@@ -46,8 +46,10 @@ func cloneObject(o *object) *object {
 	return &n
 }
 func (v *Volume) loadObject(k Key) (*object, error) {
-	if o := v.cache.get(k); o != nil {
-		return o, nil
+	if !v.immutableMetadata {
+		if o := v.cache.get(k); o != nil {
+			return o, nil
+		}
 	}
 	ptr, e := v.lookup(objectKey(k))
 	if e != nil {
@@ -56,9 +58,15 @@ func (v *Volume) loadObject(k Key) (*object, error) {
 	if ptr == 0 {
 		return nil, ErrNotFound
 	}
+	tag := v.metadataIdentity(ptr)
+	if v.immutableMetadata {
+		if o := v.cache.getTagged(k, tag); o != nil {
+			return o, nil
+		}
+	}
 	o, e := v.loadObjectAt(ptr)
 	if e == nil {
-		v.cache.put(k, o)
+		v.cache.putTagged(k, o, tag)
 	}
 	return o, e
 }
@@ -73,6 +81,30 @@ func (v *Volume) loadObjectAt(ptr uint64) (*object, error) {
 	if n < objectHeader || uint64(n) > v.sb.Identity.Size || string(head[4:8]) != "OBJ2" {
 		return nil, ErrCorrupt
 	}
+	count := uint64(diskOrder.Uint32(head[28:]))
+	segmented := head[25]&2 != 0
+	if segmented {
+		if n != objectHeader+24 {
+			return nil, ErrCorrupt
+		}
+	} else if uint64(n) != objectHeader+count*spanBytes {
+		return nil, ErrCorrupt
+	}
+	blocks := (count + listEntries - 1) / listEntries
+	transient := uint64(n) + count*256 + blocks*128 + 512
+	if v.metadataLease != nil {
+		if err := v.metadataLease.reserve(count*256 + blocks*32 + 512); err != nil {
+			return nil, err
+		}
+		transient = uint64(n) + blocks*96
+	}
+	credit, err := v.reserveControl(transient)
+	if err != nil {
+		return nil, err
+	}
+	if credit != nil {
+		defer credit.Release()
+	}
 	b := make([]byte, n)
 	if e = v.readBytes(b, ptr); e != nil {
 		return nil, e
@@ -83,7 +115,7 @@ func (v *Volume) loadObjectAt(ptr uint64) (*object, error) {
 		return nil, ErrCorrupt
 	}
 	o := &object{Base: ptr, Size: uint64(n), Info: Info{Length: diskOrder.Uint64(b[16:]), Compression: Compression(b[24]), Deleted: b[25]&1 != 0}, importShadow: b[25]&4 != 0, Segmented: b[25]&2 != 0}
-	count := uint64(diskOrder.Uint32(b[28:]))
+	count = uint64(diskOrder.Uint32(b[28:]))
 	if !o.Info.Compression.valid() {
 		return nil, ErrCorrupt
 	}
@@ -97,7 +129,7 @@ func (v *Volume) loadObjectAt(ptr uint64) (*object, error) {
 		off := o.ListHead
 		seen := map[uint64]bool{}
 		for off != 0 {
-			if seen[off] || uint64(len(seen)) > v.sb.Identity.Size/listBytes {
+			if seen[off] || uint64(len(seen)) >= blocks {
 				return nil, ErrCorrupt
 			}
 			seen[off] = true
@@ -109,7 +141,7 @@ func (v *Volume) loadObjectAt(ptr uint64) (*object, error) {
 				return nil, ErrCorrupt
 			}
 			used := int(diskOrder.Uint16(block[16:]))
-			if used > listEntries {
+			if used > listEntries || uint64(len(o.Spans))+uint64(used) > count {
 				return nil, ErrCorrupt
 			}
 			o.ListBlocks = append(o.ListBlocks, off)

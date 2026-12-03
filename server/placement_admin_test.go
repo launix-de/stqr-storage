@@ -5,13 +5,174 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"github.com/gorilla/websocket"
+	"errors"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"runtime"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/gorilla/websocket"
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
 )
+
+// Administration belongs to the same end-to-end budget as SDK I/O and
+// migration. A rolling socket timeout must neither cut that budget short nor
+// keep a later phase waiting after it has expired.
+func placementAdminReply(ctx context.Context, socket *websocket.Conn) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	deadline, _ := ctx.Deadline()
+	if err := socket.SetReadDeadline(deadline); err != nil {
+		return nil, err
+	}
+	// Close is explicitly safe concurrently with reads. SetReadDeadline is not
+	// a gorilla concurrent-reader operation, so cancellation does not call it.
+	stop := context.AfterFunc(ctx, func() { socket.Close() })
+	defer stop()
+	_, wire, err := socket.ReadMessage()
+	if err != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	return wire, err
+}
+
+func placementAdminReplySocket(t *testing.T) (*websocket.Conn, func()) {
+	t.Helper()
+	release := make(chan struct{})
+	var once sync.Once
+	unblock := func() { once.Do(func() { close(release) }) }
+	host := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		socket, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer socket.Close()
+		<-release
+		_ = socket.WriteMessage(websocket.BinaryMessage, []byte("reply"))
+	}))
+	t.Cleanup(func() { unblock(); host.Close() })
+	socket, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(host.URL, "http"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { socket.Close() })
+	return socket, unblock
+}
+
+//go:noinline
+func placementAdminLegacyReplyProbe(socket *websocket.Conn, done chan<- error) {
+	if err := socket.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		done <- err
+		return
+	}
+	_, _, err := socket.ReadMessage()
+	done <- err
+}
+
+func waitPlacementAdminReaders(t *testing.T, labels ...string) {
+	t.Helper()
+	stack := make([]byte, 1<<20)
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		n := runtime.Stack(stack, true)
+		if n == len(stack) {
+			stack = make([]byte, len(stack)*2)
+			continue
+		}
+		frames := strings.Split(string(stack[:n]), "\n\n")
+		all := true
+		for _, label := range labels {
+			found := false
+			for _, frame := range frames {
+				if strings.Contains(frame, label) && strings.Contains(frame, "(*Conn).ReadMessage") {
+					found = true
+					break
+				}
+			}
+			all = all && found
+		}
+		if all {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("readers %v did not reach actual socket waits", labels)
+		}
+		runtime.Gosched()
+	}
+}
+
+func TestPlacementAdminReplyUsesOriginalRequestDeadline(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
+	defer cancel()
+	legacy, releaseLegacy := placementAdminReplySocket(t)
+	socket, release := placementAdminReplySocket(t)
+	oldDone, newDone := make(chan error, 1), make(chan error, 1)
+	go placementAdminLegacyReplyProbe(legacy, oldDone)
+	go placementAdminReplyProbe(ctx, socket, newDone)
+	waitPlacementAdminReaders(t, "placementAdminLegacyReplyProbe", "placementAdminReplyProbe")
+	// Observe the actual legacy timeout before releasing either response.
+	// Sleeping exactly10s races socket readiness against deadline delivery;
+	// an already-readable reply can legitimately win that boundary race.
+	select {
+	case err := <-oldDone:
+		var timeout net.Error
+		if !errors.As(err, &timeout) || !timeout.Timeout() {
+			t.Fatal("legacy10s cut did not time out", err)
+		}
+	case err := <-newDone:
+		t.Fatal("original request ended before controlled response", err)
+	case <-ctx.Done():
+		t.Fatal("legacy negative control stalled", ctx.Err())
+	}
+	select {
+	case err := <-newDone:
+		t.Fatal("read finished before controlled response within valid request budget", err)
+	default:
+	}
+	releaseLegacy()
+	release()
+	select {
+	case err := <-newDone:
+		if err != nil {
+			t.Fatal("original request deadline rejected valid response", err)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+}
+
+//go:noinline
+func placementAdminReplyProbe(ctx context.Context, socket *websocket.Conn, done chan<- error) {
+	wire, err := placementAdminReply(ctx, socket)
+	if err == nil && string(wire) != "reply" {
+		err = errors.New("unexpected admin reply payload")
+	}
+	done <- err
+}
+
+func TestPlacementAdminReplyCancellationInterruptsBlockedRead(t *testing.T) {
+	socket, _ := placementAdminReplySocket(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go placementAdminReplyProbe(ctx, socket, done)
+	waitPlacementAdminReaders(t, "placementAdminReplyProbe")
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("cancelled request waited for original35s deadline")
+	}
+}
 
 func TestDaemonPlacementMaskTransitionsKeepOldAndNewReadable(t *testing.T) {
 	for _, class := range []string{"hdd", "ram"} {
@@ -79,10 +240,19 @@ func TestDaemonPlacementMaskTransitionsKeepOldAndNewReadable(t *testing.T) {
 				if err := adminSocket.WriteMessage(websocket.BinaryMessage, client.EncodeMessage(m)); err != nil {
 					t.Fatal(err)
 				}
-				adminSocket.SetReadDeadline(time.Now().Add(10 * time.Second))
-				_, replyWire, err := adminSocket.ReadMessage()
+				replyWire, err := placementAdminReply(ctx, adminSocket)
 				if err != nil {
-					t.Fatal(err)
+					// Capture the outstanding phase before cleanup closes the socket
+					// and cancels its worker. A timeout alone does not distinguish an
+					// unfinished control round from a lost terminal response.
+					stack := make([]byte, 1<<20)
+					for {
+						n := runtime.Stack(stack, true)
+						if n < len(stack) {
+							t.Fatalf("PG set class=%s expected=%d request=%s group=%s: %v\n%s", class, expected, m.ID, group, err, stack[:n])
+						}
+						stack = make([]byte, len(stack)*2)
+					}
 				}
 				reply, err := client.DecodeMessage(replyWire)
 				if err != nil || reply.ID != m.ID || reply.Opcode != m.Opcode {

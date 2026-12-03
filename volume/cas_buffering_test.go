@@ -19,8 +19,8 @@ func TestAcceptedCASPreservesBufferedGroup(t *testing.T) {
 	if _, err := testCAS(v, k, 0, []byte("wrong"), []byte("error"), Options{Accepted: true}); !errors.Is(err, ErrPrecondition) {
 		t.Fatal("failed comparison", err)
 	}
-	if after := v.IOStats(); after.SyncOps != before.SyncOps || after.WriteOps != before.WriteOps {
-		t.Fatal("accepted CAS forced physical I/O", before, after)
+	if after := v.IOStats(); after.SyncOps != before.SyncOps {
+		t.Fatal("accepted CAS forced an implicit persistence barrier", before, after)
 	}
 	mustGet(t, v, k, []byte("later"))
 	if err := v.CheckpointThrough(v.Header().Generation); err != nil {

@@ -10,6 +10,9 @@ import (
 	"github.com/launix-de/stqr-storage/volume"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
+	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -29,6 +32,8 @@ func (d *referenceFailureIO) Sync() error {
 	return d.VolumeIO.Sync()
 }
 
+// replaceTestVolumeIO is a destructive fixture operation: callers must have no
+// concurrent user I/O. Background authority work is drained explicitly below.
 func replaceTestVolumeIO(t *testing.T, s *Server, name string, wrap func(volume.VolumeIO) volume.VolumeIO) *volume.Volume {
 	t.Helper()
 	var managed *managedVolume
@@ -45,9 +50,6 @@ func replaceTestVolumeIO(t *testing.T, s *Server, name string, wrap func(volume.
 	old := managed.store
 	identity := old.Identity()
 	size := identity.Size
-	if err := old.Close(); err != nil {
-		t.Fatal(err)
-	}
 	mem, err := volume.NewMemory(int64(size))
 	if err != nil {
 		t.Fatal(err)
@@ -56,19 +58,181 @@ func replaceTestVolumeIO(t *testing.T, s *Server, name string, wrap func(volume.
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.opMu.Lock()
-	s.mu.Lock()
-	managed.store = v
-	s.mu.Unlock()
+	// A checkpoint batch borrows the exact native instance. Let its publisher
+	// finish off opMu before replacing it; that publisher itself needs opMu.
+	for {
+		s.opMu.Lock()
+		if s.authority != nil && s.authority.batch != nil {
+			batch := s.authority.batch
+			s.opMu.Unlock()
+			if err := (&authorityWait{batch: batch}).wait(context.Background()); err != nil {
+				v.Close()
+				t.Fatal(err)
+			}
+			continue
+		}
+		break
+	}
 	// Replacing a native handle bypasses the real AddVolume boundary. Install
 	// its accounting/admission hooks before tests arm the persistence fault.
 	err = s.installQuotaVolumeProtectionLocked(v)
-	s.opMu.Unlock()
 	if err != nil {
+		s.opMu.Unlock()
+		v.Close()
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	managed.store = v
+	s.mu.Unlock()
+	if s.authority != nil {
+		// The UUID is deliberately retained, but this freshly formatted device
+		// has neither the previous header nor its checkpoint proof.
+		delete(s.authority.records, identity.VolumeID)
+		delete(s.authority.staged, identity.VolumeID)
+		delete(s.authority.budgets, identity.VolumeID)
+		s.authority.wanted = nil
+		s.authority.wantedStores = nil
+		s.authority.wantedIDs = nil
+		s.dirtyVolumeAuthority()
+	}
+	s.opMu.Unlock()
+	if err := old.Close(); err != nil {
 		t.Fatal(err)
 	}
 	return v
 }
+
+//go:noinline
+func volumeIOReplacementProbe(t *testing.T, s *Server, name string, done chan<- *volume.Volume) {
+	done <- replaceTestVolumeIO(t, s, name, func(dev volume.VolumeIO) volume.VolumeIO { return dev })
+}
+
+func TestVolumeIOReplacementWaitsForAuthorityBatch(t *testing.T) {
+	s := startDaemonTestNode(t, filepath.Join(t.TempDir(), "node.yaml"), nil, false).node
+	addTestVolume(t, s, "replacement-lifetime", "hdd", 8<<20)
+	if err := s.ensureVolumeAuthority(); err != nil {
+		t.Fatal(err)
+	}
+	var gate *serverFlushGate
+	old := replaceTestVolumeIO(t, s, "replacement-lifetime", func(dev volume.VolumeIO) volume.VolumeIO { gate = &serverFlushGate{VolumeIO: dev}; return gate })
+	bucket, _ := createProtocolBucket(t, s, "replacement-lifetime")
+	if err := s.ensureVolumeAuthority(); err != nil {
+		t.Fatal(err)
+	}
+	record, err := readVolumeAuthority(old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = bucket.Put(context.Background(), quotaPrincipal(t, s), volume.ObjectID{31: 97}, []byte("disposable fixture cut"), volume.Options{Accepted: true, RequestID: volume.ID(client.NewRequestID())}); err != nil {
+		t.Fatal(err)
+	}
+	h, err := old.Open(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cut, err := h.Generation()
+	h.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	entered, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	unblock := func() { once.Do(func() { close(release) }) }
+	defer unblock()
+	gate.mu.Lock()
+	gate.entered, gate.release = entered, release
+	gate.mu.Unlock()
+	s.opMu.Lock()
+	if s.authority.batch != nil {
+		s.opMu.Unlock()
+		t.Fatal("fixture did not quiesce authority")
+	}
+	wait := s.startAuthorityBatchLocked([]authorityTarget{{store: old, record: record, generation: cut}})
+	s.opMu.Unlock()
+	var batchWait *authorityWait
+	if !errors.As(wait, &batchWait) {
+		t.Fatal("missing captured authority batch", wait)
+	}
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("old authority did not reach actual checkpoint")
+	}
+	done := make(chan *volume.Volume, 1)
+	go volumeIOReplacementProbe(t, s, "replacement-lifetime", done)
+	defer func() {
+		unblock()
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Error("replacement did not retire after checkpoint release")
+		}
+	}()
+	stack := make([]byte, 1<<20)
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		n := runtime.Stack(stack, true)
+		if n == len(stack) {
+			stack = make([]byte, len(stack)*2)
+			continue
+		}
+		found := false
+		for _, frame := range strings.Split(string(stack[:n]), "\n\n") {
+			if strings.Contains(frame, "volumeIOReplacementProbe") && strings.Contains(frame, "replaceTestVolumeIO") && (strings.Contains(frame, "[select]") || strings.Contains(frame, "CloseWithWritebackToken")) {
+				found = true
+				break
+			}
+		}
+		if found {
+			break
+		}
+		select {
+		case <-done:
+			t.Fatal("replacement crossed old authority checkpoint")
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("replacement did not enter its actual lifetime wait")
+		}
+		runtime.Gosched()
+	}
+	// Publishing a closed instance even briefly is invalid: the authority
+	// worker and administrative snapshots still borrow this exact instance.
+	h, err = old.Open(false)
+	if err != nil {
+		t.Fatal("old handle retired while its authority batch still owns it", err)
+	}
+	h.Close()
+	unblock()
+	var replacement *volume.Volume
+	select {
+	case replacement = <-done:
+		done <- replacement
+	case <-time.After(3 * time.Second):
+		t.Fatal("replacement did not resume")
+	}
+	if err = batchWait.wait(context.Background()); err != nil {
+		t.Fatal("old batch lost its native instance", err)
+	}
+	if replacement == old {
+		t.Fatal("replacement reused old instance")
+	}
+	h, err = old.Open(false)
+	if h != nil {
+		h.Close()
+	}
+	if !errors.Is(err, volume.ErrClosed) {
+		t.Fatal("old instance not retired", err)
+	}
+	if err = s.ensureVolumeAuthority(); err != nil {
+		t.Fatal("replacement authority", err)
+	}
+	fresh, err := readVolumeAuthority(replacement)
+	if err != nil || !reflect.DeepEqual(fresh, record) {
+		t.Fatal("fresh volume reused discarded authority proof", fresh, record, err)
+	}
+}
+
 func referenceRequest(b *Bucket, target client.ObjectID, token client.ID, trailer *bool) client.Message {
 	e := client.Encoder{}
 	e.ID(client.ID(b.ID()))

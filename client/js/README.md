@@ -140,10 +140,14 @@ Buffered reads are limited to 16 MiB. Sink methods consume native frames with an
 incremental SHA-256 and await the sink; delivered bytes are tentative until the
 method resolves, because final checksum/network failure may follow earlier chunks.
 WebSocket implementations can still buffer incoming frames while a sink is slow.
-Uploads need a digest before transmission. Blob/File sources are hashed/replayed
-in 1-MiB slices; iterable inputs are staged into immutable Blobs first. Staging
-consumes runtime-managed storage proportional to payload size, without requiring
-a single contiguous JavaScript buffer. Retries reuse the staged input.
+Digest trailers are negotiated separately on each owner connection. With support,
+Blob/File uploads hash while sending 1-MiB slices; downloads validate the digest
+at END before resolving. Older peers retain legacy framing and a digest prepass.
+Caller-owned Blob/File sources may be larger than 16 MiB. One-shot iterable
+sources are copied into a bounded buffer (at most 16 MiB, at most 12 active
+staging calls per client) so redirects can replay them. Oversized iterable
+sources fail locally before consumption; excess concurrent staging returns 429.
+Retries never silently repeat a submitted mutation with an uncertain outcome.
 
 Subscriptions maintain replacement snapshots and a bounded update queue, ACKing
 complete update cursors. Deletes, resync requests, unsupported deltas, source loss

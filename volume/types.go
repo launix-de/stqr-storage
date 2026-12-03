@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 )
 
@@ -132,12 +133,33 @@ type Result struct {
 // deduplication for a local operation; servers must supply nonzero IDs for retries.
 // A nil Compression keeps an existing object's codec, or selects Raw on creation.
 type Options struct {
-	Accepted bool // visible without Sync; pressure backpressures/spills; only explicit Sync confirms durability
+	// AdmissionTag is transient caller identity for RAM quota tickets, never persisted.
+	AdmissionTag uint64 `json:"-"`
+	// PayloadAllowance is a trusted, RAM-only admission callback. It runs under
+	// the volume metadata mutex against current aggregate usage and must not
+	// reenter any volume or perform I/O. It is never decoded from client input.
+	PayloadAllowance func([]BucketStorage) uint64 `json:"-"`
+	// DeferPayloadPreconditions is a trusted staging-only hint for inherited COW
+	// data. Final publication still checks every original predicate and fingerprint.
+	DeferPayloadPreconditions bool `json:"-"`
+
+	forcePayloadAllocation bool
+	nativeImport           bool
+	replicaRead            *ID
+	replicaPut             *replicaPut
+	conditionProof         *conditionProof
+	alignedPayload         bool
+	importReservation      *ImportReservation
+	reservation            *PayloadReservation
+	patch                  *preparedPatch
+	inputHash              hash.Hash
+
+	Accepted bool // visible without Sync; pressure returns retryable backpressure; only explicit Sync confirms durability
 
 	RequestID           ID
 	Compression         *Compression
 	ExpectedLength      *uint64
-	CompareOffset       uint64 // optional byte predicate, checked under the same volume lock
+	CompareOffset       uint64 // optional byte predicate, checked at the same guarded publication cut
 	Compare             []byte // nil disables comparison; not an object revision
 	CreateOnly          bool
 	WholeObject         bool

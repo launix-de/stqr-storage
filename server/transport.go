@@ -13,6 +13,8 @@ import (
 
 	"github.com/gorilla/websocket"
 	"github.com/launix-de/stqr-storage/client"
+	"github.com/launix-de/stqr-storage/internal/memorybudget"
+	"github.com/launix-de/stqr-storage/internal/stripelock"
 	"github.com/launix-de/stqr-storage/volume"
 )
 
@@ -23,7 +25,6 @@ import (
 // failures individually and through ConnectionSync; successful writes need no
 // reply. Closing a socket discards its RAM-only tracking without a checkpoint.
 // Telemetry keeps the latest complete snapshot. Delivery classes are future work.
-const receiveQueueCapacity = 16
 const sendQueueCapacity = 32
 const maxPendingUploadFrames = 64
 const maxPendingUploadFrameBytes = 16 << 20
@@ -33,21 +34,36 @@ type terminalFrame struct {
 	done chan struct{}
 }
 
+// queuedRequest owns no payload copy. Its descriptor is covered by the frame's
+// precharged 4 KiB input bookkeeping, retained until the worker completes.
+// Real node/connection and request budgets bound this FIFO, not scheduler timing.
+type queuedRequest struct {
+	message   client.Message
+	auxiliary bool
+	next      *queuedRequest
+}
+
 type wsSession struct {
-	acceptedReferencesCap   atomic.Bool
-	acceptedStreamsCap      atomic.Bool
-	connectionFenceCap      atomic.Bool
-	fenceMu                 sync.Mutex
-	connectionSequence      uint64
-	connectionJobs          map[client.ID]*connectionWork
-	connectionTouches       map[*volume.Volume]uint64
-	connectionFences        map[client.ID]*connectionFence
-	connectionFailures      []connectionFailure
-	uploadTails             map[client.ID]chan struct{}
-	frameMu                 sync.Mutex
-	pendingUploadFrames     int
-	pendingUploadFrameBytes int
-	frameWake               chan struct{}
+	memory                 transportMemoryState
+	loops                  sync.WaitGroup
+	helloMu                sync.Mutex
+	helloDone              bool
+	helloCapabilities      uint64
+	digestTrailerCap       atomic.Bool
+	acceptedReferencesCap  atomic.Bool
+	acceptedStreamsCap     atomic.Bool
+	connectionFenceCap     atomic.Bool
+	fenceMu                sync.Mutex
+	connectionSequence     uint64
+	connectionJobs         map[client.ID]*connectionWork
+	connectionTouches      map[*volume.Volume]uint64
+	connectionTouchCredits map[*volume.Volume]*memorybudget.Credit
+	connectionFences       map[client.ID]*connectionFence
+	connectionFailures     []connectionFailure
+	uploadTails            map[client.ID]chan struct{}
+	uploadOrder            map[transportMessageKey]uploadFrameOrder
+	uploadFrames           connectionBudget
+	requestBudget          connectionBudget
 
 	durabilityCap      atomic.Bool
 	versionsSubscribed bool   // guarded by subMu
@@ -72,18 +88,21 @@ type wsSession struct {
 	borrowedWrites     chan borrowedWriteJob
 	subscriptionResync subscriptionResyncMailbox
 	telemetry          *statsSendQueue
-	requests           chan client.Message
-	controlRequests    chan client.Message
-	leaseRequests      chan client.Message
 	subMu              sync.Mutex
 	subscription       client.ID
 	filter             client.StatsFilter
 	peerMu             sync.Mutex
 	peerPending        map[client.ID]peerPending
+
+	requestQueueMu           sync.Mutex
+	requestHead, requestTail *queuedRequest
+	requestWake              chan struct{}
+	requestStopped           bool
 }
 
 func (ws *wsSession) close() {
 	ws.once.Do(func() {
+		ws.closeMemoryAdmission()
 		if ws.authorization != nil {
 			ws.authorization.invalid.Store(true)
 		}
@@ -175,6 +194,9 @@ func (s *Server) serveWebSocket(w http.ResponseWriter, r *http.Request, p princi
 		httpError(w, statusOf(authErr), authErr)
 		return
 	}
+	s.opMu.Unlock()
+	// The HTTP101 may block on the peer. Neither administration nor identity
+	// stripes can span that network write. Revalidate again before registration.
 	up := websocket.Upgrader{Subprotocols: []string{"stqr.v2", "stqr.v1"}, CheckOrigin: s.browserOriginAllowed, EnableCompression: false, ReadBufferSize: 4096, WriteBufferSize: 4096}
 	responseHeaders := http.Header{}
 	if authorization.bucket != nil {
@@ -183,70 +205,128 @@ func (s *Server) serveWebSocket(w http.ResponseWriter, r *http.Request, p princi
 	if p.isPeer() {
 		profile, err := decodeProfile(r.Header)
 		if err != nil {
-			s.opMu.Unlock()
 			httpError(w, 400, err)
 			return
 		}
 		authorization.peerProfile = profile
 		responseHeaders.Set(compatibilityHeader, profileHeader(s.protocolVersion()))
 	}
-	conn, e := up.Upgrade(socketOutputResponseWriter{w}, r, responseHeaders)
-	if e != nil {
-		s.opMu.Unlock()
+	sessionCtx, sessionCancel := context.WithCancel(s.ctx)
+	defer sessionCancel()
+	ws := &wsSession{server: s, done: make(chan struct{})}
+	baseline, ok := ws.reserveControlMemory(16 << 10)
+	if !ok {
+		httpError(w, 503, errTransportMemory)
 		return
 	}
+	defer baseline.Release()
+	conn, e := up.Upgrade(socketOutputResponseWriter{w}, r, responseHeaders)
+	if e != nil {
+		return
+	}
+	s.opMu.Lock()
+	identityMask, authErr := s.connectionIdentityReadMask(r, p)
+	if authErr != nil {
+		s.opMu.Unlock()
+		_ = conn.Close()
+		return
+	}
+	identityGuard := stripelock.Acquire(identityMask)
+	authorization, p, authErr = s.authorizeConnectionGuarded(r, p, false, identityGuard)
+	if authErr != nil {
+		identityGuard.Close()
+		s.opMu.Unlock()
+		_ = conn.Close()
+		return
+	}
+	if p.isPeer() {
+		profile, profileErr := decodeProfile(r.Header)
+		if profileErr != nil {
+			identityGuard.Close()
+			s.opMu.Unlock()
+			_ = conn.Close()
+			return
+		}
+		authorization.peerProfile = profile
+	}
+
 	// Credentials have served their purpose; the live socket keeps capabilities.
 	r.Header.Del("Authorization")
 	p.User.PasswordHash = ""
 	conn.SetReadLimit(client.MaxMessage)
-	sessionCtx, sessionCancel := context.WithCancel(s.ctx)
-	ws := &wsSession{authorization: authorization, ctx: sessionCtx, cancel: sessionCancel, server: s, conn: conn, request: r, principal: p, done: make(chan struct{}), terminal: make(chan terminalFrame, 1), responses: make(chan []byte, sendQueueCapacity), borrowedWrites: make(chan borrowedWriteJob), telemetry: newStatsSendQueue(), requests: make(chan client.Message, receiveQueueCapacity)}
+	ws.authorization = authorization
+	ws.ctx = sessionCtx
+	ws.cancel = sessionCancel
+	ws.conn = conn
+	ws.request = r
+	ws.principal = p
+	ws.terminal = make(chan terminalFrame, 1)
+	ws.responses = make(chan []byte, sendQueueCapacity)
+	ws.borrowedWrites = make(chan borrowedWriteJob)
+	ws.telemetry = newStatsSendQueue()
 	ws.invalidateBeforeCloseReply()
-	if p.isPeer() {
-		ws.controlRequests = make(chan client.Message, receiveQueueCapacity)
-		ws.leaseRequests = make(chan client.Message, receiveQueueCapacity)
-	}
 	s.mu.Lock()
 	if s.closed || (s.shortStopping.Load() || s.drainClosing.Load()) && !p.isPeer() {
 		s.mu.Unlock()
+		identityGuard.Close()
 		s.opMu.Unlock()
 		ws.close()
 		return
 	}
 	s.workers.Add(2)
-	if ws.controlRequests != nil {
-		s.workers.Add(2)
-	}
 	s.wsMu.Lock()
 	s.sockets[ws] = struct{}{}
 	s.wsMu.Unlock()
 	s.mu.Unlock()
+	identityGuard.Close()
 	s.opMu.Unlock()
 	if !authorization.expires.IsZero() {
 		expiry := time.AfterFunc(time.Until(authorization.expires), func() { authorization.invalid.Store(true); s.endRevokedSubscriptions(ws) })
 		defer expiry.Stop()
 	}
-	defer func() { ws.close(); s.wsMu.Lock(); delete(s.sockets, ws); s.wsMu.Unlock() }()
-	go func() { defer s.workers.Done(); ws.writeLoop() }()
-	go func() { defer s.workers.Done(); ws.requestLoop() }()
-	if ws.controlRequests != nil {
-		go func() { defer s.workers.Done(); ws.controlRequestLoop() }()
-		go func() { defer s.workers.Done(); ws.auxiliaryRequestLoop(ws.leaseRequests) }()
-	}
+	defer func() {
+		ws.close()
+		ws.loops.Wait()
+		ws.releaseRemainingInputMemory()
+		s.wsMu.Lock()
+		delete(s.sockets, ws)
+		s.wsMu.Unlock()
+	}()
+	ws.loops.Add(2)
+	go func() { defer ws.loops.Done(); defer s.workers.Done(); ws.writeLoop() }()
+	go func() { defer ws.loops.Done(); defer s.workers.Done(); ws.requestLoop() }()
 	for {
-		kind, b, e := conn.ReadMessage()
+		kind, reader, e := conn.NextReader()
+		if e != nil || kind != websocket.BinaryMessage {
+			return
+		}
+		m, memory, e := ws.readMemoryMessage(reader)
+		if errors.Is(e, errTransportMemory) {
+			if (m.Opcode == 5 || m.Opcode == 6 || m.Opcode == 7) && memory != nil && memory.parentKnown {
+				ws.rejectUploadMemoryOrdered(memory.parent)
+				continue
+			}
+			if (m.Kind == client.Request || m.Kind == client.FireAndForget) && m.Opcode != 5 && m.Opcode != 6 && m.Opcode != 7 {
+				if !ws.rejectMemoryMessage(m) {
+					return
+				}
+				continue
+			}
+			return
+		}
 		if e != nil {
 			return
 		}
-		if kind != websocket.BinaryMessage {
+		if m.Kind == client.Response {
+			release := memory.detachRelease()
+			if ws.receivePeerReplyMemory(m, release) {
+				continue
+			}
+			release()
 			return
 		}
-		m, e := client.DecodeMessage(b)
-		if e != nil {
+		if !ws.retainInputMemory(m, memory) {
 			return
-		}
-		if m.Kind == client.Response && ws.receivePeerReply(m) {
-			continue
 		}
 		if m.Kind != client.Request && m.Kind != client.FireAndForget {
 			return
@@ -260,27 +340,22 @@ func (s *Server) serveWebSocket(w http.ResponseWriter, r *http.Request, p princi
 				return
 			}
 			ws.executeRequest(m, p)
+			ws.releaseInputMemory(m)
 			continue
 		}
-		if isLeaseCoordinatorRequest(m) && ws.leaseRequests != nil && authorization.peerVerified.Load() {
-			select {
-			case ws.leaseRequests <- m:
-			case <-ws.done:
-				return
-			}
-			continue
-		}
-		if isControlPeerRequest(m) && ws.controlRequests != nil && authorization.peerVerified.Load() {
-			select {
-			case ws.controlRequests <- m:
-			case <-ws.done:
+		if (isLeaseCoordinatorRequest(m) || isControlPeerRequest(m)) && p.isPeer() && authorization.peerVerified.Load() {
+			if !ws.enqueueRequestRoute(m, true) {
 				return
 			}
 			continue
 		}
 		if m.Opcode != 5 && m.Opcode != 6 && m.Opcode != 7 {
-			if !ws.admitConnectionMessage(m) {
-				return
+			if !ws.tryAdmitClientMessage(m) {
+				ws.releaseInputMemory(m)
+				if !ws.rejectMemoryMessage(m) {
+					return
+				}
+				continue
 			}
 		}
 		if usesObjectRequestContext(m.Opcode) {
@@ -296,29 +371,91 @@ func (s *Server) serveWebSocket(w http.ResponseWriter, r *http.Request, p princi
 			}
 			ws.cancelObjectContext(id)
 		}
-		// Upload chunks use TCP backpressure when staging falls behind. Closing
-		// every full queue would make a valid large upload retry forever.
+		// Frame admission counts callbacks waiting for their own parent as well
+		// as active staging. The paid FIFO itself never rejects scheduling gaps.
 		if m.Opcode == 5 || m.Opcode == 6 || m.Opcode == 7 {
-			if !ws.reserveUploadFrame(len(m.Body)) {
-				return
+			if !ws.uploadFrames.tryReserve(ws.done, len(m.Body), maxPendingUploadFrames, maxPendingUploadFrameBytes) {
+				ws.rejectUploadMemoryOrdered(memory.parent)
+				ws.releaseInputMemory(m)
+				continue
 			}
-			select {
-			case ws.requests <- m:
-			case <-ws.done:
+			ws.markUploadFrame(m, memory.parent)
+			if !ws.enqueueRequest(m) {
 				return
 			}
 			continue
 		}
-		select {
-		case ws.requests <- m:
-		case <-ws.done:
+		if !ws.enqueueRequest(m) {
 			return
 		}
 	}
 }
+
+// Only bounded RAM bookkeeping runs on the sole socket reader. A short FIFO
+// handoff cannot reject valid work merely because requestLoop lost a timeslice.
+func (ws *wsSession) requestSignal() <-chan struct{} {
+	ws.requestQueueMu.Lock()
+	defer ws.requestQueueMu.Unlock()
+	if ws.requestWake == nil {
+		ws.requestWake = make(chan struct{}, 1)
+	}
+	return ws.requestWake
+}
+func (ws *wsSession) enqueueRequest(m client.Message) bool { return ws.enqueueRequestRoute(m, false) }
+func (ws *wsSession) enqueueRequestRoute(m client.Message, auxiliary bool) bool {
+	ws.requestQueueMu.Lock()
+	defer ws.requestQueueMu.Unlock()
+	if ws.requestStopped {
+		return false
+	}
+	select {
+	case <-ws.done:
+		return false
+	default:
+	}
+	if ws.requestWake == nil {
+		ws.requestWake = make(chan struct{}, 1)
+	}
+	n := &queuedRequest{message: m, auxiliary: auxiliary}
+	if ws.requestTail == nil {
+		ws.requestHead = n
+	} else {
+		ws.requestTail.next = n
+	}
+	ws.requestTail = n
+	select {
+	case ws.requestWake <- struct{}{}:
+	default:
+	}
+	return true
+}
+func (ws *wsSession) takeQueuedRequest() (client.Message, bool) {
+	m, _, ok := ws.takeQueuedRequestItem()
+	return m, ok
+}
+func (ws *wsSession) takeQueuedRequestItem() (client.Message, bool, bool) {
+	ws.requestQueueMu.Lock()
+	defer ws.requestQueueMu.Unlock()
+	if ws.requestHead == nil {
+		return client.Message{}, false, false
+	}
+	n := ws.requestHead
+	ws.requestHead = n.next
+	if ws.requestHead == nil {
+		ws.requestTail = nil
+	}
+	return n.message, n.auxiliary, true
+}
+func (ws *wsSession) discardQueuedRequests() {
+	ws.requestQueueMu.Lock()
+	ws.requestStopped = true
+	ws.requestHead, ws.requestTail = nil, nil
+	ws.requestQueueMu.Unlock()
+}
 func (ws *wsSession) writeLoop() {
-	defer ws.close()
+	defer func() { ws.close(); ws.clearTelemetryMemory(); ws.releaseQueuedOutputMemory() }()
 	write := func(wire []byte) bool {
+		defer ws.releaseOutputMemory(wire)
 		ws.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 		return ws.conn.WriteMessage(websocket.BinaryMessage, wire) == nil
 	}
@@ -410,7 +547,10 @@ func (ws *wsSession) writeLoop() {
 		}
 	}
 }
+
 func (ws *wsSession) requestLoop() {
+	wake := ws.requestSignal()
+	defer ws.discardQueuedRequests()
 	defer ws.close()
 	defer ws.releaseMaintenance()
 	defer ws.server.objectSubscriptions.closeSession(ws)
@@ -440,6 +580,7 @@ func (ws *wsSession) requestLoop() {
 		// No checkpoint on disconnect. Drop RAM-only bookkeeping only after
 		// admitted callbacks have stopped writing their completion records.
 		ws.fenceMu.Lock()
+		ws.releaseConnectionTrackingMemory()
 		ws.connectionJobs = nil
 		ws.connectionTouches = nil
 		ws.connectionFences = nil
@@ -453,20 +594,48 @@ func (ws *wsSession) requestLoop() {
 		return true
 	}
 	for {
-		select {
-		case <-ws.done:
-			return
-		case m := <-ws.requests:
+		m, auxiliary, queued := ws.takeQueuedRequestItem()
+		if !queued {
+			select {
+			case <-ws.done:
+				return
+			case <-wake:
+				continue
+			}
+		}
+		{
 			p, ok := ws.principalNow()
 			if !ok {
 				return
 			}
+			if auxiliary {
+				// These authenticated peer operations bypass client fence admission,
+				// but retain the same paid frame and worker lifetime as other routes.
+				startCall(func() {
+					calls.Add(1)
+					if ws.server.launchPGRequest(ws.ctx, m, p, func(body []byte) {
+						defer calls.Done()
+						defer ws.releaseInputMemory(m)
+						_ = ws.sendMessage(client.Message{Kind: client.Response, Opcode: m.Opcode, ID: m.ID, Body: body})
+					}) {
+						return
+					}
+					calls.Done()
+					defer ws.releaseInputMemory(m)
+					body, status := ws.server.dispatchAs(m, ws, p)
+					if status != 0 && (m.Kind == client.Request || status >= 300) {
+						_ = ws.sendMessage(client.Message{Kind: client.Response, Opcode: m.Opcode, ID: m.ID, Body: body})
+					}
+				})
+				continue
+			}
 			if m.Opcode == 5 || m.Opcode == 6 || m.Opcode == 7 {
 				d := client.Decoder{B: m.Body}
 				id := d.ID()
-				previous, finished := ws.connectionUploadFrame(id)
+				previous, finished := ws.takeUploadFrame(m, id)
 				startCall(func() {
 					defer ws.releaseUploadFrame(len(m.Body))
+					defer ws.releaseInputMemory(m)
 					defer ws.finishConnectionUploadFrames(id, finished)
 					if previous != nil {
 						select {
@@ -481,28 +650,18 @@ func (ws *wsSession) requestLoop() {
 				})
 				continue
 			}
-			// Gate new object operations before they acquire storage or spawn work.
-			// Transfer continuations above must remain able to complete uploads.
-			if m.Opcode >= 0x100 && m.Opcode <= 0x108 {
-				if output := ws.socketOutput(); output != nil {
-					ctx, cancel := context.WithTimeout(ws.ctx, 10*time.Second)
-					_, err := output.wait(ctx, inlineObjectDownload+objectDownloadHeader, false)
-					cancel()
-					if err != nil {
-						return
-					}
-				}
-			}
+			calls.Add(1)
 			if ws.server.launchPGRequest(ws.ctx, m, p, func(body []byte) {
-				defer ws.completeConnectionMessage(m, 200, body)
-				wire := client.EncodeMessage(client.Message{Kind: client.Response, Opcode: m.Opcode, ID: m.ID, Body: body})
-				select {
-				case ws.responses <- wire:
-				case <-ws.done:
-				}
+				defer calls.Done()
+				ws.completeConnectionMessageBeforeReply(m, 200, body, func() {
+					if err := ws.queueMessage(ws.ctx, client.Message{Kind: client.Response, Opcode: m.Opcode, ID: m.ID, Body: body}); err != nil {
+						ws.close()
+					}
+				})
 			}) {
 				continue
 			}
+			calls.Done()
 			// Global mutations serialize under the controller lock, never the
 			// socket reader. Storage headers run independently as well: transfer
 			// frames wait only for their own parent's headerReady, above.
@@ -517,9 +676,31 @@ func (ws *wsSession) requestLoop() {
 }
 func (ws *wsSession) executeRequest(m client.Message, p principal) {
 	if !isObjectSubscriptionControl(m.Opcode) {
-		defer ws.connectionHeaderReady(m.ID)
+		ws.fenceMu.Lock()
+		header := ws.connectionJobs[m.ID]
+		ws.fenceMu.Unlock()
+		// Capture this incarnation: a queued response can let the peer reuse
+		// its ID before this worker's deferred cleanup runs.
+		defer func() {
+			if header != nil {
+				header.headerOnce.Do(func() { close(header.headerReady) })
+			}
+		}()
 	}
-	body, status := ws.server.dispatchAs(m, ws, p)
+	var body []byte
+	var status int
+	if m.Opcode >= 0x100 && m.Opcode <= 0x108 && ws.socketOutput() != nil {
+		ctx, cancel := context.WithTimeout(ws.ctx, 10*time.Second)
+		_, err := ws.socketOutput().wait(ctx, inlineObjectDownload+objectDownloadHeader, false)
+		cancel()
+		if err != nil {
+			status = 503
+			body = client.ResponseBody(status, nil, "output busy; retry")
+		}
+	}
+	if status == 0 {
+		body, status = ws.server.dispatchAs(m, ws, p)
+	}
 	if status == 0 {
 		return
 	}
@@ -529,37 +710,33 @@ func (ws *wsSession) executeRequest(m client.Message, p principal) {
 	if alreadySent {
 		status = -status
 	}
-	defer ws.completeConnectionMessage(m, status, body)
 	if usesObjectRequestContext(m.Opcode) {
 		ws.releaseObjectContext(m.ID)
 	}
-	if alreadySent {
-		return
-	}
-	if m.Kind == client.Request || m.Kind == client.FireAndForget && ws.connectionFenceCap.Load() && (status >= 300 || m.Opcode == 0x0100 || m.Opcode == 0x0101 || m.Opcode == 0x0107 || m.Opcode == client.ConnectionSync) {
-		b := client.EncodeMessage(client.Message{Kind: client.Response, Opcode: m.Opcode, ID: m.ID, Body: body})
-		select {
-		case ws.responses <- b:
-		case <-ws.done:
+	ws.completeConnectionMessageBeforeReply(m, status, body, func() {
+		if alreadySent {
 			return
 		}
-	}
+		if m.Kind == client.Request || m.Kind == client.FireAndForget && ws.connectionFenceCap.Load() && (status >= 300 || m.Opcode == 0x0100 || m.Opcode == 0x0101 || m.Opcode == 0x0107 || m.Opcode == client.ConnectionSync) {
+			if err := ws.queueMessage(ws.ctx, client.Message{Kind: client.Response, Opcode: m.Opcode, ID: m.ID, Body: body}); err != nil {
+				ws.close()
+			}
+		}
+	})
 }
 func (ws *wsSession) subscribe(id client.ID, f client.StatsFilter) {
 	ws.subMu.Lock()
 	ws.subscription = id
 	ws.filter = f
-	ws.telemetry.clear()
+	ws.clearTelemetryMemory()
 	ws.subMu.Unlock()
-	for _, snap := range ws.server.statsSnapshots(f) {
-		ws.pushStats(snap)
-	}
+	ws.server.withStatsSnapshots(f, ws.pushStats)
 }
 func (ws *wsSession) unsubscribe(id client.ID) {
 	ws.subMu.Lock()
 	if ws.subscription == id {
 		ws.subscription = client.ID{}
-		ws.telemetry.clear()
+		ws.clearTelemetryMemory()
 	}
 	ws.subMu.Unlock()
 }
@@ -585,6 +762,20 @@ func (ws *wsSession) pushStats(snapshot client.StatsSnapshot) {
 	if !ok || (!p.isAdmin() && !p.isPeer()) {
 		return
 	}
+	bound, valid := statsMemoryBound(snapshot)
+	if !valid {
+		return
+	}
+	credit, available := ws.reserveMemory(bound)
+	if !available {
+		return
+	} // latest snapshot will be offered again, no storage work
+	retained := false
+	defer func() {
+		if !retained {
+			credit.Release()
+		}
+	}()
 	data := client.EncodeStats(filterSnapshot(snapshot, f))
 	digest := sha256.Sum256(data)
 	const chunk = 1 << 20
@@ -614,42 +805,11 @@ func (ws *wsSession) pushStats(snapshot client.StatsSnapshot) {
 	if ws.subscription != id {
 		return
 	}
-	if !ws.telemetry.put(snapshot.Node, batch) {
+	retained = true // putTelemetryMemory takes credit on success AND failure
+	if !ws.putTelemetryMemory(snapshot.Node, batch, credit) {
 		// The consumer must reconnect/resubscribe rather than receiving silently
 		// incomplete cluster telemetry when its bounded budget is exhausted.
 		ws.close()
-	}
-}
-
-// Peer framing channels are drained independently; each storage-bearing
-// callback runs in its own goroutine, exactly like ordinary client messages.
-func (ws *wsSession) controlRequestLoop() { ws.auxiliaryRequestLoop(ws.controlRequests) }
-func (ws *wsSession) auxiliaryRequestLoop(queue <-chan client.Message) {
-	var calls sync.WaitGroup
-	defer func() { ws.close(); calls.Wait() }()
-	for {
-		select {
-		case <-ws.done:
-			return
-		case m := <-queue:
-			p, ok := ws.principalNow()
-			if !ok {
-				return
-			}
-			calls.Add(1)
-			go func() {
-				defer calls.Done()
-				if ws.server.launchPGRequest(ws.ctx, m, p, func(body []byte) {
-					_ = ws.sendMessage(client.Message{Kind: client.Response, Opcode: m.Opcode, ID: m.ID, Body: body})
-				}) {
-					return
-				}
-				body, status := ws.server.dispatchAs(m, ws, p)
-				if status != 0 && (m.Kind == client.Request || status >= 300) {
-					_ = ws.sendMessage(client.Message{Kind: client.Response, Opcode: m.Opcode, ID: m.ID, Body: body})
-				}
-			}()
-		}
 	}
 }
 
@@ -657,40 +817,28 @@ func (ws *wsSession) auxiliaryRequestLoop(queue <-chan client.Message) {
 // one budget. Only upload frame admission waits; storage calls keep independent
 // goroutines. The receiver holds at most one additional decoded frame.
 func (ws *wsSession) reserveUploadFrame(n int) bool {
-	if n > maxPendingUploadFrameBytes {
-		return false
-	}
-	for {
-		ws.frameMu.Lock()
-		select {
-		case <-ws.done:
-			ws.frameMu.Unlock()
-			return false
-		default:
-		}
-		if ws.frameWake == nil {
-			ws.frameWake = make(chan struct{})
-		}
-		if ws.pendingUploadFrames < maxPendingUploadFrames && n <= maxPendingUploadFrameBytes-ws.pendingUploadFrameBytes {
-			ws.pendingUploadFrames++
-			ws.pendingUploadFrameBytes += n
-			ws.frameMu.Unlock()
-			return true
-		}
-		wake := ws.frameWake
-		ws.frameMu.Unlock()
-		select {
-		case <-wake:
-		case <-ws.done:
-			return false
-		}
-	}
+	return ws.uploadFrames.reserve(ws.done, n, maxPendingUploadFrames, maxPendingUploadFrameBytes)
 }
-func (ws *wsSession) releaseUploadFrame(n int) {
-	ws.frameMu.Lock()
-	ws.pendingUploadFrames--
-	ws.pendingUploadFrameBytes -= n
-	close(ws.frameWake)
-	ws.frameWake = make(chan struct{})
-	ws.frameMu.Unlock()
+func (ws *wsSession) releaseUploadFrame(n int) { ws.uploadFrames.release(n) }
+
+// A refused chunk follows exactly its transfer predecessors, never blocks the
+// receiver, and cannot race an admitted header or later END completion.
+func (ws *wsSession) rejectUploadMemoryOrdered(parent client.ID) {
+	previous, finished := ws.connectionUploadFrame(parent)
+	ws.rejectUploadMemoryAfter(parent, previous, finished)
+}
+func (ws *wsSession) rejectUploadMemoryAfter(parent client.ID, previous <-chan struct{}, finished chan struct{}) {
+	ws.loops.Add(1)
+	go func() {
+		defer ws.loops.Done()
+		defer ws.finishConnectionUploadFrames(parent, finished)
+		if previous != nil {
+			select {
+			case <-previous:
+			case <-ws.done:
+				return
+			}
+		}
+		ws.rejectUploadMemory(parent)
+	}()
 }

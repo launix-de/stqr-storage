@@ -16,14 +16,19 @@ func (s *Server) bucketFrozen(bucket volume.ID) bool {
 	if s.control == nil {
 		return false
 	}
+	if frozen, active := s.control.admissionWrites(client.ID(bucket)); active {
+		return frozen
+	}
 	l := s.control.ledger
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.slot != nil && (l.slot.Claim.Exclusion != nil || s.quotaClaimFreezesBucket(l.slot.Claim, client.ID(bucket)) || l.slot.Proposal != nil && l.slot.Proposal.Kind == controlShutdown)
+	return s.controlSlotWrites(l.slot, client.ID(bucket))
 }
 
 // The slot itself durably carries the fence. Reserve drains in-flight local
-// mutations under opMu; Release/Abort remove it. Recovery cannot forget a fence
+// mutation phases under their complete pooled write mask, then releases that
+// mask before persistence. A transient RAM fence bridges the journal interval.
+// Release/Abort remove the durable slot. Recovery cannot forget a fence
 // while an administrator's quota/policy decision is still incomplete.
 func (s *Server) frozenBucketUsage(body []byte, actor client.ID) ([]byte, error) {
 	d := client.Decoder{B: body}

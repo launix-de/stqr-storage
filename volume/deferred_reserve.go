@@ -149,13 +149,23 @@ func (g *deferredGroup) reserveRedoBytesBudget(t *transaction, bytes, maxFree ui
 }
 
 // publishStaging preflights every new protected address and WAL reservation
-// before modifying the accepted image. A private spill I/O failure while merging
-// fences this instance; reopening retains the previous durable volume image.
+// and the bounded RAM budget before modifying the accepted image. Direct pages
+// are already in place; only their addresses join the accepted image.
 func (g *deferredGroup) publishStaging(t *transaction, accountingBytes, protectedReserve uint64) error {
 	staging := t.v.stageStore
 	protected := g.protectedPages
 	count := g.store.count
-	err := staging.each(func(off uint64, _ byte, _ []byte) error {
+	held := g.store.held
+	err := staging.each(func(off uint64, flag byte, page []byte) error {
+		_, retained, err := g.store.get(off)
+		if err != nil {
+			return err
+		}
+		if page != nil && !retained {
+			held++
+		} else if page == nil && retained {
+			held--
+		}
 		prior, err := g.store.flag(off)
 		if err != nil {
 			return err
@@ -164,6 +174,9 @@ func (g *deferredGroup) publishStaging(t *transaction, accountingBytes, protecte
 			return nil
 		}
 		count++
+		if flag == dirtyDirect {
+			return nil // directPage proved it free in the durable image
+		}
 		free, err := g.baselineFree(t.v, off, PageSize)
 		if err != nil {
 			return err
@@ -176,10 +189,11 @@ func (g *deferredGroup) publishStaging(t *transaction, accountingBytes, protecte
 	if err != nil {
 		return err
 	}
-	if g.store.noSpill {
-		if count > uint64(g.store.limit) {
-			return ErrWritebackPressure
-		}
+	// Retained pages never spill: reject before modifying the accepted image.
+	if held > g.store.limit {
+		return ErrWritebackPressure
+	}
+	if g.store.ram {
 		if err = g.reserveRedo(t, protected); err != nil {
 			return err
 		}
@@ -187,29 +201,103 @@ func (g *deferredGroup) publishStaging(t *transaction, accountingBytes, protecte
 		return err
 	}
 
-	err = staging.each(func(off uint64, _ byte, page []byte) error {
+	type update struct {
+		off  uint64
+		flag byte
+		page []byte
+	}
+	updates := make([]update, 0, staging.count)
+	nextRoot := pageRetain(g.store.root)
+	committed := false
+	defer func() {
+		if !committed {
+			pageRelease(nextRoot)
+		}
+	}()
+	err = staging.each(func(off uint64, staged byte, page []byte) error {
 		flag, err := g.store.flag(off)
 		if err != nil {
 			return err
 		}
-		if flag == 0 {
-			free, err := g.baselineFree(t.v, off, PageSize)
+		if staged == dirtyDirect {
+			flag = dirtyDirect
+		} else {
+			if flag == dirtyDirect {
+				flag = dirtyFree
+			}
+			if flag == 0 {
+				free, err := g.baselineFree(t.v, off, PageSize)
+				if err != nil {
+					return err
+				}
+				flag = dirtyProtected
+				if free {
+					flag = dirtyFree
+				}
+			}
+		}
+		var owner *retainedPage
+		if node := pageLookupNode(staging.root, off); node != nil {
+			owner = node.owner
+		}
+		root, err := pageSetBudget(nextRoot, off, page, flag, owner, g.store.pool)
+		if err != nil {
+			return err
+		}
+		pageRelease(nextRoot)
+		nextRoot = root
+		updates = append(updates, update{off, flag, page})
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	var forgotten []uint64
+	for _, retired := range t.retired {
+		for off := (retired.off + PageSize - 1) / PageSize * PageSize; off+PageSize <= retired.off+retired.n; off += PageSize {
+			_, flag := pageLookup(nextRoot, off)
+			if flag == 0 || flag == dirtyProtected {
+				continue
+			}
+			root, err := pageDeleteBudget(nextRoot, off, g.store.pool)
 			if err != nil {
 				return err
 			}
-			flag = 2
-			if free {
-				flag = 1
-			}
+			pageRelease(nextRoot)
+			nextRoot = root
+			forgotten = append(forgotten, off)
 		}
-		return g.store.put(off, page, flag)
-	})
-	if err != nil {
-		t.v.invalidateKeyMembership()
-		t.v.failed = err
-		return fmt.Errorf("%w: unsynced spill: %v", ErrRecovery, err)
 	}
+	// All allocation/admission failures precede mutation of the accepted maps.
+	for _, u := range updates {
+		prior := g.store.flags[u.off]
+		if prior == 0 {
+			g.store.count++
+		}
+		if g.store.pages[u.off] == nil && u.page != nil {
+			g.store.held++
+		} else if g.store.pages[u.off] != nil && u.page == nil {
+			g.store.held--
+		}
+		g.store.pages[u.off] = u.page
+		g.store.flags[u.off] = u.flag
+	}
+	for _, off := range forgotten {
+		if g.store.pages[off] != nil {
+			g.store.held--
+		}
+		if g.store.flags[off] != 0 {
+			g.store.count--
+		}
+		delete(g.store.pages, off)
+		delete(g.store.flags, off)
+	}
+	oldRoot := g.store.root
+	g.store.root = nextRoot
+	pageRelease(oldRoot)
+	committed = true
 	g.protectedPages = protected
+
 	return nil
 }
 

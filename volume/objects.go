@@ -2,7 +2,6 @@
 package volume
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
@@ -26,9 +25,12 @@ const (
 )
 
 func (v *Volume) Stat(k Key) (Info, error) {
-	v.mu.RLock()
-	defer v.mu.RUnlock()
-	return v.statLocked(k)
+	pin, err := v.PinRead(k, 0, 0, nil)
+	if err != nil {
+		return Info{}, err
+	}
+	defer pin.Close()
+	return pin.Info(), nil
 }
 func (v *Volume) statLocked(k Key) (Info, error) {
 	if e := v.check(false); e != nil {
@@ -138,11 +140,11 @@ func (v *Volume) precondition(old *object, o Options) error {
 		if !exists || len(o.Compare) > 1<<20 || o.CompareOffset > length || uint64(len(o.Compare)) > length-o.CompareOffset {
 			return ErrPrecondition
 		}
-		actual := make([]byte, len(o.Compare))
-		if err := v.readObject(old, actual, o.CompareOffset); err != nil {
+		equal, err := v.compareObject(old, o.CompareOffset, o.Compare)
+		if err != nil {
 			return err
 		}
-		if !bytes.Equal(actual, o.Compare) {
+		if !equal {
 			return ErrPrecondition
 		}
 	}
@@ -375,6 +377,14 @@ func oldPieces(v *Volume, o *object, limit, cutStart, cutEnd uint64) []payloadPi
 	return pieces
 }
 func (v *Volume) mutateWithRetryLocked(op uint8, k Key, offset, length uint64, src io.Reader, expected []byte, opts Options) (Result, error) {
+	if !opts.Accepted && opts.prepare == nil && v.readPins.any() {
+		opts.Accepted = true
+		result, err := v.acceptedMutation(op, k, offset, length, src, expected, opts)
+		if err == nil {
+			err = publicationFailure(v.flushDeferred())
+		}
+		return result, err
+	}
 	if opts.Accepted {
 		return v.acceptedMutation(op, k, offset, length, src, expected, opts)
 	}
@@ -384,6 +394,26 @@ func (v *Volume) mutateWithRetryLocked(op uint8, k Key, offset, length uint64, s
 	return v.mutateCore(op, k, offset, length, src, expected, opts)
 }
 func (v *Volume) mutateCore(op uint8, k Key, offset, length uint64, src io.Reader, expected []byte, opts Options) (Result, error) {
+	if opts.reservation != nil {
+		r := opts.reservation
+		if r.knownReplay && opts.RequestID == (ID{}) {
+			opts.RequestID = r.opts.RequestID
+		}
+		if err := r.acquire(v, op, k, offset, length, opts, expected); err != nil {
+			return Result{}, err
+		}
+		published := false
+		defer func() { r.finish(published) }()
+		result, err := v.mutateCoreBody(op, k, offset, length, src, expected, opts)
+		published = err == nil
+		return result, err
+	}
+	return v.mutateCoreBody(op, k, offset, length, src, expected, opts)
+}
+func (v *Volume) mutateCoreBody(op uint8, k Key, offset, length uint64, src io.Reader, expected []byte, opts Options) (Result, error) {
+	if opts.patch != nil && !opts.patch.valid.Load() || opts.conditionProof != nil && !opts.conditionProof.valid.Load() {
+		return Result{}, ErrBusy
+	}
 	var checkErr error
 	if opts.Accepted {
 		checkErr = v.checkBuffered()
@@ -412,6 +442,15 @@ func (v *Volume) mutateCore(op uint8, k Key, offset, length uint64, src io.Reade
 	var h hash.Hash
 	if opts.RequestID != (ID{}) || opts.prepare != nil {
 		h = fingerprint(op, k, offset, length, opts, expected)
+		if opts.inputHash != nil {
+			h = opts.inputHash
+		}
+		if opts.reservation != nil {
+			h = opts.reservation.hash
+		}
+		if opts.patch != nil {
+			h = opts.patch.hash
+		}
 	}
 	if opts.RequestID != (ID{}) {
 		r, found, err := v.loadReplica(opts.RequestID)
@@ -422,7 +461,7 @@ func (v *Volume) mutateCore(op uint8, k Key, offset, length uint64, src io.Reade
 			if r.State != ReplicaAborted && (opts.prepare == nil || r.Binding != *opts.prepare) {
 				return Result{}, ErrBusy
 			}
-			if payload && length > 0 {
+			if payload && length > 0 && opts.reservation == nil && opts.patch == nil && opts.inputHash == nil {
 				if _, err := io.CopyN(h, src, int64(length)); err != nil {
 					return Result{}, err
 				}
@@ -443,7 +482,7 @@ func (v *Volume) mutateCore(op uint8, k Key, offset, length uint64, src io.Reade
 		return Result{}, e
 	}
 	if retry {
-		if payload && length > 0 {
+		if payload && length > 0 && opts.reservation == nil && opts.patch == nil && opts.inputHash == nil {
 			if _, e = io.CopyN(h, src, int64(length)); e != nil {
 				return Result{}, e
 			}
@@ -466,10 +505,14 @@ func (v *Volume) mutateCore(op uint8, k Key, offset, length uint64, src io.Reade
 	} else if e != nil {
 		return Result{}, e
 	}
-	if e = v.precondition(old, opts); e != nil {
+	checkedOpts := opts
+	if opts.patch != nil || opts.conditionProof != nil {
+		checkedOpts.Compare = nil
+	}
+	if e = v.precondition(old, checkedOpts); e != nil {
 		return Result{}, e
 	}
-	if opts.prepare == nil && (op == opPutRange || op == opCAS && !opts.WholeObject) && objectAliases(old) {
+	if opts.prepare == nil && opts.reservation == nil && (op == opPutRange || op == opCAS && !opts.WholeObject) && objectAliases(old) {
 		direct := false
 		for _, span := range old.Spans {
 			direct = direct || span.Direct
@@ -485,6 +528,9 @@ func (v *Volume) mutateCore(op uint8, k Key, offset, length uint64, src io.Reade
 		}
 	}
 	o := cloneObject(old)
+	if opts.patch != nil {
+		o = opts.patch.object
+	}
 	alive := old != nil && !old.Info.Deleted
 	if !alive {
 		o.Info.Length = 0
@@ -507,7 +553,7 @@ func (v *Volume) mutateCore(op uint8, k Key, offset, length uint64, src io.Reade
 	if e != nil && payload {
 		return Result{}, e
 	}
-	if op == opCAS && opts.WholeObject && !opts.CreateOnly {
+	if op == opCAS && opts.WholeObject && !opts.CreateOnly && (opts.conditionProof == nil || !opts.conditionProof.cas) {
 		// Whole-object byte CAS includes the old length. The read and update
 		// share this volume write handle; no client-side revision is needed.
 		if !alive || uint64(len(expected)) != o.Info.Length {
@@ -521,7 +567,7 @@ func (v *Volume) mutateCore(op uint8, k Key, offset, length uint64, src io.Reade
 			return Result{}, ErrPrecondition
 		}
 	}
-	if op == opCAS && !opts.WholeObject {
+	if op == opCAS && !opts.WholeObject && opts.patch == nil && (opts.conditionProof == nil || !opts.conditionProof.cas) {
 		equal, err := v.compareObjectZeroExtended(o, offset, expected)
 		if err != nil {
 			return Result{}, err
@@ -541,9 +587,10 @@ func (v *Volume) mutateCore(op uint8, k Key, offset, length uint64, src io.Reade
 		newLength = 0
 	}
 	t := v.transaction()
+	t.admissionTag = opts.AdmissionTag
 	defer t.close()
 	reader := src
-	if payload && length > 0 && h != nil {
+	if payload && length > 0 && h != nil && opts.reservation == nil && opts.patch == nil {
 		reader = io.TeeReader(src, h)
 	}
 	if opts.prepare != nil {
@@ -573,7 +620,25 @@ func (v *Volume) mutateCore(op uint8, k Key, offset, length uint64, src io.Reade
 		var spans []dataSpan
 		var err error
 		appendArena := op == opAppend
-		if appendArena {
+		if opts.patch != nil {
+			t.pageGuard = opts.patch.pageGuard
+			opts.patch.pageGuard = nil
+			for off, page := range opts.patch.pages {
+				if t.prepaidPages == nil {
+					t.prepaidPages = make(map[uint64]bool)
+				}
+				t.prepaidPages[off] = true
+				t.pages[off] = page
+			}
+			for _, part := range opts.patch.parts {
+				if _, err = t.adoptPayload(part, 0); err != nil {
+					return Result{}, err
+				}
+			}
+			spans = opts.patch.object.Spans
+		} else if opts.reservation != nil {
+			spans, err = t.adoptPayload(opts.reservation, offset)
+		} else if appendArena {
 			spans, err = v.stageReplicaAppend(t, old, offset, length, reader)
 		} else {
 			spans, err = v.stageReplicaPayload(t, pieces, codec)
@@ -581,8 +646,11 @@ func (v *Volume) mutateCore(op uint8, k Key, offset, length uint64, src io.Reade
 		if err != nil {
 			return Result{}, err
 		}
-		if cow && !appendArena {
+		if cow && opts.patch == nil && (!appendArena || opts.reservation != nil) {
 			cutStart, cutEnd := offset, end
+			if opts.reservation != nil && opts.reservation.absoluteSpans {
+				cutStart, cutEnd = opts.reservation.replaceStart, opts.reservation.replaceEnd
+			}
 			if op == opTrunc {
 				cutStart, cutEnd = 0, 0
 			}
@@ -621,7 +689,52 @@ func (v *Volume) mutateCore(op uint8, k Key, offset, length uint64, src io.Reade
 		}
 		return result, nil
 	}
-	if replace && reusableReplacement(old, codec, length) {
+	if opts.patch != nil {
+		t.pageGuard = opts.patch.pageGuard
+		opts.patch.pageGuard = nil
+		for off, page := range opts.patch.pages {
+			if t.prepaidPages == nil {
+				t.prepaidPages = make(map[uint64]bool)
+			}
+			t.prepaidPages[off] = true
+			t.pages[off] = page
+		}
+		for _, part := range opts.patch.parts {
+			if _, err := t.adoptPayload(part, 0); err != nil {
+				return Result{}, err
+			}
+		}
+		o.Spans = opts.patch.object.Spans
+		o.Segmented = opts.patch.object.Segmented
+		o.dirtyFrom = -1
+		if op == opTrunc {
+			releaseUnsharedData(t, old, o)
+		}
+	} else if opts.reservation != nil {
+		next, err := t.adoptPayload(opts.reservation, offset)
+		if err != nil {
+			return Result{}, err
+		}
+		if !replace {
+			cutStart, cutEnd := offset, end
+			if opts.reservation.absoluteSpans {
+				cutStart, cutEnd = opts.reservation.replaceStart, opts.reservation.replaceEnd
+			}
+			retained, err := v.retainSpans(old, newLength, cutStart, cutEnd)
+			if err != nil {
+				return Result{}, err
+			}
+			next = append(retained, next...)
+			sort.Slice(next, func(i, j int) bool { return next[i].Offset < next[j].Offset })
+		}
+		o.Spans = next
+		o.Segmented = op == opAppend || len(next) > 1
+		o.ListBlocks = nil
+		o.ListHead = 0
+		o.ListTail = 0
+		o.dirtyFrom = -1
+		releaseUnsharedData(t, old, o)
+	} else if replace && reusableReplacement(old, codec, length) && v.staging == nil {
 		if e = t.writeRange(o, 0, length, reader, codec); e != nil {
 			return Result{}, e
 		}
@@ -712,6 +825,9 @@ func (v *Volume) mutateCore(op uint8, k Key, offset, length uint64, src io.Reade
 	return result, nil
 }
 
+// Accepted whole replacements never reuse the old allocation: the new payload
+// gets a fresh reservation written in place, and the same publication releases
+// the old bytes. Reuse would turn the overwrite into retained redo pages.
 // Reuse independently owned payload allocations under the volume write lock.
 // Compressed chunks stay at their address when their new encoding fits.
 // Whole RAW PUT/CAS represents one packed payload, not an append arena. Reuse

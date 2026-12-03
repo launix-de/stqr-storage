@@ -21,11 +21,9 @@ func TestIdleDrainCheckDoesNotQueueNodeOrVolumeAdmission(t *testing.T) {
 	s.cancel()
 	s.workers.Wait()
 	before := v.store.IOStats()
-	h, err := v.store.Open(true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer h.Close()
+	barrier := holdNativeMetadata(t, s, v.store)
+	defer barrier.Close()
+	var err error
 	s.opMu.Lock()
 	locked := true
 	defer func() {
@@ -44,7 +42,7 @@ func TestIdleDrainCheckDoesNotQueueNodeOrVolumeAdmission(t *testing.T) {
 	}
 	s.opMu.Unlock()
 	locked = false
-	h.Close()
+	barrier.Close()
 	if !finished {
 		err = <-done
 		t.Fatal("idle drain check waited for node admission despite no draining volume", err)
@@ -65,11 +63,9 @@ func TestRealDrainStillRefreshesNativeQuotaProtection(t *testing.T) {
 	v := s.volumes[op.VolumeID]
 	v.config.State = "draining"
 	s.mu.Unlock()
-	h, err := v.store.Open(true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer h.Close()
+	barrier := holdNativeMetadata(t, s, v.store)
+	defer barrier.Close()
+	var err error
 	r := &rangeManager{server: s}
 	done := make(chan error, 1)
 	go func() { done <- r.finishEmptyDrains() }()
@@ -86,7 +82,7 @@ func TestRealDrainStillRefreshesNativeQuotaProtection(t *testing.T) {
 		}
 		runtime.Gosched()
 	}
-	h.Close()
+	barrier.Close()
 	if err = <-done; err != nil {
 		t.Fatal(err)
 	}

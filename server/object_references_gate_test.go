@@ -123,24 +123,19 @@ func TestObjectReferenceGateRechecksAuthorizationAfterWait(t *testing.T) {
 	s := testServer(t)
 	addTestVolume(t, s, "gated", "hdd", 8<<20)
 	b, _ := createProtocolBucket(t, s, "gated")
-	ws := connectionTestSession(s)
-	ws.authorization = &connectionAuthorization{bucket: b, bucketID: b.ID(), permissions: BucketAllPermissions}
-	ws.authorization.objectReferences.Store(true)
-	ws.durabilityCap.Store(true)
-	ws.acceptedReferencesCap.Store(true)
-	hold, err := s.referenceCoordination.acquire(context.Background(), b.ID())
-	if err != nil {
-		t.Fatal(err)
-	}
+	ws := referenceTestSession(s, b, quotaPrincipal(t, s))
+	barrier := holdReferenceRoot(b, true)
+	defer barrier.Close()
+	var err error
 	accepted := true
 	message := referenceRequest(b, client.ObjectID{9}, client.NewRequestID(), &accepted)
 	done := make(chan error, 1)
 	p := quotaPrincipal(t, s)
 	p.connection = ws.authorization
 	go func() { _, err := s.executeObjectReference(context.Background(), message, ws, p); done <- err }()
-	referenceGateWaiters(t, &s.referenceCoordination, b.ID(), 2)
+	waitReferenceAdmission(t)
 	ws.authorization.invalid.Store(true)
-	hold()
+	barrier.Close()
 	if err = <-done; !errors.Is(err, ErrBucketForbidden) {
 		t.Fatal("revoked waiter updated reference root", err)
 	}
@@ -162,26 +157,19 @@ func TestObjectReferenceGateExternalCASRemainsVisible(t *testing.T) {
 	}
 	external := objectReferenceEntry{object: volume.ObjectID{12}, account: uid, proof: [32]byte{7}}
 	next := encodeObjectReferences([]objectReferenceEntry{external}, b.ID())
-	ws := connectionTestSession(s)
-	ws.authorization = &connectionAuthorization{bucket: b, bucketID: b.ID(), permissions: BucketAllPermissions}
-	ws.authorization.objectReferences.Store(true)
-	ws.durabilityCap.Store(true)
-	ws.acceptedReferencesCap.Store(true)
+	ws := referenceTestSession(s, b, quotaPrincipal(t, s))
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	s.opMu.Lock()
+	entered, release := pauseReferencePublication(t, s, b.allVolumes()[0])
 	externalDone := make(chan error, 1)
 	go func() {
 		_, e := b.CAS(ctx, p, root, 0, original, next, volume.Options{Accepted: true, WholeObject: true, RequestID: volume.ID(client.NewRequestID())})
 		externalDone <- e
 	}()
-	deadline := time.Now().Add(time.Second)
-	for s.ioPriority.users.Load() == 0 {
-		if time.Now().After(deadline) {
-			s.opMu.Unlock()
-			t.Fatal("external CAS never reached admission")
-		}
-		time.Sleep(time.Millisecond)
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal("external CAS never reached native publication")
 	}
 	refDone := make(chan error, 1)
 	accepted := true
@@ -189,11 +177,10 @@ func TestObjectReferenceGateExternalCASRemainsVisible(t *testing.T) {
 		_, e := s.executeObjectReference(ctx, referenceRequest(b, client.ObjectID{13}, client.NewRequestID(), &accepted), ws, p)
 		refDone <- e
 	}()
-	// External CAS already owns ordinary mutation admission. The reference
-	// request enters its independent gate and must honor the external root,
-	// whether its first read races the external publication or observes it.
-	referenceGateWaiters(t, &s.referenceCoordination, b.ID(), 1)
-	s.opMu.Unlock()
+	// The native transaction holds the same actual root publication cut used
+	// by the reference CAS. The reference must observe or retry against it.
+	waitReferenceAdmission(t)
+	release()
 	if err = <-externalDone; err != nil {
 		t.Fatal(err)
 	}
@@ -217,21 +204,16 @@ func TestObjectReferenceGateRechecksOwnerEpochAfterWait(t *testing.T) {
 	s := startDaemonTestNode(t, filepath.Join(t.TempDir(), "node.yaml"), nil, false).node
 	addTestVolume(t, s, "owner", "hdd", 8<<20)
 	b, _ := createProtocolBucket(t, s, "owner")
-	ws := connectionTestSession(s)
-	ws.authorization = &connectionAuthorization{bucket: b, bucketID: b.ID(), permissions: BucketAllPermissions}
-	ws.authorization.objectReferences.Store(true)
-	ws.durabilityCap.Store(true)
-	ws.acceptedReferencesCap.Store(true)
-	hold, err := s.referenceCoordination.acquire(context.Background(), b.ID())
-	if err != nil {
-		t.Fatal(err)
-	}
+	ws := referenceTestSession(s, b, quotaPrincipal(t, s))
+	barrier := holdReferenceRoot(b, true)
+	defer barrier.Close()
+	var err error
 	accepted := true
 	message := referenceRequest(b, client.ObjectID{9}, client.NewRequestID(), &accepted)
 	done := make(chan error, 1)
 	p := quotaPrincipal(t, s)
 	go func() { _, err := s.executeObjectReference(context.Background(), message, ws, p); done <- err }()
-	referenceGateWaiters(t, &s.referenceCoordination, b.ID(), 2)
+	waitReferenceAdmission(t)
 	patches := append([]client.MapPatch{}, s.currentSystem.Load().patches...)
 	for i := range patches {
 		if patches[i].Bucket == client.ID(b.ID()) {
@@ -244,11 +226,11 @@ func TestObjectReferenceGateRechecksOwnerEpochAfterWait(t *testing.T) {
 	}
 	image, err := buildPlacement(patches)
 	if err != nil {
-		hold()
+		barrier.Close()
 		t.Fatal(err)
 	}
 	s.placement.Store(image)
-	hold()
+	barrier.Close()
 	if err = <-done; err == nil {
 		t.Fatal("queued reference ignored new lost-owner placement")
 	}
@@ -276,11 +258,7 @@ func TestObjectReferenceGateParallelBurstPreservesRoot(t *testing.T) {
 	var sessions [clients]*wsSession
 	var tokens [clients]client.ID
 	for i := range sessions {
-		ws := connectionTestSession(s)
-		ws.authorization = &connectionAuthorization{bucket: b, bucketID: b.ID(), permissions: BucketAllPermissions}
-		ws.authorization.objectReferences.Store(true)
-		ws.durabilityCap.Store(true)
-		ws.acceptedReferencesCap.Store(true)
+		ws := referenceTestSession(s, b, quotaPrincipal(t, s))
 		sessions[i] = ws
 		tokens[i] = client.NewRequestID()
 	}

@@ -7,10 +7,10 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"hash"
 	"io"
 	"math"
-	"os"
 	"sort"
 	"sync"
 
@@ -52,26 +52,23 @@ type rangeObjectMemo struct {
 	Digest [32]byte
 }
 type rangeIncomingObject struct {
-	transfer         client.ID
-	key              volume.Key
-	info             volume.Info
-	header           []byte
-	payload, extents *os.File
-	hash             hash.Hash
-	last             uint64
-	baseDigest       [32]byte
-	encoded          bool
+	transfer    client.ID
+	key         volume.Key
+	info        volume.Info
+	header      []byte
+	reservation *volume.ImportReservation
+	hash        hash.Hash
+	last        uint64
+	baseDigest  [32]byte
+	encoded     bool
 }
 
 func (o *rangeIncomingObject) close() {
-	for _, file := range []*os.File{o.payload, o.extents} {
-		if file != nil {
-			name := file.Name()
-			file.Close()
-			os.Remove(name)
-		}
+	if o.reservation != nil {
+		_ = o.reservation.Abort()
 	}
 }
+
 func (r *rangeManager) snapshot(id [32]byte) (*rangeTxn, *rangeSnapshot, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -272,17 +269,22 @@ func (r *rangeManager) receiveSnapshot(m client.Message, actor client.ID, force 
 		if snapshot.object != nil {
 			return nil, errControlConflict
 		}
-		payload, err := os.CreateTemp("", "stqr-range-data-*")
+		store, err := r.destination(t.plan)
 		if err != nil {
 			return nil, err
 		}
-		extents, err := os.CreateTemp("", "stqr-range-extents-*")
+		allowance, err := r.allowance(t, force)
 		if err != nil {
-			payload.Close()
-			os.Remove(payload.Name())
 			return nil, err
 		}
-		o := &rangeIncomingObject{transfer: transfer, key: key, info: info, header: header, payload: payload, extents: extents, hash: sha256.New(), baseDigest: baseDigest, encoded: schema == 3}
+		storedInfo := info
+		storedInfo.Compression = t.plan.Compression
+		reservation, err := store.BeginImport(key, storedInfo, volume.Options{Accepted: true, InFlightAllowance: allowance, ImportShadow: true}, nil)
+		if err != nil {
+			return nil, err
+		}
+		o := &rangeIncomingObject{transfer: transfer, key: key, info: info, header: header, reservation: reservation, hash: sha256.New(), baseDigest: baseDigest, encoded: schema == 3}
+
 		o.hash.Write(header)
 		snapshot.object = o
 		return nil, nil
@@ -306,23 +308,24 @@ func (r *rangeManager) receiveSnapshot(m client.Message, actor client.ID, force 
 			return nil, client.ErrProtocol
 		}
 		if o.encoded {
-			meta := client.Encoder{}
-			encodeRangeEncoded(&meta, encoded)
-			meta.U32(uint32(len(data)))
-			if _, err := o.extents.Write(meta.B); err != nil {
+			encoded.Data = data
+			if err := o.reservation.AddEncoded(encoded); err != nil {
 				return nil, err
 			}
 		} else {
-			var descriptor [16]byte
-			binary.LittleEndian.PutUint64(descriptor[:8], offset)
-			binary.LittleEndian.PutUint64(descriptor[8:], uint64(len(data)))
-			if _, err := o.extents.Write(descriptor[:]); err != nil {
+			extent, err := o.reservation.BeginExtent(offset, uint64(len(data)))
+			if err != nil {
 				return nil, err
 			}
+			n, err := extent.WriteAt(data, 0)
+			if err != nil {
+				return nil, err
+			}
+			if n != len(data) {
+				return nil, io.ErrShortWrite
+			}
 		}
-		if _, err := o.payload.Write(data); err != nil {
-			return nil, err
-		}
+
 		e := client.Encoder{}
 		if o.encoded {
 			encodeRangeEncoded(&e, encoded)
@@ -340,6 +343,10 @@ func (r *rangeManager) receiveSnapshot(m client.Message, actor client.ID, force 
 		if d.Done() != nil || o == nil || o.transfer != transfer || !bytes.Equal(digest, o.hash.Sum(nil)) {
 			return nil, client.ErrProtocol
 		}
+		if err := o.reservation.Seal(); err != nil {
+			return nil, err
+		}
+
 		store, err := r.destination(t.plan)
 		if err != nil {
 			return nil, err
@@ -350,18 +357,13 @@ func (r *rangeManager) receiveSnapshot(m client.Message, actor client.ID, force 
 		}
 		defer end()
 		r.server.opMu.Lock()
-		reservedBefore := store.Stats().InFlightReservedPhysical
+		reservedBefore := store.ImportReservedPhysical()
 		allowance, err := r.allowance(t, force)
 		if err != nil {
 			r.server.opMu.Unlock()
 			return nil, err
 		}
-		err = func() error {
-			h, err := store.Open(true)
-			if err != nil {
-				return err
-			}
-			defer h.Close()
+		err = r.server.publishObjectLocally(r.server.ctx, store, o.key, volume.ID{}, func(h *volume.Handle) error {
 			defer func() {
 				generation, e := h.Generation()
 				if e == nil {
@@ -370,63 +372,17 @@ func (r *rangeManager) receiveSnapshot(m client.Message, actor client.ID, force 
 			}()
 			info := o.info
 			info.Compression = t.plan.Compression
-			source := func(yield func(uint64, io.Reader, uint64) error) error {
-				if _, err := o.extents.Seek(0, io.SeekStart); err != nil {
-					return err
-				}
-				var at int64
-				for {
-					var descriptor [16]byte
-					_, err := io.ReadFull(o.extents, descriptor[:])
-					if err == io.EOF {
-						return nil
-					}
-					if err != nil {
-						return err
-					}
-					offset, length := binary.LittleEndian.Uint64(descriptor[:8]), binary.LittleEndian.Uint64(descriptor[8:])
-					if length > uint64(^uint64(0)>>1) {
-						return volume.ErrRange
-					}
-					reader := io.NewSectionReader(o.payload, at, int64(length))
-					if err := yield(offset, reader, length); err != nil {
-						return err
-					}
-					at += int64(length)
-				}
-			}
+			source := o.reservation.Source()
+			opts := volume.Options{Accepted: true, InFlightAllowance: allowance, ImportShadow: true}.WithImportReservation(o.reservation)
 			r.server.noteBucketUsagePublication(o.key.Bucket)
 			if o.baseDigest != ([32]byte{}) {
-				var patches []volume.RestorePatch
-				e := source(func(offset uint64, reader io.Reader, length uint64) error {
-					data := make([]byte, int(length))
-					if _, e := io.ReadFull(reader, data); e != nil {
-						return e
-					}
-					patches = append(patches, volume.RestorePatch{Offset: offset, Data: data})
-					return nil
-				})
-				if e != nil {
-					return e
-				}
-				return h.RestoreDelta(o.key, o.baseDigest, info, patches, volume.Options{Accepted: true, InFlightAllowance: allowance, ImportShadow: true})
+				return h.RestoreDeltaSource(o.key, o.baseDigest, info, source, opts)
 			}
-			_, err = h.RecordInfo(o.key)
-			if err == nil {
-				// This copy is not authoritative yet. Reclaim it before replacing
-				// it, so catch-up needs no second full object allocation (MVCC).
-				if _, err := h.PurgeAccepted(o.key); err != nil {
-					return err
-				}
-			}
-			if err != nil && !errors.Is(err, volume.ErrNotFound) {
-				return err
-			}
-			if o.encoded {
-				return h.RestoreEncoded(o.key, info, o.encodedSource(), volume.Options{Accepted: true, InFlightAllowance: allowance, ImportShadow: true})
-			}
-			return h.RestoreSeekable(o.key, info, source, volume.Options{Accepted: true, InFlightAllowance: allowance, ImportShadow: true})
-		}()
+			// The final private import reservation is adopted in ONE native
+			// publication. Purge-then-restore exposed an avoidable empty interval
+			// and discarded the old shadow on a failed replacement.
+			return h.RestoreSeekable(o.key, info, source, opts)
+		})
 		r.consumed(t, store, reservedBefore)
 		r.server.opMu.Unlock()
 		if err != nil {
@@ -477,24 +433,26 @@ func (r *rangeManager) receiveSnapshot(m client.Message, actor client.ID, force 
 				defer end()
 				r.server.opMu.Lock()
 				defer r.server.opMu.Unlock()
-				before := store.Stats().InFlightReservedPhysical
+				before := store.ImportReservedPhysical()
 				allowance, err := r.allowance(t, force)
 				if err != nil {
 					return err
 				}
-				h, err := store.Open(true)
-				if err != nil {
-					return err
-				}
-				err = h.RestoreRequestWithOptions(record, volume.Options{Accepted: true, InFlightAllowance: allowance, ImportShadow: true})
-				generation, generationErr := h.Generation()
-				h.Close()
+				var generation uint64
+				err = r.server.publishObjectLocally(r.server.ctx, store, record.Key, record.ID, func(h *volume.Handle) error {
+					if err := h.RestoreRequestWithOptions(record, volume.Options{Accepted: true, InFlightAllowance: allowance, ImportShadow: true}); err != nil {
+						return err
+					}
+					var e error
+					generation, e = h.Generation()
+					if e != nil {
+						return &volume.PublicationError{Cause: e}
+					}
+					return nil
+				})
 				r.consumed(t, store, before)
 				if err != nil {
 					return err
-				}
-				if generationErr != nil {
-					return generationErr
 				}
 				snapshot.generation = max(snapshot.generation, generation)
 				return nil
@@ -615,7 +573,15 @@ func (r *rangeManager) sourceVolumes(p rangePlan) []*volume.Volume {
 	return out
 }
 
-func (r *rangeManager) sendSnapshot(ctx context.Context, p rangePlan, final bool) ([32]byte, client.Proof, error) {
+func (r *rangeManager) sendSnapshot(ctx context.Context, p rangePlan, final bool) (_ [32]byte, _ client.Proof, retErr error) {
+	phase := "target initialization"
+	storeID := p.Volume
+	var object volume.ObjectID
+	defer func() {
+		if retErr != nil {
+			retErr = fmt.Errorf("snapshot %s volume=%s object=%x: %w", phase, storeID, object, retErr)
+		}
+	}()
 	id := p.id()
 	e := rangeMessage(peerRangeSnapshot, id)
 	e.Bool(final)
@@ -625,6 +591,7 @@ func (r *rangeManager) sendSnapshot(ctx context.Context, p rangePlan, final bool
 	seeds := map[*volume.Volume]*rangeAccountingSeed{}
 	{
 		for _, v := range r.sourceVolumes(p) {
+			phase, storeID = "source accounting observation", v.Identity().VolumeID
 			seed, err := observeRangeAccounting(v, p, true)
 			if err != nil {
 				return [32]byte{}, client.Proof{}, err
@@ -647,6 +614,7 @@ func (r *rangeManager) sendSnapshot(ctx context.Context, p rangePlan, final bool
 	for _, v := range r.sourceVolumes(p) {
 		var after *volume.ObjectID
 		for {
+			phase, storeID = "source object inventory", v.Identity().VolumeID
 			h, err := v.Open(false)
 			if err != nil {
 				return [32]byte{}, client.Proof{}, err
@@ -684,6 +652,7 @@ func (r *rangeManager) sendSnapshot(ctx context.Context, p rangePlan, final bool
 				if !p.contains(record.Key.Object) {
 					continue
 				}
+				phase, object = "source selection", record.Key.Object
 				selected, err := r.selectSnapshotSource(p, record.Key)
 				if err != nil {
 					return [32]byte{}, client.Proof{}, err
@@ -691,6 +660,7 @@ func (r *rangeManager) sendSnapshot(ctx context.Context, p rangePlan, final bool
 				if selected != v {
 					continue
 				}
+				phase = "object transfer"
 				header, hash, err := r.sendObject(ctx, p, v, record.Key)
 				if err != nil {
 					if statusOf(err) == 507 && learnOnFailure {
@@ -719,98 +689,18 @@ func (r *rangeManager) sendSnapshot(ctx context.Context, p rangePlan, final bool
 		}
 	}
 	for _, v := range r.sourceVolumes(p) {
-		file, err := os.CreateTemp("", "stqr-range-receipts-*")
-		if err != nil {
-			return [32]byte{}, client.Proof{}, err
-		}
-		err = func() error {
-			defer func() { file.Close(); os.Remove(file.Name()) }()
-			var cursor *volume.ID
-			for {
-				if err := r.server.waitForUserIO(ctx); err != nil {
-					return err
-				}
-				h, err := v.Open(false)
-				if err != nil {
-					return err
-				}
-				records, err := h.ScanRequestRecords(cursor, 128)
-				if err == nil && seeds[v] != nil && seeds[v].needed {
-					for _, record := range records {
-						if record.Key.Bucket == volume.ID(p.Before.Bucket) && p.contains(record.Key.Object) {
-							row, e := h.AccountingForRequest(record.ID)
-							if e != nil {
-								err = e
-								break
-							}
-							seeds[v].add(row)
-						}
-					}
-				}
-				h.Close()
-				if err != nil {
-					return err
-				}
-				if len(records) == 0 {
-					break
-				}
-				for _, record := range records {
-					if capacityErr == nil && record.Key.Bucket == volume.ID(p.Before.Bucket) && p.contains(record.Key.Object) {
-						owner, e := r.snapshotReceiptOwner(p, record)
-						if e != nil {
-							return e
-						}
-						if owner != v {
-							continue
-						}
-						if _, err := file.Write(encodeRangeReceipt(record)); err != nil {
-							return err
-						}
-					}
-				}
-				next := records[len(records)-1].ID
-				cursor = &next
-			}
-
-			if capacityErr != nil {
-				return nil
-			}
-			if _, err := file.Seek(0, io.SeekStart); err != nil {
-				return err
-			}
-			for {
-				batch := make([]byte, 64*rangeReceiptBytes)
-				n, err := io.ReadFull(file, batch)
-				if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
-					return err
-				}
-				if n == 0 {
-					return nil
-				}
-				if n%rangeReceiptBytes != 0 {
-					return volume.ErrCorrupt
-				}
-				e := rangeMessage(peerRangeReceipts, id)
-				e.V(uint64(n / rangeReceiptBytes))
-				e.B = append(e.B, batch[:n]...)
-				if _, err := r.call(ctx, p.Target, peerRangeReceipts, e.B); err != nil {
-					return err
-				}
-				for i := 0; i < n; i += rangeReceiptBytes {
-					digest.Write([]byte{1})
-					digest.Write(batch[i : i+rangeReceiptBytes])
-				}
-			}
-		}()
-		if err != nil {
+		phase, storeID = "receipt transfer", v.Identity().VolumeID
+		if err := r.sendSnapshotReceipts(ctx, p, v, seeds[v], capacityErr != nil, digest); err != nil {
 			return [32]byte{}, client.Proof{}, err
 		}
 	}
+
 	if p.Source == p.Target {
 		local, err := r.destination(p)
 		if err != nil {
 			return [32]byte{}, client.Proof{}, err
 		}
+		phase, storeID = "local accounting observation", local.Identity().VolumeID
 		seed, err := observeRangeAccounting(local, p, true)
 		if err != nil {
 			return [32]byte{}, client.Proof{}, err
@@ -821,6 +711,7 @@ func (r *rangeManager) sendSnapshot(ctx context.Context, p rangePlan, final bool
 				_ = local.ReleaseAccountingRange(seed.token)
 			}
 		}()
+		phase = "local inventory"
 		n, err := r.sendLocalSnapshotInventory(ctx, p, local, seed, digest, capacityErr != nil)
 		if err != nil {
 			return [32]byte{}, client.Proof{}, err
@@ -832,6 +723,7 @@ func (r *rangeManager) sendSnapshot(ctx context.Context, p rangePlan, final bool
 	}
 	for v, seed := range seeds {
 		if seed.needed {
+			phase, storeID = "accounting seed publication", v.Identity().VolumeID
 			if err := v.SeedAccountingRange(seed.token, seed.totals); err != nil {
 				if capacityErr != nil {
 					return [32]byte{}, client.Proof{}, capacityErr
@@ -861,6 +753,7 @@ func (r *rangeManager) sendSnapshot(ctx context.Context, p rangePlan, final bool
 		// before retrying: an invalidated observation cannot be replaced by
 		// estimated credit. The final frozen pass always requires exact data.
 		var err error
+		phase = "bulk physical footprint"
 		quotaUsed, err = r.physicalFootprint(p)
 		if err != nil {
 			return sum, client.Proof{}, err
@@ -868,6 +761,7 @@ func (r *rangeManager) sendSnapshot(ctx context.Context, p rangePlan, final bool
 	}
 	if final {
 		var err error
+		phase = "logical handoff proof"
 		logicalUsed, err = r.handoffLogicalUsage(ctx, p, logicalUsed)
 		if err != nil {
 			return sum, client.Proof{}, err
@@ -900,6 +794,7 @@ func (r *rangeManager) sendSnapshot(ctx context.Context, p rangePlan, final bool
 		e.B[0] = 2
 		e.U64(quotaUsed)
 	}
+	phase = "target final proof"
 	body, err := r.call(ctx, p.Target, peerRangeSnapshotEnd, e.B)
 	if err != nil {
 		return sum, client.Proof{}, err
@@ -915,28 +810,43 @@ func (r *rangeManager) sendSnapshot(ctx context.Context, p rangePlan, final bool
 }
 
 func (r *rangeManager) sendObject(ctx context.Context, p rangePlan, v *volume.Volume, key volume.Key) ([]byte, [32]byte, error) {
+	pool := r.server.memoryBudgetPool()
+	_, limit := pool.Usage()
+	credit, ok := pool.TryReserveFloor(nil, (5<<20)+(512<<10), min(limit/8, 1<<20))
+	if !ok {
+		return nil, [32]byte{}, fail(503, "range transfer memory budget busy; retry")
+	}
+	defer credit.Release()
 	var probeInfo volume.Info
-	var sourceDigest [32]byte
-	err := func() error {
-		end, err := r.server.beginRebuildIO(ctx)
-		if err != nil {
-			return err
-		}
-		defer end()
-		h, err := v.Open(false)
-		if err != nil {
-			return err
-		}
-		defer h.Close()
-		probeInfo, err = h.RecordInfo(key)
-		if err == nil {
-			sourceDigest, err = rangeObjectDigest(ctx, h, key, probeInfo)
-		}
-		return err
-	}()
+	var pin *volume.PinnedRead
+	end, err := r.server.beginRebuildIO(ctx)
 	if err != nil {
 		return nil, [32]byte{}, err
 	}
+	defer end()
+	h, err := v.Open(false)
+	if err != nil {
+		return nil, [32]byte{}, err
+	}
+	probeInfo, err = h.RecordInfo(key)
+	if err == nil && !probeInfo.Deleted {
+		pin, err = h.PinRead(key, 0, ^uint64(0))
+		if err == nil {
+			probeInfo = pin.Info()
+		}
+	}
+	h.Close()
+	if err != nil {
+		return nil, [32]byte{}, err
+	}
+	if pin != nil {
+		defer pin.Close()
+	}
+	sourceDigest, err := rangePinnedDigest(ctx, key, probeInfo, pin)
+	if err != nil {
+		return nil, [32]byte{}, err
+	}
+
 	probeHeader := client.Encoder{}
 	encodeRangeInfo(&probeHeader, key, probeInfo)
 	probe := rangeMessage(peerRangeProbe, p.id())
@@ -971,92 +881,11 @@ func (r *rangeManager) sendObject(ctx context.Context, p rangePlan, v *volume.Vo
 	if have {
 		return probeHeader.B, prior, nil
 	}
-	data, err := os.CreateTemp("", "stqr-range-source-*")
-	if err != nil {
-		return nil, [32]byte{}, err
-	}
-	defer func() { data.Close(); os.Remove(data.Name()) }()
-	meta, err := os.CreateTemp("", "stqr-range-source-extents-*")
-	if err != nil {
-		return nil, [32]byte{}, err
-	}
-	defer func() { meta.Close(); os.Remove(meta.Name()) }()
-	var info volume.Info
-	encodedTransfer := false
-	err = func() error {
-		end, err := r.server.beginRebuildIO(ctx)
-		if err != nil {
-			return err
-		}
-		defer end()
-		h, err := v.Open(false)
-		if err != nil {
-			return err
-		}
-		defer h.Close()
-		info, err = h.RecordInfo(key)
-		if err != nil {
-			return err
-		}
-		if info.Deleted {
-			return nil
-		}
-		if info.Compression != volume.Raw && info.Compression == p.Compression {
-			encodedTransfer = true
-			_, err := h.ExportEncoded(key, func(c volume.EncodedChunk) error {
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-				descriptor := client.Encoder{}
-				encodeRangeEncoded(&descriptor, c)
-				descriptor.U32(uint32(len(c.Data)))
-				if _, err := meta.Write(descriptor.B); err != nil {
-					return err
-				}
-				_, err := data.Write(c.Data)
-				return err
-			})
-			return err
-		}
-		extents, err := h.Extents(key)
-		if err != nil {
-			return err
-		}
-		for _, extent := range extents {
-			if extent.Zero {
-				continue
-			}
-			for offset, left := extent.Offset, extent.Length; left > 0; {
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-				length := min(left, 1<<20)
-				buffer := make([]byte, int(length))
-				n, err := h.ReadAt(key, buffer, offset)
-				if err != nil && err != io.EOF {
-					return err
-				}
-				if uint64(n) != length {
-					return io.ErrUnexpectedEOF
-				}
-				if _, err := data.Write(buffer); err != nil {
-					return err
-				}
-				var descriptor [16]byte
-				binary.LittleEndian.PutUint64(descriptor[:8], offset)
-				binary.LittleEndian.PutUint64(descriptor[8:], length)
-				if _, err := meta.Write(descriptor[:]); err != nil {
-					return err
-				}
-				offset += length
-				left -= length
-			}
-		}
-		return nil
-	}()
-	if err != nil {
-		return nil, [32]byte{}, err
-	}
+	// The exact source descriptor and physical extents remain pinned until the
+	// final object ACK. No metadata mutex or stripe survives a peer round trip.
+	info := probeInfo
+	encodedTransfer := pin != nil && info.Compression != volume.Raw && info.Compression == p.Compression
+
 	id := p.id()
 	transfer := client.NewRequestID()
 	header := client.Encoder{}
@@ -1066,8 +895,13 @@ func (r *rangeManager) sendObject(ctx context.Context, p rangePlan, v *volume.Vo
 	// Only a dense snapshot with exactly the probed shape can use page deltas.
 	useDelta := deltaBase != ([32]byte{}) && info.Length == probeInfo.Length && info.Compression == volume.Raw && p.Compression == volume.Raw && !info.Deleted
 	if useDelta {
-		extentData, e2 := data.Stat()
-		useDelta = e2 == nil && extentData.Size() == int64(info.Length)
+		var allocated uint64
+		for _, extent := range pin.Extents() {
+			if !extent.Zero {
+				allocated += extent.Length
+			}
+		}
+		useDelta = allocated == info.Length
 	}
 	e := rangeMessage(peerRangeObject, id)
 	if useDelta {
@@ -1084,96 +918,75 @@ func (r *rangeManager) sendObject(ctx context.Context, p rangePlan, v *volume.Vo
 	if _, err := r.call(ctx, p.Target, peerRangeObject, e.B); err != nil {
 		return nil, [32]byte{}, err
 	}
-	if _, err := data.Seek(0, io.SeekStart); err != nil {
-		return nil, [32]byte{}, err
-	}
-	if _, err := meta.Seek(0, io.SeekStart); err != nil {
-		return nil, [32]byte{}, err
-	}
-	for {
+	sendChunk := func(c volume.EncodedChunk) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		chunk := client.Encoder{}
 		if encodedTransfer {
-			descriptor := make([]byte, rangeEncodedDescriptorSize+4)
-			_, err := io.ReadFull(meta, descriptor)
-			if err == io.EOF {
-				break
-			}
-			if err != nil {
-				return nil, [32]byte{}, err
-			}
-			d := client.Decoder{B: descriptor}
-			c := decodeRangeEncoded(&d)
-			n := d.U32()
-			if d.Done() != nil || n == 0 || n > 1<<20 {
-				return nil, [32]byte{}, client.ErrProtocol
-			}
-			c.Data = make([]byte, int(n))
-			if _, err = io.ReadFull(data, c.Data); err != nil {
-				return nil, [32]byte{}, err
-			}
-			chunk := client.Encoder{}
 			encodeRangeEncoded(&chunk, c)
-			chunk.Blob(c.Data)
-			hash.Write(chunk.B)
-			e := rangeMessage(peerRangeChunk, id)
-			binary.LittleEndian.PutUint16(e.B[:2], 2)
-			e.ID(transfer)
-			e.B = append(e.B, chunk.B...)
-			if _, err = r.call(ctx, p.Target, peerRangeChunk, e.B); err != nil {
-				return nil, [32]byte{}, err
-			}
-			continue
+		} else {
+			chunk.U64(c.Offset)
 		}
-		var descriptor [16]byte
-		_, err := io.ReadFull(meta, descriptor[:])
-		if err == io.EOF {
-			break
+		chunk.Blob(c.Data)
+		hash.Write(chunk.B)
+		message := rangeMessage(peerRangeChunk, id)
+		if encodedTransfer {
+			binary.LittleEndian.PutUint16(message.B[:2], 2)
 		}
-		if err != nil {
-			return nil, [32]byte{}, err
-		}
-		offset, length := binary.LittleEndian.Uint64(descriptor[:8]), binary.LittleEndian.Uint64(descriptor[8:])
-		payload := make([]byte, int(length))
-		if _, err := io.ReadFull(data, payload); err != nil {
-			return nil, [32]byte{}, err
-		}
-		unchanged := func(at, stop int) bool {
-			pos := offset + uint64(at)
-			return useDelta && pos%rangeDeltaPage == 0 && pos/rangeDeltaPage < uint64(len(deltaHashes)) && sha256.Sum256(payload[at:stop]) == deltaHashes[pos/rangeDeltaPage]
-		}
-		for at := 0; at < len(payload); {
-			start := at
-			stop := len(payload)
-			if useDelta {
-				stop = min(at+rangeDeltaPage, len(payload))
-				if unchanged(at, stop) {
-					at = stop
-					continue
-				}
-				// Adjacent changed pages share one request, up to the normal
-				// 1-MiB message bound; scattered updates keep their gaps.
-				for stop < len(payload) {
-					next := min(stop+rangeDeltaPage, len(payload))
-					if unchanged(stop, next) {
-						break
-					}
-					stop = next
-				}
-			}
-			piece := payload[start:stop]
-			pos := offset + uint64(start)
-			at = stop
-			chunk := client.Encoder{}
-			chunk.U64(pos)
-			chunk.Blob(piece)
-			hash.Write(chunk.B)
-			e := rangeMessage(peerRangeChunk, id)
-			e.ID(transfer)
-			e.B = append(e.B, chunk.B...)
-			if _, err := r.call(ctx, p.Target, peerRangeChunk, e.B); err != nil {
-				return nil, [32]byte{}, err
-			}
-		}
+		message.ID(transfer)
+		message.B = append(message.B, chunk.B...)
+		_, err := r.call(ctx, p.Target, peerRangeChunk, message.B)
+		return err
 	}
+	if encodedTransfer {
+		_, err = pin.ExportEncoded(sendChunk)
+	} else if pin != nil {
+		err = walkRangePin(ctx, pin, func(offset uint64, payload []byte) error {
+			unchanged := func(at, stop int) bool {
+				pos := offset + uint64(at)
+				return useDelta && pos%rangeDeltaPage == 0 && pos/rangeDeltaPage < uint64(len(deltaHashes)) && sha256.Sum256(payload[at:stop]) == deltaHashes[pos/rangeDeltaPage]
+			}
+			for at := 0; at < len(payload); {
+				start := at
+				stop := len(payload)
+				if useDelta {
+					stop = min(at+rangeDeltaPage, len(payload))
+					if unchanged(at, stop) {
+						at = stop
+						continue
+					}
+					// Adjacent changed pages share one request, up to the normal
+					// 1-MiB message bound; scattered updates keep their gaps.
+					for stop < len(payload) {
+						next := min(stop+rangeDeltaPage, len(payload))
+						if unchanged(stop, next) {
+							break
+						}
+						stop = next
+					}
+				}
+				piece := payload[start:stop]
+				pos := offset + uint64(start)
+				at = stop
+				chunk := client.Encoder{}
+				chunk.U64(pos)
+				chunk.Blob(piece)
+				hash.Write(chunk.B)
+				e := rangeMessage(peerRangeChunk, id)
+				e.ID(transfer)
+				e.B = append(e.B, chunk.B...)
+				if _, err := r.call(ctx, p.Target, peerRangeChunk, e.B); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+	}
+	if err != nil {
+		return nil, [32]byte{}, err
+	}
+
 	var sum [32]byte
 	copy(sum[:], hash.Sum(nil))
 	e = rangeMessage(peerRangeObjectEnd, id)

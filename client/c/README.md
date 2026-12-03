@@ -83,6 +83,9 @@ int save_settings(const char *url, const char *user, const char *password,
   must never be passed to close again.
 - Buffered payloads are limited to 16 MiB per call. Payloads above 1 MiB use the
   protocol's chunk transfer with SHA-256, ordering and length verification.
+  Owner connections negotiate end-only digest trailers, with legacy framing for
+  older peers. The buffered decoder hashes once at END before successful return
+  or callback publication; this does not add another payload copy.
   Large objects can be accessed using ranged reads/writes; this is not an object
   size restriction. Callback-based, unbounded streaming is not yet exposed.
 - URLs accept `http://host[:port]` or `ws://host[:port]/api/ws`, including bracketed

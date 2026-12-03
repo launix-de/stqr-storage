@@ -53,22 +53,13 @@ func (s *Server) beginRebuildIO(ctx context.Context) (func(), error) {
 
 // Count local running/queued storage work, not time waiting on a remote peer.
 // A dependency on a rebuild must not itself prevent that rebuild from running.
-func (s *Server) lockUserObjectIO()   { s.ioPriority.users.Add(1); s.opMu.Lock() }
-func (s *Server) unlockUserObjectIO() { s.opMu.Unlock(); s.ioPriority.users.Add(-1) }
+func (s *Server) lockUserObjectIO()   { s.ioPriority.users.Add(1) }
+func (s *Server) unlockUserObjectIO() { s.ioPriority.users.Add(-1) }
 
-// Parallel admission pins administrative lifetime/placement without serializing
-// independent volume operations. Callers must first prove stable single-copy
-// authority and install exact quota reservations; ordinary lockUserObjectIO
-// remains the exclusive fallback for all other paths. Never upgrade while a
-// shared admission is held: unwind and revalidate under exclusive admission.
-func (s *Server) lockParallelUserObjectIO() {
-	s.ioPriority.users.Add(1)
-	s.opMu.RLock()
-}
-func (s *Server) unlockParallelUserObjectIO() {
-	s.opMu.RUnlock()
-	s.ioPriority.users.Add(-1)
-}
+// Compatibility counters only. Safety comes from explicit objectAdmission and
+// the shared native guard, never a node-wide storage mutex.
+func (s *Server) lockParallelUserObjectIO()   { s.lockUserObjectIO() }
+func (s *Server) unlockParallelUserObjectIO() { s.unlockUserObjectIO() }
 
 // Queued foreground metadata work retains priority without holding node
 // admission or routing guards while the native lock is unavailable.

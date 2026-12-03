@@ -30,18 +30,44 @@ func rangeImportFixture(t *testing.T) (*daemonTestNode, *daemonTestNode, *volume
 	if err != nil {
 		t.Fatal(err)
 	}
-	target.node.opMu.Lock()
+	// Wait for the old instance's control writes before closing its device.
+	// Keep opMu when quiescent so a new batch cannot retain that instance.
+	quiesceDeadline := time.Now().Add(10 * time.Second)
+	for {
+		target.node.opMu.Lock()
+		if target.node.authority.batch == nil && !target.node.authority.dirty.Load() {
+			break
+		}
+		target.node.opMu.Unlock()
+		if time.Now().After(quiesceDeadline) {
+			t.Fatal("old volume authority did not quiesce")
+		}
+		time.Sleep(time.Millisecond)
+	}
 	target.node.mu.Lock()
 	managed := *target.node.volumes[identity.VolumeID.String()]
 	managed.store = dst
 	target.node.volumes[identity.VolumeID.String()] = &managed
 	target.node.mu.Unlock()
+	delete(target.node.authority.records, identity.VolumeID)
+	delete(target.node.authority.staged, identity.VolumeID)
+	target.node.dirtyVolumeAuthority()
 	if err = old.Close(); err == nil {
 		err = target.node.refreshQuotaProtectionLocked()
 	}
 	target.node.opMu.Unlock()
 	if err != nil {
 		t.Fatal(err)
+	}
+	// Replacing the complete device is an inventory publication, even when the
+	// test preserves its volume ID. Retire cached authority targets that still
+	// refer to the closed instance before exercising control operations.
+	deadline := time.Now().Add(10 * time.Second)
+	for target.node.authority.dirty.Load() {
+		if time.Now().After(deadline) {
+			t.Fatal("replacement authority did not become ready")
+		}
+		time.Sleep(time.Millisecond)
 	}
 	b, _ := createProtocolBucket(t, source.node, "bulk-fence")
 	actor := userPrincipal(t, source.node)

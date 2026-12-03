@@ -315,6 +315,31 @@ func TestRangeAccountingUnknownParentUsesOnlyRootTerminalZeroProof(t *testing.T)
 	}
 }
 
+// rangeAccountingBulkContext pauses at the source's cooperative I/O boundary,
+// where waitForUserIO reads rangeExecutionKey before taking native locks or
+// object stripes. Unlike a target admission callback, this boundary can safely
+// wait for an independent source mutation to finish.
+type rangeAccountingBulkContext struct {
+	context.Context
+	imported atomic.Bool
+	once     sync.Once
+	paused   chan struct{}
+	resume   chan struct{}
+}
+
+func (c *rangeAccountingBulkContext) Value(key any) any {
+	if _, ok := key.(rangeExecutionKey); ok && c.imported.Load() {
+		c.once.Do(func() {
+			close(c.paused)
+			select {
+			case <-c.resume:
+			case <-c.Done():
+			}
+		})
+	}
+	return c.Context.Value(key)
+}
+
 func TestRangeAccountingConcurrentBulkWriteInvalidatesOnlyOptionalSeed(t *testing.T) {
 	source, target := startAutomaticDaemonPair(t, false)
 	src := addReplicaDataVolume(t, source.node, "changing-source", "hdd", 16<<20)
@@ -322,11 +347,11 @@ func TestRangeAccountingConcurrentBulkWriteInvalidatesOnlyOptionalSeed(t *testin
 	b, _ := createProtocolBucket(t, source.node, "changing-range")
 	actor := userPrincipal(t, source.node)
 	for i := byte(1); i <= 8; i++ {
-		if _, err := b.Put(context.Background(), actor, volume.ObjectID{i}, bytes.Repeat([]byte{i}, 1<<10), volume.Options{Accepted: true, RequestID: volume.ID(client.NewRequestID())}); err != nil {
+		if _, err := b.Put(context.Background(), actor, volume.ObjectID{0: i, 31: i}, bytes.Repeat([]byte{i}, 1<<10), volume.Options{Accepted: true, RequestID: volume.ID(client.NewRequestID())}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	before, ok := source.node.routingPatch(b.ID(), volume.ObjectID{1})
+	before, ok := source.node.routingPatch(b.ID(), volume.ObjectID{0: 1, 31: 1})
 	if !ok {
 		t.Fatal("no source map")
 	}
@@ -347,23 +372,66 @@ func TestRangeAccountingConcurrentBulkWriteInvalidatesOnlyOptionalSeed(t *testin
 	if _, err = r.call(ctx, plan.Target, peerRangeReserve, mustRangeWire(plan)); err != nil {
 		t.Fatal(err)
 	}
-	var once sync.Once
-	changed := make(chan error, 1)
+	bulk := &rangeAccountingBulkContext{Context: ctx, paused: make(chan struct{}), resume: make(chan struct{})}
+	var resumeOnce sync.Once
+	resume := func() { resumeOnce.Do(func() { close(bulk.resume) }) }
+	defer resume()
+	// Admission only signals. Reentering the source synchronously here would
+	// recursively acquire the process-global stripe held for this target key.
 	err = dst.SetAdmission(func(change volume.StorageChange) (uint64, error) {
-		once.Do(func() {
-			_, e := b.Put(ctx, actor, volume.ObjectID{1}, []byte("changed during copy"), volume.Options{Accepted: true, RequestID: volume.ID(client.NewRequestID())})
-			changed <- e
-		})
+		bulk.imported.Store(true)
 		return 0, nil
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err = r.sendSnapshot(ctx, plan, false); err != nil {
-		t.Fatal("concurrent write aborted bulk progress", err)
+	copied := make(chan error, 1)
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		_, _, e := r.sendSnapshot(bulk, plan, false)
+		copied <- e
+	}()
+	defer func() {
+		cancel()
+		resume()
+		<-finished
+	}()
+	select {
+	case <-bulk.paused:
+	case e := <-copied:
+		t.Fatal("bulk completed before concurrent mutation barrier", e)
+	case <-ctx.Done():
+		t.Fatal("bulk did not reach concurrent mutation barrier", ctx.Err())
 	}
-	if err = <-changed; err != nil {
+	// The first object has been copied, but later objects and the optional
+	// accounting seed are still pending. No import lock survives this barrier.
+	h, err := dst.Open(false)
+	if err != nil {
 		t.Fatal(err)
+	}
+	initial, _, err := h.Get(volume.Key{Bucket: b.ID(), Object: volume.ObjectID{0: 1, 31: 1}})
+	h.Close()
+	if err != nil || !bytes.Equal(initial, bytes.Repeat([]byte{1}, 1<<10)) {
+		t.Fatal("first object not copied before concurrent mutation", err)
+	}
+	changed := []byte("changed during copy")
+	if _, err = b.Put(ctx, actor, volume.ObjectID{0: 1, 31: 1}, changed, volume.Options{Accepted: true, RequestID: volume.ID(client.NewRequestID())}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case e := <-copied:
+		t.Fatal("bulk escaped the concurrent mutation barrier", e)
+	default:
+	}
+	resume()
+	select {
+	case err = <-copied:
+		if err != nil {
+			t.Fatal("concurrent write aborted bulk progress", err)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
 	}
 	if _, known, err := src.QueryAccountingRange(accountingPrefix(plan)); err != nil || known {
 		t.Fatal("invalidated bulk observation became an exact baseline", known, err)
@@ -375,8 +443,23 @@ func TestRangeAccountingConcurrentBulkWriteInvalidatesOnlyOptionalSeed(t *testin
 		t.Fatal("frozen pass could not establish exact accounting", err)
 	}
 	totals, known, err := src.QueryAccountingRange(accountingPrefix(plan))
-	if err != nil || !known || totals.Ordinary.Logical != 7*1024+uint64(len("changed during copy")) {
+	if err != nil || !known || totals.Ordinary.Logical != 7*1024+uint64(len(changed)) || totals.Ordinary.Objects != 8 {
 		t.Fatal(totals, known, err)
+	}
+	for i := byte(1); i <= 8; i++ {
+		want := bytes.Repeat([]byte{i}, 1<<10)
+		if i == 1 {
+			want = changed
+		}
+		h, e := dst.Open(false)
+		if e != nil {
+			t.Fatal(e)
+		}
+		got, _, e := h.Get(volume.Key{Bucket: b.ID(), Object: volume.ObjectID{0: i, 31: i}})
+		h.Close()
+		if e != nil || !bytes.Equal(got, want) {
+			t.Fatalf("frozen target object %d: got %q, want %q: %v", i, got, want, e)
+		}
 	}
 }
 

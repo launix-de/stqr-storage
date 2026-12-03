@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"reflect"
 	"sort"
 	"strings"
 	"unicode"
@@ -84,16 +85,29 @@ func (s *Server) executeUsers(m client.Message, p principal) ([]byte, int, error
 		return e.B, 200, nil
 	}
 	if m.Opcode == client.UserListPage {
-		return userListPage(m.Body, image, s)
+		return userListPageContext(adminRequestContext(s, p), m.Body, image, s)
 	}
 	d := client.Decoder{B: m.Body}
 	if m.Opcode == client.UserList {
 		if e := d.Done(); e != nil {
 			return nil, 0, fail(400, "USER_LIST requires an empty body")
 		}
+		ctx := adminRequestContext(s, p)
+		projection, err := s.metadataScratch(ctx, uint64(len(image.Users))*(uint64(reflect.TypeFor[account]().Size())+128)+128)
+		if err != nil {
+			return nil, 0, err
+		}
+		defer projection()
+		size := uint64(10)
+		for _, u := range image.Users {
+			size += uint64(28 + len(u.Name))
+		}
+		if err := s.retainBufferedReply(ctx, nil, size+128); err != nil {
+			return nil, 0, err
+		}
 		users := append([]account(nil), image.Users...)
 		sort.Slice(users, func(i, j int) bool { return users[i].Name < users[j].Name })
-		e := client.Encoder{}
+		e := client.Encoder{B: make([]byte, 0, int(size))}
 		e.V(uint64(len(users)))
 		for _, u := range users {
 			encodeUser(&e, u)
@@ -107,7 +121,14 @@ func (s *Server) executeUsers(m client.Message, p principal) ([]byte, int, error
 		}
 		if i, exists := index.byID[target.String()]; exists {
 			u := image.Users[i]
-			e := client.Encoder{}
+			size := uint64(10)
+			for _, key := range u.S3Keys {
+				size += uint64(len(key.ID)) + 10
+			}
+			if err := s.retainBufferedReply(adminRequestContext(s, p), nil, size+128); err != nil {
+				return nil, 0, err
+			}
+			e := client.Encoder{B: make([]byte, 0, int(size))}
 			e.V(uint64(len(u.S3Keys)))
 			for _, k := range u.S3Keys {
 				e.Text(k.ID)
@@ -286,16 +307,7 @@ func (s *Server) executeUsers(m client.Message, p principal) ([]byte, int, error
 	if e := s.writeBlob("accounts", image); e != nil {
 		return nil, 0, e
 	}
-	if m.Opcode != client.UserCreate && m.Opcode != client.UserS3KeySet && m.Opcode != client.UserS3KeyDelete {
-		s.invalidateUserConnections(target.String())
-		s.authMu.Lock()
-		for key, ss := range s.sessions {
-			if ss.UserID == target.String() {
-				delete(s.sessions, key)
-			}
-		}
-		s.authMu.Unlock()
-	}
+
 	return encodeAck(Operation{ID: m.ID.String(), State: "fulfilled"}), status, nil
 }
 func validUsername(name string) bool {

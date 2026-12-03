@@ -285,7 +285,7 @@ func TestAsyncConnectionBurstAndDeferredCASFailure(t *testing.T) {
 	connectionTestSend(t, c, fence)
 	reply := connectionTestRead(t, c)
 	if reply.ID != fence.ID || connectionTestStatus(reply.Body) != 200 {
-		t.Fatalf("burst produced success ACK/error before fence: opcode=%x status=%d", reply.Opcode, connectionTestStatus(reply.Body))
+		t.Fatalf("burst produced success ACK/error before fence: opcode=%x status=%d body=%q", reply.Opcode, connectionTestStatus(reply.Body), reply.Body)
 	}
 	// Compare-and-swap creation semantics must fail visibly, never produce a
 	// misleading successful aggregate ACK just because no single ACK was asked.

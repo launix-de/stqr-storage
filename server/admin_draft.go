@@ -17,9 +17,10 @@ import (
 // Never call Server.Close on it; close releases only the private root. Neither
 // plaintext requests nor config changes are persisted to the source node.
 type adminDraft struct {
-	server *Server
-	result []byte
-	status int
+	maxRAMPercent *uint64
+	server        *Server
+	result        []byte
+	status        int
 }
 
 func (d *adminDraft) close() error {
@@ -99,6 +100,10 @@ func (s *Server) newAdminPreview() (_ *Server, err error) {
 	root, err := volume.Format(mem, volume.FormatOptions{Class: identity.Class, ClusterID: identity.ClusterID, NodeID: identity.NodeID, VolumeID: identity.VolumeID})
 	if err != nil {
 		mem.Close()
+		return nil, err
+	}
+	if err = s.configureVolumeMemory(root); err != nil {
+		root.Close()
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(s.ctx)

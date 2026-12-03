@@ -75,6 +75,10 @@ func (v *Volume) Detach() error {
 	if e := v.sync(); e != nil {
 		return e
 	}
+	v.readFailure.Store(&readFailure{ErrClosed})
+	v.retirePublishedRead()
+	v.waitLookupEpochsLocked()
+	v.waitReadPinsLocked()
 	v.closed = true
 	v.state = Detached
 	e := v.dev.Close()

@@ -216,6 +216,36 @@ func TestCleanupProgressUnderForegroundLoad(t *testing.T) {
 		t.Fatal("mandatory migration priority bypassed")
 	}
 }
+
+// SetAdmission's initial observer runs under the real metadata mutex, without
+// acquiring any object/page stripe. An idle Handle intentionally owns no lock.
+func pauseCleanupMetadata(t *testing.T, v *volume.Volume) func() {
+	t.Helper()
+	entered, release, done := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+	var observe, finish sync.Once
+	go func() {
+		done <- v.SetAdmission(nil, func(volume.StorageSnapshot) {
+			observe.Do(func() { close(entered); <-release })
+		})
+	}()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		close(release)
+		t.Fatal("metadata observer did not start")
+	}
+	resume := func() {
+		finish.Do(func() {
+			close(release)
+			if err := <-done; err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	t.Cleanup(resume)
+	return resume
+}
+
 func TestCleanupSkipsBusyVolume(t *testing.T) {
 	s, v, _ := cleanupFixture(t, 1)
 	dev, _ := volume.NewMemory(16 << 20)
@@ -233,8 +263,8 @@ func TestCleanupSkipsBusyVolume(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	busy, _ := v.Open(false)
-	defer busy.Close()
+	resume := pauseCleanupMetadata(t, v)
+	defer resume()
 	if !s.reclaimBucketStep() {
 		t.Fatal("busy first volume suppressed the runnable second volume")
 	}
@@ -310,7 +340,7 @@ func TestCleanupFenceReleasesNodeAndVolumeLocks(t *testing.T) {
 	}
 }
 
-func TestCleanupQueuesOverdueWriterWithoutNodeLock(t *testing.T) {
+func TestCleanupIdleReaderDoesNotBlockOverdueWriter(t *testing.T) {
 	s, v, _ := cleanupFixture(t, 1)
 	h, _ := v.Open(true)
 	_, err := h.Put(volume.Key{Bucket: volume.ID{11}, Object: volume.ObjectID{1}}, []byte("delete"), volume.Options{})
@@ -323,34 +353,18 @@ func TestCleanupQueuesOverdueWriterWithoutNodeLock(t *testing.T) {
 	s.cleanupLast = time.Now().Add(-2 * cleanupMaxWait)
 	done := make(chan bool, 1)
 	go func() { done <- s.reclaimBucketStep() }()
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		probe, acquired, err := v.TryOpen(false)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !acquired {
-			break
-		}
-		probe.Close()
-		if time.Now().After(deadline) {
-			t.Fatal("overdue writer never queued behind background reader")
-		}
-		runtime.Gosched()
-	}
-	if !s.opMu.TryLock() {
-		t.Fatal("queued volume writer holds node admission")
-	}
-	s.opMu.Unlock()
-	busy.Close()
 	select {
 	case worked := <-done:
 		if !worked {
 			t.Fatal("queued writer did not progress")
 		}
 	case <-time.After(5 * time.Second):
-		t.Fatal("queued writer did not finish")
+		t.Fatal("idle reader blocked overdue cleanup")
 	}
+	if !s.opMu.TryLock() {
+		t.Fatal("completed cleanup retained node admission")
+	}
+	s.opMu.Unlock()
 }
 
 func TestCleanupFailureCannotCompleteJob(t *testing.T) {

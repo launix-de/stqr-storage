@@ -23,19 +23,16 @@ func TestUsageSnapshotIsNonblockingAndNeverBootstraps(t *testing.T) {
 	if err = v.SetOwnershipFilter(1, func(Key, bool) bool { return true }); err != nil {
 		t.Fatal(err)
 	}
-	h, err := v.Open(true)
-	if err != nil {
-		t.Fatal(err)
-	}
+	v.mu.Lock()
 	if _, err = v.TryUsageSnapshot(1); !errors.Is(err, ErrBusy) {
-		h.Close()
+		v.mu.Unlock()
 		t.Fatal("snapshot queued for volume", err)
 	}
 	if err = v.TryRefreshGuaranteedReserve(1, func([]BucketStorage) uint64 { return 0 }); !errors.Is(err, ErrBusy) {
-		h.Close()
+		v.mu.Unlock()
 		t.Fatal(err)
 	}
-	h.Close()
+	v.mu.Unlock()
 	if _, err = v.TryUsageSnapshot(2); !errors.Is(err, ErrAccountingNotReady) {
 		t.Fatal("stale ownership silently accepted", err)
 	}

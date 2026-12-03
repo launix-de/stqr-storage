@@ -5,8 +5,10 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"github.com/launix-de/stqr-storage/internal/memorybudget"
 	"net/http"
 	"net/url"
+	"runtime"
 	"sync"
 	"time"
 
@@ -80,8 +82,9 @@ func (s *Server) nodeHello(m client.Message, ws *wsSession, p principal) ([]byte
 }
 
 type peerReply struct {
-	body []byte
-	err  error
+	body    []byte
+	err     error
+	release func() // owns incoming frame credits until decode/use completes
 }
 type peerPending struct {
 	opcode uint16
@@ -91,24 +94,23 @@ type peerPending struct {
 // peerConnection is transport infrastructure. Losing it does not change
 // membership, ownership, generation, coordinator or required replica counts.
 type peerConnection struct {
-	server          *Server
-	conn            *websocket.Conn
-	ctx             context.Context
-	cancel          context.CancelFunc
-	once            sync.Once
-	mu              sync.Mutex
-	pending         map[client.ID]peerPending
-	outgoing        chan client.Message
-	pushes          chan client.Message
-	Node            client.ID
-	Boot            client.ID
-	Membership      client.Membership
-	Capabilities    uint64
-	Profile         protocolProfile
-	incoming        chan client.Message
-	controlIncoming chan client.Message
-	leaseIncoming   chan client.Message
-	ready           chan struct{}
+	server       *Server
+	memory       *wsSession
+	baseline     *memorybudget.Credit
+	loops        sync.WaitGroup
+	conn         *websocket.Conn
+	ctx          context.Context
+	cancel       context.CancelFunc
+	once         sync.Once
+	mu           sync.Mutex
+	pending      map[client.ID]peerPending
+	pushes       chan client.Message
+	Node         client.ID
+	Boot         client.ID
+	Membership   client.Membership
+	Capabilities uint64
+	Profile      protocolProfile
+	ready        chan struct{}
 }
 
 func (s *Server) dialPeer(ctx context.Context, address string, expected client.ID) (*peerConnection, error) {
@@ -133,6 +135,20 @@ func (s *Server) dialPeer(ctx context.Context, address string, expected client.I
 	headers := http.Header{"Authorization": []string{"Basic " + base64.StdEncoding.EncodeToString([]byte("node-"+node.String()+":"+token))}}
 	headers.Set(compatibilityHeader, profileHeader(s.protocolVersion()))
 	dialer := websocket.Dialer{Subprotocols: []string{"stqr.v2", "stqr.v1"}, HandshakeTimeout: 10 * time.Second, EnableCompression: false}
+	lifetime, cancel := context.WithCancel(s.ctx)
+	memory := &wsSession{server: s, ctx: lifetime, done: make(chan struct{}), responses: make(chan []byte, sendQueueCapacity)}
+	baseline, available := memory.reserveControlMemory(16 << 10)
+	if !available {
+		cancel()
+		return nil, client.ErrWouldBlock
+	}
+	connected := false
+	defer func() {
+		if !connected {
+			cancel()
+			baseline.Release()
+		}
+	}()
 	conn, response, err := dialer.DialContext(ctx, u.String(), headers)
 	if err != nil {
 		if response != nil {
@@ -147,23 +163,26 @@ func (s *Server) dialPeer(ctx context.Context, address string, expected client.I
 		return nil, err
 	}
 	conn.SetReadLimit(client.MaxMessage)
-	lifetime, cancel := context.WithCancel(s.ctx)
-	p := &peerConnection{server: s, conn: conn, ctx: lifetime, cancel: cancel, pending: map[client.ID]peerPending{}, outgoing: make(chan client.Message, sendQueueCapacity), pushes: make(chan client.Message, 64), incoming: make(chan client.Message, receiveQueueCapacity), ready: make(chan struct{})}
-	p.controlIncoming = make(chan client.Message, receiveQueueCapacity)
-	p.leaseIncoming = make(chan client.Message, receiveQueueCapacity)
+	p := &peerConnection{server: s, memory: memory, baseline: baseline, conn: conn, ctx: lifetime, cancel: cancel, pending: map[client.ID]peerPending{}, pushes: make(chan client.Message, 64), ready: make(chan struct{})}
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
 		p.close()
 		return nil, errors.New("server is stopping")
 	}
-	s.workers.Add(5)
+	s.workers.Add(4)
 	s.mu.Unlock()
-	go func() { defer s.workers.Done(); p.writeLoop() }()
-	go func() { defer s.workers.Done(); p.readLoop() }()
-	go func() { defer s.workers.Done(); p.requestLoop() }()
-	go func() { defer s.workers.Done(); p.controlRequestLoop() }()
-	go func() { defer s.workers.Done(); p.dispatchRequestQueue(p.leaseIncoming) }()
+	connected = true
+	p.loops.Add(3)
+	go func() {
+		defer s.workers.Done()
+		p.loops.Wait()
+		p.memory.releaseRemainingInputMemory()
+		p.baseline.Release()
+	}()
+	go func() { defer p.loops.Done(); defer s.workers.Done(); p.writeLoop() }()
+	go func() { defer p.loops.Done(); defer s.workers.Done(); p.readLoop() }()
+	go func() { defer p.loops.Done(); defer s.workers.Done(); p.requestLoop() }()
 	success := false
 	defer func() {
 		if !success {
@@ -244,8 +263,15 @@ func (s *Server) dialPeer(ctx context.Context, address string, expected client.I
 }
 func (p *peerConnection) close() {
 	p.once.Do(func() {
+		// Publish transport cancellation before closing its memory owner. A
+		// waiting request must not confuse disconnect with budget pressure.
 		p.cancel()
-		p.conn.Close()
+		if p.memory != nil {
+			p.memory.closeMemoryAdmission()
+		}
+		if p.conn != nil {
+			p.conn.Close()
+		}
 		p.mu.Lock()
 		defer p.mu.Unlock()
 		for id, pending := range p.pending {
@@ -263,7 +289,26 @@ func (p *peerConnection) request(ctx context.Context, opcode uint16, body []byte
 	if len(body) > client.MaxMessage-20 {
 		return nil, client.ErrProtocol
 	}
-	body = append([]byte(nil), body...)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := p.ctx.Err(); err != nil {
+		return nil, err
+	}
+	if p.memory == nil {
+		return nil, client.ErrProtocol
+	}
+	credit, ok := p.memory.reserveControlMemory(256)
+	if !ok {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if err := p.ctx.Err(); err != nil {
+			return nil, err
+		}
+		return nil, client.ErrWouldBlock
+	}
+	defer credit.Release()
 	id := client.NewRequestID()
 	pending := peerPending{opcode: opcode, result: make(chan peerReply, 1)}
 	p.mu.Lock()
@@ -271,38 +316,52 @@ func (p *peerConnection) request(ctx context.Context, opcode uint16, body []byte
 		p.mu.Unlock()
 		return nil, p.ctx.Err()
 	}
-	if len(p.pending) >= receiveQueueCapacity {
-		p.mu.Unlock()
-		return nil, client.ErrWouldBlock
-	}
 	p.pending[id] = pending
 	p.mu.Unlock()
-	defer func() { p.mu.Lock(); delete(p.pending, id); p.mu.Unlock() }()
-	select {
-	case p.outgoing <- client.Message{Kind: client.Request, Opcode: opcode, ID: id, Body: body}:
-	case <-p.ctx.Done():
-		return nil, p.ctx.Err()
-	default:
-		return nil, client.ErrWouldBlock
+	defer func() {
+		p.mu.Lock()
+		delete(p.pending, id)
+		select {
+		case reply := <-pending.result:
+			if reply.release != nil {
+				reply.release()
+			}
+		default:
+		}
+		p.mu.Unlock()
+	}()
+	if err := p.queueMessage(ctx, client.Message{Kind: client.Request, Opcode: opcode, ID: id, Body: body}); err != nil {
+		return nil, err
 	}
 	select {
 	case result := <-pending.result:
-		return result.body, result.err
+		return finishPeerReply(result)
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	case <-p.ctx.Done():
 		return nil, p.ctx.Err()
 	}
 }
+func (p *peerConnection) queueMessage(ctx context.Context, m client.Message) error {
+	if p.memory != nil {
+		return p.memory.queueMessage(ctx, m)
+	}
+	return client.ErrProtocol
+}
+func (p *peerConnection) tryQueueMessage(m client.Message) bool {
+	return p.memory != nil && p.memory.tryQueueMessage(m)
+}
 func (p *peerConnection) writeLoop() {
-	defer p.close()
+	defer func() { p.close(); p.memory.releaseQueuedOutputMemory() }()
 	for {
 		select {
 		case <-p.ctx.Done():
 			return
-		case m := <-p.outgoing:
+		case wire := <-p.memory.responses:
 			p.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-			if p.conn.WriteMessage(websocket.BinaryMessage, client.EncodeMessage(m)) != nil {
+			err := p.conn.WriteMessage(websocket.BinaryMessage, wire)
+			p.memory.releaseOutputMemory(wire)
+			if err != nil {
 				return
 			}
 		}
@@ -311,41 +370,49 @@ func (p *peerConnection) writeLoop() {
 func (p *peerConnection) readLoop() {
 	defer p.close()
 	for {
-		kind, b, err := p.conn.ReadMessage()
+		kind, reader, err := p.conn.NextReader()
 		if err != nil || kind != websocket.BinaryMessage {
 			return
 		}
-		m, err := client.DecodeMessage(b)
+		m, buffer, err := p.memory.readMemoryMessage(reader)
+		if errors.Is(err, errTransportMemory) {
+			if m.Kind == client.Request {
+				if !p.tryQueueMessage(client.Message{Kind: client.Response, Opcode: m.Opcode, ID: m.ID, Body: client.ResponseBody(503, nil, "peer memory budget busy; retry")}) {
+					return
+				}
+				continue
+			}
+			return // a missing reply cannot be replaced with invented data or success
+		}
 		if err != nil {
 			return
 		}
 		switch m.Kind {
 		case client.Response:
+			release := buffer.detachRelease()
 			p.mu.Lock()
 			pending, ok := p.pending[m.ID]
 			if ok {
 				delete(p.pending, m.ID)
+				reply := decodePeerReplyMode(m, pending.opcode, false)
+				reply.release = release
+				pending.result <- reply
 			}
 			p.mu.Unlock()
 			if !ok {
-				continue
+				release()
 			}
-			pending.result <- decodePeerReply(m, pending.opcode)
 		case client.Request, client.FireAndForget:
-			queue := p.incoming
-			if isLeaseCoordinatorRequest(m) {
-				queue = p.leaseIncoming
-			} else if isControlPeerRequest(m) {
-				queue = p.controlIncoming
-			}
-			select {
-			case queue <- m:
-			case <-p.ctx.Done():
+			if !p.memory.retainInputMemory(m, buffer) {
 				return
-			default:
+			}
+			if !p.memory.enqueueRequest(m) {
 				return
 			}
 		case client.Push:
+			if !p.memory.retainInputMemory(m, buffer) {
+				return
+			}
 			select {
 			case p.pushes <- m:
 			case <-p.ctx.Done():
@@ -354,17 +421,49 @@ func (p *peerConnection) readLoop() {
 				return
 			}
 		default:
+			buffer.release()
 			return
 		}
 	}
 }
+
+// nextPush is the caller-owned compatibility adapter. Daemon consumers use
+// nextPushOwned and deterministically release the source after copying it.
 func (p *peerConnection) nextPush(ctx context.Context) (client.Message, error) {
+	m, release, err := p.nextPushOwned(ctx)
+	if err != nil {
+		return client.Message{}, err
+	}
+	if len(m.Body) == 0 {
+		release()
+	} else {
+		runtime.AddCleanup(&m.Body[0], releasePeerFrame, release)
+	}
+	return m, nil
+}
+
+func (p *peerConnection) nextPushOwned(ctx context.Context) (client.Message, func(), error) {
+	if err := p.ctx.Err(); err != nil {
+		return client.Message{}, nil, err
+	}
 	select {
 	case m := <-p.pushes:
-		return m, nil
+		if err := p.ctx.Err(); err != nil {
+			if p.memory != nil {
+				p.memory.releaseInputMemory(m)
+			}
+			return client.Message{}, nil, err
+		}
+		release := func() {}
+		if p.memory != nil {
+			if done := p.memory.detachInputMemory(m); done != nil {
+				release = done
+			}
+		}
+		return m, release, nil
 	case <-ctx.Done():
-		return client.Message{}, ctx.Err()
+		return client.Message{}, nil, ctx.Err()
 	case <-p.ctx.Done():
-		return client.Message{}, p.ctx.Err()
+		return client.Message{}, nil, p.ctx.Err()
 	}
 }

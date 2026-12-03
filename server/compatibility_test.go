@@ -57,19 +57,27 @@ func TestCompatibilityHeaderValidation(t *testing.T) {
 // cannot evade the receiving-side check by sending a frame directly.
 func uncheckedVersionRequest(t *testing.T, p *peerConnection, op uint16) error {
 	t.Helper()
+	credit, ok := p.memory.reserveControlMemory(256)
+	if !ok {
+		t.Fatal("pending request memory unavailable")
+	}
+	defer credit.Release()
 	id := client.NewRequestID()
 	pending := peerPending{opcode: op, result: make(chan peerReply, 1)}
 	p.mu.Lock()
 	p.pending[id] = pending
 	p.mu.Unlock()
 	defer func() { p.mu.Lock(); delete(p.pending, id); p.mu.Unlock() }()
-	select {
-	case p.outgoing <- client.Message{Kind: client.Request, Opcode: op, ID: id}:
-	case <-time.After(time.Second):
-		t.Fatal("enqueue blocked")
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := p.queueMessage(ctx, client.Message{Kind: client.Request, Opcode: op, ID: id}); err != nil {
+		t.Fatal("enqueue blocked", err)
 	}
 	select {
 	case reply := <-pending.result:
+		if reply.release != nil {
+			defer reply.release()
+		}
 		return reply.err
 	case <-time.After(3 * time.Second):
 		t.Fatal("reply blocked")

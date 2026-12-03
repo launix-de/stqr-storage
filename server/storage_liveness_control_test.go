@@ -2,45 +2,102 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"errors"
-	"github.com/launix-de/stqr-storage/volume"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/launix-de/stqr-storage/volume"
 )
 
-// This regression uses only APIs present on master so it can also serve as a
-// negative control when transplanted unchanged onto the base revision.
+// A contended usage scalar waits bucket-locally after releasing the complete
+// admission mask. The same wait must leave unrelated storage work live and
+// honor cancellation without consuming input or publishing an object.
 func TestStorageLivenessBusyUsageDoesNotHoldNodeAdmission(t *testing.T) {
-	s, a, b, _, _ := parallelAdmissionFixture(t, false, "logical", 128)
+	s, a, b, va, _ := parallelAdmissionFixture(t, false, "logical", 128)
+	actor := quotaPrincipal(t, s)
+	key := volume.Key{Bucket: a.ID(), Object: volume.ObjectID{2}}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	payload := bytes.NewReader([]byte("blocked"))
+	before := va.IOStats()
 	a.usage.mu.Lock()
+	locked := true
+	defer func() {
+		if locked {
+			a.usage.mu.Unlock()
+		}
+	}()
 	first := make(chan error, 1)
 	go func() {
-		_, err := a.Put(context.Background(), quotaPrincipal(t, s), volume.ObjectID{2}, []byte("blocked"), parallelOpts())
+		_, err := a.PutReader(ctx, actor, key.Object, payload, 7, parallelOpts())
 		first <- err
 	}()
+	// Observe the actual off-admission wait, rather than a scheduling delay or
+	// the obsolete contract that a transient mutex miss must immediately fail.
+	stack := make([]byte, 1<<20)
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		n := runtime.Stack(stack, true)
+		if strings.Contains(string(stack[:n]), "(*usageAdmissionWait).wait(") {
+			break
+		}
+		select {
+		case err := <-first:
+			t.Fatal("contention escaped before its local wait", err)
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("usage request never reached its cancellable wait")
+		}
+		runtime.Gosched()
+	}
+	assertObjectStripeFree(t, key, true)
+	admission := make(chan error, 1)
+	go func() {
+		s.opMu.Lock()
+		s.opMu.Unlock()
+		admission <- nil
+	}()
+	awaitParallel(t, admission) // Brief unrelated control work may finish first.
+	independent := make(chan error, 1)
+	go func() {
+		_, err := b.Put(context.Background(), actor, volume.ObjectID{130}, []byte("ok"), parallelOpts())
+		independent <- err
+	}()
+	awaitParallel(t, independent) // While a.usage.mu is still held.
+	cancel()
 	select {
 	case err := <-first:
-		if statusOf(err) != 503 {
-			t.Fatal(err)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatal("usage wait lost cancellation", err)
 		}
 	case <-time.After(time.Second):
-		a.usage.mu.Unlock()
-		t.Fatal("busy bucket usage held global admission")
+		t.Fatal("cancellation waited for the held usage scalar")
+	}
+	if payload.Len() != 7 {
+		t.Fatal("cancelled admission consumed caller input")
 	}
 	a.usage.mu.Unlock()
-	if _, err := b.Put(context.Background(), quotaPrincipal(t, s), volume.ObjectID{130}, []byte("ok"), parallelOpts()); err != nil {
-		t.Fatal(err)
+	locked = false
+	if _, _, err := a.Get(context.Background(), actor, key.Object); !errors.Is(err, volume.ErrNotFound) {
+		t.Fatal("cancelled usage admission published an object", err)
+	}
+	if va.IOStats().SyncOps != before.SyncOps {
+		t.Fatal("usage wait requested durability")
 	}
 }
 
 func TestStorageLivenessBlockedVolumeMutationCancelsOutsideAdmission(t *testing.T) {
 	s, a, b, va, _ := parallelAdmissionFixture(t, false, "logical", 128)
-	h, err := va.Open(true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer h.Close()
+	// An idle handle no longer owns metadata admission. Pause an actual
+	// publication at its native admission hook to exercise cancellable waits.
+	barrier := holdNativeMetadata(t, s, va)
+	defer barrier.Close()
+	var err error
 	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 	defer cancel()
 	first := make(chan error, 1)

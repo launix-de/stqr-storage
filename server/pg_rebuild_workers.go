@@ -4,7 +4,6 @@ package server
 import (
 	"context"
 	"github.com/launix-de/stqr-storage/client"
-	"github.com/launix-de/stqr-storage/volume"
 	"log"
 	"runtime"
 	"time"
@@ -13,6 +12,7 @@ import (
 type pgRebuildWorker struct{ wake, stop chan struct{} }
 
 type pgRebuildCatalog struct {
+	memory    *pgCatalogMemory
 	groups    map[string][]BucketDescription
 	captured  time.Time
 	snapshots []client.StatsSnapshot
@@ -38,41 +38,10 @@ func (r *rangeManager) startPGWorkers() {
 			if s.joinPending() || s.shortStopping.Load() || s.clusterPaused() || s.forceFrozen() {
 				continue
 			}
-			now := time.Now()
-			catalog := &pgRebuildCatalog{groups: map[string][]BucketDescription{"": nil}, captured: now, seen: map[client.ID]time.Time{r.node: now}}
-			catalog.snapshots = []client.StatsSnapshot{s.CollectStats(client.StatsFilter{IncludeRanges: true})}
-			s.peerStatsMu.RLock()
-			for _, p := range s.peerStats {
-				if p.online && p.snapshot != nil && p.snapshot.BootID == p.connection.Boot && p.connection.Capabilities&client.CapabilityRangeHandoff != 0 {
-					catalog.snapshots = append(catalog.snapshots, *p.snapshot)
-					catalog.seen[p.snapshot.Node] = p.lastSeen
-				}
-			}
-			s.peerStatsMu.RUnlock()
-			policyPools := make(map[capacityPolicyPool]bool)
-			for _, d := range s.bucketSnapshots() {
-				if d.ID == systemBucket.String() || d.DeletionComplete || d.State == BucketDeleting {
-					continue
-				}
-				group := d.Policy.PlacementGroup
-				if group != "" {
-					members, _, err := s.pgMembers(d)
-					if err != nil || !hasControlNode(members, r.node) {
-						continue
-					}
-				}
-				catalog.groups[group] = append(catalog.groups[group], d)
-				policyPools[capacityPoolForPolicy(d.Policy)] = true
-				if d.DesiredPolicy != nil {
-					policyPools[capacityPoolForPolicy(*d.DesiredPolicy)] = true
-				}
-			}
-			knownVolumes := make(map[volume.ID]bool)
-			for _, snapshot := range catalog.snapshots {
-				for _, disk := range snapshot.Volumes {
-					knownVolumes[volume.ID(disk.ID)] = true
-				}
-			}
+			catalog, policyPools, knownVolumes, err := r.preparePGCatalog(time.Now())
+			if err != nil {
+				continue
+			} // Keep the last complete advisory image on pressure.
 			r.mu.Lock()
 			for group, state := range r.pgStates {
 				if state.Active != nil {
@@ -88,7 +57,7 @@ func (r *rangeManager) startPGWorkers() {
 				}
 			}
 			r.mu.Unlock()
-			r.pgCatalog.Store(catalog)
+			r.replacePGCatalog(catalog)
 			r.pgRuntime.workersMu.Lock()
 			if r.pgRuntime.workers == nil {
 				r.pgRuntime.workers = map[string]pgRebuildWorker{}
@@ -137,11 +106,14 @@ func (r *rangeManager) runPGWorker(group string, worker pgRebuildWorker) {
 		if s.joinPending() || s.shortStopping.Load() || s.clusterPaused() || s.forceFrozen() {
 			continue
 		}
-		catalog := r.pgCatalog.Load()
+		catalog, releaseCatalog := r.pinPGCatalog()
 		if catalog == nil {
+			releaseCatalog()
 			continue
 		}
 		descriptions := catalog.groups[group]
+		// Descriptions borrow immutable catalog metadata; plan construction
+		// below has no network wait. The eventual move owns its own proofs.
 		optional := false
 		plan, ok := r.pendingPGPlan(group)
 		if !ok {
@@ -161,6 +133,7 @@ func (r *rangeManager) runPGWorker(group string, worker pgRebuildWorker) {
 			plan, ok = r.planNextGroup(group, descriptions, maintenanceOnly)
 			targets = nil
 		}
+		releaseCatalog()
 		var err error
 		if ok {
 			if optional && !r.beginOptionalBalance(time.Now()) {
@@ -257,8 +230,7 @@ func (r *rangeManager) blocksGlobalLocked(claim controlClaim) bool {
 		if !r.active(t) {
 			continue
 		}
-		b, err := r.server.Bucket(newVolumeID(t.plan.Before.Bucket.String()))
-		if err != nil || b.Describe().Policy.PlacementGroup == "" || claim.Exclusion != nil || r.server.quotaClaimFreezesBucket(claim, t.plan.Before.Bucket) {
+		if claim.Exclusion != nil || r.server.quotaClaimFreezesBucket(claim, t.plan.Before.Bucket) {
 			return true
 		}
 	}

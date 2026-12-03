@@ -208,6 +208,10 @@ func (s *Server) executeClusterJoin(m client.Message, actor principal) ([]byte, 
 		if err != nil {
 			return nil, 500, err
 		}
+		if err = s.configureVolumeMemory(admin); err != nil {
+			_ = admin.Close()
+			return nil, statusOf(err), err
+		}
 		cluster, _ := parseID(next.ClusterID)
 		node, _ := parseID(next.Node.ID)
 		err = admin.Bind(cluster, node)

@@ -240,8 +240,14 @@ func (b *Bucket) inventoryAvailable(entries []client.RangeEntry) error {
 	s := b.server
 	for _, entry := range entries {
 		for _, loc := range entry.Locations {
-			if loc.Role == 0 && loc.Node == s.control.ledger.node && entry.Runtime != (client.ID{}) && !s.scopes.ramAvailable(b.ID(), volume.ObjectID(entry.Start), entry) {
-				return fail(503, "RAM inventory waits for runtime recovery")
+			if loc.Role == 0 && loc.Node == s.control.ledger.node && entry.Runtime != (client.ID{}) {
+				available, err := s.scopes.tryRAMAvailable(b.ID(), volume.ObjectID(entry.Start), entry)
+				if err != nil {
+					return err
+				}
+				if !available {
+					return fail(503, "RAM inventory waits for runtime recovery")
+				}
 			}
 		}
 	}

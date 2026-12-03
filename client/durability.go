@@ -168,6 +168,15 @@ func withAccepted(ctx context.Context, enabled bool) context.Context {
 // native operation. Legacy native requests keep their existing ACK contract;
 // requested acceptance requires negotiated support, including streaming bodies.
 func outgoingMutation(ctx context.Context, t *objectTransport, m Message, mutation bool, upload uploadFunc) (Message, bool, error) {
+	if encode, ok := ctx.Value(payloadEncodingKey{}).(func(Message, *objectTransport) (Message, error)); ok {
+		originalRef := append([]byte(nil), m.Body[:80]...)
+		var err error
+		m, err = encode(m, t)
+		if err != nil {
+			return m, false, err
+		}
+		copy(m.Body[:80], originalRef)
+	}
 	if mutation && ctx.Value(acceptedContextKey{}) == true {
 		if t.capabilities&CapabilityDurability == 0 || upload != nil && t.capabilities&CapabilityAcceptedStreams == 0 {
 			return m, false, &StatusError{Status: 426, Message: "peer cannot accept this write without an implicit durability fence"}

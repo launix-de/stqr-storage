@@ -193,7 +193,7 @@ class Workflows(unittest.TestCase):
 
     def test_proxy_dhcp_does_not_replace_dns_or_address_server(self):
         serve = load('serve')
-        config = serve.dnsmasq_config('192.0.2.10', 'eth0', '192.0.2.0/24', '/tmp/tftp', 8088)
+        config = serve.dnsmasq_config('192.0.2.10', 'eth0', '192.0.2.0/24', '/srv/tftp', 8088)
         self.assertIn('port=0\n', config)
         self.assertIn('dhcp-range=192.0.2.0,proxy,255.255.255.0', config)
         self.assertIn('tag:ipxe,http://192.0.2.10:8088/boot.ipxe', config)
@@ -204,7 +204,7 @@ class Workflows(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
     def test_injected_interface_rejected(self):
         with self.assertRaises(ValueError):
-            load('serve').dnsmasq_config('192.0.2.1', 'eth0\nport=53', '192.0.2.0/24', '/tmp/tftp', 8088)
+            load('serve').dnsmasq_config('192.0.2.1', 'eth0\nport=53', '192.0.2.0/24', '/srv/tftp', 8088)
     def test_boot_network_from_default_route(self):
         serve=load('serve')
         addresses=[{'addr_info':[{'scope':'global','local':'192.0.2.10','prefixlen':24}]}]
@@ -605,7 +605,7 @@ class NativePackaging(unittest.TestCase):
     def test_batch_guest_arguments_cannot_insert_commands(self):
         import common
         with patch.object(common,'guest') as guest:
-            common.guest_many('/private/disk.sock',[('upload','/tmp/file"\nshutdown','/etc/target')])
+            common.guest_many('/private/disk.sock',[('upload','/srv/file"\nshutdown','/etc/target')])
         text=guest.call_args.kwargs['input']
         self.assertEqual(text.count('\n'),1)
         self.assertIn('\\nshutdown',text)

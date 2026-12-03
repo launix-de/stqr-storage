@@ -86,11 +86,8 @@ func checkDaemonRangeHandoff(t *testing.T, source, target *daemonTestNode, bucke
 	if err := r.cancelBeforeFence(ctx, p, errors.New("test interrupts bulk offer")); err == nil {
 		t.Fatal("expected interrupted offer")
 	}
-	for i := 0; i < 8; i++ {
-		if err := target.node.scopes.collectAbortedImports(); err != nil {
-			t.Fatal(err)
-		}
-	}
+	// A successful peer ABORT must have reclaimed the target before its ACK,
+	// without relying on an idle maintenance tick or foreground retry timing.
 	h, err := destination.Open(false)
 	if err != nil {
 		t.Fatal(err)

@@ -157,10 +157,15 @@ func (l *quotaLedger) balanceLocked(bucket, epoch client.ID, checkpoint, base ui
 }
 
 // debit receives the current locally spendable allowance from admission, not a
-// stale heartbeat. opMu must remain held from computing it through this append.
+// stale heartbeat. The donor retains the coherent ledger cut through append.
 func (l *quotaLedger) debit(g quotaGrant, available uint64) (quotaGrant, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	return l.debitLocked(g, available)
+}
+
+// debitLocked requires l.mu, including the preceding allowance/usage cut.
+func (l *quotaLedger) debitLocked(g quotaGrant, available uint64) (quotaGrant, error) {
 	if !validQuotaGrant(g) || g.Source != l.node || g.Debit != (client.Proof{}) {
 		return quotaGrant{}, client.ErrProtocol
 	}

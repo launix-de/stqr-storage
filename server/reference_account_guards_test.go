@@ -10,7 +10,6 @@ import (
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
 	"net/http/httptest"
-	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -189,30 +188,19 @@ func TestReferenceQueuedActorCannotPublishAfterUserDeleteOrEqualFieldsRecreate(t
 			entries = append(entries, objectReferenceEntry{object: volume.ObjectID{0xfd}, proof: [32]byte{1}, account: uid})
 			next := encodeObjectReferences(entries, f.b.ID())
 			key := volume.Key{Bucket: f.b.ID(), Object: volume.ObjectID(client.ObjectReferenceRootID())}
-			release := f.s.replicas.lock(key)
-			defer func() {
-				if release != nil {
-					release()
-				}
-			}()
+			// This queued request has captured its original authenticated
+			// identity, but has not entered the complete storage mask yet.
+			// Holding a real object stripe while synchronously deleting its
+			// bucket would impose an impossible lock order on shared masks.
+			ready, proceed := make(chan struct{}), make(chan struct{})
 			result := make(chan error, 1)
 			go func() {
+				close(ready)
+				<-proceed
 				_, e := f.b.CAS(context.Background(), actor, key.Object, 0, raw, next, volume.Options{Accepted: true, WholeObject: true, RequestID: volume.ID(client.NewRequestID())})
 				result <- e
 			}()
-			deadline := time.Now().Add(3 * time.Second)
-			for {
-				f.s.replicas.mu.Lock()
-				waiting := f.s.replicas.locks[key] != nil && f.s.replicas.locks[key].refs == 2
-				f.s.replicas.mu.Unlock()
-				if waiting {
-					break
-				}
-				if time.Now().After(deadline) {
-					t.Fatal("CAS did not reach key barrier")
-				}
-				runtime.Gosched()
-			}
+			<-ready
 			body := client.Encoder{}
 			body.ID(client.ID(uid))
 			_, status, e := f.s.executeUsers(client.Message{Kind: client.Request, Opcode: client.UserDelete, ID: client.NewRequestID(), Body: body.B}, f.p)
@@ -232,8 +220,7 @@ func TestReferenceQueuedActorCannotPublishAfterUserDeleteOrEqualFieldsRecreate(t
 			if actor.connection.invalid.Load() {
 				t.Fatal("fixture accidentally tested only socket invalidation")
 			}
-			release()
-			release = nil
+			close(proceed)
 			select {
 			case e := <-result:
 				if !errors.Is(e, ErrBucketForbidden) {
@@ -365,8 +352,6 @@ func TestReferencePruneGuardRejectsExactPendingReplicaBeforePublication(t *testi
 	actor.internalCoordination = true
 	id := volume.ID(client.NewRequestID())
 	binding := volume.ReplicaBinding{Epoch: 1, Sequence: 1, SetHash: [32]byte{1}}
-	release := f.s.replicas.lock(key)
-	defer release()
 	f.s.opMu.Lock()
 	h, err := f.v.Open(true)
 	if err != nil {

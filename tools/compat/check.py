@@ -60,7 +60,7 @@ def check(ref, current, reports):
     report = reports / (commit + "-" + hashlib.sha256(ref.encode()).hexdigest()[:12])
     report.mkdir(parents=True, exist_ok=True)
     print(f"Checking {ref} ({commit})", flush=True)
-    with tempfile.TemporaryDirectory(prefix="stqr-format-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="stqr-format-", dir=reports) as tmp:
         tmp = Path(tmp)
         source = tmp / "old"
         source.mkdir()
@@ -108,7 +108,7 @@ def main():
         parser.error("no tags found: create the first format checkpoint; an empty compatibility matrix must not pass")
     reports = args.reports.resolve()
     reports.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="stqr-format-reader-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="stqr-format-reader-", dir=reports) as tmp:
         current = Path(tmp) / "reader.test"
         build(ROOT, current, reports / "build-reader.log")
         results = []

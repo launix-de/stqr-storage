@@ -15,7 +15,7 @@ import (
 
 // referenceCoordination contains only running/waiting requests, never object
 // metadata or cached ownership. The registry mutex covers lifetimes only;
-// storage work holds one bucket gate. Ordinary volume/replica locks still apply. A gate
+// batching election holds one bucket gate only until followers are selected. A gate
 // disappears when its last holder/waiter leaves; cancellation is not a release
 // of a durable object pin. The volume lock and ordinary CAS remain authoritative.
 type referenceCoordination struct {
@@ -217,20 +217,7 @@ func (s *Server) executeObjectReferenceHeld(ctx context.Context, m client.Messag
 	if !held && accepted && (action == 0 || action == 1) {
 		return s.combineObjectReference(ctx, m, ws, p, op.bucket.ID(), token)
 	}
-	if !held {
-		release, err := s.referenceCoordination.acquire(ctx, op.bucket.ID())
-		if err != nil {
-			return nil, err
-		}
-		defer release()
-		// Placement epochs, maintenance and permissions may change while a
-		// request waits. Reparse before touching the root, then retain the
-		// ordinary read/CAS loop so external object writers cannot be lost.
-		op, _, err = s.parseObject(m, ws, p)
-		if err != nil {
-			return nil, err
-		}
-	}
+
 	if _, err = op.bucket.authorize(p, BucketRead); err != nil {
 		return nil, err
 	}
@@ -278,9 +265,12 @@ func (s *Server) executeObjectReferenceHeld(ctx context.Context, m client.Messag
 	internal.frontendPermission = BucketRead
 	internal.referenceAuth = stamp
 	if action == 8 {
-		s.opMu.Lock()
+		admission, e := acquireObjectAdmission(ctx, op.bucket, internal, op.object, volume.ID{}, false, nil)
+		if e != nil {
+			return nil, e
+		}
 		safe := s.canReclaimDependencyAnchors(op.bucket.ID())
-		s.opMu.Unlock()
+		admission.Close()
 		if safe {
 			return []byte{1}, nil
 		}

@@ -47,7 +47,7 @@ func (u *bucketUsage) invalidate() { u.valid = false; u.changeSerial++ }
 func (b *Bucket) observedCOWLogicalUsage() (uint64, error) {
 	u := &b.usage
 	if !u.mu.TryLock() {
-		return 0, fail(503, "bucket logical usage is being updated")
+		return 0, &usageAdmissionWait{bucket: b}
 	}
 	defer u.mu.Unlock()
 	placement, revision := b.usageStamp()
@@ -88,7 +88,7 @@ func (b *Bucket) observedLogicalUsageMode(bootstrap bool) (uint64, error) {
 	}
 	u := &b.usage
 	if !u.mu.TryLock() {
-		return 0, fail(503, "bucket logical usage is busy")
+		return 0, &usageAdmissionWait{bucket: b}
 	}
 	defer u.mu.Unlock()
 	placement, revision := b.usageStamp()
@@ -218,11 +218,17 @@ func (b *Bucket) updateUsage(old, next uint64, repeated bool, err error) {
 	u := &b.usage
 	u.changeSerial++
 	if err != nil {
+		var published interface{ MayHavePublished() bool }
+		if errors.As(err, &published) && published.MayHavePublished() {
+			u.invalidate()
+			return
+		}
+
 		// Rejected preconditions/capacity do not change logical lengths.
 		// Immutable create-if-absent probes and capacity handoff retries are
 		// common; invalidating here turns each retry into a full bucket scan.
 		// Ambiguous backend errors still invalidate the count conservatively.
-		if !errors.Is(err, volume.ErrPrecondition) &&
+		if !errors.Is(err, volume.ErrPrecondition) && !errors.Is(err, volume.ErrBusy) &&
 			!(errors.Is(err, volume.ErrFull) && !errors.Is(err, volume.ErrRecovery)) {
 			u.invalidate()
 		}
@@ -251,10 +257,11 @@ func (b *Bucket) pinnedLogicalUsage() (uint64, bool, error) {
 }
 func (b *Bucket) pinnedLogicalUsageReady() (uint64, bool, error) {
 	s := b.server
-	if len(b.storageDescription().ClonePeers) != 0 {
-		return 0, false, nil
-	}
+	inherited := len(b.storageDescription().ClonePeers) != 0
 	if s.controller == nil {
+		if inherited {
+			return 0, false, nil
+		}
 		stores := b.volumesFor(b.storageDescription())
 		if len(stores) != 1 {
 			return 0, false, nil
@@ -271,7 +278,7 @@ func (b *Bucket) pinnedLogicalUsageReady() (uint64, bool, error) {
 		return 0, true, nil
 	}
 	placement := s.placement.Load()
-	if placement == nil {
+	if placement == nil || s.control == nil || s.control.ledger == nil {
 		return 0, false, nil
 	}
 	entries := placement.bucketEntries(client.ID(b.ID()))
@@ -279,6 +286,17 @@ func (b *Bucket) pinnedLogicalUsageReady() (uint64, bool, error) {
 		return 0, true, err
 	}
 	if len(entries) == 0 {
+		return 0, false, nil
+	}
+	// Logical usage counts only the child's local primary ranges, including
+	// inherited objects (cowReadGraphPage's local filter uses the first owner).
+	// A complete stable foreign-primary map therefore proves zero even when
+	// local replicas or ancestor payloads exist. It says nothing about absence
+	// or availability of those objects on their owners.
+	if stableForeignPrimaryCoverage(entries, s.control.ledger.node) {
+		return 0, true, nil
+	}
+	if inherited {
 		return 0, false, nil
 	}
 	for _, entry := range entries {
@@ -324,6 +342,44 @@ func (b *Bucket) pinnedLogicalUsageReady() (uint64, bool, error) {
 		return 0, true, fail(503, "bucket ownership changed during usage measurement")
 	}
 	return total, true, nil
+}
+
+// buildPlacement already validates complete committed maps. Check coverage
+// defensively here too: an absent, partial, held or malformed map is unknown,
+// never a proof of zero. No ancestor/native metadata is needed for this proof.
+func stableForeignPrimaryCoverage(entries []client.RangeEntry, local client.ID) bool {
+	if local == (client.ID{}) || len(entries) == 0 {
+		return false
+	}
+	var expected client.ObjectID
+	toEnd := false
+	for _, entry := range entries {
+		if toEnd || entry.Start != expected || entry.State != 0 || entry.PolicyVersion == 0 || entry.OwnerEpoch == 0 || len(entry.Locations) == 0 || len(entry.Locations) > 256 {
+			return false
+		}
+		first := entry.Locations[0]
+		if first.Role != 0 || first.Node == (client.ID{}) || first.Node == local {
+			return false
+		}
+		primaries := 0
+		for _, loc := range entry.Locations {
+			if loc.Node == (client.ID{}) || loc.Role > 4 || loc.Class > 3 {
+				return false
+			}
+			if loc.Role == 0 {
+				primaries++
+			}
+		}
+		if primaries != 1 {
+			return false
+		}
+		var err error
+		expected, toEnd, err = client.RangeEnd(entry.Start, entry.PrefixBits)
+		if err != nil {
+			return false
+		}
+	}
+	return toEnd
 }
 
 // Prefix bootstrap excludes publishers only in this namespace. The mutex is
@@ -521,7 +577,12 @@ func (b *Bucket) scheduleLogicalUsageBootstrapLocked() {
 		// never throw away a completed census merely because another bucket
 		// was publishing at that instant.
 		for err == nil && ctx.Err() == nil {
-			if s.opMu.TryLock() {
+			admission, admitErr := acquireObjectAdmission(ctx, b, principal{cowInternal: true}, volume.ObjectID{}, volume.ID{}, false, nil)
+			if admitErr != nil {
+				err = admitErr
+				break
+			}
+			{
 				if u.mu.TryLock() {
 					after, afterRevision := b.usageStamp()
 					afterScope, scopeErr := b.currentLogicalUsageScope()
@@ -530,10 +591,10 @@ func (b *Bucket) scheduleLogicalUsageBootstrapLocked() {
 						u.scope, u.scopeKnown = scope, true
 					}
 					u.mu.Unlock()
-					s.opMu.Unlock()
+					admission.Close()
 					break
 				}
-				s.opMu.Unlock()
+				admission.Close()
 			}
 			select {
 			case <-ctx.Done():

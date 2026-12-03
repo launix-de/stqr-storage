@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/launix-de/stqr-storage/client"
+	"github.com/launix-de/stqr-storage/internal/stripelock"
 	"github.com/launix-de/stqr-storage/volume"
 )
 
@@ -72,7 +73,59 @@ func (s *Server) requireAdmin(p principal) error {
 
 // Called with opMu held through registration: a grant/account change cannot
 // slip between validation and insertion into the live socket registry.
+// connectionIdentityReadMask resolves only a provisional namespace. Guarded
+// authorization resolves it again; a name ABA cannot change the covered ID.
+func (s *Server) connectionIdentityReadMask(r *http.Request, p principal) (stripelock.Set, error) {
+	var actor, bucket volume.ID
+	var err error
+	if !p.ClusterPeer {
+		actor, err = parseID(p.User.ID)
+		if err != nil {
+			return stripelock.Set{}, ErrBucketForbidden
+		}
+	}
+	if raw := r.Header.Get(client.BucketHeader); raw != "" {
+		bucket, err = s.connectionBucketID(raw)
+		if err != nil {
+			return stripelock.Set{}, err
+		}
+	}
+	return systemIdentityReadMask(actor, bucket, volume.ID(p.frontendIssuer)), nil
+}
+
+// Compatibility wrapper protects the authorization cut only. The transport's
+// final revalidation and wsMu insertion MUST retain the same explicit guard.
 func (s *Server) authorizeConnection(r *http.Request, p principal, allowUnboundFormat bool) (*connectionAuthorization, principal, error) {
+	mask, err := s.connectionIdentityReadMask(r, p)
+	if err != nil {
+		return nil, p, err
+	}
+	guard := stripelock.Acquire(mask)
+	defer guard.Close()
+	return s.authorizeConnectionGuarded(r, p, allowUnboundFormat, guard)
+}
+func (s *Server) authorizeConnectionGuarded(r *http.Request, p principal, allowUnboundFormat bool, guard *stripelock.Guard) (*connectionAuthorization, principal, error) {
+	if guard == nil {
+		return nil, p, volume.ErrPrecondition
+	}
+	if p.frontendIssuer != (client.ID{}) {
+		if !guard.Covers(stripelock.Identity(p.frontendIssuer[:]), false) {
+			return nil, p, volume.ErrPrecondition
+		}
+		if p.frontendPermission != 0 {
+			view := s.currentSystem.Load()
+			if view == nil || !hasControlNode(membershipIDs(view.manifest.Membership), p.frontendIssuer) {
+				return nil, p, ErrBucketForbidden
+			}
+		}
+	}
+	if !p.ClusterPeer {
+		var err error
+		p, err = s.revalidateAuthenticationGuarded(p, guard)
+		if err != nil {
+			return nil, p, err
+		}
+	}
 	auth := &connectionAuthorization{}
 	if p.ClusterPeer {
 		if !p.isPeer() {
@@ -109,6 +162,9 @@ func (s *Server) authorizeConnection(r *http.Request, p principal, allowUnboundF
 		id, err := s.connectionBucketID(raw)
 		if err != nil {
 			return nil, p, err
+		}
+		if !guard.Covers(stripelock.Identity(id[:]), false) {
+			return nil, p, fail(503, "bucket identity changed during connection admission; retry")
 		}
 		if auth.clusterPeer || id == systemBucket {
 			return nil, p, ErrBucketForbidden
@@ -187,6 +243,16 @@ func (s *Server) invalidateUserConnections(id string) {
 	defer s.wsMu.Unlock()
 	for ws := range s.sockets {
 		if ws.principal.User.ID == id && ws.authorization != nil && !ws.authorization.clusterPeer {
+			ws.authorization.invalid.Store(true)
+			s.endRevokedSubscriptions(ws)
+		}
+	}
+}
+func (s *Server) invalidateUserFrontendConnections(id string) {
+	s.wsMu.Lock()
+	defer s.wsMu.Unlock()
+	for ws := range s.sockets {
+		if ws.principal.User.ID == id && ws.authorization != nil && !ws.authorization.clusterPeer && ws.authorization.frontendPermission != 0 {
 			ws.authorization.invalid.Store(true)
 			s.endRevokedSubscriptions(ws)
 		}

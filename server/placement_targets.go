@@ -280,7 +280,9 @@ func (r *rangeManager) buildPlacementTargetsAt(group string, descriptions []Buck
 	// it never lends another bucket's guarantee to this one.
 	type usageKey struct{ node, bucket client.ID }
 	usage := make(map[usageKey]uint64)
-	if catalog := r.pgCatalog.Load(); catalog != nil && len(fresh) == 0 {
+	catalog, releaseCatalog := r.pinPGCatalog()
+	defer releaseCatalog()
+	if catalog != nil && len(fresh) == 0 {
 		for _, snapshot := range catalog.snapshots {
 			for _, b := range snapshot.Buckets {
 				usage[usageKey{snapshot.Node, b.ID}] = b.AttributedPhysical

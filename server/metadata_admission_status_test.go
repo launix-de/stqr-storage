@@ -76,10 +76,7 @@ func TestMetadataAdmissionStatusRealObjectAndReferencePaths(t *testing.T) {
 	// The native attempt is an actual failed TryOpen, not an invented error.
 	// GET/STAT use the object ID; reference handling reads its ordinary root.
 	before := v.Stats()
-	hold, err := v.Open(true)
-	if err != nil {
-		t.Fatal(err)
-	}
+	hold := holdNativeMetadata(t, s, v)
 	defer hold.Close()
 	for _, target := range []volume.ObjectID{id, root} {
 		_, native, _, _, err := b.openSelectedReadAttempt(ctx, p, target, BucketRead)
@@ -104,10 +101,7 @@ func TestMetadataAdmissionStatusRealObjectAndReferencePaths(t *testing.T) {
 
 	// Current master consumes this signal locally for public reads/references.
 	// The fallback classification must not replace that wait with a client retry.
-	hold, err = v.Open(true)
-	if err != nil {
-		t.Fatal(err)
-	}
+	hold = holdNativeMetadata(t, s, v)
 	defer hold.Close()
 	ws.ctx = ctx
 	type reply struct {
@@ -186,7 +180,6 @@ func TestMetadataAdmissionStatusRealObjectAndReferencePaths(t *testing.T) {
 	if v.IOStats().SyncOps != after.IO.SyncOps {
 		t.Fatal("metadata wait requested persistence")
 	}
-
 }
 
 func TestMetadataAdmissionStatusWrappedIdentityAndOrdinaryBusy(t *testing.T) {
@@ -198,7 +191,12 @@ func TestMetadataAdmissionStatusWrappedIdentityAndOrdinaryBusy(t *testing.T) {
 			t.Fatalf("metadata contention lost retry semantics: %T %v", err, err)
 		}
 	}
-	if statusOf(volume.ErrBusy) != 409 {
-		t.Fatal("ordinary conflict was incorrectly reclassified as metadata contention")
+	// Native busy is retryable 503 but is not a metadata-wait capability.
+	var metadata *metadataAdmissionWait
+	if errors.As(volume.ErrBusy, &metadata) || statusOf(volume.ErrBusy) != 503 || objectStatus(volume.ErrBusy) != 503 {
+		t.Fatal("ordinary native busy became metadata admission", metadata)
+	}
+	if statusOf(ErrBucketConflict) != 409 || objectStatus(ErrBucketConflict) != 409 {
+		t.Fatal("logical bucket conflict lost its distinct status")
 	}
 }

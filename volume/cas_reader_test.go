@@ -147,8 +147,8 @@ func TestCASReaderRetainedAndLegacyFingerprints(t *testing.T) {
 	opts := Options{Accepted: true, WholeObject: true, RequestID: testID(982)}
 	probe := &casReaderProbe{reader: bytes.NewReader(next)}
 	info, err := h.CASReader(k, 0, old, probe, uint64(len(next)), opts)
-	if err != nil || !probe.hashed {
-		t.Fatal("retained receipt bypassed hash", probe.hashed, err)
+	if err != nil || probe.bytes != len(next) {
+		t.Fatal("retained receipt did not consume the exact payload", probe.bytes, err)
 	}
 	if _, err = h.CASReader(k, 0, old, bytes.NewReader(next), uint64(len(next)), opts); err != nil {
 		t.Fatal("exact replay failed", err)

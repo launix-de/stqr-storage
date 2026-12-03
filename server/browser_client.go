@@ -8,10 +8,14 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"fmt"
+	"github.com/launix-de/stqr-storage/internal/memorybudget"
+	"io"
 	"net/http"
 	"net/netip"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -250,6 +254,12 @@ func (s *Server) serveBucketTunnel(w http.ResponseWriter, r *http.Request, p pri
 	u.RawQuery = ""
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
+	_, tunnelCredit, err := s.reserveBucketTunnelMemory(ctx)
+	if err != nil {
+		httpError(w, 503, err)
+		return
+	}
+	defer tunnelCredit.Release()
 	name, password, release, err := s.browserTunnelCredentials(ctx, p, auth.bucketID.String(), r.Header.Get(client.FormatHeader))
 	if err != nil {
 		httpError(w, statusOf(err), err)
@@ -263,12 +273,12 @@ func (s *Server) serveBucketTunnel(w http.ResponseWriter, r *http.Request, p pri
 	headers.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(name+":"+password)))
 	dialer := websocket.Dialer{Subprotocols: []string{"stqr.v2"}, HandshakeTimeout: 15 * time.Second, EnableCompression: false}
 	upstream, response, err := dialer.DialContext(ctx, u.String(), headers)
+	if err != nil {
+		httpError(w, 503, bucketTunnelDialError(response))
+		return
+	}
 	if response != nil && response.Body != nil {
 		response.Body.Close()
-	}
-	if err != nil {
-		httpError(w, 503, errors.New("target bucket connection unavailable"))
-		return
 	}
 	defer upstream.Close()
 	upstream.SetReadLimit(client.MaxMessage)
@@ -280,17 +290,15 @@ func (s *Server) serveBucketTunnel(w http.ResponseWriter, r *http.Request, p pri
 	defer downstream.Close()
 	downstream.SetReadLimit(client.MaxMessage)
 	done := make(chan struct{}, 2)
+	var relays sync.WaitGroup
+	relays.Add(2)
+	defer func() { cancel(); upstream.Close(); downstream.Close(); relays.Wait() }()
 	relay := func(dst, src *websocket.Conn) {
+		defer relays.Done()
 		defer func() { done <- struct{}{} }()
-		for {
-			kind, data, err := src.ReadMessage()
-			if err != nil || kind != websocket.BinaryMessage {
-				return
-			}
-			if err = dst.WriteMessage(kind, data); err != nil {
-				return
-			}
-		}
+		// The shared tunnel credit was acquired before either socket or buffer.
+		buffer := make([]byte, bucketTunnelCopyBuffer)
+		_ = relayBucketMessages(dst, src, buffer)
 	}
 	go relay(upstream, downstream)
 	go relay(downstream, upstream)
@@ -325,4 +333,67 @@ func (s *Server) serveBucketTunnel(w http.ResponseWriter, r *http.Request, p pri
 			}
 		}
 	}
+}
+
+const bucketTunnelCopyBuffer = 64 << 10
+const bucketTunnelMemoryBytes = 32<<10 + 2*bucketTunnelCopyBuffer
+
+// One connection scope covers both relay directions, two websocket buffers and
+// their small goroutine/control descriptors. No per-frame payload is retained.
+func (s *Server) reserveBucketTunnelMemory(ctx context.Context) (*wsSession, *memorybudget.Credit, error) {
+	memory := &wsSession{server: s, ctx: ctx, done: make(chan struct{})}
+	credit, ok := memory.reserveMemory(bucketTunnelMemoryBytes)
+	if !ok {
+		return nil, nil, errTransportMemory
+	}
+	return memory, credit, nil
+}
+
+// Keep the relay opaque. In particular, do not finish an output message after
+// an input read error: closing the tunnel must preserve the incomplete-frame
+// failure instead of turning a truncated request into a complete short message.
+func relayBucketMessages(dst, src *websocket.Conn, buffer []byte) error {
+	if len(buffer) == 0 {
+		return client.ErrProtocol
+	}
+	for {
+		kind, reader, err := src.NextReader()
+		if err != nil {
+			return err
+		}
+		if kind != websocket.BinaryMessage {
+			return client.ErrProtocol
+		}
+		if err = dst.SetWriteDeadline(time.Now().Add(10 * time.Second)); err != nil {
+			return err
+		}
+		writer, err := dst.NextWriter(websocket.BinaryMessage)
+		if err != nil {
+			return err
+		}
+		// Hide optional WriterTo/ReaderFrom shortcuts: only the already charged
+		// buffer and websocket's fixed buffers may be used for opaque forwarding.
+		_, err = io.CopyBuffer(struct{ io.Writer }{writer}, struct{ io.Reader }{reader}, buffer)
+		if err != nil {
+			return err
+		}
+		if err = writer.Close(); err != nil {
+			return err
+		}
+	}
+}
+
+// Retain the useful remote refusal without exposing authorization headers or
+// unbounded/unescaped remote output. Tunnel scaffolding already owns this small
+// diagnostic buffer; always read it before closing the failed upgrade body.
+func bucketTunnelDialError(response *http.Response) error {
+	if response == nil {
+		return errors.New("target bucket connection unavailable (connection failed)")
+	}
+	var detail []byte
+	if response.Body != nil {
+		detail, _ = io.ReadAll(io.LimitReader(response.Body, 1024))
+		response.Body.Close()
+	}
+	return fmt.Errorf("target bucket connection unavailable (HTTP %d): %q", response.StatusCode, string(detail))
 }

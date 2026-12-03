@@ -15,6 +15,10 @@ const ZERO = "0".repeat(32),
   OZERO = "0".repeat(64),
   MAX_BUFFER = 16 << 20,
   CHUNK = 1 << 20;
+// Only the negotiated resumable grant carries a client-chosen token and a
+// stable logical request identity; this marker is not a general mutation option.
+const replayResumableGrant = Symbol("replayResumableGrant");
+export const CAPABILITY_DIGEST_TRAILER = 1n << 25n;
 export const OP = Object.freeze({
   HELLO: 1,
   PING: 2,
@@ -121,16 +125,21 @@ export function readInfo(r) {
   invariant(info.compression <= 3);
   return info;
 }
-function transfer(r) {
-  const t = {
-    mode: r.u8(),
-    length: r.u64(),
-    digest: r.take(32).slice(),
-    data: r.blob().slice(),
+function transfer(r, capabilities = 0n) {
+  const mode = r.u8(),
+    length = r.u64();
+  invariant(mode <= 2 && (mode !== 2 || !!(capabilities & CAPABILITY_DIGEST_TRAILER)));
+  const digest = mode === 2 ? null : r.take(32).slice(),
+    data = r.blob().slice();
+  invariant(mode === 0 || data.length === 0);
+  return {
+    mode,
+    length,
+    digest,
+    data
   };
-  invariant(t.mode <= 1);
-  return t;
 }
+
 function endpointURL(value) {
   const u = new URL(value);
   if (
@@ -407,7 +416,8 @@ class Transport {
     if (op === 13) {
       invariant(!p.stream);
       const length = r.u64(),
-        digest = r.take(32).slice();
+        digestTrailer = !!((this.capabilities ?? 0n) & CAPABILITY_DIGEST_TRAILER),
+        digest = digestTrailer ? null : r.take(32).slice();
       if (r.bool()) readInfo(r);
       if (r.bool()) {
         r.u64();
@@ -423,6 +433,7 @@ class Transport {
       p.stream = {
         length,
         digest,
+        digestTrailer,
         chunks: [],
         hash: new SHA256(),
         next: 0n,
@@ -455,9 +466,10 @@ class Transport {
       digest = r.take(32);
     r.done();
     invariant(
-      length === s.length && s.next === s.length && equal(digest, s.digest),
+      length === s.length && s.next === s.length && (s.digestTrailer || equal(digest, s.digest)),
     );
-    invariant(equal(s.hash.digest(), s.digest));
+    invariant(equal(s.hash.digest(), digest));
+    if (s.digestTrailer) s.digest = digest.slice();
     if (!p.sink) {
       s.data = new Uint8Array(Number(s.length));
       let at = 0;
@@ -510,6 +522,7 @@ export class Client {
     this.transports = new Map();
     this.allTransports = new Set();
     this.connecting = new Map();
+    this.stagedSources = 0;
     this.routes = [];
     this.routers = new Map();
     this.subscriptions = new Map();
@@ -702,7 +715,7 @@ export class Client {
           new Writer()
             .u16(2)
             .u16(2)
-            .u64(8192n | 262144n | 2097152n | 524288n | 512n | 16777216n)
+            .u64(8192n | 262144n | 2097152n | 524288n | 512n | 16777216n | CAPABILITY_DIGEST_TRAILER)
             .text("stqr-js")
             .bytes(),
           { signal },
@@ -768,7 +781,8 @@ export class Client {
           "Exclusive lease connection was lost",
           requestId,
         );
-      let submitted = false;
+      let submitted = false,
+        preparing = false;
       try {
         if (this.resumableLease && this.leaseTransport?.closed)
           this.leaseTransport = await this.establish(this.endpoint, { signal });
@@ -791,16 +805,22 @@ export class Client {
         }
       }
         const t = await this.establish(endpoint, { node, signal });
+        preparing = true;
+        const prepared = o.prepareTransfer
+          ? await o.prepareTransfer(t, outgoing)
+          : { body: outgoing, upload: o.upload };
+        preparing = false;
         submitted = true;
-        const reply = await t.request(op, outgoing, {
+        const reply = await t.request(op, prepared.body, {
           requestId,
           signal,
-          upload: o.upload,
+          upload: prepared.upload,
           sink: o.sink,
           maxBuffered: o.maxBuffered,
         });
         return reply;
       } catch (error) {
+        if (preparing) throw error; // no request was submitted by local preparation
         // A sink may already contain tentative bytes. Replaying into it would
         // duplicate a prefix; surface the failure and recover on the next call.
         if (submitted && o.sink) throw error;
@@ -825,6 +845,10 @@ export class Client {
         if (
           !(error instanceof StatusError) &&
           !(error instanceof ProtocolError) &&
+          (!o.mutation || !submitted ||
+            (o[replayResumableGrant] && op === OP.LEASE &&
+              this.acquiringLease && this.resumableLease &&
+              !o.prepareTransfer && !o.upload && !o.sink)) &&
           !signal.aborted &&
           (!this.leaseTransport || this.resumableLease)
         ) {
@@ -1018,21 +1042,22 @@ export class Client {
       expected = r.u64();
       invariant(r.u64() === info.length && returnedOffset === offset);
     }
-    const t = transfer(r);
+    const t = transfer(r, reply.transport?.capabilities ?? 0n);
     r.done();
     invariant(t.length === expected);
     let data = t.data;
-    if (t.mode === 1) {
+    if (t.mode !== 0) {
       invariant(
         reply.stream?.ended &&
           reply.stream.length === t.length &&
-          equal(reply.stream.digest, t.digest),
+          reply.stream.digestTrailer === (t.mode === 2) &&
+          (t.mode === 2 || equal(reply.stream.digest, t.digest)),
       );
       if (sink) return info;
       data = reply.stream.data;
     } else
       invariant(
-        BigInt(data.length) === t.length && equal(sha256(data), t.digest),
+        !reply.stream && BigInt(data.length) === t.length && equal(sha256(data), t.digest),
       );
     if (!sink && data.length > MAX_BUFFER)
       throw RangeError("Use getTo for payloads above 16 MiB");
@@ -1071,78 +1096,65 @@ export class Client {
     const blob = typeof Blob !== "undefined" && data instanceof Blob;
     if (!blob) data = bytes(data);
     const length = blob ? data.size : data.length,
-      hash = new SHA256();
-    let inline;
-    if (blob) {
-      for (let at = 0; at < length; at += CHUNK) {
-        checkSignal(o.signal);
-        hash.update(
-          new Uint8Array(await data.slice(at, at + CHUNK).arrayBuffer()),
-        );
-      }
-      if (length <= CHUNK) inline = new Uint8Array(await data.arrayBuffer());
-    } else {
-      hash.update(data);
-      inline = data;
-    }
-    const w = precondition(
-        op === OP.PUT_RANGE ? this.ref(oid).u64(range(offset)) : this.ref(oid),
-        o,
-      ),
-      digest = hash.digest(),
       streamed = length > CHUNK;
-    w.u8(streamed ? 1 : 0)
-      .u64(length)
-      .raw(digest)
-      .blob(streamed ? new Uint8Array() : inline);
-    let opcode = op;
-    if (o.accepted) {
-      const base = w.bytes();
-      opcode = OP.ACCEPTED;
-      w.a = [...base.subarray(0, 80), op & 255, op >> 8, ...base.subarray(80)];
-    }
-    const upload = streamed
-      ? async (t, parent, signal) => {
-          for (let at = 0, part = 0; at < length; at += CHUNK, part++) {
-            if (!t.pending.has(parent)) return;
-            const chunk = blob
-              ? new Uint8Array(await data.slice(at, at + CHUNK).arrayBuffer())
-              : data.subarray(at, at + CHUNK);
-            await t.send(
-              5,
-              new Writer().id(parent).u64(part).u64(at).blob(chunk).bytes(),
-              newID(),
-              0,
-              signal,
-            );
-          }
-          if (t.pending.has(parent))
-            await t.send(
-              6,
-              new Writer().id(parent).u64(length).raw(digest).bytes(),
-              newID(),
-              0,
-              signal,
-            );
+    let cachedDigest;
+    const chunkAt = async at => blob ? new Uint8Array(await data.slice(at, at + CHUNK).arrayBuffer()) : data.subarray(at, at + CHUNK);
+    const knownDigest = async signal => {
+      if (!cachedDigest) {
+        const hash = new SHA256();
+        for (let at = 0; at < length; at += CHUNK) {
+          checkSignal(signal);
+          hash.update(await chunkAt(at));
         }
-      : null;
-    const reply = await this.call(opcode, w.bytes(), {
+        cachedDigest = hash.digest();
+      }
+      return cachedDigest;
+    };
+    const w = precondition(op === OP.PUT_RANGE ? this.ref(oid).u64(range(offset)) : this.ref(oid), o);
+    let opcode = op,
+      base = w.bytes();
+    if (o.accepted) {
+      opcode = OP.ACCEPTED;
+      base = new Writer().raw(base.subarray(0, 80)).u16(op).raw(base.subarray(80)).bytes();
+    }
+    const prepareTransfer = async (transport, outgoing) => {
+      const trailer = streamed && !!(transport.capabilities & CAPABILITY_DIGEST_TRAILER),
+        digest = trailer ? null : await knownDigest(o.signal),
+        body = new Writer().raw(outgoing).u8(streamed ? trailer ? 2 : 1 : 0).u64(length);
+      if (!trailer) body.raw(digest);
+      body.blob(streamed ? new Uint8Array() : await chunkAt(0));
+      const upload = streamed ? async (t, parent, signal) => {
+        const hash = trailer ? new SHA256() : null;
+        for (let at = 0, part = 0; at < length; at += CHUNK, part++) {
+          if (!t.pending.has(parent)) return;
+          checkSignal(signal);
+          const chunk = await chunkAt(at);
+          hash?.update(chunk);
+          await t.send(5, new Writer().id(parent).u64(part).u64(at).blob(chunk).bytes(), newID(), 0, signal);
+        }
+        if (t.pending.has(parent)) await t.send(6, new Writer().id(parent).u64(length).raw(trailer ? hash.digest() : digest).bytes(), newID(), 0, signal);
+      } : null;
+      return {
+        body: body.bytes(),
+        upload
+      };
+    };
+    const reply = await this.call(opcode, base, {
         ...o,
         mutation: true,
-        upload,
+        prepareTransfer
       }),
       r = new Reader(reply.result),
       info = this.acceptInfo(readInfo(r)),
       startOffset = op === OP.APPEND ? r.u64() : undefined;
     if (op === OP.PUT_RANGE) {
-      invariant(
-        r.u64() === range(offset) &&
-          r.u64() === BigInt(length) &&
-          r.u64() === info.length,
-      );
+      invariant(r.u64() === range(offset) && r.u64() === BigInt(length) && r.u64() === info.length);
     }
     r.done();
-    return op === OP.APPEND ? { info, startOffset } : info;
+    return op === OP.APPEND ? {
+      info,
+      startOffset
+    } : info;
   }
   put(oid, data, o = {}) {
     return this.write(OP.PUT, oid, data, 0n, o);
@@ -1272,6 +1284,18 @@ export class Client {
       reply = await this.fenceRequest(t, OP.CONNECTION_SYNC, new Uint8Array(), o,
         () => !cut.some((id) => t.noAck.get(id)?.error));
     } catch (error) {
+      // A server-reported no-ACK failure is returned only after the captured
+      // connection cut has finished. Retire that cut even if its individual
+      // error response arrives after the fence response.
+      const reported = error instanceof StatusError && error.status !== 503
+        ? /^request ([0-9a-f]{32}) opcode 0118: (.*)$/.exec(error.message)
+        : null;
+      if (reported && cut.includes(reported[1])) {
+        const prior = t.noAck.get(reported[1])?.error;
+        for (const id of cut) t.noAck.delete(id);
+        throw prior instanceof StatusError && prior.status === error.status
+          ? prior : new StatusError(error.status, reported[2], reported[1], error.headers);
+      }
       const prior = cut.map((id) => t.noAck.get(id)?.error).find(Boolean);
       for (const id of cut) if (t.noAck.get(id)?.error) t.noAck.delete(id);
       throw prior ?? error;
@@ -1294,18 +1318,28 @@ export class Client {
         throw RangeError("Source length mismatch");
       return this.write(op, oid, source, offset, o);
     }
-    const parts = [];
-    let staged = 0n;
-    for await (const part of source) {
-      checkSignal(o.signal);
-      const b = bytes(part);
-      staged += BigInt(b.length);
-      if (staged > length) throw RangeError("Source exceeds declared length");
-      parts.push(new Blob([b]));
+    // One-shot iterables cannot be replayed after an owner redirect. Preserve
+    // their bounded compatibility path; caller-owned Blobs support larger data.
+    if (length > BigInt(MAX_BUFFER))
+      throw RangeError("Use a Blob for sources above 16 MiB");
+    if (this.stagedSources >= 12)
+      throw new StatusError(429, "WOULD_BLOCK: source staging slots full");
+    this.stagedSources++;
+    try {
+      const stagedData = new Uint8Array(Number(length));
+      let staged = 0n;
+      for await (const part of source) {
+        checkSignal(o.signal);
+        const b = bytes(part);
+        staged += BigInt(b.length);
+        if (staged > length) throw RangeError("Source exceeds declared length");
+        stagedData.set(b, Number(staged) - b.length);
+      }
+      if (staged !== length) throw RangeError("Source shorter than declared length");
+      return await this.write(op, oid, stagedData, offset, o);
+    } finally {
+      this.stagedSources--;
     }
-    if (staged !== length)
-      throw RangeError("Source shorter than declared length");
-    return this.write(op, oid, new Blob(parts), offset, o);
   }
   putFrom(oid, source, length, o = {}) {
     return this.from(OP.PUT, oid, source, length, 0n, o);
@@ -1562,7 +1596,7 @@ export class Client {
       const reply = await this.call(
           OP.LEASE,
           body.bytes(),
-          { ...o, mutation: true, requestId },
+          { ...o, mutation: true, requestId, [replayResumableGrant]: resumable },
         ),
         r = new Reader(reply.result);
       if (reply.result.length) {
@@ -1759,14 +1793,15 @@ export class Client {
       invariant(r.id() === id);
       sub.cursor = r.u64();
       sub.info = this.acceptInfo(readInfo(r));
-      const t = transfer(r);
+      const t = transfer(r, reply.transport?.capabilities ?? 0n);
       r.done();
       invariant(sub.cursor > 0n && t.length <= BigInt(MAX_BUFFER));
       sub.data = t.mode === 0 ? t.data : reply.stream?.data;
       invariant(
         sub.data &&
           BigInt(sub.data.length) === t.length &&
-          equal(sha256(sub.data), t.digest),
+          (t.mode===0 ? equal(sha256(sub.data), t.digest) :
+            reply.stream?.ended && reply.stream.digestTrailer===(t.mode===2) && (t.mode===2 || equal(reply.stream.digest,t.digest))),
       );
       sub.transport = reply.transport;
       sub.ready = true;

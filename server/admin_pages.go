@@ -3,7 +3,7 @@ package server
 
 import (
 	"context"
-	"encoding/json"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -25,9 +25,17 @@ func decodeAdminPage(body []byte) (adminPageQuery, error) {
 	if d.U16() != 1 {
 		return q, client.ErrProtocol
 	}
-	q.After = d.Text()
+	after := d.Blob()
+	if len(after) > 255 || !utf8.Valid(after) {
+		return q, ErrBucketInvalid
+	}
+	q.After = string(after)
 	q.Limit = int(d.U32())
-	q.Query = strings.ToLower(strings.TrimSpace(d.Text()))
+	query := d.Blob()
+	if len(query) > 256 || !utf8.Valid(query) {
+		return q, ErrBucketInvalid
+	}
+	q.Query = strings.ToLower(strings.TrimSpace(string(query)))
 	q.IDs = map[string]bool{}
 	for i, n := 0, d.Count(1000); i < n; i++ {
 		id := d.ID()
@@ -55,13 +63,40 @@ type userPageEntry struct {
 }
 
 func userListPage(body []byte, image accountsImage, source ...*Server) ([]byte, int, error) {
+	return userListPageContext(context.Background(), body, image, source...)
+}
+func userListPageContext(ctx context.Context, body []byte, image accountsImage, source ...*Server) ([]byte, int, error) {
+	var s *Server
+	if len(source) > 0 {
+		s = source[0]
+	}
+
+	if s != nil {
+		queryRelease, err := s.metadataScratch(ctx, uint64(len(body))*8+512)
+		if err != nil {
+			return nil, 0, err
+		}
+		defer queryRelease()
+	}
 	q, err := decodeAdminPage(body)
 	if err != nil {
 		return nil, 0, err
 	}
+	projectionBytes := uint64(len(image.Users))*(uint64(reflect.TypeFor[account]().Size())+128) + uint64(min(q.Limit, len(image.Users)))*uint64(reflect.TypeFor[userPageEntry]().Size()) + 512
+	var longest uint64
+	for _, u := range image.Users {
+		longest = max(longest, uint64(len(u.Name)+len(u.ID)+1))
+	}
+	if s != nil {
+		release, err := s.metadataScratch(ctx, projectionBytes+4*longest)
+		if err != nil {
+			return nil, 0, err
+		}
+		defer release()
+	}
 	users := append([]account(nil), image.Users...)
 	sort.Slice(users, func(i, j int) bool { return users[i].Name < users[j].Name })
-	page := []userPageEntry{}
+	page := make([]userPageEntry, 0, min(q.Limit, len(image.Users)))
 	total := 0
 	next := ""
 	full := false
@@ -87,8 +122,13 @@ func userListPage(body []byte, image accountsImage, source ...*Server) ([]byte, 
 		if u.Role == "ADMIN" {
 			entry.Role = 1
 		}
-		raw, _ := json.Marshal(entry)
-		if len(raw)+1 > budget {
+		raw, rowRelease, rowErr := s.metadataRow(ctx, entry)
+		if rowErr != nil {
+			return nil, 0, rowErr
+		}
+		rowSize := len(raw)
+		rowRelease()
+		if rowSize+1 > budget {
 			if len(page) == 0 {
 				return nil, 0, fail(413, "user entry exceeds response budget")
 			}
@@ -98,7 +138,7 @@ func userListPage(body []byte, image accountsImage, source ...*Server) ([]byte, 
 			full = true
 			continue
 		}
-		budget -= len(raw) + 1
+		budget -= rowSize + 1
 		page = append(page, entry)
 	}
 	var node, boot string
@@ -121,7 +161,7 @@ func userListPage(body []byte, image accountsImage, source ...*Server) ([]byte, 
 			return true
 		})
 	}
-	return jsonText(struct {
+	return s.metadataResult(ctx, struct {
 		Users           []userPageEntry `json:"users"`
 		Next            string          `json:"next"`
 		Total           int             `json:"total"`
@@ -131,30 +171,50 @@ func userListPage(body []byte, image accountsImage, source ...*Server) ([]byte, 
 		Captured        string          `json:"captured_ns"`
 		ReadBytesTotal  uint64          `json:"read_bytes_total,string"`
 		WriteBytesTotal uint64          `json:"write_bytes_total,string"`
-	}{page, next, total, len(users), node, boot, strconv.FormatInt(time.Now().UnixNano(), 10), totalRead, totalWrite}), 200, nil
+	}{page, next, total, len(users), node, boot, strconv.FormatInt(time.Now().UnixNano(), 10), totalRead, totalWrite}, 200)
 }
 func (s *Server) executeBucketListPage(body []byte, p principal) ([]byte, int, error) {
 	if err := s.requireAdmin(p); err != nil {
 		return nil, 0, err
 	}
+	ctx, cancel := context.WithTimeout(adminRequestContext(s, p), 3*time.Second)
+	defer cancel()
+	queryRelease, queryErr := s.metadataScratch(ctx, uint64(len(body))*8+512)
+	if queryErr != nil {
+		return nil, 0, queryErr
+	}
+	defer queryRelease()
 	q, err := decodeAdminPage(body)
 	if err != nil {
 		return nil, 0, err
 	}
-	list := s.bucketSnapshots()
+	list, listRelease, err := s.metadataBucketSnapshots(ctx)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer listRelease()
 	sort.Slice(list, func(i, j int) bool { return list[i].Name < list[j].Name })
-	groups := map[string]string{}
-	for _, g := range s.placementGroups.Load().object.Groups {
+	groupImage := s.placementGroups.Load()
+	pageCapacity := min(q.Limit, len(list))
+	projection, err := s.metadataScratch(ctx, uint64(pageCapacity)*uint64(reflect.TypeFor[bucketListEntry]().Size())+uint64(len(groupImage.object.Groups))*128+512)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer projection()
+	groups := make(map[string]string, len(groupImage.object.Groups))
+	for _, g := range groupImage.object.Groups {
 		groups[g.ID] = g.Name
 	}
-	page := []bucketListEntry{}
+	page := make([]bucketListEntry, 0, pageCapacity)
 	next := ""
 	total, all, active, locked := 0, 0, 0, 0
 	budget := client.MaxMessage - 1024
 	full := false
-	ctx, cancel := context.WithTimeout(s.ctx, 3*time.Second)
-	defer cancel()
-	usageImage := s.dashboardBucketUsage()
+
+	usageImage, usageErr := s.dashboardBucketUsageMetadata(ctx)
+	if usageErr != nil {
+		return nil, 0, usageErr
+	}
 	for _, b := range list {
 		if b.DeletionComplete {
 			continue
@@ -196,11 +256,13 @@ func (s *Server) executeBucketListPage(body []byte, p principal) ([]byte, int, e
 			usageImage.annotate(&entry)
 		}
 		s.addQuotaDiagnostics(&entry)
-		raw, e := json.Marshal(entry)
+		raw, rowRelease, e := s.metadataRow(ctx, entry)
 		if e != nil {
 			return nil, 0, e
 		}
-		if len(raw)+1 > budget {
+		rowSize := len(raw)
+		rowRelease()
+		if rowSize+1 > budget {
 			if len(page) == 0 {
 				return nil, 0, fail(413, "bucket entry exceeds response budget")
 			}
@@ -208,15 +270,15 @@ func (s *Server) executeBucketListPage(body []byte, p principal) ([]byte, int, e
 			full = true
 			continue
 		}
-		budget -= len(raw) + 1
+		budget -= rowSize + 1
 		page = append(page, entry)
 	}
-	return jsonText(struct {
+	return s.metadataResult(ctx, struct {
 		Buckets  []bucketListEntry `json:"buckets"`
 		Next     string            `json:"next"`
 		Total    int               `json:"total"`
 		AllTotal int               `json:"all_total"`
 		Active   int               `json:"active"`
 		Locked   int               `json:"locked"`
-	}{page, next, total, all, active, locked}), 200, nil
+	}{page, next, total, all, active, locked}, 200)
 }

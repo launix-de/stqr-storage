@@ -3,7 +3,9 @@ package server
 
 import (
 	"context"
+	"runtime"
 	"testing"
+	"time"
 
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
@@ -24,31 +26,49 @@ func TestUnboundUsageExcludesZeroOtherVolumesWithoutCensus(t *testing.T) {
 	b.usage.mu.Lock()
 	b.usage.invalidate()
 	b.usage.mu.Unlock()
-	before := make(map[*volume.Volume]volume.IOStats)
-	for _, v := range stores {
-		before[v] = v.IOStats()
-	}
-	raw, err := s.receiveBucketUsage(context.Background(), livenessUsageBody(s, b), s.control.ledger.node)
-	if err != nil {
-		t.Fatal("single populated candidate must be exact immediately", err)
-	}
-	d := client.Decoder{B: raw}
-	if got := d.U64(); got != 4 || d.Done() != nil {
-		t.Fatal("wrong maintained usage", got)
-	}
-	b.usage.mu.Lock()
-	scheduled := b.usage.bootstrapActive || b.usage.backgroundScheduled
-	b.usage.mu.Unlock()
-	if scheduled {
-		t.Fatal("zero-candidate proof scheduled a descriptor census")
-	}
-	for _, v := range stores {
-		after := v.IOStats()
-		prior := before[v]
-		if testStorageReadOps(after) != testStorageReadOps(prior) || after.WriteOps != prior.WriteOps || after.SyncOps != prior.SyncOps {
-			t.Fatal("usage observation touched storage", prior, after)
+	// Adding volumes starts legitimate asynchronous control-header work. Finish
+	// that work and hold its actual scheduling boundary while measuring this
+	// one RAM-only usage observation. Do not hide any storage I/O in the oracle.
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		s.opMu.Lock()
+		if s.authority.batch == nil && !s.authority.dirty.Load() && len(s.authority.staged) == 0 {
+			break
 		}
+		s.opMu.Unlock()
+		if time.Now().After(deadline) {
+			t.Fatal("volume authority did not quiesce before usage measurement")
+		}
+		runtime.Gosched()
 	}
+	func() {
+		defer s.opMu.Unlock()
+		before := make(map[*volume.Volume]volume.IOStats)
+		for _, v := range stores {
+			before[v] = v.IOStats()
+		}
+		raw, err := s.receiveBucketUsage(context.Background(), livenessUsageBody(s, b), s.control.ledger.node)
+		if err != nil {
+			t.Fatal("single populated candidate must be exact immediately", err)
+		}
+		d := client.Decoder{B: raw}
+		if got := d.U64(); got != 4 || d.Done() != nil {
+			t.Fatal("wrong maintained usage", got)
+		}
+		b.usage.mu.Lock()
+		scheduled := b.usage.bootstrapActive || b.usage.backgroundScheduled
+		b.usage.mu.Unlock()
+		if scheduled {
+			t.Fatal("zero-candidate proof scheduled a descriptor census")
+		}
+		for _, v := range stores {
+			after := v.IOStats()
+			prior := before[v]
+			if testStorageReadOps(after) != testStorageReadOps(prior) || after.WriteOps != prior.WriteOps || after.SyncOps != prior.SyncOps {
+				t.Fatal("usage observation touched storage", prior, after)
+			}
+		}
+	}()
 	// An ordinary zero-byte object still owns metadata. It cannot certify the
 	// second disk as empty or allow summing potentially duplicate namespaces.
 	h, err := other.Open(true)

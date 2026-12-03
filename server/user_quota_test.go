@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/launix-de/stqr-storage/client"
+	"github.com/launix-de/stqr-storage/internal/stripelock"
 	"github.com/launix-de/stqr-storage/volume"
 	"net/http/httptest"
 	"os"
@@ -168,28 +169,37 @@ func TestUserQuotaDashboardBrowser(t *testing.T) {
 // A finite account budget must not turn independent volumes into a node-wide
 // storage mutex. Reservations cover A's admitted bytes while its payload stalls.
 func TestUserQuotaParallelIndependentVolumes(t *testing.T) {
-	s, a, b, _, _ := parallelAdmissionFixture(t, false, "logical", 1<<20)
-	owner := prefixTestUser(t, s, "parallel-budget", 40)
-	s.opMu.Lock()
-	da, db := a.Describe(), b.Describe()
-	da.PrefixOwnerID, db.PrefixOwnerID = owner.User.ID, owner.User.ID
-	err := s.buckets.saveBatch([]BucketDescription{da, db})
-	if err == nil {
-		_, err = a.primeLogicalUsage()
+	otherPayload := bytes.Repeat([]byte{2}, 2*volume.PageSize)
+	limit := int64(20 + len(otherPayload) + 8) // A + B + existing seed bytes
+	var owner principal
+	build := func() (*Server, *Bucket, *Bucket, *volume.Volume, *volume.Volume, principal) {
+		s, a, b, va, vb := parallelAdmissionFixture(t, false, "logical", 1<<20, true)
+		owner = prefixTestUser(t, s, "parallel-budget", limit)
+		s.opMu.Lock()
+		da, db := a.Describe(), b.Describe()
+		da.PrefixOwnerID, db.PrefixOwnerID = owner.User.ID, owner.User.ID
+		err := s.buckets.saveBatch([]BucketDescription{da, db})
+		if err == nil {
+			_, err = a.primeLogicalUsage()
+		}
+		if err == nil {
+			_, err = b.primeLogicalUsage()
+		}
+		p := quotaPrincipal(t, s)
+		if err == nil {
+			err = s.prepareParallelMutation(a, p, volume.ObjectID{2})
+		}
+		s.opMu.Unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s, a, b, va, vb, p
 	}
-	if err == nil {
-		_, err = b.primeLogicalUsage()
-	}
-	p := quotaPrincipal(t, s)
-	if err == nil {
-		err = s.prepareParallelMutation(a, p, volume.ObjectID{2})
-	}
-	s.opMu.Unlock()
-	if err != nil {
-		t.Fatal(err)
-	}
+	// Probe after creator-bound identities and usage are installed. The small
+	// B volume's entire physical page domain must also be independent of A.
+	s, a, b, _, _, p, firstID, otherID := parallelIndependentFixture(t, build, quotaSpreadID(2), quotaSpreadID(130))
 	s.opMu.RLock()
-	ready := s.parallelMutationReady(a, p, volume.ObjectID{2}) && s.parallelMutationReady(b, p, volume.ObjectID{130})
+	ready := s.parallelMutationReady(a, p, firstID) && s.parallelMutationReady(b, p, otherID)
 	s.opMu.RUnlock()
 	if !ready {
 		t.Fatal("finite account did not enable parallel admission")
@@ -199,7 +209,7 @@ func TestUserQuotaParallelIndependentVolumes(t *testing.T) {
 	defer release.Do(func() { close(gate.release) })
 	first := make(chan error, 1)
 	go func() {
-		_, e := a.mutateUnmetered(context.Background(), p, volume.ObjectID{2}, 0x0102, 0, 20, gate, nil, parallelOpts())
+		_, e := a.mutateUnmetered(context.Background(), p, firstID, 0x0102, 0, 20, gate, nil, quotaStripeOptions(a.ID(), firstID))
 		first <- e
 	}()
 	select {
@@ -209,17 +219,28 @@ func TestUserQuotaParallelIndependentVolumes(t *testing.T) {
 	}
 	second := make(chan error, 1)
 	go func() {
-		_, e := b.Put(context.Background(), p, volume.ObjectID{130}, bytes.Repeat([]byte{2}, 12), parallelOpts())
+		_, e := b.Put(context.Background(), p, otherID, otherPayload, quotaStripeOptions(b.ID(), otherID))
 		second <- e
 	}()
 	awaitParallel(t, second)
-	// Existing seed objects account for 8 bytes: A20+B12+seeds8=40.
-	_, err = b.Put(context.Background(), p, volume.ObjectID{131}, []byte{3}, parallelOpts())
+	// The admitted A + committed B + seed bytes exactly exhaust the finite
+	// account budget. A distinct request on B's safe stripe may not spend A.
+	overID := parallelObjectAtStripe(b.ID(), quotaSpreadID(131), stripelock.Object(b.ID(), otherID))
+	overOptions := quotaStripeOptions(b.ID(), overID)
+	overOptions.RequestID[0] = 0x72 // distinct receipt, same independent stripe
+	_, err := b.Put(context.Background(), p, overID, []byte{3}, overOptions)
 	if !errors.Is(err, volume.ErrFull) {
 		t.Fatalf("in-flight account growth was spendable: %v", err)
 	}
 	admin := make(chan struct{})
-	go func() { s.opMu.Lock(); s.opMu.Unlock(); close(admin) }()
+	ownerID := newVolumeID(owner.User.ID)
+	go func() {
+		// Quota/identity edits fence this actor in the shared pool. The node
+		// planner mutex intentionally no longer serializes payload requests.
+		guard := stripelock.Lock(stripelock.Identity(ownerID[:]))
+		guard.Close()
+		close(admin)
+	}()
 	select {
 	case <-admin:
 		t.Fatal("admin freeze passed active writer")
@@ -232,7 +253,7 @@ func TestUserQuotaParallelIndependentVolumes(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("admin freeze did not resume")
 	}
-	if used, e := s.userQuotaUsage(owner.User.ID); e != nil || used != 40 {
+	if used, e := s.userQuotaUsage(owner.User.ID); e != nil || used != uint64(limit) {
 		t.Fatal("settled aggregate", used, e)
 	}
 	s.parallelQuota.mu.Lock()
@@ -396,29 +417,34 @@ func TestUserQuotaActivationRejectsLegacyMemberEvenWhenUnlimited(t *testing.T) {
 }
 
 func TestUserQuotaColdUnlimitedWriteKeepsParallelAdmissionWithoutCensus(t *testing.T) {
-	s, a, b, va, vb := parallelAdmissionFixture(t, false, "logical", 0)
-	owner := prefixTestUser(t, s, "cold-unlimited", -1)
-	s.opMu.Lock()
-	da, db := a.Describe(), b.Describe()
-	da.PrefixOwnerID, db.PrefixOwnerID = owner.User.ID, owner.User.ID
-	err := s.buckets.saveBatch([]BucketDescription{da, db})
-	for _, bucket := range []*Bucket{a, b} {
-		bucket.usage.mu.Lock()
-		bucket.usage.valid = false
-		bucket.usage.mu.Unlock()
+	var owner principal
+	build := func() (*Server, *Bucket, *Bucket, *volume.Volume, *volume.Volume, principal) {
+		s, a, b, va, vb := parallelAdmissionFixture(t, false, "logical", 0, true)
+		owner = prefixTestUser(t, s, "cold-unlimited", -1)
+		s.opMu.Lock()
+		da, db := a.Describe(), b.Describe()
+		da.PrefixOwnerID, db.PrefixOwnerID = owner.User.ID, owner.User.ID
+		err := s.buckets.saveBatch([]BucketDescription{da, db})
+		for _, bucket := range []*Bucket{a, b} {
+			bucket.usage.mu.Lock()
+			bucket.usage.valid = false
+			bucket.usage.mu.Unlock()
+		}
+		s.opMu.Unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s, a, b, va, vb, quotaPrincipal(t, s)
 	}
-	s.opMu.Unlock()
-	if err != nil {
-		t.Fatal(err)
-	}
-	p := quotaPrincipal(t, s)
+	s, a, b, va, vb, p, firstID, otherID := parallelIndependentFixture(t, build, quotaSpreadID(2), quotaSpreadID(130))
+	otherPayload := bytes.Repeat([]byte{2}, 2*volume.PageSize)
 	beforeA, beforeB := va.IOStats(), vb.IOStats()
 	gate := &parallelPayloadGate{Reader: bytes.NewReader([]byte("unlimited")), entered: make(chan struct{}), release: make(chan struct{})}
 	var release sync.Once
 	defer release.Do(func() { close(gate.release) })
 	first := make(chan error, 1)
 	go func() {
-		_, e := a.mutateUnmetered(context.Background(), p, volume.ObjectID{2}, 0x0102, 0, 9, gate, nil, parallelOpts())
+		_, e := a.mutateUnmetered(context.Background(), p, firstID, 0x0102, 0, 9, gate, nil, quotaStripeOptions(a.ID(), firstID))
 		first <- e
 	}()
 	select {
@@ -428,7 +454,7 @@ func TestUserQuotaColdUnlimitedWriteKeepsParallelAdmissionWithoutCensus(t *testi
 	}
 	second := make(chan error, 1)
 	go func() {
-		_, e := b.Put(context.Background(), p, volume.ObjectID{130}, []byte("concurrent"), parallelOpts())
+		_, e := b.Put(context.Background(), p, otherID, otherPayload, quotaStripeOptions(b.ID(), otherID))
 		second <- e
 	}()
 	awaitParallel(t, second)

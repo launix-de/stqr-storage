@@ -18,7 +18,8 @@ func (r *rangeManager) placementBackgroundKnown(destinations []rangeDestination)
 // Unknown is not idle. Missing measurements never delay mandatory repair.
 func (r *rangeManager) placementBackgroundForecastKnown(destinations []rangeDestination) ([]float64, []float64, []float64, bool) {
 	read, write, growth := make([]float64, len(destinations)), make([]float64, len(destinations)), make([]float64, len(destinations))
-	catalog := r.pgCatalog.Load()
+	catalog, releaseCatalog := r.pinPGCatalog()
+	defer releaseCatalog()
 	if catalog == nil {
 		return read, write, growth, false
 	}

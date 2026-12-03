@@ -9,64 +9,82 @@ import (
 	"time"
 
 	"github.com/launix-de/stqr-storage/client"
+	"github.com/launix-de/stqr-storage/internal/stripelock"
 	"github.com/launix-de/stqr-storage/volume"
 )
 
 func TestForegroundQuotaReserveContentionRetriesOutsideNodeAdmission(t *testing.T) {
 	s, b, _, store := membershipFixture(t)
 	actor := quotaPrincipal(t, s)
-	// Native readers permit object selection but prevent the later exclusive
-	// reserve refresh. This is the prepublication race, not cold accounting.
-	h, err := store.Open(false)
+	if err := s.installQuotaVolumeProtectionLocked(store); err != nil {
+		t.Fatal(err)
+	}
+	key := volume.Key{Bucket: b.ID(), Object: volume.ObjectID{2}}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	opt := volume.Options{Accepted: true, RequestID: volume.ID(client.NewRequestID())}
+	admission, err := acquireObjectAdmission(ctx, b, actor, key.Object, opt.RequestID, true, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer h.Close()
-	ctx, cancel := context.WithTimeout(context.WithValue(context.Background(), exclusiveMutationKey{}, true), 400*time.Millisecond)
-	defer cancel()
+	admission.Close()
+	before := store.IOStats()
+	hold := holdNativeMetadata(t, s, store)
+	defer hold.Close()
+	// Exercise the real reserve-refresh phase directly. Full mutations now hit
+	// the earlier metadata TryOpen before reaching this same exclusive refresh.
+	err = s.refreshQuotaProtectionForegroundLocked(store)
+	var quotaWait *quotaProtectionWait
+	if !errors.As(err, &quotaWait) || quotaWait.volume != store {
+		t.Fatalf("native reserve contention lost its wait token: %T %v", err, err)
+	}
 	payload := bytes.NewReader([]byte("new value"))
-	opt := volume.Options{Accepted: true, RequestID: volume.ID(client.NewRequestID())}
-	_, err = b.mutateAttempt(ctx, actor, volume.ObjectID{2}, 0x0102, 0, 9, payload, nil, opt)
-	var wait *quotaProtectionWait
-	if !errors.As(err, &wait) || wait.volume != store || payload.Len() != 9 {
-		t.Fatal("quota collision did not preserve the unconsumed request", err, payload.Len())
+	_, err = b.mutateAttempt(ctx, actor, key.Object, 0x0102, 0, 9, payload, nil, opt)
+	var metadata *metadataAdmissionWait
+	if !errors.As(err, &metadata) || metadata.volume != store || payload.Len() != 9 {
+		t.Fatal("early metadata admission did not preserve request", err, payload.Len())
 	}
 	done := make(chan error, 1)
 	go func() {
-		_, err := b.Put(ctx, actor, volume.ObjectID{2}, []byte("new value"), volume.Options{Accepted: true, RequestID: volume.ID(client.NewRequestID())})
+		_, err := b.Put(ctx, actor, key.Object, []byte("new value"), volume.Options{Accepted: true, RequestID: volume.ID(client.NewRequestID())})
 		done <- err
 	}()
-	select {
-	case err := <-done:
-		t.Fatal("prepublication quota contention escaped the request retry boundary", err)
-	case <-time.After(20 * time.Millisecond):
-	}
+	waitForBlockedMetadataRequest(t, done)
+	// The actual shared object and inventory masks, rather than obsolete opMu,
+	// must be free while a foreground request waits for the physical metadata.
+	assertObjectStripeFree(t, key, true)
 	admin := make(chan struct{})
-	go func() { s.opMu.Lock(); s.opMu.Unlock(); close(admin) }()
+	go func() { guard := stripelock.Lock(s.inventoryStripe()); guard.Close(); close(admin) }()
 	select {
 	case <-admin:
 	case <-time.After(time.Second):
-		t.Fatal("quota reserve wait retained node admission")
+		t.Fatal("quota reserve wait retained inventory admission")
 	}
 	select {
 	case err := <-done:
 		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatal("quota reserve retry lost request cancellation", err)
+			t.Fatal("metadata retry lost request cancellation", err)
 		}
-	case <-time.After(time.Second):
-		t.Fatal("quota reserve contention ignored the request deadline")
+	case <-time.After(2 * time.Second):
+		t.Fatal("metadata contention ignored request deadline")
 	}
-	// No publication occurred before cancellation. A fresh call can publish
-	// after the reader exits and must return the complete original payload.
-	info, err := h.RecordInfo(volume.Key{Bucket: b.ID(), Object: volume.ObjectID{2}})
-	if err != nil || info.Length != uint64(len("seed")) {
-		t.Fatal("cancelled preflight changed object", info, err)
+	pin, err := store.PinRead(key, 0, 0, nil)
+	if err != nil {
+		t.Fatal(err)
 	}
-	h.Close()
-	if _, err = b.Put(context.Background(), actor, volume.ObjectID{2}, []byte("new value"), volume.Options{Accepted: true, RequestID: volume.ID(client.NewRequestID())}); err != nil {
+	info := pin.Info()
+	pin.Close()
+	if info.Length != uint64(len("seed")) || payload.Len() != 9 {
+		t.Fatal("cancelled preflight changed object/source", info, payload.Len())
+	}
+	hold.Close()
+	if after := store.IOStats(); after.SyncOps != before.SyncOps {
+		t.Fatal("metadata contention requested durability", before, after)
+	}
+	if _, err = b.Put(context.Background(), actor, key.Object, []byte("new value"), volume.Options{Accepted: true, RequestID: volume.ID(client.NewRequestID())}); err != nil {
 		t.Fatal("retry after reserve contention", err)
 	}
-	data, _, err := b.Get(context.Background(), actor, volume.ObjectID{2})
+	data, _, err := b.Get(context.Background(), actor, key.Object)
 	if err != nil || string(data) != "new value" {
 		t.Fatal("retry result", string(data), err)
 	}

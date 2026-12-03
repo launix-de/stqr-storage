@@ -4,7 +4,6 @@ package volume
 import (
 	"bytes"
 	"fmt"
-	"os"
 	"reflect"
 	"testing"
 )
@@ -121,12 +120,8 @@ func TestTransactionReadNodeOverlayPrecedence(t *testing.T) {
 			case "dirty":
 				tx.pages[off] = page
 			case "spilled":
-				f, e := os.CreateTemp(t.TempDir(), "pages")
-				if e != nil {
-					t.Fatal(e)
-				}
-				tx.spool = &encodedSpool{file: f}
-				if _, e = tx.spool.Write(page); e != nil {
+				tx.spool = &encodedSpool{}
+				if _, e := tx.spool.Write(page); e != nil {
 					t.Fatal(e)
 				}
 				tx.spilled = map[uint64]int64{off: 0}
@@ -177,12 +172,8 @@ func BenchmarkTransactionReadNode(b *testing.B) {
 				tx.pages[off] = page
 			}
 			if mode == "spilled" {
-				f, e := os.CreateTemp(b.TempDir(), "pages")
-				if e != nil {
-					b.Fatal(e)
-				}
-				tx.spool = &encodedSpool{file: f}
-				if _, e = tx.spool.Write(page); e != nil {
+				tx.spool = &encodedSpool{}
+				if _, e := tx.spool.Write(page); e != nil {
 					b.Fatal(e)
 				}
 				tx.spilled = map[uint64]int64{off: 0}

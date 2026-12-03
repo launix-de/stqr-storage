@@ -15,14 +15,19 @@ func TestAcceptedVisibleAndRetryUpgrade(t *testing.T) {
 	}
 	k := testKey(1)
 	syncs := v.IOStats().SyncOps
-	writes := v.IOStats().WriteOps
 	info, err := testPut(v, k, []byte("visible"), Options{RequestID: testID(1), Accepted: true})
 	if err != nil {
 		t.Fatal(err)
 	}
 	mustGet(t, v, k, []byte("visible"))
-	if v.IOStats().SyncOps != syncs || v.IOStats().WriteOps != writes {
-		t.Fatal("accepted mutation touched durable backend")
+	if v.IOStats().SyncOps != syncs {
+		t.Fatal("accepted mutation requested durability")
+	}
+	// Unsynced in-place bytes never become the durable image by themselves.
+	if crashed, err := Open(d.crash(), OpenOptions{}); err != nil {
+		t.Fatal(err)
+	} else if _, _, err = testGet(crashed, k); !errors.Is(err, ErrNotFound) {
+		t.Fatal("unsynced accepted mutation survived a crash", err)
 	}
 	duplicate, err := testPut(v, k, []byte("visible"), Options{RequestID: testID(1), Accepted: true})
 	if err != nil || duplicate != info {

@@ -6,18 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"testing"
 )
 
 func installSearchPages(t testing.TB, tx *transaction, pages map[uint64]treeNode, mode string) {
 	t.Helper()
 	if mode == "spilled" {
-		f, e := os.CreateTemp(t.TempDir(), "tree-pages")
-		if e != nil {
-			t.Fatal(e)
-		}
-		tx.spool = &encodedSpool{file: f}
+		tx.spool = &encodedSpool{}
 		tx.spilled = make(map[uint64]int64)
 	}
 	if mode == "accepted" {

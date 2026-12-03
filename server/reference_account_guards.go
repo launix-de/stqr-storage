@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"github.com/launix-de/stqr-storage/client"
+	"github.com/launix-de/stqr-storage/internal/stripelock"
 	"github.com/launix-de/stqr-storage/volume"
 )
 
@@ -173,12 +174,12 @@ func referencePrincipalSupported(p principal) bool {
 	return p.frontendIssuer == (client.ID{}) && (p.connection == nil || p.connection.frontendPermission == 0)
 }
 
-// Caller holds the actual object key and shared/exclusive node admission.
+// Caller holds the complete object/actor/bucket/inventory admission mask.
 // Initial actor admission rejects queued old identities after UserDelete. For
 // SINGLE-COPY pruning this same admission remains held through publication.
 // Existing distributed operations already prepared before deletion may finish;
 // pruning is excluded from those network/decision paths entirely.
-func (s *Server) validateReferenceMutation(ctx context.Context, p principal, id volume.ObjectID, b *Bucket) error {
+func (s *Server) validateReferenceMutation(ctx context.Context, p principal, id volume.ObjectID, b *Bucket, inherited ...*stripelock.Guard) error {
 	if bucketLocalReferenceRoot(id) && !referencePrincipalSupported(p) {
 		return ErrBucketForbidden
 	}
@@ -210,7 +211,13 @@ func (s *Server) validateReferenceMutation(ctx context.Context, p principal, id 
 			return volume.ErrPrecondition
 		}
 		for _, v := range cohort {
-			h, err := v.Open(false)
+			var h *volume.Handle
+			var err error
+			if len(inherited) != 0 {
+				h, err = tryObjectHandle(v, false, false, inherited[0])
+			} else {
+				h, err = v.Open(false)
+			}
 			if err != nil {
 				return err
 			}
@@ -242,7 +249,7 @@ func (s *Server) validateReferenceMutation(ctx context.Context, p principal, id 
 // transactions before topology activation, and actual CAS also probes the exact
 // pending key on each local cohort member. Desired policies and uncertain maps
 // are not evidence of a stable single-copy lifetime.
-// Caller repeats this check under the actual object-key/node admission guards.
+// Caller repeats this check under the complete object and identity mask.
 func (s *Server) referencePruneSingleCopy(b *Bucket) bool {
 	if b == nil {
 		// Only isolated standalone unit fixtures omit the bucket.

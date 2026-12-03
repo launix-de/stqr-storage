@@ -19,6 +19,8 @@ var ErrSubscriptionResync = errors.New("client: subscription requires a fresh sn
 // or owner movement is observed. Cached snapshots are not linearizable reads
 // across independent connections: an update may still be in flight.
 type Subscription struct {
+	retention            *subscriptionRetention
+	cacheContext         context.Context
 	mu                   sync.RWMutex
 	client               *Client
 	id                   ID
@@ -36,11 +38,14 @@ type Subscription struct {
 	cleanup              runtime.Cleanup
 }
 type subscriptionCleanup struct {
-	client *Client
-	id     ID
+	retention *subscriptionRetention
+	client    *Client
+	id        ID
+	target    weak.Pointer[Subscription]
 }
 
 func (c *Client) Subscribe(ctx context.Context, id ObjectID, opt SubscribeOptions) (*Subscription, error) {
+	ctx = c.memoryContext(ctx)
 	if err := c.ready(ctx); err != nil {
 		return nil, err
 	}
@@ -50,7 +55,11 @@ func (c *Client) Subscribe(ctx context.Context, id ObjectID, opt SubscribeOption
 	if opt.ID == (ID{}) {
 		opt.ID = NewRequestID()
 	}
-	sub := &Subscription{client: c, id: opt.ID, options: opt, changed: make(chan struct{}, 1)}
+	cacheContext := context.Background()
+	if pool := contextMemory(ctx); pool != nil {
+		cacheContext = WithMemoryBudget(cacheContext, pool)
+	}
+	sub := &Subscription{retention: &subscriptionRetention{}, cacheContext: cacheContext, client: c, id: opt.ID, options: opt, changed: make(chan struct{}, 1)}
 	c.subMu.Lock()
 	if c.subscriptions == nil {
 		c.subscriptions = map[ID]weak.Pointer[Subscription]{}
@@ -59,9 +68,13 @@ func (c *Client) Subscribe(ctx context.Context, id ObjectID, opt SubscribeOption
 		c.subMu.Unlock()
 		return nil, ErrPrecondition
 	}
-	c.subscriptions[opt.ID] = weak.Make(sub)
+	target := weak.Make(sub)
+	c.subscriptions[opt.ID] = target
 	c.subMu.Unlock()
-	sub.cleanup = runtime.AddCleanup(sub, func(arg subscriptionCleanup) { arg.client.abandonSubscription(arg.id) }, subscriptionCleanup{c, opt.ID})
+	sub.cleanup = runtime.AddCleanup(sub, func(arg subscriptionCleanup) {
+		arg.retention.release()
+		arg.client.abandonSubscriptionMatching(arg.id, arg.target)
+	}, subscriptionCleanup{retention: sub.retention, client: c, id: opt.ID, target: target})
 	e := Encoder{}
 	c.objectRef(&e, id)
 	e.ID(opt.ID)
@@ -75,11 +88,14 @@ func (c *Client) Subscribe(ctx context.Context, id ObjectID, opt SubscribeOption
 	r, err := c.do(ctx, ObjectSubscribe, e.B, ID{}, false, nil)
 	if err != nil {
 		sub.cleanup.Stop()
+		sub.retention.release()
 		c.abandonSubscription(opt.ID)
 		return nil, err
 	}
 	defer r.close()
 	d := Decoder{B: r.result}
+	var dataCredit *sdkCredit
+	defer func() { dataCredit.Release() }()
 	returned, cursor := d.ID(), d.U64()
 	info := readObjectInfo(&d)
 	mode, total, digest, data := decodeTransfer(&d)
@@ -98,13 +114,18 @@ func (c *Client) Subscribe(ctx context.Context, id ObjectID, opt SubscribeOption
 			if r.transfer != nil || uint64(len(data)) != total || sha256.Sum256(data) != digest {
 				err = ErrProtocol
 			} else {
-				data = append([]byte(nil), data...)
+				dataCredit, err = reserveSDKMemory(cacheContext, subscriptionMemory, total+128, false)
+				if err == nil {
+					data = append([]byte(nil), data...)
+				}
 			}
-		} else if mode == 1 && r.transfer != nil && r.transfer.length == total && r.transfer.digest == digest {
+		} else if (mode == 1 || mode == 2 && r.source != nil && r.source.capabilities&CapabilityDigestTrailer != 0) && r.transfer != nil && r.transfer.length == total && (mode == 2 || r.transfer.digest == digest) {
 			if r.transfer.memory == nil {
 				err = ErrProtocol
 			} else {
 				data = r.transfer.memory.Bytes()
+				dataCredit = r.transfer.credit
+				r.transfer.credit = nil
 				r.transfer.memory = nil
 			}
 		} else {
@@ -116,29 +137,41 @@ func (c *Client) Subscribe(ctx context.Context, id ObjectID, opt SubscribeOption
 	}
 	if err != nil {
 		sub.cleanup.Stop()
+		sub.retention.release()
 		c.abandonSubscription(opt.ID)
 		return nil, err
 	}
 	sub.mu.Lock()
 	sub.source = r.source
 	sub.data = data
+	sub.retention.set(dataCredit)
+	dataCredit = nil
 	sub.info = info
 	sub.cursor = cursor
 	sub.ready = true
 	sub.valid = sub.err == nil
+	if !sub.valid {
+		sub.data = nil
+		sub.retention.set(nil)
+	}
 	pending := sub.pending
 	sub.pending = nil
 	sub.pendingBytes = 0
 	for _, u := range pending {
 		sub.applyLocked(u)
 	}
+	sub.retention.clearPending()
 	ackPending := sub.cursor > cursor
 	sub.mu.Unlock()
 	c.subMu.Lock()
 	if c.subscriptionSources == nil {
 		c.subscriptionSources = map[ID]*objectTransport{}
 	}
-	c.subscriptionSources[opt.ID] = r.source
+	// A terminal push may overtake the initial snapshot reply. A present nil
+	// binding records server-confirmed retirement; never resurrect its cleanup.
+	if prior, known := c.subscriptionSources[opt.ID]; !known || prior != nil {
+		c.subscriptionSources[opt.ID] = r.source
+	}
 	c.subMu.Unlock()
 	// The initial snapshot has no retained journal entry. A redundant ACK
 	// for each cold load can flood the bounded request queue while other
@@ -194,6 +227,14 @@ func (s *Subscription) notify() {
 	}
 }
 func (s *Subscription) applyLocked(u ObjectUpdate) {
+	defer func() {
+		if !s.valid {
+			s.data = nil
+		}
+		if s.data == nil {
+			s.retention.set(nil)
+		}
+	}()
 	if s.closed || u.Cursor <= s.cursor {
 		return
 	}
@@ -219,7 +260,19 @@ func (s *Subscription) applyLocked(u ObjectUpdate) {
 			s.err = ErrSubscriptionResync
 			return
 		}
+		var credit *sdkCredit
+		if s.retention != nil {
+			var err error
+			credit, err = reserveSDKMemory(s.cacheContext, subscriptionMemory, uint64(len(u.Data))+128, false)
+			if err != nil {
+				s.valid = false
+				s.err = ErrSubscriptionResync
+				s.data = nil
+				return
+			}
+		}
 		s.data = append([]byte(nil), u.Data...)
+		s.retention.set(credit)
 		s.err = nil
 	case UpdateDelete:
 		s.data = nil
@@ -244,8 +297,21 @@ func (s *Subscription) receive(t *objectTransport, u ObjectUpdate) {
 			s.valid = false
 			s.err = ErrSubscriptionResync
 		} else {
-			s.pending = append(s.pending, u)
-			s.pendingBytes += len(u.Data)
+			var credit *sdkCredit
+			var err error
+			if s.retention != nil {
+				credit, err = reserveSDKMemory(s.cacheContext, subscriptionMemory, uint64(len(u.Data))+128, false)
+			}
+			if err != nil {
+				s.valid = false
+				s.err = ErrSubscriptionResync
+			} else {
+				if s.retention != nil {
+					s.retention.add(credit)
+				}
+				s.pending = append(s.pending, u)
+				s.pendingBytes += len(u.Data)
+			}
 		}
 		s.mu.Unlock()
 		return
@@ -274,6 +340,9 @@ func (s *Subscription) invalidate() {
 	s.valid = false
 	s.data = nil
 	s.err = ErrSubscriptionResync
+	s.pending = nil
+	s.pendingBytes = 0
+	s.retention.release()
 	s.mu.Unlock()
 	s.notify()
 }
@@ -286,15 +355,20 @@ func (s *Subscription) Close(ctx context.Context) error {
 	s.closed = true
 	s.valid = false
 	s.data = nil
+	s.pending = nil
+	s.pendingBytes = 0
+	s.retention.release()
 	t := s.source
 	s.mu.Unlock()
 	s.cleanup.Stop()
 	s.client.subMu.Lock()
 	delete(s.client.subscriptions, s.id)
+	bound, known := s.client.subscriptionSources[s.id]
+	remoteRetired := known && bound == nil
 	delete(s.client.subscriptionSources, s.id)
 	s.client.subMu.Unlock()
 	s.notify()
-	if t == nil {
+	if t == nil || remoteRetired {
 		return nil
 	}
 	e := Encoder{}
@@ -309,22 +383,27 @@ func (s *Subscription) Close(ctx context.Context) error {
 	return err
 }
 func (c *Client) abandonSubscription(id ID) {
+	c.abandonSubscriptionMatching(id, weak.Pointer[Subscription]{})
+}
+
+// A queued cleanup belongs to one weak incarnation. Stop does not wait for an
+// already running cleanup, so it must never remove a later reuse of the ID.
+func (c *Client) abandonSubscriptionMatching(id ID, target weak.Pointer[Subscription]) {
 	c.subMu.Lock()
 	ptr, ok := c.subscriptions[id]
-	delete(c.subscriptions, id)
-	c.subMu.Unlock()
-	if !ok {
+	if !ok || target != (weak.Pointer[Subscription]{}) && target != ptr {
+		c.subMu.Unlock()
 		return
 	}
-	// If the weak target has already been collected, the transport binding is
-	// kept separately so cleanup still sends its unsubscribe.
-	c.subMu.Lock()
-	t := c.subscriptionSources[id]
+	delete(c.subscriptions, id)
+	// Remove the weak entry and its binding in one critical section: a new
+	// incarnation must not lose its binding to an already queued cleanup.
+	t, bound := c.subscriptionSources[id]
 	delete(c.subscriptionSources, id)
 	c.subMu.Unlock()
 	if sub := ptr.Value(); sub != nil {
 		sub.mu.RLock()
-		if t == nil {
+		if t == nil && !bound {
 			t = sub.source
 		}
 		sub.mu.RUnlock()
@@ -350,7 +429,16 @@ func (c *Client) receiveSubscription(t *objectTransport, m Message) error {
 		}
 		c.rememberRouters(patch)
 		c.subMu.Lock()
-		sub := c.subscriptions[id].Value()
+		ptr, registered := c.subscriptions[id]
+		sub := ptr.Value()
+		if bound, known := c.subscriptionSources[id]; known && bound != t {
+			sub = nil // a stale transport cannot retire a different incarnation
+		} else if registered {
+			if c.subscriptionSources == nil {
+				c.subscriptionSources = map[ID]*objectTransport{}
+			}
+			c.subscriptionSources[id] = nil
+		}
 		c.subMu.Unlock()
 		if sub != nil {
 			sub.invalidate()
@@ -362,12 +450,22 @@ func (c *Client) receiveSubscription(t *objectTransport, m Message) error {
 		return err
 	}
 	c.subMu.Lock()
-	sub := c.subscriptions[u.Subscription].Value()
+	ptr, registered := c.subscriptions[u.Subscription]
+	sub := ptr.Value()
 	if c.subscriptionSources == nil {
 		c.subscriptionSources = map[ID]*objectTransport{}
 	}
-	if sub != nil {
-		c.subscriptionSources[u.Subscription] = t
+	if bound, known := c.subscriptionSources[u.Subscription]; known && bound != t {
+		sub = nil // includes a present nil terminal binding
+	} else if registered {
+		if u.Change == UpdateResyncRequired {
+			// The server has already removed this listener. Keep a nil marker
+			// until Close/GC removes the weak entry, so optional cleanup cannot
+			// flood a live connection with redundant UNSUBSCRIBE messages.
+			c.subscriptionSources[u.Subscription] = nil
+		} else {
+			c.subscriptionSources[u.Subscription] = t
+		}
 	}
 	c.subMu.Unlock()
 	if sub != nil {
@@ -392,9 +490,16 @@ func (c *Client) failSubscriptions(t *objectTransport) {
 	}
 }
 
-func (c *Client) bindSubscriptionTransport(id ID, t *objectTransport) {
+func (c *Client) bindSubscriptionTransport(id ID, t *objectTransport) error {
 	c.subMu.Lock()
 	sub := c.subscriptions[id].Value()
+	if bound, known := c.subscriptionSources[id]; known && bound == nil {
+		// A failed initial reply may trigger do's automatic transport retry.
+		// The previous listener has retired: sending another SUBSCRIBE would
+		// create a listener whose cleanup the terminal marker would suppress.
+		c.subMu.Unlock()
+		return ErrSubscriptionResync
+	}
 	if sub != nil {
 		if c.subscriptionSources == nil {
 			c.subscriptionSources = map[ID]*objectTransport{}
@@ -409,4 +514,5 @@ func (c *Client) bindSubscriptionTransport(id ID, t *objectTransport) {
 		}
 		sub.mu.Unlock()
 	}
+	return nil
 }

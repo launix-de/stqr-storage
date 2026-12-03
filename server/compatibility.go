@@ -2,6 +2,9 @@
 package server
 
 import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -59,7 +62,12 @@ var SoftwareRevision = "unknown"
 // reject affected control/COW exchanges before interpreting that catalog.
 // v5 adds shared logical account quota domains. Activation requires explicit
 // per-operation support from every member; ordinary compatible reads continue.
-const ProtocolVersion uint64 = 5
+// v6 adds the cluster maxram percentage to the system manifest. Strict
+// manifest decoding makes older members reject that administration image;
+// the ALL-member control protocol cannot publish it until every required
+// member can read it. Existing compatible object operations remain available.
+// v7 advertises owner-result PUTs for replicated CAS and APPEND.
+const ProtocolVersion uint64 = 7
 
 type operationSemantics struct {
 	Emit uint16 `json:"emit"`
@@ -190,8 +198,16 @@ func (s *Server) rememberVersion(id client.ID, p protocolProfile) {
 	}
 }
 func (s *Server) versionsView() map[string]nodeVersionStatus {
+	view, _ := s.versionsViewMetadata(nil)
+	return view
+}
+func (s *Server) versionsViewMetadata(ctx context.Context) (map[string]nodeVersionStatus, error) {
 	local := s.protocolVersion()
 	s.versions.Lock()
+	if err := s.metadataProjection(ctx, uint64(len(s.versions.peers)+1)*768+256); err != nil {
+		s.versions.Unlock()
+		return nil, err
+	}
 	profiles := make(map[string]protocolProfile, len(s.versions.peers)+1)
 	for id, p := range s.versions.peers {
 		profiles[id] = p
@@ -227,14 +243,27 @@ func (s *Server) versionsView() map[string]nodeVersionStatus {
 		}
 		result[id] = v
 	}
-	return result
+	return result, nil
 }
 
 // Push the complete small status view to dashboard subscribers. Bounded queues
 // never block storage; a full queue retries on the next ordinary stats publish.
 func (s *Server) publishVersions() {
-	body := jsonText(s.versionsView())
-	wire := client.EncodeMessage(client.Message{Kind: client.Push, Opcode: nodeVersionsMessage, Body: body})
+	ctx, cleanup, err := s.withNodeMemory(s.ctx)
+	if err != nil {
+		return
+	}
+	defer cleanup()
+	view, err := s.versionsViewMetadata(ctx)
+	if err != nil {
+		return
+	}
+	body, err := s.metadataJSON(ctx, view)
+	if err != nil {
+		return
+	}
+	digest := sha256.Sum256(body)
+	versionDigest := hex.EncodeToString(digest[:])
 	s.wsMu.Lock()
 	defer s.wsMu.Unlock()
 	for ws := range s.sockets {
@@ -242,11 +271,9 @@ func (s *Server) publishVersions() {
 			continue
 		}
 		ws.subMu.Lock()
-		if ws.versionsSubscribed && ws.versionSent != string(body) {
-			select {
-			case ws.responses <- wire:
-				ws.versionSent = string(body)
-			default:
+		if ws.versionsSubscribed && ws.versionSent != versionDigest {
+			if ws.tryQueueMessage(client.Message{Kind: client.Push, Opcode: nodeVersionsMessage, Body: body}) {
+				ws.versionSent = versionDigest
 			}
 		}
 		ws.subMu.Unlock()
@@ -377,6 +404,11 @@ func currentOperationSemantics() map[string]operationSemantics {
 	}
 	for op := peerCowCapture; op <= peerCowSync; op++ {
 		result[fmt.Sprintf("%04x", op)] = operationSemantics{Emit: 1, Min: 1, Max: 1}
+	}
+	// Older peers may send legacy operations; owner-result PUT envelopes must
+	// never be emitted to a peer that would interpret their framed image as input.
+	for _, op := range []uint16{peerReplicaPrepare, peerReplicaReady, peerReplicaChunk, peerReplicaCommit, peerReplicaCommitted, peerReplicaAbort, peerReplicaForget} {
+		result[fmt.Sprintf("%04x", op)] = operationSemantics{Emit: 3, Min: 2, Max: 3}
 	}
 	result[fmt.Sprintf("%04x", client.BucketClone)] = operationSemantics{Emit: 3, Min: 3, Max: 3}
 	for _, op := range []uint16{client.PeerControlReserve, client.PeerControlPrepare, client.PeerControlCommit, client.PeerControlApply, client.PeerControlRelease, client.PeerControlAbort} {

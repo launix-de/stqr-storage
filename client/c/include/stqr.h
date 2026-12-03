@@ -100,6 +100,7 @@ void stqr_free(void *data);
 #define STQR_CAP_ORDERED_MUTATION_PUSH (1U << 22)
 #define STQR_CAP_RESTART_RECONCILIATION (1U << 23)
 #define STQR_CAP_RESUMABLE_LEASE (1U << 24)
+#define STQR_CAP_DIGEST_TRAILER (1U << 25)
 #define STQR_CAP_ACCEPTED_REFERENCES 1048576U
 /* Filesystem-only opt-in; defaults to durable references. Persists across
  * owner routing/reconnect; unsupported accepted-reference peers reject it. */

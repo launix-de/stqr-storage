@@ -92,6 +92,11 @@ func changeAuthorityEpoch(t *testing.T, s *Server, b *Bucket) {
 	t.Helper()
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
+	changeAuthorityEpochLocked(t, s, b)
+}
+
+func changeAuthorityEpochLocked(t *testing.T, s *Server, b *Bucket) {
+	t.Helper()
 	patches := append([]client.MapPatch{}, s.currentSystem.Load().patches...)
 	for i := range patches {
 		if patches[i].Bucket == client.ID(b.ID()) {
@@ -491,7 +496,6 @@ func TestAuthorityFenceRequiresEveryCohortHeader(t *testing.T) {
 
 func TestAuthorityFenceRecoverySubsetCannotConfirmOtherPendingHeader(t *testing.T) {
 	s, _, probe, a, _ := authorityFenceFixture(t)
-	changeAuthorityEpoch(t, s, a)
 	// A separately recovered device can finish its owner fence while a topology
 	// header on another device is not staged yet. Both obligations must survive.
 	memory, err := volume.NewMemory(2 << 20)
@@ -522,7 +526,11 @@ func TestAuthorityFenceRecoverySubsetCannotConfirmOtherPendingHeader(t *testing.
 	probe.entered = entered
 	probe.release = release
 	probe.mu.Unlock()
+	// Publish both pending obligations atomically before the topology worker
+	// can start the deliberately blocked header's batch. The recovered subset
+	// must finish independently of that different physical fence.
 	s.opMu.Lock()
+	changeAuthorityEpochLocked(t, s, a)
 	if _, err = s.planVolumeAuthorityLocked(); err != nil {
 		s.opMu.Unlock()
 		t.Fatal(err)
@@ -657,44 +665,49 @@ func TestAuthorityFenceConcurrentStartAndClose(t *testing.T) {
 	}
 }
 
-func TestAuthorityFenceReaderAdmissionWaitDropsNodeLock(t *testing.T) {
-	s, v, _, a, _ := authorityFenceFixture(t)
+func TestAuthorityFenceIdleReaderDoesNotBlockOrRetainNodeLock(t *testing.T) {
+	s, v, probe, a, _ := authorityFenceFixture(t)
 	changeAuthorityEpoch(t, s, a)
 	reader, err := v.Open(false)
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer reader.Close()
+	entered, release := make(chan struct{}), make(chan struct{})
 	var once sync.Once
-	release := func() { once.Do(func() { reader.Close() }) }
-	defer release()
-	// Stage under admission once, deterministically forcing the busy reader path.
-	staged := make(chan error, 1)
-	go func() { s.opMu.Lock(); err := s.ensureVolumeAuthorityLocked(); s.opMu.Unlock(); staged <- err }()
-	select {
-	case err = <-staged:
-	case <-time.After(time.Second):
-		t.Fatal("header admission waited on a reader under node lock")
-	}
-	var wait *authorityWait
-	if !errors.As(err, &wait) || wait.store != v {
-		t.Fatal("header stage queued behind a reader under admission", err)
-	}
+	unblock := func() { once.Do(func() { close(release) }) }
+	defer unblock()
+	probe.mu.Lock()
+	probe.entered = entered
+	probe.release = release
+	probe.mu.Unlock()
 	done := make(chan error, 1)
 	go func() { done <- s.ensureVolumeAuthority() }()
+	// Idle handles are capabilities, not metadata locks. Force a real device
+	// checkpoint wait and prove it starts without first closing this reader.
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("idle reader blocked authority checkpoint")
+	}
 	admitted := make(chan struct{})
 	go func() { s.opMu.Lock(); s.opMu.Unlock(); close(admitted) }()
 	select {
 	case <-admitted:
 	case <-time.After(time.Second):
-		t.Fatal("reader wait held node admission")
+		t.Fatal("device wait retained node admission")
 	}
-	release()
+	unblock()
 	select {
 	case err := <-done:
 		if err != nil {
 			t.Fatal(err)
 		}
 	case <-time.After(3 * time.Second):
-		t.Fatal("reader release did not resume authority persistence")
+		t.Fatal("authority checkpoint did not finish with idle reader open")
+	}
+	data, _, err := reader.Get(volume.Key{Bucket: a.ID(), Object: volume.ObjectID{1}})
+	if err != nil || string(data) != "durable original" {
+		t.Fatalf("idle reader invalid after checkpoint: %q %v", data, err)
 	}
 }

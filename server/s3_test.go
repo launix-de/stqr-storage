@@ -21,11 +21,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -575,20 +575,55 @@ func TestS3NativeSnapshotVersionMismatchEmitsNoBytes(t *testing.T) {
 	}
 }
 
-// The child is killed without Go defers. Its staging descriptor must already
-// be unlinked, so kernel descriptor teardown releases even a partial body.
-func TestS3StagingFileReleasedOnProcessKill(t *testing.T) {
-	if os.Getenv("STQR_S3_STAGE_CHILD") == "1" {
-		api := client.NewS3(nil)
-		_, err := api.Put(context.Background(), "killed", &s3StageReadyReader{}, 1<<20, client.S3PutOptions{})
-		t.Fatal("child upload unexpectedly returned", err)
-	}
-	if runtime.GOOS != "linux" {
-		t.Skip("checks Linux open-unlinked file lifetime")
+// A partially received native body is private, even if its process dies without
+// running Abort. Reopening must preserve committed objects and reclaim the
+// unpublished reservation without a separate payload spool.
+func TestS3NativeStageReleasedOnProcessKill(t *testing.T) {
+	key := volume.Key{Bucket: volume.ID{1}, Object: volume.ObjectID{1}}
+	pending := volume.Key{Bucket: volume.ID{1}, Object: volume.ObjectID{2}}
+	if path := os.Getenv("STQR_S3_NATIVE_STAGE_CHILD"); path != "" {
+		v, err := volume.New(path, 0, volume.HDD)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r, err := v.BeginBody(pending, 8<<20, 64<<10, volume.Options{Accepted: true}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = r.WriteAt(bytes.Repeat([]byte("x"), 32768), 0); err != nil {
+			t.Fatal(err)
+		}
+		fmt.Println("S3_NATIVE_STAGE_READY")
+		_, _ = io.Copy(io.Discard, os.Stdin)
+		t.Fatal("child unexpectedly resumed")
 	}
 	dir := t.TempDir()
-	cmd := exec.Command(os.Args[0], "-test.run=^TestS3StagingFileReleasedOnProcessKill$")
-	cmd.Env = append(os.Environ(), "STQR_S3_STAGE_CHILD=1", "TMPDIR="+dir)
+	path := filepath.Join(dir, "native.volume")
+	v, err := volume.New(path, 16<<20, volume.HDD)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := v.Open(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = h.Put(key, []byte("durable baseline"), volume.Options{})
+	h.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = v.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if err = v.Close(); err != nil {
+		t.Fatal(err)
+	}
+	bad := filepath.Join(dir, "unusable-tmp")
+	if err = os.WriteFile(bad, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestS3NativeStageReleasedOnProcessKill$")
+	cmd.Env = append(os.Environ(), "STQR_S3_NATIVE_STAGE_CHILD="+path, "TMPDIR="+bad)
 	input, err := cmd.StdinPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -598,18 +633,17 @@ func TestS3StagingFileReleasedOnProcessKill(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
 	if err = cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
 	defer cmd.Process.Kill()
-	if _, err = input.Write(make([]byte, 32768)); err != nil {
-		t.Fatal(err)
-	}
 	ready := make(chan bool, 1)
 	go func() {
 		scanner := bufio.NewScanner(output)
 		for scanner.Scan() {
-			if scanner.Text() == "S3_STAGE_READY" {
+			if scanner.Text() == "S3_NATIVE_STAGE_READY" {
 				ready <- true
 				return
 			}
@@ -619,48 +653,46 @@ func TestS3StagingFileReleasedOnProcessKill(t *testing.T) {
 	select {
 	case ok := <-ready:
 		if !ok {
-			t.Fatal("child did not stage data")
+			t.Fatal("child did not stage native data", stderr.String())
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("child staging timeout")
-	}
-	fds, err := os.ReadDir(fmt.Sprintf("/proc/%d/fd", cmd.Process.Pid))
-	if err != nil {
-		t.Fatal(err)
-	}
-	found := false
-	for _, fd := range fds {
-		path := fmt.Sprintf("/proc/%d/fd/%s", cmd.Process.Pid, fd.Name())
-		name, _ := os.Readlink(path)
-		if strings.Contains(name, "stqr-s3-body-") {
-			st, e := os.Stat(path)
-			if !strings.HasSuffix(name, " (deleted)") || e != nil || st.Size() == 0 {
-				t.Fatal("staging file is linked or empty", name, e)
-			}
-			found = true
-		}
-	}
-	if !found {
-		t.Fatal("missing staged descriptor")
+	case <-time.After(10 * time.Second):
+		t.Fatal("native staging timeout", stderr.String())
 	}
 	if err = cmd.Process.Kill(); err != nil {
 		t.Fatal(err)
 	}
 	if err = cmd.Wait(); err == nil {
-		t.Fatal("child was not killed")
+		t.Fatal("child not killed")
 	}
-	entries, err := os.ReadDir(dir)
-	if err != nil || len(entries) != 0 {
-		t.Fatal("killed upload left files", entries, err)
+	// Linux may finish releasing the killed process's mapped file references
+	// just after waitpid reports exit. Retry only exclusive-open admission;
+	// corruption or other recovery failures are never retried here.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		v, err = volume.New(path, 0, volume.HDD)
+		if !errors.Is(err, syscall.EAGAIN) || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(time.Millisecond)
 	}
-}
-
-type s3StageReadyReader struct{ reads int }
-
-func (r *s3StageReadyReader) Read(p []byte) (int, error) {
-	if r.reads == 1 {
-		fmt.Println("S3_STAGE_READY")
+	if err != nil {
+		t.Fatal(err)
 	}
-	r.reads++
-	return os.Stdin.Read(p)
+	defer v.Close()
+	h, err = v.Open(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	data, _, err := h.Get(key)
+	if err != nil || string(data) != "durable baseline" {
+		t.Fatalf("baseline changed: %q %v", data, err)
+	}
+	if _, err = h.Stat(pending); !errors.Is(err, volume.ErrNotFound) {
+		t.Fatalf("unpublished body became visible: %v", err)
+	}
+	// Allocating a larger object proves abandoned native capacity is reusable.
+	if _, err = h.Put(pending, bytes.Repeat([]byte("r"), 9<<20), volume.Options{}); err != nil {
+		t.Fatal("unpublished capacity retained", err)
+	}
 }

@@ -36,6 +36,9 @@ func (s *Server) maintainS3(ctx context.Context, now time.Time) error {
 	return nil
 }
 func (s *Server) maintainS3Bucket(ctx context.Context, now time.Time, d BucketDescription, accounts *accountsIndex, admin account) error {
+	ctx = client.WithMemoryBudget(ctx, s.memoryBudgetPool())
+	ctx, releaseMetadata := client.MetadataMemoryScope(ctx)
+	defer releaseMetadata()
 	id, e := bucketID(d.ID)
 	if e != nil {
 		return e
@@ -180,6 +183,9 @@ func (s *Server) maintainS3Page(ctx context.Context, now time.Time, cursor *s3Ma
 		return e
 	}
 	defer closeAPI()
+	ctx = client.WithMemoryBudget(ctx, s.memoryBudgetPool())
+	ctx, releaseMetadata := client.MetadataMemoryScope(ctx)
+	defer releaseMetadata()
 	uploads, next, e := api.MultipartUploadsPage(ctx, cursor.after[d.ID], s3MaintenancePageObjects, s3MaintenancePageBytes)
 	if e != nil {
 		return e

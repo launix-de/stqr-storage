@@ -38,6 +38,8 @@ func TestDashboardGlobalCapacityBarsBrowser(t *testing.T) {
 	admin := source.node.cfg.Auth.BootstrapAdmin
 	input, _ := json.Marshal(map[string]string{"url": source.node.cfg.Node.Advertise, "username": admin.Username, "password": admin.Password, "capacity": strconv.FormatUint(total, 10), "minimumUsed": strconv.Itoa(len(payload))})
 	cmd := exec.CommandContext(ctx, "node", "dashboard_capacity_browser.mjs")
+	// Screenshots go to the test directory, never the shared system temp dir.
+	cmd.Env = append(os.Environ(), "STQR_TEST_BROWSER_OUTPUT_DIR="+t.TempDir())
 	cmd.Stdin = bytes.NewReader(input)
 	out, err := cmd.CombinedOutput()
 	if err != nil {

@@ -2,6 +2,7 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"time"
 
@@ -24,12 +25,44 @@ type dashboardBucketUsage struct {
 }
 
 func (s *Server) dashboardBucketUsage() dashboardBucketUsage {
-	local := s.CollectStats(client.StatsFilter{})
+	view, _ := s.dashboardBucketUsageMetadata(nil)
+	return view
+}
+func (s *Server) dashboardBucketUsageMetadata(ctx context.Context) (dashboardBucketUsage, error) {
+	local, err := s.collectStatsMetadata(ctx, client.StatsFilter{})
+	if err != nil {
+		return dashboardBucketUsage{}, err
+	}
+	if err = s.metadataProjection(ctx, 512); err != nil {
+		return dashboardBucketUsage{}, err
+	}
 	image := dashboardBucketUsage{controller: s.controller != nil, placement: s.placement.Load(), values: make(map[client.ID]map[client.ID]client.BucketStats), local: local.Node, system: s.system.Stats()}
 	image.ownerVolumes = make(map[client.ID]map[client.ID]bool)
 	image.localLogical = make(map[client.ID]uint64)
-	image.localAmbiguous = len(s.quotaVolumes()) > 1
-	for _, b := range s.bucketSnapshots() {
+	s.mu.RLock()
+	count := 0
+	for _, v := range s.volumes {
+		if v.store != s.system {
+			count++
+		}
+	}
+	s.mu.RUnlock()
+	image.localAmbiguous = count > 1
+	var list []BucketDescription
+	if ctx == nil {
+		list = s.bucketSnapshots()
+	} else {
+		var release func()
+		list, release, err = s.metadataBucketSnapshots(ctx)
+		if err != nil {
+			return dashboardBucketUsage{}, err
+		}
+		defer release()
+	}
+	if err = s.metadataProjection(ctx, uint64(len(list))*96+128); err != nil {
+		return dashboardBucketUsage{}, err
+	}
+	for _, b := range list {
 		bucket, err := s.Bucket(mustBucketID(b.ID))
 		if err != nil {
 			continue
@@ -38,9 +71,12 @@ func (s *Server) dashboardBucketUsage() dashboardBucketUsage {
 			image.localLogical[client.ID(bucket.ID())] = n
 		}
 	}
-	add := func(snapshot client.StatsSnapshot) {
+	add := func(snapshot client.StatsSnapshot) error {
 		if snapshot.MembershipEpoch != local.MembershipEpoch || snapshot.Generation != local.Generation || snapshot.MapRevision != local.MapRevision {
-			return
+			return nil
+		}
+		if err := s.metadataProjection(ctx, uint64(len(snapshot.Buckets))*768+uint64(len(snapshot.Volumes))*96+256); err != nil {
+			return err
 		}
 		entries := make(map[client.ID]client.BucketStats, len(snapshot.Buckets))
 		for _, b := range snapshot.Buckets {
@@ -52,6 +88,7 @@ func (s *Server) dashboardBucketUsage() dashboardBucketUsage {
 		}
 		image.ownerVolumes[snapshot.Node] = volumes
 		image.values[snapshot.Node] = entries
+		return nil
 	}
 	// Legacy telemetry represents unavailable local quota accounting as zero
 	// counters. Do not promote those placeholders to known dashboard usage.
@@ -71,18 +108,23 @@ func (s *Server) dashboardBucketUsage() dashboardBucketUsage {
 		}
 	}
 	if localKnown {
-		add(local)
+		if err := add(local); err != nil {
+			return dashboardBucketUsage{}, err
+		}
 	}
 	s.peerStatsMu.RLock()
 	for _, peer := range s.peerStats {
 		if peer.online && peer.snapshot != nil && peer.connection != nil &&
 			peer.snapshot.Node == peer.connection.Node && peer.snapshot.BootID == peer.connection.Boot &&
 			time.Since(peer.lastSeen) < 10*time.Second {
-			add(*peer.snapshot)
+			if err := add(*peer.snapshot); err != nil {
+				s.peerStatsMu.RUnlock()
+				return dashboardBucketUsage{}, err
+			}
 		}
 	}
 	s.peerStatsMu.RUnlock()
-	return image
+	return image, nil
 }
 
 func (image dashboardBucketUsage) used(d BucketDescription) (uint64, error) {

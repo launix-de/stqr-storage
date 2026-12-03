@@ -50,12 +50,58 @@ function decodeResponse(op,body){const r=new Reader(body),status=Number(r.v()),h
 export function sha256(bytes){const k=[0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2];const h=new Uint32Array([0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19]);const len=Math.ceil((bytes.length+9)/64)*64,b=new Uint8Array(len);b.set(bytes);b[bytes.length]=128;const view=new DataView(b.buffer);view.setBigUint64(len-8,BigInt(bytes.length)*8n);const w=new Uint32Array(64),rr=(a,n)=>(a>>>n)|(a<<(32-n));for(let off=0;off<len;off+=64){for(let i=0;i<16;i++)w[i]=view.getUint32(off+i*4);for(let i=16;i<64;i++){const a=w[i-15],c=w[i-2];w[i]=(rr(a,7)^rr(a,18)^(a>>>3))+w[i-16]+(rr(c,17)^rr(c,19)^(c>>>10))+w[i-7]}let [a,c,d,e,f,g,j,l]=h;for(let i=0;i<64;i++){const t1=l+(rr(f,6)^rr(f,11)^rr(f,25))+((f&g)^(~f&j))+k[i]+w[i],t2=(rr(a,2)^rr(a,13)^rr(a,22))+((a&c)^(a&d)^(c&d));l=j;j=g;g=f;f=(e+t1)>>>0;e=d;d=c;c=a;a=(t1+t2)>>>0}for(const [i,v]of [a,c,d,e,f,g,j,l].entries())h[i]+=v}const out=new Uint8Array(32),ov=new DataView(out.buffer);h.forEach((v,i)=>ov.setUint32(i*4,v));return out}
 
 export class NodeConnection{
- constructor(csrf,onState,onStats){this.csrf=csrf;this.onState=onState;this.onStats=onStats;this.pending=new Map;this.outbox=[];this.parts=new Map;this.stopped=false;this.retry=500;this.sub=newID();this.deletions=Promise.resolve();this.connect()}
- connect(){if(this.stopped)return;const ws=this.ws=new WebSocket(`ws://${location.host}/api/ws`,['stqr.v2',`csrf.${this.csrf}`]);ws.binaryType='arraybuffer';ws.onopen=()=>{this.retry=500;this.onState(true);this.onOpen?.();this.flush()};ws.onmessage=e=>{try{this.receive(e.data)}catch(err){console.error(err);this.onProtocolError?.(err);ws.close(1002,'invalid STQR message')}};ws.onerror=()=>{};ws.onclose=()=>{this.onState(false);this.outbox=[];this.parts.clear();for(const [id,p]of this.pending){const e=Error(`Verbindung unterbrochen. Ausgang unklar; Operations-ID: ${id}`);e.operationID=id;p.reject(e)}this.pending.clear();if(!this.stopped){Promise.resolve().then(()=>this.onDisconnect?.()).catch(()=>{});this.reconnect=setTimeout(()=>this.connect(),this.retry);this.retry=Math.min(10000,this.retry*2)}}}
- request(op,body=new Uint8Array,id=newID(),resultOpcode=op){if(this.stopped||this.ws?.readyState!==WebSocket.OPEN)return Promise.reject(Error('Keine Verbindung zur Node'));if(this.outbox.length>=64||this.pending.size>=12)return Promise.reject(Error('Sendequeue voll (WOULD_BLOCK)'));const m=envelope(op,body,id);return new Promise((resolve,reject)=>{this.pending.set(id,{resolve,reject,op,resultOpcode});this.outbox.push(m.bytes);this.flush()})}
- fireAndForget(op,body=new Uint8Array){if(this.ws?.readyState!==WebSocket.OPEN||this.outbox.length>=64)throw Error('Sendequeue nicht verfügbar (WOULD_BLOCK)');this.outbox.push(envelope(op,body,newID(),0).bytes);this.flush()}
- flush(){clearTimeout(this.flushTimer);while(this.outbox.length&&this.ws.readyState===WebSocket.OPEN&&this.ws.bufferedAmount<1<<20)this.ws.send(this.outbox.shift());if(this.outbox.length)this.flushTimer=setTimeout(()=>this.flush(),25)}
- receive(buffer){const r=new Reader(buffer);if(r.u8()!==1)throw Error('Unbekannte STQR-Version');const kind=r.u8(),op=r.u16(),id=r.id(),body=r.take(r.b.length-r.at);if(kind===2){const p=this.pending.get(id);if(!p)return;this.pending.delete(id);try{if(op!==p.op)throw Error('Antwort-Opcode stimmt nicht');p.resolve(decodeResponse(p.resultOpcode??op,body))}catch(e){e.operationID=id;p.reject(e)}return}if(kind!==3)throw Error('Unerwarteter Nachrichtentyp');if(op===OP.NODE_VERSIONS){const v=new Reader(body);const statuses=JSON.parse(v.text());v.done();this.onVersions?.(statuses)}else if(op===OP.STATS_SNAPSHOT)this.statsPart(body);else if(op===OP.EVENT){const e=new Reader(body);const cause=e.id(),status=Number(e.v()),message=e.text();e.done();this.onEvent?.({cause,status,message})}}
+ // Credit includes a nonzero request descriptor and conservative encoded-frame
+ // overhead. Retain it until the reply: sending is not completion or permission to replay.
+ constructor(csrf,onState,onStats,options={}){
+  const limit=options?.maxPendingBytes??(1<<20);
+  if(!options||typeof options!=='object'||Array.isArray(options)||('maxPendingBytes'in options&&(!Number.isSafeInteger(options.maxPendingBytes)||options.maxPendingBytes<0)))throw Error('Invalid maxPendingBytes');
+  this.maxPendingBytes=limit;this.pendingBytes=0;this.csrf=csrf;this.onState=onState;this.onStats=onStats;this.pending=new Map;this.outbox=[];this.parts=new Map;this.stopped=false;this.retry=500;this.sub=newID();this.deletions=Promise.resolve();this.connect();
+ }
+ releaseCredit(credit){if(credit?.bytes){this.pendingBytes-=credit.bytes;credit.bytes=0}}
+ reserveCredit(body,request){
+  if(!(body instanceof Uint8Array))throw Error('Message body must be bytes');
+  const bytes=(request?512:0)+2*(body.byteLength+64),buffered=this.ws?.bufferedAmount??0;
+  if(!Number.isSafeInteger(bytes)||bytes>this.maxPendingBytes-this.pendingBytes-buffered)throw Error('Sendequeue voll (WOULD_BLOCK)');
+  this.pendingBytes+=bytes;return {bytes};
+ }
+ encodeFrame(op,body,id,kind){const frame=new Uint8Array(20+body.byteLength);frame.set(new Writer().u8(1).u8(kind).u16(op).id(id).bytes());frame.set(body,20);return frame}
+ drain(){
+  clearTimeout(this.flushTimer);
+  for(const [id,p]of this.pending){this.releaseCredit(p.credit);const e=Error(`Verbindung unterbrochen. Ausgang unklar; Operations-ID: ${id}`);e.operationID=id;p.reject(e)}
+  this.pending.clear();for(const entry of this.outbox)this.releaseCredit(entry.credit);this.outbox=[];this.releaseCredit(this.sending?.credit);this.parts.clear();
+ }
+ disconnected(ws){
+  if(this.ws!==ws)return;
+  this.ws=null;this.drain();try{ws.close()}catch{}
+  this.onState(false);
+  if(!this.stopped){Promise.resolve().then(()=>this.onDisconnect?.()).catch(()=>{});clearTimeout(this.reconnect);this.reconnect=setTimeout(()=>this.connect(),this.retry);this.retry=Math.min(10000,this.retry*2)}
+ }
+ connect(){
+  if(this.stopped)return;clearTimeout(this.reconnect);if(this.ws)this.disconnected(this.ws);clearTimeout(this.reconnect);
+  const ws=this.ws=new WebSocket(`ws://${location.host}/api/ws`,['stqr.v2',`csrf.${this.csrf}`]);ws.binaryType='arraybuffer';
+  ws.onopen=()=>{if(this.ws!==ws||this.stopped)return;this.retry=500;this.onState(true);this.onOpen?.();this.flush()};
+  ws.onmessage=e=>{if(this.ws!==ws||this.stopped)return;try{this.receive(e.data)}catch(err){console.error(err);this.disconnected(ws);this.onProtocolError?.(err)}};
+  ws.onerror=()=>{};ws.onclose=()=>this.disconnected(ws);
+ }
+ request(op,body=new Uint8Array,id=newID(),resultOpcode=op){
+  if(this.stopped||this.ws?.readyState!==WebSocket.OPEN)return Promise.reject(Error('Keine Verbindung zur Node'));
+  let credit,bytes;
+  try{if(typeof id!=='string'||!/^[0-9a-f]{32}$/i.test(id))throw Error('Ungültige ID');id=id.toLowerCase();if(this.pending.has(id))throw Error('Operations-ID bereits aktiv');credit=this.reserveCredit(body,true);bytes=this.encodeFrame(op,body,id,1)}catch(e){this.releaseCredit(credit);return Promise.reject(e)}
+  return new Promise((resolve,reject)=>{const pending={resolve,reject,op,resultOpcode,credit,sent:false};this.pending.set(id,pending);this.outbox.push({bytes,credit,pending});this.flush()});
+ }
+ fireAndForget(op,body=new Uint8Array){
+  if(this.stopped||this.ws?.readyState!==WebSocket.OPEN)throw Error('Sendequeue nicht verfügbar (WOULD_BLOCK)');
+  const credit=this.reserveCredit(body,false);try{const bytes=this.encodeFrame(op,body,newID(),0);this.outbox.push({bytes,credit});this.flush()}catch(e){this.releaseCredit(credit);throw e}
+ }
+ flush(){
+  clearTimeout(this.flushTimer);const ws=this.ws;
+  while(this.outbox.length&&this.ws===ws&&ws?.readyState===WebSocket.OPEN&&ws.bufferedAmount<1<<20){
+   const entry=this.sending=this.outbox.shift();if(entry.pending)entry.pending.sent=true;
+   try{ws.send(entry.bytes)}catch{this.disconnected(ws);return}finally{if(!entry.pending)this.releaseCredit(entry.credit);this.sending=null}
+  }
+  if(this.outbox.length)this.flushTimer=setTimeout(()=>this.flush(),25);
+ }
+ receive(buffer){const r=new Reader(buffer);if(r.u8()!==1)throw Error('Unbekannte STQR-Version');const kind=r.u8(),op=r.u16(),id=r.id(),body=r.take(r.b.length-r.at);if(kind===2){const p=this.pending.get(id);if(!p)return;if(p.sent===false)throw Error('Antwort auf ungesendete Operation');this.pending.delete(id);if(p.credit)this.releaseCredit(p.credit);try{if(op!==p.op)throw Error('Antwort-Opcode stimmt nicht');p.resolve(decodeResponse(p.resultOpcode??op,body))}catch(e){e.operationID=id;p.reject(e)}return}if(kind!==3)throw Error('Unerwarteter Nachrichtentyp');if(op===OP.NODE_VERSIONS){const v=new Reader(body);const statuses=JSON.parse(v.text());v.done();this.onVersions?.(statuses)}else if(op===OP.STATS_SNAPSHOT)this.statsPart(body);else if(op===OP.EVENT){const e=new Reader(body);const cause=e.id(),status=Number(e.v()),message=e.text();e.done();this.onEvent?.({cause,status,message})}}
  statsPart(body){
   const r=new Reader(body),subscription=r.id(),source=r.id(),boot=r.id(),seq=r.u64(),index=r.u32(),count=r.u32(),digest=r.take(32),data=r.blob();r.done();
   if(subscription!==this.sub)return;
@@ -84,7 +130,8 @@ export class NodeConnection{
 
  getRates(ids=[]){if(ids.length>1000)return Promise.reject(Error('Zu viele Benutzer für die Statistik'));const w=new Writer().u16(1).v(ids.length);for(const id of ids)w.id(id);return this.request(OP.STATS_RATES,w.bytes())}
  subscribeVersions(enabled=true){return this.request(OP.NODE_VERSIONS,new Writer().bool(enabled).bytes()).then(v=>{this.onVersions?.(v);return v})}
- stop(){this.stopped=true;clearTimeout(this.reconnect);clearTimeout(this.flushTimer);if(this.ws?.readyState===WebSocket.OPEN){try{this.fireAndForget(OP.STATS_UNSUBSCRIBE,new Writer().id(this.sub).bytes())}catch{}}this.ws?.close()}
+ stop(){if(this.stopped)return;if(this.ws?.readyState===WebSocket.OPEN){try{this.fireAndForget(OP.STATS_UNSUBSCRIBE,new Writer().id(this.sub).bytes())}catch{}}this.stopped=true;clearTimeout(this.reconnect);const ws=this.ws;if(ws)this.disconnected(ws);else this.drain()}
+
  forNode(target){
   const scoped={request:(op,body=new Uint8Array,id=newID())=>this.request(OP.NODE_ADMIN,new Writer().id(target).u16(op).blob(body).bytes(),id,op)};
   for(const name of ['getRates','listUsersPage','adminPage','stageRecoveryVolume','commitRecoveredVolumes','releaseRecoveryVolume','drainNode','shortShutdown','getConfig','setConfig','volumeGrowInfo','growVolume','volumeCapacity','listVolumeCandidates','addVolume','releaseVolumePlacement','removeVolume','rescanVolume','operationStatus'])scoped[name]=NodeConnection.prototype[name];

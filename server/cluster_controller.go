@@ -42,6 +42,10 @@ func (s *Server) initClusterControl(dataDir string) error {
 	if err != nil {
 		return err
 	}
+	if err = s.configureVolumeMemory(ledger.journal.store); err != nil {
+		ledger.journal.close()
+		return err
+	}
 	s.control = &controlRuntime{server: s, ledger: ledger, install: s.installSystemView}
 	s.controller = &clusterController{server: s, wake: make(chan struct{}, 1)}
 	s.controller.coordinator = &controlCoordinator{ledger: ledger, participants: peerControlParticipants{runtime: s.control}}
@@ -489,6 +493,7 @@ func (c *clusterController) finishReservedChange(ctx context.Context, claim cont
 		roots[node] = info.root
 	}
 	source := c.server
+	var maxRAMPercent *uint64
 	status := 200
 	var result []byte
 	if build != nil {
@@ -518,6 +523,7 @@ func (c *clusterController) finishReservedChange(ctx context.Context, claim cont
 				}
 			}
 			source = draft.server
+			maxRAMPercent = draft.maxRAMPercent
 			result, status = draft.result, draft.status
 		}
 	}
@@ -564,6 +570,17 @@ func (c *clusterController) finishReservedChange(ctx context.Context, claim cont
 	bundle, err := source.captureSystemImage(membership, base.Sequence+1, base.Generation, base.MapRevision, roots, patches, reserves)
 	if err != nil {
 		return nil, 0, err
+	}
+	if maxRAMPercent == nil {
+		if current := c.server.currentSystem.Load(); current != nil && current.manifest.MaxRAMPercent != 0 {
+			value := current.manifest.MaxRAMPercent
+			maxRAMPercent = &value
+		}
+	}
+	if maxRAMPercent != nil {
+		if err := setBundleMaxRAM(bundle, *maxRAMPercent); err != nil {
+			return nil, 0, err
+		}
 	}
 	if err := c.server.preserveQuotaProtocol(bundle, descriptions); err != nil {
 		return nil, 0, err

@@ -1,6 +1,6 @@
 import os,time,json,re,subprocess,base64,urllib.request,statistics,random
 from pathlib import Path
-W=Path('/tmp/stqr-throughput-benchmark');D=Path('/home/carli/.cache/stqr-throughput-20261123');CFG=D/'stqr.yaml';URL='http://127.0.0.1:17421'
+W=Path(__file__).resolve().parent;D=Path('/home/carli/.cache/stqr-throughput-20261123');CFG=D/'stqr.yaml';URL='http://127.0.0.1:17421'
 c=CFG.read_text();user=re.search(r'username: (.+)',c)[1].strip();pw=re.search(r'password: (.+)',c)[1].strip();headers={'Authorization':'Basic '+base64.b64encode((user+':'+pw).encode()).decode(),'Content-Type':'application/json','Idempotency-Key':__import__('uuid').uuid4().hex}
 with urllib.request.urlopen(urllib.request.Request(URL+'/api/volumes',json.dumps({'name':'data','source':0,'class':'hdd','size_bytes':2<<30}).encode(),headers=headers),timeout=30) as r:r.read()
 rows=[];processes={};B={};N=128;SIZE=32<<20;block=os.urandom(1<<20);script=b'<?php return 7; /*';script+=b'x'*(4096-len(script)-3)+b'*/\n'

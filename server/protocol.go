@@ -40,104 +40,121 @@ func encodeAck(op Operation) []byte {
 func jsonText(v any) []byte {
 	b, _ := json.Marshal(v)
 	e := client.Encoder{}
-	e.Text(string(b))
+	e.Blob(b)
 	return e.B
 }
 
 // Normal bucket connections can negotiate and use only object/routing messages.
 // This gate is shared by HTTP and WebSocket, not claimed by a client enum.
 func (s *Server) dispatchAs(m client.Message, ws *wsSession, p principal) ([]byte, int) {
+	ctx := p.requestContext
+	if ctx == nil {
+		ctx = s.ctx
+	}
+	if ws != nil {
+		ctx = ws.connectionContext(ctx, m.ID)
+	}
+	p.requestContext = ctx
+
 	if p.connection != nil {
 		if p.connection.invalid.Load() {
-			return client.ResponseBody(403, nil, "connection authorization revoked"), 403
+			return s.bufferedResponse(ctx, ws, 403, nil, "connection authorization revoked")
 		}
 		if p.connection.frontendPermission != 0 {
 			if err := checkPeerMessage(s.protocolVersion(), p.connection.peerProfile, m); err != nil {
-				return client.ResponseBody(426, nil, err.Error()), 426
+				return s.bufferedResponse(ctx, ws, 426, nil, err.Error())
 			}
 		}
 		if p.connection.bucket != nil && m.Opcode != client.Hello && m.Opcode != client.Ping && !(m.Opcode >= 0x0100 && m.Opcode <= client.BucketObjectList || m.Opcode == client.ObjectAccepted || m.Opcode == client.BucketObjectLease || m.Opcode == client.BucketMaintenanceEnd || m.Opcode == client.BucketStatFS || m.Opcode == client.BucketSync || m.Opcode == client.ConnectionSync || m.Opcode == client.ObjectReference) {
-			return client.ResponseBody(403, nil, "bucket connection has no administrative privileges"), 403
+			return s.bufferedResponse(ctx, ws, 403, nil, "bucket connection has no administrative privileges")
 		}
 	}
 	if s.storageWarming.Load() && !storageWarmReadMessage(m) {
-		return client.ResponseBody(503, nil, s.storageUnavailable().Error()), 503
+		return s.bufferedResponse(ctx, ws, 503, nil, s.storageUnavailable().Error())
 	}
 	if m.Opcode == client.StatsRatesGet {
 		if !p.isAdmin() {
-			return client.ResponseBody(403, nil, "administrator required"), 403
+			return s.bufferedResponse(ctx, ws, 403, nil, "administrator required")
 		}
 		if m.Kind != client.Request {
-			return client.ResponseBody(400, nil, "rate frames require a request"), 400
+			return s.bufferedResponse(ctx, ws, 400, nil, "rate frames require a request")
 		}
 		result, err := s.dashboardRateFrames(m.Body)
 		if err != nil {
 			status := statusOf(err)
-			return client.ResponseBody(status, nil, err.Error()), status
+			return s.bufferedResponse(ctx, ws, status, nil, err.Error())
 		}
-		return client.ResponseBody(200, result, ""), 200
+		return s.bufferedResponse(ctx, ws, 200, result, "")
 	}
 	if m.Opcode == client.BucketFormatOpen {
 		return s.openSocketBucketFormat(m, ws, p)
 	}
 	if err := checkSocketBucketFormat(m, p); err != nil {
 		status := statusOf(err)
-		return client.ResponseBody(status, nil, err.Error()), status
+		return s.bufferedResponse(ctx, ws, status, nil, err.Error())
 	}
 
 	if m.Opcode >= clusterJoinStatus && m.Opcode <= clusterJoinPrepare {
 		if ws != nil && m.Opcode == clusterJoinPrepare {
-			return client.ResponseBody(400, nil, "use the native HTTP message endpoint for join"), 400
+			return s.bufferedResponse(ctx, ws, 400, nil, "use the native HTTP message endpoint for join")
 		}
 		body, status, err := s.executeClusterJoin(m, p)
 		if err != nil {
-			return client.ResponseBody(status, nil, err.Error()), status
+			return s.bufferedResponse(ctx, ws, status, nil, err.Error())
 		}
-		return client.ResponseBody(status, body, ""), status
+		return s.bufferedResponse(ctx, ws, status, body, "")
 	}
 	if m.Opcode == nodeVersionsMessage {
 		if !p.isAdmin() {
-			return client.ResponseBody(403, nil, "administrator required"), 403
+			return s.bufferedResponse(ctx, ws, 403, nil, "administrator required")
 		}
 		if ws == nil || m.Kind != client.Request {
-			return client.ResponseBody(400, nil, "version subscription requires a WebSocket request"), 400
+			return s.bufferedResponse(ctx, ws, 400, nil, "version subscription requires a WebSocket request")
 		}
 		d := client.Decoder{B: m.Body}
 		enabled := d.Bool()
 		if d.Done() != nil {
-			return client.ResponseBody(400, nil, "invalid version subscription"), 400
+			return s.bufferedResponse(ctx, ws, 400, nil, "invalid version subscription")
 		}
 		ws.subMu.Lock()
 		ws.versionsSubscribed = enabled
 		ws.versionSent = ""
 		ws.subMu.Unlock()
-		return client.ResponseBody(200, jsonText(s.versionsView()), ""), 200
+		view, err := s.versionsViewMetadata(ctx)
+		if err != nil {
+			return s.bufferedResponse(ctx, ws, objectStatus(err), nil, err.Error())
+		}
+		raw, err := s.metadataJSON(ctx, view)
+		if err != nil {
+			return s.bufferedResponse(ctx, ws, objectStatus(err), nil, err.Error())
+		}
+		return s.bufferedResponse(ctx, ws, 200, raw, "")
 	}
 	if m.Opcode == client.NodeHelloMessage {
 		if !p.isPeer() {
-			return client.ResponseBody(403, nil, "cluster peer required"), 403
+			return s.bufferedResponse(ctx, ws, 403, nil, "cluster peer required")
 		}
 		result, err := s.nodeHello(m, ws, p)
 		if err != nil {
 			status := statusOf(err)
-			return client.ResponseBody(status, nil, err.Error()), status
+			return s.bufferedResponse(ctx, ws, status, nil, err.Error())
 		}
-		return client.ResponseBody(200, result, ""), 200
+		return s.bufferedResponse(ctx, ws, 200, result, "")
 	}
 	if p.isPeer() {
 		if m.Opcode == client.Hello || m.Opcode == client.Ping {
-			return s.dispatch(m, ws)
+			return s.dispatch(m, ws, ctx)
 		}
 		if p.connection == nil || !p.connection.peerVerified.Load() {
-			return client.ResponseBody(403, nil, "NODE_HELLO identity binding required"), 403
+			return s.bufferedResponse(ctx, ws, 403, nil, "NODE_HELLO identity binding required")
 		}
 		if err := checkPeerMessage(s.protocolVersion(), p.connection.peerProfile, m); err != nil {
-			return client.ResponseBody(426, nil, err.Error()), 426
+			return s.bufferedResponse(ctx, ws, 426, nil, err.Error())
 		}
 		if view := s.currentSystem.Load(); view != nil {
 			node, _ := parseID(p.User.ID)
 			if hasControlNode(view.manifest.Membership.Excluded, client.ID(node)) {
-				return client.ResponseBody(403, nil, "peer is excluded from committed membership"), 403
+				return s.bufferedResponse(ctx, ws, 403, nil, "peer is excluded from committed membership")
 			}
 		}
 		if m.Kind == client.Request {
@@ -150,7 +167,7 @@ func (s *Server) dispatchAs(m client.Message, ws *wsSession, p principal) ([]byt
 			actor, _ := parseID(p.User.ID)
 			view := s.currentSystem.Load()
 			if view == nil || !hasControlNode(membershipIDs(view.manifest.Membership), client.ID(actor)) {
-				return client.ResponseBody(403, nil, "admitted transfer peer required"), 403
+				return s.bufferedResponse(ctx, ws, 403, nil, "admitted transfer peer required")
 			}
 			request := p.requestContext
 			if request == nil {
@@ -159,17 +176,17 @@ func (s *Server) dispatchAs(m client.Message, ws *wsSession, p principal) ([]byt
 			result, err := s.transferPeer(request, m)
 			if err != nil {
 				status := objectStatus(err)
-				return client.ResponseBody(status, nil, err.Error()), status
+				return s.bufferedResponse(ctx, ws, status, nil, err.Error())
 			}
-			return client.ResponseBody(200, result, ""), 200
+			return s.bufferedResponse(ctx, ws, 200, result, "")
 		}
 		if m.Opcode == peerBucketFormat {
 			result, err := s.receiveBucketFormat(s.ctx, m.Body)
 			if err != nil {
 				status := statusOf(err)
-				return client.ResponseBody(status, nil, err.Error()), status
+				return s.bufferedResponse(ctx, ws, status, nil, err.Error())
 			}
-			return client.ResponseBody(200, result, ""), 200
+			return s.bufferedResponse(ctx, ws, 200, result, "")
 		}
 
 		if m.Opcode == peerRecoveryReady {
@@ -177,58 +194,58 @@ func (s *Server) dispatchAs(m client.Message, ws *wsSession, p principal) ([]byt
 			result, err := s.recoveryReady(m.Body, client.ID(actor))
 			if err != nil {
 				status := statusOf(err)
-				return client.ResponseBody(status, nil, err.Error()), status
+				return s.bufferedResponse(ctx, ws, status, nil, err.Error())
 			}
-			return client.ResponseBody(200, result, ""), 200
+			return s.bufferedResponse(ctx, ws, 200, result, "")
 		}
 		if m.Opcode == peerForceAdoptCommit {
 			actor, _ := parseID(p.User.ID)
 			result, err := s.receiveForceAdoptCommit(m.Body, client.ID(actor))
 			if err != nil {
 				status := statusOf(err)
-				return client.ResponseBody(status, nil, err.Error()), status
+				return s.bufferedResponse(ctx, ws, status, nil, err.Error())
 			}
-			return client.ResponseBody(200, result, ""), 200
+			return s.bufferedResponse(ctx, ws, 200, result, "")
 		}
 		if m.Opcode == peerForceConstruction {
 			actor, _ := parseID(p.User.ID)
 			err := s.receiveForceConstruction(m.Body, client.ID(actor))
 			if err != nil {
 				status := statusOf(err)
-				return client.ResponseBody(status, nil, err.Error()), status
+				return s.bufferedResponse(ctx, ws, status, nil, err.Error())
 			}
-			return client.ResponseBody(200, nil, ""), 200
+			return s.bufferedResponse(ctx, ws, 200, nil, "")
 		}
 		if m.Opcode == peerForceControlState {
 			actor, _ := parseID(p.User.ID)
 			result, err := s.receiveForceControlState(m.Body, client.ID(actor))
 			if err != nil {
 				status := statusOf(err)
-				return client.ResponseBody(status, nil, err.Error()), status
+				return s.bufferedResponse(ctx, ws, status, nil, err.Error())
 			}
-			return client.ResponseBody(200, result, ""), 200
+			return s.bufferedResponse(ctx, ws, 200, result, "")
 		}
 		if m.Opcode >= peerCowCapture && m.Opcode <= peerCowSync {
 			actor, _ := parseID(p.User.ID)
 			view := s.currentSystem.Load()
 			if view == nil || !hasControlNode(membershipIDs(view.manifest.Membership), client.ID(actor)) {
-				return client.ResponseBody(403, nil, "admitted clone peer required"), 403
+				return s.bufferedResponse(ctx, ws, 403, nil, "admitted clone peer required")
 			}
 			result, err := s.cowPeerMessage(s.ctx, m)
 			if err != nil {
 				status := statusOf(err)
-				return client.ResponseBody(status, nil, err.Error()), status
+				return s.bufferedResponse(ctx, ws, status, nil, err.Error())
 			}
-			return client.ResponseBody(200, result, ""), 200
+			return s.bufferedResponse(ctx, ws, 200, result, "")
 		}
 		if m.Opcode == peerBucketCopy {
 			actor, _ := parseID(p.User.ID)
 			result, err := s.receiveBucketCopy(s.ctx, m.Body, client.ID(actor))
 			if err != nil {
 				status := statusOf(err)
-				return client.ResponseBody(status, nil, err.Error()), status
+				return s.bufferedResponse(ctx, ws, status, nil, err.Error())
 			}
-			return client.ResponseBody(200, result, ""), 200
+			return s.bufferedResponse(ctx, ws, 200, result, "")
 		}
 		if m.Opcode >= peerPGRebuildRequest && m.Opcode <= peerPGRebuildRanges {
 			actor, _ := parseID(p.User.ID)
@@ -241,9 +258,9 @@ func (s *Server) dispatchAs(m client.Message, ws *wsSession, p principal) ([]byt
 			result, err := s.pgRebuildPeer(ctx, m, client.ID(actor))
 			if err != nil {
 				status := statusOf(err)
-				return client.ResponseBody(status, nil, err.Error()), status
+				return s.bufferedResponse(ctx, ws, status, nil, err.Error())
 			}
-			return client.ResponseBody(200, result, ""), 200
+			return s.bufferedResponse(ctx, ws, 200, result, "")
 		}
 		if m.Opcode == peerBucketLease {
 			actor, _ := parseID(p.User.ID)
@@ -256,189 +273,189 @@ func (s *Server) dispatchAs(m client.Message, ws *wsSession, p principal) ([]byt
 			result, err := s.receiveBucketLease(ctx, m.Body, client.ID(actor))
 			if err != nil {
 				status := statusOf(err)
-				return client.ResponseBody(status, nil, err.Error()), status
+				return s.bufferedResponse(ctx, ws, status, nil, err.Error())
 			}
-			return client.ResponseBody(200, result, ""), 200
+			return s.bufferedResponse(ctx, ws, 200, result, "")
 		}
 		if m.Opcode == peerForceReplicaState {
 			actor, _ := parseID(p.User.ID)
 			result, err := s.forceReplicaState(m.Body, client.ID(actor))
 			if err != nil {
 				status := statusOf(err)
-				return client.ResponseBody(status, nil, err.Error()), status
+				return s.bufferedResponse(ctx, ws, status, nil, err.Error())
 			}
-			return client.ResponseBody(200, result, ""), 200
+			return s.bufferedResponse(ctx, ws, 200, result, "")
 		}
 		if m.Opcode == peerForceScopes {
 			actor, _ := parseID(p.User.ID)
 			result, err := s.receiveForceScopes(m.Body, client.ID(actor))
 			if err != nil {
 				status := statusOf(err)
-				return client.ResponseBody(status, nil, err.Error()), status
+				return s.bufferedResponse(ctx, ws, status, nil, err.Error())
 			}
-			return client.ResponseBody(200, result, ""), 200
+			return s.bufferedResponse(ctx, ws, 200, result, "")
 		}
 		if m.Opcode == peerForceScopeEnvelope {
 			actor, _ := parseID(p.User.ID)
 			result, err := s.receiveForceScopeEnvelope(m.Body, client.ID(actor), p.connection.peerBoot)
 			if err != nil {
 				status := statusOf(err)
-				return client.ResponseBody(status, nil, err.Error()), status
+				return s.bufferedResponse(ctx, ws, status, nil, err.Error())
 			}
-			return client.ResponseBody(200, result, ""), 200
+			return s.bufferedResponse(ctx, ws, 200, result, "")
 		}
 		if m.Opcode == peerForceAdmin {
 			actor, _ := parseID(p.User.ID)
 			result, err := s.receiveForceAdmin(s.ctx, m.Body, client.ID(actor))
 			if err != nil {
 				status := statusOf(err)
-				return client.ResponseBody(status, nil, err.Error()), status
+				return s.bufferedResponse(ctx, ws, status, nil, err.Error())
 			}
-			return client.ResponseBody(200, result, ""), 200
+			return s.bufferedResponse(ctx, ws, 200, result, "")
 		}
 		if m.Opcode == peerBucketUsage {
 			actor, _ := parseID(p.User.ID)
 			result, err := s.receiveBucketUsage(s.ctx, m.Body, client.ID(actor))
 			if err != nil {
 				status := statusOf(err)
-				return client.ResponseBody(status, nil, err.Error()), status
+				return s.bufferedResponse(ctx, ws, status, nil, err.Error())
 			}
-			return client.ResponseBody(200, result, ""), 200
+			return s.bufferedResponse(ctx, ws, 200, result, "")
 		}
 		if quotaPeerOpcode(m.Opcode) {
 			actor, _ := parseID(p.User.ID)
 			result, err := s.quotaPeerMessage(m, client.ID(actor))
 			if err != nil {
 				status := statusOf(err)
-				return client.ResponseBody(status, nil, err.Error()), status
+				return s.bufferedResponse(ctx, ws, status, nil, err.Error())
 			}
-			return client.ResponseBody(200, result, ""), 200
+			return s.bufferedResponse(ctx, ws, 200, result, "")
 		}
 		if controlPeerOpcode(m.Opcode) {
 			actor, err := parseID(p.User.ID)
 			if err != nil {
-				return client.ResponseBody(403, nil, "invalid peer identity"), 403
+				return s.bufferedResponse(ctx, ws, 403, nil, "invalid peer identity")
 			}
 			result, err := s.executePeerControl(m, client.ID(actor))
 			if err != nil {
 				status := statusOf(err)
-				return client.ResponseBody(status, nil, err.Error()), status
+				return s.bufferedResponse(ctx, ws, status, nil, err.Error())
 			}
-			return client.ResponseBody(200, result, ""), 200
+			return s.bufferedResponse(ctx, ws, 200, result, "")
 		}
 		if m.Opcode == peerClusterStop {
 			actor, _ := parseID(p.User.ID)
 			result, err := s.receiveClusterStop(m.Body, client.ID(actor))
 			if err != nil {
 				status := statusOf(err)
-				return client.ResponseBody(status, nil, err.Error()), status
+				return s.bufferedResponse(ctx, ws, status, nil, err.Error())
 			}
-			return client.ResponseBody(200, result, ""), 200
+			return s.bufferedResponse(ctx, ws, 200, result, "")
 		}
 		if m.Opcode == peerBucketInventory {
 			actor, _ := parseID(p.User.ID)
 			result, err := s.receiveBucketInventory(s.ctx, m.Body, client.ID(actor))
 			if err != nil {
 				status := statusOf(err)
-				return client.ResponseBody(status, nil, err.Error()), status
+				return s.bufferedResponse(ctx, ws, status, nil, err.Error())
 			}
-			return client.ResponseBody(200, result, ""), 200
+			return s.bufferedResponse(ctx, ws, 200, result, "")
 		}
 		if m.Opcode == peerVerifyFrontend {
 			actor, _ := parseID(p.User.ID)
 			result, err := s.verifyFrontend(m.Body, client.ID(actor))
 			if err != nil {
 				status := statusOf(err)
-				return client.ResponseBody(status, nil, err.Error()), status
+				return s.bufferedResponse(ctx, ws, status, nil, err.Error())
 			}
-			return client.ResponseBody(200, result, ""), 200
+			return s.bufferedResponse(ctx, ws, 200, result, "")
 		}
 		if m.Opcode == peerBucketCodec {
 			actor, _ := parseID(p.User.ID)
 			result, err := s.applyBucketCodec(m.Body, client.ID(actor))
 			if err != nil {
 				status := statusOf(err)
-				return client.ResponseBody(status, nil, err.Error()), status
+				return s.bufferedResponse(ctx, ws, status, nil, err.Error())
 			}
-			return client.ResponseBody(200, result, ""), 200
+			return s.bufferedResponse(ctx, ws, 200, result, "")
 		}
 		if m.Opcode == peerBucketPurge {
 			actor, _ := parseID(p.User.ID)
 			result, err := s.purgeDeletedBucket(m.Body, client.ID(actor))
 			if err != nil {
 				status := statusOf(err)
-				return client.ResponseBody(status, nil, err.Error()), status
+				return s.bufferedResponse(ctx, ws, status, nil, err.Error())
 			}
-			return client.ResponseBody(200, result, ""), 200
+			return s.bufferedResponse(ctx, ws, 200, result, "")
 		}
 		if m.Opcode == peerFrozenBucketUsage {
 			actor, _ := parseID(p.User.ID)
 			result, err := s.frozenBucketUsage(m.Body, client.ID(actor))
 			if err != nil {
 				status := statusOf(err)
-				return client.ResponseBody(status, nil, err.Error()), status
+				return s.bufferedResponse(ctx, ws, status, nil, err.Error())
 			}
-			return client.ResponseBody(200, result, ""), 200
+			return s.bufferedResponse(ctx, ws, 200, result, "")
 		}
 		if m.Opcode == peerNodeLeave {
 			actor, _ := parseID(p.User.ID)
 			result, err := s.receiveNodeLeave(m, client.ID(actor))
 			if err != nil {
 				status := statusOf(err)
-				return client.ResponseBody(status, nil, err.Error()), status
+				return s.bufferedResponse(ctx, ws, status, nil, err.Error())
 			}
-			return client.ResponseBody(200, result, ""), 200
+			return s.bufferedResponse(ctx, ws, 200, result, "")
 		}
 		if m.Opcode == peerControlInfo || m.Opcode == peerSystemChunk {
 			result, err := s.systemPeerMessage(m)
 			if err != nil {
 				status := statusOf(err)
-				return client.ResponseBody(status, nil, err.Error()), status
+				return s.bufferedResponse(ctx, ws, status, nil, err.Error())
 			}
-			return client.ResponseBody(200, result, ""), 200
+			return s.bufferedResponse(ctx, ws, 200, result, "")
 		}
 		if m.Opcode == peerReplicaAbortHistory {
 			actor, _ := parseID(p.User.ID)
 			result, err := s.receiveReplicaAbortHistory(m, client.ID(actor))
 			if err != nil {
 				status := statusOf(err)
-				return client.ResponseBody(status, nil, err.Error()), status
+				return s.bufferedResponse(ctx, ws, status, nil, err.Error())
 			}
-			return client.ResponseBody(200, result, ""), 200
+			return s.bufferedResponse(ctx, ws, 200, result, "")
 		}
 		if m.Opcode == peerReplicaForget || m.Opcode >= peerReplicaPrepare && m.Opcode <= peerReplicaAbort || m.Opcode >= peerReplicaChunk && m.Opcode <= peerReplicaTopologyCleanup {
 			actor, _ := parseID(p.User.ID)
 			result, err := s.replicaPeerMessage(m, client.ID(actor))
 			if err != nil {
 				status := statusOf(err)
-				return client.ResponseBody(status, nil, err.Error()), status
+				return s.bufferedResponse(ctx, ws, status, nil, err.Error())
 			}
-			return client.ResponseBody(200, result, ""), 200
+			return s.bufferedResponse(ctx, ws, 200, result, "")
 		}
 		if m.Opcode >= peerRangeReserve && m.Opcode <= peerRangeRAMLostCommit {
 			actor, _ := parseID(p.User.ID)
 			result, err := s.rangePeerMessage(m, client.ID(actor), p.connection.peerBoot)
 			if err != nil {
 				status := statusOf(err)
-				return client.ResponseBody(status, nil, err.Error()), status
+				return s.bufferedResponse(ctx, ws, status, nil, err.Error())
 			}
-			return client.ResponseBody(200, result, ""), 200
+			return s.bufferedResponse(ctx, ws, 200, result, "")
 		}
 		if m.Opcode == client.PeerAdminRequest {
 			result, err := s.peerAdmin(m, ws, p)
 			if err != nil {
 				status := statusOf(err)
-				return client.ResponseBody(status, nil, err.Error()), status
+				return s.bufferedResponse(ctx, ws, status, nil, err.Error())
 			}
-			return client.ResponseBody(200, result, ""), 200
+			return s.bufferedResponse(ctx, ws, 200, result, "")
 		}
 		if m.Opcode == client.PeerVerifyAdmin {
 			result, err := s.verifyDelegatedAdmin(m.Body)
 			if err != nil {
 				status := statusOf(err)
-				return client.ResponseBody(status, nil, err.Error()), status
+				return s.bufferedResponse(ctx, ws, status, nil, err.Error())
 			}
-			return client.ResponseBody(200, result, ""), 200
+			return s.bufferedResponse(ctx, ws, 200, result, "")
 		}
 		if m.Opcode == client.PeerDirectoryMessage {
 			announcement, err := client.DecodePeerDirectory(m.Body)
@@ -446,69 +463,79 @@ func (s *Server) dispatchAs(m client.Message, ws *wsSession, p principal) ([]byt
 			cluster := s.cfg.ClusterID
 			s.mu.RUnlock()
 			if err != nil || announcement.Sender.String() != p.User.ID || announcement.Cluster.String() != cluster {
-				return client.ResponseBody(400, nil, "invalid peer directory announcement"), 400
+				return s.bufferedResponse(ctx, ws, 400, nil, "invalid peer directory announcement")
 			}
 			if err = s.mergePeerDirectory(announcement.Nodes); err != nil {
 				status := statusOf(err)
-				return client.ResponseBody(status, nil, err.Error()), status
+				return s.bufferedResponse(ctx, ws, status, nil, err.Error())
 			}
-			return client.ResponseBody(200, nil, ""), 200
+			return s.bufferedResponse(ctx, ws, 200, nil, "")
 		}
 		if m.Opcode == client.StatsGet || m.Opcode == client.StatsSubscribe || m.Opcode == client.StatsUnsubscribe || (m.Opcode >= 0x1000 && m.Opcode < 0x1100) {
-			return s.dispatch(m, ws)
+			return s.dispatch(m, ws, ctx)
 		}
-		return client.ResponseBody(403, nil, "cluster peer operation required"), 403
+		return s.bufferedResponse(ctx, ws, 403, nil, "cluster peer operation required")
 	}
 
 	if !p.isAdmin() && m.Opcode != client.BucketCreate && m.Opcode != client.BucketCreateInGroup && m.Opcode != client.BucketClone && m.Opcode != client.Hello && m.Opcode != client.Ping && !(m.Opcode >= 0x0100 && m.Opcode <= client.BucketObjectList || m.Opcode == client.ObjectAccepted || m.Opcode == client.BucketObjectLease || m.Opcode == client.BucketMaintenanceEnd || m.Opcode == client.BucketStatFS || m.Opcode == client.BucketSync || m.Opcode == client.ConnectionSync || m.Opcode == client.ObjectReference) {
-		return client.ResponseBody(403, nil, "administrator required"), 403
+		return s.bufferedResponse(ctx, ws, 403, nil, "administrator required")
 	}
 
 	if m.Opcode >= client.BucketTransferStart && m.Opcode <= client.BucketTransferCancel {
 		result, status, err := s.executeTransfer(m, p)
 		if err != nil {
 			status = objectStatus(err)
-			return client.ResponseBody(status, nil, err.Error()), status
+			return s.bufferedResponse(ctx, ws, status, nil, err.Error())
 		}
-		return client.ResponseBody(status, result, ""), status
+		return s.bufferedResponse(ctx, ws, status, result, "")
 	}
 	if s.clusterPaused() || s.forceFrozen() {
 		switch m.Opcode {
 		case client.VolumeAddWithGroups, client.VolumePlacementRelease, client.VolumeAdd, client.VolumeRemove, client.VolumeRescan, client.VolumeGrow, client.NodeConfigSet, client.NodeDrain:
-			return client.ResponseBody(503, nil, "cluster shutdown is pending"), 503
+			return s.bufferedResponse(ctx, ws, 503, nil, "cluster shutdown is pending")
+		}
+	}
+	if m.Opcode == client.NodeConfigSet {
+		result, status, err, handled := s.executeMemoryPolicy(m, p)
+		if handled {
+			if err != nil {
+				status = statusOf(err)
+				return s.bufferedResponse(ctx, ws, status, nil, err.Error())
+			}
+			return s.bufferedResponse(ctx, ws, status, result, "")
 		}
 	}
 	if m.Opcode == client.VolumeRecoveryStage || m.Opcode == client.VolumeRecoveryCommit || m.Opcode == client.VolumeRecoveryRelease {
 		result, status, err := s.executeVolumeRecovery(m, p)
 		if err != nil {
 			status = statusOf(err)
-			return client.ResponseBody(status, nil, err.Error()), status
+			return s.bufferedResponse(ctx, ws, status, nil, err.Error())
 		}
-		return client.ResponseBody(status, result, ""), status
+		return s.bufferedResponse(ctx, ws, status, result, "")
 	}
 	if m.Opcode == client.ForceDisconnect || m.Opcode == client.NodeRecoveryBegin {
 		result, status, err := s.forceDisconnect(m, p)
 		if err != nil {
 			status = statusOf(err)
-			return client.ResponseBody(status, nil, err.Error()), status
+			return s.bufferedResponse(ctx, ws, status, nil, err.Error())
 		}
-		return client.ResponseBody(status, result, ""), status
+		return s.bufferedResponse(ctx, ws, status, result, "")
 	}
 	if m.Opcode == client.NodeShutdown {
 		result, err := s.nodeShutdownAdmin(m, p)
 		if err != nil {
 			status := statusOf(err)
-			return client.ResponseBody(status, nil, err.Error()), status
+			return s.bufferedResponse(ctx, ws, status, nil, err.Error())
 		}
-		return client.ResponseBody(202, result, ""), 202
+		return s.bufferedResponse(ctx, ws, 202, result, "")
 	}
 	if m.Opcode == client.NodeDrain {
 		result, err := s.nodeDrainAdmin(m, p)
 		if err != nil {
 			status := statusOf(err)
-			return client.ResponseBody(status, nil, err.Error()), status
+			return s.bufferedResponse(ctx, ws, status, nil, err.Error())
 		}
-		return client.ResponseBody(202, result, ""), 202
+		return s.bufferedResponse(ctx, ws, 202, result, "")
 	}
 	if m.Opcode == client.NodeAdminRequest {
 		return s.nodeAdmin(m, ws, p)
@@ -516,53 +543,53 @@ func (s *Server) dispatchAs(m client.Message, ws *wsSession, p principal) ([]byt
 	if m.Opcode == client.ClusterShutdown {
 		d := client.Decoder{B: m.Body}
 		if d.U8() != 2 || d.Done() != nil || s.controller == nil || m.Kind != client.Request || m.ID == (client.ID{}) {
-			return client.ResponseBody(400, nil, "invalid cluster shutdown request"), 400
+			return s.bufferedResponse(ctx, ws, 400, nil, "invalid cluster shutdown request")
 		}
 		result, err := s.beginClusterShutdown(m.ID, p)
 		if err != nil {
 			status := statusOf(err)
-			return client.ResponseBody(status, nil, err.Error()), status
+			return s.bufferedResponse(ctx, ws, status, nil, err.Error())
 		}
-		return client.ResponseBody(202, result, ""), 202
+		return s.bufferedResponse(ctx, ws, 202, result, "")
 	}
 	if s.joinPending() && (m.Opcode >= 0x0100 && m.Opcode <= 0x01ff || bucketAdminOpcode(m.Opcode) || userOpcode(m.Opcode)) {
-		return client.ResponseBody(503, nil, "node is waiting for committed cluster admission"), 503
+		return s.bufferedResponse(ctx, ws, 503, nil, "node is waiting for committed cluster admission")
 	}
 	// Metadata uses the authenticated connection capability, never role/rights
 	// claimed in message contents. Changes revoke cached socket grants.
 	if s.controller != nil && globalAdminMutation(m.Opcode) {
 		if s.shortStopping.Load() || s.clusterPaused() || s.forceFrozen() {
-			return client.ResponseBody(503, nil, "node is pausing for maintenance"), 503
+			return s.bufferedResponse(ctx, ws, 503, nil, "node is pausing for maintenance")
 		}
 		result, status, err := s.executeGlobalAdmin(m, p)
 		if err != nil {
 			status = statusOf(err)
-			return client.ResponseBody(status, nil, err.Error()), status
+			return s.bufferedResponse(ctx, ws, status, nil, err.Error())
 		}
-		return client.ResponseBody(status, result, ""), status
+		return s.bufferedResponse(ctx, ws, status, result, "")
 	}
 	if m.Opcode == client.MapGetMessage {
 		result, err := s.getObjectMap(m, p)
 		if err != nil {
 			status := statusOf(err)
-			return client.ResponseBody(status, nil, err.Error()), status
+			return s.bufferedResponse(ctx, ws, status, nil, err.Error())
 		}
-		return client.ResponseBody(200, result, ""), 200
+		return s.bufferedResponse(ctx, ws, 200, result, "")
 	}
 	if m.Opcode == client.BucketInfoGet {
 		result, err := s.bucketInfo(m, p)
 		if err != nil {
 			status := statusOf(err)
-			return client.ResponseBody(status, nil, err.Error()), status
+			return s.bufferedResponse(ctx, ws, status, nil, err.Error())
 		}
-		return client.ResponseBody(200, result, ""), 200
+		return s.bufferedResponse(ctx, ws, 200, result, "")
 	}
 	if m.Opcode == client.BucketMaintenanceStatus {
 		if err := s.requireAdmin(p); err != nil {
-			return client.ResponseBody(403, nil, err.Error()), 403
+			return s.bufferedResponse(ctx, ws, 403, nil, err.Error())
 		}
 		if len(m.Body) != 0 {
-			return client.ResponseBody(400, nil, "empty body required"), 400
+			return s.bufferedResponse(ctx, ws, 400, nil, "empty body required")
 		}
 		if ids, epoch, err := s.leaseMembers(); err == nil && len(ids) > 1 {
 			l := bucketLease{Epoch: epoch, Token: client.NewRequestID()}
@@ -571,11 +598,11 @@ func (s *Server) dispatchAs(m client.Message, ws *wsSession, p principal) ([]byt
 				_, err := s.callLease(ctx, node, 4, l)
 				cancel()
 				if err != nil {
-					return client.ResponseBody(statusOf(err), nil, err.Error()), statusOf(err)
+					return s.bufferedResponse(ctx, ws, statusOf(err), nil, err.Error())
 				}
 			}
 		}
-		return client.ResponseBody(200, nil, ""), 200
+		return s.bufferedResponse(ctx, ws, 200, nil, "")
 	}
 	if m.Opcode == client.BucketLeaseStatus || m.Opcode == client.BucketLeaseRevoke {
 		result, err := s.executeLeaseAdmin(m, p)
@@ -589,28 +616,36 @@ func (s *Server) dispatchAs(m client.Message, ws *wsSession, p principal) ([]byt
 		result, err := s.executeBucketCopy(s.ctx, m, p)
 		if err != nil {
 			status := objectStatus(err)
-			return client.ResponseBody(status, nil, err.Error()), status
+			return s.bufferedResponse(ctx, ws, status, nil, err.Error())
 		}
-		return client.ResponseBody(200, result, ""), 200
+		return s.bufferedResponse(ctx, ws, 200, result, "")
 	}
 	if bucketAdminOpcode(m.Opcode) {
 		result, status, err := s.executeBuckets(m, p)
 		if err != nil {
 			status = statusOf(err)
-			return client.ResponseBody(status, nil, err.Error()), status
+			return s.bufferedResponse(ctx, ws, status, nil, err.Error())
 		}
-		return client.ResponseBody(status, result, ""), status
+		return s.bufferedResponse(ctx, ws, status, result, "")
 	}
 	if placementAdminOpcode(m.Opcode) {
 		result, status, err := s.executePlacementAdmin(m, p)
 		if err != nil {
 			status = statusOf(err)
-			return client.ResponseBody(status, nil, err.Error()), status
+			return s.bufferedResponse(ctx, ws, status, nil, err.Error())
 		}
-		return client.ResponseBody(status, result, ""), status
+		return s.bufferedResponse(ctx, ws, status, result, "")
 	}
 	if (m.Opcode == client.ObjectAccepted || m.Opcode == client.BucketSync || m.Opcode == client.ConnectionSync || m.Opcode == client.ObjectReference) && (ws == nil || !ws.durabilityCap.Load()) {
-		return client.ResponseBody(501, nil, "durability capability was not negotiated"), 501
+		return s.bufferedResponse(ctx, ws, 501, nil, "durability capability was not negotiated")
+	}
+	if m.Opcode == client.ObjectAccepted || m.Opcode == client.ObjectReference ||
+		m.Opcode >= 0x0102 && m.Opcode <= 0x0108 && m.Opcode != 0x0107 {
+		if err := s.retainBufferedReply(ctx, ws, mutationReplyMemoryBound); err != nil {
+			return s.bufferedResponse(ctx, ws, objectStatus(err), nil, err.Error())
+		}
+		ctx = context.WithValue(ctx, mutationReplyMemoryKey{}, mutationReplyMemoryBound)
+		p.requestContext = ctx
 	}
 	if m.Opcode == client.ObjectReference {
 		ctx := s.ctx
@@ -624,7 +659,7 @@ func (s *Server) dispatchAs(m client.Message, ws *wsSession, p principal) ([]byt
 				return redirectResponse(redirect.patch), 301
 			}
 			status := objectStatus(err)
-			return client.ResponseBody(status, nil, err.Error()), status
+			return s.bufferedResponse(ctx, ws, status, nil, err.Error())
 		}
 		var bucket volume.ID
 		if len(m.Body) >= len(bucket) {
@@ -640,13 +675,13 @@ func (s *Server) dispatchAs(m client.Message, ws *wsSession, p principal) ([]byt
 		result, err := s.executeBucketStatFS(ctx, m, p)
 		if err != nil {
 			status := objectStatus(err)
-			return client.ResponseBody(status, nil, err.Error()), status
+			return s.bufferedResponse(ctx, ws, status, nil, err.Error())
 		}
-		return client.ResponseBody(200, result, ""), 200
+		return s.bufferedResponse(ctx, ws, 200, result, "")
 	}
 	if m.Opcode == client.ConnectionSync {
 		if ws == nil {
-			return client.ResponseBody(400, nil, "connection sync requires a WebSocket"), 400
+			return s.bufferedResponse(ctx, ws, 400, nil, "connection sync requires a WebSocket")
 		}
 		return ws.executeConnectionSync(ws.ctx, m)
 	}
@@ -658,9 +693,9 @@ func (s *Server) dispatchAs(m client.Message, ws *wsSession, p principal) ([]byt
 		result, status, err := s.executeSync(ctx, m, ws, p)
 		if err != nil {
 			status = objectStatus(err)
-			return client.ResponseBody(status, nil, err.Error()), status
+			return s.bufferedResponse(ctx, ws, status, nil, err.Error())
 		}
-		return client.ResponseBody(status, result, ""), status
+		return s.bufferedResponse(ctx, ws, status, result, "")
 	}
 	if m.Opcode == client.ObjectSubscribe || m.Opcode == client.ObjectUnsubscribe || m.Opcode == client.SubscriptionAck {
 		result, status, err := s.executeObjectSubscription(m, ws, p)
@@ -670,16 +705,16 @@ func (s *Server) dispatchAs(m client.Message, ws *wsSession, p principal) ([]byt
 				return redirectResponse(redirect.patch), 301
 			}
 			status = objectStatus(err)
-			return client.ResponseBody(status, nil, err.Error()), status
+			return s.bufferedResponse(ctx, ws, status, nil, err.Error())
 		}
 		if m.Opcode == client.ObjectSubscribe {
 			var bucket volume.ID
 			if len(m.Body) >= 16 {
 				copy(bucket[:], m.Body[:16])
 			}
-			return s.durabilityResponse(status, result, bucket), status
+			return s.bufferedObjectResponse(ctx, ws, status, result, bucket)
 		}
-		return client.ResponseBody(status, result, ""), status
+		return s.bufferedResponse(ctx, ws, status, result, "")
 	}
 	if m.Opcode >= 0x0100 && m.Opcode <= 0x0108 || m.Opcode == client.ObjectAccepted || m.Opcode == client.BucketObjectLease || m.Opcode == client.BucketMaintenanceEnd || m.Opcode == client.BucketMaintenance || m.Opcode == client.BucketScan || m.Opcode == client.BucketObjectList {
 		result, status, err := s.executeObjects(m, ws, p)
@@ -695,39 +730,52 @@ func (s *Server) dispatchAs(m client.Message, ws *wsSession, p principal) ([]byt
 			if errors.As(err, &redirect) {
 				return redirectResponse(redirect.patch), 301
 			}
-			return client.ResponseBody(status, nil, err.Error()), status
+			return s.bufferedResponse(ctx, ws, status, nil, err.Error())
 		}
 		var bucket volume.ID
 		if len(m.Body) >= 16 {
 			copy(bucket[:], m.Body[:16])
 		}
-		return s.durabilityResponse(status, result, bucket), status
+		return s.bufferedObjectResponse(ctx, ws, status, result, bucket)
 	}
 	if userOpcode(m.Opcode) {
 		result, status, e := s.executeUsers(m, p)
 		if e != nil {
 			status = statusOf(e)
-			return client.ResponseBody(status, nil, e.Error()), status
+			return s.bufferedResponse(ctx, ws, status, nil, e.Error())
 		}
-		return client.ResponseBody(status, result, ""), status
+		return s.bufferedResponse(ctx, ws, status, result, "")
 	}
-	return s.dispatch(m, ws)
+	return s.dispatch(m, ws, ctx)
 }
-func (s *Server) dispatch(m client.Message, ws *wsSession) ([]byte, int) {
-	result, status, err := s.execute(m, ws)
+func (s *Server) dispatch(m client.Message, ws *wsSession, contexts ...context.Context) ([]byte, int) {
+	ctx := s.ctx
+	if len(contexts) > 0 && contexts[0] != nil {
+		ctx = contexts[0]
+	}
+	if ws != nil {
+		ctx = ws.connectionContext(ctx, m.ID)
+	}
+	result, status, err := s.execute(m, ws, ctx)
 	if err != nil {
 		status = statusOf(err)
-		return client.ResponseBody(status, nil, err.Error()), status
+		return s.bufferedResponse(ctx, ws, status, nil, err.Error())
 	}
 	if m.Opcode == client.Hello {
 		d := client.Decoder{B: m.Body}
 		d.U16()
 		d.U16()
 		if d.U64()&capabilityRestartReconciliation != 0 {
+			if err := s.retainBufferedReply(ctx, ws, 2*uint64(len(result))+512); err != nil {
+				return s.bufferedResponse(ctx, ws, objectStatus(err), nil, err.Error())
+			}
 			return s.processIdentityResponse(status, result), status
 		}
 	}
 	if m.Opcode == client.StatsGet {
+		if err := s.retainBufferedReply(ctx, ws, 2*uint64(len(result))+512); err != nil {
+			return s.bufferedResponse(ctx, ws, objectStatus(err), nil, err.Error())
+		}
 		e := client.Encoder{}
 		e.V(uint64(status))
 		h := client.Encoder{}
@@ -738,9 +786,19 @@ func (s *Server) dispatch(m client.Message, ws *wsSession) ([]byte, int) {
 		e.B = append(e.B, result...)
 		return e.B, status
 	}
-	return client.ResponseBody(status, result, ""), status
+	return s.bufferedResponse(ctx, ws, status, result, "")
 }
-func (s *Server) execute(m client.Message, ws *wsSession) ([]byte, int, error) {
+func (s *Server) execute(m client.Message, ws *wsSession, contexts ...context.Context) ([]byte, int, error) {
+	ctx := s.ctx
+	if len(contexts) > 0 && contexts[0] != nil {
+		ctx = contexts[0]
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ws != nil {
+		ctx = ws.connectionContext(ctx, m.ID)
+	}
 	d := client.Decoder{B: m.Body}
 	guard := func() error {
 		if e := d.Done(); e != nil {
@@ -756,6 +814,23 @@ func (s *Server) execute(m client.Message, ws *wsSession) ([]byte, int, error) {
 		if !referenceSupported {
 			requestedCapabilities &^= client.CapabilityObjectReferences | client.CapabilityAcceptedReferences
 		}
+
+		d.Text()
+		if e := guard(); e != nil {
+			return nil, 0, e
+		}
+		if min > 2 || max < 1 || (max < 2 && (ws == nil || ws.authorization == nil || !ws.authorization.clusterPeer)) {
+			return nil, 0, fail(400, "no compatible protocol version")
+		}
+		if ws != nil {
+			ws.helloMu.Lock()
+			defer ws.helloMu.Unlock()
+			if ws.helloDone && ws.helloCapabilities != requestedCapabilities {
+				return nil, 0, fail(409, "connection capabilities cannot change after HELLO")
+			}
+			ws.helloDone, ws.helloCapabilities = true, requestedCapabilities
+			ws.digestTrailerCap.Store(requestedCapabilities&client.CapabilityDigestTrailer != 0)
+		}
 		if ws != nil && ws.authorization != nil {
 			ws.authorization.objectReferences.Store(requestedCapabilities&client.CapabilityObjectReferences != 0)
 		}
@@ -764,13 +839,6 @@ func (s *Server) execute(m client.Message, ws *wsSession) ([]byte, int, error) {
 			ws.connectionFenceCap.Store(requestedCapabilities&client.CapabilityConnectionSync != 0)
 			ws.acceptedReferencesCap.Store(requestedCapabilities&client.CapabilityAcceptedReferences != 0)
 			ws.acceptedStreamsCap.Store(requestedCapabilities&capabilityAcceptedStreams != 0)
-		}
-		d.Text()
-		if e := guard(); e != nil {
-			return nil, 0, e
-		}
-		if min > 2 || max < 1 || (max < 2 && (ws == nil || ws.authorization == nil || !ws.authorization.clusterPeer)) {
-			return nil, 0, fail(400, "no compatible protocol version")
 		}
 		s.mu.RLock()
 		c := s.cfg
@@ -785,7 +853,7 @@ func (s *Server) execute(m client.Message, ws *wsSession) ([]byte, int, error) {
 		// mutation's update (or a fail-closed RESYNC) before its reply. This is
 		// a visibility cut, not durability or ordering across owner sessions.
 		// Consumers must bind both the subscription and reply to that session.
-		caps, membership, revision := client.CapabilityOrderedMutationPush|capabilityRestartReconciliation|capabilityAcceptedStreams|client.CapabilityAcceptedReferences|client.CapabilityConnectionSync|client.CapabilityBucketFormat|client.CapabilityObjectReferences|client.CapabilityPeerTransport|client.CapabilityNodeAdmin|client.CapabilityObjectSubscriptions|client.CapabilityDurability, uint64(1), c.Generation
+		caps, membership, revision := client.CapabilityDigestTrailer|client.CapabilityOrderedMutationPush|capabilityRestartReconciliation|capabilityAcceptedStreams|client.CapabilityAcceptedReferences|client.CapabilityConnectionSync|client.CapabilityBucketFormat|client.CapabilityObjectReferences|client.CapabilityPeerTransport|client.CapabilityNodeAdmin|client.CapabilityObjectSubscriptions|client.CapabilityDurability, uint64(1), c.Generation
 		if !referenceSupported {
 			caps &^= client.CapabilityObjectReferences | client.CapabilityAcceptedReferences
 		}
@@ -828,7 +896,18 @@ func (s *Server) execute(m client.Message, ws *wsSession) ([]byte, int, error) {
 		if e := guard(); e != nil {
 			return nil, 0, e
 		}
-		return client.EncodeStats(s.CollectStats(f)), 200, nil
+		snap, err := s.collectStatsMetadata(ctx, f)
+		if err != nil {
+			return nil, 0, err
+		}
+		bound, ok := statsMemoryBound(snap)
+		if !ok {
+			return nil, 0, fail(503, "statistics size overflow")
+		}
+		if err = s.retainBufferedReply(ctx, ws, bound); err != nil {
+			return nil, 0, err
+		}
+		return client.EncodeStats(snap), 200, nil
 	case client.StatsSubscribe:
 		sub := d.ID()
 		f := client.DecodeStatsFilter(&d)
@@ -940,7 +1019,11 @@ func (s *Server) execute(m client.Message, ws *wsSession) ([]byte, int, error) {
 		if e := guard(); e != nil {
 			return nil, 0, e
 		}
-		return jsonText(s.configView()), 200, nil
+		view, err := s.configViewMetadata(ctx)
+		if err != nil {
+			return nil, 0, err
+		}
+		return s.metadataResult(ctx, view, 200)
 	case client.NodeConfigSet:
 		raw := d.Text()
 		if e := guard(); e != nil {
@@ -953,7 +1036,11 @@ func (s *Server) execute(m client.Message, ws *wsSession) ([]byte, int, error) {
 		if e := s.updateConfig(patch); e != nil {
 			return nil, 0, e
 		}
-		return jsonText(s.configView()), 200, nil
+		view, err := s.configViewMetadata(ctx)
+		if err != nil {
+			return nil, 0, err
+		}
+		return s.metadataResult(ctx, view, 200)
 	case client.VolumeGrowInfo:
 		id := d.ID()
 		if e := guard(); e != nil {
@@ -1003,11 +1090,12 @@ func (s *Server) execute(m client.Message, ws *wsSession) ([]byte, int, error) {
 		if e := guard(); e != nil {
 			return nil, 0, e
 		}
-		v, e := s.candidates()
+		v, cleanup, e := s.candidatesMetadata(ctx)
 		if e != nil {
 			return nil, 0, e
 		}
-		return jsonText(v), 200, nil
+		defer cleanup()
+		return s.metadataResult(ctx, v, 200)
 	default:
 		// TODO(multinode): NODE_HELLO, control/placement, replica and migration
 		// dispatchers. Unsupported messages never receive a fabricated success ACK.

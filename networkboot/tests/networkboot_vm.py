@@ -93,7 +93,7 @@ exec switch_root /newroot /sbin/init
             with archive.open('wb') as f:
                 run('cpio', '--null', '-o', '-H', 'newc', input=listing, cwd=initrd, stdout=f, stderr=subprocess.DEVNULL)
             result = subprocess.run(['qemu-system-x86_64', '-machine', 'q35,accel=kvm:tcg', '-m', '512M', '-smp', '2', '-display', 'none', '-serial', 'stdio', '-monitor', 'none', '-no-reboot', '-kernel', str(kernel), '-initrd', str(archive), '-append', 'console=ttyS0 panic=1 rdinit=/init loglevel=5', '-nic', 'user,model=virtio-net-pci'], capture_output=True, text=True, timeout=90)
-            log = Path(os.environ.get('STQR_NETWORKBOOT_VM_LOG', '/tmp/stqr-networkboot-vm.log'));log.write_text(result.stdout + result.stderr)
+            log = Path(os.environ.get('STQR_NETWORKBOOT_VM_LOG', str(Path.cwd() / 'stqr-networkboot-vm.log')));log.write_text(result.stdout + result.stderr)
             if 'STQR_NETWORK_ROOT_PASS' not in result.stdout:
                 raise RuntimeError(f'network root boot failed; see {log}')
             print('STQR_NETWORK_ROOT_PASS')

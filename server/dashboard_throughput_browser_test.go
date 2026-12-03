@@ -63,6 +63,8 @@ func TestDashboardThroughputBrowser(t *testing.T) {
 	admin := n.node.cfg.Auth.BootstrapAdmin
 	input, _ := json.Marshal(map[string]string{"url": n.node.cfg.Node.Advertise, "username": admin.Username, "password": admin.Password, "bucket": b.ID().String(), "volume": v.Identity().VolumeID.String(), "user": actor.User.ID})
 	cmd := exec.CommandContext(ctx, "node", "dashboard_throughput_browser.mjs")
+	// Screenshots go to the test directory, never the shared system temp dir.
+	cmd.Env = append(os.Environ(), "STQR_TEST_BROWSER_OUTPUT_DIR="+t.TempDir())
 	cmd.Stdin = bytes.NewReader(input)
 	out, err := cmd.CombinedOutput()
 	if err != nil {

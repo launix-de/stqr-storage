@@ -19,11 +19,7 @@ func TestAccountingWarmCancelWhilePublicationWaits(t *testing.T) {
 	if ready, err := v.ConfigureAccounting(AccountingOptions{Observer: func(StorageSnapshot) { observations++ }}); err != nil || ready {
 		t.Fatal(ready, err)
 	}
-	reader, err := v.Open(false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer reader.Close()
+	v.mu.RLock()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan error, 1)
@@ -46,7 +42,7 @@ func TestAccountingWarmCancelWhilePublicationWaits(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 	cancel()
-	reader.Close()
+	v.mu.RUnlock()
 	select {
 	case err := <-done:
 		if !errors.Is(err, context.Canceled) || v.AccountingReady() || v.accounting != nil || v.owned != nil || observations != 0 {

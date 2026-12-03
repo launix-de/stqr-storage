@@ -23,6 +23,10 @@ func (s *Server) launchPGRequest(ctx context.Context, m client.Message, p princi
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
+		// A true return transfers completion ownership to this function even
+		// during shutdown. Transport buffer lifetimes and peer request waiters
+		// depend on receiving exactly one terminal callback.
+		reply(client.ResponseBody(503, nil, "server is stopping"))
 		return true
 	}
 	s.workers.Add(1)
