@@ -332,6 +332,26 @@ test('ranged INVALIDATE returns data once and retires on a payload-free update',
     c.close();
   }
 });
+test('INVALIDATE update arriving before the initial reply cannot publish a stale snapshot', async () => {
+  const { c, t } = await fixture();
+  try {
+    const data = new Uint8Array([5]), empty = new Uint8Array();
+    c.call = async () => {
+      c.update(t, new Writer().id(ID).u64(2).u32(0).u32(1).u8(6)
+        .u64(0).u64(1).u8(0).u64(0).raw(sha256(empty)).blob(empty).bytes());
+      return { result: info(new Writer().id(ID).u64(1), 1).u8(0).u64(1)
+        .raw(sha256(data)).blob(data).bytes(), transport: t };
+    };
+    const sub = await c.invalidate(OID, { id: ID });
+    assert.throws(() => sub.snapshot(), /invalidated/);
+    assert.equal((await sub.next()).value.change, 6);
+    assert.equal(c.subscriptions.size, 0);
+    await sub.close();
+  } finally {
+    c.subscriptions.clear();
+    c.close();
+  }
+});
 test('inline final replies cannot follow a streamed snapshot', async () => {
   const {
     c,
