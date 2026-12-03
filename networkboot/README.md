@@ -403,6 +403,11 @@ to observe the network. For a remote node, use a local encrypted tunnel and
 configure the host tool with its loopback endpoint. PXE guests receive only the
 node address and authenticate with their own user credentials.
 
+The active NBD exporter exposes only a local Unix socket with mode 0600; it
+does not open a TCP port. The obsolete IP-filtered TCP forwarding module has
+been removed because an IP address is not adequate authentication for a block
+device export.
+
 At PXE boot, the same installer applies the payload to the private upper before
 PID1 starts. This also permits an initrd-only login hotpatch while retaining an
 existing read-only lower. A loopback daemon address in the build configuration
