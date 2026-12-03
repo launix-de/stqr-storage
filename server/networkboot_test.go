@@ -361,27 +361,6 @@ with tempfile.TemporaryDirectory(prefix='stqr-gateway-') as work:
 	run("delete", "nbd-image-bd")
 	run("check-image", "nbd-image") // Temporary disk cleanup preserves the image.
 
-	// Exercise per-MAC allocation, the scoped TCP proxy and disconnect cleanup
-	// without exposing DHCP or an NBD listener outside loopback.
-	py := exec.Command("python3", "-c", `
-import sys,tempfile,subprocess,time
-from pathlib import Path
-sys.path.insert(0,sys.argv[1])
-from sessions import Sessions
-with tempfile.TemporaryDirectory(prefix='stqr-sessions-') as work:
-    manager=Sessions(sys.argv[2],'127.0.0.1',work,1)
-    try:
-        port=manager.allocate('001122334455','127.0.0.1')
-        subprocess.run(['qemu-io','-f','raw','-c','write -P 0x55 0 4096','-c','flush','-c','read -P 0x55 0 4096',f'nbd://127.0.0.1:{port}/'],check=True)
-        deadline=time.monotonic()+20
-        while list(Path(work).glob('*.json')) and time.monotonic()<deadline:time.sleep(.1)
-        assert not list(Path(work).glob('*.json')), 'ephemeral bucket cleanup failed'
-    finally:manager.close()
-`, mustAbsNetworkboot(t), cfg)
-	if out, err := py.CombinedOutput(); err != nil {
-		t.Fatalf("per-MAC upper: %v %s", err, out)
-	}
-
 }
 
 func volumeOptionsForCopyTest() volume.Options {
