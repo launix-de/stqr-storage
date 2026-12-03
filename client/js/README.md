@@ -156,6 +156,12 @@ cursors describe subscription progress, never object versions. `close()` is
 idempotent, releases local leases by socket close and distributed leases by native
 release, and should be awaited. It is not a durability barrier.
 
+`get` reads once. `subscribe` reads once and streams replacement snapshots on
+changes. `invalidate` also reads once, but emits one payload-free invalidation
+notice on the first change and then retires the listener. All three accept a
+whole object or a range. After invalidation, discard the cached snapshot and
+subscribe again before using it. Transport loss and resync also end coverage.
+
 Explicit fences retry their own temporary `503` replies within one
 `requestTimeout`/caller-abort scope. A connection fence retains its captured
 no-ACK cut and request ID; deferred write errors remain visible. A known

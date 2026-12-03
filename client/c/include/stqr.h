@@ -170,6 +170,10 @@ int stqr_delete_async(stqr_client *, stqr_object_id, const stqr_options *, stqr_
 int stqr_unsubscribe_async(stqr_client *, stqr_id subscription, stqr_completion, void *);
 int stqr_subscribe_async(stqr_client *, stqr_object_id, stqr_id subscription,
                          stqr_u64 *cursor, stqr_completion, void *);
+int stqr_invalidate_async(stqr_client *, stqr_object_id, stqr_id subscription,
+                          int ranged, stqr_u64 offset, stqr_u64 length,
+                          const stqr_u64 *resume, stqr_u64 *cursor,
+                          stqr_completion, void *);
 /* Captures preceding logical result completions, including redirects, before
  * explicitly fencing their owners. Later submissions do not extend that join. */
 int stqr_connection_sync_async(stqr_client *, stqr_completion, void *);
@@ -270,6 +274,7 @@ void stqr_note_durable(stqr_client *, const stqr_commit_mark *);
 #define STQR_UPDATE_REPLACE 0
 #define STQR_UPDATE_DELETE 4
 #define STQR_UPDATE_RESYNC 5
+#define STQR_UPDATE_INVALIDATED 6
 typedef struct {
     stqr_id subscription;
     stqr_u64 cursor, offset, length;
@@ -285,6 +290,12 @@ int stqr_subscribe(stqr_client *, stqr_object_id, stqr_id subscription,
                    int ranged, stqr_u64 offset, stqr_u64 length,
                    const stqr_u64 *resume, void **data, size_t *actual,
                    stqr_info *, stqr_u64 *cursor);
+/* Return the same initial whole-object or ranged snapshot as SUBSCRIBE, then
+ * retire the listener with one payload-free INVALIDATED update. */
+int stqr_invalidate(stqr_client *, stqr_object_id, stqr_id subscription,
+                    int ranged, stqr_u64 offset, stqr_u64 length,
+                    const stqr_u64 *resume, void **data, size_t *actual,
+                    stqr_info *, stqr_u64 *cursor);
 int stqr_unsubscribe(stqr_client *, stqr_id subscription);
 /* Retire a unique, never-reused subscription ID without a reply barrier.
  * Only the existing owner socket is used. The caller must ignore late pushes

@@ -34,6 +34,7 @@ export const OP = Object.freeze({
   MAP_GET: 0x10b,
   BUCKET_INFO: 0x10c,
   SUBSCRIBE: 0x110,
+  INVALIDATE: 0x123,
   UNSUBSCRIBE: 0x111,
   UPDATE: 0x112,
   MOVED: 0x113,
@@ -768,6 +769,7 @@ export class Client {
     let routed =
         body.length >= 80 &&
         ((op >= 0x100 && op <= 0x110) ||
+          op === OP.INVALIDATE ||
           op === OP.LIST ||
           op === OP.SCAN ||
           op === OP.REFERENCE ||
@@ -1775,10 +1777,16 @@ export class Client {
     return bucket === this.bucket ? [...ids] : [];
   }
   async subscribe(oid, o = {}) {
+    return this.listen(oid, o, OP.SUBSCRIBE);
+  }
+  async invalidate(oid, o = {}) {
+    return this.listen(oid, o, OP.INVALIDATE);
+  }
+  async listen(oid, o, opcode) {
     const id = o.id ?? newID();
     if (this.subscriptions.has(id))
       throw RangeError("Duplicate subscription ID");
-    const sub = new Subscription(this, id, o);
+    const sub = new Subscription(this, id, { ...o, invalidate: opcode === OP.INVALIDATE });
     this.subscriptions.set(id, sub);
     const w = this.ref(oid)
       .id(id)
@@ -1788,7 +1796,7 @@ export class Client {
       .bool(o.resume != null);
     if (o.resume != null) w.u64(range(o.resume));
     try {
-      const reply = await this.call(OP.SUBSCRIBE, w.bytes(), o),
+      const reply = await this.call(opcode, w.bytes(), o),
         r = new Reader(reply.result);
       invariant(r.id() === id);
       sub.cursor = r.u64();
@@ -1828,9 +1836,10 @@ export class Client {
       cursor > 0n &&
         parts > 0 &&
         part < parts &&
-        change <= 5 &&
+        change <= 6 &&
         tr.mode === 0 &&
         BigInt(tr.data.length) === tr.length &&
+        (change !== 6 || tr.data.length === 0) &&
         equal(sha256(tr.data), tr.digest),
     );
     const sub = this.subscriptions.get(id);
@@ -1894,7 +1903,27 @@ class Subscription {
   }
   receive(update) {
     if (update.cursor <= this.cursor) return;
+    if (update.change === 6) {
+      invariant(this.options.invalidate && update.cursor === this.cursor + 1n &&
+        update.part === 0 && update.parts === 1 && update.data.length === 0);
+      this.cursor = update.cursor;
+      this.data = null;
+      this.snapshotError = new ProtocolError("Subscription snapshot invalidated");
+      this.client.subscriptions.delete(this.id);
+      this.retired = true;
+      this.closed = true;
+      if (this.waiters.length)
+        this.waiters.shift().resolve({ value: update, done: false });
+      else this.queue.push(update);
+      for (const waiter of this.waiters) waiter.resolve({ done: true });
+      this.waiters = [];
+      return;
+    }
     if (update.change === 5) {
+      if (this.options.invalidate) {
+        this.client.subscriptions.delete(this.id);
+        this.retired = true;
+      }
       this.fail(new ProtocolError("Subscription resync required"));
       return;
     }
@@ -1975,7 +2004,7 @@ class Subscription {
   }
   async close() {
     this.client.subscriptions.delete(this.id);
-    if (!this.transport?.closed)
+    if (!this.retired && !this.transport?.closed)
       await this.transport.request(
         OP.UNSUBSCRIBE,
         new Writer().id(this.id).bytes(),

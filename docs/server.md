@@ -230,6 +230,12 @@ downloads spool a consistent snapshot (at most 1 GiB per request) before streami
 outside volume locks. A learned single-node RAM runtime is retained across client
 reconnects; requests from a lost runtime return 410.
 
+GET returns one whole-object or ranged snapshot. SUBSCRIBE returns the same
+initial snapshot and streams replacement data on later changes. INVALIDATE
+returns the initial snapshot and one payload-free invalidation notice on the
+first later change, then retires the listener. A missing notice after transport
+loss does not preserve cache validity; clients must discard the snapshot.
+
 HDD/SSD data replication uses durable ALL confirmation; see [replication](replication.md)
 for recovery, placement and remaining limits. Multi-copy RAM writes and nonempty
 RAM/disk conversions remain unsupported and return 501. Logical/physical absolute

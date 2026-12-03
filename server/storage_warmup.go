@@ -161,7 +161,7 @@ func storageWarmReadMessage(m client.Message) bool {
 	switch m.Opcode {
 	case client.Hello, client.Ping, client.StatsGet, client.StatsRatesGet, client.StatsSubscribe, client.StatsUnsubscribe,
 		client.MapGetMessage, client.BucketInfoGet, client.BucketScan, client.BucketObjectList, client.BucketFormatOpen,
-		client.ObjectSubscribe, client.ObjectUnsubscribe, client.SubscriptionAck,
+		client.ObjectSubscribe, client.ObjectInvalidate, client.ObjectUnsubscribe, client.SubscriptionAck,
 		client.AdminGet, client.NodeConfigGet, client.UserList, client.UserListPage, client.UserS3KeyList,
 		client.BucketList, client.BucketListPage, client.PlacementGroupList, client.AdminOperationStatus,
 		client.VolumeCandidates, client.VolumeCapacityGet, client.VolumeGrowInfo,

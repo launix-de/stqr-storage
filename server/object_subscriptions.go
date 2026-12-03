@@ -28,6 +28,7 @@ type objectSubscription struct {
 	id                     client.ID
 	key                    volume.Key
 	ranged                 bool
+	invalidate             bool
 	offset, length, cursor uint64
 	epoch                  uint64
 	runtime                client.ID
@@ -230,6 +231,22 @@ func (r *objectSubscriptionRegistry) publishCaptured(key volume.Key, info volume
 			continue
 		}
 		u := client.ObjectUpdate{Subscription: sub.id, Parts: 1, Change: client.UpdateReplace, NewLength: info.Length}
+		if sub.invalidate {
+			if sub.cursor == math.MaxUint64 {
+				r.removeLocked(sub)
+				sub.ws.close()
+				continue
+			}
+			sub.cursor++
+			u.Cursor = sub.cursor
+			u.Change = client.UpdateInvalidated
+			if len(volumes) > 0 {
+				sub.ws.observeConnectionVolume(volumes[0], generation)
+			}
+			r.sendLocked(sub, u)
+			r.removeLocked(sub)
+			continue
+		}
 		off, n := uint64(0), info.Length
 		if sub.ranged {
 			off = sub.offset
@@ -342,7 +359,7 @@ func (s *Server) executeObjectSubscription(m client.Message, ws *wsSession, p pr
 		return nil, 0, fail(400, "subscriptions require a bucket WebSocket")
 	}
 	r := &s.objectSubscriptions
-	if m.Opcode != client.ObjectSubscribe {
+	if m.Opcode != client.ObjectSubscribe && m.Opcode != client.ObjectInvalidate {
 		d := client.Decoder{B: m.Body}
 		id := d.ID()
 		cursor := uint64(0)
@@ -517,7 +534,7 @@ func (s *Server) executeObjectSubscription(m client.Message, ws *wsSession, p pr
 	if err != nil {
 		return nil, 0, err
 	}
-	sub := &objectSubscription{ws: ws, id: id, key: key, ranged: ranged, offset: off, length: length, cursor: resume + 1}
+	sub := &objectSubscription{ws: ws, id: id, key: key, ranged: ranged, invalidate: m.Opcode == client.ObjectInvalidate, offset: off, length: length, cursor: resume + 1}
 	if err = ctx.Err(); err != nil {
 		return nil, 0, err
 	}

@@ -559,7 +559,7 @@ func (c *Client) do(ctx context.Context, opcode uint16, body []byte, id RequestI
 			t, e = c.connectionFor(ctx, endpoint, node)
 		}
 		if e == nil {
-			if m.Opcode == ObjectSubscribe && len(m.Body) >= 96 {
+			if (m.Opcode == ObjectSubscribe || m.Opcode == ObjectInvalidate) && len(m.Body) >= 96 {
 				var subscription ID
 				copy(subscription[:], m.Body[80:96])
 				if err := c.bindSubscriptionTransport(subscription, t); err != nil {
