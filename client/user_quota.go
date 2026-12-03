@@ -10,6 +10,32 @@ import (
 	"net/url"
 )
 
+type SelfHome struct {
+	ID     ID
+	Name   string
+	Quota  int64
+	Bucket BucketID
+	Exists bool
+}
+
+// GetSelfHome returns only this authenticated account's identity and owned
+// home. The server rejects disabled quotas and foreign same-name buckets.
+func GetSelfHome(ctx context.Context, endpoint, username, password string) (SelfHome, error) {
+	raw, err := userControlRequest(ctx, endpoint, username, password, UserSelfGet, nil, NewRequestID())
+	if err != nil {
+		return SelfHome{}, err
+	}
+	d := Decoder{B: raw}
+	info := SelfHome{ID: d.ID(), Name: d.Text(), Quota: int64(d.U64()), Exists: d.Bool()}
+	if info.Exists {
+		info.Bucket = BucketID(d.ID())
+	}
+	if d.Done() != nil || info.Name != username || info.Quota == 0 || info.Quota < -1 || info.ID == (ID{}) || info.Exists && info.Bucket == (BucketID{}) {
+		return SelfHome{}, ErrProtocol
+	}
+	return info, nil
+}
+
 // CreatePrefixBucket creates a fresh standard-placement bucket using only the
 // authenticated account's create permission. It does not bind a client format;
 // DialBucket binds the source format after successful creation. On request

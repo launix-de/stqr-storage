@@ -370,43 +370,40 @@ for administrative cleanup; their IDs are diagnostics, not normal CLI inputs.
 
 ## 7. Configure STQR logins and persistent homes in the template
 
-`prepare-system` configures STQR logins in the
-prepared Debian/Ubuntu image. They query the STQR user list with the host's admin
-configuration, skip disabled and temporary boot-session accounts, provision a
-`username_home` bucket and grant its user filesystem access. Existing homes must
-already grant the current stable user ID full access; preparation refuses to
-transfer an old user's files merely because a username was reused.
+`prepare-system` installs a credential-free node address and PAM integration in
+the Debian/Ubuntu image. It does not list users or create homes. After a user
+authenticates, PAM checks that account's quota is nonzero and connects to or
+creates its owned `username-home` filesystem bucket using only that account's
+credentials. A same-name bucket owned by another account is rejected.
 
-The image receives Unix accounts with stable UID/GID values derived from their
-STQR account IDs. Identity collisions and existing template-account conflicts
-fail preparation instead of silently taking over local accounts. Usernames must
-fit the supported Unix name syntax (32 characters); other STQR names and `root`
-are reported and skipped. Template users remain available for local rescue but
-are hidden from the graphical account list. A successfully authenticated STQR
-login also enables guest-local `sudo` for that account, using its own STQR
-password. This applies to private PXE overlays and maintenance sessions; the
-UID-scoped policy is removed when the last managed login closes. It grants no
-additional cluster or bucket permissions and installs no administrator secret.
-Ordinary host installation does not enable this prepared-guest option.
+A local Unix account is created only after successful STQR authentication. Its
+UID/GID derives from the immutable STQR account ID; the helper refuses local
+identity collisions and username reuse by another STQR ID. Its Unix password
+is locked and AccountsService hides it from the graphical account list.
 
 The builder installs `pam_stqr`, `stqr-home`, the compatible boot client and a
-credential-free login manifest. The module is enabled in `common-auth` and before
+credential-free login config. The module is enabled in `common-auth` and before
 `pam_systemd` in `common-session`. Managed users must authenticate against STQR;
 they cannot fall back to a local password. Existing local accounts retain their
 usual authentication. No host PAM files are changed. The target needs Python 3,
-libpam, `pam_succeed_if`, the Debian/Ubuntu common PAM layout, and a compatible
+libpam, the Debian/Ubuntu common PAM layout, and a compatible
 architecture/libc ABI for the host-built helpers.
+
+Boot administration accepts only a numeric loopback STQR control URI because HTTP Basic
+authentication would otherwise reveal the administrator password to anyone able
+to observe the network. For a remote node, use a local encrypted tunnel and
+configure the host tool with its loopback endpoint. PXE guests receive only the
+node address and authenticate with their own user credentials.
 
 At PXE boot, the same installer applies the payload to the private upper before
 PID1 starts. This also permits an initrd-only login hotpatch while retaining an
 existing read-only lower. A loopback daemon address in the build configuration
 is replaced with `stqr.server`; explicitly configured remote addresses are kept.
-No administrator credentials or user passwords enter the image or initrd. Home
-bucket IDs are pinned in root-owned configuration, preventing a renamed/replaced
-bucket from silently becoming a different home.
+No administrator credentials or user passwords enter the image or initrd. The
+home configuration contains only the node URI. An existing home is accepted
+only when its immutable owner is the authenticated account.
 
-Prepare/publish the image again to synchronize newly created users. Password
-changes and disabling/deleting users take effect during STQR authentication;
+Password changes and disabling/deleting users take effect during STQR authentication;
 there is no password copy in the template. Key-only SSH cannot supply the STQR
 password needed to mount a home.
 
@@ -439,10 +436,10 @@ PXE -> iPXE -> HTTP kernel + initramfs (includes matching kstqr.ko)
                          lower: readonly STFS release bucket
                          upper: temporary STOR/STOM bucket
                      -> switch_root
-login -> PAM -> persistent username_home bucket at /home/username
+login -> PAM -> persistent username-home bucket at /home/username
 ```
 
-Image preparation installs helpers, the matching module, account tables and PAM
+Image preparation installs helpers, the matching module and PAM
 configuration once. A small hash manifest binds that completed preparation to
 the initramfs payload. Matching boots read only the manifest from the lower and
 skip helper copying and Python account installation. For stale or missing markers, changed helper/module payloads are copied only
@@ -452,7 +449,7 @@ missing path needs only an empty placeholder. The `/run` child and binds survive
 initramfs-tools moving `/run` into the final root. The dedicated child is
 executable even though `/run` itself is mounted `noexec`.
 
-Changed login plans/installers still refresh small account/config files before
+Changed login configs/installers still refresh small configuration files before
 PID1. Runtime RAM bindings never advance the persistent prepared marker: a
 reused upper or edited image must bind them again on its next boot. Payload hashes
 are calculated from initramfs RAM, not by reading all helpers back from STQR.
