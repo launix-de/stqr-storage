@@ -380,6 +380,14 @@ A local Unix account is created only after successful STQR authentication. Its
 UID/GID derives from the immutable STQR account ID; the helper refuses local
 identity collisions and username reuse by another STQR ID. Its Unix password
 is locked and AccountsService hides it from the graphical account list.
+When upgrading an image with the old `username_home` buckets, the installer
+removes the old prelisted Unix accounts and marks their homes as pending. Those
+users cannot log in until the old data is copied into their new user-owned
+`username-home` buckets and the corresponding root-only marker under
+`/var/lib/stqr-login/legacy-pending/` is removed. The old buckets are retained.
+The marker filename is the SHA-256 digest of the Unix username. This migration
+must be completed with the affected user's STQR credentials so the new bucket
+is created and charged to that user's quota.
 
 The builder installs `pam_stqr`, `stqr-home`, the compatible boot client and a
 credential-free login config. The module is enabled in `common-auth` and before

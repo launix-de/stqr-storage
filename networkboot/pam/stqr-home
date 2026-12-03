@@ -4,6 +4,7 @@
 import argparse
 import fcntl
 import grp
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -16,6 +17,7 @@ import tempfile
 RUN = Path('/run/stqr-home')
 CONFIG = Path('/etc/security/stqr-home.json')
 IDENTITIES = Path('/var/lib/stqr-login')
+LEGACY_PENDING = IDENTITIES / 'legacy-pending'
 ACCOUNTS_SERVICE_USERS = Path('/var/lib/AccountsService/users')
 
 def ensure_account(name, identity):
@@ -161,6 +163,8 @@ def main():
                     state['mounted'] = False
             save_state(statefile, state)
         return
+    if (LEGACY_PENDING / hashlib.sha256(args.username.encode()).hexdigest()).exists():
+        raise RuntimeError('legacy home requires explicit data migration before login')
     # Do not forward a local account's password to STQR. Only a previously
     # managed identity or a genuinely new Unix name may use remote login.
     try:

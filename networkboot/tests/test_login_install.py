@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 import importlib.machinery
 import importlib.util
+import hashlib
 import json
 from pathlib import Path
 import tempfile
@@ -40,6 +41,40 @@ class LoginInstall(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             with self.assertRaisesRegex(ValueError, 'credential-free'):
                 installer.install(temporary, {'schema': 1, 'uri': 'http://127.0.0.1:7419', 'accounts': []})
+
+    def test_retire_prepared_accounts_without_touching_local_user_or_home(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / 'etc/pam.d').mkdir(parents=True)
+            (root / 'etc/security').mkdir()
+            (root / 'etc/pam.d/common-auth').write_text('auth required pam_unix.so\n')
+            (root / 'etc/pam.d/common-session').write_text('session optional pam_systemd.so\n')
+            uid = 0x52345678
+            stale_uid = 0x62345678
+            data = {
+                'passwd': f'root:x:0:0::/root:/bin/bash\nlocal:x:1000:1000::/home/local:/bin/bash\nalice:x:{uid}:{uid}:alice:/home/alice:/bin/bash\nstale:x:{stale_uid}:{stale_uid}:stale:/home/stale:/bin/bash\n',
+                'group': f'root:x:0:\nlocal:x:1000:\nalice:x:{uid}:\nstale:x:{stale_uid}:\nstqr-login:x:60000:alice,stale\n',
+                'shadow': 'root:!:0::::::\nlocal:hash:0::::::\nalice:oldhash:0::::::\nstale:!:0::::::\n',
+                'gshadow': 'root:!::\nlocal:!::\nalice:!::\nstale:!::\nstqr-login:!::alice,stale\n',
+            }
+            for name, value in data.items():
+                (root / 'etc' / name).write_text(value)
+            old = {'schema': 1, 'accounts': [{'name': 'alice', 'id': '12345678' + '00'*12, 'uid': uid, 'bucket': 'ab'*16}]}
+            (root / 'etc/security/stqr-login.json').write_text(json.dumps(old))
+            home = root / 'home/alice'
+            home.mkdir(parents=True)
+            (home / 'keep').write_text('old data')
+            installer.install(root, {'schema': 2, 'uri': 'http://127.0.0.1:7419'})
+            self.assertNotIn('alice:', (root / 'etc/passwd').read_text())
+            self.assertNotIn('stale:', (root / 'etc/passwd').read_text())
+            self.assertNotIn('alice:', (root / 'etc/shadow').read_text())
+            self.assertIn('local:x:1000:1000:', (root / 'etc/passwd').read_text())
+            self.assertNotIn(':alice', (root / 'etc/group').read_text())
+            self.assertEqual((home / 'keep').read_text(), 'old data')
+            self.assertFalse((root / 'etc/security/stqr-login.json').exists())
+            marker = root / 'var/lib/stqr-login/legacy-pending' / hashlib.sha256(b'alice').hexdigest()
+            self.assertTrue(marker.exists())
+            self.assertEqual(marker.parent.stat().st_mode & 0o777, 0o700)
 
 if __name__ == '__main__':
     unittest.main()
