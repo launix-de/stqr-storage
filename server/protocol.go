@@ -577,6 +577,14 @@ func (s *Server) dispatchAs(m client.Message, ws *wsSession, p principal) ([]byt
 		}
 		return client.ResponseBody(200, nil, ""), 200
 	}
+	if m.Opcode == client.BucketLeaseStatus || m.Opcode == client.BucketLeaseRevoke {
+		result, err := s.executeLeaseAdmin(m, p)
+		if err != nil {
+			status := statusOf(err)
+			return client.ResponseBody(status, nil, err.Error()), status
+		}
+		return client.ResponseBody(200, result, ""), 200
+	}
 	if m.Opcode == client.BucketClear || m.Opcode == client.BucketClone {
 		result, err := s.executeBucketCopy(s.ctx, m, p)
 		if err != nil {

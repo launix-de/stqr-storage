@@ -5,12 +5,164 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"github.com/launix-de/stqr-storage/client"
-	"github.com/launix-de/stqr-storage/volume"
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/launix-de/stqr-storage/client"
+	"github.com/launix-de/stqr-storage/volume"
 )
+
+func leaseAdminMessage(t *testing.T, s *Server, opcode uint16, body []byte, username, password string) (int, client.Message) {
+	t.Helper()
+	m := client.Message{Kind: client.Request, Opcode: opcode, ID: client.NewRequestID(), Body: body}
+	return bucketHTTPReply(t, s, m, username, password)
+}
+
+func leaseAdminStatus(t *testing.T, s *Server, id volume.ID, username, password string) bucketLeaseAdminStatus {
+	t.Helper()
+	e := client.Encoder{}
+	e.ID(client.ID(id))
+	status, reply := leaseAdminMessage(t, s, client.BucketLeaseStatus, e.B, username, password)
+	if status != 200 {
+		t.Fatalf("lease status: %d %v", status, reply)
+	}
+	d := client.Decoder{B: bucketReplyResult(t, reply, 200)}
+	var result bucketLeaseAdminStatus
+	if err := json.Unmarshal([]byte(d.Text()), &result); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Done(); err != nil {
+		t.Fatal(err)
+	}
+	return result
+}
+
+func TestAdminLeaseStatus(t *testing.T) {
+	source, target := startAutomaticDaemonPair(t, false)
+	b, _ := createProtocolBucket(t, source.node, "lease-status")
+	admin := source.node.cfg.Auth.BootstrapAdmin
+	if got := leaseAdminStatus(t, source.node, b.ID(), admin.Username, admin.Password); got.Active {
+		t.Fatal("inactive bucket reported an active lease")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	c, err := client.Dial(ctx, source.node.cfg.Node.Advertise, admin.Username, admin.Password, client.ID(b.ID()), "fs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if err := c.BeginObjectLease(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	for _, node := range []*Server{source.node, target.node} {
+		got := leaseAdminStatus(t, node, b.ID(), admin.Username, admin.Password)
+		local, err := node.Bucket(b.ID())
+		if err != nil {
+			t.Fatal(err)
+		}
+		l := node.leaseRecord(local)
+		if got.Bucket != b.ID().String() || !got.Active || got.Epoch != l.Epoch || got.Sequence != l.Sequence || got.Owner != l.Owner.String() || got.Username != admin.Username || !got.Resumable {
+			t.Fatalf("incomplete lease status: %+v", got)
+		}
+		e := client.Encoder{}
+		e.ID(client.ID(b.ID()))
+		_, reply := leaseAdminMessage(t, node, client.BucketLeaseStatus, e.B, admin.Username, admin.Password)
+		if bytes.Contains(reply.Body, []byte(l.Token.String())) {
+			t.Fatal("private lease token disclosed")
+		}
+	}
+	create, _ := createUserMessage("lease-viewer", "private-password")
+	if _, status := source.node.dispatchAs(create, nil, userPrincipal(t, source.node)); status != 201 {
+		t.Fatal("create non-admin", status)
+	}
+	e := client.Encoder{}
+	e.ID(client.ID(b.ID()))
+	request := client.Message{Kind: client.Request, Opcode: client.BucketLeaseStatus, ID: client.NewRequestID(), Body: e.B}
+	if status, _ := bucketHTTPReply(t, source.node, request, "lease-viewer", "private-password"); status != 403 {
+		t.Fatal("non-admin read lease status", status)
+	}
+}
+
+func TestAdminLeaseRevoke(t *testing.T) {
+	source, target := startAutomaticDaemonPair(t, false)
+	b, _ := createProtocolBucket(t, source.node, "lease-revoke")
+	admin := source.node.cfg.Auth.BootstrapAdmin
+	ids, _, err := source.node.leaseMembers()
+	if err != nil || len(ids) != 2 {
+		t.Fatal("test requires two members", ids, err)
+	}
+	owner, other := source.node, target.node
+	if ids[0] == source.node.control.ledger.node {
+		owner, other = target.node, source.node
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	c, err := client.Dial(ctx, owner.cfg.Node.Advertise, admin.Username, admin.Password, client.ID(b.ID()), "fs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if err := c.BeginObjectLease(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	st := leaseAdminStatus(t, owner, b.ID(), admin.Username, admin.Password)
+	request := func(seq uint64) []byte {
+		e := client.Encoder{}
+		e.ID(client.ID(b.ID()))
+		e.U64(st.Epoch)
+		e.U64(seq)
+		return e.B
+	}
+	create, _ := createUserMessage("lease-revoke-viewer", "private-password")
+	if _, status := source.node.dispatchAs(create, nil, userPrincipal(t, source.node)); status != 201 {
+		t.Fatal("create non-admin", status)
+	}
+	if status, _ := leaseAdminMessage(t, owner, client.BucketLeaseRevoke, request(st.Sequence), "lease-revoke-viewer", "private-password"); status != 403 {
+		t.Fatal("non-admin revoked lease", status)
+	}
+	if status, _ := leaseAdminMessage(t, owner, client.BucketLeaseRevoke, request(st.Sequence+1), admin.Username, admin.Password); status != 409 {
+		t.Fatal("wrong sequence revoked lease", status)
+	}
+	if status, _ := leaseAdminMessage(t, other, client.BucketLeaseRevoke, request(st.Sequence), admin.Username, admin.Password); status != 409 {
+		t.Fatal("non-owner node revoked lease", status)
+	}
+	for i := 0; i < 2; i++ {
+		if status, reply := leaseAdminMessage(t, owner, client.BucketLeaseRevoke, request(st.Sequence), admin.Username, admin.Password); status != 200 {
+			t.Fatalf("revocation/retry %d: %d %v", i, status, reply)
+		}
+	}
+	for _, node := range []*Server{source.node, target.node} {
+		local, err := node.Bucket(b.ID())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if local.underMaintenance() || leaseAdminStatus(t, node, b.ID(), admin.Username, admin.Password).Active {
+			t.Fatal("lease remains active after acknowledged revocation")
+		}
+		if err := node.loadBucketLeases(); err != nil || local.underMaintenance() {
+			t.Fatal("restart loading resurrected the revoked lease", err)
+		}
+	}
+	short, stop := context.WithTimeout(ctx, time.Second)
+	_, err = c.Put(short, client.ObjectID{1}, []byte("old owner"), client.PutOptions{})
+	stop()
+	if err == nil {
+		t.Fatal("revoked owner wrote after release")
+	}
+	c.Close()
+	fresh, err := client.Dial(ctx, owner.cfg.Node.Advertise, admin.Username, admin.Password, client.ID(b.ID()), "fs")
+	if err != nil {
+		t.Fatal("new owner cannot connect", err)
+	}
+	defer fresh.Close()
+	if err := fresh.BeginObjectLease(ctx, false); err != nil {
+		t.Fatal("new owner cannot acquire", err)
+	}
+	if status, _ := leaseAdminMessage(t, owner, client.BucketLeaseRevoke, request(st.Sequence), admin.Username, admin.Password); status != 409 {
+		t.Fatal("old revocation cleared replacement lease", status)
+	}
+}
 
 func TestClusterBlockMaintenanceRoutesAndFences(t *testing.T) {
 	source, target := startAutomaticDaemonPair(t, false)

@@ -139,7 +139,7 @@ func (c *Client) connectEndpoint(ctx context.Context, endpoint string) (*objectT
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return nil, ctx.Err()
+			return nil, fmt.Errorf("%w: last server response: %s", ctx.Err(), status.Message)
 		case <-c.done:
 			timer.Stop()
 			return nil, ErrClosed
@@ -515,6 +515,14 @@ func (c *Client) do(ctx context.Context, opcode uint16, body []byte, id RequestI
 		return r, err
 	}
 	backoff := 100 * time.Millisecond
+	var lastServerResponse string
+	deadlineError := func() error {
+		err := ctx.Err()
+		if lastServerResponse != "" {
+			return fmt.Errorf("%w: last server response: %s", err, lastServerResponse)
+		}
+		return err
+	}
 	for {
 		if maintenance != nil && distributed && !transportAlive(maintenance) {
 			if !resumable {
@@ -574,12 +582,15 @@ func (c *Client) do(ctx context.Context, opcode uint16, body []byte, id RequestI
 			if errors.As(e, &status) && status.Status != 503 || errors.Is(e, ErrWouldBlock) || errors.Is(e, ErrProtocol) {
 				return wireReply{}, e
 			}
+			if status != nil && status.Status == 503 {
+				lastServerResponse = status.Message
+			}
 		}
 		if ctx.Err() != nil {
 			if mutation {
-				return wireReply{}, &UnknownOutcomeError{RequestID: id, Cause: ctx.Err()}
+				return wireReply{}, &UnknownOutcomeError{RequestID: id, Cause: deadlineError()}
 			}
-			return wireReply{}, ctx.Err()
+			return wireReply{}, deadlineError()
 		}
 		if errors.Is(e, ErrClosed) {
 			select {
@@ -626,9 +637,9 @@ func (c *Client) do(ctx context.Context, opcode uint16, body []byte, id RequestI
 		case <-ctx.Done():
 			timer.Stop()
 			if mutation {
-				return wireReply{}, &UnknownOutcomeError{RequestID: id, Cause: ctx.Err()}
+				return wireReply{}, &UnknownOutcomeError{RequestID: id, Cause: deadlineError()}
 			}
-			return wireReply{}, ctx.Err()
+			return wireReply{}, deadlineError()
 		case <-c.done:
 			timer.Stop()
 			return wireReply{}, ErrClosed
