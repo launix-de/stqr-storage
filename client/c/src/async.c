@@ -31,6 +31,7 @@ struct sq_async {
     stqr_object_id object;
     unsigned op, wire_op, redirects;
     stqr_u64 offset, length, sequence, cut;
+    stqr_u64 retry_at, fence_deadline;
     int mutation, fire, error, status, transport_failed;
     stqr_commit_mark mark, receipt_mark;
     struct buf body;
@@ -40,6 +41,46 @@ struct sq_async {
     stqr_completion complete;
     void *arg;
 };
+struct async_sync_proof {
+    struct async_sync_proof *next;
+    struct sq_channel *owner;
+    stqr_commit_mark mark;
+};
+struct async_sync_group {
+    struct async_sync_group *next;
+    stqr_client *client;stqr_completion complete;void *arg;
+    stqr_u64 cut;
+    unsigned pending;int error,status,recover;
+    stqr_u64 deadline;
+    struct async_sync_proof *proofs;
+};
+static void async_sync_done(void *,int,int,void *,size_t,const stqr_info *);
+static void async_sync_free(struct async_sync_group *g) {
+    while(g->proofs){struct async_sync_proof *p=g->proofs;g->proofs=p->next;sq_free(p);}
+    sq_free(g);
+}
+static int async_sync_transport_error(int error) {
+    return error==-ECONNRESET||error==-ENOTCONN||error==-EPIPE||error==-ETIMEDOUT;
+}
+/* Preserve a failed barrier's exact known receipt, never its empty socket
+ * cut. Generic failed-owner reconnect supplies a replacement; only then may a
+ * boot-qualified BucketSync prove this old prefix. No mutation is replayed. */
+static int async_sync_recover(stqr_client *c,struct sq_async *p,int error,int status) {
+    if(p->complete!=async_sync_done||!async_sync_transport_error(error)||status||
+       c->closing||any_lost(c)||
+       (c->lease_taken&&!c->lease_resumable))return 0;
+    struct async_sync_group *g=p->arg;
+    if(!g->recover)return 0;
+    if(!p->mark.sequence)return 1; /* No uncertain write and no unproved receipt. */
+    for(struct async_sync_proof *proof=g->proofs;proof;proof=proof->next)
+        if(proof->owner==p->channel&&!memcmp(proof->mark.boot.bytes,p->mark.boot.bytes,16)) {
+            if(proof->mark.sequence<p->mark.sequence)proof->mark=p->mark;
+            return 1;
+        }
+    struct async_sync_proof *proof=sq_alloc(sizeof(*proof));if(!proof)return 0;
+    proof->owner=p->channel;proof->mark=p->mark;proof->next=g->proofs;g->proofs=proof;
+    return 1;
+}
 /* SPDX-License-Identifier: GPL-3.0-only */
 /* Included after sq_async is complete. This is bounded future-request state,
  * not an outcome journal: original callbacks remain EINPROGRESS. A verified
@@ -219,6 +260,7 @@ static void async_finish(stqr_client *c,struct sq_async *p,int error,int status,
             p->scope->client=c->scope_client;p->scope->session=p->sent_session;
         }
     }
+    if(async_sync_recover(c,p,error,status)){error=0;status=200;}
     async_remove(c,p);async_free(p);
     if (cb) cb(arg,error,status,data,n,info);
     else sq_free(data);
@@ -269,7 +311,12 @@ static int async_channel_pending(stqr_client *c,struct sq_channel *channel) {
     for(i=0;i<64;i++)for(p=c->async[i];p;p=p->next)if(p->channel==channel)return 1;
     return 0;
 }
-unsigned stqr_async_pending(const stqr_client *c) { return c?c->async_count:0; }
+unsigned stqr_async_pending(const stqr_client *c) {
+    if(!c)return 0;
+    unsigned count=c->async_count;
+    for(const struct async_sync_group *g=c->sync_waiting;g;g=g->next)count++;
+    return count;
+}
 void stqr_set_readable_handler(stqr_client *c,void (*ready)(void *),void *arg) {
     struct sq_channel *s;
     if(!c)return;
@@ -301,7 +348,7 @@ static int async_send(stqr_client *c,struct sq_async *p) {
     stqr_request_owner owner;err=stqr_current_owner(c,&owner);if(err){drop(&wrapped);return err;}
     p->channel=c->active;p->sent_session=c->scope_session;
     p->sent_node=c->node;p->sent_cluster=c->cluster;p->sent_process=c->process_boot;p->sent_epoch=c->write_epoch;p->sent_capabilities=c->capabilities;
-    p->channel->submitted=p->sequence;
+    if(p->channel->submitted<p->sequence)p->channel->submitted=p->sequence;
     err=message_send_tracked(c,p->fire?0:1,p->wire_op,p->id,body,&submitted);
     drop(&wrapped);save_channel(c);
     if(err) {
@@ -326,6 +373,7 @@ static int async_submit_scoped(stqr_client *c,unsigned op,struct buf *body,stqr_
     p->id=id;p->object=object;p->op=op;p->mutation=mutation;p->fire=fire;
     p->offset=off;p->length=len;p->complete=cb;p->arg=arg;p->scope=scope;
     p->sequence=++c->async_sequence;p->cut=p->sequence-1;
+    if(cb==async_sync_done)p->fence_deadline=((struct async_sync_group *)arg)->deadline;
     if(op==0x122)p->mark=c->pending_mark;
     if(op==0x119){
         struct buf mark=*body;mark.pos=16;
@@ -337,7 +385,7 @@ static int async_submit_scoped(stqr_client *c,unsigned op,struct buf *body,stqr_
     if(p->mutation)c->mutation_bytes+=p->memory_cost;
     h=async_hash(id.bytes);p->next=c->async[h];c->async[h]=p;c->async_count++;
     err=async_send(c,p);
-    if(err){async_remove(c,p);if(p->channel && (p->transport_failed || err==-EINPROGRESS || err==-EPIPE || err==-ECONNRESET || err==-ENOTCONN || err==-ETIMEDOUT)){broken(c);}async_free(p);}
+    if(err){async_remove(c,p);if(p->channel && (p->transport_failed || err==-EINPROGRESS || err==-EPIPE || err==-ECONNRESET || err==-ENOTCONN || err==-ETIMEDOUT)){broken_error(c,err);}async_free(p);}
     return err;
 }
 static int async_submit(stqr_client *c,unsigned op,struct buf *body,stqr_id id,
@@ -424,6 +472,59 @@ static int async_decode_access(stqr_client *c,struct sq_async *p,struct buf *m) 
     int err=done(m);if(err||state>2||(permissions&~15U)||(state&&(permissions&~1U)))return -EPROTO;
     *p->permissions=permissions;return 0;
 }
+/* Retry only the barrier's own backpressure. A deferred mutation error
+ * precedes its fence response and must still reach the caller unchanged. */
+static int async_fence_write_failed(stqr_client *c,const struct sq_async *fence) {
+    for(unsigned i=0;i<64;i++)for(struct sq_async *p=c->async[i];p;p=p->next)
+        if(p->fire&&p->channel==fence->channel&&p->sequence<=fence->cut&&p->error)return 1;
+    return 0;
+}
+static unsigned async_retry_wait(stqr_client *c,unsigned wait) {
+    stqr_u64 now=sq_now_ms();
+    for(unsigned i=0;i<64;i++)for(struct sq_async *p=c->async[i];p;p=p->next)
+        if(p->channel==c->active&&p->retry_at) {
+            unsigned left=p->retry_at>now?(unsigned)(p->retry_at-now):0;
+            if(left<wait)wait=left;
+        }
+    return wait;
+}
+/* Share the existing readiness wakeup with partial-frame inactivity. Any
+ * parser progress/cancellation re-arms the earliest remaining retry, so no
+ * background thread, blocking callback or new transport API is required. */
+static void async_arm_deadline(stqr_client *c) {
+    if(!c||!c->socket)return;
+    struct sq_receive *r=receive_state(c);stqr_u64 now=sq_now_ms();unsigned wait=0;
+    if(r->started&&c->timeout) {
+        stqr_u64 elapsed=now-r->progressed;
+        wait=elapsed>=c->timeout?1:c->timeout-(unsigned)elapsed;
+    }
+    for(unsigned i=0;i<64;i++)for(struct sq_async *p=c->async[i];p;p=p->next)
+        if(p->channel==c->active&&p->retry_at) {
+            unsigned left=p->retry_at>now?(unsigned)(p->retry_at-now):1;
+            if(!wait||left<wait)wait=left;
+        }
+    sq_receive_deadline(c->socket,wait);
+}
+static int async_retry_progress(stqr_client *c) {
+    stqr_u64 now=sq_now_ms();
+    for(unsigned i=0;i<64;i++)for(struct sq_async *p=c->async[i];p;p=p->next) {
+        if(p->channel!=c->active||!p->retry_at||p->retry_at>now)continue;
+        p->retry_at=0;
+        if(p->fence_deadline&&now>=p->fence_deadline) {
+            async_finish(c,p,-ETIMEDOUT,503,NULL,0,NULL);
+            async_arm_deadline(c);return 1;
+        }
+        int err=async_send(c,p);
+        if(err) {
+            if(p->transport_failed||err==-EPIPE||err==-ECONNRESET||err==-ENOTCONN||err==-ETIMEDOUT) {
+                broken_error(c,err);return err;
+            }
+            async_finish(c,p,err,0,NULL,0,NULL);
+        }
+        async_arm_deadline(c);return 1;
+    }
+    return 0;
+}
 static int async_dispatch(stqr_client *c,unsigned kind,unsigned op,const stqr_u8 *id,struct buf *m) {
     struct sq_async *p;int err,status=0;stqr_info info={0};void *data=NULL;size_t n=0;
     if(kind==3&&(op==5||op==6||op==13)) {
@@ -447,6 +548,16 @@ static int async_dispatch(stqr_client *c,unsigned kind,unsigned op,const stqr_u8
         if(!err)return 1;
     } else err=status>=300?status_errno(status):0;
     if(p->fire){p->error=err;p->status=status;return 1;}
+    if(status==503&&c->timeout&&(p->op==0x119||
+       (p->op==0x122&&!async_fence_write_failed(c,p)))) {
+        stqr_u64 now=sq_now_ms();
+        if(!p->fence_deadline||now<p->fence_deadline) {
+            stqr_u64 delay=50;
+            if(p->fence_deadline&&p->fence_deadline-now<delay)delay=p->fence_deadline-now;
+            p->retry_at=now+delay;async_arm_deadline(c);return 1;
+        }
+        err=-ETIMEDOUT;
+    }
     if(!err&&p->op==0x110) {
         const stqr_u8 *sid=take(m,16);stqr_u64 cursor=readnum(m,8);
         if(!sid||memcmp(sid,p->subscription.bytes,16)||!cursor)err=-EPROTO;
@@ -622,13 +733,7 @@ int stqr_put_async(stqr_client *c,stqr_object_id id,const void *p,size_t n,const
 int stqr_put_range_async(stqr_client *c,stqr_object_id id,stqr_u64 off,const void *p,size_t n,const stqr_options *o){return async_put(c,id,off,p,n,o,1,NULL,NULL);}
 int stqr_put_result_async(stqr_client *c,stqr_object_id id,const void *p,size_t n,const stqr_options *o,stqr_completion cb,void *arg){if(!cb)return -EINVAL;return async_put(c,id,0,p,n,o,0,cb,arg);}
 int stqr_put_range_result_async(stqr_client *c,stqr_object_id id,stqr_u64 off,const void *p,size_t n,const stqr_options *o,stqr_completion cb,void *arg){if(!cb)return -EINVAL;return async_put(c,id,off,p,n,o,1,cb,arg);}
-struct async_sync_group {
-    struct async_sync_group *next;
-    stqr_client *client;stqr_completion complete;void *arg;
-    stqr_u64 cut;
-    unsigned pending;int error,status;
-};
-static int async_connection_sync_cut(stqr_client *,stqr_completion,void *,stqr_u64);
+static int async_connection_sync_cut(stqr_client *,stqr_completion,void *,stqr_u64,int,stqr_u64);
 static void async_sync_done(void *arg,int error,int status,void *data,size_t n,const stqr_info *info) {
     struct async_sync_group *g=arg;(void)n;(void)info;sq_free(data);
     if(error&&!g->error){g->error=error;g->status=status;}
@@ -638,12 +743,17 @@ static void async_sync_done(void *arg,int error,int status,void *data,size_t n,c
             if(p->fire&&p->sequence<=g->cut&&!p->error&&p->redirects){retry=1;break;}
         if(retry) {
             int result;g->pending=1;g->error=0;g->status=0;
-            result=async_connection_sync_cut(g->client,async_sync_done,g,g->cut);
+            result=async_connection_sync_cut(g->client,async_sync_done,g,g->cut,g->recover,g->deadline);
             if(!result)return;
             g->pending=0;g->error=result;
         }
     }
-    if(g->pending==0){stqr_completion cb=g->complete;void *user=g->arg;int err=g->error,s=g->error?g->status:200;sq_free(g);cb(user,err,s,NULL,0,NULL);}
+    if(g->pending==0&&!g->error&&g->proofs) {
+        g->pending=1;g->next=g->client->sync_waiting;g->client->sync_waiting=g;
+        if(g->client->readable)g->client->readable(g->client->readable_arg);
+        return;
+    }
+    if(g->pending==0){stqr_completion cb=g->complete;void *user=g->arg;int err=g->error,s=g->error?g->status:200;async_sync_free(g);cb(user,err,s,NULL,0,NULL);}
 }
 /* A result-bearing request can redirect after barrier submission. Join that
  * finite logical prefix before fencing its eventual owners. Later result jobs
@@ -661,7 +771,17 @@ static void async_sync_start(struct async_sync_group *g) {
     for(s=c->channels;s;s=s->next) {
         struct buf b={0};stqr_id rid={{0}};
         if(!s->socket) {
-            if((s->pending.sequence||s->detached.sequence)&&!g->error)g->error=-ENOTCONN;
+            struct sq_async proof={.complete=async_sync_done,.arg=g,.channel=s,.op=0x119};
+            struct sq_prefix *extra=s->detached_extra;
+            proof.mark=s->pending;
+            if(proof.mark.sequence&&!async_sync_recover(c,&proof,-ENOTCONN,0)&&!g->error)g->error=-ENOTCONN;
+            proof.mark=s->detached;
+            while(proof.mark.sequence) {
+                if(!async_sync_recover(c,&proof,-ENOTCONN,0)&&!g->error)g->error=-ENOTCONN;
+                if(!extra)break;
+                proof.mark=extra->mark;extra=extra->next;
+            }
+            for(struct async_sync_proof *p=g->proofs;p;p=p->next)if(p->owner==s){s->receive_error=-ENOTCONN;break;}
             continue;
         }
         load_channel(c,s);
@@ -685,17 +805,75 @@ static void async_sync_start(struct async_sync_group *g) {
     }
     load_channel(c,original);async_sync_done(g,0,200,NULL,0,NULL);
 }
+static void async_sync_recovery_start(struct async_sync_group *g) {
+    stqr_client *c=g->client;struct sq_channel *original=c->active;
+    while(g->proofs) {
+        struct async_sync_proof *proof=g->proofs;g->proofs=proof->next;
+        struct buf body={0};stqr_id rid={{0}};
+        load_channel(c,proof->owner);
+        put(&body,c->bucket.bytes,16);put(&body,proof->mark.boot.bytes,16);number(&body,proof->mark.sequence,8);
+        g->pending++;
+        int err=async_submit(c,0x119,&body,rid,(stqr_object_id){{0}},0,0,0,0,async_sync_done,g);
+        drop(&body);save_channel(c);
+        if(err) {
+            g->pending--;
+            if(g->recover&&async_sync_transport_error(err)&&!any_lost(c)&&!c->closing) {
+                proof->next=g->proofs;g->proofs=proof;break;
+            }
+            if(!g->error){g->error=err;g->status=0;}
+        }
+        sq_free(proof);
+    }
+    load_channel(c,original);async_sync_done(g,0,200,NULL,0,NULL);
+}
+static int async_sync_recovery_ready(struct async_sync_group *g) {
+    for(struct async_sync_proof *proof=g->proofs;proof;proof=proof->next)
+        if(!proof->owner->socket)return 0;
+    return 1;
+}
+static void async_sync_cancel_all(stqr_client *c,int error) {
+    while(c->sync_waiting) {
+        struct async_sync_group *g=c->sync_waiting;c->sync_waiting=g->next;
+        stqr_completion cb=g->complete;void *arg=g->arg;
+        async_sync_free(g);cb(arg,error,0,NULL,0,NULL);
+    }
+}
+static int async_sync_has_owner(struct async_sync_group *g,struct sq_channel *owner) {
+    for(struct async_sync_proof *proof=g->proofs;proof;proof=proof->next)
+        if(proof->owner==owner)return 1;
+    return 0;
+}
+static void async_sync_reconnect_failure(stqr_client *c,struct sq_channel *owner,int error) {
+    if(!owner||async_sync_transport_error(error)||error==-ECONNREFUSED||error==-EHOSTUNREACH||error==-ENETUNREACH||error==-EAGAIN)return;
+    struct async_sync_group **at=&c->sync_waiting;
+    while(*at) {
+        struct async_sync_group *g=*at;
+        if(!async_sync_has_owner(g,owner)){at=&g->next;continue;}
+        *at=g->next;stqr_completion cb=g->complete;void *arg=g->arg;
+        async_sync_free(g);cb(arg,error,0,NULL,0,NULL);
+    }
+    /* Another owner's wire callback may still own this same logical group. */
+    for(unsigned i=0;i<64;i++)for(struct sq_async *p=c->async[i];p;p=p->next)
+        if(p->complete==async_sync_done) {
+            struct async_sync_group *g=p->arg;
+            if(!g->error&&async_sync_has_owner(g,owner)){g->error=error;g->status=0;}
+        }
+}
 static void async_sync_progress(stqr_client *c) {
     struct async_sync_group **at=&c->sync_waiting;
     /* A legacy synchronous fence can dispatch normal async completions. Those
      * completions may release another group, but must not nest a reply loop. */
-    if(c->sync_progressing)return;
+    if(c->sync_progressing||c->breaking||c->closing)return;
     c->sync_progressing=1;
     while(*at) {
         struct async_sync_group *g=*at;
-        if(async_prior_results(c,g->cut)){at=&g->next;continue;}
+        if(g->proofs&&any_lost(c)) {
+            *at=g->next;stqr_completion cb=g->complete;void *arg=g->arg;
+            async_sync_free(g);cb(arg,-ESTALE,0,NULL,0,NULL);at=&c->sync_waiting;continue;
+        }
+        if(async_prior_results(c,g->cut)||(g->proofs&&!async_sync_recovery_ready(g))){at=&g->next;continue;}
         *at=g->next;g->next=NULL;
-        async_sync_start(g);
+        if(g->proofs)async_sync_recovery_start(g);else async_sync_start(g);
         /* Legacy barriers may dispatch other completed requests while waiting. */
         at=&c->sync_waiting;
     }
@@ -711,21 +889,21 @@ static void async_sync_cancel(stqr_client *c,struct sq_channel *channel,int erro
         if(!affected){at=&g->next;continue;}
         *at=g->next;
         stqr_completion cb=g->complete;void *arg=g->arg;
-        sq_free(g);cb(arg,error,0,NULL,0,NULL);
+        async_sync_free(g);cb(arg,error,0,NULL,0,NULL);
     }
 }
-static int async_connection_sync_cut(stqr_client *c,stqr_completion cb,void *arg,stqr_u64 cut) {
+static int async_connection_sync_cut(stqr_client *c,stqr_completion cb,void *arg,stqr_u64 cut,int recover,stqr_u64 deadline) {
     struct async_sync_group *g;int err;
     if(!c||!cb)return -EINVAL;
     if(any_lost(c))return -ESTALE;
     err=ensure_channel(c);if(err)return err;
     g=sq_alloc(sizeof(*g));if(!g)return -ENOMEM;
-    g->client=c;g->complete=cb;g->arg=arg;g->pending=1;g->cut=cut;
+    g->client=c;g->complete=cb;g->arg=arg;g->pending=1;g->cut=cut;g->recover=recover;g->deadline=deadline;
     g->next=c->sync_waiting;c->sync_waiting=g;
     async_sync_progress(c);return 0;
 }
 int stqr_connection_sync_async(stqr_client *c,stqr_completion cb,void *arg) {
-    return async_connection_sync_cut(c,cb,arg,c?c->async_sequence:0);
+    return async_connection_sync_cut(c,cb,arg,c?c->async_sequence:0,1,0);
 }
 
 int stqr_reconcile_cas_async(stqr_client *c,stqr_id original,stqr_completion cb,void *arg) {

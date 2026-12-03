@@ -83,6 +83,17 @@ const envelope = (op, body, id = newID(), kind = 1) =>
 function checkSignal(signal) {
   signal?.throwIfAborted();
 }
+function waitForConnection(promise, signal) {
+  checkSignal(signal);
+  return new Promise((resolve, reject) => {
+    const finish = (settle, value) => {
+      signal.removeEventListener("abort", abort);
+      settle(value);
+    }, abort = () => finish(reject, signal.reason);
+    signal.addEventListener("abort", abort, { once: true });
+    promise.then((value) => finish(resolve, value), (error) => finish(reject, error));
+  });
+}
 function range(v) {
   if (typeof v === "number" && !Number.isSafeInteger(v))
     throw RangeError("Unsafe integer");
@@ -543,11 +554,13 @@ export class Client {
   }
   async establish(endpoint, { node, signal } = {}) {
     if (this.closed) throw abortError();
+    signal = AbortSignal.any([this.life.signal, ...(signal ? [signal] : []), AbortSignal.timeout(this.requestTimeout)]);
+    checkSignal(signal);
     const key = this.routing === "gateway" ? node ?? "seed" : endpoint;
     if (this.transports.get(key) && !this.transports.get(key).closed)
       return this.transports.get(key);
-    if (this.connecting.has(key)) return this.connecting.get(key);
-    signal = AbortSignal.any([this.life.signal, ...(signal ? [signal] : []), AbortSignal.timeout(this.requestTimeout)]);
+    // This caller can stop waiting without canceling another caller's dial.
+    if (this.connecting.has(key)) return waitForConnection(this.connecting.get(key), signal);
     const promise = (async () => {
       for (let backoff = 50; ; backoff = Math.min(backoff * 2, 1000)) {
         try { return await this.open(endpoint, { node, signal }); }
@@ -587,13 +600,22 @@ export class Client {
       if (authorization) headers.Authorization = authorization;
       if (!skipLease && this.lease && this.lease !== "local") headers["X-STQR-Maintenance"] = this.lease;
       if (csrf) headers["X-CSRF-Token"] = csrf;
-      const response = await this.fetch(u, {
-        method: "POST",
-        headers,
-        credentials: "same-origin",
-        signal,
-        redirect: "error",
-      });
+      let response;
+      try {
+        response = await this.fetch(u, {
+          method: "POST",
+          headers,
+          credentials: "same-origin",
+          signal,
+          redirect: "error",
+        });
+      } catch (error) {
+        // Tag the fetch boundary only. Parsing/validation errors below are
+        // terminal even if a WebSocket upgrade failed immediately before them.
+        if (!signal.aborted && (error instanceof TypeError || error?.name === "NetworkError"))
+          error.stqrFetchFailure = true;
+        throw error;
+      }
       if (!response.ok)
         throw new StatusError(response.status, (await response.json()).error);
       const result = await response.json();
@@ -644,7 +666,17 @@ export class Client {
       ws.close();
       if (!skipLease && this.acquiringLease && this.resumableLease && !signal.aborted)
         return this.open(endpoint, {node, signal, skipLease: true});
-      await preflight();
+      try { await preflight(); }
+      catch (proofError) {
+        // A native preflight can itself fail while this proven failed WebSocket
+        // upgrade is offline. Preserve typed auth/protocol/JSON failures.
+        if (!signal.aborted && proofError?.stqrFetchFailure) {
+          error.stqrNetworkFailure = true;
+          error.cause = proofError;
+          throw error;
+        }
+        throw proofError;
+      }
       error.retryUpgrade = true;
       throw error;
     }
@@ -1196,13 +1228,49 @@ export class Client {
     const seed = await this.establish(this.endpoint, o);
     if (this.resumableLease) this.leaseTransport = seed;
   }
+  // Explicit barriers retry only their own temporary failure. The captured
+  // no-ACK cut and boot-qualified prefix remain unchanged across attempts.
+  async fenceRequest(source, op, body, o = {}, retry = () => true) {
+    const signal = AbortSignal.any([
+      this.life.signal,
+      ...(o.signal ? [o.signal] : []),
+      AbortSignal.timeout(this.requestTimeout),
+    ]), requestId = o.requestId ?? newID();
+    for (let attempt = 0; ; attempt++) {
+      checkSignal(signal);
+      let transport = source;
+      let establishing = false;
+      try {
+        if (source.closed) {
+          if (op === OP.CONNECTION_SYNC) throw abortError();
+          establishing = true;
+          transport = await this.establish(source.endpoint, {
+            node: source.proxyNode, signal,
+          });
+          establishing = false;
+        }
+        return await transport.request(op, body, { ...o, requestId, signal });
+      } catch (error) {
+        checkSignal(signal);
+        if (!retry() || error instanceof ProtocolError ||
+            error instanceof UnknownOutcomeError ||
+            error?.name === "TimeoutError" ||
+            (error instanceof StatusError && error.status !== 503) ||
+            (!(error instanceof StatusError) && (op === OP.CONNECTION_SYNC ||
+              (!error?.stqrNetworkFailure && (establishing || !transport.closed)))))
+          throw error;
+        await delay(Math.min(100 * 2 ** Math.min(attempt, 4), 1000), signal);
+      }
+    }
+  }
   async syncConnection(t, o = {}, cut = [...t.noAck.keys()]) {
     if (t.closed && cut.length)
       throw new UnknownOutcomeError(cut[0], abortError());
     if (!cut.length) return;
     let reply;
     try {
-      reply = await t.request(OP.CONNECTION_SYNC, new Uint8Array(), o);
+      reply = await this.fenceRequest(t, OP.CONNECTION_SYNC, new Uint8Array(), o,
+        () => !cut.some((id) => t.noAck.get(id)?.error));
     } catch (error) {
       const prior = cut.map((id) => t.noAck.get(id)?.error).find(Boolean);
       for (const id of cut) if (t.noAck.get(id)?.error) t.noAck.delete(id);
@@ -1415,13 +1483,7 @@ export class Client {
       source = [...this.allTransports].find((t) => t.node === mark.node);
       if (!source) throw new StatusError(410, "Unknown durability owner");
     }
-    const t = source.closed
-      ? await this.establish(source.endpoint, {
-          node: source.proxyNode,
-          signal: o.signal,
-        })
-      : source;
-    const reply = await t.request(
+    const reply = await this.fenceRequest(source,
         OP.SYNC,
         new Writer().id(this.bucket).id(mark.boot).u64(sequence).bytes(),
         o,
@@ -1452,13 +1514,7 @@ export class Client {
     for (const t of this.allTransports) {
       await this.syncConnection(t, o);
       for (const [boot, sequence] of t.durability) {
-        const destination = t.closed
-          ? await this.establish(t.endpoint, {
-              node: t.proxyNode,
-              signal: o.signal,
-            })
-          : t;
-        const reply = await destination.request(
+        const reply = await this.fenceRequest(t,
             OP.SYNC,
             new Writer().id(this.bucket).id(boot).u64(sequence).bytes(),
             o,

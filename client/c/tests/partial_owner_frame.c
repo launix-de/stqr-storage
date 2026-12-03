@@ -145,7 +145,9 @@ static int one_case(int eof)
     if(eof) {
         if(!blocked) {assert(o.poll_result>0);assert(stqr_poll(c,0)==(eof>=2?-ETIMEDOUT:-ECONNRESET));}
         else {assert(o.poll_result==-ECONNRESET);assert(!atomic_load(&rb.called));assert(stqr_poll(c,0)>0);}
-        assert(atomic_load(&ra.called)==1&&ra.error==(eof==3?-EINPROGRESS:-ECONNRESET));assert(!c->durability_lost);if(eof==3)assert(c->unknown_count==1);
+        /* Preserve the parser's timeout for reads. A submitted CAS still has
+         * an unknown outcome, regardless of the receive failure's cause. */
+        assert(atomic_load(&ra.called)==1&&ra.error==(eof==3?-EINPROGRESS:eof>=2?-ETIMEDOUT:-ECONNRESET));assert(!c->durability_lost);if(eof==3)assert(c->unknown_count==1);
     } else {assert(o.poll_result>0);if(!atomic_load(&ra.called))assert(stqr_poll(c,0)>0);}
     assert(atomic_load(&rb.called)==1&&!rb.error&&rb.status==200&&rb.length==7&&!memcmp(rb.payload,"owner-B",7));
     assert(atomic_load(&ra.called)==1);
@@ -237,7 +239,7 @@ static void failed_owner_ready_peer(void) {
         send_all(b[1],fb.p,fb.n);
         if(timed)manual_clock=1020;else assert(!shutdown(a[1],SHUT_WR));
         assert(stqr_poll(c,0)==(timed?-ETIMEDOUT:-ECONNRESET));
-        assert(atomic_load(&ra.called)==1&&ra.error==-ECONNRESET&&atomic_load(&rb.called)==1&&!rb.error);
+        assert(atomic_load(&ra.called)==1&&ra.error==(timed?-ETIMEDOUT:-ECONNRESET)&&atomic_load(&rb.called)==1&&!rb.error);
         assert(c->failed_owner.owner==expected.owner&&!memcmp(c->failed_owner.client.bytes,expected.client.bytes,16));
         assert(!stqr_async_pending(c));stqr_close(c);close(a[1]);close(b[1]);drop(&fa);drop(&fb);manual_clock=0;
     }
