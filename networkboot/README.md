@@ -441,6 +441,21 @@ boot control client and mount helper for an existing OS. It does not install
 the matching `kstqr` kernel module or activate PAM rules. The full
 `make -C networkboot install` also installs PXE tools. Packaging supports
 `DESTDIR`, `PREFIX` and `PAM_MODULE_DIR`.
+
+For an existing Ubuntu PC, `make -C networkboot pam-deb` creates
+`networkboot/bin/stqr-pam-kstqr_..._amd64.deb`. The package contains those
+helpers, the `kstqr` module source and a DKMS configuration. Installation
+builds the kernel module against the **running target kernel**, loads it and
+enables the STQR PAM profile through `pam-auth-update`. It installs the only
+login configuration at `/etc/security/stqr-home.json`, initially pointing to
+loopback. Set its `uri` to a reachable STQR node; do not put credentials in it.
+Install matching kernel headers, DKMS, its build toolchain and leave enough
+free disk space for the build before installing the package. The current module
+has been validated on Ubuntu kernel `7.0.0-38-generic`; test other kernels
+before using this as the only login path. Keep a working local administrator
+session open while checking a new STQR login. A reboot is not required merely
+to activate the module, but new kernel releases require a successful DKMS
+rebuild. Secure Boot can require module signing/enrollment.
 The builder separately installs the guest's kstqr kernel module on publication.
 
 ## Boot architecture and session lifetime

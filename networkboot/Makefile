@@ -6,7 +6,8 @@ PAM_LIBS ?= -l:libpam.so.0
 PREFIX ?= /usr
 PAM_MODULE_DIR ?= $(PREFIX)/lib/$(shell $(CC) -dumpmachine)/security
 DESTDIR ?=
-.PHONY: all pam pam-binaries check clean install install-pam install-pam-files
+.PHONY: all pam pam-binaries pam-deb check clean install install-pam install-pam-files
+PAM_DEB_VERSION ?= 0.1.0+git$(shell git rev-parse --short HEAD)
 all: pam
 	mkdir -p bin
 	CGO_ENABLED=0 $(GO) build -buildvcs=false -o bin/stqr-bootctl ./cmd/stqr-bootctl
@@ -30,6 +31,8 @@ install-pam-files:
 	install -m 0755 bin/stqr-bootctl pam/stqr-home $(DESTDIR)$(PREFIX)/libexec/
 	install -m 0755 bin/mount.kstqr $(DESTDIR)/sbin/
 	install -m 0755 bin/pam_stqr.so $(DESTDIR)$(PAM_MODULE_DIR)/
+pam-deb: pam pam-binaries
+	python3 pam/build-deb --version $(PAM_DEB_VERSION) --pam-module-dir $(PAM_MODULE_DIR)
 check:
 	$(MAKE) -C ../qemu-plugin-nbd check
 	$(GO) test -race ./...
