@@ -36,7 +36,7 @@ These are distinct storage roles:
 | Image bucket (`ubuntu`) | The STFS root filesystem, boot artifacts and manifest, all in the named bucket. PXE mounts it read-only; the editor mounts it writable. Its manifest refers to this bucket itself. It is not temporary. |
 | Installation disk (`ubuntu-bd`) | Temporary NBD disk used only for installation/extraction. Its canonical ID is recorded for retries; renaming it or reusing its label cannot redirect installation or cleanup. It is deleted after successful image publication. |
 | Per-boot upper bucket | Automatically created STOR/STOM overlay for one boot session. The hard logical quota defaults to 16 GiB (`serve --upper-gib`); space is consumed as written. Root writes are temporary and the upper is scheduled for deletion when the client disconnects. |
-| Personal home (`alice_home`) | Automatically provisioned persistent filesystem bucket, mounted at login by PAM. |
+| Personal home (`alice-home`) | User-owned persistent filesystem bucket, created on first successful login and mounted by PAM. |
 
 Changing files on a PXE client's temporary root does **not** update the template.
 The installation disk is not retained after successful publication. Build a new named image for a different system installation. Logging out does not reset a
@@ -436,8 +436,11 @@ retry and logind crash reconciliation are not implemented. Keep `/home` root-own
 and non-writable by ordinary users. A mount is not encryption or isolation from
 local root.
 
-`make -C networkboot install` installs helpers and the PAM module, but does not
-activate PAM rules. Packaging supports `DESTDIR`, `PREFIX` and `PAM_MODULE_DIR`.
+`make -C networkboot install-pam` installs only the PAM module, login helper,
+boot control client and mount helper for an existing OS. It does not install
+the matching `kstqr` kernel module or activate PAM rules. The full
+`make -C networkboot install` also installs PXE tools. Packaging supports
+`DESTDIR`, `PREFIX` and `PAM_MODULE_DIR`.
 The builder separately installs the guest's kstqr kernel module on publication.
 
 ## Boot architecture and session lifetime
@@ -621,7 +624,7 @@ existing published release remain available.
 | Image format/manifest mismatch | The named bucket must be the FS image itself and contain a self-referencing boot manifest. Migrate existing split BD/root images before using these tools. |
 | iPXE download fails or `test-boot` keeps waiting | Check the gateway terminal/service journal for `PXE ready`, its selected address and HTTP port. Verify client routing/firewall access. |
 | Physical firmware never finds the boot offer | Check NIC PXE settings, broadcast/VLAN layout, standalone loader files, competing PXE services and Proxy-DHCP/TFTP traffic. A QEMU HTTP-only success does not test these. |
-| STQR login works but the desktop/home does not | Check the Unix/NSS account, numeric ownership, bucket grant, client-reachable URI and actual service's PAM ordering. Reprepare the image to synchronize accounts; inspect the guest PAM/helper errors if a home mount fails. |
+| STQR login works but the desktop/home does not | Check the user quota, owned `username-home` bucket, client-reachable URI and actual service's PAM ordering. Inspect the PAM/helper errors if a home mount fails. |
 
 ## Validation
 
