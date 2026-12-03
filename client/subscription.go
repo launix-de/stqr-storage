@@ -191,6 +191,9 @@ func (c *Client) subscribe(ctx context.Context, id ObjectID, opt SubscribeOption
 	if ackPending {
 		sub.ack()
 	}
+	if len(pending) > 0 {
+		sub.notify()
+	}
 	runtime.KeepAlive(sub)
 	return sub, nil
 }
