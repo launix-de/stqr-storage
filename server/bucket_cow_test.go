@@ -712,13 +712,21 @@ func TestBucketCOWDeletingIntermediateBucketPreservesDifferentNeighborViews(t *t
 	}
 	deadline := time.Now().Add(8 * time.Second)
 	for {
+		readable := true
 		for bucket, want := range map[*Bucket]string{a: "first", c: "second"} {
 			data, _, err := bucket.Get(ctx, actor, id)
+			// Reparenting publishes reciprocal graph edges. A reader may
+			// retry a 503 during publication, but must never accept wrong
+			// bytes, a missing object or permanent unavailability.
+			if statusOf(err) == 503 {
+				readable = false
+				continue
+			}
 			if err != nil || string(data) != want {
 				t.Fatal("deletion changed neighbor contents", bucket.ID(), string(data), err)
 			}
 		}
-		if b.Describe().DeletionComplete {
+		if readable && b.Describe().DeletionComplete {
 			break
 		}
 		if time.Now().After(deadline) {
