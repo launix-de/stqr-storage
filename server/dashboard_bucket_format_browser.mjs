@@ -63,8 +63,44 @@ try {
   for (const format of ["", "bd", "s3", "fs"]) {
     const name = "created-" + (format || "bare");
     await create(name, format);
+    if (format === "fs") {
+      // Keep the post-create catalog refresh in flight. Its previous rows stay
+      // visible and must still have descriptors behind their action handlers.
+      await page.evaluate(async () => {
+        const { NodeConnection } = await import("/assets/protocol.js");
+        const list = NodeConnection.prototype.listBucketsPage;
+        NodeConnection.prototype.listBucketsPage = async function (...args) {
+          const result = await list.apply(this, args);
+          if (
+            args[0] === "" && args[1] === 50 &&
+            result.buckets.some((b) => b.name === "created-fs")
+          ) {
+            NodeConnection.prototype.listBucketsPage = list;
+            await new Promise((resolve) => {
+              globalThis.releaseCatalogRefresh = resolve;
+            });
+          }
+          return result;
+        };
+      });
+    }
     await page.locator("#bucket-create-submit").click();
     await page.locator("#bucket-create-dialog").waitFor({ state: "hidden" });
+    if (format === "fs") {
+      await page.waitForFunction(() => !!globalThis.releaseCatalogRefresh);
+      const existing = (await lookup("created-bd"))[0];
+      try {
+        await page.locator(`[data-bucket="${existing.id}"] [data-format-bucket]`).click();
+        await page.locator('[data-stqr-plugin="bd"]').waitFor();
+        await page.locator(".plugin-window > .dialog-heading button").click();
+      } finally {
+        await page.evaluate(() => {
+          globalThis.releaseCatalogRefresh();
+          delete globalThis.releaseCatalogRefresh;
+        });
+      }
+    }
+    await page.waitForFunction(() => !document.getElementById("refresh-buckets").disabled);
     const matches = await lookup(name);
     assert.equal(matches.length, 1);
     assert.equal(matches[0].format ?? "", format);
@@ -134,7 +170,7 @@ try {
   await page.locator('[data-close="bucket-create-dialog"]').first().click();
   assert.deepEqual(errors, []);
   console.log(
-    "BUCKET_FORMAT_OK: directory choices, optional blank format, BD/S3 empty binding, FS root bootstrap, arbitrary initializer retry, grant ordering and no duplicate creation.",
+    "BUCKET_FORMAT_OK: directory choices, optional blank format, BD/S3 empty binding, FS root bootstrap, arbitrary initializer retry, grant ordering, active actions during catalog reload and no duplicate creation.",
   );
 } finally {
   await browser.close();
