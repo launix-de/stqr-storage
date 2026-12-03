@@ -139,7 +139,7 @@ func (c *Client) connectEndpoint(ctx context.Context, endpoint string) (*objectT
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return nil, ctx.Err()
+			return nil, fmt.Errorf("%w: last server response: %s", ctx.Err(), status.Message)
 		case <-c.done:
 			timer.Stop()
 			return nil, ErrClosed

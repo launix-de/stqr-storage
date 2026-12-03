@@ -9,6 +9,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"time"
 
 	"github.com/launix-de/stqr-storage/client"
 	nbd "github.com/launix-de/stqr-storage/qemu-plugin-nbd"
@@ -27,6 +28,7 @@ func run() (result error) {
 	model := f.String("model", "Striped block device", "device model")
 	serial := f.String("serial", "", "serial (default device UUID)")
 	limit := f.Int("max-connections", 64, "simultaneous NBD connections")
+	connectTimeout := f.Duration("connect-timeout", 25*time.Second, "maximum time to connect and acquire the bucket lease")
 	f.Usage = func() {
 		fmt.Fprintln(f.Output(), "Usage: stqr-nbd --config FILE --bucket NAME [OPTIONS] create DEVICE\n       stqr-nbd --config FILE --bucket NAME list|info DEVICE\n       stqr-nbd --config FILE --bucket NAME --size BYTES resize DEVICE\n       stqr-nbd --socket PATH --size BYTES resize DEVICE\n       stqr-nbd --config FILE --bucket NAME --socket PATH serve\nAll named devices in the bucket are NBD exports. Stripes are 1 MiB; no data cache.")
 		f.PrintDefaults()
@@ -51,11 +53,16 @@ func run() (result error) {
 			return json.NewEncoder(os.Stdout).Encode(m)
 		}
 	}
+	if *connectTimeout <= 0 {
+		return fmt.Errorf("--connect-timeout must be positive")
+	}
 	c, e := nbd.LoadConfig(*cfg)
 	if e != nil {
 		return e
 	}
 	ctx := context.Background()
+	connectCtx, cancelConnect := context.WithTimeout(ctx, *connectTimeout)
+	defer cancelConnect()
 	var id client.ID
 	if *bucketID != "" {
 		var raw []byte
@@ -70,13 +77,14 @@ func run() (result error) {
 	}
 	var b *nbd.Bucket
 	if *bucketID != "" {
-		b, e = nbd.Open(ctx, c.URL, c.Username, c.Password, id, *ro)
+		b, e = nbd.Open(connectCtx, c.URL, c.Username, c.Password, id, *ro)
 	} else {
-		b, e = nbd.OpenBucket(ctx, c.URL, c.Username, c.Password, *bucket, *ro)
+		b, e = nbd.OpenBucket(connectCtx, c.URL, c.Username, c.Password, *bucket, *ro)
 	}
 	if e != nil {
 		return e
 	}
+	cancelConnect()
 	defer func() { result = errors.Join(result, b.Close()) }()
 	switch args[0] {
 	case "resize":

@@ -36,6 +36,8 @@ Native messages:
 | `0x011c` BUCKET_BLOCK_MAINTENANCE | ObjectRef, readonly:Bool | same |
 | `0x011d` BUCKET_MAINTENANCE_END | ObjectRef; original owner only | empty, after ALL release |
 | `0x202a` BUCKET_MAINTENANCE_STATUS | empty; administrator | empty after member probes; no allocation or lease |
+| `0x202b` BUCKET_LEASE_STATUS | bucket ID | JSON Text with `active`, bucket ID, epoch, sequence, owner node ID, username and release state; administrator only; no private token |
+| `0x202c` BUCKET_LEASE_REVOKE | bucket ID, expected epoch `u64`, expected sequence `u64` | empty on complete release; administrator only, sent to the owner node |
 
 Transport-only test fixtures retain the legacy empty maintenance response.
 Ordinary object operations and on-disk data formats are unchanged. The updated
@@ -53,6 +55,15 @@ resurrect a retired sequence or clear a newer grant. Normal membership changes
 and changes to the leased bucket's configuration wait for release. Explicit node
 exclusion retains its external fencing requirement and retires preceding-epoch
 leases on the surviving nodes.
+
+An administrator can inspect one bucket with `BUCKET_LEASE_STATUS` and send
+`BUCKET_LEASE_REVOKE` to the reported owner node. Revocation compares the exact
+epoch and sequence and uses the existing durable all-member release path. It
+returns success only after every participant has released the lease. A retry of
+the same released lease is harmless; a replacement lease cannot be revoked by
+that retry. An unreachable participant keeps the fence and returns an error.
+Check that the exporter has stopped before revoking. An idle attached VM can
+resume writing, so inactivity alone never expires a lease.
 
 Peer messages `0x1088` and `0x1089` are accepted only on verified admitted-node
 connections. `0x1088` carries bounded JSON with action 0=acquire, 1=participant

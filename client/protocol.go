@@ -62,6 +62,8 @@ const (
 	BucketClear             uint16 = 0x2028
 	BucketClone             uint16 = 0x2029
 	BucketMaintenanceStatus uint16 = 0x202a
+	BucketLeaseStatus       uint16 = 0x202b
+	BucketLeaseRevoke       uint16 = 0x202c
 	PlacementGroupList      uint16 = 0x2030
 	PlacementGroupSet       uint16 = 0x2031
 	PlacementGroupDelete    uint16 = 0x2032

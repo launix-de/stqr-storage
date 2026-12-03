@@ -336,7 +336,7 @@ func baselineOpcode(op uint16) bool {
 		return true
 	case 0x201b, 0x201c, 0x201d, 0x201e, 0x201f, 0x2020, 0x2021, 0x2022, 0x2023, 0x2024:
 		return true
-	case 0x2025, 0x2026, 0x2027, 0x2028, 0x2029, 0x202a, 0x2030, 0x2031, 0x2032, 0x2033:
+	case 0x2025, 0x2026, 0x2027, 0x2028, 0x2029, 0x202a, 0x202b, 0x202c, 0x2030, 0x2031, 0x2032, 0x2033:
 		return true
 	case 0x2034, 0x2035, 0x2036, 0x2037, 0x2038, 0x2039:
 		return true
@@ -356,6 +356,9 @@ func currentOperationSemantics() map[string]operationSemantics {
 		result[fmt.Sprintf("%04x", op)] = operationSemantics{Emit: 1, Min: 1, Max: 1}
 	}
 	result[fmt.Sprintf("%04x", client.StatsRatesGet)] = operationSemantics{Emit: 1, Min: 1, Max: 1}
+	for _, op := range []uint16{client.BucketLeaseStatus, client.BucketLeaseRevoke} {
+		result[fmt.Sprintf("%04x", op)] = operationSemantics{Emit: 1, Min: 1, Max: 1}
+	}
 	result[fmt.Sprintf("%04x", client.ConnectionSync)] = operationSemantics{Emit: 1, Min: 1, Max: 1}
 	result[fmt.Sprintf("%04x", client.BucketFormatOpen)] = operationSemantics{Emit: 1, Min: 1, Max: 1}
 	result[fmt.Sprintf("%04x", peerBucketFormat)] = operationSemantics{Emit: 1, Min: 1, Max: 1}
