@@ -8,6 +8,7 @@ import (
 
 const (
 	ObjectSubscribe               uint16 = 0x0110
+	ObjectInvalidate              uint16 = 0x0123
 	ObjectUnsubscribe             uint16 = 0x0111
 	ObjectUpdateMessage           uint16 = 0x0112
 	SubscriptionMoved             uint16 = 0x0113
@@ -22,6 +23,7 @@ const (
 	UpdateTruncate
 	UpdateDelete
 	UpdateResyncRequired
+	UpdateInvalidated
 )
 
 // SubscribeOptions selects the same snapshot as Get/GetRange. A resume request
@@ -33,6 +35,8 @@ type SubscribeOptions struct {
 	Resume         *uint64
 }
 
+type InvalidateOptions = SubscribeOptions
+
 type ObjectUpdate struct {
 	Subscription      ID
 	Cursor            uint64
@@ -43,7 +47,7 @@ type ObjectUpdate struct {
 }
 
 func (u ObjectUpdate) valid() bool {
-	return !(u.Subscription == (ID{}) || u.Cursor == 0 || u.Parts == 0 || u.Part >= u.Parts || u.Change > UpdateResyncRequired || uint64(len(u.Data)) > math.MaxUint64-u.Offset)
+	return !(u.Subscription == (ID{}) || u.Cursor == 0 || u.Parts == 0 || u.Part >= u.Parts || u.Change > UpdateInvalidated || uint64(len(u.Data)) > math.MaxUint64-u.Offset || u.Change == UpdateInvalidated && len(u.Data) != 0)
 }
 func (u ObjectUpdate) MarshalBinary() ([]byte, error) {
 	if !u.valid() {

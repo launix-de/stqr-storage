@@ -32,7 +32,7 @@ struct sq_async {
     unsigned op, wire_op, redirects;
     stqr_u64 offset, length, sequence, cut;
     stqr_u64 retry_at, fence_deadline;
-    int mutation, fire, error, status, transport_failed;
+    int mutation, fire, error, status, transport_failed, ranged;
     stqr_commit_mark mark, receipt_mark;
     struct buf body;
     struct download stream;
@@ -363,7 +363,7 @@ static int async_submit_scoped(stqr_client *c,unsigned op,struct buf *body,stqr_
                         stqr_object_id object,int mutation,int fire,
                         stqr_u64 off,stqr_u64 len,stqr_completion cb,void *arg,stqr_transport_scope *scope) {
     struct sq_async *p;unsigned h;int err;
-    if(c&&c->retiring){int failed=0;err=drain_retirements(c,&failed);if(err&&(failed||op==0x110))return err;}
+    if(c&&c->retiring){int failed=0;err=drain_retirements(c,&failed);if(err&&(failed||op==0x110||op==0x123))return err;}
     if(!c || !c->socket || body->err)return body->err?body->err:-ENOTCONN;
     if(!cb && !fire)return -EINVAL;
     if(zero(id.bytes,16)) {err=stqr_request_id(&id);if(err)return err;}
@@ -414,9 +414,12 @@ static int async_decode_get(stqr_client *c,struct sq_async *p,struct buf *r,void
         if(readnum(r,8)!=p->offset)r->err=-EPROTO;
         range=readnum(r,8);
         if(readnum(r,8)!=info->length||range>p->length||p->offset>info->length||range>info->length-p->offset)r->err=-EPROTO;
+    } else if((p->op==0x110||p->op==0x123)&&p->ranged) {
+        if(p->offset>info->length)return -EPROTO;
+        range=p->length<info->length-p->offset?p->length:info->length-p->offset;
     }
     mode=(unsigned)readnum(r,1);total=readnum(r,8);digest=mode==2?NULL:take(r,32);in=readblob(r,&n);
-    if(done(r)||mode>2||(mode==2&&!(p->sent_capabilities&STQR_CAP_DIGEST_TRAILER))||total!=(p->op==0x101?range:info->length)||total>STQR_BUFFER_LIMIT)return -EPROTO;
+    if(done(r)||mode>2||(mode==2&&!(p->sent_capabilities&STQR_CAP_DIGEST_TRAILER))||total!=((p->op==0x101||((p->op==0x110||p->op==0x123)&&p->ranged))?range:info->length)||total>STQR_BUFFER_LIMIT)return -EPROTO;
     if(!mode) {
         stqr_u8 hash[32];if(p->stream.started||n!=total)return -EPROTO;
         err=sq_hash(256,in,n,hash);if(err)return err;
@@ -558,11 +561,15 @@ static int async_dispatch(stqr_client *c,unsigned kind,unsigned op,const stqr_u8
         }
         err=-ETIMEDOUT;
     }
-    if(!err&&p->op==0x110) {
+    if(!err&&(p->op==0x110||p->op==0x123)) {
         const stqr_u8 *sid=take(m,16);stqr_u64 cursor=readnum(m,8);
         if(!sid||memcmp(sid,p->subscription.bytes,16)||!cursor)err=-EPROTO;
         if(!err)err=async_decode_get(c,p,m,&data,&n,&info);
-        if(!err) {
+        if(!err&&p->op==0x123) {
+            struct sq_binding *binding=*binding_slot(c,p->subscription);
+            if(!binding||!binding->invalidate||binding->invalidated)err=-ESTALE;
+            else {binding->pending=0;binding->channel=p->channel;binding->scope_session=p->sent_session;*p->cursor=cursor;}
+        } else if(!err) {
             struct sq_binding *binding=sq_alloc(sizeof(*binding));
             if(!binding)err=-ENOMEM;
             else {binding->id=p->subscription;binding->channel=p->channel;binding->scope_session=p->sent_session;binding->next=c->bindings[binding_bucket(binding->id)];c->bindings[binding_bucket(binding->id)]=binding;*p->cursor=cursor;}
@@ -615,8 +622,9 @@ static int async_dispatch(stqr_client *c,unsigned kind,unsigned op,const stqr_u8
         if(!err)unknown_cover(c,p->channel,p->cut,p->sent_session);
         async_retire_fire(c,p,!err,&err,&status);
     }
+    if(p->op==0x123&&err){struct sq_binding **at=binding_slot(c,p->subscription);if(*at&&(*at)->pending&&(*at)->invalidate)unlink_binding(c,at);sq_free(data);data=NULL;n=0;}
     if(!err&&p->mutation)unknown_note_success(c,p);
-    async_finish(c,p,err,status,data,n,(p->op==0x100||p->op==0x101||p->op==0x107||p->op==0x108||p->op==0x110||p->op==0x102||p->op==0x103||p->op==0x104||p->op==0x105)?&info:NULL);
+    async_finish(c,p,err,status,data,n,(p->op==0x100||p->op==0x101||p->op==0x107||p->op==0x108||p->op==0x110||p->op==0x123||p->op==0x102||p->op==0x103||p->op==0x104||p->op==0x105)?&info:NULL);
     return 1;
 }
 int stqr_object_reference_async(stqr_client *c, stqr_object_id target, stqr_id token,
@@ -682,6 +690,26 @@ int stqr_subscribe_async(stqr_client *c,stqr_object_id id,stqr_id sid,stqr_u64 *
     err=async_submit(c,0x110,&b,rid,id,0,0,0,0,cb,arg);drop(&b);
     if(!err){p=async_find(c,rid.bytes);p->subscription=sid;p->cursor=cursor;}
     return err;
+}
+int stqr_invalidate_async(stqr_client *c,stqr_object_id id,stqr_id sid,int ranged,
+                          stqr_u64 offset,stqr_u64 length,const stqr_u64 *resume,
+                          stqr_u64 *cursor,stqr_completion cb,void *arg) {
+    struct buf b={0};stqr_id rid;struct sq_async *p;struct sq_binding *binding;int err;
+    if(!c||!cursor||!cb||zero(sid.bytes,16)||length>~(stqr_u64)0-offset)return -EINVAL;
+    if(!(c->capabilities&STQR_CAP_SUBSCRIPTIONS))return -EOPNOTSUPP;
+    if(*binding_slot(c,sid))return -EBUSY;
+    binding=sq_alloc(sizeof(*binding));if(!binding)return -ENOMEM;
+    err=stqr_request_id(&rid);if(err){sq_free(binding);return err;}
+    reference(c,&b,id);put(&b,sid.bytes,16);number(&b,!!ranged,1);
+    number(&b,offset,8);number(&b,length,8);number(&b,!!resume,1);
+    if(resume)number(&b,*resume,8);
+    err=async_submit(c,0x123,&b,rid,id,0,0,offset,length,cb,arg);drop(&b);
+    if(err){sq_free(binding);return err;}
+    p=async_find(c,rid.bytes);p->subscription=sid;p->cursor=cursor;p->ranged=!!ranged;
+    binding->id=sid;binding->channel=p->channel;binding->scope_session=p->sent_session;
+    binding->invalidate=1;binding->pending=1;
+    {unsigned slot=binding_bucket(sid);binding->next=c->bindings[slot];c->bindings[slot]=binding;}
+    return 0;
 }
 int stqr_get_async(stqr_client *c,stqr_object_id id,stqr_completion cb,void *arg) {
     struct buf b={0};stqr_id rid={{0}};int err;if(!c)return -EINVAL;
