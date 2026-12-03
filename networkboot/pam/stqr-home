@@ -13,6 +13,7 @@ import re
 import stat
 import subprocess
 import tempfile
+from urllib.parse import urlsplit
 
 RUN = Path('/run/stqr-home')
 CONFIG = Path('/etc/security/stqr-home.json')
@@ -128,6 +129,10 @@ def main():
     if set(config) != {'uri'} or not isinstance(config['uri'], str):
         p.error('configuration must contain only the STQR node URI')
     uri = config['uri']
+    endpoint = urlsplit(uri)
+    if (endpoint.scheme != 'http' or not endpoint.hostname or endpoint.username or
+            endpoint.password or endpoint.query or endpoint.fragment or endpoint.path not in ('', '/')):
+        p.error('configuration URI must contain only an STQR node address')
     ctl = Path('/usr/libexec/stqr-bootctl')
     mount = Path('/sbin/mount.kstqr')
     if not ctl.is_absolute() or not mount.is_absolute():

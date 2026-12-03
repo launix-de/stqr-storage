@@ -193,7 +193,7 @@ func loadConfig(path string) (config, error) {
 // A PXE client on the boot LAN can otherwise capture the password in transit.
 func requireLocalControlEndpoint(endpoint string) error {
 	u, err := url.Parse(endpoint)
-	if err != nil || u.Scheme != "http" || u.User != nil || u.Hostname() == "" {
+	if err != nil || u.Scheme != "http" || u.User != nil || u.Hostname() == "" || u.RawQuery != "" || u.Fragment != "" || u.Path != "" && u.Path != "/" {
 		return errors.New("boot administration requires a local HTTP control endpoint")
 	}
 	addr, err := netip.ParseAddr(u.Hostname())
