@@ -2,6 +2,7 @@
 package server
 
 import (
+	"crypto/sha256"
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
 )
@@ -31,7 +32,7 @@ func (s *Server) newReplicaPayload(store *volume.Volume, header replicaHeader) (
 	opts.PayloadAllowance = func(current []volume.BucketStorage) uint64 {
 		return subtractCapacity(s.bucketVolumeGuarantee(client.ID(key.Bucket), device, current), s.importReserved(client.ID(key.Bucket), device))
 	}
-	if header.Opcode == 7 {
+	if header.Opcode == 7 || header.OwnerOperation != 0 {
 		if header.Snapshot == nil {
 			spool.Close()
 			return nil, client.ErrProtocol
@@ -42,6 +43,9 @@ func (s *Server) newReplicaPayload(store *volume.Volume, header replicaHeader) (
 			return nil, err
 		}
 		spool.snapshot = &replicaSnapshotPayload{reservation: reservation}
+		if header.OwnerOperation != 0 {
+			spool.digest = sha256.New()
+		}
 		return spool, nil
 	}
 	var err error

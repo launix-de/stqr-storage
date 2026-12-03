@@ -1281,7 +1281,7 @@ not imply those guarantees.
 ## Manually assigned peer protocol version
 
 Peer profiles carry `protocol_version`, assigned explicitly by
-`server.ProtocolVersion` (currently 3). Increment it for changes to peer protocol
+`server.ProtocolVersion` (currently 7). Increment it for changes to peer protocol
 semantics. Package versions, commit hashes, commit timestamps and commit counts
 never determine whether a node uses an older protocol. The Debian builder only
 sets informational software version/revision fields. `release` remains a wire
@@ -1323,3 +1323,32 @@ The existing administrative operations gain backward-compatible request schemas:
 Object-client Policy and Map bytes remain unchanged. Old metadata readers reject
 unknown policy fields before READY, so mixed versions cannot commit an override
 that an older participant would silently discard.
+
+
+## Atomic object operations and owner-result replication
+
+STQR provides atomic object operations, not transactions across calls or mounted
+filesystems. The publication order of overlapping calls is unspecified; their
+start order does not establish a dependency. PUT replaces the current contents,
+while APPEND appends to the contents at its publication cut. A completed call
+must be visible to subsequently started calls. Applications synchronize compound
+updates themselves or use CAS. In particular, overlapping PUT and APPEND may
+finish with just the PUT contents if APPEND published first.
+
+For replicated CAS and APPEND, only the primary evaluates the mutation and its
+predicates. Followers receive a PUT replacement of the primary's immutable
+prepared result, with sparse extents, a checked transfer digest and the original
+request fingerprint/result. They neither re-evaluate CAS nor append to their own
+potentially different prefix. The durable per-object pending record and existing
+ALL-copy decision protocol prevent the next mutation from publishing before the
+preceding decision is settled; message arrival order alone is not used as a
+publication fence. Retried completed requests return their retained original
+receipt without reapplying an older image. Existing explicit receipt-release
+rules still bound the period in which a request may be retried.
+
+Peer protocol version 7 advertises result-PUT replica messages at operation
+revision 3. Older peers fail compatibility checks instead of interpreting the
+snapshot framing as ordinary mutation input. The public client protocol and
+volume format are unchanged. Whole results are read from pinned storage and
+streamed into final private follower allocations; this introduces no temporary
+files or implicit durability fences for ordinary single-copy writes.

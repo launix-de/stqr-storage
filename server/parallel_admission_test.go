@@ -593,11 +593,25 @@ func TestParallelSameObjectMutationsRetainOrder(t *testing.T) {
 	awaitParallel(t, first)
 	awaitParallel(t, second)
 	appended := <-secondResult
-	if appended.Offset != 5 || appended.Info.Length != 11 {
-		t.Fatalf("append confirmed wrong offset or length: %+v", appended)
+	// Both calls overlap. A definite prepublication retry may release the
+	// first admission and let APPEND publish before the unconditional PUT.
+	// Use the acknowledged offset to distinguish the two atomic histories.
+	want := "firstsecond"
+	switch appended.Offset {
+	case 0:
+		want = "first"
+		if appended.Info.Length != 6 {
+			t.Fatalf("append result: %+v", appended)
+		}
+	case 5:
+		if appended.Info.Length != 11 {
+			t.Fatalf("append result: %+v", appended)
+		}
+	default:
+		t.Fatalf("append confirmed an impossible offset: %+v", appended)
 	}
-	got, _, err := b.Get(context.Background(), p, volume.ObjectID{2})
-	if err != nil || string(got) != "firstsecond" {
+	got, info, err := b.Get(context.Background(), p, volume.ObjectID{2})
+	if err != nil || string(got) != want || info.Length != uint64(len(want)) {
 		for _, store := range []*volume.Volume{va, vb} {
 			h, openErr := store.Open(false)
 			if openErr != nil {

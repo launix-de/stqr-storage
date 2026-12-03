@@ -1,0 +1,48 @@
+// SPDX-License-Identifier: GPL-3.0-only
+package volume
+
+import "github.com/launix-de/stqr-storage/internal/stripelock"
+
+type replicaPut struct {
+	record    RequestRecord
+	operation uint8
+}
+
+// PinReplicaRead pins the primary's immutable prepared result, not its visible
+// preimage. The caller must own both object and original-request guards.
+func (v *Volume) PinReplicaRead(key Key, request ID, guard *stripelock.Guard) (*PinnedRead, error) {
+	if request == (ID{}) || guard == nil {
+		return nil, ErrPrecondition
+	}
+	return v.PinReadChecked(key, 0, ^uint64(0), Options{replicaRead: &request}, guard)
+}
+
+// PrepareReplicaPut installs the authenticated primary's complete result as a
+// replacement, without evaluating CAS or APPEND against this copy. The receipt
+// retains the original operation fingerprint and result (including APPEND's
+// offset); the ordinary durable pending-key/decision protocol orders publication.
+// This is a trusted replication API, not an application mutation entry point.
+func (h *Handle) PrepareReplicaPut(record RequestRecord, operation uint8, source ExtentSource, opts Options, binding ReplicaBinding) (Result, error) {
+	if record.ID == (ID{}) || (operation != opAppend && operation != opCAS) || record.Result.Info.Deleted || binding.Epoch == 0 || binding.Sequence == 0 || binding.SetHash == ([32]byte{}) {
+		return Result{}, ErrRange
+	}
+	opts.RequestID = record.ID
+	opts.ExpectedLength, opts.Compare = nil, nil
+	opts.CompareOffset, opts.CreateOnly, opts.WholeObject = 0, false, false
+	opts.Compression = Codec(record.Result.Info.Compression)
+	opts.prepare, opts.Accepted = &binding, false
+	opts.replicaPut = &replicaPut{record, operation}
+	err := h.restoreWithImport(record.Key, record.Result.Info, source, opts)
+	return record.Result, err
+}
+
+// ExtentCount bounds the detached sparse map's allocation before Extents is
+// called. The immutable descriptor remains owned by this pin until Close.
+func (p *PinnedRead) ExtentCount() uint64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return 0
+	}
+	return uint64(len(p.object.Spans))*2 + 1
+}

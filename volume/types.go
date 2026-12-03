@@ -146,6 +146,7 @@ type Options struct {
 	forcePayloadAllocation bool
 	nativeImport           bool
 	replicaRead            *ID
+	replicaPut             *replicaPut
 	conditionProof         *conditionProof
 	alignedPayload         bool
 	importReservation      *ImportReservation

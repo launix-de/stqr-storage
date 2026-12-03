@@ -66,7 +66,8 @@ var SoftwareRevision = "unknown"
 // manifest decoding makes older members reject that administration image;
 // the ALL-member control protocol cannot publish it until every required
 // member can read it. Existing compatible object operations remain available.
-const ProtocolVersion uint64 = 6
+// v7 advertises owner-result PUTs for replicated CAS and APPEND.
+const ProtocolVersion uint64 = 7
 
 type operationSemantics struct {
 	Emit uint16 `json:"emit"`
@@ -400,6 +401,11 @@ func currentOperationSemantics() map[string]operationSemantics {
 	}
 	for op := peerCowCapture; op <= peerCowSync; op++ {
 		result[fmt.Sprintf("%04x", op)] = operationSemantics{Emit: 1, Min: 1, Max: 1}
+	}
+	// Older peers may send legacy operations; owner-result PUT envelopes must
+	// never be emitted to a peer that would interpret their framed image as input.
+	for _, op := range []uint16{peerReplicaPrepare, peerReplicaReady, peerReplicaChunk, peerReplicaCommit, peerReplicaCommitted, peerReplicaAbort, peerReplicaForget} {
+		result[fmt.Sprintf("%04x", op)] = operationSemantics{Emit: 3, Min: 2, Max: 3}
 	}
 	result[fmt.Sprintf("%04x", client.BucketClone)] = operationSemantics{Emit: 3, Min: 3, Max: 3}
 	for _, op := range []uint16{client.PeerControlReserve, client.PeerControlPrepare, client.PeerControlCommit, client.PeerControlApply, client.PeerControlRelease, client.PeerControlAbort} {

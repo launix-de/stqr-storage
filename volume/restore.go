@@ -61,7 +61,7 @@ func (v *Volume) restoreCoreLocked(k Key, info Info, source ExtentSource, opts O
 	if opts.importReservation.requireShadow && old != nil && !old.importShadow {
 		return ErrPrecondition
 	}
-	if !retry && !havePrepared {
+	if !retry && !havePrepared && opts.replicaPut == nil {
 		if e = v.precondition(old, opts); e != nil {
 			return e
 		}
@@ -69,8 +69,16 @@ func (v *Volume) restoreCoreLocked(k Key, info Info, source ExtentSource, opts O
 	h := opts.importReservation.hash
 	var fp [32]byte
 	copy(fp[:], h.Sum(nil))
+	result := Result{Info: info}
+	operation := uint8(opSnapshot)
+	if put := opts.replicaPut; put != nil {
+		if opts.prepare == nil || put.record.ID != opts.RequestID || put.record.Key != k || put.record.Result.Info != info || (put.operation != opAppend && put.operation != opCAS) {
+			return ErrRange
+		}
+		fp, result, operation = put.record.Fingerprint, put.record.Result, put.operation
+	}
 	if havePrepared {
-		if prepared.Request.Key != k || prepared.Request.Fingerprint != fp || prepared.Binding != *opts.prepare || prepared.Request.Result.Info != info {
+		if prepared.Request.Key != k || prepared.Request.Fingerprint != fp || prepared.Binding != *opts.prepare || prepared.Request.Result != result || prepared.operation != operation {
 			return ErrRequestID
 		}
 		if prepared.State == ReplicaAborted {
@@ -96,8 +104,7 @@ func (v *Volume) restoreCoreLocked(k Key, info Info, source ExtentSource, opts O
 		if e = t.writeObject(o); e != nil {
 			return e
 		}
-		result := Result{Info: info}
-		record := ReplicaRecord{Request: RequestRecord{ID: opts.RequestID, Key: k, Fingerprint: fp, Result: result}, Binding: *opts.prepare, State: ReplicaPrepared, object: o.Base, operation: opSnapshot}
+		record := ReplicaRecord{Request: RequestRecord{ID: opts.RequestID, Key: k, Fingerprint: fp, Result: result}, Binding: *opts.prepare, State: ReplicaPrepared, object: o.Base, operation: operation}
 		if old != nil && !old.Info.Deleted {
 			record.PreviousLength = old.Info.Length
 		}

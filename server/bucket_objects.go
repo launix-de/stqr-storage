@@ -1264,6 +1264,31 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 		preparedBinding = &binding
 		preparedStore = v
 		header := replicaHeader{Volume: v.Identity().VolumeID, Request: record.Request, Binding: record.Binding, Opcode: replicaOpcode(opcode), Offset: offset, Length: length, Expected: expected, Options: opt, Snapshot: snapshotInfo}
+
+		if (opcode == 0x0104 || opcode == 0x0108) && record.State == volume.ReplicaPrepared {
+			pin, pinErr := v.PinReplicaRead(key, opt.RequestID, publicationGuard)
+			if pinErr != nil {
+				return result, pinErr
+			}
+			defer pin.Close()
+			metadata, ok := s.reserveOperationMemory(ctx, pin.ExtentCount()*128+1024)
+			if !ok {
+				return result, client.ErrWouldBlock
+			}
+			defer metadata.Release()
+			stream, streamErr := newCowStream(&cowSnapshot{Info: pin.Info(), Extents: pin.Extents(), Data: pin})
+			if streamErr != nil {
+				return result, streamErr
+			}
+			header.Opcode, header.OwnerOperation = 1, replicaOpcode(opcode)
+			header.Offset, header.Length = 0, uint64(stream.length)
+			info := record.Request.Result.Info
+			header.Snapshot = &info
+			header.Expected = nil
+			header.Options.ExpectedLength, header.Options.Compare = nil, nil
+			header.Options.CompareOffset, header.Options.CreateOnly, header.Options.WholeObject = 0, false, false
+			src = stream
+		}
 		releaseResult := !retainResult && s.referenceCapableReplicas(replicatedEntry)
 		if record.State == volume.ReplicaPublished {
 			quotaOutcome = nil
