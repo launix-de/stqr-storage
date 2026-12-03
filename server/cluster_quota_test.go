@@ -74,21 +74,36 @@ func TestDaemonFiniteQuotaAcrossOwnersAndRestart(t *testing.T) {
 	}
 	check := func() {
 		t.Helper()
-		var used, credits uint64
-		for _, n := range []*daemonTestNode{source, target} {
-			n.node.opMu.Lock()
-			b, _ := n.node.Bucket(draft.ID())
-			u, e := b.logicalUsage()
-			a, ae := n.node.quotaAllowance(client.ID(draft.ID()))
-			n.node.opMu.Unlock()
-			if e != nil || ae != nil || u > a {
-				t.Fatalf("quota invariant used=%d allowance=%d errors=%v/%v", u, a, e, ae)
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			var used, credits uint64
+			busy := false
+			for _, n := range []*daemonTestNode{source, target} {
+				n.node.opMu.Lock()
+				b, _ := n.node.Bucket(draft.ID())
+				u, e := b.logicalUsage()
+				a, ae := n.node.quotaAllowance(client.ID(draft.ID()))
+				n.node.opMu.Unlock()
+				if errors.Is(e, volume.ErrBusy) || errors.Is(ae, volume.ErrBusy) {
+					busy = true
+					break
+				}
+				if e != nil || ae != nil || u > a {
+					t.Fatalf("quota invariant used=%d allowance=%d errors=%v/%v", u, a, e, ae)
+				}
+				used += u
+				credits += a
 			}
-			used += u
-			credits += a
-		}
-		if used != 1<<20 || credits != 1<<20 {
-			t.Fatal("global quota", used, credits)
+			if !busy {
+				if used != 1<<20 || credits != 1<<20 {
+					t.Fatal("global quota", used, credits)
+				}
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("quota usage remained busy after writes completed")
+			}
+			time.Sleep(10 * time.Millisecond)
 		}
 	}
 	check()
