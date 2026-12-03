@@ -561,7 +561,7 @@ func TestParallelQuotaRefundsReaderAndCASFailures(t *testing.T) {
 }
 
 func TestParallelSameObjectMutationsRetainOrder(t *testing.T) {
-	s, b, _, _, _ := parallelAdmissionFixture(t, true, "logical", 16<<30)
+	s, b, _, va, vb := parallelAdmissionFixture(t, true, "logical", 16<<30)
 	p := quotaPrincipal(t, s)
 	gate := &parallelPayloadGate{Reader: bytes.NewReader([]byte("first")), entered: make(chan struct{}), release: make(chan struct{})}
 	var once sync.Once
@@ -578,8 +578,10 @@ func TestParallelSameObjectMutationsRetainOrder(t *testing.T) {
 		t.Fatal("first writer not active")
 	}
 	second := make(chan error, 1)
+	secondResult := make(chan volume.Result, 1)
 	go func() {
-		_, err := b.Append(context.Background(), p, volume.ObjectID{2}, []byte("second"), parallelOpts())
+		result, err := b.Append(context.Background(), p, volume.ObjectID{2}, []byte("second"), parallelOpts())
+		secondResult <- result
 		second <- err
 	}()
 	select {
@@ -590,8 +592,22 @@ func TestParallelSameObjectMutationsRetainOrder(t *testing.T) {
 	release()
 	awaitParallel(t, first)
 	awaitParallel(t, second)
+	appended := <-secondResult
+	if appended.Offset != 5 || appended.Info.Length != 11 {
+		t.Fatalf("append confirmed wrong offset or length: %+v", appended)
+	}
 	got, _, err := b.Get(context.Background(), p, volume.ObjectID{2})
 	if err != nil || string(got) != "firstsecond" {
+		for _, store := range []*volume.Volume{va, vb} {
+			h, openErr := store.Open(false)
+			if openErr != nil {
+				t.Logf("store %s open: %v", store.Identity().VolumeID, openErr)
+				continue
+			}
+			data, info, readErr := h.Get(volume.Key{Bucket: b.ID(), Object: volume.ObjectID{2}})
+			h.Close()
+			t.Logf("store %s data=%q info=%+v err=%v", store.Identity().VolumeID, data, info, readErr)
+		}
 		t.Fatal(got, err)
 	}
 	assertParallelReservationsEmpty(t, s, b)
