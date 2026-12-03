@@ -622,7 +622,7 @@ static int async_dispatch(stqr_client *c,unsigned kind,unsigned op,const stqr_u8
         if(!err)unknown_cover(c,p->channel,p->cut,p->sent_session);
         async_retire_fire(c,p,!err,&err,&status);
     }
-    if(p->op==0x123&&err){struct sq_binding **at=binding_slot(c,p->subscription);if(*at&&(*at)->pending&&(*at)->invalidate)unlink_binding(c,at);data=NULL;n=0;}
+    if(p->op==0x123&&err){struct sq_binding **at=binding_slot(c,p->subscription);if(*at&&(*at)->pending&&(*at)->invalidate)unlink_binding(c,at);sq_free(data);data=NULL;n=0;}
     if(!err&&p->mutation)unknown_note_success(c,p);
     async_finish(c,p,err,status,data,n,(p->op==0x100||p->op==0x101||p->op==0x107||p->op==0x108||p->op==0x110||p->op==0x123||p->op==0x102||p->op==0x103||p->op==0x104||p->op==0x105)?&info:NULL);
     return 1;
