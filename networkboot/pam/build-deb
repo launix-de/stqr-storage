@@ -34,6 +34,23 @@ def build(version, module_dir):
     with tempfile.TemporaryDirectory(prefix='.stqr-deb-', dir=output.parent) as temp:
         stage = Path(temp)
         put(stage, '/usr/libexec/stqr-home', HERE / 'pam/stqr-home', mode=0o755)
+        service = '''[Unit]
+Description=Expire locally remembered STQR login names
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/stqr-home expire-cache
+'''
+        timer = '''[Unit]
+Description=Expire locally remembered STQR login names daily
+[Timer]
+OnBootSec=1min
+OnCalendar=daily
+Persistent=true
+[Install]
+WantedBy=timers.target
+'''
+        put(stage, '/lib/systemd/system/stqr-login-cache.service', text=service)
+        put(stage, '/lib/systemd/system/stqr-login-cache.timer', text=timer)
         put(stage, '/usr/libexec/stqr-bootctl', HERE / 'bin/stqr-bootctl', mode=0o755)
         put(stage, '/sbin/mount.kstqr', HERE / 'bin/mount.kstqr', mode=0o755)
         put(stage, module_dir + '/pam_stqr.so', HERE / 'bin/pam_stqr.so', mode=0o755)
@@ -102,6 +119,10 @@ dkms build -m stqr-kstqr -v '{version}' -k "$kernel"
 dkms install -m stqr-kstqr -v '{version}' -k "$kernel"
 modprobe kstqr
 pam-auth-update --package --enable stqr
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload
+    systemctl enable --now stqr-login-cache.timer
+fi
 '''
         put(stage, '/DEBIAN/postinst', text=postinst, mode=0o755)
         prerm = f'''#!/bin/sh
@@ -110,6 +131,9 @@ case "$1" in remove|upgrade|deconfigure)
     if findmnt -rn -t kstqr >/dev/null; then
         echo 'stqr-pam-kstqr: unmount all kstqr homes before removing or upgrading' >&2
         exit 1
+    fi
+    if [ -d /run/systemd/system ]; then
+        systemctl disable --now stqr-login-cache.timer || true
     fi
     pam-auth-update --remove stqr
     if [ -d '/var/lib/dkms/stqr-kstqr/{version}' ]; then
