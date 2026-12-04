@@ -43,6 +43,7 @@ const (
 	BucketMaintenanceEnd    uint16 = 0x011d
 	UserQuotaGet            uint16 = 0x2041
 	UserQuotaSet            uint16 = 0x2042
+	UserSelfGet             uint16 = 0x2046 // authenticated account and owned home; no enumeration
 	UserListPage            uint16 = 0x2038
 	BucketListPage          uint16 = 0x2039
 	VolumeAddWithGroups     uint16 = 0x2036

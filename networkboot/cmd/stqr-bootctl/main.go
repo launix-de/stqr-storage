@@ -15,6 +15,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptrace"
+	"net/netip"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -184,6 +186,21 @@ func createIDWithQuota(ctx context.Context, c config, name string, id client.ID,
 func loadConfig(path string) (config, error) {
 	c, err := nbd.LoadConfig(path)
 	return config{URI: c.URL, Username: c.Username, Password: c.Password}, err
+}
+
+// Boot administration carries a Basic-auth administrator password. Until the
+// control transport supports TLS, it must only reach a local tunnel/proxy.
+// A PXE client on the boot LAN can otherwise capture the password in transit.
+func requireLocalControlEndpoint(endpoint string) error {
+	u, err := url.Parse(endpoint)
+	if err != nil || u.Scheme != "http" || u.User != nil || u.Hostname() == "" || u.RawQuery != "" || u.Fragment != "" || u.Path != "" && u.Path != "/" {
+		return errors.New("boot administration requires a local HTTP control endpoint")
+	}
+	addr, err := netip.ParseAddr(u.Hostname())
+	if err == nil && addr.IsLoopback() {
+		return nil
+	}
+	return errors.New("boot administration requires a loopback STQR endpoint; use a local encrypted tunnel for a remote node")
 }
 func connect(ctx context.Context, c config, name string) (*client.Client, error) {
 	return client.DialBucket(ctx, c.URI, c.Username, c.Password, name, "bd")
@@ -358,11 +375,45 @@ func run() error {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	cmd, name := args[0], args[1]
+	if cmd != "user-home" {
+		if err := requireLocalControlEndpoint(c.URI); err != nil {
+			return err
+		}
+	}
 	switch cmd {
+	case "user-home":
+		if name != c.Username {
+			return errors.New("home login must match the credential account")
+		}
+		info, err := client.GetSelfHome(ctx, c.URI, c.Username, c.Password)
+		if err != nil {
+			return err
+		}
+		if !info.Exists {
+			_, createErr := client.CreatePrefixBucket(ctx, c.URI, c.Username, c.Password, info.Name+"-home")
+			info, err = client.GetSelfHome(ctx, c.URI, c.Username, c.Password)
+			if err != nil {
+				return errors.Join(createErr, err)
+			}
+			if !info.Exists {
+				return errors.New("home bucket creation did not complete")
+			}
+		}
+		conn, err := client.DialBucket(ctx, c.URI, c.Username, c.Password, info.Name+"-home", "fs")
+		if err != nil {
+			return err
+		}
+		defer conn.Close()
+		if conn.BucketID() != info.Bucket {
+			return errors.New("home bucket identity changed during login")
+		}
+		access, err := conn.BucketAccess(ctx)
+		if err != nil || access != client.BucketAccessReadWrite {
+			return errors.New("home bucket requires full owner access")
+		}
+		return json.NewEncoder(os.Stdout).Encode(map[string]string{"id": info.ID.String(), "bucket": info.Bucket.String(), "name": info.Name})
 	case "prepare-logins":
-		ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
-		defer cancel()
-		return prepareLogins(ctx, c, name)
+		return prepareLogins(c, name)
 	case "boot-session-create", "boot-session-delete", "edit-session-create", "edit-session-delete":
 		ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 		defer cancel()

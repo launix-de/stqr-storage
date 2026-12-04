@@ -1,0 +1,134 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
+"""Build an Ubuntu/Debian PAM package with DKMS kernel-module sources."""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+
+HERE = Path(__file__).resolve().parents[1]
+ROOT = HERE.parent
+
+def put(stage, destination, source=None, text=None, mode=0o644):
+    target = stage / destination.lstrip('/')
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if source is not None:
+        shutil.copyfile(source, target)
+    else:
+        target.write_text(text)
+    target.chmod(mode)
+
+def build(version, module_dir):
+    if not re.fullmatch(r'[0-9][a-zA-Z0-9.+~-]*', version):
+        raise ValueError('invalid Debian package version')
+    if not module_dir.startswith('/usr/lib/') or not module_dir.endswith('/security') or '..' in Path(module_dir).parts:
+        raise ValueError('invalid PAM module directory')
+    arch = subprocess.check_output(['dpkg', '--print-architecture'], text=True).strip()
+    package = 'stqr-pam-kstqr'
+    output = HERE / 'bin' / f'{package}_{version}_{arch}.deb'
+    output.parent.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='.stqr-deb-', dir=output.parent) as temp:
+        stage = Path(temp)
+        put(stage, '/usr/libexec/stqr-home', HERE / 'pam/stqr-home', mode=0o755)
+        put(stage, '/usr/libexec/stqr-bootctl', HERE / 'bin/stqr-bootctl', mode=0o755)
+        put(stage, '/sbin/mount.kstqr', HERE / 'bin/mount.kstqr', mode=0o755)
+        put(stage, module_dir + '/pam_stqr.so', HERE / 'bin/pam_stqr.so', mode=0o755)
+        put(stage, '/etc/security/stqr-home.json', text=json.dumps({'uri': 'http://127.0.0.1:7419'}) + '\n', mode=0o600)
+        profile = '''Name: STQR authenticated home
+Default: yes
+Priority: 1024
+Auth-Type: Primary
+Auth:
+\t[success=end default=ignore]\tpam_stqr.so
+Auth-Initial:
+\t[success=end default=ignore]\tpam_stqr.so
+Session-Type: Additional
+Session:
+\t[success=ok cred_unavail=ignore default=bad]\tpam_stqr.so
+Session-Initial:
+\t[success=ok cred_unavail=ignore default=bad]\tpam_stqr.so
+'''
+        put(stage, '/usr/share/pam-configs/stqr', text=profile)
+        source_root = f'/usr/src/stqr-kstqr-{version}'
+        for directory in ('kernel/kstqr', 'client/c/include', 'client/c/src'):
+            for path in (ROOT / directory).iterdir():
+                if path.is_file() and (path.name == 'Makefile' or path.suffix in ('.c', '.h')):
+                    put(stage, source_root + '/' + directory + '/' + path.name, path)
+        module_makefile = '''KERNELRELEASE ?= $(shell uname -r)
+.PHONY: all clean
+all:
+\t$(MAKE) -C /lib/modules/$(KERNELRELEASE)/build M=$(CURDIR)/kernel/kstqr modules
+clean:
+\t$(MAKE) -C /lib/modules/$(KERNELRELEASE)/build M=$(CURDIR)/kernel/kstqr clean
+'''
+        put(stage, source_root + '/Makefile', text=module_makefile)
+        dkms_config = f'''PACKAGE_NAME="stqr-kstqr"
+PACKAGE_VERSION="{version}"
+BUILT_MODULE_NAME[0]="kstqr"
+BUILT_MODULE_LOCATION[0]="kernel/kstqr"
+DEST_MODULE_LOCATION[0]="/extra"
+AUTOINSTALL="yes"
+CLEAN="true"
+'''
+        put(stage, source_root + '/dkms.conf', text=dkms_config)
+        control = f'''Package: {package}
+Version: {version}
+Architecture: {arch}
+Maintainer: STQR project <noreply@stqr.local>
+Depends: python3, libpam0g, libpam-runtime, dkms, make, gcc, kmod, util-linux
+Description: STQR authenticated PAM homes with DKMS kernel filesystem
+ Installs the STQR PAM login helper, userland client and kstqr source.
+ The kernel module is built for the running kernel by DKMS on installation.
+'''
+        put(stage, '/DEBIAN/control', text=control)
+        put(stage, '/DEBIAN/conffiles', text='/etc/security/stqr-home.json\n')
+        postinst = f'''#!/bin/sh
+set -e
+[ "$1" = configure ] || exit 0
+kernel=$(uname -r)
+if [ ! -f "/lib/modules/$kernel/build/Makefile" ]; then
+    echo "stqr-pam-kstqr: install matching headers for $kernel before configuring this package" >&2
+    exit 1
+fi
+if [ ! -e "/var/lib/dkms/stqr-kstqr/{version}/source" ]; then
+    dkms add -m stqr-kstqr -v '{version}'
+fi
+dkms build -m stqr-kstqr -v '{version}' -k "$kernel"
+dkms install -m stqr-kstqr -v '{version}' -k "$kernel"
+modprobe kstqr
+pam-auth-update --package --enable stqr
+'''
+        put(stage, '/DEBIAN/postinst', text=postinst, mode=0o755)
+        prerm = f'''#!/bin/sh
+set -e
+case "$1" in remove|upgrade|deconfigure)
+    if findmnt -rn -t kstqr >/dev/null; then
+        echo 'stqr-pam-kstqr: unmount all kstqr homes before removing or upgrading' >&2
+        exit 1
+    fi
+    pam-auth-update --remove stqr
+    if [ -d '/var/lib/dkms/stqr-kstqr/{version}' ]; then
+        dkms remove -m stqr-kstqr -v '{version}' --all
+    fi
+    ;;
+esac
+'''
+        put(stage, '/DEBIAN/prerm', text=prerm, mode=0o755)
+        # The builder may use umask 0002. Package directories must not make
+        # /usr/libexec, /etc/security or module sources group writable.
+        stage.chmod(0o755)
+        for directory in (path for path in stage.rglob('*') if path.is_dir()):
+            directory.chmod(0o755)
+        subprocess.run(['dpkg-deb', '--build', '--root-owner-group', str(stage), str(output)], check=True)
+    return output
+
+if __name__ == '__main__':
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--version', required=True)
+    p.add_argument('--pam-module-dir', required=True)
+    args = p.parse_args()
+    print(build(args.version, args.pam_module_dir))

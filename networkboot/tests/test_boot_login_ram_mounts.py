@@ -33,11 +33,9 @@ class RuntimePayloadMounts(unittest.TestCase):
         # The real installer must replace its template atomically, not try to
         # rename over a readonly bind mount (which fails EBUSY on Linux).
         plan = json.loads((payload/'usr/lib/stqr-networkboot/login.json').read_text())
-        plan['accounts'].append({'name': 'other', 'id': '22345678'+'00'*12,
-                                 'uid': 0x62345678, 'bucket': 'cd'*16})
+        plan['uri'] = 'http://storage.internal:7419'
         (payload/'usr/lib/stqr-networkboot/login.json').write_text(json.dumps(plan))
-        template = {'uri': 'http://@STQR_BOOT_SERVER@:7419', 'accounts': {
-            a['name']: {'id': a['id'], 'bucket': a['bucket']} for a in plan['accounts']}}
+        template = {'uri': plan['uri']}
         (payload/'usr/lib/stqr-networkboot/home-template.json').write_text(json.dumps(template))
         (root/fastpath.MARKER).unlink()
         (root/'run').mkdir()
@@ -75,13 +73,13 @@ fi
 stqr_login_install() { python3 "$work/install.py" "$1" "$2"; }
 stqr_prepare_login "$root" 192.0.2.8 7.0-test "$payload" "$work/run"
 [ ! -e "$root/usr/lib/stqr-networkboot/prepared.sha256" ]
-grep -q '^other:x:1647597176:' "$root/etc/passwd"
+! grep -q '^other:' "$root/etc/passwd"
 python3 - "$root" <<'VERIFY_TEMPLATE'
 import json,sys
 from pathlib import Path
 root=Path(sys.argv[1]);p=root/'usr/lib/stqr-networkboot/home-template.json'
 x=json.loads(p.read_text())
-assert x['accounts']['other']=={'id':'22345678'+'00'*12,'bucket':'cd'*16}
+assert x=={'uri':'http://storage.internal:7419'}
 assert p.stat().st_mode & 0o777 == 0o600
 VERIFY_TEMPLATE
 [ "$(sha256sum /proc/self/fd/8 | cut -d ' ' -f 1)" = "$ORIGINAL_SHA" ]

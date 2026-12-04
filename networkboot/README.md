@@ -36,7 +36,7 @@ These are distinct storage roles:
 | Image bucket (`ubuntu`) | The STFS root filesystem, boot artifacts and manifest, all in the named bucket. PXE mounts it read-only; the editor mounts it writable. Its manifest refers to this bucket itself. It is not temporary. |
 | Installation disk (`ubuntu-bd`) | Temporary NBD disk used only for installation/extraction. Its canonical ID is recorded for retries; renaming it or reusing its label cannot redirect installation or cleanup. It is deleted after successful image publication. |
 | Per-boot upper bucket | Automatically created STOR/STOM overlay for one boot session. The hard logical quota defaults to 16 GiB (`serve --upper-gib`); space is consumed as written. Root writes are temporary and the upper is scheduled for deletion when the client disconnects. |
-| Personal home (`alice_home`) | Automatically provisioned persistent filesystem bucket, mounted at login by PAM. |
+| Personal home (`alice-home`) | User-owned persistent filesystem bucket, created on first successful login and mounted by PAM. |
 
 Changing files on a PXE client's temporary root does **not** update the template.
 The installation disk is not retained after successful publication. Build a new named image for a different system installation. Logging out does not reset a
@@ -370,43 +370,53 @@ for administrative cleanup; their IDs are diagnostics, not normal CLI inputs.
 
 ## 7. Configure STQR logins and persistent homes in the template
 
-`prepare-system` configures STQR logins in the
-prepared Debian/Ubuntu image. They query the STQR user list with the host's admin
-configuration, skip disabled and temporary boot-session accounts, provision a
-`username_home` bucket and grant its user filesystem access. Existing homes must
-already grant the current stable user ID full access; preparation refuses to
-transfer an old user's files merely because a username was reused.
+`prepare-system` installs a credential-free node address and PAM integration in
+the Debian/Ubuntu image. It does not list users or create homes. After a user
+authenticates, PAM checks that account's quota is nonzero and connects to or
+creates its owned `username-home` filesystem bucket using only that account's
+credentials. A same-name bucket owned by another account is rejected.
 
-The image receives Unix accounts with stable UID/GID values derived from their
-STQR account IDs. Identity collisions and existing template-account conflicts
-fail preparation instead of silently taking over local accounts. Usernames must
-fit the supported Unix name syntax (32 characters); other STQR names and `root`
-are reported and skipped. Template users remain available for local rescue but
-are hidden from the graphical account list. A successfully authenticated STQR
-login also enables guest-local `sudo` for that account, using its own STQR
-password. This applies to private PXE overlays and maintenance sessions; the
-UID-scoped policy is removed when the last managed login closes. It grants no
-additional cluster or bucket permissions and installs no administrator secret.
-Ordinary host installation does not enable this prepared-guest option.
+A local Unix account is created only after successful STQR authentication. Its
+UID/GID derives from the immutable STQR account ID; the helper refuses local
+identity collisions and username reuse by another STQR ID. Its Unix password
+is locked and AccountsService hides it from the graphical account list.
+When upgrading an image with the old `username_home` buckets, the installer
+removes the old prelisted Unix accounts and marks their homes as pending. Those
+users cannot log in until the old data is copied into their new user-owned
+`username-home` buckets and the corresponding root-only marker under
+`/var/lib/stqr-login/legacy-pending/` is removed. The old buckets are retained.
+The marker filename is the SHA-256 digest of the Unix username. This migration
+must be completed with the affected user's STQR credentials so the new bucket
+is created and charged to that user's quota.
 
 The builder installs `pam_stqr`, `stqr-home`, the compatible boot client and a
-credential-free login manifest. The module is enabled in `common-auth` and before
+credential-free login config. The module is enabled in `common-auth` and before
 `pam_systemd` in `common-session`. Managed users must authenticate against STQR;
 they cannot fall back to a local password. Existing local accounts retain their
 usual authentication. No host PAM files are changed. The target needs Python 3,
-libpam, `pam_succeed_if`, the Debian/Ubuntu common PAM layout, and a compatible
+libpam, the Debian/Ubuntu common PAM layout, and a compatible
 architecture/libc ABI for the host-built helpers.
+
+Boot administration accepts only a numeric loopback STQR control URI because HTTP Basic
+authentication would otherwise reveal the administrator password to anyone able
+to observe the network. For a remote node, use a local encrypted tunnel and
+configure the host tool with its loopback endpoint. PXE guests receive only the
+node address and authenticate with their own user credentials.
+
+The active NBD exporter exposes only a local Unix socket with mode 0600; it
+does not open a TCP port. The obsolete IP-filtered TCP forwarding module has
+been removed because an IP address is not adequate authentication for a block
+device export.
 
 At PXE boot, the same installer applies the payload to the private upper before
 PID1 starts. This also permits an initrd-only login hotpatch while retaining an
 existing read-only lower. A loopback daemon address in the build configuration
 is replaced with `stqr.server`; explicitly configured remote addresses are kept.
-No administrator credentials or user passwords enter the image or initrd. Home
-bucket IDs are pinned in root-owned configuration, preventing a renamed/replaced
-bucket from silently becoming a different home.
+No administrator credentials or user passwords enter the image or initrd. The
+home configuration contains only the node URI. An existing home is accepted
+only when its immutable owner is the authenticated account.
 
-Prepare/publish the image again to synchronize newly created users. Password
-changes and disabling/deleting users take effect during STQR authentication;
+Password changes and disabling/deleting users take effect during STQR authentication;
 there is no password copy in the template. Key-only SSH cannot supply the STQR
 password needed to mount a home.
 
@@ -426,8 +436,26 @@ retry and logind crash reconciliation are not implemented. Keep `/home` root-own
 and non-writable by ordinary users. A mount is not encryption or isolation from
 local root.
 
-`make -C networkboot install` installs helpers and the PAM module, but does not
-activate PAM rules. Packaging supports `DESTDIR`, `PREFIX` and `PAM_MODULE_DIR`.
+`make -C networkboot install-pam` installs only the PAM module, login helper,
+boot control client and mount helper for an existing OS. It does not install
+the matching `kstqr` kernel module or activate PAM rules. The full
+`make -C networkboot install` also installs PXE tools. Packaging supports
+`DESTDIR`, `PREFIX` and `PAM_MODULE_DIR`.
+
+For an existing Ubuntu PC, `make -C networkboot pam-deb` creates
+`networkboot/bin/stqr-pam-kstqr_..._amd64.deb`. The package contains those
+helpers, the `kstqr` module source and a DKMS configuration. Installation
+builds the kernel module against the **running target kernel**, loads it and
+enables the STQR PAM profile through `pam-auth-update`. It installs the only
+login configuration at `/etc/security/stqr-home.json`, initially pointing to
+loopback. Set its `uri` to a reachable STQR node; do not put credentials in it.
+Install matching kernel headers, DKMS, its build toolchain and leave enough
+free disk space for the build before installing the package. The current module
+has been validated on Ubuntu kernel `7.0.0-38-generic`; test other kernels
+before using this as the only login path. Keep a working local administrator
+session open while checking a new STQR login. A reboot is not required merely
+to activate the module, but new kernel releases require a successful DKMS
+rebuild. Secure Boot can require module signing/enrollment.
 The builder separately installs the guest's kstqr kernel module on publication.
 
 ## Boot architecture and session lifetime
@@ -439,10 +467,10 @@ PXE -> iPXE -> HTTP kernel + initramfs (includes matching kstqr.ko)
                          lower: readonly STFS release bucket
                          upper: temporary STOR/STOM bucket
                      -> switch_root
-login -> PAM -> persistent username_home bucket at /home/username
+login -> PAM -> persistent username-home bucket at /home/username
 ```
 
-Image preparation installs helpers, the matching module, account tables and PAM
+Image preparation installs helpers, the matching module and PAM
 configuration once. A small hash manifest binds that completed preparation to
 the initramfs payload. Matching boots read only the manifest from the lower and
 skip helper copying and Python account installation. For stale or missing markers, changed helper/module payloads are copied only
@@ -452,7 +480,7 @@ missing path needs only an empty placeholder. The `/run` child and binds survive
 initramfs-tools moving `/run` into the final root. The dedicated child is
 executable even though `/run` itself is mounted `noexec`.
 
-Changed login plans/installers still refresh small account/config files before
+Changed login configs/installers still refresh small configuration files before
 PID1. Runtime RAM bindings never advance the persistent prepared marker: a
 reused upper or edited image must bind them again on its next boot. Payload hashes
 are calculated from initramfs RAM, not by reading all helpers back from STQR.
@@ -611,7 +639,7 @@ existing published release remain available.
 | Image format/manifest mismatch | The named bucket must be the FS image itself and contain a self-referencing boot manifest. Migrate existing split BD/root images before using these tools. |
 | iPXE download fails or `test-boot` keeps waiting | Check the gateway terminal/service journal for `PXE ready`, its selected address and HTTP port. Verify client routing/firewall access. |
 | Physical firmware never finds the boot offer | Check NIC PXE settings, broadcast/VLAN layout, standalone loader files, competing PXE services and Proxy-DHCP/TFTP traffic. A QEMU HTTP-only success does not test these. |
-| STQR login works but the desktop/home does not | Check the Unix/NSS account, numeric ownership, bucket grant, client-reachable URI and actual service's PAM ordering. Reprepare the image to synchronize accounts; inspect the guest PAM/helper errors if a home mount fails. |
+| STQR login works but the desktop/home does not | Check the user quota, owned `username-home` bucket, client-reachable URI and actual service's PAM ordering. Inspect the PAM/helper errors if a home mount fails. |
 
 ## Validation
 

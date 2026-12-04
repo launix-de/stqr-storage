@@ -49,10 +49,8 @@ class PreparedLogin(unittest.TestCase):
             'pam.d/common-session': 'session optional pam_systemd.so\n',
         }.items():
             (self.root/'etc'/name).write_text(text)
-        self.plan = {'schema': 1, 'uri': 'http://127.0.0.1:7419', 'accounts': [
-            {'name': 'user', 'id': '12345678'+'00'*12, 'uid': 0x52345678, 'bucket': 'ab'*16}]}
+        self.plan = {'schema': 2, 'uri': 'http://127.0.0.1:7419'}
         installer.install(self.root, self.plan)
-        (self.root/'home/user').chmod(0o700)
         for asset in ASSETS:
             path = self.root/asset
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -161,26 +159,24 @@ stqr_prepare_login "$@"
         for line in (self.work/'copies').read_text().splitlines():
             self.assertNotIn(str(self.root), line)
 
-    def test_changed_login_plan_refreshes_dynamic_users(self):
-        self.plan['accounts'].append({'name': 'other', 'id': '22345678'+'00'*12,
-                                     'uid': 0x62345678, 'bucket': 'cd'*16})
+    def test_changed_login_endpoint_refreshes_credential_free_config(self):
+        self.plan['uri'] = 'http://storage.internal:7419'
         (self.payload/'usr/lib/stqr-networkboot/login.json').write_text(json.dumps(self.plan))
-        template = {'uri': 'http://@STQR_BOOT_SERVER@:7419', 'accounts': {
-            a['name']: {'id': a['id'], 'bucket': a['bucket']} for a in self.plan['accounts']}}
+        template = {'uri': self.plan['uri']}
         (self.payload/'usr/lib/stqr-networkboot/home-template.json').write_text(json.dumps(template)+'\n')
         self.checked_prepare()
-        self.assertIn('other:x:1647597176:', (self.root/'etc/passwd').read_text())
-        self.assertIn('other', json.loads((self.root/'etc/security/stqr-home.json').read_text())['accounts'])
+        self.assertNotIn('other:', (self.root/'etc/passwd').read_text())
+        self.assertEqual(json.loads((self.root/'etc/security/stqr-home.json').read_text()), template)
         self.assertNotIn('stqr-bootctl', (self.work/'copies').read_text())
         self.assertEqual((self.work/'installs').read_text(), 'install\n')
         self.assertNotIn('home-template.json', (self.work/'mounts').read_text())
         regenerated = json.loads((self.root/'usr/lib/stqr-networkboot/home-template.json').read_text())
-        self.assertEqual(regenerated['accounts'], template['accounts'])
+        self.assertEqual(regenerated, template)
         self.assertEqual((self.root/'usr/lib/stqr-networkboot/home-template.json').stat().st_mode & 0o777, 0o600)
 
     def test_failed_installer_does_not_advance_completion_marker(self):
         before = (self.root/MARKER).read_bytes()
-        (self.payload/'usr/lib/stqr-networkboot/login.json').write_text(json.dumps({**self.plan, 'accounts': []}))
+        (self.payload/'usr/lib/stqr-networkboot/login.json').write_text(json.dumps({**self.plan, 'uri': 'http://another.example:7419'}))
         self.assertNotEqual(self.prepare(fail=True).returncode, 0)
         self.assertEqual((self.root/MARKER).read_bytes(), before)
 
