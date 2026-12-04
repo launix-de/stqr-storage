@@ -14,6 +14,32 @@ helper = importlib.util.module_from_spec(spec)
 loader.exec_module(helper)
 
 class HomeIdentity(unittest.TestCase):
+    def test_recent_login_cache_expires_without_changing_identity(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            identities, recent, users = (base / name for name in ('identities', 'identities/recent', 'users'))
+            identities.mkdir(mode=0o700)
+            identity = identities / 'alice'
+            identity.write_text('{"id":"immutable"}')
+            original_lstat = Path.lstat
+            def lstat(path):
+                result = original_lstat(path)
+                if path == identities or path == recent or path == recent / 'alice':
+                    return SimpleNamespace(st_mode=result.st_mode, st_uid=0, st_gid=result.st_gid)
+                return result
+            with patch.object(helper, 'IDENTITIES', identities), patch.object(helper, 'RECENT', recent), patch.object(helper, 'ACCOUNTS_SERVICE_USERS', users), patch.object(Path, 'lstat', lstat), patch.object(helper.time, 'time', return_value=1_000_000_000):
+                helper.remember_login('alice')
+                self.assertEqual((users / 'alice').read_text(), '[User]\nSystemAccount=false\n')
+                self.assertEqual(json.loads((recent / 'alice').read_text())['last_login'], 1_000_000_000)
+                with patch.object(helper.time, 'time', return_value=1_000_000_000 + helper.RECENT_SECONDS - 1):
+                    helper.expire_logins()
+                self.assertTrue((recent / 'alice').exists())
+                with patch.object(helper.time, 'time', return_value=1_000_000_000 + helper.RECENT_SECONDS + 1):
+                    helper.expire_logins()
+                self.assertEqual((users / 'alice').read_text(), '[User]\nSystemAccount=true\n')
+                self.assertFalse((recent / 'alice').exists())
+                self.assertTrue(identity.exists())
+
     def test_only_authenticated_immutable_identity_is_adopted(self):
         with tempfile.TemporaryDirectory() as temporary:
             base = Path(temporary)
