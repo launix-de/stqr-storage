@@ -60,7 +60,7 @@ func TestKernelReceiveDeadlineHost(t *testing.T) {
 		return text[a : a+b]
 	}
 	actual := span("static void sq_receive_timer(", "static void sq_data_ready(") + span("void sq_disconnect(", "/* Wait without consuming")
-	for _, name := range []string{"plain", "sanitized", "early-wake-negative"} {
+	for _, name := range []string{"plain", "ubuntu-6.8", "sanitized", "early-wake-negative"} {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
 			body := actual
@@ -72,6 +72,9 @@ func TestKernelReceiveDeadlineHost(t *testing.T) {
 			}
 			binary := filepath.Join(dir, "timer")
 			args := []string{"-std=c11", "-Wall", "-Wextra", "-Werror", "-O1", "-g", "-pthread", "-I" + dir, "../kernel/kstqr/tests/receive_deadline.c", "-o", binary}
+			if name == "ubuntu-6.8" {
+				args = append(args, "-DLINUX_VERSION_CODE=0x060800")
+			}
 			if name == "sanitized" {
 				args = append(args, "-fsanitize=address,undefined", "-fno-omit-frame-pointer")
 			}

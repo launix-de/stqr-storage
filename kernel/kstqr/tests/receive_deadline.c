@@ -16,6 +16,11 @@ struct stqr_socket {struct socket *sock;struct timer_list receive_deadline;void(
 static unsigned long jiffies;
 static atomic_int freed,shutdowns,notices,delete_done;
 #define timer_container_of(var,timer,field) ((struct stqr_socket *)((char *)(timer)-offsetof(struct stqr_socket,field)))
+#define from_timer(var,timer,field) timer_container_of(var,timer,field)
+#define KERNEL_VERSION(major,minor,patch) (((major)<<16)|((minor)<<8)|(patch))
+#ifndef LINUX_VERSION_CODE
+#define LINUX_VERSION_CODE KERNEL_VERSION(7,0,0)
+#endif
 static unsigned long msecs_to_jiffies(unsigned n){return (n+9)/10;}
 static void mod_timer(struct timer_list *t,unsigned long due){assert(!pthread_mutex_lock(&t->lock));t->due=due;t->pending=1;assert(!pthread_mutex_unlock(&t->lock));}
 static void timer_delete_sync(struct timer_list *t){assert(!pthread_mutex_lock(&t->lock));t->pending=0;while(t->running)assert(!pthread_cond_wait(&t->done,&t->lock));assert(!pthread_mutex_unlock(&t->lock));}
