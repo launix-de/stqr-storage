@@ -19,6 +19,10 @@
 #include <linux/statfs.h>
 #include <linux/uio.h>
 #include <linux/writeback.h>
+#include <linux/version.h>
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 9, 0)
+#define inode_state_read_once(inode) READ_ONCE((inode)->i_state)
+#endif
 #include <linux/xattr.h>
 #include <net/net_namespace.h>
 #define KS_MAGIC 0x53545152
@@ -260,8 +264,8 @@ static struct dentry *ks_lookup(struct inode *parent, struct dentry *d, unsigned
 		return ERR_PTR(err);
 	return d_splice_alias(i, d);
 }
-static int ks_revalidate(struct inode *parent, const struct qstr *name, struct dentry *d,
-			 unsigned flags)
+static int ks_revalidate_common(struct inode *parent, const struct qstr *name, struct dentry *d,
+				unsigned flags)
 {
 	struct ks_dentry *proof;
 	struct ks_fs *f = parent->i_sb->s_fs_info;
@@ -334,6 +338,18 @@ static int ks_revalidate(struct inode *parent, const struct qstr *name, struct d
 	}
 	return 1;
 }
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 9, 0)
+static int ks_revalidate(struct dentry *d, unsigned flags)
+{
+	return ks_revalidate_common(d_inode(d->d_parent), &d->d_name, d, flags);
+}
+#else
+static int ks_revalidate(struct inode *parent, const struct qstr *name, struct dentry *d,
+			 unsigned flags)
+{
+	return ks_revalidate_common(parent, name, d, flags);
+}
+#endif
 static void ks_dentry_release(struct dentry *d) { kfree(d->d_fsdata); }
 static const struct dentry_operations ks_dentry_ops = {.d_revalidate = ks_revalidate,
 						       .d_release = ks_dentry_release};
@@ -430,12 +446,20 @@ static int ks_create_file(struct mnt_idmap *idmap, struct inode *parent, struct 
 	(void)excl;
 	return create_common(idmap, parent, d, mode, 1, NULL);
 }
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 9, 0)
+static int ks_mkdir(struct mnt_idmap *idmap, struct inode *parent, struct dentry *d,
+		    umode_t mode)
+{
+	return create_common(idmap, parent, d, mode, 2, NULL);
+}
+#else
 static struct dentry *ks_mkdir(struct mnt_idmap *idmap, struct inode *parent, struct dentry *d,
 			       umode_t mode)
 {
 	int err = create_common(idmap, parent, d, mode, 2, NULL);
 	return err ? ERR_PTR(err) : NULL;
 }
+#endif
 static int ks_symlink(struct mnt_idmap *idmap, struct inode *parent, struct dentry *d,
 		      const char *target)
 {
@@ -1016,12 +1040,21 @@ static int ks_read_folio(struct file *file, struct folio *folio)
  * must retain existing bytes in an uncached page; pages beyond the local EOF
  * start as zeroes. Read the remote snapshot directly, without recursively
  * faulting this mapping or depending on the read worker pool. */
-static int ks_write_begin(const struct kiocb *iocb, struct address_space *mapping,
-			  loff_t pos, unsigned len, struct folio **foliop, void **fsdata)
+static int ks_write_begin_folio(
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 9, 0)
+				const struct kiocb *iocb,
+#endif
+				struct address_space *mapping, loff_t pos, unsigned len,
+				struct folio **foliop, void **fsdata)
 {
 	struct inode *inode = mapping->host;
 	struct ks_fs *f = inode->i_sb->s_fs_info;
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 9, 0)
+	struct page *page = grab_cache_page_write_begin(mapping, pos >> PAGE_SHIFT);
+	struct folio *folio = page ? page_folio(page) : ERR_PTR(-ENOMEM);
+#else
 	struct folio *folio = write_begin_get_folio(iocb, mapping, pos >> PAGE_SHIFT, len);
+#endif
 	struct ks_snapshot snapshot = {0};
 	void *data;
 	unsigned saved;
@@ -1061,13 +1094,30 @@ out:
 		*foliop = folio;
 	return err;
 }
-static int ks_write_end(const struct kiocb *iocb, struct address_space *mapping,
-			loff_t pos, unsigned len, unsigned copied, struct folio *folio,
-			void *fsdata)
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 9, 0)
+static int ks_write_begin(struct file *file, struct address_space *mapping, loff_t pos,
+			  unsigned len, struct page **pagep, void **fsdata)
+{
+	struct folio *folio;
+	int err;
+	(void)file;
+	err = ks_write_begin_folio(mapping, pos, len, &folio, fsdata);
+	if (!err)
+		*pagep = &folio->page;
+	return err;
+}
+#else
+static int ks_write_begin(const struct kiocb *iocb, struct address_space *mapping,
+			  loff_t pos, unsigned len, struct folio **foliop, void **fsdata)
+{
+	return ks_write_begin_folio(iocb, mapping, pos, len, foliop, fsdata);
+}
+#endif
+static int ks_write_end_folio(struct address_space *mapping, loff_t pos, unsigned len,
+			      unsigned copied, struct folio *folio, void *fsdata)
 {
 	struct inode *inode = mapping->host;
 
-	(void)iocb;
 	(void)len;
 	(void)fsdata;
 	if (copied) {
@@ -1084,6 +1134,22 @@ static int ks_write_end(const struct kiocb *iocb, struct address_space *mapping,
 	folio_put(folio);
 	return copied;
 }
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 9, 0)
+static int ks_write_end(struct file *file, struct address_space *mapping, loff_t pos,
+			unsigned len, unsigned copied, struct page *page, void *fsdata)
+{
+	(void)file;
+	return ks_write_end_folio(mapping, pos, len, copied, page_folio(page), fsdata);
+}
+#else
+static int ks_write_end(const struct kiocb *iocb, struct address_space *mapping,
+			loff_t pos, unsigned len, unsigned copied, struct folio *folio,
+			void *fsdata)
+{
+	(void)iocb;
+	return ks_write_end_folio(mapping, pos, len, copied, folio, fsdata);
+}
+#endif
 
 #define KS_WRITEBACK_BYTES (8U << 20)
 #define KS_WRITEBACK_FOLIOS (KS_WRITEBACK_BYTES / PAGE_SIZE)
@@ -1160,10 +1226,66 @@ static int ks_flush_write_batch(struct address_space *mapping, struct writeback_
  queue_work(f->read_queue,&job->work);
  return 0;
 }
+/* Both writeback_iter and write_cache_pages hand us a locked, clean folio.
+ * The callback must either redirty and unlock it or start writeback before
+ * unlocking it. The RPC worker clears the writeback bit after publication. */
+static int ks_writeback_folio(struct address_space *mapping, struct writeback_control *wbc,
+			      struct ks_write_batch *batch, struct folio *folio)
+{
+		loff_t size = i_size_read(mapping->host), offset = folio_pos(folio);
+		size_t n = offset < size ? min_t(u64, folio_size(folio), size - offset) : 0;
+		int error = 0;
+		if (batch->count &&
+		    (!n || offset != batch->start + batch->length ||
+		     n > batch->limit - batch->length || batch->count == KS_WRITEBACK_FOLIOS))
+			error = ks_flush_write_batch(mapping, wbc, batch);
+		if (error || n > batch->limit) {
+			if (!error)
+				error = -E2BIG;
+			mapping_set_error(mapping, error);
+			folio_redirty_for_writepage(wbc, folio);
+			folio_unlock(folio);
+			return error;
+		}
+		/* The iterator has cleared dirty state and protected writable PTEs.
+		 * Copy while locked; later stores fault and wait for our writeback bit. */
+		if (n < folio_size(folio))
+			folio_zero_range(folio, n, folio_size(folio) - n);
+		folio_start_writeback(folio);
+		if (!n) {
+			folio_end_writeback(folio);
+			folio_unlock(folio);
+			return 0;
+		}
+		if (!batch->count)
+			batch->start = offset;
+		folio_get(folio);
+		memcpy_from_folio(batch->data + batch->length, folio, 0, n);
+		batch->folios[batch->count++] = folio;
+		batch->length += n;
+		folio_unlock(folio);
+		if (batch->length == batch->limit || batch->count == KS_WRITEBACK_FOLIOS)
+			return ks_flush_write_batch(mapping, wbc, batch);
+		return 0;
+	}
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 9, 0)
+struct ks_writeback_context {
+	struct address_space *mapping;
+	struct ks_write_batch *batch;
+	int first_error;
+};
+static int ks_writepage_compat(struct folio *folio, struct writeback_control *wbc, void *data)
+{
+	struct ks_writeback_context *ctx = data;
+	int err = ks_writeback_folio(ctx->mapping, wbc, ctx->batch, folio);
+	if (err && !ctx->first_error)
+		ctx->first_error = err;
+	return err;
+}
+#endif
 static int ks_writepages(struct address_space *mapping, struct writeback_control *wbc)
 {
 	struct ks_write_batch *batch = kzalloc(sizeof(*batch), GFP_NOFS);
-	struct folio *folio = NULL;
 	int error = 0, first_error = 0;
 	if (!batch)
 		return -ENOMEM;
@@ -1175,47 +1297,23 @@ static int ks_writepages(struct address_space *mapping, struct writeback_control
 		kfree(batch);
 		return -ENOMEM;
 	}
-	while ((folio = writeback_iter(mapping, wbc, folio, &error))) {
-		loff_t size = i_size_read(mapping->host), offset = folio_pos(folio);
-		size_t n = offset < size ? min_t(u64, folio_size(folio), size - offset) : 0;
-		error = 0;
-		if (batch->count &&
-		    (!n || offset != batch->start + batch->length ||
-		     n > batch->limit - batch->length || batch->count == KS_WRITEBACK_FOLIOS))
-			error = ks_flush_write_batch(mapping, wbc, batch);
-		if (error || n > batch->limit) {
-			if (!error)
-				error = -E2BIG;
-			if (!first_error)
-				first_error = error;
-			mapping_set_error(mapping, error);
-			folio_redirty_for_writepage(wbc, folio);
-			folio_unlock(folio);
-			continue;
-		}
-		/* writeback_iter has cleared dirty state and protected writable PTEs.
-		 * Copy while locked; later stores fault and wait for our writeback bit. */
-		if (n < folio_size(folio))
-			folio_zero_range(folio, n, folio_size(folio) - n);
-		folio_start_writeback(folio);
-		if (!n) {
-			folio_end_writeback(folio);
-			folio_unlock(folio);
-			continue;
-		}
-		if (!batch->count)
-			batch->start = offset;
-		folio_get(folio);
-		memcpy_from_folio(batch->data + batch->length, folio, 0, n);
-		batch->folios[batch->count++] = folio;
-		batch->length += n;
-		folio_unlock(folio);
-		if (batch->length == batch->limit || batch->count == KS_WRITEBACK_FOLIOS) {
-			error = ks_flush_write_batch(mapping, wbc, batch);
-			if (error && !first_error)
-				first_error = error;
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 9, 0)
+	{
+		struct ks_writeback_context ctx = {.mapping = mapping, .batch = batch};
+		error = write_cache_pages(mapping, wbc, ks_writepage_compat, &ctx);
+		first_error = ctx.first_error;
+	}
+#else
+	{
+		struct folio *folio = NULL;
+		while ((folio = writeback_iter(mapping, wbc, folio, &error))) {
+			int err = ks_writeback_folio(mapping, wbc, batch, folio);
+			if (err && !first_error)
+				first_error = err;
+			error = err;
 		}
 	}
+#endif
 	if (error && !first_error)
 		first_error = error;
 	error = ks_flush_write_batch(mapping, wbc, batch);
@@ -2128,7 +2226,11 @@ static int ks_fill_super(struct super_block *sb, struct fs_context *fc)
 	sb->s_flags |= SB_NOATIME;
 	if (f->readonly)
 		sb->s_flags |= SB_RDONLY;
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 9, 0)
+	sb->s_d_op = c->log_format ? &log_dentry_ops : &ks_dentry_ops;
+#else
 	set_default_d_op(sb, c->log_format ? &log_dentry_ops : &ks_dentry_ops);
+#endif
  f->read_queue = alloc_workqueue("kstqr-read", WQ_UNBOUND | WQ_MEM_RECLAIM, 0);
  if (!f->read_queue) { ks_put_super(sb); return -ENOMEM; }
  /* Never queue AIO submitters on the pool which must complete the

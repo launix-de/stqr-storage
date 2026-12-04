@@ -1773,7 +1773,11 @@ poweroff -f
 	// unpacking into the old 512 MiB guest. Keep room for the AIO stress
 	// buffers as well as initramfs and the running kernel.
 	guestMemory := "1024M"
-	args := []string{"-machine", "q35", "-m", guestMemory, "-smp", "2", "-display", "none", "-serial", "stdio", "-monitor", "none", "-no-reboot", "-kernel", image, "-initrd", archive, "-append", "console=ttyS0 panic=1 oops=panic panic_on_warn=1 rdinit=/init loglevel=6", "-nic", "user,model=virtio-net-pci"}
+	guestCPUs := "2"
+	if os.Getenv("STQR_KERNEL_TCG") == "1" {
+		guestCPUs = "1"
+	}
+	args := []string{"-machine", "q35", "-m", guestMemory, "-smp", guestCPUs, "-display", "none", "-serial", "stdio", "-monitor", "none", "-no-reboot", "-kernel", image, "-initrd", archive, "-append", "console=ttyS0 panic=1 oops=panic panic_on_warn=1 rdinit=/init loglevel=6", "-nic", "user,model=virtio-net-pci"}
 	if os.Getenv("STQR_KERNEL_TCG") != "1" {
 		args = append(args, "-enable-kvm", "-cpu", "host")
 	}

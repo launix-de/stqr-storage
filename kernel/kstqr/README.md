@@ -6,7 +6,9 @@ no resident client daemon, Go runtime or FUSE process is required.
 
 Build from the repository root with `make kernel` (module and mount helper),
 or use `make kernel-module` and `make kernel-helper` individually. Matching
-Linux 7.0 headers are required; select them with `KDIR=/path/to/kernel/build`.
+Matching headers are required; select them with `KDIR=/path/to/kernel/build`.
+The module is built against Ubuntu 6.8 and Linux 7.0 kernel APIs. Other kernel
+families need separate validation before use.
 
 See [the kernel client guide](../../docs/kstqr.md) for credentials, mount syntax,
 implemented filesystem operations, current limits and isolated QEMU tests.

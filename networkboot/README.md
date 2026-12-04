@@ -450,8 +450,8 @@ enables the STQR PAM profile through `pam-auth-update`. It installs the only
 login configuration at `/etc/security/stqr-home.json`, initially pointing to
 loopback. Set its `uri` to a reachable STQR node; do not put credentials in it.
 Install matching kernel headers, DKMS, its build toolchain and leave enough
-free disk space for the build before installing the package. The current module
-has been validated on Ubuntu kernel `7.0.0-38-generic`; test other kernels
+free disk space for the build before installing the package. The module builds
+against Ubuntu `6.8.0-146-generic` and `7.0.0-38-generic`; test other kernels
 before using this as the only login path. Keep a working local administrator
 session open while checking a new STQR login. A reboot is not required merely
 to activate the module, but new kernel releases require a successful DKMS
