@@ -54,12 +54,13 @@ func (q adminPageQuery) matches(id, text string) bool {
 }
 
 type userPageEntry struct {
-	ID         string `json:"id"`
-	Name       string `json:"name"`
-	Role       uint8  `json:"role"`
-	Disabled   bool   `json:"disabled"`
-	ReadBytes  uint64 `json:"read_bytes,string"`
-	WriteBytes uint64 `json:"write_bytes,string"`
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Role        uint8  `json:"role"`
+	Disabled    bool   `json:"disabled"`
+	PrefixQuota int64  `json:"prefix_quota,string"`
+	ReadBytes   uint64 `json:"read_bytes,string"`
+	WriteBytes  uint64 `json:"write_bytes,string"`
 }
 
 func userListPage(body []byte, image accountsImage, source ...*Server) ([]byte, int, error) {
@@ -115,7 +116,8 @@ func userListPageContext(ctx context.Context, body []byte, image accountsImage, 
 			}
 			continue
 		}
-		entry := userPageEntry{ID: u.ID, Name: u.Name, Disabled: u.Disabled}
+		entry := userPageEntry{ID: u.ID, Name: u.Name, Disabled: u.Disabled,
+			PrefixQuota: u.PrefixQuota}
 		if len(source) > 0 {
 			entry.ReadBytes, entry.WriteBytes = source[0].userTraffic(u.ID)
 		}
