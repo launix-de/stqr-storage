@@ -379,7 +379,13 @@ credentials. A same-name bucket owned by another account is rejected.
 A local Unix account is created only after successful STQR authentication. Its
 UID/GID derives from the immutable STQR account ID; the helper refuses local
 identity collisions and username reuse by another STQR ID. Its Unix password
-is locked and AccountsService hides it from the graphical account list.
+is locked. After a successful STQR session opens, this PC remembers only the
+username and last login time in a root-owned local cache. AccountsService then
+shows that name on the graphical login screen. A daily local timer hides names
+after 365 days without a successful login; the immutable local UID mapping
+remains so a later login cannot adopt a different STQR account. Existing STQR
+users appear after their next successful login with this package. The package
+never queries a server user list and contains no administrator credentials.
 When upgrading an image with the old `username_home` buckets, the installer
 removes the old prelisted Unix accounts and marks their homes as pending. Those
 users cannot log in until the old data is copied into their new user-owned
@@ -450,8 +456,8 @@ enables the STQR PAM profile through `pam-auth-update`. It installs the only
 login configuration at `/etc/security/stqr-home.json`, initially pointing to
 loopback. Set its `uri` to a reachable STQR node; do not put credentials in it.
 Install matching kernel headers, DKMS, its build toolchain and leave enough
-free disk space for the build before installing the package. The current module
-has been validated on Ubuntu kernel `7.0.0-38-generic`; test other kernels
+free disk space for the build before installing the package. The module builds
+against Ubuntu `6.8.0-146-generic` and `7.0.0-38-generic`; test other kernels
 before using this as the only login path. Keep a working local administrator
 session open while checking a new STQR login. A reboot is not required merely
 to activate the module, but new kernel releases require a successful DKMS

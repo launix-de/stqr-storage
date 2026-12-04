@@ -17,6 +17,7 @@
 #include <linux/wait.h>
 #include <linux/workqueue.h>
 #include <linux/timer.h>
+#include <linux/version.h>
 #include <linux/completion.h>
 #include <net/net_namespace.h>
 #include <net/sock.h>
@@ -108,7 +109,11 @@ struct stqr_socket {
  * checks its inactivity clock and classifies the actual owner normally. */
 static void sq_receive_timer(struct timer_list *timer)
 {
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 9, 0)
+    struct stqr_socket *s=from_timer(s,timer,receive_deadline);
+#else
     struct stqr_socket *s=timer_container_of(s,timer,receive_deadline);
+#endif
     struct sock *sk=s->sock->sk;
     read_lock_bh(&sk->sk_callback_lock);
     if(s->ready)s->ready(s->ready_arg);
@@ -254,7 +259,11 @@ static int sq_connect_direct(struct stqr_socket **out, const char *host, unsigne
 	sk_set_memalloc(s->sock->sk);
 	/* Push ACKs and the next small request independently of delayed ACKs. */
 	tcp_sock_set_nodelay(s->sock->sk);
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 9, 0)
+	err = kernel_connect(s->sock, (struct sockaddr *)&address, len, 0);
+#else
 	err = kernel_connect(s->sock, (struct sockaddr_unsized *)&address, len, 0);
+#endif
 	if (err) {
 		sock_release(s->sock);
 		kfree(s);
