@@ -97,7 +97,7 @@ func (s *Server) serveBrowserConnect(w http.ResponseWriter, r *http.Request, p p
 		httpError(w, 400, errors.New("a bucket is required"))
 		return
 	}
-	writeJSON(w, 200, map[string]string{"bucket": auth.bucketID.String()})
+	writeJSON(w, 200, map[string]string{"bucket": auth.bucketID.String(), "prefix_owner": auth.bucket.storageDescription().PrefixOwnerID})
 }
 
 const browserCredentialPrefix = "node-browser-"
