@@ -6,22 +6,27 @@ import {newID} from './protocol.js';
 import {setupS3Keys} from './s3-keys.js';
 import {setupUserQuota} from './user-quota.js';
 const $=id=>document.getElementById(id);
+export const formatUserQuota=value=>BigInt(value??0)===-1n?'Unbegrenzt':formatBytes(value??'0');
 export function setupUserViews({connection,currentUsername,escape,toast,showView,requireLogin,openBucketCreate,onUserDeleted=()=>{},statsEntries=()=>[]}){
  let users=[],createRetry,passwordRetry,selected,deleteRetry,loading=0,pageMeta={};
  const keys=setupS3Keys({connection});
- const quota=setupUserQuota({connection,toast});
+ const quota=setupUserQuota({connection,toast,onSaved:(user,bytes)=>{
+  const listed=users.find(item=>item.id===user.id);if(listed)listed.prefix_quota=String(bytes);
+  const cell=[...$('user-rows').querySelectorAll('[data-user-quota-value]')].find(item=>item.dataset.userQuotaValue===user.id);
+  if(cell)cell.textContent=formatUserQuota(bytes);
+ }});
  const traffic=new Map();let trafficPoll;
  const roleRetries=new Map(),deleteJobs=new Map();
  const utf8=new TextEncoder();
  function passwordValid(input){input.setCustomValidity(utf8.encode(input.value).length>72?'Das Passwort darf maximal 72 UTF-8-Bytes lang sein.':'');return input.reportValidity()}
  function render({append=false,added=users,loading=false}={}){
- if(loading){if(!users.length)$('user-rows').innerHTML='<tr><td colspan="5" class="empty">Benutzer werden geladen …</td></tr>';return}
+ if(loading){if(!users.length)$('user-rows').innerHTML='<tr><td colspan="6" class="empty">Benutzer werden geladen …</td></tr>';return}
   $('user-count').textContent=formatNumber(pageMeta.total??users.length);$('nav-users-count').textContent=formatNumber(pageMeta.all_total??users.length);
   refreshSummary();
   const html=(append?added:users).map(u=>{
    const self=u.name===currentUsername(),job=deleteJobs.get(u.id),pending=job?.state==='pending';
-   return `<tr data-user="${u.id}"><td><div class="user-cell"><span class="user-avatar">${escape(u.name.slice(0,1).toUpperCase())}</span><div><div class="volume-name">${escape(u.name)}${self?'<span class="system-label">DU</span>':''}</div><div class="volume-path">${escape(u.id)}</div></div></div></td><td><select class="user-role-select" data-user-role="${u.id}" ${self?'disabled title="Die eigene Rolle kann nicht geändert werden"':pending?'disabled':''} aria-label="Rolle für ${escape(u.name)}"><option value="0" ${u.role===0?'selected':''}>User</option><option value="1" ${u.role===1?'selected':''}>Administrator</option></select></td><td data-user-throughput="${u.id}">${userThroughput(u.id)}</td><td><span class="state-badge ${pending?'draining':job?.state==='failed'?'failed':u.disabled?'detached':''}"><i></i>${pending?'Löschung ausstehend':job?.state==='failed'?'Löschung fehlgeschlagen':u.disabled?'Deaktiviert':'Aktiv'}</span>${job?.state==='failed'?'<div class="error deletion-error">'+escape(job.error)+'</div>':''}</td><td><div class="row-actions"><button class="row-action" data-user-quota="${u.id}" ${pending?'disabled':''}>Kontingent</button><button class="row-action" data-user-s3="${u.id}" ${pending?'disabled':''}>S3-Schlüssel</button><button class="row-action" data-user-password="${u.id}" ${pending?'disabled':''}>Passwort ändern</button><button class="row-action danger-action" data-user-delete="${u.id}" ${self?'disabled title="Das eigene Konto kann nicht gelöscht werden"':pending?'disabled':''}>${job?.state==='failed'?'Erneut versuchen':'Löschen'}</button></div></td></tr>`;
-  }).join('');if(append)$('user-rows').insertAdjacentHTML('beforeend',html);else $('user-rows').innerHTML=html||'<tr><td colspan="5">Keine passenden Benutzer.</td></tr>';
+   return `<tr data-user="${u.id}"><td><div class="user-cell"><span class="user-avatar">${escape(u.name.slice(0,1).toUpperCase())}</span><div><div class="volume-name">${escape(u.name)}${self?'<span class="system-label">DU</span>':''}</div><div class="volume-path">${escape(u.id)}</div></div></div></td><td><select class="user-role-select" data-user-role="${u.id}" ${self?'disabled title="Die eigene Rolle kann nicht geändert werden"':pending?'disabled':''} aria-label="Rolle für ${escape(u.name)}"><option value="0" ${u.role===0?'selected':''}>User</option><option value="1" ${u.role===1?'selected':''}>Administrator</option></select></td><td class="user-quota-cell" data-user-quota-value="${u.id}">${formatUserQuota(u.prefix_quota)}</td><td data-user-throughput="${u.id}">${userThroughput(u.id)}</td><td><span class="state-badge ${pending?'draining':job?.state==='failed'?'failed':u.disabled?'detached':''}"><i></i>${pending?'Löschung ausstehend':job?.state==='failed'?'Löschung fehlgeschlagen':u.disabled?'Deaktiviert':'Aktiv'}</span>${job?.state==='failed'?'<div class="error deletion-error">'+escape(job.error)+'</div>':''}</td><td><div class="row-actions"><button class="row-action" data-user-quota="${u.id}" ${pending?'disabled':''}>Kontingent</button><button class="row-action" data-user-s3="${u.id}" ${pending?'disabled':''}>S3-Schlüssel</button><button class="row-action" data-user-password="${u.id}" ${pending?'disabled':''}>Passwort ändern</button><button class="row-action danger-action" data-user-delete="${u.id}" ${self?'disabled title="Das eigene Konto kann nicht gelöscht werden"':pending?'disabled':''}>${job?.state==='failed'?'Erneut versuchen':'Löschen'}</button></div></td></tr>`;
+  }).join('');if(append)$('user-rows').insertAdjacentHTML('beforeend',html);else $('user-rows').innerHTML=html||'<tr><td colspan="6">Keine passenden Benutzer.</td></tr>';
   for(const select of document.querySelectorAll('[data-user-role]'))select.onchange=()=>changeRole(select);
   for(const b of document.querySelectorAll('[data-user-quota]'))b.onclick=()=>quota.open(users.find(u=>u.id===b.dataset.userQuota));
   for(const b of document.querySelectorAll('[data-user-s3]'))b.onclick=()=>keys.open(users.find(u=>u.id===b.dataset.userS3));
