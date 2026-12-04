@@ -196,6 +196,35 @@ jobs:
         # Kernel here means FUSE/VFS mounts, not loading the kstqr module.
         run: go test -race ./client ./server -p=1 -run 'Test(CClient|.*Networkboot.*|.*Kernel.*|.*Rsync.*|FSLogMountedFuse|BucketNativeOverlayPHPCluster)$' -count=1 -v -timeout=15m
 
+  ubuntu-68-dkms:
+    name: Ubuntu 6.8 / DKMS package build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: '**/go.sum'
+      - run: sudo apt-get update && sudo apt-get install -y build-essential libpam0g-dev linux-headers-generic dkms
+      - run: make -C networkboot pam-deb
+      - name: Build the packaged kernel source with DKMS against Ubuntu 6.8
+        shell: bash
+        run: |
+          set -euo pipefail
+          package=$(find networkboot/bin -maxdepth 1 -name 'stqr-pam-kstqr_*.deb' -print -quit)
+          dpkg-deb -x "$package" "$RUNNER_TEMP/stqr-package"
+          source_dir=$(find "$RUNNER_TEMP/stqr-package/usr/src" -maxdepth 1 -type d -name 'stqr-kstqr-*' -print -quit)
+          version=${source_dir##*/stqr-kstqr-}
+          headers=$(find /usr/src -maxdepth 1 -type d -name 'linux-headers-6.8.*-generic' | sort -V | tail -1)
+          test -n "$headers"
+          kernel=${headers##*/linux-headers-}
+          mkdir -p "$RUNNER_TEMP/stqr-dkms"
+          dkms add -m stqr-kstqr -v "$version" --dkmstree "$RUNNER_TEMP/stqr-dkms" --sourcetree "$RUNNER_TEMP/stqr-package/usr/src"
+          dkms build -m stqr-kstqr -v "$version" -k "$kernel" --dkmstree "$RUNNER_TEMP/stqr-dkms" --sourcetree "$RUNNER_TEMP/stqr-package/usr/src"
+
   windows:
     name: Windows / native callbacks and setup
     runs-on: windows-2025

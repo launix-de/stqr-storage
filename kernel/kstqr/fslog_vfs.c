@@ -30,9 +30,17 @@ static struct inode *log_inode(struct super_block *sb, stqr_object_id id, const 
 	}
 	return i;
 }
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 9, 0)
+static int log_revalidate(struct dentry *d, unsigned flags)
+#else
 static int log_revalidate(struct inode *parent, const struct qstr *name, struct dentry *d,
 			  unsigned flags)
+#endif
 {
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 9, 0)
+	(void)parent;
+	(void)name;
+#endif
 	if (flags & LOOKUP_RCU)
 		return -ECHILD;
 	return IS_ROOT(d) ? 1 : 0;

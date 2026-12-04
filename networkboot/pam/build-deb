@@ -71,6 +71,7 @@ PACKAGE_VERSION="{version}"
 BUILT_MODULE_NAME[0]="kstqr"
 BUILT_MODULE_LOCATION[0]="kernel/kstqr"
 DEST_MODULE_LOCATION[0]="/extra"
+MAKE[0]="make"
 AUTOINSTALL="yes"
 CLEAN="true"
 '''

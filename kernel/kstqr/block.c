@@ -3,6 +3,7 @@
 #include "kstqr.h"
 #include <linux/bio.h>
 #include <linux/blkdev.h>
+#include <linux/version.h>
 #include <linux/kref.h>
 #include <linux/completion.h>
 #include <linux/delay.h>
@@ -509,7 +510,9 @@ static int ks_bd_add(struct super_block *sb, struct ks_bd_meta *m, const char *n
 		/* Splits of a long trim must align to allocation units, so fully
 		 * covered stripes remain deletable. Partial trims still zero bytes. */
 		.discard_granularity = KS_BD_STRIPE,
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 9, 0)
 	    .features = BLK_FEAT_WRITE_CACHE | BLK_FEAT_FUA,
+#endif
 	};
 	if (!*name || strchr(name, '/') || !strcmp(name, ".") || !strcmp(name, ".."))
 		return -EINVAL;
@@ -522,12 +525,29 @@ static int ks_bd_add(struct super_block *sb, struct ks_bd_meta *m, const char *n
 	INIT_LIST_HEAD(&d->pins);
 	d->owner = b;
 	d->meta = *m;
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 9, 0)
+	d->disk = blk_alloc_disk(NUMA_NO_NODE);
+#else
 	d->disk = blk_alloc_disk(&lim, NUMA_NO_NODE);
+#endif
 	if (IS_ERR(d->disk)) {
 		int err = PTR_ERR(d->disk);
 		kfree(d);
 		return err;
 	}
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 9, 0)
+	blk_queue_logical_block_size(d->disk->queue, lim.logical_block_size);
+	blk_queue_physical_block_size(d->disk->queue, lim.physical_block_size);
+	blk_queue_io_min(d->disk->queue, lim.io_min);
+	blk_queue_io_opt(d->disk->queue, lim.io_opt);
+	blk_queue_max_hw_sectors(d->disk->queue, lim.max_hw_sectors);
+	blk_queue_max_segments(d->disk->queue, lim.max_segments);
+	blk_queue_max_segment_size(d->disk->queue, lim.max_segment_size);
+	blk_queue_max_discard_sectors(d->disk->queue, lim.max_hw_discard_sectors);
+	blk_queue_max_write_zeroes_sectors(d->disk->queue, lim.max_write_zeroes_sectors);
+	d->disk->queue->limits.discard_granularity = lim.discard_granularity;
+	blk_queue_write_cache(d->disk->queue, true, true);
+#endif
 	kref_get(&b->refs);
 	d->disk->private_data = d;
 	d->disk->fops = &ks_disk_ops;
