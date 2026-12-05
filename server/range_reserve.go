@@ -135,7 +135,7 @@ func (r *rangeManager) restoreReservations() error {
 	return nil
 }
 
-// releaseReserveLocked runs under opMu and r.mu, after durable target DONE.
+// releaseReserveLocked runs under opMu and r.mu after target DONE or abort.
 func (r *rangeManager) releaseReserveLocked(t *rangeTxn) error {
 	if t.plan.Target != r.node {
 		return nil
@@ -154,7 +154,7 @@ func (r *rangeManager) releaseReserveLocked(t *rangeTxn) error {
 	r.server.mu.RLock()
 	managed := r.server.volumes[t.plan.Volume.String()]
 	r.server.mu.RUnlock()
-	if managed == nil {
+	if managed == nil || managed.store == nil {
 		return nil // No local volume remains to hold this reservation.
 	}
 	store := managed.store
