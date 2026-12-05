@@ -54,7 +54,7 @@ WantedBy=timers.target
         put(stage, '/usr/libexec/stqr-bootctl', HERE / 'bin/stqr-bootctl', mode=0o755)
         put(stage, '/sbin/mount.kstqr', HERE / 'bin/mount.kstqr', mode=0o755)
         put(stage, module_dir + '/pam_stqr.so', HERE / 'bin/pam_stqr.so', mode=0o755)
-        put(stage, '/etc/security/stqr-home.json', text=json.dumps({'uri': 'http://127.0.0.1:7419'}) + '\n', mode=0o600)
+        put(stage, '/etc/security/stqr-home.json', text=json.dumps({'uri': 'http://127.0.0.1:7419', 'sudo': False}) + '\n', mode=0o600)
         profile = '''Name: STQR authenticated home
 Default: yes
 Priority: 1024

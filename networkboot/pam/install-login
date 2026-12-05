@@ -121,7 +121,7 @@ def install(root, plan, server=None, persist=False):
         'auth [success=done default=ignore] /usr/lib/stqr-networkboot/pam_stqr.so']), 0o644, persist)
     write(session, managed(session.read_text(), [
         'session [success=ok cred_unavail=ignore default=bad] /usr/lib/stqr-networkboot/pam_stqr.so']), 0o644, persist)
-    config = {'uri': urlunsplit(uri)}
+    config = {'uri': urlunsplit(uri), 'sudo': True}
     write(root / 'etc/security/stqr-home.json', json.dumps(config) + '\n', 0o600, persist)
     # Retire sudo policy files left by the former per-session login helper.
     # Their privileges must not outlive the helper that maintained them.
@@ -132,7 +132,7 @@ def install(root, plan, server=None, persist=False):
                     policy.is_file() and not policy.is_symlink() and
                     policy.read_text().startswith('# STQR guest: this authenticated login session only.\n')):
                 policy.unlink()
-    template = {'uri': urlunsplit(original)}
+    template = {'uri': urlunsplit(original), 'sudo': True}
     if original.hostname in ('localhost', '127.0.0.1', '::1'):
         template['uri'] = urlunsplit(original._replace(netloc='@STQR_BOOT_SERVER@' + (':' + str(original.port) if original.port else '')))
     write(root / 'usr/lib/stqr-networkboot/home-template.json', json.dumps(template) + '\n', 0o600, persist)
