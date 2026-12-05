@@ -44,6 +44,15 @@ class Workflows(unittest.TestCase):
             return
         (Path(work)/'first-boot-validated.json').write_text(json.dumps({'schema': 1, 'snap_seed': 'already-seeded'}))
 
+    def test_gateway_defaults_to_persistent_user_state_without_root(self):
+        serve = load('serve')
+        state = Path(os.environ['XDG_STATE_HOME'])
+        self.assertEqual(serve.default_cache(1001), state / 'stqr/networkboot/gateway')
+        self.assertEqual(serve.default_cache(0), Path('/var/lib/stqr-networkboot'))
+        for value in ('', 'relative/state'):
+            with self.subTest(state=value), patch.dict(os.environ, XDG_STATE_HOME=value):
+                self.assertEqual(serve.default_cache(1001), Path.home() / '.local/state/stqr/networkboot/gateway')
+
     def test_bucket_only_resumes_failed_publication_without_reextracting(self):
         self.remember_disk()
         import common
