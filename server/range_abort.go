@@ -43,6 +43,9 @@ func (r *rangeManager) abort(p rangePlan) error {
 		txn := r.txns[p.id()]
 		if txn != nil {
 			if txn.aborted {
+				if p.Target == r.node {
+					return r.releaseReserveLocked(txn)
+				}
 				return nil
 			}
 			if txn.fenced || txn.fencing || txn.decision != nil || txn.sourceReady.RecordSequence != 0 || txn.targetReady.RecordSequence != 0 {
