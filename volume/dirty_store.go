@@ -66,6 +66,38 @@ func (s *dirtyStore) flag(off uint64) (byte, error) {
 	return s.flags[off], nil
 }
 
+// firstPhysicalWriteOverlap finds a retained page that a later checkpoint
+// will write to the device. Native payload reservations write directly to
+// their final address, so they cannot claim even a currently free byte of such
+// a page until that checkpoint has finished. The tree walk visits only the
+// candidate interval and stops at its first pending write.
+func (s *dirtyStore) firstPhysicalWriteOverlap(off, length uint64) (uint64, bool) {
+	if s == nil || length == 0 {
+		return 0, false
+	}
+	start := off / PageSize * PageSize
+	end := (off + length + PageSize - 1) / PageSize * PageSize
+	var first func(*immutablePages) (uint64, bool)
+	first = func(node *immutablePages) (uint64, bool) {
+		if node == nil {
+			return 0, false
+		}
+		if node.off >= start {
+			if at, ok := first(node.left); ok {
+				return at, true
+			}
+		}
+		if node.off >= start && node.off < end && node.flag != dirtyDirect {
+			return node.off, true
+		}
+		if node.off < end {
+			return first(node.right)
+		}
+		return 0, false
+	}
+	return first(s.root)
+}
+
 // get returns retained bytes only. A direct page reads from the volume itself.
 func (s *dirtyStore) get(off uint64) ([]byte, bool, error) {
 	if s == nil {

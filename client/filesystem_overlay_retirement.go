@@ -56,7 +56,10 @@ func ReadOverlayDependencyRetirementPlan(ctx context.Context, store FilesystemSt
 	if actual, known := filesystemStoreBucket(store); known && actual != upper {
 		return plan, ErrFSFormat
 	}
-	raw, _, err := store.Get(ctx, FilesystemRootID())
+	f := &Filesystem{store: filesystemDeferredStore(store), directoryCache: newFilesystemDirectoryCache(), directoryMemoryLimit: 64 << 20, readOnly: true}
+	// An interrupted guest may have left an intent marker in place of the
+	// upper root. Resolve its logical image without replaying writes.
+	raw, _, _, err := f.overlayRootImage(ctx)
 	if err != nil {
 		return plan, err
 	}
@@ -64,7 +67,6 @@ func ReadOverlayDependencyRetirementPlan(ctx context.Context, store FilesystemSt
 	if err != nil || actual != lower {
 		return plan, ErrFSFormat
 	}
-	f := &Filesystem{store: filesystemDeferredStore(store), directoryCache: newFilesystemDirectoryCache(), directoryMemoryLimit: 64 << 20, readOnly: true}
 	_, entries, err := f.lowerAnchorsSnapshot(ctx, false)
 	if errors.Is(err, ErrNotFound) {
 		return plan, nil

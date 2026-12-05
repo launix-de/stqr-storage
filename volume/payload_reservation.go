@@ -79,6 +79,8 @@ type PayloadReservation struct {
 	spans                     []dataSpan
 	hash                      hash.Hash
 	sealed, closed, published bool
+	readEpoch                 uint64
+	priorReadsWaited          bool
 	uses                      int
 	prefix                    []byte
 }
@@ -275,6 +277,7 @@ func (v *Volume) BeginPayload(k Key, op PayloadOperation, offset, length uint64,
 		alignment = 1
 		packed = true
 	}
+	t.avoidPendingPhysical = !packed
 	for {
 		_, _, off, err := t.findSpace(capacity, alignment, packed, minimum)
 		if err == ErrFull && packed {
@@ -289,7 +292,21 @@ func (v *Volume) BeginPayload(k Key, op PayloadOperation, offset, length uint64,
 				return nil, err
 			}
 			if !free {
-				minimum = off + capacity
+				// Skip the whole retired baseline extent. Retrying each page
+				// would walk the free tree again for every candidate.
+				span, found, err := treeNeighbor(func(p uint64) (treeNode, error) {
+					return v.deferred.baselineNode(v, p)
+				}, v.deferred.baseFreeRoot, spaceKey(off), true)
+				if err != nil {
+					return nil, err
+				}
+				if !found {
+					return nil, ErrFull
+				}
+				minimum = keyOffset(span.key)
+				if minimum <= off {
+					minimum = off + capacity
+				}
 				continue
 			}
 		}
@@ -312,6 +329,9 @@ func (v *Volume) BeginPayload(k Key, op PayloadOperation, offset, length uint64,
 			}
 		}
 		r.token = v.payloads.add([]allocation{r.region})
+		if published := v.publishedRead.Load(); published != nil {
+			r.readEpoch = published.epoch
+		}
 		success = true
 		return r, nil
 	}

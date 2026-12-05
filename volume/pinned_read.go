@@ -283,11 +283,18 @@ func (v *Volume) pinObjectLayers(o *object) ([]*immutablePages, error) {
 			start := region.off / PageSize * PageSize
 			end := (region.off + region.n + PageSize - 1) / PageSize * PageSize
 			pageWalkRange(source, start, end, func(off uint64, data []byte) {
-				if failure != nil || data == nil || pageLookupNode(layers[i], off) != nil {
+				if failure != nil || pageLookupNode(layers[i], off) != nil {
 					return
 				}
-				owner := pageLookupNode(source, off).owner
-				next, e := pageSetBudget(layers[i], off, data, dirtyProtected, owner, v.memoryBudget.Load())
+				node := pageLookupNode(source, off)
+				if data == nil && node.flag != dirtyDirect {
+					return
+				}
+				flag := dirtyProtected
+				if node.flag == dirtyDirect {
+					flag = dirtyDirect
+				}
+				next, e := pageSetBudget(layers[i], off, data, flag, node.owner, v.memoryBudget.Load())
 				if e != nil {
 					failure = e
 					return

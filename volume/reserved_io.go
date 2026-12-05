@@ -85,6 +85,17 @@ func (r *PayloadReservation) readPhysical(dst []byte, off uint64) error {
 	return nil
 }
 func (r *PayloadReservation) writePhysical(src []byte, off uint64) error {
+	// The free tree may have advanced past a published read that is still
+	// resolving its descriptor. Let that reader register its exact physical
+	// pin before writing into an allocation reclaimed since this reservation's
+	// publication cut. A pin acquired afterward cannot refer to this free
+	// allocation, and an active pin forces the caller to retry the reservation.
+	if !r.priorReadsWaited {
+		for _, done := range r.v.lookupEpochs.before(r.readEpoch) {
+			<-done
+		}
+		r.priorReadsWaited = true
+	}
 	for len(src) > 0 {
 		if r.headBase != 0 && off >= r.headBase && off < r.headBase+PageSize {
 			if r.head == nil {
@@ -132,6 +143,9 @@ func (r *PayloadReservation) writePhysical(src []byte, off uint64) error {
 		at := off % PageSize
 		if at == 0 && len(src) >= PageSize {
 			n := len(src) / PageSize * PageSize
+			if len(r.v.readPins.overlaps(off, uint64(n), ^uint64(0))) != 0 {
+				return ErrBusy
+			}
 			if err := writeFullAt(r.v.dev, src[:n], off); err != nil {
 				return err
 			}
@@ -149,6 +163,9 @@ func (r *PayloadReservation) writePhysical(src []byte, off uint64) error {
 		}
 		n := min(len(src), PageSize-int(at))
 		copy(page[at:at+uint64(n)], src[:n])
+		if len(r.v.readPins.overlaps(base, PageSize, ^uint64(0))) != 0 {
+			return ErrBusy
+		}
 		if err = writeFullAt(r.v.dev, page, base); err != nil {
 			return err
 		}
