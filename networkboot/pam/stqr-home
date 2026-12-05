@@ -12,6 +12,7 @@ import pwd
 import re
 import stat
 import subprocess
+import sys
 import syslog
 import tempfile
 import time
@@ -20,10 +21,11 @@ from urllib.parse import urlsplit
 RUN = Path('/run/stqr-home')
 CONFIG = Path('/etc/security/stqr-home.json')
 IDENTITIES = Path('/var/lib/stqr-login')
+SUDO_GRANTS = IDENTITIES / '.sudo-grants'
 LEGACY_PENDING = IDENTITIES / 'legacy-pending'
 ACCOUNTS_SERVICE_USERS = Path('/var/lib/AccountsService/users')
-RECENT = IDENTITIES / 'recent'
-RECENT_SECONDS = 365 * 24 * 60 * 60
+HOMES = Path('/home')
+LOGIN_CACHE_SECONDS = 365 * 24 * 60 * 60
 
 def account_listing(name, visible):
     ACCOUNTS_SERVICE_USERS.mkdir(parents=True, exist_ok=True)
@@ -37,48 +39,106 @@ def account_listing(name, visible):
         if os.path.exists(temporary):
             os.unlink(temporary)
 
-def recent_directory():
-    RECENT.mkdir(mode=0o700, parents=True, exist_ok=True)
+def remember_login(name):
+    """AccountsService is a derived view; the empty mountpoint is the cache."""
+    account_listing(name, True)
+
+def expire_logins():
+    """Rebuild the login list from authenticated identities and empty homes."""
+    if not IDENTITIES.exists():
+        return
     parent = IDENTITIES.lstat()
     if not stat.S_ISDIR(parent.st_mode) or parent.st_uid != 0 or parent.st_mode & 0o077:
         raise RuntimeError('unsafe identity directory')
-    st = RECENT.lstat()
-    if not stat.S_ISDIR(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o077:
-        raise RuntimeError('unsafe recent-login directory')
-
-def remember_login(name):
-    """Only a successfully opened STQR session enters the local login list."""
-    recent_directory()
     lock = os.open(IDENTITIES / '.cache.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     with os.fdopen(lock, 'w') as stream:
         fcntl.flock(stream, fcntl.LOCK_EX)
-        save_state(RECENT / name, {'last_login': int(time.time())})
-        account_listing(name, True)
-
-def expire_logins():
-    """Hide inactive names without deleting the immutable identity mapping."""
-    if not RECENT.exists():
-        return
-    recent_directory()
-    lock = os.open(IDENTITIES / '.cache.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(lock, 'w') as stream:
-        fcntl.flock(stream, fcntl.LOCK_EX)
-        cutoff = time.time() - RECENT_SECONDS
-        for path in RECENT.iterdir():
+        cutoff = time.time() - LOGIN_CACHE_SECONDS
+        for path in IDENTITIES.iterdir():
             if not re.fullmatch(r'[a-zA-Z_][a-zA-Z0-9_.-]{0,31}', path.name):
                 continue
             try:
-                record = trusted(path)
-            except (OSError, ValueError, RuntimeError):
+                identity = trusted(path)
+                local = pwd.getpwnam(path.name)
+                home = HOMES / path.name
+                if (not isinstance(identity, dict) or identity.get('uid') != local.pw_uid or
+                        local.pw_dir != str(home)):
+                    continue
+                try:
+                    mountpoint = home.lstat()
+                    if not stat.S_ISDIR(mountpoint.st_mode):
+                        visible = False
+                    elif mounted(home):
+                        visible = True
+                    else:
+                        visible = (mountpoint.st_uid == 0 and mountpoint.st_mode & 0o777 == 0 and
+                                   mountpoint.st_mtime >= cutoff and not any(home.iterdir()))
+                except OSError:
+                    visible = False
+                account_listing(path.name, visible)
+            except (OSError, ValueError, RuntimeError, KeyError):
                 continue
-            if not isinstance(record.get('last_login'), (int, float)) or record['last_login'] >= cutoff:
-                continue
-            if not (IDENTITIES / path.name).is_file():
-                continue
-            account_listing(path.name, False)
+        # The previous package kept separate last-login records. They no
+        # longer participate in the cache and can be retired after migration.
+        legacy = IDENTITIES / 'recent'
+        try:
+            old = legacy.lstat()
+        except FileNotFoundError:
+            return
+        if not stat.S_ISDIR(old.st_mode) or old.st_uid != 0 or old.st_mode & 0o077:
+            raise RuntimeError('unsafe legacy login-cache directory')
+        for path in legacy.iterdir():
+            old = path.lstat()
+            if not stat.S_ISREG(old.st_mode) or old.st_uid != 0 or old.st_mode & 0o077:
+                raise RuntimeError('unsafe legacy login-cache entry')
             path.unlink()
+        legacy.rmdir()
 
-def ensure_account(name, identity):
+def sudo_allowed(policy, name):
+    if isinstance(policy, bool):
+        return policy
+    if not isinstance(policy, dict) or not policy or set(policy) - {'allow', 'deny'}:
+        raise ValueError('sudo must be true, false, or an allow/deny list')
+    for users in policy.values():
+        if (not isinstance(users, list) or
+                any(not isinstance(user, str) or not re.fullmatch(r'[a-zA-Z_][a-zA-Z0-9_.-]{0,31}', user) for user in users)):
+            raise ValueError('sudo allow/deny entries must be Unix usernames')
+    return ('allow' not in policy or name in policy['allow']) and name not in policy.get('deny', [])
+
+def sync_sudo(name, identity, allowed):
+    """Reconcile only sudo membership previously granted by this helper."""
+    marker = SUDO_GRANTS / name
+    if not allowed and not SUDO_GRANTS.exists():
+        return
+    SUDO_GRANTS.mkdir(mode=0o700, exist_ok=True)
+    directory = SUDO_GRANTS.lstat()
+    if not stat.S_ISDIR(directory.st_mode) or directory.st_uid != 0 or directory.st_mode & 0o077:
+        raise RuntimeError('unsafe sudo grant directory')
+    if marker.is_symlink():
+        raise RuntimeError('unsafe sudo grant marker')
+    marked = marker.exists()
+    if marked and trusted(marker) != {'id': identity}:
+        raise RuntimeError('sudo grant belongs to another STQR identity')
+    group = grp.getgrnam('sudo')
+    member = name in group.gr_mem
+    if allowed:
+        if not member:
+            if not marked:
+                save_state(marker, {'id': identity})
+            subprocess.run(['/usr/sbin/usermod', '-aG', 'sudo', name], check=True)
+    elif marked:
+        if member:
+            subprocess.run(['/usr/bin/gpasswd', '-d', name, 'sudo'], check=True)
+        marker.unlink()
+
+def unmanaged_local_account(name):
+    try:
+        pwd.getpwnam(name)
+    except KeyError:
+        return False
+    return not (IDENTITIES / name).exists()
+
+def ensure_account(name, identity, sudo=False):
     """Install only an authenticated identity; never adopt a local account."""
     uid = 0x40000000 | (int(identity[:8], 16) & 0x3fffffff)
     IDENTITIES.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -121,6 +181,7 @@ def ensure_account(name, identity):
                 raise RuntimeError('Unix GID collision')
             save_state(marker, {'id': identity, 'uid': uid})
             os.chmod(marker, 0o600)
+            account_listing(name, False)
         try:
             group = grp.getgrnam(name)
         except KeyError:
@@ -136,8 +197,7 @@ def ensure_account(name, identity):
             account = pwd.getpwnam(name)
         if account.pw_uid != uid or account.pw_gid != uid or account.pw_dir != '/home/' + name:
             raise RuntimeError('Unix account identity changed')
-        if not (RECENT / name).exists():
-            account_listing(name, False)
+        sync_sudo(name, identity, sudo)
         return account
 
 def trusted(path):
@@ -178,13 +238,17 @@ def main():
         p.error('root and a simple local username required')
     if args.action != 'check' and not re.fullmatch('[0-9a-f]{32}', args.session):
         p.error('session identifier required')
-    home = Path('/home') / args.username
+    home = HOMES / args.username
     parent = home.parent.lstat()
     if not stat.S_ISDIR(parent.st_mode) or parent.st_uid != 0 or parent.st_mode & 0o022:
         p.error('/home must be a root-owned directory, not writable by other users')
     config = trusted(CONFIG)
-    if set(config) != {'uri'} or not isinstance(config['uri'], str):
-        p.error('configuration must contain only the STQR node URI')
+    if not isinstance(config, dict) or set(config) - {'uri', 'sudo'} or 'uri' not in config or not isinstance(config['uri'], str):
+        p.error('configuration must contain the STQR node URI and optional sudo policy')
+    try:
+        sudo = sudo_allowed(config.get('sudo', False), args.username)
+    except ValueError as error:
+        p.error(str(error))
     uri = config['uri']
     endpoint = urlsplit(uri)
     if (endpoint.scheme != 'http' or not endpoint.hostname or endpoint.username or
@@ -223,19 +287,16 @@ def main():
             if not state['sessions'] and state['mounted']:
                 if subprocess.run(['/bin/umount', '--', str(home)]).returncode == 0:
                     state['mounted'] = False
+                    last_login = state.get('last_login', time.time())
+                    os.utime(home, (last_login, last_login))
             save_state(statefile, state)
         return
     if (LEGACY_PENDING / hashlib.sha256(args.username.encode()).hexdigest()).exists():
         raise RuntimeError('legacy home requires explicit data migration before login')
     # Do not forward a local account's password to STQR. Only a previously
     # managed identity or a genuinely new Unix name may use remote login.
-    try:
-        pwd.getpwnam(args.username)
-    except KeyError:
-        pass
-    else:
-        if not (IDENTITIES / args.username).exists():
-            raise RuntimeError('existing local account is not managed by STQR')
+    if unmanaged_local_account(args.username):
+        return 77  # PAM_IGNORE: let pam_unix authenticate the local user.
     password = os.read(0, 4097).decode()
     if not password or len(password) > 4096 or '\n' in password or '\x00' in password:
         p.error('a password of at most 4096 bytes is required on stdin')
@@ -250,7 +311,7 @@ def main():
         info = json.loads(result.stdout)
         if info.get('name') != args.username or not re.fullmatch('[0-9a-f]{32}', info.get('id', '')) or not re.fullmatch('[0-9a-f]{32}', info.get('bucket', '')):
             raise RuntimeError('invalid authenticated home identity')
-        account = ensure_account(args.username, info['id'])
+        account = ensure_account(args.username, info['id'], sudo)
         if args.action == 'check':
             return
         lock = os.open(RUN / f'{account.pw_uid}.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
@@ -265,23 +326,32 @@ def main():
                     raise RuntimeError('home is a symlink or mounted outside this helper')
                 if home.exists() and any(home.iterdir()):
                     raise RuntimeError('refusing to hide a nonempty local home')
+                created = not home.exists()
                 home.mkdir(mode=0o000, exist_ok=True)
+                prior = home.stat()
+                os.utime(home, None)
                 mountcreds = credentials / 'mount'
                 fd = os.open(mountcreds, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                 with os.fdopen(fd, 'w') as f:
                     f.write(f'username={args.username}\npassword={password}\n')
-                subprocess.run([str(mount), '--uri', uri, '--bucket', info['bucket'],
-                    '--credentials', str(mountcreds), '-o', 'nosuid,nodev', '--init', str(home)], check=True)
                 try:
+                    subprocess.run([str(mount), '--uri', uri, '--bucket', info['bucket'],
+                        '--credentials', str(mountcreds), '-o', 'nosuid,nodev', '--init', str(home)], check=True)
                     os.chown(home, account.pw_uid, account.pw_gid)
                     os.chmod(home, 0o700)
                 except BaseException:
-                    subprocess.run(['/bin/umount', '--', str(home)])
+                    if mounted(home):
+                        subprocess.run(['/bin/umount', '--', str(home)])
+                    if not mounted(home):
+                        os.utime(home, ns=(prior.st_atime_ns, prior.st_mtime_ns))
+                        if created:
+                            home.rmdir()
                     raise
                 state['mounted'] = True
             elif not mounted(home):
                 raise RuntimeError('tracked home unexpectedly disappeared')
             state['sessions'].append(args.session)
+            state['last_login'] = time.time()
             save_state(statefile, state)
             try:
                 remember_login(args.username)
@@ -289,4 +359,4 @@ def main():
                 syslog.syslog(syslog.LOG_ERR, 'STQR local login cache: ' + str(error))
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())

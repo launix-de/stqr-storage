@@ -79,7 +79,7 @@ import json,sys
 from pathlib import Path
 root=Path(sys.argv[1]);p=root/'usr/lib/stqr-networkboot/home-template.json'
 x=json.loads(p.read_text())
-assert x=={'uri':'http://storage.internal:7419'}
+assert x=={'uri':'http://storage.internal:7419','sudo':True}
 assert p.stat().st_mode & 0o777 == 0o600
 VERIFY_TEMPLATE
 [ "$(sha256sum /proc/self/fd/8 | cut -d ' ' -f 1)" = "$ORIGINAL_SHA" ]
