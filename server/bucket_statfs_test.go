@@ -9,7 +9,42 @@ import (
 	"time"
 
 	"github.com/launix-de/stqr-storage/client"
+	"github.com/launix-de/stqr-storage/volume"
 )
+
+func TestBucketSpaceIncludesFiniteUserQuotaAcrossBuckets(t *testing.T) {
+	s := testServer(t)
+	addTestVolume(t, s, "account-space-data", "hdd", 16<<20)
+	owner := prefixTestUser(t, s, "account-space", 12<<10)
+	home := prefixCreate(t, s, owner, "account-space-home")
+	other := prefixCreate(t, s, owner, "account-space-other")
+	ctx := context.Background()
+	object := volume.ObjectID{1}
+	for _, b := range []*Bucket{home, other} {
+		if _, err := b.Put(ctx, owner, object, make([]byte, 4<<10), volume.Options{Accepted: true, RequestID: volume.ID(client.NewRequestID())}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	space := func() client.BucketSpace {
+		t.Helper()
+		raw, err := s.executeBucketStatFS(ctx, cowStatFSRequest(home), owner)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cowStatFSResult(t, raw)
+	}
+	got := space()
+	if !got.QuotaLimited || got.Quota != 8<<10 || got.Used != 4<<10 || got.Free != 4<<10 || got.Total != 8<<10 {
+		t.Fatalf("account quota did not cap unlimited home: %+v", got)
+	}
+	if err := other.Delete(ctx, owner, object, volume.Options{Accepted: true, RequestID: volume.ID(client.NewRequestID())}); err != nil {
+		t.Fatal(err)
+	}
+	got = space()
+	if got.Quota != 12<<10 || got.Free != 8<<10 || got.Total != 12<<10 {
+		t.Fatalf("released account bytes did not restore home space: %+v", got)
+	}
+}
 
 func TestBucketSpaceUnlimitedQuotaAndGrant(t *testing.T) {
 	s := testServer(t)
