@@ -378,6 +378,10 @@ the Debian/Ubuntu image. It does not list users or create homes. After a user
 authenticates, PAM checks that account's quota is nonzero and connects to or
 creates its owned `username-home` filesystem bucket using only that account's
 credentials. A same-name bucket owned by another account is rejected.
+The home naming rule lives in the client helper. It reads only its authenticated
+account from the existing HTTP session endpoint, then uses the generic bucket
+connection endpoint to verify the immutable prefix owner. No home-specific
+STQR protocol opcode or server-side home lookup is used.
 
 A local Unix account is created only after successful STQR authentication. Its
 UID/GID derives from the immutable STQR account ID; the helper refuses local

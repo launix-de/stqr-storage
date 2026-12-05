@@ -4,36 +4,116 @@ package client
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 )
 
-type SelfHome struct {
-	ID     ID
-	Name   string
-	Quota  int64
-	Bucket BucketID
-	Exists bool
+type CurrentAccount struct {
+	ID          ID
+	Name        string
+	PrefixQuota int64
 }
 
-// GetSelfHome returns only this authenticated account's identity and owned
-// home. The server rejects disabled quotas and foreign same-name buckets.
-func GetSelfHome(ctx context.Context, endpoint, username, password string) (SelfHome, error) {
-	raw, err := userControlRequest(ctx, endpoint, username, password, UserSelfGet, nil, NewRequestID())
-	if err != nil {
-		return SelfHome{}, err
+// GetCurrentAccount returns only the account authenticated by these credentials.
+// It never enumerates users and creates no browser session cookie.
+func GetCurrentAccount(ctx context.Context, endpoint, username, password string) (CurrentAccount, error) {
+	var account struct {
+		Name  string `json:"username"`
+		ID    string `json:"id"`
+		Quota int64  `json:"prefix_quota"`
 	}
-	d := Decoder{B: raw}
-	info := SelfHome{ID: d.ID(), Name: d.Text(), Quota: int64(d.U64()), Exists: d.Bool()}
-	if info.Exists {
-		info.Bucket = BucketID(d.ID())
+	if _, err := userJSONRequest(ctx, endpoint, username, password, http.MethodGet, "/api/session", "", "", &account); err != nil {
+		return CurrentAccount{}, err
 	}
-	if d.Done() != nil || info.Name != username || info.Quota == 0 || info.Quota < -1 || info.ID == (ID{}) || info.Exists && info.Bucket == (BucketID{}) {
-		return SelfHome{}, ErrProtocol
+	accountID, err := hex.DecodeString(account.ID)
+	if err != nil || len(accountID) != 16 || account.Name != username || account.Quota < -1 {
+		return CurrentAccount{}, ErrProtocol
+	}
+	info := CurrentAccount{Name: account.Name, PrefixQuota: account.Quota}
+	copy(info.ID[:], accountID)
+	if info.ID == (ID{}) {
+		return CurrentAccount{}, ErrProtocol
 	}
 	return info, nil
+}
+
+type BucketIdentity struct {
+	ID          BucketID
+	PrefixOwner ID
+}
+
+// InspectBucket resolves a bucket through the caller's existing ACL and returns
+// its immutable prefix owner. An inaccessible bucket is never reported as absent.
+func InspectBucket(ctx context.Context, endpoint, username, password, selector, format string) (BucketIdentity, error) {
+	var bucket struct {
+		ID    string `json:"bucket"`
+		Owner string `json:"prefix_owner"`
+	}
+	_, err := userJSONRequest(ctx, endpoint, username, password, http.MethodPost, "/api/bucket-connect", selector, format, &bucket)
+	if err != nil {
+		return BucketIdentity{}, err
+	}
+	bucketID, err := hex.DecodeString(bucket.ID)
+	if err != nil || len(bucketID) != 16 {
+		return BucketIdentity{}, ErrProtocol
+	}
+	info := BucketIdentity{}
+	copy(info.ID[:], bucketID)
+	if info.ID == (BucketID{}) {
+		return BucketIdentity{}, ErrProtocol
+	}
+	if bucket.Owner != "" {
+		owner, err := hex.DecodeString(bucket.Owner)
+		if err != nil || len(owner) != 16 {
+			return BucketIdentity{}, ErrProtocol
+		}
+		copy(info.PrefixOwner[:], owner)
+	}
+	return info, nil
+}
+
+func userJSONRequest(ctx context.Context, endpoint, username, password, method, path, bucket, format string, result any) (int, error) {
+	u, err := url.Parse(endpoint)
+	if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.RawPath != "" || (u.Path != "" && u.Path != "/" && u.Path != "/api/ws") {
+		return 0, fmt.Errorf("client: invalid control endpoint")
+	}
+	if u.Scheme == "ws" {
+		u.Scheme = "http"
+	}
+	if u.Scheme != "http" {
+		return 0, fmt.Errorf("client: unsupported control endpoint")
+	}
+	u.Path = path
+	req, err := http.NewRequestWithContext(ctx, method, u.String(), nil)
+	if err != nil {
+		return 0, err
+	}
+	req.SetBasicAuth(username, password)
+	if bucket != "" {
+		req.Header.Set(BucketHeader, bucket)
+		req.Header.Set(FormatHeader, format)
+	}
+	transport := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	response, err := transport.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return response.StatusCode, &StatusError{Status: response.StatusCode, Message: "authenticated request rejected"}
+	}
+	data, err := io.ReadAll(io.LimitReader(response.Body, 4097))
+	if err != nil {
+		return response.StatusCode, err
+	}
+	if len(data) > 4096 || json.Unmarshal(data, result) != nil {
+		return response.StatusCode, ErrProtocol
+	}
+	return response.StatusCode, nil
 }
 
 // CreatePrefixBucket creates a fresh standard-placement bucket using only the

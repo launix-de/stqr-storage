@@ -155,7 +155,7 @@ func (s *Server) Handler() http.Handler {
 			httpError(w, 401, errors.New("authentication required"))
 			return
 		}
-		if p.User.Role != "ADMIN" && r.URL.Path != "/api/ws" && r.URL.Path != "/api/message" && r.URL.Path != "/api/bucket-connect" && r.URL.Path != "/api/bucket-tunnel" {
+		if p.User.Role != "ADMIN" && !(p.User.Role == "USER" && r.URL.Path == "/api/session" && r.Method == http.MethodGet) && r.URL.Path != "/api/ws" && r.URL.Path != "/api/message" && r.URL.Path != "/api/bucket-connect" && r.URL.Path != "/api/bucket-tunnel" {
 			httpError(w, 403, errors.New("administrator required"))
 			return
 		}
@@ -181,14 +181,24 @@ func (s *Server) Handler() http.Handler {
 		case r.URL.Path == "/api/session":
 			switch r.Method {
 			case "GET":
-				if !p.Cookie {
+				if p.User.Role == "USER" && !p.Cookie {
+					writeJSON(w, 200, map[string]any{"username": p.User.Name, "id": p.User.ID, "prefix_quota": p.User.PrefixQuota})
+				} else if !p.Cookie {
 					s.createSession(w, p)
 				} else {
 					writeJSON(w, 200, map[string]any{"username": p.User.Name, "csrf_token": p.CSRF})
 				}
 			case "POST":
+				if p.User.Role != "ADMIN" {
+					httpError(w, 403, errors.New("administrator required"))
+					return
+				}
 				s.createSession(w, p)
 			case "DELETE":
+				if p.User.Role != "ADMIN" {
+					httpError(w, 403, errors.New("administrator required"))
+					return
+				}
 				s.opMu.Lock()
 				actor, _ := parseID(p.User.ID)
 				guard := stripelock.Lock(stripelock.Identity(actor[:]))
