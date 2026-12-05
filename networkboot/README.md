@@ -407,6 +407,18 @@ usual authentication. No host PAM files are changed. The target needs Python 3,
 libpam, the Debian/Ubuntu common PAM layout, and a compatible
 architecture/libc ABI for the host-built helpers.
 
+The root-owned `/etc/security/stqr-home.json` controls `sudo` membership for
+authenticated STQR accounts. The standalone `.deb` defaults to `"sudo": false`;
+set `"sudo": true` to grant all STQR accounts sudo on their next login. An
+allowlist such as `"sudo": {"allow": ["alice"]}` grants only named users; a
+denylist such as `"sudo": {"deny": ["guest"]}` grants all except named users.
+When both lists are present, the denylist wins. The helper records grants it
+made and removes them on a later login if the policy no longer permits them;
+administrator-added group memberships are left alone. The PXE builder writes
+`"sudo": true` into its credential-free guest config. Local Unix accounts,
+including `su` targets, continue through `pam_unix` without an STQR helper
+error.
+
 Boot administration accepts only a numeric loopback STQR control URI because HTTP Basic
 authentication would otherwise reveal the administrator password to anyone able
 to observe the network. For a remote node, use a local encrypted tunnel and

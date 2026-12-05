@@ -44,6 +44,7 @@ class HomeIdentity(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             base = Path(temporary)
             run, identities, users = (base / name for name in ('run', 'identities', 'users'))
+            sudo_grants = identities / '.sudo-grants'
             run.mkdir()
             accounts, groups, commands = {}, {}, []
             uid = 0x52345678
@@ -61,17 +62,22 @@ class HomeIdentity(unittest.TestCase):
                 for group in groups.values():
                     if group.gr_gid == number: return group
                 raise KeyError(number)
+            groups['sudo'] = SimpleNamespace(gr_name='sudo', gr_gid=27, gr_mem=[])
             def command(argv, check):
                 commands.append(argv[0])
                 if argv[0].endswith('groupadd'):
                     groups[argv[-1]] = SimpleNamespace(gr_name=argv[-1], gr_gid=int(argv[2]))
+                elif argv[0].endswith('usermod'):
+                    groups['sudo'].gr_mem.append(argv[-1])
+                elif argv[0].endswith('gpasswd'):
+                    groups['sudo'].gr_mem.remove(argv[-2])
                 else:
                     accounts[argv[-1]] = SimpleNamespace(pw_name=argv[-1], pw_uid=int(argv[2]), pw_gid=int(argv[4]), pw_dir=argv[7])
             original_lstat = Path.lstat
             def lstat(path):
                 result = original_lstat(path)
-                return SimpleNamespace(st_mode=result.st_mode, st_uid=0, st_gid=result.st_gid) if path == identities else result
-            with patch.object(helper, 'RUN', run), patch.object(helper, 'IDENTITIES', identities), patch.object(helper, 'ACCOUNTS_SERVICE_USERS', users), patch.object(helper.pwd, 'getpwnam', side_effect=get_name), patch.object(helper.pwd, 'getpwuid', side_effect=get_uid), patch.object(helper.grp, 'getgrnam', side_effect=get_group), patch.object(helper.grp, 'getgrgid', side_effect=get_gid), patch.object(helper.subprocess, 'run', side_effect=command), patch.object(helper, 'trusted', side_effect=lambda path: json.loads(path.read_text())), patch.object(Path, 'lstat', lstat):
+                return SimpleNamespace(st_mode=result.st_mode, st_uid=0, st_gid=result.st_gid) if path in (identities, sudo_grants) else result
+            with patch.object(helper, 'RUN', run), patch.object(helper, 'IDENTITIES', identities), patch.object(helper, 'SUDO_GRANTS', sudo_grants), patch.object(helper, 'ACCOUNTS_SERVICE_USERS', users), patch.object(helper.pwd, 'getpwnam', side_effect=get_name), patch.object(helper.pwd, 'getpwuid', side_effect=get_uid), patch.object(helper.grp, 'getgrnam', side_effect=get_group), patch.object(helper.grp, 'getgrgid', side_effect=get_gid), patch.object(helper.subprocess, 'run', side_effect=command), patch.object(helper, 'trusted', side_effect=lambda path: json.loads(path.read_text())), patch.object(Path, 'lstat', lstat):
                 identity = '12345678' + '00' * 12
                 account = helper.ensure_account('alice', identity)
                 self.assertEqual(account.pw_uid, uid)
@@ -79,11 +85,48 @@ class HomeIdentity(unittest.TestCase):
                 self.assertEqual((users / 'alice').read_text(), '[User]\nSystemAccount=true\n')
                 helper.ensure_account('alice', identity)
                 self.assertEqual(len(commands), 2)
+                helper.ensure_account('alice', identity, sudo=True)
+                self.assertEqual(commands[-1], '/usr/sbin/usermod')
+                helper.ensure_account('alice', identity, sudo=True)
+                self.assertEqual(len(commands), 3)
+                helper.ensure_account('alice', identity, sudo=False)
+                self.assertEqual(commands[-1], '/usr/bin/gpasswd')
+                self.assertFalse((sudo_grants / 'alice').exists())
+                groups['sudo'].gr_mem.append('alice')
+                before_admin_grant = len(commands)
+                helper.ensure_account('alice', identity, sudo=False)
+                self.assertEqual(len(commands), before_admin_grant)
+                self.assertIn('alice', groups['sudo'].gr_mem)
                 with self.assertRaisesRegex(RuntimeError, 'another STQR account'):
                     helper.ensure_account('alice', '12345679' + '00' * 12)
                 accounts['local'] = SimpleNamespace(pw_name='local', pw_uid=1000, pw_gid=1000, pw_dir='/home/local')
                 with self.assertRaisesRegex(RuntimeError, 'existing Unix account'):
                     helper.ensure_account('local', 'abcdef00' + '00' * 12)
+
+    def test_sudo_policy_boolean_allow_and_deny(self):
+        self.assertTrue(helper.sudo_allowed(True, 'alice'))
+        self.assertFalse(helper.sudo_allowed(False, 'alice'))
+        self.assertTrue(helper.sudo_allowed({'allow': ['alice']}, 'alice'))
+        self.assertFalse(helper.sudo_allowed({'allow': ['alice']}, 'bob'))
+        self.assertTrue(helper.sudo_allowed({'deny': ['bob']}, 'alice'))
+        self.assertFalse(helper.sudo_allowed({'deny': ['bob']}, 'bob'))
+        self.assertFalse(helper.sudo_allowed({'allow': ['alice'], 'deny': ['alice']}, 'alice'))
+        for invalid in ('true', {}, {'allow': 'alice'}, {'deny': ['../alice']}, {'all': True}):
+            with self.assertRaises(ValueError):
+                helper.sudo_allowed(invalid, 'alice')
+
+    def test_existing_unmanaged_unix_name_is_left_to_local_pam(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            identities = Path(temporary)
+            def lookup(name):
+                if name != 'local':
+                    raise KeyError(name)
+                return SimpleNamespace(pw_name=name)
+            with patch.object(helper, 'IDENTITIES', identities), patch.object(helper.pwd, 'getpwnam', side_effect=lookup):
+                self.assertTrue(helper.unmanaged_local_account('local'))
+                self.assertFalse(helper.unmanaged_local_account('new'))
+                (identities / 'local').write_text('{}')
+                self.assertFalse(helper.unmanaged_local_account('local'))
 
 if __name__ == '__main__':
     unittest.main()

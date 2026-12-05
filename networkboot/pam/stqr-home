@@ -12,6 +12,7 @@ import pwd
 import re
 import stat
 import subprocess
+import sys
 import syslog
 import tempfile
 import time
@@ -20,6 +21,7 @@ from urllib.parse import urlsplit
 RUN = Path('/run/stqr-home')
 CONFIG = Path('/etc/security/stqr-home.json')
 IDENTITIES = Path('/var/lib/stqr-login')
+SUDO_GRANTS = IDENTITIES / '.sudo-grants'
 LEGACY_PENDING = IDENTITIES / 'legacy-pending'
 ACCOUNTS_SERVICE_USERS = Path('/var/lib/AccountsService/users')
 RECENT = IDENTITIES / 'recent'
@@ -78,7 +80,51 @@ def expire_logins():
             account_listing(path.name, False)
             path.unlink()
 
-def ensure_account(name, identity):
+def sudo_allowed(policy, name):
+    if isinstance(policy, bool):
+        return policy
+    if not isinstance(policy, dict) or not policy or set(policy) - {'allow', 'deny'}:
+        raise ValueError('sudo must be true, false, or an allow/deny list')
+    for users in policy.values():
+        if (not isinstance(users, list) or
+                any(not isinstance(user, str) or not re.fullmatch(r'[a-zA-Z_][a-zA-Z0-9_.-]{0,31}', user) for user in users)):
+            raise ValueError('sudo allow/deny entries must be Unix usernames')
+    return ('allow' not in policy or name in policy['allow']) and name not in policy.get('deny', [])
+
+def sync_sudo(name, identity, allowed):
+    """Reconcile only sudo membership previously granted by this helper."""
+    marker = SUDO_GRANTS / name
+    if not allowed and not SUDO_GRANTS.exists():
+        return
+    SUDO_GRANTS.mkdir(mode=0o700, exist_ok=True)
+    directory = SUDO_GRANTS.lstat()
+    if not stat.S_ISDIR(directory.st_mode) or directory.st_uid != 0 or directory.st_mode & 0o077:
+        raise RuntimeError('unsafe sudo grant directory')
+    if marker.is_symlink():
+        raise RuntimeError('unsafe sudo grant marker')
+    marked = marker.exists()
+    if marked and trusted(marker) != {'id': identity}:
+        raise RuntimeError('sudo grant belongs to another STQR identity')
+    group = grp.getgrnam('sudo')
+    member = name in group.gr_mem
+    if allowed:
+        if not member:
+            if not marked:
+                save_state(marker, {'id': identity})
+            subprocess.run(['/usr/sbin/usermod', '-aG', 'sudo', name], check=True)
+    elif marked:
+        if member:
+            subprocess.run(['/usr/bin/gpasswd', '-d', name, 'sudo'], check=True)
+        marker.unlink()
+
+def unmanaged_local_account(name):
+    try:
+        pwd.getpwnam(name)
+    except KeyError:
+        return False
+    return not (IDENTITIES / name).exists()
+
+def ensure_account(name, identity, sudo=False):
     """Install only an authenticated identity; never adopt a local account."""
     uid = 0x40000000 | (int(identity[:8], 16) & 0x3fffffff)
     IDENTITIES.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -136,6 +182,7 @@ def ensure_account(name, identity):
             account = pwd.getpwnam(name)
         if account.pw_uid != uid or account.pw_gid != uid or account.pw_dir != '/home/' + name:
             raise RuntimeError('Unix account identity changed')
+        sync_sudo(name, identity, sudo)
         if not (RECENT / name).exists():
             account_listing(name, False)
         return account
@@ -183,8 +230,12 @@ def main():
     if not stat.S_ISDIR(parent.st_mode) or parent.st_uid != 0 or parent.st_mode & 0o022:
         p.error('/home must be a root-owned directory, not writable by other users')
     config = trusted(CONFIG)
-    if set(config) != {'uri'} or not isinstance(config['uri'], str):
-        p.error('configuration must contain only the STQR node URI')
+    if not isinstance(config, dict) or set(config) - {'uri', 'sudo'} or 'uri' not in config or not isinstance(config['uri'], str):
+        p.error('configuration must contain the STQR node URI and optional sudo policy')
+    try:
+        sudo = sudo_allowed(config.get('sudo', False), args.username)
+    except ValueError as error:
+        p.error(str(error))
     uri = config['uri']
     endpoint = urlsplit(uri)
     if (endpoint.scheme != 'http' or not endpoint.hostname or endpoint.username or
@@ -229,13 +280,8 @@ def main():
         raise RuntimeError('legacy home requires explicit data migration before login')
     # Do not forward a local account's password to STQR. Only a previously
     # managed identity or a genuinely new Unix name may use remote login.
-    try:
-        pwd.getpwnam(args.username)
-    except KeyError:
-        pass
-    else:
-        if not (IDENTITIES / args.username).exists():
-            raise RuntimeError('existing local account is not managed by STQR')
+    if unmanaged_local_account(args.username):
+        return 77  # PAM_IGNORE: let pam_unix authenticate the local user.
     password = os.read(0, 4097).decode()
     if not password or len(password) > 4096 or '\n' in password or '\x00' in password:
         p.error('a password of at most 4096 bytes is required on stdin')
@@ -250,7 +296,7 @@ def main():
         info = json.loads(result.stdout)
         if info.get('name') != args.username or not re.fullmatch('[0-9a-f]{32}', info.get('id', '')) or not re.fullmatch('[0-9a-f]{32}', info.get('bucket', '')):
             raise RuntimeError('invalid authenticated home identity')
-        account = ensure_account(args.username, info['id'])
+        account = ensure_account(args.username, info['id'], sudo)
         if args.action == 'check':
             return
         lock = os.open(RUN / f'{account.pw_uid}.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
@@ -289,4 +335,4 @@ def main():
                 syslog.syslog(syslog.LOG_ERR, 'STQR local login cache: ' + str(error))
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())
