@@ -116,9 +116,9 @@ def install(root, plan, server=None, persist=False):
         raise ValueError('unsupported PAM layout: common-auth/common-session required')
     # A successful STQR login creates only that user's hidden local identity.
     # Local accounts continue through pam_unix. Managed accounts have a locked
-    # Unix password, so a failed STQR login cannot fall back to local auth.
+    # Unix password has an unknown random value. Failed managed logins stop here.
     write(auth, managed(auth.read_text(), [
-        'auth [success=done default=ignore] /usr/lib/stqr-networkboot/pam_stqr.so']), 0o644, persist)
+        'auth [success=done ignore=ignore default=die] /usr/lib/stqr-networkboot/pam_stqr.so']), 0o644, persist)
     write(session, managed(session.read_text(), [
         'session [success=ok cred_unavail=ignore default=bad] /usr/lib/stqr-networkboot/pam_stqr.so']), 0o644, persist)
     config = {'uri': urlunsplit(uri), 'sudo': True}

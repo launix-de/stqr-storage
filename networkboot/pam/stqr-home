@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import pwd
 import re
+import secrets
 import stat
 import subprocess
 import sys
@@ -25,6 +26,7 @@ SUDO_GRANTS = IDENTITIES / '.sudo-grants'
 LEGACY_PENDING = IDENTITIES / 'legacy-pending'
 ACCOUNTS_SERVICE_USERS = Path('/var/lib/AccountsService/users')
 HOMES = Path('/home')
+SHADOW = Path('/etc/shadow')
 LOGIN_CACHE_SECONDS = 365 * 24 * 60 * 60
 
 def account_listing(name, visible):
@@ -92,6 +94,31 @@ def remember_login(name):
     """AccountsService is a derived view; the empty mountpoint is the cache."""
     account_listing(name, True)
 
+def ensure_login_shadow(name):
+    """Keep the Unix account visible without creating a usable local password."""
+    with SHADOW.open() as stream:
+        password = next((line.split(':', 2)[1] for line in stream if line.startswith(name + ':')), None)
+    if password is None:
+        raise RuntimeError('missing Unix shadow entry for STQR account')
+    # Only repair accounts created by our earlier useradd -p '!'. An
+    # administrator's later account lock must remain in force.
+    if password != '!':
+        return
+    secret = secrets.token_urlsafe(48)
+    encoded = subprocess.run(['/usr/bin/openssl', 'passwd', '-6', '-stdin'],
+                             input=secret + '\n', capture_output=True, text=True, check=True).stdout.strip()
+    if not encoded.startswith('$6$') or '\n' in encoded or len(encoded) > 256:
+        raise RuntimeError('invalid generated Unix password hash')
+    subprocess.run(['/usr/sbin/chpasswd', '--encrypted'],
+                   input=name + ':' + encoded + '\n', text=True, check=True)
+
+def ensure_home_metadata(home, uid, gid):
+    current = home.stat()
+    if current.st_uid != uid or current.st_gid != gid:
+        os.chown(home, uid, gid)
+    if stat.S_IMODE(current.st_mode) != 0o700:
+        os.chmod(home, 0o700)
+
 def expire_logins():
     """Rebuild the login list from authenticated identities and empty homes."""
     if not IDENTITIES.exists():
@@ -124,6 +151,8 @@ def expire_logins():
                                    mountpoint.st_mtime >= cutoff and not any(home.iterdir()))
                 except OSError:
                     visible = False
+                if visible:
+                    ensure_login_shadow(path.name)
                 account_listing(path.name, visible)
             except (OSError, ValueError, RuntimeError, KeyError):
                 continue
@@ -246,6 +275,7 @@ def ensure_account(name, identity, sudo=False):
             account = pwd.getpwnam(name)
         if account.pw_uid != uid or account.pw_gid != uid or account.pw_dir != '/home/' + name:
             raise RuntimeError('Unix account identity changed')
+        ensure_login_shadow(name)
         sync_sudo(name, identity, sudo)
         return account
 
@@ -386,8 +416,7 @@ def main():
                 try:
                     subprocess.run([str(mount), '--uri', uri, '--bucket', info['bucket'],
                         '--credentials', str(mountcreds), '-o', 'nosuid,nodev', '--init', str(home)], check=True)
-                    os.chown(home, account.pw_uid, account.pw_gid)
-                    os.chmod(home, 0o700)
+                    ensure_home_metadata(home, account.pw_uid, account.pw_gid)
                 except BaseException:
                     if mounted(home):
                         subprocess.run(['/bin/umount', '--', str(home)])

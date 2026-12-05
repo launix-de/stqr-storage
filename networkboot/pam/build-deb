@@ -61,9 +61,9 @@ Default: yes
 Priority: 1024
 Auth-Type: Primary
 Auth:
-\t[success=end default=ignore]\tpam_stqr.so
+\t[success=end ignore=ignore default=die]\tpam_stqr.so
 Auth-Initial:
-\t[success=end default=ignore]\tpam_stqr.so
+\t[success=end ignore=ignore default=die]\tpam_stqr.so
 Session-Type: Additional
 Session:
 \t[success=ok cred_unavail=ignore default=bad]\tpam_stqr.so
@@ -106,7 +106,7 @@ CLEAN="true"
 Version: {version}
 Architecture: {arch}
 Maintainer: STQR project <noreply@stqr.local>
-Depends: python3, libpam0g, libpam-runtime, dkms, make, gcc, kmod, util-linux
+Depends: python3, libpam0g, libpam-runtime, dkms, make, gcc, kmod, util-linux, openssl, passwd
 Description: STQR authenticated PAM homes with DKMS kernel filesystem
  Installs the STQR PAM login helper, userland client and kstqr source.
  The kernel module is built for the running kernel by DKMS on installation.
@@ -152,6 +152,7 @@ pam-auth-update --package --enable stqr
 if [ -d /run/systemd/system ]; then
     systemctl daemon-reload
     systemctl enable --now stqr-login-cache.timer
+    systemctl start stqr-login-cache.service
 fi
 '''
         put(stage, '/DEBIAN/postinst', text=postinst, mode=0o755)
