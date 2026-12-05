@@ -108,15 +108,19 @@ Description: STQR authenticated PAM homes with DKMS kernel filesystem
 set -e
 [ "$1" = configure ] || exit 0
 kernel=$(uname -r)
-if [ ! -f "/lib/modules/$kernel/build/Makefile" ]; then
-    echo "stqr-pam-kstqr: install matching headers for $kernel before configuring this package" >&2
-    exit 1
+if ! dkms status -m stqr-kstqr -v '{version}' -k "$kernel" | grep -Eq ':[[:space:]]*installed([[:space:](]|$)'; then
+    if [ ! -f "/lib/modules/$kernel/build/Makefile" ]; then
+        echo "stqr-pam-kstqr: install matching headers for $kernel before configuring this package" >&2
+        exit 1
+    fi
+    if [ ! -e "/var/lib/dkms/stqr-kstqr/{version}/source" ]; then
+        dkms add -m stqr-kstqr -v '{version}'
+    fi
+    if ! dkms status -m stqr-kstqr -v '{version}' -k "$kernel" | grep -Eq ':[[:space:]]*built([[:space:](]|$)'; then
+        dkms build -m stqr-kstqr -v '{version}' -k "$kernel"
+    fi
+    dkms install -m stqr-kstqr -v '{version}' -k "$kernel"
 fi
-if [ ! -e "/var/lib/dkms/stqr-kstqr/{version}/source" ]; then
-    dkms add -m stqr-kstqr -v '{version}'
-fi
-dkms build -m stqr-kstqr -v '{version}' -k "$kernel"
-dkms install -m stqr-kstqr -v '{version}' -k "$kernel"
 modprobe kstqr
 pam-auth-update --package --enable stqr
 if [ -d /run/systemd/system ]; then

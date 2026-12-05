@@ -215,6 +215,9 @@ jobs:
           cache-dependency-path: '**/go.sum'
       - run: sudo apt-get update && sudo apt-get install -y build-essential libpam0g-dev linux-headers-generic dkms
       - run: make -C networkboot pam-deb
+      - name: Verify the Debian configure hook can be retried
+        shell: bash
+        run: python3 networkboot/tests/check_deb_postinst.py "$(find networkboot/bin -maxdepth 1 -name 'stqr-pam-kstqr_*.deb' -print -quit)"
       - name: Build the packaged kernel source with DKMS against Ubuntu 6.8
         shell: bash
         run: |
