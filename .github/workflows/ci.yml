@@ -215,6 +215,9 @@ jobs:
           cache-dependency-path: '**/go.sum'
       - run: sudo apt-get update && sudo apt-get install -y build-essential libpam0g-dev linux-headers-generic dkms
       - run: make -C networkboot pam-deb
+      - name: Verify the Debian configure hook can be retried
+        shell: bash
+        run: python3 networkboot/tests/check_deb_postinst.py "$(find networkboot/bin -maxdepth 1 -name 'stqr-pam-kstqr_*.deb' -print -quit)"
       - name: Build the packaged kernel source with DKMS against Ubuntu 6.8
         shell: bash
         run: |
@@ -229,6 +232,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/stqr-dkms"
           dkms add -m stqr-kstqr -v "$version" --dkmstree "$RUNNER_TEMP/stqr-dkms" --sourcetree "$RUNNER_TEMP/stqr-package/usr/src"
           dkms build -m stqr-kstqr -v "$version" -k "$kernel" --dkmstree "$RUNNER_TEMP/stqr-dkms" --sourcetree "$RUNNER_TEMP/stqr-package/usr/src"
+          test "$(modinfo -F version "$RUNNER_TEMP/stqr-dkms/stqr-kstqr/$version/$kernel/x86_64/module/kstqr.ko")" = "${version%%+*}"
 
   windows:
     name: Windows / native callbacks and setup
