@@ -23,7 +23,7 @@ class PAM(unittest.TestCase):
                 *cflags, '-DHELPER="' + str(helper) + '"', '-o', str(module), str(ROOT / 'pam/pam_stqr.c'), '-l:libpam.so.0'], check=True)
             for service in ('stqr-test', 'sudo', 'sudo-i'):
                 (d / service).write_text(f'auth required {module}\nsession required {module}\n')
-            (d / 'local-test').write_text(f'auth [success=done default=ignore] {module}\nauth required pam_permit.so\nsession [success=ok cred_unavail=ignore default=bad] {module}\nsession required pam_permit.so\n')
+            (d / 'local-test').write_text(f'auth [success=done ignore=ignore default=die] {module}\nauth required pam_permit.so\nsession [success=ok cred_unavail=ignore default=bad] {module}\nsession required pam_permit.so\n')
             harness = d / 'test.c'
             harness.write_text(r'''
 #define _GNU_SOURCE
@@ -51,6 +51,7 @@ int main(int argc,char **argv){
             self.assertNotEqual(subprocess.run([str(exe), str(d), 'test-password', '--help']).returncode, 0)
             self.assertNotIn('password', (d / 'actions').read_text())
             self.assertEqual(subprocess.run([str(exe), str(d), 'local-password', 'local-user', 'local-test']).returncode, 0)
+            self.assertNotEqual(subprocess.run([str(exe), str(d), 'wrong-password', 'test-user', 'local-test']).returncode, 0)
             for service in ('sudo', 'sudo-i'):
                 (d / 'actions').unlink(missing_ok=True)
                 self.assertEqual(subprocess.run([str(exe), str(d), 'test-password', 'test-user', service]).returncode, 0)

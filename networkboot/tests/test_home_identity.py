@@ -2,6 +2,7 @@ import importlib.machinery
 import importlib.util
 import json
 from pathlib import Path
+import stat
 from types import SimpleNamespace
 import tempfile
 import unittest
@@ -45,7 +46,7 @@ class HomeIdentity(unittest.TestCase):
                 return iter(()) if path == home else original_iterdir(path)
             account = SimpleNamespace(pw_uid=1234, pw_dir=str(home))
             notifications = []
-            with patch.object(helper, 'IDENTITIES', identities), patch.object(helper, 'HOMES', homes), patch.object(helper, 'ACCOUNTS_SERVICE_USERS', users), patch.object(helper.pwd, 'getpwnam', return_value=account), patch.object(helper, 'mounted', return_value=False), patch.object(Path, 'lstat', lstat), patch.object(Path, 'iterdir', iterdir), patch.object(helper, 'notify_accountsservice', side_effect=lambda name, visible: notifications.append((name, visible))):
+            with patch.object(helper, 'IDENTITIES', identities), patch.object(helper, 'HOMES', homes), patch.object(helper, 'ACCOUNTS_SERVICE_USERS', users), patch.object(helper.pwd, 'getpwnam', return_value=account), patch.object(helper, 'mounted', return_value=False), patch.object(Path, 'lstat', lstat), patch.object(Path, 'iterdir', iterdir), patch.object(helper, 'notify_accountsservice', side_effect=lambda name, visible: notifications.append((name, visible))), patch.object(helper, 'ensure_login_shadow') as unlock:
                 with patch.object(helper.time, 'time', return_value=start + helper.LOGIN_CACHE_SECONDS - 1):
                     helper.expire_logins()
                 self.assertEqual((users / 'alice').read_text(), '[User]\nSystemAccount=false\n')
@@ -55,6 +56,7 @@ class HomeIdentity(unittest.TestCase):
                 self.assertEqual((users / 'alice').read_text(), '[User]\nSystemAccount=true\n')
                 self.assertTrue(identity.exists())
                 self.assertEqual(notifications, [('alice', True), ('alice', False)])
+                unlock.assert_called_once_with('alice')
 
     def test_account_listing_preserves_other_accountsservice_settings(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -111,7 +113,7 @@ class HomeIdentity(unittest.TestCase):
             def lstat(path):
                 result = original_lstat(path)
                 return SimpleNamespace(st_mode=result.st_mode, st_uid=0, st_gid=result.st_gid) if path in (identities, sudo_grants) else result
-            with patch.object(helper, 'RUN', run), patch.object(helper, 'IDENTITIES', identities), patch.object(helper, 'SUDO_GRANTS', sudo_grants), patch.object(helper, 'ACCOUNTS_SERVICE_USERS', users), patch.object(helper.pwd, 'getpwnam', side_effect=get_name), patch.object(helper.pwd, 'getpwuid', side_effect=get_uid), patch.object(helper.grp, 'getgrnam', side_effect=get_group), patch.object(helper.grp, 'getgrgid', side_effect=get_gid), patch.object(helper.subprocess, 'run', side_effect=command), patch.object(helper, 'notify_accountsservice'), patch.object(helper, 'trusted', side_effect=lambda path: json.loads(path.read_text())), patch.object(Path, 'lstat', lstat):
+            with patch.object(helper, 'RUN', run), patch.object(helper, 'IDENTITIES', identities), patch.object(helper, 'SUDO_GRANTS', sudo_grants), patch.object(helper, 'ACCOUNTS_SERVICE_USERS', users), patch.object(helper.pwd, 'getpwnam', side_effect=get_name), patch.object(helper.pwd, 'getpwuid', side_effect=get_uid), patch.object(helper.grp, 'getgrnam', side_effect=get_group), patch.object(helper.grp, 'getgrgid', side_effect=get_gid), patch.object(helper.subprocess, 'run', side_effect=command), patch.object(helper, 'notify_accountsservice'), patch.object(helper, 'ensure_login_shadow'), patch.object(helper, 'trusted', side_effect=lambda path: json.loads(path.read_text())), patch.object(Path, 'lstat', lstat):
                 identity = '12345678' + '00' * 12
                 account = helper.ensure_account('alice', identity)
                 self.assertEqual(account.pw_uid, uid)
@@ -161,6 +163,28 @@ class HomeIdentity(unittest.TestCase):
                 self.assertFalse(helper.unmanaged_local_account('new'))
                 (identities / 'local').write_text('{}')
                 self.assertFalse(helper.unmanaged_local_account('local'))
+
+    def test_existing_home_metadata_does_not_repeat_remote_writes(self):
+        home = SimpleNamespace(stat=lambda: SimpleNamespace(st_uid=42, st_gid=43, st_mode=stat.S_IFDIR | 0o700))
+        with patch.object(helper.os, 'chown') as chown, patch.object(helper.os, 'chmod') as chmod:
+            helper.ensure_home_metadata(home, 42, 43)
+            chown.assert_not_called()
+            chmod.assert_not_called()
+
+    def test_locked_shadow_gets_unknown_password_and_unlocked_entry_is_unchanged(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            shadow = Path(temporary) / 'shadow'
+            shadow.write_text('alice:!:19000:0:99999:7:::\n')
+            with patch.object(helper, 'SHADOW', shadow), patch.object(helper.secrets, 'token_urlsafe', return_value='unknown-secret'), patch.object(helper.subprocess, 'run') as run:
+                run.side_effect = [SimpleNamespace(stdout='$6$salt$hash\n'), SimpleNamespace(returncode=0)]
+                helper.ensure_login_shadow('alice')
+                self.assertEqual(run.call_args_list[0].args[0], ['/usr/bin/openssl', 'passwd', '-6', '-stdin'])
+                self.assertEqual(run.call_args_list[1].args[0], ['/usr/sbin/chpasswd', '--encrypted'])
+                self.assertEqual(run.call_args_list[1].kwargs['input'], 'alice:$6$salt$hash\n')
+                shadow.write_text('alice:$6$salt$hash:19000:0:99999:7:::\n')
+                run.reset_mock()
+                helper.ensure_login_shadow('alice')
+                run.assert_not_called()
 
 if __name__ == '__main__':
     unittest.main()
