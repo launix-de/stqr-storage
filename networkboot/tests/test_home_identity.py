@@ -44,7 +44,8 @@ class HomeIdentity(unittest.TestCase):
             def iterdir(path):
                 return iter(()) if path == home else original_iterdir(path)
             account = SimpleNamespace(pw_uid=1234, pw_dir=str(home))
-            with patch.object(helper, 'IDENTITIES', identities), patch.object(helper, 'HOMES', homes), patch.object(helper, 'ACCOUNTS_SERVICE_USERS', users), patch.object(helper.pwd, 'getpwnam', return_value=account), patch.object(helper, 'mounted', return_value=False), patch.object(Path, 'lstat', lstat), patch.object(Path, 'iterdir', iterdir):
+            notifications = []
+            with patch.object(helper, 'IDENTITIES', identities), patch.object(helper, 'HOMES', homes), patch.object(helper, 'ACCOUNTS_SERVICE_USERS', users), patch.object(helper.pwd, 'getpwnam', return_value=account), patch.object(helper, 'mounted', return_value=False), patch.object(Path, 'lstat', lstat), patch.object(Path, 'iterdir', iterdir), patch.object(helper, 'notify_accountsservice', side_effect=lambda name, visible: notifications.append((name, visible))):
                 with patch.object(helper.time, 'time', return_value=start + helper.LOGIN_CACHE_SECONDS - 1):
                     helper.expire_logins()
                 self.assertEqual((users / 'alice').read_text(), '[User]\nSystemAccount=false\n')
@@ -53,6 +54,25 @@ class HomeIdentity(unittest.TestCase):
                     helper.expire_logins()
                 self.assertEqual((users / 'alice').read_text(), '[User]\nSystemAccount=true\n')
                 self.assertTrue(identity.exists())
+                self.assertEqual(notifications, [('alice', True), ('alice', False)])
+
+    def test_account_listing_preserves_other_accountsservice_settings(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            users = Path(temporary)
+            account = users / 'alice'
+            account.write_text('[User]\nLanguage=de_DE\nSystemAccount=true\n[InputSource0]\nxkb=de\n')
+            notifications = []
+            with patch.object(helper, 'ACCOUNTS_SERVICE_USERS', users), patch.object(helper, 'notify_accountsservice', side_effect=lambda name, visible: notifications.append((name, visible))):
+                helper.account_listing('alice', True)
+                self.assertEqual(account.read_text(), '[User]\nLanguage=de_DE\nSystemAccount=false\n[InputSource0]\nxkb=de\n')
+            self.assertEqual(notifications, [('alice', True)])
+
+    def test_accountsservice_is_notified_for_cache_changes(self):
+        with patch.object(helper.subprocess, 'run', return_value=SimpleNamespace(returncode=0)) as run:
+            helper.notify_accountsservice('alice', True)
+            self.assertEqual(run.call_args.args[0][-3:], ['CacheUser', 's', 'alice'])
+            helper.notify_accountsservice('alice', False)
+            self.assertEqual(run.call_args.args[0][-3:], ['UncacheUser', 's', 'alice'])
 
     def test_only_authenticated_immutable_identity_is_adopted(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -91,7 +111,7 @@ class HomeIdentity(unittest.TestCase):
             def lstat(path):
                 result = original_lstat(path)
                 return SimpleNamespace(st_mode=result.st_mode, st_uid=0, st_gid=result.st_gid) if path in (identities, sudo_grants) else result
-            with patch.object(helper, 'RUN', run), patch.object(helper, 'IDENTITIES', identities), patch.object(helper, 'SUDO_GRANTS', sudo_grants), patch.object(helper, 'ACCOUNTS_SERVICE_USERS', users), patch.object(helper.pwd, 'getpwnam', side_effect=get_name), patch.object(helper.pwd, 'getpwuid', side_effect=get_uid), patch.object(helper.grp, 'getgrnam', side_effect=get_group), patch.object(helper.grp, 'getgrgid', side_effect=get_gid), patch.object(helper.subprocess, 'run', side_effect=command), patch.object(helper, 'trusted', side_effect=lambda path: json.loads(path.read_text())), patch.object(Path, 'lstat', lstat):
+            with patch.object(helper, 'RUN', run), patch.object(helper, 'IDENTITIES', identities), patch.object(helper, 'SUDO_GRANTS', sudo_grants), patch.object(helper, 'ACCOUNTS_SERVICE_USERS', users), patch.object(helper.pwd, 'getpwnam', side_effect=get_name), patch.object(helper.pwd, 'getpwuid', side_effect=get_uid), patch.object(helper.grp, 'getgrnam', side_effect=get_group), patch.object(helper.grp, 'getgrgid', side_effect=get_gid), patch.object(helper.subprocess, 'run', side_effect=command), patch.object(helper, 'notify_accountsservice'), patch.object(helper, 'trusted', side_effect=lambda path: json.loads(path.read_text())), patch.object(Path, 'lstat', lstat):
                 identity = '12345678' + '00' * 12
                 account = helper.ensure_account('alice', identity)
                 self.assertEqual(account.pw_uid, uid)
