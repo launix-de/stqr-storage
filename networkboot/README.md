@@ -386,12 +386,13 @@ STQR protocol opcode or server-side home lookup is used.
 A local Unix account is created only after successful STQR authentication. Its
 UID/GID derives from the immutable STQR account ID; the helper refuses local
 identity collisions and username reuse by another STQR ID. Its Unix password
-is locked. After a successful STQR session opens, this PC remembers only the
-username and last login time in a root-owned local cache. AccountsService then
-shows that name on the graphical login screen. A daily local timer hides names
-after 365 days without a successful login; the immutable local UID mapping
-remains so a later login cannot adopt a different STQR account. Existing STQR
-users appear after their next successful login with this package. The package
+is locked. After a successful STQR session opens, the empty root-owned
+`/home/username` mountpoint and its modification time are the local login
+cache. AccountsService shows names derived from those mountpoints on the
+graphical login screen. A daily local timer hides names after 365 days without
+a successful login; the immutable local UID mapping remains so a later login
+cannot adopt a different STQR account. Existing STQR users appear after their
+next successful login with this package. The package
 never queries a server user list and contains no administrator credentials.
 When upgrading an image with the old `username_home` buckets, the installer
 removes the old prelisted Unix accounts and marks their homes as pending. Those

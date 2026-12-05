@@ -7,7 +7,7 @@ PREFIX ?= /usr
 PAM_MODULE_DIR ?= $(PREFIX)/lib/$(shell $(CC) -dumpmachine)/security
 DESTDIR ?=
 .PHONY: all pam pam-binaries pam-deb check clean install install-pam install-pam-files
-PAM_DEB_VERSION ?= 0.1.4+git$(shell git rev-parse --short HEAD)
+PAM_DEB_VERSION ?= 0.1.5+git$(shell git rev-parse --short HEAD)
 all: pam
 	mkdir -p bin
 	CGO_ENABLED=0 $(GO) build -buildvcs=false -o bin/stqr-bootctl ./cmd/stqr-bootctl
