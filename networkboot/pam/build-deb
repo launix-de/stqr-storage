@@ -142,6 +142,11 @@ if [ "$(modinfo -F version -k "$kernel" kstqr 2>/dev/null || true)" != '{module_
     echo 'stqr-pam-kstqr: DKMS did not activate the packaged kstqr module' >&2
     exit 1
 fi
+module_count=$(find "/lib/modules/$kernel" -type f -name 'kstqr.ko*' | wc -l)
+if [ "$module_count" -ne 1 ]; then
+    echo "stqr-pam-kstqr: expected one kstqr module for $kernel, found $module_count" >&2
+    exit 1
+fi
 modprobe kstqr
 pam-auth-update --package --enable stqr
 if [ -d /run/systemd/system ]; then
