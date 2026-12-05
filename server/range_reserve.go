@@ -147,11 +147,17 @@ func (r *rangeManager) releaseReserveLocked(t *rangeTxn) error {
 			total = addCapacity(total, other.remaining)
 		}
 	}
-	store, err := r.destination(t.plan)
-	if err != nil {
-		return err
-	}
 	r.publishQuotaImportsLocked()
+	// An abort can complete after the bucket is durably deleted. Releasing a
+	// reservation needs only the target volume bound in the accepted plan;
+	// destination() would recheck a bucket policy that no longer exists.
+	r.server.mu.RLock()
+	managed := r.server.volumes[t.plan.Volume.String()]
+	r.server.mu.RUnlock()
+	if managed == nil {
+		return nil // No local volume remains to hold this reservation.
+	}
+	store := managed.store
 	if err := store.SetInFlightReserve(total); err != nil {
 		return err
 	}

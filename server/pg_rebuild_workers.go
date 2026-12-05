@@ -153,6 +153,22 @@ func (r *rangeManager) runPGWorker(group string, worker pgRebuildWorker) {
 			err = r.move(ctx, plan)
 			cancel()
 			if errors.Is(err, ErrBucketNotFound) {
+				// A committed bucket deletion may also strand a started PG round
+				// before its range fences. Complete the ordinary, proof-backed
+				// abort handshake before considering an unaccepted offer.
+				cleanup, stop := context.WithTimeout(s.ctx, 3*time.Second)
+				cancelled, cancelErr := r.cancelDeletedBucketRound(cleanup, plan)
+				stop()
+				if cancelErr != nil {
+					err = cancelErr
+				} else if cancelled {
+					targets = nil
+					select {
+					case worker.wake <- struct{}{}:
+					default:
+					}
+					continue
+				}
 				// An offer can outlive a committed bucket tombstone if deletion
 				// wins before the PG round is accepted. Retire only that unaccepted
 				// scheduling shell; accepted rounds need the proof-based handshake.
@@ -198,6 +214,44 @@ func (r *rangeManager) runPGWorker(group string, worker pgRebuildWorker) {
 			reported, reportedAt = err.Error(), time.Now()
 		}
 	}
+}
+
+// Only an unfenced, undecided source transaction may be cancelled after its
+// bucket is durably deleted. The target rejects late reserves before the source
+// records its abort; the PG coordinator then closes the accepted generation.
+func (r *rangeManager) cancelDeletedBucketRound(ctx context.Context, p rangePlan) (bool, error) {
+	if p.Source != r.node {
+		return false, nil
+	}
+	r.mu.Lock()
+	round, found := r.retainedPGRoundLocked(p.id())
+	state := r.pgStates[round.Group]
+	t := r.txns[p.id()]
+	active := found && state != nil && state.Active != nil && state.Active.Round.ID == p.id()
+	unsafe := t != nil && (t.fenced || t.fencing || t.decision != nil || t.sourceReady.RecordSequence != 0 || t.targetReady.RecordSequence != 0)
+	needsRangeAbort := t != nil && !t.aborted
+	r.mu.Unlock()
+	if !active || unsafe {
+		return false, nil
+	}
+	r.server.bucketMu.RLock()
+	bucket := r.server.bucketsByID[volume.ID(p.Before.Bucket)]
+	r.server.bucketMu.RUnlock()
+	if bucket == nil || !bucket.storageDescription().DeletionComplete {
+		return false, nil
+	}
+	if needsRangeAbort {
+		if _, err := r.call(ctx, p.Target, peerRangeAbort, mustRangeWire(p)); err != nil {
+			return false, err
+		}
+		if err := r.abort(p); err != nil {
+			return false, err
+		}
+	}
+	if err := r.abortPG(ctx, p); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // A committed tombstone proves that the bucket cannot start a new PG round.
