@@ -128,6 +128,10 @@ func (v *Volume) runFence(f *writeFence, ioView *Volume, run func() error) (err 
 			physicalWrites = append(physicalWrites, allocation{off, PageSize, false})
 		}
 	}
+	// These pages still belong to the outgoing checkpoint even when the new
+	// free tree already considers their old objects retired. A concurrent native
+	// reservation must not write them until the fence has applied its image.
+	f.reserved = mergeAllocations(append(f.reserved, physicalWrites...))
 	cut := uint64(0)
 	if current := v.publishedRead.Load(); current != nil {
 		cut = current.epoch

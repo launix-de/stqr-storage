@@ -114,9 +114,13 @@ func (v *Volume) visibleRegion(off uint64, n int) ([]byte, int, bool, error) {
 	if v.pinnedLayers != nil {
 		n = min(n, PageSize-at)
 		for _, root := range v.pinnedLayers {
-			data, _ := pageLookup(root, page)
-			if data != nil {
-				return data[at : at+n : at+n], n, true, nil
+			if node := pageLookupNode(root, page); node != nil {
+				if node.flag == dirtyDirect {
+					return v.borrowPinnedPhysical(off, n)
+				}
+				if node.page != nil {
+					return node.page[at : at+n : at+n], n, true, nil
+				}
 			}
 		}
 		return v.borrowPinnedPhysical(off, n)
@@ -138,6 +142,11 @@ func (v *Volume) visibleRegion(off uint64, n int) ([]byte, int, bool, error) {
 			if err != nil {
 				return nil, 0, false, err
 			}
+			if flag, err := v.stageStore.flag(page); err != nil {
+				return nil, 0, false, err
+			} else if flag == dirtyDirect {
+				return v.borrowPinnedPhysical(off, n)
+			}
 		} else {
 			data = v.staging[page]
 		}
@@ -146,6 +155,11 @@ func (v *Volume) visibleRegion(off uint64, n int) ([]byte, int, bool, error) {
 			data, _, err = v.deferred.store.get(page)
 			if err != nil {
 				return nil, 0, false, err
+			}
+			if flag, err := v.deferred.store.flag(page); err != nil {
+				return nil, 0, false, err
+			} else if flag == dirtyDirect {
+				return v.borrowPinnedPhysical(off, n)
 			}
 		}
 		if data == nil && v.fence != nil {

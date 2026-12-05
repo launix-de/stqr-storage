@@ -79,6 +79,8 @@ type PayloadReservation struct {
 	spans                     []dataSpan
 	hash                      hash.Hash
 	sealed, closed, published bool
+	readEpoch                 uint64
+	priorReadsWaited          bool
 	uses                      int
 	prefix                    []byte
 }
@@ -284,6 +286,14 @@ func (v *Volume) BeginPayload(k Key, op PayloadOperation, offset, length uint64,
 			return nil, err
 		}
 		if v.deferred != nil {
+			// Packed reservations publish complete private head/tail images.
+			// Only direct full-page writes can be lost to an older image.
+			if !packed {
+				if blocked, found := v.deferred.store.firstPhysicalWriteOverlap(off, capacity); found {
+					minimum = blocked + PageSize
+					continue
+				}
+			}
 			free, err := v.deferred.baselineFree(v, off, capacity)
 			if err != nil {
 				return nil, err
@@ -312,6 +322,9 @@ func (v *Volume) BeginPayload(k Key, op PayloadOperation, offset, length uint64,
 			}
 		}
 		r.token = v.payloads.add([]allocation{r.region})
+		if published := v.publishedRead.Load(); published != nil {
+			r.readEpoch = published.epoch
+		}
 		success = true
 		return r, nil
 	}

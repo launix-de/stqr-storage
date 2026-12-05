@@ -49,6 +49,44 @@ func TestOverlayRetirementPlanMissingUpperIsNotEmpty(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestOverlayRetirementPlanReadsInterruptedRoot(t *testing.T) {
+	for _, state := range []struct {
+		name  string
+		value uint8
+	}{{"pending", fsTxPending}, {"committed", fsTxCommitted}, {"aborted", fsTxAborted}} {
+		t.Run(state.name, func(t *testing.T) {
+			ctx := context.Background()
+			_, overlay, _, store, _, _ := overlayFixture(t, nil)
+			root := FilesystemRootID()
+			before, _, err := store.Get(ctx, root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			owner, target := ObjectID{3}, ObjectID{4}
+			token, err := overlay.upper.reserveLowerAnchor(ctx, owner, target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			intent := ObjectID{42}
+			encoded := encodeFSTransaction(fsTransaction{state: state.value, members: []fsTxMember{{id: root, before: before, after: before}}})
+			if _, err := store.CAS(ctx, intent, 0, nil, encoded, CASOptions{Scope: CASObject, MutationOptions: MutationOptions{Absent: true}}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.CAS(ctx, root, 0, before, fsLock(intent), CASOptions{Scope: CASObject}); err != nil {
+				t.Fatal(err)
+			}
+			guard := &overlayReadStore{MemoryFilesystemStore: store, reads: map[ObjectID]int{}}
+			plan, err := ReadOverlayDependencyRetirementPlan(ctx, guard, BucketID{2}, BucketID{1})
+			if err != nil || len(plan.Anchors) != 1 || plan.Anchors[0] != (FilesystemDependencyAnchor{Owner: owner, Target: target, Token: token}) {
+				t.Fatal(plan, err)
+			}
+			if guard.writes != 0 || guard.reads[intent] == 0 {
+				t.Fatal("retirement must read the intent without changing the root")
+			}
+		})
+	}
+}
 func TestOverlayRetirementPlanRejectsInvalidJournalAnchors(t *testing.T) {
 	p := OverlayDependencyRetirementPlan{Version: 1, Upper: BucketID{2}, Lower: BucketID{1}, Anchors: []FilesystemDependencyAnchor{{Owner: ObjectID{3}, Target: ObjectID{4}, Token: ID{5}}}}
 	if err := p.Validate(); err != nil {

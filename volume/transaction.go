@@ -153,11 +153,20 @@ func (t *transaction) candidate(start, length, n, alignment, minimum uint64) (ui
 			off = (t.v.deferred.journal.off + t.v.deferred.journal.n + alignment - 1) / alignment * alignment
 			continue
 		}
-		var fenced []allocation
 		if t.v.fence != nil {
-			fenced = t.v.fence.reserved
+			// Checkpoint writeback ranges are sorted and may cover many pages.
+			// Find the first range that can intersect this candidate without
+			// scanning every retained page on each allocation attempt.
+			fenced := t.v.fence.reserved
+			i := sort.Search(len(fenced), func(i int) bool {
+				return fenced[i].off+fenced[i].n > off
+			})
+			if i < len(fenced) && overlap(allocation{off, n, false}, fenced[i]) {
+				off = (fenced[i].off + fenced[i].n + alignment - 1) / alignment * alignment
+				continue
+			}
 		}
-		for _, list := range [][]allocation{fenced, t.busy, t.retired, t.v.readPins.ranges(), t.v.payloads.ranges()} {
+		for _, list := range [][]allocation{t.busy, t.retired, t.v.readPins.ranges(), t.v.payloads.ranges()} {
 			for _, x := range list {
 				if t.reusable.n > 0 && x.off >= t.reusable.off && x.off+x.n <= t.reusable.off+t.reusable.n {
 					continue
