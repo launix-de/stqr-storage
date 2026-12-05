@@ -28,16 +28,65 @@ HOMES = Path('/home')
 LOGIN_CACHE_SECONDS = 365 * 24 * 60 * 60
 
 def account_listing(name, visible):
+    # AccountsService keeps its own in-memory list. A cache file alone does
+    # not make an already running greeter notice a newly authenticated user.
     ACCOUNTS_SERVICE_USERS.mkdir(parents=True, exist_ok=True)
+    target = ACCOUNTS_SERVICE_USERS / name
+    if target.is_symlink():
+        raise RuntimeError('unsafe AccountsService user file')
+    try:
+        current = target.read_text()
+    except FileNotFoundError:
+        current = ''
+    if not visible and 'SystemAccount=false' in current:
+        notify_accountsservice(name, False)
+    desired = 'SystemAccount=' + ('false' if visible else 'true')
+    if current:
+        lines = current.splitlines(keepends=True)
+        section = None
+        replaced = False
+        for index, line in enumerate(lines):
+            stripped = line.strip()
+            if stripped.startswith('[') and stripped.endswith(']'):
+                section = stripped[1:-1]
+            elif section == 'User' and re.match(r'^\s*SystemAccount\s*=', line):
+                lines[index] = desired + '\n'
+                replaced = True
+        if not replaced:
+            for index, line in enumerate(lines):
+                if line.strip() == '[User]':
+                    lines.insert(index + 1, desired + '\n')
+                    break
+            else:
+                lines.extend(['[User]\n', desired + '\n'])
+        content = ''.join(lines)
+    else:
+        content = '[User]\n' + desired + '\n'
     fd, temporary = tempfile.mkstemp(prefix='.stqr-', dir=ACCOUNTS_SERVICE_USERS)
     try:
         with os.fdopen(fd, 'w') as stream:
-            stream.write('[User]\nSystemAccount=' + ('false' if visible else 'true') + '\n')
+            stream.write(content)
         os.chmod(temporary, 0o600)
-        os.replace(temporary, ACCOUNTS_SERVICE_USERS / name)
+        os.replace(temporary, target)
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
+    if visible:
+        notify_accountsservice(name, True)
+
+def notify_accountsservice(name, visible):
+    method = 'CacheUser' if visible else 'UncacheUser'
+    try:
+        result = subprocess.run(
+            ['/usr/bin/busctl', '--system', '--timeout=3s', 'call',
+             'org.freedesktop.Accounts', '/org/freedesktop/Accounts',
+             'org.freedesktop.Accounts', method, 's', name],
+            check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=4)
+        if result.returncode:
+            syslog.syslog(syslog.LOG_WARNING, 'AccountsService ' + method + ' failed for ' + name)
+    except (OSError, subprocess.TimeoutExpired):
+        syslog.syslog(syslog.LOG_WARNING, 'AccountsService ' + method + ' unavailable for ' + name)
 
 def remember_login(name):
     """AccountsService is a derived view; the empty mountpoint is the cache."""
