@@ -29,6 +29,7 @@ def build(version, module_dir):
         raise ValueError('invalid PAM module directory')
     arch = subprocess.check_output(['dpkg', '--print-architecture'], text=True).strip()
     package = 'stqr-pam-kstqr'
+    module_version = version.split('+', 1)[0]
     output = HERE / 'bin' / f'{package}_{version}_{arch}.deb'
     output.parent.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='.stqr-deb-', dir=output.parent) as temp:
@@ -60,9 +61,9 @@ Default: yes
 Priority: 1024
 Auth-Type: Primary
 Auth:
-\t[success=end default=ignore]\tpam_stqr.so
+\t[success=end ignore=ignore default=die]\tpam_stqr.so
 Auth-Initial:
-\t[success=end default=ignore]\tpam_stqr.so
+\t[success=end ignore=ignore default=die]\tpam_stqr.so
 Session-Type: Additional
 Session:
 \t[success=ok cred_unavail=ignore default=bad]\tpam_stqr.so
@@ -74,7 +75,15 @@ Session-Initial:
         for directory in ('kernel/kstqr', 'client/c/include', 'client/c/src'):
             for path in (ROOT / directory).iterdir():
                 if path.is_file() and (path.name == 'Makefile' or path.suffix in ('.c', '.h')):
-                    put(stage, source_root + '/' + directory + '/' + path.name, path)
+                    if directory == 'kernel/kstqr' and path.name == 'vfs.c':
+                        source = path.read_text()
+                        marker = 'MODULE_LICENSE("GPL");'
+                        if source.count(marker) != 1:
+                            raise ValueError('kstqr module license marker missing or ambiguous')
+                        source = source.replace(marker, f'MODULE_VERSION("{module_version}");\n{marker}')
+                        put(stage, source_root + '/' + directory + '/' + path.name, text=source)
+                    else:
+                        put(stage, source_root + '/' + directory + '/' + path.name, path)
         module_makefile = '''KERNELRELEASE ?= $(shell uname -r)
 .PHONY: all clean
 all:
@@ -97,7 +106,7 @@ CLEAN="true"
 Version: {version}
 Architecture: {arch}
 Maintainer: STQR project <noreply@stqr.local>
-Depends: python3, libpam0g, libpam-runtime, dkms, make, gcc, kmod, util-linux
+Depends: python3, libpam0g, libpam-runtime, dkms, make, gcc, kmod, util-linux, openssl, passwd
 Description: STQR authenticated PAM homes with DKMS kernel filesystem
  Installs the STQR PAM login helper, userland client and kstqr source.
  The kernel module is built for the running kernel by DKMS on installation.
@@ -108,20 +117,42 @@ Description: STQR authenticated PAM homes with DKMS kernel filesystem
 set -e
 [ "$1" = configure ] || exit 0
 kernel=$(uname -r)
-if [ ! -f "/lib/modules/$kernel/build/Makefile" ]; then
-    echo "stqr-pam-kstqr: install matching headers for $kernel before configuring this package" >&2
+if dkms status -m stqr-kstqr -v '{version}' -k "$kernel" | grep -Eq ':[[:space:]]*installed([[:space:](]|$)' &&
+   [ "$(modinfo -F version -k "$kernel" kstqr 2>/dev/null || true)" != '{module_version}' ]; then
+    if findmnt -rn -t kstqr >/dev/null; then
+        echo 'stqr-pam-kstqr: unmount kstqr filesystems before replacing the stale module' >&2
+        exit 1
+    fi
+    dkms uninstall -m stqr-kstqr -v '{version}' -k "$kernel"
+fi
+if ! dkms status -m stqr-kstqr -v '{version}' -k "$kernel" | grep -Eq ':[[:space:]]*installed([[:space:](]|$)'; then
+    if [ ! -f "/lib/modules/$kernel/build/Makefile" ]; then
+        echo "stqr-pam-kstqr: install matching headers for $kernel before configuring this package" >&2
+        exit 1
+    fi
+    if [ ! -e "/var/lib/dkms/stqr-kstqr/{version}/source" ]; then
+        dkms add -m stqr-kstqr -v '{version}'
+    fi
+    if ! dkms status -m stqr-kstqr -v '{version}' -k "$kernel" | grep -Eq ':[[:space:]]*built([[:space:](]|$)'; then
+        dkms build -m stqr-kstqr -v '{version}' -k "$kernel"
+    fi
+    dkms install -m stqr-kstqr -v '{version}' -k "$kernel"
+fi
+if [ "$(modinfo -F version -k "$kernel" kstqr 2>/dev/null || true)" != '{module_version}' ]; then
+    echo 'stqr-pam-kstqr: DKMS did not activate the packaged kstqr module' >&2
     exit 1
 fi
-if [ ! -e "/var/lib/dkms/stqr-kstqr/{version}/source" ]; then
-    dkms add -m stqr-kstqr -v '{version}'
+module_count=$(find "/lib/modules/$kernel" -type f -name 'kstqr.ko*' | wc -l)
+if [ "$module_count" -ne 1 ]; then
+    echo "stqr-pam-kstqr: expected one kstqr module for $kernel, found $module_count" >&2
+    exit 1
 fi
-dkms build -m stqr-kstqr -v '{version}' -k "$kernel"
-dkms install -m stqr-kstqr -v '{version}' -k "$kernel"
 modprobe kstqr
 pam-auth-update --package --enable stqr
 if [ -d /run/systemd/system ]; then
     systemctl daemon-reload
     systemctl enable --now stqr-login-cache.timer
+    systemctl start stqr-login-cache.service
 fi
 '''
         put(stage, '/DEBIAN/postinst', text=postinst, mode=0o755)
