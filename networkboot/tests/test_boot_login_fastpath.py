@@ -162,7 +162,7 @@ stqr_prepare_login "$@"
     def test_changed_login_endpoint_refreshes_credential_free_config(self):
         self.plan['uri'] = 'http://storage.internal:7419'
         (self.payload/'usr/lib/stqr-networkboot/login.json').write_text(json.dumps(self.plan))
-        template = {'uri': self.plan['uri']}
+        template = {'uri': self.plan['uri'], 'sudo': True}
         (self.payload/'usr/lib/stqr-networkboot/home-template.json').write_text(json.dumps(template)+'\n')
         self.checked_prepare()
         self.assertNotIn('other:', (self.root/'etc/passwd').read_text())
