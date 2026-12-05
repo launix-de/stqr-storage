@@ -3,10 +3,13 @@ package server
 
 import (
 	"context"
-	"github.com/launix-de/stqr-storage/client"
+	"errors"
 	"log"
 	"runtime"
 	"time"
+
+	"github.com/launix-de/stqr-storage/client"
+	"github.com/launix-de/stqr-storage/volume"
 )
 
 type pgRebuildWorker struct{ wake, stop chan struct{} }
@@ -43,6 +46,11 @@ func (r *rangeManager) startPGWorkers() {
 				continue
 			} // Keep the last complete advisory image on pressure.
 			r.mu.Lock()
+			for group := range r.pgOffers {
+				if _, ok := catalog.groups[group.String()]; !ok {
+					catalog.groups[group.String()] = nil
+				}
+			}
 			for group, state := range r.pgStates {
 				if state.Active != nil {
 					if _, ok := catalog.groups[group.String()]; !ok {
@@ -144,6 +152,38 @@ func (r *rangeManager) runPGWorker(group string, worker pgRebuildWorker) {
 			started := time.Now()
 			err = r.move(ctx, plan)
 			cancel()
+			if errors.Is(err, ErrBucketNotFound) {
+				// A committed bucket deletion may also strand a started PG round
+				// before its range fences. Complete the ordinary, proof-backed
+				// abort handshake before considering an unaccepted offer.
+				cleanup, stop := context.WithTimeout(s.ctx, 3*time.Second)
+				cancelled, cancelErr := r.cancelDeletedBucketRound(cleanup, plan)
+				stop()
+				if cancelErr != nil {
+					err = cancelErr
+				} else if cancelled {
+					targets = nil
+					select {
+					case worker.wake <- struct{}{}:
+					default:
+					}
+					continue
+				}
+				// An offer can outlive a committed bucket tombstone if deletion
+				// wins before the PG round is accepted. Retire only that unaccepted
+				// scheduling shell; accepted rounds need the proof-based handshake.
+				retired, retireErr := r.retireDeletedBucketOffer(plan)
+				if retireErr != nil {
+					err = retireErr
+				} else if retired {
+					targets = nil
+					select {
+					case worker.wake <- struct{}{}:
+					default:
+					}
+					continue
+				}
+			}
 			elapsed := time.Since(started)
 			if optional || err == nil {
 				r.finishBalanceStep(time.Now(), elapsed, optional)
@@ -174,6 +214,73 @@ func (r *rangeManager) runPGWorker(group string, worker pgRebuildWorker) {
 			reported, reportedAt = err.Error(), time.Now()
 		}
 	}
+}
+
+// Only an unfenced, undecided source transaction may be cancelled after its
+// bucket is durably deleted. The target rejects late reserves before the source
+// records its abort; the PG coordinator then closes the accepted generation.
+func (r *rangeManager) cancelDeletedBucketRound(ctx context.Context, p rangePlan) (bool, error) {
+	if p.Source != r.node {
+		return false, nil
+	}
+	r.mu.Lock()
+	round, found := r.retainedPGRoundLocked(p.id())
+	state := r.pgStates[round.Group]
+	t := r.txns[p.id()]
+	active := found && state != nil && state.Active != nil && state.Active.Round.ID == p.id()
+	unsafe := t != nil && (t.fenced || t.fencing || t.decision != nil || t.sourceReady.RecordSequence != 0 || t.targetReady.RecordSequence != 0)
+	needsRangeAbort := t != nil && !t.aborted
+	r.mu.Unlock()
+	if !active || unsafe {
+		return false, nil
+	}
+	r.server.bucketMu.RLock()
+	bucket := r.server.bucketsByID[volume.ID(p.Before.Bucket)]
+	r.server.bucketMu.RUnlock()
+	if bucket == nil || !bucket.storageDescription().DeletionComplete {
+		return false, nil
+	}
+	if needsRangeAbort {
+		if _, err := r.call(ctx, p.Target, peerRangeAbort, mustRangeWire(p)); err != nil {
+			return false, err
+		}
+		if err := r.abort(p); err != nil {
+			return false, err
+		}
+	}
+	if err := r.abortPG(ctx, p); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// A committed tombstone proves that the bucket cannot start a new PG round.
+// Preserve any accepted round or range transaction for its normal recovery.
+// The retirement record removes only an unaccepted offer and replays after a
+// crash, so the stale offer cannot indefinitely block a global barrier.
+func (r *rangeManager) retireDeletedBucketOffer(p rangePlan) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for group, offered := range r.pgOffers {
+		if offered.id() != p.id() || offered.Before.Bucket != p.Before.Bucket {
+			continue
+		}
+		if state := r.pgStates[group]; state != nil && state.Active != nil {
+			return false, nil
+		}
+		if r.txns[p.id()] != nil {
+			return false, nil
+		}
+		r.server.bucketMu.RLock()
+		bucket := r.server.bucketsByID[volume.ID(p.Before.Bucket)]
+		r.server.bucketMu.RUnlock()
+		if bucket == nil || !bucket.storageDescription().DeletionComplete {
+			return false, nil
+		}
+		_, err := r.persist(rangePGOfferRetired, rangeEvent{PGGroup: group, Plan: mustRangeWire(offered)})
+		return err == nil, err
+	}
+	return false, nil
 }
 func (r *rangeManager) pendingPGPlan(group string) (rangePlan, bool) {
 	r.mu.Lock()

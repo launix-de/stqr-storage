@@ -33,7 +33,7 @@ class LoginInstall(unittest.TestCase):
             session = (root / 'etc/pam.d/common-session').read_text()
             self.assertLess(session.index('pam_stqr.so'), session.index('pam_systemd.so'))
             config = json.loads((root / 'etc/security/stqr-home.json').read_text())
-            self.assertEqual(config, {'uri': 'http://192.0.2.1:7419'})
+            self.assertEqual(config, {'uri': 'http://192.0.2.1:7419', 'sudo': True})
             self.assertEqual((root / 'etc/security/stqr-home.json').stat().st_mode & 0o777, 0o600)
             self.assertFalse((root / 'etc/sudoers.d/90-stqr-uid-123').exists())
 

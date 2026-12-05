@@ -84,6 +84,8 @@ static int invoke(const char *action, const char *user, const struct state *s) {
     if (errno != EINTR)
       return PAM_SYSTEM_ERR;
   }
+  if (WIFEXITED(status) && !strcmp(action, "check") && WEXITSTATUS(status) == 77)
+    return PAM_IGNORE;
   return WIFEXITED(status) && !WEXITSTATUS(status) ? PAM_SUCCESS : PAM_AUTH_ERR;
 }
 PAM_EXTERN int pam_sm_authenticate(pam_handle_t *p, int flags, int argc,
