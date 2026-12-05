@@ -42,6 +42,8 @@ type transaction struct {
 	// Those bytes must remain available for free-tree metadata allocation.
 	freeClaims []allocation
 	inClaim    bool
+	// Payload writes must not reuse pages retained by an older checkpoint.
+	avoidPendingPhysical bool
 }
 
 func (v *Volume) transaction() *transaction {
@@ -152,6 +154,12 @@ func (t *transaction) candidate(start, length, n, alignment, minimum uint64) (ui
 		if t.v.deferred != nil && overlap(allocation{off, n, false}, t.v.deferred.journal) {
 			off = (t.v.deferred.journal.off + t.v.deferred.journal.n + alignment - 1) / alignment * alignment
 			continue
+		}
+		if t.avoidPendingPhysical && t.v.deferred != nil {
+			if page, found := t.v.deferred.store.firstPhysicalWriteOverlap(off, n); found {
+				off = (page + PageSize + alignment - 1) / alignment * alignment
+				continue
+			}
 		}
 		if t.v.fence != nil {
 			// Checkpoint writeback ranges are sorted and may cover many pages.

@@ -277,6 +277,7 @@ func (v *Volume) BeginPayload(k Key, op PayloadOperation, offset, length uint64,
 		alignment = 1
 		packed = true
 	}
+	t.avoidPendingPhysical = !packed
 	for {
 		_, _, off, err := t.findSpace(capacity, alignment, packed, minimum)
 		if err == ErrFull && packed {
@@ -286,20 +287,26 @@ func (v *Volume) BeginPayload(k Key, op PayloadOperation, offset, length uint64,
 			return nil, err
 		}
 		if v.deferred != nil {
-			// Packed reservations publish complete private head/tail images.
-			// Only direct full-page writes can be lost to an older image.
-			if !packed {
-				if blocked, found := v.deferred.store.firstPhysicalWriteOverlap(off, capacity); found {
-					minimum = blocked + PageSize
-					continue
-				}
-			}
 			free, err := v.deferred.baselineFree(v, off, capacity)
 			if err != nil {
 				return nil, err
 			}
 			if !free {
-				minimum = off + capacity
+				// Skip the whole retired baseline extent. Retrying each page
+				// would walk the free tree again for every candidate.
+				span, found, err := treeNeighbor(func(p uint64) (treeNode, error) {
+					return v.deferred.baselineNode(v, p)
+				}, v.deferred.baseFreeRoot, spaceKey(off), true)
+				if err != nil {
+					return nil, err
+				}
+				if !found {
+					return nil, ErrFull
+				}
+				minimum = keyOffset(span.key)
+				if minimum <= off {
+					minimum = off + capacity
+				}
 				continue
 			}
 		}
