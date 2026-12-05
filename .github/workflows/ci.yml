@@ -232,6 +232,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/stqr-dkms"
           dkms add -m stqr-kstqr -v "$version" --dkmstree "$RUNNER_TEMP/stqr-dkms" --sourcetree "$RUNNER_TEMP/stqr-package/usr/src"
           dkms build -m stqr-kstqr -v "$version" -k "$kernel" --dkmstree "$RUNNER_TEMP/stqr-dkms" --sourcetree "$RUNNER_TEMP/stqr-package/usr/src"
+          test "$(modinfo -F version "$RUNNER_TEMP/stqr-dkms/stqr-kstqr/$version/$kernel/x86_64/module/kstqr.ko")" = "${version%%+*}"
 
   windows:
     name: Windows / native callbacks and setup

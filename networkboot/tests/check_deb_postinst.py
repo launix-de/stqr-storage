@@ -10,6 +10,7 @@ import tempfile
 
 
 def main(package):
+    version = subprocess.check_output(['dpkg-deb', '--field', package, 'Version'], text=True).strip()
     control = subprocess.check_output(['dpkg-deb', '--ctrl-tarfile', package])
     postinst = subprocess.run(
         ['tar', '-xOf', '-', './postinst'], input=control, stdout=subprocess.PIPE,
@@ -17,6 +18,9 @@ def main(package):
     ).stdout.decode()
     with tempfile.TemporaryDirectory(prefix='stqr-deb-hook-') as tmp:
         root = Path(tmp)
+        subprocess.run(['dpkg-deb', '-x', package, str(root / 'payload')], check=True)
+        module_source = root / 'payload' / 'usr' / 'src' / f'stqr-kstqr-{version}' / 'kernel' / 'kstqr' / 'vfs.c'
+        assert f'MODULE_VERSION("{version.split("+", 1)[0]}");' in module_source.read_text()
         headers = root / 'Makefile'
         headers.touch()
         # Substitute only host-specific paths so the packaged hook can run unprivileged.
@@ -44,26 +48,40 @@ case "${0##*/}" in
                 [ ! -e "$TEST_BUILT" ] || exit 3
                 touch "$TEST_BUILT"
                 echo build >> "$TEST_LOG" ;;
+            uninstall)
+                rm -f "$TEST_INSTALLED" "$TEST_BAD_VERSION"
+                echo uninstall >> "$TEST_LOG" ;;
             add) echo add >> "$TEST_LOG" ;;
             *) exit 2 ;;
         esac ;;
+    modinfo)
+        if [ -e "$TEST_BAD_VERSION" ]; then
+            echo 0.1.5
+        elif [ -e "$TEST_INSTALLED" ]; then
+            echo "$TEST_MODULE_VERSION"
+        fi ;;
+    findmnt) exit 1 ;;
     modprobe|pam-auth-update|systemctl) : ;;
     *) exit 2 ;;
 esac
 ''')
         mock.chmod(0o755)
-        for name in ('uname', 'dkms', 'modprobe', 'pam-auth-update', 'systemctl'):
+        for name in ('uname', 'dkms', 'modinfo', 'findmnt', 'modprobe', 'pam-auth-update', 'systemctl'):
             (root / name).symlink_to(mock)
         env = dict(os.environ, PATH=f'{root}:' + os.environ['PATH'],
                    TEST_KERNEL_HEADERS=str(headers), TEST_DKMS_ROOT=str(root / 'dkms'),
                    TEST_BUILT=str(root / 'built'), TEST_INSTALLED=str(root / 'installed'),
-                   TEST_LOG=str(root / 'log'))
+                   TEST_BAD_VERSION=str(root / 'bad-version'),
+                   TEST_MODULE_VERSION=version.split('+', 1)[0], TEST_LOG=str(root / 'log'))
         for _ in range(2):
             subprocess.run(['/bin/sh', str(hook), 'configure'], env=env, check=True)
         assert (root / 'log').read_text().splitlines() == ['add', 'build', 'install']
         (root / 'installed').unlink()
         subprocess.run(['/bin/sh', str(hook), 'configure'], env=env, check=True)
         assert (root / 'log').read_text().splitlines() == ['add', 'build', 'install', 'add', 'install']
+        (root / 'bad-version').touch()
+        subprocess.run(['/bin/sh', str(hook), 'configure'], env=env, check=True)
+        assert (root / 'log').read_text().splitlines()[-3:] == ['uninstall', 'add', 'install']
 
 
 if __name__ == '__main__':
