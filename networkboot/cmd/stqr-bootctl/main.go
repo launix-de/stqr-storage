@@ -382,36 +382,11 @@ func run() error {
 	}
 	switch cmd {
 	case "user-home":
-		if name != c.Username {
-			return errors.New("home login must match the credential account")
-		}
-		info, err := client.GetSelfHome(ctx, c.URI, c.Username, c.Password)
+		home, err := userHome(ctx, c, name)
 		if err != nil {
 			return err
 		}
-		if !info.Exists {
-			_, createErr := client.CreatePrefixBucket(ctx, c.URI, c.Username, c.Password, info.Name+"-home")
-			info, err = client.GetSelfHome(ctx, c.URI, c.Username, c.Password)
-			if err != nil {
-				return errors.Join(createErr, err)
-			}
-			if !info.Exists {
-				return errors.New("home bucket creation did not complete")
-			}
-		}
-		conn, err := client.DialBucket(ctx, c.URI, c.Username, c.Password, info.Name+"-home", "fs")
-		if err != nil {
-			return err
-		}
-		defer conn.Close()
-		if conn.BucketID() != info.Bucket {
-			return errors.New("home bucket identity changed during login")
-		}
-		access, err := conn.BucketAccess(ctx)
-		if err != nil || access != client.BucketAccessReadWrite {
-			return errors.New("home bucket requires full owner access")
-		}
-		return json.NewEncoder(os.Stdout).Encode(map[string]string{"id": info.ID.String(), "bucket": info.Bucket.String(), "name": info.Name})
+		return json.NewEncoder(os.Stdout).Encode(home)
 	case "prepare-logins":
 		return prepareLogins(c, name)
 	case "boot-session-create", "boot-session-delete", "edit-session-create", "edit-session-delete":
