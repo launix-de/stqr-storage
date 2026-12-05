@@ -17,7 +17,7 @@ You do not need object IDs or temporary-directory names for the normal workflow.
 ./networkboot/prepare-system ubuntu /path/to/ubuntu.iso
 
 # Start a gateway for a local diskless QEMU test.
-sudo ./networkboot/serve ubuntu --no-dhcp
+./networkboot/serve ubuntu --no-dhcp
 
 # In another terminal:
 ./networkboot/test-boot
@@ -224,7 +224,7 @@ First publish the template successfully. Start an HTTP-only gateway in one
 terminal:
 
 ```sh
-sudo ./networkboot/serve ubuntu --no-dhcp
+./networkboot/serve ubuntu --no-dhcp
 ```
 
 Wait for `PXE ready`. In another terminal:
@@ -256,9 +256,12 @@ survives logout and a subsequent client reboot. Until then, use the installed
 system's local account; an STQR username alone does not create a Unix account
 or make a desktop session ready to use.
 
-An unprivileged HTTP-only gateway can use `--no-dhcp --cache PATH` with a private
-writable cache owned by that user. The normal LAN gateway needs root for
-Proxy-DHCP/TFTP.
+An unprivileged HTTP-only gateway uses `$XDG_STATE_HOME/stqr/networkboot/gateway`
+for boot artifacts and session recovery records. Without an absolute
+`XDG_STATE_HOME`, it uses `~/.local/state/stqr/networkboot/gateway`. The normal
+LAN gateway needs root for Proxy-DHCP/TFTP and uses `/var/lib/stqr-networkboot`.
+Use `--cache PATH` to override either default. Keep using the same directory
+when restarting an existing gateway so it can recover its sessions.
 
 ## 5. Enable physical PXE clients on the LAN
 
