@@ -2,9 +2,7 @@
 package server
 
 import (
-	"bytes"
 	"context"
-	"encoding/binary"
 	"errors"
 	"testing"
 
@@ -68,82 +66,5 @@ func TestObjectAdmissionOneMaskCollisionsAndCancellation(t *testing.T) {
 	s.mu.Unlock()
 	if _, e = acquireObjectAdmission(context.Background(), b, p, object, request, true, nil); statusOf(e) != 503 {
 		t.Fatal("closed server admitted local storage", e)
-	}
-}
-func TestObjectAdmissionNativeLateMaskFullUnwind(t *testing.T) {
-	s, b := admissionMaskFixture()
-	_ = s
-	v, e := volume.NewRAM(8 << 20)
-	if e != nil {
-		t.Fatal(e)
-	}
-	defer v.Close()
-	key := volume.Key{Bucket: b.ID(), Object: volume.ObjectID{31: 19}}
-	initial := bytes.Repeat([]byte{1}, 16<<10)
-	h, e := v.Open(true)
-	if e != nil {
-		t.Fatal(e)
-	}
-	if _, e = h.Put(key, initial, volume.Options{Accepted: true}); e != nil {
-		t.Fatal(e)
-	}
-	h.Close()
-	absent := make(map[volume.ID]struct{}, stripelock.Count)
-	for i := 0; i < stripelock.Count; i++ {
-		var id volume.ID
-		binary.BigEndian.PutUint16(id[14:], uint16(i))
-		absent[id] = struct{}{}
-	}
-	ctx := context.WithValue(context.Background(), referencePruneKey{}, &referencePruneGuard{absent: absent})
-	var required objectAdmissionRetry
-	request := volume.ID{15: 99}
-	replacement := bytes.Repeat([]byte{2}, 8<<10)
-	before := v.IOStats()
-	retries := 0
-	for {
-		a, e := acquireObjectAdmission(ctx, b, principal{cowInternal: true}, key.Object, request, true, &required)
-		if e != nil {
-			t.Fatal(e)
-		}
-		h, e := v.OpenGuarded(true, a.guard)
-		if e != nil {
-			a.Close()
-			t.Fatal(e)
-		}
-		_, e = h.PutRange(key, 1, replacement, volume.Options{Accepted: true, RequestID: request})
-		h.Close()
-		a.Close()
-		if !required.include(e) {
-			if e != nil {
-				t.Fatal(e)
-			}
-			break
-		}
-		retries++
-		if retries > stripelock.Count {
-			t.Fatal("mask retry made no progress")
-		}
-	}
-	if retries == 0 {
-		t.Fatal("negative control did not discover a real native write stripe")
-	}
-	h, e = v.Open(false)
-	if e != nil {
-		t.Fatal(e)
-	}
-	defer h.Close()
-	got, _, e := h.GetRange(key, 0, uint64(len(initial)))
-	if e != nil {
-		t.Fatal(e)
-	}
-	copy(initial[1:], replacement)
-	if !bytes.Equal(got, initial) {
-		t.Fatal("retry exposed or lost bytes")
-	}
-	if v.IOStats().SyncOps != before.SyncOps {
-		t.Fatal("mask retry requested persistence")
-	}
-	if s.ioPriority.users.Load() != 0 {
-		t.Fatal("retry phase counter leaked")
 	}
 }

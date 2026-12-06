@@ -12,27 +12,18 @@ import (
 	"github.com/launix-de/stqr-storage/volume"
 )
 
+// prepublicationQuotaFull marks a reservation failure that must be settled
+// before publishing the object mutation.
+type prepublicationQuotaFull struct{}
+
+func (*prepublicationQuotaFull) Error() string { return volume.ErrFull.Error() }
+func (*prepublicationQuotaFull) Unwrap() error { return volume.ErrFull }
+
 // Contended or unknown RAM accounting requires a retry after the full
 // object admission cut has unwound; it never upgrades to a global lock.
 type exclusiveMutationRetry struct{}
 
 func (*exclusiveMutationRetry) Error() string { return "mutation accounting is not ready" }
-
-// Only server-encoded reference coordination may omit the logical-total proof:
-// the root is bucket-local even in a clone graph, and an unlimited logical
-// quota has no inherited-byte ceiling to enforce. Physical admission, guarantees,
-// authority and lifetime barriers are still mandatory for durable and accepted
-// writes alike.
-func parallelReferenceCoordination(b *Bucket, p principal, id volume.ObjectID) bool {
-	d := b.storageDescription()
-	if d.PrefixOwnerID != "" {
-		owner, err := b.server.findAccountID(d.PrefixOwnerID)
-		if err != nil || owner.PrefixQuota >= 0 {
-			return false
-		}
-	}
-	return p.internalCoordination && !p.cowInternal && bucketLocalReferenceRoot(id) && d.Policy.Limits.Unlimited && d.Policy.Limits.Accounting == "logical"
-}
 
 // An ordinary Accepted plain write has no logical ceiling when its creator
 // budget is unlimited and its own bucket limit is unlimited or physical.
@@ -45,9 +36,9 @@ func (s *Server) prefixLogicalQuotaUnbounded(b *Bucket) bool {
 	owner, err := s.findAccountID(d.PrefixOwnerID)
 	return err == nil && owner.PrefixQuota < 0
 }
-func parallelUsageUnbounded(b *Bucket, p principal, id volume.ObjectID) bool {
+func parallelUsageUnbounded(b *Bucket, p principal) bool {
 	d := b.storageDescription()
-	return parallelReferenceCoordination(b, p, id) || !p.cowInternal && (d.Policy.Limits.Unlimited || d.Policy.Limits.Accounting == "physical") && (d.PrefixOwnerID == "" || b.server.prefixLogicalQuotaUnbounded(b))
+	return !p.cowInternal && (d.Policy.Limits.Unlimited || d.Policy.Limits.Accounting == "physical") && (d.PrefixOwnerID == "" || b.server.prefixLogicalQuotaUnbounded(b))
 }
 
 // Register before acquiring any Volume handle so a cold logicalUsage reader
@@ -152,8 +143,7 @@ func nextMutationLength(op uint16, off, n uint64, old volume.Info, opt volume.Op
 }
 
 func (s *Server) reserveMutationQuota(b *Bucket, d BucketDescription, device volume.ID, key volume.Key, op uint16, off, n uint64, old volume.Info, repeated bool, opt volume.Options, kind mutationQuotaKind) (*mutationQuotaTicket, error) {
-	privateUnlimitedRoot := bucketLocalReferenceRoot(key.Object) && d.Policy.Limits.Unlimited && d.Policy.Limits.Accounting == "logical"
-	if kind == mutationPhysicalOnlyQuota && !privateUnlimitedRoot && !d.Policy.Limits.Unlimited && d.Policy.Limits.Accounting != "physical" && !s.prefixLogicalQuotaUnbounded(b) {
+	if kind == mutationPhysicalOnlyQuota && !d.Policy.Limits.Unlimited && d.Policy.Limits.Accounting != "physical" && !s.prefixLogicalQuotaUnbounded(b) {
 		return nil, &exclusiveMutationRetry{}
 	}
 	if kind == mutationPhysicalOnlyQuota && d.PrefixOwnerID != "" {

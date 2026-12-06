@@ -86,17 +86,12 @@ func acquireObjectAdmission(ctx context.Context, b *Bucket, p principal, object 
 			}
 			addIdentity(id)
 		}
-		if prune, _ := ctx.Value(referencePruneKey{}).(*referencePruneGuard); prune != nil {
-			for id := range prune.absent {
-				addIdentity(id)
-			}
-		}
 		if restore, ok := ctx.Value(cowRestoreKey{}).(cowRestore); ok {
 			addIdentity(restore.source)
 		}
 		var topology *cowTopologySnapshot
 		var topologyProof [32]byte
-		if len(d.ClonePeers) > 0 && !bucketLocalReferenceRoot(object) {
+		if len(d.ClonePeers) > 0 {
 			var err error
 			topology, err = s.cowTopology()
 			if err != nil {

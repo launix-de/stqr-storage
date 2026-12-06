@@ -49,8 +49,7 @@ type Server struct {
 	activeLeases     map[volume.ID]*Bucket
 	durability       durabilityState
 
-	membershipJobs        map[*volume.Volume]*membershipJob
-	referenceCoordination referenceCoordination
+	membershipJobs map[*volume.Volume]*membershipJob
 
 	objectSubscriptions    objectSubscriptionRegistry
 	recoveryVolumes        map[volume.ID]*stagedRecoveryVolume
@@ -121,7 +120,6 @@ type Server struct {
 	placementGroups        atomic.Pointer[placementGroupImage]
 	accounts               atomic.Pointer[accountsIndex]
 	control                *controlRuntime                        // initialized before accepting control RPCs
-	lineageCreationProof   bool                                   // private draft: creator verified receipt semantics on every member
 	admissionMembers       *client.Membership                     // immutable source membership for private metadata drafts
 	metadataPreview        bool                                   // isolated metadata draft; never owns data volumes
 	draftOwnership         map[*volume.Volume]quotaOwnershipStamp // immutable proofs for borrowed draft volumes

@@ -712,16 +712,6 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 	if s.storageWarming.Load() {
 		return volume.Result{}, s.storageUnavailable()
 	}
-	if bucketLocalReferenceRoot(id) && !referencePrincipalSupported(p) {
-		return volume.Result{}, ErrBucketForbidden
-	}
-	if bucketLocalReferenceRoot(id) && !p.cowInternal && p.referenceAuth == nil {
-		_, stamp, err := s.referenceAccountSnapshot(p)
-		if err != nil {
-			return volume.Result{}, err
-		}
-		p.referenceAuth = stamp
-	}
 	if s.metadataPreview {
 		return volume.Result{}, fail(503, "metadata preview cannot mutate user objects")
 	}
@@ -796,16 +786,12 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 		return nil
 	}
 	trackLogical := !p.cowInternal
-	physicalOnly := parallelUsageUnbounded(b, p, id)
+	physicalOnly := parallelUsageUnbounded(b, p)
 	// Account/bucket publication takes its matching identity W stripes.
-	// Revalidate actor continuity and pruning absence under this exact mask.
-	if err := s.validateReferenceMutation(ctx, p, id, b, publicationGuard); err != nil {
-		return volume.Result{}, err
-	}
 	membership := b.membershipProof(b.storageDescription(), volume.Key{Bucket: b.ID(), Object: id}, opt.RequestID)
 	membership.bind(admission)
 	if trackLogical {
-		physicalOnly = parallelUsageUnbounded(b, p, id)
+		physicalOnly = parallelUsageUnbounded(b, p)
 		if !physicalOnly {
 			var e error
 			if b.storageDescription().PrefixOwnerID != "" {
@@ -872,7 +858,7 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 			return volume.Result{}, err
 		}
 	}
-	if !p.cowInternal && !bucketLocalReferenceRoot(id) {
+	if !p.cowInternal {
 		if cowLinked {
 			g, e := s.cowTopology()
 			if e != nil {

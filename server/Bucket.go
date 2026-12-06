@@ -660,7 +660,7 @@ func (c *BucketCatalog) Save(d BucketDescription, expectedRevision uint64) (*Buc
 				if current.State != BucketDeleting && candidate.State == BucketDeleting {
 					candidate.Name = unusedDeletedBucketName(current.Name, descriptions)
 				}
-				if err := validateReferenceLineageEdit(current, candidate); err != nil {
+				if err := validateBucketLineageEdit(current, candidate); err != nil {
 					return nil, err
 				}
 				if current.Format != "" && current.Format != d.Format {

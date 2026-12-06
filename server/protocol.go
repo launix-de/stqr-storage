@@ -636,19 +636,19 @@ func (s *Server) dispatchAs(m client.Message, ws *wsSession, p principal) ([]byt
 		}
 		return s.bufferedResponse(ctx, ws, status, result, "")
 	}
-	if (m.Opcode == client.ObjectAccepted || m.Opcode == client.BucketSync || m.Opcode == client.ConnectionSync || m.Opcode == client.ObjectReference) && (ws == nil || !ws.durabilityCap.Load()) {
+	if m.Opcode == client.ObjectReference {
+		return s.bufferedResponse(ctx, ws, 404, nil, "object reference operations are not part of the bucket protocol")
+	}
+	if (m.Opcode == client.ObjectAccepted || m.Opcode == client.BucketSync || m.Opcode == client.ConnectionSync) && (ws == nil || !ws.durabilityCap.Load()) {
 		return s.bufferedResponse(ctx, ws, 501, nil, "durability capability was not negotiated")
 	}
-	if m.Opcode == client.ObjectAccepted || m.Opcode == client.ObjectReference ||
+	if m.Opcode == client.ObjectAccepted ||
 		m.Opcode >= 0x0102 && m.Opcode <= 0x0108 && m.Opcode != 0x0107 {
 		if err := s.retainBufferedReply(ctx, ws, mutationReplyMemoryBound); err != nil {
 			return s.bufferedResponse(ctx, ws, objectStatus(err), nil, err.Error())
 		}
 		ctx = context.WithValue(ctx, mutationReplyMemoryKey{}, mutationReplyMemoryBound)
 		p.requestContext = ctx
-	}
-	if m.Opcode == client.ObjectReference {
-		return s.bufferedResponse(ctx, ws, 404, nil, "object reference operations are not part of the bucket protocol")
 	}
 	if m.Opcode == client.BucketStatFS {
 		ctx := s.ctx
@@ -812,12 +812,10 @@ func (s *Server) execute(m client.Message, ws *wsSession, contexts ...context.Co
 			ws.digestTrailerCap.Store(requestedCapabilities&client.CapabilityDigestTrailer != 0)
 		}
 		if ws != nil && ws.authorization != nil {
-			ws.authorization.objectReferences.Store(requestedCapabilities&client.CapabilityObjectReferences != 0)
 		}
 		if ws != nil {
 			ws.durabilityCap.Store(requestedCapabilities&client.CapabilityDurability != 0)
 			ws.connectionFenceCap.Store(requestedCapabilities&client.CapabilityConnectionSync != 0)
-			ws.acceptedReferencesCap.Store(requestedCapabilities&client.CapabilityAcceptedReferences != 0)
 			ws.acceptedStreamsCap.Store(requestedCapabilities&capabilityAcceptedStreams != 0)
 		}
 		s.mu.RLock()

@@ -1045,9 +1045,8 @@ func (s *Server) parallelMutationCandidate(b *Bucket, p principal, id volume.Obj
 		return false
 	}
 	d := b.storageDescription()
-	// Ordinary inherited logical bytes require the exclusive COW proof. The
-	// private unlimited reference root has no inherited contents or logical cap.
-	if (len(d.ClonePeers) != 0 && !parallelReferenceCoordination(b, p, id)) || d.DesiredPolicy != nil || d.State != BucketActive || d.Policy.PlacementMode == "everywhere" {
+	// Inherited logical bytes require the exclusive COW proof.
+	if len(d.ClonePeers) != 0 || d.DesiredPolicy != nil || d.State != BucketActive || d.Policy.PlacementMode == "everywhere" {
 		return false
 	}
 	entry, ok := s.placement.Load().lookup(client.ID(b.ID()), client.ObjectID(id))
@@ -1089,7 +1088,7 @@ func (s *Server) parallelMutationReadyProof(b *Bucket, p principal, id volume.Ob
 	if image == nil {
 		return false
 	}
-	if parallelUsageUnbounded(b, p, id) {
+	if parallelUsageUnbounded(b, p) {
 		return true
 	}
 	if d.PrefixOwnerID != "" && !s.parallelUserQuotaReady(d.PrefixOwnerID) {
@@ -1109,7 +1108,7 @@ func (s *Server) parallelMutationReadyProof(b *Bucket, p principal, id volume.Ob
 // admission; map changes invalidate the zero-pending proof as well. Followers
 // cannot introduce primary growth without a placement publication.
 func (s *Server) prepareParallelMutation(b *Bucket, p principal, id volume.ObjectID) error {
-	if !s.parallelMutationCandidate(b, p, id) || parallelUsageUnbounded(b, p, id) {
+	if !s.parallelMutationCandidate(b, p, id) || parallelUsageUnbounded(b, p) {
 		return nil
 	}
 	if owner := b.storageDescription().PrefixOwnerID; owner != "" {

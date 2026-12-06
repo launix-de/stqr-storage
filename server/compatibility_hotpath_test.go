@@ -25,7 +25,7 @@ func TestCompatibilityHotpath(t *testing.T) {
 	}
 	if allocs := testing.AllocsPerRun(1000, func() {
 		p := s.protocolVersion()
-		if err := checkPeerOperation(p, profile, client.ObjectReference); err != nil {
+		if err := checkPeerOperation(p, profile, client.ObjectAccepted); err != nil {
 			panic(err)
 		}
 	}); allocs != 0 {
@@ -34,10 +34,10 @@ func TestCompatibilityHotpath(t *testing.T) {
 	// Fresh editable profiles must not mutate the process-wide immutable default.
 	changed := s.protocolVersion()
 	changed.Operations = currentOperationSemantics()
-	key := operationKey(client.ObjectReference)
+	key := operationKey(client.ObjectAccepted)
 	changed.Operations[key] = operationSemantics{Emit: 99, Min: 99, Max: 99}
 	s.compatibility.Store(&changed)
-	if statusOf(checkPeerOperation(s.protocolVersion(), profile, client.ObjectReference)) != 426 {
+	if statusOf(checkPeerOperation(s.protocolVersion(), profile, client.ObjectAccepted)) != 426 {
 		t.Fatal("server override ignored")
 	}
 	if got := (&Server{}).protocolVersion().Operations[key]; got != expected[key] {
@@ -54,7 +54,7 @@ func BenchmarkPeerCompatibility(b *testing.B) {
 	peer := s.protocolVersion()
 	b.ReportAllocs()
 	for b.Loop() {
-		if err := checkPeerOperation(s.protocolVersion(), peer, client.ObjectReference); err != nil {
+		if err := checkPeerOperation(s.protocolVersion(), peer, client.ObjectAccepted); err != nil {
 			b.Fatal(err)
 		}
 	}

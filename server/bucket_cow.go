@@ -16,10 +16,6 @@ import (
 // explicit tombstone. A record must never be purged while a clone depends on it.
 type cowGraph map[volume.ID][]volume.ID
 
-// Kept while old call sites are retired. All object IDs now have identical COW
-// semantics, including the former reference-root ID on existing volumes.
-func bucketLocalReferenceRoot(volume.ObjectID) bool { return false }
-
 type cowSnapshot struct {
 	bucket         volume.ID
 	node, transfer client.ID
@@ -95,7 +91,7 @@ func (g cowGraph) resolve(ctx context.Context, store cowObjects, bucket volume.I
 // revalidated under the server's mutation lock before applying that mutation.
 // Concurrent preservation is safe because materialize never replaces a record.
 func (g cowGraph) prepareWrite(ctx context.Context, store cowObjects, bucket volume.ID, object volume.ObjectID) error {
-	if len(g[bucket]) == 0 || bucketLocalReferenceRoot(object) {
+	if len(g[bucket]) == 0 {
 		return nil
 	}
 	// Positive physical presence is permanent while this graph remains linked.

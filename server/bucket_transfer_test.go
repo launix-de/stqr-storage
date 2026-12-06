@@ -344,13 +344,13 @@ func TestBucketTransferWorkerDefersPhysicalSync(t *testing.T) {
 
 func TestPrefixQuotaOwnershipCannotDisappearThroughLegacyEdit(t *testing.T) {
 	before := BucketDescription{PrefixOwnerID: client.ID{1}.String()}
-	if err := validateReferenceLineageEdit(before, BucketDescription{}); err == nil {
+	if err := validateBucketLineageEdit(before, BucketDescription{}); err == nil {
 		t.Fatal("legacy rewrite erased quota ownership")
 	}
-	if err := validateReferenceLineageEdit(before, BucketDescription{PrefixOwnerID: client.ID{2}.String()}); err == nil {
+	if err := validateBucketLineageEdit(before, BucketDescription{PrefixOwnerID: client.ID{2}.String()}); err == nil {
 		t.Fatal("quota ownership changed without authority")
 	}
-	if err := validateReferenceLineageEdit(before, before); err != nil {
+	if err := validateBucketLineageEdit(before, before); err != nil {
 		t.Fatal(err)
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"hash/crc32"
 	"io"
 	"os"
+	"path/filepath"
 )
 
 // The offline collector keeps one fixed-size record per scanned object on the
@@ -34,11 +35,30 @@ type fsCheckInventory struct {
 }
 
 func newFSCheckInventory() (*fsCheckInventory, error) {
-	f, err := os.CreateTemp("", "stqr-fsck-index-*")
+	dir, err := fsckScratchDir()
+	if err != nil {
+		return nil, err
+	}
+	f, err := os.CreateTemp(dir, "stqr-fsck-index-*")
 	if err != nil {
 		return nil, err
 	}
 	return &fsCheckInventory{file: f}, nil
+}
+
+func fsckScratchDir() (string, error) {
+	dir := os.Getenv("TMPDIR")
+	if dir == "" {
+		cache, err := os.UserCacheDir()
+		if err != nil {
+			return "", err
+		}
+		dir = filepath.Join(cache, "stqr", "fsck")
+	}
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return "", err
+	}
+	return dir, nil
 }
 
 func (i *fsCheckInventory) Close() error {
@@ -54,7 +74,7 @@ func (i *fsCheckInventory) Close() error {
 	return err
 }
 
-func (i *fsCheckInventory) Err() error { return i.err }
+func (i *fsCheckInventory) Err() error  { return i.err }
 func (i *fsCheckInventory) Len() uint64 { return i.count }
 
 func (r fsCheckRecord) encode() [fsCheckRecordSize]byte {

@@ -152,51 +152,6 @@ func TestLastWindowsCloseReclaimsUnlinkedInode(t *testing.T) {
 	}
 }
 
-func TestReadonlyWindowsHandlePreservesUnlinkedInodeUntilEligibleCleanup(t *testing.T) {
-	filesystem, store := fixture(t)
-	w, err := filesystem.Open("/readonly-open", OpenOptions{Read: true, Write: true, Create: true}, 0600)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := filesystem.Write(w, []byte("read-only lifetime"), 0); err != nil {
-		t.Fatal(err)
-	}
-	info, err := filesystem.Stat("", w)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := filesystem.Close(w); err != nil {
-		t.Fatal(err)
-	}
-	volume, err := client.OpenFilesystem(context.Background(), store, client.FSOptions{ReadOnly: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	readonly := New(context.Background(), volume, true)
-	r, err := readonly.Open("/readonly-open", OpenOptions{Read: true}, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := filesystem.Remove("/readonly-open", false); err != nil {
-		t.Fatal(err)
-	}
-	got := make([]byte, len("read-only lifetime"))
-	if n, err := readonly.Read(r, got, 0); err != nil || n != len(got) || string(got) != "read-only lifetime" {
-		t.Fatalf("writer reclaimed readonly reader's inode: %d %v", n, err)
-	}
-	if err := readonly.Close(r); err != nil {
-		t.Fatal(err)
-	}
-	// The readonly mount unpins, but does not gain the writer's cleanup rights.
-	// Its orphan remains discoverable until an eligible writer collects it.
-	if err := filesystem.Volume.CollectOrphans(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := store.Get(context.Background(), info.ID); !errors.Is(err, client.ErrNotFound) {
-		t.Fatalf("released readonly pin prevented later cleanup: %v", err)
-	}
-}
-
 func (s *observedFilesystemStore) CAS(ctx context.Context, id client.ObjectID, off uint64, before, after []byte, opt client.CASOptions) (client.ObjectInfo, error) {
 	info, err := s.MemoryFilesystemStore.CAS(ctx, id, off, before, after, opt)
 	if err == nil {

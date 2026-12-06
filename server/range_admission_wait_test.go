@@ -214,7 +214,6 @@ func TestRangeAdmissionPublishedDeleteRetainsTombstoneOnContention(t *testing.T)
 	b, _ := createProtocolBucket(t, s, "range-delete")
 	p := quotaPrincipal(t, s)
 	p.connection = &connectionAuthorization{bucket: b, bucketID: b.ID(), accountID: p.User.ID, permissions: BucketAllPermissions}
-	p.connection.objectReferences.Store(true)
 	key := volume.Key{Bucket: b.ID(), Object: volume.ObjectID{31: 53}}
 	if _, err := b.Put(context.Background(), p, key.Object, []byte("old"), volume.Options{Accepted: true, RequestID: volume.ID(client.NewRequestID())}); err != nil {
 		t.Fatal(err)

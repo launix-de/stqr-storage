@@ -304,7 +304,6 @@ func TestNodeWritebackEpochConsumedBeforeHigherACKsAndProcessExit(t *testing.T) 
 		}
 		actor := quotaPrincipal(t, s)
 		actor.connection = &connectionAuthorization{bucket: b, bucketID: b.ID(), permissions: BucketRead | BucketWrite | BucketAppend | BucketDelete, admin: true}
-		actor.connection.objectReferences.Store(true)
 		// Preserve the optional native image bytes while issuing a HIGHER
 		// real accepted sequence. Otherwise payload corruption alone can
 		// hide a missing consume-before-admission check in this oracle.

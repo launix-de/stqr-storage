@@ -17,10 +17,12 @@ RAM maps; the upper's own STOM metadata is still materialized in memory. The C
 restart-reconciliation test, S3 recovery test, replicated-result cleanup test,
 and filesystem physical-reclamation test pass after adapting the old reference
 assumptions. The JS client no longer exposes object-reference methods.
-The branch is not safe to merge: old reference code remains in server and
-client libraries, offline overlay metadata still uses a bounded in-memory
-manifest, the full server suite and isolated boot are not green, and performance has not
-been remeasured. Issue #247 records the clarified client/server ownership.
+The branch is not safe to merge: client libraries and networkboot still
+contain old reference/dependency paths, offline overlay metadata still uses a
+bounded in-memory manifest, and BucketMaintenance/ObjectLease retain
+cross-request server state. The full server suite and isolated boot are not
+green, and performance has not been remeasured. The branch now includes
+master 0124b738 (PR #243). Issue #247 records client/server ownership.
 Do not push this branch as finished.
 
 - [ ] G1: The server exposes no PIN, CLAIM or FS dependency operation and no ORF1 object; existing buckets migrate without deleting live data.

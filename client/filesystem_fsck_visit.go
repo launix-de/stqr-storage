@@ -17,7 +17,11 @@ type fsCheckVisits struct {
 const fsCheckVisitBytes = 40
 
 func newFSCheckVisits() (*fsCheckVisits, error) {
-	f, err := os.CreateTemp("", "stqr-fsck-visits-*")
+	dir, err := fsckScratchDir()
+	if err != nil {
+		return nil, err
+	}
+	f, err := os.CreateTemp(dir, "stqr-fsck-visits-*")
 	if err != nil {
 		return nil, err
 	}

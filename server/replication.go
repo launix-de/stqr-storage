@@ -914,21 +914,6 @@ func (r *replicaManager) start() {
 func (r *replicaManager) forgetCompletedPeers(ctx context.Context, entry client.RangeEntry, header replicaHeader) error {
 	return r.decisionPeers(ctx, entry, header, peerReplicaForget)
 }
-func (s *Server) referenceCapableReplicas(entry client.RangeEntry) bool {
-	s.peerStatsMu.RLock()
-	defer s.peerStatsMu.RUnlock()
-	for _, loc := range entry.Locations {
-		if s.control != nil && loc.Node == s.control.ledger.node {
-			continue
-		}
-		p := s.peerStats[loc.Node]
-		if p == nil || !p.online || p.connection == nil || p.connection.Capabilities&client.CapabilityObjectReferences == 0 {
-			return false
-		}
-	}
-	return true
-}
-
 func (b *Bucket) releaseCompletedResult(ctx context.Context, v *volume.Volume, entry client.RangeEntry, header replicaHeader) error {
 	s := b.server
 	if err := s.replicas.forgetCompletedPeers(ctx, entry, header); err != nil {

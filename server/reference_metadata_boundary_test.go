@@ -16,7 +16,8 @@ func TestRetiredReferenceOperationCannotWriteBucketObject(t *testing.T) {
 	addTestVolume(t, s, "reference-metadata-boundary", "hdd", 8<<20)
 	b, _ := createProtocolBucket(t, s, "reference-metadata-boundary")
 	p := quotaPrincipal(t, s)
-	ws := referenceTestSession(s, b, p)
+	ws := connectionTestSession(s)
+	ws.authorization = &connectionAuthorization{bucket: b, bucketID: b.ID(), accountID: p.User.ID, permissions: BucketAllPermissions}
 	ws.durabilityCap.Store(true)
 	accepted := true
 	request := referenceRequest(b, client.ObjectID{17}, client.NewRequestID(), &accepted)

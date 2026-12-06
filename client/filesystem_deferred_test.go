@@ -70,8 +70,8 @@ func newDeferredFSPeer(t *testing.T, caps uint64) (*deferredFSPeer, *httptest.Se
 				d.U16()
 				advertised := d.U64()
 				d.Text()
-				if advertised&CapabilityAcceptedReferences == 0 {
-					t.Error("client did not advertise accepted references")
+				if advertised&CapabilityDurability == 0 {
+					t.Error("client did not advertise durability")
 				}
 				e.U16(2)
 				e.U64(caps)
