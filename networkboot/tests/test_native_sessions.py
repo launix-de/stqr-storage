@@ -20,7 +20,7 @@ class Sessions(unittest.TestCase):
     def provision(self, data=None):
         data = data or self.session()
         def command(*args, **kwargs):
-            if 'boot-session-create' in args or 'edit-session-create' in args:
+            if any(name in args for name in ('boot-session-create', 'edit-session-create', 'reuse-session-create')):
                 marker=Path(args[args.index('--session-record')+1])
                 record={k:bytes(data[k]).hex() for k in ('user','upper','lower')}
                 record['mode']=data.get('mode','overlay')
@@ -85,6 +85,22 @@ class Sessions(unittest.TestCase):
                 sessions.release(item)
                 ctl.assert_called_with('config','--session-record',str(item['marker']),'edit-session-delete','01'*16,'02'*16,'02'*16,timeout=15)
                 self.assertFalse(any('boot-session-delete' in c.args for c in ctl.call_args_list))
+            finally:sessions.close()
+
+    def test_reuse_claim_mounts_overlay_and_retains_persistent_bucket(self):
+        data=self.session();data['mode']='reuse'
+        with tempfile.TemporaryDirectory() as directory, patch('native_sessions.ctl', side_effect=self.provision(data)) as ctl:
+            sessions=NativeSessions('config',directory,16,reuse=True,image_name='ubuntu',secret_file=Path(directory)/'reuse.secret')
+            try:
+                token=sessions.allocate('001122334455','192.0.2.2','lower')
+                item,payload=sessions.claim(token,'192.0.2.2',Mock())
+                self.assertIn(b'mode=overlay\n',payload)
+                self.assertNotIn(b'mode=reuse\n',payload)
+                self.assertIn('--mac',ctl.call_args_list[0].args)
+                sessions.release(item)
+                ctl.assert_called_with('config','reuse-session-idle','03'*16,timeout=15)
+                self.assertFalse(any('session-delete' in c.args for c in ctl.call_args_list))
+                self.assertFalse(item['marker'].exists())
             finally:sessions.close()
 
     def test_restart_retries_only_private_inactive_session_records(self):

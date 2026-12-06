@@ -356,6 +356,8 @@ func run() error {
 	ro := flags.Bool("readonly", false, "readonly NBD export")
 	record := flags.String("session-record", "", "private boot-session recovery record")
 	imageName := flags.String("image-name", "", "image label used for private session bucket names")
+	mac := flags.String("mac", "", "canonical PXE MAC for a reusable session")
+	secret := flags.String("secret-file", "", "private 32-byte reuse secret file")
 	flags.Usage = func() {
 		fmt.Fprintln(flags.Output(), "Usage: stqr-bootctl --config FILE [--size BYTES|--socket PATH] COMMAND BUCKET [ARG]\nCommands: prepare-logins OUTPUT_JSON, resolve, manifest, create, clear, delete, clone SOURCE DEST, clone-image SOURCE NEW, check-image BUCKET, publish BUCKET DIRECTORY, fetch BUCKET DIRECTORY, init-disk, nbd, gc, boot-session-create ROOT_BUCKET, edit-session-create IMAGE, boot-session-delete USER_ID UPPER_ID LOWER_ID, edit-session-delete USER_ID IMAGE_ID IMAGE_ID")
 		flags.PrintDefaults()
@@ -393,6 +395,29 @@ func run() error {
 		ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 		defer cancel()
 		return nativeCommand(ctx, c, cmd, args[1:], *size, *record, *imageName)
+	case "reuse-session-create":
+		if *mac == "" || *secret == "" || *record == "" || len(args) != 2 {
+			return errors.New("reuse requires --mac, --secret-file, --session-record and image bucket")
+		}
+		key, err := readReuseSecret(*secret)
+		if err != nil {
+			return err
+		}
+		ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+		defer cancel()
+		s, err := reuseImageSession(ctx, c, name, *imageName, *mac, *size, key, *record)
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(os.Stdout).Encode(s)
+	case "reuse-session-idle":
+		id, err := parseBootID(name)
+		if err != nil {
+			return err
+		}
+		ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		return idleReuseSession(ctx, c, id)
 	case "clone-image":
 		if len(args) != 3 {
 			return errors.New("clone-image requires source and new destination names")

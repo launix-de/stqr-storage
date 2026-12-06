@@ -61,7 +61,7 @@ class Workflows(unittest.TestCase):
             @contextlib.contextmanager
             def disk(*args):
                 yield Path(directory) / 'disk.sock'
-            def extract(socket, work, version, config):
+            def extract(socket, work, version, config, no_pam=False):
                 for name in ('rootfs.tar', 'vmlinuz', 'initrd.img', 'release.json'):
                     Path(work, name).write_bytes(b'prepared')
             def fail_publish(config, op, *args):
@@ -351,7 +351,7 @@ class Workflows(unittest.TestCase):
                 self.assertEqual(selected, original,
                                  'replacement disk attached through reused name')
                 yield Path(work) / 'disk.sock'
-            def extract(socket, work, version, config):
+            def extract(socket, work, version, config, no_pam=False):
                 for name in ('rootfs.tar', 'vmlinuz', 'initrd.img', 'release.json'):
                     Path(work, name).write_bytes(b'prepared')
             argv = ['prepare-system', 'ubuntu', str(iso), '--work-dir', directory]
@@ -371,7 +371,7 @@ class Workflows(unittest.TestCase):
             def disk(*args):
                 self.assertEqual(args[1], self.disk_id)
                 yield Path(directory) / 'disk.sock'
-            def extract(socket, work, version, config):
+            def extract(socket, work, version, config, no_pam=False):
                 for name in ('rootfs.tar', 'vmlinuz', 'initrd.img', 'release.json'):
                     Path(work, name).write_bytes(b'prepared')
             argv = ['prepare-system', 'ubuntu', str(iso), '--work-dir', directory]
@@ -590,6 +590,28 @@ class Workflows(unittest.TestCase):
             return SimpleNamespace(stdout=output)
         with tempfile.TemporaryDirectory() as work, patch.object(common, 'guest', side_effect=guest), patch.object(common, 'install_native_kernel'), patch.object(common, 'install_logins'), patch.object(common, 'run', return_value=SimpleNamespace(stdout='etc/dracut\n')), contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(RuntimeError, 'missing the STQR boot script'):
             common.extract('/private/disk.sock', work, config='private-config')
+
+    def test_guest_distribution_controls_pam_installation(self):
+        import common
+        from types import SimpleNamespace
+        def guest(socket, command=None, *args, **kwargs):
+            if command == 'ls':
+                return SimpleNamespace(stdout='vmlinuz-7.0.0-44-generic\ninitrd.img-7.0.0-44-generic\n')
+            if command == 'is-file':
+                return SimpleNamespace(stdout='true\n' if args[0] == '/usr/sbin/mkinitramfs' else 'false\n')
+            return SimpleNamespace(stdout='')
+        for no_pam in (False, True):
+            with self.subTest(no_pam=no_pam), tempfile.TemporaryDirectory() as work, \
+                    patch.object(common, 'guest', side_effect=guest), \
+                    patch.object(common, 'install_native_kernel'), \
+                    patch.object(common, 'install_logins') as install, \
+                    patch.object(common, 'run', return_value=SimpleNamespace(stdout='scripts/stqr\nlib/modules/x/kstqr.ko\n')), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertFalse(common.extract('/private/disk.sock', work, config='private-config', no_pam=no_pam))
+                install.assert_not_called()
+                self.assertEqual(json.loads((Path(work)/'release.json').read_text())['login_setup'], 0)
+        with patch.object(common, 'guest', return_value=SimpleNamespace(stdout='true\n')):
+            self.assertTrue(common.debian_guest('/private/disk.sock'))
 
     def test_help_has_no_side_effects(self):
         for script in ['prepare-system', 'edit-image', 'serve', 'test-boot', 'pam/stqr-home']:

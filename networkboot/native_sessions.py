@@ -18,13 +18,13 @@ import urllib.parse
 from common import ctl
 
 class NativeSessions:
-    def __init__(self, config, runtime, upper_gib, max_sessions=64, server=None, edit=False, image_name=None):
+    def __init__(self, config, runtime, upper_gib, max_sessions=64, server=None, edit=False, reuse=False, image_name=None, secret_file=None):
         self.config, self.runtime = config, Path(runtime)
         self.server = server
-        self.mode = 'edit' if edit else 'overlay'
+        self.mode = 'edit' if edit else 'reuse' if reuse else 'overlay'
         self.image_name = image_name
-        self.create_command = 'edit-session-create' if edit else 'boot-session-create'
-        self.delete_command = 'edit-session-delete' if edit else 'boot-session-delete'
+        self.secret_file = secret_file
+        self.create_command = 'edit-session-create' if edit else 'reuse-session-create' if reuse else 'boot-session-create'
         self.quota, self.maximum = upper_gib << 30, max_sessions
         self.runtime.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.lock = threading.Lock()
@@ -56,6 +56,8 @@ class NativeSessions:
             options = ['--size', str(self.quota), '--session-record', str(marker)]
             if self.image_name:
                 options += ['--image-name', self.image_name]
+            if self.mode == 'reuse':
+                options += ['--mac', mac, '--secret-file', str(self.secret_file)]
             data = json.loads(ctl(self.config, *options, self.create_command, lower, capture=True))
             for field in ('user', 'upper', 'lower'):
                 # Go ID is JSON encoded as an array of sixteen bytes.
@@ -109,7 +111,7 @@ class NativeSessions:
             if not item or item['ip'] != ip or item['claimed'] or item.get('cleaning') or self.closed.is_set():
                 raise RuntimeError('invalid or already claimed boot session')
             item['claimed'], item['socket'] = True, connection
-            payload = 'STQR-BOOT-1\n' + ''.join(f'{k}={item[k]}\n' for k in
+            payload = 'STQR-BOOT-1\n' + ''.join(f'{k}={"overlay" if k == "mode" and item[k] == "reuse" else item[k]}\n' for k in
                          ('uri', 'username', 'password', 'lower', 'upper', 'mode')) + '\n'
             return item, payload.encode()
 
@@ -145,8 +147,11 @@ class NativeSessions:
         outcome = None
         try:
             mode = record.get('mode', 'overlay')
-            command = 'edit-session-delete' if mode == 'edit' else 'boot-session-delete'
-            ctl(self.config, '--session-record', str(marker), command, record['user'], record['upper'], record['lower'], timeout=15)
+            if mode == 'reuse':
+                ctl(self.config, 'reuse-session-idle', record['upper'], timeout=15)
+            else:
+                command = 'edit-session-delete' if mode == 'edit' else 'boot-session-delete'
+                ctl(self.config, '--session-record', str(marker), command, record['user'], record['upper'], record['lower'], timeout=15)
             marker.unlink(missing_ok=True)
         except subprocess.CalledProcessError as error:
             outcome = 'active' if error.returncode == 75 else 'failed'
@@ -198,7 +203,7 @@ class NativeSessions:
                 if any(not isinstance(record.get(k), str) or not re.fullmatch('[0-9a-f]{32}', record[k]) for k in ('user', 'upper', 'lower')):
                     continue
                 mode = record.get('mode', 'overlay')
-                if mode not in ('overlay', 'edit') or (record['upper'] == record['lower']) != (mode == 'edit'):
+                if mode not in ('overlay', 'edit', 'reuse') or (record['upper'] == record['lower']) != (mode == 'edit'):
                     continue
                 self._collect(marker, record)
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):

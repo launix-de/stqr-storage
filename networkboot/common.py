@@ -43,7 +43,7 @@ def preparation_record(config, bucket):
     base = Path(os.environ.get('XDG_STATE_HOME', Path.home() / '.local/state')) / 'stqr/networkboot'
     return base / (hashlib.sha256(identity).hexdigest() + '.json')
 
-def remember_preparation(config, bucket, work, phase='prepared'):
+def remember_preparation(config, bucket, work, phase='prepared', pam_enabled=None):
     """Remember completed extraction/publication without exposing work paths in the CLI."""
     work = Path(work).resolve()
     if not all((work / name).is_file() for name in ('rootfs.tar', 'vmlinuz', 'initrd.img', 'release.json')):
@@ -53,7 +53,13 @@ def remember_preparation(config, bucket, work, phase='prepared'):
     validation = work / 'first-boot-validated.json'
     proof = json.loads(validation.read_text()) if validation.is_file() else {}
     checked = proof.get('schema') == 1 and proof.get('snap_seed') in ('not-installed', 'already-seeded', 'completed')
-    data = json.dumps({'work': str(work), 'phase': phase, 'login_setup': 1, 'image_layout': 2, 'first_boot_checked': checked})
+    if pam_enabled is None:
+        try:
+            pam_enabled = json.loads((work / 'release.json').read_text()).get('login_setup', 1) == 1
+        except (OSError, ValueError, TypeError):
+            pam_enabled = True
+    data = json.dumps({'work': str(work), 'phase': phase, 'pam_enabled': pam_enabled,
+                       'login_setup': 1, 'image_layout': 2, 'first_boot_checked': checked})
     marker = work / '.stqr-preparation.json'
     marker.write_text(str(record))
     marker.chmod(0o600)
@@ -287,7 +293,13 @@ def install_logins(socket, work, config):
     guest_many(socket, commands)
 
 
-def extract(socket, work, kernel_version=None, config=None):
+def debian_guest(socket):
+    """Use the installed distribution marker, never the builder host's OS."""
+    return guest(socket, 'is-file', '/etc/debian_version', readonly=True,
+                 capture_output=True, text=True).stdout.strip() == 'true'
+
+
+def extract(socket, work, kernel_version=None, config=None, no_pam=False):
     """Install boot support offline, then archive root with all Linux metadata."""
     work = Path(work)
     listing = guest(socket, 'ls', '/boot', readonly=True,
@@ -308,9 +320,13 @@ def extract(socket, work, kernel_version=None, config=None):
                       capture_output=True, text=True).stdout.strip()
     if available != 'true':
         raise RuntimeError('Networkboot preparation requires initramfs-tools-core (mkinitramfs) in the installed image')
-    if config is None:
-        raise RuntimeError("STQR configuration required for login preparation")
-    install_logins(socket, work, config)
+    pam_enabled = not no_pam and debian_guest(socket)
+    if pam_enabled:
+        if config is None:
+            raise RuntimeError('STQR configuration required for login preparation')
+        install_logins(socket, work, config)
+    else:
+        print('Skipping STQR PAM login installation (--no-pam or non-Debian guest)', flush=True)
     install_native_kernel(socket, work, version)
     print('Generating dedicated networkboot initramfs...', flush=True)
     network_initrd = '/boot/initrd.stqr-' + version
@@ -333,7 +349,8 @@ def extract(socket, work, kernel_version=None, config=None):
     finally:
         guest(socket, 'command', '/bin/cp -p /etc/fstab.stqr-original /etc/fstab')
     (work / 'release.json').write_text(json.dumps({'schema': 1, 'kernel': version,
-        'boot': 'kstqr-overlay', 'architecture': 'x86_64', 'login_setup': 1}))
+        'boot': 'kstqr-overlay', 'architecture': 'x86_64', 'login_setup': int(pam_enabled)}))
+    return pam_enabled
 
 
 def cli(main):
