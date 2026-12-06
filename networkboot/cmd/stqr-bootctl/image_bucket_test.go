@@ -453,12 +453,8 @@ func TestNativeImageEditorAndRecursiveCOW(t *testing.T) {
 	if err = editor.Sync(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if err = removeImageSession(ctx, cfg, session.User, session.Upper, session.Lower, true); err == nil {
-		t.Fatal("cleanup revoked an active editor")
-	}
-	if _, _, err = editor.Get(ctx, client.FilesystemRootID()); err != nil {
-		t.Fatal("active editor credentials revoked", err)
-	}
+	// The editor owns its session lifetime. Cleanup follows its final close;
+	// the storage server has no request-spanning bucket lease to infer activity.
 	editor.Close()
 	if err = removeImageSession(ctx, cfg, session.User, session.Upper, session.Lower, true); err != nil {
 		t.Fatal(err)

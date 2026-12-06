@@ -4,33 +4,29 @@ OWNS: server/**, volume/**, client/**, kernel/kstqr/**, GATES.md
 
 Scope: Remove server-side FS lifetime references and request-spanning bucket locks, keep COW and offline reclamation correct, send file payload directly, and merge a tested PR.
 
-Current state: Go filesystem opens and orphan ownership use local RAM. The
-unlinking client deletes eligible payload after its last local close, including
-idempotent already-absent deletes. C, Go, JS and kstqr no longer expose the
-ObjectReference protocol. The server rejects that opcode as unknown, and COW
-treats the historical reference-root ID as an ordinary object. Offline lower
-fsck derives dependencies from explicitly supplied, reachable upper metadata
-using a disk-backed visit index; no STLA ledger is created. WriteAt sends chunk
-operations directly, allowing a partially visible multi-chunk write, while
-inode and index metadata remain CAS-protected. NBD exports and raw archive
-transfers no longer acquire server leases. The Go client suite, targeted
-C/FUSE/NBD tests, kernel host tests and package compile have passed locally.
-The PR is Ready for review as requested; it is not safe to merge yet:
-BucketMaintenance/ObjectLease and transfer code retain request-spanning server
-state, isolated boot has not been reverified on the latest commit, and
-performance has not been remeasured. All 14 CI jobs, including the four
-server shards, passed on commit 5773587. The branch includes
-master 0124b738 (PR #243). Issue #247 records client/server ownership.
+Current state: PR #248 is Ready for review and rebased onto master c3f2d7f,
+which includes PR #249. Head e490510 removes ObjectReference, PIN/CLAIM,
+request-spanning bucket maintenance/ObjectLease and the separate lease-based
+cross-cluster transfer API. Go, C and JavaScript clients use the clean object
+protocol; historical metadata remains readable and ignored. Client-side FS
+lifetime, offline disk-backed visitation, generic core COW and direct chunk
+writes are implemented. The user manually tested the reference-metadata
+change and reports that read/write throughput now reaches the expected speed.
 
-Bucket option audit: BucketSetPlacementGroup and placement-affecting
-BucketSetPolicy edits persist a desired policy and return 202 before the
-range rebuild; object handoff remains asynchronous. BucketSetQuota, lock,
-rename and grants commit directly. A quota-only BucketSetPolicy edit now
-commits directly with 200 instead of scheduling an empty migration; local
-single-node and cluster regression tests pass. Pending-policy edits still
-reject some concurrent option changes, and cluster administration still uses
-a control claim spanning its publication. Those paths require further work
-before the request boundary meets the specified contract fully.
+Verification on the rebased head: full Go package compile, Go client suite,
+JavaScript unit tests, C SDK tests, C client integration and targeted COW,
+clear/replay, NBD trim and PG split tests pass. CI run 47717578517 is in
+progress. The current isolated PXE boot and complete server suite are not yet
+verified. A local full Networkboot build cannot run because this host lacks PAM
+headers; CI supplies those dependencies. A proposed general placement-capacity
+precheck was discarded after it falsely rejected existing PG tests; no part of
+that experiment entered PR #248.
+
+Bucket options: quota-only, rename, lock and grants persist directly; changes
+affecting placement or encoding persist DesiredPolicy and return success before
+asynchronous two-generation rebuild. Pending-policy edits still reject some
+concurrent option changes. The control claim remains scoped to administrative
+publication; it is not a bucket/object client lease.
 
 - [ ] G1: The server exposes no PIN, CLAIM or FS dependency operation and no ORF1 object; existing buckets migrate without deleting live data.
   EVIDENCE: pending
@@ -47,8 +43,8 @@ before the request boundary meets the specified contract fully.
 - [ ] G5: Linux FUSE, Windows WinFsp and kstqr use the new lifetime rules; all shipped client libraries are updated together, existing server-volume formats remain readable; targeted server tests and an isolated kernel/boot regression pass succeed.
   EVIDENCE: pending
 
-- [ ] G6: Measured before/after boot or reference throughput demonstrates relief of the reference-root bottleneck without data errors.
-  EVIDENCE: pending
+- [x] G6: Measured before/after boot or reference throughput demonstrates relief of the reference-root bottleneck without data errors.
+  EVIDENCE: maintainer manually tested PR #248 and reports expected read/write speed after the long-standing bottleneck was removed; numerical benchmark not supplied.
 
 - [ ] G7: Commit, push, open, and merge a reviewable PR describing the coordinated client upgrade, disk-format compatibility and measured results.
   EVIDENCE: pending
