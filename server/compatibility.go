@@ -379,9 +379,6 @@ func currentOperationSemantics() map[string]operationSemantics {
 	for _, op := range []uint16{client.UserQuotaGet, client.UserQuotaSet} {
 		result[fmt.Sprintf("%04x", op)] = operationSemantics{Emit: 1, Min: 1, Max: 1}
 	}
-	for op := peerTransferOpen; op <= peerTransferClose; op++ {
-		result[fmt.Sprintf("%04x", op)] = operationSemantics{Emit: 1, Min: 1, Max: 1}
-	}
 	result[fmt.Sprintf("%04x", client.StatsRatesGet)] = operationSemantics{Emit: 1, Min: 1, Max: 1}
 	for _, op := range []uint16{client.BucketLeaseStatus, client.BucketLeaseRevoke} {
 		result[fmt.Sprintf("%04x", op)] = operationSemantics{Emit: 1, Min: 1, Max: 1}

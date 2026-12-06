@@ -651,7 +651,7 @@ func TestUserQuotaOfflineAncestorDoesNotBlockPhysicalStartup(t *testing.T) {
 	pin(parent, second, bv.VolumeID)
 	pin(child, first, av.VolumeID)
 	pin(healthy, first, av.VolumeID)
-	c := transferTestDial(t, ctx, first, parent)
+	c := quotaTestDial(t, ctx, first, parent)
 	if _, err := c.Put(ctx, client.ObjectID{1}, []byte("123456"), client.PutOptions{}); err != nil {
 		t.Fatal(err)
 	}

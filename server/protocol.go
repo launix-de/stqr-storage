@@ -163,23 +163,6 @@ func (s *Server) dispatchAs(m client.Message, ws *wsSession, p principal) ([]byt
 				s.userQuotaPeerOperational(p.connection)
 			}
 		}
-		if m.Opcode >= peerTransferOpen && m.Opcode <= peerTransferClose {
-			actor, _ := parseID(p.User.ID)
-			view := s.currentSystem.Load()
-			if view == nil || !hasControlNode(membershipIDs(view.manifest.Membership), client.ID(actor)) {
-				return s.bufferedResponse(ctx, ws, 403, nil, "admitted transfer peer required")
-			}
-			request := p.requestContext
-			if request == nil {
-				request = s.ctx
-			}
-			result, err := s.transferPeer(request, m)
-			if err != nil {
-				status := objectStatus(err)
-				return s.bufferedResponse(ctx, ws, status, nil, err.Error())
-			}
-			return s.bufferedResponse(ctx, ws, 200, result, "")
-		}
 		if m.Opcode == peerBucketFormat {
 			result, err := s.receiveBucketFormat(s.ctx, m.Body)
 			if err != nil {
@@ -481,14 +464,6 @@ func (s *Server) dispatchAs(m client.Message, ws *wsSession, p principal) ([]byt
 		return s.bufferedResponse(ctx, ws, 403, nil, "administrator required")
 	}
 
-	if m.Opcode >= client.BucketTransferStart && m.Opcode <= client.BucketTransferCancel {
-		result, status, err := s.executeTransfer(m, p)
-		if err != nil {
-			status = objectStatus(err)
-			return s.bufferedResponse(ctx, ws, status, nil, err.Error())
-		}
-		return s.bufferedResponse(ctx, ws, status, result, "")
-	}
 	if s.clusterPaused() || s.forceFrozen() {
 		switch m.Opcode {
 		case client.VolumeAddWithGroups, client.VolumePlacementRelease, client.VolumeAdd, client.VolumeRemove, client.VolumeRescan, client.VolumeGrow, client.NodeConfigSet, client.NodeDrain:

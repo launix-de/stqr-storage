@@ -41,7 +41,6 @@ type Server struct {
 	joinRequested    atomic.Bool
 	joinSignal       chan struct{}
 	leaseGate        chan struct{}
-	transfers        transferRegistry
 	copyCoordinator  sync.Mutex
 	cow              cowTransfers
 	cowTopologyCache cowTopologyCache
