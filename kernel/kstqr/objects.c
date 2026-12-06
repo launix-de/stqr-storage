@@ -2418,12 +2418,6 @@ int ks_remove(struct ks_fs *f, stqr_object_id parent, const char *name, bool dir
 			}
 			if (!err)
 				err = member_set(&members[1], &child, &next);
-			if (!err && (next.removed || !next.links)) {
-				bool queued;
-				err = orphan_member(f, child.id, true, &members[2], &queued);
-				if (!err && queued)
-					member_count++;
-			}
 			if (!err)
 				err = transact(f, members, member_count);
 		}
@@ -2621,12 +2615,6 @@ int ks_rename(struct ks_fs *f, stqr_object_id from, const char *name, stqr_objec
 				removed.ctime = ktime_get_real_ns();
 				if (!err)
 					err = member_set(&m[count++], dest, &removed);
-				if (!err && (removed.removed || !removed.links)) {
-					bool queued;
-					err = orphan_member(f, dest->id, true, &m[count], &queued);
-					if (!err && queued)
-						count++;
-				}
 			}
 			if (!err && !same && source->node.kind == 2)
 				err = guard_path(f, to, source->id, m, &count, to_path, to_length);

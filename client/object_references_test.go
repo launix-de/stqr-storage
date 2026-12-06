@@ -11,16 +11,13 @@ import (
 	"time"
 )
 
-func TestObjectReferenceCapabilityNegotiation(t *testing.T) {
+func TestFilesystemIgnoresLegacyReferenceCapability(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		advertised uint64
-		managed    bool
 	}{
-		// Independent wire allocations: format-only servers do not promise
-		// durable pins, even when they understand opaque bucket formats.
-		{"format-only", 1 << 17, false},
-		{"references", 1 << 18, true},
+		{"format-only", 1 << 17},
+		{"legacy-reference-bit", 1 << 18},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			peer, host := newWirePeer(t)
@@ -34,20 +31,14 @@ func TestObjectReferenceCapabilityNegotiation(t *testing.T) {
 			defer c.Close()
 			f := &Filesystem{store: c}
 			_, managed := f.managedReferences()
-			if c.ObjectReferencesSupported() != tc.managed || managed != tc.managed {
-				t.Fatal("HELLO enabled the wrong reference lifetime policy", managed)
+			if managed {
+				t.Fatal("filesystem used retired server reference protocol")
 			}
-			if !tc.managed {
-				token, err := f.Retain(ctx, ObjectID{42})
-				if err != nil || token != (ID{}) {
-					t.Fatal("unsupported server attempted to pin", token, err)
-				}
-				if err := f.CollectOrphans(ctx); err != nil {
-					t.Fatal("conservative collection fallback", err)
-				}
-				if peer.commits.Load() != 0 {
-					t.Fatal("format-only server received reference-aware mutations")
-				}
+			if _, err := f.Retain(ctx, ObjectID{42}); !errors.Is(err, ErrNotFound) {
+				t.Fatal("missing inode was accepted", err)
+			}
+			if peer.commits.Load() != 0 {
+				t.Fatal("filesystem emitted a reference mutation")
 			}
 		})
 	}

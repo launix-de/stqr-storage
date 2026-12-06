@@ -490,6 +490,24 @@ func (s *queuedFSBurstStore) Put(ctx context.Context, id ObjectID, data []byte, 
 	}
 	return info, err
 }
+func (s *queuedFSBurstStore) CAS(ctx context.Context, id ObjectID, offset uint64, before, data []byte, opt CASOptions) (ObjectInfo, error) {
+	if id != (ObjectID{61}) && id != (ObjectID{62}) && id != (ObjectID{71}) && id != (ObjectID{72}) && id != (ObjectID{73}) {
+		return s.MemoryFilesystemStore.CAS(ctx, id, offset, before, data, opt)
+	}
+	s.entered <- struct{}{}
+	select {
+	case <-s.releaseWrites:
+	case <-ctx.Done():
+		return ObjectInfo{}, ctx.Err()
+	}
+	info, err := s.MemoryFilesystemStore.CAS(ctx, id, offset, before, data, opt)
+	if err == nil {
+		s.mu.Lock()
+		s.queued = append(s.queued, queuedFSWrite{id, bytes.Clone(data)})
+		s.mu.Unlock()
+	}
+	return info, err
+}
 func (s *queuedFSBurstStore) Sync(ctx context.Context) error {
 	s.mu.Lock()
 	s.fences++
@@ -530,7 +548,7 @@ func TestFilesystemExternalBurstUsesCompletionWithoutImplicitSync(t *testing.T) 
 			}
 			next := snap.node
 			next.mode = 0711
-			next.edits = []fsBlockWrite{{id: ObjectID{61}, full: true, data: []byte("one")}, {id: ObjectID{62}, full: true, data: []byte("two")}}
+			next.edits = []fsBlockWrite{{id: ObjectID{61}, absent: true, full: true, data: []byte("one")}, {id: ObjectID{62}, absent: true, full: true, data: []byte("two")}}
 			done := make(chan error, 1)
 			go func() {
 				ok, err := f.transact(ctx, []fsTxMember{fsMember(snap, next)})
@@ -611,7 +629,7 @@ func TestFilesystemExternalBurstExplicitFenceFailureIsReturned(t *testing.T) {
 	}
 	next := snap.node
 	next.mode = 0711
-	next.edits = []fsBlockWrite{{id: ObjectID{71}, full: true, data: []byte("recover")}, {id: ObjectID{72}, full: true, data: []byte("also")}}
+	next.edits = []fsBlockWrite{{id: ObjectID{71}, absent: true, full: true, data: []byte("recover")}, {id: ObjectID{72}, absent: true, full: true, data: []byte("also")}}
 	if ok, err := f.transact(ctx, []fsTxMember{fsMember(snap, next)}); err != nil || !ok {
 		t.Fatal("normal mutation waited for failing physical sync", ok, err)
 	}
@@ -639,7 +657,7 @@ func TestFilesystemExternalBurstRepeatedObjectUsesCausalCompletion(t *testing.T)
 	s := &queuedFSBurstStore{MemoryFilesystemStore: NewMemoryFilesystemStore(), entered: make(chan struct{}, 8), releaseWrites: release, fenceStarted: make(chan struct{}, 8), releaseFence: release}
 	f := &Filesystem{store: s}
 	id := ObjectID{73}
-	jobs := []fsExternalWrite{{index: 0, write: fsBlockWrite{id: id, full: true, data: []byte("first")}}, {index: 1, write: fsBlockWrite{id: id, full: true, data: []byte("last")}}}
+	jobs := []fsExternalWrite{{index: 0, write: fsBlockWrite{id: id, absent: true, full: true, data: []byte("first")}}, {index: 1, write: fsBlockWrite{id: id, full: true, before: []byte("first"), data: []byte("last")}}}
 	if err := f.applyExternalWrites(ctx, ObjectID{74}, jobs, true); err != nil {
 		t.Fatal(err)
 	}

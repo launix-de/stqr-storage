@@ -41,9 +41,17 @@ into the host kernel for this audit.
 | Subscription/cache invalidation | Separate reader, bounded metadata cache and page invalidation | Subscription cache and FUSE invalidation | Shared subscription cache and WinFsp directory notifications; native cache timeouts zero |
 | Transport failure | Hard wait/reconnect; interrupt/forced-unmount cancellation | Go client request/reconnect semantics | Go client request/reconnect semantics |
 | Distributed application file locks | Not implemented; kernel locks are local | Not implemented | Not implemented |
-| Cooperative last-close reclamation | Regular files/directories and mmap lifetimes | Shared reference/orphan protocol | Shared reference/orphan protocol |
-| Crashed/abandoned reference collection | Exclusive offline recovery | Exclusive offline fsck | Linux offline fsck is the fallback |
+| Local last-close reclamation | Regular files/directories and mmap lifetimes | Shared Go filesystem local handles | Shared Go filesystem local handles |
+| Crashed-client orphan collection | Offline recovery after all mounts close | Offline fsck after all mounts close | Linux offline fsck is the fallback |
 | Kernel/OS integration support proven here | Linux 7.0.0-38 generic in disposable QEMU | Actual FUSE/VFS mounts | Portable and native callback tests, plus explicitly recorded WinFsp mount result |
+
+Concurrent mounts may access the same bucket. The unlinking client cleans up
+after its last local close, without checking other mounts. A foreign mount may
+close concurrently or earlier; its open-unlinked handle has no guaranteed
+payload lifetime after the unlinker's close. Offline fsck requires all mounts
+to be stopped.
+Overlay lower buckets remain read-only for every client while an upper refers
+to them.
 
 The common API and wire representation are in `client/filesystem_view.go`,
 `client/filesystem_format.go` and `client/filesystem_transaction.go`. Linux
@@ -98,8 +106,8 @@ changes and reopening the resulting graph through Go.
 
 Production release constraints:
 
-- Pin the complete server and client build set, including the reference protocol
-  capability and format revisions. Do not infer compatibility from the label
+- Pin the complete server and client build set, including format revisions.
+  Do not infer compatibility from the label
   `master` while open PRs are deployed in the cluster.
 - The matrix is not full feature parity. Windows hardlink creation, privileged xattr access, ACLs and distributed file locks are not implemented. Shared writable
   mmap coherence across independent mounts is not promised.
@@ -110,10 +118,9 @@ Production release constraints:
   versions, long-duration hardware/power-loss testing, full desktop/Explorer
   application compatibility and every Windows sharing/locking mode are outside
   the demonstrated test coverage.
-- Backends without cooperative references retain conservative offline-only
-  reclamation. Special-node and O_PATH lifetimes have explicit limitations in
-  the kernel/reclamation guides. Abandoned durable pins require exclusive offline
-  recovery; they must not be expired by guessing that a client is dead.
+- Special-node and O_PATH lifetimes have explicit limitations in the
+  kernel/reclamation guides. Offline fsck reclaims payload left by a crashed
+  unlinking client after all mounts close.
 
 These are release criteria and known limits, not newly invented corruption
 findings. Passing the listed checks supports a bounded trial with the tested

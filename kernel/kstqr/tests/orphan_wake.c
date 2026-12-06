@@ -81,6 +81,8 @@ static void *kmalloc(size_t n, int flags)
 	return oom ? NULL : malloc(n);
 }
 #define kfree free
+#define sq_alloc(n) calloc(1, n)
+#define sq_free free
 static void ks_schedule_orphans(struct ks_fs *f)
 {
 	assert(!f->orphan_wait_lock.held);
@@ -88,37 +90,18 @@ static void ks_schedule_orphans(struct ks_fs *f)
 		f->kicks++;
 }
 #include "orphan_wait_actual.h"
-struct ks_snapshot {
-	int unused;
-};
-struct buf {
-	u8 *p;
-	size_t n;
-};
-#define sq_alloc(n) calloc(1, n)
-#define sq_free free
 #define min_t(t, a, b) ((t)(a) < (t)(b) ? (t)(a) : (t)(b))
 #define cond_resched() ((void)0)
 static unsigned claims;
 static bool held = true, exists = true, register_race;
 static stqr_object_id busy = {{1}};
-static int orphan_snapshot(struct ks_fs *f, bool create, struct ks_snapshot *s, struct buf *b)
-{
-	(void)f;
-	(void)create;
-	(void)s;
-	if (!exists)
-		return -ENOENT;
-	b->n = 42;
-	b->p = calloc(1, 42);
-	memcpy(b->p + 10, busy.bytes, 32);
-	return 0;
-}
 static int collect_orphan(struct ks_fs *f, stqr_object_id id)
 {
 	assert(!f->orphan_wait_lock.held);
 	assert(!memcmp(id.bytes, busy.bytes, 32));
 	claims++;
+	if (!exists)
+		return 0;
 	if (register_race) {
 		register_race = false;
 		ks_orphan_released(f, id);
@@ -130,8 +113,6 @@ static int collect_orphan(struct ks_fs *f, stqr_object_id id)
 	exists = false;
 	return 0;
 }
-static void ks_snapshot_free(struct ks_snapshot *s) { (void)s; }
-static void drop(struct buf *b) { free(b->p); }
 #include "orphan_collect_actual.h"
 struct ks_file_reference {
 	struct work_struct cleanup;
@@ -197,46 +178,52 @@ static bool scan(struct ks_fs *f)
 }
 int main(void)
 {
-	struct ks_fs f = {.references = true};
+	struct ks_fs f = {0};
+	/* A foreign mount's orphan never belongs to this mount. */
+	assert(!scan(&f) && claims == 0 && exists);
+	ks_orphan_mark_owned(&f, busy);
+	assert(f.kicks == 1);
 	assert(scan(&f) && claims == 1);
 	assert(orphan_wait_find(&f, busy));
 	for (unsigned i = 0; i < 10000; i++)
 		release(&f, 2);
-	assert(f.kicks == 0 && claims == 1);
+	assert(f.kicks == 1 && claims == 1);
 	release(&f, 1);
-	assert(f.kicks == 1);
+	assert(f.kicks == 2);
 	held = false;
 	assert(!scan(&f) && !exists && !orphan_wait_find(&f, busy));
-	// A remote release has no local wake: the existing pending/HZ retry is enough.
+	// An open writeback failure leaves the orphan for offline fsck.
 	exists = held = true;
-	assert(scan(&f));
-	unsigned before = f.kicks;
-	held = false;
-	assert(!scan(&f) && f.kicks == before && !exists);
+	ks_orphan_mark_owned(&f, busy);
+	ks_orphan_mark_retained(&f, busy);
+	assert(!scan(&f) && exists && orphan_wait_find(&f, busy));
+	ks_orphan_clear_waiting(&f);
 	// A last release racing registration cannot be lost: pending schedules HZ.
 	exists = held = register_race = true;
+	ks_orphan_mark_owned(&f, busy);
 	assert(scan(&f));
 	assert(!held && orphan_wait_find(&f, busy));
 	assert(!scan(&f) && !exists);
-	// Missing advisory storage is never permission to free, nor a lost retry.
+	// Missing RAM ownership is never permission to free another mount's orphan.
 	exists = held = oom = true;
-	assert(scan(&f));
+	ks_orphan_mark_owned(&f, busy);
+	assert(!scan(&f));
 	oom = false;
 	assert(!orphan_wait_find(&f, busy));
 	held = false;
+	assert(!scan(&f) && exists);
+	ks_orphan_mark_owned(&f, busy);
 	assert(!scan(&f) && !exists);
 	// Another client removed the queue entry: prune the stale advisory node.
 	exists = held = true;
-	assert(scan(&f));
+	ks_orphan_mark_owned(&f, busy);
 	exists = false;
 	assert(!scan(&f) && !orphan_wait_find(&f, busy));
-	exists = true;
-	assert(scan(&f));
 	f.stopping = true;
 	release(&f, 1);
 	ks_orphan_clear_waiting(&f);
 	assert(!orphan_wait_find(&f, busy));
-	puts("KSTQR_ORPHAN_WAKE_PASS unrelated=10000 relevant=1 remote_retry=1 race_retry=1 "
-	     "oom_retry=1 stale_pruned=1");
+	puts("KSTQR_ORPHAN_WAKE_PASS local_owner=1 unrelated=10000 retained=1 race_retry=1 "
+	     "oom_safe=1 stale_pruned=1");
 	return 0;
 }

@@ -48,7 +48,6 @@ export const OP = Object.freeze({
   SPACE: 0x11b,
   LEASE: 0x11c,
   END_LEASE: 0x11d,
-  REFERENCE: 0x121,
   CONNECTION_SYNC: 0x122,
 });
 export class StatusError extends Error {
@@ -716,7 +715,7 @@ export class Client {
           new Writer()
             .u16(2)
             .u16(2)
-            .u64(8192n | 262144n | 2097152n | 524288n | 512n | 16777216n | CAPABILITY_DIGEST_TRAILER)
+            .u64(8192n | 2097152n | 524288n | 512n | 16777216n | CAPABILITY_DIGEST_TRAILER)
             .text("stqr-js")
             .bytes(),
           { signal },
@@ -772,7 +771,6 @@ export class Client {
           op === OP.INVALIDATE ||
           op === OP.LIST ||
           op === OP.SCAN ||
-          op === OP.REFERENCE ||
           op === OP.ACCEPTED),
       oid = routed ? hex(body.subarray(16, 48)) : null;
     for (let attempt = 0, redirects = 0; ; attempt++) {
@@ -1685,97 +1683,6 @@ export class Client {
     this.transports.clear();
   }
 
-  async reference(oid, tokenId, action, o = {}) {
-    unhex(oid);
-    unhex(tokenId, 16);
-    if (
-      tokenId === ZERO ||
-      !Number.isInteger(action) ||
-      action < 0 ||
-      action > 8
-    )
-      throw RangeError("Invalid reference action");
-    const root = hex(
-      sha256(new TextEncoder().encode("STQR object references v1")),
-    );
-    if (oid === root)
-      throw RangeError("Reference root cannot reference itself");
-    const reply = await this.call(
-        OP.REFERENCE,
-        this.ref(root).raw(unhex(oid)).u8(action).id(tokenId).bytes(),
-        o,
-      ),
-      r = new Reader(reply.result),
-      granted = r.bool();
-    r.done();
-    if (!granted) throw new StatusError(409, "WOULD_BLOCK");
-    return granted;
-  }
-  pinObject(id, token, o = {}) {
-    return this.reference(id, token, 0, o);
-  }
-  unpinObject(id, token, o = {}) {
-    return this.reference(id, token, 1, o);
-  }
-  claimObjectRetirement(id, token, o = {}) {
-    return this.reference(id, token, 2, o);
-  }
-  releaseObjectRetirement(id, token, o = {}) {
-    return this.reference(id, token, 3, o);
-  }
-  pinObjectDependency(id, token, o = {}) {
-    return this.reference(id, token, 4, o);
-  }
-  unpinObjectDependency(id, token, o = {}) {
-    return this.reference(id, token, 5, o);
-  }
-  resetAbandonedObjectReferences(o = {}) {
-    return this.reference(OZERO, newID(), 6, o);
-  }
-  reclaimBucketMetadata(o = {}) {
-    return this.reference(OZERO, newID(), 7, o);
-  }
-  async canReclaimDependencies(o = {}) {
-    try {
-      return await this.reference(OZERO, newID(), 8, o);
-    } catch (error) {
-      if (error.status === 409) return false;
-      throw error;
-    }
-  }
-  objectReferencesSupported() {
-    return !!(this.capabilities & 262144n);
-  }
-  async readObjectDependencies(o = {}) {
-    const root = hex(
-      sha256(new TextEncoder().encode("STQR object references v1")),
-    );
-    let data;
-    try {
-      ({ data } = await this.get(root, o));
-    } catch (error) {
-      if (error.status === 404) return [];
-      throw error;
-    }
-    const r = new Reader(data);
-    invariant(new TextDecoder().decode(r.take(4)) === "ORF1");
-    const bucket = r.id(),
-      n = r.u32();
-    // The object bytes bound the count. Reference capacity is not a fixed
-    // protocol limit; u32 * 81 is exact within JavaScript's safe integer range.
-    invariant(data.length === 24 + n * 81);
-    const ids = new Set();
-    for (let i = 0; i < n; i++) {
-      const id = hex(r.take(32));
-      r.take(32);
-      r.id();
-      const flags = r.u8();
-      invariant(flags <= 2);
-      if (flags === 2) ids.add(id);
-    }
-    r.done();
-    return bucket === this.bucket ? [...ids] : [];
-  }
   async subscribe(oid, o = {}) {
     return this.listen(oid, o, OP.SUBSCRIBE);
   }

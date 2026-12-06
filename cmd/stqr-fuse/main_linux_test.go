@@ -56,6 +56,10 @@ func TestRunCancelledBeforeConnect(t *testing.T) {
 
 func TestFsckOptions(t *testing.T) {
 	base := []string{"-uri", "http://localhost:7419", "-username", "alice", "-password", "secret", "-bucket", "0123456789abcdef0123456789abcdef", "--fsck"}
+	withUppers := append(append([]string{}, base...), "--fsck-upper=upper-a", "--fsck-upper=upper-b")
+	if opt, err := parseOptions(withUppers, io.Discard); err != nil || len(opt.fsckUppers) != 2 || opt.fsckUppers[0] != "upper-a" || opt.fsckUppers[1] != "upper-b" {
+		t.Fatalf("explicit upper buckets: %+v %v", opt.fsckUppers, err)
+	}
 	for _, tail := range [][]string{nil, {"/mnt/stqr"}} {
 		opt, err := parseOptions(append(append([]string{}, base...), tail...), io.Discard)
 		if err != nil || !opt.fsck {

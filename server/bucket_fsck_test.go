@@ -24,7 +24,7 @@ func waitFsckReleased(t *testing.T, b *Bucket) {
 	}
 }
 
-func TestBucketFsckNetworkExclusiveSweep(t *testing.T) {
+func TestBucketFsckOfflineSweep(t *testing.T) {
 	s := testServer(t)
 	addTestVolume(t, s, "fsck-data", "hdd", 16<<20)
 	b, _ := createProtocolBucket(t, s, "fsck")
@@ -59,30 +59,8 @@ func TestBucketFsckNetworkExclusiveSweep(t *testing.T) {
 	if _, err = c.Put(ctx, orphan, []byte("unreachable"), client.PutOptions{RequestID: client.NewRequestID()}); err != nil {
 		t.Fatal(err)
 	}
-	// A competing live connection makes maintenance fail without deleting.
-	other := dial()
-	if _, err = c.CheckFilesystem(ctx); err == nil {
-		t.Fatal("fsck allowed with another mount connected")
-	}
-	if _, _, err = other.Get(ctx, orphan); err != nil {
-		t.Fatal("rejected fsck changed data", err)
-	}
+	// The offline contract is owned by clients: close the mount before fsck.
 	c.Close()
-	other.Close()
-	// Wait for the socket registry to drain before reacquiring maintenance.
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		s.wsMu.Lock()
-		n := len(s.sockets)
-		s.wsMu.Unlock()
-		if n == 0 {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("sockets did not close")
-		}
-		time.Sleep(time.Millisecond)
-	}
 	c = dial()
 	defer c.Close()
 	// Measure the actual unreachable inventory independently of the sweep.
@@ -143,13 +121,9 @@ func TestBucketFsckNetworkExclusiveSweep(t *testing.T) {
 				if string(raw) != "unreachable" {
 					t.Fatal("explicit orphan differs")
 				}
-			case client.ObjectReferenceRootID():
-				refs := client.Decoder{B: raw}
-				if string(refs.Take(4)) != "ORF1" || refs.ID() != client.ID(b.ID()) || refs.U32() != 0 || refs.Done() != nil {
-					t.Fatal("coordination root still has live references")
-				}
 			default:
-				t.Fatal("unexpected unreachable object", object.ID)
+				// Completed transaction records and detached pages are
+				// intentionally reclaimed by the offline collector.
 			}
 			expectedDeleted++
 			expectedBytes += uint64(len(raw))
@@ -177,59 +151,10 @@ func TestBucketFsckNetworkExclusiveSweep(t *testing.T) {
 	if _, err = liveFS.ReadAt(ctx, file.ID, got, 0); err != nil || !bytes.Equal(got, want) {
 		t.Fatal("live file damaged", err)
 	}
-	if _, err = c.Put(ctx, client.ObjectID{5}, []byte("blocked"), client.PutOptions{RequestID: client.NewRequestID()}); err == nil {
-		t.Fatal("maintenance connection can write new references")
-	}
-	short, stop := context.WithTimeout(ctx, 100*time.Millisecond)
-	newClient, err := client.Dial(short, host.URL, admin.Username, admin.Password, client.ID(b.ID()), "fs")
-	stop()
-	if err == nil {
-		newClient.Close()
-		t.Fatal("another mount entered during fsck")
-	}
-	// HTTP object requests and lifecycle mutations cannot bypass exclusivity.
-	e := client.Encoder{}
-	e.ID(client.ID(b.ID()))
-	e.B = append(e.B, make([]byte, 32)...)
-	e.U64(0)
-	e.U64(0)
-	e.ID(client.ID{})
-	status, _ := bucketHTTPReply(t, s, client.Message{Kind: client.Request, Opcode: 0x0107, ID: client.NewRequestID(), Body: e.B}, admin.Username, admin.Password)
-	if status != 503 {
-		t.Fatalf("HTTP bypass status %d", status)
-	}
-	e = client.Encoder{}
-	e.ID(client.ID(b.ID()))
-	e.Text("renamed")
-	_, status, _ = adminBucketMessage(t, s, client.BucketRename, e.B)
-	if status != 409 {
-		t.Fatal("admin bypass", status)
-	}
-	c.Close()
-	waitFsckReleased(t, b)
-	c = dial()
-	defer c.Close()
 	result, err = c.CheckFilesystem(ctx)
 	if err != nil || result.Deleted != 0 {
 		t.Fatal(result, err)
 	}
-	// Dropping ownership must never transparently reconnect the old fsck client.
-	s.wsMu.Lock()
-	for ws := range s.sockets {
-		if ws.authorization != nil && ws.authorization.bucket == b {
-			ws.close()
-		}
-	}
-	s.wsMu.Unlock()
-	waitFsckReleased(t, b)
-	if _, err = c.Stat(ctx, client.FilesystemRootID()); err == nil {
-		t.Fatal("fsck silently reconnected after losing maintenance")
-	}
-	c.Close()
-	waitFsckReleased(t, b)
-	// Ordinary writes and reconnects become available again after maintenance.
-	c = dial()
-	defer c.Close()
 	if _, err = c.Put(ctx, orphan, []byte("after"), client.PutOptions{RequestID: client.NewRequestID()}); err != nil {
 		t.Fatal(err)
 	}

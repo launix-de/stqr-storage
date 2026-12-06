@@ -602,12 +602,6 @@ static int ov_publish(struct ks_fs *f, struct ks_overlay_state *s)
 				memset(&s->orphan_member, 0, sizeof(s->orphan_member));
 				count++;
 			}
-			if (s->orphan) {
-				bool queued;
-				err = orphan_member(f, s->orphan_id, true, &m[count], &queued);
-				if (!err && queued)
-					count++;
-			}
 			if (!err) {
 				err = transact(f, m, count);
 			}
@@ -1420,8 +1414,6 @@ static int ov_mark_orphan(struct ks_fs *f, struct ks_overlay_state *s,
 	struct ks_snapshot *old;
 	struct ks_node next;
 	int err;
-	if (!f->references)
-		return 0;
 	if (virtual_directory) {
 		s->orphan = true;
 		s->orphan_id = id;
@@ -1461,7 +1453,7 @@ static int ks_overlay_prune_orphan(struct ks_fs *f, stqr_object_id id)
 			struct ov_dir *d = s->dirs[i];
 			if (!eqid(d->id, id) || !d->node.removed)
 				continue;
-			/* Only the specifically claimed, removed virtual directory is
+			/* Only this locally owned, removed virtual directory is
 			 * pruned. Keep parent whiteouts and all other namespace entries. */
 			drop(&d->image);
 			sq_free(d->entries);

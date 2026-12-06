@@ -212,6 +212,9 @@ void ks_object_reference_pair(struct ks_fs *, stqr_id, struct ks_fs *, stqr_id,
 int ks_collect_orphans(struct ks_fs *, bool *);
 void ks_schedule_orphans(struct ks_fs *);
 void ks_orphan_released(struct ks_fs *, stqr_object_id);
+void ks_orphan_mark_owned(struct ks_fs *, stqr_object_id);
+void ks_orphan_mark_retained(struct ks_fs *, stqr_object_id);
+bool ks_orphan_local_open(struct ks_fs *, stqr_object_id);
 void ks_orphan_clear_waiting(struct ks_fs *);
 int ks_setattr(struct ks_fs *, stqr_object_id, struct iattr *);
 int ks_log_rpc(struct ks_fs *, unsigned, stqr_object_id, u64, void *, size_t,

@@ -76,15 +76,8 @@ func (f *Filesystem) objectBytes(ctx context.Context, id ObjectID) ([]byte, Obje
 }
 func (f *Filesystem) stageBlock(ctx context.Context, n *fsNode, id ObjectID, offset uint64, data []byte, full bool) error {
 	var before []byte
-	_, nativePut := f.store.(interface {
-		Put(context.Context, ObjectID, []byte, PutOptions) (ObjectInfo, error)
-	})
 	var err error
-	if nativePut && !full {
-		_, err = f.blockInfo(ctx, id)
-	} else {
-		before, _, err = f.store.Get(ctx, id)
-	}
+	before, _, err = f.store.Get(ctx, id)
 	absent := errors.Is(err, ErrNotFound)
 	if err != nil && !absent {
 		return err
@@ -129,21 +122,12 @@ func (f *Filesystem) stageBlock(ctx context.Context, n *fsNode, id ObjectID, off
 		offset = 0
 		full = true
 	}
-	if nativePut {
-		before = nil
-	}
 	n.edits = append(n.edits, fsBlockWrite{id: id, before: bytes.Clone(before), absent: absent, full: full, offset: offset, data: bytes.Clone(data)})
 	return nil
 }
 func (f *Filesystem) stageRemoval(ctx context.Context, n *fsNode, id ObjectID) error {
-	before, _, err := f.store.Get(ctx, id)
-	if errors.Is(err, ErrNotFound) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	n.edits = append(n.edits, fsBlockWrite{id: id, before: bytes.Clone(before), remove: true})
+	// An existing reader may still be using the old inode image. Reclaim the
+	// detached block only during offline fsck after all mounts have closed.
 	return nil
 }
 func (f *Filesystem) indexIDs(ctx context.Context, b fsBlob) ([]ObjectID, error) {

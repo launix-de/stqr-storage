@@ -16,14 +16,9 @@ import (
 // explicit tombstone. A record must never be purged while a clone depends on it.
 type cowGraph map[volume.ID][]volume.ID
 
-// The server's reference root describes holders in exactly one bucket. Its
-// embedded bucket ID has always made inherited holders invalid (see ORF1
-// decoding). It is coordination state, not clonable user payload. Never read it
-// through a clone edge or preserve a source holder list into another bucket:
-// doing so adds useless cross-bucket writes and durability fences to open/close.
-func bucketLocalReferenceRoot(object volume.ObjectID) bool {
-	return object == volume.ObjectID(client.ObjectReferenceRootID())
-}
+// Kept while old call sites are retired. All object IDs now have identical COW
+// semantics, including the former reference-root ID on existing volumes.
+func bucketLocalReferenceRoot(volume.ObjectID) bool { return false }
 
 type cowSnapshot struct {
 	bucket         volume.ID
@@ -61,7 +56,7 @@ func (g cowGraph) resolve(ctx context.Context, store cowObjects, bucket volume.I
 		return nil, err
 	}
 	own, err := store.capture(ctx, bucket, object)
-	if err != nil || own != nil || bucketLocalReferenceRoot(object) {
+	if err != nil || own != nil {
 		return own, err
 	}
 	if seen[bucket] {

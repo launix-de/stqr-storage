@@ -322,12 +322,11 @@ func TestFilesystemNativeMutationsDeferUntilExplicitSync(t *testing.T) {
 			if _, err = f.ReadAt(ctx, node.ID, got, 0); err != nil || !bytes.Equal(got, data) {
 				t.Fatal("accepted write lacks visibility", err)
 			}
-			token := NewRequestID()
-			refs, _ := f.managedReferences()
-			if err = refs.PinObject(ctx, node.ID, token); err != nil {
+			token, err := f.Retain(ctx, node.ID)
+			if err != nil {
 				t.Fatal(err)
 			}
-			if err = refs.UnpinObject(ctx, node.ID, token); err != nil {
+			if err = f.Release(ctx, node.ID, token); err != nil {
 				t.Fatal(err)
 			}
 			if err = f.Unlink(ctx, FilesystemRootID(), "file"); err != nil {
@@ -336,8 +335,8 @@ func TestFilesystemNativeMutationsDeferUntilExplicitSync(t *testing.T) {
 			if p.fences.Load() != 0 || p.durable.Load() != 0 || p.refsDurable.Load() != 0 {
 				t.Fatal("normal filesystem operation requested persistence", p.fences.Load(), p.durable.Load(), p.refsDurable.Load())
 			}
-			if p.accepted.Load() < 10 || p.refsAccepted.Load() == 0 {
-				t.Fatal("metadata/reference acceptance not exercised", p.accepted.Load(), p.refsAccepted.Load())
+			if p.accepted.Load() < 10 || p.refsAccepted.Load() != 0 {
+				t.Fatal("filesystem unexpectedly used server references", p.accepted.Load(), p.refsAccepted.Load())
 			}
 			if err = f.Sync(ctx, FilesystemRootID()); err != nil {
 				t.Fatal(err)

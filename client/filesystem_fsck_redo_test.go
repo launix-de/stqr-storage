@@ -118,7 +118,7 @@ func TestFilesystemOfflineRedoMissingAndAlreadyApplied(t *testing.T) {
 	}
 }
 
-func TestFilesystemOfflineRedoGrowthPreservesOnlineFastPaths(t *testing.T) {
+func TestFilesystemOfflineRedoGrowthAndOnlineCAS(t *testing.T) {
 	ctx := context.Background()
 	s := &restrictedFsckStore{fsckMemory: &fsckMemory{MemoryFilesystemStore: NewMemoryFilesystemStore()}, applied: map[ObjectID][][]byte{}}
 	f := &Filesystem{store: s}
@@ -126,15 +126,17 @@ func TestFilesystemOfflineRedoGrowthPreservesOnlineFastPaths(t *testing.T) {
 	if _, err := s.fsckMemory.CAS(ctx, id, 0, nil, []byte("ab"), CASOptions{Scope: CASObject, MutationOptions: MutationOptions{Absent: true}}); err != nil {
 		t.Fatal(err)
 	}
-	for index, write := range []fsBlockWrite{{id: id, full: true, data: []byte("next")}, {id: id, offset: 5, data: []byte("z")}} {
-		err := f.applyFSWrite(ctx, tx, uint64(index), write)
-		var status *StatusError
-		if !errors.As(err, &status) || status.Status != 409 {
-			t.Fatalf("ordinary online REDO stopped using native PUT path: %v", err)
+	for index, write := range []fsBlockWrite{{id: id, full: true, before: []byte("ab"), data: []byte("next")}, {id: id, offset: 5, before: []byte("next"), data: []byte("z")}} {
+		if err := f.applyFSWrite(ctx, tx, uint64(index), write); err != nil {
+			t.Fatal(err)
 		}
 	}
-	if s.put != 1 || s.ranged != 1 {
-		t.Fatalf("online fast paths: PUT%d RANGE%d", s.put, s.ranged)
+	if s.put != 0 || s.ranged != 0 {
+		t.Fatalf("online REDO used unconditional mutations: PUT%d RANGE%d", s.put, s.ranged)
+	}
+	id = ObjectID{96}
+	if _, err := s.fsckMemory.CAS(ctx, id, 0, nil, []byte("ab"), CASOptions{Scope: CASObject, MutationOptions: MutationOptions{Absent: true}}); err != nil {
+		t.Fatal(err)
 	}
 	ctx = context.WithValue(ctx, fsOfflineRecoveryKey{}, true)
 	write := fsBlockWrite{id: id, offset: 5, data: []byte("z")}

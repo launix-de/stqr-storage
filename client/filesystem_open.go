@@ -30,14 +30,9 @@ type fsDependencyStore interface {
 }
 
 func (f *Filesystem) managedReferences() (fsReferenceStore, bool) {
-	if support, ok := f.store.(interface{ ObjectReferencesSupported() bool }); ok && !support.ObjectReferencesSupported() {
-		return nil, false
-	}
-	refs, ok := f.store.(fsReferenceStore)
-	_, deletes := f.store.(interface {
-		Delete(context.Context, ObjectID, DeleteOptions) error
-	})
-	return refs, ok && deletes
+	// Legacy servers may still advertise ObjectReference. The filesystem no
+	// longer uses it: orphan retirement is an offline filesystem operation.
+	return nil, false
 }
 
 // Only owner-derived blocks can be retired online. Legacy immutable blocks may
@@ -315,120 +310,100 @@ func (f *Filesystem) retirePinnedIntent(ctx context.Context, id ObjectID, tx fsT
 	}
 }
 
-// Retain registers a visible open reference before exposing a handle. A linked
-// inode is checked after pinning, so unlink cannot race the lifetime acquisition.
-// Minimal custom stores keep the older conservative, offline-only lifecycle.
+// Retain records a process-local open handle. Namespace removal serializes with
+// this registration; mounts do not coordinate open handles with one another.
 func (f *Filesystem) Retain(ctx context.Context, id ObjectID) (RequestID, error) {
-	if support, ok := f.store.(interface{ ObjectReferencesSupported() bool }); ok && !support.ObjectReferencesSupported() {
-		return RequestID{}, nil
-	}
-	s, ok := f.store.(fsReferenceStore)
-	if !ok {
-		return RequestID{}, nil
-	}
-	token := NewRequestID()
-	if err := s.PinObject(ctx, id, token); err != nil {
-		return RequestID{}, err
-	}
+	f.openMu.Lock()
+	defer f.openMu.Unlock()
 	n, _, err := f.load(ctx, id)
 	if err == nil && fsLinks(n) == 0 {
 		err = syscall.ENOENT
 	}
 	if err != nil {
-		fsDetachedCleanup(ctx, func(clean context.Context) error { return s.UnpinObject(clean, id, token) })
 		return RequestID{}, err
 	}
+	// Unlink leaves the inode and payload until this client's final close.
+	token := NewRequestID()
+	if f.openHandles == nil {
+		f.openHandles = make(map[RequestID]ObjectID)
+	}
+	if f.openCounts == nil {
+		f.openCounts = make(map[ObjectID]uint32)
+	}
+	f.openHandles[token] = id
+	f.openCounts[id]++
 	return token, nil
 }
 
 // Release is called only after the last in-flight operation on this handle.
 // A read-only caller releases its pin but leaves cleanup to a cooperating writer.
 func (f *Filesystem) Release(ctx context.Context, id ObjectID, token RequestID) error {
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
 	if token == (RequestID{}) {
 		return nil
 	}
-	s, ok := f.store.(fsReferenceStore)
-	if !ok {
-		return ErrNotImplemented
+	f.openMu.Lock()
+	if f.openHandles[token] != id {
+		f.openMu.Unlock()
+		return ErrPrecondition
 	}
-	if err := s.UnpinObject(ctx, id, token); err != nil {
-		return err
+	delete(f.openHandles, token)
+	if f.openCounts[id] <= 1 {
+		delete(f.openCounts, id)
+	} else {
+		f.openCounts[id]--
 	}
-	if !f.readOnly {
-		err := f.CollectOrphans(ctx)
-		if !errors.Is(err, ErrUnauthorized) {
-			return err
-		}
+	f.openMu.Unlock()
+	if f.readOnly {
+		return nil
 	}
-	return nil
+	return f.CollectOrphans(ctx)
 }
 
 func (o *OverlayFilesystem) Retain(ctx context.Context, id ObjectID) (RequestID, error) {
-	token := NewRequestID()
-	var held []fsReferenceStore
-	for _, f := range []*Filesystem{o.upper, o.lower} {
-		if support, known := f.store.(interface{ ObjectReferencesSupported() bool }); known && !support.ObjectReferencesSupported() {
-			continue
-		}
-		if refs, ok := f.store.(fsReferenceStore); ok {
-			if err := refs.PinObject(ctx, id, token); err != nil {
-				for _, old := range held {
-					fsDetachedCleanup(ctx, func(clean context.Context) error { return old.UnpinObject(clean, id, token) })
-				}
-				return RequestID{}, err
-			}
-			held = append(held, refs)
-		}
-	}
+	o.upper.openMu.Lock()
+	defer o.upper.openMu.Unlock()
 	info, err := o.Stat(ctx, id)
 	if err == nil && (info.Removed || info.Nlink == 0) {
 		err = syscall.ENOENT
 	}
 	if err != nil {
-		for _, old := range held {
-			fsDetachedCleanup(ctx, func(clean context.Context) error { return old.UnpinObject(clean, id, token) })
-		}
 		return RequestID{}, err
 	}
-	if len(held) == 0 {
-		return RequestID{}, nil
+	token := NewRequestID()
+	if o.upper.openHandles == nil {
+		o.upper.openHandles = make(map[RequestID]ObjectID)
 	}
+	if o.upper.openCounts == nil {
+		o.upper.openCounts = make(map[ObjectID]uint32)
+	}
+	o.upper.openHandles[token] = id
+	o.upper.openCounts[id]++
 	return token, nil
 }
 
 func (o *OverlayFilesystem) Release(ctx context.Context, id ObjectID, token RequestID) error {
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
 	if token == (RequestID{}) {
 		return nil
 	}
-	var first error
-	for _, f := range []*Filesystem{o.upper, o.lower} {
-		if support, known := f.store.(interface{ ObjectReferencesSupported() bool }); known && !support.ObjectReferencesSupported() {
-			continue
-		}
-		if refs, ok := f.store.(fsReferenceStore); ok {
-			if err := refs.UnpinObject(ctx, id, token); err != nil && first == nil {
-				first = err
-			}
-		}
+	o.upper.openMu.Lock()
+	if o.upper.openHandles[token] != id {
+		o.upper.openMu.Unlock()
+		return ErrPrecondition
 	}
-	if first != nil {
-		return first
+	delete(o.upper.openHandles, token)
+	if o.upper.openCounts[id] <= 1 {
+		delete(o.upper.openCounts, id)
+	} else {
+		o.upper.openCounts[id]--
 	}
-	err := o.CollectOrphans(ctx)
-	if errors.Is(err, ErrUnauthorized) {
+	o.upper.openMu.Unlock()
+	if o.upper.readOnly {
 		return nil
 	}
-	return err
+	return o.CollectOrphans(ctx)
 }
 
 func (o *OverlayFilesystem) markUpperOrphan(ctx context.Context, s *overlayState, id ObjectID) error {
-	if _, ok := o.upper.managedReferences(); !ok {
-		return nil
-	}
 	child, err := o.upper.snapshot(ctx, id)
 	if errors.Is(err, ErrNotFound) {
 		return nil
@@ -503,15 +478,11 @@ func (f *Filesystem) orphanSnapshot(ctx context.Context, create bool) (fsSnapsho
 }
 
 func (f *Filesystem) withOrphan(ctx context.Context, members []fsTxMember, id ObjectID) ([]fsTxMember, error) {
-	if _, ok := f.managedReferences(); !ok {
-		return members, nil
-	}
 	if _, ok := f.store.(interface {
 		Delete(context.Context, ObjectID, DeleteOptions) error
 	}); !ok {
 		return members, nil
 	}
-	f.scheduleOrphanCleanup()
 	s, ids, err := f.orphanSnapshot(ctx, true)
 	if err != nil {
 		return nil, err
@@ -534,15 +505,23 @@ func (f *Filesystem) withOrphan(ctx context.Context, members []fsTxMember, id Ob
 	return append(members, fsMember(s, n)), nil
 }
 
-// CollectOrphans retires only zero-link inodes while holding a generic exclusive
-// claim that excludes every open pin. No namespace sweep occurs online. Failure
-// during deletion leaves unreachable objects for the explicit offline fsck.
+// markOwnedOrphanLocked runs only after the namespace transaction committed.
+// openMu also serializes Retain with that transaction's publication.
+func (f *Filesystem) markOwnedOrphanLocked(id ObjectID) {
+	if f.ownedOrphans == nil {
+		f.ownedOrphans = make(map[ObjectID]bool)
+	}
+	f.ownedOrphans[id] = true
+}
+
+// CollectOrphans retires only inodes unlinked by this client and no longer held
+// open here. Other mounts are not queried; cross-mount open-unlinked sharing is
+// outside the filesystem contract. Failed cleanup remains for offline fsck.
 func (f *Filesystem) CollectOrphans(ctx context.Context) error {
 	return f.collectOrphans(ctx, nil)
 }
 
-// Overlay directory inodes live inside STOM, so their last-reference cleanup
-// retires only the explicitly orphan-listed directory record under its ID claim.
+// Overlay directory inodes live inside STOM and use the same local ownership.
 func (o *OverlayFilesystem) CollectOrphans(ctx context.Context) error {
 	return o.upper.collectOrphans(ctx, func(ctx context.Context, id ObjectID) error {
 		return o.edit(ctx, func(s *overlayState) error {
@@ -557,8 +536,7 @@ func (o *OverlayFilesystem) CollectOrphans(ctx context.Context) error {
 }
 
 func (f *Filesystem) collectOrphans(ctx context.Context, virtual func(context.Context, ObjectID) error) error {
-	refs, ok := f.managedReferences()
-	if !ok || f.readOnly {
+	if f.readOnly {
 		return nil
 	}
 	del, ok := f.store.(interface {
@@ -567,65 +545,93 @@ func (f *Filesystem) collectOrphans(ctx context.Context, virtual func(context.Co
 	if !ok {
 		return nil
 	}
-	_, ids, err := f.orphanSnapshot(ctx, false)
-	if errors.Is(err, ErrNotFound) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	for _, id := range ids {
-		token := NewRequestID()
-		if err := refs.ClaimObjectRetirement(ctx, id, token); errors.Is(err, ErrWouldBlock) {
+	f.openMu.Lock()
+	ids := make([]ObjectID, 0, len(f.ownedOrphans))
+	for id := range f.ownedOrphans {
+		if f.retiringOrphans[id] {
 			continue
-		} else if err != nil {
-			return err
 		}
+		if f.openCounts[id] == 0 {
+			if f.retiringOrphans == nil {
+				f.retiringOrphans = make(map[ObjectID]bool)
+			}
+			f.retiringOrphans[id] = true
+			ids = append(ids, id)
+		}
+	}
+	f.openMu.Unlock()
+	defer func() {
+		f.openMu.Lock()
+		for _, id := range ids {
+			delete(f.retiringOrphans, id)
+		}
+		f.openMu.Unlock()
+	}()
+	for _, id := range ids {
 		err := func() error {
-			defer fsDetachedCleanup(ctx, func(clean context.Context) error { return refs.ReleaseObjectRetirement(clean, id, token) })
-			n, _, err := f.load(ctx, id)
-			if errors.Is(err, ErrNotFound) {
-				if virtual != nil {
-					if err := virtual(ctx, id); err != nil {
-						return err
+			f.openMu.Lock()
+			pending, prepared := f.pendingOrphanDeletes[id]
+			f.openMu.Unlock()
+			if !prepared {
+				n, _, err := f.load(ctx, id)
+				if errors.Is(err, ErrNotFound) {
+					if virtual != nil {
+						return virtual(ctx, id)
 					}
+					return nil
 				}
-				return f.removeOrphan(ctx, id)
-			}
-			if err != nil {
-				return err
-			}
-			if fsLinks(n) != 0 {
-				return f.removeOrphan(ctx, id)
-			}
-			// Kernel special-file handles bypass the filesystem open callback.
-			// Their heads remain for the explicit offline collector across all
-			// cooperating implementations, rather than treating absent pins as
-			// proof that these handles have closed.
-			if n.kind != fsFile && n.kind != fsDirectory {
-				return nil
-			}
-			blocks, err := f.ownedBlockIDs(ctx, id, n.blob)
-			if err != nil {
-				return err
-			}
-			owned := map[ObjectID]bool{id: true}
-			for _, block := range blocks {
-				owned[block] = true
-			}
-			// Remove the inode before its payload so no new reference can be
-			// acquired after this claim is released, even on a partial failure.
-			if err = del.Delete(ctx, id, DeleteOptions{RequestID: NewRequestID()}); err != nil && !errors.Is(err, ErrNotFound) {
-				return err
-			}
-			delete(owned, id)
-			for object := range owned {
-				if err = del.Delete(ctx, object, DeleteOptions{RequestID: NewRequestID()}); err != nil && !errors.Is(err, ErrNotFound) {
+				if err != nil {
 					return err
 				}
+				if fsLinks(n) != 0 {
+					return nil
+				}
+				// Kernel special-file handles bypass the normal open callback.
+				// Leave those for offline fsck.
+				if n.kind != fsFile && n.kind != fsDirectory {
+					return nil
+				}
+				blocks, err := f.ownedBlockIDs(ctx, id, n.blob)
+				if err != nil {
+					return err
+				}
+				seen := map[ObjectID]bool{id: true}
+				pending = []ObjectID{id}
+				for _, block := range blocks {
+					if !seen[block] {
+						seen[block] = true
+						pending = append(pending, block)
+					}
+				}
+				f.openMu.Lock()
+				if f.pendingOrphanDeletes == nil {
+					f.pendingOrphanDeletes = make(map[ObjectID][]ObjectID)
+				}
+				f.pendingOrphanDeletes[id] = pending
+				f.openMu.Unlock()
 			}
-			return f.removeOrphan(ctx, id)
+			// The inode is first. Keep the remaining list if a later DELETE fails:
+			// an absent inode cannot reconstruct its payload IDs on retry.
+			for len(pending) > 0 {
+				err := del.Delete(ctx, pending[0], DeleteOptions{RequestID: NewRequestID()})
+				if err != nil && !errors.Is(err, ErrNotFound) {
+					return err
+				}
+				pending = pending[1:]
+				f.openMu.Lock()
+				f.pendingOrphanDeletes[id] = pending
+				f.openMu.Unlock()
+			}
+			f.openMu.Lock()
+			delete(f.pendingOrphanDeletes, id)
+			f.openMu.Unlock()
+			return nil
 		}()
+		f.openMu.Lock()
+		if err == nil {
+			delete(f.ownedOrphans, id)
+		}
+		f.openMu.Unlock()
 		if err != nil {
 			return err
 		}

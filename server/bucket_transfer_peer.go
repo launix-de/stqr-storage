@@ -218,7 +218,7 @@ func (s *Server) transferPeer(ctx context.Context, m client.Message) ([]byte, er
 	}
 	var object volume.ObjectID
 	copy(object[:], d.Take(32))
-	if d.Done() != nil || object == volume.ObjectID(client.ObjectReferenceRootID()) {
+	if d.Done() != nil {
 		return nil, client.ErrProtocol
 	}
 	snapshot, err := s.cowLogicalSnapshot(ctx, w.source, object, false)

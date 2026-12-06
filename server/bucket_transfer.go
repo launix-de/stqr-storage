@@ -389,9 +389,6 @@ func (s *Server) runTransfer(ctx context.Context, id client.ID, r transferReques
 			if workCtx.Err() != nil {
 				break
 			}
-			if object == volume.ObjectID(client.ObjectReferenceRootID()) {
-				continue
-			}
 			snap, e := s.cowLogicalSnapshot(workCtx, r.source, object, true)
 			if e != nil {
 				recordError(e)

@@ -28,20 +28,20 @@ func TestFilesystemRmdir(t *testing.T) {
 	}
 	root := FilesystemRootID()
 	dir := testDirectory(t, f, root, "dir")
-	dirRef, err := other.Retain(ctx, dir.ID)
+	dirRef, err := f.Retain(ctx, dir.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer other.Release(ctx, dir.ID, dirRef)
+	defer f.Release(ctx, dir.ID, dirRef)
 	file, err := f.Create(ctx, dir.ID, "file", 0600, 0, 0, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	fileRef, err := other.Retain(ctx, file.ID)
+	fileRef, err := f.Retain(ctx, file.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer other.Release(ctx, file.ID, fileRef)
+	defer f.Release(ctx, file.ID, fileRef)
 	if err = f.Rmdir(ctx, root, "dir"); !errors.Is(err, syscall.ENOTEMPTY) {
 		t.Fatal(err)
 	}
@@ -60,10 +60,10 @@ func TestFilesystemRmdir(t *testing.T) {
 	if _, err = other.Create(ctx, dir.ID, "stale", 0600, 0, 0, false); !errors.Is(err, syscall.ENOENT) {
 		t.Fatal("stale directory accepted create", err)
 	}
-	if info, err := other.Stat(ctx, dir.ID); err != nil || !info.Removed {
+	if info, err := f.Stat(ctx, dir.ID); err != nil || !info.Removed {
 		t.Fatal(info, err)
 	}
-	if _, err = other.Stat(ctx, file.ID); err != nil {
+	if _, err = f.Stat(ctx, file.ID); err != nil {
 		t.Fatal("unlinked inode was reclaimed early", err)
 	}
 }

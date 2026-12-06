@@ -35,18 +35,14 @@ func TestKernelOrphanWakeHost(t *testing.T) {
 		}
 		return s[a : a+b]
 	}
-	helpers := span(string(raw), "struct ks_orphan_waiter {", "static int orphan_root(")
+	helpers := span(string(raw), "struct ks_orphan_waiter {", "static int delete_orphan_object(")
 	collect := string(raw[strings.Index(string(raw), "int ks_collect_orphans("):])
 	worker := span(string(vfs), "static void ks_orphan_worker(", "static const struct address_space_operations ks_aops")
 	release := span(string(vfs), "static void ks_release_reference(", "static void ks_retire_reference(")
-	for _, name := range []string{"plain", "sanitized", "old-close-wake-negative"} {
+	for _, name := range []string{"plain", "sanitized"} {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
-			r := release
-			if name == "old-close-wake-negative" {
-				r = strings.Replace(r, "ks_orphan_released(f, ref->id);", "ks_schedule_orphans(f);", 1)
-			}
-			for p, s := range map[string]string{"orphan_wait_actual.h": helpers, "orphan_collect_actual.h": collect, "orphan_release_actual.h": r, "orphan_worker_actual.h": worker} {
+			for p, s := range map[string]string{"orphan_wait_actual.h": helpers, "orphan_collect_actual.h": collect, "orphan_release_actual.h": release, "orphan_worker_actual.h": worker} {
 				if err := os.WriteFile(filepath.Join(dir, p), []byte(s), 0600); err != nil {
 					t.Fatal(err)
 				}
@@ -62,13 +58,6 @@ func TestKernelOrphanWakeHost(t *testing.T) {
 			cmd := exec.Command(binary)
 			cmd.Env = append(os.Environ(), "ASAN_OPTIONS=detect_leaks=1")
 			out, err := cmd.CombinedOutput()
-			if name == "old-close-wake-negative" {
-				if err == nil || !strings.Contains(string(out), "f.kicks == 0 && claims == 1") {
-					t.Fatalf("old close control %v: %s", err, out)
-				}
-				t.Log("old unconditional close wake fails unrelated-close assertion")
-				return
-			}
 			if err != nil || !strings.Contains(string(out), "KSTQR_ORPHAN_WAKE_PASS") {
 				t.Fatalf("wake invariants %v: %s", err, out)
 			}

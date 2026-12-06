@@ -1089,13 +1089,10 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 		}
 
 	}
-	// Cooperative clients keep filesystem lifetime outside the engine. Only
-	// APPEND needs a durable replay result after a completed ordinary write.
-	// Legacy clients retain their previous retry contract during upgrade.
-	retainResult := opcode == 0x0104 || p.connection == nil || !p.connection.objectReferences.Load() || p.connection.frontendPermission != 0
-	if id == volume.ObjectID(client.ObjectReferenceRootID()) {
-		retainResult = false
-	}
+	// APPEND needs a replay result because retrying it could apply twice.
+	// Internal callers, including S3, retain their explicit durability contract.
+	// Ordinary bucket PUT/CAS retries use their operation preconditions.
+	retainResult := opcode == 0x0104 || p.connection == nil
 	// Inspect retry presence before applying current admission. The volume still
 	// validates the complete original fingerprint; status alone is not a success.
 	h, err := tryObjectHandle(v, false, false, publicationGuard)
@@ -1289,7 +1286,7 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 			header.Options.CompareOffset, header.Options.CreateOnly, header.Options.WholeObject = 0, false, false
 			src = stream
 		}
-		releaseResult := !retainResult && s.referenceCapableReplicas(replicatedEntry)
+		releaseResult := !retainResult
 		if record.State == volume.ReplicaPublished {
 			quotaOutcome = nil
 			if retained {

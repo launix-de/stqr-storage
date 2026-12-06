@@ -75,7 +75,7 @@ func TestOverlayNegativeCacheSurvivesCopyUpAndUnlink(t *testing.T) {
 	if got := string(readOverlayFile(t, first, conf.ID)); got[:3] != "new" {
 		t.Fatal("negative upper cache hid copy-up", got)
 	}
-	if err = second.Unlink(ctx, FilesystemRootID(), "conf.json"); err != nil {
+	if err = first.Unlink(ctx, FilesystemRootID(), "conf.json"); err != nil {
 		t.Fatal(err)
 	}
 	if got := string(readOverlayFile(t, first, conf.ID)); got[:3] != "new" {

@@ -544,7 +544,8 @@ static int remove_common(struct inode *parent, struct dentry *d, bool dir)
 	if (!err) {
 		refresh_inode(d_inode(d));
 		refresh_inode(parent);
-		ks_schedule_orphans(f);
+		if (!d_inode(d)->i_nlink)
+			ks_orphan_mark_owned(f, KS_I(d_inode(d))->id);
 	}
 	leave_fs(f, saved);
 	return err;
@@ -602,12 +603,14 @@ static int ks_rename_vfs(struct mnt_idmap *idmap, struct inode *old, struct dent
 	err = ks_rename(f, KS_I(old)->id, od->d_name.name, KS_I(new)->id, nd->d_name.name, flags,
 			paths, from_length, paths + 1024, to_length);
 	if (!err) {
-		if (!(flags & RENAME_EXCHANGE) && d_inode(nd))
+		if (!(flags & RENAME_EXCHANGE) && d_inode(nd)) {
 			refresh_inode(d_inode(nd));
+			if (!d_inode(nd)->i_nlink)
+				ks_orphan_mark_owned(f, KS_I(d_inode(nd))->id);
+		}
 		refresh_inode(old);
 		if (new != old)
 			refresh_inode(new);
-		ks_schedule_orphans(f);
 	}
 	leave_fs(f, saved);
 	sq_free(paths);
@@ -1508,18 +1511,37 @@ static void ks_put_reference(struct inode *inode, struct ks_file_reference *ref,
 {
 	struct ks_inode *ki = KS_I(inode);
 	bool last;
+	bool local = !ref->upper_pinned && !ref->lower_pinned;
 	mutex_lock(&ki->reference_lock);
 	ref->retained |= retain;
 	last = --ref->users == 0;
 	if (last) {
+		if (ref->retained)
+			ks_orphan_mark_retained(inode->i_sb->s_fs_info, ki->id);
 		WARN_ON_ONCE(ki->reference != ref);
 		/* A new open gets fresh token identities even while this detached
 		 * group's asynchronous UNPIN is still awaiting its owner. */
 		ki->reference = NULL;
 	}
 	mutex_unlock(&ki->reference_lock);
-	if (last)
+	if (last) {
 		ks_retire_reference(ref);
+		if (local)
+			ks_orphan_released(inode->i_sb->s_fs_info, ki->id);
+	}
+}
+
+bool ks_orphan_local_open(struct ks_fs *f, stqr_object_id id)
+{
+	struct inode *inode = ilookup5(f->sb, ks_inode_hash(id), inode_match, id.bytes);
+	bool open = false;
+	if (!inode)
+		return false;
+	mutex_lock(&KS_I(inode)->reference_lock);
+	open = KS_I(inode)->reference != NULL;
+	mutex_unlock(&KS_I(inode)->reference_lock);
+	iput(inode);
+	return open;
 }
 /* Sharing is valid within an acknowledged transport incarnation. A reused
  * group after reconnect re-establishes its original idempotent tokens before a
@@ -1676,7 +1698,7 @@ static int ks_release_file(struct inode *inode, struct file *file)
 
 void ks_schedule_orphans(struct ks_fs *f)
 {
-	if (f->references && !f->readonly && !READ_ONCE(f->stopping))
+	if (!f->readonly && !READ_ONCE(f->stopping))
 		queue_delayed_work(system_unbound_wq, &f->orphan_work, 0);
 }
 static void ks_orphan_worker(struct work_struct *work)

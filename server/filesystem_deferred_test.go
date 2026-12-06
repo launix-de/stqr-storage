@@ -510,8 +510,8 @@ func TestFilesystemOrdinaryOperationsDoNotRequestDurability(t *testing.T) {
 			audit.Lock()
 			mutations, refs, fences, durable := audit.mutations, audit.references, audit.fences, audit.durable
 			audit.Unlock()
-			if mutations == 0 || refs == 0 {
-				t.Fatalf("audit missed data/reference traffic: %d/%d", mutations, refs)
+			if mutations == 0 || refs != 0 {
+				t.Fatalf("unexpected filesystem reference traffic: mutations=%d references=%d", mutations, refs)
 			}
 			t.Logf("ordinary FS burst: accepted mutations=%d references=%d fences=%d durable requests=%d", mutations, refs, fences, durable)
 			if fences != 0 || durable != 0 {

@@ -257,17 +257,12 @@ func (f *Filesystem) transact(ctx context.Context, members []fsTxMember) (bool, 
 func (f *Filesystem) recoverNamespace(ctx context.Context) error {
 	for {
 		recovered := false
-		seen := map[ObjectID]bool{}
 		visiting := map[ObjectID]bool{}
 		var walk func(ObjectID, int) error
 		walk = func(id ObjectID, depth int) error {
 			if depth > 1024 || visiting[id] {
 				return ErrFSFormat
 			}
-			if seen[id] {
-				return nil
-			}
-			seen[id] = true
 			raw, _, err := f.store.Get(ctx, id)
 			if err != nil {
 				return err
@@ -335,11 +330,19 @@ func (f *Filesystem) helpTransaction(ctx context.Context, id ObjectID, depth int
 			return raw[6] == fsTxCommitted, nil
 		}
 		if tx.state != fsTxPending {
+			// A submitted REDO can complete after the caller cancels. Keep the
+			// inode marker until its outcome is known so a later writer cannot
+			// publish an image over a still-running block mutation.
+			ctx = context.WithoutCancel(ctx)
 			writeIndex := uint64(0)
 			var external []fsExternalWrite
 			if tx.state == fsTxCommitted {
 				for _, m := range tx.members {
 					current, _, e := f.store.Get(ctx, m.id)
+					if errors.Is(e, ErrNotFound) && fsMemberRetired(m) {
+						writeIndex += uint64(len(m.writes))
+						continue
+					}
 					if e != nil {
 						return false, e
 					}
@@ -362,6 +365,9 @@ func (f *Filesystem) helpTransaction(ctx context.Context, id ObjectID, depth int
 			for _, m := range tx.members {
 				for {
 					current, _, e := f.store.Get(ctx, m.id)
+					if errors.Is(e, ErrNotFound) && tx.state == fsTxCommitted && fsMemberRetired(m) {
+						break
+					}
 					if e != nil {
 						return false, e
 					}
@@ -382,6 +388,9 @@ func (f *Filesystem) helpTransaction(ctx context.Context, id ObjectID, depth int
 					break
 				}
 			}
+			// All block writes use before-image CAS, so an already submitted
+			// helper cannot overwrite a later writer. The compact terminal
+			// decision remains readable by helpers after REDO payload retires.
 			f.retireIntentPayload(ctx, id, tx, raw, ObjectInfo{})
 			return tx.state == fsTxCommitted, nil
 		}
@@ -433,6 +442,14 @@ func (f *Filesystem) helpTransaction(ctx context.Context, id ObjectID, depth int
 		}
 	}
 	return false, syscall.EAGAIN
+}
+
+func fsMemberRetired(m fsTxMember) bool {
+	if len(m.writes) != 0 {
+		return false
+	}
+	n, err := decodeFSNode(m.after)
+	return err == nil && fsLinks(n) == 0
 }
 
 func fsMember(s fsSnapshot, next fsNode) fsTxMember {

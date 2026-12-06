@@ -95,7 +95,9 @@ void stqr_set_accepted_references(stqr_client *c,int enabled) {
     if(c)c->accepted_references=!!enabled;
 }
 static int references_accepted(stqr_client *c) {
-    stqr_u64 required=STQR_CAP_ACCEPTED_REFERENCES|STQR_CAP_OBJECT_REFERENCES|STQR_CAP_CONNECTION_SYNC|STQR_CAP_DURABILITY;
+    /* Accepted filesystem writes and restart reconciliation no longer depend
+     * on the retired server-side object-reference capability. */
+    stqr_u64 required=STQR_CAP_CONNECTION_SYNC|STQR_CAP_DURABILITY;
     return c->accepted_references && (c->capabilities&required)==required;
 }
 /* A filesystem's accepted session may regain live visibility after a restart
@@ -1109,7 +1111,7 @@ static int connect_active_once(stqr_client *c) {
     if (err) { broken(c); return err; }
     c->status = 0;
     memset(&c->process_boot,0,sizeof(c->process_boot));memset(&c->write_epoch,0,sizeof(c->write_epoch));c->write_epoch_resumed=0;
-    number(&body, 2, 2); number(&body, 2, 2); number(&body, STQR_CAP_DURABILITY|STQR_CAP_OBJECT_REFERENCES|STQR_CAP_CONNECTION_SYNC|STQR_CAP_ACCEPTED_REFERENCES|STQR_CAP_ACCEPTED_STREAMS|STQR_CAP_ORDERED_MUTATION_PUSH|STQR_CAP_RESTART_RECONCILIATION|STQR_CAP_RESUMABLE_LEASE|STQR_CAP_DIGEST_TRAILER, 8); blob(&body, "stqr-c", 6);
+    number(&body, 2, 2); number(&body, 2, 2); number(&body, STQR_CAP_DURABILITY|STQR_CAP_CONNECTION_SYNC|STQR_CAP_ACCEPTED_STREAMS|STQR_CAP_ORDERED_MUTATION_PUSH|STQR_CAP_RESTART_RECONCILIATION|STQR_CAP_RESUMABLE_LEASE|STQR_CAP_DIGEST_TRAILER, 8); blob(&body, "stqr-c", 6);
     err = request(c, 1, &body, id, 0, &result, NULL);
     if (!err) {
         if (readnum(&result, 2) != 2) result.err = -EPROTO;

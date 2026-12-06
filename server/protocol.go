@@ -648,24 +648,7 @@ func (s *Server) dispatchAs(m client.Message, ws *wsSession, p principal) ([]byt
 		p.requestContext = ctx
 	}
 	if m.Opcode == client.ObjectReference {
-		ctx := s.ctx
-		if ws != nil {
-			ctx = ws.objectContext(m.ID)
-		}
-		result, err := s.executeObjectReference(ctx, m, ws, p)
-		if err != nil {
-			var redirect *objectRedirect
-			if errors.As(err, &redirect) {
-				return redirectResponse(redirect.patch), 301
-			}
-			status := objectStatus(err)
-			return s.bufferedResponse(ctx, ws, status, nil, err.Error())
-		}
-		var bucket volume.ID
-		if len(m.Body) >= len(bucket) {
-			copy(bucket[:], m.Body[:len(bucket)])
-		}
-		return s.durabilityResponse(200, result, bucket), 200
+		return s.bufferedResponse(ctx, ws, 404, nil, "object reference operations are not part of the bucket protocol")
 	}
 	if m.Opcode == client.BucketStatFS {
 		ctx := s.ctx
@@ -810,10 +793,7 @@ func (s *Server) execute(m client.Message, ws *wsSession, contexts ...context.Co
 	case client.Hello:
 		min, max := d.U16(), d.U16()
 		requestedCapabilities := d.U64()
-		referenceSupported := ws == nil || referencePrincipalSupported(ws.principal)
-		if !referenceSupported {
-			requestedCapabilities &^= client.CapabilityObjectReferences | client.CapabilityAcceptedReferences
-		}
+		requestedCapabilities &^= client.CapabilityObjectReferences | client.CapabilityAcceptedReferences
 
 		d.Text()
 		if e := guard(); e != nil {
@@ -853,10 +833,7 @@ func (s *Server) execute(m client.Message, ws *wsSession, contexts ...context.Co
 		// mutation's update (or a fail-closed RESYNC) before its reply. This is
 		// a visibility cut, not durability or ordering across owner sessions.
 		// Consumers must bind both the subscription and reply to that session.
-		caps, membership, revision := client.CapabilityDigestTrailer|client.CapabilityOrderedMutationPush|capabilityRestartReconciliation|capabilityAcceptedStreams|client.CapabilityAcceptedReferences|client.CapabilityConnectionSync|client.CapabilityBucketFormat|client.CapabilityObjectReferences|client.CapabilityPeerTransport|client.CapabilityNodeAdmin|client.CapabilityObjectSubscriptions|client.CapabilityDurability, uint64(1), c.Generation
-		if !referenceSupported {
-			caps &^= client.CapabilityObjectReferences | client.CapabilityAcceptedReferences
-		}
+		caps, membership, revision := client.CapabilityDigestTrailer|client.CapabilityOrderedMutationPush|capabilityRestartReconciliation|capabilityAcceptedStreams|client.CapabilityConnectionSync|client.CapabilityBucketFormat|client.CapabilityPeerTransport|client.CapabilityNodeAdmin|client.CapabilityObjectSubscriptions|client.CapabilityDurability, uint64(1), c.Generation
 		if s.control != nil {
 			caps |= client.CapabilityResumableLease
 			caps |= client.CapabilityClusterControl

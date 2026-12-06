@@ -292,10 +292,14 @@ func TestFilesystemDirectoryLinkConcurrentCAS(t *testing.T) {
 				}
 				name := fmt.Sprintf("concurrent-%d", i)
 				if remove {
-					errs <- writer.Rmdir(ctx, root, name)
+					if e := writer.Rmdir(ctx, root, name); e != nil {
+						errs <- fmt.Errorf("rmdir %s: %w", name, e)
+					}
 				} else {
 					_, e := writer.Create(ctx, root, name, 0755, 0, 0, true)
-					errs <- e
+					if e != nil {
+						errs <- fmt.Errorf("create %s: %w", name, e)
+					}
 				}
 			}(i)
 		}

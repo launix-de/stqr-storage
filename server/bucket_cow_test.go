@@ -123,6 +123,15 @@ func TestBucketCOWObjectIsolationAndAbsentMarkers(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+func TestFormerReferenceRootIDUsesOrdinaryCOW(t *testing.T) {
+	a, b := volume.ID{1}, volume.ID{2}
+	id := volume.ObjectID(client.ObjectReferenceRootID())
+	g := cowGraph{a: {b}, b: {a}}
+	m := &cowMemory{objects: map[volume.Key]cowMemoryRecord{{Bucket: a, Object: id}: {data: []byte("legacy bytes")}}}
+	if got := cowRead(t, g, m, b, id); got != "legacy bytes" {
+		t.Fatalf("former reference root was exempt from COW: %q", got)
+	}
+}
 func TestBucketCOWReadRechecksMaterializedPreimage(t *testing.T) {
 	a, b := volume.ID{1}, volume.ID{2}
 	id := volume.ObjectID{1}

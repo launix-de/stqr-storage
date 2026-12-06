@@ -319,6 +319,12 @@ func TestOverlayFsckPreservesDependencyAfterOfflineLowerCollection(t *testing.T)
 	if _, err := o.SetAttributes(ctx, conf.ID, FSAttributes{Mode: &mode}); err != nil {
 		t.Fatal(err)
 	}
+	// Simulate the unlinking client's crash before its final local close. Its
+	// RAM handle disappears; only the explicitly supplied upper graph protects
+	// the lower inode during the subsequent offline fsck.
+	if _, err := lower.Retain(ctx, conf.ID); err != nil {
+		t.Fatal(err)
+	}
 	if err := lower.Unlink(ctx, FilesystemRootID(), "conf.json"); err != nil {
 		t.Fatal(err)
 	}
@@ -329,7 +335,7 @@ func TestOverlayFsckPreservesDependencyAfterOfflineLowerCollection(t *testing.T)
 	// The upper registered a durable dependency, so lower collection must keep
 	// this inode and its data even while the upper is offline.
 
-	if _, err := checkFilesystem(ctx, &fsckMemory{MemoryFilesystemStore: guard.MemoryFilesystemStore}); err != nil {
+	if _, err := checkFilesystemWithUppers(ctx, &fsckMemory{MemoryFilesystemStore: guard.MemoryFilesystemStore}, []FilesystemStore{upper}, nil); err != nil {
 		t.Fatal(err)
 	}
 	result, err := checkOverlayFilesystem(ctx, o, &fsckMemory{MemoryFilesystemStore: upper})

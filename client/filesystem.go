@@ -31,6 +31,12 @@ type Filesystem struct {
 	orphanMu             sync.Mutex
 	orphanRunning        bool
 	orphanCollector      func(context.Context) error
+	openMu               sync.Mutex
+	openHandles          map[RequestID]ObjectID
+	openCounts           map[ObjectID]uint32
+	ownedOrphans         map[ObjectID]bool
+	retiringOrphans      map[ObjectID]bool
+	pendingOrphanDeletes map[ObjectID][]ObjectID
 	directoryCache       *filesystemDirectoryCache
 	store                FilesystemStore
 	directoryMemoryLimit uint64
@@ -97,9 +103,6 @@ func OpenFilesystem(ctx context.Context, store FilesystemStore, opt FSOptions) (
 	if n.kind != fsDirectory {
 		return nil, ErrFSFormat
 	}
-	if _, managed := f.managedReferences(); managed {
-		f.scheduleOrphanCleanup()
-	}
 	return f, nil
 }
 func (f *Filesystem) load(ctx context.Context, id ObjectID) (fsNode, ObjectInfo, error) {
@@ -120,6 +123,9 @@ func (f *Filesystem) Stat(ctx context.Context, id ObjectID) (FSInfo, error) {
 	return fsInfo(id, n, i), err
 }
 func (f *Filesystem) mutate(ctx context.Context, id ObjectID, fn func(*fsNode) error) (FSInfo, error) {
+	return f.mutateWithIntent(ctx, id, fn, false)
+}
+func (f *Filesystem) mutateWithIntent(ctx context.Context, id ObjectID, fn func(*fsNode) error, forceIntent bool) (FSInfo, error) {
 	if f.readOnly {
 		return FSInfo{}, syscall.EROFS
 	}
@@ -158,7 +164,7 @@ func (f *Filesystem) mutate(ctx context.Context, id ObjectID, fn func(*fsNode) e
 			return FSInfo{}, err
 		}
 		_, managed := f.managedReferences()
-		if len(n.edits) > 0 || managed {
+		if len(n.edits) > 0 || managed || forceIntent {
 			committed, e := f.transact(ctx, []fsTxMember{fsMember(s, n)})
 			if e != nil {
 				return FSInfo{}, e
@@ -396,10 +402,12 @@ func (f *Filesystem) WriteAt(ctx context.Context, id ObjectID, data []byte, offs
 	return len(data), nil
 }
 
-// Append chooses EOF inside each CAS attempt, so simultaneous O_APPEND writers
-// on independent mounts cannot overwrite one another at a stale EOF.
+// Append chooses EOF for each optimistic intent attempt, so simultaneous
+// O_APPEND writers on independent mounts cannot overwrite a stale EOF.
 func (f *Filesystem) Append(ctx context.Context, id ObjectID, data []byte) (int, error) {
-	_, err := f.mutate(ctx, id, func(n *fsNode) error { return f.writeNode(ctx, n, data, n.blob.length) })
+	// APPEND is non-idempotent. A client-owned intent records its outcome so a
+	// lost CAS acknowledgement cannot make this call choose EOF a second time.
+	_, err := f.mutateWithIntent(ctx, id, func(n *fsNode) error { return f.writeNode(ctx, n, data, n.blob.length) }, true)
 	if err != nil {
 		return 0, err
 	}

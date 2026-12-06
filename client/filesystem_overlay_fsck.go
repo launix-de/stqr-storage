@@ -126,32 +126,13 @@ func (f *Filesystem) reserveLowerAnchor(ctx context.Context, owner, target Objec
 	return ID{}, ErrWouldBlock
 }
 
-func reconcileFSLowerAnchors(ctx context.Context, o *OverlayFilesystem, store fsCheckStore, mark *fsCheckMarker, dirs map[ObjectID]bool) (bool, error) {
+func reconcileFSLowerAnchors(ctx context.Context, o *OverlayFilesystem, store fsCheckStore, mark *fsCheckMarker, dirs *fsCheckVisits) (bool, error) {
 	s, entries, err := o.upper.lowerAnchorsSnapshot(ctx, false)
 	if errors.Is(err, ErrNotFound) {
 		return false, nil
 	}
 	if err != nil {
 		return false, err
-	}
-	// A server lineage proof is mandatory: raw COW snapshots can inherit the
-	// same token even after their live ClonePeers edge has been detached.
-	proof, ok := store.(interface {
-		CanReclaimDependencies(context.Context) (bool, error)
-	})
-	allowed := false
-	if ok {
-		allowed, err = proof.CanReclaimDependencies(ctx)
-		if err != nil {
-			return false, err
-		}
-	}
-	if !allowed {
-		return false, nil
-	}
-	lower, ok := o.lower.store.(fsDependencyStore)
-	if !ok {
-		return false, nil
 	}
 	state, _, _, err := o.state(ctx)
 	if err != nil {
@@ -160,10 +141,14 @@ func reconcileFSLowerAnchors(ctx context.Context, o *OverlayFilesystem, store fs
 	kept := make([]fsLowerAnchor, 0, len(entries))
 	for _, entry := range entries {
 		referenced := false
-		if dir := state.dirs[entry.owner]; dir != nil && dirs[entry.owner] && !dir.node.removed && !dir.opaque && dir.lower == entry.target {
+		reachable, visitErr := dirs.has(entry.owner, 2)
+		if visitErr != nil {
+			return false, visitErr
+		}
+		if dir := state.dirs[entry.owner]; dir != nil && reachable && !dir.node.removed && !dir.opaque && dir.lower == entry.target {
 			referenced = true
 		}
-		if mark.roles[entry.owner] == fsCheckInode {
+		if record, _ := mark.inventory.get(entry.owner); record.role == fsCheckInode {
 			n, _, readErr := o.upper.load(ctx, entry.owner)
 			if readErr != nil {
 				return false, readErr
@@ -173,9 +158,6 @@ func reconcileFSLowerAnchors(ctx context.Context, o *OverlayFilesystem, store fs
 		if referenced {
 			kept = append(kept, entry)
 			continue
-		}
-		if err := lower.UnpinObjectDependency(ctx, entry.target, entry.token); err != nil {
-			return false, err
 		}
 	}
 	if len(kept) == len(entries) {
@@ -192,26 +174,15 @@ func reconcileFSLowerAnchors(ctx context.Context, o *OverlayFilesystem, store fs
 }
 
 func markFSLowerAnchorLedger(ctx context.Context, mark *fsCheckMarker) error {
-	if _, ok := mark.inventory[filesystemLowerAnchorsID]; !ok {
+	if !mark.inventory.has(filesystemLowerAnchorsID) {
 		return nil
 	}
 	return mark.inode(ctx, filesystemLowerAnchorsID, false)
 }
 
-type fsCheckLower struct {
-	length uint64
-	depth  uint8
-}
-
 func (m *fsCheckMarker) lowerSource(ctx context.Context, id ObjectID, offset, length uint64, depth uint8) error {
 	if m.lower == nil {
 		return ErrOverlayNeedsLower
-	}
-	if old, ok := m.lowerSources[id]; ok {
-		if old.depth != depth || offset > old.length || length > old.length-offset {
-			return ErrFSFormat
-		}
-		return nil
 	}
 	data, _, err := m.lower.store.Get(ctx, id)
 	if err != nil {
@@ -224,7 +195,6 @@ func (m *fsCheckMarker) lowerSource(ctx context.Context, id ObjectID, offset, le
 		if offset > uint64(len(data)) || length > uint64(len(data))-offset {
 			return ErrFSFormat
 		}
-		m.lowerSources[id] = fsCheckLower{uint64(len(data)), 0}
 		return nil
 	}
 	if offset != 0 {
@@ -234,7 +204,6 @@ func (m *fsCheckMarker) lowerSource(ctx context.Context, id ObjectID, offset, le
 	if err != nil {
 		return err
 	}
-	m.lowerSources[id] = fsCheckLower{length, depth}
 	for _, child := range entries {
 		if child.lower {
 			return ErrFSFormat
@@ -249,28 +218,13 @@ func (m *fsCheckMarker) lowerSource(ctx context.Context, id ObjectID, offset, le
 }
 
 func (c *Client) CheckOverlayFilesystem(ctx context.Context, lower FilesystemStore, lowerID BucketID) (FSCheckResult, error) {
-	if err := c.beginMaintenance(ctx); err != nil {
-		return FSCheckResult{}, err
-	}
-	if err := c.ResetAbandonedObjectReferences(ctx); err != nil {
-		return FSCheckResult{}, err
-	}
 	o, err := OpenOverlayFilesystem(ctx, lower, c, OverlayOptions{LowerBucketID: lowerID})
 	if err != nil {
 		return FSCheckResult{}, err
 	}
-	result, err := checkOverlayFilesystem(ctx, o, c)
-	if err == nil {
-		err = c.ReclaimBucketMetadata(ctx)
-	}
-	return result, err
+	return checkOverlayFilesystem(ctx, o, c)
 }
 func checkOverlayFilesystem(ctx context.Context, o *OverlayFilesystem, store fsCheckStore) (FSCheckResult, error) {
-	if reset, ok := store.(interface{ ResetAbandonedObjectReferences(context.Context) error }); ok {
-		if err := reset.ResetAbandonedObjectReferences(ctx); err != nil {
-			return FSCheckResult{}, err
-		}
-	}
 	s, _, blob, err := o.state(ctx)
 	if err == nil {
 		s = cloneOverlayState(s)
@@ -282,18 +236,17 @@ func checkOverlayFilesystem(ctx context.Context, o *OverlayFilesystem, store fsC
 	if err != nil {
 		return FSCheckResult{}, err
 	}
+	defer inventory.Close()
 	mark, dirs, err := markOverlay(ctx, o, store, s, string(s.rootRaw), blob, inventory)
 	if err != nil {
-		return FSCheckResult{Scanned: uint64(len(inventory))}, fmt.Errorf("overlay fsck validation; nothing deleted: %w", err)
+		return FSCheckResult{Scanned: inventory.Len()}, fmt.Errorf("overlay fsck validation; nothing deleted: %w", err)
 	}
-	if err := protectFilesystemDependencies(ctx, store, inventory, mark); err != nil {
-		return FSCheckResult{}, fmt.Errorf("overlay dependency validation; nothing deleted: %w", err)
-	}
+	defer dirs.Close()
 	whiteouts, pruned, err := pruneOverlayMetadata(ctx, o, s, dirs)
 	if err != nil {
-		return FSCheckResult{Scanned: uint64(len(inventory))}, fmt.Errorf("overlay fsck reconciliation; nothing deleted: %w", err)
+		return FSCheckResult{Scanned: inventory.Len()}, fmt.Errorf("overlay fsck reconciliation; nothing deleted: %w", err)
 	}
-	confirmed := FSCheckResult{Scanned: uint64(len(inventory))}
+	confirmed := FSCheckResult{Scanned: inventory.Len()}
 	if whiteouts != 0 || pruned != 0 {
 		if err = o.publish(ctx, s); err != nil {
 			return confirmed, err
@@ -307,13 +260,13 @@ func checkOverlayFilesystem(ctx context.Context, o *OverlayFilesystem, store fsC
 		if err != nil {
 			return confirmed, err
 		}
+		defer inventory.Close()
+		dirs.Close()
 		mark, dirs, err = markOverlay(ctx, o, store, s, string(s.rootRaw), blob, inventory)
 		if err != nil {
 			return confirmed, err
 		}
-		if err := protectFilesystemDependencies(ctx, store, inventory, mark); err != nil {
-			return confirmed, err
-		}
+		defer dirs.Close()
 	}
 	anchorsChanged, err := reconcileFSLowerAnchors(ctx, o, store, mark, dirs)
 	if err != nil {
@@ -324,18 +277,18 @@ func checkOverlayFilesystem(ctx context.Context, o *OverlayFilesystem, store fsC
 		if err != nil {
 			return confirmed, err
 		}
-		mark, _, err = markOverlay(ctx, o, store, s, string(s.rootRaw), blob, inventory)
+		defer inventory.Close()
+		dirs.Close()
+		mark, dirs, err = markOverlay(ctx, o, store, s, string(s.rootRaw), blob, inventory)
 		if err != nil {
 			return confirmed, err
 		}
-		if err := protectFilesystemDependencies(ctx, store, inventory, mark); err != nil {
-			return confirmed, err
-		}
+		defer dirs.Close()
 	}
 	if err := markFSLowerAnchorLedger(ctx, mark); err != nil {
 		return confirmed, err
 	}
-	result, err := filesystemSweep(ctx, store, inventory, mark.roles)
+	result, err := filesystemSweep(ctx, store, inventory)
 	result.WhiteoutsRemoved, result.DirectoriesPruned = confirmed.WhiteoutsRemoved, confirmed.DirectoriesPruned
 	return result, err
 }
@@ -343,18 +296,26 @@ func checkOverlayFilesystem(ctx context.Context, o *OverlayFilesystem, store fsC
 // Lower maintenance must be quiescent during this reconciliation. A whiteout
 // is redundant only when that name is currently absent in its lower directory.
 // Removing it intentionally permits a later lower re-creation to become visible.
-func pruneOverlayMetadata(ctx context.Context, o *OverlayFilesystem, s *overlayState, reachable map[ObjectID]bool) (uint64, uint64, error) {
+func pruneOverlayMetadata(ctx context.Context, o *OverlayFilesystem, s *overlayState, reachable *fsCheckVisits) (uint64, uint64, error) {
 	// Ordinary upper operations mark removed directories explicitly. A live
 	// record becoming unreachable instead signals changed lower ancestry (or
 	// corruption). Its local children/attributes must never be swept as garbage.
 	for id, dir := range s.dirs {
-		if !reachable[id] && !dir.node.removed {
+		live, err := reachable.has(id, 2)
+		if err != nil {
+			return 0, 0, err
+		}
+		if !live && !dir.node.removed {
 			return 0, 0, fmt.Errorf("live upper directory %s became unreachable after lower namespace changes; local entries retained, manual reconciliation required: %w", id, syscall.ESTALE)
 		}
 	}
 	var whiteouts, pruned uint64
 	for id, dir := range s.dirs {
-		if !reachable[id] {
+		live, err := reachable.has(id, 2)
+		if err != nil {
+			return 0, 0, err
+		}
+		if !live {
 			delete(s.dirs, id)
 			pruned++
 			continue
@@ -385,9 +346,19 @@ func pruneOverlayMetadata(ctx context.Context, o *OverlayFilesystem, s *overlayS
 	}
 	return whiteouts, pruned, nil
 }
-func markOverlay(ctx context.Context, o *OverlayFilesystem, store fsCheckStore, s *overlayState, rootKey string, blob fsBlob, inventory map[ObjectID]ObjectInfo) (*fsCheckMarker, map[ObjectID]bool, error) {
+func markOverlay(ctx context.Context, o *OverlayFilesystem, store fsCheckStore, s *overlayState, rootKey string, blob fsBlob, inventory *fsCheckInventory) (*fsCheckMarker, *fsCheckVisits, error) {
 	mark := newFSCheckMarker(store, inventory)
 	mark.lower = o.lower
+	dirs, err := newFSCheckVisits()
+	if err != nil {
+		return nil, nil, err
+	}
+	success := false
+	defer func() {
+		if !success {
+			dirs.Close()
+		}
+	}()
 	if _, err := mark.object(ctx, FilesystemRootID(), 4); err != nil {
 		return nil, nil, err
 	}
@@ -396,8 +367,6 @@ func markOverlay(ctx context.Context, o *OverlayFilesystem, store fsCheckStore, 
 			return nil, nil, err
 		}
 	}
-	seen := map[ObjectID]bool{}
-	dirs := map[ObjectID]bool{}
 	var walk func(ObjectID, int) error
 	walk = func(id ObjectID, depth int) error {
 		if depth > 1024 {
@@ -407,22 +376,30 @@ func markOverlay(ctx context.Context, o *OverlayFilesystem, store fsCheckStore, 
 		if err != nil {
 			return err
 		}
-		if seen[id] {
+		seen, err := dirs.has(id, 1)
+		if err != nil {
+			return err
+		}
+		if seen {
 			if info.Directory {
 				return ErrFSFormat
 			}
-			if _, upper := inventory[id]; upper {
+			if inventory.has(id) {
 				return ErrFSFormat
 			}
 			return nil
 		}
-		seen[id] = true
+		if _, err := dirs.add(id, 1); err != nil {
+			return err
+		}
 		if info.Removed {
 			return ErrFSFormat
 		}
 		if info.Directory {
 			if s.dirs[id] != nil {
-				dirs[id] = true
+				if _, err := dirs.add(id, 2); err != nil {
+					return err
+				}
 			}
 			entries, err := o.entries(ctx, s, id)
 			if err != nil {
@@ -435,7 +412,7 @@ func markOverlay(ctx context.Context, o *OverlayFilesystem, store fsCheckStore, 
 			}
 			return nil
 		}
-		if _, ok := inventory[id]; ok {
+		if inventory.has(id) {
 			return mark.inode(ctx, id, false)
 		}
 		// A missing upper object is normal only for an untouched lower inode.
@@ -449,17 +426,25 @@ func markOverlay(ctx context.Context, o *OverlayFilesystem, store fsCheckStore, 
 	}
 	// Every explicit dentry must resolve in its recorded bucket. Otherwise a
 	// missing upper-created inode could accidentally look like a lower fallback.
-	for id := range dirs {
+	for id := range s.dirs {
+		live, err := dirs.has(id, 2)
+		if err != nil {
+			return nil, nil, err
+		}
+		if !live {
+			continue
+		}
 		for _, child := range s.dirs[id].entries {
 			if child == (ObjectID{}) {
 				continue
 			}
 			if s.dirs[child] == nil {
-				if _, ok := inventory[child]; !ok {
+				if !inventory.has(child) {
 					return nil, nil, errors.New("overlay has a missing upper inode")
 				}
 			}
 		}
 	}
+	success = true
 	return mark, dirs, nil
 }

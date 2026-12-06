@@ -222,13 +222,14 @@ func (o *OverlayFilesystem) publish(ctx context.Context, s *overlayState) error 
 	_, managed := o.upper.managedReferences()
 	if len(n.edits) > 0 || len(s.orphanMembers) > 0 || len(s.orphaned) > 0 || managed {
 		members := append([]fsTxMember{{id: FilesystemRootID(), before: raw, after: after, writes: n.edits}}, s.orphanMembers...)
-		for _, id := range s.orphaned {
-			members, err = o.upper.withOrphan(ctx, members, id)
-			if err != nil {
-				return err
+		o.upper.openMu.Lock()
+		committed, e := o.upper.transact(ctx, members)
+		if e == nil && committed {
+			for _, id := range s.orphaned {
+				o.upper.markOwnedOrphanLocked(id)
 			}
 		}
-		committed, e := o.upper.transact(ctx, members)
+		o.upper.openMu.Unlock()
 		if e != nil {
 			return e
 		}
@@ -400,36 +401,14 @@ func (o *OverlayFilesystem) directory(ctx context.Context, s *overlayState, id O
 	if n.removed {
 		return nil, syscall.ENOENT
 	}
-	if refs, ok := o.lower.store.(fsReferenceStore); ok {
-		if support, known := o.lower.store.(interface{ ObjectReferencesSupported() bool }); !known || support.ObjectReferencesSupported() {
-			temporary := NewRequestID()
-			if err := refs.PinObject(ctx, id, temporary); err != nil {
-				return nil, err
-			}
-			defer fsDetachedCleanup(ctx, func(clean context.Context) error { return refs.UnpinObject(clean, id, temporary) })
-			fresh, _, err := o.lower.load(ctx, id)
-			if err != nil {
-				return nil, err
-			}
-			if fresh.removed || fresh.kind != fsDirectory {
-				return nil, syscall.ENOENT
-			}
-			n = fresh
-			if deps, ok := o.lower.store.(fsDependencyStore); ok {
-				token, err := o.upper.reserveLowerAnchor(ctx, id, id)
-				if err != nil {
-					return nil, err
-				}
-				if err := deps.PinObjectDependency(ctx, id, token); err != nil {
-					return nil, err
-				}
-				if n.xattrs == nil {
-					n.xattrs = map[string][]byte{}
-				}
-				n.xattrs[fsLowerReferenceXattr] = append([]byte(nil), token[:]...)
-			}
-		}
+	token, err := o.upper.reserveLowerAnchor(ctx, id, id)
+	if err != nil {
+		return nil, err
 	}
+	if n.xattrs == nil {
+		n.xattrs = map[string][]byte{}
+	}
+	n.xattrs[fsLowerReferenceXattr] = append([]byte(nil), token[:]...)
 
 	n.blob = fsBlob{}
 	dir := &overlayDirectory{lower: id, node: n, entries: map[string]ObjectID{}}
@@ -668,15 +647,6 @@ func (o *OverlayFilesystem) copyUp(ctx context.Context, id ObjectID) error {
 	}
 	_, _, err = o.upper.store.Get(ctx, id)
 	if errors.Is(err, ErrNotFound) {
-		if refs, ok := o.lower.store.(fsReferenceStore); ok {
-			if support, known := o.lower.store.(interface{ ObjectReferencesSupported() bool }); !known || support.ObjectReferencesSupported() {
-				temporary := NewRequestID()
-				if err := refs.PinObject(ctx, id, temporary); err != nil {
-					return err
-				}
-				defer fsDetachedCleanup(ctx, func(clean context.Context) error { return refs.UnpinObject(clean, id, temporary) })
-			}
-		}
 		n, _, err := o.lower.load(ctx, id)
 		if err != nil {
 			return err
@@ -689,22 +659,15 @@ func (o *OverlayFilesystem) copyUp(ctx context.Context, id ObjectID) error {
 		if n.blob.lower {
 			n.blob.lowerOwner = id
 			n.blob.lowerDigest = lowerDataFingerprint(n)
-			if refs, ok := o.lower.store.(fsDependencyStore); ok {
-				if support, known := o.lower.store.(interface{ ObjectReferencesSupported() bool }); !known || support.ObjectReferencesSupported() {
-					token, err := o.upper.reserveLowerAnchor(ctx, id, id)
-					if err != nil {
-						return err
-					}
-					if err := refs.PinObjectDependency(ctx, id, token); err != nil {
-						return err
-					}
-					if n.xattrs == nil {
-						n.xattrs = map[string][]byte{}
-					}
-					n.xattrs[fsLowerReferenceXattr] = append([]byte(nil), token[:]...)
-					n.extended = true
-				}
+			token, err := o.upper.reserveLowerAnchor(ctx, id, id)
+			if err != nil {
+				return err
 			}
+			if n.xattrs == nil {
+				n.xattrs = map[string][]byte{}
+			}
+			n.xattrs[fsLowerReferenceXattr] = append([]byte(nil), token[:]...)
+			n.extended = true
 		}
 		n.writePath = p
 		_, err = o.upper.store.CAS(ctx, id, 0, nil, encodeFSNode(n), CASOptions{Scope: CASObject, MutationOptions: MutationOptions{RequestID: NewRequestID(), Absent: true}})

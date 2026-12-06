@@ -55,13 +55,6 @@ try {
   assert.equal(text(update.value.data), "hellos");
   await sub.close();
   console.log("STEP subscription");
-  const token = newID();
-  await client.pinObject(id, token);
-  await client.unpinObject(id, token);
-  await client.pinObjectDependency(id, token);
-  assert.deepEqual(await client.readObjectDependencies(), [id]);
-  await client.unpinObjectDependency(id, token);
-  console.log("STEP references");
   const large = new Uint8Array(2 * 1024 * 1024 + 17);
   for (let i = 0; i < large.length; i++) large[i] = i % 251;
   await client.put(oid("stream"), large);

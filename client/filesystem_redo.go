@@ -176,7 +176,10 @@ func (f *Filesystem) applyFSWrite(ctx context.Context, txID ObjectID, index uint
 		if d, ok := f.store.(interface {
 			Delete(context.Context, ObjectID, DeleteOptions) error
 		}); ok {
-			err := d.Delete(ctx, w.id, DeleteOptions{RequestID: opt.RequestID})
+			length := uint64(len(w.before))
+			opt.ExpectedLength = &length
+			opt.Compare = w.before
+			err := d.Delete(ctx, w.id, DeleteOptions(opt))
 			if errors.Is(err, ErrNotFound) {
 				return nil
 			}
@@ -187,6 +190,28 @@ func (f *Filesystem) applyFSWrite(ctx context.Context, txID ObjectID, index uint
 	}
 	if w.full {
 		_, err := f.casOwnedBlock(ctx, w.id, w.before, w.data, opt)
+		return err
+	}
+	// An unconditional ranged PUT can arrive after a later transaction when
+	// its original caller loses the response. Compare the entire staged image
+	// under the storage object's atomic CAS instead.
+	if !w.absent && w.before != nil {
+		if w.offset > FSObjectSize || uint64(len(w.data)) > FSObjectSize-w.offset {
+			return ErrFSFormat
+		}
+		after := bytes.Clone(w.before)
+		end := w.offset + uint64(len(w.data))
+		if end > uint64(len(after)) {
+			after = append(after, make([]byte, end-uint64(len(after)))...)
+		}
+		copy(after[w.offset:], w.data)
+		_, err := f.store.CAS(ctx, w.id, 0, w.before, after, CASOptions{Scope: CASObject, MutationOptions: opt})
+		if errors.Is(err, ErrPrecondition) {
+			current, _, readErr := f.store.Get(ctx, w.id)
+			if readErr == nil && bytes.Equal(current, after) {
+				return nil
+			}
+		}
 		return err
 	}
 	if r, ok := f.store.(interface {
@@ -256,13 +281,10 @@ func (f *Filesystem) applyOfflineFSWrite(ctx context.Context, txID ObjectID, ind
 	return err
 }
 
-// Retire redo payload only after every inode marker is visibly gone. A tiny
-// completed descriptor remains until ordinary fsck so delayed helpers can still
-// recognize completion without finding a dangling marker. Payloads do not grow
-// with the number of successful overwrites.
+// Retire redo payload only after every inode marker is visibly gone. Keep the
+// small terminal decision until offline fsck so concurrent helpers can still
+// determine the committed outcome after a marker disappears.
 func (f *Filesystem) retireIntentPayload(ctx context.Context, id ObjectID, tx fsTransaction, raw []byte, info ObjectInfo) {
-	// Keep original namespace-only v1 descriptors for compatibility with existing
-	// mounts. Mutable-block intents use the compact terminal form below.
 	hasWrites := false
 	for _, m := range tx.members {
 		hasWrites = hasWrites || len(m.writes) > 0
@@ -359,12 +381,14 @@ func (f *Filesystem) overlayRootImage(ctx context.Context) ([]byte, ObjectInfo, 
 // The recoverable inode intent owns this block. Actual bytes are still compared
 // for minimal CAS-only stores; native PUT remains an ordinary in-place write.
 func (f *Filesystem) casOwnedBlock(ctx context.Context, id ObjectID, before, data []byte, opt MutationOptions) (ObjectInfo, error) {
-	if p, ok := f.store.(interface {
-		Put(context.Context, ObjectID, []byte, PutOptions) (ObjectInfo, error)
-	}); ok {
-		return p.Put(ctx, id, data, opt)
+	result, err := f.store.CAS(ctx, id, 0, before, data, CASOptions{Scope: CASObject, MutationOptions: opt})
+	if errors.Is(err, ErrPrecondition) {
+		current, info, readErr := f.store.Get(ctx, id)
+		if readErr == nil && bytes.Equal(current, data) {
+			return info, nil
+		}
 	}
-	return f.store.CAS(ctx, id, 0, before, data, CASOptions{Scope: CASObject, MutationOptions: opt})
+	return result, err
 }
 
 // objectBurst overlaps independent immutable object I/O. Custom stores retain

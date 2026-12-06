@@ -80,7 +80,7 @@ func TestFilesystemTreeAndReopen(t *testing.T) {
 	if _, err = f.Lookup(ctx, dir.ID, "payload"); !errors.Is(err, syscall.ENOENT) {
 		t.Fatal(err)
 	}
-	if err = f.Unlink(ctx, dir.ID, "renamed"); err != nil {
+	if err = reopened.Unlink(ctx, dir.ID, "renamed"); err != nil {
 		t.Fatal(err)
 	}
 	if string(readTestFile(t, reopened, file.ID)) != "hello" {
