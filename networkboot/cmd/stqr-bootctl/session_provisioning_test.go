@@ -23,7 +23,7 @@ import (
 
 func provisioningRecord(t *testing.T, phase string) (string, client.ID, client.ID, client.ID) {
 	t.Helper()
-	user, upper, lower, _ := retirementFixture()
+	user, upper, lower := client.ID{1}, client.ID{2}, client.ID{3}
 	fields := map[string]string{"user": user.String(), "upper": upper.String(), "lower": lower.String(), "mode": "overlay"}
 	if phase != "" {
 		fields["upper_creation"] = phase
@@ -98,9 +98,9 @@ func TestSessionCleanupDistinguishesUnsubmittedUpperFromUnknownOutcome(t *testin
 			if mutations.Load() != 3 {
 				t.Fatalf("cleanup did not revoke user/lower grant and delete upper idempotently: %d", mutations.Load())
 			}
-			saved, err := loadSessionRetirement(path, user, upper, lower)
-			if err != nil || saved == nil || !saved.Complete || len(saved.Plan.Anchors) != 0 {
-				t.Fatal(saved, err)
+			complete, err := sessionCleanupComplete(path, user, upper, lower)
+			if err != nil || !complete {
+				t.Fatal(complete, err)
 			}
 			if err = removeImageSession(ctx, cfg, user, upper, lower, false, path); err != nil {
 				t.Fatal("lost-result replay", err)
@@ -246,9 +246,9 @@ func TestSessionCleanupRetainsUnknownUserUntilLateCreationSettles(t *testing.T) 
 	if err := removeImageSession(ctx, cfg, user, upper, lower, false, path); !errors.Is(err, errSessionProvisioningPending) {
 		t.Fatal("absent user is still an unknown outcome", err)
 	}
-	saved, err := loadSessionRetirement(path, user, upper, lower)
-	if err != nil || saved == nil || saved.Complete {
-		t.Fatal("unknown user record was finalized", saved, err)
+	complete, err := sessionCleanupComplete(path, user, upper, lower)
+	if err != nil || complete {
+		t.Fatal("unknown user record was finalized", complete, err)
 	}
 	if mutations.Load() != 1 {
 		t.Fatal("uncertain cleanup advanced beyond the unresolved user", mutations.Load())
@@ -256,9 +256,9 @@ func TestSessionCleanupRetainsUnknownUserUntilLateCreationSettles(t *testing.T) 
 	if err = removeImageSession(ctx, cfg, user, upper, lower, false, path); err != nil {
 		t.Fatal(err)
 	}
-	saved, err = loadSessionRetirement(path, user, upper, lower)
-	if err != nil || !saved.Complete {
-		t.Fatal(saved, err)
+	complete, err = sessionCleanupComplete(path, user, upper, lower)
+	if err != nil || !complete {
+		t.Fatal(complete, err)
 	}
 	phase, err := sessionUserCreationPhase(path, user, upper, lower)
 	if err != nil || phase != sessionUserCreated {

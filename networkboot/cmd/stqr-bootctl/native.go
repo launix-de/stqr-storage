@@ -233,18 +233,16 @@ func removeImageSession(ctx context.Context, c config, user, upper, lower client
 		return err
 	}
 	defer releaseRecord()
-	var retirement *sessionDependencyRetirement
+	if record != "" {
+		complete, checkErr := sessionCleanupComplete(record, user, upper, lower)
+		if checkErr != nil || complete {
+			return checkErr
+		}
+	}
 	var neverStarted bool
 	if !edit {
 		if record == "" {
-			return errors.New("session record required for recoverable overlay retirement; use --session-record")
-		}
-		retirement, err = loadSessionRetirement(record, user, upper, lower)
-		if err != nil {
-			return err
-		}
-		if retirement != nil && retirement.Complete {
-			return nil
+			return errors.New("session record required for recoverable cleanup; use --session-record")
 		}
 		neverStarted, err = sessionUpperNeverStarted(record, user, upper, lower)
 		if err != nil {
@@ -268,28 +266,10 @@ func removeImageSession(ctx context.Context, c config, user, upper, lower client
 			return fmt.Errorf("temporary upper maintenance failed; retained: %w", err)
 		}
 		defer idle.Close()
-		if !edit && retirement == nil {
-			plan, readErr := client.ReadOverlayDependencyRetirementPlan(ctx, idle, upper, lower)
-			if readErr != nil {
-				return fmt.Errorf("capture upper dependency ledger before deletion; retained: %w", readErr)
-			}
-			retirement = &sessionDependencyRetirement{Plan: plan}
-			if err = saveSessionRetirement(record, user, upper, lower, retirement); err != nil {
-				return err
-			}
-		}
-	} else if !errors.Is(err, client.ErrNotFound) && !(retirement != nil && errors.Is(err, client.ErrUnauthorized)) {
+	} else if !errors.Is(err, client.ErrNotFound) && !errors.Is(err, client.ErrUnauthorized) {
 		return err
-	} else if !edit && retirement == nil {
-		if !neverStarted {
-			return errors.New("deleted upper has no recorded dependency plan; retain record for explicit graph-aware repair")
-		}
-		// With the creator excluded by the record lock, this durable phase
-		// proves no upper request was submitted and no lower token exists.
-		retirement = &sessionDependencyRetirement{Plan: client.OverlayDependencyRetirementPlan{Version: 1, Upper: upper, Lower: lower}}
-		if err = saveSessionRetirement(record, user, upper, lower, retirement); err != nil {
-			return err
-		}
+	} else if !edit && !neverStarted {
+		return errors.New("upper creation outcome is unknown; retain session record for recovery")
 	}
 	// Delete the account while maintenance excludes reconnect. Revoke its
 	// stale ACL entry only after releasing the lease: a bucket's configuration
@@ -341,24 +321,7 @@ func removeImageSession(ctx context.Context, c config, user, upper, lower client
 	if err != nil && !(errors.As(err, &api) && api.Status == 404) {
 		return err
 	}
-	if retirement == nil {
-		return nil
-	}
-	if len(retirement.Plan.Anchors) == 0 {
-		retirement.Complete = true
-		return saveSessionRetirement(record, user, upper, lower, retirement)
-	}
-	lowerConn, err := client.Dial(ctx, c.URI, c.Username, c.Password, lower, "fs")
-	if err != nil {
-		return err
-	}
-	defer lowerConn.Close()
-	// The generic post-deletion proof must be supported; old servers retain
-	// this durable journal rather than guessing that a missing upper is safe.
-	if err = retireSessionDependencies(ctx, record, user, upper, lower, retirement, lowerConn); err != nil {
-		return fmt.Errorf("upper deleted; dependency retirement journal retained: %w", err)
-	}
-	return nil
+	return markSessionCleanupComplete(record, user, upper, lower)
 
 }
 
