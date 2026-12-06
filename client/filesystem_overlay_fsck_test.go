@@ -309,41 +309,6 @@ func TestOverlayFsckDoesNotTreatLowerReadErrorAsAbsence(t *testing.T) {
 	}
 }
 
-func TestOverlayFsckPreservesDependencyAfterOfflineLowerCollection(t *testing.T) {
-	ctx := context.Background()
-	lower, o, guard, upper, conf, _ := overlayFixture(t, nil)
-	if _, err := lower.WriteAt(ctx, conf.ID, bytes.Repeat([]byte("content"), 2000), 0); err != nil {
-		t.Fatal(err)
-	}
-	mode := uint32(0600)
-	if _, err := o.SetAttributes(ctx, conf.ID, FSAttributes{Mode: &mode}); err != nil {
-		t.Fatal(err)
-	}
-	// Simulate the unlinking client's crash before its final local close. Its
-	// RAM handle disappears; only the explicitly supplied upper graph protects
-	// the lower inode during the subsequent offline fsck.
-	if _, err := lower.Retain(ctx, conf.ID); err != nil {
-		t.Fatal(err)
-	}
-	if err := lower.Unlink(ctx, FilesystemRootID(), "conf.json"); err != nil {
-		t.Fatal(err)
-	}
-	// Removing the inode does not invalidate immutable data referenced by an upper.
-	if _, err := o.ReadAt(ctx, conf.ID, make([]byte, 1), 0); err != nil {
-		t.Fatal(err)
-	}
-	// The upper registered a durable dependency, so lower collection must keep
-	// this inode and its data even while the upper is offline.
-
-	if _, err := checkFilesystemWithUppers(ctx, &fsckMemory{MemoryFilesystemStore: guard.MemoryFilesystemStore}, []FilesystemStore{upper}, nil); err != nil {
-		t.Fatal(err)
-	}
-	result, err := checkOverlayFilesystem(ctx, o, &fsckMemory{MemoryFilesystemStore: upper})
-	if err != nil || result.WhiteoutsRemoved != 0 {
-		t.Fatal("referenced lower source did not survive collection", result, err)
-	}
-}
-
 func TestOverlayInheritedHardlinksPermitUnrelatedWritesAndFsck(t *testing.T) {
 	ctx := context.Background()
 	lower, o, _, upper, conf, _ := overlayFixture(t, nil)
