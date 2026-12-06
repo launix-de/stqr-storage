@@ -802,7 +802,7 @@ func TestKSTQRVirtualMachine(t *testing.T) {
 	}
 	writebackFault.unpin.target = unpinFile.ID
 	countReferences = func(ctx context.Context) (int, error) {
-		raw, _, e := conn.Get(ctx, client.ObjectReferenceRootID())
+		raw, _, e := conn.Get(ctx, legacyReferenceRootID())
 		if e != nil {
 			return 0, e
 		}
@@ -958,7 +958,7 @@ func TestKSTQRVirtualMachine(t *testing.T) {
 		if len(entries) != 8192 {
 			t.Fatal("historical reference fixture changed", len(entries))
 		}
-		if _, err = conn.Put(ctx, client.ObjectReferenceRootID(), encodeObjectReferences(entries, b.ID()), client.MutationOptions{RequestID: client.NewRequestID()}); err != nil {
+		if _, err = conn.Put(ctx, legacyReferenceRootID(), encodeObjectReferences(entries, b.ID()), client.MutationOptions{RequestID: client.NewRequestID()}); err != nil {
 			t.Fatal(err)
 		}
 		referenceLimitSeed = append([]objectReferenceEntry(nil), entries...)
@@ -1885,7 +1885,7 @@ poweroff -f
 			t.Fatal("dynamic reference admission probe did not complete")
 		}
 		// Admission must not make space by dropping or changing protected roots.
-		raw, _, readErr := conn.Get(ctx, client.ObjectReferenceRootID())
+		raw, _, readErr := conn.Get(ctx, legacyReferenceRootID())
 		if readErr != nil {
 			t.Fatal("read protected reference holders after VM", readErr)
 		}

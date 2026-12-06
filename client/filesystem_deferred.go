@@ -3,6 +3,8 @@ package client
 
 import "context"
 
+type filesystemDeferredKey struct{}
+
 // Native filesystems wait for visibility/CAS results, not physical persistence.
 // The wrapper is owned by the filesystem; the original Client retains its
 // legacy native API. S3 asks for its own explicit publication fence.

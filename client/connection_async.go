@@ -126,7 +126,7 @@ func (t *objectTransport) enqueueOperation(ctx context.Context, m Message, mutat
 		if m.Opcode == ObjectAccepted && len(m.Body) >= 82 {
 			ref.Opcode = uint16(m.Body[80]) | uint16(m.Body[81])<<8
 		}
-		tracked = &connectionSubmission{credit: receiptCredit, sequence: t.connectionSequence, noAck: m.Kind == FireAndForget, accepted: m.Opcode == ObjectAccepted || m.Opcode == ObjectReference, message: ref}
+		tracked = &connectionSubmission{credit: receiptCredit, sequence: t.connectionSequence, noAck: m.Kind == FireAndForget, accepted: m.Opcode == ObjectAccepted, message: ref}
 		t.connectionWrites[m.ID] = tracked
 	}
 	if cut, _ := ctx.Value(connectionCutKey{}).(*connectionCut); cut != nil && !cut.captured && m.Opcode == ConnectionSync {

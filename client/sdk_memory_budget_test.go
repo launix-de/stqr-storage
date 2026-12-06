@@ -314,7 +314,7 @@ func TestSDKHandshakeWireCreditLivesUntilWriterReturns(t *testing.T) {
 	hello := Encoder{}
 	hello.U16(2)
 	hello.U16(2)
-	hello.U64(CapabilityDurability | CapabilityObjectReferences | CapabilityConnectionSync | CapabilityAcceptedReferences | CapabilityAcceptedStreams | CapabilityResumableLease | CapabilityDigestTrailer)
+	hello.U64(CapabilityDurability | CapabilityConnectionSync | CapabilityAcceptedStreams | CapabilityResumableLease | CapabilityDigestTrailer)
 	hello.Text("stqr-go")
 	type result struct {
 		reply wireReply

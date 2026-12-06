@@ -996,7 +996,7 @@ func TestParallelQuotaLogicalPublicationSurvivesLaterPhysicalCleanupFailure(t *t
 func TestParallelAdmissionFixtureRequiresInheritedLogicalProof(t *testing.T) {
 	s, b, _, _, _ := parallelAdmissionFixture(t, true, "logical", 16<<30)
 	p := quotaPrincipal(t, s)
-	ids := []volume.ObjectID{{2}, volume.ObjectID(client.ObjectReferenceRootID())}
+	ids := []volume.ObjectID{{2}, volume.ObjectID(legacyReferenceRootID())}
 	s.opMu.Lock()
 	for _, id := range ids {
 		if !s.parallelMutationCandidate(b, p, id) {

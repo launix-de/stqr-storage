@@ -125,7 +125,7 @@ func TestBucketCOWObjectIsolationAndAbsentMarkers(t *testing.T) {
 }
 func TestFormerReferenceRootIDUsesOrdinaryCOW(t *testing.T) {
 	a, b := volume.ID{1}, volume.ID{2}
-	id := volume.ObjectID(client.ObjectReferenceRootID())
+	id := volume.ObjectID(legacyReferenceRootID())
 	g := cowGraph{a: {b}, b: {a}}
 	m := &cowMemory{objects: map[volume.Key]cowMemoryRecord{{Bucket: a, Object: id}: {data: []byte("legacy bytes")}}}
 	if got := cowRead(t, g, m, b, id); got != "legacy bytes" {

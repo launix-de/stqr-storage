@@ -233,22 +233,6 @@ func TestVolumeIOReplacementWaitsForAuthorityBatch(t *testing.T) {
 	}
 }
 
-func referenceRequest(b *Bucket, target client.ObjectID, token client.ID, trailer *bool) client.Message {
-	e := client.Encoder{}
-	e.ID(client.ID(b.ID()))
-	root := client.ObjectReferenceRootID()
-	e.B = append(e.B, root[:]...)
-	e.U64(0)
-	e.U64(0)
-	e.ID(client.ID{})
-	e.B = append(e.B, target[:]...)
-	e.U8(0)
-	e.ID(token)
-	if trailer != nil {
-		e.Bool(*trailer)
-	}
-	return client.Message{Kind: client.Request, Opcode: client.ObjectReference, ID: client.NewRequestID(), Body: e.B}
-}
 func TestS3DurableACKRejectsPhysicalSyncFailure(t *testing.T) {
 	s, b, _ := s3TestSetup(t)
 	var backend *referenceFailureIO
@@ -336,7 +320,7 @@ func auditedFilesystemEndpoint(t *testing.T, s *Server, audit *filesystemProtoco
 					case m.Opcode >= 0x0102 && m.Opcode <= 0x0108 && m.Opcode != 0x0107:
 						audit.mutations++
 						audit.durable++
-					case m.Opcode == client.ObjectReference:
+					case m.Opcode == 0x0121:
 						audit.references++
 						if len(m.Body) != 130 || m.Body[len(m.Body)-1] != 1 {
 							audit.durable++

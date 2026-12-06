@@ -65,7 +65,7 @@ func (s *Server) dispatchAs(m client.Message, ws *wsSession, p principal) ([]byt
 				return s.bufferedResponse(ctx, ws, 426, nil, err.Error())
 			}
 		}
-		if p.connection.bucket != nil && m.Opcode != client.Hello && m.Opcode != client.Ping && !(m.Opcode >= 0x0100 && m.Opcode <= client.BucketObjectList || m.Opcode == client.ObjectInvalidate || m.Opcode == client.ObjectAccepted || m.Opcode == client.BucketObjectLease || m.Opcode == client.BucketMaintenanceEnd || m.Opcode == client.BucketStatFS || m.Opcode == client.BucketSync || m.Opcode == client.ConnectionSync || m.Opcode == client.ObjectReference) {
+		if p.connection.bucket != nil && m.Opcode != client.Hello && m.Opcode != client.Ping && !(m.Opcode >= 0x0100 && m.Opcode <= client.BucketObjectList || m.Opcode == client.ObjectInvalidate || m.Opcode == client.ObjectAccepted || m.Opcode == client.BucketObjectLease || m.Opcode == client.BucketMaintenanceEnd || m.Opcode == client.BucketStatFS || m.Opcode == client.BucketSync || m.Opcode == client.ConnectionSync) {
 			return s.bufferedResponse(ctx, ws, 403, nil, "bucket connection has no administrative privileges")
 		}
 	}
@@ -477,7 +477,7 @@ func (s *Server) dispatchAs(m client.Message, ws *wsSession, p principal) ([]byt
 		return s.bufferedResponse(ctx, ws, 403, nil, "cluster peer operation required")
 	}
 
-	if !p.isAdmin() && m.Opcode != client.BucketCreate && m.Opcode != client.BucketCreateInGroup && m.Opcode != client.BucketClone && m.Opcode != client.Hello && m.Opcode != client.Ping && !(m.Opcode >= 0x0100 && m.Opcode <= client.BucketObjectList || m.Opcode == client.ObjectInvalidate || m.Opcode == client.ObjectAccepted || m.Opcode == client.BucketObjectLease || m.Opcode == client.BucketMaintenanceEnd || m.Opcode == client.BucketStatFS || m.Opcode == client.BucketSync || m.Opcode == client.ConnectionSync || m.Opcode == client.ObjectReference) {
+	if !p.isAdmin() && m.Opcode != client.BucketCreate && m.Opcode != client.BucketCreateInGroup && m.Opcode != client.BucketClone && m.Opcode != client.Hello && m.Opcode != client.Ping && !(m.Opcode >= 0x0100 && m.Opcode <= client.BucketObjectList || m.Opcode == client.ObjectInvalidate || m.Opcode == client.ObjectAccepted || m.Opcode == client.BucketObjectLease || m.Opcode == client.BucketMaintenanceEnd || m.Opcode == client.BucketStatFS || m.Opcode == client.BucketSync || m.Opcode == client.ConnectionSync) {
 		return s.bufferedResponse(ctx, ws, 403, nil, "administrator required")
 	}
 
@@ -636,9 +636,7 @@ func (s *Server) dispatchAs(m client.Message, ws *wsSession, p principal) ([]byt
 		}
 		return s.bufferedResponse(ctx, ws, status, result, "")
 	}
-	if m.Opcode == client.ObjectReference {
-		return s.bufferedResponse(ctx, ws, 404, nil, "object reference operations are not part of the bucket protocol")
-	}
+
 	if (m.Opcode == client.ObjectAccepted || m.Opcode == client.BucketSync || m.Opcode == client.ConnectionSync) && (ws == nil || !ws.durabilityCap.Load()) {
 		return s.bufferedResponse(ctx, ws, 501, nil, "durability capability was not negotiated")
 	}
@@ -793,7 +791,6 @@ func (s *Server) execute(m client.Message, ws *wsSession, contexts ...context.Co
 	case client.Hello:
 		min, max := d.U16(), d.U16()
 		requestedCapabilities := d.U64()
-		requestedCapabilities &^= client.CapabilityObjectReferences | client.CapabilityAcceptedReferences
 
 		d.Text()
 		if e := guard(); e != nil {

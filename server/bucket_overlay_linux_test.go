@@ -151,7 +151,7 @@ func TestBucketNativeOverlayPHPCluster(t *testing.T) {
 		return dial(lowerHost.URL, reader.Name, "bucket-test-password", client.ID(baseBucket.ID()))
 	}
 	l1, l2, ol1, ol2 := readerConnection(), readerConnection(), readerConnection(), readerConnection()
-	for _, id := range []client.ObjectID{conf.ID, client.ObjectReferenceRootID()} {
+	for _, id := range []client.ObjectID{conf.ID, legacyReferenceRootID()} {
 		if _, err := l1.Put(ctx, id, []byte("forbidden"), client.PutOptions{}); !errors.Is(err, client.ErrUnauthorized) {
 			t.Fatal("READ-only account acquired direct WRITE", id, err)
 		}

@@ -8,7 +8,7 @@ import (
 )
 
 func TestFilesystemFUSECloseDoesNotSyncButOSyncDoes(t *testing.T) {
-	const caps = CapabilityDurability | CapabilityConnectionSync | CapabilityObjectReferences | CapabilityAcceptedReferences
+	const caps = CapabilityDurability | CapabilityConnectionSync
 	p, host := newDeferredFSPeer(t, caps)
 	c := dialConnectionTest(t, host)
 	ctx := context.Background()

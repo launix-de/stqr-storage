@@ -59,7 +59,7 @@ func (p *cohortMembershipProof) bind(a *objectAdmission) {
 // native cut even when the guarded membership hint avoids a B-tree probe.
 // Ordinary absent GETs impose no obligation to flush unrelated accepted data.
 func (p *cohortMembershipProof) trackNegativeReads(ctx context.Context) {
-	if work := connectionWorkFrom(ctx); work != nil && (work.opcode == client.ObjectAccepted || work.opcode == client.ObjectReference || work.opcode >= 0x0102 && work.opcode <= 0x0108) {
+	if work := connectionWorkFrom(ctx); work != nil && (work.opcode == client.ObjectAccepted || work.opcode >= 0x0102 && work.opcode <= 0x0108) {
 		p.negativeRead = func(store *volume.Volume, generation uint64) { touchConnectionVolume(ctx, store, generation) }
 	}
 }

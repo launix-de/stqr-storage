@@ -565,7 +565,7 @@ func TestStorageWarmupReadonlyCOWDoesNotWriteStorage(t *testing.T) {
 			t.Fatalf("read operation %04x blocked", op)
 		}
 	}
-	for _, op := range []uint16{peerCowMaterialize, peerCowSync, client.ObjectReference, client.ObjectAccepted, client.VolumeGrow, client.BucketCreate, client.ConnectionSync, peerPGRebuildRequest} {
+	for _, op := range []uint16{peerCowMaterialize, peerCowSync, 0x0121, client.ObjectAccepted, client.VolumeGrow, client.BucketCreate, client.ConnectionSync, peerPGRebuildRequest} {
 		if storageWarmReadMessage(client.Message{Opcode: op}) {
 			t.Fatalf("mutation %04x admitted", op)
 		}

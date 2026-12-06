@@ -2,11 +2,16 @@
 package server
 
 import (
+	"crypto/sha256"
 	"errors"
 
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
 )
+
+func legacyReferenceRootID() client.ObjectID {
+	return sha256.Sum256([]byte("STQR object references v1"))
+}
 
 // Test-only reader for historical ORF1 bytes. Production treats this ID and
 // these bytes as an ordinary bucket object; no reference operation uses them.

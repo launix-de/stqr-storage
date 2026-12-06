@@ -252,7 +252,7 @@ func fixturePrecondition(d *Decoder) MutationOptions {
 }
 
 func TestFilesystemNativeMutationsDeferUntilExplicitSync(t *testing.T) {
-	const caps = CapabilityDurability | CapabilityConnectionSync | CapabilityObjectReferences | CapabilityAcceptedReferences
+	const caps = CapabilityDurability | CapabilityConnectionSync
 	for _, cached := range []bool{false, true} {
 		name := "direct"
 		if cached {
@@ -315,33 +315,12 @@ func TestFilesystemNativeMutationsDeferUntilExplicitSync(t *testing.T) {
 			if p.durable.Load() != before+1 {
 				t.Fatal("filesystem weakened raw client")
 			}
-			if err = c.PinObject(ctx, ObjectID{92}, NewRequestID()); err != nil {
-				t.Fatal(err)
-			}
-			if p.refsDurable.Load() != 1 {
-				t.Fatal("filesystem reference mode leaked into raw client")
-			}
+
 		})
 	}
 }
-func TestAcceptedReferencesRejectDurableLegacyFallback(t *testing.T) {
-	const caps = CapabilityDurability | CapabilityConnectionSync | CapabilityObjectReferences
-	p, host := newDeferredFSPeer(t, caps)
-	c := dialConnectionTest(t, host)
-	ctx := context.Background()
-	fs := filesystemDeferredStore(c).(*filesystemNativeStore)
-	var unsupported *StatusError
-	if err := fs.PinObject(ctx, ObjectID{3}, NewRequestID()); !errors.As(err, &unsupported) || unsupported.Status != 426 {
-		t.Fatal("legacy accepted reference did not fail explicitly", err)
-	}
-	if p.refsDurable.Load() != 0 || p.refsAccepted.Load() != 0 || p.fences.Load() != 0 {
-		t.Fatal("unsupported reference performed storage/fence")
-	}
-
-}
-
 func TestS3PublicationNeverInheritsAcceptedFilesystemMode(t *testing.T) {
-	const caps = CapabilityDurability | CapabilityConnectionSync | CapabilityObjectReferences | CapabilityAcceptedReferences
+	const caps = CapabilityDurability | CapabilityConnectionSync
 	p, host := newDeferredFSPeer(t, caps)
 	c := dialConnectionTest(t, host)
 	ctx := context.Background()
@@ -363,43 +342,10 @@ func TestS3PublicationNeverInheritsAcceptedFilesystemMode(t *testing.T) {
 	}
 }
 
-func TestAcceptedReferencesLostConnectionRequiresExactReceiptProof(t *testing.T) {
-	const caps = CapabilityDurability | CapabilityConnectionSync | CapabilityObjectReferences | CapabilityAcceptedReferences
-	_, host := newDeferredFSPeer(t, caps)
-	c := dialConnectionTest(t, host)
-	ctx := context.Background()
-	fs := filesystemDeferredStore(c).(*filesystemNativeStore)
-	if err := fs.PinObject(ctx, ObjectID{3}, NewRequestID()); err != nil {
-		t.Fatal(err)
-	}
-	c.transport.fail(errors.New("test connection lost before explicit Sync"))
-	var status *StatusError
-	if err := c.Sync(ctx); !errors.As(err, &status) || status.Status != 410 {
-		t.Fatal("missing old receipt proof silently cleared", err)
-	}
-}
-
-func TestDeferredReferenceKeepsOfflineMaintenanceDurable(t *testing.T) {
-	ctx := filesystemDeferredContext(context.Background())
-	transport := &objectTransport{capabilities: CapabilityAcceptedReferences | CapabilityObjectReferences | CapabilityDurability | CapabilityConnectionSync}
-	for action := byte(0); action <= 8; action++ {
-		body := make([]byte, 129)
-		body[112] = action
-		out, accepted := acceptedReferenceMessage(ctx, transport, Message{Opcode: ObjectReference, Body: body})
-		if action <= 5 {
-			if !accepted || len(out.Body) != 130 || out.Body[129] != 1 {
-				t.Fatalf("ordinary action%d not deferred", action)
-			}
-		} else if accepted || len(out.Body) != 129 {
-			t.Fatalf("offline action%d weakened", action)
-		}
-	}
-}
-
 // Overlay construction must retain both the native deferred wrapper and the
 // readonly upper flag when those independent features are integrated.
 func TestOverlayNativeDeferredReadOnlyAndSync(t *testing.T) {
-	const caps = CapabilityDurability | CapabilityConnectionSync | CapabilityObjectReferences | CapabilityAcceptedReferences
+	const caps = CapabilityDurability | CapabilityConnectionSync
 	for _, cached := range []bool{false, true} {
 		name := "direct"
 		if cached {

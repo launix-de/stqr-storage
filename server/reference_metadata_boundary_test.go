@@ -19,12 +19,11 @@ func TestRetiredReferenceOperationCannotWriteBucketObject(t *testing.T) {
 	ws := connectionTestSession(s)
 	ws.authorization = &connectionAuthorization{bucket: b, bucketID: b.ID(), accountID: p.User.ID, permissions: BucketAllPermissions}
 	ws.durabilityCap.Store(true)
-	accepted := true
-	request := referenceRequest(b, client.ObjectID{17}, client.NewRequestID(), &accepted)
-	if _, status := s.dispatchAs(request, ws, p); status != 404 {
+	request := client.Message{Kind: client.Request, Opcode: 0x0121, ID: client.NewRequestID()}
+	if _, status := s.dispatchAs(request, ws, p); status != 501 {
 		t.Fatalf("reference opcode was accepted: %d", status)
 	}
-	root := volume.ObjectID(client.ObjectReferenceRootID())
+	root := volume.ObjectID(legacyReferenceRootID())
 	if _, _, err := b.Get(context.Background(), p, root); !errors.Is(err, volume.ErrNotFound) {
 		t.Fatalf("reference metadata exposed by ordinary GET: %v", err)
 	}
