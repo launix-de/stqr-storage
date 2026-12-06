@@ -25,7 +25,7 @@ struct ov_dir {struct ks_node node;stqr_object_id id,lower;bool metadata;struct 
 struct ks_overlay_state {struct ov_dir *added;};
 static struct workqueue_struct queue;
 static _Thread_local bool fatal_current;
-static unsigned pins,unpins,queued,flushed,scenario;
+static unsigned pins,unpins,queued,flushed,scenario,lower_reads,dependencies;
 #define current NULL
 static bool fatal_signal_pending(void *task){(void)task;return fatal_current;}
 #define container_of(ptr,type,member) ((type *)((char *)(ptr)-offsetof(type,member)))
@@ -38,7 +38,7 @@ static void wait_for_completion(struct completion *c){REQUIRE(!pthread_mutex_loc
 static void *run_work(void *p){struct work_struct *w=p;REQUIRE(!pthread_equal(w->caller,pthread_self()));REQUIRE(!fatal_current);w->fn(w);return NULL;}
 static bool queue_work(struct workqueue_struct *q,struct work_struct *w){REQUIRE(q==&queue);queued++;w->caller=pthread_self();REQUIRE(!pthread_create(&w->thread,NULL,run_work,w));return true;}
 static bool flush_work(struct work_struct *w){REQUIRE(!pthread_join(w->thread,NULL));flushed++;return true;}
-static int ks_object_reference(struct ks_fs *f,stqr_object_id id,stqr_id token,unsigned action){(void)f;(void)id;REQUIRE(token.bytes[0]);if(fatal_current)return -EINTR;if(action==0)pins++;else if(action==1){REQUIRE(pins==1);pins--;unpins++;}else REQUIRE(action==4);return 0;}
+static int ks_object_reference(struct ks_fs *f,stqr_object_id id,stqr_id token,unsigned action){(void)f;(void)id;REQUIRE(token.bytes[0]);if(fatal_current)return -EINTR;if(action==0)pins++;else if(action==1){REQUIRE(pins==1);pins--;unpins++;}else {REQUIRE(action==4);dependencies++;}return 0;}
 #ifndef REFERENCE_CLEANUP_SOURCE
 #define REFERENCE_CLEANUP_SOURCE "../reference_cleanup.c"
 #endif
@@ -49,7 +49,7 @@ static void sq_free(void *p){free(p);}
 static void drop(struct buf *b){free(b->p);memset(b,0,sizeof(*b));}
 static struct ov_dir *ov_find(struct ks_overlay_state *s,stqr_object_id id){(void)s;(void)id;return NULL;}
 static void ks_cache_forget(struct ks_fs *f,stqr_object_id id){(void)f;(void)id;}
-static int ks_plain_snapshot(struct ks_fs *f,stqr_object_id id,struct ks_snapshot *s){(void)id;if(f->lower)return -ENOENT;if(scenario==1){fatal_current=true;return -EIO;}s->node=(struct ks_node){.kind=scenario==2?1:2,.links=1};return 0;}
+static int ks_plain_snapshot(struct ks_fs *f,stqr_object_id id,struct ks_snapshot *s){(void)id;if(f->lower)return -ENOENT;lower_reads++;if(scenario==1||(scenario==4&&lower_reads==2)||(scenario==7&&lower_reads==2)){fatal_current=true;return -EIO;}if(scenario==6)return -ENOENT;s->node=(struct ks_node){.kind=(scenario>=2&&scenario<=5)?1:2,.links=1,.depth=(scenario==3||scenario==4)?1:0};return 0;}
 static void ks_snapshot_free(struct ks_snapshot *s){(void)s;}
 static int anchor_reserve(struct ks_fs *f,stqr_object_id id,stqr_object_id lower,stqr_id *anchor){(void)f;(void)id;(void)lower;anchor->bytes[0]=43;return 0;}
 static int ov_lower_reference_attr(struct ks_node *n,stqr_id anchor,struct buf *attrs){(void)n;(void)anchor;(void)attrs;return 0;}
@@ -64,17 +64,24 @@ int main(int argc,char **argv){
  (void)ks_retire_pin; /* Keep the helper linked in the old-caller control too. */
  alarm(5);
  unsigned start=argc>1?(unsigned)strtoul(argv[1],NULL,10):0;
- unsigned end=argc>1?start+1:3;REQUIRE(start<3);
+ unsigned end=argc>1?start+1:8;REQUIRE(start<8);
  for(scenario=start;scenario<end;scenario++){
   struct ks_fs lower={.references=true},upper={.lower=&lower,.reference_queue=&queue};
   lower.parent=&upper;REQUIRE(!lower.reference_queue);
   struct ks_overlay_state s={0};struct ov_dir *out=NULL;stqr_object_id id={{7}};
-  pins=unpins=queued=flushed=0;fatal_current=false;
-  int err=scenario==2?ov_copy_inode(&upper,id,"/file",false):ov_dir(&upper,&s,id,&out);
-  REQUIRE(err==(scenario==1?-EIO:0));REQUIRE(fatal_current);
-  REQUIRE(!pins&&unpins==1&&queued==1&&flushed==1);
+  pins=unpins=queued=flushed=lower_reads=dependencies=0;fatal_current=false;
+  int err=(scenario>=2&&scenario<=4)?ov_copy_inode(&upper,id,"/file",false):ov_dir(&upper,&s,id,&out);
+  REQUIRE(err==((scenario==1||scenario==4||scenario==7)?-EIO:scenario==5?-ENOTDIR:scenario==6?-ENOENT:0));
+  REQUIRE(fatal_current==(scenario<=4||scenario==7));
+  REQUIRE(!pins);
+  if(scenario==1||scenario==2||scenario==5||scenario==6)REQUIRE(!unpins&&!queued&&!flushed&&lower_reads==1&&!dependencies);
+  else REQUIRE(unpins==1&&queued==1&&flushed==1);
+  if(scenario==0)REQUIRE(lower_reads==2&&dependencies==1);
+  if(scenario==3)REQUIRE(lower_reads==2&&dependencies==1);
+  if(scenario==4)REQUIRE(lower_reads==2&&!dependencies);
+  if(scenario==7)REQUIRE(lower_reads==2&&!dependencies);
   if(scenario==0)REQUIRE(out==s.added&&out->metadata);
   free(s.added);
  }
- puts("KSTQR_OVERLAY_PIN_RETIREMENT_PASS callers=ov_dir_success,ov_dir_failure,ov_copy_inode_done");return 0;
+ puts("KSTQR_OVERLAY_PIN_RETIREMENT_PASS negative_directory_unpinned,inline_unpinned,linked_reread_and_pin,failed_reread_retired");return 0;
 }

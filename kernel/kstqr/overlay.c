@@ -790,21 +790,30 @@ static int ov_dir(struct ks_fs *f, struct ks_overlay_state *s, stqr_object_id id
 		*out = d;
 		return 0;
 	}
-	if (f->lower->references) {
-		err = stqr_request_id(&temporary);
-		if (!err)
-			err = ks_object_reference(f->lower, id, temporary, 0);
+	/* Most directory probes name an object that is absent or not a directory.
+	 * Read it before taking a temporary lower reference. A real directory is
+	 * reread under its PIN so its anchor describes the pinned version. */
+	for (unsigned pass = 0; pass < 2; pass++) {
+		ks_cache_forget(f->lower, id);
+		err = ks_plain_snapshot(f->lower, id, &base);
 		if (err)
-			return err;
-		pinned = true;
-	}
-	ks_cache_forget(f->lower, id);
-	err = ks_plain_snapshot(f->lower, id, &base);
-	if (err)
-		goto fail;
-	if (base.node.kind != 2 || base.node.removed) {
-		err = -ENOTDIR;
-		goto fail;
+			goto fail;
+		if (base.node.kind != 2 || base.node.removed) {
+			err = -ENOTDIR;
+			goto fail;
+		}
+		if (!pinned && f->lower->references) {
+			err = stqr_request_id(&temporary);
+			if (!err)
+				err = ks_object_reference(f->lower, id, temporary, 0);
+			if (err)
+				goto fail;
+			pinned = true;
+			ks_snapshot_free(&base);
+			memset(&base, 0, sizeof(base));
+			continue;
+		}
+		break;
 	}
 	d = sq_alloc(sizeof(*d));
 	if (!d) {
@@ -1358,24 +1367,35 @@ static int ov_copy_inode(struct ks_fs *f, stqr_object_id id, const char *path, b
 		sq_free(images);
 		return err;
 	}
-	if (f->lower->references) {
-		err = stqr_request_id(&temporary);
-		if (!err)
-			err = ks_object_reference(f->lower, id, temporary, 0);
-		if (err) {
-			sq_free(images);
-			return err;
+	/* An inline inode is self-contained after its complete GET. Pinning it
+	 * only serializes otherwise independent copy-ups through the lower bucket's
+	 * reference root. Linked data still needs a lifetime dependency. Discover
+	 * that from an unpinned snapshot, then PIN and reread it: an editor could
+	 * replace the lower inode between the discovery GET and the PIN. */
+	for (unsigned pass = 0; pass < 2; pass++) {
+		ks_cache_forget(f->lower, id);
+		err = ks_plain_snapshot(f->lower, id, base);
+		if (err)
+			goto done;
+		n = base->node;
+		if (n.kind == 2 || (n.kind == 1 && n.links > 1) ||
+		    (data_write && n.kind != 1)) {
+			err = -EOPNOTSUPP;
+			goto done;
 		}
-		pinned = true;
-	}
-	ks_cache_forget(f->lower, id);
-	err = ks_plain_snapshot(f->lower, id, base);
-	if (err)
-		goto done;
-	n = base->node;
-	if (n.kind == 2 || (n.kind == 1 && n.links > 1) || (data_write && n.kind != 1)) {
-		err = -EOPNOTSUPP;
-		goto done;
+		if (!pinned && f->lower->references &&
+		    (n.lower || (n.kind == 1 && n.depth))) {
+			err = stqr_request_id(&temporary);
+			if (!err)
+				err = ks_object_reference(f->lower, id, temporary, 0);
+			if (err)
+				goto done;
+			pinned = true;
+			ks_snapshot_free(base);
+			memset(base, 0, sizeof(*base));
+			continue;
+		}
+		break;
 	}
 	n.write_path = (u8 *)path;
 	n.write_path_len = strlen(path);
