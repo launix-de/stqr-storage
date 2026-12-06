@@ -292,6 +292,12 @@ def mounted(path):
             return True
     return False
 
+def pxe_boot():
+    # A graphical login's PAM handle can close while its desktop still runs.
+    # PXE homes live in the disposable boot upper; keep their mounts until the
+    # kernel tears down that boot rather than exposing the mode-000 mountpoint.
+    return 'boot=stqr' in Path('/proc/cmdline').read_text().split()
+
 def save_state(path, state):
     fd, temporary = tempfile.mkstemp(prefix='.state-', dir=path.parent)
     try:
@@ -363,7 +369,7 @@ def main():
             if args.session not in state['sessions']:
                 return
             state['sessions'].remove(args.session)
-            if not state['sessions'] and state['mounted']:
+            if not state['sessions'] and state['mounted'] and not pxe_boot():
                 if subprocess.run(['/bin/umount', '--', str(home)]).returncode == 0:
                     state['mounted'] = False
                     last_login = state.get('last_login', time.time())
