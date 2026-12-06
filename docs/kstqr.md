@@ -75,6 +75,10 @@ sudo umount /mnt/stqr-test
 sudo rmmod kstqr
 ```
 
+Mounted filesystems report type `kstqr` and a source such as
+`stqr://127.0.0.1:7419/BUCKET` in `findmnt` and `/proc/mounts`. The source uses
+the resolved server address and the bucket selector given at mount time.
+
 `mount.kstqr --help` lists the direct helper options. `--timeout-ms` / the
 `timeout_ms=` mount option defaults to 30000. Standard helper options include
 `ro`, `rw`, `nosuid`, `nodev`, `noexec`, `noatime`, `_netdev` and `defaults`.
