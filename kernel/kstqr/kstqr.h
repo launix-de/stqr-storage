@@ -99,7 +99,6 @@ struct ks_fs {
 	stqr_commit_mark durable;
 	struct ks_cache *cache;
 	struct workqueue_struct *read_queue, *write_queue;
-	struct workqueue_struct *reference_queue;
 	size_t cache_budget;
 	struct super_block *sb;
 	spinlock_t inode_lock;
@@ -109,7 +108,7 @@ struct ks_fs {
 	u64 invalidation_generation;
 	char *url;
 	stqr_id bucket;
-	bool readonly, failed, stopping, references, log_format;
+	bool readonly, failed, stopping, log_format;
 	u32 log_permissions, log_uid, log_gid;
 	struct delayed_work orphan_work;
 	unsigned orphan_cursor;
@@ -206,9 +205,6 @@ int ks_rename(struct ks_fs *, stqr_object_id, const char *, stqr_object_id, cons
 	      const stqr_object_id *, size_t, const stqr_object_id *, size_t);
 int ks_write(struct ks_fs *, stqr_object_id, u64 *, const void *, size_t, bool);
 int ks_bucket_space(struct ks_fs *, stqr_space *);
-int ks_object_reference(struct ks_fs *, stqr_object_id, stqr_id, unsigned);
-void ks_object_reference_pair(struct ks_fs *, stqr_id, struct ks_fs *, stqr_id,
-			      stqr_object_id, unsigned, int[2]);
 int ks_collect_orphans(struct ks_fs *, bool *);
 void ks_schedule_orphans(struct ks_fs *);
 void ks_orphan_released(struct ks_fs *, stqr_object_id);

@@ -233,17 +233,6 @@ func (f *Filesystem) transact(ctx context.Context, members []fsTxMember) (bool, 
 	if len(raw) > fsMaxIntentBytes {
 		return false, syscall.E2BIG
 	}
-	if refs, ok := f.managedReferences(); ok {
-		id, pin := newFSID(), NewRequestID()
-		if err := refs.PinObject(ctx, id, pin); err != nil {
-			return false, err
-		}
-		if _, err := f.storeIntentAt(ctx, id, raw); err != nil {
-			fsDetachedCleanup(ctx, func(clean context.Context) error { return refs.UnpinObject(clean, id, pin) })
-			return false, err
-		}
-		return f.helpPinnedTransaction(ctx, id, 0, pin)
-	}
 	id, err := f.storeIntent(ctx, raw)
 	if err != nil {
 		return false, err
@@ -310,9 +299,6 @@ func (f *Filesystem) recoverNamespace(ctx context.Context) error {
 }
 
 func (f *Filesystem) helpTransaction(ctx context.Context, id ObjectID, depth int) (bool, error) {
-	if _, ok := f.managedReferences(); ok {
-		return f.helpPinnedTransaction(ctx, id, depth, ID{})
-	}
 	ctx = context.WithValue(ctx, fsFreshReadKey{}, true)
 	if depth >= 128 {
 		return false, syscall.EAGAIN
@@ -354,7 +340,7 @@ func (f *Filesystem) helpTransaction(ctx context.Context, id ObjectID, depth int
 						writeIndex++
 					}
 				}
-				if err := f.applyExternalWrites(ctx, id, external, false); err != nil {
+				if err := f.applyExternalWrites(ctx, id, external); err != nil {
 					return false, err
 				}
 			}

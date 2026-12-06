@@ -163,8 +163,7 @@ func (f *Filesystem) mutateWithIntent(ctx context.Context, id ObjectID, fn func(
 			}
 			return FSInfo{}, err
 		}
-		_, managed := f.managedReferences()
-		if len(n.edits) > 0 || managed || forceIntent {
+		if len(n.edits) > 0 || forceIntent {
 			committed, e := f.transact(ctx, []fsTxMember{fsMember(s, n)})
 			if e != nil {
 				return FSInfo{}, e

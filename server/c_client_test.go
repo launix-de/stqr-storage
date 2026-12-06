@@ -136,7 +136,7 @@ func TestCClient(t *testing.T) {
 		admin := s.cfg.Auth.BootstrapAdmin
 		run(t, host.URL, admin.Username, admin.Password, client.ID(b.ID()).String(), "")
 	})
-	for _, mode := range []string{"async", "async-close", "accepted-references", "accepted-cas-reconnect", "subscription-discard"} {
+	for _, mode := range []string{"async", "async-close",  "accepted-cas-reconnect", "subscription-discard"} {
 		t.Run(mode, func(t *testing.T) {
 			s := testServer(t)
 			addTestVolume(t, s, "c-async", "hdd", 32<<20)
@@ -270,18 +270,6 @@ func TestCClient(t *testing.T) {
 			t.Fatalf("Go could not read C client's final object: %d bytes, %v", len(got), err)
 		}
 		if err := v.Scrub(); err != nil {
-			t.Fatal(err)
-		}
-	})
-	t.Run("references", func(t *testing.T) {
-		s := testServer(t)
-		addTestVolume(t, s, "c-references", "hdd", 8<<20)
-		b, _ := createProtocolBucket(t, s, "c-references")
-		host := httptest.NewServer(s.Handler())
-		defer host.Close()
-		admin := s.cfg.Auth.BootstrapAdmin
-		run(t, host.URL, admin.Username, admin.Password, client.ID(b.ID()).String(), "references")
-		if err := b.allVolumes()[0].Scrub(); err != nil {
 			t.Fatal(err)
 		}
 	})

@@ -121,9 +121,6 @@ func OpenOverlayFilesystem(ctx context.Context, lowerStore, upperStore Filesyste
 	if opt.Whitelist != nil && !equalStrings(policy, s.policy) {
 		return nil, errors.New("client: whitelist differs from persisted overlay policy; use a separate upper bucket")
 	}
-	if _, managed := o.upper.managedReferences(); managed && !opt.ReadOnly {
-		o.upper.scheduleOrphanCleanup()
-	}
 	return o, nil
 }
 func equalStrings(a, b []string) bool {
@@ -219,8 +216,7 @@ func (o *OverlayFilesystem) publish(ctx context.Context, s *overlayState) error 
 	}
 	n.blob.digest = sha256.Sum256(body)
 	after := encodeOverlayRoot(o.lowerID, n.blob)
-	_, managed := o.upper.managedReferences()
-	if len(n.edits) > 0 || len(s.orphanMembers) > 0 || len(s.orphaned) > 0 || managed {
+	if len(n.edits) > 0 || len(s.orphanMembers) > 0 || len(s.orphaned) > 0 {
 		members := append([]fsTxMember{{id: FilesystemRootID(), before: raw, after: after, writes: n.edits}}, s.orphanMembers...)
 		o.upper.openMu.Lock()
 		committed, e := o.upper.transact(ctx, members)
@@ -401,15 +397,6 @@ func (o *OverlayFilesystem) directory(ctx context.Context, s *overlayState, id O
 	if n.removed {
 		return nil, syscall.ENOENT
 	}
-	token, err := o.upper.reserveLowerAnchor(ctx, id, id)
-	if err != nil {
-		return nil, err
-	}
-	if n.xattrs == nil {
-		n.xattrs = map[string][]byte{}
-	}
-	n.xattrs[fsLowerReferenceXattr] = append([]byte(nil), token[:]...)
-
 	n.blob = fsBlob{}
 	dir := &overlayDirectory{lower: id, node: n, entries: map[string]ObjectID{}}
 	s.dirs[id] = dir
@@ -659,15 +646,6 @@ func (o *OverlayFilesystem) copyUp(ctx context.Context, id ObjectID) error {
 		if n.blob.lower {
 			n.blob.lowerOwner = id
 			n.blob.lowerDigest = lowerDataFingerprint(n)
-			token, err := o.upper.reserveLowerAnchor(ctx, id, id)
-			if err != nil {
-				return err
-			}
-			if n.xattrs == nil {
-				n.xattrs = map[string][]byte{}
-			}
-			n.xattrs[fsLowerReferenceXattr] = append([]byte(nil), token[:]...)
-			n.extended = true
 		}
 		n.writePath = p
 		_, err = o.upper.store.CAS(ctx, id, 0, nil, encodeFSNode(n), CASOptions{Scope: CASObject, MutationOptions: MutationOptions{RequestID: NewRequestID(), Absent: true}})

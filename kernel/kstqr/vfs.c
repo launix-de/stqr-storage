@@ -1469,49 +1469,15 @@ static int ks_flush_file(struct file *file, fl_owner_t owner)
     return file_write_and_wait_range(file, 0, LLONG_MAX);
 }
 struct ks_file_reference {
-	struct work_struct cleanup;
 	struct ks_fs *fs;
 	stqr_object_id id;
-	stqr_id upper, lower;
-	bool upper_pinned, lower_pinned, retained;
+	bool retained;
 	unsigned users;
-	u64 upper_epoch, lower_epoch;
 };
-/* A final fput may run while a generator is exiting. Waiting there for a
- * remote UNPIN ACK can prevent the entire process group from exiting. Retain
- * the caller-owned tokens in mount-owned work until their accepted retirement
- * completes; put_super drains this work before destroying either connection.
- */
-static void ks_release_reference(struct work_struct *work)
-{
-	struct ks_file_reference *ref = container_of(work, struct ks_file_reference, cleanup);
-	struct ks_fs *f = ref->fs;
-	unsigned saved = enter_fs(f);
-	int outcome[2], err;
-	ks_object_reference_pair(ref->upper_pinned ? f : NULL, ref->upper,
-				 ref->lower_pinned ? f->lower : NULL, ref->lower, ref->id, 1,
-				 outcome);
-	err = outcome[0] ? outcome[0] : outcome[1];
-	if (err)
-		pr_warn_ratelimited(
-		    "kstqr: retaining open reference after asynchronous close error: %d\n", err);
-	else
-		ks_orphan_released(f, ref->id);
-	leave_fs(f, saved);
-	kfree(ref);
-}
-static void ks_retire_reference(struct ks_file_reference *ref)
-{
-	if (ref->retained || (!ref->lower_pinned && !ref->upper_pinned))
-		kfree(ref);
-	else
-		queue_work(ref->fs->reference_queue, &ref->cleanup);
-}
 static void ks_put_reference(struct inode *inode, struct ks_file_reference *ref, bool retain)
 {
 	struct ks_inode *ki = KS_I(inode);
 	bool last;
-	bool local = !ref->upper_pinned && !ref->lower_pinned;
 	mutex_lock(&ki->reference_lock);
 	ref->retained |= retain;
 	last = --ref->users == 0;
@@ -1525,9 +1491,8 @@ static void ks_put_reference(struct inode *inode, struct ks_file_reference *ref,
 	}
 	mutex_unlock(&ki->reference_lock);
 	if (last) {
-		ks_retire_reference(ref);
-		if (local)
-			ks_orphan_released(inode->i_sb->s_fs_info, ki->id);
+		ks_orphan_released(inode->i_sb->s_fs_info, ki->id);
+		kfree(ref);
 	}
 }
 
@@ -1550,22 +1515,6 @@ bool ks_orphan_local_open(struct ks_fs *f, stqr_object_id id)
  * certify an older PIN as belonging to its replacement connection. A retry
  * may conservatively require one extra renewal on the next open.
  * Caller owns the inode reference lock, not the RPC framing lock. */
-static int ks_refresh_reference(struct ks_file_reference *ref)
-{
-	struct ks_fs *f = ref->fs;
-	u64 upper_epoch = READ_ONCE(f->rpc[0].reconnect_epoch);
-	u64 lower_epoch = f->lower ? READ_ONCE(f->lower->rpc[0].reconnect_epoch) : 0;
-	bool upper = ref->upper_pinned && ref->upper_epoch != upper_epoch;
-	bool lower = ref->lower_pinned && ref->lower_epoch != lower_epoch;
-	int outcome[2];
-	ks_object_reference_pair(upper ? f : NULL, ref->upper, lower ? f->lower : NULL, ref->lower,
-				 ref->id, 0, outcome);
-	if (upper && !outcome[0])
-		ref->upper_epoch = upper_epoch;
-	if (lower && !outcome[1])
-		ref->lower_epoch = lower_epoch;
-	return outcome[0] ? outcome[0] : outcome[1];
-}
 static int ks_open_file(struct inode *inode, struct file *file)
 {
 	struct ks_fs *f = inode->i_sb->s_fs_info;
@@ -1573,7 +1522,7 @@ static int ks_open_file(struct inode *inode, struct file *file)
 	struct ks_file_reference *ref;
 	struct ks_snapshot snapshot = {0};
 	stqr_object_id id = ki->id;
-	unsigned saved, attempt;
+	unsigned saved;
 	int err = generic_file_open(inode, file);
 	if (err)
 		return err;
@@ -1585,9 +1534,6 @@ static int ks_open_file(struct inode *inode, struct file *file)
 			err = -EMFILE;
 			goto unlock;
 		}
-		err = ks_refresh_reference(ref);
-		if (err)
-			goto unlock;
 		ref->users++;
 	} else {
 		ref = kzalloc(sizeof(*ref), GFP_NOFS);
@@ -1597,77 +1543,20 @@ static int ks_open_file(struct inode *inode, struct file *file)
 		}
 		ref->fs = f;
 		ref->id = id;
-		INIT_WORK(&ref->cleanup, ks_release_reference);
-		if (f->references) {
-			ref->upper_epoch = READ_ONCE(f->rpc[0].reconnect_epoch);
-			err = stqr_request_id(&ref->upper);
-		}
-		if (!err && f->lower && f->lower->references) {
-			ref->lower_epoch = READ_ONCE(f->lower->rpc[0].reconnect_epoch);
-			err = stqr_request_id(&ref->lower);
-		}
-		if (!err) {
-			int outcome[2];
-			ks_object_reference_pair(f->references ? f : NULL, ref->upper,
-						 f->lower && f->lower->references ? f->lower : NULL,
-						 ref->lower, id, 0, outcome);
-			ref->upper_pinned = f->references && !outcome[0];
-			ref->lower_pinned = f->lower && f->lower->references && !outcome[1];
-			err = outcome[0] ? outcome[0] : outcome[1];
-		}
-		if (err) {
-			/* Never publish a group until every required PIN is acknowledged.
-			 * A partial acquisition is retired using its own original tokens. */
-			mutex_unlock(&ki->reference_lock);
-			ks_retire_reference(ref);
-			leave_fs(f, saved);
-			return err;
-		}
 		ref->users = 1;
 		ki->reference = ref;
 	}
 	mutex_unlock(&ki->reference_lock);
-	/* Sharing lifetime protection does not reuse stale open permissions or
-	 * namespace/link state. A fresh GET can itself recover the connection after
-	 * the group was joined. Re-establish the PIN, then repeat the metadata
-	 * validation under that protection before completing this new open. */
-	for (attempt = 0; attempt < 128; attempt++) {
-		bool renewed;
-		u64 upper_epoch, lower_epoch;
-		/* Another opener may renew the shared group during our GET. Compare
-		 * against the protection under which this pass began, not its later
-		 * mutable epoch, so that renewal cannot certify pre-PIN metadata. */
-		mutex_lock(&ki->reference_lock);
-		upper_epoch = ref->upper_epoch;
-		lower_epoch = ref->lower_epoch;
-		mutex_unlock(&ki->reference_lock);
-		if (!err)
-			err = ks_validate_open_cache(f, id);
-		if (!err && f->lower)
-			err = ks_validate_open_cache(f->lower, id);
-		if (!err)
-			err = ks_snapshot(f, id, &snapshot);
-		if (!err && (snapshot.node.removed || !snapshot.node.links))
-			err = -ENOENT;
-		ks_snapshot_free(&snapshot);
-		if (err)
-			break;
-		mutex_lock(&ki->reference_lock);
-		renewed =
-		    (ref->upper_pinned && upper_epoch != READ_ONCE(f->rpc[0].reconnect_epoch)) ||
-		    (ref->lower_pinned &&
-		     lower_epoch != READ_ONCE(f->lower->rpc[0].reconnect_epoch));
-		if (renewed)
-			err = ks_refresh_reference(ref);
-		mutex_unlock(&ki->reference_lock);
-		if (err || !renewed)
-			break;
-		/* Match snapshot's bounded consistency retries, without bounding any
-		 * individual RPC's existing transport recovery. Never accept metadata
-		 * from before the last renewal when incarnations keep changing. */
-		if (attempt == 127)
-			err = -EAGAIN;
-	}
+	/* Register the local open before checking the namespace, so a concurrent
+	 * unlink on this mount defers payload deletion until this handle closes. */
+	err = ks_validate_open_cache(f, id);
+	if (!err && f->lower)
+		err = ks_validate_open_cache(f->lower, id);
+	if (!err)
+		err = ks_snapshot(f, id, &snapshot);
+	if (!err && (snapshot.node.removed || !snapshot.node.links))
+		err = -ENOENT;
+	ks_snapshot_free(&snapshot);
 	if (err)
 		ks_put_reference(inode, ref, false);
 	else
@@ -2044,12 +1933,6 @@ static void ks_put_super(struct super_block *sb)
 		destroy_workqueue(f->read_queue);
 		f->read_queue = NULL;
 	}
-	/* No cleanup callback may outlive its mount or owner connection. Normal
-	 * close never waits for this queue; explicit teardown owns the drain. */
-	if (f->reference_queue) {
-		destroy_workqueue(f->reference_queue);
-		f->reference_queue = NULL;
-	}
 	/* Teardown cancels connection-local touches. Persistence is requested only
 	 * through the VFS sync callbacks; closing a connection adds no fence. */
 	WRITE_ONCE(f->stopping, true);
@@ -2259,8 +2142,6 @@ static int ks_fill_super(struct super_block *sb, struct fs_context *fc)
   * writeback they can wait for (including O_SYNC and stable folios). */
  f->write_queue = alloc_workqueue("kstqr-write", WQ_UNBOUND | WQ_MEM_RECLAIM, 32);
  if (!f->write_queue) { ks_put_super(sb); return -ENOMEM; }
- f->reference_queue = alloc_workqueue("kstqr-unpin", WQ_UNBOUND | WQ_MEM_RECLAIM, 0);
- if (!f->reference_queue) { ks_put_super(sb); return -ENOMEM; }
 
 	saved = enter_fs(f);
 	err = 0;
@@ -2289,8 +2170,6 @@ static int ks_fill_super(struct super_block *sb, struct fs_context *fc)
 			ks_put_super(sb);
 		return err;
 	}
-	if (!err)
-		f->references = !!(stqr_capabilities(f->rpc[0].client) & STQR_CAP_OBJECT_REFERENCES);
 	if (!err)
 		err = ks_cache_start(f, c->username, c->password, c->timeout);
 	if (!err && memcmp(c->lower.bytes, (u8[16]){0}, 16)) {
@@ -2322,9 +2201,6 @@ static int ks_fill_super(struct super_block *sb, struct fs_context *fc)
 				if (!err)
 					for (unsigned slot = 0; slot < KS_RPC_SLOTS; slot++)
 						ks_rpc_start(&lower->rpc[slot],lower);
-				if (!err)
-					lower->references = !!(stqr_capabilities(lower->rpc[0].client) &
-							      STQR_CAP_OBJECT_REFERENCES);
 				if (!err)
 					err = ks_cache_start(lower, c->username, c->password,
 							     c->timeout);

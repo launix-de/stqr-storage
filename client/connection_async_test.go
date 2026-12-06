@@ -658,7 +658,7 @@ func TestFilesystemExternalBurstRepeatedObjectUsesCausalCompletion(t *testing.T)
 	f := &Filesystem{store: s}
 	id := ObjectID{73}
 	jobs := []fsExternalWrite{{index: 0, write: fsBlockWrite{id: id, absent: true, full: true, data: []byte("first")}}, {index: 1, write: fsBlockWrite{id: id, full: true, before: []byte("first"), data: []byte("last")}}}
-	if err := f.applyExternalWrites(ctx, ObjectID{74}, jobs, true); err != nil {
+	if err := f.applyExternalWrites(ctx, ObjectID{74}, jobs); err != nil {
 		t.Fatal(err)
 	}
 	raw, _, err := s.MemoryFilesystemStore.Get(ctx, id)

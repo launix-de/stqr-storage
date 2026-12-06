@@ -6,8 +6,8 @@
 
 static void identity(stqr_client *c,struct sq_channel *s,struct stqr_socket *socket,
                      unsigned node,unsigned cluster,unsigned process,unsigned epoch,int resumed) {
-    c->active=s;c->socket=socket;c->accepted_references=1;
-    c->capabilities=STQR_CAP_DURABILITY|STQR_CAP_CONNECTION_SYNC|STQR_CAP_OBJECT_REFERENCES|STQR_CAP_ACCEPTED_REFERENCES|STQR_CAP_RESTART_RECONCILIATION;
+    c->active=s;c->socket=socket;c->accepted_visibility=1;
+    c->capabilities=STQR_CAP_DURABILITY|STQR_CAP_CONNECTION_SYNC|STQR_CAP_RESTART_RECONCILIATION;
     c->node=(stqr_id){{0}};c->node.bytes[0]=node;
     c->cluster=(stqr_id){{0}};c->cluster.bytes[0]=cluster;
     c->process_boot=(stqr_id){{0}};c->process_boot.bytes[0]=process;
@@ -82,19 +82,6 @@ static void put_restart(void) {
     assert(!stqr_connection_sync_async(c,completed,&fence));poll_result(c,&fence);
     assert(!fence.error&&!c->unknown_count);stqr_close(c);
 }
-static void ref_restart(void) {
-    struct stqr_socket old={.hold=1},replacement={0};struct sq_channel *owner;
-    stqr_client *c=fixture(&owner,&old);stqr_object_id object={{8}};stqr_id token={{7}};
-    struct result original={0},retry={0},fence={0};
-    assert(!stqr_object_reference_async(c,object,token,1,completed,&original));broken(c);
-    assert(original.error==-EINPROGRESS&&c->unknown_count==1&&!c->durability_lost);
-    c->scope_session=2;identity(c,owner,&replacement,1,2,5,4,1);
-    assert(!stqr_object_reference_async(c,object,token,1,completed,&retry));poll_result(c,&retry);
-    assert(!retry.error&&c->unknown_count==1&&!unknown_blocks(c));
-    assert(!replacement.calls[0x122]&&!replacement.calls[0x119]);
-    assert(!stqr_connection_sync_async(c,completed,&fence));poll_result(c,&fence);
-    assert(!fence.error&&!c->unknown_count);stqr_close(c);
-}
 static void preadmission_memory_and_recovery_reserve(void) {
     struct stqr_socket old={.hold=1},replacement={.reply_length=SQ_CHUNK};struct sq_channel *owner;
     stqr_client *c=fixture(&owner,&old);stqr_object_id object={{8}};
@@ -135,6 +122,6 @@ static void legacy_and_body_guards(void) {
     assert(stqr_connection_sync_async(c,completed,&fence)==-ESTALE);stqr_close(c);
 }
 int main(void) {
-    cas_restart();reconciled_prefix_survives_another_restart();put_restart();ref_restart();preadmission_memory_and_recovery_reserve();legacy_and_body_guards();
+    cas_restart();reconciled_prefix_survives_another_restart();put_restart();preadmission_memory_and_recovery_reserve();legacy_and_body_guards();
     puts("C_RESTART_RECONCILIATION_PASS owned_body quiescence real_fence admission_reserve");return 0;
 }

@@ -67,7 +67,7 @@ struct stqr_client {
     int write_epoch_resumed;
     stqr_u64 scope_sequence, scope_session, owner_sequence;
     stqr_request_owner completing_owner, failed_owner;
-    int status, accepted_references, nonblocking_owners;
+    int status, accepted_visibility, nonblocking_owners;
     stqr_u64 capabilities;
     stqr_update_handler update;
     void *update_arg;
@@ -91,14 +91,9 @@ struct stqr_client {
     int resume_owner; /* detached owner reconnect dial, not a lease holder */
     stqr_u64 channel_clock;
 };
-void stqr_set_accepted_references(stqr_client *c,int enabled) {
-    if(c)c->accepted_references=!!enabled;
-}
-static int references_accepted(stqr_client *c) {
-    /* Accepted filesystem writes and restart reconciliation no longer depend
-     * on the retired server-side object-reference capability. */
+static int accepted_visibility_enabled(stqr_client *c) {
     stqr_u64 required=STQR_CAP_CONNECTION_SYNC|STQR_CAP_DURABILITY;
-    return c->accepted_references && (c->capabilities&required)==required;
+    return c->accepted_visibility && (c->capabilities&required)==required;
 }
 /* A filesystem's accepted session may regain live visibility after a restart
  * even when an older prefix has unknown persistence. Keep that uncertainty
@@ -109,7 +104,8 @@ static int unknown_blocks(stqr_client *);
 static int unknown_channel_pending(stqr_client *,struct sq_channel *);
 static void unknown_drop_all(stqr_client *);
 static int accepted_visibility_after_loss(stqr_client *c,unsigned op,int mutation) {
-    return references_accepted(c) && (op==0x121 || mutation>1) && unknown_visibility_allowed(c);
+    (void)op;
+    return accepted_visibility_enabled(c) && mutation>1 && unknown_visibility_allowed(c);
 }
 static void async_fail(stqr_client *, struct sq_channel *, int);
 static int async_channel_pending(stqr_client *, struct sq_channel *);
@@ -1003,6 +999,7 @@ static int request_payload(stqr_client *c, unsigned op, struct buf *body, stqr_i
         if (err) return err;
     }
     if (!c->socket) return -ENOTCONN;
+    if (mutation>1)c->accepted_visibility=1;
     if (mutation && any_lost(c) && !accepted_visibility_after_loss(c,op,mutation)) return -ESTALE;
     if (body->err) return body->err;
     if (zero(id.bytes,16)) { if (mutation) return -EINVAL; if ((err=stqr_request_id(&id))) return err; }
@@ -1012,18 +1009,14 @@ static int request_payload(stqr_client *c, unsigned op, struct buf *body, stqr_i
         if(mutation && any_lost(c) && !accepted_visibility_after_loss(c,op,mutation))return -ESTALE;
         if (mutation>1 && !(c->capabilities&STQR_CAP_DURABILITY)) return -EOPNOTSUPP;
         if (payload && mutation>1 && !(c->capabilities&STQR_CAP_ACCEPTED_STREAMS)) return -EOPNOTSUPP;
-        if (op==0x121 && c->accepted_references && !references_accepted(c)) return -EOPNOTSUPP;
         if (payload && (c->capabilities & STQR_CAP_DIGEST_TRAILER)) {
             err=trailer_upload_header(&trailer_body,body,size);
             if (err) {drop(&trailer_body);return err;}
             wire_body=&trailer_body;
         }
         c->status=0; c->redirect[0]=0;
-        c->query_valid=((op>=0x100 && op<=0x110) || op==0x121 || op==0x123) && body->n>=80;
+        c->query_valid=((op>=0x100 && op<=0x110) || op==0x123) && body->n>=80;
         if (c->query_valid) memcpy(c->query.bytes,body->p+16,32);
-        if(op==0x121 && references_accepted(c)) {
-            put(&wrapped,body->p,body->n);number(&wrapped,1,1);wire_body=&wrapped;
-        }
         if (mutation>1 && (c->capabilities & STQR_CAP_DURABILITY)) {
             if (body->n<80) {drop(&trailer_body);return -EINVAL;}
             put(&wrapped,wire_body->p,80); number(&wrapped,op,2); put(&wrapped,wire_body->p+80,wire_body->n-80);
@@ -1296,7 +1289,7 @@ int stqr_owner_reconnect_begin(stqr_client *c,const stqr_request_owner *ticket,s
     if(d->authorization_len)memcpy(d->authorization,c->authorization,d->authorization_len);
     memcpy(d->host,s->host,sizeof(d->host));memcpy(d->authority,s->authority,sizeof(d->authority));d->port=s->port;
     memcpy(d->format,c->format,sizeof(d->format));memcpy(d->bucket_selector,c->bucket_selector,sizeof(d->bucket_selector));
-    d->bucket=c->bucket;d->timeout=c->timeout;d->accepted_references=c->accepted_references;
+    d->bucket=c->bucket;d->timeout=c->timeout;d->accepted_visibility=c->accepted_visibility;
     d->lease=c->lease;d->lease_resumable=c->lease_resumable;d->resume_owner=s==c->lease_owner;
     d->node=s->node;d->cluster=c->cluster;
     /* The private dial inherits this owner's negotiated retry policy even
@@ -1337,59 +1330,6 @@ int stqr_owner_reconnect_finish(stqr_client *c,stqr_owner_reconnect *p) {
     if(!err&&installed&&c->readable)c->readable(c->readable_arg);
     return err;
 }
-static int object_reference(stqr_client *c, stqr_object_id target, stqr_id token, unsigned action)
-{
-    static const char domain[] = "STQR object references v1";
-    stqr_object_id root;
-    stqr_id request_id;
-    struct buf body = {0}, result = {0};
-    int err;
-    if (!c)
-        return -ENOTCONN;
-    if (zero(token.bytes, sizeof(token.bytes)))
-        return -EINVAL;
-    err = sq_hash(256, domain, sizeof(domain) - 1, root.bytes);
-    if (err)
-        return err;
-    err = stqr_request_id(&request_id);
-    if (err)
-        return err;
-    reference(c, &body, root);
-    /* Capabilities belong to the mapped owner socket selected above, not an
-     * unrelated active owner (or an unnegotiated closed route slot). */
-    if (body.err) {
-        err = body.err;
-        goto out;
-    }
-    if (!c->socket) {
-        err = -ENOTCONN;
-        goto out;
-    }
-    if (!(c->capabilities & STQR_CAP_OBJECT_REFERENCES) ||
-        (c->accepted_references && !references_accepted(c))) {
-        err = -EOPNOTSUPP;
-        goto out;
-    }
-    put(&body, target.bytes, sizeof(target.bytes));
-    number(&body, action, 1);
-    put(&body, token.bytes, sizeof(token.bytes));
-    err = request(c, 0x121, &body, request_id, 1, &result, NULL);
-    if (!err) {
-        if (readnum(&result, 1) != 1)
-            result.err = -EPROTO;
-        err = done(&result);
-    }
-out:
-    drop(&body);
-    drop(&result);
-    return err;
-}
-int stqr_object_pin(stqr_client *c, stqr_object_id target, stqr_id token) { return object_reference(c,target,token,0); }
-int stqr_object_unpin(stqr_client *c, stqr_object_id target, stqr_id token) { return object_reference(c,target,token,1); }
-int stqr_object_claim(stqr_client *c, stqr_object_id target, stqr_id token) { return object_reference(c,target,token,2); }
-int stqr_object_release_claim(stqr_client *c, stqr_object_id target, stqr_id token) { return object_reference(c,target,token,3); }
-int stqr_object_pin_dependency(stqr_client *c, stqr_object_id target, stqr_id token) { return object_reference(c,target,token,4); }
-int stqr_object_unpin_dependency(stqr_client *c, stqr_object_id target, stqr_id token) { return object_reference(c,target,token,5); }
 int stqr_object_lease(stqr_client *c, int readonly) {
     struct buf b = {0}, r = {0}; stqr_id id, resume_token={{0}}; int err;
     if (!c || !c->socket) return -ENOTCONN;

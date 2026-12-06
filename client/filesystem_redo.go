@@ -424,7 +424,7 @@ func (f *Filesystem) objectBurst(ctx context.Context, count int, run func(contex
 // ownership checks. Distinct objects are independent; a repeated object starts
 // another wave. Completion of one wave establishes visibility for the next;
 // physical durability is requested only by the caller through Filesystem.Sync.
-func (f *Filesystem) applyExternalWrites(ctx context.Context, txID ObjectID, writes []fsExternalWrite, pinned bool) error {
+func (f *Filesystem) applyExternalWrites(ctx context.Context, txID ObjectID, writes []fsExternalWrite) error {
 	for len(writes) > 0 {
 		seen := map[ObjectID]bool{}
 		end := 0
@@ -435,9 +435,6 @@ func (f *Filesystem) applyExternalWrites(ctx context.Context, txID ObjectID, wri
 		wave := writes[:end]
 		err := f.objectBurst(ctx, len(wave), func(ctx context.Context, i int) error {
 			item := wave[i]
-			if pinned {
-				return f.applyPinnedWrite(ctx, txID, item.index, item.write)
-			}
 			err := f.applyFSWrite(ctx, txID, item.index, item.write)
 			if err != nil {
 				head, _, readErr := f.store.Get(ctx, item.owner)

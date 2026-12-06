@@ -31,7 +31,6 @@ static void cancel_work_sync(struct work_struct*w){assert(removed);assert(w==(at
 static int stqr_poll(stqr_client*c,unsigned timeout){(void)timeout;c->polls++;if(stream_remaining){stream_remaining--;return 1;}if(drop){drop=false;return-ECONNRESET;}if(!progress){progress=true;return 1;}return 0;}
 static int stqr_failed_owner(stqr_client*c,stqr_request_owner*out){*out=c->failed;return out->owner?0:-ENOENT;}
 static int stqr_current_owner(stqr_client*c,stqr_request_owner*out){out->owner=c->active;return 0;}
-static void stqr_set_accepted_references(stqr_client*c,int enabled){(void)c;assert(enabled);}
 static void stqr_set_readable_handler(stqr_client*c,void(*fn)(void*),void*arg){(void)c;(void)arg;if(!fn)removed=true;}
 static int fatal_signal_pending(int task){(void)task;return 0;}
 static bool ks_transport_retryable(stqr_client*c,int error){(void)c;(void)error;return false;}
