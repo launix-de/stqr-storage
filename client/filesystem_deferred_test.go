@@ -104,43 +104,6 @@ func newDeferredFSPeer(t *testing.T, caps uint64) (*deferredFSPeer, *httptest.Se
 				copy(id[:], d.Take(32))
 				d.Take(32)
 				switch op {
-				case ObjectReference:
-					d.Take(32)
-					action := d.U8()
-					token := d.ID()
-					var target ObjectID
-					copy(target[:], body[80:112])
-					if len(d.B) > 0 {
-						accepted = d.Bool()
-						if caps&CapabilityAcceptedReferences == 0 {
-							t.Error("trailer sent to legacy reference peer")
-							return
-						}
-					}
-					mutation = true
-					switch action {
-					case 0:
-						backendErr = p.memory.PinObject(r.Context(), target, token)
-					case 1:
-						backendErr = p.memory.UnpinObject(r.Context(), target, token)
-					case 2:
-						backendErr = p.memory.ClaimObjectRetirement(r.Context(), target, token)
-					case 3:
-						backendErr = p.memory.ReleaseObjectRetirement(r.Context(), target, token)
-					case 4:
-						backendErr = p.memory.PinObjectDependency(r.Context(), target, token)
-					case 5:
-						backendErr = p.memory.UnpinObjectDependency(r.Context(), target, token)
-					default:
-						t.Errorf("unexpected reference action %d", action)
-						return
-					}
-					if accepted {
-						p.refsAccepted.Add(1)
-					} else {
-						p.refsDurable.Add(1)
-					}
-					e.Bool(backendErr == nil)
 				case objectGet, objectGetRange, objectStat:
 					var payload []byte
 					var info ObjectInfo

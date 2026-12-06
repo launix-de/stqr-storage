@@ -40,34 +40,6 @@ func (s *filesystemNativeStore) Delete(ctx context.Context, id ObjectID, opt Del
 	opt.Accepted = true
 	return s.Client.Delete(filesystemDeferredContext(ctx), id, opt)
 }
-func (s *filesystemNativeStore) PinObject(ctx context.Context, id ObjectID, token ID) error {
-	return s.Client.PinObject(filesystemDeferredContext(ctx), id, token)
-}
-func (s *filesystemNativeStore) UnpinObject(ctx context.Context, id ObjectID, token ID) error {
-	return s.Client.UnpinObject(filesystemDeferredContext(ctx), id, token)
-}
-func (s *filesystemNativeStore) ClaimObjectRetirement(ctx context.Context, id ObjectID, token ID) error {
-	return s.Client.ClaimObjectRetirement(filesystemDeferredContext(ctx), id, token)
-}
-func (s *filesystemNativeStore) ReleaseObjectRetirement(ctx context.Context, id ObjectID, token ID) error {
-	return s.Client.ReleaseObjectRetirement(filesystemDeferredContext(ctx), id, token)
-}
-func (s *filesystemNativeStore) PinObjectDependency(ctx context.Context, id ObjectID, token ID) error {
-	return s.Client.PinObjectDependency(filesystemDeferredContext(ctx), id, token)
-}
-func (s *filesystemNativeStore) UnpinObjectDependency(ctx context.Context, id ObjectID, token ID) error {
-	return s.Client.UnpinObjectDependency(filesystemDeferredContext(ctx), id, token)
-}
-func (s *filesystemNativeStore) ResetAbandonedObjectReferences(ctx context.Context) error {
-	return s.Client.ResetAbandonedObjectReferences(filesystemDeferredContext(ctx))
-}
-func (s *filesystemNativeStore) ReclaimBucketMetadata(ctx context.Context) error {
-	return s.Client.ReclaimBucketMetadata(filesystemDeferredContext(ctx))
-}
-func (s *filesystemNativeStore) CanReclaimDependencies(ctx context.Context) (bool, error) {
-	return s.Client.CanReclaimDependencies(filesystemDeferredContext(ctx))
-}
-
 func (s *SubscriptionStore) filesystemContext(ctx context.Context) context.Context {
 	s.mu.Lock()
 	deferred := s.deferred

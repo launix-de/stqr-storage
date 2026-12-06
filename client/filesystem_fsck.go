@@ -105,10 +105,8 @@ func checkFilesystemWithUppers(ctx context.Context, store fsCheckStore, uppers [
 	return filesystemSweep(ctx, store, inventory)
 }
 
-// The caller supplies every offline overlay upper that may still refer to this
-// lower bucket. STLA is filesystem metadata in those uppers, not server state.
-// Dependency marks live in the disk-backed inventory, so the number of lower
-// targets does not determine fsck RAM use.
+// The caller supplies every offline overlay upper. Reachability is read from
+// the upper filesystem format; the server does not track application references.
 func markExplicitUpperDependencies(ctx context.Context, lower fsCheckStore, uppers []FilesystemStore, inventory *fsCheckInventory, mark *fsCheckMarker) error {
 	var expected BucketID
 	if c, ok := lower.(*Client); ok {
@@ -123,30 +121,97 @@ func markExplicitUpperDependencies(ctx context.Context, lower fsCheckStore, uppe
 		if err != nil || expected != (BucketID{}) && linked != expected {
 			return ErrOverlayNeedsLower
 		}
-		f := Filesystem{store: upper, directoryMemoryLimit: 64 << 20}
-		_, anchors, err := f.lowerAnchorsSnapshot(ctx, false)
-		if errors.Is(err, ErrNotFound) {
-			continue
-		}
+		overlay, err := OpenOverlayFilesystem(ctx, lower, upper, OverlayOptions{LowerBucketID: linked, ReadOnly: true, RequireExisting: true})
 		if err != nil {
 			return err
 		}
-		for _, anchor := range anchors {
-			record, ok := inventory.get(anchor.target)
+		state, _, _, err := overlay.state(ctx)
+		if err != nil {
+			return err
+		}
+		visits, err := newFSCheckVisits()
+		if err != nil {
+			return err
+		}
+		markTarget := func(id ObjectID) error {
+			if id == (ObjectID{}) {
+				return nil
+			}
+			record, ok := inventory.get(id)
 			if !ok {
-				return fmt.Errorf("upper references missing lower inode %s: %w", anchor.target, ErrNotFound)
+				return fmt.Errorf("upper references missing lower inode %s: %w", id, ErrNotFound)
 			}
 			if record.dependency {
-				continue
+				return nil
 			}
-			inventory.update(anchor.target, func(r *fsCheckRecord) { r.dependency = true })
-			if err := mark.inode(ctx, anchor.target, false); err != nil {
+			inventory.update(id, func(r *fsCheckRecord) { r.dependency = true })
+			if err := mark.inode(ctx, id, false); err != nil {
 				return err
 			}
-			inventory.update(anchor.target, func(r *fsCheckRecord) { r.references-- })
-			if err := inventory.checked(); err != nil {
+			inventory.update(id, func(r *fsCheckRecord) { r.references-- })
+			return inventory.checked()
+		}
+		var walk func(ObjectID, int) error
+		walk = func(id ObjectID, depth int) error {
+			if depth > 1024 {
+				return ErrFSFormat
+			}
+			seen, err := visits.has(id, 1)
+			if err != nil {
 				return err
 			}
+			if seen {
+				return nil
+			}
+			if _, err = visits.add(id, 1); err != nil {
+				return err
+			}
+			if dir := state.dirs[id]; dir != nil {
+				if err = markTarget(dir.lower); err != nil {
+					return err
+				}
+			}
+			var node fsNode
+			if id != FilesystemRootID() {
+				node, _, err = overlay.upper.load(ctx, id)
+			}
+			if err == nil && id != FilesystemRootID() {
+				if err = markTarget(node.blob.lowerOwner); err != nil {
+					return err
+				}
+				if err = markTarget(node.blob.source); err != nil {
+					return err
+				}
+				if node.blob.lower && node.blob.lowerOwner == (ObjectID{}) {
+					if err = markTarget(id); err != nil {
+						return err
+					}
+				}
+			} else if !errors.Is(err, ErrNotFound) {
+				return err
+			}
+			info, err := overlay.stat(ctx, state, string(state.rootRaw), id)
+			if err != nil {
+				return err
+			}
+			if !info.Directory {
+				return nil
+			}
+			entries, err := overlay.entries(ctx, state, id)
+			if err != nil {
+				return err
+			}
+			for _, entry := range entries {
+				if err = walk(entry.ID, depth+1); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		err = walk(FilesystemRootID(), 0)
+		visits.Close()
+		if err != nil {
+			return err
 		}
 	}
 	return nil

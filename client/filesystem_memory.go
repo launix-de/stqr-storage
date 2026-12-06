@@ -11,126 +11,10 @@ import (
 // MemoryFilesystemStore is an explicitly volatile backend for dry filesystem
 // development. It implements local object access, not a network connection.
 // All handles sharing this instance share atomic byte comparisons and object data.
-// Ordinary CAS/PUT_RANGE always inspect and update the current bytes. Reference
-// state is bounded by open holders and outstanding claims, with no retry history.
+// Ordinary CAS/PUT_RANGE always inspect and update the current bytes.
 type MemoryFilesystemStore struct {
-	mu           sync.RWMutex
-	objects      map[ObjectID]fsMemoryObject
-	references   map[ObjectID]map[ID]bool
-	claims       map[ObjectID]ID
-	dependencies map[ObjectID]map[ID]bool
-}
-
-func (m *MemoryFilesystemStore) PinObject(ctx context.Context, id ObjectID, token ID) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if token == (ID{}) {
-		return ErrRange
-	}
-	if m.claims[id] != (ID{}) {
-		return ErrWouldBlock
-	}
-	if m.references == nil {
-		m.references = make(map[ObjectID]map[ID]bool)
-	}
-	if m.references[id] == nil {
-		m.references[id] = make(map[ID]bool)
-	}
-	m.references[id][token] = true
-	return nil
-}
-
-func (m *MemoryFilesystemStore) UnpinObject(ctx context.Context, id ObjectID, token ID) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	delete(m.references[id], token)
-	if len(m.references[id]) == 0 {
-		delete(m.references, id)
-	}
-	return nil
-}
-
-func (m *MemoryFilesystemStore) ClaimObjectRetirement(ctx context.Context, id ObjectID, token ID) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if token == (ID{}) {
-		return ErrRange
-	}
-	if prior := m.claims[id]; prior != (ID{}) && prior != token || len(m.references[id]) != 0 || len(m.dependencies[id]) != 0 {
-		return ErrWouldBlock
-	}
-	if m.claims == nil {
-		m.claims = make(map[ObjectID]ID)
-	}
-	m.claims[id] = token
-	return nil
-}
-
-func (m *MemoryFilesystemStore) PinObjectDependency(ctx context.Context, id ObjectID, token ID) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if token == (ID{}) {
-		return ErrRange
-	}
-	if m.claims[id] != (ID{}) {
-		return ErrWouldBlock
-	}
-	if m.dependencies == nil {
-		m.dependencies = map[ObjectID]map[ID]bool{}
-	}
-	if m.dependencies[id] == nil {
-		m.dependencies[id] = map[ID]bool{}
-	}
-	m.dependencies[id][token] = true
-	return nil
-}
-func (m *MemoryFilesystemStore) UnpinObjectDependency(ctx context.Context, id ObjectID, token ID) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	delete(m.dependencies[id], token)
-	if len(m.dependencies[id]) == 0 {
-		delete(m.dependencies, id)
-	}
-	return nil
-}
-func (m *MemoryFilesystemStore) ReadObjectDependencies(ctx context.Context) ([]ObjectID, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	out := make([]ObjectID, 0, len(m.dependencies))
-	for id := range m.dependencies {
-		out = append(out, id)
-	}
-	return out, nil
-}
-
-func (m *MemoryFilesystemStore) ReleaseObjectRetirement(ctx context.Context, id ObjectID, token ID) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.claims[id] == token {
-		delete(m.claims, id)
-	}
-	return nil
+	mu      sync.RWMutex
+	objects map[ObjectID]fsMemoryObject
 }
 
 type fsMemoryObject struct {
@@ -234,13 +118,6 @@ func (m *MemoryFilesystemStore) PutRange(ctx context.Context, id ObjectID, offse
 	m.objects[id] = next
 	info := ObjectInfo{Length: uint64(len(body))}
 	return info, nil
-}
-
-func (m *MemoryFilesystemStore) ObjectReferencesSupported() bool { return true }
-
-// The volatile memory backend has no bucket-COW clone operation.
-func (m *MemoryFilesystemStore) CanReclaimDependencies(ctx context.Context) (bool, error) {
-	return true, ctx.Err()
 }
 
 func (m *MemoryFilesystemStore) Delete(ctx context.Context, id ObjectID, opt DeleteOptions) error {
