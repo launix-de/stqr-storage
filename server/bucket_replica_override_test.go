@@ -290,7 +290,7 @@ func TestBucketReplicaOverrideCreationCapacityAndLegacyPolicy(t *testing.T) {
 	e = client.Encoder{B: bucketPolicyBody(t, bucketSnapshot(desc))}
 	e.U64(expected)
 	_, status, reply = adminBucketMessage(t, source.node, client.BucketSetPolicy, e.B)
-	if status != 200 && status != 202 {
+	if status != 200 {
 		t.Fatal(status, reply)
 	}
 	awaitBucketCopies(t, b, 2, 2)

@@ -21,6 +21,16 @@ state, the full server suite and isolated boot have not been reverified on the
 latest commit, and performance has not been remeasured. The branch includes
 master 0124b738 (PR #243). Issue #247 records client/server ownership.
 
+Bucket option audit: BucketSetPlacementGroup and placement-affecting
+BucketSetPolicy edits persist a desired policy and return 202 before the
+range rebuild; object handoff remains asynchronous. BucketSetQuota, lock,
+rename and grants commit directly. A quota-only BucketSetPolicy edit now
+commits directly with 200 instead of scheduling an empty migration; local
+single-node and cluster regression tests pass. Pending-policy edits still
+reject some concurrent option changes, and cluster administration still uses
+a control claim spanning its publication. Those paths require further work
+before the request boundary meets the specified contract fully.
+
 - [ ] G1: The server exposes no PIN, CLAIM or FS dependency operation and no ORF1 object; existing buckets migrate without deleting live data.
   EVIDENCE: pending
 
