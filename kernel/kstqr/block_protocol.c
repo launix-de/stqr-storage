@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 /* Uses the exact SDK codec and opaque object operations, never server formats. */
 #include "block.h"
-int ks_bd_claim(stqr_client *c, bool readonly) { return stqr_object_lease(c, readonly); }
 static int ks_bd_decode(const void *raw, size_t n, stqr_object_id address, struct ks_bd_meta *m)
 {
 	struct buf b = {.p = (void *)raw, .n = n}, key = {0};
