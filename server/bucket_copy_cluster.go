@@ -2,11 +2,8 @@
 package server
 
 import (
-	"bytes"
 	"context"
 	"errors"
-	"fmt"
-	"sort"
 
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
@@ -35,8 +32,7 @@ func (s *Server) clusterBucketCopy(ctx context.Context, m client.Message, p prin
 		envelope.ID(m.ID)
 		envelope.U16(m.Opcode)
 		envelope.Blob(m.Body)
-		body := envelope.B
-		return (peerControlParticipants{runtime: s.control}).call(ctx, ids[0], peerBucketCopy, body)
+		return (peerControlParticipants{runtime: s.control}).call(ctx, ids[0], peerBucketCopy, envelope.B)
 	}
 	s.copyCoordinator.Lock()
 	defer s.copyCoordinator.Unlock()
@@ -55,113 +51,46 @@ func (s *Server) clusterBucketCopy(ctx context.Context, m client.Message, p prin
 	encode := func(n uint64) []byte { e := client.Encoder{}; e.U64(n); return e.B }
 	if previous != nil {
 		if receipt.Running || receipt.Status != 200 {
-			return nil, fail(409, "previous copy/clear was interrupted; inspect destination before retry")
+			return nil, fail(409, "previous clear was interrupted; inspect the bucket before retry")
 		}
 		return encode(receipt.Objects), nil
 	}
 	d := client.Decoder{B: m.Body}
-	src, dst := volume.ID(d.ID()), volume.ID{}
-	dst = src
-	if m.Opcode == client.BucketClone {
-		dst = volume.ID(d.ID())
+	id := volume.ID(d.ID())
+	if d.Done() != nil || id == systemBucket {
+		return nil, fail(400, "invalid clear bucket")
 	}
-	if d.Done() != nil || src == systemBucket || dst == systemBucket || m.Opcode == client.BucketClone && src == dst {
-		return nil, fail(400, "invalid copy buckets")
-	}
-	for _, id := range []volume.ID{src, dst} {
-		if _, e = s.Bucket(id); e != nil {
-			return nil, e
-		}
+	if _, e = s.Bucket(id); e != nil {
+		return nil, e
 	}
 	receipt.Running = true
-	if e = s.saveClusterCopyReceipt(ctx, dst, receipt); e != nil {
+	if e = s.saveClusterCopyReceipt(ctx, id, receipt); e != nil {
 		return nil, e
 	}
 	count := uint64(0)
-	// Keep leases until the final receipt is durable; no other writer can enter
-	// between the last data operation and publication of the operation result.
-	clients := map[volume.ID]*frontendClient{}
-	defer func() {
-		for _, c := range clients {
-			_ = c.Close()
-		}
-	}()
 	defer func() {
 		receipt.Running = false
 		receipt.Objects = count
 		if err != nil {
 			receipt.Status = 500
 		}
-		err = errors.Join(err, s.saveClusterCopyReceipt(ctx, dst, receipt))
+		err = errors.Join(err, s.saveClusterCopyReceipt(ctx, id, receipt))
 	}()
-	ordered := []volume.ID{src}
-	if dst != src {
-		ordered = append(ordered, dst)
+	actor := p
+	actor.frontendPermission = BucketDelete
+	owner, err := s.openFrontend(ctx, id, actor)
+	if err != nil {
+		return nil, err
 	}
-	sort.Slice(ordered, func(i, j int) bool { return bytes.Compare(ordered[i][:], ordered[j][:]) < 0 })
-	for _, id := range ordered {
-		actor := p
-		actor.frontendPermission = BucketWrite
-		if id == src && src != dst {
-			actor.frontendPermission = BucketRead
-		}
-		if src == dst {
-			actor.frontendPermission = BucketDelete
-		}
-		c, e := s.openFrontend(ctx, id, actor)
-		if e != nil {
-			return nil, fmt.Errorf("open copy connection: %w", e)
-		}
-		clients[id] = c
-		if e = c.BeginObjectLease(ctx, src != dst && id == src); e != nil {
-			return nil, fmt.Errorf("copy lease: %w", e)
-		}
-	}
-	if src != dst {
-		page, _, e := clients[dst].ScanObjects(ctx, nil, 1)
-		if e != nil {
-			return nil, e
-		}
-		if len(page) != 0 {
-			return nil, fail(409, "clone destination must be empty")
-		}
-	}
+	defer owner.Close()
 	var after *client.ObjectID
 	for {
-		page, next, e := clients[src].ScanObjects(ctx, after, 100)
+		page, next, e := owner.ScanObjects(ctx, after, 100)
 		if e != nil {
 			return nil, e
 		}
-		for _, r := range page {
-			if src == dst {
-				e = clients[src].Delete(ctx, r.ID, client.DeleteOptions{RequestID: client.NewRequestID()})
-			} else {
-				// Bound memory to one stripe independently of native object length.
-				for off := uint64(0); off < r.Info.Length || off == 0; {
-					n := min(uint64(1<<20), r.Info.Length-off)
-					data, info, readErr := clients[src].GetRange(ctx, r.ID, off, n)
-					if readErr != nil {
-						return nil, fmt.Errorf("copy source read: %w", readErr)
-					}
-					if info.Length != r.Info.Length || uint64(len(data)) != n {
-						return nil, fail(409, "source changed during clone")
-					}
-					opt := client.PutOptions{RequestID: client.NewRequestID(), Absent: off == 0}
-					if off == 0 {
-						_, e = clients[dst].Put(ctx, r.ID, data, opt)
-					} else {
-						_, e = clients[dst].PutRange(ctx, r.ID, off, data, opt)
-					}
-					if e != nil {
-						break
-					}
-					off += n
-					if off >= r.Info.Length {
-						break
-					}
-				}
-			}
-			if e != nil {
+		for _, record := range page {
+			if e = owner.Delete(ctx, record.ID, client.DeleteOptions{RequestID: client.NewRequestID()}); e != nil {
 				return nil, e
 			}
 			count++
@@ -171,8 +100,8 @@ func (s *Server) clusterBucketCopy(ctx context.Context, m client.Message, p prin
 		}
 		after = next
 	}
-	if e = clients[dst].Sync(ctx); e != nil {
-		return nil, e
+	if err = owner.Sync(ctx); err != nil {
+		return nil, err
 	}
 	return encode(count), nil
 }
