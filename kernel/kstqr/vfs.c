@@ -2500,7 +2500,29 @@ static int ks_parse(struct fs_context *fc, struct fs_parameter *param)
 	}
 	return 0;
 }
-static int ks_get_tree(struct fs_context *fc) { return get_tree_nodev(fc, ks_fill_super); }
+static int ks_get_tree(struct fs_context *fc)
+{
+	struct ks_context *c = fc->fs_private;
+	const char *host;
+	char *source;
+
+	if (!c->url)
+		return -EINVAL;
+	host = c->url;
+	if (!strncmp(host, "http://", 7))
+		host += 7;
+	else if (!strncmp(host, "ws://", 5))
+		host += 5;
+	if (c->bucket_name)
+		source = kasprintf(GFP_KERNEL, "stqr://%s/%s", host, c->bucket_name);
+	else
+		source = kasprintf(GFP_KERNEL, "stqr://%s/%*phN", host, 16, c->bucket.bytes);
+	if (!source)
+		return -ENOMEM;
+	kfree(fc->source);
+	fc->source = source;
+	return get_tree_nodev(fc, ks_fill_super);
+}
 static void ks_free_context(struct fs_context *fc)
 {
 	struct ks_context *c = fc->fs_private;
