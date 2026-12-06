@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"io"
 	"path/filepath"
@@ -698,51 +697,6 @@ func TestParallelAdmissionCloseWaitsForActivePublisher(t *testing.T) {
 	assertParallelReservationsEmpty(t, s, b)
 }
 
-func TestParallelAdmissionLeaseWaitsAndRevokesLaterWrites(t *testing.T) {
-	s, b, _, _, _ := parallelAdmissionFixture(t, true, "logical", 16<<30)
-	p := quotaPrincipal(t, s)
-	gate := &parallelPayloadGate{Reader: bytes.NewReader([]byte("first")), entered: make(chan struct{}), release: make(chan struct{})}
-	var once sync.Once
-	release := func() { once.Do(func() { close(gate.release) }) }
-	defer release()
-	first := make(chan error, 1)
-	go func() {
-		_, err := b.mutateUnmetered(context.Background(), p, volume.ObjectID{2}, 0x0102, 0, 5, gate, nil, parallelOpts())
-		first <- err
-	}()
-	select {
-	case <-gate.entered:
-	case <-time.After(3 * time.Second):
-		t.Fatal("publisher did not start")
-	}
-	_, epoch, err := s.leaseMembers()
-	if err != nil {
-		t.Fatal(err)
-	}
-	request := leaseRequest{Action: 1, Lease: bucketLease{Bucket: b.ID(), Epoch: epoch, Sequence: 1, Request: client.NewRequestID(), Token: client.NewRequestID(), Owner: s.control.ledger.node, Boot: s.boot, User: p.User.ID, Username: p.User.Name, ObjectIO: true, ReadOnly: true}}
-	body, err := json.Marshal(request)
-	if err != nil {
-		t.Fatal(err)
-	}
-	leased := make(chan error, 1)
-	go func() {
-		_, err := s.receiveBucketLease(context.Background(), body, s.control.ledger.node)
-		leased <- err
-	}()
-	select {
-	case err := <-leased:
-		t.Fatal("lease passed active shared publisher", err)
-	case <-time.After(25 * time.Millisecond):
-	}
-	release()
-	awaitParallel(t, first)
-	awaitParallel(t, leased)
-	if _, err = b.Put(context.Background(), p, volume.ObjectID{130}, []byte("forbidden"), parallelOpts()); err == nil {
-		t.Fatal("new publisher ignored installed read-only lease")
-	}
-	assertParallelReservationsEmpty(t, s, b)
-}
-
 func TestParallelAdmissionMapChangeWaitsAndRevalidatesAuthority(t *testing.T) {
 	s, b, _, _, _ := parallelAdmissionFixture(t, true, "logical", 16<<30)
 	p := quotaPrincipal(t, s)
@@ -1041,7 +995,7 @@ func quotaStripeOptions(bucket volume.ID, id volume.ObjectID) volume.Options {
 type exclusiveMutationKey struct{}
 
 func (s *Server) parallelMutationCandidate(b *Bucket, p principal, id volume.ObjectID) bool {
-	if p.cowInternal || s.controller == nil || s.control == nil || s.replicas == nil || b.underMaintenance() {
+	if p.cowInternal || s.controller == nil || s.control == nil || s.replicas == nil {
 		return false
 	}
 	d := b.storageDescription()

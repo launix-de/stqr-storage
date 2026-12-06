@@ -27,15 +27,6 @@ func (b *Bucket) authorize(p principal, permission BucketPermissions) (BucketDes
 		}
 		return d, nil
 	}
-	b.mu.RLock()
-	maintenance := b.maintenance
-	b.mu.RUnlock()
-	if p.connection != nil && p.connection.lease.Load() != nil && !b.leaseAllows(p.connection) {
-		return BucketDescription{}, ErrBucketForbidden
-	}
-	if maintenance != nil && (p.connection != maintenance && !b.leaseAllows(p.connection) || permission != BucketRead && permission != BucketDelete && permission != BucketWrite) {
-		return BucketDescription{}, fail(503, "bucket is under exclusive maintenance")
-	}
 	d := b.storageDescription()
 	if p.connection != nil {
 		auth := p.connection
@@ -807,20 +798,6 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 			return volume.Result{}, err
 		}
 		defer b.endParallelUsage()
-	}
-	if b.underMaintenance() {
-		if view := s.currentSystem.Load(); view != nil && len(view.manifest.Membership.Members) > 1 && s.leaseRecord(b) == nil {
-			return volume.Result{}, fail(501, "exclusive maintenance cannot mutate after multi-node admission")
-		}
-	}
-	if l := s.leaseRecord(b); l != nil && !l.Released && l.ReadOnly && !b.cowMaintenanceAllowed(ctx, p) {
-		return volume.Result{}, ErrBucketForbidden
-	}
-	if b.underMaintenance() && p.connection != nil && p.connection.leaseReadOnly.Load() {
-		return volume.Result{}, ErrBucketForbidden
-	}
-	if b.underMaintenance() && !b.cowMaintenanceAllowed(ctx, p) && opcode != 0x0108 && opcode != 0x0106 && (p.connection == nil || !p.connection.offlineCopy && !p.connection.objectLease.Load()) {
-		return volume.Result{}, fail(409, "restricted maintenance permits only CAS and DELETE")
 	}
 	s.mu.RLock()
 	closed := s.closed

@@ -133,8 +133,8 @@ class NativeSessions:
     def _collect(self, marker, record, force=False):
         """One bounded cleanup attempt, with backoff only after a proven deferral.
 
-        Exit 75 means maintenance saw another storage connection. It is expected,
-        not permission to revoke/delete. Other failures retain records too and are
+        Exit 75 means local session provisioning or cleanup is still active. It is
+        expected, not permission to revoke/delete. Other failures retain records too and are
         reported on transitions. The helper's stderr contains no busy-loop noise.
         """
         with self.lock:
@@ -161,15 +161,15 @@ class NativeSessions:
                     delay = min(60, previous[1] * 2) if previous and not force else 1
                     self.retries[marker] = (time.monotonic() + delay, delay, outcome)
             if outcome and (not previous or previous[2] != outcome):
-                detail = 'storage connections still active' if outcome == 'active' else 'cleanup failed'
+                detail = 'session operation still active' if outcome == 'active' else 'cleanup failed'
                 print(f"Boot session retained ({detail}): {marker}", flush=True)
 
     def recover(self):
         """Collect only our private recovery records, never bucket name patterns.
 
-        The helper proves upper inactivity with cluster-wide maintenance before
-        revocation. A gateway restart, idle timer or missing claim is not proof
-        that a mounted guest is gone. Busy sessions retain their markers.
+        The gateway owns session shutdown before revocation. A gateway restart
+        does not provide a server-side bucket lease; the recovery record remains
+        until the client-side cleanup completes. Busy sessions retain markers.
         """
         with self.lock:
             current = {item['marker'] for item in self.items.values()} | set(self.provisioning.values())

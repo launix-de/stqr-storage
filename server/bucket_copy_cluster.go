@@ -17,7 +17,7 @@ func (s *Server) clusterBucketCopy(ctx context.Context, m client.Message, p prin
 	if m.Opcode == client.BucketClone {
 		return s.cloneCow(ctx, m, p)
 	}
-	ids, _, err := s.leaseMembers()
+	ids, err := s.clusterMembers()
 	if err != nil {
 		return nil, err
 	}
@@ -111,7 +111,7 @@ func (s *Server) receiveBucketCopy(ctx context.Context, body []byte, actor clien
 	if d.Err != nil || request.Actor == (client.ID{}) || request.Operation == (client.ID{}) || request.Username == "" || len(request.Username) > 128 || request.Opcode != client.BucketClear && request.Opcode != client.BucketClone {
 		return nil, client.ErrProtocol
 	}
-	ids, _, e := s.leaseMembers()
+	ids, e := s.clusterMembers()
 	if e != nil || !hasControlNode(ids, actor) {
 		return nil, ErrBucketForbidden
 	}

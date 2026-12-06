@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
-	"time"
 
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
@@ -65,7 +64,7 @@ func (s *Server) dispatchAs(m client.Message, ws *wsSession, p principal) ([]byt
 				return s.bufferedResponse(ctx, ws, 426, nil, err.Error())
 			}
 		}
-		if p.connection.bucket != nil && m.Opcode != client.Hello && m.Opcode != client.Ping && !(m.Opcode >= 0x0100 && m.Opcode <= client.BucketObjectList || m.Opcode == client.ObjectInvalidate || m.Opcode == client.ObjectAccepted || m.Opcode == client.BucketObjectLease || m.Opcode == client.BucketMaintenanceEnd || m.Opcode == client.BucketStatFS || m.Opcode == client.BucketSync || m.Opcode == client.ConnectionSync) {
+		if p.connection.bucket != nil && m.Opcode != client.Hello && m.Opcode != client.Ping && !(m.Opcode >= 0x0100 && m.Opcode <= client.BucketObjectList || m.Opcode == client.ObjectInvalidate || m.Opcode == client.ObjectAccepted || m.Opcode == client.BucketStatFS || m.Opcode == client.BucketSync || m.Opcode == client.ConnectionSync) {
 			return s.bufferedResponse(ctx, ws, 403, nil, "bucket connection has no administrative privileges")
 		}
 	}
@@ -239,21 +238,6 @@ func (s *Server) dispatchAs(m client.Message, ws *wsSession, p principal) ([]byt
 				ctx = ws.ctx
 			}
 			result, err := s.pgRebuildPeer(ctx, m, client.ID(actor))
-			if err != nil {
-				status := statusOf(err)
-				return s.bufferedResponse(ctx, ws, status, nil, err.Error())
-			}
-			return s.bufferedResponse(ctx, ws, 200, result, "")
-		}
-		if m.Opcode == peerBucketLease {
-			actor, _ := parseID(p.User.ID)
-			ctx := s.ctx
-			if p.requestContext != nil {
-				ctx = p.requestContext
-			} else if ws != nil {
-				ctx = ws.ctx
-			}
-			result, err := s.receiveBucketLease(ctx, m.Body, client.ID(actor))
 			if err != nil {
 				status := statusOf(err)
 				return s.bufferedResponse(ctx, ws, status, nil, err.Error())
@@ -460,7 +444,7 @@ func (s *Server) dispatchAs(m client.Message, ws *wsSession, p principal) ([]byt
 		return s.bufferedResponse(ctx, ws, 403, nil, "cluster peer operation required")
 	}
 
-	if !p.isAdmin() && m.Opcode != client.BucketCreate && m.Opcode != client.BucketCreateInGroup && m.Opcode != client.BucketClone && m.Opcode != client.Hello && m.Opcode != client.Ping && !(m.Opcode >= 0x0100 && m.Opcode <= client.BucketObjectList || m.Opcode == client.ObjectInvalidate || m.Opcode == client.ObjectAccepted || m.Opcode == client.BucketObjectLease || m.Opcode == client.BucketMaintenanceEnd || m.Opcode == client.BucketStatFS || m.Opcode == client.BucketSync || m.Opcode == client.ConnectionSync) {
+	if !p.isAdmin() && m.Opcode != client.BucketCreate && m.Opcode != client.BucketCreateInGroup && m.Opcode != client.BucketClone && m.Opcode != client.Hello && m.Opcode != client.Ping && !(m.Opcode >= 0x0100 && m.Opcode <= client.BucketObjectList || m.Opcode == client.ObjectInvalidate || m.Opcode == client.ObjectAccepted || m.Opcode == client.BucketStatFS || m.Opcode == client.BucketSync || m.Opcode == client.ConnectionSync) {
 		return s.bufferedResponse(ctx, ws, 403, nil, "administrator required")
 	}
 
@@ -559,34 +543,6 @@ func (s *Server) dispatchAs(m client.Message, ws *wsSession, p principal) ([]byt
 		}
 		return s.bufferedResponse(ctx, ws, 200, result, "")
 	}
-	if m.Opcode == client.BucketMaintenanceStatus {
-		if err := s.requireAdmin(p); err != nil {
-			return s.bufferedResponse(ctx, ws, 403, nil, err.Error())
-		}
-		if len(m.Body) != 0 {
-			return s.bufferedResponse(ctx, ws, 400, nil, "empty body required")
-		}
-		if ids, epoch, err := s.leaseMembers(); err == nil && len(ids) > 1 {
-			l := bucketLease{Epoch: epoch, Token: client.NewRequestID()}
-			for _, node := range ids {
-				ctx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
-				_, err := s.callLease(ctx, node, 4, l)
-				cancel()
-				if err != nil {
-					return s.bufferedResponse(ctx, ws, statusOf(err), nil, err.Error())
-				}
-			}
-		}
-		return s.bufferedResponse(ctx, ws, 200, nil, "")
-	}
-	if m.Opcode == client.BucketLeaseStatus || m.Opcode == client.BucketLeaseRevoke {
-		result, err := s.executeLeaseAdmin(m, p)
-		if err != nil {
-			status := statusOf(err)
-			return client.ResponseBody(status, nil, err.Error()), status
-		}
-		return client.ResponseBody(200, result, ""), 200
-	}
 	if m.Opcode == client.BucketClear || m.Opcode == client.BucketClone {
 		result, err := s.executeBucketCopy(s.ctx, m, p)
 		if err != nil {
@@ -672,7 +628,7 @@ func (s *Server) dispatchAs(m client.Message, ws *wsSession, p principal) ([]byt
 		}
 		return s.bufferedResponse(ctx, ws, status, result, "")
 	}
-	if m.Opcode >= 0x0100 && m.Opcode <= 0x0108 || m.Opcode == client.ObjectAccepted || m.Opcode == client.BucketObjectLease || m.Opcode == client.BucketMaintenanceEnd || m.Opcode == client.BucketMaintenance || m.Opcode == client.BucketScan || m.Opcode == client.BucketObjectList {
+	if m.Opcode >= 0x0100 && m.Opcode <= 0x0108 || m.Opcode == client.ObjectAccepted || m.Opcode == client.BucketObjectList {
 		result, status, err := s.executeObjects(m, ws, p)
 		if errors.Is(err, errObjectResponseSent) {
 			return result, -status
@@ -805,7 +761,6 @@ func (s *Server) execute(m client.Message, ws *wsSession, contexts ...context.Co
 		// Consumers must bind both the subscription and reply to that session.
 		caps, membership, revision := client.CapabilityDigestTrailer|client.CapabilityOrderedMutationPush|capabilityRestartReconciliation|capabilityAcceptedStreams|client.CapabilityConnectionSync|client.CapabilityBucketFormat|client.CapabilityPeerTransport|client.CapabilityNodeAdmin|client.CapabilityObjectSubscriptions|client.CapabilityDurability, uint64(1), c.Generation
 		if s.control != nil {
-			caps |= client.CapabilityResumableLease
 			caps |= client.CapabilityClusterControl
 			s.control.ledger.mu.Lock()
 			membership = s.control.ledger.current.Membership.Epoch

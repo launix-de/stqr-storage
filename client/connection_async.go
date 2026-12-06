@@ -496,18 +496,6 @@ func (c *Client) putAsync(ctx context.Context, op uint16, id ObjectID, off uint6
 		_, err := c.PutRange(ctx, id, off, data, opt)
 		return err
 	}
-	c.mu.Lock()
-	maintenance := c.maintenance
-	c.mu.Unlock()
-	if maintenance != nil {
-		opt.Accepted = true
-		if op == objectPut {
-			_, err := c.Put(ctx, id, data, opt)
-			return err
-		}
-		_, err := c.PutRange(ctx, id, off, data, opt)
-		return err
-	}
 	credit, err := reserveSDKMemory(ctx, compatibilityMemory, uint64(2*(len(data)+128)), true)
 	if err != nil {
 		return err

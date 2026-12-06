@@ -112,15 +112,8 @@ func (s *Server) parseObjectEnvelope(m client.Message, ws *wsSession, p principa
 			return nil, d, err
 		}
 	}
-	b.mu.RLock()
-	unconfirmedLease := b.lease != nil && !b.lease.Released && b.lease.Resumable && !b.lease.Confirmed
-	b.mu.RUnlock()
-	if unconfirmedLease && m.Opcode != client.BucketObjectLease && m.Opcode != client.BucketMaintenanceEnd {
-		return nil, d, fail(503, "object lease acquisition is not confirmed")
-	}
-
 	description := b.storageDescription()
-	bucketScoped := m.Opcode == client.BucketMaintenance || m.Opcode == client.BucketObjectLease || m.Opcode == client.BucketMaintenanceEnd || m.Opcode == client.BucketScan || m.Opcode == client.BucketObjectList
+	bucketScoped := m.Opcode == client.BucketObjectList
 	// No caller may enter the reserved metadata namespace through object RPCs.
 	if bucketID == systemBucket {
 		return nil, d, ErrBucketForbidden
@@ -234,8 +227,6 @@ func (s *Server) executeObjects(m client.Message, ws *wsSession, p principal) ([
 	switch m.Opcode {
 	case client.BucketObjectList:
 		return s.executeObjectList(ctx, op, d, p, runtime)
-	case client.BucketMaintenance, client.BucketObjectLease, client.BucketMaintenanceEnd, client.BucketScan:
-		return s.executeMaintenance(ctx, op, d, ws, p, runtime)
 	case 0x0100, 0x0101:
 		length := uint64(math.MaxUint64)
 		if m.Opcode == 0x0101 {

@@ -256,33 +256,6 @@ func TestMappedDownloadRetiresConnectionWork(t *testing.T) {
 	}
 }
 
-func TestMappedDownloadRejectsLeaseBeforeFrame(t *testing.T) {
-	s, reader, writer, ctx := subscriptionClients(t)
-	id := client.ObjectID{123}
-	if _, err := writer.Put(ctx, id, []byte("protected"), client.PutOptions{Accepted: true}); err != nil {
-		t.Fatal(err)
-	}
-	b, err := s.Bucket(volume.ID(reader.BucketID()))
-	if err != nil {
-		t.Fatal(err)
-	}
-	p := userPrincipal(t, s)
-	auth := &connectionAuthorization{bucket: b, bucketID: b.ID(), permissions: BucketRead}
-	auth.lease.Store(&bucketLease{Token: client.ID{1}})
-	p.connection = auth
-	b.mu.Lock()
-	old := b.lease
-	b.lease = &bucketLease{Token: client.ID{2}}
-	b.mu.Unlock()
-	defer func() { b.mu.Lock(); b.lease = old; b.mu.Unlock() }()
-	// A nil transport would panic if the revoked lease reached frame output.
-	ws := &wsSession{server: s}
-	op := &objectMutation{bucket: b, object: volume.ObjectID(id)}
-	if sent, _, err := ws.writeMappedObject(ctx, client.Message{}, p, op, 10, nil, client.ID{}); sent || !errors.Is(err, ErrBucketForbidden) {
-		t.Fatal("revoked lease emitted response", sent, err)
-	}
-}
-
 func TestMappedDownloadRejectsBindingBeforeFrame(t *testing.T) {
 	s := startDaemonTestNode(t, t.TempDir()+"/node.yaml", nil, false).node
 	addTestVolume(t, s, "mapped-owner", "hdd", 8<<20)

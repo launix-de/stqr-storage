@@ -13,17 +13,6 @@ import (
 	"github.com/launix-de/stqr-storage/volume"
 )
 
-func waitFsckReleased(t *testing.T, b *Bucket) {
-	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for b.underMaintenance() {
-		if time.Now().After(deadline) {
-			t.Fatal("maintenance retained after close")
-		}
-		time.Sleep(time.Millisecond)
-	}
-}
-
 func TestBucketFsckOfflineSweep(t *testing.T) {
 	s := testServer(t)
 	addTestVolume(t, s, "fsck-data", "hdd", 16<<20)

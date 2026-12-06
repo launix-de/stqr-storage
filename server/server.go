@@ -40,12 +40,9 @@ type Server struct {
 	joinHosted       bool
 	joinRequested    atomic.Bool
 	joinSignal       chan struct{}
-	leaseGate        chan struct{}
 	copyCoordinator  sync.Mutex
 	cow              cowTransfers
 	cowTopologyCache cowTopologyCache
-	leaseMu          sync.Mutex
-	activeLeases     map[volume.ID]*Bucket
 	durability       durabilityState
 
 	membershipJobs map[*volume.Volume]*membershipJob
@@ -400,9 +397,6 @@ func Open(opts Options) (s *Server, err error) {
 		if err := saveConfig(s.configPath, s.cfg); err != nil {
 			return nil, err
 		}
-	}
-	if e = s.loadBucketLeases(); e != nil {
-		return s, fmt.Errorf("loadBucketLeases: %w", e)
 	}
 	// Restore transport-visible identities before launching the read-safe census.
 	s.replicas = newReplicaManager(s)

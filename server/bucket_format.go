@@ -90,7 +90,7 @@ func (s *Server) openBucketFormat(ctx context.Context, raw, format string, p pri
 		defer s.opMu.Unlock()
 		return s.setEmptyBucketFormat(id, format, p)
 	}
-	nodes, _, err := s.leaseMembers()
+	nodes, err := s.clusterMembers()
 	if err != nil {
 		return err
 	}
@@ -140,7 +140,7 @@ func (s *Server) receiveBucketFormat(ctx context.Context, body []byte) ([]byte, 
 	if err != nil || user.ID != actor.String() || frontendAccountRevision(user) != revision {
 		return nil, ErrBucketForbidden
 	}
-	nodes, _, err := s.leaseMembers()
+	nodes, err := s.clusterMembers()
 	if err != nil {
 		return nil, err
 	}
@@ -233,7 +233,7 @@ func (s *Server) openSocketBucketFormat(m client.Message, ws *wsSession, p princ
 	return client.ResponseBody(200, nil, ""), 200
 }
 func socketFormatRequired(op uint16) bool {
-	return op >= 0x0100 && op <= 0x0108 || op == client.ObjectAccepted || op == client.BucketObjectList || op == client.BucketScan || op == client.BucketMaintenance || op == client.BucketObjectLease || op == client.ObjectSubscribe || op == client.ObjectInvalidate
+	return op >= 0x0100 && op <= 0x0108 || op == client.ObjectAccepted || op == client.BucketObjectList || op == client.ObjectSubscribe || op == client.ObjectInvalidate
 }
 func checkSocketBucketFormat(m client.Message, p principal) error {
 	if p.connection == nil || p.connection.bucket != nil || p.isPeer() || !socketFormatRequired(m.Opcode) {

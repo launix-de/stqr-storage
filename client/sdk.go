@@ -44,11 +44,6 @@ type Client struct {
 	runtime                      ID
 	mu                           sync.Mutex
 	transport                    *objectTransport
-	maintenanceToken             ID
-	distributedMaintenance       bool
-	resumableMaintenance         bool
-	maintenanceAcquiring         bool
-	maintenance                  *objectTransport // pinned session; never reconnect during fsck
 	dialGate                     chan struct{}
 	closed                       bool
 	closeOnce                    sync.Once
@@ -97,7 +92,7 @@ func DialBucket(ctx context.Context, rawURL, username, password, selector, forma
 // BucketID is the immutable bucket selected when the connection was opened.
 func (c *Client) BucketID() BucketID { return c.bucket }
 
-func dialBucket(ctx context.Context, rawURL, username, password string, bucket BucketID, selector, format string, lease ...ID) (*Client, error) {
+func dialBucket(ctx context.Context, rawURL, username, password string, bucket BucketID, selector, format string) (*Client, error) {
 	if e := ctx.Err(); e != nil {
 		return nil, e
 	}
@@ -116,9 +111,6 @@ func dialBucket(ctx context.Context, rawURL, username, password string, bucket B
 		return nil, errors.New("client: a nonempty bucket format is required")
 	}
 	c := &Client{memory: contextMemory(ctx), endpoint: u.String(), username: username, password: password, bucket: bucket, bucketSelector: selector, format: format, done: make(chan struct{}), dialGate: make(chan struct{}, 1), life: life, cancel: cancel}
-	if len(lease) > 0 {
-		c.maintenanceToken, c.distributedMaintenance = lease[0], true
-	}
 	t, e := c.connect(ctx)
 	if e != nil {
 		cancel()
@@ -132,7 +124,7 @@ func (c *Client) connect(ctx context.Context) (*objectTransport, error) {
 }
 func (c *Client) connectEndpoint(ctx context.Context, endpoint string) (*objectTransport, error) {
 	for backoff := 50 * time.Millisecond; ; backoff = min(backoff*2, time.Second) {
-		t, err := c.connectEndpointLease(ctx, endpoint, true)
+		t, err := c.connectEndpointOnce(ctx, endpoint)
 		var status *StatusError
 		if !errors.As(err, &status) || status.Status != 503 {
 			return t, err
@@ -149,7 +141,7 @@ func (c *Client) connectEndpoint(ctx context.Context, endpoint string) (*objectT
 		}
 	}
 }
-func (c *Client) connectEndpointLease(ctx context.Context, endpoint string, useLease bool) (*objectTransport, error) {
+func (c *Client) connectEndpointOnce(ctx context.Context, endpoint string) (*objectTransport, error) {
 	merged, cancel := context.WithCancel(ctx)
 	stop := context.AfterFunc(c.life, cancel)
 	defer stop()
@@ -162,17 +154,6 @@ func (c *Client) connectEndpointLease(ctx context.Context, endpoint string, useL
 		headers.Set(BucketHeader, c.bucket.String())
 	}
 	headers.Set(FormatHeader, c.format)
-	c.mu.Lock()
-	token := c.maintenanceToken
-	distributed := c.distributedMaintenance
-	resumeOwner := c.resumableMaintenance && endpoint == c.endpoint
-	c.mu.Unlock()
-	if distributed && useLease {
-		headers.Set("X-STQR-Maintenance", token.String())
-		if resumeOwner {
-			headers.Set("X-STQR-Lease-Owner", "resume")
-		}
-	}
 	headers.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(c.username+":"+c.password)))
 	dialer := websocket.Dialer{Subprotocols: []string{"stqr.v2"}, EnableCompression: false, HandshakeTimeout: 0}
 	var stopSocket func() bool
@@ -210,14 +191,6 @@ func (c *Client) connectEndpointLease(ctx context.Context, endpoint string, useL
 			if json.Unmarshal(detail, &rejection) == nil && rejection.Error != "" {
 				message = rejection.Error
 			}
-			c.mu.Lock()
-			acquiring := c.maintenanceAcquiring
-			c.mu.Unlock()
-			if response.StatusCode == 403 && acquiring && useLease {
-				// The original acquisition may not have reached the server.
-				// An unleased upgrade can succeed only when no lease excludes us.
-				return c.connectEndpointLease(ctx, endpoint, false)
-			}
 			return nil, &StatusError{Status: response.StatusCode, Message: message}
 		}
 		return nil, e
@@ -247,7 +220,7 @@ func (c *Client) connectEndpointLease(ctx context.Context, endpoint string, useL
 	hello := Encoder{}
 	hello.U16(2)
 	hello.U16(2)
-	hello.U64(CapabilityDurability | CapabilityConnectionSync | CapabilityAcceptedStreams | CapabilityResumableLease | CapabilityDigestTrailer)
+	hello.U64(CapabilityDurability | CapabilityConnectionSync | CapabilityAcceptedStreams | CapabilityDigestTrailer)
 	hello.Text("stqr-go")
 	r, e := t.roundTrip(ctx, Message{Kind: Request, Opcode: Hello, ID: NewRequestID(), Body: hello.B}, false, nil)
 	if e == nil {
@@ -301,36 +274,8 @@ func (c *Client) Close() error {
 	}
 	c.closeOnce.Do(func() {
 		c.mu.Lock()
-		owner := c.maintenance
-		distributed := c.distributedMaintenance
-		resumable := c.resumableMaintenance
 		c.closed = true
 		c.mu.Unlock()
-		if owner != nil && distributed {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			e := Encoder{}
-			c.objectRef(&e, ObjectID{})
-			message := Message{Kind: Request, Opcode: BucketMaintenanceEnd, ID: NewRequestID(), Body: e.B}
-			release := func(t *objectTransport) error {
-				r, err := t.roundTrip(ctx, message, false, nil)
-				r.close()
-				return err
-			}
-			err := ErrClosed
-			if transportAlive(owner) {
-				err = release(owner)
-			}
-			// Loss may race Close, including a failed END on a socket that
-			// appeared live. Reauthenticate once within the same close budget.
-			if err != nil && resumable && !transportAlive(owner) {
-				if replacement, connectErr := c.connect(ctx); connectErr == nil {
-					_ = release(replacement)
-					replacement.fail(ErrClosed)
-					replacement.workers.Wait()
-				}
-			}
-			cancel()
-		}
 		if c.cancel != nil {
 			c.cancel()
 		}
@@ -391,13 +336,6 @@ func (c *Client) connection(ctx context.Context) (*objectTransport, error) {
 	if t, e := c.activeTransport(); t != nil || e != nil {
 		return t, e
 	}
-	c.mu.Lock()
-	pinned := c.maintenance
-	resumable := c.resumableMaintenance
-	c.mu.Unlock()
-	if pinned != nil && !resumable {
-		return nil, ErrClosed
-	}
 	// A caller must be able to cancel while another caller is reconnecting. Never
 	// hold the state mutex across dial/HELLO; the gate is context-aware.
 	select {
@@ -412,24 +350,6 @@ func (c *Client) connection(ctx context.Context) (*objectTransport, error) {
 		return t, e
 	}
 	t, e := c.connect(ctx)
-	for backoff := 100 * time.Millisecond; resumable && e != nil; {
-		var status *StatusError
-		if (errors.As(e, &status) && status.Status != 503) || errors.Is(e, ErrProtocol) {
-			break
-		}
-		timer := time.NewTimer(backoff)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return nil, ctx.Err()
-		case <-c.done:
-			timer.Stop()
-			return nil, ErrClosed
-		case <-timer.C:
-		}
-		t, e = c.connect(ctx)
-		backoff = min(backoff*2, 3*time.Second)
-	}
 	if e != nil {
 		return nil, e
 	}
@@ -449,14 +369,6 @@ func (c *Client) connection(ctx context.Context) (*objectTransport, error) {
 	default:
 	}
 	c.transport = t
-	if c.resumableMaintenance {
-		if t.capabilities&CapabilityResumableLease == 0 {
-			c.mu.Unlock()
-			t.fail(ErrProtocol)
-			return nil, ErrProtocol
-		}
-		c.maintenance = t
-	}
 	c.mu.Unlock()
 	return t, nil
 }
@@ -487,40 +399,6 @@ func (c *Client) do(ctx context.Context, opcode uint16, body []byte, id RequestI
 		id = NewRequestID()
 	}
 	m := Message{Kind: Request, Opcode: opcode, ID: id, Body: body}
-	c.mu.Lock()
-	maintenance := c.maintenance
-	distributed := c.distributedMaintenance
-	resumable := c.resumableMaintenance
-	acquiring := c.maintenanceAcquiring
-	c.mu.Unlock()
-	if acquiring && opcode != BucketObjectLease && opcode != BucketMaintenanceEnd {
-		return wireReply{}, &StatusError{Status: 409, Message: "client: object lease acquisition in progress"}
-	}
-	if maintenance != nil && distributed && !resumable && !transportAlive(maintenance) {
-		return wireReply{}, ErrClosed
-	}
-	if maintenance != nil && !distributed {
-		// A reconnect loses exclusive ownership. Never resume a sweep against a
-		// potentially changed graph; the operator must start a fresh fsck.
-		outgoing, referenceAccepted, err := outgoingMutation(ctx, maintenance, m, mutation, upload)
-		if err != nil {
-			return wireReply{}, err
-		}
-		r, err := maintenance.roundTrip(ctx, outgoing, mutation || referenceAccepted, upload)
-		if err == nil {
-			if mark := r.headers[DurabilityHeader]; len(mark) > 0 {
-				if err = c.observeDurability(maintenance, mark); err != nil {
-					r.close()
-					return wireReply{}, err
-				}
-			}
-		}
-		var receive *incomingTransferError
-		if errors.As(err, &receive) {
-			return wireReply{}, receive.outcome(id, mutation)
-		}
-		return r, err
-	}
 	backoff := 100 * time.Millisecond
 	var lastServerResponse string
 	deadlineError := func() error {
@@ -531,19 +409,6 @@ func (c *Client) do(ctx context.Context, opcode uint16, body []byte, id RequestI
 		return err
 	}
 	for {
-		if maintenance != nil && distributed && !transportAlive(maintenance) {
-			if !resumable {
-				return wireReply{}, ErrClosed
-			}
-			// Re-establish the authenticated lease anchor before routing any
-			// operation. A rejected/revoked token is terminal, never reacquired.
-			if _, err := c.connection(ctx); err != nil {
-				if mutation {
-					return wireReply{}, &UnknownOutcomeError{RequestID: id, Cause: err}
-				}
-				return wireReply{}, err
-			}
-		}
 		var t *objectTransport
 		var e error
 		var routeNode ID

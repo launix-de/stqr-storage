@@ -14,7 +14,7 @@ func (s *Server) launchPGRequest(ctx context.Context, m client.Message, p princi
 	if s.storageWarming.Load() {
 		return false
 	}
-	if !(m.Opcode >= peerPGRebuildRequest && m.Opcode <= peerPGRebuildRanges || m.Opcode == peerBucketLease) || m.Kind != client.Request || s.scopes == nil {
+	if !(m.Opcode >= peerPGRebuildRequest && m.Opcode <= peerPGRebuildRanges) || m.Kind != client.Request || s.scopes == nil {
 		return false
 	}
 	s.mu.Lock()

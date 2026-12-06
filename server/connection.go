@@ -2,7 +2,6 @@
 package server
 
 import (
-	"encoding/hex"
 	"fmt"
 	"net/http"
 	"strings"
@@ -20,14 +19,9 @@ import (
 // revoke the capability instead of making data requests reread account/ACL data.
 type connectionAuthorization struct {
 	openedFormats              sync.Map // bucket ID -> immutable format, for administrative object clients
-	lease                      atomic.Pointer[bucketLease]
-	leaseOwner                 atomic.Bool
 	admin, clusterPeer         bool
-	objectLease, leaseReadOnly atomic.Bool
-	offlineCopy                bool // private offline clear/clone owner; never accepted from wire
 	accountID                  string
 	accountRevision            [32]byte
-	accountLeaseRevision       [32]byte
 	bucket                     *Bucket
 	bucketID                   volume.ID
 	permissions                BucketPermissions
@@ -145,7 +139,6 @@ func (s *Server) authorizeConnectionGuarded(r *http.Request, p principal, allowU
 		p.User = current
 		auth.accountID = current.ID
 		auth.accountRevision = frontendAccountRevision(current)
-		auth.accountLeaseRevision = objectLeaseAuthority(current)
 		auth.admin = current.Role == "ADMIN"
 	}
 	if p.Cookie {
@@ -189,33 +182,8 @@ func (s *Server) authorizeConnectionGuarded(r *http.Request, p principal, allowU
 		if err != nil {
 			return nil, p, err
 		}
-		if token := r.Header.Get(bucketLeaseHeader); token != "" {
-			raw, e := hex.DecodeString(token)
-			if e != nil || len(raw) != 16 {
-				return nil, p, ErrBucketForbidden
-			}
-			l := s.leaseRecord(b)
-			if l == nil || l.Released || !bytesEqualLeaseToken(raw, l.Token) || l.User != auth.accountID {
-				return nil, p, ErrBucketForbidden
-			}
-			if l.Resumable && l.Authority != auth.accountLeaseRevision {
-				return nil, p, ErrBucketForbidden
-			}
-			auth.lease.Store(l)
-			auth.objectLease.Store(l.ObjectIO)
-			auth.leaseReadOnly.Store(l.ReadOnly)
-			if r.Header.Get("X-STQR-Lease-Owner") != "" {
-				if r.Header.Get("X-STQR-Lease-Owner") != "resume" || !l.Resumable || !l.ObjectIO || s.control == nil || l.Owner != s.control.ledger.node {
-					return nil, p, ErrBucketForbidden
-				}
-				auth.leaseOwner.Store(true)
-			}
-		}
 		if info.Permissions == 0 || b.Describe().State == BucketDeleting {
 			return nil, p, ErrBucketForbidden
-		}
-		if b.underMaintenance() && !b.leaseAllows(auth) {
-			return nil, p, fail(503, "bucket is under exclusive maintenance")
 		}
 		auth.bucket = b
 		auth.bucketID = id

@@ -112,18 +112,6 @@ try {
   assert.equal(space.used + space.free, space.total);
   await client.delete(id);
   await assert.rejects(client.get(id), { status: 404 });
-  console.log("STEP lease acquire");
-  await client.beginObjectLease(false);
-  console.log("STEP lease acquired");
-  await client.put(oid("lease"), data("leased"));
-  console.log("STEP lease release");
-  await client.endMaintenance();
-  console.log("STEP lease reacquire");
-  await client.beginObjectLease(false);
-  console.log("STEP lease reacquired");
-  assert.equal(text((await client.get(oid("lease"))).data), "leased");
-  console.log("STEP final lease release");
-  await client.endMaintenance();
   console.log("JS_NATIVE_OK " + cfg.routing);
 } finally {
   await client.close();

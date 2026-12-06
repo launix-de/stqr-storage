@@ -280,9 +280,6 @@ func (p peerControlParticipants) call(ctx context.Context, node client.ID, opcod
 		if opcode >= peerPGRebuildRequest && opcode <= peerPGRebuildRanges {
 			return p.runtime.server.pgRebuildPeer(ctx, client.Message{Kind: client.Request, Opcode: opcode, Body: body}, node)
 		}
-		if opcode == peerBucketLease {
-			return p.runtime.server.receiveBucketLease(ctx, body, node)
-		}
 		if opcode == peerForceReplicaState {
 			return p.runtime.server.forceReplicaState(body, p.runtime.ledger.node)
 		}

@@ -342,7 +342,7 @@ func (s *Server) serveWebSocket(w http.ResponseWriter, r *http.Request, p princi
 			ws.releaseInputMemory(m)
 			continue
 		}
-		if (isLeaseCoordinatorRequest(m) || isControlPeerRequest(m)) && p.isPeer() && authorization.peerVerified.Load() {
+		if (isExpeditedPeerRequest(m) || isControlPeerRequest(m)) && p.isPeer() && authorization.peerVerified.Load() {
 			if !ws.enqueueRequestRoute(m, true) {
 				return
 			}
@@ -551,7 +551,6 @@ func (ws *wsSession) requestLoop() {
 	wake := ws.requestSignal()
 	defer ws.discardQueuedRequests()
 	defer ws.close()
-	defer ws.releaseMaintenance()
 	defer ws.server.objectSubscriptions.closeSession(ws)
 	defer func() {
 		ws.objectMu.Lock()

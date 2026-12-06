@@ -18,15 +18,12 @@ import (
 )
 
 func TestIncomingTransferLocalSinkFailureIsNotRetried(t *testing.T) {
-	testIncomingTransferLocalSinkFailure(t, false, false)
+	testIncomingTransferLocalSinkFailure(t, false)
 }
 func TestIncomingTransferLocalSinkFailureKeepsWriteOutcomeUnknown(t *testing.T) {
-	testIncomingTransferLocalSinkFailure(t, true, false)
+	testIncomingTransferLocalSinkFailure(t, true)
 }
-func TestIncomingTransferLocalSinkFailureKeepsMaintenanceWriteUnknown(t *testing.T) {
-	testIncomingTransferLocalSinkFailure(t, true, true)
-}
-func testIncomingTransferLocalSinkFailure(t *testing.T, pendingWrite, maintenance bool) {
+func testIncomingTransferLocalSinkFailure(t *testing.T, pendingWrite bool) {
 	failure := &os.PathError{Op: "write", Path: "memory-sink", Err: syscall.ENOSPC}
 	var requests, writes atomic.Int64
 	writeSeen := make(chan struct{}, 1)
@@ -101,12 +98,6 @@ func testIncomingTransferLocalSinkFailure(t *testing.T, pendingWrite, maintenanc
 		t.Fatal(err)
 	}
 	defer c.Close()
-	if maintenance {
-		// Exercise the fixed-transport path of an already-owned local lease.
-		c.mu.Lock()
-		c.maintenance = c.transport
-		c.mu.Unlock()
-	}
 	var writeDone chan error
 	writeID := NewRequestID()
 	if pendingWrite {

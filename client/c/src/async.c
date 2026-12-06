@@ -67,8 +67,7 @@ static int async_sync_transport_error(int error) {
  * boot-qualified BucketSync prove this old prefix. No mutation is replayed. */
 static int async_sync_recover(stqr_client *c,struct sq_async *p,int error,int status) {
     if(p->complete!=async_sync_done||!async_sync_transport_error(error)||status||
-       c->closing||any_lost(c)||
-       (c->lease_taken&&!c->lease_resumable))return 0;
+       c->closing||any_lost(c))return 0;
     struct async_sync_group *g=p->arg;
     if(!g->recover)return 0;
     if(!p->mark.sequence)return 1; /* No uncertain write and no unproved receipt. */

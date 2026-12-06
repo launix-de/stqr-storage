@@ -123,14 +123,4 @@ func TestAdminDraftBucketDeletionCannotTouchData(t *testing.T) {
 	if err != nil || !bytes.Equal(got, want) || current.Length != info.Length {
 		t.Fatal("closing private draft closed or modified the borrowed data volume", err)
 	}
-	b.mu.Lock()
-	b.maintenance = &connectionAuthorization{}
-	b.mu.Unlock()
-	_, err = s.prepareAdminDraft(m, actor)
-	b.mu.Lock()
-	b.maintenance = nil
-	b.mu.Unlock()
-	if statusOf(err) != 409 {
-		t.Fatal("draft bypassed live maintenance exclusion", err)
-	}
 }

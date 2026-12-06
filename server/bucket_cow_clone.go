@@ -218,12 +218,9 @@ func (s *Server) cloneCow(ctx context.Context, m client.Message, p principal) ([
 			return result.B, nil
 		}
 		for _, id := range []volume.ID{source, destination} {
-			b, err := s.Bucket(id)
+			_, err := s.Bucket(id)
 			if err != nil {
 				return nil, err
-			}
-			if b.underMaintenance() {
-				return nil, fail(409, "clone conflicts with bucket maintenance")
 			}
 		}
 		page, _, err := s.cowPhysicalPage(ctx, destination, nil, 1)

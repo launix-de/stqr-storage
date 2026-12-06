@@ -143,13 +143,11 @@ type BucketDescription struct {
 // policy and placement. Standalone catalog snapshots have no attached server.
 type Bucket struct {
 	io          bucketIO
-	lease       *bucketLease
 	mu          sync.RWMutex
 	usage       bucketUsage
 	description BucketDescription
 	grants      map[string]BucketPermissions
 	server      *Server
-	maintenance *connectionAuthorization // exclusive native object/inventory owner
 }
 
 func (b *Bucket) ID() volume.ID {

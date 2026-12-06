@@ -160,7 +160,7 @@ func storageWarmReadMessage(m client.Message) bool {
 	}
 	switch m.Opcode {
 	case client.Hello, client.Ping, client.StatsGet, client.StatsRatesGet, client.StatsSubscribe, client.StatsUnsubscribe,
-		client.MapGetMessage, client.BucketInfoGet, client.BucketScan, client.BucketObjectList, client.BucketFormatOpen,
+		client.MapGetMessage, client.BucketInfoGet, client.BucketObjectList, client.BucketFormatOpen,
 		client.ObjectSubscribe, client.ObjectInvalidate, client.ObjectUnsubscribe, client.SubscriptionAck,
 		client.AdminGet, client.NodeConfigGet, client.UserList, client.UserListPage, client.UserS3KeyList,
 		client.BucketList, client.BucketListPage, client.PlacementGroupList, client.AdminOperationStatus,
@@ -198,7 +198,6 @@ func (s *Server) WaitStorageReady(ctx context.Context) error {
 
 func (s *Server) startStorageWorkers(opts Options) {
 	s.startVolumeMemberships()
-	s.startLeaseRecovery()
 	s.startDurabilityCleanup()
 	s.startBucketReclaimer()
 	// Transport fixtures drive recovery explicitly; autonomous housekeeping

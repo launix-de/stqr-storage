@@ -33,14 +33,8 @@ const (
 	StatsSnapshotMessage uint16 = 0x000b
 	StatsRatesGet        uint16 = 0x2040 // optional admin completed-interval and weekly rates
 	BucketInfoGet        uint16 = 0x010c
-	BucketMaintenance    uint16 = 0x0115
-	BucketScan           uint16 = 0x0116
 	BucketObjectList     uint16 = 0x0117
 	BucketFormatOpen     uint16 = 0x0120
-	BucketObjectLease    uint16 = 0x011c
-	// Deprecated: use BucketObjectLease; the server does not interpret device formats.
-	BucketBlockMaintenance         = BucketObjectLease
-	BucketMaintenanceEnd    uint16 = 0x011d
 	UserQuotaGet            uint16 = 0x2041
 	UserQuotaSet            uint16 = 0x2042
 	UserListPage            uint16 = 0x2038
@@ -61,9 +55,6 @@ const (
 	BucketQuotaCapacity     uint16 = 0x2023
 	BucketClear             uint16 = 0x2028
 	BucketClone             uint16 = 0x2029
-	BucketMaintenanceStatus uint16 = 0x202a
-	BucketLeaseStatus       uint16 = 0x202b
-	BucketLeaseRevoke       uint16 = 0x202c
 	PlacementGroupList      uint16 = 0x2030
 	PlacementGroupSet       uint16 = 0x2031
 	PlacementGroupDelete    uint16 = 0x2032

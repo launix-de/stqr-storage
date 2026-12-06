@@ -186,14 +186,9 @@ export async function listPage(client, after, limit, query, { signal } = {}) {
   return { items, next };
 }
 export async function mutate(client, action, { signal } = {}) {
-  await client.beginObjectLease(false, { signal });
-  try {
-    const result = await action();
-    await client.sync({ signal });
-    return result;
-  } finally {
-    await client.endMaintenance();
-  }
+  const result = await action();
+  await client.sync({ signal });
+  return result;
 }
 export async function create(client, { name, size, id }, { signal } = {}) {
   const m = validate({

@@ -2,8 +2,6 @@
 package server
 
 import (
-	"encoding/json"
-
 	"github.com/launix-de/stqr-storage/client"
 )
 
@@ -165,18 +163,13 @@ func (s *Server) verifyDelegatedAdmin(body []byte) ([]byte, error) {
 	return e.B, nil
 }
 
-// Lease coordination must not queue behind long delegated copies, nor occupy
-// the ordinary worker needed by quota/control callbacks while participants drain.
-func isLeaseCoordinatorRequest(m client.Message) bool {
+// Rebuild and COW coordination must not queue behind long delegated copies.
+func isExpeditedPeerRequest(m client.Message) bool {
 	if m.Opcode == peerPGRebuildRequest {
 		return true
 	}
 	if m.Opcode >= peerCowCapture && m.Opcode <= peerCowSync && m.Opcode != peerCowMaterialize {
 		return true
 	}
-	if m.Opcode != peerBucketLease {
-		return false
-	}
-	var r struct{ Action uint8 }
-	return len(m.Body) <= 8192 && json.Unmarshal(m.Body, &r) == nil && (r.Action == 0 || r.Action == 2)
+	return false
 }

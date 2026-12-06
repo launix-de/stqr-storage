@@ -427,34 +427,12 @@ func (f *Filesystem) removeOrphan(ctx context.Context, id ObjectID) error {
 // as the queue is empty; newly committed orphans restart them without idle polls.
 func (f *Filesystem) scheduleOrphanCleanup() {
 	var life context.Context
-	var native *Client
 	switch store := f.store.(type) {
 	case *filesystemNativeStore:
-		native = store.Client
-		store.mu.Lock()
-		offline := store.maintenance != nil
-		store.mu.Unlock()
-		if offline {
-			return
-		}
 		life = store.life
 	case *Client:
-		native = store
-		store.mu.Lock()
-		offline := store.maintenance != nil
-		store.mu.Unlock()
-		if offline {
-			return
-		}
 		life = store.life
 	case *SubscriptionStore:
-		native = store.client
-		store.client.mu.Lock()
-		offline := store.client.maintenance != nil
-		store.client.mu.Unlock()
-		if offline {
-			return
-		}
 		life = store.life
 	}
 	if life == nil || f.readOnly {
@@ -483,12 +461,6 @@ func (f *Filesystem) scheduleOrphanCleanup() {
 			case <-life.Done():
 				return
 			case <-ticker.C:
-				native.mu.Lock()
-				offline := native.maintenance != nil
-				native.mu.Unlock()
-				if offline {
-					return
-				}
 				ctx, cancel := context.WithTimeout(life, 5*time.Second)
 				collect := f.orphanCollector
 				if collect == nil {

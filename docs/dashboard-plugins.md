@@ -217,8 +217,8 @@ menus, whose semantics require the full set.
   at 256 KiB; raster previews at 8 MiB. Payload reads compare the selected metadata
   image. Search may scan many native pages because the server has no key knowledge.
 * `bd`: lists native STNBD001 descriptors with exact sizes and persistent disk IDs.
-  Create, grow, rename and delete run under the native exclusive bucket lease and
-  use CAS/preconditions and explicit durability fences. Growth preserves stripe
+  Create, grow, rename and delete use CAS/preconditions and explicit durability
+  fences. The application coordinates other writers. Growth preserves stripe
   identities; shrinking is rejected by the format. Active writers must disconnect
   before editing. Rename writes and syncs the new descriptor before removing the
   old descriptor: interrupted rename can leave two names for the same device.

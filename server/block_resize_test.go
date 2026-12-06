@@ -13,7 +13,7 @@ import (
 	nbd "github.com/launix-de/stqr-storage/qemu-plugin-nbd"
 )
 
-func TestNativeBlockResizePersistsAcrossLeaseReopen(t *testing.T) {
+func TestNativeBlockResizePersistsAcrossReopen(t *testing.T) {
 	s := testServer(t)
 	addTestVolume(t, s, "block-grow", "hdd", 16<<20)
 	b, _ := createProtocolBucket(t, s, "block-grow")
@@ -50,7 +50,6 @@ func TestNativeBlockResizePersistsAcrossLeaseReopen(t *testing.T) {
 	if err = c.Close(); err != nil {
 		t.Fatal(err)
 	}
-	waitFsckReleased(t, b)
 	c = open()
 	defer c.Close()
 	actual, err := c.Lookup(ctx, m.Name)

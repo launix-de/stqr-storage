@@ -31,10 +31,6 @@ func (c *Client) CheckFilesystem(ctx context.Context, uppers ...*Client) (FSChec
 	return checkFilesystemWithUppers(ctx, c, stores, nil)
 }
 
-func (c *Client) beginMaintenance(ctx context.Context) error {
-	return c.beginMaintenanceCommand(ctx, BucketMaintenance, false)
-}
-
 type fsCheckObject = ObjectEntry
 type fsCheckStore interface {
 	FilesystemStore
@@ -444,10 +440,6 @@ func (m *fsCheckMarker) segment(ctx context.Context, segment fsSegment, depth ui
 	}
 	return nil
 }
-
-// BeginMaintenance remains available for explicit bucket administration and
-// block-device exports. Filesystem fsck does not use this server-side lease.
-func (c *Client) BeginMaintenance(ctx context.Context) error { return c.beginMaintenance(ctx) }
 
 // CheckFilesystemWithOpaqueRoots retains application-owned opaque objects while
 // checking the filesystem graph. All mounts must be closed. Missing roots abort.

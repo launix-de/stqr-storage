@@ -293,7 +293,6 @@ func TestBucketCOWFilesystemFsckPreservesSource(t *testing.T) {
 		t.Fatal("copy fsck changed source", string(data), err)
 	}
 	copyClient.Close()
-	waitFsckReleased(t, target)
 	copyClient = dial(target.ID())
 	defer copyClient.Close()
 	copyFS, err := client.OpenFilesystem(ctx, copyClient, client.FSOptions{})

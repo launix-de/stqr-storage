@@ -26,7 +26,7 @@ func (r *rangeManager) requestSpace(bucket volume.ID, object volume.ObjectID, ne
 		return false
 	}
 	d := b.Describe()
-	if d.Policy.StorageStrategy == "ram" || b.blocksPlacementChange() {
+	if d.Policy.StorageStrategy == "ram" {
 		return false
 	}
 	hint := rangePressure{bucket: bucket, object: object, needed: needed, requested: time.Now()}

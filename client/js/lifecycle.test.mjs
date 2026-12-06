@@ -110,30 +110,6 @@ test("syncThrough and native unsubscribe obey central timeout", () =>
       await c.close();
     }
   }));
-test("lease teardown close wait observes abort and default deadline", () =>
-  alive(async () => {
-    FakeWebSocket.hangClose = true;
-    try {
-      for (const callerAbort of [false, true]) {
-        const { c, t } = await fixture();
-        c.lease = "local";
-        c.leaseTransport = t;
-        const abort = new AbortController(),
-          promise = c.endMaintenance({
-            signal: callerAbort ? abort.signal : undefined,
-          });
-        if (callerAbort) abort.abort();
-        await assert.rejects(promise, {
-          name: callerAbort ? "AbortError" : "TimeoutError",
-        });
-        assert.equal(t.closed, true);
-        await c.close();
-      }
-    } finally {
-      FakeWebSocket.hangClose = false;
-    }
-  }));
-
 test("unknown additive capability preserves legacy connection behavior", async () => {
   const { c, t } = await fixture();
   try {

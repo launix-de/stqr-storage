@@ -415,9 +415,6 @@ func (s *Server) executeBuckets(m client.Message, p principal) ([]byte, int, err
 	if d.Done() != nil {
 		return nil, 0, fail(400, "invalid bucket administration message")
 	}
-	if b != nil && b.underMaintenance() {
-		return nil, 0, fail(409, "bucket is under exclusive maintenance")
-	}
 	if m.Opcode == client.BucketSetQuota && description.DesiredPolicy != nil {
 		return nil, 0, ErrBucketConflict
 	}

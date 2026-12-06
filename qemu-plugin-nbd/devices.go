@@ -23,7 +23,7 @@ var ErrLegacyFormat = errors.New("legacy filesystem-backed disk layout; export/m
 var ErrBusy = errors.New("device already has a writer")
 
 // Store has no content cache. Each block request goes directly to native object
-// reads/writes; callers must hold a block-maintenance lease for mutation.
+// reads/writes; export coordination belongs to the client.
 type Store interface {
 	Get(context.Context, client.ObjectID) ([]byte, client.ObjectInfo, error)
 	GetRange(context.Context, client.ObjectID, uint64, uint64) ([]byte, client.ObjectInfo, error)
@@ -172,8 +172,7 @@ func (c *Catalog) Lookup(ctx context.Context, name string) (Metadata, error) {
 }
 
 // Resize grows a device without changing its generation or allocating stripes.
-// The caller must hold the bucket's writable block-maintenance lease. Existing
-// Metadata handles retain their previous bounds; look up the device again to
+// Existing Metadata handles retain their previous bounds; look up the device again to
 // access the extension. Shrinking is deliberately rejected.
 // A failed Sync has an unknown durable outcome; retrying the same size is safe.
 func (c *Catalog) Resize(ctx context.Context, device Metadata, size uint64) (Metadata, error) {
@@ -512,7 +511,7 @@ func (c *Catalog) trim(ctx context.Context, m Metadata, off, length uint64) erro
 }
 
 // Collect keeps named device metadata/current stripes plus application-owned
-// opaque roots. Acquire maintenance and read the application manifest first.
+// opaque roots. Run it while other clients cooperatively leave the bucket idle.
 // Memory is bounded by device metadata and one native scan page, not disk size.
 func (c *Catalog) Collect(ctx context.Context, opaque []client.ObjectID) (uint64, error) {
 	complete, err := c.beginOperation(ctx, client.ID{}, 0, 0, true, true)

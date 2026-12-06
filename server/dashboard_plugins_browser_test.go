@@ -118,9 +118,6 @@ export async function open({bucket,windows,ui,signal}) {
 	}
 	s3Client.Close()
 	bdClient := dial("bd")
-	if e = bdClient.BeginObjectLease(ctx, false); e != nil {
-		t.Fatal(e)
-	}
 	catalog := nbd.NewCatalog(bdClient)
 	device, e := catalog.Create(ctx, nbd.Metadata{Name: "original", Size: 2 << 20})
 	if e != nil {

@@ -246,12 +246,12 @@ func TestBucketFormatBackgroundAndInvalidUpgradeDoNotBind(t *testing.T) {
 		t.Fatal(response.StatusCode)
 	}
 	if b.Describe().Format != "" {
-		t.Fatal("maintenance or malformed upgrade bound an unset bucket", b.Describe().Format)
+		t.Fatal("malformed upgrade bound an unset bucket", b.Describe().Format)
 	}
 }
 
 func TestBucketFormatDeniedUpgradeDoesNotBind(t *testing.T) {
-	for _, mode := range []string{"invalid-maintenance-header", "active-maintenance", "shutdown"} {
+	for _, mode := range []string{"shutdown"} {
 		t.Run(mode, func(t *testing.T) {
 			s := testServer(t)
 			b, _ := createProtocolBucket(t, s, "denied-format")
@@ -265,23 +265,6 @@ func TestBucketFormatDeniedUpgradeDoesNotBind(t *testing.T) {
 			want := 403
 			reset := func() {}
 			switch mode {
-			case "invalid-maintenance-header":
-				header.Set(bucketLeaseHeader, "invalid")
-				reset = func() { header.Del(bucketLeaseHeader) }
-			case "active-maintenance":
-				actor := userPrincipal(t, s)
-				lease := bucketLease{Bucket: b.ID(), Epoch: 1, Sequence: 1, Request: client.NewRequestID(), Token: client.NewRequestID(), Owner: client.ID(mustBucketActor(s.cfg.Node.ID)), Boot: s.boot, User: actor.User.ID, Username: actor.User.Name}
-				if err := s.storeLease(b, lease); err != nil {
-					t.Fatal(err)
-				}
-				reset = func() {
-					lease.Released = true
-					if err := s.storeLease(b, lease); err != nil {
-						t.Error(err)
-					}
-				}
-				// Temporary exclusion is retryable even before the first format bind.
-				want = 503
 			case "shutdown":
 				s.shortStopping.Store(true)
 				reset = func() { s.shortStopping.Store(false) }

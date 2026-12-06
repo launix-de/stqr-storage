@@ -120,15 +120,6 @@ func TestBucketDeleteUsersDraftAtomicAndValidation(t *testing.T) {
 	if _, status := s.dispatchAs(malformed, nil, userPrincipal(t, s)); status != 400 {
 		t.Fatal("invalid option accepted", status)
 	}
-	bucket.mu.Lock()
-	bucket.maintenance = &connectionAuthorization{}
-	bucket.mu.Unlock()
-	if _, err := s.prepareAdminDraft(request, userPrincipal(t, s)); statusOf(err) != 409 {
-		t.Fatal("maintenance bypassed", err)
-	}
-	bucket.mu.Lock()
-	bucket.maintenance = nil
-	bucket.mu.Unlock()
 	draft, err := s.prepareAdminDraft(request, userPrincipal(t, s))
 	if err != nil {
 		t.Fatal(err)

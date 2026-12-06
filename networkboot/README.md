@@ -623,24 +623,14 @@ receipt prevents replaying a completed clear against subsequently written data.
 An interrupted operation is partial and must be inspected/restarted with a new
 operation ID; a response is not a multi-object transaction.
 
-NBD, GC and clear use **durable exclusive leases across all admitted
-cluster members**. All members must be reachable and upgraded; existing clients
-of the affected bucket must disconnect. Clone instead publishes immediate
-object-wise COW connections through an ALL-member catalog decision; existing
-clients may remain connected. Flush or stop application writers when an
-application-consistent clone is required. A read-only preflight checks member
-support before the image builder allocates buckets. Native root mounts do not take
-exclusive bucket-maintenance leases. Data I/O
-continues directly to the committed object owners. Handoffs of a leased bucket
-and ordinary membership changes wait until the lease is released; unrelated
-bucket data operations continue normally.
-
-Participants persist their fence and sequence high-water mark in the admin
-volume. A network timeout never unlocks a live lease. Clean client close releases
-it synchronously; loss of the original owner socket, or owner restart, triggers
-recovery and release through all members. Passive participant restart preserves
-the fence. Explicit externally fenced node exclusion uses the existing recovery
-contract and retires leases from the preceding membership epoch.
+NBD, filesystem collection and clear coordinate activity in their clients.
+The storage server holds no bucket-wide lease across object requests. Keep
+application writers cooperative while running a multi-object sweep. Clone
+publishes object-wise COW connections through an ALL-member catalog decision;
+existing clients may remain connected. Flush or stop application writers when
+an application-consistent clone is required. Native root mounts continue
+reading and writing directly through the current object owners; placement
+changes proceed asynchronously through the normal rebuild.
 
 ## Publication progress and retries
 

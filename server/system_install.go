@@ -218,9 +218,6 @@ func (s *Server) installSystemAuthorityAttemptMask(view *systemView, writes []st
 	s.applyMemoryPolicy(view.manifest.MaxRAMPercent)
 	s.resizeVolumeMemoryLimits()
 	s.pendingQuotas.Store(nil)
-	if err := s.retirePreviousEpochLeases(view.manifest.Membership.Epoch); err != nil {
-		return err
-	}
 	s.dirtyVolumeAuthority()
 	if q := s.quotas; q != nil {
 		q.mu.Lock()

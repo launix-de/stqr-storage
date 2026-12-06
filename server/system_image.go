@@ -565,9 +565,6 @@ func (s *Server) prepareSystemImage(ledger *controlLedger, proposal controlPropo
 	if (proposal.Kind == controlMembership || proposal.Kind == controlShutdown) && !proposal.Claim.GlobalBarrier {
 		return client.Proof{}, fail(409, "membership and shutdown require a global reservation barrier")
 	}
-	if proposal.Kind == controlMembership && s.anyBucketLease() {
-		return client.Proof{}, fail(409, "release exclusive buckets before changing membership")
-	}
 	view, err := s.loadSystemView(volume.ObjectID(proposal.Image))
 	if err != nil {
 		return client.Proof{}, err
