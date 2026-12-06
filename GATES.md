@@ -17,8 +17,9 @@ transfers no longer acquire server leases. The Go client suite, targeted
 C/FUSE/NBD tests, kernel host tests and package compile have passed locally.
 The PR is Ready for review as requested; it is not safe to merge yet:
 BucketMaintenance/ObjectLease and transfer code retain request-spanning server
-state, the full server suite and isolated boot have not been reverified on the
-latest commit, and performance has not been remeasured. The branch includes
+state, isolated boot has not been reverified on the latest commit, and
+performance has not been remeasured. All 14 CI jobs, including the four
+server shards, passed on commit 5773587. The branch includes
 master 0124b738 (PR #243). Issue #247 records client/server ownership.
 
 Bucket option audit: BucketSetPlacementGroup and placement-affecting
@@ -56,4 +57,4 @@ before the request boundary meets the specified contract fully.
   EVIDENCE: pending
 
 - [ ] G9: WriteAt sends payload chunks as direct object operations, while directory, inode and index metadata use CAS; interrupted multi-chunk writes may be partially visible without corrupting metadata.
-  EVIDENCE: local full Go client suite and targeted subscribed FUSE tests passed after CASRange optimization; pending CI and final integration review.
+  EVIDENCE: local full Go client suite and targeted subscribed FUSE tests passed after CASRange optimization; all CI jobs passed on 5773587. Final integration review remains.
