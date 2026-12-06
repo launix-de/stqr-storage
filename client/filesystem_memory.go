@@ -57,7 +57,7 @@ func (m *MemoryFilesystemStore) CAS(ctx context.Context, id ObjectID, offset uin
 	if err := ctx.Err(); err != nil {
 		return ObjectInfo{}, err
 	}
-	if opt.Scope != CASObject || offset != 0 || len(replacement) > FSObjectSize {
+	if opt.Scope > CASObject || opt.Scope == CASObject && offset != 0 || opt.Scope == CASRange && len(expected) != len(replacement) || len(replacement) > FSObjectSize {
 		return ObjectInfo{}, errors.New("client: unsupported dry filesystem CAS")
 	}
 	m.mu.Lock()
@@ -69,10 +69,20 @@ func (m *MemoryFilesystemStore) CAS(ctx context.Context, id ObjectID, offset uin
 	if (opt.Absent && exists) || (!exists && !opt.Absent) || (opt.ExpectedLength != nil && *opt.ExpectedLength != uint64(len(old.data))) {
 		return ObjectInfo{}, ErrPrecondition
 	}
-	if !opt.Absent && !bytes.Equal(expected, old.data) {
-		return ObjectInfo{}, ErrPrecondition
+	var next []byte
+	if opt.Scope == CASRange {
+		if !exists || offset > uint64(len(old.data)) || uint64(len(expected)) > uint64(len(old.data))-offset || !bytes.Equal(expected, old.data[offset:offset+uint64(len(expected))]) {
+			return ObjectInfo{}, ErrPrecondition
+		}
+		next = append([]byte(nil), old.data...)
+		copy(next[offset:], replacement)
+	} else {
+		if !opt.Absent && !bytes.Equal(expected, old.data) {
+			return ObjectInfo{}, ErrPrecondition
+		}
+		next = append([]byte(nil), replacement...)
 	}
-	o := fsMemoryObject{data: append([]byte(nil), replacement...)}
+	o := fsMemoryObject{data: next}
 	m.objects[id] = o
 	info := ObjectInfo{Length: uint64(len(o.data))}
 	return info, nil

@@ -2,30 +2,24 @@
 
 OWNS: server/**, volume/**, client/**, kernel/kstqr/**, GATES.md
 
-Scope: Remove server-side FS lifetime references, reclaim after the unlinking client's last local close, retain correct COW and offline reclamation, and submit a tested PR.
+Scope: Remove server-side FS lifetime references and request-spanning bucket locks, keep COW and offline reclamation correct, send file payload directly, and merge a tested PR.
 
-Current state (worktree only): Go filesystem opens and orphan ownership use
-local RAM. The unlinking client retires eligible orphans after its last close;
-already-deleted-object and error-retry tests pass, including a failed payload
-DELETE after the inode has already gone. The shared STOL update is
-gone from new Go and kernel unlinks. The Go client suite passes. Kernel local
-reclamation builds and its host wake test passes. The server no longer
-negotiates or dispatches ObjectReference, and COW treats the former root ID
-as an ordinary object. Lower fsck accepts explicitly listed upper buckets.
-Overlay visitation marks now use a disk-backed temporary hash set instead of
-RAM maps; the upper's own STOM metadata is still materialized in memory. The C
-restart-reconciliation test, S3 recovery test, replicated-result cleanup test,
-and filesystem physical-reclamation test pass after adapting the old reference
-assumptions. The JS client no longer exposes object-reference methods.
-The branch is not safe to merge: client libraries still contain old
-reference/dependency paths, offline overlay metadata still uses a
-bounded in-memory manifest, and BucketMaintenance/ObjectLease retain
-cross-request server state. The full server suite and isolated boot are not
-green, and performance has not been remeasured. Boot-session cleanup no longer
-uses the old dependency-retirement journal; its command tests pass, but
-the normal idle check still uses BucketMaintenance. The branch includes
+Current state: Go filesystem opens and orphan ownership use local RAM. The
+unlinking client deletes eligible payload after its last local close, including
+idempotent already-absent deletes. C, Go, JS and kstqr no longer expose the
+ObjectReference protocol. The server rejects that opcode as unknown, and COW
+treats the historical reference-root ID as an ordinary object. Offline lower
+fsck derives dependencies from explicitly supplied, reachable upper metadata
+using a disk-backed visit index; no STLA ledger is created. WriteAt sends chunk
+operations directly, allowing a partially visible multi-chunk write, while
+inode and index metadata remain CAS-protected. NBD exports and raw archive
+transfers no longer acquire server leases. The Go client suite, targeted
+C/FUSE/NBD tests, kernel host tests and package compile have passed locally.
+The PR is Ready for review as requested; it is not safe to merge yet:
+BucketMaintenance/ObjectLease and transfer code retain request-spanning server
+state, the full server suite and isolated boot have not been reverified on the
+latest commit, and performance has not been remeasured. The branch includes
 master 0124b738 (PR #243). Issue #247 records client/server ownership.
-Do not push this branch as finished.
 
 - [ ] G1: The server exposes no PIN, CLAIM or FS dependency operation and no ORF1 object; existing buckets migrate without deleting live data.
   EVIDENCE: pending
@@ -47,3 +41,9 @@ Do not push this branch as finished.
 
 - [ ] G7: Commit, push, open, and merge a reviewable PR describing the coordinated client upgrade, disk-format compatibility and measured results.
   EVIDENCE: pending
+
+- [ ] G8: No server-side bucket lease or maintenance lock spans multiple object requests; exports, transfers and offline collectors remain correct without one.
+  EVIDENCE: pending
+
+- [ ] G9: WriteAt sends payload chunks as direct object operations, while directory, inode and index metadata use CAS; interrupted multi-chunk writes may be partially visible without corrupting metadata.
+  EVIDENCE: local full Go client suite and targeted subscribed FUSE tests passed after CASRange optimization; pending CI and final integration review.

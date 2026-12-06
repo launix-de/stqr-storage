@@ -222,6 +222,16 @@ func (f *Filesystem) applyFSWrite(ctx context.Context, txID ObjectID, index uint
 		}
 		after := bytes.Clone(w.before)
 		end := w.offset + uint64(len(w.data))
+		if end <= uint64(len(w.before)) {
+			_, err := f.store.CAS(ctx, w.id, w.offset, w.before[w.offset:end], w.data, CASOptions{Scope: CASRange, MutationOptions: opt})
+			if errors.Is(err, ErrPrecondition) {
+				current, _, readErr := f.store.Get(ctx, w.id)
+				if readErr == nil && end <= uint64(len(current)) && bytes.Equal(current[w.offset:end], w.data) {
+					return nil
+				}
+			}
+			return err
+		}
 		if end > uint64(len(after)) {
 			after = append(after, make([]byte, end-uint64(len(after)))...)
 		}
