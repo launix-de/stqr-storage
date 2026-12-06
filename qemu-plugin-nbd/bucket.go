@@ -32,13 +32,8 @@ func OpenBucket(ctx context.Context, url, username, password, selector string, r
 	return openBucketConnection(ctx, c, readonly)
 }
 func openBucketConnection(ctx context.Context, c *client.Client, readonly bool) (*Bucket, error) {
-	var e error
-	if e = c.BeginObjectLease(ctx, readonly); e != nil {
-		c.Close()
-		return nil, e
-	}
 	catalog := NewCatalog(c)
-	if e = catalog.CheckFormat(ctx); e != nil {
+	if e := catalog.CheckFormat(ctx); e != nil {
 		c.Close()
 		return nil, e
 	}

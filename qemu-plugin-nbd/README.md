@@ -30,12 +30,10 @@ qemu-system-x86_64 \
 `--config` is optional: by default the tool reads the existing `./stqr.yaml`
 (node listen address and bootstrap administrator credentials). The private JSON
 shown above can be used for a dedicated non-administrator.
-Startup waits at most 25 seconds to connect and acquire its exclusive bucket
-lease. `--connect-timeout DURATION` adjusts that limit. The limit applies only
-before the export starts; a running NBD service is not stopped by it. If startup
-times out, inspect the bucket's active lease and any other exporter before
-retrying. An administrator may use `BUCKET_LEASE_STATUS` and the exact-match
-`BUCKET_LEASE_REVOKE` operation documented in `docs/bucket-maintenance.md`.
+Startup waits at most 25 seconds to connect. `--connect-timeout DURATION`
+adjusts that limit. The limit applies only before the export starts; a
+running NBD service is not stopped by it. The exporter holds no server-side
+bucket lease. Run only one writable exporter for a device at a time.
 
 Create the bucket and grant the user READ+WRITE first. Names resolve through
 the authenticated WebSocket upgrade; `--bucket-id` accepts a hexadecimal bucket ID instead. Flags precede
@@ -54,8 +52,8 @@ stqr-nbd --config /private/credentials.json --bucket vm-disks \
   --size 68719476736 resize system
 ```
 
-With an exporter running, send the request to that process instead. It keeps its
-existing exclusive cluster lease and uses no additional STQR connection:
+With an exporter running, send the request to that process instead. This
+uses its existing STQR connection:
 
 ```sh
 stqr-nbd --socket /private/vm-disks.sock --size 68719476736 resize system
@@ -91,16 +89,16 @@ edges. With WRITE but no DELETE permission, a complete stripe is replaced by an
 empty object instead. The distinction affects live object counts, not the
 zero-filled read result. FLUSH/FUA uses the ordinary native durability barrier.
 
-`Catalog.Collect` is an explicit offline collection operation: the caller must
-hold exclusive maintenance and stop exporters before invoking it. It retains
+`Catalog.Collect` is an explicit offline collection operation: stop every
+exporter and writer of this bucket before invoking it. It retains
 named device descriptors, their current stripes and the supplied opaque object
 roots, and removes orphan generations. It does not inspect a guest filesystem
 or discover application snapshots. A caller must preserve those references
 explicitly; collection must not run concurrently with open exports or writers.
 The catalog tracks writable and readonly local exports and rejects collection
 until the last one closes. It excludes new local export claims during the sweep.
-The native exclusive lease remains necessary for other catalogs and processes;
-the local reference table does not replace that fence.
+Other processes must cooperate with that offline rule; the server does not
+hold a lease for the collector.
 
 Each device has exactly one binary metadata object: `STNBD001`, version u16=1,
 stripe size u32=1048576, virtual byte size u64, generation ID (16 bytes), followed
@@ -164,27 +162,13 @@ cancels work even while admission is waiting for its buffer budget. Other
 platforms and custom transports detect closure through normal I/O; server context
 cancellation still wakes blocked admission and joins workers.
 
-One exporter holds a socket-scoped generic exclusive object lease (`0x011c`), with
-READ+WRITE or READ-only authorization. It admits one writer per named device;
-different devices run concurrently on the shared connection. Multiple readonly
-connections are supported by a readonly exporter. The NBD multi-connection flag
-for concurrent writers to the same device is not advertised. After connection
-loss, the lease cannot reconnect and silently resume writes.
-
-Leases span **all admitted cluster members**, including a one-node deployment.
-Every participant persists its fence before acquisition succeeds. Other bucket
-clients must disconnect first. Object reads/writes and Sync still go directly to
-their committed owners through authenticated auxiliary sockets carrying the
-lease grant. The original owning socket remains pinned; losing it stops the SDK
-from continuing and triggers orphan cleanup. A passive participant restart keeps
-the fence. A network timeout alone never releases ownership.
-
-Internal range migration remains available while a generic object lease is held.
-Local capacity exhaustion immediately wakes the range worker; the native client
-waits through retryable responses and continues the same request after handoff.
-Placement classes/groups still apply, and genuine cluster exhaustion returns a
-capacity error. Private clear/clone and filesystem-maintenance leases retain
-their placement fence so an offline inventory cannot change underneath them.
+The exporter uses ordinary bucket object operations and per-operation grants.
+It admits one writer per named device on its local connection; different
+devices can proceed concurrently. The NBD multi-connection flag for concurrent
+writers to the same device is not advertised. Multiple exporters must
+coordinate device ownership as clients; STQR does not hold a bucket-wide lease.
+Reads, writes and Sync route to the owning cluster nodes as usual. A failed
+connection is handled by the SDK's request-result and explicit Sync rules.
 
 Writable exports advertise NBD TRIM. Enable `discard=unmap` on QEMU's NBD block
 node (the networkboot builder does this automatically), then run `fstrim` inside
@@ -197,21 +181,15 @@ unallocated. Repeated partial discards do not accumulate a bitmap: only a single
 request covering a complete stripe deletes that stripe. FLUSH/FUA also persist
 discard operations. Readonly exports reject TRIM.
 
-Exclusive object leases preserve the ordinary per-operation grants. Native
-DELETE always requires DELETE permission; the WRITE-only fallback belongs to the
+Native DELETE requires DELETE permission; the WRITE-only fallback belongs to the
 NBD client, and the server never recognizes disk/stripe metadata. TRIM
 releases space inside STQR volumes; it does not shrink the configured volume file
 or promise a physical SSD discard through the host storage stack. WRITE_ZEROES,
 automatic live NBD capacity notifications and structured allocation-status replies
 remain unimplemented.
 
-Clean close sends `BUCKET_MAINTENANCE_END` (`0x011d`) before disconnecting.
-Journal epochs, monotonically increasing sequences and fresh server-generated
-bearer tokens reject delayed prepares/releases and stale auxiliary connections.
-Handoffs of this bucket and ordinary membership changes are blocked while leased;
-unrelated bucket operations remain available. All nodes and the exporter must
-use the upgraded protocol. Device shrinking, write-zeroes and snapshots remain
-unimplemented.
+Clean close ends local export ownership without an implicit Sync.
+Device shrinking, write-zeroes and snapshots remain unimplemented.
 
 The older filesystem-backed disk format is rejected rather than reformatted.
 Export old disks with the previous version and copy into a fresh striped bucket.

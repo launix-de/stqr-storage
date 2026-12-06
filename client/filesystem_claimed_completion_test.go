@@ -54,7 +54,7 @@ func (s *delayedCancelledRedoStore) CAS(ctx context.Context, id ObjectID, off ui
 		go func() {
 			<-s.late
 			_, err := s.MemoryFilesystemStore.CAS(context.Background(), id, off, expected, accepted, opt)
-			if err != nil {
+			if err != nil && !errors.Is(err, ErrPrecondition) {
 				panic(err)
 			}
 			close(s.finished)

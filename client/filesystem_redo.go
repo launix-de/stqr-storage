@@ -15,13 +15,34 @@ const fsMaxIntentBytes = 128 << 20
 // durable mutation acknowledgements; persistence belongs to explicit Sync.
 type fsFreshReadKey struct{}
 
-// Only explicit exclusive fsck sets this: its lease permits CAS and DELETE,
-// while ordinary online REDO retains the native in-place PUT fast path.
+// Only offline fsck sets this while all mounts are closed. Recovery compares
+// current object bytes before applying an interrupted metadata decision.
 type fsOfflineRecoveryKey struct{}
 type fsExternalWrite struct {
 	owner ObjectID
 	index uint64
 	write fsBlockWrite
+}
+
+// Payload chunks are ordinary object writes. Metadata publication still uses
+// inode CAS; a multi-chunk write may leave a visible prefix if interrupted.
+func (f *Filesystem) applyDirectPayloadWrites(ctx context.Context, writes []fsBlockWrite) error {
+	request := newFSID()
+	for start := 0; start < len(writes); {
+		seen := make(map[ObjectID]bool)
+		end := start
+		for end < len(writes) && !seen[writes[end].id] {
+			seen[writes[end].id] = true
+			end++
+		}
+		if err := f.objectBurst(ctx, end-start, func(ctx context.Context, i int) error {
+			return f.applyFSWrite(ctx, request, uint64(start+i), writes[start+i])
+		}); err != nil {
+			return err
+		}
+		start = end
+	}
+	return nil
 }
 
 func encodeFSWrites(e *Encoder, writes []fsBlockWrite) {
@@ -378,8 +399,8 @@ func (f *Filesystem) overlayRootImage(ctx context.Context) ([]byte, ObjectInfo, 
 	return nil, ObjectInfo{}, fsNode{}, ErrWouldBlock
 }
 
-// The recoverable inode intent owns this block. Actual bytes are still compared
-// for minimal CAS-only stores; native PUT remains an ordinary in-place write.
+// Compare the current chunk before replacing it. This keeps late retries from
+// overwriting a newer write through the same stable object ID.
 func (f *Filesystem) casOwnedBlock(ctx context.Context, id ObjectID, before, data []byte, opt MutationOptions) (ObjectInfo, error) {
 	result, err := f.store.CAS(ctx, id, 0, before, data, CASOptions{Scope: CASObject, MutationOptions: opt})
 	if errors.Is(err, ErrPrecondition) {

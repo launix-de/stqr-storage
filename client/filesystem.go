@@ -23,10 +23,10 @@ var _ FilesystemStore = (*Client)(nil)
 
 // Filesystem is a bucket-local filesystem with a fixed root inode. It has no
 // global writer lock: inode writes use CAS, namespace transactions use visible
-// per-inode intents. Mutable data/index blocks keep their identities; replaced
-// blocks and intents are retired after publication on reference-capable stores.
-// Cooperative opens pin unlinked inodes until last close; crashed holders and
-// legacy shared/orphan objects require exclusive offline fsck.
+// per-inode intents. Mutable data/index blocks keep their identities. WriteAt
+// sends payload operations directly; an interrupted multi-chunk write may be
+// partially visible. Local opens retain unlinked payload until last close;
+// crashed holders and orphan objects require offline fsck.
 type Filesystem struct {
 	orphanMu             sync.Mutex
 	orphanRunning        bool
@@ -123,9 +123,9 @@ func (f *Filesystem) Stat(ctx context.Context, id ObjectID) (FSInfo, error) {
 	return fsInfo(id, n, i), err
 }
 func (f *Filesystem) mutate(ctx context.Context, id ObjectID, fn func(*fsNode) error) (FSInfo, error) {
-	return f.mutateWithIntent(ctx, id, fn, false)
+	return f.mutateWithIntent(ctx, id, fn, false, false)
 }
-func (f *Filesystem) mutateWithIntent(ctx context.Context, id ObjectID, fn func(*fsNode) error, forceIntent bool) (FSInfo, error) {
+func (f *Filesystem) mutateWithIntent(ctx context.Context, id ObjectID, fn func(*fsNode) error, forceIntent, directPayload bool) (FSInfo, error) {
 	if f.readOnly {
 		return FSInfo{}, syscall.EROFS
 	}
@@ -162,6 +162,23 @@ func (f *Filesystem) mutateWithIntent(ctx context.Context, id ObjectID, fn func(
 				continue
 			}
 			return FSInfo{}, err
+		}
+		if directPayload && len(n.edits) != 0 {
+			metadata := n.edits[:0]
+			var payload []fsBlockWrite
+			for _, write := range n.edits {
+				if write.payload {
+					payload = append(payload, write)
+				} else {
+					metadata = append(metadata, write)
+				}
+			}
+			if err = f.applyDirectPayloadWrites(ctx, payload); errors.Is(err, ErrPrecondition) {
+				continue
+			} else if err != nil {
+				return FSInfo{}, err
+			}
+			n.edits = metadata
 		}
 		if len(n.edits) > 0 || forceIntent {
 			committed, e := f.transact(ctx, []fsTxMember{fsMember(s, n)})
@@ -394,7 +411,7 @@ func (f *Filesystem) WriteAt(ctx context.Context, id ObjectID, data []byte, offs
 	if offset < 0 {
 		return 0, syscall.EINVAL
 	}
-	_, err := f.mutate(ctx, id, func(n *fsNode) error { return f.writeNode(ctx, n, data, uint64(offset)) })
+	_, err := f.mutateWithIntent(ctx, id, func(n *fsNode) error { return f.writeNode(ctx, n, data, uint64(offset)) }, false, true)
 	if err != nil {
 		return 0, err
 	}
@@ -406,7 +423,7 @@ func (f *Filesystem) WriteAt(ctx context.Context, id ObjectID, data []byte, offs
 func (f *Filesystem) Append(ctx context.Context, id ObjectID, data []byte) (int, error) {
 	// APPEND is non-idempotent. A client-owned intent records its outcome so a
 	// lost CAS acknowledgement cannot make this call choose EOF a second time.
-	_, err := f.mutateWithIntent(ctx, id, func(n *fsNode) error { return f.writeNode(ctx, n, data, n.blob.length) }, true)
+	_, err := f.mutateWithIntent(ctx, id, func(n *fsNode) error { return f.writeNode(ctx, n, data, n.blob.length) }, true, false)
 	if err != nil {
 		return 0, err
 	}
