@@ -168,7 +168,7 @@ class Sessions(unittest.TestCase):
                     sessions.release(item)
                     for _ in range(100):sessions.recover()
                 self.assertEqual(ctl.call_count,2) # create and one cleanup
-                self.assertEqual(output.getvalue().count('storage connections still active'),1)
+                self.assertEqual(output.getvalue().count('session operation still active'),1)
                 self.assertTrue(item['marker'].exists())
                 with patch('native_sessions.time.monotonic', return_value=101):
                     sessions.recover()
