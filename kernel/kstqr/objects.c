@@ -1682,7 +1682,10 @@ int ks_write(struct ks_fs *f, stqr_object_id id, u64 *position, const void *data
 		if (!err)
 			err = node_cas(f, &old, &next);
 		atomic64_add(ktime_get_ns() - phase, &f->write_publish_ns);
-		if ((err == -EAGAIN || err == -ENOENT) && snapshot_changed(f, &old))
+		/* A concurrent writer may replace an index while retiring the old
+		 * snapshot. Retry EUCLEAN only when the inode head really changed. */
+		if ((err == -EAGAIN || err == -ENOENT || err == -EUCLEAN) &&
+		    snapshot_changed(f, &old))
 			err = -EAGAIN;
 		ks_snapshot_free(&old);
 		edits_free(next.edits);

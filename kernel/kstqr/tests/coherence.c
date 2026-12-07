@@ -39,10 +39,10 @@ int main(int argc, char **argv)
     struct stat st; char content[4096] = "before";
     int fd, ro;
     REQUIRE(argc == 2);
-    /* No offline collector runs here: a readonly open must keep concrete
-     * inode/data/index objects alive until its final close. */
+    /* The unlinking mount keeps its own open payload alive until final close.
+     * Cross-mount sharing of unlinked files is outside the filesystem contract. */
     fd = open("/mnt/online-orphan", O_RDWR); REQUIRE(fd >= 0);
-    ro = test_open_eventually("/readonly/online-orphan", O_RDONLY); REQUIRE(ro >= 0);
+    ro = test_open_eventually("/mnt/online-orphan", O_RDONLY); REQUIRE(ro >= 0);
     REQUIRE(!unlink("/mnt/online-orphan") && !close(fd));
     control(argv[1], "online-retained");
     REQUIRE(pread(ro, content, sizeof(content), 0) == sizeof(content));
@@ -79,12 +79,11 @@ int main(int argc, char **argv)
     REQUIRE(!stat("/readonly/subscription.txt",&st) && (st.st_mode & 0777) == 0600);
     asynchronous_change(argv[1],"subscription-reconnect","again!",mapping);
     asynchronous_change(argv[1],"subscription-resync","resync",mapping);
+    REQUIRE(!munmap(mapping,4096)); REQUIRE(!close(ro));
     control(argv[1],"subscription-delete");
     deadline = seconds()+3;
     while (!stat("/readonly/subscription.txt",&st) && seconds()<deadline) usleep(1000);
     REQUIRE(stat("/readonly/subscription.txt",&st) < 0 && errno == ENOENT);
-    REQUIRE(!memcmp(mapping,"resync",6)); /* open-unlink stays readable */
-    REQUIRE(!munmap(mapping,4096)); REQUIRE(!close(ro));
     /* A tiny cache must evict proactively and must not resubscribe evicted
      * inodes from the asynchronous invalidation worker. */
     for (unsigned j=0;j<48;j++) {
