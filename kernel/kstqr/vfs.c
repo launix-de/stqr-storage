@@ -1200,34 +1200,70 @@ static void ks_write_batch_worker(struct work_struct *work)
  sq_free(batch->data);
  kfree(batch);
 }
+static void ks_cancel_write_batch(struct writeback_control *wbc,
+				  struct ks_write_batch *batch)
+{
+ unsigned n;
+
+ for (n = 0; n < batch->count; n++) {
+  folio_redirty_for_writepage(wbc, batch->folios[n]);
+  folio_end_writeback(batch->folios[n]);
+  folio_put(batch->folios[n]);
+ }
+ batch->count = 0;
+ batch->length = 0;
+}
 static int ks_flush_write_batch(struct address_space *mapping, struct writeback_control *wbc,
                                 struct ks_write_batch *batch)
 {
  struct ks_fs *f = mapping->host->i_sb->s_fs_info;
  struct ks_write_batch *job;
- void *replacement;
+ void *next;
+ bool compact;
+ int error;
  if (!batch->count) return 0;
  job = kmalloc(sizeof(*job), GFP_NOFS);
- replacement = sq_alloc(batch->limit);
- if (!job || !replacement) {
-  kfree(job); sq_free(replacement);
-  for (unsigned n=0;n<batch->count;n++) {
-   folio_redirty_for_writepage(wbc,batch->folios[n]);
-   folio_end_writeback(batch->folios[n]);folio_put(batch->folios[n]);
-  }
-  batch->count=0;batch->length=0;return -ENOMEM;
+ if (!job) {
+  next = NULL;
+  error = -ENOMEM;
+  goto fail;
+ }
+ /* Sparse writeback can submit thousands of tiny jobs from a large file.
+  * Keep their queued payloads proportional to actual bytes, while full
+  * batches retain the zero-copy handoff to the RPC worker. */
+ compact = batch->length < batch->limit / 2;
+ next = sq_alloc(compact ? batch->length : batch->limit);
+ if (!next) {
+  error = -ENOMEM;
+  goto fail;
  }
  *job = *batch;
  job->inode = igrab(mapping->host);
  /* Folio writeback references keep the inode alive until this point. */
- if (WARN_ON_ONCE(!job->inode)) { kfree(job);sq_free(replacement);return -EIO; }
+ if (WARN_ON_ONCE(!job->inode)) {
+  error = -EIO;
+  goto fail;
+ }
+ if (compact) {
+  memcpy(next, batch->data, batch->length);
+  job->data = next;
+  job->limit = batch->length;
+ } else {
+  batch->data = next;
+ }
  atomic64_inc(&f->writeback_batches);
  atomic64_add(batch->count,&f->writeback_folios);
  atomic64_add(batch->length,&f->writeback_bytes);
- batch->data=replacement;batch->count=0;batch->length=0;
+ batch->count=0;batch->length=0;
  INIT_WORK(&job->work,ks_write_batch_worker);
  queue_work(f->read_queue,&job->work);
  return 0;
+fail:
+ kfree(job);
+ sq_free(next);
+ mapping_set_error(mapping, error);
+ ks_cancel_write_batch(wbc, batch);
+ return error;
 }
 /* Both writeback_iter and write_cache_pages hand us a locked, clean folio.
  * The callback must either redirty and unlock it or start writeback before
