@@ -297,6 +297,37 @@ func TestOverlayCopyUpPinsNestedDirectoryPath(t *testing.T) {
 	}
 }
 
+func TestOverlayFsckRemovesWhiteoutWhenPinnedLowerDirectoryDisappears(t *testing.T) {
+	ctx := context.Background()
+	lower, o, guard, upper, _, dir := overlayFixture(t, nil)
+	child, err := lower.Create(ctx, dir.ID, "old", 0600, 0, 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = o.Unlink(ctx, dir.ID, "old"); err != nil {
+		t.Fatal(err)
+	}
+	if err = lower.Unlink(ctx, dir.ID, "old"); err != nil {
+		t.Fatal(err)
+	}
+	if err = lower.Rmdir(ctx, FilesystemRootID(), "fop-files"); err != nil {
+		t.Fatal(err)
+	}
+	result, err := checkOverlayFilesystem(ctx, o, &fsckMemory{MemoryFilesystemStore: upper})
+	if err != nil || result.WhiteoutsRemoved != 1 || result.DirectoriesPruned != 0 {
+		t.Fatal(result, err)
+	}
+	if _, err = o.Lookup(ctx, FilesystemRootID(), "fop-files"); err != nil {
+		t.Fatal("pinned directory disappeared", err)
+	}
+	if _, err = o.Lookup(ctx, dir.ID, "old"); !errors.Is(err, syscall.ENOENT) && !errors.Is(err, ErrNotFound) {
+		t.Fatal("removed child reappeared", child, err)
+	}
+	if guard.writes != 0 {
+		t.Fatal("fsck wrote to lower", guard.writes)
+	}
+}
+
 func TestOverlayFsckKeepsIndependentUpperFileWhenLowerDeleted(t *testing.T) {
 	ctx := context.Background()
 	lower, o, _, upper, conf, _ := overlayFixture(t, nil)

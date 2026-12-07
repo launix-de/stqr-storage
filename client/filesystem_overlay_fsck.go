@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"syscall"
 )
 
 func (m *fsCheckMarker) lowerSource(ctx context.Context, id ObjectID, offset, length uint64, depth uint8) error {
@@ -127,7 +128,7 @@ func pruneOverlayMetadata(ctx context.Context, o *OverlayFilesystem, s *overlayS
 		}
 		if needsLower && !dir.opaque {
 			entries, err := o.lower.ReadDir(ctx, dir.lower)
-			if err != nil {
+			if err != nil && !errors.Is(err, ErrNotFound) && !errors.Is(err, syscall.ENOENT) {
 				return 0, 0, fmt.Errorf("cannot verify lower directory %s: %w", dir.lower, err)
 			}
 			for _, entry := range entries {
