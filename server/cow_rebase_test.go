@@ -14,6 +14,21 @@ import (
 	"github.com/launix-de/stqr-storage/volume"
 )
 
+func TestCowDetachSelectionRotatesPastUnfinishedBucket(t *testing.T) {
+	peers := []BucketClonePeer{{Bucket: "parent", Direction: "parent"}}
+	descriptions := []BucketDescription{
+		{ID: "c", State: BucketDeleting, ClonePeers: peers},
+		{ID: "a", State: BucketDeleting, ClonePeers: peers},
+		{ID: "b", State: BucketActive, ClonePeers: peers},
+	}
+	for _, step := range []struct{ after, want string }{{"", "a"}, {"a", "c"}, {"c", "a"}} {
+		d := nextCowDetachDescription(descriptions, step.after)
+		if d == nil || d.ID != step.want {
+			t.Fatalf("after %q: got %v, want %q", step.after, d, step.want)
+		}
+	}
+}
+
 // Publish the same durable deletion boundary as administration, but drive its
 // pages explicitly so the interleaving does not depend on a worker/timer race.
 func beginSteppedBackupDeletion(f *backupDeletionFixture) client.ID {
@@ -31,6 +46,50 @@ func beginSteppedBackupDeletion(f *backupDeletionFixture) client.ID {
 	}
 	delete(f.images, "backup-2.12")
 	return operation
+}
+
+func TestCOWRebaseDeletingChainDetachesLeafFirst(t *testing.T) {
+	s := testServer(t)
+	addTestVolume(t, s, "deleting-chain", "hdd", 16<<20)
+	a, _ := createProtocolBucket(t, s, "deleting-chain-a")
+	b, _ := createProtocolBucket(t, s, "deleting-chain-b")
+	c, _ := createProtocolBucket(t, s, "deleting-chain-c")
+	ctx := context.Background()
+	actor := userPrincipal(t, s)
+	object := volume.ObjectID{1}
+	if _, err := a.Put(ctx, actor, object, []byte("survives"), volume.Options{RequestID: volume.ID(client.NewRequestID())}); err != nil {
+		t.Fatal(err)
+	}
+	for _, pair := range [][2]*Bucket{{a, b}, {b, c}} {
+		e := client.Encoder{}
+		e.ID(client.ID(pair[0].ID()))
+		e.ID(client.ID(pair[1].ID()))
+		if _, err := s.executeBucketCopy(ctx, client.Message{Kind: client.Request, Opcode: client.BucketClone, ID: client.NewRequestID(), Body: e.B}, actor); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, bucket := range []*Bucket{b, c} {
+		d := bucket.Describe()
+		d.State = BucketDeleting
+		if _, err := s.buckets.Save(d, d.Revision); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if plan, ok := s.cowDeletionRebasePlan(c.Describe()); !ok || plan.parent != b.ID() || len(plan.children) != 0 {
+		t.Fatal("deleting leaf must detach from deleting parent", plan, ok)
+	}
+	for _, bucket := range []*Bucket{c, b} {
+		done, err := s.cowDetachStep(ctx, bucket.ID())
+		if err != nil || !done {
+			t.Fatal("deleting chain did not detach", bucket.ID(), done, err)
+		}
+		if len(bucket.Describe().ClonePeers) != 0 {
+			t.Fatal("deleting bucket retained clone peers", bucket.ID())
+		}
+	}
+	if got, _, err := a.Get(ctx, actor, object); err != nil || string(got) != "survives" {
+		t.Fatal("surviving parent changed", string(got), err)
+	}
 }
 
 func TestCOWRebaseConcurrentWritesAndBranching(t *testing.T) {
