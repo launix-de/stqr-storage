@@ -174,10 +174,7 @@ func (s *Server) verifyFrontend(body []byte, actor client.ID) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	// This attests the originating HTTP capability. Namespace exclusion is
-	// checked separately by bindConnection, including a lease token on auxiliary
-	// transports. Do not reject an owner's routed socket merely because its
-	// original HTTP principal predates acquisition of that lease.
+	// Attest the originating HTTP capability before binding the routed socket.
 	current, err := s.findAccount(grant.principal.User.Name)
 	if err != nil || current.ID != grant.principal.User.ID || current.Disabled || frontendAccountRevision(current) != frontendAccountRevision(grant.principal.User) {
 		return nil, ErrBucketForbidden

@@ -100,15 +100,10 @@ The bucket must be dedicated to this filesystem: every live object not reachable
 from its fixed root is a collection candidate, including unrelated application
 objects placed in the same bucket.
 
-The client obtains an exclusive, socket-scoped single-node maintenance session.
-The server rejects it while another bucket connection exists; during maintenance,
-new connections, other HTTP object accesses, reference-creating writes and bucket
-configuration mutations are blocked. The maintenance owner may read, scan, run
-recovery CAS and delete. Recovery CAS requires the normal write grant; a clean
-graph needs only read/delete. Closing the socket releases ownership after its pending work ends.
-The run never reconnects or replays after losing that session; rerun from the
-beginning after a disconnect or cancellation. This is a maintenance operation,
-not a persistent write on each normal read.
+Close every mount of the filesystem bucket before fsck. This is a client
+contract: the server does not hold a filesystem lock or reject another client.
+Recovery CAS requires the normal write grant; a clean graph needs read/delete.
+After interruption, rerun fsck from the beginning.
 
 Fsck first helps any reachable pending namespace intents to completion and repeats
 until the namespace is stable; only then does it inventory and mark objects.
@@ -118,7 +113,7 @@ segments and sparse spans are preserved. Any missing reference, invalid format,
 inconsistent metadata or directory cycle aborts before any deletion. Directory
 materialization is bounded to 64 MiB and nesting to 1024; exceeding either limit
 also aborts without deleting. Only after the full mark succeeds are unreferenced
-objects deleted, under the exclusive maintenance lease with a fresh request ID.
+objects deleted with fresh request IDs.
 A second run completes a partially interrupted sweep and leaves a clean graph
 unchanged. Missing/malformed roots are never created or repaired automatically.
 
@@ -126,14 +121,9 @@ Removed bytes count object payload, not shrinking the underlying volume file.
 The cross-client lifetime and allocation-reuse contract is described in
 [Object lifetime and allocation reuse](reclamation.md).
 
-Both server and client must support maintenance opcodes 0x0115/0x0116.
-Reference-aware peers additionally negotiate capability bit 18 and opcode 0x0121
-for cooperative holder lifetime and offline metadata reclamation. Successful fsck
-ends retention of eligible tombstones and old retry results after the graph sweep;
-all old operations must be finished or abandoned and must not be replayed afterward.
-Persistent lower dependencies and clone/lost-range deletion masks remain protected.
-The SDK entrypoint is `Client.CheckFilesystem(ctx)` on a dedicated connection,
-which must be closed after the call. Older peers retain conservative metadata.
+The SDK entrypoint is `Client.CheckFilesystem(ctx, uppers...)` on a dedicated
+connection. Pass every upper that references the lower; close its mounts too.
+The server does not interpret filesystem dependencies or manage holder pins.
 
 Empty-directory removal, cross-directory rename and compatible replacement are
 implemented through durable multi-inode CAS intents. Rename also supports
@@ -150,9 +140,15 @@ read-only client may read the old committed image of a pending intent or the new
 image of a committed one without modifying its marker. Removed/replaced directory
 inodes are fenced so stale handles cannot create names in them. Open files remain
 readable after unlink or replacement. Completed descriptors, old segments and
-unlinked inodes are collected by `--fsck`; automatic online reclamation remains
-unfinished. Live inode v1 stays compatible, but removed directories use v2 and
+unlinked inodes are collected by the unlinking client's last local close; an
+offline `--fsck` reclaims leftovers after crashes. Live inode v1 stays compatible, but removed directories use v2 and
 namespace markers/intents are new: upgrade all mounts before using these operations.
+Concurrent mounts are allowed. The client that unlinks a file may delete its
+payload after its own last local close. A foreign mount may close earlier or
+concurrently, but its open-unlinked handle has no guaranteed payload lifetime
+after the unlinking client's close. This rule is not checked at runtime.
+An overlay's lower bucket must remain read-only for all clients while the upper
+references it.
 This remains a POSIX subset; symlinks, hardlinks and complete timestamp/locking
 semantics are not claimed.
 
@@ -294,32 +290,26 @@ Overlay cleanup uses both bucket options:
     --readonly-username reader --readonly-password READ_PASSWORD --fsck
 ```
 
-Close all mounts using that upper first. The upper maintenance session is
-exclusive; the lower connection stays read-only. Fsck validates visible merged
+Close all mounts using that upper first. The lower bucket remains read-only for
+all clients while an upper references it. Fsck validates visible merged
 references and the referenced immutable lower objects, prunes explicitly removed
 upper-directory records, then deletes only unreachable upper objects. It never sweeps the lower
 bucket. Stale/missing base references abort cleanup before any object deletion.
 The plain `--bucket UPPER --fsck` form rejects an overlay without its lower.
 Automatic online reclamation is still deferred to fsck.
 
-Finish lower maintenance before running upper fsck: there must be no concurrent
-lower writes during reconciliation. The upper maintenance lock does not freeze
-lower writers. Redundant whiteouts are removed when their name is absent in the
+Redundant whiteouts are removed when their name is absent in the
 current lower directory; opaque directories need no whiteouts at all. A name
 that exists in the lower is still hidden, even if it was deleted and recreated
 before the check. Removing an obsolete whiteout deliberately means that a later
 new lower entry under that name becomes visible. Fsck reports whiteouts removed
 and directory records pruned separately from deleted payload objects.
 
-An independent upper file survives deletion of its lower counterpart. Missing or
-invalid content needed by metadata-only copy-up or partial ranges still
-aborts cleanup. A live upper directory record becoming unreachable after lower
-delete/recreation is also an error: fsck preserves its manifest and local data
-instead of mistaking them for garbage. Automatic directory rebinding or content
-rebasing is not implemented. In particular, lower fsck does not enumerate offline
-upper dependencies: do not collect former lower source objects still required by
-an upper. Supporting arbitrary mutable-base maintenance needs dependency-aware
-collection/reconciliation beyond redundant-whiteout cleanup.
+Missing or invalid lower content needed by metadata-only copy-up or partial
+ranges aborts cleanup. Automatic directory rebinding or content rebasing is not
+implemented. Lower fsck receives every referencing upper explicitly via
+`--fsck-upper` and marks its lower dependencies. Omitting an upper can discard
+data it still needs.
 
 `STQR_TEST_FUSE=1 go test -race ./... -count=1` includes a PHP-cluster integration
 with two temporary servers, two readonly mounts, two isolated uppers, OPcache,

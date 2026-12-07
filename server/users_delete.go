@@ -24,12 +24,9 @@ func (s *Server) deleteExclusiveUserBuckets(user string) error {
 		if !owned || shared {
 			continue
 		}
-		bucket, err := s.Bucket(newVolumeID(d.ID))
+		_, err := s.Bucket(newVolumeID(d.ID))
 		if err != nil {
 			return err
-		}
-		if bucket.underMaintenance() {
-			return fail(409, "bucket is under exclusive maintenance")
 		}
 		d.State = BucketDeleting
 		changes = append(changes, d)

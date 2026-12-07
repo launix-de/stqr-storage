@@ -40,17 +40,12 @@ type Server struct {
 	joinHosted       bool
 	joinRequested    atomic.Bool
 	joinSignal       chan struct{}
-	leaseGate        chan struct{}
-	transfers        transferRegistry
 	copyCoordinator  sync.Mutex
 	cow              cowTransfers
 	cowTopologyCache cowTopologyCache
-	leaseMu          sync.Mutex
-	activeLeases     map[volume.ID]*Bucket
 	durability       durabilityState
 
-	membershipJobs        map[*volume.Volume]*membershipJob
-	referenceCoordination referenceCoordination
+	membershipJobs map[*volume.Volume]*membershipJob
 
 	objectSubscriptions    objectSubscriptionRegistry
 	recoveryVolumes        map[volume.ID]*stagedRecoveryVolume
@@ -121,7 +116,6 @@ type Server struct {
 	placementGroups        atomic.Pointer[placementGroupImage]
 	accounts               atomic.Pointer[accountsIndex]
 	control                *controlRuntime                        // initialized before accepting control RPCs
-	lineageCreationProof   bool                                   // private draft: creator verified receipt semantics on every member
 	admissionMembers       *client.Membership                     // immutable source membership for private metadata drafts
 	metadataPreview        bool                                   // isolated metadata draft; never owns data volumes
 	draftOwnership         map[*volume.Volume]quotaOwnershipStamp // immutable proofs for borrowed draft volumes
@@ -403,9 +397,6 @@ func Open(opts Options) (s *Server, err error) {
 		if err := saveConfig(s.configPath, s.cfg); err != nil {
 			return nil, err
 		}
-	}
-	if e = s.loadBucketLeases(); e != nil {
-		return s, fmt.Errorf("loadBucketLeases: %w", e)
 	}
 	// Restore transport-visible identities before launching the read-safe census.
 	s.replicas = newReplicaManager(s)

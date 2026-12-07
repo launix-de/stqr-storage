@@ -107,7 +107,7 @@ func (s *Server) newAdminPreview() (_ *Server, err error) {
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(s.ctx)
-	preview := &Server{metadataPreview: true, lineageCreationProof: s.referenceLineageCreationAllowed(), system: root, ctx: ctx, cancel: cancel, volumes: make(map[string]*managedVolume), sessions: make(map[string]session), sockets: make(map[*wsSession]struct{})}
+	preview := &Server{metadataPreview: true, system: root, ctx: ctx, cancel: cancel, volumes: make(map[string]*managedVolume), sessions: make(map[string]session), sockets: make(map[*wsSession]struct{})}
 	defer func() {
 		if err != nil {
 			cancel()
@@ -175,18 +175,5 @@ func (s *Server) newAdminPreview() (_ *Server, err error) {
 	if err = preview.initBuckets(); err != nil {
 		return nil, err
 	}
-	// Preserve the maintenance exclusion in the validation snapshot. A private
-	// draft cannot bypass a live filesystem-repair owner merely by rebuilding
-	// the catalog's RAM bucket objects.
-	s.bucketMu.RLock()
-	for id, b := range preview.bucketsByID {
-		if live := s.bucketsByID[id]; live != nil {
-			live.mu.RLock()
-			b.maintenance = live.maintenance
-			b.lease = live.lease
-			live.mu.RUnlock()
-		}
-	}
-	s.bucketMu.RUnlock()
 	return preview, nil
 }

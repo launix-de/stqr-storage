@@ -106,8 +106,6 @@ object IDs. Lengths and offsets use BigInt; unsafe Number integers are rejected.
 | Native inventory / maintenance inventory | `scanObjects(after,limit,options) -> {objects:[{id,info}],next}`, `{maintenance:true}` |
 | BucketAccess / Space | `bucketAccess`, `space` |
 | Object lease / maintenance / release | `beginObjectLease(readonly,options)`, `beginMaintenance`, `endMaintenance` |
-| Pins / retirement claims / dependency pins | `pinObject`, `unpinObject`, `claimObjectRetirement`, `releaseObjectRetirement`, `pinObjectDependency`, `unpinObjectDependency` |
-| Offline reference cleanup / roots | `resetAbandonedObjectReferences`, `reclaimBucketMetadata`, `canReclaimDependencies`, `readObjectDependencies`, `objectReferencesSupported` |
 | Subscriptions / snapshot / unsubscribe | `subscribe(id,options)`, `subscription.snapshot()`, async iteration, `subscription.close()` |
 | Reconnect / close | `reconnect`, `close` |
 | C completion/readable/update/poll callbacks | Browser event loop, Promises and async iteration; no manual polling |

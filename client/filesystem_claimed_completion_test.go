@@ -30,27 +30,31 @@ func (s *delayedCancelledRedoStore) Put(ctx context.Context, id ObjectID, data [
 	return s.MemoryFilesystemStore.CAS(ctx, id, 0, before, data, CASOptions{Scope: CASObject, MutationOptions: opt})
 }
 func (s *delayedCancelledRedoStore) PutRange(ctx context.Context, id ObjectID, off uint64, data []byte, opt PutOptions) (ObjectInfo, error) {
+	return s.MemoryFilesystemStore.PutRange(ctx, id, off, data, opt)
+}
+func (s *delayedCancelledRedoStore) CAS(ctx context.Context, id ObjectID, off uint64, before, data []byte, opt CASOptions) (ObjectInfo, error) {
 	s.gateMu.Lock()
-	hold := s.armed && id == s.target
+	hold := s.armed && id == s.target && opt.RequestID != (RequestID{})
 	if hold {
 		s.armed = false
 	}
 	s.gateMu.Unlock()
 	if !hold {
-		return s.MemoryFilesystemStore.PutRange(ctx, id, off, data, opt)
+		return s.MemoryFilesystemStore.CAS(ctx, id, off, before, data, opt)
 	}
 	accepted := bytes.Clone(data)
+	expected := bytes.Clone(before)
 	close(s.admitted)
 	select {
 	case <-s.late:
-		info, err := s.MemoryFilesystemStore.PutRange(ctx, id, off, accepted, opt)
+		info, err := s.MemoryFilesystemStore.CAS(ctx, id, off, expected, accepted, opt)
 		close(s.finished)
 		return info, err
 	case <-ctx.Done():
 		go func() {
 			<-s.late
-			_, err := s.MemoryFilesystemStore.PutRange(context.Background(), id, off, accepted, opt)
-			if err != nil {
+			_, err := s.MemoryFilesystemStore.CAS(context.Background(), id, off, expected, accepted, opt)
+			if err != nil && !errors.Is(err, ErrPrecondition) {
 				panic(err)
 			}
 			close(s.finished)
@@ -58,7 +62,7 @@ func (s *delayedCancelledRedoStore) PutRange(ctx context.Context, id ObjectID, o
 		return ObjectInfo{}, ctx.Err()
 	}
 }
-func TestCancelledClaimedRedoCompletesBeforeLaterWriter(t *testing.T) {
+func TestDelayedRedoCASCannotOverwriteLaterWriter(t *testing.T) {
 	ctx := context.Background()
 	s := &delayedCancelledRedoStore{MemoryFilesystemStore: NewMemoryFilesystemStore(), admitted: make(chan struct{}), late: make(chan struct{}), finished: make(chan struct{})}
 	f, err := OpenFilesystem(ctx, s, FSOptions{Create: true})
@@ -88,18 +92,9 @@ func TestCancelledClaimedRedoCompletesBeforeLaterWriter(t *testing.T) {
 	second := make(chan error, 1)
 	newer := bytes.Repeat([]byte{'C'}, 8192)
 	go func() { _, e := f.WriteAt(ctx, info.ID, newer, 0); second <- e }()
-	select {
-	case e := <-first:
-		close(s.late)
-		t.Fatalf("claimed completion returned before admitted REDO settled: %v", e)
-	case <-time.After(50 * time.Millisecond):
-	}
-	select {
-	case e := <-second:
-		close(s.late)
-		t.Fatalf("later writer escaped the outstanding exclusive claim: %v", e)
-	default:
-	}
+	// Another helper may complete the same CAS while the first call is delayed.
+	// The late CAS must then fail its precondition rather than revert newer data.
+	time.Sleep(50 * time.Millisecond)
 	close(s.late)
 	for index, result := range []<-chan error{first, second} {
 		select {

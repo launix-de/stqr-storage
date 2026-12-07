@@ -177,8 +177,16 @@ func TestFilesystemMutableCrashRecovery(t *testing.T) {
 						t.Fatal(e)
 					}
 					got := readTestFile(t, reopened, file.ID)
-					if !bytes.Equal(got, original) && !bytes.Equal(got, expected) {
-						t.Fatal("torn mutation after recovery")
+					if operation == "write" {
+						first, middle := FSObjectSize-19, FSObjectSize
+						last := first + 73
+						if len(got) != len(original) || !bytes.Equal(got[:first], original[:first]) || !bytes.Equal(got[last:], original[last:]) ||
+							!(bytes.Equal(got[first:middle], original[first:middle]) || bytes.Equal(got[first:middle], expected[first:middle])) ||
+							!(bytes.Equal(got[middle:last], original[middle:last]) || bytes.Equal(got[middle:last], expected[middle:last])) {
+							t.Fatal("crash left a torn object operation or changed unrelated bytes")
+						}
+					} else if !bytes.Equal(got, original) && !bytes.Equal(got, expected) {
+						t.Fatal("torn metadata mutation after recovery")
 					}
 					if err == nil && !bytes.Equal(got, expected) {
 						t.Fatal("acknowledged mutation lost")

@@ -89,7 +89,6 @@ static void ks_rpc_readable(void *arg)
 void ks_rpc_start(struct ks_rpc *rpc,struct ks_fs *fs)
 {
     rpc->fs=fs;
-	stqr_set_accepted_references(rpc->client,1);
     rpc->client->nonblocking_owners=fs!=NULL;
     INIT_WORK(&rpc->receive, ks_rpc_receive);
     INIT_WORK(&rpc->reconnect,ks_rpc_reconnect);
@@ -261,132 +260,6 @@ int ks_bucket_space(struct ks_fs *f, stqr_space *space)
 	return err;
 }
 
-static int ks_object_reference_retry(struct ks_fs *f, stqr_object_id id, stqr_id token,
-				     unsigned action, bool auth_retry)
-{
-	struct ks_rpc *rpc = ks_rpc_lock(f, id);
-	int (*operation)(stqr_client *, stqr_object_id, stqr_id);
-	int err;
-	switch (action) {
-	case 0: operation = stqr_object_pin; break;
-	case 1: operation = stqr_object_unpin; break;
-	case 2: operation = stqr_object_claim; break;
-	case 3: operation = stqr_object_release_claim; break;
-	case 4: operation = stqr_object_pin_dependency; break;
-	case 5: operation = stqr_object_unpin_dependency; break;
-	default: mutex_unlock(&rpc->lock); return -EINVAL;
-	}
-	for (;;) {
-        u64 epoch = rpc->reconnect_epoch;
-        int status = 0;
-		if(rpc->receive_started) {
-            struct ks_async_result result={.client=rpc->client};init_completion(&result.done);
-            err=stqr_object_reference_async(rpc->client,id,token,action,ks_async_completed,&result);
-            mutex_unlock(&rpc->lock);
-            if(!err){wait_for_completion(&result.done);err=result.error;status=result.status;}
-            sq_free(result.data);mutex_lock(&rpc->lock);
-            if(result.owner.owner)rpc->client->failed_owner=result.owner;
-        }else { err = operation(rpc->client, id, token); status = stqr_status(rpc->client); }
-        /* Reference status 429 reports global/account table capacity. Expose ENFILE
-         * to VFS for this operation only. Remap only the SDK's server-status
-         * errno: a stale status after transport loss must not suppress hard
-         * reconnection. Status 503 outage waits and 412 preconditions retain their
-         * existing retry handling. */
-        if (err == -EREMOTEIO && status == 429)
-            err = -ENFILE;
-		if (err == -EACCES && !auth_retry)
-			auth_retry = true;
-		else if (!(err == -EAGAIN ? (status == 0 || status == 503) : ks_transport_retryable(NULL, err)))
-			break;
-		/* Tokens are idempotent across reconnect; only an explicit kernel
-         * sync promises their persistence across server restart. */
-		err = ks_rpc_retry(f, rpc, epoch, err==-ENOBUFS?-ENOBUFS:status);
-		if (err)
-			break;
-	}
-	mutex_unlock(&rpc->lock);
-	return err;
-}
-int ks_object_reference(struct ks_fs *f, stqr_object_id id, stqr_id token, unsigned action)
-{
-	return ks_object_reference_retry(f, id, token, action, false);
-}
-/* These are independent namespace clients, not a transaction. Submit every
- * initial request before joining any callback; the two owned stack completions
- * remain live until BOTH admitted requests finish, including partial failure.
- * NULL skips a namespace. Every outcome is returned independently to VFS. */
-void ks_object_reference_pair(struct ks_fs *first, stqr_id first_token, struct ks_fs *second,
-			      stqr_id second_token, stqr_object_id id, unsigned action,
-			      int outcome[2])
-{
-	struct {
-		struct ks_fs *fs;
-		struct ks_rpc *rpc;
-		struct ks_async_result result;
-		stqr_id token;
-		u64 epoch;
-		int error, status;
-		bool submitted, legacy;
-	} jobs[2] = {{.fs = first, .token = first_token}, {.fs = second, .token = second_token}};
-	for (unsigned i = 0; i < 2; i++) {
-		outcome[i] = 0;
-		if (!jobs[i].fs)
-			continue;
-		if (action > 5) {
-			jobs[i].error = -EINVAL;
-			continue;
-		}
-		jobs[i].rpc = ks_rpc_lock(jobs[i].fs, id);
-		jobs[i].epoch = jobs[i].rpc->reconnect_epoch;
-		jobs[i].result.client = jobs[i].rpc->client;
-		init_completion(&jobs[i].result.done);
-		if (jobs[i].rpc->receive_started) {
-			jobs[i].error = stqr_object_reference_async(
-			    jobs[i].rpc->client, id, jobs[i].token, action, ks_async_completed,
-			    &jobs[i].result);
-			jobs[i].submitted = !jobs[i].error;
-			if (jobs[i].error)
-				stqr_failed_owner(jobs[i].rpc->client, &jobs[i].result.owner);
-		} else
-			jobs[i].legacy = true;
-		mutex_unlock(&jobs[i].rpc->lock);
-	}
-	/* No retry or legacy wait may strand the other admitted callback. A fatal
-	 * signal cannot authorize returning while its stack argument is still used. */
-	for (unsigned i = 0; i < 2; i++)
-		if (jobs[i].submitted) {
-			wait_for_completion(&jobs[i].result.done);
-			jobs[i].error = jobs[i].result.error;
-			jobs[i].status = jobs[i].result.status;
-			sq_free(jobs[i].result.data);
-		}
-	for (unsigned i = 0; i < 2; i++) {
-		int err = jobs[i].error, status = jobs[i].status;
-		if (!jobs[i].fs)
-			continue;
-		if (jobs[i].legacy) {
-			outcome[i] = ks_object_reference(jobs[i].fs, id, jobs[i].token, action);
-			continue;
-		}
-		if (err == -EREMOTEIO && status == 429)
-			err = -ENFILE;
-		if (err == -EACCES || (err == -EAGAIN ? (status == 0 || status == 503)
-						      : ks_transport_retryable(NULL, err))) {
-			struct ks_rpc *rpc = jobs[i].rpc;
-			mutex_lock(&rpc->lock);
-			if (jobs[i].result.owner.owner)
-				rpc->client->failed_owner = jobs[i].result.owner;
-			int retry = ks_rpc_retry(jobs[i].fs, rpc, jobs[i].epoch,
-						 err == -ENOBUFS ? -ENOBUFS : status);
-			mutex_unlock(&rpc->lock);
-			if (!retry)
-				retry = ks_object_reference_retry(jobs[i].fs, id, jobs[i].token,
-								  action, err == -EACCES);
-			err = retry;
-		}
-		outcome[i] = err;
-	}
-}
 static int get_object_locked(struct ks_fs *f, struct ks_rpc *rpc, stqr_object_id id,
 			     void **p, size_t *n, stqr_info *info)
 {
@@ -489,7 +362,7 @@ static int cas_object(struct ks_fs *f, stqr_object_id id, const void *p, size_t 
             err = stqr_cas(rpc->client, id, 1, 0, expected, expected_size, p, n, &o, &info);
             status=stqr_status(rpc->client);
         }
-        if(replayed && f->references && err==-EAGAIN && status==412 && stqr_uncertain_pending(rpc->client)) {
+        if(replayed && err==-EAGAIN && status==412 && stqr_uncertain_pending(rpc->client)) {
             struct ks_async_result result={.client=rpc->client};
             init_completion(&result.done);
             err=stqr_reconcile_cas_async(rpc->client,o.request_id,ks_async_completed,&result);
@@ -991,11 +864,9 @@ static int help_tx_legacy(struct ks_fs *f, stqr_object_id first)
 	sq_free(stack);
 	return err ? err : first_result;
 }
-#include "reference_cleanup.c"
-#include "reference_redo.c"
 static int help_tx(struct ks_fs *f, stqr_object_id first)
 {
-	return f->references ? help_tx_pinned(f, first, NULL) : help_tx_legacy(f, first);
+	return help_tx_legacy(f, first);
 }
 static int ks_overlay_snapshot_cached(struct ks_fs *, stqr_object_id, struct ks_snapshot *);
 static int ks_plain_snapshot_cached(struct ks_fs *f, stqr_object_id id, struct ks_snapshot *s)
@@ -1731,7 +1602,7 @@ static int node_cas(struct ks_fs *f, struct ks_snapshot *old, struct ks_node *ne
 
 	struct buf b = {0};
 	int err;
-	if (next->edits || f->references) {
+	if (next->edits) {
 		struct member m = {0};
 		err = member_set(&m, old, next);
 		if (!err)
@@ -1748,7 +1619,6 @@ static int node_cas(struct ks_fs *f, struct ks_snapshot *old, struct ks_node *ne
 }
 #include "mutable.c"
 #include "orphans.c"
-#include "anchors.c"
 static bool snapshot_changed(struct ks_fs *f, const struct ks_snapshot *old)
 {
 	struct buf raw = {0};
@@ -2320,7 +2190,6 @@ static int transact(struct ks_fs *f, struct member *m, unsigned count)
 	struct buf b = {0};
 	unsigned i;
 	stqr_object_id id;
-	stqr_id origin = {{0}};
 	int err;
 	if (!count || count > 1024)
 		return -E2BIG;
@@ -2341,24 +2210,10 @@ static int transact(struct ks_fs *f, struct member *m, unsigned count)
 		else
 			number(&b, 0, 4);
 	}
-	if (f->references && !b.err) {
-		err = sq_random(id.bytes, 32);
-		if (!err)
-			err = stqr_request_id(&origin);
-		if (!err)
-			err = ks_object_reference(f, id, origin, 0);
-		if (!err)
-			err = intent_store_at(f, &b, id);
-	} else
-		err = b.err ? b.err : intent_store(f, &b, &id);
+	err = b.err ? b.err : intent_store(f, &b, &id);
 	drop(&b);
 	if (!err)
-		err = f->references ? help_tx_pinned(f, id, &origin) : help_tx(f, id);
-	if (!zero(origin.bytes, 16)) {
-		int released = ks_retire_pin(f, id, origin);
-		if (!err)
-			err = released;
-	}
+		err = help_tx(f, id);
 	return err;
 }
 int ks_remove(struct ks_fs *f, stqr_object_id parent, const char *name, bool dir)
@@ -2418,12 +2273,6 @@ int ks_remove(struct ks_fs *f, stqr_object_id parent, const char *name, bool dir
 			}
 			if (!err)
 				err = member_set(&members[1], &child, &next);
-			if (!err && (next.removed || !next.links)) {
-				bool queued;
-				err = orphan_member(f, child.id, true, &members[2], &queued);
-				if (!err && queued)
-					member_count++;
-			}
 			if (!err)
 				err = transact(f, members, member_count);
 		}
@@ -2621,12 +2470,6 @@ int ks_rename(struct ks_fs *f, stqr_object_id from, const char *name, stqr_objec
 				removed.ctime = ktime_get_real_ns();
 				if (!err)
 					err = member_set(&m[count++], dest, &removed);
-				if (!err && (removed.removed || !removed.links)) {
-					bool queued;
-					err = orphan_member(f, dest->id, true, &m[count], &queued);
-					if (!err && queued)
-						count++;
-				}
 			}
 			if (!err && !same && source->node.kind == 2)
 				err = guard_path(f, to, source->id, m, &count, to_path, to_length);

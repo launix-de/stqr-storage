@@ -70,7 +70,7 @@ func (s *Server) cowTopology() (*cowTopologySnapshot, error) {
 		for _, bucket := range s.bucketsByID {
 			bucket.mu.RLock()
 			d := bucket.description
-			descriptions = append(descriptions, BucketDescription{ID: d.ID, DeletionComplete: d.DeletionComplete, ClonePeers: d.ClonePeers})
+			descriptions = append(descriptions, BucketDescription{ID: d.ID, State: d.State, DeletionComplete: d.DeletionComplete, ClonePeers: d.ClonePeers})
 			bucket.mu.RUnlock()
 		}
 		s.bucketMu.RUnlock()
@@ -106,6 +106,8 @@ func buildCowTopology(descriptions []BucketDescription) *cowTopologySnapshot {
 			return image
 		}
 		live[id] = d
+	}
+	for id, d := range live {
 		for _, edge := range d.ClonePeers {
 			peer, err := bucketID(edge.Bucket)
 			if err != nil {
@@ -116,6 +118,12 @@ func buildCowTopology(descriptions []BucketDescription) *cowTopologySnapshot {
 				image.readPeers[id] = append(image.readPeers[id], peer)
 			}
 			if edge.Direction != "parent" {
+				// A deleted directed leaf has no reader or descendant left to
+				// protect. Preserving another preimage there would fail during
+				// rebase and needlessly reject writes to its live parent.
+				if edge.Direction == "child" && deletingCowLeaf(live[peer]) {
+					continue
+				}
 				image.writePeers[id] = append(image.writePeers[id], peer)
 			}
 		}
@@ -223,4 +231,16 @@ func buildCowTopology(descriptions []BucketDescription) *cowTopologySnapshot {
 		}
 	}
 	return image
+}
+
+func deletingCowLeaf(d BucketDescription) bool {
+	if d.State != BucketDeleting || d.DeletionComplete {
+		return false
+	}
+	for _, edge := range d.ClonePeers {
+		if edge.Direction != "parent" {
+			return false
+		}
+	}
+	return true
 }

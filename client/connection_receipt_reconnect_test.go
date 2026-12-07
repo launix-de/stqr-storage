@@ -8,14 +8,14 @@ import (
 )
 
 func TestAcknowledgedReceiptReconnectExplicitOnly(t *testing.T) {
-	const caps = CapabilityDurability | CapabilityConnectionSync | CapabilityObjectReferences | CapabilityAcceptedReferences
+	const caps = CapabilityDurability | CapabilityConnectionSync
 	p, host := newDeferredFSPeer(t, caps)
 	p.recoverReceipts.Store(true)
 	c := dialConnectionTest(t, host)
 	ctx := context.Background()
 	id := NewRequestID()
 	fs := filesystemDeferredStore(c).(*filesystemNativeStore)
-	if err := fs.PinObject(ctx, ObjectID{3}, id); err != nil {
+	if _, err := fs.Put(ctx, ObjectID{3}, []byte("receipt"), PutOptions{RequestID: id}); err != nil {
 		t.Fatal(err)
 	}
 	old := c.transport
@@ -50,13 +50,13 @@ func TestAcknowledgedReceiptReconnectExplicitOnly(t *testing.T) {
 func TestReceiptDoesNotCertifyUnansweredOrNoACKMutation(t *testing.T) {
 	for _, noAck := range []bool{false, true} {
 		t.Run(map[bool]string{false: "unanswered", true: "noACK"}[noAck], func(t *testing.T) {
-			const caps = CapabilityDurability | CapabilityConnectionSync | CapabilityObjectReferences | CapabilityAcceptedReferences
+			const caps = CapabilityDurability | CapabilityConnectionSync
 			p, host := newDeferredFSPeer(t, caps)
 			p.recoverReceipts.Store(true)
 			c := dialConnectionTest(t, host)
 			ctx := context.Background()
 			fs := filesystemDeferredStore(c).(*filesystemNativeStore)
-			if err := fs.PinObject(ctx, ObjectID{3}, NewRequestID()); err != nil {
+			if _, err := fs.Put(ctx, ObjectID{3}, []byte("receipt"), PutOptions{RequestID: NewRequestID()}); err != nil {
 				t.Fatal(err)
 			}
 			old := c.transport
@@ -88,13 +88,13 @@ func TestReceiptRecordedBeforeCallerObservation(t *testing.T) {
 }
 
 func TestConfirmedReceiptReconnectNeedsNoNewProof(t *testing.T) {
-	const caps = CapabilityDurability | CapabilityConnectionSync | CapabilityObjectReferences | CapabilityAcceptedReferences
+	const caps = CapabilityDurability | CapabilityConnectionSync
 	p, host := newDeferredFSPeer(t, caps)
 	p.confirmedReceipts.Store(true)
 	c := dialConnectionTest(t, host)
 	ctx := context.Background()
 	fs := filesystemDeferredStore(c).(*filesystemNativeStore)
-	if err := fs.PinObject(ctx, ObjectID{3}, NewRequestID()); err != nil {
+	if _, err := fs.Put(ctx, ObjectID{3}, []byte("receipt"), PutOptions{RequestID: NewRequestID()}); err != nil {
 		t.Fatal(err)
 	}
 	old := c.transport

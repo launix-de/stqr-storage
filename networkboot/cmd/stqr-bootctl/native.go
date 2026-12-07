@@ -233,67 +233,37 @@ func removeImageSession(ctx context.Context, c config, user, upper, lower client
 		return err
 	}
 	defer releaseRecord()
-	var retirement *sessionDependencyRetirement
+	if record != "" {
+		complete, checkErr := sessionCleanupComplete(record, user, upper, lower)
+		if checkErr != nil || complete {
+			return checkErr
+		}
+	}
 	var neverStarted bool
 	if !edit {
 		if record == "" {
-			return errors.New("session record required for recoverable overlay retirement; use --session-record")
-		}
-		retirement, err = loadSessionRetirement(record, user, upper, lower)
-		if err != nil {
-			return err
-		}
-		if retirement != nil && retirement.Complete {
-			return nil
+			return errors.New("session record required for recoverable cleanup; use --session-record")
 		}
 		neverStarted, err = sessionUpperNeverStarted(record, user, upper, lower)
 		if err != nil {
 			return err
 		}
 	}
-	// Claim EOF or gateway death does not prove that a guest has stopped:
-	// the mounted filesystem may still own live storage sockets. Existing
-	// cluster maintenance admission proves that all required members see an
-	// idle image/upper and prevents reconnect while its private user is revoked.
-	// An orphan editor account is retained while unrelated image clients exist;
-	// the gateway retries instead of disconnecting any of them.
-	idle, err := client.Dial(ctx, c.URI, c.Username, c.Password, upper, "fs")
-	if err == nil {
-		if err = idle.BeginMaintenance(ctx); err != nil {
-			idle.Close()
-			var status *client.StatusError
-			if errors.As(err, &status) && status.Status == 409 {
-				return fmt.Errorf("%w: %v", errSessionActive, err)
-			}
-			return fmt.Errorf("temporary upper maintenance failed; retained: %w", err)
-		}
-		defer idle.Close()
-		if !edit && retirement == nil {
-			plan, readErr := client.ReadOverlayDependencyRetirementPlan(ctx, idle, upper, lower)
-			if readErr != nil {
-				return fmt.Errorf("capture upper dependency ledger before deletion; retained: %w", readErr)
-			}
-			retirement = &sessionDependencyRetirement{Plan: plan}
-			if err = saveSessionRetirement(record, user, upper, lower, retirement); err != nil {
-				return err
-			}
-		}
-	} else if !errors.Is(err, client.ErrNotFound) && !(retirement != nil && errors.Is(err, client.ErrUnauthorized)) {
-		return err
-	} else if !edit && retirement == nil {
-		if !neverStarted {
-			return errors.New("deleted upper has no recorded dependency plan; retain record for explicit graph-aware repair")
-		}
-		// With the creator excluded by the record lock, this durable phase
-		// proves no upper request was submitted and no lower token exists.
-		retirement = &sessionDependencyRetirement{Plan: client.OverlayDependencyRetirementPlan{Version: 1, Upper: upper, Lower: lower}}
-		if err = saveSessionRetirement(record, user, upper, lower, retirement); err != nil {
+	// An unknown upper-creation result is not proof that the upper is absent.
+	// Probe existence without locking the bucket across later requests.
+	probe, probeErr := client.Dial(ctx, c.URI, c.Username, c.Password, upper, "fs")
+	if probeErr == nil {
+		if err := probe.Close(); err != nil {
 			return err
 		}
+	} else if !errors.Is(probeErr, client.ErrNotFound) && !errors.Is(probeErr, client.ErrUnauthorized) {
+		return probeErr
+	} else if !edit && !neverStarted {
+		return errors.New("upper creation outcome is unknown; retain session record for recovery")
 	}
-	// Delete the account while maintenance excludes reconnect. Revoke its
-	// stale ACL entry only after releasing the lease: a bucket's configuration
-	// cannot change while it is under maintenance (especially editor==image).
+	// The gateway owns session shutdown. Bucket administration does not hold a
+	// server lease while it revokes this session's credentials and removes its
+	// upper bucket. A reconnect after revocation receives an authorization error.
 	userPhase := ""
 	if record != "" {
 		userPhase, err = sessionUserCreationPhase(record, user, upper, lower)
@@ -317,11 +287,6 @@ func removeImageSession(ctx context.Context, c config, user, upper, lower client
 			return err
 		}
 	}
-	if idle != nil {
-		if err := idle.Close(); err != nil {
-			return err
-		}
-	}
 	e := client.Encoder{}
 	e.ID(lower)
 	e.ID(user)
@@ -341,24 +306,7 @@ func removeImageSession(ctx context.Context, c config, user, upper, lower client
 	if err != nil && !(errors.As(err, &api) && api.Status == 404) {
 		return err
 	}
-	if retirement == nil {
-		return nil
-	}
-	if len(retirement.Plan.Anchors) == 0 {
-		retirement.Complete = true
-		return saveSessionRetirement(record, user, upper, lower, retirement)
-	}
-	lowerConn, err := client.Dial(ctx, c.URI, c.Username, c.Password, lower, "fs")
-	if err != nil {
-		return err
-	}
-	defer lowerConn.Close()
-	// The generic post-deletion proof must be supported; old servers retain
-	// this durable journal rather than guessing that a missing upper is safe.
-	if err = retireSessionDependencies(ctx, record, user, upper, lower, retirement, lowerConn); err != nil {
-		return fmt.Errorf("upper deleted; dependency retirement journal retained: %w", err)
-	}
-	return nil
+	return markSessionCleanupComplete(record, user, upper, lower)
 
 }
 

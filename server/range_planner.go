@@ -177,7 +177,7 @@ func (r *rangeManager) planNextGroup(group string, descriptions []BucketDescript
 			// and explicit runtime-loss recovery rather than durable-byte claims.
 		}
 		b, err := s.Bucket(newVolumeID(d.ID))
-		if err != nil || b.blocksPlacementChange() {
+		if err != nil {
 			continue
 		}
 		destinations, capacity := r.destinations(d)

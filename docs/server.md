@@ -339,27 +339,13 @@ remain deducted. Physical accounting uses physical free bytes directly; logical
 accounting applies the selected profile. Values and slider endpoints stay BigInt.
 # Offline filesystem collection
 
-
-The bucket-bound WebSocket supports BUCKET_MAINTENANCE (0x0115) and BUCKET_SCAN
-(0x0116) for `stqr-fuse --fsck`. Maintenance requires read/delete grants, an active
-bucket without pending policy transition, and no other connection to that bucket.
-It blocks new bucket connections, other HTTP object accesses, reference-creating
-writes and bucket configuration mutations. The owner can read, scan, use CAS for
-namespace recovery (with its normal write grant), and delete. Production daemons
-persist an exclusive lease across ALL members. The owning socket remains pinned;
-authenticated auxiliary sockets carry the grant for direct routed I/O. Passive
-participant restart preserves the fence; owner loss initiates ALL release.
-`BUCKET_MAINTENANCE_END` acknowledges release on clean close. A timer does not
-expire a live lease. Epochs, sequence high-water marks and fresh grant tokens fence
-late protocol messages. Clear receipts retain replay protection across restart. Clone publishes its
-COW links and success receipt in one ALL-member catalog decision; see
-[bucket copies and maintenance](bucket-maintenance.md).
-
-These restrictions apply only to the offline maintenance session. Ordinary FUSE
-reads do not persist synchronization records. The scan is hash-ordered and selects authoritative
-records/tombstones across local copies before returning live records. Tombstones
-can advance a cursor without returning live entries. The daemon does not decode
-filesystem formats or determine reachability; the client performs mark-and-sweep.
+`stqr-fuse --fsck` reads the generic bucket object inventory while the
+filesystem is offline. It interprets directory and inode records client-side,
+marks reachable records with a disk-backed index and explicitly deletes
+unreachable payload. The server does not track open files, pins, claims or
+filesystem dependencies. Other clients must cooperatively leave the bucket
+idle during collection. Historical lease metadata on disk is ignored. COW
+references between buckets remain core storage metadata.
 
 ## First multinode preparation: rebuild race measurements
 
@@ -415,6 +401,15 @@ Cross-node desired/effective PG changes use the durable global control path;
 range handoffs evacuate placements before the desired mask becomes effective.
 Native PG list/set/delete and bucket-PG messages are available. A dedicated
 PG editor in the dashboard remains pending.
+
+An accepted bucket option request confirms only after its configuration is committed
+to the admin bucket and its quota and available-space checks pass. Rename,
+grants, lock state and quota-only edits need no data movement. A change to
+placement, storage policy, replica count or encoding records a desired policy
+and returns success while the normal two-generation rebuild moves objects
+asynchronously. Each object has one authoritative owner during that rebuild;
+clients follow redirects or retryable errors to reach it. The owner continues
+to accept writes while its object is being relocated.
 
 ## Multinode acceptance gate
 
@@ -1146,84 +1141,22 @@ these responses. Deleted-account counters are pruned when listing users.
 fractional digit and German separators. Exact editable byte sizes retain the
 round-tripping `formatSize` encoding so displaying a size never changes a quota.
 
-### Opaque client formats and exclusive object access
+### Opaque client formats and object access
 
-The three filesystem frontends (FUSE, kstqr and WinFsp) interpret their filesystem
-format on the client. QEMU/NBD interprets its device metadata and 1-MiB stripe
-layout on the client. Their data operations use the same native object methods;
-the daemon does not recognize filesystem or virtual-disk payload headers. The
-integrated S3 frontend also uses those object methods.
+FUSE, kstqr and WinFsp interpret their filesystem format on the client.
+QEMU/NBD interprets its device metadata and 1-MiB stripes on the client.
+Their data operations use the same native object methods; the server does not
+recognize filesystem or virtual-disk payload headers. Integrated S3 uses the
+generic bucket object infrastructure.
 
-`BUCKET_OBJECT_LEASE` (0x011c) is a generic exclusive object connection, including
-read-only mode and routed auxiliary connections. `BeginBlockMaintenance` remains
-a source-compatible Go alias for `BeginObjectLease`. Existing persisted leases
-retain the historical `Block` JSON key; it denotes this generic I/O mode. There
-is no native volume-format change or object-content version number.
-
-Capability bit 24 (`RESUMABLE_LEASE`) opts a generic object lease into restart
-continuation. Its request appends `true` and a private random 16-byte resume token after the
-existing read-only boolean;
-the 17-byte version-1 token reply is unchanged. Every required member must pass an
-authenticated feature probe before acquisition. Mixed-version clusters return 501
-without granting a resumable lease; old request bodies keep their pinned behavior.
-The request ID and private token are independent: caller-provided/logged request
-IDs never grant access to a lease. Both remain stable across a lost acquisition
-reply, so retry does not invent a second owner. The coordinator installs
-all participant fences before confirming any for object I/O. Unconfirmed records
-reject ordinary object requests with 503; retry repeats participant installation
-and confirmation rather than trusting a coordinator-local partial reservation.
-A never-confirmed reservation aborted by the coordinator retains an explicit abort
-marker: retry advances its sequence with the same private token. Explicit END or
-revocation does not set that marker and cannot resurrect the released grant.
-The coordinator persists its unfinished acquisition before reservation fanout and
-an explicit releasing phase before any release fanout. Recovery serializes with
-foreground acquisition on the same lease gate. It aborts an unfinished acquisition
-or completes an explicit release even if the owner never reserved anything or
-already persisted its released tombstone. An unreachable active holder is still
-not permission for takeover. Token, epoch and sequence checks reject stale cleanup.
-
-Temporary bucket exclusion is status 503, including authenticated connection
-preflight and WebSocket upgrade. Go, C and JavaScript wait with bounded backoff
-until release or the caller's cancellation/deadline. Authentication failures,
-format mismatches, ended token reuse and actual CAS conflicts remain terminal.
-Browser upgrades hide HTTP rejection status; the JavaScript SDK uses the existing
-authenticated bucket-connect preflight on upgrade failure to classify retries.
-It carries the retained lease token in that check and does not infer a retryable
-condition from an error string. Waiting holds no admission or volume lock.
-
-Resumable records survive transport/server restart. A valid holder is never
-unlocked by a timer or missing socket. The holder reauthenticates with
-`X-STQR-Maintenance` plus `X-STQR-Lease-Owner: resume` at its original owner node;
-browser clients encode the latter as `lease-owner.<base64url("resume")>` in the
-WebSocket subprotocols. Token, account revision, bucket, owner and existing grants
-are checked again. Routed auxiliary sessions carry the token without owner status
-and cannot release it. Read-only and placement fences remain unchanged. Explicit
-account/grant revocation retires the token; unavailable metadata retains the fence.
-
-Go, C and JavaScript recover at the SDK layer. They retain request IDs and prior
-write/receipt histories: reconnect requests no implicit durability fence and never
-converts an unanswered write or an obsolete server cut into successful Sync.
-An acknowledged accepted write can be fenced after restart only when the server
-proves its original boot-qualified mark. C synchronous Sync retries that explicit
-fence within its timeout; independently captured fences join with the same lease
-token without taking ownership or releasing the source grant.
-Buffered reads can retry; tentative bytes already delivered to a JavaScript sink
-cannot be replayed safely and surface an error. Application deadlines still apply.
-Offline FSCK stays pinned to its original session. Explicit lease end reports its
-ACK; Close attempts release with a bounded timeout. Neither Go nor C release adds
-an implicit Sync. A lost holder process or unreachable release leaves the exclusive
-fence in place; another client cannot silently take it over. Keep the owning SDK
-alive to retry release, or explicitly revoke its account/grant administratively.
-There is no Rust SDK implementation in this repository; this change covers its
-three implemented SDKs.
-
-An exclusive lease does not expand operation grants. DELETE always requires its
-DELETE grant. A WRITE-only NBD client handles full-stripe trim by PUTting an empty
-payload; the small object header remains, while payload space is released. The
-client also synthesizes zeros when reading sparse tails outside an object's
-payload. The storage server supplies neither disk geometry nor sparse-disk
-semantics. Restricted inventory/repair leases retain their native operation
-restrictions; filesystem reachability checking remains client code.
+STQR has no request-spanning bucket or object lease. Clients coordinate
+concurrent use of their own formats with CAS, subscriptions and invalidations.
+Go, C and JavaScript recover connections at the SDK layer without turning an
+unanswered write into a confirmed result. Acknowledged accepted writes need
+a valid boot-qualified durability proof when explicitly synced after restart.
+DELETE always requires its DELETE grant; a WRITE-only NBD client trims a full
+stripe by PUTting an empty payload and synthesizes zeros for sparse reads.
+The repository currently has no Rust SDK implementation.
 
 Bucket deletion is announced by a committed DELETING catalog entry. The catalog
 carries that pending operation across later generations. It neither retains the
@@ -1257,8 +1190,7 @@ versions; native mutations still use in-place volume-locked operations.
 
 PG masks confined to different sides of a network partition can rebalance
 independently. A spanning PG, including an unrestricted `all` mask, still waits
-for its required members. New quota credits and maintenance leases are scoped to
-the PG. Reconnection automatically imports completed PG chains and range history;
+for its required members. New quota credits are scoped to the PG. Reconnection automatically imports completed PG chains and range history;
 causal replay accepts delayed child-before-parent arrival without losing updates.
 Global account/catalog authority is unchanged: new global administrative decisions
 still require the committed cluster participants. Membership and cluster shutdown

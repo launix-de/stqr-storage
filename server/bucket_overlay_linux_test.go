@@ -93,15 +93,12 @@ func TestBucketNativeOverlayPHPCluster(t *testing.T) {
 	if status != 200 {
 		t.Fatal(status)
 	}
-	// READ-only handles legitimately persist lifetime pins in one managed
-	// coordination object. Physical WAL/allocator writes therefore cannot prove
-	// whether user data changed. Compare every other native address instead,
-	// including tombstones, payload bytes, lengths and compression metadata.
+	// Compare every native address, including tombstones, payload bytes,
+	// lengths and compression metadata. A readonly lower must not mutate.
 	type lowerObject struct {
 		info   volume.Info
 		digest [32]byte
 	}
-	lowerBucketID := baseBucket.ID()
 	snapshotLower := func() map[volume.Key]lowerObject {
 		t.Helper()
 		h, err := lowerServer.volumes[lowerVolume.VolumeID].store.Open(false)
@@ -130,15 +127,6 @@ func TestBucketNativeOverlayPHPCluster(t *testing.T) {
 					}
 					state.digest = sha256.Sum256(raw)
 				}
-				if record.Key == (volume.Key{Bucket: baseBucket.ID(), Object: volume.ObjectID(client.ObjectReferenceRootID())}) {
-					if record.Info.Deleted || len(raw) < 24 || !bytes.Equal(raw[4:20], lowerBucketID[:]) {
-						t.Fatal("invalid lower reference-root owner or state")
-					}
-					if _, err := decodeObjectReferences(raw, baseBucket.ID()); err != nil {
-						t.Fatal("invalid lower reference coordination", err)
-					}
-					continue // The only address allowed to change in this volume.
-				}
 				objects[record.Key] = state
 			}
 			last := page[len(page)-1].Key
@@ -163,7 +151,7 @@ func TestBucketNativeOverlayPHPCluster(t *testing.T) {
 		return dial(lowerHost.URL, reader.Name, "bucket-test-password", client.ID(baseBucket.ID()))
 	}
 	l1, l2, ol1, ol2 := readerConnection(), readerConnection(), readerConnection(), readerConnection()
-	for _, id := range []client.ObjectID{conf.ID, client.ObjectReferenceRootID()} {
+	for _, id := range []client.ObjectID{conf.ID, legacyReferenceRootID()} {
 		if _, err := l1.Put(ctx, id, []byte("forbidden"), client.PutOptions{}); !errors.Is(err, client.ErrUnauthorized) {
 			t.Fatal("READ-only account acquired direct WRITE", id, err)
 		}

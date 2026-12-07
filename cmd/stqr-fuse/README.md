@@ -21,8 +21,8 @@ Archive actions do not take a mountpoint. `-` means stdin/stdout. A password and
 input archive cannot both use stdin. Raw import infers a regular input file's
 size; streams require `--raw-size BYTES`. A missing named device is created;
 an existing device keeps its identity and must have exactly the input size.
-Raw transfers acquire the existing generic object lease, so competing clients
-must disconnect first. The server continues to treat all format data as opaque.
+Raw transfers use ordinary object operations. Stop or coordinate competing
+writers before a raw import or export. The server treats all format data as opaque.
 
 Tar extraction is incremental by default: equal type/size/mtime skips payload
 writes and newer same-type destination files are retained. This is a metadata

@@ -62,12 +62,12 @@ struct stqr_client {
  char bucket_selector[261];
     size_t authorization_len;
     unsigned port, timeout;
-    stqr_id bucket, runtime, lease, scope_client;
+    stqr_id bucket, runtime, scope_client;
     stqr_id node, cluster, process_boot, write_epoch;
     int write_epoch_resumed;
     stqr_u64 scope_sequence, scope_session, owner_sequence;
     stqr_request_owner completing_owner, failed_owner;
-    int status, accepted_references, nonblocking_owners;
+    int status, accepted_visibility, nonblocking_owners;
     stqr_u64 capabilities;
     stqr_update_handler update;
     void *update_arg;
@@ -84,19 +84,11 @@ struct stqr_client {
     struct sq_binding *retiring;
     unsigned retire_draining;
     unsigned channel_count;
-    struct sq_channel *lease_owner;
-    int lease_taken;
-    int lease_resumable;
-    int lease_acquiring;
-    int resume_owner; /* detached owner reconnect dial, not a lease holder */
     stqr_u64 channel_clock;
 };
-void stqr_set_accepted_references(stqr_client *c,int enabled) {
-    if(c)c->accepted_references=!!enabled;
-}
-static int references_accepted(stqr_client *c) {
-    stqr_u64 required=STQR_CAP_ACCEPTED_REFERENCES|STQR_CAP_OBJECT_REFERENCES|STQR_CAP_CONNECTION_SYNC|STQR_CAP_DURABILITY;
-    return c->accepted_references && (c->capabilities&required)==required;
+static int accepted_visibility_enabled(stqr_client *c) {
+    stqr_u64 required=STQR_CAP_CONNECTION_SYNC|STQR_CAP_DURABILITY;
+    return c->accepted_visibility && (c->capabilities&required)==required;
 }
 /* A filesystem's accepted session may regain live visibility after a restart
  * even when an older prefix has unknown persistence. Keep that uncertainty
@@ -107,7 +99,8 @@ static int unknown_blocks(stqr_client *);
 static int unknown_channel_pending(stqr_client *,struct sq_channel *);
 static void unknown_drop_all(stqr_client *);
 static int accepted_visibility_after_loss(stqr_client *c,unsigned op,int mutation) {
-    return references_accepted(c) && (op==0x121 || mutation>1) && unknown_visibility_allowed(c);
+    (void)op;
+    return accepted_visibility_enabled(c) && mutation>1 && unknown_visibility_allowed(c);
 }
 static void async_fail(stqr_client *, struct sq_channel *, int);
 static int async_channel_pending(stqr_client *, struct sq_channel *);
@@ -434,7 +427,7 @@ static int select_endpoint_mode(stqr_client *c,const char *endpoint,int connect)
         if (c->channel_count>=SQ_CHANNEL_LIMIT) {
             struct sq_channel *candidate;
             for (candidate=c->channels;candidate;candidate=candidate->next)
-                if (candidate!=original && candidate!=c->lease_owner && !candidate->reply_waiters && !candidate->pending.sequence && !candidate->detached.sequence && !candidate->lost && !async_channel_pending(c,candidate) && !unknown_channel_pending(c,candidate) && (!s || candidate->used<s->used)) s=candidate;
+                if (candidate!=original && !candidate->reply_waiters && !candidate->pending.sequence && !candidate->detached.sequence && !candidate->lost && !async_channel_pending(c,candidate) && !unknown_channel_pending(c,candidate) && (!s || candidate->used<s->used)) s=candidate;
             if (!s) { err=-ENOSPC; goto out; }
             /* A channel limit is backpressure, never permission to request
              * persistence. Retain dirty owners until an explicit caller fence. */
@@ -476,7 +469,7 @@ static void disconnect_channels(stqr_client *c) {
     if (notify && c->update) c->update(c->update_arg,NULL);
 }
 static int handshake(stqr_client *c) {
-    char key[25], expected[29], combined[61], bucket[261], lease[128] = {0}, token[33];
+    char key[25], expected[29], combined[61], bucket[261];
     char *request = NULL, *headers = NULL, *line, *next;
     stqr_u8 random[16], digest[20];
     size_t n = 0, capacity;
@@ -487,17 +480,12 @@ static int handshake(stqr_client *c) {
     if ((err = sq_hash(160, combined, strlen(combined), digest))) return err;
     base64(digest, 20, expected);
  if(zero(c->bucket.bytes,16)) memcpy(bucket,c->bucket_selector,strlen(c->bucket_selector)+1); else hex(c->bucket.bytes, 16, bucket);
-    if (!zero(c->lease.bytes, 16)) {
-        hex(c->lease.bytes, 16, token);
-        snprintf(lease, sizeof(lease), "X-STQR-Maintenance: %s\r\n%s", token,
-            c->lease_resumable && (c->resume_owner || (c->lease_owner && c->active == c->lease_owner)) ? "X-STQR-Lease-Owner: resume\r\n" : "");
-    }
     capacity = c->authorization_len + 2048;
     request = sq_alloc(capacity); headers = sq_alloc(16385);
     if (!request || !headers) { err = -ENOMEM; goto out; }
     n = (size_t)snprintf(request, capacity,
-        "GET /api/ws HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Protocol: stqr.v2\r\nAuthorization: Basic %s\r\nX-STQR-Bucket: %s\r\nX-STQR-Format: %s\r\n%s\r\n",
-        c->authority, key, c->authorization, bucket, c->format, lease);
+        "GET /api/ws HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Protocol: stqr.v2\r\nAuthorization: Basic %s\r\nX-STQR-Bucket: %s\r\nX-STQR-Format: %s\r\n\r\n",
+        c->authority, key, c->authorization, bucket, c->format);
     if (n >= capacity) { err = -E2BIG; goto out; }
     if ((err = sq_send(c->socket, request, n))) {
         if(err==SQ_SEND_NOT_SUBMITTED)err=-EINTR;
@@ -995,12 +983,9 @@ static int request_payload(stqr_client *c, unsigned op, struct buf *body, stqr_i
     stqr_u64 started = sq_now_ms();
     if(c && c->retiring){int failed=0;err=drain_retirements(c,&failed);if(err&&(failed||op==0x110||op==0x123))return err;}
     if (!c) return -EINVAL;
-    if (!c->socket && op != 1) {
-        if (!(c->capabilities & STQR_CAP_RESUMABLE_LEASE)) return -ENOTCONN;
-        err = reconnect_active(c);
-        if (err) return err;
-    }
+    if (!c->socket && op != 1) return -ENOTCONN;
     if (!c->socket) return -ENOTCONN;
+    if (mutation>1)c->accepted_visibility=1;
     if (mutation && any_lost(c) && !accepted_visibility_after_loss(c,op,mutation)) return -ESTALE;
     if (body->err) return body->err;
     if (zero(id.bytes,16)) { if (mutation) return -EINVAL; if ((err=stqr_request_id(&id))) return err; }
@@ -1010,18 +995,14 @@ static int request_payload(stqr_client *c, unsigned op, struct buf *body, stqr_i
         if(mutation && any_lost(c) && !accepted_visibility_after_loss(c,op,mutation))return -ESTALE;
         if (mutation>1 && !(c->capabilities&STQR_CAP_DURABILITY)) return -EOPNOTSUPP;
         if (payload && mutation>1 && !(c->capabilities&STQR_CAP_ACCEPTED_STREAMS)) return -EOPNOTSUPP;
-        if (op==0x121 && c->accepted_references && !references_accepted(c)) return -EOPNOTSUPP;
         if (payload && (c->capabilities & STQR_CAP_DIGEST_TRAILER)) {
             err=trailer_upload_header(&trailer_body,body,size);
             if (err) {drop(&trailer_body);return err;}
             wire_body=&trailer_body;
         }
         c->status=0; c->redirect[0]=0;
-        c->query_valid=((op>=0x100 && op<=0x110) || op==0x121 || op==0x123) && body->n>=80;
+        c->query_valid=((op>=0x100 && op<=0x110) || op==0x123) && body->n>=80;
         if (c->query_valid) memcpy(c->query.bytes,body->p+16,32);
-        if(op==0x121 && references_accepted(c)) {
-            put(&wrapped,body->p,body->n);number(&wrapped,1,1);wire_body=&wrapped;
-        }
         if (mutation>1 && (c->capabilities & STQR_CAP_DURABILITY)) {
             if (body->n<80) {drop(&trailer_body);return -EINVAL;}
             put(&wrapped,wire_body->p,80); number(&wrapped,op,2); put(&wrapped,wire_body->p+80,wire_body->n-80);
@@ -1069,7 +1050,7 @@ static int request_payload(stqr_client *c, unsigned op, struct buf *body, stqr_i
             broken_error(c,err);
             /* Reads may be retried under the original ID. A submitted write
              * remains uncertain; reconnect must never erase its fence error. */
-            if (!mutation && op != 1 && (c->capabilities & STQR_CAP_RESUMABLE_LEASE) && err!=-EPROTO && err!=-EBADMSG && sq_now_ms()-started < c->timeout) {
+            if (!mutation && op != 1 && err!=-EPROTO && err!=-EBADMSG && sq_now_ms()-started < c->timeout) {
                 err = sq_pause(50);
                 if (!err) err = reconnect_active(c);
                 if (!err) {
@@ -1089,7 +1070,6 @@ static int request(stqr_client *c, unsigned op, struct buf *body, stqr_id id, in
     return request_payload(c,op,body,id,mutation,result,s,NULL,0,NULL);
 }
 static int connect_active_once(stqr_client *c) {
-    if (c && c->lease_taken && !c->lease_resumable && c->active == c->lease_owner) return -ESTALE;
     struct buf body = {0}, result = {0}; stqr_id id = {{0}}; int err;
     if (!c) return -EINVAL;
     stqr_id previous_node=c->node, previous_cluster=c->cluster;
@@ -1097,19 +1077,10 @@ static int connect_active_once(stqr_client *c) {
     broken(c); c->status = 0;
     err = sq_connect(&c->socket, c->host, c->port, c->timeout);
     if (!err) err = handshake(c);
-    if (err && c->status==403 && c->lease_acquiring) {
-        /* Acquisition may not have reached the server. Try an ordinary
-         * upgrade once; it is rejected if any exclusive grant fences us. */
-        stqr_id token=c->lease;
-        broken(c);c->status=0;memset(&c->lease,0,sizeof(c->lease));
-        err=sq_connect(&c->socket,c->host,c->port,c->timeout);
-        if(!err)err=handshake(c);
-        c->lease=token;
-    }
     if (err) { broken(c); return err; }
     c->status = 0;
     memset(&c->process_boot,0,sizeof(c->process_boot));memset(&c->write_epoch,0,sizeof(c->write_epoch));c->write_epoch_resumed=0;
-    number(&body, 2, 2); number(&body, 2, 2); number(&body, STQR_CAP_DURABILITY|STQR_CAP_OBJECT_REFERENCES|STQR_CAP_CONNECTION_SYNC|STQR_CAP_ACCEPTED_REFERENCES|STQR_CAP_ACCEPTED_STREAMS|STQR_CAP_ORDERED_MUTATION_PUSH|STQR_CAP_RESTART_RECONCILIATION|STQR_CAP_RESUMABLE_LEASE|STQR_CAP_DIGEST_TRAILER, 8); blob(&body, "stqr-c", 6);
+    number(&body, 2, 2); number(&body, 2, 2); number(&body, STQR_CAP_DURABILITY|STQR_CAP_CONNECTION_SYNC|STQR_CAP_ACCEPTED_STREAMS|STQR_CAP_ORDERED_MUTATION_PUSH|STQR_CAP_RESTART_RECONCILIATION|STQR_CAP_DIGEST_TRAILER, 8); blob(&body, "stqr-c", 6);
     err = request(c, 1, &body, id, 0, &result, NULL);
     if (!err) {
         if (readnum(&result, 2) != 2) result.err = -EPROTO;
@@ -1119,7 +1090,6 @@ static int connect_active_once(stqr_client *c) {
         if(cluster)memcpy(c->cluster.bytes,cluster,16);
         err=done(&result);
         if(!err && ((!zero(previous_node.bytes,16) && memcmp(previous_node.bytes,c->node.bytes,16)) || (!zero(previous_cluster.bytes,16) && memcmp(previous_cluster.bytes,c->cluster.bytes,16))))err=-ESTALE;
-        if(!err && c->lease_resumable && !(c->capabilities&STQR_CAP_RESUMABLE_LEASE))err=-ESTALE;
         if(!err&&(c->capabilities&STQR_CAP_RESTART_RECONCILIATION)&&(zero(c->process_boot.bytes,16)||zero(c->write_epoch.bytes,16)))err=-EPROTO;
         if(!(c->capabilities&STQR_CAP_RESTART_RECONCILIATION)){memset(&c->process_boot,0,sizeof(c->process_boot));memset(&c->write_epoch,0,sizeof(c->write_epoch));c->write_epoch_resumed=0;}
     }
@@ -1153,7 +1123,6 @@ static int reconnect_active(stqr_client *c) {
         err=connect_active_once(c);
         c->timeout=budget;
         if(!err)return 0;
-        if(c->status!=503 && !(c->capabilities&STQR_CAP_RESUMABLE_LEASE))return err;
         if(c->status && c->status!=503)return err;
         if(err!=-ECONNRESET && err!=-ECONNREFUSED && err!=-ETIMEDOUT && err!=-EPIPE && err!=-ENOTCONN && err!=-EHOSTUNREACH && err!=-ENETUNREACH && c->status!=503)return err;
         elapsed=sq_now_ms()-started;
@@ -1165,10 +1134,8 @@ static int reconnect_active(stqr_client *c) {
     }
 }
 int stqr_reconnect(stqr_client *c) {
-    if (c && c->lease_taken && !c->lease_resumable) return -ESTALE;
     if (!c) return -EINVAL;
     disconnect_channels(c);
-    if (c->lease_resumable && c->lease_owner) load_channel(c,c->lease_owner);
     return reconnect_active(c);
 }
 static int dial_bucket(stqr_client **out, const char *url, const char *user, const char *password, stqr_id bucket, const char *selector, const char *format, unsigned timeout) {
@@ -1221,12 +1188,6 @@ int stqr_bucket_id(const stqr_client *c,stqr_id *out) {
 void stqr_close(stqr_client *c) {
     if (!c) return;
     c->closing=1;async_sync_cancel_all(c,-ECONNRESET);
-    if (c->lease_taken && c->lease_resumable) {
-        unsigned timeout=c->timeout;
-        if(c->timeout>5000)c->timeout=5000;
-        (void)stqr_object_lease_end(c);
-        c->timeout=timeout;
-    }
     disconnect_channels(c);
     unknown_drop_all(c);
     if(!c->channels)prefix_drop(c->detached_extra);
@@ -1284,7 +1245,6 @@ int stqr_owner_reconnect_begin(stqr_client *c,const stqr_request_owner *ticket,s
     if(!(s=owner_channel(c,ticket)))return -ESTALE;
     save_channel(c);
     if(s->socket)return 0;
-    if(c->lease_taken && !c->lease_resumable)return -ESTALE;
     if(c->scope_sequence==~(stqr_u64)0)return -EOVERFLOW;
     p=sq_alloc(sizeof(*p));d=sq_alloc(sizeof(*d));
     if(!p||!d){sq_free(p);sq_free(d);return -ENOMEM;}
@@ -1294,8 +1254,7 @@ int stqr_owner_reconnect_begin(stqr_client *c,const stqr_request_owner *ticket,s
     if(d->authorization_len)memcpy(d->authorization,c->authorization,d->authorization_len);
     memcpy(d->host,s->host,sizeof(d->host));memcpy(d->authority,s->authority,sizeof(d->authority));d->port=s->port;
     memcpy(d->format,c->format,sizeof(d->format));memcpy(d->bucket_selector,c->bucket_selector,sizeof(d->bucket_selector));
-    d->bucket=c->bucket;d->timeout=c->timeout;d->accepted_references=c->accepted_references;
-    d->lease=c->lease;d->lease_resumable=c->lease_resumable;d->resume_owner=s==c->lease_owner;
+    d->bucket=c->bucket;d->timeout=c->timeout;d->accepted_visibility=c->accepted_visibility;
     d->node=s->node;d->cluster=c->cluster;
     /* The private dial inherits this owner's negotiated retry policy even
      * before its first replacement HELLO can be received. */
@@ -1333,110 +1292,6 @@ int stqr_owner_reconnect_finish(stqr_client *c,stqr_owner_reconnect *p) {
     if(err)async_sync_reconnect_failure(c,owner_channel(c,&p->ticket),err);
     stqr_owner_reconnect_cancel(p);
     if(!err&&installed&&c->readable)c->readable(c->readable_arg);
-    return err;
-}
-static int object_reference(stqr_client *c, stqr_object_id target, stqr_id token, unsigned action)
-{
-    static const char domain[] = "STQR object references v1";
-    stqr_object_id root;
-    stqr_id request_id;
-    struct buf body = {0}, result = {0};
-    int err;
-    if (!c)
-        return -ENOTCONN;
-    if (zero(token.bytes, sizeof(token.bytes)))
-        return -EINVAL;
-    err = sq_hash(256, domain, sizeof(domain) - 1, root.bytes);
-    if (err)
-        return err;
-    err = stqr_request_id(&request_id);
-    if (err)
-        return err;
-    reference(c, &body, root);
-    /* Capabilities belong to the mapped owner socket selected above, not an
-     * unrelated active owner (or an unnegotiated closed route slot). */
-    if (body.err) {
-        err = body.err;
-        goto out;
-    }
-    if (!c->socket) {
-        err = -ENOTCONN;
-        goto out;
-    }
-    if (!(c->capabilities & STQR_CAP_OBJECT_REFERENCES) ||
-        (c->accepted_references && !references_accepted(c))) {
-        err = -EOPNOTSUPP;
-        goto out;
-    }
-    put(&body, target.bytes, sizeof(target.bytes));
-    number(&body, action, 1);
-    put(&body, token.bytes, sizeof(token.bytes));
-    err = request(c, 0x121, &body, request_id, 1, &result, NULL);
-    if (!err) {
-        if (readnum(&result, 1) != 1)
-            result.err = -EPROTO;
-        err = done(&result);
-    }
-out:
-    drop(&body);
-    drop(&result);
-    return err;
-}
-int stqr_object_pin(stqr_client *c, stqr_object_id target, stqr_id token) { return object_reference(c,target,token,0); }
-int stqr_object_unpin(stqr_client *c, stqr_object_id target, stqr_id token) { return object_reference(c,target,token,1); }
-int stqr_object_claim(stqr_client *c, stqr_object_id target, stqr_id token) { return object_reference(c,target,token,2); }
-int stqr_object_release_claim(stqr_client *c, stqr_object_id target, stqr_id token) { return object_reference(c,target,token,3); }
-int stqr_object_pin_dependency(stqr_client *c, stqr_object_id target, stqr_id token) { return object_reference(c,target,token,4); }
-int stqr_object_unpin_dependency(stqr_client *c, stqr_object_id target, stqr_id token) { return object_reference(c,target,token,5); }
-int stqr_object_lease(stqr_client *c, int readonly) {
-    struct buf b = {0}, r = {0}; stqr_id id, resume_token={{0}}; int err;
-    if (!c || !c->socket) return -ENOTCONN;
-    if (c->lease_taken || c->channel_count > 1) return -EBUSY;
-    err = ensure_channel(c); if (err) return err;
-    err = stqr_request_id(&id); if (err) return err;
-    if(c->capabilities & STQR_CAP_RESUMABLE_LEASE){err=stqr_request_id(&resume_token);if(err)return err;}
-    reference(c, &b, (stqr_object_id){{0}}); number(&b, !!readonly, 1);
-    int resumable=!!(c->capabilities & STQR_CAP_RESUMABLE_LEASE);
-    if (resumable) {
-        number(&b,1,1);put(&b,resume_token.bytes,16);c->lease=resume_token;c->lease_owner=c->active;
-        c->lease_taken=c->lease_resumable=c->lease_acquiring=1;
-    }
-    err = request(c, 0x11c, &b, id, 0, &r, NULL);
-    if (!err && r.n) {
-        const stqr_u8 *token;
-        if (readnum(&r, 1) != 1) r.err = -EPROTO;
-        token = take(&r, 16);
-        if (token && resumable && memcmp(token,resume_token.bytes,16)) r.err=-EPROTO;
-        if (token && !r.err) memcpy(c->lease.bytes, token, 16);
-        err = done(&r);
-        if (!err && zero(c->lease.bytes, 16)) err = -EPROTO;
-    }
-    else if (!err && resumable) err=-EPROTO;
-    if (!err) { c->lease_taken = 1; c->lease_owner = c->active; c->lease_resumable = !zero(c->lease.bytes,16) && !!(c->capabilities & STQR_CAP_RESUMABLE_LEASE); }
-    if (err && resumable) {
-        unsigned timeout=c->timeout;
-        broken(c);if(c->timeout>5000)c->timeout=5000;
-        (void)stqr_object_lease_end(c);c->timeout=timeout;
-    }
-    c->lease_acquiring=0;
-    drop(&b); drop(&r); return err;
-}
-int stqr_object_lease_end(stqr_client *c) {
-    struct buf b={0},r={0};stqr_id id;int err;
-    if(!c)return -EINVAL;
-    if(!c->lease_taken)return 0;
-    save_channel(c);
-    if(c->lease_owner)load_channel(c,c->lease_owner);
-    if(!c->socket && (err=reconnect_active(c)))return err;
-    if((err=stqr_request_id(&id)))return err;
-    put(&b,c->bucket.bytes,16);
-    for(unsigned i=0;i<8;i++)number(&b,0,8);
-    err=request(c,0x11d,&b,id,0,&r,NULL);
-    drop(&b);drop(&r);
-    if(!err){
-        c->lease_taken=c->lease_resumable=0;c->lease_owner=NULL;
-        memset(&c->lease,0,sizeof(c->lease));disconnect_channels(c);
-    }
     return err;
 }
 static int options(struct buf *b, const stqr_options *o) {
@@ -1841,7 +1696,6 @@ int stqr_sync(stqr_client *c) {
          * the next explicit barrier must obtain proof for the old prefixes. */
         for(s=c->channels;s;s=s->next) {
             if(s->socket)continue;
-            if(!(s->capabilities&STQR_CAP_RESUMABLE_LEASE)){result=-ENOTCONN;break;}
             stqr_u64 elapsed=sq_now_ms()-started;
             if(elapsed>=budget){result=-ETIMEDOUT;break;}
             c->timeout=budget-(unsigned)elapsed;
@@ -1921,7 +1775,6 @@ static int fence_capture_owner(stqr_fence *f, const stqr_client *source,
         if (!strcmp(f->entries[i].client->authority,authority) &&
             (!f->entries[i].active || !memcmp(f->entries[i].target.boot.bytes,target.boot.bytes,16)) &&
             !memcmp(f->entries[i].client->bucket.bytes,source->bucket.bytes,16) &&
-            !memcmp(f->entries[i].client->lease.bytes,source->lease.bytes,16) &&
             f->entries[i].client->authorization_len==source->authorization_len &&
             (!source->authorization_len || !memcmp(f->entries[i].client->authorization,source->authorization,source->authorization_len))) {
             e=&f->entries[i]; break;
@@ -1942,10 +1795,6 @@ static int fence_capture_owner(stqr_fence *f, const stqr_client *source,
         memcpy(e->client->authority,authority,sizeof(e->client->authority));
         e->client->port=port; e->client->timeout=source->timeout;
         e->client->bucket=source->bucket;
-        /* Independent fences join the existing lease without owning it. A
-         * stale cached session must never cross a lease-token boundary. */
-        e->client->lease=source->lease;
-        e->client->lease_resumable=source->lease_resumable;
         e->client->capabilities=source->capabilities;
         memcpy(e->client->format,source->format,sizeof(e->client->format));
         e->client->authorization=sq_alloc(source->authorization_len+1);

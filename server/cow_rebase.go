@@ -89,34 +89,32 @@ func (s *Server) cowRebaseStep(ctx context.Context, bucket volume.ID, g *cowTopo
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
-		if !bucketLocalReferenceRoot(object) {
-			var source *cowSnapshot
-			for _, child := range plan.children {
-				own, err := metadata.capture(ctx, child, object)
+		var source *cowSnapshot
+		for _, child := range plan.children {
+			own, err := metadata.capture(ctx, child, object)
+			if err != nil {
+				source.close()
+				return false, err
+			}
+			if own != nil {
+				own.close()
+				continue
+			}
+			if source == nil {
+				source, err = store.capture(ctx, bucket, object)
 				if err != nil {
-					source.close()
 					return false, err
-				}
-				if own != nil {
-					own.close()
-					continue
 				}
 				if source == nil {
-					source, err = store.capture(ctx, bucket, object)
-					if err != nil {
-						return false, err
-					}
-					if source == nil {
-						break // A physical shadow is not an authoritative delta.
-					}
-				}
-				if err := store.materialize(ctx, child, object, source); err != nil {
-					source.close()
-					return false, err
+					break // A physical shadow is not an authoritative delta.
 				}
 			}
-			source.close()
+			if err := store.materialize(ctx, child, object, source); err != nil {
+				source.close()
+				return false, err
+			}
 		}
+		source.close()
 		next := object
 		progress.after = &next
 		s.cow.mu.Lock()
@@ -189,9 +187,6 @@ func (s *Server) verifyCowRebase(ctx context.Context, bucket volume.ID, plan cow
 			return err
 		}
 		for _, object := range ids {
-			if bucketLocalReferenceRoot(object) {
-				continue
-			}
 			source, err := metadata.capture(ctx, bucket, object)
 			if err != nil {
 				return err
@@ -287,8 +282,7 @@ func (s *Server) publishCowRebase(bucket volume.ID, proof [32]byte, plan cowReba
 		}
 		changes[plan.parent] = parent
 	}
-	before := s.bucketSnapshots()
-	after := slices.Clone(before)
+	after := slices.Clone(s.bucketSnapshots())
 	for i, d := range after {
 		id, _ := bucketID(d.ID)
 		if replacement, ok := changes[id]; ok {
@@ -296,9 +290,6 @@ func (s *Server) publishCowRebase(bucket volume.ID, proof [32]byte, plan cowReba
 		}
 	}
 	if _, err := cowGraphDescriptions(after); err != nil {
-		return err
-	}
-	if err := validateNewCloneReferenceEvidence(before, after); err != nil {
 		return err
 	}
 	batch := make([]BucketDescription, 0, len(changes))

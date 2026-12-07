@@ -17,19 +17,6 @@ type fsckMemory struct {
 	deletedBytes uint64
 }
 
-// This test backend is used only where callers explicitly declare all mounts
-// offline, matching the native collector's exclusive-maintenance requirement.
-func (m *fsckMemory) ResetAbandonedObjectReferences(ctx context.Context) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.references = nil
-	m.claims = nil
-	return nil
-}
-
 func (m *fsckMemory) scanFilesystemObjects(ctx context.Context, after *ObjectID, limit uint32) ([]fsCheckObject, *ObjectID, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err

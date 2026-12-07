@@ -239,6 +239,15 @@ func TestBucketConfigurationAndAsynchronousDeletion(t *testing.T) {
 	if info, err := c.Stat(ctx, oid); err != nil || info.Compression != 1 {
 		t.Fatal("recompression not applied", info, err)
 	}
+	quota := b.Describe()
+	quota.Policy.Version++
+	quota.Policy.Limits = BucketLimits{Accounting: "logical", Absolute: 1 << 20}
+	quotaBody := client.Encoder{B: bucketPolicyBody(t, &Bucket{description: quota})}
+	quotaBody.U64(quota.Policy.Version - 1)
+	_, status, _ = adminBucketMessage(t, s, client.BucketSetPolicy, quotaBody.B)
+	if status != 200 || b.Describe().DesiredPolicy != nil || b.Describe().Policy.Limits != quota.Policy.Limits {
+		t.Fatal("quota-only policy edit started a rebuild", status, b.Describe())
+	}
 	op, err := s.operation(configOp.ID.String())
 	if err != nil || op.State != "fulfilled" {
 		t.Fatal(op, err)

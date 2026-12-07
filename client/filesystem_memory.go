@@ -11,126 +11,10 @@ import (
 // MemoryFilesystemStore is an explicitly volatile backend for dry filesystem
 // development. It implements local object access, not a network connection.
 // All handles sharing this instance share atomic byte comparisons and object data.
-// Ordinary CAS/PUT_RANGE always inspect and update the current bytes. Reference
-// state is bounded by open holders and outstanding claims, with no retry history.
+// Ordinary CAS/PUT_RANGE always inspect and update the current bytes.
 type MemoryFilesystemStore struct {
-	mu           sync.RWMutex
-	objects      map[ObjectID]fsMemoryObject
-	references   map[ObjectID]map[ID]bool
-	claims       map[ObjectID]ID
-	dependencies map[ObjectID]map[ID]bool
-}
-
-func (m *MemoryFilesystemStore) PinObject(ctx context.Context, id ObjectID, token ID) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if token == (ID{}) {
-		return ErrRange
-	}
-	if m.claims[id] != (ID{}) {
-		return ErrWouldBlock
-	}
-	if m.references == nil {
-		m.references = make(map[ObjectID]map[ID]bool)
-	}
-	if m.references[id] == nil {
-		m.references[id] = make(map[ID]bool)
-	}
-	m.references[id][token] = true
-	return nil
-}
-
-func (m *MemoryFilesystemStore) UnpinObject(ctx context.Context, id ObjectID, token ID) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	delete(m.references[id], token)
-	if len(m.references[id]) == 0 {
-		delete(m.references, id)
-	}
-	return nil
-}
-
-func (m *MemoryFilesystemStore) ClaimObjectRetirement(ctx context.Context, id ObjectID, token ID) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if token == (ID{}) {
-		return ErrRange
-	}
-	if prior := m.claims[id]; prior != (ID{}) && prior != token || len(m.references[id]) != 0 || len(m.dependencies[id]) != 0 {
-		return ErrWouldBlock
-	}
-	if m.claims == nil {
-		m.claims = make(map[ObjectID]ID)
-	}
-	m.claims[id] = token
-	return nil
-}
-
-func (m *MemoryFilesystemStore) PinObjectDependency(ctx context.Context, id ObjectID, token ID) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if token == (ID{}) {
-		return ErrRange
-	}
-	if m.claims[id] != (ID{}) {
-		return ErrWouldBlock
-	}
-	if m.dependencies == nil {
-		m.dependencies = map[ObjectID]map[ID]bool{}
-	}
-	if m.dependencies[id] == nil {
-		m.dependencies[id] = map[ID]bool{}
-	}
-	m.dependencies[id][token] = true
-	return nil
-}
-func (m *MemoryFilesystemStore) UnpinObjectDependency(ctx context.Context, id ObjectID, token ID) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	delete(m.dependencies[id], token)
-	if len(m.dependencies[id]) == 0 {
-		delete(m.dependencies, id)
-	}
-	return nil
-}
-func (m *MemoryFilesystemStore) ReadObjectDependencies(ctx context.Context) ([]ObjectID, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	out := make([]ObjectID, 0, len(m.dependencies))
-	for id := range m.dependencies {
-		out = append(out, id)
-	}
-	return out, nil
-}
-
-func (m *MemoryFilesystemStore) ReleaseObjectRetirement(ctx context.Context, id ObjectID, token ID) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.claims[id] == token {
-		delete(m.claims, id)
-	}
-	return nil
+	mu      sync.RWMutex
+	objects map[ObjectID]fsMemoryObject
 }
 
 type fsMemoryObject struct {
@@ -173,7 +57,7 @@ func (m *MemoryFilesystemStore) CAS(ctx context.Context, id ObjectID, offset uin
 	if err := ctx.Err(); err != nil {
 		return ObjectInfo{}, err
 	}
-	if opt.Scope != CASObject || offset != 0 || len(replacement) > FSObjectSize {
+	if opt.Scope > CASObject || opt.Scope == CASObject && offset != 0 || opt.Scope == CASRange && len(expected) != len(replacement) || len(replacement) > FSObjectSize {
 		return ObjectInfo{}, errors.New("client: unsupported dry filesystem CAS")
 	}
 	m.mu.Lock()
@@ -185,10 +69,20 @@ func (m *MemoryFilesystemStore) CAS(ctx context.Context, id ObjectID, offset uin
 	if (opt.Absent && exists) || (!exists && !opt.Absent) || (opt.ExpectedLength != nil && *opt.ExpectedLength != uint64(len(old.data))) {
 		return ObjectInfo{}, ErrPrecondition
 	}
-	if !opt.Absent && !bytes.Equal(expected, old.data) {
-		return ObjectInfo{}, ErrPrecondition
+	var next []byte
+	if opt.Scope == CASRange {
+		if !exists || offset > uint64(len(old.data)) || uint64(len(expected)) > uint64(len(old.data))-offset || !bytes.Equal(expected, old.data[offset:offset+uint64(len(expected))]) {
+			return ObjectInfo{}, ErrPrecondition
+		}
+		next = append([]byte(nil), old.data...)
+		copy(next[offset:], replacement)
+	} else {
+		if !opt.Absent && !bytes.Equal(expected, old.data) {
+			return ObjectInfo{}, ErrPrecondition
+		}
+		next = append([]byte(nil), replacement...)
 	}
-	o := fsMemoryObject{data: append([]byte(nil), replacement...)}
+	o := fsMemoryObject{data: next}
 	m.objects[id] = o
 	info := ObjectInfo{Length: uint64(len(o.data))}
 	return info, nil
@@ -234,13 +128,6 @@ func (m *MemoryFilesystemStore) PutRange(ctx context.Context, id ObjectID, offse
 	m.objects[id] = next
 	info := ObjectInfo{Length: uint64(len(body))}
 	return info, nil
-}
-
-func (m *MemoryFilesystemStore) ObjectReferencesSupported() bool { return true }
-
-// The volatile memory backend has no bucket-COW clone operation.
-func (m *MemoryFilesystemStore) CanReclaimDependencies(ctx context.Context) (bool, error) {
-	return true, ctx.Err()
 }
 
 func (m *MemoryFilesystemStore) Delete(ctx context.Context, id ObjectID, opt DeleteOptions) error {

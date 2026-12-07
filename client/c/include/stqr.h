@@ -75,13 +75,6 @@ int stqr_owner_reconnect_finish(stqr_client *,stqr_owner_reconnect *);
 void stqr_owner_reconnect_cancel(stqr_owner_reconnect *);
 
 int stqr_status(const stqr_client *client);
-/* Exclusive opaque-object bucket lease. Call on a fresh dedicated client before
- * accessing other owners. Retained owner sessions carry the lease token; close
- * releases it. Negotiated resumable leases reconnect with the same token;
- * legacy leases still return -ESTALE after loss of their owner session. */
-int stqr_object_lease(stqr_client *, int readonly);
-/* Explicit release without a persistence fence; failure retains the token. */
-int stqr_object_lease_end(stqr_client *);
 /* A failed, possibly sent mutation returns -EINPROGRESS. Reconnect and retry
  * with identical arguments and the same caller-owned request_id. No blind retry.
  */
@@ -99,12 +92,7 @@ void stqr_free(void *data);
 #define STQR_CAP_ACCEPTED_STREAMS (1U << 21)
 #define STQR_CAP_ORDERED_MUTATION_PUSH (1U << 22)
 #define STQR_CAP_RESTART_RECONCILIATION (1U << 23)
-#define STQR_CAP_RESUMABLE_LEASE (1U << 24)
 #define STQR_CAP_DIGEST_TRAILER (1U << 25)
-#define STQR_CAP_ACCEPTED_REFERENCES 1048576U
-/* Filesystem-only opt-in; defaults to durable references. Persists across
- * owner routing/reconnect; unsupported accepted-reference peers reject it. */
-void stqr_set_accepted_references(stqr_client *, int enabled);
 typedef void (*stqr_completion)(void *arg, int error, int status,
                                 void *data, size_t length, const stqr_info *info);
 /* Generic metadata operations on bucket objects. Outputs are assigned only
@@ -165,7 +153,6 @@ int stqr_put_result_async(stqr_client *, stqr_object_id, const void *, size_t, c
 int stqr_put_range_result_async(stqr_client *, stqr_object_id, stqr_u64, const void *, size_t, const stqr_options *, stqr_completion, void *);
 int stqr_put_range_async(stqr_client *, stqr_object_id, stqr_u64,
                          const void *, size_t, const stqr_options *);
-int stqr_object_reference_async(stqr_client *, stqr_object_id, stqr_id token, unsigned action, stqr_completion, void *);
 int stqr_delete_async(stqr_client *, stqr_object_id, const stqr_options *, stqr_completion, void *);
 int stqr_unsubscribe_async(stqr_client *, stqr_id subscription, stqr_completion, void *);
 int stqr_subscribe_async(stqr_client *, stqr_object_id, stqr_id subscription,
@@ -214,27 +201,7 @@ int stqr_cas(stqr_client *, stqr_object_id, unsigned scope, stqr_u64 offset,
              const void *expected, size_t expected_len,
              const void *replacement, size_t replacement_len,
              const stqr_options *, stqr_info *);
-/* Bucket-local references are durable by default. With the explicit filesystem
- * accepted-reference mode, completion confirms visibility; stqr_sync is the
- * persistence boundary, including intents and dependency pins. Unsupported
- * accepted-reference peers reject instead of silently making ordinary ops durable.
- * Generate a nonzero token with
- * stqr_request_id and preserve it through retries, reconnect and restart.
- * All four coordination actions need READ. Claims do not grant WRITE/DELETE;
- * subsequent object operations retain their own permission checks. Busy is -EBUSY.
- * Pins may name absent objects and survive connection close; abandoned pins
- * require exclusive offline collection, never an expiry-based unsafe reclaim.
- */
-int stqr_object_pin(stqr_client *, stqr_object_id, stqr_id token);
-int stqr_object_unpin(stqr_client *, stqr_object_id, stqr_id token);
-int stqr_object_claim(stqr_client *, stqr_object_id, stqr_id token);
-int stqr_object_release_claim(stqr_client *, stqr_object_id, stqr_id token);
-/* Persistent dependency pins are distinct from open-handle pins. Offline
- * filesystem recovery must preserve their target graphs, including snapshots. */
-int stqr_object_pin_dependency(stqr_client *, stqr_object_id, stqr_id token);
-int stqr_object_unpin_dependency(stqr_client *, stqr_object_id, stqr_id token);
 #define STQR_CAP_DURABILITY 8192U
-#define STQR_CAP_OBJECT_REFERENCES 262144U
 typedef struct { stqr_id boot; stqr_u64 sequence; } stqr_commit_mark;
 /* Mark observation includes reads and subscription updates, preserving causal
  * dependencies. Close is not a durability barrier. Marks survive reconnect;

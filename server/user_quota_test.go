@@ -535,7 +535,7 @@ func TestUserQuotaPhysicalOnlyTicketCannotBypassFiniteBudget(t *testing.T) {
 	s := testServer(t)
 	p := prefixTestUser(t, s, "finite-ticket", 1)
 	b := prefixCreate(t, s, p, "finite-ticket-data")
-	key := volume.Key{Bucket: b.ID(), Object: volume.ObjectID(client.ObjectReferenceRootID())}
+	key := volume.Key{Bucket: b.ID(), Object: volume.ObjectID(legacyReferenceRootID())}
 	_, err := s.reserveMutationQuota(b, b.Describe(), volume.ID{1}, key, 0x0102, 0, 100, volume.Info{}, false, parallelOpts(), mutationPhysicalOnlyQuota)
 	var retry *exclusiveMutationRetry
 	if !errors.As(err, &retry) {

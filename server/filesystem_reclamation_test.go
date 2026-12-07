@@ -4,7 +4,6 @@ package server
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"errors"
 	"net/http/httptest"
 	"testing"
@@ -131,10 +130,9 @@ func TestTicket32FilesystemPhysicalReclamation(t *testing.T) {
 	}
 	closeMount(c)
 	final := collect()
-	// Both operational roots survive collection: the namespace and its valid
-	// empty orphan queue. Prove their identities and exact footprint rather
-	// than treating an arbitrary second retained object as acceptable.
-	if final.Objects != 2 || collected.Reachable != 2 || final.DataPhysical >= baseline.DataPhysical {
+	// The namespace root is the only retained object. Orphan ownership is RAM
+	// state in the unlinking mount; fsck sweeps any old shared STOL queue.
+	if final.Objects != 1 || collected.Reachable != 1 || final.DataPhysical >= baseline.DataPhysical {
 		t.Fatalf("unlinked file payload retained: stats=%+v collection=%+v", final, collected)
 	}
 	c = dial()
@@ -142,18 +140,8 @@ func TestTicket32FilesystemPhysicalReclamation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	queueID := client.ObjectID(sha256.Sum256([]byte("STQR filesystem orphans v1")))
-	emptyQueue := []byte{'S', 'T', 'O', 'L', 1, 0, 0, 0, 0, 0}
-	queueInfo, err := f.Stat(ctx, queueID)
-	if err != nil || queueInfo.Size != uint64(len(emptyQueue)) {
-		t.Fatal("retained operational queue is not a valid empty file", queueInfo, err)
-	}
-	queueBody := make([]byte, len(emptyQueue))
-	if n, err := f.ReadAt(ctx, queueID, queueBody, 0); err != nil || n != len(queueBody) || !bytes.Equal(queueBody, emptyQueue) {
-		t.Fatalf("retained orphan queue contents: %x length=%d err=%v", queueBody, n, err)
-	}
 	var rootBytes uint64
-	for _, id := range []client.ObjectID{client.FilesystemRootID(), queueID} {
+	for _, id := range []client.ObjectID{client.FilesystemRootID()} {
 		raw, _, err := c.Get(ctx, id)
 		if err != nil {
 			t.Fatal("retained operational root missing", id, err)

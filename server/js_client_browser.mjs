@@ -51,9 +51,6 @@ try {
             read.data.length !== data.length
           )
             throw Error("Browser native data mismatch");
-          const token = newID();
-          await c.pinObject(id, token);
-          await c.unpinObject(id, token);
           await c.delete(id);
           if (routing === "gateway") window.tunnelClient = c;
           else await c.close();

@@ -17,7 +17,6 @@ const ZERO = "0".repeat(32),
   CHUNK = 1 << 20;
 // Only the negotiated resumable grant carries a client-chosen token and a
 // stable logical request identity; this marker is not a general mutation option.
-const replayResumableGrant = Symbol("replayResumableGrant");
 export const CAPABILITY_DIGEST_TRAILER = 1n << 25n;
 export const OP = Object.freeze({
   HELLO: 1,
@@ -39,16 +38,11 @@ export const OP = Object.freeze({
   UPDATE: 0x112,
   MOVED: 0x113,
   ACK: 0x114,
-  MAINTENANCE: 0x115,
-  SCAN: 0x116,
   LIST: 0x117,
   ACCEPTED: 0x118,
   SYNC: 0x119,
   DURABLE: 0x11a,
   SPACE: 0x11b,
-  LEASE: 0x11c,
-  END_LEASE: 0x11d,
-  REFERENCE: 0x121,
   CONNECTION_SYNC: 0x122,
 });
 export class StatusError extends Error {
@@ -530,7 +524,6 @@ export class Client {
     this.closed = false;
     this.runtime = ZERO;
     this.cluster = null;
-    this.lease = null;
     this.life = new AbortController();
     if (
       typeof bucket !== "string" ||
@@ -593,7 +586,7 @@ export class Client {
       this.connecting.delete(key);
     }
   }
-  async open(endpoint, { node, signal, skipLease = false }) {
+  async open(endpoint, { node, signal }) {
     signal = AbortSignal.any([
       this.life.signal,
       ...(signal ? [signal] : []),
@@ -612,7 +605,6 @@ export class Client {
           "X-STQR-Format": utf8Header(this.format),
         };
       if (authorization) headers.Authorization = authorization;
-      if (!skipLease && this.lease && this.lease !== "local") headers["X-STQR-Maintenance"] = this.lease;
       if (csrf) headers["X-CSRF-Token"] = csrf;
       let response;
       try {
@@ -652,10 +644,6 @@ export class Client {
     ];
     if (authorization) protocols.push("auth." + token(authorization));
     if (csrf) protocols.push("csrf." + csrf);
-    if (!skipLease && this.lease && this.lease !== "local")
-      protocols.push("maintenance." + token(this.lease));
-    if (!skipLease && this.resumableLease && endpoint === this.endpoint && !node)
-      protocols.push("lease-owner." + token("resume"));
     const ws = new this.WebSocket(u.href, protocols);
     try { await new Promise((resolve, reject) => {
       const abort = () => {
@@ -678,8 +666,6 @@ export class Client {
       };
     }); } catch (error) {
       ws.close();
-      if (!skipLease && this.acquiringLease && this.resumableLease && !signal.aborted)
-        return this.open(endpoint, {node, signal, skipLease: true});
       try { await preflight(); }
       catch (proofError) {
         // A native preflight can itself fail while this proven failed WebSocket
@@ -716,7 +702,7 @@ export class Client {
           new Writer()
             .u16(2)
             .u16(2)
-            .u64(8192n | 262144n | 2097152n | 524288n | 512n | 16777216n | CAPABILITY_DIGEST_TRAILER)
+            .u64(8192n | 2097152n | 524288n | 512n | CAPABILITY_DIGEST_TRAILER)
             .text("stqr-js")
             .bytes(),
           { signal },
@@ -724,7 +710,6 @@ export class Client {
         r = new Reader(reply.result);
       invariant(r.u16() === 2);
       t.capabilities = r.u64();
-      invariant(!this.resumableLease || !!(t.capabilities & 16777216n), "Resumable lease capability was lost");
       t.node = r.id();
       const cluster = r.id();
       t.membership = r.u64();
@@ -756,8 +741,6 @@ export class Client {
   }
   async call(op, body, o = {}) {
     if (this.closed) throw abortError();
-    if (this.acquiringLease && op !== OP.LEASE && op !== OP.MAINTENANCE)
-      throw new StatusError(409, "Exclusive lease acquisition in progress");
     const signal = AbortSignal.any([
         this.life.signal,
         ...(o.signal ? [o.signal] : []),
@@ -771,23 +754,13 @@ export class Client {
         ((op >= 0x100 && op <= 0x110) ||
           op === OP.INVALIDATE ||
           op === OP.LIST ||
-          op === OP.SCAN ||
-          op === OP.REFERENCE ||
           op === OP.ACCEPTED),
       oid = routed ? hex(body.subarray(16, 48)) : null;
     for (let attempt = 0, redirects = 0; ; attempt++) {
       checkSignal(signal);
-      if (this.leaseTransport?.closed && !this.resumableLease)
-        throw new StatusError(
-          410,
-          "Exclusive lease connection was lost",
-          requestId,
-        );
       let submitted = false,
         preparing = false;
       try {
-        if (this.resumableLease && this.leaseTransport?.closed)
-          this.leaseTransport = await this.establish(this.endpoint, { signal });
       let outgoing = body.slice();
       if (routed) {
         if (this.clusterRouting && !this.route(oid))
@@ -847,12 +820,8 @@ export class Client {
         if (
           !(error instanceof StatusError) &&
           !(error instanceof ProtocolError) &&
-          (!o.mutation || !submitted ||
-            (o[replayResumableGrant] && op === OP.LEASE &&
-              this.acquiringLease && this.resumableLease &&
-              !o.prepareTransfer && !o.upload && !o.sink)) &&
-          !signal.aborted &&
-          (!this.leaseTransport || this.resumableLease)
+          (!o.mutation || !submitted) &&
+          !signal.aborted
         ) {
           this.routes = this.routes.filter((route) => route.node !== node);
           await delay(Math.min(100 * 2 ** Math.min(attempt, 4), 1000), signal);
@@ -1180,7 +1149,7 @@ export class Client {
     offset = range(offset);
     if (offset + BigInt(data.length) > 0xffffffffffffffffn)
       throw RangeError("Range overflow");
-    if (this.lease || data.length > CHUNK)
+    if (data.length > CHUNK)
       return this.write(op, oid, data, offset, { ...o, accepted: true });
     const signal = AbortSignal.any([
       this.life.signal,
@@ -1236,11 +1205,8 @@ export class Client {
     return true;
   }
   async reconnect(o = {}) {
-    if (this.leaseTransport && !this.resumableLease)
-      throw new StatusError(410, "Cannot reconnect an exclusive lease");
     for (const t of this.transports.values()) t.fail(abortError());
-    const seed = await this.establish(this.endpoint, o);
-    if (this.resumableLease) this.leaseTransport = seed;
+    await this.establish(this.endpoint, o);
   }
   // Explicit barriers retry only their own temporary failure. The captured
   // no-ACK cut and boot-qualified prefix remain unchanged across attempts.
@@ -1410,11 +1376,7 @@ export class Client {
     const w = this.ref(OZERO).bool(!!after);
     if (after) w.raw(unhex(after));
     w.u32(limit);
-    const reply = await this.call(
-        o.maintenance ? OP.SCAN : OP.LIST,
-        w.bytes(),
-        o,
-      ),
+    const reply = await this.call(OP.LIST, w.bytes(), o),
       r = new Reader(reply.result),
       n = r.u32(),
       objects = [];
@@ -1562,220 +1524,6 @@ export class Client {
       }
     }
   }
-  async prepareLease(o) {
-    if (this.lease || this.acquiringLease) throw Error("Lease already active");
-    if (this.leaseTransport?.closed)
-      throw new StatusError(410, "Exclusive lease connection was lost");
-    this.acquiringLease = true;
-    try {
-      await this.sync(o);
-      const seed = await this.establish(this.endpoint, { signal: o.signal });
-      for (const t of this.transports.values()) {
-        if (t === seed) continue;
-        await closeTransport(t, o.signal);
-      }
-      for (const [key, t] of this.transports)
-        if (t !== seed) this.transports.delete(key);
-      return seed;
-    } catch (error) {
-      this.acquiringLease = false;
-      throw error;
-    }
-  }
-  async beginObjectLease(readonly = false, o = {}) {
-    const owner = await this.prepareLease(o);
-    this.leaseTransport = owner;
-    try {
-      const body = this.ref(OZERO).bool(readonly);
-      const resumable = !!(owner.capabilities & 16777216n);
-      const requestId = o.requestId ?? newID();
-      const resumeToken = newID();
-      if (resumable) {
-        body.bool(true).id(resumeToken);
-        this.lease = resumeToken;
-        this.resumableLease = true;
-      }
-      const reply = await this.call(
-          OP.LEASE,
-          body.bytes(),
-          { ...o, mutation: true, requestId, [replayResumableGrant]: resumable },
-        ),
-        r = new Reader(reply.result);
-      if (reply.result.length) {
-        invariant(r.u8() === 1);
-        const granted = r.id();
-        r.done();
-        invariant(granted !== ZERO && (!resumable || granted === resumeToken), "Lease grant identity mismatch");
-        this.lease = granted;
-      } else {
-        invariant(!resumable, "Missing resumable lease token");
-        this.lease = "local";
-      }
-      this.leaseTransport = reply.transport;
-      this.resumableLease = resumable && this.lease !== "local";
-    } catch (error) {
-      await this.failedLease(owner, error);
-      throw error;
-    } finally {
-      this.acquiringLease = false;
-    }
-  }
-  async beginMaintenance(o = {}) {
-    const owner = await this.prepareLease(o);
-    this.leaseTransport = owner;
-    try {
-      const reply = await this.call(OP.MAINTENANCE, this.ref(OZERO).bytes(), {
-          ...o,
-          mutation: true,
-        }),
-        r = new Reader(reply.result);
-      this.lease = "local";
-      if (reply.result.length) {
-        invariant(r.u8() === 1);
-        this.lease = r.id();
-        r.done();
-      }
-      this.leaseTransport = reply.transport;
-    } catch (error) {
-      await this.failedLease(owner, error);
-      throw error;
-    } finally {
-      this.acquiringLease = false;
-    }
-  }
-  async failedLease(owner, error) {
-    if (this.resumableLease) {
-      owner.fail(error);
-      try {
-        const signal = AbortSignal.timeout(5000);
-        const replacement = await this.establish(this.endpoint, {signal});
-        await replacement.request(OP.END_LEASE, this.ref(OZERO).bytes(), {signal});
-        this.lease = null;
-        this.resumableLease = false;
-        this.leaseTransport = null;
-      } catch {
-        // Retain the known token if release cannot be proven. The caller can
-        // retry endMaintenance; losing a reply is not permission to unlock.
-      }
-      return;
-    }
-    if (error instanceof StatusError) {
-      this.leaseTransport = null;
-      return;
-    }
-    // A lost reply can hide a granted lease. Closing its original coordinator
-    // lets the server release it and prevents silent reacquisition on retry.
-    owner.fail(error);
-    this.lease = null;
-  }
-  async endMaintenance(o = {}) {
-    let owner = this.leaseTransport;
-    if (!owner) return;
-    if (owner.closed && this.resumableLease)
-      owner = this.leaseTransport = await this.establish(this.endpoint, o);
-    await this.sync(o);
-    if (this.lease !== "local")
-      await owner.request(OP.END_LEASE, this.ref(OZERO).bytes(), o);
-    this.lease = null;
-    this.leaseTransport = null;
-    this.resumableLease = false;
-    for (const t of this.transports.values()) {
-      await closeTransport(t, o.signal);
-    }
-    this.transports.clear();
-  }
-
-  async reference(oid, tokenId, action, o = {}) {
-    unhex(oid);
-    unhex(tokenId, 16);
-    if (
-      tokenId === ZERO ||
-      !Number.isInteger(action) ||
-      action < 0 ||
-      action > 8
-    )
-      throw RangeError("Invalid reference action");
-    const root = hex(
-      sha256(new TextEncoder().encode("STQR object references v1")),
-    );
-    if (oid === root)
-      throw RangeError("Reference root cannot reference itself");
-    const reply = await this.call(
-        OP.REFERENCE,
-        this.ref(root).raw(unhex(oid)).u8(action).id(tokenId).bytes(),
-        o,
-      ),
-      r = new Reader(reply.result),
-      granted = r.bool();
-    r.done();
-    if (!granted) throw new StatusError(409, "WOULD_BLOCK");
-    return granted;
-  }
-  pinObject(id, token, o = {}) {
-    return this.reference(id, token, 0, o);
-  }
-  unpinObject(id, token, o = {}) {
-    return this.reference(id, token, 1, o);
-  }
-  claimObjectRetirement(id, token, o = {}) {
-    return this.reference(id, token, 2, o);
-  }
-  releaseObjectRetirement(id, token, o = {}) {
-    return this.reference(id, token, 3, o);
-  }
-  pinObjectDependency(id, token, o = {}) {
-    return this.reference(id, token, 4, o);
-  }
-  unpinObjectDependency(id, token, o = {}) {
-    return this.reference(id, token, 5, o);
-  }
-  resetAbandonedObjectReferences(o = {}) {
-    return this.reference(OZERO, newID(), 6, o);
-  }
-  reclaimBucketMetadata(o = {}) {
-    return this.reference(OZERO, newID(), 7, o);
-  }
-  async canReclaimDependencies(o = {}) {
-    try {
-      return await this.reference(OZERO, newID(), 8, o);
-    } catch (error) {
-      if (error.status === 409) return false;
-      throw error;
-    }
-  }
-  objectReferencesSupported() {
-    return !!(this.capabilities & 262144n);
-  }
-  async readObjectDependencies(o = {}) {
-    const root = hex(
-      sha256(new TextEncoder().encode("STQR object references v1")),
-    );
-    let data;
-    try {
-      ({ data } = await this.get(root, o));
-    } catch (error) {
-      if (error.status === 404) return [];
-      throw error;
-    }
-    const r = new Reader(data);
-    invariant(new TextDecoder().decode(r.take(4)) === "ORF1");
-    const bucket = r.id(),
-      n = r.u32();
-    // The object bytes bound the count. Reference capacity is not a fixed
-    // protocol limit; u32 * 81 is exact within JavaScript's safe integer range.
-    invariant(data.length === 24 + n * 81);
-    const ids = new Set();
-    for (let i = 0; i < n; i++) {
-      const id = hex(r.take(32));
-      r.take(32);
-      r.id();
-      const flags = r.u8();
-      invariant(flags <= 2);
-      if (flags === 2) ids.add(id);
-    }
-    r.done();
-    return bucket === this.bucket ? [...ids] : [];
-  }
   async subscribe(oid, o = {}) {
     return this.listen(oid, o, OP.SUBSCRIBE);
   }
@@ -1873,12 +1621,6 @@ export class Client {
       for (const sub of this.subscriptions.values()) sub.fail(abortError());
       this.subscriptions.clear();
     };
-    if (this.leaseTransport && (!this.leaseTransport.closed || this.resumableLease)) {
-      this.closing = this.endMaintenance({ signal: AbortSignal.timeout(5000) })
-        .catch(() => {})
-        .finally(finish);
-      return this.closing;
-    }
     finish();
     return Promise.resolve();
   }

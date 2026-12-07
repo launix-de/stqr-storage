@@ -233,126 +233,6 @@ func TestVolumeIOReplacementWaitsForAuthorityBatch(t *testing.T) {
 	}
 }
 
-func referenceRequest(b *Bucket, target client.ObjectID, token client.ID, trailer *bool) client.Message {
-	e := client.Encoder{}
-	e.ID(client.ID(b.ID()))
-	root := client.ObjectReferenceRootID()
-	e.B = append(e.B, root[:]...)
-	e.U64(0)
-	e.U64(0)
-	e.ID(client.ID{})
-	e.B = append(e.B, target[:]...)
-	e.U8(0)
-	e.ID(token)
-	if trailer != nil {
-		e.Bool(*trailer)
-	}
-	return client.Message{Kind: client.Request, Opcode: client.ObjectReference, ID: client.NewRequestID(), Body: e.B}
-}
-func TestFilesystemReferenceAcceptedAndExplicitFence(t *testing.T) {
-	for _, accepted := range []bool{false, true} {
-		t.Run(map[bool]string{false: "legacy-durable", true: "accepted"}[accepted], func(t *testing.T) {
-			s := testServer(t)
-			addTestVolume(t, s, "refs", "hdd", 16<<20)
-			var gate *serverFlushGate
-			v := replaceTestVolumeIO(t, s, "refs", func(mem volume.VolumeIO) volume.VolumeIO { gate = &serverFlushGate{VolumeIO: mem}; return gate })
-			b, _ := createProtocolBucket(t, s, "refs")
-			ws := connectionTestSession(s)
-			ws.authorization = &connectionAuthorization{bucket: b, bucketID: b.ID()}
-			ws.authorization.objectReferences.Store(true)
-			ws.durabilityCap.Store(true)
-			ws.acceptedReferencesCap.Store(true)
-			entered, release := make(chan struct{}), make(chan struct{})
-			var once sync.Once
-			unblock := func() { once.Do(func() { close(release) }) }
-			defer unblock()
-			gate.mu.Lock()
-			gate.entered, gate.release = entered, release
-			gate.mu.Unlock()
-			var trailer *bool
-			if accepted {
-				trailer = &accepted
-			}
-			m := referenceRequest(b, client.ObjectID{9}, client.NewRequestID(), trailer)
-			ws.admitConnectionMessage(m)
-			type reply struct {
-				body   []byte
-				status int
-			}
-			done := make(chan reply, 1)
-			p := quotaPrincipal(t, s)
-			go func() {
-				body, status := s.dispatchAs(m, ws, p)
-				ws.completeConnectionMessage(m, status, body)
-				done <- reply{body, status}
-			}()
-			if accepted {
-				select {
-				case r := <-done:
-					if r.status != 200 {
-						t.Fatal(r.status)
-					}
-					d := client.Decoder{B: r.body}
-					d.V()
-					if len(d.Blob()) == 0 {
-						t.Fatal("accepted reference has no receipt")
-					}
-				case <-time.After(time.Second):
-					t.Fatal("reference request waited for physical checkpoint")
-				}
-				ws.fenceMu.Lock()
-				_, tracked := ws.connectionTouches[v]
-				ws.fenceMu.Unlock()
-				if !tracked {
-					t.Fatal("reference mutation absent from connection touch map")
-				}
-				fence := connectionTestMessage(client.ConnectionSync, client.Request)
-				ws.admitConnectionMessage(fence)
-				go func() { body, status := s.dispatchAs(fence, ws, p); done <- reply{body, status} }()
-			}
-			select {
-			case <-entered:
-			case r := <-done:
-				t.Fatalf("durability ACK before physical sync: %d", r.status)
-			case <-time.After(time.Second):
-				t.Fatal("explicit durability never reached backend")
-			}
-			select {
-			case r := <-done:
-				t.Fatalf("ACK passed blocked backend: %d", r.status)
-			default:
-			}
-			unblock()
-			select {
-			case r := <-done:
-				if r.status != 200 {
-					t.Fatal(r.status)
-				}
-			case <-time.After(time.Second):
-				t.Fatal("durability failed after release")
-			}
-			generation := v.Header().Generation
-			if !v.IsDurableThrough(generation) {
-				t.Fatal("success without durability")
-			}
-		})
-	}
-}
-func TestFilesystemAcceptedReferenceRequiresNegotiation(t *testing.T) {
-	s := testServer(t)
-	addTestVolume(t, s, "refs-caps", "hdd", 16<<20)
-	b, _ := createProtocolBucket(t, s, "refs-caps")
-	ws := connectionTestSession(s)
-	ws.authorization = &connectionAuthorization{bucket: b, bucketID: b.ID()}
-	ws.authorization.objectReferences.Store(true)
-	ws.durabilityCap.Store(true)
-	accepted := true
-	m := referenceRequest(b, client.ObjectID{8}, client.NewRequestID(), &accepted)
-	ws.admitConnectionMessage(m)
-	if _, status := s.dispatchAs(m, ws, quotaPrincipal(t, s)); status != 501 {
-		t.Fatalf("unnegotiated reference: %d", status)
-	}
-}
 func TestS3DurableACKRejectsPhysicalSyncFailure(t *testing.T) {
 	s, b, _ := s3TestSetup(t)
 	var backend *referenceFailureIO
@@ -440,7 +320,7 @@ func auditedFilesystemEndpoint(t *testing.T, s *Server, audit *filesystemProtoco
 					case m.Opcode >= 0x0102 && m.Opcode <= 0x0108 && m.Opcode != 0x0107:
 						audit.mutations++
 						audit.durable++
-					case m.Opcode == client.ObjectReference:
+					case m.Opcode == 0x0121:
 						audit.references++
 						if len(m.Body) != 130 || m.Body[len(m.Body)-1] != 1 {
 							audit.durable++
@@ -510,8 +390,8 @@ func TestFilesystemOrdinaryOperationsDoNotRequestDurability(t *testing.T) {
 			audit.Lock()
 			mutations, refs, fences, durable := audit.mutations, audit.references, audit.fences, audit.durable
 			audit.Unlock()
-			if mutations == 0 || refs == 0 {
-				t.Fatalf("audit missed data/reference traffic: %d/%d", mutations, refs)
+			if mutations == 0 || refs != 0 {
+				t.Fatalf("unexpected filesystem reference traffic: mutations=%d references=%d", mutations, refs)
 			}
 			t.Logf("ordinary FS burst: accepted mutations=%d references=%d fences=%d durable requests=%d", mutations, refs, fences, durable)
 			if fences != 0 || durable != 0 {

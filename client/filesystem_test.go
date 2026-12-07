@@ -80,7 +80,7 @@ func TestFilesystemTreeAndReopen(t *testing.T) {
 	if _, err = f.Lookup(ctx, dir.ID, "payload"); !errors.Is(err, syscall.ENOENT) {
 		t.Fatal(err)
 	}
-	if err = f.Unlink(ctx, dir.ID, "renamed"); err != nil {
+	if err = reopened.Unlink(ctx, dir.ID, "renamed"); err != nil {
 		t.Fatal(err)
 	}
 	if string(readTestFile(t, reopened, file.ID)) != "hello" {
@@ -364,7 +364,7 @@ func (s *failFSStore) CAS(ctx context.Context, id ObjectID, off uint64, expected
 	}
 	return s.FilesystemStore.CAS(ctx, id, off, expected, replacement, opt)
 }
-func TestFilesystemFailedPublishKeepsOldSnapshot(t *testing.T) {
+func TestFilesystemFailedPublishKeepsMetadataAndDirectPayload(t *testing.T) {
 	ctx := context.Background()
 	f, store := newTestFS(t)
 	file := createTestFile(t, f, "atomic")
@@ -381,8 +381,9 @@ func TestFilesystemFailedPublishKeepsOldSnapshot(t *testing.T) {
 	if _, err = broken.WriteAt(ctx, file.ID, bytes.Repeat([]byte("new"), 500000), 0); !errors.Is(err, ErrFull) {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(readTestFile(t, f, file.ID), original) {
-		t.Fatal("failed CAS exposed a partial version")
+	got := readTestFile(t, f, file.ID)
+	if len(got) != len(original) || !bytes.Equal(got, bytes.Repeat([]byte("new"), 500000)[:len(original)]) {
+		t.Fatal("failed inode CAS changed file size or lost the direct payload write")
 	}
 	snapshot, _, err := f.load(ctx, file.ID)
 	if err != nil {
@@ -394,7 +395,7 @@ func TestFilesystemFailedPublishKeepsOldSnapshot(t *testing.T) {
 	if err = f.checkNodeView(ctx, snapshot); !errors.Is(err, ErrPrecondition) {
 		t.Fatal("stale mutable view was accepted", err)
 	}
-	changed := append([]byte(nil), original...)
+	changed := append([]byte(nil), got...)
 	copy(changed, "changed")
 	if !bytes.Equal(readTestFile(t, f, file.ID), changed) {
 		t.Fatal("current data not visible")

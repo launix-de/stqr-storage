@@ -67,8 +67,7 @@ static int async_sync_transport_error(int error) {
  * boot-qualified BucketSync prove this old prefix. No mutation is replayed. */
 static int async_sync_recover(stqr_client *c,struct sq_async *p,int error,int status) {
     if(p->complete!=async_sync_done||!async_sync_transport_error(error)||status||
-       c->closing||any_lost(c)||
-       (c->lease_taken&&!c->lease_resumable))return 0;
+       c->closing||any_lost(c))return 0;
     struct async_sync_group *g=p->arg;
     if(!g->recover)return 0;
     if(!p->mark.sequence)return 1; /* No uncertain write and no unproved receipt. */
@@ -142,7 +141,6 @@ static void unknown_confirm(stqr_client *c,struct sq_channel *owner,const stqr_c
 static int unknown_record(stqr_client *c,struct sq_async *p) {
     if(!(p->sent_capabilities&STQR_CAP_RESTART_RECONCILIATION)||zero(p->sent_node.bytes,16)||zero(p->sent_cluster.bytes,16)||zero(p->sent_process.bytes,16)||zero(p->sent_epoch.bytes,16))return -1;
     struct sq_unknown *u=unknown_find(c,p->id);
-    if(p->op==0x121&&!u)for(u=c->unknown;u;u=u->next)if(u->op==p->op&&unknown_body_equal(&u->body,&p->body))break;
     if(u){
         if(!((u->op==p->op&&unknown_body_equal(&u->body,&p->body))||unknown_noop_matches(u,p)))return -1;
     }else{
@@ -186,11 +184,10 @@ static int unknown_noop_matches(const struct sq_unknown *u,const struct sq_async
     return !done(&b)&&en==n&&rn==n&&!memcmp(expected,image,n)&&!memcmp(replacement,image,n);
 }
 static void unknown_note_success(stqr_client *c,struct sq_async *p) {
-    if(!references_accepted(c))return;
+    if(!accepted_visibility_enabled(c))return;
     for(struct sq_unknown *u=c->unknown;u;u=u->next){
         if(!unknown_quiet(u,p->channel)||memcmp(u->object.bytes,p->object.bytes,32))continue;
         int matches=0;
-        if(u->op==0x121&&p->op==0x121)matches=unknown_body_equal(&u->body,&p->body);
         if(p->op==0x108&&!memcmp(u->id.bytes,p->id.bytes,16))matches=(u->op==p->op&&unknown_body_equal(&u->body,&p->body))||unknown_noop_matches(u,p);
         if(matches){u->reconciled=1;u->reconciled_owner=p->channel;u->reconciled_sequence=p->sequence;u->reconciled_session=p->sent_session;u->reconciled_mark=p->receipt_mark;}
     }
@@ -212,7 +209,6 @@ static int unknown_admission(stqr_client *c,unsigned op,stqr_id id,struct buf *b
         struct sq_async proof={.op=op,.id=id,.body=*body};
         if(!unknown_noop_matches(u,&proof))return -ESTALE;
     }
-    if(op==0x121&&!u)for(u=c->unknown;u;u=u->next)if(u->op==op&&unknown_body_equal(&u->body,body))break;
     if(u&&unknown_quiet(u,c->active)){
         struct sq_async probe={.op=op,.id=id,.body=*body};
         if(unknown_body_equal(&u->body,body)||unknown_noop_matches(u,&probe))limit=SQ_MUTATION_MEMORY;
@@ -328,18 +324,15 @@ void stqr_set_readable_handler(stqr_client *c,void (*ready)(void *),void *arg) {
 static int async_send(stqr_client *c,struct sq_async *p) {
     struct buf wrapped={0};struct buf *body=&p->body;
     int err,submitted=0;
+    if(p->mutation>1)c->accepted_visibility=1;
     if(p->mutation && any_lost(c) && !accepted_visibility_after_loss(c,p->op,p->mutation))return -ESTALE;
     if(p->mutation>1 && !(c->capabilities&STQR_CAP_DURABILITY))return -EOPNOTSUPP;
-    if(p->op==0x121 && c->accepted_references && !references_accepted(c))return -EOPNOTSUPP;
     err=ensure_channel(c);if(err)return err;
     /* A redirect may reach an older peer after the original negotiation. Such
      * a peer cannot certify a no-ACK prefix; surface this instead of returning
      * a false successful legacy fence. */
     if(p->fire && !(c->capabilities&STQR_CAP_CONNECTION_SYNC))return -EOPNOTSUPP;
     p->wire_op=p->op;
-    if(p->op==0x121 && references_accepted(c)) {
-        put(&wrapped,body->p,body->n);number(&wrapped,1,1);body=&wrapped;
-    }
     if(p->mutation>1 && (c->capabilities&STQR_CAP_DURABILITY)) {
         if(body->n<80)return -EINVAL;
         put(&wrapped,body->p,80);number(&wrapped,p->op,2);put(&wrapped,body->p+80,body->n-80);
@@ -584,7 +577,6 @@ static int async_dispatch(stqr_client *c,unsigned kind,unsigned op,const stqr_u8
     }
     else if(!err&&p->op==0x117)err=async_decode_page(c,p,m);
     else if(!err&&p->op==0x10c)err=async_decode_access(c,p,m);
-    else if(!err&&p->op==0x121){if(readnum(m,1)!=1)m->err=-EPROTO;err=done(m);}
     else if(!err&&p->op==0x106)err=done(m);
     else if(!err&&p->op==0x11b)err=decode_space(m,p->space);
     else if(!err&&p->op==0x111){
@@ -626,42 +618,6 @@ static int async_dispatch(stqr_client *c,unsigned kind,unsigned op,const stqr_u8
     if(!err&&p->mutation)unknown_note_success(c,p);
     async_finish(c,p,err,status,data,n,(p->op==0x100||p->op==0x101||p->op==0x107||p->op==0x108||p->op==0x110||p->op==0x123||p->op==0x102||p->op==0x103||p->op==0x104||p->op==0x105)?&info:NULL);
     return 1;
-}
-int stqr_object_reference_async(stqr_client *c, stqr_object_id target, stqr_id token,
-                                unsigned action, stqr_completion cb, void *arg)
-{
-    static const char domain[] = "STQR object references v1";
-    stqr_object_id root;
-    stqr_id rid = {{0}};
-    struct buf b = {0};
-    int err;
-    if (!c || !cb || action > 5 || zero(token.bytes, 16))
-        return -EINVAL;
-    err = sq_hash(256, domain, sizeof(domain) - 1, root.bytes);
-    if (err)
-        return err;
-    reference(c, &b, root);
-    /* Route before checking the actual owner's negotiated capabilities. */
-    if (b.err) {
-        err = b.err;
-        goto out;
-    }
-    if (!c->socket) {
-        err = -ENOTCONN;
-        goto out;
-    }
-    if (!(c->capabilities & STQR_CAP_OBJECT_REFERENCES) ||
-        (c->accepted_references && !references_accepted(c))) {
-        err = -EOPNOTSUPP;
-        goto out;
-    }
-    put(&b, target.bytes, 32);
-    number(&b, action, 1);
-    put(&b, token.bytes, 16);
-    err = async_submit(c, 0x121, &b, rid, root, 1, 0, 0, 0, cb, arg);
-out:
-    drop(&b);
-    return err;
 }
 int stqr_delete_async(stqr_client *c,stqr_object_id id,const stqr_options *o,stqr_completion cb,void *arg) {
     struct buf b={0};int err;if(!c||!o||!cb)return -EINVAL;
@@ -936,7 +892,7 @@ int stqr_connection_sync_async(stqr_client *c,stqr_completion cb,void *arg) {
 
 int stqr_reconcile_cas_async(stqr_client *c,stqr_id original,stqr_completion cb,void *arg) {
     const stqr_u8 *image;size_t n;stqr_options options={0};struct sq_unknown *u;
-    if(!c||!cb||!references_accepted(c))return -EINVAL;
+    if(!c||!cb||!accepted_visibility_enabled(c))return -EINVAL;
     u=unknown_find(c,original);
     if(!u)return -ENOENT;
     if(!unknown_quiet(u,c->active))return -ESTALE;

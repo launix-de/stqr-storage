@@ -225,7 +225,7 @@ func orderedMutationReply(wire []byte) bool {
 		return false
 	}
 	switch m.Opcode {
-	case 0x0102, 0x0103, 0x0104, 0x0105, 0x0106, 0x0108, client.ObjectReference, client.ObjectAccepted:
+	case 0x0102, 0x0103, 0x0104, 0x0105, 0x0106, 0x0108, client.ObjectAccepted:
 		return true
 	}
 	return false

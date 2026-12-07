@@ -414,9 +414,6 @@ func (r *rangeManager) reserve(p rangePlan, sourceBoot ...client.ID) error {
 	if err := r.server.refreshQuotaProtectionLocked(); err != nil {
 		return err
 	}
-	if b, err := r.server.Bucket(volume.ID(p.Before.Bucket)); err == nil && b.blocksPlacementChange() {
-		return fail(409, "bucket is under exclusive maintenance")
-	}
 	if r.server.clusterPaused() {
 		return fail(503, "cluster shutdown is pending")
 	}

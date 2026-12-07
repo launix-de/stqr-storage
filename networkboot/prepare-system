@@ -39,7 +39,6 @@ def main():
     prepared = prepared_release(args.config, args.bucket) if args.publish_only and not args.kernel_version else None
     require(*([] if prepared else ['guestfish', 'sort', 'lsinitramfs']),
             *([] if args.publish_only else ['qemu-system-x86_64']))
-    ctl(args.config, 'check-exclusive', args.bucket)
     if args.memory<512 or args.cpus<1:
         p.error("memory must be at least 512 MiB and CPU count positive")
     if (not args.publish_only and not args.install_image.is_file()) or args.disk_gib <= 0:

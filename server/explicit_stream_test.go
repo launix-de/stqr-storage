@@ -155,51 +155,6 @@ func TestS3ExplicitFence(t *testing.T) {
 	}
 }
 
-func TestExplicitOnlyReferenceBurst(t *testing.T) {
-	s := testServer(t)
-	addTestVolume(t, s, "references", "hdd", 16<<20)
-	var v *volume.Volume
-	s.mu.RLock()
-	for _, m := range s.volumes {
-		if m.config.Name == "references" {
-			v = m.store
-		}
-	}
-	s.mu.RUnlock()
-	b, _ := createProtocolBucket(t, s, "references")
-	ws := connectionTestSession(s)
-	ws.authorization = &connectionAuthorization{bucket: b, bucketID: b.ID()}
-	ws.authorization.objectReferences.Store(true)
-	ws.durabilityCap.Store(true)
-	ws.acceptedReferencesCap.Store(true)
-	p := quotaPrincipal(t, s)
-	accepted := true
-	before := v.IOStats().SyncOps
-	for i := 0; i < 64; i++ {
-		m := referenceRequest(b, client.ObjectID{byte(i + 1)}, client.NewRequestID(), &accepted)
-		ws.admitConnectionMessage(m)
-		body, status := s.dispatchAs(m, ws, p)
-		ws.completeConnectionMessage(m, status, body)
-		if status != 200 {
-			t.Fatalf("reference %d status %d", i, status)
-		}
-	}
-	if got := v.IOStats().SyncOps; got != before {
-		t.Fatalf("reference burst implicitly synced: before=%d after=%d", before, got)
-	}
-	fence := connectionTestMessage(client.ConnectionSync, client.Request)
-	ws.admitConnectionMessage(fence)
-	_, status := ws.executeConnectionSync(context.Background(), fence)
-	if status != 200 || v.IOStats().SyncOps == before {
-		t.Fatal("explicit reference fence did not persist", status)
-	}
-	checkpointed := v.IOStats().SyncOps
-	ws.close()
-	if got := v.IOStats().SyncOps; got != checkpointed {
-		t.Fatal("connection close started a checkpoint")
-	}
-}
-
 func TestExplicitOnlyShortShutdownDoesNotFence(t *testing.T) {
 	s := testServer(t)
 	addTestVolume(t, s, "short-shutdown", "hdd", 16<<20)

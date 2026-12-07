@@ -328,9 +328,6 @@ func seedFormatFixture(t *testing.T, ctx context.Context, s *Server, dial func(s
 	c.Close()
 	bucket = create("compat-block", "raw")
 	c = dial(bucket)
-	if err := c.BeginBlockMaintenance(ctx, false); err != nil {
-		t.Fatal(err)
-	}
 	catalog := nbd.NewCatalog(c)
 	device, err := catalog.Create(ctx, nbd.Metadata{Name: "disk", Size: 4 << 20, Serial: "compat-serial"})
 	if err != nil {
@@ -444,9 +441,6 @@ func verifyFormatCase(t *testing.T, ctx context.Context, want formatCase, dial f
 			t.Fatal("filesystem namespace changed", names)
 		}
 	case "block":
-		if err := c.BeginBlockMaintenance(ctx, true); err != nil {
-			t.Fatal(err)
-		}
 		catalog := nbd.NewCatalog(c)
 		device, e := catalog.Lookup(ctx, want.Name)
 		if e != nil || device != want.Device {

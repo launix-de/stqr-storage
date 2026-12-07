@@ -17,15 +17,12 @@ import (
 
 type cowCaptureRangesKey struct{}
 type cowProofKey struct{}
-type cowLeaseKey struct{}
-type cowLocalOwnerKey struct{}
 type cowRestoreKey struct{}
 type cowAcceptedBucketKey struct{}
 type cowRestore struct {
 	info   volume.Info
 	source volume.ID
 	proof  [32]byte
-	lease  client.ID
 }
 type cowServerObjects struct {
 	server      *Server
@@ -140,8 +137,6 @@ func (store cowServerObjects) materialize(ctx context.Context, bucket volume.ID,
 	e.ID(client.ID(bucket))
 	e.B = append(e.B, object[:]...)
 	e.B = append(e.B, proof[:]...)
-	lease, _ := ctx.Value(cowLeaseKey{}).(client.ID)
-	e.ID(lease)
 	e.ID(client.ID(snapshot.bucket))
 	e.ID(snapshot.node)
 	e.ID(snapshot.transfer)
@@ -315,7 +310,6 @@ func (s *Server) cowPeerMutation(ctx context.Context, m client.Message, bucket v
 	}
 	var proof [32]byte
 	copy(proof[:], d.Take(32))
-	lease := d.ID()
 	source := volume.ID(d.ID())
 	node, transfer := d.ID(), d.ID()
 	info := readCowInfo(d)
@@ -351,7 +345,7 @@ func (s *Server) cowPeerMutation(ctx context.Context, m client.Message, bucket v
 		// failed its CAS. Presence is still volatile. Confirm this finite local
 		// generation before allowing a different namespace to destroy its preimage.
 		// No Volume handle or node/range lock is retained across this barrier.
-		if err := s.cowValidateRestore(bucket, cowRestore{info: info, source: source, proof: proof, lease: lease}); err != nil {
+		if err := s.cowValidateRestore(bucket, cowRestore{info: info, source: source, proof: proof}); err != nil {
 			return nil, err
 		}
 		if existing.store == nil {
@@ -365,7 +359,7 @@ func (s *Server) cowPeerMutation(ctx context.Context, m client.Message, bucket v
 		return nil, err
 	}
 	ctx = context.WithValue(ctx, objectBindingKey{}, struct{}{}) // a preservation RPC binds its own namespace
-	ctx = context.WithValue(ctx, cowRestoreKey{}, cowRestore{info: info, source: source, proof: proof, lease: lease})
+	ctx = context.WithValue(ctx, cowRestoreKey{}, cowRestore{info: info, source: source, proof: proof})
 	request, err := b.cowMaterializationRequest(object, proof)
 	if err != nil {
 		return nil, err
@@ -391,7 +385,7 @@ func (s *Server) cowPeerMutation(ctx context.Context, m client.Message, bucket v
 }
 
 func (s *Server) cowPrepareWrite(ctx context.Context, b *Bucket, id volume.ObjectID, p principal, accepted bool) ([32]byte, bool, error) {
-	if p.cowInternal || bucketLocalReferenceRoot(id) || len(b.storageDescription().ClonePeers) == 0 {
+	if p.cowInternal || len(b.storageDescription().ClonePeers) == 0 {
 		return [32]byte{}, false, nil
 	}
 	// Protocol routing normally proves this first. Internal Bucket callers must
@@ -412,12 +406,6 @@ func (s *Server) cowPrepareWrite(ctx context.Context, b *Bucket, id volume.Objec
 	ctx = context.WithValue(ctx, cowProofKey{}, proof)
 	if accepted {
 		ctx = context.WithValue(ctx, cowAcceptedBucketKey{}, b.ID())
-	}
-	if p.connection != nil {
-		ctx = context.WithValue(ctx, cowLocalOwnerKey{}, p.connection)
-		if lease := p.connection.lease.Load(); lease != nil {
-			ctx = context.WithValue(ctx, cowLeaseKey{}, lease.Token)
-		}
 	}
 	err = g.graph.prepareWrite(ctx, cowServerObjects{server: s, topology: g}, b.ID(), id)
 	return proof, true, cowStorageError(err)
@@ -445,24 +433,6 @@ func (s *Server) cowValidateRestore(bucket volume.ID, restore cowRestore) error 
 	return fail(403, "clone source is outside the connected namespaces")
 }
 
-func (b *Bucket) cowMaintenanceAllowed(ctx context.Context, p principal) bool {
-	if !p.cowInternal {
-		return false
-	}
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	if b.maintenance == nil {
-		return true
-	}
-	if b.maintenance.objectLease.Load() {
-		return true
-	}
-	if owner, _ := ctx.Value(cowLocalOwnerKey{}).(*connectionAuthorization); owner != nil && owner == b.maintenance {
-		return true
-	}
-	restore, ok := ctx.Value(cowRestoreKey{}).(cowRestore)
-	return ok && b.lease != nil && !b.lease.Released && restore.lease != (client.ID{}) && restore.lease == b.lease.Token
-}
 
 // A retried preservation must resume its durable PREPARE, not create a second
 // operation which blocks behind the first one. Terminal aborts advance to a

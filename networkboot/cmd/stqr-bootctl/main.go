@@ -421,9 +421,6 @@ func run() error {
 		}
 		fmt.Println(string(raw))
 		return nil
-	case "check-exclusive":
-		_, err := request(ctx, c, client.BucketMaintenanceStatus, nil)
-		return err
 	case "create":
 		id, err := create(ctx, c, name)
 		if err == nil {
@@ -502,9 +499,6 @@ func run() error {
 			return err
 		}
 		defer conn.Close()
-		if err = conn.BeginMaintenance(ctx); err != nil {
-			return err
-		}
 		raw, _, err := conn.Get(ctx, manifestID)
 		if err != nil {
 			return err

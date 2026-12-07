@@ -64,7 +64,7 @@ func resizeHandler(catalog *Catalog, readonly bool) http.Handler {
 	})
 }
 
-// serveResizeControl shares the exporter's existing authenticated lease. The
+// serveResizeControl shares the exporter's existing authenticated client. The
 // private socket is never exposed on TCP; its permissions match the NBD socket.
 func serveResizeControl(path string, catalog *Catalog, readonly bool) (func(), error) {
 	l, err := net.Listen("unix", path)
@@ -82,7 +82,7 @@ func serveResizeControl(path string, catalog *Catalog, readonly bool) (func(), e
 		_ = s.Serve(l)
 	}()
 	return func() {
-		// Wait for active metadata mutations before the owning lease is closed.
+		// Wait for active metadata mutations before the export closes.
 		_ = s.Shutdown(context.Background())
 		<-done
 		_ = os.Remove(path)
@@ -90,7 +90,7 @@ func serveResizeControl(path string, catalog *Catalog, readonly bool) (func(), e
 }
 
 // ResizeExport grows an export through its running owner's private control
-// socket, without opening a second STQR connection or releasing the bucket lease.
+// socket, without opening a second STQR connection.
 func ResizeExport(ctx context.Context, socket, name string, size uint64) (Metadata, error) {
 	body, err := json.Marshal(resizeRequest{Name: name, Size: size})
 	if err != nil {

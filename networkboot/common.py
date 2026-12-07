@@ -163,7 +163,7 @@ def nbd(config, bucket, work, readonly=False):
     try:
         for _ in range(300):
             if process.poll() is not None:
-                raise RuntimeError('NBD export failed; bucket must be idle and exclusive maintenance available')
+                raise RuntimeError('NBD export failed; check the bootctl process log')
             if socket.exists():
                 break
             time.sleep(.1)

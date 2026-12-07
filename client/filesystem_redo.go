@@ -15,13 +15,34 @@ const fsMaxIntentBytes = 128 << 20
 // durable mutation acknowledgements; persistence belongs to explicit Sync.
 type fsFreshReadKey struct{}
 
-// Only explicit exclusive fsck sets this: its lease permits CAS and DELETE,
-// while ordinary online REDO retains the native in-place PUT fast path.
+// Only offline fsck sets this while all mounts are closed. Recovery compares
+// current object bytes before applying an interrupted metadata decision.
 type fsOfflineRecoveryKey struct{}
 type fsExternalWrite struct {
 	owner ObjectID
 	index uint64
 	write fsBlockWrite
+}
+
+// Payload chunks are ordinary object writes. Metadata publication still uses
+// inode CAS; a multi-chunk write may leave a visible prefix if interrupted.
+func (f *Filesystem) applyDirectPayloadWrites(ctx context.Context, writes []fsBlockWrite) error {
+	request := newFSID()
+	for start := 0; start < len(writes); {
+		seen := make(map[ObjectID]bool)
+		end := start
+		for end < len(writes) && !seen[writes[end].id] {
+			seen[writes[end].id] = true
+			end++
+		}
+		if err := f.objectBurst(ctx, end-start, func(ctx context.Context, i int) error {
+			return f.applyFSWrite(ctx, request, uint64(start+i), writes[start+i])
+		}); err != nil {
+			return err
+		}
+		start = end
+	}
+	return nil
 }
 
 func encodeFSWrites(e *Encoder, writes []fsBlockWrite) {
@@ -176,7 +197,10 @@ func (f *Filesystem) applyFSWrite(ctx context.Context, txID ObjectID, index uint
 		if d, ok := f.store.(interface {
 			Delete(context.Context, ObjectID, DeleteOptions) error
 		}); ok {
-			err := d.Delete(ctx, w.id, DeleteOptions{RequestID: opt.RequestID})
+			length := uint64(len(w.before))
+			opt.ExpectedLength = &length
+			opt.Compare = w.before
+			err := d.Delete(ctx, w.id, DeleteOptions(opt))
 			if errors.Is(err, ErrNotFound) {
 				return nil
 			}
@@ -187,6 +211,38 @@ func (f *Filesystem) applyFSWrite(ctx context.Context, txID ObjectID, index uint
 	}
 	if w.full {
 		_, err := f.casOwnedBlock(ctx, w.id, w.before, w.data, opt)
+		return err
+	}
+	// An unconditional ranged PUT can arrive after a later transaction when
+	// its original caller loses the response. Compare the entire staged image
+	// under the storage object's atomic CAS instead.
+	if !w.absent && w.before != nil {
+		if w.offset > FSObjectSize || uint64(len(w.data)) > FSObjectSize-w.offset {
+			return ErrFSFormat
+		}
+		after := bytes.Clone(w.before)
+		end := w.offset + uint64(len(w.data))
+		if end <= uint64(len(w.before)) {
+			_, err := f.store.CAS(ctx, w.id, w.offset, w.before[w.offset:end], w.data, CASOptions{Scope: CASRange, MutationOptions: opt})
+			if errors.Is(err, ErrPrecondition) {
+				current, _, readErr := f.store.Get(ctx, w.id)
+				if readErr == nil && end <= uint64(len(current)) && bytes.Equal(current[w.offset:end], w.data) {
+					return nil
+				}
+			}
+			return err
+		}
+		if end > uint64(len(after)) {
+			after = append(after, make([]byte, end-uint64(len(after)))...)
+		}
+		copy(after[w.offset:], w.data)
+		_, err := f.store.CAS(ctx, w.id, 0, w.before, after, CASOptions{Scope: CASObject, MutationOptions: opt})
+		if errors.Is(err, ErrPrecondition) {
+			current, _, readErr := f.store.Get(ctx, w.id)
+			if readErr == nil && bytes.Equal(current, after) {
+				return nil
+			}
+		}
 		return err
 	}
 	if r, ok := f.store.(interface {
@@ -256,13 +312,10 @@ func (f *Filesystem) applyOfflineFSWrite(ctx context.Context, txID ObjectID, ind
 	return err
 }
 
-// Retire redo payload only after every inode marker is visibly gone. A tiny
-// completed descriptor remains until ordinary fsck so delayed helpers can still
-// recognize completion without finding a dangling marker. Payloads do not grow
-// with the number of successful overwrites.
+// Retire redo payload only after every inode marker is visibly gone. Keep the
+// small terminal decision until offline fsck so concurrent helpers can still
+// determine the committed outcome after a marker disappears.
 func (f *Filesystem) retireIntentPayload(ctx context.Context, id ObjectID, tx fsTransaction, raw []byte, info ObjectInfo) {
-	// Keep original namespace-only v1 descriptors for compatibility with existing
-	// mounts. Mutable-block intents use the compact terminal form below.
 	hasWrites := false
 	for _, m := range tx.members {
 		hasWrites = hasWrites || len(m.writes) > 0
@@ -356,15 +409,17 @@ func (f *Filesystem) overlayRootImage(ctx context.Context) ([]byte, ObjectInfo, 
 	return nil, ObjectInfo{}, fsNode{}, ErrWouldBlock
 }
 
-// The recoverable inode intent owns this block. Actual bytes are still compared
-// for minimal CAS-only stores; native PUT remains an ordinary in-place write.
+// Compare the current chunk before replacing it. This keeps late retries from
+// overwriting a newer write through the same stable object ID.
 func (f *Filesystem) casOwnedBlock(ctx context.Context, id ObjectID, before, data []byte, opt MutationOptions) (ObjectInfo, error) {
-	if p, ok := f.store.(interface {
-		Put(context.Context, ObjectID, []byte, PutOptions) (ObjectInfo, error)
-	}); ok {
-		return p.Put(ctx, id, data, opt)
+	result, err := f.store.CAS(ctx, id, 0, before, data, CASOptions{Scope: CASObject, MutationOptions: opt})
+	if errors.Is(err, ErrPrecondition) {
+		current, info, readErr := f.store.Get(ctx, id)
+		if readErr == nil && bytes.Equal(current, data) {
+			return info, nil
+		}
 	}
-	return f.store.CAS(ctx, id, 0, before, data, CASOptions{Scope: CASObject, MutationOptions: opt})
+	return result, err
 }
 
 // objectBurst overlaps independent immutable object I/O. Custom stores retain
@@ -400,7 +455,7 @@ func (f *Filesystem) objectBurst(ctx context.Context, count int, run func(contex
 // ownership checks. Distinct objects are independent; a repeated object starts
 // another wave. Completion of one wave establishes visibility for the next;
 // physical durability is requested only by the caller through Filesystem.Sync.
-func (f *Filesystem) applyExternalWrites(ctx context.Context, txID ObjectID, writes []fsExternalWrite, pinned bool) error {
+func (f *Filesystem) applyExternalWrites(ctx context.Context, txID ObjectID, writes []fsExternalWrite) error {
 	for len(writes) > 0 {
 		seen := map[ObjectID]bool{}
 		end := 0
@@ -411,9 +466,6 @@ func (f *Filesystem) applyExternalWrites(ctx context.Context, txID ObjectID, wri
 		wave := writes[:end]
 		err := f.objectBurst(ctx, len(wave), func(ctx context.Context, i int) error {
 			item := wave[i]
-			if pinned {
-				return f.applyPinnedWrite(ctx, txID, item.index, item.write)
-			}
 			err := f.applyFSWrite(ctx, txID, item.index, item.write)
 			if err != nil {
 				head, _, readErr := f.store.Get(ctx, item.owner)

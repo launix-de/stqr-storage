@@ -10,6 +10,16 @@ import (
 	"time"
 )
 
+func quotaTestDial(t *testing.T, ctx context.Context, n *daemonTestNode, b *Bucket) *client.Client {
+	t.Helper()
+	a := n.node.cfg.Auth.BootstrapAdmin
+	c, err := client.Dial(ctx, n.node.cfg.Node.Advertise, a.Username, a.Password, client.ID(b.ID()), "quota-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
 func TestUserQuotaCOWLogicalPrefixCut(t *testing.T) {
 	s := testServer(t)
 	addTestVolume(t, s, "logical-prefix", "hdd", 16<<20)
@@ -85,7 +95,7 @@ func TestUserQuotaCOWReplicaPromotionLogicalCut(t *testing.T) {
 			child := replicaTestBucket(t, first.node, group, "logical-child")
 			ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 			defer cancel()
-			c := transferTestDial(t, ctx, first, parent)
+			c := quotaTestDial(t, ctx, first, parent)
 			if _, err := c.Put(ctx, client.ObjectID{0x81}, []byte("inherited-quota"), client.PutOptions{Accepted: true}); err != nil {
 				t.Fatal(err)
 			}
@@ -96,7 +106,7 @@ func TestUserQuotaCOWReplicaPromotionLogicalCut(t *testing.T) {
 			if _, err := first.node.executeBucketCopy(ctx, client.Message{Kind: client.Request, Opcode: client.BucketClone, ID: client.NewRequestID(), Body: e.B}, userPrincipal(t, first.node)); err != nil {
 				t.Fatal(err)
 			}
-			own := transferTestDial(t, ctx, first, child)
+			own := quotaTestDial(t, ctx, first, child)
 			if _, err := own.Put(ctx, client.ObjectID{0x83}, []byte("own"), client.PutOptions{Accepted: true}); err != nil {
 				t.Fatal(err)
 			}

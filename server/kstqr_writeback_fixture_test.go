@@ -212,7 +212,7 @@ type kernelUnpinGate struct {
 // generations and must renew the newer token before another file joins it.
 func (g *kernelUnpinGate) recordPin(raw []byte) {
 	m, err := client.DecodeMessage(raw)
-	if err != nil || m.Opcode != client.ObjectReference || len(m.Body) < 129 || m.Body[112] != 0 {
+	if err != nil || m.Opcode != 0x0121 || len(m.Body) < 129 || m.Body[112] != 0 {
 		return
 	}
 	var object client.ObjectID
@@ -294,7 +294,7 @@ func (g *kernelUnpinGate) begin() {
 }
 func (g *kernelUnpinGate) match(raw []byte) <-chan struct{} {
 	m, e := client.DecodeMessage(raw)
-	if e != nil || m.Opcode != client.ObjectReference || len(m.Body) < 113 || m.Body[112] != 1 {
+	if e != nil || m.Opcode != 0x0121 || len(m.Body) < 113 || m.Body[112] != 1 {
 		return nil
 	}
 	var id client.ObjectID

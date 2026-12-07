@@ -80,29 +80,10 @@ func (s *Server) cowSync(ctx context.Context, bucket volume.ID) error {
 	return nil
 }
 
-// cowTransferableLogicalUsage is used under the single-node mutation/admin
-// lock. The source usage includes every visible live object once. The reserved
-// reference root is bucket-local, so subtract only the source's own visible
-// live record, never a peer's root or a tombstone. A legacy physical copy with
-// a foreign ORF1 owner still consumes source bytes, but is equally nontransferable;
-// inspect metadata only and do not rewrite or retire any holder tokens here.
+// Every object, including a legacy reference-root object on an existing
+// volume, participates in the same logical accounting and COW transfer.
 func (b *Bucket) cowTransferableLogicalUsage(ctx context.Context) (uint64, error) {
-	used, err := b.logicalUsage()
-	if err != nil {
-		return 0, err
-	}
-	root, err := b.server.cowLogicalSnapshot(ctx, b.ID(), volume.ObjectID(client.ObjectReferenceRootID()), true)
-	if err != nil {
-		return 0, err
-	}
-	defer root.close()
-	if root != nil && !root.Info.Deleted {
-		if root.Info.Length > used {
-			return 0, volume.ErrCorrupt
-		}
-		used -= root.Info.Length
-	}
-	return used, nil
+	return b.logicalUsage()
 }
 
 func (s *Server) cloneCow(ctx context.Context, m client.Message, p principal) ([]byte, error) {
@@ -237,12 +218,9 @@ func (s *Server) cloneCow(ctx context.Context, m client.Message, p principal) ([
 			return result.B, nil
 		}
 		for _, id := range []volume.ID{source, destination} {
-			b, err := s.Bucket(id)
+			_, err := s.Bucket(id)
 			if err != nil {
 				return nil, err
-			}
-			if b.underMaintenance() {
-				return nil, fail(409, "clone conflicts with bucket maintenance")
 			}
 		}
 		page, _, err := s.cowPhysicalPage(ctx, destination, nil, 1)

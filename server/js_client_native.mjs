@@ -55,13 +55,6 @@ try {
   assert.equal(text(update.value.data), "hellos");
   await sub.close();
   console.log("STEP subscription");
-  const token = newID();
-  await client.pinObject(id, token);
-  await client.unpinObject(id, token);
-  await client.pinObjectDependency(id, token);
-  assert.deepEqual(await client.readObjectDependencies(), [id]);
-  await client.unpinObjectDependency(id, token);
-  console.log("STEP references");
   const large = new Uint8Array(2 * 1024 * 1024 + 17);
   for (let i = 0; i < large.length; i++) large[i] = i % 251;
   await client.put(oid("stream"), large);
@@ -119,18 +112,6 @@ try {
   assert.equal(space.used + space.free, space.total);
   await client.delete(id);
   await assert.rejects(client.get(id), { status: 404 });
-  console.log("STEP lease acquire");
-  await client.beginObjectLease(false);
-  console.log("STEP lease acquired");
-  await client.put(oid("lease"), data("leased"));
-  console.log("STEP lease release");
-  await client.endMaintenance();
-  console.log("STEP lease reacquire");
-  await client.beginObjectLease(false);
-  console.log("STEP lease reacquired");
-  assert.equal(text((await client.get(oid("lease"))).data), "leased");
-  console.log("STEP final lease release");
-  await client.endMaintenance();
   console.log("JS_NATIVE_OK " + cfg.routing);
 } finally {
   await client.close();

@@ -183,13 +183,5 @@ func outgoingMutation(ctx context.Context, t *objectTransport, m Message, mutati
 		}
 		return acceptedMessage(m), false, nil
 	}
-	deferred, _ := ctx.Value(filesystemDeferredKey{}).(bool)
-	if deferred && m.Opcode == ObjectReference && len(m.Body) == 129 && m.Body[112] <= 5 {
-		const required = CapabilityAcceptedReferences | CapabilityObjectReferences | CapabilityDurability | CapabilityConnectionSync
-		if t.capabilities&required != required {
-			return m, false, &StatusError{Status: 426, Message: "peer cannot defer filesystem reference durability"}
-		}
-	}
-	outgoing, reference := acceptedReferenceMessage(ctx, t, m)
-	return outgoing, reference, nil
+	return m, false, nil
 }

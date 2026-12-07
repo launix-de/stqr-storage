@@ -55,9 +55,6 @@ func TestReviewUserQuotaRejectsNewLegacyMember(t *testing.T) {
 	}
 	delete(profile.Operations, fmt.Sprintf("%04x", client.UserQuotaGet))
 	delete(profile.Operations, fmt.Sprintf("%04x", client.UserQuotaSet))
-	for op := peerTransferOpen; op <= peerTransferClose; op++ {
-		delete(profile.Operations, fmt.Sprintf("%04x", op))
-	}
 	target.node.compatibility.Store(&profile)
 	target.node.mu.RLock()
 	candidateID, candidateURL := target.node.cfg.Node.ID, target.node.cfg.Node.Advertise

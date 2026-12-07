@@ -2,8 +2,6 @@
 package server
 
 import (
-	"bytes"
-	"encoding/json"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -54,20 +52,5 @@ func TestServerDoesNotInterpretFilesystemOrVirtualDiskFormats(t *testing.T) {
 			}
 			return true
 		})
-	}
-}
-
-func TestObjectLeaseRetainsPersistedCompatibilityKey(t *testing.T) {
-	raw := []byte(`{"Block":true,"ReadOnly":true,"AllowHandoff":true}`)
-	var lease bucketLease
-	if err := json.Unmarshal(raw, &lease); err != nil || !lease.ObjectIO || !lease.ReadOnly || !lease.AllowHandoff {
-		t.Fatal("old lease record unreadable", err)
-	}
-	encoded, err := json.Marshal(lease)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Contains(encoded, []byte(`"Block":true`)) || bytes.Contains(encoded, []byte(`"ObjectIO"`)) {
-		t.Fatal("lease record encoding changed")
 	}
 }

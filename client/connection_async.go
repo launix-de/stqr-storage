@@ -126,7 +126,7 @@ func (t *objectTransport) enqueueOperation(ctx context.Context, m Message, mutat
 		if m.Opcode == ObjectAccepted && len(m.Body) >= 82 {
 			ref.Opcode = uint16(m.Body[80]) | uint16(m.Body[81])<<8
 		}
-		tracked = &connectionSubmission{credit: receiptCredit, sequence: t.connectionSequence, noAck: m.Kind == FireAndForget, accepted: m.Opcode == ObjectAccepted || m.Opcode == ObjectReference, message: ref}
+		tracked = &connectionSubmission{credit: receiptCredit, sequence: t.connectionSequence, noAck: m.Kind == FireAndForget, accepted: m.Opcode == ObjectAccepted, message: ref}
 		t.connectionWrites[m.ID] = tracked
 	}
 	if cut, _ := ctx.Value(connectionCutKey{}).(*connectionCut); cut != nil && !cut.captured && m.Opcode == ConnectionSync {
@@ -488,18 +488,6 @@ func (c *Client) putAsync(ctx context.Context, op uint16, id ObjectID, off uint6
 		return ErrRange
 	}
 	if len(data) > transferChunk {
-		opt.Accepted = true
-		if op == objectPut {
-			_, err := c.Put(ctx, id, data, opt)
-			return err
-		}
-		_, err := c.PutRange(ctx, id, off, data, opt)
-		return err
-	}
-	c.mu.Lock()
-	maintenance := c.maintenance
-	c.mu.Unlock()
-	if maintenance != nil {
 		opt.Accepted = true
 		if op == objectPut {
 			_, err := c.Put(ctx, id, data, opt)

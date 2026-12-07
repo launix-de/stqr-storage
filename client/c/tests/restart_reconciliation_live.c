@@ -12,7 +12,7 @@ int main(void){
  setvbuf(stdout,NULL,_IONBF,0);stqr_client*c=NULL;stqr_id bucket;stqr_request_owner owner;
  assert(!stqr_parse_id(getenv("STQR_TEST_BUCKET"),&bucket));
  assert(!stqr_dial(&c,getenv("STQR_TEST_URL"),getenv("STQR_TEST_USER"),getenv("STQR_TEST_PASSWORD"),bucket,"fs",3000));
- stqr_set_accepted_references(c,1);assert(!stqr_current_owner(c,&owner));
+ assert(!stqr_current_owner(c,&owner));
  stqr_id first_process=c->process_boot,epoch=c->write_epoch;stqr_object_id object={{111}};
  stqr_options options={.accepted=1};assert(!stqr_request_id(&options.request_id));struct live_result original={0},proof={0},fence={0};
  assert(!stqr_cas_async(c,object,1,0,"before",6,"after",5,&options,live_done,&original));

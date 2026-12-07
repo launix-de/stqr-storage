@@ -209,46 +209,6 @@ int main(void) {
         CHECK(!stqr_async_pending(c));stqr_close(c);
         puts("C asynchronous multiplexing, no-ACK writes and connection fences passed");return 0;
     }
-    if (mode && !strcmp(mode,"accepted-references")) {
-        stqr_id pin,claim;stqr_commit_mark mark;struct async_result result={0};
-        CHECK(stqr_capabilities(c)&STQR_CAP_ACCEPTED_REFERENCES);
-        stqr_set_accepted_references(c,1);
-        CHECK(!stqr_request_id(&pin)&&!stqr_request_id(&claim));
-        CHECK(!stqr_object_reference_async(c,id,pin,0,async_completed,&result));
-        async_wait(c,&result,1);CHECK(!result.error);
-        CHECK(!stqr_pending_mark(c,&mark)&&mark.sequence);
-        CHECK(!stqr_sync(c));CHECK(!stqr_reconnect(c));
-        /* Mode survives reconnect; every endpoint checks its own capability. */
-        CHECK(!stqr_object_unpin(c,id,pin));
-        CHECK(!stqr_pending_mark(c,&mark)&&mark.sequence);
-        CHECK(!stqr_object_claim(c,id,claim));
-        CHECK(!stqr_object_release_claim(c,id,claim));
-        CHECK(!stqr_sync(c));CHECK(!stqr_pending_mark(c,&mark)&&!mark.sequence);
-        stqr_close(c);puts("C accepted reference receipts and explicit fences passed");return 0;
-    }
-    if (mode && !strcmp(mode,"references")) {
-        stqr_client *other=NULL;
-        stqr_id pin, claim, second;
-        CHECK(!stqr_request_id(&pin) && !stqr_request_id(&claim) && !stqr_request_id(&second));
-        CHECK(!stqr_dial(&other,url,getenv("STQR_TEST_USER"),getenv("STQR_TEST_PASSWORD"),bucket,"fs",3000));
-        CHECK(!stqr_object_pin(c,id,pin));
-        CHECK(!stqr_object_pin(c,id,pin));
-        CHECK(!stqr_reconnect(c));
-        CHECK(stqr_object_claim(other,id,claim)==-EBUSY);
-        CHECK(!stqr_object_unpin(c,id,pin));
-        CHECK(!stqr_object_unpin(c,id,pin));
-        CHECK(!stqr_object_claim(other,id,claim));
-        CHECK(!stqr_object_claim(other,id,claim));
-        CHECK(stqr_object_pin(c,id,second)==-EBUSY);
-        CHECK(!stqr_reconnect(other));
-        CHECK(stqr_object_pin(c,id,second)==-EBUSY);
-        CHECK(!stqr_object_release_claim(other,id,claim));
-        CHECK(!stqr_object_release_claim(other,id,claim));
-        CHECK(!stqr_object_pin(c,id,second));
-        CHECK(!stqr_object_unpin(c,id,second));
-        stqr_close(other);stqr_close(c);
-        puts("C durable pin/claim coordination passed");return 0;
-    }
     if (mode && !strcmp(mode,"reuse")) {
         unsigned char before[8192], after[8192], wrong[8192];
         for (unsigned step=0;step<100;step++) {
@@ -335,21 +295,6 @@ int main(void) {
         else if (!strcmp(mode,"disconnect-stream")) {CHECK(err==-EINPROGRESS);CHECK(stqr_stat(c,id,&info)==-ENOTCONN);}
         else { CHECK(err==-EHOSTUNREACH && stqr_status(c)==503); }
         free(payload);stqr_close(c); puts("transient retry test passed"); return 0;
-    }
-    if (mode && !strcmp(mode,"routing-lease")) {
-        CHECK(!stqr_object_lease(c,0));
-        CHECK(stqr_object_lease(c,0)==-EBUSY);
-        for (unsigned step=0;step<8;step++) {
-            memset(&id,0,sizeof(id));id.bytes[0]=(step&1)?0x81:1;
-            o=fresh();o.accepted=1;CHECK(!stqr_put(c,id,"leased",6,&o,&info));
-            CHECK(!stqr_get(c,id,&data,&n,&info));
-            CHECK(n==6 && !memcmp(data,"leased",6));stqr_free(data);
-        }
-        CHECK(!stqr_sync(c));CHECK(!stqr_reconnect(c));
-        CHECK(!stqr_get(c,id,&data,&n,&info));
-        CHECK(n==6 && !memcmp(data,"leased",6));stqr_free(data);
-        CHECK(!stqr_object_lease_end(c));
-        stqr_close(c);puts("cluster lease owner redirects passed");return 0;
     }
     if (mode && !strcmp(mode,"routing")) {
         for (unsigned step=0;step<8;step++) {

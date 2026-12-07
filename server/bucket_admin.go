@@ -282,7 +282,6 @@ func (s *Server) executeBuckets(m client.Message, p principal) ([]byte, int, err
 		}
 		// A metadata draft carries the actual creator's ALL-member admission
 		// proof; an isolated preview cannot certify a cluster by itself.
-		description.ReferenceLineageComplete = s.referenceLineageCreationAllowed()
 		if _, e := s.Bucket(id); !errors.Is(e, ErrBucketNotFound) {
 			return nil, 0, ErrBucketConflict
 		}
@@ -328,7 +327,13 @@ func (s *Server) executeBuckets(m client.Message, p principal) ([]byte, int, err
 					if usage != 0 && (description.Policy.StorageStrategy == "ram") != (policy.StorageStrategy == "ram") {
 						return nil, 0, fail(501, "nonempty RAM/disk policy conversion is not implemented")
 					}
-					if usage == 0 && len(description.LocalVolumes) == 0 && !s.metadataPreview {
+					// A quota-only policy edit changes no object placement or
+					// encoding. Commit it with the administrative metadata instead
+					// of creating a rebuild job that has no data work to do.
+					unchangedDataPolicy := policy
+					unchangedDataPolicy.Version = description.Policy.Version
+					unchangedDataPolicy.Limits = description.Policy.Limits
+					if unchangedDataPolicy == description.Policy || usage == 0 && len(description.LocalVolumes) == 0 && !s.metadataPreview {
 						description.Policy = policy
 						description.DesiredPolicy = nil
 					} else {
@@ -409,9 +414,6 @@ func (s *Server) executeBuckets(m client.Message, p principal) ([]byte, int, err
 	}
 	if d.Done() != nil {
 		return nil, 0, fail(400, "invalid bucket administration message")
-	}
-	if b != nil && b.underMaintenance() {
-		return nil, 0, fail(409, "bucket is under exclusive maintenance")
 	}
 	if m.Opcode == client.BucketSetQuota && description.DesiredPolicy != nil {
 		return nil, 0, ErrBucketConflict

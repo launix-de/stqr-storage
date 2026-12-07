@@ -17,7 +17,7 @@ int main(void) {
     assert(!stqr_dial(&c,getenv("STQR_OWNER_A"),getenv("STQR_TEST_USER"),getenv("STQR_TEST_PASSWORD"),bucket,"fs",3000));
     assert(!stqr_current_owner(c,&a));struct sq_channel *owner_a=c->active;
     assert(!select_endpoint(c,getenv("STQR_OWNER_B")));assert(!stqr_current_owner(c,&b));
-    stqr_set_accepted_references(c,1);
+
     stqr_id subscription={{3}};stqr_u64 cursor=0;stqr_info info;void *data=NULL;size_t size=0;
     stqr_options seed={0};assert(!stqr_request_id(&seed.request_id));int seederr=stqr_put(c,object,NULL,0,&seed,&info);if(seederr)fprintf(stderr,"seed error %d status %d\n",seederr,stqr_status(c));assert(!seederr);
     assert(!stqr_subscribe(c,object,subscription,0,0,0,NULL,&data,&size,&info,&cursor));stqr_free(data);

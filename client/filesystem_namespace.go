@@ -5,12 +5,13 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"syscall"
 	"time"
 )
 
 // Rmdir removes an empty directory and fences its inode atomically against
-// creates through stale handles. Space is reclaimed by the offline fsck.
+// creates through stale handles. Its unlinking client reclaims it after close.
 func (f *Filesystem) Rmdir(ctx context.Context, parent ObjectID, name string) error {
 	if f.readOnly {
 		return syscall.EROFS
@@ -32,6 +33,12 @@ func (f *Filesystem) Rmdir(ctx context.Context, parent ObjectID, name string) er
 			return syscall.ENOENT
 		}
 		child, err := f.snapshot(ctx, entries[i].ID)
+		if errors.Is(err, ErrNotFound) {
+			fresh, recheck := f.snapshot(ctx, parent)
+			if recheck == nil && !bytes.Equal(fresh.raw, p.raw) {
+				continue
+			}
+		}
 		if err != nil {
 			return err
 		}
@@ -51,17 +58,19 @@ func (f *Filesystem) Rmdir(ctx context.Context, parent ObjectID, name string) er
 		}
 		removed := child.node
 		removed.removed = true
-		members, err := f.withOrphan(ctx, []fsTxMember{fsMember(p, next), fsMember(child, removed)}, child.id)
-		if err != nil {
-			return err
-		}
+		members := []fsTxMember{fsMember(p, next), fsMember(child, removed)}
+		f.openMu.Lock()
 		committed, err := f.transact(ctx, members)
+		if err == nil && committed {
+			f.markOwnedOrphanLocked(child.id)
+		}
+		f.openMu.Unlock()
 		if err != nil {
-			return err
+			return fmt.Errorf("rmdir transaction: %w", err)
 		}
 		if committed {
-			if err := f.CollectOrphans(ctx); err != nil && !errors.Is(err, ErrUnauthorized) {
-				return err
+			if err := f.CollectOrphans(ctx); err != nil && !errors.Is(err, ErrUnauthorized) && !errors.Is(err, ErrNotFound) {
+				return fmt.Errorf("rmdir cleanup: %w", err)
 			}
 			return nil
 		}
@@ -113,6 +122,9 @@ func (f *Filesystem) RenameWithFlags(ctx context.Context, parent ObjectID, name 
 	}
 	for attempt := 0; attempt < 128; attempt++ {
 		members, noop, err := f.planRename(ctx, parent, name, newParent, newName, flags)
+		if errors.Is(err, ErrPrecondition) || errors.Is(err, ErrWouldBlock) {
+			continue
+		}
 		if err != nil {
 			return err
 		}
@@ -122,12 +134,29 @@ func (f *Filesystem) RenameWithFlags(ctx context.Context, parent ObjectID, name 
 		if members == nil {
 			continue
 		} // conflicting snapshots; read a fresh plan
+		f.openMu.Lock()
 		committed, err := f.transact(ctx, members)
+		if errors.Is(err, ErrPrecondition) || errors.Is(err, ErrWouldBlock) {
+			f.openMu.Unlock()
+			continue
+		}
+		if err == nil && committed {
+			for _, member := range members {
+				if member.id == filesystemOrphansID || len(member.after) == 0 {
+					continue
+				}
+				n, decodeErr := decodeFSNode(member.after)
+				if decodeErr == nil && fsLinks(n) == 0 {
+					f.markOwnedOrphanLocked(member.id)
+				}
+			}
+		}
+		f.openMu.Unlock()
 		if err != nil {
 			return err
 		}
 		if committed {
-			if err := f.CollectOrphans(ctx); err != nil && !errors.Is(err, ErrUnauthorized) {
+			if err := f.CollectOrphans(ctx); err != nil && !errors.Is(err, ErrUnauthorized) && !errors.Is(err, ErrNotFound) {
 				return err
 			}
 			return nil
@@ -335,12 +364,6 @@ func (f *Filesystem) planRename(ctx context.Context, parent ObjectID, name strin
 			n = s.node
 		}
 		members = append(members, fsMember(s, n))
-	}
-	if j >= 0 && flags != FSRenameExchange && fsLinks(replacements[target.id]) == 0 {
-		members, err = f.withOrphan(ctx, members, target.id)
-		if err != nil {
-			return nil, false, err
-		}
 	}
 	return members, false, nil
 }

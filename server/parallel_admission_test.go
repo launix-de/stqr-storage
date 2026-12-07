@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"io"
 	"path/filepath"
@@ -698,51 +697,6 @@ func TestParallelAdmissionCloseWaitsForActivePublisher(t *testing.T) {
 	assertParallelReservationsEmpty(t, s, b)
 }
 
-func TestParallelAdmissionLeaseWaitsAndRevokesLaterWrites(t *testing.T) {
-	s, b, _, _, _ := parallelAdmissionFixture(t, true, "logical", 16<<30)
-	p := quotaPrincipal(t, s)
-	gate := &parallelPayloadGate{Reader: bytes.NewReader([]byte("first")), entered: make(chan struct{}), release: make(chan struct{})}
-	var once sync.Once
-	release := func() { once.Do(func() { close(gate.release) }) }
-	defer release()
-	first := make(chan error, 1)
-	go func() {
-		_, err := b.mutateUnmetered(context.Background(), p, volume.ObjectID{2}, 0x0102, 0, 5, gate, nil, parallelOpts())
-		first <- err
-	}()
-	select {
-	case <-gate.entered:
-	case <-time.After(3 * time.Second):
-		t.Fatal("publisher did not start")
-	}
-	_, epoch, err := s.leaseMembers()
-	if err != nil {
-		t.Fatal(err)
-	}
-	request := leaseRequest{Action: 1, Lease: bucketLease{Bucket: b.ID(), Epoch: epoch, Sequence: 1, Request: client.NewRequestID(), Token: client.NewRequestID(), Owner: s.control.ledger.node, Boot: s.boot, User: p.User.ID, Username: p.User.Name, ObjectIO: true, ReadOnly: true}}
-	body, err := json.Marshal(request)
-	if err != nil {
-		t.Fatal(err)
-	}
-	leased := make(chan error, 1)
-	go func() {
-		_, err := s.receiveBucketLease(context.Background(), body, s.control.ledger.node)
-		leased <- err
-	}()
-	select {
-	case err := <-leased:
-		t.Fatal("lease passed active shared publisher", err)
-	case <-time.After(25 * time.Millisecond):
-	}
-	release()
-	awaitParallel(t, first)
-	awaitParallel(t, leased)
-	if _, err = b.Put(context.Background(), p, volume.ObjectID{130}, []byte("forbidden"), parallelOpts()); err == nil {
-		t.Fatal("new publisher ignored installed read-only lease")
-	}
-	assertParallelReservationsEmpty(t, s, b)
-}
-
 func TestParallelAdmissionMapChangeWaitsAndRevalidatesAuthority(t *testing.T) {
 	s, b, _, _, _ := parallelAdmissionFixture(t, true, "logical", 16<<30)
 	p := quotaPrincipal(t, s)
@@ -996,7 +950,7 @@ func TestParallelQuotaLogicalPublicationSurvivesLaterPhysicalCleanupFailure(t *t
 func TestParallelAdmissionFixtureRequiresInheritedLogicalProof(t *testing.T) {
 	s, b, _, _, _ := parallelAdmissionFixture(t, true, "logical", 16<<30)
 	p := quotaPrincipal(t, s)
-	ids := []volume.ObjectID{{2}, volume.ObjectID(client.ObjectReferenceRootID())}
+	ids := []volume.ObjectID{{2}, volume.ObjectID(legacyReferenceRootID())}
 	s.opMu.Lock()
 	for _, id := range ids {
 		if !s.parallelMutationCandidate(b, p, id) {
@@ -1041,13 +995,12 @@ func quotaStripeOptions(bucket volume.ID, id volume.ObjectID) volume.Options {
 type exclusiveMutationKey struct{}
 
 func (s *Server) parallelMutationCandidate(b *Bucket, p principal, id volume.ObjectID) bool {
-	if p.cowInternal || s.controller == nil || s.control == nil || s.replicas == nil || b.underMaintenance() {
+	if p.cowInternal || s.controller == nil || s.control == nil || s.replicas == nil {
 		return false
 	}
 	d := b.storageDescription()
-	// Ordinary inherited logical bytes require the exclusive COW proof. The
-	// private unlimited reference root has no inherited contents or logical cap.
-	if (len(d.ClonePeers) != 0 && !parallelReferenceCoordination(b, p, id)) || d.DesiredPolicy != nil || d.State != BucketActive || d.Policy.PlacementMode == "everywhere" {
+	// Inherited logical bytes require the exclusive COW proof.
+	if len(d.ClonePeers) != 0 || d.DesiredPolicy != nil || d.State != BucketActive || d.Policy.PlacementMode == "everywhere" {
 		return false
 	}
 	entry, ok := s.placement.Load().lookup(client.ID(b.ID()), client.ObjectID(id))
@@ -1089,7 +1042,7 @@ func (s *Server) parallelMutationReadyProof(b *Bucket, p principal, id volume.Ob
 	if image == nil {
 		return false
 	}
-	if parallelUsageUnbounded(b, p, id) {
+	if parallelUsageUnbounded(b, p) {
 		return true
 	}
 	if d.PrefixOwnerID != "" && !s.parallelUserQuotaReady(d.PrefixOwnerID) {
@@ -1109,7 +1062,7 @@ func (s *Server) parallelMutationReadyProof(b *Bucket, p principal, id volume.Ob
 // admission; map changes invalidate the zero-pending proof as well. Followers
 // cannot introduce primary growth without a placement publication.
 func (s *Server) prepareParallelMutation(b *Bucket, p principal, id volume.ObjectID) error {
-	if !s.parallelMutationCandidate(b, p, id) || parallelUsageUnbounded(b, p, id) {
+	if !s.parallelMutationCandidate(b, p, id) || parallelUsageUnbounded(b, p) {
 		return nil
 	}
 	if owner := b.storageDescription().PrefixOwnerID; owner != "" {

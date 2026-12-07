@@ -4,10 +4,8 @@ package client
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"errors"
 	"fmt"
-	"sort"
 )
 
 // FSCheckResult counts live bucket objects, not volume tombstones or retry
@@ -18,24 +16,19 @@ type FSCheckResult struct {
 	WhiteoutsRemoved, DirectoriesPruned uint64
 }
 
-// CheckFilesystem acquires exclusive maintenance on this bucket, validates the
-// complete root-reachable graph, then deletes all unreachable live objects.
-// Use a dedicated connection and Close it afterward to release maintenance.
-// No reconnect/replay is permitted after acquiring maintenance; rerun after a
-// disconnect. The bucket must contain only this filesystem, with all mounts closed.
-func (c *Client) CheckFilesystem(ctx context.Context) (FSCheckResult, error) {
-	if err := c.beginMaintenance(ctx); err != nil {
-		return FSCheckResult{}, err
+// CheckFilesystem validates the complete root-reachable graph, then deletes
+// unreachable live objects. The caller must close every mount of this bucket
+// before invoking it; the server does not hold a cross-request filesystem lock.
+// An interrupted run can be restarted from the beginning.
+func (c *Client) CheckFilesystem(ctx context.Context, uppers ...*Client) (FSCheckResult, error) {
+	stores := make([]FilesystemStore, len(uppers))
+	for i, upper := range uppers {
+		if upper == nil || upper.BucketID() == c.BucketID() {
+			return FSCheckResult{}, ErrPrecondition
+		}
+		stores[i] = upper
 	}
-	result, err := checkFilesystem(ctx, c)
-	if err == nil {
-		err = c.ReclaimBucketMetadata(ctx)
-	}
-	return result, err
-}
-
-func (c *Client) beginMaintenance(ctx context.Context) error {
-	return c.beginMaintenanceCommand(ctx, BucketMaintenance, false)
+	return checkFilesystemWithUppers(ctx, c, stores, nil)
 }
 
 type fsCheckObject = ObjectEntry
@@ -46,17 +39,16 @@ type fsCheckStore interface {
 }
 
 func (c *Client) scanFilesystemObjects(ctx context.Context, after *ObjectID, limit uint32) ([]fsCheckObject, *ObjectID, error) {
-	return c.scanObjectEntries(ctx, after, limit, BucketScan)
+	return c.ScanObjects(ctx, after, limit)
 }
 
 func checkFilesystem(ctx context.Context, store fsCheckStore, opaqueRoots ...ObjectID) (FSCheckResult, error) {
+	return checkFilesystemWithUppers(ctx, store, nil, opaqueRoots)
+}
+
+func checkFilesystemWithUppers(ctx context.Context, store fsCheckStore, uppers []FilesystemStore, opaqueRoots []ObjectID) (FSCheckResult, error) {
 	ctx = context.WithValue(ctx, fsOfflineRecoveryKey{}, true)
 	var result FSCheckResult
-	if reset, ok := store.(interface{ ResetAbandonedObjectReferences(context.Context) error }); ok {
-		if err := reset.ResetAbandonedObjectReferences(ctx); err != nil {
-			return result, err
-		}
-	}
 	if raw, _, err := store.Get(ctx, FilesystemRootID()); err == nil && len(raw) >= 4 && string(raw[:4]) == "STOR" {
 		return result, ErrOverlayNeedsLower
 	}
@@ -64,153 +56,177 @@ func checkFilesystem(ctx context.Context, store fsCheckStore, opaqueRoots ...Obj
 	if err := f.recoverNamespace(ctx); err != nil {
 		return result, fmt.Errorf("fsck namespace recovery; nothing deleted: %w", err)
 	}
-	if err := prepareDependencyOrphans(ctx, &f, store); err != nil {
-		return result, fmt.Errorf("fsck dependency orphan recovery; nothing deleted: %w", err)
-	}
 	inventory, err := filesystemInventory(ctx, store)
 	if err != nil {
 		return result, err
 	}
-	result.Scanned = uint64(len(inventory))
+	defer inventory.Close()
+	result.Scanned = inventory.Len()
 	mark := newFSCheckMarker(store, inventory)
 	if err := mark.inode(ctx, FilesystemRootID(), true); err != nil {
 		return result, fmt.Errorf("fsck validation; nothing deleted: %w", err)
 	}
-	if err := protectFilesystemDependencies(ctx, store, inventory, mark); err != nil {
-		return result, fmt.Errorf("fsck dependency validation; nothing deleted: %w", err)
+	if err := markExplicitUpperDependencies(ctx, store, uppers, inventory, mark); err != nil {
+		return result, fmt.Errorf("fsck upper dependency validation; nothing deleted: %w", err)
 	}
-	for id, record := range mark.links {
-		refs := mark.references[id]
+	if err := inventory.each(func(record fsCheckRecord) error {
+		if record.role != fsCheckInode {
+			return nil
+		}
+		refs := record.references
 		if record.kind == fsDirectory {
 			expected := uint64(1)
-			if refs == 0 && mark.dependencies[id] {
+			if refs == 0 && record.dependency {
 				expected = 0
 			}
 			if refs != expected {
-				return result, fmt.Errorf("directory has multiple parents: %w", ErrFSFormat)
+				return fmt.Errorf("directory has multiple parents: %w", ErrFSFormat)
 			}
-		} else if refs != uint64(record.count) {
-			return result, fmt.Errorf("inode %s link count does not match namespace; nothing deleted: %w", id, ErrFSFormat)
+		} else if refs != uint64(record.links) {
+			return fmt.Errorf("inode %s link count does not match namespace; nothing deleted: %w", record.id, ErrFSFormat)
 		}
+		return nil
+	}); err != nil {
+		return result, err
 	}
 	for _, id := range opaqueRoots {
-		if _, ok := inventory[id]; !ok {
+		if !inventory.has(id) {
 			return result, fmt.Errorf("missing opaque root %s; nothing deleted: %w", id, ErrNotFound)
 		}
-		if role := mark.roles[id]; role != 0 && role != 4 {
+		if record, _ := inventory.get(id); record.role != 0 && record.role != 4 {
 			return result, ErrFSFormat
 		}
-		mark.roles[id] = 4
+		inventory.update(id, func(r *fsCheckRecord) { r.role = 4 })
 	}
-	return filesystemSweep(ctx, store, inventory, mark.roles)
+	return filesystemSweep(ctx, store, inventory)
 }
 
-// Dependency pins are live application roots, even when their owning upper
-// bucket or COW snapshot is offline. Unlike crashed open references, they must
-// survive ordinary fsck; releasing them requires global graph knowledge.
-func protectFilesystemDependencies(ctx context.Context, store fsCheckStore, inventory map[ObjectID]ObjectInfo, mark *fsCheckMarker) error {
-	// This operational root is independent of COW dependency pins. Keeping
-	// only its inode (or sweeping its pages before its inode) breaks later
-	// unlink/rename when an offline sweep is interrupted and mounts resume.
-	if _, exists := inventory[filesystemOrphansID]; exists {
-		if err := mark.inode(ctx, filesystemOrphansID, false); err != nil {
-			return err
-		}
+// The caller supplies every offline overlay upper. Reachability is read from
+// the upper filesystem format; the server does not track application references.
+func markExplicitUpperDependencies(ctx context.Context, lower fsCheckStore, uppers []FilesystemStore, inventory *fsCheckInventory, mark *fsCheckMarker) error {
+	var expected BucketID
+	if c, ok := lower.(*Client); ok {
+		expected = c.BucketID()
 	}
-	reader, ok := store.(interface {
-		ReadObjectDependencies(context.Context) ([]ObjectID, error)
-	})
-	if !ok {
-		return nil
-	}
-	ids, err := reader.ReadObjectDependencies(ctx)
-	if err != nil {
-		return err
-	}
-	if len(ids) == 0 {
-		return nil
-	}
-	if _, exists := inventory[ObjectReferenceRootID()]; exists {
-		mark.roles[ObjectReferenceRootID()] = 4
-	}
-	for _, id := range ids {
-		if id == ObjectReferenceRootID() {
-			return ErrFSFormat
-		}
-		if mark.dependencies == nil {
-			mark.dependencies = map[ObjectID]bool{}
-		}
-		mark.dependencies[id] = true
-		if err := mark.inode(ctx, id, false); err != nil {
-			return err
-		}
-		// The dependency is a lifetime root, not an extra POSIX hard link.
-		mark.references[id]--
-	}
-
-	return nil
-}
-
-// Keep a bounded queue of dependency-protected zero-link inodes. Once an upper
-// graph releases its last anchor, a cooperating lower writer can finish normal
-// cleanup rather than losing discoverability in an earlier offline sweep.
-func prepareDependencyOrphans(ctx context.Context, f *Filesystem, store fsCheckStore) error {
-	reader, ok := store.(interface {
-		ReadObjectDependencies(context.Context) ([]ObjectID, error)
-	})
-	if !ok {
-		return nil
-	}
-	dependencies, err := reader.ReadObjectDependencies(ctx)
-	if err != nil || len(dependencies) == 0 {
-		return err
-	}
-	var keep []ObjectID
-	for _, id := range dependencies {
-		n, _, err := f.load(ctx, id)
+	for _, upper := range uppers {
+		raw, _, err := upper.Get(ctx, FilesystemRootID())
 		if err != nil {
 			return err
 		}
-		if fsLinks(n) == 0 {
-			keep = append(keep, id)
+		linked, _, err := decodeOverlayRoot(raw)
+		if err != nil || expected != (BucketID{}) && linked != expected {
+			return ErrOverlayNeedsLower
 		}
-	}
-	sort.Slice(keep, func(i, j int) bool { return bytes.Compare(keep[i][:], keep[j][:]) < 0 })
-	s, old, err := f.orphanSnapshot(ctx, len(keep) > 0)
-	if errors.Is(err, ErrNotFound) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	if len(old) == len(keep) {
-		equal := true
-		for i := range old {
-			equal = equal && old[i] == keep[i]
+		overlay, err := OpenOverlayFilesystem(ctx, lower, upper, OverlayOptions{LowerBucketID: linked, ReadOnly: true, RequireExisting: true})
+		if err != nil {
+			return err
 		}
-		if equal {
+		state, _, _, err := overlay.state(ctx)
+		if err != nil {
+			return err
+		}
+		visits, err := newFSCheckVisits()
+		if err != nil {
+			return err
+		}
+		markTarget := func(id ObjectID) error {
+			if id == (ObjectID{}) {
+				return nil
+			}
+			record, ok := inventory.get(id)
+			if !ok {
+				return fmt.Errorf("upper references missing lower inode %s: %w", id, ErrNotFound)
+			}
+			if record.dependency {
+				return nil
+			}
+			inventory.update(id, func(r *fsCheckRecord) { r.dependency = true })
+			if err := mark.inode(ctx, id, false); err != nil {
+				return err
+			}
+			inventory.update(id, func(r *fsCheckRecord) { r.references-- })
+			return inventory.checked()
+		}
+		var walk func(ObjectID, int) error
+		walk = func(id ObjectID, depth int) error {
+			if depth > 1024 {
+				return ErrFSFormat
+			}
+			seen, err := visits.has(id, 1)
+			if err != nil {
+				return err
+			}
+			if seen {
+				return nil
+			}
+			if _, err = visits.add(id, 1); err != nil {
+				return err
+			}
+			if dir := state.dirs[id]; dir != nil {
+				if err = markTarget(dir.lower); err != nil {
+					return err
+				}
+			}
+			var node fsNode
+			if id != FilesystemRootID() {
+				node, _, err = overlay.upper.load(ctx, id)
+			}
+			if err == nil && id != FilesystemRootID() {
+				if err = markTarget(node.blob.lowerOwner); err != nil {
+					return err
+				}
+				if err = markTarget(node.blob.source); err != nil {
+					return err
+				}
+				if node.blob.lower && node.blob.lowerOwner == (ObjectID{}) {
+					if err = markTarget(id); err != nil {
+						return err
+					}
+				}
+			} else if !errors.Is(err, ErrNotFound) {
+				return err
+			}
+			info, err := overlay.stat(ctx, state, string(state.rootRaw), id)
+			if err != nil {
+				return err
+			}
+			if !info.Directory {
+				return nil
+			}
+			entries, err := overlay.entries(ctx, state, id)
+			if err != nil {
+				return err
+			}
+			for _, entry := range entries {
+				if err = walk(entry.ID, depth+1); err != nil {
+					return err
+				}
+			}
 			return nil
 		}
-	}
-	n := s.node
-	body := encodeFSOrphans(keep)
-	if err := f.stableBody(ctx, &n, body); err != nil {
-		return err
-	}
-	n.blob.digest = sha256.Sum256(body)
-	committed, err := f.transact(ctx, []fsTxMember{fsMember(s, n)})
-	if err != nil {
-		return err
-	}
-	if !committed {
-		return ErrPrecondition
+		err = walk(FilesystemRootID(), 0)
+		visits.Close()
+		if err != nil {
+			return err
+		}
 	}
 	return nil
 }
 
-func filesystemInventory(ctx context.Context, store fsCheckStore) (map[ObjectID]ObjectInfo, error) {
-	inventory := map[ObjectID]ObjectInfo{}
+func filesystemInventory(ctx context.Context, store fsCheckStore) (*fsCheckInventory, error) {
+	inventory, err := newFSCheckInventory()
+	if err != nil {
+		return nil, err
+	}
+	success := false
+	defer func() {
+		if !success {
+			_ = inventory.Close()
+		}
+	}()
 	var after *ObjectID
+	var previous ObjectID
+	first := true
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -220,10 +236,15 @@ func filesystemInventory(ctx context.Context, store fsCheckStore) (map[ObjectID]
 			return nil, fmt.Errorf("fsck inventory: %w", err)
 		}
 		for _, object := range page {
-			if _, exists := inventory[object.ID]; exists {
+			if !first && compareObjectID(previous, object.ID) >= 0 {
 				return nil, ErrProtocol
 			}
-			inventory[object.ID] = object.Info
+			first = false
+			previous = object.ID
+			inventory.append(fsCheckRecord{id: object.ID, length: object.Info.Length})
+			if err := inventory.checked(); err != nil {
+				return nil, err
+			}
 		}
 		if next == nil {
 			break
@@ -233,32 +254,33 @@ func filesystemInventory(ctx context.Context, store fsCheckStore) (map[ObjectID]
 		}
 		after = next
 	}
+	success = true
 	return inventory, nil
 }
-func newFSCheckMarker(store fsCheckStore, inventory map[ObjectID]ObjectInfo) *fsCheckMarker {
-	return &fsCheckMarker{references: map[ObjectID]uint64{}, links: map[ObjectID]fsCheckLinks{}, store: store, inventory: inventory, roles: map[ObjectID]uint8{}, indexes: map[ObjectID]fsCheckIndex{}, visiting: map[ObjectID]bool{}, lowerSources: map[ObjectID]fsCheckLower{}}
+func newFSCheckMarker(store fsCheckStore, inventory *fsCheckInventory) *fsCheckMarker {
+	return &fsCheckMarker{store: store, inventory: inventory, visiting: map[ObjectID]bool{}}
 }
-func filesystemSweep(ctx context.Context, store fsCheckStore, inventory map[ObjectID]ObjectInfo, roles map[ObjectID]uint8) (FSCheckResult, error) {
-	result := FSCheckResult{Scanned: uint64(len(inventory)), Reachable: uint64(len(roles))}
-	garbage := make([]ObjectID, 0, len(inventory)-len(roles))
-	for id := range inventory {
-		if roles[id] == 0 {
-			garbage = append(garbage, id)
-		}
+func filesystemSweep(ctx context.Context, store fsCheckStore, inventory *fsCheckInventory) (FSCheckResult, error) {
+	result := FSCheckResult{Scanned: inventory.Len()}
+	if err := inventory.checked(); err != nil {
+		return result, err
 	}
-	sort.Slice(garbage, func(i, j int) bool { return bytes.Compare(garbage[i][:], garbage[j][:]) < 0 })
-	for _, id := range garbage {
-		if err := ctx.Err(); err != nil {
-			return result, err
+	err := inventory.each(func(record fsCheckRecord) error {
+		if record.role != 0 {
+			result.Reachable++
+			return nil
 		}
-		info := inventory[id]
-		if err := store.Delete(ctx, id, DeleteOptions{RequestID: NewRequestID()}); err != nil {
-			return result, fmt.Errorf("fsck delete %s (rerun fsck to finish): %w", id, err)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := store.Delete(ctx, record.id, DeleteOptions{RequestID: NewRequestID()}); err != nil {
+			return fmt.Errorf("fsck delete %s (rerun fsck to finish): %w", record.id, err)
 		}
 		result.Deleted++
-		result.DeletedBytes += info.Length
-	}
-	return result, nil
+		result.DeletedBytes += record.length
+		return nil
+	})
+	return result, err
 }
 
 const (
@@ -276,50 +298,48 @@ type fsCheckLinks struct {
 	count uint32
 }
 type fsCheckMarker struct {
-	dependencies map[ObjectID]bool
-	references   map[ObjectID]uint64
-	links        map[ObjectID]fsCheckLinks
-	store        fsCheckStore
-	inventory    map[ObjectID]ObjectInfo
-	roles        map[ObjectID]uint8
-	indexes      map[ObjectID]fsCheckIndex
-	visiting     map[ObjectID]bool
-	lower        *Filesystem
-	lowerSources map[ObjectID]fsCheckLower
+	store     fsCheckStore
+	inventory *fsCheckInventory
+	visiting  map[ObjectID]bool
+	lower     *Filesystem
 }
 
 func (m *fsCheckMarker) object(ctx context.Context, id ObjectID, role uint8) ([]byte, error) {
-	info, exists := m.inventory[id]
+	record, exists := m.inventory.get(id)
 	if !exists {
 		return nil, fmt.Errorf("missing referenced object %s: %w", id, ErrNotFound)
 	}
-	if old := m.roles[id]; old != 0 && old != role {
+	if old := record.role; old != 0 && old != role {
 		return nil, ErrFSFormat
 	}
 	data, actual, err := m.store.Get(ctx, id)
 	if err != nil {
 		return nil, err
 	}
-	if actual.Length != info.Length || uint64(len(data)) != info.Length || len(data) > FSObjectSize {
+	if actual.Length != record.length || uint64(len(data)) != record.length || len(data) > FSObjectSize {
 		return nil, ErrFSFormat
 	}
-	m.roles[id] = role
+	m.inventory.update(id, func(r *fsCheckRecord) { r.role = role })
+	if err := m.inventory.checked(); err != nil {
+		return nil, err
+	}
 	return data, nil
 }
 
 func (m *fsCheckMarker) inode(ctx context.Context, id ObjectID, root bool) error {
-	if m.references == nil {
-		m.references = map[ObjectID]uint64{}
-		m.links = map[ObjectID]fsCheckLinks{}
+	if !m.inventory.update(id, func(r *fsCheckRecord) { r.references++ }) {
+		return fmt.Errorf("missing referenced inode %s: %w", id, ErrNotFound)
 	}
-	m.references[id]++
+	if err := m.inventory.checked(); err != nil {
+		return err
+	}
 	if len(m.visiting) >= 1024 {
 		return fmt.Errorf("directory nesting exceeds fsck limit: %w", ErrFSFormat)
 	}
 	if m.visiting[id] {
 		return fmt.Errorf("directory cycle at %s: %w", id, ErrFSFormat)
 	}
-	if m.roles[id] == fsCheckInode {
+	if record, _ := m.inventory.get(id); record.role == fsCheckInode {
 		return nil
 	}
 	data, err := m.object(ctx, id, fsCheckInode)
@@ -330,7 +350,10 @@ func (m *fsCheckMarker) inode(ctx context.Context, id ObjectID, root bool) error
 	if err != nil {
 		return err
 	}
-	m.links[id] = fsCheckLinks{kind: node.kind, count: fsLinks(node)}
+	m.inventory.update(id, func(r *fsCheckRecord) { r.kind, r.links = node.kind, fsLinks(node) })
+	if err := m.inventory.checked(); err != nil {
+		return err
+	}
 	if root && node.kind != fsDirectory {
 		return ErrFSFormat
 	}
@@ -352,7 +375,8 @@ func (m *fsCheckMarker) inode(ctx context.Context, id ObjectID, root bool) error
 		m.visiting[id] = true
 		defer delete(m.visiting, id)
 		f := Filesystem{store: m.store, directoryMemoryLimit: 64 << 20}
-		if node.removed && m.dependencies[id] {
+		record, _ := m.inventory.get(id)
+		if node.removed && record.dependency {
 			node.removed = false
 		}
 		entries, err := f.directory(ctx, node)
@@ -379,20 +403,20 @@ func (m *fsCheckMarker) segment(ctx context.Context, segment fsSegment, depth ui
 		if segment.lower {
 			return m.lowerSource(ctx, segment.id, segment.offset, segment.length, 0)
 		}
-		info, ok := m.inventory[segment.id]
+		record, ok := m.inventory.get(segment.id)
 		sparse, _ := ctx.Value(fsSparsePageKey{}).(bool)
-		if !ok || segment.offset > FSObjectSize || segment.length > FSObjectSize-segment.offset || (!sparse && (segment.offset > info.Length || segment.length > info.Length-segment.offset)) {
-			return fmt.Errorf("invalid data span %s offset=%d length=%d stored=%d mutable=%t: %w", segment.id, segment.offset, segment.length, info.Length, sparse, ErrFSFormat)
+		if !ok || segment.offset > FSObjectSize || segment.length > FSObjectSize-segment.offset || (!sparse && (segment.offset > record.length || segment.length > record.length-segment.offset)) {
+			return fmt.Errorf("invalid data span %s offset=%d length=%d stored=%d mutable=%t: %w", segment.id, segment.offset, segment.length, record.length, sparse, ErrFSFormat)
 		}
-		if m.roles[segment.id] == fsCheckData {
+		if record.role == fsCheckData {
 			return nil
 		}
 		_, err := m.object(ctx, segment.id, fsCheckData)
 		return err
 	}
 	shape := fsCheckIndex{segment.length, depth}
-	if old, ok := m.indexes[segment.id]; ok {
-		if old != shape {
+	if record, ok := m.inventory.get(segment.id); ok && record.role == fsCheckIndexRole {
+		if record.indexLen != shape.length || record.indexDepth != shape.depth {
 			return ErrFSFormat
 		}
 		return nil
@@ -405,7 +429,10 @@ func (m *fsCheckMarker) segment(ctx context.Context, segment fsSegment, depth ui
 	if err != nil {
 		return err
 	}
-	m.indexes[segment.id] = shape
+	m.inventory.update(segment.id, func(r *fsCheckRecord) { r.indexLen, r.indexDepth = shape.length, shape.depth })
+	if err := m.inventory.checked(); err != nil {
+		return err
+	}
 	for _, child := range children {
 		if err = m.segment(ctx, child, depth-1); err != nil {
 			return err
@@ -414,19 +441,8 @@ func (m *fsCheckMarker) segment(ctx context.Context, segment fsSegment, depth ui
 	return nil
 }
 
-// BeginMaintenance excludes other bucket clients until Close. It is intended for
-// offline tools and exclusive block-device exports. It never reconnects after a
-// lost session, and fails if distributed exclusion is unavailable.
-func (c *Client) BeginMaintenance(ctx context.Context) error { return c.beginMaintenance(ctx) }
-
-// CheckFilesystemWithOpaqueRoots validates the filesystem graph while retaining
-// application-owned opaque objects. Call BeginMaintenance successfully first,
-// then read/validate the application's root manifest under that same exclusion.
-// A dedicated connection must be closed afterward. Missing roots abort the sweep.
+// CheckFilesystemWithOpaqueRoots retains application-owned opaque objects while
+// checking the filesystem graph. All mounts must be closed. Missing roots abort.
 func (c *Client) CheckFilesystemWithOpaqueRoots(ctx context.Context, roots []ObjectID) (FSCheckResult, error) {
-	result, err := checkFilesystem(ctx, c, roots...)
-	if err == nil {
-		err = c.ReclaimBucketMetadata(ctx)
-	}
-	return result, err
+	return checkFilesystem(ctx, c, roots...)
 }

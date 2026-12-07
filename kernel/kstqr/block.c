@@ -380,7 +380,7 @@ static void ks_bio_worker(struct work_struct *work)
 	}
 	if (!err && bio->bi_opf & REQ_FUA)
 		err = ks_bd_sync_locked(b);
-	/* Never silently reacquire a lost lease or replay an uncertain mutation. */
+	/* Never replay an uncertain mutation after transport or protocol failure. */
 	if (err == -EINPROGRESS || err == -ENOTCONN || err == -ECONNRESET || err == -EPIPE ||
 	    err == -ETIMEDOUT || err == -ESTALE || err == -EPROTO || err == -EBADMSG ||
 	    err == -EIO || err == -EACCES)
@@ -612,9 +612,6 @@ int ks_bd_fill_super(struct super_block *sb, const char *url, const char *user,
 	if (!b->queue)
 		return -ENOMEM;
 	err = stqr_dial(&b->rpc.client, url, user, password, bucket, "bd", timeout);
-	if (err)
-		return err;
-	err = ks_bd_claim(b->rpc.client, readonly);
 	if (err)
 		return err;
 	err = stqr_stat(b->rpc.client, ks_root_id, &info);

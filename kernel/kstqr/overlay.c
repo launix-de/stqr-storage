@@ -3,7 +3,6 @@
  * native Go/FUSE wire format, not a second overlay representation. */
 #include <linux/dcache.h>
 #include <linux/refcount.h>
-static int ov_lower_reference_attr(struct ks_node *, stqr_id, struct buf *);
 struct ov_dir {
 	stqr_object_id id, lower;
 	u8 row_digest[32];
@@ -586,7 +585,7 @@ static int ov_publish(struct ks_fs *f, struct ks_overlay_state *s)
 		blob(&root, node.p, node.n);
 		if (root.err)
 			err = root.err;
-		else if ((content.edits || s->orphan || f->references) && s->root_head.n) {
+		else if ((content.edits || s->orphan) && s->root_head.n) {
 			struct member *m = sq_alloc(3 * sizeof(*m));
 			unsigned count = 1;
 			if (!m) {
@@ -601,12 +600,6 @@ static int ov_publish(struct ks_fs *f, struct ks_overlay_state *s)
 				m[count] = s->orphan_member;
 				memset(&s->orphan_member, 0, sizeof(s->orphan_member));
 				count++;
-			}
-			if (s->orphan) {
-				bool queued;
-				err = orphan_member(f, s->orphan_id, true, &m[count], &queued);
-				if (!err && queued)
-					count++;
 			}
 			if (!err) {
 				err = transact(f, m, count);
@@ -781,22 +774,11 @@ static int ov_dir(struct ks_fs *f, struct ks_overlay_state *s, stqr_object_id id
 	struct ov_dir *d = ov_find(s, id);
 	int err;
 	struct ks_snapshot base = {0};
-	stqr_id temporary = {{0}}, anchor = {{0}};
-	bool pinned = false;
-	struct buf attrs = {0};
 	if (d) {
 		if (d->node.removed)
 			return -ENOENT;
 		*out = d;
 		return 0;
-	}
-	if (f->lower->references) {
-		err = stqr_request_id(&temporary);
-		if (!err)
-			err = ks_object_reference(f->lower, id, temporary, 0);
-		if (err)
-			return err;
-		pinned = true;
 	}
 	ks_cache_forget(f->lower, id);
 	err = ks_plain_snapshot(f->lower, id, &base);
@@ -813,19 +795,7 @@ static int ov_dir(struct ks_fs *f, struct ks_overlay_state *s, stqr_object_id id
 	}
 	d->id = id;
 	d->lower = id;
-	if (pinned) {
-		err = anchor_reserve(f, id, id, &anchor);
-		if (!err)
-			err = ks_object_reference(f->lower, id, anchor, 4);
-		if (!err)
-			err = ov_lower_reference_attr(&base.node, anchor, &attrs);
-	}
-	else
-		err = 0;
-	if (!err)
-		err = ov_node(d, &base.node);
-	if (pinned)
-		d->metadata = true;
+	err = ov_node(d, &base.node);
 	ks_snapshot_free(&base);
 	if (!err)
 		err = ov_add_dir(s, d);
@@ -834,16 +804,10 @@ static int ov_dir(struct ks_fs *f, struct ks_overlay_state *s, stqr_object_id id
 		sq_free(d);
 		goto fail;
 	}
-	if (pinned)
-		ks_retire_pin(f->lower, id, temporary);
-	drop(&attrs);
 	*out = d;
 	return 0;
 fail:
 	ks_snapshot_free(&base);
-	drop(&attrs);
-	if (pinned)
-		ks_retire_pin(f->lower, id, temporary);
 	return err;
 }
 static int ov_inode_match(struct inode *, void *);
@@ -1294,57 +1258,12 @@ static int ov_destination(struct ks_fs *f, struct ks_overlay_state *s, stqr_obje
 	*out = path;
 	return 0;
 }
-static int ov_lower_reference_attr(struct ks_node *node, stqr_id token, struct buf *attrs)
-{
-	static const char name[] = "trusted.stqr.lower-reference";
-	struct buf old = {.p = (u8 *)node->xattrs, .n = node->xattrs_size};
-	unsigned count = old.p ? readnum(&old, 4) : 0;
-	bool exists = false, inserted = false;
-	for (unsigned i = 0; i < count; i++) {
-		size_t kn, vn;
-		const u8 *key = readblob(&old, &kn);
-		readblob(&old, &vn);
-		if (kn == sizeof(name) - 1 && !memcmp(key, name, kn))
-			exists = true;
-	}
-	if (old.err || (!exists && count >= 128))
-		return old.err ? old.err : -ENOSPC;
-	number(attrs, count + !exists, 4);
-	old.pos = old.p ? 4 : 0;
-	for (unsigned i = 0; i < count; i++) {
-		size_t kn, vn;
-		const u8 *key = readblob(&old, &kn), *value = readblob(&old, &vn);
-		int cmp = memcmp(name, key, min_t(size_t, sizeof(name) - 1, kn));
-		if (!cmp)
-			cmp = (sizeof(name) - 1 > kn) - (sizeof(name) - 1 < kn);
-		if (!inserted && cmp <= 0) {
-			blob(attrs, name, sizeof(name) - 1);
-			blob(attrs, token.bytes, 16);
-			inserted = true;
-		}
-		if (cmp) {
-			blob(attrs, key, kn);
-			blob(attrs, value, vn);
-		}
-	}
-	if (!inserted) {
-		blob(attrs, name, sizeof(name) - 1);
-		blob(attrs, token.bytes, 16);
-	}
-	if (attrs->err)
-		return attrs->err;
-	node->xattrs = attrs->p;
-	node->xattrs_size = attrs->n;
-	return 0;
-}
 static int ov_copy_inode(struct ks_fs *f, stqr_object_id id, const char *path, bool data_write)
 {
 	struct ks_snapshot *images = sq_alloc(2 * sizeof(*images));
 	struct ks_snapshot *upper = images, *base = images ? images + 1 : NULL;
 	struct ks_node n;
-	struct buf raw = {0}, attrs = {0};
-	stqr_id anchor = {{0}}, temporary = {{0}};
-	bool pinned = false;
+	struct buf raw = {0};
 	int err;
 	if (!images)
 		return -ENOMEM;
@@ -1357,16 +1276,6 @@ static int ov_copy_inode(struct ks_fs *f, stqr_object_id id, const char *path, b
 	if (err != -ENOENT) {
 		sq_free(images);
 		return err;
-	}
-	if (f->lower->references) {
-		err = stqr_request_id(&temporary);
-		if (!err)
-			err = ks_object_reference(f->lower, id, temporary, 0);
-		if (err) {
-			sq_free(images);
-			return err;
-		}
-		pinned = true;
 	}
 	ks_cache_forget(f->lower, id);
 	err = ks_plain_snapshot(f->lower, id, base);
@@ -1386,29 +1295,13 @@ static int ov_copy_inode(struct ks_fs *f, stqr_object_id id, const char *path, b
 		err = lower_fingerprint(&base->node, n.lower_digest);
 		if (err)
 			goto done;
-		if (pinned) {
-			err = anchor_reserve(f, id, id, &anchor);
-			if (!err)
-				err = ks_object_reference(f->lower, id, anchor, 4);
-			if (!err)
-				err = ov_lower_reference_attr(&n, anchor, &attrs);
-			if (err)
-				goto done;
-		}
 	}
 	encode_node(&raw, &n);
 	err = raw.err ? raw.err : cas_object(f, id, raw.p, raw.n, NULL, 0, true);
 	if (err == -EAGAIN)
 		err = 0;
 done:
-	/* An inherited token may have been copied into bucket COW snapshots.
-	 * Keep published anchor pins until graph-aware offline recovery. The
-	 * acknowledged temporary PIN is different: retire its original token even
-	 * if this copy-up's task is now exiting with a fatal signal. */
-	if (pinned)
-		ks_retire_pin(f->lower, id, temporary);
 	drop(&raw);
-	drop(&attrs);
 	ks_snapshot_free(base);
 	ks_snapshot_free(upper);
 	sq_free(images);
@@ -1420,8 +1313,6 @@ static int ov_mark_orphan(struct ks_fs *f, struct ks_overlay_state *s,
 	struct ks_snapshot *old;
 	struct ks_node next;
 	int err;
-	if (!f->references)
-		return 0;
 	if (virtual_directory) {
 		s->orphan = true;
 		s->orphan_id = id;
@@ -1461,7 +1352,7 @@ static int ks_overlay_prune_orphan(struct ks_fs *f, stqr_object_id id)
 			struct ov_dir *d = s->dirs[i];
 			if (!eqid(d->id, id) || !d->node.removed)
 				continue;
-			/* Only the specifically claimed, removed virtual directory is
+			/* Only this locally owned, removed virtual directory is
 			 * pruned. Keep parent whiteouts and all other namespace entries. */
 			drop(&d->image);
 			sq_free(d->entries);

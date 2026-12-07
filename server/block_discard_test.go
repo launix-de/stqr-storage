@@ -12,7 +12,7 @@ import (
 	"github.com/launix-de/stqr-storage/client"
 )
 
-func TestObjectLeaseRetainsGrantsAndNBDTrimUsesNativeReplacement(t *testing.T) {
+func TestNBDTrimUsesNativeReplacement(t *testing.T) {
 	source, _ := startAutomaticDaemonPair(t, false)
 	addTestVolume(t, source.node, "data", "hdd", 8<<20)
 	b, _ := createProtocolBucket(t, source.node, "block-discard")
@@ -41,14 +41,8 @@ func TestObjectLeaseRetainsGrantsAndNBDTrimUsesNativeReplacement(t *testing.T) {
 	if err = c.Delete(ctx, oid, client.DeleteOptions{}); !errors.Is(err, client.ErrUnauthorized) {
 		t.Fatal("ordinary client bypassed DELETE grant", err)
 	}
-	if err = c.BeginObjectLease(ctx, false); err != nil {
-		t.Fatal(err)
-	}
-	if err = c.Delete(ctx, oid, client.DeleteOptions{Accepted: true}); !errors.Is(err, client.ErrUnauthorized) {
-		t.Fatal("exclusive lease expanded DELETE grant", err)
-	}
 	if _, err = c.Trunc(ctx, oid, 64, client.TruncOptions{}); err != nil {
-		t.Fatal("generic lease rejected native TRUNC", err)
+		t.Fatal("native TRUNC", err)
 	}
 	catalog := nbd.NewCatalog(c)
 	disk, err := catalog.Create(ctx, nbd.Metadata{Name: "write-only-discard", Size: nbd.StripeSize})

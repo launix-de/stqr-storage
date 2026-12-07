@@ -27,6 +27,7 @@ type options struct {
 	uri, username, password, mountpoint                string
 	bucket                                             string
 	readonlyBucket                                     string
+	fsckUppers                                         []string
 	readonlyURI, readonlyUsername, readonlyPassword    string
 	whitelist                                          []string
 	allowOther                                         bool
@@ -69,10 +70,14 @@ func parseOptions(args []string, out io.Writer) (options, error) {
 	flags.BoolVar(&opt.archiveSync, "sync", false, "explicitly request remote persistence once after successful archive import")
 	flags.BoolVar(&opt.debug, "debug", false, "enable FUSE protocol logging")
 	flags.BoolVar(&opt.fsck, "fsck", false, "validate the filesystem, delete unreachable bucket objects, then exit; all mounts must be closed")
+	flags.Func("fsck-upper", "overlay upper bucket referencing this lower; repeat for every upper", func(value string) error {
+		opt.fsckUppers = append(opt.fsckUppers, value)
+		return nil
+	})
 	flags.Uint64Var(&opt.metadataCacheBytes, "metadata-cache-bytes", 32<<20, "subscription-backed metadata cache budget per bucket in bytes; 0 disables caching")
 	flags.DurationVar(&opt.connectTimeout, "connect-timeout", 30*time.Second, "connection and filesystem initialization timeout")
 	flags.Usage = func() {
-		fmt.Fprintln(out, "Usage: stqr-fuse --uri URI --username USER {--password PASSWORD | --password-stdin | --password-file FILE} [--readonly-bucket NAME_OR_ID] [--bucket NAME_OR_ID] MOUNTPOINT\n       stqr-fuse --uri URI --username USER {--password PASSWORD | --password-stdin | --password-file FILE} --bucket NAME_OR_ID [--readonly-bucket NAME_OR_ID] --fsck [MOUNTPOINT]\nOnly --readonly-bucket: readonly; only --bucket: read/write (missing roots initialize automatically); both: native overlay.\nArchive actions: --export-tar FILE | --import-tar FILE | --export-raw FILE | --import-raw FILE (no mountpoint); raw actions require --device NAME.")
+		fmt.Fprintln(out, "Usage: stqr-fuse --uri URI --username USER {--password PASSWORD | --password-stdin | --password-file FILE} [--readonly-bucket NAME_OR_ID] [--bucket NAME_OR_ID] MOUNTPOINT\n       stqr-fuse --uri URI --username USER {--password PASSWORD | --password-stdin | --password-file FILE} --bucket NAME_OR_ID [--readonly-bucket NAME_OR_ID] [--fsck-upper UPPER] --fsck [MOUNTPOINT]\nOnly --readonly-bucket: readonly; only --bucket: read/write (missing roots initialize automatically); both: native overlay.\nArchive actions: --export-tar FILE | --import-tar FILE | --export-raw FILE | --import-raw FILE (no mountpoint); raw actions require --device NAME.")
 		var defaults bytes.Buffer
 		flags.SetOutput(&defaults)
 		flags.PrintDefaults()
@@ -158,6 +163,17 @@ func parseOptions(args []string, out io.Writer) (options, error) {
 	if bucket == "" && opt.fsck {
 		return opt, errors.New("--fsck requires a writable --bucket")
 	}
+	if len(opt.fsckUppers) > 0 && (!opt.fsck || readonlyBucket != "") {
+		return opt, errors.New("--fsck-upper requires --fsck on a lower --bucket without --readonly-bucket")
+	}
+	for _, upper := range opt.fsckUppers {
+		if upper == "" || upper == bucket {
+			return opt, errors.New("--fsck-upper must name a different bucket")
+		}
+		if err := validateSelector(upper); err != nil {
+			return opt, err
+		}
+	}
 	whitelistSet := false
 	flags.Visit(func(f *flag.Flag) {
 		if f.Name == "whitelist" {
@@ -237,6 +253,17 @@ func run(ctx context.Context, opt options, out io.Writer) error {
 	if opt.fsck {
 		cancel() // Startup timeout must not limit a full bucket traversal.
 		var result client.FSCheckResult
+		var uppers []*client.Client
+		for _, bucket := range opt.fsckUppers {
+			dialCtx, dialCancel := context.WithTimeout(ctx, opt.connectTimeout)
+			upper, dialErr := client.DialBucket(dialCtx, opt.uri, opt.username, opt.password, bucket, "fs")
+			dialCancel()
+			if dialErr != nil {
+				return fmt.Errorf("connect fsck upper %s: %w", bucket, dialErr)
+			}
+			defer upper.Close()
+			uppers = append(uppers, upper)
+		}
 		if lower != nil {
 			if opt.whitelist != nil {
 				if _, err = client.OpenOverlayFilesystem(ctx, lower, conn, client.OverlayOptions{LowerBucketID: lowerID, Whitelist: opt.whitelist}); err != nil {
@@ -245,7 +272,7 @@ func run(ctx context.Context, opt options, out io.Writer) error {
 			}
 			result, err = conn.CheckOverlayFilesystem(ctx, lower, lowerID)
 		} else {
-			result, err = conn.CheckFilesystem(ctx)
+			result, err = conn.CheckFilesystem(ctx, uppers...)
 		}
 		if err != nil {
 			return fmt.Errorf("fsck: %w (confirmed deleted: %d objects, %d payload bytes)", err, result.Deleted, result.DeletedBytes)

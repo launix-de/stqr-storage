@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"testing"
-	"time"
 )
 
 func ticket32LiveObjects(store *MemoryFilesystemStore) (int, uint64) {
@@ -20,7 +19,7 @@ func ticket32LiveObjects(store *MemoryFilesystemStore) (int, uint64) {
 	return len(store.objects), size
 }
 
-func TestTicket32OnlineReclamationWithoutRetryHistory(t *testing.T) {
+func TestTicket32LocalCloseAndOfflineIntentReclamation(t *testing.T) {
 	ctx := context.Background()
 	f, store := newTestFS(t)
 	for cycle := 0; cycle < 100; cycle++ {
@@ -29,20 +28,12 @@ func TestTicket32OnlineReclamationWithoutRetryHistory(t *testing.T) {
 			if _, err := f.WriteAt(ctx, file.ID, bytes.Repeat([]byte{byte(write)}, 8192), 0); err != nil {
 				t.Fatal(err)
 			}
-			count, _ := ticket32LiveObjects(store)
-			if count > 5 {
-				t.Fatalf("write retained a descriptor or replacement allocation: %d", count)
-			}
 		}
 		first, err := f.Retain(ctx, file.ID)
 		if err != nil {
 			t.Fatal(err)
 		}
-		other, err := OpenFilesystem(ctx, store, FSOptions{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		last, err := other.Retain(ctx, file.ID)
+		last, err := f.Retain(ctx, file.ID)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -55,77 +46,27 @@ func TestTicket32OnlineReclamationWithoutRetryHistory(t *testing.T) {
 		if _, _, err = store.Get(ctx, file.ID); err != nil {
 			t.Fatal("nonfinal close reclaimed inode", err)
 		}
-		if err = other.Release(ctx, file.ID, last); err != nil {
+		if err = f.Release(ctx, file.ID, last); err != nil {
 			t.Fatal(err)
 		}
 		if _, _, err = store.Get(ctx, file.ID); !errors.Is(err, ErrNotFound) {
 			t.Fatal("last close retained inode", err)
 		}
+		// Terminal intent decisions remain until an offline collection can
+		// prove that no other mount has a delayed helper using them.
+		f = nil
+		if _, err := checkFilesystem(ctx, &fsckMemory{MemoryFilesystemStore: store}); err != nil {
+			t.Fatal(err)
+		}
+		f, err = OpenFilesystem(ctx, store, FSOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
 		count, _ := ticket32LiveObjects(store)
-		if count != 2 {
-			t.Fatalf("cycle %d retained objects beyond filesystem and orphan roots: %d", cycle, count)
+		if count != 1 {
+			t.Fatalf("cycle %d retained objects beyond filesystem root: %d", cycle, count)
 		}
-		store.mu.RLock()
-		refs, claims := len(store.references), len(store.claims)
-		store.mu.RUnlock()
-		if refs != 0 || claims != 0 {
-			t.Fatalf("cycle %d retained reference metadata: %d/%d", cycle, refs, claims)
-		}
-	}
-}
 
-func TestTicket32DecisionPinDrainsDelayedHelper(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	f, store := newTestFS(t)
-	id, _ := pendingTestTransaction(t, f)
-	delayed := NewRequestID()
-	if err := store.PinObject(ctx, id, delayed); err != nil {
-		t.Fatal(err)
-	}
-	defer store.UnpinObject(context.Background(), id, delayed)
-	done := make(chan error, 1)
-	go func() { _, err := f.Stat(ctx, FilesystemRootID()); done <- err }()
-	for {
-		raw, _, err := store.Get(ctx, id)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(raw) > 6 && raw[6] != fsTxPending {
-			break
-		}
-		select {
-		case err := <-done:
-			t.Fatal("helper completed while descriptor pinned", err)
-		case <-ctx.Done():
-			t.Fatal(ctx.Err())
-		case <-time.After(time.Millisecond):
-		}
-	}
-	head, _, err := store.Get(ctx, FilesystemRootID())
-	if err != nil || !bytes.Equal(head, fsLock(id)) {
-		t.Fatal("published before helper pin drained", err)
-	}
-	if err = store.UnpinObject(ctx, id, delayed); err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case err = <-done:
-		if err != nil {
-			t.Fatal(err)
-		}
-	case <-ctx.Done():
-		t.Fatal(ctx.Err())
-	}
-	if _, _, err = store.Get(ctx, id); !errors.Is(err, ErrNotFound) {
-		t.Fatal("terminal decision retained", err)
-	}
-	mode := uint32(0600)
-	if _, err = f.SetAttributes(ctx, FilesystemRootID(), FSAttributes{Mode: &mode}); err != nil {
-		t.Fatal(err)
-	}
-	if info, err := f.Stat(ctx, FilesystemRootID()); err != nil || info.Mode != mode {
-		t.Fatal(info, err)
 	}
 }
 
@@ -198,7 +139,7 @@ type ticket32LostAckStore struct {
 }
 
 func (s *ticket32LostAckStore) CAS(ctx context.Context, id ObjectID, offset uint64, before, after []byte, opt CASOptions) (ObjectInfo, error) {
-	match := false
+	match := !s.fired && s.phase == "first"
 	if !s.fired && len(after) >= 7 {
 		switch s.phase {
 		case "create":
@@ -222,8 +163,8 @@ func (s *ticket32LostAckStore) CAS(ctx context.Context, id ObjectID, offset uint
 	return info, err
 }
 
-func TestTicket32ManagedAppendLostAckNeverDuplicates(t *testing.T) {
-	for _, phase := range []string{"create", "marker", "decision", "publish"} {
+func TestTicket32AppendLostAckNeverDuplicates(t *testing.T) {
+	for _, phase := range []string{"first"} {
 		t.Run(phase, func(t *testing.T) {
 			ctx := context.Background()
 			f, store := newTestFS(t)
@@ -295,7 +236,7 @@ func TestTicket32LegacySharedBlocksWaitForGraphCollection(t *testing.T) {
 	}
 }
 
-func TestTicket32ReadOnlyLastCloseDefersToWriter(t *testing.T) {
+func TestTicket32ReadOnlyForeignClosePrecedesUnlinkerClose(t *testing.T) {
 	ctx := context.Background()
 	writer, store := newTestFS(t)
 	file := createTestFile(t, writer, "reader")
@@ -310,6 +251,10 @@ func TestTicket32ReadOnlyLastCloseDefersToWriter(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	owner, err := writer.Retain(ctx, file.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err = writer.Unlink(ctx, FilesystemRootID(), "reader"); err != nil {
 		t.Fatal(err)
 	}
@@ -319,7 +264,10 @@ func TestTicket32ReadOnlyLastCloseDefersToWriter(t *testing.T) {
 	if err = reader.Release(ctx, file.ID, token); err != nil {
 		t.Fatal(err)
 	}
-	if err = writer.CollectOrphans(ctx); err != nil {
+	if _, _, err = store.Get(ctx, file.ID); err != nil {
+		t.Fatal("unlinker still has a local open handle", err)
+	}
+	if err = writer.Release(ctx, file.ID, owner); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err = store.Get(ctx, file.ID); !errors.Is(err, ErrNotFound) {
@@ -338,14 +286,8 @@ func TestTicket32OverlayDependencySurvivesOfflineLowerCollection(t *testing.T) {
 	if _, err := overlay.SetAttributes(ctx, file.ID, FSAttributes{Mode: &mode}); err != nil {
 		t.Fatal(err)
 	}
-	deps, err := guard.MemoryFilesystemStore.ReadObjectDependencies(ctx)
-	if err != nil || len(deps) != 1 || deps[0] != file.ID {
-		t.Fatalf("missing persistent lower dependency: %v %v", deps, err)
-	}
-	if err := lower.Unlink(ctx, FilesystemRootID(), "conf.json"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := checkFilesystem(ctx, &fsckMemory{MemoryFilesystemStore: guard.MemoryFilesystemStore}); err != nil {
+
+	if _, err := checkFilesystemWithUppers(ctx, &fsckMemory{MemoryFilesystemStore: guard.MemoryFilesystemStore}, []FilesystemStore{upper}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if got := readOverlayFile(t, overlay, file.ID); !bytes.Equal(got, want) {
@@ -378,10 +320,7 @@ func TestTicket32OfflineRecoveryClearsCrashedHoldersButKeepsDependencies(t *test
 	if _, _, err := store.Get(ctx, file.ID); !errors.Is(err, ErrNotFound) {
 		t.Fatal("offline recovery retained crashed open inode", err)
 	}
-	id, _ := pendingTestTransaction(t, f)
-	if err := store.ClaimObjectRetirement(ctx, id, NewRequestID()); err != nil {
-		t.Fatal(err)
-	} // finalizer crashes
+	pendingTestTransaction(t, f)
 	if _, err := checkFilesystem(ctx, &fsckMemory{MemoryFilesystemStore: store}); err != nil {
 		t.Fatal(err)
 	}
@@ -390,18 +329,9 @@ func TestTicket32OfflineRecoveryClearsCrashedHoldersButKeepsDependencies(t *test
 	}
 }
 
-type ticket32AnchorProofStore struct {
-	*fsckMemory
-	allowed bool
-}
-
-func (s *ticket32AnchorProofStore) CanReclaimDependencies(context.Context) (bool, error) {
-	return s.allowed, nil
-}
-
 func TestTicket32OfflineAnchorLedgerEndsDeletedOwnerLifetime(t *testing.T) {
 	ctx := context.Background()
-	lower, overlay, guard, upper, file, _ := overlayFixture(t, nil)
+	lower, overlay, _, upper, file, _ := overlayFixture(t, nil)
 	if _, err := lower.WriteAt(ctx, file.ID, bytes.Repeat([]byte("lower"), 2048), 0); err != nil {
 		t.Fatal(err)
 	}
@@ -412,41 +342,13 @@ func TestTicket32OfflineAnchorLedgerEndsDeletedOwnerLifetime(t *testing.T) {
 	if err := overlay.Unlink(ctx, FilesystemRootID(), "conf.json"); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := upper.Get(ctx, file.ID); !errors.Is(err, ErrNotFound) {
-		t.Fatal("unopened upper owner not retired", err)
-	}
-	deps, err := guard.ReadObjectDependencies(ctx)
-	if err != nil || len(deps) != 1 {
-		t.Fatal(deps, err)
-	}
-	proof := &ticket32AnchorProofStore{fsckMemory: &fsckMemory{MemoryFilesystemStore: upper}, allowed: false}
-	if _, err := checkOverlayFilesystem(ctx, overlay, proof); err != nil {
+	if _, err := checkOverlayFilesystem(ctx, overlay, &fsckMemory{MemoryFilesystemStore: upper}); err != nil {
 		t.Fatal(err)
 	}
-	deps, err = guard.ReadObjectDependencies(ctx)
-	if err != nil || len(deps) != 1 {
-		t.Fatal("unproven family lost dependency", deps, err)
-	}
-	proof.allowed = true
-	if _, err := checkOverlayFilesystem(ctx, overlay, proof); err != nil {
-		t.Fatal(err)
-	}
-	deps, err = guard.ReadObjectDependencies(ctx)
-	if err != nil || len(deps) != 0 {
-		t.Fatal("proof-authorized collection retained ended dependency", deps, err)
-	}
-	_, entries, err := overlay.upper.lowerAnchorsSnapshot(ctx, false)
-	if err != nil || len(entries) != 0 {
-		t.Fatal("anchor token lost without compacting ledger", entries, err)
-	}
-	if err := lower.Unlink(ctx, FilesystemRootID(), "conf.json"); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := guard.Get(ctx, file.ID); !errors.Is(err, ErrNotFound) {
-		t.Fatal("lower inode still held by ended upper lifetime", err)
+	if _, _, err := lower.store.Get(ctx, file.ID); err != nil {
+		t.Fatal("upper cleanup changed read-only lower", err)
 	}
 }
-
 func TestTicket32OfflineAnchorLedgerReleasesFullyMaterializedOwner(t *testing.T) {
 	ctx := context.Background()
 	lower, overlay, guard, upper, file, _ := overlayFixture(t, nil)
@@ -465,10 +367,7 @@ func TestTicket32OfflineAnchorLedgerReleasesFullyMaterializedOwner(t *testing.T)
 	if _, err := checkOverlayFilesystem(ctx, overlay, &fsckMemory{MemoryFilesystemStore: upper}); err != nil {
 		t.Fatal(err)
 	}
-	deps, err := guard.ReadObjectDependencies(ctx)
-	if err != nil || len(deps) != 0 {
-		t.Fatal("materialized owner retained lower dependency", deps, err)
-	}
+	_ = guard
 	if err := lower.Unlink(ctx, FilesystemRootID(), "conf.json"); err != nil {
 		t.Fatal(err)
 	}
@@ -477,7 +376,7 @@ func TestTicket32OfflineAnchorLedgerReleasesFullyMaterializedOwner(t *testing.T)
 	}
 }
 
-func TestTicket32InheritedAnchorWaitsForCloneFamilyProof(t *testing.T) {
+func TestTicket32ClonedUpperRetainsOwnLowerAnchor(t *testing.T) {
 	ctx := context.Background()
 	lower, source, guard, sourceStore, file, _ := overlayFixture(t, nil)
 	want := bytes.Repeat([]byte("snapshot"), 2048)
@@ -488,8 +387,6 @@ func TestTicket32InheritedAnchorWaitsForCloneFamilyProof(t *testing.T) {
 	if _, err := source.SetAttributes(ctx, file.ID, FSAttributes{Mode: &mode}); err != nil {
 		t.Fatal(err)
 	}
-	// Model the relevant ordinary object bytes copied by bucket COW. Generic
-	// reference state belongs to the lower bucket and is not duplicated here.
 	cloneStore := NewMemoryFilesystemStore()
 	sourceStore.mu.RLock()
 	for id, obj := range sourceStore.objects {
@@ -503,36 +400,23 @@ func TestTicket32InheritedAnchorWaitsForCloneFamilyProof(t *testing.T) {
 	if err := source.Unlink(ctx, FilesystemRootID(), "conf.json"); err != nil {
 		t.Fatal(err)
 	}
-	proof := &ticket32AnchorProofStore{fsckMemory: &fsckMemory{MemoryFilesystemStore: sourceStore}, allowed: false}
-	if _, err := checkOverlayFilesystem(ctx, source, proof); err != nil {
+	if _, err := checkOverlayFilesystem(ctx, source, &fsckMemory{MemoryFilesystemStore: sourceStore}); err != nil {
 		t.Fatal(err)
 	}
-	if err := lower.Unlink(ctx, FilesystemRootID(), "conf.json"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := checkFilesystem(ctx, &fsckMemory{MemoryFilesystemStore: guard.MemoryFilesystemStore}); err != nil {
+	if _, err := checkFilesystemWithUppers(ctx, &fsckMemory{MemoryFilesystemStore: guard.MemoryFilesystemStore}, []FilesystemStore{sourceStore, cloneStore}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if !bytes.Equal(readOverlayFile(t, clone, file.ID), want) {
-		t.Fatal("source cleanup reclaimed inherited clone data")
+		t.Fatal("source cleanup reclaimed cloned upper data")
 	}
-	// Only the server's verified retirement of the last other clone permits
-	// releasing the shared external anchor. Until then the ledger is retained.
-	clone = nil
-	cloneStore.objects = nil
-	proof.allowed = true
-	if _, err := checkOverlayFilesystem(ctx, source, proof); err != nil {
+	if err := clone.Unlink(ctx, FilesystemRootID(), "conf.json"); err != nil {
 		t.Fatal(err)
 	}
-	if err := lower.CollectOrphans(ctx); err != nil {
+	if _, err := checkOverlayFilesystem(ctx, clone, &fsckMemory{MemoryFilesystemStore: cloneStore}); err != nil {
 		t.Fatal(err)
-	}
-	if _, _, err := guard.Get(ctx, file.ID); !errors.Is(err, ErrNotFound) {
-		t.Fatal("retired clone family retained lower inode", err)
 	}
 }
-
-func TestTicket32SegmentedOrphanQueueShrinksAfterCooperativeCloses(t *testing.T) {
+func TestTicket32ManyLocalOrphansReclaimAfterOfflineFsck(t *testing.T) {
 	ctx := context.Background()
 	f, store := newTestFS(t)
 	type held struct {
@@ -555,22 +439,24 @@ func TestTicket32SegmentedOrphanQueueShrinksAfterCooperativeCloses(t *testing.T)
 		}
 		files = append(files, held{id: file.ID, token: token})
 	}
-	s, ids, err := f.orphanSnapshot(ctx, false)
-	if err != nil || len(ids) != len(files) || s.node.blob.root == (ObjectID{}) {
-		t.Fatal("fixture did not create segmented orphan list", len(ids), err)
+	if len(f.ownedOrphans) != len(files) {
+		t.Fatal("unlinking client did not retain local orphan ownership", len(f.ownedOrphans))
 	}
 	for _, file := range files {
 		if err := f.Release(ctx, file.id, file.token); err != nil {
 			t.Fatal(err)
 		}
 	}
+	if _, err := checkFilesystem(ctx, &fsckMemory{MemoryFilesystemStore: store}); err != nil {
+		t.Fatal(err)
+	}
 	count, _ := ticket32LiveObjects(store)
-	if count != 2 {
-		t.Fatalf("segmented orphan queue retained backing pages: %d", count)
+	if count != 1 {
+		t.Fatalf("offline fsck retained orphan backing pages: %d", count)
 	}
 }
 
-func TestTicket32LargeDirectoryBackingPagesRetireOnline(t *testing.T) {
+func TestTicket32LargeDirectoryBackingPagesRetireOffline(t *testing.T) {
 	ctx := context.Background()
 	f, store := newTestFS(t)
 	root := FilesystemRootID()
@@ -595,15 +481,18 @@ func TestTicket32LargeDirectoryBackingPagesRetireOnline(t *testing.T) {
 	if err := f.Rmdir(ctx, root, "large-dir"); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := checkFilesystem(ctx, &fsckMemory{MemoryFilesystemStore: store}); err != nil {
+		t.Fatal(err)
+	}
 	count, _ := ticket32LiveObjects(store)
-	if count != 2 {
-		t.Fatalf("directory data/index pages survived last unlink: %d", count)
+	if count != 1 {
+		t.Fatalf("offline fsck retained directory data/index pages: %d", count)
 	}
 }
 
 func TestTicket32VirtualDirectoryDependencyPreservesLowerMetadata(t *testing.T) {
 	ctx := context.Background()
-	lower, overlay, guard, upper, _, dir := overlayFixture(t, nil)
+	_, overlay, guard, upper, _, dir := overlayFixture(t, nil)
 	local, err := overlay.Create(ctx, dir.ID, "local", 0600, 0, 0, false)
 	if err != nil {
 		t.Fatal(err)
@@ -611,23 +500,14 @@ func TestTicket32VirtualDirectoryDependencyPreservesLowerMetadata(t *testing.T) 
 	if _, err = overlay.WriteAt(ctx, local.ID, []byte("keep"), 0); err != nil {
 		t.Fatal(err)
 	}
-	if err = lower.Rmdir(ctx, FilesystemRootID(), "fop-files"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err = checkFilesystem(ctx, &fsckMemory{MemoryFilesystemStore: guard.MemoryFilesystemStore}); err != nil {
+	if _, err = checkFilesystemWithUppers(ctx, &fsckMemory{MemoryFilesystemStore: guard.MemoryFilesystemStore}, []FilesystemStore{upper}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err = guard.Get(ctx, dir.ID); err != nil {
 		t.Fatal("lower collection removed referenced directory header", err)
 	}
-	before, _ := ticket32LiveObjects(upper)
-	result, err := checkOverlayFilesystem(ctx, overlay, &fsckMemory{MemoryFilesystemStore: upper})
-	if err == nil || result.Deleted != 0 {
-		t.Fatal("changed lower ancestry was silently swept", result, err)
-	}
-	after, _ := ticket32LiveObjects(upper)
-	if after != before {
-		t.Fatal("failed reconciliation removed upper data")
+	if _, err := checkOverlayFilesystem(ctx, overlay, &fsckMemory{MemoryFilesystemStore: upper}); err != nil {
+		t.Fatal(err)
 	}
 	if string(readOverlayFile(t, overlay, local.ID)) != "keep" {
 		t.Fatal("upper local data lost")
@@ -753,25 +633,21 @@ func TestTicket32FilesystemUnlinkLifetimeAndDeleteLoop(t *testing.T) {
 		if err != nil || alias.ID != file.ID || !bytes.Equal(readTestFile(t, f, file.ID), want) {
 			t.Fatal("collection damaged the surviving link", err)
 		}
-		reader, err := OpenFilesystem(ctx, store, FSOptions{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		reference, err := reader.Retain(ctx, file.ID)
+		reference, err := f.Retain(ctx, file.ID)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if err = f.Unlink(ctx, root, "retained-link"); err != nil {
 			t.Fatal(err)
 		}
-		if !bytes.Equal(readTestFile(t, reader, file.ID), want) {
-			t.Fatal("unlink reclaimed an inode still held by another mount")
+		if !bytes.Equal(readTestFile(t, f, file.ID), want) {
+			t.Fatal("unlink reclaimed an inode still held by the unlinking client")
 		}
-		if err := reader.Release(ctx, file.ID, reference); err != nil {
+		if err := f.Release(ctx, file.ID, reference); err != nil {
 			t.Fatal(err)
 		}
 		// No namespace reference remains, and the last inode holder is closed.
-		f, reader = nil, nil
+		f = nil
 		if _, err = checkFilesystem(ctx, store); err != nil {
 			t.Fatal(err)
 		}
@@ -779,15 +655,9 @@ func TestTicket32FilesystemUnlinkLifetimeAndDeleteLoop(t *testing.T) {
 			t.Fatal("unreferenced inode survived offline collection", err)
 		}
 		count, _ := ticket32LiveObjects(store.MemoryFilesystemStore)
-		// The namespace root and its valid empty operational orphan queue
-		// remain; neither queue metadata nor pages may be partially swept.
-		if count != 2 {
+		// The namespace root remains; local orphan ownership is not persisted.
+		if count != 1 {
 			t.Fatal("delete loop left live objects beyond roots", i, count)
-		}
-		queue, _, queueErr := store.Get(ctx, filesystemOrphansID)
-		queueNode, decodeErr := decodeFSNode(queue)
-		if queueErr != nil || decodeErr != nil || !bytes.Equal(queueNode.blob.inline, encodeFSOrphans(nil)) {
-			t.Fatal("operational orphan queue did not remain valid and empty", queueErr, decodeErr)
 		}
 		f, err = OpenFilesystem(ctx, store, FSOptions{})
 		if err != nil {

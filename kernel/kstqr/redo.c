@@ -5,13 +5,14 @@ struct ks_edit {
 	stqr_object_id id;
 	u64 offset;
 	bool absent, full, remove;
-	struct buf data;
+	struct buf data, before;
 };
 static void edits_free(struct ks_edit *w)
 {
 	while (w) {
 		struct ks_edit *next = w->next;
 		drop(&w->data);
+		drop(&w->before);
 		sq_free(w);
 		w = next;
 	}
@@ -71,16 +72,17 @@ static int stage_block(struct ks_fs *f, struct ks_node *node, stqr_object_id id,
 	stqr_info info = {0};
 	struct ks_edit *w;
 	struct buf prior = {0};
-	int err = object_stat(f, id, &info);
+	int err = get_object(f, id, (void **)&prior.p, &prior.n, &info);
 	bool absent = err == -ENOENT;
 	if (err && !absent)
 		return err;
-	if (remove && absent)
+	if (remove) {
+		/* Old readers can still observe the previous inode image. Offline
+		 * fsck reclaims a detached page after every mount has closed. */
+		drop(&prior);
 		return 0;
+	}
 	if (full && !absent) {
-		err = get_object(f, id, (void **)&prior.p, &prior.n, &info);
-		if (err)
-			return err;
 		if (prior.n == n && !memcmp(prior.p, data, n)) {
 			drop(&prior);
 			return 0;
@@ -108,9 +110,10 @@ static int stage_block(struct ks_fs *f, struct ks_node *node, stqr_object_id id,
 	w->full = full;
 	w->remove = remove;
 	put(&w->data, data, n);
+	put(&w->before, prior.p, prior.n);
 	drop(&prior);
-	if (w->data.err) {
-		err = w->data.err;
+	if (w->data.err || w->before.err) {
+		err = w->data.err ? w->data.err : w->before.err;
 		edits_free(w);
 		return err;
 	}
@@ -139,7 +142,7 @@ static void encode_edits(struct buf *b, const struct ks_node *node)
 		number(b, w->remove, 1);
 		number(b, w->offset, 8);
 		blob(b, w->data.p, w->data.n);
-		blob(b, NULL, 0);
+		blob(b, w->before.p, w->before.n);
 	}
 }
 static int edit_id_compare(const void *a, const void *b)
@@ -201,35 +204,6 @@ static int redo_request(stqr_object_id tx, u64 index, stqr_id *rid)
 		memcpy(rid->bytes, hash, 16);
 	drop(&b);
 	return err;
-}
-/* Only independent object edits form a no-ACK burst. Repeated edits of one
- * object retain their explicit data dependency even though the wire transport
- * is free to execute independent messages in any order. */
-struct ks_edit_key { struct hlist_node hash; stqr_object_id id; };
-static bool edits_independent(const struct buf *encoded,bool legacy)
-{
- DECLARE_HASHTABLE(keys,6);
- struct buf d=*encoded;
- unsigned count=readnum(&d,4),i;
- struct ks_edit_key *entries;
- bool independent=true;
- if(d.err||count>d.n/44)return false;
- entries=kcalloc(count,sizeof(*entries),GFP_NOFS);
- if(!entries)return false;
- hash_init(keys);
- for(i=0;i<count;i++) {
-  const u8 *id=take(&d,32);struct ks_edit_key *prior;size_t ignored;u32 key;
-  if(!id){independent=false;break;}
-  memcpy(entries[i].id.bytes,id,32);memcpy(&key,id,sizeof(key));
-  hash_for_each_possible(keys,prior,hash,key)if(eqid(prior->id,entries[i].id)){independent=false;break;}
-  if(!independent)break;
-  hash_add(keys,&entries[i].hash,key);
-  if(legacy)readnum(&d,8);
-  boolean(&d);boolean(&d);boolean(&d);readnum(&d,8);readblob(&d,&ignored);
-  if(!legacy)readblob(&d,&ignored);
-  if(d.err){independent=false;break;}
- }
- kfree(entries);return independent&&!done(&d);
 }
 struct ks_edit_completion {
  struct ks_async_result result;
@@ -309,24 +283,68 @@ static int edit_wait(struct ks_fs *f, struct ks_edit_completion *job)
 static int edit_complete(struct ks_fs *f, struct ks_edit_completion *job)
 {
  int result = edit_wait(f, job);
- if(result==-EAGAIN && job->result.status==412 && f->references) {
-  void *observed=NULL;size_t size=0;stqr_info info;
-  int check=get_object(f,job->id,&observed,&size,&info);
-  result=-EIO;
-  if(!check && ((job->full&&size==job->size&&!memcmp(observed,job->data,size)) ||
-     (!job->full&&job->offset<=size&&job->size<=size-job->offset&&
-      !memcmp((u8 *)observed+job->offset,job->data,job->size))))result=0;
-  sq_free(observed);
- }
  sq_free(job->result.data);
  return result;
+}
+
+/* A delayed REDO may reach the owner after another helper or writer has
+ * advanced the inode. Whole-object CAS prevents that old write from changing
+ * the newer block image, including an ABA on one byte range. */
+static int edit_cas(struct ks_fs *f, struct ks_rpc *rpc, stqr_object_id id,
+		    const stqr_options *opt, const u8 *before, size_t before_n,
+		    const u8 *data, size_t n, u64 off, bool full)
+{
+	struct buf after = {0};
+	stqr_info info;
+	size_t length;
+	int err;
+	if (off > SQ_CHUNK || n > SQ_CHUNK - off || before_n > SQ_CHUNK)
+		return -EUCLEAN;
+	length = full ? n : max_t(size_t, before_n, off + n);
+	if (length > SQ_CHUNK)
+		return -EUCLEAN;
+	after.p = sq_alloc(length ? length : 1);
+	if (!after.p)
+		return -ENOMEM;
+	after.n = after.cap = length;
+	memset(after.p, 0, length);
+	if (full)
+		memcpy(after.p, data, n);
+	else {
+		if (before_n)
+			memcpy(after.p, before, before_n);
+		memcpy(after.p + off, data, n);
+	}
+	for (;;) {
+		u64 epoch = rpc->reconnect_epoch;
+		int status;
+		err = stqr_cas(rpc->client, id, 1, 0, before, before_n,
+			       after.p, after.n, opt, &info);
+		status = stqr_status(rpc->client);
+		if (err == -EAGAIN && status == 412) {
+			void *observed = NULL;
+			size_t size = 0;
+			int check = get_object_locked(f, rpc, id, &observed, &size, &info);
+			if (!check && size == after.n && !memcmp(observed, after.p, size))
+				err = 0;
+			sq_free(observed);
+		}
+		if (!(err == -EAGAIN ? (status == 0 || status == 503) :
+		      ks_transport_retryable(NULL, err)))
+			break;
+		err = ks_rpc_retry(f, rpc, epoch, status);
+		if (err)
+			break;
+	}
+	drop(&after);
+	return err;
 }
 static int apply_edits(struct ks_fs *f, stqr_object_id tx, const struct buf *encoded, bool legacy,
 		       u64 *index)
 {
 	struct buf d = *encoded;
 	unsigned count = readnum(&d, 4), i;
-    bool independent=edits_independent(encoded,legacy);
+	bool independent = false;
 	int err = 0;
     struct ks_edit_completion *results = independent ? kcalloc(count,sizeof(*results),GFP_NOFS) : NULL;
 	for (i = 0; i < count; i++) {
@@ -334,8 +352,8 @@ static int apply_edits(struct ks_fs *f, stqr_object_id tx, const struct buf *enc
 		stqr_options opt = {.accepted=1};
 		stqr_info info;
 		struct ks_rpc *rpc;
-		const u8 *p = take(&d, 32), *data;
-		size_t n;
+		const u8 *p = take(&d, 32), *data, *before = NULL;
+		size_t n, before_n = 0;
 		bool full, remove;
 		u64 off;
 		if (!p) {err=-EUCLEAN;goto complete;}
@@ -347,15 +365,20 @@ static int apply_edits(struct ks_fs *f, stqr_object_id tx, const struct buf *enc
 		remove = boolean(&d);
 		off = readnum(&d, 8);
 		data = readblob(&d, &n);
-		if (!legacy) {
-			size_t ignored;
-			readblob(&d, &ignored);
-		}
+		if (!legacy)
+			before = readblob(&d, &before_n);
 		if (d.err) {err=-EUCLEAN;goto complete;}
 		err = redo_request(tx, (*index)++, &opt.request_id);
 		if (err)goto complete;
 		rpc = ks_rpc_lock(f, id);
 		ks_cache_forget(f, id);
+		if (!remove && (opt.absent || before_n)) {
+			err = edit_cas(f, rpc, id, &opt, before, before_n, data, n, off, full);
+			mutex_unlock(&rpc->lock);
+			if (err)
+				goto complete;
+			continue;
+		}
         /* Accepted replies establish visibility and expose operation errors;
          * physical durability is requested only by the caller's sync. */
         if(!remove && rpc->receive_started &&
@@ -391,20 +414,6 @@ static int apply_edits(struct ks_fs *f, stqr_object_id tx, const struct buf *enc
 			err = ks_rpc_retry(f, rpc, epoch, status);
 			if (err)
 				break;
-		}
-		if (err == -EAGAIN && f->references && !remove) {
-			void *observed = NULL;
-			size_t actual = 0;
-			int check = get_object_locked(f, rpc, id, &observed, &actual, &info);
-			/* The exclusive descriptor claim keeps all heads marked. A
-			 * repeated create-only write may recognize its prior after-image
-			 * without retaining server PUT/CAS history. */
-			err = -EIO; /* A decided REDO failure must not restart a whole append. */
-			if (!check && ((full && actual == n && !memcmp(observed, data, n)) ||
-			    (!full && off <= actual && n <= actual - off &&
-			     !memcmp((u8 *)observed + off, data, n))))
-				err = 0;
-			sq_free(observed);
 		}
 		mutex_unlock(&rpc->lock);
 		ks_cache_forget(f, id);

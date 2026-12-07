@@ -465,11 +465,9 @@ type queuedFSBurstStore struct {
 	queued        []queuedFSWrite
 	fences        int
 	failFence     error
-	references    bool
 }
 
-func (s *queuedFSBurstStore) ObjectReferencesSupported() bool { return s.references }
-func (s *queuedFSBurstStore) ConcurrentObjectRequests() bool  { return true }
+func (s *queuedFSBurstStore) ConcurrentObjectRequests() bool { return true }
 func (s *queuedFSBurstStore) Put(ctx context.Context, id ObjectID, data []byte, opt PutOptions) (ObjectInfo, error) {
 	s.entered <- struct{}{}
 	select {
@@ -483,6 +481,24 @@ func (s *queuedFSBurstStore) Put(ctx context.Context, id ObjectID, data []byte, 
 		return ObjectInfo{}, err
 	}
 	info, err := s.MemoryFilesystemStore.CAS(ctx, id, 0, before, data, CASOptions{Scope: CASObject, MutationOptions: MutationOptions{Absent: absent}})
+	if err == nil {
+		s.mu.Lock()
+		s.queued = append(s.queued, queuedFSWrite{id, bytes.Clone(data)})
+		s.mu.Unlock()
+	}
+	return info, err
+}
+func (s *queuedFSBurstStore) CAS(ctx context.Context, id ObjectID, offset uint64, before, data []byte, opt CASOptions) (ObjectInfo, error) {
+	if id != (ObjectID{61}) && id != (ObjectID{62}) && id != (ObjectID{71}) && id != (ObjectID{72}) && id != (ObjectID{73}) {
+		return s.MemoryFilesystemStore.CAS(ctx, id, offset, before, data, opt)
+	}
+	s.entered <- struct{}{}
+	select {
+	case <-s.releaseWrites:
+	case <-ctx.Done():
+		return ObjectInfo{}, ctx.Err()
+	}
+	info, err := s.MemoryFilesystemStore.CAS(ctx, id, offset, before, data, opt)
 	if err == nil {
 		s.mu.Lock()
 		s.queued = append(s.queued, queuedFSWrite{id, bytes.Clone(data)})
@@ -511,96 +527,90 @@ func (s *queuedFSBurstStore) Sync(ctx context.Context) error {
 }
 
 func TestFilesystemExternalBurstUsesCompletionWithoutImplicitSync(t *testing.T) {
-	for _, references := range []bool{false, true} {
-		name := "legacy"
-		if references {
-			name = "pinned"
+	t.Run("direct", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		s := &queuedFSBurstStore{MemoryFilesystemStore: NewMemoryFilesystemStore(), entered: make(chan struct{}, 8), releaseWrites: make(chan struct{}), fenceStarted: make(chan struct{}, 8), releaseFence: make(chan struct{})}
+		f, err := OpenFilesystem(ctx, s, FSOptions{Create: true})
+		if err != nil {
+			t.Fatal(err)
 		}
-		t.Run(name, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			s := &queuedFSBurstStore{MemoryFilesystemStore: NewMemoryFilesystemStore(), entered: make(chan struct{}, 8), releaseWrites: make(chan struct{}), fenceStarted: make(chan struct{}, 8), releaseFence: make(chan struct{}), references: references}
-			f, err := OpenFilesystem(ctx, s, FSOptions{Create: true})
-			if err != nil {
-				t.Fatal(err)
+		snap, err := f.snapshot(ctx, FilesystemRootID())
+		if err != nil {
+			t.Fatal(err)
+		}
+		next := snap.node
+		next.mode = 0711
+		next.edits = []fsBlockWrite{{id: ObjectID{61}, absent: true, full: true, data: []byte("one")}, {id: ObjectID{62}, absent: true, full: true, data: []byte("two")}}
+		done := make(chan error, 1)
+		go func() {
+			ok, err := f.transact(ctx, []fsTxMember{fsMember(snap, next)})
+			if err == nil && !ok {
+				err = errors.New("transaction aborted")
 			}
-			snap, err := f.snapshot(ctx, FilesystemRootID())
-			if err != nil {
-				t.Fatal(err)
-			}
-			next := snap.node
-			next.mode = 0711
-			next.edits = []fsBlockWrite{{id: ObjectID{61}, full: true, data: []byte("one")}, {id: ObjectID{62}, full: true, data: []byte("two")}}
-			done := make(chan error, 1)
-			go func() {
-				ok, err := f.transact(ctx, []fsTxMember{fsMember(snap, next)})
-				if err == nil && !ok {
-					err = errors.New("transaction aborted")
-				}
-				done <- err
-			}()
-			for i := 0; i < 2; i++ {
-				select {
-				case <-s.entered:
-				case <-ctx.Done():
-					t.Fatal("independent mutable payloads serialized", ctx.Err())
-				}
-			}
-			head, _, err := s.MemoryFilesystemStore.Get(ctx, FilesystemRootID())
-			if err != nil {
-				t.Fatal(err)
-			}
-			txID, locked, err := fsLockID(head)
-			if err != nil || !locked {
-				t.Fatal("inode published before payload completion", err)
-			}
-			if _, _, err = s.MemoryFilesystemStore.Get(ctx, txID); err != nil {
-				t.Fatal("recovery intent absent before publication", err)
-			}
-			close(s.releaseWrites)
+			done <- err
+		}()
+		for i := 0; i < 2; i++ {
 			select {
-			case err = <-done:
-				if err != nil {
-					t.Fatal(err)
-				}
+			case <-s.entered:
 			case <-ctx.Done():
-				t.Fatal("normal write requested an implicit physical fence", ctx.Err())
+				t.Fatal("independent mutable payloads serialized", ctx.Err())
 			}
-			info, err := f.Stat(ctx, FilesystemRootID())
-			if err != nil || info.Mode != 0711 {
-				t.Fatal("inode visibility failed", info, err)
-			}
-			for _, w := range next.edits {
-				raw, _, err := s.MemoryFilesystemStore.Get(ctx, w.id)
-				if err != nil || !bytes.Equal(raw, w.data) {
-					t.Fatal("published inode preceded payload visibility", string(raw), err)
-				}
-			}
-			if s.fences != 0 {
-				t.Fatal("normal write requested physical Sync", s.fences)
-			}
-			go func() { done <- f.Sync(ctx, FilesystemRootID()) }()
-			select {
-			case <-s.fenceStarted:
-			case <-ctx.Done():
-				t.Fatal("explicit Sync missing", ctx.Err())
-			}
-			close(s.releaseFence)
-			if err = <-done; err != nil {
+		}
+		head, _, err := s.MemoryFilesystemStore.Get(ctx, FilesystemRootID())
+		if err != nil {
+			t.Fatal(err)
+		}
+		txID, locked, err := fsLockID(head)
+		if err != nil || !locked {
+			t.Fatal("inode published before payload completion", err)
+		}
+		if _, _, err = s.MemoryFilesystemStore.Get(ctx, txID); err != nil {
+			t.Fatal("recovery intent absent before publication", err)
+		}
+		close(s.releaseWrites)
+		select {
+		case err = <-done:
+			if err != nil {
 				t.Fatal(err)
 			}
-			if s.fences != 1 {
-				t.Fatal("explicit Sync count", s.fences)
+		case <-ctx.Done():
+			t.Fatal("normal write requested an implicit physical fence", ctx.Err())
+		}
+		info, err := f.Stat(ctx, FilesystemRootID())
+		if err != nil || info.Mode != 0711 {
+			t.Fatal("inode visibility failed", info, err)
+		}
+		for _, w := range next.edits {
+			raw, _, err := s.MemoryFilesystemStore.Get(ctx, w.id)
+			if err != nil || !bytes.Equal(raw, w.data) {
+				t.Fatal("published inode preceded payload visibility", string(raw), err)
 			}
-		})
-	}
+		}
+		if s.fences != 0 {
+			t.Fatal("normal write requested physical Sync", s.fences)
+		}
+		go func() { done <- f.Sync(ctx, FilesystemRootID()) }()
+		select {
+		case <-s.fenceStarted:
+		case <-ctx.Done():
+			t.Fatal("explicit Sync missing", ctx.Err())
+		}
+		close(s.releaseFence)
+		if err = <-done; err != nil {
+			t.Fatal(err)
+		}
+		if s.fences != 1 {
+			t.Fatal("explicit Sync count", s.fences)
+		}
+	})
 }
 func TestFilesystemExternalBurstExplicitFenceFailureIsReturned(t *testing.T) {
 	ctx := context.Background()
 	release := make(chan struct{})
 	close(release)
 	failure := errors.New("checkpoint failed")
-	s := &queuedFSBurstStore{MemoryFilesystemStore: NewMemoryFilesystemStore(), entered: make(chan struct{}, 16), releaseWrites: release, fenceStarted: make(chan struct{}, 16), releaseFence: release, failFence: failure, references: true}
+	s := &queuedFSBurstStore{MemoryFilesystemStore: NewMemoryFilesystemStore(), entered: make(chan struct{}, 16), releaseWrites: release, fenceStarted: make(chan struct{}, 16), releaseFence: release, failFence: failure}
 	f, err := OpenFilesystem(ctx, s, FSOptions{Create: true})
 	if err != nil {
 		t.Fatal(err)
@@ -611,7 +621,7 @@ func TestFilesystemExternalBurstExplicitFenceFailureIsReturned(t *testing.T) {
 	}
 	next := snap.node
 	next.mode = 0711
-	next.edits = []fsBlockWrite{{id: ObjectID{71}, full: true, data: []byte("recover")}, {id: ObjectID{72}, full: true, data: []byte("also")}}
+	next.edits = []fsBlockWrite{{id: ObjectID{71}, absent: true, full: true, data: []byte("recover")}, {id: ObjectID{72}, absent: true, full: true, data: []byte("also")}}
 	if ok, err := f.transact(ctx, []fsTxMember{fsMember(snap, next)}); err != nil || !ok {
 		t.Fatal("normal mutation waited for failing physical sync", ok, err)
 	}
@@ -639,8 +649,8 @@ func TestFilesystemExternalBurstRepeatedObjectUsesCausalCompletion(t *testing.T)
 	s := &queuedFSBurstStore{MemoryFilesystemStore: NewMemoryFilesystemStore(), entered: make(chan struct{}, 8), releaseWrites: release, fenceStarted: make(chan struct{}, 8), releaseFence: release}
 	f := &Filesystem{store: s}
 	id := ObjectID{73}
-	jobs := []fsExternalWrite{{index: 0, write: fsBlockWrite{id: id, full: true, data: []byte("first")}}, {index: 1, write: fsBlockWrite{id: id, full: true, data: []byte("last")}}}
-	if err := f.applyExternalWrites(ctx, ObjectID{74}, jobs, true); err != nil {
+	jobs := []fsExternalWrite{{index: 0, write: fsBlockWrite{id: id, absent: true, full: true, data: []byte("first")}}, {index: 1, write: fsBlockWrite{id: id, full: true, before: []byte("first"), data: []byte("last")}}}
+	if err := f.applyExternalWrites(ctx, ObjectID{74}, jobs); err != nil {
 		t.Fatal(err)
 	}
 	raw, _, err := s.MemoryFilesystemStore.Get(ctx, id)

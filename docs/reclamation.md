@@ -10,79 +10,66 @@ single-object operations in clients; ordinary reads need no permanent receipt.
 | Client | Mutation and reclamation |
 |---|---|
 | Go object SDK | PUT, PUT_RANGE, range/whole-object CAS, APPEND, TRUNC and DELETE use supplied object IDs. Eligible replacement payload allocations are reused. |
-| Go filesystem/FUSE | Mutable STFS inode/index/data objects retain their IDs. Retain/Release protect open files and directories across cooperating mounts; the orphan queue allows collection after last close. Exclusive fsck handles abandoned references and unreachable objects. |
-| Native C library | Native object operations retain the supplied OID; reference pin/claim APIs interoperate with Go. C is an object library, without its own filesystem/fsck. |
-| Linux kernel filesystem | Same STFS/STIX, orphan queue and lower-anchor ledger as Go. File/directory open and mmap file lifetime hold durable pins, including readonly handles. A bounded worker retires eligible unlinked upper objects after last close. Go provides offline fsck. |
+| Go filesystem/FUSE | Mutable STFS inode/index/data objects retain their IDs. Retain/Release track local opens; the unlinking client deletes eligible payload after its last local close. Offline fsck handles crashed clients and unreachable objects. |
+| Native C library | Native object operations retain the supplied OID. C is an object library, without its own filesystem/fsck. |
+| Linux kernel filesystem | Same STFS/STIX and orphan metadata as Go. Open and mmap file lifetime are tracked locally; the unlinking mount retires eligible upper objects after its last close. Go provides offline fsck. |
 | Linux kernel block devices | Deterministic stripe IDs; overwrite existing stripes, remove full discarded stripes and zero partial discards. No guest-filesystem collector or guest-snapshot implementation. |
-| QEMU/NBD and Linux NBD helper | Deterministic stripe IDs and fixed descriptor ID. TRIM releases eligible stripes. Explicit offline Catalog.Collect preserves supplied opaque roots and rejects collection while local readonly or writable exports exist. Native exclusive maintenance is still required across processes. The helper forwards NBD requests. |
+| QEMU/NBD and Linux NBD helper | Deterministic stripe IDs and fixed descriptor ID. TRIM releases eligible stripes. The helper forwards NBD requests. |
 | JavaScript native test fixture | Test-only STAT, GET, SCAN and ranged CAS on stable object IDs; no dashboard object/filesystem management or collector. |
-| Windows/WinFsp | Shared Go filesystem and Retain/Release. Close waits for in-flight handle operations. Normal and native-overlay views share the reference protocol. Alternate streams, security descriptors and native hardlink creation remain unsupported; see the Windows README. |
+| Windows/WinFsp | Shared Go filesystem and local Retain/Release. Close waits for in-flight handle operations. Alternate streams, security descriptors and native hardlink creation remain unsupported; see the Windows README. |
 
 ## Cooperative open and orphan lifetime
 
-Reference-aware clients first open the bucket with its explicit opaque format
-(`fs` for the supplied filesystem clients, `bd` for block clients). Reference
-coordination negotiates capability bit 18 and uses opcode 0x0121, independently
-of format binding at opcode 0x0120 / capability bit 17. The
-bucket-local coordination root stores caller-owned tokens, bound to their account
-and target object. A pin survives reconnect, node restart and ownership transfer;
-it is not released by a socket timeout. An exclusive retirement claim succeeds
-only when no pin/other claim exists and prevents a new pin until release. Claims
-coordinate clients; they grant no permission to change or delete user data.
-READ permits coordination; ordinary data writes/deletes retain their normal ACL.
-The root is bounded to 8192 entries per bucket and 1024 per account, including
-claims and persistent dependencies. Exhaustion is rejected, never silently evicted.
+Multiple clients may mount the same filesystem bucket concurrently. The client
+that unlinks a file owns its remaining payload and deletes it after its own last
+local close. Other mounts have no guaranteed open-unlinked lifetime beyond that
+close. They may close concurrently or earlier without affecting cleanup; this
+timing is a caller responsibility, with no server or client check. No
+distributed open-handle roster, acknowledgement, pin or retirement claim is
+required. After a client crash, offline fsck reclaims unreachable payload.
+Fsck runs only when every mount has stopped.
 
-Clients retain open files/directories before publishing handles. Unlink places a
-zero-link upper inode in the shared STOL orphan queue. Closing the final holder
-allows an eligible writer to claim and collect it. A readonly holder may unpin,
-but cannot delete data; cleanup waits for a writer with the required permissions.
-The Go native worker and kernel worker perform bounded cleanup. Filesystem
-operation helpers also pin temporary descriptors until their operations drain;
-a finalizer obtains exclusive ownership before deleting completed recovery state.
-No ordinary PUT/CAS response history is needed for those completed descriptors.
+An overlay lower bucket stays read-only for every client while any upper
+references it. This prevents a lower unlink from retiring data still named by
+an upper. The rule is a deployment contract; the server does not track upper
+mounts or enforce it with a lease.
 
-Uncooperative/crashed holders require offline fsck. Close all mounts, helpers and
-old request holders, obtain a dedicated exclusive native maintenance connection,
-and run CheckFilesystem/CheckOverlayFilesystem. Maintenance resets abandoned open
-pins/claims, recovers reachable intents, validates/marks the graph, and sweeps only
-after validation succeeds. Losing the maintenance connection aborts the run;
-restart collection from the beginning. Do not retry operations from before a
-completed offline reclamation boundary. Filesystem repair CAS still requires
-WRITE, and collection requires READ/DELETE. A client without cleanup permissions
-keeps recoverable state instead of claiming to have reclaimed it.
+Filesystem clients open a bucket with format `fs` and keep open-handle counts
+and orphan ownership in their own RAM. Unlink removes the namespace entry;
+no shared STOL update is required. Only the client that performed unlink may
+collect that inode online. Its final local close deletes
+the inode and eligible private payload objects; an already absent object
+satisfies DELETE. Other failures keep local ownership for a later retry or
+offline fsck. No server pin, claim, dependency or cross-request lock participates.
 
-Old servers/backends without reference support retain conservative lifetimes;
-they cannot provide cooperative online reclamation. New servers reject legacy
-collectors when persistent dependency pins require a reference-aware collector.
-Upgrade all mounts/helpers sharing a filesystem together before using online
-reclamation: an old or uncooperative client that publishes no open pin cannot
-participate in its lifetime guarantee. Close such clients before offline fsck.
+After a client crash, close all mounts and run CheckFilesystem or
+CheckOverlayFilesystem offline. Fsck recovers reachable intents, validates and
+marks the object graph, then sweeps unreachable objects. Filesystem repair
+requires WRITE and collection requires READ/DELETE. A client without cleanup
+permission leaves recoverable state intact.
+
+When checking a lower bucket, pass every upper bucket that can reference it
+explicitly. The CLI accepts one `--fsck-upper` per upper alongside
+`--bucket LOWER --fsck`; the SDK accepts those bucket-pinned connections as
+`CheckFilesystem(ctx, uppers...)`. All mounts of both lower and uppers must be
+closed. Omitting a referencing upper can allow fsck to reclaim data it needs.
 
 ## Overlays, COW and snapshots
 
-Lower overlay objects are not disposable upper blocks. Clients reserve a canonical
-STLA ledger entry before pinning an external lower inode. Offline lower fsck
-preserves these dependency roots and their reachable children, even at zero links;
-resetting crashed open holders deliberately preserves dependency pins.
+Lower overlay objects are not disposable upper blocks. Clients record external
+lower inode dependencies in STLA filesystem metadata. Offline lower fsck must
+preserve these dependency roots and their reachable children, even at zero links.
 Older overlay metadata without anchors is not automatically migrated by a
-background graph sweep. Its external lower roots must remain protected during
-upgrade/offline maintenance; absence of a new pin does not establish that old
-upper metadata has no dependency.
+background graph sweep. Keep its lower bucket intact until the upper has been
+updated or checked with a client that understands its metadata.
 
-Bucket clones can copy an upper ledger, so ending one upper reference cannot
-alone authorize releasing a shared lower pin. Clone receipts on both endpoints
-preserve the family relationship through detach. Under exclusive maintenance,
-CanReclaimDependencies permits release only for the sole surviving family member;
-live or detached surviving copies keep it conservative. Offline upper fsck then
-releases anchors no longer needed by its reachable graph or fully materialized
-upper data and compacts its ledger, using lower credentials. Deleting all other
-clones must complete before that proof can succeed. Preserve/supply existing
-backup and overlay roots through the appropriate collector API.
+Bucket cloning and COW are handled by the storage core. An upper fsck compacts
+its own dependency ledger from reachable filesystem metadata. A lower fsck
+receives every referencing upper explicitly; the server does not inspect the
+filesystem graph or maintain dependency pins.
 
 Online collection accepts only owner-derived upper-page identities. Legacy/shared
-or unproven block identities are retained for offline graph analysis. The server
-stores coordination bytes but does not interpret filesystem graphs.
+or unproven block identities are retained for offline graph analysis.
 Symlink/FIFO/socket inode heads are also retained for offline collection because
 kernel special-file handles bypass the ordinary open callback. Linux O_PATH
 metadata/reopen semantics after unlink are outside the online lifetime guarantee;
@@ -90,11 +77,9 @@ normal data descriptors, directories and mmap references are covered.
 
 ## Retry state and physical cleanup
 
-For negotiated reference-aware clients, local ordinary non-APPEND writes do not
-retain permanent result receipts. Replicated writes retain recovery records until
-all copies publish, then retire settled non-APPEND records. A mixed legacy replica
-set conservatively retains the old result contract. Legacy clients and the S3
-frontend retain their existing behavior.
+Local ordinary non-APPEND writes do not retain permanent result receipts.
+Replicated writes retain recovery records until all copies publish, then retire
+settled non-APPEND records. The S3 frontend retains its durability behavior.
 
 APPEND retains request-ID deduplication and its original returned offset, including
 when the reply was lost. Reuse the same ID when retrying that operation. These
@@ -102,12 +87,9 @@ records last until explicit exclusive offline metadata reclamation ends all old
 operation lifetimes; there is no timer that silently removes them.
 
 Eligible local DELETE markers are retired after publication when no clone, lost
-range or overlapping handoff needs them. Offline ReclaimBucketMetadata first
-removes fenced inactive copies on every participant, then retires eligible
-canonical tombstones and old retry records. Clone deletion masks and lost-range
-markers remain until their owning protection ends. Fsck invokes this step only
-after successful recovery and graph sweep. Existing WAL, per-object atomicity and
-replication publication still apply; no multi-object engine transaction is added.
+range or overlapping handoff needs them. Clone deletion masks and lost-range
+markers remain until their owning protection ends. Existing WAL, per-object
+atomicity and replication publication still apply.
 
 ## Physical allocation and evidence
 
@@ -134,11 +116,11 @@ for an unlimited number of live holders, clones or unretired APPEND operations.
 ## Checks and runtime limits
 
 - go test ./volume -count=1 exercises allocator, WAL/recovery and replica storage.
-- go test ./client -count=1 and targeted race tests cover shared lifetimes,
+- go test ./client -count=1 and targeted race tests cover local lifetimes,
   helpers, crash cutpoints, lost replies, dependency ledgers and FUSE callbacks.
 - STQR_TEST_C=1 go test ./server -run '^TestCClient' -count=1 executes the C library.
 - go test ./server -run '^TestTicket32' -count=1 covers native allocation,
-  filesystem metadata reclamation, references, COW proof, replication and Node CAS.
+  filesystem metadata reclamation, COW, replication and Node CAS.
 - go test -race ./qemu-plugin-nbd/... -count=1 and, in windows,
   go test -race ./... -count=1 exercise portable adapters.
 - Actual kernel FS/BD tests require STQR_TEST_KERNEL=1, QEMU and readable matching
@@ -148,30 +130,3 @@ for an unlimited number of live holders, clones or unretired APPEND operations.
 
 Disposable volume images and transfer staging require adequate temporary-storage
 quota. EDQUOT is an environment failure, not successful reclamation evidence.
-
-## Explicit absent-account PIN repair
-
-An administrator can call `Client.PruneAbsentAccountPins(ctx)` on a bucket-bound
-connection. This is a bounded repair of the one reference root, not filesystem
-recovery or a volume scan. It removes only plain PINs whose account ID is absent
-from the current authoritative account index. Existing and disabled accounts,
-retirement claims, and durable dependency anchors are preserved. Socket closure
-and elapsed time are never evidence that a holder is gone.
-
-The request uses `OBJECT_REFERENCE` (`0x0121`) action **9**: the usual object
-reference prefix identifies the bucket-local reference root, followed by a zero
-32-byte target, `u8(9)`, and a nonzero 16-byte token. The optional negotiated
-accepted-reference boolean retains its existing meaning. A successful result is
-the existing one-byte `true` response. The operation is idempotent; older servers
-reject the unknown action without modifying the root. Non-admin callers receive
-403 before root data is read. No new filesystem-format interpretation is involved.
-
-Repair requires stable single-copy authority for this exact root. Replicated,
-everywhere, joining, or uncertain ownership is rejected with 503. The repair uses
-the normal reference gate and root CAS admission; account-index continuity and
-absence are checked again while publication is protected. A concurrent account
-recreation or root mutation causes a fresh read and validation instead of removing
-holders under a stale absence proof. Already-prepared distributed mutations are
-excluded. This guard provides the publication boundary; the command does not
-pretend to have drained every cluster connection or grant an offline-maintenance
-lease. Dependency cleanup still requires the owning application's graph proof.

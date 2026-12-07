@@ -53,14 +53,6 @@ int save_settings(const char *url, const char *user, const char *password,
   payload release are performed by the server. The C library has no filesystem
   namespace, open-file reference tracker, snapshot manager or filesystem garbage
   collector. Those operations belong to the Go filesystem or kernel adapter.
-- `stqr_object_pin`/`unpin` and `stqr_object_claim`/`release_claim` coordinate
-  object lifetimes when `STQR_CAP_OBJECT_REFERENCES` is advertised. Pins and
-  claims use caller-owned tokens, survive reconnect/restart/handoff, and must be
-  explicitly released. Claim conflict returns `-EBUSY`; unsupported servers
-  return `-EOPNOTSUPP`. These READ-authorized coordination operations do not grant
-  WRITE or DELETE permissions. Dependency pins have separate
-  `stqr_object_pin_dependency`/`unpin_dependency` APIs and must survive ordinary
-  open-handle recovery while an overlay or snapshot may still depend on them.
 - Return values are zero on success or negative errno. `stqr_status` exposes the
   last HTTP/STQR status, including 412 for an unmet precondition. There is no
   shared global error state. Dial failures leave the output pointer NULL.
@@ -224,53 +216,8 @@ interruptible and does not consume the redirect budget. Transport failures with
 an uncertain mutation outcome still return `-EINPROGRESS`; callers must preserve
 the original request ID when reconnecting. Permanent errors are returned directly.
 
-`stqr_object_lease(client, readonly)` acquires the server's exclusive opaque-object
-bucket lease on a fresh dedicated connection. Owner redirects carry the returned
-lease authorization. With capability bit 24, the grant remains fenced across
-socket and server restarts, buffered reads reconnect within the configured timeout,
-and `stqr_reconnect` resumes the same authenticated token. It never acquires a
-replacement lease. Legacy leases still fail with `-ESTALE` after owner loss.
-`stqr_object_lease_end` explicitly releases the grant and reports errors without
-syncing; `stqr_close` makes a bounded release attempt. A failed release retains the
-fence; retain the client and retry the explicit release when its ACK matters.
-Unanswered writes still return `-EINPROGRESS`, and their existing uncertainty is
-preserved for explicit reconciliation/fences. The kernel block-device adapter uses this API; the server still only sees
-ordinary object operations and does not interpret device metadata.
-
-Response durability headers use a 16-byte server boot ID and 64-bit sequence.
-Tag 48 identifies an accepted bucket prefix; optional tag 49 confirms that all
-local volume generations captured for that prefix are already durable. This
-optional confirmation is omitted when a volume is busy, so unrelated replies
-never wait for that volume's storage work. Older
-clients ignore tag 49. The C client clears only covered marks from the same boot;
-confirmation cannot clear uncertainty from an unknown in-flight mutation. Legacy peers retain their boot-qualified marks across reconnect and
-confirm them through `SyncThrough` rather than a replacement connection fence.
-
-A local failure before an entire request frame reaches the transport (for example,
-allocation failure or a kernel caller already under fatal cancellation) does not
-invalidate other requests or their accepted durability prefixes. The port may
-return the internal `SQ_SEND_NOT_SUBMITTED` result only when it proves that no
-byte was submitted; the API reports `EINTR` for that cancellation. Ordinary send
-errors, including `EINTR` after transport dispatch, remain uncertain for mutations.
-This proof applies to one frame: failure of a later upload chunk cannot undo an
-already submitted request header or earlier chunks. No cancellation initiates a
-sync, and only explicit caller sync confirms persistence.
-
-Explicit asynchronous connection fences retain their original logical cut when
-an owner returns temporary `503`. The event loop retries the same barrier ID
-with a 50 ms readiness wakeup; callbacks and ordinary replies keep progressing.
-A deferred mutation failure is reported through the fence instead of being
-retried away. A zero socket timeout retains the existing one-attempt behavior.
-The synchronous `stqr_sync` wrapper bounds repeated `503` replies by its
-configured timeout; this is not a new whole-response timeout for silent async
-peers.
-
-When a callback-based fence loses an owner connection, acknowledged prefixes
-remain pending until the normal `stqr_poll` failed-owner notification is handled
-with `stqr_reconnect` or the owner-reconnect API and polling resumes. Recovery
-sends each captured boot-qualified prefix to its original owner. It does not
-use an empty fence on a replacement socket as proof of old writes, replay
-mutations, or certify unanswered/no-ACK mutations. Client close cancels retained
-callbacks exactly once. Permanent owner/authentication failures and missing
-prefix proofs remain errors. No background reconnect thread or ordinary-write
-persistence barrier is introduced.
+The C SDK has no bucket lease API. Exporters coordinate their own format,
+and the server handles only ordinary object operations. `stqr_reconnect`
+reopens a lost connection without claiming an exclusive bucket owner. An
+unanswered write still has an unknown outcome and needs the original request
+ID or a CAS guard for safe reconciliation.

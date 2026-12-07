@@ -123,6 +123,15 @@ func TestBucketCOWObjectIsolationAndAbsentMarkers(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+func TestFormerReferenceRootIDUsesOrdinaryCOW(t *testing.T) {
+	a, b := volume.ID{1}, volume.ID{2}
+	id := volume.ObjectID(legacyReferenceRootID())
+	g := cowGraph{a: {b}, b: {a}}
+	m := &cowMemory{objects: map[volume.Key]cowMemoryRecord{{Bucket: a, Object: id}: {data: []byte("legacy bytes")}}}
+	if got := cowRead(t, g, m, b, id); got != "legacy bytes" {
+		t.Fatalf("former reference root was exempt from COW: %q", got)
+	}
+}
 func TestBucketCOWReadRechecksMaterializedPreimage(t *testing.T) {
 	a, b := volume.ID{1}, volume.ID{2}
 	id := volume.ObjectID{1}
@@ -284,7 +293,6 @@ func TestBucketCOWFilesystemFsckPreservesSource(t *testing.T) {
 		t.Fatal("copy fsck changed source", string(data), err)
 	}
 	copyClient.Close()
-	waitFsckReleased(t, target)
 	copyClient = dial(target.ID())
 	defer copyClient.Close()
 	copyFS, err := client.OpenFilesystem(ctx, copyClient, client.FSOptions{})
@@ -672,6 +680,40 @@ func TestBucketCOWInterruptedMaterializationRecoversAfterPrimaryRestart(t *testi
 		t.Fatal("inherited read did not use the surviving required replica", string(data), err)
 	}
 
+}
+
+func TestBucketCOWDeletingLeafDoesNotBlockParentWrites(t *testing.T) {
+	s := testServer(t)
+	addTestVolume(t, s, "cow-delete-leaf", "hdd", 16<<20)
+	parent, _ := createProtocolBucket(t, s, "cow-delete-leaf-parent")
+	child, _ := createProtocolBucket(t, s, "cow-delete-leaf-child")
+	ctx := context.Background()
+	actor := userPrincipal(t, s)
+	id := volume.ObjectID{1}
+	if _, err := parent.Put(ctx, actor, id, []byte("before"), volume.Options{RequestID: volume.ID(client.NewRequestID())}); err != nil {
+		t.Fatal(err)
+	}
+	e := client.Encoder{}
+	e.ID(client.ID(parent.ID()))
+	e.ID(client.ID(child.ID()))
+	if _, err := s.executeBucketCopy(ctx, client.Message{Kind: client.Request, Opcode: client.BucketClone, ID: client.NewRequestID(), Body: e.B}, actor); err != nil {
+		t.Fatal(err)
+	}
+	e = client.Encoder{}
+	e.ID(client.ID(child.ID()))
+	if _, status, reply := adminBucketMessage(t, s, client.BucketDelete, e.B); status != 202 {
+		t.Fatal(status, reply)
+	}
+	if child.Describe().State != BucketDeleting {
+		t.Fatal("leaf did not enter deleting state")
+	}
+	if _, err := parent.Put(ctx, actor, id, []byte("after"), volume.Options{RequestID: volume.ID(client.NewRequestID())}); err != nil {
+		t.Fatal("live parent write waited for a deleted leaf preimage", err)
+	}
+	data, _, err := parent.Get(ctx, actor, id)
+	if err != nil || string(data) != "after" {
+		t.Fatal(string(data), err)
+	}
 }
 
 func TestBucketCOWDeletingIntermediateBucketPreservesDifferentNeighborViews(t *testing.T) {

@@ -184,13 +184,12 @@ func (f *Filesystem) unlinkNode(ctx context.Context, parent ObjectID, name strin
 		setFSLinks(&next, count-1)
 		next.ctime = uint64(time.Now().UnixNano())
 		members := []fsTxMember{fsMember(p, nextP), fsMember(child, next)}
-		if count == 1 {
-			members, err = f.withOrphan(ctx, members, child.id)
-			if err != nil {
-				return err
-			}
-		}
+		f.openMu.Lock()
 		committed, err := f.transact(ctx, members)
+		if err == nil && committed && count == 1 {
+			f.markOwnedOrphanLocked(child.id)
+		}
+		f.openMu.Unlock()
 		if err != nil {
 			return err
 		}

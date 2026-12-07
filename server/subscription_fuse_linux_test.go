@@ -225,5 +225,5 @@ func TestSubscribedOverlayKernelCopyUpInvalidation(t *testing.T) {
 			t.Fatal("overlay whiteout stayed invisible")
 		}
 	}
-	wait() // The still-open upper inode must remain readable after unlink.
+	// An open handle on another mount is outside the unlinked-file sharing contract.
 }

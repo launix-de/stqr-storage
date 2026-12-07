@@ -143,13 +143,11 @@ type BucketDescription struct {
 // policy and placement. Standalone catalog snapshots have no attached server.
 type Bucket struct {
 	io          bucketIO
-	lease       *bucketLease
 	mu          sync.RWMutex
 	usage       bucketUsage
 	description BucketDescription
 	grants      map[string]BucketPermissions
 	server      *Server
-	maintenance *connectionAuthorization // exclusive native object/inventory owner
 }
 
 func (b *Bucket) ID() volume.ID {
@@ -402,7 +400,7 @@ func (b *Bucket) Info(user volume.ID, admin bool) (BucketInfo, error) {
 // Called while holding b.mu (or before publication). The description and ACL
 // index are replaced together, so readers never combine different revisions.
 func (b *Bucket) setDescription(d BucketDescription) {
-	changed := b.description.ID != d.ID || b.description.DeletionComplete != d.DeletionComplete || !slices.Equal(b.description.ClonePeers, d.ClonePeers)
+	changed := b.description.ID != d.ID || (b.description.State == BucketDeleting) != (d.State == BucketDeleting) || b.description.DeletionComplete != d.DeletionComplete || !slices.Equal(b.description.ClonePeers, d.ClonePeers)
 	b.description = cloneBucketDescription(d)
 	b.grants = make(map[string]BucketPermissions, len(d.Grants))
 	for _, grant := range d.Grants {
@@ -660,7 +658,7 @@ func (c *BucketCatalog) Save(d BucketDescription, expectedRevision uint64) (*Buc
 				if current.State != BucketDeleting && candidate.State == BucketDeleting {
 					candidate.Name = unusedDeletedBucketName(current.Name, descriptions)
 				}
-				if err := validateReferenceLineageEdit(current, candidate); err != nil {
+				if err := validateBucketLineageEdit(current, candidate); err != nil {
 					return nil, err
 				}
 				if current.Format != "" && current.Format != d.Format {

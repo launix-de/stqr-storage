@@ -64,7 +64,7 @@ func browserHeaders(r *http.Request) error {
 	}
 	seen := map[string]bool{}
 	for _, value := range websocket.Subprotocols(r) {
-		for prefix, header := range map[string]string{"bucket.": client.BucketHeader, "format.": client.FormatHeader, "auth.": "Authorization", "maintenance.": bucketLeaseHeader, "lease-owner.": "X-STQR-Lease-Owner"} {
+		for prefix, header := range map[string]string{"bucket.": client.BucketHeader, "format.": client.FormatHeader, "auth.": "Authorization"} {
 			if !strings.HasPrefix(value, prefix) {
 				continue
 			}
@@ -269,7 +269,6 @@ func (s *Server) serveBucketTunnel(w http.ResponseWriter, r *http.Request, p pri
 	headers := http.Header{}
 	headers.Set(client.BucketHeader, auth.bucketID.String())
 	headers.Set(client.FormatHeader, r.Header.Get(client.FormatHeader))
-	headers.Set(bucketLeaseHeader, r.Header.Get(bucketLeaseHeader))
 	headers.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(name+":"+password)))
 	dialer := websocket.Dialer{Subprotocols: []string{"stqr.v2"}, HandshakeTimeout: 15 * time.Second, EnableCompression: false}
 	upstream, response, err := dialer.DialContext(ctx, u.String(), headers)

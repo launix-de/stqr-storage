@@ -114,16 +114,6 @@ func TestUserDeleteBucketsDraftIsAtomicAndRejectsMaintenance(t *testing.T) {
 	}
 	value := true
 	request := userDeleteRequest(user, &value)
-	second.mu.Lock()
-	second.maintenance = &connectionAuthorization{}
-	second.mu.Unlock()
-	_, err := s.prepareAdminDraft(request, userPrincipal(t, s))
-	second.mu.Lock()
-	second.maintenance = nil
-	second.mu.Unlock()
-	if statusOf(err) != 409 {
-		t.Fatal("maintenance bypassed", err)
-	}
 	draft, err := s.prepareAdminDraft(request, userPrincipal(t, s))
 	if err != nil {
 		t.Fatal(err)

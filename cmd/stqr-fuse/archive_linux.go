@@ -101,9 +101,6 @@ func runArchive(ctx context.Context, o options, log io.Writer) error {
 		}
 	}
 	if format == "bd" {
-		if err = conn.BeginObjectLease(startup, o.exportRaw != ""); err != nil {
-			return err
-		}
 		catalog := nbd.NewCatalog(conn)
 		if err = catalog.CheckFormat(startup); err != nil {
 			return err
