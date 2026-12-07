@@ -37,6 +37,10 @@ func TestDeletingBucketDoesNotHoldGenerationAndRespectsIOPriorities(t *testing.T
 		t.Fatal("deleted namespace remains reachable")
 	}
 	for _, n := range []*Server{source.node, target.node} {
+		stats := n.CollectStats(client.StatsFilter{})
+		if !stats.NeedRebuild || stats.ReasonBits&(1<<8) == 0 {
+			t.Fatal("pending bucket deletion must keep each node in rebuild", stats.NeedRebuild, stats.ReasonBits)
+		}
 		l := n.control.ledger
 		l.mu.Lock()
 		busy := l.slot != nil || l.request != nil

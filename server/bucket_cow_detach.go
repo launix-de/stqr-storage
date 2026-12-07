@@ -4,6 +4,7 @@ package server
 import (
 	"context"
 	"errors"
+	"sort"
 	"time"
 
 	"github.com/launix-de/stqr-storage/client"
@@ -201,23 +202,35 @@ func (c *clusterController) finishCowDetaches(ctx context.Context) {
 	if view == nil || len(view.manifest.Membership.Members) == 0 || membershipIDs(view.manifest.Membership)[0] != s.control.ledger.node {
 		return
 	}
-	for _, description := range s.bucketSnapshots() {
-		if len(description.ClonePeers) == 0 || !description.CloneDetach && description.DesiredPolicy == nil && description.State != BucketDeleting {
-			continue
-		}
+	if description := nextCowDetachDescription(s.bucketSnapshots(), c.cowDetachAfter); description != nil {
+		c.cowDetachAfter = description.ID
 		id, err := bucketID(description.ID)
 		if err != nil {
 			return
 		}
-		step, cancel := s.cowDetachWorkContext(ctx, description)
+		step, cancel := s.cowDetachWorkContext(ctx, *description)
 		_, err = s.cowDetachStep(step, id)
 		cancel()
 		if err != nil {
 			return
 		}
-		// One page/edge decision per tick leaves control and placement work runnable.
-		return
 	}
+}
+
+func nextCowDetachDescription(descriptions []BucketDescription, after string) *BucketDescription {
+	if len(descriptions) == 0 {
+		return nil
+	}
+	sort.Slice(descriptions, func(i, j int) bool { return descriptions[i].ID < descriptions[j].ID })
+	start := sort.Search(len(descriptions), func(i int) bool { return descriptions[i].ID > after })
+	for i := 0; i < len(descriptions); i++ {
+		description := &descriptions[(start+i)%len(descriptions)]
+		if len(description.ClonePeers) == 0 || !description.CloneDetach && description.DesiredPolicy == nil && description.State != BucketDeleting {
+			continue
+		}
+		return description
+	}
+	return nil
 }
 func (s *Server) cowLocalDetachStep(id volume.ID) error {
 	b, err := s.Bucket(id)

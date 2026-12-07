@@ -95,6 +95,7 @@ func (s *Server) collectStatsMetadata(ctx context.Context, filter client.StatsFi
 			snap.ReasonBits |= 1 << 6
 		}
 		if pendingDeletions > 0 {
+			snap.NeedRebuild = true
 			snap.ReasonBits |= 1 << 8
 		}
 		if image := s.placement.Load(); image != nil && (image.underreplicatedBuckets > 0 || image.failedRanges > 0) {

@@ -23,6 +23,7 @@ type cowRebasePlan struct {
 // path. No object payload or global inventory is inspected to classify a plan.
 func (s *Server) cowDeletionRebasePlan(d BucketDescription) (cowRebasePlan, bool) {
 	var plan cowRebasePlan
+	parentDeleting := false
 	if d.State != BucketDeleting || d.DeletionComplete || d.CloneDetach || d.DesiredPolicy != nil || len(d.ClonePeers) == 0 {
 		return plan, false
 	}
@@ -36,8 +37,17 @@ func (s *Server) cowDeletionRebasePlan(d BucketDescription) (cowRebasePlan, bool
 			return plan, false
 		}
 		neighbor := b.storageDescription()
-		if neighbor.State == BucketDeleting || neighbor.CloneDetach || neighbor.DesiredPolicy != nil || !cowSameStorage(d.Policy, neighbor.Policy) {
+		if neighbor.CloneDetach || neighbor.DesiredPolicy != nil || !cowSameStorage(d.Policy, neighbor.Policy) {
 			return plan, false
+		}
+		if neighbor.State == BucketDeleting {
+			// A deleted leaf can sever its edge to a deleted parent: no
+			// surviving reader needs the leaf's data. Do not reparent a live
+			// child through a deleting namespace.
+			if edge.Direction != "parent" {
+				return plan, false
+			}
+			parentDeleting = true
 		}
 		switch edge.Direction {
 		case "parent":
@@ -50,6 +60,9 @@ func (s *Server) cowDeletionRebasePlan(d BucketDescription) (cowRebasePlan, bool
 		default:
 			return plan, false
 		}
+	}
+	if parentDeleting && len(plan.children) != 0 {
+		return plan, false
 	}
 	for i := len(d.Receipts) - 1; i >= 0; i-- {
 		if d.Receipts[i].Opcode == client.BucketDelete {

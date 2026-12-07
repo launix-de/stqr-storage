@@ -15,6 +15,7 @@ import (
 )
 
 type clusterController struct {
+	cowDetachAfter     string
 	finishedExclusions map[client.ID]bool
 	stopSender         func(context.Context, client.ID, []byte) error
 	stopNotified       map[client.ID]shutdownDelivery
