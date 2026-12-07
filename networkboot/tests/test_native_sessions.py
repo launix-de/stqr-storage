@@ -98,7 +98,7 @@ class Sessions(unittest.TestCase):
                 self.assertNotIn(b'mode=reuse\n',payload)
                 self.assertIn('--mac',ctl.call_args_list[0].args)
                 sessions.release(item)
-                ctl.assert_called_with('config','reuse-session-idle','03'*16,timeout=15)
+                self.assertFalse(any('reuse-session-idle' in c.args for c in ctl.call_args_list))
                 self.assertFalse(any('session-delete' in c.args for c in ctl.call_args_list))
                 self.assertFalse(item['marker'].exists())
             finally:sessions.close()

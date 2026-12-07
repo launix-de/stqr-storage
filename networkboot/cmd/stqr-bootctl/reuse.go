@@ -131,18 +131,6 @@ func reuseImageSession(ctx context.Context, c config, lowerName, image, mac stri
 	if err != nil {
 		return s, err
 	}
-	// Reject a second live mount, including one surviving a gateway restart.
-	if err = upper.BeginMaintenance(ctx); err != nil {
-		upper.Close()
-		return s, fmt.Errorf("reusable boot upper is still active: %w", err)
-	}
-	if err = upper.Close(); err != nil {
-		return s, err
-	}
-	upper, err = client.Dial(ctx, c.URI, c.Username, c.Password, s.Upper, "fs")
-	if err != nil {
-		return s, err
-	}
 	defer upper.Close()
 	if _, err = client.OpenOverlayFilesystem(ctx, lower, upper, client.OverlayOptions{Create: true, LowerBucketID: s.Lower}); err != nil {
 		return s, err
@@ -186,20 +174,4 @@ func reuseImageSession(ctx context.Context, c config, lowerName, image, mac stri
 		}
 	}
 	return s, err
-}
-
-func idleReuseSession(ctx context.Context, c config, upper client.ID) error {
-	conn, err := client.Dial(ctx, c.URI, c.Username, c.Password, upper, "fs")
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-	if err = conn.BeginMaintenance(ctx); err != nil {
-		var status *client.StatusError
-		if errors.As(err, &status) && status.Status == 409 {
-			return fmt.Errorf("%w: %v", errSessionActive, err)
-		}
-		return err
-	}
-	return nil
 }

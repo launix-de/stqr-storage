@@ -54,8 +54,9 @@ next boot creates it again. A reused upper must still refer to the same lower
 image; publish changed templates under a new image name. Installed software,
 system settings and any root compromise or backdoor in the upper survive reboot.
 Delete the upper deliberately to reset that machine. The account and ACL remain
-until explicitly retired; ordinary session cleanup only checks that the mount
-is idle and removes the private recovery marker.
+until explicitly retired; ordinary session cleanup removes only the private
+recovery marker after the gateway's boot connection closes. STQR does not lock
+the bucket across requests; clients coordinate concurrent mounts themselves.
 
 `./networkboot/serve --writable ubuntu` mounts the original `ubuntu` filesystem
 directly. It creates no COW upper and allows only one gateway session at a time.

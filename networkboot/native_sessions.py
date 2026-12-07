@@ -147,9 +147,7 @@ class NativeSessions:
         outcome = None
         try:
             mode = record.get('mode', 'overlay')
-            if mode == 'reuse':
-                ctl(self.config, 'reuse-session-idle', record['upper'], timeout=15)
-            else:
+            if mode != 'reuse':
                 command = 'edit-session-delete' if mode == 'edit' else 'boot-session-delete'
                 ctl(self.config, '--session-record', str(marker), command, record['user'], record['upper'], record['lower'], timeout=15)
             marker.unlink(missing_ok=True)

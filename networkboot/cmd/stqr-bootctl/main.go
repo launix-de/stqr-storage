@@ -410,14 +410,6 @@ func run() error {
 			return err
 		}
 		return json.NewEncoder(os.Stdout).Encode(s)
-	case "reuse-session-idle":
-		id, err := parseBootID(name)
-		if err != nil {
-			return err
-		}
-		ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		defer cancel()
-		return idleReuseSession(ctx, c, id)
 	case "clone-image":
 		if len(args) != 3 {
 			return errors.New("clone-image requires source and new destination names")
