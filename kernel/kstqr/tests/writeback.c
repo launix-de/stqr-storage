@@ -32,9 +32,9 @@ static struct counters counters(void) {
         char address[512],json[4096]; int status;
         snprintf(address,sizeof(address),"%s/__kstqr_test/io-stats",endpoint);
         pid_t child=fork();CHECK(child>=0);
-        if(!child){execl("/bin/busybox","wget","-q","-O","/tmp/stqr-bench-io.json",address,NULL);_exit(127);}
+        if(!child){execl("/bin/busybox","wget","-q","-O","/run/stqr-bench-io.json",address,NULL);_exit(127);}
         CHECK(waitpid(child,&status,0)==child&&WIFEXITED(status)&&!WEXITSTATUS(status));
-        f=fopen("/tmp/stqr-bench-io.json","r");CHECK(f);size_t n=fread(json,1,sizeof(json)-1,f);json[n]=0;CHECK(!fclose(f));
+        f=fopen("/run/stqr-bench-io.json","r");CHECK(f);size_t n=fread(json,1,sizeof(json)-1,f);json[n]=0;CHECK(!fclose(f));
         c.backend_syncs=field(json,"\"sync_ops\":");c.backend_bytes=field(json,"\"write_bytes\":");
     }
     return c;

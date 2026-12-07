@@ -1033,6 +1033,7 @@ mount -t proc proc /proc
 echo 30 > /proc/sys/kernel/hung_task_timeout_secs
 mount -t sysfs sys /sys
 mount -t devtmpfs dev /dev
+mkdir -p /run
 ip link set lo up
 ip link set eth0 up
 ip addr add 10.0.2.15/24 dev eth0
