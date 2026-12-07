@@ -171,6 +171,37 @@ func TestBucketInfoHTTPAuthenticationAndPolicy(t *testing.T) {
 	}
 	assertBucketWire(t, bucketReplyResult(t, reply, 200), b.ID(), "application", BucketRead, 1)
 }
+
+func TestBucketInfoDoesNotWaitForControlJournal(t *testing.T) {
+	s := testServer(t)
+	previousControl := s.control
+	s.control = &controlRuntime{server: s, ledger: &controlLedger{}}
+	defer func() { s.control = previousControl }()
+	admin := s.cfg.Auth.BootstrapAdmin
+	req := httptest.NewRequest(http.MethodPost, "http://localhost/api/message", bytes.NewReader(client.EncodeMessage(bucketInfoRequest("system"))))
+	req.RemoteAddr = "127.0.0.1:12345"
+	req.SetBasicAuth(admin.Username, admin.Password)
+	req.Header.Set(client.FormatHeader, "fs")
+	recorder := httptest.NewRecorder()
+	done := make(chan struct{})
+	s.control.ledger.mu.Lock()
+	go func() {
+		s.Handler().ServeHTTP(recorder, req)
+		close(done)
+	}()
+	select {
+	case <-done:
+		s.control.ledger.mu.Unlock()
+	case <-time.After(time.Second):
+		s.control.ledger.mu.Unlock()
+		<-done
+		t.Fatal("bucket info waited for the control journal lock")
+	}
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("bucket info status %d", recorder.Code)
+	}
+}
+
 func TestBucketInfoWebSocketRevocation(t *testing.T) {
 	s := testServer(t)
 	user := bucketProtocolUser(t, s)
