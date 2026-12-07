@@ -259,6 +259,36 @@ class Sessions(unittest.TestCase):
                 self.assertIn('stopping',str(errors[0]))
                 self.assertFalse(list(Path(directory).glob('boot-*.json')))
 
+    def test_close_waits_for_claim_handler_cleanup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            started, finish = threading.Event(), threading.Event()
+            provision = self.provision()
+            def command(*args, **kwargs):
+                if 'boot-session-delete' in args:
+                    started.set()
+                    if not finish.wait(5):
+                        raise RuntimeError('cleanup was not released')
+                return provision(*args, **kwargs)
+            with patch('native_sessions.ctl', side_effect=command):
+                sessions = NativeSessions('config', directory, 4)
+                token = sessions.allocate('001122334455', '192.0.2.2', 'lower')
+                item, _ = sessions.claim(token, '192.0.2.2', Mock())
+                cleanup = threading.Thread(target=sessions.release, args=(item,))
+                cleanup.start()
+                self.assertTrue(started.wait(2))
+                closing = threading.Thread(target=sessions.close)
+                closing.start()
+                try:
+                    closing.join(.1)
+                    self.assertTrue(closing.is_alive(), 'gateway exited during active cleanup')
+                finally:
+                    finish.set()
+                    cleanup.join(5)
+                    closing.join(5)
+                self.assertFalse(cleanup.is_alive())
+                self.assertFalse(closing.is_alive())
+                self.assertFalse(item['marker'].exists())
+
     def test_stop_rollback_failure_retains_marker_for_next_gateway(self):
         with tempfile.TemporaryDirectory() as directory:
             provision=self.provision()

@@ -28,6 +28,7 @@ class NativeSessions:
         self.quota, self.maximum = upper_gib << 30, max_sessions
         self.runtime.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.lock = threading.Lock()
+        self.cleanup_done = threading.Condition(self.lock)
         self.items = {}
         self.tokens = {}
         self.provisioning = {}  # MAC -> marker; counted and excluded from recovery.
@@ -126,10 +127,11 @@ class NativeSessions:
             # Claim EOF is a new lifecycle event: bypass an old recovery backoff.
             self._collect(item['marker'], item, force=True)
         finally:
-            with self.lock:
+            with self.cleanup_done:
                 if self.items.get(item['mac']) is item:
                     del self.items[item['mac']]
                 self.tokens.pop(item['token'], None)
+                self.cleanup_done.notify_all()
             item['password'] = ''
 
     def _collect(self, marker, record, force=False):
@@ -233,3 +235,8 @@ class NativeSessions:
                 except OSError:
                     pass
             self.release(item)
+        # A claim handler may already be in release(). Its cleanup helper must
+        # finish before the gateway process exits, or its recovery marker can
+        # survive even though the helper would have succeeded.
+        with self.cleanup_done:
+            self.cleanup_done.wait_for(lambda: all(self.items.get(item['mac']) is not item for item in items))
