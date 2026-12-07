@@ -205,18 +205,17 @@ func TestOverlayFsckDoesNotDeleteLocalDataAfterLowerDirectoryReplacement(t *test
 					t.Fatal(err)
 				}
 			}
-			before := len(upper.objects)
-			rootBefore, infoBefore, err := upper.Get(ctx, root)
-			if err != nil {
-				t.Fatal(err)
-			}
 			result, err := checkOverlayFilesystem(ctx, o, &fsckMemory{MemoryFilesystemStore: upper})
-			if !errors.Is(err, syscall.ESTALE) || result.Deleted != 0 || len(upper.objects) != before {
-				t.Fatalf("local data swept: %+v %v", result, err)
+			if err != nil || result.Deleted != 0 || result.DirectoriesPruned != 0 {
+				t.Fatalf("pinned upper branch was swept: %+v %v", result, err)
 			}
-			rootAfter, infoAfter, err := upper.Get(ctx, root)
-			if err != nil || infoBefore.Length != infoAfter.Length || !bytes.Equal(rootBefore, rootAfter) {
-				t.Fatal("manifest modified on unsafe reconciliation", err)
+			pinned, err := o.Lookup(ctx, root, "fop-files")
+			if err != nil || pinned.ID != dir.ID {
+				t.Fatal("upper ancestor disappeared after lower replacement", pinned, err)
+			}
+			found, err := o.Lookup(ctx, pinned.ID, "local")
+			if err != nil || found.ID != local.ID {
+				t.Fatal("upper leaf disappeared after lower replacement", found, err)
 			}
 			if data := readTestFile(t, o.upper, local.ID); string(data) != "must survive lower maintenance" {
 				t.Fatal(string(data))
@@ -225,6 +224,76 @@ func TestOverlayFsckDoesNotDeleteLocalDataAfterLowerDirectoryReplacement(t *test
 				t.Fatal("lower writes", guard.writes)
 			}
 		})
+	}
+}
+
+func TestOverlayFsckReclaimsLegacyBranchLostAfterLowerDeletion(t *testing.T) {
+	ctx := context.Background()
+	lower, o, guard, upper, _, dir := overlayFixture(t, nil)
+	root := FilesystemRootID()
+	local, err := o.Create(ctx, dir.ID, "local", 0600, 0, 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = o.WriteAt(ctx, local.ID, []byte("orphaned"), 0); err != nil {
+		t.Fatal(err)
+	}
+	// Older sparse uppers did not pin the ancestor dentry when a leaf was
+	// copied up. Recreate that on-disk state before changing the lower.
+	if err = o.edit(ctx, func(s *overlayState) error {
+		delete(s.dirs[root].entries, "fop-files")
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err = lower.Rmdir(ctx, root, "fop-files"); err != nil {
+		t.Fatal(err)
+	}
+	result, err := checkOverlayFilesystem(ctx, o, &fsckMemory{MemoryFilesystemStore: upper})
+	if err != nil || result.DirectoriesPruned != 1 || result.Deleted == 0 {
+		t.Fatal("legacy dangling branch was not reclaimed", result, err)
+	}
+	if _, _, err = upper.Get(ctx, local.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatal("orphaned upper inode remains", err)
+	}
+	if guard.writes != 0 {
+		t.Fatal("fsck wrote to lower", guard.writes)
+	}
+}
+
+func TestOverlayCopyUpPinsNestedDirectoryPath(t *testing.T) {
+	ctx := context.Background()
+	lower, o, _, upper, _, parent := overlayFixture(t, nil)
+	root := FilesystemRootID()
+	nested := testDirectory(t, lower, parent.ID, "nested")
+	file, err := o.Create(ctx, nested.ID, "upper-file", 0600, 0, 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = o.WriteAt(ctx, file.ID, []byte("pinned"), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err = lower.Rmdir(ctx, parent.ID, "nested"); err != nil {
+		t.Fatal(err)
+	}
+	if err = lower.Rmdir(ctx, root, "fop-files"); err != nil {
+		t.Fatal(err)
+	}
+	first, err := o.Lookup(ctx, root, "fop-files")
+	if err != nil || first.ID != parent.ID {
+		t.Fatal(first, err)
+	}
+	second, err := o.Lookup(ctx, first.ID, "nested")
+	if err != nil || second.ID != nested.ID {
+		t.Fatal(second, err)
+	}
+	found, err := o.Lookup(ctx, second.ID, "upper-file")
+	if err != nil || found.ID != file.ID || string(readOverlayFile(t, o, found.ID)) != "pinned" {
+		t.Fatal(found, err)
+	}
+	result, err := checkOverlayFilesystem(ctx, o, &fsckMemory{MemoryFilesystemStore: upper})
+	if err != nil || result.Deleted != 0 || result.DirectoriesPruned != 0 {
+		t.Fatal(result, err)
 	}
 }
 

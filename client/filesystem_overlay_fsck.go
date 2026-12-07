@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"syscall"
 )
 
 func (m *fsCheckMarker) lowerSource(ctx context.Context, id ObjectID, offset, length uint64, depth uint8) error {
@@ -104,19 +103,9 @@ func checkOverlayFilesystem(ctx context.Context, o *OverlayFilesystem, store fsC
 // Lower maintenance must be quiescent during this reconciliation. A whiteout
 // is redundant only when that name is currently absent in its lower directory.
 // Removing it intentionally permits a later lower re-creation to become visible.
+// Directories unreachable through the current lower namespace are discarded;
+// the subsequent inventory sweep reclaims their unreferenced upper payload.
 func pruneOverlayMetadata(ctx context.Context, o *OverlayFilesystem, s *overlayState, reachable *fsCheckVisits) (uint64, uint64, error) {
-	// Ordinary upper operations mark removed directories explicitly. A live
-	// record becoming unreachable instead signals changed lower ancestry (or
-	// corruption). Its local children/attributes must never be swept as garbage.
-	for id, dir := range s.dirs {
-		live, err := reachable.has(id, 2)
-		if err != nil {
-			return 0, 0, err
-		}
-		if !live && !dir.node.removed {
-			return 0, 0, fmt.Errorf("live upper directory %s became unreachable after lower namespace changes; local entries retained, manual reconciliation required: %w", id, syscall.ESTALE)
-		}
-	}
 	var whiteouts, pruned uint64
 	for id, dir := range s.dirs {
 		live, err := reachable.has(id, 2)
