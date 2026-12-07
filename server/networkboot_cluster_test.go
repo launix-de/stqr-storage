@@ -63,7 +63,6 @@ func TestClusterNetworkbootNBDWithQEMU(t *testing.T) {
 			t.Fatalf("%v: %v %s", args, e, out)
 		}
 	}
-	run("check-exclusive", "image-bd")
 	run("create", "image-bd")
 	run("--size", "4194304", "init-disk", "image-bd")
 	run("--size", "4194304", "check-install-disk", "image-bd")

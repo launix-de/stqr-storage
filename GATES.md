@@ -5,7 +5,7 @@ OWNS: server/**, volume/**, client/**, kernel/kstqr/**, GATES.md
 Scope: Remove server-side FS lifetime references and request-spanning bucket locks, keep COW and offline reclamation correct, send file payload directly, and merge a tested PR.
 
 Current state: PR #248 is Ready for review and rebased onto master c3f2d7f,
-which includes PR #249. Head e490510 removes ObjectReference, PIN/CLAIM,
+which includes PR #249. The branch removes ObjectReference, PIN/CLAIM,
 request-spanning bucket maintenance/ObjectLease and the separate lease-based
 cross-cluster transfer API. Go, C and JavaScript clients use the clean object
 protocol; historical metadata remains readable and ignored. Client-side FS
@@ -15,9 +15,11 @@ change and reports that read/write throughput now reaches the expected speed.
 
 Verification on the rebased head: full Go package compile, Go client suite,
 JavaScript unit tests, C SDK tests, C client integration and targeted COW,
-clear/replay, NBD trim and PG split tests pass. CI run 47717578517 is in
-progress. The current isolated PXE boot and complete server suite are not yet
-verified. A local full Networkboot build cannot run because this host lacks PAM
+clear/replay, NBD trim and PG split tests pass. CI run 47718774426 found an
+obsolete native test invocation, now removed, and one three-second PG credit
+timeout; that test passed three local race-detector repetitions and its CI
+deadline has been adjusted to ten seconds. A real Ubuntu PXE boot still shows
+systemd failures after mounting root and is not yet verified. A local full Networkboot build cannot run because this host lacks PAM
 headers; CI supplies those dependencies. A proposed general placement-capacity
 precheck was discarded after it falsely rejected existing PG tests; no part of
 that experiment entered PR #248.

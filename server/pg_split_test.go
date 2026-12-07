@@ -269,7 +269,10 @@ func TestPGRebuildDisjointNetworkSplit(t *testing.T) {
 			}
 		}
 	}
-	quotaCtx, quotaCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	// The race-enabled CI runner may still be publishing the PG-local credit
+	// snapshot after both isolated moves finish. Keep this assertion bounded
+	// without making its deadline depend on runner scheduling jitter.
+	quotaCtx, quotaCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	admin := source.node.cfg.Auth.BootstrapAdmin
 	quotaClient, err := client.Dial(quotaCtx, nodes[creditWriter].node.cfg.Node.Advertise, admin.Username, admin.Password, client.ID(finite.ID()), "fs")
 	if err != nil {
