@@ -343,6 +343,9 @@ func TestNBDPipelineGlobalFlushAcrossConnections(t *testing.T) {
 	first.request(1, 0, 1, 0, 512, make([]byte, 512))
 	<-s.started
 	second.request(3, 0, 2, 0, 0, nil)
+	// Writes on different connections have no wire-order guarantee. Wait until
+	// the flush is admitted before submitting the write it must block.
+	waitBlockOperations(t, c, 2)
 	first.request(1, 0, 3, StripeSize, 512, make([]byte, 512))
 	waitBlockOperations(t, c, 3)
 	releaseWrite()
