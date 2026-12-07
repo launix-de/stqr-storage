@@ -298,6 +298,70 @@ func publish(ctx context.Context, c config, bucket, dir string) error {
 	}
 	return conn.Sync(ctx)
 }
+
+// Updating a boot artifact leaves the filesystem root and the other artifact
+// objects untouched. The manifest CAS publishes the new content-addressed
+// object only after its complete upload; a concurrent publisher gets a CAS
+// conflict instead of silently replacing its release.
+func updateImageArtifact(ctx context.Context, c config, bucket, name, path string) error {
+	if name != "initrd.img" && name != "vmlinuz" && name != "release.json" {
+		return errors.New("only published boot artifacts may be updated")
+	}
+	conn, err := connectImage(ctx, c, bucket, false)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	old, _, err := conn.Get(ctx, manifestID)
+	if err != nil {
+		return err
+	}
+	var m manifest
+	if err = json.Unmarshal(old, &m); err != nil || m.Schema != 2 || m.RootBucket != conn.BucketID() || m.Files == nil {
+		return client.ErrProtocol
+	}
+	if _, ok := m.Files[name]; !ok {
+		return fmt.Errorf("missing published artifact %s", name)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return errors.New("boot artifact must be a regular file")
+	}
+	h := sha256.New()
+	if _, err = io.Copy(h, f); err != nil {
+		return err
+	}
+	if _, err = f.Seek(0, 0); err != nil {
+		return err
+	}
+	digest := h.Sum(nil)
+	var id client.ObjectID
+	copy(id[:], digest)
+	if _, err = uploadArtifact(ctx, conn, id, f, uint64(info.Size()), artifactTransferBytes); err != nil {
+		return err
+	}
+	m.Files[name] = artifact{id, uint64(info.Size()), hex.EncodeToString(digest)}
+	next, err := json.Marshal(m)
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(old, next) {
+		opt := client.CASOptions{Scope: client.CASObject, MutationOptions: client.MutationOptions{RequestID: client.NewRequestID()}}
+		if _, err = conn.CAS(ctx, manifestID, 0, old, next, opt); err != nil {
+			return err
+		}
+	}
+	return conn.Sync(ctx)
+}
+
 func fetch(ctx context.Context, c config, bucket, dir string) error {
 	conn, err := connectImage(ctx, c, bucket, false)
 	if err != nil {
@@ -356,8 +420,10 @@ func run() error {
 	ro := flags.Bool("readonly", false, "readonly NBD export")
 	record := flags.String("session-record", "", "private boot-session recovery record")
 	imageName := flags.String("image-name", "", "image label used for private session bucket names")
+	mac := flags.String("mac", "", "canonical PXE MAC for a reusable session")
+	secret := flags.String("secret-file", "", "private 32-byte reuse secret file")
 	flags.Usage = func() {
-		fmt.Fprintln(flags.Output(), "Usage: stqr-bootctl --config FILE [--size BYTES|--socket PATH] COMMAND BUCKET [ARG]\nCommands: prepare-logins OUTPUT_JSON, resolve, manifest, create, clear, delete, clone SOURCE DEST, clone-image SOURCE NEW, check-image BUCKET, publish BUCKET DIRECTORY, fetch BUCKET DIRECTORY, init-disk, nbd, gc, boot-session-create ROOT_BUCKET, edit-session-create IMAGE, boot-session-delete USER_ID UPPER_ID LOWER_ID, edit-session-delete USER_ID IMAGE_ID IMAGE_ID")
+		fmt.Fprintln(flags.Output(), "Usage: stqr-bootctl --config FILE [--size BYTES|--socket PATH] COMMAND BUCKET [ARG]\nCommands: prepare-logins OUTPUT_JSON, resolve, manifest, create, clear, delete, clone SOURCE DEST, clone-image SOURCE NEW, check-image BUCKET, publish BUCKET DIRECTORY, update-artifact BUCKET {initrd.img|vmlinuz|release.json} FILE, fetch BUCKET DIRECTORY, init-disk, nbd, gc, boot-session-create ROOT_BUCKET, edit-session-create IMAGE, boot-session-delete USER_ID UPPER_ID LOWER_ID, edit-session-delete USER_ID IMAGE_ID IMAGE_ID")
 		flags.PrintDefaults()
 	}
 	if err := flags.Parse(os.Args[1:]); err != nil {
@@ -393,6 +459,21 @@ func run() error {
 		ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 		defer cancel()
 		return nativeCommand(ctx, c, cmd, args[1:], *size, *record, *imageName)
+	case "reuse-session-create":
+		if *mac == "" || *secret == "" || *record == "" || len(args) != 2 {
+			return errors.New("reuse requires --mac, --secret-file, --session-record and image bucket")
+		}
+		key, err := readReuseSecret(*secret)
+		if err != nil {
+			return err
+		}
+		ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+		defer cancel()
+		s, err := reuseImageSession(ctx, c, name, *imageName, *mac, *size, key, *record)
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(os.Stdout).Encode(s)
 	case "clone-image":
 		if len(args) != 3 {
 			return errors.New("clone-image requires source and new destination names")
@@ -493,6 +574,11 @@ func run() error {
 			return publish(ctx, c, name, args[2])
 		}
 		return fetch(ctx, c, name, args[2])
+	case "update-artifact":
+		if len(args) != 4 {
+			return errors.New("artifact name and file required")
+		}
+		return updateImageArtifact(ctx, c, name, args[2], args[3])
 	case "gc":
 		conn, err := connectImage(ctx, c, name, false)
 		if err != nil {

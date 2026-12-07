@@ -23,8 +23,10 @@ mountroot() {
     # Runs before PID1/snapd/apt: no daemon can race these state changes. Only
     # the mounted private upper is changed; an edit claim restores our policy.
     chroot "$rootmnt" /usr/bin/python3 - "$stqr_mode" < /usr/lib/stqr-networkboot/update-policy || panic "STQR update policy failed"
-    . /usr/lib/stqr-networkboot/prepare-login
-    stqr_prepare_login "$rootmnt" "$stqr_server" "$(uname -r)" || panic "STQR login preparation failed"
+    if [ -f /usr/lib/stqr-networkboot/login.json ]; then
+        . /usr/lib/stqr-networkboot/prepare-login
+        stqr_prepare_login "$rootmnt" "$stqr_server" "$(uname -r)" || panic "STQR login preparation failed"
+    fi
     # PXE supplies networking and identity; cloud metadata and local GRUB
     # bookkeeping do not apply to this private network-root boot session.
     if [ -d "$rootmnt/etc/cloud" ]; then

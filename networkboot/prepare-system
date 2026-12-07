@@ -21,6 +21,7 @@ def main():
     p.add_argument('--cpus', type=int, default=2)
     p.add_argument('--uefi', help='optional OVMF firmware file; also pass it when editing')
     p.add_argument('--kernel-version')
+    p.add_argument('--no-pam', action='store_true', help='omit STQR PAM login support from the image')
     p.add_argument('--publish-only', action='store_true', help='skip the installer ISO; finish a pending installed-system first boot before publishing')
     p.add_argument('--resume', action='store_true', help='reuse an unpublished installation disk after an interrupted installation')
     p.add_argument('--work-dir', default='/var/tmp', help='local archive staging directory; needs disk space')
@@ -37,6 +38,8 @@ def main():
     if args.resume and args.publish_only:
         p.error('--resume requires an installer ISO; omit it to publish the installed system')
     prepared = prepared_release(args.config, args.bucket) if args.publish_only and not args.kernel_version else None
+    if prepared and args.no_pam != (not prepared.get('pam_enabled', True)):
+        p.error('prepared image has a different PAM setting; finish that publication first')
     require(*([] if prepared else ['guestfish', 'sort', 'lsinitramfs']),
             *([] if args.publish_only else ['qemu-system-x86_64']))
     if args.memory<512 or args.cpus<1:
@@ -67,8 +70,8 @@ def main():
                     qemu(socket, args, args.install_image)
                 prepare_first_boot(socket, work, args)
                 print('Preparing networkboot release from the installed disk...', flush=True)
-                extract(socket, work, args.kernel_version, args.config)
-            remember_preparation(args.config, args.bucket, work)
+                pam_enabled = extract(socket, work, args.kernel_version, args.config, no_pam=args.no_pam)
+            remember_preparation(args.config, args.bucket, work, pam_enabled=pam_enabled)
         else:
             print('Resuming prepared image', args.bucket, flush=True)
         if not prepared or prepared['phase'] != 'published' or prepared.get('image_layout') != 2:

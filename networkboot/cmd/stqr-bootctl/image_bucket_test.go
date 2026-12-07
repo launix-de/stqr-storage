@@ -600,3 +600,59 @@ func TestInstallationCommandsKeepCanonicalBucketAfterNameReuse(t *testing.T) {
 		t.Fatal("cleanup deleted the replacement", got, err)
 	}
 }
+
+func TestUpdateImageArtifactKeepsPublishedRootAndOtherArtifacts(t *testing.T) {
+	cfg, _, _ := imageTestNode(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	input := imageTestArchive(t)
+	if err := publish(ctx, cfg, "ubuntu", input); err != nil {
+		t.Fatal(err)
+	}
+	conn, err := connectImage(ctx, cfg, "ubuntu", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, _, err := conn.Get(ctx, manifestID)
+	conn.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var before manifest
+	if err = json.Unmarshal(old, &before); err != nil {
+		t.Fatal(err)
+	}
+	updated := filepath.Join(t.TempDir(), "initrd.img")
+	if err = os.WriteFile(updated, []byte("new-initramfs"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err = updateImageArtifact(ctx, cfg, "ubuntu", "initrd.img", updated); err != nil {
+		t.Fatal(err)
+	}
+	output := t.TempDir()
+	if err = fetch(ctx, cfg, "ubuntu", output); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(filepath.Join(output, "initrd.img"))
+	if err != nil || string(got) != "new-initramfs" {
+		t.Fatal("updated initrd was not published", err)
+	}
+	got, err = os.ReadFile(filepath.Join(output, "vmlinuz"))
+	if err != nil || string(got) != "artifact-vmlinuz" {
+		t.Fatal("unrelated kernel artifact changed", err)
+	}
+	raw, err := os.ReadFile(filepath.Join(output, "manifest.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var after manifest
+	if err = json.Unmarshal(raw, &after); err != nil {
+		t.Fatal(err)
+	}
+	if after.RootBucket != before.RootBucket || after.Files["vmlinuz"] != before.Files["vmlinuz"] || after.Files["initrd.img"] == before.Files["initrd.img"] {
+		t.Fatal("artifact update changed the root or another artifact")
+	}
+	if err = updateImageArtifact(ctx, cfg, "ubuntu", "rootfs.tar", updated); err == nil {
+		t.Fatal("rootfs artifact must not be changed by the boot-artifact updater")
+	}
+}

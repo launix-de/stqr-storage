@@ -35,12 +35,41 @@ These are distinct storage roles:
 | --- | --- |
 | Image bucket (`ubuntu`) | The STFS root filesystem, boot artifacts and manifest, all in the named bucket. PXE mounts it read-only; the editor mounts it writable. Its manifest refers to this bucket itself. It is not temporary. |
 | Installation disk (`ubuntu-bd`) | Temporary NBD disk used only for installation/extraction. Its canonical ID is recorded for retries; renaming it or reusing its label cannot redirect installation or cleanup. It is deleted after successful image publication. |
-| Per-boot upper bucket | Automatically created STOR/STOM overlay for one boot session. The hard logical quota defaults to 16 GiB (`serve --upper-gib`); space is consumed as written. Root writes are temporary and the upper is scheduled for deletion when the client disconnects. |
+| Per-boot upper bucket | Automatically created STOR/STOM overlay for one boot session. The hard logical quota defaults to 16 GiB (`serve --upper-gib`); space is consumed as written. Root writes are temporary and the upper is scheduled for deletion when the client disconnects. With `serve --reuse`, the upper is persistent and named `IMAGE-MAC` (12 lowercase hex digits). |
 | Personal home (`alice-home`) | User-owned persistent filesystem bucket, created on first successful login and mounted by PAM. |
 
 Changing files on a PXE client's temporary root does **not** update the template.
 The installation disk is not retained after successful publication. Build a new named image for a different system installation. Logging out does not reset a
 running client's root; shutting down/rebooting ends that boot session.
+
+### Persistent or direct writable PXE roots
+
+`./networkboot/serve --reuse ubuntu` assigns each MAC address one persistent
+copy-on-write upper bucket named `ubuntu-001122334455` for MAC
+`00:11:22:33:44:55`. The gateway stores a random 32-byte secret in
+`CACHE/reuse.secret` (mode 0600) and derives the account identity and password
+from that secret, the image name and the MAC. Keep this secret and the cache
+when restarting or upgrading the gateway. If the upper has been deleted, the
+next boot creates it again. A reused upper must still refer to the same lower
+image; publish changed templates under a new image name. Installed software,
+system settings and any root compromise or backdoor in the upper survive reboot.
+Delete the upper deliberately to reset that machine. The account and ACL remain
+until explicitly retired; ordinary session cleanup removes only the private
+recovery marker after the gateway's boot connection closes. STQR does not lock
+the bucket across requests; clients coordinate concurrent mounts themselves.
+
+`./networkboot/serve --writable ubuntu` mounts the original `ubuntu` filesystem
+directly. It creates no COW upper and allows only one gateway session at a time.
+Writes immediately change the shared image and can affect later clients. Stop
+other users of the image before using this mode.
+
+Both options issue boot credentials to a PXE client on the allowed boot LAN.
+MAC addresses can be spoofed, so `--reuse` does not authenticate a machine and
+must run only on a trusted isolated network. The one-use claim token and derived
+user password contain no STQR administrator credential. Protect the gateway's
+HTTP endpoint and cache from untrusted clients. For `--writable`, any permitted
+PXE client can change the original image, so use a tightly restricted client
+CIDR and a maintenance window.
 
 ## 1. Prepare the host and storage
 
@@ -123,6 +152,11 @@ sudo poweroff
 If an update installed a newer kernel, ensure that newer version has matching
 headers too; the exporter selects the newest matching kernel/initrd pair.
 `--kernel-version VERSION` can select a specific installed pair.
+For a Debian or Ubuntu installation (detected from the guest's `/etc/debian_version`),
+`prepare-system` automatically installs the STQR PAM login integration into the
+image. `--no-pam` omits it. A non-Debian guest skips PAM automatically; the
+generic STQR filesystem boot path can still be used when its kernel/initramfs
+requirements are met. Keep the same PAM choice when resuming a prepared export.
 
 Unencrypted root disks are supported. Automatic LUKS unlocking is not implemented.
 `--uefi FIRMWARE` selects a monolithic OVMF image when installing; use the same
@@ -217,6 +251,17 @@ compatibility spelling for the same operation.
 The editor uses the image's published kernel and initramfs. It patches only its
 private cached mount helper to select the writable mount; this does not replace
 the published artifacts or automatically select a newly installed guest kernel.
+
+After updating the guest kernel module and mount helper in the existing image,
+publish its rebuilt initramfs without replacing the filesystem root or other
+boot artifacts:
+
+```sh
+networkboot/bin/stqr-bootctl --config stqr.yaml update-artifact ubuntu initrd.img /path/to/initrd.img
+```
+
+The command uploads the complete artifact before publishing its manifest entry
+with CAS and confirms the update with `Sync`.
 
 ## 4. Test diskless boot locally
 
@@ -374,7 +419,8 @@ for administrative cleanup; their IDs are diagnostics, not normal CLI inputs.
 ## 7. Configure STQR logins and persistent homes in the template
 
 `prepare-system` installs a credential-free node address and PAM integration in
-the Debian/Ubuntu image. It does not list users or create homes. After a user
+the Debian/Ubuntu image by default; `--no-pam` omits that integration. It does
+not list users or create homes. After a user
 authenticates, PAM checks that account's quota is nonzero and connects to or
 creates its owned `username-home` filesystem bucket using only that account's
 credentials. A same-name bucket owned by another account is rejected.
