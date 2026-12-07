@@ -271,11 +271,13 @@ func (o *OverlayFilesystem) stat(ctx context.Context, s *overlayState, rootKey s
 		n := dir.node
 		if !dir.metadata && !dir.opaque && !n.removed {
 			base, _, err := o.lower.load(ctx, dir.lower)
-			if err != nil {
+			if err != nil && !errors.Is(err, ErrNotFound) {
 				return FSInfo{}, err
 			}
-			n.mode, n.uid, n.gid, n.mtime = base.mode, base.uid, base.gid, base.mtime
-			n.atime, n.ctime = base.atime, base.ctime
+			if err == nil {
+				n.mode, n.uid, n.gid, n.mtime = base.mode, base.uid, base.gid, base.mtime
+				n.atime, n.ctime = base.atime, base.ctime
+			}
 		}
 		return fsInfo(id, n, ObjectInfo{}), nil
 	}
@@ -321,7 +323,7 @@ func (o *OverlayFilesystem) entries(ctx context.Context, s *overlayState, id Obj
 	}
 	if dir == nil || !dir.opaque {
 		entries, err := o.lower.ReadDir(ctx, lower)
-		if err != nil {
+		if err != nil && !(dir != nil && (errors.Is(err, ErrNotFound) || errors.Is(err, syscall.ENOENT))) {
 			return nil, err
 		}
 		for _, entry := range entries {
@@ -381,25 +383,49 @@ func (o *OverlayFilesystem) child(ctx context.Context, s *overlayState, parent O
 	return info.ID, err
 }
 func (o *OverlayFilesystem) directory(ctx context.Context, s *overlayState, id ObjectID) (*overlayDirectory, error) {
-	if dir := s.dirs[id]; dir != nil {
+	dir := s.dirs[id]
+	if dir != nil {
 		if dir.node.removed {
 			return nil, syscall.ENOENT
 		}
+	} else {
+		n, _, err := o.lower.load(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		if n.kind != fsDirectory {
+			return nil, syscall.ENOTDIR
+		}
+		if n.removed {
+			return nil, syscall.ENOENT
+		}
+		n.blob = fsBlob{}
+		dir = &overlayDirectory{lower: id, node: n, entries: map[string]ObjectID{}}
+		s.dirs[id] = dir
+	}
+	if id == FilesystemRootID() {
 		return dir, nil
 	}
-	n, _, err := o.lower.load(ctx, id)
+	// Materialize the path back to the upper root together with the edited
+	// directory. A later lower rename or deletion cannot strand this branch.
+	p, err := o.path(ctx, s, string(s.rootRaw), id)
 	if err != nil {
 		return nil, err
 	}
-	if n.kind != fsDirectory {
-		return nil, syscall.ENOTDIR
+	at := strings.LastIndexByte(p, '/')
+	parentPath, name := "", p
+	if at >= 0 {
+		parentPath, name = p[:at], p[at+1:]
 	}
-	if n.removed {
-		return nil, syscall.ENOENT
+	parent, err := o.pathID(ctx, s, parentPath)
+	if err != nil {
+		return nil, err
 	}
-	n.blob = fsBlob{}
-	dir := &overlayDirectory{lower: id, node: n, entries: map[string]ObjectID{}}
-	s.dirs[id] = dir
+	ancestor, err := o.directory(ctx, s, parent)
+	if err != nil {
+		return nil, err
+	}
+	ancestor.entries[name] = id
 	return dir, nil
 }
 func (o *OverlayFilesystem) pathID(ctx context.Context, s *overlayState, p string) (ObjectID, error) {

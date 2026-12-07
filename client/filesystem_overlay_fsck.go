@@ -104,19 +104,9 @@ func checkOverlayFilesystem(ctx context.Context, o *OverlayFilesystem, store fsC
 // Lower maintenance must be quiescent during this reconciliation. A whiteout
 // is redundant only when that name is currently absent in its lower directory.
 // Removing it intentionally permits a later lower re-creation to become visible.
+// Directories unreachable through the current lower namespace are discarded;
+// the subsequent inventory sweep reclaims their unreferenced upper payload.
 func pruneOverlayMetadata(ctx context.Context, o *OverlayFilesystem, s *overlayState, reachable *fsCheckVisits) (uint64, uint64, error) {
-	// Ordinary upper operations mark removed directories explicitly. A live
-	// record becoming unreachable instead signals changed lower ancestry (or
-	// corruption). Its local children/attributes must never be swept as garbage.
-	for id, dir := range s.dirs {
-		live, err := reachable.has(id, 2)
-		if err != nil {
-			return 0, 0, err
-		}
-		if !live && !dir.node.removed {
-			return 0, 0, fmt.Errorf("live upper directory %s became unreachable after lower namespace changes; local entries retained, manual reconciliation required: %w", id, syscall.ESTALE)
-		}
-	}
 	var whiteouts, pruned uint64
 	for id, dir := range s.dirs {
 		live, err := reachable.has(id, 2)
@@ -138,7 +128,7 @@ func pruneOverlayMetadata(ctx context.Context, o *OverlayFilesystem, s *overlayS
 		}
 		if needsLower && !dir.opaque {
 			entries, err := o.lower.ReadDir(ctx, dir.lower)
-			if err != nil {
+			if err != nil && !errors.Is(err, ErrNotFound) && !errors.Is(err, syscall.ENOENT) {
 				return 0, 0, fmt.Errorf("cannot verify lower directory %s: %w", dir.lower, err)
 			}
 			for _, entry := range entries {
