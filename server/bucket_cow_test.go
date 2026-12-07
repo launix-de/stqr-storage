@@ -682,6 +682,40 @@ func TestBucketCOWInterruptedMaterializationRecoversAfterPrimaryRestart(t *testi
 
 }
 
+func TestBucketCOWDeletingLeafDoesNotBlockParentWrites(t *testing.T) {
+	s := testServer(t)
+	addTestVolume(t, s, "cow-delete-leaf", "hdd", 16<<20)
+	parent, _ := createProtocolBucket(t, s, "cow-delete-leaf-parent")
+	child, _ := createProtocolBucket(t, s, "cow-delete-leaf-child")
+	ctx := context.Background()
+	actor := userPrincipal(t, s)
+	id := volume.ObjectID{1}
+	if _, err := parent.Put(ctx, actor, id, []byte("before"), volume.Options{RequestID: volume.ID(client.NewRequestID())}); err != nil {
+		t.Fatal(err)
+	}
+	e := client.Encoder{}
+	e.ID(client.ID(parent.ID()))
+	e.ID(client.ID(child.ID()))
+	if _, err := s.executeBucketCopy(ctx, client.Message{Kind: client.Request, Opcode: client.BucketClone, ID: client.NewRequestID(), Body: e.B}, actor); err != nil {
+		t.Fatal(err)
+	}
+	e = client.Encoder{}
+	e.ID(client.ID(child.ID()))
+	if _, status, reply := adminBucketMessage(t, s, client.BucketDelete, e.B); status != 202 {
+		t.Fatal(status, reply)
+	}
+	if child.Describe().State != BucketDeleting {
+		t.Fatal("leaf did not enter deleting state")
+	}
+	if _, err := parent.Put(ctx, actor, id, []byte("after"), volume.Options{RequestID: volume.ID(client.NewRequestID())}); err != nil {
+		t.Fatal("live parent write waited for a deleted leaf preimage", err)
+	}
+	data, _, err := parent.Get(ctx, actor, id)
+	if err != nil || string(data) != "after" {
+		t.Fatal(string(data), err)
+	}
+}
+
 func TestBucketCOWDeletingIntermediateBucketPreservesDifferentNeighborViews(t *testing.T) {
 	s := testServer(t)
 	addTestVolume(t, s, "cow-delete", "hdd", 16<<20)
