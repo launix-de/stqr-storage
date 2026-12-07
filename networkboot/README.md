@@ -252,6 +252,17 @@ The editor uses the image's published kernel and initramfs. It patches only its
 private cached mount helper to select the writable mount; this does not replace
 the published artifacts or automatically select a newly installed guest kernel.
 
+After updating the guest kernel module and mount helper in the existing image,
+publish its rebuilt initramfs without replacing the filesystem root or other
+boot artifacts:
+
+```sh
+networkboot/bin/stqr-bootctl --config stqr.yaml update-artifact ubuntu initrd.img /path/to/initrd.img
+```
+
+The command uploads the complete artifact before publishing its manifest entry
+with CAS and confirms the update with `Sync`.
+
 ## 4. Test diskless boot locally
 
 First publish the template successfully. Start an HTTP-only gateway in one
