@@ -448,9 +448,9 @@ func (s *Server) dispatchAs(m client.Message, ws *wsSession, p principal) ([]byt
 		return s.bufferedResponse(ctx, ws, 403, nil, "administrator required")
 	}
 
-	if s.clusterPaused() || s.forceFrozen() {
-		switch m.Opcode {
-		case client.VolumeAddWithGroups, client.VolumePlacementRelease, client.VolumeAdd, client.VolumeRemove, client.VolumeRescan, client.VolumeGrow, client.NodeConfigSet, client.NodeDrain:
+	switch m.Opcode {
+	case client.VolumeAddWithGroups, client.VolumePlacementRelease, client.VolumeAdd, client.VolumeRemove, client.VolumeRescan, client.VolumeGrow, client.NodeConfigSet, client.NodeDrain:
+		if s.clusterPaused() || s.forceFrozen() {
 			return s.bufferedResponse(ctx, ws, 503, nil, "cluster shutdown is pending")
 		}
 	}
