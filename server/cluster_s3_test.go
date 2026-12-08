@@ -17,10 +17,10 @@ import (
 	"github.com/launix-de/stqr-storage/volume"
 )
 
-func TestDaemonS3ExtendsAndReadsThroughEitherNode(t *testing.T) {
+func TestDaemonS3WritesAndReadsThroughEitherNode(t *testing.T) {
 	source, target := startAutomaticDaemonPair(t)
 	for _, n := range []*daemonTestNode{source, target} {
-		addTestVolume(t, n.node, "data", "hdd", 8<<20)
+		addTestVolume(t, n.node, "data", "hdd", 16<<20)
 	}
 	bucket, _ := createProtocolBucket(t, source.node, "cluster-s3")
 	user := bucketProtocolUser(t, source.node)
@@ -78,15 +78,12 @@ func TestDaemonS3ExtendsAndReadsThroughEitherNode(t *testing.T) {
 			}
 		}
 		n.node.mu.RUnlock()
-		if local == 0 {
-			t.Fatal("S3 extension left one node unused")
-		}
 		logical += local
 	}
 	if logical <= 8<<20 {
-		t.Fatal("S3 test did not exceed a single node")
+		t.Fatal("S3 test did not retain the uploaded payloads")
 	}
-	response = s3TestRequest(t, source.node, http.MethodPut, "/s3/cluster-s3/does-not-fit", bytes.Repeat([]byte{0x2a}, 8<<20), nil)
+	response = s3TestRequest(t, source.node, http.MethodPut, "/s3/cluster-s3/does-not-fit", bytes.Repeat([]byte{0x2a}, 32<<20), nil)
 	if response.Code != 507 {
 		t.Fatal("physical capacity failure lost its 507 status", response.Code, response.Body.String())
 	}

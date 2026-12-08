@@ -12,10 +12,11 @@ import (
 )
 
 type cowDetachProgress struct {
-	proof    [32]byte
-	after    *volume.ObjectID
-	complete bool
-	rebase   bool
+	proof      [32]byte
+	after      *volume.ObjectID
+	complete   bool
+	rebase     bool
+	legacyLeaf bool
 }
 
 // Work proceeds in bounded metadata pages. Progress is advisory RAM state:
@@ -47,10 +48,16 @@ func (s *Server) cowDetachStep(ctx context.Context, bucket volume.ID) (bool, err
 		}
 		return s.cowRebaseStep(ctx, bucket, g, proof, plan)
 	}
+	if parent, ok := s.cowLegacyDeletingLeaf(description); ok {
+		if err := s.requireCOWRebaseCompatibility(ctx); err != nil {
+			return false, err
+		}
+		return s.cowLegacyLeafStep(ctx, bucket, parent, g, proof)
+	}
 	s.cow.mu.Lock()
 	progress := s.cow.detaches[bucket]
 	s.cow.mu.Unlock()
-	if progress.proof != proof || progress.rebase {
+	if progress.proof != proof || progress.rebase || progress.legacyLeaf {
 		progress = cowDetachProgress{proof: proof}
 	}
 	endpoints := append([]volume.ID{bucket}, g.graph[bucket]...)
@@ -257,10 +264,12 @@ func (s *Server) cowLocalDetachStep(id volume.ID) error {
 }
 
 func (s *Server) cowDetachWorkContext(parent context.Context, d BucketDescription) (context.Context, context.CancelFunc) {
-	if _, rebase := s.cowDeletionRebasePlan(d); rebase {
-		// Copying still yields after32 records. Its final read-only coverage
-		// pass grows with the delta inventory; a fixed5s deadline would keep
-		// restarting a healthy large rebase forever. Preserve parent/SHORT
+	_, rebase := s.cowDeletionRebasePlan(d)
+	_, legacyLeaf := s.cowLegacyDeletingLeaf(d)
+	if rebase || legacyLeaf {
+		// Copying still yields after 32 records. Its final read-only coverage
+		// pass grows with the delta inventory; a fixed five-second deadline would
+		// keep restarting a healthy large deletion forever. Preserve parent/SHORT
 		// cancellation instead, including throughout the scoped ALL decision.
 		return context.WithCancel(parent)
 	}
