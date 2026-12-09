@@ -1,3 +1,5 @@
+NEVER EDIT THIS FILE "AGENTS.md" IF YOU ARE NOT A HUMAN!!!!
+
 Coding Rules
 ============
 
@@ -7,6 +9,14 @@ The server API is http+websocket and has besides the authorization mechanism thr
  - peer operations (rebalancing protocol, adding and removing nodes)
 depending on the type of user (peer, admin, client), only certain operations are allowed.
 Client connections are pinned to a bucket, the server precaches security capabilities based on the ACL per connection. Cached permissions must be invalidated when the corresponding account, session or ACL is revoked or changed.
+
+Authentication invariant: The server must never receive or be able to reconstruct a user's
+cleartext password or private key, even temporarily and including administrative
+operations. Password-derived keys are computed in client code (including the
+dashboard JavaScript); account creation and password changes, aswell as
+bucket grants on encrypted buckets send only publickey
+credential material. A legacy account with only a password hash cannot log in;
+its administrator must replace the credential with a public key. An existing
 
 There is no format logic allowed inside the server code. The server only knows buckets and objects. The only exception: S3 is builtin into the server. (but builds upon the bucket objects infrastructure so it is a stqr client inside the server)
 
