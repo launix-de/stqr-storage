@@ -3,7 +3,6 @@ package client
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -154,8 +153,14 @@ func (c *Client) connectEndpointOnce(ctx context.Context, endpoint string) (*obj
 		headers.Set(BucketHeader, c.bucket.String())
 	}
 	headers.Set(FormatHeader, c.format)
-	headers.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(c.username+":"+c.password)))
-	dialer := websocket.Dialer{Subprotocols: []string{"stqr.v2"}, HandshakeTimeout: 0}
+	authHeaders, err := AuthenticationHeaders(ctx, endpoint, c.username, c.password)
+	if err != nil {
+		return nil, err
+	}
+	for key, values := range authHeaders {
+		headers[key] = values
+	}
+	dialer := websocket.Dialer{Subprotocols: []string{"stqr.v2"}, EnableCompression: false, HandshakeTimeout: 0}
 	var stopSocket func() bool
 	defer func() {
 		if stopSocket != nil {

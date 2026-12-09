@@ -12,7 +12,10 @@ import (
 type referenceAccountStamp struct{ identity uint64 }
 
 func sameReferenceAuth(a, b account) bool {
-	return a.ID == b.ID && a.Name == b.Name && a.Role == b.Role && a.Disabled == b.Disabled && constantEqual(a.PasswordHash, b.PasswordHash)
+	return a.ID == b.ID && a.Name == b.Name && a.Role == b.Role && a.Disabled == b.Disabled && sameAccountCredential(a, b)
+}
+func sameAccountCredential(a, b account) bool {
+	return constantEqual(a.PasswordHash, b.PasswordHash) && constantEqual(a.PublicKey, b.PublicKey)
 }
 
 // Caller owns the unpublished next index and normal administrative publication
@@ -70,7 +73,7 @@ func (s *Server) referenceAccountSnapshot(p principal) (account, *referenceAccou
 			identity = identity && p.connection.accountRevision == frontendAccountRevision(u)
 		}
 	} else {
-		identity = identity && constantEqual(u.PasswordHash, p.User.PasswordHash)
+		identity = identity && sameAccountCredential(u, p.User)
 	}
 	if u.Disabled || (u.Role != "ADMIN" && u.Role != "USER") || !identity || p.referenceAuth != nil && p.referenceAuth != x.referenceAuth[i] {
 		return account{}, nil, ErrBucketForbidden

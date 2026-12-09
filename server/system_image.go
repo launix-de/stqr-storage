@@ -261,10 +261,14 @@ func validateSystemAccounts(accounts accountsImage) error {
 	admin := false
 	accessKeys := map[string]bool{}
 	for _, user := range accounts.Users {
-		if _, err := bucketID(user.ID); err != nil || !validUsername(user.Name) || ids[user.ID] || names[user.Name] || user.PasswordHash == "" || user.Role != "ADMIN" && user.Role != "USER" {
+		if _, err := bucketID(user.ID); err != nil || !validUsername(user.Name) || ids[user.ID] || names[user.Name] || (user.PasswordHash == "" && user.PublicKey == "") || (user.PasswordHash != "" && user.PublicKey != "") || user.Role != "ADMIN" && user.Role != "USER" {
 			return ErrBucketCatalogCorrupt
 		}
-		if _, err := bcrypt.Cost([]byte(user.PasswordHash)); err != nil {
+		if user.PublicKey != "" {
+			if _, err := client.ParsePublicCredential(user.PublicKey); err != nil {
+				return ErrBucketCatalogCorrupt
+			}
+		} else if _, err := bcrypt.Cost([]byte(user.PasswordHash)); err != nil {
 			return ErrBucketCatalogCorrupt
 		}
 		if len(user.S3Keys) > 32 {

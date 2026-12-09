@@ -143,6 +143,10 @@ func (s *Server) Handler() http.Handler {
 			http.StripPrefix("/assets/", files).ServeHTTP(w, r)
 			return
 		}
+		if r.URL.Path == "/api/auth/challenge" {
+			s.serveAuthChallenge(w, r)
+			return
+		}
 		p, e := s.authenticate(r)
 		if e != nil {
 			if statusOf(e) == 503 {
@@ -150,7 +154,7 @@ func (s *Server) Handler() http.Handler {
 				return
 			}
 			if r.URL.Path != "/api/session" {
-				w.Header().Set("WWW-Authenticate", `Basic realm="STQR", charset="UTF-8"`)
+				w.Header().Set("WWW-Authenticate", `STQR realm="STQR"`)
 			}
 			httpError(w, 401, errors.New("authentication required"))
 			return

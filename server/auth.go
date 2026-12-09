@@ -3,8 +3,11 @@ package server
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -14,7 +17,6 @@ import (
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/internal/stripelock"
 	"github.com/launix-de/stqr-storage/volume"
-	"golang.org/x/crypto/bcrypt"
 )
 
 // Stable system IDs identify ordinary objects. ALL admission publishes their
@@ -31,6 +33,7 @@ type account struct {
 	Role         string        `json:"role"`
 	Disabled     bool          `json:"disabled"`
 	PasswordHash string        `json:"password_hash"`
+	PublicKey    string        `json:"public_key,omitempty"`
 	S3Keys       []s3AccessKey `json:"s3_keys,omitempty"`
 	PrefixQuota  int64         `json:"prefix_quota,omitempty"`
 }
@@ -224,11 +227,10 @@ func (s *Server) initAccounts(allowBootstrap bool) error {
 			return errors.New("system account object missing from nonempty admin volume")
 		}
 		a := s.cfg.Auth.BootstrapAdmin
-		hash, e := bcrypt.GenerateFromPassword([]byte(a.Password), bcrypt.DefaultCost)
-		if e != nil {
+		if _, e := client.ParsePublicCredential(a.PublicKey); e != nil {
 			return e
 		}
-		return s.writeBlob("accounts", accountsImage{Schema: 1, Users: []account{{ID: newID(), Name: a.Username, Role: "ADMIN", PasswordHash: string(hash)}}})
+		return s.writeBlob("accounts", accountsImage{Schema: 1, Users: []account{{ID: newID(), Name: a.Username, Role: "ADMIN", PublicKey: a.PublicKey}}})
 	}
 	if e != nil {
 		return e
@@ -269,6 +271,97 @@ type session struct {
 	Username, UserID, CSRF string
 	Expires                time.Time
 }
+type authChallenge struct {
+	username string
+	stamp    *referenceAccountStamp
+	expires  time.Time
+}
+
+// Challenge state is bounded and consumed before signature verification. A
+// failed attempt cannot be replayed, and an account change invalidates it.
+func (s *Server) serveAuthChallenge(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	name := r.URL.Query().Get("username")
+	if !validUsername(name) {
+		httpError(w, 400, errors.New("invalid username"))
+		return
+	}
+	u, stamp, err := s.findAccountWithReferenceStamp(name)
+	if err == nil && u.PublicKey == "" {
+		httpError(w, 409, errors.New("account requires an administrator password reset"))
+		return
+	}
+	var salt [16]byte
+	if err == nil {
+		c, parseErr := client.ParsePublicCredential(u.PublicKey)
+		if parseErr != nil {
+			httpError(w, 503, parseErr)
+			return
+		}
+		salt = c.Salt
+	} else if _, err = rand.Read(salt[:]); err != nil {
+		httpError(w, 503, err)
+		return
+	}
+	var nonce [32]byte
+	if _, err = rand.Read(nonce[:]); err != nil {
+		httpError(w, 503, err)
+		return
+	}
+	id := hex.EncodeToString(nonce[:])
+	s.authMu.Lock()
+	if s.challenges == nil {
+		s.challenges = make(map[string]authChallenge)
+	}
+	for k, v := range s.challenges {
+		if !time.Now().Before(v.expires) {
+			delete(s.challenges, k)
+		}
+	}
+	if len(s.challenges) >= 1024 {
+		s.authMu.Unlock()
+		httpError(w, 503, errors.New("challenge capacity exhausted"))
+		return
+	}
+	s.challenges[id] = authChallenge{username: name, stamp: stamp, expires: time.Now().Add(time.Minute)}
+	s.authMu.Unlock()
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, 200, map[string]string{"salt": hex.EncodeToString(salt[:]), "nonce": id})
+}
+
+func (s *Server) authenticatePublic(raw string) (principal, error) {
+	parts := strings.Split(raw, ":")
+	if len(parts) != 3 || !validUsername(parts[0]) {
+		return principal{}, errors.New("invalid public proof")
+	}
+	if len(parts[1]) != 64 {
+		return principal{}, errors.New("invalid public proof")
+	}
+	s.authMu.Lock()
+	challenge, ok := s.challenges[parts[1]]
+	delete(s.challenges, parts[1])
+	s.authMu.Unlock()
+	if !ok || challenge.username != parts[0] || !time.Now().Before(challenge.expires) {
+		return principal{}, errors.New("invalid challenge")
+	}
+	sig, err := hex.DecodeString(parts[2])
+	if err != nil || len(sig) != ed25519.SignatureSize {
+		return principal{}, errors.New("invalid public proof")
+	}
+	u, stamp, err := s.findAccountWithReferenceStamp(parts[0])
+	if err != nil || stamp != challenge.stamp {
+		return principal{}, errors.New("account changed")
+	}
+	c, err := client.ParsePublicCredential(u.PublicKey)
+	if err != nil || !ed25519.Verify(c.SigningKey, client.ChallengeMessage(parts[0], parts[1]), sig) {
+		return principal{}, errors.New("invalid signature")
+	}
+	return principal{User: u, referenceAuth: stamp}, nil
+}
+
 type principal struct {
 	referenceAuth        *referenceAccountStamp // immutable original native-auth continuity token
 	requestContext       context.Context
@@ -349,6 +442,12 @@ func (s *Server) revalidateAuthenticationGuarded(p principal, guard *stripelock.
 	return p, nil
 }
 func (s *Server) authenticateUnchecked(r *http.Request) (principal, error) {
+	if raw := strings.TrimPrefix(r.Header.Get("Authorization"), "STQR "); raw != r.Header.Get("Authorization") {
+		if s.joinPending() {
+			return principal{}, fail(503, "node is waiting for committed cluster admission")
+		}
+		return s.authenticatePublic(raw)
+	}
 	if name, password, ok := r.BasicAuth(); ok {
 		if strings.HasPrefix(name, browserCredentialPrefix) {
 			return s.authenticateBrowserTunnel(r, name, password)
@@ -372,14 +471,7 @@ func (s *Server) authenticateUnchecked(r *http.Request) (principal, error) {
 		if s.joinPending() {
 			return principal{}, fail(503, "node is waiting for committed cluster admission")
 		}
-		u, stamp, e := s.findAccountWithReferenceStamp(name)
-		if e != nil || bcrypt.CompareHashAndPassword([]byte(u.PasswordHash), []byte(password)) != nil {
-			return principal{}, errors.New("invalid credentials")
-		}
-		if u.Role != "ADMIN" && u.Role != "USER" {
-			return principal{}, errors.New("invalid account role")
-		}
-		return principal{User: u, referenceAuth: stamp}, nil
+		return principal{}, errors.New("user password authentication disabled")
 	}
 	if s.joinPending() {
 		return principal{}, fail(503, "node is waiting for committed cluster admission")

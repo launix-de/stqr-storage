@@ -31,10 +31,15 @@ func openTransportTestNode(opts Options) (*Server, error) {
 
 func testServer(t *testing.T) *Server {
 	t.Helper()
-	s, e := openTransportTestNode(Options{ConfigPath: filepath.Join(t.TempDir(), "node.yaml"), values: map[string]string{"system-volume-bytes": "262144"}})
+	_, public, e := client.DeriveCredential("test-bootstrap-password", [16]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16})
 	if e != nil {
 		t.Fatal(e)
 	}
+	s, e := openTransportTestNode(Options{ConfigPath: filepath.Join(t.TempDir(), "node.yaml"), values: map[string]string{"system-volume-bytes": "262144", "bootstrap-public-key": public}})
+	if e != nil {
+		t.Fatal(e)
+	}
+	s.cfg.Auth.BootstrapAdmin.Password = "test-bootstrap-password"
 	t.Cleanup(func() { s.Close() })
 	return s
 }
@@ -49,8 +54,8 @@ func TestBootstrapConfigAccountsAndAutoGrowth(t *testing.T) {
 	if e = s.readBlob("accounts", &users); e != nil {
 		t.Fatal(e)
 	}
-	if len(users.Users) != 1 || bcrypt.CompareHashAndPassword([]byte(users.Users[0].PasswordHash), []byte(original.Auth.BootstrapAdmin.Password)) != nil {
-		t.Fatal("bootstrap verifier missing")
+	if len(users.Users) != 1 || users.Users[0].PasswordHash != "" || users.Users[0].PublicKey != original.Auth.BootstrapAdmin.PublicKey {
+		t.Fatal("bootstrap public credential missing")
 	}
 	raw, _ := json.Marshal(users)
 	if bytes.Contains(raw, []byte(original.Auth.BootstrapAdmin.Password)) {
@@ -75,7 +80,7 @@ func TestBootstrapConfigAccountsAndAutoGrowth(t *testing.T) {
 		t.Fatal(e)
 	}
 	defer s2.Close()
-	if s2.cfg.ClusterID != original.ClusterID || s2.cfg.Node.ID != original.Node.ID || s2.cfg.Auth.BootstrapAdmin.Password != original.Auth.BootstrapAdmin.Password || s2.system.Size() != size {
+	if s2.cfg.ClusterID != original.ClusterID || s2.cfg.Node.ID != original.Node.ID || s2.cfg.Auth.BootstrapAdmin.PublicKey != original.Auth.BootstrapAdmin.PublicKey || s2.system.Size() != size {
 		t.Fatal("identity/credentials/capacity changed on restart")
 	}
 	if e = s2.readBlob("growth-test", &got); e != nil || got != want {

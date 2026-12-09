@@ -3,6 +3,7 @@
 // control channel: administrative JSON field patches are explicitly Text bodies
 // of NODE_CONFIG_GET/SET; all messages use the original STQR binary envelope.
 import {writeBucketPolicy,writeBucketQuota,parseBucketPage} from './bucket-codec.js';
+import {newPublicCredential} from '/assets/sdk/auth.mjs';
 export const OP={USER_QUOTA_GET:0x2041,USER_QUOTA_SET:0x2042,STATS_RATES:0x2040,NODE_VERSIONS:0x203a,USER_LIST_PAGE:0x2038,BUCKET_LIST_PAGE:0x2039,VOLUME_ADD_GROUPS:0x2036,VOLUME_PLACEMENT_RELEASE:0x2037,BUCKET_CREATE_PG:0x2034,BUCKET_GROUP_CAPACITY:0x2035,NODE_RECOVERY_BEGIN:0x2014,VOLUME_RECOVERY_STAGE:0x2015,VOLUME_RECOVERY_COMMIT:0x2016,VOLUME_RECOVERY_RELEASE:0x2017,FORCE_DISCONNECT:0x2013,CLUSTER_SHUTDOWN:0x2012,PG_LIST:0x2030,PG_SET:0x2031,PG_DELETE:0x2032,BUCKET_SET_PG:0x2033,NODE_DRAIN:0x2010,NODE_SHUTDOWN:0x2011,USER_S3_LIST:0x2025,USER_S3_SET:0x2026,USER_S3_DELETE:0x2027,NODE_ADMIN:0x2024,HELLO:1,PING:2,EVENT:4,STATS_GET:8,STATS_SUBSCRIBE:9,STATS_UNSUBSCRIBE:10,STATS_SNAPSHOT:11,VOLUME_ADD:0x2001,VOLUME_REMOVE:0x2002,OPERATION_STATUS:0x2019,CONFIG_GET:0x201a,CONFIG_SET:0x201b,VOLUME_CANDIDATES:0x201c,VOLUME_RESCAN:0x201d,VOLUME_CAPACITY:0x201e,VOLUME_GROW_INFO:0x201f,VOLUME_GROW:0x2020,USER_LIST:0x2021,USER_CREATE:0x200b,USER_UPDATE:0x200c,USER_SET_PASSWORD:0x200d,USER_DELETE:0x200e,BUCKET_LIST:0x2022,BUCKET_CLONE:0x2029,BUCKET_QUOTA_CAPACITY:0x2023,BUCKET_CREATE:0x2003,BUCKET_SET_POLICY:0x2004,BUCKET_SET_QUOTA:0x2005,BUCKET_RENAME:0x2006,BUCKET_LOCK:0x2007,BUCKET_DELETE:0x2008,BUCKET_GRANT:0x2009,BUCKET_REVOKE:0x200a};
 const utf8=new TextEncoder(),text=new TextDecoder('utf-8',{fatal:true});
 const storageJSON=value=>JSON.stringify(value).replace(/"(version|cache_bytes_budget)":"(\d+)"/g,(_,key,n)=>{if(BigInt(n)>0xffffffffffffffffn)throw Error('u64 overflow');return `"${key}":${n}`});
@@ -181,9 +182,9 @@ export class NodeConnection{
  listBucketsPage(after='',limit=50,query='',ids=[]){return this.adminPage(OP.BUCKET_LIST_PAGE,after,limit,query,ids)}
  adminPage(op,after,limit,query,ids){const w=new Writer().u16(1).text(after).u32(limit).text(query).v(ids.length);for(const id of ids)w.id(id);return this.request(op,w.bytes())}
  listUsers(){return this.request(OP.USER_LIST)}
- createUser(user,password,id){return this.request(OP.USER_CREATE,new Writer().id(user.id).text(user.name).u8(user.role??0).bool(false).text(password).bytes(),id)}
+ async createUser(user,password,id){const publicKey=await newPublicCredential(password,Uint8Array.from(id.match(/../g),part=>parseInt(part,16)));return this.request(OP.USER_CREATE,new Writer().id(user.id).text(user.name).u8(user.role??0).bool(false).text(publicKey).bytes(),id)}
  setUserRole(user,role,id){return this.request(OP.USER_UPDATE,new Writer().id(user.id).text(user.name).u8(role).bool(user.disabled).bytes(),id)}
- setUserPassword(user,password,id){return this.request(OP.USER_SET_PASSWORD,new Writer().id(user).text(password).bytes(),id)}
+ async setUserPassword(user,password,id){const publicKey=await newPublicCredential(password,Uint8Array.from(id.match(/../g),part=>parseInt(part,16)));return this.request(OP.USER_SET_PASSWORD,new Writer().id(user).text(publicKey).bytes(),id)}
  deleteUser(user,id,deleteBuckets=true){return this.queueDeletion(OP.USER_DELETE,new Writer().id(user).bool(deleteBuckets).bytes(),id)}
  volumeGrowInfo(volume){return this.request(OP.VOLUME_GROW_INFO,new Writer().id(volume).bytes())}
  growVolume(volume,size,id){return this.request(OP.VOLUME_GROW,new Writer().id(volume).u64(size).bytes(),id)}

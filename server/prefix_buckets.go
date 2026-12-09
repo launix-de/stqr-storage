@@ -28,7 +28,7 @@ func (s *Server) requireBucketAdminOperation(m client.Message, p principal) (acc
 		if p.connection.bucket != nil || p.connection.invalid.Load() || p.connection.accountID != current.ID || p.connection.accountRevision != frontendAccountRevision(current) {
 			return account{}, ErrBucketForbidden
 		}
-	} else if !constantEqual(current.PasswordHash, p.User.PasswordHash) {
+	} else if !sameAccountCredential(current, p.User) {
 		return account{}, ErrBucketForbidden
 	}
 	if m.Opcode == client.BucketClone {

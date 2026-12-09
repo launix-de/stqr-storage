@@ -13,6 +13,7 @@ import {versionWarning,versionLabel,protocolLabel} from './node-versions.js';
 import {setupRecovery} from './recovery.js';
 import {setupForceDisconnect} from './force-disconnect.js';
 import {setupUserViews} from './users.js';
+import {authorizationHeader} from '/assets/sdk/auth.mjs';
 import {setupPlacementGroups} from './placement-groups.js';
 import {entityRate,nodeRate,throughputHTML,bucketTotals,recordRateSnapshot,recordAccumulatorRates,sumRatePairs,RateRefreshQueue} from './throughput.js';
 import {setupBucketViews} from './buckets.js';
@@ -51,7 +52,7 @@ function beginSession(session){
 }
 
 async function sessionFetch(method='GET',headers={}){return fetch('/api/session',{method,headers,credentials:'same-origin'})}
-$('login-form').addEventListener('submit',async e=>{e.preventDefault();const submit=e.submitter;submit.disabled=true;$('login-error').textContent='';try{const raw=new TextEncoder().encode(`${$('username').value}:${$('password').value}`);const response=await sessionFetch('POST',{Authorization:'Basic '+btoa(Array.from(raw,b=>String.fromCharCode(b)).join(''))});if(!response.ok){const failure=await response.json().catch(()=>({}));throw Error(response.status===503?'Die Node wartet auf die Aufnahme durch den Cluster. Bitte anschließend mit dem Zielkonto anmelden.':response.status===401?'Benutzername oder Passwort ist nicht korrekt.':response.status===403&&failure.error==='administrator required'?'Für das Dashboard ist ein Administratorkonto erforderlich.':response.status===403?'Zugriff auf das Dashboard verweigert.':'Anmeldung nicht möglich.')}const data=await response.json();$('password').value='';beginSession(data)}catch(e){$('login-error').textContent=e.message}finally{submit.disabled=false}});
+$('login-form').addEventListener('submit',async e=>{e.preventDefault();const submit=e.submitter;submit.disabled=true;$('login-error').textContent='';try{const credential=await authorizationHeader(location.origin,$('username').value,$('password').value);const response=await sessionFetch('POST',{Authorization:credential.authorization});if(!response.ok){const failure=await response.json().catch(()=>({}));throw Error(response.status===503?'Die Node wartet auf die Aufnahme durch den Cluster. Bitte anschließend mit dem Zielkonto anmelden.':response.status===401?'Benutzername oder Passwort ist nicht korrekt.':response.status===403&&failure.error==='administrator required'?'Für das Dashboard ist ein Administratorkonto erforderlich.':response.status===403?'Zugriff auf das Dashboard verweigert.':'Anmeldung nicht möglich.')}const data=await response.json();$('password').value='';beginSession(data)}catch(e){$('login-error').textContent=e.message}finally{submit.disabled=false}});
 $('logout').addEventListener('click',async()=>{rateRefresh?.stop();try{await sessionFetch('DELETE',{'X-CSRF-Token':node.csrf})}catch{}formatPlugins.clear();volumeGrowth.clear();node?.stop();$('app').hidden=true;$('login').hidden=false;$('password').focus()});
 function showView(view){
  for(const b of document.querySelectorAll('[data-view]'))b.classList.toggle('selected',b.dataset.view===view);

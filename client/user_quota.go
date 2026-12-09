@@ -92,7 +92,13 @@ func userJSONRequest(ctx context.Context, endpoint, username, password, method, 
 	if err != nil {
 		return 0, err
 	}
-	req.SetBasicAuth(username, password)
+	authHeaders, err := AuthenticationHeaders(ctx, endpoint, username, password)
+	if err != nil {
+		return 0, err
+	}
+	for key, values := range authHeaders {
+		req.Header[key] = values
+	}
 	if bucket != "" {
 		req.Header.Set(BucketHeader, bucket)
 		req.Header.Set(FormatHeader, format)
@@ -167,7 +173,13 @@ func userControlRequest(ctx context.Context, endpoint, username, password string
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/octet-stream")
-	req.SetBasicAuth(username, password)
+	authHeaders, err := AuthenticationHeaders(ctx, endpoint, username, password)
+	if err != nil {
+		return nil, err
+	}
+	for key, values := range authHeaders {
+		req.Header[key] = values
+	}
 	// Redirecting credentials or replaying an uncertain create onto another
 	// endpoint is never automatic. The caller retains outcome uncertainty.
 	transport := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}

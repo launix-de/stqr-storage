@@ -27,6 +27,10 @@ type daemonTestNode struct {
 // controller, bootstrap, automatic peer managers and metadata publication.
 func startDaemonTestNode(t *testing.T, path string, config *Config, automatic ...bool) *daemonTestNode {
 	t.Helper()
+	_, bootstrapKey, keyErr := client.DeriveCredential("normal-admin-test-password", [16]byte{16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1})
+	if keyErr != nil {
+		t.Fatal(keyErr)
+	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -39,7 +43,7 @@ func startDaemonTestNode(t *testing.T, path string, config *Config, automatic ..
 			t.Fatal(err)
 		}
 	} else {
-		opts := Options{ConfigPath: path, values: map[string]string{"listen": ln.Addr().String(), "advertise": "http://" + ln.Addr().String()}}
+		opts := Options{ConfigPath: path, values: map[string]string{"listen": ln.Addr().String(), "advertise": "http://" + ln.Addr().String(), "bootstrap-public-key": bootstrapKey}}
 		cfg, err := loadConfig(path, opts)
 		if err != nil {
 			t.Fatal(err)
@@ -54,6 +58,7 @@ func startDaemonTestNode(t *testing.T, path string, config *Config, automatic ..
 		ln.Close()
 		t.Fatal(err)
 	}
+	s.cfg.Auth.BootstrapAdmin.Password = "normal-admin-test-password"
 	// Most daemon fixtures require a write-ready node. Availability during
 	// cold recovery is tested independently through the real Run listener.
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -85,6 +90,7 @@ func restartDaemonTestNode(t *testing.T, d *daemonTestNode) *daemonTestNode {
 		ln.Close()
 		t.Fatal("restart open:", err)
 	}
+	s.cfg.Auth.BootstrapAdmin.Password = "normal-admin-test-password"
 	// Most daemon fixtures require a write-ready node. Availability during
 	// cold recovery is tested independently through the real Run listener.
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

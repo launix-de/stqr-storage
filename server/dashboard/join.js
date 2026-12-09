@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import {Writer,Reader,envelope} from './protocol.js';
+import {authorizationHeader} from '/assets/sdk/auth.mjs';
 const STATUS=0x203b,PREPARE=0x203d,$=id=>document.getElementById(id);
 export function setupClusterJoin({connection,onJoined}){
  let busy=false,checking=false,joining=false,timer;
@@ -28,9 +29,8 @@ export function setupClusterJoin({connection,onJoined}){
    connection().stop();$('join-cancel').hidden=true;
    // Keep credentials only in this closure until target accounts are installed.
    // No localStorage, URL, saved config or automatic use of the old admin password.
-   const encoded=new TextEncoder().encode(username+':'+password),auth='Basic '+btoa(Array.from(encoded,b=>String.fromCharCode(b)).join(''));
    const poll=async()=>{
-    try{const response=await fetch('/api/session',{method:'POST',credentials:'same-origin',headers:{Authorization:auth}});if(response.ok){const session=await response.json();$('join-dialog').close();joining=false;busy=false;$('join-fields').disabled=false;$('join-cancel').hidden=false;$('join-progress').textContent='';$('join-form').reset();onJoined(session);return}}catch{}
+    try{const credential=await authorizationHeader(location.origin,username,password);const response=await fetch('/api/session',{method:'POST',credentials:'same-origin',headers:{Authorization:credential.authorization}});if(response.ok){const session=await response.json();$('join-dialog').close();joining=false;busy=false;$('join-fields').disabled=false;$('join-cancel').hidden=false;$('join-progress').textContent='';$('join-form').reset();onJoined(session);return}}catch{}
     timer=setTimeout(poll,1500);
    };timer=setTimeout(poll,300);
   }catch(error){$('join-error').textContent=error.message;busy=false;$('join-fields').disabled=false;$('join-password').value='';await refresh()}

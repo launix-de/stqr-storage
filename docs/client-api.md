@@ -159,7 +159,12 @@ that Bucket instance and authenticated capabilities; later data operations do
 not repeat account or grant lookups. Revocation/password changes invalidate the
 connection, and reconnect performs the complete check again.
 
-The transport uses HTTP Basic for the `stqr.v2` WebSocket upgrade, HELLO on each
+For public-key accounts, the transport fetches `/api/auth/challenge`, derives an
+Ed25519 signing key locally from the password and account salt, and sends a
+one-use signature over `challenge=STQR auth v1\0<username>\0<nonce>` in the
+`STQR` Authorization header. Legacy accounts with only
+a bcrypt hash cannot log in until an administrator resets their credential.
+The transport then uses HELLO on each
 new session, bounded send/pending queues and correlated responses. Data transfers
 above 1 MiB use 1-MiB chunks and SHA-256. Streaming uses temporary files and bounded
 buffers instead of buffering a complete large object; temporary files are removed

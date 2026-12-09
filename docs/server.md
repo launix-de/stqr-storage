@@ -17,11 +17,10 @@ forward, for example `ssh -L 7419:127.0.0.1:7419 your-node`, then open
 `http://localhost:7419`.
 
 The first start creates `stqr.yaml` with mode 0600, stable node/cluster IDs, a
-cluster token and `auth.bootstrap_admin` username/password. Logs do not print
-secrets. The initial admin additionally has a salted bcrypt verifier in an
-ordinary object in the reserved system bucket, held on `volumes/admin`. Every
-login is checked against that object; plaintext bootstrap values are not an
-authentication fallback. Missing configured volumes or damaged account data
+cluster token and the client-provided `auth.bootstrap_admin` public credential.
+The initial admin's public credential is stored in the reserved system bucket,
+held on `volumes/admin`; the server never receives the password. Missing
+configured volumes or damaged account data
 cause startup to fail instead of silently creating a replacement identity.
 
 The admin volume also holds the bucket catalog and immutable, versioned bucket
@@ -124,7 +123,13 @@ heartbeat is treated as a quorum or timeout-based eviction.
 
 ## Original WebSocket protocol and queues
 
-The dashboard logs in through `POST /api/session` using HTTP Basic and then uses
+For a new cluster, generate the administrator public credential on a client
+machine with `go run ./cmd/stqr-keygen < password-file`, then pass it to the
+server with `--bootstrap-public-key`. The password never enters the server.
+The dashboard derives a signing key locally, obtains a one-use challenge, and
+logs in through `POST /api/session` with a signed proof. Legacy accounts with
+only a password hash require an administrator password reset.
+It then uses
 an HttpOnly, SameSite=Strict session cookie. The WebSocket requests `stqr.v2` and
 passes the CSRF token in a second subprotocol. Origin, source subnet and current
 account/session state are checked at upgrade; text WebSocket messages are not accepted.
@@ -259,8 +264,11 @@ with no slider. Blockdevice add always uses the actual backend capacity.
 The dashboard uses binary `USER_LIST` (0x2021), `USER_CREATE` (0x200b),
 `USER_SET_PASSWORD` (0x200d), and `USER_DELETE` (0x200e) on the existing queued
 WebSocket connection. Listing returns `Vec(User)` (ID, name, role, disabled),
-never password hashes. Creation uses the specification's `User,password:Text`;
-the dashboard creates USER accounts by default, with an Administrator checkbox
+never password hashes. Creation sends `User,public-credential:Text`; the
+credential contains a random 128-bit salt, an Ed25519 verification key and an
+X25519 public key for ECDH/AES-GCM sealing. PBKDF2-SHA256 with 200,000 rounds
+derives separate signing and encryption seeds from the password on the client.
+The dashboard creates USER accounts by default, with an Administrator checkbox
 for creating ADMIN accounts. Role dropdowns in the list send USER_UPDATE
 (0x200c) immediately. The current user cannot delete, demote or disable their own account; their
 inline role selector is disabled regardless of other administrators.
@@ -269,8 +277,9 @@ self role changes are rejected server-side. A USER dashboard login reports missi
 rights distinctly from an incorrect password. Self-deletion is rejected by the
 server as well as disabled in the UI. Password changes invalidate existing
 credentials/sessions, including the administrator's own session when applicable.
-Account updates and retry receipts commit atomically to the admin volume; only
-bcrypt verifiers and keyed request digests are stored, never plaintext passwords.
+Account updates and retry receipts commit atomically to the admin volume.
+Legacy bcrypt verifiers are removed when an administrator resets the account;
+new accounts store only the public credential and keyed request digests.
 
 The user-deletion dialog defaults to **Buckets löschen, die nur diesem User gehören**.
 The backend selects buckets with a nonzero grant for that user and no nonzero
