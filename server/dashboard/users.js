@@ -115,6 +115,15 @@ export function setupUserViews({connection,currentUsername,escape,toast,showView
   finally{select.disabled=false}
  }
  function openPassword(id){selected=users.find(u=>u.id===id);passwordRetry=null;$('user-new-password').value='';$('user-new-password').setCustomValidity('');$('user-password-description').textContent=`Neues Passwort für „${selected.name}“.`;$('user-password-note').textContent=selected.name===currentUsername()?'Nach der Änderung meldest du dich mit dem neuen Passwort erneut an.':'Bestehende Verbindungen dieses Benutzers werden ungültig.';$('user-password-error').textContent='';$('user-password-dialog').showModal();$('user-new-password').focus()}
+ async function openOwnPassword(){
+  showView('users');
+  const search=$('user-search');
+  search.value=currentUsername();
+  await load();
+  const self=users.find(user=>user.name===currentUsername());
+  if(!self)throw Error('Das eigene Benutzerkonto wurde nicht gefunden.');
+  openPassword(self.id);
+ }
  $('user-password-form').addEventListener('submit',async e=>{
   e.preventDefault();if(!passwordValid($('user-new-password')))return;
   const user=selected,password=$('user-new-password').value,signature=JSON.stringify([user.id,password]);
@@ -136,5 +145,5 @@ export function setupUserViews({connection,currentUsername,escape,toast,showView
   if(connection()!==owner)return;deleteJobs.delete(user.id);toast(`User „${user.name}“ wurde gelöscht.`);
   await Promise.allSettled([load(true),onUserDeleted()]);
  });
- return {load,refreshThroughput,clear(){quota.clear();keys.clear();loading++;clearTimeout(trafficPoll);traffic.clear();search.clear();pager.clear();pageMeta={};roleRetries.clear();deleteJobs.clear();users=[];render()}};
+ return {load,openOwnPassword,refreshThroughput,clear(){quota.clear();keys.clear();loading++;clearTimeout(trafficPoll);traffic.clear();search.clear();pager.clear();pageMeta={};roleRetries.clear();deleteJobs.clear();users=[];render()}};
 }

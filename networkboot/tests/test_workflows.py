@@ -243,8 +243,10 @@ class Workflows(unittest.TestCase):
                                       (['--to-bucket=ubuntu-next'], 'ubuntu-next', 'ubuntu')]:
             script=load('edit-image')
             @contextlib.contextmanager
-            def gateway(config,bucket,work):
+            def gateway(config,bucket,work,serial=False,kernel_append=''):
                 self.assertEqual(bucket,target)
+                self.assertFalse(serial)
+                self.assertEqual(kernel_append,'')
                 yield 'http://192.0.2.1:8089/boot.ipxe'
             with tempfile.TemporaryDirectory() as directory, patch.object(sys,'argv',['edit-image','ubuntu','--work-dir',directory,*options]), patch.object(script,'require'), patch.object(script,'ctl') as ctl, patch.object(script,'editor_gateway',side_effect=gateway), patch.object(script,'run') as vm, contextlib.redirect_stdout(io.StringIO()):
                 script.main()
@@ -482,8 +484,10 @@ class Workflows(unittest.TestCase):
         script = load('test-boot')
         events = []
         @contextlib.contextmanager
-        def gateway(config, bucket, work):
+        def gateway(config, bucket, work, serial=False, kernel_append=''):
             self.assertEqual((config, bucket), ('custom.yaml', 'ubuntu'))
+            self.assertFalse(serial)
+            self.assertEqual(kernel_append, '')
             self.assertTrue(Path(work).is_dir())
             events.append('gateway-start')
             yield 'http://10.0.2.2:43195/boot.ipxe'

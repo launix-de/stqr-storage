@@ -77,7 +77,11 @@ func requestWithID(ctx context.Context, c config, op uint16, body []byte, id cli
 		if err != nil {
 			return nil, err
 		}
-		req.SetBasicAuth(c.Username, c.Password)
+		auth, err := client.AuthenticationHeaders(attempt, c.URI, c.Username, c.Password)
+		if err != nil {
+			return nil, err
+		}
+		req.Header = auth
 		req.Header.Set("Content-Type", "application/octet-stream")
 		r, err = h.Do(req)
 		if err == nil {
@@ -187,9 +191,9 @@ func loadConfig(path string) (config, error) {
 	return config{URI: c.URL, Username: c.Username, Password: c.Password}, err
 }
 
-// Boot administration carries a Basic-auth administrator password. Until the
-// control transport supports TLS, it must only reach a local tunnel/proxy.
-// A PXE client on the boot LAN can otherwise capture the password in transit.
+// Boot administration signs each one-use server challenge locally. The control
+// endpoint remains loopback-only because the boot tool also handles cluster
+// administration and should not be exposed to the boot LAN.
 func requireLocalControlEndpoint(endpoint string) error {
 	u, err := url.Parse(endpoint)
 	if err != nil || u.Scheme != "http" || u.User != nil || u.Hostname() == "" || u.RawQuery != "" || u.Fragment != "" || u.Path != "" && u.Path != "/" {

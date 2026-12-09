@@ -161,7 +161,12 @@ func newImageSession(ctx context.Context, c config, lowerName, imageName string,
 	e.Text(s.Username)
 	e.U8(0)
 	e.Bool(false)
-	e.Text(s.Password)
+	publicKey, keyErr := client.NewPublicCredential(s.Password)
+	if keyErr != nil {
+		err = keyErr
+		return
+	}
+	e.Text(publicKey)
 	if err = markSessionUserPhase(record, s.User, s.Upper, s.Lower, sessionUserStarted); err != nil {
 		return
 	}

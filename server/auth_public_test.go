@@ -41,6 +41,10 @@ func TestPublicCredentialChallengeAndLegacyRejection(t *testing.T) {
 	if err != nil || !strings.HasPrefix(header.Get("Authorization"), "STQR ") || header.Get("X-STQR-Public-Key") != "" {
 		t.Fatalf("public proof: %v %v", header, err)
 	}
+	second, err := client.AuthenticationHeaders(context.Background(), host.URL, "public-user", "secret-password")
+	if err != nil || second.Get("Authorization") == header.Get("Authorization") {
+		t.Fatal("challenge reused across authentication requests", err)
+	}
 	request := func(h http.Header) int {
 		r := httptest.NewRequest("GET", "http://stqr.test/api/session", nil)
 		r.RemoteAddr = "127.0.0.1:1234"
@@ -54,6 +58,9 @@ func TestPublicCredentialChallengeAndLegacyRejection(t *testing.T) {
 	}
 	if got := request(header); got != 401 {
 		t.Fatalf("replayed proof: %d", got)
+	}
+	if got := request(second); got != 200 {
+		t.Fatalf("independent challenge: %d", got)
 	}
 	wrong, err := client.AuthenticationHeaders(context.Background(), host.URL, "public-user", "wrong-password")
 	if err != nil {

@@ -96,7 +96,11 @@ func ResolveBucket(ctx context.Context, c Config, name string) (client.ID, error
 	if err != nil {
 		return client.ID{}, err
 	}
-	req.SetBasicAuth(c.Username, c.Password)
+	auth, err := client.AuthenticationHeaders(ctx, c.URL, c.Username, c.Password)
+	if err != nil {
+		return client.ID{}, err
+	}
+	req.Header = auth
 	req.Header.Set("Content-Type", "application/octet-stream")
 	h := http.Client{Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	r, err := h.Do(req)

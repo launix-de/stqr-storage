@@ -70,13 +70,14 @@ const pgViews=setupPlacementGroups({connection:()=>node,escape,toast,states:node
 const formatPlugins=new FormatPlugins({toast,onChange:()=>bucketViews.render(),connect:async(bucket,{signal})=>{const {Client}=await import('/assets/sdk/index.mjs');return Client.connect({endpoint:location.origin,bucket:bucket.id,format:bucket.format,csrf:node.csrf,routing:'gateway',signal})}});
 const bucketViews=setupBucketViews({formatPlugins,onUsersChanged:()=>userViews.load(true),connection:()=>node,escape,toast,showView,statsEntries:()=>currentSnapshots(configView,nodeStates,true)});
 const userViews=setupUserViews({connection:()=>node,currentUsername:()=>$('profile-name').textContent,escape,toast,showView,requireLogin,openBucketCreate:options=>bucketViews.openCreate(options),onUserDeleted:()=>bucketViews.load(),statsEntries:()=>currentSnapshots(configView,nodeStates,true)});
+$('bootstrap-change-password').addEventListener('click',event=>{event.preventDefault();userViews.openOwnPassword().catch(error=>toast(error.message,true))});
 
 const joinView=setupClusterJoin({connection:()=>node,onJoined:beginSession});
 function applyConfig(view){
  joinView.refresh();
  configView=view;const id=view.config.node.id,entry=nodeStates.get(id)??{};entry.config=view;nodeStates.set(id,entry);seedMembers(view,nodeStates);
  snapshot=entry.snapshot??snapshot;volumeNode??=id;
- $('config-location').textContent=view.config_path;$('restart-notice').hidden=!view.restart_required;
+ $('config-location').textContent=view.config_path;$('restart-notice').hidden=!view.restart_required;$('bootstrap-password-warning').hidden=!view.bootstrap_password_active;
  if(!$('settings-fields').children.length)renderSettings();else syncSettingsValues();renderMetrics();renderVolumes();updatePath();
 }
 async function refreshConfig(target=localNode()){

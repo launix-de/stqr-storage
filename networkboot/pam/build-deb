@@ -73,17 +73,20 @@ Session-Initial:
         put(stage, '/usr/share/pam-configs/stqr', text=profile)
         source_root = f'/usr/src/stqr-kstqr-{version}'
         for directory in ('kernel/kstqr', 'client/c/include', 'client/c/src'):
-            for path in (ROOT / directory).iterdir():
+            for path in (ROOT / directory).rglob('*'):
                 if path.is_file() and (path.name == 'Makefile' or path.suffix in ('.c', '.h')):
+                    relative = path.relative_to(ROOT)
                     if directory == 'kernel/kstqr' and path.name == 'vfs.c':
                         source = path.read_text()
                         marker = 'MODULE_LICENSE("GPL");'
                         if source.count(marker) != 1:
                             raise ValueError('kstqr module license marker missing or ambiguous')
                         source = source.replace(marker, f'MODULE_VERSION("{module_version}");\n{marker}')
-                        put(stage, source_root + '/' + directory + '/' + path.name, text=source)
+                        put(stage, source_root + '/' + str(relative), text=source)
                     else:
-                        put(stage, source_root + '/' + directory + '/' + path.name, path)
+                        put(stage, source_root + '/' + str(relative), path)
+        put(stage, source_root + '/kernel/kstqr/ed25519/LICENSE',
+            ROOT / 'kernel/kstqr/ed25519/LICENSE')
         module_makefile = '''KERNELRELEASE ?= $(shell uname -r)
 .PHONY: all clean
 all:

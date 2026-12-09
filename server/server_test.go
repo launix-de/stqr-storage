@@ -4,12 +4,15 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -42,6 +45,33 @@ func testServer(t *testing.T) *Server {
 	s.cfg.Auth.BootstrapAdmin.Password = "test-bootstrap-password"
 	t.Cleanup(func() { s.Close() })
 	return s
+}
+func testAuthHeaders(t *testing.T, s *Server, username, password string) http.Header {
+	t.Helper()
+	request := httptest.NewRequest(http.MethodGet, "/api/auth/challenge?username="+url.QueryEscape(username), nil)
+	request.RemoteAddr = "127.0.0.1:12345"
+	response := httptest.NewRecorder()
+	s.Handler().ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("challenge: %d %s", response.Code, response.Body.String())
+	}
+	var challenge struct{ Salt, Nonce string }
+	if err := json.Unmarshal(response.Body.Bytes(), &challenge); err != nil {
+		t.Fatal(err)
+	}
+	salt, err := hex.DecodeString(challenge.Salt)
+	if err != nil || len(salt) != 16 {
+		t.Fatal("invalid challenge salt", err)
+	}
+	var fixed [16]byte
+	copy(fixed[:], salt)
+	private, _, err := client.DeriveCredential(password, fixed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	header := make(http.Header)
+	header.Set("Authorization", "STQR "+username+":"+challenge.Nonce+":"+hex.EncodeToString(ed25519.Sign(private, client.ChallengeMessage(username, challenge.Nonce))))
+	return header
 }
 func TestBootstrapConfigAccountsAndAutoGrowth(t *testing.T) {
 	s := testServer(t)

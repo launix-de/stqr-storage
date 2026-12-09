@@ -220,9 +220,10 @@ def source_archive(destination):
     """Ship exactly the sources matching the built mount helpers."""
     with tarfile.open(destination, 'w') as archive:
         for relative in ('kernel/kstqr', 'client/c/include', 'client/c/src'):
-            for item in (HERE.parent / relative).iterdir():
-                if item.is_file() and (item.suffix in ('.c', '.h') and not item.name.endswith('.mod.c') or item.name == 'Makefile'):
-                    archive.add(item, arcname=str(Path(relative) / item.name), recursive=False)
+            for item in (HERE.parent / relative).rglob('*'):
+                if item.is_file() and (item.suffix in ('.c', '.h') and not item.name.endswith('.mod.c')
+                                       or item.name in ('Makefile', 'LICENSE')):
+                    archive.add(item, arcname=str(item.relative_to(HERE.parent)), recursive=False)
 
 
 def install_native_kernel(socket, work, version):

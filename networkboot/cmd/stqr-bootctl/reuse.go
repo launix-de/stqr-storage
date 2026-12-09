@@ -100,7 +100,11 @@ func reuseImageSession(ctx context.Context, c config, lowerName, image, mac stri
 	e.Text(s.Username)
 	e.U8(0)
 	e.Bool(false)
-	e.Text(s.Password)
+	publicKey, keyErr := client.NewPublicCredential(s.Password)
+	if keyErr != nil {
+		return s, keyErr
+	}
+	e.Text(publicKey)
 	_, err = control(ctx, c, client.UserCreate, e.B)
 	if err != nil && !existingStatus(err, 409) {
 		return s, err

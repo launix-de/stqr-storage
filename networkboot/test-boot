@@ -5,6 +5,7 @@ import argparse
 import contextlib
 import ipaddress
 import json
+import os
 from pathlib import Path
 import shutil
 import re
@@ -17,7 +18,7 @@ from common import HERE, boot_network, cli, run, staging
 
 
 @contextlib.contextmanager
-def overlay_gateway(config, bucket, work):
+def overlay_gateway(config, bucket, work, serial=False, kernel_append=''):
     """Own a loopback gateway and its normal per-boot upper/user lifecycle.
 
     Omitting --edit is intentional: the named image remains the read-only
@@ -30,7 +31,12 @@ def overlay_gateway(config, bucket, work):
                '--bind', '127.0.0.1', '--server', '10.0.2.2',
                '--clients', '127.0.0.1/32', '--cache', str(Path(work) / 'gateway'),
                '--ready-file', str(ready)]
-    process = subprocess.Popen(command)
+    environment = os.environ.copy()
+    if serial:
+        environment['STQR_TEST_SERIAL'] = '1'
+    if kernel_append:
+        environment['STQR_TEST_KERNEL_APPEND'] = kernel_append
+    process = subprocess.Popen(command, env=environment)
     try:
         deadline = time.monotonic() + 900
         while not ready.exists():
@@ -99,6 +105,9 @@ def main():
     parser.add_argument('--memory', type=int, default=4096, help='VM memory in MiB')
     parser.add_argument('--mac', type=mac_address, help='stable client MAC (default: unique locally administered address)')
     parser.add_argument('--cpus', type=int, default=2)
+    parser.add_argument('--serial-log', type=Path, help='record guest kernel console in a local file')
+    parser.add_argument('--serial-stdio', action='store_true', help='connect the guest serial console to this terminal')
+    parser.add_argument('--kernel-append', default='', help='extra kernel arguments for a diagnostic test boot')
     args = parser.parse_args()
     if args.memory < 512 or args.cpus < 1 or not 1 <= args.http_port <= 65535:
         parser.error('memory must be >=512 MiB, CPU count positive, and port valid')
@@ -119,11 +128,16 @@ def main():
     mac = args.mac or default_mac()
     if args.bucket:
         with staging(args.work_dir, 'stqr-test-boot-') as work:
-            with overlay_gateway(args.config, args.bucket, work) as url:
+            with overlay_gateway(args.config, args.bucket, work, args.serial_log is not None or args.serial_stdio, args.kernel_append) as url:
                 print(f'PXE boot of {args.bucket} with a temporary overlay.', flush=True)
-                run('qemu-system-x86_64', '-name', 'STQR PXE test: ' + args.bucket,
+                command = ['qemu-system-x86_64', '-name', 'STQR PXE test: ' + args.bucket,
                     '-machine', 'accel=kvm:tcg', '-m', args.memory, '-smp', args.cpus,
-                    '-boot', 'n', '-nic', f'user,model=virtio-net-pci,mac={mac},bootfile={url}')
+                    '-boot', 'n', '-nic', f'user,model=virtio-net-pci,mac={mac},bootfile={url}']
+                if args.serial_log:
+                    command.extend(['-serial', 'file:' + str(args.serial_log.resolve())])
+                elif args.serial_stdio:
+                    command.extend(['-serial', 'stdio', '-monitor', 'none'])
+                run(*command)
         return
     try:
         server = str(ipaddress.IPv4Address(args.server)) if args.server else boot_network()[1]
