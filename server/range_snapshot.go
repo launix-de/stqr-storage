@@ -48,7 +48,6 @@ type rangeSnapshot struct {
 type rangeObjectMemo struct {
 	Key    volume.Key
 	Info   volume.Info
-	Codec  volume.Compression
 	Digest [32]byte
 }
 type rangeIncomingObject struct {
@@ -60,7 +59,6 @@ type rangeIncomingObject struct {
 	hash        hash.Hash
 	last        uint64
 	baseDigest  [32]byte
-	encoded     bool
 }
 
 func (o *rangeIncomingObject) close() {
@@ -82,13 +80,12 @@ func encodeRangeInfo(e *client.Encoder, k volume.Key, info volume.Info) {
 	e.ID(client.ID(k.Bucket))
 	e.B = append(e.B, k.Object[:]...)
 	e.U64(info.Length)
-	e.U8(uint8(info.Compression))
 	e.Bool(info.Deleted)
 }
 func decodeRangeInfo(d *client.Decoder) (volume.Key, volume.Info) {
 	k := volume.Key{Bucket: volume.ID(d.ID())}
 	copy(k.Object[:], d.Take(32))
-	info := volume.Info{Length: d.U64(), Compression: volume.Compression(d.U8()), Deleted: d.Bool()}
+	info := volume.Info{Length: d.U64(), Deleted: d.Bool()}
 	return k, info
 }
 func encodeRangeReceipt(x volume.RequestRecord) []byte {
@@ -107,14 +104,14 @@ func decodeRangeReceipt(d *client.Decoder) volume.RequestRecord {
 	return x
 }
 
-const rangeReceiptBytes = 114
+const rangeReceiptBytes = 113
 
 func (r *rangeManager) receiveSnapshot(m client.Message, actor client.ID, force *controlClaim) ([]byte, error) {
 	d := client.Decoder{B: m.Body}
 	schema := d.U16()
 	var id [32]byte
 	copy(id[:], d.Take(32))
-	if (schema != 1 && !(schema == 2 && (m.Opcode == peerRangeSnapshotEnd || m.Opcode == peerRangeObject || m.Opcode == peerRangeChunk) || schema == 3 && m.Opcode == peerRangeObject)) || d.Err != nil {
+	if (schema != 1 && !(schema == 2 && (m.Opcode == peerRangeSnapshotEnd || m.Opcode == peerRangeObject || m.Opcode == peerRangeChunk))) || d.Err != nil {
 		return nil, client.ErrProtocol
 	}
 	t, snapshot, err := r.snapshot(id)
@@ -207,11 +204,9 @@ func (r *rangeManager) receiveSnapshot(m client.Message, actor client.ID, force 
 			if err != nil {
 				return err
 			}
-			if current.Length != info.Length || current.Deleted != info.Deleted || current.Compression != t.plan.Compression {
+			if current.Length != info.Length || current.Deleted != info.Deleted {
 				return nil
 			}
-			// Encode the source header while decoding the destination's actual
-			// codec; compression conversion must not change logical identity.
 			actual, err = rangeObjectDigest(r.server.ctx, h, key, info)
 			if err != nil {
 				return err
@@ -263,7 +258,7 @@ func (r *rangeManager) receiveSnapshot(m client.Message, actor client.ID, force 
 			}
 			header = header[:len(header)-32]
 		}
-		if d.Done() != nil || schema == 2 && (baseDigest == ([32]byte{}) || info.Deleted || info.Compression != volume.Raw || t.plan.Compression != volume.Raw) || transfer == (client.ID{}) || key.Bucket != volume.ID(t.plan.Before.Bucket) || !t.plan.contains(key.Object) || info.Compression > volume.XZ || info.Deleted && info.Length != 0 {
+		if d.Done() != nil || schema == 2 && (baseDigest == ([32]byte{}) || info.Deleted) || transfer == (client.ID{}) || key.Bucket != volume.ID(t.plan.Before.Bucket) || !t.plan.contains(key.Object) || info.Deleted && info.Length != 0 {
 			return nil, client.ErrProtocol
 		}
 		if snapshot.object != nil {
@@ -277,61 +272,41 @@ func (r *rangeManager) receiveSnapshot(m client.Message, actor client.ID, force 
 		if err != nil {
 			return nil, err
 		}
-		storedInfo := info
-		storedInfo.Compression = t.plan.Compression
-		reservation, err := store.BeginImport(key, storedInfo, volume.Options{Accepted: true, InFlightAllowance: allowance, ImportShadow: true}, nil)
+		reservation, err := store.BeginImport(key, info, volume.Options{Accepted: true, InFlightAllowance: allowance, ImportShadow: true}, nil)
 		if err != nil {
 			return nil, err
 		}
-		o := &rangeIncomingObject{transfer: transfer, key: key, info: info, header: header, reservation: reservation, hash: sha256.New(), baseDigest: baseDigest, encoded: schema == 3}
+		o := &rangeIncomingObject{transfer: transfer, key: key, info: info, header: header, reservation: reservation, hash: sha256.New(), baseDigest: baseDigest}
 
 		o.hash.Write(header)
 		snapshot.object = o
 		return nil, nil
 	case peerRangeChunk:
-		transfer := d.ID()
-		var encoded volume.EncodedChunk
-		var offset, logicalLength uint64
-		if schema == 2 {
-			encoded = decodeRangeEncoded(&d)
-			offset = encoded.Offset
-			logicalLength = encoded.Length
-		} else {
-			offset = d.U64()
-		}
-		data := d.Blob()
-		if schema != 2 {
-			logicalLength = uint64(len(data))
-		}
-		o := snapshot.object
-		if d.Done() != nil || o == nil || o.transfer != transfer || len(data) == 0 || len(data) > 1<<20 || o.encoded != (schema == 2) || logicalLength == 0 || offset < o.last || offset > o.info.Length || logicalLength > o.info.Length-offset {
+		if schema != 1 {
 			return nil, client.ErrProtocol
 		}
-		if o.encoded {
-			encoded.Data = data
-			if err := o.reservation.AddEncoded(encoded); err != nil {
-				return nil, err
-			}
-		} else {
-			extent, err := o.reservation.BeginExtent(offset, uint64(len(data)))
-			if err != nil {
-				return nil, err
-			}
-			n, err := extent.WriteAt(data, 0)
-			if err != nil {
-				return nil, err
-			}
-			if n != len(data) {
-				return nil, io.ErrShortWrite
-			}
+		transfer := d.ID()
+		offset := d.U64()
+		data := d.Blob()
+		logicalLength := uint64(len(data))
+		o := snapshot.object
+		if d.Done() != nil || o == nil || o.transfer != transfer || len(data) == 0 || len(data) > 1<<20 || logicalLength == 0 || offset < o.last || offset > o.info.Length || logicalLength > o.info.Length-offset {
+			return nil, client.ErrProtocol
+		}
+		extent, err := o.reservation.BeginExtent(offset, uint64(len(data)))
+		if err != nil {
+			return nil, err
+		}
+		n, err := extent.WriteAt(data, 0)
+		if err != nil {
+			return nil, err
+		}
+		if n != len(data) {
+			return nil, io.ErrShortWrite
 		}
 
 		e := client.Encoder{}
-		if o.encoded {
-			encodeRangeEncoded(&e, encoded)
-		} else {
-			e.U64(offset)
-		}
+		e.U64(offset)
 		e.Blob(data)
 		o.hash.Write(e.B)
 		o.last = offset + logicalLength
@@ -371,7 +346,6 @@ func (r *rangeManager) receiveSnapshot(m client.Message, actor client.ID, force 
 				}
 			}()
 			info := o.info
-			info.Compression = t.plan.Compression
 			source := o.reservation.Source()
 			opts := volume.Options{Accepted: true, InFlightAllowance: allowance, ImportShadow: true}.WithImportReservation(o.reservation)
 			r.server.noteBucketUsagePublication(o.key.Bucket)
@@ -884,7 +858,6 @@ func (r *rangeManager) sendObject(ctx context.Context, p rangePlan, v *volume.Vo
 	// The exact source descriptor and physical extents remain pinned until the
 	// final object ACK. No metadata mutex or stripe survives a peer round trip.
 	info := probeInfo
-	encodedTransfer := pin != nil && info.Compression != volume.Raw && info.Compression == p.Compression
 
 	id := p.id()
 	transfer := client.NewRequestID()
@@ -893,7 +866,7 @@ func (r *rangeManager) sendObject(ctx context.Context, p rangePlan, v *volume.Vo
 	hash := sha256.New()
 	hash.Write(header.B)
 	// Only a dense snapshot with exactly the probed shape can use page deltas.
-	useDelta := deltaBase != ([32]byte{}) && info.Length == probeInfo.Length && info.Compression == volume.Raw && p.Compression == volume.Raw && !info.Deleted
+	useDelta := deltaBase != ([32]byte{}) && info.Length == probeInfo.Length && !info.Deleted
 	if useDelta {
 		var allocated uint64
 		for _, extent := range pin.Extents() {
@@ -907,9 +880,6 @@ func (r *rangeManager) sendObject(ctx context.Context, p rangePlan, v *volume.Vo
 	if useDelta {
 		binary.LittleEndian.PutUint16(e.B[:2], 2)
 	}
-	if encodedTransfer {
-		binary.LittleEndian.PutUint16(e.B[:2], 3)
-	}
 	e.ID(transfer)
 	e.B = append(e.B, header.B...)
 	if useDelta {
@@ -918,30 +888,7 @@ func (r *rangeManager) sendObject(ctx context.Context, p rangePlan, v *volume.Vo
 	if _, err := r.call(ctx, p.Target, peerRangeObject, e.B); err != nil {
 		return nil, [32]byte{}, err
 	}
-	sendChunk := func(c volume.EncodedChunk) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		chunk := client.Encoder{}
-		if encodedTransfer {
-			encodeRangeEncoded(&chunk, c)
-		} else {
-			chunk.U64(c.Offset)
-		}
-		chunk.Blob(c.Data)
-		hash.Write(chunk.B)
-		message := rangeMessage(peerRangeChunk, id)
-		if encodedTransfer {
-			binary.LittleEndian.PutUint16(message.B[:2], 2)
-		}
-		message.ID(transfer)
-		message.B = append(message.B, chunk.B...)
-		_, err := r.call(ctx, p.Target, peerRangeChunk, message.B)
-		return err
-	}
-	if encodedTransfer {
-		_, err = pin.ExportEncoded(sendChunk)
-	} else if pin != nil {
+	if pin != nil {
 		err = walkRangePin(ctx, pin, func(offset uint64, payload []byte) error {
 			unchanged := func(at, stop int) bool {
 				pos := offset + uint64(at)
@@ -998,7 +945,7 @@ func (r *rangeManager) sendObject(ctx context.Context, p rangePlan, v *volume.Vo
 	return header.B, sum, nil
 }
 
-// Compare actual bytes when reusing transfer progress. Equal lengths and codecs
+// Compare actual bytes when reusing transfer progress. Equal lengths
 // do not establish that a source object remained unchanged between snapshots.
 func rangeObjectDigest(ctx context.Context, h *volume.Handle, key volume.Key, info volume.Info) ([32]byte, error) {
 	e := client.Encoder{}

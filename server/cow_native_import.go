@@ -19,26 +19,9 @@ func (b *Bucket) stageCOWImport(ctx context.Context, key volume.Key, snapshot *c
 	if err != nil {
 		return nil, opts, b.payloadCapacityError(ctx, key, 0, store, err)
 	}
-	codec := bucketCodec(description.Policy)
-	if opts.RequestID != (volume.ID{}) {
-		h, e := store.Open(false)
-		if e != nil {
-			return nil, opts, e
-		}
-		prior, known, e := h.OperationStatus(opts.RequestID)
-		h.Close()
-		if e != nil {
-			return nil, opts, e
-		}
-		if known {
-			codec = prior.Info.Compression
-		}
-	}
-	opts.Compression = &codec
 	opts.DeferPayloadPreconditions = true
 	opts = b.payloadQuotaOptions(store, key, opts)
 	info := snapshot.Info
-	info.Compression = codec
 	reservation, err := store.BeginImport(key, info, opts, nil)
 	if err != nil {
 		return nil, opts, b.payloadCapacityError(ctx, key, 0, store, err)

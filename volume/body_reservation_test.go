@@ -8,13 +8,13 @@ import (
 )
 
 func TestBodyReservationPrefixBoundaryAndRebind(t *testing.T) {
-	for _, codec := range []Compression{Raw, Gzip, LZ4, XZ} {
-		t.Run(codec.String(), func(t *testing.T) {
+	for range []int{0} {
+		t.Run("raw", func(t *testing.T) {
 			v, _ := memoryVolume(t, 32<<20)
 			body := bytes.Repeat([]byte("body payload"), BlockSize/6)
 			prefix := bytes.Repeat([]byte("header"), BlockSize/3)
 			key := testKey(81)
-			r, err := v.BeginBody(key, uint64(len(body)), uint64(len(prefix)+9), Options{Accepted: true, Compression: &codec}, nil)
+			r, err := v.BeginBody(key, uint64(len(body)), uint64(len(prefix)+9), Options{Accepted: true}, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -25,7 +25,7 @@ func TestBodyReservationPrefixBoundaryAndRebind(t *testing.T) {
 			initial := r.bodyStart
 			for attempt := 0; attempt < 2; attempt++ {
 				current := append(bytes.Clone(prefix), bytes.Repeat([]byte{'x'}, attempt)...)
-				opts := Options{Accepted: true, Compression: &codec, RequestID: testID(uint64(80 + attempt))}
+				opts := Options{Accepted: true, RequestID: testID(uint64(80 + attempt))}
 				if err = r.SetPrefix(current, opts); err != nil {
 					t.Fatal(err)
 				}

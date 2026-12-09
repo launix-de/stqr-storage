@@ -267,8 +267,8 @@ func TestReplicaReadersContinueWhilePrepareStreamsPayload(t *testing.T) {
 }
 
 func TestReplicaTinyAppendsReuseInvisibleArenaTail(t *testing.T) {
-	for _, codec := range []Compression{Raw, Gzip} {
-		t.Run(codec.String(), func(t *testing.T) {
+	for _, variant := range []string{"raw"} {
+		t.Run(variant, func(t *testing.T) {
 			v, _ := memoryVolume(t, 8<<20)
 			k := testKey(1)
 			for i := 0; i < 256; i++ {
@@ -278,7 +278,7 @@ func TestReplicaTinyAppendsReuseInvisibleArenaTail(t *testing.T) {
 				}
 				binding := ReplicaBinding{Epoch: 1, Sequence: uint64(i + 1), SetHash: [32]byte{1}}
 				id := testID(uint64(i + 1000))
-				result, err := h.PrepareMutation(opAppend, k, 0, 1, bytes.NewBufferString("x"), nil, Options{RequestID: id, Compression: &codec}, binding)
+				result, err := h.PrepareMutation(opAppend, k, 0, 1, bytes.NewBufferString("x"), nil, Options{RequestID: id}, binding)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -308,15 +308,15 @@ func TestReplicaTinyAppendsReuseInvisibleArenaTail(t *testing.T) {
 }
 
 func TestReplicaCopyOnWriteTouchesOnlyDeltaAndRetainsAliasedExtents(t *testing.T) {
-	for _, codec := range []Compression{Raw, Gzip, LZ4, XZ} {
-		t.Run(codec.String(), func(t *testing.T) { checkReplicaCopyOnWrite(t, codec) })
+	for _, variant := range []string{"raw"} {
+		t.Run(variant, func(t *testing.T) { checkReplicaCopyOnWrite(t) })
 	}
 }
-func checkReplicaCopyOnWrite(t *testing.T, codec Compression) {
+func checkReplicaCopyOnWrite(t *testing.T) {
 	v, disk := memoryVolume(t, 16<<20)
 	k := testKey(4)
 	original := bytes.Repeat([]byte("a"), 2<<20)
-	if _, err := testPut(v, k, original, Options{Compression: &codec}); err != nil {
+	if _, err := testPut(v, k, original, Options{}); err != nil {
 		t.Fatal(err)
 	}
 	if err := v.SetAdmission(func(StorageChange) (uint64, error) { return 0, nil }); err != nil {

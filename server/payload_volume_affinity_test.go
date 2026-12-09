@@ -20,7 +20,7 @@ func TestPayloadReservationVolumeKeepsFundedEligibleAllocation(t *testing.T) {
 	b, _ := createProtocolBucket(t, s, "reserved-affinity")
 	key := volume.Key{Bucket: b.ID(), Object: volume.ObjectID{0xda}}
 	data := bytes.Repeat([]byte{0x73}, 1<<20)
-	opts := volume.Options{Accepted: true, RequestID: volume.ID(client.NewRequestID()), Compression: volume.Codec(volume.Raw), DeferPayloadPreconditions: true}
+	opts := volume.Options{Accepted: true, RequestID: volume.ID(client.NewRequestID()), DeferPayloadPreconditions: true}
 	reservation, err := owner.BeginPayload(key, volume.PayloadPut, 0, uint64(len(data)), opts, nil, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -82,7 +82,7 @@ func TestPayloadReservationVolumeCannotOverrideCurrentAuthority(t *testing.T) {
 			b, _ := createProtocolBucket(t, s, "reservation-revalidate")
 			key := volume.Key{Bucket: b.ID(), Object: volume.ObjectID{0xdb}}
 			data := bytes.Repeat([]byte{0x45}, 1<<20)
-			opts := volume.Options{Accepted: true, RequestID: volume.ID(client.NewRequestID()), Compression: volume.Codec(volume.Raw), DeferPayloadPreconditions: true}
+			opts := volume.Options{Accepted: true, RequestID: volume.ID(client.NewRequestID()), DeferPayloadPreconditions: true}
 			reservation, err := owner.BeginPayload(key, volume.PayloadPut, 0, uint64(len(data)), opts, nil, nil)
 			if err != nil {
 				t.Fatal(err)

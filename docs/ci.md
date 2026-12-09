@@ -57,7 +57,7 @@ lightweight tags. For each tag it:
 4. Stops that process and runs the current verifier again against the resulting
    disk state, checking that upgrade/recovery changes survive another restart.
 
-Current producer cases cover raw/gzip/lz4/xz, large and sparse native objects,
+Current producer cases cover large and sparse native objects,
 retained APPEND requests and deletes; inline/segmented/sparse files, modes,
 ownership, hardlinks, symlinks and xattrs; named striped block devices with
 cross-stripe writes and zero holes; and S3 payloads, listings and metadata.

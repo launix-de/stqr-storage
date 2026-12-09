@@ -9,7 +9,7 @@ import (
 )
 
 func TestWholeRawReplacementRepacksPriorLayouts(t *testing.T) {
-	for _, layout := range []string{"append-shrink", "append-grow", "sparse", "direct-raw"} {
+	for _, layout := range []string{"append-shrink", "append-grow", "sparse"} {
 		t.Run(layout, func(t *testing.T) {
 			v, _ := memoryVolume(t, 4<<20)
 			defer v.Close()
@@ -26,23 +26,7 @@ func TestWholeRawReplacementRepacksPriorLayouts(t *testing.T) {
 				if _, err := testPutRange(v, k, 512<<10, []byte("tail"), Options{}); err != nil {
 					t.Fatal(err)
 				}
-			case "direct-raw":
-				raw := bytes.Repeat([]byte("d"), BlockSize)
-				h, err := v.Open(true)
-				if err != nil {
-					t.Fatal(err)
-				}
-				err = h.RestoreEncoded(k, Info{Length: uint64(len(raw)), Compression: Raw}, func(yield func(EncodedChunk) error) error {
-					return yield(EncodedChunk{Length: uint64(len(raw)), DecodedLength: uint32(len(raw)), Codec: Raw, RawCRC: checksum(raw), EncodedCRC: checksum(raw), Data: raw})
-				}, Options{ImportShadow: true})
-				h.Close()
-				if err != nil {
-					t.Fatal(err)
-				}
-				object, err := v.loadObject(k)
-				if err != nil || len(object.Spans) != 1 || !object.Spans[0].Direct {
-					t.Fatal("fixture is not direct RAW", object, err)
-				}
+
 			}
 			size := 6000
 			if layout == "append-shrink" {

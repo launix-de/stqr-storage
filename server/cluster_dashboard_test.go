@@ -37,7 +37,7 @@ func TestDashboardForceDisconnect(t *testing.T) {
 	defer cancel()
 	output, err := exec.CommandContext(ctx, node, "dashboard_force_test.mjs").CombinedOutput()
 	if err != nil {
-		t.Fatalf("exclusion dialog and codec: %v\n%s", err, output)
+		t.Fatalf("exclusion dialog and protocol: %v\n%s", err, output)
 	}
 }
 

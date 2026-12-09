@@ -562,9 +562,6 @@ func (r *rangeManager) destination(p rangePlan) (*volume.Volume, error) {
 			}
 		}
 	}
-	if p.Compression != bucketCodec(policy) {
-		return nil, errControlConflict
-	}
 	placementPolicy := policy
 	if !p.ReplicaRemove && d.DesiredPolicy != nil && (p.ReplicaAdd || p.ReplicaRelocate || p.ReplicaPromote) {
 		placementPolicy = *d.DesiredPolicy

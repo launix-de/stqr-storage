@@ -431,7 +431,7 @@ func TestStorageWarmupReplaysSourceFenceBeforeReads(t *testing.T) {
 		t.Fatal(err)
 	}
 	before.Addresses = append(before.Addresses, client.NodeAddress{Node: client.ID{0xee}, Addresses: []string{"http://127.0.0.1:1"}})
-	plan, err := planRangeMove(before, left, client.ID{0xee}, volume.ID{0xdd}, uint8(volume.HDD), volume.Raw, 1<<20)
+	plan, err := planRangeMove(before, left, client.ID{0xee}, volume.ID{0xdd}, uint8(volume.HDD), 1<<20)
 	if err != nil {
 		s.Close()
 		t.Fatal(err)

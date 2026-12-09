@@ -142,7 +142,7 @@ func TestTransactionReadBytesLayerPrecedence(t *testing.T) {
 			case "hot":
 				tx.pages[page] = data
 			case "spilled":
-				tx.spool = &encodedSpool{}
+				tx.spool = &spillSpool{}
 				if _, err = tx.spool.Write(data); err != nil {
 					t.Fatal(err)
 				}
@@ -201,7 +201,7 @@ func TestTransactionReadBytesFailuresAndFallback(t *testing.T) {
 				off = v.limit - 3
 				want = ErrCorrupt
 			case "spilled-short":
-				tx.spool = &encodedSpool{}
+				tx.spool = &spillSpool{}
 				tx.spilled = map[uint64]int64{off: PageSize}
 				want = io.EOF
 			case "accepted-closed":

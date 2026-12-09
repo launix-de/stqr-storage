@@ -2,7 +2,6 @@
 package server
 
 import (
-	"bytes"
 	"context"
 	"encoding/binary"
 	"math"
@@ -166,7 +165,6 @@ func TestPlacementEstimatesUseRAMWithoutIO(t *testing.T) {
 			if change {
 				goal := d.Policy
 				goal.Version++
-				goal.Compression = "gzip"
 				next.DesiredPolicy = &goal
 			}
 			before := v.IOStats()
@@ -185,7 +183,7 @@ func TestPlacementEstimatesUseRAMWithoutIO(t *testing.T) {
 	// Candidate costing also stays RAM-only: compiling a selected difference
 	// must not restart an unrelated receipt census on every failed admission.
 	before := v.IOStats()
-	cost, _, err := r.policyPlacementCost(p, p.Entries[0], client.ID{}, volume.ID{}, volume.Raw)
+	cost, _, err := r.policyPlacementCost(p, p.Entries[0], client.ID{}, volume.ID{})
 	if err != nil || cost == 0 || testStorageReadOps(v.IOStats()) != testStorageReadOps(before) {
 		t.Fatal("candidate costing touched storage", cost, err)
 	}
@@ -310,7 +308,7 @@ func TestPlacementPendingDiffUsesRAMWithoutIO(t *testing.T) {
 			t.Fatal("unavailable destination became executable")
 		}
 		retained := map[volume.ID]uint64{}
-		cost, count, err := r.policyPlacementCost(p, p.Entries[0], client.ID{9}, volume.ID{8}, volume.Raw, retained)
+		cost, count, err := r.policyPlacementCost(p, p.Entries[0], client.ID{9}, volume.ID{8}, retained)
 		if err != nil || cost == 0 || count != 1 || retained[v.Identity().VolumeID] == 0 {
 			t.Fatal("missing RAM cost", cost, count, err, retained)
 		}
@@ -323,51 +321,24 @@ func TestPlacementPendingDiffUsesRAMWithoutIO(t *testing.T) {
 		t.Fatal("pending difference read persistent metadata", before, after)
 	}
 	r.server.quotaUsage.Store(nil)
-	if cost, _, err := r.policyPlacementCost(p, p.Entries[0], client.ID{9}, volume.ID{8}, volume.Raw); err != nil || cost == 0 {
+	if cost, _, err := r.policyPlacementCost(p, p.Entries[0], client.ID{9}, volume.ID{8}); err != nil || cost == 0 {
 		t.Fatal("ignored maintained range counters", cost, err)
 	}
 	delete(r.server.volumes, v.Identity().VolumeID.String())
-	if _, _, err := r.policyPlacementCost(p, p.Entries[0], client.ID{9}, volume.ID{8}, volume.Raw); err == nil {
+	if _, _, err := r.policyPlacementCost(p, p.Entries[0], client.ID{9}, volume.ID{8}); err == nil {
 		t.Fatal("missing source fabricated as empty range")
 	}
 
 }
 
-// In-place codec conversion retains the destination's existing allocation but
+// A retained destination copy keeps its existing allocation but
 // still needs RAM-derived growth headroom before the transfer is attempted.
-func TestPlacementInPlaceCodecUsesRetainedAccounting(t *testing.T) {
-	r, v, _, p, d := placementInventoryFixture(t)
-	h, err := v.Open(true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = h.Put(volume.Key{Bucket: volume.ID(p.Bucket), Object: volume.ObjectID{1}}, bytes.Repeat([]byte("x"), 1<<20), volume.Options{Compression: volume.Codec(volume.Gzip), Accepted: true})
-	h.Close()
-	if err != nil {
-		t.Fatal(err)
-	}
-	d.Policy.Compression = "gzip"
-	r.server.bucketsByID[volume.ID(p.Bucket)].description = d
-	before := v.IOStats()
-	cost, count, err := r.policyPlacementCost(p, p.Entries[0], r.node, v.Identity().VolumeID, volume.Raw)
-	if err != nil || cost == 0 || count != 1 {
-		t.Fatal("retained codec expansion was free", cost, count, err)
-	}
-	same, _, err := r.policyPlacementCost(p, p.Entries[0], r.node, v.Identity().VolumeID, volume.Gzip)
-	if err != nil || same != 0 {
-		t.Fatal("unchanged retained copy was charged again", same, err)
-	}
-	if after := v.IOStats(); testStorageReadOps(after) != testStorageReadOps(before) || after.WriteOps != before.WriteOps || after.SyncOps != before.SyncOps {
-		t.Fatal("retained codec estimate touched storage", before, after)
-	}
-}
-
 func TestPlacementMissingSourceIsUnknownButKnownEmptyIsZero(t *testing.T) {
 	r, v, _, p, _ := placementInventoryFixture(t)
 	bad := p
 	bad.Entries = append([]client.RangeEntry(nil), p.Entries...)
 	bad.Entries[0].Locations = []client.Location{{Node: r.node, Volume: client.ID{99}}}
-	if _, _, err := r.policyPlacementCost(bad, bad.Entries[0], client.ID{9}, volume.ID{8}, volume.Raw); statusOf(err) != 503 {
+	if _, _, err := r.policyPlacementCost(bad, bad.Entries[0], client.ID{9}, volume.ID{8}); statusOf(err) != 503 {
 		t.Fatal("missing authoritative source fabricated as empty", err)
 	}
 	h, err := v.Open(true)
@@ -389,7 +360,7 @@ func TestPlacementMissingSourceIsUnknownButKnownEmptyIsZero(t *testing.T) {
 		}
 	}
 	before := v.IOStats()
-	cost, count, err := r.policyPlacementCost(p, p.Entries[0], client.ID{9}, volume.ID{8}, volume.Raw)
+	cost, count, err := r.policyPlacementCost(p, p.Entries[0], client.ID{9}, volume.ID{8})
 	if err != nil || cost != 0 || count != 0 {
 		t.Fatal("known complete snapshot omitted an empty bucket", cost, count, err)
 	}
@@ -405,13 +376,13 @@ func TestPlacementRangeCostBoundsAtCounterLimit(t *testing.T) {
 	// comes directly from volume aggregates, not a separately edited quota image.
 	before := v.IOStats()
 	retained := map[volume.ID]uint64{vid: math.MaxUint64}
-	cost := placementPolicyBudget(math.MaxUint64, math.MaxUint64, math.MaxUint64, false, volume.ID{8}, true, retained)
+	cost := placementPolicyBudget(math.MaxUint64, math.MaxUint64, false, volume.ID{8}, retained)
 	if cost != math.MaxUint64 {
 		t.Fatal("full-range arithmetic wrapped", cost)
 	}
-	retainedCost := placementPolicyBudget(math.MaxUint64, math.MaxUint64, math.MaxUint64, true, vid, true, retained)
-	if retainedCost != math.MaxUint64 {
-		t.Fatal("retained subtraction erased saturated codec growth", retainedCost)
+	retainedCost := placementPolicyBudget(math.MaxUint64, math.MaxUint64, true, vid, retained)
+	if retainedCost != 0 {
+		t.Fatal("retained allocation was charged twice", retainedCost)
 	}
 
 	var prior uint64

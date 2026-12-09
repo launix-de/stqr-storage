@@ -10,10 +10,6 @@ import (
 	"sync"
 )
 
-type encodedImportExtent struct {
-	span  dataSpan
-	owner *PayloadReservation
-}
 type importExtent struct {
 	offset uint64
 	data   *PayloadReservation
@@ -22,9 +18,6 @@ type importExtent struct {
 // ImportReservation stages only real sparse extents in their final native
 // allocations. It owns every child until Abort, even after successful adoption.
 type ImportReservation struct {
-	encoded        bool
-	encodedExtents []encodedImportExtent
-	arenaUsed      []uint64
 	requireShadow  bool
 	mu             sync.Mutex
 	v              *Volume
@@ -43,7 +36,7 @@ func (v *Volume) BeginImport(k Key, info Info, opts Options, guard *stripelock.G
 	if opts.prepare != nil && (opts.RequestID == (ID{}) || opts.prepare.Epoch == 0 || opts.prepare.Sequence == 0 || opts.prepare.SetHash == ([32]byte{})) {
 		return nil, ErrRange
 	}
-	if !info.Compression.valid() || info.Deleted && info.Length != 0 || opts.Compression != nil && *opts.Compression != info.Compression {
+	if info.Deleted && info.Length != 0 {
 		return nil, ErrRange
 	}
 	if guard != nil && !guard.Covers(stripelock.Object(k.Bucket, k.Object), true) {
@@ -64,10 +57,6 @@ func (v *Volume) BeginImport(k Key, info Info, opts Options, guard *stripelock.G
 		n := *opts.ExpectedLength
 		opts.ExpectedLength = &n
 	}
-	if opts.Compression != nil {
-		c := *opts.Compression
-		opts.Compression = &c
-	}
 	return &ImportReservation{v: v, key: k, info: info, opts: opts, credits: []*memorybudget.Credit{credit}, prefix: fingerprintCurrent(opSnapshot, k, 0, info.Length, opts, nil).Sum(nil)}, nil
 }
 func (r *ImportReservation) BeginExtent(offset, length uint64) (*PayloadReservation, error) {
@@ -79,7 +68,7 @@ func (r *ImportReservation) beginExtentGuarded(offset, length uint64, guard *str
 	if r.closed {
 		return nil, ErrClosed
 	}
-	if r.encoded || r.sealed || r.info.Deleted || length == 0 || offset > r.info.Length || length > r.info.Length-offset {
+	if r.sealed || r.info.Deleted || length == 0 || offset > r.info.Length || length > r.info.Length-offset {
 		return nil, ErrRange
 	}
 	if len(r.extents) > 0 {
@@ -99,7 +88,6 @@ func (r *ImportReservation) beginExtentGuarded(offset, length uint64, guard *str
 	opts.CreateOnly = false
 	opts.WholeObject = false
 	opts.prepare = nil
-	opts.Compression = Codec(r.info.Compression)
 	opts.Accepted = true
 	opts.DeferPayloadPreconditions = true
 	child, err := r.v.BeginPayload(r.key, PayloadPut, 0, length, opts, nil, guard)
@@ -128,7 +116,7 @@ func (r *ImportReservation) Seal() error {
 	if r.info.Deleted {
 		flags = 1
 	}
-	digest.Write([]byte{flags, byte(r.info.Compression)})
+	digest.Write([]byte{flags, 0})
 	credit, err := r.v.reserveControl(64 << 10)
 	if err != nil {
 		return err
@@ -137,28 +125,6 @@ func (r *ImportReservation) Seal() error {
 		defer credit.Release()
 	}
 	buffer := make([]byte, 64<<10)
-	if r.encoded {
-		for i, extent := range r.extents {
-			extent.data.mu.Lock()
-			extent.data.length = r.arenaUsed[i]
-			extent.data.sealed = true
-			extent.data.mu.Unlock()
-		}
-		for _, extent := range r.encodedExtents {
-			var header [16]byte
-			diskOrder.PutUint64(header[:], extent.span.Offset)
-			diskOrder.PutUint64(header[8:], extent.span.Length)
-			digest.Write(header[:])
-			if r.opts.RequestID != (ID{}) || r.opts.prepare != nil {
-				if _, err := io.CopyBuffer(digest, io.NewSectionReader(encodedImportReader{extent}, 0, int64(extent.span.Length)), buffer); err != nil {
-					return err
-				}
-			}
-		}
-		r.hash = digest
-		r.sealed = true
-		return nil
-	}
 	for _, extent := range r.extents {
 		if err := extent.data.Seal(); err != nil {
 			return err
@@ -194,18 +160,8 @@ func (r *ImportReservation) Source() ExtentSource {
 		}
 		r.readers++
 		extents := r.extents
-		encoded := r.encoded
-		encodedExtents := r.encodedExtents
 		r.mu.Unlock()
 		defer func() { r.mu.Lock(); r.readers--; r.releaseIfClosed(); r.mu.Unlock() }()
-		if encoded {
-			for _, extent := range encodedExtents {
-				if err := yield(extent.span.Offset, io.NewSectionReader(encodedImportReader{extent}, 0, int64(extent.span.Length)), extent.span.Length); err != nil {
-					return err
-				}
-			}
-			return nil
-		}
 		for _, extent := range extents {
 			if err := yield(extent.offset, io.NewSectionReader(extent.data, 0, int64(extent.data.length)), extent.data.length); err != nil {
 				return err
@@ -232,8 +188,6 @@ func (r *ImportReservation) releaseIfClosed() {
 		extent.data.Abort()
 	}
 	r.extents = nil
-	r.encodedExtents = nil
-	r.arenaUsed = nil
 	for _, credit := range r.credits {
 		if credit != nil {
 			credit.Release()
@@ -338,121 +292,4 @@ func (h *Handle) restoreWithImport(k Key, info Info, source ExtentSource, opts O
 		return struct{}{}, run()
 	})
 	return err
-}
-
-// AddEncoded preserves one verified native compression chunk. Only its stored
-// bytes are reserved; logical holes and skipped bytes consume no extra space.
-func (r *ImportReservation) AddEncoded(c EncodedChunk) error { return r.addEncodedGuarded(c, nil) }
-func (r *ImportReservation) addEncodedGuarded(c EncodedChunk, guard *stripelock.Guard) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.closed {
-		return ErrClosed
-	}
-	if r.sealed || !r.encoded && len(r.extents) > 0 {
-		return ErrPrecondition
-	}
-	if r.info.Deleted || c.Length == 0 || c.Offset > r.info.Length || c.Length > r.info.Length-c.Offset || c.DecodedLength == 0 || c.DecodedLength > BlockSize || c.Skip > uint64(c.DecodedLength) || c.Length > uint64(c.DecodedLength)-c.Skip || !c.Codec.valid() || c.Codec != Raw && c.Codec != r.info.Compression || len(c.Data) == 0 || len(c.Data) > BlockSize || checksum(c.Data) != c.EncodedCRC {
-		return ErrCorrupt
-	}
-	if len(r.encodedExtents) > 0 {
-		last := r.encodedExtents[len(r.encodedExtents)-1].span
-		if c.Offset < last.Offset+last.Length {
-			return ErrRange
-		}
-	}
-	scratch, err := r.v.reserveControl(uint64(c.DecodedLength)*4 + (1 << 20))
-	if err != nil {
-		return err
-	}
-	if scratch != nil {
-		defer scratch.Release()
-	}
-	raw, err := decompressBlock(c.Codec, c.Data, c.DecodedLength)
-	if err != nil {
-		return err
-	}
-	if checksum(raw) != c.RawCRC {
-		return ErrCorrupt
-	}
-	metadata, err := r.v.reserveControl(512)
-	if err != nil {
-		return err
-	}
-	success := false
-	defer func() {
-		if !success && metadata != nil {
-			metadata.Release()
-		}
-	}()
-	n := uint64(len(c.Data))
-	i := len(r.extents) - 1
-	if i < 0 || r.extents[i].data.region.n-r.arenaUsed[i] < n {
-		opts := r.opts
-		opts.RequestID = ID{}
-		opts.ExpectedLength = nil
-		opts.Compare = nil
-		opts.CreateOnly = false
-		opts.WholeObject = false
-		opts.prepare = nil
-		opts.Compression = Codec(Raw)
-		opts.Accepted = true
-		opts.DeferPayloadPreconditions = true
-		size := max(n, uint64(64<<10))
-		child, err := r.v.BeginPayload(r.key, PayloadPut, 0, size, opts, nil, guard)
-		if err == ErrFull && size != n {
-			child, err = r.v.BeginPayload(r.key, PayloadPut, 0, n, opts, nil, guard)
-		}
-		if err != nil {
-			return err
-		}
-		child.importOwner = r
-		r.extents = append(r.extents, importExtent{data: child})
-		r.arenaUsed = append(r.arenaUsed, 0)
-		i++
-	}
-	child := r.extents[i].data
-	used := r.arenaUsed[i]
-	if _, err = child.WriteAt(c.Data, int64(used)); err != nil {
-		return err
-	}
-	span := dataSpan{Offset: c.Offset, Length: c.Length, Skip: c.Skip, Location: child.region.off + used, Stored: n, Capacity: n, Codec: c.Codec, CRC: c.RawCRC, Checksums: uint64(c.DecodedLength)<<32 | uint64(c.EncodedCRC), Direct: true}
-	child.mu.Lock()
-	child.spans = append(child.spans, span)
-	child.mu.Unlock()
-	r.arenaUsed[i] += n
-	r.encoded = true
-	r.encodedExtents = append(r.encodedExtents, encodedImportExtent{span, child})
-	r.credits = append(r.credits, metadata)
-	success = true
-	return nil
-}
-
-type encodedImportReader struct{ extent encodedImportExtent }
-
-func (s encodedImportReader) ReadAt(dst []byte, off int64) (int, error) {
-	if off < 0 {
-		return 0, ErrRange
-	}
-	span := s.extent.span
-	if uint64(off) >= span.Length {
-		return 0, io.EOF
-	}
-	n := min(uint64(len(dst)), span.Length-uint64(off))
-	owner := s.extent.owner
-	owner.mu.Lock()
-	defer owner.mu.Unlock()
-	if owner.closed {
-		return 0, ErrClosed
-	}
-	shadow := &Volume{dev: &meteredIO{VolumeIO: reservedReadIO{VolumeIO: owner.v.dev, r: owner}}, limit: owner.limit}
-	shadow.memoryBudget.Store(owner.budget)
-	span.Offset = 0
-	if _, err := shadow.readObjectViewAt(&object{Info: Info{Length: span.Length}, Spans: []dataSpan{span}}, dst[:n], uint64(off)); err != nil {
-		return 0, err
-	}
-	if n < uint64(len(dst)) {
-		return int(n), io.EOF
-	}
-	return int(n), nil
 }

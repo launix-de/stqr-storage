@@ -29,7 +29,7 @@ func TestRangeExecutionSharesWorkerWithForegroundHelper(t *testing.T) {
 		t.Fatal(err)
 	}
 	before, _ := s.routingPatch(bucket.ID(), object)
-	pin, err := planRangeMove(before, before.Entries[0], s.scopes.node, a.Identity().VolumeID, uint8(volume.HDD), volume.Raw, 1<<20)
+	pin, err := planRangeMove(before, before.Entries[0], s.scopes.node, a.Identity().VolumeID, uint8(volume.HDD), 1<<20)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -40,7 +40,7 @@ func TestRangeExecutionSharesWorkerWithForegroundHelper(t *testing.T) {
 		t.Fatal("helper invented an unplanned move", helped, err)
 	}
 	before, _ = s.routingPatch(bucket.ID(), object)
-	p, err := planRangeMove(before, before.Entries[0], s.scopes.node, b.Identity().VolumeID, uint8(volume.HDD), volume.Raw, 1<<20)
+	p, err := planRangeMove(before, before.Entries[0], s.scopes.node, b.Identity().VolumeID, uint8(volume.HDD), 1<<20)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -175,7 +175,7 @@ func testRangeCapacityHelperRetry(t *testing.T, alreadyAborted bool) {
 		t.Fatal(err)
 	}
 	before, _ := s.routingPatch(bucket.ID(), object)
-	pin, err := planRangeMove(before, before.Entries[0], s.scopes.node, a.Identity().VolumeID, uint8(volume.HDD), volume.Raw, 1<<20)
+	pin, err := planRangeMove(before, before.Entries[0], s.scopes.node, a.Identity().VolumeID, uint8(volume.HDD), 1<<20)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -185,7 +185,7 @@ func testRangeCapacityHelperRetry(t *testing.T, alreadyAborted bool) {
 	before, _ = s.routingPatch(bucket.ID(), object)
 	source := a.Identity().VolumeID
 	target := b
-	p, err := planRangeMove(before, before.Entries[0], s.scopes.node, target.Identity().VolumeID, uint8(volume.HDD), volume.Raw, 1<<20)
+	p, err := planRangeMove(before, before.Entries[0], s.scopes.node, target.Identity().VolumeID, uint8(volume.HDD), 1<<20)
 	if err != nil {
 		t.Fatal(err)
 	}

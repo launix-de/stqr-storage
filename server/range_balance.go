@@ -244,7 +244,7 @@ func (r *rangeManager) planLazyCapacity(d BucketDescription, before client.MapPa
 		if cost > budget || released == 0 {
 			continue
 		}
-		plan, e := planRangeMove(before, moving, destination.node, volume.ID(destination.volume.ID), destination.volume.Class, bucketCodec(d.Policy), cost)
+		plan, e := planRangeMove(before, moving, destination.node, volume.ID(destination.volume.ID), destination.volume.Class, cost)
 		candidate := capacityMove{plan: plan, relief: min(need, released)}
 		if e == nil && (!known || candidate.betterThan(best)) {
 			best, known = candidate, true

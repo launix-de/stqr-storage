@@ -13,7 +13,7 @@ import (
 	"github.com/launix-de/stqr-storage/client"
 )
 
-func TestDashboardRecoveryCodec(t *testing.T) {
+func TestDashboardRecoveryProtocol(t *testing.T) {
 	node, err := exec.LookPath("node")
 	if err != nil {
 		t.Skip("node is not installed")
@@ -22,7 +22,7 @@ func TestDashboardRecoveryCodec(t *testing.T) {
 	defer cancel()
 	output, err := exec.CommandContext(ctx, node, "dashboard_recovery_test.mjs").CombinedOutput()
 	if err != nil {
-		t.Fatalf("recovery codec: %v\n%s", err, output)
+		t.Fatalf("recovery protocol: %v\n%s", err, output)
 	}
 }
 

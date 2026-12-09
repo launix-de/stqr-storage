@@ -50,7 +50,7 @@ func TestDaemonRAMHandoffCrashRecovery(t *testing.T) {
 					destination = v.store
 				}
 			}
-			p, err := planRangeMove(before, before.Entries[0], target.node.control.ledger.node, destination.Identity().VolumeID, uint8(volume.RAM), volume.Raw, 2<<20)
+			p, err := planRangeMove(before, before.Entries[0], target.node.control.ledger.node, destination.Identity().VolumeID, uint8(volume.RAM), 2<<20)
 			if err != nil {
 				t.Fatal(err)
 			}

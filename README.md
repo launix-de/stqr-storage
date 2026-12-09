@@ -156,8 +156,8 @@ those owners and migrates ranges as capacity and placement requirements change.
 | --- | --- |
 | Cluster | Membership and shared administration, client routing, capacity-driven range splits and migration, recovery of interrupted handoffs, volume/node drain and adoption of rescued data volumes |
 | Object API | `Get`, `Put`, ranged access, atomic `Append`, `Trunc`, `Delete`, `Stat`, whole-object and ranged CAS, streaming transfers and retry deduplication |
-| Storage | File and Linux raw-device volumes, volatile RAM volumes, checksums, crash recovery, grow/rescan, compaction/scrub and raw/gzip/LZ4/xz storage |
-| Placement | Central PG storage/compression/replication policies, node/volume filters, capacity distribution and migration for policy changes |
+| Storage | File and Linux raw-device volumes, volatile RAM volumes, checksums, crash recovery, grow/rescan, compaction and scrub |
+| Placement | Central PG storage/replication policies, node/volume filters, capacity distribution and migration for policy changes |
 | Dashboard | Users, grants, S3 keys, quotas/guarantees, PG editing, node/volume management and live statistics; searchable bucket/user lists with endless scrolling |
 | Go client | Authenticated, bucket-bound connections, direct routing to range owners, reconnects and request IDs for retry deduplication |
 | C client | Native static/shared library, object operations, subscriptions and Sync; range-owner redirects including streamed mutations |
@@ -171,8 +171,7 @@ those owners and migrates ranges as capacity and placement requirements change.
 
 Placement groups share a storage policy across any number of buckets. A bucket
 keeps its own name, access grants and quotas, while its PG controls storage class,
-compression, replica count and eligible nodes/volumes. Node-specific volume
-filters can allow all volumes, blacklist selected volumes or whitelist selected
+replica count and eligible nodes/volumes. Node-specific volume filters can allow all volumes, blacklist selected volumes or whitelist selected
 volumes. Adding a volume can also add it to chosen PG lists. Policy changes
 remain pending where required nodes are offline; their existing placement is
 preserved. See [central PG policies](docs/server.md#central-placement-group-storage-policies).
@@ -182,8 +181,8 @@ PG settings select a fixed replica count or EVERYWHERE within the PG's node
 mask. Writes require ALL copies; a missing required node never silently reduces
 durability. Prepared writes stay invisible, retries retain their original result,
 and reads can use a committed replica while the primary is offline. Independent
-buckets remain available. Online replica additions, count reductions and codec
-changes preserve object bytes and retry receipts. Logical quotas count data once;
+buckets remain available. Online replica additions, count reductions and
+placement changes preserve object bytes and retry receipts. Logical quotas count data once;
 physical quotas include every required copy and staging allocation. PG mask
 changes and drains can relocate existing disk replica sets, including a fenced
 handoff of the primary role. Replacing a node temporarily adds a required copy

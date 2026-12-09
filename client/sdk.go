@@ -155,7 +155,7 @@ func (c *Client) connectEndpointOnce(ctx context.Context, endpoint string) (*obj
 	}
 	headers.Set(FormatHeader, c.format)
 	headers.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(c.username+":"+c.password)))
-	dialer := websocket.Dialer{Subprotocols: []string{"stqr.v2"}, EnableCompression: false, HandshakeTimeout: 0}
+	dialer := websocket.Dialer{Subprotocols: []string{"stqr.v2"}, HandshakeTimeout: 0}
 	var stopSocket func() bool
 	defer func() {
 		if stopSocket != nil {

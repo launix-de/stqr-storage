@@ -37,7 +37,7 @@ func TestDaemonFiniteQuotaAcrossOwnersAndRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	vid, _ := parseID(v.VolumeID)
-	plan, err := planRangeMove(before, right, target.node.control.ledger.node, vid, uint8(volume.HDD), volume.Raw, 0)
+	plan, err := planRangeMove(before, right, target.node.control.ledger.node, vid, uint8(volume.HDD), 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -191,7 +191,7 @@ func TestDaemonQuotaMovesLiveBytesAndChangesLimits(t *testing.T) {
 		t.Fatal(err)
 	}
 	vid, _ := parseID(v.VolumeID)
-	plan, err := planRangeMove(before, right, target.node.control.ledger.node, vid, uint8(volume.HDD), volume.Raw, 1<<20)
+	plan, err := planRangeMove(before, right, target.node.control.ledger.node, vid, uint8(volume.HDD), 1<<20)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -267,7 +267,7 @@ func testReusableQuotaBudget(t *testing.T, limit, minimum uint64) {
 		t.Fatal(err)
 	}
 	vid, _ := parseID(v.VolumeID)
-	plan, err := planRangeMove(before, right, target.node.control.ledger.node, vid, uint8(volume.HDD), volume.Raw, 0)
+	plan, err := planRangeMove(before, right, target.node.control.ledger.node, vid, uint8(volume.HDD), 0)
 	if err != nil {
 		t.Fatal(err)
 	}

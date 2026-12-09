@@ -95,7 +95,7 @@ static struct buf response(stqr_id id, const char *payload,unsigned opcode)
     size_t n=strlen(payload); assert(!sq_hash(256, payload, n, digest));
     number(&m,1,1); number(&m,2,1); number(&m,opcode,2); put(&m,id.bytes,16);
     varint(&m,200); varint(&headers,0); blob(&m,headers.p,headers.n);
-    number(&m,n,8); number(&m,0,1); number(&m,0,4); put(&m,runtime,16); number(&m,0,1); number(&m,0,2);
+    number(&m,n,8); number(&m,0,1); number(&m,0,4); put(&m,runtime,16); number(&m,0,2);
     if(opcode==0x100){number(&m,0,1); number(&m,n,8); put(&m,digest,32); blob(&m,payload,n);}
     assert(!m.err && m.n < 126); number(&frame,0x82,1); number(&frame,m.n,1); put(&frame,m.p,m.n);
     drop(&m); drop(&headers); return frame;

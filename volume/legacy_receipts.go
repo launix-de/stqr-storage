@@ -53,11 +53,7 @@ func fingerprint(op uint8, k Key, offset, length uint64, opts Options, expected 
 		flags |= 2
 	}
 	legacy.Write([]byte{flags})
-	if opts.Compression == nil {
-		legacy.Write([]byte{0})
-	} else {
-		legacy.Write([]byte{1, byte(*opts.Compression)})
-	}
+	legacy.Write([]byte{0}) // Deprecated request option byte.
 	binary.LittleEndian.PutUint64(b[:], uint64(len(expected)))
 	legacy.Write(b[:])
 	legacy.Write(expected)

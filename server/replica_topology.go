@@ -220,12 +220,12 @@ func (r *rangeManager) planReplicaRemove(d BucketDescription) (rangePlan, bool) 
 		next := entry
 		next.OwnerEpoch++
 		next.Locations = append(append([]client.Location(nil), entry.Locations[:index]...), entry.Locations[index+1:]...)
-		if goal.Compression == d.Policy.Compression && r.server.replicaSetSatisfies(goal, next.Locations) {
+		if r.server.replicaSetSatisfies(goal, next.Locations) {
 			next.PolicyVersion = goal.Version
 		}
 		after := before
 		after.Entries = []client.RangeEntry{next}
-		p := rangePlan{Attempt: client.NewRequestID(), Before: before, After: after, Source: r.node, Target: removed.Node, Volume: volume.ID(removed.Volume), Moving: entry, Compression: bucketCodec(d.Policy), ReplicaRemove: true}
+		p := rangePlan{Attempt: client.NewRequestID(), Before: before, After: after, Source: r.node, Target: removed.Node, Volume: volume.ID(removed.Volume), Moving: entry, ReplicaRemove: true}
 		if p.validate() == nil {
 			return p, true
 		}

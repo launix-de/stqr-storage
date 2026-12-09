@@ -67,7 +67,7 @@ func TestRangeSnapshotPublicationRetriesPostOpenMetadataCollision(t *testing.T) 
 			unblock := func() { resumeOnce.Do(func() { close(resume) }) }
 			defer unblock()
 			request := volume.ID(client.NewRequestID())
-			record := volume.RequestRecord{ID: request, Key: key, Fingerprint: [32]byte{1}, Result: volume.Result{Info: volume.Info{Length: 1, Compression: volume.Raw}}}
+			record := volume.RequestRecord{ID: request, Key: key, Fingerprint: [32]byte{1}, Result: volume.Result{Info: volume.Info{Length: 1}}}
 			firstAttempt := make(chan error, 1)
 			var calls atomic.Int32
 			done := make(chan error, 1)
@@ -241,7 +241,7 @@ func TestRangeSnapshotPublicationPreservesUncertainOutcome(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	request := volume.ID(client.NewRequestID())
-	record := volume.RequestRecord{ID: request, Key: key, Result: volume.Result{Info: volume.Info{Compression: volume.Raw}}}
+	record := volume.RequestRecord{ID: request, Key: key, Result: volume.Result{Info: volume.Info{}}}
 	var retry objectAdmissionRetry
 	a, err := acquireObjectAdmission(ctx, b, principal{cowInternal: true}, key.Object, request, true, &retry)
 	if err != nil {

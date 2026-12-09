@@ -6,7 +6,7 @@ const ZERO = '0'.repeat(32),
   BUCKET = '1'.repeat(32),
   OID = '2'.repeat(64),
   ID = '3'.repeat(32);
-const info = (w, n) => w.u64(n).bool(false).u32(0).id(ZERO).u8(0).u16(1);
+const info = (w, n) => w.u64(n).bool(false).u32(0).id(ZERO).u16(1);
 class Socket extends EventTarget {
   constructor() {
     super();

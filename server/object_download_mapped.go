@@ -100,7 +100,7 @@ func (ws *wsSession) writeMappedObject(ctx context.Context, m client.Message, p 
 	if n > inlineObjectDownload {
 		return false, 0, nil
 	}
-	// Include codec scratch and the bounded partial-send suffix before any
+	// Include the bounded partial-send suffix before any
 	// capture/allocation. Under pressure dispatch may select the bounded owned
 	// path instead; the zero-copy optimization is never a reason to fail a GET.
 	credit, ok := ws.reserveMemory(3*n + objectDownloadHeader + (64 << 10))

@@ -372,7 +372,7 @@ func TestAuthorityFenceSourceInvalidationCannotBeAbortedWhilePending(t *testing.
 	if !ok {
 		t.Fatal("source map missing")
 	}
-	plan, err := planRangeMove(before, before.Entries[0], target.node.control.ledger.node, dst.Identity().VolumeID, uint8(volume.HDD), volume.Raw, 1<<20)
+	plan, err := planRangeMove(before, before.Entries[0], target.node.control.ledger.node, dst.Identity().VolumeID, uint8(volume.HDD), 1<<20)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -94,9 +94,8 @@ unchanged; the on-disk format version is unchanged.
 
 `Handle.WithReadView(key, offset, length, callback)` lends read-only `ReadSegment`
 values for the callback's duration. `Data == nil` represents `Length` sparse zero
-bytes. RAW bytes borrow mapped or native RAM pages; compressed chunks may use
-bounded decoded buffers. `Borrowed` distinguishes those cases. Slices must never
-be modified or retained after the callback, and callbacks must not reenter the
+bytes. Payload bytes borrow mapped or native RAM pages. `Borrowed` indicates
+whether a view borrows backing storage. Slices must never be modified or retained after the callback, and callbacks must not reenter the
 handle/volume. A range is clipped at EOF and bounded by `MaxBufferedRead`.
 `ReadView.WriteTo` sends its segments without a second payload copy; `CopyTo`
 streams larger ranges through bounded views. `Get`/`GetRange` retain owned-copy
@@ -135,7 +134,7 @@ before process exit: `defer h.Close()` is part of the caller's contract.
 - Both handle modes: `Stat`, `Get`, `GetRange`, `ReadAt`, `WithReadView`, `CopyTo`, `Extents`, `ScanObjects`,
   hash-ordered `Scan`, `OperationStatus`, `ScanRequests`, `Close`.
 - Write handles additionally: `Put`, `PutReader`, `PutRange`, `PutRangeReader`,
-  `Append`, `AppendReader`, `Trunc`, `Delete`, `CAS`, `Recompress`, `Restore`,
+  `Append`, `AppendReader`, `Trunc`, `Delete`, `CAS`, `Restore`,
   `Repair`, `RestoreRequest`, `ForgetRequest`, `SyncThrough`. The flush barrier
   also needs a write handle because a failed sync fences the volume.
 - Volume management and maintenance, called outside handle sessions: `Open`,
@@ -155,7 +154,7 @@ reader-based writes support larger objects without whole-object payload buffers.
 allocation. CAS compares up to 1 MiB of actual previous bytes under the volume write lock.
 Whole-object CAS also checks the exact length; ranged CAS patches in place.
 Optional length and byte predicates share that lock with PUT and DELETE. There
-are no object-content counters. `Recompress` preserves the logical bytes.
+are no object-content counters.
 
 `Import` atomically installs a complete export in an empty destination.
 `Restore` installs one object in an already populated target;
@@ -211,15 +210,10 @@ an existing tail for small writes. Only the changed descriptor/list block and
 tail page are updated; the full directory/list is not copied per append. A full
 PUT replaces the segment representation again and releases the old arenas/list.
 
-For complete PUT, compression chunks (up to 1 MiB) are positions **inside**
-the one allocation. Raw 1-MiB PUTs are one uninterrupted payload
-range, with their checksum in the descriptor. Larger raw PUTs have a separate
-small checksum array. Compressed containers hold a compact chunk table so
-ranged reads need only decode affected chunks. Incompressible chunks use raw
-encoding. Hot APPEND arenas store raw bytes for efficient small updates; explicit
-recompression can compress them without changing the logical object bytes.
-Compression staging uses at most 4 MiB of RAM before spilling transient encoded
-input to a temporary file. Committed data always lives in the volume.
+For complete PUT, raw payload occupies one allocation. A 1-MiB PUT keeps
+its checksum in the descriptor; larger PUTs use a separate checksum array.
+APPEND arenas keep raw bytes for efficient small updates. Committed data lives
+in the volume.
 
 ### In-place ranged updates
 
@@ -229,29 +223,18 @@ the affected checksums and object/request metadata enter redo. RAW checksums
 cover at most 1 MiB, so a partial update verifies/recalculates that bounded block;
 it does not read the whole native object or rewrite its untouched bytes.
 
-On the first partial write to a packed compressed span, the chunk table is
-replaced by individually owned chunk descriptors. Unchanged encoded chunks
-remain at exactly their old addresses; table bytes/padding are returned to the
-free tree. Only affected chunks are decoded/reencoded. If their encoded result
-fits, it overwrites in place and frees any unused tail. Growth relocates only
-that chunk. A subsequent full PUT restores the compact contiguous layout.
-
-A 64-byte span uses byte 61 as the standalone-chunk flag (0 legacy packed/raw,
-1 standalone; bytes 62–63 remain zero). For standalone chunks, `Checksums` holds
-decoded length in its high u32 and encoded CRC32C in its low u32, rather than a
-checksum-array pointer. `CRC` remains the decoded checksum, `Skip` the visible
-logical offset. Existing format-2 objects remain readable; older pre-release
-binaries do not understand the standalone representation and must not be used
-to downgrade modified volumes.
+Partial writes retain unaffected payload spans and update only addressed
+pages and their checksums. Existing format-2 raw objects remain readable.
+Deprecated bytes in object and span records remain reserved at zero.
 
 Large ranged writes spill dirty page images and redo assembly after about
 4 MiB to temporary files. Recovery validates the complete journal digest before
 applying any image and also uses bounded payload buffers. A large atomic range
 still needs transient on-volume journal space for its changed pages, not a second
 copy of the whole object. Read handles and the private write lock provide local
-isolation; no historical payload versions are retained for readers. Full PUT reuses independent allocations of the same codec, retaining fitting
-encoded chunks and relocating only chunks that grow. TRUNC trims or extends the
-logical extents. Replicated publication uses the same in-place path after its
+isolation; no historical payload versions are retained for readers. Full PUT
+reuses fitting allocations and relocates only data that grows. TRUNC trims or
+extends the logical extents. Replicated publication uses the same in-place path after its
 durable ALL decision; private staging is not retained object history.
 
 ### Page-sized B+-trees
@@ -319,11 +302,11 @@ The bucket UI selects a typical object-size range instead of asking an admin
 for a metadata percentage. `EstimatePutOverheadPPM` budgets packed descriptors,
 one retained request per PUT, half-full index leaves, free-tree entries and
 amortized inner nodes. The already withheld roots/WAL scratch are not charged
-again. Compression savings and repeated-request/update history are not guessed.
+again. Repeated-request/update history is not guessed.
 These are workload estimates, not guaranteed fill ratios.
 
 Tests cover 0–5-byte packing, contiguous multi-MiB PUTs, PUT/APPEND transitions,
-tail reuse, sparse ranges, codecs, bounded caches, B+-tree splits/merges, exact
+tail reuse, sparse ranges, bounded caches, B+-tree splits/merges, exact
 free-space accounting, growth/shrink, overlapping defrag and crashes at individual
 writes/syncs. Hardware power-loss behavior and benchmarks still need separate
 measurement. There is intentionally no README or performance claim yet.

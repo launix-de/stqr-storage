@@ -11,8 +11,8 @@ import (
 // bytes only. Readers keep using the old index while payload is being streamed.
 // Publication/WAL application reacquires the exclusive lock. A private I/O view
 // keeps an ambiguous I/O failure from racing readers' check of v.failed.
-func (v *Volume) stageReplicaPayload(t *transaction, pieces []payloadPiece, codec Compression) (spans []dataSpan, err error) {
-	return v.stageReplicaData(t, func() ([]dataSpan, error) { return t.storePacked(pieces, codec) })
+func (v *Volume) stageReplicaPayload(t *transaction, pieces []payloadPiece) (spans []dataSpan, err error) {
+	return v.stageReplicaData(t, func() ([]dataSpan, error) { return t.storePacked(pieces) })
 }
 
 func (v *Volume) stageReplicaAppend(t *transaction, old *object, offset, length uint64, src io.Reader) ([]dataSpan, error) {
@@ -26,7 +26,7 @@ func (v *Volume) stageReplicaAppend(t *transaction, old *object, offset, length 
 		}
 		if len(o.Spans) > 0 {
 			last := o.Spans[len(o.Spans)-1]
-			if !v.readPins.any() && !last.Direct && last.Codec == Raw && last.Skip == 0 && last.Length == last.Stored && last.Capacity <= BlockSize && last.Checksums == 0 && last.Offset+last.Length == offset && length <= last.Capacity-last.Stored {
+			if !v.readPins.any() && !last.Direct && last.Skip == 0 && last.Length == last.Stored && last.Capacity <= BlockSize && last.Checksums == 0 && last.Offset+last.Length == offset && length <= last.Capacity-last.Stored {
 				// Only unused bytes beyond the visible CRC prefix are written. The
 				// new prefix CRC lives in the private descriptor, not a shared table.
 				if err := t.appendPayload(o, offset, src, length); err != nil {
@@ -170,14 +170,6 @@ func (v *Volume) retainSpans(old *object, limit, cutStart, cutEnd uint64) ([]dat
 	var out []dataSpan
 	for _, original := range old.Spans {
 		spans := []dataSpan{original}
-		intersects := cutStart < cutEnd && original.Offset < cutEnd && cutStart < original.Offset+original.Length
-		if !original.Direct && original.Codec != Raw && (intersects || original.Offset < limit && limit < original.Offset+original.Length) {
-			var err error
-			spans, err = v.packedChunkReferences(original)
-			if err != nil {
-				return nil, err
-			}
-		}
 		for _, s := range spans {
 			start, end := s.Offset, min(s.Offset+s.Length, limit)
 			if start >= end {
@@ -200,48 +192,6 @@ func (v *Volume) retainSpans(old *object, limit, cutStart, cutEnd uint64) ([]dat
 				retain(start, end)
 			}
 		}
-	}
-	return out, nil
-}
-
-// Read-only counterpart of unpackChunks: the old packed header and padding
-// remain allocated until publication retires the old descriptor. Direct chunk
-// references can then retain just the unchanged encoded bytes.
-func (v *Volume) packedChunkReferences(s dataSpan) ([]dataSpan, error) {
-	if s.Direct {
-		return []dataSpan{s}, nil
-	}
-	var head [8]byte
-	if s.Stored < 8 {
-		return nil, ErrCorrupt
-	}
-	if err := v.readBytes(head[:], s.Location); err != nil {
-		return nil, err
-	}
-	count := diskOrder.Uint64(head[:])
-	if s.Skip != 0 || count == 0 || count > (s.Stored-8)/32 || count != (s.Length+BlockSize-1)/BlockSize {
-		return nil, ErrCorrupt
-	}
-	if count > (^uint64(0)-512)/160 {
-		return nil, ErrCorrupt
-	}
-	if err := v.metadataLease.reserve(count*160 + 512); err != nil {
-		return nil, err
-	}
-	previous := uint64(8) + count*32
-	var out []dataSpan
-	for i := uint64(0); i < count; i++ {
-		var b [32]byte
-		if err := v.readBytes(b[:], s.Location+8+i*32); err != nil {
-			return nil, err
-		}
-		off, n, decoded := diskOrder.Uint64(b[:]), uint64(diskOrder.Uint32(b[8:])), uint64(diskOrder.Uint32(b[12:]))
-		codec := Compression(b[24])
-		if off < previous || off > s.Stored || n == 0 || n > s.Stored-off || n > BlockSize || decoded != min(uint64(BlockSize), s.Length-i*BlockSize) || !codec.valid() {
-			return nil, ErrCorrupt
-		}
-		out = append(out, dataSpan{Offset: s.Offset + i*BlockSize, Length: decoded, Location: s.Location + off, Stored: n, Capacity: n, Codec: codec, CRC: diskOrder.Uint32(b[16:]), Checksums: decoded<<32 | uint64(diskOrder.Uint32(b[20:])), Direct: true})
-		previous = off + n
 	}
 	return out, nil
 }

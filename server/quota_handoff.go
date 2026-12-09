@@ -35,7 +35,7 @@ func (r *rangeManager) physicalFootprint(p rangePlan) (uint64, error) {
 
 // The incoming copy is fenced operating space until COMMIT. Before READY, its
 // future owner must cover all current physical usage with existing credits plus
-// exactly the source debit carried in BOTH durable READYs. Compression/layout
+// exactly the source debit carried in BOTH durable READYs. Layout
 // expansion can require additional ordinary credit transfers, never new quota.
 func (r *rangeManager) checkPhysicalActivation(t *rangeTxn, transferred uint64) error {
 	s := r.server

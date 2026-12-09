@@ -47,7 +47,9 @@ func (r *rangeManager) objectMemo(plan [32]byte, key volume.Key) (rangeObjectMem
 	got := d.Take(32)
 	memo := rangeObjectMemo{}
 	memo.Key, memo.Info = decodeRangeInfo(&d)
-	memo.Codec = volume.Compression(d.U8())
+	if d.U8() != 0 { // Deprecated journal byte.
+		d.Err = client.ErrProtocol
+	}
 	copy(memo.Digest[:], d.Take(32))
 	if d.Done() != nil || string(got) != string(plan[:]) || memo.Key != key || memo.Digest == ([32]byte{}) {
 		return rangeObjectMemo{}, false, volume.ErrCorrupt
@@ -59,7 +61,7 @@ func (r *rangeManager) storeObjectMemo(plan [32]byte, memo rangeObjectMemo) erro
 	e := client.Encoder{}
 	e.B = append(e.B, plan[:]...)
 	encodeRangeInfo(&e, memo.Key, memo.Info)
-	e.U8(uint8(memo.Codec))
+	e.U8(0) // Deprecated journal byte.
 	e.B = append(e.B, memo.Digest[:]...)
 	return r.journal.writeObject(rangeMemoKey(plan, memo.Key.Object), e.B)
 }

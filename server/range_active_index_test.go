@@ -15,7 +15,7 @@ func activeIndexPlan(t testing.TB) rangePlan {
 	t.Helper()
 	entry := client.RangeEntry{PolicyVersion: 1, OwnerEpoch: 1, Locations: []client.Location{{Node: client.ID{1}, Volume: client.ID{4}, Class: uint8(volume.HDD)}}}
 	before := client.MapPatch{Membership: 1, Generation: 1, Revision: 1, Bucket: client.ID{3}, ToEnd: true, Entries: []client.RangeEntry{entry}, Addresses: []client.NodeAddress{{Node: client.ID{1}, Addresses: []string{"http://127.0.0.1:7419"}}, {Node: client.ID{2}, Addresses: []string{"http://127.0.0.1:7420"}}}}
-	plan, err := planRangeMove(before, entry, client.ID{2}, volume.ID{5}, uint8(volume.HDD), volume.Raw, 1<<20)
+	plan, err := planRangeMove(before, entry, client.ID{2}, volume.ID{5}, uint8(volume.HDD), 1<<20)
 	if err != nil {
 		t.Fatal(err)
 	}

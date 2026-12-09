@@ -177,11 +177,7 @@ func fingerprintCurrent(op uint8, k Key, offset, length uint64, opts Options, ex
 		flags |= 2
 	}
 	h.Write([]byte{flags})
-	if opts.Compression == nil {
-		h.Write([]byte{0})
-	} else {
-		h.Write([]byte{1, byte(*opts.Compression)})
-	}
+	h.Write([]byte{0}) // Deprecated request option byte.
 	binary.LittleEndian.PutUint64(b[:], uint64(len(expected)))
 	h.Write(b[:])
 	h.Write(expected)
@@ -246,7 +242,10 @@ func (v *Volume) dedupeAt(ptr uint64) (dedupe, error) {
 	copy(d.Key.Bucket[:], b[4:20])
 	copy(d.Key.Object[:], b[20:52])
 	copy(d.Fingerprint[:], b[52:84])
-	d.Result = Result{Info: Info{Length: diskOrder.Uint64(b[92:]), Compression: Compression(b[100]), Deleted: b[101] != 0}, Offset: diskOrder.Uint64(b[104:])}
+	if b[100] != 0 {
+		return d, ErrCorrupt
+	}
+	d.Result = Result{Info: Info{Length: diskOrder.Uint64(b[92:]), Deleted: b[101] != 0}, Offset: diskOrder.Uint64(b[104:])}
 	return d, nil
 }
 func (t *transaction) saveReceipt(id ID, d dedupe) error {
@@ -269,7 +268,7 @@ func (t *transaction) writeReceipt(d dedupe) (uint64, error) {
 	copy(b[20:52], d.Key.Object[:])
 	copy(b[52:84], d.Fingerprint[:])
 	diskOrder.PutUint64(b[92:], d.Result.Info.Length)
-	b[100] = byte(d.Result.Info.Compression)
+	// Byte 100 is deprecated and remains zero for existing record layout.
 	if d.Result.Info.Deleted {
 		b[101] = 1
 	}
@@ -423,9 +422,6 @@ func (v *Volume) mutateCoreBody(op uint8, k Key, offset, length uint64, src io.R
 	if checkErr != nil {
 		return Result{}, checkErr
 	}
-	if opts.Compression != nil && !opts.Compression.valid() {
-		return Result{}, ErrRange
-	}
 	payload := op != opTrunc && op != opDelete
 	if payload && (length > uint64(^uint64(0)>>1) || length > 0 && src == nil) {
 		return Result{}, ErrRange
@@ -518,7 +514,7 @@ func (v *Volume) mutateCoreBody(op uint8, k Key, offset, length uint64, src io.R
 			direct = direct || span.Direct
 		}
 		if direct {
-			if e = v.rewriteObject(k, old, old.Info.Compression, opts); e != nil {
+			if e = v.rewriteObject(k, old, opts); e != nil {
 				return Result{}, e
 			}
 			old, e = v.loadObject(k)
@@ -538,14 +534,7 @@ func (v *Volume) mutateCoreBody(op uint8, k Key, offset, length uint64, src io.R
 		o.ListBlocks = nil
 		o.Segmented = false
 	}
-	codec := o.Info.Compression
-	if opts.Compression != nil {
-		codec = *opts.Compression
-	}
 	replace := op == opPut || op == opCAS && opts.WholeObject
-	if alive && codec != old.Info.Compression && !replace {
-		return Result{}, ErrPrecondition
-	}
 	if op == opAppend {
 		offset = o.Info.Length
 	}
@@ -641,7 +630,7 @@ func (v *Volume) mutateCoreBody(op uint8, k Key, offset, length uint64, src io.R
 		} else if appendArena {
 			spans, err = v.stageReplicaAppend(t, old, offset, length, reader)
 		} else {
-			spans, err = v.stageReplicaPayload(t, pieces, codec)
+			spans, err = v.stageReplicaPayload(t, pieces)
 		}
 		if err != nil {
 			return Result{}, err
@@ -661,7 +650,7 @@ func (v *Volume) mutateCoreBody(op uint8, k Key, offset, length uint64, src io.R
 			spans = append(retained, spans...)
 			sort.Slice(spans, func(i, j int) bool { return spans[i].Offset < spans[j].Offset })
 		}
-		o = &object{Info: Info{Length: newLength, Compression: codec, Deleted: op == opDelete}, Spans: spans, Segmented: op == opAppend || len(spans) > 1}
+		o = &object{Info: Info{Length: newLength, Deleted: op == opDelete}, Spans: spans, Segmented: op == opAppend || len(spans) > 1}
 		if err = t.writeObject(o); err != nil {
 			return Result{}, err
 		}
@@ -734,8 +723,8 @@ func (v *Volume) mutateCoreBody(op uint8, k Key, offset, length uint64, src io.R
 		o.ListTail = 0
 		o.dirtyFrom = -1
 		releaseUnsharedData(t, old, o)
-	} else if replace && reusableReplacement(old, codec, length) && v.staging == nil {
-		if e = t.writeRange(o, 0, length, reader, codec); e != nil {
+	} else if replace && reusableReplacement(old, length) && v.staging == nil {
+		if e = t.writeRange(o, 0, length, reader); e != nil {
 			return Result{}, e
 		}
 		spans, err := v.retainSpans(o, newLength, 0, 0)
@@ -744,7 +733,7 @@ func (v *Volume) mutateCoreBody(op uint8, k Key, offset, length uint64, src io.R
 		}
 		o.Spans = spans
 		for i := range o.Spans {
-			if o.Spans[i].Direct || o.Spans[i].Codec != Raw {
+			if o.Spans[i].Direct {
 				continue
 			}
 			if err := t.trimRawAllocation(&o.Spans[i]); err != nil {
@@ -768,7 +757,7 @@ func (v *Volume) mutateCoreBody(op uint8, k Key, offset, length uint64, src io.R
 		}
 		o.dirtyUntil = len(o.Spans)
 	} else if op == opPutRange || op == opCAS && !opts.WholeObject {
-		if e = t.writeRange(o, offset, length, reader, codec); e != nil {
+		if e = t.writeRange(o, offset, length, reader); e != nil {
 			return Result{}, e
 		}
 		releaseUnsharedData(t, old, o)
@@ -784,7 +773,7 @@ func (v *Volume) mutateCoreBody(op uint8, k Key, offset, length uint64, src io.R
 		} else if op == opTrunc {
 			pieces = oldPieces(v, old, newLength, 0, 0)
 		}
-		spans, e := t.storePacked(pieces, codec)
+		spans, e := t.storePacked(pieces)
 		if e != nil {
 			return Result{}, e
 		}
@@ -794,7 +783,7 @@ func (v *Volume) mutateCoreBody(op uint8, k Key, offset, length uint64, src io.R
 		o.ListHead = 0
 		o.ListTail = 0
 	}
-	o.Info = Info{Length: newLength, Compression: codec, Deleted: op == opDelete}
+	o.Info = Info{Length: newLength, Deleted: op == opDelete}
 	if old != nil && !old.Info.Deleted {
 		t.sb.Objects--
 		t.sb.LogicalBytes -= old.Info.Length
@@ -829,21 +818,17 @@ func (v *Volume) mutateCoreBody(op uint8, k Key, offset, length uint64, src io.R
 // gets a fresh reservation written in place, and the same publication releases
 // the old bytes. Reuse would turn the overwrite into retained redo pages.
 // Reuse independently owned payload allocations under the volume write lock.
-// Compressed chunks stay at their address when their new encoding fits.
+// Existing spans stay at their address when the replacement fits.
 // Whole RAW PUT/CAS represents one packed payload, not an append arena. Reuse
 // an existing contiguous allocation only when the complete replacement fits.
 // Extending it via writeRange would append one new span on every small growth,
 // making later full reads, comparisons and accounting proportional to its edit
 // history. Otherwise allocate one packed replacement and release the old data
 // inside the same transaction/volume lock; the public object ID never changes.
-// Ranged writes and APPEND keep their existing in-place/arena paths. Compressed
-// replacements retain their existing independently encoded chunk semantics.
-func reusableReplacement(o *object, codec Compression, length uint64) bool {
-	if !reusableObject(o, codec) {
+// Ranged writes and APPEND keep their existing in-place/arena paths.
+func reusableReplacement(o *object, length uint64) bool {
+	if !reusableObject(o) {
 		return false
-	}
-	if codec != Raw {
-		return true
 	}
 	if len(o.Spans) != 1 {
 		return false
@@ -852,8 +837,8 @@ func reusableReplacement(o *object, codec Compression, length uint64) bool {
 	return !span.Direct && span.Offset == 0 && span.Skip == 0 && length <= span.Length
 }
 
-func reusableObject(o *object, codec Compression) bool {
-	if o == nil || o.Info.Deleted || o.Info.Compression != codec || objectAliases(o) {
+func reusableObject(o *object) bool {
+	if o == nil || o.Info.Deleted || objectAliases(o) {
 		return false
 	}
 	return true
@@ -877,7 +862,7 @@ func arenaAfter(total uint64, old, next *object) uint64 {
 func (t *transaction) appendPayload(o *object, offset uint64, src io.Reader, length uint64) error {
 	if len(o.Spans) > 0 {
 		last := &o.Spans[len(o.Spans)-1]
-		if !last.Direct && last.Codec == Raw && last.Skip == 0 && last.Length == last.Stored && last.Offset+last.Length == offset && length <= last.Capacity-last.Stored {
+		if !last.Direct && last.Skip == 0 && last.Length == last.Stored && last.Offset+last.Length == offset && length <= last.Capacity-last.Stored {
 			// Continue the stored CRC with only the new bytes. Reading the old
 			// arena would turn each tiny append into an ever larger read.
 			oldLength := last.Length
@@ -967,7 +952,7 @@ func (t *transaction) appendPayload(o *object, offset uint64, src io.Reader, len
 	if e != nil {
 		return e
 	}
-	s := dataSpan{Offset: offset, Length: length, Location: base, Stored: length, Capacity: capacity, Codec: Raw}
+	s := dataSpan{Offset: offset, Length: length, Location: base, Stored: length, Capacity: capacity}
 	count := (length + BlockSize - 1) / BlockSize
 	if count > 1 {
 		s.Checksums, e = t.alloc(count*4, true)

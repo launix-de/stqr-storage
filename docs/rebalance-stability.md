@@ -66,7 +66,7 @@ measurements equally. The current amount never leaks into the completed-frame
 forecast.
 
 The scoring projection conserves known resident work when node and range frames
-start at different times or compressed backend I/O is smaller than logical
+start at different times or backend I/O differs from logical
 payload. Resident load is removed from CURRENT before projecting the solver
 assignment.
 Only residual background is clamped to zero, so a required seed relocation does

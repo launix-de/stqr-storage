@@ -30,7 +30,7 @@ func requiredReplicas(p BucketPolicy, membership client.Membership, groups *plac
 	return n
 }
 
-// A new PG version can keep an already valid set. Codec conversion then runs
+// A new PG version can keep an already valid set. Placement then runs
 // on every required copy under the bucket's control fence; no data handoff is
 // needed merely because the central mask/version number changed.
 func (s *Server) replicaPolicyInPlace(d BucketDescription) bool {
@@ -110,19 +110,19 @@ func (r *rangeManager) planReplicaAdd(d BucketDescription) (rangePlan, bool) {
 			if present {
 				continue
 			}
-			cost, _, err := r.policyPlacementCost(before, entry, destination.node, volume.ID(destination.volume.ID), bucketCodec(d.Policy))
+			cost, _, err := r.policyPlacementCost(before, entry, destination.node, volume.ID(destination.volume.ID))
 			if err != nil || cost > destination.free {
 				continue
 			}
 			next := entry
 			next.OwnerEpoch++
 			next.Locations = append(append([]client.Location(nil), entry.Locations...), client.Location{Node: destination.node, Volume: destination.volume.ID, Role: 1, Class: destination.volume.Class})
-			if goal.Compression == d.Policy.Compression && r.server.replicaSetSatisfies(goal, next.Locations) {
+			if r.server.replicaSetSatisfies(goal, next.Locations) {
 				next.PolicyVersion = goal.Version
 			}
 			after := before
 			after.Entries = []client.RangeEntry{next}
-			p := rangePlan{Attempt: client.NewRequestID(), Before: before, After: after, Source: r.node, Target: destination.node, Volume: volume.ID(destination.volume.ID), Moving: entry, Compression: bucketCodec(d.Policy), Physical: cost, ReplicaAdd: true}
+			p := rangePlan{Attempt: client.NewRequestID(), Before: before, After: after, Source: r.node, Target: destination.node, Volume: volume.ID(destination.volume.ID), Moving: entry, Physical: cost, ReplicaAdd: true}
 			if p.validate() == nil {
 				return p, true
 			}

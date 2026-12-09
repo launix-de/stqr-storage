@@ -49,7 +49,7 @@ func TestAdministrativeExportAndScrubReleaseMetadataForPayload(t *testing.T) {
 		t.Fatal("administrative payload read held metadata mutex")
 	}
 	target, _ := memoryVolume(t, 16<<20)
-	if err = target.Import(bytes.NewReader(writer.Bytes()), nil); err != nil {
+	if err = target.Import(bytes.NewReader(writer.Bytes())); err != nil {
 		t.Fatal(err)
 	}
 	mustGet(t, target, key, payload)

@@ -32,7 +32,7 @@ func testAbortedPGCancellation(t *testing.T, deleteBucket, preparedOnly bool) {
 	if !ok {
 		t.Fatal("missing placement")
 	}
-	p, err := planRangeMove(before, before.Entries[0], s.scopes.node, target.Identity().VolumeID, uint8(volume.HDD), volume.Raw, 0)
+	p, err := planRangeMove(before, before.Entries[0], s.scopes.node, target.Identity().VolumeID, uint8(volume.HDD), 0)
 	if err != nil {
 		t.Fatal(err)
 	}

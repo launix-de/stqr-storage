@@ -183,7 +183,7 @@ func (h *Handle) ScanReplicaRecords(after *ID, limit int) ([]ReplicaRecord, erro
 // loadIndexedObject reuses an entry already located by the checked index walk.
 // The caller holds a read handle (or an immutable transaction view), so its
 // pointer and the bounded object cache describe the same published snapshot.
-// Cache misses retain the ordinary descriptor bounds/checksum/codec validation.
+// Cache misses retain the ordinary descriptor bounds and checksum validation.
 func (v *Volume) loadIndexedObject(k Key, pointer uint64) (*object, error) {
 	tag := v.metadataIdentity(pointer)
 	if o := v.cache.getTagged(k, tag); o != nil {

@@ -6,7 +6,7 @@ import {writeBucketPolicy,writeBucketQuota,parseBucketPage,parseQuota,defaultBuc
 import {backupBucketName,replicationWarning,accessOptions} from './dashboard/buckets.js';
 const draft=()=>({id:'01000000000000000000000000000000',name:'example',state:'active',policy:defaultBucketPolicy()});
 test('dashboard Policy bytes match native BucketInfo.MarshalBinary without permission suffix',()=>{
- assert.equal(Buffer.from(writeBucketPolicy(new Writer(),draft()).bytes()).toString('hex'),'010000000000000000000000000000000100000000000000076578616d706c65000000000001000000000000000000000000000000000000000000000000000100000000000000001c020000');
+ assert.equal(Buffer.from(writeBucketPolicy(new Writer(),draft()).bytes()).toString('hex'),'010000000000000000000000000000000100000000000000076578616d706c650000000001000000000000000000000000000000000000000000000000000100000000000000001c020000');
 });
 test('JSON bucket pages preserve uint64 values and leave quoted names intact',()=>{
  const raw='{"buckets":[{"name":"9007199254740993 and \\"quoted\\"","revision":9007199254740993,"policy":{"version":18446744073709551615,"limits":{"absolute_quota_bytes":18446744073709551614}}}],"next":"9007199254740993"}';

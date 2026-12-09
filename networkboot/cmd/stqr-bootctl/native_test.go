@@ -60,7 +60,7 @@ func TestCreateUpperIncludesQuotaInInitialBucketMessage(t *testing.T) {
 			d.ID()
 			d.U64()
 			d.Text()
-			for i := 0; i < 5; i++ {
+			for i := 0; i < 4; i++ {
 				d.U8()
 			}
 			d.U16()

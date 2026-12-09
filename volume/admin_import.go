@@ -55,8 +55,8 @@ type nativeSnapshotObject struct {
 // reservations. Its terminal metadata transaction publishes all records together;
 // malformed/cancelled input releases every claim and cannot expose partial data.
 // Payload never passes through a second RAM volume or a temporary file.
-func (v *Volume) Import(source io.Reader, codec *Compression) (err error) {
-	if source == nil || codec != nil && !codec.valid() {
+func (v *Volume) Import(source io.Reader) (err error) {
+	if source == nil {
 		return ErrRange
 	}
 	v.mu.Lock()
@@ -146,17 +146,14 @@ func (v *Volume) Import(source io.Reader, codec *Compression) (err error) {
 			}
 			metadata = frame.Data
 		case "object":
-			if current != -1 || seen[frame.Key] || !frame.Info.Compression.valid() || frame.Info.Deleted && frame.Info.Length != 0 {
+			if current != -1 || seen[frame.Key] || frame.Info.Deleted && frame.Info.Length != 0 {
 				return ErrCorrupt
 			}
 			if err = charge(2048); err != nil {
 				return err
 			}
 			info := frame.Info
-			if codec != nil {
-				info.Compression = *codec
-			}
-			opts := Options{nativeImport: true, Compression: Codec(info.Compression), ImportShadow: frame.ImportShadow, restoreSegmented: frame.Segmented}
+			opts := Options{nativeImport: true, ImportShadow: frame.ImportShadow, restoreSegmented: frame.Segmented}
 			reservation, e := v.BeginImport(frame.Key, info, opts, nil)
 			if e != nil {
 				return e
@@ -184,7 +181,7 @@ func (v *Volume) Import(source io.Reader, codec *Compression) (err error) {
 			}
 			current = -1
 		case "request":
-			if current != -1 || frame.Request.ID == (ID{}) || requestIDs[frame.Request.ID] || !frame.Request.Result.Info.Compression.valid() {
+			if current != -1 || frame.Request.ID == (ID{}) || requestIDs[frame.Request.ID] {
 				return ErrCorrupt
 			}
 			if err = charge(1024); err != nil {

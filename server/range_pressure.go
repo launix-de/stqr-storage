@@ -148,7 +148,7 @@ func (r *rangeManager) pressurePlan(hint rangePressure) (rangePlan, bool) {
 			moving, cost, count = child, childCost, childCount
 		}
 		if cost <= destination.free-hint.needed {
-			plan, e := planRangeMove(before, moving, destination.node, volume.ID(destination.volume.ID), destination.volume.Class, bucketCodec(b.Describe().Policy), cost)
+			plan, e := planRangeMove(before, moving, destination.node, volume.ID(destination.volume.ID), destination.volume.Class, cost)
 			if e == nil {
 				return plan, true
 			}

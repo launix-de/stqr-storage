@@ -15,7 +15,7 @@ const BucketStatFS uint16 = 0x011b
 // its eligible storage pool, without scanning the inherited namespace. Free
 // is remaining eligible physical cluster space, capped by bucket and account
 // quotas where applicable.
-// Total = Used + Free. Compression and future metadata growth affect admission.
+// Total = Used + Free. Future metadata growth affects admission.
 type BucketSpace struct {
 	Used, Total, Free, Available, Quota uint64
 	QuotaLimited                        bool

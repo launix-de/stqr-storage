@@ -88,7 +88,7 @@ func TestStreamingPutFinishesWithMapRedirectAfterHandoff(t *testing.T) {
 			destination = v.store.Identity().VolumeID
 		}
 	}
-	plan, err := planRangeMove(before, moving, target.node.control.ledger.node, destination, uint8(volume.HDD), volume.Raw, 1<<20)
+	plan, err := planRangeMove(before, moving, target.node.control.ledger.node, destination, uint8(volume.HDD), 1<<20)
 	if err != nil {
 		t.Fatal(err)
 	}

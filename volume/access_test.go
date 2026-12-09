@@ -159,15 +159,6 @@ func testScan(v *Volume, bucket ID, start, end ObjectID, fn func(Key, Info) erro
 	return h.Scan(bucket, start, end, fn)
 }
 
-func testRecompress(v *Volume, k Key, codec Compression) error {
-	h, e := v.Open(true)
-	if e != nil {
-		return e
-	}
-	defer h.Close()
-	return h.Recompress(k, codec)
-}
-
 func testRestore(v *Volume, k Key, info Info, source ExtentSource, opts Options) error {
 	h, e := v.Open(true)
 	if e != nil {

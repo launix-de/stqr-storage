@@ -232,7 +232,7 @@ func TestPGRebuildDisjointNetworkSplit(t *testing.T) {
 		t.Logf("side %d fresh auth/read/write passed", i)
 		before, _ := nodes[i].node.routingPatch(b.ID(), id)
 		dest := nodes[i+2].node.control.ledger.node
-		plan, err := planRangeMove(before, before.Entries[0], dest, vols[i+2].Identity().VolumeID, uint8(volume.HDD), volume.Raw, 1<<20)
+		plan, err := planRangeMove(before, before.Entries[0], dest, vols[i+2].Identity().VolumeID, uint8(volume.HDD), 1<<20)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -252,7 +252,7 @@ func TestPGRebuildDisjointNetworkSplit(t *testing.T) {
 		if e != nil {
 			t.Fatal(e)
 		}
-		second, e := planRangeMove(current, right, nodes[i].node.control.ledger.node, vols[i].Identity().VolumeID, uint8(volume.HDD), volume.Raw, 1<<20)
+		second, e := planRangeMove(current, right, nodes[i].node.control.ledger.node, vols[i].Identity().VolumeID, uint8(volume.HDD), 1<<20)
 		if e != nil {
 			t.Fatal(e)
 		}
@@ -315,7 +315,7 @@ func TestPGRebuildDisjointNetworkSplit(t *testing.T) {
 		return err == nil
 	})
 	current, _ := nodes[3].node.routingPatch(buckets[1].ID(), id)
-	resumed, resumeErr := planRangeMove(current, current.Entries[0], nodes[3].node.control.ledger.node, nextID, uint8(volume.HDD), volume.Raw, 1<<20)
+	resumed, resumeErr := planRangeMove(current, current.Entries[0], nodes[3].node.control.ledger.node, nextID, uint8(volume.HDD), 1<<20)
 	if resumeErr != nil {
 		t.Fatal(resumeErr)
 	}
@@ -463,7 +463,7 @@ func TestPGWorkerDoesNotWaitForUnrelatedPG(t *testing.T) {
 		}
 	}
 	before, _ := source.node.routingPatch(waiting.ID(), volume.ObjectID{1})
-	pending, err := planRangeMove(before, before.Entries[0], nodes[1].node.control.ledger.node, dataVolume(nodes[1]), uint8(volume.HDD), volume.Raw, 1<<20)
+	pending, err := planRangeMove(before, before.Entries[0], nodes[1].node.control.ledger.node, dataVolume(nodes[1]), uint8(volume.HDD), 1<<20)
 	if err != nil {
 		t.Fatal(err)
 	}

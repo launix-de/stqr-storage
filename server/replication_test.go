@@ -102,11 +102,16 @@ func TestDaemonReplicationAllOfflineRetryAndRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(follower, "Cas")
-	storage.Compression = "gzip"
-	centralPGRequest(t, source.node, group, 1, PlacementMask{NodeSelection: "all", Storage: &storage})
+	// Restrict the PG to the same two nodes. The policy revision must advance
+	// without copying or changing either required replica.
+	mask := PlacementMask{NodeSelection: "list", Storage: &storage, Nodes: []PlacementNode{
+		{NodeID: source.node.scopes.node.String(), Mode: VolumesAll},
+		{NodeID: target.node.scopes.node.String(), Mode: VolumesAll},
+	}}
+	centralPGRequest(t, source.node, group, 1, mask)
 	awaitPGVersion(t, source.node, group, 2)
-	if _, info, err := follower.Get(ctx, actor, id); err != nil || info.Compression != volume.Gzip || info.Length != 3 {
-		t.Fatalf("replica codec conversion %+v %v", info, err)
+	if _, info, err := follower.Get(ctx, actor, id); err != nil || info.Length != 3 {
+		t.Fatalf("replica policy update %+v %v", info, err)
 	}
 	// A required offline replica blocks only this write; prepared bytes stay
 	// invisible and an unrelated single-copy bucket keeps accepting writes.
@@ -177,7 +182,6 @@ func TestDaemonReplicaAddPreservesPrimaryDataAndOriginalReceipts(t *testing.T) {
 		t.Fatal(err)
 	}
 	storage.Redundancy = BucketRedundancy{Mode: "replication", Replicas: 2, ACK: "all"}
-	storage.Compression = "gzip"
 	centralPGRequest(t, source.node, group, 1, PlacementMask{NodeSelection: "all", Storage: &storage})
 	deadline := time.Now().Add(10 * time.Second)
 	var plan rangePlan
@@ -229,8 +233,8 @@ func TestDaemonReplicaAddPreservesPrimaryDataAndOriginalReceipts(t *testing.T) {
 		t.Fatalf("active replica %q %v", data, err)
 	}
 	awaitPGVersion(t, source.node, group, 2)
-	if _, info, e := follower.Get(ctx, actor, id); e != nil || info.Compression != volume.Gzip {
-		t.Fatalf("combined replica/codec transition %+v %v", info, e)
+	if _, info, e := follower.Get(ctx, actor, id); e != nil {
+		t.Fatalf("combined replica/policy transition %+v %v", info, e)
 	}
 	storage.Redundancy = BucketRedundancy{Mode: "single", Replicas: 1, ACK: "all"}
 	var revision uint64
@@ -447,7 +451,7 @@ func TestDaemonPrimaryRestartAbortsOrphanedPrepareWithoutLosingAcknowledgedData(
 	}
 	entry, _ := source.node.placement.Load().lookup(client.ID(b.ID()), client.ObjectID(id))
 	binding := volume.ReplicaBinding{Epoch: entry.OwnerEpoch, Sequence: 100, SetHash: replicaSetHash(b.ID(), entry)}
-	request := volume.Options{RequestID: volume.ID(client.NewRequestID()), Compression: volume.Codec(volume.Raw)}
+	request := volume.Options{RequestID: volume.ID(client.NewRequestID())}
 	for i, node := range []*Server{source.node, target.node} {
 		vid := left.VolumeID
 		if i == 1 {

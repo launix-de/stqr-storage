@@ -136,7 +136,7 @@ func TestCClient(t *testing.T) {
 		admin := s.cfg.Auth.BootstrapAdmin
 		run(t, host.URL, admin.Username, admin.Password, client.ID(b.ID()).String(), "")
 	})
-	for _, mode := range []string{"async", "async-close",  "accepted-cas-reconnect", "subscription-discard"} {
+	for _, mode := range []string{"async", "async-close", "accepted-cas-reconnect", "subscription-discard"} {
 		t.Run(mode, func(t *testing.T) {
 			s := testServer(t)
 			addTestVolume(t, s, "c-async", "hdd", 32<<20)
@@ -597,7 +597,7 @@ func TestCClient(t *testing.T) {
 			t.Fatal(err)
 		}
 		targetVolume, _ := parseID(remote.VolumeID)
-		plan, err := planRangeMove(before, moving, target.node.control.ledger.node, targetVolume, uint8(volume.HDD), volume.Raw, 1<<20)
+		plan, err := planRangeMove(before, moving, target.node.control.ledger.node, targetVolume, uint8(volume.HDD), 1<<20)
 		if err != nil {
 			t.Fatal(err)
 		}

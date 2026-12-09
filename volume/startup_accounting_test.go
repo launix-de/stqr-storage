@@ -30,7 +30,7 @@ func startupAccountingFixture(t *testing.T, n int) (*Volume, *MemoryIO, []Bucket
 		data := bytes.Repeat([]byte{byte(i)}, i%17)
 		opt := Options{RequestID: testID(uint64(i)), ImportShadow: i%3 == 0}
 		if opt.ImportShadow {
-			err = h.Restore(key, Info{Length: uint64(len(data)), Compression: Raw}, func(yield func(uint64, io.Reader, uint64) error) error {
+			err = h.Restore(key, Info{Length: uint64(len(data))}, func(yield func(uint64, io.Reader, uint64) error) error {
 				if len(data) == 0 {
 					return nil
 				}

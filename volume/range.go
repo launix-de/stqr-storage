@@ -10,7 +10,7 @@ import (
 // A full replacement may retain a prefix of an existing RAW extent. Reclaim
 // the unused suffix and recompute only its final, now shorter checksum block.
 func (t *transaction) trimRawAllocation(s *dataSpan) error {
-	if s.Codec != Raw || s.Direct || s.Skip != 0 || s.Length == 0 {
+	if s.Direct || s.Skip != 0 || s.Length == 0 {
 		return ErrCorrupt
 	}
 	if s.Length < s.Stored {
@@ -37,7 +37,7 @@ func (t *transaction) trimRawAllocation(s *dataSpan) error {
 
 // writeRange changes only addressed bytes/chunks. The volume write handle keeps
 // readers out; redo, rather than retained object versions, makes publication atomic.
-func (t *transaction) writeRange(o *object, offset, length uint64, src io.Reader, codec Compression) error {
+func (t *transaction) writeRange(o *object, offset, length uint64, src io.Reader) error {
 	end := offset + length
 	cursor := offset
 	next := make([]dataSpan, 0, len(o.Spans)+1)
@@ -45,7 +45,7 @@ func (t *transaction) writeRange(o *object, offset, length uint64, src io.Reader
 		if until <= cursor {
 			return nil
 		}
-		spans, err := t.storePacked([]payloadPiece{{cursor, until - cursor, src}}, codec)
+		spans, err := t.storePacked([]payloadPiece{{cursor, until - cursor, src}})
 		if err != nil {
 			return err
 		}
@@ -53,34 +53,24 @@ func (t *transaction) writeRange(o *object, offset, length uint64, src io.Reader
 		cursor = until
 		return nil
 	}
-	for _, original := range o.Spans {
-		spans := []dataSpan{original}
-		if length > 0 && original.Offset < end && offset < original.Offset+original.Length && original.Codec != Raw && !original.Direct {
-			var err error
-			spans, err = t.unpackChunks(original)
-			if err != nil {
+	for _, span := range o.Spans {
+		start, stop := max(offset, span.Offset), min(end, span.Offset+span.Length)
+		if length > 0 && start < stop {
+			if err := addGap(start); err != nil {
 				return err
 			}
-		}
-		for _, s := range spans {
-			start, stop := max(offset, s.Offset), min(end, s.Offset+s.Length)
-			if length > 0 && start < stop {
-				if err := addGap(start); err != nil {
-					return err
-				}
+			if span.Direct {
 				var err error
-				if s.Direct {
-					s, err = t.patchChunk(s, start-s.Offset, stop-start, src, codec)
-				} else {
-					err = t.patchRaw(&s, start-s.Offset, stop-start, src)
-				}
+				span, err = t.patchDirectChunk(span, start-span.Offset, stop-start, src)
 				if err != nil {
 					return err
 				}
-				cursor = stop
+			} else if err := t.patchRaw(&span, start-span.Offset, stop-start, src); err != nil {
+				return err
 			}
-			next = append(next, s)
+			cursor = stop
 		}
+		next = append(next, span)
 	}
 	if err := addGap(end); err != nil {
 		return err
@@ -88,8 +78,7 @@ func (t *transaction) writeRange(o *object, offset, length uint64, src io.Reader
 	sort.Slice(next, func(i, j int) bool { return next[i].Offset < next[j].Offset })
 	o.Spans = next
 	o.Segmented = o.Segmented || len(next) > 1
-	// A compressed span may expand into independently owned chunks, or a sparse
-	// write may add spans. saveObject updates/relinks the packed segment directory.
+	// A sparse write may add spans. saveObject updates the segment directory.
 	o.dirtyFrom = -1
 	return nil
 }
@@ -188,42 +177,9 @@ func (t *transaction) patchedRawCRC(location, size, within uint64, replacement [
 	return oldCRC, nextCRC, nil
 }
 
-// unpackChunks retains encoded payload addresses. The caller retires the old
-// table and padding by subtracting the final allocation union exactly once.
-func (t *transaction) unpackChunks(s dataSpan) ([]dataSpan, error) {
-	if s.Stored < 8 {
-		return nil, ErrCorrupt
-	}
-	var head [8]byte
-	if err := t.readBytes(head[:], s.Location); err != nil {
-		return nil, err
-	}
-	count := diskOrder.Uint64(head[:])
-	if count == 0 || count > (s.Stored-8)/32 || count != (s.Skip+s.Length+BlockSize-1)/BlockSize {
-		return nil, ErrCorrupt
-	}
-	previous := uint64(8) + count*32
-	out := make([]dataSpan, 0, count)
-	for i := uint64(0); i < count; i++ {
-		var b [32]byte
-		if err := t.readBytes(b[:], s.Location+8+i*32); err != nil {
-			return nil, err
-		}
-		off, n, decoded := diskOrder.Uint64(b[:]), uint64(diskOrder.Uint32(b[8:])), uint64(diskOrder.Uint32(b[12:]))
-		actual := Compression(b[24])
-		if off < previous || off > s.Stored || n == 0 || n > s.Stored-off || n > BlockSize || decoded == 0 || decoded > BlockSize || !actual.valid() {
-			return nil, ErrCorrupt
-		}
-		// Packed compressed objects have no sliced/shared allocation owners.
-		if s.Skip != 0 || decoded != min(uint64(BlockSize), s.Length-i*BlockSize) {
-			return nil, ErrCorrupt
-		}
-		out = append(out, dataSpan{Offset: s.Offset + i*BlockSize, Length: decoded, Location: s.Location + off, Stored: n, Capacity: n, Codec: actual, CRC: diskOrder.Uint32(b[16:]), Checksums: decoded<<32 | uint64(diskOrder.Uint32(b[20:])), Direct: true})
-		previous = off + n
-	}
-	return out, nil
-}
-func (t *transaction) patchChunk(s dataSpan, offset, length uint64, src io.Reader, codec Compression) (dataSpan, error) {
+// Direct chunks occur in older raw volumes. Keep their physical layout and
+// checksums while updating only the addressed bytes.
+func (t *transaction) patchDirectChunk(s dataSpan, offset, length uint64, src io.Reader) (dataSpan, error) {
 	raw, err := t.v.directChunk(s)
 	if err != nil {
 		return s, err
@@ -231,54 +187,24 @@ func (t *transaction) patchChunk(s dataSpan, offset, length uint64, src io.Reade
 	if _, err = io.ReadFull(src, raw[s.Skip+offset:s.Skip+offset+length]); err != nil {
 		return s, err
 	}
-	encoded, err := compressBlock(codec, raw)
-	if err != nil {
+	if err = t.patch(s.Location, raw); err != nil {
 		return s, err
 	}
-	actual := codec
-	if len(encoded) >= len(raw) {
-		encoded = raw
-		actual = Raw
-	}
-	n := uint64(len(encoded))
-	if n <= s.Capacity {
-		if err = t.patch(s.Location, encoded); err != nil {
-			return s, err
-		}
-	} else {
-		at, e := t.alloc(n, false)
-		if e != nil {
-			return s, e
-		}
-		if e = t.writeBytes(at, encoded); e != nil {
-			return s, e
-		}
-		s.Location = at
-	}
-	s.Stored = n
-	s.Capacity = n
-	s.Codec = actual
 	s.CRC = checksum(raw)
-	s.Checksums = uint64(len(raw))<<32 | uint64(checksum(encoded))
+	s.Checksums = uint64(len(raw))<<32 | uint64(s.CRC)
 	return s, nil
 }
+
 func (v *Volume) directChunk(s dataSpan) ([]byte, error) {
-	decoded := uint32(s.Checksums >> 32)
-	if decoded == 0 || decoded > BlockSize || s.Stored > BlockSize || s.Skip > uint64(decoded) || s.Length > uint64(decoded)-s.Skip {
+	length := uint64(s.Checksums >> 32)
+	if length == 0 || length > BlockSize || s.Stored != length || s.Skip > length || s.Length > length-s.Skip {
 		return nil, ErrCorrupt
 	}
-	encoded := make([]byte, s.Stored)
-	if err := v.readBytes(encoded, s.Location); err != nil {
+	raw := make([]byte, s.Stored)
+	if err := v.readBytes(raw, s.Location); err != nil {
 		return nil, err
 	}
-	if checksum(encoded) != uint32(s.Checksums) {
-		return nil, ErrCorrupt
-	}
-	raw, err := decompressBlock(s.Codec, encoded, decoded)
-	if err != nil {
-		return nil, err
-	}
-	if checksum(raw) != s.CRC {
+	if checksum(raw) != uint32(s.Checksums) || checksum(raw) != s.CRC {
 		return nil, ErrCorrupt
 	}
 	return raw, nil

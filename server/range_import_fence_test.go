@@ -81,7 +81,7 @@ func rangeImportFixture(t *testing.T) (*daemonTestNode, *daemonTestNode, *volume
 	if !ok {
 		t.Fatal("missing source map")
 	}
-	plan, err := planRangeMove(before, before.Entries[0], target.node.control.ledger.node, dst.Identity().VolumeID, uint8(volume.HDD), volume.Raw, 2<<20)
+	plan, err := planRangeMove(before, before.Entries[0], target.node.control.ledger.node, dst.Identity().VolumeID, uint8(volume.HDD), 2<<20)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -299,7 +299,7 @@ func TestRangeImportProbeRejectsStaleDurableMemo(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = target.node.scopes.storeObjectMemo(plan.id(), rangeObjectMemo{Key: key, Info: info, Codec: volume.Raw, Digest: sum}); err != nil {
+	if err = target.node.scopes.storeObjectMemo(plan.id(), rangeObjectMemo{Key: key, Info: info, Digest: sum}); err != nil {
 		t.Fatal(err)
 	}
 	e := rangeMessage(peerRangeProbe, plan.id())

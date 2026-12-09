@@ -69,7 +69,6 @@ func fixtureInfo(e *Encoder, version, length uint64) {
 	e.Bool(false)
 	e.U32(0)
 	e.ID(ID{})
-	e.U8(0)
 	e.U16(1)
 }
 func (p *wireObjectPeer) serve(w http.ResponseWriter, r *http.Request) {

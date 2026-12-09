@@ -52,7 +52,7 @@ func checkRecoveryCancelledSourceFence(t *testing.T, interrupt bool) {
 		t.Fatal(err)
 	}
 	vid, _ := parseID(destination.VolumeID)
-	plan, err := planRangeMove(before, moving, target.node.control.ledger.node, vid, uint8(volume.HDD), volume.Raw, 512<<10)
+	plan, err := planRangeMove(before, moving, target.node.control.ledger.node, vid, uint8(volume.HDD), 512<<10)
 	if err != nil {
 		t.Fatal(err)
 	}

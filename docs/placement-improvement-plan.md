@@ -75,7 +75,7 @@ Unknown accounting stays unknown. Known bucket/volume physical totals include
 metadata and receipts and change as storage operations commit. Whole-bucket
 estimates retain these totals directly; after splitting, byte estimates are
 apportioned by hash width normalized to the ranges held on each source volume.
-Such child estimates are explicitly provisional: skew and compression changes
+Such child estimates are explicitly provisional: skew and layout changes
 are not inferred from hash width. They never grant space or quota authority.
 Only a selected concrete map difference enters exact inventory/reservation;
 execution rechecks real capacity and quota before activation. Cost estimation,

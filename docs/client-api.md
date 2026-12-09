@@ -190,7 +190,7 @@ silently replaying pre-reset mutations into empty RAM.
 
 Tests cover real client/server streaming (including transfers above the receive
 queue size), conditional writes, durable retries after drain/restart, bucket
-isolation, quota limits, grant revocation, codec/tier changes and RAM resets.
+isolation, quota limits, grant revocation, storage-tier changes and RAM resets.
 Protocol-peer tests additionally cover request multiplexing, cancellation and a
 committed mutation whose connection fails before the reply. Multinode routing, logical/physical absolute quotas and volume-backed guaranteed
 reservations are implemented, including migration and restart. Synchronous

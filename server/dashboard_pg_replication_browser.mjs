@@ -14,8 +14,8 @@ try{
  async function edit(){await page.locator('#pg-rows tr').filter({hasText:'Replicated DB'}).locator('[data-edit-pg]').click()}
  await save();await edit();assert.equal(await copies.inputValue(),'2');
  // Changing another setting must retain the saved replica count.
- await page.locator('#pg-codec').selectOption('gzip');await save();await edit();assert.equal(await copies.inputValue(),'2');
- assert.equal(await page.locator('#pg-codec').inputValue(),'gzip');
+ await page.locator('#pg-domain').selectOption('node');await save();await edit();assert.equal(await copies.inputValue(),'2');
+ assert.equal(await page.locator('#pg-domain').inputValue(),'node');
  // EVERYWHERE has a zero-count wire contract, not a disabled count of two.
  await placement.selectOption('everywhere');assert.equal(await copies.isDisabled(),true);await save();await edit();
  assert.equal(await placement.inputValue(),'everywhere');assert.equal(await copies.isDisabled(),true);

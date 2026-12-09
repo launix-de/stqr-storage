@@ -231,7 +231,7 @@ func TestSharedForecastOptimizerConservesTrafficAfterRequiredSeedMove(t *testing
 	input.Work[0] = placementWorkload{Physical: 100, Read: 20, Write: 20, Primary: client.ID{1}}
 	input.Held[0] = 100
 	// Existing unrelated reads on the destination must survive projection.
-	// Source I/O is smaller than logical range I/O (e.g. compression).
+	// Source I/O is smaller than logical range I/O.
 	input.BackgroundRead = []float64{0, 20}
 	input.BackgroundWrite = []float64{0, 0}
 	result := improvePlacement(context.Background(), d, v, options, nil, &x, input, placementImproveBudget, 9)

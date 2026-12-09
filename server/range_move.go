@@ -52,8 +52,8 @@ func (r *rangeManager) moveSerial(ctx context.Context, p rangePlan) (retErr erro
 	if finished {
 		return r.finishPG(ctx, p)
 	}
-	if p.CodecOnly {
-		return r.movePGCodec(ctx, p)
+	if p.PolicyOnly {
+		return r.movePGPolicyUpdate(ctx, p)
 	}
 	stage = "history transfer"
 	if err := r.sendHistory(ctx, p.Target, id); err != nil {
@@ -124,10 +124,6 @@ func (r *rangeManager) moveSerial(ctx context.Context, p rangePlan) (retErr erro
 		return err
 	}
 	if !committed && !ramHandled {
-		stage = "local destination codec"
-		if err := r.reencodeLocalDestination(ctx, p); err != nil {
-			return r.cancelBeforeFence(ctx, p, err)
-		}
 		stage = "bulk copy"
 		if !fenced {
 			if _, _, err := r.sendSnapshot(ctx, p, false); err != nil {
@@ -139,10 +135,6 @@ func (r *rangeManager) moveSerial(ctx context.Context, p rangePlan) (retErr erro
 		}
 		stage = "source fence"
 		if err := r.fence(id); err != nil {
-			return err
-		}
-		stage = "final local destination codec"
-		if err := r.reencodeLocalDestination(ctx, p); err != nil {
 			return err
 		}
 		stage = "abort history"

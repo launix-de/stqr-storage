@@ -262,7 +262,7 @@ func (r *rangeManager) planReplicaRelocation(d BucketDescription) (rangePlan, bo
 			if destination.node != entry.Locations[firstBad].Node || destination.volume.ID == entry.Locations[firstBad].Volume {
 				continue
 			}
-			cost, _, err := r.policyPlacementCost(before, entry, destination.node, volume.ID(destination.volume.ID), bucketCodec(d.Policy))
+			cost, _, err := r.policyPlacementCost(before, entry, destination.node, volume.ID(destination.volume.ID))
 			if err != nil || cost > destination.free {
 				continue
 			}
@@ -270,12 +270,12 @@ func (r *rangeManager) planReplicaRelocation(d BucketDescription) (rangePlan, bo
 			next.OwnerEpoch++
 			next.Locations = append([]client.Location(nil), entry.Locations...)
 			next.Locations[firstBad].Volume, next.Locations[firstBad].Class = destination.volume.ID, destination.volume.Class
-			if goal.Compression == d.Policy.Compression && s.replicaSetSatisfies(goal, next.Locations) {
+			if s.replicaSetSatisfies(goal, next.Locations) {
 				next.PolicyVersion = goal.Version
 			}
 			after := before
 			after.Entries = []client.RangeEntry{next}
-			p := rangePlan{Attempt: client.NewRequestID(), Before: before, After: after, Moving: entry, Source: r.node, Target: destination.node, Volume: volume.ID(destination.volume.ID), Compression: bucketCodec(d.Policy), Physical: cost, ReplicaRelocate: true}
+			p := rangePlan{Attempt: client.NewRequestID(), Before: before, After: after, Moving: entry, Source: r.node, Target: destination.node, Volume: volume.ID(destination.volume.ID), Physical: cost, ReplicaRelocate: true}
 			if p.validate() == nil {
 				return p, true
 			}
@@ -297,7 +297,7 @@ func (r *rangeManager) planReplicaRelocation(d BucketDescription) (rangePlan, bo
 			if present {
 				continue
 			}
-			cost, _, err := r.policyPlacementCost(before, entry, destination.node, volume.ID(destination.volume.ID), bucketCodec(d.Policy))
+			cost, _, err := r.policyPlacementCost(before, entry, destination.node, volume.ID(destination.volume.ID))
 			if err != nil || cost > destination.free {
 				continue
 			}
@@ -306,7 +306,7 @@ func (r *rangeManager) planReplicaRelocation(d BucketDescription) (rangePlan, bo
 			next.Locations = append(append([]client.Location(nil), entry.Locations...), client.Location{Node: destination.node, Volume: destination.volume.ID, Role: 1, Class: destination.volume.Class})
 			after := before
 			after.Entries = []client.RangeEntry{next}
-			p := rangePlan{Attempt: client.NewRequestID(), Before: before, After: after, Moving: entry, Source: r.node, Target: destination.node, Volume: volume.ID(destination.volume.ID), Compression: bucketCodec(d.Policy), Physical: cost, ReplicaAdd: true}
+			p := rangePlan{Attempt: client.NewRequestID(), Before: before, After: after, Moving: entry, Source: r.node, Target: destination.node, Volume: volume.ID(destination.volume.ID), Physical: cost, ReplicaAdd: true}
 			if p.validate() == nil {
 				return p, true
 			}
@@ -341,7 +341,7 @@ func (r *rangeManager) planReplicaPromotion(d BucketDescription, before client.M
 		next.Locations[0].Role, next.Locations[i].Role = 0, 1
 		after := before
 		after.Entries = []client.RangeEntry{next}
-		p := rangePlan{Attempt: client.NewRequestID(), Before: before, After: after, Moving: entry, Source: r.node, Target: next.Locations[0].Node, Volume: volume.ID(next.Locations[0].Volume), Compression: bucketCodec(d.Policy), Physical: abortCost, ReplicaPromote: true}
+		p := rangePlan{Attempt: client.NewRequestID(), Before: before, After: after, Moving: entry, Source: r.node, Target: next.Locations[0].Node, Volume: volume.ID(next.Locations[0].Volume), Physical: abortCost, ReplicaPromote: true}
 		if p.validate() == nil {
 			return p, true
 		}

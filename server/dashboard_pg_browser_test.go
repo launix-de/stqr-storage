@@ -58,7 +58,7 @@ func TestDashboardPGReplicationBrowser(t *testing.T) {
 	var bucket *Bucket
 	for _, description := range source.node.bucketSnapshots() {
 		if description.Name == "browser-replicated-db" {
-			if description.Policy.Redundancy.Mode != "replication" || description.Policy.Redundancy.Replicas != 2 || description.Policy.Redundancy.ACK != "all" || description.Policy.Compression != "gzip" {
+			if description.Policy.Redundancy.Mode != "replication" || description.Policy.Redundancy.Replicas != 2 || description.Policy.Redundancy.ACK != "all" {
 				t.Fatalf("browser did not save the replicated policy: %+v", description.Policy)
 			}
 			bucket, err = source.node.Bucket(newVolumeID(description.ID))

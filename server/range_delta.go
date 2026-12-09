@@ -12,10 +12,10 @@ const rangeDeltaPage = 4096
 const rangeDeltaMaxPages = 16384 // Bounded optional manifest: at most 512 KiB.
 
 // Catch-up compares logical pages of the previously imported shadow. The exact
-// shadow content digest fences the eventual in-place patch. Sparse/encoded objects and
+// shadow content digest fences the eventual in-place patch. Sparse objects and
 // oversized manifests retain the general extent transfer path.
 func (r *rangeManager) deltaHashes(t *rangeTxn, key volume.Key, source volume.Info) ([][32]byte, [32]byte, error) {
-	if source.Deleted || source.Compression != volume.Raw || t.plan.Compression != volume.Raw || source.Length == 0 || source.Length > rangeDeltaPage*rangeDeltaMaxPages {
+	if source.Deleted || source.Length == 0 || source.Length > rangeDeltaPage*rangeDeltaMaxPages {
 		return nil, [32]byte{}, nil
 	}
 	// The current shadow and its exact content hash are the precondition.
@@ -33,7 +33,7 @@ func (r *rangeManager) deltaHashes(t *rangeTxn, key volume.Key, source volume.In
 	if err != nil {
 		return nil, [32]byte{}, err
 	}
-	if info.Length != source.Length || info.Compression != volume.Raw || info.Deleted {
+	if info.Length != source.Length || info.Deleted {
 		return nil, [32]byte{}, nil
 	}
 	extents, err := h.Extents(key)

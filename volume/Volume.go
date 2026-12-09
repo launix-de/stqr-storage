@@ -26,7 +26,7 @@ import (
 //     Neither Volume nor Handle may be copied or reentered from callbacks.
 //   - Linux files/devices use read-only, demand-paged mmap; private RAM devices
 //     borrow their existing sparse pages. No eager preload or complete object
-//     directory is required. Metadata caches and decompression remain bounded.
+//     directory is required. Metadata caches remain bounded.
 //     Unsupported backends retain bounded positioned reads.
 //   - Borrowed read slices are read-only and valid only inside WithReadView's
 //     callback. Explicit read pins retain mapping/immutable overlay lifetimes;

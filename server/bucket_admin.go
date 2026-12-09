@@ -49,19 +49,17 @@ func decodeBucketPolicy(d *client.Decoder) (volume.ID, string, BucketState, Buck
 	name := d.Text()
 	state := d.U8()
 	strategy := d.U8()
-	codec := d.U8()
 	placement := d.U8()
 	redundancy := d.U8()
 	p := BucketPolicy{Version: version, Redundancy: BucketRedundancy{ACK: "all", Replicas: d.U16(), ECK: d.U16(), ECM: d.U16()}}
 	p.ReadAcceleration = BucketReadAcceleration{Enabled: d.Bool(), MaxCopies: d.U16(), BytesBudget: d.U64()}
 	accounting := d.U8()
 	p.Limits = BucketLimits{Guaranteed: d.U64(), Unlimited: d.Bool(), Absolute: d.U64(), MetadataReservePPM: d.U32()}
-	if state > 2 || strategy > 2 || codec > 3 || placement > 1 || redundancy > 1 || accounting > 1 {
+	if state > 2 || strategy > 2 || placement > 1 || redundancy > 1 || accounting > 1 {
 		d.Err = ErrBucketInvalid
 		return id, name, "", p
 	}
 	p.StorageStrategy = []string{"hdd", "ssd", "ram"}[strategy]
-	p.Compression = []string{"raw", "gzip", "lz4", "xz"}[codec]
 	p.PlacementMode = []string{"count", "everywhere"}[placement]
 	p.Redundancy.Mode = []string{"single", "replication"}[redundancy]
 	p.Limits.Accounting = []string{"logical", "physical"}[accounting]

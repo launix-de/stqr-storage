@@ -9,11 +9,11 @@ import (
 )
 
 func TestRangeCASZeroExtendedGrowth(t *testing.T) {
-	for _, codec := range []Compression{Raw, Gzip, LZ4, XZ} {
-		t.Run(codec.String(), func(t *testing.T) {
+	for _, variant := range []string{"raw"} {
+		t.Run(variant, func(t *testing.T) {
 			v, d := memoryVolume(t, 8<<20)
 			key := testKey(1)
-			if _, err := testPut(v, key, []byte("abc"), Options{Compression: Codec(codec)}); err != nil {
+			if _, err := testPut(v, key, []byte("abc"), Options{}); err != nil {
 				t.Fatal(err)
 			}
 			before := v.IOStats().SyncOps

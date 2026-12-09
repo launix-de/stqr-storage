@@ -4,7 +4,7 @@
 import {Writer,Reader,newID,sha256} from '../dashboard/protocol.js';
 export const hex=b=>Array.from(b,v=>v.toString(16).padStart(2,'0')).join('');
 export const unhex=s=>{if(!/^[0-9a-f]{64}$/.test(s))throw Error('Ungültige Objekt-ID');return Uint8Array.from(s.match(/../g),v=>parseInt(v,16))};
-export function readInfo(r){const length=r.u64();if(r.bool())r.take(32);r.u32();r.id();r.u8();r.u16();return {length}}
+export function readInfo(r){const length=r.u64();if(r.bool())r.take(32);r.u32();r.id();r.u16();return {length}}
 export class ObjectClient{
  constructor(connection,bucket,node){this.connection=connection;this.bucket=bucket;this.node=node}
  ref(oid){return new Writer().id(this.bucket).raw(unhex(oid)).u64(0).u64(0).id('0'.repeat(32))}

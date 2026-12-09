@@ -30,7 +30,7 @@ func subtractCapacity(a, b uint64) uint64 {
 
 // Logical guarantees need physical backing including their configured metadata
 // allowance. This is an estimate until the cluster allocator attributes exact
-// physical reservations per bucket; no compression savings are assumed.
+// physical reservations per bucket; payload bytes are counted directly.
 func unusedGuarantee(p BucketPolicy, used uint64) uint64 {
 	remaining := subtractCapacity(p.Limits.Guaranteed, used)
 	if p.Limits.Accounting == "physical" {
