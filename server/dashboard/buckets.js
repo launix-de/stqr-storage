@@ -8,6 +8,7 @@ import {EndlessList,bindSearch} from './endless.js';
 import {newID,Writer,ACCESS_LEVELS,effectiveAccess} from './protocol.js';
 import {writeBucketPolicy,parseQuota,defaultBucketPolicy} from './bucket-codec.js';
 import {formatSize,sizeLabel,sizeSteps} from './size.js';
+import {deriveCredential,openCredential,parsePublicCredential,sealForCredential} from '/assets/sdk/auth.mjs';
 const $=id=>document.getElementById(id),SYSTEM='53545152535953010000000000000000';
 const quotaText=n=>BigInt(n)<1024n?`${n}B`:formatSize(BigInt(n));
 const policyBytes=b=>String(writeBucketPolicy(new Writer(),b).bytes());
@@ -52,6 +53,46 @@ export function setupBucketViews({connection,escape,toast,showView,onUsersChange
  let groups=[],buckets=[],users=[],epoch=0,poll,editor,createProgress,access,grantRetry,action,actionRetry,editorPending=false;
  let pageMeta={},userChoices=[],userSearchTimer,userSearchEpoch=0;
  let quotaInfo=null,quotaSteps=[],quotaEpoch=0,quotaPoll,grantRows=[],lockRetry;
+ const bucketKeys=new Map();
+ const keyDialog=document.createElement('dialog');keyDialog.id='bucket-key-dialog';
+ keyDialog.innerHTML='<form id="bucket-key-form"><div class="dialog-heading"><h2 id="bucket-key-title">Bucket-Schlüssel</h2></div><p class="field-note">Das Passwort bleibt in diesem Browser und wird nicht an den Server gesendet.</p><label for="bucket-key-user">Bestehender Benutzer</label><select id="bucket-key-user" required></select><label for="bucket-key-password">Passwort</label><input id="bucket-key-password" type="password" autocomplete="off" required><div class="dialog-actions"><button type="button" class="secondary" id="bucket-key-cancel">Abbrechen</button><button type="submit" class="primary">Weiter</button></div></form>';
+ document.body.append(keyDialog);
+ const encryptedField=document.createElement('label');encryptedField.id='bucket-encrypted-field';encryptedField.className='checkbox-option compact';
+ encryptedField.innerHTML='<input id="bucket-encrypted" type="checkbox"><span>Bucket Ende-zu-Ende verschlüsseln</span>';
+ $('bucket-format-field').before(encryptedField);
+ async function askCredential(eligible,title){
+  if(keyDialog.open)throw Error('Eine Schlüsselabfrage ist bereits geöffnet.');
+  if(!eligible.length)throw Error('Kein Benutzer mit einem verpackten Bucket-Schlüssel vorhanden.');
+  $('bucket-key-title').textContent=title;
+  const select=$('bucket-key-user');select.replaceChildren(...eligible.map(user=>new Option(user.name,user.id)));
+  const input=$('bucket-key-password');input.value='';keyDialog.showModal();input.focus();
+  return new Promise((resolve,reject)=>{
+   const cleanup=()=>{form.removeEventListener('submit',submit);cancel.removeEventListener('click',abort);keyDialog.removeEventListener('cancel',abort)};
+   const form=$('bucket-key-form'),cancel=$('bucket-key-cancel');
+   const abort=event=>{event.preventDefault();cleanup();input.value='';keyDialog.close();reject(Error('Schlüsselabfrage abgebrochen.'))};
+   const submit=event=>{event.preventDefault();const user=eligible.find(candidate=>candidate.id===select.value);const password=input.value;cleanup();input.value='';keyDialog.close();resolve({user,password})};
+   form.addEventListener('submit',submit);cancel.addEventListener('click',abort);keyDialog.addEventListener('cancel',abort);
+  });
+ }
+ async function verifyCredential(user,password){
+  if(!user?.public_key)throw Error('Für diesen Benutzer fehlt ein öffentlicher Schlüssel.');
+  const derived=await deriveCredential(password,parsePublicCredential(user.public_key).salt);
+  if(derived.credential!==user.public_key)throw Error('Das Passwort passt nicht zum Benutzerkonto.');
+ }
+ async function acquireKey(bucket){
+  const cached=bucketKeys.get(bucket.id);if(cached)return cached;
+  const grants=(bucket.grants??[]).filter(grant=>grant.packed_key);
+  if(!grants.length)throw Error('Dieser verschlüsselte Bucket hat noch keine Freigabe.');
+  const ids=grants.map(grant=>grant.user_id),result=await userCandidates('',ids);rememberUsers(result);
+  const eligible=grants.map(grant=>users.find(user=>user.id===grant.user_id)).filter(Boolean);
+  let {user,password}=await askCredential(eligible,'Bucket-Schlüssel öffnen');
+  try{
+   const grant=grants.find(item=>item.user_id===user.id);
+   const key=await openCredential(password,user.public_key,grant.packed_key);
+   if(key.length!==32)throw Error('Ungültiger Bucket-Schlüssel.');
+   bucketKeys.set(bucket.id,key);return key;
+  }finally{password=''}
+ }
  async function fetchGroups(){const out=[];let after='';const seen=new Set;for(;;){const page=await connection().listPlacementGroups(after);out.push(...page.groups);if(!page.next)return out;if(seen.has(page.next))throw Error('Ungültige PG-Folgeseite.');seen.add(page.next);after=page.next}}
  function applyGroup(){const g=groups.find(g=>g.id===$('bucket-pg').value);if(!g)return;const p=(g.desired??g.effective).storage;$('bucket-storage').value=p.storage_strategy;$('bucket-placement').value=p.placement_mode;const minimum=p.redundancy.replicas||1;$('bucket-replicas').min=String(minimum);if($('bucket-inherit-replicas').checked||Number($('bucket-replicas').value)<minimum)$('bucket-replicas').value=minimum;$('bucket-replicas-note').textContent=`Minimum der PG: ${minimum}. Zusätzliche Kopien benötigen geeignete Nodes und freien Platz.`;updateFields()}
  $('bucket-pg').onchange=()=>{applyGroup();refreshQuota()};
@@ -104,6 +145,7 @@ return `<tr data-bucket="${b.id}"><td><div class="user-cell"><span class="bucket
   quotaInfo=null;quotaEpoch++;clearTimeout(quotaPoll);$('bucket-create-form').reset();userChoices=[];userSearchEpoch++;$('bucket-policy-fields').disabled=false;$('bucket-create-error').textContent='';$('bucket-editor-note').textContent='';
   $('bucket-editor-title').textContent=create?'Bucket anlegen':`Einstellungen · ${b.name}`;$('bucket-create-submit').textContent=create?'Bucket anlegen':'Änderungen speichern';$('bucket-create-submit').disabled=true;
   $('bucket-format-field').hidden=!create;renderFormatChoices();$('bucket-format').value='';$('bucket-format-note').textContent='Ohne Auswahl wird das Format beim ersten Client-Zugriff festgelegt.';
+  $('bucket-encrypted-field').hidden=!create;$('bucket-encrypted').checked=!!b.encrypted;
   $('bucket-name').value=b.name;$('bucket-name').readOnly=!create;$('bucket-storage').value=p.storage_strategy;$('bucket-placement').value=p.placement_mode;
   $('bucket-pg').value=p.placement_group??groups.find(g=>g.name==='Standard')?.id??groups[0]?.id??'';$('bucket-inherit-replicas').checked=!(p.replica_override??0);$('bucket-replicas').value=String(p.redundancy.replicas||1);$('bucket-unlimited').checked=l.absolute_unlimited;$('bucket-quota').value=l.absolute_unlimited&&BigInt(l.absolute_quota_bytes)===0n?'1G':quotaText(l.absolute_quota_bytes);$('bucket-quota').setCustomValidity('');
   $('bucket-accounting').value=l.quota_accounting;$('bucket-guaranteed').value=quotaText(l.guaranteed_quota_bytes);$('bucket-object-size').innerHTML=(create||l.metadata_reserve_ppm===150000)?'<option value="5">1M (Blockdevices)</option>':'<option value="255">Bestehende Einstellung</option>';$('bucket-owner-section').hidden=!create;
@@ -182,7 +224,7 @@ return `<tr data-bucket="${b.id}"><td><div class="user-cell"><span class="bucket
   p.limits={...p.limits,quota_accounting:$('bucket-accounting').value,absolute_unlimited:unlimited,absolute_quota_bytes:unlimited?base.policy.limits.absolute_quota_bytes:parseQuota($('bucket-quota').value).toString(),metadata_reserve_ppm:quotaInfo.overhead,guaranteed_quota_bytes:parseQuota($('bucket-guaranteed').value).toString()};
   if(!unlimited&&BigInt(p.limits.guaranteed_quota_bytes)>BigInt(p.limits.absolute_quota_bytes))throw Error('Garantierter Platz darf die maximale Größe nicht überschreiten.');
   const name=$('bucket-name').value;if(!name||new TextEncoder().encode(name).length>255||name.includes('\0'))throw Error('Der Name muss 1 bis 255 UTF-8-Bytes lang sein.');
-  return {...base,name,policy:p,format:editor.create?$('bucket-format').value:base.format};
+  return {...base,name,policy:p,encrypted:editor.create?$('bucket-encrypted').checked:!!base.encrypted,format:editor.create?$('bucket-format').value:base.format};
  }
  $('bucket-create-dialog').addEventListener('cancel',e=>{if(editorPending)e.preventDefault()});
  configureDialog($('bucket-create-dialog'),{canClose:async({signal})=>{if(editorPending)return false;if(createProgress?.created&&!createProgress.initialized)return ui.confirm({title:'Initialisierung unvollständig',message:'Der Bucket ist bereits angelegt. Ohne erfolgreiche Initialisierung fortfahren und den Dialog schließen?',confirmLabel:'Trotzdem schließen',cancelLabel:'Erneut versuchen',signal});return true}});
@@ -191,7 +233,19 @@ return `<tr data-bucket="${b.id}"><td><div class="user-cell"><span class="bucket
   try{
    if(!createProgress?.created){await refreshQuota();if(!$('bucket-unlimited').checked&&!$('bucket-quota').reportValidity())return}
    const b=createProgress?.created?createProgress.bucket:readEditor(),owner=createProgress?.created?createProgress.owner:$('bucket-owner').value;
-   const signature=JSON.stringify([policyBytes(b),b.policy.placement_group,b.policy.replica_override??0,owner,b.format]);if(createProgress?.signature!==signature)createProgress={signature,id:newID(),grantID:newID(),initializationID:newID(),initializationState:{},bucket:b,owner,created:false,initialized:false,granted:false};
+   const signature=JSON.stringify([policyBytes(b),b.policy.placement_group,b.policy.replica_override??0,owner,b.format,b.encrypted]);if(createProgress?.signature!==signature)createProgress={signature,id:newID(),grantID:newID(),initializationID:newID(),initializationState:{},bucket:b,owner,created:false,initialized:false,granted:false};
+   if(editor.create&&b.encrypted&&b.format&&!owner)throw Error('Für die Initialisierung eines verschlüsselten Formats zuerst einen Benutzer freigeben.');
+   if(editor.create&&b.encrypted&&owner&&!createProgress.packedKey){
+    const target=users.find(user=>user.id===owner);if(!target)throw Error('Benutzer nicht gefunden.');
+    let {password}=await askCredential([target],'Erste verschlüsselte Freigabe');
+    try{
+     await verifyCredential(target,password);
+     const key=crypto.getRandomValues(new Uint8Array(32));
+     createProgress.bucketKey=key;
+     createProgress.packedKey=Array.from(await sealForCredential(target.public_key,key),byte=>byte.toString(16).padStart(2,'0')).join('');
+     bucketKeys.set(b.id,key);
+    }finally{password=''}
+   }
    let result;
    if(editor.create){
     await finishBucketCreation({connection:connection(),plugins:formatPlugins,progress:createProgress,onCreated:()=>{$('bucket-policy-fields').disabled=true}});
@@ -225,18 +279,38 @@ return `<tr data-bucket="${b.id}"><td><div class="user-cell"><span class="bucket
   for(const control of document.querySelectorAll('[data-grant-level]'))control.onchange=()=>{
    const i=Number(control.closest('[data-grant-row]').dataset.grantRow),mask=Number(control.value);saveGrant(i,mask,!mask);
   };
+  if(access?.encrypted)for(const control of document.querySelectorAll('[data-grant-level]'))control.querySelector('option[value="4"]')?.remove();
   for(const button of document.querySelectorAll('[data-grant-remove]'))button.onclick=()=>saveGrant(Number(button.dataset.grantRemove),0,true);
  }
  $('bucket-grant-add').onclick=()=>{const user=availableUsers(null)[0];if(!user)return;grantRows.push({user:user.id,mask:0,draft:true});renderAccess();$('bucket-grants').querySelector('[data-grant-row]:last-child select')?.focus()};
  async function saveGrant(index,mask,remove){
   const owner=access,row=grantRows[index];if(!owner||!row)return;
+  if(remove&&owner.encrypted&&grantRows.length===1){$('bucket-create-dialog').close();openAction(owner.id,'delete');return}
   const signature=`${row.user}:${mask}`;if(!grantRetry.has(signature))grantRetry.set(signature,newID());const operation=grantRetry.get(signature);
   for(const control of $('bucket-grants').querySelectorAll('input,select,button'))control.disabled=true;$('bucket-grant-add').disabled=true;$('bucket-access-error').textContent='';
   try{
-   if(mask)await connection().grantBucket(owner.id,row.user,mask,operation);else await connection().revokeBucket(owner.id,row.user,operation);
-   if(access!==owner||!$('bucket-create-dialog').open)return;for(const key of grantRetry.keys())if(key.startsWith(row.user+':'))grantRetry.delete(key);row.mask=mask;row.draft=false;if(remove)grantRows.splice(index,1);await load();
+   let packedKey='';
+   if(mask&&owner.encrypted&&row.draft){
+    const target=users.find(user=>user.id===row.user);if(!target?.public_key)throw Error('Für diesen Benutzer fehlt ein öffentlicher Schlüssel.');
+    let key;
+    if((owner.grants??[]).some(grant=>grant.packed_key))key=await acquireKey(owner);
+    else{
+     let {password}=await askCredential([target],'Erste verschlüsselte Freigabe');
+     try{await verifyCredential(target,password);key=crypto.getRandomValues(new Uint8Array(32));bucketKeys.set(owner.id,key)}finally{password=''}
+    }
+    packedKey=Array.from(await sealForCredential(target.public_key,key),byte=>byte.toString(16).padStart(2,'0')).join('');
+   }
+   if(mask)await connection().grantBucket(owner.id,row.user,mask,operation,packedKey);else await connection().revokeBucket(owner.id,row.user,operation);
+   if(access!==owner||!$('bucket-create-dialog').open)return;for(const key of grantRetry.keys())if(key.startsWith(row.user+':'))grantRetry.delete(key);row.mask=mask;row.draft=false;if(remove)grantRows.splice(index,1);
+   // The current bucket may be outside the visible search page. Keep its grant
+   // material current so a second grant reuses the same bucket key.
+   const grants=(owner.grants??[]).filter(grant=>grant.user_id!==row.user);
+   if(mask)grants.push({user_id:row.user,permissions:mask,packed_key:packedKey||(owner.grants??[]).find(grant=>grant.user_id===row.user)?.packed_key||''});
+   access={...owner,grants};
+   await load();
+   const refreshed=buckets.find(bucket=>bucket.id===owner.id);if(refreshed){access=refreshed;grantRows=(refreshed.grants??[]).map(grant=>({user:grant.user_id,mask:effectiveAccess(grant.permissions)}))}
   }catch(e){if(access===owner)$('bucket-access-error').textContent=e.message}
-  finally{if(access===owner&&$('bucket-create-dialog').open)renderAccess()}
+  finally{if(access?.id===owner.id&&$('bucket-create-dialog').open)renderAccess()}
  }
  function openAction(id,kind){
   const b=buckets.find(b=>b.id===id);if(!b||b.id===SYSTEM||b.state==='deleting'||deletionJobs.get(b.id)?.state==='pending')return;action={bucket:b,kind};actionRetry=kind==='delete'?deletionJobs.get(b.id)??null:null;
@@ -284,5 +358,5 @@ return `<tr data-bucket="${b.id}"><td><div class="user-cell"><span class="bucket
   }catch(e){if(seq===epoch)$('buckets-error').textContent=e.message}finally{syncingCatalog=false;if(pendingCatalog.size)void fetchNewBuckets()}
  }
  function refreshThroughput(){for(const cell of $('bucket-rows').querySelectorAll('[data-bucket-throughput]'))cell.innerHTML=bucketThroughput(statsEntries(),cell.dataset.bucketThroughput)}
- return {load,openCreate,render,refreshThroughput,syncStats,clear(){deletionJobs.clear();epoch++;seenStats.clear();checkedCatalog.clear();pendingCatalog.clear();clearTimeout(poll);search.clear();pager.clear();pageMeta={};userSearchEpoch++;clearTimeout(userSearchTimer);userChoices=[];buckets=[];users=[];render()}};
+ return {load,openCreate,render,refreshThroughput,syncStats,acquireKey,clear(){for(const key of bucketKeys.values())key.fill(0);bucketKeys.clear();deletionJobs.clear();epoch++;seenStats.clear();checkedCatalog.clear();pendingCatalog.clear();clearTimeout(poll);search.clear();pager.clear();pageMeta={};userSearchEpoch++;clearTimeout(userSearchTimer);userChoices=[];buckets=[];users=[];render()}};
 }

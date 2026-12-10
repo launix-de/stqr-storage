@@ -53,7 +53,7 @@ function beginSession(session){
 
 async function sessionFetch(method='GET',headers={}){return fetch('/api/session',{method,headers,credentials:'same-origin'})}
 $('login-form').addEventListener('submit',async e=>{e.preventDefault();const submit=e.submitter;submit.disabled=true;$('login-error').textContent='';try{const credential=await authorizationHeader(location.origin,$('username').value,$('password').value);const response=await sessionFetch('POST',{Authorization:credential.authorization});if(!response.ok){const failure=await response.json().catch(()=>({}));throw Error(response.status===503?'Die Node wartet auf die Aufnahme durch den Cluster. Bitte anschließend mit dem Zielkonto anmelden.':response.status===401?'Benutzername oder Passwort ist nicht korrekt.':response.status===403&&failure.error==='administrator required'?'Für das Dashboard ist ein Administratorkonto erforderlich.':response.status===403?'Zugriff auf das Dashboard verweigert.':'Anmeldung nicht möglich.')}const data=await response.json();$('password').value='';beginSession(data)}catch(e){$('login-error').textContent=e.message}finally{submit.disabled=false}});
-$('logout').addEventListener('click',async()=>{rateRefresh?.stop();try{await sessionFetch('DELETE',{'X-CSRF-Token':node.csrf})}catch{}formatPlugins.clear();volumeGrowth.clear();node?.stop();$('app').hidden=true;$('login').hidden=false;$('password').focus()});
+$('logout').addEventListener('click',async()=>{rateRefresh?.stop();try{await sessionFetch('DELETE',{'X-CSRF-Token':node.csrf})}catch{}formatPlugins.clear();bucketViews.clear();volumeGrowth.clear();node?.stop();$('app').hidden=true;$('login').hidden=false;$('password').focus()});
 function showView(view){
  for(const b of document.querySelectorAll('[data-view]'))b.classList.toggle('selected',b.dataset.view===view);
  for(const name of ['volumes','buckets','users','groups','settings'])$(name+'-view').hidden=view!==name;
@@ -62,12 +62,12 @@ function showView(view){
  if(view==='settings')node.getConfig().then(applyConfig).catch(e=>toast(e.message,true));if(view==='users')userViews.load();if(view==='buckets')bucketViews.load();
 }
 for(const button of document.querySelectorAll('[data-view]'))button.addEventListener('click',()=>showView(button.dataset.view));
-function requireLogin(message){rateRefresh?.stop();formatPlugins.clear();volumeGrowth.clear();node?.stop();$('app').hidden=true;$('login').hidden=false;$('password').value='';$('login-error').textContent=message;$('password').focus()}
+function requireLogin(message){rateRefresh?.stop();formatPlugins.clear();bucketViews.clear();volumeGrowth.clear();node?.stop();$('app').hidden=true;$('login').hidden=false;$('password').value='';$('login-error').textContent=message;$('password').focus()}
 const recoveryView=setupRecovery({connection:()=>node,config:()=>configView,states:nodeStates,toast,newID,refresh:target=>refreshConfig(target)});
 const forceView=setupForceDisconnect({connection:()=>node,config:()=>configView,states:nodeStates,toast,newID,refresh:()=>refreshConfig()});
 $('add-error').insertAdjacentHTML('beforebegin','<section id="volume-pg-selection" class="bucket-form-section"></section>');
 const pgViews=setupPlacementGroups({connection:()=>node,escape,toast,states:nodeStates});
-const formatPlugins=new FormatPlugins({toast,onChange:()=>bucketViews.render(),connect:async(bucket,{signal})=>{const {Client}=await import('/assets/sdk/index.mjs');return Client.connect({endpoint:location.origin,bucket:bucket.id,format:bucket.format,csrf:node.csrf,routing:'gateway',signal})}});
+const formatPlugins=new FormatPlugins({toast,onChange:()=>bucketViews.render(),connect:async(bucket,{signal,bucketKey})=>{const {Client}=await import('/assets/sdk/index.mjs');if(bucket.encrypted&&!bucketKey)bucketKey=await bucketViews.acquireKey(bucket);return Client.connect({endpoint:location.origin,bucket:bucket.id,format:bucket.format,csrf:node.csrf,routing:'gateway',signal,bucketKey})}});
 const bucketViews=setupBucketViews({formatPlugins,onUsersChanged:()=>userViews.load(true),connection:()=>node,escape,toast,showView,statsEntries:()=>currentSnapshots(configView,nodeStates,true)});
 const userViews=setupUserViews({connection:()=>node,currentUsername:()=>$('profile-name').textContent,escape,toast,showView,requireLogin,openBucketCreate:options=>bucketViews.openCreate(options),onUserDeleted:()=>bucketViews.load(),statsEntries:()=>currentSnapshots(configView,nodeStates,true)});
 $('bootstrap-change-password').addEventListener('click',event=>{event.preventDefault();userViews.openOwnPassword().catch(error=>toast(error.message,true))});

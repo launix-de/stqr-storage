@@ -47,6 +47,19 @@ func (s *Server) deleteExclusiveUserBuckets(user string) error {
 // client access and no longer participate in the user's logical quota domain.
 func (s *Server) validatePrefixUserDeletion(user string, deleteBuckets bool) error {
 	for _, d := range s.bucketSnapshots() {
+		if d.Encrypted && d.State != BucketDeleting && !d.DeletionComplete && !deleteBuckets {
+			owned, shared := false, false
+			for _, grant := range d.Grants {
+				if grant.UserID == user {
+					owned = true
+				} else {
+					shared = true
+				}
+			}
+			if owned && !shared {
+				return fail(409, "delete the encrypted bucket or add another grant before deleting its last key holder")
+			}
+		}
 		if d.PrefixOwnerID != user || d.State == BucketDeleting || d.DeletionComplete {
 			continue
 		}

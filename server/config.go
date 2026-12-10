@@ -41,7 +41,7 @@ type NodeConfig struct {
 type BootstrapAdmin struct {
 	Username  string `yaml:"username" json:"username"`
 	PublicKey string `yaml:"public_key,omitempty" json:"-"`
-	Password  string `yaml:"password,omitempty" json:"-"` // initial credential retained for recovery; hidden from dashboard/API
+	Password  string `yaml:"-" json:"-"` // test-only compatibility; never parsed or persisted by the server
 }
 type bootstrapMarker struct {
 	Username  string `yaml:"username"`
@@ -362,12 +362,7 @@ func loadConfig(path string, o Options) (Config, error) {
 		c.Auth.BootstrapAdmin.Username = "admin"
 		c.Auth.BootstrapAdmin.PublicKey = o.values["bootstrap-public-key"]
 		if c.Auth.BootstrapAdmin.PublicKey == "" {
-			if c.Auth.BootstrapAdmin.Password, e = randomSecret(); e != nil {
-				return c, e
-			}
-			if c.Auth.BootstrapAdmin.PublicKey, e = client.NewPublicCredential(c.Auth.BootstrapAdmin.Password); e != nil {
-				return c, e
-			}
+			return c, errors.New("new cluster requires --bootstrap-public-key from a client-side credential generator")
 		}
 	}
 	if e = validateConfig(c); e != nil {
@@ -473,7 +468,7 @@ func saveConfig(path string, c Config) error {
 	if existing, err := os.ReadFile(path); err == nil {
 		var previous struct {
 			ClusterID string `yaml:"cluster_id"`
-			Auth struct {
+			Auth      struct {
 				BootstrapAdmin BootstrapAdmin `yaml:"bootstrap_admin"`
 			} `yaml:"auth"`
 		}
@@ -484,14 +479,13 @@ func saveConfig(path string, c Config) error {
 			if c.Auth.BootstrapAdmin.Username == "" {
 				c.Auth.BootstrapAdmin.Username = previous.Auth.BootstrapAdmin.Username
 			}
-			if c.Auth.BootstrapAdmin.Password == "" {
-				c.Auth.BootstrapAdmin.Password = previous.Auth.BootstrapAdmin.Password
-			}
 			if c.Auth.BootstrapAdmin.PublicKey == "" {
 				c.Auth.BootstrapAdmin.PublicKey = previous.Auth.BootstrapAdmin.PublicKey
 			}
 		}
 	}
+	// Legacy YAML may still contain an initial password. Never republish it.
+	c.Auth.BootstrapAdmin.Password = ""
 	b, e := yaml.Marshal(c)
 	if e != nil {
 		return e

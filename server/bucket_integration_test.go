@@ -28,7 +28,10 @@ func bucketPolicyBody(t *testing.T, b *Bucket) []byte {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return data[:len(data)-4]
+	// BUCKET_INFO appends rights, encrypted flag, packed key and caller's
+	// public credential after the policy fields. The direct Info call has
+	// empty key/credential strings.
+	return data[:len(data)-7]
 }
 func adminBucketMessage(t *testing.T, s *Server, opcode uint16, body []byte) (client.Message, int, client.Message) {
 	t.Helper()

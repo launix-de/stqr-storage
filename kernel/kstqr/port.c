@@ -2,6 +2,9 @@
 #include "port.h"
 #include "kstqr.h"
 #include <crypto/hash.h>
+#include <crypto/aead.h>
+#include <crypto/curve25519.h>
+#include <crypto/utils.h>
 #include "ed25519/ed25519.h"
 #include <linux/in.h>
 #include <linux/delay.h>
@@ -20,6 +23,8 @@
 #include <linux/timer.h>
 #include <linux/version.h>
 #include <linux/completion.h>
+#include <linux/hex.h>
+#include <linux/scatterlist.h>
 #include <net/net_namespace.h>
 #include <net/sock.h>
 /* Unkeyed transforms are immutable after module initialization. Every caller
@@ -28,6 +33,24 @@
  * is drained before the algorithm references below are released.
  */
 static struct crypto_shash *sq_sha1, *sq_sha256;
+struct sq_crypto_wait { struct completion done; int err; };
+static void sq_crypto_done(void *opaque, int err)
+{
+	struct crypto_async_request *request = opaque;
+	struct sq_crypto_wait *wait = request->data;
+	if (err == -EINPROGRESS)
+		return;
+	wait->err = err;
+	complete(&wait->done);
+}
+static int sq_crypto_finish(int err, struct sq_crypto_wait *wait)
+{
+	if (err == -EINPROGRESS || err == -EBUSY) {
+		wait_for_completion(&wait->done);
+		return wait->err;
+	}
+	return err;
+}
 
 static void sq_hash_stop(void)
 {
@@ -222,19 +245,44 @@ int sq_hash(unsigned bits, const void *p, size_t n, stqr_u8 *out)
 	}
 }
 
-int sq_auth_sign(const char *password, const stqr_u8 salt[16],
-                 const void *message, size_t message_len, stqr_u8 signature[64])
+int sq_hmac_sha256(const void *key, size_t key_len, const void *data,
+                   size_t data_len, stqr_u8 out[32])
+{
+	struct crypto_shash *tfm;
+	struct shash_desc *desc;
+	int err;
+
+	if (key_len > 4096 || data_len > 4096)
+		return -E2BIG;
+	tfm = crypto_alloc_shash("hmac(sha256)", 0, 0);
+	if (IS_ERR(tfm))
+		return PTR_ERR(tfm);
+	desc = kmalloc(sizeof(*desc) + crypto_shash_descsize(tfm), GFP_NOFS);
+	if (!desc) {
+		crypto_free_shash(tfm);
+		return -ENOMEM;
+	}
+	desc->tfm = tfm;
+	err = crypto_shash_setkey(tfm, key, key_len);
+	if (!err)
+		err = crypto_shash_digest(desc, data, data_len, out);
+	kfree_sensitive(desc);
+	crypto_free_shash(tfm);
+	return err;
+}
+
+static int sq_derive_material(const char *password, const stqr_u8 salt[16],
+                              stqr_u8 material[64])
 {
 	static const u8 domain[] = "STQR public credential v1";
 	struct crypto_shash *tfm;
 	struct shash_desc *desc;
-	u8 kdf_salt[sizeof(domain) + 16 + 4], material[64], u[32], next[32];
-	u8 public_key[32], private_key[64];
+	u8 kdf_salt[sizeof(domain) + 16 + 4], u[32], next[32];
 	size_t password_len = strlen(password);
 	int err = 0;
 	unsigned int block, round, j;
 
-	if (password_len > 4096 || message_len > 256)
+	if (password_len > 4096)
 		return -EINVAL;
 	tfm = crypto_alloc_shash("hmac(sha256)", 0, 0);
 	if (IS_ERR(tfm))
@@ -259,17 +307,190 @@ int sq_auth_sign(const char *password, const stqr_u8 salt[16],
 			for (j = 0; j < 32; j++) material[block*32+j] ^= u[j];
 		}
 	}
-	ed25519_create_keypair(public_key, private_key, material);
-	ed25519_sign(signature, message, message_len, public_key, private_key);
 free_desc:
-	memzero_explicit(material, sizeof(material));
-	memzero_explicit(private_key, sizeof(private_key));
 	memzero_explicit(u, sizeof(u));
 	memzero_explicit(next, sizeof(next));
-	memzero_explicit(public_key, sizeof(public_key));
 	kfree_sensitive(desc);
 free_tfm:
 	crypto_free_shash(tfm);
+	return err;
+}
+
+int sq_auth_sign(const char *password, const stqr_u8 salt[16],
+                 const void *message, size_t message_len, stqr_u8 signature[64])
+{
+	u8 material[64], public_key[32], private_key[64];
+	int err;
+	if (message_len > 256)
+		return -EINVAL;
+	err = sq_derive_material(password, salt, material);
+	if (!err) {
+		ed25519_create_keypair(public_key, private_key, material);
+		ed25519_sign(signature, message, message_len, public_key, private_key);
+	}
+	memzero_explicit(material, sizeof(material));
+	memzero_explicit(private_key, sizeof(private_key));
+	memzero_explicit(public_key, sizeof(public_key));
+	return err;
+}
+
+static int sq_hex_exact(const char *text, size_t chars, u8 *out)
+{
+	size_t i;
+	for (i = 0; i < chars; i += 2) {
+		int hi = hex_to_bin(text[i]), lo = hex_to_bin(text[i+1]);
+		if (hi < 0 || lo < 0)
+			return -EINVAL;
+		out[i/2] = (u8)((hi << 4) | lo);
+	}
+	return 0;
+}
+
+int sq_open_bucket_key(const char *password, const char *credential,
+                       const char *packed_hex, stqr_u8 out[32])
+{
+	static const char prefix[] = "stqr-pk1:";
+	static const char seal_domain[] = "STQR sealed credential v1";
+	u8 salt[16], recipient[32], frame[93], material[64], public_key[32];
+	u8 secret[32], prk[32], aes_key[32], zero_salt[32] = {0};
+	u8 info[sizeof(seal_domain)+64+1], work[93];
+	struct crypto_aead *tfm = NULL;
+	struct aead_request *req = NULL;
+	struct scatterlist sg;
+	struct sq_crypto_wait wait;
+	int err = -EBADMSG;
+
+	if (!password || !credential || !packed_hex || !out ||
+	    strncmp(credential, prefix, sizeof(prefix)-1) ||
+	    strlen(credential) != sizeof(prefix)-1+32+1+64+1+64 ||
+	    credential[sizeof(prefix)-1+32] != ':' ||
+	    credential[sizeof(prefix)-1+32+1+64] != ':' ||
+	    strlen(packed_hex) != sizeof(frame)*2 || !*password)
+		return -EINVAL;
+	if (sq_hex_exact(credential+sizeof(prefix)-1, 32, salt) ||
+	    sq_hex_exact(credential+sizeof(prefix)-1+32+1+64+1, 64, recipient) ||
+	    sq_hex_exact(packed_hex, sizeof(frame)*2, frame) || frame[0] != 1)
+		return -EINVAL;
+	err = sq_derive_material(password, salt, material);
+	if (err)
+		goto out;
+	if (!curve25519_generate_public(public_key, material+32) ||
+	    crypto_memneq(public_key, recipient, 32) ||
+	    !curve25519(secret, material+32, frame+1)) {
+		err = -EACCES;
+		goto out;
+	}
+	err = sq_hmac_sha256(zero_salt, 32, secret, 32, prk);
+	if (err)
+		goto out;
+	memcpy(info, seal_domain, sizeof(seal_domain));
+	memcpy(info+sizeof(seal_domain), frame+1, 32);
+	memcpy(info+sizeof(seal_domain)+32, recipient, 32);
+	info[sizeof(info)-1] = 1;
+	err = sq_hmac_sha256(prk, 32, info, sizeof(info), aes_key);
+	if (err)
+		goto out;
+	tfm = crypto_alloc_aead("gcm(aes)", 0, 0);
+	if (IS_ERR(tfm)) { err = PTR_ERR(tfm); tfm = NULL; goto out; }
+	err = crypto_aead_setkey(tfm, aes_key, 32);
+	if (err)
+		goto out;
+	err = crypto_aead_setauthsize(tfm, 16);
+	if (err)
+		goto out;
+	req = aead_request_alloc(tfm, GFP_NOFS);
+	if (!req) { err = -ENOMEM; goto out; }
+	memcpy(work, frame, sizeof(work));
+	sg_init_one(&sg, work, sizeof(work));
+	init_completion(&wait.done);
+	aead_request_set_callback(req, CRYPTO_TFM_REQ_MAY_SLEEP,
+				  sq_crypto_done, &wait);
+	aead_request_set_crypt(req, &sg, &sg, 32+16, frame+33);
+	aead_request_set_ad(req, 33);
+	err = sq_crypto_finish(crypto_aead_decrypt(req), &wait);
+	if (!err)
+		memcpy(out, work+33, 32);
+out:
+	memzero_explicit(material, sizeof(material));
+	memzero_explicit(secret, sizeof(secret));
+	memzero_explicit(prk, sizeof(prk));
+	memzero_explicit(aes_key, sizeof(aes_key));
+	memzero_explicit(work, sizeof(work));
+	if (req)
+		aead_request_free(req);
+	if (tfm)
+		crypto_free_aead(tfm);
+	return err;
+}
+
+int sq_aes256gcm(const stqr_u8 key[32], const stqr_u8 nonce[12],
+                 const void *aad, size_t aad_len, const void *input,
+                 size_t length, stqr_u8 *output, stqr_u8 tag[16], int decrypt)
+{
+	struct crypto_aead *tfm = NULL;
+	struct aead_request *req = NULL;
+	struct scatterlist sg[18];
+	u8 *work = NULL;
+	size_t total, remaining, cursor;
+	unsigned entries = 0;
+	struct sq_crypto_wait wait;
+	int err;
+	if (!key || !nonce || !aad || (length && (!input || !output)) ||
+	    !tag || aad_len > 4096 || length > 65536)
+		return -EINVAL;
+	total = aad_len + length + 16;
+	work = kvmalloc(total, GFP_NOFS);
+	if (!work)
+		return -ENOMEM;
+	memcpy(work, aad, aad_len);
+	if (length)
+		memcpy(work+aad_len, input, length);
+	if (decrypt)
+		memcpy(work+aad_len+length, tag, 16);
+	tfm = crypto_alloc_aead("gcm(aes)", 0, 0);
+	if (IS_ERR(tfm)) { err = PTR_ERR(tfm); tfm = NULL; goto out; }
+	err = crypto_aead_setkey(tfm, key, 32);
+	if (err)
+		goto out;
+	err = crypto_aead_setauthsize(tfm, 16);
+	if (err)
+		goto out;
+	req = aead_request_alloc(tfm, GFP_NOFS);
+	if (!req) { err = -ENOMEM; goto out; }
+	sg_init_table(sg, ARRAY_SIZE(sg));
+	for (cursor = 0, remaining = total; remaining; ) {
+		u8 *at = work + cursor;
+		unsigned offset = offset_in_page(at);
+		size_t part = min_t(size_t, remaining, PAGE_SIZE-offset);
+		struct page *page = is_vmalloc_addr(at) ? vmalloc_to_page(at) :
+							virt_to_page(at);
+		if (entries >= ARRAY_SIZE(sg) || !page) { err = -E2BIG; goto out; }
+		sg_set_page(&sg[entries++], page, part, offset);
+		cursor += part;
+		remaining -= part;
+	}
+	sg_mark_end(&sg[entries-1]);
+	init_completion(&wait.done);
+	aead_request_set_callback(req, CRYPTO_TFM_REQ_MAY_SLEEP,
+				  sq_crypto_done, &wait);
+	aead_request_set_crypt(req, sg, sg, length + (decrypt ? 16 : 0),
+				   (u8 *)nonce);
+	aead_request_set_ad(req, aad_len);
+	err = sq_crypto_finish(decrypt ? crypto_aead_decrypt(req) :
+					  crypto_aead_encrypt(req), &wait);
+	if (!err) {
+		if (length)
+			memcpy(output, work+aad_len, length);
+		if (!decrypt)
+			memcpy(tag, work+aad_len+length, 16);
+	}
+out:
+	memzero_explicit(work, total);
+	kvfree(work);
+	if (req)
+		aead_request_free(req);
+	if (tfm)
+		crypto_free_aead(tfm);
 	return err;
 }
 

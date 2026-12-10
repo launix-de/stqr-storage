@@ -24,6 +24,9 @@ type Subscription struct {
 	cacheContext         context.Context
 	mu                   sync.RWMutex
 	client               *Client
+	encryptionKey        [32]byte
+	encrypted            bool
+	objectID             ObjectID
 	id                   ID
 	source               *objectTransport
 	options              SubscribeOptions
@@ -56,6 +59,7 @@ func (c *Client) Invalidate(ctx context.Context, id ObjectID, opt InvalidateOpti
 }
 
 func (c *Client) subscribe(ctx context.Context, id ObjectID, opt SubscribeOptions, opcode uint16) (*Subscription, error) {
+	key, encrypted := c.encryptedKey()
 	ctx = c.memoryContext(ctx)
 	if err := c.ready(ctx); err != nil {
 		return nil, err
@@ -70,7 +74,7 @@ func (c *Client) subscribe(ctx context.Context, id ObjectID, opt SubscribeOption
 	if pool := contextMemory(ctx); pool != nil {
 		cacheContext = WithMemoryBudget(cacheContext, pool)
 	}
-	sub := &Subscription{retention: &subscriptionRetention{}, cacheContext: cacheContext, client: c, id: opt.ID, options: opt, changed: make(chan struct{}, 1)}
+	sub := &Subscription{retention: &subscriptionRetention{}, cacheContext: cacheContext, client: c, encryptionKey: key, encrypted: encrypted, objectID: id, id: opt.ID, options: opt, changed: make(chan struct{}, 1)}
 	c.subMu.Lock()
 	if c.subscriptions == nil {
 		c.subscriptions = map[ID]weak.Pointer[Subscription]{}
@@ -89,9 +93,14 @@ func (c *Client) subscribe(ctx context.Context, id ObjectID, opt SubscribeOption
 	e := Encoder{}
 	c.objectRef(&e, id)
 	e.ID(opt.ID)
-	e.Bool(opt.Ranged)
-	e.U64(opt.Offset)
-	e.U64(opt.Length)
+	e.Bool(opt.Ranged && !encrypted)
+	if encrypted {
+		e.U64(0)
+		e.U64(0)
+	} else {
+		e.U64(opt.Offset)
+		e.U64(opt.Length)
+	}
 	e.Bool(opt.Resume != nil)
 	if opt.Resume != nil {
 		e.U64(*opt.Resume)
@@ -111,7 +120,7 @@ func (c *Client) subscribe(ctx context.Context, id ObjectID, opt SubscribeOption
 	info := readObjectInfo(&d)
 	mode, total, digest, data := decodeTransfer(&d)
 	expected := info.Length
-	if opt.Ranged {
+	if opt.Ranged && !encrypted {
 		expected = min(opt.Length, info.Length-min(opt.Offset, info.Length))
 	}
 	if d.Done() != nil || returned != opt.ID || cursor == 0 || total != expected || total > 16<<20 {
@@ -145,6 +154,19 @@ func (c *Client) subscribe(ctx context.Context, id ObjectID, opt SubscribeOption
 	}
 	if err == nil {
 		err = c.acceptObjectInfo(info)
+	}
+	if err == nil && encrypted {
+		var cleartext []byte
+		cleartext, err = decryptObjectBytes(key, id, data)
+		if err == nil {
+			info = encryptedInfo(info, cleartext)
+			if opt.Ranged {
+				start := min(opt.Offset, uint64(len(cleartext)))
+				end := min(uint64(len(cleartext)), opt.Offset+opt.Length)
+				cleartext = cleartext[start:end]
+			}
+			data = cleartext
+		}
 	}
 	if err != nil {
 		sub.cleanup.Stop()
@@ -267,6 +289,23 @@ func (s *Subscription) applyLocked(u ObjectUpdate) {
 	}
 	if !s.valid {
 		return
+	}
+	if s.encrypted && u.Change == UpdateReplace {
+		cleartext, err := decryptObjectBytes(s.encryptionKey, s.objectID, u.Data)
+		if err != nil {
+			s.valid = false
+			s.err = ErrSubscriptionResync
+			return
+		}
+		u.NewLength = uint64(len(cleartext))
+		u.Offset = 0
+		if s.options.Ranged {
+			start := min(s.options.Offset, uint64(len(cleartext)))
+			end := min(uint64(len(cleartext)), s.options.Offset+s.options.Length)
+			u.Offset = s.options.Offset
+			cleartext = cleartext[start:end]
+		}
+		u.Data = cleartext
 	}
 	switch u.Change {
 	case UpdateReplace:

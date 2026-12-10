@@ -38,6 +38,7 @@ type wireObjectPeer struct {
 	dropNext         atomic.Bool
 	holdNext         atomic.Bool
 	stallRead        atomic.Bool
+	readRequests     atomic.Int64
 	corruptRead      atomic.Bool
 	readGate         chan struct{}
 	commits          atomic.Int64
@@ -315,6 +316,9 @@ func (p *wireObjectPeer) serve(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		case objectGet, objectGetRange, objectStat:
+			if m.Opcode != objectStat {
+				p.readRequests.Add(1)
+			}
 			p.mu.Lock()
 			data, exists := p.data[id]
 			data = bytes.Clone(data)

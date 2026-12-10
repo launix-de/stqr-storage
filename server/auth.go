@@ -79,6 +79,15 @@ func (s *Server) readStoredBlob(name string, dst any) error {
 // System writes grow only the regular admin file. No fixed maximum is imposed;
 // allocation/I/O failure is reported as 507 rather than pretending to have space.
 func (s *Server) writeBlob(name string, value any) error {
+	if name == "accounts" {
+		if image, ok := value.(accountsImage); ok {
+			image = cloneAccountsImage(image)
+			for i := range image.Users {
+				image.Users[i].BootstrapPrivateKey = ""
+			}
+			value = image
+		}
+	}
 	b, e := json.Marshal(value)
 	if e != nil {
 		return e
@@ -228,29 +237,28 @@ func (s *Server) initAccounts(allowBootstrap bool) error {
 			return errors.New("system account object missing from nonempty admin volume")
 		}
 		a := s.cfg.Auth.BootstrapAdmin
-		credential, e := client.ParsePublicCredential(a.PublicKey)
-		if e != nil {
+		if _, e := client.ParsePublicCredential(a.PublicKey); e != nil {
 			return e
 		}
-		initialPrivateKey := ""
-		if a.Password != "" {
-			private, public, err := client.DeriveCredential(a.Password, credential.Salt)
-			if err != nil {
-				return err
-			}
-			if public != a.PublicKey {
-				return errors.New("bootstrap public key does not match initial password")
-			}
-			initialPrivateKey = hex.EncodeToString(private)
-			clear(private)
-		}
-		return s.writeBlob("accounts", accountsImage{Schema: 1, Users: []account{{ID: newID(), Name: a.Username, Role: "ADMIN", PublicKey: a.PublicKey, BootstrapPrivateKey: initialPrivateKey}}})
+		return s.writeBlob("accounts", accountsImage{Schema: 1, Users: []account{{ID: newID(), Name: a.Username, Role: "ADMIN", PublicKey: a.PublicKey}}})
 	}
 	if e != nil {
 		return e
 	}
 	if users.Schema != 1 || len(users.Users) == 0 {
 		return errors.New("invalid system account image")
+	}
+	// Retire private bootstrap keys written by earlier releases before the node
+	// can serve requests. No new account image may carry this legacy field.
+	scrubbed := false
+	for i := range users.Users {
+		if users.Users[i].BootstrapPrivateKey != "" {
+			users.Users[i].BootstrapPrivateKey = ""
+			scrubbed = true
+		}
+	}
+	if scrubbed {
+		return s.writeBlob("accounts", users)
 	}
 	return nil
 }

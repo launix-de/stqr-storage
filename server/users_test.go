@@ -65,8 +65,8 @@ func TestUserCommandsPersistAndDeduplicateWithoutSecrets(t *testing.T) {
 		t.Fatal("duplicate username accepted")
 	}
 	list, status := s.dispatchAs(userMessage(client.UserList, client.Encoder{}), nil, p)
-	if status != 200 || bytes.Contains(list, []byte("password_hash")) || bytes.Contains(list, []byte(u.PublicKey)) {
-		t.Fatal("list leaked verifier")
+	if status != 200 || bytes.Contains(list, []byte("password_hash")) || !bytes.Contains(list, []byte(u.PublicKey)) {
+		t.Fatal("list must expose public credential but no password verifier")
 	}
 	d := client.Decoder{B: list}
 	d.V()
@@ -79,6 +79,7 @@ func TestUserCommandsPersistAndDeduplicateWithoutSecrets(t *testing.T) {
 		d.Text()
 		d.U8()
 		d.Bool()
+		d.Text()
 	}
 	if d.Done() != nil {
 		t.Fatal("USER_LIST layout")

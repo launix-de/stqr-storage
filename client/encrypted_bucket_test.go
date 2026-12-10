@@ -1,0 +1,205 @@
+// SPDX-License-Identifier: GPL-3.0-only
+package client
+
+import (
+	"bytes"
+	"context"
+	"encoding/hex"
+	"testing"
+	"time"
+)
+
+func encryptedBucketInfoFixture(id BucketID, encrypted bool, packed, public string) []byte {
+	e := Encoder{}
+	e.ID(id)
+	e.U64(1)
+	e.Text("encrypted-fixture")
+	e.U8(0) // active
+	e.U8(0) // hdd
+	e.U8(0) // count
+	e.U8(0) // single
+	e.U16(1)
+	e.U16(0)
+	e.U16(0)
+	e.Bool(false)
+	e.U16(0)
+	e.U64(0)
+	e.U8(0) // logical quota
+	e.U64(0)
+	e.Bool(true)
+	e.U64(0)
+	e.U32(0)
+	e.U32(uint32(BucketAccessReadWrite))
+	e.Bool(encrypted)
+	e.Text(packed)
+	e.Text(public)
+	return e.B
+}
+
+func TestEncryptedBucketInfoRequiresCompleteKey(t *testing.T) {
+	id := BucketID{3}
+	_, public, err := DeriveCredential("fixture-password", [16]byte{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var key [32]byte
+	key[0] = 9
+	frame, err := SealForCredential(public, key[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	packed := hex.EncodeToString(frame)
+	for _, tc := range []struct {
+		name    string
+		packed  string
+		public  string
+		wantErr bool
+	}{
+		{"valid", packed, public, false},
+		{"missing packed key", "", public, true},
+		{"missing public key", packed, "", true},
+		{"bad hex", "xyz", public, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			security, err := decodeBucketSecurity(encryptedBucketInfoFixture(id, true, tc.packed, tc.public), id, true)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("decode err=%v, wantErr=%v", err, tc.wantErr)
+			}
+			if !tc.wantErr && (!security.encrypted || security.packedKey != packed) {
+				t.Fatal("encrypted bucket security lost")
+			}
+		})
+	}
+	if _, err := decodeBucketSecurity(encryptedBucketInfoFixture(id, false, packed, ""), id, true); err == nil {
+		t.Fatal("raw bucket accepted a packed key")
+	}
+}
+
+func TestEncryptedBucketWirePutReadCiphertext(t *testing.T) {
+	peer, server := newWirePeer(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	c, err := Dial(ctx, server.URL, "user", "credential", peer.bucket, "fs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	var key [32]byte
+	for i := range key {
+		key[i] = byte(i + 1)
+	}
+	c.mu.Lock()
+	c.encrypted, c.encryptionKey = true, key
+	c.mu.Unlock()
+	id := ObjectID{5}
+	cleartext := bytes.Repeat([]byte("secret-pattern"), 12000)
+	info, err := c.Put(ctx, id, cleartext, PutOptions{})
+	if err != nil || info.Length != uint64(len(cleartext)) {
+		t.Fatalf("put encrypted object: %+v %v", info, err)
+	}
+	peer.mu.Lock()
+	wire := bytes.Clone(peer.data[encryptObjectID(key, id)])
+	_, plainAddressExists := peer.data[id]
+	peer.mu.Unlock()
+	if plainAddressExists || len(wire) <= len(cleartext) || bytes.Contains(wire, []byte("secret-pattern")) {
+		t.Fatal("server received clear object ID or payload")
+	}
+	got, info, err := c.Get(ctx, id)
+	if err != nil || !bytes.Equal(got, cleartext) || info.Length != uint64(len(cleartext)) {
+		t.Fatalf("get encrypted object: %+v %v", info, err)
+	}
+	segment, _, err := c.GetRange(ctx, id, encryptedBlockSize-11, 40)
+	if err != nil || !bytes.Equal(segment, cleartext[encryptedBlockSize-11:encryptedBlockSize+29]) {
+		t.Fatalf("range crossing block boundary: %v", err)
+	}
+}
+
+func TestEncryptedAlignedPutRangeWritesFramesWithoutRead(t *testing.T) {
+	peer, server := newWirePeer(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	c, err := Dial(ctx, server.URL, "user", "credential", peer.bucket, "fs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	var key [32]byte
+	key[0] = 91
+	c.mu.Lock()
+	c.encrypted, c.encryptionKey = true, key
+	c.mu.Unlock()
+	id := ObjectID{17}
+	initial := bytes.Repeat([]byte{0x41}, 3*encryptedBlockSize)
+	if _, err := c.Put(ctx, id, initial, PutOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	wireID := encryptObjectID(key, id)
+	peer.mu.Lock()
+	before := bytes.Clone(peer.data[wireID])
+	peer.mu.Unlock()
+	reads := peer.readRequests.Load()
+	replacement := bytes.Repeat([]byte{0x42}, encryptedBlockSize)
+	info, err := c.PutRange(ctx, id, encryptedBlockSize, replacement, PutOptions{})
+	if err != nil || info.Length != uint64(len(initial)) {
+		t.Fatalf("aligned PutRange: %+v %v", info, err)
+	}
+	if peer.readRequests.Load() != reads {
+		t.Fatal("aligned PutRange read old frames")
+	}
+	peer.mu.Lock()
+	after := bytes.Clone(peer.data[wireID])
+	peer.mu.Unlock()
+	if !bytes.Equal(before[:encryptedFullFrameSize], after[:encryptedFullFrameSize]) || !bytes.Equal(before[2*encryptedFullFrameSize:], after[2*encryptedFullFrameSize:]) {
+		t.Fatal("aligned PutRange changed unaffected frames")
+	}
+	opened, err := decryptObjectBytes(key, id, after)
+	if err != nil || !bytes.Equal(opened[encryptedBlockSize:2*encryptedBlockSize], replacement) {
+		t.Fatalf("aligned PutRange payload: %v", err)
+	}
+}
+
+func TestEncryptedBucketLargeAppendFrom(t *testing.T) {
+	peer, server := newWirePeer(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	c, err := Dial(ctx, server.URL, "user", "credential", peer.bucket, "fs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	var key [32]byte
+	key[0] = 77
+	c.mu.Lock()
+	c.encrypted, c.encryptionKey = true, key
+	c.mu.Unlock()
+	id := ObjectID{11}
+	initial := []byte("old-tail")
+	if _, err := c.Put(ctx, id, initial, PutOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	data := bytes.Repeat([]byte("streaming-append-data"), (17<<20)/len("streaming-append-data")+1)
+	data = data[:17<<20]
+	requestID := NewRequestID()
+	result, err := c.AppendFrom(ctx, id, bytes.NewReader(data), uint64(len(data)), AppendOptions{RequestID: requestID})
+	if err != nil || result.StartOffset != uint64(len(initial)) || result.Length != uint64(len(initial)+len(data)) {
+		t.Fatalf("large append: %+v %v", result, err)
+	}
+	replayed, err := c.AppendFrom(ctx, id, bytes.NewReader(data), uint64(len(data)), AppendOptions{RequestID: requestID})
+	if err != nil || replayed.StartOffset != result.StartOffset || replayed.Length != result.Length {
+		t.Fatalf("large append replay: %+v %v", replayed, err)
+	}
+	peer.mu.Lock()
+	wire := bytes.Clone(peer.data[encryptObjectID(key, id)])
+	peer.mu.Unlock()
+	opened, err := decryptObjectBytes(key, id, wire)
+	if err != nil || !bytes.Equal(opened, append(initial, data...)) {
+		t.Fatalf("large streamed append did not preserve data: %v", err)
+	}
+	plainLength := uint64(len(opened))
+	conditionOffset := plainLength - 32
+	var selected bytes.Buffer
+	info, err := c.GetRangeToMatching(ctx, id, 3, 90000, ReadCondition{Length: &plainLength, Offset: conditionOffset, Bytes: opened[conditionOffset:]}, &selected)
+	if err != nil || info.Length != plainLength || !bytes.Equal(selected.Bytes(), opened[3:90003]) {
+		t.Fatalf("bounded conditional encrypted read: %+v %v", info, err)
+	}
+}

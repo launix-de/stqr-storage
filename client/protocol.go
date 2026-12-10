@@ -13,6 +13,10 @@ import (
 // A successful bucket-bound upgrade echoes its canonical hexadecimal ID.
 const BucketHeader = "X-STQR-Bucket"
 
+// CapabilityEncryptedBuckets extends BUCKET_INFO with the caller's sealed
+// bucket key and prevents encrypted clients from falling back to raw storage.
+const CapabilityEncryptedBuckets uint64 = 1 << 27
+
 // FormatHeader declares the opaque client format when opening a bucket.
 const FormatHeader = "X-STQR-Format"
 
@@ -24,17 +28,17 @@ const (
 	Push
 )
 const (
-	Hello                uint16 = 0x0001
-	Ping                 uint16 = 0x0002
-	Event                uint16 = 0x0004
-	StatsGet             uint16 = 0x0008
-	StatsSubscribe       uint16 = 0x0009
-	StatsUnsubscribe     uint16 = 0x000a
-	StatsSnapshotMessage uint16 = 0x000b
-	StatsRatesGet        uint16 = 0x2040 // optional admin completed-interval and weekly rates
-	BucketInfoGet        uint16 = 0x010c
-	BucketObjectList     uint16 = 0x0117
-	BucketFormatOpen     uint16 = 0x0120
+	Hello                   uint16 = 0x0001
+	Ping                    uint16 = 0x0002
+	Event                   uint16 = 0x0004
+	StatsGet                uint16 = 0x0008
+	StatsSubscribe          uint16 = 0x0009
+	StatsUnsubscribe        uint16 = 0x000a
+	StatsSnapshotMessage    uint16 = 0x000b
+	StatsRatesGet           uint16 = 0x2040 // optional admin completed-interval and weekly rates
+	BucketInfoGet           uint16 = 0x010c
+	BucketObjectList        uint16 = 0x0117
+	BucketFormatOpen        uint16 = 0x0120
 	UserQuotaGet            uint16 = 0x2041
 	UserQuotaSet            uint16 = 0x2042
 	UserListPage            uint16 = 0x2038

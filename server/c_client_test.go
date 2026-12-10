@@ -76,6 +76,135 @@ func TestCClient(t *testing.T) {
 			t.Fatalf("C client: %v\n%s", err, out)
 		}
 	}
+	t.Run("encrypted", func(t *testing.T) {
+		s := testServer(t)
+		addTestVolume(t, s, "c-encrypted", "hdd", 16<<20)
+		user := bucketProtocolUser(t, s)
+		draft := newTestBucket(t, "c-encrypted")
+		create := client.Encoder{B: bucketPolicyBody(t, draft)}
+		create.Bool(true)
+		_, status, _ := adminBucketMessage(t, s, client.BucketCreate, create.B)
+		if status != 201 {
+			t.Fatal("encrypted create", status)
+		}
+		key := bytes.Repeat([]byte{0x42}, 32)
+		frame, err := client.SealForCredential(user.PublicKey, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		uid, _ := parseID(user.ID)
+		grant := client.Encoder{}
+		grant.ID(client.ID(draft.ID()))
+		grant.ID(client.ID(uid))
+		grant.U32(uint32(BucketRead | BucketWrite | BucketDelete))
+		grant.Text(hex.EncodeToString(frame))
+		_, status, _ = adminBucketMessage(t, s, client.BucketGrant, grant.B)
+		if status != 200 {
+			t.Fatal("encrypted grant", status)
+		}
+		host := httptest.NewServer(s.Handler())
+		defer host.Close()
+		run(t, host.URL, user.Name, "bucket-test-password", draft.ID().String(), "encrypted")
+	})
+	t.Run("encrypted-append-lost", func(t *testing.T) {
+		s := testServer(t)
+		addTestVolume(t, s, "c-encrypted-append-lost", "hdd", 16<<20)
+		user := bucketProtocolUser(t, s)
+		draft := newTestBucket(t, "c-encrypted-append-lost")
+		create := client.Encoder{B: bucketPolicyBody(t, draft)}
+		create.Bool(true)
+		if _, status, _ := adminBucketMessage(t, s, client.BucketCreate, create.B); status != 201 {
+			t.Fatal("encrypted create", status)
+		}
+		key := bytes.Repeat([]byte{0x42}, 32)
+		frame, err := client.SealForCredential(user.PublicKey, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		uid, _ := parseID(user.ID)
+		grant := client.Encoder{}
+		grant.ID(client.ID(draft.ID()))
+		grant.ID(client.ID(uid))
+		grant.U32(uint32(BucketRead | BucketWrite))
+		grant.Text(hex.EncodeToString(frame))
+		if _, status, _ := adminBucketMessage(t, s, client.BucketGrant, grant.B); status != 200 {
+			t.Fatal("encrypted grant", status)
+		}
+		backend := httptest.NewServer(s.Handler())
+		defer backend.Close()
+		var attempts, dropped atomic.Int32
+		proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if !websocket.IsWebSocketUpgrade(r) {
+				s.Handler().ServeHTTP(w, r)
+				return
+			}
+			header := r.Header.Clone()
+			for _, name := range []string{"Connection", "Upgrade", "Sec-WebSocket-Version", "Sec-WebSocket-Key", "Sec-WebSocket-Protocol", "Sec-WebSocket-Extensions"} {
+				header.Del(name)
+			}
+			upstream, response, err := (&websocket.Dialer{Subprotocols: []string{"stqr.v2"}}).Dial("ws"+strings.TrimPrefix(backend.URL, "http")+r.URL.RequestURI(), header)
+			if err != nil {
+				if response != nil {
+					response.Body.Close()
+				}
+				http.Error(w, err.Error(), http.StatusBadGateway)
+				return
+			}
+			defer upstream.Close()
+			canonical := http.Header{}
+			if id := response.Header.Get(client.BucketHeader); id != "" {
+				canonical.Set(client.BucketHeader, id)
+			}
+			downstream, err := (&websocket.Upgrader{Subprotocols: []string{"stqr.v2"}}).Upgrade(w, r, canonical)
+			if err != nil {
+				return
+			}
+			defer downstream.Close()
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				defer downstream.Close()
+				for {
+					kind, raw, readErr := upstream.ReadMessage()
+					if readErr != nil {
+						return
+					}
+					if kind == websocket.BinaryMessage {
+						m, decodeErr := client.DecodeMessage(raw)
+						if decodeErr == nil && m.Kind == client.Response && m.Opcode == 0x0103 && dropped.CompareAndSwap(0, 1) {
+							continue // The server committed the range PUT; its confirmation is lost.
+						}
+					}
+					if downstream.WriteMessage(kind, raw) != nil {
+						return
+					}
+				}
+			}()
+			for {
+				kind, raw, readErr := downstream.ReadMessage()
+				if readErr != nil {
+					upstream.Close()
+					<-done
+					return
+				}
+				if kind == websocket.BinaryMessage {
+					m, decodeErr := client.DecodeMessage(raw)
+					if decodeErr == nil && m.Kind == client.Request && m.Opcode == 0x0103 {
+						attempts.Add(1)
+					}
+				}
+				if upstream.WriteMessage(kind, raw) != nil {
+					<-done
+					return
+				}
+			}
+		}))
+		defer proxy.Close()
+		run(t, proxy.URL, user.Name, "bucket-test-password", draft.ID().String(), "encrypted-append-lost")
+		if attempts.Load() != 1 || dropped.Load() != 1 {
+			t.Fatalf("append replay reached server or response was not dropped: attempts=%d dropped=%d", attempts.Load(), dropped.Load())
+		}
+	})
 	t.Run("named", func(t *testing.T) {
 		s := testServer(t)
 		addTestVolume(t, s, "c-client-named", "hdd", 8<<20)

@@ -222,6 +222,7 @@ func (s *Server) executeBuckets(m client.Message, p principal) ([]byte, int, err
 	var target volume.ID
 	var grantedUser string
 	var deleteUsers bool
+	var createEncrypted bool
 	var description BucketDescription
 	var b *Bucket
 	if m.Opcode == client.BucketCreate || m.Opcode == client.BucketCreateInGroup {
@@ -257,6 +258,9 @@ func (s *Server) executeBuckets(m client.Message, p principal) ([]byte, int, err
 				return nil, 0, e
 			}
 		}
+		if len(d.B) > 0 {
+			createEncrypted = d.Bool()
+		}
 		target = id
 		if d.Done() != nil || state != BucketActive {
 			return nil, 0, ErrBucketInvalid
@@ -270,11 +274,20 @@ func (s *Server) executeBuckets(m client.Message, p principal) ([]byte, int, err
 		}
 		description = b.Describe()
 		description.Policy = policy
+		description.Encrypted = createEncrypted
 		creator, e := s.requireBucketAdminOperation(m, p)
 		if e != nil {
 			return nil, 0, e
 		}
+		if createEncrypted {
+			if e := s.requireEncryptedBucketCompatibility(s.ctx); e != nil {
+				return nil, 0, e
+			}
+		}
 		if creator.Role != "ADMIN" {
+			if createEncrypted {
+				return nil, 0, fail(400, "encrypted bucket creation requires a first client-side key grant")
+			}
 			description.PrefixOwnerID = creator.ID
 			description.Grants = []BucketGrant{{UserID: creator.ID, Permissions: BucketAllPermissions}}
 		}
@@ -366,15 +379,31 @@ func (s *Server) executeBuckets(m client.Message, p principal) ([]byte, int, err
 					user := d.ID()
 					grantedUser = user.String()
 					permissions := BucketPermissions(d.U32()).effective()
+					packedKey := ""
+					if len(d.B) > 0 {
+						packedKey = d.Text()
+					}
+					if description.Encrypted && permissions&BucketAppend != 0 && permissions&BucketRead == 0 {
+						return nil, 0, fail(400, "encrypted append grants require read permission for client-side CAS")
+					}
+					if description.Encrypted && packedKey != "" && !validPackedBucketKey(packedKey) || !description.Encrypted && packedKey != "" {
+						return nil, 0, fail(400, "invalid packed bucket key")
+					}
 					found := false
 					for i := range description.Grants {
 						if description.Grants[i].UserID == user.String() {
 							description.Grants[i].Permissions = permissions
+							if packedKey != "" {
+								description.Grants[i].PackedKey = packedKey
+							}
 							found = true
 						}
 					}
 					if !found {
-						description.Grants = append(description.Grants, BucketGrant{UserID: user.String(), Permissions: permissions})
+						if description.Encrypted && packedKey == "" {
+							return nil, 0, fail(400, "encrypted grant requires a packed bucket key")
+						}
+						description.Grants = append(description.Grants, BucketGrant{UserID: user.String(), Permissions: permissions, PackedKey: packedKey})
 					}
 				case client.BucketRevoke:
 					user := d.ID()
@@ -426,6 +455,9 @@ func (s *Server) executeBuckets(m client.Message, p principal) ([]byte, int, err
 		if err = s.validBucketUsers([]BucketGrant{{UserID: grantedUser}}); err != nil {
 			return nil, 0, err
 		}
+	}
+	if m.Opcode == client.BucketRevoke && description.Encrypted && len(description.Grants) == 0 {
+		return nil, 0, fail(409, "the final encrypted bucket grant cannot be revoked; delete the bucket instead")
 	}
 	if err = bucketLocalPolicy(description.Policy); err != nil {
 		return nil, 0, err

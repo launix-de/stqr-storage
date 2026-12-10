@@ -750,7 +750,7 @@ func (s *Server) execute(m client.Message, ws *wsSession, contexts ...context.Co
 		// mutation's update (or a fail-closed RESYNC) before its reply. This is
 		// a visibility cut, not durability or ordering across owner sessions.
 		// Consumers must bind both the subscription and reply to that session.
-		caps, membership, revision := client.CapabilityDigestTrailer|client.CapabilityOrderedMutationPush|capabilityRestartReconciliation|capabilityAcceptedStreams|client.CapabilityConnectionSync|client.CapabilityBucketFormat|client.CapabilityPeerTransport|client.CapabilityNodeAdmin|client.CapabilityObjectSubscriptions|client.CapabilityDurability, uint64(1), c.Generation
+		caps, membership, revision := client.CapabilityEncryptedBuckets|client.CapabilityDigestTrailer|client.CapabilityOrderedMutationPush|capabilityRestartReconciliation|capabilityAcceptedStreams|client.CapabilityConnectionSync|client.CapabilityBucketFormat|client.CapabilityPeerTransport|client.CapabilityNodeAdmin|client.CapabilityObjectSubscriptions|client.CapabilityDurability, uint64(1), c.Generation
 		if s.control != nil {
 			caps |= client.CapabilityClusterControl
 			s.control.ledger.mu.Lock()

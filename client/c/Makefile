@@ -16,10 +16,10 @@ libstqr.so: $(OBJECTS)
 	$(CC) -shared -Wl,-soname,libstqr.so -o $@ $^ $(LDLIBS)
 tests/integration: tests/integration.c libstqr.a
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) -o $@ $< libstqr.a $(LDLIBS) -pthread
-check: tests/integration check-fslog check-trailer check-async check-fence-retry
+check: tests/integration check-fslog check-trailer check-async check-fence-retry check-encrypted check-append-replay
 	./tests/integration
 clean:
-	rm -f $(OBJECTS) libstqr.a libstqr.so tests/integration tests/fslog_protocol tests/digest_trailer tests/async_state tests/fence_retry
+	rm -f $(OBJECTS) libstqr.a libstqr.so tests/integration tests/fslog_protocol tests/digest_trailer tests/async_state tests/fence_retry tests/append_replay
 .PHONY: all check clean check-fslog
 
 tests/fslog_protocol: tests/fslog_protocol.c src/core.c src/async.c src/posix.c include/stqr.h
@@ -46,3 +46,13 @@ tests/fence_retry: tests/fence_retry.c tests/async_state.c src/core.c src/async.
 check-fence-retry: tests/fence_retry
 	./tests/fence_retry
 .PHONY: check-fence-retry
+tests/encrypted_crypto: tests/encrypted_crypto.c src/encrypted.c src/posix.c src/port.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) -o $@ tests/encrypted_crypto.c src/posix.c $(LDLIBS)
+check-encrypted: tests/encrypted_crypto
+	./tests/encrypted_crypto
+.PHONY: check-encrypted
+tests/append_replay: tests/append_replay.c src/core.c src/async.c src/posix.c include/stqr.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) -o $@ tests/append_replay.c src/posix.c $(LDLIBS)
+check-append-replay: tests/append_replay
+	./tests/append_replay
+.PHONY: check-append-replay

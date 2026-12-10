@@ -356,6 +356,7 @@ static int async_submit_scoped(stqr_client *c,unsigned op,struct buf *body,stqr_
                         stqr_object_id object,int mutation,int fire,
                         stqr_u64 off,stqr_u64 len,stqr_completion cb,void *arg,stqr_transport_scope *scope) {
     struct sq_async *p;unsigned h;int err;
+    if(encrypted_object_wire_forbidden(c,op))return -EOPNOTSUPP;
     if(c&&c->retiring){int failed=0;err=drain_retirements(c,&failed);if(err&&(failed||op==0x110||op==0x123))return err;}
     if(!c || !c->socket || body->err)return body->err?body->err:-ENOTCONN;
     if(!cb && !fire)return -EINVAL;
@@ -442,7 +443,6 @@ void stqr_object_page_free(stqr_object_page *page) {
     if(page){sq_free(page->entries);memset(page,0,sizeof(*page));}
 }
 static int async_decode_page(stqr_client *c,struct sq_async *p,struct buf *m) {
-    (void)c;
     stqr_object_page page={0};stqr_object_id previous={{0}};int have=!!p->offset;
     if(have)memcpy(previous.bytes,p->body.p+81,32);
     stqr_u64 count=readnum(m,4);
@@ -457,15 +457,32 @@ static int async_decode_page(stqr_client *c,struct sq_async *p,struct buf *m) {
     page.more=(int)readnum(m,1);if(page.more>1)m->err=-EPROTO;
     if(page.more){const stqr_u8 *id=take(m,32);if(!id)m->err=-EPROTO;else {memcpy(page.next.bytes,id,32);if((p->offset&&memcmp(id,p->body.p+81,32)<=0)||(have&&memcmp(id,previous.bytes,32)<0))m->err=-EPROTO;}}
     int err=done(m);
+    if(!err&&c->encrypted){
+        for(size_t i=0;i<page.count;i++){
+            stqr_u8 clear[32];stqr_u64 length;
+            err=sq_crypt_id(c->id_key,page.entries[i].id.bytes,clear,1);
+            if(!err)err=sq_plain_length(page.entries[i].length,&length);
+            if(err)break;
+            memcpy(page.entries[i].id.bytes,clear,32);page.entries[i].length=length;
+        }
+        if(!err&&page.more){stqr_u8 clear[32];
+            err=sq_crypt_id(c->id_key,page.next.bytes,clear,1);
+            if(!err)memcpy(page.next.bytes,clear,32);
+        }
+    }
     if(err){stqr_object_page_free(&page);return err;}*p->page=page;return 0;
 }
 static int async_decode_access(stqr_client *c,struct sq_async *p,struct buf *m) {
     const stqr_u8 *id=take(m,16);if(!id||memcmp(id,c->bucket.bytes,16))return -EPROTO;
     readnum(m,8);size_t ignored;readblob(m,&ignored);unsigned state=(unsigned)readnum(m,1);
-    for(unsigned i=0;i<4;i++)readnum(m,1);
+    for(unsigned i=0;i<3;i++)readnum(m,1);
     for(unsigned i=0;i<3;i++)readnum(m,2);
-    readnum(m,1);readnum(m,2);readnum(m,8);boolean(m);readnum(m,8);
+    boolean(m);readnum(m,2);readnum(m,8);readnum(m,1);readnum(m,8);
     boolean(m);readnum(m,8);readnum(m,4);stqr_u32 permissions=(stqr_u32)readnum(m,4);
+    if(c->capabilities&STQR_CAP_ENCRYPTED_BUCKETS){
+        int encrypted=boolean(m);size_t ignored;readblob(m,&ignored);readblob(m,&ignored);
+        if(encrypted!=c->encrypted)m->err=-EPROTO;
+    }
     int err=done(m);if(err||state>2||(permissions&~15U)||(state&&(permissions&~1U)))return -EPROTO;
     *p->permissions=permissions;return 0;
 }
@@ -622,9 +639,12 @@ static int async_dispatch(stqr_client *c,unsigned kind,unsigned op,const stqr_u8
 }
 int stqr_delete_async(stqr_client *c,stqr_object_id id,const stqr_options *o,stqr_completion cb,void *arg) {
     struct buf b={0};int err;if(!c||!o||!cb)return -EINVAL;
+    if(c->encrypted&&(o->has_compare||o->has_length||!c->encryption_ready))return -EOPNOTSUPP;
+    int was_internal=c->crypto_internal;
+    if(c->encrypted)c->crypto_internal=1;
     reference(c,&b,id);err=options(&b,o);
     if(!err)err=async_submit(c,0x106,&b,o->request_id,id,1+!!o->accepted,0,0,0,cb,arg);
-    drop(&b);return err;
+    drop(&b);c->crypto_internal=was_internal;return err;
 }
 int stqr_unsubscribe_async(stqr_client *c,stqr_id sid,stqr_completion cb,void *arg) {
     struct buf b={0};stqr_id rid;struct sq_async *p;int err;
@@ -636,9 +656,28 @@ int stqr_unsubscribe_async(stqr_client *c,stqr_id sid,stqr_completion cb,void *a
     if(!err){p=async_find(c,rid.bytes);p->subscription=sid;}
     return err;
 }
+struct sq_encrypted_read {
+    stqr_client *client;
+    stqr_object_id id;
+    stqr_u64 offset,length;
+    int ranged,metadata_only;
+    stqr_completion complete;
+    void *arg;
+};
+static void encrypted_read_done(void *,int,int,void *,size_t,const stqr_info *);
 int stqr_subscribe_async(stqr_client *c,stqr_object_id id,stqr_id sid,stqr_u64 *cursor,stqr_completion cb,void *arg) {
     struct buf b={0};stqr_id rid;struct sq_async *p;int err;
     if(!c||!cursor||!cb||zero(sid.bytes,16))return -EINVAL;
+    if(c->encrypted&&!c->crypto_internal){
+        struct sq_encrypted_read *job=sq_alloc(sizeof(*job));if(!job)return -ENOMEM;
+        job->client=c;job->id=id;job->offset=0;job->length=0;
+        job->ranged=0;job->metadata_only=0;job->complete=cb;job->arg=arg;
+        c->crypto_internal=1;
+        err=stqr_subscribe_async(c,id,sid,cursor,encrypted_read_done,job);
+        c->crypto_internal=0;
+        if(err)sq_free(job);
+        return err;
+    }
     if(!(c->capabilities&STQR_CAP_SUBSCRIPTIONS))return -EOPNOTSUPP;
     if(*binding_slot(c,sid))return -EBUSY;
     err=stqr_request_id(&rid);if(err)return err;
@@ -653,6 +692,16 @@ int stqr_invalidate_async(stqr_client *c,stqr_object_id id,stqr_id sid,int range
                           stqr_u64 *cursor,stqr_completion cb,void *arg) {
     struct buf b={0};stqr_id rid;struct sq_async *p;struct sq_binding *binding;int err;
     if(!c||!cursor||!cb||zero(sid.bytes,16)||length>~(stqr_u64)0-offset)return -EINVAL;
+    if(c->encrypted&&!c->crypto_internal){
+        struct sq_encrypted_read *job=sq_alloc(sizeof(*job));if(!job)return -ENOMEM;
+        job->client=c;job->id=id;job->offset=offset;job->length=length;
+        job->ranged=!!ranged;job->metadata_only=0;job->complete=cb;job->arg=arg;
+        c->crypto_internal=1;
+        err=stqr_invalidate_async(c,id,sid,0,0,0,resume,cursor,encrypted_read_done,job);
+        c->crypto_internal=0;
+        if(err)sq_free(job);
+        return err;
+    }
     if(!(c->capabilities&STQR_CAP_SUBSCRIPTIONS))return -EOPNOTSUPP;
     if(*binding_slot(c,sid))return -EBUSY;
     binding=sq_alloc(sizeof(*binding));if(!binding)return -ENOMEM;
@@ -668,12 +717,55 @@ int stqr_invalidate_async(stqr_client *c,stqr_object_id id,stqr_id sid,int range
     {unsigned slot=binding_bucket(sid);binding->next=c->bindings[slot];c->bindings[slot]=binding;}
     return 0;
 }
+static void encrypted_read_done(void *opaque,int error,int status,void *data,size_t length,const stqr_info *wire_info) {
+    struct sq_encrypted_read *job=opaque;
+    stqr_info info;
+    stqr_u8 *plain=NULL;size_t plain_length=0;
+    if(!error){
+        if(!wire_info)error=-EPROTO;
+        else error=sq_decrypt_value(job->client->bucket_key,job->id.bytes,
+                                    data,length,&plain,&plain_length);
+    }
+    sq_free(data);
+    if(!error){
+        info=*wire_info;info.length=plain_length;
+        if(job->metadata_only){sq_secret_free(plain,plain_length);plain=NULL;plain_length=0;}
+        else if(job->ranged){
+            size_t start=job->offset<plain_length?(size_t)job->offset:plain_length;
+            size_t n=plain_length-start;
+            if(n>job->length)n=(size_t)job->length;
+            stqr_u8 *part=sq_alloc(n);
+            if(!part)error=-ENOMEM;
+            else {if(n)memcpy(part,plain+start,n);}
+            sq_secret_free(plain,plain_length);plain=part;plain_length=n;
+        }
+    }
+    job->complete(job->arg,error,status,error?NULL:plain,error?0:plain_length,
+                  error?NULL:&info);
+    if(error)sq_secret_free(plain,plain_length);
+    sq_free(job);
+}
+static int encrypted_read_async(stqr_client *c,stqr_object_id id,stqr_u64 off,stqr_u64 len,int ranged,int metadata_only,stqr_completion cb,void *arg) {
+    struct sq_encrypted_read *job=sq_alloc(sizeof(*job));int err;
+    if(!job)return -ENOMEM;
+    job->client=c;job->id=id;job->offset=off;job->length=len;
+    job->ranged=ranged;job->metadata_only=metadata_only;job->complete=cb;job->arg=arg;
+    c->crypto_internal=1;
+    err=stqr_get_async(c,id,encrypted_read_done,job);
+    c->crypto_internal=0;
+    if(err)sq_free(job);
+    return err;
+}
 int stqr_get_async(stqr_client *c,stqr_object_id id,stqr_completion cb,void *arg) {
     struct buf b={0};stqr_id rid={{0}};int err;if(!c)return -EINVAL;
+    if(c->encrypted&&!c->crypto_internal){if(!cb)return -EINVAL;
+        return encrypted_read_async(c,id,0,0,0,0,cb,arg);}
     reference(c,&b,id);number(&b,0,1);err=async_submit(c,0x100,&b,rid,id,0,0,0,0,cb,arg);drop(&b);return err;
 }
 int stqr_get_range_async(stqr_client *c,stqr_object_id id,stqr_u64 off,stqr_u64 len,stqr_completion cb,void *arg) {
     struct buf b={0};stqr_id rid={{0}};int err;if(!c||len>~(stqr_u64)0-off)return -EINVAL;
+    if(c->encrypted&&!c->crypto_internal){if(!cb)return -EINVAL;
+        return encrypted_read_async(c,id,off,len,1,0,cb,arg);}
     reference(c,&b,id);number(&b,off,8);number(&b,len,8);number(&b,0,1);err=async_submit(c,0x101,&b,rid,id,0,0,off,len,cb,arg);drop(&b);return err;
 }
 int stqr_bucket_space_async(stqr_client *c,stqr_space *space,stqr_completion cb,void *arg) {
@@ -687,11 +779,120 @@ int stqr_bucket_space_async(stqr_client *c,stqr_space *space,stqr_completion cb,
 }
 int stqr_stat_async(stqr_client *c,stqr_object_id id,stqr_completion cb,void *arg) {
     struct buf b={0};stqr_id rid={{0}};int err;if(!c)return -EINVAL;reference(c,&b,id);
+    if(c->encrypted&&!c->crypto_internal){drop(&b);if(!cb)return -EINVAL;
+        return encrypted_read_async(c,id,0,0,0,1,cb,arg);}
     err=async_submit(c,0x107,&b,rid,id,0,0,0,0,cb,arg);drop(&b);return err;
+}
+struct sq_encrypted_cas {
+    stqr_client *client;stqr_object_id id;stqr_options options;
+    stqr_transport_scope *scope;stqr_completion complete;void *arg;
+    unsigned whole,retries;stqr_u64 offset;size_t expected_n,replacement_n,result_n;
+    stqr_u8 values[];
+};
+static void encrypted_cas_read(void *,int,int,void *,size_t,const stqr_info *);
+static void encrypted_cas_complete(struct sq_encrypted_cas *job,int error,int status,const stqr_info *wire_info){
+    stqr_info info;
+    if(wire_info){info=*wire_info;info.length=job->result_n;}
+    job->complete(job->arg,error,status,NULL,0,wire_info?&info:NULL);
+    sq_secret_free(job,sizeof(*job)+job->expected_n+job->replacement_n);
+}
+static void encrypted_cas_written(void *opaque,int error,int status,void *data,size_t n,const stqr_info *info){
+    struct sq_encrypted_cas *job=opaque;(void)n;sq_free(data);
+    if(error==-EAGAIN&&status==412&&job->retries<8){
+        job->retries++;
+        int err=stqr_request_id(&job->options.request_id);
+        if(!err){job->client->crypto_internal=1;
+            err=stqr_get_async(job->client,job->id,encrypted_cas_read,job);
+            job->client->crypto_internal=0;
+            if(!err)return;
+        }
+        error=err;status=0;
+    }
+    encrypted_cas_complete(job,error,status,info);
+}
+static void encrypted_cas_read(void *opaque,int error,int status,void *data,size_t wire_n,const stqr_info *wire_info){
+    struct sq_encrypted_cas *job=opaque;stqr_client *c=job->client;
+    stqr_u8 *plain=NULL,*next_wire=NULL,*patch=NULL;
+    size_t plain_n=0,next_wire_n=0,patch_n=0,wire_off=0;
+    const stqr_u8 *expected=job->values,*replacement=job->values+job->expected_n;
+    if(error==-ENOENT && job->whole && job->options.absent){error=0;data=NULL;wire_n=0;}
+    else if(error)goto fail;
+    else if(!wire_info){error=-EPROTO;goto fail;}
+    if(data){error=sq_decrypt_value(c->bucket_key,job->id.bytes,data,wire_n,&plain,&plain_n);if(error)goto fail;}
+    if(job->whole){
+        if((job->options.absent&&data)||(!job->options.absent&&
+           (plain_n!=job->expected_n || (plain_n&&memcmp(plain,expected,plain_n))))){error=-EAGAIN;status=412;goto fail;}
+        job->result_n=job->replacement_n;
+        error=sq_encrypt_value(c->bucket_key,job->id.bytes,replacement,job->replacement_n,&next_wire,&next_wire_n);
+        if(error)goto fail;
+        if(wire_n>2U*SQ_CHUNK||next_wire_n>2U*SQ_CHUNK){error=-E2BIG;goto fail;}
+        c->crypto_internal=1;
+        error=job->scope?stqr_cas_scoped_async(c,job->id,1,0,data,wire_n,next_wire,next_wire_n,&job->options,job->scope,encrypted_cas_written,job):
+              stqr_cas_async(c,job->id,1,0,data,wire_n,next_wire,next_wire_n,&job->options,encrypted_cas_written,job);
+        c->crypto_internal=0;
+    }else{
+        if(!data||job->offset>plain_n||job->expected_n>plain_n-job->offset||
+           (job->expected_n&&memcmp(plain+(size_t)job->offset,expected,job->expected_n))){error=-EAGAIN;status=412;goto fail;}
+        job->result_n=plain_n;
+        if(!job->expected_n){
+            stqr_info info=*wire_info;info.length=plain_n;
+            sq_free(data);if(plain)sq_secret_free(plain,plain_n);
+            encrypted_cas_complete(job,0,200,&info);return;
+        }
+        size_t first=(size_t)(job->offset/SQ_PLAIN_BLOCK);
+        size_t last=(size_t)((job->offset+job->expected_n-1)/SQ_PLAIN_BLOCK);
+        wire_off=first*SQ_CIPHER_BLOCK;
+        size_t end=(last+1)*SQ_CIPHER_BLOCK;if(end>wire_n)end=wire_n;
+        patch_n=end-wire_off;patch=sq_alloc(patch_n);
+        if(!patch){error=-ENOMEM;goto fail;}
+        memcpy(plain+(size_t)job->offset,replacement,job->replacement_n);
+        size_t at=0;
+        for(size_t block=first;block<=last;block++){
+            size_t block_n=plain_n-block*SQ_PLAIN_BLOCK;if(block_n>SQ_PLAIN_BLOCK)block_n=SQ_PLAIN_BLOCK;
+            error=sq_frame_crypt(c->bucket_key,job->id.bytes,block,plain+block*SQ_PLAIN_BLOCK,
+                                 block_n,patch+at,0);
+            if(error)goto fail;
+            at+=block_n+SQ_FRAME_OVERHEAD;
+        }
+        if(at!=patch_n){error=-EBADMSG;goto fail;}
+        c->crypto_internal=1;
+        error=job->scope?stqr_cas_scoped_async(c,job->id,0,wire_off,(stqr_u8 *)data+wire_off,patch_n,patch,patch_n,&job->options,job->scope,encrypted_cas_written,job):
+              stqr_cas_async(c,job->id,0,wire_off,(stqr_u8 *)data+wire_off,patch_n,patch,patch_n,&job->options,encrypted_cas_written,job);
+        c->crypto_internal=0;
+    }
+    if(error)goto fail;
+    if(plain)sq_secret_free(plain,plain_n);
+    if(next_wire)sq_secret_free(next_wire,next_wire_n);
+    if(patch)sq_secret_free(patch,patch_n);
+    sq_free(data);
+    return;
+fail:
+    if(plain)sq_secret_free(plain,plain_n);
+    if(next_wire)sq_secret_free(next_wire,next_wire_n);
+    if(patch)sq_secret_free(patch,patch_n);
+    sq_free(data);
+    encrypted_cas_complete(job,error,status,NULL);
+}
+static int encrypted_cas_async(stqr_client *c,stqr_object_id id,unsigned whole,stqr_u64 off,
+                               const void *expected,size_t en,const void *replacement,size_t rn,
+                               const stqr_options *o,stqr_transport_scope *scope,stqr_completion cb,void *arg){
+    if(!c->encryption_ready||o->has_compare||o->has_length||en>SIZE_MAX-sizeof(struct sq_encrypted_cas)-rn)return -EOPNOTSUPP;
+    struct sq_encrypted_cas *job=sq_alloc(sizeof(*job)+en+rn);if(!job)return -ENOMEM;
+    memset(job,0,sizeof(*job));job->client=c;job->id=id;job->options=*o;
+    job->scope=scope;job->complete=cb;job->arg=arg;job->whole=whole;job->offset=off;
+    job->expected_n=en;job->replacement_n=rn;
+    if(en)memcpy(job->values,expected,en);
+    if(rn)memcpy(job->values+en,replacement,rn);
+    c->crypto_internal=1;
+    int err=stqr_get_async(c,id,encrypted_cas_read,job);
+    c->crypto_internal=0;
+    if(err)sq_secret_free(job,sizeof(*job)+en+rn);
+    return err;
 }
 static int async_cas(stqr_client *c,stqr_object_id id,unsigned scope,stqr_u64 off,const void *expected,size_t en,const void *replacement,size_t rn,const stqr_options *o,stqr_transport_scope *completed,stqr_completion cb,void *arg) {
     struct buf b={0};int err;
-    if(!c||!o||!cb||scope>1||en>SQ_CHUNK||rn>SQ_CHUNK||(en&&!expected)||(rn&&!replacement)||(scope==0&&en!=rn)||(scope==1&&off)||rn>~(stqr_u64)0-off)return -EINVAL;
+    if(!c||!o||!cb||scope>1||en>(c->encrypted&&c->crypto_internal?2U*SQ_CHUNK:SQ_CHUNK)||rn>(c->encrypted&&c->crypto_internal?2U*SQ_CHUNK:SQ_CHUNK)||(en&&!expected)||(rn&&!replacement)||(scope==0&&en!=rn)||(scope==1&&off)||rn>~(stqr_u64)0-off)return -EINVAL;
+    if(c->encrypted&&!c->crypto_internal)return encrypted_cas_async(c,id,scope,off,expected,en,replacement,rn,o,completed,cb,arg);
     reference(c,&b,id);number(&b,scope,1);number(&b,off,8);err=options(&b,o);
     if(!err){blob(&b,expected,en);blob(&b,replacement,rn);err=async_submit_scoped(c,0x108,&b,o->request_id,id,1+!!o->accepted,0,off,rn,cb,arg,completed);}
     drop(&b);return err;
@@ -707,17 +908,230 @@ int stqr_cas_scoped_async(stqr_client *c,stqr_object_id id,unsigned scope,stqr_u
 }
 static int async_put(stqr_client *c,stqr_object_id id,stqr_u64 off,const void *data,size_t n,const stqr_options *o,int ranged,stqr_completion cb,void *arg) {
     struct buf b={0};stqr_u8 hash[32];int err;
-    if(!c||!o||n>SQ_CHUNK||(n&&!data)||n>~(stqr_u64)0-off)return -EINVAL;
+    if(!c||!o||n>(c->encrypted&&c->crypto_internal?STQR_BUFFER_LIMIT-512U:SQ_CHUNK)||(n&&!data)||n>~(stqr_u64)0-off)return -EINVAL;
     if(!cb&&!(c->capabilities&STQR_CAP_CONNECTION_SYNC)){stqr_options opt=*o;stqr_info info;opt.accepted=1;return ranged?stqr_put_range(c,id,off,data,n,&opt,&info):stqr_put(c,id,data,n,&opt,&info);}
     reference(c,&b,id);if(ranged)number(&b,off,8);err=options(&b,o);
     if(!err)err=sq_hash(256,data,n,hash);
     if(!err){number(&b,0,1);number(&b,n,8);put(&b,hash,32);blob(&b,data,n);err=async_submit(c,ranged?0x103:0x102,&b,o->request_id,id,cb?(1+!!o->accepted):2,!cb,off,n,cb,arg);}
     drop(&b);return err;
 }
-int stqr_put_async(stqr_client *c,stqr_object_id id,const void *p,size_t n,const stqr_options *o){return async_put(c,id,0,p,n,o,0,NULL,NULL);}
-int stqr_put_range_async(stqr_client *c,stqr_object_id id,stqr_u64 off,const void *p,size_t n,const stqr_options *o){return async_put(c,id,off,p,n,o,1,NULL,NULL);}
-int stqr_put_result_async(stqr_client *c,stqr_object_id id,const void *p,size_t n,const stqr_options *o,stqr_completion cb,void *arg){if(!cb)return -EINVAL;return async_put(c,id,0,p,n,o,0,cb,arg);}
-int stqr_put_range_result_async(stqr_client *c,stqr_object_id id,stqr_u64 off,const void *p,size_t n,const stqr_options *o,stqr_completion cb,void *arg){if(!cb)return -EINVAL;return async_put(c,id,off,p,n,o,1,cb,arg);}
+struct sq_encrypted_write {stqr_completion complete;void *arg;size_t length;};
+static int encrypted_put_guarded_async(stqr_client *,stqr_object_id,const void *,size_t,
+                                       const stqr_options *,stqr_completion,void *);
+static void encrypted_write_done(void *opaque,int error,int status,void *data,size_t length,const stqr_info *wire_info){
+    struct sq_encrypted_write *job=opaque;stqr_info info;
+    if(wire_info){info=*wire_info;info.length=job->length;}
+    job->complete(job->arg,error,status,data,length,wire_info?&info:NULL);
+    sq_free(job);
+}
+static int encrypted_put_async(stqr_client *c,stqr_object_id id,const void *data,size_t n,
+                               const stqr_options *o,stqr_completion cb,void *arg){
+    stqr_u8 *wire=NULL;size_t wire_length=0;int err;
+    struct sq_encrypted_write *job=NULL;
+    if(!c->encryption_ready||!o)return -EOPNOTSUPP;
+    if(o->has_compare||o->has_length)return encrypted_put_guarded_async(c,id,data,n,o,cb,arg);
+    err=sq_encrypt_value(c->bucket_key,id.bytes,data,n,&wire,&wire_length);
+    if(err)return err;
+    if(cb){job=sq_alloc(sizeof(*job));if(!job){sq_secret_free(wire,wire_length);return -ENOMEM;}
+        job->complete=cb;job->arg=arg;job->length=n;}
+    c->crypto_internal=1;
+    err=async_put(c,id,0,wire,wire_length,o,0,cb?encrypted_write_done:NULL,job);
+    c->crypto_internal=0;
+    sq_secret_free(wire,wire_length);
+    if(err)sq_free(job);
+    return err;
+}
+int stqr_put_async(stqr_client *c,stqr_object_id id,const void *p,size_t n,const stqr_options *o){
+    if(c&&c->encrypted&&!c->crypto_internal)return encrypted_put_async(c,id,p,n,o,NULL,NULL);
+    return async_put(c,id,0,p,n,o,0,NULL,NULL);
+}
+struct sq_encrypted_range_put {
+    stqr_client *client;stqr_object_id id;stqr_options options;
+    stqr_id public_request;
+    stqr_u64 offset;size_t length,result_length,allocation;int full_put,raw_started;
+    unsigned retries;
+    stqr_completion complete;void *arg;stqr_u64 *append_start;
+    stqr_u8 *final_wire,*guard_frame;size_t final_n,final_off,guard_n;
+    stqr_u8 payload[];
+};
+static void encrypted_range_put_read(void *,int,int,void *,size_t,const stqr_info *);
+static void encrypted_range_put_done(void *opaque,int error,int status,void *data,size_t n,const stqr_info *wire_info){
+    struct sq_encrypted_range_put *job=opaque;stqr_info info;(void)n;sq_free(data);
+    if(error==-EAGAIN&&status==412&&job->raw_started&&job->retries<8){
+        job->raw_started=0;job->retries++;
+        int err=stqr_request_id(&job->options.request_id);
+        if(!err){job->client->crypto_internal=1;
+            err=stqr_get_async(job->client,job->id,encrypted_range_put_read,job);
+            job->client->crypto_internal=0;
+            if(!err)return;
+        }
+        error=err;status=0;
+    }
+    if(wire_info){stqr_u64 plain_length=0;info=*wire_info;
+        if(!sq_plain_length(info.length,&plain_length))info.length=plain_length;
+        else info.length=job->result_length;}
+    if(job->append_start&&(!error||!job->raw_started))
+        sq_append_attempt_forget(job->client,job->public_request);
+    if(!error&&job->append_start)*job->append_start=job->result_length-job->length;
+    if(job->complete)job->complete(job->arg,error,status,NULL,0,wire_info?&info:NULL);
+    if(job->final_wire)sq_secret_free(job->final_wire,job->final_n);
+    if(job->guard_frame)sq_secret_free(job->guard_frame,job->guard_n);
+    sq_secret_free(job,job->allocation);
+}
+static void encrypted_trunc_stage_done(void *opaque,int error,int status,void *data,size_t n,const stqr_info *wire_info){
+    struct sq_encrypted_range_put *job=opaque;stqr_client *c=job->client;
+    stqr_options opt={0};(void)n;sq_free(data);
+    if(error||!job->final_wire){encrypted_range_put_done(job,error,status,NULL,0,wire_info);return;}
+    if(stqr_request_id(&opt.request_id)){encrypted_range_put_done(job,-EIO,0,NULL,0,NULL);return;}
+    opt.accepted=job->options.accepted;
+    opt.has_length=1;opt.length=job->final_off?job->final_off:SQ_CIPHER_BLOCK;
+    if(job->guard_frame){opt.has_compare=1;opt.compare_offset=0;
+        opt.compare=job->guard_frame;opt.compare_size=job->guard_n;}
+    c->crypto_internal=1;
+    int err=async_put(c,job->id,job->final_off,job->final_wire,job->final_n,
+                      &opt,job->final_off!=0,encrypted_range_put_done,job);
+    c->crypto_internal=0;
+    if(err)encrypted_range_put_done(job,err,0,NULL,0,NULL);
+}
+static void encrypted_range_put_read(void *opaque,int error,int status,void *wire,size_t wire_n,const stqr_info *wire_info){
+    struct sq_encrypted_range_put *job=opaque;stqr_client *c=job->client;
+    stqr_u8 *plain=NULL,*next=NULL,*patch=NULL;size_t old_n=0,new_n=0,patch_n=0;
+    stqr_options opt=job->options;
+    if(error==-ENOENT){error=0;wire=NULL;wire_n=0;}
+    else if(error)goto fail;
+    else if(!wire_info){error=-EPROTO;goto fail;}
+    if(wire){error=sq_decrypt_value(c->bucket_key,job->id.bytes,wire,wire_n,&plain,&old_n);if(error)goto fail;}
+    if((opt.absent&&wire)||(opt.has_length&&opt.length!=old_n)||
+       (opt.has_compare&&(opt.compare_offset>old_n||opt.compare_size>old_n-opt.compare_offset||
+        (opt.compare_size&&memcmp(plain+(size_t)opt.compare_offset,opt.compare,opt.compare_size))))){error=-EAGAIN;status=412;goto fail;}
+    if(job->append_start)job->offset=old_n;
+    if(job->offset>STQR_BUFFER_LIMIT||job->length>STQR_BUFFER_LIMIT-job->offset){error=-E2BIG;goto fail;}
+    new_n=old_n;if(new_n<job->offset+job->length)new_n=(size_t)job->offset+job->length;
+    job->result_length=new_n;
+    if(!job->length){
+        stqr_info info=wire_info?*wire_info:(stqr_info){0};info.length=old_n;
+        sq_free(wire);if(plain)sq_secret_free(plain,old_n);
+        encrypted_range_put_done(job,0,200,NULL,0,&info);return;
+    }
+    next=sq_alloc(new_n?new_n:1);if(!next){error=-ENOMEM;goto fail;}
+    memset(next,0,new_n);if(old_n)memcpy(next,plain,old_n);
+    memcpy(next+(size_t)job->offset,job->payload,job->length);
+    size_t first=(size_t)(job->offset/SQ_PLAIN_BLOCK);
+    size_t last=(size_t)((job->offset+job->length-1)/SQ_PLAIN_BLOCK);
+    if(new_n>old_n&&first>old_n/SQ_PLAIN_BLOCK)first=old_n/SQ_PLAIN_BLOCK;
+    size_t cipher_off=first*SQ_CIPHER_BLOCK;
+    patch_n=0;
+    for(size_t block=first;block<=last;block++){
+        size_t block_n=new_n-block*SQ_PLAIN_BLOCK;
+        if(block_n>SQ_PLAIN_BLOCK)block_n=SQ_PLAIN_BLOCK;
+        patch_n+=block_n+SQ_FRAME_OVERHEAD;
+    }
+    if(patch_n>2U*SQ_CHUNK){error=-E2BIG;goto fail;}
+    patch=sq_alloc(patch_n);if(!patch){error=-ENOMEM;goto fail;}
+    size_t at=0;
+    for(size_t block=first;block<=last;block++){
+        size_t block_n=new_n-block*SQ_PLAIN_BLOCK;
+        if(block_n>SQ_PLAIN_BLOCK)block_n=SQ_PLAIN_BLOCK;
+        error=sq_frame_crypt(c->bucket_key,job->id.bytes,block,next+block*SQ_PLAIN_BLOCK,
+                             block_n,patch+at,0);
+        if(error)goto fail;
+        at+=block_n+SQ_FRAME_OVERHEAD;
+    }
+    opt.has_length=0;opt.has_compare=0;opt.compare=NULL;opt.compare_size=0;
+    opt.absent=!wire;
+    job->raw_started=1;
+    c->crypto_internal=1;
+    size_t old_patch_n=wire&&cipher_off<wire_n?wire_n-cipher_off:0;
+    if(old_patch_n>patch_n)old_patch_n=patch_n;
+    if(wire&&old_patch_n==patch_n){
+        opt.has_length=job->options.has_length;opt.length=wire_n;
+        error=sq_cipher_compare_guard(&job->options,wire,wire_n,0,0,&opt);
+        if(error){c->crypto_internal=0;goto fail;}
+        error=stqr_cas_async(c,job->id,0,cipher_off,(stqr_u8 *)wire+cipher_off,
+                             patch_n,patch,patch_n,&opt,encrypted_range_put_done,job);
+    }else{
+        opt.has_length=!!wire;opt.length=wire_n;
+        if(wire){
+            size_t guard_at=(wire_n-1)/SQ_CIPHER_BLOCK*SQ_CIPHER_BLOCK;
+            error=sq_cipher_compare_guard(&job->options,wire,wire_n,
+                                          guard_at,wire_n-guard_at,&opt);
+            if(error){c->crypto_internal=0;goto fail;}
+        }
+        error=async_put(c,job->id,cipher_off,patch,patch_n,&opt,1,
+                        encrypted_range_put_done,job);
+    }
+    c->crypto_internal=0;
+    if(error)goto fail;
+    sq_secret_free(patch,patch_n);sq_secret_free(next,new_n);
+    if(plain)sq_secret_free(plain,old_n);
+    sq_free(wire);return;
+fail:
+    if(patch)sq_secret_free(patch,patch_n);
+    if(next)sq_secret_free(next,new_n);
+    if(plain)sq_secret_free(plain,old_n);
+    sq_free(wire);
+    encrypted_range_put_done(job,error,status,NULL,0,NULL);
+}
+static int encrypted_put_range_async(stqr_client *c,stqr_object_id id,stqr_u64 off,const void *p,size_t n,const stqr_options *o,stqr_u64 *append_start,stqr_completion cb,void *arg){
+    if(!c||!o||(n&&!p)||n>SQ_CHUNK||n>~(stqr_u64)0-off||
+       (o->has_compare&&o->compare_size&&!o->compare)||!c->encryption_ready)return -EINVAL;
+    if(!append_start&&sq_aligned_range_fast(o,off,n)){
+        stqr_u64 wire_length=0;int err=sq_cipher_length(o->length,&wire_length);
+        if(err)return err;
+        size_t blocks=n/SQ_PLAIN_BLOCK;
+        if(blocks>(SIZE_MAX-n)/SQ_FRAME_OVERHEAD)return -E2BIG;
+        size_t patch_n=n+blocks*SQ_FRAME_OVERHEAD;
+        stqr_u8 *patch=sq_alloc(patch_n);if(!patch)return -ENOMEM;
+        for(size_t block=0;block<blocks;block++){
+            err=sq_frame_crypt(c->bucket_key,id.bytes,off/SQ_PLAIN_BLOCK+block,
+                               (const stqr_u8 *)p+block*SQ_PLAIN_BLOCK,
+                               SQ_PLAIN_BLOCK,patch+block*SQ_CIPHER_BLOCK,0);
+            if(err)break;
+        }
+        if(err){sq_secret_free(patch,patch_n);return err;}
+        struct sq_encrypted_range_put *job=sq_alloc(sizeof(*job));
+        if(!job){sq_secret_free(patch,patch_n);return -ENOMEM;}
+        memset(job,0,sizeof(*job));job->client=c;job->id=id;job->options=*o;
+        job->public_request=o->request_id;job->result_length=o->length;
+        job->allocation=sizeof(*job);job->complete=cb;job->arg=arg;
+        stqr_options raw=*o;raw.length=wire_length;
+        c->crypto_internal=1;
+        err=async_put(c,id,off/SQ_PLAIN_BLOCK*SQ_CIPHER_BLOCK,patch,patch_n,
+                      &raw,1,encrypted_range_put_done,job);
+        c->crypto_internal=0;
+        sq_secret_free(patch,patch_n);
+        if(err)sq_free(job);
+        return err;
+    }
+    if(o->compare_size>SIZE_MAX-sizeof(struct sq_encrypted_range_put)-n)return -E2BIG;
+    size_t allocation=sizeof(struct sq_encrypted_range_put)+n+(o->has_compare?o->compare_size:0);
+    struct sq_encrypted_range_put *job=sq_alloc(allocation);if(!job)return -ENOMEM;
+    memset(job,0,sizeof(*job));job->client=c;job->id=id;job->options=*o;
+    job->public_request=o->request_id;
+    job->offset=off;job->length=n;job->allocation=allocation;
+    job->complete=cb;job->arg=arg;job->append_start=append_start;
+    if(n)memcpy(job->payload,p,n);
+    if(o->has_compare&&o->compare_size){memcpy(job->payload+n,o->compare,o->compare_size);job->options.compare=job->payload+n;}
+    c->crypto_internal=1;
+    int err=stqr_get_async(c,id,encrypted_range_put_read,job);
+    c->crypto_internal=0;
+    if(err)sq_secret_free(job,allocation);
+    return err;
+}
+int stqr_put_range_async(stqr_client *c,stqr_object_id id,stqr_u64 off,const void *p,size_t n,const stqr_options *o){
+    if(c&&c->encrypted&&!c->crypto_internal)return encrypted_put_range_async(c,id,off,p,n,o,NULL,NULL,NULL);
+    return async_put(c,id,off,p,n,o,1,NULL,NULL);
+}
+int stqr_put_result_async(stqr_client *c,stqr_object_id id,const void *p,size_t n,const stqr_options *o,stqr_completion cb,void *arg){
+    if(!cb)return -EINVAL;
+    if(c&&c->encrypted&&!c->crypto_internal)return encrypted_put_async(c,id,p,n,o,cb,arg);
+    return async_put(c,id,0,p,n,o,0,cb,arg);
+}
+int stqr_put_range_result_async(stqr_client *c,stqr_object_id id,stqr_u64 off,const void *p,size_t n,const stqr_options *o,stqr_completion cb,void *arg){
+    if(!cb)return -EINVAL;
+    if(c&&c->encrypted&&!c->crypto_internal)return encrypted_put_range_async(c,id,off,p,n,o,NULL,cb,arg);
+    return async_put(c,id,off,p,n,o,1,cb,arg);
+}
 static int async_connection_sync_cut(stqr_client *,stqr_completion,void *,stqr_u64,int,stqr_u64);
 static void async_sync_done(void *arg,int error,int status,void *data,size_t n,const stqr_info *info) {
     struct async_sync_group *g=arg;(void)n;(void)info;sq_free(data);
@@ -905,22 +1319,147 @@ int stqr_reconcile_cas_async(stqr_client *c,stqr_id original,stqr_completion cb,
 int stqr_append_async(stqr_client *c,stqr_object_id id,const void *data,size_t n,const stqr_options *o,stqr_u64 *start,stqr_completion cb,void *arg) {
     struct buf b={0};stqr_u8 hash[32];int err;
     if(!c||!o||!start||!cb||(n&&!data)||n>SQ_CHUNK)return -EINVAL;
+    if(c->encrypted&&!c->crypto_internal){
+        err=sq_append_attempt_record(c,o->request_id);if(err)return err;
+        err=encrypted_put_range_async(c,id,0,data,n,o,start,cb,arg);
+        if(err)sq_append_attempt_forget(c,o->request_id);
+        return err;
+    }
     reference(c,&b,id);err=options(&b,o);if(!err)err=sq_hash(256,data,n,hash);
     if(!err){number(&b,0,1);number(&b,n,8);put(&b,hash,32);blob(&b,data,n);err=async_submit(c,0x104,&b,o->request_id,id,1+!!o->accepted,0,0,n,cb,arg);}
     if(!err)async_find(c,o->request_id.bytes)->append_start=start;
     drop(&b);return err;
 }
+static void encrypted_trunc_read(void *opaque,int error,int status,void *wire,size_t wire_n,const stqr_info *wire_info){
+    struct sq_encrypted_range_put *job=opaque;stqr_client *c=job->client;
+    stqr_u8 *plain=NULL,*next=NULL,*next_wire=NULL;size_t old_n=0,new_n=0,next_wire_n=0;
+    stqr_options opt=job->options;
+    if(error==-ENOENT){error=0;wire=NULL;wire_n=0;}
+    else if(error)goto fail;
+    else if(!wire_info){error=-EPROTO;goto fail;}
+    if(wire){error=sq_decrypt_value(c->bucket_key,job->id.bytes,wire,wire_n,&plain,&old_n);if(error)goto fail;}
+    if((opt.absent&&wire)||(opt.has_length&&opt.length!=old_n)||
+       (opt.has_compare&&(opt.compare_offset>old_n||opt.compare_size>old_n-opt.compare_offset||
+        (opt.compare_size&&memcmp(plain+(size_t)opt.compare_offset,opt.compare,opt.compare_size))))){error=-EAGAIN;status=412;goto fail;}
+    if((job->full_put&&job->length>STQR_BUFFER_LIMIT)||
+       (!job->full_put&&job->offset>STQR_BUFFER_LIMIT)){error=-E2BIG;goto fail;}
+    new_n=job->full_put?job->length:(size_t)job->offset;job->result_length=new_n;
+    next=sq_alloc(new_n?new_n:1);if(!next){error=-ENOMEM;goto fail;}
+    memset(next,0,new_n);
+    if(job->full_put){if(new_n)memcpy(next,job->payload,new_n);}
+    else if(old_n){size_t copy=old_n<new_n?old_n:new_n;if(copy)memcpy(next,plain,copy);}
+    error=sq_encrypt_value(c->bucket_key,job->id.bytes,next,new_n,&next_wire,&next_wire_n);
+    if(error)goto fail;
+    if(next_wire_n>STQR_BUFFER_LIMIT-512U){error=-E2BIG;goto fail;}
+    opt.has_length=wire&&job->options.has_length;opt.length=wire_n;
+    opt.has_compare=0;opt.compare=NULL;opt.compare_size=0;opt.absent=!wire;
+    if(job->full_put){
+        if(wire){error=sq_cipher_compare_guard(&job->options,wire,wire_n,0,0,&opt);
+            if(error)goto fail;}
+        c->crypto_internal=1;
+        error=async_put(c,job->id,0,next_wire,next_wire_n,&opt,0,
+                        encrypted_range_put_done,job);
+        c->crypto_internal=0;
+    }else if(!wire){
+        c->crypto_internal=1;
+        error=async_put(c,job->id,0,next_wire,next_wire_n,&opt,0,
+                        encrypted_range_put_done,job);
+        c->crypto_internal=0;
+    }else if(wire_n<=2U*SQ_CHUNK&&next_wire_n<=2U*SQ_CHUNK){
+        c->crypto_internal=1;
+        error=stqr_cas_async(c,job->id,1,0,wire,wire_n,next_wire,next_wire_n,
+                             &opt,encrypted_range_put_done,job);
+        c->crypto_internal=0;
+    }else if(new_n>old_n){
+        size_t first=old_n/SQ_PLAIN_BLOCK;
+        size_t cipher_off=first*SQ_CIPHER_BLOCK;
+        size_t guard_at=(wire_n-1)/SQ_CIPHER_BLOCK*SQ_CIPHER_BLOCK;
+        opt.has_length=1;opt.length=wire_n;
+        error=sq_cipher_compare_guard(&job->options,wire,wire_n,
+                                      guard_at,wire_n-guard_at,&opt);
+        if(error)goto fail;
+        c->crypto_internal=1;
+        error=async_put(c,job->id,cipher_off,next_wire+cipher_off,
+                        next_wire_n-cipher_off,&opt,1,encrypted_range_put_done,job);
+        c->crypto_internal=0;
+    }else{
+        size_t target_frame=(new_n/SQ_PLAIN_BLOCK)*SQ_CIPHER_BLOCK;
+        size_t keep=new_n<SQ_PLAIN_BLOCK?SQ_CIPHER_BLOCK:target_frame;
+        size_t guard_at=target_frame<wire_n?target_frame:wire_n-SQ_CIPHER_BLOCK;
+        size_t guard_n=wire_n-guard_at;if(guard_n>SQ_CIPHER_BLOCK)guard_n=SQ_CIPHER_BLOCK;
+        if(keep>wire_n){error=-EBADMSG;goto fail;}
+        if(keep!=next_wire_n){
+            job->final_off=new_n<SQ_PLAIN_BLOCK?0:keep;
+            job->final_n=new_n<SQ_PLAIN_BLOCK?next_wire_n:next_wire_n-keep;
+            job->final_wire=sq_alloc(job->final_n);
+            if(!job->final_wire){error=-ENOMEM;goto fail;}
+            memcpy(job->final_wire,next_wire+job->final_off,job->final_n);
+            if(new_n<SQ_PLAIN_BLOCK){
+                job->guard_n=SQ_CIPHER_BLOCK;job->guard_frame=sq_alloc(job->guard_n);
+                if(!job->guard_frame){error=-ENOMEM;goto fail;}
+                memcpy(job->guard_frame,wire,job->guard_n);
+            }
+        }
+        opt.has_length=1;opt.length=wire_n;opt.absent=0;
+        error=sq_cipher_compare_guard(&job->options,wire,wire_n,guard_at,guard_n,&opt);
+        if(error)goto fail;
+        c->crypto_internal=1;
+        error=stqr_trunc_async(c,job->id,keep,&opt,encrypted_trunc_stage_done,job);
+        c->crypto_internal=0;
+    }
+    if(error)goto fail;
+    sq_secret_free(next_wire,next_wire_n);sq_secret_free(next,new_n);
+    if(plain)sq_secret_free(plain,old_n);
+    sq_free(wire);return;
+fail:
+    if(next_wire)sq_secret_free(next_wire,next_wire_n);
+    if(next)sq_secret_free(next,new_n);
+    if(plain)sq_secret_free(plain,old_n);
+    sq_free(wire);
+    encrypted_range_put_done(job,error,status,NULL,0,NULL);
+}
 int stqr_trunc_async(stqr_client *c,stqr_object_id id,stqr_u64 n,const stqr_options *o,stqr_completion cb,void *arg) {
     struct buf b={0};int err;if(!c||!o||!cb)return -EINVAL;
+    if(c->encrypted&&!c->crypto_internal){
+        if(!c->encryption_ready||(o->has_compare&&o->compare_size&&!o->compare))return -EINVAL;
+        if(o->compare_size>SIZE_MAX-sizeof(struct sq_encrypted_range_put))return -E2BIG;
+        size_t allocation=sizeof(struct sq_encrypted_range_put)+(o->has_compare?o->compare_size:0);
+        struct sq_encrypted_range_put *job=sq_alloc(allocation);if(!job)return -ENOMEM;
+        memset(job,0,sizeof(*job));job->client=c;job->id=id;job->options=*o;
+        job->offset=n;job->allocation=allocation;job->complete=cb;job->arg=arg;
+        if(o->has_compare&&o->compare_size){memcpy(job->payload,o->compare,o->compare_size);job->options.compare=job->payload;}
+        c->crypto_internal=1;err=stqr_get_async(c,id,encrypted_trunc_read,job);c->crypto_internal=0;
+        if(err)sq_secret_free(job,allocation);
+        return err;
+    }
     reference(c,&b,id);number(&b,n,8);err=options(&b,o);
     if(!err)err=async_submit(c,0x105,&b,o->request_id,id,1+!!o->accepted,0,0,n,cb,arg);
     drop(&b);return err;
+}
+static int encrypted_put_guarded_async(stqr_client *c,stqr_object_id id,const void *data,size_t n,
+                                       const stqr_options *o,stqr_completion cb,void *arg){
+    if((n&&!data)||(o->has_compare&&o->compare_size&&!o->compare)||
+       n>STQR_BUFFER_LIMIT||o->compare_size>SIZE_MAX-sizeof(struct sq_encrypted_range_put)-n)return -EINVAL;
+    size_t allocation=sizeof(struct sq_encrypted_range_put)+n+(o->has_compare?o->compare_size:0);
+    struct sq_encrypted_range_put *job=sq_alloc(allocation);if(!job)return -ENOMEM;
+    memset(job,0,sizeof(*job));job->client=c;job->id=id;job->options=*o;
+    job->length=n;job->full_put=1;job->allocation=allocation;job->complete=cb;job->arg=arg;
+    if(n)memcpy(job->payload,data,n);
+    if(o->has_compare&&o->compare_size){memcpy(job->payload+n,o->compare,o->compare_size);job->options.compare=job->payload+n;}
+    c->crypto_internal=1;
+    int err=stqr_get_async(c,id,encrypted_trunc_read,job);
+    c->crypto_internal=0;
+    if(err)sq_secret_free(job,allocation);
+    return err;
 }
 int stqr_scan_objects_async(stqr_client *c,const stqr_object_id *after,unsigned limit,stqr_object_page *out,stqr_completion cb,void *arg) {
     struct buf b={0};stqr_id rid={{0}};int err;
     if(!c||!out||!cb||!limit||limit>1000)return -EINVAL;
     err=stqr_request_id(&rid);if(err)return err;
-    reference(c,&b,(stqr_object_id){{0}});number(&b,!!after,1);if(after)put(&b,after->bytes,32);number(&b,limit,4);
+    reference(c,&b,(stqr_object_id){{0}});number(&b,!!after,1);
+    if(after&&c->encrypted){stqr_u8 wire[32];err=sq_crypt_id(c->id_key,after->bytes,wire,0);if(err){drop(&b);return err;}put(&b,wire,32);}
+    else if(after)put(&b,after->bytes,32);
+    number(&b,limit,4);
     err=async_submit(c,0x117,&b,rid,(stqr_object_id){{0}},0,0,!!after,limit,cb,arg);
     if(!err)async_find(c,rid.bytes)->page=out;
     drop(&b);return err;

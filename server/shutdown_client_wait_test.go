@@ -97,7 +97,7 @@ func TestDaemonStopDoesNotWaitForHTTPBody(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		defer input.Close()
-		done <- Run(ctx, Options{ConfigPath: path, transportOnly: true, values: map[string]string{"listen": listen, "system-volume-bytes": "262144"}}, input)
+		done <- Run(ctx, Options{ConfigPath: path, transportOnly: true, values: map[string]string{"listen": listen, "system-volume-bytes": "262144", "bootstrap-public-key": testBootstrapPublicKey()}}, input)
 	}()
 	reader := bufio.NewReader(output)
 	line, err := reader.ReadString('\n')

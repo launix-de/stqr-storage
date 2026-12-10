@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
-import {authorizationHeader} from './auth.mjs';
+import {authorizationHeader,openCredential} from './auth.mjs';
+import {EncryptedBucketCodec} from './encrypted.mjs';
+import {EncryptedClient} from './encrypted_client.mjs';
 import {
   Writer,
   Reader,
@@ -19,6 +21,7 @@ const ZERO = "0".repeat(32),
 // Only the negotiated resumable grant carries a client-chosen token and a
 // stable logical request identity; this marker is not a general mutation option.
 export const CAPABILITY_DIGEST_TRAILER = 1n << 25n;
+export const CAPABILITY_ENCRYPTED_BUCKETS = 1n << 27n;
 export const OP = Object.freeze({
   HELLO: 1,
   PING: 2,
@@ -482,6 +485,23 @@ export class Client {
     const c = new Client(options);
     try {
       await c.establish(c.endpoint, { signal: options.signal });
+      if ([...c.allTransports].some(t => !!(t.capabilities & CAPABILITY_ENCRYPTED_BUCKETS))) {
+        await c.bucketAccess({signal:options.signal});
+        if (c.encryptionInfo?.encrypted) {
+          let key = options.bucketKey;
+          if (!key) {
+            if (!c.encryptionInfo.packedKey || !c.encryptionInfo.publicCredential)
+              throw new ProtocolError('Encrypted bucket requires a locally supplied bucket key');
+            if (!c.credentials) throw new ProtocolError('Encrypted bucket requires local credentials');
+            const {password} = await c.credentials();
+            if (!password) throw new ProtocolError('Encrypted bucket requires local credentials');
+            key = await openCredential(password,c.encryptionInfo.publicCredential,c.encryptionInfo.packedKey);
+          }
+          if (!(key instanceof Uint8Array) || key.length !== 32) throw new ProtocolError('Invalid bucket key');
+          c.encrypted = true;
+          return new EncryptedClient(c,new EncryptedBucketCodec(key));
+        }
+      }
       return c;
     } catch (error) {
       c.close();
@@ -1358,8 +1378,7 @@ export class Client {
     const scope = o.scope === "object" || o.scope === 1 ? 1 : 0;
     if (
       ![undefined, "range", "object", 0, 1].includes(o.scope) ||
-      expected.length > CHUNK ||
-      replacement.length > CHUNK ||
+      expected.length + replacement.length > MAX_BUFFER - 512 ||
       (scope === 0 && expected.length !== replacement.length) ||
       (scope === 1 && offset !== 0n) ||
       offset + BigInt(replacement.length) > 0xffffffffffffffffn
@@ -1443,6 +1462,11 @@ export class Client {
     r.u64();
     r.u32();
     const permissions = r.u32();
+    const capable = [...this.allTransports].some(t => !!(t.capabilities & CAPABILITY_ENCRYPTED_BUCKETS));
+    if (capable) {
+      const encrypted = r.bool(), packedKey = r.text(), publicCredential = r.text();
+      this.encryptionInfo = {encrypted,packedKey,publicCredential};
+    }
     r.done();
     invariant(state <= 2 && (permissions & ~15) === 0);
     return permissions;

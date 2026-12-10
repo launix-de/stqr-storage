@@ -2,3 +2,5 @@
 *.a
 *.so
 /tests/integration
+/tests/encrypted_crypto
+/tests/append_replay

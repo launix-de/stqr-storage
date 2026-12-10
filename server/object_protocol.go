@@ -370,7 +370,7 @@ func (s *Server) executeObjects(m client.Message, ws *wsSession, p principal) ([
 		op.expected = d.Blob()
 		op.inline = d.Blob()
 		op.length = uint64(len(op.inline))
-		if scope > 1 || len(op.expected) > 1<<20 || op.length > 1<<20 {
+		if scope > 1 {
 			d.Err = volume.ErrRange
 		}
 	default:

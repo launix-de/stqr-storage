@@ -106,6 +106,7 @@ type BucketClonePeer struct {
 type BucketGrant struct {
 	UserID      string            `json:"user_id"` // canonical 128-bit hex ID, not a username
 	Permissions BucketPermissions `json:"permissions"`
+	PackedKey   string            `json:"packed_key,omitempty"`
 }
 
 // BucketDescription is the complete versioned self-description persisted as an
@@ -117,6 +118,7 @@ type BucketDescription struct {
 	ID            string        `json:"id"`
 	Name          string        `json:"name"`
 	Format        string        `json:"format,omitempty"`
+	Encrypted     bool          `json:"encrypted,omitempty"`
 	PrefixOwnerID string        `json:"prefix_owner_id,omitempty"`
 	State         BucketState   `json:"state"`
 	Revision      uint64        `json:"revision"`
@@ -211,6 +213,13 @@ func bucketID(s string) (volume.ID, error) {
 	}
 	return id, nil
 }
+func validPackedBucketKey(raw string) bool {
+	if len(raw) != 2*(1+32+12+32+16) || raw != strings.ToLower(raw) || !strings.HasPrefix(raw, "01") {
+		return false
+	}
+	_, err := hex.DecodeString(raw)
+	return err == nil
+}
 func bucketEnum(value string, values ...string) (uint8, bool) {
 	for i, s := range values {
 		if s == value {
@@ -276,7 +285,7 @@ func validateBucketPolicy(p BucketPolicy) error {
 func normalizeBucketDescription(d BucketDescription) (BucketDescription, error) {
 	d = cloneBucketDescription(d)
 	id, err := bucketID(d.ID)
-	if err != nil || (d.Schema != 1 && d.Schema != 2 && d.Schema != 3) || d.Revision == 0 || len(d.Name) == 0 || len(d.Name) > 255 || !utf8.ValidString(d.Name) || strings.ContainsRune(d.Name, 0) {
+	if err != nil || (d.Schema != 1 && d.Schema != 2 && d.Schema != 3 && d.Schema != 4) || d.Revision == 0 || len(d.Name) == 0 || len(d.Name) > 255 || !utf8.ValidString(d.Name) || strings.ContainsRune(d.Name, 0) {
 		return d, ErrBucketInvalid
 	}
 	if d.PrefixOwnerID != "" {
@@ -288,6 +297,9 @@ func normalizeBucketDescription(d BucketDescription) (BucketDescription, error) 
 		return d, ErrBucketInvalid
 	}
 	if d.Format == systemAdminFormat && id != systemBucket || id == systemBucket && d.Format != "" && d.Format != systemAdminFormat {
+		return d, ErrBucketInvalid
+	}
+	if d.Encrypted && (d.Schema < 4 || id == systemBucket) {
 		return d, ErrBucketInvalid
 	}
 	if _, ok := bucketEnum(string(d.State), "active", "locked", "deleting"); !ok {
@@ -348,7 +360,7 @@ func normalizeBucketDescription(d BucketDescription) (BucketDescription, error) 
 	}
 	sort.Slice(d.Grants, func(i, j int) bool { return d.Grants[i].UserID < d.Grants[j].UserID })
 	for i, g := range d.Grants {
-		if _, err = bucketID(g.UserID); err != nil || g.Permissions == 0 || g.Permissions & ^BucketAllPermissions != 0 || (i > 0 && d.Grants[i-1].UserID == g.UserID) {
+		if _, err = bucketID(g.UserID); err != nil || g.Permissions == 0 || g.Permissions & ^BucketAllPermissions != 0 || (i > 0 && d.Grants[i-1].UserID == g.UserID) || d.Encrypted && (!validPackedBucketKey(g.PackedKey) || g.Permissions&BucketAppend != 0 && g.Permissions&BucketRead == 0) || !d.Encrypted && g.PackedKey != "" {
 			return d, ErrBucketInvalid
 		}
 	}
@@ -370,8 +382,10 @@ func normalizeBucketDescription(d BucketDescription) (BucketDescription, error) 
 // without response envelope/status. The dispatcher looks up the name, obtains
 // Info for its authenticated principal, and wraps these result bytes.
 type BucketInfo struct {
-	description BucketDescription
-	Permissions BucketPermissions
+	description      BucketDescription
+	Permissions      BucketPermissions
+	PackedKey        string
+	PublicCredential string
 }
 
 func (b *Bucket) Info(user volume.ID, admin bool) (BucketInfo, error) {
@@ -456,6 +470,9 @@ func (i BucketInfo) MarshalBinary() ([]byte, error) {
 	e.U64(p.Limits.Absolute)
 	e.U32(p.Limits.MetadataReservePPM)
 	e.U32(uint32(i.Permissions))
+	e.Bool(d.Encrypted)
+	e.Text(i.PackedKey)
+	e.Text(i.PublicCredential)
 	return e.B, nil
 }
 
@@ -662,6 +679,9 @@ func (c *BucketCatalog) Save(d BucketDescription, expectedRevision uint64) (*Buc
 				if current.Format != "" && current.Format != d.Format {
 					return nil, ErrBucketInvalid
 				}
+				if current.Encrypted != candidate.Encrypted || current.Encrypted && len(current.Grants) > 0 && len(candidate.Grants) == 0 && candidate.State != BucketDeleting {
+					return nil, ErrBucketInvalid
+				}
 				if current.Revision != expectedRevision {
 					return nil, ErrBucketConflict
 				}
@@ -799,6 +819,9 @@ func (c *BucketCatalog) write(fn func(*volume.Handle) error) error {
 // Direction must never be silently dropped by a later rename/ACL/format edit.
 // Readers predating directed COW reject schema 3 before interpreting its edges.
 func bucketDescriptionSchema(d BucketDescription) uint16 {
+	if d.Encrypted {
+		return 4
+	}
 	for _, edge := range d.ClonePeers {
 		if edge.Direction != "" {
 			return 3

@@ -6,5 +6,5 @@ import "embed"
 
 // Files contains the native JavaScript client modules.
 //
-//go:embed index.mjs codec.mjs auth.mjs
+//go:embed index.mjs codec.mjs auth.mjs encrypted.mjs encrypted_client.mjs
 var Files embed.FS

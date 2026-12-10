@@ -470,8 +470,15 @@ func TestDaemonPrimaryRestartAbortsOrphanedPrepareWithoutLosingAcknowledgedData(
 			t.Fatal(err)
 		}
 	}
-	source = restartDaemonTestNode(t, source)
-	b, _ = source.node.Bucket(b.ID())
+	primary, followerNode := source, target
+	if entry.Locations[0].Node == target.node.control.ledger.node {
+		primary, followerNode = target, source
+	} else if entry.Locations[0].Node != source.node.control.ledger.node {
+		t.Fatal("replica primary is neither test node", entry.Locations[0].Node)
+	}
+	primary = restartDaemonTestNode(t, primary)
+	b, _ = primary.node.Bucket(b.ID())
+	actor = userPrincipal(t, primary.node)
 	if _, err := b.Append(ctx, actor, id, []byte("?"), request); statusOf(err) != 409 {
 		t.Fatal("orphan did not retain its abort outcome", err)
 	}
@@ -491,7 +498,7 @@ func TestDaemonPrimaryRestartAbortsOrphanedPrepareWithoutLosingAcknowledgedData(
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
-	follower, _ := target.node.Bucket(b.ID())
+	follower, _ := followerNode.node.Bucket(b.ID())
 	data, _, err = follower.Get(ctx, actor, id)
 	if err != nil || string(data) != "base!" {
 		t.Fatal("follower did not reconcile abort/new write", string(data), err)

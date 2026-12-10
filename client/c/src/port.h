@@ -25,6 +25,14 @@ void sq_free(void *p);
 void sq_secret_free(void *p, size_t n);
 int sq_random(void *p, size_t n);
 int sq_hash(unsigned bits, const void *p, size_t n, stqr_u8 *out);
+int sq_hmac_sha256(const void *key, size_t key_len, const void *data,
+                   size_t data_len, stqr_u8 out[32]);
+int sq_open_bucket_key(const char *password, const char *credential,
+                       const char *packed_hex, stqr_u8 out[32]);
+int sq_aes256gcm(const stqr_u8 key[32], const stqr_u8 nonce[12],
+                 const void *aad, size_t aad_len, const void *input,
+                 size_t length, stqr_u8 *output, stqr_u8 tag[16],
+                 int decrypt);
 /* Derive the signing key locally; neither the password nor seed crosses the wire. */
 int sq_auth_sign(const char *password, const stqr_u8 salt[16],
                  const void *message, size_t message_len, stqr_u8 signature[64]);

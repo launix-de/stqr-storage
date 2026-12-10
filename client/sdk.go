@@ -26,6 +26,10 @@ import (
 // cluster statistics. IDs are native 256-bit object addresses, never rehashed.
 // It is safe to call methods concurrently; Close is idempotent.
 type Client struct {
+	appendAttempts  map[RequestID]encryptedAppendAttempt
+	encryptionKey   [32]byte
+	encrypted       bool
+	securityKnown   bool
 	authorization   func(context.Context, string) (http.Header, error)
 	memory          *memorybudget.Pool
 	durabilityError error
@@ -245,7 +249,7 @@ func (c *Client) connectEndpointOnce(ctx context.Context, endpoint string) (*obj
 	hello := Encoder{}
 	hello.U16(2)
 	hello.U16(2)
-	hello.U64(CapabilityDurability | CapabilityConnectionSync | CapabilityAcceptedStreams | CapabilityDigestTrailer)
+	hello.U64(CapabilityDurability | CapabilityConnectionSync | CapabilityAcceptedStreams | CapabilityDigestTrailer | CapabilityEncryptedBuckets)
 	hello.Text("stqr-go")
 	r, e := t.roundTrip(ctx, Message{Kind: Request, Opcode: Hello, ID: NewRequestID(), Body: hello.B}, false, nil)
 	if e == nil {
@@ -291,6 +295,11 @@ func (c *Client) connectEndpointOnce(ctx context.Context, endpoint string) (*obj
 		t.workers.Wait()
 		return nil, e
 	}
+	if e = c.probeBucketSecurity(ctx, t); e != nil {
+		t.fail(e)
+		t.workers.Wait()
+		return nil, e
+	}
 	return t, nil
 }
 func (c *Client) Close() error {
@@ -331,6 +340,14 @@ func (c *Client) Close() error {
 			transport.workers.Wait()
 			transport.forgetConnectionWrites()
 		}
+		c.mu.Lock()
+		for _, attempt := range c.appendAttempts {
+			if attempt.stream != nil {
+				attempt.stream.Close()
+			}
+		}
+		c.appendAttempts = nil
+		c.mu.Unlock()
 	})
 	return nil
 }

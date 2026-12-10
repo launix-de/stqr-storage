@@ -25,7 +25,56 @@ export async function deriveCredential(password, salt) {
   material.fill(0);
   const signPublic = b64url((await crypto.subtle.exportKey('jwk', signing)).x);
   const encPublic = b64url((await crypto.subtle.exportKey('jwk', encryption)).x);
-  return {signing, credential:`stqr-pk1:${hex(salt)}:${hex(signPublic)}:${hex(encPublic)}`};
+  return {signing, encryption, credential:`stqr-pk1:${hex(salt)}:${hex(signPublic)}:${hex(encPublic)}`};
+}
+
+export function parsePublicCredential(raw) {
+  const parts = raw.split(':');
+  if (parts.length !== 4 || parts[0] !== 'stqr-pk1') throw Error('Invalid public credential');
+  const salt = unhex(parts[1]), signing = unhex(parts[2]), encryption = unhex(parts[3]);
+  if (salt.length !== 16 || signing.length !== 32 || encryption.length !== 32) throw Error('Invalid public credential');
+  return {salt, signing, encryption};
+}
+
+async function sealedKey(secret, ephemeral, recipient) {
+  const info = new Uint8Array(bytes('STQR sealed credential v1\0').length + 64);
+  info.set(bytes('STQR sealed credential v1\0'));
+  info.set(ephemeral, info.length - 64);
+  info.set(recipient, info.length - 32);
+  const material = await globalThis.crypto.subtle.importKey('raw', secret, 'HKDF', false, ['deriveKey']);
+  return globalThis.crypto.subtle.deriveKey({name:'HKDF', hash:'SHA-256', salt:new Uint8Array(), info}, material, {name:'AES-GCM',length:256}, false, ['encrypt','decrypt']);
+}
+
+// Matches Go SealForCredential/OpenCredential. The frame carries no plaintext key.
+export async function sealForCredential(raw, plaintext) {
+  const {encryption} = parsePublicCredential(raw);
+  const peer = await globalThis.crypto.subtle.importKey('raw', encryption, 'X25519', false, []);
+  const ephemeral = await globalThis.crypto.subtle.generateKey('X25519', true, ['deriveBits']);
+  const ephemeralPublic = new Uint8Array(await globalThis.crypto.subtle.exportKey('raw', ephemeral.publicKey));
+  const secret = new Uint8Array(await globalThis.crypto.subtle.deriveBits({name:'X25519', public:peer}, ephemeral.privateKey, 256));
+  const key = await sealedKey(secret, ephemeralPublic, encryption);
+  secret.fill(0);
+  const frame = new Uint8Array(45);
+  frame[0] = 1;
+  frame.set(ephemeralPublic, 1);
+  globalThis.crypto.getRandomValues(frame.subarray(33));
+  const encrypted = new Uint8Array(await globalThis.crypto.subtle.encrypt({name:'AES-GCM', iv:frame.subarray(33), additionalData:frame.subarray(0,33), tagLength:128}, key, plaintext));
+  const result = new Uint8Array(frame.length + encrypted.length);
+  result.set(frame); result.set(encrypted, frame.length);
+  return result;
+}
+
+export async function openCredential(password, raw, frame) {
+  const parsed = parsePublicCredential(raw);
+  const derived = await deriveCredential(password, parsed.salt);
+  if (derived.credential !== raw) throw Error('Wrong password');
+  if (typeof frame === 'string') frame = unhex(frame);
+  if (!(frame instanceof Uint8Array) || frame.length < 61 || frame[0] !== 1) throw Error('Invalid sealed credential frame');
+  const peer = await globalThis.crypto.subtle.importKey('raw', frame.subarray(1,33), 'X25519', false, []);
+  const secret = new Uint8Array(await globalThis.crypto.subtle.deriveBits({name:'X25519', public:peer}, derived.encryption, 256));
+  const key = await sealedKey(secret, frame.subarray(1,33), parsed.encryption);
+  secret.fill(0);
+  return new Uint8Array(await globalThis.crypto.subtle.decrypt({name:'AES-GCM', iv:frame.subarray(33,45), additionalData:frame.subarray(0,33), tagLength:128}, key, frame.subarray(45)));
 }
 
 export async function newPublicCredential(password, salt = globalThis.crypto.getRandomValues(new Uint8Array(16))) {

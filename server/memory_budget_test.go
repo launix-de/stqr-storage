@@ -72,6 +72,7 @@ func TestMaxRAMConfigPercentAndLocalUpdateRejection(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
+	o.values["bootstrap-public-key"] = testBootstrapPublicKey()
 	c, e := loadConfig(filepath.Join(t.TempDir(), "config"), o)
 	if e != nil || c.MaxRAMPercent != 40 || c.RAMBytes != 1<<20 {
 		t.Fatal(c.MaxRAMPercent, c.RAMBytes, e)
@@ -81,7 +82,7 @@ func TestMaxRAMConfigPercentAndLocalUpdateRejection(t *testing.T) {
 		if e := os.WriteFile(path, []byte(raw), 0600); e != nil {
 			t.Fatal(e)
 		}
-		if _, e := loadConfig(path, Options{}); e == nil {
+		if _, e := loadConfig(path, Options{values: map[string]string{"bootstrap-public-key": testBootstrapPublicKey()}}); e == nil {
 			t.Fatal("invalid maxram accepted", raw)
 		}
 	}
@@ -90,13 +91,14 @@ func TestMaxRAMConfigPercentAndLocalUpdateRejection(t *testing.T) {
 		if e := os.WriteFile(path, []byte(raw), 0600); e != nil {
 			t.Fatal(e)
 		}
-		if cfg, e := loadConfig(path, Options{}); e != nil || cfg.MaxRAMPercent != 40 {
+		if cfg, e := loadConfig(path, Options{values: map[string]string{"bootstrap-public-key": testBootstrapPublicKey()}}); e != nil || cfg.MaxRAMPercent != 40 {
 			t.Fatal("valid merged/aliased maxram rejected", cfg.MaxRAMPercent, e)
 		}
 	}
 	for _, n := range []string{"51", "-1", "18446744073709551616"} {
 		options, err := ParseOptions([]string{"--maxram", n}, nil)
 		if err == nil {
+			options.values["bootstrap-public-key"] = testBootstrapPublicKey()
 			_, err = loadConfig(filepath.Join(t.TempDir(), "config"), options)
 		}
 		if err == nil {

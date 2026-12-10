@@ -97,7 +97,7 @@ func TestSystemAdminFormatBootstrapAndLegacyReopen(t *testing.T) {
 }
 
 func TestSystemAdminFormatLegacySystemImageHashesAndNewPublication(t *testing.T) {
-	s, err := Open(Options{ConfigPath: filepath.Join(t.TempDir(), "node.yaml")})
+	s, err := Open(Options{ConfigPath: filepath.Join(t.TempDir(), "node.yaml"), values: map[string]string{"bootstrap-public-key": testBootstrapPublicKey()}})
 	if err != nil {
 		t.Fatal(err)
 	}

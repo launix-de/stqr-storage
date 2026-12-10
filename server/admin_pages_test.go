@@ -137,8 +137,8 @@ func TestAdminCursorPagesSearchAndLookup(t *testing.T) {
 		}
 	}
 	wire, _, err := s.executeUsers(client.Message{Kind: client.Request, Opcode: client.UserListPage, Body: adminPageBody("", 1000, "")}, userPrincipal(t, s))
-	if err != nil || bytes.Contains(wire, []byte(public)) || bytes.Contains(wire, []byte("password")) {
-		t.Fatal("user page exposed credentials", err)
+	if err != nil || !bytes.Contains(wire, []byte(public)) || bytes.Contains(wire, []byte("password")) {
+		t.Fatal("user page must expose public credentials without passwords", err)
 	}
 	nonadmin := principal{User: accounts.Users[1]}
 	for _, op := range []uint16{client.UserListPage, client.BucketListPage} {

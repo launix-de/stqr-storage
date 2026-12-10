@@ -39,7 +39,7 @@ func auditSplitStart(t *testing.T, g *auditSplitNet, path string, cfg *Config, s
 		t.Fatal(err)
 	}
 	if cfg == nil {
-		c, e := loadConfig(path, Options{ConfigPath: path, values: map[string]string{"listen": ln.Addr().String(), "advertise": "http://" + ln.Addr().String()}})
+		c, e := loadConfig(path, Options{ConfigPath: path, values: map[string]string{"listen": ln.Addr().String(), "advertise": "http://" + ln.Addr().String(), "bootstrap-public-key": testBootstrapPublicKey()}})
 		if e != nil {
 			t.Fatal(e)
 		}
@@ -53,6 +53,9 @@ func auditSplitStart(t *testing.T, g *auditSplitNet, path string, cfg *Config, s
 	s, err := Open(Options{ConfigPath: path, manualRanges: true})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if cfg.Auth.BootstrapAdmin.PublicKey != "" {
+		s.cfg.Auth.BootstrapAdmin.Password = "test-bootstrap-password"
 	}
 	g.mu.Lock()
 	g.side[s.cfg.Node.ID] = side

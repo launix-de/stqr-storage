@@ -161,7 +161,7 @@ export class NodeConnection{
  deletePlacementGroup(group,expected,id){return this.request(OP.PG_DELETE,new Writer().u16(1).id(group).u64(expected).bytes(),id)}
  setBucketPlacementGroup(bucket,expected,group,id,limits,copies){const w=new Writer().u16(copies!==undefined?3:limits?2:1).id(bucket).u64(expected).bool(!!group);if(group)w.id(group);if(limits)writeLimits(w,limits);if(copies!==undefined)w.u16(copies);return this.request(OP.BUCKET_SET_PG,w.bytes(),id)}
  listBuckets(after='',limit=100){return this.request(OP.BUCKET_LIST,new Writer().text(after).u32(limit).bytes())}
- createBucket(bucket,id){if(bucket.policy.placement_group){const copies=bucket.policy.replica_override??0,w=writeLimits(new Writer().u16(copies?2:1).id(bucket.id).text(bucket.name).id(bucket.policy.placement_group),bucket.policy.limits);if(copies)w.u16(copies);return this.request(OP.BUCKET_CREATE_PG,w.bytes(),id);}return this.request(OP.BUCKET_CREATE,writeBucketPolicy(new Writer(),bucket).bytes(),id)}
+ createBucket(bucket,id){if(bucket.policy.placement_group){const copies=bucket.policy.replica_override??0,w=writeLimits(new Writer().u16(copies?2:1).id(bucket.id).text(bucket.name).id(bucket.policy.placement_group),bucket.policy.limits);if(copies)w.u16(copies);if(bucket.encrypted)w.bool(true);return this.request(OP.BUCKET_CREATE_PG,w.bytes(),id);}const w=writeBucketPolicy(new Writer(),bucket);if(bucket.encrypted)w.bool(true);return this.request(OP.BUCKET_CREATE,w.bytes(),id)}
  setBucketPolicy(bucket,expected,id){return this.request(OP.BUCKET_SET_POLICY,writeBucketPolicy(new Writer(),bucket).u64(expected).bytes(),id)}
  setBucketQuota(bucket,expected,id){return this.request(OP.BUCKET_SET_QUOTA,writeBucketQuota(new Writer(),bucket,expected).bytes(),id)}
  cloneBucket(source,destination,id){return this.request(OP.BUCKET_CLONE,new Writer().id(source).id(destination).bytes(),id)}
@@ -170,7 +170,7 @@ export class NodeConnection{
  // Bound destructive RPCs while independent list/statistics requests remain usable.
  queueDeletion(op,body,id){const job=(this.deletions??Promise.resolve()).then(()=>this.request(op,body,id));this.deletions=job.catch(()=>{});return job}
  deleteBucket(bucket,id,deleteUsers=false){return this.queueDeletion(OP.BUCKET_DELETE,new Writer().id(bucket).bool(deleteUsers).bytes(),id)}
- grantBucket(bucket,user,permissions,id){return this.request(OP.BUCKET_GRANT,new Writer().id(bucket).id(user).u32(permissions).bytes(),id)}
+ grantBucket(bucket,user,permissions,id,packedKey=''){const w=new Writer().id(bucket).id(user).u32(permissions);if(packedKey)w.text(packedKey);return this.request(OP.BUCKET_GRANT,w.bytes(),id)}
  revokeBucket(bucket,user,id){return this.request(OP.BUCKET_REVOKE,new Writer().id(bucket).id(user).bytes(),id)}
 
  getUserQuota(user){return this.request(OP.USER_QUOTA_GET,new Writer().id(user).bytes())}

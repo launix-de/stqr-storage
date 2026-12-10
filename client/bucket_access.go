@@ -3,9 +3,17 @@ package client
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"strings"
 )
+
+type bucketSecurity struct {
+	permissions BucketPermissions
+	encrypted   bool
+	packedKey   string
+	publicKey   string
+}
 
 type BucketPermissions uint32
 
@@ -50,14 +58,19 @@ func (c *Client) BucketAccess(ctx context.Context) (BucketPermissions, error) {
 			}
 			return 0, err
 		}
-		permissions, err := decodeBucketAccess(r.result, c.bucket)
+		permissions, err := decodeBucketSecurity(r.result, c.bucket, r.source != nil && r.source.capabilities&CapabilityEncryptedBuckets != 0)
 		r.close()
-		return permissions, err
+		return permissions.permissions, err
 	}
 	return 0, ErrProtocol
 }
 
 func decodeBucketAccess(raw []byte, bucket BucketID) (BucketPermissions, error) {
+	security, err := decodeBucketSecurity(raw, bucket, false)
+	return security.permissions, err
+}
+
+func decodeBucketSecurity(raw []byte, bucket BucketID, extended bool) (bucketSecurity, error) {
 	d := Decoder{B: raw}
 	id := d.ID()
 	d.U64() // Policy version.
@@ -78,8 +91,22 @@ func decodeBucketAccess(raw []byte, bucket BucketID) (BucketPermissions, error) 
 	d.U64()
 	d.U32()
 	permissions := BucketPermissions(d.U32())
-	if d.Done() != nil || id != bucket || state > 2 || permissions&^BucketPermissions(15) != 0 || state != 0 && permissions&^BucketPermissionRead != 0 {
-		return 0, ErrProtocol
+	security := bucketSecurity{permissions: permissions}
+	if extended {
+		security.encrypted = d.Bool()
+		security.packedKey = d.Text()
+		security.publicKey = d.Text()
 	}
-	return permissions, nil
+	if d.Done() != nil || id != bucket || state > 2 || permissions&^BucketPermissions(15) != 0 || state != 0 && permissions&^BucketPermissionRead != 0 {
+		return bucketSecurity{}, ErrProtocol
+	}
+	if security.encrypted {
+		packed, err := hex.DecodeString(security.packedKey)
+		if err != nil || len(packed) < 1+32+12+16 || security.publicKey == "" {
+			return bucketSecurity{}, ErrProtocol
+		}
+	} else if security.packedKey != "" || security.publicKey != "" {
+		return bucketSecurity{}, ErrProtocol
+	}
+	return security, nil
 }

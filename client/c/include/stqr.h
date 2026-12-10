@@ -92,6 +92,7 @@ void stqr_free(void *data);
 #define STQR_CAP_ORDERED_MUTATION_PUSH (1U << 22)
 #define STQR_CAP_RESTART_RECONCILIATION (1U << 23)
 #define STQR_CAP_DIGEST_TRAILER (1U << 25)
+#define STQR_CAP_ENCRYPTED_BUCKETS (1U << 27)
 typedef void (*stqr_completion)(void *arg, int error, int status,
                                 void *data, size_t length, const stqr_info *info);
 /* Generic metadata operations on bucket objects. Outputs are assigned only

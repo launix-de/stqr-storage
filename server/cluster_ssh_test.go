@@ -105,7 +105,7 @@ func runSSHClusterAcceptance(t *testing.T, usePM2 bool, recovery ...bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg, err := loadConfig(path, Options{})
+	cfg, err := loadConfig(path, Options{values: map[string]string{"bootstrap-public-key": testBootstrapPublicKey()}})
 	if err != nil {
 		ln.Close()
 		t.Fatal(err)

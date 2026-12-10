@@ -39,7 +39,7 @@ func TestBundleMaxRAMChangesOnlyMemoryPolicy(t *testing.T) {
 
 func TestSystemMemoryPolicyOverridesLocalConfigAfterRestart(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "node.yaml")
-	opts := Options{ConfigPath: path, values: map[string]string{"maxram": "25"}}
+	opts := Options{ConfigPath: path, values: map[string]string{"maxram": "25", "bootstrap-public-key": testBootstrapPublicKey()}}
 	s, err := Open(opts)
 	if err != nil {
 		t.Fatal(err)

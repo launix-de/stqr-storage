@@ -173,12 +173,22 @@ func (s *Server) cloneCow(ctx context.Context, m client.Message, p principal) ([
 		if len(graph.graph.component(source)) >= 4096 {
 			return fail(409, "clone component has reached its traversal limit")
 		}
+		// COW shares the stored ciphertext. Its destination must use the same
+		// client-side key and wrapped grants as the source, regardless of the
+		// fresh destination's provisional metadata.
+		if a.Encrypted {
+			b.Encrypted = true
+			b.Grants = append([]BucketGrant(nil), a.Grants...)
+			b.Schema = 4
+		} else if b.Encrypted {
+			return fail(409, "raw source cannot clone into an encrypted destination")
+		}
 		a.ClonePeers = append(a.ClonePeers, BucketClonePeer{Bucket: b.ID, Link: m.ID.String(), Direction: "child"})
 		if b.Format != "" && b.Format != a.Format {
 			return fail(409, "clone destination format differs from source")
 		}
 		b.Format = a.Format
-		if b.Format != "" {
+		if b.Format != "" && !b.Encrypted {
 			b.Schema = 2
 		}
 		b.ClonePeers = append(b.ClonePeers, BucketClonePeer{Bucket: a.ID, Link: m.ID.String(), Direction: "parent"})
