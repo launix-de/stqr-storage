@@ -2,13 +2,13 @@
 import assert from 'node:assert/strict';
 import {ObjectClient} from './testdata/object-client.js';
 import {Reader, envelope} from './dashboard/protocol.js';
+import {authorizationHeader} from '../client/js/auth.mjs';
 
 let input='';
 for await (const chunk of process.stdin) input+=chunk;
 const cfg=JSON.parse(input);
-// Authenticate through the real dashboard session path once, rather than
-// measuring bcrypt on every native object request (especially under -race).
-const login=await fetch(cfg.url+'/api/session',{method:'POST',headers:{Authorization:'Basic '+Buffer.from(cfg.username+':'+cfg.password).toString('base64')}});
+const proof=await authorizationHeader(cfg.url,cfg.username,cfg.password);
+const login=await fetch(cfg.url+'/api/session',{method:'POST',headers:{Authorization:proof.authorization}});
 assert.equal(login.status,200);
 const session=await login.json();
 assert.equal(typeof session.csrf_token,'string');assert.ok(session.csrf_token.length);

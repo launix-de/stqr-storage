@@ -4,6 +4,8 @@ package server
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -13,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"time"
 
 	"github.com/launix-de/stqr-storage/client"
@@ -22,9 +25,10 @@ import (
 
 // Native administrative messages; credentials never enter a query or config JSON.
 const (
-	clusterJoinStatus  uint16 = 0x203b
-	clusterJoinInfo    uint16 = 0x203c
-	clusterJoinPrepare uint16 = 0x203d
+	clusterJoinStatus    uint16 = 0x203b
+	clusterJoinInfo      uint16 = 0x203c
+	clusterJoinPrepare   uint16 = 0x203d
+	clusterJoinChallenge uint16 = 0x2043
 )
 
 func (s *Server) joinEligibility() error {
@@ -100,6 +104,21 @@ func (s *Server) executeClusterJoin(m client.Message, actor principal) ([]byte, 
 		return nil, 400, client.ErrProtocol
 	}
 	switch m.Opcode {
+	case clusterJoinChallenge:
+		address, username := d.Text(), d.Text()
+		if d.Done() != nil || len(address) > 2048 || len(username) > 255 || !validUsername(username) {
+			return nil, 400, client.ErrProtocol
+		}
+		ctx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
+		defer cancel()
+		salt, nonce, err := joinTargetChallenge(ctx, address, username)
+		if err != nil {
+			return nil, statusOf(err), err
+		}
+		e := client.Encoder{}
+		e.Text(salt)
+		e.Text(nonce)
+		return e.B, 200, nil
 	case clusterJoinStatus:
 		if d.Done() != nil {
 			return nil, 400, client.ErrProtocol
@@ -144,8 +163,8 @@ func (s *Server) executeClusterJoin(m client.Message, actor principal) ([]byte, 
 		}
 		return e.B, 200, nil
 	case clusterJoinPrepare:
-		address, username, password := d.Text(), d.Text(), d.Text()
-		if d.Done() != nil || len(address) > 2048 || len(username) > 255 || len(password) > 4096 || username == "" || password == "" {
+		address, username, proof := d.Text(), d.Text(), d.Text()
+		if d.Done() != nil || len(address) > 2048 || len(username) > 255 || !validUsername(username) || len(proof) > 256 || !strings.HasPrefix(proof, "STQR "+username+":") {
 			return nil, 400, client.ErrProtocol
 		}
 		s.opMu.Lock()
@@ -159,7 +178,7 @@ func (s *Server) executeClusterJoin(m client.Message, actor principal) ([]byte, 
 		}
 		ctx, cancel := context.WithTimeout(s.ctx, 15*time.Second)
 		defer cancel()
-		next, err := s.joinTarget(ctx, address, username, password, copyConfig(preparedFrom))
+		next, err := s.joinTarget(ctx, address, proof, copyConfig(preparedFrom))
 		if err != nil {
 			return nil, statusOf(err), err
 		}
@@ -248,7 +267,38 @@ func (s *Server) executeClusterJoin(m client.Message, actor principal) ([]byte, 
 	return nil, 400, client.ErrProtocol
 }
 
-func (s *Server) joinTarget(ctx context.Context, address, username, password string, next Config) (Config, error) {
+func joinTargetChallenge(ctx context.Context, address, username string) (string, string, error) {
+	if err := validateURL(address); err != nil {
+		return "", "", fail(400, "Bitte eine gültige HTTP-URI der Zielnode eingeben.")
+	}
+	u, _ := url.Parse(address)
+	u.Path, u.RawQuery, u.Fragment = "/api/auth/challenge", "username="+url.QueryEscape(username), ""
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return "", "", err
+	}
+	hc := &http.Client{Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	response, err := hc.Do(req)
+	if err != nil {
+		return "", "", fail(502, "Zielnode ist nicht erreichbar.")
+	}
+	defer response.Body.Close()
+	if response.StatusCode != 200 {
+		return "", "", fail(response.StatusCode, "Zielnode hat die Challenge verweigert.")
+	}
+	var challenge struct{ Salt, Nonce string }
+	if err := json.NewDecoder(io.LimitReader(response.Body, 512)).Decode(&challenge); err != nil {
+		return "", "", fail(502, "Ungültige Challenge der Zielnode.")
+	}
+	salt, a := hex.DecodeString(challenge.Salt)
+	nonce, b := hex.DecodeString(challenge.Nonce)
+	if a != nil || b != nil || len(salt) != 16 || len(nonce) != 32 {
+		return "", "", fail(502, "Ungültige Challenge der Zielnode.")
+	}
+	return challenge.Salt, challenge.Nonce, nil
+}
+
+func (s *Server) joinTarget(ctx context.Context, address, authorization string, next Config) (Config, error) {
 	if err := validateURL(address); err != nil {
 		return Config{}, fail(400, "Bitte eine gültige HTTP-URI der Zielnode eingeben.")
 	}
@@ -267,7 +317,7 @@ func (s *Server) joinTarget(ctx context.Context, address, username, password str
 	if err != nil {
 		return Config{}, err
 	}
-	req.SetBasicAuth(username, password)
+	req.Header.Set("Authorization", authorization)
 	req.Header.Set("Content-Type", "application/octet-stream")
 	req.Header.Set(compatibilityHeader, profileHeader(s.protocolVersion()))
 	var localIP net.IP

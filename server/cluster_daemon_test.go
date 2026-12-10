@@ -154,7 +154,11 @@ func TestDaemonControlBootstrapAndAutomaticJoin(t *testing.T) {
 	e.Text("replicated-user")
 	e.U8(0)
 	e.Bool(false)
-	e.Text("normal-admin-test-password")
+	public, err := client.NewPublicCredential("replicated-user-password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.Text(public)
 	m := client.Message{Kind: client.Request, Opcode: client.UserCreate, ID: client.NewRequestID(), Body: e.B}
 	_, status := source.node.dispatchAs(m, nil, actor)
 	if status != 201 {
@@ -171,7 +175,7 @@ func TestDaemonControlBootstrapAndAutomaticJoin(t *testing.T) {
 	// A direct fresh authentication on the admitted candidate uses the same
 	// native verifier, not the bootstrap password of an independent server.
 	r, _ := http.NewRequestWithContext(context.Background(), "GET", target.node.cfg.Node.Advertise+"/", nil)
-	r.SetBasicAuth("replicated-user", "normal-admin-test-password")
+	r.Header = testAuthHeaders(t, target.node, "replicated-user", "replicated-user-password")
 	if _, err := target.node.authenticate(r); err != nil {
 		t.Fatal("admitted user cannot authenticate", err)
 	}
@@ -179,7 +183,7 @@ func TestDaemonControlBootstrapAndAutomaticJoin(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if bytes.Contains(configBytes, []byte("normal-admin-test-password")) {
+	if bytes.Contains(configBytes, []byte("replicated-user-password")) {
 		t.Fatal("user password leaked into node config")
 	}
 	addTestVolume(t, source.node, "objects", "hdd", 5<<20)

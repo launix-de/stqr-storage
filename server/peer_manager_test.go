@@ -73,7 +73,7 @@ func TestAutomaticPeerDiscoveryPendingAdministrationAndRestart(t *testing.T) {
 		t.Fatal("pending node invented a bootstrap account", err)
 	}
 	r, _ := http.NewRequest(http.MethodGet, host.URL+"/api/session", nil)
-	r.SetBasicAuth(seed.running.Auth.BootstrapAdmin.Username, seed.running.Auth.BootstrapAdmin.Password)
+	r.SetBasicAuth(seed.cfg.Auth.BootstrapAdmin.Username, seed.cfg.Auth.BootstrapAdmin.Password)
 	response, err := http.DefaultClient.Do(r)
 	if err != nil {
 		t.Fatal(err)
@@ -82,7 +82,7 @@ func TestAutomaticPeerDiscoveryPendingAdministrationAndRestart(t *testing.T) {
 	if response.StatusCode != 503 {
 		t.Fatal("pending node accepted ordinary authentication", response.StatusCode)
 	}
-	conn, _, err := dialTestSocket(t, seedHost.URL, seed.running.Auth.BootstrapAdmin.Username, seed.running.Auth.BootstrapAdmin.Password, "")
+	conn, _, err := dialTestSocket(t, seedHost.URL, seed.cfg.Auth.BootstrapAdmin.Username, seed.cfg.Auth.BootstrapAdmin.Password, "")
 	if err != nil {
 		t.Fatal(err)
 	}

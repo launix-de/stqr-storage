@@ -51,7 +51,7 @@ func TestKernelHashContextHost(t *testing.T) {
 	}
 	source := read("../kernel/kstqr/port.c")
 	lifecycle := span(source, "static struct crypto_shash *sq_sha1", "void ks_queue_fence_work(")
-	hash := span(source, "int sq_hash(unsigned bits,", "static int sq_connect_direct(")
+	hash := span(source, "int sq_hash(unsigned bits,", "int sq_auth_sign(")
 	fixture := read("../kernel/kstqr/tests/hash_context.c")
 	prior := span(fixture, "static int baseline_sq_hash(", "static void reset(")
 	prior = strings.Replace(prior, "static int baseline_sq_hash(", "int sq_hash(", 1)

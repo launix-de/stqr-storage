@@ -22,7 +22,11 @@ func TestUserHomeUsesPrefixQuotaAndOwnedBucket(t *testing.T) {
 		e.Text(name)
 		e.U8(0)
 		e.Bool(false)
-		e.Text("password")
+		public, err := client.NewPublicCredential("password")
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.Text(public)
 		if _, err := control(ctx, admin, client.UserCreate, e.B); err != nil {
 			t.Fatal(err)
 		}
@@ -61,10 +65,7 @@ func TestUserHomeRejectsForeignBucketEvenWithSuccessfulLookup(t *testing.T) {
 	foreign := client.ID{2}
 	bucket := client.ID{3}
 	host := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		name, password, ok := r.BasicAuth()
-		if !ok || name != "alice" || password != "password" {
-			t.Error("wrong credentials")
-			w.WriteHeader(401)
+		if testChallenge(t, w, r, "alice", "password") {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")

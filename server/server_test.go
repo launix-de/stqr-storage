@@ -22,7 +22,6 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
-	"golang.org/x/crypto/bcrypt"
 )
 
 // These fixtures preserve isolated single-node/transport behavior. Production
@@ -337,7 +336,7 @@ func TestWebSocketOriginalMessagesQueuesAndStats(t *testing.T) {
 	httpServer := httptest.NewServer(s.Handler())
 	defer httpServer.Close()
 	req, _ := http.NewRequest("GET", httpServer.URL, nil)
-	req.SetBasicAuth(s.cfg.Auth.BootstrapAdmin.Username, s.cfg.Auth.BootstrapAdmin.Password)
+	req.Header = testAuthHeaders(t, s, s.cfg.Auth.BootstrapAdmin.Username, s.cfg.Auth.BootstrapAdmin.Password)
 	dial := websocket.Dialer{Subprotocols: []string{"stqr.v2"}}
 	conn, _, e := dial.Dial("ws"+strings.TrimPrefix(httpServer.URL, "http")+"/api/ws", req.Header)
 	if e != nil {
@@ -458,7 +457,7 @@ func TestBrowserSessionsCSRFAndOriginalHTTPMessage(t *testing.T) {
 		t.Fatal("session probe must not trigger a native browser authentication prompt")
 	}
 	login := makeRequest("POST", "/api/session", nil)
-	login.SetBasicAuth(s.cfg.Auth.BootstrapAdmin.Username, s.cfg.Auth.BootstrapAdmin.Password)
+	login.Header = testAuthHeaders(t, s, s.cfg.Auth.BootstrapAdmin.Username, s.cfg.Auth.BootstrapAdmin.Password)
 	w := httptest.NewRecorder()
 	handler.ServeHTTP(w, login)
 	if w.Code != 200 {
@@ -544,11 +543,11 @@ func TestBoundObjectSDKAndAdministrativeRoleBoundary(t *testing.T) {
 	if e := s.readBlob("accounts", &image); e != nil {
 		t.Fatal(e)
 	}
-	hash, e := bcrypt.GenerateFromPassword([]byte("user-password"), bcrypt.MinCost)
+	public, e := client.NewPublicCredential("user-password")
 	if e != nil {
 		t.Fatal(e)
 	}
-	image.Users = append(image.Users, account{ID: newID(), Name: "app-user", Role: "USER", PasswordHash: string(hash)})
+	image.Users = append(image.Users, account{ID: newID(), Name: "app-user", Role: "USER", PublicKey: public})
 	if e = s.writeBlob("accounts", image); e != nil {
 		t.Fatal(e)
 	}
@@ -585,7 +584,7 @@ func TestBoundObjectSDKAndAdministrativeRoleBoundary(t *testing.T) {
 	id, _ := parseID(newID())
 	body := client.EncodeMessage(client.Message{Kind: client.Request, Opcode: client.StatsGet, ID: client.ID(id), Body: filter.B})
 	r, _ := http.NewRequest("POST", host.URL+"/api/message", bytes.NewReader(body))
-	r.SetBasicAuth("app-user", "user-password")
+	r.Header = testAuthHeaders(t, s, "app-user", "user-password")
 	response, e := http.DefaultClient.Do(r)
 	if e != nil {
 		t.Fatal(e)

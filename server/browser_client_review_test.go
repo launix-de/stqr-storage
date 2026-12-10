@@ -41,7 +41,7 @@ func TestJSClientTunnelExpiryWhileAdmissionBusy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	req.SetBasicAuth(a.Username, a.Password)
+	req.Header = testAuthHeaders(t, source.node, a.Username, a.Password)
 	response, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)

@@ -79,7 +79,24 @@ func requestWithID(ctx context.Context, c config, op uint16, body []byte, id cli
 		}
 		auth, err := client.AuthenticationHeaders(attempt, c.URI, c.Username, c.Password)
 		if err != nil {
-			return nil, err
+			// A refused TCP dial for the challenge proves the mutation was not
+			// submitted. Keep its operation ID and wait for the node to start.
+			var dial *net.OpError
+			if connected.Load() || !errors.As(err, &dial) || dial.Op != "dial" || !errors.Is(err, syscall.ECONNREFUSED) {
+				return nil, err
+			}
+			if !waiting {
+				fmt.Fprintln(os.Stderr, "stqr-bootctl: waiting for STQR node to accept connections")
+				waiting = true
+			}
+			timer := time.NewTimer(250 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, ctx.Err()
+			case <-timer.C:
+				continue
+			}
 		}
 		req.Header = auth
 		req.Header.Set("Content-Type", "application/octet-stream")

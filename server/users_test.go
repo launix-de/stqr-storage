@@ -9,7 +9,6 @@ import (
 	"testing"
 
 	"github.com/launix-de/stqr-storage/client"
-	"golang.org/x/crypto/bcrypt"
 )
 
 func userPrincipal(t *testing.T, s *Server) principal {
@@ -32,6 +31,13 @@ func createUserMessage(name, password string) (client.Message, client.ID) {
 	e.Text(name)
 	e.U8(0)
 	e.Bool(false)
+	if password != "" && len([]byte(password)) <= 72 {
+		public, err := client.NewPublicCredential(password)
+		if err != nil {
+			panic(err)
+		}
+		password = public
+	}
 	e.Text(password)
 	return userMessage(client.UserCreate, e), target
 }
@@ -46,7 +52,7 @@ func TestUserCommandsPersistAndDeduplicateWithoutSecrets(t *testing.T) {
 		}
 	}
 	u, e := s.findAccount("alice")
-	if e != nil || u.ID != id.String() || u.Role != "USER" || bcrypt.CompareHashAndPassword([]byte(u.PasswordHash), []byte("initial-secret")) != nil {
+	if e != nil || u.ID != id.String() || u.Role != "USER" || u.PasswordHash != "" || u.PublicKey == "" {
 		t.Fatal("invalid stored user", e)
 	}
 	bad := m
@@ -59,7 +65,7 @@ func TestUserCommandsPersistAndDeduplicateWithoutSecrets(t *testing.T) {
 		t.Fatal("duplicate username accepted")
 	}
 	list, status := s.dispatchAs(userMessage(client.UserList, client.Encoder{}), nil, p)
-	if status != 200 || bytes.Contains(list, []byte("password_hash")) || bytes.Contains(list, []byte(u.PasswordHash)) {
+	if status != 200 || bytes.Contains(list, []byte("password_hash")) || bytes.Contains(list, []byte(u.PublicKey)) {
 		t.Fatal("list leaked verifier")
 	}
 	d := client.Decoder{B: list}
@@ -79,7 +85,11 @@ func TestUserCommandsPersistAndDeduplicateWithoutSecrets(t *testing.T) {
 	}
 	enc := client.Encoder{}
 	enc.ID(id)
-	enc.Text("replacement-secret")
+	public, err := client.NewPublicCredential("replacement-secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	enc.Text(public)
 	change := userMessage(client.UserSetPassword, enc)
 	s.authMu.Lock()
 	s.sessions["alice-session"] = session{Username: "alice", UserID: u.ID}
@@ -122,7 +132,7 @@ func TestUserCommandsPersistAndDeduplicateWithoutSecrets(t *testing.T) {
 	}
 	defer next.Close()
 	u, e = next.findAccount("alice")
-	if e != nil || bcrypt.CompareHashAndPassword([]byte(u.PasswordHash), []byte("replacement-secret")) != nil {
+	if e != nil || u.PasswordHash != "" || u.PublicKey != public {
 		t.Fatal("new password not persisted", e)
 	}
 	if _, status = next.dispatchAs(m, nil, userPrincipal(t, next)); status != 201 {
@@ -182,7 +192,11 @@ func TestUserAuthorizationAndValidation(t *testing.T) {
 	u := p.User
 	enc = client.Encoder{}
 	enc.ID(client.ID(own))
-	enc.Text("changed-admin")
+	public, err := client.NewPublicCredential("changed-admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	enc.Text(public)
 	if _, status := s.dispatchAs(userMessage(client.UserSetPassword, enc), nil, p); status != 200 {
 		t.Fatal("own password change failed", status)
 	}

@@ -18,7 +18,11 @@ func TestClusterAdminSocketCanMutateUntilItsRoleIsRevoked(t *testing.T) {
 	e.Text("cluster-admin")
 	e.U8(1)
 	e.Bool(false)
-	e.Text("cluster-admin-test-password")
+	public, err := client.NewPublicCredential("cluster-admin-test-password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.Text(public)
 	create.Body = e.B
 	if _, status := source.node.dispatchAs(create, nil, userPrincipal(t, source.node)); status != 201 {
 		t.Fatal("create administrator", status)

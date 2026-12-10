@@ -20,7 +20,7 @@ func TestUnlinkedVolumeHealth(t *testing.T) {
 		r := httptest.NewRequest("GET", "http://localhost/api/health", nil)
 		r.RemoteAddr = "127.0.0.1:1234"
 		a := s.cfg.Auth.BootstrapAdmin
-		r.SetBasicAuth(a.Username, a.Password)
+		r.Header = testAuthHeaders(t, s, a.Username, a.Password)
 		w := httptest.NewRecorder()
 		s.Handler().ServeHTTP(w, r)
 		if w.Code != status || !strings.Contains(w.Body.String(), detail) {

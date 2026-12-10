@@ -6,7 +6,6 @@ import (
 	"errors"
 	"net"
 	"net/http"
-	"net/http/httptest"
 	"testing"
 	"time"
 )
@@ -15,7 +14,7 @@ func TestDialCancellationWhileUpgradeResponseIsPending(t *testing.T) {
 	for _, mode := range []string{"cancel", "deadline"} {
 		t.Run(mode, func(t *testing.T) {
 			entered := make(chan struct{})
-			host := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			host := newSignedTestServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				close(entered)
 				<-r.Context().Done()
 			}))
@@ -61,7 +60,7 @@ func TestDialCancellationWhileUpgradeResponseIsPending(t *testing.T) {
 }
 
 func TestDialUpgradeRejectionKeepsStatusWithoutCancellation(t *testing.T) {
-	host := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.Error(w, "denied", http.StatusForbidden) }))
+	host := newSignedTestServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.Error(w, "denied", http.StatusForbidden) }))
 	defer host.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()

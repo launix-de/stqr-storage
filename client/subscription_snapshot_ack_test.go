@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"net/http"
-	"net/http/httptest"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -21,7 +20,7 @@ func TestSubscriptionBufferedUpdateIsAcknowledgedAfterInitialSnapshot(t *testing
 }
 func testSubscriptionSnapshotACK(t *testing.T, bufferedUpdate bool) {
 	var acknowledgments atomic.Int64
-	host := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	host := newSignedTestServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := (&websocket.Upgrader{Subprotocols: []string{"stqr.v2"}}).Upgrade(w, r, nil)
 		if err != nil {
 			return

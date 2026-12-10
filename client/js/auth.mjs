@@ -32,14 +32,18 @@ export async function newPublicCredential(password, salt = globalThis.crypto.get
   return (await deriveCredential(password, salt)).credential;
 }
 
+export async function signChallenge(username, password, salt, nonce) {
+  if (!username || username.includes(':') || !/^[0-9a-f]{64}$/.test(nonce)) throw Error('Invalid challenge');
+  const {signing} = await deriveCredential(password, salt);
+  const signature = new Uint8Array(await globalThis.crypto.subtle.sign('Ed25519', signing, bytes(`challenge=STQR auth v1\0${username}\0${nonce}`)));
+  return `STQR ${username}:${nonce}:${hex(signature)}`;
+}
+
 export async function authorizationHeader(endpoint, username, password, fetchFn = fetch, signal) {
   const url = new URL('/api/auth/challenge', endpoint);
   url.searchParams.set('username', username);
   const response = await fetchFn(url, {signal, credentials:'same-origin', redirect:'error'});
   if (!response.ok) throw Error(`Challenge rejected: ${response.status}`);
   const {salt, nonce} = await response.json();
-  if (!/^[0-9a-f]{64}$/.test(nonce)) throw Error('Invalid challenge');
-  const {signing} = await deriveCredential(password, salt);
-  const signature = new Uint8Array(await globalThis.crypto.subtle.sign('Ed25519', signing, bytes(`challenge=STQR auth v1\0${username}\0${nonce}`)));
-  return {authorization:`STQR ${username}:${nonce}:${hex(signature)}`, publicKey:null};
+  return {authorization:await signChallenge(username, password, salt, nonce), publicKey:null};
 }

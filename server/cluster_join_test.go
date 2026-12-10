@@ -26,7 +26,11 @@ func joinMessage(t *testing.T, address, user, password string, opcode uint16, bo
 	if err != nil {
 		t.Fatal(err)
 	}
-	req.SetBasicAuth(user, password)
+	auth, err := client.AuthenticationHeaders(context.Background(), address, user, password)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header = auth
 	hc := &http.Client{Timeout: 20 * time.Second}
 	res, err := hc.Do(req)
 	if err != nil {
@@ -112,7 +116,15 @@ func awaitJoinedLogin(t *testing.T, address, user, password string) {
 	deadline := time.Now().Add(25 * time.Second)
 	for {
 		req, _ := http.NewRequest(http.MethodPost, address+"/api/session", nil)
-		req.SetBasicAuth(user, password)
+		auth, authErr := client.AuthenticationHeaders(context.Background(), address, user, password)
+		if authErr != nil {
+			if time.Now().After(deadline) {
+				t.Fatal("joined account did not become available", authErr)
+			}
+			time.Sleep(40 * time.Millisecond)
+			continue
+		}
+		req.Header = auth
 		res, err := (&http.Client{Timeout: time.Second}).Do(req)
 		if err == nil {
 			res.Body.Close()
@@ -146,10 +158,14 @@ func TestDashboardClusterJoinPreparedVolumes(t *testing.T) {
 				t.Fatal("not eligible", status, string(raw))
 			}
 			encode := func(password string) []byte {
+				auth, err := client.AuthenticationHeaders(context.Background(), source.node.cfg.Node.Advertise, remote.Username, password)
+				if err != nil {
+					t.Fatal(err)
+				}
 				e := client.Encoder{}
 				e.Text(source.node.cfg.Node.Advertise)
 				e.Text(remote.Username)
-				e.Text(password)
+				e.Text(auth.Get("Authorization"))
 				return e.B
 			}
 			status, _ = joinMessage(t, address, local.Username, local.Password, clusterJoinPrepare, encode("incorrect"))
@@ -279,7 +295,11 @@ func TestClusterJoinResumesPartialVolumeRebind(t *testing.T) {
 	e := client.Encoder{}
 	e.Text(source.node.cfg.Node.Advertise)
 	e.Text(remote.Username)
-	e.Text(remote.Password)
+	auth, err := client.AuthenticationHeaders(context.Background(), source.node.cfg.Node.Advertise, remote.Username, remote.Password)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.Text(auth.Get("Authorization"))
 	_, status, err := s.executeClusterJoin(client.Message{Kind: client.Request, Opcode: clusterJoinPrepare, ID: client.NewRequestID(), Body: e.B}, userPrincipal(t, s))
 	if err != nil || status != 202 {
 		s.Close()

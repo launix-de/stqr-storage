@@ -45,7 +45,7 @@ func TestConnectionRegistrationRevalidatesAfterUnlockedUpgrade(t *testing.T) {
 	handler := s.Handler()
 	login := httptest.NewRequest("POST", "http://stqr.test/api/session", nil)
 	login.RemoteAddr = "127.0.0.1:1234"
-	login.SetBasicAuth(s.cfg.Auth.BootstrapAdmin.Username, s.cfg.Auth.BootstrapAdmin.Password)
+	login.Header = testAuthHeaders(t, s, s.cfg.Auth.BootstrapAdmin.Username, s.cfg.Auth.BootstrapAdmin.Password)
 	recorder := httptest.NewRecorder()
 	handler.ServeHTTP(recorder, login)
 	if recorder.Code != 200 {

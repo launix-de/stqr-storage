@@ -45,7 +45,7 @@ func TestSystemImageCopyNeedsCompleteGraphAndAllCommit(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, data := range bundle.Objects {
-		if bytes.Contains(data, []byte(source.running.Auth.BootstrapAdmin.Password)) {
+		if password := source.running.Auth.BootstrapAdmin.Password; password != "" && bytes.Contains(data, []byte(password)) {
 			t.Fatal("plaintext password copied into system image")
 		}
 	}

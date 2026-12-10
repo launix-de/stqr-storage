@@ -19,7 +19,15 @@ import (
 func dialTestSocket(t *testing.T, host, username, password, bucket string) (*websocket.Conn, *http.Response, error) {
 	t.Helper()
 	r, _ := http.NewRequest(http.MethodGet, host, nil)
-	r.SetBasicAuth(username, password)
+	if strings.HasPrefix(username, "node-") {
+		r.SetBasicAuth(username, password) // peer credential, never a user password
+	} else {
+		headers, err := client.AuthenticationHeaders(context.Background(), host, username, password)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Header = headers
+	}
 	if bucket != "" {
 		r.Header.Set(client.BucketHeader, bucket)
 		r.Header.Set(client.FormatHeader, "fs")
@@ -230,7 +238,11 @@ func TestConnectionPasswordChangeInvalidatesCachedAccess(t *testing.T) {
 	id, _ := parseID(user.ID)
 	body := client.Encoder{}
 	body.ID(client.ID(id))
-	body.Text("replacement-password")
+	public, err := client.NewPublicCredential("replacement-password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body.Text(public)
 	_, status, _ := adminBucketMessage(t, s, client.UserSetPassword, body.B)
 	if status != 200 {
 		t.Fatal(status)

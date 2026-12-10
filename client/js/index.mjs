@@ -551,12 +551,12 @@ export class Client {
     signal?.addEventListener("abort", this.externalAbort, { once: true });
     checkSignal(signal);
   }
-  async authorization(endpoint, signal) {
+  async authorization(endpoint = this.endpoint, signal) {
     if (!this.credentials) return "";
     const { username, password } = await this.credentials();
     if (!username || username.includes(":") || !password)
       throw RangeError("Invalid credentials");
-    return authorizationHeader(endpoint, username, password, this.fetch, signal);
+    return (await authorizationHeader(endpoint, username, password, this.fetch, signal)).authorization;
   }
   async establish(endpoint, { node, signal } = {}) {
     if (this.closed) throw abortError();
@@ -603,7 +603,7 @@ export class Client {
           "X-STQR-Bucket": utf8Header(this.bucket ?? this.selector),
           "X-STQR-Format": utf8Header(this.format),
         };
-      if (credential?.authorization) headers.Authorization = credential.authorization;
+      if (credential) headers.Authorization = credential;
       if (csrf) headers["X-CSRF-Token"] = csrf;
       let response;
       try {
@@ -645,7 +645,7 @@ export class Client {
       "bucket." + token(this.bucket),
       "format." + token(this.format),
     ];
-    if (credential?.authorization) protocols.push("auth." + token(credential.authorization));
+    if (credential) protocols.push("auth." + token(credential));
     if (csrf) protocols.push("csrf." + csrf);
     const ws = new this.WebSocket(u.href, protocols);
     try { await new Promise((resolve, reject) => {

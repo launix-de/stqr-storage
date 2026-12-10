@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"sort"
 	"strings"
 
 	"github.com/launix-de/stqr-storage/client"
@@ -21,6 +22,32 @@ import (
 
 //go:embed dashboard/*
 var dashboard embed.FS
+
+func (s *Server) browserConnectSources() string {
+	view := s.currentSystem.Load()
+	if view == nil {
+		return ""
+	}
+	seen := make(map[string]struct{})
+	for _, member := range view.manifest.Membership.Members {
+		for _, address := range member.Addresses {
+			u, err := url.Parse(address)
+			if err != nil || u.Host == "" || u.User != nil || u.Scheme != "http" && u.Scheme != "https" {
+				continue
+			}
+			seen[u.Scheme+"://"+u.Host] = struct{}{}
+		}
+	}
+	sources := make([]string, 0, len(seen))
+	for source := range seen {
+		sources = append(sources, source)
+	}
+	sort.Strings(sources)
+	if len(sources) == 0 {
+		return ""
+	}
+	return " " + strings.Join(sources, " ")
+}
 
 func writeJSON(w http.ResponseWriter, status int, value any) {
 	w.Header().Set("Content-Type", "application/json")
@@ -93,7 +120,7 @@ func (s *Server) Handler() http.Handler {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "same-origin")
 		w.Header().Set("X-Frame-Options", "DENY")
-		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'nonce-"+styleNonce+"'; connect-src 'self' ws:; img-src 'self' data: blob:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'nonce-"+styleNonce+"'; connect-src 'self' ws:"+s.browserConnectSources()+"; img-src 'self' data: blob:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'")
 		w.Header().Set("Cache-Control", "no-store")
 		if !s.allowed(r) {
 			httpError(w, 403, errors.New("source address is outside the allowed subnets"))

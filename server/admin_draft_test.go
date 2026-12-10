@@ -11,7 +11,6 @@ import (
 
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
-	"golang.org/x/crypto/bcrypt"
 )
 
 func TestAdminDraftUserMutationDoesNotPublish(t *testing.T) {
@@ -23,13 +22,17 @@ func TestAdminDraftUserMutationDoesNotPublish(t *testing.T) {
 	}
 	generation := s.system.Stats().Generation
 	password := "draft-secret-never-persist-raw"
+	public, err := client.NewPublicCredential(password)
+	if err != nil {
+		t.Fatal(err)
+	}
 	e := client.Encoder{}
 	id := client.NewRequestID()
 	e.ID(id)
 	e.Text("new-draft-user")
 	e.U8(0)
 	e.Bool(false)
-	e.Text(password)
+	e.Text(public)
 	m := client.Message{Kind: client.Request, Opcode: client.UserCreate, ID: client.NewRequestID(), Body: e.B}
 	draft, err := s.prepareAdminDraft(m, actor)
 	if err != nil {
@@ -43,8 +46,8 @@ func TestAdminDraftUserMutationDoesNotPublish(t *testing.T) {
 		t.Fatal("uncommitted account became live")
 	}
 	user, err := draft.server.findAccount("new-draft-user")
-	if err != nil || user.ID != id.String() || bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(password)) != nil {
-		t.Fatal("draft did not reuse native user validation/hashing", err)
+	if err != nil || user.ID != id.String() || user.PasswordHash != "" || user.PublicKey != public {
+		t.Fatal("draft did not reuse public credential validation", err)
 	}
 	var accounts accountsImage
 	if err := draft.server.readBlob("accounts", &accounts); err != nil {

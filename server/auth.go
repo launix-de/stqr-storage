@@ -398,7 +398,10 @@ func (s *Server) authenticate(r *http.Request) (principal, error) {
 	// account/session cut may become the returned authority afterwards.
 	var networkBefore *accountsIndex
 	networkCredential := false
-	if name, _, ok := r.BasicAuth(); ok && (strings.HasPrefix(name, browserCredentialPrefix) || strings.HasPrefix(name, frontendCredentialPrefix)) {
+	if strings.HasPrefix(r.Header.Get("Authorization"), "STQR-Frontend ") {
+		networkCredential = true
+		networkBefore = s.accounts.Load()
+	} else if name, _, ok := r.BasicAuth(); ok && strings.HasPrefix(name, browserCredentialPrefix) {
 		networkCredential = true
 		networkBefore = s.accounts.Load()
 	}
@@ -456,6 +459,13 @@ func (s *Server) revalidateAuthenticationGuarded(p principal, guard *stripelock.
 	return p, nil
 }
 func (s *Server) authenticateUnchecked(r *http.Request) (principal, error) {
+	if raw := strings.TrimPrefix(r.Header.Get("Authorization"), "STQR-Frontend "); raw != r.Header.Get("Authorization") {
+		at := strings.LastIndexByte(raw, ':')
+		if at < 0 {
+			return principal{}, ErrBucketForbidden
+		}
+		return s.authenticateFrontend(r, raw[:at], raw[at+1:])
+	}
 	if raw := strings.TrimPrefix(r.Header.Get("Authorization"), "STQR "); raw != r.Header.Get("Authorization") {
 		if s.joinPending() {
 			return principal{}, fail(503, "node is waiting for committed cluster admission")
@@ -465,9 +475,6 @@ func (s *Server) authenticateUnchecked(r *http.Request) (principal, error) {
 	if name, password, ok := r.BasicAuth(); ok {
 		if strings.HasPrefix(name, browserCredentialPrefix) {
 			return s.authenticateBrowserTunnel(r, name, password)
-		}
-		if strings.HasPrefix(name, frontendCredentialPrefix) {
-			return s.authenticateFrontend(r, name, password)
 		}
 		if strings.HasPrefix(name, "node-") {
 			id, err := bucketID(strings.TrimPrefix(name, "node-"))

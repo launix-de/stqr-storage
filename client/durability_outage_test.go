@@ -29,7 +29,7 @@ type fenceOutageProxy struct {
 func newFenceOutageProxy(t *testing.T, backend *httptest.Server, reject func(uint16, int) (int, bool), readProof ...CommitMark) (*fenceOutageProxy, *httptest.Server) {
 	t.Helper()
 	p := &fenceOutageProxy{seen: make(map[uint16][]Message), reject: reject}
-	host := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	host := newSignedTestServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		downstream, err := (&websocket.Upgrader{Subprotocols: []string{"stqr.v2"}}).Upgrade(w, r, nil)
 		if err != nil {
 			return

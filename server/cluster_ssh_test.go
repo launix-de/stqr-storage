@@ -195,7 +195,11 @@ func runSSHClusterAcceptance(t *testing.T, usePM2 bool, recovery ...bool) {
 		if err != nil {
 			return nil, 0, err
 		}
-		r.SetBasicAuth(admin.Username, admin.Password)
+		auth, err := client.AuthenticationHeaders(ctx, endpoint, admin.Username, admin.Password)
+		if err != nil {
+			return nil, 0, err
+		}
+		r.Header = auth
 		r.Header.Set("Content-Type", "application/octet-stream")
 		response, err := http.DefaultClient.Do(r)
 		if err != nil {

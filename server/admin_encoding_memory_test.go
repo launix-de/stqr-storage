@@ -46,7 +46,7 @@ func TestAdminEncodingMemoryRealHTTPConfigPressure(t *testing.T) {
 	r := httptest.NewRequest("POST", "http://example.test/api/message", bytes.NewReader(client.EncodeMessage(m)))
 	r.RemoteAddr = "127.0.0.1:12345"
 	auth := s.cfg.Auth.BootstrapAdmin
-	r.SetBasicAuth(auth.Username, auth.Password)
+	r.Header = testAuthHeaders(t, s, auth.Username, auth.Password)
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, r)
 	if w.Code != 503 {

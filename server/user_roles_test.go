@@ -22,7 +22,7 @@ func userLogin(t *testing.T, s *Server, name, password string) *httptest.Respons
 	t.Helper()
 	r := httptest.NewRequest("POST", "http://stqr.test/api/session", nil)
 	r.RemoteAddr = "127.0.0.1:1234"
-	r.SetBasicAuth(name, password)
+	r.Header = testAuthHeaders(t, s, name, password)
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, r)
 	return w
@@ -95,7 +95,11 @@ func TestRoleUpdateRejectsSelfChangesAndPersistsOthers(t *testing.T) {
 	e.Text("another-admin")
 	e.U8(1)
 	e.Bool(false)
-	e.Text("same-password")
+	public, err := client.NewPublicCredential("same-password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.Text(public)
 	create.Body = e.B
 	if _, status := s.dispatchAs(create, nil, p); status != 201 {
 		t.Fatal("create admin", status)

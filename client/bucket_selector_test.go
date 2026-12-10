@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"net/http/httptest"
 	"testing"
 
 	"github.com/gorilla/websocket"
@@ -35,7 +34,7 @@ func TestDialBucketRejectsInvalidCanonicalResponse(t *testing.T) {
 		{"retarget", "07000000000000000000000000000000", []string{(ID{8}).String()}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			host := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			host := newSignedTestServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				u := websocket.Upgrader{Subprotocols: []string{"stqr.v2"}}
 				c, err := u.Upgrade(w, r, http.Header{BucketHeader: tc.headers})
 				if err == nil {

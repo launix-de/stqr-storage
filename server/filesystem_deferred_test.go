@@ -272,6 +272,10 @@ func auditedFilesystemEndpoint(t *testing.T, s *Server, audit *filesystemProtoco
 	upstream := httptest.NewServer(s.Handler())
 	t.Cleanup(upstream.Close)
 	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/auth/challenge" {
+			s.Handler().ServeHTTP(w, r)
+			return
+		}
 		header := r.Header.Clone()
 		for _, key := range []string{"Connection", "Upgrade", "Sec-WebSocket-Version", "Sec-WebSocket-Key", "Sec-WebSocket-Protocol", "Sec-WebSocket-Extensions"} {
 			header.Del(key)

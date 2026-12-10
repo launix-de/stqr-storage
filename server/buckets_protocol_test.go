@@ -179,7 +179,7 @@ func TestBucketInfoDoesNotWaitForControlJournal(t *testing.T) {
 	admin := s.cfg.Auth.BootstrapAdmin
 	req := httptest.NewRequest(http.MethodPost, "http://localhost/api/message", bytes.NewReader(client.EncodeMessage(bucketInfoRequest("system"))))
 	req.RemoteAddr = "127.0.0.1:12345"
-	req.SetBasicAuth(admin.Username, admin.Password)
+	req.Header = testAuthHeaders(t, s, admin.Username, admin.Password)
 	req.Header.Set(client.FormatHeader, "fs")
 	recorder := httptest.NewRecorder()
 	done := make(chan struct{})
@@ -214,7 +214,7 @@ func TestBucketInfoWebSocketRevocation(t *testing.T) {
 	host := httptest.NewServer(s.Handler())
 	defer host.Close()
 	request, _ := http.NewRequest(http.MethodGet, host.URL, nil)
-	request.SetBasicAuth(user.Name, "bucket-test-password")
+	request.Header = testAuthHeaders(t, s, user.Name, "bucket-test-password")
 	request.Header.Set(client.BucketHeader, b.ID().String())
 	request.Header.Set(client.FormatHeader, "fs")
 	dialer := websocket.Dialer{Subprotocols: []string{"stqr.v2"}}

@@ -42,6 +42,9 @@ func absentUpperServer(t *testing.T, lateUser ...bool) (config, *atomic.Int32) {
 	mutations := new(atomic.Int32)
 	var userDeletes atomic.Int32
 	host := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if testChallenge(t, w, r, "admin", "test") {
+			return
+		}
 		if r.Method == http.MethodGet {
 			http.NotFound(w, r)
 			return

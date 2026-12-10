@@ -175,6 +175,9 @@ func ChallengeMessage(username, nonce string) []byte {
 
 // AuthenticationHeaders obtains a short-lived proof for a public-key account.
 func AuthenticationHeaders(ctx context.Context, endpoint, username, password string) (http.Header, error) {
+	if username == "" || password == "" {
+		return nil, errors.New("username and password are required")
+	}
 	u, err := url.Parse(endpoint)
 	if err != nil {
 		return nil, err

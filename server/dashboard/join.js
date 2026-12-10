@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import {Writer,Reader,envelope} from './protocol.js';
-import {authorizationHeader} from '/assets/sdk/auth.mjs';
-const STATUS=0x203b,PREPARE=0x203d,$=id=>document.getElementById(id);
+import {authorizationHeader,signChallenge} from '/assets/sdk/auth.mjs';
+const STATUS=0x203b,PREPARE=0x203d,CHALLENGE=0x2043,$=id=>document.getElementById(id);
 export function setupClusterJoin({connection,onJoined}){
  let busy=false,checking=false,joining=false,timer;
  async function request(op,body=new Uint8Array()){
@@ -24,7 +24,11 @@ export function setupClusterJoin({connection,onJoined}){
   event.preventDefault();if(busy)return;busy=true;$('join-fields').disabled=true;$('join-error').textContent='';
   const username=$('join-username').value,password=$('join-password').value;
   try{
-   const r=await request(PREPARE,new Writer().text($('join-uri').value.trim()).text(username).text(password).bytes());r.text();r.done();
+   const address=$('join-uri').value.trim();
+   const challenge=await request(CHALLENGE,new Writer().text(address).text(username).bytes());
+   const salt=challenge.text(),nonce=challenge.text();challenge.done();
+   const proof=await signChallenge(username,password,salt,nonce);
+   const r=await request(PREPARE,new Writer().text(address).text(username).text(proof).bytes());r.text();r.done();
    joining=true;$('join-password').value='';$('join-progress').textContent='Beitritt läuft. Die Node wartet auf die Aufnahme durch den Cluster …';
    connection().stop();$('join-cancel').hidden=true;
    // Keep credentials only in this closure until target accounts are installed.

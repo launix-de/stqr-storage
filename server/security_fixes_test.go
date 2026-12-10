@@ -64,7 +64,7 @@ func TestSecurityNativeCASRequiresRead(t *testing.T) {
 		wire := client.EncodeMessage(client.Message{Kind: client.Request, Opcode: 0x0108, ID: client.NewRequestID(), Body: e.B})
 		r := httptest.NewRequest("POST", "http://localhost/api/message", bytes.NewReader(wire))
 		r.RemoteAddr = "127.0.0.1:1"
-		r.SetBasicAuth(user.Name, "bucket-test-password")
+		r.Header = testAuthHeaders(t, s, user.Name, "bucket-test-password")
 		r.Header.Set(client.FormatHeader, "s3")
 		w := httptest.NewRecorder()
 		s.Handler().ServeHTTP(w, r)

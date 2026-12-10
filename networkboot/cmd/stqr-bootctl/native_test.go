@@ -15,6 +15,9 @@ import (
 func TestControlRetriesRejectedRangeHandoff(t *testing.T) {
 	var count atomic.Int32
 	host := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if testChallenge(t, w, r, "admin", "test") {
+			return
+		}
 		defer r.Body.Close()
 		raw, _ := io.ReadAll(r.Body)
 		m, err := client.DecodeMessage(raw)
@@ -29,7 +32,7 @@ func TestControlRetriesRejectedRangeHandoff(t *testing.T) {
 		w.Write(client.EncodeMessage(client.Message{Kind: client.Response, Opcode: m.Opcode, ID: m.ID, Body: client.ResponseBody(status, nil, "handoff")}))
 	}))
 	defer host.Close()
-	if _, err := control(context.Background(), config{URI: host.URL}, client.UserDelete, make([]byte, 16)); err != nil {
+	if _, err := control(context.Background(), config{URI: host.URL, Username: "admin", Password: "test"}, client.UserDelete, make([]byte, 16)); err != nil {
 		t.Fatal(err)
 	}
 	if count.Load() != 2 {
@@ -48,6 +51,9 @@ func TestCreateUpperIncludesQuotaInInitialBucketMessage(t *testing.T) {
 	for _, quota := range []uint64{0, 4 << 30} {
 		var count atomic.Int32
 		host := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if testChallenge(t, w, r, "admin", "test") {
+				return
+			}
 			count.Add(1)
 			defer r.Body.Close()
 			raw, _ := io.ReadAll(r.Body)
@@ -78,7 +84,7 @@ func TestCreateUpperIncludesQuotaInInitialBucketMessage(t *testing.T) {
 			}
 			w.Write(client.EncodeMessage(client.Message{Kind: client.Response, Opcode: m.Opcode, ID: m.ID, Body: client.ResponseBody(201, nil, "")}))
 		}))
-		if _, err := createIDWithQuota(context.Background(), config{URI: host.URL}, "upper", client.NewRequestID(), quota); err != nil {
+		if _, err := createIDWithQuota(context.Background(), config{URI: host.URL, Username: "admin", Password: "test"}, "upper", client.NewRequestID(), quota); err != nil {
 			t.Fatal(err)
 		}
 		host.Close()

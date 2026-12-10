@@ -30,7 +30,7 @@ func TestFormatPluginsDiscoveryAndAssets(t *testing.T) {
 		r := httptest.NewRequest(http.MethodGet, path, nil)
 		r.RemoteAddr = "127.0.0.1:1234"
 		if auth {
-			r.SetBasicAuth(a.Username, a.Password)
+			r.Header = testAuthHeaders(t, s, a.Username, a.Password)
 		}
 		w := httptest.NewRecorder()
 		handler.ServeHTTP(w, r)

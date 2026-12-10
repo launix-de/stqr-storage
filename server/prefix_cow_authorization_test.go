@@ -46,7 +46,11 @@ func TestPrefixCOWForwardedPasswordRevocation(t *testing.T) {
 	envelope := e.B
 	change := client.Encoder{}
 	change.ID(client.ID(newVolumeID(user.User.ID)))
-	change.Text("replacement-password")
+	public, err := client.NewPublicCredential("replacement-password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	change.Text(public)
 	if raw, status := a.node.dispatchAs(userMessage(client.UserSetPassword, change), nil, userPrincipal(t, a.node)); status != 200 {
 		t.Fatalf("password change: %d %x", status, raw)
 	}
@@ -123,7 +127,11 @@ func TestPrefixCOWPublicationRejectsChangedAuthority(t *testing.T) {
 			switch mutation {
 			case "password":
 				opcode = client.UserSetPassword
-				e.Text("new-password")
+				public, err := client.NewPublicCredential("new-password")
+				if err != nil {
+					t.Fatal(err)
+				}
+				e.Text(public)
 			case "quota":
 				opcode = client.UserQuotaSet
 				e.U64(17)

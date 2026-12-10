@@ -17,6 +17,13 @@ try {
   const page = await browser.newPage(),
     errors = [],
     violations = [];
+  const waitUntil = async (predicate) => {
+    for (let i = 0; i < 300; i++) {
+      if (await predicate()) return;
+      await page.waitForTimeout(50);
+    }
+    throw Error("Plugin state did not settle");
+  };
   page.setDefaultTimeout(15000);
   page.on("pageerror", (e) => errors.push(e.message));
   page.on("console", (m) => {
@@ -44,10 +51,7 @@ try {
   const saveForm = async (label = "Speichern") => {
     const dialog = await current().elementHandle();
     await current().getByRole("button", { name: label, exact: true }).click();
-    await page.waitForFunction(
-      (el) => !el.isConnected || !!el.querySelector(".error")?.textContent,
-      dialog,
-    );
+    await waitUntil(() => dialog.evaluate((el) => !el.isConnected || !!el.querySelector(".error")?.textContent));
     const failure = await dialog.evaluate((el) =>
       el.isConnected ? el.querySelector(".error")?.textContent : "",
     );
@@ -108,13 +112,9 @@ try {
   const target = s3Window
     .locator("tbody tr")
     .filter({ hasText: "folder/object-064.txt" });
-  await page.waitForFunction(() => {
-    const rows = document.querySelector('[data-stqr-plugin="s3"] tbody');
-    return (
-      rows?.rows.length === 1 &&
-      rows.textContent.includes("folder/object-064.txt")
-    );
-  });
+  await waitUntil(async () =>
+    (await s3Window.locator("tbody tr").count()) === 1 &&
+    (await s3Window.locator("tbody").textContent()).includes("folder/object-064.txt"));
   await target.waitFor();
   assert.equal(await s3Window.locator("tbody tr").count(), 1);
   await target.getByRole("button", { name: "Details", exact: true }).click();
@@ -146,10 +146,7 @@ try {
   await pixel.waitFor();
   await pixel.getByRole("button", { name: "Details", exact: true }).click();
   await current().locator("img").waitFor();
-  await page.waitForFunction(() => {
-    const img = document.querySelector('[data-stqr-plugin="s3"] img');
-    return img?.complete && img.naturalWidth > 0;
-  });
+  await waitUntil(() => current().locator("img").evaluate((img) => img.complete && img.naturalWidth > 0));
   assert.ok(
     await current()
       .locator("img")

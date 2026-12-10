@@ -3,8 +3,10 @@ package server
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"net"
 	"net/http"
@@ -33,6 +35,15 @@ type frontendGrant struct {
 type frontendClient struct {
 	*client.Client
 	release func()
+}
+
+func frontendAuthorization(name, secret string) http.Header {
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte("STQR frontend v1\x00"))
+	mac.Write([]byte(name))
+	header := http.Header{}
+	header.Set("Authorization", "STQR-Frontend "+name+":"+hex.EncodeToString(mac.Sum(nil)))
+	return header
 }
 
 func (c *frontendClient) Close() error { defer c.release(); return c.Client.Close() }
@@ -101,7 +112,7 @@ func (s *Server) frontendCredentials(ctx context.Context, bucket volume.ID, p pr
 	return frontendCredentialPrefix + base64.RawURLEncoding.EncodeToString(e.B), secret, func() { stop(); release() }, nil
 }
 
-func (s *Server) authenticateFrontend(r *http.Request, name, password string) (principal, error) {
+func (s *Server) authenticateFrontend(r *http.Request, name, proof string) (principal, error) {
 	denied := func() (principal, error) { return principal{}, ErrBucketForbidden }
 	// The special credential is not a dashboard login or an HTTP admin token.
 	if r.Method != http.MethodGet || r.URL.Path != "/api/ws" || len(name) > 256 {
@@ -110,7 +121,7 @@ func (s *Server) authenticateFrontend(r *http.Request, name, password string) (p
 	s.mu.RLock()
 	secret, cluster := s.cfg.Auth.ClusterToken, s.cfg.ClusterID
 	s.mu.RUnlock()
-	if secret == "" || !constantEqual(secret, password) {
+	if secret == "" || !constantEqual(frontendAuthorization(name, secret).Get("Authorization"), "STQR-Frontend "+name+":"+proof) {
 		return denied()
 	}
 	wire, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(name, frontendCredentialPrefix))
@@ -282,7 +293,9 @@ func (s *Server) openFrontend(ctx context.Context, bucket volume.ID, p principal
 		release()
 		return nil, err
 	}
-	c, err := client.Dial(ctx, endpoint, name, password, client.BucketID(bucket), format)
+	c, err := client.DialWithAuthorization(ctx, endpoint, client.BucketID(bucket), format, func(context.Context, string) (http.Header, error) {
+		return frontendAuthorization(name, password), nil
+	})
 	if err != nil {
 		release()
 		return nil, err

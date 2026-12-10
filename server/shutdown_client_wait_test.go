@@ -118,7 +118,7 @@ func TestDaemonStopDoesNotWaitForHTTPBody(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	auth := base64.StdEncoding.EncodeToString([]byte(config.Auth.BootstrapAdmin.Username + ":" + config.Auth.BootstrapAdmin.Password))
+	auth := base64.StdEncoding.EncodeToString([]byte("node-" + config.Node.ID + ":" + config.Auth.ClusterToken))
 	fmt.Fprintf(conn, "POST /api/message HTTP/1.1\r\nHost: %s\r\nAuthorization: Basic %s\r\nContent-Length: 100\r\nExpect: 100-continue\r\n\r\n", address, auth)
 	conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 	response, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: "POST"})

@@ -5,8 +5,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/base64"
-	"net/http"
 	"net/http/httptest"
 	"sync"
 	"testing"
@@ -202,8 +200,7 @@ func connectionTestRaw(t *testing.T, s *Server, b *Bucket) *websocket.Conn {
 	host := httptest.NewServer(s.Handler())
 	t.Cleanup(host.Close)
 	a := s.cfg.Auth.BootstrapAdmin
-	header := http.Header{}
-	header.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(a.Username+":"+a.Password)))
+	header := testAuthHeaders(t, s, a.Username, a.Password)
 	header.Set(client.BucketHeader, b.ID().String())
 	header.Set(client.FormatHeader, "fs")
 	c, _, e := (&websocket.Dialer{Subprotocols: []string{"stqr.v2"}}).Dial("ws"+host.URL[4:]+"/api/ws", header)

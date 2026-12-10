@@ -27,7 +27,7 @@ func TestParallelReadOwners(t *testing.T) {
 	index := encodeFSIndex([]fsSegment{{id: a, length: 32}, {id: b, length: 32}})
 	servers := make([]*httptest.Server, 2)
 	for i := range servers {
-		servers[i] = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		servers[i] = newSignedTestServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			ws, e := (&websocket.Upgrader{Subprotocols: []string{"stqr.v2"}}).Upgrade(w, r, nil)
 			if e != nil {
 				return
