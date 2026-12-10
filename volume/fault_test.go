@@ -141,7 +141,7 @@ func TestCrashDuringCompaction(t *testing.T) {
 		t.Fatal(e)
 	}
 	for i := uint64(0); i < 6; i++ {
-		if _, e = testPut(v, testKey(i), bytes.Repeat([]byte{byte(i)}, 9000), Options{RequestID: testID(i + 1)}); e != nil {
+		if _, e = testAppend(v, testKey(i), bytes.Repeat([]byte{byte(i)}, 9000), Options{RequestID: testID(i + 1)}); e != nil {
 			t.Fatal(e)
 		}
 	}

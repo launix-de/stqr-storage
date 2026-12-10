@@ -22,12 +22,22 @@ type Superblock struct {
 	Identity                                                                                                               Identity
 	Generation, Sequence, ObjectRoot, FreeRoot, Objects, LogicalBytes, FreeBytes, MetadataBytes, PayloadBytes, ArenaUnused uint64
 	LocalMetadataRoot, LocalMetadataSize                                                                                   uint64
+	ReceiptRoot                                                                                                            uint64
+	Format                                                                                                                 uint16
+	UpgradePending                                                                                                         bool
 	Moving                                                                                                                 bool
 	MoveKey                                                                                                                Key
 	MoveFrom, MoveTo, MoveLength, MoveDone, MoveSpan                                                                       uint64
 }
 
 func (s Superblock) MarshalBinary() ([]byte, error) {
+	version := s.Format
+	if version == 0 {
+		version = FormatVersion
+	}
+	if version < 2 || version > FormatVersion || version < 6 && s.ReceiptRoot != 0 || s.ReceiptRoot != 0 && (s.ReceiptRoot < treeStart || s.ReceiptRoot%PageSize != 0 || s.ReceiptRoot > s.Identity.Size-PageSize || s.ReceiptRoot == s.ObjectRoot || s.ReceiptRoot == s.FreeRoot) {
+		return nil, ErrCorrupt
+	}
 	if s.Identity.Size < dataStart || s.ObjectRoot < treeStart || s.FreeRoot < treeStart || s.ObjectRoot%PageSize != 0 || s.FreeRoot%PageSize != 0 || s.ObjectRoot+PageSize > s.Identity.Size || s.FreeRoot+PageSize > s.Identity.Size || !s.Identity.Class.valid() || s.FreeBytes > s.Identity.Size {
 		return nil, ErrCorrupt
 	}
@@ -45,7 +55,7 @@ func (s Superblock) MarshalBinary() ([]byte, error) {
 	// Keep the family magic: v2 readers see the newer version and refuse the
 	// entire volume, including when the other redundant superblock is still v2.
 	copy(b, "STQRVOL2")
-	diskOrder.PutUint16(b[8:], FormatVersion)
+	diskOrder.PutUint16(b[8:], version)
 	b[10] = byte(s.Identity.Class)
 	copy(b[16:32], s.Identity.ClusterID[:])
 	copy(b[32:48], s.Identity.NodeID[:])
@@ -55,6 +65,12 @@ func (s Superblock) MarshalBinary() ([]byte, error) {
 	}
 	diskOrder.PutUint64(b[160:], s.LocalMetadataRoot)
 	diskOrder.PutUint64(b[168:], s.LocalMetadataSize)
+	if version >= 6 {
+		diskOrder.PutUint64(b[176:], s.ReceiptRoot)
+		if s.UpgradePending {
+			b[184] = 1
+		}
+	}
 	if s.Moving {
 		b[256] = 1
 	}
@@ -84,9 +100,10 @@ func DecodeSuperblock(b []byte) (Superblock, error) {
 		return s, ErrCorrupt
 	}
 	version := diskOrder.Uint16(b[8:])
-	if version != FormatVersion && version != 4 && version != 3 && version != 2 || version == 2 && string(b[:8]) != "STQRVOL2" {
+	if version != FormatVersion && version != 5 && version != 4 && version != 3 && version != 2 || version == 2 && string(b[:8]) != "STQRVOL2" {
 		return s, ErrVersion
 	}
+	s.Format = version
 	s.Identity.Class = Class(b[10])
 	copy(s.Identity.ClusterID[:], b[16:32])
 	copy(s.Identity.NodeID[:], b[32:48])
@@ -98,6 +115,13 @@ func DecodeSuperblock(b []byte) (Superblock, error) {
 	if version >= 3 {
 		s.LocalMetadataRoot = diskOrder.Uint64(b[160:])
 		s.LocalMetadataSize = diskOrder.Uint64(b[168:])
+	}
+	if version >= 6 {
+		s.ReceiptRoot = diskOrder.Uint64(b[176:])
+		if b[184] > 1 {
+			return s, ErrCorrupt
+		}
+		s.UpgradePending = b[184] == 1
 	}
 	s.Moving = b[256] != 0
 	copy(s.MoveKey.Bucket[:], b[264:280])

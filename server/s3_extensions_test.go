@@ -154,7 +154,9 @@ func TestS3MultipartRecoveryCannotOverwriteLaterWrite(t *testing.T) {
 		t.Fatal("recovery resurrected old content", got.Body.String())
 	}
 	completed, e := client.NewS3(base).Multipart(ctx, u.ID)
-	if e != nil || completed.State != client.S3UploadDone || len(completed.Parts) != 0 {
+	// Without a durable CAS retry result, recovery can prove only that the
+	// newer target must not be overwritten. The uncertain completion fails.
+	if e != nil || completed.State != client.S3UploadFailed || len(completed.Parts) != 0 {
 		t.Fatal(completed.State, e)
 	}
 }

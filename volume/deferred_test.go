@@ -15,7 +15,7 @@ func TestAcceptedVisibleAndRetryUpgrade(t *testing.T) {
 	}
 	k := testKey(1)
 	syncs := v.IOStats().SyncOps
-	info, err := testPut(v, k, []byte("visible"), Options{RequestID: testID(1), Accepted: true})
+	info, err := testAppend(v, k, []byte("visible"), Options{RequestID: testID(1), Accepted: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -29,14 +29,14 @@ func TestAcceptedVisibleAndRetryUpgrade(t *testing.T) {
 	} else if _, _, err = testGet(crashed, k); !errors.Is(err, ErrNotFound) {
 		t.Fatal("unsynced accepted mutation survived a crash", err)
 	}
-	duplicate, err := testPut(v, k, []byte("visible"), Options{RequestID: testID(1), Accepted: true})
+	duplicate, err := testAppend(v, k, []byte("visible"), Options{RequestID: testID(1), Accepted: true})
 	if err != nil || duplicate != info {
 		t.Fatal(duplicate, err)
 	}
-	if _, err = testPut(v, k, []byte("changed"), Options{RequestID: testID(1), Accepted: true}); !errors.Is(err, ErrRequestID) {
+	if _, err = testAppend(v, k, []byte("changed"), Options{RequestID: testID(1), Accepted: true}); !errors.Is(err, ErrRequestID) {
 		t.Fatal(err)
 	}
-	duplicate, err = testPut(v, k, []byte("visible"), Options{RequestID: testID(1)})
+	duplicate, err = testAppend(v, k, []byte("visible"), Options{RequestID: testID(1)})
 	if err != nil || duplicate != info {
 		t.Fatal(duplicate, err)
 	}

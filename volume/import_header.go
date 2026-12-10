@@ -11,14 +11,22 @@ import "hash/crc32"
 // inline descriptors include their span bytes in the same CRC; stream those
 // bytes through bounded scratch space without decoding or following spans.
 func (v *Volume) objectImportedAt(ptr uint64) (bool, error) {
+	if ptr < treeStart || ptr > v.sb.Identity.Size || 16 > v.sb.Identity.Size-ptr {
+		return false, ErrCorrupt
+	}
+	var head [objectHeader]byte
+	read := min(uint64(objectHeader), v.sb.Identity.Size-ptr)
+	if err := v.readBytes(head[:read], ptr); err != nil {
+		return false, err
+	}
+	if string(head[4:8]) == "OBJ3" || string(head[4:8]) == "OBJ4" {
+		_, err := v.loadObjectAt(ptr)
+		return false, err
+	}
 	// OBJ2 descriptors and SEG2 lists are metadata. Retired initial index
 	// pages below dataStart may be reused for metadata, but never payload.
 	if ptr < treeStart || ptr > v.sb.Identity.Size || objectHeader > v.sb.Identity.Size-ptr {
 		return false, ErrCorrupt
-	}
-	var head [objectHeader]byte
-	if err := v.readBytes(head[:], ptr); err != nil {
-		return false, err
 	}
 	n := uint64(diskOrder.Uint32(head[:]))
 	count := uint64(diskOrder.Uint32(head[28:]))

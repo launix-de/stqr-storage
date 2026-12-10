@@ -49,7 +49,7 @@ func TestS3MultipartPageBudgetAndLateUpload(t *testing.T) {
 	for i := 1; i <= 300; i++ {
 		var id ObjectID
 		binary.BigEndian.PutUint64(id[24:], uint64(i))
-		store.records = append(store.records, ObjectEntry{ID: id, Info: ObjectInfo{Length: 1 << 20}})
+		store.records = append(store.records, ObjectEntry{ID: id, Length: 1 << 20})
 	}
 	upload := S3Upload{ID: "ffffffffffffffffffffffffffffffff", Key: "late", Owner: "owner", Created: time.Now(), Updated: time.Now(), Headers: map[string]string{}, Metadata: map[string]string{}}
 	raw, err := encodeS3Upload(upload)
@@ -58,7 +58,7 @@ func TestS3MultipartPageBudgetAndLateUpload(t *testing.T) {
 	}
 	id, _ := s3UploadID(upload.ID)
 	store.data[id] = raw
-	store.records = append(store.records, ObjectEntry{ID: id, Info: ObjectInfo{Length: uint64(len(raw))}})
+	store.records = append(store.records, ObjectEntry{ID: id, Length: uint64(len(raw))})
 	sort.Slice(store.records, func(i, j int) bool { return bytes.Compare(store.records[i].ID[:], store.records[j].ID[:]) < 0 })
 	api := NewS3(store)
 	var after *ObjectID

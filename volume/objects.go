@@ -223,10 +223,10 @@ func (v *Volume) loadDedupe(id ID) (dedupe, bool, error) {
 	// The completed membership filter is maintained before index publication.
 	// A negative proves this receipt is absent; it does not prove that the
 	// request never executed. Unknown and positive hints still use the index.
-	if !v.MayContainRequest(id) {
+	if v.sb.ReceiptRoot == 0 && !v.MayContainRequest(id) {
 		return d, false, nil
 	}
-	ptr, e := v.lookup(requestKey(id))
+	ptr, e := v.receiptPointer(id)
 	if e != nil || ptr == 0 {
 		return d, false, e
 	}
@@ -263,7 +263,10 @@ func (t *transaction) saveReceipt(id ID, d dedupe) error {
 	if err != nil {
 		return err
 	}
-	return t.set(&t.sb.ObjectRoot, requestKey(id), off)
+	if t.sb.UpgradePending && t.sb.ReceiptRoot == 0 {
+		return t.set(&t.sb.ObjectRoot, requestKey(id), off)
+	}
+	return t.linkReceipt(id, off)
 }
 func (t *transaction) writeReceipt(d dedupe) (uint64, error) {
 	b := make([]byte, receiptBytes)
@@ -331,7 +334,7 @@ func (v *Volume) forgetRequestsLocked(ids []ID) error {
 				return ErrBusy
 			}
 		}
-		off, e := v.lookup(requestKey(id))
+		off, e := v.receiptPointer(id)
 		if e != nil {
 			return e
 		}
@@ -346,7 +349,24 @@ func (v *Volume) forgetRequestsLocked(ids []ID) error {
 		}
 		if off != 0 {
 			t.release(off, receiptBytes, true)
-			if e = t.remove(&t.sb.ObjectRoot, requestKey(id)); e != nil {
+			inReceiptTree := false
+			if t.sb.ReceiptRoot != 0 {
+				pointer, lookupErr := treeLookup(t.node, t.sb.ReceiptRoot, receiptKey(id))
+				if lookupErr != nil {
+					return lookupErr
+				}
+				inReceiptTree = pointer != 0
+			}
+			if inReceiptTree {
+				if t.changed == nil {
+					t.changed = make(map[indexKey]bool)
+				}
+				t.changed[requestKey(id)] = true
+				e = t.remove(&t.sb.ReceiptRoot, receiptKey(id))
+			} else {
+				e = t.remove(&t.sb.ObjectRoot, requestKey(id))
+			}
+			if e != nil {
 				return e
 			}
 		}
@@ -438,12 +458,11 @@ func (v *Volume) mutateCoreBody(op uint8, k Key, offset, length uint64, src io.R
 			return Result{}, e
 		}
 	}
-	// A zero-ID unprepared mutation records no replay receipt. Its byte CAS
-	// comparison and payload CRC remain mandatory, but a request fingerprint
-	// would never be stored or consulted. Keep both current/legacy hashes for
-	// every retained receipt and every prepared replica operation.
+	// Only APPEND needs a durable replay receipt. Prepared replica operations
+	// retain their fingerprint until publication; an unrelated idempotent write
+	// does not hash its payload merely because the protocol has a request ID.
 	var h hash.Hash
-	if opts.RequestID != (ID{}) || opts.prepare != nil {
+	makeHash := func() hash.Hash {
 		h = fingerprint(op, k, offset, length, opts, expected)
 		if opts.inputHash != nil {
 			h = opts.inputHash
@@ -454,6 +473,10 @@ func (v *Volume) mutateCoreBody(op uint8, k Key, offset, length uint64, src io.R
 		if opts.patch != nil {
 			h = opts.patch.hash
 		}
+		return h
+	}
+	if op == opAppend || opts.prepare != nil {
+		makeHash()
 	}
 	if opts.RequestID != (ID{}) {
 		r, found, err := v.loadReplica(opts.RequestID)
@@ -461,6 +484,9 @@ func (v *Volume) mutateCoreBody(op uint8, k Key, offset, length uint64, src io.R
 			return Result{}, err
 		}
 		if found && r.State != ReplicaPublished {
+			if h == nil {
+				makeHash()
+			}
 			if r.State != ReplicaAborted && (opts.prepare == nil || r.Binding != *opts.prepare) {
 				return Result{}, ErrBusy
 			}
@@ -480,9 +506,13 @@ func (v *Volume) mutateCoreBody(op uint8, k Key, offset, length uint64, src io.R
 			return r.Request.Result, nil
 		}
 	}
-	prior, retry, e := v.loadDedupe(opts.RequestID)
-	if e != nil {
-		return Result{}, e
+	prior, retry := dedupe{}, false
+	var e error
+	if op == opAppend {
+		prior, retry, e = v.loadDedupe(opts.RequestID)
+		if e != nil {
+			return Result{}, e
+		}
 	}
 	if retry {
 		if payload && length > 0 && opts.reservation == nil && opts.patch == nil && opts.inputHash == nil {
@@ -585,6 +615,35 @@ func (v *Volume) mutateCoreBody(op uint8, k Key, offset, length uint64, src io.R
 	t := v.transaction()
 	t.admissionTag = opts.AdmissionTag
 	defer t.close()
+	if old != nil && old.Inline {
+		switch {
+		case opts.patch != nil && opts.patch.object.Inline:
+			// The prepared small edit owns a complete replacement inline value.
+		case replace || op == opDelete || op == opTrunc:
+			o.Inline, o.InlineData = false, nil
+		default:
+			// A retained span must not point into a descriptor which can move or
+			// shrink when this mutation publishes. Materialize only that small
+			// inline payload in the same atomic transaction.
+			materialized := cloneObject(old)
+			materialized.Inline, materialized.InlineData = false, nil
+			if old.Info.Length != 0 {
+				data := make([]byte, old.Info.Length)
+				if err := t.readBytes(data, old.Base+16); err != nil {
+					return Result{}, err
+				}
+				at, err := t.alloc(old.Info.Length, false)
+				if err != nil {
+					return Result{}, err
+				}
+				if err := t.patch(at, data); err != nil {
+					return Result{}, err
+				}
+				materialized.Spans[0].Location = at
+			}
+			old, o = materialized, cloneObject(materialized)
+		}
+	}
 	reader := src
 	if payload && length > 0 && h != nil && opts.reservation == nil && opts.patch == nil {
 		reader = io.TeeReader(src, h)
@@ -665,9 +724,11 @@ func (v *Volume) mutateCoreBody(op uint8, k Key, offset, length uint64, src io.R
 		var fp [32]byte
 		copy(fp[:], h.Sum(nil))
 		r := ReplicaRecord{Request: RequestRecord{ID: opts.RequestID, Key: k, Fingerprint: fp, Result: result}, Binding: *opts.prepare, State: ReplicaPrepared, object: o.Base, operation: op, whole: opts.WholeObject, offset: offset, length: length}
-		r.receipt, err = t.writeReceipt(dedupe{Key: k, Fingerprint: fp, Result: result})
-		if err != nil {
-			return Result{}, err
+		if op == opAppend {
+			r.receipt, err = t.writeReceipt(dedupe{Key: k, Fingerprint: fp, Result: result})
+			if err != nil {
+				return Result{}, err
+			}
 		}
 		if old != nil {
 			if !old.Info.Deleted {
@@ -685,7 +746,16 @@ func (v *Volume) mutateCoreBody(op uint8, k Key, offset, length uint64, src io.R
 		}
 		return result, nil
 	}
-	if opts.patch != nil {
+	if old != nil && old.Inline && op == opTrunc && newLength <= 32 {
+		data := make([]byte, newLength)
+		if old.Info.Length != 0 {
+			prefix := min(newLength, old.Info.Length)
+			if err := t.readBytes(data[:prefix], old.Base+16); err != nil {
+				return Result{}, err
+			}
+		}
+		o.Inline, o.InlineData, o.Spans = true, data, nil
+	} else if opts.patch != nil {
 		t.pageGuard = opts.patch.pageGuard
 		opts.patch.pageGuard = nil
 		for off, page := range opts.patch.pages {
@@ -803,16 +873,25 @@ func (v *Volume) mutateCoreBody(op uint8, k Key, offset, length uint64, src io.R
 		t.sb.LogicalBytes += newLength
 	}
 	t.sb.ArenaUnused = arenaAfter(t.sb.ArenaUnused, old, o)
+	retireInline := old != nil && old.Inline && o.Inline && o.Base == old.Base
+	if retireInline {
+		o.Base, o.Size = 0, 0 // Preserve preimages held by pinned readers.
+	}
 	if e = t.saveObject(k, o); e != nil {
 		return Result{}, e
+	}
+	if retireInline {
+		t.release(old.Base, old.Size, true)
 	}
 	result := Result{Info: o.Info, Offset: offset}
 	var fp [32]byte
 	if h != nil {
 		copy(fp[:], h.Sum(nil))
 	}
-	if e = t.saveReceipt(opts.RequestID, dedupe{Key: k, Fingerprint: fp, Result: result}); e != nil {
-		return Result{}, e
+	if op == opAppend {
+		if e = t.saveReceipt(opts.RequestID, dedupe{Key: k, Fingerprint: fp, Result: result}); e != nil {
+			return Result{}, e
+		}
 	}
 	if e = t.commitReserved(opts.UseGuaranteed, opts.InFlightAllowance, opts.GuaranteedAllowance); e != nil {
 		return Result{}, e

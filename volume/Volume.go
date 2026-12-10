@@ -240,7 +240,7 @@ func Format(dev VolumeIO, o FormatOptions) (*Volume, error) {
 			return nil, e
 		}
 	}
-	s := Superblock{Identity: Identity{o.ClusterID, o.NodeID, o.VolumeID, o.Class, uint64(size)}, Generation: 1, ObjectRoot: treeStart, FreeRoot: treeStart + PageSize, FreeBytes: uint64(size) - dataStart, MetadataBytes: 6 * PageSize}
+	s := Superblock{Identity: Identity{o.ClusterID, o.NodeID, o.VolumeID, o.Class, uint64(size)}, Format: FormatVersion, Generation: 1, ObjectRoot: treeStart, FreeRoot: treeStart + PageSize, FreeBytes: uint64(size) - dataStart, MetadataBytes: 6 * PageSize}
 	b, e := s.MarshalBinary()
 	if e != nil {
 		return nil, e
@@ -320,6 +320,12 @@ func Open(dev VolumeIO, o OpenOptions) (*Volume, error) {
 	if _, e = v.node(s.FreeRoot); e != nil {
 		return nil, e
 	}
+	if s.ReceiptRoot != 0 {
+		n, err := v.node(s.ReceiptRoot)
+		if err != nil || n.kind != treeReceipts {
+			return nil, ErrCorrupt
+		}
+	}
 	v.restoreOptionalWriteback()
 	if _, e = v.node(v.sb.ObjectRoot); e != nil {
 		return nil, e
@@ -340,6 +346,17 @@ func Open(dev VolumeIO, o OpenOptions) (*Volume, error) {
 		return nil, err
 	}
 	v.publishRead(p)
+	if v.sb.Format < FormatVersion || v.sb.UpgradePending {
+		if err := v.upgradeFormat(); err != nil {
+			// A full legacy volume may have no page for the receipt tree.
+			// Keep both old and already migrated receipts readable and resume
+			// the in-place upgrade after space becomes available.
+			if errors.Is(err, ErrFull) && v.sb.UpgradePending {
+				return v, nil
+			}
+			return nil, err
+		}
+	}
 	return v, nil
 }
 func (v *Volume) publish(s Superblock) error {

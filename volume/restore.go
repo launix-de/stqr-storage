@@ -54,9 +54,12 @@ func (v *Volume) restoreCoreLocked(k Key, info Info, source ExtentSource, opts O
 	} else if e != nil {
 		return e
 	}
-	prior, retry, e := v.loadDedupe(opts.RequestID)
-	if e != nil {
-		return e
+	prior, retry := dedupe{}, false
+	if opts.replicaPut != nil && opts.replicaPut.operation == opAppend {
+		prior, retry, e = v.loadDedupe(opts.RequestID)
+		if e != nil {
+			return e
+		}
 	}
 	if opts.importReservation.requireShadow && old != nil && !old.importShadow {
 		return ErrPrecondition
@@ -108,9 +111,11 @@ func (v *Volume) restoreCoreLocked(k Key, info Info, source ExtentSource, opts O
 		if old != nil && !old.Info.Deleted {
 			record.PreviousLength = old.Info.Length
 		}
-		record.receipt, e = t.writeReceipt(dedupe{Key: k, Fingerprint: fp, Result: result})
-		if e != nil {
-			return e
+		if operation == opAppend {
+			record.receipt, e = t.writeReceipt(dedupe{Key: k, Fingerprint: fp, Result: result})
+			if e != nil {
+				return e
+			}
 		}
 		if e = t.saveReplica(&record); e != nil {
 			return e
@@ -141,8 +146,10 @@ func (v *Volume) restoreCoreLocked(k Key, info Info, source ExtentSource, opts O
 	if e = t.saveObject(k, o); e != nil {
 		return e
 	}
-	if e = t.saveReceipt(opts.RequestID, dedupe{importShadow: opts.ImportShadow, Key: k, Fingerprint: fp, Result: Result{Info: info}}); e != nil {
-		return e
+	if operation == opAppend {
+		if e = t.saveReceipt(opts.RequestID, dedupe{importShadow: opts.ImportShadow, Key: k, Fingerprint: fp, Result: Result{Info: info}}); e != nil {
+			return e
+		}
 	}
 	if e = t.commitReserved(opts.UseGuaranteed, opts.InFlightAllowance, opts.GuaranteedAllowance); e != nil {
 		return e

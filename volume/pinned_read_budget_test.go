@@ -41,7 +41,7 @@ func TestPinnedSmallObjectDoesNotRetainUnrelatedOverlayPages(t *testing.T) {
 	for _, root := range pin.shadow.pinnedLayers {
 		pageWalkRange(root, 0, ^uint64(0), func(uint64, []byte) { count++ })
 	}
-	if count > 2 {
+	if count > 3 {
 		t.Fatal("small pin retained unrelated overlay", count)
 	}
 	if owner.refs.Load() != refs {

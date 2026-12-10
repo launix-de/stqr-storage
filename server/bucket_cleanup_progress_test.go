@@ -101,10 +101,16 @@ func seedCleanup(t *testing.T, s *Server, v *volume.Volume, receipts int) {
 		if _, err = h.Put(key, []byte("delete"), volume.Options{Accepted: true, RequestID: cleanupID(i)}); err != nil {
 			t.Fatal(err)
 		}
+		if _, err = h.Append(key, nil, volume.Options{Accepted: true, RequestID: cleanupID(i)}); err != nil {
+			t.Fatal(err)
+		}
 	}
 	for i := receipts; i < receipts+512; i++ {
 		key := volume.Key{Bucket: volume.ID{250}, Object: volume.ObjectID{1}}
 		if _, err = h.Put(key, []byte("keep"), volume.Options{Accepted: true, RequestID: cleanupID(i)}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = h.Append(key, nil, volume.Options{Accepted: true, RequestID: cleanupID(i)}); err != nil {
 			t.Fatal(err)
 		}
 	}

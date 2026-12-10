@@ -102,7 +102,7 @@ func TestBucketFsckOfflineSweep(t *testing.T) {
 				continue
 			}
 			raw, _, err := c.Get(ctx, object.ID)
-			if err != nil || uint64(len(raw)) != object.Info.Length {
+			if err != nil || uint64(len(raw)) != object.Length {
 				t.Fatal("inventory payload mismatch", err)
 			}
 			switch object.ID {

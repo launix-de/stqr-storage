@@ -191,7 +191,7 @@ func checkDaemonRangeHandoff(t *testing.T, source, target *daemonTestNode, bucke
 	}
 	source.node.mu.RUnlock()
 	targetBytes := destination.Stats().LogicalBytes
-	if sourceBytes+targetBytes <= 4<<20 || sourceBytes == 0 || targetBytes == 0 {
+	if sourceBytes+targetBytes <= 5<<20 || sourceBytes == 0 || targetBytes == 0 {
 		t.Fatal("test did not exceed one node's data capacity", sourceBytes, targetBytes)
 	}
 	// Restart the owner of the moved half first. That half remains usable while

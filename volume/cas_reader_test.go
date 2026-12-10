@@ -128,7 +128,7 @@ func TestCASReaderShortSourceRollsBackAndRangeGrows(t *testing.T) {
 		t.Fatal("unrepresentable length accepted", err)
 	}
 }
-func TestCASReaderRetainedAndLegacyFingerprints(t *testing.T) {
+func TestCASReaderRetryUsesCurrentExpectedBytes(t *testing.T) {
 	v, err := NewRAM(8 << 20)
 	if err != nil {
 		t.Fatal(err)
@@ -148,24 +148,15 @@ func TestCASReaderRetainedAndLegacyFingerprints(t *testing.T) {
 	probe := &casReaderProbe{reader: bytes.NewReader(next)}
 	info, err := h.CASReader(k, 0, old, probe, uint64(len(next)), opts)
 	if err != nil || probe.bytes != len(next) {
-		t.Fatal("retained receipt did not consume the exact payload", probe.bytes, err)
+		t.Fatal("CAS reader did not consume the exact payload", probe.bytes, err)
 	}
-	if _, err = h.CASReader(k, 0, old, bytes.NewReader(next), uint64(len(next)), opts); err != nil {
-		t.Fatal("exact replay failed", err)
+	if _, err = h.CASReader(k, 0, old, bytes.NewReader(next), uint64(len(next)), opts); !errors.Is(err, ErrPrecondition) {
+		t.Fatal("CAS retry did not compare changed bytes", err)
 	}
-	if _, err = h.CASReader(k, 0, old, bytes.NewReader([]byte("other")), 5, opts); !errors.Is(err, ErrRequestID) {
-		t.Fatal("changed replay accepted", err)
+	if _, err = h.CASReader(k, 0, old, bytes.NewReader([]byte("other")), 5, opts); !errors.Is(err, ErrPrecondition) {
+		t.Fatal("CAS retry with changed payload ignored precondition", err)
 	}
-	legacyOpts := opts
-	legacyOpts.RequestID = testID(983)
-	hash := fingerprint(opCAS, k, 0, uint64(len(next)), legacyOpts, old).(*compatibleFingerprint)
-	hash.Write(next)
-	var legacy [32]byte
-	copy(legacy[:], hash.legacy.Sum(nil))
-	if err = h.RestoreRequestWithOptions(RequestRecord{ID: legacyOpts.RequestID, Key: k, Fingerprint: legacy, Result: Result{Info: info}}, Options{Accepted: true}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err = h.CASReader(k, 0, old, bytes.NewReader(next), uint64(len(next)), legacyOpts); err != nil {
-		t.Fatal("legacy receipt replay rejected", err)
+	if info.Length != uint64(len(next)) {
+		t.Fatal("CAS changed length", info)
 	}
 }

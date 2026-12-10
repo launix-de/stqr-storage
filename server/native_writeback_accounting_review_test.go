@@ -145,7 +145,7 @@ func TestOptionalWritebackQuotaOnlyCacheStartupAvoidsCensus(t *testing.T) {
 		t.Fatal("ordinary read failed with quota-only proof", string(raw), err)
 	}
 	// The independent second object remains cold, so this positive control
-	// observes actual canonical OBJ2 reads rather than cache reuse of Get.
+	// observes actual canonical object-record reads rather than cache reuse of Get.
 	before := reads.Load()
 	ioBefore := v.IOStats()
 	if err = v.WarmAccounting(ctx); err != nil {

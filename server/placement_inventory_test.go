@@ -69,6 +69,9 @@ func placementInventoryFixture(t *testing.T) (*rangeManager, *volume.Volume, *pl
 		if _, err = h.Put(volume.Key{Bucket: volume.ID{4}, Object: volume.ObjectID{1}}, []byte("other bucket"), volume.Options{RequestID: request, Accepted: true}); err != nil {
 			t.Fatal(err)
 		}
+		if _, err = h.Append(volume.Key{Bucket: volume.ID{4}, Object: volume.ObjectID{1}}, nil, volume.Options{RequestID: request, Accepted: true}); err != nil {
+			t.Fatal(err)
+		}
 	}
 	h.Close()
 	if err = v.FlushAccepted(); err != nil {

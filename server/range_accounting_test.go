@@ -472,6 +472,9 @@ func localRangeAccountingFixture(t *testing.T, extraShadow bool) (*Server, *volu
 	if _, err := bucket.Put(context.Background(), userPrincipal(t, node.node), key, []byte("canonical"), volume.Options{Accepted: true, RequestID: volume.ID(client.NewRequestID())}); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := bucket.Append(context.Background(), userPrincipal(t, node.node), key, nil, volume.Options{Accepted: true, RequestID: volume.ID(client.NewRequestID())}); err != nil {
+		t.Fatal(err)
+	}
 	if extraShadow {
 		h, err := store.Open(true)
 		if err != nil {

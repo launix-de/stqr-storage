@@ -102,13 +102,12 @@ func TestOwnerResultPutRepairsReplicaAndPreservesRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	check("BASE!?")
-	// Completed older operations retain their original receipts rather than
-	// installing their older complete image over the newer successful APPEND.
+	// APPEND retains its result; CAS compares its original expected bytes.
 	if replay, e := b.Append(ctx, actor, id, []byte("!"), appendOpts); e != nil || replay != appended {
 		t.Fatal(replay, e)
 	}
-	if replay, e := b.CAS(ctx, actor, id, 0, []byte("base"), []byte("BASE"), casOpts); e != nil || replay != changed {
-		t.Fatal(replay, e)
+	if _, e := b.CAS(ctx, actor, id, 0, []byte("base"), []byte("BASE"), casOpts); !errors.Is(e, volume.ErrPrecondition) {
+		t.Fatal("CAS retry did not compare changed bytes", e)
 	}
 	check("BASE!?")
 	target = restartDaemonTestNode(t, target)

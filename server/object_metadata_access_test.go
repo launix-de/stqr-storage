@@ -55,7 +55,7 @@ func TestObjectMetadataAppendAccess(t *testing.T) {
 			}
 			page, _, err := c.ScanObjects(ctx, nil, 1)
 			if tc.metadata {
-				if err != nil || len(page) != 1 || page[0].ID != oid {
+				if err != nil || len(page) != 1 || page[0].ID != oid || page[0].Length != 6 {
 					t.Fatalf("list %v %v", page, err)
 				}
 			} else if !errors.Is(err, client.ErrUnauthorized) {

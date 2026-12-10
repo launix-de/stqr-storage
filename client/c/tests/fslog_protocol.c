@@ -4,7 +4,7 @@
 #include <assert.h>
 #include <stdio.h>
 static void info_wire(struct buf *b,stqr_u64 n){number(b,n,8);number(b,0,1);number(b,0,4);put(b,(stqr_u8[16]){0},16);number(b,1,2);}
-static void entry(struct buf *b,unsigned id){stqr_u8 bytes[32]={0};bytes[0]=id;put(b,bytes,32);info_wire(b,3);}
+static void entry(struct buf *b,unsigned id){stqr_u8 bytes[32]={0};bytes[0]=id;put(b,bytes,32);number(b,3,8);}
 static struct buf access_wire(stqr_client *c,unsigned rights,unsigned boolean_value){struct buf b={0};put(&b,c->bucket.bytes,16);number(&b,1,8);blob(&b,"log",3);number(&b,0,1);for(unsigned i=0;i<4;i++)number(&b,0,1);for(unsigned i=0;i<3;i++)number(&b,0,2);number(&b,0,1);number(&b,0,2);number(&b,0,8);number(&b,boolean_value,1);number(&b,0,8);number(&b,1,1);number(&b,0,8);number(&b,0,4);number(&b,rights,4);return b;}
 static void completed(void *arg,int error,int status,void *data,size_t n,const stqr_info *info){(void)status;(void)data;(void)n;(void)info;*(int *)arg=error;}
 static void append_reply(stqr_u64 object_size,stqr_u64 result_offset,int expected){
@@ -15,7 +15,7 @@ static void append_reply(stqr_u64 object_size,stqr_u64 result_offset,int expecte
 }
 int main(void){stqr_client c={0};stqr_object_page page={0};struct sq_async p={.page=&page,.length=256};struct buf b={0};stqr_u32 rights=999;
  number(&b,2,4);entry(&b,1);entry(&b,2);number(&b,1,1);put(&b,(stqr_u8[32]){2},32);
- assert(!async_decode_page(&c,&p,&b));assert(page.count==2&&page.more&&page.next.bytes[0]==2);stqr_object_page_free(&page);drop(&b);
+ assert(!async_decode_page(&c,&p,&b));assert(page.count==2&&page.more&&page.next.bytes[0]==2&&page.entries[0].length==3);stqr_object_page_free(&page);drop(&b);
  number(&b,2,4);entry(&b,1);entry(&b,1);number(&b,0,1);assert(async_decode_page(&c,&p,&b)==-EPROTO);assert(!page.entries&&!page.count);drop(&b);
  number(&b,1,4);entry(&b,2);number(&b,1,1);put(&b,(stqr_u8[32]){1},32);assert(async_decode_page(&c,&p,&b)==-EPROTO);assert(!page.entries);drop(&b);
  /* The continuation may advance across invisible objects, but never backwards. */

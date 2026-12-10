@@ -37,11 +37,17 @@ func startupAccountingFixture(t *testing.T, n int) (*Volume, *MemoryIO, []Bucket
 				return yield(0, bytes.NewReader(data), uint64(len(data)))
 			}, opt)
 		} else {
-			_, err = h.Put(key, data, opt)
+			_, err = h.Append(key, data, opt)
 		}
 		if err != nil {
 			h.Close()
 			t.Fatal(err)
+		}
+		if opt.ImportShadow {
+			if err := h.RestoreRequestWithOptions(RequestRecord{ID: opt.RequestID, Key: key, Fingerprint: [32]byte{1}, Result: Result{Info: Info{Length: uint64(len(data))}}}, opt); err != nil {
+				h.Close()
+				t.Fatal(err)
+			}
 		}
 	}
 	all, err := h.StorageUsage()
@@ -65,10 +71,10 @@ func TestStartupAccountingColdSinglePassReadBudget(t *testing.T) {
 		t.Fatal(err)
 	}
 	after := v.IOStats()
-	// Two descriptor reads and one receipt read per object, with headroom for
-	// page crossings and the tree. A second census/repeated receipt decoding
+	// Object and receipt records now use separate trees. Allow one extra index
+	// read per object, with headroom for page crossings. A second census
 	// exceeds this bound even when the operating system has every page cached.
-	budget := uint64(4*n + 64)
+	budget := uint64(5*n + 64)
 	if reads := testReadWorkOps(after) - testReadWorkOps(before); reads == 0 || reads > budget {
 		t.Fatalf("startup outside single-pass read budget: reads=%d budget=%d", reads, budget)
 	}

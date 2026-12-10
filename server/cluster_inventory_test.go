@@ -88,7 +88,7 @@ func TestDaemonInventoryMergesTombstonesAndWaitsOnlyForOwners(t *testing.T) {
 				if deleted[object.ID] || found[object.ID] {
 					t.Fatal("tombstone/duplicate leaked", object.ID)
 				}
-				if object.Info.Length != 2 {
+				if object.Length != 2 {
 					t.Fatal("incorrect inventory metadata")
 				}
 				found[object.ID] = true

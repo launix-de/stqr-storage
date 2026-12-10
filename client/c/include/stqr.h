@@ -100,7 +100,7 @@ typedef void (*stqr_completion)(void *arg, int error, int status,
  * The output storage must outlive completion; free a previous LIST page before
  * reusing its output with stqr_object_page_free. APPEND accepts at most 1 MiB
  * per submission; retries retain request_id. */
-typedef struct { stqr_object_id id; stqr_info info; } stqr_object_entry;
+typedef struct { stqr_object_id id; stqr_u64 length; } stqr_object_entry;
 typedef struct { stqr_object_entry *entries; size_t count; int more; stqr_object_id next; } stqr_object_page;
 void stqr_object_page_free(stqr_object_page *);
 int stqr_scan_objects_async(stqr_client *, const stqr_object_id *after, unsigned limit,

@@ -1037,9 +1037,9 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 
 	}
 	// APPEND needs a replay result because retrying it could apply twice.
-	// Internal callers, including S3, retain their explicit durability contract.
-	// Ordinary bucket PUT/CAS retries use their operation preconditions.
-	retainResult := opcode == 0x0104 || p.connection == nil
+	// Other mutations keep their normal durability and atomicity guarantees
+	// without a persistent per-request result record.
+	retainResult := opcode == 0x0104
 	// Inspect retry presence before applying current admission. The volume still
 	// validates the complete original fingerprint; status alone is not a success.
 	h, err := tryObjectHandle(v, false, false, publicationGuard)
@@ -1326,7 +1326,7 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 	}
 	// Quota inspection, native publication and subscription registration share
 	// one object cut. Handle no longer retains the volume mutex between calls.
-	// Include the retry identity in this ONE set to deduplicate stripe collisions.
+	// APPEND carries its retry identity through this publication cut.
 	var publishedGeneration uint64
 	var acquired bool
 	if opt.Accepted {

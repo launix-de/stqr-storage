@@ -112,7 +112,7 @@ func (s s3Store) ScanObjects(ctx context.Context, after *client.ObjectID, limit 
 	}
 	out := make([]client.ObjectEntry, 0, len(records))
 	for _, r := range records {
-		out = append(out, client.ObjectEntry{ID: client.ObjectID(r.Key.Object), Info: s3Info(r.Info)})
+		out = append(out, client.ObjectEntry{ID: client.ObjectID(r.Key.Object), Length: r.Info.Length})
 	}
 	if !more {
 		return out, nil, nil

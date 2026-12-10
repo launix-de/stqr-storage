@@ -135,7 +135,7 @@ func (s *fencedS3Store) ScanObjects(_ context.Context, after *ObjectID, limit ui
 	}
 	var out []ObjectEntry
 	for _, id := range ids {
-		out = append(out, ObjectEntry{ID: id, Info: ObjectInfo{Length: uint64(len(s.data[id]))}})
+		out = append(out, ObjectEntry{ID: id, Length: uint64(len(s.data[id]))})
 	}
 	return out, next, nil
 }

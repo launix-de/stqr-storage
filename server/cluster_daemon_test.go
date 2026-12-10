@@ -176,8 +176,8 @@ func TestDaemonControlBootstrapAndAutomaticJoin(t *testing.T) {
 	if bytes.Contains(configBytes, []byte("normal-admin-test-password")) {
 		t.Fatal("user password leaked into node config")
 	}
-	addTestVolume(t, source.node, "objects", "hdd", 4<<20)
-	addTestVolume(t, target.node, "objects", "hdd", 4<<20)
+	addTestVolume(t, source.node, "objects", "hdd", 5<<20)
+	addTestVolume(t, target.node, "objects", "hdd", 5<<20)
 	bucket, _ := createProtocolBucket(t, source.node, "routed-objects")
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()

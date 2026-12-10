@@ -12,7 +12,9 @@ import (
 	"io"
 	"math"
 	"sort"
+	"strings"
 	"sync"
+	"time"
 
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
@@ -769,7 +771,19 @@ func (r *rangeManager) sendSnapshot(ctx context.Context, p rangePlan, final bool
 		e.U64(quotaUsed)
 	}
 	phase = "target final proof"
-	body, err := r.call(ctx, p.Target, peerRangeSnapshotEnd, e.B)
+	var body []byte
+	var err error
+	for {
+		body, err = r.call(ctx, p.Target, peerRangeSnapshotEnd, e.B)
+		if err == nil || statusOf(err) != 503 || !strings.Contains(err.Error(), "waiting for physical handoff growth credits") {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return sum, client.Proof{}, ctx.Err()
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
 	if err != nil {
 		return sum, client.Proof{}, err
 	}

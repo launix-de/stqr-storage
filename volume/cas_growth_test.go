@@ -30,8 +30,8 @@ func TestRangeCASZeroExtendedGrowth(t *testing.T) {
 			if err != nil || info.Length != 103 {
 				t.Fatal(info, err)
 			}
-			if _, err = testCAS(v, key, 100, make([]byte, 3), []byte("end"), request); err != nil {
-				t.Fatal("successful growth retry", err)
+			if _, err = testCAS(v, key, 100, make([]byte, 3), []byte("end"), request); !errors.Is(err, ErrPrecondition) {
+				t.Fatal("CAS retry did not compare the changed bytes", err)
 			}
 			want := make([]byte, 103)
 			copy(want, "aWXYZ")

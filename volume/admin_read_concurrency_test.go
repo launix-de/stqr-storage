@@ -58,7 +58,7 @@ func TestAdministrativeExportAndScrubReleaseMetadataForPayload(t *testing.T) {
 func TestAdministrativeScanCallbacksRunOutsideMetadataAndHandleLocks(t *testing.T) {
 	v, _ := memoryVolume(t, 16<<20)
 	key := testKey(1196)
-	if _, err := testPut(v, key, []byte("old"), Options{RequestID: testID(1196)}); err != nil {
+	if _, err := testAppend(v, key, []byte("old"), Options{RequestID: testID(1196)}); err != nil {
 		t.Fatal(err)
 	}
 	h, err := v.Open(true)

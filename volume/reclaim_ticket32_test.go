@@ -127,8 +127,9 @@ func TestTicket32InPlaceCrashRecovery(t *testing.T) {
 					if opErr == nil && !bytes.Equal(got, after) {
 						t.Fatal("acknowledged CAS lost")
 					}
-					if _, err := testCAS(recovered, key, 0, before, after, Options{RequestID: testID(32), WholeObject: whole}); err != nil {
-						t.Fatalf("cut %d retry: %v", cut, err)
+					_, retryErr := testCAS(recovered, key, 0, before, after, Options{RequestID: testID(32), WholeObject: whole})
+					if bytes.Equal(got, before) && retryErr != nil || bytes.Equal(got, after) && !errors.Is(retryErr, ErrPrecondition) {
+						t.Fatalf("cut %d retry did not follow CAS precondition: %v", cut, retryErr)
 					}
 					current, err := recovered.loadObject(key)
 					if err != nil || !whole && current.Spans[0].Location != initial.Spans[0].Location {

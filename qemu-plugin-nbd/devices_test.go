@@ -182,7 +182,7 @@ func (s *testStore) ScanObjects(_ context.Context, after *client.ObjectID, limit
 	out := make([]client.ObjectEntry, len(ids))
 	for i, id := range ids {
 		o := s.objects[id]
-		out[i] = client.ObjectEntry{ID: id, Info: client.ObjectInfo{Length: uint64(len(o.data))}}
+		out[i] = client.ObjectEntry{ID: id, Length: uint64(len(o.data))}
 	}
 	return out, next, nil
 }

@@ -57,7 +57,7 @@ func (s *fslogTestStore) ScanObjects(ctx context.Context, after *ObjectID, limit
 	}
 	rows := make([]ObjectEntry, 0, len(ids))
 	for _, id := range ids {
-		rows = append(rows, ObjectEntry{ID: id, Info: ObjectInfo{Length: uint64(len(s.objects[id]))}})
+		rows = append(rows, ObjectEntry{ID: id, Length: uint64(len(s.objects[id]))})
 	}
 	return rows, next, ctx.Err()
 }

@@ -20,6 +20,9 @@ func TestDashboardUnlimitedUsageUsesRAMAndIncludesOccupiedBytes(t *testing.T) {
 	if _, err := b.Put(context.Background(), actor, volume.ObjectID{1}, make([]byte, 8192), volume.Options{RequestID: volume.ID(client.NewRequestID())}); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := b.Append(context.Background(), actor, volume.ObjectID{1}, nil, volume.Options{RequestID: volume.ID(client.NewRequestID())}); err != nil {
+		t.Fatal(err)
+	}
 	if !b.Describe().Policy.Limits.Unlimited {
 		t.Fatal("fixture unexpectedly has a finite quota")
 	}

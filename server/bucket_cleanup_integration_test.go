@@ -33,6 +33,9 @@ func TestCleanupFullAcceptedGroupIntegration(t *testing.T) {
 					t.Fatal(err)
 				}
 				if receipts {
+					if _, err = h.Append(doomed, nil, volume.Options{RequestID: cleanupID(1)}); err != nil {
+						t.Fatal(err)
+					}
 					if err = h.Purge(doomed); err != nil {
 						t.Fatal(err)
 					}

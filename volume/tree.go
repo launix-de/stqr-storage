@@ -15,6 +15,7 @@ type indexEntry struct {
 
 func objectKey(k Key) (x indexKey)     { copy(x[1:17], k.Bucket[:]); copy(x[17:], k.Object[:]); return }
 func requestKey(id ID) (x indexKey)    { x[0] = 1; copy(x[1:17], id[:]); return }
+func receiptKey(id ID) (x indexKey)    { copy(x[:16], id[:]); return }
 func (x indexKey) object() (k Key)     { copy(k.Bucket[:], x[1:17]); copy(k.Object[:], x[17:]); return }
 func lessKey(a, b indexKey) bool       { return bytes.Compare(a[:], b[:]) < 0 }
 func spaceKey(off uint64) (x indexKey) { binary.BigEndian.PutUint64(x[:8], off); return }
@@ -22,6 +23,18 @@ func keyOffset(x indexKey) uint64      { return binary.BigEndian.Uint64(x[:8]) }
 
 const treeObjects = 1
 const treeFree = 2
+const treeReceipts = 3
+
+func treeKeyBytes(kind uint8) int {
+	switch kind {
+	case treeFree:
+		return 8
+	case treeReceipts:
+		return 16
+	default:
+		return 49
+	}
+}
 
 type treeEntry struct {
 	key                     indexKey
@@ -33,9 +46,8 @@ type treeNode struct {
 }
 
 func (n treeNode) capacity() int {
-	size := 57
+	size := treeKeyBytes(n.kind) + 8
 	if n.kind == treeFree {
-		size = 16
 		if n.level > 0 {
 			size = 32
 		}
@@ -52,10 +64,7 @@ func encodeNode(n treeNode, id ID, generation uint64) []byte {
 	copy(b[16:32], id[:])
 	at := 32
 	for _, e := range n.entries {
-		keylen := 49
-		if n.kind == treeFree {
-			keylen = 8
-		}
+		keylen := treeKeyBytes(n.kind)
 		copy(b[at:], e.key[:keylen])
 		at += keylen
 		diskOrder.PutUint64(b[at:], e.value)
@@ -77,7 +86,7 @@ func decodeNode(b []byte, id ID) (treeNode, error) {
 	n.kind = b[4]
 	n.level = b[5]
 	count := int(diskOrder.Uint16(b[6:]))
-	if n.kind < 1 || n.kind > 2 || n.level > 32 || count > n.capacity() || n.level > 0 && count == 0 {
+	if n.kind < 1 || n.kind > treeReceipts || n.level > 32 || count > n.capacity() || n.level > 0 && count == 0 {
 		return n, ErrCorrupt
 	}
 	// The validated page entry count bounds this allocation before decoding.
@@ -87,10 +96,7 @@ func decodeNode(b []byte, id ID) (treeNode, error) {
 	at := 32
 	for i := 0; i < count; i++ {
 		var e treeEntry
-		keylen := 49
-		if n.kind == treeFree {
-			keylen = 8
-		}
+		keylen := treeKeyBytes(n.kind)
 		copy(e.key[:], b[at:at+keylen])
 		at += keylen
 		e.value = diskOrder.Uint64(b[at:])
@@ -518,10 +524,18 @@ func treeWalk(read func(uint64) (treeNode, error), root uint64, fn func(treeEntr
 	return nil
 }
 func (v *Volume) lookup(key indexKey) (uint64, error) {
+	if key[0] == 1 && v.sb.Format >= 6 && !v.sb.UpgradePending {
+		if v.sb.ReceiptRoot == 0 {
+			return 0, nil
+		}
+		var id ID
+		copy(id[:], key[1:17])
+		return treeLookup(v.node, v.sb.ReceiptRoot, receiptKey(id))
+	}
 	return v.lookupView(key)
 }
 func (v *Volume) walkIndex(fn func(indexEntry) error) error {
-	return v.walkIndexView(nil, nil, fn)
+	return v.walkIndexBounds(indexKey{}, indexKey{0xff}, fn)
 }
 
 // neighbor descends only the search path (and, at a boundary, its neighboring
@@ -576,7 +590,53 @@ func treeNeighbor(read func(uint64) (treeNode, error), root uint64, key indexKey
 // migration/cleanup must not rescan every preceding object or another bucket
 // on every page. Bounds are inclusive lower / exclusive upper.
 func (v *Volume) walkIndexBounds(lower, upper indexKey, fn func(indexEntry) error) error {
-	return v.walkIndexView(&lower, &upper, fn)
+	if v.sb.Format < 6 || v.sb.UpgradePending || v.sb.ReceiptRoot == 0 || !lessKey(lower, upper) {
+		return v.walkIndexView(&lower, &upper, fn)
+	}
+	requests, replicas := indexKey{1}, indexKey{2}
+	if lessKey(lower, requests) {
+		end := upper
+		if lessKey(requests, end) {
+			end = requests
+		}
+		if err := v.walkIndexView(&lower, &end, fn); err != nil {
+			return err
+		}
+	}
+	if lessKey(lower, replicas) && lessKey(requests, upper) {
+		var from indexKey
+		if !lessKey(lower, requests) {
+			copy(from[:16], lower[1:17])
+		}
+		var to indexKey
+		for i := 0; i < 16; i++ {
+			to[i] = 0xff
+		}
+		to[16] = 1 // Strictly beyond the largest 16-byte receipt ID.
+		if lessKey(upper, replicas) {
+			copy(to[:16], upper[1:17])
+			to[16] = 1 // Include the boundary ID; filter its full synthetic key below.
+		}
+		if err := treeWalkBounds(v.node, v.sb.ReceiptRoot, from, to, 0, func(x treeEntry) error {
+			var id ID
+			copy(id[:], x.key[:16])
+			key := requestKey(id)
+			if !lessKey(key, lower) && lessKey(key, upper) {
+				return fn(indexEntry{Key: key, Value: x.value})
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+	if lessKey(replicas, upper) {
+		start := lower
+		if lessKey(start, replicas) {
+			start = replicas
+		}
+		return v.walkIndexView(&start, &upper, fn)
+	}
+	return nil
 }
 func treeWalkBounds(read func(uint64) (treeNode, error), root uint64, lower, upper indexKey, depth int, fn func(treeEntry) error) error {
 	n, err := read(root)

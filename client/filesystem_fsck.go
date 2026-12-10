@@ -241,7 +241,7 @@ func filesystemInventory(ctx context.Context, store fsCheckStore) (*fsCheckInven
 			}
 			first = false
 			previous = object.ID
-			inventory.append(fsCheckRecord{id: object.ID, length: object.Info.Length})
+			inventory.append(fsCheckRecord{id: object.ID, length: object.Length})
 			if err := inventory.checked(); err != nil {
 				return nil, err
 			}

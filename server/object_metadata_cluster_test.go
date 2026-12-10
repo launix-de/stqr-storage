@@ -75,7 +75,7 @@ func TestObjectMetadataAppendAccessAcrossOwners(t *testing.T) {
 					t.Fatal("append metadata delegated to owner", err)
 				}
 				for _, row := range rows {
-					if seen[row.ID] || row.Info.Length != 6 {
+					if seen[row.ID] || row.Length != 6 {
 						t.Fatalf("invalid metadata %+v", row)
 					}
 					seen[row.ID] = true

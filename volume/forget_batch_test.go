@@ -21,7 +21,7 @@ func TestForgetRequestsBatchesCommitsAndRejectsPartialCleanup(t *testing.T) {
 	for i := 1; i <= 64; i++ {
 		id := testID(uint64(i))
 		ids = append(ids, id)
-		if _, err = h.Put(key, data, Options{RequestID: id}); err != nil {
+		if _, err = h.Append(key, data, Options{RequestID: id}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -46,7 +46,7 @@ func TestForgetRequestsBatchesCommitsAndRejectsPartialCleanup(t *testing.T) {
 		}
 	}
 	got, _, err := h.Get(key)
-	if err != nil || !bytes.Equal(got, data) {
+	if err != nil || !bytes.Equal(got, bytes.Repeat(data, len(ids))) {
 		t.Fatal("cleanup changed payload", err)
 	}
 	h.Close()

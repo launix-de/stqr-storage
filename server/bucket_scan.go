@@ -11,7 +11,6 @@ import (
 	"github.com/launix-de/stqr-storage/volume"
 )
 
-
 // Merge copies before excluding tombstones: a newer tombstone must hide an old
 // live copy. Cursor progress includes tombstones and the zero object address.
 type replicaScanKey struct{}
@@ -117,7 +116,7 @@ func (b *Bucket) scanPlacement(ctx context.Context, description BucketDescriptio
 
 // Read-only native inventory: no S3 names, no maintenance capability and no
 // lexicographic key engine. Namespace frontends interpret their own records.
-func (s *Server) executeObjectList(ctx context.Context, op *objectMutation, d *client.Decoder, p principal, runtime client.ID) ([]byte, int, error) {
+func (s *Server) executeObjectList(ctx context.Context, op *objectMutation, d *client.Decoder, p principal, _ client.ID) ([]byte, int, error) {
 	description, permission, err := op.bucket.authorizeObjectMetadata(p)
 	if err != nil {
 		return nil, 0, err
@@ -152,13 +151,7 @@ func (s *Server) executeObjectList(ctx context.Context, op *objectMutation, d *c
 	e.U32(uint32(len(records)))
 	for _, r := range records {
 		e.B = append(e.B, r.Key.Object[:]...)
-		objectRuntime := runtime
-		if s.controller != nil {
-			if entry, known := s.placement.Load().lookup(client.ID(op.bucket.ID()), client.ObjectID(r.Key.Object)); known {
-				objectRuntime = entry.Runtime
-			}
-		}
-		encodeObjectInfo(&e, r.Info, objectRuntime)
+		e.U64(r.Info.Length)
 	}
 	e.Bool(more)
 	if more {
