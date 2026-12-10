@@ -47,6 +47,7 @@ import (
 // this package. They may reserve physical capacity and manage the lifecycle.
 type Volume struct {
 	publishedRead               atomic.Pointer[publishedRead]
+	receiptTreePresent          atomic.Bool
 	readFailure                 atomic.Pointer[readFailure]
 	lookupEpochs                readEpochs
 	immutableMetadata           bool
@@ -269,6 +270,7 @@ func newVolume(dev VolumeIO, s Superblock, o OpenOptions) *Volume {
 		dev = &meteredIO{VolumeIO: dev}
 	}
 	v := &Volume{readPins: &readPins{}, payloads: &readPins{}, dev: dev, sb: s, durableGeneration: s.Generation, limit: s.Identity.Size, cache: newCache(o.CacheEntries, o.CacheBytes), nodes: newNodeCache(o.CacheEntries, o.CacheBytes), state: Active}
+	v.receiptTreePresent.Store(s.ReceiptRoot != 0)
 	v.publishIdentity()
 	p, _ := v.newPublishedRead()
 	v.publishRead(p)
@@ -327,6 +329,7 @@ func Open(dev VolumeIO, o OpenOptions) (*Volume, error) {
 		}
 	}
 	v.restoreOptionalWriteback()
+	v.receiptTreePresent.Store(v.sb.ReceiptRoot != 0)
 	if _, e = v.node(v.sb.ObjectRoot); e != nil {
 		return nil, e
 	}
