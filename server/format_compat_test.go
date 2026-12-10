@@ -33,6 +33,7 @@ type formatManifest struct {
 }
 type formatCase struct {
 	Kind, Bucket, Name, SHA256 string
+	DeprecatedCodec            string `json:"Codec,omitempty"`
 	Size                       uint64
 	Quota                      uint64
 	Object                     client.ObjectID
@@ -158,6 +159,9 @@ func TestFormatCompatibilityFixture(t *testing.T) {
 		t.Fatal("unsupported or empty checkpoint manifest")
 	}
 	for _, c := range m.Cases {
+		if c.DeprecatedCodec != "" && c.DeprecatedCodec != "raw" {
+			t.Fatalf("unsupported historical fixture codec %q", c.DeprecatedCodec)
+		}
 		t.Run(c.Kind+"/"+c.Name, func(t *testing.T) { verifyFormatCase(t, ctx, c, dial) })
 	}
 	if t.Failed() {

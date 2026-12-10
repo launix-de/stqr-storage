@@ -85,14 +85,15 @@ type BucketLimits struct {
 type BucketPolicy struct {
 	ReplicaOverride uint16 `json:"replica_override,omitempty"` // zero inherits the PG minimum
 
-	Version              uint64                 `json:"version"`
-	StorageStrategy      string                 `json:"storage_strategy"` // hdd | ssd | ram; cache reserved
-	PlacementMode        string                 `json:"placement_mode"`   // count | everywhere
-	Redundancy           BucketRedundancy       `json:"redundancy"`
-	ReadAcceleration     BucketReadAcceleration `json:"read_acceleration"`
-	Limits               BucketLimits           `json:"limits"`
-	PlacementGroup       string                 `json:"placement_group,omitempty"`
-	PlacementMaskVersion uint64                 `json:"placement_mask_version,omitempty"`
+	Version               uint64                 `json:"version"`
+	StorageStrategy       string                 `json:"storage_strategy"`      // hdd | ssd | ram; cache reserved
+	DeprecatedCompression string                 `json:"compression,omitempty"` // historical raw catalog field
+	PlacementMode         string                 `json:"placement_mode"`        // count | everywhere
+	Redundancy            BucketRedundancy       `json:"redundancy"`
+	ReadAcceleration      BucketReadAcceleration `json:"read_acceleration"`
+	Limits                BucketLimits           `json:"limits"`
+	PlacementGroup        string                 `json:"placement_group,omitempty"`
+	PlacementMaskVersion  uint64                 `json:"placement_mask_version,omitempty"`
 }
 type BucketClonePeer struct {
 	Bucket string `json:"bucket"`
@@ -219,6 +220,9 @@ func bucketEnum(value string, values ...string) (uint8, bool) {
 	return 0, false
 }
 func validateBucketPolicy(p BucketPolicy) error {
+	if _, ok := bucketEnum(p.DeprecatedCompression, "", "raw"); !ok {
+		return ErrBucketInvalid
+	}
 	if p.ReplicaOverride != 0 && (p.PlacementMode != "count" || p.Redundancy.Replicas < p.ReplicaOverride) {
 		return ErrBucketInvalid
 	}

@@ -14,12 +14,18 @@ import (
 type compatibleFingerprint struct {
 	hash.Hash
 	legacy hash.Hash
+	extra  []hash.Hash
 }
 
 func (h *compatibleFingerprint) Write(p []byte) (int, error) {
 	n, e := h.Hash.Write(p)
 	if e == nil {
 		_, e = h.legacy.Write(p)
+		for _, legacy := range h.extra {
+			if _, e = legacy.Write(p); e != nil {
+				break
+			}
+		}
 	}
 	return n, e
 }
@@ -28,6 +34,13 @@ func fingerprint(op uint8, k Key, offset, length uint64, opts Options, expected 
 	if opts.Compare != nil {
 		return current
 	}
+	legacy := legacyFingerprint(op, k, offset, length, opts, expected, false)
+	return &compatibleFingerprint{Hash: current, legacy: legacy, extra: []hash.Hash{
+		fingerprintWithDeprecatedRawOption(op, k, offset, length, opts, expected, true),
+		legacyFingerprint(op, k, offset, length, opts, expected, true),
+	}}
+}
+func legacyFingerprint(op uint8, k Key, offset, length uint64, opts Options, expected []byte, deprecatedRaw bool) hash.Hash {
 	legacy := sha256.New()
 	legacy.Write([]byte{op})
 	legacy.Write(k.Bucket[:])
@@ -53,11 +66,15 @@ func fingerprint(op uint8, k Key, offset, length uint64, opts Options, expected 
 		flags |= 2
 	}
 	legacy.Write([]byte{flags})
-	legacy.Write([]byte{0}) // Deprecated request option byte.
+	if deprecatedRaw {
+		legacy.Write([]byte{1, 0}) // Historical explicit raw option.
+	} else {
+		legacy.Write([]byte{0}) // Deprecated request option byte.
+	}
 	binary.LittleEndian.PutUint64(b[:], uint64(len(expected)))
 	legacy.Write(b[:])
 	legacy.Write(expected)
-	return &compatibleFingerprint{Hash: current, legacy: legacy}
+	return legacy
 }
 func matchesRequestFingerprint(h hash.Hash, want [32]byte) bool {
 	var got [32]byte
@@ -67,7 +84,15 @@ func matchesRequestFingerprint(h hash.Hash, want [32]byte) bool {
 	}
 	if compatible, ok := h.(*compatibleFingerprint); ok {
 		copy(got[:], compatible.legacy.Sum(nil))
-		return got == want
+		if got == want {
+			return true
+		}
+		for _, legacy := range compatible.extra {
+			copy(got[:], legacy.Sum(nil))
+			if got == want {
+				return true
+			}
+		}
 	}
 	return false
 }

@@ -55,6 +55,29 @@ def ensure_fixture_ran(log, cases=None):
             raise RuntimeError(f"verified {passed} data cases instead of {cases}: {log}")
 
 
+def adapt_raw_fixture(source):
+    """Keep old writers, but seed only raw data for the raw-only format reader."""
+    path = source / FIXTURE
+    body = path.read_text()
+    legacy_codecs = '[]string{"raw", "gzip", "lz4", "xz"}'
+    if legacy_codecs not in body:
+        return
+    replacements = {
+        legacy_codecs: '[]string{"raw"}',
+        'create("compat-filesystem", "gzip")': 'create("compat-filesystem", "raw")',
+        'create("compat-s3", "lz4")': 'create("compat-s3", "raw")',
+        'Codec: "gzip"': 'Codec: "raw"',
+        'Codec: "lz4"': 'Codec: "raw"',
+    }
+    for before, after in replacements.items():
+        if before not in body:
+            raise RuntimeError(f"unrecognized historical fixture: missing {before!r}")
+        body = body.replace(before, after)
+    if re.search(r'"(?:gzip|lz4|xz)"', body):
+        raise RuntimeError("historical fixture still seeds a removed codec")
+    path.write_text(body)
+
+
 def check(ref, current, reports):
     commit = run(["git", "rev-parse", "--verify", ref + "^{commit}"])
     report = reports / (commit + "-" + hashlib.sha256(ref.encode()).hexdigest()[:12])
@@ -71,6 +94,7 @@ def check(ref, current, reports):
             contents.extractall(source, filter="data")
         if not (source / FIXTURE).is_file():
             raise RuntimeError(f"{ref} has no checkpoint producer ({FIXTURE}); add an explicit historical adapter instead of skipping it")
+        adapt_raw_fixture(source)
         old = tmp / "producer.test"
         build(source, old, report / "build-producer.log")
         state = tmp / "state"

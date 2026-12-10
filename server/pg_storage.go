@@ -17,17 +17,18 @@ var defaultPlacementGroup = volume.ID{0xff, 'S', 'T', 'Q', 'R', 'D', 'E', 'F', '
 // fields are a materialized projection for existing objects and ranges.
 // A bucket may request more copies; the PG remains its minimum.
 type StoragePolicy struct {
-	StorageStrategy  string                 `json:"storage_strategy"`
-	PlacementMode    string                 `json:"placement_mode"`
-	Redundancy       BucketRedundancy       `json:"redundancy"`
-	ReadAcceleration BucketReadAcceleration `json:"read_acceleration"`
+	StorageStrategy       string                 `json:"storage_strategy"`
+	DeprecatedCompression string                 `json:"compression,omitempty"` // historical raw catalog field
+	PlacementMode         string                 `json:"placement_mode"`
+	Redundancy            BucketRedundancy       `json:"redundancy"`
+	ReadAcceleration      BucketReadAcceleration `json:"read_acceleration"`
 }
 
 func storagePolicy(p BucketPolicy) StoragePolicy {
-	return StoragePolicy{p.StorageStrategy, p.PlacementMode, p.Redundancy, p.ReadAcceleration}
+	return StoragePolicy{p.StorageStrategy, p.DeprecatedCompression, p.PlacementMode, p.Redundancy, p.ReadAcceleration}
 }
 func (p StoragePolicy) project(b BucketPolicy) BucketPolicy {
-	b.StorageStrategy, b.PlacementMode = p.StorageStrategy, p.PlacementMode
+	b.StorageStrategy, b.DeprecatedCompression, b.PlacementMode = p.StorageStrategy, p.DeprecatedCompression, p.PlacementMode
 	b.Redundancy, b.ReadAcceleration = p.Redundancy, p.ReadAcceleration
 	if b.PlacementMode == "count" && b.ReplicaOverride > b.Redundancy.Replicas {
 		b.Redundancy.Replicas = b.ReplicaOverride

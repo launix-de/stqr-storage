@@ -151,6 +151,9 @@ func (v *Volume) precondition(old *object, o Options) error {
 	return nil
 }
 func fingerprintCurrent(op uint8, k Key, offset, length uint64, opts Options, expected []byte) hash.Hash {
+	return fingerprintWithDeprecatedRawOption(op, k, offset, length, opts, expected, false)
+}
+func fingerprintWithDeprecatedRawOption(op uint8, k Key, offset, length uint64, opts Options, expected []byte, deprecatedRaw bool) hash.Hash {
 	h := sha256.New()
 	h.Write([]byte{op})
 	h.Write(k.Bucket[:])
@@ -177,7 +180,11 @@ func fingerprintCurrent(op uint8, k Key, offset, length uint64, opts Options, ex
 		flags |= 2
 	}
 	h.Write([]byte{flags})
-	h.Write([]byte{0}) // Deprecated request option byte.
+	if deprecatedRaw {
+		h.Write([]byte{1, 0}) // Historical explicit raw option.
+	} else {
+		h.Write([]byte{0}) // Deprecated request option byte.
+	}
 	binary.LittleEndian.PutUint64(b[:], uint64(len(expected)))
 	h.Write(b[:])
 	h.Write(expected)
