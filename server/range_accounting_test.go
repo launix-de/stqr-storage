@@ -191,7 +191,7 @@ func testRangeAccountingCapacityRefusal(t *testing.T, cancelDuringImport bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	plan, err := planRangeMove(before, left, target.node.control.ledger.node, dst.Identity().VolumeID, uint8(volume.HDD), volume.Raw, 1<<20)
+	plan, err := planRangeMove(before, left, target.node.control.ledger.node, dst.Identity().VolumeID, uint8(volume.HDD), 1<<20)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -359,7 +359,7 @@ func TestRangeAccountingConcurrentBulkWriteInvalidatesOnlyOptionalSeed(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	plan, err := planRangeMove(before, left, target.node.control.ledger.node, dst.Identity().VolumeID, uint8(volume.HDD), volume.Raw, 1<<20)
+	plan, err := planRangeMove(before, left, target.node.control.ledger.node, dst.Identity().VolumeID, uint8(volume.HDD), 1<<20)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -496,7 +496,7 @@ func localRangeAccountingFixture(t *testing.T, extraShadow bool) (*Server, *volu
 	if err != nil {
 		t.Fatal(err)
 	}
-	plan, err := planRangeMove(before, moving, node.node.control.ledger.node, store.Identity().VolumeID, uint8(volume.HDD), volume.Raw, 1<<20)
+	plan, err := planRangeMove(before, moving, node.node.control.ledger.node, store.Identity().VolumeID, uint8(volume.HDD), 1<<20)
 	if err != nil {
 		t.Fatal(err)
 	}

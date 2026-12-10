@@ -652,14 +652,10 @@ func (r *rangeManager) diffPlacementTarget(target placementTarget, before client
 	makePlan := func(loc client.Location, next []client.Location, add, remove, promote, relocate bool) (rangePlan, bool) {
 		var cost uint64
 		var err error
-		codec := bucketCodec(d.Policy)
-		if len(entry.Locations) == 1 && !add {
-			codec = bucketCodec(goal)
-		}
 		if promote {
 			cost, err = r.replicaAbortCost(before, entry)
 		} else if !remove {
-			cost, _, err = r.policyPlacementCost(before, entry, loc.Node, volume.ID(loc.Volume), codec)
+			cost, _, err = r.policyPlacementCost(before, entry, loc.Node, volume.ID(loc.Volume))
 		}
 		if err != nil {
 			return rangePlan{}, false
@@ -680,7 +676,7 @@ func (r *rangeManager) diffPlacementTarget(target placementTarget, before client
 			}
 		}
 		if len(entry.Locations) == 1 && !add {
-			p, err := planRangeMove(before, entry, loc.Node, volume.ID(loc.Volume), loc.Class, bucketCodec(goal), cost)
+			p, err := planRangeMove(before, entry, loc.Node, volume.ID(loc.Volume), loc.Class, cost)
 			if err != nil {
 				return rangePlan{}, false
 			}
@@ -692,10 +688,10 @@ func (r *rangeManager) diffPlacementTarget(target placementTarget, before client
 		after := entry
 		after.OwnerEpoch++
 		after.Locations = next
-		if goal.Compression == d.Policy.Compression && len(next) >= len(target.locations) && r.server.replicaLocationsSatisfy(goal, next) {
+		if len(next) >= len(target.locations) && r.server.replicaLocationsSatisfy(goal, next) {
 			after.PolicyVersion = goal.Version
 		}
-		p := rangePlan{Attempt: client.NewRequestID(), Before: before, After: before, Source: r.node, Target: loc.Node, Volume: volume.ID(loc.Volume), Moving: entry, Compression: bucketCodec(d.Policy), Physical: cost, ReplicaAdd: add, ReplicaRemove: remove, ReplicaPromote: promote, ReplicaRelocate: relocate}
+		p := rangePlan{Attempt: client.NewRequestID(), Before: before, After: before, Source: r.node, Target: loc.Node, Volume: volume.ID(loc.Volume), Moving: entry, Physical: cost, ReplicaAdd: add, ReplicaRemove: remove, ReplicaPromote: promote, ReplicaRelocate: relocate}
 		p.After.Entries = []client.RangeEntry{after}
 		return p, p.validate() == nil
 	}
@@ -771,7 +767,7 @@ func (r *rangeManager) diffPlacementTarget(target placementTarget, before client
 		after := entry
 		after.OwnerEpoch++
 		after.PolicyVersion = goal.Version
-		p := rangePlan{Attempt: client.NewRequestID(), Before: before, After: before, Moving: entry, Source: r.node, Target: r.node, Volume: volume.ID(entry.Locations[0].Volume), Compression: bucketCodec(goal), CodecOnly: true}
+		p := rangePlan{Attempt: client.NewRequestID(), Before: before, After: before, Moving: entry, Source: r.node, Target: r.node, Volume: volume.ID(entry.Locations[0].Volume), PolicyOnly: true}
 		p.After.Entries = []client.RangeEntry{after}
 		return p, p.validate() == nil
 	}

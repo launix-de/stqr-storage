@@ -35,7 +35,7 @@ func TestPlacementStrategiesShareMaintainedRangeAccounting(t *testing.T) {
 		estimate, closeEstimate := r.rangeCosts(p)
 		cost, n, err := estimate(p.Entries[0], nil)
 		closeEstimate()
-		policyCost, policyN, policyErr := r.policyPlacementCost(p, p.Entries[0], client.ID{}, volume.ID{}, volume.Raw)
+		policyCost, policyN, policyErr := r.policyPlacementCost(p, p.Entries[0], client.ID{}, volume.ID{})
 		if err != nil || policyErr != nil || cost != policyCost || n != policyN {
 			t.Fatal("pressure and policy costs diverged", cost, n, err, policyCost, policyN, policyErr)
 		}

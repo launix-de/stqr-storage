@@ -478,9 +478,8 @@ func (s *Server) newS3NativeBodyWithPrefix(ctx context.Context, b *Bucket, p pri
 	if err = s.s3NativeOwner(b, id, store); err != nil {
 		return nil, &s3BeforeBodyRetry{cause: err}
 	}
-	codec := bucketCodec(description.Policy)
 	device := client.ID(store.Identity().VolumeID)
-	options := volume.Options{Accepted: true, Compression: &codec, PayloadAllowance: func(current []volume.BucketStorage) uint64 {
+	options := volume.Options{Accepted: true, PayloadAllowance: func(current []volume.BucketStorage) uint64 {
 		return subtractCapacity(s.bucketVolumeGuarantee(client.ID(b.ID()), device, current), s.importReserved(client.ID(b.ID()), device))
 	}}
 	payload, err := store.BeginBody(key, length, maxPrefix, options, nil)
@@ -616,13 +615,9 @@ func (s *s3NativeBody) publish(ctx context.Context, target client.ObjectID, opts
 	if err := s.b.server.s3NativeOwner(s.b, s.id, s.payload.Volume()); err != nil {
 		return client.ObjectInfo{}, client.ErrNativePayloadUnavailable
 	}
-	description, err := s.b.authorize(s.p, BucketWrite)
+	_, err := s.b.authorize(s.p, BucketWrite)
 	if err != nil {
 		return client.ObjectInfo{}, err
-	}
-	codec := bucketCodec(description.Policy)
-	if codec != *s.options.Compression {
-		return client.ObjectInfo{}, fail(503, "S3 compression policy changed during upload; retry")
 	}
 	options := s.options
 	options.RequestID = volume.ID(opts.RequestID)

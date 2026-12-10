@@ -85,15 +85,15 @@ type BucketLimits struct {
 type BucketPolicy struct {
 	ReplicaOverride uint16 `json:"replica_override,omitempty"` // zero inherits the PG minimum
 
-	Version              uint64                 `json:"version"`
-	StorageStrategy      string                 `json:"storage_strategy"` // hdd | ssd | ram; cache reserved
-	Compression          string                 `json:"compression"`      // raw | gzip | lz4 | xz
-	PlacementMode        string                 `json:"placement_mode"`   // count | everywhere
-	Redundancy           BucketRedundancy       `json:"redundancy"`
-	ReadAcceleration     BucketReadAcceleration `json:"read_acceleration"`
-	Limits               BucketLimits           `json:"limits"`
-	PlacementGroup       string                 `json:"placement_group,omitempty"`
-	PlacementMaskVersion uint64                 `json:"placement_mask_version,omitempty"`
+	Version               uint64                 `json:"version"`
+	StorageStrategy       string                 `json:"storage_strategy"`      // hdd | ssd | ram; cache reserved
+	DeprecatedCompression string                 `json:"compression,omitempty"` // historical raw catalog field
+	PlacementMode         string                 `json:"placement_mode"`        // count | everywhere
+	Redundancy            BucketRedundancy       `json:"redundancy"`
+	ReadAcceleration      BucketReadAcceleration `json:"read_acceleration"`
+	Limits                BucketLimits           `json:"limits"`
+	PlacementGroup        string                 `json:"placement_group,omitempty"`
+	PlacementMaskVersion  uint64                 `json:"placement_mask_version,omitempty"`
 }
 type BucketClonePeer struct {
 	Bucket string `json:"bucket"`
@@ -182,7 +182,7 @@ func cloneBucketDescription(d BucketDescription) BucketDescription {
 }
 func DefaultBucketPolicy() BucketPolicy {
 	overhead, _ := volume.EstimatePutOverheadPPM(1 << 20)
-	return BucketPolicy{Version: 1, PlacementGroup: defaultPlacementGroup.String(), PlacementMaskVersion: 1, StorageStrategy: "hdd", Compression: "raw", PlacementMode: "count", Redundancy: BucketRedundancy{Mode: "single", Replicas: 1, ACK: "all"}, Limits: BucketLimits{Accounting: "logical", MetadataReservePPM: overhead, Unlimited: true}}
+	return BucketPolicy{Version: 1, PlacementGroup: defaultPlacementGroup.String(), PlacementMaskVersion: 1, StorageStrategy: "hdd", PlacementMode: "count", Redundancy: BucketRedundancy{Mode: "single", Replicas: 1, ACK: "all"}, Limits: BucketLimits{Accounting: "logical", MetadataReservePPM: overhead, Unlimited: true}}
 }
 func NewBucket(id volume.ID, name string) (*Bucket, error) {
 	d := BucketDescription{Schema: 1, ID: id.String(), Name: name, State: BucketActive, Revision: 1, Policy: DefaultBucketPolicy()}
@@ -220,6 +220,9 @@ func bucketEnum(value string, values ...string) (uint8, bool) {
 	return 0, false
 }
 func validateBucketPolicy(p BucketPolicy) error {
+	if _, ok := bucketEnum(p.DeprecatedCompression, "", "raw"); !ok {
+		return ErrBucketInvalid
+	}
 	if p.ReplicaOverride != 0 && (p.PlacementMode != "count" || p.Redundancy.Replicas < p.ReplicaOverride) {
 		return ErrBucketInvalid
 	}
@@ -236,9 +239,6 @@ func validateBucketPolicy(p BucketPolicy) error {
 		}
 	}
 	if _, ok := bucketEnum(p.StorageStrategy, "hdd", "ssd", "ram"); !ok {
-		return ErrBucketInvalid
-	}
-	if _, ok := bucketEnum(p.Compression, "raw", "gzip", "lz4", "xz"); !ok {
 		return ErrBucketInvalid
 	}
 	if _, ok := bucketEnum(p.PlacementMode, "count", "everywhere"); !ok {
@@ -354,7 +354,7 @@ func normalizeBucketDescription(d BucketDescription) (BucketDescription, error) 
 	}
 	if id == systemBucket {
 		validSystem := func(p BucketPolicy) bool {
-			return p.StorageStrategy == "hdd" && p.Compression == "raw" && p.PlacementMode == "everywhere" && p.Redundancy.Mode == "replication" && !p.ReadAcceleration.Enabled && p.Limits.Unlimited && p.Limits.Guaranteed == 0 && (p.PlacementGroup == "" || p.PlacementGroup == systemPlacementGroup.String())
+			return p.StorageStrategy == "hdd" && p.PlacementMode == "everywhere" && p.Redundancy.Mode == "replication" && !p.ReadAcceleration.Enabled && p.Limits.Unlimited && p.Limits.Guaranteed == 0 && (p.PlacementGroup == "" || p.PlacementGroup == systemPlacementGroup.String())
 		}
 		if d.Name != "system" || d.State != BucketActive || len(d.Grants) != 0 || !validSystem(d.Policy) || (d.DesiredPolicy != nil && !validSystem(*d.DesiredPolicy)) {
 			return d, ErrBucketInvalid
@@ -439,8 +439,6 @@ func (i BucketInfo) MarshalBinary() ([]byte, error) {
 	e.U8(state)
 	strategy, _ := bucketEnum(p.StorageStrategy, "hdd", "ssd", "ram")
 	e.U8(strategy)
-	codec, _ := bucketEnum(p.Compression, "raw", "gzip", "lz4", "xz")
-	e.U8(codec)
 	placement, _ := bucketEnum(p.PlacementMode, "count", "everywhere")
 	e.U8(placement)
 	redundancy, _ := bucketEnum(p.Redundancy.Mode, "single", "replication")

@@ -10,7 +10,7 @@ import (
 
 // ReadSegment is one contiguous piece of a logical object range. A nil Data
 // denotes Length sparse zero bytes. Otherwise len(Data)==Length. Borrowed marks
-// slices backed by the volume's mmap or immutable RAM overlay/page; compressed
+// slices backed by the volume's mmap or immutable RAM overlay/page; raw
 // data and providers without borrowing use bounded owned buffers instead.
 // Data is READ-ONLY, including when its Go type is []byte. It must never be
 // modified or retained after WithReadView's callback. Linux mappings enforce
@@ -81,7 +81,7 @@ func (view ReadView) WriteTo(dst io.Writer) (int64, error) {
 
 // WithReadView lends checked, read-only segments during fn. The requested range
 // is clipped at EOF and must fit MaxBufferedRead after clipping. Sparse runs do
-// not allocate payload. Each compressed chunk decodes at most BlockSize bytes;
+// not allocate payload. Each read chunk covers at most BlockSize bytes;
 // a view may retain several owned chunks. Partial chunks retain only selected bytes.
 //
 // Software contract: fn must not modify/retain segment bytes, close/reenter this
@@ -375,16 +375,8 @@ func (v *Volume) spanReadView(span dataSpan, offset, length uint64) ([]ReadSegme
 		return nil, ErrRange
 	}
 	if span.Direct {
-		if span.Codec != Raw {
-			raw, err := v.directChunk(span)
-			if err != nil {
-				return nil, err
-			}
-			data := sliceOwnedReadData(raw, span.Skip+offset, length)
-			return []ReadSegment{{Data: data, Length: length}}, nil
-		}
-		decoded := uint64(span.Checksums >> 32)
-		if decoded == 0 || decoded > BlockSize || span.Stored != decoded || span.Skip > decoded || span.Length > decoded-span.Skip {
+		size := uint64(span.Checksums >> 32)
+		if size == 0 || size > BlockSize || span.Stored != size || span.Skip > size || span.Length > size-span.Skip {
 			return nil, ErrCorrupt
 		}
 		parts, err := v.physicalReadView(span.Location, span.Stored)
@@ -397,108 +389,41 @@ func (v *Volume) spanReadView(span dataSpan, offset, length uint64) ([]ReadSegme
 		}
 		return sliceReadSegments(parts, span.Skip+offset, length), nil
 	}
-	if offset > ^uint64(0)-span.Skip {
+	if span.Skip > span.Stored || span.Length > span.Stored-span.Skip {
 		return nil, ErrCorrupt
-	}
-	if span.Codec == Raw && (span.Skip > span.Stored || span.Length > span.Stored-span.Skip) {
-		return nil, ErrCorrupt
-	}
-	var chunks uint64
-	if span.Codec != Raw {
-		if span.Stored < 8 {
-			return nil, ErrCorrupt
-		}
-		var header [8]byte
-		if err := v.readBytes(header[:], span.Location); err != nil {
-			return nil, err
-		}
-		chunks = diskOrder.Uint64(header[:])
-		if chunks == 0 || chunks > (span.Stored-8)/32 {
-			return nil, ErrCorrupt
-		}
 	}
 	var out []ReadSegment
 	for position := span.Skip + offset; length > 0; {
 		index, within := position/BlockSize, position%BlockSize
-		var parts []ReadSegment
-		if span.Codec == Raw {
-			if index > span.Stored/BlockSize || index*BlockSize >= span.Stored {
-				return nil, ErrCorrupt
-			}
-			n := min(uint64(BlockSize), span.Stored-index*BlockSize)
-			var err error
-			parts, err = v.physicalReadView(span.Location+index*BlockSize, n)
-			if err != nil {
-				return nil, err
-			}
-			crc := span.CRC
-			if span.Checksums != 0 {
-				if span.Checksums > v.limit || index > (v.limit-span.Checksums)/4 || 4 > v.limit-span.Checksums-index*4 {
-					return nil, ErrCorrupt
-				}
-				var raw [4]byte
-				if err = v.readBytes(raw[:], span.Checksums+index*4); err != nil {
-					return nil, err
-				}
-				crc = diskOrder.Uint32(raw[:])
-			}
-			if readSegmentsCRC(parts) != crc {
-				return nil, ErrCorrupt
-			}
-		} else {
-			if index >= chunks {
-				return nil, ErrCorrupt
-			}
-			var entry [32]byte
-			if err := v.readBytes(entry[:], span.Location+8+index*32); err != nil {
-				return nil, err
-			}
-			off, n, decoded := diskOrder.Uint64(entry[:]), diskOrder.Uint32(entry[8:]), diskOrder.Uint32(entry[12:])
-			if off < 8+chunks*32 || off > span.Stored || uint64(n) > span.Stored-off || decoded > BlockSize || n > BlockSize {
-				return nil, ErrCorrupt
-			}
-			if Compression(entry[24]) == Raw {
-				if n != decoded {
-					return nil, ErrCorrupt
-				}
-				var err error
-				parts, err = v.physicalReadView(span.Location+off, uint64(n))
-				if err != nil {
-					return nil, err
-				}
-				crc := readSegmentsCRC(parts)
-				if crc != diskOrder.Uint32(entry[20:]) || crc != diskOrder.Uint32(entry[16:]) {
-					return nil, ErrCorrupt
-				}
-			} else {
-				encoded := make([]byte, n)
-				if err := v.readBytes(encoded, span.Location+off); err != nil {
-					return nil, err
-				}
-				if checksum(encoded) != diskOrder.Uint32(entry[20:]) {
-					return nil, ErrCorrupt
-				}
-				raw, err := decompressBlock(Compression(entry[24]), encoded, decoded)
-				if err != nil {
-					return nil, err
-				}
-				if checksum(raw) != diskOrder.Uint32(entry[16:]) {
-					return nil, ErrCorrupt
-				}
-				parts = []ReadSegment{{Data: raw, Length: uint64(len(raw))}}
-			}
-		}
-		var size uint64
-		for _, p := range parts {
-			size += p.Length
-		}
-		if within >= size {
+		if index > span.Stored/BlockSize || index*BlockSize >= span.Stored {
 			return nil, ErrCorrupt
 		}
-		n := min(length, size-within)
-		out = append(out, sliceReadSegments(parts, within, n)...)
-		position += n
-		length -= n
+		n := min(uint64(BlockSize), span.Stored-index*BlockSize)
+		parts, err := v.physicalReadView(span.Location+index*BlockSize, n)
+		if err != nil {
+			return nil, err
+		}
+		crc := span.CRC
+		if span.Checksums != 0 {
+			if span.Checksums > v.limit || index > (v.limit-span.Checksums)/4 || 4 > v.limit-span.Checksums-index*4 {
+				return nil, ErrCorrupt
+			}
+			var raw [4]byte
+			if err = v.readBytes(raw[:], span.Checksums+index*4); err != nil {
+				return nil, err
+			}
+			crc = diskOrder.Uint32(raw[:])
+		}
+		if readSegmentsCRC(parts) != crc {
+			return nil, ErrCorrupt
+		}
+		if within >= n {
+			return nil, ErrCorrupt
+		}
+		used := min(length, n-within)
+		out = append(out, sliceReadSegments(parts, within, used)...)
+		position += used
+		length -= used
 	}
 	return out, nil
 }

@@ -134,7 +134,7 @@ func (s *Server) dialPeer(ctx context.Context, address string, expected client.I
 	s.mu.RUnlock()
 	headers := http.Header{"Authorization": []string{"Basic " + base64.StdEncoding.EncodeToString([]byte("node-"+node.String()+":"+token))}}
 	headers.Set(compatibilityHeader, profileHeader(s.protocolVersion()))
-	dialer := websocket.Dialer{Subprotocols: []string{"stqr.v2", "stqr.v1"}, HandshakeTimeout: 10 * time.Second, EnableCompression: false}
+	dialer := websocket.Dialer{Subprotocols: []string{"stqr.v2", "stqr.v1"}, HandshakeTimeout: 10 * time.Second}
 	lifetime, cancel := context.WithCancel(s.ctx)
 	memory := &wsSession{server: s, ctx: lifetime, done: make(chan struct{}), responses: make(chan []byte, sendQueueCapacity)}
 	baseline, available := memory.reserveControlMemory(16 << 10)

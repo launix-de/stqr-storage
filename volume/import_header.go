@@ -23,7 +23,7 @@ func (v *Volume) objectImportedAt(ptr uint64) (bool, error) {
 	n := uint64(diskOrder.Uint32(head[:]))
 	count := uint64(diskOrder.Uint32(head[28:]))
 	segmented := head[25]&2 != 0
-	if string(head[4:8]) != "OBJ2" || n < objectHeader || n > v.sb.Identity.Size-ptr || !Compression(head[24]).valid() {
+	if string(head[4:8]) != "OBJ2" || n < objectHeader || n > v.sb.Identity.Size-ptr || head[24] != 0 {
 		return false, ErrCorrupt
 	}
 	if segmented && n != objectHeader+24 || !segmented && n != objectHeader+count*spanBytes {

@@ -7,7 +7,7 @@ package volume
 // nodes. Roots/WAL scratch are already excluded by AdmissionFreePhysical. Raw
 // payload has no page rounding charge: every tail byte remains on the free tree.
 // Repeated updates, retained requests per object and APPEND slack are separate
-// workload costs; compression savings are deliberately not assumed.
+// workload costs; payload bytes are accounted without reduction.
 func EstimatePutOverheadPPM(size uint64) (uint32, error) {
 	if size == 0 || size > MaxBufferedRead {
 		return 0, ErrRange

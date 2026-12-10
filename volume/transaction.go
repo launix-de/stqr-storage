@@ -32,7 +32,7 @@ type transaction struct {
 	sb                               Superblock
 	pages                            map[uint64][]byte
 	spilled                          map[uint64]int64
-	spool                            *encodedSpool
+	spool                            *spillSpool
 	acceptedPages                    *dirtyStore
 	busy, pending, retired           []allocation
 	reusable                         allocation

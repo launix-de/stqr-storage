@@ -50,7 +50,7 @@ func runSSHRecoveryFence(t *testing.T, f sshRecoveryFixture) {
 		t.Fatal(err)
 	}
 	remoteID, _ := parseID(f.remote.Node.ID)
-	plan, err := planRangeMove(before, moving, client.ID(remoteID), volume.ID(f.remoteVolume), uint8(volume.HDD), volume.Raw, 2<<20)
+	plan, err := planRangeMove(before, moving, client.ID(remoteID), volume.ID(f.remoteVolume), uint8(volume.HDD), 2<<20)
 	if err != nil {
 		t.Fatal(err)
 	}

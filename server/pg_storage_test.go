@@ -64,19 +64,18 @@ func awaitPGVersion(t *testing.T, s *Server, id volume.ID, version uint64) {
 			return
 		}
 		// These fixtures deliberately disable the range scheduler so they
-		// can select relocation plans. Codec changes now belong to that same
-		// PG path, rather than a global admin bulk-copy callback.
+		// can select relocation plans and advance policy revisions.
 		if s.scopes != nil {
 			for _, d := range s.bucketSnapshots() {
 				if d.Policy.PlacementGroup != id.String() {
 					continue
 				}
-				if p, ok := s.scopes.planPGReplicaCodec(d); ok {
+				if p, ok := s.scopes.planPGPolicyUpdate(d); ok {
 					ctx, cancel := context.WithTimeout(s.ctx, time.Second)
 					err := s.scopes.move(ctx, p)
 					cancel()
 					if err != nil && statusOf(err) != 503 {
-						t.Fatal("PG codec step", err)
+						t.Fatal("PG policy step", err)
 					}
 				}
 			}
@@ -94,6 +93,7 @@ func awaitPGVersion(t *testing.T, s *Server, id volume.ID, version uint64) {
 func TestCentralPGUpdatesAllBucketsPreservesQuotaAndPayload(t *testing.T) {
 	s := testServer(t)
 	addTestVolume(t, s, "data", "hdd", 8<<20)
+	addTestVolume(t, s, "fast", "ssd", 8<<20)
 	group := volume.ID(client.NewRequestID())
 	storage := storagePolicy(DefaultBucketPolicy())
 	mask := PlacementMask{NodeSelection: "all", Storage: &storage}
@@ -112,12 +112,12 @@ func TestCentralPGUpdatesAllBucketsPreservesQuotaAndPayload(t *testing.T) {
 		}
 		versions[b.ID().String()] = info
 	}
-	storage.Compression = "gzip"
+	storage.StorageStrategy = "ssd"
 	centralPGRequest(t, s, group, 1, mask)
 	awaitPGVersion(t, s, group, 2)
 	for i, b := range buckets {
 		d := b.Describe()
-		if d.DesiredPolicy != nil || d.Policy.Compression != "gzip" || d.Policy.PlacementMaskVersion != 2 || d.Policy.Limits.Absolute != uint64(1<<20+i) {
+		if d.DesiredPolicy != nil || d.Policy.PlacementMaskVersion != 2 || d.Policy.Limits.Absolute != uint64(1<<20+i) {
 			t.Fatalf("bucket did not inherit policy or lost quota: %+v", d)
 		}
 		data, info, err := b.Get(context.Background(), actor, volume.ObjectID{1})
@@ -145,12 +145,12 @@ func TestPGStorageMigrationPreservesLegacyContracts(t *testing.T) {
 	// Model an old persisted catalog with no PG policy and two shared contracts.
 	s.buckets.upgrading = true
 	ids := []volume.ID{}
-	for i, codec := range []string{"gzip", "gzip", "raw"} {
+	for i, strategy := range []string{"hdd", "hdd", "ssd"} {
 		b := newTestBucket(t, fmt.Sprintf("old-%d", i))
 		d := b.Describe()
 		d.Policy.PlacementGroup = ""
 		d.Policy.PlacementMaskVersion = 0
-		d.Policy.Compression = codec
+		d.Policy.StorageStrategy = strategy
 		saved, err := s.buckets.Save(d, 0)
 		if err != nil {
 			t.Fatal(err)
@@ -183,15 +183,15 @@ func TestPGStorageMigrationPreservesLegacyContracts(t *testing.T) {
 		}
 		p := b.Describe().Policy
 		groups = append(groups, p.PlacementGroup)
-		want := "gzip"
+		want := "hdd"
 		if i == 2 {
-			want = "raw"
+			want = "ssd"
 		}
-		if p.Compression != want {
+		if p.StorageStrategy != want {
 			t.Fatal("legacy storage contract changed")
 		}
 	}
-	if groups[0] != groups[1] || groups[0] == groups[2] || groups[2] != defaultPlacementGroup.String() {
+	if groups[0] != groups[1] || groups[0] == groups[2] || groups[2] == defaultPlacementGroup.String() {
 		t.Fatal("legacy contracts were not centrally shared", groups)
 	}
 	if err := reopened.validatePGProjections(); err != nil {
@@ -236,6 +236,7 @@ func TestCentralPGClusterChangeUsesCommittedSharedPolicy(t *testing.T) {
 	source, target := startAutomaticDaemonPair(t)
 	for _, node := range []*daemonTestNode{source, target} {
 		addTestVolume(t, node.node, "data", "hdd", 8<<20)
+		addTestVolume(t, node.node, "fast", "ssd", 8<<20)
 	}
 	s := source.node
 	group := volume.ID(client.NewRequestID())
@@ -247,7 +248,7 @@ func TestCentralPGClusterChangeUsesCommittedSharedPolicy(t *testing.T) {
 		b := centralBucket(t, s, group, fmt.Sprintf("cluster-customer-%d", i), 2<<20)
 		ids = append(ids, b.ID())
 	}
-	storage.Compression = "lz4"
+	storage.StorageStrategy = "ssd"
 	centralPGRequest(t, s, group, 1, mask)
 	awaitPGVersion(t, s, group, 2)
 	deadline := time.Now().Add(10 * time.Second)
@@ -260,7 +261,7 @@ func TestCentralPGClusterChangeUsesCommittedSharedPolicy(t *testing.T) {
 			}
 			for _, id := range ids {
 				b, err := node.Bucket(id)
-				if err != nil || b.Describe().Policy.Compression != "lz4" || b.Describe().DesiredPolicy != nil {
+				if err != nil || b.Describe().DesiredPolicy != nil {
 					ready = false
 					break
 				}
@@ -326,7 +327,7 @@ func TestCentralPGThousandBucketFanoutUsesOneCatalogCommit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	storage.Compression = "gzip"
+	storage.StorageStrategy = "ssd"
 	centralPGRequest(t, preview, group, 1, mask)
 	after := preview.system.Stats().Generation
 	if after-before > uint64(len(descriptions)+8) {
@@ -335,7 +336,7 @@ func TestCentralPGThousandBucketFanoutUsesOneCatalogCommit(t *testing.T) {
 	for i, d := range descriptions {
 		b, _ := preview.Bucket(mustBucketID(d.ID))
 		next := b.Describe()
-		if next.DesiredPolicy == nil || next.DesiredPolicy.Compression != "gzip" || next.Policy.Limits.Absolute != uint64(1<<20+i) {
+		if next.DesiredPolicy == nil || next.Policy.Limits.Absolute != uint64(1<<20+i) {
 			t.Fatal("incomplete central fanout", d.Name)
 		}
 	}

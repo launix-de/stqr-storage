@@ -137,7 +137,7 @@ func TestAcceptedPhysicalAdmissionAndReconstruction(t *testing.T) {
 		t.Fatalf("accepted reconstruction %+v != %+v %v", rebuilt, after, err)
 	}
 }
-func TestPhysicalAccountingTinySparseCompressedAndIndexSplits(t *testing.T) {
+func TestPhysicalAccountingTinySparseAndIndexSplits(t *testing.T) {
 	v, err := New("accounting", 16<<20, RAM)
 	if err != nil {
 		t.Fatal(err)
@@ -151,9 +151,6 @@ func TestPhysicalAccountingTinySparseCompressedAndIndexSplits(t *testing.T) {
 	for i := 0; i < 160; i++ {
 		k := Key{Bucket: testID(uint64(i%3 + 1)), Object: ObjectID{byte(i)}}
 		opt := Options{RequestID: ID{byte(i), 1}}
-		if i%3 == 0 {
-			opt.Compression = Codec(Gzip)
-		}
 		if _, err := h.Put(k, bytes.Repeat([]byte{1}, i), opt); err != nil {
 			t.Fatal(i, err)
 		}
@@ -224,7 +221,7 @@ func TestImportShadowMarkersSurviveSnapshotAndAccountingRebuild(t *testing.T) {
 	imported.Bucket = testID(1)
 	ordinary.Bucket = testID(2)
 	h, _ := v.Open(true)
-	err = h.Restore(imported, Info{Length: 3, Compression: Raw}, func(yield func(uint64, io.Reader, uint64) error) error {
+	err = h.Restore(imported, Info{Length: 3}, func(yield func(uint64, io.Reader, uint64) error) error {
 		return yield(0, bytes.NewReader([]byte("abc")), 3)
 	}, Options{ImportShadow: true, RequestID: testID(1)})
 	if err != nil {
@@ -249,7 +246,7 @@ func TestImportShadowMarkersSurviveSnapshotAndAccountingRebuild(t *testing.T) {
 	if err = target.SetAdmission(func(_ StorageChange) (uint64, error) { return 0, nil }); err != nil {
 		t.Fatal(err)
 	}
-	if err = target.Import(bytes.NewReader(exported.Bytes()), nil); err != nil {
+	if err = target.Import(bytes.NewReader(exported.Bytes())); err != nil {
 		t.Fatal(err)
 	}
 	h, _ = target.Open(false)

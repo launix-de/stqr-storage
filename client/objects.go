@@ -55,7 +55,6 @@ type ObjectInfo struct {
 	PayloadDigest *[32]byte
 	Flags         uint32
 	RuntimeID     ID
-	Compression   uint8
 	LayoutVersion uint16
 }
 type AppendResult struct {

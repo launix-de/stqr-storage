@@ -32,15 +32,16 @@ type formatManifest struct {
 	Cases  []formatCase
 }
 type formatCase struct {
-	Kind, Bucket, Name, Codec, SHA256 string
-	Size                              uint64
-	Quota                             uint64
-	Object                            client.ObjectID
-	File                              client.FSInfo
-	Device                            nbd.Metadata
-	S3                                client.S3Object
-	Request                           client.RequestID
-	Append                            client.AppendResult
+	Kind, Bucket, Name, SHA256 string
+	DeprecatedCodec            string `json:"Codec,omitempty"`
+	Size                       uint64
+	Quota                      uint64
+	Object                     client.ObjectID
+	File                       client.FSInfo
+	Device                     nbd.Metadata
+	S3                         client.S3Object
+	Request                    client.RequestID
+	Append                     client.AppendResult
 }
 
 func formatHash(data []byte) string { sum := sha256.Sum256(data); return hex.EncodeToString(sum[:]) }
@@ -158,7 +159,10 @@ func TestFormatCompatibilityFixture(t *testing.T) {
 		t.Fatal("unsupported or empty checkpoint manifest")
 	}
 	for _, c := range m.Cases {
-		t.Run(c.Kind+"/"+c.Codec+"/"+c.Name, func(t *testing.T) { verifyFormatCase(t, ctx, c, dial) })
+		if c.DeprecatedCodec != "" && c.DeprecatedCodec != "raw" {
+			t.Fatalf("unsupported historical fixture codec %q", c.DeprecatedCodec)
+		}
+		t.Run(c.Kind+"/"+c.Name, func(t *testing.T) { verifyFormatCase(t, ctx, c, dial) })
 	}
 	if t.Failed() {
 		return
@@ -190,7 +194,7 @@ func TestFormatCompatibilityFixture(t *testing.T) {
 			t.Fatal(err)
 		}
 		d := b.Describe()
-		if d.Policy.Compression != c.Codec || d.Policy.StorageStrategy != "hdd" {
+		if d.Policy.StorageStrategy != "hdd" {
 			t.Fatalf("bucket policy changed: %+v", d.Policy)
 		}
 		if c.Quota > 0 && (d.Policy.Limits.Unlimited || d.Policy.Limits.Absolute != c.Quota) {
@@ -211,9 +215,8 @@ func TestFormatCompatibilityFixture(t *testing.T) {
 func seedFormatFixture(t *testing.T, ctx context.Context, s *Server, dial func(string) *client.Client) formatManifest {
 	t.Helper()
 	m := formatManifest{Schema: 1}
-	create := func(name, codec string) string {
+	create := func(name string) string {
 		draft := newTestBucket(t, name)
-		draft.description.Policy.Compression = codec
 		if name == "compat-objects-raw" {
 			draft.description.Policy.Limits.Unlimited = false
 			draft.description.Policy.Limits.Absolute = 16 << 20
@@ -224,29 +227,29 @@ func seedFormatFixture(t *testing.T, ctx context.Context, s *Server, dial func(s
 		}
 		return draft.ID().String()
 	}
-	for _, codec := range []string{"raw", "gzip", "lz4", "xz"} {
-		bucket := create("compat-objects-"+codec, codec)
+	for _, kind := range []string{"raw"} {
+		bucket := create("compat-objects-" + kind)
 		c := dial(bucket)
 		payload := formatPattern((1 << 20) + 733)
 		oid := client.ObjectID{1}
 		if _, err := c.Put(ctx, oid, payload, client.PutOptions{}); err != nil {
 			t.Fatal(err)
 		}
-		m.Cases = append(m.Cases, formatCase{Kind: "object", Bucket: bucket, Codec: codec, Name: "large", Object: oid, Size: uint64(len(payload)), SHA256: formatHash(payload)})
+		m.Cases = append(m.Cases, formatCase{Kind: "object", Bucket: bucket, Name: "large", Object: oid, Size: uint64(len(payload)), SHA256: formatHash(payload)})
 		oid = client.ObjectID{2}
 		sparse := make([]byte, (2<<20)+9)
 		copy(sparse[len(sparse)-4:], []byte("tail"))
 		if _, err := c.PutRange(ctx, oid, uint64(len(sparse)-4), []byte("tail"), client.PutOptions{}); err != nil {
 			t.Fatal(err)
 		}
-		m.Cases = append(m.Cases, formatCase{Kind: "object", Bucket: bucket, Codec: codec, Name: "sparse", Object: oid, Size: uint64(len(sparse)), SHA256: formatHash(sparse)})
+		m.Cases = append(m.Cases, formatCase{Kind: "object", Bucket: bucket, Name: "sparse", Object: oid, Size: uint64(len(sparse)), SHA256: formatHash(sparse)})
 		oid = client.ObjectID{3}
 		request := client.NewRequestID()
 		result, err := c.Append(ctx, oid, []byte("journal-record"), client.AppendOptions{RequestID: request})
 		if err != nil {
 			t.Fatal(err)
 		}
-		m.Cases = append(m.Cases, formatCase{Kind: "append", Bucket: bucket, Codec: codec, Name: "retry", Object: oid, Size: 14, SHA256: formatHash([]byte("journal-record")), Request: request, Append: result})
+		m.Cases = append(m.Cases, formatCase{Kind: "append", Bucket: bucket, Name: "retry", Object: oid, Size: 14, SHA256: formatHash([]byte("journal-record")), Request: request, Append: result})
 		oid = client.ObjectID{4}
 		if _, err := c.Put(ctx, oid, []byte("deleted"), client.PutOptions{}); err != nil {
 			t.Fatal(err)
@@ -254,7 +257,7 @@ func seedFormatFixture(t *testing.T, ctx context.Context, s *Server, dial func(s
 		if err := c.Delete(ctx, oid, client.DeleteOptions{}); err != nil {
 			t.Fatal(err)
 		}
-		m.Cases = append(m.Cases, formatCase{Kind: "deleted", Bucket: bucket, Codec: codec, Name: "tombstone", Object: oid})
+		m.Cases = append(m.Cases, formatCase{Kind: "deleted", Bucket: bucket, Name: "tombstone", Object: oid})
 		// Exercise retained native tombstones independently of cooperative
 		// WebSocket deletion, which intentionally releases historical results.
 		oid = client.ObjectID{5}
@@ -269,8 +272,8 @@ func seedFormatFixture(t *testing.T, ctx context.Context, s *Server, dial func(s
 		if err := b.Delete(ctx, quotaPrincipal(t, s), volume.ObjectID(oid), volume.Options{RequestID: volume.ID(retained)}); err != nil {
 			t.Fatal(err)
 		}
-		m.Cases = append(m.Cases, formatCase{Kind: "deleted", Bucket: bucket, Codec: codec, Name: "retained-tombstone", Object: oid, Request: retained})
-		if codec == "raw" {
+		m.Cases = append(m.Cases, formatCase{Kind: "deleted", Bucket: bucket, Name: "retained-tombstone", Object: oid, Request: retained})
+		if kind == "raw" {
 			for i := range m.Cases {
 				if m.Cases[i].Bucket == bucket {
 					m.Cases[i].Quota = 16 << 20
@@ -282,7 +285,7 @@ func seedFormatFixture(t *testing.T, ctx context.Context, s *Server, dial func(s
 		}
 		c.Close()
 	}
-	bucket := create("compat-filesystem", "gzip")
+	bucket := create("compat-filesystem")
 	c := dial(bucket)
 	f, err := client.OpenFilesystem(ctx, c, client.FSOptions{Create: true, Mode: 0750, UID: 42, GID: 43})
 	if err != nil {
@@ -315,18 +318,18 @@ func seedFormatFixture(t *testing.T, ctx context.Context, s *Server, dial func(s
 		if err != nil {
 			t.Fatal(err)
 		}
-		m.Cases = append(m.Cases, formatCase{Kind: "file", Bucket: bucket, Codec: "gzip", Name: name, File: info, Size: uint64(len(payload)), SHA256: formatHash(payload)})
+		m.Cases = append(m.Cases, formatCase{Kind: "file", Bucket: bucket, Name: name, File: info, Size: uint64(len(payload)), SHA256: formatHash(payload)})
 	}
 	link, err := f.Symlink(ctx, client.FilesystemRootID(), "symlink", "small", 42, 43)
 	if err != nil {
 		t.Fatal(err)
 	}
-	m.Cases = append(m.Cases, formatCase{Kind: "symlink", Bucket: bucket, Codec: "gzip", Name: "symlink", File: link, SHA256: formatHash([]byte("small")), Size: 5})
+	m.Cases = append(m.Cases, formatCase{Kind: "symlink", Bucket: bucket, Name: "symlink", File: link, SHA256: formatHash([]byte("small")), Size: 5})
 	if err := c.Sync(ctx); err != nil {
 		t.Fatal(err)
 	}
 	c.Close()
-	bucket = create("compat-block", "raw")
+	bucket = create("compat-block")
 	c = dial(bucket)
 	catalog := nbd.NewCatalog(c)
 	device, err := catalog.Create(ctx, nbd.Metadata{Name: "disk", Size: 4 << 20, Serial: "compat-serial"})
@@ -343,8 +346,8 @@ func seedFormatFixture(t *testing.T, ctx context.Context, s *Server, dial func(s
 		t.Fatal(err)
 	}
 	c.Close()
-	m.Cases = append(m.Cases, formatCase{Kind: "block", Bucket: bucket, Codec: "raw", Name: "disk", Device: device, Size: uint64(len(block)), SHA256: formatHash(block)})
-	bucket = create("compat-s3", "lz4")
+	m.Cases = append(m.Cases, formatCase{Kind: "block", Bucket: bucket, Name: "disk", Device: device, Size: uint64(len(block)), SHA256: formatHash(block)})
+	bucket = create("compat-s3")
 	c = dial(bucket)
 	s3 := client.NewS3(c)
 	for _, key := range []string{"folder/text.txt", "large.bin"} {
@@ -356,7 +359,7 @@ func seedFormatFixture(t *testing.T, ctx context.Context, s *Server, dial func(s
 		if err != nil {
 			t.Fatal(err)
 		}
-		m.Cases = append(m.Cases, formatCase{Kind: "s3", Bucket: bucket, Codec: "lz4", Name: key, S3: object, Size: uint64(len(payload)), SHA256: formatHash(payload)})
+		m.Cases = append(m.Cases, formatCase{Kind: "s3", Bucket: bucket, Name: key, S3: object, Size: uint64(len(payload)), SHA256: formatHash(payload)})
 	}
 	if err := c.Sync(ctx); err != nil {
 		t.Fatal(err)
@@ -375,7 +378,7 @@ func verifyFormatCase(t *testing.T, ctx context.Context, want formatCase, dial f
 	case "object", "append":
 		if want.Kind == "append" {
 			result, e := c.Append(ctx, want.Object, []byte("journal-record"), client.AppendOptions{RequestID: want.Request})
-			if e != nil || result.StartOffset != want.Append.StartOffset || result.Length != want.Append.Length || result.Compression != want.Append.Compression || result.Flags != want.Append.Flags || result.RuntimeID != want.Append.RuntimeID || result.LayoutVersion != volume.FormatVersion {
+			if e != nil || result.StartOffset != want.Append.StartOffset || result.Length != want.Append.Length || result.Flags != want.Append.Flags || result.RuntimeID != want.Append.RuntimeID || result.LayoutVersion != volume.FormatVersion {
 				t.Fatal("retained APPEND result", result, e)
 			}
 		}

@@ -50,33 +50,3 @@ func TestNativeImportReaderAtSparseLogicalOffsets(t *testing.T) {
 		t.Fatal(n, dst, err)
 	}
 }
-func TestNativeImportEncodedReaderAtClippedExtent(t *testing.T) {
-	for _, codec := range []Compression{Raw, Gzip, LZ4, XZ} {
-		t.Run(codec.String(), func(t *testing.T) {
-			v, _ := memoryVolume(t, 16<<20)
-			r, err := v.BeginImport(testKey(1191), Info{Length: 20000, Compression: codec}, Options{}, nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer r.Abort()
-			raw := bytes.Repeat([]byte("abcd"), 2500)
-			data, err := compressBlock(codec, raw)
-			if err != nil {
-				t.Fatal(err)
-			}
-			c := EncodedChunk{Offset: 1000, Length: 13, DecodedLength: uint32(len(raw)), Skip: 4, Codec: codec, Data: data, RawCRC: checksum(raw), EncodedCRC: checksum(data)}
-			if err = r.AddEncoded(c); err != nil {
-				t.Fatal(err)
-			}
-			if err = r.Seal(); err != nil {
-				t.Fatal(err)
-			}
-			got := make([]byte, 25)
-			n, err := r.ReadAt(got, 995)
-			want := append(append(make([]byte, 5), raw[4:17]...), make([]byte, 7)...)
-			if err != nil || n != len(want) || !bytes.Equal(got, want) {
-				t.Fatal(n, got, want, err)
-			}
-		})
-	}
-}

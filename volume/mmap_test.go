@@ -71,42 +71,6 @@ func TestReadViewSparseRAMAndOwnedCompatibility(t *testing.T) {
 	}
 }
 
-func TestReadViewCompressionAndDirectRawChunks(t *testing.T) {
-	for _, codec := range []Compression{Raw, Gzip, LZ4, XZ} {
-		t.Run(codec.String(), func(t *testing.T) {
-			v, _ := memoryVolume(t, 12<<20)
-			key := testKey(1)
-			want := bytes.Repeat([]byte("compressed and sparse views"), 50000)
-			if _, err := testPut(v, key, want, Options{Compression: Codec(codec)}); err != nil {
-				t.Fatal(err)
-			}
-			h, err := v.Open(false)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if got := readViewBytes(t, h, key, 17, uint64(len(want))); !bytes.Equal(got, want[17:]) {
-				t.Fatal("compressed range differs")
-			}
-			h.Close()
-			if codec != Raw {
-				change := []byte("replacement")
-				if _, err := testPutRange(v, key, 31, change, Options{}); err != nil {
-					t.Fatal(err)
-				}
-				copy(want[31:], change)
-				h, err = v.Open(false)
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer h.Close()
-				if got := readViewBytes(t, h, key, 0, uint64(len(want))); !bytes.Equal(got, want) {
-					t.Fatal("direct RAW replacement view differs")
-				}
-			}
-		})
-	}
-}
-
 func TestReadViewCloseWaitsForCallbackAndNoReentry(t *testing.T) {
 	v, _ := memoryVolume(t, 4<<20)
 	key := testKey(1)

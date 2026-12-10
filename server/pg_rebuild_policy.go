@@ -10,11 +10,10 @@ import (
 	"github.com/launix-de/stqr-storage/volume"
 )
 
-const peerPGRebuildCodec uint16 = 0x10a3
+const peerPGPolicyUpdate uint16 = 0x10a3
 
-// Codec changes retain the replica set and modify each copy in place while
-// the primary's range fence excludes writes. Reads remain self describing.
-func (r *rangeManager) planPGReplicaCodec(d BucketDescription) (rangePlan, bool) {
+// A policy revision can retain an already valid replica set.
+func (r *rangeManager) planPGPolicyUpdate(d BucketDescription) (rangePlan, bool) {
 	if d.DesiredPolicy == nil || !r.server.replicaPolicyInPlace(d) {
 		return rangePlan{}, false
 	}
@@ -46,7 +45,7 @@ func (r *rangeManager) planPGReplicaCodec(d BucketDescription) (rangePlan, bool)
 				continue
 			}
 		}
-		p := rangePlan{Attempt: client.NewRequestID(), Before: before, After: before, Source: r.node, Target: r.node, Volume: pin, Moving: entry, Compression: bucketCodec(*d.DesiredPolicy), CodecOnly: true}
+		p := rangePlan{Attempt: client.NewRequestID(), Before: before, After: before, Source: r.node, Target: r.node, Volume: pin, Moving: entry, PolicyOnly: true}
 		p.After.Entries = []client.RangeEntry{next}
 		if p.validate() == nil {
 			return p, true
@@ -54,7 +53,7 @@ func (r *rangeManager) planPGReplicaCodec(d BucketDescription) (rangePlan, bool)
 	}
 	return rangePlan{}, false
 }
-func (p rangePlan) validatePGCodec() error {
+func (p rangePlan) validatePGPolicyUpdate() error {
 	old := p.Before.Entries[0]
 	if len(old.Locations) < 2 || old.Locations[0].Node != p.Source || p.Target != p.Source || old.Locations[0].Volume != (client.ID{}) && p.Volume != volume.ID(old.Locations[0].Volume) || len(p.After.Entries) != 1 || old.OwnerEpoch == ^uint64(0) {
 		return client.ErrProtocol
@@ -67,7 +66,7 @@ func (p rangePlan) validatePGCodec() error {
 	}
 	return nil
 }
-func (r *rangeManager) movePGCodec(ctx context.Context, p rangePlan) error {
+func (r *rangeManager) movePGPolicyUpdate(ctx context.Context, p rangePlan) error {
 	r.mu.Lock()
 	t := r.txns[p.id()]
 	committed := t.decision != nil
@@ -81,7 +80,7 @@ func (r *rangeManager) movePGCodec(ctx context.Context, p rangePlan) error {
 			return err
 		}
 		for _, node := range members {
-			if _, err = r.pgCall(ctx, node, peerPGRebuildCodec, p.id()); err != nil {
+			if _, err = r.pgCall(ctx, node, peerPGPolicyUpdate, p.id()); err != nil {
 				return err
 			}
 		}
@@ -111,7 +110,10 @@ func (r *rangeManager) movePGCodec(ctx context.Context, p rangePlan) error {
 	r.announce(p, decision)
 	return r.finishPG(ctx, p)
 }
-func (s *Server) applyPGCodec(ctx context.Context, body []byte, actor client.ID) ([]byte, error) {
+
+// A policy-only transition has no object payload work on participants. The
+// coordinator still requires each participant to acknowledge the active round.
+func (s *Server) applyPGPolicyUpdate(_ context.Context, body []byte, actor client.ID) ([]byte, error) {
 	var id [32]byte
 	if json.Unmarshal(body, &id) != nil {
 		return nil, client.ErrProtocol
@@ -134,115 +136,33 @@ func (s *Server) applyPGCodec(ctx context.Context, body []byte, actor client.ID)
 		}
 	}
 	r.mu.Unlock()
-	if !found || !p.CodecOnly || p.Source != actor {
+	if !found || !p.PolicyOnly || p.Source != actor {
 		return nil, ErrBucketForbidden
-	}
-	b, err := s.Bucket(volume.ID(p.Before.Bucket))
-	if err != nil {
-		return nil, err
-	}
-	var stores []*volume.Volume
-	for _, loc := range p.Before.Entries[0].Locations {
-		if loc.Node != r.node {
-			continue
-		}
-		if loc.Volume == (client.ID{}) {
-			for _, v := range b.volumesFor(b.storageDescription()) {
-				if s.volumeAllowedForEntry(p.Before.Bucket, p.Before.Entries[0], v.Identity().VolumeID, s.currentSystem.Load()) {
-					stores = append(stores, v)
-				}
-			}
-		} else {
-			s.mu.RLock()
-			v := s.volumes[loc.Volume.String()]
-			s.mu.RUnlock()
-			if v == nil {
-				return nil, volume.ErrNotFound
-			}
-			stores = append(stores, v.store)
-		}
-	}
-	end, err := s.beginRebuildIO(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer end()
-	for _, store := range stores {
-		generation := store.Stats().Generation
-		var after *volume.ObjectID
-		for {
-			if err = s.waitForUserIO(ctx); err != nil {
-				return nil, err
-			}
-			h, e := store.Open(false)
-			if e != nil {
-				return nil, e
-			}
-			records, e := p.scanObjects(h, after, 128)
-			h.Close()
-			if e != nil {
-				return nil, e
-			}
-			if len(records) == 0 {
-				break
-			}
-			for _, record := range records {
-				if record.Info.Deleted || record.Info.Compression == p.Compression {
-					continue
-				}
-				if err := s.waitForUserIO(ctx); err != nil {
-					return nil, err
-				}
-				s.opMu.Lock()
-				e = s.publishObjectLocally(ctx, store, record.Key, volume.ID{}, func(h *volume.Handle) error {
-					if e := h.RecompressWithOptions(record.Key, p.Compression, volume.Options{Accepted: true}); e != nil {
-						return e
-					}
-					cut, e := h.Generation()
-					generation = max(generation, cut)
-					if e != nil {
-						return &volume.PublicationError{Cause: e}
-					}
-					return nil
-				})
-				s.opMu.Unlock()
-				if e != nil {
-					return nil, e
-				}
-			}
-			next := records[len(records)-1].Key.Object
-			after = &next
-		}
-		// This reply contributes to the coordinator's READY decision. Persist
-		// the complete local conversion cut after releasing node admission and
-		// volume handles; a failed device fence must not return a successful ACK.
-		if err := store.CheckpointThrough(generation); err != nil {
-			return nil, err
-		}
 	}
 	return nil, nil
 }
-func (r *rangeManager) codecFence(bucket volume.ID, object volume.ObjectID) bool {
+
+func (r *rangeManager) policyFence(bucket volume.ID, object volume.ObjectID) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.codecFenceLocked(bucket, object)
+	return r.policyFenceLocked(bucket, object)
 }
 
-func (r *rangeManager) tryCodecFence(bucket volume.ID, object volume.ObjectID) (bool, error) {
+func (r *rangeManager) tryPolicyFence(bucket volume.ID, object volume.ObjectID) (bool, error) {
 	if !r.mu.TryLock() {
 		return false, &rangeSnapshotWait{manager: r}
 	}
 	defer r.mu.Unlock()
-	return r.codecFenceLocked(bucket, object), nil
+	return r.policyFenceLocked(bucket, object), nil
 }
 
-func (r *rangeManager) codecFenceLocked(bucket volume.ID, object volume.ObjectID) bool {
+func (r *rangeManager) policyFenceLocked(bucket volume.ID, object volume.ObjectID) bool {
 	for _, state := range r.pgStates {
 		if state.Active == nil || !state.Active.Started {
 			continue
 		}
 		p := mustDecodePGPlan(state.Active.Round.Plan)
-		if p.CodecOnly && p.Before.Bucket == client.ID(bucket) && p.Source == r.node && p.contains(object) {
+		if p.PolicyOnly && p.Before.Bucket == client.ID(bucket) && p.Source == r.node && p.contains(object) {
 			return true
 		}
 	}

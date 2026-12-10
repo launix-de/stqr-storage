@@ -3,7 +3,7 @@
 #include "../src/core.c"
 #include <assert.h>
 #include <stdio.h>
-static void info_wire(struct buf *b,stqr_u64 n){number(b,n,8);number(b,0,1);number(b,0,4);put(b,(stqr_u8[16]){0},16);number(b,0,1);number(b,1,2);}
+static void info_wire(struct buf *b,stqr_u64 n){number(b,n,8);number(b,0,1);number(b,0,4);put(b,(stqr_u8[16]){0},16);number(b,1,2);}
 static void begin(struct download *s,int trailer,const void *data,size_t n){struct buf b={0};stqr_u8 hash[32];assert(!sq_hash(256,data,n,hash));number(&b,n,8);if(!trailer)put(&b,hash,32);number(&b,0,1);number(&b,0,1);assert(!stream_push(s,13,&b,trailer));drop(&b);}
 static void chunk(struct download *s,const void *data,size_t n){struct buf b={0};number(&b,0,8);number(&b,0,8);blob(&b,data,n);assert(!stream_push(s,5,&b,0));drop(&b);}
 static int end(struct download *s,const void *data,size_t n,int bad,int truncate){struct buf b={0};stqr_u8 hash[32];int e;assert(!sq_hash(256,data,n,hash));hash[0]^=bad;number(&b,n,8);put(&b,hash,truncate?31:32);e=stream_push(s,6,&b,0);drop(&b);return e;}

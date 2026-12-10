@@ -95,7 +95,7 @@ func TestCatchupWritesOnlyChangedPages(t *testing.T) {
 		t.Fatal(err)
 	}
 	before, _ := source.node.routingPatch(b.ID(), oid)
-	plan, err := planRangeMove(before, before.Entries[0], target.node.control.ledger.node, dst.Identity().VolumeID, uint8(volume.HDD), volume.Raw, 3<<20)
+	plan, err := planRangeMove(before, before.Entries[0], target.node.control.ledger.node, dst.Identity().VolumeID, uint8(volume.HDD), 3<<20)
 	if err != nil {
 		t.Fatal(err)
 	}

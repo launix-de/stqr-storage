@@ -96,16 +96,13 @@ func (v *Volume) prepareRawPatch(k Key, op uint8, offset uint64, data, expected 
 	}
 	defer pin.Close()
 	old := pin.object
-	if old.Info.Compression != Raw && op != opAppend {
-		return nil, nil
-	}
 	if objectAliases(old) {
 		return nil, nil
 	}
 	old = cloneObject(old)
 	for i := range old.Spans {
 		span := &old.Spans[i]
-		if span.Direct && span.Codec == Raw && span.Skip == 0 && span.Stored == span.Length && span.Checksums>>32 == span.Stored {
+		if span.Direct && span.Skip == 0 && span.Stored == span.Length && span.Checksums>>32 == span.Stored {
 			span.Direct = false
 			span.Checksums = 0
 		}
@@ -114,9 +111,6 @@ func (v *Volume) prepareRawPatch(k Key, op uint8, offset uint64, data, expected 
 		return v.prepareArenaAppend(pin, k, data, opts, guard, old)
 	}
 
-	if opts.Compression != nil && *opts.Compression != old.Info.Compression {
-		return nil, nil
-	}
 	if offset > old.Info.Length || uint64(len(data)) > old.Info.Length-offset {
 		return nil, nil
 	}
@@ -130,7 +124,7 @@ func (v *Volume) prepareRawPatch(k Key, op uint8, offset uint64, data, expected 
 		if start >= stop {
 			continue
 		}
-		if span.Codec != Raw || span.Direct || start > cursor {
+		if span.Direct || start > cursor {
 			return nil, nil
 		}
 		touched = append(touched, span)
@@ -226,7 +220,7 @@ func (v *Volume) prepareArenaAppend(pin *PinnedRead, k Key, data []byte, opts Op
 		return nil, nil
 	}
 	last := old.Spans[len(old.Spans)-1]
-	if last.Direct || last.Codec != Raw || last.Skip != 0 || last.Stored != last.Length || last.Checksums != 0 || last.Offset+last.Length != old.Info.Length || uint64(len(data)) > last.Capacity-last.Stored || last.Stored+uint64(len(data)) > BlockSize {
+	if last.Direct || last.Skip != 0 || last.Stored != last.Length || last.Checksums != 0 || last.Offset+last.Length != old.Info.Length || uint64(len(data)) > last.Capacity-last.Stored || last.Stored+uint64(len(data)) > BlockSize {
 		return nil, nil
 	}
 	var set stripelock.Set

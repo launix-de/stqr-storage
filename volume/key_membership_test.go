@@ -146,7 +146,7 @@ func TestKeyMembershipImportInvalidatesEmptyProof(t *testing.T) {
 	if dst.MayContainObject(key) {
 		t.Fatal("empty destination not absent")
 	}
-	if err := dst.Import(&snapshot, nil); err != nil {
+	if err := dst.Import(&snapshot); err != nil {
 		t.Fatal(err)
 	}
 	if dst.keyMembership.Load() != nil || !dst.MayContainObject(key) || !dst.MayContainRequest(id) {
@@ -314,7 +314,7 @@ func TestKeyMembershipImportInvalidatesCollector(t *testing.T) {
 	dst, _ := memoryVolume(t, 4<<20)
 	defer dst.Close()
 	err := dst.warmKeyMembership(context.Background(), func() {
-		if err := dst.Import(&stream, nil); err != nil {
+		if err := dst.Import(&stream); err != nil {
 			t.Fatal(err)
 		}
 	})

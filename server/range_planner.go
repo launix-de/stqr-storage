@@ -161,7 +161,7 @@ func (r *rangeManager) planNextGroup(group string, descriptions []BucketDescript
 				continue
 			}
 			if group != "" && group != "*" {
-				if plan, ok := r.planPGReplicaCodec(d); ok {
+				if plan, ok := r.planPGPolicyUpdate(d); ok {
 					return plan, true
 				}
 			}
@@ -236,7 +236,7 @@ func (r *rangeManager) planRequiredRangeMove(d BucketDescription, before client.
 				break
 			}
 			if cost <= destination.free {
-				plan, err := planRangeMove(before, moving, destination.node, volume.ID(destination.volume.ID), destination.volume.Class, bucketCodec(d.Policy), cost)
+				plan, err := planRangeMove(before, moving, destination.node, volume.ID(destination.volume.ID), destination.volume.Class, cost)
 				if err == nil {
 					return plan, true
 				}
@@ -485,7 +485,7 @@ func (r *rangeManager) planRuntimeReset(d BucketDescription) (rangePlan, bool) {
 		destinations, _ := r.destinations(effective)
 		sort.SliceStable(destinations, func(i, j int) bool { return destinations[i].node == r.node && destinations[j].node != r.node })
 		for _, target := range destinations {
-			plan, err := planRangeMove(before, entry, target.node, volume.ID(target.volume.ID), uint8(volume.RAM), bucketCodec(effective.Policy), 0)
+			plan, err := planRangeMove(before, entry, target.node, volume.ID(target.volume.ID), uint8(volume.RAM), 0)
 			if err != nil {
 				continue
 			}

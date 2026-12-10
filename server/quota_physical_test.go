@@ -194,7 +194,7 @@ func testPhysicalQuotaHandoff(t *testing.T, pendingAfterRestart bool) {
 	}
 	before, _ := source.node.routingPatch(b.ID(), volume.ObjectID(object))
 	vid, _ := parseID(targetVolume.VolumeID)
-	plan, err := planRangeMove(before, before.Entries[0], target.node.control.ledger.node, vid, uint8(volume.HDD), volume.Raw, 1<<20)
+	plan, err := planRangeMove(before, before.Entries[0], target.node.control.ledger.node, vid, uint8(volume.HDD), 1<<20)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -359,7 +359,7 @@ func TestDaemonGuaranteedImportCanUseOwnReserve(t *testing.T) {
 		t.Fatal("wrong target reserve", store.Stats())
 	}
 	before, _ := source.node.routingPatch(b.ID(), volume.ObjectID{1})
-	plan, err := planRangeMove(before, before.Entries[0], target.node.control.ledger.node, vid, uint8(volume.HDD), volume.Raw, 2<<20)
+	plan, err := planRangeMove(before, before.Entries[0], target.node.control.ledger.node, vid, uint8(volume.HDD), 2<<20)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -383,7 +383,7 @@ func TestDaemonPhysicalQuotaParallelOwners(t *testing.T) {
 		t.Fatal(err)
 	}
 	vid, _ := parseID(v.VolumeID)
-	plan, err := planRangeMove(before, right, target.node.control.ledger.node, vid, uint8(volume.HDD), volume.Raw, 0)
+	plan, err := planRangeMove(before, right, target.node.control.ledger.node, vid, uint8(volume.HDD), 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -668,7 +668,7 @@ func TestDaemonPhysicalQuotaLocalVolumeHandoffDoesNotChargeShadows(t *testing.T)
 	second := addTestVolume(t, source.node, "second", "hdd", 4<<20)
 	vid, _ := parseID(second.VolumeID)
 	before, _ := source.node.routingPatch(b.ID(), volume.ObjectID{1})
-	plan, err := planRangeMove(before, before.Entries[0], source.node.control.ledger.node, vid, uint8(volume.HDD), volume.Raw, 1<<20)
+	plan, err := planRangeMove(before, before.Entries[0], source.node.control.ledger.node, vid, uint8(volume.HDD), 1<<20)
 	if err != nil {
 		t.Fatal(err)
 	}

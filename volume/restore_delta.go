@@ -34,7 +34,7 @@ func (h *Handle) RestoreDelta(k Key, base [32]byte, info Info, patches []Restore
 // span. It never buffers or recopies the complete base. Only fenced raw import
 // shadows of unchanged logical length accept this trusted operation.
 func (h *Handle) RestoreDeltaSource(k Key, base [32]byte, info Info, source ExtentSource, opts Options) error {
-	if opts.RequestID != (ID{}) || opts.Compression != nil && *opts.Compression != Raw || !opts.ImportShadow || info.Compression != Raw || info.Deleted {
+	if opts.RequestID != (ID{}) || !opts.ImportShadow || info.Deleted {
 		return ErrRange
 	}
 	pin, err := h.PinRead(k, 0, ^uint64(0))
@@ -103,9 +103,6 @@ func (h *Handle) RestoreDeltaSource(k Key, base [32]byte, info Info, source Exte
 			checked.Compare = nil // bytes were checked against this still-valid immutable base.
 			if err = v.precondition(pin.object, checked); err != nil {
 				return err
-			}
-			if reservation.encoded {
-				return ErrRange
 			}
 			tx := v.transaction()
 			tx.admissionTag = opts.AdmissionTag

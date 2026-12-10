@@ -11,8 +11,7 @@ import (
 )
 
 // Truncation retains complete checksum blocks at their existing addresses.
-// Only the clipped final block needs fresh bytes/CRC. All payload validation,
-// decoding and encoding happen before entering the metadata publication phase.
+// Only the clipped final block needs fresh bytes/CRC. All payload validation and checksum work happen before entering the metadata publication phase.
 func (v *Volume) prepareTrunc(k Key, length uint64, opts Options, guard *stripelock.Guard) (*preparedPatch, error) {
 	pin, err := v.PinRead(k, 0, ^uint64(0), guard)
 	if errors.Is(err, ErrNotFound) {
@@ -57,7 +56,7 @@ func (v *Volume) prepareTrunc(k Key, length uint64, opts Options, guard *stripel
 	type rawIdentity struct{ location, stored, checksums uint64 }
 	ends := make(map[rawIdentity]uint64)
 	for _, s := range spans {
-		if s.Codec == Raw && !s.Direct {
+		if !s.Direct {
 			id := rawIdentity{s.Location, s.Stored, s.Checksums}
 			ends[id] = max(ends[id], s.Skip+s.Length)
 		}
@@ -69,10 +68,9 @@ func (v *Volume) prepareTrunc(k Key, length uint64, opts Options, guard *stripel
 	}
 	clipped := make(map[rawIdentity]clippedRaw)
 	var out []dataSpan
-	stage := func(logical uint64, data []byte, codec Compression) (dataSpan, error) {
+	stage := func(logical uint64, data []byte) (dataSpan, error) {
 		stageOpts := opts
 		stageOpts.RequestID = ID{}
-		stageOpts.Compression = Codec(codec)
 		stageOpts.DeferPayloadPreconditions = true
 		stageOpts.forcePayloadAllocation = true
 		r, e := v.BeginPayload(k, PayloadPut, 0, uint64(len(data)), stageOpts, nil, guard)
@@ -97,11 +95,7 @@ func (v *Volume) prepareTrunc(k Key, length uint64, opts Options, guard *stripel
 		return s, nil
 	}
 	for _, s := range spans {
-		if s.Codec != Raw && !s.Direct {
-			out = append(out, s)
-			continue
-		}
-		if s.Codec != Raw || s.Direct {
+		if s.Direct {
 			decoded := s.Stored
 			if s.Direct {
 				decoded = s.Checksums >> 32
@@ -121,7 +115,7 @@ func (v *Volume) prepareTrunc(k Key, length uint64, opts Options, guard *stripel
 			}
 			var next dataSpan
 			if e == nil {
-				next, e = stage(s.Offset, buf, s.Codec)
+				next, e = stage(s.Offset, buf)
 			}
 			if credit != nil {
 				credit.Release()
@@ -195,7 +189,7 @@ func (v *Volume) prepareTrunc(k Key, length uint64, opts Options, guard *stripel
 				// objectReadView verifies the original checksum block, including bytes
 				// outside the retained logical slice, before returning its clipped data.
 				if err == nil {
-					cut.tail, err = stage(0, buf, Raw)
+					cut.tail, err = stage(0, buf)
 				}
 				if credit != nil {
 					credit.Release()

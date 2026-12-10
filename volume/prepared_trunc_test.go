@@ -7,13 +7,13 @@ import (
 )
 
 func TestTruncRetainsCompleteChunksAndPreparesBoundaryOffMutex(t *testing.T) {
-	for _, codec := range []Compression{Raw, Gzip, LZ4, XZ} {
-		t.Run(codec.String(), func(t *testing.T) {
+	for range []int{0} {
+		t.Run("raw", func(t *testing.T) {
 			v, _ := memoryVolume(t, 32<<20)
 			key := testKey(1191)
 			payload := bytes.Repeat([]byte("abcdefgh"), (3*BlockSize+123)/8+1)
 			payload = payload[:3*BlockSize+123]
-			if _, err := testPut(v, key, payload, Options{Compression: Codec(codec)}); err != nil {
+			if _, err := testPut(v, key, payload, Options{}); err != nil {
 				t.Fatal(err)
 			}
 			prior, err := v.PinRead(key, 0, ^uint64(0), nil)
@@ -65,7 +65,7 @@ func TestGrowingTruncNeverReadsOrRewritesAliasedPayload(t *testing.T) {
 	v, _ := memoryVolume(t, 16<<20)
 	key := testKey(1192)
 	data := bytes.Repeat([]byte("x"), 2*BlockSize)
-	if _, err := testPut(v, key, data, Options{Compression: Codec(Gzip)}); err != nil {
+	if _, err := testPut(v, key, data, Options{}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := testPutRange(v, key, 7, []byte("abc"), Options{Accepted: true}); err != nil {

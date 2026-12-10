@@ -51,7 +51,7 @@ func TestDaemonExplicitExclusionMarksLostAndPurgesStaleCopies(t *testing.T) {
 		t.Fatal(err)
 	}
 	vid, _ := parseID(remote.VolumeID)
-	plan, err := planRangeMove(before, moving, target.node.control.ledger.node, vid, uint8(volume.HDD), volume.Raw, 128<<10)
+	plan, err := planRangeMove(before, moving, target.node.control.ledger.node, vid, uint8(volume.HDD), 128<<10)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -273,7 +273,7 @@ func checkExclusionWithSurvivingHandoff(t *testing.T, restartRAMSource bool) {
 		t.Fatal(err)
 	}
 	vid, _ := parseID(v.VolumeID)
-	plan, err := planRangeMove(before, left, b.node.control.ledger.node, vid, uint8(storageClass), volume.Raw, 128<<10)
+	plan, err := planRangeMove(before, left, b.node.control.ledger.node, vid, uint8(storageClass), 128<<10)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -289,7 +289,7 @@ func checkExclusionWithSurvivingHandoff(t *testing.T, restartRAMSource bool) {
 		t.Fatal(err)
 	}
 	thirdID, _ := parseID(thirdVolume.VolumeID)
-	survivingPlan, err := planRangeMove(survivingBefore, quarter, c.node.control.ledger.node, thirdID, uint8(storageClass), volume.Raw, 128<<10)
+	survivingPlan, err := planRangeMove(survivingBefore, quarter, c.node.control.ledger.node, thirdID, uint8(storageClass), 128<<10)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -445,7 +445,7 @@ func TestDaemonExclusionCancelsUncommittedHandoffs(t *testing.T) {
 				t.Fatal(err)
 			}
 			vid, _ := parseID(dst.VolumeID)
-			p, err := planRangeMove(before, moving, target.node.control.ledger.node, vid, uint8(volume.HDD), volume.Raw, 128<<10)
+			p, err := planRangeMove(before, moving, target.node.control.ledger.node, vid, uint8(volume.HDD), 128<<10)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -607,7 +607,7 @@ func TestDaemonForceReplacesUncommittedGlobalRound(t *testing.T) {
 		t.Fatal(err)
 	}
 	vid, _ := parseID(dst.VolumeID)
-	plan, err := planRangeMove(before, left, target.node.control.ledger.node, vid, uint8(volume.HDD), volume.Raw, 128<<10)
+	plan, err := planRangeMove(before, left, target.node.control.ledger.node, vid, uint8(volume.HDD), 128<<10)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -876,7 +876,7 @@ func TestDaemonForceCompletesCommittedDepartureWithoutLosingData(t *testing.T) {
 	}
 	before, _ := source.node.routingPatch(bucket.ID(), volume.ObjectID(object))
 	vid, _ := parseID(dst.VolumeID)
-	plan, err := planRangeMove(before, before.Entries[0], target.node.control.ledger.node, vid, uint8(volume.HDD), volume.Raw, 128<<10)
+	plan, err := planRangeMove(before, before.Entries[0], target.node.control.ledger.node, vid, uint8(volume.HDD), 128<<10)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1013,7 +1013,7 @@ func TestDaemonForcePreservesEarlierForceCommit(t *testing.T) {
 				t.Fatal(err)
 			}
 			vid, _ := parseID(dst.VolumeID)
-			plan, err := planRangeMove(before, left, b.node.control.ledger.node, vid, uint8(volume.HDD), volume.Raw, 128<<10)
+			plan, err := planRangeMove(before, left, b.node.control.ledger.node, vid, uint8(volume.HDD), 128<<10)
 			if err != nil {
 				t.Fatal(err)
 			}

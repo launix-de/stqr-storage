@@ -152,22 +152,8 @@ func (s *Server) bucketLifecycleOnce(id volume.ID) error {
 					if r.Key.Bucket != id {
 						continue
 					}
-					if source == target {
-						if !r.Info.Deleted {
-							h, err := source.Open(true)
-							if err != nil {
-								return err
-							}
-							err = h.Recompress(r.Key, bucketCodec(desired))
-							h.Close()
-							if err != nil {
-								return err
-							}
-						}
-					} else {
-						info := r.Info
-						info.Compression = bucketCodec(desired)
-						if err := copyObject(s.ctx, source, target, r.Key, info); err != nil {
+					if source != target {
+						if err := copyObject(s.ctx, source, target, r.Key, r.Info); err != nil {
 							return err
 						}
 					}

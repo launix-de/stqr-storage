@@ -110,7 +110,7 @@ func TestRangeCleanupBatchesDurableWrites(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	plan, err := planRangeMove(before, moving, target.node.control.ledger.node, dst.Identity().VolumeID, uint8(volume.HDD), volume.Raw, 1<<20)
+	plan, err := planRangeMove(before, moving, target.node.control.ledger.node, dst.Identity().VolumeID, uint8(volume.HDD), 1<<20)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -151,7 +151,7 @@ func TestRangeCleanupReleasesPriorityBetweenPages(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p, err := planRangeMove(before, right, client.ID{2}, volume.ID{5}, uint8(volume.HDD), volume.Raw, 1<<20)
+	p, err := planRangeMove(before, right, client.ID{2}, volume.ID{5}, uint8(volume.HDD), 1<<20)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -222,7 +222,7 @@ func TestNativeStatFSColdQuotaUsesPinnedCounters(t *testing.T) {
 	if !known {
 		t.Fatal("missing placement")
 	}
-	p, err := planRangeMove(before, before.Entries[0], source.node.control.ledger.node, src.Identity().VolumeID, uint8(volume.HDD), volume.Raw, 1<<20)
+	p, err := planRangeMove(before, before.Entries[0], source.node.control.ledger.node, src.Identity().VolumeID, uint8(volume.HDD), 1<<20)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -295,7 +295,7 @@ func TestRangeCleanupAdvancesUnfinishedBucketPurgeBetweenPages(t *testing.T) {
 	before := rangeWireFixture(t).Before
 	before.Bucket = client.ID(moving.ID())
 	before.Entries[0].Locations[0].Volume = client.ID(v.Identity().VolumeID)
-	p, err := planRangeMove(before, before.Entries[0], client.ID{2}, volume.ID{5}, uint8(volume.HDD), volume.Raw, 1<<20)
+	p, err := planRangeMove(before, before.Entries[0], client.ID{2}, volume.ID{5}, uint8(volume.HDD), 1<<20)
 	if err != nil {
 		t.Fatal(err)
 	}

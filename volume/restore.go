@@ -45,7 +45,7 @@ func (v *Volume) restoreCoreLocked(k Key, info Info, source ExtentSource, opts O
 	} else if busy && !havePrepared {
 		return ErrBusy
 	}
-	if !info.Compression.valid() || info.Deleted && info.Length != 0 || opts.Compression != nil && *opts.Compression != info.Compression {
+	if info.Deleted && info.Length != 0 {
 		return ErrRange
 	}
 	old, e := v.loadObject(k)
@@ -151,7 +151,7 @@ func (v *Volume) restoreCoreLocked(k Key, info Info, source ExtentSource, opts O
 	return nil
 }
 func (v *Volume) restoreRequestLocked(x RequestRecord, opts Options) error {
-	if x.ID == (ID{}) || !x.Result.Info.Compression.valid() {
+	if x.ID == (ID{}) {
 		return ErrRange
 	}
 	old, ok, e := v.loadDedupe(x.ID)

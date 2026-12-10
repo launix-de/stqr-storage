@@ -15,7 +15,7 @@ import (
 )
 
 func TestIssue199PendingPGResumesAfterShortRestart(t *testing.T) {
-	for _, change := range []string{"codec", "volume-mask"} {
+	for _, change := range []string{"volume-mask"} {
 		t.Run(change, func(t *testing.T) {
 			node := startDaemonTestNode(t, filepath.Join(t.TempDir(), "node.yaml"), nil, false)
 			s := node.node
@@ -49,9 +49,7 @@ func TestIssue199PendingPGResumesAfterShortRestart(t *testing.T) {
 			if err := objects.Sync(ctx); err != nil {
 				t.Fatal(err)
 			}
-			if change == "codec" {
-				storage.Compression = "gzip"
-			} else {
+			if change == "volume-mask" {
 				destination := second.VolumeID
 				mask.NodeSelection = "list"
 				mask.Nodes = []PlacementNode{{NodeID: s.running.Node.ID, Mode: VolumesWhitelist, Volumes: []string{destination}}}

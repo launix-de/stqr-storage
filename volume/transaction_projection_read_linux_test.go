@@ -135,7 +135,7 @@ func TestTransactionProjectionLocalOverlayPrecedence(t *testing.T) {
 					tx.pages[off] = want
 				}
 			case "spilled":
-				tx.spool = &encodedSpool{}
+				tx.spool = &spillSpool{}
 				if _, err := tx.spool.Write(page); err != nil {
 					t.Fatal(err)
 				}
@@ -271,7 +271,7 @@ func TestTransactionProjectionUnsupportedFallbackAndSpillErrors(t *testing.T) {
 		t.Fatalf("fallback must own one bounded page, got %.0f allocations", allocations)
 	}
 	// A truncated transaction page spool is an error, never the baseline page.
-	tx.spool = &encodedSpool{}
+	tx.spool = &spillSpool{}
 	if _, err := tx.spool.Write(expected[:PageSize/2]); err != nil {
 		t.Fatal(err)
 	}

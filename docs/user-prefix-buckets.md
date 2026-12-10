@@ -24,7 +24,7 @@ interface; existing ACL access to unrelated buckets does not consume this budget
 Replication does not multiply logical usage. COW-inherited objects count in each
 visible namespace, while preservation copies and replica bytes do not constitute
 new logical content. Sparse object length still counts logically. Physical space,
-metadata, compression and other buckets' guaranteed reserves are checked
+metadata and other buckets' guaranteed reserves are checked
 independently, and physical exhaustion can produce 507 below the logical ceiling.
 Deleting namespaces stop consuming the account's logical budget when their
 administrative deletion intent excludes client access; physical/COW cleanup still

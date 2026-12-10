@@ -38,8 +38,7 @@ above and does not itself authorize abort.
 
 Data volume records distinguish prepared, decided, published and aborted writes.
 An abort decision rejects delayed prepares and cannot replace a commit decision.
-Prepared payload is copy-on-write: unchanged encoded extents stay referenced,
-including individual compressed chunks. Small appends/range writes transfer
+Prepared payload is copy-on-write: unchanged extents stay referenced. Small appends/range writes transfer
 and allocate their delta. Metadata and staging consume physical capacity.
 
 Reads continue from the old index during payload staging and peer waits. The
@@ -55,7 +54,7 @@ authority. A replica read requires neither a primary call nor a failure timeout.
 ## Placement and policy changes
 
 The dashboard PG editor accepts a copy count for HDD/SSD or EVERYWHERE within
-the PG node selection. Changing compression or masks preserves the selected
+the PG node selection. Changing storage class or masks preserves the selected
 count. EVERYWHERE encodes zero as the count and disables the count input. The
 editor limits RAM to one copy in count mode until RAM replication is available.
 
@@ -121,9 +120,7 @@ alone does not remove a node from EVERYWHERE: it needs another allowed local
 volume or an explicit policy/membership change.
 
  An offline
-node is never removed because of a timeout. Codec-only changes of an otherwise
-valid set freeze that bucket, rewrite every required copy while preserving
-logical contents/receipts, and activate the new central PG version after ALL confirmation.
+node is never removed because of a timeout. Policy changes of an otherwise valid set activate the new central PG version after the required copies confirm.
 
 Pending data transactions prevent a handoff/control decision from stranding
 their old binding. Logical growth reservations include invisible primary writes.
@@ -157,10 +154,10 @@ remain separate work. Such unfinished transitions stay pending; the server does
 not pick a seemingly newer payload as a new primary or silently discard a required offline copy.
 
 Tests cover torn writes/sync failures in prepare, decision and publication;
-nonblocking reads during staging; sparse and compressed copy-on-write; retained
-request replies; replica add/remove; central codec changes; logical/physical
+nonblocking reads during staging; sparse copy-on-write; retained
+request replies; replica add/remove; central storage-policy changes; logical/physical
 quotas; primary/follower volume drains under concurrent appends; disjoint node-mask
-replacement with compression changes; and both participant restarts before/after
+replacement with policy changes; and both participant restarts before/after
 the handoff decision. An opt-in two-host SSH test also covers remote process
 crash/restart and reads while the primary is offline. Run that test with `STQR_TEST_SSH`,
 `STQR_TEST_LOCAL_IP`, `STQR_TEST_REMOTE_IP` and `STQR_TEST_BINARY` set, then

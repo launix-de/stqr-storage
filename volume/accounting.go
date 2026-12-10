@@ -12,7 +12,7 @@ import (
 
 // BucketStorage measures allocated bytes, including tombstones, retry receipts,
 // append arenas, checksums and an exact deterministic share of shared metadata.
-// Logical counts live payload length once. No sparse or compression estimate is
+// Logical counts live payload length once. No sparse estimate is
 // used in Physical. Fixed volume headers and empty-volume metadata are operating
 // overhead; shared metadata above that baseline is apportioned by record count.
 type BucketStorage struct {

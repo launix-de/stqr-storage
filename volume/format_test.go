@@ -90,6 +90,28 @@ func TestFormatRoundTripAndValidation(t *testing.T) {
 		t.Fatal(e)
 	}
 }
+
+func TestRawRecordKeepsDeprecatedBytesZeroAcrossReopen(t *testing.T) {
+	v, device := memoryVolume(t, 2<<20)
+	key := testKey(7)
+	payload := bytes.Repeat([]byte("old raw volume"), 64)
+	if _, err := testPut(v, key, payload, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	ptr, err := v.lookup(objectKey(key))
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := make([]byte, objectHeader+spanBytes)
+	if err := v.readBytes(record, ptr); err != nil {
+		t.Fatal(err)
+	}
+	if record[24] != 0 || record[objectHeader+60] != 0 {
+		t.Fatal("deprecated record bytes changed")
+	}
+	v = reopen(t, v, device)
+	mustGet(t, v, key, payload)
+}
 func TestFutureFormatIsNotReformatted(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "volume")
 	v, e := New(path, 1<<20, HDD)
@@ -146,9 +168,6 @@ func TestInvalidOperationsLeaveStateUnchanged(t *testing.T) {
 	if _, e := testCAS(v, k, 0, []byte("a"), []byte("long"), Options{}); !errors.Is(e, ErrRange) {
 		t.Fatal(e)
 	}
-	if _, e := testPut(v, k, nil, Options{Compression: Codec(Compression(255))}); !errors.Is(e, ErrRange) {
-		t.Fatal(e)
-	}
 	mustGet(t, v, k, []byte("valid"))
 	if e := v.SetState(State(100)); !errors.Is(e, ErrRange) {
 		t.Fatal(e)
@@ -164,21 +183,6 @@ func TestInvalidOperationsLeaveStateUnchanged(t *testing.T) {
 	}
 	if _, e := testPut(v, k, nil, Options{}); !errors.Is(e, ErrClosed) {
 		t.Fatal(e)
-	}
-}
-func TestDecodeCompressionBounds(t *testing.T) {
-	for _, codec := range []Compression{Raw, Gzip, LZ4, XZ} {
-		raw := bytes.Repeat([]byte{0}, 100)
-		data, e := compressBlock(codec, raw)
-		if e != nil {
-			t.Fatal(e)
-		}
-		if _, e = decompressBlock(codec, data, 1); !errors.Is(e, ErrCorrupt) {
-			t.Fatalf("codec %s accepted wrong length %v", codec, e)
-		}
-		if _, e = decompressBlock(codec, data, BlockSize+1); !errors.Is(e, ErrCorrupt) {
-			t.Fatal(e)
-		}
 	}
 }
 func FuzzTreeNode(f *testing.F) {

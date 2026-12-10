@@ -301,8 +301,8 @@ func (s *Server) pgRebuildPeer(ctx context.Context, m client.Message, actor clie
 		return nil, client.ErrProtocol
 	}
 	r := s.scopes
-	if m.Opcode == peerPGRebuildCodec {
-		return s.applyPGCodec(ctx, m.Body, actor)
+	if m.Opcode == peerPGPolicyUpdate {
+		return s.applyPGPolicyUpdate(ctx, m.Body, actor)
 	}
 	if m.Opcode == peerPGRebuildRanges {
 		var req pgArchiveRequest

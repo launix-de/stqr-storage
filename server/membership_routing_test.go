@@ -481,7 +481,7 @@ func TestMembershipDuplicateAndShadowCopiesKeepOriginalRules(t *testing.T) {
 	}
 	_, err = h.PurgeAccepted(key)
 	if err == nil {
-		err = h.Restore(key, volume.Info{Length: 6, Compression: volume.Raw}, func(yield func(uint64, io.Reader, uint64) error) error {
+		err = h.Restore(key, volume.Info{Length: 6}, func(yield func(uint64, io.Reader, uint64) error) error {
 			return yield(0, bytes.NewReader([]byte("shadow")), 6)
 		}, volume.Options{Accepted: true, ImportShadow: true})
 	}

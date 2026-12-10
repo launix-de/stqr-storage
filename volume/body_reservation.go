@@ -24,7 +24,6 @@ func (v *Volume) BeginBody(k Key, bodyLength, maxPrefix uint64, opts Options, gu
 		return nil, err
 	}
 	original := opts
-	opts.Compression = Codec(Raw)
 	opts.alignedPayload = true
 	r, err := v.BeginPayload(k, PayloadPut, 0, total, opts, nil, guard)
 	if err != nil {
@@ -37,10 +36,6 @@ func (v *Volume) BeginBody(k Key, bodyLength, maxPrefix uint64, opts Options, gu
 	r.payloadStart = r.bodyStart
 	r.length = bodyLength
 	r.opts = original
-	r.codec = Raw
-	if original.Compression != nil {
-		r.codec = *original.Compression
-	}
 	return r, nil
 }
 func (r *PayloadReservation) Length() uint64 { r.mu.Lock(); defer r.mu.Unlock(); return r.length }
@@ -107,9 +102,7 @@ func (r *PayloadReservation) sealBodyLocked() error {
 	return nil
 }
 
-// SetPrefix may be repeated after a failed conditional publication. The body
-// remains encoded once at the same final addresses. A codec change is an explicit
-// retry error; old encoded bytes are never reinterpreted under a new policy.
+// SetPrefix may be repeated after a failed conditional publication.
 func (r *PayloadReservation) SetPrefix(prefix []byte, opts Options) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -119,17 +112,6 @@ func (r *PayloadReservation) SetPrefix(prefix []byte, opts Options) error {
 	if uint64(len(prefix)) > r.prefixLimit {
 		return ErrRange
 	}
-	codec := r.codec
-	if opts.Compression != nil {
-		codec = *opts.Compression
-	}
-	if !codec.valid() {
-		return ErrRange
-	}
-	if r.bodySealed && codec != r.codec {
-		return ErrPrecondition
-	}
-	r.codec = codec
 	if err := r.sealBodyLocked(); err != nil {
 		return err
 	}
@@ -140,7 +122,7 @@ func (r *PayloadReservation) SetPrefix(prefix []byte, opts Options) error {
 	spans := make([]dataSpan, 0, len(r.bodySpans)+1)
 	checksumRegion := r.bodyChecksum
 	if len(prefix) > 0 {
-		span := dataSpan{Location: start, Length: uint64(len(prefix)), Stored: uint64(len(prefix)), Capacity: uint64(len(prefix)), Codec: Raw}
+		span := dataSpan{Location: start, Length: uint64(len(prefix)), Stored: uint64(len(prefix)), Capacity: uint64(len(prefix))}
 		if len(prefix) <= BlockSize {
 			span.CRC = crc32.Checksum(prefix, crcTable)
 		} else {
@@ -170,10 +152,6 @@ func (r *PayloadReservation) SetPrefix(prefix []byte, opts Options) error {
 	if opts.ExpectedLength != nil {
 		n := *opts.ExpectedLength
 		opts.ExpectedLength = &n
-	}
-	if opts.Compression != nil {
-		c := *opts.Compression
-		opts.Compression = &c
 	}
 	r.opts = opts
 	r.length = uint64(len(prefix)) + r.bodyLength

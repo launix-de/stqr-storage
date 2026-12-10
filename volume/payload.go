@@ -16,7 +16,7 @@ func encodeSpan(b []byte, s dataSpan) {
 		diskOrder.PutUint64(b[i*8:], x)
 	}
 	diskOrder.PutUint32(b[56:], s.CRC)
-	b[60] = byte(s.Codec)
+	// Byte 60 is deprecated and remains zero.
 	if s.Direct {
 		b[61] = 1
 	}
@@ -27,10 +27,9 @@ func decodeSpan(b []byte) dataSpan {
 		*p = diskOrder.Uint64(b[i*8:])
 	}
 	s.CRC = diskOrder.Uint32(b[56:])
-	s.Codec = Compression(b[60])
 	s.Direct = b[61] == 1
-	if b[61] > 1 || b[62] != 0 || b[63] != 0 {
-		s.Codec = 255
+	if b[60] != 0 || b[61] > 1 || b[62] != 0 || b[63] != 0 {
+		s.Length = 0
 	}
 	return s
 }
@@ -114,9 +113,9 @@ func (v *Volume) loadObjectAt(ptr uint64) (*object, error) {
 	if checksum(b) != stored {
 		return nil, ErrCorrupt
 	}
-	o := &object{Base: ptr, Size: uint64(n), Info: Info{Length: diskOrder.Uint64(b[16:]), Compression: Compression(b[24]), Deleted: b[25]&1 != 0}, importShadow: b[25]&4 != 0, Segmented: b[25]&2 != 0}
+	o := &object{Base: ptr, Size: uint64(n), Info: Info{Length: diskOrder.Uint64(b[16:]), Deleted: b[25]&1 != 0}, importShadow: b[25]&4 != 0, Segmented: b[25]&2 != 0}
 	count = uint64(diskOrder.Uint32(b[28:]))
-	if !o.Info.Compression.valid() {
+	if b[24] != 0 {
 		return nil, ErrCorrupt
 	}
 	if o.Segmented {
@@ -167,7 +166,7 @@ func (v *Volume) loadObjectAt(ptr uint64) (*object, error) {
 	}
 	var last uint64
 	for _, x := range o.Spans {
-		if x.Length == 0 || x.Offset < last || x.Offset > o.Info.Length || x.Length > o.Info.Length-x.Offset || x.Location < dataStart || x.Capacity < x.Stored || x.Location > v.sb.Identity.Size || x.Capacity > v.sb.Identity.Size-x.Location || !x.Codec.valid() {
+		if x.Length == 0 || x.Offset < last || x.Offset > o.Info.Length || x.Length > o.Info.Length-x.Offset || x.Location < dataStart || x.Capacity < x.Stored || x.Location > v.sb.Identity.Size || x.Capacity > v.sb.Identity.Size-x.Location {
 			return nil, ErrCorrupt
 		}
 		last = x.Offset + x.Length
@@ -245,7 +244,7 @@ func (t *transaction) writeObject(o *object) error {
 	diskOrder.PutUint32(b, uint32(n))
 	copy(b[4:], "OBJ2")
 	diskOrder.PutUint64(b[16:], o.Info.Length)
-	b[24] = byte(o.Info.Compression)
+	// Byte 24 is deprecated and remains zero.
 	if o.Info.Deleted {
 		b[25] |= 1
 	}
@@ -339,110 +338,63 @@ type payloadPiece struct {
 	src            io.Reader
 }
 
-func (t *transaction) storePacked(pieces []payloadPiece, codec Compression) ([]dataSpan, error) {
+func (t *transaction) storePacked(pieces []payloadPiece) ([]dataSpan, error) {
 	pieces = coalescePayloadPieces(pieces)
-	if codec != Raw {
-		return t.storeCompressed(pieces, codec)
-	}
 	var capacity, scratch uint64
-	for _, p := range pieces {
-		n := p.length
-		scratch = max(scratch, min(n, uint64(BlockSize)))
-		if codec != Raw {
-			chunks := (n + BlockSize - 1) / BlockSize
-			if chunks > (^uint64(0)-8-n)/32 {
-				return nil, ErrRange
-			}
-			n += 8 + chunks*32
-		}
-		var e error
-		capacity, e = add(capacity, n)
-		if e != nil {
-			return nil, e
+	for _, piece := range pieces {
+		scratch = max(scratch, min(piece.length, uint64(BlockSize)))
+		var err error
+		capacity, err = add(capacity, piece.length)
+		if err != nil {
+			return nil, err
 		}
 	}
 	if capacity == 0 {
 		return nil, nil
 	}
-	base, e := t.alloc(capacity, false)
-	if e != nil {
-		return nil, e
+	base, err := t.alloc(capacity, false)
+	if err != nil {
+		return nil, err
 	}
 	at := base
-	var spans []dataSpan
-	// Only the largest actual read chunk needs scratch space. Tiny metadata
-	// replacements must not allocate a full 1 MiB payload buffer. This private
-	// buffer is reused only after writeBytes has synchronously consumed it.
+	spans := make([]dataSpan, 0, len(pieces))
 	buffer := make([]byte, int(scratch))
-	for _, p := range pieces {
-		if p.length == 0 {
+	for _, piece := range pieces {
+		if piece.length == 0 {
 			continue
 		}
-		s := dataSpan{Offset: p.offset, Length: p.length, Location: at, Codec: codec}
-		chunks := (p.length + BlockSize - 1) / BlockSize
-		table := []byte(nil)
-		if codec != Raw {
-			table = make([]byte, 8+chunks*32)
-			diskOrder.PutUint64(table, chunks)
-			at += uint64(len(table))
-		} else if chunks > 1 {
-			s.Checksums, e = t.alloc(chunks*4, true)
-			if e != nil {
-				return nil, e
+		span := dataSpan{Offset: piece.offset, Length: piece.length, Location: at}
+		chunks := (piece.length + BlockSize - 1) / BlockSize
+		if chunks > 1 {
+			span.Checksums, err = t.alloc(chunks*4, true)
+			if err != nil {
+				return nil, err
 			}
 		}
 		for i := uint64(0); i < chunks; i++ {
-			n := min(uint64(BlockSize), p.length-i*BlockSize)
+			n := min(uint64(BlockSize), piece.length-i*BlockSize)
 			raw := buffer[:n]
-			if _, e = io.ReadFull(p.src, raw); e != nil {
-				return nil, e
+			if _, err = io.ReadFull(piece.src, raw); err != nil {
+				return nil, err
+			}
+			if err = t.writeBytes(at, raw); err != nil {
+				return nil, err
 			}
 			crc := checksum(raw)
-			if codec == Raw {
-				if e = t.writeBytes(at, raw); e != nil {
-					return nil, e
-				}
-				if chunks == 1 {
-					s.CRC = crc
-				} else {
-					var c [4]byte
-					diskOrder.PutUint32(c[:], crc)
-					if e = t.patch(s.Checksums+i*4, c[:]); e != nil {
-						return nil, e
-					}
-				}
-				at += n
+			if chunks == 1 {
+				span.CRC = crc
 			} else {
-				encoded, e := compressBlock(codec, raw)
-				if e != nil {
-					return nil, e
+				var encoded [4]byte
+				diskOrder.PutUint32(encoded[:], crc)
+				if err = t.patch(span.Checksums+i*4, encoded[:]); err != nil {
+					return nil, err
 				}
-				actual := codec
-				if len(encoded) >= len(raw) {
-					encoded = raw
-					actual = Raw
-				}
-				entry := table[8+i*32:]
-				diskOrder.PutUint64(entry, at-s.Location)
-				diskOrder.PutUint32(entry[8:], uint32(len(encoded)))
-				diskOrder.PutUint32(entry[12:], uint32(n))
-				diskOrder.PutUint32(entry[16:], crc)
-				diskOrder.PutUint32(entry[20:], checksum(encoded))
-				entry[24] = byte(actual)
-				if e = t.writeBytes(at, encoded); e != nil {
-					return nil, e
-				}
-				at += uint64(len(encoded))
 			}
+			at += n
 		}
-		s.Stored = at - s.Location
-		s.Capacity = s.Stored
-		if codec != Raw {
-			if e = t.patch(s.Location, table); e != nil {
-				return nil, e
-			}
-		}
-		spans = append(spans, s)
+		span.Stored = piece.length
+		span.Capacity = piece.length
+		spans = append(spans, span)
 	}
 	if used := at - base; used < capacity {
 		t.release(at, capacity-used, false)

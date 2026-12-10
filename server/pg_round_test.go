@@ -21,7 +21,7 @@ func TestPGRoundRejectsWrongPredecessorWithoutPoisoningJournal(t *testing.T) {
 		t.Fatal("missing placement")
 	}
 	vid, _ := parseID(to.VolumeID)
-	p, err := planRangeMove(before, before.Entries[0], target.node.control.ledger.node, vid, uint8(volume.HDD), volume.Raw, 0)
+	p, err := planRangeMove(before, before.Entries[0], target.node.control.ledger.node, vid, uint8(volume.HDD), 0)
 	if err != nil {
 		t.Fatal(err)
 	}

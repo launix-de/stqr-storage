@@ -83,7 +83,7 @@ func testCOWAcceptedPreservation(t *testing.T, remote bool) {
 			t.Fatal("source placement missing")
 		}
 		if before.Entries[0].Locations[0].Node != sourceNode.control.ledger.node {
-			plan, err := planRangeMove(before, before.Entries[0], sourceNode.control.ledger.node, peerVolume.Identity().VolumeID, uint8(volume.HDD), volume.Raw, 1<<20)
+			plan, err := planRangeMove(before, before.Entries[0], sourceNode.control.ledger.node, peerVolume.Identity().VolumeID, uint8(volume.HDD), 1<<20)
 			if err != nil {
 				t.Fatal(err)
 			}

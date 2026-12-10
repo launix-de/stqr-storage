@@ -22,7 +22,7 @@ func (r *ImportReservation) ReadAt(dst []byte, off int64) (int, error) {
 		return 0, ErrClosed
 	}
 	r.readers++
-	extents, encodedExtents, encoded, length := r.extents, r.encodedExtents, r.encoded, r.info.Length
+	extents, length := r.extents, r.info.Length
 	r.mu.Unlock()
 	defer func() { r.mu.Lock(); r.readers--; r.releaseIfClosed(); r.mu.Unlock() }()
 	if len(dst) == 0 {
@@ -35,18 +35,11 @@ func (r *ImportReservation) ReadAt(dst []byte, off int64) (int, error) {
 	at := uint64(off)
 	done := uint64(0)
 	index := 0
-	if encoded {
-		index = sort.Search(len(encodedExtents), func(i int) bool { s := encodedExtents[i].span; return s.Offset+s.Length > at })
-	} else {
-		index = sort.Search(len(extents), func(i int) bool { x := extents[i]; return x.offset+x.data.length > at })
-	}
+	index = sort.Search(len(extents), func(i int) bool { x := extents[i]; return x.offset+x.data.length > at })
 	for done < n {
 		var start, end uint64
 		var source io.ReaderAt
-		if encoded && index < len(encodedExtents) {
-			x := encodedExtents[index]
-			start, end, source = x.span.Offset, x.span.Offset+x.span.Length, encodedImportReader{x}
-		} else if !encoded && index < len(extents) {
+		if index < len(extents) {
 			x := extents[index]
 			start, end, source = x.offset, x.offset+x.data.length, x.data
 		}

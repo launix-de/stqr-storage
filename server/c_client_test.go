@@ -136,7 +136,7 @@ func TestCClient(t *testing.T) {
 		admin := s.cfg.Auth.BootstrapAdmin
 		run(t, host.URL, admin.Username, admin.Password, client.ID(b.ID()).String(), "")
 	})
-	for _, mode := range []string{"async", "async-close",  "accepted-cas-reconnect", "subscription-discard"} {
+	for _, mode := range []string{"async", "async-close", "accepted-cas-reconnect", "subscription-discard"} {
 		t.Run(mode, func(t *testing.T) {
 			s := testServer(t)
 			addTestVolume(t, s, "c-async", "hdd", 32<<20)
@@ -309,7 +309,6 @@ func TestCClient(t *testing.T) {
 					result.Bool(false)
 					result.U32(0)
 					result.ID(client.ID{})
-					result.U8(0)
 					result.U16(5)
 					includeMark = true
 				case client.BucketSync:
@@ -388,7 +387,6 @@ func TestCClient(t *testing.T) {
 					result.Bool(false)
 					result.U32(0)
 					result.ID(client.ID{})
-					result.U8(0)
 					result.U16(5)
 					value := client.CommitMark{Boot: boot, Sequence: sequence.Add(1)}
 					mark = &value
@@ -404,7 +402,6 @@ func TestCClient(t *testing.T) {
 					result.Bool(false)
 					result.U32(0)
 					result.ID(client.ID{})
-					result.U8(0)
 					result.U16(5)
 				case client.BucketSync:
 					d := client.Decoder{B: m.Body}
@@ -552,7 +549,6 @@ func TestCClient(t *testing.T) {
 						e.Bool(false)
 						e.U32(0)
 						e.ID(client.ID{})
-						e.U8(0)
 						e.U16(5)
 						result = e.B
 					}
@@ -597,7 +593,7 @@ func TestCClient(t *testing.T) {
 			t.Fatal(err)
 		}
 		targetVolume, _ := parseID(remote.VolumeID)
-		plan, err := planRangeMove(before, moving, target.node.control.ledger.node, targetVolume, uint8(volume.HDD), volume.Raw, 1<<20)
+		plan, err := planRangeMove(before, moving, target.node.control.ledger.node, targetVolume, uint8(volume.HDD), 1<<20)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -668,7 +664,6 @@ func TestCClient(t *testing.T) {
 				result.Bool(false)
 				result.U32(0)
 				result.ID(client.ID{})
-				result.U8(0)
 				result.U16(2)
 				result.U8(0)
 				result.U64(1)

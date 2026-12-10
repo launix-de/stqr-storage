@@ -192,7 +192,7 @@ func TestNodeDrainLetsActiveFrontendFinishBeforeMembershipLeave(t *testing.T) {
 		t.Fatal("missing initial placement")
 	}
 	vid, _ := parseID(remote.VolumeID)
-	plan, err := planRangeMove(before, before.Entries[0], target.node.control.ledger.node, vid, uint8(volume.HDD), volume.Raw, 64<<10)
+	plan, err := planRangeMove(before, before.Entries[0], target.node.control.ledger.node, vid, uint8(volume.HDD), 64<<10)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -266,7 +266,7 @@ func TestDaemonS3MultipartCopyAndExpiryAfterMigration(t *testing.T) {
 	defer cancel()
 	before, _ := source.node.routingPatch(bucket.ID(), volume.ObjectID{})
 	vid, _ := parseID(remote.VolumeID)
-	plan, err := planRangeMove(before, before.Entries[0], target.node.control.ledger.node, vid, uint8(volume.HDD), volume.Raw, 4<<20)
+	plan, err := planRangeMove(before, before.Entries[0], target.node.control.ledger.node, vid, uint8(volume.HDD), 4<<20)
 	if err != nil {
 		t.Fatal(err)
 	}

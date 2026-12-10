@@ -41,7 +41,7 @@ therefore delay a write to another object on that volume. The receiving
 `peerRangeObjectEnd` path now yields before taking `opMu`, but still restores
 a whole object atomically. Replica mutation handlers and local COW captures
 count local work as foreground work. Snapshot hash/export, receiver installation
-and local codec/cleanup phases count rebuild I/O only while doing local work,
+and local cleanup phases count rebuild I/O only while doing local work,
 rather than across peer waits. Both source and target still need consistent
 admission at every safe transaction boundary; waiting while holding a
 volume handle would introduce a deadlock rather than solve priority.

@@ -14,7 +14,7 @@ import (
 	"github.com/launix-de/stqr-storage/volume"
 )
 
-// Bucket object operations own authorization, lifecycle, codec and admission.
+// Bucket object operations own authorization, lifecycle and admission.
 // The transport only decodes/encodes. Committed ranges select the authoritative
 // node and optional pinned volume; local records/tombstones/receipts resolve
 // unrestricted local placement. Required replicas use the staged ALL path;
@@ -150,17 +150,6 @@ func bucketClass(policy BucketPolicy) volume.Class {
 		return volume.RAM
 	}
 	return volume.HDD
-}
-func bucketCodec(policy BucketPolicy) volume.Compression {
-	switch policy.Compression {
-	case "gzip":
-		return volume.Gzip
-	case "lz4":
-		return volume.LZ4
-	case "xz":
-		return volume.XZ
-	}
-	return volume.Raw
 }
 func bucketLocalPolicy(p BucketPolicy) error {
 	return nil
@@ -871,12 +860,12 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 		return volume.Result{}, err
 	}
 	if s.scopes != nil {
-		fenced, err := s.scopes.tryCodecFence(b.ID(), id)
+		fenced, err := s.scopes.tryPolicyFence(b.ID(), id)
 		if err != nil {
 			return volume.Result{}, err
 		}
 		if fenced {
-			return volume.Result{}, fail(503, "PG codec generation is committing")
+			return volume.Result{}, fail(503, "PG policy generation is committing")
 		}
 	}
 	if s.bucketFrozen(b.ID()) {
@@ -921,9 +910,6 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 	}
 	if err != nil {
 		return volume.Result{}, err
-	}
-	if s.controller == nil && d.DesiredPolicy != nil && bucketCodec(d.Policy) != bucketCodec(*d.DesiredPolicy) {
-		return volume.Result{}, fail(503, "bucket codec conversion is in progress")
 	}
 	if opt.RequestID == (volume.ID{}) {
 		return volume.Result{}, fail(400, "mutation request ID is required")
@@ -979,8 +965,6 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 		if known && d.DesiredPolicy != nil {
 			if entry.PolicyVersion == d.DesiredPolicy.Version {
 				d.Policy = *d.DesiredPolicy
-			} else if s.requiredReplicas(*d.DesiredPolicy, s.currentSystem.Load().manifest.Membership) == 1 && bucketCodec(d.Policy) != bucketCodec(*d.DesiredPolicy) {
-				return volume.Result{}, fail(503, "bucket codec conversion is in progress")
 			}
 		}
 		if known && len(entry.Locations) > 1 {
@@ -1062,17 +1046,15 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 	if err != nil {
 		return volume.Result{}, err
 	}
-	var retry volume.Result
 	repeated := false
 	if retainResult || len(replicatedEntry.Locations) > 1 {
-		retry, repeated, err = h.OperationStatus(opt.RequestID)
+		_, repeated, err = h.OperationStatus(opt.RequestID)
 	}
 	if err == nil && len(replicatedEntry.Locations) > 1 && !repeated {
-		prepared, exists, e := h.ReplicaStatus(opt.RequestID)
+		_, exists, e := h.ReplicaStatus(opt.RequestID)
 		if e != nil {
 			err = e
 		} else if exists {
-			retry = prepared.Request.Result
 			repeated = true
 		}
 	}
@@ -1080,15 +1062,9 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 	if err != nil {
 		return volume.Result{}, err
 	}
-	codec := bucketCodec(d.Policy)
-	if repeated {
-		codec = retry.Info.Compression
-	}
-	opt.Compression = &codec
 	var snapshotInfo *volume.Info
 	if opcode == cowRestoreOpcode {
 		restore := ctx.Value(cowRestoreKey{}).(cowRestore)
-		restore.info.Compression = codec
 		ctx = context.WithValue(ctx, cowRestoreKey{}, restore)
 		snapshotInfo = &restore.info
 	}

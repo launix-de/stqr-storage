@@ -93,7 +93,7 @@ func (r *rangeManager) stealSpace(ctx context.Context, bucket volume.ID, failed 
 	var plan rangePlan
 	found := false
 	useful := func(p rangePlan) bool {
-		if p.Source != r.node || p.Before.Bucket != client.ID(bucket) || p.ReplicaAdd || p.ReplicaPromote || p.CodecOnly {
+		if p.Source != r.node || p.Before.Bucket != client.ID(bucket) || p.ReplicaAdd || p.ReplicaPromote || p.PolicyOnly {
 			return false
 		}
 		was, remains := false, false

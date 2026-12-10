@@ -211,8 +211,8 @@ and private retry receipts are omitted, and pages respect the message budget.
 The dashboard follows pagination and renders the bucket descriptions, policies and grants.
 
 Deletion publishes a blocked bucket before a resumable worker tombstones its
-local data. Config changes of nonempty disk buckets copy/recompress data into
-the requested local layout before making it effective. Both return 202 while
+local data. Config changes of nonempty disk buckets move data to
+the requested local placement before making it effective. Both return 202 while
 running; `ADMIN_OPERATION_STATUS` reports their durable completion. Workers
 resume after restart. New writes wait with 503 during a policy transition;
 reads continue from the current placement. Old unreferenced physical copies
@@ -220,7 +220,7 @@ remain for later compaction/cleanup. A volume drain persists replacement bucket
 locations before detaching the source.
 
 Native GET/GET_RANGE/STAT, PUT/PUT_RANGE, APPEND, TRUNC, DELETE and CAS now dispatch
-to methods on `Bucket`. They enforce authorization, configured codec and logical/physical
+to methods on `Bucket`. They enforce authorization, logical/physical
 absolute quotas plus physically backed guarantees. HDD buckets may use SSD; SSD buckets never fall back to HDD, and
 user data never falls back to the admin volume. Atomicity, disk flushes and
 request-ID deduplication come from the volume engine. The client connection
@@ -541,8 +541,7 @@ Desired class/PG changes advance the current primaries' own ranges through
 scoped handoffs; reads resolve each range against its effective/desired policy
 version. The global policy is activated only after all ranges reach the desired
 version. Suitable existing local targets are preferred, and their canonical
-objects use atomic codec rewrites rather than purge/reimport. Pure codec changes
-run under the global metadata barrier without unnecessary ownership movement.
+objects use atomic local moves rather than purge/reimport.
 
 A committed bucket DELETE intent also drives idempotent cleanup on every member;
 the follow-up global checkpoint marks deletion complete only after all local
@@ -577,9 +576,7 @@ connections, separate from deployment or performance claims:
   restart after APPLIED while ALL release is deliberately withheld.
 - `TestDaemonExtensionWithConcentratedObjectHashes`: capacity handoff despite all
   new hashes sharing the same initial half; authoritative usage excludes copies.
-- `TestDaemonCodecPolicyConvertsEveryOwner` and
-  `TestDaemonStorageClassPolicyMovesToEligibleOwner`: distributed physical codec
-  changes, combined HDD->SSD/raw->lz4 handoff, unchanged bytes and restart.
+- `TestDaemonStorageClassPolicyMovesToEligibleOwner`: HDD-to-SSD handoff, unchanged bytes and restart.
 - `TestDaemonBucketDeletionReclaimsEveryNode`: replicated DELETE intent, physical
   object/receipt cleanup on both members, map removal and restart persistence.
 - `TestDaemonNativeShortShutdownCommand` and the process signal tests: native
@@ -727,15 +724,11 @@ is still unsupported; this engine primitive alone does not promise capacity.
 ### Range import persistence boundary
 
 Object-end and receipt acknowledgements accept a non-authoritative shadow; they
-are not durability or placement promises. Bulk restoration, replacement cleanup
-and local recompression stage changes without per-object Sync. The destination
-captures the highest imported volume generation, then checkpoints that cut before
+are not durability or placement promises. Bulk restoration and replacement cleanup
+run without per-object Sync. The destination captures the highest imported volume generation, then checkpoints that cut before
 publishing its durable final READY. This physical wait holds neither the node's
 admission lock nor a volume handle. A failed fence cannot publish READY or permit
-source retirement. A codec-only PG participant likewise fences its complete
-per-volume conversion cut before returning the ACK that contributes to READY;
-it does not persist each recompressed object separately. The source remains
-authoritative until the existing complete
+source retirement. The source remains authoritative until the existing complete
 READY/COMMIT protocol succeeds. This preserves the existing wire ownership
 contract with older peers, which may persist accepted progress earlier.
 
@@ -922,7 +915,7 @@ temporary test nodes never modify the existing deployed PM2 process.
 
 ## Central placement-group storage policies
 
-Buckets select a placement group (PG); the PG owns storage class, compression,
+Buckets select a placement group (PG); the PG owns storage class,
 replication/ACK settings, optional failure-domain constraints, read-cache settings
 and the node/volume mask. Bucket limits, grants and names remain independent.
 `BucketPolicy` storage fields and the existing object-client Policy frames are
@@ -968,7 +961,7 @@ Validation covers shared policy changes with individual quotas and payloads,
 legacy migration/restart, persistent offline intents, two-node convergence,
 volume holds across restart, binary dashboard commands and exact uint64 values.
 The optional browser test `TestDashboardCentralPGBrowser` creates a PG and two
-buckets, checks volume-filter visibility and applies a shared compression change.
+buckets, checks volume-filter visibility and applies a shared storage-policy change.
 
 ## Dashboard cursor pages and endless scrolling
 
@@ -1003,7 +996,7 @@ is restricted to visible rows instead of reloading every visited page.
 
 For the current one-copy data path, absolute quotas support logical or physical
 accounting and guarantees can be configured through the native API/dashboard.
-Physical accounting includes actual codec allocations, descriptors, checksums,
+Physical accounting includes actual payload allocations, descriptors, checksums,
 append arenas, tombstones, retained retry records and deterministic shared metadata
 shares. Six initial volume metadata pages, WAL scratch and local recovery metadata
 are operational overhead. Shared metadata above that baseline is split by record
@@ -1034,7 +1027,7 @@ Absolute credits use their configured accounting unit. Physical handoffs bind a
 `quota_used` debit/credit in both READY records and COMMIT, retain its value over
 retries/restarts and check the post-handoff source/destination budgets. Incoming
 fenced copies and obsolete source copies are temporary operating space rather
-than extra required replicas charged to the absolute quota. Codec/layout expansion
+than extra required replicas charged to the absolute quota. Layout expansion
 requires existing free credits. There is no timeout refund or quota creation.
 
 Imports transfer only their own bucket's unused guarantee into a disjoint import
@@ -1075,7 +1068,7 @@ Local migration copies and their retry records have persistent import markers;
 unpinned local cohorts keep selecting the original writer until explicit target
 placement commits. Bulk snapshot completion preflights the physical budget before
 source fencing; an impossible 507 cancels the unfenced handoff. The final READY
-and COMMIT checks still enforce the exact resulting quota after codec/layout changes.
+and COMMIT checks still enforce the exact resulting quota after layout changes.
 
 For a new empty single-copy disk bucket, a finite absolute quota also serves as a soft initial placement hint. If its default owner cannot fit that size and another eligible volume can, initial placement chooses the fitting volume. This creates no reservation, never moves an existing map, and does not prevent extension when no single volume fits. Repeated capacity waits reuse queued or active handoffs rather than repeatedly scanning the bucket index.
 
@@ -1197,13 +1190,13 @@ still require the committed cluster participants. Membership and cluster shutdow
 explicitly interlock with every PG.
 
 Peer messages `0x10a0`–`0x10a4` carry bounded JSON requests for PG begin/finish/cancel,
-participant reserve/start/complete, completed-round archive, replicated codec
-conversion and scope-filtered range archive. The filtered archive returns the
+participant reserve/start/complete, completed-round archive and scope-filtered
+range archive. The filtered archive returns the
 existing binary range-archive page. New operations require advertised semantics
 revision 2; global control and bucket-lease operations use revision 3. Control
 claim schema 7 wraps the previous claim with an explicit all-scope barrier; range
-plan schema 7 describes an in-place replica codec conversion. Existing journal
-records remain readable; appended PG records require the updated implementation.
+plan schema 7 advances an unchanged replica set through a policy revision.
+Existing journal records remain readable; appended PG records require the updated implementation.
 Upgrade all required participants before starting the new operations.
 
 `TestPGRebuildDisjointNetworkSplit` uses four real daemons, two disconnected PGs,
@@ -1247,7 +1240,7 @@ accounts. Both account removal and the bucket deletion intent publish atomically
 The bucket policy's optional JSON `replica_override` is a requested count;
 zero inherits its PG minimum. Materialized count placement uses
 `max(PG minimum, replica_override)`, retaining the request across later PG edits.
-Storage class, codec, masks and read acceleration remain PG-owned.
+Storage class, masks and read acceleration remain PG-owned.
 
 The existing administrative operations gain backward-compatible request schemas:
 

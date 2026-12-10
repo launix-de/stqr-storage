@@ -84,7 +84,7 @@ func testIndependentVolumeQueries(t *testing.T, payload []byte) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p, err := planRangeMove(before, moving, s.control.ledger.node, target.Identity().VolumeID, uint8(volume.HDD), volume.Raw, 1<<20)
+	p, err := planRangeMove(before, moving, s.control.ledger.node, target.Identity().VolumeID, uint8(volume.HDD), 1<<20)
 	if err != nil {
 		t.Fatal(err)
 	}

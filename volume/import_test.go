@@ -9,12 +9,12 @@ import (
 	"testing"
 )
 
-func TestExportImportTranscodesSparseAndRetry(t *testing.T) {
+func TestExportImportSparseAndRetry(t *testing.T) {
 	src, _ := memoryVolume(t, 8<<20)
 	dst, d := memoryVolume(t, 8<<20)
 	k := testKey(1)
 	id := testID(500)
-	if _, e := testPutRange(src, k, 1<<40, []byte("far"), Options{Compression: Codec(LZ4)}); e != nil {
+	if _, e := testPutRange(src, k, 1<<40, []byte("far"), Options{}); e != nil {
 		t.Fatal(e)
 	}
 	a, e := testAppend(src, k, []byte("!"), Options{RequestID: id})
@@ -34,12 +34,12 @@ func TestExportImportTranscodesSparseAndRetry(t *testing.T) {
 	if buf.Len() > 5000 {
 		t.Fatal("sparse holes materialized")
 	}
-	if e = dst.Import(&buf, Codec(Gzip)); e != nil {
+	if e = dst.Import(&buf); e != nil {
 		t.Fatal(e)
 	}
 	dst = reopen(t, dst, d)
 	b, info, e := testGetRange(dst, k, 1<<40, 4)
-	if e != nil || string(b) != "far!" || info.Compression != Gzip {
+	if e != nil || string(b) != "far!" {
 		t.Fatalf("%q %+v %v", b, info, e)
 	}
 	retry, e := testAppend(dst, k, []byte("!"), Options{RequestID: id})
@@ -60,7 +60,7 @@ func TestImportMalformedDoesNotPublish(t *testing.T) {
 	enc.Encode(snapshotFrame{Kind: "STQR-SNAPSHOT-2"})
 	enc.Encode(snapshotFrame{Kind: "object", Key: testKey(1), Info: Info{Length: 3}})
 	enc.Encode(snapshotFrame{Kind: "data", Data: []byte("abc")}) // missing end/complete
-	if e := v.Import(&b, nil); e == nil {
+	if e := v.Import(&b); e == nil {
 		t.Fatal("truncated import succeeded")
 	}
 	if _, e := v.Stat(testKey(1)); !errors.Is(e, ErrNotFound) {
@@ -88,7 +88,6 @@ func TestRestoreIntoPopulatedVolumePreservesContentAndRetries(t *testing.T) {
 		return yield(0, bytes.NewReader([]byte("data")), 4)
 	}
 	info := a.Info
-	info.Compression = LZ4
 	opts := Options{RequestID: testID(24)}
 	if e = testRestore(target, k, info, input, opts); e != nil {
 		t.Fatal(e)

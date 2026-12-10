@@ -36,7 +36,7 @@ func TestRangeCleanupBatchesReceiptsAndPreservesOtherBuckets(t *testing.T) {
 		{Node: client.ID(node), Addresses: []string{"http://127.0.0.1:7419"}},
 		{Node: client.ID{2}, Addresses: []string{"http://127.0.0.1:7420"}},
 	}}
-	plan, err := planRangeMove(before, entry, client.ID{2}, volume.ID{3}, uint8(volume.HDD), volume.Raw, 1<<20)
+	plan, err := planRangeMove(before, entry, client.ID{2}, volume.ID{3}, uint8(volume.HDD), 1<<20)
 	if err != nil {
 		t.Fatal(err)
 	}

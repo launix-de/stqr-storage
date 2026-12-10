@@ -337,15 +337,6 @@ func (s *Server) dispatchAs(m client.Message, ws *wsSession, p principal) ([]byt
 			}
 			return s.bufferedResponse(ctx, ws, 200, result, "")
 		}
-		if m.Opcode == peerBucketCodec {
-			actor, _ := parseID(p.User.ID)
-			result, err := s.applyBucketCodec(m.Body, client.ID(actor))
-			if err != nil {
-				status := statusOf(err)
-				return s.bufferedResponse(ctx, ws, status, nil, err.Error())
-			}
-			return s.bufferedResponse(ctx, ws, 200, result, "")
-		}
 		if m.Opcode == peerBucketPurge {
 			actor, _ := parseID(p.User.ID)
 			result, err := s.purgeDeletedBucket(m.Body, client.ID(actor))

@@ -31,19 +31,19 @@ type NodeAddress struct {
 	Addresses []string
 }
 type PlacementPolicy struct {
-	Bucket                                                  ID
-	Version                                                 uint64
-	Name                                                    string
-	State, Strategy, Compression, PlacementMode, Redundancy uint8
-	Replicas, ECK, ECM                                      uint16
-	CacheEnabled                                            bool
-	CacheCopies                                             uint16
-	CacheBudget                                             uint64
-	Accounting                                              uint8
-	Guaranteed                                              uint64
-	Unlimited                                               bool
-	Absolute                                                uint64
-	MetadataReservePPM                                      uint32
+	Bucket                                     ID
+	Version                                    uint64
+	Name                                       string
+	State, Strategy, PlacementMode, Redundancy uint8
+	Replicas, ECK, ECM                         uint16
+	CacheEnabled                               bool
+	CacheCopies                                uint16
+	CacheBudget                                uint64
+	Accounting                                 uint8
+	Guaranteed                                 uint64
+	Unlimited                                  bool
+	Absolute                                   uint64
+	MetadataReservePPM                         uint32
 }
 type MapPatch struct {
 	Membership, Generation, Revision uint64
@@ -146,7 +146,7 @@ func (p MapPatch) Validate() error {
 		return ErrProtocol
 	}
 	for _, policy := range p.Policies {
-		if policy.Bucket != p.Bucket || policy.Version == 0 || len(policy.Name) == 0 || len(policy.Name) > 255 || !utf8.ValidString(policy.Name) || policy.State > 2 || policy.Strategy > 3 || policy.Compression > 3 || policy.PlacementMode > 1 || policy.Redundancy > 2 || policy.Accounting > 1 {
+		if policy.Bucket != p.Bucket || policy.Version == 0 || len(policy.Name) == 0 || len(policy.Name) > 255 || !utf8.ValidString(policy.Name) || policy.State > 2 || policy.Strategy > 3 || policy.PlacementMode > 1 || policy.Redundancy > 2 || policy.Accounting > 1 {
 			return ErrProtocol
 		}
 	}
@@ -156,7 +156,7 @@ func writePlacementPolicy(e *Encoder, p PlacementPolicy) {
 	e.ID(p.Bucket)
 	e.U64(p.Version)
 	e.Text(p.Name)
-	for _, v := range []uint8{p.State, p.Strategy, p.Compression, p.PlacementMode, p.Redundancy} {
+	for _, v := range []uint8{p.State, p.Strategy, p.PlacementMode, p.Redundancy} {
 		e.U8(v)
 	}
 	e.U16(p.Replicas)
@@ -172,7 +172,7 @@ func writePlacementPolicy(e *Encoder, p PlacementPolicy) {
 	e.U32(p.MetadataReservePPM)
 }
 func readPlacementPolicy(d *Decoder) PlacementPolicy {
-	return PlacementPolicy{Bucket: d.ID(), Version: d.U64(), Name: d.Text(), State: d.U8(), Strategy: d.U8(), Compression: d.U8(), PlacementMode: d.U8(), Redundancy: d.U8(), Replicas: d.U16(), ECK: d.U16(), ECM: d.U16(), CacheEnabled: d.Bool(), CacheCopies: d.U16(), CacheBudget: d.U64(), Accounting: d.U8(), Guaranteed: d.U64(), Unlimited: d.Bool(), Absolute: d.U64(), MetadataReservePPM: d.U32()}
+	return PlacementPolicy{Bucket: d.ID(), Version: d.U64(), Name: d.Text(), State: d.U8(), Strategy: d.U8(), PlacementMode: d.U8(), Redundancy: d.U8(), Replicas: d.U16(), ECK: d.U16(), ECM: d.U16(), CacheEnabled: d.Bool(), CacheCopies: d.U16(), CacheBudget: d.U64(), Accounting: d.U8(), Guaranteed: d.U64(), Unlimited: d.Bool(), Absolute: d.U64(), MetadataReservePPM: d.U32()}
 }
 func (p MapPatch) MarshalBinary() ([]byte, error) {
 	if err := p.Validate(); err != nil {

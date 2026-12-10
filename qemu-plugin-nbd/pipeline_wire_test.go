@@ -217,7 +217,6 @@ func TestNBDPipelineFUARealSDKWire(t *testing.T) {
 						e.Bool(false)
 						e.U32(0)
 						e.ID(client.ID{})
-						e.U8(0)
 						e.U16(1)
 						e.U64(off)
 						e.U64(n)
@@ -294,6 +293,5 @@ func wireObjectInfo(e *client.Encoder, n uint64) {
 	e.Bool(false)
 	e.U32(0)
 	e.ID(client.ID{})
-	e.U8(0)
 	e.U16(1)
 }

@@ -46,14 +46,14 @@ func checkDaemonRangeHandoff(t *testing.T, source, target *daemonTestNode, bucke
 	if destination == nil {
 		t.Fatal("missing destination")
 	}
-	p, err := planRangeMove(before, moving, target.node.control.ledger.node, destination.Identity().VolumeID, uint8(destination.Identity().Class), volume.Raw, 2<<20)
+	p, err := planRangeMove(before, moving, target.node.control.ledger.node, destination.Identity().VolumeID, uint8(destination.Identity().Class), 2<<20)
 	if err != nil {
 		t.Fatal(err)
 	}
 	r := source.node.scopes
 	// A declined target must close the offer on both sides, including an old
 	// delayed RESERVE. A fresh attempt on the same unchanged parent is valid.
-	declined, err := planRangeMove(before, moving, p.Target, p.Volume, uint8(destination.Identity().Class), volume.Raw, destination.Stats().AdmissionFreePhysical+1)
+	declined, err := planRangeMove(before, moving, p.Target, p.Volume, uint8(destination.Identity().Class), destination.Stats().AdmissionFreePhysical+1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -114,7 +114,7 @@ func checkDaemonRangeHandoff(t *testing.T, source, target *daemonTestNode, bucke
 	if _, err := r.call(ctx, p.Target, peerRangeReserve, mustRangeWire(declined)); err == nil {
 		t.Fatal("restart forgot cancelled offer")
 	}
-	p, err = planRangeMove(before, moving, p.Target, p.Volume, uint8(destination.Identity().Class), volume.Raw, 2<<20)
+	p, err = planRangeMove(before, moving, p.Target, p.Volume, uint8(destination.Identity().Class), 2<<20)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -887,86 +887,6 @@ func TestDaemonBucketDeletionReclaimsEveryNode(t *testing.T) {
 	}
 }
 
-func TestDaemonCodecPolicyConvertsEveryOwner(t *testing.T) {
-	source, target := startAutomaticDaemonPair(t)
-	addTestVolume(t, source.node, "data", "hdd", 4<<20)
-	addTestVolume(t, target.node, "data", "hdd", 4<<20)
-	bucket, _ := createProtocolBucket(t, source.node, "distributed-codec")
-	admin := source.node.cfg.Auth.BootstrapAdmin
-	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
-	defer cancel()
-	c, err := client.Dial(ctx, source.node.cfg.Node.Advertise, admin.Username, admin.Password, client.BucketID(bucket.ID()), "fs")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer c.Close()
-	payload := bytes.Repeat([]byte{0x21}, 1<<20)
-	ids := []client.ObjectID{{1}, {0x81}}
-	versions := map[client.ObjectID]uint64{}
-	for _, id := range ids {
-		info, err := c.Put(ctx, id, payload, client.PutOptions{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		versions[id] = info.Length
-	}
-	description := bucket.Describe()
-	oldVersion := description.Policy.Version
-	description.Policy.Version++
-	description.Policy.Compression = "gzip"
-	draft := &Bucket{description: description}
-	body := client.Encoder{B: bucketPolicyBody(t, draft)}
-	body.U64(oldVersion)
-	message := client.Message{Kind: client.Request, Opcode: client.BucketSetPolicy, ID: client.NewRequestID(), Body: body.B}
-	deadline := time.Now().Add(10 * time.Second)
-	status := 503
-	for status == 503 && time.Now().Before(deadline) {
-		status, _ = bucketHTTPReply(t, target.node, message, admin.Username, admin.Password)
-		if status == 503 {
-			time.Sleep(50 * time.Millisecond)
-		}
-	}
-	if status != 202 && status != 200 {
-		t.Fatal("codec intent", status)
-	}
-	deadline = time.Now().Add(15 * time.Second)
-	for {
-		complete := true
-		for _, node := range []*Server{source.node, target.node} {
-			b, err := node.Bucket(bucket.ID())
-			if err != nil {
-				t.Fatal(err)
-			}
-			description := b.Describe()
-			complete = complete && description.DesiredPolicy == nil && description.Policy.Compression == "gzip"
-		}
-		if complete {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("global codec conversion did not finish")
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
-	for _, id := range ids {
-		got, info, err := c.Get(ctx, id)
-		if err != nil || !bytes.Equal(got, payload) || info.Length != versions[id] || info.Compression != uint8(volume.Gzip) {
-			t.Fatal("codec conversion changed content or missed owner", id, info, err)
-		}
-	}
-	for _, node := range []*Server{source.node, target.node} {
-		for _, entry := range node.placement.Load().bucketEntries(client.ID(bucket.ID())) {
-			if entry.PolicyVersion != oldVersion+1 {
-				t.Fatal("map omitted policy completion")
-			}
-		}
-	}
-	target = restartDaemonTestNode(t, target)
-	if b, err := target.node.Bucket(bucket.ID()); err != nil || b.Describe().Policy.Compression != "gzip" || b.Describe().DesiredPolicy != nil {
-		t.Fatal("restart lost converted policy", err)
-	}
-}
-
 func TestDaemonStorageClassPolicyMovesToEligibleOwner(t *testing.T) {
 	source, target := startAutomaticDaemonPair(t)
 	addTestVolume(t, source.node, "hdd-data", "hdd", 4<<20)
@@ -994,8 +914,7 @@ func TestDaemonStorageClassPolicyMovesToEligibleOwner(t *testing.T) {
 	desired := cloneBucketDescription(old)
 	desired.Policy.Version++
 	desired.Policy.StorageStrategy = "ssd"
-	// A combined codec/class change must re-encode during the range handoff.
-	desired.Policy.Compression = "lz4"
+	// A class change moves the range without changing object bytes.
 	body := client.Encoder{B: bucketPolicyBody(t, &Bucket{description: desired})}
 	body.U64(old.Policy.Version)
 	message := client.Message{Kind: client.Request, Opcode: client.BucketSetPolicy, ID: client.NewRequestID(), Body: body.B}
@@ -1019,7 +938,7 @@ func TestDaemonStorageClassPolicyMovesToEligibleOwner(t *testing.T) {
 				t.Fatal(err)
 			}
 			d := local.Describe()
-			complete = complete && d.DesiredPolicy == nil && d.Policy.StorageStrategy == "ssd" && d.Policy.Compression == "lz4"
+			complete = complete && d.DesiredPolicy == nil && d.Policy.StorageStrategy == "ssd"
 		}
 		if complete {
 			break
@@ -1032,8 +951,8 @@ func TestDaemonStorageClassPolicyMovesToEligibleOwner(t *testing.T) {
 	}
 	for _, id := range ids {
 		got, info, err := c.Get(ctx, id)
-		if err != nil || !bytes.Equal(got, payload) || info.Length != versions[id] || info.Compression != uint8(volume.LZ4) {
-			t.Fatal("class migration changed content/codec", id, info, err)
+		if err != nil || !bytes.Equal(got, payload) || info.Length != versions[id] {
+			t.Fatal("class migration changed content", id, info, err)
 		}
 	}
 	for _, node := range []*Server{source.node, target.node} {

@@ -20,13 +20,12 @@ type rangePlan struct {
 	Source, Target  client.ID
 	Volume          volume.ID
 	Moving          client.RangeEntry
-	Compression     volume.Compression
 	Physical        uint64
 	ReplicaAdd      bool
 	ReplicaRemove   bool
 	ReplicaPromote  bool
 	ReplicaRelocate bool
-	CodecOnly       bool
+	PolicyOnly      bool
 }
 
 func (p rangePlan) marshal() ([]byte, error) {
@@ -55,7 +54,7 @@ func (p rangePlan) marshal() ([]byte, error) {
 	if p.ReplicaRelocate {
 		schema = 6
 	}
-	if p.CodecOnly {
+	if p.PolicyOnly {
 		schema = 7
 	}
 	e.U16(schema)
@@ -66,7 +65,7 @@ func (p rangePlan) marshal() ([]byte, error) {
 	e.ID(client.ID(p.Volume))
 	e.B = append(e.B, p.Moving.Start[:]...)
 	e.U16(p.Moving.PrefixBits)
-	e.U8(uint8(p.Compression))
+	e.U8(0) // Deprecated record byte; retain the journal layout.
 	e.U64(p.Physical)
 	if schema >= 2 {
 		e.ID(p.Attempt)
@@ -96,7 +95,9 @@ func decodeRangePlan(b []byte) (rangePlan, error) {
 	p := rangePlan{Before: before, After: after, Source: d.ID(), Target: d.ID(), Volume: volume.ID(d.ID())}
 	copy(p.Moving.Start[:], d.Take(32))
 	p.Moving.PrefixBits = d.U16()
-	p.Compression = volume.Compression(d.U8())
+	if d.U8() != 0 {
+		return rangePlan{}, client.ErrProtocol
+	}
 	p.Physical = d.U64()
 	if schema >= 2 && schema <= 7 {
 		p.Attempt = d.ID()
@@ -123,7 +124,7 @@ func decodeRangePlan(b []byte) (rangePlan, error) {
 		}
 	}
 	if schema == 7 {
-		p.CodecOnly = true
+		p.PolicyOnly = true
 	}
 	if schema == 6 {
 		p.ReplicaRelocate = d.Bool()
@@ -145,15 +146,15 @@ func (p rangePlan) contains(id volume.ObjectID) bool {
 	return err == nil && bytes.Compare(id[:], p.Moving.Start[:]) >= 0 && (toEnd || bytes.Compare(id[:], end[:]) < 0)
 }
 func (p rangePlan) validate() error {
-	if p.Before.Validate() != nil || p.After.Validate() != nil || p.Before.Generation != p.After.Generation || p.Before.Revision != p.After.Revision || p.Source == (client.ID{}) || p.Target == (client.ID{}) || p.Volume == (volume.ID{}) || p.Compression > volume.XZ || len(p.Before.Entries) != 1 || p.Before.Bucket != p.After.Bucket || p.Before.Membership != p.After.Membership || p.Before.Begin != p.After.Begin || p.Before.ToEnd != p.After.ToEnd || !p.Before.ToEnd && p.Before.End != p.After.End {
+	if p.Before.Validate() != nil || p.After.Validate() != nil || p.Before.Generation != p.After.Generation || p.Before.Revision != p.After.Revision || p.Source == (client.ID{}) || p.Target == (client.ID{}) || p.Volume == (volume.ID{}) || len(p.Before.Entries) != 1 || p.Before.Bucket != p.After.Bucket || p.Before.Membership != p.After.Membership || p.Before.Begin != p.After.Begin || p.Before.ToEnd != p.After.ToEnd || !p.Before.ToEnd && p.Before.End != p.After.End {
 		return client.ErrProtocol
 	}
 	old := p.Before.Entries[0]
-	if p.CodecOnly {
+	if p.PolicyOnly {
 		if p.ReplicaAdd || p.ReplicaRemove || p.ReplicaPromote || p.ReplicaRelocate {
 			return client.ErrProtocol
 		}
-		return p.validatePGCodec()
+		return p.validatePGPolicyUpdate()
 	}
 	flags := 0
 	for _, flag := range []bool{p.ReplicaAdd, p.ReplicaRemove, p.ReplicaPromote, p.ReplicaRelocate} {
@@ -271,13 +272,13 @@ func (p rangePlan) movingPolicyVersion() uint64 {
 
 // Split only along the selected path, retaining at most 256 sibling ranges.
 // Claiming the complete old group prevents competing imagined child owners.
-func planRangeMove(before client.MapPatch, moving client.RangeEntry, target client.ID, volumeID volume.ID, class uint8, codec volume.Compression, physical uint64) (rangePlan, error) {
+func planRangeMove(before client.MapPatch, moving client.RangeEntry, target client.ID, volumeID volume.ID, class uint8, physical uint64) (rangePlan, error) {
 	if before.Validate() != nil || len(before.Entries) != 1 || len(before.Entries[0].Locations) != 1 {
 		return rangePlan{}, client.ErrProtocol
 	}
 	old := before.Entries[0]
 	source := old.Locations[0].Node
-	p := rangePlan{Attempt: client.NewRequestID(), Before: before, After: before, Source: source, Target: target, Volume: volumeID, Moving: moving, Compression: codec, Physical: physical}
+	p := rangePlan{Attempt: client.NewRequestID(), Before: before, After: before, Source: source, Target: target, Volume: volumeID, Moving: moving, Physical: physical}
 	p.After.Entries = nil
 	current := old
 	for current.PrefixBits < moving.PrefixBits {
