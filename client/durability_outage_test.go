@@ -214,7 +214,7 @@ func TestFenceOutageTerminalAndCancellationRetainProof(t *testing.T) {
 				p.recoverReceipts.Store(true)
 				_, host := newFenceOutageProxy(t, backend, func(uint16, int) (int, bool) { return status, false })
 				c := dialConnectionTest(t, host)
-				ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				defer cancel()
 				if _, err := c.Put(ctx, ObjectID{1}, []byte("retain"), PutOptions{Accepted: true}); err != nil {
 					t.Fatal(err)

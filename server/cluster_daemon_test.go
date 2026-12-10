@@ -58,7 +58,9 @@ func startDaemonTestNode(t *testing.T, path string, config *Config, automatic ..
 		ln.Close()
 		t.Fatal(err)
 	}
+	s.mu.Lock()
 	s.cfg.Auth.BootstrapAdmin.Password = "normal-admin-test-password"
+	s.mu.Unlock()
 	// Most daemon fixtures require a write-ready node. Availability during
 	// cold recovery is tested independently through the real Run listener.
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -90,7 +92,9 @@ func restartDaemonTestNode(t *testing.T, d *daemonTestNode) *daemonTestNode {
 		ln.Close()
 		t.Fatal("restart open:", err)
 	}
+	s.mu.Lock()
 	s.cfg.Auth.BootstrapAdmin.Password = "normal-admin-test-password"
+	s.mu.Unlock()
 	// Most daemon fixtures require a write-ready node. Availability during
 	// cold recovery is tested independently through the real Run listener.
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

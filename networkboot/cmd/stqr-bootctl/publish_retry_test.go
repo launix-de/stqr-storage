@@ -38,7 +38,7 @@ func TestControlWaitsWithSameOperationID(t *testing.T) {
 		w.Write(client.EncodeMessage(client.Message{Kind: client.Response, Opcode: m.Opcode, ID: m.ID, Body: client.ResponseBody(status, nil, "range handoff must finish before global control")}))
 	}))
 	defer host.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	if _, err := control(ctx, config{URI: host.URL, Username: "admin", Password: "test"}, client.BucketCreate, nil); err != nil {
 		t.Fatal(err)

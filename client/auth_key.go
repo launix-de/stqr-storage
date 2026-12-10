@@ -198,7 +198,14 @@ func AuthenticationHeaders(ctx context.Context, endpoint, username, password str
 	}
 	defer response.Body.Close()
 	if response.StatusCode != 200 {
-		return nil, &StatusError{Status: response.StatusCode, Message: "challenge request failed"}
+		message := "challenge request failed"
+		var rejection struct {
+			Error string `json:"error"`
+		}
+		if json.NewDecoder(io.LimitReader(response.Body, 4096)).Decode(&rejection) == nil && rejection.Error != "" {
+			message = rejection.Error
+		}
+		return nil, &StatusError{Status: response.StatusCode, Message: message}
 	}
 	var challenge struct {
 		Salt  string `json:"salt"`

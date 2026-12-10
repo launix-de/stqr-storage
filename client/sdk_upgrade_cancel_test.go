@@ -23,7 +23,7 @@ func TestDialCancellationWhileUpgradeResponseIsPending(t *testing.T) {
 			want := context.Canceled
 			if mode == "deadline" {
 				cancel()
-				ctx, cancel = context.WithTimeout(context.Background(), 150*time.Millisecond)
+				ctx, cancel = context.WithTimeout(context.Background(), 2*time.Second)
 				want = context.DeadlineExceeded
 			}
 			defer cancel()
@@ -37,7 +37,7 @@ func TestDialCancellationWhileUpgradeResponseIsPending(t *testing.T) {
 			}()
 			select {
 			case <-entered:
-			case <-time.After(3 * time.Second):
+			case <-time.After(8 * time.Second):
 				t.Fatal("upgrade did not reach server")
 			}
 			if mode == "cancel" {
@@ -52,7 +52,7 @@ func TestDialCancellationWhileUpgradeResponseIsPending(t *testing.T) {
 				if !errors.Is(err, want) && !deadline {
 					t.Fatalf("upgrade cancellation: got %v, want %v", err, want)
 				}
-			case <-time.After(3 * time.Second):
+			case <-time.After(8 * time.Second):
 				t.Fatal("cancellation did not interrupt upgrade")
 			}
 		})

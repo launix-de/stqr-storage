@@ -41,7 +41,9 @@ func testServer(t *testing.T) *Server {
 	if e != nil {
 		t.Fatal(e)
 	}
+	s.mu.Lock()
 	s.cfg.Auth.BootstrapAdmin.Password = "test-bootstrap-password"
+	s.mu.Unlock()
 	t.Cleanup(func() { s.Close() })
 	return s
 }

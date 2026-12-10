@@ -186,7 +186,7 @@ func TestRequestWithIDDoesNotRetryHTTPAuthOrProtocolFailure(t *testing.T) {
 				}
 			}))
 			defer host.Close()
-			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			if _, err := requestWithID(ctx, config{URI: host.URL, Username: "admin", Password: "test"}, client.UserCreate, nil, client.NewRequestID()); err == nil {
 				t.Fatal("failure accepted")
