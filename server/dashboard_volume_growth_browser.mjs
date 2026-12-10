@@ -7,8 +7,9 @@ try{
  const page=await browser.newPage({viewport:{width:1440,height:1050}}),errors=[];page.on('pageerror',e=>errors.push(e.message));
  await page.goto(cfg.url);await page.locator('#username').fill(cfg.username);await page.locator('#password').fill(cfg.password);await page.locator('#login-form button[type=submit]').click();
  const dialog=page.locator('#grow-dialog'),size=page.locator('#grow-size'),submit=page.locator('#grow-submit');
+ const waitEnabled=async()=>{for(let i=0;i<200;i++){if(await size.isEnabled())return;await page.waitForTimeout(50)}throw Error('Growth size field remained disabled')};
  const row=id=>page.locator(`[data-volume="${id}"][data-node="${cfg.node}"]`);
- await row(cfg.file).locator('[data-grow]').click();await size.waitFor();await page.waitForFunction(()=>!document.querySelector('#grow-size').disabled);
+ await row(cfg.file).locator('[data-grow]').click();await size.waitFor();await waitEnabled();
  await page.locator('#grow-source').filter({hasText:'Dateivolume'}).waitFor();
  await size.fill('2M');if(!await submit.isDisabled())throw Error('Shrinking enabled');
  await size.fill('4194305');if(!await submit.isDisabled())throw Error('Unaligned growth enabled');
@@ -18,10 +19,10 @@ try{
  await size.fill('8MiB');await page.locator('#grow-added').filter({hasText:'4 MiB'}).waitFor();
  if(process.env.STQR_GROW_UI_SCREENSHOT)await page.screenshot({path:process.env.STQR_GROW_UI_SCREENSHOT});
  await submit.click();await dialog.waitFor({state:'hidden'});await row(cfg.file).getByText('8 MiB',{exact:false}).first().waitFor();
- await row(cfg.ram).locator('[data-grow]').click();await page.waitForFunction(()=>!document.querySelector('#grow-size').disabled);await page.locator('#grow-source').filter({hasText:'RAM-Volume'}).waitFor();
+ await row(cfg.ram).locator('[data-grow]').click();await waitEnabled();await page.locator('#grow-source').filter({hasText:'RAM-Volume'}).waitFor();
  await size.fill('4M');await submit.click();await dialog.waitFor({state:'hidden'});
- await row(cfg.file).locator('[data-grow]').click();await page.waitForFunction(()=>!document.querySelector('#grow-size').disabled);
- await page.locator('#grow-refresh').click();await page.waitForFunction(()=>!document.querySelector('#grow-size').disabled);
+ await row(cfg.file).locator('[data-grow]').click();await waitEnabled();
+ await page.locator('#grow-refresh').click();await waitEnabled();
  if(await size.inputValue()!=='8M')throw Error('Reloaded capacity stale');
  await page.setViewportSize({width:390,height:844});if(await dialog.evaluate(el=>el.getBoundingClientRect().width>innerWidth))throw Error('Growth dialog overflows mobile viewport');
  await dialog.locator('[data-grow-close]').first().click();
