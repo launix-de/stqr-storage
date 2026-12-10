@@ -61,7 +61,7 @@ func (s *Server) prepareAdminDraft(m client.Message, actor principal) (_ *adminD
 		}
 	}()
 	current, err := preview.findAccount(actor.User.Name)
-	if err != nil || current.ID != actor.User.ID || (current.Role != "ADMIN" && !prefixBucketCreateOpcode(m.Opcode)) || current.Disabled || (actor.connection == nil && !constantEqual(current.PasswordHash, actor.User.PasswordHash) || actor.connection != nil && (actor.connection.accountID != current.ID || actor.connection.accountRevision != frontendAccountRevision(current))) {
+	if err != nil || current.ID != actor.User.ID || (current.Role != "ADMIN" && !prefixBucketCreateOpcode(m.Opcode)) || current.Disabled || (actor.connection == nil && !sameAccountCredential(current, actor.User) || actor.connection != nil && (actor.connection.accountID != current.ID || actor.connection.accountRevision != frontendAccountRevision(current))) {
 		return nil, fail(403, "current administrator required")
 	}
 	// Socket verifiers are deliberately erased after upgrade. requireAdmin above

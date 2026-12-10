@@ -4,6 +4,7 @@
 import argparse
 import contextlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import time
@@ -11,14 +12,19 @@ from common import HERE, cli, ctl, require, run, staging
 
 
 @contextlib.contextmanager
-def editor_gateway(config, bucket, work):
+def editor_gateway(config, bucket, work, serial=False, kernel_append=''):
     ready = Path(work) / 'ready.json'
     command = [str(HERE / 'serve'), '--config', str(Path(config).resolve()),
                bucket, '--edit', '--no-dhcp', '--http-port', '0',
                '--interface', 'lo', '--bind', '127.0.0.1',
                '--server', '10.0.2.2', '--clients', '127.0.0.1/32',
                '--cache', str(Path(work) / 'gateway'), '--ready-file', str(ready)]
-    process = subprocess.Popen(command)
+    environment = os.environ.copy()
+    if serial:
+        environment['STQR_TEST_SERIAL'] = '1'
+    if kernel_append:
+        environment['STQR_TEST_KERNEL_APPEND'] = kernel_append
+    process = subprocess.Popen(command, env=environment)
     try:
         deadline = time.monotonic() + 900
         while not ready.exists():
@@ -52,6 +58,8 @@ def main():
     p.add_argument('--cpus', type=int, default=2)
     p.add_argument('--uefi', help='optional OVMF firmware file')
     p.add_argument('--work-dir', default='/var/tmp', help='private gateway artifact cache directory')
+    p.add_argument('--serial-stdio', action='store_true', help='connect the guest serial console to this terminal')
+    p.add_argument('--kernel-append', default='', help='extra kernel arguments for a diagnostic edit boot')
     args = p.parse_args()
     if args.bucket_name and args.bucket:
         p.error('specify the bucket only once')
@@ -71,13 +79,15 @@ def main():
     # export/import, offline maintenance lease, or filesystem-wide lock is used.
     ctl(args.config, 'check-image', target, capture=True)
     with staging(args.work_dir, 'stqr-edit-') as work:
-        with editor_gateway(args.config, target, work) as url:
+        with editor_gateway(args.config, target, work, args.serial_stdio, args.kernel_append) as url:
             command = ['qemu-system-x86_64', '-name', 'STQR image editor: ' + target,
                        '-machine', 'accel=kvm:tcg', '-m', str(args.memory),
                        '-smp', str(args.cpus), '-boot', 'n',
                        '-nic', 'user,model=virtio-net-pci,bootfile=' + url]
             if args.uefi:
                 command += ['-bios', str(Path(args.uefi).resolve())]
+            if args.serial_stdio:
+                command += ['-serial', 'stdio', '-monitor', 'none']
             print('Editing', target, 'directly; shut down the guest to finish.', flush=True)
             run(*command)
     print('Saved', target, flush=True)

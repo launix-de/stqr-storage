@@ -53,7 +53,7 @@ func (s *Server) browserOriginAllowed(r *http.Request) bool {
 	return false
 }
 func browserPath(path string) bool {
-	return path == "/api/ws" || path == "/api/bucket-connect" || path == "/api/bucket-tunnel"
+	return path == "/api/ws" || path == "/api/bucket-connect" || path == "/api/bucket-tunnel" || path == "/api/auth/challenge"
 }
 
 // Browser WebSocket constructors cannot set HTTP headers. Encode only the

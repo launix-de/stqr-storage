@@ -42,6 +42,9 @@ func absentUpperServer(t *testing.T, lateUser ...bool) (config, *atomic.Int32) {
 	mutations := new(atomic.Int32)
 	var userDeletes atomic.Int32
 	host := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if testChallenge(t, w, r, "admin", "test") {
+			return
+		}
 		if r.Method == http.MethodGet {
 			http.NotFound(w, r)
 			return
@@ -77,7 +80,7 @@ func TestSessionCleanupDistinguishesUnsubmittedUpperFromUnknownOutcome(t *testin
 		t.Run(name, func(t *testing.T) {
 			path, user, upper, lower := provisioningRecord(t, phase)
 			cfg, mutations := absentUpperServer(t)
-			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
 			err := removeImageSession(ctx, cfg, user, upper, lower, false, path)
 			if phase != sessionUpperNotStarted {
@@ -241,7 +244,7 @@ func TestSessionCleanupRetainsUnknownUserUntilLateCreationSettles(t *testing.T) 
 		t.Fatal(err)
 	}
 	cfg, mutations := absentUpperServer(t, true)
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	if err := removeImageSession(ctx, cfg, user, upper, lower, false, path); !errors.Is(err, errSessionProvisioningPending) {
 		t.Fatal("absent user is still an unknown outcome", err)

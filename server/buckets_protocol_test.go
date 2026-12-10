@@ -15,7 +15,6 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
-	"golang.org/x/crypto/bcrypt"
 )
 
 func bucketInfoRequest(name string) client.Message {
@@ -29,11 +28,11 @@ func bucketProtocolUser(t *testing.T, s *Server) account {
 	if err := s.readBlob("accounts", &image); err != nil {
 		t.Fatal(err)
 	}
-	hash, err := bcrypt.GenerateFromPassword([]byte("bucket-test-password"), bcrypt.MinCost)
+	_, public, err := client.DeriveCredential("bucket-test-password", [16]byte{1, 3, 5, 7, 9, 11, 13, 15, 2, 4, 6, 8, 10, 12, 14, 16})
 	if err != nil {
 		t.Fatal(err)
 	}
-	user := account{ID: newID(), Name: "bucket-user", Role: "USER", PasswordHash: string(hash)}
+	user := account{ID: newID(), Name: "bucket-user", Role: "USER", PublicKey: public}
 	image.Users = append(image.Users, user)
 	if err = s.writeBlob("accounts", image); err != nil {
 		t.Fatal(err)
@@ -44,7 +43,7 @@ func bucketHTTPReply(t *testing.T, s *Server, m client.Message, username, passwo
 	t.Helper()
 	req := httptest.NewRequest(http.MethodPost, "http://localhost/api/message", bytes.NewReader(client.EncodeMessage(m)))
 	req.RemoteAddr = "127.0.0.1:12345"
-	req.SetBasicAuth(username, password)
+	req.Header = testAuthHeaders(t, s, username, password)
 	format := "fs"
 	if len(m.Body) >= 16 {
 		d := client.Decoder{B: m.Body}
@@ -180,7 +179,7 @@ func TestBucketInfoDoesNotWaitForControlJournal(t *testing.T) {
 	admin := s.cfg.Auth.BootstrapAdmin
 	req := httptest.NewRequest(http.MethodPost, "http://localhost/api/message", bytes.NewReader(client.EncodeMessage(bucketInfoRequest("system"))))
 	req.RemoteAddr = "127.0.0.1:12345"
-	req.SetBasicAuth(admin.Username, admin.Password)
+	req.Header = testAuthHeaders(t, s, admin.Username, admin.Password)
 	req.Header.Set(client.FormatHeader, "fs")
 	recorder := httptest.NewRecorder()
 	done := make(chan struct{})
@@ -215,7 +214,7 @@ func TestBucketInfoWebSocketRevocation(t *testing.T) {
 	host := httptest.NewServer(s.Handler())
 	defer host.Close()
 	request, _ := http.NewRequest(http.MethodGet, host.URL, nil)
-	request.SetBasicAuth(user.Name, "bucket-test-password")
+	request.Header = testAuthHeaders(t, s, user.Name, "bucket-test-password")
 	request.Header.Set(client.BucketHeader, b.ID().String())
 	request.Header.Set(client.FormatHeader, "fs")
 	dialer := websocket.Dialer{Subprotocols: []string{"stqr.v2"}}

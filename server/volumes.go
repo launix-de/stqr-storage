@@ -497,6 +497,11 @@ func (s *Server) configViewMetadata(ctx context.Context) (map[string]any, error)
 		mode = "cluster-preparation"
 	}
 	view := map[string]any{"config": c, "config_path": s.configPath, "active_listen": s.running.Node.Listen, "active_volumes_dir": s.volumesDir, "restart_required": restart, "mode": mode, "system_bucket_placement": "everywhere", "node_versions": versions, "memory": s.memoryBudgetView()}
+	if initial := initialBootstrapMarker(s.configPath); initial.Username != "" && initial.PublicKey != "" {
+		if account, err := s.findAccount(initial.Username); err == nil && account.PublicKey == initial.PublicKey {
+			view["bootstrap_password_active"] = true
+		}
+	}
 	if image := s.currentSystem.Load(); image != nil {
 		members, excluded := []string{}, []string{}
 		for _, member := range image.manifest.Membership.Members {

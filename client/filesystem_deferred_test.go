@@ -30,7 +30,7 @@ type deferredFSPeer struct {
 
 func newDeferredFSPeer(t *testing.T, caps uint64) (*deferredFSPeer, *httptest.Server) {
 	p := &deferredFSPeer{memory: NewMemoryFilesystemStore(), caps: caps, boot: ID{33}}
-	host := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	host := newSignedTestServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ws, err := (&websocket.Upgrader{Subprotocols: []string{"stqr.v2"}}).Upgrade(w, r, nil)
 		if err != nil {
 			return

@@ -3,7 +3,6 @@ package server
 
 import (
 	"context"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"net/http"
@@ -26,8 +25,7 @@ func TestBucketFormatNativeContract(t *testing.T) {
 	user := bucketProtocolUser(t, s)
 	a := s.cfg.Auth.BootstrapAdmin
 	open := func(name, password, format string) int {
-		h := http.Header{}
-		h.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(name+":"+password)))
+		h := testAuthHeaders(t, s, name, password)
 		h.Set(client.BucketHeader, b.ID().String())
 		if format != "" {
 			h.Set(client.FormatHeader, format)
@@ -233,7 +231,7 @@ func TestBucketFormatBackgroundAndInvalidUpgradeDoNotBind(t *testing.T) {
 		t.Fatal(err)
 	}
 	a := s.cfg.Auth.BootstrapAdmin
-	req.SetBasicAuth(a.Username, a.Password)
+	req.Header = testAuthHeaders(t, s, a.Username, a.Password)
 	req.Header.Set(client.BucketHeader, b.ID().String())
 	req.Header.Set(client.FormatHeader, "custom-client")
 	req.Header.Set("Sec-WebSocket-Protocol", "stqr.v2")
@@ -258,10 +256,7 @@ func TestBucketFormatDeniedUpgradeDoesNotBind(t *testing.T) {
 			host := httptest.NewServer(s.Handler())
 			defer host.Close()
 			a := s.cfg.Auth.BootstrapAdmin
-			header := http.Header{}
-			header.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(a.Username+":"+a.Password)))
-			header.Set(client.BucketHeader, b.ID().String())
-			header.Set(client.FormatHeader, "custom-client")
+			headers := []http.Header{testAuthHeaders(t, s, a.Username, a.Password), testAuthHeaders(t, s, a.Username, a.Password)}
 			want := 403
 			reset := func() {}
 			switch mode {
@@ -272,6 +267,10 @@ func TestBucketFormatDeniedUpgradeDoesNotBind(t *testing.T) {
 			}
 			t.Cleanup(reset)
 			open := func() (int, error) {
+				header := headers[0]
+				headers = headers[1:]
+				header.Set(client.BucketHeader, b.ID().String())
+				header.Set(client.FormatHeader, "custom-client")
 				conn, response, err := (&websocket.Dialer{Subprotocols: []string{"stqr.v2"}, HandshakeTimeout: 5 * time.Second}).Dial("ws"+strings.TrimPrefix(host.URL, "http")+"/api/ws", header)
 				if conn != nil {
 					conn.Close()

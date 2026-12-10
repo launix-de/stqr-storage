@@ -746,8 +746,10 @@ static void allocation_before_transport(void) {
 }
 static void rejected_handshake(void) {
     struct stqr_socket socket={.send_error=SQ_SEND_NOT_SUBMITTED};stqr_client c={0};
-    c.socket=&socket;c.authorization="";c.bucket.bytes[0]=1;
-    assert(handshake(&c)==-EINTR&&!c.durability_lost&&!socket.closed);
+    c.socket=&socket;c.authorization="user:password";c.bucket.bytes[0]=1;
+    /* This socket-only fixture has no HTTP challenge peer. Authentication
+     * must fail before any WebSocket bytes or credentials are submitted. */
+    assert(handshake(&c)==-EOPNOTSUPP&&!c.durability_lost&&!socket.closed&&!socket.sends);
 }
 static stqr_client *space_client(struct stqr_socket *socket) {
  stqr_client *c=sq_alloc(sizeof(*c));assert(c);c->socket=socket;c->bucket.bytes[0]=1;

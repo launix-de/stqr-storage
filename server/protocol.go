@@ -93,7 +93,7 @@ func (s *Server) dispatchAs(m client.Message, ws *wsSession, p principal) ([]byt
 		return s.bufferedResponse(ctx, ws, status, nil, err.Error())
 	}
 
-	if m.Opcode >= clusterJoinStatus && m.Opcode <= clusterJoinPrepare {
+	if m.Opcode >= clusterJoinStatus && m.Opcode <= clusterJoinPrepare || m.Opcode == clusterJoinChallenge {
 		if ws != nil && m.Opcode == clusterJoinPrepare {
 			return s.bufferedResponse(ctx, ws, 400, nil, "use the native HTTP message endpoint for join")
 		}

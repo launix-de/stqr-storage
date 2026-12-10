@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
 	"gopkg.in/yaml.v3"
 )
@@ -38,9 +39,28 @@ type NodeConfig struct {
 	DataDir                string `yaml:"data_dir" json:"data_dir"`
 }
 type BootstrapAdmin struct {
-	Username string `yaml:"username" json:"username"`
-	Password string `yaml:"password" json:"-"`
+	Username  string `yaml:"username" json:"username"`
+	PublicKey string `yaml:"public_key,omitempty" json:"-"`
+	Password  string `yaml:"password,omitempty" json:"-"` // initial credential retained for recovery; hidden from dashboard/API
 }
+type bootstrapMarker struct {
+	Username  string `yaml:"username"`
+	PublicKey string `yaml:"public_key"`
+}
+
+func initialBootstrapMarker(path string) bootstrapMarker {
+	var document struct {
+		Auth struct {
+			BootstrapAdmin bootstrapMarker `yaml:"bootstrap_admin"`
+		} `yaml:"auth"`
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || yaml.Unmarshal(data, &document) != nil {
+		return bootstrapMarker{}
+	}
+	return document.Auth.BootstrapAdmin
+}
+
 type AuthConfig struct {
 	ClusterToken   string         `yaml:"cluster_token" json:"-"`
 	BootstrapAdmin BootstrapAdmin `yaml:"bootstrap_admin" json:"bootstrap_admin"`
@@ -106,8 +126,8 @@ func ParseOptions(args []string, output io.Writer) (Options, error) {
 	f.SetOutput(output)
 	o := Options{values: map[string]string{}}
 	f.StringVar(&o.ConfigPath, "config", "stqr.yaml", "node configuration file (YAML)")
-	defaults := map[string]string{"maxram": "", "port": "7419", "listen": "", "connect": "", "advertise": "", "name": "", "data-dir": "", "volumes-dir": "", "ram-bytes": "", "ramcache-bytes": "", "system-volume-bytes": "", "allow-subnet": ""}
-	descriptions := map[string]string{"maxram": "bootstrap working-memory percentage (1-50; 0/default uses 25); minimum 16 MiB; committed cluster policy wins", "port": "HTTP/WebSocket port", "listen": "HTTP bind address, e.g. 127.0.0.1:7419", "connect": "existing cluster seed URL (multinode stub)", "advertise": "advertised http:// address", "name": "display name of this node", "data-dir": "local node data directory", "volumes-dir": "volume directory (also VOLUMES_DIR)", "ram-bytes": "optional RAM budget in bytes; 0 uses available system RAM", "ramcache-bytes": "read-cache budget in bytes (reserved)", "system-volume-bytes": "initial admin volume size in bytes", "allow-subnet": "allowed IPv4/IPv6 CIDRs, comma separated; empty allows all"}
+	defaults := map[string]string{"maxram": "", "port": "7419", "listen": "", "connect": "", "advertise": "", "name": "", "data-dir": "", "volumes-dir": "", "ram-bytes": "", "ramcache-bytes": "", "system-volume-bytes": "", "allow-subnet": "", "bootstrap-public-key": ""}
+	descriptions := map[string]string{"maxram": "bootstrap working-memory percentage (1-50; 0/default uses 25); minimum 16 MiB; committed cluster policy wins", "port": "HTTP/WebSocket port", "listen": "HTTP bind address, e.g. 127.0.0.1:7419", "connect": "existing cluster seed URL (multinode stub)", "advertise": "advertised http:// address", "name": "display name of this node", "data-dir": "local node data directory", "volumes-dir": "volume directory (also VOLUMES_DIR)", "ram-bytes": "optional RAM budget in bytes; 0 uses available system RAM", "ramcache-bytes": "read-cache budget in bytes (reserved)", "system-volume-bytes": "initial admin volume size in bytes", "allow-subnet": "allowed IPv4/IPv6 CIDRs, comma separated; empty allows all", "bootstrap-public-key": "client-generated stqr-pk1 public credential for a new cluster"}
 	refs := map[string]*string{}
 	for k, v := range defaults {
 		refs[k] = f.String(k, v, descriptions[k])
@@ -339,10 +359,16 @@ func loadConfig(path string, o Options) (Config, error) {
 		if c.Auth.ClusterToken, e = randomSecret(); e != nil {
 			return c, e
 		}
-		if c.Auth.BootstrapAdmin.Password, e = randomSecret(); e != nil {
-			return c, e
-		}
 		c.Auth.BootstrapAdmin.Username = "admin"
+		c.Auth.BootstrapAdmin.PublicKey = o.values["bootstrap-public-key"]
+		if c.Auth.BootstrapAdmin.PublicKey == "" {
+			if c.Auth.BootstrapAdmin.Password, e = randomSecret(); e != nil {
+				return c, e
+			}
+			if c.Auth.BootstrapAdmin.PublicKey, e = client.NewPublicCredential(c.Auth.BootstrapAdmin.Password); e != nil {
+				return c, e
+			}
+		}
 	}
 	if e = validateConfig(c); e != nil {
 		return c, e
@@ -384,7 +410,12 @@ func validateConfig(c Config) error {
 	if c.SystemVolumeBytes < volume.MinVolumeSize || c.RAMBytes < 0 || c.RAMCacheBytes < 0 {
 		return errors.New("invalid storage budget")
 	}
-	if c.Auth.ClusterToken == "" || !c.JoinPending && c.ControlVersion == 0 && (c.Auth.BootstrapAdmin.Username == "" || c.Auth.BootstrapAdmin.Password == "") {
+	if c.Auth.BootstrapAdmin.PublicKey != "" {
+		if _, e := client.ParsePublicCredential(c.Auth.BootstrapAdmin.PublicKey); e != nil {
+			return e
+		}
+	}
+	if c.Auth.ClusterToken == "" || !c.JoinPending && c.ControlVersion == 0 && (c.Auth.BootstrapAdmin.Username == "" || c.Auth.BootstrapAdmin.PublicKey == "") {
 		return errors.New("existing cluster credentials are missing; refusing to recreate them")
 	}
 	for _, origin := range c.BrowserOrigins {
@@ -436,6 +467,31 @@ func resolvePath(base, path string) string {
 // saveConfig commits a complete image with file+directory sync and mode 0600.
 // It never exposes bootstrap credentials through JSON marshalling.
 func saveConfig(path string, c Config) error {
+	// Cluster state updates may rebuild this local cache without the one-time
+	// bootstrap fields. Keep the recovery record in YAML until an operator
+	// deliberately edits the file; credential rotation makes its public key stale.
+	if existing, err := os.ReadFile(path); err == nil {
+		var previous struct {
+			ClusterID string `yaml:"cluster_id"`
+			Auth struct {
+				BootstrapAdmin BootstrapAdmin `yaml:"bootstrap_admin"`
+			} `yaml:"auth"`
+		}
+		if yaml.Unmarshal(existing, &previous) == nil &&
+			previous.ClusterID == c.ClusterID &&
+			previous.Auth.BootstrapAdmin.Username != "" &&
+			(c.Auth.BootstrapAdmin.Username == "" || previous.Auth.BootstrapAdmin.Username == c.Auth.BootstrapAdmin.Username) {
+			if c.Auth.BootstrapAdmin.Username == "" {
+				c.Auth.BootstrapAdmin.Username = previous.Auth.BootstrapAdmin.Username
+			}
+			if c.Auth.BootstrapAdmin.Password == "" {
+				c.Auth.BootstrapAdmin.Password = previous.Auth.BootstrapAdmin.Password
+			}
+			if c.Auth.BootstrapAdmin.PublicKey == "" {
+				c.Auth.BootstrapAdmin.PublicKey = previous.Auth.BootstrapAdmin.PublicKey
+			}
+		}
+	}
 	b, e := yaml.Marshal(c)
 	if e != nil {
 		return e

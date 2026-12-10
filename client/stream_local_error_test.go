@@ -7,7 +7,6 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"sync/atomic"
 	"syscall"
@@ -27,7 +26,7 @@ func testIncomingTransferLocalSinkFailure(t *testing.T, pendingWrite bool) {
 	failure := &os.PathError{Op: "write", Path: "memory-sink", Err: syscall.ENOSPC}
 	var requests, writes atomic.Int64
 	writeSeen := make(chan struct{}, 1)
-	host := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	host := newSignedTestServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := (&websocket.Upgrader{Subprotocols: []string{"stqr.v2"}}).Upgrade(w, r, nil)
 		if err != nil {
 			return

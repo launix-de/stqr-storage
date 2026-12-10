@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+import {authorizationHeader} from './auth.mjs';
 import {
   Writer,
   Reader,
@@ -550,12 +551,12 @@ export class Client {
     signal?.addEventListener("abort", this.externalAbort, { once: true });
     checkSignal(signal);
   }
-  async authorization() {
+  async authorization(endpoint = this.endpoint, signal) {
     if (!this.credentials) return "";
     const { username, password } = await this.credentials();
     if (!username || username.includes(":") || !password)
       throw RangeError("Invalid credentials");
-    return "Basic " + b64(username + ":" + password);
+    return (await authorizationHeader(endpoint, username, password, this.fetch, signal)).authorization;
   }
   async establish(endpoint, { node, signal } = {}) {
     if (this.closed) throw abortError();
@@ -591,7 +592,7 @@ export class Client {
       AbortSignal.timeout(this.requestTimeout),
     ]);
     checkSignal(signal);
-    const authorization = await this.authorization(),
+    let credential = await this.authorization(this.routing === "gateway" ? this.endpoint : endpoint, signal),
       csrf = typeof this.csrf === "function" ? this.csrf() : this.csrf;
     // Browser upgrades hide their HTTP rejection status. On upgrade failure,
     // this authenticated native preflight distinguishes temporary exclusion
@@ -602,7 +603,7 @@ export class Client {
           "X-STQR-Bucket": utf8Header(this.bucket ?? this.selector),
           "X-STQR-Format": utf8Header(this.format),
         };
-      if (authorization) headers.Authorization = authorization;
+      if (credential) headers.Authorization = credential;
       if (csrf) headers["X-CSRF-Token"] = csrf;
       let response;
       try {
@@ -628,7 +629,11 @@ export class Client {
       invariant(!this.bucket || this.bucket === result.bucket, "Bucket identity mismatch");
       this.bucket = result.bucket;
     };
-    if (!this.bucket) await preflight();
+    if (!this.bucket) {
+      await preflight();
+      // The preflight consumes its proof. A WebSocket upgrade needs a new one.
+      if (credential) credential = await this.authorization(this.routing === "gateway" && node ? this.endpoint : endpoint, signal);
+    }
     const u = new URL(this.routing === "gateway" ? this.endpoint : endpoint);
     u.protocol = u.protocol === "https:" ? "wss:" : "ws:";
     u.pathname =
@@ -640,7 +645,7 @@ export class Client {
       "bucket." + token(this.bucket),
       "format." + token(this.format),
     ];
-    if (authorization) protocols.push("auth." + token(authorization));
+    if (credential) protocols.push("auth." + token(credential));
     if (csrf) protocols.push("csrf." + csrf);
     const ws = new this.WebSocket(u.href, protocols);
     try { await new Promise((resolve, reject) => {

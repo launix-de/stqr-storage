@@ -27,6 +27,10 @@ type daemonTestNode struct {
 // controller, bootstrap, automatic peer managers and metadata publication.
 func startDaemonTestNode(t *testing.T, path string, config *Config, automatic ...bool) *daemonTestNode {
 	t.Helper()
+	_, bootstrapKey, keyErr := client.DeriveCredential("normal-admin-test-password", [16]byte{16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1})
+	if keyErr != nil {
+		t.Fatal(keyErr)
+	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -39,7 +43,7 @@ func startDaemonTestNode(t *testing.T, path string, config *Config, automatic ..
 			t.Fatal(err)
 		}
 	} else {
-		opts := Options{ConfigPath: path, values: map[string]string{"listen": ln.Addr().String(), "advertise": "http://" + ln.Addr().String()}}
+		opts := Options{ConfigPath: path, values: map[string]string{"listen": ln.Addr().String(), "advertise": "http://" + ln.Addr().String(), "bootstrap-public-key": bootstrapKey}}
 		cfg, err := loadConfig(path, opts)
 		if err != nil {
 			t.Fatal(err)
@@ -54,6 +58,9 @@ func startDaemonTestNode(t *testing.T, path string, config *Config, automatic ..
 		ln.Close()
 		t.Fatal(err)
 	}
+	s.mu.Lock()
+	s.cfg.Auth.BootstrapAdmin.Password = "normal-admin-test-password"
+	s.mu.Unlock()
 	// Most daemon fixtures require a write-ready node. Availability during
 	// cold recovery is tested independently through the real Run listener.
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -85,6 +92,9 @@ func restartDaemonTestNode(t *testing.T, d *daemonTestNode) *daemonTestNode {
 		ln.Close()
 		t.Fatal("restart open:", err)
 	}
+	s.mu.Lock()
+	s.cfg.Auth.BootstrapAdmin.Password = "normal-admin-test-password"
+	s.mu.Unlock()
 	// Most daemon fixtures require a write-ready node. Availability during
 	// cold recovery is tested independently through the real Run listener.
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -148,7 +158,11 @@ func TestDaemonControlBootstrapAndAutomaticJoin(t *testing.T) {
 	e.Text("replicated-user")
 	e.U8(0)
 	e.Bool(false)
-	e.Text("normal-admin-test-password")
+	public, err := client.NewPublicCredential("replicated-user-password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.Text(public)
 	m := client.Message{Kind: client.Request, Opcode: client.UserCreate, ID: client.NewRequestID(), Body: e.B}
 	_, status := source.node.dispatchAs(m, nil, actor)
 	if status != 201 {
@@ -165,7 +179,7 @@ func TestDaemonControlBootstrapAndAutomaticJoin(t *testing.T) {
 	// A direct fresh authentication on the admitted candidate uses the same
 	// native verifier, not the bootstrap password of an independent server.
 	r, _ := http.NewRequestWithContext(context.Background(), "GET", target.node.cfg.Node.Advertise+"/", nil)
-	r.SetBasicAuth("replicated-user", "normal-admin-test-password")
+	r.Header = testAuthHeaders(t, target.node, "replicated-user", "replicated-user-password")
 	if _, err := target.node.authenticate(r); err != nil {
 		t.Fatal("admitted user cannot authenticate", err)
 	}
@@ -173,7 +187,7 @@ func TestDaemonControlBootstrapAndAutomaticJoin(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if bytes.Contains(configBytes, []byte("normal-admin-test-password")) {
+	if bytes.Contains(configBytes, []byte("replicated-user-password")) {
 		t.Fatal("user password leaked into node config")
 	}
 	addTestVolume(t, source.node, "objects", "hdd", 5<<20)

@@ -99,6 +99,34 @@ func TestFormatCompatibilityFixture(t *testing.T) {
 		listener.Close()
 		t.Fatal(err)
 	}
+	username, password := cfg.Auth.BootstrapAdmin.Username, cfg.Auth.BootstrapAdmin.Password
+	if mode == "verify" {
+		// Historical checkpoints contain password hashes. Add a disposable
+		// public-key test administrator so format verification exercises the
+		// current client without an online legacy-password migration path.
+		username, password = "format-reader", "format-reader-password"
+		var accounts accountsImage
+		if err := s.readBlob("accounts", &accounts); err != nil {
+			t.Fatal(err)
+		}
+		found := false
+		for _, user := range accounts.Users {
+			if user.Name == username {
+				found = true
+				break
+			}
+		}
+		if !found {
+			public, err := client.NewPublicCredential(password)
+			if err != nil {
+				t.Fatal(err)
+			}
+			accounts.Users = append(accounts.Users, account{ID: newID(), Name: username, Role: "ADMIN", PublicKey: public})
+			if err := s.writeBlob("accounts", accounts); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
 	host := &http.Server{Handler: s.Handler()}
 	go host.Serve(listener)
 	t.Cleanup(func() {
@@ -127,7 +155,7 @@ func TestFormatCompatibilityFixture(t *testing.T) {
 		case "compat-s3":
 			format = "s3"
 		}
-		c, err := client.Dial(ctx, cfg.Node.Advertise, cfg.Auth.BootstrapAdmin.Username, cfg.Auth.BootstrapAdmin.Password, client.BucketID(id), format)
+		c, err := client.Dial(ctx, cfg.Node.Advertise, username, password, client.BucketID(id), format)
 		if err != nil {
 			t.Fatal(err)
 		}

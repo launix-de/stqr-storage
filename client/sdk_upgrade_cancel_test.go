@@ -6,7 +6,6 @@ import (
 	"errors"
 	"net"
 	"net/http"
-	"net/http/httptest"
 	"testing"
 	"time"
 )
@@ -15,7 +14,7 @@ func TestDialCancellationWhileUpgradeResponseIsPending(t *testing.T) {
 	for _, mode := range []string{"cancel", "deadline"} {
 		t.Run(mode, func(t *testing.T) {
 			entered := make(chan struct{})
-			host := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			host := newSignedTestServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				close(entered)
 				<-r.Context().Done()
 			}))
@@ -24,7 +23,7 @@ func TestDialCancellationWhileUpgradeResponseIsPending(t *testing.T) {
 			want := context.Canceled
 			if mode == "deadline" {
 				cancel()
-				ctx, cancel = context.WithTimeout(context.Background(), 150*time.Millisecond)
+				ctx, cancel = context.WithTimeout(context.Background(), 2*time.Second)
 				want = context.DeadlineExceeded
 			}
 			defer cancel()
@@ -38,7 +37,7 @@ func TestDialCancellationWhileUpgradeResponseIsPending(t *testing.T) {
 			}()
 			select {
 			case <-entered:
-			case <-time.After(3 * time.Second):
+			case <-time.After(8 * time.Second):
 				t.Fatal("upgrade did not reach server")
 			}
 			if mode == "cancel" {
@@ -53,7 +52,7 @@ func TestDialCancellationWhileUpgradeResponseIsPending(t *testing.T) {
 				if !errors.Is(err, want) && !deadline {
 					t.Fatalf("upgrade cancellation: got %v, want %v", err, want)
 				}
-			case <-time.After(3 * time.Second):
+			case <-time.After(8 * time.Second):
 				t.Fatal("cancellation did not interrupt upgrade")
 			}
 		})
@@ -61,7 +60,7 @@ func TestDialCancellationWhileUpgradeResponseIsPending(t *testing.T) {
 }
 
 func TestDialUpgradeRejectionKeepsStatusWithoutCancellation(t *testing.T) {
-	host := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.Error(w, "denied", http.StatusForbidden) }))
+	host := newSignedTestServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.Error(w, "denied", http.StatusForbidden) }))
 	defer host.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()

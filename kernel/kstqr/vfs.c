@@ -1004,10 +1004,11 @@ static void ks_readahead(struct readahead_control *rac)
   if (!job) return; // VFS falls back to read_folio for unconsumed folios.
   job->fs = f;
   job->id = KS_I(i)->id;
-  job->offset = readahead_pos(rac);
   job->queued = ktime_get_ns();
   while (job->length < KS_READ_BYTES && job->count < KS_READ_FOLIOS &&
          (folio = readahead_folio(rac))) {
+   if (!job->count)
+    job->offset = folio_pos(folio);
    folio_get(folio);
    job->folios[job->count++] = folio;
    job->length += folio_size(folio);

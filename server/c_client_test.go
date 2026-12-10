@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"github.com/launix-de/stqr-storage/volume"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -25,6 +26,16 @@ import (
 )
 
 // Runs only against disposable fixtures, never a user's daemon or bucket.
+func cMockServer(handler http.Handler) *httptest.Server {
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/auth/challenge" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"salt":"000102030405060708090a0b0c0d0e0f","nonce":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}`)
+			return
+		}
+		handler.ServeHTTP(w, r)
+	}))
+}
 func TestCClient(t *testing.T) {
 	if os.Getenv("STQR_TEST_C") != "1" {
 		t.Skip("set STQR_TEST_C=1; requires cc, make and OpenSSL development files")
@@ -111,7 +122,7 @@ func TestCClient(t *testing.T) {
 			{"retarget", (client.ID{7}).String(), []string{(client.ID{8}).String()}},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				host := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				host := cMockServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					u := websocket.Upgrader{Subprotocols: []string{"stqr.v2"}}
 					conn, err := u.Upgrade(w, r, http.Header{client.BucketHeader: tc.headers})
 					if err == nil {
@@ -277,7 +288,7 @@ func TestCClient(t *testing.T) {
 		upgrade := websocket.Upgrader{Subprotocols: []string{"stqr.v2"}}
 		var connections, syncs atomic.Int32
 		mark := client.CommitMark{Boot: client.ID{8}, Sequence: 7}
-		host := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		host := cMockServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			conn, err := upgrade.Upgrade(w, r, nil)
 			if err != nil {
 				return
@@ -355,7 +366,7 @@ func TestCClient(t *testing.T) {
 		var sequence atomic.Uint64
 		var connections atomic.Int32
 		boot := client.ID{8}
-		host := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		host := cMockServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			c, err := upgrade.Upgrade(w, r, nil)
 			if err != nil {
 				return
@@ -454,7 +465,7 @@ func TestCClient(t *testing.T) {
 			var requests int
 			done := make(chan struct{})
 			var first client.Message
-			host := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			host := cMockServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				defer close(done)
 				c, err := upgrade.Upgrade(w, r, nil)
 				if err != nil {
@@ -605,7 +616,7 @@ func TestCClient(t *testing.T) {
 	for _, mode := range []string{"disconnect", "disconnect-stream", "digest", "malformed", "wrong-id", "varint", "text", "subscription-digest"} {
 		t.Run(mode, func(t *testing.T) {
 			upgrade := websocket.Upgrader{Subprotocols: []string{"stqr.v2"}}
-			host := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			host := cMockServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				c, err := upgrade.Upgrade(w, r, nil)
 				if err != nil {
 					return

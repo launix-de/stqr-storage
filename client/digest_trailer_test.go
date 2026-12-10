@@ -8,7 +8,6 @@ import (
 	"github.com/gorilla/websocket"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"sync"
@@ -149,7 +148,7 @@ func (w *noticedSink) Write(p []byte) (int, error) {
 func TestStreamDisconnectDoesNotReplayAlreadyDeliveredPrefix(t *testing.T) {
 	written := make(chan struct{})
 	var reads atomic.Int64
-	host := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	host := newSignedTestServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, e := (&websocket.Upgrader{Subprotocols: []string{"stqr.v2"}}).Upgrade(w, r, nil)
 		if e != nil {
 			return

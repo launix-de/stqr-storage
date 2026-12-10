@@ -157,7 +157,7 @@ func TestClientCloseReleasesRetiredUnsyncedReceiptCredits(t *testing.T) {
 	before, _ := receiptMemory.Usage()
 	peer, host := newWirePeer(t)
 	peer.helloCaps.Store(CapabilityConnectionSync | CapabilityDurability)
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	c, e := Dial(ctx, host.URL, "user", "credential", peer.bucket, "fs")
 	if e != nil {

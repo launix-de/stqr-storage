@@ -3,7 +3,6 @@ package client
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -27,6 +26,7 @@ import (
 // cluster statistics. IDs are native 256-bit object addresses, never rehashed.
 // It is safe to call methods concurrently; Close is idempotent.
 type Client struct {
+	authorization   func(context.Context, string) (http.Header, error)
 	memory          *memorybudget.Pool
 	durabilityError error
 
@@ -71,6 +71,16 @@ func Dial(ctx context.Context, rawURL, username, password string, bucket BucketI
 	return dialBucket(ctx, rawURL, username, password, bucket, bucket.String(), format)
 }
 
+// DialWithAuthorization is for server-issued internal capabilities. User
+// programs use Dial, which always signs a fresh challenge with the locally
+// derived private key. The callback is invoked again for every reconnect.
+func DialWithAuthorization(ctx context.Context, rawURL string, bucket BucketID, format string, authorize func(context.Context, string) (http.Header, error)) (*Client, error) {
+	if bucket == (BucketID{}) || authorize == nil {
+		return nil, errors.New("client: bucket and authorization callback are required")
+	}
+	return dialBucketWithAuthorization(ctx, rawURL, "", "", bucket, bucket.String(), format, authorize)
+}
+
 // DialBucket accepts a bucket name or hexadecimal ID. The authenticated server
 // resolves it once and returns its canonical ID during upgrade. A name: prefix
 // selects a literal name, including names that look like IDs. Reconnect and
@@ -93,6 +103,9 @@ func DialBucket(ctx context.Context, rawURL, username, password, selector, forma
 func (c *Client) BucketID() BucketID { return c.bucket }
 
 func dialBucket(ctx context.Context, rawURL, username, password string, bucket BucketID, selector, format string) (*Client, error) {
+	return dialBucketWithAuthorization(ctx, rawURL, username, password, bucket, selector, format, nil)
+}
+func dialBucketWithAuthorization(ctx context.Context, rawURL, username, password string, bucket BucketID, selector, format string, authorize func(context.Context, string) (http.Header, error)) (*Client, error) {
 	if e := ctx.Err(); e != nil {
 		return nil, e
 	}
@@ -100,7 +113,7 @@ func dialBucket(ctx context.Context, rawURL, username, password string, bucket B
 	if e != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Scheme != "http" && u.Scheme != "ws" || u.Path != "" && u.Path != "/" && u.Path != "/api/ws" {
 		return nil, errors.New("client: URL must be http://host:port or ws://host:port/api/ws without embedded credentials")
 	}
-	if username == "" || strings.Contains(username, ":") || password == "" {
+	if authorize == nil && (username == "" || strings.Contains(username, ":") || password == "") {
 		return nil, errors.New("client: URL, username, password and a nonzero bucket ID are required")
 	}
 	u.Scheme = "ws"
@@ -110,7 +123,7 @@ func dialBucket(ctx context.Context, rawURL, username, password string, bucket B
 		cancel()
 		return nil, errors.New("client: a nonempty bucket format is required")
 	}
-	c := &Client{memory: contextMemory(ctx), endpoint: u.String(), username: username, password: password, bucket: bucket, bucketSelector: selector, format: format, done: make(chan struct{}), dialGate: make(chan struct{}, 1), life: life, cancel: cancel}
+	c := &Client{memory: contextMemory(ctx), endpoint: u.String(), username: username, password: password, authorization: authorize, bucket: bucket, bucketSelector: selector, format: format, done: make(chan struct{}), dialGate: make(chan struct{}, 1), life: life, cancel: cancel}
 	t, e := c.connect(ctx)
 	if e != nil {
 		cancel()
@@ -154,8 +167,20 @@ func (c *Client) connectEndpointOnce(ctx context.Context, endpoint string) (*obj
 		headers.Set(BucketHeader, c.bucket.String())
 	}
 	headers.Set(FormatHeader, c.format)
-	headers.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(c.username+":"+c.password)))
-	dialer := websocket.Dialer{Subprotocols: []string{"stqr.v2"}, HandshakeTimeout: 0}
+	var authHeaders http.Header
+	var err error
+	if c.authorization != nil {
+		authHeaders, err = c.authorization(ctx, endpoint)
+	} else {
+		authHeaders, err = AuthenticationHeaders(ctx, endpoint, c.username, c.password)
+	}
+	if err != nil {
+		return nil, err
+	}
+	for key, values := range authHeaders {
+		headers[key] = values
+	}
+	dialer := websocket.Dialer{Subprotocols: []string{"stqr.v2"}, EnableCompression: false, HandshakeTimeout: 0}
 	var stopSocket func() bool
 	defer func() {
 		if stopSocket != nil {

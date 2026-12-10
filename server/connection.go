@@ -58,7 +58,7 @@ func (s *Server) requireAdmin(p principal) error {
 		return ErrBucketForbidden
 	}
 	current, err := s.findAccount(p.User.Name)
-	if err != nil || current.ID != p.User.ID || current.Role != "ADMIN" || !constantEqual(current.PasswordHash, p.User.PasswordHash) {
+	if err != nil || current.ID != p.User.ID || current.Role != "ADMIN" || !sameAccountCredential(current, p.User) {
 		return ErrBucketForbidden
 	}
 	return nil
@@ -127,7 +127,7 @@ func (s *Server) authorizeConnectionGuarded(r *http.Request, p principal, allowU
 		auth.clusterPeer = true
 	} else {
 		current, err := s.findAccount(p.User.Name)
-		if err != nil || current.ID != p.User.ID || !constantEqual(current.PasswordHash, p.User.PasswordHash) {
+		if err != nil || current.ID != p.User.ID || !sameAccountCredential(current, p.User) {
 			return nil, p, ErrBucketForbidden
 		}
 		if current.Role != "ADMIN" && current.Role != "USER" {

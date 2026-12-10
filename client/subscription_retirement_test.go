@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -182,7 +181,7 @@ func TestSubscriptionMovedRetirementBeforeInitialBinding(t *testing.T) {
 
 func TestSubscriptionRetirementStopsAutomaticRetry(t *testing.T) {
 	var attempts atomic.Int64
-	host := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	host := newSignedTestServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := (&websocket.Upgrader{Subprotocols: []string{"stqr.v2"}}).Upgrade(w, r, nil)
 		if err != nil {
 			return

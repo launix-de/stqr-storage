@@ -59,7 +59,7 @@ func (b *Bucket) authorize(p principal, permission BucketPermissions) (BucketDes
 		permission = p.frontendPermission
 	}
 	user, err := b.server.findAccount(p.User.Name)
-	if err != nil || user.ID != p.User.ID || user.Disabled || (user.Role != "ADMIN" && user.Role != "USER") || !constantEqual(user.PasswordHash, p.User.PasswordHash) {
+	if err != nil || user.ID != p.User.ID || user.Disabled || (user.Role != "ADMIN" && user.Role != "USER") || !sameAccountCredential(user, p.User) {
 		return d, ErrBucketForbidden
 	}
 	id, err := bucketID(user.ID)

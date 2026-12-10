@@ -82,7 +82,11 @@ func TestSystemMemoryPolicyOverridesLocalConfigAfterRestart(t *testing.T) {
 	e.Text("memory-policy-regression-user")
 	e.U8(0)
 	e.Bool(false)
-	e.Text("test-password")
+	public, err := client.NewPublicCredential("test-password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.Text(public)
 	_, status := s.dispatchAs(client.Message{Kind: client.Request, Opcode: client.UserCreate, ID: client.NewRequestID(), Body: e.B}, nil, principal{User: actor})
 	if status != 201 {
 		t.Fatalf("unrelated administrative update failed: %d", status)

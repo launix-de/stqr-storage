@@ -134,6 +134,11 @@ func TestBoundedPasswordInput(t *testing.T) {
 func overlayIdentityPeer(t *testing.T, selector string, canonical client.BucketID) *httptest.Server {
 	t.Helper()
 	host := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/auth/challenge" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"salt":"00000000000000000000000000000000","nonce":"0000000000000000000000000000000000000000000000000000000000000000"}`))
+			return
+		}
 		if got := r.Header.Get(client.BucketHeader); got != selector {
 			t.Errorf("selector = %q, want %q", got, selector)
 		}

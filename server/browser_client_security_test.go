@@ -23,7 +23,7 @@ func TestJSClientBrowserPolicy(t *testing.T) {
 	request := func(path, origin string, protocols []string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest("GET", path, nil)
 		req.RemoteAddr = "127.0.0.1:1234"
-		req.SetBasicAuth(a.Username, a.Password)
+		req.Header = testAuthHeaders(t, s, a.Username, a.Password)
 		req.Header.Set("Origin", origin)
 		req.Header.Set(client.BucketHeader, b.ID().String())
 		req.Header.Set(client.FormatHeader, "opaque")
@@ -126,10 +126,9 @@ func TestJSClientTunnelRevocation(t *testing.T) {
 			if _, status, _ := adminBucketMessage(t, source.node, client.BucketGrant, grant.B); status != 200 {
 				t.Fatal("grant", status)
 			}
-			headers := http.Header{}
+			headers := testAuthHeaders(t, source.node, user.Name, "bucket-test-password")
 			headers.Set(client.BucketHeader, b.ID().String())
 			headers.Set(client.FormatHeader, "opaque")
-			headers.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(user.Name+":bucket-test-password")))
 			ws, response, err := (&websocket.Dialer{Subprotocols: []string{"stqr.v2"}}).Dial("ws"+strings.TrimPrefix(source.node.cfg.Node.Advertise, "http")+"/api/bucket-tunnel?node="+target.node.cfg.Node.ID, headers)
 			if err != nil {
 				if response != nil {

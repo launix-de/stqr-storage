@@ -67,7 +67,9 @@ var SoftwareRevision = "unknown"
 // the ALL-member control protocol cannot publish it until every required
 // member can read it. Existing compatible object operations remain available.
 // v7 advertises owner-result PUTs for replicated CAS and APPEND.
-const ProtocolVersion uint64 = 7
+// v8 requires signed user challenges and public credentials, including the
+// client-signed proof for cluster join. Older nodes must be flagged for upgrade.
+const ProtocolVersion uint64 = 8
 
 type operationSemantics struct {
 	Emit uint16 `json:"emit"`
@@ -414,6 +416,7 @@ func currentOperationSemantics() map[string]operationSemantics {
 	for _, op := range []uint16{peerForceReplicaState, clusterJoinStatus, clusterJoinInfo, clusterJoinPrepare} {
 		result[fmt.Sprintf("%04x", op)] = operationSemantics{Emit: 1, Min: 1, Max: 1}
 	}
+	result[fmt.Sprintf("%04x", clusterJoinChallenge)] = operationSemantics{Emit: 1, Min: 1, Max: 1}
 	// Directed inheritance changes which namespaces may supply a read and
 	// which dependants need a preimage. Never let an undirected peer consume
 	// the new catalog or serve a read through a descendant.

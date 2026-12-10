@@ -83,14 +83,16 @@ try {
       headers: { "X-CSRF-Token": session.csrf_token },
     });
   });
-  await page.waitForFunction(
-    () =>
+  let closed = false;
+  for (let i = 0; i < 140; i++) {
+    closed = await page.evaluate(() =>
       [...window.tunnelClient.transports.values()]
         .filter((t) => t.ws.url.includes("/api/bucket-tunnel"))
-        .every((t) => t.closed),
-    {},
-    { timeout: 7000 },
-  );
+        .every((t) => t.closed));
+    if (closed) break;
+    await page.waitForTimeout(50);
+  }
+  if (!closed) throw Error("Gateway tunnel remained open after logout");
   await page.evaluate(() => window.tunnelClient.close());
   if (errors.length) throw Error(errors.join("\n"));
   console.log(

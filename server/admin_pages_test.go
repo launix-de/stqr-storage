@@ -59,9 +59,9 @@ func TestAdminCursorPagesSearchAndLookup(t *testing.T) {
 	if err := s.readBlob("accounts", &accounts); err != nil {
 		t.Fatal(err)
 	}
-	hash := accounts.Users[0].PasswordHash
+	public := accounts.Users[0].PublicKey
 	for i := 0; i < 125; i++ {
-		accounts.Users = append(accounts.Users, account{ID: volume.ID(client.NewRequestID()).String(), Name: fmt.Sprintf("tenant-user-%03d", i), Role: "USER", PasswordHash: hash})
+		accounts.Users = append(accounts.Users, account{ID: volume.ID(client.NewRequestID()).String(), Name: fmt.Sprintf("tenant-user-%03d", i), Role: "USER", PublicKey: public})
 		b := newTestBucket(t, fmt.Sprintf("tenant-bucket-%03d", i))
 		if _, err := s.buckets.Save(b.Describe(), 0); err != nil {
 			t.Fatal(err)
@@ -137,7 +137,7 @@ func TestAdminCursorPagesSearchAndLookup(t *testing.T) {
 		}
 	}
 	wire, _, err := s.executeUsers(client.Message{Kind: client.Request, Opcode: client.UserListPage, Body: adminPageBody("", 1000, "")}, userPrincipal(t, s))
-	if err != nil || bytes.Contains(wire, []byte(hash)) || bytes.Contains(wire, []byte("password")) {
+	if err != nil || bytes.Contains(wire, []byte(public)) || bytes.Contains(wire, []byte("password")) {
 		t.Fatal("user page exposed credentials", err)
 	}
 	nonadmin := principal{User: accounts.Users[1]}

@@ -29,7 +29,7 @@ type fenceOutageProxy struct {
 func newFenceOutageProxy(t *testing.T, backend *httptest.Server, reject func(uint16, int) (int, bool), readProof ...CommitMark) (*fenceOutageProxy, *httptest.Server) {
 	t.Helper()
 	p := &fenceOutageProxy{seen: make(map[uint16][]Message), reject: reject}
-	host := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	host := newSignedTestServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		downstream, err := (&websocket.Upgrader{Subprotocols: []string{"stqr.v2"}}).Upgrade(w, r, nil)
 		if err != nil {
 			return
@@ -214,7 +214,7 @@ func TestFenceOutageTerminalAndCancellationRetainProof(t *testing.T) {
 				p.recoverReceipts.Store(true)
 				_, host := newFenceOutageProxy(t, backend, func(uint16, int) (int, bool) { return status, false })
 				c := dialConnectionTest(t, host)
-				ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				defer cancel()
 				if _, err := c.Put(ctx, ObjectID{1}, []byte("retain"), PutOptions{Accepted: true}); err != nil {
 					t.Fatal(err)

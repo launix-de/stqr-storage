@@ -25,6 +25,9 @@ void sq_free(void *p);
 void sq_secret_free(void *p, size_t n);
 int sq_random(void *p, size_t n);
 int sq_hash(unsigned bits, const void *p, size_t n, stqr_u8 *out);
+/* Derive the signing key locally; neither the password nor seed crosses the wire. */
+int sq_auth_sign(const char *password, const stqr_u8 salt[16],
+                 const void *message, size_t message_len, stqr_u8 signature[64]);
 int sq_connect(struct stqr_socket **out, const char *host, unsigned port, unsigned ms);
 int sq_send(struct stqr_socket *, const void *, size_t);
 int sq_recv(struct stqr_socket *, void *, size_t);

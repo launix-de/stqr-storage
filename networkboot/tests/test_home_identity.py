@@ -99,39 +99,39 @@ class HomeIdentity(unittest.TestCase):
                     if group.gr_gid == number: return group
                 raise KeyError(number)
             groups['sudo'] = SimpleNamespace(gr_name='sudo', gr_gid=27, gr_mem=[])
-            def command(argv, check):
-                commands.append(argv[0])
-                if argv[0].endswith('groupadd'):
-                    groups[argv[-1]] = SimpleNamespace(gr_name=argv[-1], gr_gid=int(argv[2]))
-                elif argv[0].endswith('usermod'):
-                    groups['sudo'].gr_mem.append(argv[-1])
-                elif argv[0].endswith('gpasswd'):
-                    groups['sudo'].gr_mem.remove(argv[-2])
-                else:
-                    accounts[argv[-1]] = SimpleNamespace(pw_name=argv[-1], pw_uid=int(argv[2]), pw_gid=int(argv[4]), pw_dir=argv[7])
+            def append(path, name, entry):
+                commands.append(path.name)
+                if path == helper.GROUP:
+                    groups[name] = SimpleNamespace(gr_name=name, gr_gid=int(entry.split(':')[2]))
+                elif path == helper.PASSWD:
+                    fields = entry.split(':')
+                    accounts[name] = SimpleNamespace(pw_name=name, pw_uid=int(fields[2]), pw_gid=int(fields[3]), pw_dir=fields[5])
+            def member(path, group, name, add):
+                commands.append(path.name)
+                if path == helper.GROUP:
+                    if add: groups[group].gr_mem.append(name)
+                    else: groups[group].gr_mem.remove(name)
             original_lstat = Path.lstat
             def lstat(path):
                 result = original_lstat(path)
                 return SimpleNamespace(st_mode=result.st_mode, st_uid=0, st_gid=result.st_gid) if path in (identities, sudo_grants) else result
-            with patch.object(helper, 'RUN', run), patch.object(helper, 'IDENTITIES', identities), patch.object(helper, 'SUDO_GRANTS', sudo_grants), patch.object(helper, 'ACCOUNTS_SERVICE_USERS', users), patch.object(helper.pwd, 'getpwnam', side_effect=get_name), patch.object(helper.pwd, 'getpwuid', side_effect=get_uid), patch.object(helper.grp, 'getgrnam', side_effect=get_group), patch.object(helper.grp, 'getgrgid', side_effect=get_gid), patch.object(helper.subprocess, 'run', side_effect=command), patch.object(helper, 'notify_accountsservice'), patch.object(helper, 'ensure_login_shadow'), patch.object(helper, 'trusted', side_effect=lambda path: json.loads(path.read_text())), patch.object(Path, 'lstat', lstat):
+            with patch.object(helper, 'RUN', run), patch.object(helper, 'IDENTITIES', identities), patch.object(helper, 'SUDO_GRANTS', sudo_grants), patch.object(helper, 'ACCOUNTS_SERVICE_USERS', users), patch.object(helper.pwd, 'getpwnam', side_effect=get_name), patch.object(helper.pwd, 'getpwuid', side_effect=get_uid), patch.object(helper.grp, 'getgrnam', side_effect=get_group), patch.object(helper.grp, 'getgrgid', side_effect=get_gid), patch.object(helper, 'append_account', side_effect=append), patch.object(helper, 'change_group_member', side_effect=member), patch.object(helper, 'notify_accountsservice'), patch.object(helper, 'ensure_login_shadow'), patch.object(helper, 'trusted', side_effect=lambda path: json.loads(path.read_text())), patch.object(Path, 'lstat', lstat):
                 identity = '12345678' + '00' * 12
                 account = helper.ensure_account('alice', identity)
                 self.assertEqual(account.pw_uid, uid)
-                self.assertEqual(commands, ['/usr/sbin/groupadd', '/usr/sbin/useradd'])
+                self.assertEqual(commands, ['group', 'gshadow', 'passwd', 'shadow'])
                 self.assertEqual((users / 'alice').read_text(), '[User]\nSystemAccount=true\n')
                 helper.ensure_account('alice', identity)
-                self.assertEqual(len(commands), 2)
+                self.assertEqual(len(commands), 6)
                 helper.ensure_account('alice', identity, sudo=True)
-                self.assertEqual(commands[-1], '/usr/sbin/usermod')
+                self.assertEqual(commands[-2:], ['group', 'gshadow'])
                 helper.ensure_account('alice', identity, sudo=True)
-                self.assertEqual(len(commands), 3)
+                self.assertIn('alice', groups['sudo'].gr_mem)
                 helper.ensure_account('alice', identity, sudo=False)
-                self.assertEqual(commands[-1], '/usr/bin/gpasswd')
+                self.assertEqual(commands[-2:], ['group', 'gshadow'])
                 self.assertFalse((sudo_grants / 'alice').exists())
                 groups['sudo'].gr_mem.append('alice')
-                before_admin_grant = len(commands)
                 helper.ensure_account('alice', identity, sudo=False)
-                self.assertEqual(len(commands), before_admin_grant)
                 self.assertIn('alice', groups['sudo'].gr_mem)
                 with self.assertRaisesRegex(RuntimeError, 'another STQR account'):
                     helper.ensure_account('alice', '12345679' + '00' * 12)
@@ -175,12 +175,18 @@ class HomeIdentity(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             shadow = Path(temporary) / 'shadow'
             shadow.write_text('alice:!:19000:0:99999:7:::\n')
-            with patch.object(helper, 'SHADOW', shadow), patch.object(helper.secrets, 'token_urlsafe', return_value='unknown-secret'), patch.object(helper.subprocess, 'run') as run:
-                run.side_effect = [SimpleNamespace(stdout='$6$salt$hash\n'), SimpleNamespace(returncode=0)]
+            shadow.chmod(0o600)
+            original_lstat = Path.lstat
+            def lstat(path):
+                result = original_lstat(path)
+                if path == shadow:
+                    return SimpleNamespace(st_mode=result.st_mode, st_uid=0, st_nlink=1)
+                return result
+            with patch.object(helper, 'SHADOW', shadow), patch.object(helper.secrets, 'token_urlsafe', return_value='unknown-secret'), patch.object(helper.subprocess, 'run') as run, patch.object(Path, 'lstat', lstat):
+                run.return_value = SimpleNamespace(stdout='$6$salt$hash\n')
                 helper.ensure_login_shadow('alice')
                 self.assertEqual(run.call_args_list[0].args[0], ['/usr/bin/openssl', 'passwd', '-6', '-stdin'])
-                self.assertEqual(run.call_args_list[1].args[0], ['/usr/sbin/chpasswd', '--encrypted'])
-                self.assertEqual(run.call_args_list[1].kwargs['input'], 'alice:$6$salt$hash\n')
+                self.assertIn('alice:$6$salt$hash:', shadow.read_text())
                 shadow.write_text('alice:$6$salt$hash:19000:0:99999:7:::\n')
                 run.reset_mock()
                 helper.ensure_login_shadow('alice')

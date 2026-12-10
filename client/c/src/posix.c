@@ -22,6 +22,31 @@ int sq_hash(unsigned bits, const void *p, size_t n, stqr_u8 *out) {
     unsigned len = 0;
     return EVP_Digest(p, n, out, &len, bits == 160 ? EVP_sha1() : EVP_sha256(), NULL) == 1 ? 0 : -EIO;
 }
+int sq_auth_sign(const char *password, const stqr_u8 salt[16],
+                 const void *message, size_t message_len, stqr_u8 signature[64]) {
+    static const char domain[] = "STQR public credential v1";
+    unsigned char kdf_salt[sizeof(domain) + 16], material[64];
+    EVP_PKEY *key = NULL;
+    EVP_MD_CTX *ctx = NULL;
+    size_t signature_len = 64;
+    int err = -EIO;
+    memcpy(kdf_salt, domain, sizeof(domain));
+    memcpy(kdf_salt + sizeof(domain), salt, 16);
+    if (PKCS5_PBKDF2_HMAC(password, (int)strlen(password), kdf_salt,
+                          sizeof(kdf_salt), 200000, EVP_sha256(),
+                          sizeof(material), material) != 1) goto out;
+    key = EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, NULL, material, 32);
+    ctx = EVP_MD_CTX_new();
+    if (!key || !ctx || EVP_DigestSignInit(ctx, NULL, NULL, NULL, key) != 1 ||
+        EVP_DigestSign(ctx, signature, &signature_len, message, message_len) != 1 ||
+        signature_len != 64) goto out;
+    err = 0;
+out:
+    OPENSSL_cleanse(material, sizeof(material));
+    EVP_MD_CTX_free(ctx);
+    EVP_PKEY_free(key);
+    return err;
+}
 int sq_connect(struct stqr_socket **out, const char *host, unsigned port, unsigned ms) {
     struct addrinfo hints = {0}, *list, *a;
     struct timeval tv;

@@ -574,7 +574,7 @@ func TestBucketStreamingDigestFailureDoesNotCommit(t *testing.T) {
 	defer host.Close()
 	admin := s.cfg.Auth.BootstrapAdmin
 	auth, _ := http.NewRequest(http.MethodGet, host.URL, nil)
-	auth.SetBasicAuth(admin.Username, admin.Password)
+	auth.Header = testAuthHeaders(t, s, admin.Username, admin.Password)
 	auth.Header.Set(client.BucketHeader, b.ID().String())
 	auth.Header.Set(client.FormatHeader, "fs")
 	dialer := websocket.Dialer{Subprotocols: []string{"stqr.v2"}}

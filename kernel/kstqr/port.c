@@ -2,6 +2,7 @@
 #include "port.h"
 #include "kstqr.h"
 #include <crypto/hash.h>
+#include "ed25519/ed25519.h"
 #include <linux/in.h>
 #include <linux/delay.h>
 #include <linux/ktime.h>
@@ -219,6 +220,57 @@ int sq_hash(unsigned bits, const void *p, size_t n, stqr_u8 *out)
 		shash_desc_zero(desc);
 		return err;
 	}
+}
+
+int sq_auth_sign(const char *password, const stqr_u8 salt[16],
+                 const void *message, size_t message_len, stqr_u8 signature[64])
+{
+	static const u8 domain[] = "STQR public credential v1";
+	struct crypto_shash *tfm;
+	struct shash_desc *desc;
+	u8 kdf_salt[sizeof(domain) + 16 + 4], material[64], u[32], next[32];
+	u8 public_key[32], private_key[64];
+	size_t password_len = strlen(password);
+	int err = 0;
+	unsigned int block, round, j;
+
+	if (password_len > 4096 || message_len > 256)
+		return -EINVAL;
+	tfm = crypto_alloc_shash("hmac(sha256)", 0, 0);
+	if (IS_ERR(tfm))
+		return PTR_ERR(tfm);
+	desc = kmalloc(sizeof(*desc) + crypto_shash_descsize(tfm), GFP_NOFS);
+	if (!desc) { err = -ENOMEM; goto free_tfm; }
+	desc->tfm = tfm;
+	err = crypto_shash_setkey(tfm, password, password_len);
+	if (err) goto free_desc;
+	memcpy(kdf_salt, domain, sizeof(domain));
+	memcpy(kdf_salt + sizeof(domain), salt, 16);
+	for (block = 0; block < 2; block++) {
+		memset(kdf_salt + sizeof(domain) + 16, 0, 4);
+		kdf_salt[sizeof(kdf_salt)-1] = block + 1;
+		err = crypto_shash_digest(desc, kdf_salt, sizeof(kdf_salt), u);
+		if (err) goto free_desc;
+		memcpy(material + block*32, u, 32);
+		for (round = 1; round < 200000; round++) {
+			err = crypto_shash_digest(desc, u, 32, next);
+			if (err) goto free_desc;
+			memcpy(u, next, 32);
+			for (j = 0; j < 32; j++) material[block*32+j] ^= u[j];
+		}
+	}
+	ed25519_create_keypair(public_key, private_key, material);
+	ed25519_sign(signature, message, message_len, public_key, private_key);
+free_desc:
+	memzero_explicit(material, sizeof(material));
+	memzero_explicit(private_key, sizeof(private_key));
+	memzero_explicit(u, sizeof(u));
+	memzero_explicit(next, sizeof(next));
+	memzero_explicit(public_key, sizeof(public_key));
+	kfree_sensitive(desc);
+free_tfm:
+	crypto_free_shash(tfm);
+	return err;
 }
 
 static int sq_connect_direct(struct stqr_socket **out, const char *host, unsigned port,

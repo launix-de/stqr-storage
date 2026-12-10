@@ -4,12 +4,15 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -19,7 +22,6 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
-	"golang.org/x/crypto/bcrypt"
 )
 
 // These fixtures preserve isolated single-node/transport behavior. Production
@@ -31,12 +33,46 @@ func openTransportTestNode(opts Options) (*Server, error) {
 
 func testServer(t *testing.T) *Server {
 	t.Helper()
-	s, e := openTransportTestNode(Options{ConfigPath: filepath.Join(t.TempDir(), "node.yaml"), values: map[string]string{"system-volume-bytes": "262144"}})
+	_, public, e := client.DeriveCredential("test-bootstrap-password", [16]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16})
 	if e != nil {
 		t.Fatal(e)
 	}
+	s, e := openTransportTestNode(Options{ConfigPath: filepath.Join(t.TempDir(), "node.yaml"), values: map[string]string{"system-volume-bytes": "262144", "bootstrap-public-key": public}})
+	if e != nil {
+		t.Fatal(e)
+	}
+	s.mu.Lock()
+	s.cfg.Auth.BootstrapAdmin.Password = "test-bootstrap-password"
+	s.mu.Unlock()
 	t.Cleanup(func() { s.Close() })
 	return s
+}
+func testAuthHeaders(t *testing.T, s *Server, username, password string) http.Header {
+	t.Helper()
+	request := httptest.NewRequest(http.MethodGet, "/api/auth/challenge?username="+url.QueryEscape(username), nil)
+	request.RemoteAddr = "127.0.0.1:12345"
+	response := httptest.NewRecorder()
+	s.Handler().ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("challenge: %d %s", response.Code, response.Body.String())
+	}
+	var challenge struct{ Salt, Nonce string }
+	if err := json.Unmarshal(response.Body.Bytes(), &challenge); err != nil {
+		t.Fatal(err)
+	}
+	salt, err := hex.DecodeString(challenge.Salt)
+	if err != nil || len(salt) != 16 {
+		t.Fatal("invalid challenge salt", err)
+	}
+	var fixed [16]byte
+	copy(fixed[:], salt)
+	private, _, err := client.DeriveCredential(password, fixed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	header := make(http.Header)
+	header.Set("Authorization", "STQR "+username+":"+challenge.Nonce+":"+hex.EncodeToString(ed25519.Sign(private, client.ChallengeMessage(username, challenge.Nonce))))
+	return header
 }
 func TestBootstrapConfigAccountsAndAutoGrowth(t *testing.T) {
 	s := testServer(t)
@@ -49,8 +85,8 @@ func TestBootstrapConfigAccountsAndAutoGrowth(t *testing.T) {
 	if e = s.readBlob("accounts", &users); e != nil {
 		t.Fatal(e)
 	}
-	if len(users.Users) != 1 || bcrypt.CompareHashAndPassword([]byte(users.Users[0].PasswordHash), []byte(original.Auth.BootstrapAdmin.Password)) != nil {
-		t.Fatal("bootstrap verifier missing")
+	if len(users.Users) != 1 || users.Users[0].PasswordHash != "" || users.Users[0].PublicKey != original.Auth.BootstrapAdmin.PublicKey {
+		t.Fatal("bootstrap public credential missing")
 	}
 	raw, _ := json.Marshal(users)
 	if bytes.Contains(raw, []byte(original.Auth.BootstrapAdmin.Password)) {
@@ -75,7 +111,7 @@ func TestBootstrapConfigAccountsAndAutoGrowth(t *testing.T) {
 		t.Fatal(e)
 	}
 	defer s2.Close()
-	if s2.cfg.ClusterID != original.ClusterID || s2.cfg.Node.ID != original.Node.ID || s2.cfg.Auth.BootstrapAdmin.Password != original.Auth.BootstrapAdmin.Password || s2.system.Size() != size {
+	if s2.cfg.ClusterID != original.ClusterID || s2.cfg.Node.ID != original.Node.ID || s2.cfg.Auth.BootstrapAdmin.PublicKey != original.Auth.BootstrapAdmin.PublicKey || s2.system.Size() != size {
 		t.Fatal("identity/credentials/capacity changed on restart")
 	}
 	if e = s2.readBlob("growth-test", &got); e != nil || got != want {
@@ -302,7 +338,7 @@ func TestWebSocketOriginalMessagesQueuesAndStats(t *testing.T) {
 	httpServer := httptest.NewServer(s.Handler())
 	defer httpServer.Close()
 	req, _ := http.NewRequest("GET", httpServer.URL, nil)
-	req.SetBasicAuth(s.cfg.Auth.BootstrapAdmin.Username, s.cfg.Auth.BootstrapAdmin.Password)
+	req.Header = testAuthHeaders(t, s, s.cfg.Auth.BootstrapAdmin.Username, s.cfg.Auth.BootstrapAdmin.Password)
 	dial := websocket.Dialer{Subprotocols: []string{"stqr.v2"}}
 	conn, _, e := dial.Dial("ws"+strings.TrimPrefix(httpServer.URL, "http")+"/api/ws", req.Header)
 	if e != nil {
@@ -423,7 +459,7 @@ func TestBrowserSessionsCSRFAndOriginalHTTPMessage(t *testing.T) {
 		t.Fatal("session probe must not trigger a native browser authentication prompt")
 	}
 	login := makeRequest("POST", "/api/session", nil)
-	login.SetBasicAuth(s.cfg.Auth.BootstrapAdmin.Username, s.cfg.Auth.BootstrapAdmin.Password)
+	login.Header = testAuthHeaders(t, s, s.cfg.Auth.BootstrapAdmin.Username, s.cfg.Auth.BootstrapAdmin.Password)
 	w := httptest.NewRecorder()
 	handler.ServeHTTP(w, login)
 	if w.Code != 200 {
@@ -509,11 +545,11 @@ func TestBoundObjectSDKAndAdministrativeRoleBoundary(t *testing.T) {
 	if e := s.readBlob("accounts", &image); e != nil {
 		t.Fatal(e)
 	}
-	hash, e := bcrypt.GenerateFromPassword([]byte("user-password"), bcrypt.MinCost)
+	public, e := client.NewPublicCredential("user-password")
 	if e != nil {
 		t.Fatal(e)
 	}
-	image.Users = append(image.Users, account{ID: newID(), Name: "app-user", Role: "USER", PasswordHash: string(hash)})
+	image.Users = append(image.Users, account{ID: newID(), Name: "app-user", Role: "USER", PublicKey: public})
 	if e = s.writeBlob("accounts", image); e != nil {
 		t.Fatal(e)
 	}
@@ -550,7 +586,7 @@ func TestBoundObjectSDKAndAdministrativeRoleBoundary(t *testing.T) {
 	id, _ := parseID(newID())
 	body := client.EncodeMessage(client.Message{Kind: client.Request, Opcode: client.StatsGet, ID: client.ID(id), Body: filter.B})
 	r, _ := http.NewRequest("POST", host.URL+"/api/message", bytes.NewReader(body))
-	r.SetBasicAuth("app-user", "user-password")
+	r.Header = testAuthHeaders(t, s, "app-user", "user-password")
 	response, e := http.DefaultClient.Do(r)
 	if e != nil {
 		t.Fatal(e)

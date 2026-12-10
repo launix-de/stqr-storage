@@ -11,7 +11,7 @@ try{
  await page.goto(config.url);
  await page.locator('#username').fill(config.username);await page.locator('#password').fill(config.password);
  await page.locator('#login-form button[type=submit]').click();
- await page.waitForFunction(()=>document.querySelectorAll('.node-row').length===2);
+ await page.locator('.node-row').nth(1).waitFor();
  const row=page.locator(`tr.node-row[data-node="${config.target}"]`);
  await page.locator('tr.node-row.version-warning').filter({hasText:'Veraltetes Protokoll'}).waitFor();
  if(await row.evaluate(e=>e.classList.contains('version-warning')))throw Error('Newer compatible node was incorrectly marked as outdated.');
@@ -30,12 +30,12 @@ try{
  const add=page.locator(`[data-add-node="${config.target}"]`);await add.waitFor();
  await add.click();await page.locator('#volume-name').fill('browser-remote');
  await page.locator('#volume-size').fill('1M');await page.locator('#add-submit').click();
- await page.waitForFunction(()=>!document.querySelector('#add-dialog').open);
+ await page.locator('#add-dialog').waitFor({state:'hidden'});
  const remote=page.locator(`tr[data-volume][data-node="${config.target}"]`).filter({hasText:'browser-remote'});
  await remote.waitFor();
  await remote.locator('[data-grow]').click();await page.locator('#grow-size').fill('2M');await page.locator('#grow-submit').click();
- await page.waitForFunction(()=>!document.querySelector('#grow-dialog').open);
- await page.waitForFunction(target=>[...document.querySelectorAll(`tr[data-volume][data-node="${target}"]`)].some(row=>row.textContent.includes('browser-remote')&&row.textContent.includes('2 MiB')),config.target);
+ await page.locator('#grow-dialog').waitFor({state:'hidden'});
+ await remote.filter({hasText:'2 MiB'}).waitFor();
  if(errors.length)throw Error(errors.join('; '));
  if(process.env.STQR_TEST_BROWSER_SCREENSHOT)await page.screenshot({path:process.env.STQR_TEST_BROWSER_SCREENSHOT,fullPage:true});
  console.log('Two node rows; remote volume creation and growth via native WebSocket messages verified.');

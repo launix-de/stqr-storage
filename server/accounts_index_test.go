@@ -83,7 +83,7 @@ func TestSystemMetadataRAMLookupsDoNotReadAdminVolume(t *testing.T) {
 		}
 	}
 	request := httptest.NewRequest("GET", "http://localhost/", nil)
-	request.SetBasicAuth(s.cfg.Auth.BootstrapAdmin.Username, s.cfg.Auth.BootstrapAdmin.Password)
+	request.Header = testAuthHeaders(t, s, s.cfg.Auth.BootstrapAdmin.Username, s.cfg.Auth.BootstrapAdmin.Password)
 	if _, err = s.authenticate(request); err != nil {
 		t.Fatal(err)
 	}

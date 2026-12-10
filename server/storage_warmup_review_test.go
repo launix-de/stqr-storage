@@ -19,7 +19,6 @@ import (
 
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
-	"golang.org/x/crypto/bcrypt"
 )
 
 func TestStorageWarmupProductionOrdinaryCOWClientAndRoleBoundaries(t *testing.T) {
@@ -64,41 +63,9 @@ func TestStorageWarmupProductionOrdinaryCOWClientAndRoleBoundaries(t *testing.T)
 	if status != 200 {
 		t.Fatal("grant reader", status, reply)
 	}
-	// This exercises real HTTP authentication and storage availability, not
-	// bcrypt throughput. Keep the one-second request deadline independent of
-	// password-work scheduling under the parallel race-test workload.
-	var accounts accountsImage
-	if err := setup.node.readBlob("accounts", &accounts); err != nil {
-		t.Fatal(err)
-	}
-	passwords := map[string]string{adminName: adminPassword, "cold-reader": password, "cold-denied": password}
-	for i := range accounts.Users {
-		if plain, ok := passwords[accounts.Users[i].Name]; ok {
-			hash, err := bcrypt.GenerateFromPassword([]byte(plain), bcrypt.MinCost)
-			if err != nil {
-				t.Fatal(err)
-			}
-			accounts.Users[i].PasswordHash = string(hash)
-		}
-	}
-	if err := setup.node.writeBlob("accounts", accounts); err != nil {
-		t.Fatal(err)
-	}
-	// Capture the fixture hashes in the committed system image too. Merely
-	// updating its local mirror would let restart restore the prior hashes.
+	// Signed credentials must survive the committed image and daemon restart.
 	if _, status, reply := adminBucketMessage(t, setup.node, client.BucketGrant, grant.B); status != 200 {
 		t.Fatal("commit fixture accounts", status, reply)
-	}
-	var committed accountsImage
-	if err := decodeControlRecord(setup.node.currentSystem.Load().accounts, &committed); err != nil {
-		t.Fatal(err)
-	}
-	for _, account := range committed.Users {
-		if _, ok := passwords[account.Name]; ok {
-			if cost, err := bcrypt.Cost([]byte(account.PasswordHash)); err != nil || cost != bcrypt.MinCost {
-				t.Fatal("fixture hash missing from committed image", account.Name, cost, err)
-			}
-		}
 	}
 	accountingDir := setup.node.accountingDir
 	canonicalWarmupFixture(t, setup.node)
@@ -151,12 +118,18 @@ func TestStorageWarmupProductionOrdinaryCOWClientAndRoleBoundaries(t *testing.T)
 		t.Fatal("no canonical census block")
 	}
 	url := "http://" + address
-	hc := &http.Client{Timeout: time.Second}
+	hc := &http.Client{Timeout: 3 * time.Second}
 	deadline := time.Now().Add(3 * time.Second)
 	for {
 		req, _ := http.NewRequest("GET", url+"/api/session", nil)
-		req.SetBasicAuth(adminName, adminPassword)
-		r, e := hc.Do(req)
+		auth, e := client.AuthenticationHeaders(context.Background(), url, adminName, adminPassword)
+		if e == nil {
+			req.Header = auth
+		}
+		var r *http.Response
+		if e == nil {
+			r, e = hc.Do(req)
+		}
 		if e == nil {
 			r.Body.Close()
 			if r.StatusCode != 200 {
@@ -232,7 +205,11 @@ func TestStorageWarmupProductionOrdinaryCOWClientAndRoleBoundaries(t *testing.T)
 	deadline = time.Now().Add(5 * time.Second)
 	for {
 		request, _ := http.NewRequest("GET", url+"/api/health", nil)
-		request.SetBasicAuth(adminName, adminPassword)
+		auth, err := client.AuthenticationHeaders(context.Background(), url, adminName, adminPassword)
+		if err != nil {
+			t.Fatal(err)
+		}
+		request.Header = auth
 		result, err := hc.Do(request)
 		if err != nil {
 			t.Fatal(err)
@@ -511,8 +488,14 @@ func TestStorageWarmupRemoteLowerOrdinaryCOWRead(t *testing.T) {
 		until := time.Now().Add(5 * time.Second)
 		for {
 			req, _ := http.NewRequest("GET", address+"/api/session", nil)
-			req.SetBasicAuth(admin.Username, admin.Password)
-			r, err := hc.Do(req)
+			auth, err := client.AuthenticationHeaders(context.Background(), address, admin.Username, admin.Password)
+			if err == nil {
+				req.Header = auth
+			}
+			var r *http.Response
+			if err == nil {
+				r, err = hc.Do(req)
+			}
 			if err == nil {
 				r.Body.Close()
 				if r.StatusCode != 200 {

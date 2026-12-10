@@ -114,7 +114,11 @@ func warmHTTP(t *testing.T, hc *http.Client, url, user, password string, opcode 
 	t.Helper()
 	wire := client.EncodeMessage(client.Message{Kind: client.Request, Opcode: opcode, ID: client.NewRequestID(), Body: body})
 	req, _ := http.NewRequest("POST", url+"/api/message", bytes.NewReader(wire))
-	req.SetBasicAuth(user, password)
+	auth, err := client.AuthenticationHeaders(context.Background(), url, user, password)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header = auth
 	r, err := hc.Do(req)
 	if err != nil {
 		t.Fatal(err)
@@ -190,12 +194,18 @@ func TestStorageWarmupProductionListenerReadsAndMutationGate(t *testing.T) {
 	deadline := time.Now().Add(3 * time.Second)
 	for {
 		req, _ := http.NewRequest("GET", url+"/api/session", nil)
-		req.SetBasicAuth(user, password)
-		r, e := hc.Do(req)
+		auth, e := client.AuthenticationHeaders(context.Background(), url, user, password)
+		if e == nil {
+			req.Header = auth
+		}
+		var r *http.Response
+		if e == nil {
+			r, e = hc.Do(req)
+		}
 		if e == nil {
 			r.Body.Close()
 			if r.StatusCode != 200 {
-				t.Fatal("bootstrap Basic auth", r.StatusCode)
+				t.Fatal("bootstrap signed auth", r.StatusCode)
 			}
 			break
 		}

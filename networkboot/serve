@@ -10,6 +10,7 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import secrets
 import signal
@@ -258,9 +259,13 @@ def main():
             shutil.copyfile(args.bios_loader, tftp / 'undionly.kpxe')
             shutil.copyfile(args.efi_loader, tftp / 'ipxe.efi')
         def boot_script(version, token):
+            serial = 'console=tty0 console=ttyS0,115200 ' if os.environ.get('STQR_TEST_SERIAL') == '1' else ''
+            diagnostic = os.environ.get('STQR_TEST_KERNEL_APPEND', '').strip()
+            if diagnostic and not re.fullmatch(r'[A-Za-z0-9_./:=,+ -]+', diagnostic):
+                raise ValueError('invalid test kernel arguments')
             return (f'#!ipxe\nkernel http://{args.server}:{args.http_port}/releases/{version}/vmlinuz '
-                    f'boot=stqr ip=dhcp stqr.server={args.server} '
-                    f'stqr.http-port={args.http_port} stqr.session={token}\n'
+                    f'{serial}boot=stqr ip=dhcp stqr.server={args.server} '
+                    f'stqr.http-port={args.http_port} stqr.session={token} {diagnostic}\n'
                     f'initrd http://{args.server}:{args.http_port}/releases/{version}/initrd.img\nboot\n').encode()
         class Handler(BootHTTPHandler):
             protocol_version = "HTTP/1.1"

@@ -468,24 +468,106 @@ static void disconnect_channels(stqr_client *c) {
     c->breaking--;
     if (notify && c->update) c->update(c->update_arg,NULL);
 }
+static int challenge_proof(stqr_client *c, char *proof, size_t proof_cap) {
+    struct stqr_socket *challenge_socket = NULL;
+    char query[3*129+1], message[256];
+    char *request = NULL, *response = NULL;
+    char nonce[65], *salt_field, *nonce_field, *body, *colon;
+    stqr_u8 salt[16], signature[64];
+    size_t username_len, q = 0, n = 0, message_len;
+    int err = -EPROTO;
+    static const char prefix[] = "challenge=STQR auth v1";
+    static const char digits[] = "0123456789ABCDEF";
+    colon = strchr(c->authorization, ':');
+    if (!colon) return -EINVAL;
+    username_len = (size_t)(colon - c->authorization);
+    if (!username_len || username_len > 128) return -EINVAL;
+    for (size_t i = 0; i < username_len; i++) {
+        unsigned char ch = (unsigned char)c->authorization[i];
+        if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+            (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' || ch == '.' || ch == '~')
+            query[q++] = (char)ch;
+        else { query[q++] = '%'; query[q++] = digits[ch >> 4]; query[q++] = digits[ch & 15]; }
+    }
+    query[q] = 0;
+    request = sq_alloc(768); response = sq_alloc(2048);
+    if (!request || !response) { err = -ENOMEM; goto out; }
+    n = (size_t)snprintf(request, 768,
+        "GET /api/auth/challenge?username=%s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n",
+        query, c->authority);
+    if (n >= 768) { err = -E2BIG; goto out; }
+    if ((err = sq_connect(&challenge_socket, c->host, c->port, c->timeout))) goto out;
+    if ((err = sq_send(challenge_socket, request, n))) goto out;
+    for (n = 0; n < 2047; n++) {
+        err = sq_recv(challenge_socket, response+n, 1);
+        if (err) break;
+    }
+    if (err != -ECONNRESET || !n || n == 2047) { err = err ? err : -E2BIG; goto out; }
+    response[n] = 0;
+    if (strncmp(response, "HTTP/1.1 ", 9) || n < 12) { err = -EPROTO; goto out; }
+    if (memcmp(response+9, "200", 3)) {
+        err = response[9] >= '4' && response[9] <= '5' ?
+            status_errno((response[9]-'0')*100+(response[10]-'0')*10+response[11]-'0') : -EPROTO;
+        goto out;
+    }
+    body = strstr(response, "\r\n\r\n");
+    if (!body) { err = -EPROTO; goto out; }
+    body += 4;
+    salt_field = strstr(body, "\"salt\":\"");
+    nonce_field = strstr(body, "\"nonce\":\"");
+    if (!salt_field || !nonce_field) { err = -EPROTO; goto out; }
+    salt_field += 8; nonce_field += 9;
+    if (strlen(salt_field) < 33 || salt_field[32] != '"' ||
+        strlen(nonce_field) < 65 || nonce_field[64] != '"') { err = -EPROTO; goto out; }
+    salt_field[32] = 0;
+    memcpy(nonce, nonce_field, 64); nonce[64] = 0;
+    if (unhex(salt_field, salt, 16)) { err = -EPROTO; goto out; }
+    for (size_t i = 0; i < 64; i++)
+        if (!((nonce[i] >= '0' && nonce[i] <= '9') || (nonce[i] >= 'a' && nonce[i] <= 'f'))) {
+            err = -EPROTO; goto out;
+        }
+    message_len = sizeof(prefix) + username_len + 1 + 64;
+    memcpy(message, prefix, sizeof(prefix));
+    memcpy(message+sizeof(prefix), c->authorization, username_len);
+    message[sizeof(prefix)+username_len] = 0;
+    memcpy(message+sizeof(prefix)+username_len+1, nonce, 64);
+    if ((err = sq_auth_sign(colon+1, salt, message, message_len, signature))) goto out;
+    if (proof_cap < username_len+1+64+1+128+1) { err = -E2BIG; goto out; }
+    memcpy(proof, c->authorization, username_len);
+    proof[username_len] = ':';
+    memcpy(proof+username_len+1, nonce, 64);
+    proof[username_len+65] = ':';
+    hex(signature, 64, proof+username_len+66);
+    err = 0;
+out:
+    sq_disconnect(challenge_socket);
+    sq_secret_free(request, 768);
+    sq_free(response);
+    memset(signature, 0, sizeof(signature));
+    memset(message, 0, sizeof(message));
+    return err;
+}
 static int handshake(stqr_client *c) {
     char key[25], expected[29], combined[61], bucket[261];
+    char proof[128+1+64+1+128+1];
     char *request = NULL, *headers = NULL, *line, *next;
     stqr_u8 random[16], digest[20];
     size_t n = 0, capacity;
     int err, accept = 0, protocol = 0, upgrade = 0, connection = 0, bucket_header=0;
+    if ((err = challenge_proof(c, proof, sizeof(proof)))) return err;
     if ((err = sq_random(random, 16))) return err;
     base64(random, 16, key);
     snprintf(combined, sizeof(combined), "%s258EAFA5-E914-47DA-95CA-C5AB0DC85B11", key);
     if ((err = sq_hash(160, combined, strlen(combined), digest))) return err;
     base64(digest, 20, expected);
  if(zero(c->bucket.bytes,16)) memcpy(bucket,c->bucket_selector,strlen(c->bucket_selector)+1); else hex(c->bucket.bytes, 16, bucket);
-    capacity = c->authorization_len + 2048;
+    capacity = sizeof(proof) + 2048;
     request = sq_alloc(capacity); headers = sq_alloc(16385);
     if (!request || !headers) { err = -ENOMEM; goto out; }
     n = (size_t)snprintf(request, capacity,
-        "GET /api/ws HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Protocol: stqr.v2\r\nAuthorization: Basic %s\r\nX-STQR-Bucket: %s\r\nX-STQR-Format: %s\r\n\r\n",
-        c->authority, key, c->authorization, bucket, c->format);
+        "GET /api/ws HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Protocol: stqr.v2\r\nAuthorization: STQR %s\r\nX-STQR-Bucket: %s\r\nX-STQR-Format: %s\r\n\r\n",
+        c->authority, key, proof, bucket, c->format);
+    memset(proof, 0, sizeof(proof));
     if (n >= capacity) { err = -E2BIG; goto out; }
     if ((err = sq_send(c->socket, request, n))) {
         if(err==SQ_SEND_NOT_SUBMITTED)err=-EINTR;
@@ -1138,24 +1220,24 @@ int stqr_reconnect(stqr_client *c) {
     return reconnect_active(c);
 }
 static int dial_bucket(stqr_client **out, const char *url, const char *user, const char *password, stqr_id bucket, const char *selector, const char *format, unsigned timeout) {
-    stqr_client *c; char *plain; size_t u, p, n; int err;
+    stqr_client *c; size_t u, p, n; int err;
     if (!out) return -EINVAL;
     *out = NULL;
     if (!user || !password || !*user || !*password || strchr(user, ':') || (zero(bucket.bytes, 16) && !selector) || !timeout || timeout > 3600000) return -EINVAL;
     if (!format || !*format || strlen(format) > 255 || format[0] == ' ' || format[strlen(format)-1] == ' ') return -EINVAL;
     for (n = 0; format[n]; n++) if ((unsigned char)format[n] < 32 || (unsigned char)format[n] == 127) return -EINVAL;
     u = strlen(user); p = strlen(password);
-    if (u > 4096 || p > 4096) return -E2BIG;
+    if (u > 128 || p > 4096) return -E2BIG;
     c = sq_alloc(sizeof(*c)); if (!c) return -ENOMEM;
     c->bucket = bucket; c->timeout = timeout;
  if(selector) memcpy(c->bucket_selector,selector,strlen(selector)+1);
     memcpy(c->format, format, strlen(format)+1);
     if ((err = parse_url(c, url))) { sq_free(c); return err; }
-    n = u+p+1; plain = sq_alloc(n);
-    c->authorization_len = 4*((n+2)/3)+1; c->authorization = sq_alloc(c->authorization_len);
-    if (!plain || !c->authorization) { sq_secret_free(plain, n); stqr_close(c); return -ENOMEM; }
-    memcpy(plain, user, u); plain[u] = ':'; memcpy(plain+u+1, password, p);
-    base64((stqr_u8 *)plain, n, c->authorization); sq_secret_free(plain, n);
+    n = u+p+1;
+    c->authorization_len = n+1; c->authorization = sq_alloc(c->authorization_len);
+    if (!c->authorization) { stqr_close(c); return -ENOMEM; }
+    memcpy(c->authorization, user, u); c->authorization[u] = ':';
+    memcpy(c->authorization+u+1, password, p);
     err = stqr_reconnect(c);
     if (err) { stqr_close(c); return err; }
     *out = c; return 0;

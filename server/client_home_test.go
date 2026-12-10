@@ -19,7 +19,7 @@ func TestClientHomeUsesAuthenticatedAccountAndGenericBucketLookup(t *testing.T) 
 	defer host.Close()
 	ctx := context.Background()
 	request, _ := http.NewRequest(http.MethodGet, host.URL+"/api/session", nil)
-	request.SetBasicAuth(p.User.Name, "prefix-password")
+	request.Header = testAuthHeaders(t, s, p.User.Name, "prefix-password")
 	response, err := http.DefaultClient.Do(request)
 	if err != nil {
 		t.Fatal(err)
@@ -31,7 +31,7 @@ func TestClientHomeUsesAuthenticatedAccountAndGenericBucketLookup(t *testing.T) 
 		t.Fatal("self account response", response.StatusCode, self, decodeErr)
 	}
 	request, _ = http.NewRequest(http.MethodPost, host.URL+"/api/session", nil)
-	request.SetBasicAuth(p.User.Name, "prefix-password")
+	request.Header = testAuthHeaders(t, s, p.User.Name, "prefix-password")
 	response, err = http.DefaultClient.Do(request)
 	if err != nil {
 		t.Fatal(err)

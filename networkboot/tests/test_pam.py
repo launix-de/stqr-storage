@@ -51,6 +51,9 @@ int main(int argc,char **argv){
             self.assertNotEqual(subprocess.run([str(exe), str(d), 'test-password', '--help']).returncode, 0)
             self.assertNotIn('password', (d / 'actions').read_text())
             self.assertEqual(subprocess.run([str(exe), str(d), 'local-password', 'local-user', 'local-test']).returncode, 0)
+            before_root = (d / 'actions').read_text()
+            self.assertEqual(subprocess.run([str(exe), str(d), 'local-password', 'root', 'local-test']).returncode, 0)
+            self.assertEqual((d / 'actions').read_text(), before_root)
             self.assertNotEqual(subprocess.run([str(exe), str(d), 'wrong-password', 'test-user', 'local-test']).returncode, 0)
             for service in ('sudo', 'sudo-i'):
                 (d / 'actions').unlink(missing_ok=True)

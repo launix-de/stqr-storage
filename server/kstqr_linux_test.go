@@ -513,7 +513,7 @@ func TestKSTQRVirtualMachine(t *testing.T) {
 			message := client.Message{Kind: client.Request, Opcode: client.BucketLock, ID: client.NewRequestID(), Body: body.B}
 			req := httptest.NewRequest(http.MethodPost, "http://localhost/api/message", bytes.NewReader(client.EncodeMessage(message)))
 			req.RemoteAddr = "127.0.0.1:12345"
-			req.SetBasicAuth(admin.Username, admin.Password)
+			req.Header = testAuthHeaders(t, s, admin.Username, admin.Password)
 			response := httptest.NewRecorder()
 			handler.ServeHTTP(response, req)
 			w.WriteHeader(response.Code)

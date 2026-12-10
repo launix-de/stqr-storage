@@ -17,6 +17,12 @@ import (
 	"github.com/launix-de/stqr-storage/volume"
 )
 
+func dialFrontendTest(ctx context.Context, endpoint, name, secret string, bucket client.ID) (*client.Client, error) {
+	return client.DialWithAuthorization(ctx, endpoint, bucket, "s3", func(context.Context, string) (http.Header, error) {
+		return frontendAuthorization(name, secret), nil
+	})
+}
+
 func TestDaemonS3WritesAndReadsThroughEitherNode(t *testing.T) {
 	source, target := startAutomaticDaemonPair(t)
 	for _, n := range []*daemonTestNode{source, target} {
@@ -128,7 +134,7 @@ func TestFrontendCredentialsStayPrivateAndBucketBound(t *testing.T) {
 	}
 	wire[len(wire)-1] ^= 1 // forged live-operation ID, otherwise valid catalog binding
 	forged := frontendCredentialPrefix + base64.RawURLEncoding.EncodeToString(wire)
-	if conn, err := client.Dial(ctx, target.node.cfg.Node.Advertise, forged, secret, client.ID(bucket.ID()), "s3"); err == nil {
+	if conn, err := dialFrontendTest(ctx, target.node.cfg.Node.Advertise, forged, secret, client.ID(bucket.ID())); err == nil {
 		conn.Close()
 		t.Fatal("cluster token invented a user session without a live frontend operation")
 	}
@@ -136,7 +142,7 @@ func TestFrontendCredentialsStayPrivateAndBucketBound(t *testing.T) {
 		password string
 		bucket   client.ID
 	}{{"incorrect-cluster-credential", client.ID(bucket.ID())}, {secret, client.ID{0xfa}}} {
-		conn, err := client.Dial(ctx, target.node.cfg.Node.Advertise, name, credentials.password, credentials.bucket, "s3")
+		conn, err := dialFrontendTest(ctx, target.node.cfg.Node.Advertise, name, credentials.password, credentials.bucket)
 		if err == nil {
 			conn.Close()
 			t.Fatal("invalid frontend credential was accepted")
@@ -146,7 +152,7 @@ func TestFrontendCredentialsStayPrivateAndBucketBound(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	req.SetBasicAuth(name, secret)
+	req.Header = frontendAuthorization(name, secret)
 	response, err := http.DefaultClient.Do(req.WithContext(ctx))
 	if err != nil {
 		t.Fatal(err)
@@ -155,7 +161,7 @@ func TestFrontendCredentialsStayPrivateAndBucketBound(t *testing.T) {
 	if response.StatusCode != 401 {
 		t.Fatal("frontend credential exposed administrative HTTP API", response.StatusCode)
 	}
-	conn, err := client.Dial(ctx, target.node.cfg.Node.Advertise, name, secret, client.ID(bucket.ID()), "s3")
+	conn, err := dialFrontendTest(ctx, target.node.cfg.Node.Advertise, name, secret, client.ID(bucket.ID()))
 	if err != nil {
 		t.Fatal("valid private frontend refused", err)
 	}
@@ -165,14 +171,18 @@ func TestFrontendCredentialsStayPrivateAndBucketBound(t *testing.T) {
 	e := client.Encoder{}
 	uid, _ := parseID(p.User.ID)
 	e.ID(client.ID(uid))
-	e.Text("replacement-password-for-test")
+	public, err := client.NewPublicCredential("replacement-password-for-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.Text(public)
 	if _, status := source.node.dispatchAs(userMessage(client.UserSetPassword, e), nil, p); status != 200 {
 		t.Fatal("account revision update", status)
 	}
 	if _, _, err := conn.Get(ctx, client.ObjectID{1}); !errors.Is(err, client.ErrUnauthorized) {
 		t.Fatal("revoked frontend session remained usable", err)
 	}
-	reopened, err := client.Dial(ctx, target.node.cfg.Node.Advertise, name, secret, client.ID(bucket.ID()), "s3")
+	reopened, err := dialFrontendTest(ctx, target.node.cfg.Node.Advertise, name, secret, client.ID(bucket.ID()))
 	if err == nil {
 		reopened.Close()
 		t.Fatal("old frontend credential reconnected after account change")
@@ -344,7 +354,7 @@ func TestFrontendIssuerOfflineRemainsRetryable(t *testing.T) {
 	source.close()
 	request := httptest.NewRequest("GET", "http://localhost/api/ws", nil)
 	request.RemoteAddr = "127.0.0.1:1234"
-	request.SetBasicAuth(name, password)
+	request.Header = frontendAuthorization(name, password)
 	request.Header.Set(client.BucketHeader, bucket.ID().String())
 	request.Header.Set(client.FormatHeader, "s3")
 	response := httptest.NewRecorder()

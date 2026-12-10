@@ -201,6 +201,11 @@ func TestBucketCloseDoesNotFlushConnection(t *testing.T) {
 	admitted := make(chan struct{})
 	observed := make(chan uint16, 8)
 	host := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/auth/challenge" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"salt":"00000000000000000000000000000000","nonce":"0000000000000000000000000000000000000000000000000000000000000000"}`))
+			return
+		}
 		ws, err := (&websocket.Upgrader{Subprotocols: []string{"stqr.v2"}}).Upgrade(w, r, nil)
 		if err != nil {
 			return

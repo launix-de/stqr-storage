@@ -680,13 +680,17 @@ func checkCommittedAdminParent(t *testing.T, revoked bool) {
 	addTestVolume(t, target.node, "data", "hdd", 4<<20)
 	bucket, _ := createProtocolBucket(t, source.node, "committed-parent")
 	user := client.ID{0xc1}
+	public, err := client.NewPublicCredential("test-password")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if revoked {
 		create := client.Encoder{}
 		create.ID(user)
 		create.Text("committed-user")
 		create.U8(1)
 		create.Bool(false)
-		create.Text("test-password")
+		create.Text(public)
 		if _, status, _ := adminBucketMessage(t, source.node, client.UserCreate, create.B); status != 201 {
 			t.Fatal(status)
 		}
@@ -703,7 +707,7 @@ func checkCommittedAdminParent(t *testing.T, revoked bool) {
 	opcode := uint16(client.UserUpdate)
 	if !revoked {
 		opcode = client.UserCreate
-		e.Text("test-password")
+		e.Text(public)
 	}
 	if _, status, _ := adminBucketMessage(t, source.node, opcode, e.B); status < 400 {
 		t.Fatal("partial COMMIT fixture unexpectedly fulfilled", status)
@@ -749,7 +753,7 @@ func checkCommittedAdminParent(t *testing.T, revoked bool) {
 		t.Fatal("force committed admin parent", status, string(reply.Body))
 	}
 	account, err := target.node.findAccount("committed-user")
-	if err != nil || account.ID != user.String() || account.Role != "USER" || account.PasswordHash == "" {
+	if err != nil || account.ID != user.String() || account.Role != "USER" || account.PublicKey == "" {
 		t.Fatal("committed account was rolled back", err)
 	}
 	l = target.node.control.ledger

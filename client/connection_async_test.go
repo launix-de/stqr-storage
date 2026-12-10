@@ -40,7 +40,7 @@ type connectionTestPeer struct {
 
 func newConnectionTestPeer(t *testing.T, node byte) (*connectionTestPeer, *httptest.Server) {
 	p := &connectionTestPeer{t: t, node: ID{node}, boot: ID{node, 99}, started: make(chan struct{}, 512), received: make(chan connectionTestWrite, 512), fences: make(chan struct{}, 32), closeSocket: make(chan struct{})}
-	host := httptest.NewServer(http.HandlerFunc(p.serve))
+	host := newSignedTestServer(http.HandlerFunc(p.serve))
 	t.Cleanup(host.Close)
 	return p, host
 }

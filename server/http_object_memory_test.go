@@ -42,10 +42,10 @@ func minimumHTTPMemory(t *testing.T, s *Server) {
 	s.memory.pool.SetLimit(16 << 20)
 	s.memory.mu.Unlock()
 }
-func httpObjectRequest(s *Server, body []byte) *http.Request {
+func httpObjectRequest(t *testing.T, s *Server, body []byte) *http.Request {
 	r := httptest.NewRequest("POST", "http://example.test/api/message", bytes.NewReader(body))
 	auth := s.cfg.Auth.BootstrapAdmin
-	r.SetBasicAuth(auth.Username, auth.Password)
+	r.Header = testAuthHeaders(t, s, auth.Username, auth.Password)
 	r.RemoteAddr = "127.0.0.1:12345"
 	r.Header.Set(client.FormatHeader, "objects")
 	return r
@@ -66,7 +66,7 @@ func TestHTTPObjectMemoryBlockedConsumerAndCancellation(t *testing.T) {
 	e := connectionTestRef(b, client.ObjectID(id))
 	e.Bool(false)
 	m := client.Message{Kind: client.Request, Opcode: 0x100, ID: client.NewRequestID(), Body: e.B}
-	r := httpObjectRequest(s, client.EncodeMessage(m))
+	r := httpObjectRequest(t, s, client.EncodeMessage(m))
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 	r = r.WithContext(ctx)
@@ -125,7 +125,7 @@ func TestHTTPObjectMemorySub8MiBDurableWrite(t *testing.T) {
 	m := client.Message{Kind: client.Request, Opcode: 0x102, ID: client.NewRequestID(), Body: e.B}
 	before := b.allVolumes()[0].IOStats().SyncOps
 	w := httptest.NewRecorder()
-	s.Handler().ServeHTTP(w, httpObjectRequest(s, client.EncodeMessage(m)))
+	s.Handler().ServeHTTP(w, httpObjectRequest(t, s, client.EncodeMessage(m)))
 	if w.Code != 200 {
 		t.Fatalf("legal write status%d: %q", w.Code, w.Body.Bytes())
 	}
@@ -154,7 +154,7 @@ func TestHTTPObjectMemoryCancellationReachesObjectAdmission(t *testing.T) {
 	e := connectionTestRef(b, client.ObjectID(id))
 	e.Bool(false)
 	m := client.Message{Kind: client.Request, Opcode: 0x100, ID: client.NewRequestID(), Body: e.B}
-	r := httpObjectRequest(s, client.EncodeMessage(m))
+	r := httpObjectRequest(t, s, client.EncodeMessage(m))
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 	r = r.WithContext(ctx)

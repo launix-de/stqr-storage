@@ -14,7 +14,6 @@ import (
 
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
-	"golang.org/x/crypto/bcrypt"
 )
 
 // Account mutations and their retry receipts share one atomic system object.
@@ -63,7 +62,7 @@ func (s *Server) executeUsers(m client.Message, p principal) ([]byte, int, error
 	if p.connection == nil {
 		if i, exists := index.byID[p.User.ID]; exists {
 			u := image.Users[i]
-			authorized = u.Role == "ADMIN" && !u.Disabled && constantEqual(u.PasswordHash, p.User.PasswordHash)
+			authorized = u.Role == "ADMIN" && !u.Disabled && sameAccountCredential(u, p.User)
 		}
 	}
 
@@ -214,16 +213,12 @@ func (s *Server) executeUsers(m client.Message, p principal) ([]byte, int, error
 			return nil, 0, fail(409, "you cannot change your own role or disable your own account")
 		}
 	}
-	var hash []byte
+	var publicKey string
 	if m.Opcode == client.UserCreate || m.Opcode == client.UserSetPassword {
-		if len(password) == 0 || len(password) > 72 || !utf8.ValidString(password) {
-			return nil, 0, fail(400, "password must contain 1 to 72 UTF-8 bytes")
+		if _, e := client.ParsePublicCredential(password); e != nil {
+			return nil, 0, fail(400, "invalid public credential")
 		}
-		var e error
-		hash, e = bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
-		if e != nil {
-			return nil, 0, e
-		}
+		publicKey = password
 	}
 	if m.Opcode == client.UserS3KeySet || m.Opcode == client.UserS3KeyDelete {
 		if !validS3AccessID(accessID) {
@@ -245,7 +240,7 @@ func (s *Server) executeUsers(m client.Message, p principal) ([]byte, int, error
 		if role == 1 {
 			roleName = "ADMIN"
 		}
-		image.Users = append(image.Users, account{ID: target.String(), Name: name, Role: roleName, Disabled: disabled, PasswordHash: string(hash)})
+		image.Users = append(image.Users, account{ID: target.String(), Name: name, Role: roleName, Disabled: disabled, PublicKey: publicKey})
 		status = 201
 	case client.UserQuotaSet:
 		if !s.metadataPreview {
@@ -261,7 +256,9 @@ func (s *Server) executeUsers(m client.Message, p principal) ([]byte, int, error
 			u.Role = "ADMIN"
 		}
 	case client.UserSetPassword:
-		image.Users[targetIndex].PasswordHash = string(hash)
+		image.Users[targetIndex].PasswordHash = ""
+		image.Users[targetIndex].PublicKey = publicKey
+		image.Users[targetIndex].BootstrapPrivateKey = ""
 	case client.UserS3KeySet, client.UserS3KeyDelete:
 		{
 			u := &image.Users[targetIndex]

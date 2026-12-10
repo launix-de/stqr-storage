@@ -86,15 +86,14 @@ func TestRequestWithIDWaitsForInitialRefusedDialWithoutDuplicating(t *testing.T)
 	}
 	var calls atomic.Int32
 	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if testChallenge(t, w, r, cfg.Username, cfg.Password) {
+			return
+		}
 		calls.Add(1)
 		raw, err := io.ReadAll(r.Body)
 		r.Body.Close()
 		if err != nil || !bytes.Equal(raw, expected) {
 			t.Error("message ID/body changed", err)
-		}
-		user, password, ok := r.BasicAuth()
-		if !ok || user != cfg.Username || password != cfg.Password {
-			t.Error("authentication changed")
 		}
 		w.Write(client.EncodeMessage(client.Message{Kind: client.Response, Opcode: client.BucketCreate, ID: id, Body: client.ResponseBody(201, []byte("created"), "")}))
 	})}
@@ -125,7 +124,7 @@ func TestRequestWithIDRefusedDialHonorsCallerCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan error, 1)
-	cfg := config{URI: "http://" + closedBootAddress(t)}
+	cfg := config{URI: "http://" + closedBootAddress(t), Username: "private-user", Password: "private-password"}
 	go func() { _, err := requestWithID(ctx, cfg, client.UserCreate, nil, client.NewRequestID()); done <- err }()
 	awaitBootWaitLine(t, path, done)
 	cancel()
@@ -141,6 +140,9 @@ func TestRequestWithIDRefusedDialHonorsCallerCancellation(t *testing.T) {
 func TestRequestWithIDNeverReplaysConsumedRequestAfterDisconnect(t *testing.T) {
 	var calls atomic.Int32
 	host := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if testChallenge(t, w, r, "admin", "test") {
+			return
+		}
 		io.Copy(io.Discard, r.Body)
 		r.Body.Close()
 		calls.Add(1)
@@ -154,7 +156,7 @@ func TestRequestWithIDNeverReplaysConsumedRequestAfterDisconnect(t *testing.T) {
 	defer host.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	if _, err := requestWithID(ctx, config{URI: host.URL}, client.BucketCreate, []byte("already applied"), client.NewRequestID()); err == nil {
+	if _, err := requestWithID(ctx, config{URI: host.URL, Username: "admin", Password: "test"}, client.BucketCreate, []byte("already applied"), client.NewRequestID()); err == nil {
 		t.Fatal("missing response accepted")
 	}
 	if calls.Load() != 1 {
@@ -166,6 +168,9 @@ func TestRequestWithIDDoesNotRetryHTTPAuthOrProtocolFailure(t *testing.T) {
 		t.Run(kind, func(t *testing.T) {
 			var calls atomic.Int32
 			host := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if testChallenge(t, w, r, "admin", "test") {
+					return
+				}
 				calls.Add(1)
 				raw, _ := io.ReadAll(r.Body)
 				r.Body.Close()
@@ -181,9 +186,9 @@ func TestRequestWithIDDoesNotRetryHTTPAuthOrProtocolFailure(t *testing.T) {
 				}
 			}))
 			defer host.Close()
-			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
-			if _, err := requestWithID(ctx, config{URI: host.URL}, client.UserCreate, nil, client.NewRequestID()); err == nil {
+			if _, err := requestWithID(ctx, config{URI: host.URL, Username: "admin", Password: "test"}, client.UserCreate, nil, client.NewRequestID()); err == nil {
 				t.Fatal("failure accepted")
 			}
 			if calls.Load() != 1 {

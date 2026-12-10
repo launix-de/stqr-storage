@@ -88,6 +88,7 @@ type Server struct {
 	systemMu               sync.Mutex
 	authMu                 sync.Mutex
 	sessions               map[string]session
+	challenges             map[string]authChallenge
 	frontendGrants         map[client.ID]frontendGrant
 	wsMu                   sync.Mutex
 	sockets                map[*wsSession]struct{}

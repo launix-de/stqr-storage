@@ -16,6 +16,9 @@ func TestControlWaitsWithSameOperationID(t *testing.T) {
 	calls := 0
 	var id client.ID
 	host := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if testChallenge(t, w, r, "admin", "test") {
+			return
+		}
 		raw, _ := io.ReadAll(r.Body)
 		m, err := client.DecodeMessage(raw)
 		if err != nil {
@@ -35,9 +38,9 @@ func TestControlWaitsWithSameOperationID(t *testing.T) {
 		w.Write(client.EncodeMessage(client.Message{Kind: client.Response, Opcode: m.Opcode, ID: m.ID, Body: client.ResponseBody(status, nil, "range handoff must finish before global control")}))
 	}))
 	defer host.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	if _, err := control(ctx, config{URI: host.URL}, client.BucketCreate, nil); err != nil {
+	if _, err := control(ctx, config{URI: host.URL, Username: "admin", Password: "test"}, client.BucketCreate, nil); err != nil {
 		t.Fatal(err)
 	}
 	if calls != 3 {
@@ -46,6 +49,9 @@ func TestControlWaitsWithSameOperationID(t *testing.T) {
 }
 func TestControlRetryCanBeCancelled(t *testing.T) {
 	host := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if testChallenge(t, w, r, "admin", "test") {
+			return
+		}
 		raw, _ := io.ReadAll(r.Body)
 		m, _ := client.DecodeMessage(raw)
 		w.Write(client.EncodeMessage(client.Message{Kind: client.Response, Opcode: m.Opcode, ID: m.ID, Body: client.ResponseBody(503, nil, "busy")}))
@@ -53,7 +59,7 @@ func TestControlRetryCanBeCancelled(t *testing.T) {
 	defer host.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
-	if _, err := control(ctx, config{URI: host.URL}, client.BucketCreate, nil); !errors.Is(err, context.DeadlineExceeded) {
+	if _, err := control(ctx, config{URI: host.URL, Username: "admin", Password: "test"}, client.BucketCreate, nil); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatal("retry ignored cancellation", err)
 	}
 }

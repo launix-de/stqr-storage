@@ -60,7 +60,7 @@ type fixtureUpload struct {
 
 func newWirePeer(t *testing.T) (*wireObjectPeer, *httptest.Server) {
 	p := &wireObjectPeer{handshakeStarted: make(chan struct{}), handshakeGate: make(chan struct{}), readGate: make(chan struct{}), t: t, bucket: ID{7}, data: map[ObjectID][]byte{}, versions: map[ObjectID]uint64{}, results: map[ID]wireFixtureResult{}, seen: map[ID]int{}}
-	server := httptest.NewServer(http.HandlerFunc(p.serve))
+	server := newSignedTestServer(http.HandlerFunc(p.serve))
 	t.Cleanup(server.Close)
 	return p, server
 }
@@ -72,8 +72,8 @@ func fixtureInfo(e *Encoder, version, length uint64) {
 	e.U16(1)
 }
 func (p *wireObjectPeer) serve(w http.ResponseWriter, r *http.Request) {
-	user, pass, ok := r.BasicAuth()
-	if !ok || user != "user" || pass != "credential" {
+	user, pass, basic := r.BasicAuth()
+	if !validTestAuthorization(r, "user", "credential") && !(basic && user == "user" && pass == "credential") {
 		w.WriteHeader(401)
 		return
 	}
