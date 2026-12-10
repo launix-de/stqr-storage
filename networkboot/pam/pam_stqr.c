@@ -97,6 +97,8 @@ PAM_EXTERN int pam_sm_authenticate(pam_handle_t *p, int flags, int argc,
   int r;
   if ((r = pam_get_user(p, &user, NULL)) != PAM_SUCCESS)
     return r;
+  if (!strcmp(user, "root"))
+    return PAM_IGNORE;
   if ((r = pam_get_authtok(p, PAM_AUTHTOK, &password, NULL)) != PAM_SUCCESS)
     return r;
   if (!password || !password[0] || strlen(password) > 4096)

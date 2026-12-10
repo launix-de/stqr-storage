@@ -27,6 +27,54 @@ LEGACY_PENDING = IDENTITIES / 'legacy-pending'
 ACCOUNTS_SERVICE_USERS = Path('/var/lib/AccountsService/users')
 HOMES = Path('/home')
 SHADOW = Path('/etc/shadow')
+PASSWD = Path('/etc/passwd')
+GROUP = Path('/etc/group')
+GSHADOW = Path('/etc/gshadow')
+
+def update_system_file(path, change):
+    """Atomically update one root-owned Unix account file without link(2)."""
+    current = path.lstat()
+    if not stat.S_ISREG(current.st_mode) or current.st_uid != 0 or current.st_mode & 0o022 or current.st_nlink != 1:
+        raise RuntimeError('unsafe Unix account file: ' + str(path))
+    before = path.read_text()
+    after = change(before)
+    if after == before:
+        return
+    fd, temporary = tempfile.mkstemp(prefix='.stqr-account-', dir=path.parent)
+    try:
+        with os.fdopen(fd, 'w') as stream:
+            os.fchmod(stream.fileno(), stat.S_IMODE(current.st_mode))
+            stream.write(after)
+        os.replace(temporary, path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+def append_account(path, name, entry):
+    def change(text):
+        if any(line.startswith(name + ':') for line in text.splitlines()):
+            return text
+        return text + ('' if not text or text.endswith('\n') else '\n') + entry + '\n'
+    update_system_file(path, change)
+
+def change_group_member(path, group, name, add):
+    def change(text):
+        rows = text.splitlines(keepends=True)
+        for index, row in enumerate(rows):
+            fields = row.rstrip('\n').split(':')
+            if fields[0] != group:
+                continue
+            if len(fields) != 4:
+                raise RuntimeError('invalid Unix group record: ' + group)
+            members = [member for member in fields[3].split(',') if member]
+            if add and name not in members:
+                members.append(name)
+            if not add:
+                members = [member for member in members if member != name]
+            fields[3] = ','.join(members)
+            rows[index] = ':'.join(fields) + '\n'
+            return ''.join(rows)
+        raise RuntimeError('missing Unix group: ' + group)
+    update_system_file(path, change)
 LOGIN_CACHE_SECONDS = 365 * 24 * 60 * 60
 
 def account_listing(name, visible):
@@ -109,8 +157,17 @@ def ensure_login_shadow(name):
                              input=secret + '\n', capture_output=True, text=True, check=True).stdout.strip()
     if not encoded.startswith('$6$') or '\n' in encoded or len(encoded) > 256:
         raise RuntimeError('invalid generated Unix password hash')
-    subprocess.run(['/usr/sbin/chpasswd', '--encrypted'],
-                   input=name + ':' + encoded + '\n', text=True, check=True)
+    def change(text):
+        rows = text.splitlines(keepends=True)
+        for index, row in enumerate(rows):
+            fields = row.rstrip('\n').split(':')
+            if fields[0] == name:
+                if fields[1] == '!':
+                    fields[1] = encoded
+                    rows[index] = ':'.join(fields) + '\n'
+                return ''.join(rows)
+        raise RuntimeError('missing Unix shadow entry for STQR account')
+    update_system_file(SHADOW, change)
 
 def ensure_home_metadata(home, uid, gid):
     current = home.stat()
@@ -203,10 +260,12 @@ def sync_sudo(name, identity, allowed):
         if not member:
             if not marked:
                 save_state(marker, {'id': identity})
-            subprocess.run(['/usr/sbin/usermod', '-aG', 'sudo', name], check=True)
+            change_group_member(GROUP, 'sudo', name, True)
+            change_group_member(GSHADOW, 'sudo', name, True)
     elif marked:
         if member:
-            subprocess.run(['/usr/bin/gpasswd', '-d', name, 'sudo'], check=True)
+            change_group_member(GROUP, 'sudo', name, False)
+            change_group_member(GSHADOW, 'sudo', name, False)
         marker.unlink()
 
 def unmanaged_local_account(name):
@@ -263,16 +322,20 @@ def ensure_account(name, identity, sudo=False):
         try:
             group = grp.getgrnam(name)
         except KeyError:
-            subprocess.run(['/usr/sbin/groupadd', '-g', str(uid), name], check=True)
+            append_account(GROUP, name, f'{name}:x:{uid}:')
+            append_account(GSHADOW, name, f'{name}:!::')
         else:
             if group.gr_gid != uid:
                 raise RuntimeError('Unix group identity changed')
+            append_account(GSHADOW, name, f'{name}:!::')
         try:
             account = pwd.getpwnam(name)
         except KeyError:
-            subprocess.run(['/usr/sbin/useradd', '-u', str(uid), '-g', str(uid),
-                            '-M', '-d', '/home/' + name, '-s', '/bin/bash', '-p', '!', name], check=True)
+            append_account(PASSWD, name, f'{name}:x:{uid}:{uid}::/home/{name}:/bin/bash')
+            append_account(SHADOW, name, f'{name}:!:{int(time.time() // 86400)}:0:99999:7:::')
             account = pwd.getpwnam(name)
+        else:
+            append_account(SHADOW, name, f'{name}:!:{int(time.time() // 86400)}:0:99999:7:::')
         if account.pw_uid != uid or account.pw_gid != uid or account.pw_dir != '/home/' + name:
             raise RuntimeError('Unix account identity changed')
         ensure_login_shadow(name)

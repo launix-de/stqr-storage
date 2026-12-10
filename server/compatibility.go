@@ -67,7 +67,7 @@ var SoftwareRevision = "unknown"
 // the ALL-member control protocol cannot publish it until every required
 // member can read it. Existing compatible object operations remain available.
 // v7 advertises owner-result PUTs for replicated CAS and APPEND.
-const ProtocolVersion uint64 = 7
+const ProtocolVersion uint64 = 8
 
 type operationSemantics struct {
 	Emit uint16 `json:"emit"`
