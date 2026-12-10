@@ -3,6 +3,7 @@ package server
 
 import (
 	"bytes"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
@@ -28,9 +29,22 @@ func TestInitialAdminCredentialNeverStoredPrivate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if admin.BootstrapPrivateKey != "" {
-		t.Fatal("initial private key was stored in admin bucket")
+	assertNoStoredPrivateKey := func() {
+		t.Helper()
+		var stored struct {
+			Users []map[string]json.RawMessage `json:"users"`
+		}
+		if err := s.readStoredBlob("accounts", &stored); err != nil {
+			t.Fatal(err)
+		}
+		if len(stored.Users) != 1 {
+			t.Fatalf("unexpected account count: %d", len(stored.Users))
+		}
+		if _, present := stored.Users[0]["bootstrap_private_key"]; present {
+			t.Fatal("initial private key was stored in admin bucket")
+		}
 	}
+	assertNoStoredPrivateKey()
 	if s.configView()["bootstrap_password_active"] != true {
 		t.Fatal("initial password warning missing")
 	}
@@ -49,9 +63,10 @@ func TestInitialAdminCredentialNeverStoredPrivate(t *testing.T) {
 		t.Fatalf("password change: %d", status)
 	}
 	admin, err = s.findAccount(initial.Username)
-	if err != nil || admin.PublicKey != next || admin.BootstrapPrivateKey != "" {
+	if err != nil || admin.PublicKey != next {
 		t.Fatal("initial key not retired", err)
 	}
+	assertNoStoredPrivateKey()
 	if s.configView()["bootstrap_password_active"] == true {
 		t.Fatal("stale initial password warning")
 	}

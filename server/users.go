@@ -259,7 +259,6 @@ func (s *Server) executeUsers(m client.Message, p principal) ([]byte, int, error
 	case client.UserSetPassword:
 		image.Users[targetIndex].PasswordHash = ""
 		image.Users[targetIndex].PublicKey = publicKey
-		image.Users[targetIndex].BootstrapPrivateKey = ""
 	case client.UserS3KeySet, client.UserS3KeyDelete:
 		{
 			u := &image.Users[targetIndex]

@@ -28,15 +28,14 @@ func systemKey(name string) volume.Key {
 }
 
 type account struct {
-	ID                  string        `json:"id"`
-	Name                string        `json:"name"`
-	Role                string        `json:"role"`
-	Disabled            bool          `json:"disabled"`
-	PasswordHash        string        `json:"password_hash"`
-	PublicKey           string        `json:"public_key,omitempty"`
-	BootstrapPrivateKey string        `json:"bootstrap_private_key,omitempty"`
-	S3Keys              []s3AccessKey `json:"s3_keys,omitempty"`
-	PrefixQuota         int64         `json:"prefix_quota,omitempty"`
+	ID           string        `json:"id"`
+	Name         string        `json:"name"`
+	Role         string        `json:"role"`
+	Disabled     bool          `json:"disabled"`
+	PasswordHash string        `json:"password_hash"`
+	PublicKey    string        `json:"public_key,omitempty"`
+	S3Keys       []s3AccessKey `json:"s3_keys,omitempty"`
+	PrefixQuota  int64         `json:"prefix_quota,omitempty"`
 }
 type accountsImage struct {
 	Schema   int              `json:"schema"`
@@ -79,15 +78,6 @@ func (s *Server) readStoredBlob(name string, dst any) error {
 // System writes grow only the regular admin file. No fixed maximum is imposed;
 // allocation/I/O failure is reported as 507 rather than pretending to have space.
 func (s *Server) writeBlob(name string, value any) error {
-	if name == "accounts" {
-		if image, ok := value.(accountsImage); ok {
-			image = cloneAccountsImage(image)
-			for i := range image.Users {
-				image.Users[i].BootstrapPrivateKey = ""
-			}
-			value = image
-		}
-	}
 	b, e := json.Marshal(value)
 	if e != nil {
 		return e
@@ -247,18 +237,6 @@ func (s *Server) initAccounts(allowBootstrap bool) error {
 	}
 	if users.Schema != 1 || len(users.Users) == 0 {
 		return errors.New("invalid system account image")
-	}
-	// Retire private bootstrap keys written by earlier releases before the node
-	// can serve requests. No new account image may carry this legacy field.
-	scrubbed := false
-	for i := range users.Users {
-		if users.Users[i].BootstrapPrivateKey != "" {
-			users.Users[i].BootstrapPrivateKey = ""
-			scrubbed = true
-		}
-	}
-	if scrubbed {
-		return s.writeBlob("accounts", users)
 	}
 	return nil
 }
