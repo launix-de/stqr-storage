@@ -41,7 +41,7 @@ func TestDashboardPeerVolumesBrowser(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
-	input, err := json.Marshal(map[string]string{"url": host.URL, "username": source.running.Auth.BootstrapAdmin.Username, "password": source.running.Auth.BootstrapAdmin.Password, "target": id.String()})
+	input, err := json.Marshal(map[string]string{"url": host.URL, "username": source.cfg.Auth.BootstrapAdmin.Username, "password": source.cfg.Auth.BootstrapAdmin.Password, "target": id.String()})
 	if err != nil {
 		t.Fatal(err)
 	}

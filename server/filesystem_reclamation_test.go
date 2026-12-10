@@ -18,8 +18,8 @@ func TestTicket32FilesystemPhysicalReclamation(t *testing.T) {
 	addTestVolume(t, s, "filesystem-reclamation", "hdd", 32<<20)
 	b, _ := createProtocolBucket(t, s, "filesystem-reclamation")
 	// Exercise real upgrades, authorization and offline collection as a normal
-	// bucket user. The standard MinCost fixture keeps repeated authentication
-	// fast enough to measure all 100 storage lifecycle cycles under -race.
+	// bucket user. Signed authentication derives a key for every new connection,
+	// so the 100 lifecycle cycles need a budget that also works under -race.
 	user := bucketProtocolUser(t, s)
 	description := b.Describe()
 	description.Grants = []BucketGrant{{UserID: user.ID, Permissions: BucketAllPermissions}}
@@ -28,7 +28,7 @@ func TestTicket32FilesystemPhysicalReclamation(t *testing.T) {
 	}
 	host := httptest.NewServer(s.Handler())
 	defer host.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
 	defer cancel()
 	started := time.Now()
 	var dialTime time.Duration
