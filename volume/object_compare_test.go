@@ -9,7 +9,7 @@ import (
 )
 
 func TestCASCheckedComparisonLayouts(t *testing.T) {
-	for _, layout := range []string{"raw", "sparse", "gzip", "direct"} {
+	for _, layout := range []string{"raw", "sparse"} {
 		t.Run(layout, func(t *testing.T) {
 			v, _ := memoryVolume(t, 8<<20)
 			defer v.Close()
@@ -22,24 +22,8 @@ func TestCASCheckedComparisonLayouts(t *testing.T) {
 				if _, err := testPutRange(v, key, 4096, want[4096:], Options{}); err != nil {
 					t.Fatal(err)
 				}
-			case "direct":
-				h, err := v.Open(true)
-				if err != nil {
-					t.Fatal(err)
-				}
-				err = h.RestoreEncoded(key, Info{Length: uint64(len(want)), Compression: Raw}, func(yield func(EncodedChunk) error) error {
-					return yield(EncodedChunk{Length: uint64(len(want)), DecodedLength: uint32(len(want)), Codec: Raw, RawCRC: checksum(want), EncodedCRC: checksum(want), Data: want})
-				}, Options{ImportShadow: true})
-				h.Close()
-				if err != nil {
-					t.Fatal(err)
-				}
 			default:
-				opt := Options{}
-				if layout == "gzip" {
-					opt.Compression = Codec(Gzip)
-				}
-				if _, err := testPut(v, key, want, opt); err != nil {
+				if _, err := testPut(v, key, want, Options{}); err != nil {
 					t.Fatal(err)
 				}
 			}

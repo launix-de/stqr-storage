@@ -223,7 +223,7 @@ func TestAcceptedCrossOwnerSubscriptionDependency(t *testing.T) {
 		}
 	}
 	target.node.mu.RUnlock()
-	plan, err := planRangeMove(before, moving, target.node.control.ledger.node, destination.Identity().VolumeID, uint8(volume.HDD), volume.Raw, 1<<20)
+	plan, err := planRangeMove(before, moving, target.node.control.ledger.node, destination.Identity().VolumeID, uint8(volume.HDD), 1<<20)
 	if err != nil {
 		t.Fatal(err)
 	}

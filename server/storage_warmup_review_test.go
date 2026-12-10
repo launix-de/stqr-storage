@@ -371,7 +371,7 @@ func TestStorageWarmupRemoteLowerOrdinaryCOWRead(t *testing.T) {
 			if patch.Entries[0].Locations[0].Node == second.node.control.ledger.node {
 				from = second
 			}
-			plan, err := planRangeMove(patch, patch.Entries[0], node.node.control.ledger.node, store.Identity().VolumeID, uint8(store.Identity().Class), volume.Raw, 2<<20)
+			plan, err := planRangeMove(patch, patch.Entries[0], node.node.control.ledger.node, store.Identity().VolumeID, uint8(store.Identity().Class), 2<<20)
 			if err != nil {
 				t.Fatal("plan real owner separation", err)
 			}

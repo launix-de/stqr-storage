@@ -14,21 +14,21 @@ import (
 var defaultPlacementGroup = volume.ID{0xff, 'S', 'T', 'Q', 'R', 'D', 'E', 'F', 'A', 'U', 'L', 'T', 1}
 
 // StoragePolicy is owned by an immutable PG version. BucketPolicy's storage
-// fields are a materialized projection for existing object and range codecs.
+// fields are a materialized projection for existing objects and ranges.
 // A bucket may request more copies; the PG remains its minimum.
 type StoragePolicy struct {
-	StorageStrategy  string                 `json:"storage_strategy"`
-	Compression      string                 `json:"compression"`
-	PlacementMode    string                 `json:"placement_mode"`
-	Redundancy       BucketRedundancy       `json:"redundancy"`
-	ReadAcceleration BucketReadAcceleration `json:"read_acceleration"`
+	StorageStrategy       string                 `json:"storage_strategy"`
+	DeprecatedCompression string                 `json:"compression,omitempty"` // historical raw catalog field
+	PlacementMode         string                 `json:"placement_mode"`
+	Redundancy            BucketRedundancy       `json:"redundancy"`
+	ReadAcceleration      BucketReadAcceleration `json:"read_acceleration"`
 }
 
 func storagePolicy(p BucketPolicy) StoragePolicy {
-	return StoragePolicy{p.StorageStrategy, p.Compression, p.PlacementMode, p.Redundancy, p.ReadAcceleration}
+	return StoragePolicy{p.StorageStrategy, p.DeprecatedCompression, p.PlacementMode, p.Redundancy, p.ReadAcceleration}
 }
 func (p StoragePolicy) project(b BucketPolicy) BucketPolicy {
-	b.StorageStrategy, b.Compression, b.PlacementMode = p.StorageStrategy, p.Compression, p.PlacementMode
+	b.StorageStrategy, b.DeprecatedCompression, b.PlacementMode = p.StorageStrategy, p.DeprecatedCompression, p.PlacementMode
 	b.Redundancy, b.ReadAcceleration = p.Redundancy, p.ReadAcceleration
 	if b.PlacementMode == "count" && b.ReplicaOverride > b.Redundancy.Replicas {
 		b.Redundancy.Replicas = b.ReplicaOverride
@@ -262,7 +262,7 @@ func (s *Server) legacyStorageGroup(base BucketPolicy) (BucketPolicy, error) {
 		}
 	}
 	object := image.object
-	object.Groups = append(append([]PlacementGroup{}, object.Groups...), PlacementGroup{ID: id.String(), Name: "Kompatibilität · " + policy.StorageStrategy + " / " + policy.Compression, Revision: 1, Effective: mask})
+	object.Groups = append(append([]PlacementGroup{}, object.Groups...), PlacementGroup{ID: id.String(), Name: "Kompatibilität · " + policy.StorageStrategy, Revision: 1, Effective: mask})
 	if err := s.savePlacementGroups(object); err != nil {
 		return base, err
 	}

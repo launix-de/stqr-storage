@@ -195,7 +195,7 @@ func TestRangeAdmissionContendedObservationsAreUnknown(t *testing.T) {
 	defer r.mu.Unlock()
 	for _, query := range []func() (bool, error){
 		func() (bool, error) { return r.tryIncoming(volume.ID{2}, volume.ObjectID{}) },
-		func() (bool, error) { return r.tryCodecFence(volume.ID{2}, volume.ObjectID{}) },
+		func() (bool, error) { return r.tryPolicyFence(volume.ID{2}, volume.ObjectID{}) },
 		func() (bool, error) {
 			return r.tryRAMAvailable(volume.ID{2}, volume.ObjectID{}, client.RangeEntry{Runtime: client.ID{3}})
 		},

@@ -270,7 +270,7 @@ func (s *Server) serveBucketTunnel(w http.ResponseWriter, r *http.Request, p pri
 	headers.Set(client.BucketHeader, auth.bucketID.String())
 	headers.Set(client.FormatHeader, r.Header.Get(client.FormatHeader))
 	headers.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(name+":"+password)))
-	dialer := websocket.Dialer{Subprotocols: []string{"stqr.v2"}, HandshakeTimeout: 15 * time.Second, EnableCompression: false}
+	dialer := websocket.Dialer{Subprotocols: []string{"stqr.v2"}, HandshakeTimeout: 15 * time.Second}
 	upstream, response, err := dialer.DialContext(ctx, u.String(), headers)
 	if err != nil {
 		httpError(w, 503, bucketTunnelDialError(response))
@@ -281,7 +281,7 @@ func (s *Server) serveBucketTunnel(w http.ResponseWriter, r *http.Request, p pri
 	}
 	defer upstream.Close()
 	upstream.SetReadLimit(client.MaxMessage)
-	up := websocket.Upgrader{Subprotocols: []string{"stqr.v2"}, CheckOrigin: s.browserOriginAllowed, EnableCompression: false}
+	up := websocket.Upgrader{Subprotocols: []string{"stqr.v2"}, CheckOrigin: s.browserOriginAllowed}
 	downstream, err := up.Upgrade(w, r, nil)
 	if err != nil {
 		return

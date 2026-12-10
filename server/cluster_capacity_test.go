@@ -40,7 +40,7 @@ func TestClusterQuotaDisplayUsesAllMembersWithoutBlockingLocalWrites(t *testing.
 	// The capacity hint can already place the new bucket on target. This
 	// test requires remote ownership, not a redundant handoff to itself.
 	if before.Entries[0].Locations[0].Node != target.node.control.ledger.node {
-		plan, err := planRangeMove(before, before.Entries[0], target.node.control.ledger.node, vid, uint8(volume.HDD), volume.Raw, 2<<20)
+		plan, err := planRangeMove(before, before.Entries[0], target.node.control.ledger.node, vid, uint8(volume.HDD), 2<<20)
 		if err != nil {
 			t.Fatal(err)
 		}

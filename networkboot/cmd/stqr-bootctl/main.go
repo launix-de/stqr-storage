@@ -168,7 +168,6 @@ func createIDWithQuota(ctx context.Context, c config, name string, id client.ID,
 	e.U8(0)
 	e.U8(0)
 	e.U8(0)
-	e.U8(0)
 	e.U16(1)
 	e.U16(0)
 	e.U16(0)

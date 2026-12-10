@@ -54,25 +54,10 @@ func (r *PayloadReservation) SetComposition(prefix []byte, prior *PinnedRead, ra
 		}
 		start := sort.Search(len(source), func(i int) bool { return source[i].Offset+source[i].Length > part.Offset })
 		for i := start; i < len(source) && source[i].Offset < part.Offset+part.Length; i++ {
-			extra := uint64(1)
-			span := source[i]
-			if !span.Direct && span.Codec != Raw {
-				if span.Stored < 8 {
-					return ErrCorrupt
-				}
-				var header [8]byte
-				if err := prior.shadow.readBytes(header[:], span.Location); err != nil {
-					return err
-				}
-				extra = diskOrder.Uint64(header[:])
-				if extra == 0 || extra > (span.Stored-8)/32 {
-					return ErrCorrupt
-				}
-			}
-			if extra > uint64(math.MaxInt-count) {
+			if count == math.MaxInt {
 				return ErrRange
 			}
-			count += int(extra)
+			count++
 		}
 	}
 	if uint64(count) > (^uint64(0)-512)/160 {
@@ -93,12 +78,6 @@ func (r *PayloadReservation) SetComposition(prefix []byte, prior *PinnedRead, ra
 		}
 	}()
 	spans := make([]dataSpan, 0, count)
-	// Legacy expansion creates a temporary descriptor array in addition to
-	// the retained composition slice. Its decode lease ends with this call.
-	scope := prior.shadow.newMetadataLease()
-	previousLease := prior.shadow.metadataLease
-	prior.shadow.metadataLease = scope
-	defer func() { prior.shadow.metadataLease = previousLease; scope.close() }()
 	if len(prefix) > 0 {
 		spans = append(spans, r.spans[0])
 	}
@@ -118,32 +97,10 @@ func (r *PayloadReservation) SetComposition(prefix []byte, prior *PinnedRead, ra
 			if from >= to {
 				continue
 			}
-			if !span.Direct && span.Codec != Raw { // Legacy packed chunk tables are expanded read-only.
-				shadow := prior.shadow
-				if part.Body {
-					shadow = &Volume{dev: &meteredIO{VolumeIO: reservedReadIO{VolumeIO: r.v.dev, r: r}}, limit: r.limit}
-					shadow.memoryBudget.Store(r.budget)
-					shadow.metadataLease = scope
-				}
-				chunks, err := shadow.packedChunkReferences(span)
-				if err != nil {
-					return err
-				}
-				for _, chunk := range chunks {
-					a, b := max(from, chunk.Offset), min(to, chunk.Offset+chunk.Length)
-					if a < b {
-						chunk.Skip += a - chunk.Offset
-						chunk.Offset = total + a - part.Offset
-						chunk.Length = b - a
-						spans = append(spans, chunk)
-					}
-				}
-			} else {
-				span.Skip += from - span.Offset
-				span.Offset = total + from - part.Offset
-				span.Length = to - from
-				spans = append(spans, span)
-			}
+			span.Skip += from - span.Offset
+			span.Offset = total + from - part.Offset
+			span.Length = to - from
+			spans = append(spans, span)
 		}
 		total += part.Length
 	}

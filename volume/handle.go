@@ -18,7 +18,7 @@ import (
 //
 // Stat followed by CopyTo is not an atomic compound operation. Use PinRead or
 // PinReadChecked for an immutable descriptor/range across multiple reads. Data
-// consumers, hashing and decompression use pinned storage outside the metadata
+// consumers and hashing use pinned storage outside the metadata
 // mutex. CopyTo may run repeatedly; neither CopyTo nor Close implies Sync.
 //
 // Handle methods and Close serialize through a private lifetime mutex. Defer
@@ -472,10 +472,7 @@ func (h *Handle) mutate(op uint8, k Key, offset, length uint64, src io.Reader, e
 		}
 		if attemptErr == nil && received != nil && opts.patch == nil && (op == opPutRange || op == opCAS || op == opAppend || opts.reservation != nil && opts.reservation.inputMemory != nil) {
 			var private *PayloadReservation
-			if opts.reservation == nil || !opts.reservation.absoluteSpans {
-				private, attemptErr = v.prepareCompressedRange(k, op, offset, received, expected, opts, guard)
-			}
-			if attemptErr == nil && private == nil && (opts.reservation == nil || opts.reservation.inputMemory != nil) {
+			if opts.reservation == nil || opts.reservation.inputMemory != nil {
 				stageOpts := opts
 				stageOpts.forcePayloadAllocation = true
 				private, attemptErr = v.BeginPayload(k, PayloadOperation(op), offset, length, stageOpts, expected, guard)
@@ -688,58 +685,6 @@ func (h *Handle) ForgetRequests(ids []ID) error {
 		return ErrRange
 	}
 	_, err := withIdentitySetHandle(h, nil, ids, false, func(v *Volume) (struct{}, error) { return struct{}{}, v.forgetRequestsLocked(ids) })
-	return err
-}
-
-// Recompress changes physical encoding, preserving object bytes and retries.
-func (h *Handle) Recompress(k Key, codec Compression) error {
-	return h.RecompressWithOptions(k, codec, Options{})
-}
-
-// RecompressWithOptions permits a trusted handoff to consume its own physical
-// import allowance. Logical contents and original retry results stay unchanged;
-// failed encodings leave the previous canonical object readable. Only reserve
-// fields are accepted; logical mutation/precondition options return ErrRange.
-func (h *Handle) RecompressWithOptions(k Key, codec Compression, opts Options) error {
-	if !codec.valid() || opts.RequestID != (ID{}) || opts.Compression != nil || opts.ExpectedLength != nil || opts.Compare != nil || opts.CreateOnly || opts.WholeObject {
-		return ErrRange
-	}
-	v, err := h.operationVolume(true)
-	if err != nil {
-		return err
-	}
-	_, err = runGuardedAction(h, k, ID{}, func(guard *stripelock.Guard) (struct{}, error) {
-		h.lease.mu.Lock()
-		defer h.lease.mu.Unlock()
-		if h.lease.closed {
-			return struct{}{}, ErrClosed
-		}
-		pin, err := v.PinRead(k, 0, ^uint64(0), guard)
-		if err != nil {
-			return struct{}{}, err
-		}
-		defer pin.Close()
-		info := pin.Info()
-		info.Compression = codec
-		opts.Compression = &codec
-		source := func(yield func(uint64, io.Reader, uint64) error) error {
-			for _, extent := range pin.Extents() {
-				if extent.Zero {
-					continue
-				}
-				if err := yield(extent.Offset, io.NewSectionReader(pin, int64(extent.Offset), int64(extent.Length)), extent.Length); err != nil {
-					return err
-				}
-			}
-			return nil
-		}
-		local, err := v.OpenGuarded(true, guard)
-		if err != nil {
-			return struct{}{}, err
-		}
-		defer local.Close()
-		return struct{}{}, local.restoreWithImport(k, info, source, opts)
-	})
 	return err
 }
 

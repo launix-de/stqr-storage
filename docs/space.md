@@ -24,7 +24,7 @@ COW measurement fails as unavailable instead of scanning or inventing zero.
 `Total = Used + Free`
 and `Available = Free`; the implementation has no extra root-only filesystem
 reserve. Total is therefore dynamic and can be smaller than a configured quota
-when the physical pool is insufficient. Compression and future metadata growth
+when the physical pool is insufficient. Future metadata growth
 can change actual write admission; these figures are advisory, not reservations.
 
 The wire operation is `BUCKET_STATFS` (`0x011b`), request `bucket:ID`, result

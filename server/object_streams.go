@@ -113,7 +113,7 @@ func (ws *wsSession) beginObjectUpload(op *objectMutation, p principal) error {
 		return err
 	}
 	// Never hold the upload registry mutex during allocation, payload I/O,
-	// compression, or waits. A concurrent cancellation is rechecked here.
+	// or waits. A concurrent cancellation is rechecked here.
 	ws.uploadMu.Lock()
 	defer ws.uploadMu.Unlock()
 	if err := ws.objectContext(op.message.ID).Err(); err != nil {

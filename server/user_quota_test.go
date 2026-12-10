@@ -86,7 +86,7 @@ func TestUserQuotaDistributedCreditsAcrossOwnedBuckets(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		plan, err := planRangeMove(patch, patch.Entries[0], target.node.control.ledger.node, vid, uint8(volume.HDD), volume.Raw, 0)
+		plan, err := planRangeMove(patch, patch.Entries[0], target.node.control.ledger.node, vid, uint8(volume.HDD), 0)
 		if err != nil {
 			t.Fatal(err)
 		}

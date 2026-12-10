@@ -16,24 +16,6 @@ func (b *Bucket) beginMutationPayload(ctx context.Context, d BucketDescription, 
 	if err != nil {
 		return nil, opts, b.payloadCapacityError(ctx, key, length, store, err)
 	}
-	codec := bucketCodec(d.Policy)
-	if opts.RequestID != (volume.ID{}) {
-		h, err := store.Open(false)
-		if err != nil {
-			return nil, opts, err
-		}
-		prior, known, err := h.OperationStatus(opts.RequestID)
-		h.Close()
-		if err != nil {
-			return nil, opts, err
-		}
-		// Replays retain the originally committed codec even after a policy change.
-		// The final native fingerprint still validates key, operation and all bytes.
-		if known {
-			codec = prior.Info.Compression
-		}
-	}
-	opts.Compression = &codec
 	// A logical COW preimage can live elsewhere until cowPrepareWrite runs.
 	// BEGIN owns only destination bytes; the normal mutation checks the full
 	// original predicates against the materialized/latest object at publication.

@@ -61,7 +61,6 @@ type PayloadReservation struct {
 	absoluteSpans                                              bool
 	replaceStart, replaceEnd, inputLogicalOffset, outputLength uint64
 	arenaCapacity                                              uint64
-	codec                                                      Compression
 	limit                                                      uint64
 	failed                                                     error
 
@@ -185,23 +184,6 @@ func (v *Volume) BeginPayload(k Key, op PayloadOperation, offset, length uint64,
 		n := *opts.ExpectedLength
 		opts.ExpectedLength = &n
 	}
-	if opts.Compression != nil {
-		codec := *opts.Compression
-		if !codec.valid() {
-			return nil, ErrRange
-		}
-		opts.Compression = &codec
-	}
-	codec := Raw
-	if old != nil && !old.Info.Deleted {
-		codec = old.Info.Compression
-	}
-	if opts.Compression != nil {
-		codec = *opts.Compression
-	}
-	if op == PayloadAppend {
-		codec = Raw
-	} // append arenas retain raw growable tails
 	pool := v.memoryBudget.Load()
 	var credit *memorybudget.Credit
 	if pool != nil {
@@ -218,7 +200,7 @@ func (v *Volume) BeginPayload(k Key, op PayloadOperation, offset, length uint64,
 			credit.Release()
 		}
 	}()
-	r := &PayloadReservation{knownReplay: knownReplay, budget: pool, credits: []*memorybudget.Credit{credit}, prefix: fingerprintCurrent(uint8(op), k, offset, length, opts, expected).Sum(nil), codec: codec, limit: v.limit, v: v, key: k, op: op, offset: offset, length: length, opts: opts, expected: append([]byte(nil), expected...)}
+	r := &PayloadReservation{knownReplay: knownReplay, budget: pool, credits: []*memorybudget.Credit{credit}, prefix: fingerprintCurrent(uint8(op), k, offset, length, opts, expected).Sum(nil), limit: v.limit, v: v, key: k, op: op, offset: offset, length: length, opts: opts, expected: append([]byte(nil), expected...)}
 	if length == 0 {
 		r.token = v.payloads.add(nil)
 		success = true
@@ -227,7 +209,7 @@ func (v *Volume) BeginPayload(k Key, op PayloadOperation, offset, length uint64,
 	arenaAvailable := false
 	if op == PayloadAppend && old != nil && !old.Info.Deleted && len(old.Spans) > 0 {
 		tail := old.Spans[len(old.Spans)-1]
-		arenaAvailable = !tail.Direct && tail.Codec == Raw && tail.Skip == 0 && tail.Stored == tail.Length && tail.Offset+tail.Length == old.Info.Length && length <= tail.Capacity-tail.Stored && tail.Stored+length <= BlockSize
+		arenaAvailable = !tail.Direct && tail.Skip == 0 && tail.Stored == tail.Length && tail.Offset+tail.Length == old.Info.Length && length <= tail.Capacity-tail.Stored && tail.Stored+length <= BlockSize
 	}
 	if !opts.forcePayloadAllocation && length <= BlockSize && (knownReplay || arenaAvailable) {
 		{
@@ -256,7 +238,7 @@ func (v *Volume) BeginPayload(k Key, op PayloadOperation, offset, length uint64,
 		}
 		r.arenaCapacity = capacity
 	}
-	if codec == Raw && length > BlockSize {
+	if length > BlockSize {
 		count := (length + BlockSize - 1) / BlockSize
 		if count > (^uint64(0)-capacity)/4 {
 			return nil, ErrRange
@@ -478,8 +460,7 @@ func covered(ranges []allocation, offset, n uint64) bool {
 }
 
 // Seal is idempotent and keeps no stripe or metadata mutex during payload I/O,
-// hashing, or compression. Compression compacts within this same final region;
-// it never writes a second temporary payload or exposes uninitialized gaps.
+// hashing or checksums. Payload stays in its final region.
 func (r *PayloadReservation) Seal() (err error) {
 	if r == nil {
 		return ErrClosed
@@ -519,7 +500,6 @@ func (r *PayloadReservation) sealLocked() (err error) {
 		r.sealed = true
 		return nil
 	}
-	codec := r.codec
 	defer func() {
 		if err != nil {
 			r.failed = err
@@ -528,20 +508,14 @@ func (r *PayloadReservation) sealLocked() (err error) {
 	h := fingerprint(uint8(r.op), r.key, r.offset, r.length, r.opts, r.expected)
 	var scratch *memorybudget.Credit
 	if r.budget != nil {
-		cost := min(r.length, uint64(BlockSize))
-		if codec != Raw {
-			cost = cost*4 + (1 << 20)
-		}
 		var ok bool
-		scratch, ok = r.budget.TryReserve(nil, cost)
+		scratch, ok = r.budget.TryReserve(nil, min(r.length, uint64(BlockSize)))
 		if !ok {
 			return ErrWritebackPressure
 		}
 		defer scratch.Release()
 	}
 	buffer := make([]byte, min(r.length, uint64(BlockSize)))
-	stored := uint64(0)
-	var spans []dataSpan
 	rawChecks := make([]uint32, 0, (r.length+BlockSize-1)/BlockSize)
 	for offset := uint64(0); offset < r.length; {
 		n := min(uint64(len(buffer)), r.length-offset)
@@ -550,51 +524,25 @@ func (r *PayloadReservation) sealLocked() (err error) {
 			return err
 		}
 		h.Write(raw)
-		encoded := raw
-		actual := Raw
-		if codec != Raw {
-			var err error
-			encoded, err = compressBlock(codec, raw)
-			if err != nil {
-				return err
-			}
-			if len(encoded) < len(raw) {
-				actual = codec
-			} else {
-				encoded = raw
-			}
-		}
-		// Earlier compacted output cannot overwrite a not-yet-read input chunk.
-		if stored != offset || actual != Raw {
-			if err := r.writePhysical(encoded, r.rawStart()+stored); err != nil {
-				return err
-			}
-		}
-		crc := checksum(raw)
-		rawChecks = append(rawChecks, crc)
-		s := dataSpan{Offset: offset, Length: n, Location: r.rawStart() + stored, Stored: uint64(len(encoded)), Capacity: uint64(len(encoded)), Codec: actual, CRC: crc, Direct: true, Checksums: n<<32 | uint64(checksum(encoded))}
-		spans = append(spans, s)
-		stored += uint64(len(encoded))
+		rawChecks = append(rawChecks, checksum(raw))
 		offset += n
 	}
-	if codec == Raw && r.length > 0 {
-		span := dataSpan{Length: r.length, Stored: r.length, Capacity: max(r.length, r.arenaCapacity), Location: r.rawStart(), Codec: Raw}
-		if len(rawChecks) == 1 {
-			span.CRC = rawChecks[0]
-		} else {
-			table := make([]byte, len(rawChecks)*4)
-			for i, crc := range rawChecks {
-				diskOrder.PutUint32(table[i*4:], crc)
-			}
-			off := r.rawStart() + max(r.length, r.arenaCapacity)
-			if err = r.writePhysical(table, off); err != nil {
-				return err
-			}
-			span.Checksums = off
-			r.checksumRegion = allocation{off, uint64(len(table)), true}
+	span := dataSpan{Length: r.length, Stored: r.length, Capacity: max(r.length, r.arenaCapacity), Location: r.rawStart()}
+	if len(rawChecks) == 1 {
+		span.CRC = rawChecks[0]
+	} else {
+		table := make([]byte, len(rawChecks)*4)
+		for i, crc := range rawChecks {
+			diskOrder.PutUint32(table[i*4:], crc)
 		}
-		spans = []dataSpan{span}
+		off := r.rawStart() + max(r.length, r.arenaCapacity)
+		if err = r.writePhysical(table, off); err != nil {
+			return err
+		}
+		span.Checksums = off
+		r.checksumRegion = allocation{off, uint64(len(table)), true}
 	}
+	spans := []dataSpan{span}
 	r.hash = h
 	r.spans = spans
 	r.dropUnusedTail()

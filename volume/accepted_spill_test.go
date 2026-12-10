@@ -228,10 +228,10 @@ func TestAcceptedSpillMetadataAndInputFailureDoNotSync(t *testing.T) {
 	source := func(yield func(uint64, io.Reader, uint64) error) error {
 		return yield(0, bytes.NewReader([]byte("bytes")), 5)
 	}
-	if err = h.RestoreSeekable(key, Info{Length: 5, Compression: Raw}, source, Options{Accepted: true, ImportShadow: true}); err != nil {
+	if err = h.RestoreSeekable(key, Info{Length: 5}, source, Options{Accepted: true, ImportShadow: true}); err != nil {
 		t.Fatal(err)
 	}
-	if err = h.RestoreRequestWithOptions(RequestRecord{ID: testID(9), Key: key, Result: Result{Info: Info{Length: 5, Compression: Raw}}}, Options{Accepted: true, ImportShadow: true}); err != nil {
+	if err = h.RestoreRequestWithOptions(RequestRecord{ID: testID(9), Key: key, Result: Result{Info: Info{Length: 5}}}, Options{Accepted: true, ImportShadow: true}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = h.PutReader(key, bytes.NewReader([]byte("short")), 8<<20, Options{Accepted: true}); err == nil {

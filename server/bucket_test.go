@@ -163,8 +163,8 @@ func TestBucketInfoWireAndPermissions(t *testing.T) {
 	if decoder.ID() != client.ID(b.ID()) || decoder.U64() != 1 || decoder.Text() != "filesystem" {
 		t.Fatal("wrong identity/version/name")
 	}
-	// Effective HDD/raw/count/single policy must remain encoded, even when SSD is desired.
-	for _, want := range []uint8{0, 0, 0, 0, 0} {
+	// Effective HDD/count/single policy must remain encoded, even when SSD is desired.
+	for _, want := range []uint8{0, 0, 0, 0} {
 		if got := decoder.U8(); got != want {
 			t.Fatalf("enum %d != %d", got, want)
 		}

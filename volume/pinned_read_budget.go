@@ -3,8 +3,7 @@ package volume
 
 import "github.com/launix-de/stqr-storage/internal/memorybudget"
 
-// A borrowed raw view needs only segment descriptors. A decoded view also
-// retains selected output and temporarily owns one decoder/chunk workspace.
+// A borrowed raw view needs only segment descriptors.
 // Reserve before touching payload; capacity pressure is retryable, never Sync.
 func (v *Volume) reserveReadView(o *object, offset, length uint64) (*memorybudget.Credit, error) {
 	if v.memoryBudget.Load() == nil || length == 0 {
@@ -16,7 +15,6 @@ func (v *Volume) reserveReadView(o *object, offset, length uint64) (*memorybudge
 	}
 	end := offset + length
 	cost := uint64(512)
-	decoded := false
 	for _, span := range o.Spans {
 		from, to := max(offset, span.Offset), min(end, span.Offset+span.Length)
 		if from >= to {
@@ -31,10 +29,6 @@ func (v *Volume) reserveReadView(o *object, offset, length uint64) (*memorybudge
 			checked = min(span.Stored, checked+2*BlockSize)
 		}
 		cost += 256 + (checked/PageSize+2)*128
-		decoded = decoded || span.Codec != Raw
-	}
-	if decoded {
-		cost += length + 6*BlockSize
 	}
 	if meter, ok := v.dev.(*meteredIO); ok {
 		if _, borrow := meter.VolumeIO.(interface {

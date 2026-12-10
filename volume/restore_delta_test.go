@@ -13,7 +13,7 @@ func TestRestoreDeltaKeepsAllocationAndExactBaseBytes(t *testing.T) {
 	v, d := memoryVolume(t, 8<<20)
 	key := testKey(1)
 	payload := bytes.Repeat([]byte("p"), BlockSize)
-	info := Info{Length: uint64(len(payload)), Compression: Raw}
+	info := Info{Length: uint64(len(payload))}
 	h, err := v.Open(true)
 	if err != nil {
 		t.Fatal(err)

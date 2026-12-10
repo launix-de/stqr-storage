@@ -12,7 +12,7 @@ import (
 func installSearchPages(t testing.TB, tx *transaction, pages map[uint64]treeNode, mode string) {
 	t.Helper()
 	if mode == "spilled" {
-		tx.spool = &encodedSpool{}
+		tx.spool = &spillSpool{}
 		tx.spilled = make(map[uint64]int64)
 	}
 	if mode == "accepted" {

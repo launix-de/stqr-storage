@@ -120,7 +120,7 @@ func TestTransactionReadNodeOverlayPrecedence(t *testing.T) {
 			case "dirty":
 				tx.pages[off] = page
 			case "spilled":
-				tx.spool = &encodedSpool{}
+				tx.spool = &spillSpool{}
 				if _, e := tx.spool.Write(page); e != nil {
 					t.Fatal(e)
 				}
@@ -172,7 +172,7 @@ func BenchmarkTransactionReadNode(b *testing.B) {
 				tx.pages[off] = page
 			}
 			if mode == "spilled" {
-				tx.spool = &encodedSpool{}
+				tx.spool = &spillSpool{}
 				if _, e := tx.spool.Write(page); e != nil {
 					b.Fatal(e)
 				}

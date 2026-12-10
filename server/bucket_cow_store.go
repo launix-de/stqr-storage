@@ -91,7 +91,7 @@ func (store cowServerObjects) capture(ctx context.Context, bucket volume.ID, obj
 		extents = append(extents, volume.Extent{Offset: off, Length: length})
 		end = off + length
 	}
-	if d.Done() != nil || !store.metadata && id == (client.ID{}) || info.Compression > volume.XZ || info.Deleted && info.Length != 0 {
+	if d.Done() != nil || !store.metadata && id == (client.ID{}) || info.Deleted && info.Length != 0 {
 		return nil, client.ErrProtocol
 	}
 	if store.metadata {
@@ -317,7 +317,7 @@ func (s *Server) cowPeerMutation(ctx context.Context, m client.Message, bucket v
 	for n := d.Count(1 << 20); n > 0; n-- {
 		extents = append(extents, volume.Extent{Offset: d.U64(), Length: d.U64()})
 	}
-	if d.Done() != nil || info.Compression > volume.XZ || info.Deleted && info.Length != 0 || !info.Deleted && transfer == (client.ID{}) {
+	if d.Done() != nil || info.Deleted && info.Length != 0 || !info.Deleted && transfer == (client.ID{}) {
 		return nil, client.ErrProtocol
 	}
 	owner, err := s.cowOwner(bucket, object)
@@ -432,7 +432,6 @@ func (s *Server) cowValidateRestore(bucket volume.ID, restore cowRestore) error 
 	}
 	return fail(403, "clone source is outside the connected namespaces")
 }
-
 
 // A retried preservation must resume its durable PREPARE, not create a second
 // operation which blocks behind the first one. Terminal aborts advance to a

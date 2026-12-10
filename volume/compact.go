@@ -120,7 +120,7 @@ func (v *Volume) compactStartObject(key Key, guard *stripelock.Guard) (bool, err
 		return false, err
 	}
 	if objectAliases(object) {
-		if err = v.rewriteObject(key, object, object.Info.Compression, Options{}); err != nil {
+		if err = v.rewriteObject(key, object, Options{}); err != nil {
 			return false, err
 		}
 		object, err = v.loadObject(key)
@@ -195,10 +195,10 @@ func (v *Volume) scanObjectPage(after *Key, limit int) ([]ObjectRecord, error) {
 	}
 	return out, e
 }
-func (v *Volume) rewriteObject(k Key, old *object, codec Compression, opts Options) error {
+func (v *Volume) rewriteObject(k Key, old *object, opts Options) error {
 	t := v.transaction()
 	pieces := oldPieces(v, old, old.Info.Length, 0, 0)
-	spans, e := v.stageReplicaPayload(t, pieces, codec)
+	spans, e := v.stageReplicaPayload(t, pieces)
 	if e != nil {
 		return e
 	}
@@ -208,7 +208,6 @@ func (v *Volume) rewriteObject(k Key, old *object, codec Compression, opts Optio
 	o.ListBlocks = nil
 	o.ListHead = 0
 	o.ListTail = 0
-	o.Info.Compression = codec
 	t.sb.ArenaUnused = arenaAfter(t.sb.ArenaUnused, old, o)
 	if e = t.saveObject(k, o); e != nil {
 		return e
@@ -218,24 +217,6 @@ func (v *Volume) rewriteObject(k Key, old *object, codec Compression, opts Optio
 	}
 	v.cache.remove(k)
 	return nil
-}
-func (v *Volume) recompressLocked(k Key, codec Compression, opts Options) error {
-	if busy, err := v.pending(k); err != nil {
-		return err
-	} else if busy {
-		return ErrBusy
-	}
-	if !codec.valid() {
-		return ErrRange
-	}
-	o, e := v.loadObject(k)
-	if e != nil {
-		return e
-	}
-	if o.Info.Deleted {
-		return ErrNotFound
-	}
-	return v.rewriteObject(k, o, codec, opts)
 }
 func (v *Volume) scanLocked(bucket ID, start, end ObjectID, fn func(Key, Info) error) error {
 	lower := objectKey(Key{Bucket: bucket, Object: start})

@@ -29,7 +29,6 @@ func (h *Handle) PrepareReplicaPut(record RequestRecord, operation uint8, source
 	opts.RequestID = record.ID
 	opts.ExpectedLength, opts.Compare = nil, nil
 	opts.CompareOffset, opts.CreateOnly, opts.WholeObject = 0, false, false
-	opts.Compression = Codec(record.Result.Info.Compression)
 	opts.prepare, opts.Accepted = &binding, false
 	opts.replicaPut = &replicaPut{record, operation}
 	err := h.restoreWithImport(record.Key, record.Result.Info, source, opts)

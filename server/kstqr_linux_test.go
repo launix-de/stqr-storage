@@ -765,7 +765,7 @@ func TestKSTQRVirtualMachine(t *testing.T) {
 		if e = os.WriteFile(filepath.Join(squashRoot, "busybox"), binaryData, 0755); e != nil {
 			t.Fatal(e)
 		}
-		// Deterministic incompressible data spans multiple payload objects.
+		// Deterministic data spans multiple payload objects.
 		payload := make([]byte, 4<<20)
 		for i := 0; i < len(payload); i += 32 {
 			sum := sha256.Sum256([]byte(fmt.Sprintf("kstqr-loop-block-%d", i)))

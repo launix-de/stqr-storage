@@ -329,11 +329,10 @@ func (s *Server) cowCaptureLocal(ctx context.Context, bucket volume.ID, object v
 }
 func writeCowInfo(e *client.Encoder, info volume.Info) {
 	e.U64(info.Length)
-	e.U8(uint8(info.Compression))
 	e.Bool(info.Deleted)
 }
 func readCowInfo(d *client.Decoder) volume.Info {
-	return volume.Info{Length: d.U64(), Compression: volume.Compression(d.U8()), Deleted: d.Bool()}
+	return volume.Info{Length: d.U64(), Deleted: d.Bool()}
 }
 func (s *Server) cowRegister(snapshot *cowSnapshot) (client.ID, error) {
 	s.cowStartTransfers()

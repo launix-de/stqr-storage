@@ -143,7 +143,7 @@ func TestLocalMetadataDoesNotBecomePayloadAndSurvivesReassignment(t *testing.T) 
 		t.Fatal(e)
 	}
 	defer target.Close()
-	if e = target.Import(bytes.NewReader(snapshot.Bytes()), nil); e != nil {
+	if e = target.Import(bytes.NewReader(snapshot.Bytes())); e != nil {
 		t.Fatal(e)
 	}
 	for _, store := range []*Volume{v, target} {

@@ -347,7 +347,7 @@ func baselineOpcode(op uint16) bool {
 		return true
 	case 0x1020, 0x1036, 0x1037, 0x1038, 0x1040, 0x1041, 0x1042, 0x1043, 0x1044, 0x1045:
 		return true
-	case 0x1046, 0x1047, 0x1048, 0x1049, 0x104a, 0x104b, 0x104c, 0x104d, 0x104e, 0x1050:
+	case 0x1046, 0x1047, 0x1048, 0x1049, 0x104a, 0x104c, 0x104d, 0x104e, 0x1050:
 		return true
 	case 0x1051, 0x1052, 0x1053, 0x1054, 0x1055, 0x1056, 0x1057, 0x1058, 0x1059, 0x105a:
 		return true
@@ -394,7 +394,7 @@ func currentOperationSemantics() map[string]operationSemantics {
 	for op := uint16(0x1050); op <= 0x105f; op++ {
 		result[fmt.Sprintf("%04x", op)] = operationSemantics{Emit: 2, Min: 2, Max: 2}
 	}
-	for _, op := range []uint16{peerPGRebuildRequest, peerPGRebuildState, peerPGRebuildArchive, peerPGRebuildCodec, peerPGRebuildRanges, peerBucketPurge, peerBucketCodec, peerBucketInventory, peerReplicaTopologyReady, peerReplicaTopologyCleanup, peerReplicaAbortHistory, peerForceAdmin, peerForceScopeEnvelope, peerForceScopes, peerForceControlState, peerForceConstruction, peerForceAdoptCommit, peerRecoveryReady} {
+	for _, op := range []uint16{peerPGRebuildRequest, peerPGRebuildState, peerPGRebuildArchive, peerPGPolicyUpdate, peerPGRebuildRanges, peerBucketPurge, peerBucketInventory, peerReplicaTopologyReady, peerReplicaTopologyCleanup, peerReplicaAbortHistory, peerForceAdmin, peerForceScopeEnvelope, peerForceScopes, peerForceControlState, peerForceConstruction, peerForceAdoptCommit, peerRecoveryReady} {
 		result[fmt.Sprintf("%04x", op)] = operationSemantics{Emit: 2, Min: 2, Max: 2}
 	}
 	for op := peerCowCapture; op <= peerCowSync; op++ {

@@ -69,9 +69,8 @@ func whitelistReplicaMask(s *Server, v *volume.Volume) PlacementNode {
 }
 
 func TestDaemonReplicaVolumeRelocationPreservesDataAndReceipts(t *testing.T) {
-	for _, tc := range []struct{ before, after, codec string }{{"hdd", "hdd", "raw"}, {"hdd", "hdd", "gzip"}, {"hdd", "ssd", "raw"}, {"ssd", "hdd", "gzip"}} {
-		codec := tc.codec
-		t.Run(tc.before+"-"+tc.after+"-"+codec, func(t *testing.T) {
+	for _, tc := range []struct{ before, after string }{{"hdd", "hdd"}, {"hdd", "ssd"}, {"ssd", "hdd"}} {
+		t.Run(tc.before+"-"+tc.after, func(t *testing.T) {
 			source, target := startAutomaticDaemonPair(t, false)
 			oldSource := addReplicaDataVolume(t, source.node, "old", tc.before, 8<<20)
 			oldTarget := addReplicaDataVolume(t, target.node, "old", tc.before, 8<<20)
@@ -113,7 +112,6 @@ func TestDaemonReplicaVolumeRelocationPreservesDataAndReceipts(t *testing.T) {
 			if err = b.Delete(ctx, actor, volume.ObjectID{5}, volume.Options{RequestID: volume.ID(client.NewRequestID())}); err != nil {
 				t.Fatal(err)
 			}
-			storage.Compression = codec
 			storage.StorageStrategy = tc.after
 			centralPGRequest(t, source.node, group, 1, PlacementMask{NodeSelection: "list", Storage: &storage, Nodes: []PlacementNode{whitelistReplicaMask(source.node, newSource), whitelistReplicaMask(target.node, newTarget)}})
 			for i := 0; i < 2; i++ {
@@ -761,7 +759,6 @@ func TestDaemonReplicaDisjointNodeMaskReplacement(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	storage.Compression = "gzip"
 	centralPGRequest(t, source.node, group, 1, PlacementMask{NodeSelection: "list", Storage: &storage, Nodes: []PlacementNode{whitelistReplicaMask(third.node, stores[2]), whitelistReplicaMask(fourth.node, stores[3])}})
 	count := 0
 	for {
@@ -790,8 +787,7 @@ func TestDaemonReplicaDisjointNodeMaskReplacement(t *testing.T) {
 		}
 		count++
 	}
-	// Explicit-plan fixtures must run codec work on the new primary,
-	// which can be either replacement node depending on capacity/ID ordering.
+	// Confirm the policy revision reaches the new primary.
 	entry, _ := source.node.placement.Load().lookup(client.ID(b.ID()), client.ObjectID{1})
 	for _, node := range nodes {
 		if node.node.control.ledger.node == entry.Locations[0].Node {
@@ -811,7 +807,7 @@ func TestDaemonReplicaDisjointNodeMaskReplacement(t *testing.T) {
 	for _, node := range []*Server{third.node, fourth.node} {
 		bucket, _ := node.Bucket(b.ID())
 		data, info, err := bucket.Get(ctx, userPrincipal(t, source.node), volume.ObjectID{1})
-		if err != nil || string(data) != want || info.Compression != volume.Gzip {
+		if err != nil || string(data) != want {
 			t.Fatalf("new set %q %+v %v", data, info, err)
 		}
 	}
@@ -945,7 +941,7 @@ func TestDaemonReplicaHandoffRetainsAbortedOutcomes(t *testing.T) {
 				t.Fatal(err)
 			}
 			entry, _ := source.node.placement.Load().lookup(client.ID(b.ID()), client.ObjectID(id))
-			request := volume.Options{RequestID: volume.ID(client.NewRequestID()), Compression: volume.Codec(volume.Raw)}
+			request := volume.Options{RequestID: volume.ID(client.NewRequestID())}
 			binding := volume.ReplicaBinding{Epoch: entry.OwnerEpoch, Sequence: 100, SetHash: replicaSetHash(b.ID(), entry)}
 			// Represent a prepare the follower rejected before recording it. The
 			// authoritative old primary retains the definitive 507 outcome.

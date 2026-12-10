@@ -64,7 +64,6 @@ func decodeBucketAccess(raw []byte, bucket BucketID) (BucketPermissions, error) 
 	d.Text()
 	state := d.U8()
 	d.U8() // Storage strategy.
-	d.U8() // Compression.
 	d.U8() // Placement mode.
 	d.U8() // Redundancy mode.
 	d.U16()

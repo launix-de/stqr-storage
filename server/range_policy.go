@@ -55,7 +55,7 @@ func (r *rangeManager) planPolicyPlacement(description BucketDescription, draini
 			if destination.node != r.node && remoteKnown {
 				cost, count, err = remoteCost, remoteCount, remoteErr
 			} else {
-				cost, count, err = r.policyPlacementCost(before, entry, destination.node, volume.ID(destination.volume.ID), bucketCodec(*desired))
+				cost, count, err = r.policyPlacementCost(before, entry, destination.node, volume.ID(destination.volume.ID))
 				if destination.node != r.node {
 					remoteCost, remoteCount, remoteErr, remoteKnown = cost, count, err, true
 				}
@@ -86,13 +86,13 @@ func (r *rangeManager) planPolicyPlacement(description BucketDescription, draini
 			for {
 				var err error
 				if moving.Start != entry.Start || moving.PrefixBits != entry.PrefixBits {
-					cost, count, err = r.policyPlacementCost(before, moving, destination.node, volume.ID(destination.volume.ID), bucketCodec(*desired))
+					cost, count, err = r.policyPlacementCost(before, moving, destination.node, volume.ID(destination.volume.ID))
 				}
 				if err != nil {
 					break
 				}
 				if cost <= destination.free {
-					plan, err := planRangeMove(before, moving, destination.node, volume.ID(destination.volume.ID), destination.volume.Class, bucketCodec(*desired), cost)
+					plan, err := planRangeMove(before, moving, destination.node, volume.ID(destination.volume.ID), destination.volume.Class, cost)
 					if err != nil {
 						break
 					}
@@ -113,8 +113,8 @@ func (r *rangeManager) planPolicyPlacement(description BucketDescription, draini
 				if err != nil {
 					break
 				}
-				lc, _, le := r.policyPlacementCost(before, left, destination.node, volume.ID(destination.volume.ID), bucketCodec(*desired))
-				rc, _, re := r.policyPlacementCost(before, right, destination.node, volume.ID(destination.volume.ID), bucketCodec(*desired))
+				lc, _, le := r.policyPlacementCost(before, left, destination.node, volume.ID(destination.volume.ID))
+				rc, _, re := r.policyPlacementCost(before, right, destination.node, volume.ID(destination.volume.ID))
 				if le != nil || re != nil {
 					break
 				}
@@ -165,13 +165,9 @@ func (r *rangeManager) placementCostTotals(before client.MapPatch, moving client
 	return
 }
 
-func (r *rangeManager) policyPlacementCost(before client.MapPatch, moving client.RangeEntry, target client.ID, destination volume.ID, codec volume.Compression, retained ...map[volume.ID]uint64) (uint64, uint64, error) {
+func (r *rangeManager) policyPlacementCost(before client.MapPatch, moving client.RangeEntry, target client.ID, destination volume.ID, retained ...map[volume.ID]uint64) (uint64, uint64, error) {
 	byVolume := make(map[volume.ID]uint64)
-	physical, logical, count, err := r.placementCostTotals(before, moving, byVolume)
-	if err != nil {
-		return 0, 0, err
-	}
-	b, err := r.server.Bucket(volume.ID(before.Bucket))
+	physical, _, count, err := r.placementCostTotals(before, moving, byVolume)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -180,19 +176,13 @@ func (r *rangeManager) policyPlacementCost(before client.MapPatch, moving client
 			retained[0][id] = n
 		}
 	}
-	return placementPolicyBudget(physical, logical, count, target == r.node, destination, bucketCodec(b.storageDescription().Policy) != codec, byVolume), count, nil
+	return placementPolicyBudget(physical, count, target == r.node, destination, byVolume), count, nil
 }
 
-func placementPolicyBudget(physical, logical, count uint64, localTarget bool, destination volume.ID, codecChange bool, byVolume map[volume.ID]uint64) uint64 {
-	if codecChange {
-		// A codec change may expand compressed data. Logical bytes provide a
-		// conservative planning bound; sparse ranges may therefore be overestimated.
-		physical = max(physical, addCapacity(addCapacity(logical, logical/16), saturatingProduct(count, 256)))
-	}
+func placementPolicyBudget(physical, count uint64, localTarget bool, destination volume.ID, byVolume map[volume.ID]uint64) uint64 {
 	// Reuse an existing local copy, but subtract its existing allocation only
-	// after computing codec expansion. Retained bytes are not copied again;
-	// extra encoding headroom still belongs in the candidate budget.
-	if localTarget && !(codecChange && physical == math.MaxUint64) {
+	// after computing the source cost. Retained bytes are not copied again.
+	if localTarget {
 		var copied uint64
 		for id, n := range byVolume {
 			if id != destination {
@@ -200,7 +190,7 @@ func placementPolicyBudget(physical, logical, count uint64, localTarget bool, de
 			}
 		}
 		// A saturated sum minus one retained component must not erase other
-		// known copied components. Saturated codec growth stays unknown/max.
+		// known copied components.
 		physical = max(copied, subtractCapacity(physical, byVolume[destination]))
 	}
 	// Budget target index/record growth without enumerating records. The source

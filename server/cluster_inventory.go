@@ -166,8 +166,8 @@ func (b *Bucket) scanCluster(ctx context.Context, description BucketDescription,
 				r := &records[i]
 				r.Key.Bucket = b.ID()
 				copy(r.Key.Object[:], d.Take(32))
-				r.Info.Length, r.Info.Compression = d.U64(), volume.Compression(d.U8())
-				if previous != nil && bytes.Compare(r.Key.Object[:], previous[:]) <= 0 || r.Info.Compression > volume.XZ {
+				r.Info.Length = d.U64()
+				if previous != nil && bytes.Compare(r.Key.Object[:], previous[:]) <= 0 {
 					d.Err = client.ErrProtocol
 				}
 				previous = &r.Key.Object
@@ -301,7 +301,6 @@ func (s *Server) receiveBucketInventory(ctx context.Context, body []byte, actor 
 	for _, record := range records {
 		e.B = append(e.B, record.Key.Object[:]...)
 		e.U64(record.Info.Length)
-		e.U8(uint8(record.Info.Compression))
 	}
 	e.Bool(more)
 	if more {

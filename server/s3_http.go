@@ -173,7 +173,6 @@ func (s *Server) serveS3(w http.ResponseWriter, r *http.Request) {
 		// file size cap. io.Reader offsets are signed 64-bit.
 		limit := uint64(1<<63 - 1)
 		// Object/part bodies cannot exceed a finite logical bucket quota.
-		// Physical quotas cannot bound decoded bytes when compression is used.
 		limits := b.storageDescription().Policy.Limits
 		if r.Method == http.MethodPut && !limits.Unlimited && limits.Accounting == "logical" {
 			limit = min(limit, limits.Absolute)

@@ -94,7 +94,7 @@ func TestBucketNativeOverlayPHPCluster(t *testing.T) {
 		t.Fatal(status)
 	}
 	// Compare every native address, including tombstones, payload bytes,
-	// lengths and compression metadata. A readonly lower must not mutate.
+	// lengths and metadata. A readonly lower must not mutate.
 	type lowerObject struct {
 		info   volume.Info
 		digest [32]byte

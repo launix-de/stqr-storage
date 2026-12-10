@@ -212,7 +212,7 @@ func TestDirectedCOWRecursiveLeafWritesWithoutAncestorSync(t *testing.T) {
 
 func TestDirectedCOWLegacySchemaAndReciprocity(t *testing.T) {
 	// Independent historical JSON: omitted direction is symmetric forever.
-	fixture := `{"schema":1,"id":"01000000000000000000000000000000","name":"legacy","state":"active","revision":1,"policy":{"version":1,"storage_strategy":"hdd","compression":"raw","placement_mode":"count","redundancy":{"mode":"single","replicas":1,"ack":"all"},"limits":{"quota_accounting":"logical","absolute_unlimited":true}},"clone_peers":[{"bucket":"02000000000000000000000000000000","link":"03000000000000000000000000000000"}]}`
+	fixture := `{"schema":1,"id":"01000000000000000000000000000000","name":"legacy","state":"active","revision":1,"policy":{"version":1,"storage_strategy":"hdd","placement_mode":"count","redundancy":{"mode":"single","replicas":1,"ack":"all"},"limits":{"quota_accounting":"logical","absolute_unlimited":true}},"clone_peers":[{"bucket":"02000000000000000000000000000000","link":"03000000000000000000000000000000"}]}`
 	var a BucketDescription
 	if err := json.Unmarshal([]byte(fixture), &a); err != nil {
 		t.Fatal(err)

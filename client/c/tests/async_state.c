@@ -80,13 +80,13 @@ int policy_send(struct stqr_socket *socket,const void *data,size_t size) {
     else if(op==0x121)number(&message,1,1);
     else if(op==0x118) {
         stqr_u8 runtime[16]={0};number(&message,socket->reply_length?socket->reply_length:4,8);number(&message,0,1);number(&message,0,4);
-        put(&message,runtime,16);number(&message,0,1);number(&message,0,2);
+        put(&message,runtime,16);number(&message,0,2);
     }else if(op==0x100 || op==0x110) {
         if(op==0x110){put(&message,input.p+input.pos+80,16);number(&message,1,8);}
         const char *payload=socket->read_mark_tag?NULL:"new!";size_t length=socket->read_mark_tag?0:4;
         stqr_u8 runtime[16]={0},hash[32];assert(!sq_hash(256,payload,length,hash));
         number(&message,length,8);number(&message,0,1);number(&message,0,4);
-        put(&message,runtime,16);number(&message,0,1);number(&message,0,2);
+        put(&message,runtime,16);number(&message,0,2);
         number(&message,0,1);number(&message,length,8);put(&message,hash,32);blob(&message,payload,length);
     }else if(op==0x11b) {
         number(&message,1024,8);number(&message,4096,8);

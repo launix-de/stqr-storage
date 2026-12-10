@@ -48,7 +48,7 @@ func TestPackedPayloadScratchUnequalSparsePieces(t *testing.T) {
 	b := bytes.Repeat([]byte("b"), 4097)
 	left := &scratchObservingReader{src: bytes.NewReader(a)}
 	right := &scratchObservingReader{src: bytes.NewReader(b)}
-	spans, err := tnx.storePacked([]payloadPiece{{offset: 0, length: 81, src: left}, {offset: 1 << 20, length: 4097, src: right}}, Raw)
+	spans, err := tnx.storePacked([]payloadPiece{{offset: 0, length: 81, src: left}, {offset: 1 << 20, length: 4097, src: right}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -88,7 +88,7 @@ func BenchmarkPackedPayloadScratch(b *testing.B) {
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
 				tnx := v.transaction()
-				_, err = tnx.storePacked([]payloadPiece{{length: uint64(size), src: bytes.NewReader(raw)}}, Raw)
+				_, err = tnx.storePacked([]payloadPiece{{length: uint64(size), src: bytes.NewReader(raw)}})
 				tnx.close()
 				if err != nil {
 					b.Fatal(err)

@@ -147,52 +147,6 @@ func TestSparseAndPartialBlocks(t *testing.T) {
 		t.Fatalf("after GC: %v %v", b, e)
 	}
 }
-func TestCodecsRangesAndRecompress(t *testing.T) {
-	for _, c := range []Compression{Raw, Gzip, LZ4, XZ} {
-		t.Run(c.String(), func(t *testing.T) {
-			v, d := memoryVolume(t, 8<<20)
-			k := testKey(1)
-			want := bytes.Repeat([]byte("abcdef"), (BlockSize*2+1024)/6+1)
-			info, e := testPut(v, k, want, Options{Compression: Codec(c)})
-			if e != nil {
-				t.Fatal(e)
-			}
-			change := []byte("OVERLAPPING")
-			if _, e = testPutRange(v, k, BlockSize-4, change, Options{}); e != nil {
-				t.Fatal(e)
-			}
-			copy(want[BlockSize-4:], change)
-			if _, e = testAppend(v, k, []byte("end"), Options{}); e != nil {
-				t.Fatal(e)
-			}
-			want = append(want, []byte("end")...)
-			mustGet(t, v, k, want)
-			v = reopen(t, v, d)
-			mustGet(t, v, k, want)
-			before, _ := v.Stat(k)
-			target := Gzip
-			if c == Gzip {
-				target = Raw
-			}
-			if e = testRecompress(v, k, target); e != nil {
-				t.Fatal(e)
-			}
-			after, _ := v.Stat(k)
-			if after.Length != before.Length || after.Compression != target || info.Compression != c {
-				t.Fatalf("before %+v after %+v", before, after)
-			}
-			mustGet(t, v, k, want)
-			if e = v.Compact(); e != nil {
-				t.Fatal(e)
-			}
-			v = reopen(t, v, d)
-			mustGet(t, v, k, want)
-			if e = v.Scrub(); e != nil {
-				t.Fatal(e)
-			}
-		})
-	}
-}
 func TestCASAndPreconditions(t *testing.T) {
 	v, _ := memoryVolume(t, 4<<20)
 	k := testKey(1)

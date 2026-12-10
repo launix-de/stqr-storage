@@ -114,10 +114,8 @@ export function readInfo(r) {
     payloadDigest: r.bool() ? r.take(32).slice() : null,
     flags: r.u32(),
     runtimeId: r.id(),
-    compression: r.u8(),
     layoutVersion: r.u16(),
   };
-  invariant(info.compression <= 3);
   return info;
 }
 function transfer(r, capabilities = 0n) {
@@ -1429,7 +1427,7 @@ export class Client {
     r.u64();
     r.text();
     const state = r.u8();
-    r.take(4);
+    r.take(3);
     r.take(6);
     r.bool();
     r.u16();

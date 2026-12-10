@@ -16,7 +16,7 @@ func rangeWireFixture(t testing.TB) rangePlan {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p, err := planRangeMove(before, right, client.ID{2}, volume.ID{5}, uint8(volume.HDD), volume.Raw, 1<<20)
+	p, err := planRangeMove(before, right, client.ID{2}, volume.ID{5}, uint8(volume.HDD), 1<<20)
 	if err != nil {
 		t.Fatal(err)
 	}

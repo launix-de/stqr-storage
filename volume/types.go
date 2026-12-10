@@ -76,31 +76,6 @@ func (c Class) String() string {
 func (c Class) valid() bool              { return c <= RAMCache }
 func (c Class) Allows(actual Class) bool { return c == actual || c == HDD && actual == SSD }
 
-type Compression uint8
-
-const (
-	Raw Compression = iota
-	Gzip
-	LZ4
-	XZ
-)
-
-func (c Compression) String() string {
-	switch c {
-	case Raw:
-		return "raw"
-	case Gzip:
-		return "gzip"
-	case LZ4:
-		return "lz4"
-	case XZ:
-		return "xz"
-	}
-	return "invalid"
-}
-func (c Compression) valid() bool      { return c <= XZ }
-func Codec(c Compression) *Compression { return &c }
-
 type VolumeIO interface {
 	io.ReaderAt
 	io.WriterAt
@@ -120,9 +95,8 @@ type OpenOptions struct {
 }
 
 type Info struct {
-	Length      uint64
-	Compression Compression
-	Deleted     bool
+	Length  uint64
+	Deleted bool
 }
 type Result struct {
 	Info   Info
@@ -131,7 +105,6 @@ type Result struct {
 
 // Options controls preconditions and retry identity. A zero RequestID disables
 // deduplication for a local operation; servers must supply nonzero IDs for retries.
-// A nil Compression keeps an existing object's codec, or selects Raw on creation.
 type Options struct {
 	// AdmissionTag is transient caller identity for RAM quota tickets, never persisted.
 	AdmissionTag uint64 `json:"-"`
@@ -157,7 +130,6 @@ type Options struct {
 	Accepted bool // visible without Sync; pressure returns retryable backpressure; only explicit Sync confirms durability
 
 	RequestID           ID
-	Compression         *Compression
 	ExpectedLength      *uint64
 	CompareOffset       uint64 // optional byte predicate, checked at the same guarded publication cut
 	Compare             []byte // nil disables comparison; not an object revision
@@ -190,8 +162,7 @@ type Stats struct {
 }
 
 // Object layout is explicit: PUT owns one contiguous allocation; APPEND uses
-// a segment list and byte-packed, growable tail arenas. Compression chunks are
-// positions inside an allocation, not separate allocator extents.
+// a segment list and byte-packed, growable tail arenas.
 type object struct {
 	importShadow                  bool
 	Info                          Info
@@ -203,11 +174,10 @@ type object struct {
 	Base, Size                    uint64 // packed descriptor's location and encoded length
 }
 type dataSpan struct {
-	// Direct is a standalone encoded chunk. Checksums packs decoded length
-	// (high u32) and encoded CRC32C (low u32), not a metadata pointer.
+	// Direct is a standalone raw chunk. Checksums packs its length
+	// (high u32) and CRC32C (low u32), not a metadata pointer.
 	Offset, Length, Location, Stored, Capacity, Checksums uint64
 	Skip                                                  uint64
-	Codec                                                 Compression
 	Direct                                                bool
 	CRC                                                   uint32
 }

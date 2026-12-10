@@ -127,11 +127,7 @@ func (r *rangeManager) rangeCosts(before client.MapPatch) (func(client.RangeEntr
 			return 0, 0, err
 		}
 		if onlyVolume == nil {
-			b, err := r.server.Bucket(volume.ID(before.Bucket))
-			if err != nil {
-				return 0, 0, err
-			}
-			return r.policyPlacementCost(before, entry, client.ID{}, volume.ID{}, bucketCodec(b.storageDescription().Policy))
+			return r.policyPlacementCost(before, entry, client.ID{}, volume.ID{})
 		}
 		var physical, records uint64
 		for _, v := range r.sourceVolumes(rangePlan{Before: before, Moving: before.Entries[0]}) {

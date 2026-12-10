@@ -4,7 +4,6 @@ package volume
 import (
 	"bytes"
 	"fmt"
-	"math/rand"
 	"testing"
 )
 
@@ -54,57 +53,7 @@ func TestRangePUTNearFullWithoutObjectCopy(t *testing.T) {
 	mustGet(t, v, key, payload)
 	assertFreeTree(t, v)
 }
-func TestRangePUTCompressedChunksKeepUnchangedPayload(t *testing.T) {
-	for _, codec := range []Compression{Gzip, LZ4, XZ} {
-		t.Run(codec.String(), func(t *testing.T) {
-			v, d := memoryVolume(t, 8<<20)
-			key := testKey(1)
-			payload := bytes.Repeat([]byte("abcd"), 3*BlockSize/4)
-			if _, err := testPut(v, key, payload, Options{Compression: &codec}); err != nil {
-				t.Fatal(err)
-			}
-			old, _ := v.loadObject(key)
-			unchanged := []uint64{old.Spans[0].Location, old.Spans[len(old.Spans)-1].Location}
-			if !old.Spans[0].Direct { // Legacy packed chunk-table fixture.
-				s := old.Spans[0]
-				table := make([]byte, 8+3*32)
-				if err := v.readBytes(table, s.Location); err != nil {
-					t.Fatal(err)
-				}
-				unchanged = []uint64{s.Location + diskOrder.Uint64(table[8:]), s.Location + diskOrder.Uint64(table[8+2*32:])}
-			}
-			update := []byte("changed")
-			if _, err := testPutRange(v, key, BlockSize+31, update, Options{}); err != nil {
-				t.Fatal(err)
-			}
-			next, _ := v.loadObject(key)
-			if len(next.Spans) != 3 || next.Spans[0].Location != unchanged[0] || next.Spans[2].Location != unchanged[1] {
-				t.Fatal("unchanged compressed chunks moved", next.Spans)
-			}
-			copy(payload[BlockSize+31:], update)
-			mustGet(t, reopen(t, v, d), key, payload)
-			// A second update exercises the standalone chunk layout, followed by APPEND.
-			if _, err := testPutRange(v, key, BlockSize+45, []byte("again"), Options{}); err != nil {
-				t.Fatal(err)
-			}
-			copy(payload[BlockSize+45:], "again")
-			testAppend(v, key, []byte("tail"), Options{})
-			payload = append(payload, []byte("tail")...)
-			mustGet(t, reopen(t, v, d), key, payload)
-			if err := v.Scrub(); err != nil {
-				t.Fatal(err)
-			}
-			assertFreeTree(t, v)
-			if err := testDelete(v, key, Options{}); err != nil {
-				t.Fatal(err)
-			}
-			if v.Stats().DataPhysical != 0 {
-				t.Fatal("leaked compressed payload", v.Stats())
-			}
-			assertFreeTree(t, v)
-		})
-	}
-}
+
 func TestRangePUTSparseAndSegmented(t *testing.T) {
 	v, d := memoryVolume(t, 4<<20)
 	key := testKey(1)
@@ -129,8 +78,8 @@ func TestRangePUTSparseAndSegmented(t *testing.T) {
 	mustGet(t, reopen(t, v, d), key, before)
 }
 func TestRangePUTCrashIsAtomic(t *testing.T) {
-	for _, codec := range []Compression{Raw, Gzip} {
-		t.Run(codec.String(), func(t *testing.T) {
+	for _, variant := range []string{"raw"} {
+		t.Run(variant, func(t *testing.T) {
 			base := newCrash(2 << 20)
 			v, err := Format(base, FormatOptions{Class: SSD})
 			if err != nil {
@@ -138,7 +87,7 @@ func TestRangePUTCrashIsAtomic(t *testing.T) {
 			}
 			payload := bytes.Repeat([]byte("abcd"), 3000)
 			key := testKey(1)
-			testPut(v, key, payload, Options{Compression: &codec})
+			testPut(v, key, payload, Options{})
 			replacement := bytes.Repeat([]byte("!"), 5000)
 			want := append([]byte(nil), payload...)
 			copy(want[2000:], replacement)
@@ -239,36 +188,4 @@ func TestLargeRangePUTSpillsAndRecovers(t *testing.T) {
 			assertFreeTree(t, recovered)
 		})
 	}
-}
-
-func TestCompressedRangeShrinksAndGrowsOnlyItsChunk(t *testing.T) {
-	v, d := memoryVolume(t, 12<<20)
-	key := testKey(1)
-	codec := Gzip
-	payload := make([]byte, 3*BlockSize)
-	rand.New(rand.NewSource(44)).Read(payload)
-	if _, err := testPut(v, key, payload, Options{Compression: &codec}); err != nil {
-		t.Fatal(err)
-	}
-	before := v.Stats().DataPhysical
-	if _, err := testPutRange(v, key, BlockSize, make([]byte, BlockSize), Options{}); err != nil {
-		t.Fatal(err)
-	}
-	clear(payload[BlockSize : 2*BlockSize])
-	o, _ := v.loadObject(key)
-	addresses := []uint64{o.Spans[0].Location, o.Spans[1].Location, o.Spans[2].Location}
-	if v.Stats().DataPhysical >= before-BlockSize/2 {
-		t.Fatal("compressed chunk tail was not freed")
-	}
-	mustGet(t, reopen(t, v, d), key, payload)
-	rand.New(rand.NewSource(45)).Read(payload[BlockSize : 2*BlockSize])
-	if _, err := testPutRange(v, key, BlockSize, payload[BlockSize:2*BlockSize], Options{}); err != nil {
-		t.Fatal(err)
-	}
-	o, _ = v.loadObject(key)
-	if o.Spans[0].Location != addresses[0] || o.Spans[2].Location != addresses[2] || o.Spans[1].Location == addresses[1] {
-		t.Fatal("chunk growth moved unrelated payload")
-	}
-	mustGet(t, reopen(t, v, d), key, payload)
-	assertFreeTree(t, v)
 }

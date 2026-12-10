@@ -44,7 +44,6 @@ func encodeObjectInfo(e *client.Encoder, info volume.Info, runtime client.ID) {
 	e.Bool(false)
 	e.U32(0)
 	e.ID(runtime)
-	e.U8(uint8(info.Compression))
 	e.U16(volume.FormatVersion)
 }
 func decodeObjectOptions(d *client.Decoder, id client.ID) volume.Options {

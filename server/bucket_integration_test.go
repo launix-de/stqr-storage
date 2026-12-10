@@ -216,41 +216,21 @@ func TestBucketConfigurationAndAsynchronousDeletion(t *testing.T) {
 	}
 	defer c.Close()
 	oid := client.ObjectID{4}
-	if _, err = c.Put(ctx, oid, []byte(strings.Repeat("compressible", 1000)), client.PutOptions{}); err != nil {
+	if _, err = c.Put(ctx, oid, []byte(strings.Repeat("test data", 1000)), client.PutOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	description := b.Describe()
-	description.Policy.Version++
-	description.Policy.Compression = "gzip"
-	draft := &Bucket{description: description}
-	body := client.Encoder{B: bucketPolicyBody(t, draft)}
-	body.U64(1)
-	configOp, status, _ := adminBucketMessage(t, s, client.BucketSetPolicy, body.B)
-	if status != 202 {
-		t.Fatal(status)
-	}
 	deadline := time.Now().Add(5 * time.Second)
-	for b.Describe().DesiredPolicy != nil && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
-	if b.Describe().Policy.Compression != "gzip" || b.Describe().DesiredPolicy != nil {
-		t.Fatal("configuration worker did not complete", b.Describe())
-	}
-	if info, err := c.Stat(ctx, oid); err != nil || info.Compression != 1 {
-		t.Fatal("recompression not applied", info, err)
+	if info, err := c.Stat(ctx, oid); err != nil || info.Length != uint64(len(strings.Repeat("test data", 1000))) {
+		t.Fatal("object changed", info, err)
 	}
 	quota := b.Describe()
 	quota.Policy.Version++
 	quota.Policy.Limits = BucketLimits{Accounting: "logical", Absolute: 1 << 20}
 	quotaBody := client.Encoder{B: bucketPolicyBody(t, &Bucket{description: quota})}
 	quotaBody.U64(quota.Policy.Version - 1)
-	_, status, _ = adminBucketMessage(t, s, client.BucketSetPolicy, quotaBody.B)
+	_, status, _ := adminBucketMessage(t, s, client.BucketSetPolicy, quotaBody.B)
 	if status != 200 || b.Describe().DesiredPolicy != nil || b.Describe().Policy.Limits != quota.Policy.Limits {
 		t.Fatal("quota-only policy edit started a rebuild", status, b.Describe())
-	}
-	op, err := s.operation(configOp.ID.String())
-	if err != nil || op.State != "fulfilled" {
-		t.Fatal(op, err)
 	}
 	rename := client.Encoder{}
 	rename.ID(client.ID(b.ID()))
@@ -288,7 +268,7 @@ func TestBucketConfigurationAndAsynchronousDeletion(t *testing.T) {
 	if !b.Describe().DeletionComplete {
 		t.Fatal("bucket deletion not completed")
 	}
-	op, err = s.operation(deleteOp.ID.String())
+	op, err := s.operation(deleteOp.ID.String())
 	if err != nil || op.State != "fulfilled" {
 		t.Fatal(op, err)
 	}
@@ -457,7 +437,6 @@ func TestBucketDiskPolicyMovePreservesVersionsAndRetries(t *testing.T) {
 	description := b.Describe()
 	description.Policy.Version = 2
 	description.Policy.StorageStrategy = "ssd"
-	description.Policy.Compression = "gzip"
 	body := client.Encoder{B: bucketPolicyBody(t, &Bucket{description: description})}
 	body.U64(1)
 	_, status, _ := adminBucketMessage(t, s, client.BucketSetPolicy, body.B)
@@ -473,15 +452,15 @@ func TestBucketDiskPolicyMovePreservesVersionsAndRetries(t *testing.T) {
 		t.Fatal("tier migration incomplete", d)
 	}
 	info, err := c.Stat(ctx, oid)
-	if err != nil || info.Length != original.Length || info.Compression != 1 {
+	if err != nil || info.Length != original.Length {
 		t.Fatal("conversion changed logical version", info, err)
 	}
 	again, err := c.Append(ctx, oid, bytes.Repeat([]byte("x"), 10000), client.AppendOptions{RequestID: request})
 	if err != nil || again != original {
-		t.Fatal("migration lost original retry codec/fingerprint", again, err)
+		t.Fatal("migration lost original retry result", again, err)
 	}
 	if _, err = c.Append(ctx, oid, []byte("tail"), client.AppendOptions{}); err != nil {
-		t.Fatal("new append cannot use target codec", err)
+		t.Fatal("new append failed after move", err)
 	}
 }
 func TestBucketDeletionIntentResumesOnRestart(t *testing.T) {

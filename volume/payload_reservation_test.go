@@ -43,13 +43,13 @@ func TestPayloadReservationDisjointAndReversePublication(t *testing.T) {
 		t.Fatal("reservation ownership leaked")
 	}
 }
-func TestPayloadReservationCoverageCompressionAndRange(t *testing.T) {
-	for _, codec := range []Compression{Raw, Gzip, LZ4, XZ} {
-		t.Run(codec.String(), func(t *testing.T) {
+func TestPayloadReservationCoverageAndRange(t *testing.T) {
+	for range []int{0} {
+		t.Run("raw", func(t *testing.T) {
 			v, _ := memoryVolume(t, 16<<20)
 			key := testKey(21)
 			data := bytes.Repeat([]byte("data"), 10000)
-			r, err := v.BeginPayload(key, PayloadPut, 0, uint64(len(data)), Options{Accepted: true, Compression: &codec, RequestID: testID(66)}, nil, nil)
+			r, err := v.BeginPayload(key, PayloadPut, 0, uint64(len(data)), Options{Accepted: true, RequestID: testID(66)}, nil, nil)
 			if err != nil {
 				t.Fatal(err)
 			}

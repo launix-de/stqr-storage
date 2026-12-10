@@ -154,7 +154,7 @@ func TestCOWRebasePlanEligibility(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p, m, c := volume.ID{15: 1}, volume.ID{15: 2}, volume.ID{15: 3}
-			policy := BucketPolicy{StorageStrategy: "hdd", Compression: "raw"}
+			policy := BucketPolicy{StorageStrategy: "hdd"}
 			parent := BucketDescription{Schema: 3, ID: p.String(), State: BucketActive, Policy: policy, ClonePeers: []BucketClonePeer{{Bucket: m.String(), Link: "pm", Direction: "child"}}}
 			middle := BucketDescription{Schema: 3, ID: m.String(), State: BucketDeleting, Policy: policy, ClonePeers: []BucketClonePeer{{Bucket: p.String(), Link: "pm", Direction: "parent"}, {Bucket: c.String(), Link: "mc", Direction: "child"}}, Receipts: []BucketReceipt{{Opcode: client.BucketDelete, Actor: "deleting-admin"}}}
 			child := BucketDescription{Schema: 3, ID: c.String(), State: BucketActive, Policy: policy, ClonePeers: []BucketClonePeer{{Bucket: m.String(), Link: "mc", Direction: "parent"}}}

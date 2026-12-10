@@ -11,7 +11,7 @@ func TestPGRebuildHistoryOutOfOrder(t *testing.T) {
 	before := parent.After
 	before.Begin = parent.Moving.Start
 	before.Entries = []client.RangeEntry{parent.After.Entries[1]}
-	child, err := planRangeMove(before, before.Entries[0], client.ID{1}, volume.ID{4}, uint8(volume.HDD), volume.Raw, 1<<20)
+	child, err := planRangeMove(before, before.Entries[0], client.ID{1}, volume.ID{4}, uint8(volume.HDD), 1<<20)
 	if err != nil {
 		t.Fatal(err)
 	}

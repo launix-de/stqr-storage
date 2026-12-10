@@ -15,7 +15,7 @@ import (
 // The same source fence also rejects COW preservation into this prefix, so an
 // ancestor cannot change its inherited contents while this cut is measured.
 func (r *rangeManager) handoffLogicalUsage(ctx context.Context, p rangePlan, physical uint64) (uint64, error) {
-	if p.ReplicaAdd || p.ReplicaRemove || p.ReplicaRelocate || p.CodecOnly || p.Source == p.Target {
+	if p.ReplicaAdd || p.ReplicaRemove || p.ReplicaRelocate || p.PolicyOnly || p.Source == p.Target {
 		return physical, nil
 	}
 	b, err := r.server.Bucket(volume.ID(p.Before.Bucket))

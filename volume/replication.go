@@ -87,13 +87,16 @@ func (v *Volume) replicaAt(ptr uint64) (ReplicaRecord, error) {
 	copy(r.Request.Key.Bucket[:], b[24:40])
 	copy(r.Request.Key.Object[:], b[40:72])
 	copy(r.Request.Fingerprint[:], b[72:104])
-	r.Request.Result = Result{Info: Info{Length: diskOrder.Uint64(b[112:]), Compression: Compression(b[128]), Deleted: b[129] == 1}, Offset: diskOrder.Uint64(b[120:])}
+	if b[128] != 0 {
+		return r, ErrCorrupt
+	}
+	r.Request.Result = Result{Info: Info{Length: diskOrder.Uint64(b[112:]), Deleted: b[129] == 1}, Offset: diskOrder.Uint64(b[120:])}
 	r.Binding.Epoch, r.Binding.Sequence = diskOrder.Uint64(b[144:]), diskOrder.Uint64(b[152:])
 	copy(r.Binding.SetHash[:], b[160:192])
 	r.object = diskOrder.Uint64(b[200:])
 	r.receipt = diskOrder.Uint64(b[208:])
 	r.PreviousLength = diskOrder.Uint64(b[216:])
-	if r.State < ReplicaPrepared || r.State > ReplicaAborted || r.Request.ID == (ID{}) || !r.Request.Result.Info.Compression.valid() || (r.State >= ReplicaPublished) != (r.object == 0) || r.Binding.Epoch == 0 || r.Binding.Sequence == 0 || r.Binding.SetHash == ([32]byte{}) {
+	if r.State < ReplicaPrepared || r.State > ReplicaAborted || r.Request.ID == (ID{}) || (r.State >= ReplicaPublished) != (r.object == 0) || r.Binding.Epoch == 0 || r.Binding.Sequence == 0 || r.Binding.SetHash == ([32]byte{}) {
 		return r, ErrCorrupt
 	}
 	return r, nil
@@ -121,7 +124,7 @@ func (t *transaction) saveReplica(r *ReplicaRecord) error {
 	copy(b[72:104], r.Request.Fingerprint[:])
 	diskOrder.PutUint64(b[112:], r.Request.Result.Info.Length)
 	diskOrder.PutUint64(b[120:], r.Request.Result.Offset)
-	b[128] = byte(r.Request.Result.Info.Compression)
+	// Byte 128 is deprecated and remains zero.
 	if r.Request.Result.Info.Deleted {
 		b[129] = 1
 	}
@@ -210,7 +213,7 @@ func (h *Handle) RestoreReplicaAbort(record ReplicaRecord, opts Options) error {
 			if err := v.flushDeferred(); err != nil {
 				return err
 			}
-			if record.State != ReplicaAborted || record.AbortStatus < 400 || record.AbortStatus > 599 || record.Request.ID == (ID{}) || !record.Request.Result.Info.Compression.valid() || record.Binding.Epoch == 0 || record.Binding.Sequence == 0 || record.Binding.SetHash == ([32]byte{}) {
+			if record.State != ReplicaAborted || record.AbortStatus < 400 || record.AbortStatus > 599 || record.Request.ID == (ID{}) || record.Binding.Epoch == 0 || record.Binding.Sequence == 0 || record.Binding.SetHash == ([32]byte{}) {
 				return ErrRange
 			}
 			if _, found, err := v.loadDedupe(record.Request.ID); err != nil {

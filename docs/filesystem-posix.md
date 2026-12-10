@@ -73,7 +73,7 @@ legacy lower inode references must be converted before a new-format write.
 
 Native volumes accept known formats 2/3/4/5 and write format 5. This compatibility
 is exercised against every format-checkpoint tag, including repeated restarts.
-Do not downgrade volumes or mix filesystem writers with incompatible codecs.
+Do not downgrade volumes or mix filesystem writers with incompatible formats.
 
 An overlay lower is read-only for the lifetime of its inherited references.
 Create a COW bucket when the source must remain writable. New copy-ups record a
@@ -92,7 +92,7 @@ attribute_count:u32
 Names are unique, sorted by UTF-8 bytes and at most 255 bytes. Attribute values
 are binary, including empty values. At most 128 attributes are stored, with a
 64-KiB per-value limit and a 256-KiB encoded attribute-section limit. All inode
-objects remain bounded to 1 MiB. Go setters conservatively account for codec
+objects remain bounded to 1 MiB. Go setters conservatively account for metadata
 overhead before attempting publication.
 
 The `kind` field adds:

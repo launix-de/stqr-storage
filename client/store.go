@@ -80,11 +80,7 @@ func readObjectInfo(d *Decoder) ObjectInfo {
 	}
 	o.Flags = d.U32()
 	o.RuntimeID = d.ID()
-	o.Compression = d.U8()
 	o.LayoutVersion = d.U16()
-	if o.Compression > 3 {
-		d.Err = ErrProtocol
-	}
 	return o
 }
 func (c *Client) Get(ctx context.Context, id ObjectID) ([]byte, ObjectInfo, error) {

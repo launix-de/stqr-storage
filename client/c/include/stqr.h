@@ -39,7 +39,6 @@ typedef struct {
     stqr_id runtime;
     stqr_u32 flags;
     stqr_u16 layout;
-    stqr_u8 compression;
 } stqr_info;
 /* Return 0 or negative errno. status() preserves the last HTTP/STQR status.
  * Submission and poll framing must be serialized; pending operations overlap.

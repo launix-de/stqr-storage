@@ -155,7 +155,7 @@ func TestUserQuotaCOWReplicaPromotionLogicalCut(t *testing.T) {
 						break
 					}
 				}
-				p, err = planRangeMove(before, right, to.node.control.ledger.node, dst, uint8(volume.HDD), volume.Raw, 0)
+				p, err = planRangeMove(before, right, to.node.control.ledger.node, dst, uint8(volume.HDD), 0)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -233,7 +233,7 @@ func TestUserQuotaCOWReplicaPromotionLogicalCut(t *testing.T) {
 
 func TestUserQuotaRangeCausalUsagePublication(t *testing.T) {
 	parent := activeIndexPlan(t)
-	child, err := planRangeMove(parent.After, parent.After.Entries[0], parent.Source, volume.ID(parent.Before.Entries[0].Locations[0].Volume), uint8(volume.HDD), volume.Raw, 0)
+	child, err := planRangeMove(parent.After, parent.After.Entries[0], parent.Source, volume.ID(parent.Before.Entries[0].Locations[0].Volume), uint8(volume.HDD), 0)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -18,21 +18,21 @@ import (
 // Roles, bucket pointer and permissions are immutable; administrative changes
 // revoke the capability instead of making data requests reread account/ACL data.
 type connectionAuthorization struct {
-	openedFormats              sync.Map // bucket ID -> immutable format, for administrative object clients
-	admin, clusterPeer         bool
-	accountID                  string
-	accountRevision            [32]byte
-	bucket                     *Bucket
-	bucketID                   volume.ID
-	permissions                BucketPermissions
-	frontendPermission         BucketPermissions // private node frontend retains the original HTTP grant
-	frontendIssuer             client.ID
-	invalid                    atomic.Bool
-	peerProfile                protocolProfile // immutable authenticated upgrade offer; trusted after NODE_HELLO
-	peerVerified               atomic.Bool
-	userQuotaOperational       atomic.Bool
-	peerBoot                   client.ID // fixed by NODE_HELLO before peerVerified publication
-	expires                    time.Time
+	openedFormats        sync.Map // bucket ID -> immutable format, for administrative object clients
+	admin, clusterPeer   bool
+	accountID            string
+	accountRevision      [32]byte
+	bucket               *Bucket
+	bucketID             volume.ID
+	permissions          BucketPermissions
+	frontendPermission   BucketPermissions // private node frontend retains the original HTTP grant
+	frontendIssuer       client.ID
+	invalid              atomic.Bool
+	peerProfile          protocolProfile // immutable authenticated upgrade offer; trusted after NODE_HELLO
+	peerVerified         atomic.Bool
+	userQuotaOperational atomic.Bool
+	peerBoot             client.ID // fixed by NODE_HELLO before peerVerified publication
+	expires              time.Time
 }
 
 func (p principal) isAdmin() bool {
@@ -247,7 +247,7 @@ func (s *Server) invalidateDisallowedConnections() {
 }
 
 // Publication invalidates only connections whose effective capability changed.
-// Codec, placement, rename and retry-receipt updates keep the bucket pointer live.
+// Placement, rename and retry-receipt updates keep the bucket pointer live.
 func (s *Server) invalidateBucketConnections(b *Bucket, d BucketDescription) {
 	s.wsMu.Lock()
 	defer s.wsMu.Unlock()

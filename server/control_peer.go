@@ -307,9 +307,6 @@ func (p peerControlParticipants) call(ctx context.Context, node client.ID, opcod
 		if opcode == peerClusterStop {
 			return p.runtime.server.receiveClusterStop(body, node)
 		}
-		if opcode == peerBucketCodec {
-			return p.runtime.server.applyBucketCodec(body, p.runtime.ledger.node)
-		}
 		if opcode == peerBucketPurge {
 			return p.runtime.server.purgeDeletedBucket(body, p.runtime.ledger.node)
 		}

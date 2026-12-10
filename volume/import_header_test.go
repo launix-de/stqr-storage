@@ -20,7 +20,7 @@ func importHeaderFixture(t *testing.T, segments int, segmented, shadow bool) (*V
 	if e != nil {
 		t.Fatal(e)
 	}
-	e = h.Restore(key, Info{Length: (1 << 40) + uint64(segments*2), Compression: Raw}, func(yield func(uint64, io.Reader, uint64) error) error {
+	e = h.Restore(key, Info{Length: (1 << 40) + uint64(segments*2)}, func(yield func(uint64, io.Reader, uint64) error) error {
 		for i := 0; i < segments; i++ {
 			if e := yield(uint64(i*2), bytes.NewReader([]byte{byte(i)}), 1); e != nil {
 				return e
@@ -93,7 +93,7 @@ func TestImportHeaderDescriptorValidation(t *testing.T) {
 	if e := v.readBytes(original, ptr); e != nil {
 		t.Fatal(e)
 	}
-	cases := map[string]func([]byte){"magic": func(b []byte) { b[4] ^= 1 }, "size": func(b []byte) { diskOrder.PutUint32(b, 65) }, "bounds": func(b []byte) { diskOrder.PutUint32(b, uint32(v.sb.Identity.Size)) }, "codec": func(b []byte) { b[24] = 255 }, "count": func(b []byte) { diskOrder.PutUint64(b[56:], 0) }, "head": func(b []byte) { diskOrder.PutUint64(b[40:], v.sb.Identity.Size) }, "tail": func(b []byte) { diskOrder.PutUint64(b[48:], 1) }}
+	cases := map[string]func([]byte){"magic": func(b []byte) { b[4] ^= 1 }, "size": func(b []byte) { diskOrder.PutUint32(b, 65) }, "bounds": func(b []byte) { diskOrder.PutUint32(b, uint32(v.sb.Identity.Size)) }, "deprecated": func(b []byte) { b[24] = 255 }, "count": func(b []byte) { diskOrder.PutUint64(b[56:], 0) }, "head": func(b []byte) { diskOrder.PutUint64(b[40:], v.sb.Identity.Size) }, "tail": func(b []byte) { diskOrder.PutUint64(b[48:], 1) }}
 	for name, mutate := range cases {
 		t.Run(name, func(t *testing.T) {
 			b := bytes.Clone(original)
@@ -184,7 +184,7 @@ func TestImportHeaderAccountingTransitionsAndReceipts(t *testing.T) {
 	h.Close()
 	compare()
 	h, _ = v.Open(true)
-	if e := h.Restore(testKey(2), Info{Deleted: true, Compression: Raw}, func(func(uint64, io.Reader, uint64) error) error { return nil }, Options{Accepted: true, ImportShadow: true, RequestID: testID(24)}); e != nil {
+	if e := h.Restore(testKey(2), Info{Deleted: true}, func(func(uint64, io.Reader, uint64) error) error { return nil }, Options{Accepted: true, ImportShadow: true, RequestID: testID(24)}); e != nil {
 		t.Fatal(e)
 	}
 	h.Close()
@@ -200,7 +200,7 @@ func TestImportHeaderAccountingTransitionsAndReceipts(t *testing.T) {
 	}
 	replicated := testKey(3)
 	h, _ = v.Open(true)
-	if e := h.Restore(replicated, Info{Length: 240, Compression: Raw}, func(yield func(uint64, io.Reader, uint64) error) error {
+	if e := h.Restore(replicated, Info{Length: 240}, func(yield func(uint64, io.Reader, uint64) error) error {
 		for i := 0; i < 120; i++ {
 			if e := yield(uint64(i*2), bytes.NewReader([]byte{1}), 1); e != nil {
 				return e
@@ -255,7 +255,7 @@ func TestImportHeaderMetadataCanReuseRetiredInitialIndexPage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = h.Restore(key, Info{Length: 1 << 40, Compression: Raw}, func(yield func(uint64, io.Reader, uint64) error) error {
+	err = h.Restore(key, Info{Length: 1 << 40}, func(yield func(uint64, io.Reader, uint64) error) error {
 		for i := uint64(0); i < 9; i++ {
 			if err := yield(i*2, bytes.NewReader([]byte{byte(i)}), 1); err != nil {
 				return err

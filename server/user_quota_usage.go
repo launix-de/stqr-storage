@@ -474,7 +474,7 @@ func (s *Server) applyUserQuotaHandoffCuts(before, after *placementImage, cuts [
 			continue
 		}
 		p := cut.Plan
-		if p.ReplicaAdd || p.ReplicaRemove || p.ReplicaRelocate || p.CodecOnly || p.Source == p.Target {
+		if p.ReplicaAdd || p.ReplicaRemove || p.ReplicaRelocate || p.PolicyOnly || p.Source == p.Target {
 			continue
 		}
 		// Legacy/unlimited handoffs retain physical OWN-record READY lengths.

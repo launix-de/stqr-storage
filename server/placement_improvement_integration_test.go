@@ -56,7 +56,7 @@ func TestPlacementImproveRangeTraffic(t *testing.T) {
 	store := addReplicaDataVolume(t, s, "data", "hdd", 8<<20)
 	b, _ := createProtocolBucket(t, s, "range-traffic")
 	before, _ := s.routingPatch(b.ID(), volume.ObjectID{})
-	plan, err := planRangeMove(before, before.Entries[0], s.scopes.node, store.Identity().VolumeID, uint8(volume.HDD), volume.Raw, 64<<10)
+	plan, err := planRangeMove(before, before.Entries[0], s.scopes.node, store.Identity().VolumeID, uint8(volume.HDD), 64<<10)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -97,7 +97,7 @@ func TestPlacementImproveRangeTraffic(t *testing.T) {
 	}
 }
 
-func TestPlacementImproveUnboundTelemetryCodec(t *testing.T) {
+func TestPlacementImproveUnboundTelemetryEncoding(t *testing.T) {
 	node := startDaemonTestNode(t, filepath.Join(t.TempDir(), "node.yaml"), nil, false)
 	s := node.node
 	addTestVolume(t, s, "data", "hdd", 8<<20)
@@ -137,7 +137,7 @@ func TestDaemonPlacementImprovement(t *testing.T) {
 	pin := func(bucket *Bucket) {
 		t.Helper()
 		before, _ := s.routingPatch(bucket.ID(), volume.ObjectID{})
-		plan, err := planRangeMove(before, before.Entries[0], s.scopes.node, hot.Identity().VolumeID, uint8(volume.HDD), volume.Raw, 64<<10)
+		plan, err := planRangeMove(before, before.Entries[0], s.scopes.node, hot.Identity().VolumeID, uint8(volume.HDD), 64<<10)
 		if err != nil {
 			t.Fatal(err)
 		}

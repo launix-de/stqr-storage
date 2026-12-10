@@ -98,9 +98,9 @@ PUT, ranged CAS and whole-object CAS. The near-capacity fixture keeps a 900 KiB
 filler on a 1 MiB volume, with less than 128 KiB free, updates an 8192-byte target
 100 times and reopens every 25 operations. Fault injection verifies old-or-new
 recovery, acknowledged data, retries and stable addresses. Existing coverage also
-checks growing/shorter RAW writes, compression, COW and replica publication.
+checks growing/shorter raw writes, COW and replica publication.
 
-A changed codec, encoded-size growth, shared allocation, relocation or compaction
+Payload growth, shared allocation, relocation or compaction
 can require new ranges. WAL/staging/metadata still require working space; an
 otherwise fitting large overwrite may fail without it. Reuse is not a promise
 that physical addresses are externally pinned or recovery needs no extra space.

@@ -103,7 +103,7 @@ func (ws *wsSession) sendPinnedObjectStream(ctx context.Context, id client.ID, r
 
 func (ws *wsSession) sendPinnedChunk(ctx context.Context, read *bucketReadPin, offset, count uint64, header []byte, digest io.Writer) error {
 	// This finite reservation bounds exceptional partial-send capture and the
-	// codec/fallback frame. Most RAW mmap sends allocate no payload buffer.
+	// fallback frame. Most raw mmap sends allocate no payload buffer.
 	credit, ok := ws.reserveMemory(3*count + uint64(len(header)) + (64 << 10))
 	if !ok {
 		return fail(503, "download memory budget is busy; retry")

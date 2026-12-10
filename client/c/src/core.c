@@ -653,8 +653,7 @@ static int info_decode(struct buf *d, stqr_info *info) {
     if (boolean(d)) take(d, 32);
     info->flags = (stqr_u32)readnum(d, 4);
     p = take(d, 16); if (p) memcpy(info->runtime.bytes, p, 16);
-    info->compression = (stqr_u8)readnum(d, 1); info->layout = (stqr_u16)readnum(d, 2);
-    if (info->compression > 3) d->err = -EPROTO;
+    info->layout = (stqr_u16)readnum(d, 2);
     return d->err;
 }
 static int accept_info(stqr_client *c, const stqr_info *info) {
