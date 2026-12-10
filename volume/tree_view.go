@@ -25,14 +25,14 @@ func parseRawTreePage(data []byte, id ID) (rawTreePage, error) {
 	if len(data) != PageSize || string(data[:4]) != "BPT2" || !bytes.Equal(data[16:32], id[:]) || checksum(data[:PageSize-4]) != diskOrder.Uint32(data[PageSize-4:]) {
 		return p, ErrCorrupt
 	}
-	p = rawTreePage{data: data, kind: data[4], level: data[5], count: int(diskOrder.Uint16(data[6:])), keyBytes: 49, stride: 57}
+	p = rawTreePage{data: data, kind: data[4], level: data[5], count: int(diskOrder.Uint16(data[6:]))}
+	p.keyBytes, p.stride = treeKeyBytes(p.kind), treeKeyBytes(p.kind)+8
 	if p.kind == treeFree {
-		p.keyBytes, p.stride = 8, 16
 		if p.level > 0 {
 			p.stride = 32
 		}
 	}
-	if p.kind < treeObjects || p.kind > treeFree || p.level > 32 || p.count > (PageSize-36)/p.stride || p.level > 0 && p.count == 0 {
+	if p.kind < treeObjects || p.kind > treeReceipts || p.level > 32 || p.count > (PageSize-36)/p.stride || p.level > 0 && p.count == 0 {
 		return rawTreePage{}, ErrCorrupt
 	}
 	for i := 1; i < p.count; i++ {

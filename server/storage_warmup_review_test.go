@@ -621,7 +621,7 @@ type remoteColdProofIO struct {
 func (d *remoteColdProofIO) ReadAt(p []byte, off int64) (int, error) {
 	d.reads.Add(1)
 	n, err := d.VolumeIO.ReadAt(p, off)
-	if n >= 8 && bytes.Contains(p[:n], []byte("OBJ2")) && d.blocked.CompareAndSwap(false, true) {
+	if n >= 8 && (bytes.Contains(p[:n], []byte("OBJ2")) || bytes.Contains(p[:n], []byte("OBJ3")) || bytes.Contains(p[:n], []byte("OBJ4"))) && d.blocked.CompareAndSwap(false, true) {
 		close(d.entered)
 		<-d.release
 	}

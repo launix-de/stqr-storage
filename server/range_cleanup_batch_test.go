@@ -53,9 +53,15 @@ func TestRangeCleanupBatchesReceiptsAndPreservesOtherBuckets(t *testing.T) {
 		if _, err := h.Put(key, []byte("obsolete"), volume.Options{Accepted: true, RequestID: id}); err != nil {
 			t.Fatal(err)
 		}
+		if _, err := h.Append(key, nil, volume.Options{Accepted: true, RequestID: id}); err != nil {
+			t.Fatal(err)
+		}
 	}
 	other := volume.Key{Bucket: volume.ID{99}, Object: volume.ObjectID{1}}
 	if _, err := h.Put(other, []byte("keep"), volume.Options{Accepted: true, RequestID: volume.ID{255}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.Append(other, nil, volume.Options{Accepted: true, RequestID: volume.ID{255}}); err != nil {
 		t.Fatal(err)
 	}
 	h.Close()

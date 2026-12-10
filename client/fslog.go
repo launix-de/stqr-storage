@@ -123,7 +123,7 @@ func (f *FSLog) ReadDir(ctx context.Context) ([]FSLogInfo, error) {
 			if err != nil {
 				return nil, ErrProtocol
 			}
-			result = append(result, FSLogInfo{Name: name, ID: row.ID, ObjectInfo: row.Info})
+			result = append(result, FSLogInfo{Name: name, ID: row.ID, ObjectInfo: ObjectInfo{Length: row.Length}})
 		}
 		if next == nil {
 			return result, nil

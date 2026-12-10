@@ -93,6 +93,14 @@ func TestFormatRoundTripAndValidation(t *testing.T) {
 
 func TestRawRecordKeepsDeprecatedBytesZeroAcrossReopen(t *testing.T) {
 	v, device := memoryVolume(t, 2<<20)
+	legacy := v.Header()
+	legacy.Format = 5
+	v.mu.Lock()
+	err := v.publish(legacy)
+	v.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
 	key := testKey(7)
 	payload := bytes.Repeat([]byte("old raw volume"), 64)
 	if _, err := testPut(v, key, payload, Options{}); err != nil {

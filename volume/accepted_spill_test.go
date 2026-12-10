@@ -571,7 +571,7 @@ func TestAcceptedSpillPartialParentMergeIsFenced(t *testing.T) {
 		t.Fatal(err)
 	}
 	group := v.deferred
-	group.store.limit = group.store.held
+	group.store.limit = group.store.held - 1
 	before := v.IOStats()
 	generation := v.Header().Generation
 	_, err = testPut(v, testKey(77), []byte("new object"), Options{Accepted: true})

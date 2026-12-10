@@ -211,14 +211,14 @@ func TestExplicitRequestDedupeOnFullVolume(t *testing.T) {
 	k := testKey(1)
 	id := testID(1)
 	data := bytes.Repeat([]byte{1}, 4096)
-	info, e := testPut(v, k, data, Options{RequestID: id})
+	info, e := testAppend(v, k, data, Options{RequestID: id})
 	if e != nil {
 		t.Fatal(e)
 	}
 	if e = v.SetGuaranteedReserve(v.Stats().AdmissionFreePhysical); e != nil {
 		t.Fatal(e)
 	}
-	again, e := testPutReader(v, k, bytes.NewReader(data), uint64(len(data)), Options{RequestID: id})
+	again, e := testAppendReader(v, k, bytes.NewReader(data), uint64(len(data)), Options{RequestID: id})
 	if e != nil || again != info {
 		t.Fatalf("retry needs new storage %+v %v", again, e)
 	}
@@ -312,7 +312,7 @@ func TestGuaranteedAllowanceProtectsOtherBucketsAndImports(t *testing.T) {
 	}
 	before := v.Stats()
 	id := ID{0xf1}
-	if _, err := testPut(v, testKey(1), payload, Options{RequestID: id, GuaranteedAllowance: 128 << 10}); err != nil {
+	if _, err := testAppend(v, testKey(1), payload, Options{RequestID: id, GuaranteedAllowance: 128 << 10}); err != nil {
 		t.Fatal("own guaranteed budget", err)
 	}
 	after := v.Stats()
@@ -325,7 +325,7 @@ func TestGuaranteedAllowanceProtectsOtherBucketsAndImports(t *testing.T) {
 	}
 	// A durable request replay returns its original outcome without consuming
 	// the guarantee a second time, even with no remaining caller allowance.
-	if _, err := testPut(v, testKey(1), payload, Options{RequestID: id}); err != nil {
+	if _, err := testAppend(v, testKey(1), payload, Options{RequestID: id}); err != nil {
 		t.Fatal("guaranteed retry", err)
 	}
 	if v.Stats().GuaranteedRemainingPhysical != after.GuaranteedRemainingPhysical {

@@ -28,6 +28,9 @@ func importHeaderFixture(t *testing.T, segments int, segmented, shadow bool) (*V
 		}
 		return nil
 	}, Options{ImportShadow: shadow, restoreSegmented: segmented, RequestID: testID(21)})
+	if e == nil {
+		e = h.RestoreRequestWithOptions(RequestRecord{ID: testID(21), Key: key, Fingerprint: [32]byte{1}, Result: Result{Info: Info{Length: (1 << 40) + uint64(segments*2)}}}, Options{ImportShadow: shadow})
+	}
 	h.Close()
 	if e != nil {
 		t.Fatal(e)

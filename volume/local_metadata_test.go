@@ -97,10 +97,11 @@ func TestLocalMetadataDoesNotBecomePayloadAndSurvivesReassignment(t *testing.T) 
 	if e != nil {
 		t.Fatal(e)
 	}
-	info, e := h.Put(key, []byte("unchanged"), Options{RequestID: request})
+	result, e := h.Append(key, []byte("unchanged"), Options{RequestID: request})
 	if e != nil {
 		t.Fatal(e)
 	}
+	info := result.Info
 	h.Close()
 	before := v.Stats()
 	metadata := bytes.Repeat([]byte("authority"), 1000)

@@ -402,8 +402,10 @@ func (h *Handle) PublishReplicaWithOptions(id ID, binding ReplicaBinding, opts O
 		if err = t.set(&t.sb.ObjectRoot, objectKey(r.Request.Key), o.Base); err != nil {
 			return Result{}, err
 		}
-		if err = t.set(&t.sb.ObjectRoot, requestKey(id), r.receipt); err != nil {
-			return Result{}, err
+		if r.receipt != 0 {
+			if err = t.linkReceipt(id, r.receipt); err != nil {
+				return Result{}, err
+			}
 		}
 		r.State, r.object, r.receipt = ReplicaPublished, 0, 0
 		if err = t.saveReplica(&r); err != nil {
@@ -461,7 +463,9 @@ func (h *Handle) abortReplica(id ID, binding ReplicaBinding, hold bool, status u
 			}
 			releaseUnsharedData(t, o, old)
 			t.release(o.Base, o.Size, true)
-			t.release(r.receipt, receiptBytes, true)
+			if r.receipt != 0 {
+				t.release(r.receipt, receiptBytes, true)
+			}
 			r.State, r.object, r.receipt = ReplicaAborted, 0, 0
 			r.AbortStatus = status
 			if err = t.saveReplica(&r); err != nil {

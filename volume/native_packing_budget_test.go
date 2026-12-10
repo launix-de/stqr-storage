@@ -5,7 +5,7 @@ import (
 	"testing"
 )
 
-func TestNativeSmallPUTsPackByteExactPayloads(t *testing.T) {
+func TestNativeSmallPUTsUseInlinePayloads(t *testing.T) {
 	v, _ := memoryVolume(t, 16<<20)
 	var unaligned int
 	for i := uint64(1); i <= 100; i++ {
@@ -26,8 +26,8 @@ func TestNativeSmallPUTsPackByteExactPayloads(t *testing.T) {
 	if unaligned < 90 {
 		t.Fatalf("small PUTs unnecessarily page-aligned: %d of 100 packed", unaligned)
 	}
-	if v.sb.PayloadBytes != 100 {
-		t.Fatal("payload padding leaked into ownership", v.sb.PayloadBytes)
+	if v.sb.PayloadBytes != 0 {
+		t.Fatal("inline payload was separately allocated", v.sb.PayloadBytes)
 	}
 	for i := uint64(1); i <= 100; i++ {
 		mustGet(t, v, testKey(1000+i), []byte{byte(i)})

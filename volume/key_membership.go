@@ -54,7 +54,12 @@ func (v *Volume) mayContainKey(key indexKey) bool {
 func (v *Volume) MayContainObject(key Key) bool { return v.mayContainKey(objectKey(key)) }
 
 // MayContainRequest includes retained retry receipts, independently of bucket.
-func (v *Volume) MayContainRequest(id ID) bool { return v.mayContainKey(requestKey(id)) }
+func (v *Volume) MayContainRequest(id ID) bool {
+	if v.receiptTreePresent.Load() {
+		return true // The object-index hint does not cover the separate receipt tree.
+	}
+	return v.mayContainKey(requestKey(id))
+}
 
 // MayContainReplica includes prepared, decided and retained published records.
 func (v *Volume) MayContainReplica(id ID) bool { return v.mayContainKey(replicaKey(id)) }

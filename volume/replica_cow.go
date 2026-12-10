@@ -85,6 +85,9 @@ func objectAllocations(o *object) []allocation {
 		return nil
 	}
 	var out []allocation
+	if o.Inline {
+		return nil // Inline payload belongs to the descriptor allocation.
+	}
 	for _, s := range o.Spans {
 		out = append(out, allocation{s.Location, s.Capacity, false})
 		if n := checksumsSize(s); n > 0 {

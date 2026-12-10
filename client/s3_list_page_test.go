@@ -37,7 +37,7 @@ func (s *s3CreditedPageStore) ScanObjects(ctx context.Context, after *ObjectID, 
 func s3PageStore(data map[ObjectID][]byte) *s3CreditedPageStore {
 	store := &s3CreditedPageStore{multipartPageStore: multipartPageStore{data: data}}
 	for id, raw := range data {
-		store.records = append(store.records, ObjectEntry{ID: id, Info: ObjectInfo{Length: uint64(len(raw))}})
+		store.records = append(store.records, ObjectEntry{ID: id, Length: uint64(len(raw))})
 	}
 	sort.Slice(store.records, func(i, j int) bool { return bytes.Compare(store.records[i].ID[:], store.records[j].ID[:]) < 0 })
 	return store

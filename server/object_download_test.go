@@ -234,7 +234,7 @@ func TestObjectDownloadProtocolSnapshotAndStream(t *testing.T) {
 	}
 }
 
-func TestObjectDownloadRetainedTombstoneIsNotRetryableRace(t *testing.T) {
+func TestObjectDownloadDeletedObjectIsNotRetryableRace(t *testing.T) {
 	s, reader, writer, ctx := subscriptionClients(t)
 	id := client.ObjectID{0x4d}
 	if _, err := writer.Put(ctx, id, []byte("deleted"), client.PutOptions{}); err != nil {
@@ -252,8 +252,7 @@ func TestObjectDownloadRetainedTombstoneIsNotRetryableRace(t *testing.T) {
 	if bucket == nil {
 		t.Fatal("missing test bucket")
 	}
-	// A legacy/native caller retains its explicit deletion receipt and tombstone;
-	// cooperative clients are separately allowed to reclaim completed results.
+	// An idempotent DELETE can be reclaimed without retaining a request result.
 	actor := userPrincipal(t, s)
 	if err := bucket.Delete(ctx, actor, volume.ObjectID(id), volume.Options{Accepted: true, RequestID: volume.ID(client.NewRequestID())}); err != nil {
 		t.Fatal(err)
@@ -267,7 +266,7 @@ func TestObjectDownloadRetainedTombstoneIsNotRetryableRace(t *testing.T) {
 		pin.Close()
 		t.Fatal("tombstone exposed a payload")
 	}
-	if !prior.Deleted || !errors.Is(err, volume.ErrNotFound) {
+	if !errors.Is(err, volume.ErrNotFound) {
 		t.Fatalf("tombstone pin: prior=%+v error=%v", prior, err)
 	}
 }

@@ -57,7 +57,7 @@ func TestKeyMembershipWritersReceiptsAndRollback(t *testing.T) {
 	}
 	key := testKey(1)
 	request := testID(7)
-	if _, err := testPut(v, key, []byte("payload"), Options{Accepted: true, RequestID: request}); err != nil {
+	if _, err := testAppend(v, key, []byte("payload"), Options{Accepted: true, RequestID: request}); err != nil {
 		t.Fatal(err)
 	}
 	if !v.MayContainObject(key) || !v.MayContainRequest(request) {
@@ -131,7 +131,7 @@ func TestKeyMembershipImportInvalidatesEmptyProof(t *testing.T) {
 	defer src.Close()
 	key := testKey(123)
 	id := testID(8)
-	if _, err := testPut(src, key, []byte("imported"), Options{RequestID: id}); err != nil {
+	if _, err := testAppend(src, key, []byte("imported"), Options{RequestID: id}); err != nil {
 		t.Fatal(err)
 	}
 	var snapshot bytes.Buffer

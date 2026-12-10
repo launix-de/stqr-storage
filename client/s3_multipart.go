@@ -875,12 +875,12 @@ func (s *S3) MultipartUploadsPage(ctx context.Context, after *ObjectID, limit ui
 	}()
 	var spent uint64
 	for i, r := range records {
-		if r.Info.Length < s3UploadHeader+33 {
+		if r.Length < s3UploadHeader+33 {
 			continue
 		}
 		// A short ranged read can verify an entire native checksum block.
 		// Budget that work rather than counting just the returned prefix bytes.
-		cost := min(r.Info.Length, uint64(1<<20))
+		cost := min(r.Length, uint64(1<<20))
 		if byteBudget != 0 && cost > byteBudget-min(spent, byteBudget) && i > 0 {
 			cursor := records[i-1].ID
 			next = &cursor

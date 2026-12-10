@@ -56,7 +56,7 @@ func TestScanRequestPagesAndExtremeBucketBounds(t *testing.T) {
 	for i := uint16(1); i <= 120; i++ {
 		var id ID
 		binary.BigEndian.PutUint16(id[14:], i)
-		if _, err := h.Put(testKey(1), []byte{byte(i)}, Options{RequestID: id}); err != nil {
+		if _, err := h.Append(testKey(1), []byte{byte(i)}, Options{RequestID: id}); err != nil {
 			t.Fatal(err)
 		}
 	}

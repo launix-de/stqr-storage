@@ -141,6 +141,9 @@ func TestPayloadReservationVolumeCannotOverrideCurrentAuthority(t *testing.T) {
 					request = opts.RequestID
 				}
 				_, err = h.Put(storedKey, []byte("authoritative"), volume.Options{Accepted: true, RequestID: request})
+				if err == nil && mode == "receipt-other" {
+					_, err = h.Append(storedKey, nil, volume.Options{Accepted: true, RequestID: request})
+				}
 				h.Close()
 				if err != nil {
 					t.Fatal(err)

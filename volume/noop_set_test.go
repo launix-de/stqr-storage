@@ -233,7 +233,7 @@ func TestNoOpIndexSetAccountingOnChangedDescriptor(t *testing.T) {
 	}
 	defer h.Close()
 	k := testKey(1)
-	if _, e = h.Put(k, []byte("abcdef"), Options{}); e != nil {
+	if _, e = h.Put(k, bytes.Repeat([]byte("a"), 64), Options{}); e != nil {
 		t.Fatal(e)
 	}
 	before, e := v.loadObject(k)

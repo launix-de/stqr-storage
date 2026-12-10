@@ -15,7 +15,7 @@ func TestPurgeRemovesFencedPhysicalCopy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = h.Put(key, bytes.Repeat([]byte{1}, 1<<20), Options{RequestID: request})
+	_, err = h.Append(key, bytes.Repeat([]byte{1}, 1<<20), Options{RequestID: request})
 	if err != nil {
 		t.Fatal(err)
 	}

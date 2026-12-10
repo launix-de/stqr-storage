@@ -1382,10 +1382,10 @@ export class Client {
     let previous = after;
     for (let i = 0; i < n; i++) {
       const id = hex(r.take(32)),
-        info = this.acceptInfo(readInfo(r));
+        length = r.u64();
       invariant(!previous || id > previous);
       previous = id;
-      objects.push({ id, info });
+      objects.push({ id, length });
     }
     const next = r.bool() ? hex(r.take(32)) : "";
     r.done();

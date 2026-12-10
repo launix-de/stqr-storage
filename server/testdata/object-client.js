@@ -33,7 +33,7 @@ export class ObjectClient{
   const w=this.ref('0'.repeat(64)).bool(!!after);if(after)w.raw(unhex(after));w.u32(limit);
   const r=new Reader(await this.request(0x117,w.bytes())),count=r.u32(),objects=[];
   if(count>limit)throw Error('Zu große Objektseite');let previous=after;
-  for(let i=0;i<count;i++){const id=hex(r.take(32)),info=readInfo(r);if(previous&&id<=previous)throw Error('Unsortierte Objektseite');previous=id;objects.push({id,...info})}
+  for(let i=0;i<count;i++){const id=hex(r.take(32)),length=r.u64();if(previous&&id<=previous)throw Error('Unsortierte Objektseite');previous=id;objects.push({id,length})}
   const next=r.bool()?hex(r.take(32)):'';r.done();if(next&&previous&&next<previous)throw Error('Ungültiger Objektcursor');return {objects,next};
  }
  async casRange(oid,offset,before,replacement,condition,id){

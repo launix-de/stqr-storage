@@ -39,7 +39,7 @@ func (m *fsckMemory) scanFilesystemObjects(ctx context.Context, after *ObjectID,
 	page := []fsCheckObject{}
 	for _, id := range ids {
 		o := m.objects[id]
-		page = append(page, fsCheckObject{id, ObjectInfo{Length: uint64(len(o.data))}})
+		page = append(page, fsCheckObject{ID: id, Length: uint64(len(o.data))})
 	}
 	return page, next, nil
 }

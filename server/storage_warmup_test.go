@@ -20,7 +20,7 @@ import (
 	"github.com/launix-de/stqr-storage/volume"
 )
 
-// This pauses an actual canonical OBJ2 read, not Open or HTTP itself. Further
+// This pauses an actual canonical object descriptor read, not Open or HTTP itself. Further
 // reads use independent handles and must proceed while the census owns RLock.
 type blockedCensusIO struct {
 	volume.VolumeIO
@@ -30,7 +30,7 @@ type blockedCensusIO struct {
 
 func (b *blockedCensusIO) ReadAt(p []byte, off int64) (int, error) {
 	n, err := b.VolumeIO.ReadAt(p, off)
-	if n >= 8 && bytes.Contains(p[:n], []byte("OBJ2")) && b.blocked.CompareAndSwap(false, true) {
+	if n >= 8 && (bytes.Contains(p[:n], []byte("OBJ2")) || bytes.Contains(p[:n], []byte("OBJ3")) || bytes.Contains(p[:n], []byte("OBJ4"))) && b.blocked.CompareAndSwap(false, true) {
 		close(b.entered)
 		<-b.release
 	}
@@ -335,7 +335,7 @@ type countCensusIO struct {
 
 func (c *countCensusIO) ReadAt(p []byte, off int64) (int, error) {
 	n, err := c.VolumeIO.ReadAt(p, off)
-	if n >= 8 && bytes.Contains(p[:n], []byte("OBJ2")) {
+	if n >= 8 && (bytes.Contains(p[:n], []byte("OBJ2")) || bytes.Contains(p[:n], []byte("OBJ3")) || bytes.Contains(p[:n], []byte("OBJ4"))) {
 		c.records.Add(1)
 	}
 	return n, err

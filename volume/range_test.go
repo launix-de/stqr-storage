@@ -119,8 +119,8 @@ func TestRangePUTCrashIsAtomic(t *testing.T) {
 							t.Fatal("acknowledged range lost")
 						}
 						_, found, receiptErr := recovered.operationStatusLocked(testID(1))
-						if receiptErr != nil || found != bytes.Equal(got, want) {
-							t.Fatal("range and receipt disagree", found, receiptErr)
+						if receiptErr != nil || found {
+							t.Fatal("range PUT unexpectedly retained a retry receipt", found, receiptErr)
 						}
 						assertFreeTree(t, recovered)
 						if writeErr == nil && step > steps {

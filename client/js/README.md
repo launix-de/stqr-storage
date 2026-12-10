@@ -103,7 +103,7 @@ object IDs. Lengths and offsets use BigInt; unsafe Number integers are rejected.
 | No-success-ACK async writes | `putAsync`, `putRangeAsync`; `sync()` reports late failures |
 | Accepted ACK / commit marks / durability | `{accepted:true}`, `pendingMark`, `syncThrough`, `noteDurable`, `sync` |
 | C split / combined fences | `captureFence`, exported `Fence.add`, `waitOne`, `wait`, `apply`, `reset`, `close` |
-| Native inventory / maintenance inventory | `scanObjects(after,limit,options) -> {objects:[{id,info}],next}`, `{maintenance:true}` |
+| Native inventory / maintenance inventory | `scanObjects(after,limit,options) -> {objects:[{id,length}],next}`, `{maintenance:true}` |
 | BucketAccess / Space | `bucketAccess`, `space` |
 | Object lease / maintenance / release | `beginObjectLease(readonly,options)`, `beginMaintenance`, `endMaintenance` |
 | Subscriptions / snapshot / unsubscribe | `subscribe(id,options)`, `subscription.snapshot()`, async iteration, `subscription.close()` |

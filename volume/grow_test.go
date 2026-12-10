@@ -21,6 +21,9 @@ func TestGrowAndRescanPreserveCommittedLayout(t *testing.T) {
 		if e != nil {
 			t.Fatal(e)
 		}
+		if _, e = testAppend(v, testKey(3), []byte("receipt"), Options{RequestID: testID(2)}); e != nil {
+			t.Fatal(e)
+		}
 		testPut(v, testKey(2), []byte("deleted"), Options{})
 		testDelete(v, testKey(2), Options{})
 		if bankOne {
@@ -39,7 +42,7 @@ func TestGrowAndRescanPreserveCommittedLayout(t *testing.T) {
 		if e != nil || !bytes.Equal(got, []byte("far")) || gotInfo != info {
 			t.Fatalf("grew data: %q %+v %v", got, gotInfo, e)
 		}
-		if _, found, e := testOperationStatus(v, testID(1)); e != nil || !found {
+		if _, found, e := testOperationStatus(v, testID(2)); e != nil || !found {
 			t.Fatalf("retry record: %v %v", found, e)
 		}
 		if e = os.Truncate(p, 768<<10); e != nil {

@@ -669,6 +669,9 @@ func (t *transaction) commitReserved(useGuaranteed bool, allowance, guaranteedAl
 		if err := t.v.deferred.publishStaging(t, t.v.projectedWritebackAccountingBytes(accounts, owned, rangeProjection), protected); err != nil {
 			return err
 		}
+		if t.sb.ReceiptRoot != 0 {
+			t.v.receiptTreePresent.Store(true)
+		}
 		t.v.sb = t.sb
 		published = true
 		t.v.publishRangeAccounting(rangeProjection)
@@ -776,6 +779,9 @@ func (t *transaction) commitReserved(useGuaranteed bool, allowance, guaranteedAl
 		return err
 	}
 	t.v.fence = fence
+	if t.sb.ReceiptRoot != 0 {
+		t.v.receiptTreePresent.Store(true)
+	}
 	t.v.sb = t.sb
 	published = true
 	t.v.publishRangeAccounting(rangeProjection)

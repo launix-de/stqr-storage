@@ -93,9 +93,6 @@ func TestObjectLifecycleAndRecovery(t *testing.T) {
 	if _, e = testPut(v, k, []byte("new"), Options{}); e != nil {
 		t.Fatal(e)
 	}
-	if e = testDelete(v, k, Options{RequestID: testID(3)}); e != nil {
-		t.Fatal(e)
-	}
 	mustGet(t, v, k, []byte("new"))
 	if e = v.Scrub(); e != nil {
 		t.Fatal(e)

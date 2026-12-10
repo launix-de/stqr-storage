@@ -47,6 +47,7 @@ import (
 // this package. They may reserve physical capacity and manage the lifecycle.
 type Volume struct {
 	publishedRead               atomic.Pointer[publishedRead]
+	receiptTreePresent          atomic.Bool
 	readFailure                 atomic.Pointer[readFailure]
 	lookupEpochs                readEpochs
 	immutableMetadata           bool
@@ -240,7 +241,7 @@ func Format(dev VolumeIO, o FormatOptions) (*Volume, error) {
 			return nil, e
 		}
 	}
-	s := Superblock{Identity: Identity{o.ClusterID, o.NodeID, o.VolumeID, o.Class, uint64(size)}, Generation: 1, ObjectRoot: treeStart, FreeRoot: treeStart + PageSize, FreeBytes: uint64(size) - dataStart, MetadataBytes: 6 * PageSize}
+	s := Superblock{Identity: Identity{o.ClusterID, o.NodeID, o.VolumeID, o.Class, uint64(size)}, Format: FormatVersion, Generation: 1, ObjectRoot: treeStart, FreeRoot: treeStart + PageSize, FreeBytes: uint64(size) - dataStart, MetadataBytes: 6 * PageSize}
 	b, e := s.MarshalBinary()
 	if e != nil {
 		return nil, e
@@ -269,6 +270,7 @@ func newVolume(dev VolumeIO, s Superblock, o OpenOptions) *Volume {
 		dev = &meteredIO{VolumeIO: dev}
 	}
 	v := &Volume{readPins: &readPins{}, payloads: &readPins{}, dev: dev, sb: s, durableGeneration: s.Generation, limit: s.Identity.Size, cache: newCache(o.CacheEntries, o.CacheBytes), nodes: newNodeCache(o.CacheEntries, o.CacheBytes), state: Active}
+	v.receiptTreePresent.Store(s.ReceiptRoot != 0)
 	v.publishIdentity()
 	p, _ := v.newPublishedRead()
 	v.publishRead(p)
@@ -320,7 +322,14 @@ func Open(dev VolumeIO, o OpenOptions) (*Volume, error) {
 	if _, e = v.node(s.FreeRoot); e != nil {
 		return nil, e
 	}
+	if s.ReceiptRoot != 0 {
+		n, err := v.node(s.ReceiptRoot)
+		if err != nil || n.kind != treeReceipts {
+			return nil, ErrCorrupt
+		}
+	}
 	v.restoreOptionalWriteback()
+	v.receiptTreePresent.Store(v.sb.ReceiptRoot != 0)
 	if _, e = v.node(v.sb.ObjectRoot); e != nil {
 		return nil, e
 	}
@@ -340,6 +349,17 @@ func Open(dev VolumeIO, o OpenOptions) (*Volume, error) {
 		return nil, err
 	}
 	v.publishRead(p)
+	if v.sb.Format < FormatVersion || v.sb.UpgradePending {
+		if err := v.upgradeFormat(); err != nil {
+			// A full legacy volume may have no page for the receipt tree.
+			// Keep both old and already migrated receipts readable and resume
+			// the in-place upgrade after space becomes available.
+			if errors.Is(err, ErrFull) && v.sb.UpgradePending {
+				return v, nil
+			}
+			return nil, err
+		}
+	}
 	return v, nil
 }
 func (v *Volume) publish(s Superblock) error {

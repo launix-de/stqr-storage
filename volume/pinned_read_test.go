@@ -50,10 +50,11 @@ func TestPinnedReadDoesNotHoldMetadataOrChangeWithAcceptedWrite(t *testing.T) {
 func TestPinnedReadFenceWaitsOutsideMetadataLock(t *testing.T) {
 	v, _ := memoryVolume(t, 8<<20)
 	key := testKey(2)
-	if _, err := testPut(v, key, []byte("old"), Options{}); err != nil {
+	old := bytes.Repeat([]byte("old"), 16)
+	if _, err := testPut(v, key, old, Options{}); err != nil {
 		t.Fatal(err)
 	}
-	pin, err := v.PinRead(key, 0, 3, nil)
+	pin, err := v.PinRead(key, 0, uint64(len(old)), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -75,7 +76,7 @@ func TestPinnedReadFenceWaitsOutsideMetadataLock(t *testing.T) {
 	case <-time.After(20 * time.Millisecond):
 	}
 	var got bytes.Buffer
-	if _, err := pin.WriteTo(&got); err != nil || got.String() != "old" {
+	if _, err := pin.WriteTo(&got); err != nil || !bytes.Equal(got.Bytes(), old) {
 		t.Fatal(got.String(), err)
 	}
 	pin.Close()

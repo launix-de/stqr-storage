@@ -131,6 +131,9 @@ func (v *Volume) compactStartObject(key Key, guard *stripelock.Guard) (bool, err
 	if object.Info.Deleted {
 		return false, nil
 	}
+	if object.Inline {
+		return false, nil
+	}
 	for i, span := range object.Spans {
 		target, found, err := v.moveTarget(span)
 		if err != nil {

@@ -197,7 +197,7 @@ func TestMembershipRequestIdentityGuardAcrossExistingObjects(t *testing.T) {
 	defer release()
 	first := make(chan error, 1)
 	go func() {
-		_, err := b.mutateUnmetered(context.Background(), p, volume.ObjectID{1}, 0x0102, 0, 5, gate, nil, opts)
+		_, err := b.mutateUnmetered(context.Background(), p, volume.ObjectID{1}, 0x0104, 0, 5, gate, nil, opts)
 		first <- err
 	}()
 	select {
@@ -207,7 +207,7 @@ func TestMembershipRequestIdentityGuardAcrossExistingObjects(t *testing.T) {
 	}
 	second := make(chan error, 1)
 	go func() {
-		_, err := b.Put(context.Background(), p, volume.ObjectID{2}, []byte("forbidden"), opts)
+		_, err := b.Append(context.Background(), p, volume.ObjectID{2}, []byte("forbidden"), opts)
 		second <- err
 	}()
 	select {
@@ -315,7 +315,7 @@ func TestMembershipRelevantNamespacesRetainExactProbes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = h.Put(volume.Key{Bucket: b.ID(), Object: volume.ObjectID{0x71}}, []byte("receipt"), volume.Options{Accepted: true, RequestID: request})
+	_, err = h.Append(volume.Key{Bucket: b.ID(), Object: volume.ObjectID{0x71}}, []byte("receipt"), volume.Options{Accepted: true, RequestID: request})
 	if err == nil {
 		_, err = h.PurgeAccepted(volume.Key{Bucket: b.ID(), Object: volume.ObjectID{0x71}})
 	}

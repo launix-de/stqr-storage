@@ -96,6 +96,39 @@ func (v *Volume) prepareRawPatch(k Key, op uint8, offset uint64, data, expected 
 	}
 	defer pin.Close()
 	old := pin.object
+	if old.Inline {
+		if op == opAppend || offset > old.Info.Length || uint64(len(data)) > old.Info.Length-offset {
+			return nil, nil
+		}
+		if err := pin.shadow.precondition(old, opts); err != nil {
+			return nil, err
+		}
+		if op == opCAS {
+			equal, err := pin.shadow.compareObjectZeroExtended(old, offset, expected)
+			if err != nil {
+				return nil, err
+			}
+			if !equal {
+				return nil, ErrPrecondition
+			}
+		}
+		payload := make([]byte, old.Info.Length)
+		if err := pin.shadow.readObject(old, payload, 0); err != nil {
+			return nil, err
+		}
+		copy(payload[offset:], data)
+		token := v.readPins.add(nil)
+		valid := v.readPins.bind(token, k)
+		if !pin.Valid() || !valid.Load() {
+			v.readPins.release(token)
+			return nil, ErrBusy
+		}
+		patch := &preparedPatch{pins: v.readPins, token: token, valid: valid, object: cloneObject(old)}
+		patch.object.InlineData, patch.object.Spans = payload, nil
+		patch.hash = fingerprint(op, k, offset, uint64(len(data)), opts, expected)
+		patch.hash.Write(data)
+		return patch, nil
+	}
 	if objectAliases(old) {
 		return nil, nil
 	}

@@ -41,6 +41,7 @@ func cloneObject(o *object) *object {
 	n.dirtyFrom = -1
 	n.dirtyUntil = 0
 	n.Spans = append([]dataSpan(nil), o.Spans...)
+	n.InlineData = append([]byte(nil), o.InlineData...)
 	n.ListBlocks = append([]uint64(nil), o.ListBlocks...)
 	return &n
 }
@@ -72,13 +73,58 @@ func (v *Volume) loadObject(k Key) (*object, error) {
 
 func (v *Volume) loadObjectAt(ptr uint64) (*object, error) {
 	var e error
-	head := make([]byte, objectHeader)
+	head := make([]byte, 16)
 	if e = v.readBytes(head, ptr); e != nil {
 		return nil, e
 	}
 	n := diskOrder.Uint32(head)
-	if n < objectHeader || uint64(n) > v.sb.Identity.Size || string(head[4:8]) != "OBJ2" {
+	if n < 16 || uint64(n) > v.sb.Identity.Size {
 		return nil, ErrCorrupt
+	}
+	if string(head[4:8]) == "OBJ3" {
+		if n != 36 {
+			return nil, ErrCorrupt
+		}
+		var b [36]byte
+		if err := v.readBytes(b[:], ptr); err != nil {
+			return nil, err
+		}
+		if checksum(b[:32]) != diskOrder.Uint32(b[32:]) {
+			return nil, ErrCorrupt
+		}
+		length := diskOrder.Uint64(b[8:])
+		s := dataSpan{Length: length, Stored: length, Capacity: uint64(diskOrder.Uint32(b[24:])), Location: diskOrder.Uint64(b[16:]), CRC: diskOrder.Uint32(b[28:])}
+		if length == 0 || s.Capacity < length || s.Location < dataStart || s.Location > v.sb.Identity.Size || s.Capacity > v.sb.Identity.Size-s.Location {
+			return nil, ErrCorrupt
+		}
+		return &object{Base: ptr, Size: 36, Info: Info{Length: length}, Spans: []dataSpan{s}}, nil
+	}
+	if string(head[4:8]) == "OBJ4" {
+		if n < 16 || n > 48 || diskOrder.Uint32(head[8:]) != n-16 {
+			return nil, ErrCorrupt
+		}
+		b := make([]byte, n)
+		if err := v.readBytes(b, ptr); err != nil {
+			return nil, err
+		}
+		stored := diskOrder.Uint32(b[12:])
+		diskOrder.PutUint32(b[12:], 0)
+		if checksum(b) != stored {
+			return nil, ErrCorrupt
+		}
+		length := uint64(n - 16)
+		o := &object{Base: ptr, Size: uint64(n), Info: Info{Length: length}, Inline: true}
+		if length != 0 {
+			o.Spans = []dataSpan{{Length: length, Stored: length, Capacity: length, Location: ptr + 16, CRC: checksum(b[16:])}}
+		}
+		return o, nil
+	}
+	if n < objectHeader || string(head[4:8]) != "OBJ2" {
+		return nil, ErrCorrupt
+	}
+	head = make([]byte, objectHeader)
+	if e = v.readBytes(head, ptr); e != nil {
+		return nil, e
 	}
 	count := uint64(diskOrder.Uint32(head[28:]))
 	segmented := head[25]&2 != 0
@@ -174,8 +220,26 @@ func (v *Volume) loadObjectAt(ptr uint64) (*object, error) {
 	return o, nil
 }
 func (t *transaction) saveObject(k Key, o *object) error {
+	var foldedSpan *dataSpan
+	if t.sb.Format >= 6 && !o.Inline && !o.Info.Deleted && !o.Segmented && !o.importShadow && o.Info.Length <= 32 && !objectAliases(o) && (len(o.Spans) == 0 && o.Info.Length == 0 || len(o.Spans) == 1 && o.Spans[0].Offset == 0 && o.Spans[0].Length == o.Info.Length && o.Spans[0].Stored == o.Info.Length && o.Spans[0].Checksums == 0 && !o.Spans[0].Direct) {
+		data := make([]byte, o.Info.Length)
+		if len(data) != 0 {
+			if err := t.readBytes(data, o.Spans[0].Location); err != nil {
+				return err
+			}
+		}
+		if !o.Inline && len(o.Spans) == 1 {
+			span := o.Spans[0]
+			foldedSpan = &span
+		}
+		o.Inline, o.InlineData = true, data
+		o.Spans = nil
+	}
 	if err := t.writeObject(o); err != nil {
 		return err
+	}
+	if foldedSpan != nil {
+		t.release(foldedSpan.Location, foldedSpan.Capacity, false)
 	}
 	return t.set(&t.sb.ObjectRoot, objectKey(k), o.Base)
 }
@@ -183,6 +247,13 @@ func (t *transaction) saveObject(k Key, o *object) error {
 func (t *transaction) writeObject(o *object) error {
 	count := len(o.Spans)
 	n := objectHeader + count*spanBytes
+	compact := false
+	if t.sb.Format >= 6 && o.Inline {
+		n = 16 + len(o.InlineData)
+	} else if t.sb.Format >= 6 && !o.Info.Deleted && !o.Segmented && !o.importShadow && count == 1 && o.Spans[0].Offset == 0 && o.Spans[0].Length == o.Info.Length && o.Spans[0].Stored == o.Info.Length && o.Spans[0].Capacity <= uint64(^uint32(0)) && o.Spans[0].Checksums == 0 && o.Spans[0].Skip == 0 && !o.Spans[0].Direct {
+		compact = true
+		n = 36
+	}
 	if o.Segmented {
 		n = objectHeader + 24
 		need := (count + listEntries - 1) / listEntries
@@ -242,29 +313,43 @@ func (t *transaction) writeObject(o *object) error {
 	}
 	b := make([]byte, n)
 	diskOrder.PutUint32(b, uint32(n))
-	copy(b[4:], "OBJ2")
-	diskOrder.PutUint64(b[16:], o.Info.Length)
-	// Byte 24 is deprecated and remains zero.
-	if o.Info.Deleted {
-		b[25] |= 1
-	}
-	if o.Segmented {
-		b[25] |= 2
-	}
-	if o.importShadow {
-		b[25] |= 4
-	}
-	diskOrder.PutUint32(b[28:], uint32(count))
-	if o.Segmented {
-		diskOrder.PutUint64(b[40:], o.ListHead)
-		diskOrder.PutUint64(b[48:], o.ListTail)
-		diskOrder.PutUint64(b[56:], o.ListCount)
+	if o.Inline {
+		copy(b[4:], "OBJ4")
+		diskOrder.PutUint32(b[8:], uint32(len(o.InlineData)))
+		copy(b[16:], o.InlineData)
+		diskOrder.PutUint32(b[12:], checksum(b))
+	} else if compact {
+		copy(b[4:], "OBJ3")
+		diskOrder.PutUint64(b[8:], o.Info.Length)
+		diskOrder.PutUint64(b[16:], o.Spans[0].Location)
+		diskOrder.PutUint32(b[24:], uint32(o.Spans[0].Capacity))
+		diskOrder.PutUint32(b[28:], o.Spans[0].CRC)
+		diskOrder.PutUint32(b[32:], checksum(b[:32]))
 	} else {
-		for i, x := range o.Spans {
-			encodeSpan(b[objectHeader+i*spanBytes:], x)
+		copy(b[4:], "OBJ2")
+		diskOrder.PutUint64(b[16:], o.Info.Length)
+		// Byte 24 is deprecated and remains zero.
+		if o.Info.Deleted {
+			b[25] |= 1
 		}
+		if o.Segmented {
+			b[25] |= 2
+		}
+		if o.importShadow {
+			b[25] |= 4
+		}
+		diskOrder.PutUint32(b[28:], uint32(count))
+		if o.Segmented {
+			diskOrder.PutUint64(b[40:], o.ListHead)
+			diskOrder.PutUint64(b[48:], o.ListTail)
+			diskOrder.PutUint64(b[56:], o.ListCount)
+		} else {
+			for i, x := range o.Spans {
+				encodeSpan(b[objectHeader+i*spanBytes:], x)
+			}
+		}
+		diskOrder.PutUint32(b[32:], checksum(b))
 	}
-	diskOrder.PutUint32(b[32:], checksum(b))
 	if o.Base == 0 || o.Size < uint64(n) {
 		off, e := t.alloc(uint64(n), true)
 		if e != nil {

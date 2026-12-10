@@ -41,7 +41,9 @@ func TestPackedPUTClaimsOneExactRegion(t *testing.T) {
 			}
 		}
 		mustGet(t, v, key, want)
-		payload += uint64(size)
+		if size > 32 {
+			payload += uint64(size)
+		}
 	}
 	if got := v.Stats().DataPhysical; got != payload {
 		t.Fatalf("physical payload %d, exact data %d", got, payload)
@@ -54,9 +56,10 @@ func TestAppendSwitchesLayoutWithoutCopyingPUT(t *testing.T) {
 	testPut(v, k, []byte("first"), Options{})
 	o, _ := v.loadObject(k)
 	original := o.Spans[0].Location
+	originalInline := o.Inline
 	testAppend(v, k, []byte("second"), Options{})
 	o, _ = v.loadObject(k)
-	if !o.Segmented || o.Spans[0].Location != original || len(o.Spans) != 2 {
+	if !o.Segmented || !originalInline && o.Spans[0].Location != original || len(o.Spans) != 2 {
 		t.Fatal("APPEND copied PUT or failed to switch layout")
 	}
 	free := v.Stats().AdmissionFreePhysical
@@ -67,7 +70,7 @@ func TestAppendSwitchesLayoutWithoutCopyingPUT(t *testing.T) {
 	mustGet(t, v, k, []byte("firstsecond!"))
 	testPut(v, k, []byte("new"), Options{})
 	o, _ = v.loadObject(k)
-	if o.Segmented || len(o.Spans) != 1 || len(o.ListBlocks) != 0 || v.Stats().DataPhysical != 3 {
+	if o.Segmented || len(o.Spans) != 1 || len(o.ListBlocks) != 0 || v.Stats().DataPhysical != 3 && !o.Inline {
 		t.Fatal("PUT did not discard segmented storage")
 	}
 	assertFreeTree(t, v)

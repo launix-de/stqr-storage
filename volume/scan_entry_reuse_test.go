@@ -15,11 +15,11 @@ func TestNativeScanReusesLocatedEntries(t *testing.T) {
 			want := make(map[Key]Info)
 			for i := uint64(1); i <= count; i++ {
 				k := testKey(i)
-				info, err := testPut(v, k, []byte{byte(i)}, Options{RequestID: testID(i)})
+				info, err := testAppend(v, k, []byte{byte(i)}, Options{RequestID: testID(i)})
 				if err != nil {
 					t.Fatal(err)
 				}
-				want[k] = info
+				want[k] = info.Info
 			}
 			v.SetCacheLimits(2, 1024)
 			before := v.IOStats()
@@ -78,15 +78,15 @@ func TestLocatedScanStillRejectsCorruptDescriptors(t *testing.T) {
 			v, d := memoryVolume(t, 1<<20)
 			defer v.Close()
 			k := testKey(1)
-			if _, err := testPut(v, k, []byte("x"), Options{RequestID: testID(1)}); err != nil {
+			if _, err := testAppend(v, k, []byte("x"), Options{RequestID: testID(1)}); err != nil {
 				t.Fatal(err)
 			}
 			v.SetCacheLimits(-1, 1)
 			key := objectKey(k)
-			if mode == "requests" {
-				key = requestKey(testID(1))
-			}
 			pointer, err := v.lookup(key)
+			if mode == "requests" {
+				pointer, err = v.receiptPointer(testID(1))
+			}
 			if err != nil || pointer == 0 {
 				t.Fatal(pointer, err)
 			}

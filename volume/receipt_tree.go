@@ -1,0 +1,33 @@
+// SPDX-License-Identifier: GPL-3.0-only
+package volume
+
+// Completed mutation outcomes live outside the object namespace in format 6.
+// The root is allocated only for a write that actually needs a retry outcome.
+func (v *Volume) receiptPointer(id ID) (uint64, error) {
+	if v.sb.ReceiptRoot != 0 {
+		off, err := treeLookup(v.node, v.sb.ReceiptRoot, receiptKey(id))
+		if err != nil || off != 0 || !v.sb.UpgradePending {
+			return off, err
+		}
+	}
+	return v.lookup(requestKey(id)) // Legacy volumes before their upgrade finishes.
+}
+
+func (t *transaction) linkReceipt(id ID, off uint64) error {
+	if t.sb.Format < 6 {
+		return t.set(&t.sb.ObjectRoot, requestKey(id), off)
+	}
+	if t.sb.ReceiptRoot == 0 {
+		root, err := t.metaPage()
+		if err != nil {
+			return err
+		}
+		t.putNode(root, treeNode{kind: treeReceipts})
+		t.sb.ReceiptRoot = root
+	}
+	if t.changed == nil {
+		t.changed = make(map[indexKey]bool)
+	}
+	t.changed[requestKey(id)] = true
+	return t.set(&t.sb.ReceiptRoot, receiptKey(id), off)
+}

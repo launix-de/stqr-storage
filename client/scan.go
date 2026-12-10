@@ -7,8 +7,8 @@ import (
 )
 
 type ObjectEntry struct {
-	ID   ObjectID
-	Info ObjectInfo
+	ID     ObjectID
+	Length uint64
 }
 
 // ScanObjects inventories live native addresses in OID order, with READ or APPEND access.
@@ -46,14 +46,11 @@ func (c *Client) scanObjectEntries(ctx context.Context, after *ObjectID, limit u
 	for i := uint32(0); i < count; i++ {
 		var id ObjectID
 		copy(id[:], d.Take(32))
-		info := readObjectInfo(&d)
+		length := d.U64()
 		if d.Err != nil || previous != nil && bytes.Compare(id[:], previous[:]) <= 0 {
 			return nil, nil, ErrProtocol
 		}
-		if err = c.acceptObjectInfo(info); err != nil {
-			return nil, nil, err
-		}
-		objects = append(objects, ObjectEntry{id, info})
+		objects = append(objects, ObjectEntry{ID: id, Length: length})
 		copyID := id
 		previous = &copyID
 	}

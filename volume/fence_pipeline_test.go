@@ -73,7 +73,7 @@ func TestFencePersistsOnlyItsPublishedImageAcrossCrash(t *testing.T) {
 func TestBufferedReclaimBatchesReceiptsAndPreservesPayload(t *testing.T) {
 	v, gate := newCheckpointGate(t)
 	key := testKey(1)
-	data := bytes.Repeat([]byte("alive"), 30)
+	data := []byte("alive")
 	h, err := v.Open(true)
 	if err != nil {
 		t.Fatal(err)
@@ -82,7 +82,7 @@ func TestBufferedReclaimBatchesReceiptsAndPreservesPayload(t *testing.T) {
 	for i := uint64(1); i <= 128; i++ {
 		id := testID(i)
 		ids = append(ids, id)
-		if _, err := h.Put(key, data, Options{RequestID: id, Accepted: true}); err != nil {
+		if _, err := h.Append(key, data, Options{RequestID: id, Accepted: true}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -113,7 +113,7 @@ func TestBufferedReclaimBatchesReceiptsAndPreservesPayload(t *testing.T) {
 		}
 	}
 	h.Close()
-	mustGet(t, v, key, data)
+	mustGet(t, v, key, bytes.Repeat(data, len(ids)))
 	entered, release := gate.arm(nil)
 	defer release()
 	done := make(chan error, 1)
@@ -134,7 +134,7 @@ func TestMetadataFencePublishesBeforeDurableACK(t *testing.T) {
 	v, gate := newCheckpointGate(t)
 	id := testID(9)
 	key := testKey(1)
-	if _, err := testPut(v, key, []byte("payload"), Options{RequestID: id}); err != nil {
+	if _, err := testAppend(v, key, []byte("payload"), Options{RequestID: id}); err != nil {
 		t.Fatal(err)
 	}
 	entered, release := gate.arm(nil)

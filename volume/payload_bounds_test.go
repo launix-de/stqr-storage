@@ -82,7 +82,7 @@ func TestPackedPayloadBoundsAfterIndexPageRetirement(t *testing.T) {
 					t.Fatal(err)
 				}
 				for _, s := range o.Spans {
-					if s.Location < dataStart {
+					if !o.Inline && s.Location < dataStart {
 						t.Fatalf("payload overlaps initial index region at %d", s.Location)
 					}
 				}

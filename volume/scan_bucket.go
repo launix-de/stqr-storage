@@ -2,8 +2,10 @@
 package volume
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"sort"
 )
 
 // ScanBucketObjects pages live objects and tombstones in one bucket, strictly
@@ -113,11 +115,50 @@ func (h *Handle) ScanRequestRecords(after *ID, limit int) ([]RequestRecord, erro
 		if limit < 1 || limit > 4096 {
 			return nil, ErrRange
 		}
+		var out []RequestRecord
+		if v.sb.Format >= 6 && v.sb.ReceiptRoot != 0 {
+			var lower indexKey
+			if after != nil {
+				lower = receiptKey(*after)
+			}
+			var upper indexKey
+			for i := range upper {
+				upper[i] = 0xff
+			}
+			stop := errors.New("receipt page complete")
+			err := treeWalkBounds(v.node, v.sb.ReceiptRoot, lower, upper, 0, func(x treeEntry) error {
+				if after != nil && !lessKey(lower, x.key) {
+					return nil
+				}
+				var id ID
+				copy(id[:], x.key[:16])
+				if id == (ID{}) {
+					return ErrCorrupt
+				}
+				receipt, err := v.dedupeAt(x.value)
+				if err != nil {
+					return err
+				}
+				out = append(out, RequestRecord{ID: id, Key: receipt.Key, Fingerprint: receipt.Fingerprint, Result: receipt.Result})
+				if len(out) == limit {
+					return stop
+				}
+				return nil
+			})
+			if errors.Is(err, stop) {
+				err = nil
+			}
+			if err != nil || !v.sb.UpgradePending {
+				return out, err
+			}
+		} else if v.sb.Format >= 6 && !v.sb.UpgradePending {
+			return nil, nil
+		}
 		lower, upper := indexKey{1}, indexKey{2}
 		if after != nil {
 			lower = requestKey(*after)
 		}
-		var out []RequestRecord
+		legacy := make([]RequestRecord, 0, limit)
 		stop := errors.New("request scan page complete")
 		err := v.walkIndexBounds(lower, upper, func(x indexEntry) error {
 			if after != nil && !lessKey(lower, x.Key) {
@@ -132,8 +173,8 @@ func (h *Handle) ScanRequestRecords(after *ID, limit int) ([]RequestRecord, erro
 			if err != nil {
 				return err
 			}
-			out = append(out, RequestRecord{ID: id, Key: receipt.Key, Fingerprint: receipt.Fingerprint, Result: receipt.Result})
-			if len(out) == limit {
+			legacy = append(legacy, RequestRecord{ID: id, Key: receipt.Key, Fingerprint: receipt.Fingerprint, Result: receipt.Result})
+			if len(legacy) == limit {
 				return stop
 			}
 			return nil
@@ -141,7 +182,17 @@ func (h *Handle) ScanRequestRecords(after *ID, limit int) ([]RequestRecord, erro
 		if errors.Is(err, stop) {
 			err = nil
 		}
-		return out, err
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, legacy...)
+		if v.sb.UpgradePending && v.sb.ReceiptRoot != 0 {
+			sort.Slice(out, func(i, j int) bool { return bytes.Compare(out[i].ID[:], out[j].ID[:]) < 0 })
+		}
+		if len(out) > limit {
+			out = out[:limit]
+		}
+		return out, nil
 	})
 }
 

@@ -442,6 +442,7 @@ void stqr_object_page_free(stqr_object_page *page) {
     if(page){sq_free(page->entries);memset(page,0,sizeof(*page));}
 }
 static int async_decode_page(stqr_client *c,struct sq_async *p,struct buf *m) {
+    (void)c;
     stqr_object_page page={0};stqr_object_id previous={{0}};int have=!!p->offset;
     if(have)memcpy(previous.bytes,p->body.p+81,32);
     stqr_u64 count=readnum(m,4);
@@ -449,13 +450,13 @@ static int async_decode_page(stqr_client *c,struct sq_async *p,struct buf *m) {
     if(count){page.entries=sq_alloc((size_t)count*sizeof(*page.entries));if(!page.entries)return -ENOMEM;}
     for(size_t i=0;i<(size_t)count;i++){
         const stqr_u8 *id=take(m,32);if(!id){stqr_object_page_free(&page);return -EPROTO;}
-        memcpy(page.entries[i].id.bytes,id,32);info_decode(m,&page.entries[i].info);
+        memcpy(page.entries[i].id.bytes,id,32);page.entries[i].length=readnum(m,8);
         if(m->err||(have&&memcmp(previous.bytes,id,32)>=0)){stqr_object_page_free(&page);return -EPROTO;}
         previous=page.entries[i].id;have=1;page.count++;
     }
     page.more=(int)readnum(m,1);if(page.more>1)m->err=-EPROTO;
     if(page.more){const stqr_u8 *id=take(m,32);if(!id)m->err=-EPROTO;else {memcpy(page.next.bytes,id,32);if((p->offset&&memcmp(id,p->body.p+81,32)<=0)||(have&&memcmp(id,previous.bytes,32)<0))m->err=-EPROTO;}}
-    int err=done(m);for(size_t i=0;!err&&i<page.count;i++)err=accept_info(c,&page.entries[i].info);
+    int err=done(m);
     if(err){stqr_object_page_free(&page);return err;}*p->page=page;return 0;
 }
 static int async_decode_access(stqr_client *c,struct sq_async *p,struct buf *m) {

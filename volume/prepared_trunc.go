@@ -21,6 +21,9 @@ func (v *Volume) prepareTrunc(k Key, length uint64, opts Options, guard *stripel
 		return nil, err
 	}
 	defer pin.Close()
+	if pin.object.Inline {
+		return nil, nil
+	}
 	scope := v.newMetadataLease()
 	defer scope.close()
 	pin.shadow.metadataLease = scope

@@ -9,7 +9,7 @@ import (
 func TestKeyMembershipMissingReceiptsAvoidIndexReads(t *testing.T) {
 	v, _ := memoryVolume(t, 8<<20)
 	defer v.Close()
-	if _, err := testPut(v, testKey(1), []byte("live"), Options{Accepted: true, RequestID: testID(1)}); err != nil {
+	if _, err := testAppend(v, testKey(1), []byte("live"), Options{Accepted: true, RequestID: testID(1)}); err != nil {
 		t.Fatal(err)
 	}
 	// Materialize the fixture's index so the negative control measures actual
@@ -75,7 +75,7 @@ func TestKeyMembershipReceiptLookupsTrackPublishedWrites(t *testing.T) {
 	}
 	request := testID(22)
 	key := testKey(2)
-	if _, err := testPut(v, key, []byte("accepted"), Options{Accepted: true, RequestID: request}); err != nil {
+	if _, err := testAppend(v, key, []byte("accepted"), Options{Accepted: true, RequestID: request}); err != nil {
 		t.Fatal(err)
 	}
 	h, err := v.Open(true)

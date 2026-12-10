@@ -1,4 +1,4 @@
-# Volume library and on-volume format 5
+# Volume library and on-volume format 6
 
 The implementation is the Go package `github.com/launix-de/stqr-storage/volume`.
 There are no UI handlers, CLI commands, or networking code. Runtime files live in
@@ -162,23 +162,36 @@ are no object-content counters.
 can replace a corrupted physical representation without changing its logical bytes.
 These are trusted server primitives, not authority to perform a cluster cutover.
 
-## Packed format 5
+## Compact format 6
 
-The packed object layout from format 2 is retained. Format 3 added a private
-management-root pointer and length at superblock offsets 160 and 168. Format-2
-volumes open without copying data and are upgraded on the next transaction.
+Format 6 retains the packed object layout from format 2 for complex objects.
+Simple single-span objects use a 36-byte `OBJ3` descriptor instead of the
+104-byte `OBJ2` descriptor. Values up to 32 bytes may live directly in a
+16-byte `OBJ4` descriptor, without a separate payload allocation. Format 3
+added a private management-root pointer and length at superblock offsets 160
+and 168. Format 6 adds a separate receipt-tree root at offset 176 and an
+upgrade-in-progress flag at offset 184. Opening an older volume migrates it in
+bounded redo transactions; interrupted upgrades resume on the next open.
+If an entirely full legacy volume lacks a free 4 KiB page during receipt-tree
+migration, Open leaves the upgrade flag set and keeps both old and already
+migrated receipts readable. A later Open resumes migration once space is
+available.
 Private replication records remain checksummed: index kind 2 stores the
 original request/result, epoch, sequence, replica-set hash, protocol state and
 staged descriptor/receipt references; kind 3 indexes pending decisions by object.
 Prepared payload is not reachable through the visible kind-0 object record.
-Publication replaces the object pointer and installs its kind-1 retry receipt in
-one transaction. Unchanged encoded allocations remain shared until retirement;
+Publication replaces the object pointer and, when needed, installs its retry
+receipt in the separate 16-byte-key tree in one transaction. Ordinary PUT,
+PUT_RANGE, CAS, TRUNC and DELETE do not create a completed retry receipt;
+APPEND keeps one for replay safety. Trusted restore/import can preserve legacy
+request records. Unchanged
+encoded allocations remain shared until retirement;
 allocation accounting and freeing use the union of referenced intervals.
-Readers accept known formats 2/3/4/5 and write format 5 on the next mutation.
+Readers accept known formats 2/3/4/5/6 and write format 6 after opening.
 Obsolete counter slots in old records are ignored, never used as mutation
-conditions. Legacy completed receipts remain recognizable for idempotent retries.
+conditions. Legacy APPEND receipts remain recognizable for idempotent retries.
 Unknown formats are rejected without reformatting. Downgrades are unsupported;
-format 5 fences binaries which do not understand the unversioned record contract.
+format 6 fences binaries which do not understand compact records.
 
 The physical layout starts with two alternating 4096-byte superblocks, two
 commit-anchor pages and eight redo scratch pages (32 KiB). The initial object
@@ -190,14 +203,15 @@ pointers, exact physical accounting and an optional resumable relocation cursor.
 ### Object representation
 
 The object descriptor explicitly distinguishes CONTIGUOUS and SEGMENTED.
-A complete PUT reserves **one contiguous physical range of its exact stored
-length**, regardless of object size. Large payload ranges start on a page
+A complete PUT above the 32-byte inline limit reserves **one contiguous physical
+range of its exact stored length**. Large payload ranges start on a page
 boundary. Smaller payloads and descriptors are byte-packed into remaining gaps;
 page alignment does not round their allocation length. A zero-byte object has
 an index entry and descriptor, but no payload allocation.
 
-A normal descriptor has a 40-byte header and 64 bytes per physical/logical span.
-An ordinary PUT needs one span (104 descriptor bytes). Sparse PUT_RANGE/TRUNC
+A complex descriptor has a 40-byte header and 64 bytes per physical/logical span.
+An ordinary external PUT uses a 36-byte descriptor; values up to 32 bytes use
+a 16-byte header plus the value itself. Sparse PUT_RANGE/TRUNC
 represent zero intervals implicitly. PUT_RANGE preserves existing allocations
 and only allocates payload for newly written holes/extensions. A noncontiguous
 result uses the segment directory; holes are never materialized as zero bytes.
