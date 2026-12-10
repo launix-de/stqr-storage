@@ -1,3 +1,5 @@
+NEVER EDIT THIS FILE "AGENTS.md" IF YOU ARE NOT A HUMAN!!!!
+
 Coding Rules
 ============
 
@@ -7,6 +9,18 @@ The server API is http+websocket and has besides the authorization mechanism thr
  - peer operations (rebalancing protocol, adding and removing nodes)
 depending on the type of user (peer, admin, client), only certain operations are allowed.
 Client connections are pinned to a bucket, the server precaches security capabilities based on the ACL per connection. Cached permissions must be invalidated when the corresponding account, session or ACL is revoked or changed.
+
+Authentication invariant: The server must never receive or be able to reconstruct a user's
+cleartext password or private key, even temporarily and including administrative
+operations. Password-derived keys are computed in client code (including the
+dashboard JavaScript); account creation and password changes, aswell as
+bucket grants on encrypted buckets send only publickey
+credential material. A legacy account with only a password hash cannot log in;
+its administrator must replace the credential with a public key. An existing
+
+Encryption invariant: The server must never know any user's private key or AES decryption key.
+Decription and encryption is purely done on the client side.
+The server only stores a flag if a bucket is encrypted aswell as pubkey-encrypted aes-keys per bucket grant that can only be decrypted or produced by users who know atleast one private key of one of the other grants on that bucket. This also hold for administrative users. For admin users, client side may be the dashboard js, too.
 
 There is no format logic allowed inside the server code. The server only knows buckets and objects. The only exception: S3 is builtin into the server. (but builds upon the bucket objects infrastructure so it is a stqr client inside the server)
 
@@ -57,3 +71,5 @@ Placement changes object location, but never content or access rules. Writes and
 Node Outages are not counted as valid data. An unreachable owner is not an empty object. Missing information must not be filled with incorrect data.
 
 Timeout does not mean "not executed". Certain writes may succeed even if the confirmation does not reach the connection peer. Non-idempotent commands like appends or increments must have a safeguard against repeated application, e.g. a request id or a CAS guard. Holding a lease alone does not prevent duplicate application.
+
+There is no compression on the server side. Compression is client side business and part of a format (e.g. fs)
