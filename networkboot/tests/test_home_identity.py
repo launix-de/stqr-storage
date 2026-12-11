@@ -3,6 +3,7 @@ import importlib.util
 import json
 from pathlib import Path
 import stat
+import sys
 from types import SimpleNamespace
 import tempfile
 import unittest
@@ -15,6 +16,17 @@ helper = importlib.util.module_from_spec(spec)
 loader.exec_module(helper)
 
 class HomeIdentity(unittest.TestCase):
+    def test_unprivileged_pxe_close_is_a_noop(self):
+        with patch.object(sys, 'argv', ['stqr-home', 'close', 'alice', '0' * 32]), \
+             patch.object(helper.os, 'geteuid', return_value=1000), \
+             patch.object(helper, 'pxe_boot', return_value=True):
+            self.assertIsNone(helper.main())
+        with patch.object(sys, 'argv', ['stqr-home', 'close', 'alice', '0' * 32]), \
+             patch.object(helper.os, 'geteuid', return_value=1000), \
+             patch.object(helper, 'pxe_boot', return_value=False):
+            with self.assertRaises(SystemExit):
+                helper.main()
+
     def test_empty_home_mountpoint_is_the_login_cache(self):
         with tempfile.TemporaryDirectory() as temporary:
             base = Path(temporary)

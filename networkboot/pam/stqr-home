@@ -375,6 +375,11 @@ def main():
     p.add_argument('username', nargs='?')
     p.add_argument('session', nargs='?', default='')
     args = p.parse_args()
+    # login(1) may close its PAM handle after dropping privileges. PXE homes
+    # deliberately stay mounted until the disposable boot upper goes away, so
+    # a non-root close has no work to perform and must not fail the login.
+    if args.action == 'close' and os.geteuid() != 0 and pxe_boot():
+        return
     if args.action == 'expire-cache':
         if os.geteuid() != 0 or args.username is not None:
             p.error('cache expiry requires root and no username')
