@@ -105,13 +105,21 @@ func TestEncryptedBucketWirePutReadCiphertext(t *testing.T) {
 	if plainAddressExists || len(wire) <= len(cleartext) || bytes.Contains(wire, []byte("secret-pattern")) {
 		t.Fatal("server received clear object ID or payload")
 	}
+	reads := peer.readRequests.Load()
 	got, info, err := c.Get(ctx, id)
 	if err != nil || !bytes.Equal(got, cleartext) || info.Length != uint64(len(cleartext)) {
 		t.Fatalf("get encrypted object: %+v %v", info, err)
 	}
+	if got := peer.readRequests.Load() - reads; got != 1 {
+		t.Fatalf("full encrypted read used %d GET requests, want one", got)
+	}
+	reads = peer.readRequests.Load()
 	segment, _, err := c.GetRange(ctx, id, encryptedBlockSize-11, 40)
 	if err != nil || !bytes.Equal(segment, cleartext[encryptedBlockSize-11:encryptedBlockSize+29]) {
 		t.Fatalf("range crossing block boundary: %v", err)
+	}
+	if got := peer.readRequests.Load() - reads; got != 1 {
+		t.Fatalf("cross-frame encrypted read used %d GET requests, want one", got)
 	}
 }
 

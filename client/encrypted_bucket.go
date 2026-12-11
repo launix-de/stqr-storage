@@ -288,36 +288,16 @@ func (c *Client) streamEncryptedRange(ctx context.Context, key [32]byte, id Obje
 	} else {
 		return info, nil
 	}
-	for index := first; index <= last; index++ {
-		cipherOff := index * encryptedFullFrameSize
-		frameLen := min(uint64(encryptedFullFrameSize), cipherLength-cipherOff)
-		frame, observed, err := c.getBuffered(ctx, id, cipherOff, frameLen, true)
-		if err != nil {
-			return ObjectInfo{}, err
-		}
-		if observed.Length != cipherLength || uint64(len(frame)) != frameLen {
-			return ObjectInfo{}, ErrPrecondition
-		}
-		cleartext, err := decryptObjectBlock(key, id, index, frame)
-		if err != nil || frameLen == encryptedFullFrameSize && len(cleartext) != encryptedBlockSize {
-			return ObjectInfo{}, errInvalidEncryptedObject
-		}
-		blockStart := index * encryptedBlockSize
-		copyStart := max(start, blockStart) - blockStart
-		copyEnd := min(end, blockStart+uint64(len(cleartext))) - blockStart
-		if copyEnd < copyStart {
-			return ObjectInfo{}, errInvalidEncryptedObject
-		}
-		if copyEnd > copyStart {
-			part := cleartext[copyStart:copyEnd]
-			n, err := dst.Write(part)
-			if err != nil {
-				return ObjectInfo{}, err
-			}
-			if n != len(part) {
-				return ObjectInfo{}, io.ErrShortWrite
-			}
-		}
+	cipherOff := first * encryptedFullFrameSize
+	cipherEnd := min(cipherLength, (last+1)*encryptedFullFrameSize)
+	writer := &encryptedRangeWriter{key: key, id: id, dst: dst, cipherLength: cipherLength, index: first, start: start, end: end}
+	condition := ReadCondition{Length: &cipherLength}
+	observed, err := c.getToChecked(ctx, id, cipherOff, cipherEnd-cipherOff, true, writer, &condition)
+	if err != nil {
+		return ObjectInfo{}, err
+	}
+	if observed.Length != cipherLength || writer.index != last+1 || len(writer.frame) != 0 {
+		return ObjectInfo{}, ErrPrecondition
 	}
 	return info, nil
 }
