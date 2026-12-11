@@ -5,7 +5,7 @@ import {EndlessList,bindSearch} from './endless.js';
 import {newID} from './protocol.js';
 import {setupS3Keys} from './s3-keys.js';
 import {setupUserQuota} from './user-quota.js';
-import {deriveCredential,newPublicCredential,openCredential,parsePublicCredential,sealForCredential} from '/assets/sdk/auth.mjs';
+import {deriveCredential,newPublicCredential,openCredential,parsePublicCredential,sealForCredential} from './auth.js';
 const $=id=>document.getElementById(id);
 const hexBytes=id=>Uint8Array.from(id.match(/../g),part=>parseInt(part,16));
 const hex=bytes=>Array.from(bytes,byte=>byte.toString(16).padStart(2,'0')).join('');

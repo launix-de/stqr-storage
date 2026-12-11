@@ -8,7 +8,7 @@ import {EndlessList,bindSearch} from './endless.js';
 import {newID,Writer,ACCESS_LEVELS,effectiveAccess} from './protocol.js';
 import {writeBucketPolicy,parseQuota,defaultBucketPolicy} from './bucket-codec.js';
 import {formatSize,sizeLabel,sizeSteps} from './size.js';
-import {deriveCredential,openCredential,parsePublicCredential,sealForCredential} from '/assets/sdk/auth.mjs';
+import {deriveCredential,openCredential,parsePublicCredential,sealForCredential} from './auth.js';
 const $=id=>document.getElementById(id),SYSTEM='53545152535953010000000000000000';
 const quotaText=n=>BigInt(n)<1024n?`${n}B`:formatSize(BigInt(n));
 const policyBytes=b=>String(writeBucketPolicy(new Writer(),b).bytes());

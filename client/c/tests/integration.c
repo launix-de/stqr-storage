@@ -14,7 +14,7 @@ static void observe(void *arg, const stqr_update *update) {
     struct observer *o = arg;
     if (!update) { o->lost++; return; }
     o->changes++; o->last = *update;
-    if (update->size <= sizeof(o->data)) memcpy(o->data, update->data, update->size);
+    if (update->size && update->size <= sizeof(o->data)) memcpy(o->data, update->data, update->size);
 }
 static void wait_change(stqr_client *c, struct observer *o, unsigned count) {
     for (unsigned j = 0; j < 30 && o->changes < count; j++) CHECK(stqr_poll(c, 100) >= 0);

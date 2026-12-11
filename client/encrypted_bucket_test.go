@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	"errors"
 	"testing"
 	"time"
 )
@@ -187,6 +188,12 @@ func TestEncryptedBucketLargeAppendFrom(t *testing.T) {
 	replayed, err := c.AppendFrom(ctx, id, bytes.NewReader(data), uint64(len(data)), AppendOptions{RequestID: requestID})
 	if err != nil || replayed.StartOffset != result.StartOffset || replayed.Length != result.Length {
 		t.Fatalf("large append replay: %+v %v", replayed, err)
+	}
+	data[0] ^= 1
+	_, err = c.AppendFrom(ctx, id, bytes.NewReader(data), uint64(len(data)), AppendOptions{RequestID: requestID})
+	data[0] ^= 1
+	if !errors.Is(err, ErrPrecondition) {
+		t.Fatalf("changed payload reused a completed append request: %v", err)
 	}
 	peer.mu.Lock()
 	wire := bytes.Clone(peer.data[encryptObjectID(key, id)])

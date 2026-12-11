@@ -43,6 +43,31 @@ type BootstrapAdmin struct {
 	PublicKey string `yaml:"public_key,omitempty" json:"-"`
 	Password  string `yaml:"-" json:"-"` // test-only compatibility; never parsed or persisted by the server
 }
+
+func (a *BootstrapAdmin) UnmarshalYAML(node *yaml.Node) error {
+	if node.Kind != yaml.MappingNode {
+		return errors.New("bootstrap_admin must be a mapping")
+	}
+	for i := 0; i < len(node.Content); i += 2 {
+		name, value := node.Content[i].Value, node.Content[i+1]
+		switch name {
+		case "username":
+			if err := value.Decode(&a.Username); err != nil {
+				return err
+			}
+		case "public_key":
+			if err := value.Decode(&a.PublicKey); err != nil {
+				return err
+			}
+		case "password":
+			// Published older configurations contain this field. Do not retain it.
+		default:
+			return fmt.Errorf("unknown bootstrap_admin field %q", name)
+		}
+	}
+	return nil
+}
+
 type bootstrapMarker struct {
 	Username  string `yaml:"username"`
 	PublicKey string `yaml:"public_key"`

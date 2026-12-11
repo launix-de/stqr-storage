@@ -341,11 +341,6 @@ func (c *Client) Close() error {
 			transport.forgetConnectionWrites()
 		}
 		c.mu.Lock()
-		for _, attempt := range c.appendAttempts {
-			if attempt.stream != nil {
-				attempt.stream.Close()
-			}
-		}
 		c.appendAttempts = nil
 		c.mu.Unlock()
 	})

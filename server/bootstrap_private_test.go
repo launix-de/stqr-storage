@@ -9,7 +9,21 @@ import (
 	"testing"
 
 	"github.com/launix-de/stqr-storage/client"
+	"gopkg.in/yaml.v3"
 )
+
+func TestReleasedBootstrapPasswordIsDiscardedOnYAMLLoad(t *testing.T) {
+	var admin BootstrapAdmin
+	if err := yaml.Unmarshal([]byte("username: admin\npassword: old-secret\n"), &admin); err != nil {
+		t.Fatal(err)
+	}
+	if admin.Username != "admin" || admin.Password != "" {
+		t.Fatal("released bootstrap password was retained")
+	}
+	if err := yaml.Unmarshal([]byte("username: admin\nunknown: value\n"), &admin); err == nil {
+		t.Fatal("unknown bootstrap field was accepted")
+	}
+}
 
 func TestInitialAdminCredentialNeverStoredPrivate(t *testing.T) {
 	s, err := openTransportTestNode(Options{ConfigPath: filepath.Join(t.TempDir(), "node.yaml"), values: map[string]string{"system-volume-bytes": "262144"}})

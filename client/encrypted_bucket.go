@@ -12,7 +12,6 @@ import (
 	"errors"
 	"io"
 	"math"
-	"os"
 	"sync"
 )
 
@@ -373,6 +372,7 @@ type encryptedReadSeeker struct {
 	nonceSeed    [32]byte
 	position     int64
 	frameIndex   uint64
+	frameBase    uint64
 	frame        []byte
 	frameCached  bool
 }
@@ -429,7 +429,7 @@ func (r *encryptedReadSeeker) loadFrame(index uint64) error {
 	mac.Write(indexBytes[:])
 	var nonce [12]byte
 	copy(nonce[:], mac.Sum(nil))
-	frame, err := encryptObjectBlockWithNonce(r.key, r.id, index, cleartext, nonce)
+	frame, err := encryptObjectBlockWithNonce(r.key, r.id, r.frameBase+index, cleartext, nonce)
 	clear(cleartext)
 	if err != nil {
 		return err
@@ -649,9 +649,11 @@ type encryptedAppendAttempt struct {
 	opcode       uint16
 	offset       uint64
 	payload      []byte
-	stream       *os.File
 	streamMu     *sync.Mutex
 	streamLength uint64
+	streamPrefix []byte
+	streamIndex  uint64
+	streamSeed   [32]byte
 	appendBytes  uint64
 	options      MutationOptions
 	start        uint64
@@ -664,9 +666,6 @@ func (c *Client) rememberAppendAttempt(id RequestID, attempt encryptedAppendAtte
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed {
-		if attempt.stream != nil {
-			attempt.stream.Close()
-		}
 		return
 	}
 	if c.appendAttempts == nil {
@@ -675,7 +674,7 @@ func (c *Client) rememberAppendAttempt(id RequestID, attempt encryptedAppendAtte
 	c.appendAttempts[id] = attempt
 }
 
-func (c *Client) replayAppendAttempt(ctx context.Context, id RequestID, attempt encryptedAppendAttempt) (AppendResult, error) {
+func (c *Client) replayAppendAttempt(ctx context.Context, id RequestID, attempt encryptedAppendAttempt, src io.Reader) (AppendResult, error) {
 	if attempt.complete {
 		return attempt.result, nil
 	}
@@ -702,11 +701,20 @@ func (c *Client) replayAppendAttempt(ctx context.Context, id RequestID, attempt 
 	attempt.options.RequestID = id
 	var source io.Reader = bytes.NewReader(attempt.payload)
 	length := uint64(len(attempt.payload))
-	if attempt.stream != nil {
-		if _, err := attempt.stream.Seek(0, io.SeekStart); err != nil {
+	if attempt.streamMu != nil {
+		key, encrypted := c.encryptedKey()
+		if !encrypted {
+			return AppendResult{}, ErrPrecondition
+		}
+		reader, digest, err := newEncryptedAppendReader(key, attempt.object, attempt.streamIndex, attempt.streamPrefix, src, attempt.appendBytes)
+		if err != nil {
 			return AppendResult{}, err
 		}
-		source, length = attempt.stream, attempt.streamLength
+		if digest != attempt.digest || reader.cipherLength != attempt.streamLength {
+			return AppendResult{}, ErrPrecondition
+		}
+		reader.nonceSeed = attempt.streamSeed
+		source, length = reader, attempt.streamLength
 	}
 	result, err := c.writePayload(ctx, attempt.opcode, attempt.object, attempt.offset, source, length, attempt.options)
 	if err != nil {
@@ -714,9 +722,6 @@ func (c *Client) replayAppendAttempt(ctx context.Context, id RequestID, attempt 
 	}
 	result.Length, result.PayloadDigest = attempt.length, nil
 	out := AppendResult{ObjectInfo: result.ObjectInfo, StartOffset: attempt.start}
-	if attempt.stream != nil {
-		attempt.stream.Close()
-	}
 	c.rememberAppendAttempt(id, encryptedAppendAttempt{object: attempt.object, digest: attempt.digest, complete: true, result: out})
 	return out, nil
 }
@@ -734,7 +739,7 @@ func (c *Client) encryptedAppend(ctx context.Context, key [32]byte, id ObjectID,
 		if attempt.object != id || attempt.digest != digest {
 			return AppendResult{}, ErrPrecondition
 		}
-		return c.replayAppendAttempt(ctx, opt.RequestID, attempt)
+		return c.replayAppendAttempt(ctx, opt.RequestID, attempt, nil)
 	}
 	if opt.Compare != nil {
 		return c.encryptedAppendWithCompare(ctx, key, id, data, opt, callerID)
@@ -832,57 +837,103 @@ func encryptBlocksFrom(key [32]byte, id ObjectID, index uint64, cleartext []byte
 	return result, nil
 }
 
-// stageEncryptedAppend fixes the exact wire payload before the first send.
-// Its temporary file is unlinked immediately, so only this process can read
-// it; an unknown outcome keeps the open descriptor for replay with the same
-// request ID, offset, ciphertext, and preconditions.
-func stageEncryptedAppend(key [32]byte, id ObjectID, index uint64, prefix []byte, src io.Reader, length uint64) (*os.File, uint64, [32]byte, error) {
+// appendPlainSeeker presents a partial final frame followed by a seekable
+// source as one plaintext stream without copying the entire append into RAM.
+type appendPlainSeeker struct {
+	prefix []byte
+	source io.ReadSeeker
+	base   int64
+	length int64
+	pos    int64
+}
+
+func (r *appendPlainSeeker) Read(p []byte) (int, error) {
+	if r.pos >= r.length {
+		return 0, io.EOF
+	}
+	if int64(len(p)) > r.length-r.pos {
+		p = p[:r.length-r.pos]
+	}
+	n := 0
+	if r.pos < int64(len(r.prefix)) {
+		n = copy(p, r.prefix[r.pos:])
+		r.pos += int64(n)
+	}
+	if n == len(p) {
+		return n, nil
+	}
+	if _, err := r.source.Seek(r.base+r.pos-int64(len(r.prefix)), io.SeekStart); err != nil {
+		return n, err
+	}
+	m, err := r.source.Read(p[n:])
+	r.pos += int64(m)
+	return n + m, err
+}
+
+func (r *appendPlainSeeker) Seek(offset int64, whence int) (int64, error) {
+	var pos int64
+	switch whence {
+	case io.SeekStart:
+		pos = offset
+	case io.SeekCurrent:
+		pos = r.pos + offset
+	case io.SeekEnd:
+		pos = r.length + offset
+	default:
+		return 0, ErrRange
+	}
+	if pos < 0 || pos > r.length {
+		return 0, ErrRange
+	}
+	r.pos = pos
+	return pos, nil
+}
+
+// newEncryptedAppendReader hashes the caller's bytes and fixes the frame
+// layout. Reusing its nonce seed produces identical ciphertext on a retry.
+func newEncryptedAppendReader(key [32]byte, id ObjectID, index uint64, prefix []byte, src io.Reader, length uint64) (*encryptedReadSeeker, [32]byte, error) {
 	var digest [32]byte
-	if length > math.MaxInt64 || length > ^uint64(0)-uint64(len(prefix)) {
-		return nil, 0, digest, ErrRange
+	seeker, ok := src.(io.ReadSeeker)
+	if !ok || length > math.MaxInt64-uint64(len(prefix)) {
+		return nil, digest, ErrTooLarge
 	}
-	file, err := os.CreateTemp("", "stqr-encrypted-append-*")
+	base, err := seeker.Seek(0, io.SeekCurrent)
+	if err != nil || base < 0 || uint64(base) > math.MaxInt64-length {
+		return nil, digest, ErrRange
+	}
+	digest, err = hashAppendSource(seeker, length)
 	if err != nil {
-		return nil, 0, digest, err
+		return nil, digest, err
 	}
-	if err := os.Remove(file.Name()); err != nil {
-		file.Close()
-		return nil, 0, digest, err
+	plain := &appendPlainSeeker{prefix: prefix, source: seeker, base: base, length: int64(length) + int64(len(prefix))}
+	reader, err := newEncryptedReadSeeker(plain, uint64(plain.length), key, id)
+	if err != nil {
+		return nil, digest, err
 	}
-	keep := false
-	defer func() {
-		if !keep {
-			file.Close()
-		}
-	}()
+	// The stream begins at the object's frame index, not at frame zero.
+	reader.frameBase = index
+	return reader, digest, nil
+}
+
+func hashAppendSource(src io.Reader, length uint64) ([32]byte, error) {
+	var digest [32]byte
+	seeker, ok := src.(io.ReadSeeker)
+	if !ok || length > math.MaxInt64 {
+		return digest, ErrTooLarge
+	}
+	base, err := seeker.Seek(0, io.SeekCurrent)
+	if err != nil || base < 0 || uint64(base) > math.MaxInt64-length {
+		return digest, ErrRange
+	}
 	hash := sha256.New()
-	plain := io.MultiReader(bytes.NewReader(prefix), io.TeeReader(io.LimitReader(src, int64(length)), hash))
-	remaining := uint64(len(prefix)) + length
-	var cipherLength uint64
-	for remaining > 0 {
-		n := min(remaining, uint64(encryptedBlockSize))
-		block := make([]byte, n)
-		if _, err := io.ReadFull(plain, block); err != nil {
-			return nil, 0, digest, err
-		}
-		frame, err := encryptObjectBlock(key, id, index, block)
-		clear(block)
-		if err != nil {
-			return nil, 0, digest, err
-		}
-		if _, err := file.Write(frame); err != nil {
-			return nil, 0, digest, err
-		}
-		cipherLength += uint64(len(frame))
-		remaining -= n
-		index++
+	if _, err := io.CopyN(hash, seeker, int64(length)); err != nil {
+		return digest, err
 	}
-	if _, err := file.Seek(0, io.SeekStart); err != nil {
-		return nil, 0, digest, err
+	if _, err := seeker.Seek(base, io.SeekStart); err != nil {
+		return digest, err
 	}
 	copy(digest[:], hash.Sum(nil))
-	keep = true
-	return file, cipherLength, digest, nil
+	return digest, nil
 }
 
 func (c *Client) encryptedAppendStream(ctx context.Context, key [32]byte, id ObjectID, src io.Reader, length uint64, opt AppendOptions) (AppendResult, error) {
@@ -894,7 +945,16 @@ func (c *Client) encryptedAppendStream(ctx context.Context, key [32]byte, id Obj
 			if attempt.object != id || attempt.appendBytes != length {
 				return AppendResult{}, ErrPrecondition
 			}
-			return c.replayAppendAttempt(ctx, opt.RequestID, attempt)
+			if attempt.complete {
+				digest, err := hashAppendSource(src, length)
+				if err != nil {
+					return AppendResult{}, err
+				}
+				if digest != attempt.digest {
+					return AppendResult{}, ErrPrecondition
+				}
+			}
+			return c.replayAppendAttempt(ctx, opt.RequestID, attempt, src)
 		}
 	}
 	seeker, ok := src.(io.ReadSeeker)
@@ -975,10 +1035,11 @@ func (c *Client) encryptedAppendStream(ctx context.Context, key [32]byte, id Obj
 		if _, err := seeker.Seek(base, io.SeekStart); err != nil {
 			return AppendResult{}, err
 		}
-		file, wireLength, digest, err := stageEncryptedAppend(key, id, index, prefix, seeker, length)
+		reader, digest, err := newEncryptedAppendReader(key, id, index, prefix, seeker, length)
 		if err != nil {
 			return AppendResult{}, err
 		}
+		wireLength := reader.cipherLength
 		opcode, offset := uint16(objectPutRange), cipherOff
 		options := MutationOptions{RequestID: opt.RequestID, Accepted: opt.Accepted}
 		if !exists {
@@ -995,14 +1056,13 @@ func (c *Client) encryptedAppendStream(ctx context.Context, key [32]byte, id Obj
 				options.CompareOffset, options.Compare = cipherOff, oldFrame
 			}
 		}
-		attempt := encryptedAppendAttempt{object: id, digest: digest, stream: file, streamMu: &sync.Mutex{}, streamLength: wireLength, appendBytes: length, opcode: opcode, offset: offset, options: options, start: start, length: start + length}
-		result, err := c.writePayload(ctx, opcode, id, offset, file, wireLength, options)
+		attempt := encryptedAppendAttempt{object: id, digest: digest, streamMu: &sync.Mutex{}, streamLength: wireLength, streamPrefix: bytes.Clone(prefix), streamIndex: index, streamSeed: reader.nonceSeed, appendBytes: length, opcode: opcode, offset: offset, options: options, start: start, length: start + length}
+		result, err := c.writePayload(ctx, opcode, id, offset, reader, wireLength, options)
 		var unknown *UnknownOutcomeError
 		if errors.As(err, &unknown) {
 			c.rememberAppendAttempt(opt.RequestID, attempt)
 			return AppendResult{}, err
 		}
-		file.Close()
 		if errors.Is(err, ErrPrecondition) && opt.ExpectedLength == nil && opt.Compare == nil && !opt.Absent {
 			opt.RequestID = NewRequestID()
 			continue

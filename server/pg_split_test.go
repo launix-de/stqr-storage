@@ -55,7 +55,9 @@ func auditSplitStart(t *testing.T, g *auditSplitNet, path string, cfg *Config, s
 		t.Fatal(err)
 	}
 	if cfg.Auth.BootstrapAdmin.PublicKey != "" {
+		s.mu.Lock()
 		s.cfg.Auth.BootstrapAdmin.Password = "test-bootstrap-password"
+		s.mu.Unlock()
 	}
 	g.mu.Lock()
 	g.side[s.cfg.Node.ID] = side
