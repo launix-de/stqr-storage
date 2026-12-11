@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Shared encrypted-bucket format, version 1. This module has no server access.
+import {hmacSHA256, aesGcmEncrypt, aesGcmDecrypt} from './crypto_primitives.mjs';
 export const PLAIN_BLOCK = 4096;
 export const CIPHER_BLOCK = PLAIN_BLOCK + 28;
 const enc = new TextEncoder();
@@ -17,19 +18,14 @@ export class EncryptedBucketCodec {
   constructor(key) {
     if (!(key instanceof Uint8Array) || key.length !== 32) throw Error('Invalid bucket key');
     this.key = key.slice();
-    this.aes = globalThis.crypto.subtle.importKey('raw', this.key, 'AES-GCM', false, ['encrypt','decrypt']);
-    this.idKey = (async () => {
-      const base = await globalThis.crypto.subtle.importKey('raw', this.key, {name:'HMAC', hash:'SHA-256'}, false, ['sign']);
-      const derived = await globalThis.crypto.subtle.sign('HMAC', base, idDomain);
-      return globalThis.crypto.subtle.importKey('raw', derived, {name:'HMAC', hash:'SHA-256'}, false, ['sign']);
-    })();
+    this.idKey = hmacSHA256(this.key, idDomain);
   }
   async round(index, right) {
     const message = new Uint8Array(roundDomain.length + 1 + 16);
     message.set(roundDomain);
     message[roundDomain.length] = index;
     message.set(right, roundDomain.length + 1);
-    return new Uint8Array(await globalThis.crypto.subtle.sign('HMAC', await this.idKey, message)).subarray(0,16);
+    return hmacSHA256(this.idKey, message).subarray(0,16);
   }
   async objectID(id, decrypt = false) {
     const raw = typeof id === 'string' ? fromHex(id) : id;
@@ -57,14 +53,14 @@ export class EncryptedBucketCodec {
     if (plain.length > PLAIN_BLOCK) throw Error('Encrypted block too large');
     const frame = new Uint8Array(12);
     globalThis.crypto.getRandomValues(frame);
-    const data = new Uint8Array(await globalThis.crypto.subtle.encrypt({name:'AES-GCM',iv:frame,additionalData:this.aad(id,index),tagLength:128}, await this.aes, plain));
+    const data = aesGcmEncrypt(this.key, frame, this.aad(id,index), plain);
     const out = new Uint8Array(frame.length+data.length);
     out.set(frame); out.set(data,frame.length);
     return out;
   }
   async decryptBlock(id, index, frame) {
     if (!(frame instanceof Uint8Array) || frame.length < 28 || frame.length > CIPHER_BLOCK) throw Error('Invalid encrypted block');
-    return new Uint8Array(await globalThis.crypto.subtle.decrypt({name:'AES-GCM',iv:frame.subarray(0,12),additionalData:this.aad(id,index),tagLength:128}, await this.aes, frame.subarray(12)));
+    return aesGcmDecrypt(this.key, frame.subarray(0,12), this.aad(id,index), frame.subarray(12));
   }
   plainLength(cipherLength) {
     const n = BigInt(cipherLength);

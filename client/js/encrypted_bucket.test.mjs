@@ -49,6 +49,24 @@ test('JavaScript opens the Go AES-GCM frame vector', async () => {
   assert.equal(new TextDecoder().decode(await codec.decryptBlock(id,0n,wire)),'abc');
 });
 
+test('encrypted credentials and object frames work without crypto.subtle', async () => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'crypto');
+  const getRandomValues = globalThis.crypto.getRandomValues.bind(globalThis.crypto);
+  Object.defineProperty(globalThis, 'crypto', {configurable:true, value:{getRandomValues}});
+  try {
+    const salt=Uint8Array.from({length:16},(_,i)=>i);
+    const {credential}=await deriveCredential('http-lan-password',salt);
+    const packed=await sealForCredential(credential,key);
+    assert.deepEqual(await openCredential('http-lan-password',credential,packed),key);
+    const codec=new EncryptedBucketCodec(key);
+    const plaintext=new TextEncoder().encode('HTTP LAN encrypted payload');
+    assert.deepEqual(await codec.decryptObject(id,await codec.encryptObject(id,plaintext)),plaintext);
+  } finally {
+    if(original)Object.defineProperty(globalThis,'crypto',original);
+    else delete globalThis.crypto;
+  }
+});
+
 test('packed bucket key matches public credential and rejects wrong password', async () => {
   const salt=Uint8Array.from({length:16},(_,i)=>i);
   const {credential}=await deriveCredential('secret-password',salt);
