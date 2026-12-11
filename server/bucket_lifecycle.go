@@ -83,7 +83,8 @@ func (s *Server) bucketLifecycleOnce(id volume.ID) error {
 		return fail(503, "clone connections must materialize before physical cleanup")
 	}
 	if d.State == BucketDeleting {
-		for _, v := range b.allVolumes() {
+		volumes := s.quotaVolumes()
+		for _, v := range volumes {
 			var after *volume.Key
 			for {
 				h, err := v.Open(false)
@@ -99,13 +100,13 @@ func (s *Server) bucketLifecycleOnce(id volume.ID) error {
 					break
 				}
 				for _, r := range records {
-					if r.Key.Bucket == id && !r.Info.Deleted {
+					if r.Key.Bucket == id {
 						h, err := v.Open(true)
 						if err != nil {
 							return err
 						}
 						s.noteBucketUsagePublication(r.Key.Bucket)
-						err = h.Delete(r.Key, volume.Options{})
+						err = h.Purge(r.Key)
 						h.Close()
 						if err != nil {
 							return err
@@ -116,6 +117,13 @@ func (s *Server) bucketLifecycleOnce(id volume.ID) error {
 				after = &last
 				if s.ctx.Err() != nil {
 					return s.ctx.Err()
+				}
+			}
+		}
+		if d.ConfidentialDelete {
+			for _, v := range volumes {
+				if err := v.ScrubFreeSpace(s.ctx); err != nil {
+					return err
 				}
 			}
 		}

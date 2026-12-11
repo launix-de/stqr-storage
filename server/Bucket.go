@@ -114,16 +114,17 @@ type BucketGrant struct {
 // Version tracks policy revisions. DesiredPolicy never silently replaces Policy.
 // No credential, local volume pointer, or mutable runtime counter belongs here.
 type BucketDescription struct {
-	Schema        uint16        `json:"schema"`
-	ID            string        `json:"id"`
-	Name          string        `json:"name"`
-	Format        string        `json:"format,omitempty"`
-	Encrypted     bool          `json:"encrypted,omitempty"`
-	PrefixOwnerID string        `json:"prefix_owner_id,omitempty"`
-	State         BucketState   `json:"state"`
-	Revision      uint64        `json:"revision"`
-	Policy        BucketPolicy  `json:"policy"`
-	DesiredPolicy *BucketPolicy `json:"desired_policy,omitempty"`
+	Schema             uint16        `json:"schema"`
+	ID                 string        `json:"id"`
+	Name               string        `json:"name"`
+	Format             string        `json:"format,omitempty"`
+	Encrypted          bool          `json:"encrypted,omitempty"`
+	ConfidentialDelete bool          `json:"confidential_delete,omitempty"`
+	PrefixOwnerID      string        `json:"prefix_owner_id,omitempty"`
+	State              BucketState   `json:"state"`
+	Revision           uint64        `json:"revision"`
+	Policy             BucketPolicy  `json:"policy"`
+	DesiredPolicy      *BucketPolicy `json:"desired_policy,omitempty"`
 	// Grants is the bucket-local user sub-array. It stores stable account IDs
 	// and per-user permissions; account/password records stay in the user list.
 	Grants []BucketGrant `json:"grants"`
@@ -285,7 +286,10 @@ func validateBucketPolicy(p BucketPolicy) error {
 func normalizeBucketDescription(d BucketDescription) (BucketDescription, error) {
 	d = cloneBucketDescription(d)
 	id, err := bucketID(d.ID)
-	if err != nil || (d.Schema != 1 && d.Schema != 2 && d.Schema != 3 && d.Schema != 4) || d.Revision == 0 || len(d.Name) == 0 || len(d.Name) > 255 || !utf8.ValidString(d.Name) || strings.ContainsRune(d.Name, 0) {
+	if err != nil || (d.Schema != 1 && d.Schema != 2 && d.Schema != 3 && d.Schema != 4 && d.Schema != 5) || d.Revision == 0 || len(d.Name) == 0 || len(d.Name) > 255 || !utf8.ValidString(d.Name) || strings.ContainsRune(d.Name, 0) {
+		return d, ErrBucketInvalid
+	}
+	if d.ConfidentialDelete && (d.Schema < 5 || d.State != BucketDeleting) {
 		return d, ErrBucketInvalid
 	}
 	if d.PrefixOwnerID != "" {
@@ -488,6 +492,7 @@ func (i BucketInfo) MarshalBinary() ([]byte, error) {
 type BucketCatalog struct {
 	admin     *volume.Volume
 	onSave    func(BucketDescription)
+	onRemove  func(BucketDescription)
 	upgrading bool // startup-only enrichment of unchanged legacy storage contracts
 }
 
@@ -819,6 +824,9 @@ func (c *BucketCatalog) write(fn func(*volume.Handle) error) error {
 // Direction must never be silently dropped by a later rename/ACL/format edit.
 // Readers predating directed COW reject schema 3 before interpreting its edges.
 func bucketDescriptionSchema(d BucketDescription) uint16 {
+	if d.ConfidentialDelete {
+		return 5
+	}
 	if d.Encrypted {
 		return 4
 	}

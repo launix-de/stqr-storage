@@ -41,6 +41,47 @@ func newTestBucket(t *testing.T, name string) *Bucket {
 	}
 	return b
 }
+
+func TestCompletedBucketIDCanBeReleasedAndReused(t *testing.T) {
+	c, _ := testBucketCatalog(t)
+	if err := c.Initialize(); err != nil {
+		t.Fatal(err)
+	}
+	first := newTestBucket(t, "original")
+	saved, err := c.Save(first.Describe(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := saved.ID()
+	deleting := saved.Describe()
+	deleting.State = BucketDeleting
+	saved, err = c.Save(deleting, deleting.Revision)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.removeCompleted(id.String(), saved.Describe().Revision); !errors.Is(err, ErrBucketConflict) {
+		t.Fatal("released a bucket before cleanup", err)
+	}
+	completed := saved.Describe()
+	completed.DeletionComplete = true
+	saved, err = c.Save(completed, completed.Revision)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.removeCompleted(id.String(), saved.Describe().Revision); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Lookup(id); !errors.Is(err, ErrBucketNotFound) {
+		t.Fatal("released tombstone remained in catalog", err)
+	}
+	second, err := NewBucket(id, "replacement")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Save(second.Describe(), 0); err != nil {
+		t.Fatal("could not recreate original ID", err)
+	}
+}
 func TestBucketCatalogExplicitBootstrapAndReopen(t *testing.T) {
 	c, path := testBucketCatalog(t)
 	if _, err := c.List(); !errors.Is(err, ErrBucketCatalogMissing) {

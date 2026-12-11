@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import {finishBucketCreation} from './bucket-create.js';
+import {migrationRecord,findMigrationForBucket,saveMigration,runBucketMigration} from './bucket-migration.js';
 import {configureDialog} from './dialogs.js';
 import {ui} from './plugin-ui.js';
 import {copyText} from './clipboard.js';
@@ -54,6 +55,7 @@ export function setupBucketViews({connection,escape,toast,showView,onUsersChange
  let pageMeta={},userChoices=[],userSearchTimer,userSearchEpoch=0;
  let quotaInfo=null,quotaSteps=[],quotaEpoch=0,quotaPoll,grantRows=[],lockRetry;
  const bucketKeys=new Map();
+ let migrationRun=null;
  const keyDialog=document.createElement('dialog');keyDialog.id='bucket-key-dialog';
  keyDialog.innerHTML='<form id="bucket-key-form"><div class="dialog-heading"><h2 id="bucket-key-title">Bucket-Schlüssel</h2></div><p class="field-note">Das Passwort bleibt in diesem Browser und wird nicht an den Server gesendet.</p><label for="bucket-key-user">Bestehender Benutzer</label><select id="bucket-key-user" required></select><label for="bucket-key-password">Passwort</label><input id="bucket-key-password" type="password" autocomplete="off" required><div class="dialog-actions"><button type="button" class="secondary" id="bucket-key-cancel">Abbrechen</button><button type="submit" class="primary">Weiter</button></div></form>';
  document.body.append(keyDialog);
@@ -126,7 +128,9 @@ export function setupBucketViews({connection,escape,toast,showView,onUsersChange
  function rowHTML(b){
    const p=b.policy,system=b.id===SYSTEM,job=deletionJobs.get(b.id),pending=job?.state==='pending',failed=job?.state==='failed',busy=b.state==='deleting'||pending,locked=b.state==='locked';
    const disabled=system||busy?'disabled':'',changing=!!b.desired_policy,replication=replicationWarning(b.replication);
-return `<tr data-bucket="${b.id}"><td><div class="user-cell"><span class="bucket-avatar">▱</span><div><div class="volume-name"><button type="button" class="bucket-open" data-bucket-edit="${b.id}" ${disabled||changing?'disabled':''}>${escape(b.name)}</button>${system?'<span class="system-label">SYSTEM</span>':''}</div><div class="volume-path bucket-id"><code>${escape(b.id)}</code> <button type="button" class="row-action bucket-name-copy" data-copy-bucket-name="${b.id}" aria-label="Bucket-Name kopieren" title="Bucket-Name kopieren">Name kopieren</button></div></div></div></td><td><span class="class-badge ${p.storage_strategy}">${p.storage_strategy.toUpperCase()}</span><div class="bucket-sub">${escape(groups.find(g=>g.id===p.placement_group)?.name??'PG')} · v${p.placement_mask_version??'—'}</div><div class="bucket-sub">${p.placement_mode==='everywhere'?'Jede Node':p.redundancy.replicas+' Kopie'+(p.redundancy.replicas===1?'':'n')}</div></td><td class="bucket-format">${formatPlugins?.cell(b)??escape(b.format||'-')}</td><td>${bucketUsage(b,escape)}</td><td data-bucket-throughput="${b.id}">${bucketThroughput(statsEntries(),b.id)}</td><td>${system?'Alle Admins':(b.grants??[]).length+' User'}</td><td><span class="state-badge ${failed||replication?'failed':busy?'draining':locked?'detached':''}"><i></i>${pending?'Löschung ausstehend':failed?'Löschung fehlgeschlagen':busy?'Wird gelöscht':changing?'Wird umgestellt · PG v'+(b.desired_policy.placement_mask_version??'—'):locked?'Gesperrt':'Aktiv'}</span>${failed?'<div class="error deletion-error">'+escape(job.error)+'</div>':''}${replication?'<div class="error replication-error" data-replication-warning>'+escape(replication)+'</div>':''}</td><td><div class="row-actions bucket-actions"><button class="row-action" data-bucket-action="clone" data-id="${b.id}" ${disabled}>Kopieren</button><button class="row-action" data-bucket-action="rename" data-id="${b.id}" ${disabled}>Umbenennen</button><button class="row-action danger-action" data-bucket-action="delete" data-id="${b.id}" ${disabled}>${failed?'Erneut versuchen':'Löschen'}</button></div></td></tr>`;
+   const migration=findMigrationForBucket(b.id);
+   const migrationAction=system?'':migration?`<button class="row-action" data-bucket-action="resume-encrypt" data-id="${b.id}">Verschlüsselung fortsetzen</button>`:!b.encrypted?`<button class="row-action" data-bucket-action="encrypt" data-id="${b.id}" ${disabled}>Verschlüsseln</button>`:'';
+return `<tr data-bucket="${b.id}"><td><div class="user-cell"><span class="bucket-avatar">▱</span><div><div class="volume-name"><button type="button" class="bucket-open" data-bucket-edit="${b.id}" ${disabled||changing?'disabled':''}>${escape(b.name)}</button>${system?'<span class="system-label">SYSTEM</span>':''}</div><div class="volume-path bucket-id"><code>${escape(b.id)}</code> <button type="button" class="row-action bucket-name-copy" data-copy-bucket-name="${b.id}" aria-label="Bucket-Name kopieren" title="Bucket-Name kopieren">Name kopieren</button></div></div></div></td><td><span class="class-badge ${p.storage_strategy}">${p.storage_strategy.toUpperCase()}</span><div class="bucket-sub">${escape(groups.find(g=>g.id===p.placement_group)?.name??'PG')} · v${p.placement_mask_version??'—'}</div><div class="bucket-sub">${p.placement_mode==='everywhere'?'Jede Node':p.redundancy.replicas+' Kopie'+(p.redundancy.replicas===1?'':'n')}</div></td><td class="bucket-format">${formatPlugins?.cell(b)??escape(b.format||'-')}</td><td>${bucketUsage(b,escape)}</td><td data-bucket-throughput="${b.id}">${bucketThroughput(statsEntries(),b.id)}</td><td>${system?'Alle Admins':(b.grants??[]).length+' User'}</td><td><span class="state-badge ${failed||replication?'failed':busy?'draining':locked?'detached':''}"><i></i>${pending?'Löschung ausstehend':failed?'Löschung fehlgeschlagen':busy?'Wird gelöscht':changing?'Wird umgestellt · PG v'+(b.desired_policy.placement_mask_version??'—'):locked?'Gesperrt':'Aktiv'}</span>${failed?'<div class="error deletion-error">'+escape(job.error)+'</div>':''}${replication?'<div class="error replication-error" data-replication-warning>'+escape(replication)+'</div>':''}</td><td><div class="row-actions bucket-actions">${migrationAction}<button class="row-action" data-bucket-action="clone" data-id="${b.id}" ${disabled}>Kopieren</button><button class="row-action" data-bucket-action="rename" data-id="${b.id}" ${disabled}>Umbenennen</button><button class="row-action danger-action" data-bucket-action="delete" data-id="${b.id}" ${disabled}>${failed?'Erneut versuchen':'Löschen'}</button></div></td></tr>`;
  }
  function bindRows(){
   for(const button of $('bucket-rows').querySelectorAll('[data-format-bucket]'))button.onclick=()=>{const b=buckets.find(b=>b.id===button.dataset.formatBucket);if(b&&b.state!=='deleting')formatPlugins?.open(b)};
@@ -312,7 +316,62 @@ return `<tr data-bucket="${b.id}"><td><div class="user-cell"><span class="bucket
   }catch(e){if(access===owner)$('bucket-access-error').textContent=e.message}
   finally{if(access?.id===owner.id&&$('bucket-create-dialog').open)renderAccess()}
  }
+ async function startEncryptionMigration(bucket,resume){
+  if(migrationRun)return;
+  let record=resume?findMigrationForBucket(bucket.id):null;
+  if(resume&&!record)throw Error('Kein gespeicherter Migrationszustand gefunden.');
+  if(!record){
+   if(bucket.encrypted||bucket.state==='deleting')throw Error('Dieser Bucket kann nicht verschlüsselt werden.');
+   const grants=bucket.grants??[];
+   if(grants.some(grant=>(effectiveAccess(grant.permissions)&4)!==0&&(effectiveAccess(grant.permissions)&1)===0))
+    throw Error('Eine bestehende Freigabe erlaubt Anhängen ohne Lesen. Bitte ihre Rechte vor der Verschlüsselung anpassen.');
+   const ids=grants.map(grant=>grant.user_id),result=await userCandidates('',ids);rememberUsers(result);
+   const recipients=ids.length?ids.map(id=>users.find(user=>user.id===id)):result.choices.filter(user=>!user.disabled&&user.public_key);
+   if(!recipients.length||recipients.some(user=>!user?.public_key||user.disabled))throw Error('Für jede Freigabe wird ein aktiver Benutzer mit öffentlichem Schlüssel benötigt.');
+   let {user,password}=await askCredential(recipients,'Bucket-Verschlüsselung vorbereiten');
+   let bucketKey;
+   try{await verifyCredential(user,password);bucketKey=crypto.getRandomValues(new Uint8Array(32))}finally{password=''}
+   try{
+    const packedKeys={};
+    for(const recipient of (ids.length?recipients:[user])){
+     const packed=await sealForCredential(recipient.public_key,bucketKey);
+     packedKeys[recipient.id]=Array.from(packed,byte=>byte.toString(16).padStart(2,'0')).join('');
+    }
+    record=migrationRecord(bucket,packedKeys,user.id);
+    saveMigration(record);
+    bucketKeys.set(record.id,bucketKey);
+   }catch(error){bucketKey.fill(0);throw error}
+  }
+  const keyUserID=record.keyUser;
+  let bucketKey=bucketKeys.get(record.id);
+  if(!bucketKey){
+   const result=await userCandidates('',[keyUserID]);rememberUsers(result);
+   const user=users.find(candidate=>candidate.id===keyUserID);
+   if(!user?.public_key)throw Error('Der Benutzer für den Migrationsschlüssel ist nicht verfügbar.');
+   let {password}=await askCredential([user],'Bucket-Verschlüsselung fortsetzen');
+   try{await verifyCredential(user,password);bucketKey=await openCredential(password,user.public_key,record.packedKeys[keyUserID])}
+   finally{password=''}
+   if(bucketKey.length!==32)throw Error('Ungültiger Migrationsschlüssel.');
+  }
+  const controller=new AbortController(),admin=connection();
+  migrationRun=controller;
+  try{
+   const {Client}=await import('/assets/sdk/index.mjs');
+   await runBucketMigration(record,{admin,bucketKey,signal:controller.signal,
+    connect:(id,format,key)=>Client.connect({endpoint:location.origin,bucket:id,format,csrf:admin.csrf,routing:'gateway',bucketKey:key,signal:controller.signal}),
+    progress:message=>{if(!message.startsWith('Objekt '))toast(message)}});
+   toast(`Bucket „${record.name}“ ist verschlüsselt.`);
+  }finally{
+   bucketKey.fill(0);bucketKeys.delete(record.id);migrationRun=null;
+   await load();
+  }
+ }
  function openAction(id,kind){
+  if(kind==='encrypt'||kind==='resume-encrypt'){
+   const bucket=buckets.find(item=>item.id===id);
+   if(bucket)void startEncryptionMigration(bucket,kind==='resume-encrypt').catch(error=>toast(error.message,true));
+   return;
+  }
   const b=buckets.find(b=>b.id===id);if(!b||b.id===SYSTEM||b.state==='deleting'||deletionJobs.get(b.id)?.state==='pending')return;action={bucket:b,kind};actionRetry=kind==='delete'?deletionJobs.get(b.id)??null:null;
   const locked=b.state==='locked',title=kind==='clone'?'Bucket kopieren':kind==='rename'?'Bucket umbenennen':kind==='delete'?'Bucket löschen':locked?'Bucket entsperren':'Bucket sperren';
   $('bucket-action-title').textContent=title;$('bucket-action-submit').textContent=title;$('bucket-action-submit').classList.toggle('danger-button',kind==='delete');$('bucket-action-description').textContent=`„${b.name}“`;$('bucket-action-error').textContent='';
@@ -358,5 +417,5 @@ return `<tr data-bucket="${b.id}"><td><div class="user-cell"><span class="bucket
   }catch(e){if(seq===epoch)$('buckets-error').textContent=e.message}finally{syncingCatalog=false;if(pendingCatalog.size)void fetchNewBuckets()}
  }
  function refreshThroughput(){for(const cell of $('bucket-rows').querySelectorAll('[data-bucket-throughput]'))cell.innerHTML=bucketThroughput(statsEntries(),cell.dataset.bucketThroughput)}
- return {load,openCreate,render,refreshThroughput,syncStats,acquireKey,clear(){for(const key of bucketKeys.values())key.fill(0);bucketKeys.clear();deletionJobs.clear();epoch++;seenStats.clear();checkedCatalog.clear();pendingCatalog.clear();clearTimeout(poll);search.clear();pager.clear();pageMeta={};userSearchEpoch++;clearTimeout(userSearchTimer);userChoices=[];buckets=[];users=[];render()}};
+ return {load,openCreate,render,refreshThroughput,syncStats,acquireKey,clear(){migrationRun?.abort();for(const key of bucketKeys.values())key.fill(0);bucketKeys.clear();deletionJobs.clear();epoch++;seenStats.clear();checkedCatalog.clear();pendingCatalog.clear();clearTimeout(poll);search.clear();pager.clear();pageMeta={};userSearchEpoch++;clearTimeout(userSearchTimer);userChoices=[];buckets=[];users=[];render()}};
 }
