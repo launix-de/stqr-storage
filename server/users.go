@@ -40,6 +40,7 @@ func encodeUser(e *client.Encoder, u account) {
 	}
 	e.U8(role)
 	e.Bool(u.Disabled)
+	e.Text(u.PublicKey)
 }
 func (s *Server) executeUsers(m client.Message, p principal) ([]byte, int, error) {
 	s.opMu.Lock()
@@ -99,7 +100,7 @@ func (s *Server) executeUsers(m client.Message, p principal) ([]byte, int, error
 		defer projection()
 		size := uint64(10)
 		for _, u := range image.Users {
-			size += uint64(28 + len(u.Name))
+			size += uint64(38 + len(u.Name) + len(u.PublicKey))
 		}
 		if err := s.retainBufferedReply(ctx, nil, size+128); err != nil {
 			return nil, 0, err
@@ -258,7 +259,6 @@ func (s *Server) executeUsers(m client.Message, p principal) ([]byte, int, error
 	case client.UserSetPassword:
 		image.Users[targetIndex].PasswordHash = ""
 		image.Users[targetIndex].PublicKey = publicKey
-		image.Users[targetIndex].BootstrapPrivateKey = ""
 	case client.UserS3KeySet, client.UserS3KeyDelete:
 		{
 			u := &image.Users[targetIndex]

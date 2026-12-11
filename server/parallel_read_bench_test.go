@@ -62,12 +62,13 @@ func nativeReadBenchmarkState(b testing.TB, format string) (*client.Client, *Ser
 	if err != nil {
 		b.Fatal(err)
 	}
-	opts := Options{ConfigPath: path, manualRanges: true, values: map[string]string{"listen": ln.Addr().String(), "advertise": "http://" + ln.Addr().String()}}
+	opts := Options{ConfigPath: path, manualRanges: true, values: map[string]string{"listen": ln.Addr().String(), "advertise": "http://" + ln.Addr().String(), "bootstrap-public-key": testBootstrapPublicKey()}}
 	s, err := Open(opts)
 	if err != nil {
 		ln.Close()
 		b.Fatal(err)
 	}
+	s.cfg.Auth.BootstrapAdmin.Password = "test-bootstrap-password"
 	h := &http.Server{Handler: s.Handler()}
 	go h.Serve(ln)
 	b.Cleanup(func() { h.Close(); s.Close() })
@@ -89,7 +90,9 @@ func nativeReadBenchmarkState(b testing.TB, format string) (*client.Client, *Ser
 	if err != nil {
 		b.Fatal(err)
 	}
-	reply, status := s.dispatchAs(client.Message{Kind: client.Request, Opcode: client.BucketCreate, ID: client.NewRequestID(), Body: raw[:len(raw)-4]}, nil, principal{User: account})
+	// BUCKET_INFO ends with permissions (4), encrypted (1), and two empty
+	// credential text fields (1 byte each); CREATE accepts only the policy.
+	reply, status := s.dispatchAs(client.Message{Kind: client.Request, Opcode: client.BucketCreate, ID: client.NewRequestID(), Body: raw[:len(raw)-7]}, nil, principal{User: account})
 	if status != 201 {
 		b.Fatalf("bucket create%d %x", status, reply)
 	}

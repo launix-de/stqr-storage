@@ -90,7 +90,12 @@ func imageTestNode(t *testing.T) (config, *[]string, *imageListener) {
 	listener := &imageListener{Listener: httpServer.Listener}
 	httpServer.Listener = listener
 	path := filepath.Join(t.TempDir(), "node.yaml")
-	opts, err := server.ParseOptions([]string{"--config", path, "--listen", httpServer.Listener.Addr().String(), "--advertise", "http://" + httpServer.Listener.Addr().String(), "--system-volume-bytes", "1048576"}, io.Discard)
+	password := "image-test-bootstrap"
+	public, err := client.NewPublicCredential(password)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts, err := server.ParseOptions([]string{"--config", path, "--listen", httpServer.Listener.Addr().String(), "--advertise", "http://" + httpServer.Listener.Addr().String(), "--system-volume-bytes", "1048576", "--bootstrap-public-key", public}, io.Discard)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -136,7 +141,15 @@ func imageTestNode(t *testing.T) (config, *[]string, *imageListener) {
 	if _, err = node.AddVolume(client.NewRequestID().String(), server.AddVolumeRequest{Name: "images", Class: "hdd", SizeBytes: 128 << 20}); err != nil {
 		t.Fatal(err)
 	}
-	cfg, err := loadConfig(path)
+	credentials := filepath.Join(t.TempDir(), "credentials.json")
+	raw, err := json.Marshal(config{URI: httpServer.URL, Username: "admin", Password: password})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(credentials, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := loadConfig(credentials)
 	if err != nil {
 		t.Fatal(err)
 	}

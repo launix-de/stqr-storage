@@ -408,7 +408,7 @@ func TestStorageWarmupCancelAndUnknownUsage(t *testing.T) {
 	}
 }
 func TestStorageWarmupNewEmptyNodeReady(t *testing.T) {
-	s, err := Open(Options{ConfigPath: filepath.Join(t.TempDir(), "node.yaml"), manualRanges: true})
+	s, err := Open(Options{ConfigPath: filepath.Join(t.TempDir(), "node.yaml"), manualRanges: true, values: map[string]string{"bootstrap-public-key": testBootstrapPublicKey()}})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -47,6 +47,9 @@ const objectCAS uint16 = 0x0108
 
 func (c *Client) objectRef(e *Encoder, id ObjectID) {
 	e.ID(c.bucket)
+	if key, encrypted := c.encryptedKey(); encrypted {
+		id = encryptObjectID(key, id)
+	}
 	e.B = append(e.B, id[:]...)
 	e.U64(0)
 	e.U64(0)
@@ -84,9 +87,15 @@ func readObjectInfo(d *Decoder) ObjectInfo {
 	return o
 }
 func (c *Client) Get(ctx context.Context, id ObjectID) ([]byte, ObjectInfo, error) {
+	if key, encrypted := c.encryptedKey(); encrypted {
+		return c.encryptedGet(ctx, key, id, 0, 0, false)
+	}
 	return c.getBuffered(ctx, id, 0, 0, false)
 }
 func (c *Client) GetRange(ctx context.Context, id ObjectID, offset, length uint64) ([]byte, ObjectInfo, error) {
+	if key, encrypted := c.encryptedKey(); encrypted {
+		return c.encryptedGet(ctx, key, id, offset, length, true)
+	}
 	return c.getBuffered(ctx, id, offset, length, true)
 }
 
@@ -114,14 +123,23 @@ func (c *Client) getBuffered(ctx context.Context, id ObjectID, off, length uint6
 // bounded GetRangeTo chunks for large slow destinations (with application read
 // conditions if consistency across separate requests is required).
 func (c *Client) GetTo(ctx context.Context, id ObjectID, dst io.Writer) (ObjectInfo, error) {
+	if key, encrypted := c.encryptedKey(); encrypted {
+		return c.encryptedGetTo(ctx, key, id, 0, 0, false, nil, dst)
+	}
 	return c.getTo(ctx, id, 0, 0, false, dst)
 }
 func (c *Client) GetRangeTo(ctx context.Context, id ObjectID, off, length uint64, dst io.Writer) (ObjectInfo, error) {
+	if key, encrypted := c.encryptedKey(); encrypted {
+		return c.encryptedGetTo(ctx, key, id, off, length, true, nil, dst)
+	}
 	return c.getTo(ctx, id, off, length, true, dst)
 }
 
 // GetRangeToMatching checks application bytes/length before copying a range.
 func (c *Client) GetRangeToMatching(ctx context.Context, id ObjectID, off, length uint64, condition ReadCondition, dst io.Writer) (ObjectInfo, error) {
+	if key, encrypted := c.encryptedKey(); encrypted {
+		return c.encryptedGetTo(ctx, key, id, off, length, true, &condition, dst)
+	}
 	return c.getToChecked(ctx, id, off, length, true, dst, &condition)
 }
 func (c *Client) getTo(ctx context.Context, id ObjectID, off, length uint64, ranged bool, dst io.Writer) (ObjectInfo, error) {
@@ -215,6 +233,12 @@ func decodeTransfer(d *Decoder) (mode uint8, total uint64, digest [32]byte, inli
 	return
 }
 func (c *Client) Stat(ctx context.Context, id ObjectID) (ObjectInfo, error) {
+	if key, encrypted := c.encryptedKey(); encrypted {
+		return c.encryptedStat(ctx, key, id)
+	}
+	return c.rawStat(ctx, id)
+}
+func (c *Client) rawStat(ctx context.Context, id ObjectID) (ObjectInfo, error) {
 	if e := c.ready(ctx); e != nil {
 		return ObjectInfo{}, e
 	}
@@ -236,14 +260,23 @@ func (c *Client) Stat(ctx context.Context, id ObjectID) (ObjectInfo, error) {
 	return info, nil
 }
 func (c *Client) Put(ctx context.Context, id ObjectID, data []byte, opt PutOptions) (ObjectInfo, error) {
+	if key, encrypted := c.encryptedKey(); encrypted {
+		return c.encryptedPut(ctx, key, id, data, opt)
+	}
 	r, e := c.writePayload(ctx, objectPut, id, 0, bytes.NewReader(data), uint64(len(data)), opt)
 	return r.ObjectInfo, e
 }
 func (c *Client) PutRange(ctx context.Context, id ObjectID, off uint64, data []byte, opt PutOptions) (ObjectInfo, error) {
+	if key, encrypted := c.encryptedKey(); encrypted {
+		return c.encryptedPutRange(ctx, key, id, off, data, opt)
+	}
 	r, e := c.writePayload(ctx, objectPutRange, id, off, bytes.NewReader(data), uint64(len(data)), opt)
 	return r.ObjectInfo, e
 }
 func (c *Client) Append(ctx context.Context, id ObjectID, data []byte, opt AppendOptions) (AppendResult, error) {
+	if key, encrypted := c.encryptedKey(); encrypted {
+		return c.encryptedAppend(ctx, key, id, data, opt)
+	}
 	return c.writePayload(ctx, objectAppend, id, 0, bytes.NewReader(data), uint64(len(data)), opt)
 }
 
@@ -252,17 +285,32 @@ func (c *Client) Append(ctx context.Context, id ObjectID, data []byte, opt Appen
 // shared compatibility RAM and never spill to a temporary file. Retries reuse
 // the same request ID and regenerate wire mode for the selected owner's caps.
 func (c *Client) PutFrom(ctx context.Context, id ObjectID, src io.Reader, length uint64, opt PutOptions) (ObjectInfo, error) {
+	if key, encrypted := c.encryptedKey(); encrypted {
+		return c.encryptedPutFrom(ctx, key, id, src, length, opt)
+	}
 	r, e := c.writePayload(ctx, objectPut, id, 0, src, length, opt)
 	return r.ObjectInfo, e
 }
 func (c *Client) PutRangeFrom(ctx context.Context, id ObjectID, off uint64, src io.Reader, length uint64, opt PutOptions) (ObjectInfo, error) {
+	if key, encrypted := c.encryptedKey(); encrypted {
+		return c.encryptedPutRangeFrom(ctx, key, id, off, src, length, opt)
+	}
 	r, e := c.writePayload(ctx, objectPutRange, id, off, src, length, opt)
 	return r.ObjectInfo, e
 }
 func (c *Client) AppendFrom(ctx context.Context, id ObjectID, src io.Reader, length uint64, opt AppendOptions) (AppendResult, error) {
+	if key, encrypted := c.encryptedKey(); encrypted {
+		return c.encryptedAppendFrom(ctx, key, id, src, length, opt)
+	}
 	return c.writePayload(ctx, objectAppend, id, 0, src, length, opt)
 }
 func (c *Client) Trunc(ctx context.Context, id ObjectID, length uint64, opt TruncOptions) (ObjectInfo, error) {
+	if key, encrypted := c.encryptedKey(); encrypted {
+		return c.encryptedTrunc(ctx, key, id, length, opt)
+	}
+	return c.rawTrunc(ctx, id, length, opt)
+}
+func (c *Client) rawTrunc(ctx context.Context, id ObjectID, length uint64, opt TruncOptions) (ObjectInfo, error) {
 	if e := c.ready(ctx); e != nil {
 		return ObjectInfo{}, e
 	}
@@ -288,6 +336,12 @@ func (c *Client) Trunc(ctx context.Context, id ObjectID, length uint64, opt Trun
 	return info, nil
 }
 func (c *Client) Delete(ctx context.Context, id ObjectID, opt DeleteOptions) error {
+	if key, encrypted := c.encryptedKey(); encrypted {
+		return c.encryptedDelete(ctx, key, id, opt)
+	}
+	return c.rawDelete(ctx, id, opt)
+}
+func (c *Client) rawDelete(ctx context.Context, id ObjectID, opt DeleteOptions) error {
 	if e := c.ready(ctx); e != nil {
 		return e
 	}
@@ -307,11 +361,20 @@ func (c *Client) Delete(ctx context.Context, id ObjectID, opt DeleteOptions) err
 // CAS in range scope compares missing bytes beyond EOF as zero and grows the object on
 // success. A mismatch leaves the object unchanged; CASObject compares exact length.
 func (c *Client) CAS(ctx context.Context, id ObjectID, off uint64, expected, replacement []byte, opt CASOptions) (ObjectInfo, error) {
+	if key, encrypted := c.encryptedKey(); encrypted {
+		return c.encryptedCAS(ctx, key, id, off, expected, replacement, opt)
+	}
+	return c.rawCAS(ctx, id, off, expected, replacement, opt)
+}
+func (c *Client) rawCAS(ctx context.Context, id ObjectID, off uint64, expected, replacement []byte, opt CASOptions) (ObjectInfo, error) {
 	if e := c.ready(ctx); e != nil {
 		return ObjectInfo{}, e
 	}
-	if opt.Scope > CASObject || len(expected) > 1<<20 || len(replacement) > 1<<20 || opt.Scope == CASRange && len(expected) != len(replacement) || opt.Scope == CASObject && off != 0 || uint64(len(replacement)) > ^uint64(0)-off {
+	if opt.Scope > CASObject || opt.Scope == CASRange && len(expected) != len(replacement) || opt.Scope == CASObject && off != 0 || uint64(len(replacement)) > ^uint64(0)-off {
 		return ObjectInfo{}, ErrRange
+	}
+	if uint64(len(expected))+uint64(len(replacement)) > MaxMessage-20 {
+		return ObjectInfo{}, ErrTooLarge
 	}
 	e := Encoder{}
 	c.objectRef(&e, id)
@@ -322,6 +385,9 @@ func (c *Client) CAS(ctx context.Context, id ObjectID, off uint64, expected, rep
 	}
 	e.Blob(expected)
 	e.Blob(replacement)
+	if len(e.B) > MaxMessage-20 {
+		return ObjectInfo{}, ErrTooLarge
+	}
 	r, err := c.do(withAccepted(ctx, opt.Accepted), objectCAS, e.B, opt.RequestID, true, nil)
 	if err != nil {
 		return ObjectInfo{}, err

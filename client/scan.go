@@ -11,7 +11,9 @@ type ObjectEntry struct {
 	Length uint64
 }
 
-// ScanObjects inventories live native addresses in OID order, with READ or APPEND access.
+// ScanObjects inventories live native addresses in storage OID order, with READ or APPEND access.
+// For encrypted buckets the clear IDs are decrypted before return; their order
+// follows encrypted storage IDs and is therefore not sorted by clear ID.
 // Pagination observes current state; it is not an exclusive maintenance session.
 func (c *Client) ScanObjects(ctx context.Context, after *ObjectID, limit uint32) ([]ObjectEntry, *ObjectID, error) {
 	if limit == 0 || limit > 1000 {
@@ -24,11 +26,20 @@ func (c *Client) ScanObjects(ctx context.Context, after *ObjectID, limit uint32)
 }
 
 func (c *Client) scanObjectEntries(ctx context.Context, after *ObjectID, limit uint32, opcode uint16) ([]ObjectEntry, *ObjectID, error) {
+	key, encrypted := c.encryptedKey()
+	var wireAfter *ObjectID
+	if after != nil {
+		copyID := *after
+		if encrypted {
+			copyID = encryptObjectID(key, copyID)
+		}
+		wireAfter = &copyID
+	}
 	e := Encoder{}
 	c.objectRef(&e, ObjectID{})
-	e.Bool(after != nil)
-	if after != nil {
-		e.B = append(e.B, after[:]...)
+	e.Bool(wireAfter != nil)
+	if wireAfter != nil {
+		e.B = append(e.B, wireAfter[:]...)
 	}
 	e.U32(limit)
 	r, err := c.do(ctx, opcode, e.B, NewRequestID(), false, nil)
@@ -42,7 +53,7 @@ func (c *Client) scanObjectEntries(ctx context.Context, after *ObjectID, limit u
 		return nil, nil, ErrProtocol
 	}
 	objects := make([]ObjectEntry, 0, count)
-	previous := after
+	previous := wireAfter
 	for i := uint32(0); i < count; i++ {
 		var id ObjectID
 		copy(id[:], d.Take(32))
@@ -50,7 +61,14 @@ func (c *Client) scanObjectEntries(ctx context.Context, after *ObjectID, limit u
 		if d.Err != nil || previous != nil && bytes.Compare(id[:], previous[:]) <= 0 {
 			return nil, nil, ErrProtocol
 		}
-		objects = append(objects, ObjectEntry{ID: id, Length: length})
+		if encrypted {
+			if length, err = encryptedPlainLength(length); err != nil {
+				return nil, nil, err
+			}
+			objects = append(objects, ObjectEntry{ID: decryptObjectID(key, id), Length: length})
+		} else {
+			objects = append(objects, ObjectEntry{ID: id, Length: length})
+		}
 		copyID := id
 		previous = &copyID
 	}
@@ -59,8 +77,12 @@ func (c *Client) scanObjectEntries(ctx context.Context, after *ObjectID, limit u
 		var id ObjectID
 		copy(id[:], d.Take(32))
 		next = &id
-		if after != nil && bytes.Compare(id[:], after[:]) <= 0 || previous != nil && bytes.Compare(id[:], previous[:]) < 0 {
+		if wireAfter != nil && bytes.Compare(id[:], wireAfter[:]) <= 0 || previous != nil && bytes.Compare(id[:], previous[:]) < 0 {
 			return nil, nil, ErrProtocol
+		}
+		if encrypted {
+			clearID := decryptObjectID(key, id)
+			next = &clearID
 		}
 	}
 	if err = d.Done(); err != nil {

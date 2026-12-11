@@ -7,3 +7,6 @@ Bundled license information:
 @noble/curves/abstract/montgomery.js:
 @noble/curves/ed25519.js:
   /*! noble-curves - MIT License (c) 2022 Paul Miller (paulmillr.com) */
+
+@noble/ciphers/utils.js:
+  /*! noble-ciphers - MIT License (c) 2023 Paul Miller (paulmillr.com) */

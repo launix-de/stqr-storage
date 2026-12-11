@@ -105,7 +105,7 @@ func TestStatisticsHalfLifeConfiguration(t *testing.T) {
 		if err := os.WriteFile(path, []byte(text), 0600); err != nil {
 			t.Fatal(err)
 		}
-		cfg, err := loadConfig(path, Options{})
+		cfg, err := loadConfig(path, Options{values: map[string]string{"bootstrap-public-key": testBootstrapPublicKey()}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -133,7 +133,7 @@ func TestStatisticsHalfLifeConfiguration(t *testing.T) {
 		if err := os.WriteFile(path, []byte(text), 0600); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := loadConfig(path, Options{}); err == nil {
+		if _, err := loadConfig(path, Options{values: map[string]string{"bootstrap-public-key": testBootstrapPublicKey()}}); err == nil {
 			t.Fatal("invalid half-life accepted", text)
 		}
 	}

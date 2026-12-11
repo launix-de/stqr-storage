@@ -173,7 +173,7 @@ mutation is replayed by fence recovery and ordinary writes add no implicit sync.
 `auth.mjs` derives and signs credentials in browser JavaScript on both HTTP LAN
 and secure origins. `crypto_primitives.mjs` is a browser bundle of
 `crypto_primitives.source.mjs` with `@noble/curves@2.5.0` and
-`@noble/hashes@2.5.0`. Their MIT licenses are stored beside the bundle. To
+`@noble/hashes@2.5.0` and `@noble/ciphers@2.5.0`. Their MIT licenses are stored beside the bundle. To
 regenerate it, install those exact packages and `esbuild@0.28.2` in a temporary
 directory, copy the source file there as `src.mjs`, and run:
 

@@ -5,7 +5,10 @@ import {EndlessList,bindSearch} from './endless.js';
 import {newID} from './protocol.js';
 import {setupS3Keys} from './s3-keys.js';
 import {setupUserQuota} from './user-quota.js';
+import {deriveCredential,newPublicCredential,openCredential,parsePublicCredential,sealForCredential} from './auth.js';
 const $=id=>document.getElementById(id);
+const hexBytes=id=>Uint8Array.from(id.match(/../g),part=>parseInt(part,16));
+const hex=bytes=>Array.from(bytes,byte=>byte.toString(16).padStart(2,'0')).join('');
 export const formatUserQuota=value=>BigInt(value??0)===-1n?'Unbegrenzt':formatBytes(value??'0');
 export function setupUserViews({connection,currentUsername,escape,toast,showView,requireLogin,openBucketCreate,onUserDeleted=()=>{},statsEntries=()=>[]}){
  let users=[],createRetry,passwordRetry,selected,deleteRetry,loading=0,pageMeta={};
@@ -94,10 +97,10 @@ export function setupUserViews({connection,currentUsername,escape,toast,showView
  $('add-user').onclick=()=>{createRetry=null;$('user-add-form').reset();$('user-password').setCustomValidity('');$('user-add-error').textContent='';$('user-add-dialog').showModal();$('user-name').focus()};
  $('user-create-bucket').onchange=()=>{$('user-add-submit').textContent=$('user-create-bucket').checked?'User anlegen & weiter':'User anlegen'};
  $('user-password').addEventListener('input',()=>passwordValid($('user-password')));
- $('user-new-password').addEventListener('input',()=>passwordValid($('user-new-password')));
+ $('user-new-password').addEventListener('input',()=>{passwordRetry=null;passwordValid($('user-new-password'))});
  for(const id of ['user-add-dialog','user-password-dialog'])$(id).addEventListener('cancel',event=>{if($(id).querySelector('button[type=submit]')?.disabled)event.preventDefault()});
  $('user-add-dialog').addEventListener('close',()=>{$('user-password').value='';createRetry=null;$('user-add-submit').textContent='User anlegen'});
- $('user-password-dialog').addEventListener('close',()=>{$('user-new-password').value='';passwordRetry=null});
+ $('user-password-dialog').addEventListener('close',()=>{$('user-old-password').value='';$('user-new-password').value='';passwordRetry=null});
  $('user-add-form').addEventListener('submit',async e=>{
   e.preventDefault();if(!passwordValid($('user-password')))return;
   const name=$('user-name').value,password=$('user-password').value,bucket=$('user-create-bucket').checked,role=$('user-admin').checked?1:0,signature=JSON.stringify([name,password,role]);
@@ -114,7 +117,49 @@ export function setupUserViews({connection,currentUsername,escape,toast,showView
   catch(e){select.value=String(old);toast(e.message,true);await load()}
   finally{select.disabled=false}
  }
- function openPassword(id){selected=users.find(u=>u.id===id);passwordRetry=null;$('user-new-password').value='';$('user-new-password').setCustomValidity('');$('user-password-description').textContent=`Neues Passwort für „${selected.name}“.`;$('user-password-note').textContent=selected.name===currentUsername()?'Nach der Änderung meldest du dich mit dem neuen Passwort erneut an.':'Bestehende Verbindungen dieses Benutzers werden ungültig.';$('user-password-error').textContent='';$('user-password-dialog').showModal();$('user-new-password').focus()}
+ function openPassword(id){selected=users.find(u=>u.id===id);passwordRetry=null;$('user-old-password').value='';$('user-new-password').value='';$('user-new-password').setCustomValidity('');$('user-password-description').textContent=`Neues Passwort für „${selected.name}“.`;$('user-password-note').textContent='Bei verschlüsselten Buckets werden zuerst alle Freigabeschlüssel im Browser mit dem bisherigen und neuen Passwort neu verpackt. Danach wird das Kontopasswort geändert.';$('user-password-error').textContent='';$('user-password-dialog').showModal();$('user-new-password').focus()}
+ async function encryptedGrantsFor(userID){
+  const found=[];let after='';const seen=new Set();
+  for(;;){
+   const page=await connection().listBucketsPage(after,1000);
+   for(const bucket of page.buckets??[]){
+    if(!bucket.encrypted)continue;
+    const grant=(bucket.grants??[]).find(item=>item.user_id===userID);
+    if(grant)found.push({bucket,grant});
+   }
+   if(!page.next)return found;
+   if(seen.has(page.next))throw Error('Ungültige Bucket-Folgeseite.');
+   seen.add(page.next);after=page.next;
+  }
+ }
+ async function rewrapUserGrants(user,oldPassword,newPassword,newPublic){
+  const grants=await encryptedGrantsFor(user.id);
+  if(!grants.length)return;
+  if(!oldPassword)throw Error('Für verschlüsselte Buckets wird das bisherige Passwort benötigt.');
+  if(!user.public_key)throw Error('Öffentlicher Schlüssel des Benutzers fehlt.');
+  const old=await deriveCredential(oldPassword,parsePublicCredential(user.public_key).salt);
+  if(old.credential!==user.public_key)throw Error('Das bisherige Passwort passt nicht zum Benutzerkonto.');
+  for(const {bucket,grant} of grants){
+   let key;
+   try{key=await openCredential(oldPassword,user.public_key,grant.packed_key)}
+   catch(error){
+    // A previous attempt may already have rewrapped this grant before it was interrupted.
+    try{key=await openCredential(newPassword,newPublic,grant.packed_key)}
+    catch{throw Error(`Bucket „${bucket.name}“ kann mit keinem der beiden Passwörter geöffnet werden.`)}
+    key.fill(0);continue;
+   }
+   try{await connection().grantBucket(bucket.id,user.id,grant.permissions,newID(),hex(await sealForCredential(newPublic,key)))}
+   finally{key.fill(0)}
+  }
+  // Verify the published grants before switching the account credential.
+  // This also catches a concurrent grant added during the first catalog walk.
+  for(const {bucket,grant} of await encryptedGrantsFor(user.id)){
+   let key;
+   try{key=await openCredential(newPassword,newPublic,grant.packed_key)}
+   catch{throw Error(`Bucket „${bucket.name}“ ist noch nicht mit dem neuen Passwort erreichbar.`)}
+   key.fill(0);
+  }
+ }
  async function openOwnPassword(){
   showView('users');
   const search=$('user-search');
@@ -126,9 +171,14 @@ export function setupUserViews({connection,currentUsername,escape,toast,showView
  }
  $('user-password-form').addEventListener('submit',async e=>{
   e.preventDefault();if(!passwordValid($('user-new-password')))return;
-  const user=selected,password=$('user-new-password').value,signature=JSON.stringify([user.id,password]);
-  if(passwordRetry?.signature!==signature)passwordRetry={signature,id:newID()};e.submitter.disabled=true;$('user-password-error').textContent='';
-  try{await connection().setUserPassword(user.id,password,passwordRetry.id);$('user-password-dialog').close();if(user.name===currentUsername())requireLogin('Passwort geändert. Bitte mit dem neuen Passwort anmelden.');else toast(`Passwort für „${user.name}“ wurde geändert.`)}
+  const user=selected,password=$('user-new-password').value,oldPassword=$('user-old-password').value;
+  if(!passwordRetry)passwordRetry={id:newID()};e.submitter.disabled=true;$('user-password-error').textContent='';
+  try{
+   const publicKey=await newPublicCredential(password,hexBytes(passwordRetry.id));
+   await rewrapUserGrants(user,oldPassword,password,publicKey);
+   await connection().setUserPassword(user.id,password,passwordRetry.id);
+   $('user-password-dialog').close();if(user.name===currentUsername())requireLogin('Passwort geändert. Bitte mit dem neuen Passwort anmelden.');else toast(`Passwort für „${user.name}“ wurde geändert.`)
+  }
   catch(e){if(user.name===currentUsername()&&!e.status){$('user-password-dialog').close();requireLogin('Verbindung beendet. Bitte mit dem neuen Passwort erneut anmelden; bei unklarem Ausgang das bisherige Passwort versuchen.')}else $('user-password-error').textContent=e.message}
   finally{e.submitter.disabled=false}
  });

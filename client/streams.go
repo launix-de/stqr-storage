@@ -347,6 +347,9 @@ func (c *Client) writePayload(ctx context.Context, opcode uint16, id ObjectID, o
 	defer p.close()
 	base := append([]byte(nil), e.B...)
 	p.encode(&e)
+	if len(e.B) > MaxMessage-20 {
+		return AppendResult{}, ErrTooLarge
+	}
 	ctx = context.WithValue(ctx, payloadEncodingKey{}, func(m Message, t *objectTransport) (Message, error) {
 		trailer := t.capabilities&CapabilityDigestTrailer != 0
 		if !trailer {
@@ -356,6 +359,9 @@ func (c *Client) writePayload(ctx context.Context, opcode uint16, id ObjectID, o
 		}
 		rebuilt := Encoder{B: append([]byte(nil), base...)}
 		p.encodeFor(&rebuilt, trailer)
+		if len(rebuilt.B) > MaxMessage-20 {
+			return m, ErrTooLarge
+		}
 		m.Body = rebuilt.B
 		return m, nil
 	})

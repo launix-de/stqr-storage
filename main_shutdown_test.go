@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/server"
 	"github.com/launix-de/stqr-storage/volume"
 	"gopkg.in/yaml.v3"
@@ -37,7 +38,15 @@ func TestProcessSignalsPreserveVolumes(t *testing.T) {
 	for _, signal := range []syscall.Signal{syscall.SIGTERM, syscall.SIGINT} {
 		t.Run(signal.String(), func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "node.yaml")
-			s, err := server.Open(server.Options{ConfigPath: path})
+			public, err := client.NewPublicCredential("signal-test-bootstrap")
+			if err != nil {
+				t.Fatal(err)
+			}
+			opts, err := server.ParseOptions([]string{"--config", path, "--bootstrap-public-key", public}, io.Discard)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s, err := server.Open(opts)
 			if err != nil {
 				t.Fatal(err)
 			}

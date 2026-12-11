@@ -133,6 +133,10 @@ func (s *Server) serveS3(w http.ResponseWriter, r *http.Request) {
 		s3Error(w, 404, "NoSuchBucket", "The specified bucket does not exist")
 		return
 	}
+	if b.storageDescription().Encrypted {
+		s3Error(w, 501, "NotImplemented", "S3 access to encrypted buckets is not supported")
+		return
+	}
 	q := r.URL.Query()
 	permission := BucketRead
 	if r.Method == http.MethodPut || r.Method == http.MethodPost {

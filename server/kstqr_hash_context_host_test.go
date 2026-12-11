@@ -50,8 +50,11 @@ func TestKernelHashContextHost(t *testing.T) {
 		return source[a : a+b]
 	}
 	source := read("../kernel/kstqr/port.c")
-	lifecycle := span(source, "static struct crypto_shash *sq_sha1", "void ks_queue_fence_work(")
-	hash := span(source, "int sq_hash(unsigned bits,", "int sq_auth_sign(")
+	// Extract only the hash lifecycle. New bucket-crypto helpers share port.c,
+	// but require kernel AEAD types that this focused host shim does not model.
+	lifecycle := span(source, "static struct crypto_shash *sq_sha1", "struct sq_crypto_wait") +
+		span(source, "static void sq_hash_stop", "void ks_queue_fence_work(")
+	hash := span(source, "int sq_hash(unsigned bits,", "int sq_hmac_sha256(")
 	fixture := read("../kernel/kstqr/tests/hash_context.c")
 	prior := span(fixture, "static int baseline_sq_hash(", "static void reset(")
 	prior = strings.Replace(prior, "static int baseline_sq_hash(", "int sq_hash(", 1)

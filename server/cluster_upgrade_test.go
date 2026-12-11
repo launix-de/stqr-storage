@@ -24,7 +24,7 @@ func TestDaemonUpgradeFromDiscoveryOnlyCluster(t *testing.T) {
 			t.Fatal(err)
 		}
 		if cfg == nil {
-			value, e := loadConfig(path, Options{})
+			value, e := loadConfig(path, Options{values: map[string]string{"bootstrap-public-key": testBootstrapPublicKey()}})
 			if e != nil {
 				t.Fatal(e)
 			}

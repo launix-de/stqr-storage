@@ -28,15 +28,14 @@ func systemKey(name string) volume.Key {
 }
 
 type account struct {
-	ID                  string        `json:"id"`
-	Name                string        `json:"name"`
-	Role                string        `json:"role"`
-	Disabled            bool          `json:"disabled"`
-	PasswordHash        string        `json:"password_hash"`
-	PublicKey           string        `json:"public_key,omitempty"`
-	BootstrapPrivateKey string        `json:"bootstrap_private_key,omitempty"`
-	S3Keys              []s3AccessKey `json:"s3_keys,omitempty"`
-	PrefixQuota         int64         `json:"prefix_quota,omitempty"`
+	ID           string        `json:"id"`
+	Name         string        `json:"name"`
+	Role         string        `json:"role"`
+	Disabled     bool          `json:"disabled"`
+	PasswordHash string        `json:"password_hash"`
+	PublicKey    string        `json:"public_key,omitempty"`
+	S3Keys       []s3AccessKey `json:"s3_keys,omitempty"`
+	PrefixQuota  int64         `json:"prefix_quota,omitempty"`
 }
 type accountsImage struct {
 	Schema   int              `json:"schema"`
@@ -228,23 +227,10 @@ func (s *Server) initAccounts(allowBootstrap bool) error {
 			return errors.New("system account object missing from nonempty admin volume")
 		}
 		a := s.cfg.Auth.BootstrapAdmin
-		credential, e := client.ParsePublicCredential(a.PublicKey)
-		if e != nil {
+		if _, e := client.ParsePublicCredential(a.PublicKey); e != nil {
 			return e
 		}
-		initialPrivateKey := ""
-		if a.Password != "" {
-			private, public, err := client.DeriveCredential(a.Password, credential.Salt)
-			if err != nil {
-				return err
-			}
-			if public != a.PublicKey {
-				return errors.New("bootstrap public key does not match initial password")
-			}
-			initialPrivateKey = hex.EncodeToString(private)
-			clear(private)
-		}
-		return s.writeBlob("accounts", accountsImage{Schema: 1, Users: []account{{ID: newID(), Name: a.Username, Role: "ADMIN", PublicKey: a.PublicKey, BootstrapPrivateKey: initialPrivateKey}}})
+		return s.writeBlob("accounts", accountsImage{Schema: 1, Users: []account{{ID: newID(), Name: a.Username, Role: "ADMIN", PublicKey: a.PublicKey}}})
 	}
 	if e != nil {
 		return e

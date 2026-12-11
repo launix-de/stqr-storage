@@ -66,6 +66,10 @@ func (s *Server) servePublicS3(w http.ResponseWriter, r *http.Request) bool {
 	if err != nil {
 		return false
 	}
+	if b.storageDescription().Encrypted {
+		s3Error(w, 501, "NotImplemented", "S3 access to encrypted buckets is not supported")
+		return true
+	}
 	// Anonymous requests cannot select an application format for a bucket.
 	if b.Describe().Format != "s3" {
 		return false

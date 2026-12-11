@@ -83,7 +83,7 @@ func TestCOrderedMutationScopeNegative(t *testing.T) {
 		t.Skip("C compiler required")
 	}
 	dir := t.TempDir()
-	for _, path := range []string{"src/core.c", "src/async.c", "src/port.h", "src/posix.c", "include/stqr.h", "tests/async_state.c"} {
+	for _, path := range []string{"src/core.c", "src/encrypted.c", "src/async.c", "src/port.h", "src/posix.c", "include/stqr.h", "tests/async_state.c"} {
 		raw, e := os.ReadFile(filepath.Join("../client/c", path))
 		if e != nil {
 			t.Fatal(e)

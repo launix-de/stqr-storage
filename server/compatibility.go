@@ -69,7 +69,8 @@ var SoftwareRevision = "unknown"
 // v7 advertises owner-result PUTs for replicated CAS and APPEND.
 // v8 requires signed user challenges and public credentials, including the
 // client-signed proof for cluster join. Older nodes must be flagged for upgrade.
-const ProtocolVersion uint64 = 8
+// v9 adds encrypted bucket metadata, packed grants and encrypted BUCKET_INFO.
+const ProtocolVersion uint64 = 9
 
 type operationSemantics struct {
 	Emit uint16 `json:"emit"`

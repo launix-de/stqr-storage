@@ -63,7 +63,7 @@ export class FormatPlugins {
     }
     return this.modules.get(format);
   }
-  async initialize(bucket, { signal, initializationID, state = {} } = {}) {
+  async initialize(bucket, { signal, initializationID, state = {}, bucketKey } = {}) {
     if (!bucket.format) return;
     const generation = this.generation,
       parent = this.controller.signal;
@@ -78,7 +78,7 @@ export class FormatPlugins {
     ]);
     let client, clientPromise;
     const connect = () =>
-      (clientPromise ??= this.connect(bucket, { signal: combined }).then(
+      (clientPromise ??= this.connect(bucket, { signal: combined, bucketKey }).then(
         (value) => (client = value),
       ));
     try {

@@ -3,7 +3,7 @@
 // control channel: administrative JSON field patches are explicitly Text bodies
 // of NODE_CONFIG_GET/SET; all messages use the original STQR binary envelope.
 import {writeBucketPolicy,writeBucketQuota,parseBucketPage} from './bucket-codec.js';
-const newPublicCredential=async(...args)=>(await import('/assets/sdk/auth.mjs')).newPublicCredential(...args);
+const newPublicCredential=async(...args)=>(await import('./auth.js')).newPublicCredential(...args);
 export const OP={USER_QUOTA_GET:0x2041,USER_QUOTA_SET:0x2042,STATS_RATES:0x2040,NODE_VERSIONS:0x203a,USER_LIST_PAGE:0x2038,BUCKET_LIST_PAGE:0x2039,VOLUME_ADD_GROUPS:0x2036,VOLUME_PLACEMENT_RELEASE:0x2037,BUCKET_CREATE_PG:0x2034,BUCKET_GROUP_CAPACITY:0x2035,NODE_RECOVERY_BEGIN:0x2014,VOLUME_RECOVERY_STAGE:0x2015,VOLUME_RECOVERY_COMMIT:0x2016,VOLUME_RECOVERY_RELEASE:0x2017,FORCE_DISCONNECT:0x2013,CLUSTER_SHUTDOWN:0x2012,PG_LIST:0x2030,PG_SET:0x2031,PG_DELETE:0x2032,BUCKET_SET_PG:0x2033,NODE_DRAIN:0x2010,NODE_SHUTDOWN:0x2011,USER_S3_LIST:0x2025,USER_S3_SET:0x2026,USER_S3_DELETE:0x2027,NODE_ADMIN:0x2024,HELLO:1,PING:2,EVENT:4,STATS_GET:8,STATS_SUBSCRIBE:9,STATS_UNSUBSCRIBE:10,STATS_SNAPSHOT:11,VOLUME_ADD:0x2001,VOLUME_REMOVE:0x2002,OPERATION_STATUS:0x2019,CONFIG_GET:0x201a,CONFIG_SET:0x201b,VOLUME_CANDIDATES:0x201c,VOLUME_RESCAN:0x201d,VOLUME_CAPACITY:0x201e,VOLUME_GROW_INFO:0x201f,VOLUME_GROW:0x2020,USER_LIST:0x2021,USER_CREATE:0x200b,USER_UPDATE:0x200c,USER_SET_PASSWORD:0x200d,USER_DELETE:0x200e,BUCKET_LIST:0x2022,BUCKET_CLONE:0x2029,BUCKET_QUOTA_CAPACITY:0x2023,BUCKET_CREATE:0x2003,BUCKET_SET_POLICY:0x2004,BUCKET_SET_QUOTA:0x2005,BUCKET_RENAME:0x2006,BUCKET_LOCK:0x2007,BUCKET_DELETE:0x2008,BUCKET_GRANT:0x2009,BUCKET_REVOKE:0x200a};
 const utf8=new TextEncoder(),text=new TextDecoder('utf-8',{fatal:true});
 const storageJSON=value=>JSON.stringify(value).replace(/"(version|cache_bytes_budget)":"(\d+)"/g,(_,key,n)=>{if(BigInt(n)>0xffffffffffffffffn)throw Error('u64 overflow');return `"${key}":${n}`});
@@ -161,7 +161,7 @@ export class NodeConnection{
  deletePlacementGroup(group,expected,id){return this.request(OP.PG_DELETE,new Writer().u16(1).id(group).u64(expected).bytes(),id)}
  setBucketPlacementGroup(bucket,expected,group,id,limits,copies){const w=new Writer().u16(copies!==undefined?3:limits?2:1).id(bucket).u64(expected).bool(!!group);if(group)w.id(group);if(limits)writeLimits(w,limits);if(copies!==undefined)w.u16(copies);return this.request(OP.BUCKET_SET_PG,w.bytes(),id)}
  listBuckets(after='',limit=100){return this.request(OP.BUCKET_LIST,new Writer().text(after).u32(limit).bytes())}
- createBucket(bucket,id){if(bucket.policy.placement_group){const copies=bucket.policy.replica_override??0,w=writeLimits(new Writer().u16(copies?2:1).id(bucket.id).text(bucket.name).id(bucket.policy.placement_group),bucket.policy.limits);if(copies)w.u16(copies);return this.request(OP.BUCKET_CREATE_PG,w.bytes(),id);}return this.request(OP.BUCKET_CREATE,writeBucketPolicy(new Writer(),bucket).bytes(),id)}
+ createBucket(bucket,id){if(bucket.policy.placement_group){const copies=bucket.policy.replica_override??0,w=writeLimits(new Writer().u16(copies?2:1).id(bucket.id).text(bucket.name).id(bucket.policy.placement_group),bucket.policy.limits);if(copies)w.u16(copies);if(bucket.encrypted)w.bool(true);return this.request(OP.BUCKET_CREATE_PG,w.bytes(),id);}const w=writeBucketPolicy(new Writer(),bucket);if(bucket.encrypted)w.bool(true);return this.request(OP.BUCKET_CREATE,w.bytes(),id)}
  setBucketPolicy(bucket,expected,id){return this.request(OP.BUCKET_SET_POLICY,writeBucketPolicy(new Writer(),bucket).u64(expected).bytes(),id)}
  setBucketQuota(bucket,expected,id){return this.request(OP.BUCKET_SET_QUOTA,writeBucketQuota(new Writer(),bucket,expected).bytes(),id)}
  cloneBucket(source,destination,id){return this.request(OP.BUCKET_CLONE,new Writer().id(source).id(destination).bytes(),id)}
@@ -170,7 +170,7 @@ export class NodeConnection{
  // Bound destructive RPCs while independent list/statistics requests remain usable.
  queueDeletion(op,body,id){const job=(this.deletions??Promise.resolve()).then(()=>this.request(op,body,id));this.deletions=job.catch(()=>{});return job}
  deleteBucket(bucket,id,deleteUsers=false){return this.queueDeletion(OP.BUCKET_DELETE,new Writer().id(bucket).bool(deleteUsers).bytes(),id)}
- grantBucket(bucket,user,permissions,id){return this.request(OP.BUCKET_GRANT,new Writer().id(bucket).id(user).u32(permissions).bytes(),id)}
+ grantBucket(bucket,user,permissions,id,packedKey=''){const w=new Writer().id(bucket).id(user).u32(permissions);if(packedKey)w.text(packedKey);return this.request(OP.BUCKET_GRANT,w.bytes(),id)}
  revokeBucket(bucket,user,id){return this.request(OP.BUCKET_REVOKE,new Writer().id(bucket).id(user).bytes(),id)}
 
  getUserQuota(user){return this.request(OP.USER_QUOTA_GET,new Writer().id(user).bytes())}

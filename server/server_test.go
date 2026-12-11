@@ -26,9 +26,28 @@ import (
 
 // These fixtures preserve isolated single-node/transport behavior. Production
 // daemon integration tests call Open directly with full control enabled.
+func testBootstrapPublicKey() string {
+	_, public, err := client.DeriveCredential("test-bootstrap-password", [16]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16})
+	if err != nil {
+		panic(err)
+	}
+	return public
+}
 func openTransportTestNode(opts Options) (*Server, error) {
 	opts.transportOnly = true
-	return Open(opts)
+	if opts.values == nil {
+		opts.values = make(map[string]string)
+	}
+	if opts.values["bootstrap-public-key"] == "" {
+		opts.values["bootstrap-public-key"] = testBootstrapPublicKey()
+	}
+	s, err := Open(opts)
+	if err == nil {
+		// Tests retain this local input for existing client fixtures. Production
+		// configuration neither parses nor stores the password.
+		s.cfg.Auth.BootstrapAdmin.Password = "test-bootstrap-password"
+	}
+	return s, err
 }
 
 func testServer(t *testing.T) *Server {
@@ -126,6 +145,7 @@ func TestFlagsAndJoinNeverForkExistingCluster(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
+	o.values["bootstrap-public-key"] = testBootstrapPublicKey()
 	c, e := loadConfig(filepath.Join(t.TempDir(), "custom.yaml"), o)
 	if e != nil || c.Node.Listen != "127.0.0.1:7520" || c.RAMBytes != 1048576 || len(c.AllowSubnets) != 2 {
 		t.Fatalf("flags: %+v %v", c, e)

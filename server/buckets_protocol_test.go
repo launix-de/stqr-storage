@@ -3,7 +3,6 @@ package server
 
 import (
 	"bytes"
-	"encoding/binary"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -82,7 +81,21 @@ func assertBucketWire(t *testing.T, result []byte, id volume.ID, name string, pe
 	if d.ID() != client.ID(id) || d.U64() != 1 || d.Text() != name || d.U8() != state {
 		t.Fatal("wrong bucket identity/version/state")
 	}
-	if len(result) < 4 || binary.LittleEndian.Uint32(result[len(result)-4:]) != uint32(permissions) {
+	d.U8()
+	d.U8()
+	d.U8()
+	d.U16()
+	d.U16()
+	d.U16()
+	d.Bool()
+	d.U16()
+	d.U64()
+	d.U8()
+	d.U64()
+	d.Bool()
+	d.U64()
+	d.U32()
+	if d.U32() != uint32(permissions) || d.Bool() || d.Text() != "" || d.Text() != "" || d.Done() != nil {
 		t.Fatal("wrong effective permissions")
 	}
 }

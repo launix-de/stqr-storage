@@ -14,7 +14,7 @@ static void observe(void *arg, const stqr_update *update) {
     struct observer *o = arg;
     if (!update) { o->lost++; return; }
     o->changes++; o->last = *update;
-    if (update->size <= sizeof(o->data)) memcpy(o->data, update->data, update->size);
+    if (update->size && update->size <= sizeof(o->data)) memcpy(o->data, update->data, update->size);
 }
 static void wait_change(stqr_client *c, struct observer *o, unsigned count) {
     for (unsigned j = 0; j < 30 && o->changes < count; j++) CHECK(stqr_poll(c, 100) >= 0);
@@ -81,6 +81,197 @@ int main(void) {
         stqr_free(data);stqr_close(c);puts("named connection canonicalization and reconnect passed");return 0;
     }
     CHECK(!stqr_dial(&c, url, getenv("STQR_TEST_USER"), getenv("STQR_TEST_PASSWORD"), bucket,"fs", 3000));
+    if (mode && !strcmp(mode,"encrypted-append-lost")) {
+        stqr_u64 start=0;
+        o=fresh();CHECK(!stqr_put(c,id,"head",4,&o,&info));
+        o=fresh();
+        CHECK(stqr_append(c,id,"tail",4,&o,&info,&start)==-EINPROGRESS);
+        CHECK(stqr_append(c,id,"tail",4,&o,&info,&start)==-ESTALE);
+        {
+            struct async_result result={0};
+            CHECK(stqr_append_async(c,id,"tail",4,&o,&start,async_completed,&result)==-ESTALE);
+        }
+        CHECK(!stqr_reconnect(c));
+        CHECK(!stqr_get(c,id,&data,&n,&info));
+        CHECK(n==8 && !memcmp(data,"headtail",8));stqr_free(data);data=NULL;
+        CHECK(stqr_append(c,id,"tail",4,&o,&info,&start)==-ESTALE);
+        stqr_close(c);puts("encrypted append lost-response replay rejected");return 0;
+    }
+    if (mode && !strcmp(mode,"encrypted")) {
+        unsigned char payload[65536 + 73];
+        for (size_t i = 0; i < sizeof(payload); i++) payload[i] = (unsigned char)(i * 37U);
+        o = fresh();
+        CHECK(!stqr_put(c,id,payload,sizeof(payload),&o,&info));
+        CHECK(info.length == sizeof(payload));
+        CHECK(!stqr_get(c,id,&data,&n,&info));
+        CHECK(n == sizeof(payload) && !memcmp(data,payload,n));
+        stqr_free(data); data = NULL;
+        {
+            unsigned char aligned[4096];memset(aligned,0x5c,sizeof(aligned));
+            o=fresh();o.has_length=1;o.length=sizeof(payload);
+            CHECK(!stqr_put_range(c,id,4096,aligned,sizeof(aligned),&o,&info));
+            CHECK(info.length==sizeof(payload));memcpy(payload+4096,aligned,sizeof(aligned));
+            memset(aligned,0x6d,sizeof(aligned));
+            struct async_result result={0};
+            o=fresh();o.has_length=1;o.length=sizeof(payload);
+            CHECK(!stqr_put_range_result_async(c,id,8192,aligned,sizeof(aligned),&o,async_completed,&result));
+            async_wait(c,&result,1);CHECK(!result.error);
+            memcpy(payload+8192,aligned,sizeof(aligned));
+        }
+        CHECK(!stqr_get_range(c,id,65530,20,&data,&n,&info));
+        CHECK(n == 20 && !memcmp(data,payload + 65530,n));
+        stqr_free(data); data = NULL;
+        o=fresh();o.has_length=1;o.length=sizeof(payload);
+        o.has_compare=1;o.compare_offset=0;o.compare=payload;o.compare_size=4;
+        CHECK(!stqr_put(c,id,payload,sizeof(payload),&o,&info));
+        {
+            struct async_result result={0};unsigned char compare[4];
+            memcpy(compare,payload,4);
+            o=fresh();o.has_length=1;o.length=sizeof(payload);
+            o.has_compare=1;o.compare_offset=0;o.compare=compare;o.compare_size=4;
+            CHECK(!stqr_put_result_async(c,id,payload,sizeof(payload),&o,async_completed,&result));
+            memset(compare,0,sizeof(compare));
+            async_wait(c,&result,1);CHECK(!result.error);
+        }
+        {
+            stqr_id sid;stqr_u64 cursor;struct observer events={0};
+            CHECK(!stqr_request_id(&sid));
+            CHECK(!stqr_subscribe(c,id,sid,1,65530,20,NULL,&data,&n,&info,&cursor));
+            CHECK(n==20 && !memcmp(data,payload+65530,n) && info.length==sizeof(payload));
+            stqr_free(data);data=NULL;
+            stqr_set_update_handler(c,observe,&events);
+            o=fresh();CHECK(!stqr_put_range(c,id,65535,"ABCD",4,&o,&info));
+            memcpy(payload+65535,"ABCD",4);
+            wait_change(c,&events,1);
+            CHECK(events.last.change==STQR_UPDATE_RESYNC && events.last.size==0);
+            stqr_set_update_handler(c,NULL,NULL);
+            CHECK(!stqr_unsubscribe(c,sid));
+        }
+        {
+            stqr_id sid;stqr_u64 cursor=0;struct async_result result={0};
+            CHECK(!stqr_request_id(&sid));
+            CHECK(!stqr_subscribe_async(c,id,sid,&cursor,async_completed,&result));
+            async_wait(c,&result,1);
+            CHECK(!result.error && cursor && result.size==sizeof(payload));
+            CHECK(!memcmp(result.data,payload,result.size));stqr_free(result.data);
+            CHECK(!stqr_unsubscribe(c,sid));
+        }
+        {
+            stqr_id sid;stqr_u64 cursor=0;struct async_result result={0};
+            struct observer events={0};
+            CHECK(!stqr_request_id(&sid));
+            CHECK(!stqr_invalidate_async(c,id,sid,1,65530,20,NULL,&cursor,async_completed,&result));
+            async_wait(c,&result,1);
+            CHECK(!result.error && cursor && result.size==20);
+            CHECK(!memcmp(result.data,payload+65530,20));stqr_free(result.data);
+            stqr_set_update_handler(c,observe,&events);
+            o=fresh();CHECK(!stqr_put_range(c,id,65535,"ABCD",4,&o,&info));
+            wait_change(c,&events,1);
+            CHECK(events.last.change==STQR_UPDATE_INVALIDATED && events.last.size==0);
+            stqr_set_update_handler(c,NULL,NULL);
+        }
+        CHECK(!stqr_stat(c,id,&info) && info.length == sizeof(payload));
+        o = fresh();
+        CHECK(!stqr_cas(c,id,0,65535,payload + 65535,4,"ABCD",4,&o,&info));
+        memcpy(payload + 65535,"ABCD",4);
+        CHECK(info.length == sizeof(payload));
+        CHECK(!stqr_get_range(c,id,65530,20,&data,&n,&info));
+        CHECK(n == 20 && !memcmp(data,payload + 65530,n));
+        stqr_free(data); data = NULL;
+        {
+            struct async_result result = {0};
+            o = fresh();
+            CHECK(!stqr_cas_async(c,id,0,65535,"ABCD",4,"WXYZ",4,&o,async_completed,&result));
+            async_wait(c,&result,1);
+            CHECK(!result.error);
+            memcpy(payload + 65535,"WXYZ",4);
+        }
+        {
+            struct async_result result = {0};
+            o = fresh();
+            CHECK(!stqr_put_range_result_async(c,id,65534,"123456",6,&o,async_completed,&result));
+            async_wait(c,&result,1);
+            CHECK(!result.error);
+            memcpy(payload + 65534,"123456",6);
+        }
+        CHECK(!stqr_reconnect(c));
+        CHECK(!stqr_get(c,id,&data,&n,&info));
+        CHECK(n == sizeof(payload) && !memcmp(data,payload,n));
+        stqr_free(data); data = NULL;
+        {
+            struct async_result result = {0}; stqr_u64 appended_at = 0;
+            o = fresh();
+            CHECK(!stqr_append_async(c,id,"tail",4,&o,&appended_at,async_completed,&result));
+            async_wait(c,&result,1);
+            CHECK(!result.error && appended_at == sizeof(payload));
+            CHECK(!stqr_get_range(c,id,appended_at,4,&data,&n,&info));
+            CHECK(n == 4 && !memcmp(data,"tail",4));
+            stqr_free(data); data = NULL;
+        }
+        {
+            struct async_result result = {0};
+            o = fresh();
+            CHECK(!stqr_trunc_async(c,id,65538,&o,async_completed,&result));
+            async_wait(c,&result,1);
+            CHECK(!result.error);
+            CHECK(!stqr_get(c,id,&data,&n,&info));
+            CHECK(n == 65538 && !memcmp(data,payload,n));
+            stqr_free(data); data = NULL;
+        }
+        o = fresh();CHECK(!stqr_put_range(c,id,65535,"qrst",4,&o,&info));
+        memcpy(payload + 65535,"qrst",4);
+        o = fresh();CHECK(!stqr_append(c,id,"more",4,&o,&info,&offset));
+        CHECK(offset == 65539 && info.length == 65543);
+        o = fresh();CHECK(!stqr_trunc(c,id,65536,&o,&info));
+        CHECK(info.length == 65536);
+        CHECK(!stqr_get_range(c,id,65530,6,&data,&n,&info));
+        CHECK(n == 6 && !memcmp(data,payload + 65530,n));stqr_free(data);data=NULL;
+        {
+            stqr_object_id large_id = id;
+            size_t large_n = (2U << 20) + 100, range_n = 1U << 20;
+            unsigned char *large = malloc(large_n), *old = malloc(range_n), *next = malloc(range_n);
+            CHECK(large && old && next);
+            large_id.bytes[0] ^= 0x5a;
+            memset(large,0x31,large_n);memset(old,0x31,range_n);memset(next,0x72,range_n);
+            o = fresh();CHECK(!stqr_put(c,large_id,large,large_n,&o,&info));
+            o = fresh();CHECK(!stqr_cas(c,large_id,0,65530,old,range_n,next,range_n,&o,&info));
+            CHECK(info.length == large_n);
+            CHECK(!stqr_get_range(c,large_id,65530,range_n,&data,&n,&info));
+            CHECK(n == range_n && !memcmp(data,next,n));stqr_free(data);data=NULL;
+            {
+                struct async_result result={0};
+                o=fresh();CHECK(!stqr_trunc_async(c,large_id,3U<<20,&o,async_completed,&result));
+                async_wait(c,&result,1);CHECK(!result.error);
+                CHECK(!stqr_stat(c,large_id,&info) && info.length==(3U<<20));
+                CHECK(!stqr_get_range(c,large_id,(3U<<20)-8,8,&data,&n,&info));
+                CHECK(n==8);for(size_t j=0;j<n;j++)CHECK(((unsigned char *)data)[j]==0);
+                stqr_free(data);data=NULL;
+            }
+            o=fresh();CHECK(!stqr_trunc(c,large_id,(2U<<20)+17,&o,&info));
+            CHECK(info.length==(2U<<20)+17);
+            o=fresh();CHECK(!stqr_trunc(c,large_id,(3U<<20)+17,&o,&info));
+            CHECK(info.length==(3U<<20)+17);
+            {
+                struct async_result result={0};
+                o=fresh();CHECK(!stqr_trunc_async(c,large_id,4093,&o,async_completed,&result));
+                async_wait(c,&result,1);CHECK(!result.error);
+                CHECK(!stqr_get(c,large_id,&data,&n,&info));
+                CHECK(n==4093);for(size_t j=0;j<n;j++)CHECK(((unsigned char *)data)[j]==0x31);
+                stqr_free(data);data=NULL;
+            }
+            {
+                struct async_result result={0};
+                o=fresh();CHECK(!stqr_trunc_async(c,large_id,3U<<20,&o,async_completed,&result));
+                async_wait(c,&result,1);CHECK(!result.error);
+                CHECK(!stqr_stat(c,large_id,&info)&&info.length==(3U<<20));
+            }
+            o = fresh();CHECK(!stqr_delete(c,large_id,&o));
+            free(large);free(old);free(next);
+        }
+        o = fresh(); { int err = stqr_delete(c,id,&o); if (err) fprintf(stderr,"encrypted DELETE: error %d HTTP %d\n",err,stqr_status(c)); CHECK(!err); }
+        CHECK(stqr_get(c,id,&data,&n,&info) == -ENOENT);
+        stqr_close(c); puts("encrypted C bucket roundtrip passed"); return 0;
+    }
     if (mode && !strcmp(mode,"subscription-discard")) {
         enum { CAP=2048, REPLACE=128 };
         stqr_id sid[CAP];stqr_u64 cursor;

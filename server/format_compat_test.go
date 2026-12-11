@@ -76,7 +76,7 @@ func TestFormatCompatibilityFixture(t *testing.T) {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	cfg, err := loadConfig(path, Options{})
+	cfg, err := loadConfig(path, Options{values: map[string]string{"bootstrap-public-key": testBootstrapPublicKey()}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -100,6 +100,9 @@ func TestFormatCompatibilityFixture(t *testing.T) {
 		t.Fatal(err)
 	}
 	username, password := cfg.Auth.BootstrapAdmin.Username, cfg.Auth.BootstrapAdmin.Password
+	if mode == "seed" {
+		password = "test-bootstrap-password"
+	}
 	if mode == "verify" {
 		// Historical checkpoints contain password hashes. Add a disposable
 		// public-key test administrator so format verification exercises the

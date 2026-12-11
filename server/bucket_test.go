@@ -175,7 +175,7 @@ func TestBucketInfoWireAndPermissions(t *testing.T) {
 	if decoder.Bool() || decoder.U16() != 0 || decoder.U64() != 0 || decoder.U8() != 0 || decoder.U64() != 0 || !decoder.Bool() || decoder.U64() != 0 || decoder.U32() != DefaultBucketPolicy().Limits.MetadataReservePPM {
 		t.Fatal("bad cache/limits profile")
 	}
-	if decoder.U32() != uint32(BucketRead|BucketWrite) || decoder.Done() != nil {
+	if decoder.U32() != uint32(BucketRead|BucketWrite) || decoder.Bool() || decoder.Text() != "" || decoder.Text() != "" || decoder.Done() != nil {
 		t.Fatal("wrong rights or trailing bytes")
 	}
 	d = b.Describe()

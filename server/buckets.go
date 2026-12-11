@@ -93,6 +93,18 @@ func (s *Server) bucketInfo(m client.Message, p principal) ([]byte, error) {
 	if s.buckets == nil {
 		return nil, fail(503, "bucket catalog unavailable")
 	}
+	packForCaller := func(info BucketInfo) BucketInfo {
+		if info.description.Encrypted {
+			info.PublicCredential = p.User.PublicKey
+			for _, grant := range info.description.Grants {
+				if grant.UserID == p.User.ID {
+					info.PackedKey = grant.PackedKey
+					break
+				}
+			}
+		}
+		return info
+	}
 	if p.connection != nil && p.connection.bucket != nil {
 		auth := p.connection
 		description := auth.bucket.storageDescription()
@@ -101,7 +113,7 @@ func (s *Server) bucketInfo(m client.Message, p principal) ([]byte, error) {
 		if auth.invalid.Load() || name != description.Name && name != description.ID {
 			return nil, ErrBucketForbidden
 		}
-		return (BucketInfo{description: description, Permissions: auth.permissions}).MarshalBinary()
+		return packForCaller(BucketInfo{description: description, Permissions: auth.permissions}).MarshalBinary()
 	}
 	bucket, err := s.BucketByName(name)
 	if err != nil {
@@ -111,7 +123,7 @@ func (s *Server) bucketInfo(m client.Message, p principal) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return info.MarshalBinary()
+	return packForCaller(info).MarshalBinary()
 }
 
 // publishBucket runs only after the description and replacement catalog synced.

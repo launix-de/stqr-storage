@@ -10,7 +10,9 @@
 #include <poll.h>
 #include <time.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <openssl/evp.h>
+#include <openssl/hmac.h>
 #include <openssl/rand.h>
 #include <openssl/crypto.h>
 struct stqr_socket { int fd; };
@@ -21,6 +23,126 @@ int sq_random(void *p, size_t n) { return n <= 0x7fffffff && RAND_bytes(p, (int)
 int sq_hash(unsigned bits, const void *p, size_t n, stqr_u8 *out) {
     unsigned len = 0;
     return EVP_Digest(p, n, out, &len, bits == 160 ? EVP_sha1() : EVP_sha256(), NULL) == 1 ? 0 : -EIO;
+}
+int sq_hmac_sha256(const void *key, size_t key_len, const void *data,
+                   size_t data_len, stqr_u8 out[32]) {
+    unsigned length = 0;
+    if (key_len > INT_MAX || data_len > INT_MAX) return -E2BIG;
+    return HMAC(EVP_sha256(), key, (int)key_len, data, data_len, out,
+                &length) && length == 32 ? 0 : -EIO;
+}
+static int sq_unhex_exact(const char *text, size_t chars, unsigned char *out) {
+    for (size_t i = 0; i < chars; i += 2) {
+        int hi = text[i] >= '0' && text[i] <= '9' ? text[i]-'0' :
+                 text[i] >= 'a' && text[i] <= 'f' ? text[i]-'a'+10 : -1;
+        int lo = text[i+1] >= '0' && text[i+1] <= '9' ? text[i+1]-'0' :
+                 text[i+1] >= 'a' && text[i+1] <= 'f' ? text[i+1]-'a'+10 : -1;
+        if (hi < 0 || lo < 0) return -EINVAL;
+        out[i/2] = (unsigned char)((hi << 4) | lo);
+    }
+    return 0;
+}
+int sq_open_bucket_key(const char *password, const char *credential,
+                       const char *packed_hex, stqr_u8 out[32]) {
+    static const char prefix[] = "stqr-pk1:";
+    static const char kdf_domain[] = "STQR public credential v1";
+    static const char seal_domain[] = "STQR sealed credential v1";
+    unsigned char salt[16], recipient[32], frame[93], material[64],
+                  derived_public[32], secret[32], prk[32], aes_key[32];
+    unsigned char kdf_salt[sizeof(kdf_domain)+16];
+    unsigned char info[sizeof(seal_domain)+64+1];
+    EVP_PKEY *private_key = NULL, *peer_key = NULL;
+    EVP_PKEY_CTX *derive = NULL;
+    EVP_CIPHER_CTX *cipher = NULL;
+    size_t n = 32;
+    unsigned hmac_len = 0;
+    int amount = 0, final_amount = 0, err = -EBADMSG;
+    if (!password || !credential || !packed_hex || !out ||
+        strncmp(credential, prefix, sizeof(prefix)-1) ||
+        strlen(credential) != sizeof(prefix)-1+32+1+64+1+64 ||
+        credential[sizeof(prefix)-1+32] != ':' ||
+        credential[sizeof(prefix)-1+32+1+64] != ':' ||
+        strlen(packed_hex) != sizeof(frame)*2 || !*password)
+        return -EINVAL;
+    if (sq_unhex_exact(credential+sizeof(prefix)-1, 32, salt) ||
+        sq_unhex_exact(credential+sizeof(prefix)-1+32+1+64+1, 64, recipient) ||
+        sq_unhex_exact(packed_hex, sizeof(frame)*2, frame) || frame[0] != 1)
+        return -EINVAL;
+    memcpy(kdf_salt, kdf_domain, sizeof(kdf_domain));
+    memcpy(kdf_salt+sizeof(kdf_domain), salt, sizeof(salt));
+    if (PKCS5_PBKDF2_HMAC(password, (int)strlen(password), kdf_salt,
+                          sizeof(kdf_salt), 200000, EVP_sha256(),
+                          sizeof(material), material) != 1) goto out;
+    private_key = EVP_PKEY_new_raw_private_key(EVP_PKEY_X25519, NULL, material+32, 32);
+    peer_key = EVP_PKEY_new_raw_public_key(EVP_PKEY_X25519, NULL, frame+1, 32);
+    if (!private_key || !peer_key || EVP_PKEY_get_raw_public_key(private_key, derived_public, &n) != 1 ||
+        n != 32 || CRYPTO_memcmp(derived_public, recipient, 32)) goto out;
+    derive = EVP_PKEY_CTX_new(private_key, NULL);
+    if (!derive || EVP_PKEY_derive_init(derive) != 1 ||
+        EVP_PKEY_derive_set_peer(derive, peer_key) != 1 ||
+        EVP_PKEY_derive(derive, secret, &n) != 1 || n != 32) goto out;
+    /* HKDF-SHA256 with empty salt: extract, then one 32-byte expand block. */
+    unsigned char zero_salt[32] = {0};
+    if (!HMAC(EVP_sha256(), zero_salt, 32, secret, 32, prk, &hmac_len) || hmac_len != 32) goto out;
+    memcpy(info, seal_domain, sizeof(seal_domain));
+    memcpy(info+sizeof(seal_domain), frame+1, 32);
+    memcpy(info+sizeof(seal_domain)+32, recipient, 32);
+    info[sizeof(info)-1] = 1;
+    if (!HMAC(EVP_sha256(), prk, 32, info, sizeof(info), aes_key, &hmac_len) || hmac_len != 32) goto out;
+    cipher = EVP_CIPHER_CTX_new();
+    if (!cipher || EVP_DecryptInit_ex(cipher, EVP_aes_256_gcm(), NULL, NULL, NULL) != 1 ||
+        EVP_CIPHER_CTX_ctrl(cipher, EVP_CTRL_GCM_SET_IVLEN, 12, NULL) != 1 ||
+        EVP_DecryptInit_ex(cipher, NULL, NULL, aes_key, frame+33) != 1 ||
+        EVP_DecryptUpdate(cipher, NULL, &amount, frame, 33) != 1 ||
+        EVP_DecryptUpdate(cipher, out, &amount, frame+45, 32) != 1 || amount != 32 ||
+        EVP_CIPHER_CTX_ctrl(cipher, EVP_CTRL_GCM_SET_TAG, 16, frame+77) != 1 ||
+        EVP_DecryptFinal_ex(cipher, out+amount, &final_amount) != 1 || final_amount != 0) {
+        OPENSSL_cleanse(out, 32);
+        goto out;
+    }
+    err = 0;
+out:
+    OPENSSL_cleanse(material, sizeof(material));
+    OPENSSL_cleanse(secret, sizeof(secret));
+    OPENSSL_cleanse(prk, sizeof(prk));
+    OPENSSL_cleanse(aes_key, sizeof(aes_key));
+    EVP_CIPHER_CTX_free(cipher);
+    EVP_PKEY_CTX_free(derive);
+    EVP_PKEY_free(peer_key);
+    EVP_PKEY_free(private_key);
+    return err;
+}
+int sq_aes256gcm(const stqr_u8 key[32], const stqr_u8 nonce[12],
+                 const void *aad, size_t aad_len, const void *input,
+                 size_t length, stqr_u8 *output, stqr_u8 tag[16], int decrypt) {
+    EVP_CIPHER_CTX *ctx = NULL;
+    int amount, final_amount, err = -EIO;
+    if (!key || !nonce || !aad || (length && (!input || !output)) ||
+        !tag || aad_len > INT_MAX || length > INT_MAX) return -EINVAL;
+    ctx = EVP_CIPHER_CTX_new();
+    if (!ctx) return -ENOMEM;
+    if (EVP_CipherInit_ex(ctx, EVP_aes_256_gcm(), NULL, NULL, NULL, !decrypt) != 1 ||
+        EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, 12, NULL) != 1 ||
+        EVP_CipherInit_ex(ctx, NULL, NULL, key, nonce, !decrypt) != 1 ||
+        EVP_CipherUpdate(ctx, NULL, &amount, aad, (int)aad_len) != 1 ||
+        (length && EVP_CipherUpdate(ctx, output, &amount, input, (int)length) != 1))
+        goto out;
+    if (!length) amount = 0;
+    if (amount != (int)length) goto out;
+    if (decrypt && EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_TAG, 16, tag) != 1)
+        goto out;
+    if (EVP_CipherFinal_ex(ctx, output ? output+amount : NULL, &final_amount) != 1 ||
+        final_amount != 0) {
+        err = decrypt ? -EBADMSG : -EIO;
+        goto out;
+    }
+    if (!decrypt && EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_GET_TAG, 16, tag) != 1)
+        goto out;
+    err = 0;
+out:
+    if (err && decrypt && output) OPENSSL_cleanse(output, length);
+    EVP_CIPHER_CTX_free(ctx);
+    return err;
 }
 int sq_auth_sign(const char *password, const stqr_u8 salt[16],
                  const void *message, size_t message_len, stqr_u8 signature[64]) {

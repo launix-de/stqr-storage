@@ -5,7 +5,7 @@
 #include <stdio.h>
 static void info_wire(struct buf *b,stqr_u64 n){number(b,n,8);number(b,0,1);number(b,0,4);put(b,(stqr_u8[16]){0},16);number(b,1,2);}
 static void entry(struct buf *b,unsigned id){stqr_u8 bytes[32]={0};bytes[0]=id;put(b,bytes,32);number(b,3,8);}
-static struct buf access_wire(stqr_client *c,unsigned rights,unsigned boolean_value){struct buf b={0};put(&b,c->bucket.bytes,16);number(&b,1,8);blob(&b,"log",3);number(&b,0,1);for(unsigned i=0;i<4;i++)number(&b,0,1);for(unsigned i=0;i<3;i++)number(&b,0,2);number(&b,0,1);number(&b,0,2);number(&b,0,8);number(&b,boolean_value,1);number(&b,0,8);number(&b,1,1);number(&b,0,8);number(&b,0,4);number(&b,rights,4);return b;}
+static struct buf access_wire(stqr_client *c,unsigned rights,unsigned boolean_value){struct buf b={0};put(&b,c->bucket.bytes,16);number(&b,1,8);blob(&b,"log",3);number(&b,0,1);for(unsigned i=0;i<3;i++)number(&b,0,1);for(unsigned i=0;i<3;i++)number(&b,0,2);number(&b,0,1);number(&b,0,2);number(&b,0,8);number(&b,0,1);number(&b,0,8);number(&b,boolean_value,1);number(&b,0,8);number(&b,0,4);number(&b,rights,4);return b;}
 static void completed(void *arg,int error,int status,void *data,size_t n,const stqr_info *info){(void)status;(void)data;(void)n;(void)info;*(int *)arg=error;}
 static void append_reply(stqr_u64 object_size,stqr_u64 result_offset,int expected){
  stqr_client c={0};struct sq_async *p=sq_alloc(sizeof(*p));struct buf b={0};stqr_u64 start=999;int error=999;stqr_id id={{1}};

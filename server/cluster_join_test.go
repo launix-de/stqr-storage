@@ -71,7 +71,12 @@ func startJoinRun(t *testing.T, volumes int) (string, Config, string, func()) {
 	}
 	address := ln.Addr().String()
 	ln.Close()
-	s, err := Open(Options{ConfigPath: path, values: map[string]string{"listen": address, "advertise": "http://" + address, "volumes-dir": filepath.Join(t.TempDir(), "data-volumes")}})
+	const testPassword = "join-admin-password"
+	_, public, err := client.DeriveCredential(testPassword, [16]byte{3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := Open(Options{ConfigPath: path, values: map[string]string{"listen": address, "advertise": "http://" + address, "volumes-dir": filepath.Join(t.TempDir(), "data-volumes"), "bootstrap-public-key": public}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -79,6 +84,7 @@ func startJoinRun(t *testing.T, volumes int) (string, Config, string, func()) {
 		addTestVolume(t, s, "prepared-"+string(rune('a'+i)), "hdd", 8<<20)
 	}
 	c := copyConfig(s.cfg)
+	c.Auth.BootstrapAdmin.Password = testPassword
 	if err = s.Close(); err != nil {
 		t.Fatal(err)
 	}

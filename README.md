@@ -82,9 +82,9 @@ for getting started.
 - **No three-node starting requirement.** One machine and one disk are a valid
   starting point. Add disks or nodes as capacity needs grow, and select disk
   replication independently through a placement group.
-- **Automatic initial setup.** The daemon generates its configuration, identity
-  and bootstrap credentials on first start. There is no configuration file to
-  assemble before you can log in and set up storage.
+- **Local initial credentials.** Generate the administrator's public credential
+  on your own machine before first start. The daemon generates its configuration
+  and identity without receiving the password or private key.
 - **Placement under your control.** Choose storage classes and placement groups
   for buckets. Capacity-driven range migration distributes data across eligible
   volumes; volume and node drains move data before hardware is removed.
@@ -219,7 +219,8 @@ kernel; no C libfuse linkage is required.
 git clone https://github.com/launix-de/stqr-storage.git
 cd stqr-storage
 make server fuse
-./stqr
+go run ./cmd/stqr-keygen
+./stqr --bootstrap-public-key 'stqr-pk1:...'
 ```
 
 Use the root Makefile for every component. `make` or `make all` builds the Linux
@@ -252,8 +253,10 @@ packaging tools; override `DEB_OUT` for another directory). `make clean` removes
 outputs while retaining packages in `dist/`. `make help` lists all targets.
 `GO`, `GOFLAGS`, `CC`, `CFLAGS` and `KDIR` can be overridden for the build.
 
-Open <http://localhost:7419>. On first start, the daemon creates `stqr.yaml`;
-the initial credentials are under `auth.bootstrap_admin`. Keep this file private.
+Enter the initial administrator password into `stqr-keygen` and use its public
+credential in the `--bootstrap-public-key` argument. Open <http://localhost:7419>.
+On first start, the daemon creates `stqr.yaml`; it contains only the public
+administrator credential. Keep the password on the client machine.
 Use the dashboard to add a data volume, create a bucket and grant a user access.
 The reserved admin volume stores accounts and bucket descriptions separately
 from your application data.
@@ -266,7 +269,7 @@ cluster accounts and policies while keeping its prepared volumes. The
 and network requirements.
 
 By default, access is restricted to loopback clients. The daemon currently
-serves plain HTTP/WebSocket, including Basic authentication. Use a protected
+serves plain HTTP/WebSocket with signed user challenges. Use a protected
 network, an SSH tunnel or a TLS reverse proxy for remote access. S3 can be exposed
 through an Apache or nginx TLS endpoint using the same HTTP server. The
 [server guide](docs/server.md) describes configuration and access controls.

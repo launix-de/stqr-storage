@@ -19,12 +19,17 @@ export async function finishBucketCreation({
     progress.created = true;
   }
   onCreated();
+  if (bucket.encrypted && owner && !progress.granted) {
+    await connection.grantBucket(bucket.id, owner, ACCESS.READ_WRITE, progress.grantID, progress.packedKey);
+    progress.granted = true;
+  }
   if (!progress.initialized) {
     if (bucket.format)
       await plugins.initialize(bucket, {
         signal,
         initializationID: progress.initializationID,
         state: progress.initializationState,
+        bucketKey: progress.bucketKey,
       });
     progress.initialized = true;
   }

@@ -26,7 +26,7 @@ func (s *Server) maintainS3(ctx context.Context, now time.Time) error {
 	}
 	admin := x.image.Users[x.admin]
 	for _, d := range s.bucketSnapshots() {
-		if d.State != BucketActive || d.ID == systemBucket.String() || d.Format != "s3" {
+		if d.State != BucketActive || d.ID == systemBucket.String() || d.Format != "s3" || d.Encrypted {
 			continue
 		}
 		if e := s.maintainS3Bucket(ctx, now, d, x, admin); e != nil {
@@ -36,6 +36,9 @@ func (s *Server) maintainS3(ctx context.Context, now time.Time) error {
 	return nil
 }
 func (s *Server) maintainS3Bucket(ctx context.Context, now time.Time, d BucketDescription, accounts *accountsIndex, admin account) error {
+	if d.Encrypted {
+		return fail(501, "S3 maintenance cannot access an encrypted bucket")
+	}
 	ctx = client.WithMemoryBudget(ctx, s.memoryBudgetPool())
 	ctx, releaseMetadata := client.MetadataMemoryScope(ctx)
 	defer releaseMetadata()
