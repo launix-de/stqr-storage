@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Install credential-free STQR login integration into an offline guest."""
 import argparse
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -115,13 +114,6 @@ def retire_prepared_users(root, persist):
         account_service = root / 'var/lib/AccountsService/users' / name
         if account_service.exists():
             write(account_service, '[User]\nSystemAccount=true\n', 0o600, persist)
-        # Old homes used admin-owned username_home buckets. Mark affected names
-        # by digest and refuse login until their data is migrated explicitly.
-        marker = root / 'var/lib/stqr-login/legacy-pending' / hashlib.sha256(name.encode()).hexdigest()
-        marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        os.chmod(marker.parent.parent, 0o700)
-        os.chmod(marker.parent, 0o700)
-        write(marker, 'legacy home requires migration\n', 0o600, persist)
     state.unlink()
 
 def install(root, plan, server=None, persist=False):

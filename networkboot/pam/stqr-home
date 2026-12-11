@@ -4,7 +4,6 @@
 import argparse
 import fcntl
 import grp
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -23,7 +22,6 @@ RUN = Path('/run/stqr-home')
 CONFIG = Path('/etc/security/stqr-home.json')
 IDENTITIES = Path('/var/lib/stqr-login')
 SUDO_GRANTS = IDENTITIES / '.sudo-grants'
-LEGACY_PENDING = IDENTITIES / 'legacy-pending'
 ACCOUNTS_SERVICE_USERS = Path('/var/lib/AccountsService/users')
 HOMES = Path('/home')
 SHADOW = Path('/etc/shadow')
@@ -439,8 +437,6 @@ def main():
                     os.utime(home, (last_login, last_login))
             save_state(statefile, state)
         return
-    if (LEGACY_PENDING / hashlib.sha256(args.username.encode()).hexdigest()).exists():
-        raise RuntimeError('legacy home requires explicit data migration before login')
     # Do not forward a local account's password to STQR. Only a previously
     # managed identity or a genuinely new Unix name may use remote login.
     if unmanaged_local_account(args.username):

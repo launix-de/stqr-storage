@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-only
 import importlib.machinery
 import importlib.util
-import hashlib
 import json
 from pathlib import Path
 import tempfile
@@ -76,9 +75,7 @@ class LoginInstall(unittest.TestCase):
             self.assertNotIn(':alice', (root / 'etc/group').read_text())
             self.assertEqual((home / 'keep').read_text(), 'old data')
             self.assertFalse((root / 'etc/security/stqr-login.json').exists())
-            marker = root / 'var/lib/stqr-login/legacy-pending' / hashlib.sha256(b'alice').hexdigest()
-            self.assertTrue(marker.exists())
-            self.assertEqual(marker.parent.stat().st_mode & 0o777, 0o700)
+            self.assertFalse((root / 'var/lib/stqr-login/legacy-pending').exists())
 
 if __name__ == '__main__':
     unittest.main()
