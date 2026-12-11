@@ -28,7 +28,7 @@ type bucketListEntry struct {
 }
 
 func bucketAdminOpcode(op uint16) bool {
-	return op == client.BucketListPage || op == client.BucketGroupCapacity || op == client.BucketCreateInGroup || op >= 0x2003 && op <= 0x200a || op == client.BucketList || op == client.BucketQuotaCapacity
+	return op == client.BucketListPage || op == client.BucketGroupCapacity || op == client.BucketCreateInGroup || op == client.BucketReleaseID || op >= 0x2003 && op <= 0x200a || op == client.BucketList || op == client.BucketQuotaCapacity
 }
 func encodeBucketAck(operation string, id volume.ID, running bool) []byte {
 	e := client.Encoder{}
@@ -117,6 +117,23 @@ func (s *Server) executeBuckets(m client.Message, p principal) ([]byte, int, err
 	s.mu.RUnlock()
 	if closed {
 		return nil, 0, fail(503, "server is stopping")
+	}
+	if m.Opcode == client.BucketReleaseID {
+		if err := s.requireAdmin(p); err != nil {
+			return nil, 0, err
+		}
+		if err := s.requireConfidentialDeleteCompatibility(s.ctx); err != nil {
+			return nil, 0, err
+		}
+		d := client.Decoder{B: m.Body}
+		id, revision := volume.ID(d.ID()), d.U64()
+		if d.Done() != nil || id == systemBucket {
+			return nil, 0, ErrBucketInvalid
+		}
+		if err := s.buckets.removeCompleted(id.String(), revision); err != nil {
+			return nil, 0, err
+		}
+		return encodeBucketAck(m.ID.String(), id, false), 200, nil
 	}
 	if m.Opcode == client.BucketQuotaCapacity || m.Opcode == client.BucketGroupCapacity {
 		return s.executeBucketQuotaCapacity(m, p)
@@ -364,6 +381,9 @@ func (s *Server) executeBuckets(m client.Message, p principal) ([]byte, int, err
 					if len(m.Body) > 16 {
 						deleteUsers = d.Bool()
 					}
+					if len(d.B) > 0 {
+						description.ConfidentialDelete = d.Bool()
+					}
 					description.State = BucketDeleting
 					receipt.Running = true
 					receipt.Status = 202
@@ -441,6 +461,11 @@ func (s *Server) executeBuckets(m client.Message, p principal) ([]byte, int, err
 	}
 	if d.Done() != nil {
 		return nil, 0, fail(400, "invalid bucket administration message")
+	}
+	if m.Opcode == client.BucketDelete && description.ConfidentialDelete {
+		if err := s.requireConfidentialDeleteCompatibility(s.ctx); err != nil {
+			return nil, 0, err
+		}
 	}
 	if m.Opcode == client.BucketSetQuota && description.DesiredPolicy != nil {
 		return nil, 0, ErrBucketConflict

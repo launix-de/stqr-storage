@@ -147,6 +147,7 @@ func (s *Server) purgeDeletedBucket(body []byte, actor client.ID) ([]byte, error
 type cleanupVolumeProgress struct {
 	id                        volume.ID
 	objectsDone, requestsDone bool
+	scrubDone                 bool
 	objectAfter               *volume.ObjectID
 	checkpoint                uint64
 }
@@ -316,13 +317,18 @@ func (s *Server) reclaimBucketStep(preferObjects ...bool) bool {
 	if worked {
 		s.cleanupLast = time.Now()
 	}
-	for _, job := range s.cleanupJobs {
+	for bucketID, job := range s.cleanupJobs {
 		if job.done {
 			continue
 		}
+		bucket, err := s.Bucket(bucketID)
+		if err != nil {
+			continue
+		}
+		confidential := bucket.storageDescription().ConfidentialDelete
 		done := true
 		for _, p := range job.volumes {
-			if !p.objectsDone || !p.requestsDone || p.checkpoint != 0 {
+			if !p.objectsDone || !p.requestsDone || p.checkpoint != 0 || confidential && !p.scrubDone {
 				done = false
 				break
 			}
@@ -368,6 +374,22 @@ func (s *Server) cleanupObjectPage(overdue bool) bool {
 		}
 		for j := range job.volumes {
 			p := &job.volumes[j]
+			if p.objectsDone && p.requestsDone && p.checkpoint == 0 && !p.scrubDone {
+				bucket, err := s.Bucket(id)
+				if err != nil {
+					return false
+				}
+				if bucket.storageDescription().ConfidentialDelete {
+					s.mu.RLock()
+					managed := s.volumes[p.id.String()]
+					s.mu.RUnlock()
+					if managed == nil || managed.store.ScrubFreeSpace(s.ctx) != nil {
+						return false
+					}
+				}
+				p.scrubDone = true
+				return true
+			}
 			if p.objectsDone && p.checkpoint == 0 {
 				continue
 			}

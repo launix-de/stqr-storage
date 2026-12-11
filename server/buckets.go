@@ -54,6 +54,7 @@ func (s *Server) initBuckets() error {
 		s.publishBucket(b.Describe())
 	}
 	catalog.onSave = s.publishBucket
+	catalog.onRemove = s.unpublishBucket
 	s.cfg.BucketCatalogVersion = 1
 	// Bootstrap can grow the admin file. Save its actual size along with the
 	// activation marker through Open's existing final atomic config publication.
@@ -157,6 +158,24 @@ func (s *Server) publishBucket(d BucketDescription) {
 		s.bucketsByName[d.Name] = b
 	}
 	s.invalidateBucketConnections(b, d)
+	s.publishQuotaPoliciesLocked()
+}
+
+func (s *Server) unpublishBucket(d BucketDescription) {
+	id, _ := bucketID(d.ID)
+	s.bucketMu.Lock()
+	defer s.bucketMu.Unlock()
+	b := s.bucketsByID[id]
+	if b == nil || b.storageDescription().Revision != d.Revision {
+		return
+	}
+	delete(s.bucketsByID, id)
+	if s.bucketsByName[d.Name] == b {
+		delete(s.bucketsByName, d.Name)
+	}
+	s.changeBucketGroupCounts(d, false)
+	s.invalidateBucketConnections(b, d)
+	s.cowTopologyCache.revision.Add(1)
 	s.publishQuotaPoliciesLocked()
 }
 func (s *Server) Bucket(id volume.ID) (*Bucket, error) {

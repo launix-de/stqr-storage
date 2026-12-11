@@ -103,3 +103,53 @@ func (c *BucketCatalog) saveBatch(changes []BucketDescription) error {
 	}
 	return ErrBucketConflict
 }
+
+// removeCompleted drops a deleted bucket's ID reservation after an external
+// cleanup fence has proved that every member has purged its old object namespace.
+// The catalog CAS is the point at which the ID can be reused. Callers must not
+// invoke this for an ordinary deletion: its tombstone protects against stale
+// replicas and delayed operations.
+func (c *BucketCatalog) removeCompleted(id string, revision uint64) error {
+	for attempt := 0; attempt < 64; attempt++ {
+		hashes, descriptions, before, err := c.load()
+		if err != nil {
+			return err
+		}
+		index := -1
+		var removed BucketDescription
+		for i, d := range descriptions {
+			if d.ID == id {
+				index, removed = i, d
+				break
+			}
+		}
+		if index < 0 {
+			return ErrBucketNotFound
+		}
+		if !removed.DeletionComplete || removed.State != BucketDeleting ||
+			revision != 0 && removed.Revision != revision || len(removed.ClonePeers) != 0 {
+			return ErrBucketConflict
+		}
+		hashes = append(hashes[:index], hashes[index+1:]...)
+		sort.Slice(hashes, func(i, j int) bool { return bytes.Compare(hashes[i][:], hashes[j][:]) < 0 })
+		list := make([]byte, 0, len(hashes)*32)
+		for _, hash := range hashes {
+			list = append(list, hash[:]...)
+		}
+		err = c.write(func(h *volume.Handle) error {
+			_, err := h.CAS(BucketCatalogKey(), 0, before, list, volume.Options{WholeObject: true})
+			return err
+		})
+		if errors.Is(err, volume.ErrPrecondition) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if c.onRemove != nil {
+			c.onRemove(removed)
+		}
+		return nil
+	}
+	return ErrBucketConflict
+}

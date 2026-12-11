@@ -45,6 +45,12 @@ func (s *Server) prepareAdminDraft(m client.Message, actor principal) (_ *adminD
 		return nil, fail(400, "global administrative mutation required")
 	}
 	s.opMu.Lock()
+	if m.Opcode == client.BucketReleaseID || m.Opcode == client.BucketDelete && len(m.Body) > 17 && m.Body[17] == 1 {
+		if err := s.requireConfidentialDeleteCompatibility(s.ctx); err != nil {
+			s.opMu.Unlock()
+			return nil, err
+		}
+	}
 	if _, err := s.requireBucketAdminOperation(m, actor); err != nil {
 		s.opMu.Unlock()
 		return nil, err

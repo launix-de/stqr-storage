@@ -70,7 +70,8 @@ var SoftwareRevision = "unknown"
 // v8 requires signed user challenges and public credentials, including the
 // client-signed proof for cluster join. Older nodes must be flagged for upgrade.
 // v9 adds encrypted bucket metadata, packed grants and encrypted BUCKET_INFO.
-const ProtocolVersion uint64 = 9
+// v10 adds confidential deletion and explicit reuse of a fully purged bucket ID.
+const ProtocolVersion uint64 = 10
 
 type operationSemantics struct {
 	Emit uint16 `json:"emit"`
@@ -413,6 +414,7 @@ func currentOperationSemantics() map[string]operationSemantics {
 		result[fmt.Sprintf("%04x", op)] = operationSemantics{Emit: 3, Min: 3, Max: 3}
 	}
 	result[fmt.Sprintf("%04x", client.BucketDelete)] = operationSemantics{Emit: 3, Min: 2, Max: 3}
+	result[fmt.Sprintf("%04x", client.BucketReleaseID)] = operationSemantics{Emit: 1, Min: 1, Max: 1}
 	result[fmt.Sprintf("%04x", peerCowCapture)] = operationSemantics{Emit: 2, Min: 2, Max: 2}
 	for _, op := range []uint16{peerForceReplicaState, clusterJoinStatus, clusterJoinInfo, clusterJoinPrepare} {
 		result[fmt.Sprintf("%04x", op)] = operationSemantics{Emit: 1, Min: 1, Max: 1}
@@ -440,6 +442,7 @@ func currentOperationSemantics() map[string]operationSemantics {
 	// rebase. The body is unchanged; keep emitting 3 for mixed-cluster ordinary
 	// preservation. Rebase activation requires every member's Max >= 4.
 	result[fmt.Sprintf("%04x", peerCowMaterialize)] = operationSemantics{Emit: 3, Min: 3, Max: 4}
+	result[fmt.Sprintf("%04x", client.BucketDelete)] = operationSemantics{Emit: 4, Min: 2, Max: 4}
 
 	return result
 }
