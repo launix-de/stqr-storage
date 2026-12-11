@@ -84,8 +84,41 @@ static void legacy_local_index(void)
  errno=0;CHECK(pread(fd,&c,1,0)==-1&&errno==EIO);CHECK(!close(fd));
  puts("KSTQR_LEGACY_LOCAL_INDEX_PASS");
 }
+/* snapd checkpoints state.json by syncing a newly created temporary file,
+ * renaming it over the old file, and syncing the parent directory. */
+static void atomic_checkpoint(void)
+{
+ const char *dir="/mnt/live-directory";
+ const char *tmp="/mnt/live-directory/state.json.tmp";
+ const char *state="/mnt/live-directory/state.json";
+ const size_t size=512 * 1024; /* larger than the published Snap state (~300 KiB) */
+ char *data=malloc(size);CHECK(data);memset(data,'S',size);
+ /* The initramfs update policy replaces the inherited state before PID1. */
+ int policy=open("/mnt/live-directory/state.json.policy",O_CREAT|O_EXCL|O_WRONLY,0600);
+ CHECK(policy>=0);CHECK(write(policy,"policy",6)==6);CHECK(!close(policy));
+ CHECK(!rename("/mnt/live-directory/state.json.policy",state));
+ for(unsigned pass=0;pass<3;pass++){
+  int fd=open(tmp,O_CREAT|O_EXCL|O_WRONLY,0600);CHECK(fd>=0);
+  CHECK(!fchmod(fd,0600)); /* snapd's AtomicFile sets mode after CreateTemp */
+  data[0]=(char)('0'+pass);
+  CHECK(write(fd,data,size)==(ssize_t)size);
+  CHECK(!fsync(fd));
+  CHECK(!close(fd));
+  CHECK(!rename(tmp,state));
+  fd=open(dir,O_RDONLY|O_DIRECTORY);CHECK(fd>=0);
+  CHECK(!fsync(fd));
+  CHECK(!close(fd));
+  fd=open(state,O_RDONLY);CHECK(fd>=0);
+  char first=0;CHECK(read(fd,&first,1)==1&&first==data[0]);
+  CHECK(!close(fd));
+ }
+ CHECK(!unlink(state));
+ free(data);
+ puts("KSTQR_ATOMIC_CHECKPOINT_PASS");
+}
 int main(void){
  legacy_local_index();
+ atomic_checkpoint();
  mutable_sparse_read();
  mmap_growth();
  char value[64];

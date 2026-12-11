@@ -1274,6 +1274,19 @@ rmmod kstqr
 		if _, err := fs.Create(ctx, client.FilesystemRootID(), "live-directory", 0755, 0, 0, true); err != nil {
 			t.Fatal(err)
 		}
+		if os.Getenv("STQR_KERNEL_OVERLAY") == "1" {
+			dir, err := fs.Lookup(ctx, client.FilesystemRootID(), "live-directory")
+			if err != nil {
+				t.Fatal(err)
+			}
+			state, err := fs.Create(ctx, dir.ID, "state.json", 0600, 0, 0, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err = fs.WriteAt(ctx, state.ID, []byte("old checkpoint"), 0); err != nil {
+				t.Fatal(err)
+			}
+		}
 		if os.Getenv("STQR_KERNEL_OVERLAY_ATTRS") == "1" {
 			dir, err := fs.Lookup(ctx, client.FilesystemRootID(), "live-directory")
 			if err != nil {
