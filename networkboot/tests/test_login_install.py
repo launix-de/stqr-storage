@@ -20,6 +20,8 @@ class LoginInstall(unittest.TestCase):
             (root / 'etc/pam.d').mkdir(parents=True)
             (root / 'etc/pam.d/common-auth').write_text('auth required pam_unix.so\n')
             (root / 'etc/pam.d/common-session').write_text('session optional pam_systemd.so\n')
+            (root / 'etc/gdm3').mkdir()
+            (root / 'etc/gdm3/custom.conf').write_text('[daemon]\nInitialSetupEnable=true\n\n[security]\n')
             (root / 'etc/sudoers.d').mkdir()
             (root / 'etc/sudoers.d/90-stqr-uid-123').write_text('# STQR guest: this authenticated login session only.\n"user" ALL=(ALL:ALL) PASSWD: ALL\n')
             plan = {'schema': 2, 'uri': 'http://127.0.0.1:7419'}
@@ -36,6 +38,8 @@ class LoginInstall(unittest.TestCase):
             self.assertEqual(config, {'uri': 'http://192.0.2.1:7419', 'sudo': True})
             self.assertEqual((root / 'etc/security/stqr-home.json').stat().st_mode & 0o777, 0o600)
             self.assertFalse((root / 'etc/sudoers.d/90-stqr-uid-123').exists())
+            self.assertEqual((root / 'etc/gdm3/custom.conf').read_text(),
+                             '[daemon]\nInitialSetupEnable=false\n\n[security]\n')
 
     def test_rejects_old_enumerated_plan(self):
         with tempfile.TemporaryDirectory() as temporary:

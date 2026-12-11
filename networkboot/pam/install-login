@@ -33,6 +33,32 @@ def managed(text, lines):
     text = re.sub(r'(?ms)^' + re.escape(START) + r'\n.*?^' + re.escape(END) + r'\n?', '', text)
     return START + '\n' + '\n'.join(lines) + '\n' + END + '\n' + text
 
+def disable_gdm_initial_setup(root, persist):
+    # GDM otherwise starts account creation instead of showing the login prompt
+    # when the retired prepared identities were the only regular users.
+    path = root / 'etc/gdm3/custom.conf'
+    if not path.is_file():
+        return
+    lines = path.read_text().splitlines(keepends=True)
+    output = []
+    in_daemon = False
+    found_daemon = False
+    for line in lines:
+        section = re.fullmatch(r'\s*\[([^]]+)\]\s*', line)
+        if section:
+            in_daemon = section.group(1) == 'daemon'
+            output.append(line)
+            if in_daemon:
+                found_daemon = True
+                output.append('InitialSetupEnable=false\n')
+        elif in_daemon and re.match(r'^\s*InitialSetupEnable\s*=', line):
+            continue
+        else:
+            output.append(line)
+    if not found_daemon:
+        output.extend(['\n[daemon]\n', 'InitialSetupEnable=false\n'])
+    write(path, ''.join(output), path.stat().st_mode & 0o777, persist)
+
 def retire_prepared_users(root, persist):
     """Remove only Unix identities proven to be from the old login plan."""
     state = root / 'etc/security/stqr-login.json'
@@ -103,6 +129,7 @@ def install(root, plan, server=None, persist=False):
     if set(plan) != {'schema', 'uri'} or plan['schema'] != 2:
         raise ValueError('unsupported credential-free login config')
     retire_prepared_users(root, persist)
+    disable_gdm_initial_setup(root, persist)
     uri = urlsplit(plan['uri'])
     if uri.scheme != 'http' or not uri.hostname or uri.username or uri.password or uri.query or uri.fragment or uri.path not in ('', '/'):
         raise ValueError('login URI must be a credential-free STQR node endpoint')
