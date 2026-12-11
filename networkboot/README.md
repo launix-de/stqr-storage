@@ -440,14 +440,11 @@ a successful login; the immutable local UID mapping remains so a later login
 cannot adopt a different STQR account. Existing STQR users appear after their
 next successful login with this package. The package
 never queries a server user list and contains no administrator credentials.
-When upgrading an image with the old `username_home` buckets, the installer
-removes the old prelisted Unix accounts and marks their homes as pending. Those
-users cannot log in until the old data is copied into their new user-owned
-`username-home` buckets and the corresponding root-only marker under
-`/var/lib/stqr-login/legacy-pending/` is removed. The old buckets are retained.
-The marker filename is the SHA-256 digest of the Unix username. This migration
-must be completed with the affected user's STQR credentials so the new bucket
-is created and charged to that user's quota.
+When upgrading an image with old `username_home` buckets, the installer
+removes the old prelisted Unix accounts. Authentication then uses the user's
+current STQR credential and mounts the user-owned `username-home` bucket.
+Old admin-owned home buckets are retained for a separate data transfer; their
+contents do not block authentication or replace the current home.
 
 The builder installs `pam_stqr`, `stqr-home`, the compatible boot client and a
 credential-free login config. The module is enabled in `common-auth` and before
