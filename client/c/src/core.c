@@ -1943,6 +1943,10 @@ static int poll_active(stqr_client *c, unsigned ms) {
     struct sq_receive *r=receive_state(c);
     if(r->started&&c->timeout){stqr_u64 elapsed=sq_now_ms()-r->progressed;unsigned left=elapsed>=c->timeout?0:c->timeout-(unsigned)elapsed;if(ms>left)ms=left;}
     err = sq_wait(c->socket, ms);
+    /* A signal can interrupt the wait before any byte is consumed. The socket
+     * and its in-flight mutations still belong to this session; closing it
+     * here would turn a local cancellation into an unknown write outcome. */
+    if(err==-EINTR)return err;
     if(err<0){broken_error(c,err);return err;}
     if(!err){retry=async_retry_progress(c);if(retry)return retry;}
     if(!err&&(!r->started||!c->timeout||sq_now_ms()-r->progressed<c->timeout))return 0;
@@ -1950,6 +1954,8 @@ static int poll_active(stqr_client *c, unsigned ms) {
      * readiness. Otherwise an idle owner needs no extra transport worker. */
     err = frame_recv(c, &m, 1);
     if(err==2){drop(&m);return 0;}
+    /* A local interruption leaves the partially received frame in r. */
+    if(err==-EINTR){drop(&m);return err;}
     /* A consumed Ping/Pong is progress too. Event-driven callers drain until
      * poll returns zero; reporting idle here strands any reply already queued
      * behind the control frame until some unrelated socket event arrives. */
@@ -1975,7 +1981,7 @@ int stqr_poll(stqr_client *c,unsigned ms) {
     if (!c->channels) return poll_active(c,ms);
     for (;;) {
         struct sq_channel *s,*original=c->active;
-        int result=0,err=0,open=0;
+        int result=0,err=0,open=0,interrupted=0;
         save_channel(c);
         for (s=c->channels;s;s=s->next) {
             int n;
@@ -1985,6 +1991,7 @@ int stqr_poll(stqr_client *c,unsigned ms) {
             /* One failed owner must not strand another already-readable owner
              * after its socket edge was coalesced with this sweep. Retain the
              * first failure ticket for the caller's reconnect, never active. */
+            if(n==-EINTR){interrupted=1;continue;}
             if(n<0){s->receive_error=n;continue;}
             result|=n>0;
         }
@@ -2001,7 +2008,11 @@ int stqr_poll(stqr_client *c,unsigned ms) {
          * sweep even while this failed owner is reconnecting. Idle error-only
          * sweeps do not re-arm, so an offline owner cannot cause a busy loop. */
         if(err && result && c->readable)c->readable(c->readable_arg);
-        if (err || result || sq_now_ms()-start>=ms) return err?err:result;
+        if (err || result || interrupted || sq_now_ms()-start>=ms) {
+            if (err) return err;
+            if (result) return result;
+            return interrupted?-EINTR:0;
+        }
         err=sq_pause(1); if (err) return err;
     }
 }
