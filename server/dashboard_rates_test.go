@@ -16,7 +16,7 @@ func TestDashboardRatesCompletedFrames(t *testing.T) {
 	node, boot, disk, bucket, user := client.ID{1}, client.ID{2}, client.ID{3}, client.ID{4}, client.ID{5}
 	var book statisticsBook
 	sample := func(now time.Time, bytes uint64) {
-		io := client.IOStats{PhysicalReadBytes: bytes, PhysicalWriteBytes: 2 * bytes, LogicalReadBytes: 3 * bytes, LogicalWriteBytes: 4 * bytes}
+		io := client.IOStats{PhysicalReadBytes: bytes, PhysicalWriteBytes: 2 * bytes, LogicalReadBytes: 3 * bytes, LogicalWriteBytes: 4 * bytes, Errors: bytes / 1000}
 		book.observe(client.StatsSnapshot{Node: node, BootID: boot, CapturedUnixNS: uint64(now.UnixNano()), IO: io, Volumes: []client.VolumeStats{{ID: disk, IO: io}}, Buckets: []client.BucketStats{{ID: bucket, IO: io}}}, map[string]client.IOStats{user.String(): io})
 	}
 	sample(start, 100)
@@ -32,6 +32,7 @@ func TestDashboardRatesCompletedFrames(t *testing.T) {
 	}{
 		{frames.IO.Read, 1000}, {frames.Volumes[disk.String()].Read, 1000},
 		{frames.Buckets[bucket.String()].Read, 1000}, {frames.Users[user.String()].LogicalRead, 3000},
+		{frames.IO.Errors, 1}, {frames.Volumes[disk.String()].Errors, 1},
 	} {
 		if pair := check.pair; pair == nil || pair.Last != check.want || math.Abs(pair.Average-check.want*(1-math.Exp2(-3/decay.DefaultLongHalfLife.Seconds()))) > 1e-9 {
 			t.Fatal("initial completed frame must be normalized and weighted from zero", pair, check.want)
@@ -41,6 +42,9 @@ func TestDashboardRatesCompletedFrames(t *testing.T) {
 		t.Fatal("all-account logical traffic lost", pair)
 	}
 	initialMean := frames.IO.Read.Average
+	if frames.Users[user.String()].Errors != nil {
+		t.Fatal("logical-only user traffic exposed a physical I/O error rate")
+	}
 	// Current additions do not leak into the previous completed interval.
 	sample(start.Add(4*time.Second), 6100)
 	if pair := book.frames(nil).IO.Read; pair.Last != 1000 || pair.Average != initialMean {

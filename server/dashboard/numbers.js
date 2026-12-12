@@ -22,3 +22,6 @@ export function formatRate(value){
  return `${formatNumber(amount)} ${units[index]}/s`;
 }
 export function ratePairHTML(value){return `<strong class="rate-current">${formatRate(value?.last)}</strong><small class="rate-average">ø ${formatRate(value?.average)}</small>`}
+const errorQuantity=new Intl.NumberFormat('de-DE',{maximumSignificantDigits:3});
+export function formatErrorRate(value){return typeof value==='number'&&Number.isFinite(value)&&value>=0?`${errorQuantity.format(value)} Fehler/s`:'—'}
+export function errorRatePairHTML(value){return `<strong class="rate-current">${formatErrorRate(value?.last)}</strong><small class="rate-average">ø ${formatErrorRate(value?.average)}</small>`}

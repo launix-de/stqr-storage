@@ -67,10 +67,12 @@ type dashboardIORates struct {
 	Write        *dashboardRatePair `json:"write"`
 	LogicalRead  *dashboardRatePair `json:"logicalRead"`
 	LogicalWrite *dashboardRatePair `json:"logicalWrite"`
+	Errors       *dashboardRatePair `json:"errors"`
 }
 
 type statisticsIOCounters struct {
 	traffic     []statisticsCounter
+	errors      statisticsCounter
 	logicalOnly bool
 	// Only volume rows need configured placement forecasts. Dashboard traffic
 	// always keeps its independent, explicitly labelled seven-day mean.
@@ -89,6 +91,9 @@ func (c *statisticsIOCounters) observe(now time.Time, io client.IOStats) {
 	for i, total := range values {
 		c.traffic[i].observe(now, total, true)
 	}
+	if !c.logicalOnly {
+		c.errors.observe(now, io.Errors, true)
+	}
 }
 func (c *statisticsIOCounters) observePlacement(now time.Time, io client.IOStats, halfLife time.Duration) {
 	if c.placement == nil {
@@ -105,7 +110,7 @@ func (c *statisticsIOCounters) rates() dashboardIORates {
 	if c.logicalOnly {
 		return dashboardIORates{LogicalRead: c.traffic[0].rate(), LogicalWrite: c.traffic[1].rate()}
 	}
-	return dashboardIORates{c.traffic[0].rate(), c.traffic[1].rate(), c.traffic[2].rate(), c.traffic[3].rate()}
+	return dashboardIORates{Read: c.traffic[0].rate(), Write: c.traffic[1].rate(), LogicalRead: c.traffic[2].rate(), LogicalWrite: c.traffic[3].rate(), Errors: c.errors.rate()}
 }
 
 // A book is one source incarnation. Only the existing statistics publisher
