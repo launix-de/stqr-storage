@@ -22,6 +22,8 @@ try{
  assert.equal(await encryption.isChecked(),false);
  assert.equal(await page.locator('#bucket-lock').locator('..').innerText(),'Schreibgeschützt');
  await encryption.check();
+ await page.locator('#bucket-migration-progress').waitFor({state:'visible'});
+ assert.equal(await page.locator('#bucket-migration-bar').isVisible(),true);
  console.log('migration browser: waiting for credential');
  await page.locator('#bucket-key-dialog').waitFor({state:'visible'});
  await page.locator('#bucket-key-user').selectOption(cfg.userID);
@@ -36,6 +38,7 @@ try{
  }
  await page.waitForFunction(()=>document.getElementById('bucket-encryption')?.checked);
  assert.equal(await encryption.isDisabled(),true);
+ await page.locator('#bucket-migration-progress').waitFor({state:'hidden'});
  const result=await page.evaluate(async cfg=>{
   const {NodeConnection}=await import('/assets/protocol.js');
   const {Client}=await import('/assets/sdk/index.mjs');

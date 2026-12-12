@@ -55,7 +55,7 @@ export function setupBucketViews({connection,escape,toast,showView,onUsersChange
  let pageMeta={},userChoices=[],userSearchTimer,userSearchEpoch=0;
  let quotaInfo=null,quotaSteps=[],quotaEpoch=0,quotaPoll,grantRows=[],lockRetry;
  const bucketKeys=new Map();
- let migrationRun=null;
+ let migrationRun=null,migrationProgressActive=false,migrationProgressStage='',migrationProgressCount=0;
  const keyDialog=document.createElement('dialog');keyDialog.id='bucket-key-dialog';
  keyDialog.innerHTML='<form id="bucket-key-form"><div class="dialog-heading"><h2 id="bucket-key-title">Bucket-Schlüssel</h2></div><p class="field-note">Das Passwort bleibt in diesem Browser und wird nicht an den Server gesendet.</p><label for="bucket-key-user">Bestehender Benutzer</label><select id="bucket-key-user" required></select><label for="bucket-key-password">Passwort</label><input id="bucket-key-password" type="password" autocomplete="off" required><div class="dialog-actions"><button type="button" class="secondary" id="bucket-key-cancel">Abbrechen</button><button type="submit" class="primary">Weiter</button></div></form>';
  document.body.append(keyDialog);
@@ -177,7 +177,12 @@ return `<tr data-bucket="${b.id}"><td><div class="user-cell"><span class="bucket
   }catch(e){$('bucket-create-error').textContent=e.message;return}finally{if(editor?.bucket===draft){editor.ready=ready;$('bucket-create-submit').disabled=!ready}}
  }
  function openEditor(id){const b=buckets.find(b=>b.id===id);if(!b||b.id===SYSTEM||b.desired_policy||b.state==='deleting')return;fillEditor(b,false);$('bucket-create-dialog').showModal();refreshQuota();renderState(b);openAccess(id)}
- function renderState(b){$('bucket-lock').checked=b.state==='locked';$('bucket-lock').disabled=false;$('bucket-encryption').checked=!!b.encrypted;$('bucket-encryption').disabled=!!b.encrypted||!!migrationRun;$('bucket-state-error').textContent='';lockRetry=null}
+ function renderMigrationProgress(){
+  $('bucket-migration-progress').hidden=!migrationProgressActive;
+  $('bucket-migration-stage').textContent=migrationProgressStage;
+  $('bucket-migration-count').textContent=migrationProgressCount?`In dieser Sitzung: ${migrationProgressCount} Objekt${migrationProgressCount===1?'':'e'} kopiert und verifiziert.`:'';
+ }
+ function renderState(b){$('bucket-lock').checked=b.state==='locked';$('bucket-lock').disabled=false;$('bucket-encryption').checked=!!b.encrypted;$('bucket-encryption').disabled=!!b.encrypted||migrationProgressActive;$('bucket-state-error').textContent='';lockRetry=null;renderMigrationProgress()}
  $('bucket-lock').onchange=async()=>{
   const control=$('bucket-lock'),owner=editor,b=owner.bucket,locked=control.checked;
   if(lockRetry?.locked!==locked)lockRetry={locked,id:newID()};control.disabled=true;$('bucket-state-error').textContent='';
@@ -189,14 +194,16 @@ return `<tr data-bucket="${b.id}"><td><div class="user-cell"><span class="bucket
   const control=$('bucket-encryption'),owner=editor,b=owner?.bucket;
   if(!b)return;
   if(!control.checked){control.checked=!!b.encrypted;return}
+  if(migrationProgressActive){control.checked=false;$('bucket-state-error').textContent='Eine Bucket-Verschlüsselung läuft bereits.';return}
   control.disabled=true;$('bucket-state-error').textContent='';
+  migrationProgressActive=true;migrationProgressStage='Migration wird vorbereitet …';migrationProgressCount=0;renderMigrationProgress();
   try{
    if(migrationRun)throw Error('Eine Bucket-Verschlüsselung läuft bereits.');
    await startEncryptionMigration(b,!!findMigrationForBucket(b.id));
    if(editor===owner)control.checked=true;
   }catch(error){
    if(editor===owner){control.checked=false;$('bucket-state-error').textContent=error.message}
-  }finally{if(editor===owner)control.disabled=!!control.checked||!!migrationRun}
+  }finally{migrationProgressActive=false;renderMigrationProgress();if(editor===owner)control.disabled=!!control.checked||!!migrationRun}
  };
  function updateFields(){
   const ram=$('bucket-storage').value==='ram';$('bucket-storage-note').textContent=ram?'RAM-Inhalte bleiben nur erhalten, solange eine Replik lebt.':'HDD darf bei Bedarf auf SSD liegen. SSD bleibt auf SSD.';
@@ -372,7 +379,7 @@ return `<tr data-bucket="${b.id}"><td><div class="user-cell"><span class="bucket
    const {Client}=await import('/assets/sdk/index.mjs');
    await runBucketMigration(record,{admin,bucketKey,signal:controller.signal,
     connect:(id,format,key)=>Client.connect({endpoint:location.origin,bucket:id,format,csrf:admin.csrf,routing:'gateway',bucketKey:key,signal:controller.signal}),
-    progress:message=>{if(!message.startsWith('Objekt '))toast(message)}});
+    progress:message=>{if(message.startsWith('Objekt '))migrationProgressCount++;else migrationProgressStage=message;renderMigrationProgress()}});
    toast(`Bucket „${record.name}“ ist verschlüsselt.`);
   }finally{
    bucketKey.fill(0);bucketKeys.delete(record.id);migrationRun=null;
@@ -382,7 +389,8 @@ return `<tr data-bucket="${b.id}"><td><div class="user-cell"><span class="bucket
  function openAction(id,kind){
   if(kind==='encrypt'||kind==='resume-encrypt'){
    const bucket=buckets.find(item=>item.id===id);
-   if(bucket)void startEncryptionMigration(bucket,kind==='resume-encrypt').catch(error=>toast(error.message,true));
+   if(migrationProgressActive){toast('Eine Bucket-Verschlüsselung läuft bereits.',true);return}
+   if(bucket){migrationProgressActive=true;migrationProgressStage='Migration wird vorbereitet …';migrationProgressCount=0;renderMigrationProgress();void startEncryptionMigration(bucket,kind==='resume-encrypt').catch(error=>toast(error.message,true)).finally(()=>{migrationProgressActive=false;renderMigrationProgress()})}
    return;
   }
   const b=buckets.find(b=>b.id===id);if(!b||b.id===SYSTEM||b.state==='deleting'||deletionJobs.get(b.id)?.state==='pending')return;action={bucket:b,kind};actionRetry=kind==='delete'?deletionJobs.get(b.id)??null:null;
