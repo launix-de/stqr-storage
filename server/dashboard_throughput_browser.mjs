@@ -42,6 +42,7 @@ try{
  // Both volume storage-access rates must be nonzero; mmap reads are included
  // once alongside positioned reads, without claiming physical-device traffic.
  await page.waitForFunction(id=>{const cell=document.querySelector(`[data-volume="${id}"] .io-rates`),rates=cell?.querySelectorAll('strong');return rates?.length===2&&[...rates].every(r=>!r.textContent.includes('—')&&r.textContent!=='0 B/s'&&r.parentElement.querySelector('.rate-average')?.textContent.startsWith('ø '))},config.volume);
+ await page.waitForFunction(id=>{const summary=document.querySelector('#volume-error-summary'),node=document.querySelector(`.node-row[data-node] [data-error-rate]`),volume=document.querySelector(`[data-volume="${id}"] [data-error-rate]`);return [summary,node,volume].every(item=>item?.textContent.includes('Fehler/s')&&item.querySelector('.rate-average'))},config.volume);
  const tooltip=await page.locator(`[data-volume="${config.volume}"] .io-rates`).getAttribute('title');
  if(!tooltip?.includes('RAM/mmap')||!tooltip.includes('kein Datenträger-I/O'))throw Error('Volume access metric is mislabeled as physical disk I/O');
  const layout=await page.locator('#metric-read').evaluate(element=>{
