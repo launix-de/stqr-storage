@@ -58,3 +58,7 @@
 #bootstrap-password-warning[hidden]{display:none}
 #bootstrap-change-password{color:#704b1c;text-decoration:underline;text-underline-offset:2px;margin-left:4px}
 @media(max-width:800px){#bootstrap-password-warning{margin:14px 16px 0}}
+.bucket-migration-progress{margin:12px 0 0;padding:12px 14px;border:1px solid var(--border);border-radius:8px;background:var(--bg)}
+.bucket-migration-progress>label{display:block;margin:0 0 8px;font-weight:600}
+.bucket-migration-progress progress{display:block;width:100%;height:8px;accent-color:var(--accent)}
+.bucket-migration-progress p{margin:8px 0 0;color:var(--muted);font-size:12px}
