@@ -443,7 +443,7 @@ func run() error {
 	mac := flags.String("mac", "", "canonical PXE MAC for a reusable session")
 	secret := flags.String("secret-file", "", "private 32-byte reuse secret file")
 	flags.Usage = func() {
-		fmt.Fprintln(flags.Output(), "Usage: stqr-bootctl --config FILE [--size BYTES|--socket PATH] COMMAND BUCKET [ARG]\nCommands: prepare-logins OUTPUT_JSON, resolve, manifest, create, clear, delete, clone SOURCE DEST, clone-image SOURCE NEW, check-image BUCKET, publish BUCKET DIRECTORY, update-artifact BUCKET {initrd.img|vmlinuz|release.json} FILE, fetch BUCKET DIRECTORY, init-disk, nbd, gc, boot-session-create ROOT_BUCKET, edit-session-create IMAGE, boot-session-delete USER_ID UPPER_ID LOWER_ID, edit-session-delete USER_ID IMAGE_ID IMAGE_ID")
+		fmt.Fprintln(flags.Output(), "Usage: stqr-bootctl --config FILE [--size BYTES|--socket PATH] COMMAND BUCKET [ARG]\nCommands: prepare-logins OUTPUT_JSON, resolve, manifest, create, clear, delete, clone SOURCE DEST, clone-image SOURCE NEW, check-image BUCKET, publish BUCKET DIRECTORY, update-artifact BUCKET {initrd.img|vmlinuz|release.json} FILE, fetch BUCKET DIRECTORY, init-disk, nbd, gc, clone-session-create ROOT_BUCKET, clone-session-delete USER_ID CLONE_ID IMAGE_ID, boot-session-create ROOT_BUCKET, edit-session-create IMAGE, boot-session-delete USER_ID UPPER_ID LOWER_ID, edit-session-delete USER_ID IMAGE_ID IMAGE_ID")
 		flags.PrintDefaults()
 	}
 	if err := flags.Parse(os.Args[1:]); err != nil {
@@ -475,7 +475,7 @@ func run() error {
 		return json.NewEncoder(os.Stdout).Encode(home)
 	case "prepare-logins":
 		return prepareLogins(c, name)
-	case "boot-session-create", "boot-session-delete", "edit-session-create", "edit-session-delete":
+	case "boot-session-create", "boot-session-delete", "edit-session-create", "edit-session-delete", "clone-session-create", "clone-session-delete":
 		ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 		defer cancel()
 		return nativeCommand(ctx, c, cmd, args[1:], *size, *record, *imageName)

@@ -5,8 +5,12 @@ finishing an interrupted installation, and booting diskless machines from STQR o
 PXE. A separate gateway provides the boot services; the storage nodes continue
 running the normal STQR daemon.
 
-The commands below run **from the STQR repository root**, beside your private
-`stqr.yaml`. They use its connection settings and administrator credentials.
+The commands below run **from the STQR repository root**. The gateway needs a
+private administrator client configuration; it uses that credential locally to
+create a different temporary ordinary user for each boot. Only that temporary
+user's credential is sent to the booting client. The published image contains
+neither credential. Pass the private file with `--config` if `stqr.yaml` contains
+only the bootstrap administrator's public key.
 `ubuntu` is an example **bucket name**; replace it with your template's name.
 You do not need object IDs or temporary-directory names for the normal workflow.
 
@@ -17,14 +21,14 @@ You do not need object IDs or temporary-directory names for the normal workflow.
 ./networkboot/prepare-system ubuntu /path/to/ubuntu.iso
 
 # Start a gateway for a local diskless QEMU test.
-./networkboot/serve ubuntu --no-dhcp
+./networkboot/serve ubuntu --no-dhcp --config /path/to/private-admin.json
 
 # In another terminal:
 ./networkboot/test-boot
 
 # For physical PXE clients, run the gateway with Proxy-DHCP/TFTP instead.
 # Stop the test gateway first; both use the same HTTP port.
-sudo ./networkboot/serve ubuntu
+sudo ./networkboot/serve ubuntu --config /path/to/private-admin.json
 ```
 
 Initial preparation publishes automatically after the installer VM exits. Subsequent edits mount the published filesystem directly and save in place. Wait for
@@ -33,9 +37,9 @@ These are distinct storage roles:
 
 | Role | Contents and lifetime |
 | --- | --- |
-| Image bucket (`ubuntu`) | The STFS root filesystem, boot artifacts and manifest, all in the named bucket. PXE mounts it read-only; the editor mounts it writable. Its manifest refers to this bucket itself. It is not temporary. |
+| Image bucket (`ubuntu`) | The STFS root filesystem, boot artifacts and manifest, all in the named bucket. Normal PXE boots clone it; the editor mounts it writable. Its manifest refers to this bucket itself. It is not temporary. |
 | Installation disk (`ubuntu-bd`) | Temporary NBD disk used only for installation/extraction. Its canonical ID is recorded for retries; renaming it or reusing its label cannot redirect installation or cleanup. It is deleted after successful image publication. |
-| Per-boot upper bucket | Automatically created STOR/STOM overlay for one boot session. The hard logical quota defaults to 16 GiB (`serve --upper-gib`); space is consumed as written. Root writes are temporary and the upper is scheduled for deletion when the client disconnects. With `serve --reuse`, the upper is persistent and named `IMAGE-MAC` (12 lowercase hex digits). |
+| Per-boot root bucket | A temporary ordinary user creates a writable, username-prefixed COW clone of the image. Its hard logical quota defaults to 16 GiB (`serve --upper-gib`); space is consumed as written. The user and clone are retired when the client disconnects. `serve --reuse` keeps the older persistent STOR/STOM overlay upper named `IMAGE-MAC` (12 lowercase hex digits). |
 | Personal home (`alice-home`) | User-owned persistent filesystem bucket, created on first successful login and mounted by PAM. |
 
 Changing files on a PXE client's temporary root does **not** update the template.
@@ -107,7 +111,7 @@ directory too. The template bucket itself is created by `prepare-system`.
 
 All admitted cluster members must be reachable and support exclusive maintenance
 for builder/editor, clone and cleanup operations. Other users must disconnect
-from the temporary installation disk. Normal PXE clients read the named filesystem image read-only and write only to their own private upper buckets.
+from the temporary installation disk. Normal PXE clients mount only their own writable COW clones; the named image stays unchanged.
 
 `stqr.yaml` stays private and is **not copied into the image**. An optional
 `--config PATH` selects another node YAML or private credentials JSON. Run retry
@@ -173,7 +177,7 @@ After the VM exits, the tool automatically:
 4. Exports the root tree, preserving numeric ownership, modes, timestamps,
    xattrs/capabilities, symlinks, hardlinks and FIFOs. Runtime trees and `/home/*`
    are excluded. Unsupported ACLs and device nodes cause an error.
-5. Imports the root into the requested image bucket, explicitly syncs the import stream, and stores the checksummed kernel/initramfs and manifest in that same bucket. PXE users receive read-only grants; the filesystem remains available for an authorized editor.
+5. Imports the root into the requested image bucket, explicitly syncs the import stream, and stores the checksummed kernel/initramfs and manifest in that same bucket. Temporary PXE users receive read-only grants on the image and mount writable clones; the image remains available for an authorized editor.
 6. Deletes only the recorded temporary installation-disk bucket. No second permanent rootfs bucket is created; filesystem-aware `gc` retains both the reachable tree and the manifest/artifact objects.
 
 The published root uses a network-root fstab. The original disk fstab is restored
@@ -269,7 +273,7 @@ First publish the template successfully. Start an HTTP-only gateway in one
 terminal:
 
 ```sh
-./networkboot/serve ubuntu --no-dhcp
+./networkboot/serve ubuntu --no-dhcp --config /path/to/private-admin.json
 ```
 
 Wait for `PXE ready`. In another terminal:
@@ -278,7 +282,7 @@ Wait for `PXE ready`. In another terminal:
 ./networkboot/test-boot
 ```
 
-To compare with a directly writable root filesystem without a client overlay:
+To retain a writable copy after the VM exits for inspection:
 
 ```sh
 ./networkboot/test-boot ubuntu --no-overlay
@@ -477,7 +481,7 @@ does not open a TCP port. The obsolete IP-filtered TCP forwarding module has
 been removed because an IP address is not adequate authentication for a block
 device export.
 
-At PXE boot, the same installer applies the payload to the private upper before
+At PXE boot, the same installer applies the payload to the private clone before
 PID1 starts. This also permits an initrd-only login hotpatch while retaining an
 existing read-only lower. A loopback daemon address in the build configuration
 is replaced with `stqr.server`; explicitly configured remote addresses are kept.
@@ -531,11 +535,9 @@ The builder separately installs the guest's kstqr kernel module on publication.
 
 ```text
 PXE -> iPXE -> HTTP kernel + initramfs (includes matching kstqr.ko)
-                 -> temporary boot identity
-                     -> one native kstqr overlay mount
-                         lower: readonly STFS release bucket
-                         upper: temporary STOR/STOM bucket
-                     -> switch_root
+                 -> temporary ordinary user reads the release bucket
+                 -> user creates a writable COW clone in its own prefix
+                 -> one native kstqr mount of that clone -> switch_root
 login -> PAM -> persistent username-home bucket at /home/username
 ```
 
@@ -558,30 +560,27 @@ A static helper substitutes the numeric per-boot server address into the small
 credential-free home configuration; no Python interpreter or persistence fence
 is needed for this runtime update. The shared lower stays unchanged. Since this
 PXE session supplies its own network configuration and identity, cloud metadata
-initialization and local GRUB bookkeeping are disabled in the private upper.
+initialization and local GRUB bookkeeping are disabled in the private clone.
 
-The kernel uses our native Go/FUSE-compatible STOR/STOM overlay format:
-deletion markers live in directory records, metadata overrides preserve the
-original content, and range writes retain references to unchanged lower data.
-Overlay uppers cannot be mounted alone. Creating hardlinks through an overlay
-is unsupported, as is copy-up of multiply linked lower regular files; unchanged
-lower hardlinks remain readable. Maintain the system through the builder VM.
-There is no SquashFS, Linux OverlayFS,
-NFS root or NBD root upper in this boot path. QEMU's builder disk still uses the
-independent NBD frontend.
+The normal boot uses generic bucket COW. Its clone has a stable filesystem root
+and can be mounted writable by itself; changes never modify the published image.
+The older `--reuse` mode still uses the STOR/STOM filesystem overlay format.
+There is no SquashFS, Linux OverlayFS, NFS root or NBD root upper in the normal
+boot path. QEMU's builder disk still uses the independent NBD frontend.
 
 Each MAC and boot gets a temporary STQR user with **read-only permission on the
-pinned lower** and read/write permission on its own upper. The kernel command line
+published image**, a finite prefix quota, and full access to the writable COW
+clone that it creates under its own username prefix. The kernel command line
 contains a one-use, IP-scoped claim token, never the administrator password. A
-one-shot initramfs helper claims boot credentials over HTTP, mounts the native overlay,
+one-shot initramfs helper claims only this temporary user's credentials over HTTP,
+mounts the writable clone,
 removes its private credential file and exits. The kernel retains reconnect
-credentials. A separate control socket is held by the upper superblock until
+credentials. A separate control socket is held by the root superblock until
 unmount; no resident client helper is needed. Object I/O goes directly to STQR.
 
-After a claim disconnect, the helper first acquires cluster-wide maintenance to
-prove that the image/upper has no active storage clients. It then deletes the
-temporary user, releases maintenance, revokes the lower ACL entry and schedules
-deletion of a disposable upper. Editor cleanup retains the image itself. Busy,
+After the guest's claim connection closes, the gateway revokes the temporary
+user's read grant on the image and deletes the temporary user together with
+its exclusive COW buckets. Editor cleanup retains the image itself. Busy,
 unavailable or uncertain participants retain the private recovery record and
 credentials remain valid for a still-mounted guest. The cluster persists deletion
 intent and purges data in batches; an extra object-by-object clear is unnecessary. Unclaimed
@@ -590,16 +589,12 @@ or gateway crashes leave password-free, private JSON recovery markers in
 `CACHE/uppers`. To retry a recorded cleanup:
 
 ```sh
-networkboot/bin/stqr-bootctl --session-record /path/to/private-session.json boot-session-delete USER_ID UPPER_ID LOWER_ID
+networkboot/bin/stqr-bootctl --session-record /path/to/private-session.json clone-session-delete USER_ID CLONE_ID IMAGE_ID
 ```
 
-Overlay cleanup requires the session record. Before deleting the upper, the
-helper adds its exact lower dependency tokens to that private record. It releases
-them only after the server proves that the upper is durably deleted and no live
-or detached COW descendant can still use them. Confirmed batches advance a durable
-cursor, so interrupted cleanup resumes with the same tokens. Unsupported servers,
-incomplete lineage evidence and missing historical ledgers retain the record for
-repair; user absence alone never permits dropping dependencies.
+The COW clone is deleted through the ordinary account-deletion path, which
+preserves the source bucket's data and the clone lineage until physical cleanup
+finishes. The private session record makes interrupted cleanup retryable.
 
 Inspect that the recorded client is stopped before manual recovery. MAC addresses
 are selectors, not authentication; claim tokens and boot credentials travel over
@@ -739,11 +734,10 @@ retains an orphan editor account while any client still has its image open;
 automatic retries finish that cleanup once the image becomes idle. Stop the gateway and keep its
 private cache if a member is unavailable; remaining records allow later retry.
 
-Temporary overlay boots disable automatic APT/unattended upgrades and apply a
-system-wide Snap auto-refresh hold before PID1 starts. Snap seeding, installation
-and explicit `snap refresh`/APT commands remain available. `edit-image` (including
-`test-boot --no-overlay` on its private writable copy) uses the authenticated edit
-claim and leaves automatic updates available; if its image inherited our overlay
-policy, it restores the previous Snap hold and removes only STQR's policy files.
-The shared published lower is never modified by an overlay boot. Snap requires
+The normal writable COW boot uses the direct mount path and leaves automatic
+APT and Snap updates available inside that disposable clone. The older `--reuse`
+overlay mode disables automatic updates and applies a Snap auto-refresh hold.
+`edit-image` (including `test-boot --no-overlay` on its private writable copy)
+also uses the direct mount path. The shared published image is never modified by
+a normal COW boot. Snap requires
 2.58 or newer, including support for the global `refresh.hold=forever` setting.

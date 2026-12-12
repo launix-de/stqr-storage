@@ -561,6 +561,75 @@ func TestBootCleanupDoesNotLeaseStorageSockets(t *testing.T) {
 	conn.Close()
 }
 
+func TestCloneBootUsesTemporaryUserOwnedWritableBucket(t *testing.T) {
+	cfg, creates, _ := imageTestNode(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	if err := publish(ctx, cfg, "ubuntu", imageTestArchive(t)); err != nil {
+		t.Fatal(err)
+	}
+	record := filepath.Join(t.TempDir(), "boot.json")
+	session, err := newImageSession(ctx, cfg, "ubuntu", "ubuntu", 8<<20, record, false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if session.Mode != "clone" || session.Lower == session.Upper || session.Username != "boot-"+session.User.String() {
+		t.Fatal("invalid COW boot session", session.Mode, session.Username)
+	}
+	if got := (*creates)[len(*creates)-1]; got != session.Username+"-"+session.Upper.String() {
+		t.Fatal("temporary user did not create its own prefixed bucket", got)
+	}
+	account, err := client.GetCurrentAccount(ctx, session.URI, session.Username, session.Password)
+	if err != nil || account.ID != session.User || account.PrefixQuota != 8<<20 {
+		t.Fatal("temporary user quota", account, err)
+	}
+	guest, err := client.Dial(ctx, session.URI, session.Username, session.Password, session.Upper, "fs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fs, err := client.OpenFilesystem(ctx, guest, client.FSOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry, err := fs.Lookup(ctx, client.FilesystemRootID(), "hello")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = fs.WriteAt(ctx, entry.ID, []byte("writable clone"), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err = guest.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	guest.Close()
+	source, err := connectImage(ctx, cfg, "ubuntu", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	original, err := client.OpenFilesystem(ctx, source, client.FSOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry, err = original.Lookup(ctx, client.FilesystemRootID(), "hello")
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := make([]byte, len("native image data"))
+	if _, err = original.ReadAt(ctx, entry.ID, data, 0); err != nil || string(data) != "native image data" {
+		t.Fatal("source changed through COW clone", string(data), err)
+	}
+	source.Close()
+	if err = removeImageSessionMode(ctx, cfg, session.User, session.Upper, session.Lower, false, true, record); err != nil {
+		t.Fatal(err)
+	}
+	if err = removeImageSessionMode(ctx, cfg, session.User, session.Upper, session.Lower, false, true, record); err != nil {
+		t.Fatal("cleanup replay", err)
+	}
+	if _, err = client.GetCurrentAccount(ctx, session.URI, session.Username, session.Password); err == nil {
+		t.Fatal("temporary account survived cleanup")
+	}
+}
+
 func TestInstallationCommandsKeepCanonicalBucketAfterNameReuse(t *testing.T) {
 	cfg, _, _ := imageTestNode(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)

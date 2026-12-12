@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-only
-"""Serve Proxy-DHCP/TFTP and a native kstqr boot initramfs over HTTP."""
+"""Serve Proxy-DHCP/TFTP and a writable per-boot STQR COW clone over HTTP."""
 import argparse
 import hashlib
 import gzip
@@ -87,7 +87,7 @@ def editor_initrd(path):
     except (OSError, subprocess.SubprocessError, UnicodeError):
         compatible = False
     if not compatible:
-        raise RuntimeError('stqr-boot-root is outdated or incompatible; rebuild with make -C networkboot before editing or booting without an overlay')
+        raise RuntimeError('stqr-boot-root is outdated or incompatible; rebuild with make -C networkboot before a writable COW boot')
     helper = helper_path.read_bytes()
     archive = bytearray()
     def entry(name, data, mode):
@@ -118,7 +118,7 @@ def cache_release(args):
         if not isinstance(lower, str) or len(lower) != 32 or any(c not in '0123456789abcdef' for c in lower):
             raise RuntimeError('Invalid native root bucket')
         identity = (work / 'manifest.json').read_bytes()
-        if getattr(args, 'edit', False) or getattr(args, 'writable', False):
+        if getattr(args, 'edit', False) or getattr(args, 'writable', False) or not getattr(args, 'reuse', False):
             identity += b'\0edit\0' + editor_initrd(work / 'initrd.img')
         digest = hashlib.sha256(identity).hexdigest()
         release = args.cache / digest
@@ -241,7 +241,8 @@ def main():
     sessions = NativeSessions(args.config, args.cache / 'uppers', args.upper_gib,
                               1 if args.edit or args.writable else args.max_sessions,
                               server=args.server, edit=args.edit or args.writable,
-                              reuse=args.reuse, image_name=args.base_bucket, secret_file=secret_file)
+                              reuse=args.reuse, clone=not (args.edit or args.writable or args.reuse),
+                              image_name=args.base_bucket, secret_file=secret_file)
     children = []
     stop = threading.Event()
     reload_release = threading.Event()

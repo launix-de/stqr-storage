@@ -76,13 +76,15 @@ func newBootSession(ctx context.Context, c config, lowerName string, quota uint6
 	return newImageSession(ctx, c, lowerName, label, quota, record, false)
 }
 
-// A normal boot owns a disposable upper. An editor instead receives a plain
-// writable filesystem connection to the image itself: no blockdevice rebuild,
-// hidden base bucket, or server-side understanding of the filesystem format.
-func newImageSession(ctx context.Context, c config, lowerName, imageName string, quota uint64, record string, edit bool) (s bootSession, err error) {
+// A clone boot gets a disposable, writable COW copy owned by its temporary
+// user. An editor instead mounts the published image directly.
+func newImageSession(ctx context.Context, c config, lowerName, imageName string, quota uint64, record string, edit bool, cloneMode ...bool) (s bootSession, err error) {
+	clone := len(cloneMode) != 0 && cloneMode[0]
 	s.URI, s.Mode = c.URI, "overlay"
 	if edit {
 		s.Mode = "edit"
+	} else if clone {
+		s.Mode = "clone"
 	} else if imageName == "" || len(imageName)+33 > 255 {
 		return s, errors.New("invalid image name for session upper")
 	}
@@ -150,7 +152,7 @@ func newImageSession(ctx context.Context, c config, lowerName, imageName string,
 			releaseRecord()
 			cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
-			if removeImageSession(cleanupCtx, c, s.User, s.Upper, s.Lower, edit, record) == nil && record != "" {
+			if removeImageSessionMode(cleanupCtx, c, s.User, s.Upper, s.Lower, edit, clone, record) == nil && record != "" {
 				_ = os.Remove(record)
 			}
 		}
@@ -176,6 +178,17 @@ func newImageSession(ctx context.Context, c config, lowerName, imageName string,
 	if err = markSessionUserPhase(record, s.User, s.Upper, s.Lower, sessionUserCreated); err != nil {
 		return
 	}
+	if clone {
+		quotaRequest := client.Encoder{}
+		quotaRequest.ID(s.User)
+		quotaRequest.U64(quota)
+		if _, err = control(ctx, c, client.UserQuotaSet, quotaRequest.B); err != nil {
+			return
+		}
+		if err = grant(ctx, c, s.Lower, s.User, 1); err != nil {
+			return
+		}
+	}
 	if edit {
 		// Compatibility with images published by older helpers, which globally
 		// locked the bucket. Read-only PXE mounts are enforced by their grant and
@@ -190,31 +203,79 @@ func newImageSession(ctx context.Context, c config, lowerName, imageName string,
 		if err = markSessionUpperStarted(record, s.User, s.Upper, s.Lower); err != nil {
 			return
 		}
-		s.Upper, err = createIDWithQuota(ctx, c, imageName+"-"+s.Upper.String(), s.Upper, quota)
+		creator, name := c, imageName+"-"+s.Upper.String()
+		if clone {
+			creator = config{URI: c.URI, Username: s.Username, Password: s.Password}
+			name = s.Username + "-" + s.Upper.String()
+		}
+		s.Upper, err = createIDWithQuota(ctx, creator, name, s.Upper, quota)
 		if err != nil {
 			return
 		}
-		var conn *client.Client
-		conn, err = client.Dial(ctx, c.URI, c.Username, c.Password, s.Upper, "fs")
-		if err != nil {
-			return
-		}
-		func() {
-			defer conn.Close()
-			_, err = client.OpenOverlayFilesystem(ctx, lower, conn, client.OverlayOptions{Create: true, LowerBucketID: s.Lower})
-			if err == nil {
-				err = conn.Sync(ctx)
+		if clone {
+			err = cloneSessionRoot(ctx, creator, s.Lower, s.Upper)
+		} else {
+			var conn *client.Client
+			conn, err = client.Dial(ctx, c.URI, c.Username, c.Password, s.Upper, "fs")
+			if err != nil {
+				return
 			}
-		}()
+			func() {
+				defer conn.Close()
+				_, err = client.OpenOverlayFilesystem(ctx, lower, conn, client.OverlayOptions{Create: true, LowerBucketID: s.Lower})
+				if err == nil {
+					err = conn.Sync(ctx)
+				}
+			}()
+		}
 		if err != nil {
 			return
 		}
-		if err = grant(ctx, c, s.Lower, s.User, 1); err != nil {
+		if !clone {
+			err = grant(ctx, c, s.Lower, s.User, 1)
+		}
+		if err != nil {
 			return
 		}
 	}
-	err = grant(ctx, c, s.Upper, s.User, 15)
+	if !clone {
+		err = grant(ctx, c, s.Upper, s.User, 15)
+	}
 	return
+}
+
+// The temporary ordinary account owns its username-prefixed destination.
+// It copies the published image through the server's generic bucket COW, then
+// makes the cloned image self-contained before the gateway publishes a claim.
+func cloneSessionRoot(ctx context.Context, c config, source, destination client.ID) error {
+	e := client.Encoder{}
+	e.ID(source)
+	e.ID(destination)
+	if _, err := control(ctx, c, client.BucketClone, e.B); err != nil {
+		return err
+	}
+	conn, err := client.Dial(ctx, c.URI, c.Username, c.Password, destination, "fs")
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	inherited, _, err := conn.Get(ctx, manifestID)
+	if err != nil {
+		return err
+	}
+	var m manifest
+	if err = json.Unmarshal(inherited, &m); err != nil || m.Schema != 2 || m.RootBucket != source {
+		return errors.New("unexpected cloned image manifest")
+	}
+	m.RootBucket = destination
+	rebased, err := json.Marshal(m)
+	if err != nil {
+		return err
+	}
+	if _, err = conn.CAS(ctx, manifestID, 0, inherited, rebased, client.CASOptions{Scope: client.CASObject, MutationOptions: client.MutationOptions{RequestID: client.NewRequestID()}}); err != nil {
+		return err
+	}
+	return conn.Sync(ctx)
 }
 
 // errSessionActive is an expected collection deferral. The command exits 75
@@ -226,12 +287,15 @@ func removeBootSession(ctx context.Context, c config, user, upper, lower client.
 	return removeImageSession(ctx, c, user, upper, lower, false, records...)
 }
 func removeImageSession(ctx context.Context, c config, user, upper, lower client.ID, edit bool, records ...string) error {
-	if upper == (client.ID{}) || lower == (client.ID{}) || user == (client.ID{}) || (upper == lower) != edit {
-		return errors.New("session mode does not match bucket identities; refusing cleanup")
-	}
 	record := ""
 	if len(records) > 0 {
 		record = records[0]
+	}
+	return removeImageSessionMode(ctx, c, user, upper, lower, edit, false, record)
+}
+func removeImageSessionMode(ctx context.Context, c config, user, upper, lower client.ID, edit, clone bool, record string) error {
+	if upper == (client.ID{}) || lower == (client.ID{}) || user == (client.ID{}) || (upper == lower) != edit {
+		return errors.New("session mode does not match bucket identities; refusing cleanup")
 	}
 	releaseRecord, err := lockSessionRecord(record)
 	if err != nil {
@@ -277,10 +341,39 @@ func removeImageSession(ctx context.Context, c config, user, upper, lower client
 		}
 	}
 	pendingUser := userPhase == sessionUserStarted || neverStarted && userPhase == ""
-	if err := byID(ctx, c, client.UserDelete, user); err != nil {
+	revokeRead := func() error {
+		e := client.Encoder{}
+		e.ID(lower)
+		e.ID(user)
+		if _, err := control(ctx, c, client.BucketRevoke, e.B); err != nil {
+			var a *apiError
+			if !errors.As(err, &a) || a.Status != 404 {
+				return fmt.Errorf("revoke temporary boot read grant: %w", err)
+			}
+		}
+		return nil
+	}
+	if clone {
+		// A COW child may still reference source data while being retired.
+		// Remove the session's source grant before publishing child deletion.
+		if err := revokeRead(); err != nil {
+			return err
+		}
+	}
+	deleteUser := func() error {
+		if !clone {
+			return byID(ctx, c, client.UserDelete, user)
+		}
+		e := client.Encoder{}
+		e.ID(user)
+		e.Bool(true) // atomically retire all exclusive prefix buckets
+		_, err := control(ctx, c, client.UserDelete, e.B)
+		return err
+	}
+	if err := deleteUser(); err != nil {
 		var a *apiError
 		if !errors.As(err, &a) || a.Status != 404 {
-			return err
+			return fmt.Errorf("delete temporary boot user: %w", err)
 		}
 		if pendingUser {
 			return errSessionProvisioningPending
@@ -292,17 +385,17 @@ func removeImageSession(ctx context.Context, c config, user, upper, lower client
 			return err
 		}
 	}
-	e := client.Encoder{}
-	e.ID(lower)
-	e.ID(user)
-	if _, err := control(ctx, c, client.BucketRevoke, e.B); err != nil {
-		var a *apiError
-		if !errors.As(err, &a) || a.Status != 404 {
+	if !clone {
+		if err := revokeRead(); err != nil {
 			return err
 		}
 	}
 	if edit {
 		return nil // The image belongs to the administrator, never to the session.
+	}
+	if clone {
+		// UserDelete already published deletion of the exclusive COW bucket.
+		return markSessionCleanupComplete(record, user, upper, lower)
 	}
 	// DELETE persists a blocked namespace and schedules batched cluster purge.
 	// Clearing object-by-object first is unnecessary and much more expensive.
@@ -409,19 +502,19 @@ func publishNativeRoot(ctx context.Context, c config, dir string, id client.ID) 
 }
 func nativeCommand(ctx context.Context, c config, cmd string, args []string, size uint64, record, imageName string) error {
 	switch cmd {
-	case "boot-session-create", "edit-session-create":
+	case "boot-session-create", "edit-session-create", "clone-session-create":
 		if len(args) != 1 {
 			return errors.New("one root bucket required")
 		}
 		if imageName == "" {
 			imageName = args[0]
 		}
-		s, err := newImageSession(ctx, c, args[0], imageName, size, record, cmd == "edit-session-create")
+		s, err := newImageSession(ctx, c, args[0], imageName, size, record, cmd == "edit-session-create", cmd == "clone-session-create")
 		if err != nil {
 			return err
 		}
 		return json.NewEncoder(os.Stdout).Encode(s)
-	case "boot-session-delete", "edit-session-delete":
+	case "boot-session-delete", "edit-session-delete", "clone-session-delete":
 		if len(args) != 3 {
 			return errors.New("user ID, upper bucket ID and lower bucket ID required")
 		}
@@ -437,7 +530,7 @@ func nativeCommand(ctx context.Context, c config, cmd string, args []string, siz
 		if err != nil {
 			return err
 		}
-		return removeImageSession(ctx, c, user, upper, lower, cmd == "edit-session-delete", record)
+		return removeImageSessionMode(ctx, c, user, upper, lower, cmd == "edit-session-delete", cmd == "clone-session-delete", record)
 	}
 	return errors.New("unknown native command")
 }
