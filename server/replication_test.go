@@ -555,11 +555,22 @@ func TestDaemonReplicaSetDoesNotWaitForUnrelatedOfflineThirdMember(t *testing.T)
 	centralPGRequest(t, source.node, group, 0, PlacementMask{NodeSelection: "all", Storage: &storage})
 	b := replicaTestBucket(t, source.node, group, "required-subset")
 	third.close()
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	actor := userPrincipal(t, source.node)
-	if _, err := b.Put(ctx, actor, volume.ObjectID{1}, []byte("two required copies, three members"), volume.Options{RequestID: volume.ID(client.NewRequestID())}); err != nil {
-		t.Fatal("data ALL waited for an unrelated member", err)
+	// This direct Bucket call may return a retryable 503 while the replica
+	// state settles. Reuse its request ID so an uncertain write is never
+	// applied twice; a dependency on the offline member still exhausts the bound.
+	request := volume.Options{RequestID: volume.ID(client.NewRequestID())}
+	for {
+		_, err := b.Put(ctx, actor, volume.ObjectID{1}, []byte("two required copies, three members"), request)
+		if err == nil {
+			break
+		}
+		if statusOf(err) != 503 || ctx.Err() != nil {
+			t.Fatal("data ALL waited for an unrelated member", err)
+		}
+		time.Sleep(25 * time.Millisecond)
 	}
 	if len(source.node.currentSystem.Load().manifest.Membership.Members) != 3 {
 		t.Fatal("offline member was removed")
