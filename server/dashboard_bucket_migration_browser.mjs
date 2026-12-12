@@ -14,9 +14,14 @@ try{
  await page.locator('#password').fill(cfg.password);
  await page.locator('#login-form button[type=submit]').click();
  await page.locator('[data-view="buckets"]').click();
- const button=page.locator(`[data-bucket-action="encrypt"][data-id="${cfg.bucketID}"]`);
- console.log('migration browser: waiting for action');
- await button.waitFor();await button.click();
+ const editor=page.locator(`[data-bucket-edit="${cfg.bucketID}"]`);
+ console.log('migration browser: opening bucket settings');
+ await editor.waitFor();await editor.click();
+ const encryption=page.locator('#bucket-encryption');
+ await encryption.waitFor({state:'visible'});
+ assert.equal(await encryption.isChecked(),false);
+ assert.equal(await page.locator('#bucket-lock').locator('..').innerText(),'Schreibgeschützt');
+ await encryption.check();
  console.log('migration browser: waiting for credential');
  await page.locator('#bucket-key-dialog').waitFor({state:'visible'});
  await page.locator('#bucket-key-user').selectOption(cfg.userID);
@@ -29,6 +34,8 @@ try{
   const state=await page.evaluate(id=>({step:JSON.parse(localStorage.getItem('stqr-bucket-encryption:'+location.origin+':'+id)).step,body:document.body.innerText.slice(-250)}),cfg.bucketID);
   console.log('migration browser state',JSON.stringify(state),'page errors',JSON.stringify(errors));throw error;
  }
+ await page.waitForFunction(()=>document.getElementById('bucket-encryption')?.checked);
+ assert.equal(await encryption.isDisabled(),true);
  const result=await page.evaluate(async cfg=>{
   const {NodeConnection}=await import('/assets/protocol.js');
   const {Client}=await import('/assets/sdk/index.mjs');

@@ -177,13 +177,26 @@ return `<tr data-bucket="${b.id}"><td><div class="user-cell"><span class="bucket
   }catch(e){$('bucket-create-error').textContent=e.message;return}finally{if(editor?.bucket===draft){editor.ready=ready;$('bucket-create-submit').disabled=!ready}}
  }
  function openEditor(id){const b=buckets.find(b=>b.id===id);if(!b||b.id===SYSTEM||b.desired_policy||b.state==='deleting')return;fillEditor(b,false);$('bucket-create-dialog').showModal();refreshQuota();renderState(b);openAccess(id)}
- function renderState(b){$('bucket-lock').checked=b.state==='locked';$('bucket-lock').disabled=false;$('bucket-state-error').textContent='';lockRetry=null}
+ function renderState(b){$('bucket-lock').checked=b.state==='locked';$('bucket-lock').disabled=false;$('bucket-encryption').checked=!!b.encrypted;$('bucket-encryption').disabled=!!b.encrypted||!!migrationRun;$('bucket-state-error').textContent='';lockRetry=null}
  $('bucket-lock').onchange=async()=>{
   const control=$('bucket-lock'),owner=editor,b=owner.bucket,locked=control.checked;
   if(lockRetry?.locked!==locked)lockRetry={locked,id:newID()};control.disabled=true;$('bucket-state-error').textContent='';
   try{await connection().lockBucket(b.id,locked,lockRetry.id);if(editor===owner)lockRetry=null;await load()}
   catch(e){if(editor===owner){control.checked=!locked;$('bucket-state-error').textContent=e.message}}
   finally{if(editor===owner)control.disabled=false}
+ };
+ $('bucket-encryption').onchange=async()=>{
+  const control=$('bucket-encryption'),owner=editor,b=owner?.bucket;
+  if(!b)return;
+  if(!control.checked){control.checked=!!b.encrypted;return}
+  control.disabled=true;$('bucket-state-error').textContent='';
+  try{
+   if(migrationRun)throw Error('Eine Bucket-Verschlüsselung läuft bereits.');
+   await startEncryptionMigration(b,!!findMigrationForBucket(b.id));
+   if(editor===owner)control.checked=true;
+  }catch(error){
+   if(editor===owner){control.checked=false;$('bucket-state-error').textContent=error.message}
+  }finally{if(editor===owner)control.disabled=!!control.checked||!!migrationRun}
  };
  function updateFields(){
   const ram=$('bucket-storage').value==='ram';$('bucket-storage-note').textContent=ram?'RAM-Inhalte bleiben nur erhalten, solange eine Replik lebt.':'HDD darf bei Bedarf auf SSD liegen. SSD bleibt auf SSD.';
