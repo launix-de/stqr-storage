@@ -102,6 +102,9 @@ func TestKSTQRVirtualMachine(t *testing.T) {
 		module = filepath.Join(root, "kstqr.ko")
 	}
 	copyFile(module, "kstqr.ko", 0600)
+	if dependency := os.Getenv("STQR_KERNEL_PRELOAD_MODULE"); dependency != "" {
+		copyFile(dependency, "preload.ko", 0600)
+	}
 	run("cc", "-static", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-o", filepath.Join(initrdRoot, "mount.kstqr"), filepath.Join(root, "mount.c"))
 	run("cc", "-static", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-o", filepath.Join(initrdRoot, "smoke"), filepath.Join(root, "tests/smoke.c"))
 	run("cc", "-static", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-o", filepath.Join(initrdRoot, "reference-limit"), filepath.Join(root, "tests/reference_limit.c"))
@@ -1274,6 +1277,19 @@ rmmod kstqr
 		if _, err := fs.Create(ctx, client.FilesystemRootID(), "live-directory", 0755, 0, 0, true); err != nil {
 			t.Fatal(err)
 		}
+		if os.Getenv("STQR_KERNEL_OVERLAY") == "1" {
+			dir, err := fs.Lookup(ctx, client.FilesystemRootID(), "live-directory")
+			if err != nil {
+				t.Fatal(err)
+			}
+			state, err := fs.Create(ctx, dir.ID, "state.json", 0600, 0, 0, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err = fs.WriteAt(ctx, state.ID, []byte("old checkpoint"), 0); err != nil {
+				t.Fatal(err)
+			}
+		}
 		if os.Getenv("STQR_KERNEL_OVERLAY_ATTRS") == "1" {
 			dir, err := fs.Lookup(ctx, client.FilesystemRootID(), "live-directory")
 			if err != nil {
@@ -1752,6 +1768,9 @@ poweroff -f
 	// raw object tests and other fixture buckets retain hexadecimal IDs.
 	init = strings.ReplaceAll(init, "--bucket "+b.ID().String()+" ", "--bucket kernel-vm ")
 	init = strings.ReplaceAll(init, "--readonly-bucket "+b.ID().String()+" ", "--readonly-bucket kernel-vm ")
+	if os.Getenv("STQR_KERNEL_PRELOAD_MODULE") != "" {
+		init = strings.Replace(init, "insmod /kstqr.ko\n", "insmod /preload.ko\ninsmod /kstqr.ko\n", 1)
+	}
 	if err = os.WriteFile(filepath.Join(initrdRoot, "init"), []byte(init), 0755); err != nil {
 		t.Fatal(err)
 	}
