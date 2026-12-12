@@ -2,14 +2,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {entityRate,nodeRate,bucketThroughput,bucketTotals,bucketRates,recordRateSnapshot,recordAccumulatorRates,sumRatePairs,userTrafficSummary,RateRefreshQueue} from './dashboard/throughput.js';
-import {formatRate,ratePairHTML} from './dashboard/numbers.js';
+import {formatRate,ratePairHTML,formatErrorRate,errorRatePairHTML} from './dashboard/numbers.js';
 import {NodeConnection,OP,Reader,Writer,envelope} from './dashboard/protocol.js';
 
 const pair=(last,average)=>({last,average});
 function source(node='n',boot='a'){
  const entry={};
- recordRateSnapshot(entry,{node,boot,captured:4000000000n,io:{read:123456789n,write:0n,logicalRead:12000n,logicalWrite:18000n},volumes:[{id:'v'}],buckets:[{id:'b'},{id:'c'}]},1000);
- recordAccumulatorRates(entry,{schema:1,node,boot,captured_ns:'4000000000',half_life_ns:'604800000000000',io:{read:pair(2000,1000),write:pair(4000,2500)},user_io:{logicalRead:pair(3000,2000),logicalWrite:pair(6000,3000)},volumes:{v:{read:pair(2000,123.5),write:pair(0,0)}},buckets:{b:{logicalRead:pair(3000,1000),logicalWrite:pair(4000,2000)},c:{logicalRead:pair(1000,500),logicalWrite:pair(2000,750)}},users:{u:{logicalRead:pair(3000,1000),logicalWrite:pair(4000,2000)}}},1000);
+ recordRateSnapshot(entry,{node,boot,captured:4000000000n,io:{read:123456789n,write:0n,logicalRead:12000n,logicalWrite:18000n,errors:3n},volumes:[{id:'v',io:{errors:3n}}],buckets:[{id:'b'},{id:'c'}]},1000);
+ recordAccumulatorRates(entry,{schema:1,node,boot,captured_ns:'4000000000',half_life_ns:'604800000000000',io:{read:pair(2000,1000),write:pair(4000,2500),errors:pair(0.333,0.00000123)},user_io:{logicalRead:pair(3000,2000),logicalWrite:pair(6000,3000)},volumes:{v:{read:pair(2000,123.5),write:pair(0,0),errors:pair(0.333,0.00000123)}},buckets:{b:{logicalRead:pair(3000,1000),logicalWrite:pair(4000,2000)},c:{logicalRead:pair(1000,500),logicalWrite:pair(2000,750)}},users:{u:{logicalRead:pair(3000,1000),logicalWrite:pair(4000,2000)}}},1000);
  return entry;
 }
 
@@ -20,10 +20,15 @@ test('rates use server completed frames, preserve fractions, and ignore cumulati
  assert.deepEqual(nodeRate(entry,'read',1000),pair(2000,1000));
  assert.equal(entityRate(entry,'volumes','missing','read',1000),null);
  assert.deepEqual(entityRate(entry,'volumes','v','write',1000),pair(0,0));
+ assert.deepEqual(entityRate(entry,'volumes','v','errors',1000),pair(0.333,0.00000123));
+ assert.deepEqual(nodeRate(entry,'errors',1000),pair(0.333,0.00000123));
  assert.equal(nodeRate({received:1000,snapshot:entry.snapshot,previous:{boot:'a',captured:1000000000n,io:{read:0n}}},'read',1000),null);
  assert.equal(formatRate(123.5),'123,5 B/s');
  assert.equal(ratePairHTML(pair(2048,1024)),'<strong class="rate-current">2 KiB/s</strong><small class="rate-average">ø 1 KiB/s</small>');
  assert.equal(ratePairHTML(null),'<strong class="rate-current">—</strong><small class="rate-average">ø —</small>');
+ assert.equal(formatErrorRate(0.333),'0,333 Fehler/s');
+ assert.equal(formatErrorRate(0.00000123),'0,00000123 Fehler/s');
+ assert.equal(errorRatePairHTML(pair(0.333,0.00000123)),'<strong class="rate-current">0,333 Fehler/s</strong><small class="rate-average">ø 0,00000123 Fehler/s</small>');
 });
 
 test('missing, stale and wrong-source frames remain unknown, including weekly mean',()=>{
