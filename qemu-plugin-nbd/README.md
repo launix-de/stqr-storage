@@ -5,6 +5,93 @@ block devices through a private Unix NBD socket. QEMU's existing NBD driver
 connects without rebuilding QEMU. QMP `blockdev-add`/`device_add` can hot-plug
 devices; sync and unmount the guest filesystem before removal.
 
+## Which program do I need?
+
+Use `stqr-nbd` to create, inspect, grow, and serve virtual disks stored in a
+STQR bucket. It authenticates to STQR and serves every named disk in that bucket
+as an NBD export on a **local Unix socket**. QEMU can connect to that socket.
+
+Use `stqr-nbd-client` to attach an NBD export from a **TCP/IPv4 server** to a
+Linux `/dev/nbdN` device, primarily during network boot. It does not open a
+STQR bucket or connect to the Unix socket created by `stqr-nbd serve`. The TCP
+endpoint must already provide the NBD export. The client requests the server's
+default export (the empty export name).
+
+## `stqr-nbd` command reference
+
+```text
+stqr-nbd [-config FILE] (-bucket NAME | -bucket-id HEX32) [OPTIONS] create DEVICE
+stqr-nbd [-config FILE] (-bucket NAME | -bucket-id HEX32) list
+stqr-nbd [-config FILE] (-bucket NAME | -bucket-id HEX32) info DEVICE
+stqr-nbd [-config FILE] (-bucket NAME | -bucket-id HEX32) -size BYTES resize DEVICE
+stqr-nbd -socket PATH -size BYTES resize DEVICE
+stqr-nbd [-config FILE] (-bucket NAME | -bucket-id HEX32) -socket PATH [OPTIONS] serve
+```
+
+Put options before the command. `-config` selects a STQR YAML or private JSON
+credentials file; the default is `stqr.yaml`. Select a bucket by name or by its
+32-digit hexadecimal ID. The bucket must already exist and the credentials must
+have the required grants. `create`, `list`, `info`, and `resize` print JSON.
+
+| Command | What it does |
+| --- | --- |
+| `create DEVICE` | Creates a sparse disk of `-size` bytes. Requires write access. |
+| `list` | Lists all named disks in the bucket. |
+| `info DEVICE` | Shows one disk's metadata. |
+| `resize DEVICE` | Grows a disk to `-size` bytes. With `-socket`, asks the running exporter through its local control socket, without loading credentials. Requires a writable exporter. |
+| `serve` | Serves all named disks over the private Unix socket given by `-socket`. |
+
+`-size` is an absolute size in bytes, positive and a multiple of 512, up to
+`2^63-1`. Shrinking is unsupported. `-readonly` opens a bucket for reading and
+disallows create and resize. `-default-export NAME` selects the disk returned
+when an NBD client asks for an empty export name. `-max-connections N` limits
+simultaneous NBD connections (default 64). `-connect-timeout DURATION` limits
+the initial STQR connection (default 25s).
+
+For `create`, `-manufacturer` (default `STQR`), `-model` (default `Striped block
+device`), and `-serial` (default: device UUID) set disk metadata. Each disk is
+stored in 1-MiB stripes. The exporter has no payload cache. Run `stqr-nbd -h`
+for the complete option list.
+
+```sh
+stqr-nbd -bucket vm-disks -size 10737418240 create rootfs
+stqr-nbd -bucket vm-disks list
+stqr-nbd -bucket vm-disks info rootfs
+stqr-nbd -bucket vm-disks -size 21474836480 resize rootfs
+stqr-nbd -bucket vm-disks -socket /run/stqr-nbd.sock -default-export rootfs serve
+# In a separate shell, while the exporter is running:
+stqr-nbd -socket /run/stqr-nbd.sock -size 32212254720 resize rootfs
+```
+
+## `stqr-nbd-client` command reference
+
+```text
+stqr-nbd-client IPv4 PORT /dev/nbdN [--root-storage]
+```
+
+`IPv4` is a numeric IPv4 address, `PORT` is a TCP port from 1 to 65535, and
+`/dev/nbdN` is the Linux NBD device to attach. The program performs the NBD
+newstyle handshake, requests the default export, and returns after Linux reports
+the export's full size for the block device. The export must be writable and its
+size must be nonzero and divisible by 4096. The kernel NBD driver and permission
+to configure the chosen device are required. A disk created by `stqr-nbd` can
+have a size divisible by 512 but not 4096; such a disk cannot be attached with
+this client.
+
+```sh
+stqr-nbd-client 192.168.1.50 10809 /dev/nbd0
+stqr-nbd-client 10.0.0.10 10809 /dev/nbd0 --root-storage
+```
+
+By default, the client leaves a background handler running for the legacy NBD
+ioctl connection. It moves that handler into a new session and changes its root
+to `/run`, so it does not keep the temporary initramfs mounted. With
+`--root-storage`, it instead attaches through the kernel's NBD Generic Netlink
+interface and exits once the device size is ready. This mode requires kernel
+support for that interface; it leaves the connection attached after the client
+process exits, including across service restarts. Neither mode encrypts the
+TCP connection; use a trusted network or a separately secured transport.
+
 ## Build and run
 
 ```sh

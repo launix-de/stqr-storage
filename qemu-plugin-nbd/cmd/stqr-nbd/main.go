@@ -28,9 +28,9 @@ func run() (result error) {
 	model := f.String("model", "Striped block device", "device model")
 	serial := f.String("serial", "", "serial (default device UUID)")
 	limit := f.Int("max-connections", 64, "simultaneous NBD connections")
-	connectTimeout := f.Duration("connect-timeout", 25*time.Second, "maximum time to connect and acquire the bucket lease")
+	connectTimeout := f.Duration("connect-timeout", 25*time.Second, "maximum time for the initial STQR connection")
 	f.Usage = func() {
-		fmt.Fprintln(f.Output(), "Usage: stqr-nbd --config FILE --bucket NAME [OPTIONS] create DEVICE\n       stqr-nbd --config FILE --bucket NAME list|info DEVICE\n       stqr-nbd --config FILE --bucket NAME --size BYTES resize DEVICE\n       stqr-nbd --socket PATH --size BYTES resize DEVICE\n       stqr-nbd --config FILE --bucket NAME --socket PATH serve\nAll named devices in the bucket are NBD exports. Stripes are 1 MiB; no data cache.")
+		fmt.Fprintln(f.Output(), "Usage: stqr-nbd [-config FILE] (-bucket NAME | -bucket-id HEX32) [OPTIONS] create DEVICE\n       stqr-nbd [-config FILE] (-bucket NAME | -bucket-id HEX32) list\n       stqr-nbd [-config FILE] (-bucket NAME | -bucket-id HEX32) info DEVICE\n       stqr-nbd [-config FILE] (-bucket NAME | -bucket-id HEX32) -size BYTES resize DEVICE\n       stqr-nbd -socket PATH -size BYTES resize DEVICE\n       stqr-nbd [-config FILE] (-bucket NAME | -bucket-id HEX32) -socket PATH [OPTIONS] serve\n\nManage named virtual disks in a STQR bucket or serve them over a private Unix NBD socket.\nPut flags before the command. See qemu-plugin-nbd/README.md for examples and constraints.")
 		f.PrintDefaults()
 	}
 	if e := f.Parse(os.Args[1:]); e != nil {
