@@ -208,7 +208,11 @@ func newImageSession(ctx context.Context, c config, lowerName, imageName string,
 			creator = config{URI: c.URI, Username: s.Username, Password: s.Password}
 			name = s.Username + "-" + s.Upper.String()
 		}
-		s.Upper, err = createIDWithQuota(ctx, creator, name, s.Upper, quota)
+		if clone {
+			err = client.CreatePrefixBucketWithID(ctx, creator.URI, creator.Username, creator.Password, name, client.BucketID(s.Upper))
+		} else {
+			s.Upper, err = createIDWithQuota(ctx, creator, name, s.Upper, quota)
+		}
 		if err != nil {
 			return
 		}

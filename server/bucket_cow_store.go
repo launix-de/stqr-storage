@@ -243,12 +243,23 @@ func (s *Server) cowPeerMutation(ctx context.Context, m client.Message, bucket v
 		if d.Done() != nil {
 			return nil, client.ErrProtocol
 		}
-		b, err := s.Bucket(bucket)
-		if err != nil {
+		if _, err := s.Bucket(bucket); err != nil {
 			return nil, err
 		}
-		for _, v := range b.allVolumes() {
-			if err := v.Sync(); err != nil {
+		// A clone needs the source's accepted writes durable. Syncing every
+		// backing volume would also wait for unrelated buckets on that volume.
+		s.durability.mu.Lock()
+		state := s.durability.buckets[bucket]
+		var pending []durabilityVolume
+		if state != nil {
+			pending = make([]durabilityVolume, 0, len(state.volumes))
+			for v, generation := range state.volumes {
+				pending = append(pending, durabilityVolume{v, generation})
+			}
+		}
+		s.durability.mu.Unlock()
+		for _, ref := range pending {
+			if err := ref.v.CheckpointThrough(ref.generation); err != nil {
 				return nil, err
 			}
 		}

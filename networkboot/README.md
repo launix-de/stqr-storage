@@ -5,12 +5,18 @@ finishing an interrupted installation, and booting diskless machines from STQR o
 PXE. A separate gateway provides the boot services; the storage nodes continue
 running the normal STQR daemon.
 
-The commands below run **from the STQR repository root**. The gateway needs a
-private administrator client configuration; it uses that credential locally to
-create a different temporary ordinary user for each boot. Only that temporary
-user's credential is sent to the booting client. The published image contains
-neither credential. Pass the private file with `--config` if `stqr.yaml` contains
-only the bootstrap administrator's public key.
+The commands below run **from the STQR repository root**. Put the gateway's
+administrator client credential in `networkboot/admin.json` with mode `0700`:
+
+```json
+{"uri":"http://127.0.0.1:7419","username":"admin","password":"YOUR_PASSWORD"}
+```
+
+`uri` defaults to `http://127.0.0.1:7419` when omitted. The gateway uses this
+file locally to create a different temporary ordinary user for each boot. Only
+that temporary user's credential is sent to the booting client. The published
+image contains neither credential. `networkboot/admin.json` is ignored by Git;
+`stqr.yaml` keeps only the public key.
 `ubuntu` is an example **bucket name**; replace it with your template's name.
 You do not need object IDs or temporary-directory names for the normal workflow.
 
@@ -21,14 +27,14 @@ You do not need object IDs or temporary-directory names for the normal workflow.
 ./networkboot/prepare-system ubuntu /path/to/ubuntu.iso
 
 # Start a gateway for a local diskless QEMU test.
-./networkboot/serve ubuntu --no-dhcp --config /path/to/private-admin.json
+./networkboot/serve ubuntu --no-dhcp
 
 # In another terminal:
 ./networkboot/test-boot
 
 # For physical PXE clients, run the gateway with Proxy-DHCP/TFTP instead.
 # Stop the test gateway first; both use the same HTTP port.
-sudo ./networkboot/serve ubuntu --config /path/to/private-admin.json
+sudo ./networkboot/serve ubuntu
 ```
 
 Initial preparation publishes automatically after the installer VM exits. Subsequent edits mount the published filesystem directly and save in place. Wait for
@@ -273,7 +279,7 @@ First publish the template successfully. Start an HTTP-only gateway in one
 terminal:
 
 ```sh
-./networkboot/serve ubuntu --no-dhcp --config /path/to/private-admin.json
+./networkboot/serve ubuntu --no-dhcp
 ```
 
 Wait for `PXE ready`. In another terminal:

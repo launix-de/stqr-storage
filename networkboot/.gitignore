@@ -1,4 +1,5 @@
 /bin/
+/admin.json
 /stqr-bootctl
 __pycache__/
 *.pyc

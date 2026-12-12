@@ -22,7 +22,7 @@ import threading
 import time
 import urllib.parse
 from native_sessions import NativeSessions
-from common import cli, BIN, ctl, require, run, boot_network
+from common import cli, BIN, HERE, ctl, require, run, boot_network
 
 
 class BootHTTPHandler(http.server.BaseHTTPRequestHandler):
@@ -139,7 +139,7 @@ def default_cache(uid):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--config', default='stqr.yaml', help='STQR YAML (default: ./stqr.yaml) or private credentials JSON')
+    p.add_argument('--config', help='private gateway credentials JSON or STQR YAML (default: networkboot/admin.json)')
     p.add_argument('bucket', nargs='?', help='published base bucket')
     p.add_argument('--base-bucket', help=argparse.SUPPRESS)
     p.add_argument('--server', help='own IPv4 address reachable by clients')
@@ -162,6 +162,27 @@ def main():
     p.add_argument('--ready-file', type=Path, help=argparse.SUPPRESS)
     p.add_argument('--check', action='store_true', help='validate dependencies/config without starting services')
     args = p.parse_args()
+    if args.config is None:
+        path = HERE / 'admin.json'
+        try:
+            mode = path.stat().st_mode
+        except FileNotFoundError:
+            p.error(f'gateway credentials missing: {path}; create a private JSON file with username and password (uri defaults to http://127.0.0.1:7419)')
+        if not stat.S_ISREG(mode) or stat.S_IMODE(mode) != 0o700:
+            p.error(f'gateway credentials must be a private regular file (mode 0700): {path}')
+        try:
+            data = json.loads(path.read_text())
+        except (OSError, ValueError) as error:
+            p.error(f'invalid gateway credentials in {path}: {error}')
+        if not isinstance(data, dict):
+            p.error(f'gateway credentials in {path} must be a JSON object')
+        missing = [key for key in ('username', 'password') if not isinstance(data.get(key), str) or not data[key]]
+        if missing:
+            p.error(f'gateway credentials in {path} are missing: {", ".join(missing)}')
+        if data.get('uri') is not None and (not isinstance(data['uri'], str) or not data['uri']):
+            p.error(f'gateway credentials in {path} have an invalid uri')
+        args.config = {'uri': data.get('uri') or 'http://127.0.0.1:7419',
+                       'username': data['username'], 'password': data['password']}
     if args.bucket and args.base_bucket:
         p.error('specify the base bucket only once')
     args.base_bucket = args.bucket or args.base_bucket

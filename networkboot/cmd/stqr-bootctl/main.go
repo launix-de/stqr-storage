@@ -204,6 +204,21 @@ func createIDWithQuota(ctx context.Context, c config, name string, id client.ID,
 	return id, err
 }
 func loadConfig(path string) (config, error) {
+	if path == "-" {
+		var c config
+		decoder := json.NewDecoder(io.LimitReader(os.Stdin, 65537))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&c); err != nil {
+			return c, err
+		}
+		if err := decoder.Decode(new(any)); err != io.EOF {
+			return c, errors.New("stdin credentials must contain exactly one JSON object")
+		}
+		if c.URI == "" || c.Username == "" || c.Password == "" {
+			return c, errors.New("uri, username and password required")
+		}
+		return c, nil
+	}
 	c, err := nbd.LoadConfig(path)
 	return config{URI: c.URL, Username: c.Username, Password: c.Password}, err
 }
