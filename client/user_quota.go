@@ -4,6 +4,7 @@ package client
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -281,11 +282,22 @@ func ClonePrefixBucket(ctx context.Context, endpoint, username, password string,
 // CreatePrefixBucketCopy creates name and links a COW snapshot from source.
 // On failure destination is returned for reconciliation and may be absent/empty;
 // creation and cloning are two explicit operations, not a cross-request atomic
-// transaction. Retry only ClonePrefixBucket with operation=ID(destination).
+// transaction. The clone operation ID is derived from the destination with a
+// separate domain so it cannot collide with the preceding create receipt.
+// Retry only ClonePrefixBucket with operation=PrefixCloneOperationID(destination).
+func PrefixCloneOperationID(destination BucketID) ID {
+	hash := sha256.New()
+	hash.Write([]byte("stqr-prefix-clone-v1"))
+	hash.Write(destination[:])
+	var id ID
+	copy(id[:], hash.Sum(nil))
+	return id
+}
+
 func CreatePrefixBucketCopy(ctx context.Context, endpoint, username, password, name string, source BucketID) (BucketID, error) {
 	destination, err := CreatePrefixBucket(ctx, endpoint, username, password, name)
 	if err != nil {
 		return destination, err
 	}
-	return destination, ClonePrefixBucket(ctx, endpoint, username, password, source, destination, ID(destination))
+	return destination, ClonePrefixBucket(ctx, endpoint, username, password, source, destination, PrefixCloneOperationID(destination))
 }

@@ -19,7 +19,7 @@ class EditorIsolation(unittest.TestCase):
     def test_manual_editor_cannot_listen_on_the_boot_lan(self):
         script = load('serve')
         error = io.StringIO()
-        with patch.object(sys, 'argv', ['serve', 'ubuntu', '--edit', '--no-dhcp', '--bind', '192.0.2.10']), patch.object(script, 'ctl') as ctl, patch.object(script, 'require'), patch.object(script.http.server, 'ThreadingHTTPServer') as server, contextlib.redirect_stderr(error), self.assertRaises(SystemExit):
+        with patch.object(sys, 'argv', ['serve', 'ubuntu', '--config', 'test-config.json', '--edit', '--no-dhcp', '--bind', '192.0.2.10']), patch.object(script, 'ctl') as ctl, patch.object(script, 'require'), patch.object(script.http.server, 'ThreadingHTTPServer') as server, contextlib.redirect_stderr(error), self.assertRaises(SystemExit):
             script.main()
         self.assertIn('editor HTTP listener must bind to loopback', error.getvalue())
         ctl.assert_not_called()
@@ -43,7 +43,7 @@ class EditorIsolation(unittest.TestCase):
                     script.main()
                 except BaseException as error:
                     failures.append(error)
-            args = ['serve', 'ubuntu', '--edit', '--no-dhcp', '--http-port', '0',
+            args = ['serve', 'ubuntu', '--config', 'test-config.json', '--edit', '--no-dhcp', '--http-port', '0',
                     '--cache', str(cache), '--ready-file', str(ready)]
             with patch.object(sys, 'argv', args), patch.object(script, 'require'), patch.object(script, 'ctl'), patch.object(script, 'NativeSessions', return_value=sessions) as native, patch.object(script, 'cache_release', return_value=('cd' * 32, cache, '01' * 16)), patch.object(script.signal, 'signal', side_effect=lambda kind, handler: handlers.__setitem__(kind, handler)), patch.object(script.http.server, 'ThreadingHTTPServer', side_effect=listener), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                 worker = threading.Thread(target=run)
