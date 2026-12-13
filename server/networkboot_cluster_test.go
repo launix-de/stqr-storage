@@ -13,6 +13,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/launix-de/stqr-storage/client"
 )
 
 func TestClusterNetworkbootNBDWithQEMU(t *testing.T) {
@@ -160,6 +162,20 @@ func TestClusterNetworkbootNBDWithQEMU(t *testing.T) {
 	run("fetch", "image", filepath.Join(dir, "fetched"))
 	run("clone-image", "image", "copy")
 	run("check-image", "copy")
+	record := filepath.Join(dir, "temporary-boot.json")
+	bootRaw, err := invoke("--size", "8388608", "--session-record", record, "clone-session-create", "image")
+	if err != nil {
+		t.Fatalf("temporary user-owned boot clone: %v", err)
+	}
+	var boot struct {
+		User  client.ID `json:"user"`
+		Upper client.ID `json:"upper"`
+		Lower client.ID `json:"lower"`
+	}
+	if err := json.Unmarshal(bootRaw, &boot); err != nil || boot.User == (client.ID{}) || boot.Upper == (client.ID{}) || boot.Lower == (client.ID{}) {
+		t.Fatalf("temporary boot identity: %v", err)
+	}
+	run("--session-record", record, "clone-session-delete", boot.User.String(), boot.Upper.String(), boot.Lower.String())
 	run("create", "bd-copy")
 	run("clone", "image-bd", "bd-copy")
 	run("clear", "bd-copy")
