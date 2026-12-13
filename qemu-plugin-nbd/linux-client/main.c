@@ -47,20 +47,55 @@ static void writeall(int fd, const void *p, size_t n) {
     n -= (size_t)r;
   }
 }
+static void usage(FILE *out) {
+  fputs("stqr-nbd-client attaches a remote NBD disk to a Linux /dev/nbdN device.\n"
+        "It connects to a TCP/IPv4 NBD server and requests its default export\n"
+        "(the empty export name). The server must already be running.\n\n"
+        "Usage:\n"
+        "  stqr-nbd-client IPv4 PORT /dev/nbdN [--root-storage]\n"
+        "  stqr-nbd-client -h | --help\n\n"
+        "Arguments:\n"
+        "  IPv4        Numeric IPv4 address of the NBD server\n"
+        "  PORT        TCP port, from 1 to 65535\n"
+        "  /dev/nbdN   Linux NBD device to attach, for example /dev/nbd0\n\n"
+        "Options:\n"
+        "  --root-storage  Let the kernel own the connection after setup. Use this\n"
+        "                  for a root disk that must survive service restarts.\n"
+        "  -h, --help      Show this help and exit.\n\n"
+        "The export must be writable and its size must be nonzero and divisible\n"
+        "by 4096. The command returns after the device reports that full size.\n"
+        "Without --root-storage, a background process keeps the connection\n"
+        "active and releases the temporary initramfs. --root-storage requires\n"
+        "kernel NBD Generic Netlink support. This client uses plain TCP.\n\n"
+        "Examples:\n"
+        "  stqr-nbd-client 192.168.1.50 10809 /dev/nbd0\n"
+        "  stqr-nbd-client 10.0.0.10 10809 /dev/nbd0 --root-storage\n\n"
+        "stqr-nbd serve uses a local Unix socket; this TCP client does not\n"
+        "connect directly to that socket.\n", out);
+}
 int main(int argc, char **argv) {
+  if (argc == 2 &&
+      (strcmp(argv[1], "-h") == 0 || strcmp(argv[1], "--help") == 0)) {
+    usage(stdout);
+    return 0;
+  }
   int root_storage = argc == 5 && strcmp(argv[4], "--root-storage") == 0;
   if (argc != 4 && !root_storage) {
-    fputs("Usage: stqr-nbd-client IPv4 PORT /dev/nbdN [--root-storage]\n", stderr);
+    usage(stderr);
     return 2;
   }
   char *end;
   long port = strtol(argv[2], &end, 10);
-  if (*end || port < 1 || port > 65535)
+  if (*end || port < 1 || port > 65535) {
+    fputs("Invalid PORT: expected a number from 1 to 65535.\n", stderr);
     return 2;
+  }
   struct sockaddr_in address = {.sin_family = AF_INET,
                                 .sin_port = htons((uint16_t)port)};
-  if (inet_pton(AF_INET, argv[1], &address.sin_addr) != 1)
+  if (inet_pton(AF_INET, argv[1], &address.sin_addr) != 1) {
+    fputs("Invalid IPv4 address: use a numeric address such as 192.168.1.50.\n", stderr);
     return 2;
+  }
   int sock = socket(AF_INET, SOCK_STREAM, 0);
   if (sock < 0)
     fail("socket");

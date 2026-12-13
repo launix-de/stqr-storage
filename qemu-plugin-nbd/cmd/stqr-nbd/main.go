@@ -18,20 +18,53 @@ import (
 func run() (result error) {
 	f := flag.NewFlagSet("stqr-nbd", flag.ContinueOnError)
 	cfg := f.String("config", "stqr.yaml", "STQR YAML or private JSON credentials file")
-	bucket := f.String("bucket", "", "bucket name")
-	bucketID := f.String("bucket-id", "", "bucket ID instead of name")
-	size := f.Uint64("size", 0, "virtual bytes (multiple of 512)")
-	socket := f.String("socket", "", "private Unix NBD socket")
-	def := f.String("default-export", "", "optional export selected by an empty NBD name")
-	ro := f.Bool("readonly", false, "readonly exports")
-	vendor := f.String("manufacturer", "STQR", "device manufacturer")
-	model := f.String("model", "Striped block device", "device model")
-	serial := f.String("serial", "", "serial (default device UUID)")
-	limit := f.Int("max-connections", 64, "simultaneous NBD connections")
-	connectTimeout := f.Duration("connect-timeout", 25*time.Second, "maximum time to connect and acquire the bucket lease")
+	bucket := f.String("bucket", "", "name of the STQR bucket")
+	bucketID := f.String("bucket-id", "", "32-digit hexadecimal bucket ID instead of -bucket")
+	size := f.Uint64("size", 0, "new virtual disk size in bytes (positive multiple of 512)")
+	socket := f.String("socket", "", "private Unix socket for serve or live resize")
+	def := f.String("default-export", "", "disk to serve when an NBD client requests an empty name")
+	ro := f.Bool("readonly", false, "serve disks read-only; create and resize are unavailable")
+	vendor := f.String("manufacturer", "STQR", "manufacturer recorded when creating a disk")
+	model := f.String("model", "Striped block device", "model recorded when creating a disk")
+	serial := f.String("serial", "", "serial recorded when creating a disk (default: disk UUID)")
+	limit := f.Int("max-connections", 64, "maximum simultaneous NBD connections when serving")
+	connectTimeout := f.Duration("connect-timeout", 25*time.Second, "maximum time for the initial STQR connection")
 	f.Usage = func() {
-		fmt.Fprintln(f.Output(), "Usage: stqr-nbd --config FILE --bucket NAME [OPTIONS] create DEVICE\n       stqr-nbd --config FILE --bucket NAME list|info DEVICE\n       stqr-nbd --config FILE --bucket NAME --size BYTES resize DEVICE\n       stqr-nbd --socket PATH --size BYTES resize DEVICE\n       stqr-nbd --config FILE --bucket NAME --socket PATH serve\nAll named devices in the bucket are NBD exports. Stripes are 1 MiB; no data cache.")
+		fmt.Fprint(f.Output(), `stqr-nbd manages virtual disks stored in a STQR bucket. Each named disk is
+an NBD export. The serve command makes them available on a local Unix socket
+for QEMU or another NBD client.
+
+Usage:
+  stqr-nbd [-config FILE] (-bucket NAME | -bucket-id HEX32) -size BYTES create DEVICE
+  stqr-nbd [-config FILE] (-bucket NAME | -bucket-id HEX32) list
+  stqr-nbd [-config FILE] (-bucket NAME | -bucket-id HEX32) info DEVICE
+  stqr-nbd [-config FILE] (-bucket NAME | -bucket-id HEX32) -size BYTES resize DEVICE
+  stqr-nbd -socket PATH -size BYTES resize DEVICE
+  stqr-nbd [-config FILE] (-bucket NAME | -bucket-id HEX32) -socket PATH serve
+
+Commands:
+  create DEVICE   Create a sparse disk; requires -size and write access.
+  list            List the named disks in the bucket.
+  info DEVICE     Show a disk's size and metadata.
+  resize DEVICE   Grow a disk to -size bytes. With -socket, ask the running
+                  exporter directly; no config file or bucket login is needed.
+  serve           Serve all named disks on the private Unix socket.
+
+Options (put them before the command):
+`)
 		f.PrintDefaults()
+		fmt.Fprint(f.Output(), `
+Examples:
+  stqr-nbd -bucket vm-disks -size 10737418240 create rootfs
+  stqr-nbd -bucket vm-disks list
+  stqr-nbd -bucket vm-disks -socket /run/stqr-nbd.sock serve
+  stqr-nbd -socket /run/stqr-nbd.sock -size 21474836480 resize rootfs
+
+Create the bucket and grant access first. Disk sizes are bytes and must be
+positive multiples of 512. Resize can grow a disk, but cannot shrink it;
+reconnect NBD clients to see the new size. Create, list, info and resize
+print JSON. See qemu-plugin-nbd/README.md for the full storage guide.
+`)
 	}
 	if e := f.Parse(os.Args[1:]); e != nil {
 		return e
