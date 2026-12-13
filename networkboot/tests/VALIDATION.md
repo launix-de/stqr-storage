@@ -138,3 +138,33 @@ check bounded concurrent publication, sparse content, hardlinks, metadata,
 xattrs, invalid paths and failed stream verification before root publication.
 Gateway/PAM Python tests and the networkboot Go tests pass. Physical PXE,
 Secure Boot and a graphical STQR/PAM login remain deployment acceptance tests.
+
+## PAM home across local Ubuntu and PXE
+
+Use two disposable Ubuntu guests and a dedicated STQR test account named
+`pamfixture` with quota for its own home, no local namesake and no existing
+`probe` file. Point both home configurations at the same test server. Install
+the Debian package on the disk guest and publish the matching login payload
+and module for the PXE guest. Keep the PXE root credentials separate.
+
+Build with libpam0g-dev and copy the executable to /root in each guest.
+
+```sh
+cc -std=c11 -Wall -Wextra -Werror networkboot/tests/pam_guest.c -lpam -o pam-guest
+```
+
+As root in each test guest, use Bash to exercise the installed PAM stacks.
+Start with `local write`, then repeat with `local read` after a kernel upgrade
+and with `pxe read` on a fresh COW boot.
+
+```bash
+printf '%s\n' '@include common-auth' '@include common-account' '@include common-session' >/etc/pam.d/stqr-fixture
+read -rs -p 'Fixture password: ' secret
+printf '%s\n' "$secret" | /root/pam-guest local write
+unset secret
+```
+
+Expect `PAM_GUEST_OK`. Each run checks rejection of an incorrect password,
+two concurrent sessions, file access as the authenticated UID after one
+session closes, and the final close. Local homes unmount on last close.
+PXE homes remain mounted for the lifetime of the guest.

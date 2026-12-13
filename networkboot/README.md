@@ -532,9 +532,13 @@ Install matching kernel headers, DKMS, its build toolchain and leave enough
 free disk space for the build before installing the package. The module builds
 against Ubuntu `6.8.0-146-generic` and `7.0.0-38-generic`; test other kernels
 before using this as the only login path. Keep a working local administrator
-session open while checking a new STQR login. A reboot is not required merely
-to activate the module, but new kernel releases require a successful DKMS
-rebuild. Secure Boot can require module signing/enrollment.
+session open while checking a new STQR login. Close all STQR sessions and unmount their homes before a package upgrade.
+The package checks both the on-disk and loaded module against its full Debian
+version. It reloads an idle older module and refuses to replace an active one.
+New kernels need matching headers and a successful DKMS rebuild. Check
+`dkms status` and `cat /sys/module/kstqr/version` after boot.
+For diskless systems update the dedicated network initrd as well. A package
+installed on the root filesystem cannot replace files bound from that initrd. Secure Boot can require module signing/enrollment.
 The builder separately installs the guest's kstqr kernel module on publication.
 
 ## Boot architecture and session lifetime
