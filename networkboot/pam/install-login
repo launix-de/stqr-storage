@@ -157,10 +157,20 @@ def install(root, plan, server=None, persist=False):
     write(root / 'usr/lib/stqr-networkboot/home-template.json', json.dumps(template) + '\n', 0o600, persist)
 
 if __name__ == '__main__':
-    p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('plan', type=Path)
-    p.add_argument('--server')
-    p.add_argument('--persist', action='store_true')
+    p = argparse.ArgumentParser(description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog='''Usage in the networkboot workflow:
+  prepare-system generates the plan and runs this helper inside the offline
+  guest. It installs PAM, the mount helper and /etc/security/stqr-home.json.
+  The plan is generated JSON, not an STQR credentials file. --server sets the
+  node address used in the guest; --persist syncs changed files before returning.
+
+Dependencies: run as root inside the guest, with the networkboot helper files
+installed by make networkboot. See networkboot/README.md for guest setup.
+''')
+    p.add_argument('plan', type=Path, help='builder-generated offline guest login plan JSON')
+    p.add_argument('--server', help='STQR node address placed in the guest login configuration')
+    p.add_argument('--persist', action='store_true', help='sync changed login files before returning')
     a = p.parse_args()
     if os.geteuid() != 0:
         p.error('run inside the offline guest or boot upper as root')

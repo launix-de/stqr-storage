@@ -22,7 +22,7 @@ import threading
 import time
 import urllib.parse
 from native_sessions import NativeSessions
-from common import cli, BIN, ctl, require, run, boot_network
+from common import CONFIG_HELP, cli, BIN, ctl, require, run, boot_network
 
 
 class BootHTTPHandler(http.server.BaseHTTPRequestHandler):
@@ -138,23 +138,46 @@ def default_cache(uid):
 
 
 def main():
-    p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--config', default='stqr.yaml', help='STQR YAML (default: ./stqr.yaml) or private credentials JSON')
+    p = argparse.ArgumentParser(
+        description='Serve a published STQR image to diskless clients over HTTP and, optionally, Proxy-DHCP/TFTP.',
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=CONFIG_HELP + '''
+Examples (run from the repository root):
+  ./networkboot/serve ubuntu --no-dhcp
+  ./networkboot/test-boot --server 192.168.1.50 --http-port 8088  # another terminal
+  sudo ./networkboot/serve ubuntu --interface eth0 --clients 192.168.1.0/24
+  ./networkboot/serve ubuntu --check             # validate before serving
+
+Workflow:
+  First create the named image with ./networkboot/prepare-system. The gateway
+  downloads its boot artifacts, gives clients the image as a read-only lower,
+  and creates a separate writable upper bucket for each boot. --reuse keeps a
+  MAC-specific upper across boots; --writable edits the original image instead.
+  Run only one gateway on a given HTTP port. test-boot can exercise it with QEMU.
+
+Dependencies:
+  Run make networkboot first; the gateway uses stqr-bootctl and the built
+  boot helpers. It needs a reachable STQR node and a published image.
+  Proxy-DHCP/TFTP mode additionally needs root access, dnsmasq and the BIOS
+  and EFI iPXE loaders. --no-dhcp leaves DHCP/TFTP to your network setup.
+  See networkboot/README.md for host packages and network security details.
+''')
+    p.add_argument('--config', default='stqr.yaml', help='existing STQR YAML or private credentials JSON (default: %(default)s)')
     p.add_argument('bucket', nargs='?', help='published base bucket')
     p.add_argument('--base-bucket', help=argparse.SUPPRESS)
     p.add_argument('--server', help='own IPv4 address reachable by clients')
     p.add_argument('--interface', help='boot interface (default: default-route interface)')
     p.add_argument('--clients', help='allowed client CIDR')
-    p.add_argument('--bios-loader', type=Path, default=Path('/usr/lib/ipxe/undionly.kpxe'))
-    p.add_argument('--efi-loader', type=Path, default=Path('/usr/lib/ipxe/ipxe.efi'))
+    p.add_argument('--bios-loader', type=Path, default=Path('/usr/lib/ipxe/undionly.kpxe'), help='BIOS iPXE loader for TFTP (default: /usr/lib/ipxe/undionly.kpxe)')
+    p.add_argument('--efi-loader', type=Path, default=Path('/usr/lib/ipxe/ipxe.efi'), help='UEFI iPXE loader for TFTP (default: /usr/lib/ipxe/ipxe.efi)')
     p.add_argument('--cache', type=Path,
                    help='gateway state directory (default: /var/lib/stqr-networkboot for root, '
                         'or stqr/networkboot/gateway under the user state directory)')
-    p.add_argument('--http-port', type=int, default=8088)
+    p.add_argument('--http-port', type=int, default=8088, help='gateway HTTP port (default: 8088)')
     p.add_argument('--bind', help=argparse.SUPPRESS)
     p.add_argument('--no-dhcp', action='store_true', help='use externally configured DHCP/TFTP')
     p.add_argument('--upper-gib', type=int, default=16, help='temporary root quota per boot in GiB (default: 16)')
-    p.add_argument('--max-sessions', type=int, default=64)
+    p.add_argument('--max-sessions', type=int, default=64, help='maximum simultaneous boot sessions (default: 64)')
     p.add_argument('--edit', action='store_true', help=argparse.SUPPRESS)
     modes = p.add_mutually_exclusive_group()
     modes.add_argument('--reuse', action='store_true', help='reuse a persistent MAC-specific COW root on later boots')

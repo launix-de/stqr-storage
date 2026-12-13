@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 import subprocess
 import time
-from common import HERE, cli, ctl, require, run, staging
+from common import CONFIG_HELP, HERE, cli, ctl, require, run, staging
 
 
 @contextlib.contextmanager
@@ -48,14 +48,33 @@ def editor_gateway(config, bucket, work, serial=False, kernel_append=''):
 
 
 def main():
-    p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--config', default='stqr.yaml', help='STQR YAML or private credentials JSON')
+    p = argparse.ArgumentParser(
+        description='Boot a published STQR image in QEMU and edit its filesystem directly.',
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=CONFIG_HELP + '''
+Examples (run from the repository root):
+  ./networkboot/edit-image ubuntu
+  ./networkboot/edit-image ubuntu-test --copy-from ubuntu
+
+Workflow:
+  The editor starts a private local gateway and boots QEMU from the selected
+  image. Shut down the guest to finish. With --copy-from, STQR first creates a
+  copy-on-write image bucket; otherwise changes update the selected image.
+  Start or reload ./networkboot/serve only after the editor has finished.
+
+Dependencies:
+  The image must already be published by prepare-system. Run make networkboot
+  first and install qemu-system-x86_64. The private gateway uses the built
+  stqr-bootctl and stqr-boot-root helpers and needs a reachable STQR node.
+  See networkboot/README.md for guest kernel and boot requirements.
+''')
+    p.add_argument('--config', default='stqr.yaml', help='existing STQR YAML or private credentials JSON (default: %(default)s)')
     p.add_argument('bucket_name', nargs='?', help='filesystem image to edit')
     p.add_argument('--bucket', help=argparse.SUPPRESS)
     p.add_argument('--copy-from', help='create this new image through STQR COW from another image')
     p.add_argument('--to-bucket', help='compatibility spelling: edit SOURCE --to-bucket NEW')
-    p.add_argument('--memory', type=int, default=4096)
-    p.add_argument('--cpus', type=int, default=2)
+    p.add_argument('--memory', type=int, default=4096, help='editor VM memory in MiB (default: 4096)')
+    p.add_argument('--cpus', type=int, default=2, help='editor VM CPU count (default: 2)')
     p.add_argument('--uefi', help='optional OVMF firmware file')
     p.add_argument('--work-dir', default='/var/tmp', help='private gateway artifact cache directory')
     p.add_argument('--serial-stdio', action='store_true', help='connect the guest serial console to this terminal')

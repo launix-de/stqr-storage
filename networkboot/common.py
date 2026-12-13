@@ -16,6 +16,12 @@ import tarfile
 HERE = Path(__file__).resolve().parent
 BIN = HERE / 'bin'
 
+CONFIG_HELP = '''Configuration (--config):
+  Use the private config of an existing STQR node, or a credentials JSON file:
+    {"uri":"http://127.0.0.1:7419","username":"boot-admin","password":"..."}
+  Keep the JSON file private (chmod 600). See networkboot/config.example.json.
+'''
+
 def run(*args, **kwargs):
     return subprocess.run([str(a) for a in args], check=True, **kwargs)
 

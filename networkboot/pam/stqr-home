@@ -370,7 +370,19 @@ def save_state(path, state):
             os.unlink(temporary)
 
 def main():
-    p = argparse.ArgumentParser(description=__doc__)
+    p = argparse.ArgumentParser(description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog='''This is a root-only helper invoked by pam_stqr during login, not a command
+for starting the gateway. The password arrives on standard input and is never
+an argument. check validates an account; open mounts its personal home; close
+handles a session-close event; expire-cache removes old login cache entries.
+
+Configuration: /etc/security/stqr-home.json, installed by prepare-system,
+contains a node address and optional sudo policy, for example:
+  {"uri":"http://127.0.0.1:7419","sudo":true}
+It is separate from the gateway's private STQR credentials file. Requires the
+installed stqr-bootctl and mount.kstqr helpers and a reachable STQR node.
+''')
     p.add_argument('action', choices=['check', 'open', 'close', 'expire-cache'])
     p.add_argument('username', nargs='?')
     p.add_argument('session', nargs='?', default='')
