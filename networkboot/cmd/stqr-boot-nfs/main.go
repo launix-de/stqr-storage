@@ -142,6 +142,26 @@ func (l allowedListener) Accept() (net.Conn, error) {
 	}
 }
 func run() error {
+	flag.Usage = func() {
+		fmt.Fprint(flag.CommandLine.Output(), `stqr-boot-nfs serves an already extracted, immutable networkboot release
+through read-only NFSv3. It is an internal helper, not the normal PXE gateway.
+
+Usage:
+  stqr-boot-nfs -root DIR -allow CIDR -release SHA256 [-listen HOST:PORT]
+
+Options:
+`)
+		flag.PrintDefaults()
+		fmt.Fprint(flag.CommandLine.Output(), `
+Example:
+  stqr-boot-nfs -root /srv/boot-release -allow 127.0.0.0/8 -release 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+
+-root is an extracted release directory; -release is its 64-digit content
+hash, not an STQR password. Clients outside -allow are rejected. This helper
+reads local files and does not use stqr.yaml. For full PXE boot, use
+networkboot/serve after networkboot/prepare-system instead.
+`)
+	}
 	root := flag.String("root", "", "immutable extracted root")
 	listen := flag.String("listen", "127.0.0.1:2049", "TCP NFS and mount protocol endpoint")
 	cidr := flag.String("allow", "", "permitted client CIDR")

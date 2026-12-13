@@ -14,7 +14,7 @@ import subprocess
 import time
 import urllib.error
 import urllib.request
-from common import HERE, boot_network, cli, run, staging
+from common import CONFIG_HELP, HERE, boot_network, cli, run, staging
 
 
 @contextlib.contextmanager
@@ -95,16 +95,36 @@ def default_mac():
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description='Boot a published STQR image in QEMU, or connect QEMU to an existing PXE gateway.',
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=CONFIG_HELP + '''
+Examples (run from the repository root):
+  ./networkboot/test-boot ubuntu
+  ./networkboot/test-boot --server 192.168.1.50 --http-port 8088
+  ./networkboot/test-boot ubuntu --no-overlay
+
+Workflow:
+  With an image name, this command starts a private local serve gateway and
+  boots QEMU with a temporary writable upper. Without an image name it uses
+  an already running gateway at --server and --http-port. --no-overlay makes
+  a separate writable image copy and retains it after the test; it does not
+  change the original. Use prepare-system before testing a named image.
+
+Dependencies:
+  Run make networkboot first and install qemu-system-x86_64. A named image
+  also needs the built gateway helpers and STQR access through --config.
+  The external-gateway mode needs an HTTP-reachable serve instance.
+''')
     parser.add_argument('bucket', nargs='?', help='published image for a private test gateway (default with --no-overlay: ubuntu)')
     parser.add_argument('--no-overlay', action='store_true', help='boot a private writable image copy without a client overlay')
-    parser.add_argument('--config', default='stqr.yaml', help='STQR configuration for a named image or --no-overlay')
+    parser.add_argument('--config', default='stqr.yaml', help='existing STQR YAML or private credentials JSON (default: %(default)s)')
     parser.add_argument('--work-dir', default='/var/tmp', help='private named-image gateway cache directory')
     parser.add_argument('--server', help='gateway IPv4 address (default: this host on its default-route interface)')
-    parser.add_argument('--http-port', type=int, default=8088)
+    parser.add_argument('--http-port', type=int, default=8088, help='existing gateway HTTP port (default: 8088)')
     parser.add_argument('--memory', type=int, default=4096, help='VM memory in MiB')
     parser.add_argument('--mac', type=mac_address, help='stable client MAC (default: unique locally administered address)')
-    parser.add_argument('--cpus', type=int, default=2)
+    parser.add_argument('--cpus', type=int, default=2, help='test VM CPU count (default: 2)')
     parser.add_argument('--serial-log', type=Path, help='record guest kernel console in a local file')
     parser.add_argument('--serial-stdio', action='store_true', help='connect the guest serial console to this terminal')
     parser.add_argument('--kernel-append', default='', help='extra kernel arguments for a diagnostic test boot')
