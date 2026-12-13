@@ -128,7 +128,14 @@ def apply(root, mode):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description="Set offline boot policy before the guest starts.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog='''Internal initramfs helper. The boot scripts select overlay for a
+read-only template plus a writable per-boot upper, or edit for direct image
+editing. The image is prepared by prepare-system and served by serve.
+This helper reads the boot environment, not stqr.yaml. Run it only inside
+the prepared initramfs.
+''')
     parser.add_argument('mode', choices=('overlay', 'edit'))
     args = parser.parse_args()
     apply('/', args.mode)

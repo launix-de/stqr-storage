@@ -16,6 +16,19 @@ import tarfile
 HERE = Path(__file__).resolve().parent
 BIN = HERE / 'bin'
 
+CONFIG_HELP = '''Configuration (--config):
+  Use the private config of an existing STQR node, or a credentials JSON file:
+    {"uri":"http://127.0.0.1:7419","username":"boot-admin","password":"..."}
+  Keep the JSON file private (chmod 600). See networkboot/config.example.json.
+'''
+
+GATEWAY_CONFIG_HELP = '''Configuration for a local gateway (--config):
+  Create networkboot/admin.json with mode 0700 and keep it on the gateway:
+    {"uri":"http://127.0.0.1:7419","username":"boot-admin","password":"..."}
+  The default file requires username and password. Its uri defaults to
+  http://127.0.0.1:7419. Connecting QEMU to a running gateway needs no file.
+'''
+
 def run(*args, **kwargs):
     return subprocess.run([str(a) for a in args], check=True, **kwargs)
 

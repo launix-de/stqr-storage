@@ -4,23 +4,46 @@ import argparse
 import subprocess
 from pathlib import Path
 from firstboot import prepare_first_boot
-from common import (cli, ctl, extract, nbd, qemu, require, staging,
+from common import (CONFIG_HELP, cli, ctl, extract, nbd, qemu, require, staging,
                     prepared_release, remember_preparation, forget_preparation,
                     installed_disk, remember_installation, forget_installation,
                     temporary_installation_name)
 
 def main():
-    p = argparse.ArgumentParser(description='Install a Linux VM directly on a bucket-backed NBD disk, then publish its rootfs')
-    p.add_argument('--config', default='stqr.yaml', help='STQR YAML (default: ./stqr.yaml) or private credentials JSON')
+    p = argparse.ArgumentParser(
+        description='Install Linux in QEMU, then publish its root filesystem as an STQR networkboot image.',
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=CONFIG_HELP + '''
+Examples (run from the repository root):
+  ./networkboot/prepare-system ubuntu /path/to/ubuntu.iso
+  ./networkboot/prepare-system ubuntu /path/to/ubuntu.iso --resume
+  ./networkboot/prepare-system ubuntu --publish-only
+
+Workflow:
+  Builds a temporary bucket-backed NBD installation disk, starts QEMU for the
+  installer, extracts the installed root, and publishes the named image bucket.
+  After publication, run ./networkboot/serve ubuntu --no-dhcp and then
+  ./networkboot/test-boot. The temporary installation disk is removed only
+  after publication succeeds. Reuse the same --config for retries.
+
+Dependencies:
+  Run make networkboot first. Building needs Go 1.24+, Python 3.12+, make,
+  a C compiler and PAM development headers. Installing needs QEMU
+  (qemu-system-x86_64 and qemu-io), guestfish, GNU tar, sort, lsinitramfs
+  and iproute2/ip. Provide enough STQR and local --work-dir space. The guest
+  must support the documented initramfs/kernel integration; see
+  networkboot/README.md for supported systems.
+''')
+    p.add_argument('--config', default='stqr.yaml', help='existing STQR YAML or private credentials JSON (default: %(default)s)')
     p.add_argument('bucket_name', nargs='?', help='rootfs bucket name; without ISO, finish preparing an existing installation')
     p.add_argument('image', nargs='?', type=Path, help='installer ISO')
     p.add_argument('--bucket', help=argparse.SUPPRESS)
     p.add_argument('--install-image', type=Path, help=argparse.SUPPRESS)
-    p.add_argument('--disk-gib', type=int, default=32)
-    p.add_argument('--memory', type=int, default=4096)
-    p.add_argument('--cpus', type=int, default=2)
+    p.add_argument('--disk-gib', type=int, default=32, help='temporary installation disk size in GiB (default: 32)')
+    p.add_argument('--memory', type=int, default=4096, help='installer VM memory in MiB (default: 4096)')
+    p.add_argument('--cpus', type=int, default=2, help='installer VM CPU count (default: 2)')
     p.add_argument('--uefi', help='optional OVMF firmware file; also pass it when editing')
-    p.add_argument('--kernel-version')
+    p.add_argument('--kernel-version', help='installed guest kernel version for extraction')
     p.add_argument('--no-pam', action='store_true', help='omit STQR PAM login support from the image')
     p.add_argument('--publish-only', action='store_true', help='skip the installer ISO; finish a pending installed-system first boot before publishing')
     p.add_argument('--resume', action='store_true', help='reuse an unpublished installation disk after an interrupted installation')

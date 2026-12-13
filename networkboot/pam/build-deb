@@ -198,8 +198,17 @@ esac
     return output
 
 if __name__ == '__main__':
-    p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--version', required=True)
-    p.add_argument('--pam-module-dir', required=True)
+    p = argparse.ArgumentParser(description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog='''Example:
+  python3 networkboot/pam/build-deb --version 0.1.9 --pam-module-dir /usr/lib/x86_64-linux-gnu/security
+
+Builds a Debian package from the already built PAM, bootctl and kernel-module
+sources. Run make -C networkboot pam pam-binaries first. Requires dpkg-deb;
+--pam-module-dir must match the target system's PAM module directory.
+This command does not read stqr.yaml or contact STQR.
+''')
+    p.add_argument('--version', required=True, help='Debian package version')
+    p.add_argument('--pam-module-dir', required=True, help='PAM module directory on the target system')
     args = p.parse_args()
     print(build(args.version, args.pam_module_dir))

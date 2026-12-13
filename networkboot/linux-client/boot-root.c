@@ -76,7 +76,29 @@ static void mounted(const char *uri, const char *upper, const char *lower,
 
 #include "login-uri.h"
 
+static void usage(FILE *out) {
+  fputs("stqr-boot-root is the initramfs helper that mounts a STQR root during\n"
+        "network boot. The gateway supplies the endpoint and one-use token;\n"
+        "normal users start networkboot/serve and do not call this directly.\n\n"
+        "Usage:\n"
+        "  stqr-boot-root SERVER PORT TOKEN ROOTMOUNT\n"
+        "  stqr-boot-root --login-uri ROOT SERVER\n"
+        "  stqr-boot-root --capabilities\n"
+        "  stqr-boot-root -h | --help\n\n"
+        "SERVER is the gateway IPv4 address, PORT its TCP port, TOKEN a\n"
+        "one-use 64-digit hex boot claim, and ROOTMOUNT the target directory.\n"
+        "--login-uri installs the boot server address in the guest login\n"
+        "configuration under ROOT. --capabilities lists supported helper\n"
+        "features. This helper needs the built kstqr kernel integration and\n"
+        "does not read stqr.yaml. See networkboot/README.md for the full flow.\n",
+        out);
+}
+
 int main(int argc, char **argv) {
+  if (argc == 2 && (!strcmp(argv[1], "-h") || !strcmp(argv[1], "--help"))) {
+    usage(stdout);
+    return 0;
+  }
   if (argc == 2 && !strcmp(argv[1], "--capabilities")) {
     puts("mount-overlay\nmount-edit\nlogin-uri");
     return 0;
@@ -84,7 +106,7 @@ int main(int argc, char **argv) {
   if (argc == 4 && !strcmp(argv[1], "--login-uri"))
     return login_uri(argv[2], argv[3]);
   if (argc != 5) {
-    fputs("Usage: stqr-boot-root SERVER PORT TOKEN ROOTMOUNT\n", stderr);
+    usage(stderr);
     return 2;
   }
   char *end;

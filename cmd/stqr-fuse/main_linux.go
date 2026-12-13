@@ -77,12 +77,44 @@ func parseOptions(args []string, out io.Writer) (options, error) {
 	flags.Uint64Var(&opt.metadataCacheBytes, "metadata-cache-bytes", 32<<20, "subscription-backed metadata cache budget per bucket in bytes; 0 disables caching")
 	flags.DurationVar(&opt.connectTimeout, "connect-timeout", 30*time.Second, "connection and filesystem initialization timeout")
 	flags.Usage = func() {
-		fmt.Fprintln(out, "Usage: stqr-fuse --uri URI --username USER {--password PASSWORD | --password-stdin | --password-file FILE} [--readonly-bucket NAME_OR_ID] [--bucket NAME_OR_ID] MOUNTPOINT\n       stqr-fuse --uri URI --username USER {--password PASSWORD | --password-stdin | --password-file FILE} --bucket NAME_OR_ID [--readonly-bucket NAME_OR_ID] [--fsck-upper UPPER] --fsck [MOUNTPOINT]\nOnly --readonly-bucket: readonly; only --bucket: read/write (missing roots initialize automatically); both: native overlay.\nArchive actions: --export-tar FILE | --import-tar FILE | --export-raw FILE | --import-raw FILE (no mountpoint); raw actions require --device NAME.")
+		fmt.Fprint(out, `stqr-fuse mounts a STQR filesystem bucket on Linux. It can also check a
+filesystem or import/export tar and raw disk images without mounting.
+
+Usage:
+  stqr-fuse --uri URI --username USER --password-file FILE --bucket BUCKET MOUNTPOINT
+  stqr-fuse --uri URI --username USER --password-file FILE --readonly-bucket BUCKET MOUNTPOINT
+  stqr-fuse --uri URI --username USER --password-file FILE --readonly-bucket LOWER --bucket UPPER MOUNTPOINT
+  stqr-fuse --uri URI --username USER --password-file FILE --bucket BUCKET --fsck
+  stqr-fuse --uri URI --username USER --password-file FILE --bucket BUCKET --export-tar FILE
+
+Use --password, --password-stdin or --password-file for the credential. The
+password file contains one line; this tool does not read stqr.yaml or another
+config file. URI is the STQR server address, for example http://localhost:7419.
+
+Mount modes:
+  --bucket alone           Read/write filesystem; initializes a missing root.
+  --readonly-bucket alone  Read-only filesystem.
+  Both                     Read-only lower plus writable overlay upper.
+  --format=fs-log          Flat object files in one bucket; no overlay/archive.
+
+Options:
+`)
 		var defaults bytes.Buffer
 		flags.SetOutput(&defaults)
 		flags.PrintDefaults()
 		flags.SetOutput(out)
 		fmt.Fprint(out, strings.ReplaceAll(defaults.String(), "  -", "  --"))
+		fmt.Fprint(out, `
+Examples:
+  stqr-fuse --uri http://localhost:7419 --username alice --password-file /run/stqr.pass --bucket alice-files /mnt/alice
+  stqr-fuse --uri http://localhost:7419 --username alice --password-file /run/stqr.pass --readonly-bucket template --bucket alice-upper /mnt/alice
+  stqr-fuse --uri http://localhost:7419 --username alice --password-file /run/stqr.pass --bucket alice-files --export-tar backup.tar
+
+Requires Linux FUSE (/dev/fuse), an existing mountpoint directory for mounts,
+a reachable STQR node, and appropriate bucket grants. Build with make fuse.
+Archive actions and --fsck do not need a mountpoint. Raw transfer additionally
+needs --device NAME. See cmd/stqr-fuse/README.md for archive and sync behavior.
+`)
 	}
 	if err := flags.Parse(args); err != nil {
 		return opt, err

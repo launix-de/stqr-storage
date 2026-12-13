@@ -458,8 +458,60 @@ func run() error {
 	mac := flags.String("mac", "", "canonical PXE MAC for a reusable session")
 	secret := flags.String("secret-file", "", "private 32-byte reuse secret file")
 	flags.Usage = func() {
-		fmt.Fprintln(flags.Output(), "Usage: stqr-bootctl --config FILE [--size BYTES|--socket PATH] COMMAND BUCKET [ARG]\nCommands: prepare-logins OUTPUT_JSON, resolve, manifest, create, clear, delete, clone SOURCE DEST, clone-image SOURCE NEW, check-image BUCKET, publish BUCKET DIRECTORY, update-artifact BUCKET {initrd.img|vmlinuz|release.json} FILE, fetch BUCKET DIRECTORY, init-disk, nbd, gc, clone-session-create ROOT_BUCKET, clone-session-delete USER_ID CLONE_ID IMAGE_ID, boot-session-create ROOT_BUCKET, edit-session-create IMAGE, boot-session-delete USER_ID UPPER_ID LOWER_ID, edit-session-delete USER_ID IMAGE_ID IMAGE_ID")
+		fmt.Fprint(flags.Output(), `stqr-bootctl performs the bucket, image and session operations used by the
+networkboot scripts. For normal use, start with prepare-system, serve,
+test-boot or edit-image; this command exposes their lower-level steps.
+
+Usage:
+  stqr-bootctl [-config FILE] [OPTIONS] COMMAND ARGUMENTS
+
+Bucket commands:
+  create NAME                 Create a bucket and print its ID.
+  resolve NAME                Print a bucket's ID.
+  rename BUCKET NEW_NAME      Rename a bucket.
+  clear BUCKET                Empty a bucket.
+  clone SOURCE DEST           Clone into an existing empty bucket.
+  delete BUCKET               Delete a bucket.
+
+Published image commands:
+  clone-image SOURCE NEW      Make a new image from an existing one.
+  check-image BUCKET          Verify an image and print its bucket ID.
+  manifest BUCKET             Print the image manifest.
+  publish BUCKET DIRECTORY    Publish prepared boot artifacts.
+  fetch BUCKET DIRECTORY      Download the boot artifacts.
+  fetch-native BUCKET DIRECTORY  Download artifacts for the native gateway.
+  update-artifact BUCKET NAME FILE  Replace initrd.img, vmlinuz or release.json.
+  gc BUCKET                   Check filesystem objects and collect orphans.
+
+Installation disk commands:
+  init-disk BUCKET            Create the named NBD disk (-device, -size).
+  check-install-disk BUCKET   Check the disk before resuming installation.
+  nbd BUCKET                  Serve its disk on a private Unix socket (-socket).
+
+Session and login commands (used by the gateway and guest login):
+  clone-session-create ROOT_BUCKET | clone-session-delete USER_ID CLONE_ID IMAGE_ID
+  boot-session-create ROOT_BUCKET | boot-session-delete USER_ID UPPER_ID LOWER_ID
+  edit-session-create IMAGE | edit-session-delete USER_ID IMAGE_ID IMAGE_ID
+  reuse-session-create IMAGE | user-home USER_ID | prepare-logins OUTPUT_JSON
+
+Options (put them before COMMAND):
+`)
 		flags.PrintDefaults()
+		fmt.Fprint(flags.Output(), `
+Configuration (--config; default ./stqr.yaml):
+  Use an existing STQR node YAML, or a private credentials JSON file such as
+  {"uri":"http://127.0.0.1:7419","username":"boot-admin","password":"..."}.
+  Most commands require a local STQR control endpoint and administrator access.
+
+Examples (run from the repository root after make networkboot):
+  networkboot/bin/stqr-bootctl --config stqr.yaml create ubuntu-bd
+  networkboot/bin/stqr-bootctl --config stqr.yaml --size 34359738368 init-disk ubuntu-bd
+  networkboot/bin/stqr-bootctl --config stqr.yaml --socket /run/disk.sock nbd ubuntu-bd
+  networkboot/bin/stqr-bootctl --config stqr.yaml check-image ubuntu
+
+The Python networkboot scripts call this tool, the NBD exporter and the
+native boot helpers. See networkboot/README.md for the complete workflow.
+`)
 	}
 	if err := flags.Parse(os.Args[1:]); err != nil {
 		return err
