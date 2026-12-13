@@ -112,3 +112,36 @@ func TestLocatedScanStillRejectsCorruptDescriptors(t *testing.T) {
 		})
 	}
 }
+
+func TestScanValidatesDescriptorOutsideCache(t *testing.T) {
+	for _, size := range []int{8, 4096} {
+		v, d := memoryVolume(t, 4<<20)
+		k := testKey(1)
+		if _, err := testPut(v, k, make([]byte, size), Options{}); err != nil {
+			t.Fatal(err)
+		}
+		o, err := v.loadObject(k)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Change a byte covered by the descriptor CRC after warming the LRU.
+		at := o.Base + o.Size - 1
+		var b [1]byte
+		if _, err = d.ReadAt(b[:], int64(at)); err != nil {
+			t.Fatal(err)
+		}
+		b[0] ^= 1
+		if _, err = d.WriteAt(b[:], int64(at)); err != nil {
+			t.Fatal(err)
+		}
+		h, err := v.Open(false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = h.ScanObjects(nil, 1); !errors.Is(err, ErrCorrupt) {
+			t.Fatalf("size %d: %v", size, err)
+		}
+		h.Close()
+		v.Close()
+	}
+}

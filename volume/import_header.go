@@ -14,13 +14,14 @@ func (v *Volume) objectImportedAt(ptr uint64) (bool, error) {
 	if ptr < treeStart || ptr > v.sb.Identity.Size || 16 > v.sb.Identity.Size-ptr {
 		return false, ErrCorrupt
 	}
-	var head [objectHeader]byte
+
 	read := min(uint64(objectHeader), v.sb.Identity.Size-ptr)
-	if err := v.readBytes(head[:read], ptr); err != nil {
+	head, err := v.descriptorBytes(ptr, int(read))
+	if err != nil {
 		return false, err
 	}
 	if string(head[4:8]) == "OBJ3" || string(head[4:8]) == "OBJ4" {
-		_, err := v.loadObjectAt(ptr)
+		_, err := v.decodeObjectAt(ptr, nil)
 		return false, err
 	}
 	// OBJ2 descriptors and SEG2 lists are metadata. Retired initial index
@@ -38,12 +39,12 @@ func (v *Volume) objectImportedAt(ptr uint64) (bool, error) {
 		return false, ErrCorrupt
 	}
 	stored := diskOrder.Uint32(head[32:])
-	diskOrder.PutUint32(head[32:], 0)
-	crc := checksum(head[:])
-	scratch := make([]byte, min(n-objectHeader, PageSize))
+	crc := crc32.Update(checksum(head[:32]), crcTable, readViewZeros[:4])
+	crc = crc32.Update(crc, crcTable, head[36:])
+
 	for off := uint64(objectHeader); off < n; {
-		part := scratch[:min(uint64(len(scratch)), n-off)]
-		if err := v.readBytes(part, ptr+off); err != nil {
+		part, err := v.descriptorBytes(ptr+off, int(min(uint64(PageSize), n-off)))
+		if err != nil {
 			return false, err
 		}
 		crc = crc32.Update(crc, crcTable, part)

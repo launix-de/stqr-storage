@@ -28,8 +28,11 @@ func TestSocketOutputAdmission(t *testing.T) {
 		t.Fatal(err)
 	}
 	p.capacity = 4096
-	if ok, err := c.beginBorrow(context.Background(), inlineObjectDownload); ok || err != nil {
-		t.Fatal("small socket must capture", ok, err)
+	if ok, err := c.beginBorrow(context.Background(), inlineObjectDownload); !ok || err != nil {
+		t.Fatal("small socket should try nonblocking send", ok, err)
+	}
+	if err := c.finishBorrow(context.Background()); err != nil {
+		t.Fatal(err)
 	}
 	c.port = nil
 	if ok, err := c.beginBorrow(context.Background(), 1); ok || err != nil {

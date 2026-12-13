@@ -172,32 +172,6 @@ func (v *Volume) compactMoveStep(guard *stripelock.Guard) error {
 	return v.moveStepLocked()
 }
 
-func (v *Volume) scanObjectPage(after *Key, limit int) ([]ObjectRecord, error) {
-	var out []ObjectRecord
-	var cursor indexKey
-	if after != nil {
-		cursor = objectKey(*after)
-	}
-	e := v.walkIndexBounds(cursor, indexKey{1}, func(x indexEntry) error {
-		if x.Key[0] != 0 || after != nil && !lessKey(cursor, x.Key) {
-			return nil
-		}
-		k := x.Key.object()
-		o, e := v.loadObject(k)
-		if e != nil {
-			return e
-		}
-		out = append(out, ObjectRecord{k, o.Info})
-		if len(out) == limit {
-			return stopTree
-		}
-		return nil
-	})
-	if e == stopTree {
-		e = nil
-	}
-	return out, e
-}
 func (v *Volume) rewriteObject(k Key, old *object, opts Options) error {
 	t := v.transaction()
 	pieces := oldPieces(v, old, old.Info.Length, 0, 0)
@@ -240,14 +214,14 @@ func (v *Volume) scanLocked(bucket ID, start, end ObjectID, fn func(Key, Info) e
 		if k.Bucket != bucket || bytes.Compare(k.Object[:], start[:]) < 0 || end != (ObjectID{}) && bytes.Compare(k.Object[:], end[:]) >= 0 {
 			return nil
 		}
-		o, e := v.loadObject(k)
+		info, e := v.decodeObjectAt(x.Value, nil)
 		if e != nil {
 			return e
 		}
-		if o.Info.Deleted {
+		if info.Deleted {
 			return nil
 		}
-		return fn(k, o.Info)
+		return fn(k, info)
 	})
 }
 

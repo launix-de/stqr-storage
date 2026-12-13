@@ -3,6 +3,7 @@ package volume
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"github.com/launix-de/stqr-storage/internal/memorybudget"
 	"github.com/launix-de/stqr-storage/internal/stripelock"
@@ -785,32 +786,11 @@ func (h *Handle) ScanObjects(after *Key, limit int) ([]ObjectRecord, error) {
 		if limit < 1 || limit > 4096 {
 			return nil, ErrRange
 		}
-		out := make([]ObjectRecord, 0, limit)
-		stop := errors.New("scan page complete")
-		var cursor indexKey
+		var lower indexKey
 		if after != nil {
-			cursor = objectKey(*after)
+			lower = objectKey(*after)
 		}
-		upper := indexKey{1}
-		e := v.walkIndexBounds(cursor, upper, func(x indexEntry) error {
-			if x.Key[0] != 0 || (after != nil && !lessKey(cursor, x.Key)) {
-				return nil
-			}
-			k := x.Key.object()
-			o, e := v.loadIndexedObject(k, x.Value)
-			if e != nil {
-				return e
-			}
-			out = append(out, ObjectRecord{Key: k, Info: o.Info})
-			if len(out) == limit {
-				return stop
-			}
-			return nil
-		})
-		if e == stop {
-			e = nil
-		}
-		return out, e
+		return v.scanObjectPage(context.Background(), lower, indexKey{1}, after != nil, limit)
 	})
 }
 

@@ -42,11 +42,6 @@ func (h *Handle) ScanBucketRangeContext(ctx context.Context, bucket ID, start, e
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		scan := &Volume{sb: v.sb, limit: v.limit,
-			dev:   &meteredIO{VolumeIO: &accountingContextIO{VolumeIO: v.dev, ctx: ctx}},
-			cache: v.cache, nodes: v.nodes, overlay: v.overlay, deferred: v.deferred,
-			staging: v.staging, stageStore: v.stageStore, fence: v.fence, checkpointing: v.checkpointing, pinnedLayers: v.pinnedLayers, immutableMetadata: v.immutableMetadata, canonicalMetadataGeneration: v.canonicalMetadataGeneration, metadataLease: v.metadataLease}
-		scan.memoryBudget.Store(v.memoryBudget.Load())
 		if limit < 1 || limit > 4096 || !toEnd && !lessKey(objectKey(Key{Bucket: bucket, Object: start}), objectKey(Key{Bucket: bucket, Object: end})) {
 			return nil, ErrRange
 		}
@@ -72,39 +67,7 @@ func (h *Handle) ScanBucketRangeContext(ctx context.Context, bucket ID, start, e
 		if !lessKey(lower, upper) {
 			return nil, nil
 		}
-		out := make([]ObjectRecord, 0, limit)
-		stop := errors.New("range scan page complete")
-		err := scan.walkIndexBounds(lower, upper, func(x indexEntry) error {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			if x.Key[0] != 0 || exclusive && !lessKey(lower, x.Key) {
-				return nil
-			}
-			k := x.Key.object()
-			o, e := scan.loadIndexedObject(k, x.Value)
-			if e != nil {
-				return e
-			}
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			out = append(out, ObjectRecord{Key: k, Info: o.Info})
-			if len(out) == limit {
-				return stop
-			}
-			return nil
-		})
-		if errors.Is(err, stop) {
-			err = nil
-		}
-		if err != nil {
-			return nil, err
-		}
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		return out, nil
+		return v.scanObjectPage(ctx, lower, upper, exclusive, limit)
 	})
 }
 
@@ -231,18 +194,40 @@ func (h *Handle) ScanReplicaRecords(after *ID, limit int) ([]ReplicaRecord, erro
 	})
 }
 
-// loadIndexedObject reuses an entry already located by the checked index walk.
-// The caller holds a read handle (or an immutable transaction view), so its
-// pointer and the bounded object cache describe the same published snapshot.
-// Cache misses retain the ordinary descriptor bounds and checksum validation.
-func (v *Volume) loadIndexedObject(k Key, pointer uint64) (*object, error) {
-	tag := v.metadataIdentity(pointer)
-	if o := v.cache.getTagged(k, tag); o != nil {
-		return o, nil
+// Object keys occupy the first index namespace. Read only the fields
+// exposed by inventory, without retaining spans or populating the object LRU.
+func (v *Volume) scanObjectPage(ctx context.Context, lower, upper indexKey, exclusive bool, limit int) ([]ObjectRecord, error) {
+	scan := metadataResolver(v, v.metadataLease)
+	scan.dev = &meteredIO{VolumeIO: &accountingContextIO{VolumeIO: v.dev, ctx: ctx}}
+	rows := make([]ObjectRecord, limit)
+	n := 0
+	stop := errors.New("scan complete")
+	err := scan.walkRawIndex(&lower, &upper, func(key []byte, ptr uint64) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if exclusive && bytes.Equal(key, lower[:]) {
+			return nil
+		}
+		info, err := scan.decodeObjectAt(ptr, nil)
+		if err != nil {
+			return err
+		}
+		row := &rows[n]
+		copy(row.Key.Bucket[:], key[1:17])
+		copy(row.Key.Object[:], key[17:])
+		row.Info = info
+		n++
+		if n == limit {
+			return stop
+		}
+		return nil
+	})
+	if err != nil && err != stop {
+		return nil, err
 	}
-	o, err := v.loadObjectAt(pointer)
-	if err == nil {
-		v.cache.putTagged(k, o, tag)
+	if err = ctx.Err(); err != nil {
+		return nil, err
 	}
-	return o, err
+	return rows[:n], nil
 }

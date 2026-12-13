@@ -72,8 +72,8 @@ func (v *Volume) loadReplica(id ID) (ReplicaRecord, bool, error) {
 }
 func (v *Volume) replicaAt(ptr uint64) (ReplicaRecord, error) {
 	r := ReplicaRecord{base: ptr}
-	b := make([]byte, replicaBytes)
-	if err := v.readBytes(b, ptr); err != nil {
+	b, err := v.descriptorBytes(ptr, replicaBytes)
+	if err != nil {
 		return r, err
 	}
 	if string(b[:4]) != "RPL4" || checksum(b[:252]) != diskOrder.Uint32(b[252:]) {

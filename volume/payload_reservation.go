@@ -7,6 +7,7 @@ import (
 	"github.com/launix-de/stqr-storage/internal/memorybudget"
 	"github.com/launix-de/stqr-storage/internal/stripelock"
 	"hash"
+	"hash/crc32"
 	"io"
 	"sort"
 	"sync"
@@ -494,9 +495,17 @@ func (r *PayloadReservation) sealLocked() (err error) {
 	if !covered(r.written, 0, r.length) {
 		return io.ErrUnexpectedEOF
 	}
+	// A zero request ID cannot address a replica record or prepare one.
+	// Keep the full set of legacy fingerprints whenever replay is possible.
+	var h hash.Hash
+	if r.opts.RequestID != (ID{}) || r.op == PayloadAppend {
+		h = fingerprint(uint8(r.op), r.key, r.offset, r.length, r.opts, r.expected)
+	}
 	if r.inputMemory != nil {
-		r.hash = fingerprint(uint8(r.op), r.key, r.offset, r.length, r.opts, r.expected)
-		r.hash.Write(r.inputMemory)
+		if h != nil {
+			h.Write(r.inputMemory)
+		}
+		r.hash = h
 		r.sealed = true
 		return nil
 	}
@@ -505,27 +514,52 @@ func (r *PayloadReservation) sealLocked() (err error) {
 			r.failed = err
 		}
 	}()
-	h := fingerprint(uint8(r.op), r.key, r.offset, r.length, r.opts, r.expected)
-	var scratch *memorybudget.Credit
-	if r.budget != nil {
-		var ok bool
-		scratch, ok = r.budget.TryReserve(nil, min(r.length, uint64(BlockSize)))
-		if !ok {
-			return ErrWritebackPressure
-		}
-		defer scratch.Release()
-	}
-	buffer := make([]byte, min(r.length, uint64(BlockSize)))
+	// The payload token pins the allocation and mapping until publication
+	// or abort. Include private boundary pages in the same logical CRC block.
+	reader := reservedReadIO{VolumeIO: r.v.dev, r: r}
+	var scratch []byte
 	rawChecks := make([]uint32, 0, (r.length+BlockSize-1)/BlockSize)
 	for offset := uint64(0); offset < r.length; {
-		n := min(uint64(len(buffer)), r.length-offset)
-		raw := buffer[:n]
-		if err := r.readPhysical(raw, r.rawStart()+offset); err != nil {
-			return err
+		end := offset + min(r.length-offset, uint64(BlockSize))
+		var crc uint32
+		for offset < end {
+			at := r.rawStart() + offset
+			data, n, e := reader.borrowAt(at, int(end-offset))
+			if errors.Is(e, ErrUnsupported) {
+				if scratch == nil {
+					size := min(r.length, uint64(64<<10))
+					if r.budget != nil {
+						credit, ok := r.budget.TryReserve(nil, size)
+						if !ok {
+							return ErrWritebackPressure
+						}
+						defer credit.Release()
+					}
+					scratch = make([]byte, size)
+				}
+				n = min(len(scratch), int(end-offset))
+				data = scratch[:n]
+				e = r.readPhysical(data, at)
+			}
+			if e != nil {
+				return e
+			}
+			if n <= 0 || uint64(n) > end-offset {
+				return ErrCorrupt
+			}
+			if data == nil {
+				data = readViewZeros[:n]
+			}
+			if len(data) != n {
+				return ErrCorrupt
+			}
+			if h != nil {
+				h.Write(data)
+			}
+			crc = crc32.Update(crc, crcTable, data)
+			offset += uint64(n)
 		}
-		h.Write(raw)
-		rawChecks = append(rawChecks, checksum(raw))
-		offset += n
+		rawChecks = append(rawChecks, crc)
 	}
 	span := dataSpan{Length: r.length, Stored: r.length, Capacity: max(r.length, r.arenaCapacity), Location: r.rawStart()}
 	if len(rawChecks) == 1 {

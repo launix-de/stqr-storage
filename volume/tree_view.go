@@ -106,6 +106,16 @@ func (v *Volume) lookupView(key indexKey) (uint64, error) {
 }
 
 func (v *Volume) walkIndexView(lower, upper *indexKey, fn func(indexEntry) error) error {
+	return v.walkRawIndex(lower, upper, func(key []byte, value uint64) error {
+		var x indexEntry
+		copy(x.Key[:], key)
+		x.Value = value
+		return fn(x)
+	})
+}
+
+// key aliases a protected leaf and is valid only for the callback.
+func (v *Volume) walkRawIndex(lower, upper *indexKey, fn func([]byte, uint64) error) error {
 	page, err := v.rawTreePage(v.sb.ObjectRoot)
 	if err != nil {
 		return err
@@ -130,8 +140,7 @@ func (v *Volume) walkIndexView(lower, upper *indexKey, fn func(indexEntry) error
 				break
 			}
 			if p.level == 0 {
-				e := p.entry(i)
-				if err := fn(indexEntry{e.key, e.value}); err != nil {
+				if err := fn(p.key(i), p.value(i)); err != nil {
 					return err
 				}
 			} else {

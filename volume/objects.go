@@ -238,8 +238,8 @@ func (v *Volume) loadDedupe(id ID) (dedupe, bool, error) {
 // again. Callers hold the volume lock or use an immutable transaction view.
 func (v *Volume) dedupeAt(ptr uint64) (dedupe, error) {
 	var d dedupe
-	b := make([]byte, receiptBytes)
-	if e := v.readBytes(b, ptr); e != nil {
+	b, e := v.descriptorBytes(ptr, receiptBytes)
+	if e != nil {
 		return d, e
 	}
 	if string(b[:4]) != "REQ2" || checksum(b[:140]) != diskOrder.Uint32(b[140:]) {

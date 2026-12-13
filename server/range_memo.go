@@ -35,7 +35,12 @@ func (r *rangeManager) objectMemo(plan [32]byte, key volume.Key) (rangeObjectMem
 	if err != nil {
 		return rangeObjectMemo{}, false, err
 	}
-	data, _, err := h.Get(rangeMemoKey(plan, key.Object))
+	var memo rangeObjectMemo
+	err = withMetadataBytes(h, rangeMemoKey(plan, key.Object), func(data []byte) error {
+		var e error
+		memo, e = decodeRangeMemo(data, plan, key)
+		return e
+	})
 	h.Close()
 	if errors.Is(err, volume.ErrNotFound) {
 		return rangeObjectMemo{}, false, nil
@@ -43,6 +48,9 @@ func (r *rangeManager) objectMemo(plan [32]byte, key volume.Key) (rangeObjectMem
 	if err != nil {
 		return rangeObjectMemo{}, false, err
 	}
+	return memo, true, nil
+}
+func decodeRangeMemo(data []byte, plan [32]byte, key volume.Key) (rangeObjectMemo, error) {
 	d := client.Decoder{B: data}
 	got := d.Take(32)
 	memo := rangeObjectMemo{}
@@ -52,9 +60,9 @@ func (r *rangeManager) objectMemo(plan [32]byte, key volume.Key) (rangeObjectMem
 	}
 	copy(memo.Digest[:], d.Take(32))
 	if d.Done() != nil || string(got) != string(plan[:]) || memo.Key != key || memo.Digest == ([32]byte{}) {
-		return rangeObjectMemo{}, false, volume.ErrCorrupt
+		return rangeObjectMemo{}, volume.ErrCorrupt
 	}
-	return memo, true, nil
+	return memo, nil
 }
 
 func (r *rangeManager) storeObjectMemo(plan [32]byte, memo rangeObjectMemo) error {
@@ -118,17 +126,15 @@ func (r *rangeManager) collectMemos() error {
 		if record.Key.Bucket != rangeMemoBucket {
 			continue
 		}
-		data, _, err := h.Get(record.Key)
-		if err != nil {
+		var id [32]byte
+		n, err := h.ReadAt(record.Key, id[:], 0)
+		if err != nil || n != len(id) {
 			h.Close()
-			return err
-		}
-		if len(data) < 32 {
-			h.Close()
+			if err != nil {
+				return err
+			}
 			return volume.ErrCorrupt
 		}
-		var id [32]byte
-		copy(id[:], data[:32])
 		candidates = append(candidates, struct {
 			record volume.ObjectRecord
 			id     [32]byte
