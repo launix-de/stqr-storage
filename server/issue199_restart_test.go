@@ -395,10 +395,15 @@ func TestIssue199ThreeCopiesTwoNodesThenCatchUp(t *testing.T) {
 			if entry.Locations[0].Node != before.Locations[0].Node {
 				t.Fatal("catch-up bypassed the primary", before, entry)
 			}
-			break
+			// The source can publish all three locations before the target
+			// has committed the handoff. Wait for the target's read fence
+			// within the same deadline, then verify the first read below.
+			if !third.node.scopes.incoming(b.ID(), object) {
+				break
+			}
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("next generation did not add missing replica", entry, status)
+			t.Fatal("third replica did not finish catch-up", entry, status, "incoming", third.node.scopes.incoming(b.ID(), object))
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
