@@ -90,3 +90,9 @@ on a `/sys/fs/cgroup`-shaped namespace. Local and independent-mount edits at
 each ancestor must preserve the reached mount, its device identity and contents;
 unmounting must reveal the original covered STQR directory contents.
 The existing complete-suite transaction recovery fixture remains unchanged.
+
+Set `STQR_KERNEL_ENCRYPTED=1` for the encrypted bucket interoperability test.
+A non-admin test account mounts a disposable encrypted filesystem, writes a
+file and overwrites bytes across a 4096-byte encryption boundary. After a
+remount the guest checks the edit and the host Go client verifies every byte.
+The kernel needs HMAC-SHA256, AES-GCM and Curve25519 available in the guest.

@@ -475,13 +475,13 @@ static int async_decode_page(stqr_client *c,struct sq_async *p,struct buf *m) {
     if(!err&&c->encrypted){
         for(size_t i=0;i<page.count;i++){
             stqr_u8 clear[32];stqr_u64 length;
-            err=sq_crypt_id(c->id_key,page.entries[i].id.bytes,clear,1);
+            err=sq_crypt_id(&c->crypto,page.entries[i].id.bytes,clear,1);
             if(!err)err=sq_plain_length(page.entries[i].length,&length);
             if(err)break;
             memcpy(page.entries[i].id.bytes,clear,32);page.entries[i].length=length;
         }
         if(!err&&page.more){stqr_u8 clear[32];
-            err=sq_crypt_id(c->id_key,page.next.bytes,clear,1);
+            err=sq_crypt_id(&c->crypto,page.next.bytes,clear,1);
             if(!err)memcpy(page.next.bytes,clear,32);
         }
     }
@@ -738,7 +738,7 @@ static void encrypted_read_done(void *opaque,int error,int status,void *data,siz
     stqr_u8 *plain=NULL;size_t plain_length=0;
     if(!error){
         if(!wire_info)error=-EPROTO;
-        else error=sq_decrypt_value(job->client->bucket_key,job->id.bytes,
+        else error=sq_decrypt_value(&job->client->crypto,job->id.bytes,
                                     data,length,&plain,&plain_length);
     }
     sq_free(data);
@@ -833,12 +833,12 @@ static void encrypted_cas_read(void *opaque,int error,int status,void *data,size
     if(error==-ENOENT && job->whole && job->options.absent){error=0;data=NULL;wire_n=0;}
     else if(error)goto fail;
     else if(!wire_info){error=-EPROTO;goto fail;}
-    if(data){error=sq_decrypt_value(c->bucket_key,job->id.bytes,data,wire_n,&plain,&plain_n);if(error)goto fail;}
+    if(data){error=sq_decrypt_value(&c->crypto,job->id.bytes,data,wire_n,&plain,&plain_n);if(error)goto fail;}
     if(job->whole){
         if((job->options.absent&&data)||(!job->options.absent&&
            (plain_n!=job->expected_n || (plain_n&&memcmp(plain,expected,plain_n))))){error=-EAGAIN;status=412;goto fail;}
         job->result_n=job->replacement_n;
-        error=sq_encrypt_value(c->bucket_key,job->id.bytes,replacement,job->replacement_n,&next_wire,&next_wire_n);
+        error=sq_encrypt_value(&c->crypto,job->id.bytes,replacement,job->replacement_n,&next_wire,&next_wire_n);
         if(error)goto fail;
         if(wire_n>2U*SQ_CHUNK||next_wire_n>2U*SQ_CHUNK){error=-E2BIG;goto fail;}
         c->crypto_internal=1;
@@ -864,7 +864,7 @@ static void encrypted_cas_read(void *opaque,int error,int status,void *data,size
         size_t at=0;
         for(size_t block=first;block<=last;block++){
             size_t block_n=plain_n-block*SQ_PLAIN_BLOCK;if(block_n>SQ_PLAIN_BLOCK)block_n=SQ_PLAIN_BLOCK;
-            error=sq_frame_crypt(c->bucket_key,job->id.bytes,block,plain+block*SQ_PLAIN_BLOCK,
+            error=sq_frame_crypt(&c->crypto,job->id.bytes,block,plain+block*SQ_PLAIN_BLOCK,
                                  block_n,patch+at,0);
             if(error)goto fail;
             at+=block_n+SQ_FRAME_OVERHEAD;
@@ -945,7 +945,7 @@ static int encrypted_put_async(stqr_client *c,stqr_object_id id,const void *data
     struct sq_encrypted_write *job=NULL;
     if(!c->encryption_ready||!o)return -EOPNOTSUPP;
     if(o->has_compare||o->has_length)return encrypted_put_guarded_async(c,id,data,n,o,cb,arg);
-    err=sq_encrypt_value(c->bucket_key,id.bytes,data,n,&wire,&wire_length);
+    err=sq_encrypt_value(&c->crypto,id.bytes,data,n,&wire,&wire_length);
     if(err)return err;
     if(cb){job=sq_alloc(sizeof(*job));if(!job){sq_secret_free(wire,wire_length);return -ENOMEM;}
         job->complete=cb;job->arg=arg;job->length=n;}
@@ -1015,7 +1015,7 @@ static void encrypted_range_put_read(void *opaque,int error,int status,void *wir
     if(error==-ENOENT){error=0;wire=NULL;wire_n=0;}
     else if(error)goto fail;
     else if(!wire_info){error=-EPROTO;goto fail;}
-    if(wire){error=sq_decrypt_value(c->bucket_key,job->id.bytes,wire,wire_n,&plain,&old_n);if(error)goto fail;}
+    if(wire){error=sq_decrypt_value(&c->crypto,job->id.bytes,wire,wire_n,&plain,&old_n);if(error)goto fail;}
     if((opt.absent&&wire)||(opt.has_length&&opt.length!=old_n)||
        (opt.has_compare&&(opt.compare_offset>old_n||opt.compare_size>old_n-opt.compare_offset||
         (opt.compare_size&&memcmp(plain+(size_t)opt.compare_offset,opt.compare,opt.compare_size))))){error=-EAGAIN;status=412;goto fail;}
@@ -1047,7 +1047,7 @@ static void encrypted_range_put_read(void *opaque,int error,int status,void *wir
     for(size_t block=first;block<=last;block++){
         size_t block_n=new_n-block*SQ_PLAIN_BLOCK;
         if(block_n>SQ_PLAIN_BLOCK)block_n=SQ_PLAIN_BLOCK;
-        error=sq_frame_crypt(c->bucket_key,job->id.bytes,block,next+block*SQ_PLAIN_BLOCK,
+        error=sq_frame_crypt(&c->crypto,job->id.bytes,block,next+block*SQ_PLAIN_BLOCK,
                              block_n,patch+at,0);
         if(error)goto fail;
         at+=block_n+SQ_FRAME_OVERHEAD;
@@ -1098,7 +1098,7 @@ static int encrypted_put_range_async(stqr_client *c,stqr_object_id id,stqr_u64 o
         size_t patch_n=n+blocks*SQ_FRAME_OVERHEAD;
         stqr_u8 *patch=sq_alloc(patch_n);if(!patch)return -ENOMEM;
         for(size_t block=0;block<blocks;block++){
-            err=sq_frame_crypt(c->bucket_key,id.bytes,off/SQ_PLAIN_BLOCK+block,
+            err=sq_frame_crypt(&c->crypto,id.bytes,off/SQ_PLAIN_BLOCK+block,
                                (const stqr_u8 *)p+block*SQ_PLAIN_BLOCK,
                                SQ_PLAIN_BLOCK,patch+block*SQ_CIPHER_BLOCK,0);
             if(err)break;
@@ -1352,7 +1352,7 @@ static void encrypted_trunc_read(void *opaque,int error,int status,void *wire,si
     if(error==-ENOENT){error=0;wire=NULL;wire_n=0;}
     else if(error)goto fail;
     else if(!wire_info){error=-EPROTO;goto fail;}
-    if(wire){error=sq_decrypt_value(c->bucket_key,job->id.bytes,wire,wire_n,&plain,&old_n);if(error)goto fail;}
+    if(wire){error=sq_decrypt_value(&c->crypto,job->id.bytes,wire,wire_n,&plain,&old_n);if(error)goto fail;}
     if((opt.absent&&wire)||(opt.has_length&&opt.length!=old_n)||
        (opt.has_compare&&(opt.compare_offset>old_n||opt.compare_size>old_n-opt.compare_offset||
         (opt.compare_size&&memcmp(plain+(size_t)opt.compare_offset,opt.compare,opt.compare_size))))){error=-EAGAIN;status=412;goto fail;}
@@ -1363,7 +1363,7 @@ static void encrypted_trunc_read(void *opaque,int error,int status,void *wire,si
     memset(next,0,new_n);
     if(job->full_put){if(new_n)memcpy(next,job->payload,new_n);}
     else if(old_n){size_t copy=old_n<new_n?old_n:new_n;if(copy)memcpy(next,plain,copy);}
-    error=sq_encrypt_value(c->bucket_key,job->id.bytes,next,new_n,&next_wire,&next_wire_n);
+    error=sq_encrypt_value(&c->crypto,job->id.bytes,next,new_n,&next_wire,&next_wire_n);
     if(error)goto fail;
     if(next_wire_n>STQR_BUFFER_LIMIT-512U){error=-E2BIG;goto fail;}
     opt.has_length=wire&&job->options.has_length;opt.length=wire_n;
@@ -1472,7 +1472,7 @@ int stqr_scan_objects_async(stqr_client *c,const stqr_object_id *after,unsigned 
     if(!c||!out||!cb||!limit||limit>1000)return -EINVAL;
     err=stqr_request_id(&rid);if(err)return err;
     reference(c,&b,(stqr_object_id){{0}});number(&b,!!after,1);
-    if(after&&c->encrypted){stqr_u8 wire[32];err=sq_crypt_id(c->id_key,after->bytes,wire,0);if(err){drop(&b);return err;}put(&b,wire,32);}
+    if(after&&c->encrypted){stqr_u8 wire[32];err=sq_crypt_id(&c->crypto,after->bytes,wire,0);if(err){drop(&b);return err;}put(&b,wire,32);}
     else if(after)put(&b,after->bytes,32);
     number(&b,limit,4);
     err=async_submit(c,0x117,&b,rid,(stqr_object_id){{0}},0,0,!!after,limit,cb,arg);
