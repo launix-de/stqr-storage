@@ -584,15 +584,19 @@ func (c *BucketCatalog) load() ([]volume.ObjectID, []BucketDescription, []byte, 
 		if i > 0 && bytes.Compare(hashes[i-1][:], hashes[i][:]) >= 0 {
 			return nil, nil, nil, ErrBucketCatalogCorrupt
 		}
-		payload, _, err := h.Get(volume.Key{Bucket: systemBucket, Object: hashes[i]})
+		var d BucketDescription
+		err := withMetadataBytes(h, volume.Key{Bucket: systemBucket, Object: hashes[i]}, func(payload []byte) error {
+			if sha256.Sum256(payload) != [32]byte(hashes[i]) {
+				return ErrBucketCatalogCorrupt
+			}
+			var e error
+			d, e = strictBucketJSON(payload)
+			return e
+		})
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("%w: description %x: %w", ErrBucketCatalogCorrupt, hashes[i], err)
 		}
-		if sha256.Sum256(payload) != [32]byte(hashes[i]) {
-			return nil, nil, nil, ErrBucketCatalogCorrupt
-		}
-		d, err := strictBucketJSON(payload)
-		if err != nil || ids[d.ID] || (!d.DeletionComplete && names[d.Name]) {
+		if ids[d.ID] || (!d.DeletionComplete && names[d.Name]) {
 			return nil, nil, nil, ErrBucketCatalogCorrupt
 		}
 		ids[d.ID] = true
@@ -765,13 +769,7 @@ func (c *BucketCatalog) persistDescription(d BucketDescription) (volume.ObjectID
 	hash := volume.ObjectID(sha256.Sum256(data))
 	key := volume.Key{Bucket: systemBucket, Object: hash}
 	err = c.write(func(h *volume.Handle) error {
-		existing, _, err := h.Get(key)
-		if err == nil {
-			if !bytes.Equal(existing, data) {
-				return ErrBucketCatalogCorrupt
-			}
-			return nil
-		}
+		err := checkMetadataBytes(h, key, data, ErrBucketCatalogCorrupt)
 		if !errors.Is(err, volume.ErrNotFound) {
 			return err
 		}
@@ -783,14 +781,7 @@ func (c *BucketCatalog) persistDescription(d BucketDescription) (volume.ObjectID
 			// description. A definite CreateOnly loser is idempotent only
 			// after verifying the complete existing content; never mask an
 			// ambiguous/durability failure or accept a hash/content mismatch.
-			existing, _, readErr := h.Get(key)
-			if readErr != nil {
-				return readErr
-			}
-			if !bytes.Equal(existing, data) {
-				return ErrBucketCatalogCorrupt
-			}
-			return nil
+			return checkMetadataBytes(h, key, data, ErrBucketCatalogCorrupt)
 		}
 		return err
 	})

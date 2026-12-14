@@ -67,7 +67,7 @@ func (ws *wsSession) writeMappedObject(ctx context.Context, m client.Message, p 
 	borrow := false
 	if output := ws.socketOutput(); output != nil {
 		var err error
-		borrow, err = output.beginBorrow(ctx, inlineObjectDownload+objectDownloadHeader)
+		borrow, err = output.beginBorrow(ctx, int64(min(length, uint64(inlineObjectDownload)))+objectDownloadHeader)
 		if err != nil {
 			return false, 0, err
 		}

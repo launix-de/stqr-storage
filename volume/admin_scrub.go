@@ -142,7 +142,7 @@ func (v *Volume) scrubMetadata() error {
 		defer func() { scope.close() }()
 		switch x.Key[0] {
 		case 0:
-			_, err := scan.loadObjectAt(x.Value)
+			_, err := scan.decodeObjectAt(x.Value, nil)
 			return err
 		case 1:
 			_, err := scan.dedupeAt(x.Value)
@@ -152,7 +152,7 @@ func (v *Volume) scrubMetadata() error {
 			if err != nil || record.object == 0 {
 				return err
 			}
-			_, err = scan.loadObjectAt(record.object)
+			_, err = scan.decodeObjectAt(record.object, nil)
 			return err
 		case 3:
 			return nil

@@ -149,6 +149,43 @@ func pageSetOwned(root *immutablePages, off uint64, page []byte, flag byte, owne
 	}
 	return next, nil
 }
+
+// setDirectPage updates an exclusively held working root. A published
+// subtree has a separate retained reference: copy its path before changing
+// any links. On success the new root is private, so rotations can transfer
+// ownership of links without changing reference counts. On failure no link
+// has changed. Only used for direct markers, which own no payload or credit
+// beyond the tree node itself.
+func setDirectPage(link **immutablePages, off uint64, pool *memorybudget.Pool) error {
+	p := *link
+	if p == nil || p.refs.Load() != 1 || p.off == off {
+		next, err := pageSetOwned(p, off, nil, dirtyDirect, nil, pool)
+		if err != nil {
+			return err
+		}
+		*link = next
+		pageRelease(p)
+		return nil
+	}
+	side := &p.left
+	if off > p.off {
+		side = &p.right
+	}
+	if err := setDirectPage(side, off, pool); err != nil {
+		return err
+	}
+	child := *side
+	if child.priority < p.priority {
+		if off < p.off {
+			p.left, child.right = child.right, p
+		} else {
+			p.right, child.left = child.left, p
+		}
+		*link = child
+	}
+	return nil
+}
+
 func pageSetBudget(root *immutablePages, off uint64, page []byte, flag byte, shared *retainedPage, pool *memorybudget.Pool) (*immutablePages, error) {
 	owner := shared
 	created := false

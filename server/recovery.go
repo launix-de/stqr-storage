@@ -41,13 +41,14 @@ func (s *Server) recoverOperations() error {
 			if r.Key.Bucket != systemBucket || r.Info.Deleted || r.Info.Length > 1<<20 {
 				continue
 			}
-			b, _, e := h.Get(r.Key)
+			var op Operation
+			var decoded bool
+			e := withMetadataBytes(h, r.Key, func(b []byte) error { decoded = json.Unmarshal(b, &op) == nil; return nil })
 			if e != nil {
 				h.Close()
 				return e
 			}
-			var op Operation
-			if json.Unmarshal(b, &op) != nil || op.ID == "" || len(op.Digest) != 64 || op.Kind == "" || r.Key != systemKey("admin-op/"+op.ID) {
+			if !decoded || op.ID == "" || len(op.Digest) != 64 || op.Kind == "" || r.Key != systemKey("admin-op/"+op.ID) {
 				continue
 			}
 			if op.State == "requested" || op.State == "running" {
