@@ -751,3 +751,15 @@ overlay mode disables automatic updates and applies a Snap auto-refresh hold.
 also uses the direct mount path. The shared published image is never modified by
 a normal COW boot. Snap requires
 2.58 or newer, including support for the global `refresh.hold=forever` setting.
+
+### Per-user desktop cache
+
+The PAM helper mounts a private tmpfs over `~/.cache` after opening the STQR
+home. The default limit is 512 MiB per mounted home. Set `"cache_tmpfs_mib": 0`
+in `/etc/security/stqr-home.json` to keep the cache persistent, or set a
+positive integer limit in MiB. Changes take effect on the next fresh home
+mount. Existing cache files stay in the bucket and remain hidden while the
+tmpfs is mounted. A symlink or mount failure leaves the existing cache in use
+and logs a warning. Sessions share the cache until the last logout on a
+standalone installation or shutdown on PXE. A busy mount can survive logout.
+The setting does not cover applications using other directories for caches.

@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Privileged helper called only by pam_stqr. Passwords arrive on stdin."""
 import argparse
+import ctypes
 import fcntl
 import grp
 import json
@@ -353,6 +354,57 @@ def mounted(path):
             return True
     return False
 
+def cache_limit(config):
+    size = config.get('cache_tmpfs_mib', 512)
+    if type(size) is not int or not 0 <= size <= 1048576:
+        raise ValueError('cache_tmpfs_mib must be an integer from 0 to 1048576')
+    return size
+
+def cache_mounted(path):
+    for line in Path('/proc/self/mountinfo').read_text().splitlines():
+        fields = line.split()
+        if fields[4] == str(path):
+            return fields[fields.index('-')+1:][:2] == ['tmpfs', 'stqr-cache']
+    return False
+
+def mount_cache(home, account, size):
+    path = home / '.cache'
+    if mounted(path):
+        raise RuntimeError('cache already mounted outside this helper')
+    if not os.path.lexists(path):
+        # The underlying directory must also work if tmpfs is disabled later.
+        subprocess.run(['/bin/mkdir', '-m', '0700', '--', str(path)],
+                       user=account.pw_uid, group=account.pw_gid, extra_groups=[])
+    # The user controls the final component. Pin a real directory through
+    # mount(2) and never follow a replacement symlink as root.
+    fd = os.open(path, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_PATH)
+    try:
+        options = f'size={size}M,mode=0700,uid={account.pw_uid},gid={account.pw_gid}'
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.mount(b'stqr-cache', f'/proc/self/fd/{fd}'.encode(), b'tmpfs',
+                      ctypes.c_ulong(2 | 4), options.encode()):  # MS_NOSUID | MS_NODEV
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err), path)
+    finally:
+        os.close(fd)
+
+def close_home(home, state):
+    if state['sessions'] or not state['mounted'] or pxe_boot():
+        return
+    if state.get('cache_mounted'):
+        path = home / '.cache'
+        if not cache_mounted(path):
+            raise RuntimeError('tracked cache mount disappeared')
+        # UMOUNT_NOFOLLOW. A busy cache keeps the home mounted.
+        if ctypes.CDLL(None, use_errno=True).umount2(os.fsencode(path), 8):
+            syslog.syslog(syslog.LOG_WARNING, 'STQR cache unmount: ' + os.strerror(ctypes.get_errno()))
+            return
+        state['cache_mounted'] = False
+    if subprocess.run(['/bin/umount', '--', str(home)]).returncode == 0:
+        state['mounted'] = False
+        last_login = state.get('last_login', time.time())
+        os.utime(home, (last_login, last_login))
+
 def pxe_boot():
     # A graphical login's PAM handle can close while its desktop still runs.
     # PXE homes live in the disposable boot upper; keep their mounts until the
@@ -378,7 +430,7 @@ an argument. check validates an account; open mounts its personal home; close
 handles a session-close event; expire-cache removes old login cache entries.
 
 Configuration: /etc/security/stqr-home.json, installed by prepare-system,
-contains a node address and optional sudo policy, for example:
+contains a node address and optional sudo and cache_tmpfs_mib settings, for example:
   {"uri":"http://127.0.0.1:7419","sudo":true}
 It is separate from the gateway's private STQR credentials file. Requires the
 installed stqr-bootctl and mount.kstqr helpers and a reachable STQR node.
@@ -406,9 +458,10 @@ installed stqr-bootctl and mount.kstqr helpers and a reachable STQR node.
     if not stat.S_ISDIR(parent.st_mode) or parent.st_uid != 0 or parent.st_mode & 0o022:
         p.error('/home must be a root-owned directory, not writable by other users')
     config = trusted(CONFIG)
-    if not isinstance(config, dict) or set(config) - {'uri', 'sudo'} or 'uri' not in config or not isinstance(config['uri'], str):
-        p.error('configuration must contain the STQR node URI and optional sudo policy')
+    if not isinstance(config, dict) or set(config) - {'uri', 'sudo', 'cache_tmpfs_mib'} or 'uri' not in config or not isinstance(config['uri'], str):
+        p.error('configuration must contain the STQR node URI and optional sudo and cache_tmpfs_mib settings')
     try:
+        size = cache_limit(config)
         sudo = sudo_allowed(config.get('sudo', False), args.username)
     except ValueError as error:
         p.error(str(error))
@@ -447,11 +500,7 @@ installed stqr-bootctl and mount.kstqr helpers and a reachable STQR node.
             if args.session not in state['sessions']:
                 return
             state['sessions'].remove(args.session)
-            if not state['sessions'] and state['mounted'] and not pxe_boot():
-                if subprocess.run(['/bin/umount', '--', str(home)]).returncode == 0:
-                    state['mounted'] = False
-                    last_login = state.get('last_login', time.time())
-                    os.utime(home, (last_login, last_login))
+            close_home(home, state)
             save_state(statefile, state)
         return
     # Do not forward a local account's password to STQR. Only a previously
@@ -510,6 +559,13 @@ installed stqr-bootctl and mount.kstqr helpers and a reachable STQR node.
                 state['mounted'] = True
             elif not mounted(home):
                 raise RuntimeError('tracked home unexpectedly disappeared')
+            if size and not state.get('cache_mounted') and not state['sessions']:
+                try:
+                    mount_cache(home, account, size)
+                    state['cache_mounted'] = True
+                except (OSError, RuntimeError) as error:
+                    # Cache acceleration is optional. Keep the authenticated home usable.
+                    syslog.syslog(syslog.LOG_WARNING, 'STQR persistent cache fallback: ' + str(error))
             state['sessions'].append(args.session)
             state['last_login'] = time.time()
             save_state(statefile, state)
