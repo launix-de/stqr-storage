@@ -430,6 +430,21 @@ func TestKSTQRVirtualMachine(t *testing.T) {
 			return
 		}
 
+		if r.URL.Path == "/__kstqr_test/restart-on-cas" {
+			// Restart only after the backend has processed a real CAS. Do
+			// not forward its reply to the guest on the old connection.
+			h := r.Context().Value(http.ServerContextKey).(*http.Server).Handler
+			restart := func() {
+				result := httptest.NewRecorder()
+				h.ServeHTTP(result, httptest.NewRequest("GET", "/__kstqr_test/restart-checkpoint-image", nil))
+				if result.Code != http.StatusOK {
+					t.Errorf("restart during CAS: %s", result.Body.String())
+				}
+			}
+			writebackFault.restartOnCAS.Store(&restart)
+			w.WriteHeader(http.StatusOK)
+			return
+		}
 		if r.URL.Path == "/__kstqr_test/checkpoint-image" {
 			checkpointMu.Lock()
 			defer checkpointMu.Unlock()
@@ -1979,6 +1994,10 @@ poweroff -f
 			t.Fatal("legacy local-index read/mmap oracle missing")
 		}
 		t.Log("KSTQR_LEGACY_LOCAL_INDEX_PASS")
+		if !strings.Contains(string(output), "KSTQR_ATOMIC_CHECKPOINT_PASS") {
+			t.Fatal("overlay atomic checkpoint probe missing")
+		}
+		t.Log("KSTQR_ATOMIC_CHECKPOINT_PASS")
 		uc, e := client.Dial(ctx, host.URL, admin.Username, admin.Password, nativeUpperID, "fs")
 		if e != nil {
 			t.Fatal(e)

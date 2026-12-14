@@ -89,7 +89,7 @@ static void legacy_local_index(void)
 static void atomic_checkpoint(void)
 {
  const char *dir="/mnt/live-directory";
- const char *tmp="/mnt/live-directory/state.json.tmp";
+ char tmp[96];
  const char *state="/mnt/live-directory/state.json";
  const size_t size=512 * 1024; /* larger than the published Snap state (~300 KiB) */
  char *data=malloc(size);CHECK(data);memset(data,'S',size);
@@ -97,8 +97,11 @@ static void atomic_checkpoint(void)
  int policy=open("/mnt/live-directory/state.json.policy",O_CREAT|O_EXCL|O_WRONLY,0600);
  CHECK(policy>=0);CHECK(write(policy,"policy",6)==6);CHECK(!close(policy));
  CHECK(!rename("/mnt/live-directory/state.json.policy",state));
- for(unsigned pass=0;pass<3;pass++){
-  int fd=open(tmp,O_CREAT|O_EXCL|O_WRONLY,0600);CHECK(fd>=0);
+ /* Exercise fresh negative lookups as well as reuse of an old name. */
+ for(unsigned pass=0;pass<16;pass++){
+  int n=snprintf(tmp,sizeof(tmp),"%s/state.json.%010u~",dir,pass<3?0:pass);
+  CHECK(n>0&&(size_t)n<sizeof(tmp));
+  int fd=open(tmp,O_CREAT|O_EXCL|O_WRONLY|O_CLOEXEC,0600);CHECK(fd>=0);
   CHECK(!fchmod(fd,0600)); /* snapd's AtomicFile sets mode after CreateTemp */
   data[0]=(char)('0'+pass);
   CHECK(write(fd,data,size)==(ssize_t)size);
@@ -108,7 +111,9 @@ static void atomic_checkpoint(void)
   fd=open(dir,O_RDONLY|O_DIRECTORY);CHECK(fd>=0);
   CHECK(!fsync(fd));
   CHECK(!close(fd));
+  CHECK(access(tmp,F_OK)<0&&errno==ENOENT);
   fd=open(state,O_RDONLY);CHECK(fd>=0);
+  struct stat st;CHECK(!fstat(fd,&st)&&st.st_size==(off_t)size);
   char first=0;CHECK(read(fd,&first,1)==1&&first==data[0]);
   CHECK(!close(fd));
  }
