@@ -961,7 +961,7 @@ struct ks_read_window {
  size_t length;
  u64 queued;
  unsigned count;
- struct folio *folios[KS_READ_FOLIOS];
+ struct folio *folios[];
 };
 #include "read_window.h"
 static void ks_read_window_worker(struct work_struct *work)
@@ -1002,13 +1002,14 @@ static void ks_readahead(struct readahead_control *rac)
  struct inode *i = rac->mapping->host;
  struct ks_fs *f = i->i_sb->s_fs_info;
  while (readahead_count(rac)) {
-  struct ks_read_window *job = kzalloc(sizeof(*job), GFP_NOFS);
+  unsigned capacity = min_t(unsigned, readahead_count(rac), KS_READ_FOLIOS);
+  struct ks_read_window *job = kzalloc(struct_size(job, folios, capacity), GFP_NOFS);
   struct folio *folio;
   if (!job) return; // VFS falls back to read_folio for unconsumed folios.
   job->fs = f;
   job->id = KS_I(i)->id;
   job->queued = ktime_get_ns();
-  while (job->length < KS_READ_BYTES && job->count < KS_READ_FOLIOS &&
+  while (job->length < KS_READ_BYTES && job->count < capacity &&
          (folio = readahead_folio(rac))) {
    if (!job->count)
     job->offset = folio_pos(folio);
@@ -1025,7 +1026,7 @@ static int ks_read_folio(struct file *file, struct folio *folio)
 {
 	struct inode *inode = folio->mapping->host;
 	struct ks_fs *f = inode->i_sb->s_fs_info;
-	struct ks_read_window *job = kzalloc(sizeof(*job), GFP_NOFS);
+	struct ks_read_window *job = kzalloc(struct_size(job, folios, 1), GFP_NOFS);
 	(void)file;
 	if (!job) {
 		folio_unlock(folio);
@@ -1070,7 +1071,11 @@ static int ks_write_begin_folio(
 	(void)fsdata;
 	if (IS_ERR(folio))
 		return PTR_ERR(folio);
-	if (!folio_test_uptodate(folio)) {
+	if (!folio_test_uptodate(folio) && folio_pos(folio) >= i_size_read(inode)) {
+		/* No remote bytes to preserve, including on a short user copy. */
+		folio_zero_range(folio, 0, folio_size(folio));
+		folio_mark_uptodate(folio);
+	} else if (!folio_test_uptodate(folio)) {
 		data = sq_alloc(folio_size(folio));
 		if (!data) {
 			err = -ENOMEM;
@@ -1164,11 +1169,11 @@ struct ks_write_batch {
     struct list_head pending;
     struct work_struct work;
     struct inode *inode;
-	struct folio *folios[KS_WRITEBACK_FOLIOS];
 	void *data;
 	loff_t start;
 	size_t length, limit;
 	unsigned count;
+	struct folio *folios[];
 };
 /* Folios are unlocked before the RPC. Their writeback bits and our references
  * remain held until ACK/error completion. In particular, completion must never
@@ -1231,7 +1236,7 @@ static int ks_flush_write_batch(struct address_space *mapping, struct writeback_
  bool compact;
  int error;
  if (!batch->count) return 0;
- job = kmalloc(sizeof(*job), GFP_NOFS);
+ job = kmemdup(batch, struct_size(batch, folios, batch->count), GFP_NOFS);
  if (!job) {
   next = NULL;
   error = -ENOMEM;
@@ -1241,12 +1246,11 @@ static int ks_flush_write_batch(struct address_space *mapping, struct writeback_
   * Keep their queued payloads proportional to actual bytes, while full
   * batches retain the zero-copy handoff to the RPC worker. */
  compact = batch->length < batch->limit / 2;
- next = sq_alloc(compact ? batch->length : batch->limit);
- if (!next) {
+ next = compact ? kvmalloc(batch->length, GFP_NOFS) : NULL;
+ if (compact && !next) {
   error = -ENOMEM;
   goto fail;
  }
- *job = *batch;
  job->inode = igrab(mapping->host);
  /* Folio writeback references keep the inode alive until this point. */
  if (WARN_ON_ONCE(!job->inode)) {
@@ -1292,8 +1296,14 @@ static int ks_writeback_folio(struct address_space *mapping, struct writeback_co
 		int error = 0;
 		if (batch->count &&
 		    (!n || offset != batch->start + batch->length ||
-		     n > batch->limit - batch->length || batch->count == KS_WRITEBACK_FOLIOS))
+		     n > batch->limit - batch->length || batch->count == batch->limit / PAGE_SIZE))
 			error = ks_flush_write_batch(mapping, wbc, batch);
+		/* Allocate only when another range actually follows a handoff. */
+		if (!error && n && !batch->data) {
+			batch->data = kvmalloc(batch->limit, GFP_NOFS);
+			if (!batch->data)
+				error = -ENOMEM;
+		}
 		if (error || n > batch->limit) {
 			if (!error)
 				error = -E2BIG;
@@ -1319,7 +1329,7 @@ static int ks_writeback_folio(struct address_space *mapping, struct writeback_co
 		batch->folios[batch->count++] = folio;
 		batch->length += n;
 		folio_unlock(folio);
-		if (batch->length == batch->limit || batch->count == KS_WRITEBACK_FOLIOS)
+		if (batch->length == batch->limit || batch->count == batch->limit / PAGE_SIZE)
 			return ks_flush_write_batch(mapping, wbc, batch);
 		return 0;
 	}
@@ -1340,18 +1350,13 @@ static int ks_writepage_compat(struct folio *folio, struct writeback_control *wb
 #endif
 static int ks_writepages(struct address_space *mapping, struct writeback_control *wbc)
 {
-	struct ks_write_batch *batch = kzalloc(sizeof(*batch), GFP_NOFS);
+	unsigned capacity = clamp_t(unsigned long, READ_ONCE(mapping->nrpages), 1,
+				     KS_WRITEBACK_FOLIOS);
+	struct ks_write_batch *batch = kzalloc(struct_size(batch, folios, capacity), GFP_NOFS);
 	int error = 0, first_error = 0;
 	if (!batch)
 		return -ENOMEM;
-	/* Keep small-file fsync inexpensive while bounding large writes at 8 MiB. */
-	batch->limit = min_t(u64, KS_WRITEBACK_BYTES,
-			     max_t(u64, PAGE_SIZE, (u64)READ_ONCE(mapping->nrpages) << PAGE_SHIFT));
-	batch->data = sq_alloc(batch->limit);
-	if (!batch->data) {
-		kfree(batch);
-		return -ENOMEM;
-	}
+	batch->limit = (size_t)capacity * PAGE_SIZE;
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 9, 0)
 	{
 		struct ks_writeback_context ctx = {.mapping = mapping, .batch = batch};

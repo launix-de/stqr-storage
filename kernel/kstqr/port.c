@@ -353,7 +353,7 @@ int sq_open_bucket_key(const char *password, const char *credential,
 	static const char seal_domain[] = "STQR sealed credential v1";
 	u8 salt[16], recipient[32], frame[93], material[64], public_key[32];
 	u8 secret[32], prk[32], aes_key[32], zero_salt[32] = {0};
-	u8 info[sizeof(seal_domain)+64+1], work[93];
+	u8 info[sizeof(seal_domain)+64+1], *work = NULL;
 	struct crypto_aead *tfm = NULL;
 	struct aead_request *req = NULL;
 	struct scatterlist sg;
@@ -400,8 +400,13 @@ int sq_open_bucket_key(const char *password, const char *credential,
 		goto out;
 	req = aead_request_alloc(tfm, GFP_NOFS);
 	if (!req) { err = -ENOMEM; goto out; }
-	memcpy(work, frame, sizeof(work));
-	sg_init_one(&sg, work, sizeof(work));
+	/* The frame is AAD | nonce | ciphertext | tag. The AEAD scatterlist
+	 * excludes the explicit nonce and needs directly mapped memory. */
+	work = kmalloc(33 + 32 + 16, GFP_NOFS);
+	if (!work) { err = -ENOMEM; goto out; }
+	memcpy(work, frame, 33);
+	memcpy(work + 33, frame + 45, 32 + 16);
+	sg_init_one(&sg, work, 33 + 32 + 16);
 	init_completion(&wait.done);
 	aead_request_set_callback(req, CRYPTO_TFM_REQ_MAY_SLEEP,
 				  sq_crypto_done, &wait);
@@ -415,7 +420,7 @@ out:
 	memzero_explicit(secret, sizeof(secret));
 	memzero_explicit(prk, sizeof(prk));
 	memzero_explicit(aes_key, sizeof(aes_key));
-	memzero_explicit(work, sizeof(work));
+	kfree_sensitive(work);
 	if (req)
 		aead_request_free(req);
 	if (tfm)
@@ -423,11 +428,61 @@ out:
 	return err;
 }
 
-int sq_aes256gcm(const stqr_u8 key[32], const stqr_u8 nonce[12],
+/* Install immutable transforms before publishing the connection. Requests
+ * and descriptors remain private to callers. Close drains callbacks first. */
+int sq_bucket_crypto_init(struct sq_bucket_crypto *ctx, const u8 data[32], const u8 id[32])
+{
+	struct crypto_shash *hash = crypto_alloc_shash("hmac(sha256)", 0, 0);
+	struct crypto_aead *aead;
+	int err;
+
+	if (IS_ERR(hash))
+		return PTR_ERR(hash);
+	err = crypto_shash_setkey(hash, id, 32);
+	if (err)
+		goto fail_hash;
+	aead = crypto_alloc_aead("gcm(aes)", 0, 0);
+	if (IS_ERR(aead)) {
+		err = PTR_ERR(aead);
+		goto fail_hash;
+	}
+	err = crypto_aead_setkey(aead, data, 32);
+	if (!err)
+		err = crypto_aead_setauthsize(aead, 16);
+	if (err) {
+		crypto_free_aead(aead);
+		goto fail_hash;
+	}
+	ctx->id = hash;
+	ctx->data = aead;
+	return 0;
+fail_hash:
+	crypto_free_shash(hash);
+	return err;
+}
+
+void sq_bucket_crypto_free(struct sq_bucket_crypto *ctx)
+{
+	crypto_free_aead(ctx->data);
+	crypto_free_shash(ctx->id);
+}
+
+int sq_id_digest(const struct sq_bucket_crypto *ctx, const void *data, size_t n, u8 out[32])
+{
+	SHASH_DESC_ON_STACK(desc, ctx->id);
+	int err;
+
+	desc->tfm = ctx->id;
+	err = crypto_shash_digest(desc, data, n, out);
+	shash_desc_zero(desc);
+	return err;
+}
+
+int sq_aes256gcm(const struct sq_bucket_crypto *crypto, const stqr_u8 nonce[12],
                  const void *aad, size_t aad_len, const void *input,
                  size_t length, stqr_u8 *output, stqr_u8 tag[16], int decrypt)
 {
-	struct crypto_aead *tfm = NULL;
+	struct crypto_aead *tfm = crypto->data;
 	struct aead_request *req = NULL;
 	struct scatterlist sg[18];
 	u8 *work = NULL;
@@ -435,7 +490,7 @@ int sq_aes256gcm(const stqr_u8 key[32], const stqr_u8 nonce[12],
 	unsigned entries = 0;
 	struct sq_crypto_wait wait;
 	int err;
-	if (!key || !nonce || !aad || (length && (!input || !output)) ||
+	if (!tfm || !nonce || !aad || (length && (!input || !output)) ||
 	    !tag || aad_len > 4096 || length > 65536)
 		return -EINVAL;
 	total = aad_len + length + 16;
@@ -447,14 +502,6 @@ int sq_aes256gcm(const stqr_u8 key[32], const stqr_u8 nonce[12],
 		memcpy(work+aad_len, input, length);
 	if (decrypt)
 		memcpy(work+aad_len+length, tag, 16);
-	tfm = crypto_alloc_aead("gcm(aes)", 0, 0);
-	if (IS_ERR(tfm)) { err = PTR_ERR(tfm); tfm = NULL; goto out; }
-	err = crypto_aead_setkey(tfm, key, 32);
-	if (err)
-		goto out;
-	err = crypto_aead_setauthsize(tfm, 16);
-	if (err)
-		goto out;
 	req = aead_request_alloc(tfm, GFP_NOFS);
 	if (!req) { err = -ENOMEM; goto out; }
 	sg_init_table(sg, ARRAY_SIZE(sg));
@@ -489,8 +536,6 @@ out:
 	kvfree(work);
 	if (req)
 		aead_request_free(req);
-	if (tfm)
-		crypto_free_aead(tfm);
 	return err;
 }
 

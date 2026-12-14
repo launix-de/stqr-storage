@@ -61,7 +61,7 @@ struct stqr_client {
     struct sq_receive receive; /* Before ensure_channel transfers bootstrap state. */
     char host[256], authority[272];
     char *authorization;
-    stqr_u8 bucket_key[32], id_key[32];
+    struct sq_bucket_crypto crypto;
     int encrypted, encryption_ready, crypto_internal, crypto_retry_depth;
     stqr_id crypto_retry_original;
     char format[256];
@@ -1286,8 +1286,14 @@ static int dial_bucket(stqr_client **out, const char *url, const char *user, con
             if(done(&reply)||state>2||encrypted>1)err=-EPROTO;
             else if(encrypted){
                 c->encrypted=1;
-                err=sq_open_bucket_key(password,credential,packed,c->bucket_key);
-                if(!err)err=sq_id_key(c->bucket_key,c->id_key);
+                stqr_u8 *keys = sq_alloc(64);
+                if (!keys) err = -ENOMEM;
+                else {
+                    err = sq_open_bucket_key(password, credential, packed, keys);
+                    if (!err) err = sq_id_key(keys, keys + 32);
+                    if (!err) err = sq_bucket_crypto_init(&c->crypto, keys, keys + 32);
+                    sq_secret_free(keys, 64);
+                }
                 if(!err)c->encryption_ready=1;
             } else if(packed[0])err=-EPROTO;
         }
@@ -1330,6 +1336,7 @@ void stqr_close(stqr_client *c) {
     if(!c->channels)prefix_drop(c->detached_extra);
     while (c->channels) { struct sq_channel *next=c->channels->next; prefix_drop(c->channels->detached_extra); sq_free(c->channels); c->channels=next; }
     route_free(c->routes);
+    if (c->encryption_ready) sq_bucket_crypto_free(&c->crypto);
     sq_secret_free(c->authorization, c->authorization_len); sq_secret_free(c, sizeof(*c));
 }
 static int sq_append_attempt_present(stqr_client *c,stqr_id request_id){
@@ -1358,7 +1365,7 @@ static void reference_mode(stqr_client *c, struct buf *b, stqr_object_id id,int 
     if(c->encrypted){
         stqr_object_id wire;
         if(!c->encryption_ready){b->err=-EACCES;return;}
-        b->err=sq_crypt_id(c->id_key,id.bytes,wire.bytes,0);
+        b->err=sq_crypt_id(&c->crypto,id.bytes,wire.bytes,0);
         if(b->err)return;
         id=wire;
     }
@@ -1495,7 +1502,7 @@ static int get(stqr_client *c, stqr_object_id id, int ranged, stqr_u64 offset, s
         err=get(c,id,0,0,0,&wire,&wire_length,info);
         c->crypto_internal=0;
         if(err)return err;
-        err=sq_decrypt_value(c->bucket_key,id.bytes,wire,wire_length,
+        err=sq_decrypt_value(&c->crypto,id.bytes,wire,wire_length,
                              &plain,&plain_length);
         sq_free(wire);
         if(err)return err;
@@ -1605,7 +1612,7 @@ static int encrypted_aligned_put_range(stqr_client *c,stqr_object_id id,
     if(patch_n>STQR_BUFFER_LIMIT)return -E2BIG;
     stqr_u8 *patch=sq_alloc(patch_n);if(!patch)return -ENOMEM;
     for(size_t block=0;block<blocks;block++){
-        err=sq_frame_crypt(c->bucket_key,id.bytes,off/SQ_PLAIN_BLOCK+block,
+        err=sq_frame_crypt(&c->crypto,id.bytes,off/SQ_PLAIN_BLOCK+block,
                            (const stqr_u8 *)payload+block*SQ_PLAIN_BLOCK,
                            SQ_PLAIN_BLOCK,patch+block*SQ_CIPHER_BLOCK,0);
         if(err)break;
@@ -1626,7 +1633,7 @@ int stqr_put(stqr_client *c, stqr_object_id id, const void *p, size_t n, const s
         stqr_u8 *wire=NULL;size_t wire_length=0;int err;
         if(!c->encryption_ready||!o)return -EOPNOTSUPP;
         if(o->has_compare||o->has_length)return encrypted_mutate_sync(c,id,3,0,p,n,o,i,NULL);
-        err=sq_encrypt_value(c->bucket_key,id.bytes,p,n,&wire,&wire_length);
+        err=sq_encrypt_value(&c->crypto,id.bytes,p,n,&wire,&wire_length);
         if(err)return err;
         c->crypto_internal=1;
         err=write_payload(c,0x102,id,0,wire,wire_length,o,i,NULL);
@@ -1650,7 +1657,7 @@ static int encrypted_mutate_sync(stqr_client *c,stqr_object_id id,unsigned kind,
     c->crypto_internal=1;err=get(c,id,0,0,0,&wire,&wire_n,&old_info);c->crypto_internal=0;
     if(err==-ENOENT){err=0;wire=NULL;wire_n=0;}
     else if(err)goto done;
-    if(wire){err=sq_decrypt_value(c->bucket_key,id.bytes,wire,wire_n,&plain,&old_n);if(err)goto done;}
+    if(wire){err=sq_decrypt_value(&c->crypto,id.bytes,wire,wire_n,&plain,&old_n);if(err)goto done;}
     if((o->absent&&wire)||(o->has_length&&o->length!=old_n)||
        (o->has_compare&&(o->compare_offset>old_n||o->compare_size>old_n-o->compare_offset||
         (o->compare_size&&memcmp(plain+(size_t)o->compare_offset,o->compare,o->compare_size))))){
@@ -1672,7 +1679,7 @@ static int encrypted_mutate_sync(stqr_client *c,stqr_object_id id,unsigned kind,
     opt.absent=!wire;
     if(kind==3 && wire){err=sq_cipher_compare_guard(o,wire,wire_n,0,0,&opt);if(err)goto done;}
     if(kind==2){
-        err=sq_encrypt_value(c->bucket_key,id.bytes,next,new_n,&patch,&patch_n);
+        err=sq_encrypt_value(&c->crypto,id.bytes,next,new_n,&patch,&patch_n);
         if(err)goto done;
         if(!wire){
             c->crypto_internal=1;
@@ -1732,7 +1739,7 @@ static int encrypted_mutate_sync(stqr_client *c,stqr_object_id id,unsigned kind,
             }
         }
     }else if(kind==3){
-        err=sq_encrypt_value(c->bucket_key,id.bytes,next,new_n,&patch,&patch_n);
+        err=sq_encrypt_value(&c->crypto,id.bytes,next,new_n,&patch,&patch_n);
         if(err)goto done;
         c->crypto_internal=1;err=write_payload(c,0x102,id,0,patch,patch_n,&opt,info,NULL);c->crypto_internal=0;
     }else if(!n){*info=old_info;err=0;}
@@ -1751,7 +1758,7 @@ static int encrypted_mutate_sync(stqr_client *c,stqr_object_id id,unsigned kind,
         for(size_t block=first;block<=last;block++){
             size_t block_n=new_n-block*SQ_PLAIN_BLOCK;
             if(block_n>SQ_PLAIN_BLOCK)block_n=SQ_PLAIN_BLOCK;
-            err=sq_frame_crypt(c->bucket_key,id.bytes,block,next+block*SQ_PLAIN_BLOCK,
+            err=sq_frame_crypt(&c->crypto,id.bytes,block,next+block*SQ_PLAIN_BLOCK,
                                block_n,patch+at,0);
             if(err)goto done;
             at+=block_n+SQ_FRAME_OVERHEAD;
@@ -1858,7 +1865,7 @@ int stqr_cas(stqr_client *c, stqr_object_id id, unsigned scope, stqr_u64 off, co
         c->crypto_internal=0;
         if(err==-ENOENT && o->absent && scope==1){err=0;plain_n=0;}
         else if(err)return err;
-        else {err=sq_decrypt_value(c->bucket_key,id.bytes,wire,wire_n,&plain,&plain_n);if(err)goto encrypted_cas_done;}
+        else {err=sq_decrypt_value(&c->crypto,id.bytes,wire,wire_n,&plain,&plain_n);if(err)goto encrypted_cas_done;}
         if(scope==1){
             if((!o->absent && (plain_n!=en || (en&&memcmp(plain,expected,en)))) ||
                (o->absent && wire)){c->status=412;err=-EAGAIN;goto encrypted_cas_done;}
@@ -1880,7 +1887,7 @@ int stqr_cas(stqr_client *c, stqr_object_id id, unsigned scope, stqr_u64 off, co
             for(size_t block=first;block<=last;block++){
                 size_t block_n=plain_n-block*SQ_PLAIN_BLOCK;
                 if(block_n>SQ_PLAIN_BLOCK)block_n=SQ_PLAIN_BLOCK;
-                err=sq_frame_crypt(c->bucket_key,id.bytes,block,
+                err=sq_frame_crypt(&c->crypto,id.bytes,block,
                                    next+block*SQ_PLAIN_BLOCK,block_n,patch+at,0);
                 if(err)break;
                 at+=block_n+SQ_FRAME_OVERHEAD;
@@ -1899,7 +1906,7 @@ int stqr_cas(stqr_client *c, stqr_object_id id, unsigned scope, stqr_u64 off, co
             sq_secret_free(patch,patch_n);
             goto encrypted_cas_done;
         }
-        err=sq_encrypt_value(c->bucket_key,id.bytes,next,next_n,&next_wire,&next_wire_n);
+        err=sq_encrypt_value(&c->crypto,id.bytes,next,next_n,&next_wire,&next_wire_n);
         if(err)goto encrypted_cas_done;
         if(wire_n>2U*SQ_CHUNK || next_wire_n>2U*SQ_CHUNK){err=-E2BIG;goto encrypted_cas_done;}
         c->crypto_internal=1;
@@ -2092,7 +2099,7 @@ int stqr_subscribe(stqr_client *c, stqr_object_id id, stqr_id sid,
         err=subscribe(c,id,sid,0,0,0,resume,&wire,&wire_n,info,cursor,0x110);
         c->crypto_internal=0;
         if(err)return err;
-        err=sq_decrypt_value(c->bucket_key,id.bytes,wire,wire_n,&plain,&plain_n);
+        err=sq_decrypt_value(&c->crypto,id.bytes,wire,wire_n,&plain,&plain_n);
         sq_free(wire);
         if(err)return err;
         info->length=plain_n;
@@ -2118,7 +2125,7 @@ int stqr_invalidate(stqr_client *c, stqr_object_id id, stqr_id sid,
         err=subscribe(c,id,sid,0,0,0,resume,&wire,&wire_n,info,cursor,0x123);
         c->crypto_internal=0;
         if(err)return err;
-        err=sq_decrypt_value(c->bucket_key,id.bytes,wire,wire_n,&plain,&plain_n);
+        err=sq_decrypt_value(&c->crypto,id.bytes,wire,wire_n,&plain,&plain_n);
         sq_free(wire);if(err)return err;
         info->length=plain_n;
         if(!ranged){*data=plain;*actual=plain_n;return 0;}

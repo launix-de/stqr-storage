@@ -112,18 +112,57 @@ out:
     EVP_PKEY_free(private_key);
     return err;
 }
-int sq_aes256gcm(const stqr_u8 key[32], const stqr_u8 nonce[12],
+int sq_bucket_crypto_init(struct sq_bucket_crypto *ctx, const stqr_u8 data[32],
+                          const stqr_u8 id[32]) {
+    EVP_PKEY *mac = EVP_PKEY_new_mac_key(EVP_PKEY_HMAC, NULL, id, 32);
+    memset(ctx, 0, sizeof(*ctx));
+    ctx->id = EVP_MD_CTX_new();
+    if (!mac || !ctx->id ||
+        EVP_DigestSignInit(ctx->id, NULL, EVP_sha256(), NULL, mac) != 1)
+        goto fail;
+    for (int enc = 0; enc < 2; enc++) {
+        EVP_CIPHER_CTX *cipher = ctx->cipher[enc] = EVP_CIPHER_CTX_new();
+        if (!cipher ||
+            EVP_CipherInit_ex(cipher, EVP_aes_256_gcm(), NULL, NULL, NULL, enc) != 1 ||
+            EVP_CIPHER_CTX_ctrl(cipher, EVP_CTRL_GCM_SET_IVLEN, 12, NULL) != 1 ||
+            EVP_CipherInit_ex(cipher, NULL, NULL, data, NULL, enc) != 1)
+            goto fail;
+    }
+    EVP_PKEY_free(mac);
+    return 0;
+fail:
+    EVP_PKEY_free(mac);
+    sq_bucket_crypto_free(ctx);
+    return -EIO;
+}
+void sq_bucket_crypto_free(struct sq_bucket_crypto *ctx) {
+    EVP_MD_CTX_free(ctx->id);
+    EVP_CIPHER_CTX_free(ctx->cipher[0]);
+    EVP_CIPHER_CTX_free(ctx->cipher[1]);
+    OPENSSL_cleanse(ctx, sizeof(*ctx));
+}
+int sq_id_digest(const struct sq_bucket_crypto *ctx, const void *data, size_t n,
+                 stqr_u8 out[32]) {
+    EVP_MD_CTX *op = EVP_MD_CTX_new();
+    size_t size = 32;
+    if (!op) return -ENOMEM;
+    int ok = EVP_MD_CTX_copy_ex(op, ctx->id) == 1 &&
+             EVP_DigestSign(op, out, &size, data, n) == 1 && size == 32;
+    EVP_MD_CTX_free(op);
+    return ok ? 0 : -EIO;
+}
+
+int sq_aes256gcm(const struct sq_bucket_crypto *crypto, const stqr_u8 nonce[12],
                  const void *aad, size_t aad_len, const void *input,
                  size_t length, stqr_u8 *output, stqr_u8 tag[16], int decrypt) {
     EVP_CIPHER_CTX *ctx = NULL;
     int amount, final_amount, err = -EIO;
-    if (!key || !nonce || !aad || (length && (!input || !output)) ||
+    if (!crypto || !nonce || !aad || (length && (!input || !output)) ||
         !tag || aad_len > INT_MAX || length > INT_MAX) return -EINVAL;
     ctx = EVP_CIPHER_CTX_new();
     if (!ctx) return -ENOMEM;
-    if (EVP_CipherInit_ex(ctx, EVP_aes_256_gcm(), NULL, NULL, NULL, !decrypt) != 1 ||
-        EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, 12, NULL) != 1 ||
-        EVP_CipherInit_ex(ctx, NULL, NULL, key, nonce, !decrypt) != 1 ||
+    if (EVP_CIPHER_CTX_copy(ctx, crypto->cipher[!decrypt]) != 1 ||
+        EVP_CipherInit_ex(ctx, NULL, NULL, NULL, nonce, !decrypt) != 1 ||
         EVP_CipherUpdate(ctx, NULL, &amount, aad, (int)aad_len) != 1 ||
         (length && EVP_CipherUpdate(ctx, output, &amount, input, (int)length) != 1))
         goto out;

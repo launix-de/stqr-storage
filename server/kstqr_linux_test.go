@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -37,7 +38,7 @@ func TestKSTQRVirtualMachine(t *testing.T) {
 	// Focused scripts replace the same init section; combining them cannot
 	// represent a valid test and must fail before starting a guest.
 	selectedMode := ""
-	for _, mode := range []string{"EDIT_RETRY", "PLAIN_BIND", "CACHE_NEGATIVE", "POSTRESTART_PIN", "ASYNC_UNPIN", "SHARED_PINS", "CACHE_REOPEN", "DIRECTORY_CACHE", "BENCHMARK", "WRITE_BENCHMARK", "READ_WINDOW", "LOOP", "RESTART_ONLY", "OVERLAY", "OVERLAY_PROOF", "OUTAGE", "CACHE_RETENTION", "REFERENCE_LIMIT"} {
+	for _, mode := range []string{"ENCRYPTED", "EDIT_RETRY", "PLAIN_BIND", "CACHE_NEGATIVE", "POSTRESTART_PIN", "ASYNC_UNPIN", "SHARED_PINS", "CACHE_REOPEN", "DIRECTORY_CACHE", "BENCHMARK", "WRITE_BENCHMARK", "READ_WINDOW", "LOOP", "RESTART_ONLY", "OVERLAY", "OVERLAY_PROOF", "OUTAGE", "CACHE_RETENTION", "REFERENCE_LIMIT"} {
 		if os.Getenv("STQR_KERNEL_"+mode) == "1" {
 			if selectedMode != "" {
 				t.Fatalf("incompatible kernel fixture modes %s and %s; run them separately", selectedMode, mode)
@@ -1779,6 +1780,49 @@ trap - EXIT
 poweroff -f
 `, native, client.ID(b.ID()).String(), control)
 	}
+	var encryptedID client.ID
+	if selectedMode == "ENCRYPTED" {
+		draft := newTestBucket(t, "kernel-encrypted")
+		create := client.Encoder{B: bucketPolicyBody(t, draft)}
+		create.Bool(true)
+		if _, status, _ := adminBucketMessage(t, s, client.BucketCreate, create.B); status != 201 {
+			t.Fatal("encrypted create", status)
+		}
+		encryptedID = client.ID(draft.ID())
+		frame, e := client.SealForCredential(user.PublicKey, bytes.Repeat([]byte{0x42}, 32))
+		if e != nil {
+			t.Fatal(e)
+		}
+		grant := client.Encoder{}
+		grant.ID(encryptedID)
+		grant.ID(client.ID(uid))
+		grant.U32(uint32(BucketAllPermissions))
+		grant.Text(hex.EncodeToString(frame))
+		if _, status, _ := adminBucketMessage(t, s, client.BucketGrant, grant.B); status != 200 {
+			t.Fatal("encrypted grant", status)
+		}
+		// Reuse the non-admin test identity. Exercise many GCM frames, an
+		// unaligned overwrite and a fresh connection after unmount.
+		prefix, _, ok := strings.Cut(init, "insmod /kstqr.ko\n")
+		if !ok {
+			t.Fatal("missing module setup")
+		}
+		init = prefix + fmt.Sprintf(`insmod /kstqr.ko
+/mount.kstqr --uri %[1]s --bucket %[2]s --credentials /readonly-credentials --init /mnt
+dd if=/dev/zero of=/mnt/profile bs=4096 count=32
+printf desktop | dd of=/mnt/profile bs=1 seek=4094 conv=notrunc
+sync
+umount /mnt
+/mount.kstqr --uri %[1]s --bucket %[2]s --credentials /readonly-credentials /mnt
+test "$(dd if=/mnt/profile bs=1 skip=4094 count=7 2>/dev/null)" = desktop
+umount /mnt
+rmmod kstqr
+if dmesg | grep -E 'BUG:|WARNING:|Oops:|KASAN:'; then exit 1; fi
+echo KSTQR_VM_PASS
+trap - EXIT
+poweroff -f
+`, endpoint, encryptedID.String())
+	}
 	// Exercise names through the real kernel parameter parser and native upgrade;
 	// raw object tests and other fixture buckets retain hexadecimal IDs.
 	init = strings.ReplaceAll(init, "--bucket "+b.ID().String()+" ", "--bucket kernel-vm ")
@@ -1855,6 +1899,28 @@ poweroff -f
 	}
 	if err != nil || !strings.Contains(string(output), "KSTQR_VM_PASS") || strings.Contains(string(output), "KSTQR_VM_FAIL") {
 		t.Fatalf("kernel VM: %v\n%s", err, output)
+	}
+	if selectedMode == "ENCRYPTED" {
+		conn, e := client.Dial(ctx, host.URL, user.Name, "bucket-test-password", encryptedID, "fs")
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer conn.Close()
+		fs, e := client.OpenFilesystem(ctx, conn, client.FSOptions{})
+		if e != nil {
+			t.Fatal(e)
+		}
+		info, e := fs.Lookup(ctx, client.FilesystemRootID(), "profile")
+		if e != nil {
+			t.Fatal(e)
+		}
+		want := make([]byte, 32*4096)
+		copy(want[4094:], "desktop")
+		got := make([]byte, len(want))
+		if n, e := fs.ReadAt(ctx, info.ID, got, 0); e != nil || n != len(want) || !bytes.Equal(got, want) {
+			t.Fatalf("encrypted kernel to Go read: %d bytes, %v", n, e)
+		}
+		return
 	}
 	if os.Getenv("STQR_KERNEL_POSTRESTART_PIN") == "1" {
 		if !strings.Contains(string(output), "KSTQR_POSTRESTART_PIN_PASS") {

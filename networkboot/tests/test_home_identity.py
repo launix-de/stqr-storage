@@ -204,5 +204,83 @@ class HomeIdentity(unittest.TestCase):
                 helper.ensure_login_shadow('alice')
                 run.assert_not_called()
 
+
+class DesktopCache(unittest.TestCase):
+    def test_limit(self):
+        self.assertEqual(helper.cache_limit({}), 512)
+        self.assertEqual(helper.cache_limit({'cache_tmpfs_mib': 0}), 0)
+        for value in (True, -1, 0.5, '512', 1048577):
+            with self.assertRaises(ValueError):
+                helper.cache_limit({'cache_tmpfs_mib': value})
+
+    def test_cache_uses_pinned_directory(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(helper.ctypes, 'CDLL') as libc:
+            home = Path(tmp)
+            account = SimpleNamespace(pw_uid=1001, pw_gid=1002)
+            cache = home / '.cache'
+            cache.symlink_to(home)
+            with self.assertRaises(OSError):
+                helper.mount_cache(home, account, 128)
+            libc.assert_not_called()
+            cache.unlink()
+            cache.mkdir()
+            def check(source, target, kind, flags, options):
+                self.assertEqual(source, b'stqr-cache')
+                self.assertTrue(cache.samefile(target.decode()))
+                self.assertEqual(kind, b'tmpfs')
+                self.assertEqual(flags.value, 6)
+                self.assertEqual(options, b'size=128M,mode=0700,uid=1001,gid=1002')
+                return 0
+            libc.return_value.mount.side_effect = check
+            helper.mount_cache(home, account, 128)
+            libc.return_value.mount.assert_called_once()
+
+    def test_cache_lifetime(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(helper.ctypes, 'CDLL') as libc, \
+             patch.object(helper, 'pxe_boot') as pxe, patch.object(helper, 'cache_mounted', return_value=True), \
+             patch.object(helper.subprocess, 'run') as run:
+            home = Path(tmp)
+            state = {'sessions': ['second'], 'mounted': True, 'cache_mounted': True}
+            pxe.return_value = False
+            helper.close_home(home, state)
+            state['sessions'].clear()
+            pxe.return_value = True
+            helper.close_home(home, state)
+            libc.assert_not_called()
+            pxe.return_value = False
+            libc.return_value.umount2.return_value = -1
+            helper.close_home(home, state)
+            run.assert_not_called()
+            self.assertTrue(state['cache_mounted'])
+            libc.return_value.umount2.return_value = 0
+            run.return_value.returncode = 0
+            helper.close_home(home, state)
+            run.assert_called_once_with(['/bin/umount', '--', str(home)])
+            self.assertFalse(state['mounted'])
+            self.assertFalse(state['cache_mounted'])
+
+    @unittest.skipUnless(helper.os.getenv('STQR_TEST_PRIVATE_TMPFS') == '1', 'requires private mount namespace')
+    def test_real_cache_hides_existing_files_until_unmount(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            cache = home / '.cache'
+            cache.mkdir()
+            (cache / 'existing').write_text('persistent')
+            helper.mount_cache(home, SimpleNamespace(pw_uid=0, pw_gid=0), 16)
+            try:
+                self.assertTrue(helper.cache_mounted(cache))
+                self.assertEqual(list(cache.iterdir()), [])
+                self.assertEqual(stat.S_IMODE(cache.stat().st_mode), 0o700)
+                (cache / 'new').write_text('temporary')
+                state = {'sessions': [], 'mounted': True, 'cache_mounted': True}
+                with patch.object(helper, 'pxe_boot', return_value=False), patch.object(helper.subprocess, 'run') as run:
+                    run.return_value.returncode = 0
+                    helper.close_home(home, state)
+                    self.assertFalse(state['cache_mounted'])
+            finally:
+                if helper.cache_mounted(cache):
+                    helper.subprocess.run(['/bin/umount', '--', str(cache)], check=True)
+            self.assertEqual([p.name for p in cache.iterdir()], ['existing'])
+
 if __name__ == '__main__':
     unittest.main()
