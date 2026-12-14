@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/xattr.h>
@@ -93,6 +94,13 @@ static void atomic_checkpoint(void)
  const char *state="/mnt/live-directory/state.json";
  const size_t size=512 * 1024; /* larger than the published Snap state (~300 KiB) */
  char *data=malloc(size);CHECK(data);memset(data,'S',size);
+ /* Model /run on a PXE root. Check every checkpoint still resolves
+  * through the same mounted tmpfs after changes to the overlay index. */
+ const char *run="/mnt/run-test";
+ struct stat mounted;
+ CHECK(!mkdir(run,0755));
+ CHECK(!mount("tmpfs",run,"tmpfs",MS_NODEV|MS_NOSUID,"size=1m"));
+ CHECK(!stat(run,&mounted));
  /* The initramfs update policy replaces the inherited state before PID1. */
  int policy=open("/mnt/live-directory/state.json.policy",O_CREAT|O_EXCL|O_WRONLY,0600);
  CHECK(policy>=0);CHECK(write(policy,"policy",6)==6);CHECK(!close(policy));
@@ -115,9 +123,12 @@ static void atomic_checkpoint(void)
   fd=open(state,O_RDONLY);CHECK(fd>=0);
   struct stat st;CHECK(!fstat(fd,&st)&&st.st_size==(off_t)size);
   char first=0;CHECK(read(fd,&first,1)==1&&first==data[0]);
+  CHECK(!stat(run,&st)&&st.st_dev==mounted.st_dev);
   CHECK(!close(fd));
  }
  CHECK(!unlink(state));
+ CHECK(!umount(run));
+ CHECK(!rmdir(run));
  free(data);
  puts("KSTQR_ATOMIC_CHECKPOINT_PASS");
 }

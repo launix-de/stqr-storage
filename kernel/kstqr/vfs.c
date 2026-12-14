@@ -264,6 +264,14 @@ static struct dentry *ks_lookup(struct inode *parent, struct dentry *d, unsigned
 		return ERR_PTR(err);
 	return d_splice_alias(i, d);
 }
+/* Returning zero tells VFS to invalidate this dentry and can detach
+ * submounts. A failed attribute refresh says nothing about name identity. */
+static int ks_refresh_binding(struct dentry *d)
+{
+	int err = d_inode(d) ? refresh_inode(d_inode(d)) : 0;
+
+	return err ? err : 1;
+}
 static int ks_revalidate_common(struct inode *parent, const struct qstr *name, struct dentry *d,
 				unsigned flags)
 {
@@ -281,7 +289,7 @@ static int ks_revalidate_common(struct inode *parent, const struct qstr *name, s
 			binding = ((struct ks_dentry *)d->d_fsdata)->overlay;
 		spin_unlock(&d->d_lock);
 		if (overlay_proof_current(f, &binding))
-			return d_inode(d) ? (refresh_inode(d_inode(d)) ? 0 : 1) : 1;
+			return ks_refresh_binding(d);
 		/* A stale proof requires a fresh name check, not invalidation of an
 		 * unchanged directory alias. Spliced aliases can retain the old proof. */
 		err = ks_overlay_lookup(f, KS_I(parent)->id, d->d_name.name, &id, &observed);
@@ -296,7 +304,7 @@ static int ks_revalidate_common(struct inode *parent, const struct qstr *name, s
 		if (d->d_fsdata)
 			((struct ks_dentry *)d->d_fsdata)->overlay = observed;
 		spin_unlock(&d->d_lock);
-		return d_inode(d) ? (refresh_inode(d_inode(d)) ? 0 : 1) : 1;
+		return ks_refresh_binding(d);
 	}
 
 	stqr_proof parent_proof = {0};
@@ -332,11 +340,7 @@ static int ks_revalidate_common(struct inode *parent, const struct qstr *name, s
 			return err ? err : 0;
 	}
 	/* Re-establish child coverage without discarding an unchanged binding. */
-	if (d_inode(d)) {
-		int err = refresh_inode(d_inode(d));
-		return err ? err : 1;
-	}
-	return 1;
+	return ks_refresh_binding(d);
 }
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 9, 0)
 static int ks_revalidate(struct dentry *d, unsigned flags)
