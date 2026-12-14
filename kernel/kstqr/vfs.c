@@ -101,6 +101,9 @@ static void update_inode(struct inode *i, const struct ks_node *n, const stqr_in
 		inode_set_mtime_to_ts(i, ns_to_timespec64(n->mtime));
 		inode_set_atime_to_ts(i, ns_to_timespec64(n->atime));
 		inode_set_ctime_to_ts(i, ns_to_timespec64(n->ctime));
+	} else if (!f->lower) {
+		/* Size and timestamps still describe local dirty data. */
+		KS_I(i)->proof.cursor = 0;
 	}
 	WRITE_ONCE(KS_I(i)->revalidate, false);
 	i->i_blocks = DIV_ROUND_UP_ULL(n->size, 512);
@@ -152,10 +155,34 @@ static bool overlay_proof_current(struct ks_fs *f, const struct ks_directory_pro
 	return p->valid && ks_cache_stamp_current(f, ks_root_id, &p->root) &&
 	       (!p->has_lower || ks_cache_stamp_current(f->lower, p->lower_id, &p->lower));
 }
+/* Plain STFS attributes are already decoded in the VFS inode. Match the
+ * exact subscription and cursor while holding metadata_lock, so a concurrent
+ * refresh cannot substitute its observation. Overlays need both layers.
+ * Page contents still require the independent page_stamp check below. */
+static bool ks_plain_attrs_current(struct inode *i)
+{
+	struct ks_fs *f = i->i_sb->s_fs_info;
+	struct ks_inode *ki = KS_I(i);
+	stqr_proof live;
+	bool valid;
+
+	if (f->lower)
+		return false;
+	mutex_lock(&ki->metadata_lock);
+	valid = i->i_nlink && ki->proof.cursor && !ki->revalidate &&
+		!mapping_tagged(i->i_mapping, PAGECACHE_TAG_DIRTY) &&
+		!mapping_tagged(i->i_mapping, PAGECACHE_TAG_WRITEBACK) &&
+		ks_cache_proof(f, ki->id, &live) &&
+		!memcmp(&ki->proof, &live, sizeof(live));
+	mutex_unlock(&ki->metadata_lock);
+	return valid;
+}
 static int refresh_inode(struct inode *i)
 {
 	struct ks_fs *f = i->i_sb->s_fs_info;
 	bool attrs_current = false;
+	if (ks_plain_attrs_current(i))
+		return 0;
 	if (f->lower && S_ISDIR(i->i_mode)) {
 		struct ks_directory_proof before, after;
 		mutex_lock(&KS_I(i)->metadata_lock);
@@ -1129,6 +1156,7 @@ static int ks_write_end_folio(struct address_space *mapping, loff_t pos, unsigne
 			      unsigned copied, struct folio *folio, void *fsdata)
 {
 	struct inode *inode = mapping->host;
+	struct ks_fs *f = inode->i_sb->s_fs_info;
 
 	(void)len;
 	(void)fsdata;
@@ -1137,6 +1165,8 @@ static int ks_write_end_folio(struct address_space *mapping, loff_t pos, unsigne
 		 * interval between publishing its size and setting the dirty tag. */
 		mutex_lock(&KS_I(inode)->metadata_lock);
 		folio_mark_dirty(folio);
+		if (!f->lower)
+			KS_I(inode)->proof.cursor = 0;
 		if (pos + copied > i_size_read(inode))
 			i_size_write(inode, pos + copied);
 		inode->i_blocks = DIV_ROUND_UP_ULL(i_size_read(inode), 512);
@@ -1609,10 +1639,13 @@ static int ks_open_file(struct inode *inode, struct file *file)
 	err = ks_validate_open_cache(f, id);
 	if (!err && f->lower)
 		err = ks_validate_open_cache(f->lower, id);
-	if (!err)
+	/* Keep the owner check above. Only skip re-decoding a still-live
+	 * positive inode after the check has accepted its cached bytes. */
+	if (!err && !ks_plain_attrs_current(inode)) {
 		err = ks_snapshot(f, id, &snapshot);
-	if (!err && (snapshot.node.removed || !snapshot.node.links))
-		err = -ENOENT;
+		if (!err && (snapshot.node.removed || !snapshot.node.links))
+			err = -ENOENT;
+	}
 	ks_snapshot_free(&snapshot);
 	if (err)
 		ks_put_reference(inode, ref, false);
