@@ -522,7 +522,8 @@ their intended durability contract.
 
 The [architecture specification](STQR_Architekturspezifikation.md), written in
 German, describes these mechanisms, their trade-offs and the remaining open
-questions. Comparative performance claims await reproducible benchmarks.
+questions. The [filesystem baseline](benchmarks/fs-baseline/README.md) compares
+ext4, NFS, STQR FUSE and KSTQR in one isolated VM.
 
 ## Development and testing
 

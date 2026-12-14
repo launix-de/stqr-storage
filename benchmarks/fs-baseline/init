@@ -1,0 +1,48 @@
+#!/bin/sh
+set -eu
+export PATH=/bin
+/bin/busybox --install -s /bin
+trap 'echo BASELINE_FAIL; poweroff -f' EXIT
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mount -t devtmpfs dev /dev
+ip link set lo up
+mount -t ext4 /dev/vda /ext4
+mkdir /ext4/export /ext4/tmp
+. /load
+mount -t nfsd nfsd /proc/fs/nfsd
+echo 'root:x:0:0:root:/:/bin/sh' > /etc/passwd
+echo 'root:x:0:' > /etc/group
+echo '127.0.0.1 localhost' > /etc/hosts
+echo '/ext4/export 127.0.0.1(rw,sync,fsid=0,no_root_squash,no_subtree_check)' > /etc/exports
+exportfs -ra
+rpc.mountd -F -N 3 -N 2 &
+echo 10 > /proc/fs/nfsd/nfsv4gracetime
+echo '-3' > /proc/fs/nfsd/versions
+echo 'tcp 2049' > /proc/fs/nfsd/portlist
+echo 4 > /proc/fs/nfsd/threads
+mount.nfs 127.0.0.1:/ /nfs -o vers=4.1,proto=tcp
+grep " /nfs nfs4 " /proc/mounts
+echo NFS_READY
+insmod /kstqr.ko
+mkfifo /run/stop
+TMPDIR=/ext4/tmp STQR_BASELINE_GUEST=1 /node -test.run '^TestBaselineNode$' &
+node=$!
+until test -f /run/endpoint; do kill -0 "$node"; sleep .1; done
+read -r uri user < /run/endpoint
+umask 077
+echo test-bootstrap-password > /run/password
+printf 'username=%s\npassword=test-bootstrap-password\n' "$user" > /run/credentials
+/mount.kstqr --uri "$uri" --bucket kstqr --credentials /run/credentials /kstqr
+/stqr-fuse --uri "$uri" --username "$user" --password-file /run/password --bucket fuse /fuse &
+fuse=$!
+until grep -q ' /fuse fuse' /proc/mounts; do kill -0 "$fuse"; sleep .1; done
+cat /proc/mounts
+/bench
+umount /fuse
+umount /kstqr
+echo stop > /run/stop
+wait "$node"
+echo BASELINE_PASS
+trap - EXIT
+poweroff -f
