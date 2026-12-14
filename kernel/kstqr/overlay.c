@@ -326,7 +326,7 @@ static struct ks_overlay_state *ov_cached_state(struct ks_fs *f)
 	}
 	return s;
 }
-static int ov_state_once(struct ks_fs *f, struct ks_overlay_state **out)
+static int ov_state_once(struct ks_fs *f, struct ks_overlay_state **out, bool editing)
 {
 	struct ks_snapshot root = {0};
 	struct buf raw = {0}, d;
@@ -342,9 +342,9 @@ static int ov_state_once(struct ks_fs *f, struct ks_overlay_state **out)
 		*out = s;
 		return 0;
 	}
-	// Resolve the same STFL/STFT intent as ordinary inode readers. A read-only
-	// mount observes committed redo virtually; a writer can finish the intent.
-	err = ks_plain_snapshot(f, ks_root_id, &root);
+	// Resolve the same STFL/STFT intent without making a page fault depend
+	// on a successful mutation. Only editors help publish the physical head.
+	err = ks_snapshot_mode(f, ks_root_id, &root, !editing || f->readonly);
 	if (err)
 		return err;
 	raw.p = root.raw;
@@ -357,7 +357,7 @@ static int ov_state_once(struct ks_fs *f, struct ks_overlay_state **out)
 	 * re-subscription must rebuild an immutable state with the new stamp;
 	 * reusing the old info would make every subsequent proof uncertifiable.
 	 * Never refresh shared s->info in place while readers retain this state. */
-	if (s && s->root_head.n == raw.n && !memcmp(s->root_head.p, raw.p, raw.n) &&
+	if (nullid(root.node.guard) && s && s->root_head.n == raw.n && !memcmp(s->root_head.p, raw.p, raw.n) &&
 	    !memcmp(s->info.runtime.bytes, info.runtime.bytes, 16) &&
 	    s->info.proof.cursor == info.proof.cursor &&
 	    !memcmp(s->info.proof.subscription.bytes, info.proof.subscription.bytes, 16)) {
@@ -427,6 +427,13 @@ static int ov_state_once(struct ks_fs *f, struct ks_overlay_state **out)
 		ov_put(s);
 		goto done;
 	}
+	/* A subscription to a marker cannot certify the transaction decision.
+	 * Keep the guarded virtual image local to this operation. */
+	if (!nullid(content.guard)) {
+		memset(&s->info.proof, 0, sizeof(s->info.proof));
+		*out = s;
+		goto done;
+	}
 	/* Capture only after payload, transaction guard, and decode validation.
 	 * Failure leaves an ordinary snapshot, never an optimistic certificate. */
 	s->root_stamp_valid = ks_cache_stamp_bytes(f, ks_root_id, &info,
@@ -443,15 +450,19 @@ done:
 	ks_snapshot_free(&root);
 	return err;
 }
-static int ov_state(struct ks_fs *f, struct ks_overlay_state **out)
+static int ov_state_mode(struct ks_fs *f, struct ks_overlay_state **out, bool editing)
 {
 	for (unsigned attempt = 0; attempt < 128; attempt++) {
-		int err = ov_state_once(f, out);
+		int err = ov_state_once(f, out, editing);
 		if (err != -EAGAIN)
 			return err;
 		cond_resched();
 	}
 	return -EAGAIN;
+}
+static int ov_state(struct ks_fs *f, struct ks_overlay_state **out)
+{
+	return ov_state_mode(f, out, false);
 }
 /* A sibling edit replaces the global STOM head but does not change this
  * directory's attributes or encoded size when its own row and lower directory
@@ -486,7 +497,7 @@ int ks_overlay_refresh_directory_attrs(struct ks_fs *f, stqr_object_id id,
 static int ov_edit(struct ks_fs *f, struct ks_overlay_state **out)
 {
 	struct ks_overlay_state *base, *s = NULL;
-	int err = ov_state(f, &base);
+	int err = ov_state_mode(f, &base, true);
 	if (err)
 		return err;
 	s = sq_alloc(sizeof(*s));
@@ -1182,7 +1193,14 @@ static int ov_writable(struct ks_fs *f, struct ks_overlay_state *s, stqr_object_
 	int err = ov_snapshot(f, s, id, &node);
 	if (err)
 		return err;
-	err = ov_path(f, s, id, &path);
+	/* An unlinked upper file has no reachable name. Its open handle keeps
+	 * the inode alive and its recorded path still goes through ov_allowed.
+	 * Walking the lower tree under overlay_lock cannot find that inode. */
+	if (!node.node.inherited && !node.node.links && node.node.kind != 2 &&
+	    node.node.write_path_len)
+		err = -ENOENT;
+	else
+		err = ov_path(f, s, id, &path);
 	if (err == -ENOENT && node.node.kind != 2 && node.node.write_path_len) {
 		path = sq_alloc(node.node.write_path_len + 1);
 		if (!path)

@@ -318,13 +318,52 @@ static int edit_cas(struct ks_fs *f, struct ks_rpc *rpc, stqr_object_id id,
 	for (;;) {
 		u64 epoch = rpc->reconnect_epoch;
 		int status;
-		err = stqr_cas(rpc->client, id, 1, 0, before, before_n,
-			       after.p, after.n, opt, &info);
-		status = stqr_status(rpc->client);
+		if (rpc->receive_started) {
+			/* A synchronous receive in a dying task can break the shared
+			 * socket on EINTR and strand unrelated accepted mutations.
+			 * Let the mount receiver consume the reply, including redirects. */
+			struct ks_async_result result = {.client = rpc->client};
+			init_completion(&result.done);
+			err = stqr_cas_async(rpc->client, id, 1, 0, before, before_n,
+					     after.p, after.n, opt, ks_async_completed, &result);
+			if (err == -EBUSY) {
+				/* Another helper has already submitted this REDO id.
+				 * Yield framing so the receiver can finish its request. */
+				if (READ_ONCE(f->stopping)) {
+					err = -ESHUTDOWN;
+					break;
+				}
+				if (fatal_signal_pending(current)) {
+					err = -EINTR;
+					break;
+				}
+				mutex_unlock(&rpc->lock);
+				msleep(1);
+				mutex_lock(&rpc->lock);
+				continue;
+			}
+			if (!err) {
+				mutex_unlock(&rpc->lock);
+				wait_for_completion(&result.done);
+				mutex_lock(&rpc->lock);
+				err = result.error;
+				if (result.owner.owner)
+					rpc->client->failed_owner = result.owner;
+				sq_free(result.data);
+			}
+			status = result.status;
+		} else {
+			err = stqr_cas(rpc->client, id, 1, 0, before, before_n,
+				       after.p, after.n, opt, &info);
+			status = stqr_status(rpc->client);
+		}
 		if (err == -EAGAIN && status == 412) {
 			void *observed = NULL;
 			size_t size = 0;
-			int check = get_object_locked(f, rpc, id, &observed, &size, &info);
+			int check;
+			mutex_unlock(&rpc->lock);
+			check = get_object(f, id, &observed, &size, &info);
+			mutex_lock(&rpc->lock);
 			if (!check && size == after.n && !memcmp(observed, after.p, size))
 				err = 0;
 			sq_free(observed);

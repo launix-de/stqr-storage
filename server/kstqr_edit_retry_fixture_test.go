@@ -50,7 +50,13 @@ func (f *kernelEditRetryFault) request(raw []byte) (reject, disconnect bool) {
 	if op == client.ObjectAccepted && len(m.Body) >= 82 {
 		op = binary.LittleEndian.Uint16(m.Body[80:82])
 	}
-	if op != 0x102 && op != 0x103 {
+	// Guarded REDO now uses whole-object CAS. Select the payload image
+	// written by edit_retry.c, never an intent or inode publication CAS.
+	if op == 0x108 {
+		if !bytes.HasSuffix(m.Body, bytes.Repeat([]byte{'B'}, 211)) {
+			return
+		}
+	} else if op != 0x102 && op != 0x103 {
 		return
 	}
 	f.mu.Lock()

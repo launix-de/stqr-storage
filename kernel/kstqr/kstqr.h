@@ -98,7 +98,7 @@ struct ks_fs {
 	stqr_fence *fence;
 	stqr_commit_mark durable;
 	struct ks_cache *cache;
-	struct workqueue_struct *read_queue, *write_queue;
+	struct workqueue_struct *read_queue, *write_queue, *writeback_queue;
 	size_t cache_budget;
 	struct super_block *sb;
 	spinlock_t inode_lock;
@@ -127,7 +127,8 @@ struct ks_inode {
 	struct mutex metadata_lock;
 	struct mutex reference_lock;
 	struct ks_file_reference *reference;
-    struct mutex writeback_publish_lock;
+	spinlock_t writeback_lock;
+	struct list_head writeback_pending;
 	struct list_head mount_list;
 	u64 invalidated_generation;
 	stqr_proof proof;

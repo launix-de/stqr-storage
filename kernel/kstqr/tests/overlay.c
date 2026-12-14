@@ -43,6 +43,29 @@ static void mutable_sparse_read(void)
  CHECK(got==4096);for(unsigned i=0;i<4096;i++)CHECK(!data[i]);
  CHECK(!munmap(p,4096));CHECK(!close(fd));CHECK(!unlink("/mnt/mutable-sparse-read"));
 }
+/* Dirty disjoint pages like a sparse journal. Every other page is a hole,
+ * forcing multiple batches on one inode. Verify the published bytes after
+ * releasing the mapping and discarding the local page cache. */
+static void sparse_writeback(void)
+{
+ enum { pages = 192, length = pages * 4096 };
+ int fd=open("/mnt/sparse-writeback",O_CREAT|O_EXCL|O_RDWR,0600);CHECK(fd>=0);
+ CHECK(!ftruncate(fd,length));
+ unsigned char *p=mmap(NULL,length,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0);
+ CHECK(p!=MAP_FAILED);
+ unsigned long long before=writeback_batches();
+ for(unsigned i=0;i<pages;i+=2)p[i*4096]=(unsigned char)(i+1);
+ CHECK(!msync(p,length,MS_SYNC));CHECK(!fsync(fd));
+ CHECK(writeback_batches()>before+1);
+ CHECK(!munmap(p,length));
+ CHECK(!posix_fadvise(fd,0,length,POSIX_FADV_DONTNEED));
+ unsigned char *data=malloc(length);CHECK(data);
+ CHECK(pread(fd,data,length,0)==length);
+ for(unsigned i=0;i<length;i++)
+  CHECK(data[i]==(i%8192==0?i/4096+1:0));
+ free(data);CHECK(!close(fd));CHECK(!unlink("/mnt/sparse-writeback"));
+ puts("KSTQR_SPARSE_WRITEBACK_PASS");
+}
 static void mmap_growth(void)
 {
  int fd=open("/mnt/mmap-grow",O_CREAT|O_EXCL|O_RDWR,0600);CHECK(fd>=0);
@@ -136,6 +159,7 @@ int main(void){
  legacy_local_index();
  atomic_checkpoint();
  mutable_sparse_read();
+ sparse_writeback();
  mmap_growth();
  char value[64];
  CHECK(!setxattr("/mnt","user.native","directory",9,0));

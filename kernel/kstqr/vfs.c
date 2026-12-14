@@ -8,6 +8,7 @@
 #include <linux/fs_parser.h>
 #include <linux/hex.h>
 #include <linux/ktime.h>
+#include <linux/migrate.h>
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/namei.h>
@@ -941,7 +942,7 @@ static ssize_t ks_write_iter(struct kiocb *iocb, struct iov_iter *from)
  }
  job->iocb = iocb; job->file = get_file(iocb->ki_filp); job->length = length;
  INIT_WORK(&job->work, ks_write_request_worker);
- /* This bounded submit pool is separate from read_queue's dirty-folio
+ /* This bounded submit pool is separate from the dirty-folio
   * completion budget. get_file above pins the mount until final fput. */
  queue_work(((struct ks_fs *)file_inode(job->file)->i_sb->s_fs_info)->write_queue, &job->work);
  return -EIOCBQUEUED;
@@ -1160,6 +1161,7 @@ static int ks_write_end(const struct kiocb *iocb, struct address_space *mapping,
 #define KS_WRITEBACK_BYTES (8U << 20)
 #define KS_WRITEBACK_FOLIOS (KS_WRITEBACK_BYTES / PAGE_SIZE)
 struct ks_write_batch {
+    struct list_head pending;
     struct work_struct work;
     struct inode *inode;
 	struct folio *folios[KS_WRITEBACK_FOLIOS];
@@ -1182,14 +1184,10 @@ static void ks_write_batch_worker(struct work_struct *work)
  u64 position = batch->start, started = ktime_get_ns();
  unsigned saved;
  int err;
- /* Separate sparse batches share one inode head and REDO claim graph. Only
-  * that genuine publication dependency is serialized; sockets and other files
-  * remain fully concurrent. Never take inode_lock: callers can wait writeback
-  * while holding it. */
- mutex_lock(&KS_I(i)->writeback_publish_lock);
+ struct ks_inode *ki = KS_I(i);
+ struct ks_write_batch *next;
  saved = enter_fs(f);
  err = ks_write(f, KS_I(i)->id, &position, batch->data, batch->length, false);
- mutex_unlock(&KS_I(i)->writeback_publish_lock);
  leave_fs(f, saved);
  atomic64_add(ktime_get_ns() - started, &f->writeback_ns);
  if (err) { atomic64_inc(&f->writeback_errors); mapping_set_error(mapping, err); }
@@ -1199,6 +1197,14 @@ static void ks_write_batch_worker(struct work_struct *work)
   folio_end_writeback(folio);
   folio_put(folio);
  }
+ /* Only the FIFO head is runnable. Each queued batch pins this inode
+  * until its own folios have completed, including during queue drain. */
+ spin_lock(&ki->writeback_lock);
+ list_del(&batch->pending);
+ next = list_first_entry_or_null(&ki->writeback_pending, struct ks_write_batch, pending);
+ if (next)
+  queue_work(f->writeback_queue, &next->work);
+ spin_unlock(&ki->writeback_lock);
  iput(i);
  sq_free(batch->data);
  kfree(batch);
@@ -1259,7 +1265,14 @@ static int ks_flush_write_batch(struct address_space *mapping, struct writeback_
  atomic64_add(batch->length,&f->writeback_bytes);
  batch->count=0;batch->length=0;
  INIT_WORK(&job->work,ks_write_batch_worker);
- queue_work(f->read_queue,&job->work);
+ /* Sparse ranges share a single inode head. Serialize before dispatch
+  * so a large file cannot occupy a worker per waiting range. */
+ struct ks_inode *ki = KS_I(job->inode);
+ spin_lock(&ki->writeback_lock);
+ list_add_tail(&job->pending, &ki->writeback_pending);
+ if (list_is_first(&job->pending, &ki->writeback_pending))
+  queue_work(f->writeback_queue, &job->work);
+ spin_unlock(&ki->writeback_lock);
  return 0;
 fail:
  kfree(job);
@@ -1647,6 +1660,9 @@ static void ks_orphan_worker(struct work_struct *work)
 		queue_delayed_work(system_unbound_wq, &f->orphan_work, HZ);
 }
 static const struct address_space_operations ks_aops = {.read_folio = ks_read_folio,
+#ifdef CONFIG_MIGRATION
+							.migrate_folio = migrate_folio,
+#endif
 							.readahead = ks_readahead,
 							.write_begin = ks_write_begin,
 							.write_end = ks_write_end,
@@ -1919,7 +1935,8 @@ static struct inode *ks_alloc_inode(struct super_block *sb)
 		return NULL;
 	mutex_init(&i->metadata_lock);
 	mutex_init(&i->reference_lock);
-    mutex_init(&i->writeback_publish_lock);
+	spin_lock_init(&i->writeback_lock);
+	INIT_LIST_HEAD(&i->writeback_pending);
 	INIT_LIST_HEAD(&i->mount_list);
 	inode_init_once(&i->inode);
 	return &i->inode;
@@ -1968,6 +1985,10 @@ static void ks_put_super(struct super_block *sb)
 	/* Read/writeback jobs can finish by retiring a PIN or completing an
 	 * interrupted intent. Keep the mount-owned retirement queue and both
 	 * connections alive until all of those producers have exited. */
+	if (f->writeback_queue) {
+		destroy_workqueue(f->writeback_queue);
+		f->writeback_queue = NULL;
+	}
 	if (f->read_queue) {
 		destroy_workqueue(f->read_queue);
 		f->read_queue = NULL;
@@ -2177,6 +2198,9 @@ static int ks_fill_super(struct super_block *sb, struct fs_context *fc)
 #endif
  f->read_queue = alloc_workqueue("kstqr-read", WQ_UNBOUND | WQ_MEM_RECLAIM, 0);
  if (!f->read_queue) { ks_put_super(sb); return -ENOMEM; }
+ /* Keep executable page faults independent of sparse writeback bursts. */
+ f->writeback_queue = alloc_workqueue("kstqr-writeback", WQ_UNBOUND | WQ_MEM_RECLAIM, 0);
+ if (!f->writeback_queue) { ks_put_super(sb); return -ENOMEM; }
  /* Never queue AIO submitters on the pool which must complete the
   * writeback they can wait for (including O_SYNC and stable folios). */
  f->write_queue = alloc_workqueue("kstqr-write", WQ_UNBOUND | WQ_MEM_RECLAIM, 32);

@@ -1547,7 +1547,7 @@ umount /mnt
 	}
 
 	if os.Getenv("STQR_KERNEL_EDIT_RETRY") == "1" {
-		probe := fmt.Sprintf("echo KSTQR_EDIT_RETRY_MOUNT_BEGIN\n/mount.kstqr --uri %s --bucket %s --credentials /credentials /mnt\necho KSTQR_EDIT_RETRY_WRITE_BEGIN\n/edit-retry %s\necho KSTQR_EDIT_RETRY_UNMOUNT_BEGIN\numount /mnt\n", endpoint, editRetryID.String(), endpoint)
+		probe := fmt.Sprintf("echo KSTQR_EDIT_RETRY_MOUNT_BEGIN\n/mount.kstqr --uri %s --bucket %s --credentials /credentials /mnt\necho KSTQR_EDIT_RETRY_WRITE_BEGIN\n/edit-retry %s %s\necho KSTQR_EDIT_RETRY_UNMOUNT_BEGIN\numount /mnt\n", endpoint, editRetryID.String(), endpoint, editRetryID.String())
 		init = strings.Replace(init, "insmod /kstqr.ko\n", "insmod /kstqr.ko\n"+probe, 1)
 	}
 
@@ -1998,6 +1998,10 @@ poweroff -f
 			t.Fatal("overlay atomic checkpoint probe missing")
 		}
 		t.Log("KSTQR_ATOMIC_CHECKPOINT_PASS")
+		if !strings.Contains(string(output), "KSTQR_SPARSE_WRITEBACK_PASS") {
+			t.Fatal("overlay sparse writeback probe missing")
+		}
+		t.Log("KSTQR_SPARSE_WRITEBACK_PASS")
 		uc, e := client.Dial(ctx, host.URL, admin.Username, admin.Password, nativeUpperID, "fs")
 		if e != nil {
 			t.Fatal(e)
