@@ -962,23 +962,21 @@ struct ks_read_window {
  unsigned count;
  struct folio *folios[KS_READ_FOLIOS];
 };
+#include "read_window.h"
 static void ks_read_window_worker(struct work_struct *work)
 {
  struct ks_read_window *job = container_of(work, struct ks_read_window, work);
  struct ks_fs *f = job->fs;
- struct ks_snapshot snapshot = {0};
  u64 started = ktime_get_ns();
  size_t pos = 0, bytes = 0;
  unsigned saved = enter_fs(f);
  void *buffer = sq_alloc(job->length);
- int err = buffer ? ks_snapshot(f, job->id, &snapshot) : -ENOMEM;
+ int err = buffer ? ks_fill_read_window(job, buffer, &bytes) : -ENOMEM;
  atomic64_inc(&f->read_windows);
  atomic64_add(started - job->queued, &f->read_queue_ns);
- if (!err && job->offset < snapshot.node.size) {
-  bytes = min_t(u64, job->length, snapshot.node.size - job->offset);
-  err = ks_read(f, &snapshot.node, buffer, bytes, job->offset);
- }
- ks_snapshot_free(&snapshot);
+ if (err)
+  pr_warn_ratelimited("kstqr: read window offset=%lld length=%zu failed: %d\n",
+                      job->offset, job->length, err);
  if (!err) atomic64_add(bytes, &f->read_bytes);
  atomic64_add(ktime_get_ns() - started, &f->read_ns);
  // All filesystem/RPC work finishes before releasing the last locked folio;

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 #define _POSIX_C_SOURCE 200809L
 #include <assert.h>
+#include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -208,6 +209,16 @@ static void benchmark(void) {
   puts("OVERLAY_LOOKUP_BENCH_PASS");
 }
 int main(int argc, char **argv) {
+  /* No negative name proof on missing metadata. Retry retired guards,
+   * keep real lookup and transport errors distinct. */
+  assert(ov_metadata_error(-ENOENT) == -EIO);
+  assert(ov_metadata_error(-EACCES) == -EACCES);
+  assert(ov_checked_read(0, 0, false, false) == 0);
+  assert(ov_checked_read(-ENOENT, 0, false, false) == -EIO);
+  assert(ov_checked_read(-ENOENT, 0, false, true) == -EAGAIN);
+  assert(ov_checked_read(0, -ENOENT, true, false) == -EAGAIN);
+  assert(ov_checked_read(0, -ENOENT, false, false) == -EIO);
+  assert(ov_checked_read(0, -ETIMEDOUT, true, false) == -ETIMEDOUT);
   if (argc == 2 && !strcmp(argv[1], "--benchmark"))
     benchmark();
   else

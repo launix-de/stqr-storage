@@ -402,14 +402,11 @@ static int ov_state_once(struct ks_fs *f, struct ks_overlay_state **out)
 		if (!guard)
 			guard = sq_hash(256, observed.p, observed.n, digest);
 		drop(&observed);
-		if (!guard &&
-		    memcmp(digest,
-			   nullid(content.guard) ? content.head_digest : content.guard_digest,
-			   32)) {
+		bool tx = !nullid(content.guard);
+		const u8 *expected = tx ? content.guard_digest : content.head_digest;
+		err = ov_checked_read(err, guard, tx, !guard && memcmp(digest, expected, 32));
+		if (err == -EAGAIN)
 			ks_cache_forget(f, ks_root_id);
-			err = -EAGAIN;
-		} else if (guard)
-			err = guard;
 	}
 	if (!err && !zero(content.digest, 32)) {
 		u8 digest[32];
@@ -731,8 +728,10 @@ static int ov_child_proven(struct ks_fs *f, struct ks_overlay_state *s, stqr_obj
 		err = ks_directory(f->lower, &lower.node, &entries, &count);
 	}
 	ks_snapshot_free(&lower);
-	if (err)
+	if (err) {
+		err = ov_metadata_error(err);
 		goto done;
+	}
 	at = find_sorted_entry(entries, count, name);
 	if (at < 0)
 		err = -ENOENT;
@@ -762,7 +761,7 @@ int ks_overlay_lookup(struct ks_fs *f, stqr_object_id parent, const char *name, 
 	struct ks_overlay_state *s;
 	int err = ov_state(f, &s);
 	if (err)
-		return err;
+		return ov_metadata_error(err);
 	err = ov_child_proven(f, s, parent, name, out, proof);
 	ov_put(s);
 	return err;
