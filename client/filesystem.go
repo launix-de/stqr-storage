@@ -255,12 +255,19 @@ func (f *Filesystem) readDirectoryView(ctx context.Context, n fsNode) ([]FSEntry
 	return entries, err
 }
 func (f *Filesystem) ReadDir(ctx context.Context, id ObjectID) ([]FSEntry, error) {
+	entries, err := f.readDirView(ctx, id)
+	return append([]FSEntry(nil), entries...), err
+}
+
+// readDirView returns immutable entries for internal searches. Never expose
+// the slice to callers that may edit the shared decoded directory.
+func (f *Filesystem) readDirView(ctx context.Context, id ObjectID) ([]FSEntry, error) {
 	for attempt := 0; attempt < 128; attempt++ {
 		n, _, err := f.load(ctx, id)
 		if err != nil {
 			return nil, err
 		}
-		out, err := f.directory(ctx, n)
+		out, err := f.directoryView(ctx, n)
 		if errors.Is(err, ErrPrecondition) {
 			continue
 		}
@@ -279,7 +286,7 @@ func (f *Filesystem) Lookup(ctx context.Context, parent ObjectID, name string) (
 	if !validFSName(name) {
 		return FSInfo{}, syscall.EINVAL
 	}
-	entries, err := f.ReadDir(ctx, parent)
+	entries, err := f.readDirView(ctx, parent)
 	if err != nil {
 		return FSInfo{}, err
 	}
