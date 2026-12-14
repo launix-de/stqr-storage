@@ -20,13 +20,14 @@ def main(package):
         root = Path(tmp)
         subprocess.run(['dpkg-deb', '-x', package, str(root / 'payload')], check=True)
         module_source = root / 'payload' / 'usr' / 'src' / f'stqr-kstqr-{version}' / 'kernel' / 'kstqr' / 'vfs.c'
-        assert f'MODULE_VERSION("{version.split("+", 1)[0]}");' in module_source.read_text()
+        assert f'MODULE_VERSION("{version}");' in module_source.read_text()
         headers = root / 'Makefile'
         headers.touch()
         # Substitute only host-specific paths so the packaged hook can run unprivileged.
         postinst = postinst.replace('"/lib/modules/$kernel/build/Makefile"', '"$TEST_KERNEL_HEADERS"')
         postinst = postinst.replace('"/lib/modules/$kernel"', '"$TEST_MODULE_TREE"')
         postinst = postinst.replace('"/var/lib/dkms/', '"$TEST_DKMS_ROOT/')
+        postinst = postinst.replace('/sys/module/kstqr', '"$TEST_RUNNING"')
         hook = root / 'postinst'
         hook.write_text(postinst)
         mock = root / 'mock'
@@ -63,8 +64,15 @@ case "${0##*/}" in
         elif [ -e "$TEST_INSTALLED" ]; then
             echo "$TEST_MODULE_VERSION"
         fi ;;
-    findmnt) exit 1 ;;
-    modprobe|pam-auth-update|systemctl) : ;;
+    findmnt) test -e "$TEST_RUNNING/active" ;;
+    modprobe)
+        if [ "$1" = -r ]; then
+            rm -f "$TEST_RUNNING/version"
+        elif [ ! -f "$TEST_RUNNING/version" ]; then
+            mkdir -p "$TEST_RUNNING"
+            echo "$TEST_MODULE_VERSION" > "$TEST_RUNNING/version"
+        fi ;;
+    pam-auth-update|systemctl) : ;;
     *) exit 2 ;;
 esac
 ''')
@@ -77,11 +85,19 @@ esac
                    TEST_BAD_VERSION=str(root / 'bad-version'),
                    TEST_MODULE_TREE=str(root / 'modules'),
                    TEST_MODULE_FILE=str(root / 'modules' / 'kstqr.ko'),
-                   TEST_MODULE_VERSION=version.split('+', 1)[0], TEST_LOG=str(root / 'log'))
+                   TEST_RUNNING=str(root / 'running'), TEST_MODULE_VERSION=version, TEST_LOG=str(root / 'log'))
         (root / 'modules').mkdir()
         for _ in range(2):
             subprocess.run(['/bin/sh', str(hook), 'configure'], env=env, check=True)
         assert (root / 'log').read_text().splitlines() == ['add', 'build', 'install']
+        running = root / 'running'
+        (running / 'version').write_text(version.split('+')[0] + '+gitold')
+        (running / 'active').touch()
+        assert subprocess.run(['/bin/sh', str(hook), 'configure'], env=env).returncode != 0
+        assert (running / 'version').read_text().endswith('+gitold')
+        (running / 'active').unlink()
+        subprocess.run(['/bin/sh', str(hook), 'configure'], env=env, check=True)
+        assert (running / 'version').read_text().strip() == version
         (root / 'installed').unlink()
         subprocess.run(['/bin/sh', str(hook), 'configure'], env=env, check=True)
         assert (root / 'log').read_text().splitlines() == ['add', 'build', 'install', 'add', 'install']

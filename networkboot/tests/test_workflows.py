@@ -25,6 +25,17 @@ def load(name):
 class Workflows(unittest.TestCase):
     disk_id = '01' * 16
 
+    def test_gateway_credentials_stay_off_child_command_line(self):
+        import common
+        credentials = {'uri': 'http://127.0.0.1:7419', 'username': 'admin', 'password': 'private-test-secret'}
+        with patch('common.run') as child:
+            common.ctl(credentials, 'resolve', 'ubuntu')
+        args, kwargs = child.call_args
+        self.assertIn('--config', args)
+        self.assertIn('-', args)
+        self.assertNotIn(credentials['password'], ' '.join(map(str, args)))
+        self.assertEqual(json.loads(kwargs['input']), credentials)
+
     def remember_disk(self):
         import common
         common.remember_installation('stqr.yaml', 'ubuntu', self.disk_id)
@@ -287,9 +298,21 @@ class Workflows(unittest.TestCase):
 
     def test_minimal_serve_arguments(self):
         script=load('serve')
-        with patch.object(sys,'argv',['serve','ubuntu','--check']),patch.object(script,'require'),patch.object(script,'ctl') as ctl,patch.object(script,'boot_network',return_value=('eth0','192.0.2.10','192.0.2.0/24')),patch.object(Path,'is_file',return_value=True),contextlib.redirect_stdout(io.StringIO()):
-            script.main()
-            ctl.assert_any_call('stqr.yaml','resolve','ubuntu')
+        with tempfile.TemporaryDirectory() as directory:
+            path=Path(directory)/'admin.json'
+            path.write_text(json.dumps({'username':'admin','password':'test-only'}))
+            path.chmod(0o700)
+            with patch.object(script,'HERE',Path(directory)),patch.object(sys,'argv',['serve','ubuntu','--check']),patch.object(script,'require'),patch.object(script,'ctl') as ctl,patch.object(script,'boot_network',return_value=('eth0','192.0.2.10','192.0.2.0/24')),patch.object(Path,'is_file',return_value=True),contextlib.redirect_stdout(io.StringIO()):
+                script.main()
+            ctl.assert_any_call({'uri':'http://127.0.0.1:7419','username':'admin','password':'test-only'},'resolve','ubuntu')
+
+    def test_serve_reports_missing_gateway_credentials(self):
+        script=load('serve')
+        with tempfile.TemporaryDirectory() as directory,patch.object(script,'HERE',Path(directory)),patch.object(sys,'argv',['serve','ubuntu']),contextlib.redirect_stderr(io.StringIO()) as errors:
+            with self.assertRaises(SystemExit):
+                script.main()
+            self.assertIn(str(Path(directory)/'admin.json'),errors.getvalue())
+            self.assertIn('username and password',errors.getvalue())
     def test_resume_preserves_existing_installation_disk(self):
         self.remember_disk()
         script = load('prepare-system')
@@ -609,7 +632,7 @@ class Workflows(unittest.TestCase):
                     patch.object(common, 'guest', side_effect=guest), \
                     patch.object(common, 'install_native_kernel'), \
                     patch.object(common, 'install_logins') as install, \
-                    patch.object(common, 'run', return_value=SimpleNamespace(stdout='scripts/stqr\nlib/modules/x/kstqr.ko\n')), \
+                    patch.object(common, 'run', return_value=SimpleNamespace(stdout='scripts/stqr\nlib/modules/x/kstqr.ko\nlib/modules/x/libcurve25519.ko\n')), \
                     contextlib.redirect_stdout(io.StringIO()):
                 self.assertFalse(common.extract('/private/disk.sock', work, config='private-config', no_pam=no_pam))
                 install.assert_not_called()

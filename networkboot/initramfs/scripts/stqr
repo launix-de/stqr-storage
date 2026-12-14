@@ -16,6 +16,7 @@ mountroot() {
         esac
     done
     [ -n "$stqr_server" ] || panic "STQR boot server missing"
+    modprobe libcurve25519 || panic "STQR curve25519 dependency unavailable"
     modprobe kstqr || panic "STQR kernel module unavailable"
     mkdir -p "$rootmnt"
     stqr_mode=$(/bin/stqr-boot-root "$stqr_server" "$stqr_port" "$stqr_session" "$rootmnt") || panic "STQR native root mount failed"

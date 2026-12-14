@@ -105,6 +105,20 @@ static int unknown_visibility_allowed(stqr_client *c) {
         if(!memcmp(u->node.bytes,c->node.bytes,16)&&!memcmp(u->cluster.bytes,c->cluster.bytes,16)&&!unknown_quiet(u,c->active))return 0;
     return 1;
 }
+/* A new accepted whole-object CAS compares against the live image. A
+ * still-running owner may finish an old request, so keep its object blocked.
+ * This never replays an uncertain request or retires its durability obligation. */
+static int independent_full_cas(stqr_client *c,const struct sq_async *p) {
+    if(p->op!=0x108 || p->mutation!=2 || p->body.n<=80 || p->body.p[80]!=1 ||
+       !accepted_visibility_enabled(c) || !(c->capabilities&STQR_CAP_RESTART_RECONCILIATION) ||
+       zero(c->process_boot.bytes,16) || unknown_find(c,p->id))return 0;
+    for(struct sq_unknown *u=c->unknown;u;u=u->next) {
+        if(memcmp(u->object.bytes,p->object.bytes,32))continue;
+        if(memcmp(u->node.bytes,c->node.bytes,16)||memcmp(u->cluster.bytes,c->cluster.bytes,16)||
+           !memcmp(u->process.bytes,c->process_boot.bytes,16))return 0;
+    }
+    return 1;
+}
 static int unknown_blocks(stqr_client *c) {
     for(struct sq_unknown *u=c->unknown;u;u=u->next)if(!u->reconciled)return 1;
     return 0;
@@ -325,7 +339,8 @@ static int async_send(stqr_client *c,struct sq_async *p) {
     struct buf wrapped={0};struct buf *body=&p->body;
     int err,submitted=0;
     if(p->mutation>1)c->accepted_visibility=1;
-    if(p->mutation && any_lost(c) && !accepted_visibility_after_loss(c,p->op,p->mutation))return -ESTALE;
+    if(p->mutation && any_lost(c) && !accepted_visibility_after_loss(c,p->op,p->mutation) &&
+       !independent_full_cas(c,p))return -ESTALE;
     if(p->mutation>1 && !(c->capabilities&STQR_CAP_DURABILITY))return -EOPNOTSUPP;
     err=ensure_channel(c);if(err)return err;
     /* A redirect may reach an older peer after the original negotiation. Such

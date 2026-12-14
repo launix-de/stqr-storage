@@ -20,7 +20,7 @@ class Sessions(unittest.TestCase):
     def provision(self, data=None):
         data = data or self.session()
         def command(*args, **kwargs):
-            if any(name in args for name in ('boot-session-create', 'edit-session-create', 'reuse-session-create')):
+            if any(name in args for name in ('boot-session-create', 'edit-session-create', 'reuse-session-create', 'clone-session-create')):
                 marker=Path(args[args.index('--session-record')+1])
                 record={k:bytes(data[k]).hex() for k in ('user','upper','lower')}
                 record['mode']=data.get('mode','overlay')
@@ -85,6 +85,22 @@ class Sessions(unittest.TestCase):
                 sessions.release(item)
                 ctl.assert_called_with('config','--session-record',str(item['marker']),'edit-session-delete','01'*16,'02'*16,'02'*16,timeout=15)
                 self.assertFalse(any('boot-session-delete' in c.args for c in ctl.call_args_list))
+            finally:sessions.close()
+
+    def test_clone_claim_mounts_only_writable_user_copy(self):
+        data=self.session();data['mode']='clone'
+        with tempfile.TemporaryDirectory() as directory, patch('native_sessions.ctl', side_effect=self.provision(data)) as ctl:
+            sessions=NativeSessions('config',directory,16,clone=True,image_name='ubuntu')
+            try:
+                token=sessions.allocate('001122334455','192.0.2.2','lower')
+                item,payload=sessions.claim(token,'192.0.2.2',Mock())
+                self.assertIn(b'mode=edit\n',payload)
+                self.assertIn(b'upper=' + b'03'*16 + b'\n',payload)
+                self.assertIn(b'lower=' + b'03'*16 + b'\n',payload)
+                self.assertEqual(item['lower'],'02'*16)
+                self.assertNotIn(b'mode=clone\n',payload)
+                sessions.release(item)
+                ctl.assert_called_with('config','--session-record',str(item['marker']),'clone-session-delete','01'*16,'03'*16,'02'*16,timeout=15)
             finally:sessions.close()
 
     def test_reuse_claim_mounts_overlay_and_retains_persistent_bucket(self):

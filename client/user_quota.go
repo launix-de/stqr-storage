@@ -4,6 +4,7 @@ package client
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -130,6 +131,12 @@ func userJSONRequest(ctx context.Context, endpoint, username, password, method, 
 // used for this request only and are never returned or persisted.
 func CreatePrefixBucket(ctx context.Context, endpoint, username, password, name string) (BucketID, error) {
 	bucket := BucketID(NewRequestID())
+	return bucket, CreatePrefixBucketWithID(ctx, endpoint, username, password, name, bucket)
+}
+
+// CreatePrefixBucketWithID uses a caller-chosen ID so interrupted provisioning
+// can reconcile the exact bucket before retrying or cleaning it up.
+func CreatePrefixBucketWithID(ctx context.Context, endpoint, username, password, name string, bucket BucketID) error {
 	e := Encoder{}
 	e.U16(1)
 	e.ID(ID(bucket))
@@ -140,9 +147,9 @@ func CreatePrefixBucket(ctx context.Context, endpoint, username, password, name 
 	e.Bool(true)
 	e.U64(0)
 	e.U32(0)
-	raw, err := userControlRequest(ctx, endpoint, username, password, BucketCreateInGroup, e.B, NewRequestID())
+	raw, err := userControlRequest(ctx, endpoint, username, password, BucketCreateInGroup, e.B, ID(bucket))
 	if err != nil {
-		return bucket, err
+		return err
 	}
 	d := Decoder{B: raw}
 	d.ID()
@@ -150,9 +157,9 @@ func CreatePrefixBucket(ctx context.Context, endpoint, username, password, name 
 	hasBucket := d.Bool()
 	got := d.ID()
 	if d.Done() != nil || state != 2 || !hasBucket || got != ID(bucket) {
-		return bucket, ErrProtocol
+		return ErrProtocol
 	}
-	return bucket, nil
+	return nil
 }
 
 func userControlRequest(ctx context.Context, endpoint, username, password string, opcode uint16, body []byte, operation ID) ([]byte, error) {
@@ -275,11 +282,22 @@ func ClonePrefixBucket(ctx context.Context, endpoint, username, password string,
 // CreatePrefixBucketCopy creates name and links a COW snapshot from source.
 // On failure destination is returned for reconciliation and may be absent/empty;
 // creation and cloning are two explicit operations, not a cross-request atomic
-// transaction. Retry only ClonePrefixBucket with operation=ID(destination).
+// transaction. The clone operation ID is derived from the destination with a
+// separate domain so it cannot collide with the preceding create receipt.
+// Retry only ClonePrefixBucket with operation=PrefixCloneOperationID(destination).
+func PrefixCloneOperationID(destination BucketID) ID {
+	hash := sha256.New()
+	hash.Write([]byte("stqr-prefix-clone-v1"))
+	hash.Write(destination[:])
+	var id ID
+	copy(id[:], hash.Sum(nil))
+	return id
+}
+
 func CreatePrefixBucketCopy(ctx context.Context, endpoint, username, password, name string, source BucketID) (BucketID, error) {
 	destination, err := CreatePrefixBucket(ctx, endpoint, username, password, name)
 	if err != nil {
 		return destination, err
 	}
-	return destination, ClonePrefixBucket(ctx, endpoint, username, password, source, destination, ID(destination))
+	return destination, ClonePrefixBucket(ctx, endpoint, username, password, source, destination, PrefixCloneOperationID(destination))
 }

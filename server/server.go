@@ -535,7 +535,7 @@ func runNode(ctx context.Context, opts Options, output io.Writer) (restart bool,
 		return false, e
 	}
 	fmt.Fprintf(output, "STQR listening on http://%s · config %s\n", ln.Addr(), s.configPath)
-	fmt.Fprintln(output, "Bootstrap credentials are in the auth.bootstrap_admin section of the config file.")
+	fmt.Fprintln(output, "Bootstrap public key is in auth.bootstrap_admin; keep client credentials in a separate private file.")
 	h := &http.Server{Handler: s.Handler(), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 90 * time.Second, MaxHeaderBytes: 64 << 10}
 	done := make(chan error, 1)
 	go func() { done <- h.Serve(ln) }()

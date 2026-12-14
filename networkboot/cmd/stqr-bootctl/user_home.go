@@ -46,8 +46,11 @@ func userHome(ctx context.Context, c config, name string) (map[string]string, er
 		return nil, errors.New("home bucket identity changed during login")
 	}
 	access, err := conn.BucketAccess(ctx)
-	if err != nil || access != client.BucketAccessReadWrite {
-		return nil, errors.New("home bucket requires full owner access")
+	if err != nil {
+		return nil, err
+	}
+	if access != client.BucketAccessReadWrite {
+		return nil, errors.New("home bucket requires read, write, append and delete object permissions")
 	}
 	return map[string]string{"id": account.ID.String(), "bucket": bucket.ID.String(), "name": account.Name}, nil
 }

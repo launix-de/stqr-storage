@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/xattr.h>
@@ -41,6 +42,29 @@ static void mutable_sparse_read(void)
  memset(data,0x5a,4096);got=pread(fd,data,4096,4096);
  CHECK(got==4096);for(unsigned i=0;i<4096;i++)CHECK(!data[i]);
  CHECK(!munmap(p,4096));CHECK(!close(fd));CHECK(!unlink("/mnt/mutable-sparse-read"));
+}
+/* Dirty disjoint pages like a sparse journal. Every other page is a hole,
+ * forcing multiple batches on one inode. Verify the published bytes after
+ * releasing the mapping and discarding the local page cache. */
+static void sparse_writeback(void)
+{
+ enum { pages = 192, length = pages * 4096 };
+ int fd=open("/mnt/sparse-writeback",O_CREAT|O_EXCL|O_RDWR,0600);CHECK(fd>=0);
+ CHECK(!ftruncate(fd,length));
+ unsigned char *p=mmap(NULL,length,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0);
+ CHECK(p!=MAP_FAILED);
+ unsigned long long before=writeback_batches();
+ for(unsigned i=0;i<pages;i+=2)p[i*4096]=(unsigned char)(i+1);
+ CHECK(!msync(p,length,MS_SYNC));CHECK(!fsync(fd));
+ CHECK(writeback_batches()>before+1);
+ CHECK(!munmap(p,length));
+ CHECK(!posix_fadvise(fd,0,length,POSIX_FADV_DONTNEED));
+ unsigned char *data=malloc(length);CHECK(data);
+ CHECK(pread(fd,data,length,0)==length);
+ for(unsigned i=0;i<length;i++)
+  CHECK(data[i]==(i%8192==0?i/4096+1:0));
+ free(data);CHECK(!close(fd));CHECK(!unlink("/mnt/sparse-writeback"));
+ puts("KSTQR_SPARSE_WRITEBACK_PASS");
 }
 static void mmap_growth(void)
 {
@@ -84,9 +108,58 @@ static void legacy_local_index(void)
  errno=0;CHECK(pread(fd,&c,1,0)==-1&&errno==EIO);CHECK(!close(fd));
  puts("KSTQR_LEGACY_LOCAL_INDEX_PASS");
 }
+/* snapd checkpoints state.json by syncing a newly created temporary file,
+ * renaming it over the old file, and syncing the parent directory. */
+static void atomic_checkpoint(void)
+{
+ const char *dir="/mnt/live-directory";
+ char tmp[96];
+ const char *state="/mnt/live-directory/state.json";
+ const size_t size=512 * 1024; /* larger than the published Snap state (~300 KiB) */
+ char *data=malloc(size);CHECK(data);memset(data,'S',size);
+ /* Model /run on a PXE root. Check every checkpoint still resolves
+  * through the same mounted tmpfs after changes to the overlay index. */
+ const char *run="/mnt/run-test";
+ struct stat mounted;
+ CHECK(!mkdir(run,0755));
+ CHECK(!mount("tmpfs",run,"tmpfs",MS_NODEV|MS_NOSUID,"size=1m"));
+ CHECK(!stat(run,&mounted));
+ /* The initramfs update policy replaces the inherited state before PID1. */
+ int policy=open("/mnt/live-directory/state.json.policy",O_CREAT|O_EXCL|O_WRONLY,0600);
+ CHECK(policy>=0);CHECK(write(policy,"policy",6)==6);CHECK(!close(policy));
+ CHECK(!rename("/mnt/live-directory/state.json.policy",state));
+ /* Exercise fresh negative lookups as well as reuse of an old name. */
+ for(unsigned pass=0;pass<16;pass++){
+  int n=snprintf(tmp,sizeof(tmp),"%s/state.json.%010u~",dir,pass<3?0:pass);
+  CHECK(n>0&&(size_t)n<sizeof(tmp));
+  int fd=open(tmp,O_CREAT|O_EXCL|O_WRONLY|O_CLOEXEC,0600);CHECK(fd>=0);
+  CHECK(!fchmod(fd,0600)); /* snapd's AtomicFile sets mode after CreateTemp */
+  data[0]=(char)('0'+pass);
+  CHECK(write(fd,data,size)==(ssize_t)size);
+  CHECK(!fsync(fd));
+  CHECK(!close(fd));
+  CHECK(!rename(tmp,state));
+  fd=open(dir,O_RDONLY|O_DIRECTORY);CHECK(fd>=0);
+  CHECK(!fsync(fd));
+  CHECK(!close(fd));
+  CHECK(access(tmp,F_OK)<0&&errno==ENOENT);
+  fd=open(state,O_RDONLY);CHECK(fd>=0);
+  struct stat st;CHECK(!fstat(fd,&st)&&st.st_size==(off_t)size);
+  char first=0;CHECK(read(fd,&first,1)==1&&first==data[0]);
+  CHECK(!stat(run,&st)&&st.st_dev==mounted.st_dev);
+  CHECK(!close(fd));
+ }
+ CHECK(!unlink(state));
+ CHECK(!umount(run));
+ CHECK(!rmdir(run));
+ free(data);
+ puts("KSTQR_ATOMIC_CHECKPOINT_PASS");
+}
 int main(void){
  legacy_local_index();
+ atomic_checkpoint();
  mutable_sparse_read();
+ sparse_writeback();
  mmap_growth();
  char value[64];
  CHECK(!setxattr("/mnt","user.native","directory",9,0));

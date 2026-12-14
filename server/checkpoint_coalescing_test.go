@@ -91,6 +91,38 @@ func checkpointServerMessage(t *testing.T, s *Server, bucket *Bucket) client.Mes
 	e.U64(mark.Sequence)
 	return client.Message{Kind: client.Request, Opcode: client.BucketSync, ID: client.NewRequestID(), Body: e.B}
 }
+
+func TestCowSyncOnlyFencesSourceBucketAcceptedWrites(t *testing.T) {
+	s, source, _, stores, _ := checkpointServerFixture(t)
+	other, _ := createProtocolBucket(t, s, "unrelated-fence")
+	publishCheckpointServerCut(t, s, other, stores)
+	before := make([]uint64, len(stores))
+	for i, v := range stores {
+		before[i] = v.IOStats().SyncOps
+	}
+	syncSource := func() error {
+		d := client.Decoder{}
+		_, err := s.cowPeerMutation(context.Background(), client.Message{Opcode: peerCowSync}, source.ID(), volume.ObjectID{}, &d)
+		return err
+	}
+	if err := syncSource(); err != nil {
+		t.Fatal(err)
+	}
+	for i, v := range stores {
+		if v.IOStats().SyncOps != before[i] {
+			t.Fatal("COW source sync flushed unrelated bucket writes")
+		}
+	}
+	publishCheckpointServerCut(t, s, source, stores)
+	if err := syncSource(); err != nil {
+		t.Fatal(err)
+	}
+	for i, v := range stores {
+		if v.IOStats().SyncOps <= before[i] {
+			t.Fatal("COW source accepted write was not fenced")
+		}
+	}
+}
 func TestBucketCheckpointIndependentVolumesStartTogether(t *testing.T) {
 	s, b, p, stores, devices := checkpointServerFixture(t)
 	publishCheckpointServerCut(t, s, b, stores)

@@ -923,7 +923,7 @@ int ks_snapshot(struct ks_fs *f, stqr_object_id id, struct ks_snapshot *s)
 {
 	return f->lower ? ks_overlay_snapshot(f, id, s) : ks_plain_snapshot(f, id, s);
 }
-int ks_plain_snapshot(struct ks_fs *f, stqr_object_id id, struct ks_snapshot *s)
+static int ks_snapshot_mode(struct ks_fs *f, stqr_object_id id, struct ks_snapshot *s, bool observe)
 {
 	unsigned attempt;
 	int err;
@@ -947,7 +947,7 @@ int ks_plain_snapshot(struct ks_fs *f, stqr_object_id id, struct ks_snapshot *s)
 			return err;
 		}
 		ks_cache_forget(f, id);
-		if (f->readonly) {
+		if (observe) {
 			struct buf raw = {0}, journal = {0}, view = {0};
 			stqr_info info;
 			struct member *m = NULL;
@@ -1011,6 +1011,10 @@ int ks_plain_snapshot(struct ks_fs *f, stqr_object_id id, struct ks_snapshot *s)
 			return err;
 	}
 	return -EAGAIN;
+}
+int ks_plain_snapshot(struct ks_fs *f, stqr_object_id id, struct ks_snapshot *s)
+{
+	return ks_snapshot_mode(f, id, s, f->readonly);
 }
 static int segment_add(struct segments *s, struct segment segment)
 {

@@ -6,6 +6,22 @@
  * In particular it retains references from removed directories and aliases,
  * matching the previous scan. No extra payload, disk index or sync is involved. */
 #define OV_REF_INDEX_MAX_BYTES (4U << 20)
+/* Only a completed name search may report a negative binding. Missing
+ * directory metadata must not evict an existing dentry or its submounts. */
+static int ov_metadata_error(int err)
+{
+	return err == -ENOENT ? -EIO : err;
+}
+
+/* A retired transaction guard or a replaced head requires a fresh snapshot,
+ * including when the payload read itself failed during the replacement. */
+static int ov_checked_read(int payload, int guard, bool transaction, bool changed)
+{
+	if ((transaction && guard == -ENOENT) || (!guard && changed))
+		return -EAGAIN;
+	return ov_metadata_error(guard ? guard : payload);
+}
+
 static struct ov_dir *ov_find(struct ks_overlay_state *s, stqr_object_id id)
 {
 	if (s->immutable) {

@@ -102,6 +102,9 @@ func TestKSTQRVirtualMachine(t *testing.T) {
 		module = filepath.Join(root, "kstqr.ko")
 	}
 	copyFile(module, "kstqr.ko", 0600)
+	if dependency := os.Getenv("STQR_KERNEL_PRELOAD_MODULE"); dependency != "" {
+		copyFile(dependency, "preload.ko", 0600)
+	}
 	run("cc", "-static", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-o", filepath.Join(initrdRoot, "mount.kstqr"), filepath.Join(root, "mount.c"))
 	run("cc", "-static", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-o", filepath.Join(initrdRoot, "smoke"), filepath.Join(root, "tests/smoke.c"))
 	run("cc", "-static", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-o", filepath.Join(initrdRoot, "reference-limit"), filepath.Join(root, "tests/reference_limit.c"))
@@ -427,6 +430,21 @@ func TestKSTQRVirtualMachine(t *testing.T) {
 			return
 		}
 
+		if r.URL.Path == "/__kstqr_test/restart-on-cas" {
+			// Restart only after the backend has processed a real CAS. Do
+			// not forward its reply to the guest on the old connection.
+			h := r.Context().Value(http.ServerContextKey).(*http.Server).Handler
+			restart := func() {
+				result := httptest.NewRecorder()
+				h.ServeHTTP(result, httptest.NewRequest("GET", "/__kstqr_test/restart-checkpoint-image", nil))
+				if result.Code != http.StatusOK {
+					t.Errorf("restart during CAS: %s", result.Body.String())
+				}
+			}
+			writebackFault.restartOnCAS.Store(&restart)
+			w.WriteHeader(http.StatusOK)
+			return
+		}
 		if r.URL.Path == "/__kstqr_test/checkpoint-image" {
 			checkpointMu.Lock()
 			defer checkpointMu.Unlock()
@@ -1274,6 +1292,19 @@ rmmod kstqr
 		if _, err := fs.Create(ctx, client.FilesystemRootID(), "live-directory", 0755, 0, 0, true); err != nil {
 			t.Fatal(err)
 		}
+		if os.Getenv("STQR_KERNEL_OVERLAY") == "1" {
+			dir, err := fs.Lookup(ctx, client.FilesystemRootID(), "live-directory")
+			if err != nil {
+				t.Fatal(err)
+			}
+			state, err := fs.Create(ctx, dir.ID, "state.json", 0600, 0, 0, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err = fs.WriteAt(ctx, state.ID, []byte("old checkpoint"), 0); err != nil {
+				t.Fatal(err)
+			}
+		}
 		if os.Getenv("STQR_KERNEL_OVERLAY_ATTRS") == "1" {
 			dir, err := fs.Lookup(ctx, client.FilesystemRootID(), "live-directory")
 			if err != nil {
@@ -1516,7 +1547,7 @@ umount /mnt
 	}
 
 	if os.Getenv("STQR_KERNEL_EDIT_RETRY") == "1" {
-		probe := fmt.Sprintf("echo KSTQR_EDIT_RETRY_MOUNT_BEGIN\n/mount.kstqr --uri %s --bucket %s --credentials /credentials /mnt\necho KSTQR_EDIT_RETRY_WRITE_BEGIN\n/edit-retry %s\necho KSTQR_EDIT_RETRY_UNMOUNT_BEGIN\numount /mnt\n", endpoint, editRetryID.String(), endpoint)
+		probe := fmt.Sprintf("echo KSTQR_EDIT_RETRY_MOUNT_BEGIN\n/mount.kstqr --uri %s --bucket %s --credentials /credentials /mnt\necho KSTQR_EDIT_RETRY_WRITE_BEGIN\n/edit-retry %s %s\necho KSTQR_EDIT_RETRY_UNMOUNT_BEGIN\numount /mnt\n", endpoint, editRetryID.String(), endpoint, editRetryID.String())
 		init = strings.Replace(init, "insmod /kstqr.ko\n", "insmod /kstqr.ko\n"+probe, 1)
 	}
 
@@ -1752,6 +1783,9 @@ poweroff -f
 	// raw object tests and other fixture buckets retain hexadecimal IDs.
 	init = strings.ReplaceAll(init, "--bucket "+b.ID().String()+" ", "--bucket kernel-vm ")
 	init = strings.ReplaceAll(init, "--readonly-bucket "+b.ID().String()+" ", "--readonly-bucket kernel-vm ")
+	if os.Getenv("STQR_KERNEL_PRELOAD_MODULE") != "" {
+		init = strings.Replace(init, "insmod /kstqr.ko\n", "insmod /preload.ko\ninsmod /kstqr.ko\n", 1)
+	}
 	if err = os.WriteFile(filepath.Join(initrdRoot, "init"), []byte(init), 0755); err != nil {
 		t.Fatal(err)
 	}
@@ -1960,6 +1994,14 @@ poweroff -f
 			t.Fatal("legacy local-index read/mmap oracle missing")
 		}
 		t.Log("KSTQR_LEGACY_LOCAL_INDEX_PASS")
+		if !strings.Contains(string(output), "KSTQR_ATOMIC_CHECKPOINT_PASS") {
+			t.Fatal("overlay atomic checkpoint probe missing")
+		}
+		t.Log("KSTQR_ATOMIC_CHECKPOINT_PASS")
+		if !strings.Contains(string(output), "KSTQR_SPARSE_WRITEBACK_PASS") {
+			t.Fatal("overlay sparse writeback probe missing")
+		}
+		t.Log("KSTQR_SPARSE_WRITEBACK_PASS")
 		uc, e := client.Dial(ctx, host.URL, admin.Username, admin.Password, nativeUpperID, "fs")
 		if e != nil {
 			t.Fatal(e)

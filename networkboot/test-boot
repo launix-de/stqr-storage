@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-only
-"""Boot a named image with a temporary overlay, or use an existing PXE gateway."""
+"""Boot a named image through a temporary writable COW clone, or use an existing PXE gateway."""
 import argparse
 import contextlib
 import ipaddress
@@ -14,12 +14,12 @@ import subprocess
 import time
 import urllib.error
 import urllib.request
-from common import CONFIG_HELP, HERE, boot_network, cli, run, staging
+from common import GATEWAY_CONFIG_HELP, HERE, boot_network, cli, run, staging
 
 
 @contextlib.contextmanager
 def overlay_gateway(config, bucket, work, serial=False, kernel_append=''):
-    """Own a loopback gateway and its normal per-boot upper/user lifecycle.
+    """Own a loopback gateway and its normal per-boot COW/user lifecycle.
 
     Omitting --edit is intentional: the named image remains the read-only
     lower. Only --no-overlay delegates to the writable image editor.
@@ -98,7 +98,7 @@ def main():
     parser = argparse.ArgumentParser(
         description='Boot a published STQR image in QEMU, or connect QEMU to an existing PXE gateway.',
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=CONFIG_HELP + '''
+        epilog=GATEWAY_CONFIG_HELP + '''
 Examples (run from the repository root):
   ./networkboot/test-boot ubuntu
   ./networkboot/test-boot --server 192.168.1.50 --http-port 8088
@@ -106,7 +106,7 @@ Examples (run from the repository root):
 
 Workflow:
   With an image name, this command starts a private local serve gateway and
-  boots QEMU with a temporary writable upper. Without an image name it uses
+  boots QEMU with a temporary writable COW clone. Without an image name it uses
   an already running gateway at --server and --http-port. --no-overlay makes
   a separate writable image copy and retains it after the test; it does not
   change the original. Use prepare-system before testing a named image.
@@ -117,8 +117,8 @@ Dependencies:
   The external-gateway mode needs an HTTP-reachable serve instance.
 ''')
     parser.add_argument('bucket', nargs='?', help='published image for a private test gateway (default with --no-overlay: ubuntu)')
-    parser.add_argument('--no-overlay', action='store_true', help='boot a private writable image copy without a client overlay')
-    parser.add_argument('--config', default='stqr.yaml', help='existing STQR YAML or private credentials JSON (default: %(default)s)')
+    parser.add_argument('--no-overlay', action='store_true', help='boot a retained writable image copy for inspection')
+    parser.add_argument('--config', default=str(HERE / 'admin.json'), help='private gateway credentials (default: networkboot/admin.json)')
     parser.add_argument('--work-dir', default='/var/tmp', help='private named-image gateway cache directory')
     parser.add_argument('--server', help='gateway IPv4 address (default: this host on its default-route interface)')
     parser.add_argument('--http-port', type=int, default=8088, help='existing gateway HTTP port (default: 8088)')
@@ -136,7 +136,7 @@ Dependencies:
             parser.error('--no-overlay uses its own private gateway; --server, --http-port and --mac are not supported')
         source = args.bucket or 'ubuntu'
         target = 'test-plain-' + secrets.token_hex(8)
-        print(f'Booting {source} without a client overlay; writable test copy: {target}. '
+        print(f'Booting {source} with a retained writable copy: {target}. '
               'The copy is retained after shutdown.', flush=True)
         run(str(HERE / 'edit-image'), target, '--copy-from=' + source,
             '--config', args.config, '--memory', str(args.memory), '--cpus', str(args.cpus))
@@ -149,7 +149,7 @@ Dependencies:
     if args.bucket:
         with staging(args.work_dir, 'stqr-test-boot-') as work:
             with overlay_gateway(args.config, args.bucket, work, args.serial_log is not None or args.serial_stdio, args.kernel_append) as url:
-                print(f'PXE boot of {args.bucket} with a temporary overlay.', flush=True)
+                print(f'PXE boot of {args.bucket} with a temporary writable COW clone.', flush=True)
                 command = ['qemu-system-x86_64', '-name', 'STQR PXE test: ' + args.bucket,
                     '-machine', 'accel=kvm:tcg', '-m', args.memory, '-smp', args.cpus,
                     '-boot', 'n', '-nic', f'user,model=virtio-net-pci,mac={mac},bootfile={url}']

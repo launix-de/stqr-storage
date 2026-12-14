@@ -110,6 +110,35 @@ static void retained_unknown_stays_terminal(void) {
     assert(write.called==1&&write.error==-EINPROGRESS&&fence.called==1&&fence.error);
     assert(stqr_uncertain_pending(c)==1&&!c->durability_lost&&any_lost(c));stqr_close(c);
 }
+/* A dropped reply leaves one object uncertain. Creating an unrelated inode
+ * must still reach the owner, even when only the socket was replaced. */
+static void unrelated_create_after_lost_cas(int restart) {
+    struct stqr_socket old={.sequence=7,.hold=1},next={.sequence=8};
+    stqr_client *c=retry_fixture(&old);
+    struct result write={0},fresh={0},fence={0};
+    stqr_options options={.accepted=1};
+    stqr_object_id original={{8}},other={{9}};
+    options.request_id.bytes[0]=83;
+    c->capabilities|=STQR_CAP_RESTART_RECONCILIATION;
+    c->node.bytes[0]=1;c->cluster.bytes[0]=2;c->process_boot.bytes[0]=3;
+    c->write_epoch.bytes[0]=4;save_channel(c);
+    assert(!stqr_cas_async(c,original,1,0,"old!",4,"new!",4,&options,completed,&write));
+    broken(c);
+    assert(write.called==1&&write.error==-EINPROGRESS&&stqr_uncertain_pending(c)==1);
+    c->socket=&next;c->process_boot.bytes[0]+=restart;save_channel(c);
+    assert(stqr_cas_async(c,original,1,0,"old!",4,"new!",4,&options,completed,&fresh)==-ESTALE);
+    options.request_id.bytes[0]=84;
+    if(!restart)
+        assert(stqr_cas_async(c,original,1,0,"old!",4,"diff",4,&options,completed,&fresh)==-ESTALE);
+    assert(stqr_cas_async(c,other,0,0,"old!",4,"new!",4,&options,completed,&fresh)==-ESTALE);
+    assert(!next.calls[0x118]&&!fresh.called);
+    options.absent=1;
+    assert(!stqr_cas_async(c,other,1,0,NULL,0,"file",4,&options,completed,&fresh));
+    drain_fence(c,&fresh);
+    assert(!fresh.error&&next.calls[0x118]==1&&stqr_uncertain_pending(c)==1);
+    assert(stqr_connection_sync_async(c,completed,&fence)==-ESTALE&&!fence.called);
+    stqr_close(c);
+}
 static void two_owner_network_recovery(void) {
     struct stqr_socket left={.boot=1,.sequence=7,.hold_fence=1},right={.boot=2,.sequence=8,.hold_fence=1};
     struct stqr_socket new_left={.boot=1,.sequence=7},new_right={.boot=2,.sequence=8};
@@ -156,6 +185,7 @@ static void barrier_started_while_owner_closed(void) {
 int main(void) {
     own_fence_503(0);own_fence_503(1);terminal_prefix();deferred_write_503();retry_close();
     network_known_prefix(0,0);network_known_prefix(1,0);network_known_prefix(0,1);
+    unrelated_create_after_lost_cas(0);unrelated_create_after_lost_cas(1);
     network_unknown_stays_terminal();network_clean_read_only();sync_503_budget();
     later_write_survives_fence_retry();retained_unknown_stays_terminal();two_owner_network_recovery();
     malformed_fence_is_terminal();

@@ -23,7 +23,7 @@
 void *sq_alloc(size_t n);
 static int reject_allocation;
 void *policy_alloc(size_t n) {return reject_allocation?NULL:sq_alloc(n);}
-struct stqr_socket { struct buf replies,held,space_held; unsigned calls[512],pongs; stqr_u64 sequence,reply_length; unsigned boot,read_mark_tag,through_boots;int closed,hold,redirect,hold_through,through_status,hold_space,fail_space_send,fail_send,send_error,fail_call,expect_retired_before_subscribe;unsigned sends; int fence_status,hold_fence,through_exact; unsigned fence_failures,through_failures; stqr_u8 fence_id[16],through_id[16],through_body[40]; int fence_id_changed,through_id_changed,through_body_changed; };
+struct stqr_socket { struct buf replies,held,space_held; unsigned calls[512],pongs; stqr_u64 sequence,reply_length; unsigned boot,read_mark_tag,through_boots;int closed,hold,redirect,hold_through,through_status,hold_space,fail_space_send,fail_send,send_error,fail_call,expect_retired_before_subscribe,interrupt_wait,interrupt_recv;unsigned sends; int fence_status,hold_fence,through_exact; unsigned fence_failures,through_failures; stqr_u8 fence_id[16],through_id[16],through_body[40]; int fence_id_changed,through_id_changed,through_body_changed; };
 int policy_connect(struct stqr_socket **out,const char *host,unsigned port,unsigned ms) {
     (void)out;(void)host;(void)port;(void)ms;return -EOPNOTSUPP;
 }
@@ -115,13 +115,16 @@ int policy_recv(struct stqr_socket *socket,void *out,size_t n) {
     memcpy(out,socket->replies.p+socket->replies.pos,n);socket->replies.pos+=n;return 0;
 }
 int policy_recv_some(struct stqr_socket *socket,void *out,size_t n) {
+    if(socket->interrupt_recv){socket->interrupt_recv=0;return -EINTR;}
     size_t available=socket->replies.n-socket->replies.pos;
     if(!available)return -EAGAIN;
     if(n>available)n=available;
     int err=policy_recv(socket,out,n);return err?err:(int)n;
 }
 int policy_wait(struct stqr_socket *socket,unsigned ms) {
-    (void)ms;return socket->replies.pos<socket->replies.n;
+    (void)ms;
+    if(socket->interrupt_wait){socket->interrupt_wait=0;return -EINTR;}
+    return socket->replies.pos<socket->replies.n;
 }
 void policy_disconnect(struct stqr_socket *socket) {if(socket){socket->closed=1;drop(&socket->replies);drop(&socket->held);drop(&socket->space_held);}}
 struct result {int called,error,status;};
@@ -846,7 +849,35 @@ static void scoped_mutation_push_order(void) {
     stqr_close(c);
     puts("C ordered scoped CAS dispatches A2/B3 before ACK; owner/session/cap/invalid-argument fallbacks are conservative; no fences");
 }
+static void interrupted_poll_preserves_session(int receive) {
+    struct stqr_socket socket={0};
+    stqr_client *c=sq_alloc(sizeof(*c));
+    struct sq_channel *owner=sq_alloc(sizeof(*owner));
+    struct result write={0};
+    assert(c&&owner);
+    c->bucket.bytes[0]=1;c->channels=owner;c->channel_count=1;
+    owner->socket=&socket;
+    owner->capabilities=STQR_CAP_DURABILITY|STQR_CAP_CONNECTION_SYNC;
+    load_channel(c,owner);
+    stqr_options options={.accepted=1};
+    options.request_id.bytes[0]=84;
+    stqr_object_id object={{7}};
+    assert(!stqr_cas_async(c,object,1,0,"old!",4,"new!",4,&options,completed,&write));
+    assert(c->async_count==1&&!write.called);
+    if(receive)socket.interrupt_recv=1;else socket.interrupt_wait=1;
+    assert(stqr_poll(c,0)==-EINTR);
+    assert(c->socket==&socket&&!socket.closed&&!c->active->receive_error);
+    assert(c->async_count==1&&!write.called&&!any_lost(c));
+    assert(stqr_poll(c,0)>0);
+    assert(write.called==1&&!write.error&&write.status==200);
+    assert(!c->async_count&&!any_lost(c));
+    stqr_close(c);
+    puts(receive?"C interrupted receive keeps live session and in-flight write":
+                 "C interrupted wait keeps live session and in-flight write");
+}
 int main(void) {
+    interrupted_poll_preserves_session(0);
+    interrupted_poll_preserves_session(1);
     scoped_mutation_push_order();
     discard_has_no_pending_or_fence();
     discard_no_send_preserves_other_write(1);discard_no_send_preserves_other_write(0);

@@ -29,7 +29,7 @@ def build(version, module_dir):
         raise ValueError('invalid PAM module directory')
     arch = subprocess.check_output(['dpkg', '--print-architecture'], text=True).strip()
     package = 'stqr-pam-kstqr'
-    module_version = version.split('+', 1)[0]
+    module_version = version
     output = HERE / 'bin' / f'{package}_{version}_{arch}.deb'
     output.parent.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='.stqr-deb-', dir=output.parent) as temp:
@@ -74,7 +74,7 @@ Session-Initial:
         source_root = f'/usr/src/stqr-kstqr-{version}'
         for directory in ('kernel/kstqr', 'client/c/include', 'client/c/src'):
             for path in (ROOT / directory).rglob('*'):
-                if path.is_file() and (path.name == 'Makefile' or path.suffix in ('.c', '.h')):
+                if path.is_file() and not path.name.endswith('.mod.c') and (path.name == 'Makefile' or path.suffix in ('.c', '.h')):
                     relative = path.relative_to(ROOT)
                     if directory == 'kernel/kstqr' and path.name == 'vfs.c':
                         source = path.read_text()
@@ -150,7 +150,19 @@ if [ "$module_count" -ne 1 ]; then
     echo "stqr-pam-kstqr: expected one kstqr module for $kernel, found $module_count" >&2
     exit 1
 fi
+# modinfo reads the module on disk. A previous build can still be resident.
+if [ -d /sys/module/kstqr ] && [ "$(cat /sys/module/kstqr/version 2>/dev/null || true)" != '{module_version}' ]; then
+    if findmnt -rn -t kstqr >/dev/null; then
+        echo 'stqr-pam-kstqr: previous module still in use; close STQR sessions before configuring' >&2
+        exit 1
+    fi
+    modprobe -r kstqr
+fi
 modprobe kstqr
+if [ "$(cat /sys/module/kstqr/version)" != '{module_version}' ]; then
+    echo 'stqr-pam-kstqr: running module does not match package' >&2
+    exit 1
+fi
 pam-auth-update --package --enable stqr
 if [ -d /run/systemd/system ]; then
     systemctl daemon-reload

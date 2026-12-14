@@ -90,3 +90,17 @@ func TestKernelFilemapFaultRetryHost(t *testing.T) {
 		})
 	}
 }
+
+func TestKernelReadWindowRetryHost(t *testing.T) {
+	cc, err := exec.LookPath("cc")
+	if err != nil {
+		t.Skip("C compiler required")
+	}
+	bin := filepath.Join(t.TempDir(), "read-window-retry")
+	if out, err := exec.Command(cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "../kernel/kstqr/tests/read_window_retry.c", "-o", bin).CombinedOutput(); err != nil {
+		t.Fatalf("compile read window test: %v\n%s", err, out)
+	}
+	if out, err := exec.Command(bin).CombinedOutput(); err != nil {
+		t.Fatalf("read window retry: %v\n%s", err, out)
+	}
+}

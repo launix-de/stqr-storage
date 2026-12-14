@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-only
-"""Serve Proxy-DHCP/TFTP and a native kstqr boot initramfs over HTTP."""
+"""Serve Proxy-DHCP/TFTP and a writable per-boot STQR COW clone over HTTP."""
 import argparse
 import hashlib
 import gzip
@@ -22,7 +22,7 @@ import threading
 import time
 import urllib.parse
 from native_sessions import NativeSessions
-from common import CONFIG_HELP, cli, BIN, ctl, require, run, boot_network
+from common import GATEWAY_CONFIG_HELP, cli, BIN, HERE, ctl, require, run, boot_network
 
 
 class BootHTTPHandler(http.server.BaseHTTPRequestHandler):
@@ -87,7 +87,7 @@ def editor_initrd(path):
     except (OSError, subprocess.SubprocessError, UnicodeError):
         compatible = False
     if not compatible:
-        raise RuntimeError('stqr-boot-root is outdated or incompatible; rebuild with make -C networkboot before editing or booting without an overlay')
+        raise RuntimeError('stqr-boot-root is outdated or incompatible; rebuild with make -C networkboot before a writable COW boot')
     helper = helper_path.read_bytes()
     archive = bytearray()
     def entry(name, data, mode):
@@ -118,7 +118,7 @@ def cache_release(args):
         if not isinstance(lower, str) or len(lower) != 32 or any(c not in '0123456789abcdef' for c in lower):
             raise RuntimeError('Invalid native root bucket')
         identity = (work / 'manifest.json').read_bytes()
-        if getattr(args, 'edit', False) or getattr(args, 'writable', False):
+        if getattr(args, 'edit', False) or getattr(args, 'writable', False) or not getattr(args, 'reuse', False):
             identity += b'\0edit\0' + editor_initrd(work / 'initrd.img')
         digest = hashlib.sha256(identity).hexdigest()
         release = args.cache / digest
@@ -141,7 +141,7 @@ def main():
     p = argparse.ArgumentParser(
         description='Serve a published STQR image to diskless clients over HTTP and, optionally, Proxy-DHCP/TFTP.',
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=CONFIG_HELP + '''
+        epilog=GATEWAY_CONFIG_HELP + '''
 Examples (run from the repository root):
   ./networkboot/serve ubuntu --no-dhcp
   ./networkboot/test-boot --server 192.168.1.50 --http-port 8088  # another terminal
@@ -150,9 +150,9 @@ Examples (run from the repository root):
 
 Workflow:
   First create the named image with ./networkboot/prepare-system. The gateway
-  downloads its boot artifacts, gives clients the image as a read-only lower,
-  and creates a separate writable upper bucket for each boot. --reuse keeps a
-  MAC-specific upper across boots; --writable edits the original image instead.
+  downloads its boot artifacts and creates a temporary writable COW clone
+  for each boot. --reuse keeps a MAC-specific clone across boots.
+  --writable edits the original image directly.
   Run only one gateway on a given HTTP port. test-boot can exercise it with QEMU.
 
 Dependencies:
@@ -162,7 +162,7 @@ Dependencies:
   and EFI iPXE loaders. --no-dhcp leaves DHCP/TFTP to your network setup.
   See networkboot/README.md for host packages and network security details.
 ''')
-    p.add_argument('--config', default='stqr.yaml', help='existing STQR YAML or private credentials JSON (default: %(default)s)')
+    p.add_argument('--config', help='private gateway credentials JSON or STQR YAML (default: networkboot/admin.json)')
     p.add_argument('bucket', nargs='?', help='published base bucket')
     p.add_argument('--base-bucket', help=argparse.SUPPRESS)
     p.add_argument('--server', help='own IPv4 address reachable by clients')
@@ -185,6 +185,27 @@ Dependencies:
     p.add_argument('--ready-file', type=Path, help=argparse.SUPPRESS)
     p.add_argument('--check', action='store_true', help='validate dependencies/config without starting services')
     args = p.parse_args()
+    if args.config is None:
+        path = HERE / 'admin.json'
+        try:
+            mode = path.stat().st_mode
+        except FileNotFoundError:
+            p.error(f'gateway credentials missing: {path}; create a private JSON file with username and password (uri defaults to http://127.0.0.1:7419)')
+        if not stat.S_ISREG(mode) or stat.S_IMODE(mode) != 0o700:
+            p.error(f'gateway credentials must be a private regular file (mode 0700): {path}')
+        try:
+            data = json.loads(path.read_text())
+        except (OSError, ValueError) as error:
+            p.error(f'invalid gateway credentials in {path}: {error}')
+        if not isinstance(data, dict):
+            p.error(f'gateway credentials in {path} must be a JSON object')
+        missing = [key for key in ('username', 'password') if not isinstance(data.get(key), str) or not data[key]]
+        if missing:
+            p.error(f'gateway credentials in {path} are missing: {", ".join(missing)}')
+        if data.get('uri') is not None and (not isinstance(data['uri'], str) or not data['uri']):
+            p.error(f'gateway credentials in {path} have an invalid uri')
+        args.config = {'uri': data.get('uri') or 'http://127.0.0.1:7419',
+                       'username': data['username'], 'password': data['password']}
     if args.bucket and args.base_bucket:
         p.error('specify the base bucket only once')
     args.base_bucket = args.bucket or args.base_bucket
@@ -264,7 +285,8 @@ Dependencies:
     sessions = NativeSessions(args.config, args.cache / 'uppers', args.upper_gib,
                               1 if args.edit or args.writable else args.max_sessions,
                               server=args.server, edit=args.edit or args.writable,
-                              reuse=args.reuse, image_name=args.base_bucket, secret_file=secret_file)
+                              reuse=args.reuse, clone=not (args.edit or args.writable or args.reuse),
+                              image_name=args.base_bucket, secret_file=secret_file)
     children = []
     stop = threading.Event()
     reload_release = threading.Event()

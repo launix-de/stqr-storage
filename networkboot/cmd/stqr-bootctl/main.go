@@ -204,6 +204,21 @@ func createIDWithQuota(ctx context.Context, c config, name string, id client.ID,
 	return id, err
 }
 func loadConfig(path string) (config, error) {
+	if path == "-" {
+		var c config
+		decoder := json.NewDecoder(io.LimitReader(os.Stdin, 65537))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&c); err != nil {
+			return c, err
+		}
+		if err := decoder.Decode(new(any)); err != io.EOF {
+			return c, errors.New("stdin credentials must contain exactly one JSON object")
+		}
+		if c.URI == "" || c.Username == "" || c.Password == "" {
+			return c, errors.New("uri, username and password required")
+		}
+		return c, nil
+	}
 	c, err := nbd.LoadConfig(path)
 	return config{URI: c.URL, Username: c.Username, Password: c.Password}, err
 }
@@ -474,6 +489,7 @@ Installation disk commands:
   nbd BUCKET                  Serve its disk on a private Unix socket (-socket).
 
 Session and login commands (used by the gateway and guest login):
+  clone-session-create ROOT_BUCKET | clone-session-delete USER_ID CLONE_ID IMAGE_ID
   boot-session-create ROOT_BUCKET | boot-session-delete USER_ID UPPER_ID LOWER_ID
   edit-session-create IMAGE | edit-session-delete USER_ID IMAGE_ID IMAGE_ID
   reuse-session-create IMAGE | user-home USER_ID | prepare-logins OUTPUT_JSON
@@ -526,7 +542,7 @@ native boot helpers. See networkboot/README.md for the complete workflow.
 		return json.NewEncoder(os.Stdout).Encode(home)
 	case "prepare-logins":
 		return prepareLogins(c, name)
-	case "boot-session-create", "boot-session-delete", "edit-session-create", "edit-session-delete":
+	case "boot-session-create", "boot-session-delete", "edit-session-create", "edit-session-delete", "clone-session-create", "clone-session-delete":
 		ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 		defer cancel()
 		return nativeCommand(ctx, c, cmd, args[1:], *size, *record, *imageName)

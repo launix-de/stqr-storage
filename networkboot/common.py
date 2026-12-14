@@ -22,6 +22,13 @@ CONFIG_HELP = '''Configuration (--config):
   Keep the JSON file private (chmod 600). See networkboot/config.example.json.
 '''
 
+GATEWAY_CONFIG_HELP = '''Configuration for a local gateway (--config):
+  Create networkboot/admin.json with mode 0700 and keep it on the gateway:
+    {"uri":"http://127.0.0.1:7419","username":"boot-admin","password":"..."}
+  The default file requires username and password. Its uri defaults to
+  http://127.0.0.1:7419. Connecting QEMU to a running gateway needs no file.
+'''
+
 def run(*args, **kwargs):
     return subprocess.run([str(a) for a in args], check=True, **kwargs)
 
@@ -153,7 +160,9 @@ def forget_preparation(config, bucket):
     preparation_record(config, bucket).unlink(missing_ok=True)
 
 def ctl(config, *args, capture=False, timeout=None):
-    result = run(BIN / 'stqr-bootctl', '--config', config, *args,
+    inline = isinstance(config, dict)
+    result = run(BIN / 'stqr-bootctl', '--config', '-' if inline else config, *args,
+                 input=json.dumps(config) if inline else None,
                  stdout=subprocess.PIPE if capture else None, text=True,
                  **({'timeout': timeout} if timeout is not None else {}))
     return result.stdout.strip() if capture else None
@@ -345,6 +354,8 @@ def extract(socket, work, kernel_version=None, config=None, no_pam=False):
         raise RuntimeError('Generated initramfs is missing the STQR boot script; image not published')
     if not any(p.endswith('/kstqr.ko') for p in contents):
         raise RuntimeError('Generated initramfs is missing the matching kstqr module; image not published')
+    if not any(re.search(r'/libcurve25519\.ko(?:\.(?:zst|xz|gz))?$', p) for p in contents):
+        raise RuntimeError('Generated initramfs is missing the kstqr curve25519 dependency; image not published')
     # Work on the disk itself only after the VM has disconnected. Replace disk
     # fstab entries for network root, while preserving the original for editing.
     guest(socket, 'sh', 'cp -p /etc/fstab /etc/fstab.stqr-original; printf "# STQR network root\\n" > /etc/fstab')

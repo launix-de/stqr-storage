@@ -26,14 +26,15 @@ import (
 // or discard accepted-prefix knowledge: this models a definite write failure,
 // separately from the outage test's unknown-outcome durability contract.
 type kernelWritebackFault struct {
-	deny        atomic.Bool
-	rejected    atomic.Uint64
-	connections atomic.Uint64
-	before      atomic.Uint64
-	unpin       kernelUnpinGate
-	ranges      kernelRangeGate
-	editRetry   kernelEditRetryFault
-	statfs      kernelStatfsGate
+	restartOnCAS atomic.Pointer[func()]
+	deny         atomic.Bool
+	rejected     atomic.Uint64
+	connections  atomic.Uint64
+	before       atomic.Uint64
+	unpin        kernelUnpinGate
+	ranges       kernelRangeGate
+	editRetry    kernelEditRetryFault
+	statfs       kernelStatfsGate
 }
 
 // kernelRangeGate holds the first selected leaf reply until another distinct
@@ -392,6 +393,7 @@ func (f *kernelWritebackFault) proxy(w http.ResponseWriter, r *http.Request, ups
 		defer peerWriter.Unlock()
 		return peer.WriteMessage(kind, raw)
 	}
+	var restartID atomic.Pointer[client.ID]
 	var held sync.WaitGroup
 	var writer sync.Mutex
 	write := func(kind int, raw []byte) error {
@@ -410,6 +412,14 @@ func (f *kernelWritebackFault) proxy(w http.ResponseWriter, r *http.Request, ups
 			kind, raw, err := peer.ReadMessage()
 			if err != nil {
 				return
+			}
+			if id := restartID.Load(); id != nil {
+				if m, e := client.DecodeMessage(raw); e == nil && m.Kind == client.Response && m.ID == *id {
+					if restart := f.restartOnCAS.Swap(nil); restart != nil {
+						(*restart)()
+						return
+					}
+				}
 			}
 			f.editRetry.holdFatalReply(raw)
 			if release := f.statfs.response(raw, connection); release != nil {
@@ -500,6 +510,11 @@ func (f *kernelWritebackFault) proxy(w http.ResponseWriter, r *http.Request, ups
 		kind, raw, err := downstream.ReadMessage()
 		if err != nil {
 			return
+		}
+		if f.restartOnCAS.Load() != nil {
+			if m, err := client.DecodeMessage(raw); err == nil && writebackMutation(m) {
+				restartID.CompareAndSwap(nil, &m.ID)
+			}
 		}
 		f.statfs.request(raw, connection)
 		if reject, disconnect := f.editRetry.request(raw); reject || disconnect {
