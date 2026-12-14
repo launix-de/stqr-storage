@@ -3,6 +3,7 @@ package volume
 
 import (
 	"bytes"
+	"hash/crc32"
 	"io"
 )
 
@@ -71,153 +72,211 @@ func (v *Volume) loadObject(k Key) (*object, error) {
 	return o, e
 }
 
-func (v *Volume) loadObjectAt(ptr uint64) (*object, error) {
-	var e error
-	head := make([]byte, 16)
-	if e = v.readBytes(head, ptr); e != nil {
-		return nil, e
-	}
-	n := diskOrder.Uint32(head)
-	if n < 16 || uint64(n) > v.sb.Identity.Size {
-		return nil, ErrCorrupt
-	}
-	if string(head[4:8]) == "OBJ3" {
-		if n != 36 {
-			return nil, ErrCorrupt
-		}
-		var b [36]byte
-		if err := v.readBytes(b[:], ptr); err != nil {
+// descriptorBytes borrows a contiguous immutable region for the duration
+// of the protected read. Only split records and active relocations need assembly.
+func (v *Volume) descriptorBytes(ptr uint64, size int) ([]byte, error) {
+	if !v.sb.Moving {
+		b, n, _, err := v.visibleRegion(ptr, size)
+		if err != nil {
 			return nil, err
+		}
+		if n == size && b != nil {
+			return b, nil
+		}
+	}
+	b := make([]byte, size)
+	if err := v.readBytes(b, ptr); err != nil {
+		return nil, err
+	}
+	return b, nil
+}
+
+// The checksum field is zero during encoding. Never clear it in a borrowed page.
+func validDescriptorCRC(b []byte, at int) bool {
+	crc := crc32.Update(checksum(b[:at]), crcTable, readViewZeros[:4])
+	return crc32.Update(crc, crcTable, b[at+4:]) == diskOrder.Uint32(b[at:])
+}
+
+func (v *Volume) loadObjectAt(ptr uint64) (*object, error) {
+	o := new(object)
+	info, err := v.decodeObjectAt(ptr, o)
+	if err != nil {
+		return nil, err
+	}
+	o.Info = info
+	return o, nil
+}
+
+// A nil destination validates the same descriptor and span chain for scans,
+// without building an object or retaining any mapped data.
+func (v *Volume) decodeObjectAt(ptr uint64, dst *object) (Info, error) {
+	size := v.sb.Identity.Size
+	if ptr < treeStart || ptr > size || size-ptr < 16 {
+		return Info{}, ErrCorrupt
+	}
+	head, err := v.descriptorBytes(ptr, 16)
+	if err != nil {
+		return Info{}, err
+	}
+	n := uint64(diskOrder.Uint32(head))
+	if n < 16 || n > size-ptr || n > uint64(^uint(0)>>1) {
+		return Info{}, ErrCorrupt
+	}
+	if dst != nil {
+		dst.Base = ptr
+		dst.Size = n
+	}
+	switch string(head[4:8]) {
+	case "OBJ3":
+		if n != 36 {
+			return Info{}, ErrCorrupt
+		}
+		b, err := v.descriptorBytes(ptr, 36)
+		if err != nil {
+			return Info{}, err
 		}
 		if checksum(b[:32]) != diskOrder.Uint32(b[32:]) {
-			return nil, ErrCorrupt
+			return Info{}, ErrCorrupt
 		}
-		length := diskOrder.Uint64(b[8:])
-		s := dataSpan{Length: length, Stored: length, Capacity: uint64(diskOrder.Uint32(b[24:])), Location: diskOrder.Uint64(b[16:]), CRC: diskOrder.Uint32(b[28:])}
-		if length == 0 || s.Capacity < length || s.Location < dataStart || s.Location > v.sb.Identity.Size || s.Capacity > v.sb.Identity.Size-s.Location {
-			return nil, ErrCorrupt
+		length, at, capacity := diskOrder.Uint64(b[8:]), diskOrder.Uint64(b[16:]), uint64(diskOrder.Uint32(b[24:]))
+		if length == 0 || length > capacity || at < dataStart || at > size || capacity > size-at {
+			return Info{}, ErrCorrupt
 		}
-		return &object{Base: ptr, Size: 36, Info: Info{Length: length}, Spans: []dataSpan{s}}, nil
+		if dst != nil {
+			dst.Spans = []dataSpan{{Length: length, Stored: length, Capacity: capacity, Location: at, CRC: diskOrder.Uint32(b[28:])}}
+		}
+		return Info{Length: length}, nil
+	case "OBJ4":
+		if n > 48 || uint64(diskOrder.Uint32(head[8:])) != n-16 {
+			return Info{}, ErrCorrupt
+		}
+		b, err := v.descriptorBytes(ptr, int(n))
+		if err != nil {
+			return Info{}, err
+		}
+		if !validDescriptorCRC(b, 12) {
+			return Info{}, ErrCorrupt
+		}
+		length := n - 16
+		if dst != nil {
+			dst.Inline = true
+			if length != 0 {
+				dst.Spans = []dataSpan{{Length: length, Stored: length, Capacity: length, Location: ptr + 16, CRC: checksum(b[16:])}}
+			}
+		}
+		return Info{Length: length}, nil
+	case "OBJ2":
+		if n < objectHeader {
+			return Info{}, ErrCorrupt
+		}
+	default:
+		return Info{}, ErrCorrupt
 	}
-	if string(head[4:8]) == "OBJ4" {
-		if n < 16 || n > 48 || diskOrder.Uint32(head[8:]) != n-16 {
-			return nil, ErrCorrupt
-		}
-		b := make([]byte, n)
-		if err := v.readBytes(b, ptr); err != nil {
-			return nil, err
-		}
-		stored := diskOrder.Uint32(b[12:])
-		diskOrder.PutUint32(b[12:], 0)
-		if checksum(b) != stored {
-			return nil, ErrCorrupt
-		}
-		length := uint64(n - 16)
-		o := &object{Base: ptr, Size: uint64(n), Info: Info{Length: length}, Inline: true}
-		if length != 0 {
-			o.Spans = []dataSpan{{Length: length, Stored: length, Capacity: length, Location: ptr + 16, CRC: checksum(b[16:])}}
-		}
-		return o, nil
-	}
-	if n < objectHeader || string(head[4:8]) != "OBJ2" {
-		return nil, ErrCorrupt
-	}
-	head = make([]byte, objectHeader)
-	if e = v.readBytes(head, ptr); e != nil {
-		return nil, e
+	head, err = v.descriptorBytes(ptr, objectHeader)
+	if err != nil {
+		return Info{}, err
 	}
 	count := uint64(diskOrder.Uint32(head[28:]))
 	segmented := head[25]&2 != 0
-	if segmented {
-		if n != objectHeader+24 {
-			return nil, ErrCorrupt
-		}
-	} else if uint64(n) != objectHeader+count*spanBytes {
-		return nil, ErrCorrupt
+	if head[24] != 0 || segmented && n != objectHeader+24 || !segmented && n != objectHeader+count*spanBytes {
+		return Info{}, ErrCorrupt
 	}
 	blocks := (count + listEntries - 1) / listEntries
-	transient := uint64(n) + count*256 + blocks*128 + 512
-	if v.metadataLease != nil {
-		if err := v.metadataLease.reserve(count*256 + blocks*32 + 512); err != nil {
-			return nil, err
+	transient := n
+	if dst != nil {
+		retained := count*256 + blocks*32 + 512
+		if v.metadataLease != nil {
+			if err := v.metadataLease.reserve(retained); err != nil {
+				return Info{}, err
+			}
+		} else {
+			transient += retained
 		}
-		transient = uint64(n) + blocks*96
 	}
 	credit, err := v.reserveControl(transient)
 	if err != nil {
-		return nil, err
+		return Info{}, err
 	}
 	if credit != nil {
 		defer credit.Release()
 	}
-	b := make([]byte, n)
-	if e = v.readBytes(b, ptr); e != nil {
-		return nil, e
+	b, err := v.descriptorBytes(ptr, int(n))
+	if err != nil {
+		return Info{}, err
 	}
-	stored := diskOrder.Uint32(b[32:])
-	diskOrder.PutUint32(b[32:], 0)
-	if checksum(b) != stored {
-		return nil, ErrCorrupt
+	if !validDescriptorCRC(b, 32) {
+		return Info{}, ErrCorrupt
 	}
-	o := &object{Base: ptr, Size: uint64(n), Info: Info{Length: diskOrder.Uint64(b[16:]), Deleted: b[25]&1 != 0}, importShadow: b[25]&4 != 0, Segmented: b[25]&2 != 0}
-	count = uint64(diskOrder.Uint32(b[28:]))
-	if b[24] != 0 {
-		return nil, ErrCorrupt
+	info := Info{Length: diskOrder.Uint64(b[16:]), Deleted: b[25]&1 != 0}
+	if dst != nil {
+		dst.importShadow = b[25]&4 != 0
+		dst.Segmented = segmented
 	}
-	if o.Segmented {
-		if n != objectHeader+24 {
-			return nil, ErrCorrupt
-		}
-		o.ListHead = diskOrder.Uint64(b[40:])
-		o.ListTail = diskOrder.Uint64(b[48:])
-		o.ListCount = diskOrder.Uint64(b[56:])
-		off := o.ListHead
-		seen := map[uint64]bool{}
-		for off != 0 {
-			if seen[off] || uint64(len(seen)) >= blocks {
-				return nil, ErrCorrupt
-			}
-			seen[off] = true
-			block := make([]byte, listBytes)
-			if e = v.readBytes(block, off); e != nil {
-				return nil, e
-			}
-			if string(block[:4]) != "SEG2" || checksum(block[:508]) != diskOrder.Uint32(block[508:]) {
-				return nil, ErrCorrupt
-			}
-			used := int(diskOrder.Uint16(block[16:]))
-			if used > listEntries || uint64(len(o.Spans))+uint64(used) > count {
-				return nil, ErrCorrupt
-			}
-			o.ListBlocks = append(o.ListBlocks, off)
-			for i := 0; i < used; i++ {
-				o.Spans = append(o.Spans, decodeSpan(block[32+i*spanBytes:]))
-			}
-			next := diskOrder.Uint64(block[8:])
-			if next == 0 && off != o.ListTail {
-				return nil, ErrCorrupt
-			}
-			off = next
-		}
-		if uint64(len(o.Spans)) != o.ListCount || count != o.ListCount {
-			return nil, ErrCorrupt
-		}
-	} else {
-		if uint64(n) != objectHeader+count*spanBytes {
-			return nil, ErrCorrupt
-		}
-		for i := uint64(0); i < count; i++ {
-			o.Spans = append(o.Spans, decodeSpan(b[objectHeader+i*spanBytes:]))
-		}
-	}
-	var last uint64
-	for _, x := range o.Spans {
-		if x.Length == 0 || x.Offset < last || x.Offset > o.Info.Length || x.Length > o.Info.Length-x.Offset || x.Location < dataStart || x.Capacity < x.Stored || x.Location > v.sb.Identity.Size || x.Capacity > v.sb.Identity.Size-x.Location {
-			return nil, ErrCorrupt
+	var last, seen uint64
+	consume := func(raw []byte) error {
+		x := decodeSpan(raw)
+		if x.Length == 0 || x.Offset < last || x.Offset > info.Length || x.Length > info.Length-x.Offset || x.Location < dataStart || x.Capacity < x.Stored || x.Location > size || x.Capacity > size-x.Location {
+			return ErrCorrupt
 		}
 		last = x.Offset + x.Length
+		seen++
+		if dst != nil {
+			dst.Spans = append(dst.Spans, x)
+		}
+		return nil
 	}
-	return o, nil
+	if !segmented {
+		for i := uint64(0); i < count; i++ {
+			if err := consume(b[objectHeader+i*spanBytes:]); err != nil {
+				return Info{}, err
+			}
+		}
+		return info, nil
+	}
+	off, tail, total := diskOrder.Uint64(b[40:]), diskOrder.Uint64(b[48:]), diskOrder.Uint64(b[56:])
+	if total != count {
+		return Info{}, ErrCorrupt
+	}
+	if dst != nil {
+		dst.ListHead = off
+		dst.ListTail = tail
+		dst.ListCount = total
+	}
+	// The count bounds the chain even if a corrupt link forms a cycle.
+	for off != 0 {
+		if blocks == 0 {
+			return Info{}, ErrCorrupt
+		}
+		blocks--
+		block, err := v.descriptorBytes(off, listBytes)
+		if err != nil {
+			return Info{}, err
+		}
+		if string(block[:4]) != "SEG2" || checksum(block[:508]) != diskOrder.Uint32(block[508:]) {
+			return Info{}, ErrCorrupt
+		}
+		used := int(diskOrder.Uint16(block[16:]))
+		if used > listEntries || seen+uint64(used) > count {
+			return Info{}, ErrCorrupt
+		}
+		if dst != nil {
+			dst.ListBlocks = append(dst.ListBlocks, off)
+		}
+		for i := 0; i < used; i++ {
+			if err := consume(block[32+i*spanBytes:]); err != nil {
+				return Info{}, err
+			}
+		}
+		next := diskOrder.Uint64(block[8:])
+		if next == 0 && off != tail {
+			return Info{}, ErrCorrupt
+		}
+		off = next
+	}
+	if seen != count {
+		return Info{}, ErrCorrupt
+	}
+	return info, nil
 }
 func (t *transaction) saveObject(k Key, o *object) error {
 	var foldedSpan *dataSpan

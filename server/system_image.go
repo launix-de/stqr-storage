@@ -77,12 +77,17 @@ func (s *Server) readSystemHead() (systemHead, error) {
 		return systemHead{}, err
 	}
 	defer h.Close()
-	raw, _, err := h.Get(systemHeadKey)
+	var head systemHead
+	err = withMetadataBytes(h, systemHeadKey, func(raw []byte) error {
+		if decodeControlRecord(raw, &head) != nil {
+			return volume.ErrCorrupt
+		}
+		return nil
+	})
 	if err != nil {
 		return systemHead{}, err
 	}
-	var head systemHead
-	if decodeControlRecord(raw, &head) != nil || head.Schema != 1 || head.Manifest == (volume.ObjectID{}) {
+	if head.Schema != 1 || head.Manifest == (volume.ObjectID{}) {
 		return systemHead{}, volume.ErrCorrupt
 	}
 	if _, err := head.Decision.MarshalBinary(); err != nil {
@@ -465,13 +470,7 @@ func (s *Server) putSystemContent(id volume.ObjectID, data []byte) error {
 	}
 	return s.metadataWrite(func(h *volume.Handle) error {
 		key := volume.Key{Bucket: systemBucket, Object: id}
-		existing, _, err := h.Get(key)
-		if err == nil {
-			if !bytes.Equal(existing, data) {
-				return volume.ErrCorrupt
-			}
-			return nil
-		}
+		err := checkMetadataBytes(h, key, data, volume.ErrCorrupt)
 		if !errors.Is(err, volume.ErrNotFound) {
 			return err
 		}
@@ -650,10 +649,15 @@ func (s *Server) publishSystemImage(ledger *controlLedger, decision client.Decis
 		return nil, err
 	}
 	err = s.metadataWrite(func(h *volume.Handle) error {
-		old, _, err := h.Get(systemHeadKey)
+		var previous systemHead
+		err := withMetadataBytes(h, systemHeadKey, func(old []byte) error {
+			if decodeControlRecord(old, &previous) != nil {
+				return volume.ErrCorrupt
+			}
+			return nil
+		})
 		if err == nil {
-			var previous systemHead
-			if decodeControlRecord(old, &previous) != nil || previous.Schema != 1 {
+			if previous.Schema != 1 {
 				return volume.ErrCorrupt
 			}
 			if previous.Decision == decision && previous.Manifest == root {

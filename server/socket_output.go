@@ -52,8 +52,10 @@ func (c *socketOutputConn) wait(ctx context.Context, payload int64, exact bool) 
 			return false, nil
 		}
 		need := charge
+		// A small send buffer can still take a prefix without blocking.
+		// The owned suffix is already covered by the reply reservation.
 		if exact && need > budget.capacity {
-			return false, nil
+			need = max(1, budget.capacity/2)
 		}
 		if !exact {
 			need = min(need, budget.capacity/2)

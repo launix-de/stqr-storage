@@ -68,11 +68,7 @@ func (s *Server) readStoredBlob(name string, dst any) error {
 		return e
 	}
 	defer h.Close()
-	b, _, e := h.Get(systemKey(name))
-	if e != nil {
-		return e
-	}
-	return json.Unmarshal(b, dst)
+	return withMetadataBytes(h, systemKey(name), func(b []byte) error { return json.Unmarshal(b, dst) })
 }
 
 // System writes grow only the regular admin file. No fixed maximum is imposed;

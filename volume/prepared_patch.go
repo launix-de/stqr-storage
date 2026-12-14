@@ -125,8 +125,10 @@ func (v *Volume) prepareRawPatch(k Key, op uint8, offset uint64, data, expected 
 		}
 		patch := &preparedPatch{pins: v.readPins, token: token, valid: valid, object: cloneObject(old)}
 		patch.object.InlineData, patch.object.Spans = payload, nil
-		patch.hash = fingerprint(op, k, offset, uint64(len(data)), opts, expected)
-		patch.hash.Write(data)
+		if opts.RequestID != (ID{}) {
+			patch.hash = fingerprint(op, k, offset, uint64(len(data)), opts, expected)
+			patch.hash.Write(data)
+		}
 		return patch, nil
 	}
 	if objectAliases(old) {
@@ -242,8 +244,10 @@ func (v *Volume) prepareRawPatch(k Key, op uint8, offset uint64, data, expected 
 	}
 	patch.pages = t.pages
 	patch.object = next
-	patch.hash = fingerprint(op, k, offset, uint64(len(data)), opts, expected)
-	patch.hash.Write(data)
+	if opts.RequestID != (ID{}) {
+		patch.hash = fingerprint(op, k, offset, uint64(len(data)), opts, expected)
+		patch.hash.Write(data)
+	}
 	success = true
 	return patch, nil
 }
