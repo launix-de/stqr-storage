@@ -279,6 +279,35 @@ int main(void)
 #else
 	(void)reads;
 #endif /* IDs borrowed, exact head guards retained. */
+#ifndef UNSAFE_GUARD_CONTROL
+	/* Compare the old owned-copy path with the actual overlay point lookup
+	 * against the same immutable directory, including negative bindings. */
+	size_t before = alloc_bytes;
+	unsigned guards = guarded_reads;
+	for (unsigned i = 0; i < 100; i++) {
+		struct ks_entry *copy;
+		size_t count;
+		assert(!ks_directory(&fs, &node, &copy, &count) && count == 512);
+		sq_free(copy);
+	}
+	size_t copied = alloc_bytes - before;
+	unsigned old_reads = guarded_reads - guards;
+	before = alloc_bytes;
+	guards = guarded_reads;
+	stqr_object_id child;
+	for (unsigned i = 0; i < 100; i++) {
+		if (i & 1)
+			assert(ov_lower_child(&fs, &node, "missing", &child) == -ENOENT);
+		else
+			assert(!ov_lower_child(&fs, &node, "name-000100", &child) && child.bytes[0] == 101);
+	}
+	printf("OVERLAY_LOOKUP bytes=%zu/%zu guards=%u/%u\n", copied, alloc_bytes - before,
+	       old_reads, guarded_reads - guards);
+	assert(alloc_bytes - before == 100 * 32 && old_reads == 100 && guarded_reads - guards == 100);
+	guard_error = -ENOENT;
+	assert(ov_lower_child(&fs, &node, "missing", &child) == -EIO);
+	guard_error = 0;
+#endif
 	struct ks_entry *out = NULL;
 	size_t count = 0;
 	assert(!ks_cache_directory_get(&fs, &node, &out, &count) && count == 512);
