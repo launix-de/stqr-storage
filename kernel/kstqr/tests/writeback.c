@@ -35,13 +35,15 @@ static struct counters counters(void) {
         if(!child){execl("/bin/busybox","wget","-q","-O","/run/stqr-bench-io.json",address,NULL);_exit(127);}
         CHECK(waitpid(child,&status,0)==child&&WIFEXITED(status)&&!WEXITSTATUS(status));
         f=fopen("/run/stqr-bench-io.json","r");CHECK(f);size_t n=fread(json,1,sizeof(json)-1,f);json[n]=0;CHECK(!fclose(f));
+        CHECK(strstr(json,"\"sync_ops\":"));
         c.backend_syncs=field(json,"\"sync_ops\":");c.backend_bytes=field(json,"\"write_bytes\":");
     }
     return c;
 }
-static void report(const char *test,int rep,double start,double units,const char *unit,struct counters a) {
+static unsigned long long report(const char *test,int rep,double start,double units,const char *unit,struct counters a) {
     double elapsed=now()-start; struct counters b=counters();
     printf("KSTQR_WRITE_BENCH {\"test\":\"%s\",\"rep\":%d,\"seconds\":%.9f,\"rate\":%.3f,\"unit\":\"%s\",\"cas\":%llu,\"batches\":%llu,\"folios\":%llu,\"snapshot_ns\":%llu,\"prepare_ns\":%llu,\"publish_ns\":%llu,\"retries\":%llu,\"backend_syncs\":%llu,\"backend_bytes\":%llu}\n",test,rep,elapsed,units/elapsed,unit,b.cas-a.cas,b.batches-a.batches,b.folios-a.folios,b.snapshot-a.snapshot,b.prepare-a.prepare,b.publish-a.publish,b.retries-a.retries,b.backend_syncs-a.backend_syncs,b.backend_bytes-a.backend_bytes);
+    return b.backend_syncs-a.backend_syncs;
 }
 static int newfile(const char *name,int rep,size_t size) {
     char path[128]; snprintf(path,sizeof(path),"/mnt/wb-%s-%d",name,rep);
@@ -50,9 +52,49 @@ static int newfile(const char *name,int rep,size_t size) {
 static void verify(int fd,const char *expected,size_t size) {
     char *copy=malloc(size); CHECK(copy); CHECK(pread(fd,copy,size,0)==(ssize_t)size); CHECK(!memcmp(copy,expected,size)); free(copy);
 }
+/* Each pass uses a fresh directory. Include serial close and a burst of
+ * independently open files, with identical data and fsync placement. */
+static void small_files(int rep, int width, int durable, size_t size) {
+    char dir[96],path[128],data[4096];
+    int fd[16];
+    char test[48];
+    snprintf(test,sizeof(test),"%s_%s_%zu",width==1?"serial":"burst",durable?"fsync":"close",size);
+    snprintf(dir,sizeof(dir),"/mnt/%s-%d",test,rep);
+    CHECK(!mkdir(dir,0700));
+    struct counters c=counters();
+    double start=now();
+    for(int base=0;base<48;base+=width) {
+        for(int i=0;i<width;i++) {
+            snprintf(path,sizeof(path),"%s/%d",dir,base+i);
+            fd[i]=open(path,O_CREAT|O_EXCL|O_WRONLY,0600); CHECK(fd[i]>=0);
+            memset(data,base+i+1,size);
+            CHECK(write(fd[i],data,size)==(ssize_t)size);
+        }
+        for(int i=0;i<width;i++) {
+            if(durable) CHECK(!fsync(fd[i]));
+            CHECK(!close(fd[i]));
+        }
+    }
+    unsigned long long syncs=report(test,rep,start,48,"files/s",c);
+    /* The isolated benchmark server has no other writers. Ordinary close
+     * publishes bytes but must never request a persistence barrier. */
+    if(endpoint) CHECK(durable ? syncs>0 : syncs==0);
+    for(int i=0;i<48;i++) {
+        snprintf(path,sizeof(path),"%s/%d",dir,i);
+        int check=open(path,O_RDONLY); CHECK(check>=0);
+        memset(data,i+1,size);
+        verify(check,data,size); CHECK(!close(check));
+    }
+}
 static void benchmark(void) {
     const size_t length=1U<<20; char *source=malloc(length); CHECK(source); memset(source,'D',length);
     for(int rep=0;rep<3;rep++) {
+        for(size_t size=512;size<=4096;size*=8) {
+            small_files(rep,1,0,size);
+            small_files(rep,1,1,size);
+            small_files(rep,16,0,size);
+            small_files(rep,16,1,size);
+        }
         /* Normal create/write/read/close/reopen is a visibility workload. Keep
          * its physical Sync delta separate from the subsequent explicit fsync. */
         struct counters c=counters();double start=now();

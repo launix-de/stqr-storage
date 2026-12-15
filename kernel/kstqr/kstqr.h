@@ -103,6 +103,7 @@ struct ks_fs {
 	struct super_block *sb;
 	spinlock_t inode_lock;
 	struct list_head inodes;
+	struct list_head small_writes; /* open file groups, protected by inode_lock */
 	struct work_struct invalidation_work;
 	struct ks_invalidation_queue invalidations;
 	u64 invalidation_generation;

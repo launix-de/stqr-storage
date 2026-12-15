@@ -857,6 +857,28 @@ out:
 	}
 	return total ? total : err;
 }
+struct ks_file_reference {
+	struct ks_fs *fs;
+	struct list_head small_write;
+	struct inode *inode;
+	stqr_object_id id;
+	bool retained;
+	unsigned users;
+};
+/* Only open groups with a successful small buffered write are candidates.
+ * No extra reference survives the final release. The group is pinned by
+ * the submitting file until its write completes. */
+static void ks_note_small_write(struct file *file)
+{
+	struct ks_file_reference *ref = file->private_data;
+	struct ks_fs *f = ref->fs;
+
+	spin_lock(&f->inode_lock);
+	if (list_empty(&ref->small_write))
+		list_add_tail(&ref->small_write, &f->small_writes);
+	spin_unlock(&f->inode_lock);
+}
+
 /* Ordinary writes dirty Linux folios; completion does not wait for object
  * publication. Copy sources before taking inode/folio locks: the source may
  * itself fault a kstqr mapping, including this file. Keep staging bounded for
@@ -922,6 +944,9 @@ static ssize_t ks_write_iter_sync(struct kiocb *iocb, struct iov_iter *from)
 		}
 	}
 	sq_free(buffer);
+	if (total && !(iocb->ki_flags & (IOCB_DSYNC | IOCB_SYNC)) &&
+	    i_size_read(inode) <= PAGE_SIZE)
+		ks_note_small_write(iocb->ki_filp);
 	return total ? generic_write_sync(iocb, total) : err;
 }
 
@@ -1540,10 +1565,50 @@ static int ks_mmap(struct file *file, struct vm_area_struct *vma)
 		vma->vm_ops = &ks_vm_ops;
 	return err;
 }
+/* Let independent small writes share an explicit checkpoint. Ordinary
+ * close only publishes its own mapping. WB_SYNC_NONE leaves the normal
+ * FIFO, retry and errseq paths intact. Never wait for another file's
+ * checkpoint or consume its errors. */
+static void ks_start_small_writes(struct file *file)
+{
+	struct ks_file_reference *ref = file->private_data;
+	struct inode *pending[15]; /* Up to 16 files including the caller. */
+	unsigned int count = 0;
+	struct ks_fs *f;
+
+	if (!ref || !(file->f_mode & FMODE_WRITE))
+		return;
+	f = ref->fs;
+	spin_lock(&f->inode_lock);
+	if (!list_empty(&ref->small_write)) {
+		list_del_init(&ref->small_write);
+		while (count < ARRAY_SIZE(pending) && !list_empty(&f->small_writes)) {
+			struct ks_file_reference *other =
+				list_first_entry(&f->small_writes, struct ks_file_reference, small_write);
+			list_del_init(&other->small_write);
+			pending[count++] = igrab(other->inode);
+		}
+	}
+	spin_unlock(&f->inode_lock);
+
+	for (unsigned int j = 0; j < count; j++) {
+		struct inode *i = pending[j];
+		if (!i)
+			continue;
+		if (i_size_read(i) <= PAGE_SIZE && mapping_tagged(i->i_mapping, PAGECACHE_TAG_DIRTY)) {
+			int err = filemap_flush(i->i_mapping);
+			if (err)
+				mapping_set_error(i->i_mapping, err);
+		}
+		iput(i);
+	}
+}
 static int ks_fsync(struct file *file, loff_t start, loff_t end, int datasync)
 {
+	int err;
 	(void)datasync;
-	int err = file_write_and_wait_range(file, start, end);
+	ks_start_small_writes(file);
+	err = file_write_and_wait_range(file, start, end);
 	return err ? err : ks_checkpoint(file_inode(file)->i_sb->s_fs_info);
 }
 /* VFS propagates flush errors from close(), including dup-close. The final
@@ -1555,12 +1620,6 @@ static int ks_flush_file(struct file *file, fl_owner_t owner)
     (void)owner;
     return file_write_and_wait_range(file, 0, LLONG_MAX);
 }
-struct ks_file_reference {
-	struct ks_fs *fs;
-	stqr_object_id id;
-	bool retained;
-	unsigned users;
-};
 static void ks_put_reference(struct inode *inode, struct ks_file_reference *ref, bool retain)
 {
 	struct ks_inode *ki = KS_I(inode);
@@ -1569,6 +1628,9 @@ static void ks_put_reference(struct inode *inode, struct ks_file_reference *ref,
 	ref->retained |= retain;
 	last = --ref->users == 0;
 	if (last) {
+		spin_lock(&ref->fs->inode_lock);
+		list_del_init(&ref->small_write);
+		spin_unlock(&ref->fs->inode_lock);
 		if (ref->retained)
 			ks_orphan_mark_retained(inode->i_sb->s_fs_info, ki->id);
 		WARN_ON_ONCE(ki->reference != ref);
@@ -1629,6 +1691,8 @@ static int ks_open_file(struct inode *inode, struct file *file)
 			goto unlock;
 		}
 		ref->fs = f;
+		ref->inode = inode;
+		INIT_LIST_HEAD(&ref->small_write);
 		ref->id = id;
 		ref->users = 1;
 		ki->reference = ref;
@@ -2195,6 +2259,7 @@ static int ks_fill_super(struct super_block *sb, struct fs_context *fc)
 	spin_lock_init(&f->orphan_wait_lock);
 	hash_init(f->orphan_waiting);
 	INIT_LIST_HEAD(&f->inodes);
+	INIT_LIST_HEAD(&f->small_writes);
 	INIT_WORK(&f->invalidation_work, ks_invalidation_worker);
 	INIT_DELAYED_WORK(&f->orphan_work, ks_orphan_worker);
 	f->sb = sb;
