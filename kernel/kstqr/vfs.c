@@ -316,7 +316,7 @@ static int ks_revalidate_common(struct inode *parent, const struct qstr *name, s
 		if (d->d_fsdata)
 			binding = ((struct ks_dentry *)d->d_fsdata)->overlay;
 		spin_unlock(&d->d_lock);
-		if (overlay_proof_current(f, &binding))
+		if (!(flags & LOOKUP_REVAL) && overlay_proof_current(f, &binding))
 			return ks_refresh_binding(d);
 		/* A stale proof requires a fresh name check, not invalidation of an
 		 * unchanged directory alias. Spliced aliases can retain the old proof. */
@@ -341,7 +341,7 @@ static int ks_revalidate_common(struct inode *parent, const struct qstr *name, s
 	if (proof)
 		parent_proof = proof->parent_proof;
 	spin_unlock(&d->d_lock);
-	if (!proof || !ks_cache_proof(f, KS_I(parent)->id, &cached_proof) ||
+	if ((flags & LOOKUP_REVAL) || !proof || !ks_cache_proof(f, KS_I(parent)->id, &cached_proof) ||
 	    memcmp(&cached_proof, &parent_proof, sizeof(cached_proof))) {
 		struct ks_snapshot s = {0};
 		stqr_object_id child_id;
@@ -1707,8 +1707,12 @@ static int ks_open_file(struct inode *inode, struct file *file)
 	 * positive inode after the check has accepted its cached bytes. */
 	if (!err && !ks_plain_attrs_current(inode)) {
 		err = ks_snapshot(f, id, &snapshot);
-		if (!err && (snapshot.node.removed || !snapshot.node.links))
-			err = -ENOENT;
+		/* Rename can replace the selected inode between path lookup and
+		 * open. The old inode is gone, but the name may still exist.
+		 * Ask VFS to retry the path with LOOKUP_REVAL before reporting
+		 * absence. No file operation has been published at this point. */
+		if (err == -ENOENT || (!err && (snapshot.node.removed || !snapshot.node.links)))
+			err = -ESTALE;
 	}
 	ks_snapshot_free(&snapshot);
 	if (err)
