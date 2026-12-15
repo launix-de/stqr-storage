@@ -329,7 +329,8 @@ bool ks_cache_proof(struct ks_fs *f, stqr_object_id id, stqr_proof *proof)
 		return false;
 	mutex_lock(&c->lock);
 	e = find(c, id);
-	if (c->available && e && e->valid && e->size >= 4 && !memcmp(e->raw, "STFS", 4)) {
+	if (c->available && e && e->valid && e->ready && e->size >= 4 && !memcmp(e->raw, "STFS", 4)) {
+		list_move_tail(&e->lru, &c->lru);
 		proof->subscription = e->subscription;
 		proof->cursor = e->cursor;
 		found = true;
