@@ -34,6 +34,11 @@ func (b *Bucket) copyToChecked(ctx context.Context, p principal, id volume.Objec
 	return info, n, err
 }
 func (b *Bucket) mutate(ctx context.Context, p principal, id volume.ObjectID, opcode uint16, offset, length uint64, src io.Reader, expected []byte, opt volume.Options) (volume.Result, error) {
+	// A metadata preview only borrows data volumes. Reject before staging
+	// payloads, authorizing a deleting bucket or recalling live SHARE grants.
+	if b.server != nil && b.server.metadataPreview {
+		return volume.Result{}, fail(503, "metadata preview cannot mutate user objects")
+	}
 	if src != nil && !localMutationSource(src) && (opcode == 0x0102 || opcode == 0x0103 || opcode == 0x0104 || opcode == 0x0108) {
 		permission := BucketWrite
 		if opcode == 0x0104 {
@@ -71,6 +76,32 @@ func (b *Bucket) mutate(ctx context.Context, p principal, id volume.ObjectID, op
 		}
 		opt = opt.WithPayloadReservation(payload)
 		src = &reservedObjectSource{io.NewSectionReader(payload, 0, int64(length))}
+	}
+	// Materializing an inherited preimage leaves its logical value unchanged.
+	// Recalling a sibling here could deadlock two concurrent handbacks.
+	if b.server != nil && !(p.cowInternal && opcode == cowRestoreOpcode) && ctx.Value(shareWritebackKey{}) != (volume.Key{Bucket: b.ID(), Object: id}) {
+		if !p.cowInternal {
+			permission := BucketWrite
+			if opcode == 0x104 {
+				permission = BucketAppend
+			}
+			if opcode == 0x106 {
+				permission = BucketDelete
+			}
+			if _, err := b.authorize(p, permission); err != nil {
+				return volume.Result{}, err
+			}
+			if mutationComparesContent(opcode, opt) {
+				if _, err := b.authorize(p, BucketRead); err != nil {
+					return volume.Result{}, err
+				}
+			}
+		}
+		key := volume.Key{Bucket: b.ID(), Object: id}
+		if err := b.server.objectSubscriptions.recallShares(ctx, key, true, true); err != nil {
+			return volume.Result{}, err
+		}
+		defer b.server.objectSubscriptions.endMutation(key)
 	}
 	result, err := b.mutateUnmetered(ctx, p, id, opcode, offset, length, src, expected, opt)
 	if err == nil && (opcode == 0x0102 || opcode == 0x0103 || opcode == 0x0104 || opcode == 0x0108) {

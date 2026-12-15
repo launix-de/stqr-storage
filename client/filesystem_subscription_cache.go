@@ -16,8 +16,9 @@ import (
 // Payload range reads keep the streaming/range path rather than populating a
 // second whole-file cache beside the kernel page cache.
 type SubscriptionStore struct {
-	accepted bool
-	deferred bool
+	useShares bool
+	accepted  bool
+	deferred  bool
 
 	client          *Client
 	life            context.Context
@@ -149,7 +150,13 @@ func (c *SubscriptionStore) load(ctx context.Context, id ObjectID) ([]byte, Obje
 		return nil, ObjectInfo{}, err
 	}
 	defer release()
-	sub, err := c.client.Subscribe(ctx, id, SubscribeOptions{})
+	var sub *Subscription
+	if c.useShares {
+		sub, err = c.client.subscribe(ctx, id, SubscribeOptions{}, ObjectShare, false)
+	}
+	if !c.useShares || errors.Is(err, ErrNotImplemented) {
+		sub, err = c.client.Subscribe(ctx, id, SubscribeOptions{})
+	}
 	if err != nil {
 		if errors.Is(err, ErrFull) || errors.Is(err, ErrNotImplemented) || errors.Is(err, ErrRange) {
 			return c.client.Get(ctx, id)
