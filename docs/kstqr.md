@@ -216,11 +216,17 @@ fsync calls can therefore still limit sustained throughput. Automatic server
 mtime/ctime are assigned during publication, as for existing mmap writeback;
 explicit timestamp changes are ordered after prior local data publication.
 
-Ordinary reads validate their inode through a live object subscription. Inode
-snapshots are retained in a bounded LRU: 8 MiB for snapshots and their entry descriptors, with at most 2048
-entries per mount (the current server subscription ceiling). Configure it with
-`--metadata-cache-bytes N` or `-o metadata_cache_bytes=N`; zero disables it and
-the maximum is 64 MiB. Warm positive and negative dentries reuse their lookup
+Ordinary reads validate their inode through a live object subscription. The
+metadata cache starts at 8 MiB per bucket. Every half second it can double
+when at least seven eighths full with eight or more misses and at least a
+quarter of RAM available. Growth stops at 1/32 of RAM, clamped to 8–64 MiB.
+Below one eighth available RAM the target halves down to 1 MiB. An eviction
+worker retires up to 32 subscriptions per batch. A fixed budget supplied
+with `--metadata-cache-bytes N` or `-o metadata_cache_bytes=N` bypasses
+adaptation. Zero disables caching and the largest fixed budget is 128 MiB.
+Upper and lower overlay buckets have separate caches.
+
+Warm positive and negative dentries reuse their lookup
 only while the parent subscription ID and stream cursor match; positive dentries also require
 a current subscribed child. There is no metadata TTL. Pending namespace intents
 are resolved through the existing recovery path and cannot prove cached lookups.
@@ -256,12 +262,21 @@ an uncacheable inode) retain the previous limitation: a long-lived mapping may
 remain stale until another operation revalidates it. This is not distributed
 shared memory; coordinate writable mappings across mounts externally.
 
-Read-ahead fills contiguous windows up to 1 MiB from one inode snapshot instead
-of issuing a metadata/index read for every 4-KiB page. Already cached file pages
-are reused. Normal reads do not persist atime. `/proc/self/mountstats` includes
-per-mount cache hit/miss, native GET/range/CAS and read-ahead-window counters.
-The native counters count logical calls before reconnect retries; subscription
-traffic is represented by cache misses rather than added to the native counters.
+Read-ahead fills contiguous windows up to 1 MiB from one inode snapshot.
+Linux tracks sequential buffered consumption. Mapped reads retain the large
+window when starting at offset zero or continuing within or adjacent to the
+last window. A first fault elsewhere starts at 32 KiB and a distant fault
+requests a single page. Low available memory reduces the normal read-ahead
+ceiling to 64 KiB. Explicit sequential and random hints retain Linux handling.
+The read workqueue uses a concurrency limit of eight active jobs. Payload
+buffers are allocated when a worker starts. Normal reads do not persist atime.
+
+`/proc/self/mountstats` reports hits, misses, native GET/range/CAS calls and
+read windows. The `stqr_cache` line reports the current budget, charged bytes
+and subscription attempts. These count logical calls before transport retries.
+See the [two-mount comparison](../benchmarks/2026-12-15-kstqr-cache/README.md)
+for the workload, results and random mmap latency trade-off.
+
 Writeback batch/page/byte/error counters and cumulative nanosecond timings split
 native writes into inode snapshot, data/index preparation (including their RPCs)
 and inode publication. These are elapsed phase times, not CPU samples; concurrent

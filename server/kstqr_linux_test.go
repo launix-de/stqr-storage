@@ -38,7 +38,7 @@ func TestKSTQRVirtualMachine(t *testing.T) {
 	// Focused scripts replace the same init section; combining them cannot
 	// represent a valid test and must fail before starting a guest.
 	selectedMode := ""
-	for _, mode := range []string{"DAMAGED", "ENCRYPTED", "EDIT_RETRY", "PLAIN_BIND", "CACHE_NEGATIVE", "POSTRESTART_PIN", "ASYNC_UNPIN", "SHARED_PINS", "CACHE_REOPEN", "DIRECTORY_CACHE", "BENCHMARK", "WRITE_BENCHMARK", "READ_WINDOW", "LOOP", "RESTART_ONLY", "OVERLAY", "OVERLAY_PROOF", "OUTAGE", "CACHE_RETENTION", "REFERENCE_LIMIT"} {
+	for _, mode := range []string{"ADAPTIVE", "DAMAGED", "ENCRYPTED", "EDIT_RETRY", "PLAIN_BIND", "CACHE_NEGATIVE", "POSTRESTART_PIN", "ASYNC_UNPIN", "SHARED_PINS", "CACHE_REOPEN", "DIRECTORY_CACHE", "BENCHMARK", "WRITE_BENCHMARK", "READ_WINDOW", "LOOP", "RESTART_ONLY", "OVERLAY", "OVERLAY_PROOF", "OUTAGE", "CACHE_RETENTION", "REFERENCE_LIMIT"} {
 		if os.Getenv("STQR_KERNEL_"+mode) == "1" {
 			if selectedMode != "" {
 				t.Fatalf("incompatible kernel fixture modes %s and %s; run them separately", selectedMode, mode)
@@ -103,8 +103,11 @@ func TestKSTQRVirtualMachine(t *testing.T) {
 		module = filepath.Join(root, "kstqr.ko")
 	}
 	copyFile(module, "kstqr.ko", 0600)
-	if dependency := os.Getenv("STQR_KERNEL_PRELOAD_MODULE"); dependency != "" {
-		copyFile(dependency, "preload.ko", 0600)
+	var preload strings.Builder
+	for i, dependency := range filepath.SplitList(os.Getenv("STQR_KERNEL_PRELOAD_MODULE")) {
+		name := fmt.Sprintf("preload%d.ko", i)
+		copyFile(dependency, name, 0600)
+		fmt.Fprintf(&preload, "insmod /%s\n", name)
 	}
 	run("cc", "-static", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-o", filepath.Join(initrdRoot, "mount.kstqr"), filepath.Join(root, "mount.c"))
 	run("cc", "-static", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-o", filepath.Join(initrdRoot, "smoke"), filepath.Join(root, "tests/smoke.c"))
@@ -127,6 +130,10 @@ func TestKSTQRVirtualMachine(t *testing.T) {
 	run("cc", "-static", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-o", filepath.Join(initrdRoot, "crash-reconnect"), filepath.Join(root, "tests/crash_reconnect.c"))
 	run("cc", "-static", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-o", filepath.Join(initrdRoot, "mmap-test"), filepath.Join(root, "tests/mmap.c"), "-lsqlite3", "-lm", "-ldl", "-lpthread")
 	s := testServer(t)
+	adaptive := os.Getenv("STQR_KERNEL_ADAPTIVE") == "1"
+	if adaptive {
+		run("cc", "-static", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-o", filepath.Join(initrdRoot, "adaptive"), filepath.Join(root, "tests/adaptive.c"))
+	}
 	addTestVolume(t, s, "kernel-vm", "hdd", 192<<20)
 	b, _ := createProtocolBucket(t, s, "kernel-vm")
 	empty, _ := createProtocolBucket(t, s, "kernel-empty")
@@ -142,10 +149,17 @@ func TestKSTQRVirtualMachine(t *testing.T) {
 	}
 	admin := s.cfg.Auth.BootstrapAdmin
 	handler := s.Handler()
-	var current atomic.Pointer[Server]
-	current.Store(s)
+	current := s
 	checkpointImages := map[string][]byte{}
 	var checkpointMu sync.Mutex
+	// A real restart closes the listener. This fixture keeps its HTTP
+	// listener alive, so keep new handshakes off the closed server while
+	// restoring the checkpoint. Never hold the gate for a live WebSocket.
+	activeServer := func() *Server {
+		checkpointMu.Lock()
+		defer checkpointMu.Unlock()
+		return current
+	}
 	var subscriptionFS *client.Filesystem
 	var onlineObjects []client.ObjectID
 	var onlineGet func(context.Context, client.ObjectID) error
@@ -155,7 +169,7 @@ func TestKSTQRVirtualMachine(t *testing.T) {
 	var overlayProofClient atomic.Pointer[client.Client]
 	writebackFault := &kernelWritebackFault{}
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		current.Load().Handler().ServeHTTP(w, r)
+		activeServer().Handler().ServeHTTP(w, r)
 	}))
 	defer upstream.Close()
 	host := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -505,7 +519,7 @@ func TestKSTQRVirtualMachine(t *testing.T) {
 				return
 			}
 			t.Cleanup(func() { restarted.Close() })
-			current.Store(restarted)
+			current = restarted
 			w.WriteHeader(200)
 			return
 		}
@@ -612,7 +626,7 @@ func TestKSTQRVirtualMachine(t *testing.T) {
 			}
 			return
 		}
-		current.Load().Handler().ServeHTTP(w, r)
+		activeServer().Handler().ServeHTTP(w, r)
 	}))
 	defer host.Close()
 	conn, err := client.Dial(ctx, host.URL, admin.Username, admin.Password, client.ID(b.ID()), "fs")
@@ -856,7 +870,18 @@ func TestKSTQRVirtualMachine(t *testing.T) {
 		}
 	}
 	subscriptionFS = fs
-	readBenchmark := os.Getenv("STQR_KERNEL_BENCHMARK") == "1"
+	if adaptive {
+		for i := 0; i < 160; i++ {
+			node, err := fs.Create(ctx, client.FilesystemRootID(), fmt.Sprintf("meta-%03d", i), 0644, 0, 0, false)
+			if err != nil {
+				t.Fatal(i, err)
+			}
+			if err = fs.SetXattr(ctx, node.ID, "user.payload", bytes.Repeat([]byte{byte(i)}, 61440), 0); err != nil {
+				t.Fatal(i, err)
+			}
+		}
+	}
+	readBenchmark := os.Getenv("STQR_KERNEL_BENCHMARK") == "1" || adaptive
 	writeBenchmark := os.Getenv("STQR_KERNEL_WRITE_BENCHMARK") == "1"
 	benchmark := readBenchmark || writeBenchmark
 	if readBenchmark {
@@ -1107,6 +1132,8 @@ insmod /kstqr.ko
 for attempt in 1 2 3 4; do
   if /mount.kstqr --uri @@URL@@ --bucket @@CORRUPT@@ --credentials /credentials /mnt; then exit 1; fi
 done
+# The runner may use umask 077. Keep this negative fixture world-readable.
+chmod 0644 /insecure-credentials
 if /mount.kstqr --uri @@URL@@ --bucket @@BUCKET@@ --credentials /insecure-credentials /mnt; then exit 1; fi
 if /mount.kstqr --uri @@URL@@ --bucket @@BUCKET@@ --credentials /wrong-credentials /mnt; then exit 1; fi
 /mount.kstqr --uri @@URL@@ --bucket @@BUCKET@@ --credentials /readonly-credentials --readonly /readonly
@@ -1179,6 +1206,38 @@ cat /proc/self/mountstats
 umount /readonly
 rmmod kstqr
 `
+		if adaptive {
+			script = strings.NewReplacer("@@URL@@", endpoint, "@@BUCKET@@", client.ID(b.ID()).String()).Replace(`
+mountbase() {
+ /mount.kstqr --uri @@URL@@ --bucket @@BUCKET@@ --credentials /readonly-credentials --readonly "$@"
+}
+for budget in 0 8388608 33554432 67108864 134217728 auto; do
+ echo KSTQR_METADATA "$budget"
+ for dir in /mnt /other; do
+  if [ "$budget" = auto ]; then mountbase "$dir"; else mountbase --metadata-cache-bytes "$budget" "$dir"; fi
+ done
+ /adaptive metadata
+ cat /proc/self/mountstats
+ if [ "$budget" = auto ]; then
+  /mount.kstqr --uri @@URL@@ --bucket @@BUCKET@@ --credentials /credentials --metadata-cache-bytes 0 /fresh
+  /adaptive pressure
+  umount /fresh
+ fi
+ umount /mnt
+ umount /other
+done
+for mode in sequential sparse random mmap mmap-sequential; do
+ for rep in 1 2 3; do
+  mountbase /mnt
+  /adaptive "$mode"
+  cat /proc/self/mountstats
+  umount /mnt
+ done
+done
+echo KSTQR_ADAPTIVE_PASS
+rmmod kstqr
+`)
+		}
 		if writeBenchmark {
 			script = `/mount.kstqr --uri ` + endpoint + ` --bucket ` + client.ID(b.ID()).String() + ` --credentials /credentials /mnt
 /writeback benchmark ` + endpoint + `
@@ -1883,8 +1942,13 @@ poweroff -f
 	// raw object tests and other fixture buckets retain hexadecimal IDs.
 	init = strings.ReplaceAll(init, "--bucket "+b.ID().String()+" ", "--bucket kernel-vm ")
 	init = strings.ReplaceAll(init, "--readonly-bucket "+b.ID().String()+" ", "--readonly-bucket kernel-vm ")
-	if os.Getenv("STQR_KERNEL_PRELOAD_MODULE") != "" {
-		init = strings.Replace(init, "insmod /kstqr.ko\n", "insmod /preload.ko\ninsmod /kstqr.ko\n", 1)
+	// Some hosted CPUs report these two boot advisories before /init even
+	// runs. Keep them in the serial log. Every kernel WARN, including any
+	// after module loading, must still fail the test.
+	const bootFilter = `awk '/kstqr: loading/{loaded=1} !loaded && /^\[ *[0-9.]+\] (RETBleed: WARNING: Spectre v2 mitigation leaves CPU vulnerable to RETBleed attacks, data leaks possible!|Speculative Return Stack Overflow: WARNING: See https:\/\/kernel[.]org\/doc\/html\/latest\/admin-guide\/hw-vuln\/srso[.]html for mitigation options[.])$/ {next} {print}'`
+	init = strings.ReplaceAll(init, "if dmesg | grep -E", "if dmesg | "+bootFilter+" | grep -E")
+	if preload.Len() > 0 {
+		init = strings.Replace(init, "insmod /kstqr.ko\n", preload.String()+"insmod /kstqr.ko\n", 1)
 	}
 	if err = os.WriteFile(filepath.Join(initrdRoot, "init"), []byte(init), 0755); err != nil {
 		t.Fatal(err)
@@ -2218,9 +2282,12 @@ poweroff -f
 		return
 	}
 
+	if adaptive && !strings.Contains(string(output), "KSTQR_ADAPTIVE_PASS") {
+		t.Fatal("missing adaptive benchmark result")
+	}
 	if benchmark {
 		for _, line := range strings.Split(string(output), "\n") {
-			if strings.Contains(line, "KSTQR_BENCH ") || strings.Contains(line, "KSTQR_WRITE_BENCH ") || strings.Contains(line, "stqr: cache_hits=") {
+			if adaptive && (strings.Contains(line, "KSTQR_") || strings.Contains(line, "stqr_cache:")) || strings.Contains(line, "KSTQR_BENCH ") || strings.Contains(line, "KSTQR_WRITE_BENCH ") || strings.Contains(line, "stqr: cache_hits=") {
 				t.Log(strings.TrimSpace(line))
 			}
 		}

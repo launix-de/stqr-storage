@@ -25,7 +25,10 @@
 #define inode_state_read_once(inode) READ_ONCE((inode)->i_state)
 #endif
 #include <linux/xattr.h>
+#include "adaptive.h"
 #include <net/net_namespace.h>
+#define KS_READ_BYTES (1U << 20)
+#define KS_READ_FOLIOS (KS_READ_BYTES / PAGE_SIZE)
 #define KS_MAGIC 0x53545152
 struct ks_context {
 	char *url, *username, *password;
@@ -34,7 +37,7 @@ struct ks_context {
 	char *whitelist, *device;
 	struct file *boot_lifetime;
 	unsigned timeout, cache_bytes;
-	bool create, readonly, bd, log_format;
+	bool create, readonly, bd, log_format, cache_fixed;
 };
 static const struct inode_operations ks_dir_ops, ks_file_ops, ks_symlink_ops;
 static const struct xattr_handler *const ks_xattrs[];
@@ -316,7 +319,7 @@ static int ks_revalidate_common(struct inode *parent, const struct qstr *name, s
 		if (d->d_fsdata)
 			binding = ((struct ks_dentry *)d->d_fsdata)->overlay;
 		spin_unlock(&d->d_lock);
-		if (overlay_proof_current(f, &binding))
+		if (!(flags & LOOKUP_REVAL) && overlay_proof_current(f, &binding))
 			return ks_refresh_binding(d);
 		/* A stale proof requires a fresh name check, not invalidation of an
 		 * unchanged directory alias. Spliced aliases can retain the old proof. */
@@ -341,7 +344,7 @@ static int ks_revalidate_common(struct inode *parent, const struct qstr *name, s
 	if (proof)
 		parent_proof = proof->parent_proof;
 	spin_unlock(&d->d_lock);
-	if (!proof || !ks_cache_proof(f, KS_I(parent)->id, &cached_proof) ||
+	if ((flags & LOOKUP_REVAL) || !proof || !ks_cache_proof(f, KS_I(parent)->id, &cached_proof) ||
 	    memcmp(&cached_proof, &parent_proof, sizeof(cached_proof))) {
 		struct ks_snapshot s = {0};
 		stqr_object_id child_id;
@@ -385,54 +388,115 @@ static int ks_revalidate(struct inode *parent, const struct qstr *name, struct d
 static void ks_dentry_release(struct dentry *d) { kfree(d->d_fsdata); }
 static const struct dentry_operations ks_dentry_ops = {.d_revalidate = ks_revalidate,
 						       .d_release = ks_dentry_release};
+/* Workers only resolve metadata. The calling task owns inode instantiation,
+ * cookies and userspace emission, including when a short buffer stops a scan. */
+#define KS_READDIR_WINDOW 8
+struct ks_dir_read {
+	struct work_struct work;
+	struct ks_fs *fs;
+	stqr_object_id id;
+	struct ks_snapshot snapshot;
+	int error;
+};
+
+static void ks_dir_read_work(struct work_struct *work)
+{
+	struct ks_dir_read *read = container_of(work, struct ks_dir_read, work);
+	unsigned saved = enter_fs(read->fs);
+
+	read->error = ks_snapshot(read->fs, read->id, &read->snapshot);
+	leave_fs(read->fs, saved);
+}
+
 static int ks_iterate(struct file *file, struct dir_context *ctx)
 {
 	struct inode *i = file_inode(file);
 	struct ks_fs *f = i->i_sb->s_fs_info;
 	struct ks_snapshot s = {0};
 	struct ks_entry *entries = NULL;
-	size_t n, k;
+	struct ks_dir_read *window = NULL;
+	size_t n, k, next;
 	unsigned saved;
 	int err;
+
 	if (!dir_emit_dots(file, ctx))
 		return 0;
 	saved = enter_fs(f);
 	err = ks_snapshot(f, KS_I(i)->id, &s);
 	if (!err)
 		err = ks_directory(f, &s.node, &entries, &n);
-	leave_fs(f, saved);
-	if (!err)
-		for (k = ctx->pos - 2; k < n; k++) {
-			struct ks_snapshot child = {0};
-			struct inode *ci;
-			saved = enter_fs(f);
-			err = ks_snapshot(f, entries[k].id, &child);
-			if (err == -ENOENT) {
-				leave_fs(f, saved);
-				err = 0;
-				ctx->pos = k + 3;
-				continue;
-			}
-			if (err) {
-				leave_fs(f, saved);
-				break;
-			}
-			ci = get_inode(i->i_sb, entries[k].id, &child.node, &child.info);
-			ks_snapshot_free(&child);
-			leave_fs(f, saved);
-			if (IS_ERR(ci)) {
-				err = PTR_ERR(ci);
-				break;
-			}
-			if (!dir_emit(ctx, entries[k].name, strlen(entries[k].name), ci->i_ino,
-				      (ci->i_mode & S_IFMT) >> 12)) {
-				iput(ci);
-				break;
-			}
-			iput(ci);
-			ctx->pos = k + 3;
-		}
 	ks_snapshot_free(&s);
+	leave_fs(f, saved);
+	if (err || ctx->pos - 2 >= n)
+		goto out;
+
+	k = ctx->pos - 2;
+	next = k;
+	if (n - k > 1) {
+		stqr_proof hint;
+
+		/* Avoid workqueue overhead on a warm scan. This is only a
+		 * scheduling hint. ks_snapshot still validates every entry. */
+		if (!ks_cache_proof(f, entries[k].id, &hint))
+			window = kcalloc(KS_READDIR_WINDOW, sizeof(*window), GFP_NOFS);
+	}
+	for (; k < n; k++) {
+		struct ks_snapshot local = {0}, *child = &local;
+		struct inode *ci;
+
+		if (window) {
+			struct ks_dir_read *slot;
+
+			while (next < n && next - k < KS_READDIR_WINDOW) {
+				slot = &window[next % KS_READDIR_WINDOW];
+				INIT_WORK(&slot->work, ks_dir_read_work);
+				slot->fs = f;
+				slot->id = entries[next++].id;
+				queue_work(f->read_queue, &slot->work);
+			}
+			slot = &window[k % KS_READDIR_WINDOW];
+			flush_work(&slot->work);
+			child = &slot->snapshot;
+			err = slot->error;
+		} else {
+			saved = enter_fs(f);
+			err = ks_snapshot(f, entries[k].id, child);
+			leave_fs(f, saved);
+		}
+		if (err) {
+			ks_snapshot_free(child);
+			if (err != -ENOENT)
+				break;
+			err = 0;
+			ctx->pos = k + 3;
+			continue;
+		}
+		saved = enter_fs(f);
+		ci = get_inode(i->i_sb, entries[k].id, &child->node, &child->info);
+		ks_snapshot_free(child);
+		leave_fs(f, saved);
+		if (IS_ERR(ci)) {
+			err = PTR_ERR(ci);
+			break;
+		}
+		if (!dir_emit(ctx, entries[k].name, strlen(entries[k].name), ci->i_ino,
+			      (ci->i_mode & S_IFMT) >> 12)) {
+			iput(ci);
+			break;
+		}
+		iput(ci);
+		ctx->pos = k + 3;
+	}
+	/* Only the unconsumed suffix can still be running. Never retain a
+	 * snapshot or a mount pointer across getdents calls. */
+	while (++k < next) {
+		struct ks_dir_read *slot = &window[k % KS_READDIR_WINDOW];
+
+		cancel_work_sync(&slot->work);
+		ks_snapshot_free(&slot->snapshot);
+	}
+out:
+	kfree(window);
 	sq_free(entries);
 	return err;
 }
@@ -759,17 +823,42 @@ static int ks_revalidate_cache(struct file *file)
 	return err;
 }
 
+/* Sample once per quarter second, including on mounts with caching disabled.
+ * Concurrent samplers are harmless. Never walk VM zones for each page hit. */
+static bool ks_read_pressure(struct file *file)
+{
+	struct ks_fs *f = file_inode(file)->i_sb->s_fs_info;
+	unsigned long now = jiffies, check = READ_ONCE(f->pressure_check);
+
+	if (!check || time_after_eq(now, check)) {
+		WRITE_ONCE(f->read_pressure, si_mem_available() < (long)(totalram_pages() / 8));
+		WRITE_ONCE(f->pressure_check, now + HZ / 4);
+	}
+	return READ_ONCE(f->read_pressure);
+}
+
 static ssize_t ks_read_iter(struct kiocb *iocb, struct iov_iter *to)
 {
+	struct file *file = iocb->ki_filp;
+	struct file_ra_state *ra = &file->f_ra;
+	unsigned limit;
 	int err;
+
 	if (iocb->ki_flags & IOCB_NOWAIT)
 		return -EAGAIN;
 	if (iocb->ki_flags & IOCB_DIRECT)
 		return -EOPNOTSUPP;
 	if (!iov_iter_count(to))
 		return 0;
-	err = ks_revalidate_cache(iocb->ki_filp);
-	return err ? err : generic_file_read_iter(iocb, to);
+	err = ks_revalidate_cache(file);
+	if (err)
+		return err;
+	/* Preserve explicit fadvise overrides and the VM's sequential ramp. */
+	limit = ks_read_pressure(file) ? (64U << 10) / PAGE_SIZE : KS_READ_FOLIOS;
+	if (!(file->f_mode & FMODE_RANDOM) && READ_ONCE(ra->ra_pages) <= KS_READ_FOLIOS &&
+	    READ_ONCE(ra->ra_pages) != limit)
+		WRITE_ONCE(ra->ra_pages, limit);
+	return generic_file_read_iter(iocb, to);
 }
 /* Append must choose its offset against the shared remote inode, not only
  * this mount's cached EOF. Preserve the atomic accepted append transaction. */
@@ -1003,8 +1092,6 @@ static ssize_t ks_write_iter(struct kiocb *iocb, struct iov_iter *from)
  * pool allocates the payload buffers only when it runs; queued jobs retain
  * locked folios, not an extra MiB buffer per speculative read. No disk format
  * or object identity changes are involved. */
-#define KS_READ_BYTES (1U << 20)
-#define KS_READ_FOLIOS (KS_READ_BYTES / PAGE_SIZE)
 struct ks_read_window {
  struct work_struct work;
  struct ks_fs *fs;
@@ -1480,6 +1567,18 @@ out:
 	sb_end_pagefault(i->i_sb);
 	return result;
 }
+static void ks_tune_fault(struct vm_fault *vmf)
+{
+	struct file *file = vmf->vma->vm_file;
+	struct file_ra_state *ra = &file->f_ra;
+
+	if (vmf->vma->vm_flags & (VM_RAND_READ | VM_SEQ_READ) ||
+	    file->f_mode & FMODE_RANDOM || READ_ONCE(ra->ra_pages) > KS_READ_FOLIOS)
+		return;
+	WRITE_ONCE(ra->ra_pages, ks_fault_pages(vmf->pgoff, READ_ONCE(ra->start),
+					       READ_ONCE(ra->size), ks_read_pressure(file)));
+}
+
 /* Eviction deliberately leaves inode metadata stale instead of resubscribing
  * from the invalidator. A fault must refresh that metadata before filemap_fault
  * tests i_size, otherwise a remote truncate could return zeroes past EOF rather
@@ -1526,6 +1625,7 @@ static vm_fault_t ks_filemap_fault(struct vm_fault *vmf)
 			return vmf_error(err);
 		}
 	}
+	ks_tune_fault(vmf);
 	return filemap_fault(vmf);
 }
 static vm_fault_t ks_filemap_map_pages(struct vm_fault *vmf, pgoff_t start, pgoff_t end)
@@ -1707,8 +1807,12 @@ static int ks_open_file(struct inode *inode, struct file *file)
 	 * positive inode after the check has accepted its cached bytes. */
 	if (!err && !ks_plain_attrs_current(inode)) {
 		err = ks_snapshot(f, id, &snapshot);
-		if (!err && (snapshot.node.removed || !snapshot.node.links))
-			err = -ENOENT;
+		/* Rename can replace the selected inode between path lookup and
+		 * open. The old inode is gone, but the name may still exist.
+		 * Ask VFS to retry the path with LOOKUP_REVAL before reporting
+		 * absence. No file operation has been published at this point. */
+		if (err == -ENOENT || (!err && (snapshot.node.removed || !snapshot.node.links)))
+			err = -ESTALE;
 	}
 	ks_snapshot_free(&snapshot);
 	if (err)
@@ -2131,7 +2235,8 @@ static int ks_show_options(struct seq_file *m, struct dentry *root)
 		seq_show_option(m, "readonly_bucket", bucket);
 	}
 
-	seq_printf(m, ",metadata_cache_bytes=%zu", f->cache_budget);
+	if (f->cache_fixed)
+		seq_printf(m, ",metadata_cache_bytes=%zu", f->cache_budget);
 	return 0;
 }
 static int ks_show_stats(struct seq_file *m, struct dentry *root)
@@ -2152,6 +2257,8 @@ static int ks_show_stats(struct seq_file *m, struct dentry *root)
 		   atomic64_read(&f->writeback_ns), atomic64_read(&f->write_snapshot_ns),
 		   atomic64_read(&f->write_prepare_ns), atomic64_read(&f->write_publish_ns),
 		   atomic64_read(&f->write_retries));
+	seq_printf(m, "\tstqr_cache: budget=%zu charged=%zu subscribes=%lld\n",
+		   READ_ONCE(f->cache_budget), ks_cache_bytes(f), atomic64_read(&f->cache_subscribes));
 	if (f->lower)
 		seq_printf(m, "\tstqr_lower: lower_cache_hits=%lld lower_cache_misses=%lld lower_rpc_get=%lld lower_rpc_range=%lld\n",
 			   atomic64_read(&f->lower->cache_hits), atomic64_read(&f->lower->cache_misses),
@@ -2266,13 +2373,14 @@ static int ks_fill_super(struct super_block *sb, struct fs_context *fc)
 	f->log_format = c->log_format;
 	f->log_uid = from_kuid(&init_user_ns, current_fsuid());
 	f->log_gid = from_kgid(&init_user_ns, current_fsgid());
-	sb->s_bdi->ra_pages = (1U << 20) / PAGE_SIZE;
+	sb->s_bdi->ra_pages = KS_READ_FOLIOS;
 	f->readonly = c->readonly || !!(fc->sb_flags & SB_RDONLY);
 	if (f->readonly && c->create) {
 		kfree(f);
 		return -EINVAL;
 	}
 	f->cache_budget = c->cache_bytes;
+	f->cache_fixed = c->cache_fixed;
 	if (c->boot_lifetime)
 		f->boot_lifetime = get_file(c->boot_lifetime);
 	f->bucket = c->bucket;
@@ -2299,7 +2407,7 @@ static int ks_fill_super(struct super_block *sb, struct fs_context *fc)
 #else
 	set_default_d_op(sb, c->log_format ? &log_dentry_ops : &ks_dentry_ops);
 #endif
- f->read_queue = alloc_workqueue("kstqr-read", WQ_UNBOUND | WQ_MEM_RECLAIM, 0);
+ f->read_queue = alloc_workqueue("kstqr-read", WQ_UNBOUND | WQ_MEM_RECLAIM, 8);
  if (!f->read_queue) { ks_put_super(sb); return -ENOMEM; }
  /* Keep executable page faults independent of sparse writeback bursts. */
  f->writeback_queue = alloc_workqueue("kstqr-writeback", WQ_UNBOUND | WQ_MEM_RECLAIM, 0);
@@ -2351,6 +2459,7 @@ static int ks_fill_super(struct super_block *sb, struct fs_context *fc)
 				lower->readonly = true;
 				lower->bucket = c->lower;
 				lower->cache_budget = c->cache_bytes;
+				lower->cache_fixed = c->cache_fixed;
 				lower->url = kstrdup(c->url, GFP_KERNEL);
 				for (unsigned slot = 0; slot < KS_RPC_SLOTS; slot++)
 					mutex_init(&lower->rpc[slot].lock);
@@ -2538,8 +2647,9 @@ static int ks_parse(struct fs_context *fc, struct fs_parameter *param)
 		c->timeout = result.uint_32;
 		break;
 	case Opt_cache:
-		if (result.uint_32 > (64U << 20))
+		if (result.uint_32 > (128U << 20))
 			return -EINVAL;
+		c->cache_fixed = true;
 		c->cache_bytes = result.uint_32;
 		break;
 	case Opt_format:

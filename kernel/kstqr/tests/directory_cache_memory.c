@@ -60,6 +60,7 @@ struct ks_fs {
 	struct ks_cache *cache;
 	size_t cache_budget;
 };
+#define READ_ONCE(x) (x)
 #define KS_DIR_LIMIT (16U << 20)
 #define GFP_NOFS 0
 #define min(a, b) ((a) < (b) ? (a) : (b))

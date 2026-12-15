@@ -10,7 +10,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include "subscription_wait.h"
-#define CHECK(x) do{if(!(x)){fprintf(stderr,"crash reconnect line %d: %s (%s)\n",__LINE__,#x,strerror(errno));exit(1);}}while(0)
+#define CHECK(x) do{if(!(x)){fprintf(stderr,"KSTQR_RECONNECT_LINE_%d_ERRNO_%d: %s (%s)\n",__LINE__,errno,#x,strerror(errno));exit(1);}}while(0)
 static void control(const char *base,const char *action){
  char url[512];int status;snprintf(url,sizeof(url),"%s/__kstqr_test/%s",base,action);
  pid_t child=fork();CHECK(child>=0);if(!child){execl("/bin/busybox","wget","-q","-O","/dev/null",url,NULL);_exit(127);}
