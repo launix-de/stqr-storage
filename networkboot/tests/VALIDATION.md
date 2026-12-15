@@ -193,3 +193,34 @@ The probe uses a loopback page and deletes its own temporary profile. A null
 journal result means incomplete diagnostics and fails the run. Preserve the
 guest serial log as well in case a panic prevents JSON output. Discard both
 accounts and test buckets after the runs.
+
+## APT upgrade on a temporary PXE root
+
+Use an isolated STQR test service and a published Ubuntu image with a clean
+dpkg database, systemd, Python 3, findmnt, apt and dpkg. The host needs the
+normal networkboot prerequisites plus dpkg-dev, cpio and initramfs-tools-core.
+Allow space for a private copy and unpacking of the initramfs in the work
+directory. From the repository root run
+
+```sh
+make networkboot
+python3 -m unittest networkboot/tests/test_apt_cow.py
+python3 networkboot/tests/apt_cow.py ubuntu --config networkboot/admin.json
+```
+
+The runner uses the named-image test-boot gateway twice, each time with a
+fresh MAC and a temporary writable bucket clone. It checks the release digest
+between boots. The test service and the local package index travel in a
+private initramfs extension and run from guest RAM. No package is installed
+on the host. APT uses only the generated file repository for installation.
+
+The first guest checks a clean package database, installs version 1.0, upgrades
+to 2.0 and compares each revision to its own SHA-256 manifest. The test checks
+the old payload disappeared, the relative symlink resolves, and restarting
+the systemd unit produced the current revision. The second guest checks
+package absence, the original clean database and absence of payload, unit and
+runtime marker. Expect both STQR_APT upgrade PASS and STQR_APT sibling PASS.
+
+On failure keep only the phase, step, expected result and observed status.
+Never publish raw serial output. Both boots use normal gateway teardown.
+Private files are removed unless pending session records require recovery.
