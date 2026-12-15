@@ -38,6 +38,8 @@ func TestKernelDirectoryCacheMemoryHost(t *testing.T) {
 	actual := span(cache, "static void discard_directory(", "static void discard_data(") + span(cache, "static int copy_entry(", "/* Certify only the bytes") + span(cache, "int ks_cache_directory_get(", "int ks_cache_get(")
 	source := read("../kernel/kstqr/objects.c")
 	objects := span(source, "static bool directory_cacheable(", "#include \"directory_lookup.h\"")
+	objects += span(read("../kernel/kstqr/overlay_lookup.h"), "static int ov_metadata_error(", "/* A retired transaction")
+	objects += span(read("../kernel/kstqr/overlay.c"), "static int ov_lower_child(", "/* Point lookups")
 	fetch := span(source, "static int ks_snapshot_mode(", "\t\tif (!marker(")
 	fetch = strings.Replace(fetch, ", bool observe)", ")", 1)
 	fetch = strings.Replace(fetch, "static int ks_snapshot_mode(", "static int snapshot_fetch(", 1) + "(void)txid; return 0; } return -EIO; }\n"

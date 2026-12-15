@@ -699,6 +699,18 @@ static int ov_entries(struct ks_fs *f, struct ks_overlay_state *s, stqr_object_i
 	return ov_entries_info(f, s, id, out, count, NULL);
 }
 
+/* A failed lower metadata read is not proof of an absent name. */
+static int ov_lower_child(struct ks_fs *lower, const struct ks_node *node,
+                          const char *name, stqr_object_id *id)
+{
+	bool found;
+	int err = ks_directory_lookup(lower, node, name, strlen(name), id, &found);
+
+	if (err)
+		return ov_metadata_error(err);
+	return found ? 0 : -ENOENT;
+}
+
 /* Point lookups must not materialize, merge and sort a complete virtual
  * directory. Upper entries (including whiteouts) win; otherwise consult exactly
  * the lower directory represented by this overlay-state snapshot. */
@@ -708,9 +720,8 @@ static int ov_child_proven(struct ks_fs *f, struct ks_overlay_state *s, stqr_obj
 {
 	struct ov_dir *d = ov_find(s, parent);
 	struct ks_snapshot lower = {0};
-	struct ks_entry *entries = NULL;
+	stqr_object_id child;
 	stqr_info lower_info = {0};
-	size_t count = 0;
 	bool consulted_lower = false;
 	int err = 0;
 	long at;
@@ -734,24 +745,20 @@ static int ov_child_proven(struct ks_fs *f, struct ks_overlay_state *s, stqr_obj
 	}
 	consulted_lower = true;
 	err = ks_plain_snapshot(f->lower, d ? d->lower : parent, &lower);
-	if (!err) {
-		lower_info = lower.info;
-		err = ks_directory(f->lower, &lower.node, &entries, &count);
-	}
-	ks_snapshot_free(&lower);
 	if (err) {
 		err = ov_metadata_error(err);
-		goto done;
+	} else {
+		lower_info = lower.info;
+		err = ov_lower_child(f->lower, &lower.node, name, &child);
+		if (!err) {
+			if (ov_upper_ref(s, child))
+				err = -EOPNOTSUPP;
+			else
+				*out = child;
+		}
 	}
-	at = find_sorted_entry(entries, count, name);
-	if (at < 0)
-		err = -ENOENT;
-	else if (ov_upper_ref(s, entries[at].id))
-		err = -EOPNOTSUPP;
-	else
-		*out = entries[at].id;
+	ks_snapshot_free(&lower);
 done:
-	sq_free(entries);
 	if (proof && (!err || err == -ENOENT)) {
 		proof->has_lower = consulted_lower;
 		proof->lower_id = d ? d->lower : parent;
@@ -1865,29 +1872,20 @@ static int ov_lower_kind(struct ks_fs *f, const char *path, unsigned *kind)
 	int err = 0;
 	while (*at) {
 		struct ks_snapshot dir = {0};
-		struct ks_entry *entries = NULL;
-		size_t count;
-		char name[256];
+		bool found;
 		const char *end = strchr(at, '/');
 		size_t n = end ? (size_t)(end - at) : strlen(at);
 		if (n > 255 || !n)
 			return -EINVAL;
-		memcpy(name, at, n);
-		name[n] = 0;
 		err = ks_plain_snapshot(f->lower, id, &dir);
 		if (err)
 			return err;
-		err = ks_directory(f->lower, &dir.node, &entries, &count);
+		err = ks_directory_lookup(f->lower, &dir.node, at, n, &id, &found);
 		ks_snapshot_free(&dir);
 		if (err)
 			return err;
-		long found = find_sorted_entry(entries, count, name);
-		if (found < 0) {
-			sq_free(entries);
+		if (!found)
 			return -ENOENT;
-		}
-		id = entries[found].id;
-		sq_free(entries);
 		if (!end)
 			break;
 		at = end + 1;
