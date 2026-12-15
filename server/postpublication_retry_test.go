@@ -2,6 +2,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"runtime"
 	"strings"
@@ -14,7 +15,7 @@ import (
 
 //go:noinline
 func appendPublicationProbe(ctx context.Context, b *Bucket, p principal, id volume.ObjectID, done chan<- error) {
-	_, err := b.Append(ctx, p, id, []byte("B"), volume.Options{Accepted: true, RequestID: volume.ID(client.NewRequestID())})
+	_, err := b.mutateUnmetered(ctx, p, id, 0x0104, 0, 1, bytes.NewReader([]byte("B")), nil, volume.Options{Accepted: true, RequestID: volume.ID(client.NewRequestID())})
 	done <- err
 }
 
@@ -29,6 +30,13 @@ func TestAcceptedAppendGenerationReadNeverReplaysPublishedMutation(t *testing.T)
 	if _, err := b.Put(ctx, p, id, []byte("A"), volume.Options{Accepted: true, RequestID: volume.ID(client.NewRequestID())}); err != nil {
 		t.Fatal(err)
 	}
+	// Run the normal SHARE admission before taking the test barrier. The
+	// outer Append wrapper now takes this same mutex before publication.
+	key := volume.Key{Bucket: b.ID(), Object: id}
+	if err := s.objectSubscriptions.recallShares(ctx, key, true, true); err != nil {
+		t.Fatal(err)
+	}
+	defer s.objectSubscriptions.endMutation(key)
 	s.objectSubscriptions.mu.Lock()
 	locked := true
 	defer func() {
