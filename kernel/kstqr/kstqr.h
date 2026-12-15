@@ -100,6 +100,8 @@ struct ks_fs {
 	struct ks_cache *cache;
 	struct workqueue_struct *read_queue, *write_queue, *writeback_queue;
 	size_t cache_budget;
+	bool cache_fixed, read_pressure;
+	unsigned long pressure_check;
 	struct super_block *sb;
 	spinlock_t inode_lock;
 	struct list_head inodes;

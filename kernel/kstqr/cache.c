@@ -6,6 +6,8 @@
 #include <linux/hashtable.h>
 #include <linux/kthread.h>
 #include <linux/slab.h>
+#include <linux/mm.h>
+#include "adaptive.h"
 /* Retained inode descriptors, raw snapshots and decoded directories share
  * metadata_cache_bytes. Hash bucket count is unrelated to entry admission.
  * SDK subscription bookkeeping is separately owned by the connection. */
@@ -31,6 +33,8 @@ struct ks_cache {
 	struct list_head lru;
 	stqr_client *client;
 	struct task_struct *reader;
+	struct delayed_work resize;
+	u64 last_misses;
 	size_t bytes;
 	unsigned count;
 	bool available, shared;
@@ -414,7 +418,7 @@ void ks_cache_directory_put(struct ks_fs *f, const struct ks_node *node,
 	size_t cost = (count + 1) * sizeof(*entries);
 	/* One directory cannot displace most inode coverage. If space is tight,
 	 * keep the ordinary guarded read instead of growing the configured cache. */
-	if (!c || cost > f->cache_budget / 4)
+	if (!c || cost > READ_ONCE(f->cache_budget) / 4)
 		return;
 	copy = sq_alloc(cost);
 	if (!copy)
@@ -514,6 +518,13 @@ int ks_cache_get(struct ks_fs *f, stqr_object_id id, void **p, size_t *n, stqr_i
 		goto out;
 	}
 	mutex_lock(&c->lock);
+	/* A decoded directory can fill the spare bytes while we allocate. */
+	if (sizeof(*e) > f->cache_budget - c->bytes) {
+		mutex_unlock(&c->lock);
+		kfree(e);
+		err = -ENODATA;
+		goto out;
+	}
 	list_add_tail(&e->lru, &c->lru);
 	hash_add(c->objects, &e->hash, object_hash(id));
 	hash_add(c->subscriptions, &e->subscription_hash, subscription_hash(e->subscription));
@@ -608,6 +619,49 @@ static int reader(void *arg)
 	}
 	return 0;
 }
+/* Keep eviction out of reclaim and out of the receive callback. The wire
+ * lock pins descriptors across remove_entry, which retires the subscription
+ * and invalidates dependent pages. Never publish a budget below live bytes. */
+static void resize_cache(struct work_struct *work)
+{
+	struct ks_cache *c = container_of(to_delayed_work(work), struct ks_cache, resize);
+	struct ks_fs *f = c->fs;
+	unsigned long delay = HZ / 2;
+	unsigned long available = max_t(long, 0, si_mem_available());
+	u64 misses = atomic64_read(&f->cache_misses);
+	size_t target;
+
+	if (READ_ONCE(f->stopping))
+		return;
+	if (!mutex_trylock(cache_wire(c)))
+		goto again;
+	mutex_lock(&c->lock);
+	target = ks_cache_target(f->cache_budget, c->bytes, misses - c->last_misses,
+				 available, totalram_pages());
+	c->last_misses = misses;
+	for (unsigned n = 0; c->bytes > target && n < 32; n++) {
+		struct cached_inode *e = list_first_entry(&c->lru, struct cached_inode, lru);
+
+		if (!memcmp(e->id.bytes, ks_root_id.bytes, sizeof(e->id.bytes)) &&
+		    e->lru.next != &c->lru)
+			e = list_next_entry(e, lru);
+		if (e->loading)
+			break;
+		mutex_unlock(&c->lock);
+		remove_entry(c, e, false);
+		mutex_lock(&c->lock);
+	}
+	/* Keep the reclaimed space free between bounded batches. */
+	WRITE_ONCE(f->cache_budget, max(target, c->bytes));
+	if (c->bytes > target)
+		delay = HZ / 20;
+	mutex_unlock(&c->lock);
+	mutex_unlock(cache_wire(c));
+again:
+	if (!READ_ONCE(f->stopping))
+		schedule_delayed_work(&c->resize, delay);
+}
+
 size_t ks_cache_bytes(struct ks_fs *f)
 {
 	struct ks_cache *c = f->cache;
@@ -649,6 +703,9 @@ int ks_cache_start(struct ks_fs *f, const char *user, const char *password, unsi
     stqr_set_update_handler(c->client, update, c);
     mutex_unlock(cache_wire(c));
 	f->cache = c;
+	INIT_DELAYED_WORK(&c->resize, resize_cache);
+	if (!f->cache_fixed)
+		schedule_delayed_work(&c->resize, HZ / 2);
     if (c->shared) return 0;
 	c->reader = kthread_run(reader, c, "kstqr-watch");
 	if (IS_ERR(c->reader)) {
@@ -665,6 +722,7 @@ void ks_cache_stop(struct ks_fs *f)
 	struct cached_inode *e, *next;
 	if (!c)
 		return;
+	cancel_delayed_work_sync(&c->resize);
 	if (c->reader)
 		kthread_stop(c->reader);
 	WRITE_ONCE(f->stopping, true);
@@ -676,7 +734,7 @@ void ks_cache_stop(struct ks_fs *f)
     if (!c->shared) stqr_close(c->client);
 	list_for_each_entry_safe(e, next, &c->lru, lru)
 	{
-		sq_free(e->raw);
+		discard_data(c, e);
 		kfree(e);
 	}
 	f->cache = NULL;

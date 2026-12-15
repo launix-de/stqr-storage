@@ -1205,6 +1205,11 @@ for budget in 0 8388608 33554432 67108864 134217728 auto; do
  done
  /adaptive metadata
  cat /proc/self/mountstats
+ if [ "$budget" = auto ]; then
+  /mount.kstqr --uri @@URL@@ --bucket @@BUCKET@@ --credentials /credentials --metadata-cache-bytes 0 /fresh
+  /adaptive pressure
+  umount /fresh
+ fi
  umount /mnt
  umount /other
 done
