@@ -906,6 +906,28 @@ static void encrypted_range_request(void) {
         stqr_close(c);
     }
 }
+static void bounded_send_scratch(void) {
+    struct stqr_socket socket={.fail_send=1}, other={0};
+    struct sq_channel channel={.socket=&other,.scope_session=2};
+    stqr_client c={.socket=&socket,.scope_session=1};
+    static const stqr_u8 payload[8192]={1};
+    assert(frame_send(&c,2,payload,4096)==-EIO);
+    assert(c.send_capacity==4104);
+    stqr_u8 *scratch=c.send_buffer;
+    reject_allocation=1;
+    assert(frame_send(&c,2,payload,128)==-EIO);
+    assert(frame_send(&c,2,payload,sizeof(payload))==-ENOMEM);
+    reject_allocation=0;
+    assert(frame_send(&c,2,payload,sizeof(payload))==-EIO);
+    assert(c.send_buffer==scratch && c.send_capacity==4104);
+    load_channel(&c,&channel);
+    assert(!c.send_buffer && !c.send_capacity);
+    other.fail_send=1;
+    assert(frame_send(&c,2,payload,128)==-EIO);
+    broken(&c);
+    assert(!c.send_buffer && !c.send_capacity);
+}
+
 static void request_body_ownership(void) {
     for(int cancel=0;cancel<=1;cancel++) {
         struct stqr_socket socket={0};
@@ -935,6 +957,7 @@ int main(void) {
     encrypted_range_request();
     interrupted_poll_preserves_session(0);
     interrupted_poll_preserves_session(1);
+    bounded_send_scratch();
     scoped_mutation_push_order();
     discard_has_no_pending_or_fence();
     discard_no_send_preserves_other_write(1);discard_no_send_preserves_other_write(0);
