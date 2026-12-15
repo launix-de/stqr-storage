@@ -38,6 +38,8 @@ export const OP = Object.freeze({
   BUCKET_INFO: 0x10c,
   SUBSCRIBE: 0x110,
   INVALIDATE: 0x123,
+  SHARE: 0x124,
+  SHARE_RELEASE: 0x125,
   UNSUBSCRIBE: 0x111,
   UPDATE: 0x112,
   MOVED: 0x113,
@@ -775,7 +777,7 @@ export class Client {
     let routed =
         body.length >= 80 &&
         ((op >= 0x100 && op <= 0x110) ||
-          op === OP.INVALIDATE ||
+          op === OP.INVALIDATE || op === OP.SHARE ||
           op === OP.LIST ||
           op === OP.ACCEPTED),
       oid = routed ? hex(body.subarray(16, 48)) : null;
@@ -1536,6 +1538,8 @@ export class Client {
     return new Fence().add(this);
   }
   async sync(o = {}) {
+    for (const sub of this.subscriptions.values())
+      if (sub.exclusive) await sub.release();
     for (const t of this.allTransports) {
       await this.syncConnection(t, o);
       for (const [boot, sequence] of t.durability) {
@@ -1557,11 +1561,19 @@ export class Client {
   async invalidate(oid, o = {}) {
     return this.listen(oid, o, OP.INVALIDATE);
   }
+  async share(oid, o = {}) {
+    if (!(this.capabilities & (1n << 28n))) throw new ProtocolError("SHARE unsupported");
+    if (o.ranged || o.resume != null || o.id != null)
+      throw RangeError("SHARE requires a new whole-object grant");
+    return this.listen(oid, o, OP.SHARE);
+  }
   async listen(oid, o, opcode) {
     const id = o.id ?? newID();
     if (this.subscriptions.has(id))
       throw RangeError("Duplicate subscription ID");
     const sub = new Subscription(this, id, { ...o, invalidate: opcode === OP.INVALIDATE });
+    sub.share = opcode === OP.SHARE;
+    sub.exclusive = sub.share && !!o.write;
     this.subscriptions.set(id, sub);
     const w = this.ref(oid)
       .id(id)
@@ -1570,11 +1582,13 @@ export class Client {
       .u64(range(o.length ?? 0n))
       .bool(o.resume != null);
     if (o.resume != null) w.u64(range(o.resume));
+    if (sub.share) w.bool(sub.exclusive);
     try {
       const reply = await this.call(opcode, w.bytes(), o),
         r = new Reader(reply.result);
       invariant(r.id() === id);
       sub.cursor = r.u64();
+      sub.grant = sub.cursor;
       sub.info = this.acceptInfo(readInfo(r));
       const t = transfer(r, reply.transport?.capabilities ?? 0n);
       r.done();
@@ -1688,6 +1702,16 @@ class Subscription {
       this.waiters = [];
       return;
     }
+    if (update.change === 5 && this.share) {
+      this.fail(new ProtocolError("SHARE recalled"));
+      if (this.exclusive) this.release().catch(error => { this.releaseError = error; });
+      else {
+        this.client.subscriptions.delete(this.id);
+        this.transport.send(OP.ACK, new Writer().id(this.id).u64(update.cursor).bytes(), newID(), 0)
+          .catch(error => this.transport.fail(error));
+      }
+      return;
+    }
     if (update.change === 5) {
       if (this.options.invalidate) {
         this.client.subscriptions.delete(this.id);
@@ -1748,6 +1772,7 @@ class Subscription {
     this.waiters = [];
   }
   snapshot() {
+    if (this.share && (this.closed || this.returning)) throw new ProtocolError("SHARE inactive");
     if (this.error) throw this.error;
     if (this.snapshotError) throw this.snapshotError;
     return {
@@ -1771,7 +1796,31 @@ class Subscription {
       this.waiters.push({ resolve, reject }),
     );
   }
+  replace(data) {
+    if (!this.exclusive || this.closed || this.returning || !(data instanceof Uint8Array))
+      throw new ProtocolError("No writable SHARE");
+    if (data.length > 2 ** 21) throw RangeError("SHARE replacement too large");
+    this.data = Uint8Array.from(data);
+    this.info = { ...this.info, length: BigInt(data.length) };
+    this.dirty = true;
+  }
+  release() {
+    if (!this.exclusive) return this.close();
+    if (!this.returning) {
+      const w = new Writer().id(this.id).u64(this.grant).bool(!!this.dirty);
+      if (this.dirty) w.raw(sha256(this.data)).blob(this.data);
+      this.returning = this.transport.request(OP.SHARE_RELEASE, w.bytes()).then(() => {
+        this.client.subscriptions.delete(this.id);
+        this.closed = true;
+        this.data = null;
+        for (const waiter of this.waiters) waiter.resolve({ done: true });
+        this.waiters = [];
+      });
+    }
+    return this.returning;
+  }
   async close() {
+    if (this.exclusive) return this.release();
     this.client.subscriptions.delete(this.id);
     if (!this.retired && !this.transport?.closed)
       await this.transport.request(

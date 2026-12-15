@@ -99,6 +99,23 @@ int main(void) {
         CHECK(stqr_append(c,id,"tail",4,&o,&info,&start)==-ESTALE);
         stqr_close(c);puts("encrypted append lost-response replay rejected");return 0;
     }
+    if (!mode || !*mode || !strcmp(mode,"encrypted")) {
+        stqr_object_id object=id;
+        stqr_id sid;
+        stqr_u64 generation;
+        object.bytes[0]^=0x65;
+        o=fresh();CHECK(!stqr_put(c,object,"base",4,&o,&info));
+        CHECK(!stqr_request_id(&sid));
+        CHECK(!stqr_share(c,object,sid,1,&data,&n,&info,&generation));
+        CHECK(n==4 && !memcmp(data,"base",4));stqr_free(data);
+        CHECK(!stqr_share_release(c,sid,generation,1,"dirty",5));
+        CHECK(stqr_share_release(c,sid,generation,1,"stale",5)==-ESTALE);
+        CHECK(!stqr_request_id(&sid));
+        CHECK(!stqr_share(c,object,sid,0,&data,&n,&info,&generation));
+        CHECK(n==5 && !memcmp(data,"dirty",5));stqr_free(data);data=NULL;
+        CHECK(!stqr_unsubscribe(c,sid));
+        o=fresh();CHECK(!stqr_delete(c,object,&o));
+    }
     if (mode && !strcmp(mode,"encrypted")) {
         unsigned char payload[65536 + 73];
         for (size_t i = 0; i < sizeof(payload); i++) payload[i] = (unsigned char)(i * 37U);

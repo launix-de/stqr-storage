@@ -64,7 +64,7 @@ func (s *Server) dispatchAs(m client.Message, ws *wsSession, p principal) ([]byt
 				return s.bufferedResponse(ctx, ws, 426, nil, err.Error())
 			}
 		}
-		if p.connection.bucket != nil && m.Opcode != client.Hello && m.Opcode != client.Ping && !(m.Opcode >= 0x0100 && m.Opcode <= client.BucketObjectList || m.Opcode == client.ObjectInvalidate || m.Opcode == client.ObjectAccepted || m.Opcode == client.BucketStatFS || m.Opcode == client.BucketSync || m.Opcode == client.ConnectionSync) {
+		if p.connection.bucket != nil && m.Opcode != client.Hello && m.Opcode != client.Ping && !(m.Opcode >= 0x0100 && m.Opcode <= client.BucketObjectList || m.Opcode == client.ObjectInvalidate || m.Opcode == client.ObjectShare || m.Opcode == client.ShareRelease || m.Opcode == client.ObjectAccepted || m.Opcode == client.BucketStatFS || m.Opcode == client.BucketSync || m.Opcode == client.ConnectionSync) {
 			return s.bufferedResponse(ctx, ws, 403, nil, "bucket connection has no administrative privileges")
 		}
 	}
@@ -435,7 +435,7 @@ func (s *Server) dispatchAs(m client.Message, ws *wsSession, p principal) ([]byt
 		return s.bufferedResponse(ctx, ws, 403, nil, "cluster peer operation required")
 	}
 
-	if !p.isAdmin() && m.Opcode != client.BucketCreate && m.Opcode != client.BucketCreateInGroup && m.Opcode != client.BucketClone && m.Opcode != client.Hello && m.Opcode != client.Ping && !(m.Opcode >= 0x0100 && m.Opcode <= client.BucketObjectList || m.Opcode == client.ObjectInvalidate || m.Opcode == client.ObjectAccepted || m.Opcode == client.BucketStatFS || m.Opcode == client.BucketSync || m.Opcode == client.ConnectionSync) {
+	if !p.isAdmin() && m.Opcode != client.BucketCreate && m.Opcode != client.BucketCreateInGroup && m.Opcode != client.BucketClone && m.Opcode != client.Hello && m.Opcode != client.Ping && !(m.Opcode >= 0x0100 && m.Opcode <= client.BucketObjectList || m.Opcode == client.ObjectInvalidate || m.Opcode == client.ObjectShare || m.Opcode == client.ShareRelease || m.Opcode == client.ObjectAccepted || m.Opcode == client.BucketStatFS || m.Opcode == client.BucketSync || m.Opcode == client.ConnectionSync) {
 		return s.bufferedResponse(ctx, ws, 403, nil, "administrator required")
 	}
 
@@ -600,7 +600,13 @@ func (s *Server) dispatchAs(m client.Message, ws *wsSession, p principal) ([]byt
 		}
 		return s.bufferedResponse(ctx, ws, status, result, "")
 	}
-	if m.Opcode == client.ObjectSubscribe || m.Opcode == client.ObjectInvalidate || m.Opcode == client.ObjectUnsubscribe || m.Opcode == client.SubscriptionAck {
+	if m.Opcode == client.ShareRelease {
+		if err := s.releaseShare(m, ws, p); err != nil {
+			return s.bufferedResponse(ctx, ws, objectStatus(err), nil, err.Error())
+		}
+		return s.bufferedObjectResponse(ctx, ws, 200, nil, ws.authorization.bucketID)
+	}
+	if m.Opcode == client.ObjectSubscribe || m.Opcode == client.ObjectInvalidate || m.Opcode == client.ObjectShare || m.Opcode == client.ObjectUnsubscribe || m.Opcode == client.SubscriptionAck {
 		result, status, err := s.executeObjectSubscription(m, ws, p)
 		if err != nil {
 			var redirect *objectRedirect
@@ -610,7 +616,7 @@ func (s *Server) dispatchAs(m client.Message, ws *wsSession, p principal) ([]byt
 			status = objectStatus(err)
 			return s.bufferedResponse(ctx, ws, status, nil, err.Error())
 		}
-		if m.Opcode == client.ObjectSubscribe || m.Opcode == client.ObjectInvalidate {
+		if m.Opcode == client.ObjectSubscribe || m.Opcode == client.ObjectInvalidate || m.Opcode == client.ObjectShare {
 			var bucket volume.ID
 			if len(m.Body) >= 16 {
 				copy(bucket[:], m.Body[:16])
@@ -750,7 +756,7 @@ func (s *Server) execute(m client.Message, ws *wsSession, contexts ...context.Co
 		// mutation's update (or a fail-closed RESYNC) before its reply. This is
 		// a visibility cut, not durability or ordering across owner sessions.
 		// Consumers must bind both the subscription and reply to that session.
-		caps, membership, revision := client.CapabilityEncryptedBuckets|client.CapabilityDigestTrailer|client.CapabilityOrderedMutationPush|capabilityRestartReconciliation|capabilityAcceptedStreams|client.CapabilityConnectionSync|client.CapabilityBucketFormat|client.CapabilityPeerTransport|client.CapabilityNodeAdmin|client.CapabilityObjectSubscriptions|client.CapabilityDurability, uint64(1), c.Generation
+		caps, membership, revision := client.CapabilityShare|client.CapabilityEncryptedBuckets|client.CapabilityDigestTrailer|client.CapabilityOrderedMutationPush|capabilityRestartReconciliation|capabilityAcceptedStreams|client.CapabilityConnectionSync|client.CapabilityBucketFormat|client.CapabilityPeerTransport|client.CapabilityNodeAdmin|client.CapabilityObjectSubscriptions|client.CapabilityDurability, uint64(1), c.Generation
 		if s.control != nil {
 			caps |= client.CapabilityClusterControl
 			s.control.ledger.mu.Lock()

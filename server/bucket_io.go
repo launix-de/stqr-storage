@@ -72,6 +72,30 @@ func (b *Bucket) mutate(ctx context.Context, p principal, id volume.ObjectID, op
 		opt = opt.WithPayloadReservation(payload)
 		src = &reservedObjectSource{io.NewSectionReader(payload, 0, int64(length))}
 	}
+	if b.server != nil && ctx.Value(shareWritebackKey{}) != (volume.Key{Bucket: b.ID(), Object: id}) {
+		if !p.cowInternal {
+			permission := BucketWrite
+			if opcode == 0x104 {
+				permission = BucketAppend
+			}
+			if opcode == 0x106 {
+				permission = BucketDelete
+			}
+			if _, err := b.authorize(p, permission); err != nil {
+				return volume.Result{}, err
+			}
+			if mutationComparesContent(opcode, opt) {
+				if _, err := b.authorize(p, BucketRead); err != nil {
+					return volume.Result{}, err
+				}
+			}
+		}
+		key := volume.Key{Bucket: b.ID(), Object: id}
+		if err := b.server.objectSubscriptions.recallShares(ctx, key, true, true); err != nil {
+			return volume.Result{}, err
+		}
+		defer b.server.objectSubscriptions.endMutation(key)
+	}
 	result, err := b.mutateUnmetered(ctx, p, id, opcode, offset, length, src, expected, opt)
 	if err == nil && (opcode == 0x0102 || opcode == 0x0103 || opcode == 0x0104 || opcode == 0x0108) {
 		b.recordTraffic(p, 0, length)

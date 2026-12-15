@@ -42,6 +42,9 @@ type borrowedWriteJob struct {
 func (ws *wsSession) directObjectDownload(ctx context.Context, m client.Message, p principal, op *objectMutation, length uint64, condition *volume.Options, runtime client.ID) (bool, int, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
+	if err := op.bucket.recallWriter(ctx, p, op.object); err != nil {
+		return false, 0, err
+	}
 	job := borrowedWriteJob{done: make(chan borrowedWriteResult, 1)}
 	job.run = func() borrowedWriteResult {
 		sent, status, err := ws.writeMappedObject(ctx, m, p, op, length, condition, runtime)

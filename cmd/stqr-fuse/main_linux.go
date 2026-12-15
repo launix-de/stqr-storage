@@ -315,13 +315,13 @@ func run(ctx context.Context, opt options, out io.Writer) error {
 	var upperStore, lowerStore client.FilesystemStore = conn, lower
 	{
 		if conn != nil {
-			cache := client.NewSubscriptionStore(conn, opt.metadataCacheBytes)
+			cache := client.NewShareStore(conn, opt.metadataCacheBytes)
 			cache.EnableAcceptedWrites()
 			defer cache.Close()
 			upperStore = cache
 		}
 		if lower != nil {
-			cache := client.NewSubscriptionStore(lower, opt.metadataCacheBytes)
+			cache := client.NewShareStore(lower, opt.metadataCacheBytes)
 			defer cache.Close()
 			lowerStore = cache
 		}
