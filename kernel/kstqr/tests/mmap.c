@@ -51,6 +51,63 @@ static void integrity(sqlite3 *db)
             !strcmp((const char *)sqlite3_column_text(stmt, 0), "ok"));
     REQUIRE(sqlite3_finalize(stmt) == SQLITE_OK);
 }
+/* WAL shared memory is local to this guest. Each process opens its own
+ * connection after fork. This does not claim cross-host SQLite locking. */
+static void check_wal_rows(sqlite3 *db)
+{
+    sqlite3_stmt *rows = NULL;
+    REQUIRE(sqlite3_prepare_v2(db, "SELECT id,value FROM t ORDER BY id", -1,
+                               &rows, NULL) == SQLITE_OK);
+    for (int id = 1; id <= 21; id++) {
+        REQUIRE(sqlite3_step(rows) == SQLITE_ROW);
+        REQUIRE(sqlite3_column_int(rows, 0) == id);
+        const char *value = (const char *)sqlite3_column_text(rows, 1);
+        REQUIRE(value && !strcmp(value, id == 1 ? "start" : "shared mapped WAL"));
+    }
+    REQUIRE(sqlite3_step(rows) == SQLITE_DONE);
+    REQUIRE(sqlite3_finalize(rows) == SQLITE_OK);
+}
+
+static void interrupted_wal_writer(void)
+{
+    const char *path = "/mnt/mmap-sqlite.db";
+    int ready[2], status, frames, copied;
+    sqlite3 *db = NULL;
+    REQUIRE(!pipe(ready));
+    pid_t writer = fork();
+    REQUIRE(writer >= 0);
+    if (!writer) {
+        close(ready[0]);
+        REQUIRE(sqlite3_open(path, &db) == SQLITE_OK);
+        sqlite3_busy_timeout(db, 10000);
+        sql(db, "PRAGMA wal_autocheckpoint=0; PRAGMA cache_size=4;"
+                "BEGIN IMMEDIATE; INSERT INTO t VALUES(21,'shared mapped WAL'); COMMIT;"
+                "BEGIN IMMEDIATE; UPDATE t SET value=zeroblob(8192);");
+        REQUIRE(write(ready[1], "!", 1) == 1);
+        for (;;) pause();
+    }
+    close(ready[1]);
+    char marker;
+    REQUIRE(read(ready[0], &marker, 1) == 1);
+    close(ready[0]);
+    REQUIRE(sqlite3_open(path, &db) == SQLITE_OK);
+    sqlite3_busy_timeout(db, 10000);
+    check_wal_rows(db);
+    REQUIRE(sqlite3_wal_checkpoint_v2(db, "main", SQLITE_CHECKPOINT_PASSIVE,
+                                      &frames, &copied) == SQLITE_OK);
+    REQUIRE(frames > 0 && copied >= 0 && copied <= frames);
+    REQUIRE(!kill(writer, SIGKILL));
+    REQUIRE(waitpid(writer, &status, 0) == writer);
+    REQUIRE(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
+    REQUIRE(sqlite3_wal_checkpoint_v2(db, "main", SQLITE_CHECKPOINT_TRUNCATE,
+                                      &frames, &copied) == SQLITE_OK);
+    REQUIRE(frames == 0 && copied == 0);
+    check_wal_rows(db);
+    integrity(db);
+    REQUIRE(sqlite3_close(db) == SQLITE_OK);
+    puts("KSTQR_WAL_RECOVERY_PASS");
+}
+
 static void sqlite_test(void)
 {
     sqlite3 *db = NULL;
@@ -68,7 +125,7 @@ static void sqlite_test(void)
     sqlite3_busy_timeout(db, 10000);
     sql(db, "PRAGMA mmap_size=1048576");
     if (!child) {
-        for (j = 0; j < 20; j++)
+        for (j = 0; j < 19; j++)
             sql(db, "INSERT INTO t(value) VALUES('shared mapped WAL')");
         REQUIRE(sqlite3_close(db) == SQLITE_OK);
         _exit(0);
@@ -80,9 +137,10 @@ static void sqlite_test(void)
         nanosleep(&delay, NULL);
     }
     REQUIRE(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
-    REQUIRE(rowcount(db) == 21);
+    REQUIRE(rowcount(db) == 20);
     integrity(db);
     REQUIRE(sqlite3_close(db) == SQLITE_OK);
+    interrupted_wal_writer();
 }
 static void control(const char *endpoint, const char *action)
 {
@@ -160,7 +218,7 @@ int main(int argc, char **argv)
         REQUIRE(!close(fd));
         REQUIRE(sqlite3_open_v2("file:/readonly/mmap-sqlite.db?immutable=1", &db,
                                 SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, NULL) == SQLITE_OK);
-        REQUIRE(rowcount(db) == 21);
+        check_wal_rows(db);
         integrity(db);
         REQUIRE(sqlite3_close(db) == SQLITE_OK);
         puts("KSTQR_MMAP_REMOUNT_PASS");
