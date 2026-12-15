@@ -33,13 +33,21 @@ type bootSession struct {
 func control(ctx context.Context, c config, op uint16, body []byte) ([]byte, error) {
 	id := client.NewRequestID()
 	var reported time.Time
+	conflictRetries := 0
 	for attempt := 0; ; attempt++ {
 		raw, err := requestWithID(ctx, c, op, body, id)
 		var api *apiError
-		if !errors.As(err, &api) || api.Status != 503 {
+		if !errors.As(err, &api) {
 			return raw, err
 		}
-		if reported.IsZero() || time.Since(reported) >= 10*time.Second {
+		// A peer may still hold the previous round's promise during
+		// release. The same rejection can indicate a persistent mismatch,
+		// so bound retries and preserve all other conflicts verbatim.
+		if api.Status == 409 && api.Detail == "peer status 409: control promise conflicts with local durable state" && conflictRetries < 3 {
+			conflictRetries++
+		} else if api.Status != 503 {
+			return raw, err
+		} else if reported.IsZero() || time.Since(reported) >= 10*time.Second {
 			fmt.Fprintln(os.Stderr, "Waiting for cluster:", api.Detail)
 			reported = time.Now()
 		}
