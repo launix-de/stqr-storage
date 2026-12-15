@@ -59,13 +59,17 @@ func auditSplitStart(t *testing.T, g *auditSplitNet, path string, cfg *Config, s
 		s.cfg.Auth.BootstrapAdmin.Password = "test-bootstrap-password"
 		s.mu.Unlock()
 	}
+	// AddVolume replaces s.cfg while peer requests can still be in flight.
+	s.mu.RLock()
+	nodeID := s.cfg.Node.ID
+	s.mu.RUnlock()
 	g.mu.Lock()
-	g.side[s.cfg.Node.ID] = side
+	g.side[nodeID] = side
 	g.mu.Unlock()
 	handler := s.Handler()
 	h := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		name, _, _ := r.BasicAuth()
-		if g.cut.Load() && strings.HasPrefix(name, "node-") && !strings.HasPrefix(name, frontendCredentialPrefix) && g.other(s.cfg.Node.ID, strings.TrimPrefix(name, "node-")) {
+		if g.cut.Load() && strings.HasPrefix(name, "node-") && !strings.HasPrefix(name, frontendCredentialPrefix) && g.other(nodeID, strings.TrimPrefix(name, "node-")) {
 			http.Error(w, "audit network partition", 503)
 			return
 		}
