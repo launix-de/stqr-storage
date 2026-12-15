@@ -349,6 +349,12 @@ multi-batch failure/retry; the Go client checks all recovered bytes after VM exi
 Go-client updates to existing mmap pages, permissions, negative dentries,
 forced socket loss/reconnect, explicit resync and unlink; a 2-KiB cache exercises eviction and a disabled-cache mount checks fallback.
 
+Set `STQR_KERNEL_EDIT_RETRY=1` on the VM command above to exercise a
+temporary 503 and disconnects before execution and after a successful edit.
+The test holds retries while another file is read and mapped executable,
+then verifies the exact append and fsync through the original descriptor.
+Look for `KSTQR_EDIT_RETRY_PASS` and `KSTQR_VM_PASS`.
+
 An isolated VM microbenchmark is available with `STQR_KERNEL_BENCHMARK=1` using
 the same test command. It seeds disposable data and prints JSON timing lines for
 client-cold/warm sequential reads, existing/missing stat, and sequential/parallel

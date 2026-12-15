@@ -92,6 +92,7 @@ type Server struct {
 	frontendGrants         map[client.ID]frontendGrant
 	wsMu                   sync.Mutex
 	sockets                map[*wsSession]struct{}
+	socketIDs              map[client.ID]struct{} // protected by wsMu until all request workers exit
 	latest                 atomic.Pointer[client.StatsSnapshot]
 	statsMemoryMu          sync.RWMutex
 	latestStatsRelease     func()

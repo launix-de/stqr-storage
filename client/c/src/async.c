@@ -6,7 +6,7 @@ struct sq_unknown {
     struct sq_unknown *next;
     struct sq_async *allocation;
     struct sq_channel *owner,*reconciled_owner;
-    stqr_id id,node,cluster,process,epoch;
+    stqr_id id,node,cluster,process,epoch,socket_id;
     stqr_object_id object;
     stqr_commit_mark reconciled_mark;
     struct buf body;
@@ -21,7 +21,7 @@ struct sq_async {
     size_t memory_cost;
     struct sq_channel *channel;
     stqr_id id, subscription;
-    stqr_id sent_node,sent_cluster,sent_process,sent_epoch;
+    stqr_id sent_node,sent_cluster,sent_process,sent_epoch,sent_socket;
     stqr_u64 sent_capabilities;
     stqr_u64 *cursor;
     stqr_space *space;
@@ -95,23 +95,33 @@ static struct sq_unknown *unknown_find(stqr_client *c,stqr_id id) {
     return NULL;
 }
 static int unknown_quiet(const struct sq_unknown *u,const struct sq_channel *s) {
-    return s&&(s->capabilities&STQR_CAP_RESTART_RECONCILIATION)&&s->write_epoch_resumed&&
-        !memcmp(u->node.bytes,s->node.bytes,16)&&!memcmp(u->cluster.bytes,s->cluster.bytes,16)&&
-        !memcmp(u->epoch.bytes,s->write_epoch.bytes,16)&&!zero(s->process_boot.bytes,16)&&
-        memcmp(u->process.bytes,s->process_boot.bytes,16);
+    if(!s || !(s->capabilities&STQR_CAP_RESTART_RECONCILIATION) ||
+       memcmp(u->node.bytes,s->node.bytes,16) || memcmp(u->cluster.bytes,s->cluster.bytes,16) ||
+       memcmp(u->epoch.bytes,s->write_epoch.bytes,16) || zero(s->process_boot.bytes,16))return 0;
+    if(memcmp(u->process.bytes,s->process_boot.bytes,16))return s->write_epoch_resumed;
+    /* A drained connection only permits guarded whole-object CAS recovery.
+     * It is neither evidence of success nor a durability acknowledgement. */
+    return (s->capabilities&STQR_CAP_SOCKET_DRAIN) && u->op==0x108 &&
+        u->body.n>80 && u->body.p[80]==1 && !zero(u->socket_id.bytes,16) &&
+        !memcmp(u->socket_id.bytes,s->drained.bytes,16);
 }
 static int unknown_visibility_allowed(stqr_client *c) {
     for(struct sq_unknown *u=c->unknown;u;u=u->next)
-        if(!memcmp(u->node.bytes,c->node.bytes,16)&&!memcmp(u->cluster.bytes,c->cluster.bytes,16)&&!unknown_quiet(u,c->active))return 0;
+        if(!u->reconciled && !memcmp(u->node.bytes,c->node.bytes,16) &&
+           !memcmp(u->cluster.bytes,c->cluster.bytes,16) &&
+           (!memcmp(u->process.bytes,c->process_boot.bytes,16) || !unknown_quiet(u,c->active)))return 0;
     return 1;
 }
 /* A new accepted whole-object CAS compares against the live image. A
  * still-running owner may finish an old request, so keep its object blocked.
  * This never replays an uncertain request or retires its durability obligation. */
-static int independent_full_cas(stqr_client *c,const struct sq_async *p) {
+static int guarded_full_cas(stqr_client *c,const struct sq_async *p) {
     if(p->op!=0x108 || p->mutation!=2 || p->body.n<=80 || p->body.p[80]!=1 ||
        !accepted_visibility_enabled(c) || !(c->capabilities&STQR_CAP_RESTART_RECONCILIATION) ||
-       zero(c->process_boot.bytes,16) || unknown_find(c,p->id))return 0;
+       zero(c->process_boot.bytes,16))return 0;
+    struct sq_unknown *prior=unknown_find(c,p->id);
+    if(prior)return unknown_quiet(prior,c->active) &&
+        (unknown_body_equal(&prior->body,&p->body) || unknown_noop_matches(prior,p));
     for(struct sq_unknown *u=c->unknown;u;u=u->next) {
         if(memcmp(u->object.bytes,p->object.bytes,32))continue;
         if(memcmp(u->node.bytes,c->node.bytes,16)||memcmp(u->cluster.bytes,c->cluster.bytes,16)||
@@ -162,7 +172,7 @@ static int unknown_record(stqr_client *c,struct sq_async *p) {
         u->id=p->id;u->object=p->object;u->op=p->op;u->body=p->body;memset(&p->body,0,sizeof(p->body));
         u->next=c->unknown;c->unknown=u;c->unknown_count++;c->unknown_bytes+=u->memory_cost;
     }
-    u->owner=p->channel;u->node=p->sent_node;u->cluster=p->sent_cluster;u->process=p->sent_process;u->epoch=p->sent_epoch;
+    u->owner=p->channel;u->node=p->sent_node;u->cluster=p->sent_cluster;u->socket_id=p->sent_socket;u->process=p->sent_process;u->epoch=p->sent_epoch;
     /* A retry whose response is also lost may still execute in its NEW
      * process. Do not retain an earlier process's quiescence certificate. */
     u->reconciled=0;u->reconciled_owner=NULL;memset(&u->reconciled_mark,0,sizeof(u->reconciled_mark));return 0;
@@ -340,7 +350,7 @@ static int async_send(stqr_client *c,struct sq_async *p) {
     int err,submitted=0;
     if(p->mutation>1)c->accepted_visibility=1;
     if(p->mutation && any_lost(c) && !accepted_visibility_after_loss(c,p->op,p->mutation) &&
-       !independent_full_cas(c,p))return -ESTALE;
+       !guarded_full_cas(c,p))return -ESTALE;
     if(p->mutation>1 && !(c->capabilities&STQR_CAP_DURABILITY))return -EOPNOTSUPP;
     err=ensure_channel(c);if(err)return err;
     /* A redirect may reach an older peer after the original negotiation. Such
@@ -355,7 +365,7 @@ static int async_send(stqr_client *c,struct sq_async *p) {
     }
     stqr_request_owner owner;err=stqr_current_owner(c,&owner);if(err){drop(&wrapped);return err;}
     p->channel=c->active;p->sent_session=c->scope_session;
-    p->sent_node=c->node;p->sent_cluster=c->cluster;p->sent_process=c->process_boot;p->sent_epoch=c->write_epoch;p->sent_capabilities=c->capabilities;
+    p->sent_node=c->node;p->sent_cluster=c->cluster;p->sent_socket=c->socket_id;p->sent_process=c->process_boot;p->sent_epoch=c->write_epoch;p->sent_capabilities=c->capabilities;
     if(p->channel->submitted<p->sequence)p->channel->submitted=p->sequence;
     err=message_send_tracked(c,p->fire?0:1,p->wire_op,p->id,body,&submitted);
     drop(&wrapped);save_channel(c);

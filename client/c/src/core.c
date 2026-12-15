@@ -26,6 +26,7 @@ struct sq_channel {
     unsigned port;
     stqr_id runtime, node, cluster, process_boot, write_epoch;
     int write_epoch_resumed;
+    stqr_id socket_id, drained;
     stqr_u64 capabilities, used, submitted, scope_session, owner_id;
     stqr_commit_mark pending, synced, detached;
     struct sq_prefix *detached_extra; unsigned detached_count;
@@ -71,6 +72,7 @@ struct stqr_client {
     stqr_id bucket, runtime, scope_client;
     stqr_id node, cluster, process_boot, write_epoch;
     int write_epoch_resumed;
+    stqr_id socket_id, drained;
     stqr_u64 scope_sequence, scope_session, owner_sequence;
     stqr_request_owner completing_owner, failed_owner;
     int status, accepted_visibility, nonblocking_owners;
@@ -355,6 +357,7 @@ static void save_channel(stqr_client *c) {
     s->socket=c->socket; memcpy(s->host,c->host,sizeof(s->host));
     memcpy(s->authority,c->authority,sizeof(s->authority)); s->port=c->port;
     s->node=c->node;s->cluster=c->cluster;s->process_boot=c->process_boot;s->write_epoch=c->write_epoch;s->write_epoch_resumed=c->write_epoch_resumed;
+    s->socket_id=c->socket_id;s->drained=c->drained;
     s->runtime=c->runtime; s->capabilities=c->capabilities; s->scope_session=c->scope_session;
     s->pending=c->pending_mark; s->synced=c->synced_mark; s->detached=c->detached_mark; s->detached_extra=c->detached_extra; s->detached_count=c->detached_count; s->lost=c->durability_lost;
 }
@@ -362,6 +365,7 @@ static void load_channel(stqr_client *c,struct sq_channel *s) {
     c->active=s; c->socket=s->socket; memcpy(c->host,s->host,sizeof(c->host));
     memcpy(c->authority,s->authority,sizeof(c->authority)); c->port=s->port;
     c->node=s->node;c->cluster=s->cluster;c->process_boot=s->process_boot;c->write_epoch=s->write_epoch;c->write_epoch_resumed=s->write_epoch_resumed;
+    c->socket_id=s->socket_id;c->drained=s->drained;
     c->runtime=s->runtime; c->capabilities=s->capabilities; c->scope_session=s->scope_session;
     c->pending_mark=s->pending; c->synced_mark=s->synced; c->detached_mark=s->detached; c->detached_extra=s->detached_extra; c->detached_count=s->detached_count; c->durability_lost=s->lost;
     s->used=++c->channel_clock;
@@ -1004,6 +1008,10 @@ static int reply_active(stqr_client *c, unsigned op, stqr_id id, struct buf *res
                     int decoded = redirect_patch(c,value,n);
                     if (decoded) headers.err = decoded;
                 }
+                if (tags[i] == 51 && op == 1 && !headers.err) {
+                    if (n!=32 || zero(value,16)) headers.err=-EPROTO;
+                    else {memcpy(c->socket_id.bytes,value,16);memcpy(c->drained.bytes,value+16,16);}
+                }
                 if (tags[i] == 50 && op == 1 && !headers.err) headers.err=observe_process_identity(c,value,n);
                 if ((tags[i] == 48 || tags[i] == 49) && !headers.err) {
                     struct buf mark = {.p = (stqr_u8 *)value, .n = n};
@@ -1173,7 +1181,7 @@ static int request(stqr_client *c, unsigned op, struct buf *body, stqr_id id, in
 static int connect_active_once(stqr_client *c) {
     struct buf body = {0}, result = {0}; stqr_id id = {{0}}; int err;
     if (!c) return -EINVAL;
-    stqr_id previous_node=c->node, previous_cluster=c->cluster;
+    stqr_id previous_node=c->node, previous_cluster=c->cluster, prior=c->socket_id;
     stqr_u64 previous_capabilities=c->capabilities;
     broken(c); c->status = 0;
     err = sq_connect(&c->socket, c->host, c->port, c->timeout);
@@ -1181,7 +1189,10 @@ static int connect_active_once(stqr_client *c) {
     if (err) { broken(c); return err; }
     c->status = 0;
     memset(&c->process_boot,0,sizeof(c->process_boot));memset(&c->write_epoch,0,sizeof(c->write_epoch));c->write_epoch_resumed=0;
-    number(&body, 2, 2); number(&body, 2, 2); number(&body, STQR_CAP_DURABILITY|STQR_CAP_CONNECTION_SYNC|STQR_CAP_ACCEPTED_STREAMS|STQR_CAP_ORDERED_MUTATION_PUSH|STQR_CAP_RESTART_RECONCILIATION|STQR_CAP_DIGEST_TRAILER, 8); blob(&body, "stqr-c", 6);
+    number(&body, 2, 2); number(&body, 2, 2); number(&body, STQR_CAP_DURABILITY|STQR_CAP_CONNECTION_SYNC|STQR_CAP_ACCEPTED_STREAMS|STQR_CAP_ORDERED_MUTATION_PUSH|STQR_CAP_RESTART_RECONCILIATION|STQR_CAP_SOCKET_DRAIN|STQR_CAP_DIGEST_TRAILER, 8); blob(&body, "stqr-c", 6);
+    if ((previous_capabilities&STQR_CAP_SOCKET_DRAIN) && !zero(prior.bytes,16))
+        put(&body,prior.bytes,16);
+    memset(&c->socket_id,0,sizeof(c->socket_id));memset(&c->drained,0,sizeof(c->drained));
     err = request(c, 1, &body, id, 0, &result, NULL);
     if (!err) {
         if (readnum(&result, 2) != 2) result.err = -EPROTO;
@@ -1198,6 +1209,7 @@ static int connect_active_once(stqr_client *c) {
     if (err) {
         /* An unverified HELLO must not replace the identity expected by the
          * next attempt or enable restart proofs from this failed handshake. */
+        c->socket_id=prior;memset(&c->drained,0,sizeof(c->drained));
         c->node=previous_node;c->cluster=previous_cluster;c->capabilities=previous_capabilities;
         memset(&c->process_boot,0,sizeof(c->process_boot));memset(&c->write_epoch,0,sizeof(c->write_epoch));c->write_epoch_resumed=0;
         broken(c);
@@ -1428,6 +1440,7 @@ int stqr_owner_reconnect_begin(stqr_client *c,const stqr_request_owner *ticket,s
     memcpy(d->format,c->format,sizeof(d->format));memcpy(d->bucket_selector,c->bucket_selector,sizeof(d->bucket_selector));
     d->bucket=c->bucket;d->timeout=c->timeout;d->accepted_visibility=c->accepted_visibility;
     d->node=s->node;d->cluster=c->cluster;
+    if(unknown_channel_pending(c,s))d->socket_id=s->socket_id;
     /* The private dial inherits this owner's negotiated retry policy even
      * before its first replacement HELLO can be received. */
     d->capabilities=s->capabilities;
@@ -1455,6 +1468,7 @@ int stqr_owner_reconnect_finish(stqr_client *c,stqr_owner_reconnect *p) {
                 s->socket=d->socket;d->socket=NULL;save_channel(d);
                 s->runtime=d->runtime;s->capabilities=d->capabilities;s->scope_session=d->scope_session;
                 s->node=d->node;s->cluster=d->cluster;s->process_boot=d->process_boot;s->write_epoch=d->write_epoch;s->write_epoch_resumed=d->write_epoch_resumed;
+                s->socket_id=d->socket_id;s->drained=d->drained;
                 s->receive_error=0;installed=1;
                 if(c->readable)sq_set_readable(s->socket,c->readable,c->readable_arg);
                 if(previous==s)load_channel(c,s);

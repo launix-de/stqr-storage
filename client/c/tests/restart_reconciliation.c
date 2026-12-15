@@ -121,7 +121,35 @@ static void legacy_and_body_guards(void) {
     c=fixture(&owner,&replacement);c->durability_lost=1;identity(c,owner,&replacement,1,2,5,4,1);
     assert(stqr_connection_sync_async(c,completed,&fence)==-ESTALE);stqr_close(c);
 }
+static void same_process_drain(void) {
+    struct stqr_socket old={.hold=1},replacement={.reply_length=4};
+    struct sq_channel *owner;
+    stqr_client *c=fixture(&owner,&old);
+    stqr_options options={.accepted=1};options.request_id.bytes[0]=42;
+    stqr_object_id object={{8}};
+    struct result r={0},retry={0},fence={0};
+    c->socket_id.bytes[0]=19;c->capabilities|=STQR_CAP_SOCKET_DRAIN;save_channel(c);
+    assert(!stqr_cas_async(c,object,1,0,"old!",4,"new!",4,&options,completed,&r));
+    broken(c);
+    assert(r.error==-EINPROGRESS);
+    c->scope_session=2;identity(c,owner,&replacement,1,2,3,4,0);
+    c->socket_id.bytes[0]=20;c->drained.bytes[0]=18;
+    c->capabilities|=STQR_CAP_SOCKET_DRAIN;save_channel(c);
+    assert(stqr_cas_async(c,object,1,0,"old!",4,"new!",4,&options,completed,&retry)==-ESTALE);
+    assert(!replacement.calls[0x118]);
+    c->drained.bytes[0]=19;save_channel(c);
+    assert(stqr_connection_sync_async(c,completed,&fence)==-ESTALE);
+    assert(stqr_cas_async(c,object,1,0,"old!",4,"WRNG",4,&options,completed,&retry)==-ESTALE);
+    assert(!stqr_cas_async(c,object,1,0,"old!",4,"new!",4,&options,completed,&retry));
+    poll_result(c,&retry);
+    assert(!retry.error && !unknown_blocks(c) && c->unknown_count==1);
+    assert(!stqr_connection_sync_async(c,completed,&fence));
+    poll_result(c,&fence);
+    assert(!fence.error && !c->unknown_count);
+    stqr_close(c);
+}
 int main(void) {
+    same_process_drain();
     cas_restart();reconciled_prefix_survives_another_restart();put_restart();preadmission_memory_and_recovery_reserve();legacy_and_body_guards();
     puts("C_RESTART_RECONCILIATION_PASS owned_body quiescence real_fence admission_reserve");return 0;
 }
