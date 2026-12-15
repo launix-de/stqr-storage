@@ -194,7 +194,9 @@ func TestSubscriptionStoreBoundedAndInvalidated(t *testing.T) {
 	if _, err = writer.Put(ctx, second, []byte("second"), client.PutOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	cache := client.NewSubscriptionStore(reader, 600)
+	// One small snapshot fits including the decoded attribute and directory
+	// key allowance (768 bytes per subscription). Two must trigger eviction.
+	cache := client.NewSubscriptionStore(reader, 1<<10)
 	defer cache.Close()
 	for i := 0; i < 100; i++ {
 		data, _, err := cache.Get(ctx, first)
@@ -231,6 +233,11 @@ func TestSubscriptionStoreBoundedAndInvalidated(t *testing.T) {
 	}
 	if _, err = cache.CAS(ctx, first, 0, []byte("first"), []byte("wrong"), client.CASOptions{Scope: client.CASObject, MutationOptions: client.MutationOptions{}}); !errors.Is(err, client.ErrPrecondition) {
 		t.Fatal(err)
+	}
+	// A failed CAS drops the first subscription. Refill it so loading the
+	// second object actually exercises the LRU budget.
+	if data, _, err := cache.Get(ctx, first); err != nil || string(data) != "updated" {
+		t.Fatal(string(data), err)
 	}
 	if data, _, err := cache.Get(ctx, second); err != nil || string(data) != "second" {
 		t.Fatal(string(data), err)
