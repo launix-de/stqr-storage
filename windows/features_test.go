@@ -131,3 +131,48 @@ func TestWindowsNativeOverlayView(t *testing.T) {
 		t.Fatal("readonly overlay mutated", err)
 	}
 }
+
+func TestWindowsOverlayLinkedFile(t *testing.T) {
+	ctx := context.Background()
+	store := client.NewMemoryFilesystemStore()
+	lower, err := client.OpenFilesystem(ctx, store, client.FSOptions{Create: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := client.FilesystemRootID()
+	file, err := lower.Create(ctx, root, "original", 0644, 0, 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = lower.Link(ctx, root, "alias", file.ID); err != nil {
+		t.Fatal(err)
+	}
+	upper := client.NewMemoryFilesystemStore()
+	mount := func() *Filesystem {
+		o, e := client.OpenOverlayFilesystem(ctx, store, upper, client.OverlayOptions{LowerBucketID: client.BucketID{1}})
+		if e != nil {
+			t.Fatal(e)
+		}
+		return New(ctx, o, false)
+	}
+	f := mount()
+	if err = f.SetXattr("/alias", "user.test", []byte("private"), 1); err != nil {
+		t.Fatal(err)
+	}
+	if err = f.Rename("/alias", "/moved", 0); err != nil {
+		t.Fatal(err)
+	}
+	if info, e := f.Lookup("/moved"); e != nil || info.ID != file.ID || info.Nlink != 2 {
+		t.Fatal(info, e)
+	}
+	if err = f.Remove("/moved", false); err != nil {
+		t.Fatal(err)
+	}
+	f = mount()
+	if info, e := f.Lookup("/original"); e != nil || info.ID != file.ID || info.Nlink != 1 {
+		t.Fatal(info, e)
+	}
+	if data, e := f.GetXattr("/original", "user.test"); e != nil || string(data) != "private" {
+		t.Fatal(string(data), e)
+	}
+}

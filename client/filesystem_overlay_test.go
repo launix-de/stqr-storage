@@ -549,3 +549,105 @@ func TestOverlayReadOnlyNeverMutates(t *testing.T) {
 		t.Fatal("readonly initialization accepted", err)
 	}
 }
+
+func TestOverlayLinkedManifest(t *testing.T) {
+	ctx := context.Background()
+	lower, edited, base, upper, file, dir := overlayFixture(t, nil)
+	root := FilesystemRootID()
+	must := func(step string, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("%s: %v", step, err)
+		}
+	}
+	_, err := lower.Link(ctx, dir.ID, "alias", file.ID)
+	must("seed alias", err)
+	link, err := lower.Symlink(ctx, root, "relative", "conf.json", 0, 0)
+	must("seed symlink", err)
+	must("seed attribute", lower.SetXattr(ctx, file.ID, "user.test", []byte("original"), 0))
+	open := func(store *MemoryFilesystemStore) *OverlayFilesystem {
+		o, err := OpenOverlayFilesystem(ctx, base, store, OverlayOptions{LowerBucketID: BucketID{1}})
+		must("mount", err)
+		return o
+	}
+	sibling := open(NewMemoryFilesystemStore())
+	check := func(step, alias, content, attr string) {
+		t.Helper()
+		for _, v := range []struct {
+			name              string
+			fs                FilesystemView
+			alias, data, attr string
+		}{
+			{"edited", edited, alias, content, attr}, {"base", lower, "alias", "base-config", "original"}, {"sibling", sibling, "alias", "base-config", "original"}} {
+			where := step + "/" + v.name
+			info, err := v.fs.Lookup(ctx, root, "conf.json")
+			must(where, err)
+			links := uint32(1)
+			for _, candidate := range []string{"alias", "moved"} {
+				other, e := v.fs.Lookup(ctx, dir.ID, candidate)
+				if candidate == v.alias {
+					links = 2
+					if e != nil || other.ID != file.ID || other.Nlink != 2 {
+						t.Fatalf("%s expected shared alias %s, got %+v %v", where, candidate, other, e)
+					}
+				} else if !errors.Is(e, syscall.ENOENT) {
+					t.Fatalf("%s expected %s absent, got %v", where, candidate, e)
+				}
+			}
+			if info.ID != file.ID || info.Nlink != links {
+				t.Fatalf("%s want %d links to %x, got %+v", where, links, file.ID, info)
+			}
+			posix := v.fs.(interface {
+				Readlink(context.Context, ObjectID) ([]byte, error)
+				GetXattr(context.Context, ObjectID, string) ([]byte, error)
+			})
+			target, e := posix.Readlink(ctx, link.ID)
+			must(where, e)
+			value, e := posix.GetXattr(ctx, info.ID, "user.test")
+			must(where, e)
+			data := make([]byte, info.Size)
+			_, e = v.fs.ReadAt(ctx, info.ID, data, 0)
+			must(where, e)
+			if string(target) != "conf.json" || string(value) != v.attr || string(data) != v.data {
+				t.Fatalf("%s want conf.json %q %q, got %q %q %q", where, v.attr, v.data, target, value, data)
+			}
+		}
+	}
+	check("before", "alias", "base-config", "original")
+	_, err = edited.WriteAt(ctx, file.ID, []byte("test"), 0)
+	must("write", err)
+	check("write", "alias", "test-config", "original")
+	must("attribute", edited.SetXattr(ctx, file.ID, "user.test", []byte("private"), 2))
+	check("attribute", "alias", "test-config", "private")
+	must("rename", edited.Rename(ctx, dir.ID, "alias", dir.ID, "moved"))
+	check("rename", "moved", "test-config", "private")
+	_, err = checkOverlayFilesystem(ctx, edited, &fsckMemory{MemoryFilesystemStore: upper})
+	must("fsck", err)
+	edited = open(upper)
+	check("remount", "moved", "test-config", "private")
+	must("unlink", edited.Unlink(ctx, dir.ID, "moved"))
+	check("unlink", "", "test-config", "private")
+	edited = open(upper)
+	check("final", "", "test-config", "private")
+	if base.writes != 0 {
+		t.Fatal("attempted lower mutation", base.writes)
+	}
+}
+
+func TestOverlayUnlinkBeforeCopy(t *testing.T) {
+	ctx := context.Background()
+	lower, o, _, _, file, _ := overlayFixture(t, nil)
+	root := FilesystemRootID()
+	if _, err := lower.Link(ctx, root, "alias", file.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := o.Rename(ctx, root, "alias", root, "conf.json"); err != nil {
+		t.Fatal(err)
+	}
+	if err := o.Unlink(ctx, root, "alias"); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := o.Lookup(ctx, root, "conf.json"); err != nil || info.Nlink != 1 {
+		t.Fatal(info, err)
+	}
+}

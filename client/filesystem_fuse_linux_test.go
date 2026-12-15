@@ -688,3 +688,22 @@ func TestFilesystemFUSEBuffersSeveralBlocksBeforePublication(t *testing.T) {
 		t.Fatal(errno)
 	}
 }
+
+func TestFUSEOverlayXattrs(t *testing.T) {
+	ctx := context.Background()
+	lower, o, _, _, file, _ := overlayFixture(t, nil)
+	if _, err := lower.Link(ctx, FilesystemRootID(), "alias", file.ID); err != nil {
+		t.Fatal(err)
+	}
+	n := &FSNode{filesystem: o, id: file.ID}
+	if e := n.Setxattr(ctx, "user.test", []byte("upper"), 1); e != 0 {
+		t.Fatal(e)
+	}
+	data := make([]byte, 5)
+	if size, e := n.Getxattr(ctx, "user.test", data); e != 0 || size != 5 || string(data) != "upper" {
+		t.Fatal(size, e, string(data))
+	}
+	if e := n.Removexattr(ctx, "user.test"); e != 0 {
+		t.Fatal(e)
+	}
+}

@@ -673,7 +673,7 @@ static int ov_entries_info(struct ks_fs *f, struct ks_overlay_state *s, stqr_obj
 	for (size_t i = 0; i < n; i++) {
 		if (d && ov_entry_at(s, d, base[i].name) >= 0)
 			continue;
-		if (ov_upper_ref(s, base[i].id)) {
+		if (s->policies && ov_upper_ref(s, base[i].id)) {
 			err = -EOPNOTSUPP;
 			goto fail;
 		}
@@ -751,7 +751,7 @@ static int ov_child_proven(struct ks_fs *f, struct ks_overlay_state *s, stqr_obj
 		lower_info = lower.info;
 		err = ov_lower_child(f->lower, &lower.node, name, &child);
 		if (!err) {
-			if (ov_upper_ref(s, child))
+			if (s->policies && ov_upper_ref(s, child))
 				err = -EOPNOTSUPP;
 			else
 				*out = child;
@@ -1282,7 +1282,7 @@ static int ov_destination(struct ks_fs *f, struct ks_overlay_state *s, stqr_obje
 	*out = path;
 	return 0;
 }
-static int ov_copy_inode(struct ks_fs *f, stqr_object_id id, const char *path, bool data_write)
+static int ov_copy_inode(struct ks_fs *f, struct ks_overlay_state *s, stqr_object_id id, const char *path, bool data_write)
 {
 	struct ks_snapshot *images = sq_alloc(2 * sizeof(*images));
 	struct ks_snapshot *upper = images, *base = images ? images + 1 : NULL;
@@ -1306,7 +1306,7 @@ static int ov_copy_inode(struct ks_fs *f, stqr_object_id id, const char *path, b
 	if (err)
 		goto done;
 	n = base->node;
-	if (n.kind == 2 || (n.kind == 1 && n.links > 1) || (data_write && n.kind != 1)) {
+	if (n.kind == 2 || (s->policies && n.links > 1) || (data_write && n.kind != 1)) {
 		err = -EOPNOTSUPP;
 		goto done;
 	}
@@ -1351,7 +1351,7 @@ static int ov_mark_orphan(struct ks_fs *f, struct ks_overlay_state *s,
 		err = 0; /* lower-only whiteouts own no upper payload */
 	else if (!err) {
 		next = old->node;
-		next.links = 0;
+		next.links = next.links ? next.links - 1 : 0;
 		next.ctime = ktime_get_real_ns();
 		err = member_set(&s->orphan_member, old, &next);
 		if (!err) {
@@ -1437,7 +1437,7 @@ int ks_overlay_copyup(struct ks_fs *f, stqr_object_id id)
 		err = ov_writable(f, s, id, &path);
 		if (err)
 			goto end;
-		err = ov_copy_inode(f, id, path, true);
+		err = ov_copy_inode(f, s, id, path, true);
 		if (err)
 			goto end;
 		slash = strrchr(path, '/');
@@ -1621,6 +1621,11 @@ int ks_overlay_remove(struct ks_fs *f, stqr_object_id parent, const char *name, 
 		err = ov_destination(f, s, parent, name, dir, &path);
 		if (err)
 			goto end;
+		if (!dir && child.node.links > 1) {
+			err = ov_copy_inode(f, s, id, path, false);
+			if (err)
+				goto end;
+		}
 		if (dir) {
 			err = ov_entries(f, s, id, &entries, &n);
 			if (err)
@@ -1715,6 +1720,8 @@ int ks_overlay_rename(struct ks_fs *f, stqr_object_id from, const char *name, st
 		}
 		if (eqid(from, to) && !strcmp(name, newname))
 			goto end;
+		if (exists && eqid(id, other))
+			goto end;
 		if (source.node.kind == 2 && ov_below(newpath, oldpath)) {
 			err = -EINVAL;
 			goto end;
@@ -1750,14 +1757,14 @@ int ks_overlay_rename(struct ks_fs *f, stqr_object_id from, const char *name, st
 		if (source.node.kind == 2)
 			err = ov_dir(f, s, id, &d);
 		else
-			err = ov_copy_inode(f, id, oldpath, false);
+			err = ov_copy_inode(f, s, id, oldpath, false);
 		if (err)
 			goto end;
 		if (exists) {
 			if (dest.node.kind == 2)
 				err = ov_dir(f, s, other, &d);
 			else
-				err = ov_copy_inode(f, other, newpath, false);
+				err = ov_copy_inode(f, s, other, newpath, false);
 			if (err)
 				goto end;
 		}

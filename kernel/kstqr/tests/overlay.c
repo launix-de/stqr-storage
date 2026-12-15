@@ -155,7 +155,48 @@ static void atomic_checkpoint(void)
  free(data);
  puts("KSTQR_ATOMIC_CHECKPOINT_PASS");
 }
-int main(void){
+static void links(const char *root, const char *alias, int changed)
+{
+ struct stat st, other;
+ char buf[64]={0};
+ CHECK(!chdir(root));
+ CHECK(!stat("go.txt",&st));
+ fprintf(stderr,"overlay-links root=%s alias=%s got nlink=%lu expected=%d\n",
+         root,alias?alias:"-", (unsigned long)st.st_nlink,alias?2:1);
+ CHECK(st.st_nlink==(alias?2u:1u));
+ if(alias){
+  CHECK(!stat(alias,&other));
+  CHECK(st.st_ino==other.st_ino && other.st_nlink==2);
+ }
+ CHECK(getxattr("go.txt","user.from-go",buf,sizeof buf)==11);
+ CHECK(!memcmp(buf,changed?"VM metadata":"Go metadata",11));
+ CHECK(readlink("go-link",buf,sizeof buf)==6 && !memcmp(buf,"go.txt",6));
+ int fd=open("go-link",O_RDONLY);
+ CHECK(fd>=0 && read(fd,buf,sizeof buf)==13);
+ CHECK(!memcmp(buf,changed?"Hello from Go":"hello from Go",13));
+ CHECK(!close(fd));
+ CHECK(!chdir("/"));
+}
+
+int main(int argc,char **argv){
+ if(argc==2){
+  if(!strcmp(argv[1],"edit")){
+   links("/mnt","go-alias",0);
+   int fd=open("/mnt/go-alias",O_WRONLY);
+   CHECK(fd>=0 && write(fd,"H",1)==1 && !fsync(fd) && !close(fd));
+   CHECK(!setxattr("/mnt/go.txt","user.from-go","VM metadata",11,XATTR_REPLACE));
+   links("/mnt","go-alias",1);
+   CHECK(!rename("/mnt/go-alias","/mnt/moved-alias"));
+   links("/mnt","moved-alias",1);
+   CHECK(!unlink("/mnt/moved-alias"));
+  } else if(!strcmp(argv[1],"sibling")){
+   links("/fresh","go-alias",0);
+   return 0;
+  }
+  links("/mnt",NULL,1);
+  links("/readonly","go-alias",0);
+  return 0;
+ }
  legacy_local_index();
  atomic_checkpoint();
  mutable_sparse_read();

@@ -1575,8 +1575,7 @@ test "$(cat /mnt/allowed)" = lower-live
 test "$(readlink /mnt/go-link)" = go.txt
 chmod 0600 /mnt/overlay-source
 printf Q | dd of=/mnt/overlay-source bs=1 seek=1048580 count=1 conv=notrunc
-rm /mnt/go-link
-test ! -L /mnt/go-link
+/overlay-test edit
 ln -s overlay-source /mnt/new-link
 mkdir /mnt/directory
 echo kernel > /mnt/directory/new
@@ -1590,6 +1589,8 @@ sync
 umount /mnt
 /mount.kstqr --uri %[1]s --bucket %[2]s --readonly-bucket %[3]s --credentials /credentials /mnt
 test "$(cat /mnt/new-file)" = kernel-created
+/overlay-test remount
+rm /mnt/go-link
 test ! -L /mnt/go-link
 test "$(readlink /mnt/new-link)" = overlay-source
 test "$(stat -c %%a /mnt)" = 700
@@ -1598,6 +1599,7 @@ test "$(dd if=/mnt/overlay-source bs=1 skip=1048580 count=1)" = Q
 umount /mnt
 if /mount.kstqr --uri %[1]s --bucket %[4]s --readonly-bucket %[3]s --whitelist other --credentials /credentials /fresh; then exit 1; fi
 /mount.kstqr --uri %[1]s --bucket %[4]s --readonly-bucket %[3]s --whitelist allowed,work/ --credentials /credentials /fresh
+/overlay-test sibling
 if echo blocked > /fresh/go.txt; then exit 1; fi
 if chmod 0600 /fresh/go.txt; then exit 1; fi
 echo allowed > /fresh/allowed
