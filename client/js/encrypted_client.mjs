@@ -82,42 +82,37 @@ export class EncryptedClient {
     const {data}=await this.raw.getRange(await this._id(oid),offset,length,o);
     return {cipher:data,plain:await this.codec.decryptBlock(oid,index,data)};
   }
-  async _read(oid,offset,length,o={}) {
-    offset=BigInt(offset);length=BigInt(length);
-    if(offset<0n||length<0n||offset+length>0xffffffffffffffffn)throw RangeError('Invalid encrypted range');
-    const rawInfo=await this._stat(oid,o), info=this._info(rawInfo), count=clipped(offset,length,info.length);
-    if(count>BigInt(MAX_OBJECT))throw RangeError('Use getRangeTo for payloads above 16 MiB');
-    const out=new Uint8Array(Number(count));
-    if(count===0n)return {data:out,info};
-    const first=offset/BigInt(PLAIN_BLOCK), last=(offset+count-1n)/BigInt(PLAIN_BLOCK);
-    for(let i=first;i<=last;i++){
-      const {plain}=await this._block(oid,i,rawInfo,o);
-      const from=i*BigInt(PLAIN_BLOCK), begin=offset>from?Number(offset-from):0;
-      const end=offset+count-from<BigInt(plain.length)?Number(offset+count-from):plain.length;
-      if(end>begin)out.set(plain.subarray(begin,end),Number(from+BigInt(begin)-offset));
+  async _read(oid,offset,length,o={},sink=null) {
+    offset=BigInt(offset);
+    if(length!==null)length=BigInt(length);
+    if(offset<0n||(length!==null&&(length<0n||offset+length>0xffffffffffffffffn)))throw RangeError('Invalid encrypted range');
+    const rawInfo=await this._stat(oid,o), info=this._info(rawInfo);
+    const count=clipped(offset,length??info.length,info.length);
+    if(!sink&&count>BigInt(MAX_OBJECT))throw RangeError('Use getRangeTo for payloads above 16 MiB');
+    const out=sink?null:new Uint8Array(Number(count));
+    // Iterate in object coordinates so adjacent slices never fetch the same frame.
+    for(let at=offset;at<offset+count;){
+      const index=at/BigInt(PLAIN_BLOCK);
+      const {plain}=await this._block(oid,index,rawInfo,o);
+      const begin=Number(at%BigInt(PLAIN_BLOCK));
+      const take=Math.min(PLAIN_BLOCK-begin,Number(offset+count-at));
+      if(plain.length<begin+take)throw Error('Short encrypted frame');
+      const part=plain.subarray(begin,begin+take);
+      if(sink)await sink(part);
+      else out.set(part,Number(at-offset));
+      at+=BigInt(take);
     }
     return {data:out,info};
   }
-  async get(oid,o={}) { const info=await this.stat(oid,o);return this._read(oid,0n,info.length,o); }
-  getRange(oid,offset,length,o={}) { return this._read(oid,offset,length,o); }
+  get(oid,o={}) {return this._read(oid,0n,null,o)}
+  async getRange(oid,offset,length,o={}) {return this._read(oid,offset,BigInt(length),o)}
   async getTo(oid,sink,o={}) {
-    const info=await this.stat(oid,o);
-    for(let at=0n;at<info.length;at+=BigInt(PLAIN_BLOCK)){
-      const {data}=await this._read(oid,at,BigInt(PLAIN_BLOCK),o);
-      await sink(data);
-    }
-    return info;
+    if(typeof sink!=='function')throw TypeError('Invalid sink');
+    return (await this._read(oid,0n,null,o,sink)).info;
   }
   async getRangeTo(oid,offset,length,sink,o={}) {
-    offset=BigInt(offset);length=BigInt(length);
-    const info=await this.stat(oid,o);
-    const count=clipped(offset,length,info.length);
-    for(let at=0n;at<count;at+=BigInt(PLAIN_BLOCK)){
-      const take=count-at<BigInt(PLAIN_BLOCK)?count-at:BigInt(PLAIN_BLOCK);
-      const {data}=await this._read(oid,offset+at,take,o);
-      await sink(data);
-    }
-    return info;
+    if(typeof sink!=='function')throw TypeError('Invalid sink');
+    return (await this._read(oid,offset,BigInt(length),o,sink)).info;
   }
   async getRangeToMatching(oid,offset,length,condition,sink,o={}) {
     offset=BigInt(offset);length=BigInt(length);

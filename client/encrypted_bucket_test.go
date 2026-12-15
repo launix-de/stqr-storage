@@ -218,3 +218,59 @@ func TestEncryptedBucketLargeAppendFrom(t *testing.T) {
 		t.Fatalf("bounded conditional encrypted read: %+v %v", info, err)
 	}
 }
+
+func TestEncryptedRangeBudget(t *testing.T) {
+	peer, server := newWirePeer(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	c, err := Dial(ctx, server.URL, "user", "credential", peer.bucket, "fs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	key, id := [32]byte{1}, ObjectID{7}
+	c.mu.Lock()
+	c.encrypted, c.encryptionKey = true, key
+	c.mu.Unlock()
+	data := make([]byte, 1<<20)
+	for i := range data {
+		data[i] = byte(i * 37)
+	}
+	if _, err = c.Put(ctx, id, data, PutOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	ref, _, err := c.Get(ctx, id)
+	if err != nil || !bytes.Equal(ref, data) {
+		t.Fatal("reference", err)
+	}
+	for _, stream := range []bool{false, true} {
+		for _, r := range [][3]uint64{{255 * 4096, 4096, 1}, {9, 4087, 1}, {4095, 8194, 4}, {12, 0, 0}, {1048575, 20, 1}, {1048576, 1, 0}, {1048577, 1, 0}} {
+			off, n, frames := r[0], r[1], r[2]
+			before := peer.readBytes.Load()
+			var out []byte
+			var info ObjectInfo
+			if stream {
+				var buf bytes.Buffer
+				info, err = c.GetRangeTo(ctx, id, off, n, &buf)
+				out = buf.Bytes()
+			} else {
+				out, info, err = c.GetRange(ctx, id, off, n)
+			}
+			size := uint64(len(ref))
+			got := peer.readBytes.Load() - before
+			if err != nil || info.Length != size || !bytes.Equal(out, ref[min(size, off):min(size, off+n)]) || got != frames*encryptedFullFrameSize {
+				t.Fatalf("stream=%v range=%v got %d payload bytes, length=%d output=%d err=%v", stream, r, got, info.Length, len(out), err)
+			}
+		}
+	}
+	peer.mu.Lock()
+	peer.data[encryptObjectID(key, id)][encryptedFullFrameSize+18] ^= 1
+	peer.mu.Unlock()
+	var buf bytes.Buffer
+	if _, err = c.GetRangeTo(ctx, id, 4096, 1, &buf); err == nil || buf.Len() != 0 {
+		t.Fatal("exposed corrupt frame", err)
+	}
+	if p, _, e := c.GetRange(ctx, id, 4096, 1); e == nil || len(p) != 0 {
+		t.Fatal("accepted corrupt frame", e)
+	}
+}
