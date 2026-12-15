@@ -103,8 +103,11 @@ func TestKSTQRVirtualMachine(t *testing.T) {
 		module = filepath.Join(root, "kstqr.ko")
 	}
 	copyFile(module, "kstqr.ko", 0600)
-	if dependency := os.Getenv("STQR_KERNEL_PRELOAD_MODULE"); dependency != "" {
-		copyFile(dependency, "preload.ko", 0600)
+	var preload strings.Builder
+	for i, dependency := range filepath.SplitList(os.Getenv("STQR_KERNEL_PRELOAD_MODULE")) {
+		name := fmt.Sprintf("preload%d.ko", i)
+		copyFile(dependency, name, 0600)
+		fmt.Fprintf(&preload, "insmod /%s\n", name)
 	}
 	run("cc", "-static", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-o", filepath.Join(initrdRoot, "mount.kstqr"), filepath.Join(root, "mount.c"))
 	run("cc", "-static", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-o", filepath.Join(initrdRoot, "smoke"), filepath.Join(root, "tests/smoke.c"))
@@ -1106,6 +1109,8 @@ insmod /kstqr.ko
 for attempt in 1 2 3 4; do
   if /mount.kstqr --uri @@URL@@ --bucket @@CORRUPT@@ --credentials /credentials /mnt; then exit 1; fi
 done
+# The runner may use umask 077. Keep this negative fixture world-readable.
+chmod 0644 /insecure-credentials
 if /mount.kstqr --uri @@URL@@ --bucket @@BUCKET@@ --credentials /insecure-credentials /mnt; then exit 1; fi
 if /mount.kstqr --uri @@URL@@ --bucket @@BUCKET@@ --credentials /wrong-credentials /mnt; then exit 1; fi
 /mount.kstqr --uri @@URL@@ --bucket @@BUCKET@@ --credentials /readonly-credentials --readonly /readonly
@@ -1882,8 +1887,13 @@ poweroff -f
 	// raw object tests and other fixture buckets retain hexadecimal IDs.
 	init = strings.ReplaceAll(init, "--bucket "+b.ID().String()+" ", "--bucket kernel-vm ")
 	init = strings.ReplaceAll(init, "--readonly-bucket "+b.ID().String()+" ", "--readonly-bucket kernel-vm ")
-	if os.Getenv("STQR_KERNEL_PRELOAD_MODULE") != "" {
-		init = strings.Replace(init, "insmod /kstqr.ko\n", "insmod /preload.ko\ninsmod /kstqr.ko\n", 1)
+	// Some hosted CPUs report these two boot advisories before /init even
+	// runs. Keep them in the serial log. Every kernel WARN, including any
+	// after module loading, must still fail the test.
+	const bootFilter = `awk '/kstqr: loading/{loaded=1} !loaded && /^\[ *[0-9.]+\] (RETBleed: WARNING: Spectre v2 mitigation leaves CPU vulnerable to RETBleed attacks, data leaks possible!|Speculative Return Stack Overflow: WARNING: See https:\/\/kernel[.]org\/doc\/html\/latest\/admin-guide\/hw-vuln\/srso[.]html for mitigation options[.])$/ {next} {print}'`
+	init = strings.ReplaceAll(init, "if dmesg | grep -E", "if dmesg | "+bootFilter+" | grep -E")
+	if preload.Len() > 0 {
+		init = strings.Replace(init, "insmod /kstqr.ko\n", preload.String()+"insmod /kstqr.ko\n", 1)
 	}
 	if err = os.WriteFile(filepath.Join(initrdRoot, "init"), []byte(init), 0755); err != nil {
 		t.Fatal(err)

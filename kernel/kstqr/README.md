@@ -96,3 +96,29 @@ A non-admin test account mounts a disposable encrypted filesystem, writes a
 file and overwrites bytes across a 4096-byte encryption boundary. After a
 remount the guest checks the edit and the host Go client verifies every byte.
 The kernel needs HMAC-SHA256, AES-GCM and Curve25519 available in the guest.
+
+### QEMU CI modes
+
+The KSTQR guest workflow runs seven isolated modes on Ubuntu 24.04 for
+driver, C client and fixture changes. It can also be started manually.
+The guest kernel and headers must match. Only the guest loads modules.
+Install QEMU x86, static BusyBox, cpio, squashfs-tools, Go, static SQLite development files and the kernel
+build toolchain. Supply uncompressed module dependencies in load order
+as a colon-separated list. Omit the list for built-in dependencies.
+
+```sh
+export STQR_KERNEL_IMAGE=/path/to/vmlinuz
+export STQR_KERNEL_HEADERS=/path/to/kernel/headers
+export STQR_KERNEL_PRELOAD_MODULE=/path/to/libcurve25519-generic.ko:/path/to/curve25519-x86_64.ko
+export TMPDIR="$PWD/.check/tmp"
+mkdir -p "$TMPDIR"
+for mode in OVERLAY DIRECTORY_CACHE PLAIN_BIND LOOP READ_WINDOW EDIT_RETRY ENCRYPTED
+do
+    tools/ci/kstqr-vm.sh "$mode" || exit 1
+done
+```
+
+The wrapper uses TCG when KVM is unavailable. A missing test, skip, missing
+guest pass marker or failed command fails the job. Raw serial and test
+logs stay in the private runner directory. Only the filtered marker log
+is uploaded. Locally the files are under TMPDIR when RUNNER_TEMP is unset.
