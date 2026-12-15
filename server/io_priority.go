@@ -11,7 +11,10 @@ import (
 
 // Cooperative priorities at safe I/O boundaries. A running volume transaction
 // finishes atomically; lower-priority work must not wait while holding its locks.
-type ioPriorities struct{ users, rebuilds atomic.Int64 }
+type ioPriorities struct {
+	users, rebuilds atomic.Int64
+	transfers       transferLimits
+}
 
 func (s *Server) waitForUserIO(ctx context.Context) error {
 	// Wait for a quiet foreground interval at each bounded action, but cap
