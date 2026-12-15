@@ -760,11 +760,11 @@ static void encrypted_read_done(void *opaque,int error,int status,void *data,siz
     if(error)sq_secret_free(plain,plain_length);
     sq_free(job);
 }
-static int encrypted_read_async(stqr_client *c,stqr_object_id id,stqr_u64 off,stqr_u64 len,int ranged,int metadata_only,stqr_completion cb,void *arg) {
+static int encrypted_read_async(stqr_client *c,stqr_object_id id,int metadata_only,stqr_completion cb,void *arg) {
     struct sq_encrypted_read *job=sq_alloc(sizeof(*job));int err;
     if(!job)return -ENOMEM;
-    job->client=c;job->id=id;job->offset=off;job->length=len;
-    job->ranged=ranged;job->metadata_only=metadata_only;job->complete=cb;job->arg=arg;
+    job->client=c;job->id=id;
+    job->ranged=0;job->metadata_only=metadata_only;job->complete=cb;job->arg=arg;
     c->crypto_internal=1;
     err=stqr_get_async(c,id,encrypted_read_done,job);
     c->crypto_internal=0;
@@ -774,14 +774,82 @@ static int encrypted_read_async(stqr_client *c,stqr_object_id id,stqr_u64 off,st
 int stqr_get_async(stqr_client *c,stqr_object_id id,stqr_completion cb,void *arg) {
     struct buf b={0};stqr_id rid={{0}};int err;if(!c)return -EINVAL;
     if(c->encrypted&&!c->crypto_internal){if(!cb)return -EINVAL;
-        return encrypted_read_async(c,id,0,0,0,0,cb,arg);}
+        return encrypted_read_async(c,id,0,cb,arg);}
     reference(c,&b,id);number(&b,0,1);err=async_submit(c,0x100,&b,rid,id,0,0,0,0,cb,arg);drop(&b);return err;
 }
-int stqr_get_range_async(stqr_client *c,stqr_object_id id,stqr_u64 off,stqr_u64 len,stqr_completion cb,void *arg) {
-    struct buf b={0};stqr_id rid={{0}};int err;if(!c||len>~(stqr_u64)0-off)return -EINVAL;
-    if(c->encrypted&&!c->crypto_internal){if(!cb)return -EINVAL;
-        return encrypted_read_async(c,id,off,len,1,0,cb,arg);}
-    reference(c,&b,id);number(&b,off,8);number(&b,len,8);number(&b,0,1);err=async_submit(c,0x101,&b,rid,id,0,0,off,len,cb,arg);drop(&b);return err;
+struct sq_range_read {
+    stqr_client *client;
+    stqr_object_id id;
+    stqr_u64 off, len;
+    struct sq_read_window window;
+    stqr_completion complete;
+    void *arg;
+};
+
+static int submit_range_read(struct sq_range_read *job);
+
+static void range_read_done(void *opaque, int error, int status, void *wire,
+                            size_t n, const stqr_info *wire_info)
+{
+    struct sq_range_read *job = opaque;
+    stqr_info info;
+    void *data = NULL;
+    size_t actual = 0;
+    if (error == -EINVAL && status == 400 && job->window.start) {
+        sq_free(wire);
+        /* Probe once for the length when the raw offset was past EOF. */
+        job->window = sq_plan_range(0,0);
+        error = submit_range_read(job);
+        if (!error) return;
+        status = 0;
+    } else {
+        if (!error && !wire_info) error = -EPROTO;
+        if (!error) {
+            info = *wire_info;
+            error = sq_open_window(&job->client->crypto,job->id.bytes,job->window,
+                                   job->off,job->len,wire,n,&info,&data,&actual);
+        }
+        sq_free(wire);
+    }
+    job->complete(job->arg,error,status,data,actual,error ? NULL : &info);
+    sq_free(job);
+}
+
+static int submit_range_read(struct sq_range_read *job)
+{
+    stqr_client *c = job->client;
+    int saved = c->crypto_internal, err;
+    c->crypto_internal = 1;
+    err = stqr_get_range_async(c,job->id,job->window.start,job->window.size,
+                               range_read_done,job);
+    c->crypto_internal = saved;
+    return err;
+}
+
+int stqr_get_range_async(stqr_client *c, stqr_object_id id, stqr_u64 off,
+                         stqr_u64 len, stqr_completion cb, void *arg)
+{
+    struct buf b = {0};
+    stqr_id rid = {{0}};
+    int err;
+    if (!c || len > ~(stqr_u64)0 - off) return -EINVAL;
+    if (c->encrypted && !c->crypto_internal) {
+        struct sq_range_read *job;
+        if (!cb) return -EINVAL;
+        job = sq_alloc(sizeof(*job));
+        if (!job) return -ENOMEM;
+        *job = (struct sq_range_read){c,id,off,len,sq_plan_range(off,len),cb,arg};
+        err = submit_range_read(job);
+        if (err) sq_free(job);
+        return err;
+    }
+    reference(c,&b,id);
+    number(&b,off,8);
+    number(&b,len,8);
+    number(&b,0,1);
+    err = async_submit(c,0x101,&b,rid,id,0,0,off,len,cb,arg);
+    drop(&b);
+    return err;
 }
 int stqr_bucket_space_async(stqr_client *c,stqr_space *space,stqr_completion cb,void *arg) {
     struct buf body={0};stqr_id rid;int err;
@@ -795,7 +863,7 @@ int stqr_bucket_space_async(stqr_client *c,stqr_space *space,stqr_completion cb,
 int stqr_stat_async(stqr_client *c,stqr_object_id id,stqr_completion cb,void *arg) {
     struct buf b={0};stqr_id rid={{0}};int err;if(!c)return -EINVAL;reference(c,&b,id);
     if(c->encrypted&&!c->crypto_internal){drop(&b);if(!cb)return -EINVAL;
-        return encrypted_read_async(c,id,0,0,0,1,cb,arg);}
+        return encrypted_read_async(c,id,1,cb,arg);}
     err=async_submit(c,0x107,&b,rid,id,0,0,0,0,cb,arg);drop(&b);return err;
 }
 struct sq_encrypted_cas {

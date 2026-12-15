@@ -42,6 +42,15 @@ int policy_send(struct stqr_socket *socket,const void *data,size_t size) {
     assert(readnum(&input,1)==1);unsigned kind=(unsigned)readnum(&input,1);
     unsigned op=(unsigned)readnum(&input,2);const stqr_u8 *id=take(&input,16);assert(op<512 && id);
     socket->calls[op]++;
+    if(op==0x101) {
+        /* The encrypted range probe reads one aligned block at index 255. */
+        assert(take(&input,80));
+        assert(readnum(&input,8)==255*SQ_CIPHER_BLOCK);
+        assert(readnum(&input,8)==SQ_CIPHER_BLOCK);
+        assert(!readnum(&input,1) && !done(&input));
+        drop(&input);
+        return SQ_SEND_NOT_SUBMITTED;
+    }
     if(op==0x110&&socket->expect_retired_before_subscribe)assert(socket->calls[0x111]==(unsigned)socket->expect_retired_before_subscribe);
     if(op==0x11b && socket->fail_space_send){drop(&input);return socket->fail_space_send==1?SQ_SEND_NOT_SUBMITTED:-EINTR;}
     if(kind==0){
@@ -875,7 +884,30 @@ static void interrupted_poll_preserves_session(int receive) {
     puts(receive?"C interrupted receive keeps live session and in-flight write":
                  "C interrupted wait keeps live session and in-flight write");
 }
+static void encrypted_range_request(void) {
+    for(int async=0;async<=1;async++) {
+        struct stqr_socket socket={0};
+        stqr_client *c=space_client(&socket);
+        stqr_u8 key[32]={1};
+        stqr_object_id object={{7}};
+        struct result result={0};
+        void *data=NULL;
+        size_t n=0;
+        stqr_info info={0};
+        assert(!sq_bucket_crypto_init(&c->crypto,key,key));
+        c->encrypted=c->encryption_ready=1;
+        if(async)
+            assert(stqr_get_range_async(c,object,255*4096,4096,completed,&result));
+        else
+            assert(stqr_get_range(c,object,255*4096,4096,&data,&n,&info));
+        assert(socket.calls[0x101]==1 && !socket.calls[0x100]);
+        assert(!result.called && !data && !n && !stqr_async_pending(c));
+        assert(!c->crypto_internal);
+        stqr_close(c);
+    }
+}
 int main(void) {
+    encrypted_range_request();
     interrupted_poll_preserves_session(0);
     interrupted_poll_preserves_session(1);
     scoped_mutation_push_order();

@@ -116,14 +116,14 @@ static int sq_encrypt_value(const struct sq_bucket_crypto *crypto, const stqr_u8
     *output=wire;*output_length=total;return 0;
 }
 
-static int sq_decrypt_value(const struct sq_bucket_crypto *crypto, const stqr_u8 id[32],
-                            const void *input, size_t length,
+static int sq_decrypt_frames(const struct sq_bucket_crypto *crypto, const stqr_u8 id[32],
+                            stqr_u64 index, const void *input, size_t length,
                             stqr_u8 **output, size_t *output_length)
 {
     const stqr_u8 *wire = input;
     stqr_u64 plain_length;
     stqr_u8 *plain;
-    size_t at=0, written=0, index=0;
+    size_t at=0, written=0;
     int err=sq_plain_length(length,&plain_length);
     if (err || plain_length>STQR_BUFFER_LIMIT) return err ? err : -E2BIG;
     plain=sq_alloc((size_t)plain_length);
@@ -136,4 +136,82 @@ static int sq_decrypt_value(const struct sq_bucket_crypto *crypto, const stqr_u8
         at+=n;written+=n-SQ_FRAME_OVERHEAD;index++;
     }
     *output=plain;*output_length=written;return 0;
+}
+
+static int sq_decrypt_value(const struct sq_bucket_crypto *crypto, const stqr_u8 id[32],
+                            const void *input, size_t length,
+                            stqr_u8 **output, size_t *output_length)
+{
+    return sq_decrypt_frames(crypto,id,0,input,length,output,output_length);
+}
+
+/* One range reply supplies both the object length and all intersecting frames.
+ * Keep the absolute index for the authenticated data of each frame. */
+struct sq_read_window {
+    stqr_u64 start, size;
+};
+
+static struct sq_read_window sq_plan_range(stqr_u64 off, stqr_u64 len)
+{
+    const stqr_u64 max = ~(stqr_u64)0;
+    stqr_u64 first = off / SQ_PLAIN_BLOCK, blocks;
+    struct sq_read_window w = {0, SQ_CIPHER_BLOCK};
+    /* No representable ciphertext can cover an overflowing frame offset.
+     * Read frame zero to authenticate an empty result and obtain the length. */
+    if (!len || first > max / SQ_CIPHER_BLOCK) return w;
+    w.start = first * SQ_CIPHER_BLOCK;
+    blocks = (off + len - 1) / SQ_PLAIN_BLOCK - first + 1;
+    w.size = blocks > STQR_BUFFER_LIMIT / SQ_CIPHER_BLOCK ?
+             STQR_BUFFER_LIMIT : blocks * SQ_CIPHER_BLOCK;
+    if (w.size > max - w.start) w.size = max - w.start;
+    return w;
+}
+
+static int sq_open_window(const struct sq_bucket_crypto *crypto, const stqr_u8 id[32],
+                          struct sq_read_window w, stqr_u64 off, stqr_u64 len,
+                          const void *wire, size_t n, stqr_info *info,
+                          void **out, size_t *actual)
+{
+    stqr_u64 total, wanted, remaining;
+    size_t skip = off % SQ_PLAIN_BLOCK, decoded;
+    stqr_u8 *plain;
+    int err = sq_plain_length(info->length, &total);
+    if (err || (info->length > SQ_FRAME_OVERHEAD &&
+                info->length % SQ_CIPHER_BLOCK == SQ_FRAME_OVERHEAD))
+        return -EBADMSG;
+    if (w.start > info->length) return -EPROTO;
+    remaining = info->length - w.start;
+    if (n != (remaining < w.size ? remaining : w.size)) return -EPROTO;
+    wanted = off < total ? total - off : 0;
+    if (wanted > len) wanted = len;
+    /* A past-EOF probe may race a grow. Never return bytes from frame zero
+     * for a request that belongs to a different frame. */
+    if (wanted && w.start / SQ_CIPHER_BLOCK != off / SQ_PLAIN_BLOCK)
+        return -EAGAIN;
+    if (wanted > STQR_BUFFER_LIMIT - skip ||
+        (remaining > w.size && n % SQ_CIPHER_BLOCK)) return -E2BIG;
+    if (!n) {
+        if (wanted) return -EPROTO;
+        info->length = total;
+        return 0;
+    }
+    err = sq_decrypt_frames(crypto,id,w.start / SQ_CIPHER_BLOCK,wire,n,&plain,&decoded);
+    if (err) return err;
+    if (wanted && (skip > decoded || wanted > decoded - skip)) {
+        sq_secret_free(plain,decoded);
+        return -EPROTO;
+    }
+    if (wanted == decoded && wanted) {
+        *out = plain;
+    } else {
+        if (wanted) {
+            *out = sq_alloc((size_t)wanted);
+            if (*out) memcpy(*out,plain + skip,(size_t)wanted);
+        }
+        sq_secret_free(plain,decoded);
+        if (wanted && !*out) return -ENOMEM;
+    }
+    info->length = total;
+    *actual = (size_t)wanted;
+    return 0;
 }
