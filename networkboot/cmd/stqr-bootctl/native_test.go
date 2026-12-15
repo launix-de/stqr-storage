@@ -93,3 +93,57 @@ func TestCreateUpperIncludesQuotaInInitialBucketMessage(t *testing.T) {
 		}
 	}
 }
+
+func TestControlPeerPromiseConflict(t *testing.T) {
+	const conflict = "peer status 409: control promise conflicts with local durable state"
+	for _, tc := range []struct {
+		name, detail  string
+		reject, calls int
+	}{
+		{"release", conflict, 1, 2},
+		{"persistent", conflict, 5, 4},
+		{"duplicate", "bucket already exists", 1, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var count atomic.Int32
+			var first atomic.Value
+			host := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if testChallenge(t, w, r, "admin", "test") {
+					return
+				}
+				raw, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				m, err := client.DecodeMessage(raw)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				if count.Add(1) == 1 {
+					first.Store(string(raw))
+				} else if first.Load() != string(raw) {
+					t.Error("retry changed operation or request ID")
+				}
+				status, detail := 200, ""
+				if int(count.Load()) <= tc.reject {
+					status, detail = 409, tc.detail
+				}
+				w.Write(client.EncodeMessage(client.Message{Kind: client.Response, Opcode: m.Opcode, ID: m.ID, Body: client.ResponseBody(status, nil, detail)}))
+			}))
+			defer host.Close()
+			_, err := create(context.Background(), config{URI: host.URL, Username: "admin", Password: "test"}, "bd-copy")
+			if tc.calls > tc.reject {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if api, ok := err.(*apiError); !ok || api.Status != 409 || api.Detail != tc.detail {
+				t.Fatalf("expected original conflict, got %v", err)
+			}
+			if got := int(count.Load()); got != tc.calls {
+				t.Fatalf("got %d requests, want %d", got, tc.calls)
+			}
+		})
+	}
+}

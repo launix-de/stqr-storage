@@ -119,8 +119,15 @@ func fsInfo(id ObjectID, n fsNode, info ObjectInfo) FSInfo {
 	return FSInfo{Kind: FSKind(n.kind), Nlink: fsLinks(n), ID: id, Proof: info.Proof, Size: n.blob.length, Mode: n.mode, UID: n.uid, GID: n.gid, MtimeNS: n.mtime, AtimeNS: n.atime, CtimeNS: n.ctime, Directory: n.kind == fsDirectory, Removed: n.removed}
 }
 func (f *Filesystem) Stat(ctx context.Context, id ObjectID) (FSInfo, error) {
+	if info, _, ok := f.cachedAttrs(ctx, id); ok {
+		return info, nil
+	}
 	n, i, err := f.load(ctx, id)
-	return fsInfo(id, n, i), err
+	info := fsInfo(id, n, i)
+	if err == nil {
+		f.rememberAttrs(n, info)
+	}
+	return info, err
 }
 func (f *Filesystem) mutate(ctx context.Context, id ObjectID, fn func(*fsNode) error) (FSInfo, error) {
 	return f.mutateWithIntent(ctx, id, fn, false, false)
@@ -262,12 +269,20 @@ func (f *Filesystem) ReadDir(ctx context.Context, id ObjectID) ([]FSEntry, error
 // readDirView returns immutable entries for internal searches. Never expose
 // the slice to callers that may edit the shared decoded directory.
 func (f *Filesystem) readDirView(ctx context.Context, id ObjectID) ([]FSEntry, error) {
+	if info, key, ok := f.cachedAttrs(ctx, id); ok && info.Directory && key != (directoryCacheKey{}) && key.length <= f.directoryMemoryLimit {
+		if entries, hit := f.directoryCache.get(key); hit {
+			return entries, nil
+		}
+	}
 	for attempt := 0; attempt < 128; attempt++ {
-		n, _, err := f.load(ctx, id)
+		n, meta, err := f.load(ctx, id)
 		if err != nil {
 			return nil, err
 		}
-		out, err := f.directoryView(ctx, n)
+		out, err := f.readDirectoryView(ctx, n)
+		if err == nil {
+			f.rememberAttrs(n, fsInfo(id, n, meta))
+		}
 		if errors.Is(err, ErrPrecondition) {
 			continue
 		}

@@ -36,9 +36,12 @@ type subscriptionCacheEntry struct {
 	id    ObjectID
 	sub   *Subscription
 	cost  uint64
+	// Protected by store.mu. No payload slices or directory entries retained.
+	attrs  FSInfo
+	dirKey directoryCacheKey
 }
 
-const subscriptionCacheOverhead = 512
+const subscriptionCacheOverhead = 512 + 256 // include decoded attributes and directory key
 
 func NewSubscriptionStore(c *Client, budget uint64) *SubscriptionStore {
 	life, cancel := context.WithCancel(context.Background())
@@ -300,9 +303,9 @@ func (c *SubscriptionStore) subscribed(id ObjectID, proof SnapshotProof) bool {
 		sub = el.Value.(*subscriptionCacheEntry).sub
 	}
 	c.mu.Unlock()
-	if sub == nil {
-		return false
-	}
+	return sub != nil && sub.covers(proof)
+}
+func (sub *Subscription) covers(proof SnapshotProof) bool {
 	sub.mu.RLock()
 	defer sub.mu.RUnlock()
 	if sub.source == nil {
@@ -315,6 +318,47 @@ func (c *SubscriptionStore) subscribed(id ObjectID, proof SnapshotProof) bool {
 	}
 	return sub.valid && !sub.closed && sub.err == nil && proof.Subscription == sub.id && proof.Cursor == sub.cursor
 }
+
+// Cache only direct inode observations. A transaction marker can keep the
+// same cursor while its intent changes the logical view.
+func (f *Filesystem) rememberAttrs(n fsNode, info FSInfo) {
+	c, ok := f.store.(*SubscriptionStore)
+	if !ok || f.lower != nil || n.guardTx != (ObjectID{}) || info.Proof.Cursor == 0 {
+		return
+	}
+	var key directoryCacheKey
+	if info.Directory && !info.Removed {
+		key, _ = directoryKey(n.blob)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if el := c.entries[info.ID]; el != nil {
+		e := el.Value.(*subscriptionCacheEntry)
+		if e.sub.covers(info.Proof) {
+			e.attrs, e.dirKey = info, key
+		}
+	}
+}
+
+// Recheck the live stream on every hit, including negative name probes.
+// Owner reads for transactions must always bypass the subscription cache.
+func (f *Filesystem) cachedAttrs(ctx context.Context, id ObjectID) (FSInfo, directoryCacheKey, bool) {
+	c, ok := f.store.(*SubscriptionStore)
+	if !ok || f.lower != nil || ctx.Err() != nil || ctx.Value(fsFreshReadKey{}) == true {
+		return FSInfo{}, directoryCacheKey{}, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if el := c.entries[id]; el != nil {
+		e := el.Value.(*subscriptionCacheEntry)
+		if e.attrs.Proof.Cursor != 0 && e.sub.covers(e.attrs.Proof) {
+			c.lru.MoveToFront(el)
+			return e.attrs, e.dirKey, true
+		}
+	}
+	return FSInfo{}, directoryCacheKey{}, false
+}
+
 func (c *SubscriptionStore) CAS(ctx context.Context, id ObjectID, off uint64, expected, replacement []byte, opt CASOptions) (ObjectInfo, error) {
 	ctx, release, err := c.backend(ctx)
 	if err != nil {

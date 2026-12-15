@@ -5,6 +5,10 @@ import sys
 
 workloads = {"stat": 0, "open_read_close": 4096, "sequential_read": 131072,
              "random_read": 4096, "write_fsync": 4096}
+if sys.argv[1:] == ["--metadata"]:
+    workloads = {"stat": 0, "open_close": 0, "missing_stat": 0}
+elif sys.argv[1:]:
+    sys.exit("Usage: report.py [--metadata]")
 pending = {(fs, name) for fs in ("ext4", "nfs", "fuse", "kstqr") for name in workloads}
 rows = []
 for line in sys.stdin:
