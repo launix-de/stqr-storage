@@ -149,10 +149,17 @@ func TestKSTQRVirtualMachine(t *testing.T) {
 	}
 	admin := s.cfg.Auth.BootstrapAdmin
 	handler := s.Handler()
-	var current atomic.Pointer[Server]
-	current.Store(s)
+	current := s
 	checkpointImages := map[string][]byte{}
 	var checkpointMu sync.Mutex
+	// A real restart closes the listener. This fixture keeps its HTTP
+	// listener alive, so keep new handshakes off the closed server while
+	// restoring the checkpoint. Never hold the gate for a live WebSocket.
+	activeServer := func() *Server {
+		checkpointMu.Lock()
+		defer checkpointMu.Unlock()
+		return current
+	}
 	var subscriptionFS *client.Filesystem
 	var onlineObjects []client.ObjectID
 	var onlineGet func(context.Context, client.ObjectID) error
@@ -162,7 +169,7 @@ func TestKSTQRVirtualMachine(t *testing.T) {
 	var overlayProofClient atomic.Pointer[client.Client]
 	writebackFault := &kernelWritebackFault{}
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		current.Load().Handler().ServeHTTP(w, r)
+		activeServer().Handler().ServeHTTP(w, r)
 	}))
 	defer upstream.Close()
 	host := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -511,7 +518,7 @@ func TestKSTQRVirtualMachine(t *testing.T) {
 				return
 			}
 			t.Cleanup(func() { restarted.Close() })
-			current.Store(restarted)
+			current = restarted
 			w.WriteHeader(200)
 			return
 		}
@@ -618,7 +625,7 @@ func TestKSTQRVirtualMachine(t *testing.T) {
 			}
 			return
 		}
-		current.Load().Handler().ServeHTTP(w, r)
+		activeServer().Handler().ServeHTTP(w, r)
 	}))
 	defer host.Close()
 	conn, err := client.Dial(ctx, host.URL, admin.Username, admin.Password, client.ID(b.ID()), "fs")
