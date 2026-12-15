@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 src=benchmarks/fs-baseline
-work=$(mktemp -d)
+work=$(mktemp -d "${TMPDIR:-$PWD/$src}/fs-baseline.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 root=$work/root
 mkdir -p "$root"/{dev,proc,sys,bin,run,tmp,etc,ext4,nfs,fuse,kstqr,var/lib/nfs,modules}
