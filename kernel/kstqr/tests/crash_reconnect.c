@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -74,7 +75,65 @@ static void save_document(void)
     CHECK(!close(dir));
 }
 
+struct mapped_file {
+    int fd;
+    size_t length;
+    const unsigned char *view;
+};
+
+static struct mapped_file map_fixture(const char *path, int executable)
+{
+    unsigned char page[4096];
+    int source = executable ? open("/bin/busybox", O_RDONLY) : -1;
+    int output = open(path, O_CREAT | O_EXCL | O_WRONLY, 0700);
+    CHECK(output >= 0);
+    size_t length = 0;
+    if (executable) {
+        CHECK(source >= 0);
+        ssize_t n;
+        while ((n = read(source, page, sizeof(page))) > 0) {
+            CHECK(write(output, page, n) == n);
+            length += n;
+        }
+        CHECK(!n && !close(source));
+    } else {
+        for (size_t i = 0; i < sizeof(page); i++) page[i] = i % 251;
+        CHECK(write(output, page, sizeof(page)) == sizeof(page));
+        length = sizeof(page);
+    }
+    CHECK(length && !fsync(output) && !close(output));
+    int fd = open(path, O_RDONLY);
+    CHECK(fd >= 0);
+    const unsigned char *view = mmap(NULL, length, PROT_READ | (executable ? PROT_EXEC : 0),
+                                     MAP_PRIVATE, fd, 0);
+    CHECK(view != MAP_FAILED);
+    CHECK(view[0] == (executable ? 0x7f : 0));
+    CHECK(!madvise((void *)view, length, MADV_DONTNEED));
+    CHECK(!posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED));
+    return (struct mapped_file){fd, length, view};
+}
+
+static void check_mapping(struct mapped_file file, int executable)
+{
+    unsigned char expected[4096];
+    int source = executable ? open("/bin/busybox", O_RDONLY) : -1;
+    CHECK(!kill(1, 0));
+    for (size_t at = 0; at < file.length; at += sizeof(expected)) {
+        size_t n = file.length - at;
+        if (n > sizeof(expected)) n = sizeof(expected);
+        if (executable)
+            CHECK(pread(source, expected, n, at) == (ssize_t)n);
+        else
+            for (size_t i = 0; i < n; i++) expected[i] = i % 251;
+        CHECK(!memcmp(file.view + at, expected, n));
+    }
+    if (executable) CHECK(!close(source));
+    CHECK(!munmap((void *)file.view, file.length) && !close(file.fd));
+}
+
 int main(int argc,char **argv){
+ struct mapped_file program = map_fixture("/mnt/mapped-program", 1);
+ struct mapped_file mapping = map_fixture("/mnt/mapped-data", 0);
  CHECK(argc==2);int fd=open("/mnt/rollback-file",O_CREAT|O_TRUNC|O_RDWR,0600);CHECK(fd>=0);
  CHECK(!ftruncate(fd,4096));CHECK(pwrite(fd,"durable",7,0)==7);CHECK(!fsync(fd));
  int small=open("/mnt/truncate-test",O_CREAT|O_EXCL|O_RDWR,0600);CHECK(small>=0);
@@ -99,6 +158,10 @@ int main(int argc,char **argv){
  do{if(!fstat(fd,&st)&&st.st_size==4096)break;usleep(1000);}while(test_monotonic()<end);
  CHECK(st.st_size==4096);
  char data[16];CHECK(test_pread_eventually(fd,data,7,0,"durable")==7);
+ check_mapping(program, 1);
+ check_mapping(mapping, 0);
+ CHECK(!kill(1, 0));
+ puts("KSTQR_RESTART_MAPPING_PASS");
  /* The earlier explicit fsync established the saved image. Later normal
   * writes/intents were only accepted, so rollback may discard them; reconnect
   * must preserve the saved bytes and never certify lost accepted marks. */
