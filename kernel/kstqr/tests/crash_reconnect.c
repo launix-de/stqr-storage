@@ -15,6 +15,65 @@ static void control(const char *base,const char *action){
  pid_t child=fork();CHECK(child>=0);if(!child){execl("/bin/busybox","wget","-q","-O","/dev/null",url,NULL);_exit(127);}
  CHECK(waitpid(child,&status,0)==child&&WIFEXITED(status)&&!WEXITSTATUS(status));
 }
+/* A desktop editor replaces a document while another process opens it.
+ * Existing descriptors must continue to refer to the unlinked inode. */
+static char read_document(int fd)
+{
+    char bytes[8193];
+    CHECK(pread(fd, bytes, sizeof(bytes), 0) == 8192);
+    CHECK(bytes[0] == 'A' || bytes[0] == 'B');
+    for (size_t i = 1; i < 8192; i++)
+        CHECK(bytes[i] == bytes[0]);
+    return bytes[0];
+}
+
+static char open_document(void)
+{
+    int fd = open("/mnt/document", O_RDONLY);
+    CHECK(fd >= 0);
+    char version = read_document(fd);
+    CHECK(!close(fd));
+    return version;
+}
+
+static void save_document(void)
+{
+    int dir = open("/mnt", O_RDONLY | O_DIRECTORY);
+    int old = openat(dir, "document", O_CREAT | O_EXCL | O_RDWR, 0600);
+    char bytes[8192];
+    CHECK(dir >= 0 && old >= 0);
+    memset(bytes, 'A', sizeof(bytes));
+    CHECK(write(old, bytes, sizeof(bytes)) == sizeof(bytes) && !fsync(old));
+    int ready[2];
+    CHECK(!pipe(ready));
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (!pid) {
+        close(ready[0]);
+        CHECK(open_document() == 'A');
+        CHECK(write(ready[1], "!", 1) == 1);
+        double deadline = test_monotonic() + 10;
+        while (open_document() == 'A')
+            CHECK(test_monotonic() < deadline);
+        _exit(0);
+    }
+    close(ready[1]);
+    CHECK(read(ready[0], bytes, 1) == 1);
+    close(ready[0]);
+    int temp = openat(dir, "document.tmp", O_CREAT | O_EXCL | O_RDWR, 0600);
+    CHECK(temp >= 0);
+    memset(bytes, 'B', sizeof(bytes));
+    CHECK(write(temp, bytes, sizeof(bytes)) == sizeof(bytes));
+    CHECK(!fsync(temp) && !close(temp));
+    CHECK(!renameat(dir, "document.tmp", dir, "document") && !fsync(dir));
+    int status;
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status));
+    CHECK(read_document(old) == 'A');
+    CHECK(!ftruncate(old, 0) && !close(old));
+    CHECK(open_document() == 'B');
+    CHECK(!close(dir));
+}
+
 int main(int argc,char **argv){
  CHECK(argc==2);int fd=open("/mnt/rollback-file",O_CREAT|O_TRUNC|O_RDWR,0600);CHECK(fd>=0);
  CHECK(!ftruncate(fd,4096));CHECK(pwrite(fd,"durable",7,0)==7);CHECK(!fsync(fd));
@@ -25,6 +84,7 @@ int main(int argc,char **argv){
  int readonly=open("/readonly/go.txt",O_RDONLY);CHECK(readonly>=0);
  char readonly_data[32];CHECK(read(readonly,readonly_data,sizeof(readonly_data))>0);
  CHECK(!close(readonly));
+ save_document();
  control(argv[1],"checkpoint-image");
  CHECK(!ftruncate(fd,8192));CHECK(pwrite(fd,"unconfirmed",11,0)==11);
  /* Test rollback of server-accepted bytes, not unsubmitted dirty cache data.
@@ -50,6 +110,8 @@ int main(int argc,char **argv){
  CHECK(!stat("/mnt/truncate-test",&after)&&after.st_ino==before.st_ino&&after.st_size==0);
  CHECK(!close(small));
  puts("KSTQR_TRUNCATE_RESTART_PASS");
+ CHECK(open_document()=='B');
+ puts("KSTQR_ATOMIC_SAVE_PASS");
  CHECK(!ftruncate(fd,3));
  CHECK(!close(fd));
  /* Losing that old prefix must not permanently veto fresh live pin/unpin
