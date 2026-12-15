@@ -220,9 +220,11 @@ func (f *Filesystem) applyFSWrite(ctx context.Context, txID ObjectID, index uint
 		if w.offset > FSObjectSize || uint64(len(w.data)) > FSObjectSize-w.offset {
 			return ErrFSFormat
 		}
-		after := bytes.Clone(w.before)
 		end := w.offset + uint64(len(w.data))
-		if end <= uint64(len(w.before)) {
+		// A delayed metadata helper can see the same changed bytes again
+		// after other fields have advanced (e.g. a wrapped length byte).
+		// Only direct payload edits have independent byte ranges.
+		if w.payload && end <= uint64(len(w.before)) {
 			_, err := f.store.CAS(ctx, w.id, w.offset, w.before[w.offset:end], w.data, CASOptions{Scope: CASRange, MutationOptions: opt})
 			if errors.Is(err, ErrPrecondition) {
 				current, _, readErr := f.store.Get(ctx, w.id)
@@ -232,6 +234,7 @@ func (f *Filesystem) applyFSWrite(ctx context.Context, txID ObjectID, index uint
 			}
 			return err
 		}
+		after := bytes.Clone(w.before)
 		if end > uint64(len(after)) {
 			after = append(after, make([]byte, end-uint64(len(after)))...)
 		}
