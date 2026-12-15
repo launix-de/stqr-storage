@@ -45,6 +45,8 @@ struct sq_unknown;
 struct sq_append_attempt {struct sq_append_attempt *next;stqr_id request_id;};
 struct async_sync_group;
 struct stqr_client {
+    stqr_u8 *send_buffer;
+    size_t send_capacity;
     unsigned closing,breaking;
     struct sq_async *async[64];
     struct async_sync_group *sync_waiting;
@@ -358,7 +360,13 @@ static void save_channel(stqr_client *c) {
     s->runtime=c->runtime; s->capabilities=c->capabilities; s->scope_session=c->scope_session;
     s->pending=c->pending_mark; s->synced=c->synced_mark; s->detached=c->detached_mark; s->detached_extra=c->detached_extra; s->detached_count=c->detached_count; s->lost=c->durability_lost;
 }
+static void drop_send_buffer(stqr_client *c) {
+    if (c->send_buffer) sq_secret_free(c->send_buffer,c->send_capacity);
+    c->send_buffer=NULL;
+    c->send_capacity=0;
+}
 static void load_channel(stqr_client *c,struct sq_channel *s) {
+    if (s->socket!=c->socket || s->scope_session!=c->scope_session) drop_send_buffer(c);
     c->active=s; c->socket=s->socket; memcpy(c->host,s->host,sizeof(c->host));
     memcpy(c->authority,s->authority,sizeof(c->authority)); c->port=s->port;
     c->node=s->node;c->cluster=s->cluster;c->process_boot=s->process_boot;c->write_epoch=s->write_epoch;c->write_epoch_resumed=s->write_epoch_resumed;
@@ -477,6 +485,7 @@ static void disconnect_channels(stqr_client *c) {
          * failed-owner notification for other unproved accepted prefixes. */
         s->receive_error=!c->closing&&(s->pending.sequence||s->detached.sequence)?-ENOTCONN:0;
     }
+    drop_send_buffer(c);
     receive_drop(&c->receive,NULL);
     c->socket=NULL; forget_bindings(c,NULL);
     c->breaking--;
@@ -642,13 +651,28 @@ static int frame_send_tracked(stqr_client *c, unsigned opcode, const void *data,
     memcpy(header+h, mask, 4); h += 4;
     /* Submit the whole frame in one send. Sending a tiny header first can
      * leave its small payload behind Nagle/delayed ACK on TCP connections. */
-    masked = sq_alloc(h+n); if (!masked) return -ENOMEM;
+    /* sq_send consumes the complete frame before returning. Only the active
+     * session keeps scratch space. Each ticket owns its unmasked body. */
+    if (c->scope_session && h+n<=8192) {
+        if (c->send_capacity<h+n) {
+            masked=sq_alloc(h+n);
+            if (!masked) return -ENOMEM;
+            drop_send_buffer(c);
+            c->send_buffer=masked;
+            c->send_capacity=h+n;
+        }
+        masked=c->send_buffer;
+    } else {
+        masked=sq_alloc(h+n);
+        if (!masked) return -ENOMEM;
+    }
     memcpy(masked, header, h);
     for (i = 0; i < n; i++) masked[h+i] = p[i] ^ mask[i%4];
     *submitted=1;
     err = sq_send(c->socket, masked, h+n);
     if(err==SQ_SEND_NOT_SUBMITTED) {*submitted=0;err=-EINTR;}
-    sq_free(masked); return err;
+    if (masked!=c->send_buffer) sq_free(masked);
+    return err;
 }
 static int frame_send(stqr_client *c, unsigned opcode, const void *data, size_t n) {
     int submitted;
@@ -1038,6 +1062,7 @@ static void broken_error(stqr_client *c,int error) {
     int notify=c->socket!=NULL;
     c->breaking++;
     async_fail(c,c->active,error);
+    drop_send_buffer(c);
     receive_drop(receive_state(c),c->socket);
     sq_disconnect(c->socket); c->socket = NULL;
     forget_bindings(c,c->active);save_channel(c);
