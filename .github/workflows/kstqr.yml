@@ -1,0 +1,67 @@
+name: KSTQR guest
+on:
+  pull_request:
+    paths:
+      - 'kernel/kstqr/**'
+      - 'client/c/**'
+      - 'server/kstqr*'
+      - 'tools/ci/kstqr-vm.sh'
+      - '.github/workflows/kstqr.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kstqr-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  guest:
+    name: QEMU / ${{ matrix.mode }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [OVERLAY, DIRECTORY_CACHE, PLAIN_BIND, LOOP, READ_WINDOW, EDIT_RETRY, ENCRYPTED]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Prepare matching guest kernel and Curve25519 dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends acl build-essential busybox-static cpio kmod libsqlite3-dev linux-headers-generic qemu-system-x86 squashfs-tools zstd
+          headers=$(find /usr/src -maxdepth 1 -name 'linux-headers-6.8.*-generic' | sort -V | tail -1)
+          test -f "$headers/Makefile"
+          version=${headers##*/linux-headers-}
+          cd "$RUNNER_TEMP"
+          apt-get download "linux-image-$version" "linux-modules-$version"
+          for deb in linux-*.deb; do dpkg-deb -x "$deb" guest; done
+          image="$RUNNER_TEMP/guest/boot/vmlinuz-$version"
+          test -r "$image"
+          for name in libcurve25519-generic curve25519-x86_64; do
+            file=$(find guest -name "$name.ko.zst" -print -quit)
+            zstd -dc "${file:?missing Curve25519 module}" > "$name.ko"
+          done
+          echo "STQR_KERNEL_IMAGE=$image" >> "$GITHUB_ENV"
+          echo "STQR_KERNEL_HEADERS=$headers" >> "$GITHUB_ENV"
+          echo "STQR_KERNEL_PRELOAD_MODULE=$PWD/libcurve25519-generic.ko:$PWD/curve25519-x86_64.ko" >> "$GITHUB_ENV"
+          if [[ -c /dev/kvm ]]; then sudo setfacl -m "u:$(id -un):rw" /dev/kvm; fi
+      - name: Run isolated guest regression
+        run: tools/ci/kstqr-vm.sh "${{ matrix.mode }}"
+      - name: Retain sanitized serial markers
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: kstqr-${{ matrix.mode }}
+          path: ${{ runner.temp }}/${{ matrix.mode }}.log
+          if-no-files-found: error
+          retention-days: 7
