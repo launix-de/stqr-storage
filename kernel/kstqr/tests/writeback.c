@@ -128,7 +128,68 @@ static void benchmark(void) {
     }
     free(source);
 }
+/* Race refaults in a retained page against truncate and buffered writes.
+ * Synchronize checks of the discarded suffix with the writer. */
+static void truncate_mappings(void)
+{
+    size_t page = sysconf(_SC_PAGESIZE), length = 3 * page;
+    int fd = newfile("truncate", 0, length);
+    char *a = mmap(NULL, length, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    char *b = mmap(NULL, length, PROT_READ, MAP_SHARED, fd, 0);
+    CHECK(a != MAP_FAILED && b != MAP_FAILED);
+    a[0] = 'K';
+    CHECK(!msync(a, page, MS_SYNC));
+    int ready[2], status;
+    CHECK(!pipe(ready));
+    pid_t reader = fork();
+    CHECK(reader >= 0);
+    if (!reader) {
+        close(ready[0]);
+        CHECK(fcntl(ready[1], F_SETFL, O_NONBLOCK) == 0);
+        for (;;) {
+            CHECK(!madvise(b, page, MADV_DONTNEED));
+            CHECK(*(volatile char *)b == 'K');
+            if (write(ready[1], "!", 1) < 0)
+                CHECK(errno == EAGAIN);
+            usleep(100);
+        }
+    }
+    close(ready[1]);
+    char signal_byte;
+    CHECK(read(ready[0], &signal_byte, 1) == 1);
+    for (unsigned round = 0; round < 16; round++) {
+        char value = 'A' + round;
+        memset(a + page, value, page * 2);
+        CHECK(pwrite(fd, &value, 1, page - 1) == 1);
+        CHECK(b[page - 1] == value);
+        CHECK(!ftruncate(fd, page + 17));
+        if (!round) {
+            pid_t probe = fork();
+            CHECK(probe >= 0);
+            if (!probe) {
+                (void)*(volatile char *)(b + 2 * page);
+                _exit(1);
+            }
+            CHECK(waitpid(probe, &status, 0) == probe);
+            CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGBUS);
+        }
+        CHECK(!ftruncate(fd, length));
+        CHECK(!madvise(b, length, MADV_DONTNEED));
+        CHECK(b[0] == 'K' && b[page - 1] == value && b[page + 16] == value);
+        for (size_t j = page + 17; j < length; j++)
+            CHECK(!b[j] && !a[j]);
+    }
+    CHECK(!fsync(fd));
+    CHECK(!kill(reader, SIGTERM));
+    CHECK(waitpid(reader, &status, 0) == reader);
+    CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGTERM);
+    close(ready[0]);
+    CHECK(!munmap(a, length) && !munmap(b, length) && !close(fd));
+    puts("KSTQR_TRUNCATE_MAPPINGS_PASS");
+}
+
 static void correctness(void) {
+    truncate_mappings();
     /* Gaps, clipped msync ranges, partial EOF and a batch crossing 1 MiB. */
     size_t length=(2U<<20)+37; char *expected=malloc(length); CHECK(expected); memset(expected,'B',length);
     int fd=newfile("edges",0,length); CHECK(pwrite(fd,expected,length,0)==(ssize_t)length);
