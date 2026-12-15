@@ -159,8 +159,23 @@ func (s *Server) executeUsers(m client.Message, p principal) ([]byte, int, error
 	var disabled bool
 	var deleteBuckets bool
 	var prefixQuota int64
+	var prefixGroup string
+	var setGroup bool
 	if m.Opcode == client.UserQuotaSet {
 		prefixQuota = int64(d.U64())
+		if len(d.B) > 0 {
+			setGroup = true
+			id := volume.ID(d.ID())
+			if id == systemPlacementGroup || id == (volume.ID{}) {
+				return nil, 0, fail(400, "invalid prefix placement group")
+			}
+			if id != defaultPlacementGroup {
+				prefixGroup = id.String()
+				if _, err := s.policyForGroup(DefaultBucketPolicy(), prefixGroup, true); err != nil {
+					return nil, 0, err
+				}
+			}
+		}
 		if prefixQuota < -1 {
 			return nil, 0, fail(400, "invalid user quota")
 		}
@@ -248,6 +263,9 @@ func (s *Server) executeUsers(m client.Message, p principal) ([]byte, int, error
 			if err := s.validateUserQuotaLimit(target.String(), prefixQuota); err != nil {
 				return nil, 0, err
 			}
+		}
+		if setGroup {
+			image.Users[targetIndex].PrefixGroup = prefixGroup
 		}
 		image.Users[targetIndex].PrefixQuota = prefixQuota
 	case client.UserUpdate:

@@ -175,7 +175,7 @@ export class NodeConnection{
  revokeBucket(bucket,user,id){return this.request(OP.BUCKET_REVOKE,new Writer().id(bucket).id(user).bytes(),id)}
 
  getUserQuota(user){return this.request(OP.USER_QUOTA_GET,new Writer().id(user).bytes())}
- setUserQuota(user,quota,id){return this.request(OP.USER_QUOTA_SET,new Writer().id(user).u64(BigInt.asUintN(64,BigInt(quota))).bytes(),id)}
+ setUserQuota(user,quota,id,group){const w=new Writer().id(user).u64(BigInt.asUintN(64,BigInt(quota)));if(group)w.id(group);return this.request(OP.USER_QUOTA_SET,w.bytes(),id)}
  listS3Keys(user){return this.request(OP.USER_S3_LIST,new Writer().id(user).bytes())}
  setS3Key(user,access,secret,id){return this.request(OP.USER_S3_SET,new Writer().id(user).text(access).text(secret).bytes(),id)}
  deleteS3Key(user,access,id){return this.request(OP.USER_S3_DELETE,new Writer().id(user).text(access).bytes(),id)}

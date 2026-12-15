@@ -312,6 +312,14 @@ func (s *Server) executeBuckets(m client.Message, p principal) ([]byte, int, err
 			}
 		}
 		if creator.Role != "ADMIN" {
+			// Ordinary clients always request the standard group. Only the
+			// administrator's current assignment can redirect that request.
+			if creator.PrefixGroup != "" {
+				description.Policy, e = s.policyForGroup(policy, creator.PrefixGroup, true)
+				if e != nil {
+					return nil, 0, e
+				}
+			}
 			if createEncrypted && ownerKey == "" {
 				return nil, 0, fail(400, "encrypted bucket creation requires a first client-side key grant")
 			}

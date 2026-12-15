@@ -380,9 +380,8 @@ func baselineOpcode(op uint16) bool {
 // Safe unchanged messages (PING, stats, directory, config) remain revision 1.
 func currentOperationSemantics() map[string]operationSemantics {
 	result := map[string]operationSemantics{}
-	for _, op := range []uint16{client.UserQuotaGet, client.UserQuotaSet} {
-		result[fmt.Sprintf("%04x", op)] = operationSemantics{Emit: 1, Min: 1, Max: 1}
-	}
+	result[fmt.Sprintf("%04x", client.UserQuotaGet)] = operationSemantics{Emit: 1, Min: 1, Max: 1}
+	result[fmt.Sprintf("%04x", client.UserQuotaSet)] = operationSemantics{Emit: 1, Min: 1, Max: 2}
 	result[fmt.Sprintf("%04x", client.StatsRatesGet)] = operationSemantics{Emit: 1, Min: 1, Max: 1}
 	result[fmt.Sprintf("%04x", client.ConnectionSync)] = operationSemantics{Emit: 1, Min: 1, Max: 1}
 	result[fmt.Sprintf("%04x", client.BucketFormatOpen)] = operationSemantics{Emit: 1, Min: 1, Max: 1}

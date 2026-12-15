@@ -287,6 +287,15 @@ func (s *Server) executePlacementAdmin(m client.Message, p principal) ([]byte, i
 		if g.Revision != expected || g.Desired != nil {
 			return nil, 0, ErrBucketConflict
 		}
+		accounts, err := s.accountIndex()
+		if err != nil {
+			return nil, 0, err
+		}
+		for _, user := range accounts.image.Users {
+			if user.PrefixGroup == g.ID {
+				return nil, 0, fail(409, "placement group is assigned to a user")
+			}
+		}
 		for _, description := range s.bucketSnapshots() {
 			if !description.DeletionComplete && (description.Policy.PlacementGroup == g.ID || description.DesiredPolicy != nil && description.DesiredPolicy.PlacementGroup == g.ID) {
 				return nil, 0, fail(409, "placement group is still referenced")

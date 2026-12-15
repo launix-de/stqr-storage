@@ -700,7 +700,11 @@ func (s *Server) executeGlobalAdmin(m client.Message, actor principal) ([]byte, 
 			return nil, 0, client.ErrProtocol
 		}
 		frozen = append(frozen, userQuotaDomain(owner.String()))
-		if err := s.requireUserQuotaActivation(s.ctx); err != nil {
+		revision := uint16(1)
+		if len(m.Body) > 24 {
+			revision = 2
+		}
+		if err := s.requireQuotaRevision(s.ctx, revision); err != nil {
 			return nil, 0, err
 		}
 	}

@@ -2181,7 +2181,7 @@ ADMIN oder ausdrücklich ADMIN_READ für reine Leseoperationen. `C` bedeutet glo
 | 0x2026 | USER_S3_KEY_SET / Q | `user_id:ID, access_key:Text, secret_key:Text` => ACK; anlegen/rotieren, eindeutige ID, idempotente Operation-ID |
 | 0x2027 | USER_S3_KEY_DELETE / Q | `user_id:ID, access_key:Text` => ACK; idempotent widerrufen |
 | 0x2041 | USER_QUOTA_GET / Q | `user:ID` => `quota:i64` (Zweierkomplement, little-endian); 0 gesperrt, -1 unbegrenzt, sonst gemeinsames Präfix-Budget in logischen Bytes |
-| 0x2042 | USER_QUOTA_SET / Q / C | `user:ID,quota:i64` => `ack:AdminAck`; stabile Request-ID; Aktivierung nur bei kompatiblen Mitgliedern |
+| 0x2042 | USER_QUOTA_SET / Q / C | `user:ID,quota:i64[,prefixGroup:ID]` => `ack:AdminAck`; stabile Request-ID; Aktivierung nur bei kompatiblen Mitgliedern |
 | 0x2043 | BUCKET_TRANSFER_START / Q / L | `schema:u16=1,source:ID,endpoint:Text,username:Text,password:Text,destination:Text,create:Bool` => 202 + `Text(JSON TransferStatus)`; geheimnisfreier Vorgangsbeleg, Zugangsdaten nur im RAM |
 | 0x2044 | BUCKET_TRANSFER_STATUS / Q / L | `job:ID` => `Text(JSON TransferStatus)`; lokaler Koordinator, auch aus wiederhergestelltem Beleg |
 | 0x2045 | BUCKET_TRANSFER_CANCEL / Q / L | `job:ID` => `Text(JSON TransferStatus)`; asynchroner Abbruch, Teilziel bleibt erkennbar |
