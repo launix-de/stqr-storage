@@ -24,6 +24,7 @@ struct ks_node {
 struct ks_entry {
   char name[256];
   stqr_object_id id;
+  unsigned char kind;
 };
 struct ks_snapshot {
   struct ks_node node;
