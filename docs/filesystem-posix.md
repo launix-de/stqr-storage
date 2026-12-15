@@ -3,13 +3,13 @@
 Normal STQR filesystem buckets now support symbolic links, hardlinks, FIFO and
 Unix-socket filesystem nodes, plus `user.*` and `trusted.*` extended attributes.
 The Go filesystem API, Linux FUSE adapter and standalone `kstqr` kernel client
-share the same representation. Native overlay views expose lower/upper symlink
-and xattr reads, but do not yet implement creation of these nodes, hardlinks or
-xattr mutations through an overlay. Copy-up of multiply linked lower files is
-rejected. If a later base change introduces an inherited name aliasing an inode
-already published under a different upper name, directory lookup fails with
-`EOPNOTSUPP`; it never exposes the upper content through that protected alias.
-This prevents hardlinks from bypassing a path-based overlay whitelist.
+share the same representation. Native overlay views read inherited
+symlinks and support regular-file xattr changes. Unrestricted overlays share
+the copied inode across inherited names. Removing one name and reducing the
+link count commit in the same namespace transaction. Whitelisted overlays
+reject multiply linked copy-up and inherited aliases to published upper
+inodes to prevent writes through a protected path. Creating new hardlinks
+through an overlay remains unsupported.
 
 ## Buffered writes and independent block submission
 

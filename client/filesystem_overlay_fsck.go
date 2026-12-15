@@ -182,7 +182,7 @@ func markOverlay(ctx context.Context, o *OverlayFilesystem, store fsCheckStore, 
 			if info.Directory {
 				return ErrFSFormat
 			}
-			if inventory.has(id) {
+			if inventory.has(id) && (len(s.policy) > 0 || info.Nlink < 2) {
 				return ErrFSFormat
 			}
 			return nil

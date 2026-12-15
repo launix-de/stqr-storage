@@ -166,7 +166,9 @@ export function decodeNode(raw, cowSix = false) {
 }
 export function decodeDirectory(raw) {
   const r = new Reader(raw);
-  if (text.decode(r.take(4)) !== "STDR" || r.u16() !== 1) fail();
+  if (text.decode(r.take(4)) !== "STDR") fail();
+  const version = r.u16();
+  if (version !== 1 && version !== 2) fail();
   const count = r.u64();
   if (count > BigInt(Math.floor((raw.length - r.at) / 34))) fail();
   const entries = [];
@@ -185,7 +187,8 @@ export function decodeDirectory(raw) {
     )
       fail();
     previous = name;
-    entries.push({ name, id });
+    const kind = version === 2 ? r.u8() : 0;
+    entries.push(kind >= 1 && kind <= 5 ? { name, id, kind } : { name, id });
   }
   r.done();
   return entries;

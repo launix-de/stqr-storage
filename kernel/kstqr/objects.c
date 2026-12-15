@@ -1886,7 +1886,7 @@ int ks_directory(struct ks_fs *f, const struct ks_node *node, struct ks_entry **
 	err = ks_read_observed(f, node, b.p, b.n, 0, observed_head);
 	if (err)
 		goto out;
-	if (memcmp(b.p, "STDR\1\0", 6)) {
+	if (memcmp(b.p, "STDR\1\0", 6) && memcmp(b.p, "STDR\2\0", 6)) {
 		err = -EUCLEAN;
 		goto out;
 	}
@@ -1914,6 +1914,9 @@ int ks_directory(struct ks_fs *f, const struct ks_node *node, struct ks_entry **
 		p = take(&b, 32);
 		if (p)
 			memcpy(entries[i].id.bytes, p, 32);
+		entries[i].kind = b.p[4] == 2 ? readnum(&b, 1) : 0;
+		if (entries[i].kind > 5)
+			entries[i].kind = 0;
 		if (b.err || nullid(entries[i].id) || !valid_name(entries[i].name) ||
 		    (i && strcmp(entries[i - 1].name, entries[i].name) >= 0)) {
 			err = -EUCLEAN;
@@ -2032,11 +2035,12 @@ static int directory_image(struct ks_fs *f, struct ks_node *node, struct ks_entr
 	if (err)
 		return err;
 	sort(e, n, sizeof(*e), entry_cmp, NULL);
-	put(content, "STDR\1\0", 6);
+	put(content, "STDR\2\0", 6);
 	number(content, n, 8);
 	for (i = 0; i < n; i++) {
 		blob(content, e[i].name, strlen(e[i].name));
 		put(content, e[i].id.bytes, 32);
+		number(content, e[i].kind, 1);
 	}
 	if (content->err)
 		return content->err;
@@ -2160,6 +2164,7 @@ int ks_newnode(struct ks_fs *f, stqr_object_id parent, const char *name, unsigne
 			made = !err;
 		}
 		if (!err) {
+			entries[n].kind = kind;
 			entries[n].id = *created;
 			strscpy(entries[n++].name, name, 256);
 			err = directory_image(f, &next, entries, n, kind == 2, &content);
@@ -2443,6 +2448,8 @@ int ks_rename(struct ks_fs *f, stqr_object_id from, const char *name, stqr_objec
 				stqr_object_id tmp = ae[ai].id;
 				ae[ai].id = be[bi].id;
 				be[bi].id = tmp;
+				ae[ai].kind = dest->node.kind;
+				be[bi].kind = source->node.kind;
 			} else if (same) {
 				stqr_object_id sid = ae[ai].id;
 				if (bi >= 0) {
@@ -2452,6 +2459,7 @@ int ks_rename(struct ks_fs *f, stqr_object_id from, const char *name, stqr_objec
 						ai--;
 				}
 				ae[ai].id = sid;
+				ae[ai].kind = source->node.kind;
 				strscpy(ae[ai].name, newname, 256);
 			} else {
 				stqr_object_id sid = ae[ai].id;
@@ -2460,6 +2468,7 @@ int ks_rename(struct ks_fs *f, stqr_object_id from, const char *name, stqr_objec
 				if (bi < 0)
 					bi = nb++;
 				be[bi].id = sid;
+				be[bi].kind = source->node.kind;
 				strscpy(be[bi].name, newname, 256);
 			}
 			int left_delta, right_delta;
@@ -2553,6 +2562,7 @@ int ks_link(struct ks_fs *f, stqr_object_id parent, const char *name, stqr_objec
 			linked = child.node;
 			linked.links++;
 			linked.ctime = ktime_get_real_ns();
+			entries[n].kind = linked.kind;
 			entries[n].id = target;
 			strscpy(entries[n++].name, name, 256);
 			err = directory_image(f, &next, entries, n, 0, &content);

@@ -90,8 +90,14 @@ func (o *OverlayFilesystem) remove(ctx context.Context, parent ObjectID, name st
 		if !directory && info.Directory {
 			return syscall.EISDIR
 		}
-		if _, err = o.destination(ctx, s, parent, name, directory); err != nil {
+		path, err := o.destination(ctx, s, parent, name, directory)
+		if err != nil {
 			return err
+		}
+		if !directory && info.Nlink > 1 {
+			if _, err = o.ensureUpper(ctx, s, id, path); err != nil {
+				return err
+			}
 		}
 		if directory {
 			entries, e := o.entries(ctx, s, id)
@@ -171,7 +177,7 @@ func (o *OverlayFilesystem) RenameWithFlags(ctx context.Context, parent ObjectID
 		if flags == FSRenameExchange && !exists {
 			return syscall.ENOENT
 		}
-		if parent == newParent && name == newName {
+		if (parent == newParent && name == newName) || (exists && id == other) {
 			return errOverlayUnchanged
 		}
 		if source.Directory && (newPath == oldPath || strings.HasPrefix(newPath, oldPath+"/")) {
@@ -225,24 +231,8 @@ func (o *OverlayFilesystem) RenameWithFlags(ctx context.Context, parent ObjectID
 				}
 				continue
 			}
-			if _, _, e := o.upper.store.Get(ctx, item.id); errors.Is(e, ErrNotFound) {
-				n, _, e := o.lower.load(ctx, item.id)
-				if e != nil {
-					return e
-				}
-				if n.kind == fsFile {
-					if fsLinks(n) > 1 {
-						return syscall.EOPNOTSUPP
-					}
-					n.blob.lower = n.blob.root != (ObjectID{})
-				}
-				n.writePath = item.p
-				_, e = o.upper.store.CAS(ctx, item.id, 0, nil, encodeFSNode(n), CASOptions{Scope: CASObject, MutationOptions: MutationOptions{RequestID: NewRequestID(), Absent: true}})
-				if e != nil && !errors.Is(e, ErrPrecondition) {
-					return e
-				}
-			} else if e != nil {
-				return e
+			if _, err = o.ensureUpper(ctx, s, item.id, item.p); err != nil {
+				return err
 			}
 		}
 		left, err := o.directory(ctx, s, parent)

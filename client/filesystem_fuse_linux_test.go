@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -686,5 +687,126 @@ func TestFilesystemFUSEBuffersSeveralBlocksBeforePublication(t *testing.T) {
 	}
 	if errno = h.(*fsOpenFile).Release(ctx); errno != 0 {
 		t.Fatal(errno)
+	}
+}
+
+type countingDirectoryView struct {
+	FilesystemView
+	entries []FSEntry
+	calls   int
+}
+
+func (v *countingDirectoryView) Stat(ctx context.Context, id ObjectID) (FSInfo, error) {
+	v.calls++
+	return v.FilesystemView.Stat(ctx, id)
+}
+func (v *countingDirectoryView) ReadDir(context.Context, ObjectID) ([]FSEntry, error) {
+	return v.entries, nil
+}
+
+func TestDirectoryTypeHints(t *testing.T) {
+	ctx := context.Background()
+	f, _ := newTestFS(t)
+	root := FilesystemRootID()
+	file, err := f.Create(ctx, root, "file", 0600, 0, 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = f.Create(ctx, root, "dir", 0700, 0, 0, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = f.Link(ctx, root, "alias", file.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = f.Symlink(ctx, root, "link", "file", 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err = f.Rename(ctx, root, "alias", root, "renamed"); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := f.ReadDir(ctx, root)
+	if err != nil || len(entries) != 4 {
+		t.Fatal(entries, err)
+	}
+	want := map[string]uint32{"dir": syscall.S_IFDIR, "file": syscall.S_IFREG, "renamed": syscall.S_IFREG, "link": syscall.S_IFLNK}
+	for _, tc := range []struct {
+		name  string
+		calls int
+	}{{"v2", 0}, {"unknown", 1}, {"v1", 4}} {
+		fixture := append([]FSEntry(nil), entries...)
+		if tc.name == "v1" {
+			for i := range fixture {
+				fixture[i].Kind = 0
+			}
+		}
+		raw, err := encodeFSDirectory(fixture)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tc.name == "unknown" {
+			raw[len(raw)-1] = 255
+		}
+		decoded, err := decodeFSDirectory(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		v := &countingDirectoryView{FilesystemView: f, entries: decoded}
+		stream, errno := NewFUSERoot(v).Readdir(ctx)
+		if errno != 0 {
+			t.Fatal(errno)
+		}
+		seen := map[string]uint32{}
+		for stream.HasNext() {
+			e, code := stream.Next()
+			if code != 0 {
+				t.Fatal(code)
+			}
+			seen[e.Name] = e.Mode & syscall.S_IFMT
+		}
+		stream.Close()
+		if !maps.Equal(seen, want) || v.calls != tc.calls {
+			t.Fatalf("%s types=%v calls=%d want %d", tc.name, seen, v.calls, tc.calls)
+		}
+		v.calls = 0
+		for _, e := range decoded {
+			info, err := v.Stat(ctx, e.ID)
+			if err != nil || fsMode(info)&syscall.S_IFMT != want[e.Name] {
+				t.Fatal(e, info, err)
+			}
+		}
+		if v.calls != 4 {
+			t.Fatal("full stat", v.calls)
+		}
+	}
+	if err = f.Unlink(ctx, root, "file"); err != nil {
+		t.Fatal(err)
+	}
+	rest, err := f.ReadDir(ctx, root)
+	if err != nil || len(rest) != 3 {
+		t.Fatal(rest, err)
+	}
+	for _, e := range rest {
+		if e.Kind == 0 || e.Name == "file" {
+			t.Fatal(e)
+		}
+	}
+}
+
+func TestFUSEOverlayXattrs(t *testing.T) {
+	ctx := context.Background()
+	lower, o, _, _, file, _ := overlayFixture(t, nil)
+	if _, err := lower.Link(ctx, FilesystemRootID(), "alias", file.ID); err != nil {
+		t.Fatal(err)
+	}
+	n := &FSNode{filesystem: o, id: file.ID}
+	if e := n.Setxattr(ctx, "user.test", []byte("upper"), 1); e != 0 {
+		t.Fatal(e)
+	}
+	data := make([]byte, 5)
+	if size, e := n.Getxattr(ctx, "user.test", data); e != 0 || size != 5 || string(data) != "upper" {
+		t.Fatal(size, e, string(data))
+	}
+	if e := n.Removexattr(ctx, "user.test"); e != 0 {
+		t.Fatal(e)
 	}
 }

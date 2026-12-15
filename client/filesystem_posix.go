@@ -121,7 +121,7 @@ func (f *Filesystem) Link(ctx context.Context, parent ObjectID, name string, tar
 		if count == math.MaxUint32 {
 			return FSInfo{}, syscall.EMLINK
 		}
-		nextP, err := f.directoryImage(ctx, p.node, append(entries, FSEntry{Name: name, ID: target}), 0)
+		nextP, err := f.directoryImage(ctx, p.node, append(entries, FSEntry{Name: name, ID: target, Kind: FSKind(child.node.kind)}), 0)
 		if err != nil {
 			return FSInfo{}, err
 		}
@@ -385,4 +385,24 @@ func (o *OverlayFilesystem) ListXattr(ctx context.Context, id ObjectID) ([]strin
 		return nil, nil
 	}
 	return f.ListXattr(ctx, source)
+}
+
+func (o *OverlayFilesystem) SetXattr(ctx context.Context, id ObjectID, name string, value []byte, flags uint32) error {
+	if err := xattrName(name); err != nil {
+		return err
+	}
+	if err := o.copyUp(ctx, id); err != nil {
+		return err
+	}
+	return o.upper.SetXattr(ctx, id, name, value, flags)
+}
+
+func (o *OverlayFilesystem) RemoveXattr(ctx context.Context, id ObjectID, name string) error {
+	if err := xattrName(name); err != nil {
+		return err
+	}
+	if err := o.copyUp(ctx, id); err != nil {
+		return err
+	}
+	return o.upper.RemoveXattr(ctx, id, name)
 }

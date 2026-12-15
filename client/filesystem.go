@@ -392,7 +392,7 @@ func (f *Filesystem) createNode(ctx context.Context, parent ObjectID, name strin
 		if findFSEntry(entries, name) >= 0 {
 			return nil, syscall.EEXIST
 		}
-		return append(entries, FSEntry{Name: name, ID: id}), nil
+		return append(entries, FSEntry{Name: name, ID: id, Kind: FSKind(kind)}), nil
 	})
 	if err != nil {
 		return FSInfo{}, err

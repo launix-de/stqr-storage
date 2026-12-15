@@ -36,7 +36,8 @@ into the host kernel for this audit.
 | Shared writable mmap | Supported within a mount, with writeback | Writable opens use direct I/O; unsupported | No distributed writable-mapping coherence guarantee |
 | Native lower/upper overlay view | Yes | Yes | Shared overlay core, CLI and WinUI options |
 | Overlay symlink/xattr reads | Yes | Yes | Shared overlay read callbacks |
-| Overlay hardlink/special-file creation and xattr mutation | Unsupported | Unsupported | Unsupported |
+| Unrestricted overlay inherited hardlink copy-up and regular-file xattr mutation | Yes | Yes | Shared overlay core, user.* only |
+| Overlay hardlink/special-file creation | Unsupported | Unsupported | Unsupported |
 | Native bucket-COW snapshots | Server-owned objects, transparent | Server-owned objects, transparent | Server-owned objects, transparent |
 | Subscription/cache invalidation | Separate reader, bounded metadata cache and page invalidation | Subscription cache and FUSE invalidation | Shared subscription cache and WinFsp directory notifications; native cache timeouts zero |
 | Transport failure | Hard wait/reconnect; interrupt/forced-unmount cancellation | Go client request/reconnect semantics | Go client request/reconnect semantics |

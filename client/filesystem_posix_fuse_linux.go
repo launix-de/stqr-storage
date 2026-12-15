@@ -138,7 +138,9 @@ func (n *FSNode) Setxattr(ctx context.Context, name string, data []byte, flags u
 	if err := xattrCaller(ctx, name); err != 0 {
 		return err
 	}
-	f, ok := n.filesystem.(*Filesystem)
+	f, ok := n.filesystem.(interface {
+		SetXattr(context.Context, ObjectID, string, []byte, uint32) error
+	})
 	if !ok {
 		return syscall.EOPNOTSUPP
 	}
@@ -153,7 +155,9 @@ func (n *FSNode) Removexattr(ctx context.Context, name string) syscall.Errno {
 	if err := xattrCaller(ctx, name); err != 0 {
 		return err
 	}
-	f, ok := n.filesystem.(*Filesystem)
+	f, ok := n.filesystem.(interface {
+		RemoveXattr(context.Context, ObjectID, string) error
+	})
 	if !ok {
 		return syscall.EOPNOTSUPP
 	}

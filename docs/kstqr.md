@@ -291,8 +291,10 @@ send operation to avoid delaying a small payload behind its separate header.
   and security/capability xattrs work; device nodes are not implemented. Keep a
   real home on its existing filesystem while evaluating this client.
 - Native overlays use the same STOR/STOM format as Go/FUSE. Hardlink creation
-  through an overlay is unsupported; untouched hardlinks in the lower remain
-  readable. Copy-up or rename of a multiply linked lower file is rejected.
+  through an overlay is unsupported. Unrestricted overlays preserve inherited
+  hard links by sharing a single upper inode per lower object ID. A path
+  whitelist still rejects copy-up of multiply linked files to protect aliases
+  outside the writable paths. Use a stable lower while editing a link group.
 - Namespace editing materializes directory contents, limited to 16 MiB per
   directory; an intent is limited to 1 MiB and 1024 participants. Very large
   edits can fail with `E2BIG`. Index flattening needs further performance work.
@@ -583,3 +585,37 @@ The isolated `TestKSTQRBlockVirtualMachine` verifies Go/NBD-format interoperabil
 lease exclusion, readonly selection, actual filesystem mount/remount, namespace
 detachment while the filesystem is active, and clean module unload. The test does
 not load the module into the host kernel or touch existing buckets.
+
+### STDR directory type hints
+
+After the STDR magic, little-endian version and count, version 1 records
+contain a length-prefixed name and a 32-byte inode ID. Version 2 appends a
+single STFS kind byte to each record (1 regular, 2 directory, 3 symlink,
+4 FIFO, 5 socket). Zero, unknown bytes and v1 records require inode lookup.
+Upgrade all readers before writing v2 directories. Older clients reject
+version 2. Existing directories need no scan or migration. Changes can leave
+untouched legacy names unknown. Rename and hard link use the actual inode
+kind. Removing a name removes its hint.
+
+KSTQR and FUSE can enumerate the directory snapshot even when a name is
+subsequently unlinked. Lookup, permissions, full stat and WinFsp attribute
+enumeration still resolve metadata. KSTQR derives the displayed inode number
+from the object ID for both stat and getdents. The inode cache compares all
+32 bytes. Run go test ./client -run TestDirectoryTypeHints and the standalone
+TestKSTQRVirtualMachine interoperability test.
+
+### Disposable copy-up regression
+
+Run these from the repository root with the VM prerequisites above.
+
+```sh
+go test ./client -run 'TestOverlayLinkedManifest|TestOverlayUnlinkBeforeCopy|TestFUSEOverlayXattrs' -v
+(cd windows && go test . -run TestWindowsOverlayLinkedFile -v)
+STQR_TEST_KERNEL=1 STQR_KERNEL_OVERLAY=1 go test ./server -run '^TestKSTQRVirtualMachine$' -count=1 -v
+```
+
+The in-memory fixture compares the edited view, base and sibling after each
+transition and remount. The VM also checks the actual mounted file and symlink,
+then reopens the upper. Keep verbose test failure output and the overlay-links
+lines with expected and observed link counts. Discard raw guest logs. All
+buckets and files belong to the test process and its temporary directory.

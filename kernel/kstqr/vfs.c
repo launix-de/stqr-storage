@@ -129,6 +129,14 @@ static unsigned long ks_inode_hash(stqr_object_id id)
 		hash = hash * 31 + id.bytes[k];
 	return hash;
 }
+static unsigned long ks_ino(stqr_object_id id)
+{
+	unsigned long ino;
+	if (!memcmp(id.bytes, ks_root_id.bytes, 32))
+		return 1;
+	memcpy(&ino, id.bytes, sizeof(ino));
+	return ino < 2 ? ks_inode_hash(id) | 2 : ino;
+}
 static struct inode *get_inode(struct super_block *sb, stqr_object_id id, const struct ks_node *n,
 			       const stqr_info *info)
 {
@@ -137,7 +145,7 @@ static struct inode *get_inode(struct super_block *sb, stqr_object_id id, const 
 	if (!i)
 		return ERR_PTR(-ENOMEM);
 	if (inode_state_read_once(i) & I_NEW) {
-		i->i_ino = !memcmp(id.bytes, ks_root_id.bytes, 32) ? 1 : get_next_ino();
+		i->i_ino = ks_ino(id);
 		i->i_op = n->kind == 2	 ? &ks_dir_ops
 			  : n->kind == 3 ? &ks_symlink_ops
 					 : &ks_file_ops;
@@ -432,7 +440,7 @@ static int ks_iterate(struct file *file, struct dir_context *ctx)
 
 	k = ctx->pos - 2;
 	next = k;
-	if (n - k > 1) {
+	if (n - k > 1 && !entries[k].kind) {
 		stqr_proof hint;
 
 		/* Avoid workqueue overhead on a warm scan. This is only a
@@ -444,10 +452,20 @@ static int ks_iterate(struct file *file, struct dir_context *ctx)
 		struct ks_snapshot local = {0}, *child = &local;
 		struct inode *ci;
 
+		if (entries[k].kind) {
+			static const u8 types[] = {DT_UNKNOWN, DT_REG, DT_DIR, DT_LNK, DT_FIFO, DT_SOCK};
+
+			if (!dir_emit(ctx, entries[k].name, strlen(entries[k].name),
+				      ks_ino(entries[k].id), types[entries[k].kind]))
+				break;
+			ctx->pos = k + 3;
+			continue;
+		}
 		if (window) {
 			struct ks_dir_read *slot;
 
-			while (next < n && next - k < KS_READDIR_WINDOW) {
+			next = max(next, k);
+			while (next < n && !entries[next].kind && next - k < KS_READDIR_WINDOW) {
 				slot = &window[next % KS_READDIR_WINDOW];
 				INIT_WORK(&slot->work, ks_dir_read_work);
 				slot->fs = f;

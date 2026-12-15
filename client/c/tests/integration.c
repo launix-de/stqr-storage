@@ -155,6 +155,40 @@ int main(void) {
             stqr_close(peer);
             data=NULL;
         }
+        {
+            static unsigned char payload[1<<20];
+            for (size_t i = 0; i < sizeof(payload); i++) payload[i] = (unsigned char)(i * 37U);
+            o = fresh();
+            CHECK(!stqr_put(c,id,payload,sizeof(payload),&o,&info));
+            CHECK(info.length == sizeof(payload));
+            CHECK(!stqr_get(c,id,&data,&n,&info));
+            CHECK(n == sizeof(payload) && !memcmp(data,payload,n));
+            void *reference=data;data=NULL;
+            {
+                static const stqr_u64 ranges[][2] = {
+                    {255*4096,4096},{9,4087},{4095,8194},{12,0},{1048575,20},{1048576,1},{1048577,1}, {4095,3}, {65530,80}, {65536,4096},
+                    {65536+73,1}, {65536+74,1}, {131072,1}, {5000,0},
+                    {~(stqr_u64)0-1,1}, {1,~(stqr_u64)0-1}
+                };
+                for(size_t i=0;i<sizeof(ranges)/sizeof(ranges[0]);i++){
+                    stqr_u64 off=ranges[i][0],len=ranges[i][1];
+                    size_t want=off<sizeof(payload)?sizeof(payload)-off:0;
+                    struct async_result result={0};
+                    if(want>len)want=len;
+                    CHECK(!stqr_get_range(c,id,off,len,&data,&n,&info));
+                    CHECK(info.length==sizeof(payload) && n==want);
+                    CHECK(!n || !memcmp(data,(unsigned char *)reference+off,n));
+                    stqr_free(data);data=NULL;
+                    CHECK(!stqr_get_range_async(c,id,off,len,async_completed,&result));
+                    async_wait(c,&result,1);
+                    CHECK(!result.error && result.done==1 && result.size==want);
+                    CHECK(result.object_length==sizeof(payload));
+                    CHECK(!want || !memcmp(result.data,(unsigned char *)reference+off,want));
+                    stqr_free(result.data);
+                }
+            }
+            stqr_free(reference);
+        }
         unsigned char payload[65536 + 73];
         for (size_t i = 0; i < sizeof(payload); i++) payload[i] = (unsigned char)(i * 37U);
         o = fresh();

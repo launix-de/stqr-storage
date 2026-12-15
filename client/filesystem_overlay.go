@@ -333,7 +333,7 @@ func (o *OverlayFilesystem) entries(ctx context.Context, s *overlayState, id Obj
 			if dir != nil {
 				_, shadowed = dir.entries[entry.Name]
 			}
-			if !shadowed && overlayUpperReference(s, entry.ID) {
+			if !shadowed && len(s.policy) > 0 && overlayUpperReference(s, entry.ID) {
 				return nil, syscall.EOPNOTSUPP
 			}
 			merged[entry.Name] = entry.ID
@@ -377,7 +377,7 @@ func (o *OverlayFilesystem) child(ctx context.Context, s *overlayState, parent O
 	}
 	info, err := o.lower.Lookup(ctx, lower, name)
 	// Match readDir's inherited-alias check on the direct lookup fast path.
-	if err == nil && overlayUpperReference(s, info.ID) {
+	if err == nil && len(s.policy) > 0 && overlayUpperReference(s, info.ID) {
 		return ObjectID{}, syscall.EOPNOTSUPP
 	}
 	return info.ID, err
@@ -651,36 +651,18 @@ func (o *OverlayFilesystem) copyUp(ctx context.Context, id ObjectID) error {
 	if visible.Directory {
 		return syscall.EISDIR
 	}
-	if visible.Kind != FSRegular || visible.Nlink > 1 {
+	if visible.Kind != FSRegular || (visible.Nlink > 1 && len(s.policy) > 0) {
 		return syscall.EOPNOTSUPP
 	}
 	parentPath, name := "", p
 	if i := strings.LastIndex(p, "/"); i >= 0 {
 		parentPath, name = p[:i], p[i+1:]
 	}
-	_, _, err = o.upper.store.Get(ctx, id)
-	if errors.Is(err, ErrNotFound) {
-		n, _, err := o.lower.load(ctx, id)
-		if err != nil {
-			return err
-		}
-		if n.kind != fsFile {
-			return syscall.EISDIR
-		}
-
-		n.blob.lower = n.blob.root != (ObjectID{})
-		if n.blob.lower {
-			n.blob.lowerOwner = id
-			n.blob.lowerDigest = lowerDataFingerprint(n)
-		}
-		n.writePath = p
-		_, err = o.upper.store.CAS(ctx, id, 0, nil, encodeFSNode(n), CASOptions{Scope: CASObject, MutationOptions: MutationOptions{RequestID: NewRequestID(), Absent: true}})
-		if err != nil && !errors.Is(err, ErrPrecondition) {
-			return err
-		}
-	} else if err != nil {
+	created, err := o.ensureUpper(ctx, s, id, p)
+	if err != nil {
 		return err
-	} else {
+	}
+	if !created {
 		parent, e := o.pathID(ctx, s, parentPath)
 		if errors.Is(e, syscall.ENOENT) {
 			return nil
@@ -860,4 +842,33 @@ func (o *OverlayFilesystem) upperMissing(id ObjectID, rootKey string, record boo
 		o.absentUpper[id] = true
 	}
 	return o.absentUpper[id]
+}
+
+// All inherited names for an inode share its ID within this upper. A
+// path-restricted mount cannot authorize an unknown second name.
+func (o *OverlayFilesystem) ensureUpper(ctx context.Context, s *overlayState, id ObjectID, p string) (bool, error) {
+	if _, _, err := o.upper.store.Get(ctx, id); !errors.Is(err, ErrNotFound) {
+		return false, err
+	}
+	n, _, err := o.lower.load(ctx, id)
+	if err != nil {
+		return false, err
+	}
+	if n.kind == fsDirectory {
+		return false, syscall.EISDIR
+	}
+	if fsLinks(n) > 1 && len(s.policy) > 0 {
+		return false, syscall.EOPNOTSUPP
+	}
+	if n.kind == fsFile && n.blob.root != (ObjectID{}) {
+		n.blob.lower = true
+		n.blob.lowerOwner = id
+		n.blob.lowerDigest = lowerDataFingerprint(n)
+	}
+	n.writePath = p
+	_, err = o.upper.store.CAS(ctx, id, 0, nil, encodeFSNode(n), CASOptions{Scope: CASObject, MutationOptions: MutationOptions{RequestID: NewRequestID(), Absent: true}})
+	if errors.Is(err, ErrPrecondition) {
+		return false, nil
+	}
+	return err == nil, err
 }
