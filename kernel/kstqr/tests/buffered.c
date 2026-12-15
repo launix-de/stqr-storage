@@ -111,6 +111,47 @@ static void close_publication(const char *endpoint)
     CHECK(!close(other));
     puts("KSTQR_BUFFERED_CLOSE_PASS publication_error_retry_retained_bytes");
 }
+static unsigned long long batches(void)
+{
+    FILE *f=fopen("/proc/self/mountstats","r"); CHECK(f);
+    char *line=NULL; size_t cap=0; int selected=0,found=0;
+    unsigned long long value=0;
+    while(getline(&line,&cap,f)>0) {
+        if(!strncmp(line,"device ",7)) selected=strstr(line,"mounted on /mnt with fstype kstqr")!=NULL;
+        char *p=selected?strstr(line,"writeback_batches="):NULL;
+        if(p) { value=strtoull(p+strlen("writeback_batches="),NULL,10); found=1; break; }
+    }
+    free(line); CHECK(!ferror(f)); CHECK(!fclose(f)); CHECK(found); return value;
+}
+static void first_page_publication(const char *endpoint)
+{
+    size_t size = (size_t)sysconf(_SC_PAGESIZE);
+    char *data = malloc(size); CHECK(data);
+    memset(data, 'P', size);
+    int fd = open("/mnt/first-page",O_CREAT|O_EXCL|O_RDWR,0600); CHECK(fd>=0);
+    int other = dup(fd); CHECK(other>=0);
+    int sibling=open("/mnt/second-page",O_CREAT|O_EXCL|O_RDWR,0600); CHECK(sibling>=0);
+    int extra=dup(sibling); CHECK(extra>=0);
+    unsigned long long before=batches();
+    control(endpoint,"writeback-fail");
+    CHECK(write(fd,data,size)==(ssize_t)size);
+    CHECK(write(sibling,data,size)==(ssize_t)size);
+    CHECK(fsync(other)<0 && errno==EREMOTEIO);
+    /* Syncing one file starts both batches. A separate descriptor must
+     * still observe its own failure, even if its worker finished first. */
+    CHECK(batches()>=before+2);
+    CHECK(close(extra)<0 && errno==EREMOTEIO);
+    CHECK(close(other)<0 && errno==EREMOTEIO);
+    contents(sibling,data,size);
+    contents(fd,data,size);
+    control(endpoint,"writeback-retry");
+    CHECK(!fsync(fd)); CHECK(!fsync(sibling)); CHECK(!close(sibling));
+    CHECK(!rename("/mnt/first-page","/mnt/first-renamed"));
+    CHECK(!close(fd));
+    other=test_open_eventually("/other/first-renamed",O_RDONLY); CHECK(other>=0);
+    contents(other,data,size);
+    CHECK(!close(other)); free(data);
+}
 static void asynchronous_writes(void)
 {
     /* More submitters than either the bounded submit pool or the default
@@ -201,6 +242,7 @@ int main(int argc,char **argv)
     fd=open("/mnt/buffered-write",O_RDONLY|O_CLOEXEC); CHECK(fd>=0); contents(fd,expected,length); CHECK(!close(fd));
     free(expected);
     close_publication(argv[1]);
+    first_page_publication(argv[1]);
     dirty_coherence(argv[1]);
     asynchronous_writes();
     puts("KSTQR_BUFFERED_WRITE_PASS");

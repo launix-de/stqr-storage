@@ -1665,7 +1665,14 @@ int ks_write(struct ks_fs *f, stqr_object_id id, u64 *position, const void *data
 			return -EFBIG;
 		}
 		end = off + count;
-		if (max(end, next.size) <= 4096) {
+		/* A complete inline replacement already owns stable bytes through
+		 * node_cas. Avoid allocating and rebuilding a second 4 KiB image
+		 * on close. Re-evaluate coverage after every CAS conflict so a
+		 * concurrent append still takes the merge path. */
+		if (!off && count >= next.size && count <= 4096 &&
+		    (!next.size || next.inline_data)) {
+			err = blob_bytes(f, &next, data, count);
+		} else if (max(end, next.size) <= 4096) {
 			small = sq_alloc(4096);
 			if (!small) {
 				ks_snapshot_free(&old);
