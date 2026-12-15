@@ -115,7 +115,7 @@ struct ks_fs {
 	unsigned orphan_cursor;
 	spinlock_t orphan_wait_lock;
 	DECLARE_HASHTABLE(orphan_waiting, 6);
-	atomic64_t cache_hits, cache_misses, rpc_gets, rpc_ranges, rpc_cas, read_windows;
+	atomic64_t cache_subscribes, cache_hits, cache_misses, rpc_gets, rpc_ranges, rpc_cas, read_windows;
 	atomic64_t read_bytes, read_ns, read_queue_ns;
 	atomic64_t writeback_batches, writeback_folios, writeback_bytes, writeback_errors,
 	    writeback_ns;
@@ -171,6 +171,7 @@ int ks_cache_mark(struct ks_fs *, stqr_commit_mark *);
 void ks_cache_note_durable(struct ks_fs *, const stqr_commit_mark *);
 struct ks_rpc *ks_rpc_lock(struct ks_fs *, stqr_object_id);
 int ks_cache_start(struct ks_fs *, const char *, const char *, unsigned);
+size_t ks_cache_bytes(struct ks_fs *);
 void ks_cache_stop(struct ks_fs *);
 void ks_cache_reconnected(struct ks_fs *);
 int ks_cache_peek(struct ks_fs *, stqr_object_id, void **, size_t *, stqr_info *);

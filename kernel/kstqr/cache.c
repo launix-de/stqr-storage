@@ -519,6 +519,7 @@ int ks_cache_get(struct ks_fs *f, stqr_object_id id, void **p, size_t *n, stqr_i
 	hash_add(c->subscriptions, &e->subscription_hash, subscription_hash(e->subscription));
 	c->count++;
 	c->bytes += sizeof(*e);
+	atomic64_inc(&f->cache_subscribes);
 	mutex_unlock(&c->lock);
 	if(c->shared) {
         struct ks_subscribe_result result={0};init_completion(&result.done);
@@ -607,6 +608,19 @@ static int reader(void *arg)
 	}
 	return 0;
 }
+size_t ks_cache_bytes(struct ks_fs *f)
+{
+	struct ks_cache *c = f->cache;
+	size_t bytes = 0;
+
+	if (c) {
+		mutex_lock(&c->lock);
+		bytes = c->bytes;
+		mutex_unlock(&c->lock);
+	}
+	return bytes;
+}
+
 int ks_cache_start(struct ks_fs *f, const char *user, const char *password, unsigned timeout)
 {
 	struct ks_cache *c;

@@ -2152,6 +2152,8 @@ static int ks_show_stats(struct seq_file *m, struct dentry *root)
 		   atomic64_read(&f->writeback_ns), atomic64_read(&f->write_snapshot_ns),
 		   atomic64_read(&f->write_prepare_ns), atomic64_read(&f->write_publish_ns),
 		   atomic64_read(&f->write_retries));
+	seq_printf(m, "\tstqr_cache: budget=%zu charged=%zu subscribes=%lld\n",
+		   READ_ONCE(f->cache_budget), ks_cache_bytes(f), atomic64_read(&f->cache_subscribes));
 	if (f->lower)
 		seq_printf(m, "\tstqr_lower: lower_cache_hits=%lld lower_cache_misses=%lld lower_rpc_get=%lld lower_rpc_range=%lld\n",
 			   atomic64_read(&f->lower->cache_hits), atomic64_read(&f->lower->cache_misses),
@@ -2538,7 +2540,7 @@ static int ks_parse(struct fs_context *fc, struct fs_parameter *param)
 		c->timeout = result.uint_32;
 		break;
 	case Opt_cache:
-		if (result.uint_32 > (64U << 20))
+		if (result.uint_32 > (128U << 20))
 			return -EINVAL;
 		c->cache_bytes = result.uint_32;
 		break;
