@@ -433,6 +433,10 @@ func (n *FSNode) Readdir(ctx context.Context) (fusefs.DirStream, syscall.Errno) 
 	}
 	list := make([]fuse.DirEntry, 0, len(entries))
 	for _, entry := range entries {
+		if entry.Kind >= FSRegular && entry.Kind <= FSSocket {
+			list = append(list, fuse.DirEntry{Name: entry.Name, Mode: fsMode(FSInfo{Kind: entry.Kind, Directory: entry.Kind == FSDirectory})})
+			continue
+		}
 		info, err := n.filesystem.Stat(ctx, entry.ID)
 		if errors.Is(err, ErrNotFound) || errors.Is(err, syscall.ENOENT) {
 			continue

@@ -87,6 +87,7 @@ struct ks_snapshot {
 struct ks_entry {
 	stqr_object_id id;
 	char name[256];
+	u8 kind;
 };
 struct ks_fs {
 	struct ks_fs *lower, *parent;

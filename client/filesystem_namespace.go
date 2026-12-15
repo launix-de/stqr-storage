@@ -295,12 +295,12 @@ func (f *Filesystem) planRename(ctx context.Context, parent ObjectID, name strin
 		nextP = remove(nextP, newName)
 		nextQ = nextP
 	}
-	nextQ = append(nextQ, FSEntry{Name: newName, ID: source.id})
+	nextQ = append(nextQ, FSEntry{Name: newName, ID: source.id, Kind: FSKind(source.node.kind)})
 	if flags == FSRenameExchange {
 		if parent == newParent {
-			nextQ = append(nextQ, FSEntry{Name: name, ID: target.id})
+			nextQ = append(nextQ, FSEntry{Name: name, ID: target.id, Kind: FSKind(target.node.kind)})
 		} else {
-			nextP = append(nextP, FSEntry{Name: name, ID: target.id})
+			nextP = append(nextP, FSEntry{Name: name, ID: target.id, Kind: FSKind(target.node.kind)})
 		}
 	}
 	sourceDir, targetDir := int64(0), int64(0)

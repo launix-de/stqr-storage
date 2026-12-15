@@ -2339,6 +2339,9 @@ poweroff -f
 	var kernel client.ObjectID
 	for _, entry := range entries {
 		if entry.Name == "kernel.txt" {
+			if entry.Kind != client.FSRegular {
+				t.Fatalf("kernel directory hint = %d", entry.Kind)
+			}
 			kernel = entry.ID
 		}
 	}
