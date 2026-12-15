@@ -464,6 +464,20 @@ usual authentication. No host PAM files are changed. The target needs Python 3,
 libpam, the Debian/Ubuntu common PAM layout, and a compatible
 architecture/libc ABI for the host-built helpers.
 
+Set `"encrypted": true` in `/etc/security/stqr-home.json` (root-owned, mode
+0600) to encrypt new personal buckets on first login. The default is false.
+Existing homes keep their current encryption mode. For PXE, set the same
+option in `/usr/lib/stqr-networkboot/login.json` before running
+`install-login` and rebuilding the initramfs. The installer copies it into
+the boot template and the guest configuration.
+
+The boot client generates a random 256-bit bucket key and seals it to the
+user's locally derived public credential. Creation stores the sealed owner
+grant in the same operation and uses the user's prefix quota. Upgrade the
+servers before enabling this option. If encrypted creation fails, login
+fails without retrying plaintext creation. Plan key recovery before resetting
+a user's password when that user holds the only grant.
+
 The root-owned `/etc/security/stqr-home.json` controls `sudo` membership for
 authenticated STQR accounts. The standalone `.deb` defaults to `"sudo": false`;
 set `"sudo": true` to grant all STQR accounts sudo on their next login. An

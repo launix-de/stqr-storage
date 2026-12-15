@@ -13,8 +13,8 @@ export const formatUserQuota=value=>BigInt(value??0)===-1n?'Unbegrenzt':formatBy
 export function setupUserViews({connection,currentUsername,escape,toast,showView,requireLogin,openBucketCreate,onUserDeleted=()=>{},statsEntries=()=>[]}){
  let users=[],createRetry,passwordRetry,selected,deleteRetry,loading=0,pageMeta={};
  const keys=setupS3Keys({connection});
- const quota=setupUserQuota({connection,toast,onSaved:(user,bytes)=>{
-  const listed=users.find(item=>item.id===user.id);if(listed)listed.prefix_quota=String(bytes);
+ const quota=setupUserQuota({connection,toast,onSaved:(user,bytes,group)=>{
+  const listed=users.find(item=>item.id===user.id);if(listed){listed.prefix_quota=String(bytes);if(group)listed.prefix_group=group;}
   const cell=[...$('user-rows').querySelectorAll('[data-user-quota-value]')].find(item=>item.dataset.userQuotaValue===user.id);
   if(cell)cell.textContent=formatUserQuota(bytes);
  }});

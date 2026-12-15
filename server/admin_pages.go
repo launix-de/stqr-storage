@@ -59,6 +59,7 @@ type userPageEntry struct {
 	Role        uint8  `json:"role"`
 	Disabled    bool   `json:"disabled"`
 	PublicKey   string `json:"public_key,omitempty"`
+	PrefixGroup string `json:"prefix_group,omitempty"`
 	PrefixQuota int64  `json:"prefix_quota,string"`
 	ReadBytes   uint64 `json:"read_bytes,string"`
 	WriteBytes  uint64 `json:"write_bytes,string"`
@@ -118,7 +119,7 @@ func userListPageContext(ctx context.Context, body []byte, image accountsImage, 
 			continue
 		}
 		entry := userPageEntry{ID: u.ID, Name: u.Name, Disabled: u.Disabled, PublicKey: u.PublicKey,
-			PrefixQuota: u.PrefixQuota}
+			PrefixGroup: u.PrefixGroup, PrefixQuota: u.PrefixQuota}
 		if len(source) > 0 {
 			entry.ReadBytes, entry.WriteBytes = source[0].userTraffic(u.ID)
 		}

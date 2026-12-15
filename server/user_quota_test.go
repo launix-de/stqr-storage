@@ -147,10 +147,13 @@ func TestUserQuotaDashboardBrowser(t *testing.T) {
 	}
 	s := testServer(t)
 	addTestVolume(t, s, "quota-ui", "hdd", 16<<20)
+	group := volume.ID(client.NewRequestID())
+	storage := storagePolicy(DefaultBucketPolicy())
+	centralPGRequest(t, s, group, 0, PlacementMask{NodeSelection: "all", Storage: &storage})
 	p := prefixTestUser(t, s, "quota-ui-user", 0)
 	host := httptest.NewServer(s.Handler())
 	defer host.Close()
-	cfg, _ := json.Marshal(map[string]string{"url": host.URL, "username": s.cfg.Auth.BootstrapAdmin.Username, "password": s.cfg.Auth.BootstrapAdmin.Password, "user": p.User.ID, "screenshot": os.Getenv("STQR_USER_QUOTA_SCREENSHOT")})
+	cfg, _ := json.Marshal(map[string]string{"url": host.URL, "username": s.cfg.Auth.BootstrapAdmin.Username, "password": s.cfg.Auth.BootstrapAdmin.Password, "user": p.User.ID, "group": group.String(), "screenshot": os.Getenv("STQR_USER_QUOTA_SCREENSHOT")})
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "node", "dashboard_user_quota_browser.mjs")
@@ -161,8 +164,8 @@ func TestUserQuotaDashboardBrowser(t *testing.T) {
 	}
 	t.Log(string(out))
 	current, err := s.findAccountID(p.User.ID)
-	if err != nil || current.PrefixQuota != -1 {
-		t.Fatal(current.PrefixQuota, err)
+	if err != nil || current.PrefixQuota != -1 || current.PrefixGroup != group.String() {
+		t.Fatal(current.PrefixQuota, current.PrefixGroup, err)
 	}
 }
 
@@ -396,6 +399,14 @@ func TestUserQuotaActivationRejectsLegacyMemberEvenWhenUnlimited(t *testing.T) {
 	old.Operations = make(map[string]operationSemantics, len(current.Operations))
 	for k, v := range current.Operations {
 		old.Operations[k] = v
+	}
+	old.Operations[fmt.Sprintf("%04x", client.UserQuotaSet)] = operationSemantics{Emit: 1, Min: 1, Max: 1}
+	probe.versions.peers = map[string]protocolProfile{remote.String(): old}
+	if err := probe.requireQuotaRevision(context.Background(), 2); statusOf(err) != 426 {
+		t.Fatal("old member accepted group assignment", err)
+	}
+	if err := probe.requireUserQuotaActivation(context.Background()); err != nil {
+		t.Fatal("legacy quota activation", err)
 	}
 	delete(old.Operations, fmt.Sprintf("%04x", client.UserQuotaSet))
 	probe.versions.peers = map[string]protocolProfile{remote.String(): old}

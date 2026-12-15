@@ -448,6 +448,7 @@ func fetch(ctx context.Context, c config, bucket, dir string) error {
 }
 func run() error {
 	flags := flag.NewFlagSet("stqr-bootctl", flag.ContinueOnError)
+	encrypted := flags.Bool("encrypted", false, "encrypt newly created user-home buckets")
 	cfg := flags.String("config", "stqr.yaml", "STQR YAML or private JSON credentials file")
 	size := flags.Uint64("size", 32<<30, "virtual disk bytes")
 	socket := flags.String("socket", "", "NBD Unix socket")
@@ -529,13 +530,16 @@ native boot helpers. See networkboot/README.md for the complete workflow.
 	defer cancel()
 	cmd, name := args[0], args[1]
 	if cmd != "user-home" {
+		if *encrypted {
+			return errors.New("--encrypted requires user-home")
+		}
 		if err := requireLocalControlEndpoint(c.URI); err != nil {
 			return err
 		}
 	}
 	switch cmd {
 	case "user-home":
-		home, err := userHome(ctx, c, name)
+		home, err := userHome(ctx, c, name, *encrypted)
 		if err != nil {
 			return err
 		}

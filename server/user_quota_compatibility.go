@@ -7,10 +7,13 @@ import (
 )
 
 func (s *Server) requireUserQuotaActivation(ctx context.Context, required ...client.ID) error {
+	return s.requireQuotaRevision(ctx, 1, required...)
+}
+func (s *Server) requireQuotaRevision(ctx context.Context, revision uint16, required ...client.ID) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if s.protocolVersion().semantics(client.UserQuotaSet).Max < 1 {
+	if s.protocolVersion().semantics(client.UserQuotaSet).Max < revision {
 		return fail(426, "user quotas are not supported")
 	}
 	if s.controller == nil {
@@ -27,8 +30,8 @@ func (s *Server) requireUserQuotaActivation(ctx context.Context, required ...cli
 		required = membershipIDs(view.manifest.Membership)
 	}
 	for _, member := range required {
-		if s.issuerProfile(member).semantics(client.UserQuotaSet).Max < 1 {
-			return fail(426, "all members must support aggregate user quotas")
+		if s.issuerProfile(member).semantics(client.UserQuotaSet).Max < revision {
+			return fail(426, "all members must support the requested user quota revision")
 		}
 	}
 	if s.currentSystem.Load() != view {
@@ -41,10 +44,15 @@ func (s *Server) requireUserQuotaCompatibility(ctx context.Context, required ...
 	if err != nil {
 		return err
 	}
+	var active bool
 	for _, u := range index.image.Users {
-		if u.PrefixQuota != 0 {
-			return s.requireUserQuotaActivation(ctx, required...)
+		if u.PrefixGroup != "" {
+			return s.requireQuotaRevision(ctx, 2, required...)
 		}
+		active = active || u.PrefixQuota != 0
+	}
+	if active {
+		return s.requireUserQuotaActivation(ctx, required...)
 	}
 	for _, d := range s.bucketSnapshots() {
 		if d.PrefixOwnerID != "" {

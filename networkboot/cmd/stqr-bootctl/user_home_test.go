@@ -34,7 +34,7 @@ func TestUserHomeUsesPrefixQuotaAndOwnedBucket(t *testing.T) {
 	}
 	zeroID := create("zero")
 	zero := config{URI: admin.URI, Username: "zero", Password: "password"}
-	if _, err := userHome(ctx, zero, "zero"); !homeStatus(err, http.StatusForbidden) {
+	if _, err := userHome(ctx, zero, "zero", true); !homeStatus(err, http.StatusForbidden) {
 		t.Fatal("zero quota accepted", zeroID, err)
 	}
 	aliceID := create("alice")
@@ -42,15 +42,56 @@ func TestUserHomeUsesPrefixQuotaAndOwnedBucket(t *testing.T) {
 		t.Fatal(err)
 	}
 	alice := config{URI: admin.URI, Username: "alice", Password: "password"}
-	home, err := userHome(ctx, alice, "alice")
+	home, err := userHome(ctx, alice, "alice", false)
 	if err != nil || home["id"] != aliceID.String() || home["name"] != "alice" || home["bucket"] == "" {
 		t.Fatal("first home login", home, err)
 	}
-	again, err := userHome(ctx, alice, "alice")
+	again, err := userHome(ctx, alice, "alice", true)
 	if err != nil || again["bucket"] != home["bucket"] {
 		t.Fatal("existing home login", again, err)
 	}
-	if _, err := userHome(ctx, alice, "zero"); err == nil {
+	bobID := create("bob")
+	if err := client.SetUserQuota(ctx, admin.URI, admin.Username, admin.Password, bobID, 1<<20, client.NewRequestID()); err != nil {
+		t.Fatal(err)
+	}
+	bob := config{URI: admin.URI, Username: "bob", Password: "password"}
+	first, err := userHome(ctx, bob, "bob", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := client.ObjectID{17}
+	writer, err := client.DialBucket(ctx, bob.URI, bob.Username, bob.Password, "bob-home", "fs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = writer.Put(ctx, id, []byte("home data"), client.PutOptions{})
+	writer.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, enabled := range []bool{false, true} {
+		next, err := userHome(ctx, bob, "bob", enabled)
+		if err != nil || next["bucket"] != first["bucket"] {
+			t.Fatal("encrypted home reuse", next, err)
+		}
+	}
+	for _, u := range []config{alice, bob} {
+		conn, err := client.DialBucket(ctx, u.URI, u.Username, u.Password, u.Username+"-home", "fs")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		if u.Username == "bob" {
+			data, _, err := conn.Get(ctx, id)
+			if err != nil || string(data) != "home data" {
+				t.Fatal("encrypted home readback", err)
+			}
+		}
+		if conn.Encrypted() != (u.Username == "bob") {
+			t.Fatal("wrong encryption", u.Username)
+		}
+	}
+	if _, err := userHome(ctx, alice, "zero", true); err == nil {
 		t.Fatal("cross-user login accepted")
 	}
 }
@@ -83,7 +124,7 @@ func TestUserHomeRejectsForeignBucketEvenWithSuccessfulLookup(t *testing.T) {
 		}
 	}))
 	defer host.Close()
-	if _, err := userHome(context.Background(), config{URI: host.URL, Username: "alice", Password: "password"}, "alice"); !homeStatus(err, 403) {
+	if _, err := userHome(context.Background(), config{URI: host.URL, Username: "alice", Password: "password"}, "alice", true); !homeStatus(err, 403) {
 		t.Fatal("foreign bucket accepted", err)
 	}
 }

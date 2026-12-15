@@ -175,6 +175,10 @@ func ChallengeMessage(username, nonce string) []byte {
 
 // AuthenticationHeaders obtains a short-lived proof for a public-key account.
 func AuthenticationHeaders(ctx context.Context, endpoint, username, password string) (http.Header, error) {
+	return authenticationHeaders(ctx, endpoint, username, password, nil)
+}
+
+func authenticationHeaders(ctx context.Context, endpoint, username, password string, public *string) (http.Header, error) {
 	if username == "" || password == "" {
 		return nil, errors.New("username and password are required")
 	}
@@ -221,9 +225,13 @@ func AuthenticationHeaders(ctx context.Context, endpoint, username, password str
 	}
 	var fixed [16]byte
 	copy(fixed[:], salt)
-	private, _, err := DeriveCredential(password, fixed)
+	private, credential, err := DeriveCredential(password, fixed)
 	if err != nil {
 		return nil, err
+	}
+	defer clear(private)
+	if public != nil {
+		*public = credential
 	}
 	headers.Set("Authorization", "STQR "+username+":"+challenge.Nonce+":"+hex.EncodeToString(ed25519.Sign(private, ChallengeMessage(username, challenge.Nonce))))
 	return headers, nil

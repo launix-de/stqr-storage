@@ -16,9 +16,15 @@ The account budget is a signed byte quantity:
 
 The server assigns the creator's immutable account ID, grants object access to
 that account and rejects spoofed or reserved quota-domain IDs. Renaming a user or
-bucket does not erase quota ownership. Ordinary creation uses the existing
-standard placement group and cannot reserve guaranteed space or define storage
-placement masks. Administrators retain the existing unrestricted bucket-management
+bucket does not erase quota ownership. In the dashboard, open the account's quota dialog to choose a placement group
+for future self-service buckets. The standard group is the default. Changing the
+assignment leaves existing buckets in place. The system group cannot be selected,
+and groups assigned to an account cannot be deleted.
+
+Ordinary clients keep sending the standard group selector. The server applies
+the creator's assigned group and its current storage policy on creation, including
+encrypted homes and fresh COW destinations. Clients cannot select arbitrary
+groups, reserve guaranteed space or define placement masks. Administrators retain the existing unrestricted bucket-management
 interface; existing ACL access to unrelated buckets does not consume this budget.
 
 Replication does not multiply logical usage. COW-inherited objects count in each
@@ -103,6 +109,10 @@ Protocol version 5 advertises optional `USER_QUOTA_GET` (`0x2041`) and
   little-endian u64.
 - SET body: target account ID plus that i64; response: the existing operation ACK.
   SET requires a stable nonzero request ID for retry receipts.
+  Semantics revision 2 permits an optional trailing placement group ID.
+  Omitting it preserves the assignment. Sending the standard group ID resets
+  it. All participating nodes must support revision 2 before an assignment
+  can be persisted. USER_LIST_PAGE exposes the optional `prefix_group` ID.
 
 A finite domain or creator lineage can be activated only after all required
 members advertise the new semantics. Older peers remain usable for compatible

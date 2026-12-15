@@ -16,6 +16,14 @@ helper = importlib.util.module_from_spec(spec)
 loader.exec_module(helper)
 
 class HomeIdentity(unittest.TestCase):
+    def test_encrypted_home_options(self):
+        self.assertEqual(helper.home_options({}), [])
+        self.assertEqual(helper.home_options({'encrypted': False}), [])
+        self.assertEqual(helper.home_options({'encrypted': True}), ['--encrypted'])
+        for value in (1, 0, 'true', 'false', None, [], {}):
+            with self.assertRaises(ValueError):
+                helper.home_options({'encrypted': value})
+
     def test_unprivileged_pxe_close_is_a_noop(self):
         with patch.object(sys, 'argv', ['stqr-home', 'close', 'alice', '0' * 32]), \
              patch.object(helper.os, 'geteuid', return_value=1000), \

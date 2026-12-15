@@ -35,6 +35,7 @@ type account struct {
 	PasswordHash string        `json:"password_hash"`
 	PublicKey    string        `json:"public_key,omitempty"`
 	S3Keys       []s3AccessKey `json:"s3_keys,omitempty"`
+	PrefixGroup  string        `json:"prefix_group,omitempty"`
 	PrefixQuota  int64         `json:"prefix_quota,omitempty"`
 }
 type accountsImage struct {

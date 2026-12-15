@@ -1825,7 +1825,7 @@ Storage-Vertrag; sie ändern keine gemeinsame PG und erzeugen keine Overrides.
 |---|---|---|
 | 0x2031 | PLACEMENT_GROUP_SET / Q, Schema 2 | `schema:u16=2,group:ID,expected_revision:u64,name:Text,settings:Blob(JSON PlacementMask)` => Admin-ACK; die Versionsnummer der neuen PG-Version vergibt der Server |
 | 0x2033 | BUCKET_SET_PLACEMENT_GROUP / Q, Schema 2 | `schema:u16=2,bucket:ID,expected_policy_version:u64,group:Opt(ID),limits:BucketLimitsWire` => Admin-ACK; fehlende PG bedeutet Standard-PG |
-| 0x2034 | BUCKET_CREATE_IN_GROUP / Q | `schema:u16=1,bucket:ID,name:Text,group:ID,limits:BucketLimitsWire` => Admin-ACK |
+| 0x2034 | BUCKET_CREATE_IN_GROUP / Q | `schema:u16=1,bucket:ID,name:Text,group:ID,limits:BucketLimitsWire[,encrypted:Bool[,packedOwnerKey:Text]]` => Admin-ACK. Encrypted prefix creation requires a sealed key for the authenticated owner. Other creates omit packedOwnerKey. |
 | 0x2035 | BUCKET_GROUP_CAPACITY / Q | `schema:u16=1,group:ID,bucket:ID,strategy:u8,profile:u8,overhead:u32`; Schema 2 ergänzt `accounting:u8` am Ende => Kontingentvorschau unter der Ziel-PG-Maske; Klasse aus der PG, Null-Bucket-ID für Neuanlage |
 | 0x2036 | VOLUME_ADD_WITH_GROUPS / Q, node-lokal | bisheriger VOLUME_ADD-Body, danach `schema:u16=1,groups:Vec(ID)` => Admin-ACK; persistente Placement-Sperre bis zur Aufnahme in die gewählten Listen |
 | 0x2037 | VOLUME_PLACEMENT_RELEASE / Q, node-lokal | `volume:ID` => Admin-ACK nach Prüfung der Listenergänzungen; unvollständige Blacklist-Änderungen liefern 409 |
@@ -2181,7 +2181,7 @@ ADMIN oder ausdrücklich ADMIN_READ für reine Leseoperationen. `C` bedeutet glo
 | 0x2026 | USER_S3_KEY_SET / Q | `user_id:ID, access_key:Text, secret_key:Text` => ACK; anlegen/rotieren, eindeutige ID, idempotente Operation-ID |
 | 0x2027 | USER_S3_KEY_DELETE / Q | `user_id:ID, access_key:Text` => ACK; idempotent widerrufen |
 | 0x2041 | USER_QUOTA_GET / Q | `user:ID` => `quota:i64` (Zweierkomplement, little-endian); 0 gesperrt, -1 unbegrenzt, sonst gemeinsames Präfix-Budget in logischen Bytes |
-| 0x2042 | USER_QUOTA_SET / Q / C | `user:ID,quota:i64` => `ack:AdminAck`; stabile Request-ID; Aktivierung nur bei kompatiblen Mitgliedern |
+| 0x2042 | USER_QUOTA_SET / Q / C | `user:ID,quota:i64[,prefixGroup:ID]` => `ack:AdminAck`; stabile Request-ID; Aktivierung nur bei kompatiblen Mitgliedern |
 | 0x2043 | BUCKET_TRANSFER_START / Q / L | `schema:u16=1,source:ID,endpoint:Text,username:Text,password:Text,destination:Text,create:Bool` => 202 + `Text(JSON TransferStatus)`; geheimnisfreier Vorgangsbeleg, Zugangsdaten nur im RAM |
 | 0x2044 | BUCKET_TRANSFER_STATUS / Q / L | `job:ID` => `Text(JSON TransferStatus)`; lokaler Koordinator, auch aus wiederhergestelltem Beleg |
 | 0x2045 | BUCKET_TRANSFER_CANCEL / Q / L | `job:ID` => `Text(JSON TransferStatus)`; asynchroner Abbruch, Teilziel bleibt erkennbar |

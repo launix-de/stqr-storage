@@ -4,6 +4,7 @@ package client
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -137,6 +138,17 @@ func CreatePrefixBucket(ctx context.Context, endpoint, username, password, name 
 // CreatePrefixBucketWithID uses a caller-chosen ID so interrupted provisioning
 // can reconcile the exact bucket before retrying or cleaning it up.
 func CreatePrefixBucketWithID(ctx context.Context, endpoint, username, password, name string, bucket BucketID) error {
+	return createPrefixBucket(ctx, endpoint, username, password, name, bucket, false)
+}
+
+// CreateEncryptedPrefixBucket creates the bucket and its owner's sealed grant
+// atomically. As with CreatePrefixBucket, reconcile uncertain outcomes by ID.
+func CreateEncryptedPrefixBucket(ctx context.Context, endpoint, username, password, name string) (BucketID, error) {
+	id := BucketID(NewRequestID())
+	return id, createPrefixBucket(ctx, endpoint, username, password, name, id, true)
+}
+
+func createPrefixBucket(ctx context.Context, endpoint, username, password, name string, bucket BucketID, encrypted bool) error {
 	e := Encoder{}
 	e.U16(1)
 	e.ID(ID(bucket))
@@ -147,7 +159,25 @@ func CreatePrefixBucketWithID(ctx context.Context, endpoint, username, password,
 	e.Bool(true)
 	e.U64(0)
 	e.U32(0)
-	raw, err := userControlRequest(ctx, endpoint, username, password, BucketCreateInGroup, e.B, ID(bucket))
+	var public string
+	target, auth, err := prepareUserControl(ctx, endpoint, username, password, &public)
+	if err != nil {
+		return err
+	}
+	if encrypted {
+		var key [32]byte
+		defer clear(key[:])
+		if _, err := rand.Read(key[:]); err != nil {
+			return err
+		}
+		packed, err := SealForCredential(public, key[:])
+		if err != nil {
+			return err
+		}
+		e.Bool(true)
+		e.Text(hex.EncodeToString(packed))
+	}
+	raw, err := sendUserControl(ctx, target, auth, BucketCreateInGroup, e.B, ID(bucket))
 	if err != nil {
 		return err
 	}
@@ -163,27 +193,36 @@ func CreatePrefixBucketWithID(ctx context.Context, endpoint, username, password,
 }
 
 func userControlRequest(ctx context.Context, endpoint, username, password string, opcode uint16, body []byte, operation ID) ([]byte, error) {
+	target, auth, err := prepareUserControl(ctx, endpoint, username, password, nil)
+	if err != nil {
+		return nil, err
+	}
+	return sendUserControl(ctx, target, auth, opcode, body, operation)
+}
+
+func prepareUserControl(ctx context.Context, endpoint, username, password string, public *string) (string, http.Header, error) {
 	u, err := url.Parse(endpoint)
 	if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.RawPath != "" || (u.Path != "" && u.Path != "/" && u.Path != "/api/ws") {
-		return nil, fmt.Errorf("client: invalid control endpoint")
+		return "", nil, fmt.Errorf("client: invalid control endpoint")
 	}
 	if u.Scheme == "ws" {
 		u.Scheme = "http"
 	}
 	if u.Scheme != "http" {
-		return nil, fmt.Errorf("client: unsupported control endpoint")
+		return "", nil, fmt.Errorf("client: unsupported control endpoint")
 	}
 	u.Path = "/api/message"
+	headers, err := authenticationHeaders(ctx, endpoint, username, password, public)
+	return u.String(), headers, err
+}
+
+func sendUserControl(ctx context.Context, target string, authHeaders http.Header, opcode uint16, body []byte, operation ID) ([]byte, error) {
 	message := Message{Kind: Request, Opcode: opcode, ID: operation, Body: body}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), bytes.NewReader(EncodeMessage(message)))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(EncodeMessage(message)))
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/octet-stream")
-	authHeaders, err := AuthenticationHeaders(ctx, endpoint, username, password)
-	if err != nil {
-		return nil, err
-	}
 	for key, values := range authHeaders {
 		req.Header[key] = values
 	}

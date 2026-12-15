@@ -74,6 +74,13 @@ func (c *Client) probeBucketSecurity(ctx context.Context, t *objectTransport) er
 	return nil
 }
 
+// Encrypted reports whether the connected bucket uses client-side encryption.
+func (c *Client) Encrypted() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.encrypted
+}
+
 func clearBytes(data []byte) { clear(data) }
 
 func (c *Client) encryptedKey() ([32]byte, bool) {
