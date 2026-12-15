@@ -64,6 +64,13 @@ struct stqr_client {
     char host[256], authority[272];
     char *authorization;
     struct sq_bucket_crypto crypto;
+    struct {
+        void *wire;
+        size_t length;
+        stqr_object_id object;
+        stqr_id bucket;
+        stqr_u64 session;
+    } observation;
     int encrypted, encryption_ready, crypto_internal, crypto_retry_depth;
     stqr_id crypto_retry_original;
     char format[256];
@@ -474,6 +481,8 @@ static int select_endpoint(stqr_client *c,const char *endpoint) {
     return err;
 }
 static void disconnect_channels(stqr_client *c) {
+    sq_free(c->observation.wire);
+    c->observation.wire=NULL;
     struct sq_channel *s;
     int notify=0;
     if (!c->channels) { broken(c); return; }
@@ -1514,6 +1523,48 @@ int stqr_stat(stqr_client *c, stqr_object_id id, stqr_info *info) {
     if (!err) { info_decode(&r, info); err = done(&r); if (!err) err = accept_info(c, info); }
     drop(&body); drop(&r); return err;
 }
+/* Keep at most one authenticated full response per client. The wire CAS
+ * still compares every affected frame, including untouched boundary bytes. */
+static void remember_wire(stqr_client *c, stqr_object_id id, void *wire, size_t n) {
+    if (!c->scope_session || !wire || n > SQ_CHUNK + SQ_CIPHER_BLOCK) {
+        sq_free(wire);
+        return;
+    }
+    sq_free(c->observation.wire);
+    c->observation.wire=wire;
+    c->observation.length=n;
+    c->observation.object=id;
+    c->observation.bucket=c->bucket;
+    c->observation.session=c->scope_session;
+}
+
+static int take_wire(stqr_client *c, stqr_object_id id, unsigned whole, stqr_u64 off,
+                     const void *expected, size_t en, void **wire, size_t *wire_n,
+                     stqr_u8 **plain, size_t *plain_n) {
+    if (!c->observation.wire || !c->socket || !en || c->crypto_retry_depth ||
+        c->observation.session!=c->scope_session ||
+        memcmp(c->observation.object.bytes,id.bytes,sizeof(id.bytes)) ||
+        memcmp(c->observation.bucket.bytes,c->bucket.bytes,sizeof(c->bucket.bytes)))
+        return 0;
+    void *candidate=c->observation.wire;
+    size_t n=c->observation.length, length=0;
+    stqr_u8 *clear=NULL;
+    c->observation.wire=NULL;
+    /* A mismatch here says nothing about the live object. Read it again. */
+    if (sq_decrypt_value(&c->crypto,id.bytes,candidate,n,&clear,&length) ||
+        (whole && en!=length) || off>length || en>length-off ||
+        memcmp(clear+(size_t)off,expected,en)) {
+        if (clear) sq_secret_free(clear,length);
+        sq_free(candidate);
+        return 0;
+    }
+    *wire=candidate;
+    *wire_n=n;
+    *plain=clear;
+    *plain_n=length;
+    return 1;
+}
+
 static int get(stqr_client *c, stqr_object_id id, int ranged, stqr_u64 offset, stqr_u64 length, void **data, size_t *actual, stqr_info *info) {
     struct buf body = {0}, r = {0}; struct download s = {0}; stqr_id rid = {{0}};
     const stqr_u8 *digest, *inline_data; size_t n; stqr_u64 total, range_length = 0; unsigned mode; int err;
@@ -1538,6 +1589,7 @@ static int get(stqr_client *c, stqr_object_id id, int ranged, stqr_u64 offset, s
                                info,data,actual);
         } else {
             err=sq_decrypt_value(&c->crypto,id.bytes,wire,wire_length,&plain,&plain_length);
+            if(!err && wire_length==info->length){remember_wire(c,id,wire,wire_length);wire=NULL;}
             if(!err){info->length=plain_length;*data=plain;*actual=plain_length;}
         }
         sq_free(wire);
@@ -1886,12 +1938,15 @@ int stqr_cas(stqr_client *c, stqr_object_id id, unsigned scope, stqr_u64 off, co
         stqr_u8 *plain=NULL,*next=NULL,*next_wire=NULL;size_t next_wire_n=0;
         stqr_info old_info;int raw_conflict=0;
         if(!c->encryption_ready||o->has_compare||o->has_length)return -EOPNOTSUPP;
-        c->crypto_internal=1;
-        err=get(c,id,0,0,0,&wire,&wire_n,&old_info);
-        c->crypto_internal=0;
-        if(err==-ENOENT && o->absent && scope==1){err=0;plain_n=0;}
-        else if(err)return err;
-        else {err=sq_decrypt_value(&c->crypto,id.bytes,wire,wire_n,&plain,&plain_n);if(err)goto encrypted_cas_done;}
+        err=0;
+        if(o->absent || !take_wire(c,id,scope,off,expected,en,&wire,&wire_n,&plain,&plain_n)){
+            c->crypto_internal=1;
+            err=get(c,id,0,0,0,&wire,&wire_n,&old_info);
+            c->crypto_internal=0;
+            if(err==-ENOENT && o->absent && scope==1){err=0;plain_n=0;}
+            else if(err)return err;
+            else {err=sq_decrypt_value(&c->crypto,id.bytes,wire,wire_n,&plain,&plain_n);if(err)goto encrypted_cas_done;}
+        }
         if(scope==1){
             if((!o->absent && (plain_n!=en || (en&&memcmp(plain,expected,en)))) ||
                (o->absent && wire)){c->status=412;err=-EAGAIN;goto encrypted_cas_done;}
