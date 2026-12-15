@@ -906,7 +906,32 @@ static void encrypted_range_request(void) {
         stqr_close(c);
     }
 }
+static void request_body_ownership(void) {
+    for(int cancel=0;cancel<=1;cancel++) {
+        struct stqr_socket socket={0};
+        stqr_client *c=space_client(&socket);
+        stqr_object_id object={{7}};
+        stqr_id id={{42}};
+        struct result result={0};
+        struct buf body={0};
+        reference(c,&body,object);
+        number(&body,0,1);
+        stqr_u8 *allocation=body.p;
+        assert(allocation && !async_submit(c,0x100,&body,id,object,0,0,0,0,completed,&result));
+        assert(!body.p && !body.n && !body.cap);
+        drop(&body);
+        assert(async_find(c,id.bytes)->body.p==allocation);
+        if(!cancel) {
+            assert(stqr_poll(c,100)>0);
+            assert(result.called==1 && !result.error);
+        }
+        stqr_close(c);
+        assert(result.called==1 && (!cancel || result.error));
+    }
+}
+
 int main(void) {
+    request_body_ownership();
     encrypted_range_request();
     interrupted_poll_preserves_session(0);
     interrupted_poll_preserves_session(1);
