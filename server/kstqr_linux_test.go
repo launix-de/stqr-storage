@@ -1887,6 +1887,11 @@ poweroff -f
 	// raw object tests and other fixture buckets retain hexadecimal IDs.
 	init = strings.ReplaceAll(init, "--bucket "+b.ID().String()+" ", "--bucket kernel-vm ")
 	init = strings.ReplaceAll(init, "--readonly-bucket "+b.ID().String()+" ", "--readonly-bucket kernel-vm ")
+	// Some hosted CPUs report these two boot advisories before /init even
+	// runs. Keep them in the serial log. Every kernel WARN, including any
+	// after module loading, must still fail the test.
+	const bootFilter = `awk '/kstqr: loading/{loaded=1} !loaded && /^\[ *[0-9.]+\] (RETBleed: WARNING: Spectre v2 mitigation leaves CPU vulnerable to RETBleed attacks, data leaks possible!|Speculative Return Stack Overflow: WARNING: See https:\/\/kernel[.]org\/doc\/html\/latest\/admin-guide\/hw-vuln\/srso[.]html for mitigation options[.])$/ {next} {print}'`
+	init = strings.ReplaceAll(init, "if dmesg | grep -E", "if dmesg | "+bootFilter+" | grep -E")
 	if preload.Len() > 0 {
 		init = strings.Replace(init, "insmod /kstqr.ko\n", preload.String()+"insmod /kstqr.ko\n", 1)
 	}
