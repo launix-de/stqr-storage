@@ -42,6 +42,10 @@ int policy_send(struct stqr_socket *socket,const void *data,size_t size) {
     assert(readnum(&input,1)==1);unsigned kind=(unsigned)readnum(&input,1);
     unsigned op=(unsigned)readnum(&input,2);const stqr_u8 *id=take(&input,16);assert(op<512 && id);
     socket->calls[op]++;
+    if(op==0x108) {
+        drop(&input);
+        return SQ_SEND_NOT_SUBMITTED;
+    }
     if(op==0x101) {
         /* The encrypted range probe reads one aligned block at index 255. */
         assert(take(&input,80));
@@ -884,6 +888,59 @@ static void interrupted_poll_preserves_session(int receive) {
     puts(receive?"C interrupted receive keeps live session and in-flight write":
                  "C interrupted wait keeps live session and in-flight write");
 }
+static void encrypted_observation_scope(void) {
+    struct stqr_socket socket={0};
+    stqr_client c={.socket=&socket,.scope_session=1};
+    stqr_object_id id={{1}},other={{2}};
+    stqr_u8 key[32]={1},id_key[32]={2},*encrypted=NULL,*clear=NULL;
+    void *wire=NULL;
+    size_t n=0,wire_n=0,clear_n=0;
+    assert(!sq_bucket_crypto_init(&c.crypto,key,id_key));
+    assert(!sq_encrypt_value(&c.crypto,id.bytes,"abcd",4,&encrypted,&n));
+    remember_wire(&c,id,encrypted,n);
+    assert(!take_wire(&c,other,0,1,"bc",2,&wire,&wire_n,&clear,&clear_n));
+    c.scope_session++;
+    assert(!take_wire(&c,id,0,1,"bc",2,&wire,&wire_n,&clear,&clear_n));
+    c.scope_session--;
+    c.bucket.bytes[0]++;
+    assert(!take_wire(&c,id,0,1,"bc",2,&wire,&wire_n,&clear,&clear_n));
+    c.bucket.bytes[0]--;
+    assert(take_wire(&c,id,0,1,"bc",2,&wire,&wire_n,&clear,&clear_n));
+    assert(wire==encrypted && wire_n==n && clear_n==4 && !memcmp(clear,"abcd",4));
+    sq_free(wire);
+    sq_secret_free(clear,clear_n);
+    assert(!c.observation.wire);
+    sq_bucket_crypto_free(&c.crypto);
+}
+
+/* Reject the first raw CAS before transport. Both callers must submit CAS
+ * directly and report the submission failure without an inline callback. */
+static void encrypted_observed_cas(void) {
+    for(int async=0;async<=1;async++) {
+        struct stqr_socket socket={0};
+        stqr_client *c=space_client(&socket);
+        stqr_u8 key[32]={1}, *encrypted=NULL;
+        stqr_object_id object={{7}};
+        stqr_options options={0};
+        struct result result={0};
+        stqr_info info={0};
+        size_t n=0;
+        assert(!sq_bucket_crypto_init(&c->crypto,key,key));
+        c->encrypted=c->encryption_ready=1;
+        c->scope_session=1;
+        assert(!sq_encrypt_value(&c->crypto,object.bytes,"abcd",4,&encrypted,&n));
+        remember_wire(c,object,encrypted,n);
+        options.request_id.bytes[0]=1;
+        if(async)
+            assert(stqr_cas_async(c,object,0,1,"bc",2,"xy",2,&options,completed,&result));
+        else
+            assert(stqr_cas(c,object,0,1,"bc",2,"xy",2,&options,&info));
+        assert(socket.calls[0x108]==1 && !socket.calls[0x100]);
+        assert(!result.called && !stqr_async_pending(c) && !c->crypto_internal);
+        stqr_close(c);
+    }
+}
+
 static void encrypted_range_request(void) {
     for(int async=0;async<=1;async++) {
         struct stqr_socket socket={0};
@@ -954,6 +1011,8 @@ static void request_body_ownership(void) {
 
 int main(void) {
     request_body_ownership();
+    encrypted_observation_scope();
+    encrypted_observed_cas();
     encrypted_range_request();
     interrupted_poll_preserves_session(0);
     interrupted_poll_preserves_session(1);

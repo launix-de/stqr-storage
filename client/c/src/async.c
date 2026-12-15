@@ -762,7 +762,9 @@ static void encrypted_read_done(void *opaque,int error,int status,void *data,siz
         else error=sq_decrypt_value(&job->client->crypto,job->id.bytes,
                                     data,length,&plain,&plain_length);
     }
-    sq_free(data);
+    if(!error && !job->ranged && !job->metadata_only && length==wire_info->length)
+        remember_wire(job->client,job->id,data,length);
+    else sq_free(data);
     if(!error){
         info=*wire_info;info.length=plain_length;
         if(job->metadata_only){sq_secret_free(plain,plain_length);plain=NULL;plain_length=0;}
@@ -912,17 +914,24 @@ static void encrypted_cas_written(void *opaque,int error,int status,void *data,s
         }
         error=err;status=0;
     }
+    if(!error && info && !job->whole){
+        stqr_u64 actual;
+        error=sq_plain_length(info->length,&actual);
+        if(!error)job->result_n=actual;
+    }
     encrypted_cas_complete(job,error,status,info);
 }
-static void encrypted_cas_read(void *opaque,int error,int status,void *data,size_t wire_n,const stqr_info *wire_info){
+static int encrypted_cas_apply(void *opaque,int error,int status,void *data,size_t wire_n,
+                               const stqr_info *wire_info,stqr_u8 *plain,size_t plain_n){
+    int immediate=plain!=NULL;
     struct sq_encrypted_cas *job=opaque;stqr_client *c=job->client;
-    stqr_u8 *plain=NULL,*next_wire=NULL,*patch=NULL;
-    size_t plain_n=0,next_wire_n=0,patch_n=0,wire_off=0;
+    stqr_u8 *next_wire=NULL,*patch=NULL;
+    size_t next_wire_n=0,patch_n=0,wire_off=0;
     const stqr_u8 *expected=job->values,*replacement=job->values+job->expected_n;
     if(error==-ENOENT && job->whole && job->options.absent){error=0;data=NULL;wire_n=0;}
     else if(error)goto fail;
-    else if(!wire_info){error=-EPROTO;goto fail;}
-    if(data){error=sq_decrypt_value(&c->crypto,job->id.bytes,data,wire_n,&plain,&plain_n);if(error)goto fail;}
+    else if(!immediate && !wire_info){error=-EPROTO;goto fail;}
+    if(data && !immediate){error=sq_decrypt_value(&c->crypto,job->id.bytes,data,wire_n,&plain,&plain_n);if(error)goto fail;}
     if(job->whole){
         if((job->options.absent&&data)||(!job->options.absent&&
            (plain_n!=job->expected_n || (plain_n&&memcmp(plain,expected,plain_n))))){error=-EAGAIN;status=412;goto fail;}
@@ -941,7 +950,7 @@ static void encrypted_cas_read(void *opaque,int error,int status,void *data,size
         if(!job->expected_n){
             stqr_info info=*wire_info;info.length=plain_n;
             sq_free(data);if(plain)sq_secret_free(plain,plain_n);
-            encrypted_cas_complete(job,0,200,&info);return;
+            encrypted_cas_complete(job,0,200,&info);return 0;
         }
         size_t first=(size_t)(job->offset/SQ_PLAIN_BLOCK);
         size_t last=(size_t)((job->offset+job->expected_n-1)/SQ_PLAIN_BLOCK);
@@ -969,13 +978,18 @@ static void encrypted_cas_read(void *opaque,int error,int status,void *data,size
     if(next_wire)sq_secret_free(next_wire,next_wire_n);
     if(patch)sq_secret_free(patch,patch_n);
     sq_free(data);
-    return;
+    return 0;
 fail:
     if(plain)sq_secret_free(plain,plain_n);
     if(next_wire)sq_secret_free(next_wire,next_wire_n);
     if(patch)sq_secret_free(patch,patch_n);
     sq_free(data);
+    if(immediate)return error;
     encrypted_cas_complete(job,error,status,NULL);
+    return 0;
+}
+static void encrypted_cas_read(void *opaque,int error,int status,void *data,size_t n,const stqr_info *info){
+    encrypted_cas_apply(opaque,error,status,data,n,info,NULL,0);
 }
 static int encrypted_cas_async(stqr_client *c,stqr_object_id id,unsigned whole,stqr_u64 off,
                                const void *expected,size_t en,const void *replacement,size_t rn,
@@ -987,9 +1001,17 @@ static int encrypted_cas_async(stqr_client *c,stqr_object_id id,unsigned whole,s
     job->expected_n=en;job->replacement_n=rn;
     if(en)memcpy(job->values,expected,en);
     if(rn)memcpy(job->values+en,replacement,rn);
-    c->crypto_internal=1;
-    int err=stqr_get_async(c,id,encrypted_cas_read,job);
-    c->crypto_internal=0;
+    void *wire=NULL;
+    stqr_u8 *plain=NULL;
+    size_t wire_n=0,plain_n=0;
+    int err;
+    if(!o->absent && take_wire(c,id,whole,off,expected,en,&wire,&wire_n,&plain,&plain_n)){
+        err=encrypted_cas_apply(job,0,0,wire,wire_n,NULL,plain,plain_n);
+    }else{
+        c->crypto_internal=1;
+        err=stqr_get_async(c,id,encrypted_cas_read,job);
+        c->crypto_internal=0;
+    }
     if(err)sq_secret_free(job,sizeof(*job)+en+rn);
     return err;
 }
