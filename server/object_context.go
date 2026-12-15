@@ -54,5 +54,5 @@ func (ws *wsSession) releaseObjectContext(id client.ID) {
 // usesObjectRequestContext is shared by reader registration and completion.
 // but must still receive per-request CANCEL and retire its context on response.
 func usesObjectRequestContext(op uint16) bool {
-	return op >= 0x0100 && op <= 0x0108 || op == client.ObjectSubscribe || op == client.ObjectInvalidate || op == client.ObjectAccepted || op == client.BucketStatFS || op == client.BucketSync
+	return op >= 0x0100 && op <= 0x0108 || op == client.ObjectSubscribe || op == client.ObjectInvalidate || op == client.ObjectShare || op == client.ShareRelease || op == client.ObjectAccepted || op == client.BucketStatFS || op == client.BucketSync
 }

@@ -202,7 +202,7 @@ func mount(ctx context.Context, c mountConfig, _ bool, installation installation
 	if notify, ok := ctx.Value(uiAccessKey{}).(func(bool)); ok {
 		notify(c.ReadOnly)
 	}
-	store := client.NewSubscriptionStore(conn, 8<<20)
+	store := client.NewShareStore(conn, 8<<20)
 	store.EnableAcceptedWrites()
 	defer store.Close()
 	defer func() {
@@ -233,7 +233,7 @@ func mount(ctx context.Context, c mountConfig, _ bool, installation installation
 		if lowerID == conn.BucketID() {
 			return fmt.Errorf("Basis und beschreibbares Bucket müssen verschieden sein")
 		}
-		lowerStore := client.NewSubscriptionStore(lowerConn, 8<<20)
+		lowerStore := client.NewShareStore(lowerConn, 8<<20)
 		defer lowerStore.Close()
 		stores = append(stores, lowerStore)
 		fs, e = client.OpenOverlayFilesystem(ctx, lowerStore, store, client.OverlayOptions{ReadOnly: c.ReadOnly, LowerBucketID: lowerID, Whitelist: c.Whitelist})

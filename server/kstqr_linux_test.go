@@ -187,15 +187,16 @@ func TestKSTQRVirtualMachine(t *testing.T) {
 			case "begin":
 				writebackFault.editRetry.begin(parts[0])
 			case "seen":
-				if !writebackFault.editRetry.fatalSeen() {
+				if !writebackFault.editRetry.held() {
 					http.Error(w, "payload reply not held", 409)
 				}
 			case "release":
-				if err := writebackFault.editRetry.releaseFatal(); err != nil {
+				if err := writebackFault.editRetry.release(); err != nil {
 					http.Error(w, err.Error(), 500)
 				}
 			case "verify":
 				if err := writebackFault.editRetry.verify(parts[0]); err != nil {
+					t.Log(err)
 					http.Error(w, err.Error(), 500)
 				}
 			default:
@@ -1662,7 +1663,7 @@ umount /mnt
 	}
 
 	if os.Getenv("STQR_KERNEL_EDIT_RETRY") == "1" {
-		probe := fmt.Sprintf("echo KSTQR_EDIT_RETRY_MOUNT_BEGIN\n/mount.kstqr --uri %s --bucket %s --credentials /credentials /mnt\necho KSTQR_EDIT_RETRY_WRITE_BEGIN\n/edit-retry %s %s\necho KSTQR_EDIT_RETRY_UNMOUNT_BEGIN\numount /mnt\n", endpoint, editRetryID.String(), endpoint, editRetryID.String())
+		probe := fmt.Sprintf("echo KSTQR_EDIT_RETRY_MOUNT_BEGIN\n/mount.kstqr --uri %s --bucket %s --credentials /credentials /mnt\necho KSTQR_EDIT_RETRY_WRITE_BEGIN\n/edit-retry %s\necho KSTQR_EDIT_RETRY_UNMOUNT_BEGIN\numount /mnt\n", endpoint, editRetryID.String(), endpoint)
 		init = strings.Replace(init, "insmod /kstqr.ko\n", "insmod /kstqr.ko\n"+probe, 1)
 	}
 

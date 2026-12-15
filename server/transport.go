@@ -44,6 +44,7 @@ type queuedRequest struct {
 }
 
 type wsSession struct {
+	socketID               client.ID
 	memory                 transportMemoryState
 	loops                  sync.WaitGroup
 	helloMu                sync.Mutex
@@ -275,6 +276,13 @@ func (s *Server) serveWebSocket(w http.ResponseWriter, r *http.Request, p princi
 	s.workers.Add(2)
 	s.wsMu.Lock()
 	s.sockets[ws] = struct{}{}
+	if authorization.bucket != nil {
+		if s.socketIDs == nil {
+			s.socketIDs = make(map[client.ID]struct{})
+		}
+		ws.socketID = client.NewRequestID()
+		s.socketIDs[ws.socketID] = struct{}{}
+	}
 	s.wsMu.Unlock()
 	s.mu.Unlock()
 	identityGuard.Close()
@@ -289,6 +297,7 @@ func (s *Server) serveWebSocket(w http.ResponseWriter, r *http.Request, p princi
 		ws.releaseRemainingInputMemory()
 		s.wsMu.Lock()
 		delete(s.sockets, ws)
+		delete(s.socketIDs, ws.socketID)
 		s.wsMu.Unlock()
 	}()
 	ws.loops.Add(2)

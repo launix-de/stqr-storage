@@ -18,6 +18,16 @@ try {
   const id = oid("operations"),
     requestId = newID();
   await client.put(id, data("hello"), { absent: true, requestId });
+  if (cfg.share) {
+    const reader = await client.share(id);
+    assert.equal(text(reader.snapshot().data), "hello");
+    const writer = await client.share(id, {write:true});
+    assert.throws(() => reader.snapshot());
+    writer.replace(data("local"));
+    assert.equal(text((await client.get(id)).data), "local");
+    await writer.release();
+    await client.put(id,data("hello"));
+  }
   console.log("STEP put");
   assert.equal(text((await client.get(id)).data), "hello");
   assert.equal((await client.stat(id)).length, 5n);

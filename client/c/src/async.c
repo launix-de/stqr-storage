@@ -6,7 +6,7 @@ struct sq_unknown {
     struct sq_unknown *next;
     struct sq_async *allocation;
     struct sq_channel *owner,*reconciled_owner;
-    stqr_id id,node,cluster,process,epoch;
+    stqr_id id,node,cluster,process,epoch,socket_id;
     stqr_object_id object;
     stqr_commit_mark reconciled_mark;
     struct buf body;
@@ -21,7 +21,7 @@ struct sq_async {
     size_t memory_cost;
     struct sq_channel *channel;
     stqr_id id, subscription;
-    stqr_id sent_node,sent_cluster,sent_process,sent_epoch;
+    stqr_id sent_node,sent_cluster,sent_process,sent_epoch,sent_socket;
     stqr_u64 sent_capabilities;
     stqr_u64 *cursor;
     stqr_space *space;
@@ -95,23 +95,33 @@ static struct sq_unknown *unknown_find(stqr_client *c,stqr_id id) {
     return NULL;
 }
 static int unknown_quiet(const struct sq_unknown *u,const struct sq_channel *s) {
-    return s&&(s->capabilities&STQR_CAP_RESTART_RECONCILIATION)&&s->write_epoch_resumed&&
-        !memcmp(u->node.bytes,s->node.bytes,16)&&!memcmp(u->cluster.bytes,s->cluster.bytes,16)&&
-        !memcmp(u->epoch.bytes,s->write_epoch.bytes,16)&&!zero(s->process_boot.bytes,16)&&
-        memcmp(u->process.bytes,s->process_boot.bytes,16);
+    if(!s || !(s->capabilities&STQR_CAP_RESTART_RECONCILIATION) ||
+       memcmp(u->node.bytes,s->node.bytes,16) || memcmp(u->cluster.bytes,s->cluster.bytes,16) ||
+       memcmp(u->epoch.bytes,s->write_epoch.bytes,16) || zero(s->process_boot.bytes,16))return 0;
+    if(memcmp(u->process.bytes,s->process_boot.bytes,16))return s->write_epoch_resumed;
+    /* A drained connection only permits guarded whole-object CAS recovery.
+     * It is neither evidence of success nor a durability acknowledgement. */
+    return (s->capabilities&STQR_CAP_SOCKET_DRAIN) && u->op==0x108 &&
+        u->body.n>80 && u->body.p[80]==1 && !zero(u->socket_id.bytes,16) &&
+        !memcmp(u->socket_id.bytes,s->drained.bytes,16);
 }
 static int unknown_visibility_allowed(stqr_client *c) {
     for(struct sq_unknown *u=c->unknown;u;u=u->next)
-        if(!memcmp(u->node.bytes,c->node.bytes,16)&&!memcmp(u->cluster.bytes,c->cluster.bytes,16)&&!unknown_quiet(u,c->active))return 0;
+        if(!u->reconciled && !memcmp(u->node.bytes,c->node.bytes,16) &&
+           !memcmp(u->cluster.bytes,c->cluster.bytes,16) &&
+           (!memcmp(u->process.bytes,c->process_boot.bytes,16) || !unknown_quiet(u,c->active)))return 0;
     return 1;
 }
 /* A new accepted whole-object CAS compares against the live image. A
  * still-running owner may finish an old request, so keep its object blocked.
  * This never replays an uncertain request or retires its durability obligation. */
-static int independent_full_cas(stqr_client *c,const struct sq_async *p) {
+static int guarded_full_cas(stqr_client *c,const struct sq_async *p) {
     if(p->op!=0x108 || p->mutation!=2 || p->body.n<=80 || p->body.p[80]!=1 ||
        !accepted_visibility_enabled(c) || !(c->capabilities&STQR_CAP_RESTART_RECONCILIATION) ||
-       zero(c->process_boot.bytes,16) || unknown_find(c,p->id))return 0;
+       zero(c->process_boot.bytes,16))return 0;
+    struct sq_unknown *prior=unknown_find(c,p->id);
+    if(prior)return unknown_quiet(prior,c->active) &&
+        (unknown_body_equal(&prior->body,&p->body) || unknown_noop_matches(prior,p));
     for(struct sq_unknown *u=c->unknown;u;u=u->next) {
         if(memcmp(u->object.bytes,p->object.bytes,32))continue;
         if(memcmp(u->node.bytes,c->node.bytes,16)||memcmp(u->cluster.bytes,c->cluster.bytes,16)||
@@ -162,7 +172,7 @@ static int unknown_record(stqr_client *c,struct sq_async *p) {
         u->id=p->id;u->object=p->object;u->op=p->op;u->body=p->body;memset(&p->body,0,sizeof(p->body));
         u->next=c->unknown;c->unknown=u;c->unknown_count++;c->unknown_bytes+=u->memory_cost;
     }
-    u->owner=p->channel;u->node=p->sent_node;u->cluster=p->sent_cluster;u->process=p->sent_process;u->epoch=p->sent_epoch;
+    u->owner=p->channel;u->node=p->sent_node;u->cluster=p->sent_cluster;u->socket_id=p->sent_socket;u->process=p->sent_process;u->epoch=p->sent_epoch;
     /* A retry whose response is also lost may still execute in its NEW
      * process. Do not retain an earlier process's quiescence certificate. */
     u->reconciled=0;u->reconciled_owner=NULL;memset(&u->reconciled_mark,0,sizeof(u->reconciled_mark));return 0;
@@ -340,7 +350,7 @@ static int async_send(stqr_client *c,struct sq_async *p) {
     int err,submitted=0;
     if(p->mutation>1)c->accepted_visibility=1;
     if(p->mutation && any_lost(c) && !accepted_visibility_after_loss(c,p->op,p->mutation) &&
-       !independent_full_cas(c,p))return -ESTALE;
+       !guarded_full_cas(c,p))return -ESTALE;
     if(p->mutation>1 && !(c->capabilities&STQR_CAP_DURABILITY))return -EOPNOTSUPP;
     err=ensure_channel(c);if(err)return err;
     /* A redirect may reach an older peer after the original negotiation. Such
@@ -355,7 +365,7 @@ static int async_send(stqr_client *c,struct sq_async *p) {
     }
     stqr_request_owner owner;err=stqr_current_owner(c,&owner);if(err){drop(&wrapped);return err;}
     p->channel=c->active;p->sent_session=c->scope_session;
-    p->sent_node=c->node;p->sent_cluster=c->cluster;p->sent_process=c->process_boot;p->sent_epoch=c->write_epoch;p->sent_capabilities=c->capabilities;
+    p->sent_node=c->node;p->sent_cluster=c->cluster;p->sent_socket=c->socket_id;p->sent_process=c->process_boot;p->sent_epoch=c->write_epoch;p->sent_capabilities=c->capabilities;
     if(p->channel->submitted<p->sequence)p->channel->submitted=p->sequence;
     err=message_send_tracked(c,p->fire?0:1,p->wire_op,p->id,body,&submitted);
     drop(&wrapped);save_channel(c);
@@ -372,7 +382,7 @@ static int async_submit_scoped(stqr_client *c,unsigned op,struct buf *body,stqr_
                         stqr_u64 off,stqr_u64 len,stqr_completion cb,void *arg,stqr_transport_scope *scope) {
     struct sq_async *p;unsigned h;int err;
     if(encrypted_object_wire_forbidden(c,op))return -EOPNOTSUPP;
-    if(c&&c->retiring){int failed=0;err=drain_retirements(c,&failed);if(err&&(failed||op==0x110||op==0x123))return err;}
+    if(c&&c->retiring){int failed=0;err=drain_retirements(c,&failed);if(err&&(failed||op==0x110||op==0x124||op==0x123))return err;}
     if(!c || !c->socket || body->err)return body->err?body->err:-ENOTCONN;
     if(!cb && !fire)return -EINVAL;
     if(zero(id.bytes,16)) {err=stqr_request_id(&id);if(err)return err;}
@@ -426,12 +436,12 @@ static int async_decode_get(stqr_client *c,struct sq_async *p,struct buf *r,void
         if(readnum(r,8)!=p->offset)r->err=-EPROTO;
         range=readnum(r,8);
         if(readnum(r,8)!=info->length||range>p->length||p->offset>info->length||range>info->length-p->offset)r->err=-EPROTO;
-    } else if((p->op==0x110||p->op==0x123)&&p->ranged) {
+    } else if((p->op==0x110||p->op==0x124||p->op==0x123)&&p->ranged) {
         if(p->offset>info->length)return -EPROTO;
         range=p->length<info->length-p->offset?p->length:info->length-p->offset;
     }
     mode=(unsigned)readnum(r,1);total=readnum(r,8);digest=mode==2?NULL:take(r,32);in=readblob(r,&n);
-    if(done(r)||mode>2||(mode==2&&!(p->sent_capabilities&STQR_CAP_DIGEST_TRAILER))||total!=((p->op==0x101||((p->op==0x110||p->op==0x123)&&p->ranged))?range:info->length)||total>STQR_BUFFER_LIMIT)return -EPROTO;
+    if(done(r)||mode>2||(mode==2&&!(p->sent_capabilities&STQR_CAP_DIGEST_TRAILER))||total!=((p->op==0x101||((p->op==0x110||p->op==0x124||p->op==0x123)&&p->ranged))?range:info->length)||total>STQR_BUFFER_LIMIT)return -EPROTO;
     if(!mode) {
         stqr_u8 hash[32];if(p->stream.started||n!=total)return -EPROTO;
         err=sq_hash(256,in,n,hash);if(err)return err;
@@ -590,7 +600,7 @@ static int async_dispatch(stqr_client *c,unsigned kind,unsigned op,const stqr_u8
         }
         err=-ETIMEDOUT;
     }
-    if(!err&&(p->op==0x110||p->op==0x123)) {
+    if(!err&&(p->op==0x110||p->op==0x124||p->op==0x123)) {
         const stqr_u8 *sid=take(m,16);stqr_u64 cursor=readnum(m,8);
         if(!sid||memcmp(sid,p->subscription.bytes,16)||!cursor)err=-EPROTO;
         if(!err)err=async_decode_get(c,p,m,&data,&n,&info);
@@ -652,7 +662,7 @@ static int async_dispatch(stqr_client *c,unsigned kind,unsigned op,const stqr_u8
     }
     if(p->op==0x123&&err){struct sq_binding **at=binding_slot(c,p->subscription);if(*at&&(*at)->pending&&(*at)->invalidate)unlink_binding(c,at);sq_free(data);data=NULL;n=0;}
     if(!err&&p->mutation)unknown_note_success(c,p);
-    async_finish(c,p,err,status,data,n,(p->op==0x100||p->op==0x101||p->op==0x107||p->op==0x108||p->op==0x110||p->op==0x123||p->op==0x102||p->op==0x103||p->op==0x104||p->op==0x105)?&info:NULL);
+    async_finish(c,p,err,status,data,n,(p->op==0x100||p->op==0x101||p->op==0x107||p->op==0x108||p->op==0x110||p->op==0x124||p->op==0x123||p->op==0x102||p->op==0x103||p->op==0x104||p->op==0x105)?&info:NULL);
     return 1;
 }
 int stqr_delete_async(stqr_client *c,stqr_object_id id,const stqr_options *o,stqr_completion cb,void *arg) {
@@ -683,7 +693,7 @@ struct sq_encrypted_read {
     void *arg;
 };
 static void encrypted_read_done(void *,int,int,void *,size_t,const stqr_info *);
-int stqr_subscribe_async(stqr_client *c,stqr_object_id id,stqr_id sid,stqr_u64 *cursor,stqr_completion cb,void *arg) {
+static int subscribe_async(stqr_client *c,stqr_object_id id,stqr_id sid,stqr_u64 *cursor,stqr_completion cb,void *arg,unsigned op) {
     struct buf b={0};stqr_id rid;struct sq_async *p;int err;
     if(!c||!cursor||!cb||zero(sid.bytes,16))return -EINVAL;
     if(c->encrypted&&!c->crypto_internal){
@@ -691,7 +701,7 @@ int stqr_subscribe_async(stqr_client *c,stqr_object_id id,stqr_id sid,stqr_u64 *
         job->client=c;job->id=id;job->offset=0;job->length=0;
         job->ranged=0;job->metadata_only=0;job->complete=cb;job->arg=arg;
         c->crypto_internal=1;
-        err=stqr_subscribe_async(c,id,sid,cursor,encrypted_read_done,job);
+        err=subscribe_async(c,id,sid,cursor,encrypted_read_done,job,op);
         c->crypto_internal=0;
         if(err)sq_free(job);
         return err;
@@ -701,9 +711,17 @@ int stqr_subscribe_async(stqr_client *c,stqr_object_id id,stqr_id sid,stqr_u64 *
     err=stqr_request_id(&rid);if(err)return err;
     reference(c,&b,id);put(&b,sid.bytes,16);number(&b,0,1);
     number(&b,0,8);number(&b,0,8);number(&b,0,1);
-    err=async_submit(c,0x110,&b,rid,id,0,0,0,0,cb,arg);drop(&b);
+    if(op==0x124)number(&b,0,1);
+    err=async_submit(c,op,&b,rid,id,0,0,0,0,cb,arg);drop(&b);
     if(!err){p=async_find(c,rid.bytes);p->subscription=sid;p->cursor=cursor;}
     return err;
+}
+int stqr_subscribe_async(stqr_client *c,stqr_object_id id,stqr_id sid,stqr_u64 *cursor,stqr_completion cb,void *arg) {
+    return subscribe_async(c,id,sid,cursor,cb,arg,0x110);
+}
+int stqr_share_read_async(stqr_client *c,stqr_object_id id,stqr_id sid,stqr_u64 *cursor,stqr_completion cb,void *arg) {
+    if(!c||!(c->capabilities&STQR_CAP_SHARE))return -EOPNOTSUPP;
+    return subscribe_async(c,id,sid,cursor,cb,arg,0x124);
 }
 int stqr_invalidate_async(stqr_client *c,stqr_object_id id,stqr_id sid,int ranged,
                           stqr_u64 offset,stqr_u64 length,const stqr_u64 *resume,
@@ -744,7 +762,9 @@ static void encrypted_read_done(void *opaque,int error,int status,void *data,siz
         else error=sq_decrypt_value(&job->client->crypto,job->id.bytes,
                                     data,length,&plain,&plain_length);
     }
-    sq_free(data);
+    if(!error && !job->ranged && !job->metadata_only && length==wire_info->length)
+        remember_wire(job->client,job->id,data,length);
+    else sq_free(data);
     if(!error){
         info=*wire_info;info.length=plain_length;
         if(job->metadata_only){sq_secret_free(plain,plain_length);plain=NULL;plain_length=0;}
@@ -894,17 +914,24 @@ static void encrypted_cas_written(void *opaque,int error,int status,void *data,s
         }
         error=err;status=0;
     }
+    if(!error && info && !job->whole){
+        stqr_u64 actual;
+        error=sq_plain_length(info->length,&actual);
+        if(!error)job->result_n=actual;
+    }
     encrypted_cas_complete(job,error,status,info);
 }
-static void encrypted_cas_read(void *opaque,int error,int status,void *data,size_t wire_n,const stqr_info *wire_info){
+static int encrypted_cas_apply(void *opaque,int error,int status,void *data,size_t wire_n,
+                               const stqr_info *wire_info,stqr_u8 *plain,size_t plain_n){
+    int immediate=plain!=NULL;
     struct sq_encrypted_cas *job=opaque;stqr_client *c=job->client;
-    stqr_u8 *plain=NULL,*next_wire=NULL,*patch=NULL;
-    size_t plain_n=0,next_wire_n=0,patch_n=0,wire_off=0;
+    stqr_u8 *next_wire=NULL,*patch=NULL;
+    size_t next_wire_n=0,patch_n=0,wire_off=0;
     const stqr_u8 *expected=job->values,*replacement=job->values+job->expected_n;
     if(error==-ENOENT && job->whole && job->options.absent){error=0;data=NULL;wire_n=0;}
     else if(error)goto fail;
-    else if(!wire_info){error=-EPROTO;goto fail;}
-    if(data){error=sq_decrypt_value(&c->crypto,job->id.bytes,data,wire_n,&plain,&plain_n);if(error)goto fail;}
+    else if(!immediate && !wire_info){error=-EPROTO;goto fail;}
+    if(data && !immediate){error=sq_decrypt_value(&c->crypto,job->id.bytes,data,wire_n,&plain,&plain_n);if(error)goto fail;}
     if(job->whole){
         if((job->options.absent&&data)||(!job->options.absent&&
            (plain_n!=job->expected_n || (plain_n&&memcmp(plain,expected,plain_n))))){error=-EAGAIN;status=412;goto fail;}
@@ -923,7 +950,7 @@ static void encrypted_cas_read(void *opaque,int error,int status,void *data,size
         if(!job->expected_n){
             stqr_info info=*wire_info;info.length=plain_n;
             sq_free(data);if(plain)sq_secret_free(plain,plain_n);
-            encrypted_cas_complete(job,0,200,&info);return;
+            encrypted_cas_complete(job,0,200,&info);return 0;
         }
         size_t first=(size_t)(job->offset/SQ_PLAIN_BLOCK);
         size_t last=(size_t)((job->offset+job->expected_n-1)/SQ_PLAIN_BLOCK);
@@ -951,13 +978,18 @@ static void encrypted_cas_read(void *opaque,int error,int status,void *data,size
     if(next_wire)sq_secret_free(next_wire,next_wire_n);
     if(patch)sq_secret_free(patch,patch_n);
     sq_free(data);
-    return;
+    return 0;
 fail:
     if(plain)sq_secret_free(plain,plain_n);
     if(next_wire)sq_secret_free(next_wire,next_wire_n);
     if(patch)sq_secret_free(patch,patch_n);
     sq_free(data);
+    if(immediate)return error;
     encrypted_cas_complete(job,error,status,NULL);
+    return 0;
+}
+static void encrypted_cas_read(void *opaque,int error,int status,void *data,size_t n,const stqr_info *info){
+    encrypted_cas_apply(opaque,error,status,data,n,info,NULL,0);
 }
 static int encrypted_cas_async(stqr_client *c,stqr_object_id id,unsigned whole,stqr_u64 off,
                                const void *expected,size_t en,const void *replacement,size_t rn,
@@ -969,9 +1001,17 @@ static int encrypted_cas_async(stqr_client *c,stqr_object_id id,unsigned whole,s
     job->expected_n=en;job->replacement_n=rn;
     if(en)memcpy(job->values,expected,en);
     if(rn)memcpy(job->values+en,replacement,rn);
-    c->crypto_internal=1;
-    int err=stqr_get_async(c,id,encrypted_cas_read,job);
-    c->crypto_internal=0;
+    void *wire=NULL;
+    stqr_u8 *plain=NULL;
+    size_t wire_n=0,plain_n=0;
+    int err;
+    if(!o->absent && take_wire(c,id,whole,off,expected,en,&wire,&wire_n,&plain,&plain_n)){
+        err=encrypted_cas_apply(job,0,0,wire,wire_n,NULL,plain,plain_n);
+    }else{
+        c->crypto_internal=1;
+        err=stqr_get_async(c,id,encrypted_cas_read,job);
+        c->crypto_internal=0;
+    }
     if(err)sq_secret_free(job,sizeof(*job)+en+rn);
     return err;
 }
