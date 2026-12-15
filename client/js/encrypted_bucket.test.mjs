@@ -271,3 +271,36 @@ test('subscriptions expose plaintext snapshots and updates',async()=>{
   assert.equal(new TextDecoder().decode(wrapped.snapshot().data),'second');
   await wrapped.close();assert.equal(sub.closed,true);
 });
+
+test('encrypted range byte budget and authentication',async()=>{
+  const codec=new EncryptedBucketCodec(key);
+  const wire=await codec.encryptObject(id,Uint8Array.from({length:1<<20},(_,i)=>i*37));
+  const reference=await codec.decryptObject(id,wire);
+  let bytes=0;
+  const raw={
+    async stat(){return {length:BigInt(wire.length)}},
+    async getRange(_,at,n){
+      const data=wire.slice(Number(at),Number(at+n));
+      bytes+=data.length;
+      return {data};
+    }
+  };
+  const client=new EncryptedClient(raw,codec);
+  for(const stream of [false,true]){
+    for(const [at,n,frames] of [[255*4096,4096,1],[9,4087,1],[4095,8194,4],[12,0,0],[1048575,20,1],[1048576,1,0],[1048577,1,0]]){
+      const expected=reference.slice(at,at+n);
+      bytes=0;
+      const parts=[];
+      const info=stream ? await client.getRangeTo(id,at,n,p=>parts.push(p)) :
+        await client.getRange(id,at,n).then(r=>{parts.push(r.data);return r.info});
+      assert.equal(info.length,BigInt(reference.length));
+      assert.deepEqual(Buffer.concat(parts),Buffer.from(expected));
+      console.log({stream,at,n,bytes});
+      assert.equal(bytes,frames*CIPHER_BLOCK);
+    }
+  }
+  wire[CIPHER_BLOCK+18]^=1;
+  await assert.rejects(client.getRange(id,4096,1));
+  await assert.rejects(client.getRangeTo(id,4096,1,()=>assert.fail('unauthenticated frame')),e=>e.code!=='ERR_ASSERTION');
+  await assert.rejects(client.getRangeTo(id,-1,0,()=>{}),RangeError);
+});

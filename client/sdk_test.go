@@ -39,6 +39,7 @@ type wireObjectPeer struct {
 	holdNext         atomic.Bool
 	stallRead        atomic.Bool
 	readRequests     atomic.Int64
+	readBytes        atomic.Uint64
 	corruptRead      atomic.Bool
 	readGate         chan struct{}
 	commits          atomic.Int64
@@ -359,6 +360,7 @@ func (p *wireObjectPeer) serve(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			payload := data[off : off+length]
+			p.readBytes.Add(length)
 			digest := sha256.Sum256(payload)
 			if len(payload) > transferChunk {
 				begin := Encoder{}
