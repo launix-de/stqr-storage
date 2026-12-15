@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <dirent.h>
+#include <time.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -34,11 +36,46 @@ static void exists(const char *mount,unsigned i) {
     char name[160]; struct stat st; path(name,sizeof(name),mount,i);
     CHECK(!stat(name,&st)); CHECK(S_ISREG(st.st_mode));
 }
+static double seconds(void) {
+    struct timespec ts;
+    CHECK(!clock_gettime(CLOCK_MONOTONIC,&ts));
+    return ts.tv_sec+ts.tv_nsec*1e-9;
+}
+static void listing(unsigned count, size_t buffer) {
+    char data[32768] __attribute__((aligned(8)));
+    int fd=open("/readonly/directory-cache",O_RDONLY|O_DIRECTORY);
+    CHECK(fd>=0);
+    unsigned seen=0;
+    double start=seconds();
+    for (;;) {
+        ssize_t size=getdents64(fd,data,buffer);
+        CHECK(size>=0);
+        if (!size) break;
+        for (size_t pos=0;pos<(size_t)size;) {
+            struct dirent64 *d=(void *)(data+pos);
+            CHECK(d->d_reclen && pos+d->d_reclen<=(size_t)size);
+            pos+=d->d_reclen;
+            if (!strcmp(d->d_name,".") || !strcmp(d->d_name,"..")) continue;
+            char expected[32];
+            snprintf(expected,sizeof(expected),"item%04u",seen++);
+            CHECK(d->d_type==DT_REG && !strcmp(d->d_name,expected));
+        }
+    }
+    CHECK(seen==count);
+    printf("KSTQR_DIRECTORY_CACHE listing entries=%u buffer=%zu ms=%.2f\n",seen,buffer,(seconds()-start)*1000);
+    CHECK(!close(fd));
+}
 int main(int argc,char **argv) {
     CHECK(argc==2);
-    if(!strcmp(argv[1],"setup")) {
+    if(!strcmp(argv[1],"list")) {
+        listing(1000,32768);
+        listing(1000,32768);
+        return 0;
+    }
+    if(!strcmp(argv[1],"setup") || !strcmp(argv[1],"populate")) {
+        unsigned count=!strcmp(argv[1],"populate")?1000:FILES;
         CHECK(!mkdir("/mnt/directory-cache",0755));
-        for(unsigned i=0;i<FILES;i++) {
+        for(unsigned i=0;i<count;i++) {
             char name[160]; path(name,sizeof(name),"/mnt",i);
             int fd=open(name,O_CREAT|O_EXCL|O_WRONLY,0600); CHECK(fd>=0); CHECK(!close(fd));
         }
@@ -55,6 +92,18 @@ int main(int argc,char **argv) {
     CHECK(after.get-before.get>=FILES/2);
     CHECK(after.range-before.range<=4);
 
+    /* Read only the dots through a fresh mount. No more than one window
+     * of child metadata may be fetched before an early close. */
+    int probe=open("/tiny/directory-cache",O_RDONLY|O_DIRECTORY);
+    CHECK(probe>=0);
+    char dots[64];
+    before=counters("/tiny");
+    CHECK(getdents64(probe,dots,sizeof(dots))==48);
+    CHECK(!close(probe));
+    after=counters("/tiny");
+    CHECK(after.get-before.get<=10);
+    listing(FILES,32768);
+    listing(FILES,64);
     /* Same-size rename must invalidate by exact head, not inode/size alone. */
     CHECK(!rename("/mnt/directory-cache/item0000","/mnt/directory-cache/new_0000"));
     struct stat st; errno=0;
