@@ -158,8 +158,13 @@ func (o *OverlayFilesystem) markUpperOrphan(ctx context.Context, s *overlayState
 		return err
 	}
 	n := child.node
-	setFSLinks(&n, 0)
-	s.orphaned = append(s.orphaned, id)
+	n.ctime = uint64(time.Now().UnixNano())
+	if count := fsLinks(n); count > 1 {
+		setFSLinks(&n, count-1)
+	} else {
+		setFSLinks(&n, 0)
+		s.orphaned = append(s.orphaned, id)
+	}
 	s.orphanMembers = append(s.orphanMembers, fsMember(child, n))
 	return nil
 }

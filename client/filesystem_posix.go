@@ -386,3 +386,23 @@ func (o *OverlayFilesystem) ListXattr(ctx context.Context, id ObjectID) ([]strin
 	}
 	return f.ListXattr(ctx, source)
 }
+
+func (o *OverlayFilesystem) SetXattr(ctx context.Context, id ObjectID, name string, value []byte, flags uint32) error {
+	if err := xattrName(name); err != nil {
+		return err
+	}
+	if err := o.copyUp(ctx, id); err != nil {
+		return err
+	}
+	return o.upper.SetXattr(ctx, id, name, value, flags)
+}
+
+func (o *OverlayFilesystem) RemoveXattr(ctx context.Context, id ObjectID, name string) error {
+	if err := xattrName(name); err != nil {
+		return err
+	}
+	if err := o.copyUp(ctx, id); err != nil {
+		return err
+	}
+	return o.upper.RemoveXattr(ctx, id, name)
+}
