@@ -483,7 +483,11 @@ func (v *Volume) mutateCoreBody(op uint8, k Key, offset, length uint64, src io.R
 		if err != nil {
 			return Result{}, err
 		}
-		if found && r.State != ReplicaPublished {
+		// A retry of the same prepare may race with publication. While the
+		// replica record still exists, validate its binding and fingerprint
+		// before returning the result. The input was already hashed by the
+		// handle. Reapplying it would read a spent PUT or recompare a CAS.
+		if found && (r.State != ReplicaPublished || opts.prepare != nil && op != opAppend) {
 			if h == nil {
 				makeHash()
 			}

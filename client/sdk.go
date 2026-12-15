@@ -26,6 +26,7 @@ import (
 // cluster statistics. IDs are native 256-bit object addresses, never rehashed.
 // It is safe to call methods concurrently; Close is idempotent.
 type Client struct {
+	shares          map[*ShareHandle]struct{}
 	appendAttempts  map[RequestID]encryptedAppendAttempt
 	encryptionKey   [32]byte
 	encrypted       bool
@@ -461,9 +462,12 @@ func (c *Client) do(ctx context.Context, opcode uint16, body []byte, id RequestI
 			t, e = c.connectionFor(ctx, endpoint, node)
 		}
 		if e == nil {
-			if (m.Opcode == ObjectSubscribe || m.Opcode == ObjectInvalidate) && len(m.Body) >= 96 {
+			if (m.Opcode == ObjectSubscribe || m.Opcode == ObjectInvalidate || m.Opcode == ObjectShare) && len(m.Body) >= 96 {
 				var subscription ID
 				copy(subscription[:], m.Body[80:96])
+				if opcode == ObjectShare && t.capabilities&CapabilityShare == 0 {
+					return wireReply{}, ErrNotImplemented
+				}
 				if err := c.bindSubscriptionTransport(subscription, t); err != nil {
 					return wireReply{}, err
 				}

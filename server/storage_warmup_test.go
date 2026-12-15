@@ -225,19 +225,23 @@ func TestStorageWarmupProductionListenerReadsAndMutationGate(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.Close()
-	readctx, readcancel := context.WithTimeout(context.Background(), time.Second)
-	defer readcancel()
-	got, _, err := c.Get(readctx, id)
-	if err != nil || string(got) != "persistent warmup payload" {
-		t.Fatal("GET blocked/incorrect during census", string(got), err)
+	// Give each GET the same one-second bound. The signed HTTP request
+	// between them has its own budget and must not consume the second GET's.
+	checkRead := func(phase string) {
+		t.Helper()
+		readctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		got, _, err := c.Get(readctx, id)
+		if err != nil || string(got) != "persistent warmup payload" {
+			t.Fatal("GET", phase, string(got), err)
+		}
 	}
+	checkRead("during census")
 	if _, status := warmHTTP(t, hc, url, user, password, client.ObjectAccepted, nil); status != 503 {
 		t.Fatal("cold mutation", status)
 	}
 	// A rejected writer must not queue ahead of the next reader on RWMutex.
-	if _, _, err = c.Get(readctx, id); err != nil {
-		t.Fatal("GET after rejected writer", err)
-	}
+	checkRead("after rejected writer")
 	unblock()
 	for {
 		wctx, wcancel := context.WithTimeout(context.Background(), time.Second)

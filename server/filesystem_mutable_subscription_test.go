@@ -10,8 +10,14 @@ import (
 )
 
 func TestMutableFilesystemConcurrentSubscribedMounts(t *testing.T) {
+	runConcurrentMounts(t, client.NewSubscriptionStore)
+}
+func TestShareConcurrentMounts(t *testing.T) {
+	runConcurrentMounts(t, client.NewShareStore)
+}
+func runConcurrentMounts(t *testing.T, store func(*client.Client, uint64) *client.SubscriptionStore) {
 	_, a, b, ctx := subscriptionClients(t)
-	stores := []*client.SubscriptionStore{client.NewSubscriptionStore(a, 1<<20), client.NewSubscriptionStore(b, 1<<20)}
+	stores := []*client.SubscriptionStore{store(a, 1<<20), store(b, 1<<20)}
 	for _, s := range stores {
 		s.EnableAcceptedWrites()
 		defer s.Close()

@@ -86,7 +86,7 @@ func (t *objectTransport) streamMessage(m Message) error {
 	if p.canceled {
 		return nil
 	}
-	if p.opcode != objectGet && p.opcode != objectGetRange && p.opcode != ObjectSubscribe && p.opcode != ObjectInvalidate {
+	if p.opcode != objectGet && p.opcode != objectGetRange && p.opcode != ObjectSubscribe && p.opcode != ObjectInvalidate && p.opcode != ObjectShare {
 		return ErrProtocol
 	}
 	switch m.Opcode {

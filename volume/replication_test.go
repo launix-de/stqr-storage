@@ -448,3 +448,59 @@ func TestReplicaPowerCutAtEveryPrepareDecisionAndPublicationStep(t *testing.T) {
 		}
 	}
 }
+
+// A metadata admission retry can resume after the decision worker published
+// the result but before the primary retired its temporary replica record.
+func TestReplicaPrepareAfterPublicationBeforeForget(t *testing.T) {
+	for name, op := range map[string]uint8{"PUT": opPut, "CAS": opCAS} {
+		t.Run(name, func(t *testing.T) {
+			v, _ := memoryVolume(t, 8<<20)
+			k, id := testKey(1), testID(88)
+			if _, err := testPut(v, k, []byte("old"), Options{}); err != nil {
+				t.Fatal(err)
+			}
+			h, err := v.Open(true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer h.Close()
+			binding := ReplicaBinding{Epoch: 1, Sequence: 7, SetHash: [32]byte{1}}
+			var expected []byte
+			if op == opCAS {
+				expected = []byte("old")
+			}
+			prepare := func(value string) (Result, error) {
+				return h.PrepareMutation(op, k, 0, uint64(len(value)), bytes.NewBufferString(value), expected, Options{RequestID: id}, binding)
+			}
+			first, err := prepare("new")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := h.DecideReplica(id, binding); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := h.PublishReplica(id, binding); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := prepare("new"); err != nil || got != first {
+				t.Fatalf("resume: %v, %v", got, err)
+			}
+			binding.Sequence++
+			if _, err := prepare("new"); !errors.Is(err, ErrBusy) {
+				t.Fatalf("changed binding: %v", err)
+			}
+			binding.Sequence--
+			if _, err := prepare("bad"); !errors.Is(err, ErrRequestID) {
+				t.Fatalf("changed payload: %v", err)
+			}
+			if err := h.ForgetRequest(id); err != nil {
+				t.Fatal(err)
+			}
+			if op == opCAS {
+				if _, err := prepare("new"); !errors.Is(err, ErrPrecondition) {
+					t.Fatalf("CAS after cleanup: %v", err)
+				}
+			}
+		})
+	}
+}

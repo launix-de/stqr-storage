@@ -522,12 +522,17 @@ int ks_cache_get(struct ks_fs *f, stqr_object_id id, void **p, size_t *n, stqr_i
 	mutex_unlock(&c->lock);
 	if(c->shared) {
         struct ks_subscribe_result result={0};init_completion(&result.done);
-        err=stqr_subscribe_async(c->client,id,e->subscription,&cursor,subscribe_completed,&result);
+        if (stqr_capabilities(c->client) & STQR_CAP_SHARE)
+            err=stqr_share_read_async(c->client,id,e->subscription,&cursor,subscribe_completed,&result);
+        else
+            err=stqr_subscribe_async(c->client,id,e->subscription,&cursor,subscribe_completed,&result);
         mutex_unlock(cache_wire(c));
         if(!err){wait_for_completion(&result.done);err=result.error;}
         raw=result.data;size=result.size;meta=result.info;
         mutex_lock(cache_wire(c));
-    }else err = stqr_subscribe(c->client, id, e->subscription, 0, 0, 0, NULL, &raw, &size, &meta,
+    } else if (stqr_capabilities(c->client) & STQR_CAP_SHARE)
+        err = stqr_share(c->client, id, e->subscription, 0, &raw, &size, &meta, &cursor);
+    else err = stqr_subscribe(c->client, id, e->subscription, 0, 0, 0, NULL, &raw, &size, &meta,
 			     &cursor);
     e->loading=false;
 	if (!err && size <= (1U << 20)) {

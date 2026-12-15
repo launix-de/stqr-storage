@@ -54,6 +54,27 @@ incarnations or silently infer that an unconfirmed write survived. A mount with
 such unconfirmed writes can therefore need remount/recovery even if a background
 checkpoint happened to persist them. Confirmed marks are cleared on the clients.
 
+## Recovering a lost guarded write on a live mount
+
+A bucket WebSocket can negotiate HELLO bits 23 (process identity) and 29
+(connection drain). The first HELLO uses the ordinary body. Response header
+51 contains two 16-byte IDs, the current socket and the drained predecessor
+(zero on initial connection). On reconnect to a supporting server the caller
+may append the previous socket ID after the HELLO client name. The owner
+returns 503 while that socket or its request workers are still active.
+Only the same node, cluster, process and write epoch can attest to the
+drain of a previously observed socket. After a process restart the existing
+write-epoch recovery checks still apply.
+
+KSTQR waits through transient transport failures. For a guarded REDO edit
+it can then retry the original whole-object CAS with the same request ID
+and bytes. If the expected image no longer matches, the client can establish
+the desired state with a CAS comparing and replacing the complete desired
+image. A different current image fails that comparison. This never repeats
+the filesystem append. The drain alone makes no claim about execution or
+persistence. An explicit fsync must still fence the accepted result.
+An unresolved operation cannot be confirmed by opening a new socket.
+
 ## Concurrent connection fences (capability 524288)
 
 `CONNECTION_SYNC` (`0x0122`, Request, empty body) returns `boot:ID,receive_cut:u64`.

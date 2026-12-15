@@ -99,7 +99,62 @@ int main(void) {
         CHECK(stqr_append(c,id,"tail",4,&o,&info,&start)==-ESTALE);
         stqr_close(c);puts("encrypted append lost-response replay rejected");return 0;
     }
+    if (!mode || !*mode || !strcmp(mode,"encrypted")) {
+        stqr_object_id object=id;
+        stqr_id sid;
+        stqr_u64 generation;
+        object.bytes[0]^=0x65;
+        o=fresh();CHECK(!stqr_put(c,object,"base",4,&o,&info));
+        CHECK(!stqr_request_id(&sid));
+        CHECK(!stqr_share(c,object,sid,1,&data,&n,&info,&generation));
+        CHECK(n==4 && !memcmp(data,"base",4));stqr_free(data);
+        CHECK(!stqr_share_release(c,sid,generation,1,"dirty",5));
+        CHECK(stqr_share_release(c,sid,generation,1,"stale",5)==-ESTALE);
+        CHECK(!stqr_request_id(&sid));
+        CHECK(!stqr_share(c,object,sid,0,&data,&n,&info,&generation));
+        CHECK(n==5 && !memcmp(data,"dirty",5));stqr_free(data);data=NULL;
+        CHECK(!stqr_unsubscribe(c,sid));
+        o=fresh();CHECK(!stqr_delete(c,object,&o));
+    }
     if (mode && !strcmp(mode,"encrypted")) {
+        /* The second writer changes the same frame between observation and CAS. */
+        {
+            stqr_client *peer=NULL;
+            stqr_object_id key=id;
+            key.bytes[0]^=0x5a;
+            CHECK(!stqr_dial(&peer,url,getenv("STQR_TEST_USER"),getenv("STQR_TEST_PASSWORD"),bucket,"fs",3000));
+            o=fresh();CHECK(!stqr_put(c,key,"abcd",4,&o,&info));
+            for(unsigned i=0;i<20;i++){
+                CHECK(!stqr_get(c,key,&data,&n,&info) && n==4);
+                o=fresh();CHECK(!stqr_cas(c,key,1,0,data,n,"abcd",4,&o,&info));
+                stqr_free(data);
+                struct async_result read={0},write={0};
+                CHECK(!stqr_get_async(c,key,async_completed,&read));
+                async_wait(c,&read,1);
+                CHECK(!read.error && read.size==4);
+                stqr_free(read.data);
+                o=fresh();CHECK(!stqr_cas_async(c,key,0,1,"bc",2,"BC",2,&o,async_completed,&write));
+                async_wait(c,&write,1);
+                CHECK(!write.error);
+            }
+            CHECK(!stqr_get(c,key,&data,&n,&info));stqr_free(data);
+            o=fresh();CHECK(!stqr_put(peer,key,"zBCd",4,&o,&info));
+            o=fresh();CHECK(!stqr_cas(c,key,0,1,"BC",2,"xy",2,&o,&info));
+            CHECK(!stqr_get(c,key,&data,&n,&info) && n==4 && !memcmp(data,"zxyd",4));stqr_free(data);
+            o=fresh();CHECK(!stqr_put(peer,key,"zzzd",4,&o,&info));
+            struct async_result conflict={0};
+            o=fresh();CHECK(!stqr_cas_async(c,key,0,1,"xy",2,"00",2,&o,async_completed,&conflict));
+            async_wait(c,&conflict,1);
+            CHECK(conflict.error==-EAGAIN && conflict.status==412);
+            CHECK(!stqr_get(c,key,&data,&n,&info));stqr_free(data);
+            o=fresh();CHECK(!stqr_put(peer,key,"new!",4,&o,&info));
+            o=fresh();CHECK(!stqr_cas(c,key,1,0,"new!",4,"done",4,&o,&info));
+            CHECK(!stqr_get(c,key,&data,&n,&info));stqr_free(data);
+            CHECK(!stqr_reconnect(c));
+            o=fresh();CHECK(!stqr_cas(c,key,1,0,"done",4,"last",4,&o,&info));
+            stqr_close(peer);
+            data=NULL;
+        }
         unsigned char payload[65536 + 73];
         for (size_t i = 0; i < sizeof(payload); i++) payload[i] = (unsigned char)(i * 37U);
         o = fresh();

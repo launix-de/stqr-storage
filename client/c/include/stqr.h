@@ -90,6 +90,7 @@ void stqr_free(void *data);
 #define STQR_CAP_CONNECTION_SYNC 524288U
 #define STQR_CAP_ACCEPTED_STREAMS (1U << 21)
 #define STQR_CAP_ORDERED_MUTATION_PUSH (1U << 22)
+#define STQR_CAP_SOCKET_DRAIN (1U << 29)
 #define STQR_CAP_RESTART_RECONCILIATION (1U << 23)
 #define STQR_CAP_DIGEST_TRAILER (1U << 25)
 #define STQR_CAP_ENCRYPTED_BUCKETS (1U << 27)
@@ -155,6 +156,14 @@ int stqr_put_range_async(stqr_client *, stqr_object_id, stqr_u64,
                          const void *, size_t, const stqr_options *);
 int stqr_delete_async(stqr_client *, stqr_object_id, const stqr_options *, stqr_completion, void *);
 int stqr_unsubscribe_async(stqr_client *, stqr_id subscription, stqr_completion, void *);
+/* SHARE grants a whole-object snapshot. On RESYNC stop using the snapshot
+ * immediately. Return a writer from outside the update callback. */
+int stqr_share(stqr_client *, stqr_object_id, stqr_id subscription, int write,
+               void **data, size_t *size, stqr_info *, stqr_u64 *generation);
+int stqr_share_read_async(stqr_client *, stqr_object_id, stqr_id subscription,
+                          stqr_u64 *generation, stqr_completion, void *);
+int stqr_share_release(stqr_client *, stqr_id subscription, stqr_u64 generation,
+                       int dirty, const void *data, size_t size);
 int stqr_subscribe_async(stqr_client *, stqr_object_id, stqr_id subscription,
                          stqr_u64 *cursor, stqr_completion, void *);
 int stqr_invalidate_async(stqr_client *, stqr_object_id, stqr_id subscription,
@@ -237,6 +246,7 @@ void stqr_note_durable(stqr_client *, const stqr_commit_mark *);
  * There is no background userspace thread; poll from your event loop (or use a
  * dedicated connection). Unsubscribe is a barrier. Resume returns a fresh snapshot.
  */
+#define STQR_CAP_SHARE (1U << 28)
 #define STQR_CAP_SUBSCRIPTIONS 512U
 #define STQR_UPDATE_REPLACE 0
 #define STQR_UPDATE_DELETE 4
