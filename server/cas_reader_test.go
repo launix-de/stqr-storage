@@ -15,25 +15,40 @@ import (
 )
 
 type serverCASReaderProbe struct {
-	reader  io.Reader
-	backend bool
-	bytes   int
+	reader         io.ReadSeeker
+	outsideBackend bool
+	backend        bool
+	bytes          int
+}
+
+// Keep the staged source rewindable when admission discovers a late stripe.
+// Count bytes per attempt, but retain any out-of-backend read across retries.
+func (p *serverCASReaderProbe) Seek(offset int64, whence int) (int64, error) {
+	pos, err := p.reader.Seek(offset, whence)
+	if err == nil && whence == io.SeekStart {
+		p.bytes = 0
+		p.backend = false
+	}
+	return pos, err
 }
 
 func (p *serverCASReaderProbe) Read(b []byte) (int, error) {
+	inside := false
 	pcs := make([]uintptr, 32)
 	n := runtime.Callers(1, pcs)
 	frames := runtime.CallersFrames(pcs[:n])
 	for {
 		f, more := frames.Next()
 		if strings.Contains(f.Function, "volume.(*Handle).CASReader") {
-			p.backend = true
+			inside = true
 		}
 		if !more {
 			break
 		}
 	}
 	n, err := p.reader.Read(b)
+	p.backend = p.backend || inside
+	p.outsideBackend = p.outsideBackend || (!inside && n > 0)
 	p.bytes += n
 	return n, err
 }
@@ -52,7 +67,7 @@ func TestServerCASStreamsReplacementAndSupportsLargeObjects(t *testing.T) {
 	if _, err := b.mutateUnmetered(ctx, p, id, 0x0108, 0, uint64(len(next)), probe, old, volume.Options{Accepted: true, WholeObject: true, RequestID: volume.ID(client.NewRequestID())}); err != nil {
 		t.Fatal(err)
 	}
-	if !probe.backend || probe.bytes != len(next) {
+	if probe.outsideBackend || !probe.backend || probe.bytes != len(next) {
 		t.Fatal("replacement copied before entering CASReader", probe.backend, probe.bytes)
 	}
 	got, _, err := b.Get(ctx, p, id)
@@ -82,7 +97,7 @@ func TestServerCASReaderEntersBackendBeforeConsumingSmallPayload(t *testing.T) {
 	if _, err := b.mutateUnmetered(ctx, p, id, 0x0108, 0, 5, probe, []byte("before"), volume.Options{Accepted: true, WholeObject: true, RequestID: volume.ID(client.NewRequestID())}); err != nil {
 		t.Fatal(err)
 	}
-	if !probe.backend || probe.bytes != 5 {
+	if probe.outsideBackend || !probe.backend || probe.bytes != 5 {
 		t.Fatal("replacement consumed by duplicate server copy", probe.backend, probe.bytes)
 	}
 }

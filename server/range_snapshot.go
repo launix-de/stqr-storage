@@ -57,6 +57,7 @@ type rangeIncomingObject struct {
 	key         volume.Key
 	info        volume.Info
 	header      []byte
+	store       *volume.Volume
 	reservation *volume.ImportReservation
 	hash        hash.Hash
 	last        uint64
@@ -278,7 +279,7 @@ func (r *rangeManager) receiveSnapshot(m client.Message, actor client.ID, force 
 		if err != nil {
 			return nil, err
 		}
-		o := &rangeIncomingObject{transfer: transfer, key: key, info: info, header: header, reservation: reservation, hash: sha256.New(), baseDigest: baseDigest}
+		o := &rangeIncomingObject{store: store, transfer: transfer, key: key, info: info, header: header, reservation: reservation, hash: sha256.New(), baseDigest: baseDigest}
 
 		o.hash.Write(header)
 		snapshot.object = o
@@ -295,6 +296,11 @@ func (r *rangeManager) receiveSnapshot(m client.Message, actor client.ID, force 
 		if d.Done() != nil || o == nil || o.transfer != transfer || len(data) == 0 || len(data) > 1<<20 || logicalLength == 0 || offset < o.last || offset > o.info.Length || logicalLength > o.info.Length-offset {
 			return nil, client.ErrProtocol
 		}
+		end, err := r.server.beginTransferIO(r.server.ctx, o.store)
+		if err != nil {
+			return nil, err
+		}
+		defer end()
 		extent, err := o.reservation.BeginExtent(offset, uint64(len(data)))
 		if err != nil {
 			return nil, err
@@ -811,9 +817,9 @@ func (r *rangeManager) sendObject(ctx context.Context, p rangePlan, v *volume.Vo
 	if err != nil {
 		return nil, [32]byte{}, err
 	}
-	defer end()
 	h, err := v.Open(false)
 	if err != nil {
+		end()
 		return nil, [32]byte{}, err
 	}
 	probeInfo, err = h.RecordInfo(key)
@@ -824,13 +830,14 @@ func (r *rangeManager) sendObject(ctx context.Context, p rangePlan, v *volume.Vo
 		}
 	}
 	h.Close()
+	end()
 	if err != nil {
 		return nil, [32]byte{}, err
 	}
 	if pin != nil {
 		defer pin.Close()
 	}
-	sourceDigest, err := rangePinnedDigest(ctx, key, probeInfo, pin)
+	sourceDigest, err := r.server.rangePinnedDigest(ctx, v, key, probeInfo, pin)
 	if err != nil {
 		return nil, [32]byte{}, err
 	}
@@ -903,7 +910,7 @@ func (r *rangeManager) sendObject(ctx context.Context, p rangePlan, v *volume.Vo
 		return nil, [32]byte{}, err
 	}
 	if pin != nil {
-		err = walkRangePin(ctx, pin, func(offset uint64, payload []byte) error {
+		err = r.server.walkRangePin(ctx, v, pin, func(offset uint64, payload []byte) error {
 			unchanged := func(at, stop int) bool {
 				pos := offset + uint64(at)
 				return useDelta && pos%rangeDeltaPage == 0 && pos/rangeDeltaPage < uint64(len(deltaHashes)) && sha256.Sum256(payload[at:stop]) == deltaHashes[pos/rangeDeltaPage]
