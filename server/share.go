@@ -19,10 +19,7 @@ func shareGeneration() uint64 {
 	return binary.LittleEndian.Uint64(id[:8]) & ((1 << 62) - 1)
 }
 
-func (s *Server) shareExclusiveAllowed(b *Bucket) bool {
-	if len(b.storageDescription().ClonePeers) != 0 {
-		return false
-	}
+func (s *Server) shareExclusiveAllowed() bool {
 	if s.controller == nil {
 		return true
 	}
@@ -50,6 +47,58 @@ func (r *objectSubscriptionRegistry) endMutation(k volume.Key) {
 	r.mu.Unlock()
 }
 
+func (r *objectSubscriptionRegistry) startRecallLocked(sub *objectSubscription) {
+	if sub.recall == nil {
+		sub.recall = make(chan struct{})
+		sub.cursor++
+		// Reuse the ordered push stream. Readers retire with ACK, writers
+		// must return their grant (and possibly a replacement) explicitly.
+		u := client.ObjectUpdate{Subscription: sub.id, Cursor: sub.cursor, Parts: 1, Change: client.UpdateResyncRequired}
+		body, err := u.MarshalBinary()
+		if err != nil || !sub.ws.tryQueueMessage(client.Message{Kind: client.Push, Opcode: client.ObjectUpdateMessage, ID: client.NewRequestID(), Body: body}) {
+			sub.ws.close()
+		}
+	}
+}
+
+// copyCoordinator serializes clone operations. Fence only the source and
+// index live writers so a clone never walks unrelated buckets or readers.
+// Wait before taking catalog locks needed by the returning PUT.
+func (r *objectSubscriptionRegistry) fenceClone(ctx context.Context, source volume.ID) error {
+	r.mu.Lock()
+	r.cloneSource = &source
+	writers := make([]*objectSubscription, 0, len(r.writers[source]))
+	for sub := range r.writers[source] {
+		r.startRecallLocked(sub)
+		writers = append(writers, sub)
+	}
+	r.mu.Unlock()
+	if len(writers) == 0 {
+		return nil
+	}
+	timer := time.NewTimer(3 * time.Second)
+	defer timer.Stop()
+	for _, sub := range writers {
+		select {
+		case <-sub.recall:
+			if !sub.returned {
+				return fail(503, "SHARE writer lost during clone")
+			}
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+			return fail(503, "waiting for SHARE writers before clone")
+		}
+	}
+	return nil
+}
+
+func (r *objectSubscriptionRegistry) unfenceClone() {
+	r.mu.Lock()
+	r.cloneSource = nil
+	r.mu.Unlock()
+}
+
 func (r *objectSubscriptionRegistry) recallShares(ctx context.Context, k volume.Key, write, mutation bool) error {
 	var timer *time.Timer
 	defer func() {
@@ -64,17 +113,7 @@ func (r *objectSubscriptionRegistry) recallShares(ctx context.Context, k volume.
 			if !sub.share || (!write && !sub.exclusive) {
 				continue
 			}
-			if sub.recall == nil {
-				sub.recall = make(chan struct{})
-				sub.cursor++
-				// Reuse the ordered push stream. Readers retire with ACK, writers
-				// must return their grant (and possibly a replacement) explicitly.
-				u := client.ObjectUpdate{Subscription: sub.id, Cursor: sub.cursor, Parts: 1, Change: client.UpdateResyncRequired}
-				body, err := u.MarshalBinary()
-				if err != nil || !sub.ws.tryQueueMessage(client.Message{Kind: client.Push, Opcode: client.ObjectUpdateMessage, ID: client.NewRequestID(), Body: body}) {
-					sub.ws.close()
-				}
-			}
+			r.startRecallLocked(sub)
 			waits = append(waits, sub.recall)
 		}
 		if len(waits) == 0 && mutation {
@@ -129,7 +168,7 @@ func (s *Server) releaseShare(m client.Message, ws *wsSession, p principal) erro
 	if _, err := b.authorize(p, BucketRead); err != nil {
 		return err
 	}
-	if dirty && !s.shareExclusiveAllowed(b) {
+	if dirty && !s.shareExclusiveAllowed() {
 		return volume.ErrPrecondition
 	}
 	r := &s.objectSubscriptions
@@ -140,6 +179,7 @@ func (s *Server) releaseShare(m client.Message, ws *wsSession, p principal) erro
 		return volume.ErrPrecondition
 	}
 	if !dirty {
+		sub.returned = true
 		r.removeLocked(sub)
 		r.mu.Unlock()
 		return nil
@@ -155,7 +195,8 @@ func (s *Server) releaseShare(m client.Message, ws *wsSession, p principal) erro
 	_, err := b.Put(ctx, p, sub.key.Object, data, volume.Options{RequestID: volume.ID(m.ID), Accepted: true})
 	r.mu.Lock()
 	sub.releasing = false
-	if err == nil {
+	if err == nil && r.sessions[ws][id] == sub {
+		sub.returned = true
 		r.removeLocked(sub)
 	}
 	r.mu.Unlock()

@@ -72,7 +72,9 @@ func (b *Bucket) mutate(ctx context.Context, p principal, id volume.ObjectID, op
 		opt = opt.WithPayloadReservation(payload)
 		src = &reservedObjectSource{io.NewSectionReader(payload, 0, int64(length))}
 	}
-	if b.server != nil && ctx.Value(shareWritebackKey{}) != (volume.Key{Bucket: b.ID(), Object: id}) {
+	// Materializing an inherited preimage leaves its logical value unchanged.
+	// Recalling a sibling here could deadlock two concurrent handbacks.
+	if b.server != nil && !(p.cowInternal && opcode == cowRestoreOpcode) && ctx.Value(shareWritebackKey{}) != (volume.Key{Bucket: b.ID(), Object: id}) {
 		if !p.cowInternal {
 			permission := BucketWrite
 			if opcode == 0x104 {

@@ -173,8 +173,9 @@ grant generation scoped to this WebSocket and subscription ID.
 * A read request requires READ and grants S. Multiple readers can coexist.
 * A write request requires READ and WRITE and grants E after other shares
   retire. The holder can replace the object locally (M) without sending PUTs.
-  E currently requires a single-node cluster and a bucket without clone peers.
-  Other topologies return 501 because replica and clone reads could bypass E.
+  E currently requires a single-node cluster. Other topologies return 501
+  because replica reads could bypass E. A COW source and its clones hold
+  independent grants. Dirty handback uses normal copy-before-write.
 * A conflicting read recalls E/M. A mutation or exclusive request recalls
   all shares on that object. The owner sends a one-part RESYNC_REQUIRED
   update at the next cursor. The client must immediately invalidate its

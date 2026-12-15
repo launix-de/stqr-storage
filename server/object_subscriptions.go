@@ -24,20 +24,20 @@ const maxSubscriptionEntryBytes = 1 << 20
 const maxSubscriptionJournalEvents = 16
 
 type objectSubscription struct {
-	ws                          *wsSession
-	id                          client.ID
-	key                         volume.Key
-	ranged                      bool
-	invalidate                  bool
-	share, exclusive, releasing bool
-	grant                       uint64
-	recall                      chan struct{}
-	offset, length, cursor      uint64
-	epoch                       uint64
-	runtime                     client.ID
-	journal                     []subscriptionJournalEntry
-	bytes                       int
-	memory                      *subscriptionMemoryCredit
+	ws                                    *wsSession
+	id                                    client.ID
+	key                                   volume.Key
+	ranged                                bool
+	invalidate                            bool
+	share, exclusive, releasing, returned bool
+	grant                                 uint64
+	recall                                chan struct{}
+	offset, length, cursor                uint64
+	epoch                                 uint64
+	runtime                               client.ID
+	journal                               []subscriptionJournalEntry
+	bytes                                 int
+	memory                                *subscriptionMemoryCredit
 }
 type subscriptionJournalEntry struct {
 	cursor uint64
@@ -54,6 +54,8 @@ type objectSubscriptionRegistry struct {
 	descriptorBytes atomic.Int64
 	snapshotBytes   uint64
 	mutations       map[volume.Key]int
+	writers         map[volume.ID]map[*objectSubscription]struct{}
+	cloneSource     *volume.ID
 }
 
 // Snapshot payloads are transient RAM, never temporary files or durable state.
@@ -78,6 +80,13 @@ func (r *objectSubscriptionRegistry) releaseSnapshot(n uint64) {
 func (r *objectSubscriptionRegistry) removeLocked(sub *objectSubscription) {
 	if r.sessions[sub.ws][sub.id] != sub {
 		return
+	}
+	if sub.exclusive {
+		bucket := sub.key.Bucket
+		delete(r.writers[bucket], sub)
+		if len(r.writers[bucket]) == 0 {
+			delete(r.writers, bucket)
+		}
 	}
 	if sub.recall != nil {
 		close(sub.recall)
@@ -124,6 +133,9 @@ func (r *objectSubscriptionRegistry) add(sub *objectSubscription) error {
 	if sub.ws.authorization == nil || sub.ws.authorization.invalid.Load() {
 		return ErrBucketForbidden
 	}
+	if sub.exclusive && r.cloneSource != nil && *r.cloneSource == sub.key.Bucket {
+		return fail(503, "clone in progress")
+	}
 	if sub.share && r.mutations[sub.key] != 0 {
 		return fail(503, "mutation in progress")
 	}
@@ -149,6 +161,16 @@ func (r *objectSubscriptionRegistry) add(sub *objectSubscription) error {
 		return err
 	}
 	sub.memory = memory
+	if sub.exclusive {
+		bucket := sub.key.Bucket
+		if r.writers == nil {
+			r.writers = make(map[volume.ID]map[*objectSubscription]struct{})
+		}
+		if r.writers[bucket] == nil {
+			r.writers[bucket] = make(map[*objectSubscription]struct{})
+		}
+		r.writers[bucket][sub] = struct{}{}
+	}
 	if r.objects[sub.key] == nil {
 		r.objects[sub.key] = map[*objectSubscription]struct{}{}
 	}
@@ -447,8 +469,8 @@ func (s *Server) executeObjectSubscription(m client.Message, ws *wsSession, p pr
 		if _, err = op.bucket.authorize(p, BucketWrite); err != nil {
 			return nil, 0, err
 		}
-		if !s.shareExclusiveAllowed(op.bucket) {
-			return nil, 0, fail(501, "exclusive SHARE requires a single owner without clones")
+		if !s.shareExclusiveAllowed() {
+			return nil, 0, fail(501, "exclusive SHARE requires a single-node cluster")
 		}
 	}
 	if err = r.recallShares(ctx, volume.Key{Bucket: op.bucket.ID(), Object: op.object}, exclusive, false); err != nil {

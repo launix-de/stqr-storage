@@ -3,6 +3,7 @@ package server
 
 import (
 	"errors"
+	"net/http/httptest"
 	"syscall"
 	"testing"
 
@@ -221,4 +222,71 @@ func TestShareMultipleReaders(t *testing.T) {
 	if data, err := reader.Snapshot(); err != nil || len(data) != 0 {
 		t.Fatal("empty replacement", data, err)
 	}
+}
+
+func TestShareCloneWriteback(t *testing.T) {
+	s, src, _, ctx := subscriptionClients(t)
+	dst, _ := createProtocolBucket(t, s, "share-copy")
+	actor := userPrincipal(t, s)
+	id := client.ObjectID{27}
+	if _, err := src.Put(ctx, id, []byte("original"), client.PutOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	edit := func(c *client.Client, before, after string) *client.ShareHandle {
+		t.Helper()
+		h, err := c.Share(ctx, id, client.ShareWrite)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, e := h.Snapshot(); e != nil || string(got) != before {
+			t.Fatalf("snapshot %q, want %q: %v", got, before, e)
+		}
+		if err = h.Replace([]byte(after)); err != nil {
+			t.Fatal(err)
+		}
+		return h
+	}
+	check := func(c *client.Client, want string) {
+		t.Helper()
+		got, _, err := c.Get(ctx, id)
+		if err != nil || string(got) != want {
+			t.Fatalf("got %q, want %q: %v", got, want, err)
+		}
+	}
+	h := edit(src, "original", "at-clone")
+	e := client.Encoder{}
+	e.ID(src.BucketID())
+	e.ID(client.ID(dst.ID()))
+	m := client.Message{Kind: client.Request, Opcode: client.BucketClone, ID: client.NewRequestID(), Body: e.B}
+	if _, err := s.executeBucketCopy(ctx, m, actor); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Replace(nil); err == nil {
+		t.Fatal("writer survived clone")
+	}
+	host := httptest.NewServer(s.Handler())
+	defer host.Close()
+	admin := s.cfg.Auth.BootstrapAdmin
+	child, err := client.Dial(ctx, host.URL, admin.Username, admin.Password, client.ID(dst.ID()), "fs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer child.Close()
+	check(child, "at-clone")
+	parentWriter := edit(src, "at-clone", "parent")
+	if _, err = s.executeBucketCopy(ctx, m, actor); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = parentWriter.Snapshot(); err != nil {
+		t.Fatal("replaying a clone recalled a later writer", err)
+	}
+	childWriter := edit(child, "at-clone", "child")
+	if err = parentWriter.Release(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err = childWriter.Replace([]byte("child-final")); err != nil {
+		t.Fatal("materialization recalled child", err)
+	}
+	check(src, "parent")
+	check(child, "child-final")
 }
