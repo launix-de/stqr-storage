@@ -388,8 +388,11 @@ static int async_submit_scoped(stqr_client *c,unsigned op,struct buf *body,stqr_
         struct buf mark=*body;mark.pos=16;
         err=decode_mark(&mark,&p->mark);if(err){async_free(p);return err;}
     }
-    put(&p->body,body->p,body->n);
-    if(p->body.err){err=p->body.err;async_free(p);return err;}
+    /* All submitters build an owned request and drop it after submission.
+     * Move it into the ticket for redirects and uncertain mutation recovery.
+     * User buffers have already been copied into this private allocation. */
+    p->body=*body;
+    memset(body,0,sizeof(*body));
     p->memory_cost=sizeof(*p)+p->body.cap;
     if(p->mutation)c->mutation_bytes+=p->memory_cost;
     h=async_hash(id.bytes);p->next=c->async[h];c->async[h]=p;c->async_count++;
