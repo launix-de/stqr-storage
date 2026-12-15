@@ -216,3 +216,91 @@ func TestEncryptedBucketCOWSharesPackedKey(t *testing.T) {
 		t.Fatal("COW destination did not inherit encrypted grants", copy)
 	}
 }
+
+// Run with go test ./server -run '^TestEncryptedBucketCOWIsolation$' -count=1
+func TestEncryptedBucketCOWIsolation(t *testing.T) {
+	s := testServer(t)
+	addTestVolume(t, s, "encrypted-isolation", "hdd", 32<<20)
+	user := bucketProtocolUser(t, s)
+	uid, _ := parseID(user.ID)
+	draft := newTestBucket(t, "encrypted-original")
+	create := client.Encoder{B: bucketPolicyBody(t, draft)}
+	create.Bool(true)
+	if _, status, _ := adminBucketMessage(t, s, client.BucketCreate, create.B); status != 201 {
+		t.Fatal("create", status)
+	}
+	src := client.ID(draft.ID())
+	target, _ := createProtocolBucket(t, s, "encrypted-child")
+	dst := client.ID(target.ID())
+	packed, err := client.SealForCredential(user.PublicKey, bytes.Repeat([]byte{17}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	grant := func(id client.ID, permissions uint32) {
+		t.Helper()
+		e := client.Encoder{}
+		e.ID(id)
+		e.ID(client.ID(uid))
+		e.U32(permissions)
+		e.Text(hex.EncodeToString(packed))
+		if _, status, _ := adminBucketMessage(t, s, client.BucketGrant, e.B); status != 200 {
+			t.Fatal("grant", id, status)
+		}
+	}
+	grant(src, uint32(BucketAllPermissions))
+	host := httptest.NewServer(s.Handler())
+	defer host.Close()
+	ctx := t.Context()
+	dial := func(id client.ID) *client.Client {
+		t.Helper()
+		c, err := client.Dial(ctx, host.URL, user.Name, "bucket-test-password", id, "fs")
+		if err != nil {
+			t.Fatal("dial", id, err)
+		}
+		return c
+	}
+	put := func(c *client.Client, id byte, data []byte) {
+		t.Helper()
+		if _, err := c.Put(ctx, client.ObjectID{id}, data, client.PutOptions{}); err != nil {
+			t.Fatal("put", c.BucketID(), id, err)
+		}
+	}
+	original := bytes.Repeat([]byte("original"), 9000)
+	untouched := []byte("inherited")
+	a := dial(src)
+	put(a, 1, original)
+	put(a, 2, untouched)
+	put(a, 3, original)
+	a.Close()
+	req := client.Encoder{}
+	req.ID(src)
+	req.ID(dst)
+	if _, err := s.executeBucketCopy(ctx, client.Message{Kind: client.Request, Opcode: client.BucketClone, ID: client.NewRequestID(), Body: req.B}, userPrincipal(t, s)); err != nil {
+		t.Fatal("clone", err)
+	}
+	child := dial(dst)
+	put(child, 1, []byte("child edit"))
+	child.Close()
+	grant(dst, uint32(BucketRead))
+	a = dial(src)
+	put(a, 3, []byte("parent edit"))
+	a.Close()
+	check := func(id client.ID, want ...[]byte) {
+		t.Helper()
+		c := dial(id)
+		defer c.Close()
+		if id == dst {
+			if _, err := c.Put(ctx, client.ObjectID{1}, []byte("denied"), client.PutOptions{}); !errors.Is(err, client.ErrUnauthorized) {
+				t.Fatalf("expected read-only clone to deny write, got %v", err)
+			}
+		}
+		for i, value := range want {
+			got, _, err := c.Get(ctx, client.ObjectID{byte(i + 1)})
+			if err != nil || !bytes.Equal(got, value) {
+				t.Fatalf("bucket %v object %d got %d bytes want %d: %v", id, i+1, len(got), len(value), err)
+			}
+		}
+	}
+	check(src, original, untouched, []byte("parent edit"))
+	check(dst, []byte("child edit"), untouched, original)
+}
