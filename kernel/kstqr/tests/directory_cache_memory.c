@@ -27,6 +27,7 @@ typedef struct {
 struct ks_entry {
 	stqr_object_id id;
 	char name[256];
+	u8 kind;
 };
 struct ks_node {
 	stqr_object_id identity, guard;

@@ -121,7 +121,7 @@ func (f *Filesystem) Link(ctx context.Context, parent ObjectID, name string, tar
 		if count == math.MaxUint32 {
 			return FSInfo{}, syscall.EMLINK
 		}
-		nextP, err := f.directoryImage(ctx, p.node, append(entries, FSEntry{Name: name, ID: target}), 0)
+		nextP, err := f.directoryImage(ctx, p.node, append(entries, FSEntry{Name: name, ID: target, Kind: FSKind(child.node.kind)}), 0)
 		if err != nil {
 			return FSInfo{}, err
 		}

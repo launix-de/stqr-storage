@@ -339,7 +339,7 @@ func ImportFilesystemTar(ctx context.Context, store FilesystemStore, source io.R
 			entries := make([]FSEntry, 0, len(n.entries))
 			n.node.links = 2
 			for name, child := range n.entries {
-				entries = append(entries, FSEntry{Name: name, ID: child.id})
+				entries = append(entries, FSEntry{Name: name, ID: child.id, Kind: FSKind(child.node.kind)})
 				if child.node.kind == fsDirectory {
 					n.node.links++
 				}

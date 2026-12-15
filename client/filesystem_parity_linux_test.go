@@ -71,6 +71,19 @@ type removedDirectoryEntryView struct {
 	err    error
 }
 
+// Exercise the metadata fallback for a legacy entry. A hinted listing
+// returns the directory snapshot without observing a later unlink.
+func (v removedDirectoryEntryView) ReadDir(ctx context.Context, id ObjectID) ([]FSEntry, error) {
+	entries, err := v.FilesystemView.ReadDir(ctx, id)
+	entries = append([]FSEntry(nil), entries...)
+	for i := range entries {
+		if entries[i].ID == v.victim {
+			entries[i].Kind = 0
+		}
+	}
+	return entries, err
+}
+
 func (v removedDirectoryEntryView) Stat(ctx context.Context, id ObjectID) (FSInfo, error) {
 	if id == v.victim {
 		return FSInfo{}, v.err

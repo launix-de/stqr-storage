@@ -9,7 +9,7 @@ package client
 //          layout=1: depth:u8, segment_index:ObjectID
 //          v2 only: removed:Bool=true (directory tombstone)
 //   directory content: "STDR", version:u16, count:u64,
-//          (name:Text, inode:ObjectID)*, sorted by name without duplicates
+//          (name:Text, inode:ObjectID, [v2 only: kind:u8])*, sorted by name without duplicates
 //   segment index: "STIX", version:u16, count:u32,
 //          (length:u64, object:ObjectID, source_offset:u32)*
 //
@@ -115,6 +115,7 @@ type fsNode struct {
 // FSEntry addresses another inode in the same bucket; files and directories use
 // the same addressing scheme. Names are sorted by their UTF-8 bytes on disk.
 type FSEntry struct {
+	Kind FSKind // Advisory only. Zero requires a metadata lookup.
 	Name string
 	ID   ObjectID
 }
@@ -400,7 +401,14 @@ func encodeFSDirectory(entries []FSEntry) ([]byte, error) {
 	entries = append([]FSEntry(nil), entries...)
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Name < entries[j].Name })
 	e := Encoder{B: []byte("STDR")}
-	e.U16(1)
+	version := uint16(1)
+	for _, entry := range entries {
+		if entry.Kind != 0 {
+			version = 2
+			break
+		}
+	}
+	e.U16(version)
 	e.U64(uint64(len(entries)))
 	for i, x := range entries {
 		if !validFSName(x.Name) || x.ID == (ObjectID{}) || (i > 0 && entries[i-1].Name == x.Name) {
@@ -408,12 +416,16 @@ func encodeFSDirectory(entries []FSEntry) ([]byte, error) {
 		}
 		e.Text(x.Name)
 		e.B = append(e.B, x.ID[:]...)
+		if version == 2 {
+			e.U8(uint8(x.Kind))
+		}
 	}
 	return e.B, nil
 }
 func decodeFSDirectory(data []byte) ([]FSEntry, error) {
 	d := Decoder{B: data}
-	if string(d.Take(4)) != "STDR" || d.U16() != 1 {
+	magic, version := string(d.Take(4)), d.U16()
+	if magic != "STDR" || (version != 1 && version != 2) {
 		return nil, ErrFSFormat
 	}
 	count := d.U64()
@@ -424,6 +436,11 @@ func decodeFSDirectory(data []byte) ([]FSEntry, error) {
 	for i := uint64(0); i < count; i++ {
 		x := FSEntry{Name: d.Text()}
 		copy(x.ID[:], d.Take(32))
+		if version == 2 {
+			if kind := FSKind(d.U8()); kind >= FSRegular && kind <= FSSocket {
+				x.Kind = kind
+			}
+		}
 		if !validFSName(x.Name) || x.ID == (ObjectID{}) || (i > 0 && entries[len(entries)-1].Name >= x.Name) {
 			return nil, ErrFSFormat
 		}

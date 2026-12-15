@@ -583,3 +583,21 @@ The isolated `TestKSTQRBlockVirtualMachine` verifies Go/NBD-format interoperabil
 lease exclusion, readonly selection, actual filesystem mount/remount, namespace
 detachment while the filesystem is active, and clean module unload. The test does
 not load the module into the host kernel or touch existing buckets.
+
+### STDR directory type hints
+
+After the STDR magic, little-endian version and count, version 1 records
+contain a length-prefixed name and a 32-byte inode ID. Version 2 appends a
+single STFS kind byte to each record (1 regular, 2 directory, 3 symlink,
+4 FIFO, 5 socket). Zero, unknown bytes and v1 records require inode lookup.
+Upgrade all readers before writing v2 directories. Older clients reject
+version 2. Existing directories need no scan or migration. Changes can leave
+untouched legacy names unknown. Rename and hard link use the actual inode
+kind. Removing a name removes its hint.
+
+KSTQR and FUSE can enumerate the directory snapshot even when a name is
+subsequently unlinked. Lookup, permissions, full stat and WinFsp attribute
+enumeration still resolve metadata. KSTQR derives the displayed inode number
+from the object ID for both stat and getdents. The inode cache compares all
+32 bytes. Run go test ./client -run TestDirectoryTypeHints and the standalone
+TestKSTQRVirtualMachine interoperability test.
