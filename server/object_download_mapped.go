@@ -42,6 +42,14 @@ type borrowedWriteJob struct {
 func (ws *wsSession) directObjectDownload(ctx context.Context, m client.Message, p principal, op *objectMutation, length uint64, condition *volume.Options, runtime client.ID) (bool, int, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
+	// Do not recall a writer on behalf of an already cancelled download.
+	select {
+	case <-ctx.Done():
+		return false, 0, ctx.Err()
+	case <-ws.done:
+		return false, 0, context.Canceled
+	default:
+	}
 	if err := op.bucket.recallWriter(ctx, p, op.object); err != nil {
 		return false, 0, err
 	}

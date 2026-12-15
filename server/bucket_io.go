@@ -34,6 +34,11 @@ func (b *Bucket) copyToChecked(ctx context.Context, p principal, id volume.Objec
 	return info, n, err
 }
 func (b *Bucket) mutate(ctx context.Context, p principal, id volume.ObjectID, opcode uint16, offset, length uint64, src io.Reader, expected []byte, opt volume.Options) (volume.Result, error) {
+	// A metadata preview only borrows data volumes. Reject before staging
+	// payloads, authorizing a deleting bucket or recalling live SHARE grants.
+	if b.server != nil && b.server.metadataPreview {
+		return volume.Result{}, fail(503, "metadata preview cannot mutate user objects")
+	}
 	if src != nil && !localMutationSource(src) && (opcode == 0x0102 || opcode == 0x0103 || opcode == 0x0104 || opcode == 0x0108) {
 		permission := BucketWrite
 		if opcode == 0x0104 {

@@ -54,7 +54,7 @@ type objectSubscriptionRegistry struct {
 	descriptorBytes atomic.Int64
 	snapshotBytes   uint64
 	mutations       map[volume.Key]int
-	writers         map[volume.ID]map[*objectSubscription]struct{}
+	writers         map[volume.ID]map[volume.ObjectID]*objectSubscription
 	cloneSource     *volume.ID
 }
 
@@ -83,7 +83,7 @@ func (r *objectSubscriptionRegistry) removeLocked(sub *objectSubscription) {
 	}
 	if sub.exclusive {
 		bucket := sub.key.Bucket
-		delete(r.writers[bucket], sub)
+		delete(r.writers[bucket], sub.key.Object)
 		if len(r.writers[bucket]) == 0 {
 			delete(r.writers, bucket)
 		}
@@ -139,9 +139,16 @@ func (r *objectSubscriptionRegistry) add(sub *objectSubscription) error {
 	if sub.share && r.mutations[sub.key] != 0 {
 		return fail(503, "mutation in progress")
 	}
-	for other := range r.objects[sub.key] {
-		if other.exclusive || sub.exclusive && other.share {
-			return fail(503, "share conflict")
+	// Ordinary subscriptions are frequent and can share one key. Scanning
+	// all its readers on each registration makes empty watches quadratic.
+	if r.writers[sub.key.Bucket][sub.key.Object] != nil {
+		return fail(503, "share conflict")
+	}
+	if sub.exclusive {
+		for other := range r.objects[sub.key] {
+			if other.share {
+				return fail(503, "share conflict")
+			}
 		}
 	}
 	if old := r.sessions[sub.ws][sub.id]; old != nil {
@@ -164,12 +171,12 @@ func (r *objectSubscriptionRegistry) add(sub *objectSubscription) error {
 	if sub.exclusive {
 		bucket := sub.key.Bucket
 		if r.writers == nil {
-			r.writers = make(map[volume.ID]map[*objectSubscription]struct{})
+			r.writers = make(map[volume.ID]map[volume.ObjectID]*objectSubscription)
 		}
 		if r.writers[bucket] == nil {
-			r.writers[bucket] = make(map[*objectSubscription]struct{})
+			r.writers[bucket] = make(map[volume.ObjectID]*objectSubscription)
 		}
-		r.writers[bucket][sub] = struct{}{}
+		r.writers[bucket][sub.key.Object] = sub
 	}
 	if r.objects[sub.key] == nil {
 		r.objects[sub.key] = map[*objectSubscription]struct{}{}

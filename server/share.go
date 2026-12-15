@@ -68,7 +68,7 @@ func (r *objectSubscriptionRegistry) fenceClone(ctx context.Context, source volu
 	r.mu.Lock()
 	r.cloneSource = &source
 	writers := make([]*objectSubscription, 0, len(r.writers[source]))
-	for sub := range r.writers[source] {
+	for _, sub := range r.writers[source] {
 		r.startRecallLocked(sub)
 		writers = append(writers, sub)
 	}
