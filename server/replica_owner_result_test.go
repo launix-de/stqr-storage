@@ -123,9 +123,13 @@ func TestOwnerResultPutRepairsReplicaAndPreservesRetry(t *testing.T) {
 	// A complete result is sparse: large holes must not be sent or allocated.
 	sparse := volume.ObjectID{18}
 	length := uint64(2 << 40)
-	if _, err = b.Trunc(ctx, actor, sparse, length, opts()); err != nil {
-		t.Fatal(err)
-	}
+	// Local restart readiness does not guarantee that the owner has
+	// reconnected to its required replica. Resume the same pending request.
+	truncOpts := opts()
+	retryReplicaMutation(t, ctx, func() (volume.Result, error) {
+		info, err := b.Trunc(ctx, actor, sparse, length, truncOpts)
+		return volume.Result{Info: info}, err
+	})
 	if _, err = b.PutRange(ctx, actor, sparse, length-4, []byte("tail"), opts()); err != nil {
 		t.Fatal(err)
 	}
