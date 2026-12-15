@@ -29,6 +29,11 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      - name: Use runner-owned temporary directory
+        shell: bash
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: printf 'TMPDIR=%s\n' "$TMPDIR" >> "$GITHUB_ENV"
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: go.mod
@@ -37,7 +42,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          sudo apt-get update
+          sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- update
           sudo apt-get install -y --no-install-recommends acl build-essential busybox-static cpio kmod libsqlite3-dev linux-headers-generic qemu-system-x86 squashfs-tools zstd
           headers=$(find /usr/src -maxdepth 1 -name 'linux-headers-6.8.*-generic' | sort -V | tail -1)
           test -f "$headers/Makefile"

@@ -22,6 +22,9 @@ umask 077
 summarize() {
   if [[ -f $STQR_KERNEL_LOG ]]; then
     grep -aoE 'KSTQR_[A-Z0-9_]+|Kernel panic|BUG:|WARNING:|Oops:|KASAN:|Call Trace:' "$STQR_KERNEL_LOG" > "$logs/$mode.log" || true
+    # Before module load there is no guest connection or user input. Keep
+    # boot warning text to distinguish CPU/firmware messages from driver faults.
+    awk '/kstqr: loading/{exit} /^\[ *[0-9.]+\].*WARNING:/ {print substr($0,1,200)}' "$STQR_KERNEL_LOG" >> "$logs/$mode.log"
     cat "$logs/$mode.log"
   fi
 }
