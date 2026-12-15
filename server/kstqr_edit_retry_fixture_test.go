@@ -15,15 +15,15 @@ import (
 // Inject short outages before or after one independent payload edit. The guest
 // must retry that same REDO request, without starting its append again.
 type kernelEditRetryFault struct {
-	mu                                     sync.Mutex
-	mode                                   string
-	armed, faulted, dropped                bool
-	id                                     client.ID
-	raw                                    []byte
-	retries                                int
-	mismatch                               bool
-	fatalHeld, fatalReleased, fatalTimeout bool
-	fatalRelease                           chan struct{}
+	mu                                        sync.Mutex
+	mode                                      string
+	armed, faulted, dropped                   bool
+	id                                        client.ID
+	raw                                       []byte
+	retries                                   int
+	mismatch, proof, retryHeld, retryReleased bool
+	fatalHeld, fatalReleased, fatalTimeout    bool
+	fatalRelease                              chan struct{}
 }
 
 func (f *kernelEditRetryFault) begin(mode string) {
@@ -35,11 +35,33 @@ func (f *kernelEditRetryFault) begin(mode string) {
 	f.dropped = false
 	f.retries = 0
 	f.mismatch = false
+	f.proof, f.retryHeld, f.retryReleased = false, false, false
 	f.raw = nil
 	f.fatalHeld, f.fatalReleased, f.fatalTimeout = false, false, false
 	if mode == "fatal-caller" {
 		f.fatalRelease = make(chan struct{})
 	}
+}
+
+// A successful lost CAS can return 412 on exact retry. The subsequent
+// durability proof must compare and replace the same original desired bytes.
+func editProof(raw []byte, m client.Message) bool {
+	old, err := client.DecodeMessage(raw)
+	if err != nil || old.Opcode != client.ObjectAccepted || m.Opcode != old.Opcode || len(old.Body) < 82 || len(m.Body) < 82 || !bytes.Equal(old.Body[:82], m.Body[:82]) {
+		return false
+	}
+	image := func(body []byte) ([]byte, []byte, bool) {
+		d := client.Decoder{B: body[82:]}
+		if d.U8() != 1 || d.U64() != 0 {
+			return nil, nil, false
+		}
+		opt := decodeObjectOptions(&d, m.ID)
+		before, after := d.Blob(), d.Blob()
+		return before, after, d.Done() == nil && !opt.CreateOnly && opt.Compare == nil && opt.ExpectedLength != nil && *opt.ExpectedLength == uint64(len(after))
+	}
+	_, want, _ := image(old.Body)
+	before, after, ok := image(m.Body)
+	return ok && len(want) > 0 && bytes.Equal(before, want) && bytes.Equal(after, want)
 }
 func (f *kernelEditRetryFault) request(raw []byte) (reject, disconnect bool) {
 	m, err := client.DecodeMessage(raw)
@@ -62,8 +84,19 @@ func (f *kernelEditRetryFault) request(raw []byte) (reject, disconnect bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.faulted && m.ID == f.id {
+		if !bytes.Equal(raw, f.raw) {
+			if f.mode == "disconnect-after" && f.dropped && f.retries > 0 && editProof(f.raw, m) {
+				f.proof = true
+			} else {
+				f.mismatch = true
+			}
+			return
+		}
 		f.retries++
-		f.mismatch = f.mismatch || !bytes.Equal(raw, f.raw)
+		if (f.mode == "disconnect-before" || f.mode == "disconnect-after") && !f.retryReleased {
+			f.retryHeld = true
+			return true, false
+		}
 		return
 	}
 	if !f.armed {
@@ -113,14 +146,18 @@ func (f *kernelEditRetryFault) holdFatalReply(raw []byte) {
 		f.mu.Unlock()
 	}
 }
-func (f *kernelEditRetryFault) fatalSeen() bool {
+func (f *kernelEditRetryFault) held() bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.mode == "fatal-caller" && f.fatalHeld
+	return f.retryHeld || f.mode == "fatal-caller" && f.fatalHeld
 }
-func (f *kernelEditRetryFault) releaseFatal() error {
+func (f *kernelEditRetryFault) release() error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.retryHeld && !f.retryReleased {
+		f.retryReleased = true
+		return nil
+	}
 	if f.mode != "fatal-caller" || !f.fatalHeld || f.fatalReleased {
 		return fmt.Errorf("fatal caller reply is not held")
 	}
@@ -137,7 +174,7 @@ func (f *kernelEditRetryFault) verify(mode string) error {
 		}
 		return nil
 	}
-	if f.mode != mode || !f.faulted || f.retries < 1 || f.mismatch || mode == "disconnect-after" && !f.dropped {
+	if f.mode != mode || !f.faulted || f.retries < 1 || f.mismatch || mode == "disconnect-after" && (!f.dropped || !f.proof) {
 		return fmt.Errorf("edit outage not recovered: mode=%s fault=%v retries=%d changed=%v dropped=%v", f.mode, f.faulted, f.retries, f.mismatch, f.dropped)
 	}
 	return nil

@@ -297,6 +297,7 @@ static int edit_cas(struct ks_fs *f, struct ks_rpc *rpc, stqr_object_id id,
 	struct buf after = {0};
 	stqr_info info;
 	size_t length;
+	bool prove = false;
 	int err;
 	if (off > SQ_CHUNK || n > SQ_CHUNK - off || before_n > SQ_CHUNK)
 		return -EUCLEAN;
@@ -324,7 +325,11 @@ static int edit_cas(struct ks_fs *f, struct ks_rpc *rpc, stqr_object_id id,
 			 * Let the mount receiver consume the reply, including redirects. */
 			struct ks_async_result result = {.client = rpc->client};
 			init_completion(&result.done);
-			err = stqr_cas_async(rpc->client, id, 1, 0, before, before_n,
+			if (prove)
+				err = stqr_reconcile_cas_async(rpc->client, opt->request_id,
+							       ks_async_completed, &result);
+			else
+				err = stqr_cas_async(rpc->client, id, 1, 0, before, before_n,
 					     after.p, after.n, opt, ks_async_completed, &result);
 			if (err == -EBUSY) {
 				/* Another helper has already submitted this REDO id.
@@ -356,6 +361,15 @@ static int edit_cas(struct ks_fs *f, struct ks_rpc *rpc, stqr_object_id id,
 			err = stqr_cas(rpc->client, id, 1, 0, before, before_n,
 				       after.p, after.n, opt, &info);
 			status = stqr_status(rpc->client);
+		}
+		if (err == -EAGAIN && status == 412 && rpc->receive_started &&
+		    unknown_find(rpc->client, opt->request_id)) {
+			/* The original CAS may already have won. Compare the entire
+			 * desired image and obtain a new accepted mark for fsync. */
+			if (prove)
+				break;
+			prove = true;
+			continue;
 		}
 		if (err == -EAGAIN && status == 412) {
 			void *observed = NULL;

@@ -674,11 +674,23 @@ func (s *Server) dispatch(m client.Message, ws *wsSession, contexts ...context.C
 		d := client.Decoder{B: m.Body}
 		d.U16()
 		d.U16()
-		if d.U64()&capabilityRestartReconciliation != 0 {
+		caps := d.U64()
+		if caps&capabilityRestartReconciliation != 0 {
 			if err := s.retainBufferedReply(ctx, ws, 2*uint64(len(result))+512); err != nil {
 				return s.bufferedResponse(ctx, ws, objectStatus(err), nil, err.Error())
 			}
-			return s.processIdentityResponse(status, result), status
+			var current, drained client.ID
+			if caps&capabilitySocketDrain != 0 && ws != nil && ws.socketID != (client.ID{}) {
+				current = ws.socketID
+				d.Text()
+				if len(d.B) == 16 {
+					drained = d.ID()
+					if s.socketActive(drained) {
+						return s.bufferedResponse(ctx, ws, 503, nil, "previous connection still draining")
+					}
+				}
+			}
+			return s.processIdentityResponse(status, result, current, drained), status
 		}
 	}
 	if m.Opcode == client.StatsGet {
@@ -721,6 +733,9 @@ func (s *Server) execute(m client.Message, ws *wsSession, contexts ...context.Co
 		requestedCapabilities := d.U64()
 
 		d.Text()
+		if requestedCapabilities&(capabilitySocketDrain|capabilityRestartReconciliation) == capabilitySocketDrain|capabilityRestartReconciliation && len(d.B) == 16 {
+			d.ID()
+		}
 		if e := guard(); e != nil {
 			return nil, 0, e
 		}
@@ -757,6 +772,7 @@ func (s *Server) execute(m client.Message, ws *wsSession, contexts ...context.Co
 		// a visibility cut, not durability or ordering across owner sessions.
 		// Consumers must bind both the subscription and reply to that session.
 		caps, membership, revision := client.CapabilityShare|client.CapabilityEncryptedBuckets|client.CapabilityDigestTrailer|client.CapabilityOrderedMutationPush|capabilityRestartReconciliation|capabilityAcceptedStreams|client.CapabilityConnectionSync|client.CapabilityBucketFormat|client.CapabilityPeerTransport|client.CapabilityNodeAdmin|client.CapabilityObjectSubscriptions|client.CapabilityDurability, uint64(1), c.Generation
+		caps |= capabilitySocketDrain
 		if s.control != nil {
 			caps |= client.CapabilityClusterControl
 			s.control.ledger.mu.Lock()
