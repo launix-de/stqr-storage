@@ -8,7 +8,7 @@ LDLIBS += -lcrypto
 SOURCES = src/core.c src/posix.c
 OBJECTS = $(SOURCES:.c=.o)
 all: libstqr.a libstqr.so
-%.o: %.c include/stqr.h src/port.h src/async.c
+%.o: %.c include/stqr.h src/port.h src/async.c src/encrypted.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) -fPIC -c $< -o $@
 libstqr.a: $(OBJECTS)
 	$(AR) rcs $@ $^
@@ -22,26 +22,26 @@ clean:
 	rm -f $(OBJECTS) libstqr.a libstqr.so tests/integration tests/fslog_protocol tests/digest_trailer tests/async_state tests/fence_retry tests/append_replay
 .PHONY: all check clean check-fslog
 
-tests/fslog_protocol: tests/fslog_protocol.c src/core.c src/async.c src/posix.c include/stqr.h
+tests/fslog_protocol: tests/fslog_protocol.c src/core.c src/async.c src/encrypted.c src/posix.c include/stqr.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) -o $@ tests/fslog_protocol.c src/posix.c $(LDLIBS)
 
 check-fslog: tests/fslog_protocol
 	./tests/fslog_protocol
 
-tests/digest_trailer: tests/digest_trailer.c src/core.c src/async.c src/posix.c include/stqr.h
+tests/digest_trailer: tests/digest_trailer.c src/core.c src/async.c src/encrypted.c src/posix.c include/stqr.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) -o $@ tests/digest_trailer.c src/posix.c $(LDLIBS)
 
 check-trailer: tests/digest_trailer
 	./tests/digest_trailer
 .PHONY: check-trailer
 
-tests/async_state: tests/async_state.c src/core.c src/async.c src/posix.c include/stqr.h
+tests/async_state: tests/async_state.c src/core.c src/async.c src/encrypted.c src/posix.c include/stqr.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) -o $@ tests/async_state.c src/posix.c $(LDLIBS)
 
 check-async: tests/async_state
 	./tests/async_state
 .PHONY: check-async
-tests/fence_retry: tests/fence_retry.c tests/async_state.c src/core.c src/async.c src/posix.c include/stqr.h
+tests/fence_retry: tests/fence_retry.c tests/async_state.c src/core.c src/async.c src/encrypted.c src/posix.c include/stqr.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) -o $@ tests/fence_retry.c src/posix.c $(LDLIBS)
 check-fence-retry: tests/fence_retry
 	./tests/fence_retry
@@ -51,7 +51,7 @@ tests/encrypted_crypto: tests/encrypted_crypto.c src/encrypted.c src/posix.c src
 check-encrypted: tests/encrypted_crypto
 	./tests/encrypted_crypto
 .PHONY: check-encrypted
-tests/append_replay: tests/append_replay.c src/core.c src/async.c src/posix.c include/stqr.h
+tests/append_replay: tests/append_replay.c src/core.c src/async.c src/encrypted.c src/posix.c include/stqr.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) -o $@ tests/append_replay.c src/posix.c $(LDLIBS)
 check-append-replay: tests/append_replay
 	./tests/append_replay

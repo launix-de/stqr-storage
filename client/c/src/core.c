@@ -1498,24 +1498,25 @@ static int get(stqr_client *c, stqr_object_id id, int ranged, stqr_u64 offset, s
     if(c->encrypted&&!c->crypto_internal){
         void *wire=NULL;size_t wire_length=0,plain_length=0;
         stqr_u8 *plain=NULL;
+        struct sq_read_window w = sq_plan_range(offset,length);
         c->crypto_internal=1;
-        err=get(c,id,0,0,0,&wire,&wire_length,info);
+        err=get(c,id,ranged,w.start,w.size,&wire,&wire_length,info);
+        /* Raw ranges past EOF return 400. The encrypted API clips to EOF. */
+        if(ranged && w.start && err == -EINVAL && c->status == 400) {
+            w = sq_plan_range(0,0);
+            err=get(c,id,1,w.start,w.size,&wire,&wire_length,info);
+        }
         c->crypto_internal=0;
         if(err)return err;
-        err=sq_decrypt_value(&c->crypto,id.bytes,wire,wire_length,
-                             &plain,&plain_length);
+        if(ranged) {
+            err=sq_open_window(&c->crypto,id.bytes,w,offset,length,wire,wire_length,
+                               info,data,actual);
+        } else {
+            err=sq_decrypt_value(&c->crypto,id.bytes,wire,wire_length,&plain,&plain_length);
+            if(!err){info->length=plain_length;*data=plain;*actual=plain_length;}
+        }
         sq_free(wire);
-        if(err)return err;
-        info->length=plain_length;
-        if(!ranged){*data=plain;*actual=plain_length;return 0;}
-        if(offset>=plain_length){sq_secret_free(plain,plain_length);return 0;}
-        size_t n=plain_length-(size_t)offset;
-        if(n>length)n=(size_t)length;
-        void *part=sq_alloc(n);
-        if(!part){sq_secret_free(plain,plain_length);return -ENOMEM;}
-        memcpy(part,plain+(size_t)offset,n);
-        sq_secret_free(plain,plain_length);
-        *data=part;*actual=n;return 0;
+        return err;
     }
     reference(c, &body, id);
     if (ranged) { number(&body, offset, 8); number(&body, length, 8); }
