@@ -12,7 +12,7 @@ import (
 
 // Chunk boundaries are part of the existing snapshot digest wire contract.
 // Callers precharge the bounded scratch and encoded message copies before use.
-func walkRangePin(ctx context.Context, pin *volume.PinnedRead, yield func(uint64, []byte) error) error {
+func (s *Server) walkRangePin(ctx context.Context, v *volume.Volume, pin *volume.PinnedRead, yield func(uint64, []byte) error) error {
 	buffer := make([]byte, 1<<20)
 	for _, extent := range pin.Extents() {
 		if extent.Zero {
@@ -23,7 +23,12 @@ func walkRangePin(ctx context.Context, pin *volume.PinnedRead, yield func(uint64
 				return err
 			}
 			length := min(left, uint64(len(buffer)))
+			end, err := s.beginTransferIO(ctx, v)
+			if err != nil {
+				return err
+			}
 			n, err := pin.ReadAt(buffer[:int(length)], int64(offset))
+			end()
 			if err != nil && err != io.EOF {
 				return err
 			}
@@ -40,14 +45,14 @@ func walkRangePin(ctx context.Context, pin *volume.PinnedRead, yield func(uint64
 	return nil
 }
 
-func rangePinnedDigest(ctx context.Context, key volume.Key, info volume.Info, pin *volume.PinnedRead) ([32]byte, error) {
+func (s *Server) rangePinnedDigest(ctx context.Context, v *volume.Volume, key volume.Key, info volume.Info, pin *volume.PinnedRead) ([32]byte, error) {
 	header := client.Encoder{}
 	encodeRangeInfo(&header, key, info)
 	hash := sha256.New()
 	hash.Write(header.B)
 	var sum [32]byte
 	if pin != nil {
-		if err := walkRangePin(ctx, pin, func(offset uint64, data []byte) error {
+		if err := s.walkRangePin(ctx, v, pin, func(offset uint64, data []byte) error {
 			chunk := client.Encoder{}
 			chunk.U64(offset)
 			chunk.Blob(data)
