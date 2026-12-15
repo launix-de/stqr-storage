@@ -255,3 +255,41 @@ func TestFilesystemMutableConcurrentMounts(t *testing.T) {
 		t.Fatal("parallel append lost or duplicated data")
 	}
 }
+
+func TestFilesystemDelayedIndexRedo(t *testing.T) {
+	ctx := context.Background()
+	f, _ := newTestFS(t)
+	id, block := newFSID(), newFSID()
+	page := func(length uint64) []byte {
+		return encodeFSIndex([]fsSegment{{id: block, length: length}})
+	}
+	if _, err := f.store.CAS(ctx, id, 0, nil, page(64), CASOptions{Scope: CASObject, MutationOptions: MutationOptions{Absent: true}}); err != nil {
+		t.Fatal(err)
+	}
+	var node fsNode
+	if err := f.stageBlock(ctx, &node, id, 0, page(128), true); err != nil {
+		t.Fatal(err)
+	}
+	if len(node.edits) != 1 {
+		t.Fatal("expected one staged index update")
+	}
+	// A second helper publishes the update and further appends advance the
+	// length until the low byte matches the paused helper's original page.
+	tx := newFSID()
+	for i := 0; i < 2; i++ {
+		if err := f.applyFSWrite(ctx, tx, 0, node.edits[0]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := f.store.CAS(ctx, id, 0, page(128), page(320), CASOptions{Scope: CASObject}); err != nil {
+		t.Fatal(err)
+	}
+	err := f.applyFSWrite(ctx, tx, 0, node.edits[0])
+	got, _, readErr := f.store.Get(ctx, id)
+	if readErr != nil || !bytes.Equal(got, page(320)) {
+		t.Fatalf("delayed redo changed newer index: %x, read error %v", got, readErr)
+	}
+	if !errors.Is(err, ErrPrecondition) {
+		t.Fatalf("delayed redo: %v", err)
+	}
+}
