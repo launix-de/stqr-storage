@@ -421,7 +421,6 @@ func (s *Server) RemoveVolume(id, vid string) (Operation, error) {
 		return s.finishOperation(op, fail(409, "volume is already draining"))
 	}
 	inventory := s.lockInventoryPublication()
-	defer inventory.Close()
 	for i := range c.Volumes {
 		if c.Volumes[i].ID == vid {
 			c.Volumes[i].State = "draining"
@@ -430,10 +429,12 @@ func (s *Server) RemoveVolume(id, vid string) (Operation, error) {
 	}
 	c.Generation++
 	if e = saveConfig(s.configPath, c); e != nil {
+		inventory.Close()
 		return s.finishOperation(op, e)
 	}
 	if s.controller == nil {
 		if e = m.store.SetState(volume.Draining); e != nil {
+			inventory.Close()
 			return s.finishOperation(op, e)
 		}
 	}
@@ -442,6 +443,9 @@ func (s *Server) RemoveVolume(id, vid string) (Operation, error) {
 	m.config.State = "draining"
 	m.config.OperationID = id
 	s.mu.Unlock()
+	// The admin journal key can alias the inventory stripe. Release it
+	// before saving the operation, including on the error paths above.
+	inventory.Close()
 	op.VolumeID = vid
 	op.State = "running"
 	op.Detail = "Volume wird kooperativ geleert"
