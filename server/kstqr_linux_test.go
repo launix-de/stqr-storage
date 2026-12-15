@@ -38,7 +38,7 @@ func TestKSTQRVirtualMachine(t *testing.T) {
 	// Focused scripts replace the same init section; combining them cannot
 	// represent a valid test and must fail before starting a guest.
 	selectedMode := ""
-	for _, mode := range []string{"ENCRYPTED", "EDIT_RETRY", "PLAIN_BIND", "CACHE_NEGATIVE", "POSTRESTART_PIN", "ASYNC_UNPIN", "SHARED_PINS", "CACHE_REOPEN", "DIRECTORY_CACHE", "BENCHMARK", "WRITE_BENCHMARK", "READ_WINDOW", "LOOP", "RESTART_ONLY", "OVERLAY", "OVERLAY_PROOF", "OUTAGE", "CACHE_RETENTION", "REFERENCE_LIMIT"} {
+	for _, mode := range []string{"DAMAGED", "ENCRYPTED", "EDIT_RETRY", "PLAIN_BIND", "CACHE_NEGATIVE", "POSTRESTART_PIN", "ASYNC_UNPIN", "SHARED_PINS", "CACHE_REOPEN", "DIRECTORY_CACHE", "BENCHMARK", "WRITE_BENCHMARK", "READ_WINDOW", "LOOP", "RESTART_ONLY", "OVERLAY", "OVERLAY_PROOF", "OUTAGE", "CACHE_RETENTION", "REFERENCE_LIMIT"} {
 		if os.Getenv("STQR_KERNEL_"+mode) == "1" {
 			if selectedMode != "" {
 				t.Fatalf("incompatible kernel fixture modes %s and %s; run them separately", selectedMode, mode)
@@ -1042,6 +1042,51 @@ func TestKSTQRVirtualMachine(t *testing.T) {
 		t.Fatal(err)
 	}
 	u, _ := url.Parse(host.URL)
+	var damaged map[client.ObjectID][]byte
+	if selectedMode == "DAMAGED" {
+		run("cc", "-static", "-Wall", "-Wextra", "-Werror", "-O2", "-o", filepath.Join(initrdRoot, "damaged"), filepath.Join(root, "tests/damaged.c"))
+		damaged = make(map[client.ObjectID][]byte)
+		for _, name := range []string{"broken-inode", "broken-directory", "broken-index"} {
+			entry, e := fs.Create(ctx, client.FilesystemRootID(), name, 0755, 0, 0, name == "broken-directory")
+			if e != nil {
+				t.Fatal(e)
+			}
+			if name == "broken-index" {
+				if _, e = fs.WriteAt(ctx, entry.ID, bytes.Repeat([]byte{7}, 8192), 0); e != nil {
+					t.Fatal(e)
+				}
+			}
+			raw, _, e := conn.Get(ctx, entry.ID)
+			if e != nil || len(raw) < 36 || string(raw[:4]) != "STFS" {
+				t.Fatal("invalid source inode", name, e)
+			}
+			switch name {
+			case "broken-inode":
+				damaged[entry.ID] = raw[:8]
+			case "broken-directory":
+				// Claim an entry in an empty inline STDR directory.
+				offset := bytes.Index(raw, []byte("STDR"))
+				if offset < 0 || offset+14 > len(raw) {
+					t.Fatal("expected inline directory")
+				}
+				raw[offset+6] = 1
+				damaged[entry.ID] = raw
+			case "broken-index":
+				// The first non-inline layout stores depth then a 32-byte root ID.
+				if raw[35] != 1 || len(raw) < 69 {
+					t.Fatal("expected indexed file")
+				}
+				var index client.ObjectID
+				copy(index[:], raw[37:69])
+				damaged[index] = []byte("truncated")
+			}
+		}
+		for id, data := range damaged {
+			if _, e := conn.Put(ctx, id, data, client.PutOptions{RequestID: client.NewRequestID()}); e != nil {
+				t.Fatal(e)
+			}
+		}
+	}
 	endpoint := "http://10.0.2.2:" + u.Port()
 	init := strings.NewReplacer("@@URL@@", endpoint, "@@BUCKET@@", client.ID(b.ID()).String(), "@@EMPTY@@", client.ID(empty.ID()).String(), "@@CORRUPT@@", client.ID(corrupt.ID()).String()).Replace(`#!/bin/sh
 set -eu
@@ -1180,6 +1225,16 @@ rmmod kstqr
 		init = init[:begin] + script + init[end:]
 	}
 
+	if selectedMode == "DAMAGED" {
+		// Keep the existing invalid-root mount probes, then use a disposable
+		// writable mount to detect any unintended repair.
+		begin := strings.Index(init, "if /mount.kstqr --uri "+endpoint+" --bucket "+client.ID(b.ID()).String()+" --credentials /insecure-credentials")
+		end := strings.Index(init, "if dmesg |")
+		if begin < 0 || end <= begin {
+			t.Fatal("missing damaged fixture insertion point")
+		}
+		init = init[:begin] + "/mount.kstqr --uri " + endpoint + " --bucket " + client.ID(b.ID()).String() + " --credentials /credentials /mnt\n/damaged\numount /mnt\nrmmod kstqr\n" + init[end:]
+	}
 	if os.Getenv("STQR_KERNEL_DIRECTORY_CACHE") == "1" {
 		begin := strings.Index(init, "for attempt in 1 2 3 4; do")
 		end := strings.Index(init, "if dmesg |")
@@ -1899,6 +1954,18 @@ poweroff -f
 	}
 	if err != nil || !strings.Contains(string(output), "KSTQR_VM_PASS") || strings.Contains(string(output), "KSTQR_VM_FAIL") {
 		t.Fatalf("kernel VM: %v\n%s", err, output)
+	}
+	if selectedMode == "DAMAGED" {
+		if !bytes.Contains(output, []byte("KSTQR_DAMAGED_METADATA_PASS")) {
+			t.Fatal("missing damaged metadata probe")
+		}
+		for id, expected := range damaged {
+			actual, _, e := conn.Get(ctx, id)
+			if e != nil || !bytes.Equal(actual, expected) {
+				t.Fatalf("damaged object %x changed: %v", id, e)
+			}
+		}
+		return
 	}
 	if selectedMode == "ENCRYPTED" {
 		conn, e := client.Dial(ctx, host.URL, user.Name, "bucket-test-password", encryptedID, "fs")
