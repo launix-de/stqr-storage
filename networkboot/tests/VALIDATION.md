@@ -168,3 +168,28 @@ Expect `PAM_GUEST_OK`. Each run checks rejection of an incorrect password,
 two concurrent sessions, file access as the authenticated UID after one
 session closes, and the final close. Local homes unmount on last close.
 PXE homes remain mounted for the lifetime of the guest.
+
+## Firefox Snap after GDM login
+
+Use an isolated PXE test service and a fresh disposable root per run. Prepare
+two disposable PAM accounts with fresh home buckets, one plain and one encrypted.
+Verify encryption and record both bucket IDs during provisioning. The driver
+exposes the bucket ID, not encryption state. Use an Ubuntu fixture containing
+Firefox Snap with geckodriver, Python 3 and a test user with journal read access.
+Stage firefox_guest.py in the fixture under /opt/stqr-tests before boot.
+
+Boot with ./networkboot/test-boot against that service. Log in through GDM
+and run the matching command in a graphical terminal as the test user.
+Replace each variable with its provisioned 32-character lowercase hex ID.
+Shut down the guest and repeat with a fresh boot for the second account.
+
+    python3 /opt/stqr-tests/firefox_guest.py plain "$PLAIN_HOME_ID"
+    python3 /opt/stqr-tests/firefox_guest.py encrypted "$ENCRYPTED_HOME_ID"
+
+Keep both JSON reports. Each launch has a 120-second default deadline.
+Times measure WebDriver readiness through screenshot capture. Cold refers
+to a new profile, warm to reopening it after a WebDriver quit and process exit.
+The probe uses a loopback page and deletes its own temporary profile. A null
+journal result means incomplete diagnostics and fails the run. Preserve the
+guest serial log as well in case a panic prevents JSON output. Discard both
+accounts and test buckets after the runs.
