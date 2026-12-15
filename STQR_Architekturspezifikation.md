@@ -1825,7 +1825,7 @@ Storage-Vertrag; sie ändern keine gemeinsame PG und erzeugen keine Overrides.
 |---|---|---|
 | 0x2031 | PLACEMENT_GROUP_SET / Q, Schema 2 | `schema:u16=2,group:ID,expected_revision:u64,name:Text,settings:Blob(JSON PlacementMask)` => Admin-ACK; die Versionsnummer der neuen PG-Version vergibt der Server |
 | 0x2033 | BUCKET_SET_PLACEMENT_GROUP / Q, Schema 2 | `schema:u16=2,bucket:ID,expected_policy_version:u64,group:Opt(ID),limits:BucketLimitsWire` => Admin-ACK; fehlende PG bedeutet Standard-PG |
-| 0x2034 | BUCKET_CREATE_IN_GROUP / Q | `schema:u16=1,bucket:ID,name:Text,group:ID,limits:BucketLimitsWire` => Admin-ACK |
+| 0x2034 | BUCKET_CREATE_IN_GROUP / Q | `schema:u16=1,bucket:ID,name:Text,group:ID,limits:BucketLimitsWire[,encrypted:Bool[,packedOwnerKey:Text]]` => Admin-ACK. Encrypted prefix creation requires a sealed key for the authenticated owner. Other creates omit packedOwnerKey. |
 | 0x2035 | BUCKET_GROUP_CAPACITY / Q | `schema:u16=1,group:ID,bucket:ID,strategy:u8,profile:u8,overhead:u32`; Schema 2 ergänzt `accounting:u8` am Ende => Kontingentvorschau unter der Ziel-PG-Maske; Klasse aus der PG, Null-Bucket-ID für Neuanlage |
 | 0x2036 | VOLUME_ADD_WITH_GROUPS / Q, node-lokal | bisheriger VOLUME_ADD-Body, danach `schema:u16=1,groups:Vec(ID)` => Admin-ACK; persistente Placement-Sperre bis zur Aufnahme in die gewählten Listen |
 | 0x2037 | VOLUME_PLACEMENT_RELEASE / Q, node-lokal | `volume:ID` => Admin-ACK nach Prüfung der Listenergänzungen; unvollständige Blacklist-Änderungen liefern 409 |

@@ -10,7 +10,7 @@ import (
 )
 
 // userHome is a filesystem login policy in the boot client, not a server op.
-func userHome(ctx context.Context, c config, name string) (map[string]string, error) {
+func userHome(ctx context.Context, c config, name string, encrypted bool) (map[string]string, error) {
 	if name != c.Username {
 		return nil, errors.New("home login must match the credential account")
 	}
@@ -23,12 +23,17 @@ func userHome(ctx context.Context, c config, name string) (map[string]string, er
 	}
 	bucketName := account.Name + "-home"
 	bucket, err := client.InspectBucket(ctx, c.URI, c.Username, c.Password, bucketName, "fs")
-	if err != nil {
+	creating := err != nil
+	if creating {
 		var status *client.StatusError
 		if !errors.As(err, &status) || status.Status != http.StatusNotFound {
 			return nil, err
 		}
-		_, createErr := client.CreatePrefixBucket(ctx, c.URI, c.Username, c.Password, bucketName)
+		create := client.CreatePrefixBucket
+		if encrypted {
+			create = client.CreateEncryptedPrefixBucket
+		}
+		_, createErr := create(ctx, c.URI, c.Username, c.Password, bucketName)
 		bucket, err = client.InspectBucket(ctx, c.URI, c.Username, c.Password, bucketName, "fs")
 		if err != nil {
 			return nil, errors.Join(createErr, err)
@@ -44,6 +49,10 @@ func userHome(ctx context.Context, c config, name string) (map[string]string, er
 	defer conn.Close()
 	if conn.BucketID() != bucket.ID {
 		return nil, errors.New("home bucket identity changed during login")
+	}
+	// A concurrent creator may have won the name after our initial 404.
+	if creating && encrypted && !conn.Encrypted() {
+		return nil, errors.New("new home bucket is not encrypted")
 	}
 	access, err := conn.BucketAccess(ctx)
 	if err != nil {

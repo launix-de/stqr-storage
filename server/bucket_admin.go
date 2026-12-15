@@ -278,6 +278,16 @@ func (s *Server) executeBuckets(m client.Message, p principal) ([]byte, int, err
 		if len(d.B) > 0 {
 			createEncrypted = d.Bool()
 		}
+		var ownerKey string
+		if len(d.B) > 0 {
+			if !createEncrypted || m.Opcode != client.BucketCreateInGroup || p.isAdmin() {
+				return nil, 0, ErrBucketInvalid
+			}
+			ownerKey = d.Text()
+			if !validPackedBucketKey(ownerKey) {
+				return nil, 0, ErrBucketInvalid
+			}
+		}
 		target = id
 		if d.Done() != nil || state != BucketActive {
 			return nil, 0, ErrBucketInvalid
@@ -302,11 +312,11 @@ func (s *Server) executeBuckets(m client.Message, p principal) ([]byte, int, err
 			}
 		}
 		if creator.Role != "ADMIN" {
-			if createEncrypted {
+			if createEncrypted && ownerKey == "" {
 				return nil, 0, fail(400, "encrypted bucket creation requires a first client-side key grant")
 			}
 			description.PrefixOwnerID = creator.ID
-			description.Grants = []BucketGrant{{UserID: creator.ID, Permissions: BucketAllPermissions}}
+			description.Grants = []BucketGrant{{UserID: creator.ID, Permissions: BucketAllPermissions, PackedKey: ownerKey}}
 		}
 		// A metadata draft carries the actual creator's ALL-member admission
 		// proof; an isolated preview cannot certify a cluster by itself.

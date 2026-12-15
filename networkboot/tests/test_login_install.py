@@ -40,6 +40,12 @@ class LoginInstall(unittest.TestCase):
             self.assertEqual((root / 'etc/gdm3/custom.conf').read_text(),
                              '[daemon]\nInitialSetupEnable=false\n\n[security]\n')
 
+            installer.install(root, dict(plan, encrypted=True), '192.0.2.1')
+            for path in ('etc/security/stqr-home.json', 'usr/lib/stqr-networkboot/home-template.json'):
+                self.assertIs(json.loads((root / path).read_text())['encrypted'], True)
+            with self.assertRaises(ValueError):
+                installer.install(root, dict(plan, encrypted="true"))
+
     def test_rejects_old_enumerated_plan(self):
         with tempfile.TemporaryDirectory() as temporary:
             with self.assertRaisesRegex(ValueError, 'credential-free'):

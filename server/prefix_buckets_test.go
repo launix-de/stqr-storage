@@ -156,3 +156,24 @@ func TestPrefixBucketSDKAndQuotaPermissions(t *testing.T) {
 		t.Fatal("ordinary user read quota administration")
 	}
 }
+
+func TestEncryptedPrefixRequiresSealedOwnerGrant(t *testing.T) {
+	s := testServer(t)
+	addTestVolume(t, s, "prefix-data", "hdd", 16<<20)
+	alice := prefixTestUser(t, s, "alice", -1)
+	for _, tc := range []struct {
+		encrypted bool
+		key       string
+	}{{true, ""}, {true, "invalid"}, {false, "invalid"}} {
+		m := prefixCreateRequest("alice-invalid")
+		e := client.Encoder{}
+		e.Bool(tc.encrypted)
+		if tc.key != "" {
+			e.Text(tc.key)
+		}
+		m.Body = append(m.Body, e.B...)
+		if _, status := s.dispatchAs(m, nil, alice); status != 400 {
+			t.Fatalf("invalid owner grant returned %d", status)
+		}
+	}
+}

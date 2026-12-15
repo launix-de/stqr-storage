@@ -354,6 +354,12 @@ def mounted(path):
             return True
     return False
 
+def home_options(config):
+    encrypted = config.get('encrypted', False)
+    if not isinstance(encrypted, bool):
+        raise ValueError('encrypted must be a boolean')
+    return ['--encrypted'] if encrypted else []
+
 def cache_limit(config):
     size = config.get('cache_tmpfs_mib', 512)
     if type(size) is not int or not 0 <= size <= 1048576:
@@ -430,7 +436,7 @@ an argument. check validates an account; open mounts its personal home; close
 handles a session-close event; expire-cache removes old login cache entries.
 
 Configuration: /etc/security/stqr-home.json, installed by prepare-system,
-contains a node address and optional sudo and cache_tmpfs_mib settings, for example:
+contains a node address and optional sudo, encrypted and cache_tmpfs_mib settings, for example:
   {"uri":"http://127.0.0.1:7419","sudo":true}
 It is separate from the gateway's private STQR credentials file. Requires the
 installed stqr-bootctl and mount.kstqr helpers and a reachable STQR node.
@@ -458,9 +464,10 @@ installed stqr-bootctl and mount.kstqr helpers and a reachable STQR node.
     if not stat.S_ISDIR(parent.st_mode) or parent.st_uid != 0 or parent.st_mode & 0o022:
         p.error('/home must be a root-owned directory, not writable by other users')
     config = trusted(CONFIG)
-    if not isinstance(config, dict) or set(config) - {'uri', 'sudo', 'cache_tmpfs_mib'} or 'uri' not in config or not isinstance(config['uri'], str):
-        p.error('configuration must contain the STQR node URI and optional sudo and cache_tmpfs_mib settings')
+    if not isinstance(config, dict) or set(config) - {'uri', 'sudo', 'encrypted', 'cache_tmpfs_mib'} or 'uri' not in config or not isinstance(config['uri'], str):
+        p.error('configuration must contain the STQR node URI and optional sudo, encrypted and cache_tmpfs_mib settings')
     try:
+        options = home_options(config)
         size = cache_limit(config)
         sudo = sudo_allowed(config.get('sudo', False), args.username)
     except ValueError as error:
@@ -516,7 +523,7 @@ installed stqr-bootctl and mount.kstqr helpers and a reachable STQR node.
         fd = os.open(cfg, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, 'w') as f:
             json.dump({'uri': uri, 'username': args.username, 'password': password}, f)
-        result = subprocess.run([str(ctl), '--config', str(cfg), 'user-home', args.username],
+        result = subprocess.run([str(ctl), '--config', str(cfg), *options, 'user-home', args.username],
                                 check=True, capture_output=True, text=True)
         info = json.loads(result.stdout)
         if info.get('name') != args.username or not re.fullmatch('[0-9a-f]{32}', info.get('id', '')) or not re.fullmatch('[0-9a-f]{32}', info.get('bucket', '')):
