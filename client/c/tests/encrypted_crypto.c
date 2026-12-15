@@ -84,6 +84,27 @@ int main(void)
     assert(sq_decrypt_value(&crypto,clear,wire,wire_length,
                             &opened,&opened_length)==0);
     assert(opened_length==SQ_PLAIN_BLOCK+17 && !memcmp(opened,large,opened_length));
+    {
+        struct sq_read_window w = sq_plan_range(SQ_PLAIN_BLOCK+3, 42);
+        stqr_info info = {.length=wire_length};
+        size_t n = 0, tail = wire_length-SQ_CIPHER_BLOCK;
+        void *part = NULL;
+        assert(w.start == SQ_CIPHER_BLOCK && w.size == SQ_CIPHER_BLOCK);
+        assert(sq_plan_range(4095,2).size == 2*SQ_CIPHER_BLOCK);
+        assert(sq_plan_range(255*4096,4096).size == SQ_CIPHER_BLOCK);
+        assert(sq_open_window(&crypto,clear,w,4099,42,wire+w.start,tail-1,
+                              &info,&part,&n) == -EPROTO);
+        wire[wire_length-1]^=1;
+        assert(sq_open_window(&crypto,clear,w,4099,42,wire+w.start,tail,
+                              &info,&part,&n) == -EBADMSG);
+        assert(!part && !n);
+        wire[wire_length-1]^=1;
+        info.length=wire_length;
+        assert(!sq_open_window(&crypto,clear,w,4099,42,wire+w.start,tail,
+                               &info,&part,&n));
+        assert(info.length==SQ_PLAIN_BLOCK+17 && n==14 && !memcmp(part,large+4099,n));
+        sq_secret_free(part,n);
+    }
     sq_secret_free(large,SQ_PLAIN_BLOCK+17);
     sq_secret_free(opened,opened_length);
     sq_secret_free(wire,wire_length);

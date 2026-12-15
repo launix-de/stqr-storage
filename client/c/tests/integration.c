@@ -26,12 +26,14 @@ static void *wait_fence(void *arg) {
 }
 struct async_result {
     unsigned done;
+    stqr_u64 object_length;
     int error,status;
     void *data;
     size_t size;
 };
 static void async_completed(void *arg,int error,int status,void *data,size_t size,const stqr_info *info) {
-    struct async_result *result=arg;(void)info;
+    struct async_result *result=arg;
+    if(info) result->object_length=info->length;
     result->done++;result->error=error;result->status=status;
     result->data=data;result->size=size;
 }
@@ -106,6 +108,29 @@ int main(void) {
         CHECK(!stqr_get(c,id,&data,&n,&info));
         CHECK(n == sizeof(payload) && !memcmp(data,payload,n));
         stqr_free(data); data = NULL;
+        {
+            static const stqr_u64 ranges[][2] = {
+                {4096,4096}, {4095,3}, {65530,80}, {65536,4096},
+                {65536+73,1}, {65536+74,1}, {131072,1}, {5000,0},
+                {~(stqr_u64)0-1,1}, {1,~(stqr_u64)0-1}
+            };
+            for(size_t i=0;i<sizeof(ranges)/sizeof(ranges[0]);i++){
+                stqr_u64 off=ranges[i][0],len=ranges[i][1];
+                size_t want=off<sizeof(payload)?sizeof(payload)-off:0;
+                struct async_result result={0};
+                if(want>len)want=len;
+                CHECK(!stqr_get_range(c,id,off,len,&data,&n,&info));
+                CHECK(info.length==sizeof(payload) && n==want);
+                CHECK(!n || !memcmp(data,payload+off,n));
+                stqr_free(data);data=NULL;
+                CHECK(!stqr_get_range_async(c,id,off,len,async_completed,&result));
+                async_wait(c,&result,1);
+                CHECK(!result.error && result.done==1 && result.size==want);
+                CHECK(result.object_length==sizeof(payload));
+                CHECK(!want || !memcmp(result.data,payload+off,want));
+                stqr_free(result.data);
+            }
+        }
         {
             unsigned char aligned[4096];memset(aligned,0x5c,sizeof(aligned));
             o=fresh();o.has_length=1;o.length=sizeof(payload);
@@ -224,6 +249,9 @@ int main(void) {
         CHECK(offset == 65539 && info.length == 65543);
         o = fresh();CHECK(!stqr_trunc(c,id,65536,&o,&info));
         CHECK(info.length == 65536);
+        CHECK(!stqr_get_range(c,id,65536,1,&data,&n,&info));
+        CHECK(!n && info.length==65536);
+        stqr_free(data);data=NULL;
         CHECK(!stqr_get_range(c,id,65530,6,&data,&n,&info));
         CHECK(n == 6 && !memcmp(data,payload + 65530,n));stqr_free(data);data=NULL;
         {
@@ -267,6 +295,18 @@ int main(void) {
             }
             o = fresh();CHECK(!stqr_delete(c,large_id,&o));
             free(large);free(old);free(next);
+        }
+        {
+            struct async_result result={0};
+            o=fresh();
+            CHECK(!stqr_put(c,id,NULL,0,&o,&info));
+            CHECK(!stqr_get_range(c,id,0,1,&data,&n,&info));
+            CHECK(!n && !info.length);
+            stqr_free(data);data=NULL;
+            CHECK(!stqr_get_range_async(c,id,0,1,async_completed,&result));
+            async_wait(c,&result,1);
+            CHECK(!result.error && !result.size && !result.object_length);
+            stqr_free(result.data);
         }
         o = fresh(); { int err = stqr_delete(c,id,&o); if (err) fprintf(stderr,"encrypted DELETE: error %d HTTP %d\n",err,stqr_status(c)); CHECK(!err); }
         CHECK(stqr_get(c,id,&data,&n,&info) == -ENOENT);
