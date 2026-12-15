@@ -25,7 +25,10 @@
 #define inode_state_read_once(inode) READ_ONCE((inode)->i_state)
 #endif
 #include <linux/xattr.h>
+#include "adaptive.h"
 #include <net/net_namespace.h>
+#define KS_READ_BYTES (1U << 20)
+#define KS_READ_FOLIOS (KS_READ_BYTES / PAGE_SIZE)
 #define KS_MAGIC 0x53545152
 struct ks_context {
 	char *url, *username, *password;
@@ -34,7 +37,7 @@ struct ks_context {
 	char *whitelist, *device;
 	struct file *boot_lifetime;
 	unsigned timeout, cache_bytes;
-	bool create, readonly, bd, log_format;
+	bool create, readonly, bd, log_format, cache_fixed;
 };
 static const struct inode_operations ks_dir_ops, ks_file_ops, ks_symlink_ops;
 static const struct xattr_handler *const ks_xattrs[];
@@ -820,17 +823,42 @@ static int ks_revalidate_cache(struct file *file)
 	return err;
 }
 
+/* Sample once per quarter second, including on mounts with caching disabled.
+ * Concurrent samplers are harmless. Never walk VM zones for each page hit. */
+static bool ks_read_pressure(struct file *file)
+{
+	struct ks_fs *f = file_inode(file)->i_sb->s_fs_info;
+	unsigned long now = jiffies, check = READ_ONCE(f->pressure_check);
+
+	if (!check || time_after_eq(now, check)) {
+		WRITE_ONCE(f->read_pressure, si_mem_available() < (long)(totalram_pages() / 8));
+		WRITE_ONCE(f->pressure_check, now + HZ / 4);
+	}
+	return READ_ONCE(f->read_pressure);
+}
+
 static ssize_t ks_read_iter(struct kiocb *iocb, struct iov_iter *to)
 {
+	struct file *file = iocb->ki_filp;
+	struct file_ra_state *ra = &file->f_ra;
+	unsigned limit;
 	int err;
+
 	if (iocb->ki_flags & IOCB_NOWAIT)
 		return -EAGAIN;
 	if (iocb->ki_flags & IOCB_DIRECT)
 		return -EOPNOTSUPP;
 	if (!iov_iter_count(to))
 		return 0;
-	err = ks_revalidate_cache(iocb->ki_filp);
-	return err ? err : generic_file_read_iter(iocb, to);
+	err = ks_revalidate_cache(file);
+	if (err)
+		return err;
+	/* Preserve explicit fadvise overrides and the VM's sequential ramp. */
+	limit = ks_read_pressure(file) ? (64U << 10) / PAGE_SIZE : KS_READ_FOLIOS;
+	if (!(file->f_mode & FMODE_RANDOM) && READ_ONCE(ra->ra_pages) <= KS_READ_FOLIOS &&
+	    READ_ONCE(ra->ra_pages) != limit)
+		WRITE_ONCE(ra->ra_pages, limit);
+	return generic_file_read_iter(iocb, to);
 }
 /* Append must choose its offset against the shared remote inode, not only
  * this mount's cached EOF. Preserve the atomic accepted append transaction. */
@@ -1064,8 +1092,6 @@ static ssize_t ks_write_iter(struct kiocb *iocb, struct iov_iter *from)
  * pool allocates the payload buffers only when it runs; queued jobs retain
  * locked folios, not an extra MiB buffer per speculative read. No disk format
  * or object identity changes are involved. */
-#define KS_READ_BYTES (1U << 20)
-#define KS_READ_FOLIOS (KS_READ_BYTES / PAGE_SIZE)
 struct ks_read_window {
  struct work_struct work;
  struct ks_fs *fs;
@@ -1541,6 +1567,18 @@ out:
 	sb_end_pagefault(i->i_sb);
 	return result;
 }
+static void ks_tune_fault(struct vm_fault *vmf)
+{
+	struct file *file = vmf->vma->vm_file;
+	struct file_ra_state *ra = &file->f_ra;
+
+	if (vmf->vma->vm_flags & (VM_RAND_READ | VM_SEQ_READ) ||
+	    file->f_mode & FMODE_RANDOM || READ_ONCE(ra->ra_pages) > KS_READ_FOLIOS)
+		return;
+	WRITE_ONCE(ra->ra_pages, ks_fault_pages(vmf->pgoff, READ_ONCE(ra->start),
+					       READ_ONCE(ra->size), ks_read_pressure(file)));
+}
+
 /* Eviction deliberately leaves inode metadata stale instead of resubscribing
  * from the invalidator. A fault must refresh that metadata before filemap_fault
  * tests i_size, otherwise a remote truncate could return zeroes past EOF rather
@@ -1587,6 +1625,7 @@ static vm_fault_t ks_filemap_fault(struct vm_fault *vmf)
 			return vmf_error(err);
 		}
 	}
+	ks_tune_fault(vmf);
 	return filemap_fault(vmf);
 }
 static vm_fault_t ks_filemap_map_pages(struct vm_fault *vmf, pgoff_t start, pgoff_t end)
@@ -2196,7 +2235,8 @@ static int ks_show_options(struct seq_file *m, struct dentry *root)
 		seq_show_option(m, "readonly_bucket", bucket);
 	}
 
-	seq_printf(m, ",metadata_cache_bytes=%zu", f->cache_budget);
+	if (f->cache_fixed)
+		seq_printf(m, ",metadata_cache_bytes=%zu", f->cache_budget);
 	return 0;
 }
 static int ks_show_stats(struct seq_file *m, struct dentry *root)
@@ -2217,6 +2257,8 @@ static int ks_show_stats(struct seq_file *m, struct dentry *root)
 		   atomic64_read(&f->writeback_ns), atomic64_read(&f->write_snapshot_ns),
 		   atomic64_read(&f->write_prepare_ns), atomic64_read(&f->write_publish_ns),
 		   atomic64_read(&f->write_retries));
+	seq_printf(m, "\tstqr_cache: budget=%zu charged=%zu subscribes=%lld\n",
+		   READ_ONCE(f->cache_budget), ks_cache_bytes(f), atomic64_read(&f->cache_subscribes));
 	if (f->lower)
 		seq_printf(m, "\tstqr_lower: lower_cache_hits=%lld lower_cache_misses=%lld lower_rpc_get=%lld lower_rpc_range=%lld\n",
 			   atomic64_read(&f->lower->cache_hits), atomic64_read(&f->lower->cache_misses),
@@ -2331,13 +2373,14 @@ static int ks_fill_super(struct super_block *sb, struct fs_context *fc)
 	f->log_format = c->log_format;
 	f->log_uid = from_kuid(&init_user_ns, current_fsuid());
 	f->log_gid = from_kgid(&init_user_ns, current_fsgid());
-	sb->s_bdi->ra_pages = (1U << 20) / PAGE_SIZE;
+	sb->s_bdi->ra_pages = KS_READ_FOLIOS;
 	f->readonly = c->readonly || !!(fc->sb_flags & SB_RDONLY);
 	if (f->readonly && c->create) {
 		kfree(f);
 		return -EINVAL;
 	}
 	f->cache_budget = c->cache_bytes;
+	f->cache_fixed = c->cache_fixed;
 	if (c->boot_lifetime)
 		f->boot_lifetime = get_file(c->boot_lifetime);
 	f->bucket = c->bucket;
@@ -2364,7 +2407,7 @@ static int ks_fill_super(struct super_block *sb, struct fs_context *fc)
 #else
 	set_default_d_op(sb, c->log_format ? &log_dentry_ops : &ks_dentry_ops);
 #endif
- f->read_queue = alloc_workqueue("kstqr-read", WQ_UNBOUND | WQ_MEM_RECLAIM, 0);
+ f->read_queue = alloc_workqueue("kstqr-read", WQ_UNBOUND | WQ_MEM_RECLAIM, 8);
  if (!f->read_queue) { ks_put_super(sb); return -ENOMEM; }
  /* Keep executable page faults independent of sparse writeback bursts. */
  f->writeback_queue = alloc_workqueue("kstqr-writeback", WQ_UNBOUND | WQ_MEM_RECLAIM, 0);
@@ -2416,6 +2459,7 @@ static int ks_fill_super(struct super_block *sb, struct fs_context *fc)
 				lower->readonly = true;
 				lower->bucket = c->lower;
 				lower->cache_budget = c->cache_bytes;
+				lower->cache_fixed = c->cache_fixed;
 				lower->url = kstrdup(c->url, GFP_KERNEL);
 				for (unsigned slot = 0; slot < KS_RPC_SLOTS; slot++)
 					mutex_init(&lower->rpc[slot].lock);
@@ -2603,8 +2647,9 @@ static int ks_parse(struct fs_context *fc, struct fs_parameter *param)
 		c->timeout = result.uint_32;
 		break;
 	case Opt_cache:
-		if (result.uint_32 > (64U << 20))
+		if (result.uint_32 > (128U << 20))
 			return -EINVAL;
+		c->cache_fixed = true;
 		c->cache_bytes = result.uint_32;
 		break;
 	case Opt_format:

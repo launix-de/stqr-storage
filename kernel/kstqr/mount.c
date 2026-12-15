@@ -17,7 +17,7 @@ static void usage(FILE *out)
     fputs("Usage: mount.kstqr --uri URI --bucket NAME_OR_ID --credentials FILE [--readonly] "
           "MOUNTPOINT\n"
           "       mount -t kstqr URI MOUNTPOINT -o bucket=NAME_OR_ID,credentials=FILE[,ro]\n"
-          "Options: --timeout-ms N; --metadata-cache-bytes N (default 8388608, 0 disables).\n"
+          "Options: --timeout-ms N; --metadata-cache-bytes N (default adaptive, fixed 0..134217728, 0 disables).\n"
           "Overlay: --readonly-bucket LOWER_NAME_OR_ID [--whitelist paths].\n"
           "Formats: --format fs|fs-log (default fs), or -o format=fs-log.\n"
           "Block devices: --bd [--device NAME], or -o bd[,device=NAME].\n"

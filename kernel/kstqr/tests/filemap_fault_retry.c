@@ -26,6 +26,7 @@ struct file { struct inode inode; unsigned refs; };
 struct vm_area_struct { struct file *vm_file; };
 struct vm_fault { struct vm_area_struct *vma; unsigned flags; };
 #define file_inode(f) (&(f)->inode)
+#define ks_tune_fault(vmf) ((void)(vmf))
 #define KS_I(i) (i)
 static int revalidate_result;
 static unsigned refreshes, mapped, mmap_releases, vma_releases;

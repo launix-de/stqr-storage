@@ -17,7 +17,7 @@ struct mutex{bool held;};struct completion{bool done;};
 struct list_head{struct list_head*next,*prev;};
 struct cached_inode{struct list_head lru;int hash,subscription_hash;stqr_object_id id;stqr_id subscription;stqr_info info;u64 cursor;void*raw;size_t size;bool valid,ready,early,loading;};
 struct ks_cache;
-struct ks_fs{struct ks_cache*cache;size_t cache_budget;bool stopping;u64 cache_hits,cache_misses;unsigned invalidations,rearms;};
+struct ks_fs{struct ks_cache*cache;size_t cache_budget;bool stopping;u64 cache_subscribes,cache_hits,cache_misses;unsigned invalidations,rearms;};
 typedef struct{unsigned capabilities;}stqr_client;
 struct ks_cache{struct ks_fs*fs;struct mutex lock,wire;struct list_head lru;stqr_client*client;unsigned count;size_t bytes;bool shared,available;int objects,subscriptions;};
 struct ks_subscribe_result{struct completion done;int error;void*data;size_t size;stqr_info info;};
