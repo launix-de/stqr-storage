@@ -38,7 +38,9 @@ printf 'username=%s\npassword=test-bootstrap-password\n' "$user" > /run/credenti
 fuse=$!
 until grep -q ' /fuse fuse' /proc/mounts; do kill -0 "$fuse"; sleep .1; done
 cat /proc/mounts
-/bench
+# Avoid runtime preemption signals interrupting close(2) on FUSE.
+# A failed close must still abort the run, never retry a reused descriptor.
+GODEBUG=asyncpreemptoff=1 /bench "$@"
 umount /fuse
 umount /kstqr
 echo stop > /run/stop

@@ -122,7 +122,7 @@ func seedFile(path string, data []byte) *os.File {
 	return f
 }
 
-func run(backend string, data []byte, order []int) {
+func run(backend string, data []byte, order []int, metadata bool) {
 	dir, err := os.MkdirTemp("/"+backend, "baseline-")
 	check(err)
 	paths := make([]string, smallFiles)
@@ -130,7 +130,10 @@ func run(backend string, data []byte, order []int) {
 		paths[i] = fmt.Sprintf("%s/%02d", dir, i)
 		check(seedFile(paths[i], data[i*block:(i+1)*block]).Close())
 	}
-	big := seedFile(dir+"/large", data)
+	var big *os.File
+	if !metadata {
+		big = seedFile(dir+"/large", data)
+	}
 	buf := make([]byte, chunk)
 	measure(backend, "stat", 0, smallFiles, func(i int) {
 		st, err := os.Stat(paths[i%smallFiles])
@@ -139,6 +142,19 @@ func run(backend string, data []byte, order []int) {
 			panic("wrong file size")
 		}
 	})
+	if metadata {
+		measure(backend, "open_close", 0, smallFiles, func(i int) {
+			file, err := os.Open(paths[i%smallFiles])
+			check(err)
+			check(file.Close())
+		})
+		measure(backend, "missing_stat", 0, smallFiles, func(i int) {
+			if _, err := os.Stat(paths[i%smallFiles] + ".missing"); !os.IsNotExist(err) {
+				panic(fmt.Sprintf("missing probe returned %v", err))
+			}
+		})
+		return
+	}
 	measure(backend, "open_read_close", block, smallFiles, func(i int) {
 		j := i % smallFiles
 		f, err := os.Open(paths[j])
@@ -183,6 +199,6 @@ func main() {
 	order := rng.Perm(size / block)
 	fmt.Printf("dataset sha256=%x\n", sha256.Sum256(data))
 	for _, name := range []string{"ext4", "nfs", "fuse", "kstqr"} {
-		run(name, data, order)
+		run(name, data, order, len(os.Args) == 2 && os.Args[1] == "--metadata")
 	}
 }

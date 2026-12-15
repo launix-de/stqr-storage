@@ -1,5 +1,7 @@
 # Filesystem baseline for [#350](https://github.com/launix-de/stqr-storage/issues/350)
 
+[Warm metadata measurements](metadata.md) cover stat, open/close and missing names.
+
 On 2026-12-14 we ran all four backends in one disposable guest per run.
 [Before](before.jsonl) uses `aac1493c920de68397adee13030690e7c244ae0f`
 plus this harness. [After](results.jsonl) adds the KSTQR inode change.

@@ -61,8 +61,8 @@ func (f *Filesystem) ownedBlockIDs(ctx context.Context, owner ObjectID, b fsBlob
 func (f *Filesystem) Retain(ctx context.Context, id ObjectID) (RequestID, error) {
 	f.openMu.Lock()
 	defer f.openMu.Unlock()
-	n, _, err := f.load(ctx, id)
-	if err == nil && fsLinks(n) == 0 {
+	info, err := f.Stat(ctx, id)
+	if err == nil && info.Nlink == 0 {
 		err = syscall.ENOENT
 	}
 	if err != nil {
