@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 /* Included after core.c: reuse its checked canonical codec, not another ABI. */
 #include "kstqr.h"
+#include "conflict.h"
 #include <linux/ktime.h>
 #include <linux/hashtable.h>
 #include <linux/delay.h>
@@ -42,6 +43,14 @@ static bool nullid(stqr_object_id id)
 /* A single owner connection can carry many requests. Only encoding/framing
  * holds rpc->lock; reply callbacks complete independent callers and folios. */
 static int ks_reconnect_owner_wait(struct ks_fs *,struct ks_rpc *,const stqr_request_owner *);
+struct ks_owner_dial {
+	struct ks_owner_dial *next;
+	stqr_request_owner ticket;
+	struct completion done;
+	unsigned users;
+	int result;
+};
+static int ks_dial_owner(struct ks_fs *, struct ks_rpc *, const stqr_request_owner *);
 static void ks_rpc_readable(void *);
 /* Reauthentication may wait for an offline owner. Keep the receiver runnable
  * so the same client's healthy owner sockets still complete independently. */
@@ -165,6 +174,46 @@ bool ks_transport_retryable(stqr_client *client, int err)
 /* Entry/return holds framing. Socket deadlines and retry waits belong to a
  * private owner dial, never the shared client lock or another healthy owner. */
 static int ks_reconnect_owner_wait(struct ks_fs *f,struct ks_rpc *rpc,const stqr_request_owner *owner)
+{
+	/* Keep the ticket stable while the framing lock is dropped. A different
+	 * owner may fail or recover independently while this dial is in flight. */
+	struct ks_owner_dial *dial, **link;
+	int err;
+
+	for (dial = rpc->dials; dial; dial = dial->next) {
+		if (dial->ticket.owner != owner->owner ||
+		    memcmp(&dial->ticket.client, &owner->client, sizeof(owner->client)))
+			continue;
+		dial->users++;
+		mutex_unlock(&rpc->lock);
+		err = wait_for_completion_killable(&dial->done);
+		mutex_lock(&rpc->lock);
+		/* A cancelled leader has no result for other callers. Let them
+		 * resubmit under their own identity and elect a new leader. */
+		err = err ? -EINTR : (dial->result == -EINTR ? 0 : dial->result);
+		goto put;
+	}
+	dial = sq_alloc(sizeof(*dial));
+	if (!dial)
+		return -ENOMEM;
+	dial->ticket = *owner;
+	dial->users = 1;
+	init_completion(&dial->done);
+	dial->next = rpc->dials;
+	rpc->dials = dial;
+	err = ks_dial_owner(f, rpc, &dial->ticket);
+	dial->result = err;
+	for (link = &rpc->dials; *link != dial; link = &(*link)->next)
+		;
+	*link = dial->next;
+	complete_all(&dial->done);
+put:
+	if (!--dial->users)
+		sq_free(dial);
+	return err;
+}
+
+static int ks_dial_owner(struct ks_fs *f, struct ks_rpc *rpc, const stqr_request_owner *owner)
 {
     stqr_client *client=rpc->client;
     unsigned pause=20;
@@ -719,12 +768,12 @@ bad:
 static int help_tx_legacy(struct ks_fs *f, stqr_object_id first)
 {
 	stqr_object_id *stack = sq_alloc(128 * sizeof(*stack));
-	unsigned depth = 0, rounds = 0;
+	unsigned depth = 0, delay = 0;
 	int err = 0, first_result = -EAGAIN;
 	if (!stack)
 		return -ENOMEM;
 	stack[0] = first;
-	while (rounds++ < 8192) {
+	for (;;) {
 		struct buf raw = {0}, journal = {0};
 		stqr_info info;
 		struct member *m = NULL;
@@ -851,15 +900,25 @@ static int help_tx_legacy(struct ks_fs *f, stqr_object_id first)
 					err = next.err;
 				drop(&next);
 			}
-			if (err == -EAGAIN)
+			if (err == -EAGAIN) {
 				err = 0;
+				decision = 0;
+			}
 		}
 		sq_free(m);
 		drop(&raw);
 		drop(&journal);
 		if (err || (state && decision > 0 && eqid(id, first)))
 			break;
-		cond_resched();
+		/* Keep helping the same intent until its own decision is known.
+		 * Losing a marker CAS is not evidence that the mutation aborted. */
+		if (!decision) {
+			err = ks_conflict_wait(f, &delay);
+			if (err)
+				break;
+		} else {
+			cond_resched();
+		}
 	}
 	sq_free(stack);
 	return err ? err : first_result;
@@ -923,13 +982,23 @@ int ks_snapshot(struct ks_fs *f, stqr_object_id id, struct ks_snapshot *s)
 {
 	return f->lower ? ks_overlay_snapshot(f, id, s) : ks_plain_snapshot(f, id, s);
 }
+static int check_snapshot_change(struct ks_fs *f, const struct ks_snapshot *old)
+{
+	struct buf raw = {0};
+	stqr_info info;
+	int err = get_object(f, old->id, (void **)&raw.p, &raw.n, &info);
+	if (!err && (raw.n != old->raw_len || memcmp(raw.p, old->raw, raw.n)))
+		err = -EAGAIN;
+	drop(&raw);
+	return err;
+}
 static int ks_snapshot_mode(struct ks_fs *f, stqr_object_id id, struct ks_snapshot *s, bool observe)
 {
-	unsigned attempt;
+	unsigned delay = 0;
 	int err;
 	memset(s, 0, sizeof(*s));
 	s->id = id;
-	for (attempt = 0; attempt < 128; attempt++) {
+	for (;;) {
 		stqr_object_id txid;
 		err = ks_cache_get(f, id, &s->raw, &s->raw_len, &s->info);
 		if (err == -ENODATA || err == -ENOMEM)
@@ -959,9 +1028,7 @@ static int ks_snapshot_mode(struct ks_fs *f, stqr_object_id id, struct ks_snapsh
 			if (err == -ENOENT || (!err && raw.n == 7 && !memcmp(raw.p, "STFD\1\0", 6))) {
 				drop(&raw);
 				drop(&journal);
-				sq_free(s->raw);
-				s->raw = NULL;
-				continue;
+				goto retired;
 			}
 			if (!err)
 				err = tx_decode(&raw, txid, &m, &n, &state);
@@ -1004,13 +1071,24 @@ static int ks_snapshot_mode(struct ks_fs *f, stqr_object_id id, struct ks_snapsh
 			}
 			return err;
 		}
+		err = help_tx(f, txid);
+		if (err && err != -EAGAIN && err != -ENOENT) {
+			ks_snapshot_free(s);
+			return err;
+		}
+retired:
+		/* A finished transaction releases its markers before retirement.
+		 * Bypass the cache to distinguish a new generation from a dangling
+		 * marker. Never spin on an unchanged, unresolvable journal. */
+		err = check_snapshot_change(f, s);
 		sq_free(s->raw);
 		s->raw = NULL;
-		err = help_tx(f, txid);
-		if (err && err != -EAGAIN)
+		if (err != -EAGAIN)
+			return err ? err : -EUCLEAN;
+		err = ks_conflict_wait(f, &delay);
+		if (err)
 			return err;
 	}
-	return -EAGAIN;
 }
 int ks_plain_snapshot(struct ks_fs *f, stqr_object_id id, struct ks_snapshot *s)
 {
@@ -1421,9 +1499,9 @@ static int ks_read_observed(struct ks_fs *f, const struct ks_node *node, void *d
 	}
 	const struct ks_node *n = node;
 	struct ks_snapshot fresh = {0};
-	unsigned attempt;
+	unsigned delay = 0;
 	int err = 0;
-	for (attempt = 0; attempt < 128; attempt++) {
+	for (;;) {
 		stqr_info observed;
 		int readerr = check_lower_anchor(f, n);
 		if (!readerr)
@@ -1458,6 +1536,9 @@ static int ks_read_observed(struct ks_fs *f, const struct ks_node *node, void *d
 			break;
 		ks_cache_forget(f, node->identity);
 		ks_snapshot_free(&fresh);
+		err = ks_conflict_wait(f, &delay);
+		if (err)
+			break;
 		err = ks_snapshot(f, node->identity, &fresh);
 		if (err)
 			break;
@@ -1467,8 +1548,6 @@ static int ks_read_observed(struct ks_fs *f, const struct ks_node *node, void *d
 		}
 		n = &fresh.node;
 	}
-	if (attempt == 128)
-		err = -EAGAIN;
 	ks_snapshot_free(&fresh);
 	return err;
 }
@@ -1625,19 +1704,20 @@ static int node_cas(struct ks_fs *f, struct ks_snapshot *old, struct ks_node *ne
 #include "orphans.c"
 static bool snapshot_changed(struct ks_fs *f, const struct ks_snapshot *old)
 {
-	struct buf raw = {0};
-	stqr_info info;
-	bool changed = false;
-	if (!nullid(old->id) && !get_object(f, old->id, (void **)&raw.p, &raw.n, &info))
-		changed = raw.n != old->raw_len || memcmp(raw.p, old->raw, raw.n);
-	drop(&raw);
-	return changed;
+	return !nullid(old->id) && check_snapshot_change(f, old) == -EAGAIN;
+}
+/* A zero-link child may race an unlink. Retry only if its parent moved.
+ * Preserve owner errors instead of guessing that the directory is corrupt. */
+static int unlinked_child(struct ks_fs *f, const struct ks_snapshot *parent)
+{
+	int err = check_snapshot_change(f, parent);
+	return err ? err : -EUCLEAN;
 }
 
 int ks_write(struct ks_fs *f, stqr_object_id id, u64 *position, const void *data, size_t count,
 	     bool append)
 {
-	unsigned attempt;
+	unsigned delay = 0;
 	int err;
 	if (f->readonly)
 		return -EROFS;
@@ -1647,7 +1727,7 @@ int ks_write(struct ks_fs *f, stqr_object_id id, u64 *position, const void *data
 			return err;
 	}
 
-	for (attempt = 0; attempt < 128; attempt++) {
+	for (;;) {
 		struct ks_snapshot old;
 		struct ks_node next;
 		struct segments before = {0}, after = {0};
@@ -1710,17 +1790,18 @@ int ks_write(struct ks_fs *f, stqr_object_id id, u64 *position, const void *data
 			return err;
 		}
 		atomic64_inc(&f->write_retries);
-		cond_resched();
+		err = ks_conflict_wait(f, &delay);
+		if (err)
+			return err;
 	}
-	return -EAGAIN;
 }
 static int ks_plain_setattr(struct ks_fs *f, stqr_object_id id, struct iattr *attr)
 {
-	unsigned attempt;
+	unsigned delay = 0;
 	int err;
 	if (f->readonly)
 		return -EROFS;
-	for (attempt = 0; attempt < 128; attempt++) {
+	for (;;) {
 		struct ks_snapshot old;
 		struct ks_node next;
 		struct segments in = {0}, out = {0};
@@ -1785,8 +1866,10 @@ static int ks_plain_setattr(struct ks_fs *f, stqr_object_id id, struct iattr *at
 		sq_free(out.p);
 		if (err != -EAGAIN)
 			return err;
+		err = ks_conflict_wait(f, &delay);
+		if (err)
+			return err;
 	}
-	return -EAGAIN;
 }
 static bool valid_name(const char *s)
 {
@@ -2117,7 +2200,7 @@ int ks_newnode(struct ks_fs *f, stqr_object_id parent, const char *name, unsigne
 	if (f->lower)
 		return ks_overlay_newnode(f, parent, name, mode, uid, gid, kind, target, created);
 
-	unsigned attempt;
+	unsigned delay = 0;
 	int err;
 	bool made = false;
 	if (f->readonly)
@@ -2126,7 +2209,7 @@ int ks_newnode(struct ks_fs *f, stqr_object_id parent, const char *name, unsigne
 		return -EINVAL;
 	if (!valid_name(name))
 		return -EINVAL;
-	for (attempt = 0; attempt < 128; attempt++) {
+	for (;;) {
 		struct ks_snapshot old;
 		struct ks_entry *entries = NULL;
 		size_t n;
@@ -2180,8 +2263,10 @@ int ks_newnode(struct ks_fs *f, stqr_object_id parent, const char *name, unsigne
 		drop(&content);
 		if (err != -EAGAIN)
 			return err;
+		err = ks_conflict_wait(f, &delay);
+		if (err)
+			return err;
 	}
-	return -EAGAIN;
 }
 static void member_free(struct member *m)
 {
@@ -2240,11 +2325,11 @@ int ks_remove(struct ks_fs *f, stqr_object_id parent, const char *name, bool dir
 	if (f->lower)
 		return ks_overlay_remove(f, parent, name, dir);
 
-	unsigned attempt;
+	unsigned delay = 0;
 	int err;
 	if (f->readonly)
 		return -EROFS;
-	for (attempt = 0; attempt < 128; attempt++) {
+	for (;;) {
 		struct ks_snapshot old, child = {0};
 		struct ks_entry *entries = NULL, *children = NULL;
 		size_t n, nc;
@@ -2285,7 +2370,7 @@ int ks_remove(struct ks_fs *f, stqr_object_id parent, const char *name, bool dir
 			if (dir)
 				next.removed = true;
 			else if (!next.links)
-				err = -EAGAIN;
+				err = unlinked_child(f, &old);
 			else {
 				next.links--;
 				next.ctime = ktime_get_real_ns();
@@ -2313,8 +2398,10 @@ int ks_remove(struct ks_fs *f, stqr_object_id parent, const char *name, bool dir
 		drop(&content);
 		if (err != -EAGAIN)
 			return err;
+		err = ks_conflict_wait(f, &delay);
+		if (err)
+			return err;
 	}
-	return -EAGAIN;
 }
 /* VFS supplies a referenced ancestry path. Verify every edge against the
  * exact snapshots enrolled in the transaction, protecting against remote moves.
@@ -2343,7 +2430,7 @@ static int guard_path(struct ks_fs *f, stqr_object_id target, stqr_object_id mov
 			if (!err) {
 				node = snapshot.node;
 				if (node.kind != 2 || node.removed)
-					err = -EAGAIN;
+					err = -ESTALE;
 				else
 					err = member_set(&members[(*count)++], &snapshot, &node);
 			}
@@ -2358,7 +2445,7 @@ static int guard_path(struct ks_fs *f, stqr_object_id target, stqr_object_id mov
 					if (eqid(entries[j].id, path[at - 1]))
 						break;
 				if (j == n)
-					err = -EAGAIN;
+					err = -ESTALE;
 			}
 			sq_free(entries);
 		}
@@ -2375,7 +2462,7 @@ int ks_rename(struct ks_fs *f, stqr_object_id from, const char *name, stqr_objec
 	if (f->lower)
 		return ks_overlay_rename(f, from, name, to, newname, flags);
 
-	unsigned attempt;
+	unsigned delay = 0;
 	int err;
 	if (f->readonly)
 		return -EROFS;
@@ -2384,7 +2471,7 @@ int ks_rename(struct ks_fs *f, stqr_object_id from, const char *name, stqr_objec
 		return -EINVAL;
 	if (eqid(from, to) && !strcmp(name, newname))
 		return 0;
-	for (attempt = 0; attempt < 128; attempt++) {
+	for (;;) {
 		struct ks_snapshot *snapshots = sq_alloc(4 * sizeof(*snapshots));
 		struct ks_snapshot *a, *b, *source, *dest;
 		struct ks_entry *ae = NULL, *be = NULL, *children = NULL;
@@ -2487,7 +2574,7 @@ int ks_rename(struct ks_fs *f, stqr_object_id from, const char *name, stqr_objec
 				if (removed.kind == 2)
 					removed.removed = true;
 				else if (!removed.links)
-					err = -EAGAIN;
+					err = unlinked_child(f, same ? a : b);
 				else
 					removed.links--;
 				removed.ctime = ktime_get_real_ns();
@@ -2520,8 +2607,10 @@ int ks_rename(struct ks_fs *f, stqr_object_id from, const char *name, stqr_objec
 		drop(&bc);
 		if (err != -EAGAIN)
 			return err;
+		err = ks_conflict_wait(f, &delay);
+		if (err)
+			return err;
 	}
-	return -EAGAIN;
 }
 
 int ks_link(struct ks_fs *f, stqr_object_id parent, const char *name, stqr_object_id target)
@@ -2529,12 +2618,12 @@ int ks_link(struct ks_fs *f, stqr_object_id parent, const char *name, stqr_objec
 	if (f->lower)
 		return -EOPNOTSUPP; /* same restriction as the Go overlay API */
 
-	unsigned attempt;
+	unsigned delay = 0;
 	if (f->readonly)
 		return -EROFS;
 	if (!valid_name(name))
 		return -EINVAL;
-	for (attempt = 0; attempt < 128; attempt++) {
+	for (;;) {
 		struct ks_snapshot p = {0}, child = {0};
 		struct ks_entry *entries = NULL;
 		struct member *m = sq_alloc(2 * sizeof(*m));
@@ -2586,8 +2675,10 @@ int ks_link(struct ks_fs *f, stqr_object_id parent, const char *name, stqr_objec
 		ks_snapshot_free(&child);
 		if (err != -EAGAIN)
 			return err;
+		err = ks_conflict_wait(f, &delay);
+		if (err)
+			return err;
 	}
-	return -EAGAIN;
 }
 static int xattr_name(const char *name)
 {
@@ -2680,7 +2771,7 @@ out:
 static int ks_plain_setxattr(struct ks_fs *f, stqr_object_id id, const char *name,
 			     const void *value, size_t size, int flags)
 {
-	unsigned attempt;
+	unsigned delay = 0;
 	int err = xattr_name(name);
 	if (err)
 		return err;
@@ -2690,7 +2781,7 @@ static int ks_plain_setxattr(struct ks_fs *f, stqr_object_id id, const char *nam
 		return -E2BIG;
 	if (flags & ~(XATTR_CREATE | XATTR_REPLACE) || flags == (XATTR_CREATE | XATTR_REPLACE))
 		return -EINVAL;
-	for (attempt = 0; attempt < 128; attempt++) {
+	for (;;) {
 		struct ks_snapshot s;
 		struct ks_node next;
 		struct buf old = {0}, attrs = {0};
@@ -2767,8 +2858,10 @@ static int ks_plain_setxattr(struct ks_fs *f, stqr_object_id id, const char *nam
 		ks_snapshot_free(&s);
 		if (err != -EAGAIN)
 			return err;
+		err = ks_conflict_wait(f, &delay);
+		if (err)
+			return err;
 	}
-	return -EAGAIN;
 }
 
 struct ks_fence_work {

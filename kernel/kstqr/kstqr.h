@@ -24,6 +24,7 @@ struct ks_rpc {
 	stqr_client *client;
 	struct work_struct receive, reconnect;
     stqr_request_owner reconnect_owner;
+    struct ks_owner_dial *dials; /* one per owner, protected by lock */
     bool reconnect_scheduled, reconnect_stopping; /* rpc.lock */
 	bool receive_started;
 	u64 reconnect_epoch; /* Protected by lock; coalesces concurrent recovery. */
