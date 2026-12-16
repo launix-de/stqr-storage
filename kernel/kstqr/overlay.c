@@ -452,13 +452,15 @@ done:
 }
 static int ov_state_mode(struct ks_fs *f, struct ks_overlay_state **out, bool editing)
 {
-	for (unsigned attempt = 0; attempt < 128; attempt++) {
+	unsigned delay = 0;
+	for (;;) {
 		int err = ov_state_once(f, out, editing);
 		if (err != -EAGAIN)
 			return err;
-		cond_resched();
+		err = ks_conflict_wait(f, &delay);
+		if (err)
+			return err;
 	}
-	return -EAGAIN;
 }
 static int ov_state(struct ks_fs *f, struct ks_overlay_state **out)
 {
@@ -1367,7 +1369,8 @@ static int ks_overlay_prune_orphan(struct ks_fs *f, stqr_object_id id)
 {
 	int err = -EAGAIN;
 	mutex_lock(&f->overlay_lock);
-	for (unsigned attempt = 0; attempt < 128; attempt++) {
+	unsigned delay = 0;
+	for (;;) {
 		struct ks_overlay_state *s = NULL;
 		err = ov_edit(f, &s);
 		if (err)
@@ -1390,6 +1393,11 @@ static int ks_overlay_prune_orphan(struct ks_fs *f, stqr_object_id id)
 		ov_put(s);
 		if (err != -EAGAIN)
 			break;
+		mutex_unlock(&f->overlay_lock);
+		err = ks_conflict_wait(f, &delay);
+		if (err)
+			return err;
+		mutex_lock(&f->overlay_lock);
 	}
 	mutex_unlock(&f->overlay_lock);
 	return err;
@@ -1426,7 +1434,8 @@ int ks_overlay_copyup(struct ks_fs *f, stqr_object_id id)
 		}
 	}
 
-	for (unsigned attempt = 0; attempt < 128; attempt++) {
+	unsigned delay = 0;
+	for (;;) {
 		struct ks_overlay_state *s = NULL;
 		struct ov_dir *d;
 		char *path = NULL, *slash, *parent_path;
@@ -1485,6 +1494,11 @@ int ks_overlay_copyup(struct ks_fs *f, stqr_object_id id)
 		ov_put(s);
 		if (err != -EAGAIN)
 			break;
+		mutex_unlock(&f->overlay_lock);
+		err = ks_conflict_wait(f, &delay);
+		if (err)
+			return err;
+		mutex_lock(&f->overlay_lock);
 	}
 	mutex_unlock(&f->overlay_lock);
 	return err;
@@ -1515,7 +1529,8 @@ int ks_overlay_newnode(struct ks_fs *f, stqr_object_id parent, const char *name,
 	if (kind < 1 || kind > 5 || (kind == 3 && (!target || !*target || strlen(target) > 4095)))
 		return -EINVAL;
 	mutex_lock(&f->overlay_lock);
-	for (unsigned attempt = 0; attempt < 128; attempt++) {
+	unsigned delay = 0;
+	for (;;) {
 		struct ks_overlay_state *s = NULL;
 		struct ov_dir *d;
 		struct ks_node node = {.kind = kind,
@@ -1583,6 +1598,11 @@ int ks_overlay_newnode(struct ks_fs *f, stqr_object_id parent, const char *name,
 		ov_put(s);
 		if (err != -EAGAIN)
 			break;
+		mutex_unlock(&f->overlay_lock);
+		err = ks_conflict_wait(f, &delay);
+		if (err)
+			return err;
+		mutex_lock(&f->overlay_lock);
 	}
 	mutex_unlock(&f->overlay_lock);
 	if (!err)
@@ -1597,7 +1617,8 @@ int ks_overlay_remove(struct ks_fs *f, stqr_object_id parent, const char *name, 
 	if (!valid_name(name))
 		return -EINVAL;
 	mutex_lock(&f->overlay_lock);
-	for (unsigned attempt = 0; attempt < 128; attempt++) {
+	unsigned delay = 0;
+	for (;;) {
 		struct ks_overlay_state *s = NULL;
 		struct ov_dir *d;
 		struct ks_snapshot child = {0};
@@ -1660,6 +1681,11 @@ int ks_overlay_remove(struct ks_fs *f, stqr_object_id parent, const char *name, 
 		ov_put(s);
 		if (err != -EAGAIN)
 			break;
+		mutex_unlock(&f->overlay_lock);
+		err = ks_conflict_wait(f, &delay);
+		if (err)
+			return err;
+		mutex_lock(&f->overlay_lock);
 	}
 	mutex_unlock(&f->overlay_lock);
 	return err;
@@ -1681,7 +1707,8 @@ int ks_overlay_rename(struct ks_fs *f, stqr_object_id from, const char *name, st
 	    flags == (RENAME_EXCHANGE | RENAME_NOREPLACE))
 		return -EINVAL;
 	mutex_lock(&f->overlay_lock);
-	for (unsigned attempt = 0; attempt < 128; attempt++) {
+	unsigned delay = 0;
+	for (;;) {
 		struct ks_overlay_state *s = NULL;
 		struct ks_snapshot source = {0}, dest = {0};
 		stqr_object_id id, other = {{0}};
@@ -1801,6 +1828,11 @@ int ks_overlay_rename(struct ks_fs *f, stqr_object_id from, const char *name, st
 		ov_put(s);
 		if (err != -EAGAIN)
 			break;
+		mutex_unlock(&f->overlay_lock);
+		err = ks_conflict_wait(f, &delay);
+		if (err)
+			return err;
+		mutex_lock(&f->overlay_lock);
 	}
 	mutex_unlock(&f->overlay_lock);
 	return err;

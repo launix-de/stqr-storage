@@ -42,7 +42,7 @@ func TestKernelDirectoryCacheMemoryHost(t *testing.T) {
 	objects += span(read("../kernel/kstqr/overlay.c"), "static int ov_lower_child(", "/* Point lookups")
 	fetch := span(source, "static int ks_snapshot_mode(", "\t\tif (!marker(")
 	fetch = strings.Replace(fetch, ", bool observe)", ")", 1)
-	fetch = strings.Replace(fetch, "static int ks_snapshot_mode(", "static int snapshot_fetch(", 1) + "(void)txid; return 0; } return -EIO; }\n"
+	fetch = strings.Replace(fetch, "static int ks_snapshot_mode(", "static int snapshot_fetch(", 1) + "(void)delay; (void)txid; return 0; } return -EIO; }\n"
 	fetch += span(source, "int ks_validate_open_cache(", "int ks_snapshot(")
 	for _, name := range []string{"plain", "sanitized", "contiguous-allocation-negative", "raw-contiguous-negative", "wrong-free-negative", "raw-caller-negative", "open-caller-negative", "optional-error-negative", "copied-lookup-negative", "unguarded-absence-negative"} {
 		t.Run(name, func(t *testing.T) {

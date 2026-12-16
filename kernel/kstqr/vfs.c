@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "kstqr.h"
 #include "block.h"
+#include "conflict.h"
 #include "port.h"
 #include <linux/backing-dev.h>
 #include <linux/file.h>
@@ -230,6 +231,25 @@ struct ks_dentry {
 	struct ks_directory_proof overlay;
 	stqr_proof parent_proof;
 };
+/* A directory resize invalidates the requested length as well as the
+ * guard. Fetch both again and retain only the matching parent proof. */
+static int ks_lookup_current(struct ks_fs *f, stqr_object_id parent, const struct qstr *name,
+			     struct ks_snapshot *s, stqr_object_id *id, bool *found)
+{
+	unsigned delay = 0;
+	for (;;) {
+		int err = ks_snapshot(f, parent, s);
+		if (!err)
+			err = ks_directory_lookup(f, &s->node, name->name, name->len, id, found);
+		if (err != -EAGAIN)
+			return err;
+		ks_snapshot_free(s);
+		err = ks_conflict_wait(f, &delay);
+		if (err)
+			return err;
+	}
+}
+
 static struct dentry *ks_lookup(struct inode *parent, struct dentry *d, unsigned flags)
 {
 	struct ks_fs *f = parent->i_sb->s_fs_info;
@@ -258,16 +278,12 @@ static struct dentry *ks_lookup(struct inode *parent, struct dentry *d, unsigned
 			}
 		}
 	} else {
-		err = ks_snapshot(f, KS_I(parent)->id, &s);
+		bool found;
+		err = ks_lookup_current(f, KS_I(parent)->id, &d->d_name, &s, &plain.id, &found);
 		if (!err) {
-			bool found;
-			err = ks_directory_lookup(f, &s.node, d->d_name.name,
-						  d->d_name.len, &plain.id, &found);
-			if (!err) {
-				entries = &plain;
-				n = found ? 1 : 0;
-				strscpy(plain.name, d->d_name.name, sizeof(plain.name));
-			}
+			entries = &plain;
+			n = found ? 1 : 0;
+			strscpy(plain.name, d->d_name.name, sizeof(plain.name));
 		}
 	}
 	if (!err)
@@ -357,10 +373,7 @@ static int ks_revalidate_common(struct inode *parent, const struct qstr *name, s
 		struct ks_snapshot s = {0};
 		stqr_object_id child_id;
 		bool found = false, same = !d_inode(d);
-		int err = ks_snapshot(f, KS_I(parent)->id, &s);
-		if (!err)
-			err = ks_directory_lookup(f, &s.node, name->name, name->len,
-						  &child_id, &found);
+		int err = ks_lookup_current(f, KS_I(parent)->id, name, &s, &child_id, &found);
 		if (!err && found)
 			same = d_inode(d) && !memcmp(child_id.bytes,
 						     KS_I(d_inode(d))->id.bytes, 32);
@@ -424,16 +437,23 @@ static int ks_iterate(struct file *file, struct dir_context *ctx)
 	struct ks_entry *entries = NULL;
 	struct ks_dir_read *window = NULL;
 	size_t n, k, next;
-	unsigned saved;
+	unsigned saved, delay = 0;
 	int err;
 
 	if (!dir_emit_dots(file, ctx))
 		return 0;
 	saved = enter_fs(f);
-	err = ks_snapshot(f, KS_I(i)->id, &s);
-	if (!err)
-		err = ks_directory(f, &s.node, &entries, &n);
-	ks_snapshot_free(&s);
+	for (;;) {
+		err = ks_snapshot(f, KS_I(i)->id, &s);
+		if (!err)
+			err = ks_directory(f, &s.node, &entries, &n);
+		ks_snapshot_free(&s);
+		if (err != -EAGAIN)
+			break;
+		err = ks_conflict_wait(f, &delay);
+		if (err)
+			break;
+	}
 	leave_fs(f, saved);
 	if (err || ctx->pos - 2 >= n)
 		goto out;
@@ -1220,7 +1240,8 @@ static int ks_write_begin_folio(
 #else
 	struct folio *folio = write_begin_get_folio(iocb, mapping, pos >> PAGE_SHIFT, len);
 #endif
-	struct ks_snapshot snapshot = {0};
+	struct ks_read_window window = { .fs = f, .id = KS_I(inode)->id };
+	size_t bytes;
 	void *data;
 	unsigned saved;
 	int err = 0;
@@ -1239,15 +1260,9 @@ static int ks_write_begin_folio(
 			goto out;
 		}
 		saved = enter_fs(f);
-		if (folio_pos(folio) < i_size_read(inode)) {
-			err = ks_snapshot(f, KS_I(inode)->id, &snapshot);
-			if (!err && folio_pos(folio) < snapshot.node.size) {
-				size_t n = min_t(u64, folio_size(folio),
-						 snapshot.node.size - folio_pos(folio));
-				err = ks_read(f, &snapshot.node, data, n, folio_pos(folio));
-			}
-			ks_snapshot_free(&snapshot);
-		}
+		window.offset = folio_pos(folio);
+		window.length = folio_size(folio);
+		err = ks_fill_read_window(&window, data, &bytes);
 		leave_fs(f, saved);
 		if (!err) {
 			memcpy_to_folio(folio, 0, data, folio_size(folio));
