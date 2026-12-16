@@ -116,11 +116,10 @@ int main(int argc, char **argv) {
   started = now();
   CHECK(write(append, "once", 4) == 4);
   CHECK(now() - started >= 1.0);
-  /* The CAS can recover visibility by its exact after-image. Its lost reply
-   * cannot certify all older uncheckpointed requests on that connection;
-   * explicit fsync must retain that uncertainty rather than invent durability. */
-  errno = 0;
-  CHECK(fsync(append) == -1 && errno == ESTALE);
+  /* A live owner drains the lost socket and accepts the reconciled CAS.
+   * Confirm the new connection actually fenced it before reading back. */
+  CHECK(!fsync(append));
+  control(argv[1], "check-fence");
   struct stat info;
   CHECK(!fstat(append, &info));
   CHECK(info.st_size == 4);

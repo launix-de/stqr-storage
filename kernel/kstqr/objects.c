@@ -43,6 +43,14 @@ static bool nullid(stqr_object_id id)
 /* A single owner connection can carry many requests. Only encoding/framing
  * holds rpc->lock; reply callbacks complete independent callers and folios. */
 static int ks_reconnect_owner_wait(struct ks_fs *,struct ks_rpc *,const stqr_request_owner *);
+struct ks_owner_dial {
+	struct ks_owner_dial *next;
+	stqr_request_owner ticket;
+	struct completion done;
+	unsigned users;
+	int result;
+};
+static int ks_dial_owner(struct ks_fs *, struct ks_rpc *, const stqr_request_owner *);
 static void ks_rpc_readable(void *);
 /* Reauthentication may wait for an offline owner. Keep the receiver runnable
  * so the same client's healthy owner sockets still complete independently. */
@@ -166,6 +174,46 @@ bool ks_transport_retryable(stqr_client *client, int err)
 /* Entry/return holds framing. Socket deadlines and retry waits belong to a
  * private owner dial, never the shared client lock or another healthy owner. */
 static int ks_reconnect_owner_wait(struct ks_fs *f,struct ks_rpc *rpc,const stqr_request_owner *owner)
+{
+	/* Keep the ticket stable while the framing lock is dropped. A different
+	 * owner may fail or recover independently while this dial is in flight. */
+	struct ks_owner_dial *dial, **link;
+	int err;
+
+	for (dial = rpc->dials; dial; dial = dial->next) {
+		if (dial->ticket.owner != owner->owner ||
+		    memcmp(&dial->ticket.client, &owner->client, sizeof(owner->client)))
+			continue;
+		dial->users++;
+		mutex_unlock(&rpc->lock);
+		err = wait_for_completion_killable(&dial->done);
+		mutex_lock(&rpc->lock);
+		/* A cancelled leader has no result for other callers. Let them
+		 * resubmit under their own identity and elect a new leader. */
+		err = err ? -EINTR : (dial->result == -EINTR ? 0 : dial->result);
+		goto put;
+	}
+	dial = sq_alloc(sizeof(*dial));
+	if (!dial)
+		return -ENOMEM;
+	dial->ticket = *owner;
+	dial->users = 1;
+	init_completion(&dial->done);
+	dial->next = rpc->dials;
+	rpc->dials = dial;
+	err = ks_dial_owner(f, rpc, &dial->ticket);
+	dial->result = err;
+	for (link = &rpc->dials; *link != dial; link = &(*link)->next)
+		;
+	*link = dial->next;
+	complete_all(&dial->done);
+put:
+	if (!--dial->users)
+		sq_free(dial);
+	return err;
+}
+
+static int ks_dial_owner(struct ks_fs *f, struct ks_rpc *rpc, const stqr_request_owner *owner)
 {
     stqr_client *client=rpc->client;
     unsigned pause=20;

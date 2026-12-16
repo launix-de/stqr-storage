@@ -18,29 +18,32 @@ import (
 )
 
 type kernelOutageFixture struct {
-	mu                sync.Mutex
-	handler           http.Handler
-	listener          net.Listener
-	server            *http.Server
-	address           string
-	connections       map[*kernelOutageConnection]bool
-	ctx               context.Context
-	cancel            context.CancelFunc
-	workers           sync.WaitGroup
-	armed             atomic.Bool
-	drops             atomic.Int32
-	pauses            atomic.Int32
-	accepted          atomic.Int32
-	busyOpcode        atomic.Uint32
-	busyExpected      atomic.Uint32
-	busyCompleted     atomic.Bool
-	busyReplies       atomic.Int32
-	busyBaseline      atomic.Int32
-	busyChecked       atomic.Bool
-	busyStatChecked   atomic.Bool
-	busyDeleteChecked atomic.Bool
-	recoveryBaseline  atomic.Int32
-	recoveryChecked   atomic.Bool
+	mu                                 sync.Mutex
+	handler                            http.Handler
+	listener                           net.Listener
+	server                             *http.Server
+	address                            string
+	connections                        map[*kernelOutageConnection]bool
+	ctx                                context.Context
+	cancel                             context.CancelFunc
+	workers                            sync.WaitGroup
+	armed                              atomic.Bool
+	drops                              atomic.Int32
+	pauses                             atomic.Int32
+	accepted                           atomic.Int32
+	busyOpcode                         atomic.Uint32
+	busyExpected                       atomic.Uint32
+	busyCompleted                      atomic.Bool
+	busyReplies                        atomic.Int32
+	busyBaseline                       atomic.Int32
+	busyChecked                        atomic.Bool
+	busyStatChecked                    atomic.Bool
+	busyDeleteChecked                  atomic.Bool
+	recoveryBaseline                   atomic.Int32
+	challenges, upgrades               atomic.Int32
+	challengeBaseline, upgradeBaseline atomic.Int32
+	recoveredWrite, fenced             atomic.Bool
+	recoveryChecked                    atomic.Bool
 }
 type kernelOutageListener struct {
 	net.Listener
@@ -113,6 +116,21 @@ func (c *kernelOutageConnection) Write(p []byte) (int, error) {
 			if e == nil && m.Kind == client.Response && opcode == c.fixture.busyExpected.Load() && c.fixture.busyReplies.Load() == 1 {
 				c.fixture.busyCompleted.Store(true)
 			}
+			// A live owner can reconcile a lost CAS and fence the accepted
+			// after-image. Require both replies in order after the injected loss.
+			if e == nil && m.Kind == client.Response && c.fixture.drops.Load() > 0 {
+				d := client.Decoder{B: m.Body}
+				if d.V() < 300 && d.Err == nil {
+					switch m.Opcode {
+					case client.ObjectAccepted:
+						c.fixture.recoveredWrite.Store(true)
+					case client.ConnectionSync:
+						if c.fixture.recoveredWrite.Load() {
+							c.fixture.fenced.Store(true)
+						}
+					}
+				}
+			}
 			if e == nil && m.Kind == client.Response && (m.Opcode == 0x108 || m.Opcode == 0x118) {
 				d := client.Decoder{B: m.Body}
 				status := d.V()
@@ -180,7 +198,19 @@ func (f *kernelOutageFixture) pause() error {
 func startKernelOutageFixture(t *testing.T, s *Server) (string, string, *kernelOutageFixture) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
-	f := &kernelOutageFixture{handler: s.Handler(), address: "127.0.0.1:0", connections: map[*kernelOutageConnection]bool{}, ctx: ctx, cancel: cancel}
+	f := &kernelOutageFixture{address: "127.0.0.1:0", connections: map[*kernelOutageConnection]bool{}, ctx: ctx, cancel: cancel}
+	// Authentication uses a short-lived challenge socket followed by a
+	// WebSocket. Require exactly one of each for all concurrent readers.
+	handler := s.Handler()
+	f.handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/auth/challenge":
+			f.challenges.Add(1)
+		case "/api/ws":
+			f.upgrades.Add(1)
+		}
+		handler.ServeHTTP(w, r)
+	})
 	f.mu.Lock()
 	e := f.startLocked()
 	f.mu.Unlock()
@@ -229,15 +259,27 @@ func startKernelOutageFixture(t *testing.T, s *Server) (string, string, *kernelO
 			}
 			checked.Store(true)
 		case "/check-recovery":
-			if got := f.accepted.Load() - f.recoveryBaseline.Load(); got != 1 {
+			tcp := f.accepted.Load() - f.recoveryBaseline.Load()
+			challenges := f.challenges.Load() - f.challengeBaseline.Load()
+			upgrades := f.upgrades.Load() - f.upgradeBaseline.Load()
+			if tcp != 2 || challenges != 1 || upgrades != 1 {
+				t.Logf("recovery sockets=%d challenges=%d upgrades=%d", tcp, challenges, upgrades)
 				http.Error(w, "parallel readers did not share one reconnect", 500)
 				return
 			}
 			f.recoveryChecked.Store(true)
 		case "/offline":
 			f.recoveryBaseline.Store(f.accepted.Load())
+			f.challengeBaseline.Store(f.challenges.Load())
+			f.upgradeBaseline.Store(f.upgrades.Load())
 			if e := f.pause(); e != nil {
 				http.Error(w, e.Error(), 500)
+				return
+			}
+		case "/check-fence":
+			if !f.fenced.Load() {
+				t.Logf("missing fence after reconciliation: write=%t", f.recoveredWrite.Load())
+				http.Error(w, "missing fence", 500)
 				return
 			}
 		case "/lose-cas-reply":

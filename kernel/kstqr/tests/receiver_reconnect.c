@@ -10,11 +10,12 @@
 #include <string.h>
 #include <errno.h>
 #include <stdatomic.h>
+#include <unistd.h>
 typedef uint64_t u64;typedef struct{unsigned char bytes[16];}stqr_id;typedef struct{stqr_id client;u64 owner;}stqr_request_owner;
 struct work_struct{void(*fn)(struct work_struct*);atomic_bool queued;pthread_t thread;bool started;};
 struct mutex{pthread_mutex_t native;};
 typedef struct{bool nonblocking_owners;stqr_request_owner failed;unsigned active,polls;}stqr_client;
-struct ks_fs;struct ks_rpc{struct ks_fs*fs;struct mutex lock;stqr_client*client;struct work_struct receive,reconnect;stqr_request_owner reconnect_owner;bool reconnect_scheduled,reconnect_stopping,receive_started;u64 reconnect_epoch;};
+struct ks_fs;struct ks_rpc{struct ks_fs*fs;struct ks_owner_dial*dials;struct mutex lock;stqr_client*client;struct work_struct receive,reconnect;stqr_request_owner reconnect_owner;bool reconnect_scheduled,reconnect_stopping,receive_started;u64 reconnect_epoch;};
 #define KS_RPC_SLOTS 1
 struct ks_fs{bool stopping;struct ks_rpc rpc[KS_RPC_SLOTS];};
 typedef struct{u64 owner;}stqr_owner_reconnect;
@@ -42,6 +43,25 @@ static void stqr_owner_reconnect_cancel(stqr_owner_reconnect*p){cancelled++;free
 static void ks_cache_reconnected(struct ks_fs*f){assert(f==active_rpc->fs);cache_ready++;}
 /* Old receive path calls this inline: it must fail before a simulated dial. */
 int ks_reconnect_wait(struct ks_fs*,stqr_client*);
+struct completion { bool ready; };
+static bool joined;
+#define sq_alloc(n) calloc(1,n)
+#define sq_free free
+static void init_completion(struct completion *c) { c->ready = false; }
+static void complete_all(struct completion *c) {
+	pthread_mutex_lock(&gate);
+	c->ready = true;
+	pthread_cond_broadcast(&changed);
+	pthread_mutex_unlock(&gate);
+}
+static int wait_for_completion_killable(struct completion *c) {
+	pthread_mutex_lock(&gate);
+	joined = true;
+	pthread_cond_broadcast(&changed);
+	while (!c->ready) pthread_cond_wait(&changed, &gate);
+	pthread_mutex_unlock(&gate);
+	return 0;
+}
 #include "receiver_actual.h"
 static void*run_work(void*arg){struct work_struct*w=arg;atomic_store(&w->queued,false);receiver_running=w==&active_rpc->receive;w->fn(w);receiver_running=false;return NULL;}
 static void start_work(struct work_struct*w){assert(atomic_load(&w->queued));w->started=true;assert(!pthread_create(&w->thread,NULL,run_work,w));}
@@ -63,4 +83,34 @@ static void queued_stop(void){struct ks_fs f;stqr_client c;fixture(&f,&c);drop=t
 static void*submit_independent(void*arg){struct ks_rpc*r=arg;mutex_lock(&r->lock);assert(stream_remaining>0);mutex_unlock(&r->lock);return NULL;}
 static void sustained_stream_fairness(void){struct ks_fs f;stqr_client c;fixture(&f,&c);stream_remaining=64;receive(active_rpc);assert(stream_remaining>0);assert(atomic_load(&active_rpc->receive.queued));pthread_t submitter;assert(!pthread_create(&submitter,NULL,submit_independent,active_rpc));assert(!pthread_join(submitter,NULL));assert(c.polls==1&&stream_remaining==63);while(atomic_load(&active_rpc->receive.queued))receive(active_rpc);assert(!stream_remaining&&c.polls==66);ks_rpc_stop(active_rpc);pthread_mutex_destroy(&active_rpc->lock.native);}
 static void stop_during_self_requeue(void){struct ks_fs f;stqr_client c;fixture(&f,&c);stream_remaining=1;gap_enabled=true;atomic_store(&active_rpc->receive.queued,true);start_work(&active_rpc->receive);pthread_mutex_lock(&gate);while(!gap_entered)pthread_cond_wait(&changed,&gate);pthread_mutex_unlock(&gate);pthread_t stopper;assert(!pthread_create(&stopper,NULL,stop_rpc,active_rpc));while(!atomic_load(&cancel_order)){struct timespec pause={.tv_nsec=1000000};nanosleep(&pause,NULL);}assert(removed&&!stopped);pthread_mutex_lock(&gate);release_gap=true;pthread_cond_broadcast(&changed);pthread_mutex_unlock(&gate);assert(!pthread_join(stopper,NULL));assert(stopped&&cancel_order==2&&!atomic_load(&active_rpc->receive.queued));pthread_mutex_destroy(&active_rpc->lock.native);}
-int main(void){sustained_stream_fairness();stop_during_self_requeue();blocked_A_healthy_B(false);blocked_A_healthy_B(true);queued_stop();puts("KSTQR_RECEIVER_RECONNECT_PASS healthy_B_polling stable_ticket queued_and_running_stop");return 0;}
+static void *join_dial(void *arg) {
+	struct ks_rpc *r = arg;
+	mutex_lock(&r->lock);
+	assert(!ks_reconnect_owner_wait(r->fs, r, &r->reconnect_owner));
+	mutex_unlock(&r->lock);
+	return NULL;
+}
+static void shared_dial(void) {
+	alarm(10);
+	struct ks_fs f;
+	stqr_client c;
+	pthread_t reader;
+	fixture(&f, &c);
+	struct ks_rpc *r = active_rpc;
+	drop = true;
+	receive(r);
+	start_work(&r->reconnect);
+	pthread_mutex_lock(&gate);
+	while (!waiting) pthread_cond_wait(&changed, &gate);
+	assert(!pthread_create(&reader, NULL, join_dial, r));
+	while (!joined) pthread_cond_wait(&changed, &gate);
+	assert(began == 1);
+	pthread_mutex_unlock(&gate);
+	finish_dial();
+	assert(!pthread_join(reader, NULL));
+	ks_rpc_stop(r);
+	assert(installed == 1 && cache_ready == 1 && !r->dials);
+	pthread_mutex_destroy(&r->lock.native);
+	alarm(0);
+}
+int main(void){sustained_stream_fairness();shared_dial();stop_during_self_requeue();blocked_A_healthy_B(false);blocked_A_healthy_B(true);queued_stop();puts("KSTQR_RECEIVER_RECONNECT_PASS healthy_B_polling stable_ticket queued_and_running_stop");return 0;}

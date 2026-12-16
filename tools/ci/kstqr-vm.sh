@@ -3,7 +3,7 @@
 set -euo pipefail
 mode=${1:?provide a focused VM mode}
 case "$mode" in
-  OVERLAY|DIRECTORY_CACHE|PLAIN_BIND|LOOP|READ_WINDOW|EDIT_RETRY|ENCRYPTED) ;;
+  OVERLAY|DIRECTORY_CACHE|PLAIN_BIND|LOOP|READ_WINDOW|EDIT_RETRY|ENCRYPTED|OUTAGE) ;;
   *) echo "Unsupported VM mode $mode" >&2; exit 2 ;;
 esac
 : "${STQR_KERNEL_IMAGE:?set a readable guest kernel image}"
