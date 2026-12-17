@@ -53,7 +53,7 @@ Unchanged files share their inode with the previous snapshot. Changed files get
 their own inode, and pruning an old snapshot preserves links in the remaining
 snapshots. Treat completed snapshots as immutable: writing an existing hardlink
 modifies every name for that inode. Use fresh destination directories and avoid
-`--inplace`. ACL preservation with `-A` is not supported. Native overlays do not
+`--inplace`. FUSE does not support ACL preservation with `-A`. Native overlays do not
 support hardlink creation.
 
 The opt-in `TestFilesystemRsyncLinkDest` runs real rsync through a FUSE mount,
@@ -114,8 +114,9 @@ represent their names and types, not pipe buffers or active socket connections.
 Two independent mounts, even on the same host, do not share an IPC endpoint.
 Bind mounts of the same existing mount retain its underlying inode identity.
 
-Character/block device nodes are not supported. POSIX ACLs, `security.*` xattrs
-and capability xattrs are not implemented. Filesystem xattr operations support
+Character/block device nodes are not supported. The [kstqr driver](kstqr.md#filesystem-behavior)
+supports POSIX access and default ACLs, `security.*` and capability xattrs.
+The FUSE adapter does not enforce POSIX ACLs or support `security.*`. Filesystem xattr operations support
 regular files/directories; the adapters require privilege for `trusted.*` and
 hide trusted names from unprivileged listings. These local VFS checks do not
 replace the server's bucket grants or isolate direct SDK users with write access.
@@ -166,4 +167,4 @@ STQR_TEST_KERNEL=1 STQR_KERNEL_IMAGE=/path/to/matching/vmlinuz \
 The kernel client supports shared writable mmap, including explicit sync and
 background writeback; see [kstqr semantics and tests](kstqr.md). The FUSE client
 still uses direct I/O for writable opens and does not provide shared writable
-mmap. Full home-application compatibility and POSIX ACLs remain separate work.
+mmap. Full home-application compatibility and FUSE ACL support remain separate work.

@@ -163,14 +163,14 @@ int ks_overlay_initialize(struct ks_fs *, const char *);
 int ks_overlay_validate_policy(struct ks_fs *, const char *);
 int ks_overlay_check_write(struct ks_fs *, stqr_object_id);
 void ks_overlay_stop(struct ks_fs *);
-int ks_overlay_newnode(struct ks_fs *, stqr_object_id, const char *, unsigned, u32, u32, unsigned,
+int ks_overlay_newnode(struct ks_fs *, stqr_object_id, const char *, const struct ks_node *,
 		       const char *, stqr_object_id *);
 int ks_overlay_remove(struct ks_fs *, stqr_object_id, const char *, bool);
 int ks_overlay_rename(struct ks_fs *, stqr_object_id, const char *, stqr_object_id, const char *,
 		      unsigned);
 int ks_overlay_copyup(struct ks_fs *, stqr_object_id);
 int ks_overlay_setattr(struct ks_fs *, stqr_object_id, struct iattr *);
-int ks_overlay_setxattr(struct ks_fs *, stqr_object_id, const char *, const void *, size_t, int);
+int ks_overlay_prepare_metadata(struct ks_fs *, stqr_object_id);
 int ks_cache_mark(struct ks_fs *, stqr_commit_mark *);
 void ks_cache_note_durable(struct ks_fs *, const stqr_commit_mark *);
 struct ks_rpc *ks_rpc_lock(struct ks_fs *, stqr_object_id);
@@ -199,10 +199,10 @@ int ks_open_root(struct ks_fs *, u32, u32, const char *, struct ks_snapshot *);
 int ks_read(struct ks_fs *, const struct ks_node *, void *, size_t, u64);
 int ks_directory_lookup(struct ks_fs *, const struct ks_node *, const char *, size_t, stqr_object_id *, bool *);
 int ks_directory(struct ks_fs *, const struct ks_node *, struct ks_entry **, size_t *);
-int ks_create(struct ks_fs *, stqr_object_id, const char *, unsigned, u32, u32, bool,
-	      stqr_object_id *);
+struct posix_acl *ks_read_acl(struct ks_fs *, stqr_object_id, int);
+int ks_write_acl(struct ks_fs *, stqr_object_id, int, struct posix_acl *, const umode_t *);
 int ks_newnode(struct ks_fs *, stqr_object_id, const char *, unsigned, u32, u32, unsigned,
-	       const char *, stqr_object_id *);
+	       const char *, struct posix_acl *, struct posix_acl *, stqr_object_id *);
 int ks_link(struct ks_fs *, stqr_object_id, const char *, stqr_object_id);
 int ks_getxattr(struct ks_fs *, stqr_object_id, const char *, void *, size_t);
 int ks_listxattr(struct ks_fs *, stqr_object_id, char *, size_t, bool);

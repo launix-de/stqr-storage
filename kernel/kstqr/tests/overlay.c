@@ -12,6 +12,7 @@
 #include <sys/xattr.h>
 #include <unistd.h>
 #define CHECK(x) do {if(!(x)){fprintf(stderr,"native overlay check failed: %s:%d %s (errno=%d)\n",__FILE__,__LINE__,#x,errno);exit(1);}}while(0)
+#include "acl.h"
 static unsigned long long writeback_batches(void)
 {
  char *line=NULL;size_t size=0;int mounted=0,found=0;unsigned long long count=0;
@@ -197,6 +198,7 @@ int main(int argc,char **argv){
   links("/readonly","go-alias",0);
   return 0;
  }
+ test_acl(0);
  legacy_local_index();
  atomic_checkpoint();
  mutable_sparse_read();

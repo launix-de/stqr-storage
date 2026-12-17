@@ -165,6 +165,25 @@ CAS intents. Destination ancestry is validated and enrolled when moving director
 so competing clients cannot silently introduce a directory cycle. Pending intents
 can be helped after interruption without recursive kernel-stack traversal.
 
+On STFS mounts and native overlays, use `setfacl` and `getfacl` for POSIX
+access and directory default ACLs. For example, on a directory you own:
+
+```sh
+setfacl -m u:12345:r-x,d:u:12345:r-x /mnt/shared
+getfacl -n /mnt/shared
+```
+
+New children inherit the directory default ACL subject to the requested mode.
+Without a default ACL, the process umask applies. With an extended access ACL,
+the group bits shown by `stat` reflect the ACL mask. Changing those bits with
+`chmod` limits named entries while preserving their individual permissions.
+
+The driver stores Linux ACLs as `system.posix_acl_access` and
+`system.posix_acl_default` in the existing STFS inode xattrs. All mounts must
+agree on numeric UIDs and GIDs. Use ACL-aware clients exclusively when relying
+on these rules. Older drivers, FUSE and direct bucket clients can ignore them.
+Bucket grants still control direct object access. FSLog does not support ACLs.
+
 Ordinary data and index objects retain their IDs and are edited in place under
 recoverable inode intents. A byte-compared inode CAS publishes the decided
 metadata image. Partial writes preserve unaffected data; sparse extensions store
@@ -286,8 +305,8 @@ send operation to avoid delaying a small payload behind its separate header.
 
 ## Current boundaries
 
-- **This is not yet a complete developer-home filesystem.** POSIX ACLs and broader
-  application compatibility testing remain. User/trusted xattrs
+- **This is not yet a complete developer-home filesystem.** Broader application
+  compatibility testing remains. User/trusted xattrs
   and security/capability xattrs work; device nodes are not implemented. Keep a
   real home on its existing filesystem while evaluating this client.
 - Native overlays use the same STOR/STOM format as Go/FUSE. Hardlink creation

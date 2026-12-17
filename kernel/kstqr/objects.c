@@ -1795,6 +1795,8 @@ int ks_write(struct ks_fs *f, stqr_object_id id, u64 *position, const void *data
 			return err;
 	}
 }
+#include "acl.c"
+
 static int ks_plain_setattr(struct ks_fs *f, stqr_object_id id, struct iattr *attr)
 {
 	unsigned delay = 0;
@@ -1805,6 +1807,7 @@ static int ks_plain_setattr(struct ks_fs *f, stqr_object_id id, struct iattr *at
 		struct ks_snapshot old;
 		struct ks_node next;
 		struct segments in = {0}, out = {0};
+		struct buf acl_attrs = {0};
 		u8 *small = NULL;
 		err = ks_snapshot(f, id, &old);
 		if (err)
@@ -1835,8 +1838,10 @@ static int ks_plain_setattr(struct ks_fs *f, stqr_object_id id, struct iattr *at
 
 			next.mtime = ktime_get_real_ns();
 		}
-		if (attr->ia_valid & ATTR_MODE)
+		if (!err && (attr->ia_valid & ATTR_MODE)) {
 			next.mode = attr->ia_mode & 07777;
+			err = chmod_acl(&next, &acl_attrs);
+		}
 		if (attr->ia_valid & ATTR_UID)
 			next.uid = from_kuid(&init_user_ns, attr->ia_uid);
 		if (attr->ia_valid & ATTR_GID)
@@ -1858,6 +1863,7 @@ static int ks_plain_setattr(struct ks_fs *f, stqr_object_id id, struct iattr *at
 			err = node_cas(f, &old, &next);
 		if ((err == -EAGAIN || err == -ENOENT) && snapshot_changed(f, &old))
 			err = -EAGAIN;
+		drop(&acl_attrs);
 		ks_snapshot_free(&old);
 		edits_free(next.edits);
 		next.edits = NULL;
@@ -2189,17 +2195,10 @@ int ks_open_root(struct ks_fs *f, u32 uid, u32 gid, const char *whitelist,
 		err = ks_snapshot(f, ks_root_id, root);
 	return err;
 }
-int ks_create(struct ks_fs *f, stqr_object_id parent, const char *name, unsigned mode, u32 uid,
-	      u32 gid, bool dir, stqr_object_id *created)
+static int ks_plain_newnode(struct ks_fs *f, stqr_object_id parent, const char *name,
+			    const struct ks_node *init, const char *target, stqr_object_id *created)
 {
-	return ks_newnode(f, parent, name, mode, uid, gid, dir ? 2 : 1, NULL, created);
-}
-int ks_newnode(struct ks_fs *f, stqr_object_id parent, const char *name, unsigned mode, u32 uid,
-	       u32 gid, unsigned kind, const char *target, stqr_object_id *created)
-{
-	if (f->lower)
-		return ks_overlay_newnode(f, parent, name, mode, uid, gid, kind, target, created);
-
+	unsigned kind = init->kind;
 	unsigned delay = 0;
 	int err;
 	bool made = false;
@@ -2223,11 +2222,7 @@ int ks_newnode(struct ks_fs *f, stqr_object_id parent, const char *name, unsigne
 		if (!err && find_sorted_entry(entries, n, name) >= 0)
 			err = -EEXIST;
 		if (!err && !made) {
-			struct ks_node child = {.kind = kind,
-						.mode = mode & 07777,
-						.uid = uid,
-						.gid = gid,
-						.links = kind == 2 ? 2 : 1};
+			struct ks_node child = *init;
 			struct buf raw = {0}, child_content = {0};
 			child.mtime = child.atime = child.ctime = ktime_get_real_ns();
 			if (kind == 2) {
@@ -2268,6 +2263,32 @@ int ks_newnode(struct ks_fs *f, stqr_object_id parent, const char *name, unsigne
 			return err;
 	}
 }
+int ks_newnode(struct ks_fs *f, stqr_object_id parent, const char *name, unsigned mode, u32 uid,
+	       u32 gid, unsigned kind, const char *target, struct posix_acl *access,
+	       struct posix_acl *def, stqr_object_id *created)
+{
+	struct buf attrs = {0};
+	struct ks_node init = {.kind = kind, .mode = mode & 07777, .uid = uid, .gid = gid,
+			       .links = kind == 2 ? 2 : 1};
+	int err;
+
+	if (access || def) {
+		number(&attrs, !!access + !!def, 4);
+		initial_acl(&attrs, ACL_TYPE_ACCESS, access);
+		initial_acl(&attrs, ACL_TYPE_DEFAULT, def);
+		init.xattrs = attrs.p;
+		init.xattrs_size = attrs.n;
+	}
+	if (attrs.err)
+		err = attrs.err;
+	else if (f->lower)
+		err = ks_overlay_newnode(f, parent, name, &init, target, created);
+	else
+		err = ks_plain_newnode(f, parent, name, &init, target, created);
+	drop(&attrs);
+	return err;
+}
+
 static void member_free(struct member *m)
 {
 	drop(&m->before);
@@ -2693,39 +2714,24 @@ static int xattr_name(const char *name)
 int ks_getxattr(struct ks_fs *f, stqr_object_id id, const char *name, void *buffer, size_t size)
 {
 	struct ks_snapshot s;
-	struct buf d = {0};
-	unsigned n, at;
+	const u8 *value;
+	size_t len;
 	int err = xattr_name(name);
 	if (err)
 		return err;
 	err = ks_snapshot(f, id, &s);
 	if (err)
 		return err;
-	d.p = (u8 *)s.node.xattrs;
-	d.n = s.node.xattrs_size;
-	if (!d.p) {
+	value = node_xattr(&s.node, name, &len);
+	if (!value)
 		err = -ENODATA;
-		goto out;
+	else if (buffer && size < len)
+		err = -ERANGE;
+	else {
+		if (buffer && len)
+			memcpy(buffer, value, len);
+		err = len;
 	}
-	n = readnum(&d, 4);
-	err = -ENODATA;
-	for (at = 0; at < n; at++) {
-		const u8 *key, *value;
-		size_t kn, vn;
-		key = readblob(&d, &kn);
-		value = readblob(&d, &vn);
-		if (kn == strlen(name) && !memcmp(key, name, kn)) {
-			if (buffer && size < vn)
-				err = -ERANGE;
-			else {
-				if (buffer && vn)
-					memcpy(buffer, value, vn);
-				err = vn;
-			}
-			break;
-		}
-	}
-out:
 	ks_snapshot_free(&s);
 	return err;
 }
@@ -2768,11 +2774,11 @@ out:
 	ks_snapshot_free(&s);
 	return err;
 }
-static int ks_plain_setxattr(struct ks_fs *f, stqr_object_id id, const char *name,
-			     const void *value, size_t size, int flags)
+static int ks_update_xattr(struct ks_fs *f, stqr_object_id id, const char *name,
+			     const void *value, size_t size, int flags, const umode_t *mode)
 {
 	unsigned delay = 0;
-	int err = xattr_name(name);
+	int err = f->lower ? ks_overlay_prepare_metadata(f, id) : 0;
 	if (err)
 		return err;
 	if (f->readonly)
@@ -2790,7 +2796,8 @@ static int ks_plain_setxattr(struct ks_fs *f, stqr_object_id id, const char *nam
 		err = ks_snapshot(f, id, &s);
 		if (err)
 			return err;
-		if (s.node.kind != 1 && s.node.kind != 2) {
+		if (s.node.kind == 3 ||
+		    (s.node.kind > 2 && strcmp(name, XATTR_NAME_POSIX_ACL_ACCESS))) {
 			ks_snapshot_free(&s);
 			return -EPERM;
 		}
@@ -2808,10 +2815,10 @@ static int ks_plain_setxattr(struct ks_fs *f, stqr_object_id id, const char *nam
 		}
 		if (exists && (flags & XATTR_CREATE))
 			err = -EEXIST;
-		if (!exists && (!value || (flags & XATTR_REPLACE)))
+		if (!exists && ((!value && !mode) || (flags & XATTR_REPLACE)))
 			err = -ENODATA;
 		if (!err) {
-			unsigned next_count = count + (exists ? (value ? 0 : -1) : 1);
+			unsigned next_count = count + !!value - exists;
 			if (next_count > 128)
 				err = -ENOSPC;
 			number(&attrs, next_count, 4);
@@ -2848,6 +2855,8 @@ static int ks_plain_setxattr(struct ks_fs *f, stqr_object_id id, const char *nam
 				err = -ENOSPC;
 			if (!err) {
 				next = s.node;
+				if (mode)
+					next.mode = *mode & 07777;
 				next.xattrs = attrs.p;
 				next.xattrs_size = attrs.n;
 				next.ctime = ktime_get_real_ns();
@@ -2952,6 +2961,19 @@ int ks_setattr(struct ks_fs *f, stqr_object_id id, struct iattr *a)
 int ks_setxattr(struct ks_fs *f, stqr_object_id id, const char *n, const void *v, size_t z,
 		int flags)
 {
-	return f->lower ? ks_overlay_setxattr(f, id, n, v, z, flags)
-			: ks_plain_setxattr(f, id, n, v, z, flags);
+	return xattr_name(n) ?: ks_update_xattr(f, id, n, v, z, flags, NULL);
+}
+
+int ks_write_acl(struct ks_fs *f, stqr_object_id id, int type, struct posix_acl *acl,
+		 const umode_t *mode)
+{
+	struct buf value = {0};
+	int err;
+
+	if (acl)
+		encode_acl(&value, acl);
+	err = value.err ?: ks_update_xattr(f, id, posix_acl_xattr_name(type),
+					    value.p, value.n, 0, mode);
+	drop(&value);
+	return err;
 }

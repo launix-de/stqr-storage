@@ -1519,9 +1519,10 @@ static int ov_touch(struct ks_fs *f, struct ov_dir *d)
 	ks_snapshot_free(&base);
 	return err;
 }
-int ks_overlay_newnode(struct ks_fs *f, stqr_object_id parent, const char *name, unsigned mode,
-		       u32 uid, u32 gid, unsigned kind, const char *target, stqr_object_id *created)
+int ks_overlay_newnode(struct ks_fs *f, stqr_object_id parent, const char *name,
+		       const struct ks_node *init, const char *target, stqr_object_id *created)
 {
+	unsigned kind = init->kind;
 	int err = -EAGAIN;
 	stqr_object_id id = {{0}};
 	if (f->readonly)
@@ -1533,11 +1534,7 @@ int ks_overlay_newnode(struct ks_fs *f, stqr_object_id parent, const char *name,
 	for (;;) {
 		struct ks_overlay_state *s = NULL;
 		struct ov_dir *d;
-		struct ks_node node = {.kind = kind,
-				       .mode = mode & 07777,
-				       .uid = uid,
-				       .gid = gid,
-				       .links = kind == 2 ? 2 : 1};
+		struct ks_node node = *init;
 		char *path = NULL;
 		stqr_object_id old;
 		struct buf raw = {0};
@@ -1867,42 +1864,28 @@ done:
 	mutex_unlock(&f->overlay_lock);
 	return err;
 }
+int ks_overlay_prepare_metadata(struct ks_fs *f, stqr_object_id id)
+{
+	struct ks_snapshot s;
+	int err = ks_overlay_check_write(f, id);
+	if (err)
+		return err;
+	err = ks_overlay_snapshot(f, id, &s);
+	if (err)
+		return err;
+	bool dir = s.node.kind == 2;
+	ks_snapshot_free(&s);
+	if (!dir) {
+		err = ks_overlay_copyup(f, id);
+		if (err)
+			return err;
+	}
+	return 0;
+}
+
 int ks_overlay_setattr(struct ks_fs *f, stqr_object_id id, struct iattr *attr)
 {
-	struct ks_snapshot s;
-	int err = ks_overlay_check_write(f, id);
-	if (err)
-		return err;
-	err = ks_overlay_snapshot(f, id, &s);
-	if (err)
-		return err;
-	bool dir = s.node.kind == 2;
-	ks_snapshot_free(&s);
-	if (!dir) {
-		err = ks_overlay_copyup(f, id);
-		if (err)
-			return err;
-	}
-	return ks_plain_setattr(f, id, attr);
-}
-int ks_overlay_setxattr(struct ks_fs *f, stqr_object_id id, const char *name, const void *value,
-			size_t size, int flags)
-{
-	struct ks_snapshot s;
-	int err = ks_overlay_check_write(f, id);
-	if (err)
-		return err;
-	err = ks_overlay_snapshot(f, id, &s);
-	if (err)
-		return err;
-	bool dir = s.node.kind == 2;
-	ks_snapshot_free(&s);
-	if (!dir) {
-		err = ks_overlay_copyup(f, id);
-		if (err)
-			return err;
-	}
-	return ks_plain_setxattr(f, id, name, value, size, flags);
+	return ks_overlay_prepare_metadata(f, id) ?: ks_plain_setattr(f, id, attr);
 }
 static int ov_lower_kind(struct ks_fs *f, const char *path, unsigned *kind)
 {
