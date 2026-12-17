@@ -199,6 +199,8 @@ int ks_open_root(struct ks_fs *, u32, u32, const char *, struct ks_snapshot *);
 int ks_read(struct ks_fs *, const struct ks_node *, void *, size_t, u64);
 int ks_directory_lookup(struct ks_fs *, const struct ks_node *, const char *, size_t, stqr_object_id *, bool *);
 int ks_directory(struct ks_fs *, const struct ks_node *, struct ks_entry **, size_t *);
+int ks_create(struct ks_fs *, stqr_object_id, const char *, unsigned, u32, u32, bool,
+	      stqr_object_id *);
 struct posix_acl *ks_read_acl(struct ks_fs *, stqr_object_id, int);
 int ks_write_acl(struct ks_fs *, stqr_object_id, int, struct posix_acl *, const umode_t *);
 int ks_newnode(struct ks_fs *, stqr_object_id, const char *, unsigned, u32, u32, unsigned,

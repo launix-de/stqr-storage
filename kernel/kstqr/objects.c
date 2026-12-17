@@ -2195,6 +2195,11 @@ int ks_open_root(struct ks_fs *f, u32 uid, u32 gid, const char *whitelist,
 		err = ks_snapshot(f, ks_root_id, root);
 	return err;
 }
+int ks_create(struct ks_fs *f, stqr_object_id parent, const char *name, unsigned mode, u32 uid,
+	      u32 gid, bool dir, stqr_object_id *created)
+{
+	return ks_newnode(f, parent, name, mode, uid, gid, dir ? 2 : 1, NULL, NULL, NULL, created);
+}
 static int ks_plain_newnode(struct ks_fs *f, stqr_object_id parent, const char *name,
 			    const struct ks_node *init, const char *target, stqr_object_id *created)
 {
