@@ -26,6 +26,7 @@
 #define inode_state_read_once(inode) READ_ONCE((inode)->i_state)
 #endif
 #include <linux/xattr.h>
+#include <linux/posix_acl.h>
 #include "adaptive.h"
 #include <net/net_namespace.h>
 #define KS_READ_BYTES (1U << 20)
@@ -95,6 +96,13 @@ static void update_inode(struct inode *i, const struct ks_node *n, const stqr_in
 		WRITE_ONCE(KS_I(i)->invalidate, true);
 	KS_I(i)->proof = proof;
 	KS_I(i)->upper_absent = n->upper_absent;
+	/* ACLs have the same lifetime as the observed inode attributes. */
+	if (n->xattrs_size > 4)
+		forget_all_cached_acls(i);
+	else {
+		set_cached_acl(i, ACL_TYPE_ACCESS, NULL);
+		set_cached_acl(i, ACL_TYPE_DEFAULT, NULL);
+	}
 	i->i_mode = node_mode(n);
 	set_nlink(i, n->removed ? 0 : n->links);
 	i_uid_write(i, n->uid);
@@ -542,6 +550,7 @@ static int create_common(struct mnt_idmap *idmap, struct inode *parent, struct d
 			 umode_t mode, unsigned kind, const char *target)
 {
 	struct ks_fs *f = parent->i_sb->s_fs_info;
+	struct posix_acl *access = NULL, *def = NULL;
 	stqr_object_id id;
 	struct ks_snapshot s;
 	u32 uid = from_kuid(&init_user_ns, current_fsuid());
@@ -556,8 +565,18 @@ static int create_common(struct mnt_idmap *idmap, struct inode *parent, struct d
 		if (kind == 2)
 			mode |= S_ISGID;
 	}
+	if (kind != 3) {
+		if (kind == 2)
+			mode |= S_IFDIR;
+		err = posix_acl_create(parent, &mode, &def, &access);
+		if (err)
+			return err;
+	}
 	saved = enter_fs(f);
-	err = ks_newnode(f, KS_I(parent)->id, d->d_name.name, mode, uid, gid, kind, target, &id);
+	err = ks_newnode(f, KS_I(parent)->id, d->d_name.name, mode, uid, gid, kind, target,
+			 access, def, &id);
+	posix_acl_release(access);
+	posix_acl_release(def);
 	if (!err) {
 		err = ks_snapshot(f, id, &s);
 		if (!err) {
@@ -1938,6 +1957,46 @@ static const struct file_operations ks_dir_fops = {
     .iterate_shared = ks_iterate,
     .fsync = ks_fsync,
 };
+static struct posix_acl *ks_get_inode_acl(struct inode *i, int type, bool rcu)
+{
+	struct ks_fs *f = i->i_sb->s_fs_info;
+	struct posix_acl *acl;
+	unsigned saved;
+
+	if (rcu)
+		return ERR_PTR(-ECHILD);
+	saved = enter_fs(f);
+	acl = ks_read_acl(f, KS_I(i)->id, type);
+	leave_fs(f, saved);
+	return acl;
+}
+
+static int ks_set_acl(struct mnt_idmap *idmap, struct dentry *d, struct posix_acl *acl, int type)
+{
+	struct inode *i = d_inode(d);
+	struct ks_fs *f = i->i_sb->s_fs_info;
+	umode_t mode = i->i_mode;
+	bool update_mode = type == ACL_TYPE_ACCESS && acl;
+	unsigned saved;
+	int err;
+
+	if (idmap != &nop_mnt_idmap)
+		return -EOPNOTSUPP;
+	if (update_mode) {
+		err = posix_acl_update_mode(idmap, i, &mode, &acl);
+		if (err)
+			return err;
+	}
+	saved = enter_fs(f);
+	err = ks_write_acl(f, KS_I(i)->id, type, acl, update_mode ? &mode : NULL);
+	if (!err) {
+		forget_cached_acl(i, type);
+		err = refresh_inode(i);
+	}
+	leave_fs(f, saved);
+	return err;
+}
+
 static int ks_xattr_get(const struct xattr_handler *handler, struct dentry *d, struct inode *i,
 			const char *name, void *buffer, size_t size)
 {
@@ -1989,8 +2048,11 @@ static const struct xattr_handler ks_security_xattr = {
 static const struct xattr_handler *const ks_xattrs[] = {&ks_user_xattr, &ks_trusted_xattr,
 							&ks_security_xattr, NULL};
 static const struct inode_operations ks_file_ops = {
+    .get_inode_acl = ks_get_inode_acl, .set_acl = ks_set_acl,
     .getattr = ks_getattr, .setattr = ks_setattr_vfs, .listxattr = ks_listxattr_vfs};
 static const struct inode_operations ks_dir_ops = {
+    .get_inode_acl = ks_get_inode_acl,
+    .set_acl = ks_set_acl,
     .lookup = ks_lookup,
     .symlink = ks_symlink,
     .link = ks_link_vfs,
@@ -2068,6 +2130,7 @@ static void ks_invalidate_one(struct inode *i)
 		changed = true;
 	}
 	mutex_lock(&KS_I(i)->metadata_lock);
+	forget_all_cached_acls(i);
 	WRITE_ONCE(KS_I(i)->revalidate, true);
 	if (changed)
 		WRITE_ONCE(KS_I(i)->invalidate, true);
@@ -2425,6 +2488,8 @@ static int ks_fill_super(struct super_block *sb, struct fs_context *fc)
 		return -ENOMEM;
 	}
 	sb->s_xattr = c->log_format ? NULL : ks_xattrs;
+	if (!c->log_format)
+		sb->s_flags |= SB_POSIXACL;
 	sb->s_fs_info = f;
 	sb->s_op = &ks_super_ops;
 	sb->s_blocksize = PAGE_SIZE;

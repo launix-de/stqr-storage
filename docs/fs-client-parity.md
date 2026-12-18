@@ -29,7 +29,7 @@ into the host kernel for this audit.
 | Access existing Linux hardlinks | Yes | Yes | Shared inode/content |
 | FIFO and Unix socket nodes | Yes, IPC local to a mount | Yes, IPC local to a mount | No equivalent native creation/open support |
 | `user.*` / privileged `trusted.*` xattrs | Yes | Yes | `user.*` callbacks; privileged `trusted.*` access rejected |
-| POSIX ACLs, `security.*` / capability xattrs | Unsupported | Unsupported | No full Windows ACL/security-descriptor implementation |
+| POSIX ACLs, `security.*` / capability xattrs | Yes on STFS | Unsupported | No full Windows ACL/security-descriptor implementation |
 | Character/block special files inside FS format | Unsupported | Unsupported | Unsupported |
 | Explicit filesystem durability barrier | fsync/fdatasync/msync/syncfs | fsync/fsyncdir | Fsync/Fsyncdir callbacks |
 | Ordinary close is a durability barrier | No blanket guarantee | No | No |

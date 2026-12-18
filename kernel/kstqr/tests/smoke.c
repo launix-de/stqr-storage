@@ -31,6 +31,9 @@ static void save(const char *path, const char *text)
     REQUIRE(!fsync(fd));
     REQUIRE(!close(fd));
 }
+#define CHECK REQUIRE
+#include "acl.h"
+#undef CHECK
 int main(void)
 {
     struct statvfs space;
@@ -43,6 +46,8 @@ int main(void)
     char *mapped;
     setvbuf(stdout, NULL, _IOLBF, 0);
     explicit_sync_policy();
+    puts("kstqr: POSIX ACLs");
+    test_acl(1);
     puts("kstqr: setgid directory inheritance");
     REQUIRE(!mkdir("/mnt/setgid", 0777));
     REQUIRE(!chown("/mnt/setgid", 0, 45678));
