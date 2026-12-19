@@ -2,6 +2,19 @@
 
 **An easy to configure storage management system. Start with one disk. Grow on your own terms.**
 
+## Features at a glance
+
+- S3-compatible object storage
+- Linux filesystem mounts through FUSE
+- Linux kernel module for filesystem mounts
+- Linux kernel module for block devices
+- Windows drive letters through WinFsp
+- End-to-end encrypted buckets with client-side keys
+- iPXE boot disks for diskless machines
+- PAM-managed home directory mounts
+- Native object API for MemCP storage integration
+- QEMU VM disks through NBD
+
 ### Physical view: start small, add capacity
 
 ```text
@@ -49,10 +62,10 @@ storage concept from one node and one disk to a petabyte-scale cluster, adding
 drives and nodes as your needs grow.
 
 Use it for an expanding media library, shared application files or application
-storage. Access data through a Linux FUSE mount, the native Go API or an
-S3-compatible endpoint built into the daemon. Add volumes and nodes to extend
-capacity while applications keep their bucket and object addresses. The name
-is a nod to *store* and *SPQR*.
+storage. Access data through Linux FUSE or kernel mounts, Windows drive letters,
+the native Go, C or JavaScript API, or the S3-compatible endpoint built into the
+daemon. Add volumes and nodes to extend capacity while applications keep their
+bucket and object addresses. The name is a nod to *store* and *SPQR*.
 
 ## Why STQR exists
 
@@ -88,10 +101,11 @@ for getting started.
 - **Placement under your control.** Choose storage classes and placement groups
   for buckets. Capacity-driven range migration distributes data across eligible
   volumes; volume and node drains move data before hardware is removed.
-- **Several ways to use the same storage.** Mount files with FUSE, use native
-  object operations, connect an S3 client to the daemon's HTTP endpoint, or
-  expose virtual disks through NBD.
-  Each frontend has its own data format; use a dedicated bucket for each.
+- **Several ways to use the same storage.** Mount files with FUSE, the Linux
+  kernel client or WinFsp; use native object operations or S3; or expose virtual
+  disks through NBD or the Linux kernel client.
+  Linux FUSE, `kstqr` and WinFsp share one filesystem format; S3 and block
+  devices use separate formats. Use a dedicated bucket for each format.
 
 The zero-config starting experience uses generated defaults and dashboard setup;
 advanced configuration remains available as your requirements grow.
@@ -102,7 +116,7 @@ advanced configuration remains available as your requirements grow.
 | --- | --- |
 | **Growing media collections and NAS** | A mounted namespace backed by storage that can grow across disks and nodes |
 | **VM-host clusters** | Named sparse virtual disks through standard NBD, with PG-controlled disk replication and explicit flush barriers |
-| **Database clusters, including memcp** | Native object access, partial updates, append and CAS, with application-level coordination kept in the database |
+| **Database clusters, including MemCP** | Native object access, partial updates, append and CAS; a database-side storage adapter provides the integration and coordination |
 | **S3 object storage** | An integrated S3-compatible endpoint for existing SDKs, upload tools and applications |
 | **PHP and web-server clusters** | A shared view of application scripts, with optional private writable overlays for configuration and local files |
 | **Diskless machines and user homes** | Ubuntu/Debian image preparation, a PXE boot gateway and PAM-controlled mounts of per-user home buckets |
@@ -118,37 +132,19 @@ Several PHP workers or hosts can mount the same code bucket readonly. Each can
 add a private upper bucket for configuration and writable application files.
 The upper can live on a local STQR server while the shared lower lives on a
 remote server. Each application instance gets the same base scripts and its own
-writable view, without copying the entire code tree.
-
-```text
-                     shared code bucket
-                       /           \
-                 readonly         readonly
-                    |                 |
-             private upper A   private upper B
-                    |                 |
-               PHP mount A       PHP mount B
-```
-
-The overlay stores deletion markers in directory metadata. A permissions-only
-change keeps a reference to the original content; a partial write stores the
-changed ranges and references the remaining lower data. This avoids copying a
-whole large file just to change a few bytes.
-
-A whitelist such as `conf.json,files/` restricts writes to that file and
-directory tree. It is persisted in the upper bucket so a remount retains the
-same policy. Reads can still reach the rest of the shared code. This is a
-filesystem policy: users with direct writable SDK credentials can access the
-bucket outside FUSE.
-
-The integration tests exercise multiple mounts and private uppers, PHP OPcache,
-readonly mmap, local `flock`/`LOCK_EX`, permissions, remounts and cleanup.
+writable view without copying the entire code tree. Metadata-only changes and
+partial writes retain references to unchanged lower content. A persisted
+whitelist such as `conf.json,files/` limits writes through the filesystem view;
+direct SDK access to the writable bucket still follows its bucket grants.
+See [native overlays](docs/client-api.md#native-readonly-and-overlay-mounts)
+for mount options and the tested PHP/OPcache workflow.
 
 ## Implementation status
 
 STQR implements storage across multiple nodes, an administration dashboard,
-native Go and C clients, Linux and Windows filesystem clients, an integrated S3
-endpoint, NBD virtual disks and networkboot tools.
+native Go, C and JavaScript clients, Linux and Windows filesystem clients,
+client-side encrypted buckets, an integrated S3 endpoint, Linux kernel block
+devices, NBD virtual disks and networkboot tools.
 The cluster distributes object ranges across primary owners, routes clients to
 those owners and migrates ranges as capacity and placement requirements change.
 
@@ -158,16 +154,18 @@ those owners and migrates ranges as capacity and placement requirements change.
 | Object API | `Get`, `Put`, ranged access, atomic `Append`, `Trunc`, `Delete`, `Stat`, whole-object and ranged CAS, streaming transfers and retry deduplication |
 | Storage | File and Linux raw-device volumes, volatile RAM volumes, checksums, crash recovery, grow/rescan, compaction and scrub |
 | Placement | Central PG storage/replication policies, node/volume filters, capacity distribution and migration for policy changes |
-| Dashboard | Users, grants, S3 keys, quotas/guarantees, PG editing, node/volume management and live statistics; searchable bucket/user lists with endless scrolling |
+| Dashboard | Users, grants, S3 keys, bucket and user-prefix quotas, PG editing, node/volume management and live statistics; optional format plugins for inspecting bucket data |
 | Go client | Authenticated, bucket-bound connections, direct routing to range owners, reconnects and request IDs for retry deduplication |
 | C client | Native static/shared library, object operations, subscriptions and Sync; range-owner redirects including streamed mutations |
+| JavaScript client | Native browser/Node SDK, direct routing or same-origin dashboard tunnel, object operations, subscriptions and Sync; see [JavaScript SDK](client/js/README.md) |
+| Encrypted buckets | Client-side object-ID and value encryption with per-bucket keys sealed to granted users; the server stores ciphertext and public-key grants; see [encrypted buckets](docs/encrypted-buckets.md) |
 | S3 | GET/HEAD/PUT/DELETE, ranges/conditions, listing, multipart, copy, bulk delete, checksums, SigV4, presigned URLs and private/public-read object ACLs |
 | Linux FUSE | Read/write and readonly mounts, permissions, sparse files, rename, symlinks, hardlinks, xattrs, FIFO/socket inodes, live capacity reporting and offline `--fsck` |
-| Linux kernel client | Standalone `kstqr` mounts sharing the normal native filesystem format, subscriptions, mmap/writeback and live capacity reporting; see [kernel documentation](kernel/kstqr/README.md) |
+| Linux kernel client | Standalone `kstqr` filesystem mounts sharing the normal native format, subscriptions, mmap/writeback, POSIX ACLs and live capacity reporting; also exports named buckets as Linux block devices; see [kernel documentation](docs/kstqr.md) |
 | Windows client | WinUI configuration, WinFsp drive letters, native overlays, shared user attributes, encrypted profiles, login startup and Explorer notifications; see [windows/](windows/README.md) |
 | Native overlays | Partial-content copy-up, metadata overrides, whiteouts and persisted write whitelists |
 | Virtual disks | Named sparse block devices, QEMU-compatible NBD exports, ranged I/O, FLUSH/FUA and TRIM; no QEMU rebuild required |
-| Networkboot | Template installation/editing, boot-artifact publication, PXE gateway, per-machine writable sessions and PAM home activation |
+| Networkboot and PAM | Template installation/editing, boot-artifact publication, iPXE gateway, per-machine writable sessions and PAM-managed personal home buckets |
 
 Placement groups share a storage policy across any number of buckets. A bucket
 keeps its own name, access grants and quotas, while its PG controls storage class,
@@ -241,9 +239,10 @@ parallel builds. Build the complete Windows executable on Windows with `make win
 
 The complete build requires GNU Make, Go 1.24+, a C11 compiler, OpenSSL development
 headers/libraries, static libc, PAM development headers/runtime (`libpam0g-dev`
-on Debian/Ubuntu) and Python 3.12+. The kernel module requires
-Linux 7.0 headers; `make kernel KDIR=/path/to/kernel/build` selects the target
-kernel's headers. `make windows-resources` updates the checked-in Windows resource
+on Debian/Ubuntu) and Python 3.12+. The kernel module requires headers matching
+the target kernel; the current adapter is validated on Linux 7.0.
+`make kernel KDIR=/path/to/kernel/build` selects those headers.
+`make windows-resources` updates the checked-in Windows resource
 when its manifest/resource script changes and requires `llvm-rc` and `llvm-cvtres`;
 the Windows target also checks that dependency automatically.
 
@@ -345,11 +344,24 @@ for examples, password files, size checks and incremental-transfer semantics.
 
 Linux also has a standalone [kernel client](docs/kstqr.md) with no resident FUSE
 process. It shares normal filesystem buckets with FUSE and supports native page
-cache/mmap writeback. Its C transport follows validated range-owner redirects.
+cache/mmap writeback, POSIX ACLs and `security.*` xattrs. It can also mount a
+named block-device bucket with `-o bd`, exposing real Linux block devices that
+use the same disk format as the NBD exporter. Its C transport follows validated
+range-owner redirects.
 The [Windows client](windows/README.md) mounts the
 same normal filesystem format through WinFsp. Its setup dialog can save an
 encrypted per-user profile and reconnect a drive at login; subscription updates
 notify Explorer about remote changes. Frontend-specific limits are in those guides.
+
+### Encrypt a bucket end to end
+
+An encrypted bucket stores ciphertext on the server. Client libraries encrypt
+object IDs and values with a per-bucket key; the dashboard seals that key to the
+public credential of each granted user in browser JavaScript. Adding a grant
+requires an existing granted user's key. Passwords, private keys and the bucket
+key stay on clients. Encrypted buckets work with native clients and filesystem
+mounts; the integrated S3 endpoint refuses them. See [encrypted buckets](docs/encrypted-buckets.md)
+for the key, grant and format contract.
 
 ### Connect an S3 application
 
@@ -408,10 +420,13 @@ and exporter limits.
 
 The [networkboot tools](networkboot/README.md) use these disks to install and edit
 Ubuntu/Debian templates, publish boot artifacts and serve diskless machines through
-a PXE gateway. Each boot session has a private writable layer. A separate PAM
-module activates a user's home bucket at login and tracks its sessions. Unix
-accounts, STQR grants and PAM configuration are explicit deployment steps; the
-tools do not provision them automatically.
+an iPXE gateway. Each boot session has a private writable layer. The PAM module
+authenticates an existing STQR user and mounts or creates that user's persistent
+`username-home` bucket at login when the account has a nonzero self-service quota.
+It also creates the local Unix account after successful authentication. Image
+preparation installs the PAM integration by default; the standalone PAM package
+can install it on an existing Ubuntu/Debian machine. Personal homes can be
+encrypted through the PAM configuration. See the [login and home setup](networkboot/README.md#7-configure-stqr-logins-and-persistent-homes-in-the-template).
 
 ### Use the Go API
 
@@ -449,6 +464,12 @@ without a Go helper. Reads and mutations, including chunked uploads, follow
 range-owner redirects. Callers preserve retry IDs
 across reconnects. See the C guide for routing and transport limits.
 
+The [native JavaScript SDK](client/js/README.md) exposes the same bucket object
+operations in browsers and Node. Browser clients can route directly to nodes or
+use a same-origin dashboard tunnel when cross-origin connections are unavailable.
+The dashboard's optional [format plugins](docs/dashboard-plugins.md) use this SDK
+to inspect and manipulate bucket data without adding format logic to the server.
+
 ## Planning your deployment
 
 For shared scripts and overlays, use a stable base and give each application
@@ -479,10 +500,12 @@ a network timeout alone does not release ownership. See
 
 The current FUSE implementation has these operational constraints:
 
-- **Space reclamation is offline.** Unlinked files and superseded chunks can
-  leave unreachable objects. Close every mount using the writable bucket, then
-  run the same connection options with `--fsck` instead of mounting. For an
-  overlay, supply both bucket options. Use dedicated filesystem buckets: fsck
+- **Some space reclamation requires offline fsck.** Eligible unlinked file data
+  is reclaimed after the unlinking client's last local close. Crashes, legacy
+  shared blocks and other unreachable objects can remain. Close every mount
+  using the bucket, then run `stqr-fuse` with `--fsck` instead of mounting. For
+  an upper overlay, supply both bucket options; when checking a lower, list each
+  referencing upper with `--fsck-upper`. Use dedicated filesystem buckets: fsck
   treats objects outside the filesystem graph as garbage.
 - **An overlay's referenced base content must remain stable.** Changing or
   removing a lower inode used by copy-up can produce `ESTALE`. Upper fsck
@@ -576,5 +599,3 @@ and the [architecture specification](STQR_Architekturspezifikation.md).
 
 STQR is licensed under the [GNU General Public License v3.0](LICENSE.md)
 (`GPL-3.0-only`).
-
-Dashboard format extensions and their installation/API contract: [dashboard plugins](docs/dashboard-plugins.md).
