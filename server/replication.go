@@ -32,10 +32,16 @@ const (
 )
 
 type replicaManager struct {
-	server   *Server
-	mu       sync.Mutex
-	uploads  map[volume.ID]*replicaUpload
-	sequence atomic.Uint64
+	server    *Server
+	mu        sync.Mutex
+	uploads   map[volume.ID]*replicaUpload
+	resolving map[replicaResolution]struct{}
+	wake      chan struct{}
+	sequence  atomic.Uint64
+}
+type replicaResolution struct {
+	store *volume.Volume
+	id    volume.ID
 }
 type replicaHeader struct {
 	Schema         uint16
@@ -159,7 +165,22 @@ func (s *replicaSpool) Close() {
 }
 
 func newReplicaManager(s *Server) *replicaManager {
-	return &replicaManager{server: s, uploads: make(map[volume.ID]*replicaUpload)}
+	return &replicaManager{server: s, uploads: make(map[volume.ID]*replicaUpload), resolving: make(map[replicaResolution]struct{}), wake: make(chan struct{}, 1)}
+}
+func (r *replicaManager) signal() {
+	select {
+	case r.wake <- struct{}{}:
+	default:
+	}
+}
+
+// A durable per-request decision, rather than a volume scan, schedules its own
+// completion. The startup pending-index pass restores this volatile worklist.
+func (r *replicaManager) resolveLater(store *volume.Volume, id volume.ID) {
+	r.mu.Lock()
+	r.resolving[replicaResolution{store, id}] = struct{}{}
+	r.mu.Unlock()
+	r.signal()
 }
 
 func (s *Server) initReplicas() error {
@@ -191,11 +212,15 @@ func (s *Server) initReplicas() error {
 			return err
 		}
 		err = h.ScanPendingReplicas(func(x volume.ReplicaRecord) error {
-			if x.State != volume.ReplicaPrepared {
-				return nil
-			}
 			entry, ok := s.placement.Load().lookup(client.ID(x.Request.Key.Bucket), client.ObjectID(x.Request.Key.Object))
 			if !ok || s.control == nil || len(entry.Locations) <= 1 || entry.Locations[0].Node != s.control.ledger.node || replicaSetHash(x.Request.Key.Bucket, entry) != x.Binding.SetHash {
+				return nil
+			}
+			if x.State == volume.ReplicaDecided || x.State == volume.ReplicaAborted {
+				r.resolveLater(v, x.Request.ID)
+				return nil
+			}
+			if x.State != volume.ReplicaPrepared {
 				return nil
 			}
 			// The scan invokes consumers outside native metadata/handle locks.
@@ -207,6 +232,9 @@ func (s *Server) initReplicas() error {
 			}
 			err = writer.AbortReplicaPending(x.Request.ID, x.Binding, 409)
 			writer.Close()
+			if err == nil {
+				r.resolveLater(v, x.Request.ID)
+			}
 			return err
 		})
 		h.Close()
@@ -467,6 +495,7 @@ func (s *Server) replicaAuthorityAttempt(m client.Message, actor client.ID) (rep
 		}
 		r.uploads[header.Request.ID] = u
 		r.mu.Unlock()
+		r.signal()
 		return []byte{0}, nil
 	}
 	if m.Opcode == peerReplicaChunk {
@@ -819,15 +848,16 @@ func (r *replicaManager) abortPrepared(ctx context.Context, v *volume.Volume, en
 	if err != nil {
 		return err
 	}
-
 	header := replicaHeader{Request: record.Request, Binding: record.Binding, Options: volume.Options{RequestID: record.Request.ID}}
 	if err = r.decisionPeers(ctx, entry, header, peerReplicaAbort); err != nil {
+		r.resolveLater(v, record.Request.ID)
 		return fail(503, "abort is waiting for required replicas: "+err.Error())
 	}
 	err = r.withLocalAdmission(ctx, v, record, func(h *volume.Handle) error {
 		return h.FinishReplicaAbort(record.Request.ID, record.Binding)
 	})
 	if err != nil {
+		r.resolveLater(v, record.Request.ID)
 		return err
 	}
 	s.finishPendingMutationQuota(record.Request.ID, record.Request.Key, volume.Info{}, volume.ErrPrecondition)
@@ -835,13 +865,47 @@ func (r *replicaManager) abortPrepared(ctx context.Context, v *volume.Volume, en
 	return fail(int(status), "replica preparation rejected; write was aborted before commit")
 }
 
+// resolveOne looks up exactly the scheduled request. A completed foreground
+// write may have removed its pending key before this delayed retry begins.
+func (r *replicaManager) resolveOne(key replicaResolution) bool {
+	s := r.server
+	h, err := key.store.Open(false)
+	if err != nil {
+		return false
+	}
+	record, known, err := h.PendingReplicaStatus(key.id)
+	h.Close()
+	if err != nil {
+		return false
+	}
+	if !known || record.State != volume.ReplicaDecided && record.State != volume.ReplicaAborted {
+		return true
+	}
+	entry, ok := s.placement.Load().lookup(client.ID(record.Request.Key.Bucket), client.ObjectID(record.Request.Key.Object))
+	if !ok || len(entry.Locations) < 2 || entry.Locations[0].Node != s.control.ledger.node || replicaSetHash(record.Request.Key.Bucket, entry) != record.Binding.SetHash {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(s.ctx, 2*time.Second)
+	header := replicaHeader{Request: record.Request, Binding: record.Binding, Options: volume.Options{RequestID: record.Request.ID}}
+	if record.State == volume.ReplicaAborted {
+		err = r.decisionPeers(ctx, entry, header, peerReplicaAbort)
+	} else {
+		err = r.commitPeers(ctx, entry, header)
+	}
+	cancel()
+	if err != nil {
+		return false
+	}
+	return r.finishDecidedLocally(s.ctx, key.store, record) == nil
+}
+
+// Upload expiry and durable per-write completion are event driven. No idle
+// timer enumerates a volume or its pending-replica index.
 func (r *replicaManager) start() {
 	s := r.server
 	s.workers.Add(1)
 	go func() {
 		defer s.workers.Done()
-		timer := time.NewTicker(time.Second)
-		defer timer.Stop()
 		defer func() {
 			r.mu.Lock()
 			uploads := r.uploads
@@ -852,10 +916,21 @@ func (r *replicaManager) start() {
 			}
 		}()
 		for {
+			r.mu.Lock()
+			active := len(r.uploads) != 0 || len(r.resolving) != 0
+			r.mu.Unlock()
+			if !active {
+				select {
+				case <-s.ctx.Done():
+					return
+				case <-r.wake:
+					continue
+				}
+			}
 			select {
 			case <-s.ctx.Done():
 				return
-			case <-timer.C:
+			case <-time.After(time.Second):
 			}
 			r.mu.Lock()
 			var expired []*replicaUpload
@@ -865,44 +940,22 @@ func (r *replicaManager) start() {
 					delete(r.uploads, id)
 				}
 			}
+			var due []replicaResolution
+			for key := range r.resolving {
+				due = append(due, key)
+			}
 			r.mu.Unlock()
 			for _, u := range expired {
 				u.close()
 			}
-			if s.forceFrozen() {
-				continue
-			}
-			for _, v := range s.quotaVolumes() {
-				var pending []volume.ReplicaRecord
-				h, err := v.Open(false)
-				if err != nil {
-					continue
+			for _, key := range due {
+				if s.ctx.Err() != nil || s.forceFrozen() {
+					break
 				}
-				_ = h.ScanPendingReplicas(func(x volume.ReplicaRecord) error {
-					if x.State == volume.ReplicaDecided || x.State == volume.ReplicaAborted {
-						pending = append(pending, x)
-					}
-					return nil
-				})
-				h.Close()
-				for _, record := range pending {
-					entry, ok := s.placement.Load().lookup(client.ID(record.Request.Key.Bucket), client.ObjectID(record.Request.Key.Object))
-					if !ok || len(entry.Locations) < 2 || entry.Locations[0].Node != s.control.ledger.node || replicaSetHash(record.Request.Key.Bucket, entry) != record.Binding.SetHash {
-						continue
-					}
-					ctx, cancel := context.WithTimeout(s.ctx, 2*time.Second)
-					header := replicaHeader{Request: record.Request, Binding: record.Binding, Options: volume.Options{RequestID: record.Request.ID}}
-					if record.State == volume.ReplicaAborted {
-						err = r.decisionPeers(ctx, entry, header, peerReplicaAbort)
-					} else {
-						err = r.commitPeers(ctx, entry, header)
-					}
-					cancel()
-					if err != nil {
-						continue
-					}
-					_ = r.finishDecidedLocally(s.ctx, v, record)
-
+				if r.resolveOne(key) {
+					r.mu.Lock()
+					delete(r.resolving, key)
+					r.mu.Unlock()
 				}
 			}
 		}

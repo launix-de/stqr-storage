@@ -504,3 +504,34 @@ func TestReplicaPrepareAfterPublicationBeforeForget(t *testing.T) {
 		})
 	}
 }
+
+func TestPendingReplicaStatusDoesNotConfuseConsecutiveRequests(t *testing.T) {
+	v, _ := memoryVolume(t, 4<<20)
+	h, err := v.Open(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	key := testKey(1)
+	for i := uint64(1); i <= 2; i++ {
+		binding := ReplicaBinding{Epoch: 1, Sequence: i, SetHash: [32]byte{1}}
+		id := testID(i)
+		if _, err := h.PrepareMutation(opPut, key, 0, 1, bytes.NewBufferString("x"), nil, Options{RequestID: id}, binding); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.AbortReplicaPending(id, binding, 409); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok, err := h.PendingReplicaStatus(id); err != nil || !ok {
+			t.Fatalf("lost pending abort %v", err)
+		}
+		if i == 2 {
+			if _, ok, err := h.PendingReplicaStatus(testID(1)); err != nil || ok {
+				t.Fatalf("settled abort became pending again %v", err)
+			}
+		}
+		if err := h.FinishReplicaAbort(id, binding); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

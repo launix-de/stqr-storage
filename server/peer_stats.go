@@ -198,6 +198,7 @@ func (s *Server) observePeer(p *peerConnection, observation *peerObservation) {
 		return
 	}
 	defer closeAssembly()
+	first := true
 	assembler := client.NewOwnedStatsAssembler(1,
 		func(n uint64) (func(), error) { return reserveHTTPMetadata(assemblyContext, n) },
 		func(n uint64) (func(), error) {
@@ -241,6 +242,10 @@ func (s *Server) observePeer(p *peerConnection, observation *peerObservation) {
 			return
 		}
 		s.statistics.observePeer(owned.Snapshot, s.placementStatsHalfLife())
+		if first {
+			first = false
+			s.scopes.requestRebuild()
+		}
 		s.broadcastStats(owned.Snapshot)
 		pin()
 	}

@@ -94,6 +94,9 @@ func (r *controlRuntime) execute(op uint16, body []byte, actor client.ID) ([]byt
 		proof, err = r.ledger.abortClaim(claim)
 		if err == nil && r.server != nil {
 			err = r.server.refreshQuotaProtectionLocked()
+			if scopes := r.server.scopes; scopes != nil && scopes.needRebuild.Load() {
+				scopes.signalRebuild()
+			}
 		}
 	case client.PeerControlPrepare:
 		proposal, decodeErr := decodeControlProposal(body)
