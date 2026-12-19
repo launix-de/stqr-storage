@@ -125,7 +125,7 @@ func (r *rangeManager) runPGWorker(group string, worker pgRebuildWorker) {
 	var targets *placementTargetMap
 	var planned time.Time
 	var retry <-chan time.Time
-	var inherited bool
+	var inherited, drainOnly bool
 	for {
 		select {
 		case <-s.ctx.Done():
@@ -133,12 +133,19 @@ func (r *rangeManager) runPGWorker(group string, worker pgRebuildWorker) {
 		case <-worker.stop:
 			return
 		case <-worker.wake:
+			drainOnly = false
 		case <-worker.resume:
+			drainOnly = false
 			inherited = true
 		case <-retry:
 		}
 		retry = nil
 		if s.joinPending() || s.shortStopping.Load() || s.clusterPaused() || s.forceFrozen() {
+			continue
+		}
+		if drainOnly {
+			// A pending detach or leave needs only completion checks.
+			retry = r.continueDrain()
 			continue
 		}
 		catalog, releaseCatalog := r.pinPGCatalog()
@@ -237,14 +244,9 @@ func (r *rangeManager) runPGWorker(group string, worker pgRebuildWorker) {
 			if s.cleanupIdle() {
 				_ = r.collectMemos()
 				_ = r.collectAbortedImports()
-				err = r.finishEmptyDrains()
-				if err == nil {
-					err = r.finishNodeDrain(s.ctx)
-				}
 			}
-			if s.drainPending() {
-				retry = time.After(time.Second)
-			}
+			retry = r.continueDrain()
+			drainOnly = retry != nil
 		}
 		if err != nil {
 			retry = time.After(time.Second)
@@ -255,6 +257,22 @@ func (r *rangeManager) runPGWorker(group string, worker pgRebuildWorker) {
 			reported, reportedAt = err.Error(), time.Now()
 		}
 	}
+}
+
+func (r *rangeManager) continueDrain() <-chan time.Time {
+	s := r.server
+	if !s.drainPending() {
+		return nil
+	}
+	if s.cleanupIdle() {
+		if err := r.finishEmptyDrains(); err == nil {
+			_ = r.finishNodeDrain(s.ctx)
+		}
+	}
+	if s.drainPending() {
+		return time.After(time.Second)
+	}
+	return nil
 }
 
 // Only an unfenced, undecided source transaction may be cancelled after its
