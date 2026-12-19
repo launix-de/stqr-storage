@@ -9,7 +9,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#define CHECK(x) do { if (!(x)) { fprintf(stderr,"directory cache line %d: %s (%s)\n",__LINE__,#x,strerror(errno)); exit(1); } } while(0)
+#define CHECK(x) do { if (!(x)) { fprintf(stderr,"KSTQR_DIRECTORY_CACHE_CHECK_%d\n",__LINE__); fprintf(stderr,"directory cache line %d: %s (%s)\n",__LINE__,#x,strerror(errno)); exit(1); } } while(0)
 #define FILES 160
 struct counters { unsigned long long get, range; };
 static struct counters counters(const char *mount) {
