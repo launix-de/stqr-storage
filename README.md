@@ -2,6 +2,19 @@
 
 **An easy to configure storage management system. Start with one disk. Grow on your own terms.**
 
+## Features at a glance
+
+- S3-compatible object storage
+- Linux filesystem mounts through FUSE
+- Linux kernel module for filesystem mounts
+- Linux kernel module for block devices
+- Windows network drives through WinFsp
+- End-to-end encrypted buckets with client-side keys
+- iPXE boot disks for diskless machines
+- PAM-managed home directory mounts
+- Native object storage backend for MemCP
+- QEMU VM disks through NBD
+
 ### Physical view: start small, add capacity
 
 ```text
