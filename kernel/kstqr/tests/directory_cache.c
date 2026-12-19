@@ -87,9 +87,9 @@ int main(int argc,char **argv) {
     for(unsigned i=1;i<FILES;i++) exists("/readonly",i);
     struct counters after=counters("/readonly");
     printf("KSTQR_DIRECTORY_CACHE names=%u get=%llu range=%llu\n",FILES-1,after.get-before.get,after.range-before.range);
-    /* Every cold name still validates the mutable inode at its owner. Cached
-     * names remove body/index reads, never the concurrent-writer guard. */
-    CHECK(after.get-before.get>=FILES/2);
+    /* A subscribed directory cache hit must not fetch the parent inode again
+     * for every name. Allow a few unrelated metadata reads on a cold mount. */
+    CHECK(after.get-before.get<=4);
     CHECK(after.range-before.range<=4);
 
     /* Read only the dots through a fresh mount. No more than one window
