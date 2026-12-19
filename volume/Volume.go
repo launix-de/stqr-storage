@@ -107,6 +107,8 @@ type Volume struct {
 	ownerFilter        func(Key, bool) bool
 	admission          Admission
 	observer           func(StorageSnapshot)
+	lowSpace           func()
+	lowSpaceThreshold  uint64
 	overlay            *transaction
 	dev                VolumeIO
 	sb                 Superblock

@@ -2,6 +2,7 @@
 package server
 
 import (
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -106,7 +107,7 @@ func TestPGCatalogMemoryPreparationAndPressureAreBounded(t *testing.T) {
 }
 
 func TestRebuildWakeIdleAndRequested(t *testing.T) {
-	source, _ := startAutomaticDaemonPair(t, false)
+	source := startDaemonTestNode(t, filepath.Join(t.TempDir(), "node.yaml"), nil, false)
 	r := source.node.scopes
 	addTestVolume(t, source.node, "rebuild-trigger", "hdd", 8<<20)
 	r.start()

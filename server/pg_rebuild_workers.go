@@ -12,7 +12,7 @@ import (
 	"github.com/launix-de/stqr-storage/volume"
 )
 
-type pgRebuildWorker struct{ wake, stop chan struct{} }
+type pgRebuildWorker struct{ wake, resume, stop chan struct{} }
 
 type pgRebuildCatalog struct {
 	memory    *pgCatalogMemory
@@ -87,7 +87,7 @@ func (r *rangeManager) startPGWorkers() {
 			for group := range catalog.groups {
 				worker, exists := r.pgRuntime.workers[group]
 				if !exists {
-					worker = pgRebuildWorker{wake: make(chan struct{}, 1), stop: make(chan struct{})}
+					worker = pgRebuildWorker{wake: make(chan struct{}, 1), resume: make(chan struct{}, 1), stop: make(chan struct{})}
 					r.pgRuntime.workers[group] = worker
 					s.mu.Lock()
 					if !s.closed {
@@ -105,6 +105,18 @@ func (r *rangeManager) startPGWorkers() {
 		}
 	}()
 }
+
+// The promoted owner inherits any remaining replica removal.
+func (r *rangeManager) resumePG(group string) {
+	r.pgRuntime.workersMu.Lock()
+	worker := r.pgRuntime.workers[group]
+	r.pgRuntime.workersMu.Unlock()
+	select {
+	case worker.resume <- struct{}{}:
+	default:
+	}
+}
+
 func (r *rangeManager) runPGWorker(group string, worker pgRebuildWorker) {
 	defer r.server.workers.Done()
 	s := r.server
@@ -113,6 +125,7 @@ func (r *rangeManager) runPGWorker(group string, worker pgRebuildWorker) {
 	var targets *placementTargetMap
 	var planned time.Time
 	var retry <-chan time.Time
+	var inherited bool
 	for {
 		select {
 		case <-s.ctx.Done():
@@ -120,6 +133,8 @@ func (r *rangeManager) runPGWorker(group string, worker pgRebuildWorker) {
 		case <-worker.stop:
 			return
 		case <-worker.wake:
+		case <-worker.resume:
+			inherited = true
 		case <-retry:
 		}
 		retry = nil
@@ -155,8 +170,11 @@ func (r *rangeManager) runPGWorker(group string, worker pgRebuildWorker) {
 		if !ok {
 			// RAM recovery and bounded capacity splits retain their existing
 			// specialized paths. Infeasible whole ranges can require a split.
-			maintenanceOnly := targets != nil && targets.pending == 0
+			maintenanceOnly := !inherited && targets != nil && targets.pending == 0
 			plan, ok = r.planNextGroup(group, descriptions, maintenanceOnly)
+			if !ok {
+				inherited = false
+			}
 		}
 		releaseCatalog()
 		var err error

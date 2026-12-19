@@ -89,3 +89,14 @@ func (v *Volume) reserveFitsLocked(guarantee, flight uint64) bool {
 	}
 	return true
 }
+
+// OnLowSpace signals a downward crossing at publication. The callback runs
+// under the writer lock and must only signal, never wait or access the volume.
+func (v *Volume) OnLowSpace(threshold uint64, notify func()) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.lowSpaceThreshold, v.lowSpace = threshold, notify
+	if notify != nil && v.unclaimedAdmissionFreePhysicalLocked() < threshold {
+		notify()
+	}
+}

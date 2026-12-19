@@ -130,7 +130,7 @@ func TestDaemonPlacementImprovement(t *testing.T) {
 	group, foreign := volume.ID(client.NewRequestID()), volume.ID(client.NewRequestID())
 	centralPGRequest(t, s, group, 0, PlacementMask{Storage: &storage, Nodes: []PlacementNode{{NodeID: s.cfg.Node.ID, Mode: VolumesWhitelist, Volumes: []string{hot.Identity().VolumeID.String(), cold.Identity().VolumeID.String()}}}})
 	centralPGRequest(t, s, foreign, 0, PlacementMask{Storage: &storage, Nodes: []PlacementNode{{NodeID: s.cfg.Node.ID, Mode: VolumesWhitelist, Volumes: []string{hot.Identity().VolumeID.String()}}}})
-	b := replicaTestBucket(t, s, group, "continuously-improved")
+	b := replicaTestBucket(t, s, group, "pressure-relief")
 	fixed := replicaTestBucket(t, s, foreign, "fixed-other-pg")
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -168,8 +168,7 @@ func TestDaemonPlacementImprovement(t *testing.T) {
 		}
 	}
 	fixedBefore, _ := s.placement.Load().lookup(client.ID(fixed.ID()), client.ObjectID{})
-	// The old near-full watermark planner must not be responsible for this
-	// move: improvement is worthwhile well before that mandatory threshold.
+	// Unequal occupancy alone must not trigger a move.
 	available, _ := s.scopes.destinations(b.Describe(), true)
 	for _, destination := range available {
 		if destination.volume.ID == client.ID(hot.Identity().VolumeID) && s.scopes.capacityNeed(destination, available) != 0 {
@@ -178,6 +177,18 @@ func TestDaemonPlacementImprovement(t *testing.T) {
 	}
 	s.scopes.start()
 	peer.node.scopes.start()
+	before := entryForObject(t, s, b.ID(), object)
+	time.Sleep(placementBalanceDwell + dashboardRateInterval)
+	if after := entryForObject(t, s, b.ID(), object); !reflect.DeepEqual(before, after) {
+		t.Fatal("healthy range moved without a rebuild reason", before, after)
+	}
+	// Cross the real watermark on the shared disk. Only the movable PG
+	// can relieve the pressure, and it must wake without an admin request.
+	for i := byte(11); i < 14; i++ {
+		if _, err := fixed.Put(ctx, actor, volume.ObjectID{i}, payload, volume.Options{RequestID: volume.ID(client.NewRequestID())}); err != nil {
+			t.Fatal("pressure workload", err)
+		}
+	}
 	for {
 		// Publishing the target map precedes the asynchronous authority cut.
 		// Wait for automatic handoff completion and its confirmed header before
@@ -217,7 +228,7 @@ func TestDaemonPlacementImprovement(t *testing.T) {
 			for _, destination := range available {
 				t.Logf("volume=%s free=%d growth=%g", destination.volume.ID, destination.free, s.statistics.volumeGrowthForecast(destination.node, destination.boot, destination.volume.ID, time.Now()))
 			}
-			t.Fatal("continuous worker did not finish unchanged-policy improvement", entry, "authority/handoff ready", ready)
+			t.Fatal("pressure did not wake placement", entry, "authority/handoff ready", ready)
 		case <-time.After(20 * time.Millisecond):
 		}
 	}
@@ -255,12 +266,12 @@ func TestDaemonPlacementImprovement(t *testing.T) {
 	}
 	data, _, err := b.Get(ctx, actor, object)
 	if err != nil || !bytes.Equal(data, payload) {
-		t.Fatal("payload after optional move", len(data), err)
+		t.Fatal("payload after pressure relief", len(data), err)
 	}
 	if again, err := b.Put(ctx, actor, object, payload, request); err != nil || again != first {
 		t.Fatal("move lost retry receipt", again, err)
 	}
-	for i := byte(0); i < 11; i++ {
+	for i := byte(0); i < 14; i++ {
 		data, _, err := fixed.Get(ctx, actor, volume.ObjectID{i})
 		if err != nil || !bytes.Equal(data, payload) {
 			t.Fatal("other PG lost bytes", i, err)
