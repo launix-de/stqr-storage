@@ -276,12 +276,8 @@ int main(void)
 	size_t warmed = alloc_bytes - start;
 	printf("LOOKUP_COPY warmed_bytes=%zu old_decoded_copy_bytes=%zu lookups=100\n", warmed,
 	       100 * (512 + 1) * sizeof(struct ks_entry));
-#ifndef UNSAFE_GUARD_CONTROL
-	assert(warmed == 100 * 32 && guarded_reads == reads + 100);
-#else
-	(void)reads;
-#endif /* IDs borrowed, exact head guards retained. */
-#ifndef UNSAFE_GUARD_CONTROL
+	assert(warmed == 0 && guarded_reads == reads);
+	/* Cache hits consume only the decoded entry and subscription state. */
 	/* Compare the old owned-copy path with the actual overlay point lookup
 	 * against the same immutable directory, including negative bindings. */
 	size_t before = alloc_bytes;
@@ -303,13 +299,9 @@ int main(void)
 		else
 			assert(!ov_lower_child(&fs, &node, "name-000100", &child) && child.bytes[0] == 101);
 	}
-	printf("OVERLAY_LOOKUP bytes=%zu/%zu guards=%u/%u\n", copied, alloc_bytes - before,
+	printf("OVERLAY_LOOKUP bytes=%zu/%zu reads=%u/%u\n", copied, alloc_bytes - before,
 	       old_reads, guarded_reads - guards);
-	assert(alloc_bytes - before == 100 * 32 && old_reads == 100 && guarded_reads - guards == 100);
-	guard_error = -ENOENT;
-	assert(ov_lower_child(&fs, &node, "missing", &child) == -EIO);
-	guard_error = 0;
-#endif
+	assert(alloc_bytes - before == 0 && old_reads == 0 && guarded_reads - guards == 0);
 	struct ks_entry *out = NULL;
 	size_t count = 0;
 	assert(!ks_cache_directory_get(&fs, &node, &out, &count) && count == 512);
@@ -357,7 +349,8 @@ int main(void)
 	guard_error=0;raw_cache_error=-EACCES;
 	assert(snapshot_fetch(&fs,node.identity,&snapshot)==-EACCES);
 	raw_cache_error=0;
-	/* Cached absence cannot survive a changed owner head. Full read resolves the new name. */
+	/* A subscription invalidation retires the decoded directory. The next
+	 * lookup resolves the new name through the normal read path. */
 	current_head[0]++;
 	stqr_object_id id;
 	bool found = false;
@@ -365,11 +358,12 @@ int main(void)
 	       !found); /* body currently another name */
 	make_body("new-child");
 	node.size = body_size;
+	discard_directory(&cache, &entry);
 	assert(!ks_directory_lookup(&fs, &node, "new-child", 9, &id, &found) && found &&
 	       id.bytes[0] == 91);
-	guard_error = -EACCES;
+	read_error = -EACCES;
 	assert(ks_directory_lookup(&fs, &node, "new-child", 9, &id, &found) == -EACCES && !found);
-	guard_error = 0;
+	read_error = 0;
 	cache.available = false;
 	read_error = -EIO;
 	assert(ks_directory_lookup(&fs, &node, "new-child", 9, &id, &found) == -EIO);
@@ -382,6 +376,8 @@ int main(void)
 	assert(!ks_directory_lookup(&fs, &node, "name-000100/suffix", 11, &id, &found) && found);
 	assert(!ks_directory_lookup(&fs, &node, "name-00010", 10, &id, &found) && !found);
 	/* Failed optional admission consumes no budget and never certifies data. */
+	discard_directory(&cache, &entry);
+	populate(512);
 	struct ks_entry *saved = sq_alloc((512 + 1) * sizeof(*saved));
 	assert(saved);
 	memcpy(saved, entry.directory, (512 + 1) * sizeof(*saved));

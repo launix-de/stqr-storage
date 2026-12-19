@@ -44,7 +44,7 @@ func TestKernelDirectoryCacheMemoryHost(t *testing.T) {
 	fetch = strings.Replace(fetch, ", bool observe)", ")", 1)
 	fetch = strings.Replace(fetch, "static int ks_snapshot_mode(", "static int snapshot_fetch(", 1) + "(void)delay; (void)txid; return 0; } return -EIO; }\n"
 	fetch += span(source, "int ks_validate_open_cache(", "int ks_snapshot(")
-	for _, name := range []string{"plain", "sanitized", "contiguous-allocation-negative", "raw-contiguous-negative", "wrong-free-negative", "raw-caller-negative", "open-caller-negative", "optional-error-negative", "copied-lookup-negative", "unguarded-absence-negative"} {
+	for _, name := range []string{"plain", "sanitized", "contiguous-allocation-negative", "raw-contiguous-negative", "wrong-free-negative", "raw-caller-negative", "open-caller-negative", "optional-error-negative", "copied-lookup-negative"} {
 		t.Run(name, func(t *testing.T) {
 			c, o, f := actual, objects, fetch
 			switch name {
@@ -63,8 +63,6 @@ func TestKernelDirectoryCacheMemoryHost(t *testing.T) {
 				o = strings.Replace(o, "err != -ENODATA && err != -ENOMEM", "err != -ENODATA", 1)
 			case "copied-lookup-negative":
 				o = strings.Replace(o, "err = ks_cache_directory_lookup(f, node, name, length, id, found);", "err=-ENODATA; /* old full copy on every lookup */", 1)
-			case "unguarded-absence-negative":
-				o = strings.Replace(o, "err = directory_cache_guard(f, node);", "err=0; /* unsafe cache-only absence */", 1)
 			}
 			dir := t.TempDir()
 			for p, b := range map[string]string{"directory_cache_actual.h": c, "directory_objects_actual.h": o, "snapshot_fetch_actual.h": f} {
@@ -74,9 +72,6 @@ func TestKernelDirectoryCacheMemoryHost(t *testing.T) {
 			}
 			out := filepath.Join(dir, "cache")
 			args := []string{"-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-pthread", "-I" + dir, "../kernel/kstqr/tests/directory_cache_memory.c", "-o", out}
-			if name == "unguarded-absence-negative" {
-				args = append([]string{"-DUNSAFE_GUARD_CONTROL"}, args...)
-			}
 			if name == "optional-error-negative" {
 				args = append([]string{"-DOPTIONAL_ERROR_CONTROL"}, args...)
 			}
