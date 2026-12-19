@@ -48,7 +48,7 @@ func (r *rangeManager) start() {
 	r.mu.Unlock()
 	image, groups := s.placement.Load(), s.placementGroups.Load()
 	if drain || policy || pending || groups != nil && groups.pending > 0 ||
-		image != nil && (image.underreplicatedBuckets > 0 || image.failedRanges > 0) {
+		image != nil && (image.hasRAMRuntime || image.underreplicatedBuckets > 0 || image.failedRanges > 0) {
 		r.needRebuild.Store(true)
 	}
 	if r.needRebuild.Load() {
