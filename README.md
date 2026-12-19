@@ -12,7 +12,7 @@
 - End-to-end encrypted buckets with client-side keys
 - iPXE boot disks for diskless machines
 - PAM-managed home directory mounts
-- Native object storage backend for MemCP
+- Native object API for MemCP storage integration
 - QEMU VM disks through NBD
 
 ### Physical view: start small, add capacity
@@ -116,7 +116,7 @@ advanced configuration remains available as your requirements grow.
 | --- | --- |
 | **Growing media collections and NAS** | A mounted namespace backed by storage that can grow across disks and nodes |
 | **VM-host clusters** | Named sparse virtual disks through standard NBD, with PG-controlled disk replication and explicit flush barriers |
-| **Database clusters, including memcp** | Native object access, partial updates, append and CAS, with application-level coordination kept in the database |
+| **Database clusters, including MemCP** | Native object access, partial updates, append and CAS; a database-side storage adapter provides the integration and coordination |
 | **S3 object storage** | An integrated S3-compatible endpoint for existing SDKs, upload tools and applications |
 | **PHP and web-server clusters** | A shared view of application scripts, with optional private writable overlays for configuration and local files |
 | **Diskless machines and user homes** | Ubuntu/Debian image preparation, a PXE boot gateway and PAM-controlled mounts of per-user home buckets |
