@@ -1913,28 +1913,12 @@ static bool valid_name(const char *s)
 	}
 	return true;
 }
-/* Mutable data blocks keep stable IDs. Cached names therefore require an exact
- * owner-side head comparison on EVERY hit; a subscription alone cannot order a
- * payload read against a writer on another owner. Guarded/virtual views retain
- * their existing full resolver. */
+/* A decoded directory is tied to the subscribed inode image. Invalidation
+ * retires both together; writes use the inode CAS to reject stale updates. */
 static bool directory_cacheable(const struct ks_node *node)
 {
 	return node->depth && !node->inherited && !node->lower && !node->view &&
 	       nullid(node->guard) && !nullid(node->identity) && !zero(node->head_digest, 32);
-}
-static int directory_cache_guard(struct ks_fs *f, const struct ks_node *node)
-{
-	void *raw = NULL;
-	size_t size = 0;
-	stqr_info info;
-	u8 digest[32];
-	int err = get_object(f, node->identity, &raw, &size, &info);
-	if (!err)
-		err = sq_hash(256, raw, size, digest);
-	sq_free(raw);
-	if (err)
-		return err;
-	return memcmp(digest, node->head_digest, 32) ? -EAGAIN : 0;
 }
 int ks_directory(struct ks_fs *f, const struct ks_node *node, struct ks_entry **out, size_t *count)
 {
@@ -1955,16 +1939,8 @@ int ks_directory(struct ks_fs *f, const struct ks_node *node, struct ks_entry **
 	if (directory_cacheable(node)) {
 		err = ks_cache_directory_get(f, node, &entries, count);
 		if (!err) {
-			err = directory_cache_guard(f, node);
-			if (!err) {
-				*out = entries;
-				return 0;
-			}
-			sq_free(entries);
-			entries = NULL;
-			*count = 0;
-			if (err != -EAGAIN)
-				return err;
+			*out = entries;
+			return 0;
 		} else if (err != -ENODATA && err != -ENOMEM)
 			return err;
 	}
@@ -2027,9 +2003,8 @@ out:
 	drop(&b);
 	return err;
 }
-/* Read-only lookup keeps the mutable directory API's owned-array contract.
- * A cached ID/absence is exposed only after the same exact owner-head guard;
- * subscription loss, a changed head or an optional miss uses the full resolver. */
+/* A cached ID or absence follows the inode subscription's invalidation.
+ * Subscription loss or an optional miss uses the full resolver. */
 int ks_directory_lookup(struct ks_fs *f, const struct ks_node *node, const char *name,
 			size_t length, stqr_object_id *id, bool *found)
 {
@@ -2045,14 +2020,8 @@ int ks_directory_lookup(struct ks_fs *f, const struct ks_node *node, const char 
 		return -E2BIG;
 	if (directory_cacheable(node)) {
 		err = ks_cache_directory_lookup(f, node, name, length, id, found);
-		if (!err) {
-			err = directory_cache_guard(f, node);
-			if (!err)
-				return 0;
-			*found = false;
-			if (err != -EAGAIN)
-				return err;
-		}
+		if (!err)
+			return 0;
 	}
 	err = ks_directory(f, node, &entries, &count);
 	if (!err)
