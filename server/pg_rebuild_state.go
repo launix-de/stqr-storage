@@ -372,7 +372,13 @@ func (s *Server) pgRebuildPeer(ctx context.Context, m client.Message, actor clie
 			}
 		}
 		r.mu.Lock()
-		defer r.mu.Unlock()
+		var promoted bool
+		defer func() {
+			r.mu.Unlock()
+			if promoted {
+				r.resumePG(group.String())
+			}
+		}()
 		state = r.pgStates[a.Group]
 		if old, ok := r.pgRounds[a.ID]; ok {
 			if !samePGRound(old, a) || req.Action == 2 && !samePGCompletion(old, a) {
@@ -415,6 +421,10 @@ func (s *Server) pgRebuildPeer(ctx context.Context, m client.Message, actor clie
 			return nil, errControlConflict
 		}
 		_, err = r.persist(kind, rangeEvent{PG: &a})
+		if err == nil && kind == rangePGCompleted {
+			p := mustDecodePGPlan(a.Plan)
+			promoted = p.ReplicaPromote && p.Target == r.node
+		}
 		return nil, err
 	}
 	var req pgRebuildRequest

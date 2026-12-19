@@ -143,7 +143,7 @@ func (r *rangeManager) stealSpace(ctx context.Context, bucket volume.ID, failed 
 		// The completed inventory may have learned a narrower exact prefix;
 		// retry admission/placement instead of forwarding this different
 		// operation's capacity failure as the foreground write's outcome.
-		r.wakeCapacity()
+		r.requestRebuild()
 		return true, fail(503, "capacity handoff needs replanning; retry current placement")
 	}
 	if errors.Is(err, errControlConflict) {

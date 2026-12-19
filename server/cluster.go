@@ -18,6 +18,7 @@ import (
 // failure timeout or coordinator-race algorithm is invented here.
 func (s *Server) startDrain(operation, vid string) {
 	if s.controller != nil {
+		s.scopes.requestRebuild()
 		s.notifyStats()
 		return
 	}

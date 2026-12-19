@@ -13,6 +13,7 @@ import (
 // finishes atomically; lower-priority work must not wait while holding its locks.
 type ioPriorities struct {
 	users, rebuilds atomic.Int64
+	metadataWaitNS  atomic.Int64
 	transfers       transferLimits
 }
 
@@ -69,5 +70,8 @@ func (s *Server) unlockParallelUserObjectIO() { s.unlockUserObjectIO() }
 func (s *Server) waitUserMetadata(ctx context.Context, v *volume.Volume) (*volume.Handle, error) {
 	s.ioPriority.users.Add(1)
 	defer s.ioPriority.users.Add(-1)
-	return openUsageReadContext(ctx, v)
+	start := time.Now()
+	h, err := openUsageReadContext(ctx, v)
+	s.ioPriority.metadataWaitNS.Add(int64(time.Since(start)))
+	return h, err
 }

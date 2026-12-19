@@ -50,6 +50,7 @@ func (s *Server) beginNodeDrain(actor principal) error {
 	s.mu.Lock()
 	s.cfg = cfg
 	s.mu.Unlock()
+	s.scopes.requestRebuild()
 	s.notifyStats()
 	return nil
 }

@@ -73,7 +73,7 @@ func (r *rangeManager) requestSpace(bucket volume.ID, object volume.ObjectID, ne
 	for i, prior := range r.pressures {
 		if prior.bucket == bucket && prior.object == object {
 			r.pressures[i] = hint
-			r.wakeCapacity()
+			r.requestRebuild()
 			return true
 		}
 	}
@@ -81,13 +81,23 @@ func (r *rangeManager) requestSpace(bucket volume.ID, object volume.ObjectID, ne
 		r.pressures = r.pressures[1:]
 	}
 	r.pressures = append(r.pressures, hint)
-	r.wakeCapacity()
+	r.requestRebuild()
 	return true
 }
 
-func (r *rangeManager) wakeCapacity() {
+// Set the latch before signalling. A reason arriving during a round belongs
+// to the next round, even when several notifications coalesce.
+func (r *rangeManager) requestRebuild() {
+	if r == nil {
+		return
+	}
+	r.needRebuild.Store(true)
+	r.signalRebuild()
+}
+
+func (r *rangeManager) signalRebuild() {
 	select {
-	case r.capacityWake <- struct{}{}:
+	case r.rebuildWake <- struct{}{}:
 	default:
 	}
 }

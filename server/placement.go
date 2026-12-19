@@ -25,6 +25,7 @@ type placementImage struct {
 	replication                      map[client.ID]bucketReplicationStatus
 	underreplicatedBuckets           uint64
 	failedRanges                     uint64
+	hasRAMRuntime                    bool
 	replicationGroups                map[string]groupReplicationStatus
 }
 
@@ -91,6 +92,7 @@ func buildPlacement(patches []client.MapPatch) (*placementImage, error) {
 	at := len(entries) * placementHeaderBytes
 	for i, item := range entries {
 		r := item.entry
+		image.hasRAMRuntime = image.hasRAMRuntime || r.Runtime != (client.ID{})
 		counters := image.counters[item.bucket]
 		if counters.copies == nil {
 			counters.copies = make(map[int]uint64)

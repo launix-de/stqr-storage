@@ -1283,6 +1283,13 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 				return result, e
 			}
 		}
+		// Only a decision left unfinished by the foreground request needs recovery.
+		published := false
+		defer func() {
+			if !published {
+				s.replicas.resolveLater(v, opt.RequestID)
+			}
+		}()
 		if e = s.replicas.commitPeers(ctx, replicatedEntry, header); e != nil {
 			return result, fail(503, "commit is waiting for required replicas: "+e.Error())
 		}
@@ -1305,6 +1312,7 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 		s.noteBucketUsagePublication(key.Bucket)
 		result, e = h.PublishReplicaWithOptions(opt.RequestID, record.Binding, opt)
 		if e == nil {
+			published = true
 			if !p.cowInternal && current.State != volume.ReplicaPublished && s.objectSubscriptions.watched(key) {
 				s.objectSubscriptions.publish(key, result.Info, h, v)
 			}

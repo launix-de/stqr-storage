@@ -19,7 +19,43 @@ type rangeDestination struct {
 	observed       time.Time
 }
 
-func (r *rangeManager) start() { r.startPGWorkers() }
+func (s *Server) drainPending() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.cfg.Node.Draining && !s.cfg.Node.DrainComplete {
+		return true
+	}
+	for _, v := range s.volumes {
+		if v.config.State == "draining" && !v.config.System {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *rangeManager) start() {
+	// Restore unfinished work from the durable placement and journal.
+	s := r.server
+	drain := s.drainPending()
+	s.bucketMu.RLock()
+	policy := s.pendingBucketPolicies != 0
+	s.bucketMu.RUnlock()
+	r.mu.Lock()
+	pending := len(r.pgOffers) > 0 || len(r.activeTxns) > 0
+	for _, state := range r.pgStates {
+		pending = pending || state.Active != nil
+	}
+	r.mu.Unlock()
+	image, groups := s.placement.Load(), s.placementGroups.Load()
+	if drain || policy || pending || groups != nil && groups.pending > 0 ||
+		image != nil && (image.hasRAMRuntime || image.underreplicatedBuckets > 0 || image.failedRanges > 0) {
+		r.needRebuild.Store(true)
+	}
+	if r.needRebuild.Load() {
+		r.signalRebuild()
+	}
+	r.startPGWorkers()
+}
 
 func (r *rangeManager) destinations(d BucketDescription, fresh ...bool) ([]rangeDestination, map[client.ID]uint64) {
 	s := r.server

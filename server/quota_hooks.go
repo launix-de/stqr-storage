@@ -14,7 +14,13 @@ func (s *Server) quotaVolumeHooked(id volume.ID, store *volume.Volume) bool {
 	return image != nil && image.stores[id] == store
 }
 func (s *Server) publishQuotaVolumeHook(store *volume.Volume) {
-	id := store.Identity().VolumeID
+	identity := store.Identity()
+	id := identity.VolumeID
+	if s.scopes != nil && store != s.system {
+		// The solver rechecks the relative watermark for the eligible pool.
+		start, _ := lazyFreeWatermarks(identity.Size, 0, identity.Size, identity.Size)
+		store.OnLowSpace(start, s.scopes.requestRebuild)
+	}
 	for {
 		before := s.quotaHooked.Load()
 		if before != nil && before.stores[id] == store {

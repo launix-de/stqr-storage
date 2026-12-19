@@ -560,7 +560,11 @@ func (t *transaction) commitReserved(useGuaranteed bool, allowance, guaranteedAl
 		}
 	}
 	published := false
+	above := t.v.lowSpace != nil && t.v.unclaimedAdmissionFreePhysicalLocked() >= t.v.lowSpaceThreshold
 	defer func() {
+		if published && above && t.v.unclaimedAdmissionFreePhysicalLocked() < t.v.lowSpaceThreshold {
+			t.v.lowSpace()
+		}
 		if published && err != nil {
 			err = publicationFailure(err)
 		}

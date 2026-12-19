@@ -121,6 +121,7 @@ type statisticsBook struct {
 	sequence                uint64
 	observed                time.Time
 	received                time.Time
+	queueSample, queueSince time.Time
 	peers                   map[client.ID]*statisticsBook
 	io, userIO              statisticsIOCounters
 	volumes, buckets, users map[string]*statisticsIOCounters
@@ -218,6 +219,22 @@ func (b *statisticsBook) observeSnapshot(snap client.StatsSnapshot, readUsers fu
 	return true
 }
 
+// Only the existing local statistics publisher advances this observation.
+// One full frame of aggregate admission delay means at least one foreground
+// request queued on average. A single stall cannot establish sustained load.
+func (r *statisticsBook) observeQueueDelay(now time.Time, delay time.Duration) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	elapsed := now.Sub(r.queueSample)
+	r.queueSample = now
+	if elapsed < dashboardRateInterval || elapsed > 2*dashboardRateInterval || delay < elapsed {
+		r.queueSince = time.Time{}
+	} else if r.queueSince.IsZero() {
+		r.queueSince = now.Add(-elapsed)
+	}
+	return !r.queueSince.IsZero() && now.Sub(r.queueSince) >= placementBalanceDwell
+}
+
 // Local publication and received peer frames are the only sampling owners.
 func (s *Server) observeStatistics(snap client.StatsSnapshot) {
 	// Read configuration before the book lock; neither forecasts nor dashboard
@@ -237,7 +254,11 @@ func (s *Server) observeStatistics(snap client.StatsSnapshot) {
 		s.statistics.observeAllocationGrowth(time.Unix(0, int64(snap.CapturedUnixNS)), s.quotaUsage.Load(), halfLife)
 	}
 	if sampled && s.scopes != nil {
-		s.scopes.sampleRangeStatistics(time.Unix(0, int64(snap.CapturedUnixNS)), halfLife)
+		now := time.Unix(0, int64(snap.CapturedUnixNS))
+		s.scopes.sampleRangeStatistics(now, halfLife)
+		if s.statistics.observeQueueDelay(now, time.Duration(s.ioPriority.metadataWaitNS.Swap(0))) {
+			s.scopes.requestRebuild()
+		}
 	}
 }
 

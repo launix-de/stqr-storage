@@ -198,6 +198,12 @@ func (s *Server) observePeer(p *peerConnection, observation *peerObservation) {
 		return
 	}
 	defer closeAssembly()
+	var topology struct {
+		ready   bool
+		state   uint8
+		volumes int
+		drains  uint64
+	}
 	assembler := client.NewOwnedStatsAssembler(1,
 		func(n uint64) (func(), error) { return reserveHTTPMetadata(assemblyContext, n) },
 		func(n uint64) (func(), error) {
@@ -241,6 +247,14 @@ func (s *Server) observePeer(p *peerConnection, observation *peerObservation) {
 			return
 		}
 		s.statistics.observePeer(owned.Snapshot, s.placementStatsHalfLife())
+		// React to topology events on the existing peer push stream. Never
+		// forward local scheduler activity or changes in traffic counters.
+		frame := &owned.Snapshot
+		drains := frame.ReasonBits & (1 << 3)
+		if !topology.ready || topology.state != frame.NodeState || topology.volumes != len(frame.Volumes) || topology.drains != drains {
+			topology.ready, topology.state, topology.volumes, topology.drains = true, frame.NodeState, len(frame.Volumes), drains
+			s.scopes.requestRebuild()
+		}
 		s.broadcastStats(owned.Snapshot)
 		pin()
 	}

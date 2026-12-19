@@ -2,6 +2,7 @@
 package server
 
 import (
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -103,4 +104,33 @@ func TestPGCatalogMemoryPreparationAndPressureAreBounded(t *testing.T) {
 	if used, _ := pool.Usage(); used != baseline {
 		t.Fatal("catalog scope leaked", used, baseline)
 	}
+}
+
+func TestRebuildWakeIdleAndRequested(t *testing.T) {
+	source := startDaemonTestNode(t, filepath.Join(t.TempDir(), "node.yaml"), nil, false)
+	r := source.node.scopes
+	addTestVolume(t, source.node, "rebuild-trigger", "hdd", 8<<20)
+	r.start()
+	waitForPass := func(previous *pgRebuildCatalog) *pgRebuildCatalog {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if current := r.pgCatalog.Load(); current != nil && current != previous {
+				return current
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatal("requested rebuild never reached the planner")
+		return nil
+	}
+	initial := waitForPass(nil)
+	// A stale notification without a reason must not run the planner, even
+	// after the previous periodic dispatcher would have fired twice.
+	r.signalRebuild()
+	time.Sleep(1600 * time.Millisecond)
+	if r.pgCatalog.Load() != initial {
+		t.Fatal("idle planner replaced the catalog")
+	}
+	addTestVolume(t, source.node, "another-volume", "hdd", 8<<20)
+	waitForPass(initial)
 }

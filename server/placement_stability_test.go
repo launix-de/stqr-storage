@@ -242,3 +242,17 @@ func TestSharedForecastOptimizerConservesTrafficAfterRequiredSeedMove(t *testing
 	}
 	assertImprovementValid(t, d, v, options, nil, x)
 }
+
+func TestRebuildLoadRequiresSustainedQueueDelay(t *testing.T) {
+	var book statisticsBook
+	start := time.Unix(100, 0)
+	frame := dashboardRateInterval
+	for i, delay := range []time.Duration{0, 10 * frame, 0, frame, frame, frame, 0} {
+		if got := book.observeQueueDelay(start.Add(time.Duration(i)*frame), delay); got != (i == 5) {
+			t.Fatalf("frame %d triggered=%v", i, got)
+		}
+	}
+	if book.observeQueueDelay(start.Add(20*frame), 30*frame) {
+		t.Fatal("a gap in measurements counted as sustained contention")
+	}
+}

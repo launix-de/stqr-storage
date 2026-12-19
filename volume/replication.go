@@ -173,11 +173,28 @@ func (h *Handle) HasPendingReplica(key Key) (bool, error) {
 }
 
 func (h *Handle) ReplicaStatus(id ID) (ReplicaRecord, bool, error) {
+	return h.replicaStatus(id, false)
+}
+
+// PendingReplicaStatus ignores settled decisions even if a newer request
+// already holds the pending key for the same object.
+func (h *Handle) PendingReplicaStatus(id ID) (ReplicaRecord, bool, error) {
+	return h.replicaStatus(id, true)
+}
+
+func (h *Handle) replicaStatus(id ID, pendingOnly bool) (ReplicaRecord, bool, error) {
 	type answer struct {
 		r     ReplicaRecord
 		found bool
 	}
-	a, err := withReadResolver(h, func(v *Volume) (answer, error) { r, ok, e := v.loadReplica(id); return answer{r, ok}, e })
+	a, err := withReadResolver(h, func(v *Volume) (answer, error) {
+		r, ok, e := v.loadReplica(id)
+		if pendingOnly && e == nil && ok {
+			ptr, err := v.lookup(pendingKey(r.Request.Key))
+			return answer{r, ptr == r.base}, err
+		}
+		return answer{r, ok}, e
+	})
 	return a.r, a.found, err
 }
 

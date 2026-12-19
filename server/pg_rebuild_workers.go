@@ -12,7 +12,7 @@ import (
 	"github.com/launix-de/stqr-storage/volume"
 )
 
-type pgRebuildWorker struct{ wake, stop chan struct{} }
+type pgRebuildWorker struct{ wake, resume, stop chan struct{} }
 
 type pgRebuildCatalog struct {
 	memory    *pgCatalogMemory
@@ -22,29 +22,37 @@ type pgRebuildCatalog struct {
 	seen      map[client.ID]time.Time
 }
 
-// Collect catalog/telemetry once per node tick; PG workers never enumerate the
+// Collect catalog/telemetry once per requested pass. PG workers never enumerate the
 // full bucket catalog. There is no global network wait in this dispatcher.
 func (r *rangeManager) startPGWorkers() {
 	s := r.server
 	s.workers.Add(1)
 	go func() {
 		defer s.workers.Done()
-		ticker := time.NewTicker(750 * time.Millisecond)
-		defer ticker.Stop()
 		for {
 			select {
 			case <-s.ctx.Done():
 				return
-			case <-ticker.C:
-			case <-r.capacityWake:
+			case <-r.rebuildWake:
+			}
+			if !r.needRebuild.Swap(false) {
+				continue
 			}
 			if s.joinPending() || s.shortStopping.Load() || s.clusterPaused() || s.forceFrozen() {
+				r.needRebuild.Store(true)
 				continue
 			}
 			catalog, policyPools, knownVolumes, err := r.preparePGCatalog(time.Now())
 			if err != nil {
+				// Retry only a requested pass whose catalog could not be built.
+				select {
+				case <-s.ctx.Done():
+					return
+				case <-time.After(time.Second):
+					r.requestRebuild()
+				}
 				continue
-			} // Keep the last complete advisory image on pressure.
+			}
 			r.mu.Lock()
 			for group := range r.pgOffers {
 				if _, ok := catalog.groups[group.String()]; !ok {
@@ -79,7 +87,7 @@ func (r *rangeManager) startPGWorkers() {
 			for group := range catalog.groups {
 				worker, exists := r.pgRuntime.workers[group]
 				if !exists {
-					worker = pgRebuildWorker{wake: make(chan struct{}, 1), stop: make(chan struct{})}
+					worker = pgRebuildWorker{wake: make(chan struct{}, 1), resume: make(chan struct{}, 1), stop: make(chan struct{})}
 					r.pgRuntime.workers[group] = worker
 					s.mu.Lock()
 					if !s.closed {
@@ -97,12 +105,27 @@ func (r *rangeManager) startPGWorkers() {
 		}
 	}()
 }
+
+// The promoted owner inherits any remaining replica removal.
+func (r *rangeManager) resumePG(group string) {
+	r.pgRuntime.workersMu.Lock()
+	worker := r.pgRuntime.workers[group]
+	r.pgRuntime.workersMu.Unlock()
+	select {
+	case worker.resume <- struct{}{}:
+	default:
+	}
+}
+
 func (r *rangeManager) runPGWorker(group string, worker pgRebuildWorker) {
 	defer r.server.workers.Done()
 	s := r.server
 	var reported string
 	var reportedAt time.Time
 	var targets *placementTargetMap
+	var planned time.Time
+	var retry <-chan time.Time
+	var inherited, drainOnly bool
 	for {
 		select {
 		case <-s.ctx.Done():
@@ -110,14 +133,30 @@ func (r *rangeManager) runPGWorker(group string, worker pgRebuildWorker) {
 		case <-worker.stop:
 			return
 		case <-worker.wake:
+			drainOnly = false
+		case <-worker.resume:
+			drainOnly = false
+			inherited = true
+		case <-retry:
 		}
+		retry = nil
 		if s.joinPending() || s.shortStopping.Load() || s.clusterPaused() || s.forceFrozen() {
+			continue
+		}
+		if drainOnly {
+			// A pending detach or leave needs only completion checks.
+			retry = r.continueDrain()
 			continue
 		}
 		catalog, releaseCatalog := r.pinPGCatalog()
 		if catalog == nil {
 			releaseCatalog()
 			continue
+		}
+		// Continuations consume the existing targets. Only publication of a
+		// new catalog after needRebuild may invoke the solver again.
+		if planned != catalog.captured {
+			targets = nil
 		}
 		descriptions := catalog.groups[group]
 		// Descriptions borrow immutable catalog metadata; plan construction
@@ -128,7 +167,8 @@ func (r *rangeManager) runPGWorker(group string, worker pgRebuildWorker) {
 			plan, ok = r.nextPressureGroup(group)
 		}
 		if !ok {
-			if targets == nil {
+			if planned != catalog.captured {
+				planned = catalog.captured
 				targets = r.buildPlacementTargets(group, descriptions)
 			}
 			plan, ok = r.nextPlacementTarget(targets)
@@ -137,9 +177,11 @@ func (r *rangeManager) runPGWorker(group string, worker pgRebuildWorker) {
 		if !ok {
 			// RAM recovery and bounded capacity splits retain their existing
 			// specialized paths. Infeasible whole ranges can require a split.
-			maintenanceOnly := targets != nil && targets.pending == 0
+			maintenanceOnly := !inherited && targets != nil && targets.pending == 0
 			plan, ok = r.planNextGroup(group, descriptions, maintenanceOnly)
-			targets = nil
+			if !ok {
+				inherited = false
+			}
 		}
 		releaseCatalog()
 		var err error
@@ -199,14 +241,15 @@ func (r *rangeManager) runPGWorker(group string, worker pgRebuildWorker) {
 				}
 			}
 		} else if group == "" {
-			// Long-lived cleanup/drain intents do not delay a runnable diff.
-			// Their idle admission also observes work in the other PG workers.
 			if s.cleanupIdle() {
 				_ = r.collectMemos()
 				_ = r.collectAbortedImports()
-				_ = r.finishEmptyDrains()
-				err = r.finishNodeDrain(s.ctx)
 			}
+			retry = r.continueDrain()
+			drainOnly = retry != nil
+		}
+		if err != nil {
+			retry = time.After(time.Second)
 		}
 		runtime.Gosched()
 		if err != nil && (err.Error() != reported || time.Since(reportedAt) > 30*time.Second) {
@@ -214,6 +257,22 @@ func (r *rangeManager) runPGWorker(group string, worker pgRebuildWorker) {
 			reported, reportedAt = err.Error(), time.Now()
 		}
 	}
+}
+
+func (r *rangeManager) continueDrain() <-chan time.Time {
+	s := r.server
+	if !s.drainPending() {
+		return nil
+	}
+	if s.cleanupIdle() {
+		if err := r.finishEmptyDrains(); err == nil {
+			_ = r.finishNodeDrain(s.ctx)
+		}
+	}
+	if s.drainPending() {
+		return time.After(time.Second)
+	}
+	return nil
 }
 
 // Only an unfenced, undecided source transaction may be cancelled after its

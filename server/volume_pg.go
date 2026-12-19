@@ -103,6 +103,7 @@ func (s *Server) releaseVolumePlacement(operation, id string) (Operation, error)
 	managed.config.PlacementGroupsPending = nil
 	s.mu.Unlock()
 	s.dirtyVolumeAuthority()
+	s.scopes.requestRebuild()
 	s.notifyStats()
 	op.VolumeID = id
 	return s.finishOperation(op, nil)

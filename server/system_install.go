@@ -200,11 +200,18 @@ func (s *Server) installSystemAuthorityAttemptMask(view *systemView, writes []st
 		}
 		s.invalidateBucketConnections(b, d)
 	}
+	pendingPolicies := s.pendingBucketPolicies
 	s.bucketsByName = names
 	s.bucketMu.Unlock()
 	s.invalidateAccountChanges(old, next)
 	s.invalidateFrontendIssuers(view.manifest.Membership)
 	s.currentSystem.Store(view)
+	// Control release wakes the planner once the new policy can be acted on.
+	if s.scopes != nil && (prior != nil && (prior.manifest.Membership.Epoch != view.manifest.Membership.Epoch ||
+		prior.manifest.Groups != view.manifest.Groups) || view.groupImage != nil && view.groupImage.pending > 0 ||
+		view.placement != nil && (view.placement.underreplicatedBuckets != 0 || view.placement.failedRanges != 0) || pendingPolicies != 0) {
+		s.scopes.needRebuild.Store(true)
+	}
 	if placement != nil {
 		placement.Publish()
 		placement.Close()

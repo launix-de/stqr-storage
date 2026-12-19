@@ -120,13 +120,14 @@ type rangeManager struct {
 	order            [][32]byte
 	initialized      bool
 	memoCursor       *volume.Key
-	capacityWake     chan struct{}
+	needRebuild      atomic.Bool
+	rebuildWake      chan struct{}
 }
 
 func (s *Server) initRanges(dataDir string) error {
 	node, _ := parseID(s.cfg.Node.ID)
 	cluster, _ := parseID(s.cfg.ClusterID)
-	r := &rangeManager{server: s, node: client.ID(node), txns: make(map[[32]byte]*rangeTxn), activeTxns: make(map[volume.ID]map[[32]byte]*rangeTxn), capacityWake: make(chan struct{}, 1)}
+	r := &rangeManager{server: s, node: client.ID(node), txns: make(map[[32]byte]*rangeTxn), activeTxns: make(map[volume.ID]map[[32]byte]*rangeTxn), rebuildWake: make(chan struct{}, 1)}
 	if s.cfg.RangeVersion > 1 {
 		return volume.ErrUnsupported
 	}

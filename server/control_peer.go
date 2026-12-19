@@ -122,6 +122,9 @@ func (r *controlRuntime) execute(op uint16, body []byte, actor client.ID) ([]byt
 			err = r.ledger.release(decision, certificate)
 			if err == nil && r.server != nil {
 				err = r.server.refreshQuotaProtectionLocked()
+				if scopes := r.server.scopes; scopes != nil && scopes.needRebuild.Load() {
+					scopes.signalRebuild()
+				}
 			}
 			if err == nil {
 				proof, err = r.ledger.releasedProof(decision)
