@@ -349,19 +349,50 @@ func (c *clusterController) changeWithExclusion(ctx context.Context, next *clien
 		membership = *next
 		kind = controlMembership
 	}
+	// Only account allocations whose members or read ancestors can change
+	// need a new usage cut. An unrelated control round retains the old epoch.
+	descriptions := c.server.bucketSnapshots()
+	view := c.server.currentSystem.Load()
 	if index, err := c.server.accountIndex(); err == nil {
-		for _, u := range index.image.Users {
-			if u.PrefixQuota >= 0 && (u.PrefixQuota > 0 || len(userQuotaMembers(c.server.bucketSnapshots(), u.ID)) > 0) {
-				domain := userQuotaDomain(u.ID)
-				if !hasControlNode(frozen, domain) {
-					frozen = append(frozen, domain)
+		topology, err := c.server.cowTopology()
+		if err != nil {
+			return nil, 0, err
+		}
+		affected := make(map[volume.ID]bool)
+		queue := append([]client.ID(nil), frozen...)
+		for len(queue) > 0 {
+			id := volume.ID(queue[0])
+			queue = queue[1:]
+			if !affected[id] {
+				affected[id] = true
+				for _, child := range topology.writePeers[id] {
+					queue = append(queue, client.ID(child))
 				}
+			}
+		}
+		members, changed := map[string]bool{}, map[string]bool{}
+		for _, d := range descriptions {
+			if d.PrefixOwnerID != "" && d.State != BucketDeleting && !d.DeletionComplete {
+				members[d.PrefixOwnerID] = true
+				id, _ := bucketID(d.ID)
+				if affected[id] {
+					changed[d.PrefixOwnerID] = true
+				}
+			}
+		}
+		for _, u := range index.image.Users {
+			if u.PrefixQuota < 0 || u.PrefixQuota == 0 && !members[u.ID] {
+				continue
+			}
+			domain := userQuotaDomain(u.ID)
+			if (changed[u.ID] || findQuota(view, domain) == nil) && !hasControlNode(frozen, domain) {
+				frozen = append(frozen, domain)
 			}
 		}
 	}
 	// Older checkpoints predate transferable quotas. Freeze existing finite
 	// buckets while establishing their first exact allocation.
-	for _, d := range c.server.bucketSnapshots() {
+	for _, d := range descriptions {
 		if !d.DeletionComplete && (!quotaPolicy(d).Limits.Unlimited || quotaPolicy(d).Limits.Guaranteed != 0) {
 			id, _ := bucketID(d.ID)
 			if (findQuota(c.server.currentSystem.Load(), client.ID(id)) == nil || d.Policy.PlacementGroup == "" && (quotaPolicy(d).Limits.Guaranteed != 0 || quotaPolicy(d).Limits.Accounting == "physical")) && !hasControlNode(frozen, client.ID(id)) {
@@ -693,6 +724,16 @@ func (s *Server) executeGlobalAdmin(m client.Message, actor principal) ([]byte, 
 		}
 	}
 	var frozen []client.ID
+	if prefixBucketCreateOpcode(m.Opcode) && actor.User.Role == "USER" && actor.User.PrefixQuota >= 0 {
+		frozen = append(frozen, userQuotaDomain(actor.User.ID))
+	}
+	if m.Opcode == client.BucketDelete && len(m.Body) >= 16 {
+		if b, err := s.Bucket(volume.ID(m.Body[:16])); err == nil {
+			if owner := b.Describe().PrefixOwnerID; owner != "" {
+				frozen = append(frozen, userQuotaDomain(owner))
+			}
+		}
+	}
 	if m.Opcode == client.UserQuotaSet {
 		d := client.Decoder{B: m.Body}
 		owner := d.ID()
@@ -748,19 +789,11 @@ func (s *Server) executeGlobalAdmin(m client.Message, actor principal) ([]byte, 
 		if err != nil {
 			return nil, err
 		}
-		if m.Opcode == placementGroupSet {
-			for _, d := range draft.server.bucketSnapshots() {
-				if d.DesiredPolicy != nil && (d.Policy.StorageStrategy == "ram") != (d.DesiredPolicy.StorageStrategy == "ram") {
-					draft.close()
-					return nil, fail(501, "cluster RAM/disk policy conversion requires runtime handoff")
-				}
-			}
-		}
 		for _, id := range frozen {
 			if _, domain := s.quotaDomainAccount(id); domain {
 				continue
-			} // Account budgets are captured by the shared domain checkpoint.
-			usage, err := c.frozenUsage(s.ctx, id)
+			}
+			original, err := s.Bucket(volume.ID(id))
 			if err != nil {
 				draft.close()
 				return nil, err
@@ -770,21 +803,7 @@ func (s *Server) executeGlobalAdmin(m client.Message, actor principal) ([]byte, 
 				draft.close()
 				return nil, err
 			}
-			description := candidate.Describe()
-			policy := description.Policy
-			if description.DesiredPolicy != nil {
-				policy = *description.DesiredPolicy
-			}
-			if !policy.Limits.Unlimited && policy.Limits.Accounting == "logical" && usage > policy.Limits.Absolute {
-				draft.close()
-				return nil, volume.ErrFull
-			}
-			original, err := s.Bucket(volume.ID(id))
-			if err != nil {
-				draft.close()
-				return nil, err
-			}
-			if (original.Describe().Policy.StorageStrategy == "ram") != (policy.StorageStrategy == "ram") {
+			if (original.Describe().Policy.StorageStrategy == "ram") != (quotaPolicy(candidate.Describe()).StorageStrategy == "ram") {
 				draft.close()
 				return nil, fail(501, "cluster RAM/disk policy conversion requires runtime handoff")
 			}

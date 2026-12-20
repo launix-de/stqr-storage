@@ -194,8 +194,8 @@ func (ws *wsSession) finishUploadOnce(u *serverObjectUpload, result []byte, stat
 	var redirect *objectRedirect
 	var body []byte
 	if errors.As(err, &redirect) {
-		status = 301
-		body = redirectResponse(redirect.patch)
+		status = redirect.status()
+		body = redirect.response()
 	} else {
 		detail := ""
 		if err != nil {

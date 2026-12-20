@@ -5,7 +5,6 @@ import (
 	"slices"
 
 	"github.com/launix-de/stqr-storage/client"
-	"github.com/launix-de/stqr-storage/volume"
 )
 
 func cloneTopologyChanged(before, after []BucketDescription) bool {
@@ -26,31 +25,6 @@ func cloneTopologyChanged(before, after []BucketDescription) bool {
 	}
 	return false
 }
-func (b *Bucket) plannedCowUsage(view *systemView) (uint64, error) {
-	graph, err := cowGraphDescriptions(view.descriptions)
-	if err != nil {
-		return 0, err
-	}
-	var total uint64
-	var after *volume.ObjectID
-	for {
-		records, next, more, err := b.server.cowGraphPage(b.server.ctx, b.ID(), after, 128, true, graph, view.placement, view.descriptions)
-		if err != nil {
-			return 0, err
-		}
-		for _, record := range records {
-			if record.Info.Length > ^uint64(0)-total {
-				return 0, volume.ErrRange
-			}
-			total += record.Info.Length
-		}
-		if !more {
-			return total, nil
-		}
-		after = &next
-	}
-}
-
 func cloneQuotaCheckpointNeeded(before, after []BucketDescription) bool {
 	if !cloneTopologyChanged(before, after) {
 		return false

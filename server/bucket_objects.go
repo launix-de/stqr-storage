@@ -838,10 +838,10 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 				return volume.Result{}, e
 			}
 			if current != cowProof {
-				return volume.Result{}, fail(503, "clone graph changed before mutation")
+				return volume.Result{}, &objectAdmissionRestart{}
 			}
 		} else if len(d.ClonePeers) > 0 {
-			return volume.Result{}, fail(503, "clone connection appeared before mutation")
+			return volume.Result{}, &objectAdmissionRestart{}
 		}
 	}
 	if opcode == cowRestoreOpcode {
@@ -1385,53 +1385,19 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 	case 0x0105:
 		result.Info, err = h.Trunc(key, length, opt)
 	case 0x0106:
-		err = h.Delete(key, opt)
+		if !p.cowInternal && len(d.ClonePeers) == 0 && !b.lostRange(id) && !s.movingKey(key) {
+			err = h.DeleteUnshared(key, opt)
+		} else {
+			err = h.Delete(key, opt)
+		}
+		result.Info.Deleted = true
 	case 0x0108:
 		result.Info, err = h.CASReader(key, offset, expected, src, length, opt)
 	default:
 		err = volume.ErrUnsupported
 	}
 	quotaOutcome = err
-	mutationPublished := err == nil
-	notify := mutationPublished && !p.cowInternal && !repeated && s.objectSubscriptions.watched(key)
-	var notification volume.Info
-	var notificationErr error
-	if notify {
-		// Capture DELETE metadata before optional physical index reclamation.
-		notification, notificationErr = h.RecordInfo(key)
-	}
-	if err == nil && opcode == 0x0106 && !retainResult && !p.cowInternal && len(d.ClonePeers) == 0 && !b.lostRange(id) {
-		moving := false
-		if s.scopes != nil {
-			if !s.scopes.mu.TryLock() {
-				// DELETE is already published: do not wait under its stripes or
-				// replay it. Retaining the tombstone is safe optional housekeeping.
-				moving = true
-			} else {
-				// Completed migration history is not a deletion dependency. Use
-				// the replay-maintained active bucket index, as ordinary I/O does.
-				for _, txn := range s.scopes.activeBucketLocked(b.ID()) {
-					if s.scopes.active(txn) && txn.plan.Before.Bucket == client.ID(b.ID()) && txn.plan.contains(id) {
-						moving = true
-						break
-					}
-				}
-				s.scopes.mu.Unlock()
-			}
-		}
-		// The current object/range admission excludes a competing snapshot
-		// until this local deletion completes. Unknown movement retains the marker.
-		if !moving {
-			if opt.Accepted {
-				_, err = h.PurgeAcceptedWithOptions(key, opt)
-			} else {
-				err = h.PurgeWithOptions(key, opt)
-			}
-		}
-	}
-	if mutationPublished && opt.Accepted {
-		// Include accepted tombstone reclamation in the same connection fence;
-		// recording the generation before housekeeping could ACK an older cut.
+	if err == nil && opt.Accepted {
 		generation, gerr := h.Generation()
 		if gerr != nil {
 			return result, &volume.PublicationError{Cause: gerr}
@@ -1440,22 +1406,10 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 		touchConnectionVolume(ctx, v, generation)
 		publishedGeneration = generation
 	}
-	if notify {
-		// Publish only after the receipt includes the final cleanup generation.
-		if notificationErr == nil {
-			s.objectSubscriptions.publish(key, notification, h, v)
-		} else {
-			s.objectSubscriptions.resyncWhere(func(k volume.Key) bool { return k == key })
-		}
+	if err == nil && !p.cowInternal && !repeated && s.objectSubscriptions.watched(key) {
+		s.objectSubscriptions.publish(key, result.Info, h, v)
 	}
-	// Settle this exact operation after all native publication/cleanup callbacks;
-	// other operations may already own distinct tickets on the same volume.
 	closeMutationHandle()
-	if mutationPublished && err != nil {
-		// Optional tombstone reclamation may fail after DELETE succeeded. Its
-		// prepublication retry certificate cannot undo the earlier publication.
-		return result, &volume.PublicationError{Cause: err}
-	}
 	var quotaFull *physicalQuotaFull
 	if errors.As(err, &quotaFull) {
 		if quotaFull.Waiting {
@@ -1506,6 +1460,25 @@ func (b *Bucket) Trunc(ctx context.Context, p principal, id volume.ObjectID, len
 	r, err := b.mutate(ctx, p, id, 0x0105, 0, length, nil, nil, opt)
 	return r.Info, err
 }
+
+// Object admission already excludes a competing snapshot until publication.
+func (s *Server) movingKey(key volume.Key) bool {
+	r := s.scopes
+	if r == nil {
+		return false
+	}
+	if !r.mu.TryLock() {
+		return true
+	}
+	defer r.mu.Unlock()
+	for _, t := range r.activeBucketLocked(key.Bucket) {
+		if r.active(t) && t.plan.contains(key.Object) {
+			return true
+		}
+	}
+	return false
+}
+
 func (b *Bucket) Delete(ctx context.Context, p principal, id volume.ObjectID, opt volume.Options) error {
 	_, err := b.mutate(ctx, p, id, 0x0106, 0, 0, nil, nil, opt)
 	return err

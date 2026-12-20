@@ -253,7 +253,7 @@ func TestDirectedCOWUnavailableNeighborMetadata(t *testing.T) {
 	g := cowGraph{b.ID(): {volume.ID{0xfe}}}
 	// A future graph was supplied, but its required namespace description is
 	// unavailable. Resolving no local record must not turn that into absence.
-	store := cowServerObjects{server: s, metadata: true, graphDescriptions: map[volume.ID]BucketDescription{}}
+	store := cowServerObjects{server: s, metadata: true, topology: buildCowTopology(nil)}
 	snapshot, err := g.resolve(context.Background(), store, b.ID(), volume.ObjectID{1}, map[volume.ID]bool{})
 	snapshot.close()
 	if statusOf(err) != 503 {

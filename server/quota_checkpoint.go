@@ -461,7 +461,7 @@ func (b *Bucket) plannedLogicalUsage(view *systemView) (uint64, error) {
 				}
 				return source.logicalUsage()
 			}
-			return b.plannedCowUsage(view)
+			return b.server.cowUsage(b.server.ctx, b.ID(), nil, volume.ObjectID{}, true, view)
 		}
 	}
 	placement := view.placement

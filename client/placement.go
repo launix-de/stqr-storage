@@ -9,6 +9,7 @@ import (
 	"unicode/utf8"
 )
 
+const NextOwnerHeader uint64 = 9
 const MapGetMessage uint16 = 0x010b
 const MapPatchMessage uint16 = 0x000c
 
@@ -282,7 +283,14 @@ type mapSegment struct {
 	begin, end ObjectID
 	toEnd      bool
 	patch      MapPatch
+	next       *nextOwner
 }
+type nextOwner struct {
+	node       ID
+	begin, end ObjectID
+	toEnd      bool
+}
+
 type PartialMap struct {
 	mu         sync.RWMutex
 	membership uint64
@@ -335,7 +343,7 @@ func learnedSegments(p MapPatch) []mapSegment {
 		end, toEnd, _ := RangeEnd(entry.Start, entry.PrefixBits)
 		piece := p
 		piece.Entries = []RangeEntry{entry}
-		out = append(out, mapSegment{entry.Start, end, toEnd, piece})
+		out = append(out, mapSegment{entry.Start, end, toEnd, piece, nil})
 	}
 	return out
 }
@@ -428,6 +436,10 @@ func mergeLearnedSegments(old, incoming []mapSegment) ([]mapSegment, bool, bool)
 	return next, accepted, conflict
 }
 func (m *PartialMap) Apply(p MapPatch) (bool, error) {
+	return m.apply(p, nil)
+}
+
+func (m *PartialMap) apply(p MapPatch, hint []byte) (bool, error) {
 	if err := p.Validate(); err != nil {
 		return false, err
 	}
@@ -441,6 +453,20 @@ func (m *PartialMap) Apply(p MapPatch) (bool, error) {
 		return false, err
 	}
 	incoming := learnedSegments(p)
+	if len(hint) != 0 {
+		d := Decoder{B: hint}
+		n := &nextOwner{node: d.ID()}
+		copy(n.begin[:], d.Take(32))
+		n.end, n.toEnd, err = RangeEnd(n.begin, d.U16())
+		if d.Done() != nil || err != nil || len(incoming) != 1 || compareObject(n.begin, p.Begin) < 0 || !p.ToEnd && (n.toEnd || compareObject(n.end, p.End) > 0) {
+			return false, ErrProtocol
+		}
+		for _, address := range p.Addresses {
+			if address.Node == n.node {
+				incoming[0].next = n
+			}
+		}
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if p.Membership < m.membership {
@@ -461,6 +487,10 @@ func (m *PartialMap) Apply(p MapPatch) (bool, error) {
 	return accepted, nil
 }
 func (m *PartialMap) Lookup(bucket ID, object ObjectID) (RangeEntry, uint64, uint64, []string, bool) {
+	return m.lookup(bucket, object, false)
+}
+
+func (m *PartialMap) lookup(bucket ID, object ObjectID, read bool) (RangeEntry, uint64, uint64, []string, bool) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	segments := m.segments[bucket]
@@ -469,12 +499,11 @@ func (m *PartialMap) Lookup(bucket ID, object ObjectID) (RangeEntry, uint64, uin
 		return RangeEntry{}, 0, 0, nil, false
 	}
 	p := segments[i].patch
-	j := sort.Search(len(p.Entries), func(i int) bool { return compareObject(p.Entries[i].Start, object) > 0 }) - 1
-	if j < 0 {
-		return RangeEntry{}, 0, 0, nil, false
-	}
-	entry := p.Entries[j]
+	entry := p.Entries[0] // learnedSegments stores one entry per interval.
 	entry.Locations = append([]Location(nil), entry.Locations...)
+	if n := segments[i].next; read && n != nil && compareObject(object, n.begin) >= 0 && beforeEnd(object, n.end, n.toEnd) {
+		entry.Locations = []Location{{Node: n.node}}
+	}
 	var addresses []string
 	for _, loc := range entry.Locations {
 		if loc.Role != 0 && loc.Role != 1 {

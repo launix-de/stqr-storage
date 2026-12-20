@@ -265,12 +265,12 @@ func TestCOWStatFSCancelledRecoveryPageDoesNotReadStorage(t *testing.T) {
 	s, source, target, stores := cowStatFSFixture(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	g := cowGraph{source.ID(): {target.ID()}, target.ID(): {source.ID()}}
+	g := buildCowTopology([]BucketDescription{source.Describe(), target.Describe()})
 	before := make([]volume.IOStats, len(stores))
 	for i, v := range stores {
 		before[i] = v.IOStats()
 	}
-	if _, _, _, err := s.cowGraphPage(ctx, target.ID(), nil, 128, false, g, s.placement.Load()); err != context.Canceled {
+	if _, _, _, err := s.cowTopologyPage(ctx, target.ID(), nil, 128, false, g, s.placement.Load(), volume.ObjectID{}); err != context.Canceled {
 		t.Fatal("cancelled census continued", err)
 	}
 	assertCOWStatFSNoReads(t, stores, before)

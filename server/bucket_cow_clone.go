@@ -130,8 +130,6 @@ func (s *Server) cloneCow(ctx context.Context, m client.Message, p principal) ([
 	if err := s.requireDirectedCOWCompatibility(ctx); err != nil {
 		return nil, err
 	}
-	s.copyCoordinator.Lock()
-	defer s.copyCoordinator.Unlock()
 	// Replaying a completed operation must leave later writers alone.
 	s.opMu.Lock()
 	_, prior, checkErr := s.bucketReceipt(p, m)
@@ -139,9 +137,8 @@ func (s *Server) cloneCow(ctx context.Context, m client.Message, p principal) ([
 	if checkErr != nil {
 		return nil, checkErr
 	}
-	if prior == nil {
-		defer s.objectSubscriptions.unfenceClone()
-		if err := s.objectSubscriptions.fenceClone(ctx, source); err != nil {
+	if prior == nil && s.shareExclusiveAllowed() {
+		if err := s.objectSubscriptions.recallCloneWriters(ctx, source); err != nil {
 			return nil, err
 		}
 	}

@@ -92,9 +92,16 @@ func (s *Server) cowRebaseStep(ctx context.Context, bucket volume.ID, g *cowTopo
 	if progress.proof != proof || !progress.rebase {
 		progress = cowDetachProgress{proof: proof, rebase: true}
 	}
-	ids, more, err := s.cowPhysicalPage(ctx, bucket, progress.after, 32)
-	if err != nil {
-		return false, err
+	// Only surviving children need preimages. For a directed leaf the
+	// catalog cut is sufficient. Physical reclamation follows separately.
+	var ids []volume.ObjectID
+	var more bool
+	var err error
+	if len(plan.children) != 0 {
+		ids, more, err = s.cowPhysicalPage(ctx, bucket, progress.after, 32)
+		if err != nil {
+			return false, err
+		}
 	}
 	store := cowServerObjects{server: s, topology: g}
 	metadata := cowServerObjects{server: s, metadata: true}
@@ -189,6 +196,9 @@ func (s *Server) cowRebaseStep(ctx context.Context, bucket volume.ID, g *cowTopo
 // child records, including accepted writes and tombstones, must be confirmed
 // before the only previous backing namespace may be freed.
 func (s *Server) verifyCowRebase(ctx context.Context, bucket volume.ID, plan cowRebasePlan) error {
+	if len(plan.children) == 0 {
+		return ctx.Err()
+	}
 	metadata := cowServerObjects{server: s, metadata: true}
 	var after *volume.ObjectID
 	for {

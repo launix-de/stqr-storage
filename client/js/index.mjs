@@ -356,7 +356,7 @@ class Transport {
         reject: (error) => {
           submission.error = error;
           if (
-            (error.status === 301 || error.status === 302) &&
+            error.status === 301 &&
             error.headers?.has(2)
           )
             this.client.learn(error.headers.get(2), submission.oid);
@@ -757,7 +757,7 @@ export class Client {
       ]),
       requestId = o.requestId ?? newID();
     let endpoint = this.endpoint,
-      node;
+      node, temporary;
     let routed =
         body.length >= 80 &&
         ((op >= 0x100 && op <= 0x110) ||
@@ -773,7 +773,8 @@ export class Client {
       if (routed) {
         if (this.clusterRouting && !this.route(oid))
           await this.ensureRoute(oid, signal);
-        const route = this.route(oid);
+        const route = temporary ?? this.route(oid);
+        temporary = undefined;
         if (route) {
           endpoint = route.endpoint;
           node = route.node;
@@ -808,7 +809,7 @@ export class Client {
           routed
         ) {
           if (++redirects > 16) throw new StatusError(503, "Routing did not converge", requestId);
-          this.learn(error.headers.get(2), oid);
+          temporary = this.learn(error.headers.get(2), oid, error.status === 302);
           continue;
         }
         if (
@@ -882,7 +883,7 @@ export class Client {
   route(oid) {
     return this.routes.find((r) => oid >= r.begin && (!r.end || oid < r.end));
   }
-  learn(raw, oid) {
+  learn(raw, oid, temporary = false) {
     invariant(raw, "Missing routing map");
     const r = new Reader(raw),
       membership = r.u64(),
@@ -962,6 +963,7 @@ export class Client {
       primary && addresses.get(primary.node)?.length,
       "Missing owner address",
     );
+    if (temporary) return { ...matching, node: primary.node, endpoint: addresses.get(primary.node)[0] };
     const existing = this.route(oid);
     if (existing && existing.revision > revision)
       throw new ProtocolError("Stale routing map");

@@ -417,34 +417,14 @@ static int ks_revalidate(struct inode *parent, const struct qstr *name, struct d
 static void ks_dentry_release(struct dentry *d) { kfree(d->d_fsdata); }
 static const struct dentry_operations ks_dentry_ops = {.d_revalidate = ks_revalidate,
 						       .d_release = ks_dentry_release};
-/* Workers only resolve metadata. The calling task owns inode instantiation,
- * cookies and userspace emission, including when a short buffer stops a scan. */
-#define KS_READDIR_WINDOW 8
-struct ks_dir_read {
-	struct work_struct work;
-	struct ks_fs *fs;
-	stqr_object_id id;
-	struct ks_snapshot snapshot;
-	int error;
-};
-
-static void ks_dir_read_work(struct work_struct *work)
-{
-	struct ks_dir_read *read = container_of(work, struct ks_dir_read, work);
-	unsigned saved = enter_fs(read->fs);
-
-	read->error = ks_snapshot(read->fs, read->id, &read->snapshot);
-	leave_fs(read->fs, saved);
-}
-
 static int ks_iterate(struct file *file, struct dir_context *ctx)
 {
 	struct inode *i = file_inode(file);
 	struct ks_fs *f = i->i_sb->s_fs_info;
 	struct ks_snapshot s = {0};
 	struct ks_entry *entries = NULL;
-	struct ks_dir_read *window = NULL;
-	size_t n, k, next;
+	static const u8 types[] = {DT_UNKNOWN, DT_REG, DT_DIR, DT_LNK, DT_FIFO, DT_SOCK};
+	size_t n, k;
 	unsigned saved, delay = 0;
 	int err;
 
@@ -463,86 +443,16 @@ static int ks_iterate(struct file *file, struct dir_context *ctx)
 			break;
 	}
 	leave_fs(f, saved);
-	if (err || ctx->pos - 2 >= n)
-		goto out;
+	/* Legacy entries without a type hint use DT_UNKNOWN. A caller needing
+	 * attributes can stat the entry without making every listing do so. */
+	for (k = ctx->pos - 2; !err && k < n; k++) {
+		u8 kind = entries[k].kind;
 
-	k = ctx->pos - 2;
-	next = k;
-	if (n - k > 1 && !entries[k].kind) {
-		stqr_proof hint;
-
-		/* Avoid workqueue overhead on a warm scan. This is only a
-		 * scheduling hint. ks_snapshot still validates every entry. */
-		if (!ks_cache_proof(f, entries[k].id, &hint))
-			window = kcalloc(KS_READDIR_WINDOW, sizeof(*window), GFP_NOFS);
-	}
-	for (; k < n; k++) {
-		struct ks_snapshot local = {0}, *child = &local;
-		struct inode *ci;
-
-		if (entries[k].kind) {
-			static const u8 types[] = {DT_UNKNOWN, DT_REG, DT_DIR, DT_LNK, DT_FIFO, DT_SOCK};
-
-			if (!dir_emit(ctx, entries[k].name, strlen(entries[k].name),
-				      ks_ino(entries[k].id), types[entries[k].kind]))
-				break;
-			ctx->pos = k + 3;
-			continue;
-		}
-		if (window) {
-			struct ks_dir_read *slot;
-
-			next = max(next, k);
-			while (next < n && !entries[next].kind && next - k < KS_READDIR_WINDOW) {
-				slot = &window[next % KS_READDIR_WINDOW];
-				INIT_WORK(&slot->work, ks_dir_read_work);
-				slot->fs = f;
-				slot->id = entries[next++].id;
-				queue_work(f->read_queue, &slot->work);
-			}
-			slot = &window[k % KS_READDIR_WINDOW];
-			flush_work(&slot->work);
-			child = &slot->snapshot;
-			err = slot->error;
-		} else {
-			saved = enter_fs(f);
-			err = ks_snapshot(f, entries[k].id, child);
-			leave_fs(f, saved);
-		}
-		if (err) {
-			ks_snapshot_free(child);
-			if (err != -ENOENT)
-				break;
-			err = 0;
-			ctx->pos = k + 3;
-			continue;
-		}
-		saved = enter_fs(f);
-		ci = get_inode(i->i_sb, entries[k].id, &child->node, &child->info);
-		ks_snapshot_free(child);
-		leave_fs(f, saved);
-		if (IS_ERR(ci)) {
-			err = PTR_ERR(ci);
+		if (!dir_emit(ctx, entries[k].name, strlen(entries[k].name),
+			      ks_ino(entries[k].id), kind < ARRAY_SIZE(types) ? types[kind] : DT_UNKNOWN))
 			break;
-		}
-		if (!dir_emit(ctx, entries[k].name, strlen(entries[k].name), ci->i_ino,
-			      (ci->i_mode & S_IFMT) >> 12)) {
-			iput(ci);
-			break;
-		}
-		iput(ci);
 		ctx->pos = k + 3;
 	}
-	/* Only the unconsumed suffix can still be running. Never retain a
-	 * snapshot or a mount pointer across getdents calls. */
-	while (++k < next) {
-		struct ks_dir_read *slot = &window[k % KS_READDIR_WINDOW];
-
-		cancel_work_sync(&slot->work);
-		ks_snapshot_free(&slot->snapshot);
-	}
-out:
-	kfree(window);
 	sq_free(entries);
 	return err;
 }

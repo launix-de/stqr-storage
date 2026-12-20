@@ -198,8 +198,8 @@ func (t *objectTransport) receiveConnectionError(m Message) error {
 		return ErrProtocol
 	} // no success ACK was requested
 	failure := &StatusError{Status: reply.status, Message: responseDetail(reply.headers), RequestID: m.ID, Headers: reply.headers}
-	if (reply.status == 301 || reply.status == 302) && t.subscriptionClient != nil {
-		if err := t.subscriptionClient.learnRedirect(work.message, failure); err != nil {
+	if reply.status == 301 && t.subscriptionClient != nil {
+		if _, err := t.subscriptionClient.learnRedirect(work.message, failure); err != nil {
 			return err
 		}
 	}

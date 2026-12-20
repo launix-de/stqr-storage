@@ -100,7 +100,7 @@ func (s *Server) cowLogicalPage(ctx context.Context, bucket volume.ID, after *vo
 	if err != nil {
 		return nil, volume.ObjectID{}, false, err
 	}
-	out, next, more, err := s.cowTopologyPage(ctx, bucket, after, limit, local, g, s.placement.Load())
+	out, next, more, err := s.cowTopologyPage(ctx, bucket, after, limit, local, g, s.placement.Load(), volume.ObjectID{})
 	if err != nil {
 		return nil, next, false, err
 	}
@@ -119,57 +119,68 @@ func (s *Server) cowLogicalPage(ctx context.Context, bucket volume.ID, after *vo
 }
 func (b *Bucket) cowLogicalUsage() (uint64, error) { return b.cowLogicalUsageContext(b.server.ctx) }
 func (b *Bucket) cowLogicalUsageContext(ctx context.Context) (uint64, error) {
+	return b.server.cowUsage(ctx, b.ID(), nil, volume.ObjectID{}, true, nil)
+}
+
+// Count a single logical read view. A planned catalog already pins its graph.
+// A live inventory checks its read ancestors once across the complete walk.
+func (s *Server) cowUsage(ctx context.Context, bucket volume.ID, after *volume.ObjectID, end volume.ObjectID, local bool, view *systemView) (uint64, error) {
+	g, err := s.cowTopology()
+	placement := s.placement.Load()
+	if view != nil {
+		g = buildCowTopology(view.descriptions)
+		err, placement = g.err, view.placement
+	}
+	if err != nil {
+		return 0, err
+	}
+	proof, err := g.logicalReadProof(bucket)
+	if err != nil {
+		return 0, err
+	}
 	var used uint64
-	var after *volume.ObjectID
 	for {
-		if err := ctx.Err(); err != nil {
-			return 0, err
+		page, next, more, err := s.cowTopologyPage(ctx, bucket, after, 128, local, g, placement, end)
+		if err != nil {
+			return 0, cowStorageError(err)
 		}
-		page, next, more, err := b.server.cowLogicalPage(ctx, b.ID(), after, 128, true)
+		for _, r := range page {
+			used, err = checkedUserQuotaSum(used, r.Info.Length)
+			if err != nil {
+				return 0, err
+			}
+		}
+		if !more {
+			break
+		}
+		after = &next
+		if local && view == nil {
+			select {
+			case <-ctx.Done():
+				return 0, ctx.Err()
+			case <-time.After(time.Millisecond):
+			}
+		}
+	}
+	if view == nil {
+		current, err := s.cowTopology()
 		if err != nil {
 			return 0, err
 		}
-		for _, r := range page {
-			if r.Info.Length > ^uint64(0)-used {
-				return 0, volume.ErrRange
-			}
-			used += r.Info.Length
-		}
-		if !more {
-			return used, nil
-		}
-		after = &next
-		select {
-		case <-ctx.Done():
-			return 0, ctx.Err()
-		case <-time.After(time.Millisecond):
+		if now, err := current.logicalReadProof(bucket); err != nil || now != proof {
+			return 0, fail(503, "clone ancestry changed during inventory")
 		}
 	}
+	return used, nil
 }
 
-// A quota checkpoint may inspect a prospective clone graph while all affected
-// namespaces are fenced, without publishing it or materializing any payload.
-func (s *Server) cowGraphPage(ctx context.Context, bucket volume.ID, after *volume.ObjectID, limit int, local bool, g cowGraph, placement *placementImage, descriptions ...[]BucketDescription) ([]volume.ObjectRecord, volume.ObjectID, bool, error) {
-	store := cowServerObjects{server: s, metadata: true, readReplica: true}
-	if len(descriptions) > 0 {
-		store.graphDescriptions = make(map[volume.ID]BucketDescription, len(descriptions[0]))
-		for _, d := range descriptions[0] {
-			id, err := bucketID(d.ID)
-			if err != nil {
-				return nil, volume.ObjectID{}, false, err
-			}
-			store.graphDescriptions[id] = d
-		}
-	}
-	return s.cowReadGraphPage(ctx, bucket, after, limit, local, g, placement, store)
-}
-func (s *Server) cowTopologyPage(ctx context.Context, bucket volume.ID, after *volume.ObjectID, limit int, local bool, g *cowTopologySnapshot, placement *placementImage) ([]volume.ObjectRecord, volume.ObjectID, bool, error) {
-	return s.cowReadGraphPage(ctx, bucket, after, limit, local, g.graph, placement, cowServerObjects{server: s, metadata: true, readReplica: true, topology: g})
-}
-func (s *Server) cowReadGraphPage(ctx context.Context, bucket volume.ID, after *volume.ObjectID, limit int, local bool, g cowGraph, placement *placementImage, store cowServerObjects) ([]volume.ObjectRecord, volume.ObjectID, bool, error) {
+func (s *Server) cowTopologyPage(ctx context.Context, bucket volume.ID, after *volume.ObjectID, limit int, local bool, g *cowTopologySnapshot, placement *placementImage, end volume.ObjectID) ([]volume.ObjectRecord, volume.ObjectID, bool, error) {
+	// Enumeration and resolution must follow the same directed read edges.
+	// Lifetime edges also contain descendants with private, invisible keys.
+	store := cowServerObjects{server: s, metadata: true, readReplica: true, topology: g}
 	seen := map[volume.ObjectID]bool{}
 	more := false
-	for _, peer := range g.component(bucket) {
+	for _, peer := range cowGraph(g.readPeers).component(bucket) {
 		if err := ctx.Err(); err != nil {
 			return nil, volume.ObjectID{}, false, err
 		}
@@ -194,6 +205,10 @@ func (s *Server) cowReadGraphPage(ctx context.Context, bucket volume.ID, after *
 	var next volume.ObjectID
 	var out []volume.ObjectRecord
 	for _, id := range ids {
+		if end != (volume.ObjectID{}) && bytes.Compare(id[:], end[:]) >= 0 {
+			more = false
+			break
+		}
 		if err := ctx.Err(); err != nil {
 			return nil, next, false, err
 		}
@@ -211,7 +226,7 @@ func (s *Server) cowReadGraphPage(ctx context.Context, bucket volume.ID, after *
 				continue
 			}
 		}
-		snapshot, err := g.resolve(ctx, store, bucket, id, map[volume.ID]bool{})
+		snapshot, err := g.graph.resolve(ctx, store, bucket, id, map[volume.ID]bool{})
 		if err != nil {
 			return nil, next, false, err
 		}

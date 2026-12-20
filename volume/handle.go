@@ -571,6 +571,13 @@ func (h *Handle) Trunc(k Key, length uint64, opts Options) (Info, error) {
 	return r.Info, e
 }
 
+// DeleteUnshared checks the ordinary DELETE predicates and removes the record
+// in one transaction. The caller must exclude COW and stale copies.
+func (h *Handle) DeleteUnshared(k Key, opts Options) error {
+	opts.removeRecord = true
+	return h.Delete(k, opts)
+}
+
 func (h *Handle) Delete(k Key, opts Options) error {
 	_, e := h.mutate(opDelete, k, 0, 0, nil, nil, opts)
 	return e

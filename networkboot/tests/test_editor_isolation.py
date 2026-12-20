@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-only
 import contextlib
+import fcntl
 import io
 import json
 from pathlib import Path
@@ -16,6 +17,17 @@ from test_workflows import load
 
 
 class EditorIsolation(unittest.TestCase):
+    def test_duplicate_gateway_reports_cache_lock(self):
+        script = load('serve')
+        with tempfile.TemporaryDirectory() as directory, (Path(directory) / 'gateway.lock').open('w') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            error = io.StringIO()
+            args = ['serve', 'ubuntu', '--config', 'test-config.json', '--no-dhcp', '--edit', '--cache', directory]
+            with patch.object(sys, 'argv', args), patch.object(script, 'ctl'), patch.object(script, 'require'), contextlib.redirect_stderr(error), self.assertRaises(SystemExit):
+                script.main()
+            self.assertIn('another gateway is already using', error.getvalue())
+            self.assertIn(directory, error.getvalue())
+
     def test_manual_editor_cannot_listen_on_the_boot_lan(self):
         script = load('serve')
         error = io.StringIO()

@@ -111,7 +111,7 @@ func TestCatchupWritesOnlyChangedPages(t *testing.T) {
 	}
 	for _, read := range []bool{false, true} {
 		var redirect *objectRedirect
-		if e := target.node.checkObjectOwner(b.ID(), oid, read); !errors.As(e, &redirect) || redirect.patch.Entries[0].Locations[0].Node != plan.Source {
+		if e := target.node.checkObjectOwner(b.ID(), oid, read); !errors.As(e, &redirect) || redirect.status() != 302 || redirect.patch.Entries[0].Locations[0].Node != plan.Source {
 			t.Fatalf("incoming target read=%v should redirect to source: %v", read, e)
 		}
 	}

@@ -116,6 +116,7 @@ type Options struct {
 	// data. Final publication still checks every original predicate and fingerprint.
 	DeferPayloadPreconditions bool `json:"-"`
 
+	removeRecord           bool
 	forcePayloadAllocation bool
 	nativeImport           bool
 	replicaRead            *ID

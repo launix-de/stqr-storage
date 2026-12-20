@@ -256,7 +256,11 @@ Dependencies:
     if not stat.S_ISDIR(cache_stat.st_mode) or cache_stat.st_uid != uid or cache_stat.st_mode & 0o022:
         p.error(f'cache {args.cache} must be a directory owned by the gateway user with write access restricted to that user')
     lockfile = (args.cache / 'gateway.lock').open('w')
-    fcntl.flock(lockfile, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        fcntl.flock(lockfile, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        lockfile.close()
+        p.error(f'another gateway is already using {args.cache} (gateway.lock)')
     secret_file = None
     if args.reuse:
         secret_file = args.cache / 'reuse.secret'

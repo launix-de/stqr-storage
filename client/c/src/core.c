@@ -953,6 +953,7 @@ static int redirect_patch(stqr_client *c, const stqr_u8 *raw, size_t size) {
     if (readvar(&d)!=0 || done(&d) || !endpoint[0]) return -EPROTO;
     /* parse_url validates schemes/authority when the redirect is followed. */
     memcpy(c->redirect,endpoint,sizeof(endpoint));
+    if (c->status == 302) return 0; /* one request, never the whole prefix */
     {
         struct sq_route **at=&c->routes;
         unsigned bit;

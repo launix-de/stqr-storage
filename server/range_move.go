@@ -124,8 +124,17 @@ func (r *rangeManager) moveSerial(ctx context.Context, p rangePlan) (retErr erro
 		return err
 	}
 	if !committed && !ramHandled {
-		stage = "bulk copy"
-		if !fenced {
+		// Online inventory validates its source observation before publication.
+		// A second pass is only needed for a fenced transfer or to preflight
+		// physical credits before the old owner can relinquish authority.
+		online := !fenced && !p.ReplicaRelocate && (p.Source == p.Target || len(r.sourceVolumes(p)) > 0)
+		b, err := r.server.Bucket(volume.ID(p.Before.Bucket))
+		if err != nil {
+			return err
+		}
+		limits := quotaPolicy(b.storageDescription()).Limits
+		if !fenced && (!online || limits.Accounting == "physical" && !limits.Unlimited) {
+			stage = "bulk copy"
 			if _, _, err := r.sendSnapshot(ctx, p, false); err != nil {
 				if statusOf(err) == 507 {
 					return r.cancelBeforeFence(ctx, p, err)
@@ -133,9 +142,6 @@ func (r *rangeManager) moveSerial(ctx context.Context, p rangePlan) (retErr erro
 				return err
 			}
 		}
-		// Validate the observed prefix at cutover. Replica relocation
-		// additionally transfers abort history before the snapshot.
-		online := !fenced && !p.ReplicaRelocate && (p.Source == p.Target || len(r.sourceVolumes(p)) > 0)
 		if !online {
 			stage = "source fence"
 			if err := r.fence(id); err != nil {
@@ -149,6 +155,9 @@ func (r *rangeManager) moveSerial(ctx context.Context, p rangePlan) (retErr erro
 		stage = "final snapshot"
 		digest, target, err := r.transferSnapshot(ctx, p, true, online)
 		if err != nil {
+			if statusOf(err) == 507 {
+				return r.cancelBeforeFence(ctx, p, err)
+			}
 			return err
 		}
 		if target.Node != p.Target {
