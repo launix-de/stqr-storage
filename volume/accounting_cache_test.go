@@ -415,3 +415,54 @@ func TestAccountingWarmFailureIsUnknownAndRetryable(t *testing.T) {
 		t.Fatal("repaired data cannot retry", err)
 	}
 }
+
+func TestFormat6AccountingUpgrade(t *testing.T) {
+	v, name, cache, want := accountingCacheFixture(t)
+	v.mu.Lock()
+	tx := v.transaction()
+	tx.sb.Format = 6
+	err := tx.commit(false)
+	v.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Close(); err != nil {
+		t.Fatal(err)
+	}
+	old, err := os.ReadFile(cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := AccountingOptions{CachePath: cache, Stamp: cacheOwnershipStamp(1), Include: cacheInclude}
+	v = reopenAccountingFile(t, name)
+	before := v.IOStats()
+	for i := 0; i < 2; i++ {
+		ready, err := v.ConfigureAccounting(opts)
+		if err != nil || !ready {
+			t.Fatalf("pass %d: missing exact pre-upgrade counters: %v", i, err)
+		}
+		if got := accountingUsage(t, v); !reflect.DeepEqual(got, want) {
+			t.Fatalf("usage after upgrade: %v, want %v", got, want)
+		}
+	}
+	if v.IOStats().ReadOps != before.ReadOps {
+		t.Fatal("upgrade read the index for accounting")
+	}
+	// Simulate process exit without a clean close refreshing the sidecar.
+	if err := v.dev.Close(); err != nil {
+		t.Fatal(err)
+	}
+	v = reopenAccountingFile(t, name)
+	if ready, err := v.ConfigureAccounting(opts); err != nil || !ready {
+		t.Fatalf("reopened format 7 volume lost counters: %v", err)
+	}
+	if _, err := testPut(v, testKey(500), []byte("changed"), Options{}); err != nil {
+		t.Fatal(err)
+	}
+	v.mu.Lock()
+	_, _, ok := v.decodeAccountingCacheLocked(old)
+	v.mu.Unlock()
+	if ok {
+		t.Fatal("pre-upgrade counters accepted after a write")
+	}
+}

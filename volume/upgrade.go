@@ -13,6 +13,7 @@ func (v *Volume) upgradeFormat() error {
 		return err
 	}
 	if v.sb.Format < FormatVersion {
+		prior := v.sb
 		t := v.transaction()
 		t.sb.Format = FormatVersion
 		// Format 7 retires payload CRCs without rewriting existing objects.
@@ -20,6 +21,21 @@ func (v *Volume) upgradeFormat() error {
 		if err := t.commit(false); err != nil {
 			t.close()
 			return err
+		}
+		// Only this observed header-only transition preserves all allocations.
+		// Never infer a predecessor from an already upgraded disk on reopen.
+		if prior.Format == 6 && !prior.UpgradePending && FormatVersion == 7 {
+			expected := prior
+			expected.Format = FormatVersion
+			expected.Generation++
+			expected.Sequence++
+			if v.sb == expected {
+				before, err1 := accountingDigestFor(prior)
+				after, err2 := v.accountingDigest()
+				if err1 == nil && err2 == nil {
+					v.accountUpgrade = &struct{ before, after [32]byte }{before, after}
+				}
+			}
 		}
 	}
 	if !v.sb.UpgradePending {

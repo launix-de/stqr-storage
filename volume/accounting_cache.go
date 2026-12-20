@@ -267,7 +267,10 @@ const accountingCacheHeader = 104
 const accountingCacheEntry = 56
 
 func (v *Volume) accountingDigest() ([32]byte, error) {
-	b, err := v.sb.MarshalBinary()
+	return accountingDigestFor(v.sb)
+}
+func accountingDigestFor(sb Superblock) ([32]byte, error) {
+	b, err := sb.MarshalBinary()
 	if err != nil {
 		return [32]byte{}, err
 	}
@@ -396,7 +399,16 @@ func (v *Volume) loadAccountingCacheLocked() (map[ID]bucketAllocation, map[ID]bu
 	if err != nil || len(b) > accountingCacheLimit || len(b) < accountingCacheHeader+sha256.Size {
 		return nil, nil, false
 	}
-	return v.decodeAccountingCacheLocked(b)
+	all, owned, ok := v.decodeAccountingCacheLocked(b)
+	// Rebind the verified sidecar once, even if the node exits again before
+	// the first checkpoint. Preserve its original ownership and range facts.
+	if u := v.accountUpgrade; ok && u != nil && bytes.Equal(b[8:40], u.before[:]) {
+		copy(b[8:40], u.after[:])
+		sum := sha256.Sum256(b[:len(b)-sha256.Size])
+		copy(b[len(b)-sha256.Size:], sum[:])
+		_ = writeAccountingCache(v.accountCachePath, b)
+	}
+	return all, owned, ok
 }
 
 func (v *Volume) decodeAccountingCacheLocked(b []byte) (map[ID]bucketAllocation, map[ID]bucketAllocation, bool) {
@@ -405,6 +417,9 @@ func (v *Volume) decodeAccountingCacheLocked(b []byte) (map[ID]bucketAllocation,
 	}
 	sum := sha256.Sum256(b[:len(b)-sha256.Size])
 	digest, err := v.accountingDigest()
+	if u := v.accountUpgrade; u != nil && digest == u.after && bytes.Equal(u.before[:], b[8:40]) {
+		digest = u.before
+	}
 	if err != nil || (string(b[:8]) != "STQRAC01" && string(b[:8]) != "STQRAC02") || !bytes.Equal(sum[:], b[len(b)-sha256.Size:]) || !bytes.Equal(digest[:], b[8:40]) || !bytes.Equal(v.sb.Identity.VolumeID[:], b[40:56]) {
 		return nil, nil, false
 	}

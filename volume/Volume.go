@@ -98,6 +98,7 @@ type Volume struct {
 	accountReady       atomic.Bool
 	accountEpoch       uint64
 	accountCachePath   string
+	accountUpgrade     *struct{ before, after [32]byte }
 	accountOwnerKey    [32]byte
 	accountOwnerKnown  bool
 	accountMu          sync.Mutex
