@@ -99,7 +99,7 @@ func TestLiveHandoffSplitsOwnershipInsideOneRange(t *testing.T) {
 			r.journal.mu.Lock()
 			close(journalHeld)
 		}
-		return target.node.keyOwner(b.ID(), early) != nil
+		return target.node.keyOwner(b.ID(), volume.ObjectID{132}) != nil
 	}
 	probe.entered, probe.release = entered, release
 	probe.mu.Unlock()
@@ -145,6 +145,7 @@ func TestLiveHandoffSplitsOwnershipInsideOneRange(t *testing.T) {
 		}
 	}
 	check(source.node, early)
+	check(source.node, volume.ObjectID{132})
 	check(target.node, late)
 	for _, r := range []*rangeManager{source.node.scopes, target.node.scopes} {
 		j := r.journal
@@ -154,7 +155,7 @@ func TestLiveHandoffSplitsOwnershipInsideOneRange(t *testing.T) {
 			t.Fatal("replay", err)
 		}
 		progress := restored.txns[plan.id()].cut
-		if !progress.owns(early) || progress.owns(late) {
+		if !progress.owns(early) || !progress.owns(volume.ObjectID{132}) || progress.owns(late) {
 			t.Fatal("replay lost split ownership")
 		}
 		if err := r.abort(plan); err == nil {

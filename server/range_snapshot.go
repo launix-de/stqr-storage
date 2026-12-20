@@ -820,7 +820,9 @@ func (r *rangeManager) transferSnapshot(ctx context.Context, p rangePlan, final,
 			if len(records) == 0 {
 				break
 			}
-			for _, record := range records {
+			prioritized := false
+			for index, record := range records {
+				urgent := false
 				if err := ctx.Err(); err != nil {
 					return [32]byte{}, client.Proof{}, err
 				}
@@ -844,6 +846,7 @@ func (r *rangeManager) transferSnapshot(ctx context.Context, p rangePlan, final,
 				if live != nil {
 					if len(ahead) < 256 {
 						if hot, old, ok := v.NextRangeChange(live.token); ok {
+							urgent = true
 							key := volume.Key{Bucket: record.Key.Bucket, Object: hot}
 							selected, err := selectSource(key)
 							if err != nil {
@@ -862,46 +865,49 @@ func (r *rangeManager) transferSnapshot(ctx context.Context, p rangePlan, final,
 							}
 						}
 					}
-					if ahead[record.Key.Object] {
-						delete(ahead, record.Key.Object)
+				}
+				if ahead[record.Key.Object] {
+					delete(ahead, record.Key.Object)
+				} else {
+					phase, object = "source selection", record.Key.Object
+					selected, err := selectSource(record.Key)
+					if err != nil {
+						return [32]byte{}, client.Proof{}, err
+					}
+					if selected != v {
 						continue
 					}
-				}
-				phase, object = "source selection", record.Key.Object
-				selected, err := selectSource(record.Key)
-				if err != nil {
-					return [32]byte{}, client.Proof{}, err
-				}
-				if selected != v {
-					continue
-				}
-				phase = "object transfer"
-				if err := send(v, record.Key, nil); err != nil {
-					if statusOf(err) == 507 && learnOnFailure {
-						capacityErr = err
-						continue
+					phase = "object transfer"
+					if err := send(v, record.Key, nil); err != nil {
+						if statusOf(err) == 507 && learnOnFailure {
+							capacityErr = err
+							continue
+						}
+						return [32]byte{}, client.Proof{}, err
 					}
-					return [32]byte{}, client.Proof{}, err
+				}
+				if keywise && live != nil && (urgent && !prioritized || index == 127) && capacityErr == nil && v.AccountingRangeUnchanged(live.token) {
+					prioritized = true
+					last := record.Key.Object
+					var sum [32]byte
+					copy(sum[:], digest.Sum(nil))
+					if _, err := r.snapshotEnd(ctx, p, sum, 0, 3); err != nil {
+						return sum, client.Proof{}, err
+					}
+					c := &keyCut{Through: last, Used: logicalUsed}
+					for k := range ahead {
+						if bytes.Compare(k[:], last[:]) > 0 {
+							c.Ahead = append(c.Ahead, k)
+						}
+					}
+					if err := r.releaseKeys(ctx, p, v, live, c); err != nil && !errors.Is(err, volume.ErrBusy) {
+						return sum, client.Proof{}, err
+					}
 				}
 			}
 			last := records[len(records)-1].Key.Object
 			after = &last
-			if live != nil && keywise && len(records) == 128 && capacityErr == nil && v.AccountingRangeUnchanged(live.token) {
-				var sum [32]byte
-				copy(sum[:], digest.Sum(nil))
-				if _, err := r.snapshotEnd(ctx, p, sum, 0, 3); err != nil {
-					return sum, client.Proof{}, err
-				}
-				c := &keyCut{Through: last, Used: logicalUsed}
-				for k := range ahead {
-					if bytes.Compare(k[:], last[:]) > 0 {
-						c.Ahead = append(c.Ahead, k)
-					}
-				}
-				if err := r.releaseKeys(ctx, p, v, live, c); err != nil && !errors.Is(err, volume.ErrBusy) {
-					return sum, client.Proof{}, err
-				}
-			}
+
 		}
 	}
 	for _, v := range r.sourceVolumes(p) {
