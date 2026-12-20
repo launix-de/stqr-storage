@@ -351,7 +351,10 @@ func TestLiveHandoffKeepsSourceWritableDuringTargetCheckpoint(t *testing.T) {
 	probe.entered, probe.release = entered, release
 	probe.mu.Unlock()
 	moved := make(chan error, 1)
-	go func() { moved <- source.node.scopes.move(ctx, plan) }()
+	go func() {
+		_, _, err := source.node.scopes.transferSnapshot(ctx, plan, true, true)
+		moved <- err
+	}()
 	select {
 	case <-entered:
 	case err := <-moved:
@@ -382,6 +385,11 @@ func TestLiveHandoffKeepsSourceWritableDuringTargetCheckpoint(t *testing.T) {
 	err = <-moved
 	if err != nil {
 		t.Fatal(err)
+	}
+	// Lose the final reply after destination READY. The ordinary restart
+	// path must recover this proof without replaying the copy in key order.
+	if err = source.node.scopes.move(ctx, plan); err != nil {
+		t.Fatal("resume READY after foreground changes", err)
 	}
 	dst, err := target.node.Bucket(b.ID())
 	if err != nil {

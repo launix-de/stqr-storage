@@ -1051,7 +1051,7 @@ func (v *Volume) AccountingRangeUnchanged(t AccountingRangeToken) bool {
 		v.rangeAccounting != nil && v.rangeAccounting.rows[t.Range] == lease.row && lease.row.sequence == t.sequence
 }
 
-// A bounded, transient change set for the duration of a remote checkpoint.
+// A bounded, transient change set for a live transfer.
 // It never blocks a publisher. Missing evidence invalidates the observation.
 type rangeChanges struct {
 	scope    uint64
@@ -1075,6 +1075,36 @@ func (v *Volume) WatchRangeChanges(t AccountingRangeToken) error {
 	}
 	lease.row.watch = &rangeChanges{scope: t.scope, keys: make(map[ObjectID]uint64)}
 	return nil
+}
+
+// NextRangeChange selects one foreground publication ahead of normal copy
+// work. The caller must transfer it or abandon this observation.
+func (v *Volume) NextRangeChange(t AccountingRangeToken) (ObjectID, uint64, bool) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if lease, ok := v.rangeAccountingLeases[t.scope]; ok {
+		if w := lease.row.watch; w != nil && w.scope == t.scope && !w.overflow {
+			for id, previous := range w.keys {
+				delete(w.keys, id)
+				return id, previous, true
+			}
+		}
+	}
+	return ObjectID{}, 0, false
+}
+
+// SentRangeObject records the actual staged length if the key changed
+// during transfer. It remains pending even for a same-length overwrite.
+func (v *Volume) SentRangeObject(t AccountingRangeToken, id ObjectID, length uint64) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if lease, ok := v.rangeAccountingLeases[t.scope]; ok {
+		if w := lease.row.watch; w != nil && w.scope == t.scope {
+			if _, dirty := w.keys[id]; dirty {
+				w.keys[id] = length
+			}
+		}
+	}
 }
 
 // TakeRangeChanges returns the previous lengths to debit from the import.
