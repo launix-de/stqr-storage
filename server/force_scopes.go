@@ -122,7 +122,7 @@ func (r *rangeManager) cancelForExclusion(claim controlClaim, p rangePlan) error
 				}
 				return nil
 			}
-			if t.decision != nil || t.cut != nil {
+			if t.decision != nil || t.pending != nil || t.cut != nil {
 				return errControlConflict
 			}
 			if hasControlNode(claim.Exclusion.Nodes, p.Source) && t.targetReady.RecordSequence != 0 && (!p.ram() || t.targetBoot == s.boot) {

@@ -90,11 +90,46 @@ func TestLiveHandoffSplitsOwnershipInsideOneRange(t *testing.T) {
 		}
 	}()
 	probe.mu.Lock()
-	probe.gate = func() bool { return target.node.keyOwner(b.ID(), early) != nil }
+	r := source.node.scopes
+	journalHeld := make(chan struct{})
+	probe.gate = func() bool {
+		select {
+		case <-journalHeld:
+		default:
+			r.journal.mu.Lock()
+			close(journalHeld)
+		}
+		return target.node.keyOwner(b.ID(), early) != nil
+	}
 	probe.entered, probe.release = entered, release
 	probe.mu.Unlock()
 	done := make(chan error, 1)
 	go func() { done <- source.node.scopes.move(ctx, plan) }()
+	select {
+	case <-journalHeld:
+	case err := <-done:
+		t.Fatal(err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	func() {
+		defer r.journal.mu.Unlock()
+		for {
+			if r.mu.TryLock() {
+				pending := r.txns[plan.id()].pending
+				r.mu.Unlock()
+				if pending != nil {
+					break
+				}
+			}
+			select {
+			case <-ctx.Done():
+				t.Fatal("journal stalled admission")
+			case <-time.After(time.Millisecond):
+			}
+		}
+		put(b, 132, "during journal")
+	}()
 	select {
 	case <-entered:
 	case err := <-done:
@@ -135,7 +170,7 @@ func TestLiveHandoffSplitsOwnershipInsideOneRange(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
-	for k, want := range map[volume.ObjectID]string{early: "written at NEW", late: "written at OLD"} {
+	for k, want := range map[volume.ObjectID]string{early: "written at NEW", late: "written at OLD", {132}: "during journal"} {
 		got, _, err := incoming.Get(ctx, actor, k)
 		if err != nil || string(got) != want {
 			t.Fatal("lost update", k, len(got), err)

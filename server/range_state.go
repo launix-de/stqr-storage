@@ -71,6 +71,9 @@ type rangeEvent struct {
 	TargetDone        client.Proof
 }
 type rangeTxn struct {
+	published                                                     atomic.Pointer[keyCut]
+	pending                                                       *keyCut
+	directDelete                                                  bool
 	cut                                                           *keyCut
 	checkCut                                                      bool
 	activated                                                     chan struct{} // lazy COMMIT notification for foreground requests
@@ -267,6 +270,7 @@ func (r *rangeManager) replay(record controlRecord) error {
 			return volume.ErrCorrupt
 		}
 		t.cut = event.Cut
+		t.published.Store(event.Cut)
 	case rangeForcePromoted:
 		if event.Exclusion == nil || !validExclusionClaim(*event.Exclusion) || !hasControlNode(event.Exclusion.Required, r.node) || !hasControlNode(event.Exclusion.Exclusion.Nodes, t.plan.Source) || t.plan.Target != r.node || t.targetReady.RecordSequence == 0 || t.decision != nil || t.aborted || t.forceRetired || t.plan.ram() && t.targetBoot != event.Boot {
 			return volume.ErrCorrupt
@@ -360,6 +364,7 @@ func (r *rangeManager) replay(record controlRecord) error {
 		copy := *event.Commit
 		t.decision = &copy
 		t.cut = nil
+		t.published.Store(nil)
 		t.commitProof = record.Proof
 	case rangeTargetDone:
 		if t.plan.Target != r.node || t.decision == nil || t.targetDone.RecordSequence != 0 {
@@ -379,7 +384,7 @@ func (r *rangeManager) replay(record controlRecord) error {
 	return nil
 }
 func (r *rangeManager) validCommit(t *rangeTxn, c rangeCommit, observed bool) bool {
-	if t.aborted || c.ID != t.plan.id() || c.Source.Node != t.plan.Source || c.Target.Node != t.plan.Target || c.Digest == ([32]byte{}) {
+	if t.pending != nil || t.aborted || c.ID != t.plan.id() || c.Source.Node != t.plan.Source || c.Target.Node != t.plan.Target || c.Digest == ([32]byte{}) {
 		return false
 	}
 	if _, err := c.Source.MarshalBinary(); err != nil {
@@ -661,7 +666,7 @@ func (r *rangeManager) fenceAuthorityAttempt(id [32]byte, seeds map[*volume.Volu
 		t.lease.Unlock()
 		return err
 	}
-	if t.aborted || t.forceRetired {
+	if t.pending != nil || t.aborted || t.forceRetired {
 		r.mu.Unlock()
 		t.lease.Unlock()
 		return errControlConflict
@@ -967,6 +972,10 @@ func (r *rangeManager) guard(bucket volume.ID, object volume.ObjectID) (func(), 
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for _, t := range active {
+		if err := t.pendingKey(object); err != nil {
+			release()
+			return nil, err
+		}
 		if t.plan.Source == r.node && t.decision == nil && t.cut.owns(object) {
 			release()
 			patch, _ := r.server.objectPatch(bucket, object)
@@ -1092,6 +1101,10 @@ func (r *rangeManager) guardSnapshot(bucket volume.ID, object volume.ObjectID) (
 			return nil, &rangeSnapshotWait{transaction: t}
 		}
 		held = append(held, t)
+		if err := t.pendingKey(object); err != nil {
+			release()
+			return nil, err
+		}
 		if t.plan.Source == r.node && t.decision == nil && t.cut.owns(object) {
 			release()
 			patch, _ := r.server.objectPatch(bucket, object)
@@ -1131,6 +1144,11 @@ func (r *rangeManager) tryIncoming(bucket volume.ID, object volume.ObjectID) (bo
 	}
 	defer r.mu.Unlock()
 	t := r.incomingLocked(bucket, object)
+	if t != nil {
+		if err := t.pendingKey(object); err != nil {
+			return false, err
+		}
+	}
 	if t != nil && t.cut.owns(object) {
 		return false, nil
 	}

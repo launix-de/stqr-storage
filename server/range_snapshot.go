@@ -152,14 +152,25 @@ func (r *rangeManager) receiveSnapshot(m client.Message, actor client.ID, force 
 		}
 		if snapshot != nil {
 			snapshot.mu.Lock()
+			defer snapshot.mu.Unlock()
 			if snapshot.object != nil {
 				snapshot.object.close()
+				snapshot.object = nil
 			}
-			snapshot.mu.Unlock()
 		}
 		store, err := r.destination(t.plan)
 		if err != nil {
 			return nil, err
+		}
+		r.mu.Lock()
+		prior := t.cut
+		retry := snapshot != nil && snapshot.final || snapshot == nil && (t.checkCut || prior != nil)
+		sealed := t.targetReady.RecordSequence != 0
+		r.mu.Unlock()
+		if final && retry && !sealed && !t.plan.ram() && t.plan.Source != t.plan.Target && !t.plan.ReplicaAdd && !t.plan.ReplicaRelocate {
+			if err := r.discardStaging(t, store, prior); err != nil {
+				return nil, err
+			}
 		}
 		// A same-node destination is also an existing physical source. Its
 		// complete local inventory below establishes the baseline before READY.
@@ -412,6 +423,12 @@ func (r *rangeManager) receiveSnapshot(m client.Message, actor client.ID, force 
 					}
 					if shadow {
 						_, err = h.PurgeAccepted(o.key)
+						return err
+					}
+					if _, err = h.RecordInfo(o.key); errors.Is(err, volume.ErrNotFound) {
+						return nil
+					}
+					if err != nil {
 						return err
 					}
 				}
@@ -722,14 +739,26 @@ func (r *rangeManager) transferSnapshot(ctx context.Context, p rangePlan, final,
 		logicalUsed = prior.Used
 	}
 	if live != nil && keywise {
+		r.mu.Lock()
+		r.txns[id].directDelete = true
+		r.mu.Unlock()
 		for v := range seeds {
 			if err := r.sendSnapshotReceipts(ctx, p, v, live, false, digest); err != nil {
 				return [32]byte{}, client.Proof{}, err
 			}
 		}
 	}
+	selectSource := func(key volume.Key) (*volume.Volume, error) {
+		v, err := r.selectSnapshotSource(p, key)
+		if keywise && errors.Is(err, volume.ErrNotFound) {
+			for store := range seeds {
+				return store, nil
+			}
+		}
+		return v, err
+	}
 	send := func(v *volume.Volume, key volume.Key, previous *uint64) error {
-		header, hash, err := r.sendObject(ctx, p, v, key, previous)
+		header, hash, err := r.sendObject(ctx, p, v, key, previous, keywise)
 		if err != nil {
 			return err
 		}
@@ -816,7 +845,7 @@ func (r *rangeManager) transferSnapshot(ctx context.Context, p rangePlan, final,
 					if len(ahead) < 256 {
 						if hot, old, ok := v.NextRangeChange(live.token); ok {
 							key := volume.Key{Bucket: record.Key.Bucket, Object: hot}
-							selected, err := r.selectSnapshotSource(p, key)
+							selected, err := selectSource(key)
 							if err != nil {
 								return [32]byte{}, client.Proof{}, err
 							}
@@ -839,7 +868,7 @@ func (r *rangeManager) transferSnapshot(ctx context.Context, p rangePlan, final,
 					}
 				}
 				phase, object = "source selection", record.Key.Object
-				selected, err := r.selectSnapshotSource(p, record.Key)
+				selected, err := selectSource(record.Key)
 				if err != nil {
 					return [32]byte{}, client.Proof{}, err
 				}
@@ -975,7 +1004,7 @@ func (r *rangeManager) transferSnapshot(ctx context.Context, p rangePlan, final,
 					}
 					for object, previous := range keys {
 						key := volume.Key{Bucket: seed.token.Range.Bucket, Object: object}
-						selected, err := r.selectSnapshotSource(p, key)
+						selected, err := selectSource(key)
 						if err != nil {
 							return sum, client.Proof{}, err
 						}
@@ -1087,7 +1116,7 @@ func (r *rangeManager) snapshotEnd(ctx context.Context, p rangePlan, sum [32]byt
 	return body, err
 }
 
-func (r *rangeManager) sendObject(ctx context.Context, p rangePlan, v *volume.Volume, key volume.Key, replaced *uint64) ([]byte, [32]byte, error) {
+func (r *rangeManager) sendObject(ctx context.Context, p rangePlan, v *volume.Volume, key volume.Key, replaced *uint64, direct bool) ([]byte, [32]byte, error) {
 	pool := r.server.memoryBudgetPool()
 	_, limit := pool.Usage()
 	credit, ok := pool.TryReserveFloor(nil, (5<<20)+(512<<10), min(limit/8, 1<<20))
@@ -1107,6 +1136,11 @@ func (r *rangeManager) sendObject(ctx context.Context, p rangePlan, v *volume.Vo
 		return nil, [32]byte{}, err
 	}
 	probeInfo, err = h.RecordInfo(key)
+	if direct && errors.Is(err, volume.ErrNotFound) {
+		// OLD is the sole authority. An observed absence invalidates
+		// a staged value without reading or sending any object bytes.
+		probeInfo, err = volume.Info{Deleted: true}, nil
+	}
 	if err == nil && !probeInfo.Deleted {
 		pin, err = h.PinRead(key, 0, ^uint64(0))
 		if err == nil {

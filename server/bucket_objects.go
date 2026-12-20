@@ -1467,7 +1467,7 @@ func (s *Server) movingKey(key volume.Key) bool {
 	defer r.mu.Unlock()
 	for _, t := range r.activeBucketLocked(key.Bucket) {
 		if r.active(t) && t.plan.contains(key.Object) {
-			return true
+			return !t.directDelete
 		}
 	}
 	return false

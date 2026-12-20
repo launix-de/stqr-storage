@@ -336,6 +336,15 @@ func TestRangeImportProbeRejectsStaleDurableMemo(t *testing.T) {
 }
 
 func TestLiveHandoffKeepsSourceWritableDuringTargetCheckpoint(t *testing.T) {
+	for _, interrupt := range []bool{false, true} {
+		name := "lost-ready"
+		if interrupt {
+			name = "lost-delete"
+		}
+		t.Run(name, func(t *testing.T) { checkLiveCheckpoint(t, interrupt) })
+	}
+}
+func checkLiveCheckpoint(t *testing.T, interrupt bool) {
 	source, target, store, probe, b, plan := rangeImportFixture(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -350,9 +359,11 @@ func TestLiveHandoffKeepsSourceWritableDuringTargetCheckpoint(t *testing.T) {
 	probe.mu.Lock()
 	probe.entered, probe.release = entered, release
 	probe.mu.Unlock()
+	attempt, stop := context.WithCancel(ctx)
+	defer stop()
 	moved := make(chan error, 1)
 	go func() {
-		_, _, err := source.node.scopes.transferSnapshot(ctx, plan, true, true)
+		_, _, err := source.node.scopes.transferSnapshot(attempt, plan, true, true)
 		moved <- err
 	}()
 	select {
@@ -381,9 +392,24 @@ func TestLiveHandoffKeepsSourceWritableDuringTargetCheckpoint(t *testing.T) {
 	if _, _, err = b.Get(ctx, p, other); !errors.Is(err, volume.ErrNotFound) {
 		t.Fatal("deleted key visible at OLD", err)
 	}
+	hOld, e := source.node.scopes.sourceVolumes(plan)[0].Open(false)
+	if e != nil {
+		t.Fatal(e)
+	}
+	_, e = hOld.RecordInfo(volume.Key{Bucket: b.ID(), Object: other})
+	hOld.Close()
+	if !errors.Is(e, volume.ErrNotFound) {
+		t.Fatal("OLD retained a deletion record", e)
+	}
+	if interrupt {
+		stop()
+	}
 	close(release)
 	err = <-moved
-	if err != nil {
+	if interrupt && err == nil {
+		t.Fatal("cancelled handoff completed before delete delivery")
+	}
+	if !interrupt && err != nil {
 		t.Fatal(err)
 	}
 	// Lose the final reply after destination READY. The ordinary restart

@@ -100,7 +100,7 @@ func (s *Server) quotaCheckpoint(body []byte, actor client.ID) ([]byte, error) {
 	s.quotas.ledger.mu.Unlock()
 	if r := s.scopes; r != nil {
 		r.mu.Lock()
-		snap.Ranges = r.journal.sequence
+		snap.Ranges = r.journal.currentSequence()
 		r.mu.Unlock()
 	}
 	for i, bucket := range buckets {

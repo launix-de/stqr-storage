@@ -625,8 +625,8 @@ func (t *transaction) projectRangeAccounting() (accountingRangeProjection, error
 			}
 			if row.watch != nil {
 				// Skip anything other than a single object publication. A receipt,
-				// purge or batch requires a new authoritative observation.
-				if row.change == nil && key[0] == 0 && next.allocation.records != 0 {
+				// multi-record batch requires a new authoritative observation.
+				if row.change == nil && key[0] == 0 {
 					row.change = &rangeChange{object: key.object().Object, previous: old.allocation.logical, valid: true}
 				} else {
 					row.change = &rangeChange{}

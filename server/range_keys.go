@@ -13,6 +13,8 @@ import (
 // The ordered cursor covers holes as well as records. Only writes that
 // jumped ahead of it need individual entries. Published cuts are immutable.
 type keyCut struct {
+	done    chan struct{}
+	failed  bool
 	Through volume.ObjectID
 	Ahead   []volume.ObjectID
 	Used    uint64
@@ -54,17 +56,12 @@ func (c *keyCut) advances(t *rangeTxn) bool {
 	return true
 }
 
-type keyRoute struct {
-	plan *rangePlan
-	cut  *keyCut
-}
-
 func (s *Server) keyOwner(bucket volume.ID, k volume.ObjectID) *rangePlan {
 	if s.scopes != nil {
 		if a := s.scopes.activity.Load(); a != nil {
 			for _, route := range a.keys[bucket] {
-				if route.plan.contains(k) && route.cut.owns(k) {
-					return route.plan
+				if route.plan.contains(k) && route.published.Load().owns(k) {
+					return &route.plan
 				}
 			}
 		}
@@ -105,26 +102,18 @@ func (r *rangeManager) releaseKeys(ctx context.Context, p rangePlan, v *volume.V
 	r.mu.Lock()
 	t := r.txns[id]
 	r.mu.Unlock()
-	err := func() error {
-		t.lease.Lock()
-		defer t.lease.Unlock()
-		if !v.AccountingRangeUnchanged(seed.token) {
-			return volume.ErrBusy
-		}
-		r.mu.Lock()
-		defer r.mu.Unlock()
-		if !c.advances(t) || t.fencing || t.fenced {
-			return errControlConflict
-		}
-		_, err := r.persist(rangeKeysReleased, rangeEvent{ID: id, Cut: c})
-		return err
-	}()
+	t.lease.Lock()
+	if !v.AccountingRangeUnchanged(seed.token) {
+		t.lease.Unlock()
+		return volume.ErrBusy
+	}
+	r.mu.Lock()
+	t.lease.Unlock()
+	err := r.recordCut(t, id, c)
+	r.mu.Unlock()
 	if err != nil {
 		return err
 	}
-	r.server.objectSubscriptions.resyncWhere(func(k volume.Key) bool {
-		return client.ID(k.Bucket) == p.Before.Bucket && p.contains(k.Object) && c.owns(k.Object)
-	})
 	return r.sendCut(ctx, p, c)
 }
 
@@ -146,12 +135,109 @@ func (r *rangeManager) receiveCut(id [32]byte, actor client.ID, wire []byte) err
 	if t.cut != nil && bytes.Compare(t.cut.Through[:], c.Through[:]) >= 0 {
 		return nil
 	}
-	if !c.advances(t) || snap != t.snapshot {
+	if snap != t.snapshot {
 		return errControlConflict
 	}
-	_, err = r.persist(rangeKeysReleased, rangeEvent{ID: id, Cut: &c})
-	if err == nil {
-		t.checkCut = false
+	return r.recordCut(t, id, &c)
+}
+
+// Called with r.mu. The pending cut closes admission only for the keys
+// changing hands. Never retain the range lease or manager during disk I/O.
+// Independent journal records can finish while this one is being applied.
+func (r *rangeManager) recordCut(t *rangeTxn, id [32]byte, c *keyCut) error {
+	if !c.advances(t) || t.pending != nil || t.fencing || t.fenced {
+		return errControlConflict
 	}
-	return err
+	c.done = make(chan struct{})
+	t.pending = c
+	r.mu.Unlock()
+	data, err := json.Marshal(rangeEvent{ID: id, Cut: c})
+	if err == nil {
+		_, err = r.journal.append(rangeKeysReleased, data)
+	}
+	if err == nil && t.plan.Source == r.node {
+		p := t.plan
+		r.server.objectSubscriptions.resyncWhere(func(k volume.Key) bool {
+			return client.ID(k.Bucket) == p.Before.Bucket && p.contains(k.Object) && c.owns(k.Object)
+		})
+	}
+	r.mu.Lock()
+	close(c.done)
+	if err != nil {
+		// An unknown outcome must be resolved by journal replay.
+		c.failed = true
+		return err
+	}
+	t.pending = nil
+	t.checkCut = false
+	t.cut = c
+	t.published.Store(c)
+	return nil
+}
+
+func (t *rangeTxn) pendingKey(id volume.ObjectID) error {
+	if t.pending == nil || !t.pending.owns(id) || t.cut.owns(id) {
+		return nil
+	}
+	if t.pending.failed {
+		return fail(503, "handoff journal recovery required")
+	}
+	return &rangeSnapshotWait{activation: t.pending.done}
+}
+
+// A retry can follow a local DELETE whose notification never arrived.
+// Reclaim only unreleased private staging from the interrupted attempt.
+// Successful transfers never need this recovery walk.
+func (r *rangeManager) discardStaging(t *rangeTxn, v *volume.Volume, cut *keyCut) error {
+	var cursor *volume.ObjectID
+	if cut != nil {
+		cursor = &cut.Through
+	}
+	for {
+		h, err := v.Open(false)
+		if err != nil {
+			return err
+		}
+		rows, err := t.plan.scanObjects(h, cursor, 64)
+		var stale []volume.ObjectRecord
+		if err == nil {
+			for _, row := range rows {
+				if cut.owns(row.Key.Object) {
+					continue
+				}
+				shadow, e := h.ImportShadow(row.Key)
+				if e != nil {
+					err = e
+					break
+				}
+				if shadow {
+					stale = append(stale, row)
+				}
+			}
+		}
+		h.Close()
+		if err != nil || len(rows) == 0 {
+			return err
+		}
+		if len(stale) > 0 {
+			r.server.opMu.Lock()
+			r.mu.Lock()
+			valid := t.pending == nil && t.cut == cut && t.decision == nil && t.targetReady.RecordSequence == 0 && !t.aborted && !t.forceRetired
+			r.mu.Unlock()
+			if !valid {
+				r.server.opMu.Unlock()
+				return errControlConflict
+			}
+			h, err = v.Open(true)
+			if err == nil {
+				_, err = h.PurgeBatchAccepted(stale)
+				h.Close()
+			}
+			r.server.opMu.Unlock()
+			if err != nil {
+				return err
+			}
+		}
+		cursor = &rows[len(rows)-1].Key.Object
+	}
 }
