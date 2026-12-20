@@ -289,6 +289,7 @@ func (r *rangeManager) receiveSnapshot(m client.Message, actor client.ID, force 
 			return nil, client.ErrProtocol
 		}
 		transfer := d.ID()
+		chunk := d.B
 		offset := d.U64()
 		data := d.Blob()
 		logicalLength := uint64(len(data))
@@ -313,17 +314,15 @@ func (r *rangeManager) receiveSnapshot(m client.Message, actor client.ID, force 
 			return nil, io.ErrShortWrite
 		}
 
-		e := client.Encoder{}
-		e.U64(offset)
-		e.Blob(data)
-		o.hash.Write(e.B)
+		// Bind the received sparse image to the ownership proof without
+		// allocating another copy of this chunk.
+		o.hash.Write(chunk)
 		o.last = offset + logicalLength
 		return nil, nil
 	case peerRangeObjectEnd:
 		transfer := d.ID()
-		digest := d.Take(32)
 		o := snapshot.object
-		if d.Done() != nil || o == nil || o.transfer != transfer || !bytes.Equal(digest, o.hash.Sum(nil)) {
+		if d.Done() != nil || o == nil || o.transfer != transfer {
 			return nil, client.ErrProtocol
 		}
 		if err := o.reservation.Seal(); err != nil {
@@ -372,7 +371,7 @@ func (r *rangeManager) receiveSnapshot(m client.Message, actor client.ID, force 
 		}
 		snapshot.digest.Write([]byte{0})
 		snapshot.digest.Write(o.header)
-		snapshot.digest.Write(digest)
+		snapshot.digest.Write(o.hash.Sum(nil))
 		if !o.info.Deleted {
 			if o.info.Length > math.MaxUint64-snapshot.logicalUsed {
 				return nil, volume.ErrRange
@@ -959,7 +958,6 @@ func (r *rangeManager) sendObject(ctx context.Context, p rangePlan, v *volume.Vo
 	copy(sum[:], hash.Sum(nil))
 	e = rangeMessage(peerRangeObjectEnd, id)
 	e.ID(transfer)
-	e.B = append(e.B, sum[:]...)
 	if _, err := r.call(ctx, p.Target, peerRangeObjectEnd, e.B); err != nil {
 		return nil, [32]byte{}, err
 	}

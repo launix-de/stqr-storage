@@ -2,7 +2,6 @@
 package client
 
 import (
-	"crypto/sha256"
 	"reflect"
 	"testing"
 )
@@ -27,7 +26,7 @@ func snapshotParts(s StatsSnapshot, chunk int) []StatsPart {
 	count := (len(b) + chunk - 1) / chunk
 	parts := make([]StatsPart, count)
 	for i := range parts {
-		parts[i] = StatsPart{Source: s.Node, Boot: s.BootID, Sequence: s.Sequence, Index: uint32(i), Count: uint32(count), Digest: sha256.Sum256(b), Data: b[i*chunk : min(len(b), (i+1)*chunk)]}
+		parts[i] = StatsPart{Source: s.Node, Boot: s.BootID, Sequence: s.Sequence, Index: uint32(i), Count: uint32(count), Data: b[i*chunk : min(len(b), (i+1)*chunk)]}
 	}
 	return parts
 }
@@ -94,10 +93,9 @@ func TestStatsAssemblerInterleavingDuplicatesAndSupersession(t *testing.T) {
 	}
 }
 
-func TestStatsAssemblerBindsDigestAndIdentity(t *testing.T) {
+func TestStatsAssemblerBindsIdentity(t *testing.T) {
 	s := statsFixture(1)
 	for _, change := range []func(*StatsPart){
-		func(p *StatsPart) { p.Digest[0] ^= 1 },
 		func(p *StatsPart) { p.Source = ID{7} },
 		func(p *StatsPart) { p.Boot = ID{7} },
 		func(p *StatsPart) { p.Sequence++ },

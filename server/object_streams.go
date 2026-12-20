@@ -4,13 +4,12 @@ package server
 import (
 	"context"
 	"errors"
-	"hash"
 	"io"
 	"sync"
 
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/internal/memorybudget"
-	"github.com/launix-de/stqr-storage/internal/transfer"
+
 	"github.com/launix-de/stqr-storage/volume"
 )
 
@@ -41,7 +40,7 @@ func objectUploadHeader(m client.Message) bool {
 	}
 	decodeObjectOptions(&d, m.ID)
 	mode := d.U8()
-	return d.Err == nil && (mode == 1 || mode == 2)
+	return d.Err == nil && (mode == 1)
 }
 
 type serverObjectUpload struct {
@@ -49,7 +48,6 @@ type serverObjectUpload struct {
 	op         *objectMutation
 	payload    *volume.PayloadReservation
 	credit     *memorybudget.Credit
-	hash       hash.Hash
 	next, part uint64
 	finishing  bool // uploadMu; the commit goroutine owns the file while true
 }
@@ -89,7 +87,7 @@ func (ws *wsSession) beginObjectUpload(op *objectMutation, p principal) error {
 	if !ok {
 		return fail(503, "upload metadata memory budget is busy")
 	}
-	u := &serverObjectUpload{op: op, hash: transfer.New(ws.rawTransfer.Load()), credit: credit}
+	u := &serverObjectUpload{op: op, credit: credit}
 	installed := false
 	defer func() {
 		if !installed {
@@ -258,9 +256,6 @@ func (ws *wsSession) objectTransfer(m client.Message, p principal, startCall fun
 				err = io.ErrShortWrite
 			}
 			if err == nil {
-				if u.hash != nil {
-					u.hash.Write(data)
-				}
 				u.next += uint64(len(data))
 				u.part++
 			}
@@ -270,12 +265,9 @@ func (ws *wsSession) objectTransfer(m client.Message, p principal, startCall fun
 		}
 	} else {
 		length := d.U64()
-		digest := d.Take(32)
-		sum := transfer.Finish(u.hash)
-		if d.Done() != nil || length != u.op.length || u.next != length || (!u.op.trailerDigest && !equalObjectBytes(digest, u.op.digest[:])) || !equalObjectBytes(sum[:], digest) {
-			err = fail(400, "upload length/digest mismatch")
+		if d.Done() != nil || length != u.op.length || u.next != length {
+			err = fail(400, "upload length mismatch")
 		} else {
-			copy(u.op.digest[:], digest)
 			err = u.payload.Seal()
 			if err == nil {
 				runtime := client.ID{}
@@ -312,26 +304,11 @@ func (ws *wsSession) objectTransfer(m client.Message, p principal, startCall fun
 	ws.discardUpload(id)
 	return ws.finishUpload(u, nil, 0, err)
 }
-func equalObjectBytes(a, b []byte) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
-}
-func (ws *wsSession) sendObjectStream(id client.ID, src io.Reader, length uint64, digest [32]byte) error {
+func (ws *wsSession) sendObjectStream(id client.ID, src io.Reader, length uint64) error {
 	ctx := ws.objectContext(id)
 	e := client.Encoder{}
 	e.ID(id)
 	e.U64(length)
-	trailer := ws.digestTrailerCap.Load()
-	if !trailer {
-		e.B = append(e.B, digest[:]...)
-	}
 	e.Bool(false)
 	e.Bool(false)
 	if err := ws.sendMessageContext(ctx, client.Message{Kind: client.Push, Opcode: 13, ID: client.NewRequestID(), Body: e.B}); err != nil {
@@ -358,13 +335,5 @@ func (ws *wsSession) sendObjectStream(id client.ID, src io.Reader, length uint64
 	e = client.Encoder{}
 	e.ID(id)
 	e.U64(length)
-	e.B = append(e.B, digest[:]...)
 	return ws.sendMessageContext(ctx, client.Message{Kind: client.Push, Opcode: 6, ID: client.NewRequestID(), Body: e.B})
-}
-
-func (ws *wsSession) streamTransferMode() uint8 {
-	if ws != nil && ws.digestTrailerCap.Load() {
-		return 2
-	}
-	return 1
 }

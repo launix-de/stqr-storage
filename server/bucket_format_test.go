@@ -30,7 +30,7 @@ func TestBucketFormatNativeContract(t *testing.T) {
 		if format != "" {
 			h.Set(client.FormatHeader, format)
 		}
-		c, r, err := (&websocket.Dialer{Subprotocols: []string{"stqr.v2"}}).Dial("ws"+strings.TrimPrefix(host.URL, "http")+"/api/ws", h)
+		c, r, err := (&websocket.Dialer{Subprotocols: []string{"stqr.v3"}}).Dial("ws"+strings.TrimPrefix(host.URL, "http")+"/api/ws", h)
 		if err == nil {
 			c.Close()
 			return 101
@@ -226,7 +226,7 @@ func TestBucketFormatInvalidUpgradeDoesNotBind(t *testing.T) {
 	req.Header = testAuthHeaders(t, s, a.Username, a.Password)
 	req.Header.Set(client.BucketHeader, b.ID().String())
 	req.Header.Set(client.FormatHeader, "custom-client")
-	req.Header.Set("Sec-WebSocket-Protocol", "stqr.v2")
+	req.Header.Set("Sec-WebSocket-Protocol", "stqr.v3")
 	response, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
@@ -263,7 +263,7 @@ func TestBucketFormatDeniedUpgradeDoesNotBind(t *testing.T) {
 				headers = headers[1:]
 				header.Set(client.BucketHeader, b.ID().String())
 				header.Set(client.FormatHeader, "custom-client")
-				conn, response, err := (&websocket.Dialer{Subprotocols: []string{"stqr.v2"}, HandshakeTimeout: 5 * time.Second}).Dial("ws"+strings.TrimPrefix(host.URL, "http")+"/api/ws", header)
+				conn, response, err := (&websocket.Dialer{Subprotocols: []string{"stqr.v3"}, HandshakeTimeout: 5 * time.Second}).Dial("ws"+strings.TrimPrefix(host.URL, "http")+"/api/ws", header)
 				if conn != nil {
 					conn.Close()
 				}

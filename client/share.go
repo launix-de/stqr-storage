@@ -5,8 +5,6 @@ import (
 	"context"
 	"sync"
 	"time"
-
-	"github.com/launix-de/stqr-storage/internal/transfer"
 )
 
 // NewShareStore uses shared read grants for filesystem metadata. Older
@@ -155,8 +153,6 @@ func (h *ShareHandle) Release(ctx context.Context) error {
 					return err
 				}
 			}
-			sum := transfer.Sum(data, s.source.capabilities&CapabilityRawTransfer != 0)
-			e.B = append(e.B, sum[:]...)
 			e.Blob(data)
 		}
 		h.request = Message{Kind: Request, Opcode: ShareRelease, ID: NewRequestID(), Body: e.B}

@@ -8,9 +8,6 @@ import {
   newID,
   hex,
   unhex,
-  sha256,
-  SHA256,
-  equal,
   bytes,
 } from "./codec.mjs";
 export { Writer, Reader, newID, hex, unhex, sha256, SHA256 } from "./codec.mjs";
@@ -20,12 +17,6 @@ const ZERO = "0".repeat(32),
   CHUNK = 1 << 20;
 // Only the negotiated resumable grant carries a client-chosen token and a
 // stable logical request identity; this marker is not a general mutation option.
-export const CAPABILITY_RAW_TRANSFER = 1n << 30n;
-const reservedDigest = new Uint8Array(32);
-function transferDigest(t, data) {
-  return ((t?.capabilities ?? 0n) & CAPABILITY_RAW_TRANSFER) ? reservedDigest : sha256(data);
-}
-export const CAPABILITY_DIGEST_TRAILER = 1n << 25n;
 export const CAPABILITY_ENCRYPTED_BUCKETS = 1n << 27n;
 export const OP = Object.freeze({
   HELLO: 1,
@@ -122,24 +113,21 @@ function precondition(w, o) {
 export function readInfo(r) {
   const info = {
     length: r.u64(),
-    payloadDigest: r.bool() ? r.take(32).slice() : null,
     flags: r.u32(),
     runtimeId: r.id(),
     layoutVersion: r.u16(),
   };
   return info;
 }
-function transfer(r, capabilities = 0n) {
+function transfer(r) {
   const mode = r.u8(),
     length = r.u64();
-  invariant(mode <= 2 && (mode !== 2 || !!(capabilities & CAPABILITY_DIGEST_TRAILER)));
-  const digest = mode === 2 ? null : r.take(32).slice(),
-    data = r.blob().slice();
+  invariant(mode <= 1);
+  const data = r.blob().slice();
   invariant(mode === 0 || data.length === 0);
   return {
     mode,
     length,
-    digest,
     data
   };
 }
@@ -419,9 +407,7 @@ class Transport {
     if (!p) return;
     if (op === 13) {
       invariant(!p.stream);
-      const length = r.u64(),
-        digestTrailer = !!((this.capabilities ?? 0n) & CAPABILITY_DIGEST_TRAILER),
-        digest = digestTrailer ? null : r.take(32).slice();
+      const length = r.u64();
       if (r.bool()) readInfo(r);
       if (r.bool()) {
         r.u64();
@@ -436,10 +422,7 @@ class Transport {
       );
       p.stream = {
         length,
-        digest,
-        digestTrailer,
         chunks: [],
-        hash: ((this.capabilities ?? 0n) & CAPABILITY_RAW_TRANSFER) ? null : new SHA256(),
         next: 0n,
         part: 0n,
         ended: false,
@@ -459,21 +442,17 @@ class Transport {
           data.length <= CHUNK &&
           s.next + BigInt(data.length) <= s.length,
       );
-      s.hash?.update(data);
       if (p.sink) await p.sink(data);
       else s.chunks.push(data);
       s.next += BigInt(data.length);
       s.part++;
       return;
     }
-    const length = r.u64(),
-      digest = r.take(32);
+    const length = r.u64();
     r.done();
     invariant(
-      length === s.length && s.next === s.length && (s.digestTrailer || equal(digest, s.digest)),
+      length === s.length && s.next === s.length,
     );
-    invariant(equal(s.hash?.digest() ?? reservedDigest, digest));
-    if (s.digestTrailer) s.digest = digest.slice();
     if (!p.sink) {
       s.data = new Uint8Array(Number(s.length));
       let at = 0;
@@ -668,7 +647,7 @@ export class Client {
     u.search = "";
     if (this.routing === "gateway" && node) u.searchParams.set("node", node);
     const protocols = [
-      "stqr.v2",
+      "stqr.v3",
       "bucket." + token(this.bucket),
       "format." + token(this.format),
     ];
@@ -710,7 +689,7 @@ export class Client {
       error.retryUpgrade = true;
       throw error;
     }
-    invariant(ws.protocol === "stqr.v2");
+    invariant(ws.protocol === "stqr.v3");
     const t = new Transport(ws, this);
     t.endpoint = endpoint;
     t.proxyNode = node;
@@ -730,15 +709,15 @@ export class Client {
       const reply = await t.request(
           OP.HELLO,
           new Writer()
-            .u16(2)
-            .u16(2)
-            .u64(8192n | 2097152n | 524288n | 512n | CAPABILITY_DIGEST_TRAILER | CAPABILITY_RAW_TRANSFER)
+            .u16(3)
+            .u16(3)
+            .u64(8192n | 2097152n | 524288n | 512n)
             .text("stqr-js")
             .bytes(),
           { signal },
         ),
         r = new Reader(reply.result);
-      invariant(r.u16() === 2);
+      invariant(r.u16() === 3);
       t.capabilities = r.u64();
       t.node = r.id();
       const cluster = r.id();
@@ -788,8 +767,7 @@ export class Client {
       oid = routed ? hex(body.subarray(16, 48)) : null;
     for (let attempt = 0, redirects = 0; ; attempt++) {
       checkSignal(signal);
-      let submitted = false,
-        preparing = false;
+      let submitted = false;
       try {
       let outgoing = body.slice();
       if (routed) {
@@ -810,22 +788,16 @@ export class Client {
         }
       }
         const t = await this.establish(endpoint, { node, signal });
-        preparing = true;
-        const prepared = o.prepareTransfer
-          ? await o.prepareTransfer(t, outgoing)
-          : { body: outgoing, upload: o.upload };
-        preparing = false;
         submitted = true;
-        const reply = await t.request(op, prepared.body, {
+        const reply = await t.request(op, outgoing, {
           requestId,
           signal,
-          upload: prepared.upload,
+          upload: o.upload,
           sink: o.sink,
           maxBuffered: o.maxBuffered,
         });
         return reply;
       } catch (error) {
-        if (preparing) throw error; // no request was submitted by local preparation
         // A sink may already contain tentative bytes. Replaying into it would
         // duplicate a prefix; surface the failure and recover on the next call.
         if (submitted && o.sink) throw error;
@@ -1043,22 +1015,20 @@ export class Client {
       expected = r.u64();
       invariant(r.u64() === info.length && returnedOffset === offset);
     }
-    const t = transfer(r, reply.transport?.capabilities ?? 0n);
+    const t = transfer(r);
     r.done();
     invariant(t.length === expected);
     let data = t.data;
     if (t.mode !== 0) {
       invariant(
         reply.stream?.ended &&
-          reply.stream.length === t.length &&
-          reply.stream.digestTrailer === (t.mode === 2) &&
-          (t.mode === 2 || equal(reply.stream.digest, t.digest)),
+          reply.stream.length === t.length,
       );
       if (sink) return info;
       data = reply.stream.data;
     } else
       invariant(
-        !reply.stream && BigInt(data.length) === t.length && equal(transferDigest(reply.transport, data), t.digest),
+        !reply.stream && BigInt(data.length) === t.length,
       );
     if (!sink && data.length > MAX_BUFFER)
       throw RangeError("Use getTo for payloads above 16 MiB");
@@ -1098,19 +1068,7 @@ export class Client {
     if (!blob) data = bytes(data);
     const length = blob ? data.size : data.length,
       streamed = length > CHUNK;
-    let cachedDigest;
     const chunkAt = async at => blob ? new Uint8Array(await data.slice(at, at + CHUNK).arrayBuffer()) : data.subarray(at, at + CHUNK);
-    const knownDigest = async signal => {
-      if (!cachedDigest) {
-        const hash = new SHA256();
-        for (let at = 0; at < length; at += CHUNK) {
-          checkSignal(signal);
-          hash.update(await chunkAt(at));
-        }
-        cachedDigest = hash.digest();
-      }
-      return cachedDigest;
-    };
     const w = precondition(op === OP.PUT_RANGE ? this.ref(oid).u64(range(offset)) : this.ref(oid), o);
     let opcode = op,
       base = w.bytes();
@@ -1118,33 +1076,21 @@ export class Client {
       opcode = OP.ACCEPTED;
       base = new Writer().raw(base.subarray(0, 80)).u16(op).raw(base.subarray(80)).bytes();
     }
-    const prepareTransfer = async (transport, outgoing) => {
-      const trailer = streamed && !!(transport.capabilities & CAPABILITY_DIGEST_TRAILER),
-        raw = !!(transport.capabilities & CAPABILITY_RAW_TRANSFER),
-        digest = raw ? reservedDigest : trailer ? null : await knownDigest(o.signal),
-        body = new Writer().raw(outgoing).u8(streamed ? trailer ? 2 : 1 : 0).u64(length);
-      if (!trailer) body.raw(digest);
-      body.blob(streamed ? new Uint8Array() : await chunkAt(0));
-      const upload = streamed ? async (t, parent, signal) => {
-        const hash = trailer && !raw ? new SHA256() : null;
-        for (let at = 0, part = 0; at < length; at += CHUNK, part++) {
-          if (!t.pending.has(parent)) return;
-          checkSignal(signal);
-          const chunk = await chunkAt(at);
-          hash?.update(chunk);
-          await t.send(5, new Writer().id(parent).u64(part).u64(at).blob(chunk).bytes(), newID(), 0, signal);
-        }
-        if (t.pending.has(parent)) await t.send(6, new Writer().id(parent).u64(length).raw(hash?.digest() ?? digest).bytes(), newID(), 0, signal);
-      } : null;
-      return {
-        body: body.bytes(),
-        upload
-      };
-    };
-    const reply = await this.call(opcode, base, {
+    const body = new Writer().raw(base).u8(streamed ? 1 : 0).u64(length);
+    body.blob(streamed ? new Uint8Array() : await chunkAt(0));
+    const upload = streamed ? async (t, parent, signal) => {
+      for (let at = 0, part = 0; at < length; at += CHUNK, part++) {
+        if (!t.pending.has(parent)) return;
+        checkSignal(signal);
+        const chunk = await chunkAt(at);
+        await t.send(5, new Writer().id(parent).u64(part).u64(at).blob(chunk).bytes(), newID(), 0, signal);
+      }
+      if (t.pending.has(parent)) await t.send(6, new Writer().id(parent).u64(length).bytes(), newID(), 0, signal);
+    } : null;
+    const reply = await this.call(opcode, body.bytes(), {
         ...o,
         mutation: true,
-        prepareTransfer
+        upload
       }),
       r = new Reader(reply.result),
       info = this.acceptInfo(readInfo(r)),
@@ -1202,7 +1148,6 @@ export class Client {
       )
         .u8(0)
         .u64(data.length)
-        .raw(transferDigest(t, data))
         .blob(data),
       body = w.bytes();
     if (route)
@@ -1596,15 +1541,14 @@ export class Client {
       sub.cursor = r.u64();
       sub.grant = sub.cursor;
       sub.info = this.acceptInfo(readInfo(r));
-      const t = transfer(r, reply.transport?.capabilities ?? 0n);
+      const t = transfer(r);
       r.done();
       invariant(sub.cursor > 0n && t.length <= BigInt(MAX_BUFFER));
       sub.data = t.mode === 0 ? t.data : reply.stream?.data;
       invariant(
         sub.data &&
           BigInt(sub.data.length) === t.length &&
-          (t.mode===0 ? equal(transferDigest(reply.transport, sub.data), t.digest) :
-            reply.stream?.ended && reply.stream.digestTrailer===(t.mode===2) && (t.mode===2 || equal(reply.stream.digest,t.digest))),
+          (t.mode===0 ? !reply.stream : reply.stream?.ended && reply.stream.length === t.length),
       );
       sub.transport = reply.transport;
       sub.ready = true;
@@ -1634,8 +1578,7 @@ export class Client {
         change <= 6 &&
         tr.mode === 0 &&
         BigInt(tr.data.length) === tr.length &&
-        (change !== 6 || tr.data.length === 0) &&
-        equal(transferDigest(t, tr.data), tr.digest),
+        (change !== 6 || tr.data.length === 0),
     );
     const sub = this.subscriptions.get(id);
     if (!sub) return;
@@ -1814,7 +1757,7 @@ class Subscription {
     if (!this.exclusive) return this.close();
     if (!this.returning) {
       const w = new Writer().id(this.id).u64(this.grant).bool(!!this.dirty);
-      if (this.dirty) w.raw(transferDigest(this.transport, this.data)).blob(this.data);
+      if (this.dirty) w.blob(this.data);
       this.returning = this.transport.request(OP.SHARE_RELEASE, w.bytes()).then(() => {
         this.client.subscriptions.delete(this.id);
         this.closed = true;

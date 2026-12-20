@@ -26,56 +26,45 @@ func (s *countedSource) Read(p []byte) (int, error) {
 	s.read += uint64(n)
 	return n, e
 }
-func TestDigestTrailerAndLegacyRoundTripNoTemporaryFiles(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		caps uint64
-	}{{"legacy", 0}, {"trailer", CapabilityDigestTrailer}, {"raw", CapabilityDigestTrailer | CapabilityRawTransfer}} {
-		t.Run(tc.name, func(t *testing.T) {
-			bad := filepath.Join(t.TempDir(), "not-a-directory")
-			if e := os.WriteFile(bad, nil, 0600); e != nil {
-				t.Fatal(e)
-			}
-			t.Setenv("TMPDIR", bad)
-			peer, host := newWirePeer(t)
-			peer.helloCaps.Store(tc.caps)
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			c, e := Dial(ctx, host.URL, "user", "credential", peer.bucket, "fs")
-			if e != nil {
-				t.Fatal(e)
-			}
-			defer c.Close()
-			if _, err := c.Put(ctx, ObjectID{46}, []byte("tiny"), PutOptions{}); err != nil {
-				t.Fatal(err)
-			}
-			if data, _, err := c.Get(ctx, ObjectID{46}); err != nil || string(data) != "tiny" {
-				t.Fatal("inline", err)
-			}
-			data := bytes.Repeat([]byte("trailer-wire"), 200000)
-			src := &countedSource{Reader: bytes.NewReader(data)}
-			if _, e = c.PutFrom(ctx, ObjectID{47}, src, uint64(len(data)), PutOptions{}); e != nil {
-				t.Fatal(e)
-			}
-			passes := uint64(2)
-			if tc.caps&CapabilityDigestTrailer != 0 {
-				passes = 1
-			}
-			if src.read != uint64(len(data))*passes {
-				t.Fatalf("read %d bytes; want %d passes", src.read, passes)
-			}
-			var out bytes.Buffer
-			if _, e = c.GetTo(ctx, ObjectID{47}, &out); e != nil {
-				t.Fatal(e)
-			}
-			if !bytes.Equal(out.Bytes(), data) {
-				t.Fatal("wrong streamed data")
-			}
-			peer.corruptRead.Store(true)
-			if _, e = c.GetTo(ctx, ObjectID{47}, io.Discard); !errors.Is(e, ErrProtocol) {
-				t.Fatalf("corrupt END digest accepted: %v", e)
-			}
-		})
+func TestSinglePassRoundTripNoTemporaryFiles(t *testing.T) {
+	bad := filepath.Join(t.TempDir(), "not-a-directory")
+	if e := os.WriteFile(bad, nil, 0600); e != nil {
+		t.Fatal(e)
+	}
+	t.Setenv("TMPDIR", bad)
+	peer, host := newWirePeer(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	c, e := Dial(ctx, host.URL, "user", "credential", peer.bucket, "fs")
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer c.Close()
+	if _, err := c.Put(ctx, ObjectID{46}, []byte("tiny"), PutOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if data, _, err := c.Get(ctx, ObjectID{46}); err != nil || string(data) != "tiny" {
+		t.Fatal("inline", err)
+	}
+	data := bytes.Repeat([]byte("stream-wire"), 200000)
+	src := &countedSource{Reader: bytes.NewReader(data)}
+	if _, e = c.PutFrom(ctx, ObjectID{47}, src, uint64(len(data)), PutOptions{}); e != nil {
+		t.Fatal(e)
+	}
+	passes := uint64(1)
+	if src.read != uint64(len(data))*passes {
+		t.Fatalf("read %d bytes; want %d passes", src.read, passes)
+	}
+	var out bytes.Buffer
+	if _, e = c.GetTo(ctx, ObjectID{47}, &out); e != nil {
+		t.Fatal(e)
+	}
+	if !bytes.Equal(out.Bytes(), data) {
+		t.Fatal("wrong streamed data")
+	}
+	peer.corruptRead.Store(true)
+	if _, e = c.GetTo(ctx, ObjectID{47}, io.Discard); !errors.Is(e, ErrProtocol) {
+		t.Fatalf("corrupt END length accepted: %v", e)
 	}
 }
 func TestReplaySourceRejectsOversizeOneShotBeforeConsumption(t *testing.T) {
@@ -97,7 +86,6 @@ func (s *pausedSink) Write(p []byte) (int, error) {
 }
 func TestStreamSlowSinkDoesNotBlockIndependentReply(t *testing.T) {
 	peer, host := newWirePeer(t)
-	peer.helloCaps.Store(CapabilityDigestTrailer)
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
 	c, e := Dial(ctx, host.URL, "user", "credential", peer.bucket, "fs")
@@ -156,7 +144,7 @@ func TestStreamDisconnectDoesNotReplayAlreadyDeliveredPrefix(t *testing.T) {
 	written := make(chan struct{})
 	var reads atomic.Int64
 	host := newSignedTestServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		conn, e := (&websocket.Upgrader{Subprotocols: []string{"stqr.v2"}}).Upgrade(w, r, nil)
+		conn, e := (&websocket.Upgrader{Subprotocols: []string{"stqr.v3"}}).Upgrade(w, r, nil)
 		if e != nil {
 			return
 		}
@@ -173,8 +161,8 @@ func TestStreamDisconnectDoesNotReplayAlreadyDeliveredPrefix(t *testing.T) {
 			}
 			if m.Opcode == Hello {
 				body := Encoder{}
-				body.U16(2)
-				body.U64(CapabilityDigestTrailer)
+				body.U16(WireVersion)
+				body.U64(0)
 				body.ID(ID{1})
 				body.ID(ID{2})
 				body.U64(1)
@@ -235,7 +223,6 @@ func (s interruptedSource) Read(p []byte) (int, error) {
 }
 func TestStreamUploadSourceFailureCancelsWithoutReplay(t *testing.T) {
 	peer, host := newWirePeer(t)
-	peer.helloCaps.Store(CapabilityDigestTrailer)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	c, e := Dial(ctx, host.URL, "user", "credential", peer.bucket, "fs")

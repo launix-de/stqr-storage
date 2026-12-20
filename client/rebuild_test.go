@@ -43,7 +43,7 @@ func TestRebuildOfferCodec(t *testing.T) {
 }
 func TestStatsFragmentCodecAndBounds(t *testing.T) {
 	id := ID{1}
-	m := StatsFragment{Round: RoundID{1, 2, id, 3}, Part: StatsPart{Source: id, Boot: ID{2}, Sequence: 9, Index: 1, Count: 3, Digest: [32]byte{4}, Data: []byte("fragment")}, ControlSequence: 7, PendingChanges: []ID{{5}}}
+	m := StatsFragment{Round: RoundID{1, 2, id, 3}, Part: StatsPart{Source: id, Boot: ID{2}, Sequence: 9, Index: 1, Count: 3, Data: []byte("fragment")}, ControlSequence: 7, PendingChanges: []ID{{5}}}
 	body, err := m.MarshalBinary()
 	if err != nil {
 		t.Fatal(err)

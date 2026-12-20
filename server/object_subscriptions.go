@@ -12,7 +12,7 @@ import (
 
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/internal/memorybudget"
-	"github.com/launix-de/stqr-storage/internal/transfer"
+
 	"github.com/launix-de/stqr-storage/volume"
 )
 
@@ -200,7 +200,7 @@ func (r *objectSubscriptionRegistry) sendLocked(sub *objectSubscription, u clien
 		return r.deferResyncLocked(sub, u)
 	}
 	defer temporary.Release()
-	body, err := u.MarshalTransfer(sub.ws.rawTransfer.Load())
+	body, err := u.MarshalBinary()
 	if err != nil {
 		sub.ws.close()
 		return false
@@ -586,9 +586,8 @@ func (s *Server) executeObjectSubscription(m client.Message, ws *wsSession, p pr
 	// idle Handle does not retain the metadata mutex. No socket output happens
 	// until the registration guard has been released.
 	snapshot := bytes.NewBuffer(make([]byte, 0, int(n)))
-	hash := transfer.New(ws.rawTransfer.Load())
 	var copied uint64
-	writer := &objectBudgetWriter{dst: bucketContextWriter{ctx: ctx, w: transfer.Writer(snapshot, hash)}, remaining: maxObjectStagingBytes}
+	writer := &objectBudgetWriter{dst: bucketContextWriter{ctx: ctx, w: snapshot}, remaining: maxObjectStagingBytes}
 	if localPin != nil {
 		var count int64
 		count, err = io.CopyN(writer, io.NewSectionReader(localPin, int64(offset), int64(n)), int64(n))
@@ -698,13 +697,12 @@ func (s *Server) executeObjectSubscription(m client.Message, ws *wsSession, p pr
 	}
 
 	encodeObjectInfo(&e, info, runtime)
-	digest := transfer.Finish(hash)
 	if copied <= maxSubscriptionEntryBytes {
-		encodeObjectTransfer(&e, 0, copied, digest, snapshot.Bytes())
+		encodeObjectTransfer(&e, 0, copied, snapshot.Bytes())
 	} else {
-		err = ws.sendObjectStream(m.ID, snapshot, copied, digest)
+		err = ws.sendObjectStream(m.ID, snapshot, copied)
 		if err == nil {
-			encodeObjectTransfer(&e, ws.streamTransferMode(), copied, digest, nil)
+			encodeObjectTransfer(&e, 1, copied, nil)
 		}
 	}
 

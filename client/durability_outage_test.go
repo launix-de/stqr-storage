@@ -30,12 +30,12 @@ func newFenceOutageProxy(t *testing.T, backend *httptest.Server, reject func(uin
 	t.Helper()
 	p := &fenceOutageProxy{seen: make(map[uint16][]Message), reject: reject}
 	host := newSignedTestServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		downstream, err := (&websocket.Upgrader{Subprotocols: []string{"stqr.v2"}}).Upgrade(w, r, nil)
+		downstream, err := (&websocket.Upgrader{Subprotocols: []string{"stqr.v3"}}).Upgrade(w, r, nil)
 		if err != nil {
 			return
 		}
 		defer downstream.Close()
-		upstream, _, err := (&websocket.Dialer{Subprotocols: []string{"stqr.v2"}}).Dial("ws"+strings.TrimPrefix(backend.URL, "http"), nil)
+		upstream, _, err := (&websocket.Dialer{Subprotocols: []string{"stqr.v3"}}).Dial("ws"+strings.TrimPrefix(backend.URL, "http"), nil)
 		if err != nil {
 			t.Error(err)
 			return

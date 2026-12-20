@@ -74,10 +74,7 @@ int save_settings(const char *url, const char *user, const char *password,
   connection and are cleared before freeing. Close accepts NULL; a freed pointer
   must never be passed to close again.
 - Buffered payloads are limited to 16 MiB per call. Payloads above 1 MiB use the
-  protocol's chunk transfer with SHA-256, ordering and length verification.
-  Owner connections negotiate end-only digest trailers, with legacy framing for
-  older peers. The buffered decoder hashes once at END before successful return
-  or callback publication; this does not add another payload copy.
+  protocol's chunk transfer with ordering and length verification.
   Large objects can be accessed using ranged reads/writes; this is not an object
   size restriction. Callback-based, unbounded streaming is not yet exposed.
 - URLs accept `http://host[:port]` or `ws://host[:port]/api/ws`, including bracketed
@@ -206,8 +203,8 @@ the subscription. The application must discard its snapshot and create a new
 listener before using the data again. The async invalidation API supports both
 scopes; loss of transport or a resync notice also ends coverage.
 
-The unversioned object schema uses WebSocket subprotocol `stqr.v2` and HELLO
-version 2; v1 native object messages are rejected. PG-local rebuild coordination
+The unversioned object schema uses WebSocket subprotocol `stqr.v3` and HELLO
+version 3. Earlier versions are rejected. PG-local rebuild coordination
 is internal to nodes and does not require another native client wire version.
 
 Temporary `503` replies are retried on the existing connection, with the same

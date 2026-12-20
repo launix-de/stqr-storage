@@ -185,7 +185,7 @@ func (c *Client) connectEndpointOnce(ctx context.Context, endpoint string) (*obj
 	for key, values := range authHeaders {
 		headers[key] = values
 	}
-	dialer := websocket.Dialer{Subprotocols: []string{"stqr.v2"}, EnableCompression: false, HandshakeTimeout: 0}
+	dialer := websocket.Dialer{Subprotocols: []string{"stqr.v3"}, EnableCompression: false, HandshakeTimeout: 0}
 	var stopSocket func() bool
 	defer func() {
 		if stopSocket != nil {
@@ -242,15 +242,15 @@ func (c *Client) connectEndpointOnce(ctx context.Context, endpoint string) (*obj
 		conn.Close()
 		return nil, ErrProtocol
 	}
-	if conn.Subprotocol() != "stqr.v2" {
+	if conn.Subprotocol() != "stqr.v3" {
 		conn.Close()
 		return nil, ErrProtocol
 	}
 	t := newObjectTransport(conn, c, func(m Message) error { return c.learnGoAway(endpoint, m) })
 	hello := Encoder{}
-	hello.U16(2)
-	hello.U16(2)
-	hello.U64(CapabilityDurability | CapabilityConnectionSync | CapabilityAcceptedStreams | CapabilityRawTransfer | CapabilityDigestTrailer | CapabilityEncryptedBuckets)
+	hello.U16(WireVersion)
+	hello.U16(WireVersion)
+	hello.U64(CapabilityDurability | CapabilityConnectionSync | CapabilityAcceptedStreams | CapabilityEncryptedBuckets)
 	hello.Text("stqr-go")
 	r, e := t.roundTrip(ctx, Message{Kind: Request, Opcode: Hello, ID: NewRequestID(), Body: hello.B}, false, nil)
 	if e == nil {
@@ -263,7 +263,7 @@ func (c *Client) connectEndpointOnce(ctx context.Context, endpoint string) (*obj
 		cluster := d.ID()
 		membership := d.U64()
 		d.U64()
-		if d.Done() != nil || version != 2 {
+		if d.Done() != nil || version != WireVersion {
 			e = ErrProtocol
 		}
 		c.mu.Lock()

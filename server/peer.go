@@ -134,7 +134,7 @@ func (s *Server) dialPeer(ctx context.Context, address string, expected client.I
 	s.mu.RUnlock()
 	headers := http.Header{"Authorization": []string{"Basic " + base64.StdEncoding.EncodeToString([]byte("node-"+node.String()+":"+token))}}
 	headers.Set(compatibilityHeader, profileHeader(s.protocolVersion()))
-	dialer := websocket.Dialer{Subprotocols: []string{"stqr.v2", "stqr.v1"}, HandshakeTimeout: 10 * time.Second}
+	dialer := websocket.Dialer{Subprotocols: []string{"stqr.v3"}, HandshakeTimeout: 10 * time.Second}
 	lifetime, cancel := context.WithCancel(s.ctx)
 	memory := &wsSession{server: s, ctx: lifetime, done: make(chan struct{}), responses: make(chan []byte, sendQueueCapacity)}
 	baseline, available := memory.reserveControlMemory(16 << 10)
@@ -156,6 +156,10 @@ func (s *Server) dialPeer(ctx context.Context, address string, expected client.I
 			return nil, fail(response.StatusCode, "peer WebSocket upgrade rejected")
 		}
 		return nil, err
+	}
+	if conn.Subprotocol() != "stqr.v3" {
+		conn.Close()
+		return nil, fail(426, "stqr.v3 subprotocol required")
 	}
 	profile, err := decodeProfile(response.Header)
 	if err != nil {
@@ -190,8 +194,8 @@ func (s *Server) dialPeer(ctx context.Context, address string, expected client.I
 		}
 	}()
 	e := client.Encoder{}
-	e.U16(1)
-	e.U16(2)
+	e.U16(client.WireVersion)
+	e.U16(client.WireVersion)
 	e.U64(client.CapabilityPeerTransport)
 	e.Text("stqr-peer")
 	result, err := p.request(ctx, client.Hello, e.B)
@@ -203,7 +207,7 @@ func (s *Server) dialPeer(ctx context.Context, address string, expected client.I
 	remoteNode, remoteCluster := d.ID(), d.ID()
 	membership := d.U64()
 	d.U64()
-	if d.Done() != nil || (version != 1 && version != 2) || capabilities&client.CapabilityPeerTransport == 0 || remoteCluster != client.ID(cluster) || remoteNode == (client.ID{}) || remoteNode == client.ID(node) || (expected != (client.ID{}) && remoteNode != expected) {
+	if d.Done() != nil || version != client.WireVersion || capabilities&client.CapabilityPeerTransport == 0 || remoteCluster != client.ID(cluster) || remoteNode == (client.ID{}) || remoteNode == client.ID(node) || (expected != (client.ID{}) && remoteNode != expected) {
 		return nil, fail(409, "peer identity/cluster/capability mismatch")
 	}
 	addresses := []string{}

@@ -4,7 +4,6 @@ package server
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"errors"
 	"testing"
 
@@ -25,8 +24,6 @@ func acceptedStreamHeader(b *Bucket, id client.ObjectID, payload []byte) client.
 	e.Bool(false)
 	e.U8(1)
 	e.U64(uint64(len(payload)))
-	sum := sha256.Sum256(payload)
-	e.B = append(e.B, sum[:]...)
 	e.Blob(nil)
 	return client.Message{Kind: client.Request, Opcode: client.ObjectAccepted, ID: client.NewRequestID(), Body: e.B}
 }
@@ -94,8 +91,6 @@ func TestAcceptedStreamWaitsForExplicitFence(t *testing.T) {
 	end := client.Encoder{}
 	end.ID(m.ID)
 	end.U64(uint64(len(payload)))
-	sum := sha256.Sum256(payload)
-	end.B = append(end.B, sum[:]...)
 	if err := ws.objectTransfer(client.Message{Opcode: 6, Body: end.B}, p, run); err != nil {
 		t.Fatal(err)
 	}

@@ -18,7 +18,7 @@ import (
 //
 //   - Build identity is informational. ProtocolVersion is assigned by hand;
 //     software hashes, timestamps and package releases never order protocols.
-//   - stqr.v1 upgrade, HELLO, NODE_HELLO and this bounded HTTP discovery header
+//   - stqr.v3 upgrade, HELLO, NODE_HELLO and this bounded HTTP discovery header
 //     remain a stable bootstrap. Missing headers mean the original v1 profile.
 //     Claims become telemetry only AFTER authentication AND NODE_HELLO binding.
 //   - Wire ranges describe envelope compatibility. No overlap makes operational
@@ -71,7 +71,8 @@ var SoftwareRevision = "unknown"
 // client-signed proof for cluster join. Older nodes must be flagged for upgrade.
 // v9 adds encrypted bucket metadata, packed grants and encrypted BUCKET_INFO.
 // v10 adds confidential deletion and explicit reuse of a fully purged bucket ID.
-const ProtocolVersion uint64 = 10
+// v11 requires stqr.v3 with length-only native transfers.
+const ProtocolVersion uint64 = 11
 
 type operationSemantics struct {
 	Emit uint16 `json:"emit"`
@@ -117,7 +118,7 @@ func (s *Server) protocolVersion() protocolProfile {
 	}
 	// Release is retained only as a wire alias for older readers. It is no
 	// longer a software release or a timestamp and never drives our comparison.
-	return protocolProfile{ProtocolVersion: ProtocolVersion, Version: SoftwareVersion, Revision: SoftwareRevision, Release: ProtocolVersion, WireMin: 1, WireMax: 1, Operations: defaultOperationSemantics}
+	return protocolProfile{ProtocolVersion: ProtocolVersion, Version: SoftwareVersion, Revision: SoftwareRevision, Release: ProtocolVersion, WireMin: client.WireVersion, WireMax: client.WireVersion, Operations: defaultOperationSemantics}
 }
 func profileHeader(p protocolProfile) string { b, _ := json.Marshal(p); return string(b) }
 func decodeProfile(h http.Header) (protocolProfile, error) {

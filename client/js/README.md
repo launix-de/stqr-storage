@@ -134,13 +134,10 @@ pinned and fail closed on owner loss. Retries observe `requestTimeout` and calle
 abort; a read sink that may already contain tentative bytes is never replayed.
 
 
-Buffered reads are limited to 16 MiB. Sink methods consume native frames with an
-incremental SHA-256 and await the sink; delivered bytes are tentative until the
-method resolves, because final checksum/network failure may follow earlier chunks.
-WebSocket implementations can still buffer incoming frames while a sink is slow.
-Digest trailers are negotiated separately on each owner connection. With support,
-Blob/File uploads hash while sending 1-MiB slices; downloads validate the digest
-at END before resolving. Older peers retain legacy framing and a digest prepass.
+Buffered reads are limited to 16 MiB. Sink methods await each chunk. Delivered bytes
+remain tentative until the method resolves. WebSockets can buffer incoming
+frames while a sink is slow. Native v3 uploads read Blob/File slices once
+per attempt. Receivers verify stream order, offsets and final length.
 Caller-owned Blob/File sources may be larger than 16 MiB. One-shot iterable
 sources are copied into a bounded buffer (at most 16 MiB, at most 12 active
 staging calls per client) so redirects can replay them. Oversized iterable

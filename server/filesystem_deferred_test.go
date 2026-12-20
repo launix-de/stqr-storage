@@ -280,13 +280,13 @@ func auditedFilesystemEndpoint(t *testing.T, s *Server, audit *filesystemProtoco
 		for _, key := range []string{"Connection", "Upgrade", "Sec-WebSocket-Version", "Sec-WebSocket-Key", "Sec-WebSocket-Protocol", "Sec-WebSocket-Extensions"} {
 			header.Del(key)
 		}
-		peer, _, err := (&websocket.Dialer{Subprotocols: []string{"stqr.v2"}}).Dial("ws"+strings.TrimPrefix(upstream.URL, "http")+r.URL.RequestURI(), header)
+		peer, _, err := (&websocket.Dialer{Subprotocols: []string{"stqr.v3"}}).Dial("ws"+strings.TrimPrefix(upstream.URL, "http")+r.URL.RequestURI(), header)
 		if err != nil {
 			http.Error(w, err.Error(), 502)
 			return
 		}
 		defer peer.Close()
-		downstream, err := (&websocket.Upgrader{Subprotocols: []string{"stqr.v2"}}).Upgrade(w, r, nil)
+		downstream, err := (&websocket.Upgrader{Subprotocols: []string{"stqr.v3"}}).Upgrade(w, r, nil)
 		if err != nil {
 			return
 		}

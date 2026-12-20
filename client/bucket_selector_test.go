@@ -35,7 +35,7 @@ func TestDialBucketRejectsInvalidCanonicalResponse(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			host := newSignedTestServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				u := websocket.Upgrader{Subprotocols: []string{"stqr.v2"}}
+				u := websocket.Upgrader{Subprotocols: []string{"stqr.v3"}}
 				c, err := u.Upgrade(w, r, http.Header{BucketHeader: tc.headers})
 				if err == nil {
 					c.Close()

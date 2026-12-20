@@ -20,7 +20,7 @@ const id=n=>n.toString(16).padStart(32,'0');
 function reply(c,n,op=OP.PING,status=200){const w=new Writer().v(status).blob(new Writer().v(0).bytes());if(status<300)w.u64(BigInt(n));else w.text('denied');c.receive(envelope(op,w.bytes(),id(n),2).bytes)}
 
 test('sixteen tiny requests preserve CSRF and out-of-order correlation',async t=>{
- const {c,ws}=fixture(t);assert.deepEqual(ws.protocols,['stqr.v2','csrf.token']);
+ const {c,ws}=fixture(t);assert.deepEqual(ws.protocols,['stqr.v3','csrf.token']);
  const pending=Array.from({length:16},(_,i)=>c.request(OP.PING,new Uint8Array,id(i+1)));
  assert.equal(ws.frames.length,16);assert.equal(c.pending.size,16);
  for(let n=16;n;n--)reply(c,n);

@@ -365,7 +365,7 @@ func (f *kernelWritebackFault) proxy(w http.ResponseWriter, r *http.Request, ups
 	for _, key := range []string{"Connection", "Upgrade", "Sec-WebSocket-Version", "Sec-WebSocket-Key", "Sec-WebSocket-Protocol", "Sec-WebSocket-Extensions"} {
 		header.Del(key)
 	}
-	peer, response, err := (&websocket.Dialer{Subprotocols: []string{"stqr.v2"}}).DialContext(r.Context(), "ws"+strings.TrimPrefix(upstream, "http")+r.URL.RequestURI(), header)
+	peer, response, err := (&websocket.Dialer{Subprotocols: []string{"stqr.v3"}}).DialContext(r.Context(), "ws"+strings.TrimPrefix(upstream, "http")+r.URL.RequestURI(), header)
 	if err != nil {
 		if response != nil {
 			defer response.Body.Close()
@@ -381,7 +381,7 @@ func (f *kernelWritebackFault) proxy(w http.ResponseWriter, r *http.Request, ups
 	if id := response.Header.Get(client.BucketHeader); id != "" {
 		canonical.Set(client.BucketHeader, id)
 	}
-	downstream, err := (&websocket.Upgrader{Subprotocols: []string{"stqr.v2"}}).Upgrade(w, r, canonical)
+	downstream, err := (&websocket.Upgrader{Subprotocols: []string{"stqr.v3"}}).Upgrade(w, r, canonical)
 	if err != nil {
 		return
 	}

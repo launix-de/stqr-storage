@@ -446,7 +446,7 @@ connections have closed, so the gateway can revoke and collect the temporary
 identity/bucket without a resident userspace root client. It is not a data proxy.
 See [networkboot](../networkboot/README.md) for provisioning and recovery.
 
-The current native wire schema is `stqr.v2`; object contents have no version
+The current native wire schema is `stqr.v3`; object contents have no version
 counter. STFS v7 stores representation flags, namespace integrity digests and
 optional read-only lower anchors. STIX v3 uses explicit lower-data flags.
 STFT v3 compares exact before/after metadata and records idempotent in-place edits.

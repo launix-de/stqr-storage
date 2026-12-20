@@ -64,7 +64,7 @@ are covered by the kernel smoke test; an rsync run in a kernel VM is separate.
 ## Format and upgrade
 
 **Upgrade all mounts before enabling the new writer.** Writers use
-**STFS v7**, **STIX v3** and **STFT v3** over `stqr.v2`. Data and index block IDs
+**STFS v7**, **STIX v3** and **STFT v3** over `stqr.v3`. Data and index block IDs
 remain stable during ordinary writes. Inode intents publish exact before/after
 metadata bytes and replay bounded in-place payload edits; they are temporary
 recovery state, not object revisions. Format 7 resolves the conflicting format-6

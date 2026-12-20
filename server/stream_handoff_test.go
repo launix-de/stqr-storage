@@ -4,7 +4,6 @@ package server
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"testing"
 	"time"
 
@@ -49,7 +48,6 @@ func TestStreamingPutFinishesWithMapRedirectAfterHandoff(t *testing.T) {
 	oid := client.ObjectID{0x90}
 	before, _ := source.node.routingPatch(bucket.ID(), volume.ObjectID(oid))
 	payload := bytes.Repeat([]byte{0x54}, 2<<20)
-	digest := sha256.Sum256(payload)
 	request := client.NewRequestID()
 	e := client.Encoder{}
 	e.ID(client.ID(bucket.ID()))
@@ -60,7 +58,7 @@ func TestStreamingPutFinishesWithMapRedirectAfterHandoff(t *testing.T) {
 	e.Bool(false)
 	e.Bool(false)
 	e.Bool(false)
-	encodeObjectTransfer(&e, 1, uint64(len(payload)), digest, nil)
+	encodeObjectTransfer(&e, 1, uint64(len(payload)), nil)
 	write(client.Message{Kind: client.Request, Opcode: 0x0102, ID: request, Body: e.B})
 	chunk := func(part uint64) {
 		e := client.Encoder{}
@@ -99,7 +97,6 @@ func TestStreamingPutFinishesWithMapRedirectAfterHandoff(t *testing.T) {
 	end := client.Encoder{}
 	end.ID(request)
 	end.U64(uint64(len(payload)))
-	end.B = append(end.B, digest[:]...)
 	write(client.Message{Kind: client.FireAndForget, Opcode: 6, ID: client.NewRequestID(), Body: end.B})
 	reply := read()
 	d := client.Decoder{B: reply.Body}

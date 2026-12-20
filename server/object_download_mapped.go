@@ -11,7 +11,7 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/internal/stripelock"
-	"github.com/launix-de/stqr-storage/internal/transfer"
+
 	"github.com/launix-de/stqr-storage/volume"
 )
 
@@ -158,20 +158,15 @@ func (ws *wsSession) writeMappedObject(ctx context.Context, m client.Message, p 
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		hash := transfer.New(ws.rawTransfer.Load())
 		if !borrow || len(view.Segments) > maxMappedDownloadSegments {
-			// Keep this already checked snapshot. Do not release the handle and
-			// ask dispatch to read/check it a second time. One owned segment also
+			// Keep the captured snapshot. Do not release the handle and
+			// ask dispatch to read it a second time. One owned segment also
 			// stays within the native WebSocket fragmentation bound.
 			capture := bytes.NewBuffer(make([]byte, 0, int(view.Length)))
-			if _, err := view.WriteTo(bucketContextWriter{ctx: ctx, w: transfer.Writer(capture, hash)}); err != nil {
+			if _, err := view.WriteTo(bucketContextWriter{ctx: ctx, w: capture}); err != nil {
 				return err
 			}
 			captured = capture.Bytes()
-		} else if hash != nil {
-			if _, err := view.WriteTo(hash); err != nil {
-				return err
-			}
 		}
 		e := client.Encoder{B: make([]byte, 0, objectDownloadHeader)}
 		encodeObjectInfo(&e, info, runtime)
@@ -182,8 +177,6 @@ func (ws *wsSession) writeMappedObject(ctx context.Context, m client.Message, p 
 		}
 		e.U8(0)
 		e.U64(view.Length)
-		digest := transfer.Finish(hash)
-		e.B = append(e.B, digest[:]...)
 		e.V(view.Length)
 		body := ws.server.durabilityResponse(status, e.B, b.ID())
 		header = client.EncodeMessage(client.Message{Kind: client.Response, Opcode: m.Opcode, ID: m.ID, Body: body})

@@ -4,7 +4,6 @@ package server
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"errors"
 	"github.com/launix-de/stqr-storage/client"
 	"gopkg.in/yaml.v3"
@@ -68,7 +67,6 @@ func verifyPeerSnapshot(t *testing.T, p *peerConnection) client.ID {
 		t.Fatal(err)
 	}
 	var parts [][]byte
-	var digest [32]byte
 	var sequence uint64
 	for {
 		m, err := p.nextPush(ctx)
@@ -81,18 +79,15 @@ func verifyPeerSnapshot(t *testing.T, p *peerConnection) client.ID {
 		d := client.Decoder{B: m.Body}
 		id, source, boot, seq := d.ID(), d.ID(), d.ID(), d.U64()
 		index, count := d.U32(), d.U32()
-		var sum [32]byte
-		copy(sum[:], d.Take(32))
 		data := d.Blob()
 		if d.Done() != nil || id != subscription || source != p.Node || boot == (client.ID{}) || count == 0 || count > 64 || index >= count {
 			t.Fatal("invalid native peer snapshot")
 		}
 		if parts == nil {
 			parts = make([][]byte, count)
-			digest = sum
 			sequence = seq
 		}
-		if len(parts) != int(count) || digest != sum || sequence != seq {
+		if len(parts) != int(count) || sequence != seq {
 			t.Fatal("mixed snapshot")
 		}
 		parts[index] = append([]byte(nil), data...)
@@ -105,9 +100,6 @@ func verifyPeerSnapshot(t *testing.T, p *peerConnection) client.ID {
 			continue
 		}
 		data = bytes.Join(parts, nil)
-		if sha256.Sum256(data) != digest {
-			t.Fatal("snapshot digest")
-		}
 		snapshot := client.Decoder{B: data}
 		if snapshot.U16() != 1 || snapshot.ID() != p.Node {
 			t.Fatal("snapshot identity/schema")
@@ -322,5 +314,5 @@ func TestPeerExternalTransport(t *testing.T) {
 	if restart && beforeBoot == afterBoot {
 		t.Fatal("remote process BootID did not change")
 	}
-	t.Log("native NODE_HELLO, correlated PING, pushed snapshot digest and reconnect verified against external fixture")
+	t.Log("native NODE_HELLO, correlated PING, pushed snapshot and reconnect verified against external fixture")
 }

@@ -206,7 +206,7 @@ func TestBucketCloseDoesNotFlushConnection(t *testing.T) {
 			_, _ = w.Write([]byte(`{"salt":"00000000000000000000000000000000","nonce":"0000000000000000000000000000000000000000000000000000000000000000"}`))
 			return
 		}
-		ws, err := (&websocket.Upgrader{Subprotocols: []string{"stqr.v2"}}).Upgrade(w, r, nil)
+		ws, err := (&websocket.Upgrader{Subprotocols: []string{"stqr.v3"}}).Upgrade(w, r, nil)
 		if err != nil {
 			return
 		}
@@ -222,7 +222,7 @@ func TestBucketCloseDoesNotFlushConnection(t *testing.T) {
 			}
 			if m.Opcode == client.Hello {
 				e := client.Encoder{}
-				e.U16(2)
+				e.U16(3)
 				e.U64(client.CapabilityDurability | client.CapabilityConnectionSync)
 				e.ID(client.ID{1})
 				e.ID(client.ID{42})

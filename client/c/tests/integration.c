@@ -731,14 +731,14 @@ int main(void) {
         if (!strcmp(mode,"disconnect")) {
             o = fresh(); CHECK(stqr_append(c,id,"x",1,&o,&info,&offset) == -EINPROGRESS);
             CHECK(stqr_stat(c,id,&info) == -ENOTCONN);
-        } else if (!strcmp(mode,"subscription-digest")) {
+        } else if (!strcmp(mode,"subscription-length")) {
             struct observer events = {0}; stqr_set_update_handler(c,observe,&events);
-            CHECK(stqr_stat(c,id,&info) == -EBADMSG);
+            CHECK(stqr_stat(c,id,&info) == -EPROTO);
             CHECK(events.lost == 1 && !events.changes);
             CHECK(stqr_stat(c,id,&info) == -ENOTCONN);
             stqr_set_update_handler(c,NULL,NULL);
-        } else if (!strcmp(mode,"digest")) {
-            CHECK(stqr_get(c,id,&data,&n,&info) == -EBADMSG); CHECK(data == NULL);
+        } else if (!strcmp(mode,"length")) {
+            CHECK(stqr_get(c,id,&data,&n,&info) == -EPROTO); CHECK(data == NULL);
             CHECK(stqr_stat(c,id,&info) == -ENOTCONN);
         } else if (!strcmp(mode,"malformed")) {
             CHECK(stqr_stat(c,id,&info) == -EPROTO);

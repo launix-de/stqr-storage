@@ -21,7 +21,7 @@ func retiredSubscriptionFixture(t *testing.T) (*Client, *objectTransport, *Subsc
 	request.SetBasicAuth("user", "credential")
 	request.Header.Set(BucketHeader, peer.bucket.String())
 	request.Header.Set(FormatHeader, "fs")
-	dialer := websocket.Dialer{Subprotocols: []string{"stqr.v2"}}
+	dialer := websocket.Dialer{Subprotocols: []string{"stqr.v3"}}
 	conn, _, err := dialer.Dial("ws"+strings.TrimPrefix(host.URL, "http")+"/api/ws", request.Header)
 	if err != nil {
 		t.Fatal(err)
@@ -182,7 +182,7 @@ func TestSubscriptionMovedRetirementBeforeInitialBinding(t *testing.T) {
 func TestSubscriptionRetirementStopsAutomaticRetry(t *testing.T) {
 	var attempts atomic.Int64
 	host := newSignedTestServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		conn, err := (&websocket.Upgrader{Subprotocols: []string{"stqr.v2"}}).Upgrade(w, r, nil)
+		conn, err := (&websocket.Upgrader{Subprotocols: []string{"stqr.v3"}}).Upgrade(w, r, nil)
 		if err != nil {
 			return
 		}
@@ -200,7 +200,7 @@ func TestSubscriptionRetirementStopsAutomaticRetry(t *testing.T) {
 			result, status := Encoder{}, 200
 			switch m.Opcode {
 			case Hello:
-				result.U16(2)
+				result.U16(WireVersion)
 				result.U64(CapabilityObjectSubscriptions)
 				result.ID(ID{1})
 				result.ID(ID{2})

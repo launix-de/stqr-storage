@@ -25,11 +25,7 @@ const CapabilityReplicaTopology uint64 = 16384
 // CapabilityCompactAuthority permits the bounded STVA management encoding.
 const CapabilityCompactAuthority uint64 = 32768
 
-// CapabilityDigestTrailer negotiates streamed SHA-256 in END, never a prefix.
-const CapabilityDigestTrailer uint64 = 1 << 25
-
-// CapabilityRawTransfer reserves zero digest slots on native object transfers.
-const CapabilityRawTransfer uint64 = 1 << 30
+const WireVersion = 3
 const CapabilityMemoryBudget uint64 = 1 << 26
 
 const CapabilityBucketFormat uint64 = 131072

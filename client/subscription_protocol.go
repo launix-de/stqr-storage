@@ -3,8 +3,6 @@ package client
 
 import (
 	"math"
-
-	"github.com/launix-de/stqr-storage/internal/transfer"
 )
 
 const (
@@ -54,11 +52,6 @@ func (u ObjectUpdate) valid() bool {
 	return !(u.Subscription == (ID{}) || u.Cursor == 0 || u.Parts == 0 || u.Part >= u.Parts || u.Change > UpdateInvalidated || uint64(len(u.Data)) > math.MaxUint64-u.Offset || u.Change == UpdateInvalidated && len(u.Data) != 0)
 }
 func (u ObjectUpdate) MarshalBinary() ([]byte, error) {
-	return u.MarshalTransfer(false)
-}
-
-// MarshalTransfer encodes according to the receiving session's HELLO.
-func (u ObjectUpdate) MarshalTransfer(raw bool) ([]byte, error) {
 	if !u.valid() {
 		return nil, ErrProtocol
 	}
@@ -72,18 +65,14 @@ func (u ObjectUpdate) MarshalTransfer(raw bool) ([]byte, error) {
 	e.U64(u.NewLength)
 	e.U8(0)
 	e.U64(uint64(len(u.Data)))
-	digest := transfer.Sum(u.Data, raw)
-	e.B = append(e.B, digest[:]...)
 	e.Blob(u.Data)
 	return e.B, nil
 }
-func DecodeObjectUpdate(b []byte) (ObjectUpdate, error) { return decodeObjectUpdate(b, false) }
-
-func decodeObjectUpdate(b []byte, raw bool) (ObjectUpdate, error) {
+func DecodeObjectUpdate(b []byte) (ObjectUpdate, error) {
 	d := Decoder{B: b}
 	u := ObjectUpdate{Subscription: d.ID(), Cursor: d.U64(), Part: d.U32(), Parts: d.U32(), Change: d.U8(), Offset: d.U64(), NewLength: d.U64()}
-	mode, total, digest, data := decodeTransfer(&d)
-	if d.Done() != nil || mode != 0 || total != uint64(len(data)) || transfer.Sum(data, raw) != digest {
+	mode, total, data := decodeTransfer(&d)
+	if d.Done() != nil || mode != 0 || total != uint64(len(data)) {
 		return u, ErrProtocol
 	}
 	u.Data = data

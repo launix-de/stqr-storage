@@ -52,7 +52,6 @@ type SnapshotProof struct {
 type ObjectInfo struct {
 	Length        uint64
 	Proof         SnapshotProof
-	PayloadDigest *[32]byte
 	Flags         uint32
 	RuntimeID     ID
 	LayoutVersion uint16

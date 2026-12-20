@@ -185,10 +185,9 @@ grant generation scoped to this WebSocket and subscription ID.
 
 SHARE_RELEASE requires a nonzero request ID on the original connection.
 The body contains the subscription ID, initial u64 generation and dirty
-boolean. A dirty release appends SHA-256 (32 bytes) and a length-prefixed
+boolean. A dirty release appends a length-prefixed
 blob of the complete replacement, up to 2 MiB on the wire. An empty blob
-replaces the object with zero bytes. Encrypted buckets send ciphertext and
-its digest. A successful dirty release publishes an accepted PUT. Only an
+replaces the object with zero bytes. Encrypted buckets send ciphertext. A successful dirty release publishes an accepted PUT. Only an
 explicit SYNC confirms durability.
 
 The server holds grants in RAM. Socket loss and restart discard ownership.

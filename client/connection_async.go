@@ -8,8 +8,6 @@ import (
 	"sort"
 	"sync"
 	"time"
-
-	"github.com/launix-de/stqr-storage/internal/transfer"
 )
 
 // ConnectionSync fences earlier messages on one directly connected owner.
@@ -512,8 +510,6 @@ func (c *Client) putAsync(ctx context.Context, op uint16, id ObjectID, off uint6
 	}
 	e.U8(0)
 	e.U64(uint64(len(data)))
-	hashAt := len(e.B)
-	e.B = append(e.B, make([]byte, 32)...)
 	e.Blob(data)
 	request := opt.RequestID
 	if request == (ID{}) {
@@ -542,8 +538,6 @@ func (c *Client) putAsync(ctx context.Context, op uint16, id ObjectID, off uint6
 		}
 		return err
 	}
-	sum := transfer.Sum(data, t.capabilities&CapabilityRawTransfer != 0)
-	copy(m.Body[hashAt:], sum[:])
 	m, _, err = outgoingMutation(withAccepted(ctx, true), t, m, true, nil)
 	if err != nil {
 		return err

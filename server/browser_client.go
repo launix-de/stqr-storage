@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -205,6 +206,10 @@ func (s *Server) serveBucketTunnel(w http.ResponseWriter, r *http.Request, p pri
 		httpError(w, 403, errors.New("origin rejected"))
 		return
 	}
+	if !slices.Contains(websocket.Subprotocols(r), "stqr.v3") {
+		httpError(w, 400, errors.New("stqr.v3 subprotocol required"))
+		return
+	}
 	if p.Cookie {
 		ok := false
 		for _, sub := range websocket.Subprotocols(r) {
@@ -270,7 +275,7 @@ func (s *Server) serveBucketTunnel(w http.ResponseWriter, r *http.Request, p pri
 	headers.Set(client.BucketHeader, auth.bucketID.String())
 	headers.Set(client.FormatHeader, r.Header.Get(client.FormatHeader))
 	headers.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(name+":"+password)))
-	dialer := websocket.Dialer{Subprotocols: []string{"stqr.v2"}, HandshakeTimeout: 15 * time.Second}
+	dialer := websocket.Dialer{Subprotocols: []string{"stqr.v3"}, HandshakeTimeout: 15 * time.Second}
 	upstream, response, err := dialer.DialContext(ctx, u.String(), headers)
 	if err != nil {
 		httpError(w, 503, bucketTunnelDialError(response))
@@ -280,8 +285,12 @@ func (s *Server) serveBucketTunnel(w http.ResponseWriter, r *http.Request, p pri
 		response.Body.Close()
 	}
 	defer upstream.Close()
+	if upstream.Subprotocol() != "stqr.v3" {
+		httpError(w, 426, errors.New("stqr.v3 subprotocol required"))
+		return
+	}
 	upstream.SetReadLimit(client.MaxMessage)
-	up := websocket.Upgrader{Subprotocols: []string{"stqr.v2"}, CheckOrigin: s.browserOriginAllowed}
+	up := websocket.Upgrader{Subprotocols: []string{"stqr.v3"}, CheckOrigin: s.browserOriginAllowed}
 	downstream, err := up.Upgrade(w, r, nil)
 	if err != nil {
 		return

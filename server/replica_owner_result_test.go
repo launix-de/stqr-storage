@@ -4,7 +4,7 @@ package server
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
+
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -158,34 +158,26 @@ func TestOwnerResultPutCompatibilityGate(t *testing.T) {
 	}
 }
 
-func TestOwnerResultPutDigestAndSplitFrames(t *testing.T) {
+func TestOwnerResultPutSplitFrames(t *testing.T) {
 	s := testServer(t)
-	op := addTestVolume(t, s, "result-digest", "hdd", 8<<20)
+	op := addTestVolume(t, s, "result-stream", "hdd", 8<<20)
 	store := s.volumes[op.VolumeID].store
 	record := volume.RequestRecord{ID: volume.ID(client.NewRequestID()), Key: volume.Key{Bucket: volume.ID{1}, Object: volume.ObjectID{2}}, Result: volume.Result{Info: volume.Info{Length: 3}}}
 	header := replicaHeader{Request: record, Options: volume.Options{RequestID: record.ID}, Opcode: 1, OwnerOperation: 3, Snapshot: &record.Result.Info}
 	var wire [19]byte
 	binary.LittleEndian.PutUint64(wire[8:16], 3)
 	copy(wire[16:], "end")
-	digest := sha256.Sum256(wire[:])
-	for _, corrupt := range []bool{false, true} {
-		spool, e := s.newReplicaPayload(store, header)
-		if e != nil {
-			t.Fatal(e)
+	spool, err := s.newReplicaPayload(store, header)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer spool.Close()
+	for _, value := range wire {
+		if _, err = spool.Write([]byte{value}); err != nil {
+			t.Fatal(err)
 		}
-		data := wire
-		if corrupt {
-			data[18] ^= 1
-		}
-		for _, value := range data {
-			if _, e = spool.Write([]byte{value}); e != nil {
-				t.Fatal(e)
-			}
-		}
-		e = spool.sealSnapshot(digest)
-		if corrupt && !errors.Is(e, client.ErrProtocol) || !corrupt && e != nil {
-			t.Fatal("snapshot digest", corrupt, e)
-		}
-		spool.Close()
+	}
+	if err = spool.snapshot.Seal(); err != nil {
+		t.Fatal(err)
 	}
 }

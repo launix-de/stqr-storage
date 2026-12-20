@@ -16,10 +16,10 @@ libstqr.so: $(OBJECTS)
 	$(CC) -shared -Wl,-soname,libstqr.so -o $@ $^ $(LDLIBS)
 tests/integration: tests/integration.c libstqr.a
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) -o $@ $< libstqr.a $(LDLIBS) -pthread
-check: tests/integration check-fslog check-trailer check-async check-fence-retry check-encrypted check-append-replay
+check: tests/integration check-fslog check-stream check-async check-fence-retry check-encrypted check-append-replay
 	./tests/integration
 clean:
-	rm -f $(OBJECTS) libstqr.a libstqr.so tests/integration tests/fslog_protocol tests/digest_trailer tests/async_state tests/fence_retry tests/append_replay
+	rm -f $(OBJECTS) libstqr.a libstqr.so tests/integration tests/fslog_protocol tests/stream tests/async_state tests/fence_retry tests/append_replay
 .PHONY: all check clean check-fslog
 
 tests/fslog_protocol: tests/fslog_protocol.c src/core.c src/async.c src/encrypted.c src/posix.c include/stqr.h
@@ -28,12 +28,12 @@ tests/fslog_protocol: tests/fslog_protocol.c src/core.c src/async.c src/encrypte
 check-fslog: tests/fslog_protocol
 	./tests/fslog_protocol
 
-tests/digest_trailer: tests/digest_trailer.c src/core.c src/async.c src/encrypted.c src/posix.c include/stqr.h
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) -o $@ tests/digest_trailer.c src/posix.c $(LDLIBS)
+tests/stream: tests/stream.c src/core.c src/async.c src/encrypted.c src/posix.c include/stqr.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) -o $@ tests/stream.c src/posix.c $(LDLIBS)
 
-check-trailer: tests/digest_trailer
-	./tests/digest_trailer
-.PHONY: check-trailer
+check-stream: tests/stream
+	./tests/stream
+.PHONY: check-stream
 
 tests/async_state: tests/async_state.c src/core.c src/async.c src/encrypted.c src/posix.c include/stqr.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) -o $@ tests/async_state.c src/posix.c $(LDLIBS)

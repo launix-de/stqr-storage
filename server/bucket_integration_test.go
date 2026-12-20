@@ -4,7 +4,6 @@ package server
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"errors"
 	"github.com/gorilla/websocket"
 	"net"
@@ -569,7 +568,7 @@ func TestBucketRAMResetRejectsLearnedClientRuntime(t *testing.T) {
 		t.Fatal("old operation reappeared after RAM reset", err)
 	}
 }
-func TestBucketStreamingDigestFailureDoesNotCommit(t *testing.T) {
+func TestBucketStreamingLengthFailureDoesNotCommit(t *testing.T) {
 	s := testServer(t)
 	addTestVolume(t, s, "digest-data", "hdd", 4<<20)
 	b, _ := createProtocolBucket(t, s, "checked-upload")
@@ -580,7 +579,7 @@ func TestBucketStreamingDigestFailureDoesNotCommit(t *testing.T) {
 	auth.Header = testAuthHeaders(t, s, admin.Username, admin.Password)
 	auth.Header.Set(client.BucketHeader, b.ID().String())
 	auth.Header.Set(client.FormatHeader, "fs")
-	dialer := websocket.Dialer{Subprotocols: []string{"stqr.v2"}}
+	dialer := websocket.Dialer{Subprotocols: []string{"stqr.v3"}}
 	conn, _, err := dialer.Dial("ws"+strings.TrimPrefix(host.URL, "http")+"/api/ws", auth.Header)
 	if err != nil {
 		t.Fatal(err)
@@ -588,7 +587,6 @@ func TestBucketStreamingDigestFailureDoesNotCommit(t *testing.T) {
 	defer conn.Close()
 	id := client.NewRequestID()
 	oid := client.ObjectID{45}
-	digest := sha256.Sum256([]byte("abc"))
 	body := client.Encoder{}
 	body.ID(client.ID(b.ID()))
 	body.B = append(body.B, oid[:]...)
@@ -600,7 +598,6 @@ func TestBucketStreamingDigestFailureDoesNotCommit(t *testing.T) {
 	body.Bool(false)
 	body.U8(1)
 	body.U64(3)
-	body.B = append(body.B, digest[:]...)
 	body.Blob(nil)
 	// A rejected transfer may immediately reuse its ID. Its context and
 	// staging slot must already be retired when the response is observed.
@@ -616,8 +613,7 @@ func TestBucketStreamingDigestFailureDoesNotCommit(t *testing.T) {
 		conn.WriteMessage(websocket.BinaryMessage, client.EncodeMessage(client.Message{Kind: client.FireAndForget, Opcode: 5, ID: client.NewRequestID(), Body: chunk.B}))
 		end := client.Encoder{}
 		end.ID(id)
-		end.U64(3)
-		end.B = append(end.B, digest[:]...)
+		end.U64(4)
 		conn.WriteMessage(websocket.BinaryMessage, client.EncodeMessage(client.Message{Kind: client.FireAndForget, Opcode: 6, ID: client.NewRequestID(), Body: end.B}))
 		conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 		_, replyBytes, err := conn.ReadMessage()

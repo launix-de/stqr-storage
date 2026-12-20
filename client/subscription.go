@@ -8,8 +8,6 @@ import (
 	"runtime"
 	"sync"
 	"weak"
-
-	"github.com/launix-de/stqr-storage/internal/transfer"
 )
 
 var ErrSubscriptionResync = errors.New("client: subscription requires a fresh snapshot")
@@ -126,7 +124,7 @@ func (c *Client) subscribe(ctx context.Context, id ObjectID, opt SubscribeOption
 	defer func() { dataCredit.Release() }()
 	returned, cursor := d.ID(), d.U64()
 	info := readObjectInfo(&d)
-	mode, total, digest, data := decodeTransfer(&d)
+	mode, total, data := decodeTransfer(&d)
 	expected := info.Length
 	if opt.Ranged && !encrypted {
 		expected = min(opt.Length, info.Length-min(opt.Offset, info.Length))
@@ -139,7 +137,7 @@ func (c *Client) subscribe(ctx context.Context, id ObjectID, opt SubscribeOption
 	}
 	if err == nil {
 		if mode == 0 {
-			if r.transfer != nil || uint64(len(data)) != total || transfer.Sum(data, r.source != nil && r.source.capabilities&CapabilityRawTransfer != 0) != digest {
+			if r.transfer != nil || uint64(len(data)) != total {
 				err = ErrProtocol
 			} else {
 				dataCredit, err = reserveSDKMemory(cacheContext, subscriptionMemory, total+128, false)
@@ -147,7 +145,7 @@ func (c *Client) subscribe(ctx context.Context, id ObjectID, opt SubscribeOption
 					data = append([]byte(nil), data...)
 				}
 			}
-		} else if (mode == 1 || mode == 2 && r.source != nil && r.source.capabilities&CapabilityDigestTrailer != 0) && r.transfer != nil && r.transfer.length == total && (mode == 2 || r.transfer.digest == digest) {
+		} else if mode == 1 && r.transfer != nil && r.transfer.ended && r.transfer.length == total {
 			if r.transfer.memory == nil {
 				err = ErrProtocol
 			} else {
@@ -520,7 +518,7 @@ func (c *Client) receiveSubscription(t *objectTransport, m Message) error {
 		}
 		return nil
 	}
-	u, err := decodeObjectUpdate(m.Body, t != nil && t.capabilities&CapabilityRawTransfer != 0)
+	u, err := DecodeObjectUpdate(m.Body)
 	if err != nil {
 		return err
 	}

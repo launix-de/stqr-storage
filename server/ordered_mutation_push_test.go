@@ -15,8 +15,8 @@ func TestOrderedMutationPushCapabilityIsAdditive(t *testing.T) {
 		ws := connectionTestSession(s)
 		ws.authorization = &connectionAuthorization{}
 		hello := client.Encoder{}
-		hello.U16(2)
-		hello.U16(2)
+		hello.U16(client.WireVersion)
+		hello.U16(client.WireVersion)
 		hello.U64(requested)
 		hello.Text("ordered-push-test")
 		body, status, err := s.execute(client.Message{Kind: client.Request, Opcode: client.Hello, Body: hello.B}, ws)
@@ -24,7 +24,7 @@ func TestOrderedMutationPushCapabilityIsAdditive(t *testing.T) {
 			t.Fatal(status, err)
 		}
 		d := client.Decoder{B: body}
-		if d.U16() != 2 {
+		if d.U16() != client.WireVersion {
 			t.Fatal("protocol changed")
 		}
 		caps := d.U64()

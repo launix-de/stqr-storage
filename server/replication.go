@@ -7,7 +7,6 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
-	"hash"
 	"io"
 	"sync"
 	"sync/atomic"
@@ -54,8 +53,7 @@ type replicaHeader struct {
 	Options        volume.Options
 	Snapshot       *volume.Info `json:",omitempty"`
 	// OwnerOperation retains the original receipt while Opcode=PUT replaces data.
-	OwnerOperation uint8    `json:",omitempty"`
-	ResultSHA256   [32]byte `json:",omitempty"`
+	OwnerOperation uint8 `json:",omitempty"`
 }
 type replicaUpload struct {
 	mu      sync.Mutex // this transfer only; manager.mu is never held across payload I/O
@@ -95,7 +93,6 @@ type replicaSpool struct {
 	length   uint64
 	credit   *memorybudget.Credit
 	position int64
-	digest   hash.Hash
 }
 
 func (s *replicaSpool) Write(b []byte) (int, error) {
@@ -109,9 +106,6 @@ func (s *replicaSpool) Write(b []byte) (int, error) {
 		return 0, volume.ErrRange
 	}
 	s.position += int64(n)
-	if s.digest != nil && n > 0 {
-		s.digest.Write(b[:n])
-	}
 	return n, err
 }
 func (s *replicaSpool) ReadAt(b []byte, off int64) (int, error) {
@@ -142,16 +136,6 @@ func (s *replicaSpool) Seek(off int64, whence int) (int64, error) {
 	s.position = next
 	return next, nil
 }
-func (s *replicaSpool) sealSnapshot(expected [32]byte) error {
-	if s.snapshot == nil {
-		return client.ErrProtocol
-	}
-	if s.digest != nil && !bytes.Equal(s.digest.Sum(nil), expected[:]) {
-		return client.ErrProtocol
-	}
-	return s.snapshot.Seal()
-}
-
 func (s *replicaSpool) Close() {
 	if s.payload != nil {
 		_ = s.payload.Abort()
@@ -551,7 +535,7 @@ func (s *Server) replicaAuthorityAttempt(m client.Message, actor client.ID) (rep
 			return nil, io.ErrUnexpectedEOF
 		}
 		if readyUpload.spool.snapshot != nil {
-			if e = readyUpload.spool.sealSnapshot(header.ResultSHA256); e != nil {
+			if e = readyUpload.spool.snapshot.Seal(); e != nil {
 				return nil, e
 			}
 			localOptions = localOptions.WithImportReservation(readyUpload.spool.snapshot.reservation)
@@ -560,7 +544,7 @@ func (s *Server) replicaAuthorityAttempt(m client.Message, actor client.ID) (rep
 			return nil, e
 		}
 		if readyUpload.spool.payload != nil {
-			// Hash/CRC/codec work belongs to the private transfer, not the
+			// Seal before entering the
 			// node-wide administration cut or the upload registry mutex.
 			if e = readyUpload.spool.payload.Seal(); e != nil {
 				return nil, e
@@ -767,21 +751,6 @@ func (r *replicaManager) preparePeers(ctx context.Context, entry client.RangeEnt
 		return client.ErrWouldBlock
 	}
 	defer credit.Release()
-	if header.OwnerOperation != 0 {
-		digest := sha256.New()
-		buffer := make([]byte, int(max(uint64(1), chunkSize)))
-		if _, err := src.Seek(0, io.SeekStart); err != nil {
-			return err
-		}
-		n, err := io.CopyBuffer(digest, src, buffer)
-		if err != nil {
-			return err
-		}
-		if uint64(n) != header.Length {
-			return io.ErrUnexpectedEOF
-		}
-		copy(header.ResultSHA256[:], digest.Sum(nil))
-	}
 	for _, loc := range entry.Locations {
 		if loc.Role != 1 {
 			continue

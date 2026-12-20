@@ -3,10 +3,10 @@ package server
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/base64"
 	"errors"
 	"net/http"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -50,8 +50,6 @@ type wsSession struct {
 	helloMu                sync.Mutex
 	helloDone              bool
 	helloCapabilities      uint64
-	rawTransfer            atomic.Bool
-	digestTrailerCap       atomic.Bool
 	acceptedStreamsCap     atomic.Bool
 	connectionFenceCap     atomic.Bool
 	fenceMu                sync.Mutex
@@ -147,14 +145,8 @@ func (s *Server) serveWebSocket(w http.ResponseWriter, r *http.Request, p princi
 			return
 		}
 	}
-	hasProtocol := false
-	for _, sub := range websocket.Subprotocols(r) {
-		if sub == "stqr.v2" || sub == "stqr.v1" && p.isPeer() {
-			hasProtocol = true
-		}
-	}
-	if !hasProtocol {
-		httpError(w, 400, errors.New("stqr.v2 subprotocol required"))
+	if !slices.Contains(websocket.Subprotocols(r), "stqr.v3") {
+		httpError(w, 400, errors.New("stqr.v3 subprotocol required"))
 		return
 	}
 	// Reject malformed upgrades before a first connection can bind a format.
@@ -198,7 +190,7 @@ func (s *Server) serveWebSocket(w http.ResponseWriter, r *http.Request, p princi
 	s.opMu.Unlock()
 	// The HTTP101 may block on the peer. Neither administration nor identity
 	// stripes can span that network write. Revalidate again before registration.
-	up := websocket.Upgrader{Subprotocols: []string{"stqr.v2", "stqr.v1"}, CheckOrigin: s.browserOriginAllowed, ReadBufferSize: 4096, WriteBufferSize: 4096}
+	up := websocket.Upgrader{Subprotocols: []string{"stqr.v3"}, CheckOrigin: s.browserOriginAllowed, ReadBufferSize: 4096, WriteBufferSize: 4096}
 	responseHeaders := http.Header{}
 	if authorization.bucket != nil {
 		responseHeaders.Set(client.BucketHeader, authorization.bucketID.String())
@@ -785,7 +777,6 @@ func (ws *wsSession) pushStats(snapshot client.StatsSnapshot) {
 		}
 	}()
 	data := client.EncodeStats(filterSnapshot(snapshot, f))
-	digest := sha256.Sum256(data)
 	const chunk = 1 << 20
 	count := (len(data) + chunk - 1) / chunk
 	// Each source owns one complete pending batch; another source cannot
@@ -803,7 +794,6 @@ func (ws *wsSession) pushStats(snapshot client.StatsSnapshot) {
 		e.U64(snapshot.Sequence)
 		e.U32(uint32(part))
 		e.U32(uint32(count))
-		e.B = append(e.B, digest[:]...)
 		e.Blob(data[part*chunk : min(len(data), (part+1)*chunk)])
 		eventID, _ := parseID(newID())
 		batch = append(batch, client.EncodeMessage(client.Message{Kind: client.Push, Opcode: client.StatsSnapshotMessage, ID: client.ID(eventID), Body: e.B}))

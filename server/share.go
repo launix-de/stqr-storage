@@ -2,13 +2,12 @@
 package server
 
 import (
-	"bytes"
 	"context"
 	"encoding/binary"
 	"time"
 
 	"github.com/launix-de/stqr-storage/client"
-	"github.com/launix-de/stqr-storage/internal/transfer"
+
 	"github.com/launix-de/stqr-storage/volume"
 )
 
@@ -54,7 +53,7 @@ func (r *objectSubscriptionRegistry) startRecallLocked(sub *objectSubscription) 
 		// Reuse the ordered push stream. Readers retire with ACK, writers
 		// must return their grant (and possibly a replacement) explicitly.
 		u := client.ObjectUpdate{Subscription: sub.id, Cursor: sub.cursor, Parts: 1, Change: client.UpdateResyncRequired}
-		body, err := u.MarshalTransfer(sub.ws.rawTransfer.Load())
+		body, err := u.MarshalBinary()
 		if err != nil || !sub.ws.tryQueueMessage(client.Message{Kind: client.Push, Opcode: client.ObjectUpdateMessage, ID: client.NewRequestID(), Body: body}) {
 			sub.ws.close()
 		}
@@ -151,10 +150,8 @@ func (s *Server) releaseShare(m client.Message, ws *wsSession, p principal) erro
 	id, generation, dirty := d.ID(), d.U64(), d.Bool()
 	var data []byte
 	if dirty {
-		digest := d.Take(32)
 		data = d.Blob()
-		hash := transfer.Sum(data, ws.rawTransfer.Load())
-		if len(data) > 2<<20 || !bytes.Equal(digest, hash[:]) {
+		if len(data) > 2<<20 {
 			return fail(400, "invalid SHARE replacement")
 		}
 	}

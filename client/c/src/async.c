@@ -191,12 +191,10 @@ static int unknown_cas_image(const struct sq_unknown *u,const stqr_u8 **image,si
     if(boolean(&b)){readnum(&b,8);readblob(&b,&ignored);}
     if(u->op==0x108){readblob(&b,&ignored);*image=readblob(&b,n);}
     else {
-        stqr_u8 expected[32],actual[32];
         if(readnum(&b,1)!=0)return -EOPNOTSUPP;
-        stqr_u64 length=readnum(&b,8);const stqr_u8 *hash=take(&b,32);
-        if(!hash)return -EOPNOTSUPP;
-        memcpy(expected,hash,32);*image=readblob(&b,n);
-        if(b.err||length!=*n||transfer_digest(u->capabilities,*image,*n,actual)||memcmp(actual,expected,32))return -EOPNOTSUPP;
+        stqr_u64 length=readnum(&b,8);
+        *image=readblob(&b,n);
+        if(b.err||length!=*n)return -EOPNOTSUPP;
     }
     return done(&b)?-EOPNOTSUPP:0;
 }
@@ -358,10 +356,6 @@ static int async_send(stqr_client *c,struct sq_async *p) {
      * a peer cannot certify a no-ACK prefix; surface this instead of returning
      * a false successful legacy fence. */
     if(p->fire && !(c->capabilities&STQR_CAP_CONNECTION_SYNC))return -EOPNOTSUPP;
-    if ((p->sent_capabilities ^ c->capabilities) & STQR_CAP_RAW_TRANSFER) {
-        err=prepare_transfer(c->capabilities,p->op,body,NULL,0,NULL);
-        if(err)return err;
-    }
     p->wire_op=p->op;
     if(p->mutation>1 && (c->capabilities&STQR_CAP_DURABILITY)) {
         if(body->n<80)return -EINVAL;
@@ -436,7 +430,7 @@ static int async_headers(stqr_client *c,struct sq_async *p,struct buf *m,int *st
     return 0;
 }
 static int async_decode_get(stqr_client *c,struct sq_async *p,struct buf *r,void **data,size_t *actual,stqr_info *info) {
-    const stqr_u8 *digest,*in;size_t n;stqr_u64 total,range=0;unsigned mode;int err;
+    const stqr_u8 *in;size_t n;stqr_u64 total,range=0;unsigned mode;int err;
     info_decode(r,info);
     if(p->op==0x101) {
         if(readnum(r,8)!=p->offset)r->err=-EPROTO;
@@ -446,14 +440,12 @@ static int async_decode_get(stqr_client *c,struct sq_async *p,struct buf *r,void
         if(p->offset>info->length)return -EPROTO;
         range=p->length<info->length-p->offset?p->length:info->length-p->offset;
     }
-    mode=(unsigned)readnum(r,1);total=readnum(r,8);digest=mode==2?NULL:take(r,32);in=readblob(r,&n);
-    if(done(r)||mode>2||(mode==2&&!(p->sent_capabilities&STQR_CAP_DIGEST_TRAILER))||total!=((p->op==0x101||((p->op==0x110||p->op==0x124||p->op==0x123)&&p->ranged))?range:info->length)||total>STQR_BUFFER_LIMIT)return -EPROTO;
+    mode=(unsigned)readnum(r,1);total=readnum(r,8);in=readblob(r,&n);
+    if(done(r)||mode>1||total!=((p->op==0x101||((p->op==0x110||p->op==0x124||p->op==0x123)&&p->ranged))?range:info->length)||total>STQR_BUFFER_LIMIT)return -EPROTO;
     if(!mode) {
-        stqr_u8 hash[32];if(p->stream.started||n!=total)return -EPROTO;
-        err=transfer_digest(p->sent_capabilities,in,n,hash);if(err)return err;
-        if(memcmp(hash,digest,32))return -EBADMSG;
+        if(p->stream.started||n!=total)return -EPROTO;
         put(&p->stream.data,in,n);if(p->stream.data.err)return p->stream.data.err;
-    } else if(n||!p->stream.ended||total!=p->stream.length||p->stream.digest_trailer!=(mode==2)||(mode==1&&memcmp(digest,p->stream.digest,32)))return -EPROTO;
+    } else if(n||!p->stream.ended||total!=p->stream.length)return -EPROTO;
     err=accept_info(c,info);if(err)return err;
     *data=p->stream.data.p;*actual=p->stream.data.n;p->stream.data.p=NULL;return 0;
 }
@@ -578,8 +570,7 @@ static int async_dispatch(stqr_client *c,unsigned kind,unsigned op,const stqr_u8
     if(kind==3&&(op==5||op==6||op==13)) {
         const stqr_u8 *parent=take(m,16);p=async_find(c,parent);
         if(!p)return 0;
-        p->stream.capabilities=p->sent_capabilities;
-        err=stream_push(&p->stream,op,m,!!(p->sent_capabilities&STQR_CAP_DIGEST_TRAILER));return err?err:1;
+        err=stream_push(&p->stream,op,m);return err?err:1;
     }
     if(kind!=2 || !(p=async_find(c,id)))return 0;
     if(op!=p->wire_op)return -EPROTO;
@@ -1040,12 +1031,11 @@ int stqr_cas_scoped_async(stqr_client *c,stqr_object_id id,unsigned scope,stqr_u
     return async_cas(c,id,scope,off,expected,en,replacement,rn,o,completed,cb,arg);
 }
 static int async_put(stqr_client *c,stqr_object_id id,stqr_u64 off,const void *data,size_t n,const stqr_options *o,int ranged,stqr_completion cb,void *arg) {
-    struct buf b={0};stqr_u8 hash[32];int err;
+    struct buf b={0};int err;
     if(!c||!o||n>(c->encrypted&&c->crypto_internal?STQR_BUFFER_LIMIT-512U:SQ_CHUNK)||(n&&!data)||n>~(stqr_u64)0-off)return -EINVAL;
     if(!cb&&!(c->capabilities&STQR_CAP_CONNECTION_SYNC)){stqr_options opt=*o;stqr_info info;opt.accepted=1;return ranged?stqr_put_range(c,id,off,data,n,&opt,&info):stqr_put(c,id,data,n,&opt,&info);}
     reference(c,&b,id);if(ranged)number(&b,off,8);err=options(&b,o);
-    if(!err)err=transfer_digest(c->capabilities,data,n,hash);
-    if(!err){number(&b,0,1);number(&b,n,8);put(&b,hash,32);blob(&b,data,n);err=async_submit(c,ranged?0x103:0x102,&b,o->request_id,id,cb?(1+!!o->accepted):2,!cb,off,n,cb,arg);}
+    if(!err){number(&b,0,1);number(&b,n,8);blob(&b,data,n);err=async_submit(c,ranged?0x103:0x102,&b,o->request_id,id,cb?(1+!!o->accepted):2,!cb,off,n,cb,arg);}
     drop(&b);return err;
 }
 struct sq_encrypted_write {stqr_completion complete;void *arg;size_t length;};
@@ -1450,7 +1440,7 @@ int stqr_reconcile_cas_async(stqr_client *c,stqr_id original,stqr_completion cb,
 }
 
 int stqr_append_async(stqr_client *c,stqr_object_id id,const void *data,size_t n,const stqr_options *o,stqr_u64 *start,stqr_completion cb,void *arg) {
-    struct buf b={0};stqr_u8 hash[32];int err;
+    struct buf b={0};int err;
     if(!c||!o||!start||!cb||(n&&!data)||n>SQ_CHUNK)return -EINVAL;
     if(c->encrypted&&!c->crypto_internal){
         err=sq_append_attempt_record(c,o->request_id);if(err)return err;
@@ -1458,8 +1448,8 @@ int stqr_append_async(stqr_client *c,stqr_object_id id,const void *data,size_t n
         if(err)sq_append_attempt_forget(c,o->request_id);
         return err;
     }
-    reference(c,&b,id);err=options(&b,o);if(!err)err=transfer_digest(c->capabilities,data,n,hash);
-    if(!err){number(&b,0,1);number(&b,n,8);put(&b,hash,32);blob(&b,data,n);err=async_submit(c,0x104,&b,o->request_id,id,1+!!o->accepted,0,0,n,cb,arg);}
+    reference(c,&b,id);err=options(&b,o);
+    if(!err){number(&b,0,1);number(&b,n,8);blob(&b,data,n);err=async_submit(c,0x104,&b,o->request_id,id,1+!!o->accepted,0,0,n,cb,arg);}
     if(!err)async_find(c,o->request_id.bytes)->append_start=start;
     drop(&b);return err;
 }

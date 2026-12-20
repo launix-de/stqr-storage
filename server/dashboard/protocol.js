@@ -46,9 +46,6 @@ function decodeResponse(op,body){const r=new Reader(body),status=Number(r.v()),h
  let result;
  if(op===OP.USER_QUOTA_GET){result=BigInt.asIntN(64,r.u64())}else if(op===OP.USER_S3_LIST){result=[];for(let i=0,n=r.count(32);i<n;i++)result.push(r.text())}else if((op===OP.BUCKET_QUOTA_CAPACITY||op===OP.BUCKET_GROUP_CAPACITY)){result={used:r.u64(),available:r.u64(),reservedOther:r.u64(),maximum:r.u64(),nodes:r.u32(),overhead:r.u32(),profiles:[]};for(let i=0,n=r.count(32);i<n;i++)result.profiles.push({key:r.u8(),label:r.text(),size:r.u64(),overhead:r.u32()})}else if(op===OP.BUCKET_LIST||op===OP.PG_LIST||op===OP.USER_LIST_PAGE||op===OP.BUCKET_LIST_PAGE)result=parseBucketPage(r.text());else if(op===OP.USER_LIST){result=[];for(let i=0,n=r.count(100000);i<n;i++)result.push({id:r.id(),name:r.text(),role:r.u8(),disabled:r.bool()})}else if(op===OP.VOLUME_GROW_INFO)result={kind:r.u8(),current:r.u64(),available:r.u64(),maximum:r.u64()};else if(op===OP.VOLUME_CAPACITY)result={fileAvailable:r.u64(),ramAvailable:r.u64(),ramLimit:r.u64()};else if([OP.STATS_RATES,OP.NODE_VERSIONS,OP.VOLUME_RECOVERY_STAGE,OP.VOLUME_RECOVERY_RELEASE,OP.CONFIG_GET,OP.CONFIG_SET,OP.VOLUME_CANDIDATES,OP.PG_LIST].includes(op))result=JSON.parse(r.text());else if([OP.USER_QUOTA_SET,OP.NODE_RECOVERY_BEGIN,OP.VOLUME_RECOVERY_COMMIT,OP.FORCE_DISCONNECT,OP.CLUSTER_SHUTDOWN,OP.PG_SET,OP.PG_DELETE,OP.BUCKET_SET_PG,OP.NODE_DRAIN,OP.NODE_SHUTDOWN,OP.USER_S3_SET,OP.USER_S3_DELETE,OP.VOLUME_ADD_GROUPS,OP.VOLUME_PLACEMENT_RELEASE,OP.VOLUME_ADD,OP.VOLUME_REMOVE,OP.VOLUME_RESCAN,OP.VOLUME_GROW,OP.USER_CREATE,OP.USER_UPDATE,OP.USER_SET_PASSWORD,OP.USER_DELETE,OP.BUCKET_CREATE_PG,OP.BUCKET_CREATE,OP.BUCKET_SET_POLICY,OP.BUCKET_SET_QUOTA,OP.BUCKET_RENAME,OP.BUCKET_LOCK,OP.BUCKET_DELETE,OP.BUCKET_RELEASE_ID,OP.BUCKET_GRANT,OP.BUCKET_REVOKE].includes(op))result=ack(r);else if(op===OP.OPERATION_STATUS){result=ack(r);result.status=Number(r.v());result.detail=r.text()}else if(op===OP.STATS_GET){result=decodeStats(r.take(r.b.length-r.at))}else if(op===OP.STATS_SUBSCRIBE){result=r.id()}else if(op===OP.PING){result=r.u64()}else result=r.take(r.b.length-r.at);r.done();return result}
 
-// SHA-256 works on HTTP intranets where WebCrypto's secure-context-only digest
-// is unavailable. Verify complete StatsPart data before publishing a snapshot.
-export function sha256(bytes){const k=[0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2];const h=new Uint32Array([0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19]);const len=Math.ceil((bytes.length+9)/64)*64,b=new Uint8Array(len);b.set(bytes);b[bytes.length]=128;const view=new DataView(b.buffer);view.setBigUint64(len-8,BigInt(bytes.length)*8n);const w=new Uint32Array(64),rr=(a,n)=>(a>>>n)|(a<<(32-n));for(let off=0;off<len;off+=64){for(let i=0;i<16;i++)w[i]=view.getUint32(off+i*4);for(let i=16;i<64;i++){const a=w[i-15],c=w[i-2];w[i]=(rr(a,7)^rr(a,18)^(a>>>3))+w[i-16]+(rr(c,17)^rr(c,19)^(c>>>10))+w[i-7]}let [a,c,d,e,f,g,j,l]=h;for(let i=0;i<64;i++){const t1=l+(rr(f,6)^rr(f,11)^rr(f,25))+((f&g)^(~f&j))+k[i]+w[i],t2=(rr(a,2)^rr(a,13)^rr(a,22))+((a&c)^(a&d)^(c&d));l=j;j=g;g=f;f=(e+t1)>>>0;e=d;d=c;c=a;a=(t1+t2)>>>0}for(const [i,v]of [a,c,d,e,f,g,j,l].entries())h[i]+=v}const out=new Uint8Array(32),ov=new DataView(out.buffer);h.forEach((v,i)=>ov.setUint32(i*4,v));return out}
 
 export class NodeConnection{
  // Credit includes a nonzero request descriptor and conservative encoded-frame
@@ -79,7 +76,7 @@ export class NodeConnection{
  }
  connect(){
   if(this.stopped)return;clearTimeout(this.reconnect);if(this.ws)this.disconnected(this.ws);clearTimeout(this.reconnect);
-  const ws=this.ws=new WebSocket(`ws://${location.host}/api/ws`,['stqr.v2',`csrf.${this.csrf}`]);ws.binaryType='arraybuffer';
+  const ws=this.ws=new WebSocket(`ws://${location.host}/api/ws`,['stqr.v3',`csrf.${this.csrf}`]);ws.binaryType='arraybuffer';
   ws.onopen=()=>{if(this.ws!==ws||this.stopped)return;this.retry=500;this.onState(true);this.onOpen?.();this.flush()};
   ws.onmessage=e=>{if(this.ws!==ws||this.stopped)return;try{this.receive(e.data)}catch(err){console.error(err);this.disconnected(ws);this.onProtocolError?.(err)}};
   ws.onerror=()=>{};ws.onclose=()=>this.disconnected(ws);
@@ -104,7 +101,7 @@ export class NodeConnection{
  }
  receive(buffer){const r=new Reader(buffer);if(r.u8()!==1)throw Error('Unbekannte STQR-Version');const kind=r.u8(),op=r.u16(),id=r.id(),body=r.take(r.b.length-r.at);if(kind===2){const p=this.pending.get(id);if(!p)return;if(p.sent===false)throw Error('Antwort auf ungesendete Operation');this.pending.delete(id);if(p.credit)this.releaseCredit(p.credit);try{if(op!==p.op)throw Error('Antwort-Opcode stimmt nicht');p.resolve(decodeResponse(p.resultOpcode??op,body))}catch(e){e.operationID=id;p.reject(e)}return}if(kind!==3)throw Error('Unerwarteter Nachrichtentyp');if(op===OP.NODE_VERSIONS){const v=new Reader(body);const statuses=JSON.parse(v.text());v.done();this.onVersions?.(statuses)}else if(op===OP.STATS_SNAPSHOT)this.statsPart(body);else if(op===OP.EVENT){const e=new Reader(body);const cause=e.id(),status=Number(e.v()),message=e.text();e.done();this.onEvent?.({cause,status,message})}}
  statsPart(body){
-  const r=new Reader(body),subscription=r.id(),source=r.id(),boot=r.id(),seq=r.u64(),index=r.u32(),count=r.u32(),digest=r.take(32),data=r.blob();r.done();
+  const r=new Reader(body),subscription=r.id(),source=r.id(),boot=r.id(),seq=r.u64(),index=r.u32(),count=r.u32(),data=r.blob();r.done();
   if(subscription!==this.sub)return;
   const zero='0'.repeat(32);
   if(source===zero||boot===zero||seq===0n||count<1||count>64||index>=count||data.length===0||data.length>1<<20)throw Error('Ungültiges Statistikfragment');
@@ -112,9 +109,9 @@ export class NodeConnection{
   if(entry&&entry.boot===boot&&seq<entry.seq)return;
   if(!entry||entry.boot!==boot||seq>entry.seq){
    if(!entry&&this.parts.size>=10000)throw Error('Zu viele Statistikquellen');
-   entry={boot,seq,count,digest,parts:new Array(count),received:0,bytes:0,complete:false};this.parts.set(source,entry);
+   entry={boot,seq,count,parts:new Array(count),received:0,bytes:0,complete:false};this.parts.set(source,entry);
   }
-  if(entry.count!==count||entry.digest.some((v,i)=>v!==digest[i]))throw Error('Widersprüchliche Statistikfragmente');
+  if(entry.count!==count)throw Error('Widersprüchliche Statistikfragmente');
   if(entry.complete)return;
   const prior=entry.parts[index];
   if(prior){if(prior.length!==data.length||prior.some((v,i)=>v!==data[i]))throw Error('Widersprüchliches Statistikfragment');return}
@@ -123,7 +120,6 @@ export class NodeConnection{
   entry.parts[index]=data.slice();entry.received++;entry.bytes+=data.length;
   if(entry.received!==count)return;
   const joined=new Uint8Array(entry.bytes);let at=0;for(const p of entry.parts){joined.set(p,at);at+=p.length}
-  if(sha256(joined).some((b,i)=>b!==digest[i]))throw Error('Statistik-Digest stimmt nicht');
   const snapshot=decodeStats(joined);
   if(snapshot.node!==source||snapshot.boot!==boot||snapshot.sequence!==seq)throw Error('Statistikquelle stimmt nicht');
   entry.parts=[];entry.bytes=0;entry.complete=true;this.onStats(snapshot);

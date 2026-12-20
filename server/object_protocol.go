@@ -10,7 +10,7 @@ import (
 	"syscall"
 
 	"github.com/launix-de/stqr-storage/client"
-	"github.com/launix-de/stqr-storage/internal/transfer"
+
 	"github.com/launix-de/stqr-storage/volume"
 )
 
@@ -41,7 +41,6 @@ func objectStatus(err error) int {
 }
 func encodeObjectInfo(e *client.Encoder, info volume.Info, runtime client.ID) {
 	e.U64(info.Length)
-	e.Bool(false)
 	e.U32(0)
 	e.ID(runtime)
 	e.U16(volume.FormatVersion)
@@ -70,10 +69,8 @@ type objectMutation struct {
 	offset, length uint64
 	options        volume.Options
 	expected       []byte
-	digest         [32]byte
 	inline         []byte
 	stream         bool
-	trailerDigest  bool
 	accepted       bool
 }
 
@@ -285,8 +282,7 @@ func (s *Server) executeObjects(m client.Message, ws *wsSession, p principal) ([
 		}
 		if n <= inlineObjectDownload {
 			snapshot := objectDownload{memory: make([]byte, objectDownloadHeader, int(n)+objectDownloadHeader)}
-			hash := transfer.New(ws != nil && ws.rawTransfer.Load())
-			copied, copyErr := read.WriteTo(bucketContextWriter{ctx: ctx, w: transfer.Writer(&snapshot, hash)})
+			copied, copyErr := read.WriteTo(bucketContextWriter{ctx: ctx, w: &snapshot})
 			if copyErr != nil {
 				return nil, 0, copyErr
 			}
@@ -294,18 +290,16 @@ func (s *Server) executeObjects(m client.Message, ws *wsSession, p principal) ([
 			op.bucket.recordRangeTraffic(p, op.object, uint64(copied), 0)
 			e.U8(0)
 			e.U64(n)
-			digest := transfer.Finish(hash)
-			e.B = append(e.B, digest[:]...)
 			e.V(n)
 			e.B = snapshot.inline(e.B)
 		} else {
-			digest, sendErr := ws.sendPinnedObjectStream(ctx, m.ID, read)
+			sendErr := ws.sendPinnedObjectStream(ctx, m.ID, read)
 			if sendErr != nil {
 				return nil, 0, sendErr
 			}
 			op.bucket.recordTraffic(p, n, 0)
 			op.bucket.recordRangeTraffic(p, op.object, n, 0)
-			encodeObjectTransfer(&e, ws.streamTransferMode(), n, digest, nil)
+			encodeObjectTransfer(&e, 1, n, nil)
 		}
 		status := 200
 		if m.Opcode == 0x0101 {
@@ -330,16 +324,9 @@ func (s *Server) executeObjects(m client.Message, ws *wsSession, p principal) ([
 		op.options = decodeObjectOptions(d, m.ID)
 		mode := d.U8()
 		op.length = d.U64()
-		op.trailerDigest = mode == 2
-		if !op.trailerDigest {
-			copy(op.digest[:], d.Take(32))
-		}
 		op.inline = d.Blob()
-		op.stream = mode == 1 || mode == 2
-		if mode == 2 && (ws == nil || !ws.digestTrailerCap.Load()) {
-			return nil, 0, fail(400, "digest trailer capability was not negotiated")
-		}
-		if d.Done() != nil || mode > 2 || op.length > math.MaxInt64 || op.length > math.MaxUint64-op.offset {
+		op.stream = mode == 1
+		if d.Done() != nil || mode > 1 || op.length > math.MaxInt64 || op.length > math.MaxUint64-op.offset {
 			return nil, 0, fail(400, "invalid mutation transfer")
 		}
 		if op.stream {
@@ -354,8 +341,8 @@ func (s *Server) executeObjects(m client.Message, ws *wsSession, p principal) ([
 			}
 			return nil, 0, errObjectStaged
 		}
-		if uint64(len(op.inline)) != op.length || transfer.Sum(op.inline, ws != nil && ws.rawTransfer.Load()) != op.digest {
-			return nil, 0, fail(400, "transfer length/digest mismatch")
+		if uint64(len(op.inline)) != op.length {
+			return nil, 0, fail(400, "transfer length mismatch")
 		}
 		return op.commit(ctx, p, bytes.NewReader(op.inline), runtime)
 	case 0x0105:
@@ -382,12 +369,9 @@ func (s *Server) executeObjects(m client.Message, ws *wsSession, p principal) ([
 	}
 	return op.commit(ctx, p, bytes.NewReader(op.inline), runtime)
 }
-func encodeObjectTransfer(e *client.Encoder, mode uint8, length uint64, digest [32]byte, data []byte) {
+func encodeObjectTransfer(e *client.Encoder, mode uint8, length uint64, data []byte) {
 	e.U8(mode)
 	e.U64(length)
-	if mode != 2 {
-		e.B = append(e.B, digest[:]...)
-	}
 	e.Blob(data)
 }
 func (op *objectMutation) commit(ctx context.Context, p principal, src io.Reader, runtime client.ID) ([]byte, int, error) {

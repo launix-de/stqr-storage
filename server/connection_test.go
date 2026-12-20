@@ -32,7 +32,7 @@ func dialTestSocket(t *testing.T, host, username, password, bucket string) (*web
 		r.Header.Set(client.BucketHeader, bucket)
 		r.Header.Set(client.FormatHeader, "fs")
 	}
-	d := websocket.Dialer{Subprotocols: []string{"stqr.v2"}}
+	d := websocket.Dialer{Subprotocols: []string{"stqr.v3"}}
 	return d.Dial("ws"+strings.TrimPrefix(host, "http")+"/api/ws", r.Header)
 }
 func TestConnectionChecksBucketGrantAtUpgrade(t *testing.T) {
