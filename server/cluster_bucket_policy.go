@@ -51,7 +51,7 @@ func (c *clusterController) finishBucketPolicies(ctx context.Context) {
 		if err != nil {
 			return
 		}
-		_, _, _ = c.change(ctx, nil, func() (*adminDraft, error) {
+		_, _, _ = c.changeScoped(ctx, nil, func() (*adminDraft, error) {
 			b, err := s.Bucket(bucket)
 			if err != nil {
 				return nil, err
@@ -102,7 +102,7 @@ func (c *clusterController) finishBucketPolicies(ctx context.Context) {
 			}
 			complete = true
 			return draft, nil
-		}, client.ID(bucket))
+		}, nil, nil, []client.ID{client.ID(bucket)})
 		return
 	}
 }

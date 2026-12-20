@@ -329,13 +329,22 @@ func (c *clusterController) patches(membership client.Membership, descriptions [
 // change runs with the local controller mutex held (Open is single threaded).
 // The builder is isolated; no live account/catalog mutation precedes COMMIT.
 func (c *clusterController) change(ctx context.Context, next *client.Membership, build func() (*adminDraft, error), frozen ...client.ID) ([]byte, int, error) {
-	return c.changeWithShutdown(ctx, next, build, nil, frozen...)
+	return c.changeScoped(ctx, next, build, nil, nil, nil, frozen...)
 }
 
 func (c *clusterController) changeWithShutdown(ctx context.Context, next *client.Membership, build func() (*adminDraft, error), stop *clusterShutdown, frozen ...client.ID) ([]byte, int, error) {
-	return c.changeWithExclusion(ctx, next, build, stop, nil, frozen...)
+	return c.changeScoped(ctx, next, build, stop, nil, nil, frozen...)
 }
-func (c *clusterController) changeWithExclusion(ctx context.Context, next *client.Membership, build func() (*adminDraft, error), stop *clusterShutdown, exclusion *controlExclusion, frozen ...client.ID) ([]byte, int, error) {
+func (c *clusterController) changeWithExclusion(ctx context.Context, next *client.Membership, build func() (*adminDraft, error), stop *clusterShutdown, exclusion *controlExclusion) ([]byte, int, error) {
+	return c.changeScoped(ctx, next, build, stop, exclusion, nil)
+}
+
+// A placement edit conflicts with another planner for the same bucket.
+// Only quota or COW changes require a stable usage or inheritance cut.
+func (s *Server) blocksPlacement(claim controlClaim, id client.ID) bool {
+	return hasControlNode(claim.Placement, id) || s.quotaClaimFreezesBucket(claim, id)
+}
+func (c *clusterController) changeScoped(ctx context.Context, next *client.Membership, build func() (*adminDraft, error), stop *clusterShutdown, exclusion *controlExclusion, placement []client.ID, frozen ...client.ID) ([]byte, int, error) {
 	l := c.coordinator.ledger
 	l.mu.Lock()
 	base := cloneControlBase(l.current)
@@ -419,7 +428,8 @@ func (c *clusterController) changeWithExclusion(ctx context.Context, next *clien
 	}
 	sort.Slice(required, func(i, j int) bool { return bytes.Compare(required[i][:], required[j][:]) < 0 })
 	sort.Slice(frozen, func(i, j int) bool { return bytes.Compare(frozen[i][:], frozen[j][:]) < 0 })
-	claim, err := c.coordinator.beginWithExclusion(ctx, kind, required, exclusion, frozen...)
+	sort.Slice(placement, func(i, j int) bool { return bytes.Compare(placement[i][:], placement[j][:]) < 0 })
+	claim, err := c.coordinator.beginScoped(ctx, kind, required, exclusion, placement, frozen...)
 	if err != nil {
 		if exclusion != nil && claim.Exclusion != nil {
 			// No scope reconciliation has started yet. Close partial force
@@ -781,13 +791,35 @@ func (s *Server) executeGlobalAdmin(m client.Message, actor principal) ([]byte, 
 			}
 		}
 	}
-	return c.change(s.ctx, nil, func() (*adminDraft, error) {
+	var placement []client.ID
+	affected := frozen
+	if m.Opcode == client.BucketSetPolicy || m.Opcode == bucketSetPlacementGroup || m.Opcode == placementGroupSet {
+		frozen = nil
+		for _, id := range affected {
+			b, err := s.Bucket(volume.ID(id))
+			if err != nil {
+				return nil, 0, err
+			}
+			d := b.storageDescription()
+			metadata := quotaPolicy(d).Limits.Unlimited && len(d.ClonePeers) == 0 && !s.requiresUserQuotaLogicalHandoff(d)
+			if m.Opcode == client.BucketSetPolicy {
+				_, _, state, next := decodeBucketPolicy(&client.Decoder{B: m.Body})
+				metadata = metadata && next.Limits == d.Policy.Limits && state == d.State
+			}
+			if metadata {
+				placement = append(placement, id)
+			} else {
+				frozen = append(frozen, id)
+			}
+		}
+	}
+	return c.changeScoped(s.ctx, nil, func() (*adminDraft, error) {
 		draft, err := s.prepareAdminDraft(m, actor)
 		if err != nil {
 			return nil, err
 		}
 		if m.Opcode == client.BucketSetPolicy || m.Opcode == bucketSetPlacementGroup || m.Opcode == placementGroupSet {
-			for _, id := range frozen {
+			for _, id := range affected {
 				original, err := s.Bucket(volume.ID(id))
 				if err != nil {
 					draft.close()
@@ -805,5 +837,5 @@ func (s *Server) executeGlobalAdmin(m client.Message, actor principal) ([]byte, 
 			}
 		}
 		return draft, nil
-	}, frozen...)
+	}, nil, nil, placement, frozen...)
 }

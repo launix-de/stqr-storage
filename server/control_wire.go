@@ -42,6 +42,12 @@ func marshalControlClaim(c controlClaim) ([]byte, error) {
 	if len(c.FrozenBuckets) > 0 {
 		schema = 2
 	}
+	if len(c.Placement) > 0 {
+		if c.Exclusion != nil {
+			return nil, client.ErrProtocol
+		}
+		schema = 8
+	}
 	if c.Exclusion != nil {
 		schema = 3
 		if c.Exclusion.ExpectedMembership != 0 {
@@ -75,6 +81,12 @@ func marshalControlClaim(c controlClaim) ([]byte, error) {
 			e.ID(id)
 		}
 	}
+	if schema == 8 {
+		e.V(uint64(len(c.Placement)))
+		for _, id := range c.Placement {
+			e.ID(id)
+		}
+	}
 	if c.Exclusion != nil {
 		encodeControlExclusion(&e, c.Exclusion)
 	}
@@ -93,6 +105,9 @@ func decodeControlClaim(body []byte) (controlClaim, error) {
 			return controlClaim{}, client.ErrProtocol
 		}
 		c, err := decodeControlClaim(wire)
+		if len(c.Placement) > 0 {
+			return controlClaim{}, client.ErrProtocol
+		}
 		c.GlobalBarrier = true
 		return c, err
 	}
@@ -113,18 +128,21 @@ func decodeControlClaim(body []byte) (controlClaim, error) {
 			return controlClaim{}, client.ErrProtocol
 		}
 	}
-	if schema >= 2 {
+	for i, ids := range []*[]client.ID{&c.FrozenBuckets, &c.Placement} {
+		if schema < 2 || i == 1 && schema != 8 {
+			break
+		}
 		n := d.Count(client.MaxMessage / 16)
-		if schema == 2 && n == 0 || n > len(d.B)/16 {
+		if (schema == 2 || i == 1) && n == 0 || n > len(d.B)/16 {
 			return controlClaim{}, client.ErrProtocol
 		}
 		if n > 0 {
-			c.FrozenBuckets = make([]client.ID, n)
+			*ids = make([]client.ID, n)
 		}
-		for i := range c.FrozenBuckets {
-			c.FrozenBuckets[i] = d.ID()
-			id := c.FrozenBuckets[i]
-			if id == (client.ID{}) || id == client.ID(systemBucket) || i > 0 && bytes.Compare(c.FrozenBuckets[i-1][:], id[:]) >= 0 {
+		for i := range *ids {
+			(*ids)[i] = d.ID()
+			id := (*ids)[i]
+			if id == (client.ID{}) || id == client.ID(systemBucket) || i > 0 && bytes.Compare((*ids)[i-1][:], id[:]) >= 0 {
 				return controlClaim{}, client.ErrProtocol
 			}
 		}
@@ -180,7 +198,7 @@ func decodeControlClaim(body []byte) (controlClaim, error) {
 			return controlClaim{}, client.ErrProtocol
 		}
 	}
-	if (schema < controlWireSchema || schema > 6) || err != nil || d.Done() != nil || len(body) > client.MaxMessage-20 || membership.ControlSequence != 0 || membership.MapRevision != 0 || membership.Generation != 1 || c.Base.Membership.Epoch == 0 || c.Round.Membership != c.Base.Membership.Epoch || c.Round.Generation != c.Base.Generation || c.Round.Initiator == (client.ID{}) || c.Round.Attempt == 0 {
+	if (schema < controlWireSchema || schema > 6 && schema != 8) || err != nil || d.Done() != nil || len(body) > client.MaxMessage-20 || membership.ControlSequence != 0 || membership.MapRevision != 0 || membership.Generation != 1 || c.Base.Membership.Epoch == 0 || c.Round.Membership != c.Base.Membership.Epoch || c.Round.Generation != c.Base.Generation || c.Round.Initiator == (client.ID{}) || c.Round.Attempt == 0 {
 		return controlClaim{}, client.ErrProtocol
 	}
 	return c, nil
