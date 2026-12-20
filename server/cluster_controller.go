@@ -405,7 +405,8 @@ func (c *clusterController) changeScoped(ctx context.Context, next *client.Membe
 	for _, d := range descriptions {
 		if !d.DeletionComplete && (!quotaPolicy(d).Limits.Unlimited || quotaPolicy(d).Limits.Guaranteed != 0) {
 			id, _ := bucketID(d.ID)
-			if (findQuota(c.server.currentSystem.Load(), client.ID(id)) == nil || d.Policy.PlacementGroup == "" && (quotaPolicy(d).Limits.Guaranteed != 0 || quotaPolicy(d).Limits.Accounting == "physical")) && !hasControlNode(frozen, client.ID(id)) {
+			checkpoint := len(placement) == 0 && d.Policy.PlacementGroup == "" && (quotaPolicy(d).Limits.Guaranteed != 0 || quotaPolicy(d).Limits.Accounting == "physical")
+			if (findQuota(view, client.ID(id)) == nil || checkpoint) && !hasControlNode(frozen, client.ID(id)) {
 				frozen = append(frozen, client.ID(id))
 			}
 		}

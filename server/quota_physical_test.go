@@ -838,3 +838,22 @@ func TestDaemonRAMGuaranteeProtectsOnlyRAMPool(t *testing.T) {
 		}
 	}
 }
+
+func TestControlPlacementLeavesUnrelatedQuotaLive(t *testing.T) {
+	n, _ := startAutomaticDaemonPair(t, false)
+	s := n.node
+	addTestVolume(t, s, "unrelated", "hdd", 8<<20)
+	b := createQuotaBucket(t, s, "physical", "physical", 0, 128<<10)
+	other, _ := createProtocolBucket(t, s, "moving")
+	ctx := context.Background()
+	_, _, err := s.controller.changeScoped(ctx, nil, func() (*adminDraft, error) {
+		if s.bucketFrozen(b.ID()) || s.quotaControlBusy(client.ID(b.ID())) {
+			return nil, errors.New("unrelated placement stopped physical quota writes")
+		}
+		_, err := b.Put(ctx, quotaPrincipal(t, s), volume.ObjectID{1}, []byte("live"), parallelOpts())
+		return nil, err
+	}, nil, nil, []client.ID{client.ID(other.ID())})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
