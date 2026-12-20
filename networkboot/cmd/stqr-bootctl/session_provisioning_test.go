@@ -171,6 +171,7 @@ func TestSessionProvisioningWarmupCancellationKeepsOnlyUncertainResources(t *tes
 			target, _ := url.Parse(cfg.URI)
 			proxy := httputil.NewSingleHostReverseProxy(target)
 			attemptCtx, stop := context.WithCancel(ctx)
+			defer stop()
 			var warming atomic.Int32
 			host := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Method == http.MethodPost && r.URL.Path == "/api/message" {
@@ -184,10 +185,12 @@ func TestSessionProvisioningWarmupCancellationKeepsOnlyUncertainResources(t *tes
 						var body []byte
 						if blockedOpcode == client.StatsGet {
 							status = 200
-							body = client.EncodeStats(client.StatsSnapshot{NodeState: 2})
+							body = client.EncodeStats(client.StatsSnapshot{Schema: 1, Node: client.ID{1}, BootID: client.ID{2}, Sequence: 1, NodeState: 2})
 						}
 						w.Write(client.EncodeMessage(client.Message{Kind: client.Response, Opcode: m.Opcode, ID: m.ID, Body: client.ResponseBody(status, body, "storage accounting and recovery are warming up; retry later")}))
-						stop()
+						if blockedOpcode != client.StatsGet {
+							stop()
+						}
 						return
 					}
 				}
@@ -201,6 +204,9 @@ func TestSessionProvisioningWarmupCancellationKeepsOnlyUncertainResources(t *tes
 				t.Fatal("expected cancellation on warmup rejection", err, warming.Load())
 			}
 			if blockedOpcode == client.StatsGet {
+				if !errors.Is(err, errStorageUnavailable) {
+					t.Fatal("expected temporary unavailability before provisioning", err)
+				}
 				if _, err = os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 					t.Fatal("readiness wait created a disposable session record", err)
 				}

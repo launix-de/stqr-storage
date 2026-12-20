@@ -329,6 +329,10 @@ Dependencies:
                         token=sessions.allocate(mac,self.client_address[0],root_bucket, release=version)
                         self.reply(boot_script(sessions.boot_version(token),token))
                     except (RuntimeError,subprocess.CalledProcessError) as error:
+                        if isinstance(error, subprocess.CalledProcessError) and error.returncode == os.EX_TEMPFAIL:
+                            # Return to boot.ipxe's retry loop without nesting chain calls.
+                            self.reply(b'#!ipxe\necho Waiting for STQR storage...\nexit 1\n')
+                            return
                         print(f'Boot allocation failed: {error}',flush=True);self.send_error(503)
                 elif url.path.startswith('/claim/') and not url.query:
                     item = None

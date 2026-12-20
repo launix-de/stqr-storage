@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 
 	"github.com/launix-de/stqr-storage/client"
@@ -126,5 +127,38 @@ func TestUserHomeRejectsForeignBucketEvenWithSuccessfulLookup(t *testing.T) {
 	defer host.Close()
 	if _, err := userHome(context.Background(), config{URI: host.URL, Username: "alice", Password: "password"}, "alice", true); !homeStatus(err, 403) {
 		t.Fatal("foreign bucket accepted", err)
+	}
+}
+
+func TestHomeLookupRetriesOnlyTemporaryStorageFailure(t *testing.T) {
+	var calls atomic.Int32
+	host := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if testChallenge(t, w, r, "alice", "password") {
+			return
+		}
+		if r.URL.Path != "/api/bucket-connect" {
+			t.Error("unexpected operation", r.URL.Path)
+		}
+		switch calls.Add(1) {
+		case 1:
+			w.WriteHeader(503)
+		case 2:
+			w.Write([]byte(`{"bucket":"01000000000000000000000000000000"}`))
+		case 3:
+			w.WriteHeader(403)
+		default:
+			w.WriteHeader(503)
+		}
+	}))
+	defer host.Close()
+	cfg := config{URI: host.URL, Username: "alice", Password: "password"}
+	if _, err := inspectHome(context.Background(), cfg, "alice-home"); err != nil || calls.Load() != 2 {
+		t.Fatal("temporary error did not recover", err)
+	}
+	if _, err := inspectHome(context.Background(), cfg, "alice-home"); !homeStatus(err, 403) || calls.Load() != 3 {
+		t.Fatal("permission denial retried", err)
+	}
+	if _, err := inspectHome(context.Background(), cfg, "alice-home"); !errors.Is(err, errStorageUnavailable) || calls.Load() != 7 {
+		t.Fatal("persistent outage not reported", err)
 	}
 }

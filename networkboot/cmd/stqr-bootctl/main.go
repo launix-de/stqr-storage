@@ -756,8 +756,8 @@ native boot helpers. See networkboot/README.md for the complete workflow.
 }
 func main() {
 	if err := run(); err != nil {
-		if errors.Is(err, errSessionActive) {
-			os.Exit(75) // Expected active-session deferral; no credentials or repeated stderr.
+		if errors.Is(err, errStorageUnavailable) || errors.Is(err, errSessionActive) {
+			os.Exit(75) // Temporary deferral; no credentials or repeated stderr.
 		}
 		if errors.Is(err, flag.ErrHelp) {
 			return

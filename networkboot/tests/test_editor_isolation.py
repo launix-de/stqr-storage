@@ -32,7 +32,7 @@ class EditorIsolation(unittest.TestCase):
             addresses, handlers, failures = [], {}, []
             real_server = script.http.server.ThreadingHTTPServer
             sessions = Mock()
-            sessions.allocate.return_value = 'ab' * 32
+            sessions.allocate.side_effect = [script.subprocess.CalledProcessError(75, 'stqr-bootctl'), 'ab' * 32]
             sessions.boot_version.return_value = 'cd' * 32
             def listener(address, handler):
                 server = real_server(address, handler)
@@ -56,6 +56,12 @@ class EditorIsolation(unittest.TestCase):
                     self.assertEqual(addresses[0][0], '127.0.0.1')
                     port = addresses[0][1]
                     self.assertEqual(json.loads(ready.read_text())['url'], f'http://10.0.2.2:{port}/boot.ipxe')
+                    with urllib.request.urlopen(f'http://127.0.0.1:{port}/session.ipxe?mac=001122334455', timeout=2) as response:
+                        waiting = response.read().decode()
+                    self.assertTrue(waiting.startswith('#!ipxe'))
+                    self.assertIn('exit 1', waiting)
+                    self.assertNotIn('stqr.session=', waiting)
+                    sessions.boot_version.assert_not_called()
                     with urllib.request.urlopen(f'http://127.0.0.1:{port}/session.ipxe?mac=001122334455', timeout=2) as response:
                         body = response.read().decode()
                     self.assertIn(f'http://10.0.2.2:{port}/releases/', body)

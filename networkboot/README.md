@@ -715,6 +715,8 @@ existing published release remain available.
 | `required control participant is offline`, maintenance unavailable, or an operation waiting for a peer | Restore connectivity to every admitted cluster member. Retry `prepare-system ubuntu` after the cluster is stable. |
 | Missing headers or `mkinitramfs` | Use `edit-image ubuntu` to install the target kernel's headers and `initramfs-tools-core`, then shut the VM down. |
 | Image format/manifest mismatch | The named bucket must be the FS image itself and contain a self-referencing boot manifest. Migrate existing split BD/root images before using these tools. |
+| iPXE displays `Waiting for STQR storage...` | The gateway retries every two seconds before allocating a boot session. Check the configured node for recovery or maintenance. |
+| PAM reports temporary home storage unavailability | The home lookup received HTTP 503 after three retries. Retry login when the node in `/etc/security/stqr-home.json` is ready. |
 | iPXE download fails or `test-boot` keeps waiting | Check the gateway terminal/service journal for `PXE ready`, its selected address and HTTP port. Verify client routing/firewall access. |
 | Physical firmware never finds the boot offer | Check NIC PXE settings, broadcast/VLAN layout, standalone loader files, competing PXE services and Proxy-DHCP/TFTP traffic. A QEMU HTTP-only success does not test these. |
 | STQR login works but the desktop/home does not | Check the user quota, owned `username-home` bucket, client-reachable URI and actual service's PAM ordering. Inspect the PAM/helper errors if a home mount fails. |

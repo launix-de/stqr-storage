@@ -96,6 +96,9 @@ func newImageSession(ctx context.Context, c config, lowerName, imageName string,
 	} else if imageName == "" || len(imageName)+33 > 255 {
 		return s, errors.New("invalid image name for session upper")
 	}
+	if err = checkImageSessionReady(ctx, c); err != nil {
+		return s, err
+	}
 	s.Lower, err = parseBootID(lowerName)
 	if err != nil {
 		s.Lower, err = resolve(ctx, c, lowerName)
@@ -110,9 +113,6 @@ func newImageSession(ctx context.Context, c config, lowerName, imageName string,
 	defer lower.Close()
 	if _, err = client.OpenFilesystem(ctx, lower, client.FSOptions{ReadOnly: true}); err != nil {
 		return s, fmt.Errorf("read published rootfs %s: %w", s.Lower, err)
-	}
-	if err = waitImageSessionReady(ctx, c); err != nil {
-		return s, err
 	}
 	s.User = client.NewRequestID()
 	s.Upper = client.NewRequestID()

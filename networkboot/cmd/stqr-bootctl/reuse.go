@@ -71,6 +71,9 @@ func reuseImageSession(ctx context.Context, c config, lowerName, image, mac stri
 		return s, err
 	}
 	s.URI, s.Mode, s.Username = c.URI, "reuse", "boot-"+s.User.String()
+	if err = checkImageSessionReady(ctx, c); err != nil {
+		return s, err
+	}
 	s.Lower, err = parseBootID(lowerName)
 	if err != nil {
 		s.Lower, err = resolve(ctx, c, lowerName)
@@ -87,9 +90,6 @@ func reuseImageSession(ctx context.Context, c config, lowerName, image, mac stri
 	}
 	defer lower.Close()
 	if _, err = client.OpenFilesystem(ctx, lower, client.FSOptions{ReadOnly: true}); err != nil {
-		return s, err
-	}
-	if err = waitImageSessionReady(ctx, c); err != nil {
 		return s, err
 	}
 

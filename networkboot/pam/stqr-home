@@ -523,8 +523,13 @@ installed stqr-bootctl and mount.kstqr helpers and a reachable STQR node.
         fd = os.open(cfg, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, 'w') as f:
             json.dump({'uri': uri, 'username': args.username, 'password': password}, f)
-        result = subprocess.run([str(ctl), '--config', str(cfg), *options, 'user-home', args.username],
-                                check=True, capture_output=True, text=True)
+        try:
+            result = subprocess.run([str(ctl), '--config', str(cfg), *options, 'user-home', args.username],
+                                    check=True, capture_output=True, text=True)
+        except subprocess.CalledProcessError as error:
+            if error.returncode == os.EX_TEMPFAIL:
+                return os.EX_TEMPFAIL
+            raise
         info = json.loads(result.stdout)
         if info.get('name') != args.username or not re.fullmatch('[0-9a-f]{32}', info.get('id', '')) or not re.fullmatch('[0-9a-f]{32}', info.get('bucket', '')):
             raise RuntimeError('invalid authenticated home identity')

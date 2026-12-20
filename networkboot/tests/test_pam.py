@@ -16,7 +16,7 @@ class PAM(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix='stqr-pam-test-') as tmp:
             d = Path(tmp)
             helper = d / 'helper'
-            helper.write_text('#!/bin/sh\n[ "$2" = -- ] || exit 1\n[ "$3" = local-user ] && exit 77\n[ "$3" = test-user ] || exit 1\nread -r secret || :\ncase "$1" in check|open) [ "$secret" = test-password ] || exit 1;; esac\nprintf "%s\\n" "$1" >> "' + str(d / 'actions') + '"\n')
+            helper.write_text('#!/bin/sh\n[ "$2" = -- ] || exit 1\n[ "$3" = unavailable ] && exit 75\n[ "$3" = local-user ] && exit 77\n[ "$3" = test-user ] || exit 1\nread -r secret || :\ncase "$1" in check|open) [ "$secret" = test-password ] || exit 1;; esac\nprintf "%s\\n" "$1" >> "' + str(d / 'actions') + '"\n')
             helper.chmod(0o700)
             module = d / 'pam_stqr.so'
             subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-fPIC', '-shared',
@@ -40,12 +40,15 @@ int main(int argc,char **argv){
  /* sudo authenticates its invoking user, then switches PAM_USER for session. */
  if(!e&&argc==5)e=pam_set_item(p,PAM_USER,"root");
  if(!e)e=pam_open_session(p,0);if(!e)e=pam_close_session(p,0);
- pam_end(p,e);return e?1:0;
+ pam_end(p,e);
+ if(argc==4&&!strcmp(argv[3],"unavailable"))return e==PAM_AUTHINFO_UNAVAIL?0:1;
+ return e?1:0;
 }
 ''')
             exe = d / 'test'
             subprocess.run(['cc', *cflags, '-o', str(exe), str(harness), '-l:libpam.so.0'], check=True)
             self.assertEqual(subprocess.run([str(exe), str(d), 'test-password']).returncode, 0)
+            self.assertEqual(subprocess.run([str(exe), str(d), 'test-password', 'unavailable']).returncode, 0)
             self.assertEqual((d / 'actions').read_text().splitlines(), ['check', 'open', 'close'])
             self.assertNotEqual(subprocess.run([str(exe), str(d), 'wrong-password']).returncode, 0)
             self.assertNotEqual(subprocess.run([str(exe), str(d), 'test-password', '--help']).returncode, 0)

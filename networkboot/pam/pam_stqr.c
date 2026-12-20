@@ -7,6 +7,7 @@
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sysexits.h>
 #include <sys/random.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -84,6 +85,8 @@ static int invoke(const char *action, const char *user, const struct state *s) {
     if (errno != EINTR)
       return PAM_SYSTEM_ERR;
   }
+  if (WIFEXITED(status) && WEXITSTATUS(status) == EX_TEMPFAIL)
+    return !strcmp(action, "check") ? PAM_AUTHINFO_UNAVAIL : PAM_SESSION_ERR;
   if (WIFEXITED(status) && !strcmp(action, "check") && WEXITSTATUS(status) == 77)
     return PAM_IGNORE;
   return WIFEXITED(status) && !WEXITSTATUS(status) ? PAM_SUCCESS : PAM_AUTH_ERR;
@@ -126,6 +129,8 @@ PAM_EXTERN int pam_sm_authenticate(pam_handle_t *p, int flags, int argc,
     s->session[n * 2 + 1] = "0123456789abcdef"[random[n] & 15];
   }
   r = invoke("check", user, s);
+  if (r == PAM_AUTHINFO_UNAVAIL && !(flags & PAM_SILENT))
+    pam_error(p, "STQR home storage temporarily unavailable. Please retry later.");
   if (r != PAM_SUCCESS) {
     cleanup(p, s, 0);
     return r;
