@@ -3,9 +3,10 @@ package client
 
 import (
 	"context"
-	"crypto/sha256"
 	"sync"
 	"time"
+
+	"github.com/launix-de/stqr-storage/internal/transfer"
 )
 
 // NewShareStore uses shared read grants for filesystem metadata. Older
@@ -154,7 +155,7 @@ func (h *ShareHandle) Release(ctx context.Context) error {
 					return err
 				}
 			}
-			sum := sha256.Sum256(data)
+			sum := transfer.Sum(data, s.source.capabilities&CapabilityRawTransfer != 0)
 			e.B = append(e.B, sum[:]...)
 			e.Blob(data)
 		}

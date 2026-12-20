@@ -8,6 +8,8 @@ import (
 	"runtime"
 	"sync"
 	"weak"
+
+	"github.com/launix-de/stqr-storage/internal/transfer"
 )
 
 var ErrSubscriptionResync = errors.New("client: subscription requires a fresh snapshot")
@@ -137,7 +139,7 @@ func (c *Client) subscribe(ctx context.Context, id ObjectID, opt SubscribeOption
 	}
 	if err == nil {
 		if mode == 0 {
-			if r.transfer != nil || uint64(len(data)) != total || sha256.Sum256(data) != digest {
+			if r.transfer != nil || uint64(len(data)) != total || transfer.Sum(data, r.source != nil && r.source.capabilities&CapabilityRawTransfer != 0) != digest {
 				err = ErrProtocol
 			} else {
 				dataCredit, err = reserveSDKMemory(cacheContext, subscriptionMemory, total+128, false)
@@ -518,7 +520,7 @@ func (c *Client) receiveSubscription(t *objectTransport, m Message) error {
 		}
 		return nil
 	}
-	u, err := DecodeObjectUpdate(m.Body)
+	u, err := decodeObjectUpdate(m.Body, t != nil && t.capabilities&CapabilityRawTransfer != 0)
 	if err != nil {
 		return err
 	}

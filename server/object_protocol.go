@@ -4,13 +4,13 @@ package server
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"errors"
 	"io"
 	"math"
 	"syscall"
 
 	"github.com/launix-de/stqr-storage/client"
+	"github.com/launix-de/stqr-storage/internal/transfer"
 	"github.com/launix-de/stqr-storage/volume"
 )
 
@@ -285,8 +285,8 @@ func (s *Server) executeObjects(m client.Message, ws *wsSession, p principal) ([
 		}
 		if n <= inlineObjectDownload {
 			snapshot := objectDownload{memory: make([]byte, objectDownloadHeader, int(n)+objectDownloadHeader)}
-			hash := sha256.New()
-			copied, copyErr := read.WriteTo(bucketContextWriter{ctx: ctx, w: io.MultiWriter(&snapshot, hash)})
+			hash := transfer.New(ws != nil && ws.rawTransfer.Load())
+			copied, copyErr := read.WriteTo(bucketContextWriter{ctx: ctx, w: transfer.Writer(&snapshot, hash)})
 			if copyErr != nil {
 				return nil, 0, copyErr
 			}
@@ -294,7 +294,8 @@ func (s *Server) executeObjects(m client.Message, ws *wsSession, p principal) ([
 			op.bucket.recordRangeTraffic(p, op.object, uint64(copied), 0)
 			e.U8(0)
 			e.U64(n)
-			e.B = append(e.B, hash.Sum(nil)...)
+			digest := transfer.Finish(hash)
+			e.B = append(e.B, digest[:]...)
 			e.V(n)
 			e.B = snapshot.inline(e.B)
 		} else {
@@ -353,7 +354,7 @@ func (s *Server) executeObjects(m client.Message, ws *wsSession, p principal) ([
 			}
 			return nil, 0, errObjectStaged
 		}
-		if uint64(len(op.inline)) != op.length || sha256.Sum256(op.inline) != op.digest {
+		if uint64(len(op.inline)) != op.length || transfer.Sum(op.inline, ws != nil && ws.rawTransfer.Load()) != op.digest {
 			return nil, 0, fail(400, "transfer length/digest mismatch")
 		}
 		return op.commit(ctx, p, bytes.NewReader(op.inline), runtime)

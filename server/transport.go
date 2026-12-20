@@ -50,6 +50,7 @@ type wsSession struct {
 	helloMu                sync.Mutex
 	helloDone              bool
 	helloCapabilities      uint64
+	rawTransfer            atomic.Bool
 	digestTrailerCap       atomic.Bool
 	acceptedStreamsCap     atomic.Bool
 	connectionFenceCap     atomic.Bool

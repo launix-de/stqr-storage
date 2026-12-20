@@ -7,7 +7,6 @@ import (
 	"github.com/launix-de/stqr-storage/internal/memorybudget"
 	"github.com/launix-de/stqr-storage/internal/stripelock"
 	"hash"
-	"hash/crc32"
 	"io"
 	"sort"
 	"sync"
@@ -26,7 +25,7 @@ const (
 
 // PayloadReservation owns disjoint final physical bytes before publication.
 // WriteAt/ReadAt offsets address the incoming payload, not the destination object.
-// Seal validates coverage and encodes/checksums off the metadata lock. Publish
+// Seal validates coverage and computes replay fingerprints off the metadata lock. Publish
 // rebases descriptors/index/receipts on the latest root. Abort never Syncs.
 // No operation guard or volume lock is retained while this owner is idle.
 type PayloadReservation struct {
@@ -40,7 +39,6 @@ type PayloadReservation struct {
 	bodyMode, bodySealed, prefixBound                bool
 	bodyLength, prefixLimit, bodyStart, payloadStart uint64
 	bodySpans                                        []dataSpan
-	bodyChecksum                                     allocation
 	composition                                      *PinnedRead
 
 	knownReplay bool
@@ -50,8 +48,6 @@ type PayloadReservation struct {
 	tailBase uint64
 
 	nativeLease *nativeReserveLease
-
-	checksumRegion allocation
 
 	budget            *memorybudget.Pool
 	credits           []*memorybudget.Credit
@@ -77,7 +73,6 @@ type PayloadReservation struct {
 	region                    allocation
 	written                   []allocation
 	spans                     []dataSpan
-	hash                      hash.Hash
 	sealed, closed, published bool
 	readEpoch                 uint64
 	priorReadsWaited          bool
@@ -238,13 +233,6 @@ func (v *Volume) BeginPayload(k Key, op PayloadOperation, offset, length uint64,
 			capacity = max(capacity, min(old.Spans[len(old.Spans)-1].Capacity*2, uint64(BlockSize)))
 		}
 		r.arenaCapacity = capacity
-	}
-	if length > BlockSize {
-		count := (length + BlockSize - 1) / BlockSize
-		if count > (^uint64(0)-capacity)/4 {
-			return nil, ErrRange
-		}
-		capacity += count * 4
 	}
 	if capacity > ^uint64(0)-(PageSize-1) {
 		return nil, ErrRange
@@ -460,8 +448,7 @@ func covered(ranges []allocation, offset, n uint64) bool {
 	return false
 }
 
-// Seal is idempotent and keeps no stripe or metadata mutex during payload I/O,
-// hashing or checksums. Payload stays in its final region.
+// Seal checks coverage without rereading the reserved bytes.
 func (r *PayloadReservation) Seal() (err error) {
 	if r == nil {
 		return ErrClosed
@@ -495,93 +482,37 @@ func (r *PayloadReservation) sealLocked() (err error) {
 	if !covered(r.written, 0, r.length) {
 		return io.ErrUnexpectedEOF
 	}
-	// A zero request ID cannot address a replica record or prepare one.
-	// Keep the full set of legacy fingerprints whenever replay is possible.
-	var h hash.Hash
-	if r.opts.RequestID != (ID{}) || r.op == PayloadAppend {
-		h = fingerprint(uint8(r.op), r.key, r.offset, r.length, r.opts, r.expected)
+	if r.inputMemory == nil && r.length > 0 {
+		r.spans = []dataSpan{{Length: r.length, Stored: r.length, Capacity: max(r.length, r.arenaCapacity), Location: r.rawStart()}}
 	}
-	if r.inputMemory != nil {
-		if h != nil {
-			h.Write(r.inputMemory)
-		}
-		r.hash = h
-		r.sealed = true
-		return nil
-	}
-	defer func() {
-		if err != nil {
-			r.failed = err
-		}
-	}()
-	// The payload token pins the allocation and mapping until publication
-	// or abort. Include private boundary pages in the same logical CRC block.
-	reader := reservedReadIO{VolumeIO: r.v.dev, r: r}
-	var scratch []byte
-	rawChecks := make([]uint32, 0, (r.length+BlockSize-1)/BlockSize)
-	for offset := uint64(0); offset < r.length; {
-		end := offset + min(r.length-offset, uint64(BlockSize))
-		var crc uint32
-		for offset < end {
-			at := r.rawStart() + offset
-			data, n, e := reader.borrowAt(at, int(end-offset))
-			if errors.Is(e, ErrUnsupported) {
-				if scratch == nil {
-					size := min(r.length, uint64(64<<10))
-					if r.budget != nil {
-						credit, ok := r.budget.TryReserve(nil, size)
-						if !ok {
-							return ErrWritebackPressure
-						}
-						defer credit.Release()
-					}
-					scratch = make([]byte, size)
-				}
-				n = min(len(scratch), int(end-offset))
-				data = scratch[:n]
-				e = r.readPhysical(data, at)
-			}
-			if e != nil {
-				return e
-			}
-			if n <= 0 || uint64(n) > end-offset {
-				return ErrCorrupt
-			}
-			if data == nil {
-				data = readViewZeros[:n]
-			}
-			if len(data) != n {
-				return ErrCorrupt
-			}
-			if h != nil {
-				h.Write(data)
-			}
-			crc = crc32.Update(crc, crcTable, data)
-			offset += uint64(n)
-		}
-		rawChecks = append(rawChecks, crc)
-	}
-	span := dataSpan{Length: r.length, Stored: r.length, Capacity: max(r.length, r.arenaCapacity), Location: r.rawStart()}
-	if len(rawChecks) == 1 {
-		span.CRC = rawChecks[0]
-	} else {
-		table := make([]byte, len(rawChecks)*4)
-		for i, crc := range rawChecks {
-			diskOrder.PutUint32(table[i*4:], crc)
-		}
-		off := r.rawStart() + max(r.length, r.arenaCapacity)
-		if err = r.writePhysical(table, off); err != nil {
-			return err
-		}
-		span.Checksums = off
-		r.checksumRegion = allocation{off, uint64(len(table)), true}
-	}
-	spans := []dataSpan{span}
-	r.hash = h
-	r.spans = spans
 	r.dropUnusedTail()
 	r.sealed = true
 	return nil
+}
+
+// fingerprintForReplay is called before metadata publication and only for
+// APPEND, prepared replicas or an actual replay. Ordinary PUTs skip this pass.
+func (r *PayloadReservation) fingerprintForReplay(h hash.Hash) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed || !r.sealed || r.failed != nil || r.bodyMode && !r.prefixBound {
+		return ErrPrecondition
+	}
+	if r.inputMemory != nil {
+		_, err := h.Write(r.inputMemory)
+		return err
+	}
+	if r.composition != nil {
+		r.composition.mu.Lock()
+		defer r.composition.mu.Unlock()
+		if r.composition.closed || !r.composition.Valid() {
+			return ErrPrecondition
+		}
+		return r.hashCompositionLocked(h)
+	}
+	shadow := &Volume{dev: &meteredIO{VolumeIO: reservedReadIO{VolumeIO: r.v.dev, r: r}}, limit: r.limit}
+	shadow.memoryBudget.Store(r.budget)
+	return shadow.hashObjectViews(h, &object{Info: Info{Length: r.length}, Spans: r.spans})
 }
 
 // WithPayloadReservation adopts a sealed reservation through the ordinary
@@ -641,9 +572,6 @@ func (r *PayloadReservation) finish(published bool) {
 		var ranges []allocation
 		for _, span := range r.spans {
 			ranges = append(ranges, allocation{span.Location, span.Stored, false})
-		}
-		if r.checksumRegion.n > 0 {
-			ranges = append(ranges, r.checksumRegion)
 		}
 		// Partial pages remain owned by r.head/r.tail for replication reads.
 		// Pinning their physical future address would make an accepted
@@ -717,7 +645,6 @@ func (r *PayloadReservation) releaseLocked() {
 		r.composition = nil
 	}
 	r.inputMemory = nil
-	r.hash = nil
 	r.scratch = nil
 }
 
@@ -776,11 +703,6 @@ func (t *transaction) adoptPayload(r *PayloadReservation, offset uint64) ([]data
 		t.sb.PayloadBytes += spans[i].Capacity
 	}
 	t.pending = append(t.pending, mergeAllocations(claims)...)
-	if r.checksumRegion.n > 0 {
-		t.pending = append(t.pending, r.checksumRegion)
-		t.sb.FreeBytes -= r.checksumRegion.n
-		t.sb.MetadataBytes += r.checksumRegion.n
-	}
 	if r.tail != nil {
 		if r.preparedTail == nil {
 			return nil, ErrBusy
@@ -813,9 +735,6 @@ func (t *transaction) adoptPayload(r *PayloadReservation, offset uint64) ([]data
 			if span.Location >= r.region.off && span.Location < r.region.off+r.region.n {
 				regions = append(regions, allocation{span.Location, span.Stored, false})
 			}
-		}
-		if r.checksumRegion.n > 0 {
-			regions = append(regions, r.checksumRegion)
 		}
 		var pages []allocation
 		for _, region := range regions {
@@ -884,7 +803,8 @@ func (r *PayloadReservation) dropUnusedTail() {
 				return true
 			}
 		}
-		return r.checksumRegion.n > 0 && r.checksumRegion.off < base+PageSize && base < r.checksumRegion.off+r.checksumRegion.n
+
+		return false
 	}
 	if r.tail != nil && !used(r.tailBase) {
 		r.tail = nil

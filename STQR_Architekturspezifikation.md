@@ -1063,7 +1063,7 @@ RecordHeader:
 Payload:
   bytes
 RecordTrailer:
-  payload_checksum
+  reserved_payload_checksum
   commit/record-validation marker
 ```
 
@@ -1114,7 +1114,7 @@ Dieser Disk-Pfad gilt für HDD/SSD. RAM verwendet atomare speicherinterne Veröf
 
 - Die Extent-Blockliste unterscheidet **DATA** und **ZERO**. Ein ZERO-Extent kodiert `(logical_start, logical_length)` ohne Nutzdatenbytes. GET/GET_RANGE erzeugt für diese Bereiche Nullbytes; logische Länge und logische Quota zählen den ganzen Bereich, physische Admission nur Extent-/Indexmetadaten. Gleichbedeutende ZERO-Nachbarn werden zusammengefasst.
 - PUT_RANGE über EOF und verlängerndes TRUNC erzeugen ZERO-Lücken, ohne diese physisch mit Nullen auszuschreiben. Ein späterer Teilwrite spaltet den ZERO-Extent in erhaltene NULL-Bereiche und DATA-Extents. Recovery/Migration erhält diese Semantik; große Löcher werden nicht zur Kopie als Nullbyte-Stream materialisiert.
-- DATA-Extents speichern rohe Nutzdaten mit logischem Offset, Länge, physischer Location und Prüfsumme. Ranged Writes ändern betroffene Seiten mit Redo-Sicherung. Der Objekt-Header und die Span-Datensätze behalten ihre bisherigen reservierten Bytes mit Wert null, damit vorhandene unverschlüsselte Volumes lesbar bleiben. Diese Bytes sind keine aktive Speicheroption.
+- DATA-Extents speichern rohe Nutzdaten mit logischem Offset, Länge, physischer Location ohne separate Nutzdatenprüfsumme. Ranged Writes ändern betroffene Seiten mit Redo-Sicherung. Der Objekt-Header und die Span-Datensätze behalten ihre bisherigen reservierten Bytes mit Wert null, damit vorhandene unverschlüsselte Volumes lesbar bleiben. Diese Bytes sind keine aktive Speicheroption.
 - Garantiereserven berücksichtigen Nutzdaten und Metadaten. Reale physische Nutzung misst gespeicherte Bytes einschließlich dieser Metadaten.
 
 ### 9.9 Konkreter Library-Stand: kompaktes Format 2
@@ -1599,7 +1599,7 @@ Statistik-Layouts sind exakt §7.1; insbesondere die verschachtelten IOStats-Fel
 
 CreditChange wird mit den vorhandenen CONTROL_PREPARE/READY/COMMIT/APPLIED-Nachrichten übermittelt. Alte Kontingentinhaber stoppen neue Reservationsvergaben für die betroffenen Credits, schließen bereits reservierte Mutationen ab und belegen ihren freigegebenen Rest vor der Umverteilung. Erst die neue credit_epoch aktiviert die assignments; alte Credits dürfen danach nicht weiter verbraucht werden. Die Kontrollentscheidung prüft verbleibende Bucket-Nutzung plus alle neuen logischen Wachstumskontingente gegen A; ein geänderter Plan benutzt denselben Übergabevertrag. Dadurch kann kein Kontingent zeitgleich bei altem und neuem Primary gültig sein.
 
-ObjectInfo.payload_digest darf fehlen, wenn kein vollständiger Digest ohne Gesamtobjekt-Scan verfügbar ist; Transfer-/Recordchecksummen bleiben zwingend. Ein 10-Byte-Append darf für einen vollständigen Objektdigest keinen O(n)-Scan auslösen.
+ObjectInfo.payload_digest darf fehlen, wenn kein vollständiger Digest ohne Gesamtobjekt-Scan verfügbar ist; Metadaten und Journal bleiben geschützt. Bei beidseitig ausgehandeltem Raw-Transfer entfällt die Transferprüfsumme. Ein 10-Byte-Append darf für einen vollständigen Objektdigest keinen O(n)-Scan auslösen.
 
 Round-/Snapshot-Digests sind SHA-256 über kanonische Bytes, ohne ihr eigenes Digest-Feld; bei Plan/Decision werden die übrigen Felder in Tabellenreihenfolge gehasht. Certificates sind nach Node-ID sortiert und enthalten genau einen Proof jedes erforderlichen Mitglieds. Das Modell schützt vor Crash/Netzfehlern, nicht vor bösartigen authentifizierten Cluster-Nodes; Proofs sind validierte Journalbelege aus gegenseitig authentifizierten Verbindungen, keine erfundene byzantinische Signaturgarantie.
 
@@ -2456,13 +2456,13 @@ Membership-Austritt beendet der Issuer erst seine laufenden Frontend-Aufträge.
 ### 16.2 Isolation
 
 - Bucket-spezifische Namespaces, Quotas, Backpressure und I/O-Scheduling verhindern, dass ein Kunde unbegrenzt den gesamten Cluster blockiert.
-- Objekt-Checksummen und optional AEAD-Verschlüsselung-at-Rest; wenn vorgesehen, Schlüsselmanagement getrennt vom Volume-Datenformat.
+- Optionale clientseitige AEAD-Verschlüsselung; wenn vorgesehen, Schlüsselmanagement getrennt vom Volume-Datenformat.
 - Der Admin kann Bucket-Policies verwalten, ohne die direkten Client-I/O-Pfade zu verändern.
 - Zentrale Storage-Einstellungen werden im PG-Editor verwaltet; Bucket-Ansichten zeigen die abgeleiteten Werte, PG-Zuordnung und den Umstellungsfortschritt. Eine Änderung muss alle referenzierenden Buckets erfassen.
 
 ### 16.3 Hardware-/Datenfehler
 
-- Checksummen pro Record/Segment; Scrubbing zur Erkennung stiller Korruption.
+- Prüfsummen für Metadaten und Journal. Stille Korruption externer Nutzdaten kann ohne zusätzliche Integritätsinformation unentdeckt bleiben.
 - Replikate/EC-Fragmente zum Reparieren verwenden; keine Reparatur aus unvalidierten Read-Caches.
 - Volume-Format und Recovery-Werkzeuge sind unabhängig von der Distribution verfügbar.
 - Disk full, Journal full, GC-Stall und failed flush müssen explizite Fehler liefern und dürfen nicht als `SUCCESS` interpretiert werden.
@@ -2938,7 +2938,7 @@ Die privaten COW-Bodies sind im v2-Codec wie folgt aufgebaut. `ObjectID` hat 32 
 
 Metadatenproben liefern eine Null-Transfer-ID ohne Extents und reservieren keinen Payload-Snapshot. Nur der öffentliche Readpfad darf eine vorhandene erforderliche Replica als Quelle wählen; die Sicherung vor Mutationen bleibt beim wirksamen Primary. `graphProof` bezeichnet die veröffentlichten Verbindungen, keine Inhaltsversion. Eine implizite Abwesenheit darf nur als expliziter Tombstone mit leerer Quelle materialisiert werden. GET_RANGE sichert höchstens die angefragten Bytes und den optionalen Bytevergleich (maximal zwei Bereiche); ein Write sichert stets die vollständige Präimage. Der optionale Range-Zusatz von COW_CAPTURE wird durch Opcode-Semantik 2 ausgehandelt. Die Auflösung ist rekursiv über Ketten und Verzweigungen, mit besuchten Buckets gegen Zyklen. Materialisierung direkter Nachbarn bewahrt deren gesamte transitiv abhängige Sicht; beim Entfernen eines Zwischen-Buckets bleiben die unterschiedlichen Nachbar-Sichten erhalten. Logische Quotas zählen geerbte Bytes genau einmal; die Clone-Veröffentlichung prüft endliche Zielquotas vorab. Ein verbundenes COW-Teilnetz ist auf 4096 Buckets begrenzt; weitere Clones werden vor der Veröffentlichung abgewiesen.
 
-Die Implementierung schreibt native Volumes im Format 6 und akzeptiert die bekannten Formate 2/3/4/5/6. Beim Öffnen wird ein älteres Volume transaktionsweise und in place auf Format 6 umgestellt; ein unterbrochenes Upgrade wird beim nächsten Öffnen fortgesetzt. Kleine Werte liegen unmittelbar im kompakten Objektrecord, einfache externe Werte verwenden einen verkürzten Descriptor. Dauerhafte APPEND-Retry-Belege liegen in einem separaten Baum; PUT, PUT_RANGE, CAS, TRUNC und DELETE legen keinen solchen Beleg an. Veraltete Inhaltszähler werden beim Lesen ignoriert. Unbekannte Formate werden ohne Neuformatierung abgewiesen; Downgrades bleiben unzulässig.
+Die Implementierung schreibt native Volumes im Format 7 und akzeptiert die bekannten Formate 2 bis 7. Beim Öffnen wird ein älteres Volume transaktionsweise und in place auf Format 7 umgestellt; ein unterbrochenes Upgrade wird beim nächsten Öffnen fortgesetzt. Kleine Werte liegen unmittelbar im kompakten Objektrecord, einfache externe Werte verwenden einen verkürzten Descriptor. Dauerhafte APPEND-Retry-Belege liegen in einem separaten Baum; PUT, PUT_RANGE, CAS, TRUNC und DELETE legen keinen solchen Beleg an. Veraltete Inhaltszähler werden beim Lesen ignoriert. Unbekannte Formate werden ohne Neuformatierung abgewiesen; Downgrades bleiben unzulässig.
 
 
 ### Clientformat-Grenze und Hintergrundarbeit

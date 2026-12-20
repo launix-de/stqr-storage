@@ -3,7 +3,6 @@ package volume
 
 import (
 	"github.com/launix-de/stqr-storage/internal/stripelock"
-	"hash/crc32"
 	"io"
 )
 
@@ -19,10 +18,7 @@ func (v *Volume) BeginBody(k Key, bodyLength, maxPrefix uint64, opts Options, gu
 	if err != nil {
 		return nil, err
 	}
-	total, err = add(total, 4)
-	if err != nil {
-		return nil, err
-	}
+	total = max(total, 1)
 	original := opts
 	opts.alignedPayload = true
 	r, err := v.BeginPayload(k, PayloadPut, 0, total, opts, nil, guard)
@@ -97,7 +93,6 @@ func (r *PayloadReservation) sealBodyLocked() error {
 		return err
 	}
 	r.bodySpans = append([]dataSpan(nil), r.spans...)
-	r.bodyChecksum = r.checksumRegion
 	r.bodySealed = true
 	return nil
 }
@@ -120,28 +115,8 @@ func (r *PayloadReservation) SetPrefix(prefix []byte, opts Options) error {
 		return err
 	}
 	spans := make([]dataSpan, 0, len(r.bodySpans)+1)
-	checksumRegion := r.bodyChecksum
 	if len(prefix) > 0 {
 		span := dataSpan{Location: start, Length: uint64(len(prefix)), Stored: uint64(len(prefix)), Capacity: uint64(len(prefix))}
-		if len(prefix) <= BlockSize {
-			span.CRC = crc32.Checksum(prefix, crcTable)
-		} else {
-			count := (len(prefix) + BlockSize - 1) / BlockSize
-			table := make([]byte, count*4)
-			for i := 0; i < count; i++ {
-				diskOrder.PutUint32(table[i*4:], checksum(prefix[i*BlockSize:min(len(prefix), (i+1)*BlockSize)]))
-			}
-			off := r.bodyStart + r.bodyLength + checksumRegion.n
-			if err := r.writePhysical(table, off); err != nil {
-				return err
-			}
-			span.Checksums = off
-			if checksumRegion.n == 0 {
-				checksumRegion = allocation{off, uint64(len(table)), true}
-			} else {
-				checksumRegion.n += uint64(len(table))
-			}
-		}
 		spans = append(spans, span)
 	}
 	for _, body := range r.bodySpans {
@@ -157,20 +132,9 @@ func (r *PayloadReservation) SetPrefix(prefix []byte, opts Options) error {
 	r.length = uint64(len(prefix)) + r.bodyLength
 	r.prefix = fingerprintCurrent(opPut, r.key, 0, r.length, opts, nil).Sum(nil)
 	r.spans = spans
-	r.checksumRegion = checksumRegion
 	r.prefixBound = true
 	r.payloadStart = start
 	r.sealed = true
 	r.knownReplay = false
-	h := fingerprint(opPut, r.key, 0, r.length, opts, nil)
-	h.Write(prefix)
-	shadow := &Volume{dev: &meteredIO{VolumeIO: reservedReadIO{VolumeIO: r.v.dev, r: r}}, limit: r.limit}
-	shadow.memoryBudget.Store(r.budget)
-	bodyObject := &object{Info: Info{Length: r.bodyLength}, Spans: r.bodySpans}
-	if err := shadow.hashObjectViews(h, bodyObject); err != nil {
-		r.failed = err
-		return err
-	}
-	r.hash = h
 	return nil
 }

@@ -238,7 +238,7 @@ func (r *objectSubscriptionRegistry) deferResyncLocked(sub *objectSubscription, 
 	u.Change = client.UpdateResyncRequired
 	u.Data = nil
 	u.Part, u.Parts = 0, 1
-	body, err := u.MarshalBinary()
+	body, err := u.MarshalTransfer(sub.ws.rawTransfer.Load())
 	if err != nil {
 		sub.ws.close()
 		return false

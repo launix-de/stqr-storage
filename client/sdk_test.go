@@ -104,6 +104,13 @@ func (p *wireObjectPeer) serve(w http.ResponseWriter, r *http.Request) {
 	defer c.Close()
 	uploads := map[ID]*fixtureUpload{}
 	trailer := false
+	rawTransfer := false
+	sumPayload := func(data []byte) [32]byte {
+		if rawTransfer {
+			return [32]byte{}
+		}
+		return sha256.Sum256(data)
+	}
 	acceptedIDs := map[ID]bool{}
 	send := func(m Message, status int, result []byte) error {
 		body := ResponseBody(status, result, "")
@@ -210,6 +217,7 @@ func (p *wireObjectPeer) serve(w http.ResponseWriter, r *http.Request) {
 			d.U16()
 			requested := d.U64()
 			trailer = p.helloCaps.Load()&requested&CapabilityDigestTrailer != 0
+			rawTransfer = p.helloCaps.Load()&requested&CapabilityRawTransfer != 0
 			d.Text()
 			if d.Done() != nil {
 				p.t.Error("invalid hello")
@@ -252,7 +260,7 @@ func (p *wireObjectPeer) serve(w http.ResponseWriter, r *http.Request) {
 			} else {
 				length := d.U64()
 				digest := d.Take(32)
-				sum := sha256.Sum256(stage.bytes.Bytes())
+				sum := sumPayload(stage.bytes.Bytes())
 				if length != stage.expected || uint64(stage.bytes.Len()) != length || !bytes.Equal(digest, sum[:]) || !stage.trailer && sum != stage.digest {
 					p.t.Error("upload digest/length")
 					return
@@ -309,7 +317,7 @@ func (p *wireObjectPeer) serve(w http.ResponseWriter, r *http.Request) {
 				uploads[m.ID] = &fixtureUpload{trailer: mode == 2, message: m, object: id, offset: off, expected: length, digest: digest}
 				continue
 			}
-			if length != uint64(len(data)) || sha256.Sum256(data) != digest {
+			if length != uint64(len(data)) || sumPayload(data) != digest {
 				p.t.Error("inline digest/length")
 				return
 			}
@@ -361,7 +369,7 @@ func (p *wireObjectPeer) serve(w http.ResponseWriter, r *http.Request) {
 			}
 			payload := data[off : off+length]
 			p.readBytes.Add(length)
-			digest := sha256.Sum256(payload)
+			digest := sumPayload(payload)
 			if len(payload) > transferChunk {
 				begin := Encoder{}
 				begin.ID(m.ID)

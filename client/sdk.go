@@ -250,7 +250,7 @@ func (c *Client) connectEndpointOnce(ctx context.Context, endpoint string) (*obj
 	hello := Encoder{}
 	hello.U16(2)
 	hello.U16(2)
-	hello.U64(CapabilityDurability | CapabilityConnectionSync | CapabilityAcceptedStreams | CapabilityDigestTrailer | CapabilityEncryptedBuckets)
+	hello.U64(CapabilityDurability | CapabilityConnectionSync | CapabilityAcceptedStreams | CapabilityRawTransfer | CapabilityDigestTrailer | CapabilityEncryptedBuckets)
 	hello.Text("stqr-go")
 	r, e := t.roundTrip(ctx, Message{Kind: Request, Opcode: Hello, ID: NewRequestID(), Body: hello.B}, false, nil)
 	if e == nil {

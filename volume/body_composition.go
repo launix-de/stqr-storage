@@ -18,8 +18,7 @@ type BodyRange struct {
 
 // SetComposition builds a generic opaque same-key splice without rewriting old
 // payload. The reservation retains independent ownership of prior until it is closed.
-// Publication rechecks prior.Valid under the object's guard. Full ordinary PUT
-// fingerprints are retained: old bytes are read/hash-checked off the mutex.
+// Publication rechecks prior.Valid under the object's guard.
 func (r *PayloadReservation) SetComposition(prefix []byte, prior *PinnedRead, ranges []BodyRange, opts Options) error {
 	if prior == nil || prior.Key() != r.key || prior.registry != r.v.readPins || prior.offset != 0 || !prior.Valid() {
 		return ErrPrecondition
@@ -109,14 +108,6 @@ func (r *PayloadReservation) SetComposition(prefix []byte, prior *PinnedRead, ra
 	r.spans = spans
 	r.length = total
 	r.prefix = fingerprintCurrent(opPut, r.key, 0, total, opts, nil).Sum(nil)
-	digest := fingerprint(opPut, r.key, 0, total, opts, nil)
-	if err := r.hashCompositionLocked(digest); err != nil {
-		r.composition = previousComposition
-		r.spans = nil
-		r.failed = err
-		return err
-	}
-	r.hash = digest
 	if r.compositionCredit != nil {
 		r.compositionCredit.Release()
 	}

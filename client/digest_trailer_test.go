@@ -27,17 +27,18 @@ func (s *countedSource) Read(p []byte) (int, error) {
 	return n, e
 }
 func TestDigestTrailerAndLegacyRoundTripNoTemporaryFiles(t *testing.T) {
-	for _, trailer := range []bool{false, true} {
-		t.Run(map[bool]string{false: "legacy", true: "trailer"}[trailer], func(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		caps uint64
+	}{{"legacy", 0}, {"trailer", CapabilityDigestTrailer}, {"raw", CapabilityDigestTrailer | CapabilityRawTransfer}} {
+		t.Run(tc.name, func(t *testing.T) {
 			bad := filepath.Join(t.TempDir(), "not-a-directory")
 			if e := os.WriteFile(bad, nil, 0600); e != nil {
 				t.Fatal(e)
 			}
 			t.Setenv("TMPDIR", bad)
 			peer, host := newWirePeer(t)
-			if trailer {
-				peer.helloCaps.Store(CapabilityDigestTrailer)
-			}
+			peer.helloCaps.Store(tc.caps)
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			c, e := Dial(ctx, host.URL, "user", "credential", peer.bucket, "fs")
@@ -45,13 +46,19 @@ func TestDigestTrailerAndLegacyRoundTripNoTemporaryFiles(t *testing.T) {
 				t.Fatal(e)
 			}
 			defer c.Close()
+			if _, err := c.Put(ctx, ObjectID{46}, []byte("tiny"), PutOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			if data, _, err := c.Get(ctx, ObjectID{46}); err != nil || string(data) != "tiny" {
+				t.Fatal("inline", err)
+			}
 			data := bytes.Repeat([]byte("trailer-wire"), 200000)
 			src := &countedSource{Reader: bytes.NewReader(data)}
 			if _, e = c.PutFrom(ctx, ObjectID{47}, src, uint64(len(data)), PutOptions{}); e != nil {
 				t.Fatal(e)
 			}
 			passes := uint64(2)
-			if trailer {
+			if tc.caps&CapabilityDigestTrailer != 0 {
 				passes = 1
 			}
 			if src.read != uint64(len(data))*passes {

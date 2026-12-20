@@ -502,8 +502,12 @@ func (s *S3) UploadPart(ctx context.Context, id string, number uint32, src io.Re
 		writers = append(writers, h)
 		sums[algo] = h
 	}
-	sha := sha256.New()
-	writers = append(writers, sha)
+	sha := sums["SHA256"]
+	if opt.SHA256 != "" && sha == nil {
+		h := sha256.New()
+		sha = h
+		writers = append(writers, h)
+	}
 	if _, e = io.CopyN(io.MultiWriter(writers...), contextReader{ctx, f}, int64(size)); e != nil {
 		return S3Part{}, e
 	}

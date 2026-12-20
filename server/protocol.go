@@ -749,6 +749,7 @@ func (s *Server) execute(m client.Message, ws *wsSession, contexts ...context.Co
 				return nil, 0, fail(409, "connection capabilities cannot change after HELLO")
 			}
 			ws.helloDone, ws.helloCapabilities = true, requestedCapabilities
+			ws.rawTransfer.Store(requestedCapabilities&client.CapabilityRawTransfer != 0)
 			ws.digestTrailerCap.Store(requestedCapabilities&client.CapabilityDigestTrailer != 0)
 		}
 		if ws != nil && ws.authorization != nil {
@@ -772,7 +773,7 @@ func (s *Server) execute(m client.Message, ws *wsSession, contexts ...context.Co
 		// a visibility cut, not durability or ordering across owner sessions.
 		// Consumers must bind both the subscription and reply to that session.
 		caps, membership, revision := client.CapabilityShare|client.CapabilityEncryptedBuckets|client.CapabilityDigestTrailer|client.CapabilityOrderedMutationPush|capabilityRestartReconciliation|capabilityAcceptedStreams|client.CapabilityConnectionSync|client.CapabilityBucketFormat|client.CapabilityPeerTransport|client.CapabilityNodeAdmin|client.CapabilityObjectSubscriptions|client.CapabilityDurability, uint64(1), c.Generation
-		caps |= capabilitySocketDrain
+		caps |= capabilitySocketDrain | (requestedCapabilities & client.CapabilityRawTransfer)
 		if s.control != nil {
 			caps |= client.CapabilityClusterControl
 			s.control.ledger.mu.Lock()

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { Client, Writer, Reader, sha256, OP, CAPABILITY_DIGEST_TRAILER } from './index.mjs';
+import { Client, Writer, Reader, sha256, OP, CAPABILITY_DIGEST_TRAILER, CAPABILITY_RAW_TRANSFER } from './index.mjs';
 const ZERO = '0'.repeat(32),
   BUCKET = '1'.repeat(32),
   OID = '2'.repeat(64),
@@ -65,7 +65,7 @@ async function stream(t, data, {
   begin.bool(false).bool(false);
   await t.stream(13, begin.bytes());
   if (data.length) await t.stream(5, new Writer().id(ID).u64(0).u64(0).blob(data).bytes());
-  const digest = sha256(data);
+  const digest = t.capabilities & CAPABILITY_RAW_TRANSFER ? new Uint8Array(32) : sha256(data);
   if (bad) digest[0] ^= 1;
   await t.stream(6, new Writer().id(ID).u64(data.length).raw(truncated ? digest.subarray(0, 31) : digest).bytes());
   return p.stream;
@@ -370,4 +370,16 @@ test('inline final replies cannot follow a streamed snapshot', async () => {
   } finally {
     c.close();
   }
+});
+
+test("raw transfers keep exact length and reserved END bytes", async () => {
+  const { c, t } = await fixture();
+  try {
+    t.capabilities = CAPABILITY_RAW_TRANSFER | CAPABILITY_DIGEST_TRAILER;
+    const data = new Uint8Array(100).fill(7);
+    const received = await stream(t, data);
+    assert.equal(received.hash, null);
+    assert.equal(received.ended, true);
+    await assert.rejects(stream(t, data, { bad: true }));
+  } finally { c.close(); }
 });

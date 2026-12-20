@@ -16,7 +16,7 @@ const (
 	PageSize        = 4096
 	BlockSize       = 1 << 20
 	MinVolumeSize   = 256 << 10
-	FormatVersion   = 6
+	FormatVersion   = 7
 	pageHeaderSize  = 64
 	pagePayload     = PageSize - pageHeaderSize
 	superblockBytes = 2 * PageSize
@@ -181,7 +181,6 @@ type dataSpan struct {
 	Offset, Length, Location, Stored, Capacity, Checksums uint64
 	Skip                                                  uint64
 	Direct                                                bool
-	CRC                                                   uint32
 }
 type dedupe struct {
 	importShadow bool

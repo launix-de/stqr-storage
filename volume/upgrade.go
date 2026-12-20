@@ -15,11 +15,15 @@ func (v *Volume) upgradeFormat() error {
 	if v.sb.Format < FormatVersion {
 		t := v.transaction()
 		t.sb.Format = FormatVersion
-		t.sb.UpgradePending = true
+		// Format 7 retires payload CRCs without rewriting existing objects.
+		t.sb.UpgradePending = t.sb.UpgradePending || v.sb.Format < 6
 		if err := t.commit(false); err != nil {
 			t.close()
 			return err
 		}
+	}
+	if !v.sb.UpgradePending {
+		return nil
 	}
 	var after *indexKey
 	batchLimit := 64

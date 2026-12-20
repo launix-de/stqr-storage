@@ -795,7 +795,39 @@ static int accept_info(stqr_client *c, const stqr_info *info) {
     if (!zero(c->runtime.bytes, 16) && memcmp(c->runtime.bytes, info->runtime.bytes, 16)) return -ESTALE;
     c->runtime = info->runtime; return 0;
 }
-struct download { struct buf data; stqr_u64 length, part; stqr_u8 digest[32]; int started, ended, digest_trailer; };
+static int transfer_digest(stqr_u64 caps, const void *data, size_t n, stqr_u8 out[32]) {
+    if (caps & STQR_CAP_RAW_TRANSFER) {
+        memset(out, 0, 32);
+        return 0;
+    }
+    return sq_hash(256, data, n, out);
+}
+/* Resolve the digest on the actual owner socket, including after redirects.
+ * The request buffer is owned until completion. Only the digest slot changes. */
+static int prepare_transfer(stqr_u64 caps, unsigned op, struct buf *body,
+                            const void *stream, size_t size, const stqr_u8 **end_digest) {
+    struct buf b = *body;
+    size_t ignored, at, n;
+    const stqr_u8 *data;
+    stqr_u64 length;
+    if (op != 0x102 && op != 0x103 && op != 0x104) return 0;
+    if (b.n < 80) return -EPROTO;
+    b.pos = 80;
+    if (op == 0x103) readnum(&b, 8);
+    if (boolean(&b)) readnum(&b, 8);
+    boolean(&b);
+    if (boolean(&b)) { readnum(&b, 8); readblob(&b, &ignored); }
+    if (readnum(&b, 1) != !!stream) return -EPROTO;
+    length = readnum(&b, 8);
+    at = b.pos;
+    take(&b, 32);
+    data = readblob(&b, &n);
+    if (done(&b) || (stream ? (length != size || n) : length != n)) return -EPROTO;
+    if (stream) { data = stream; n = size; *end_digest = b.p + at; }
+    return transfer_digest(caps, data, n, b.p + at);
+}
+
+struct download { stqr_u64 capabilities; struct buf data; stqr_u64 length, part; stqr_u8 digest[32]; int started, ended, digest_trailer; };
 static int stream_push(struct download *s, unsigned op, struct buf *d, int digest_trailer) {
     stqr_u64 len, part, off; const stqr_u8 *p; size_t n;
     if (op == 13) {
@@ -819,9 +851,7 @@ static int stream_push(struct download *s, unsigned op, struct buf *d, int diges
         stqr_u8 digest[32]; int err;
         len = readnum(d, 8); p = take(d, 32);
         if (done(d) || len != s->length || s->data.n != len || (!s->digest_trailer && memcmp(p, s->digest, 32))) return -EPROTO;
-        /* The buffered API already owns these bytes. Hash once at END before
-         * success/callback publication, without a second copy or port API. */
-        err = sq_hash(256, s->data.p, s->data.n, digest);
+        err = transfer_digest(s->capabilities, s->data.p, s->data.n, digest);
         if (err) return err;
         if (memcmp(digest, p, 32)) return -EBADMSG;
         if (s->digest_trailer) memcpy(s->digest, p, 32);
@@ -878,7 +908,7 @@ static int dispatch_update(stqr_client *c, unsigned opcode, struct buf *m) {
     if (done(m) || mode || total != u.size || !u.cursor || !u.parts ||
         u.part >= u.parts || u.change > STQR_UPDATE_INVALIDATED ||
         zero(u.subscription.bytes, 16) || u.size > ~(stqr_u64)0-u.offset) return -EPROTO;
-    err = sq_hash(256, u.data, u.size, hash);
+    err = transfer_digest(c->capabilities, u.data, u.size, hash);
     if (err) return err;
     if (memcmp(hash, digest, 32)) return -EBADMSG;
     /* A push may contain only part of a ciphertext frame. Trigger a fresh
@@ -1024,6 +1054,7 @@ static int reply_active(stqr_client *c, unsigned op, stqr_id id, struct buf *res
                     if (!err) return -EPROTO;
                     continue;
                 }
+                stream->capabilities = c->capabilities;
                 err = stream_push(stream, opcode, &m, !!(c->capabilities & STQR_CAP_DIGEST_TRAILER));
                 drop(&m); if (err) return err;
                 continue;
@@ -1131,6 +1162,7 @@ static int trailer_upload_header(struct buf *out,const struct buf *legacy,size_t
 }
 static int request_payload(stqr_client *c, unsigned op, struct buf *body, stqr_id id, int mutation, struct buf *result, struct download *s, const void *payload, size_t size, const stqr_u8 *hash) {
     int err;
+    stqr_u64 prior_caps = c ? c->capabilities : 0;
     stqr_u64 started = sq_now_ms();
     if(encrypted_object_wire_forbidden(c,op))return -EOPNOTSUPP;
     if(c && c->retiring){int failed=0;err=drain_retirements(c,&failed);if(err&&(failed||op==0x110||op==0x123||op==0x124||op==0x125))return err;}
@@ -1147,6 +1179,11 @@ static int request_payload(stqr_client *c, unsigned op, struct buf *body, stqr_i
         if(mutation && any_lost(c) && !accepted_visibility_after_loss(c,op,mutation))return -ESTALE;
         if (mutation>1 && !(c->capabilities&STQR_CAP_DURABILITY)) return -EOPNOTSUPP;
         if (payload && mutation>1 && !(c->capabilities&STQR_CAP_ACCEPTED_STREAMS)) return -EOPNOTSUPP;
+        if ((prior_caps ^ c->capabilities) & STQR_CAP_RAW_TRANSFER) {
+            err = prepare_transfer(c->capabilities, op, body, payload, size, &hash);
+            if (err) return err;
+            prior_caps = c->capabilities;
+        }
         if (payload && (c->capabilities & STQR_CAP_DIGEST_TRAILER)) {
             err=trailer_upload_header(&trailer_body,body,size);
             if (err) {drop(&trailer_body);return err;}
@@ -1232,7 +1269,7 @@ static int connect_active_once(stqr_client *c) {
     if (err) { broken(c); return err; }
     c->status = 0;
     memset(&c->process_boot,0,sizeof(c->process_boot));memset(&c->write_epoch,0,sizeof(c->write_epoch));c->write_epoch_resumed=0;
-    number(&body, 2, 2); number(&body, 2, 2); number(&body, STQR_CAP_DURABILITY|STQR_CAP_CONNECTION_SYNC|STQR_CAP_ACCEPTED_STREAMS|STQR_CAP_ORDERED_MUTATION_PUSH|STQR_CAP_RESTART_RECONCILIATION|STQR_CAP_SOCKET_DRAIN|STQR_CAP_DIGEST_TRAILER, 8); blob(&body, "stqr-c", 6);
+    number(&body, 2, 2); number(&body, 2, 2); number(&body, STQR_CAP_DURABILITY|STQR_CAP_CONNECTION_SYNC|STQR_CAP_ACCEPTED_STREAMS|STQR_CAP_ORDERED_MUTATION_PUSH|STQR_CAP_RESTART_RECONCILIATION|STQR_CAP_SOCKET_DRAIN|STQR_CAP_DIGEST_TRAILER|STQR_CAP_RAW_TRANSFER, 8); blob(&body, "stqr-c", 6);
     if ((previous_capabilities&STQR_CAP_SOCKET_DRAIN) && !zero(prior.bytes,16))
         put(&body,prior.bytes,16);
     memset(&c->socket_id,0,sizeof(c->socket_id));memset(&c->drained,0,sizeof(c->drained));
@@ -1636,7 +1673,7 @@ static int get(stqr_client *c, stqr_object_id id, int ranged, stqr_u64 offset, s
     if (mode == 0) {
         stqr_u8 hash[32];
         if (s.started || n != total) { err = -EPROTO; goto out; }
-        err = sq_hash(256, inline_data, n, hash);
+        err = transfer_digest(c->capabilities, inline_data, n, hash);
         if (err) goto out;
         if (memcmp(hash, digest, 32)) { err = -EBADMSG; goto out; }
         put(&s.data, inline_data, n);
@@ -1655,7 +1692,7 @@ static int write_payload(stqr_client *c, unsigned op, stqr_object_id id, stqr_u6
     if (!c || !info || (n && !data) || n > STQR_BUFFER_LIMIT || (op == 0x103 && n > ~(stqr_u64)0-off)) return -EINVAL;
     reference(c, &b, id); if (op == 0x103) number(&b, off, 8);
     if ((err = options(&b, opt))) goto out;
-    if ((err = sq_hash(256, data, n, hash))) goto out;
+    if ((err = transfer_digest(c->capabilities, data, n, hash))) goto out;
     number(&b, n > SQ_CHUNK, 1); number(&b, n, 8); put(&b, hash, 32); blob(&b, n > SQ_CHUNK ? NULL : data, n > SQ_CHUNK ? 0 : n);
     if (b.err) { err = b.err; goto out; }
     if (n <= SQ_CHUNK) { err = request(c, op, &b, opt->request_id, 1+!!opt->accepted, &r, NULL); }
@@ -2169,7 +2206,7 @@ static int subscribe(stqr_client *c, stqr_object_id id, stqr_id sid,
     if (total > STQR_BUFFER_LIMIT) { err = -E2BIG; goto out; }
     if (!mode) {
         if (stream.started || n != total) { err = -EPROTO; goto out; }
-        err = sq_hash(256, payload, n, hash);
+        err = transfer_digest(c->capabilities, payload, n, hash);
         if (err) goto out;
         if (memcmp(hash, digest, 32)) { err = -EBADMSG; goto out; }
         put(&stream.data, payload, n); err = stream.data.err;
@@ -2283,7 +2320,7 @@ int stqr_share_release(stqr_client *c, stqr_id sid, stqr_u64 generation,
             if (err) goto out;
             data=wire;
         }
-        err=sq_hash(256,data,size,digest);
+        err=transfer_digest(c->capabilities,data,size,digest);
         if (err) goto out;
         put(&body,digest,32);blob(&body,data,size);
     }

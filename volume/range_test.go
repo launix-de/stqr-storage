@@ -29,8 +29,8 @@ func TestRangePUTKeepsRawAllocationAndBoundsIO(t *testing.T) {
 	if after.WriteBytes-before.WriteBytes > 20*PageSize {
 		t.Fatal("ranged PUT wrote untouched payload", after.WriteBytes-before.WriteBytes)
 	}
-	if testReadWorkBytes(after)-testReadWorkBytes(before) > BlockSize+20*PageSize {
-		t.Fatal("ranged PUT read unrelated checksum blocks", testReadWorkBytes(after)-testReadWorkBytes(before))
+	if testReadWorkBytes(after)-testReadWorkBytes(before) > 20*PageSize {
+		t.Fatal("ranged PUT read unrelated payload pages", testReadWorkBytes(after)-testReadWorkBytes(before))
 	}
 	copy(payload[BlockSize+17:], update)
 	mustGet(t, reopen(t, v, d), key, payload)

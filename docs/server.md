@@ -230,9 +230,11 @@ absolute quotas plus physically backed guarantees. HDD buckets may use SSD; SSD 
 user data never falls back to the admin volume. Atomicity, disk flushes and
 request-ID deduplication come from the volume engine. The client connection
 remains bound to URL, username, password and bucket ID. Streaming uploads are
-staged and checksummed before publication (four transfers/1 GiB per connection);
-downloads spool a consistent snapshot (at most 1 GiB per request) before streaming, keeping network stalls
-outside volume locks. A learned single-node RAM runtime is retained across client
+staged before publication (four transfers/1 GiB per connection). Native v2
+peers negotiating CapabilityRawTransfer (HELLO bit 30) leave the 32-byte
+transfer digest slot zero. Length, offset and ordering checks still apply.
+Older peers retain SHA-256. A digest computed at send time cannot establish
+that the source bytes are intact on disk. A learned single-node RAM runtime is retained across client
 reconnects; requests from a lost runtime return 410.
 
 GET returns one whole-object or ranged snapshot. SUBSCRIBE returns the same
@@ -1277,7 +1279,7 @@ finish with just the PUT contents if APPEND published first.
 
 For replicated CAS and APPEND, only the primary evaluates the mutation and its
 predicates. Followers receive a PUT replacement of the primary's immutable
-prepared result, with sparse extents, a checked transfer digest and the original
+prepared result, with sparse extents, a negotiated transfer digest and the original
 request fingerprint/result. They neither re-evaluate CAS nor append to their own
 potentially different prefix. The durable per-object pending record and existing
 ALL-copy decision protocol prevent the next mutation from publishing before the

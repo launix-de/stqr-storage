@@ -6,7 +6,6 @@ import (
 	"github.com/launix-de/stqr-storage/internal/memorybudget"
 	"github.com/launix-de/stqr-storage/internal/stripelock"
 	"hash"
-	"hash/crc32"
 	"sync/atomic"
 )
 
@@ -125,10 +124,6 @@ func (v *Volume) prepareRawPatch(k Key, op uint8, offset uint64, data, expected 
 		}
 		patch := &preparedPatch{pins: v.readPins, token: token, valid: valid, object: cloneObject(old)}
 		patch.object.InlineData, patch.object.Spans = payload, nil
-		if opts.RequestID != (ID{}) {
-			patch.hash = fingerprint(op, k, offset, uint64(len(data)), opts, expected)
-			patch.hash.Write(data)
-		}
 		return patch, nil
 	}
 	if objectAliases(old) {
@@ -172,16 +167,7 @@ func (v *Volume) prepareRawPatch(k Key, op uint8, offset uint64, data, expected 
 				required = append(required, index)
 			}
 		}
-		if span.Checksums != 0 {
-			first := (span.Skip + start - span.Offset) / BlockSize
-			last := (span.Skip + stop - span.Offset - 1) / BlockSize
-			for page := (span.Checksums + first*4) / PageSize * PageSize; page < span.Checksums+last*4+4; page += PageSize {
-				if index := physicalStripe(pin.shadow.sb.Identity.VolumeID, page); !guard.Covers(index, true) {
-					set.Add(index, true)
-					required = append(required, index)
-				}
-			}
-		}
+
 	}
 	if cursor != end {
 		return nil, nil
@@ -244,10 +230,6 @@ func (v *Volume) prepareRawPatch(k Key, op uint8, offset uint64, data, expected 
 	}
 	patch.pages = t.pages
 	patch.object = next
-	if opts.RequestID != (ID{}) {
-		patch.hash = fingerprint(op, k, offset, uint64(len(data)), opts, expected)
-		patch.hash.Write(data)
-	}
 	success = true
 	return patch, nil
 }
@@ -309,11 +291,10 @@ func (v *Volume) prepareArenaAppend(pin *PinnedRead, k Key, data []byte, opts Op
 	tail := &next.Spans[len(next.Spans)-1]
 	tail.Stored += uint64(len(data))
 	tail.Length += uint64(len(data))
-	tail.CRC = crc32.Update(last.CRC, crcTable, data)
 	next.Segmented = true
 	patch.pages = t.pages
 	patch.object = next
-	patch.hash = fingerprint(opAppend, k, 0, uint64(len(data)), opts, nil)
+	patch.hash = fingerprintCurrent(opAppend, k, 0, uint64(len(data)), opts, nil)
 	patch.hash.Write(data)
 	success = true
 	return patch, nil

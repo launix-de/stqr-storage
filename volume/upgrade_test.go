@@ -268,3 +268,65 @@ func TestInlineRecordUsesNoSeparatePayload(t *testing.T) {
 		t.Fatalf("small ranged update left inline format: %+v %v, payload %d", updated, err, v.sb.PayloadBytes)
 	}
 }
+
+func TestFormat6LegacyTableRetiredWithoutReadingPayload(t *testing.T) {
+	v, d := memoryVolume(t, 8<<20)
+	key := testKey(99)
+	// Reproduce a format-6 two-block extent and its separate CRC allocation.
+	payload := make([]byte, 2*BlockSize)
+	payload[BlockSize+7] = 88
+	v.mu.Lock()
+	tx := v.transaction()
+	tx.sb.Format = 6
+	at, err := tx.alloc(uint64(len(payload)), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	table, err := tx.alloc(8, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = tx.writeBytes(at, payload); err != nil {
+		t.Fatal(err)
+	}
+	var crcs [8]byte
+	diskOrder.PutUint32(crcs[:], checksum(payload[:BlockSize]))
+	diskOrder.PutUint32(crcs[4:], checksum(payload[BlockSize:]))
+	if err = tx.patch(table, crcs[:]); err != nil {
+		t.Fatal(err)
+	}
+	n := uint64(len(payload))
+	o := &object{Info: Info{Length: n}, Spans: []dataSpan{{Location: at, Length: n, Stored: n, Capacity: n, Checksums: table}}}
+	if err = tx.saveObject(key, o); err != nil {
+		t.Fatal(err)
+	}
+	tx.sb.Objects, tx.sb.LogicalBytes = 1, n
+	if err = tx.commit(false); err != nil {
+		t.Fatal(err)
+	}
+	v.mu.Unlock()
+	v = reopen(t, v, d)
+	if v.Header().Format != 7 || v.Header().UpgradePending {
+		t.Fatal("format transition did not finish")
+	}
+	got, err := v.loadObject(key)
+	if err != nil || got.Spans[0].Location != at || got.Spans[0].Checksums != table {
+		t.Fatal("upgrade rewrote legacy extent", err)
+	}
+	mustGet(t, v, key, payload)
+	before := testReadWorkBytes(v.IOStats())
+	if _, err = testTrunc(v, key, BlockSize+10, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	if touched := testReadWorkBytes(v.IOStats()) - before; touched >= BlockSize {
+		t.Fatalf("truncation read %d bytes", touched)
+	}
+	v = reopen(t, v, d)
+	defer v.Close()
+	mustGet(t, v, key, payload[:BlockSize+10])
+	got, err = v.loadObject(key)
+	if err != nil || got.Spans[0].Checksums != 0 {
+		t.Fatal("legacy allocation retained", err)
+	}
+	assertFreeTree(t, v)
+}

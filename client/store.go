@@ -4,8 +4,9 @@ package client
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"io"
+
+	"github.com/launix-de/stqr-storage/internal/transfer"
 )
 
 // ObjectStore is already bound to one bucket by Dial. Object IDs are supplied
@@ -197,7 +198,7 @@ func (c *Client) getToChecked(ctx context.Context, id ObjectID, off, length uint
 		if r.transfer != nil {
 			return info, ErrProtocol
 		}
-		if uint64(len(data)) != total || sha256.Sum256(data) != digest {
+		if uint64(len(data)) != total || transfer.Sum(data, r.source != nil && r.source.capabilities&CapabilityRawTransfer != 0) != digest {
 			return info, ErrProtocol
 		}
 		if err := c.acceptObjectInfo(info); err != nil {

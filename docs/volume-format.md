@@ -1,4 +1,4 @@
-# Volume library and on-volume format 6
+# Volume library and on-volume format 7
 
 The implementation is the Go package `github.com/launix-de/stqr-storage/volume`.
 There are no UI handlers, CLI commands, or networking code. Runtime files live in
@@ -187,11 +187,11 @@ APPEND keeps one for replay safety. Trusted restore/import can preserve legacy
 request records. Unchanged
 encoded allocations remain shared until retirement;
 allocation accounting and freeing use the union of referenced intervals.
-Readers accept known formats 2/3/4/5/6 and write format 6 after opening.
+Readers accept known formats 2 through 7 and write format 7 after opening.
 Obsolete counter slots in old records are ignored, never used as mutation
 conditions. Legacy APPEND receipts remain recognizable for idempotent retries.
 Unknown formats are rejected without reformatting. Downgrades are unsupported;
-format 6 fences binaries which do not understand compact records.
+format 7 prevents older binaries from relying on obsolete payload CRCs.
 
 The physical layout starts with two alternating 4096-byte superblocks, two
 commit-anchor pages and eight redo scratch pages (32 KiB). The initial object
@@ -224,21 +224,19 @@ an existing tail for small writes. Only the changed descriptor/list block and
 tail page are updated; the full directory/list is not copied per append. A full
 PUT replaces the segment representation again and releases the old arenas/list.
 
-For complete PUT, raw payload occupies one allocation. A 1-MiB PUT keeps
-its checksum in the descriptor; larger PUTs use a separate checksum array.
-APPEND arenas keep raw bytes for efficient small updates. Committed data lives
-in the volume.
+Format 7 stores external payload without a per-block CRC. Opening a fully
+upgraded format-6 volume updates the format header without scanning objects.
+Legacy checksum allocations remain owned until their spans are released.
+Their contents are ignored. Metadata checks still cover descriptors (including
+inline values), indexes and recovery records. A successful read of silently
+corrupted external data can return incorrect bytes, including during rebuild.
 
 ### In-place ranged updates
 
-PUT_RANGE and range CAS overwrite RAW data at the existing physical address,
-retaining the allocation and all unrelated spans. Only addressed payload pages,
-the affected checksums and object/request metadata enter redo. RAW checksums
-cover at most 1 MiB, so a partial update verifies/recalculates that bounded block;
-it does not read the whole native object or rewrite its untouched bytes.
+PUT_RANGE and range CAS retain unrelated spans. Only the addressed payload
+pages and the required metadata enter redo. A small overwrite no longer reads
+a surrounding 1 MiB block to recompute its checksum.
 
-Partial writes retain unaffected payload spans and update only addressed
-pages and their checksums. Existing format-2 raw objects remain readable.
 Deprecated bytes in object and span records remain reserved at zero.
 
 Large ranged writes spill dirty page images and redo assembly after about

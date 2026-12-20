@@ -3,7 +3,6 @@ package server
 
 import (
 	"context"
-	"crypto/sha256"
 	"errors"
 	"hash"
 	"io"
@@ -11,6 +10,7 @@ import (
 
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/internal/memorybudget"
+	"github.com/launix-de/stqr-storage/internal/transfer"
 	"github.com/launix-de/stqr-storage/volume"
 )
 
@@ -89,7 +89,7 @@ func (ws *wsSession) beginObjectUpload(op *objectMutation, p principal) error {
 	if !ok {
 		return fail(503, "upload metadata memory budget is busy")
 	}
-	u := &serverObjectUpload{op: op, hash: sha256.New(), credit: credit}
+	u := &serverObjectUpload{op: op, hash: transfer.New(ws.rawTransfer.Load()), credit: credit}
 	installed := false
 	defer func() {
 		if !installed {
@@ -258,7 +258,9 @@ func (ws *wsSession) objectTransfer(m client.Message, p principal, startCall fun
 				err = io.ErrShortWrite
 			}
 			if err == nil {
-				u.hash.Write(data)
+				if u.hash != nil {
+					u.hash.Write(data)
+				}
 				u.next += uint64(len(data))
 				u.part++
 			}
@@ -269,7 +271,8 @@ func (ws *wsSession) objectTransfer(m client.Message, p principal, startCall fun
 	} else {
 		length := d.U64()
 		digest := d.Take(32)
-		if d.Done() != nil || length != u.op.length || u.next != length || (!u.op.trailerDigest && !equalObjectBytes(digest, u.op.digest[:])) || !equalObjectBytes(u.hash.Sum(nil), digest) {
+		sum := transfer.Finish(u.hash)
+		if d.Done() != nil || length != u.op.length || u.next != length || (!u.op.trailerDigest && !equalObjectBytes(digest, u.op.digest[:])) || !equalObjectBytes(sum[:], digest) {
 			err = fail(400, "upload length/digest mismatch")
 		} else {
 			copy(u.op.digest[:], digest)
@@ -335,15 +338,11 @@ func (ws *wsSession) sendObjectStream(id client.ID, src io.Reader, length uint64
 		return err
 	}
 	buffer := make([]byte, 1<<20)
-	hash := sha256.New()
 	var offset, part uint64
 	for offset < length {
 		count := int(min(uint64(len(buffer)), length-offset))
 		if _, err := io.ReadFull(src, buffer[:count]); err != nil {
 			return err
-		}
-		if trailer {
-			_, _ = hash.Write(buffer[:count])
 		}
 		e = client.Encoder{}
 		e.ID(id)
@@ -355,9 +354,6 @@ func (ws *wsSession) sendObjectStream(id client.ID, src io.Reader, length uint64
 		}
 		offset += uint64(count)
 		part++
-	}
-	if trailer {
-		copy(digest[:], hash.Sum(nil))
 	}
 	e = client.Encoder{}
 	e.ID(id)

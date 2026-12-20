@@ -111,7 +111,7 @@ func (r *ImportReservation) Seal() error {
 	if r.sealed {
 		return nil
 	}
-	digest := fingerprint(opSnapshot, r.key, 0, r.info.Length, r.opts, nil)
+	digest := fingerprintCurrent(opSnapshot, r.key, 0, r.info.Length, r.opts, nil)
 	flags := byte(0)
 	if r.info.Deleted {
 		flags = 1

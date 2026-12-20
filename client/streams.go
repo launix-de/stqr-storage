@@ -10,6 +10,8 @@ import (
 	"io"
 	"math"
 	"sync/atomic"
+
+	"github.com/launix-de/stqr-storage/internal/transfer"
 )
 
 const transferChunk = 1 << 20
@@ -110,7 +112,7 @@ func (t *objectTransport) streamMessage(m Message) error {
 		if d.Done() != nil || total > math.MaxInt64 {
 			return ErrProtocol
 		}
-		s := &incomingTransfer{length: total, digest: digest, hash: sha256.New()}
+		s := &incomingTransfer{length: total, digest: digest, hash: transfer.New(t.capabilities&CapabilityRawTransfer != 0)}
 		if p.sink != nil {
 			s.sink = p.sink
 		} else {
@@ -144,14 +146,16 @@ func (t *objectTransport) streamMessage(m Message) error {
 			}
 			return &incomingTransferError{Cause: e}
 		}
-		s.hash.Write(data)
+		if s.hash != nil {
+			s.hash.Write(data)
+		}
 		s.next += uint64(len(data))
 		s.part++
 	case 6:
 		length := d.U64()
 		digest := d.Take(32)
 		s := p.transfer
-		if d.Done() != nil || s == nil || s.ended || length != s.length || s.next != s.length || t.capabilities&CapabilityDigestTrailer == 0 && !equalBytes(digest, s.digest[:]) || !equalBytes(s.hash.Sum(nil), digest) {
+		if d.Done() != nil || s == nil || s.ended || length != s.length || s.next != s.length || t.capabilities&CapabilityDigestTrailer == 0 && !equalBytes(digest, s.digest[:]) || transfer.Finish(s.hash) != [32]byte(digest) {
 			return ErrProtocol
 		}
 		copy(s.digest[:], digest)
@@ -220,7 +224,6 @@ func preparePayload(ctx context.Context, src io.Reader, length uint64) (*prepare
 				return nil, err
 			}
 		}
-		p.digest = sha256.Sum256(p.inline)
 		return p, nil
 	}
 	source, err := newReplaySource(ctx, src, length)
@@ -286,7 +289,7 @@ func (p *preparedPayload) uploader() uploadFunc {
 		}
 		defer scratch.Release()
 		buffer := make([]byte, transferChunk)
-		streamHash := sha256.New()
+		streamHash := transfer.New(t.capabilities&CapabilityRawTransfer != 0)
 		var off, part uint64
 		for off < p.length {
 			if pending.completed.Load() {
@@ -296,7 +299,9 @@ func (p *preparedPayload) uploader() uploadFunc {
 			if _, e := io.ReadFull(contextReader{ctx, p.source}, buffer[:n]); e != nil {
 				return e
 			}
-			streamHash.Write(buffer[:n])
+			if streamHash != nil {
+				streamHash.Write(buffer[:n])
+			}
 			frameCredit, err := reserveSDKMemory(ctx, wireMemory, 2*(n+128), true)
 			if err != nil {
 				return err
@@ -320,7 +325,8 @@ func (p *preparedPayload) uploader() uploadFunc {
 		end := Encoder{}
 		end.ID(id)
 		end.U64(p.length)
-		end.B = append(end.B, streamHash.Sum(nil)...)
+		sum := transfer.Finish(streamHash)
+		end.B = append(end.B, sum[:]...)
 		return t.enqueue(ctx, outboundObject{message: Message{Kind: FireAndForget, Opcode: 6, ID: NewRequestID(), Body: end.B}, parent: id}, true)
 	}
 }
@@ -352,7 +358,9 @@ func (c *Client) writePayload(ctx context.Context, opcode uint16, id ObjectID, o
 	}
 	ctx = context.WithValue(ctx, payloadEncodingKey{}, func(m Message, t *objectTransport) (Message, error) {
 		trailer := t.capabilities&CapabilityDigestTrailer != 0
-		if !trailer {
+		if p.source == nil {
+			p.digest = transfer.Sum(p.inline, t.capabilities&CapabilityRawTransfer != 0)
+		} else if !trailer {
 			if err := p.ensureDigest(ctx); err != nil {
 				return m, err
 			}

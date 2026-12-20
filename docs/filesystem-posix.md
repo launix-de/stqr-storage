@@ -71,7 +71,7 @@ recovery state, not object revisions. Format 7 resolves the conflicting format-6
 layouts used by two development branches. Known old layouts remain decoder-only;
 legacy lower inode references must be converted before a new-format write.
 
-Native volumes accept known formats 2/3/4/5 and write format 5. This compatibility
+Native volumes accept known formats 2 through 7 and write format 7. This compatibility
 is exercised against every format-checkpoint tag, including repeated restarts.
 Do not downgrade volumes or mix filesystem writers with incompatible formats.
 

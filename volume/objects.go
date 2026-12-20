@@ -6,7 +6,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"hash"
-	"hash/crc32"
 	"io"
 	"sort"
 )
@@ -461,22 +460,15 @@ func (v *Volume) mutateCoreBody(op uint8, k Key, offset, length uint64, src io.R
 	// Only APPEND needs a durable replay receipt. Prepared replica operations
 	// retain their fingerprint until publication; an unrelated idempotent write
 	// does not hash its payload merely because the protocol has a request ID.
-	var h hash.Hash
-	makeHash := func() hash.Hash {
-		h = fingerprint(op, k, offset, length, opts, expected)
-		if opts.inputHash != nil {
-			h = opts.inputHash
-		}
-		if opts.reservation != nil {
-			h = opts.reservation.hash
-		}
-		if opts.patch != nil {
-			h = opts.patch.hash
-		}
-		return h
+	h := opts.inputHash
+	if opts.patch != nil {
+		h = opts.patch.hash
 	}
-	if op == opAppend || opts.prepare != nil {
-		makeHash()
+	if h == nil && (op == opAppend || opts.prepare != nil) {
+		if opts.reservation != nil {
+			return Result{}, ErrBusy
+		}
+		h = fingerprintCurrent(op, k, offset, length, opts, expected)
 	}
 	if opts.RequestID != (ID{}) {
 		r, found, err := v.loadReplica(opts.RequestID)
@@ -488,8 +480,10 @@ func (v *Volume) mutateCoreBody(op uint8, k Key, offset, length uint64, src io.R
 		// before returning the result. The input was already hashed by the
 		// handle. Reapplying it would read a spent PUT or recompare a CAS.
 		if found && (r.State != ReplicaPublished || opts.prepare != nil && op != opAppend) {
-			if h == nil {
-				makeHash()
+			if opts.reservation == nil && opts.patch == nil && opts.inputHash == nil {
+				h = fingerprint(op, k, offset, length, opts, expected)
+			} else if h == nil {
+				return Result{}, ErrBusy
 			}
 			if r.State != ReplicaAborted && (opts.prepare == nil || r.Binding != *opts.prepare) {
 				return Result{}, ErrBusy
@@ -499,8 +493,6 @@ func (v *Volume) mutateCoreBody(op uint8, k Key, offset, length uint64, src io.R
 					return Result{}, err
 				}
 			}
-			var fp [32]byte
-			copy(fp[:], h.Sum(nil))
 			if r.Request.Key != k || !matchesRequestFingerprint(h, r.Request.Fingerprint) {
 				return Result{}, ErrRequestID
 			}
@@ -519,13 +511,14 @@ func (v *Volume) mutateCoreBody(op uint8, k Key, offset, length uint64, src io.R
 		}
 	}
 	if retry {
+		if opts.reservation == nil && opts.patch == nil && opts.inputHash == nil {
+			h = fingerprint(op, k, offset, length, opts, expected)
+		}
 		if payload && length > 0 && opts.reservation == nil && opts.patch == nil && opts.inputHash == nil {
 			if _, e = io.CopyN(h, src, int64(length)); e != nil {
 				return Result{}, e
 			}
 		}
-		var fp [32]byte
-		copy(fp[:], h.Sum(nil))
 		if prior.Key != k || !matchesRequestFingerprint(h, prior.Fingerprint) {
 			return Result{}, ErrRequestID
 		}
@@ -952,79 +945,9 @@ func arenaAfter(total uint64, old, next *object) uint64 {
 func (t *transaction) appendPayload(o *object, offset uint64, src io.Reader, length uint64) error {
 	if len(o.Spans) > 0 {
 		last := &o.Spans[len(o.Spans)-1]
-		if !last.Direct && last.Skip == 0 && last.Length == last.Stored && last.Offset+last.Length == offset && length <= last.Capacity-last.Stored {
-			// Continue the stored CRC with only the new bytes. Reading the old
-			// arena would turn each tiny append into an ever larger read.
-			oldLength := last.Length
-			oldCount := (oldLength + BlockSize - 1) / BlockSize
-			count := (oldLength + length + BlockSize - 1) / BlockSize
-			oldChecks := checksumsSize(*last)
-			oldTable := last.Checksums
-			if count > 1 && count*4 != oldChecks {
-				next, e := t.alloc(count*4, true)
-				if e != nil {
-					return e
-				}
-				if oldChecks > 0 {
-					buf := make([]byte, min(uint64(64<<10), oldChecks))
-					for off := uint64(0); off < oldChecks; {
-						n := min(uint64(len(buf)), oldChecks-off)
-						if e = t.readBytes(buf[:n], oldTable+off); e != nil {
-							return e
-						}
-						if e = t.patch(next+off, buf[:n]); e != nil {
-							return e
-						}
-						off += n
-					}
-					t.release(oldTable, oldChecks, true)
-				} else if oldCount == 1 {
-					var b [4]byte
-					diskOrder.PutUint32(b[:], last.CRC)
-					if e = t.patch(next, b[:]); e != nil {
-						return e
-					}
-				}
-				last.Checksums = next
-			}
-			position := oldLength
-			remaining := length
-			buf := make([]byte, min(uint64(BlockSize), length))
-			for remaining > 0 {
-				index := position / BlockSize
-				within := position % BlockSize
-				crc := uint32(0)
-				if within > 0 {
-					if oldCount == 1 && index == 0 {
-						crc = last.CRC
-					} else {
-						var b [4]byte
-						if e := t.readBytes(b[:], last.Checksums+index*4); e != nil {
-							return e
-						}
-						crc = diskOrder.Uint32(b[:])
-					}
-				}
-				n := min(uint64(len(buf)), remaining, uint64(BlockSize)-within)
-				raw := buf[:n]
-				if _, e := io.ReadFull(src, raw); e != nil {
-					return e
-				}
-				crc = crc32.Update(crc, crcTable, raw)
-				if e := t.writeBytes(last.Location+position, raw); e != nil {
-					return e
-				}
-				if count == 1 {
-					last.CRC = crc
-				} else {
-					var b [4]byte
-					diskOrder.PutUint32(b[:], crc)
-					if e := t.patch(last.Checksums+index*4, b[:]); e != nil {
-						return e
-					}
-				}
-				position += n
-				remaining -= n
+		if !last.Direct && last.Checksums == 0 && last.Skip == 0 && last.Length == last.Stored && last.Offset+last.Length == offset && length <= last.Capacity-last.Stored {
+			if err := t.writeAppendBytes(last.Location+last.Stored, src, length); err != nil {
+				return err
 			}
 			last.Length += length
 			last.Stored += length
@@ -1043,34 +966,25 @@ func (t *transaction) appendPayload(o *object, offset uint64, src io.Reader, len
 		return e
 	}
 	s := dataSpan{Offset: offset, Length: length, Location: base, Stored: length, Capacity: capacity}
-	count := (length + BlockSize - 1) / BlockSize
-	if count > 1 {
-		s.Checksums, e = t.alloc(count*4, true)
-		if e != nil {
-			return e
-		}
-	}
-	buf := make([]byte, BlockSize)
-	for i := uint64(0); i < count; i++ {
-		n := min(uint64(BlockSize), length-i*BlockSize)
-		raw := buf[:n]
-		if _, e = io.ReadFull(src, raw); e != nil {
-			return e
-		}
-		if e = t.writeBytes(base+i*BlockSize, raw); e != nil {
-			return e
-		}
-		crc := checksum(raw)
-		if count == 1 {
-			s.CRC = crc
-		} else {
-			var b [4]byte
-			diskOrder.PutUint32(b[:], crc)
-			if e = t.patch(s.Checksums+i*4, b[:]); e != nil {
-				return e
-			}
-		}
+	if e = t.writeAppendBytes(base, src, length); e != nil {
+		return e
 	}
 	o.Spans = append(o.Spans, s)
+	return nil
+}
+
+func (t *transaction) writeAppendBytes(at uint64, src io.Reader, length uint64) error {
+	buf := make([]byte, min(length, uint64(BlockSize)))
+	for length > 0 {
+		n := min(length, uint64(len(buf)))
+		if _, err := io.ReadFull(src, buf[:n]); err != nil {
+			return err
+		}
+		if err := t.writeBytes(at, buf[:n]); err != nil {
+			return err
+		}
+		at += n
+		length -= n
+	}
 	return nil
 }
