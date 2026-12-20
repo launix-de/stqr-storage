@@ -547,7 +547,12 @@ native boot helpers. See networkboot/README.md for the complete workflow.
 	case "prepare-logins":
 		return prepareLogins(c, name)
 	case "boot-session-create", "boot-session-delete", "edit-session-create", "edit-session-delete", "clone-session-create", "clone-session-delete":
-		ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+		limit := 2 * time.Minute
+		if cmd == "clone-session-create" {
+			// The gateway polls this single allocation until it completes.
+			limit = 15 * time.Minute
+		}
+		ctx, cancel := context.WithTimeout(ctx, limit)
 		defer cancel()
 		return nativeCommand(ctx, c, cmd, args[1:], *size, *record, *imageName)
 	case "reuse-session-create":

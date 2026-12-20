@@ -5,6 +5,7 @@ The claim connection is owned by the mounted kernel superblock, not a userspace
 helper. EOF triggers revocation and collection. Uncollected sessions retain a
 private recovery marker; restarting a gateway never guesses that they are idle.
 """
+from concurrent.futures import Future
 import json
 import os
 import subprocess
@@ -38,7 +39,7 @@ class NativeSessions:
         self.reaper = threading.Thread(target=self._expire, daemon=True)
         self.reaper.start()
 
-    def allocate(self, mac, ip, lower, release=None):
+    def allocate(self, mac, ip, lower, release=None, *, poll=False):
         with self.lock:
             if self.closed.is_set():
                 raise RuntimeError('gateway is stopping')
@@ -47,12 +48,39 @@ class NativeSessions:
                 if old['ip'] != ip or old['claimed'] or old.get('cleaning'):
                     raise RuntimeError('this MAC already has an active boot session')
                 return old['token']
+            if mac in self.provisioning:
+                if poll:
+                    return None
+                raise RuntimeError('this MAC already has a boot session being provisioned')
             if len(self.items) + len(self.provisioning) >= self.maximum:
                 raise RuntimeError('maximum concurrent boot sessions reached')
-            if mac in self.provisioning:
-                raise RuntimeError('this MAC already has a boot session being provisioned')
             marker = self.runtime / ('boot-' + secrets.token_hex(16) + '.json')
             self.provisioning[mac] = marker
+        if not poll:
+            return self._provision(mac, ip, lower, release, marker)
+
+        # iPXE may close the HTTP request before an ALL round completes.
+        # Keep exactly one provisioner and let the next poll claim its result.
+        result = Future()
+        def run():
+            try:
+                result.set_result(self._provision(mac, ip, lower, release, marker))
+            except Exception as error:
+                result.set_exception(error)
+                if not isinstance(error, subprocess.CalledProcessError) or error.returncode != os.EX_TEMPFAIL:
+                    print(f'Boot provisioning failed: {type(error).__name__}', flush=True)
+        try:
+            threading.Thread(target=run, daemon=True).start()
+        except RuntimeError:
+            with self.lock:
+                self.provisioning.pop(mac, None)
+            raise
+        try:
+            return result.result(timeout=1)
+        except TimeoutError:
+            return None
+
+    def _provision(self, mac, ip, lower, release, marker):
         try:
             options = ['--size', str(self.quota), '--session-record', str(marker)]
             if self.image_name:

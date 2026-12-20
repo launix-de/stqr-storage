@@ -326,7 +326,10 @@ Dependencies:
                         self.send_error(403);return
                     try:
                         version, root_bucket = active_release
-                        token=sessions.allocate(mac,self.client_address[0],root_bucket, release=version)
+                        token=sessions.allocate(mac,self.client_address[0],root_bucket, release=version, poll=True)
+                        if token is None:
+                            self.reply(b'#!ipxe\necho Preparing boot session...\nexit 1\n')
+                            return
                         self.reply(boot_script(sessions.boot_version(token),token))
                     except (RuntimeError,subprocess.CalledProcessError) as error:
                         if isinstance(error, subprocess.CalledProcessError) and error.returncode == os.EX_TEMPFAIL:
