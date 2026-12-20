@@ -5,9 +5,29 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"time"
 
 	"github.com/launix-de/stqr-storage/client"
 )
+
+// Only retry the read-only lookup. A create may already have taken effect.
+func inspectHome(ctx context.Context, c config, name string) (client.BucketIdentity, error) {
+	for attempt := 0; ; attempt++ {
+		bucket, err := client.InspectBucket(ctx, c.URI, c.Username, c.Password, name, "fs")
+		var status *client.StatusError
+		if !errors.As(err, &status) || status.Status != http.StatusServiceUnavailable {
+			return bucket, err
+		}
+		if attempt == 3 {
+			return bucket, errStorageUnavailable
+		}
+		select {
+		case <-ctx.Done():
+			return bucket, ctx.Err()
+		case <-time.After(time.Second):
+		}
+	}
+}
 
 // userHome is a filesystem login policy in the boot client, not a server op.
 func userHome(ctx context.Context, c config, name string, encrypted bool) (map[string]string, error) {
@@ -22,7 +42,7 @@ func userHome(ctx context.Context, c config, name string, encrypted bool) (map[s
 		return nil, &client.StatusError{Status: http.StatusForbidden, Message: "user quota is disabled"}
 	}
 	bucketName := account.Name + "-home"
-	bucket, err := client.InspectBucket(ctx, c.URI, c.Username, c.Password, bucketName, "fs")
+	bucket, err := inspectHome(ctx, c, bucketName)
 	creating := err != nil
 	if creating {
 		var status *client.StatusError
@@ -34,7 +54,7 @@ func userHome(ctx context.Context, c config, name string, encrypted bool) (map[s
 			create = client.CreateEncryptedPrefixBucket
 		}
 		_, createErr := create(ctx, c.URI, c.Username, c.Password, bucketName)
-		bucket, err = client.InspectBucket(ctx, c.URI, c.Username, c.Password, bucketName, "fs")
+		bucket, err = inspectHome(ctx, c, bucketName)
 		if err != nil {
 			return nil, errors.Join(createErr, err)
 		}

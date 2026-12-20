@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"sync"
 	"syscall"
-	"time"
 
 	"github.com/launix-de/stqr-storage/client"
 )
@@ -111,35 +110,26 @@ const sessionUserCreated = "created"
 
 var errSessionProvisioningPending = errors.New("temporary user creation outcome is pending; retain session record and retry collection")
 
-// Readiness is an optimization, not authority to assume a later mutation worked.
-// Wait before issuing credentials/creating a marker so an ordinary startup wait
-// cannot accumulate disposable resources. The durable phases cover later races.
-func waitImageSessionReady(ctx context.Context, c config) error {
-	var reported time.Time
-	for {
-		raw, err := request(ctx, c, client.StatsGet, []byte{0, 0, 0, 0, 0})
-		if err != nil {
-			return err
-		}
-		stats, err := client.DecodeStats(raw)
-		if err != nil {
-			return err
-		}
-		if stats.NodeState == 0 {
-			return nil
-		}
-		if reported.IsZero() || time.Since(reported) >= 10*time.Second {
-			fmt.Fprintln(os.Stderr, "Waiting for cluster: node recovery or maintenance is still in progress")
-			reported = time.Now()
-		}
-		timer := time.NewTimer(time.Second)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return ctx.Err()
-		case <-timer.C:
-		}
+var errStorageUnavailable = errors.New("storage temporarily unavailable")
+
+// Let iPXE retry before allocating a session. Holding an HTTP request open
+// through recovery outlives the boot client's timeout.
+func checkImageSessionReady(ctx context.Context, c config) error {
+	raw, err := request(ctx, c, client.StatsGet, []byte{0, 0, 0, 0, 0})
+	if existingStatus(err, 503) {
+		return errStorageUnavailable
 	}
+	if err != nil {
+		return err
+	}
+	stats, err := client.DecodeStats(raw)
+	if err != nil {
+		return err
+	}
+	if stats.NodeState != 0 {
+		return errStorageUnavailable
+	}
+	return nil
 }
 
 func sessionUserCreationPhase(path string, user, upper, lower client.ID) (string, error) {
