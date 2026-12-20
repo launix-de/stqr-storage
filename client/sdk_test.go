@@ -601,16 +601,21 @@ func TestWaitingForReconnectHonorsEachCallerContext(t *testing.T) {
 		t.Fatal(e)
 	}
 	defer c.Close()
+	defer close(peer.handshakeGate)
 	peer.stallHandshake.Store(true)
 	c.transport.fail(io.EOF)
-	ownerCtx, stopOwner := context.WithTimeout(context.Background(), 5*time.Second)
+	ownerCtx, stopOwner := context.WithCancel(context.Background())
 	defer stopOwner()
 	ownerDone := make(chan error, 1)
 	go func() { _, _, e := c.Get(ownerCtx, ObjectID{1}); ownerDone <- e }()
 	select {
 	case <-peer.handshakeStarted:
-	case <-time.After(2 * time.Second):
-		t.Fatal("reconnect was not attempted")
+	case err := <-ownerDone:
+		t.Fatalf("reconnect ended before the handshake: %v", err)
+	// Both peers derive credentials before this signal. Keep setup independent
+	// of the cancellation deadline measured below, especially under -race.
+	case <-time.After(20 * time.Second):
+		t.Fatal("reconnect did not reach the handshake")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
 	defer cancel()
@@ -625,7 +630,6 @@ func TestWaitingForReconnectHonorsEachCallerContext(t *testing.T) {
 		t.Fatal("a reconnect blocked another caller's cancellation")
 	}
 	c.Close()
-	close(peer.handshakeGate)
 	select {
 	case <-ownerDone:
 	case <-time.After(2 * time.Second):
