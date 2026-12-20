@@ -417,6 +417,11 @@ func TestAccountingWarmFailureIsUnknownAndRetryable(t *testing.T) {
 }
 
 func TestFormat6AccountingUpgrade(t *testing.T) {
+	t.Run("live", func(t *testing.T) { testFormat6AccountingUpgrade(t, false) })
+	t.Run("already-committed", func(t *testing.T) { testFormat6AccountingUpgrade(t, true) })
+}
+
+func testFormat6AccountingUpgrade(t *testing.T, committed bool) {
 	v, name, cache, want := accountingCacheFixture(t)
 	v.mu.Lock()
 	tx := v.transaction()
@@ -434,6 +439,19 @@ func TestFormat6AccountingUpgrade(t *testing.T) {
 		t.Fatal(err)
 	}
 	opts := AccountingOptions{CachePath: cache, Stamp: cacheOwnershipStamp(1), Include: cacheInclude}
+	if committed {
+		// A previous binary committed format 7 but did not migrate the sidecar.
+		upgraded, err := New(name, 0, HDD)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if upgraded.sb.Format != 7 {
+			t.Fatal("expected upgraded disk")
+		}
+		if err := upgraded.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
 	v = reopenAccountingFile(t, name)
 	before := v.IOStats()
 	for i := 0; i < 2; i++ {
@@ -464,5 +482,29 @@ func TestFormat6AccountingUpgrade(t *testing.T) {
 	v.mu.Unlock()
 	if ok {
 		t.Fatal("pre-upgrade counters accepted after a write")
+	}
+}
+
+func TestUpgradeProofRejectsDifferentPredecessor(t *testing.T) {
+	v, _, _, _ := accountingCacheFixture(t)
+	defer v.Close()
+	before := v.sb
+	before.Format = 6
+	before.Generation--
+	before.Sequence--
+	for _, change := range []func(*Superblock){
+		func(b *Superblock) { b.Identity.VolumeID[0] ^= 1 },
+		func(b *Superblock) { b.Generation-- },
+		func(b *Superblock) { b.Sequence-- },
+		func(b *Superblock) { b.LogicalBytes++ },
+		func(b *Superblock) { b.UpgradePending = true },
+		func(b *Superblock) { b.Format = 7 },
+	} {
+		prior := before
+		change(&prior)
+		v.rememberAccountingUpgrade(prior)
+		if v.accountUpgrade != nil {
+			t.Fatal("unrelated generation qualified for accounting reuse")
+		}
 	}
 }
