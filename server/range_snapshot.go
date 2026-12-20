@@ -1169,17 +1169,26 @@ func (r *rangeManager) sendObject(ctx context.Context, p rangePlan, v *volume.Vo
 	}
 	header := client.Encoder{}
 	encodeRangeInfo(&header, key, info)
+	walk := r.server.rangeWalker(ctx, v, pin)
 	var deltaBase [32]byte
 	var deltaHashes [][32]byte
 	if !empty || replaced != nil {
-		sourceDigest, err := r.server.rangePinnedDigest(ctx, v, key, info, pin)
+		digest := sha256.New()
+		digest.Write(header.B)
+		err := walk(func(offset uint64, data []byte) error {
+			chunk := client.Encoder{}
+			chunk.U64(offset)
+			chunk.Blob(data)
+			_, err := digest.Write(chunk.B)
+			return err
+		})
 		if err != nil {
 			return nil, [32]byte{}, err
 		}
 
 		probe := rangeMessage(peerRangeProbe, p.id())
 		probe.B = append(probe.B, header.B...)
-		probe.B = append(probe.B, sourceDigest[:]...)
+		probe.B = digest.Sum(probe.B)
 		if replaced != nil {
 			probe.B[0] = 3
 			probe.U64(*replaced)
@@ -1239,48 +1248,46 @@ func (r *rangeManager) sendObject(ctx context.Context, p rangePlan, v *volume.Vo
 	if _, err := r.call(ctx, p.Target, peerRangeObject, e.B); err != nil {
 		return nil, [32]byte{}, err
 	}
-	if pin != nil {
-		err = r.server.walkRangePin(ctx, v, pin, func(offset uint64, payload []byte) error {
-			unchanged := func(at, stop int) bool {
-				pos := offset + uint64(at)
-				return useDelta && pos%rangeDeltaPage == 0 && pos/rangeDeltaPage < uint64(len(deltaHashes)) && sha256.Sum256(payload[at:stop]) == deltaHashes[pos/rangeDeltaPage]
-			}
-			for at := 0; at < len(payload); {
-				start := at
-				stop := len(payload)
-				if useDelta {
-					stop = min(at+rangeDeltaPage, len(payload))
-					if unchanged(at, stop) {
-						at = stop
-						continue
-					}
-					// Adjacent changed pages share one request, up to the normal
-					// 1-MiB message bound; scattered updates keep their gaps.
-					for stop < len(payload) {
-						next := min(stop+rangeDeltaPage, len(payload))
-						if unchanged(stop, next) {
-							break
-						}
-						stop = next
-					}
+	err = walk(func(offset uint64, payload []byte) error {
+		unchanged := func(at, stop int) bool {
+			pos := offset + uint64(at)
+			return useDelta && pos%rangeDeltaPage == 0 && pos/rangeDeltaPage < uint64(len(deltaHashes)) && sha256.Sum256(payload[at:stop]) == deltaHashes[pos/rangeDeltaPage]
+		}
+		for at := 0; at < len(payload); {
+			start := at
+			stop := len(payload)
+			if useDelta {
+				stop = min(at+rangeDeltaPage, len(payload))
+				if unchanged(at, stop) {
+					at = stop
+					continue
 				}
-				piece := payload[start:stop]
-				pos := offset + uint64(start)
-				at = stop
-				chunk := client.Encoder{}
-				chunk.U64(pos)
-				chunk.Blob(piece)
-				hash.Write(chunk.B)
-				e := rangeMessage(peerRangeChunk, id)
-				e.ID(transfer)
-				e.B = append(e.B, chunk.B...)
-				if _, err := r.call(ctx, p.Target, peerRangeChunk, e.B); err != nil {
-					return err
+				// Adjacent changed pages share one request, up to the normal
+				// 1-MiB message bound; scattered updates keep their gaps.
+				for stop < len(payload) {
+					next := min(stop+rangeDeltaPage, len(payload))
+					if unchanged(stop, next) {
+						break
+					}
+					stop = next
 				}
 			}
-			return nil
-		})
-	}
+			piece := payload[start:stop]
+			pos := offset + uint64(start)
+			at = stop
+			chunk := client.Encoder{}
+			chunk.U64(pos)
+			chunk.Blob(piece)
+			hash.Write(chunk.B)
+			e := rangeMessage(peerRangeChunk, id)
+			e.ID(transfer)
+			e.B = append(e.B, chunk.B...)
+			if _, err := r.call(ctx, p.Target, peerRangeChunk, e.B); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, [32]byte{}, err
 	}

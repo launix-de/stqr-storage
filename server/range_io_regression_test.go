@@ -167,7 +167,7 @@ func TestCatchupWritesOnlyChangedPages(t *testing.T) {
 	if e != nil || !bytes.Equal(got, expected) {
 		t.Fatal("delta lost bytes", info, e)
 	}
-	if written > 128<<10 {
+	if read > 1536<<10 || written > 128<<10 {
 		t.Fatalf("2-byte update after bulk copy caused full catch-up: source reads=%d bytes, target writes=%d bytes", read, written)
 	}
 }
