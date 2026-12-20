@@ -15,6 +15,7 @@ import (
 // Entries live only while callers hold a reference, including gate waiters.
 type rangeExecution struct {
 	gate   chan struct{}
+	done   chan struct{}
 	urgent atomic.Int64
 	refs   int // protected by executionsMu
 }
@@ -29,7 +30,7 @@ func (r *rangeManager) executeMove(ctx context.Context, p rangePlan, foreground 
 	}
 	e := runtime.executions[id]
 	if e == nil {
-		e = &rangeExecution{gate: make(chan struct{}, 1)}
+		e = &rangeExecution{gate: make(chan struct{}, 1), done: make(chan struct{})}
 		runtime.executions[id] = e
 	}
 	e.refs++
@@ -45,6 +46,7 @@ func (r *rangeManager) executeMove(ctx context.Context, p rangePlan, foreground 
 		e.refs--
 		if e.refs == 0 {
 			delete(runtime.executions, id)
+			close(e.done)
 		}
 		runtime.executionsMu.Unlock()
 	}()

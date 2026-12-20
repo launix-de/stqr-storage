@@ -871,3 +871,45 @@ func TestUserQuotaPendingBootstrapWakesOnlyAfterPublisherDrains(t *testing.T) {
 		t.Fatal("last publisher did not recover exact usage", n, err)
 	}
 }
+
+func TestCloneUsageRequiresMatchingPrimaryPartitions(t *testing.T) {
+	a := client.RangeEntry{OwnerEpoch: 1, PolicyVersion: 1, Locations: []client.Location{{Node: client.ID{1}}}}
+	b := client.RangeEntry{OwnerEpoch: 1, PolicyVersion: 1, Locations: []client.Location{{Node: client.ID{1}, Volume: client.ID{2}}}}
+	if !sameClonePrimaries([]client.RangeEntry{a}, []client.RangeEntry{b}) {
+		t.Fatal("different disks on the same primary should share the cut")
+	}
+	for _, bad := range []client.RangeEntry{{}, {OwnerEpoch: 1, PolicyVersion: 1, Locations: []client.Location{{Node: client.ID{2}}}}, {State: 4, Locations: b.Locations}, {PrefixBits: 1, Locations: b.Locations}} {
+		if sameClonePrimaries([]client.RangeEntry{a}, []client.RangeEntry{bad}) {
+			t.Fatal("accepted inconsistent cut", bad)
+		}
+	}
+}
+
+func TestFreshCloneUsesWarmInheritedCountWithoutStorage(t *testing.T) {
+	local, src, dst, link := client.ID{1}, client.ID{2}, client.ID{3}, client.ID{4}
+	s := &Server{controller: &clusterController{}, control: &controlRuntime{ledger: &controlLedger{node: local, slot: &controlSlot{Claim: controlClaim{FrozenBuckets: []client.ID{src, dst}}}}}, bucketsByID: make(map[volume.ID]*Bucket)}
+	var patches []client.MapPatch
+	for _, id := range []client.ID{src, dst} {
+		s.bucketsByID[volume.ID(id)] = &Bucket{server: s, description: BucketDescription{ID: id.String(), State: BucketActive, Revision: 1}}
+		patches = append(patches, client.MapPatch{Membership: 1, Generation: 1, Revision: 1, Bucket: id, ToEnd: true, Entries: []client.RangeEntry{{PolicyVersion: 1, OwnerEpoch: 1, Locations: []client.Location{{Node: local}}}}, Addresses: []client.NodeAddress{{Node: local, Addresses: []string{"http://local:7419"}}}})
+	}
+	placement, err := buildPlacement(patches)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.placement.Store(placement)
+	parent, child := s.bucketsByID[volume.ID(src)], s.bucketsByID[volume.ID(dst)]
+	parent.description.ClonePeers = []BucketClonePeer{{Direction: "parent", Bucket: client.ID{5}.String(), Link: client.ID{6}.String()}}
+	parent.usage = bucketUsage{valid: true, placement: placement, generation: 1, bytes: 12345}
+	d := child.Describe()
+	d.ClonePeers = []BucketClonePeer{{Direction: "parent", Bucket: src.String(), Link: link.String()}}
+	d.Receipts = []BucketReceipt{{ID: link.String(), Opcode: client.BucketClone, Status: 200}}
+	view := &systemView{placement: placement, descriptions: []BucketDescription{d}}
+	if n, err := child.plannedLogicalUsage(view); err != nil || n != 12345 {
+		t.Fatal(n, err)
+	}
+	s.control.ledger.slot = nil
+	if child.cloneUsageSource(view, d) != nil {
+		t.Fatal("reused a clone receipt outside its round")
+	}
+}

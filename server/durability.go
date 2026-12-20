@@ -158,12 +158,12 @@ func (s *Server) executeSync(ctx context.Context, m client.Message, ws *wsSessio
 	if _, err = b.authorize(p, permission); err != nil {
 		return nil, 0, err
 	}
-	s.opMu.Lock()
+	// The durability ledger owns both the sequence and the volume cut.
+	// An unrelated control round may be awaiting a peer for minutes.
 	s.durability.mu.Lock()
 	state := s.durability.buckets[bucket]
 	if state == nil || seq > state.sequence {
 		s.durability.mu.Unlock()
-		s.opMu.Unlock()
 		return nil, 0, fail(412, "unknown durability mark")
 	}
 	cut := state.sequence
@@ -172,7 +172,6 @@ func (s *Server) executeSync(ctx context.Context, m client.Message, ws *wsSessio
 		volumes = append(volumes, durabilityVolume{v, g})
 	}
 	s.durability.mu.Unlock()
-	s.opMu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return nil, 0, err
 	}

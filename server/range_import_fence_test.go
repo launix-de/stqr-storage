@@ -314,3 +314,58 @@ func TestRangeImportProbeRejectsStaleDurableMemo(t *testing.T) {
 		t.Fatal("stale memo accepted different target bytes with identical shape")
 	}
 }
+
+func TestLiveHandoffRoutesWriteAfterTargetDurability(t *testing.T) {
+	source, target, _, probe, b, plan := rangeImportFixture(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	entered, release := make(chan struct{}), make(chan struct{})
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	}()
+	probe.mu.Lock()
+	probe.entered, probe.release = entered, release
+	probe.mu.Unlock()
+	moved := make(chan error, 1)
+	go func() { moved <- source.node.scopes.move(ctx, plan) }()
+	select {
+	case <-entered:
+	case err := <-moved:
+		t.Fatal("move ended before target checkpoint", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	id := volume.ObjectID{1}
+	p := userPrincipal(t, source.node)
+	data, _, err := b.Get(ctx, p, id)
+	if err != nil || !bytes.Equal(data, bytes.Repeat([]byte{1}, 32<<10)) {
+		t.Fatal("source read during cutover", err)
+	}
+	done := make(chan error, 1)
+	input := bytes.NewReader([]byte("new value"))
+	opts := volume.Options{RequestID: volume.ID(client.NewRequestID())}
+	go rangeAdmissionRequestProbe(ctx, b, p, id, "put", input, opts, done)
+	waitRangeAdmissionProbe(t, done)
+	close(release)
+	if err = <-moved; err != nil {
+		t.Fatal(err)
+	}
+	var redirect *objectRedirect
+	if err = <-done; !errors.As(err, &redirect) || redirect.patch.Entries[0].Locations[0].Node != plan.Target || input.Len() != 9 {
+		t.Fatal("expected redirect before payload consumption", err, input.Len())
+	}
+	dst, err := target.node.Bucket(b.ID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = dst.PutReader(ctx, p, id, input, 9, opts); err != nil {
+		t.Fatal(err)
+	}
+	if data, _, err = dst.Get(ctx, p, id); err != nil || string(data) != "new value" {
+		t.Fatal("post-handoff write", err)
+	}
+}

@@ -1017,3 +1017,13 @@ func (a *accountingRangeIndex) rootsWouldBeExact(all map[ID]bucketAllocation, ov
 	}
 	return true
 }
+
+// AccountingRangeUnchanged reports whether the pinned prefix has seen any
+// record publication, including same-length overwrites and request receipts.
+func (v *Volume) AccountingRangeUnchanged(t AccountingRangeToken) bool {
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	lease, ok := v.rangeAccountingLeases[t.scope]
+	return ok && lease.r == t.Range && lease.sequence == t.sequence &&
+		v.rangeAccounting != nil && v.rangeAccounting.rows[t.Range] == lease.row && lease.row.sequence == t.sequence
+}

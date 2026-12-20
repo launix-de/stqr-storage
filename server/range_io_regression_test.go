@@ -109,6 +109,12 @@ func TestCatchupWritesOnlyChangedPages(t *testing.T) {
 	if _, _, err = r.sendSnapshot(ctx, plan, false); err != nil {
 		t.Fatal(err)
 	}
+	for _, read := range []bool{false, true} {
+		var redirect *objectRedirect
+		if e := target.node.checkObjectOwner(b.ID(), oid, read); !errors.As(e, &redirect) || redirect.patch.Entries[0].Locations[0].Node != plan.Source {
+			t.Fatalf("incoming target read=%v should redirect to source: %v", read, e)
+		}
+	}
 	malformed := rangeMessage(peerRangeObject, plan.id())
 	binary.LittleEndian.PutUint16(malformed.B[:2], 2)
 	malformed.ID(client.NewRequestID())
@@ -116,11 +122,22 @@ func TestCatchupWritesOnlyChangedPages(t *testing.T) {
 		t.Fatal("truncated delta accepted", e)
 	}
 
+	seed, err := observeRangeAccounting(src, plan, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.ReleaseAccountingRange(seed.token)
 	if _, err = b.PutRange(ctx, actor, oid, 0, []byte{2}, volume.Options{RequestID: volume.ID(client.NewRequestID())}); err != nil {
 		t.Fatal(err)
 	}
-	if err = r.fence(plan.id()); err != nil {
-		t.Fatal(err)
+	if err = r.fenceSnapshot(plan.id(), map[*volume.Volume]*rangeAccountingSeed{src: seed}); !errors.Is(err, volume.ErrBusy) {
+		t.Fatal("same-length overwrite must invalidate the cut", err)
+	}
+	if _, err = b.PutRange(ctx, actor, oid, 1, []byte{3}, volume.Options{RequestID: volume.ID(client.NewRequestID())}); err != nil {
+		t.Fatal("current owner stopped accepting writes after invalidation", err)
+	}
+	if data, _, e := b.Get(ctx, actor, oid); e != nil || !bytes.Equal(data[:2], []byte{2, 3}) {
+		t.Fatal("read during migration", e)
 	}
 	// Bulk progress is intentionally accepted, not yet durable. Establish an
 	// explicit baseline before measuring the incremental catch-up write cost.
@@ -128,7 +145,7 @@ func TestCatchupWritesOnlyChangedPages(t *testing.T) {
 		t.Fatal(err)
 	}
 	rb, wb := testStorageReadBytes(src.IOStats()), dst.IOStats().WriteBytes
-	if _, _, err = r.sendSnapshot(ctx, plan, true); err != nil {
+	if _, _, err = r.transferSnapshot(ctx, plan, true, true); err != nil {
 		t.Fatal(err)
 	}
 	read, written := testStorageReadBytes(src.IOStats())-rb, dst.IOStats().WriteBytes-wb
@@ -140,11 +157,11 @@ func TestCatchupWritesOnlyChangedPages(t *testing.T) {
 	got, info, e := h.Get(volume.Key{Bucket: b.ID(), Object: oid})
 	h.Close()
 	expected := bytes.Repeat([]byte{1}, 1<<20)
-	expected[0] = 2
+	expected[0], expected[1] = 2, 3
 	if e != nil || !bytes.Equal(got, expected) {
 		t.Fatal("delta lost bytes", info, e)
 	}
 	if written > 128<<10 {
-		t.Fatalf("1-byte update after bulk copy caused full catch-up: source reads=%d bytes, target writes=%d bytes", read, written)
+		t.Fatalf("2-byte update after bulk copy caused full catch-up: source reads=%d bytes, target writes=%d bytes", read, written)
 	}
 }

@@ -212,6 +212,35 @@ class Sessions(unittest.TestCase):
                 self.assertEqual(sessions.retries,{})
             finally:sessions.close()
 
+    def test_boot_poll_keeps_one_clone_and_pins_release(self):
+        started, finish = threading.Event(), threading.Event()
+        provision = self.provision(dict(self.session(), mode='clone'))
+        def command(*args, **kwargs):
+            if 'clone-session-create' in args:
+                started.set()
+                if not finish.wait(5):
+                    raise RuntimeError('test timeout')
+            return provision(*args, **kwargs)
+        with tempfile.TemporaryDirectory() as directory, patch('native_sessions.ctl', side_effect=command) as ctl:
+            sessions = NativeSessions('config', directory, 16, 1, clone=True)
+            try:
+                self.assertIsNone(sessions.allocate('mac', 'ip', 'lower', release='original', poll=True))
+                self.assertTrue(started.is_set())
+                self.assertIsNone(sessions.allocate('mac', 'ip', 'lower', poll=True))
+                finish.set()
+                for _ in range(100):
+                    token = sessions.allocate('mac', 'ip', 'lower', release='later', poll=True)
+                    if token:
+                        break
+                    threading.Event().wait(.01)
+                self.assertEqual(sessions.boot_version(token), 'original')
+                self.assertEqual(ctl.call_count, 1)
+                with self.assertRaises(RuntimeError):
+                    sessions.allocate('mac', 'other-ip', 'lower', poll=True)
+            finally:
+                finish.set()
+                sessions.close()
+
     def test_slow_provision_does_not_block_other_mac_claim_or_release(self):
         with tempfile.TemporaryDirectory() as directory:
             started,finish=threading.Event(),threading.Event()
@@ -232,6 +261,9 @@ class Sessions(unittest.TestCase):
                 worker.start()
                 try:
                     self.assertTrue(started.wait(2))
+                    with patch('native_sessions.ctl') as duplicate:
+                        self.assertIsNone(sessions.allocate('slow','ip','slow',poll=True))
+                        duplicate.assert_not_called()
                     with self.assertRaisesRegex(RuntimeError,'being provisioned'):
                         sessions.allocate('slow','ip','lower')
                     token=sessions.allocate('fast','ip','lower')

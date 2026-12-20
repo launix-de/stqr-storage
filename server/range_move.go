@@ -133,16 +133,21 @@ func (r *rangeManager) moveSerial(ctx context.Context, p rangePlan) (retErr erro
 				return err
 			}
 		}
-		stage = "source fence"
-		if err := r.fence(id); err != nil {
-			return err
+		// Validate the observed prefix at cutover. Replica relocation
+		// additionally transfers abort history before the snapshot.
+		online := !fenced && !p.ReplicaRelocate && (p.Source == p.Target || len(r.sourceVolumes(p)) > 0)
+		if !online {
+			stage = "source fence"
+			if err := r.fence(id); err != nil {
+				return err
+			}
 		}
 		stage = "abort history"
 		if err := r.sendReplicaAbortHistory(ctx, p); err != nil {
 			return err
 		}
 		stage = "final snapshot"
-		digest, target, err := r.sendSnapshot(ctx, p, true)
+		digest, target, err := r.transferSnapshot(ctx, p, true, online)
 		if err != nil {
 			return err
 		}

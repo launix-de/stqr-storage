@@ -194,11 +194,6 @@ func (s *Server) executeObjects(m client.Message, ws *wsSession, p principal) ([
 			return nil, 0, fail(400, "accepted wrapper requires mutation")
 		}
 	}
-	op, d, err := s.parseObjectEnvelope(m, ws, p, accepted)
-	if err != nil {
-		return nil, 0, err
-	}
-	op.accepted = accepted
 	ctx := s.ctx
 	if p.requestContext != nil {
 		ctx = p.requestContext
@@ -206,6 +201,18 @@ func (s *Server) executeObjects(m client.Message, ws *wsSession, p principal) ([
 	if ws != nil {
 		ctx = ws.objectContext(m.ID)
 	}
+	op, d, err := s.parseObjectEnvelope(m, ws, p, accepted)
+	for err != nil {
+		var wait *rangeSnapshotWait
+		if !errors.As(err, &wait) {
+			return nil, 0, err
+		}
+		if err = wait.wait(ctx); err != nil {
+			return nil, 0, err
+		}
+		op, d, err = s.parseObjectEnvelope(m, ws, p, accepted)
+	}
+	op.accepted = accepted
 	if m.Opcode == 0x0100 || m.Opcode == 0x0101 || m.Opcode == 0x0107 {
 		ctx = bindObjectRequest(ctx, m)
 	}
