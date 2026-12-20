@@ -348,7 +348,12 @@ func (b *Bucket) pinnedLogicalUsageReady() (uint64, bool, error) {
 // defensively here too: an absent, partial, held or malformed map is unknown,
 // never a proof of zero. No ancestor/native metadata is needed for this proof.
 func stableForeignPrimaryCoverage(entries []client.RangeEntry, local client.ID) bool {
-	if local == (client.ID{}) || len(entries) == 0 {
+	return local != (client.ID{}) && stablePrimaryCoverage(entries, local)
+}
+
+// A zero excluded node validates the full partition regardless of ownership.
+func stablePrimaryCoverage(entries []client.RangeEntry, excluded client.ID) bool {
+	if len(entries) == 0 {
 		return false
 	}
 	var expected client.ObjectID
@@ -358,7 +363,7 @@ func stableForeignPrimaryCoverage(entries []client.RangeEntry, local client.ID) 
 			return false
 		}
 		first := entry.Locations[0]
-		if first.Role != 0 || first.Node == (client.ID{}) || first.Node == local {
+		if first.Role != 0 || first.Node == (client.ID{}) || first.Node == excluded {
 			return false
 		}
 		primaries := 0

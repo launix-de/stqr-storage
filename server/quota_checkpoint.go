@@ -453,6 +453,14 @@ func (c *clusterController) ensureQuotaAllocations(ctx context.Context) {
 func (b *Bucket) plannedLogicalUsage(view *systemView) (uint64, error) {
 	for _, d := range view.descriptions {
 		if d.ID == b.ID().String() && len(d.ClonePeers) > 0 {
+			if source := b.cloneUsageSource(view, d); source != nil {
+				// Reuse a warm counter. A cold source is primed once under
+				// its own identity so the next clone can reuse it too.
+				if n, err := source.observedLogicalUsageMode(false); err == nil {
+					return n, nil
+				}
+				return source.logicalUsage()
+			}
 			return b.plannedCowUsage(view)
 		}
 	}

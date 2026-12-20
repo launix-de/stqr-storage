@@ -395,3 +395,27 @@ func TestConnectionCheckpointConcurrentCapturedCut(t *testing.T) {
 	}
 	t.Log("logical_connection_fences=32 independent_volumes=2 raw_syncs=8 later_touch_retained=true")
 }
+
+func TestBucketSyncDuringControlRound(t *testing.T) {
+	s, b, p, stores, _ := checkpointServerFixture(t)
+	publishCheckpointServerCut(t, s, b, stores)
+	m := checkpointServerMessage(t, s, b)
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	done := make(chan error, 1)
+	go func() {
+		_, status, err := s.executeSync(context.Background(), m, nil, p)
+		if status != 200 && err == nil {
+			err = client.ErrProtocol
+		}
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("bucket sync blocked by unrelated control round")
+	}
+}
