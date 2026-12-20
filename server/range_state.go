@@ -120,7 +120,7 @@ type rangeManager struct {
 	activeTxns       map[volume.ID]map[[32]byte]*rangeTxn
 	order            [][32]byte
 	initialized      bool
-	memoCursor       *volume.Key
+	memoCursor       *volume.ObjectID
 	needRebuild      atomic.Bool
 	rebuildWake      chan struct{}
 }
@@ -963,6 +963,7 @@ func (r *rangeManager) guard(bucket volume.ID, object volume.ObjectID) (func(), 
 // A caller may wait only AFTER dropping its complete object/identity guard,
 // then plan and validate again. Subscriptions may also return the503 directly.
 type rangeSnapshotWait struct {
+	incoming    *rangeTxn
 	manager     *rangeManager
 	transaction *rangeTxn
 	execution   *rangeExecution
@@ -972,6 +973,27 @@ type rangeSnapshotWait struct {
 func (*rangeSnapshotWait) Error() string { return "range snapshot admission is busy; retry" }
 func (*rangeSnapshotWait) Unwrap() error { return volume.ErrBusy }
 func (w *rangeSnapshotWait) wait(ctx context.Context) error {
+	if w.incoming != nil {
+		// Object stripes have been released. Recover a delayed COMMIT using
+		// the same durable proofs as the background delivery.
+		p := w.incoming.plan
+		id := p.id()
+		e := rangeMessage(peerRangeState, id)
+		e.B[0] = 2
+		body, err := w.manager.call(ctx, p.Source, peerRangeState, e.B)
+		if err != nil {
+			return err
+		}
+		if len(body) == 0 {
+			return &objectRedirect{patch: p.Before, temporary: true}
+		}
+		c, err := decodeRangeCommit(body)
+		if err != nil || c.ID != id {
+			return client.ErrProtocol
+		}
+		_, err = w.manager.commit(c)
+		return err
+	}
 	if w.activation != nil && w.execution == nil {
 		select {
 		case <-ctx.Done():
@@ -1076,6 +1098,9 @@ func (r *rangeManager) tryIncoming(bucket volume.ID, object volume.ObjectID) (bo
 	defer r.mu.Unlock()
 	t := r.incomingLocked(bucket, object)
 	if t != nil && t.targetReady.RecordSequence != 0 {
+		if !t.plan.ram() {
+			return false, &rangeSnapshotWait{manager: r, incoming: t}
+		}
 		// The source may already have redirected this very request here.
 		// Recheck after COMMIT instead of bouncing it to the old owner.
 		if t.activated == nil {

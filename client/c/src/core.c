@@ -907,7 +907,7 @@ static int dispatch_update(stqr_client *c, unsigned opcode, struct buf *m) {
 }
 /* The node supplies one authoritative range in a redirect. Validate the
  * bucket/range before selecting its primary address; never guess another node. */
-static int redirect_patch(stqr_client *c, const stqr_u8 *raw, size_t size) {
+static int redirect_patch(stqr_client *c, const stqr_u8 *raw, size_t size, int status) {
     struct buf d = {.p = (stqr_u8 *)raw, .n = size};
     const stqr_u8 *p, *start; stqr_id owner = {{0}};
     stqr_u64 n, j; unsigned bits; char endpoint[512] = {0};
@@ -953,7 +953,7 @@ static int redirect_patch(stqr_client *c, const stqr_u8 *raw, size_t size) {
     if (readvar(&d)!=0 || done(&d) || !endpoint[0]) return -EPROTO;
     /* parse_url validates schemes/authority when the redirect is followed. */
     memcpy(c->redirect,endpoint,sizeof(endpoint));
-    if (c->status == 302) return 0; /* one request, never the whole prefix */
+    if (status == 302) return 0; /* one request, never the whole prefix */
     {
         struct sq_route **at=&c->routes;
         unsigned bit;
@@ -1034,7 +1034,7 @@ static int reply_active(stqr_client *c, unsigned op, stqr_id id, struct buf *res
               for (j = 0; j < i; j++) if (tags[j] == tags[i]) headers.err = -EPROTO;
               { const stqr_u8 *value = readblob(&headers, &n);
                 if (tags[i] == 2 && (c->status == 301 || c->status == 302) && !headers.err) {
-                    int decoded = redirect_patch(c,value,n);
+                    int decoded = redirect_patch(c,value,n,c->status);
                     if (decoded) headers.err = decoded;
                 }
                 if (tags[i] == 51 && op == 1 && !headers.err) {
@@ -1116,7 +1116,7 @@ static int request_payload(stqr_client *c, unsigned op, struct buf *body, stqr_i
     if (mutation && any_lost(c) && !accepted_visibility_after_loss(c,op,mutation)) return -ESTALE;
     if (body->err) return body->err;
     if (zero(id.bytes,16)) { if (mutation) return -EINVAL; if ((err=stqr_request_id(&id))) return err; }
-    for (unsigned redirects=0;redirects<16;) {
+    for (unsigned redirects=0,temporary=0;redirects<16;) {
         struct buf wrapped={0}; unsigned wire_op=op; struct buf *wire_body=body; int submitted=0;
         /* Redirect/reconnect can change the peer's accepted capabilities. */
         if(mutation && any_lost(c) && !accepted_visibility_after_loss(c,op,mutation))return -ESTALE;
@@ -1154,6 +1154,8 @@ static int request_payload(stqr_client *c, unsigned op, struct buf *body, stqr_i
             continue;
         }
         if (err && (c->status==301 || c->status==302) && c->redirect[0]) {
+            if(c->status==302 && ++temporary>(mutation?1U:2U))return -ELOOP;
+            if(c->status==301)temporary=0;
             redirects++;
             char endpoint[512]; stqr_u64 revision=c->redirect_revision, epoch=c->redirect_epoch;
             stqr_id runtime=c->redirect_runtime;

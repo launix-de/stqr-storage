@@ -96,12 +96,21 @@ test("routing map is scoped to its bucket and affected range", () => {
     .u8(0)
     .u16(0)
     .u32(0)
-    .v(1)
+    .v(2)
     .id("3".repeat(32))
     .v(1)
     .text("http://localhost:7420")
+    .id("6".repeat(32))
+    .v(1)
+    .text("http://localhost:7421")
     .v(0);
-  c.learn(writer.bytes(), "5".repeat(64));
+  const hint = new Writer().id("6".repeat(32)).raw(new Uint8Array(32)).u16(1);
+  c.learn(writer.bytes(), "5".repeat(64), false, hint.bytes());
+  const route = c.route("5".repeat(64));
+  assert.equal(route.next.endpoint, "http://localhost:7421/");
+  assert.equal(route.next.end, "8" + "0".repeat(63));
+  c.learn(writer.bytes(), "5".repeat(64), true);
+  assert.equal(c.route("5".repeat(64)), route);
   assert.equal(c.route("5".repeat(64)).endpoint, "http://localhost:7420/");
   assert.equal(c.route("5".repeat(64)).epoch, 3n);
   const other = new Client({

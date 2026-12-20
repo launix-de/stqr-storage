@@ -30,7 +30,7 @@ struct sq_async {
     stqr_u32 *permissions;
     stqr_u64 *append_start;
     stqr_object_id object;
-    unsigned op, wire_op, redirects;
+    unsigned op, wire_op, redirects, temporary;
     stqr_u64 offset, length, sequence, cut;
     stqr_u64 retry_at, fence_deadline;
     int mutation, fire, error, status, transport_failed, ranged;
@@ -418,12 +418,12 @@ static int async_submit(stqr_client *c,unsigned op,struct buf *body,stqr_id id,
 static int async_headers(stqr_client *c,struct sq_async *p,struct buf *m,int *status) {
     struct buf headers={0};const stqr_u8 *raw;size_t n;stqr_u64 count,tags[64];unsigned i,j;
     *status=(int)readvar(m);raw=readblob(m,&n);headers.p=(stqr_u8 *)raw;headers.n=n;
-    c->query=p->object;c->query_valid=!zero(p->object.bytes,32);c->redirect[0]=0;
+    c->query=p->object;c->query_valid=p->body.n>=80;c->redirect[0]=0;
     count=readvar(&headers);if(count>64)headers.err=-EPROTO;
     for(i=0;i<count&&!headers.err;i++) {
         tags[i]=readvar(&headers);for(j=0;j<i;j++)if(tags[j]==tags[i])headers.err=-EPROTO;
         raw=readblob(&headers,&n);
-        if(tags[i]==2 && (*status==301||*status==302) && !headers.err)headers.err=redirect_patch(c,raw,n);
+        if(tags[i]==2 && (*status==301||*status==302) && !headers.err)headers.err=redirect_patch(c,raw,n,*status);
         if((tags[i]==48||tags[i]==49) && !headers.err){struct buf mark={.p=(stqr_u8 *)raw,.n=n};headers.err=tags[i]==48?observe_mark(c,&mark):confirm_mark(c,&mark);mark.pos=0;if(!headers.err)headers.err=decode_mark(&mark,&p->receipt_mark);}
     }
     if(m->err||done(&headers)||*status<100||*status>599)return -EPROTO;
@@ -576,7 +576,9 @@ static int async_dispatch(stqr_client *c,unsigned kind,unsigned op,const stqr_u8
     if(op!=p->wire_op)return -EPROTO;
     err=async_headers(c,p,m,&status);if(err)return err;
     c->status=status;
-    if((status==301||status==302)&&c->redirect[0]&&++p->redirects<=16) {
+    if(status==301)p->temporary=0;
+    if(status==302 && ++p->temporary>(p->mutation?1U:2U))err=-ELOOP;
+    else if((status==301||status==302)&&c->redirect[0]&&++p->redirects<=16) {
         char endpoint[512];stqr_u64 revision=c->redirect_revision,epoch=c->redirect_epoch;stqr_id runtime=c->redirect_runtime;
         memcpy(endpoint,c->redirect,sizeof(endpoint));
         err=select_endpoint(c,endpoint);

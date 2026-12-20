@@ -124,33 +124,14 @@ func (r *rangeManager) moveSerial(ctx context.Context, p rangePlan) (retErr erro
 		return err
 	}
 	if !committed && !ramHandled {
-		// Online inventory validates its source observation before publication.
-		// A second pass is only needed for a fenced transfer or to preflight
-		// physical credits before the old owner can relinquish authority.
-		online := !fenced && !p.ReplicaRelocate && (p.Source == p.Target || len(r.sourceVolumes(p)) > 0)
-		b, err := r.server.Bucket(volume.ID(p.Before.Bucket))
-		if err != nil {
-			return err
-		}
-		limits := quotaPolicy(b.storageDescription()).Limits
-		if !fenced && (!online || limits.Accounting == "physical" && !limits.Unlimited) {
-			stage = "bulk copy"
-			if _, _, err := r.sendSnapshot(ctx, p, false); err != nil {
-				if statusOf(err) == 507 {
-					return r.cancelBeforeFence(ctx, p, err)
-				}
-				return err
-			}
-		}
+		// The target checkpoints this same import before the source validates
+		// its observation. Physical credit checks never require a second copy.
+		online := !fenced && (p.Source == p.Target || len(r.sourceVolumes(p)) > 0)
 		if !online {
 			stage = "source fence"
 			if err := r.fence(id); err != nil {
 				return err
 			}
-		}
-		stage = "abort history"
-		if err := r.sendReplicaAbortHistory(ctx, p); err != nil {
-			return err
 		}
 		stage = "final snapshot"
 		digest, target, err := r.transferSnapshot(ctx, p, true, online)
