@@ -44,15 +44,15 @@ func (c *Client) routeVia(m *Message, routes *PartialMap) (string, ID, error) {
 	binary.LittleEndian.PutUint64(m.Body[48:56], revision)
 	binary.LittleEndian.PutUint64(m.Body[56:64], entry.OwnerEpoch)
 	copy(m.Body[64:80], entry.Runtime[:])
+	if len(addresses) == 0 {
+		return c.endpoint, ID{}, nil
+	}
 	var owner ID
 	for _, loc := range entry.Locations {
 		if loc.Role == 0 {
 			owner = loc.Node
 			break
 		}
-	}
-	if len(addresses) == 0 {
-		return c.endpoint, ID{}, nil
 	}
 	// A failed primary transport may change a read source, never the write
 	// authority. Select only nodes in this object's committed replica set.
@@ -215,8 +215,16 @@ func (c *Client) learnGoAway(endpoint string, m Message) error {
 // mutation whose reply could be lost across process death. Learned ranges avoid
 // subsequent round trips; another known member can answer when the seed pauses.
 func (c *Client) ensureRoute(ctx context.Context, m Message) error {
+	var object ObjectID
+	copy(object[:], m.Body[16:48])
+	if c.routes.known(c.bucket, object) {
+		return nil
+	}
 	c.mu.Lock()
-	enabled := c.clusterRouting
+	if !c.clusterRouting {
+		c.mu.Unlock()
+		return nil
+	}
 	nodes := make(map[string]ID, len(c.routers))
 	priorities := make(map[string]int, len(c.routers))
 	for endpoint, node := range c.routers {
@@ -229,14 +237,6 @@ func (c *Client) ensureRoute(ctx context.Context, m Message) error {
 		}
 	}
 	c.mu.Unlock()
-	if !enabled {
-		return nil
-	}
-	var object ObjectID
-	copy(object[:], m.Body[16:48])
-	if _, _, _, _, known := c.routes.Lookup(c.bucket, object); known {
-		return nil
-	}
 	endpoints := make([]string, 0, len(nodes))
 	for endpoint := range nodes {
 		endpoints = append(endpoints, endpoint)

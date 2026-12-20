@@ -351,6 +351,7 @@ func (c *clusterController) changeWithExclusion(ctx context.Context, next *clien
 	}
 	// Only account allocations whose members or read ancestors can change
 	// need a new usage cut. An unrelated control round retains the old epoch.
+	frozen = append([]client.ID(nil), frozen...)
 	descriptions := c.server.bucketSnapshots()
 	view := c.server.currentSystem.Load()
 	if index, err := c.server.accountIndex(); err == nil {
@@ -753,9 +754,7 @@ func (s *Server) executeGlobalAdmin(m client.Message, actor principal) ([]byte, 
 		if len(m.Body) < 16 {
 			return nil, 0, client.ErrProtocol
 		}
-		var bucket client.ID
-		copy(bucket[:], m.Body[:16])
-		frozen = []client.ID{bucket}
+		frozen = []client.ID{client.ID(m.Body[:16])}
 	}
 	if m.Opcode == bucketSetPlacementGroup {
 		d := client.Decoder{B: m.Body}
@@ -778,9 +777,7 @@ func (s *Server) executeGlobalAdmin(m client.Message, actor principal) ([]byte, 
 				if err != nil {
 					return nil, 0, err
 				}
-				if !hasControlNode(frozen, client.ID(id)) {
-					frozen = append(frozen, client.ID(id))
-				}
+				frozen = append(frozen, client.ID(id))
 			}
 		}
 	}
@@ -789,23 +786,22 @@ func (s *Server) executeGlobalAdmin(m client.Message, actor principal) ([]byte, 
 		if err != nil {
 			return nil, err
 		}
-		for _, id := range frozen {
-			if _, domain := s.quotaDomainAccount(id); domain {
-				continue
-			}
-			original, err := s.Bucket(volume.ID(id))
-			if err != nil {
-				draft.close()
-				return nil, err
-			}
-			candidate, err := draft.server.Bucket(volume.ID(id))
-			if err != nil {
-				draft.close()
-				return nil, err
-			}
-			if (original.Describe().Policy.StorageStrategy == "ram") != (quotaPolicy(candidate.Describe()).StorageStrategy == "ram") {
-				draft.close()
-				return nil, fail(501, "cluster RAM/disk policy conversion requires runtime handoff")
+		if m.Opcode == client.BucketSetPolicy || m.Opcode == bucketSetPlacementGroup || m.Opcode == placementGroupSet {
+			for _, id := range frozen {
+				original, err := s.Bucket(volume.ID(id))
+				if err != nil {
+					draft.close()
+					return nil, err
+				}
+				candidate, err := draft.server.Bucket(volume.ID(id))
+				if err != nil {
+					draft.close()
+					return nil, err
+				}
+				if (original.Describe().Policy.StorageStrategy == "ram") != (quotaPolicy(candidate.Describe()).StorageStrategy == "ram") {
+					draft.close()
+					return nil, fail(501, "cluster RAM/disk policy conversion requires runtime handoff")
+				}
 			}
 		}
 		return draft, nil

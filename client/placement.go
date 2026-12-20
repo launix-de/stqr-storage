@@ -9,7 +9,7 @@ import (
 	"unicode/utf8"
 )
 
-const NextOwnerHeader uint64 = 9
+const NextOwnerHeader uint64 = 50
 const MapGetMessage uint16 = 0x010b
 const MapPatchMessage uint16 = 0x000c
 
@@ -307,6 +307,7 @@ func (m *PartialMap) ForgetNode(node ID, membership uint64) {
 		for _, segment := range segments {
 			remove := false
 			if segment.patch.Membership <= membership {
+				remove = segment.next != nil && segment.next.node == node
 				for _, location := range segment.patch.Entries[0].Locations {
 					if location.Role == 0 && location.Node == node {
 						remove = true
@@ -327,11 +328,8 @@ func (m *PartialMap) ForgetObject(bucket ID, object ObjectID) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	segments := m.segments[bucket]
-	for i, segment := range segments {
-		if compareObject(object, segment.begin) >= 0 && beforeEnd(object, segment.end, segment.toEnd) {
-			m.segments[bucket] = append(segments[:i], segments[i+1:]...)
-			return
-		}
+	if i := m.segmentIndex(bucket, object); i >= 0 {
+		m.segments[bucket] = append(segments[:i], segments[i+1:]...)
 	}
 }
 
@@ -490,18 +488,34 @@ func (m *PartialMap) Lookup(bucket ID, object ObjectID) (RangeEntry, uint64, uin
 	return m.lookup(bucket, object, false)
 }
 
-func (m *PartialMap) lookup(bucket ID, object ObjectID, read bool) (RangeEntry, uint64, uint64, []string, bool) {
+func (m *PartialMap) known(bucket ID, object ObjectID) bool {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	return m.segmentIndex(bucket, object) >= 0
+}
+
+// Caller holds m.mu.
+func (m *PartialMap) segmentIndex(bucket ID, object ObjectID) int {
 	segments := m.segments[bucket]
 	i := sort.Search(len(segments), func(i int) bool { return compareObject(segments[i].begin, object) > 0 }) - 1
 	if i < 0 || !beforeEnd(object, segments[i].end, segments[i].toEnd) {
+		return -1
+	}
+	return i
+}
+
+func (m *PartialMap) lookup(bucket ID, object ObjectID, read bool) (RangeEntry, uint64, uint64, []string, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	i := m.segmentIndex(bucket, object)
+	if i < 0 {
 		return RangeEntry{}, 0, 0, nil, false
 	}
-	p := segments[i].patch
+	segment := &m.segments[bucket][i]
+	p := segment.patch
 	entry := p.Entries[0] // learnedSegments stores one entry per interval.
 	entry.Locations = append([]Location(nil), entry.Locations...)
-	if n := segments[i].next; read && n != nil && compareObject(object, n.begin) >= 0 && beforeEnd(object, n.end, n.toEnd) {
+	if n := segment.next; read && n != nil && compareObject(object, n.begin) >= 0 && beforeEnd(object, n.end, n.toEnd) {
 		entry.Locations = []Location{{Node: n.node}}
 	}
 	var addresses []string
