@@ -952,46 +952,9 @@ func (r *rangeManager) updateActiveTxnLocked(id [32]byte) {
 	r.activeTxns[bucket][id] = txn
 }
 
-func (r *rangeManager) guard(bucket volume.ID, object volume.ObjectID) (func(), error) {
-	r.mu.Lock()
-	var active []*rangeTxn
-	for _, t := range r.activeBucketLocked(bucket) {
-		if r.active(t) && volume.ID(t.plan.Before.Bucket) == bucket && t.plan.contains(object) {
-			active = append(active, t)
-		}
-	}
-	r.mu.Unlock()
-	for _, t := range active {
-		t.lease.RLock()
-	}
-	release := func() {
-		for _, t := range active {
-			t.lease.RUnlock()
-		}
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	for _, t := range active {
-		if err := t.pendingKey(object); err != nil {
-			release()
-			return nil, err
-		}
-		if t.plan.Source == r.node && t.decision == nil && t.cut.owns(object) {
-			release()
-			patch, _ := r.server.objectPatch(bucket, object)
-			return nil, &objectRedirect{patch: patch, temporary: true}
-		}
-		if t.plan.Source == r.node && (t.fenced || t.fencing) && !(t.plan.Target == r.node && t.decision != nil) {
-			release()
-			return nil, fail(503, "range is fenced for durable handoff")
-		}
-	}
-	return release, nil
-}
-
 // A transient local lock miss is distinct from an authoritative handoff fence.
 // A caller may wait only AFTER dropping its complete object/identity guard,
-// then plan and validate again. Subscriptions may also return the503 directly.
+// then plan and validate again. Subscriptions may also return the 503 directly.
 type rangeSnapshotWait struct {
 	probe       *volume.ObjectID
 	incoming    *rangeTxn
@@ -1127,12 +1090,6 @@ func (r *rangeManager) guardSnapshot(bucket volume.ID, object volume.ObjectID) (
 		}
 	}
 	return release, nil
-}
-
-func (r *rangeManager) incoming(bucket volume.ID, object volume.ObjectID) bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.incomingLocked(bucket, object) != nil
 }
 
 // Object admission already owns process-wide stripes. Control transitions may
