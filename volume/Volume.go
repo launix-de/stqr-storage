@@ -303,10 +303,17 @@ func Open(dev VolumeIO, o OpenOptions) (*Volume, error) {
 	}
 	// A torn newer root must have a committed redo anchor. Do not silently
 	// roll back an acknowledged generation if both durable copies are damaged.
+	var prior Superblock
 	for slot := 0; slot < 2; slot++ {
 		raw := make([]byte, PageSize)
 		if err := readFullAt(dev, raw, uint64(slot*PageSize)); err != nil {
 			return nil, err
+		}
+		if s.Format == 7 && uint64(slot) != s.Generation%2 && diskOrder.Uint16(raw[8:]) == 6 {
+			// Reuse the redundant header read already needed for torn-write detection.
+			if old, err := DecodeSuperblock(raw); err == nil {
+				prior = old
+			}
 		}
 		if string(raw[:8]) == "STQRVOL2" && checksum(raw[:PageSize-4]) != diskOrder.Uint32(raw[PageSize-4:]) && diskOrder.Uint64(raw[72:]) > s.Generation {
 			return nil, ErrCorrupt
@@ -317,6 +324,7 @@ func Open(dev VolumeIO, o OpenOptions) (*Volume, error) {
 		return nil, ErrIdentity
 	}
 	v := newVolume(dev, s, o)
+	v.rememberAccountingUpgrade(prior)
 	// Optional state cannot hide a failure that canonical Open would reject.
 	// Validate these roots before an accepted overlay can replace their pages.
 	if _, e = v.node(s.ObjectRoot); e != nil {

@@ -22,21 +22,7 @@ func (v *Volume) upgradeFormat() error {
 			t.close()
 			return err
 		}
-		// Only this observed header-only transition preserves all allocations.
-		// Never infer a predecessor from an already upgraded disk on reopen.
-		if prior.Format == 6 && !prior.UpgradePending && FormatVersion == 7 {
-			expected := prior
-			expected.Format = FormatVersion
-			expected.Generation++
-			expected.Sequence++
-			if v.sb == expected {
-				before, err1 := accountingDigestFor(prior)
-				after, err2 := v.accountingDigest()
-				if err1 == nil && err2 == nil {
-					v.accountUpgrade = &struct{ before, after [32]byte }{before, after}
-				}
-			}
-		}
+		v.rememberAccountingUpgrade(prior)
 	}
 	if !v.sb.UpgradePending {
 		return nil
@@ -167,4 +153,25 @@ objectBatches:
 		return err
 	}
 	return nil
+}
+
+// Both a live upgrade and recovery after an interrupted deployment have the
+// same proof: an actual format-6 header and its exact header-only successor.
+// Never synthesize a predecessor from the current allocation counters.
+func (v *Volume) rememberAccountingUpgrade(prior Superblock) {
+	if prior.Format != 6 || prior.UpgradePending || prior.Moving || v.sb.Format != 7 {
+		return
+	}
+	expected := prior
+	expected.Format = 7
+	expected.Generation++
+	expected.Sequence++
+	if v.sb != expected {
+		return
+	}
+	before, err1 := accountingDigestFor(prior)
+	after, err2 := v.accountingDigest()
+	if err1 == nil && err2 == nil {
+		v.accountUpgrade = &struct{ before, after [32]byte }{before, after}
+	}
 }
