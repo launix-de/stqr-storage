@@ -65,6 +65,12 @@ func TestLiveHandoffSplitsOwnershipInsideOneRange(t *testing.T) {
 	source, target, _, probe, b, plan := rangeImportFixture(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
+	admin := source.node.cfg.Auth.BootstrapAdmin
+	wire, err := client.Dial(ctx, source.node.cfg.Node.Advertise, admin.Username, admin.Password, client.ID(b.ID()), "fs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wire.Close()
 	actor := userPrincipal(t, source.node)
 	put := func(bucket *Bucket, k byte, value string) {
 		t.Helper()
@@ -76,6 +82,14 @@ func TestLiveHandoffSplitsOwnershipInsideOneRange(t *testing.T) {
 	for i := 9; i <= 132; i++ {
 		put(b, byte(i), "old")
 	}
+	appendOptions := client.AppendOptions{Accepted: true, RequestID: client.NewRequestID()}
+	appendOnce := func() {
+		t.Helper()
+		if _, err := wire.Append(ctx, client.ObjectID{10}, []byte("+"), appendOptions); err != nil {
+			t.Fatal(err)
+		}
+	}
+	appendOnce()
 	incoming, err := target.node.Bucket(b.ID())
 	if err != nil {
 		t.Fatal(err)
@@ -162,16 +176,31 @@ func TestLiveHandoffSplitsOwnershipInsideOneRange(t *testing.T) {
 			t.Fatal("allowed rollback after release")
 		}
 	}
-	put(incoming, 1, "written at NEW")
-	put(b, 130, "written at OLD")
-	if err := incoming.Delete(ctx, actor, volume.ObjectID{2}, volume.Options{Accepted: true, RequestID: volume.ID(client.NewRequestID())}); err != nil {
+	for _, op := range []struct {
+		id    volume.ObjectID
+		value string
+	}{{early, "written at NEW"}, {late, "written at OLD"}} {
+		request, cancel := context.WithTimeout(ctx, 2*time.Second)
+		_, err := wire.Put(request, client.ObjectID(op.id), []byte(op.value), client.PutOptions{Accepted: true})
+		if err != nil {
+			cancel()
+			t.Fatal("wire PUT", op.id, err)
+		}
+		got, _, err := wire.Get(request, client.ObjectID(op.id))
+		cancel()
+		if err != nil || string(got) != op.value {
+			t.Fatal("wire GET", op.id, err)
+		}
+	}
+	appendOnce()
+	if err := wire.Delete(ctx, client.ObjectID{2}, client.DeleteOptions{Accepted: true}); err != nil {
 		t.Fatal("delete NEW", err)
 	}
 	close(release)
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
-	for k, want := range map[volume.ObjectID]string{early: "written at NEW", late: "written at OLD", {132}: "during journal"} {
+	for k, want := range map[volume.ObjectID]string{early: "written at NEW", late: "written at OLD", {132}: "during journal", {10}: "old+"} {
 		got, _, err := incoming.Get(ctx, actor, k)
 		if err != nil || string(got) != want {
 			t.Fatal("lost update", k, len(got), err)

@@ -37,6 +37,7 @@ func observeRangeAccounting(v *volume.Volume, p rangePlan, source bool) (*rangeA
 		return nil, err
 	}
 	if known {
+		state.totals = totals
 		return state, nil
 	}
 	if !source {

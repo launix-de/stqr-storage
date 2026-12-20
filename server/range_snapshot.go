@@ -181,6 +181,9 @@ func (r *rangeManager) receiveSnapshot(m client.Message, actor client.ID, force 
 		if err = store.ReleaseAccountingRange(accounting.token); err != nil {
 			return nil, err
 		}
+		// A proven empty destination needs neither a per-key probe nor a
+		// preliminary walk over the pinned payload at the source.
+		empty := !accounting.needed && accounting.totals.Ordinary.Objects == 0 && accounting.totals.Imported.Objects == 0
 		generation := store.Stats().Generation
 		r.mu.Lock()
 		defer r.mu.Unlock()
@@ -190,6 +193,9 @@ func (r *rangeManager) receiveSnapshot(m client.Message, actor client.ID, force 
 		t.snapshot = &rangeSnapshot{final: final, digest: sha256.New(), generation: generation}
 		if t.cut != nil {
 			t.snapshot.logicalUsed = t.cut.Used
+		}
+		if empty {
+			return []byte{1}, nil
 		}
 		return nil, nil
 	}
@@ -671,7 +677,8 @@ func (r *rangeManager) transferSnapshot(ctx context.Context, p rangePlan, final,
 	if initErr != nil {
 		return [32]byte{}, client.Proof{}, initErr
 	}
-	if len(reply) != 0 {
+	empty := len(reply) == 1 && reply[0] == 1
+	if !empty && len(reply) != 0 {
 		d := client.Decoder{B: reply}
 		var sum [32]byte
 		copy(sum[:], d.Take(32))
@@ -758,7 +765,7 @@ func (r *rangeManager) transferSnapshot(ctx context.Context, p rangePlan, final,
 		return v, err
 	}
 	send := func(v *volume.Volume, key volume.Key, previous *uint64) error {
-		header, hash, err := r.sendObject(ctx, p, v, key, previous, keywise)
+		header, hash, err := r.sendObject(ctx, p, v, key, previous, keywise, empty)
 		if err != nil {
 			return err
 		}
@@ -907,7 +914,6 @@ func (r *rangeManager) transferSnapshot(ctx context.Context, p rangePlan, final,
 			}
 			last := records[len(records)-1].Key.Object
 			after = &last
-
 		}
 	}
 	for _, v := range r.sourceVolumes(p) {
@@ -1122,7 +1128,7 @@ func (r *rangeManager) snapshotEnd(ctx context.Context, p rangePlan, sum [32]byt
 	return body, err
 }
 
-func (r *rangeManager) sendObject(ctx context.Context, p rangePlan, v *volume.Volume, key volume.Key, replaced *uint64, direct bool) ([]byte, [32]byte, error) {
+func (r *rangeManager) sendObject(ctx context.Context, p rangePlan, v *volume.Volume, key volume.Key, replaced *uint64, direct, empty bool) ([]byte, [32]byte, error) {
 	pool := r.server.memoryBudgetPool()
 	_, limit := pool.Usage()
 	credit, ok := pool.TryReserveFloor(nil, (5<<20)+(512<<10), min(limit/8, 1<<20))
@@ -1130,7 +1136,7 @@ func (r *rangeManager) sendObject(ctx context.Context, p rangePlan, v *volume.Vo
 		return nil, [32]byte{}, fail(503, "range transfer memory budget busy; retry")
 	}
 	defer credit.Release()
-	var probeInfo volume.Info
+	var info volume.Info
 	var pin *volume.PinnedRead
 	end, err := r.server.beginRebuildIO(ctx)
 	if err != nil {
@@ -1141,16 +1147,16 @@ func (r *rangeManager) sendObject(ctx context.Context, p rangePlan, v *volume.Vo
 		end()
 		return nil, [32]byte{}, err
 	}
-	probeInfo, err = h.RecordInfo(key)
+	info, err = h.RecordInfo(key)
 	if direct && errors.Is(err, volume.ErrNotFound) {
 		// OLD is the sole authority. An observed absence invalidates
 		// a staged value without reading or sending any object bytes.
-		probeInfo, err = volume.Info{Deleted: true}, nil
+		info, err = volume.Info{Deleted: true}, nil
 	}
-	if err == nil && !probeInfo.Deleted {
+	if err == nil && !info.Deleted {
 		pin, err = h.PinRead(key, 0, ^uint64(0))
 		if err == nil {
-			probeInfo = pin.Info()
+			info = pin.Info()
 		}
 	}
 	h.Close()
@@ -1161,61 +1167,57 @@ func (r *rangeManager) sendObject(ctx context.Context, p rangePlan, v *volume.Vo
 	if pin != nil {
 		defer pin.Close()
 	}
-	sourceDigest, err := r.server.rangePinnedDigest(ctx, v, key, probeInfo, pin)
-	if err != nil {
-		return nil, [32]byte{}, err
-	}
-
-	probeHeader := client.Encoder{}
-	encodeRangeInfo(&probeHeader, key, probeInfo)
-	probe := rangeMessage(peerRangeProbe, p.id())
-	probe.B = append(probe.B, probeHeader.B...)
-	probe.B = append(probe.B, sourceDigest[:]...)
-	if replaced != nil {
-		probe.B[0] = 3
-		probe.U64(*replaced)
-	}
-	probeBody, err := r.call(ctx, p.Target, peerRangeProbe, probe.B)
-	if err != nil {
-		return nil, [32]byte{}, err
-	}
-	decoder := client.Decoder{B: probeBody}
-	have := decoder.Bool()
-	var prior [32]byte
-	if have {
-		copy(prior[:], decoder.Take(32))
-	}
-	var deltaBase [32]byte
-	var deltaHashes [][32]byte
-	if !have && len(decoder.B) != 0 {
-		copy(deltaBase[:], decoder.Take(32))
-		page, count := decoder.U32(), decoder.U32()
-		if page != rangeDeltaPage || count == 0 || count > rangeDeltaMaxPages || uint64(count)*32 != uint64(len(decoder.B)) || probeInfo.Length == 0 || uint64(count) != (probeInfo.Length+rangeDeltaPage-1)/rangeDeltaPage {
-			return nil, [32]byte{}, client.ErrProtocol
-		}
-		deltaHashes = make([][32]byte, int(count))
-		for i := range deltaHashes {
-			copy(deltaHashes[i][:], decoder.Take(32))
-		}
-	}
-	if decoder.Done() != nil {
-		return nil, [32]byte{}, client.ErrProtocol
-	}
-	if have {
-		return probeHeader.B, prior, nil
-	}
-	// The exact source descriptor and physical extents remain pinned until the
-	// final object ACK. No metadata mutex or stripe survives a peer round trip.
-	info := probeInfo
-
-	id := p.id()
-	transfer := client.NewRequestID()
 	header := client.Encoder{}
 	encodeRangeInfo(&header, key, info)
+	var deltaBase [32]byte
+	var deltaHashes [][32]byte
+	if !empty || replaced != nil {
+		sourceDigest, err := r.server.rangePinnedDigest(ctx, v, key, info, pin)
+		if err != nil {
+			return nil, [32]byte{}, err
+		}
+
+		probe := rangeMessage(peerRangeProbe, p.id())
+		probe.B = append(probe.B, header.B...)
+		probe.B = append(probe.B, sourceDigest[:]...)
+		if replaced != nil {
+			probe.B[0] = 3
+			probe.U64(*replaced)
+		}
+		probeBody, err := r.call(ctx, p.Target, peerRangeProbe, probe.B)
+		if err != nil {
+			return nil, [32]byte{}, err
+		}
+		decoder := client.Decoder{B: probeBody}
+		have := decoder.Bool()
+		var prior [32]byte
+		if have {
+			copy(prior[:], decoder.Take(32))
+		}
+		if !have && len(decoder.B) != 0 {
+			copy(deltaBase[:], decoder.Take(32))
+			page, count := decoder.U32(), decoder.U32()
+			if page != rangeDeltaPage || count == 0 || count > rangeDeltaMaxPages || uint64(count)*32 != uint64(len(decoder.B)) || info.Length == 0 || uint64(count) != (info.Length+rangeDeltaPage-1)/rangeDeltaPage {
+				return nil, [32]byte{}, client.ErrProtocol
+			}
+			deltaHashes = make([][32]byte, int(count))
+			for i := range deltaHashes {
+				copy(deltaHashes[i][:], decoder.Take(32))
+			}
+		}
+		if decoder.Done() != nil {
+			return nil, [32]byte{}, client.ErrProtocol
+		}
+		if have {
+			return header.B, prior, nil
+		}
+	}
+	id := p.id()
+	transfer := client.NewRequestID()
 	hash := sha256.New()
 	hash.Write(header.B)
 	// Only a dense snapshot with exactly the probed shape can use page deltas.
-	useDelta := deltaBase != ([32]byte{}) && info.Length == probeInfo.Length && !info.Deleted
+	useDelta := deltaBase != ([32]byte{}) && !info.Deleted
 	if useDelta {
 		var allocated uint64
 		for _, extent := range pin.Extents() {

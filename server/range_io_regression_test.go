@@ -106,8 +106,14 @@ func TestCatchupWritesOnlyChangedPages(t *testing.T) {
 	if _, err = r.call(ctx, plan.Target, peerRangeReserve, mustRangeWire(plan)); err != nil {
 		t.Fatal(err)
 	}
+	firstRead := testStorageReadBytes(src.IOStats())
 	if _, _, err = r.sendSnapshot(ctx, plan, false); err != nil {
 		t.Fatal(err)
+	}
+	firstRead = testStorageReadBytes(src.IOStats()) - firstRead
+	t.Logf("initial 1 MiB transfer read %d bytes", firstRead)
+	if firstRead > 1536<<10 {
+		t.Fatal("initial copy walked the payload twice")
 	}
 	for _, read := range []bool{false, true} {
 		var redirect *objectRedirect
