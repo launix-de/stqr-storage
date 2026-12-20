@@ -42,13 +42,12 @@ func (s *Server) checkObjectOwner(bucket volume.ID, id volume.ObjectID, replicaR
 		}
 		release()
 	}
+	var incoming bool
 	if s.scopes != nil {
-		incoming, err := s.scopes.tryIncoming(bucket, id)
+		var err error
+		incoming, err = s.scopes.tryIncoming(bucket, id)
 		if err != nil {
 			return err
-		}
-		if incoming {
-			return fail(503, "target handoff is not yet committed")
 		}
 	}
 	patch, ok := s.routingPatch(bucket, id)
@@ -56,6 +55,16 @@ func (s *Server) checkObjectOwner(bucket volume.ID, id volume.ObjectID, replicaR
 		return fail(503, "committed placement is not available")
 	}
 	node := s.control.ledger.node
+	if incoming {
+		// During import only the committed primary can serve this range.
+		// Never read the staging copy, even on a replica-capable request.
+		for _, loc := range patch.Entries[0].Locations {
+			if loc.Role == 0 && loc.Node != node && loc.Node != (client.ID{}) && patch.Entries[0].State != 4 {
+				return &objectRedirect{patch: patch}
+			}
+		}
+		return fail(503, "incoming range has no committed remote primary")
+	}
 	for _, loc := range patch.Entries[0].Locations {
 		if (loc.Role == 0 || len(replicaRead) > 0 && replicaRead[0] && loc.Role == 1) && loc.Node == node {
 			if s.authorityPending(bucket, id) {

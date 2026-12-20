@@ -853,10 +853,12 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 			return volume.Result{}, err
 		}
 	}
-	if err := s.checkObjectAuthorityReady(volume.Key{Bucket: b.ID(), Object: id}); err != nil {
+	// A former owner can redirect even while its local volume headers
+	// are changing. Only local publication requires a ready authority cut.
+	if err := s.checkObjectOwner(b.ID(), id); err != nil {
 		return volume.Result{}, err
 	}
-	if err := s.checkObjectOwner(b.ID(), id); err != nil {
+	if err := s.checkObjectAuthorityReady(volume.Key{Bucket: b.ID(), Object: id}); err != nil {
 		return volume.Result{}, err
 	}
 	if err := s.checkObjectBinding(ctx, b.ID(), id); err != nil {

@@ -69,7 +69,8 @@ type rangeEvent struct {
 	TargetDone        client.Proof
 }
 type rangeTxn struct {
-	usageApplied                                                  bool // RAM-only: this causal decision has reached the published usage cut.
+	activated                                                     chan struct{} // lazy COMMIT notification for foreground requests
+	usageApplied                                                  bool          // RAM-only: this causal decision has reached the published usage cut.
 	sourceBoot, targetBoot                                        client.ID
 	logicalUsed, pendingUsed                                      uint64
 	quotaUsed, pendingQuota                                       uint64
@@ -573,8 +574,12 @@ func (r *rangeManager) destination(p rangePlan) (*volume.Volume, error) {
 	return managed.store, nil
 }
 func (r *rangeManager) fence(id [32]byte) error {
+	return r.fenceSnapshot(id, nil)
+}
+
+func (r *rangeManager) fenceSnapshot(id [32]byte, seeds map[*volume.Volume]*rangeAccountingSeed) error {
 	for {
-		err := r.fenceAuthorityAttempt(id)
+		err := r.fenceAuthorityAttempt(id, seeds)
 		var wait *authorityWait
 		if !errors.As(err, &wait) {
 			return err
@@ -584,7 +589,7 @@ func (r *rangeManager) fence(id [32]byte) error {
 		}
 	}
 }
-func (r *rangeManager) fenceAuthorityAttempt(id [32]byte) error {
+func (r *rangeManager) fenceAuthorityAttempt(id [32]byte, seeds map[*volume.Volume]*rangeAccountingSeed) error {
 	r.server.opMu.Lock()
 	defer r.server.opMu.Unlock()
 	r.mu.Lock()
@@ -607,6 +612,32 @@ func (r *rangeManager) fenceAuthorityAttempt(id [32]byte) error {
 	}); err != nil {
 		t.lease.Unlock()
 		return err
+	}
+	// Writers release the shared lease after local publication. Validate the
+	// exact prefix under the exclusive lease, before changing authority. A
+	// racing write wins and leaves the current owner fully operational.
+	if seeds != nil {
+		stores := r.sourceVolumes(t.plan)
+		if t.plan.Source == t.plan.Target {
+			// Local inventory starts after import and covers any existing
+			// records on the destination disk as well.
+			dst, err := r.destination(t.plan)
+			if err != nil {
+				t.lease.Unlock()
+				return err
+			}
+			stores = append(stores, dst)
+		}
+		if len(stores) == 0 || len(stores) != len(seeds) {
+			t.lease.Unlock()
+			return volume.ErrBusy
+		}
+		for _, v := range stores {
+			if seed := seeds[v]; seed == nil || !v.AccountingRangeUnchanged(seed.token) {
+				t.lease.Unlock()
+				return volume.ErrBusy
+			}
+		}
 	}
 	r.mu.Lock()
 	if err := r.server.scopedTransition(nil); err != nil {
@@ -712,6 +743,17 @@ func (r *rangeManager) commit(c rangeCommit) (client.Proof, error) {
 func (r *rangeManager) commitWithForce(c rangeCommit, force *controlClaim) (client.Proof, error) {
 	for {
 		proof, err := r.commitAuthorityAttempt(c, force)
+		if err == nil {
+			// Journal replay precedes placement publication and its durable
+			// authority checkpoint. Only wake clients after both complete.
+			r.mu.Lock()
+			if t := r.txns[c.ID]; t != nil && t.activated != nil {
+				close(t.activated)
+				t.activated = nil
+			}
+			r.mu.Unlock()
+			return proof, nil
+		}
 		var wait *authorityWait
 		if !errors.As(err, &wait) {
 			return proof, err
@@ -923,11 +965,35 @@ func (r *rangeManager) guard(bucket volume.ID, object volume.ObjectID) (func(), 
 type rangeSnapshotWait struct {
 	manager     *rangeManager
 	transaction *rangeTxn
+	execution   *rangeExecution
+	activation  <-chan struct{}
 }
 
 func (*rangeSnapshotWait) Error() string { return "range snapshot admission is busy; retry" }
 func (*rangeSnapshotWait) Unwrap() error { return volume.ErrBusy }
 func (w *rangeSnapshotWait) wait(ctx context.Context) error {
+	if w.activation != nil && w.execution == nil {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-w.activation:
+			return nil
+		case <-time.After(5 * time.Second):
+			return fail(503, "target still awaiting source decision")
+		}
+	}
+	if e := w.execution; e != nil {
+		e.urgent.Add(1)
+		defer e.urgent.Add(-1)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-w.activation:
+			return nil
+		case <-e.done:
+			return nil
+		}
+	}
 	ticker := time.NewTicker(time.Millisecond)
 	defer ticker.Stop()
 	for {
@@ -966,7 +1032,7 @@ func (r *rangeManager) guardSnapshot(bucket volume.ID, object volume.ObjectID) (
 			t.lease.RUnlock()
 		}
 	}
-	for _, t := range r.activeBucketLocked(bucket) {
+	for id, t := range r.activeBucketLocked(bucket) {
 		if !r.active(t) || volume.ID(t.plan.Before.Bucket) != bucket || !t.plan.contains(object) {
 			continue
 		}
@@ -977,6 +1043,17 @@ func (r *rangeManager) guardSnapshot(bucket volume.ID, object volume.ObjectID) (
 		held = append(held, t)
 		if t.plan.Source == r.node && (t.fenced || t.fencing) && !(t.plan.Target == r.node && t.decision != nil) {
 			release()
+			// A live handoff has a completion signal. Drop the whole object
+			// admission before waiting and re-route before consuming input.
+			r.pgRuntime.executionsMu.Lock()
+			e := r.pgRuntime.executions[id]
+			r.pgRuntime.executionsMu.Unlock()
+			if e != nil && e.done != nil && !r.server.storageWarming.Load() {
+				if t.decision == nil && t.activated == nil {
+					t.activated = make(chan struct{})
+				}
+				return nil, &rangeSnapshotWait{execution: e, activation: t.activated}
+			}
 			return nil, fail(503, "range is fenced for durable handoff")
 		}
 	}
@@ -986,7 +1063,7 @@ func (r *rangeManager) guardSnapshot(bucket volume.ID, object volume.ObjectID) (
 func (r *rangeManager) incoming(bucket volume.ID, object volume.ObjectID) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.incomingLocked(bucket, object)
+	return r.incomingLocked(bucket, object) != nil
 }
 
 // Object admission already owns process-wide stripes. Control transitions may
@@ -997,16 +1074,25 @@ func (r *rangeManager) tryIncoming(bucket volume.ID, object volume.ObjectID) (bo
 		return false, &rangeSnapshotWait{manager: r}
 	}
 	defer r.mu.Unlock()
-	return r.incomingLocked(bucket, object), nil
+	t := r.incomingLocked(bucket, object)
+	if t != nil && t.targetReady.RecordSequence != 0 {
+		// The source may already have redirected this very request here.
+		// Recheck after COMMIT instead of bouncing it to the old owner.
+		if t.activated == nil {
+			t.activated = make(chan struct{})
+		}
+		return false, &rangeSnapshotWait{activation: t.activated}
+	}
+	return t != nil, nil
 }
 
-func (r *rangeManager) incomingLocked(bucket volume.ID, object volume.ObjectID) bool {
+func (r *rangeManager) incomingLocked(bucket volume.ID, object volume.ObjectID) *rangeTxn {
 	for _, t := range r.activeBucketLocked(bucket) {
 		if !t.plan.ReplicaRemove && !t.plan.ReplicaPromote && !t.plan.ReplicaRelocate && r.active(t) && t.plan.Target == r.node && t.plan.Source != r.node && t.decision == nil && volume.ID(t.plan.Before.Bucket) == bucket && t.plan.contains(object) {
-			return true
+			return t
 		}
 	}
-	return false
+	return nil
 }
 
 // A global checkpoint may already contain older handoffs. Replay never rolls

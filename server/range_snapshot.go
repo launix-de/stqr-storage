@@ -554,7 +554,11 @@ func (r *rangeManager) sourceVolumes(p rangePlan) []*volume.Volume {
 	return out
 }
 
-func (r *rangeManager) sendSnapshot(ctx context.Context, p rangePlan, final bool) (_ [32]byte, _ client.Proof, retErr error) {
+func (r *rangeManager) sendSnapshot(ctx context.Context, p rangePlan, final bool) ([32]byte, client.Proof, error) {
+	return r.transferSnapshot(ctx, p, final, false)
+}
+
+func (r *rangeManager) transferSnapshot(ctx context.Context, p rangePlan, final, online bool) (_ [32]byte, _ client.Proof, retErr error) {
 	phase := "target initialization"
 	storeID := p.Volume
 	var object volume.ObjectID
@@ -746,6 +750,14 @@ func (r *rangeManager) sendSnapshot(ctx context.Context, p rangePlan, final bool
 		logicalUsed, err = r.handoffLogicalUsage(ctx, p, logicalUsed)
 		if err != nil {
 			return sum, client.Proof{}, err
+		}
+		// Inherited logical usage can require peer reads. Complete those
+		// while the source still serves writes, then validate the same cut.
+		if online {
+			phase = "source inventory validation"
+			if err := r.fenceSnapshot(id, seeds); err != nil {
+				return sum, client.Proof{}, err
+			}
 		}
 		r.mu.Lock()
 		ready := r.txns[id].sourceReady.RecordSequence != 0
