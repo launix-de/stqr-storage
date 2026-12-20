@@ -36,7 +36,7 @@ func TestJSClientBrowserPolicy(t *testing.T) {
 		s.Handler().ServeHTTP(out, req)
 		return out
 	}
-	if got := request("http://localhost/api/ws", "http://untrusted.invalid", []string{"stqr.v2"}); got.Code != 403 {
+	if got := request("http://localhost/api/ws", "http://untrusted.invalid", []string{"stqr.v3"}); got.Code != 403 {
 		t.Fatal("unlisted origin", got.Code)
 	}
 	s.mu.Lock()
@@ -53,10 +53,10 @@ func TestJSClientBrowserPolicy(t *testing.T) {
 	if out.Code != 204 || out.Header().Get("Access-Control-Allow-Origin") != "http://127.1.2.3:8123" {
 		t.Fatal("CIDR origin preflight", out.Code)
 	}
-	if got := request("http://localhost/api/ws", "http://127.1.2.3:8123", []string{"stqr.v2", "bucket." + base64.RawURLEncoding.EncodeToString([]byte(b.ID().String()))}); got.Code != 400 {
+	if got := request("http://localhost/api/ws", "http://127.1.2.3:8123", []string{"stqr.v3", "bucket." + base64.RawURLEncoding.EncodeToString([]byte(b.ID().String()))}); got.Code != 400 {
 		t.Fatal("duplicate selector", got.Code)
 	}
-	if got := request("http://localhost/api/bucket-tunnel?node="+newID(), "http://127.1.2.3:8123", []string{"stqr.v2"}); got.Code != 503 {
+	if got := request("http://localhost/api/bucket-tunnel?node="+newID(), "http://127.1.2.3:8123", []string{"stqr.v3"}); got.Code != 503 {
 		t.Fatal("unlisted target", got.Code, got.Body.String())
 	}
 	if b.Describe().Format != "" {
@@ -82,7 +82,7 @@ func TestJSClientTunnelDelegationScope(t *testing.T) {
 		h.Set(client.BucketHeader, bucket)
 		h.Set(client.FormatHeader, format)
 		h.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(name+":"+password)))
-		ws, r, err := (&websocket.Dialer{Subprotocols: []string{"stqr.v2"}}).Dial("ws"+strings.TrimPrefix(target.node.cfg.Node.Advertise, "http")+"/api/ws", h)
+		ws, r, err := (&websocket.Dialer{Subprotocols: []string{"stqr.v3"}}).Dial("ws"+strings.TrimPrefix(target.node.cfg.Node.Advertise, "http")+"/api/ws", h)
 		if err == nil {
 			ws.Close()
 			return 101
@@ -129,7 +129,7 @@ func TestJSClientTunnelRevocation(t *testing.T) {
 			headers := testAuthHeaders(t, source.node, user.Name, "bucket-test-password")
 			headers.Set(client.BucketHeader, b.ID().String())
 			headers.Set(client.FormatHeader, "opaque")
-			ws, response, err := (&websocket.Dialer{Subprotocols: []string{"stqr.v2"}}).Dial("ws"+strings.TrimPrefix(source.node.cfg.Node.Advertise, "http")+"/api/bucket-tunnel?node="+target.node.cfg.Node.ID, headers)
+			ws, response, err := (&websocket.Dialer{Subprotocols: []string{"stqr.v3"}}).Dial("ws"+strings.TrimPrefix(source.node.cfg.Node.Advertise, "http")+"/api/bucket-tunnel?node="+target.node.cfg.Node.ID, headers)
 			if err != nil {
 				if response != nil {
 					detail, _ := io.ReadAll(io.LimitReader(response.Body, 4096))

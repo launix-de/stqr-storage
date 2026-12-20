@@ -16,7 +16,7 @@ func encodeSpan(b []byte, s dataSpan) {
 	for i, x := range []uint64{s.Offset, s.Length, s.Location, s.Stored, s.Capacity, s.Checksums, s.Skip} {
 		diskOrder.PutUint64(b[i*8:], x)
 	}
-	diskOrder.PutUint32(b[56:], s.CRC)
+	clear(b[56:60]) // Legacy payload CRC.
 	// Byte 60 is deprecated and remains zero.
 	if s.Direct {
 		b[61] = 1
@@ -27,7 +27,7 @@ func decodeSpan(b []byte) dataSpan {
 	for i, p := range []*uint64{&s.Offset, &s.Length, &s.Location, &s.Stored, &s.Capacity, &s.Checksums, &s.Skip} {
 		*p = diskOrder.Uint64(b[i*8:])
 	}
-	s.CRC = diskOrder.Uint32(b[56:])
+
 	s.Direct = b[61] == 1
 	if b[60] != 0 || b[61] > 1 || b[62] != 0 || b[63] != 0 {
 		s.Length = 0
@@ -143,7 +143,7 @@ func (v *Volume) decodeObjectAt(ptr uint64, dst *object) (Info, error) {
 			return Info{}, ErrCorrupt
 		}
 		if dst != nil {
-			dst.Spans = []dataSpan{{Length: length, Stored: length, Capacity: capacity, Location: at, CRC: diskOrder.Uint32(b[28:])}}
+			dst.Spans = []dataSpan{{Length: length, Stored: length, Capacity: capacity, Location: at}}
 		}
 		return Info{Length: length}, nil
 	case "OBJ4":
@@ -161,7 +161,7 @@ func (v *Volume) decodeObjectAt(ptr uint64, dst *object) (Info, error) {
 		if dst != nil {
 			dst.Inline = true
 			if length != 0 {
-				dst.Spans = []dataSpan{{Length: length, Stored: length, Capacity: length, Location: ptr + 16, CRC: checksum(b[16:])}}
+				dst.Spans = []dataSpan{{Length: length, Stored: length, Capacity: length, Location: ptr + 16}}
 			}
 		}
 		return Info{Length: length}, nil
@@ -382,7 +382,7 @@ func (t *transaction) writeObject(o *object) error {
 		diskOrder.PutUint64(b[8:], o.Info.Length)
 		diskOrder.PutUint64(b[16:], o.Spans[0].Location)
 		diskOrder.PutUint32(b[24:], uint32(o.Spans[0].Capacity))
-		diskOrder.PutUint32(b[28:], o.Spans[0].CRC)
+		clear(b[28:32])
 		diskOrder.PutUint32(b[32:], checksum(b[:32]))
 	} else {
 		copy(b[4:], "OBJ2")
@@ -509,12 +509,6 @@ func (t *transaction) storePacked(pieces []payloadPiece) ([]dataSpan, error) {
 		}
 		span := dataSpan{Offset: piece.offset, Length: piece.length, Location: at}
 		chunks := (piece.length + BlockSize - 1) / BlockSize
-		if chunks > 1 {
-			span.Checksums, err = t.alloc(chunks*4, true)
-			if err != nil {
-				return nil, err
-			}
-		}
 		for i := uint64(0); i < chunks; i++ {
 			n := min(uint64(BlockSize), piece.length-i*BlockSize)
 			raw := buffer[:n]
@@ -523,16 +517,6 @@ func (t *transaction) storePacked(pieces []payloadPiece) ([]dataSpan, error) {
 			}
 			if err = t.writeBytes(at, raw); err != nil {
 				return nil, err
-			}
-			crc := checksum(raw)
-			if chunks == 1 {
-				span.CRC = crc
-			} else {
-				var encoded [4]byte
-				diskOrder.PutUint32(encoded[:], crc)
-				if err = t.patch(span.Checksums+i*4, encoded[:]); err != nil {
-					return nil, err
-				}
 			}
 			at += n
 		}

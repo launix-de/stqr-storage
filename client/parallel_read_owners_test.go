@@ -4,7 +4,7 @@ package client
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
+
 	"github.com/gorilla/websocket"
 	"net/http"
 	"net/http/httptest"
@@ -28,7 +28,7 @@ func TestParallelReadOwners(t *testing.T) {
 	servers := make([]*httptest.Server, 2)
 	for i := range servers {
 		servers[i] = newSignedTestServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			ws, e := (&websocket.Upgrader{Subprotocols: []string{"stqr.v2"}}).Upgrade(w, r, nil)
+			ws, e := (&websocket.Upgrader{Subprotocols: []string{"stqr.v3"}}).Upgrade(w, r, nil)
 			if e != nil {
 				return
 			}
@@ -52,7 +52,7 @@ func TestParallelReadOwners(t *testing.T) {
 				}
 				if m.Opcode == Hello {
 					out := Encoder{}
-					out.U16(2)
+					out.U16(WireVersion)
 					out.U64(CapabilityConnectionSync | CapabilityDurability)
 					out.ID(ID{byte(i + 1)})
 					out.ID(ID{42})
@@ -104,10 +104,10 @@ func TestParallelReadOwners(t *testing.T) {
 						out.U64(uint64(len(data)))
 						data = data[off : off+n]
 					}
-					sum := sha256.Sum256(data)
+
 					out.U8(0)
 					out.U64(uint64(len(data)))
-					out.B = append(out.B, sum[:]...)
+
 					out.Blob(data)
 					send(m, 200, out.B)
 				}(m, id, off, n)

@@ -142,7 +142,7 @@ func overlayIdentityPeer(t *testing.T, selector string, canonical client.BucketI
 		if got := r.Header.Get(client.BucketHeader); got != selector {
 			t.Errorf("selector = %q, want %q", got, selector)
 		}
-		ws, err := (&websocket.Upgrader{Subprotocols: []string{"stqr.v2"}}).Upgrade(w, r, http.Header{client.BucketHeader: []string{canonical.String()}})
+		ws, err := (&websocket.Upgrader{Subprotocols: []string{"stqr.v3"}}).Upgrade(w, r, http.Header{client.BucketHeader: []string{canonical.String()}})
 		if err != nil {
 			return
 		}
@@ -161,7 +161,7 @@ func overlayIdentityPeer(t *testing.T, selector string, canonical client.BucketI
 			var result client.Encoder
 			if m.Opcode == client.Hello {
 				status, detail = 200, ""
-				result.U16(2)
+				result.U16(3)
 				result.U64(0)
 				result.ID(client.ID{1})
 				result.ID(client.ID{2})

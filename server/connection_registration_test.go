@@ -73,7 +73,7 @@ func TestConnectionRegistrationRevalidatesAfterUnlockedUpgrade(t *testing.T) {
 	}
 	dialed := make(chan result, 1)
 	go func() {
-		dialer := websocket.Dialer{Subprotocols: []string{"stqr.v2", "csrf." + image.CSRF}, HandshakeTimeout: 5 * time.Second}
+		dialer := websocket.Dialer{Subprotocols: []string{"stqr.v3", "csrf." + image.CSRF}, HandshakeTimeout: 5 * time.Second}
 		header := http.Header{}
 		header.Set("Cookie", cookie.String())
 		conn, response, err := dialer.Dial("ws"+strings.TrimPrefix(host.URL, "http")+"/api/ws", header)

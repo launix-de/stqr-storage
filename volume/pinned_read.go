@@ -269,7 +269,7 @@ func (v *Volume) PinReadChecked(k Key, offset, length uint64, opts Options, guar
 
 // A detached payload pin must not retain unrelated dirty pages merely because
 // they shared its descriptor's publication cut. Project only this object's
-// physical payload/CRC ranges, sharing immutable page owners without copying
+// physical payload ranges, sharing immutable page owners without copying
 // their bytes. Range walks visit those intervals, never the whole volume.
 func (v *Volume) pinObjectLayers(o *object) ([]*immutablePages, error) {
 	ranges := payloadReadAllocations(o)
@@ -650,9 +650,7 @@ func payloadReadAllocations(o *object) []allocation {
 		if span.Stored != 0 {
 			out = append(out, allocation{span.Location, span.Stored, false})
 		}
-		if n := checksumsSize(span); n > 0 {
-			out = append(out, allocation{span.Checksums, n, true})
-		}
+
 	}
 	return mergeAllocations(out)
 }

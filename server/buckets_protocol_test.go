@@ -230,7 +230,7 @@ func TestBucketInfoWebSocketRevocation(t *testing.T) {
 	request.Header = testAuthHeaders(t, s, user.Name, "bucket-test-password")
 	request.Header.Set(client.BucketHeader, b.ID().String())
 	request.Header.Set(client.FormatHeader, "fs")
-	dialer := websocket.Dialer{Subprotocols: []string{"stqr.v2"}}
+	dialer := websocket.Dialer{Subprotocols: []string{"stqr.v3"}}
 	conn, _, err := dialer.Dial("ws"+strings.TrimPrefix(host.URL, "http")+"/api/ws", request.Header)
 	if err != nil {
 		t.Fatal(err)

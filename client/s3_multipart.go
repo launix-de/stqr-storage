@@ -502,8 +502,12 @@ func (s *S3) UploadPart(ctx context.Context, id string, number uint32, src io.Re
 		writers = append(writers, h)
 		sums[algo] = h
 	}
-	sha := sha256.New()
-	writers = append(writers, sha)
+	sha := sums["SHA256"]
+	if opt.SHA256 != "" && sha == nil {
+		h := sha256.New()
+		sha = h
+		writers = append(writers, h)
+	}
 	if _, e = io.CopyN(io.MultiWriter(writers...), contextReader{ctx, f}, int64(size)); e != nil {
 		return S3Part{}, e
 	}
@@ -987,8 +991,8 @@ func (s *S3) MaintainMultipart(ctx context.Context, now time.Time, idle, receipt
 	return s.maintainMultipart(ctx, now, idle, receipts, true)
 }
 
-// ExpireMultipart only reclaims idle uploads/receipts; the server supplies an
-// owner-authorized completion path instead of elevating old writes to admin.
+// ExpireMultipart only reclaims idle uploads and receipts. Pending publications
+// require a separate authorized completion retry.
 func (s *S3) ExpireMultipart(ctx context.Context, now time.Time, idle, receipts time.Duration) error {
 	return s.maintainMultipart(ctx, now, idle, receipts, false)
 }

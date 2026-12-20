@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {createHash} from 'node:crypto';
 import {NodeConnection,Writer,Reader,OP,envelope} from './dashboard/protocol.js';
 
 const id=n=>n.toString(16).padStart(32,'0');
@@ -13,10 +12,10 @@ function snapshot(node,boot,sequence){
  return w.v(0).v(0).v(0).bytes();
 }
 function parts(node,boot,seq,sub,patch={}){
- const raw=snapshot(node,boot,seq),digest=createHash('sha256').update(raw).digest(),count=3;
+ const raw=snapshot(node,boot,seq),count=3;
  return Array.from({length:count},(_,i)=>{
   const data=raw.slice(Math.floor(raw.length*i/count),Math.floor(raw.length*(i+1)/count));
-  return new Writer().id(sub).id(patch.source??node).id(patch.boot??boot).u64(patch.sequence??seq).u32(i).u32(count).raw(digest).blob(data).bytes();
+  return new Writer().id(sub).id(patch.source??node).id(patch.boot??boot).u64(patch.sequence??seq).u32(i).u32(count).blob(data).bytes();
  });
 }
 function receiver(){

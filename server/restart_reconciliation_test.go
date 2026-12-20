@@ -12,8 +12,8 @@ func TestProcessIdentityHELLOKeepsLegacyBodyAndUnknownHeaders(t *testing.T) {
 	s := testServer(t)
 	hello := func(capabilities uint64) []byte {
 		e := client.Encoder{}
-		e.U16(2)
-		e.U16(2)
+		e.U16(client.WireVersion)
+		e.U16(client.WireVersion)
 		e.U64(capabilities)
 		e.Text("identity-test")
 		body, status := s.dispatch(client.Message{Kind: client.Request, Opcode: client.Hello, ID: client.NewRequestID(), Body: e.B}, nil)
@@ -50,7 +50,7 @@ func TestProcessIdentityHELLOKeepsLegacyBodyAndUnknownHeaders(t *testing.T) {
 		t.Fatal("conflated process/statistics boot and verified write epoch")
 	}
 	// Old decoders skip arbitrary response headers and retain their exact body.
-	if current.U16() != 2 {
+	if current.U16() != client.WireVersion {
 		t.Fatal("legacy protocol version")
 	}
 	current.U64()
@@ -72,8 +72,8 @@ func TestSocketDrainHELLO(t *testing.T) {
 	s.socketIDs = map[client.ID]struct{}{previous: {}, current: {}}
 	s.wsMu.Unlock()
 	e := client.Encoder{}
-	e.U16(2)
-	e.U16(2)
+	e.U16(client.WireVersion)
+	e.U16(client.WireVersion)
 	e.U64(capabilityRestartReconciliation | capabilitySocketDrain)
 	e.Text("drain-test")
 	e.ID(previous)

@@ -247,8 +247,8 @@ func (s *S3) Put(ctx context.Context, key string, src io.Reader, size uint64, op
 		return S3Object{}, err
 	}
 	defer staged.Close()
-	md, sha := md5.New(), sha256.New()
-	writers := []io.Writer{md, sha}
+	md := md5.New()
+	writers := []io.Writer{md}
 	checks := map[string]hash.Hash{}
 	for algorithm := range opt.Checksums {
 		h, e := S3Checksum(algorithm)
@@ -257,6 +257,11 @@ func (s *S3) Put(ctx context.Context, key string, src io.Reader, size uint64, op
 		}
 		checks[algorithm] = h
 		writers = append(writers, h)
+	}
+	sha := checks["SHA256"]
+	if opt.SHA256 != "" && sha == nil {
+		sha = sha256.New()
+		writers = append(writers, sha)
 	}
 	if size > uint64(^uint64(0)>>1) {
 		return S3Object{}, ErrRange
@@ -282,8 +287,8 @@ func (s *S3) Put(ctx context.Context, key string, src io.Reader, size uint64, op
 		opt.Headers["X-Amz-Checksum-"+strings.ToLower(algorithm)] = base64.StdEncoding.EncodeToString(h.Sum(nil))
 	}
 	etag := hex.EncodeToString(md.Sum(nil))
-	digest := hex.EncodeToString(sha.Sum(nil))
-	if opt.ContentMD5 != "" && !strings.EqualFold(opt.ContentMD5, etag) || opt.SHA256 != "" && !strings.EqualFold(opt.SHA256, digest) {
+
+	if opt.ContentMD5 != "" && !strings.EqualFold(opt.ContentMD5, etag) || opt.SHA256 != "" && !strings.EqualFold(opt.SHA256, hex.EncodeToString(sha.Sum(nil))) {
 		return S3Object{}, ErrS3Checksum
 	}
 	o := S3Object{memory: retained, Schema: 2, PublicRead: opt.PublicRead, Key: key, Payload: S3MetadataID(key), Size: size, ETag: etag, Modified: time.Now().UTC(), Headers: opt.Headers, Metadata: opt.Metadata}

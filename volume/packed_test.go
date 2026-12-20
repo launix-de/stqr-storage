@@ -208,7 +208,7 @@ func defragFixture(t *testing.T, d VolumeIO) (*Volume, []byte) {
 	if e = tx.writeBytes(at, want); e != nil {
 		t.Fatal(e)
 	}
-	o := &object{Info: Info{Length: uint64(len(want))}, Spans: []dataSpan{{Offset: 0, Length: uint64(len(want)), Location: at, Stored: uint64(len(want)), Capacity: uint64(len(want)), CRC: checksum(want)}}}
+	o := &object{Info: Info{Length: uint64(len(want))}, Spans: []dataSpan{{Offset: 0, Length: uint64(len(want)), Location: at, Stored: uint64(len(want)), Capacity: uint64(len(want))}}}
 	if e = tx.saveObject(testKey(1), o); e != nil {
 		t.Fatal(e)
 	}

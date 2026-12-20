@@ -9,7 +9,6 @@ package server
 import (
 	"bytes"
 	"container/heap"
-	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"math/rand"
@@ -68,7 +67,6 @@ func (q *rebuildProbeQueue) Pop() any {
 }
 
 type rebuildProbeParts struct {
-	digest   [32]byte
 	pieces   [][]byte
 	received int
 	complete bool
@@ -149,13 +147,12 @@ func (p *rebuildProbe) prefer(node, candidate int) {
 	}
 	n.preferred = candidate
 	data := p.snapshots[node]
-	digest := sha256.Sum256(data)
 	// Small fragments intentionally exercise reassembly, duplicates and reordering.
 	// 128 is below the protocol's 1-MiB ceiling; it is not a proposed new limit.
 	const fragmentSize = 128
 	count := (len(data) + fragmentSize - 1) / fragmentSize
 	for i := 0; i < count; i++ {
-		fragment := client.StatsFragment{Round: probeRound(candidate), Part: client.StatsPart{Source: probeID(node), Boot: probeID(node), Sequence: 1, Index: uint32(i), Count: uint32(count), Digest: digest, Data: data[i*fragmentSize : min((i+1)*fragmentSize, len(data))]}}
+		fragment := client.StatsFragment{Round: probeRound(candidate), Part: client.StatsPart{Source: probeID(node), Boot: probeID(node), Sequence: 1, Index: uint32(i), Count: uint32(count), Data: data[i*fragmentSize : min((i+1)*fragmentSize, len(data))]}}
 		body, err := fragment.MarshalBinary()
 		if err != nil {
 			panic(err)
@@ -209,17 +206,17 @@ func (p *rebuildProbe) receive(event rebuildProbeEvent) error {
 	candidate = probeNode(fragment.Round.Initiator)
 	source, boot := probeNode(partInfo.Source), probeNode(partInfo.Boot)
 	part, count := int(partInfo.Index), int(partInfo.Count)
-	digest, data := partInfo.Digest, partInfo.Data
+	data := partInfo.Data
 	if candidate != event.to || source != event.from || boot != source || partInfo.Sequence != 1 || fragment.Round != probeRound(candidate) {
 		return fmt.Errorf("invalid probe fragment identity/round")
 	}
 	n := &p.nodes[candidate]
 	assembly := n.stats[source]
 	if assembly == nil {
-		assembly = &rebuildProbeParts{digest: digest, pieces: make([][]byte, count)}
+		assembly = &rebuildProbeParts{pieces: make([][]byte, count)}
 		n.stats[source] = assembly
 	}
-	if assembly.digest != digest || len(assembly.pieces) != count {
+	if len(assembly.pieces) != count {
 		return fmt.Errorf("conflicting probe fragments")
 	}
 	if assembly.pieces[part] != nil {
@@ -230,7 +227,7 @@ func (p *rebuildProbe) receive(event rebuildProbeEvent) error {
 	assembly.received++
 	if assembly.received == count {
 		joined := bytes.Join(assembly.pieces, nil)
-		if sha256.Sum256(joined) != digest || !bytes.Equal(joined, p.snapshots[source]) {
+		if !bytes.Equal(joined, p.snapshots[source]) {
 			return fmt.Errorf("corrupt assembled snapshot")
 		}
 		assembly.complete = true

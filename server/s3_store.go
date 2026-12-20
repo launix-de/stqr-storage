@@ -18,7 +18,7 @@ type s3Store struct {
 	p principal
 }
 
-// All S3 operations, including copy and background multipart recovery, use
+// All S3 operations, including copy and multipart retries, use
 // bucket-object routing. The cleanup bounds private credentials to this caller.
 func (s *Server) openS3(ctx context.Context, b *Bucket, p principal) (*client.S3, func(), error) {
 	if err := s.openBucketFormat(ctx, b.ID().String(), "s3", p); err != nil {

@@ -94,8 +94,6 @@ func (c *Client) encryptedKey() ([32]byte, bool) {
 
 func encryptedInfo(info ObjectInfo, cleartext []byte) ObjectInfo {
 	info.Length = uint64(len(cleartext))
-	digest := sha256.Sum256(cleartext)
-	info.PayloadDigest = &digest
 	return info
 }
 
@@ -198,7 +196,7 @@ func (c *Client) streamEncryptedMatching(ctx context.Context, key [32]byte, id O
 		if observed.Length != cipherLength {
 			return ObjectInfo{}, ErrPrecondition
 		}
-		observed.Length, observed.PayloadDigest = plainLength, nil
+		observed.Length = plainLength
 		return observed, nil
 	}
 	first := start / encryptedBlockSize
@@ -213,7 +211,7 @@ func (c *Client) streamEncryptedMatching(ctx context.Context, key [32]byte, id O
 	if observed.Length != cipherLength || writer.index != last+1 || len(writer.frame) != 0 {
 		return ObjectInfo{}, ErrPrecondition
 	}
-	observed.Length, observed.PayloadDigest = plainLength, nil
+	observed.Length = plainLength
 	return observed, nil
 }
 
@@ -281,7 +279,7 @@ func (c *Client) streamEncryptedRange(ctx context.Context, key [32]byte, id Obje
 	if err != nil {
 		return ObjectInfo{}, err
 	}
-	info.Length, info.PayloadDigest = plainLength, nil
+	info.Length = plainLength
 	start, end := uint64(0), plainLength
 	if ranged {
 		start = min(off, plainLength)
@@ -315,7 +313,6 @@ func (c *Client) encryptedStat(ctx context.Context, _ [32]byte, id ObjectID) (Ob
 		return info, err
 	}
 	info.Length, err = encryptedPlainLength(info.Length)
-	info.PayloadDigest = nil // The server's digest covers ciphertext.
 	return info, err
 }
 
@@ -522,7 +519,7 @@ func (c *Client) encryptedPutFrom(ctx context.Context, key [32]byte, id ObjectID
 	if err != nil {
 		return ObjectInfo{}, err
 	}
-	result.Length, result.PayloadDigest = length, nil
+	result.Length = length
 	return result.ObjectInfo, nil
 }
 
@@ -680,7 +677,7 @@ func (c *Client) replayAppendAttempt(ctx context.Context, id RequestID, attempt 
 		if err != nil {
 			return AppendResult{}, err
 		}
-		info.Length, info.PayloadDigest = attempt.length, nil
+		info.Length = attempt.length
 		result := AppendResult{ObjectInfo: info, StartOffset: attempt.start}
 		c.rememberAppendAttempt(id, encryptedAppendAttempt{object: attempt.object, digest: attempt.digest, complete: true, result: result})
 		return result, nil
@@ -707,7 +704,7 @@ func (c *Client) replayAppendAttempt(ctx context.Context, id RequestID, attempt 
 	if err != nil {
 		return AppendResult{}, err
 	}
-	result.Length, result.PayloadDigest = attempt.length, nil
+	result.Length = attempt.length
 	out := AppendResult{ObjectInfo: result.ObjectInfo, StartOffset: attempt.start}
 	c.rememberAppendAttempt(id, encryptedAppendAttempt{object: attempt.object, digest: attempt.digest, complete: true, result: out})
 	return out, nil
@@ -800,7 +797,7 @@ func (c *Client) encryptedAppend(ctx context.Context, key [32]byte, id ObjectID,
 		if err != nil {
 			return AppendResult{}, err
 		}
-		result.Length, result.PayloadDigest = attempt.length, nil
+		result.Length = attempt.length
 		out := AppendResult{ObjectInfo: result.ObjectInfo, StartOffset: start}
 		if callerID {
 			c.rememberAppendAttempt(opt.RequestID, encryptedAppendAttempt{object: id, digest: digest, complete: true, result: out})
@@ -1057,7 +1054,7 @@ func (c *Client) encryptedAppendStream(ctx context.Context, key [32]byte, id Obj
 		if err != nil {
 			return AppendResult{}, err
 		}
-		result.Length, result.PayloadDigest = start+length, nil
+		result.Length = start + length
 		out := AppendResult{ObjectInfo: result.ObjectInfo, StartOffset: start}
 		if callerID {
 			c.rememberAppendAttempt(opt.RequestID, encryptedAppendAttempt{object: id, digest: digest, appendBytes: length, complete: true, result: out})
@@ -1092,7 +1089,7 @@ func (c *Client) encryptedAppendWithCompare(ctx context.Context, key [32]byte, i
 	if err != nil {
 		return AppendResult{}, err
 	}
-	info.Length, info.PayloadDigest = uint64(len(next)), nil
+	info.Length = uint64(len(next))
 	out := AppendResult{ObjectInfo: info, StartOffset: start}
 	// An explicit request ID may be replayed by the caller after a lost
 	// response. Preserve the original offset, even if the server deduplicates.
@@ -1221,7 +1218,7 @@ func (c *Client) encryptedTrunc(ctx context.Context, key [32]byte, id ObjectID, 
 		if err != nil {
 			return ObjectInfo{}, err
 		}
-		info.Length, info.PayloadDigest = length, nil
+		info.Length = length
 		return info, nil
 	}
 }
@@ -1300,7 +1297,7 @@ func (c *Client) encryptedCASRange(ctx context.Context, key [32]byte, id ObjectI
 						}
 						return ObjectInfo{}, err
 					}
-					result.Length, result.PayloadDigest = plainLength, nil
+					result.Length = plainLength
 					return result.ObjectInfo, nil
 				}
 				if off <= plainLength {
@@ -1362,7 +1359,7 @@ func (c *Client) encryptedCASRange(ctx context.Context, key [32]byte, id ObjectI
 					if err != nil {
 						return ObjectInfo{}, err
 					}
-					info.Length, info.PayloadDigest = max(plainLength, end), nil
+					info.Length = max(plainLength, end)
 					return info, nil
 				}
 			}
@@ -1436,7 +1433,6 @@ func (c *Client) encryptedCASRange(ctx context.Context, key [32]byte, id ObjectI
 			return ObjectInfo{}, err
 		}
 		info.Length, err = encryptedPlainLength(info.Length)
-		info.PayloadDigest = nil
 		return info, err
 	}
 	// PutRange can atomically replace a short final frame and grow the object.
@@ -1449,6 +1445,5 @@ func (c *Client) encryptedCASRange(ctx context.Context, key [32]byte, id ObjectI
 		return ObjectInfo{}, err
 	}
 	result.Length, err = encryptedPlainLength(result.Length)
-	result.PayloadDigest = nil
 	return result.ObjectInfo, err
 }

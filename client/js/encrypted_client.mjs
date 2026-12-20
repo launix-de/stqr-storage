@@ -29,7 +29,7 @@ export class EncryptedClient {
     }});
   }
   async _id(oid) { return this.codec.objectID(oid); }
-  _info(raw) { return {...raw,length:this.codec.plainLength(raw.length),payloadDigest:null}; }
+  _info(raw) { return {...raw,length:this.codec.plainLength(raw.length)}; }
   async _stat(oid,o={}) { return this.raw.stat(await this._id(oid),o); }
   async stat(oid,o={}) { return this._info(await this._stat(oid,o)); }
   async _wireOptions(oid,o,rawInfo){

@@ -2,7 +2,6 @@
 package client
 
 import (
-	"crypto/sha256"
 	"math"
 )
 
@@ -66,16 +65,14 @@ func (u ObjectUpdate) MarshalBinary() ([]byte, error) {
 	e.U64(u.NewLength)
 	e.U8(0)
 	e.U64(uint64(len(u.Data)))
-	digest := sha256.Sum256(u.Data)
-	e.B = append(e.B, digest[:]...)
 	e.Blob(u.Data)
 	return e.B, nil
 }
 func DecodeObjectUpdate(b []byte) (ObjectUpdate, error) {
 	d := Decoder{B: b}
 	u := ObjectUpdate{Subscription: d.ID(), Cursor: d.U64(), Part: d.U32(), Parts: d.U32(), Change: d.U8(), Offset: d.U64(), NewLength: d.U64()}
-	mode, total, digest, data := decodeTransfer(&d)
-	if d.Done() != nil || mode != 0 || total != uint64(len(data)) || sha256.Sum256(data) != digest {
+	mode, total, data := decodeTransfer(&d)
+	if d.Done() != nil || mode != 0 || total != uint64(len(data)) {
 		return u, ErrProtocol
 	}
 	u.Data = data

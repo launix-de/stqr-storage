@@ -130,7 +130,7 @@ replicas, private metadata and staged allocations to their actual volumes.
 ## Compatibility and remaining work
 
 Volume format 5 retains private replica records without object-content counters.
-Readers accept known formats 2/3/4/5 and write format 5 on mutation; legacy
+Readers accept known formats 2 through 7 and write format 7 on opening; legacy
 counter slots are ignored. Unknown formats are rejected without reformatting. The system manifest
 retains replication protocol marker 2 (marker 1 remains readable) even after the
 last replicated bucket is deleted, so older peers cannot join a cluster with incompatible range history.

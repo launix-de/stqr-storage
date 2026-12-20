@@ -64,14 +64,14 @@ are covered by the kernel smoke test; an rsync run in a kernel VM is separate.
 ## Format and upgrade
 
 **Upgrade all mounts before enabling the new writer.** Writers use
-**STFS v7**, **STIX v3** and **STFT v3** over `stqr.v2`. Data and index block IDs
+**STFS v7**, **STIX v3** and **STFT v3** over `stqr.v3`. Data and index block IDs
 remain stable during ordinary writes. Inode intents publish exact before/after
 metadata bytes and replay bounded in-place payload edits; they are temporary
 recovery state, not object revisions. Format 7 resolves the conflicting format-6
 layouts used by two development branches. Known old layouts remain decoder-only;
 legacy lower inode references must be converted before a new-format write.
 
-Native volumes accept known formats 2/3/4/5 and write format 5. This compatibility
+Native volumes accept known formats 2 through 7 and write format 7. This compatibility
 is exercised against every format-checkpoint tag, including repeated restarts.
 Do not downgrade volumes or mix filesystem writers with incompatible formats.
 

@@ -3,7 +3,7 @@ package client
 
 import (
 	"context"
-	"crypto/sha256"
+
 	"errors"
 	"io"
 	"net/http"
@@ -27,7 +27,7 @@ func testIncomingTransferLocalSinkFailure(t *testing.T, pendingWrite bool) {
 	var requests, writes atomic.Int64
 	writeSeen := make(chan struct{}, 1)
 	host := newSignedTestServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		conn, err := (&websocket.Upgrader{Subprotocols: []string{"stqr.v2"}}).Upgrade(w, r, nil)
+		conn, err := (&websocket.Upgrader{Subprotocols: []string{"stqr.v3"}}).Upgrade(w, r, nil)
 		if err != nil {
 			return
 		}
@@ -45,7 +45,7 @@ func testIncomingTransferLocalSinkFailure(t *testing.T, pendingWrite bool) {
 			result := Encoder{}
 			switch m.Opcode {
 			case Hello:
-				result.U16(2)
+				result.U16(WireVersion)
 				result.U64(0)
 				result.ID(ID{1})
 				result.ID(ID{2})
@@ -66,7 +66,6 @@ func testIncomingTransferLocalSinkFailure(t *testing.T, pendingWrite bool) {
 				begin := Encoder{}
 				begin.ID(m.ID)
 				begin.U64(2 << 20)
-				begin.B = append(begin.B, make([]byte, 32)...)
 				begin.Bool(false)
 				begin.Bool(false)
 				if err = conn.WriteMessage(websocket.BinaryMessage, EncodeMessage(Message{Kind: Push, Opcode: 13, ID: NewRequestID(), Body: begin.B})); err != nil {
@@ -149,7 +148,7 @@ func TestIncomingTransferSinkIOErrorsKeepLocalOrigin(t *testing.T) {
 	for _, cause := range []error{syscall.ENOSPC, io.ErrClosedPipe} {
 		t.Run(cause.Error(), func(t *testing.T) {
 			id := NewRequestID()
-			transfer := &incomingTransfer{sink: failingStreamWriter{cause}, length: 1, hash: sha256.New()}
+			transfer := &incomingTransfer{sink: failingStreamWriter{cause}, length: 1}
 			body := Encoder{}
 			body.ID(id)
 			body.U64(0)

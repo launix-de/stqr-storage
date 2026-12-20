@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { Client, Writer, Reader, sha256, OP, CAPABILITY_DIGEST_TRAILER } from './index.mjs';
+import { Client, Writer, Reader, OP } from './index.mjs';
 const ZERO = '0'.repeat(32),
   BUCKET = '1'.repeat(32),
   OID = '2'.repeat(64),
   ID = '3'.repeat(32);
-const info = (w, n) => w.u64(n).bool(false).u32(0).id(ZERO).u16(1);
+const info = (w, n) => w.u64(n).u32(0).id(ZERO).u16(1);
 class Socket extends EventTarget {
   constructor() {
     super();
-    this.protocol = 'stqr.v2';
+    this.protocol = 'stqr.v3';
     this.bufferedAmount = 0;
     queueMicrotask(() => this.onopen?.());
   }
@@ -21,7 +21,7 @@ class Socket extends EventTarget {
     const op = r.u16(),
       id = r.id();
     if (op !== 1) return;
-    const result = new Writer().u16(2).u64(8192n | CAPABILITY_DIGEST_TRAILER).id(ID).id(BUCKET).u64(1).u64(1).bytes();
+    const result = new Writer().u16(3).u64(8192n).id(ID).id(BUCKET).u64(1).u64(1).bytes();
     const reply = new Writer().u8(1).u8(2).u16(op).id(id).v(200).blob(new Writer().v(0).bytes()).raw(result).bytes();
     queueMicrotask(() => this.onmessage?.({
       data: reply.buffer
@@ -50,7 +50,6 @@ async function fixture() {
   };
 }
 async function stream(t, data, {
-  trailer = true,
   bad = false,
   truncated = false
 } = {}) {
@@ -61,28 +60,23 @@ async function stream(t, data, {
   };
   t.pending.set(ID, p);
   let begin = new Writer().id(ID).u64(data.length);
-  if (!trailer) begin.raw(sha256(data));
   begin.bool(false).bool(false);
   await t.stream(13, begin.bytes());
   if (data.length) await t.stream(5, new Writer().id(ID).u64(0).u64(0).blob(data).bytes());
-  const digest = sha256(data);
-  if (bad) digest[0] ^= 1;
-  await t.stream(6, new Writer().id(ID).u64(data.length).raw(truncated ? digest.subarray(0, 31) : digest).bytes());
+  const end = new Writer().id(ID).u64(data.length + Number(bad)).bytes();
+  await t.stream(6, truncated ? end.slice(0,-1) : end);
   return p.stream;
 }
-for (const trailer of [false, true]) for (const size of [0, 7]) test(`buffered GET verifies ${trailer ? 'trailer' : 'legacy'} END, size ${size}`, async () => {
+for (const size of [0,7]) test(`buffered GET verifies END, size ${size}`, async () => {
   const {
     c,
     t
   } = await fixture();
   try {
-    t.capabilities = trailer ? CAPABILITY_DIGEST_TRAILER : 0n;
     const data = new Uint8Array(size).fill(7),
       s = await stream(t, data, {
-        trailer
       });
-    const result = info(new Writer(), size).u8(trailer ? 2 : 1).u64(size);
-    if (!trailer) result.raw(sha256(data));
+    const result = info(new Writer(), size).u8(1).u64(size);
     result.blob(new Uint8Array());
     c.call = async () => ({
       result: result.bytes(),
@@ -110,7 +104,7 @@ for (const variation of [{
     c.close();
   }
 });
-test('range GET accepts short readable transfer and requires negotiated matching mode', async () => {
+test('range GET accepts short readable transfer and requires completion', async () => {
   const {
     c,
     t
@@ -118,23 +112,20 @@ test('range GET accepts short readable transfer and requires negotiated matching
   try {
     const data = new Uint8Array([8, 9]),
       s = await stream(t, data);
-    const result = info(new Writer(), 5).u64(3).u64(2).u64(5).u8(2).u64(2).blob(new Uint8Array()).bytes();
+    const result = info(new Writer(), 5).u64(3).u64(2).u64(5).u8(1).u64(2).blob(new Uint8Array()).bytes();
     c.call = async () => ({
       result,
       transport: t,
       stream: s
     });
     assert.deepEqual((await c.getRange(OID, 3n, 8n)).data, data);
-    t.capabilities = 0n;
-    await assert.rejects(c.getRange(OID, 3n, 8n));
-    t.capabilities = CAPABILITY_DIGEST_TRAILER;
-    s.digestTrailer = false;
+    s.ended = false;
     await assert.rejects(c.getRange(OID, 3n, 8n));
   } finally {
     c.close();
   }
 });
-for (const capability of [0n, CAPABILITY_DIGEST_TRAILER]) test(`upload uses selected owner's capabilities ${capability}`, async () => {
+test('stream upload reads each chunk once', async () => {
   const c = new Client({
     endpoint: 'http://localhost',
     bucket: BUCKET,
@@ -142,12 +133,10 @@ for (const capability of [0n, CAPABILITY_DIGEST_TRAILER]) test(`upload uses sele
     WebSocket: Socket
   });
   c.bucket = BUCKET;
-  c.capabilities = capability ? 0n : CAPABILITY_DIGEST_TRAILER;
   const data = new Uint8Array((1 << 20) + 7).fill(19),
     received = [];
-  let mode, endDigest;
+  let mode, ended;
   const transport = {
-    capabilities: capability,
     pending: new Map(),
     send: async (op, body) => {
       const r = new Reader(body);
@@ -159,7 +148,7 @@ for (const capability of [0n, CAPABILITY_DIGEST_TRAILER]) test(`upload uses sele
       } else {
         assert.equal(op, 6);
         assert.equal(r.u64(), BigInt(data.length));
-        endDigest = r.take(32);
+        ended = true;
       }
       r.done();
     },
@@ -171,9 +160,8 @@ for (const capability of [0n, CAPABILITY_DIGEST_TRAILER]) test(`upload uses sele
       assert.equal(r.bool(), false);
       assert.equal(r.bool(), false);
       mode = r.u8();
-      assert.equal(mode, capability ? 2 : 1);
+      assert.equal(mode, 1);
       assert.equal(r.u64(), BigInt(data.length));
-      if (!capability) assert.deepEqual(r.take(32), sha256(data));
       assert.equal(r.blob().length, 0);
       r.done();
       transport.pending.set(ID, {});
@@ -193,9 +181,9 @@ for (const capability of [0n, CAPABILITY_DIGEST_TRAILER]) test(`upload uses sele
   }
   try {
     await c.put(OID, new Source([data]));
-    assert.equal(sourceReads, capability ? 2 : 4);
+    assert.equal(sourceReads, 2);
     assert.equal(received.reduce((n, b) => n + b.length, 0), data.length);
-    assert.deepEqual(endDigest, sha256(data));
+    assert.ok(ended);
   } finally {
     c.close();
   }
@@ -282,7 +270,7 @@ test('subscription snapshots verify the same negotiated END and reject missing c
   try {
     const data = new Uint8Array([5]),
       s = await stream(t, data);
-    let result = info(new Writer().id(ID).u64(1), 1).u8(2).u64(1).blob(new Uint8Array()).bytes();
+    let result = info(new Writer().id(ID).u64(1), 1).u8(1).u64(1).blob(new Uint8Array()).bytes();
     c.call = async () => ({
       result,
       transport: t,
@@ -316,12 +304,12 @@ test('ranged INVALIDATE returns data once and retires on a payload-free update',
       assert.equal(request.u64(), 1n);
       assert.equal(request.u64(), 1n);
       return { result: info(new Writer().id(ID).u64(1), 3).u8(0).u64(1)
-        .raw(sha256(initial)).blob(initial).bytes(), transport: t };
+        .blob(initial).bytes(), transport: t };
     };
     const sub = await c.invalidate(OID, { id: ID, ranged: true, offset: 1n, length: 1n });
     assert.deepEqual(sub.snapshot().data, initial);
     c.update(t, new Writer().id(ID).u64(2).u32(0).u32(1).u8(6)
-      .u64(0).u64(3).u8(0).u64(0).raw(sha256(empty)).blob(empty).bytes());
+      .u64(0).u64(3).u8(0).u64(0).blob(empty).bytes());
     assert.equal((await sub.next()).value.change, 6);
     assert.deepEqual(await sub.next(), { done: true });
     assert.throws(() => sub.snapshot(), /invalidated/);
@@ -338,9 +326,9 @@ test('INVALIDATE update arriving before the initial reply cannot publish a stale
     const data = new Uint8Array([5]), empty = new Uint8Array();
     c.call = async () => {
       c.update(t, new Writer().id(ID).u64(2).u32(0).u32(1).u8(6)
-        .u64(0).u64(1).u8(0).u64(0).raw(sha256(empty)).blob(empty).bytes());
+        .u64(0).u64(1).u8(0).u64(0).blob(empty).bytes());
       return { result: info(new Writer().id(ID).u64(1), 1).u8(0).u64(1)
-        .raw(sha256(data)).blob(data).bytes(), transport: t };
+        .blob(data).bytes(), transport: t };
     };
     const sub = await c.invalidate(OID, { id: ID });
     assert.throws(() => sub.snapshot(), /invalidated/);
@@ -360,7 +348,7 @@ test('inline final replies cannot follow a streamed snapshot', async () => {
   try {
     const data = new Uint8Array([1]),
       s = await stream(t, data),
-      result = info(new Writer(), 1).u8(0).u64(1).raw(sha256(data)).blob(data).bytes();
+      result = info(new Writer(), 1).u8(0).u64(1).blob(data).bytes();
     c.call = async () => ({
       result,
       transport: t,

@@ -4,7 +4,6 @@ package client
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"io"
 )
 
@@ -76,11 +75,6 @@ func encodePrecondition(e *Encoder, o MutationOptions) error {
 }
 func readObjectInfo(d *Decoder) ObjectInfo {
 	o := ObjectInfo{Length: d.U64()}
-	if d.Bool() {
-		var hash [32]byte
-		copy(hash[:], d.Take(32))
-		o.PayloadDigest = &hash
-	}
 	o.Flags = d.U32()
 	o.RuntimeID = d.ID()
 	o.LayoutVersion = d.U16()
@@ -116,7 +110,7 @@ func (c *Client) getBuffered(ctx context.Context, id ObjectID, off, length uint6
 	return b.Bytes(), info, nil
 }
 
-// GetTo sends tentative validated chunks directly to dst; an END digest must
+// GetTo sends tentative chunks directly to dst. The final length must
 // still succeed before the operation is complete. On error discard the partial
 // output: it is never automatically replayed into the same sink. Slow sinks
 // exceeding the bounded per-request mailbox receive ErrWouldBlock. Prefer
@@ -186,7 +180,7 @@ func (c *Client) getToChecked(ctx context.Context, id ObjectID, off, length uint
 			d.Err = ErrProtocol
 		}
 	}
-	mode, total, digest, data := decodeTransfer(&d)
+	mode, total, data := decodeTransfer(&d)
 	if d.Done() != nil {
 		return ObjectInfo{}, ErrProtocol
 	}
@@ -197,7 +191,7 @@ func (c *Client) getToChecked(ctx context.Context, id ObjectID, off, length uint
 		if r.transfer != nil {
 			return info, ErrProtocol
 		}
-		if uint64(len(data)) != total || sha256.Sum256(data) != digest {
+		if uint64(len(data)) != total {
 			return info, ErrProtocol
 		}
 		if err := c.acceptObjectInfo(info); err != nil {
@@ -212,7 +206,7 @@ func (c *Client) getToChecked(ctx context.Context, id ObjectID, off, length uint
 		}
 		return info, err
 	}
-	if (mode != 1 && mode != 2) || len(data) != 0 || r.transfer == nil || !r.transfer.ended || r.transfer.length != total || (mode == 1 && r.transfer.digest != digest) || mode == 2 && (r.source == nil || r.source.capabilities&CapabilityDigestTrailer == 0) {
+	if mode != 1 || len(data) != 0 || r.transfer == nil || !r.transfer.ended || r.transfer.length != total {
 		return info, ErrProtocol
 	}
 	if err := c.acceptObjectInfo(info); err != nil {
@@ -220,14 +214,11 @@ func (c *Client) getToChecked(ctx context.Context, id ObjectID, off, length uint
 	}
 	return info, nil // the request worker delivered bounded chunks before END validation
 }
-func decodeTransfer(d *Decoder) (mode uint8, total uint64, digest [32]byte, inline []byte) {
+func decodeTransfer(d *Decoder) (mode uint8, total uint64, inline []byte) {
 	mode = d.U8()
 	total = d.U64()
-	if mode != 2 {
-		copy(digest[:], d.Take(32))
-	}
 	inline = d.Blob()
-	if mode > 2 {
+	if mode > 1 {
 		d.Err = ErrProtocol
 	}
 	return

@@ -27,8 +27,7 @@ func (v *Volume) stageReplicaAppend(t *transaction, old *object, offset, length 
 		if len(o.Spans) > 0 {
 			last := o.Spans[len(o.Spans)-1]
 			if !v.readPins.any() && !last.Direct && last.Skip == 0 && last.Length == last.Stored && last.Capacity <= BlockSize && last.Checksums == 0 && last.Offset+last.Length == offset && length <= last.Capacity-last.Stored {
-				// Only unused bytes beyond the visible CRC prefix are written. The
-				// new prefix CRC lives in the private descriptor, not a shared table.
+				// Only unused bytes beyond the published prefix are written.
 				if err := t.appendPayload(o, offset, src, length); err != nil {
 					return nil, err
 				}

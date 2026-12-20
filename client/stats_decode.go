@@ -3,7 +3,6 @@ package client
 
 import (
 	"bytes"
-	"crypto/sha256"
 	"sync"
 	"unsafe"
 )
@@ -203,7 +202,6 @@ type StatsAssembler struct {
 type statsAssembly struct {
 	boot                  ID
 	sequence              uint64
-	digest                [32]byte
 	count                 uint32
 	parts                 [][]byte
 	credits               []func()
@@ -292,13 +290,13 @@ func (a *StatsAssembler) add(p StatsPart) (*OwnedStatsSnapshot, error) {
 			release()
 			return nil, err
 		}
-		s = &statsAssembly{boot: p.Boot, sequence: p.Sequence, digest: p.Digest, count: p.Count, parts: make([][]byte, p.Count), credits: make([]func(), p.Count), release: release, partsRelease: partsRelease}
+		s = &statsAssembly{boot: p.Boot, sequence: p.Sequence, count: p.Count, parts: make([][]byte, p.Count), credits: make([]func(), p.Count), release: release, partsRelease: partsRelease}
 		if a.sources == nil {
 			a.sources = make(map[ID]*statsAssembly)
 		}
 		a.sources[p.Source] = s
 	}
-	if s.digest != p.Digest || s.count != p.Count || s.failed {
+	if s.count != p.Count || s.failed {
 		return invalid()
 	}
 	if s.complete {
@@ -339,10 +337,6 @@ func (a *StatsAssembler) add(p StatsPart) (*OwnedStatsSnapshot, error) {
 	}
 	a.releaseParts(s)
 	defer releaseJoin()
-	if sha256.Sum256(joined) != s.digest {
-		s.failed = true
-		return nil, ErrProtocol
-	}
 	snapshot, err := DecodeStatsOwned(joined, a.resultReserve)
 	if err != nil {
 		s.failed = true
@@ -378,7 +372,6 @@ func DecodeStatsPush(body []byte) (ID, StatsPart, error) {
 	d := Decoder{B: body}
 	sub := d.ID()
 	p := StatsPart{Source: d.ID(), Boot: d.ID(), Sequence: d.U64(), Index: d.U32(), Count: d.U32()}
-	copy(p.Digest[:], d.Take(32))
 	p.Data = d.Blob()
 	if d.Done() != nil || sub == (ID{}) {
 		return ID{}, StatsPart{}, ErrProtocol

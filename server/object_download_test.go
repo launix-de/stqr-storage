@@ -4,7 +4,6 @@ package server
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"errors"
 	"net/http/httptest"
 	"os"
@@ -160,13 +159,13 @@ func TestObjectDownloadSmallProtocolReadsNeedNoTempDirectory(t *testing.T) {
 		}
 		if ranged {
 			// Byte-for-byte agreement with the established transfer encoder,
-			// including metadata, range fields, digest and Blob framing.
+			// including metadata, range fields and Blob framing.
 			expected := client.Encoder{}
 			encodeObjectInfo(&expected, volume.Info{Length: inlineObjectDownload + 1}, client.ID{})
 			expected.U64(1)
 			expected.U64(inlineObjectDownload)
 			expected.U64(inlineObjectDownload + 1)
-			encodeObjectTransfer(&expected, 0, inlineObjectDownload, sha256.Sum256(payloads[4][1:]), payloads[4][1:])
+			encodeObjectTransfer(&expected, 0, inlineObjectDownload, payloads[4][1:])
 			if !bytes.Equal(body, expected.B) {
 				t.Fatal("inline snapshot changed wire encoding")
 			}

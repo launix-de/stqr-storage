@@ -2,7 +2,6 @@
 package server
 
 import (
-	"crypto/sha256"
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
 )
@@ -43,9 +42,6 @@ func (s *Server) newReplicaPayload(store *volume.Volume, header replicaHeader) (
 			return nil, err
 		}
 		spool.snapshot = &replicaSnapshotPayload{reservation: reservation}
-		if header.OwnerOperation != 0 {
-			spool.digest = sha256.New()
-		}
 		return spool, nil
 	}
 	var err error

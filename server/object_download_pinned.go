@@ -4,13 +4,13 @@ package server
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"io"
 	"time"
 
 	"github.com/gorilla/websocket"
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/internal/stripelock"
+
 	"github.com/launix-de/stqr-storage/volume"
 )
 
@@ -49,33 +49,14 @@ func (ws *wsSession) pinnedControlFrame(ctx context.Context, message client.Mess
 	})
 }
 
-func (ws *wsSession) sendPinnedObjectStream(ctx context.Context, id client.ID, read *bucketReadPin) ([32]byte, error) {
-	var digest [32]byte
-	trailer := ws.digestTrailerCap.Load()
-	if !trailer {
-		// Old peers require a known digest before BEGIN. Both passes use this
-		// exact pin, never a second GET or an OS payload snapshot.
-		h := sha256.New()
-		if _, err := read.WriteTo(bucketContextWriter{ctx: ctx, w: h}); err != nil {
-			return digest, err
-		}
-		copy(digest[:], h.Sum(nil))
-	}
+func (ws *wsSession) sendPinnedObjectStream(ctx context.Context, id client.ID, read *bucketReadPin) error {
 	e := client.Encoder{}
 	e.ID(id)
 	e.U64(read.length)
-	if !trailer {
-		e.B = append(e.B, digest[:]...)
-	}
 	e.Bool(false)
 	e.Bool(false)
 	if err := ws.pinnedControlFrame(ctx, client.Message{Kind: client.Push, Opcode: 13, ID: client.NewRequestID(), Body: e.B}); err != nil {
-		return digest, err
-	}
-	h := sha256.New()
-	var digestWriter io.Writer = io.Discard
-	if trailer {
-		digestWriter = h
+		return err
 	}
 	for offset, part := uint64(0), uint64(0); offset < read.length; part++ {
 		count := min(read.length-offset, ws.downloadChunkSize())
@@ -85,23 +66,19 @@ func (ws *wsSession) sendPinnedObjectStream(ctx context.Context, id client.ID, r
 		e.U64(offset)
 		e.V(count)
 		header := client.EncodeMessage(client.Message{Kind: client.Push, Opcode: 5, ID: client.NewRequestID(), Body: e.B})
-		if err := ws.sendPinnedChunk(ctx, read, offset, count, header, digestWriter); err != nil {
-			return digest, err
+		if err := ws.sendPinnedChunk(ctx, read, offset, count, header); err != nil {
+			return err
 		}
 		offset += count
-	}
-	if trailer {
-		copy(digest[:], h.Sum(nil))
 	}
 	e = client.Encoder{}
 	e.ID(id)
 	e.U64(read.length)
-	e.B = append(e.B, digest[:]...)
 	err := ws.pinnedControlFrame(ctx, client.Message{Kind: client.Push, Opcode: 6, ID: client.NewRequestID(), Body: e.B})
-	return digest, err
+	return err
 }
 
-func (ws *wsSession) sendPinnedChunk(ctx context.Context, read *bucketReadPin, offset, count uint64, header []byte, digest io.Writer) error {
+func (ws *wsSession) sendPinnedChunk(ctx context.Context, read *bucketReadPin, offset, count uint64, header []byte) error {
 	// This finite reservation bounds exceptional partial-send capture and the
 	// fallback frame. Most raw mmap sends allocate no payload buffer.
 	credit, ok := ws.reserveMemory(3*count + uint64(len(header)) + (64 << 10))
@@ -160,11 +137,8 @@ func (ws *wsSession) sendPinnedChunk(ctx context.Context, read *bucketReadPin, o
 			err := read.mapped.WithRangeView(read.mappedOffset+offset, count, func(view volume.ReadView) error {
 				if !borrow || len(view.Segments) > maxMappedDownloadSegments {
 					buffer := bytes.NewBuffer(make([]byte, 0, int(count)))
-					_, err := view.WriteTo(io.MultiWriter(buffer, digest))
+					_, err := view.WriteTo(buffer)
 					captured = buffer.Bytes()
-					return err
-				}
-				if _, err := view.WriteTo(digest); err != nil {
 					return err
 				}
 				return write(view)
@@ -179,7 +153,6 @@ func (ws *wsSession) sendPinnedChunk(ctx context.Context, read *bucketReadPin, o
 			}
 		} else {
 			captured = remote
-			_, _ = digest.Write(remote)
 		}
 		if captured != nil {
 			// Waiting network writes are permitted only after releasing the

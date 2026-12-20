@@ -73,9 +73,14 @@ func s3DecodeChunks(r *http.Request, dst io.Writer) (uint64, error) {
 		} else if extension != "" {
 			return total, client.ErrRange
 		}
-		digest := sha256.New()
+		var digest hash.Hash
+		output := dst
+		if signed {
+			digest = sha256.New()
+			output = io.MultiWriter(dst, digest)
+		}
 		if n > 0 {
-			if _, e = io.CopyN(io.MultiWriter(dst, digest), br, int64(n)); e != nil {
+			if _, e = io.CopyN(output, br, int64(n)); e != nil {
 				return total, e
 			}
 			end := make([]byte, 2)
@@ -240,13 +245,37 @@ func s3StageRequest(r *http.Request, payload string, limit uint64, factories ...
 		return nil, 0, e
 	}
 	defer releaseScratch()
-	md, sha := md5.New(), sha256.New()
-	writers := []io.Writer{f, md, sha}
+	writers := []io.Writer{f}
+	var md, sha hash.Hash
+	if r.Header.Get("Content-MD5") != "" {
+		md = md5.New()
+		writers = append(writers, md)
+	}
+	if payload != "" && !streaming {
+		sha = sha256.New()
+		writers = append(writers, sha)
+	}
 	checks := map[string]hash.Hash{}
-	for _, algo := range []string{"CRC32", "CRC32C", "CRC64NVME", "SHA1", "SHA256"} {
-		h, _ := client.S3Checksum(algo)
-		checks[algo] = h
-		writers = append(writers, h)
+	if r.Method != http.MethodPost || r.URL.Query().Get("uploadId") == "" {
+		for _, algo := range []string{"CRC32", "CRC32C", "CRC64NVME", "SHA1", "SHA256"} {
+			header := "X-Amz-Checksum-" + algo
+			requested := r.Header.Get(header) != ""
+			for _, name := range strings.Split(r.Header.Get("X-Amz-Trailer"), ",") {
+				if strings.EqualFold(strings.TrimSpace(name), header) {
+					requested = true
+				}
+			}
+			if !requested {
+				continue
+			}
+			if algo == "SHA256" && sha != nil {
+				checks[algo] = sha
+				continue
+			}
+			h, _ := client.S3Checksum(algo)
+			checks[algo] = h
+			writers = append(writers, h)
+		}
 	}
 	var n int64
 	dst := &s3StagingWriter{dst: io.MultiWriter(writers...), remaining: limit}
@@ -263,7 +292,7 @@ func s3StageRequest(r *http.Request, payload string, limit uint64, factories ...
 	if e != nil {
 		return nil, 0, e
 	}
-	if payload != "" && !strings.HasPrefix(payload, "STREAMING-") && payload != hex.EncodeToString(sha.Sum(nil)) {
+	if sha != nil && payload != hex.EncodeToString(sha.Sum(nil)) {
 		return nil, 0, client.ErrS3Checksum
 	}
 	if value := r.Header.Get("Content-MD5"); value != "" {
@@ -273,9 +302,6 @@ func s3StageRequest(r *http.Request, payload string, limit uint64, factories ...
 		}
 	}
 	for algo, h := range checks {
-		if r.Method == http.MethodPost && r.URL.Query().Get("uploadId") != "" {
-			continue
-		}
 		if value := r.Header.Get("X-Amz-Checksum-" + strings.ToLower(algo)); value != "" {
 			given, e := base64.StdEncoding.DecodeString(value)
 			if e != nil || !hmac.Equal(given, h.Sum(nil)) {

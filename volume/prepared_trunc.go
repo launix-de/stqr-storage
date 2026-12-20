@@ -2,16 +2,12 @@
 package volume
 
 import (
-	"bytes"
 	"errors"
-	"io"
-	"sort"
 
 	"github.com/launix-de/stqr-storage/internal/stripelock"
 )
 
-// Truncation retains complete checksum blocks at their existing addresses.
-// Only the clipped final block needs fresh bytes/CRC. All payload validation and checksum work happen before entering the metadata publication phase.
+// Truncation clips physical references without reading the retained payload.
 func (v *Volume) prepareTrunc(k Key, length uint64, opts Options, guard *stripelock.Guard) (*preparedPatch, error) {
 	pin, err := v.PinRead(k, 0, ^uint64(0), guard)
 	if errors.Is(err, ErrNotFound) {
@@ -45,9 +41,9 @@ func (v *Volume) prepareTrunc(k Key, length uint64, opts Options, guard *stripel
 	}
 	if length >= pin.info.Length {
 		// Growing creates only a logical zero gap; existing physical aliases and
-		// append arenas require no payload reads, copying, or CRC changes.
+		// append arenas require no payload reads or copying.
 		p.object = cloneObject(pin.object)
-		p.hash = fingerprint(opTrunc, k, 0, length, opts, nil)
+		p.hash = fingerprintCurrent(opTrunc, k, 0, length, opts, nil)
 		if !pin.Valid() {
 			return nil, ErrBusy
 		}
@@ -56,179 +52,26 @@ func (v *Volume) prepareTrunc(k Key, length uint64, opts Options, guard *stripel
 	}
 	// References of one RAW allocation can be split by earlier ranged writes.
 	// Compute its retained physical prefix once, preserving shared references.
-	type rawIdentity struct{ location, stored, checksums uint64 }
-	ends := make(map[rawIdentity]uint64)
+	ends := make(map[uint64]uint64)
 	for _, s := range spans {
-		if !s.Direct {
-			id := rawIdentity{s.Location, s.Stored, s.Checksums}
-			ends[id] = max(ends[id], s.Skip+s.Length)
+		if !s.validPayload(pin.shadow.limit) {
+			return nil, ErrCorrupt
 		}
+		ends[s.Location] = max(ends[s.Location], s.Skip+s.Length)
 	}
-	type clippedRaw struct {
-		prefix dataSpan
-		tail   dataSpan
-		start  uint64
+	for i := range spans {
+		s := &spans[i]
+		s.Direct, s.Checksums = false, 0
+		s.Stored = ends[s.Location]
+		s.Capacity = s.Stored
 	}
-	clipped := make(map[rawIdentity]clippedRaw)
-	var out []dataSpan
-	stage := func(logical uint64, data []byte) (dataSpan, error) {
-		stageOpts := opts
-		stageOpts.RequestID = ID{}
-		stageOpts.DeferPayloadPreconditions = true
-		stageOpts.forcePayloadAllocation = true
-		r, e := v.BeginPayload(k, PayloadPut, 0, uint64(len(data)), stageOpts, nil, guard)
-		if e != nil {
-			return dataSpan{}, e
-		}
-		p.parts = append(p.parts, r)
-		if e = r.WriteFrom(bytes.NewReader(data)); e == nil {
-			e = r.Seal()
-		}
-		if e == nil {
-			e = r.prepareTail(guard)
-		}
-		if e != nil {
-			return dataSpan{}, e
-		}
-		if len(r.spans) != 1 {
-			return dataSpan{}, ErrCorrupt
-		}
-		s := r.spans[0]
-		s.Offset = logical
-		return s, nil
-	}
-	for _, s := range spans {
-		if s.Direct {
-			decoded := s.Stored
-			if s.Direct {
-				decoded = s.Checksums >> 32
-			}
-			if s.Skip == 0 && s.Length == decoded {
-				out = append(out, s)
-				continue
-			}
-			credit, e := v.reserveControl(s.Length)
-			if e != nil {
-				return nil, e
-			}
-			buf := make([]byte, s.Length)
-			_, e = pin.ReadAt(buf, int64(s.Offset))
-			if e == io.EOF {
-				e = nil
-			}
-			var next dataSpan
-			if e == nil {
-				next, e = stage(s.Offset, buf)
-			}
-			if credit != nil {
-				credit.Release()
-			}
-			if e != nil {
-				return nil, e
-			}
-			out = append(out, next)
-			continue
-		}
-		id := rawIdentity{s.Location, s.Stored, s.Checksums}
-		end := ends[id]
-		if end >= s.Stored {
-			s.Capacity = s.Stored
-			out = append(out, s)
-			continue
-		}
-		cut, ok := clipped[id]
-		if !ok {
-			full := end / BlockSize * BlockSize
-			cut.prefix = s
-			cut.prefix.Stored = full
-			cut.prefix.Capacity = full
-			cut.prefix.Skip = 0
-			cut.start = full
-			if full == BlockSize {
-				if s.Checksums == 0 {
-					return nil, ErrCorrupt
-				}
-				var crc [4]byte
-				if err = pin.shadow.readBytes(crc[:], s.Checksums); err != nil {
-					return nil, err
-				}
-				cut.prefix.CRC = diskOrder.Uint32(crc[:])
-				cut.prefix.Checksums = 0
-			}
-			if end > full {
-				// Use an original logical reference to verify and decode the physical
-				// boundary block; aliases may expose only disjoint pieces of that block.
-				credit, e := v.reserveControl(end - full)
-				if e != nil {
-					return nil, e
-				}
-				buf := make([]byte, end-full)
-				source := s
-				source.Offset = 0
-				source.Skip = full
-				source.Length = end - full
-				boundary := &object{Info: Info{Length: end - full}, Spans: []dataSpan{source}}
-				viewCredit, e := pin.shadow.reserveReadView(boundary, 0, end-full)
-				if e != nil {
-					if credit != nil {
-						credit.Release()
-					}
-					return nil, e
-				}
-				view, e := pin.shadow.objectReadView(boundary, 0, end-full)
-				err = e
-				if err == nil {
-					at := 0
-					for _, part := range view.Segments {
-						if part.Data != nil {
-							copy(buf[at:], part.Data)
-						}
-						at += int(part.Length)
-					}
-				}
-				if viewCredit != nil {
-					viewCredit.Release()
-				}
-				// objectReadView verifies the original checksum block, including bytes
-				// outside the retained logical slice, before returning its clipped data.
-				if err == nil {
-					cut.tail, err = stage(0, buf)
-				}
-				if credit != nil {
-					credit.Release()
-				}
-				if err != nil {
-					return nil, err
-				}
-			}
-			clipped[id] = cut
-		}
-		from, to := s.Skip, s.Skip+s.Length
-		if from < cut.prefix.Stored {
-			n := min(to, cut.prefix.Stored) - from
-			a := cut.prefix
-			a.Offset = s.Offset
-			a.Skip = from
-			a.Length = n
-			out = append(out, a)
-		}
-		if to > cut.start {
-			a := cut.tail
-			start := max(from, cut.start)
-			a.Offset = s.Offset + start - from
-			a.Skip = start - cut.start
-			a.Length = to - start
-			out = append(out, a)
-		}
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Offset < out[j].Offset })
 	p.object = cloneObject(pin.object)
-	p.object.Spans = out
-	p.object.Segmented = len(out) > 1
+	p.object.Spans = spans
+	p.object.Segmented = len(spans) > 1
 	p.object.ListBlocks = nil
 	p.object.ListHead = 0
 	p.object.ListTail = 0
-	p.hash = fingerprint(opTrunc, k, 0, length, opts, nil)
+	p.hash = fingerprintCurrent(opTrunc, k, 0, length, opts, nil)
 	if !pin.Valid() {
 		return nil, ErrBusy
 	}

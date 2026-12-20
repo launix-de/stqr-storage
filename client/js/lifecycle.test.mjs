@@ -10,7 +10,7 @@ class FakeWebSocket extends EventTarget {
   static answerSync = false;
   constructor() {
     super();
-    this.protocol = "stqr.v2";
+    this.protocol = "stqr.v3";
     this.readyState = 0;
     this.bufferedAmount = 0;
     queueMicrotask(() => {
@@ -32,7 +32,7 @@ class FakeWebSocket extends EventTarget {
     }
     if (op !== 1) return;
     const result = new Writer()
-        .u16(2)
+        .u16(3)
         .u64(8192n | (1n << 22n))
         .id("3".repeat(32))
         .id("4".repeat(32))

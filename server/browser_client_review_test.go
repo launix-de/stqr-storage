@@ -69,7 +69,7 @@ func TestJSClientTunnelExpiryWhileAdmissionBusy(t *testing.T) {
 	headers.Set("Cookie", cookie.String())
 	headers.Set(client.BucketHeader, b.ID().String())
 	headers.Set(client.FormatHeader, "opaque")
-	ws, _, err := (&websocket.Dialer{Subprotocols: []string{"stqr.v2", "csrf." + session.CSRF}}).Dial("ws"+strings.TrimPrefix(source.node.cfg.Node.Advertise, "http")+"/api/bucket-tunnel?node="+target.node.cfg.Node.ID, headers)
+	ws, _, err := (&websocket.Dialer{Subprotocols: []string{"stqr.v3", "csrf." + session.CSRF}}).Dial("ws"+strings.TrimPrefix(source.node.cfg.Node.Advertise, "http")+"/api/bucket-tunnel?node="+target.node.cfg.Node.ID, headers)
 	if err != nil {
 		t.Fatal(err)
 	}

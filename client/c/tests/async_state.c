@@ -92,15 +92,15 @@ int policy_send(struct stqr_socket *socket,const void *data,size_t size) {
     if(redirected) { /* A rejected original owner publishes no object result. */ }
     else if(op==0x121)number(&message,1,1);
     else if(op==0x118) {
-        stqr_u8 runtime[16]={0};number(&message,socket->reply_length?socket->reply_length:4,8);number(&message,0,1);number(&message,0,4);
+        stqr_u8 runtime[16]={0};number(&message,socket->reply_length?socket->reply_length:4,8);number(&message,0,4);
         put(&message,runtime,16);number(&message,0,2);
     }else if(op==0x100 || op==0x110) {
         if(op==0x110){put(&message,input.p+input.pos+80,16);number(&message,1,8);}
         const char *payload=socket->read_mark_tag?NULL:"new!";size_t length=socket->read_mark_tag?0:4;
-        stqr_u8 runtime[16]={0},hash[32];assert(!sq_hash(256,payload,length,hash));
-        number(&message,length,8);number(&message,0,1);number(&message,0,4);
+        stqr_u8 runtime[16]={0};
+        number(&message,length,8);number(&message,0,4);
         put(&message,runtime,16);number(&message,0,2);
-        number(&message,0,1);number(&message,length,8);put(&message,hash,32);blob(&message,payload,length);
+        number(&message,0,1);number(&message,length,8);blob(&message,payload,length);
     }else if(op==0x11b) {
         number(&message,1024,8);number(&message,4096,8);
         number(&message,3072,8);number(&message,2048,8);
@@ -598,9 +598,9 @@ static struct sq_binding *add_test_binding(stqr_client *c,struct sq_channel *own
 }
 static void count_retiring_updates(void *arg,const stqr_update *u) {unsigned *count=arg;if(u)(*count)++;}
 static void inject_retiring_update(stqr_client *c,stqr_id sid) {
- struct buf body={0};stqr_u8 hash[32];assert(!sq_hash(256,"late",4,hash));
+ struct buf body={0};
  put(&body,sid.bytes,16);number(&body,1,8);number(&body,0,4);number(&body,1,4);number(&body,STQR_UPDATE_REPLACE,1);
- number(&body,0,8);number(&body,4,8);number(&body,0,1);number(&body,4,8);put(&body,hash,32);blob(&body,"late",4);
+ number(&body,0,8);number(&body,4,8);number(&body,0,1);number(&body,4,8);blob(&body,"late",4);
  assert(!dispatch_update(c,0x112,&body));drop(&body);
 }
 static void discard_no_send_preserves_other_write(int no_send) {
@@ -739,11 +739,11 @@ static void rejected_before_transport(int synchronous, int send_error) {
 static void rejected_later_stream_frame(unsigned fail_call) {
     struct stqr_socket socket={.send_error=SQ_SEND_NOT_SUBMITTED,.fail_call=(int)fail_call};
     stqr_client *c=sq_alloc(sizeof(*c));struct sq_channel *owner=sq_alloc(sizeof(*owner));
-    struct buf body={0},result={0};stqr_id id={{25}};stqr_u8 zeroes[80]={0},hash[32]={0};
+    struct buf body={0},result={0};stqr_id id={{25}};stqr_u8 zeroes[80]={0};
     assert(c&&owner);c->channels=owner;c->channel_count=1;c->bucket.bytes[0]=1;
     owner->socket=&socket;owner->capabilities=STQR_CAP_DURABILITY|STQR_CAP_ACCEPTED_STREAMS;
     load_channel(c,owner);put(&body,zeroes,sizeof(zeroes));
-    assert(request_payload(c,0x102,&body,id,2,&result,NULL,"abc",3,hash)==-EINPROGRESS);
+    assert(request_payload(c,0x102,&body,id,2,&result,NULL,"abc",3)==-EINPROGRESS);
     assert(c->durability_lost&&socket.closed&&socket.sends==fail_call);
     drop(&body);drop(&result);stqr_close(c);
 }
@@ -808,10 +808,10 @@ static void space_send_cancellation(bool asynchronous,bool definitely_unsent) {
  printf("C STATFS cancellation async=%d definite_unsent=%d preserves_pending_mutation=%d\n",asynchronous,definitely_unsent,definitely_unsent);
 }
 static void ordered_update_frame(struct stqr_socket *socket,stqr_id sid,unsigned cursor,char value) {
-    struct buf body={0},wire={0};stqr_u8 digest[32],rid[16]={99},frame[4]={0x82,0};size_t h=2;
-    assert(!sq_hash(256,&value,1,digest));put(&body,sid.bytes,16);number(&body,cursor,8);
+    struct buf body={0},wire={0};stqr_u8 rid[16]={99},frame[4]={0x82,0};size_t h=2;
+    put(&body,sid.bytes,16);number(&body,cursor,8);
     number(&body,0,4);number(&body,1,4);number(&body,0,1);number(&body,0,8);number(&body,1,8);
-    number(&body,0,1);number(&body,1,8);put(&body,digest,32);blob(&body,&value,1);
+    number(&body,0,1);number(&body,1,8);blob(&body,&value,1);
     number(&wire,1,1);number(&wire,3,1);number(&wire,0x112,2);put(&wire,rid,16);put(&wire,body.p,body.n);
     if(wire.n<126)frame[1]=(stqr_u8)wire.n;else{frame[1]=126;frame[2]=(stqr_u8)(wire.n>>8);frame[3]=(stqr_u8)wire.n;h=4;}
     put(&socket->replies,frame,h);put(&socket->replies,wire.p,wire.n);drop(&body);drop(&wire);

@@ -22,7 +22,7 @@ try{
   const {Writer,envelope}=await import('/assets/protocol.js');
   const session=await(await fetch('/api/session')).json();
   await new Promise((resolve,reject)=>{
-   const ws=new WebSocket(`ws://${location.host}/api/ws`,['stqr.v2',`csrf.${session.csrf_token}`]);ws.binaryType='arraybuffer';
+   const ws=new WebSocket(`ws://${location.host}/api/ws`,['stqr.v3',`csrf.${session.csrf_token}`]);ws.binaryType='arraybuffer';
    ws.onopen=()=>ws.send(envelope(0x120,new Writer().id(id).text(format).bytes()).bytes);
    ws.onmessage=e=>{const b=new Uint8Array(e.data);if(b[2]===0x20&&b[3]===1){ws.close();resolve()}};ws.onerror=reject;
   });

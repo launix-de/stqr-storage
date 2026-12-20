@@ -4,9 +4,7 @@ package client
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"errors"
-	"hash"
 	"io"
 	"math"
 	"sync/atomic"
@@ -36,8 +34,6 @@ type incomingTransfer struct {
 	sink               io.Writer
 	memory             *bytes.Buffer
 	length, next, part uint64
-	digest             [32]byte
-	hash               hash.Hash
 	ended              bool
 }
 
@@ -67,8 +63,6 @@ func partialStreamError(ctx context.Context, err error) error {
 	return nil
 }
 
-type payloadEncodingKey struct{}
-
 func (t *objectTransport) streamMessage(m Message) error {
 	d := Decoder{B: m.Body}
 	id := d.ID()
@@ -95,10 +89,6 @@ func (t *objectTransport) streamMessage(m Message) error {
 			return ErrProtocol
 		}
 		total := d.U64()
-		var digest [32]byte
-		if t.capabilities&CapabilityDigestTrailer == 0 {
-			copy(digest[:], d.Take(32))
-		}
 		if d.Bool() {
 			readObjectInfo(&d)
 		}
@@ -110,7 +100,7 @@ func (t *objectTransport) streamMessage(m Message) error {
 		if d.Done() != nil || total > math.MaxInt64 {
 			return ErrProtocol
 		}
-		s := &incomingTransfer{length: total, digest: digest, hash: sha256.New()}
+		s := &incomingTransfer{length: total}
 		if p.sink != nil {
 			s.sink = p.sink
 		} else {
@@ -144,33 +134,19 @@ func (t *objectTransport) streamMessage(m Message) error {
 			}
 			return &incomingTransferError{Cause: e}
 		}
-		s.hash.Write(data)
 		s.next += uint64(len(data))
 		s.part++
 	case 6:
 		length := d.U64()
-		digest := d.Take(32)
 		s := p.transfer
-		if d.Done() != nil || s == nil || s.ended || length != s.length || s.next != s.length || t.capabilities&CapabilityDigestTrailer == 0 && !equalBytes(digest, s.digest[:]) || !equalBytes(s.hash.Sum(nil), digest) {
+		if d.Done() != nil || s == nil || s.ended || length != s.length || s.next != s.length {
 			return ErrProtocol
 		}
-		copy(s.digest[:], digest)
 		s.ended = true
 	default:
 		return ErrProtocol
 	}
 	return nil
-}
-func equalBytes(a, b []byte) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
 }
 
 type contextReader struct {
@@ -188,10 +164,8 @@ func (r contextReader) Read(b []byte) (int, error) {
 type preparedPayload struct {
 	credit *sdkCredit
 	length uint64
-	digest [32]byte
 	inline []byte
 	source *replaySource
-	hashed bool
 }
 
 func (p *preparedPayload) close() {
@@ -220,7 +194,6 @@ func preparePayload(ctx context.Context, src io.Reader, length uint64) (*prepare
 				return nil, err
 			}
 		}
-		p.digest = sha256.Sum256(p.inline)
 		return p, nil
 	}
 	source, err := newReplaySource(ctx, src, length)
@@ -230,46 +203,13 @@ func preparePayload(ctx context.Context, src io.Reader, length uint64) (*prepare
 	p := &preparedPayload{length: length, source: source}
 	return p, nil
 }
-func (p *preparedPayload) ensureDigest(ctx context.Context) error {
-	if p.source == nil || p.hashed {
-		return nil
-	}
-	if _, err := p.source.Seek(0, io.SeekStart); err != nil {
-		return err
-	}
-	scratch, err := reserveSDKMemory(ctx, uploadScratchMemory, 64<<10, true)
-	if err != nil {
-		return err
-	}
-	defer scratch.Release()
-	h := sha256.New()
-	n, err := io.CopyBuffer(h, io.LimitReader(contextReader{ctx, p.source}, int64(p.length)), make([]byte, 64<<10))
-	if err != nil {
-		return err
-	}
-	if uint64(n) != p.length {
-		return io.ErrUnexpectedEOF
-	}
-	copy(p.digest[:], h.Sum(nil))
-	p.hashed = true
-	return nil
-}
-
-func (p *preparedPayload) encode(e *Encoder) { p.encodeFor(e, false) }
-func (p *preparedPayload) encodeFor(e *Encoder, trailer bool) {
+func (p *preparedPayload) encode(e *Encoder) {
 	if p.source != nil {
-		if trailer {
-			e.U8(2)
-		} else {
-			e.U8(1)
-		}
+		e.U8(1)
 	} else {
 		e.U8(0)
 	}
 	e.U64(p.length)
-	if !trailer || p.source == nil {
-		e.B = append(e.B, p.digest[:]...)
-	}
 	e.Blob(p.inline)
 }
 func (p *preparedPayload) uploader() uploadFunc {
@@ -286,7 +226,6 @@ func (p *preparedPayload) uploader() uploadFunc {
 		}
 		defer scratch.Release()
 		buffer := make([]byte, transferChunk)
-		streamHash := sha256.New()
 		var off, part uint64
 		for off < p.length {
 			if pending.completed.Load() {
@@ -296,7 +235,6 @@ func (p *preparedPayload) uploader() uploadFunc {
 			if _, e := io.ReadFull(contextReader{ctx, p.source}, buffer[:n]); e != nil {
 				return e
 			}
-			streamHash.Write(buffer[:n])
 			frameCredit, err := reserveSDKMemory(ctx, wireMemory, 2*(n+128), true)
 			if err != nil {
 				return err
@@ -320,7 +258,6 @@ func (p *preparedPayload) uploader() uploadFunc {
 		end := Encoder{}
 		end.ID(id)
 		end.U64(p.length)
-		end.B = append(end.B, streamHash.Sum(nil)...)
 		return t.enqueue(ctx, outboundObject{message: Message{Kind: FireAndForget, Opcode: 6, ID: NewRequestID(), Body: end.B}, parent: id}, true)
 	}
 }
@@ -345,26 +282,10 @@ func (c *Client) writePayload(ctx context.Context, opcode uint16, id ObjectID, o
 		return AppendResult{}, err
 	}
 	defer p.close()
-	base := append([]byte(nil), e.B...)
 	p.encode(&e)
 	if len(e.B) > MaxMessage-20 {
 		return AppendResult{}, ErrTooLarge
 	}
-	ctx = context.WithValue(ctx, payloadEncodingKey{}, func(m Message, t *objectTransport) (Message, error) {
-		trailer := t.capabilities&CapabilityDigestTrailer != 0
-		if !trailer {
-			if err := p.ensureDigest(ctx); err != nil {
-				return m, err
-			}
-		}
-		rebuilt := Encoder{B: append([]byte(nil), base...)}
-		p.encodeFor(&rebuilt, trailer)
-		if len(rebuilt.B) > MaxMessage-20 {
-			return m, ErrTooLarge
-		}
-		m.Body = rebuilt.B
-		return m, nil
-	})
 	r, err := c.do(withAccepted(ctx, opt.Accepted), opcode, e.B, opt.RequestID, true, p.uploader())
 	if err != nil {
 		return AppendResult{}, err

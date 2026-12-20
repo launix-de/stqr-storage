@@ -365,7 +365,7 @@ func (h *Handle) mutate(op uint8, k Key, offset, length uint64, src io.Reader, e
 		if src == nil {
 			return Result{}, ErrRange
 		}
-		// Bounded in-place updates retain arena/checksum layout. Receive before
+		// Bounded in-place updates retain the arena layout. Receive before
 		// metadata admission; a slow source must never exclude another object's I/O.
 		packed := op == opPut || (op == opCAS && opts.WholeObject)
 		if length <= BlockSize && !packed {
@@ -492,7 +492,17 @@ func (h *Handle) mutate(op uint8, k Key, offset, length uint64, src io.Reader, e
 			}
 		}
 		if attemptErr == nil && opts.reservation != nil && opts.patch == nil {
-			attemptErr = opts.reservation.prepareTail(guard)
+			if opts.inputHash == nil && (knownReplay || opts.prepare != nil || op == opAppend) {
+				build := fingerprintCurrent
+				if knownReplay {
+					build = fingerprint
+				}
+				opts.inputHash = build(op, k, offset, length, opts, expected)
+				attemptErr = opts.reservation.fingerprintForReplay(opts.inputHash)
+			}
+			if attemptErr == nil {
+				attemptErr = opts.reservation.prepareTail(guard)
+			}
 		}
 		if attemptErr == nil {
 			buffered := opts.prepare == nil && opts.Accepted

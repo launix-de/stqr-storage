@@ -1063,7 +1063,7 @@ RecordHeader:
 Payload:
   bytes
 RecordTrailer:
-  payload_checksum
+  reserved_payload_checksum
   commit/record-validation marker
 ```
 
@@ -1114,7 +1114,7 @@ Dieser Disk-Pfad gilt für HDD/SSD. RAM verwendet atomare speicherinterne Veröf
 
 - Die Extent-Blockliste unterscheidet **DATA** und **ZERO**. Ein ZERO-Extent kodiert `(logical_start, logical_length)` ohne Nutzdatenbytes. GET/GET_RANGE erzeugt für diese Bereiche Nullbytes; logische Länge und logische Quota zählen den ganzen Bereich, physische Admission nur Extent-/Indexmetadaten. Gleichbedeutende ZERO-Nachbarn werden zusammengefasst.
 - PUT_RANGE über EOF und verlängerndes TRUNC erzeugen ZERO-Lücken, ohne diese physisch mit Nullen auszuschreiben. Ein späterer Teilwrite spaltet den ZERO-Extent in erhaltene NULL-Bereiche und DATA-Extents. Recovery/Migration erhält diese Semantik; große Löcher werden nicht zur Kopie als Nullbyte-Stream materialisiert.
-- DATA-Extents speichern rohe Nutzdaten mit logischem Offset, Länge, physischer Location und Prüfsumme. Ranged Writes ändern betroffene Seiten mit Redo-Sicherung. Der Objekt-Header und die Span-Datensätze behalten ihre bisherigen reservierten Bytes mit Wert null, damit vorhandene unverschlüsselte Volumes lesbar bleiben. Diese Bytes sind keine aktive Speicheroption.
+- DATA-Extents speichern rohe Nutzdaten mit logischem Offset, Länge, physischer Location ohne separate Nutzdatenprüfsumme. Ranged Writes ändern betroffene Seiten mit Redo-Sicherung. Der Objekt-Header und die Span-Datensätze behalten ihre bisherigen reservierten Bytes mit Wert null, damit vorhandene unverschlüsselte Volumes lesbar bleiben. Diese Bytes sind keine aktive Speicheroption.
 - Garantiereserven berücksichtigen Nutzdaten und Metadaten. Reale physische Nutzung misst gespeicherte Bytes einschließlich dieser Metadaten.
 
 ### 9.9 Konkreter Library-Stand: kompaktes Format 2
@@ -1480,7 +1480,7 @@ STABLE -> PREPARED -> COPYING -> CATCHING_UP -> CUTOVER -> CLEANUP -> STABLE
 
 ### 13.1 HTTP-Einstieg und Authentifizierung
 
-Ein Go-`net/http`-Server im Daemon bedient Dashboard, Administration und das WebSocket-Upgrade unter derselben Adresse. **STQR wird ausschließlich im Rechenzentrums-Intranet ohne TLS betrieben**: HTTP und ws, keine Zertifikats-/CA-Einrichtung. Bibliotheken für HTTP/WebSocket übernehmen HTTP-Parsing und RFC-konformes Upgrade/Framing; STQR implementiert nur seinen Nachrichten-Codec. WebSocket-Subprotokoll: `stqr.v2`.
+Ein Go-`net/http`-Server im Daemon bedient Dashboard, Administration und das WebSocket-Upgrade unter derselben Adresse. **STQR wird ausschließlich im Rechenzentrums-Intranet ohne TLS betrieben**: HTTP und ws, keine Zertifikats-/CA-Einrichtung. Bibliotheken für HTTP/WebSocket übernehmen HTTP-Parsing und RFC-konformes Upgrade/Framing; STQR implementiert nur seinen Nachrichten-Codec. WebSocket-Subprotokoll: `stqr.v3`.
 
 | HTTP-Pfad | Methode | Bedeutung |
 |---|---|---|
@@ -1532,13 +1532,13 @@ Notation `a:T,b:U` bedeutet Verkettung in genau dieser Reihenfolge. Die unten re
 RoundID = membership:u64,generation:u64,initiator:ID,attempt:u64
 Address = node:ID,url:Text
 ObjectRef = bucket:ID,object:OID,map_revision:u64,owner_epoch:u64,runtime_id:ID
-ObjectInfo = length:u64,payload_digest:Opt(Digest),flags:u32,runtime_id:ID,
+ObjectInfo = length:u64,flags:u32,runtime_id:ID,
              layout_version:u16
 ByteCompare = offset:u64,bytes:Blob
 Precondition = expected_length:Opt(u64),absent:Bool,compare:Opt(ByteCompare)
 ReadCondition = expected_length:Opt(u64),offset:u64,bytes:Blob
 RangeResult = offset:u64,length:u64,total_length:u64
-Transfer = mode:u8,total_length:u64,digest:Digest,inline:Blob
+Transfer = mode:u8,total_length:u64,inline:Blob
   # mode 0 INLINE: inline enthält alle Bytes; mode 1 STREAM: inline leer,
   # CHUNK/TRANSFER_END folgen mit operation_id = ID der Ursprungsmessage
 NodeAddress = node:ID,addresses:Vec(Text)
@@ -1561,8 +1561,7 @@ Member = id:ID,addresses:Vec(Text),state:u8,tags:Vec(Tag)
 Tag = name:Text,value:Text
 Membership = epoch:u64,cluster:ID,members:Vec(Member),excluded:Vec(ID)
 StatsFilter = scope:u8,nodes:Vec(ID),volumes:Vec(ID),buckets:Vec(ID),include_ranges:Bool
-StatsPart = source:ID,boot:ID,snapshot_seq:u64,part_index:u32,part_count:u32,
-            digest:Digest,data:Blob
+StatsPart = source:ID,boot:ID,snapshot_seq:u64,part_index:u32,part_count:u32,data:Blob
 Decision = membership:u64,sequence:u64,previous:Digest,digest:Digest
 Proof = node:ID,record_sequence:u64,digest:Digest
 Certificate = Vec(Proof)
@@ -1599,7 +1598,7 @@ Statistik-Layouts sind exakt §7.1; insbesondere die verschachtelten IOStats-Fel
 
 CreditChange wird mit den vorhandenen CONTROL_PREPARE/READY/COMMIT/APPLIED-Nachrichten übermittelt. Alte Kontingentinhaber stoppen neue Reservationsvergaben für die betroffenen Credits, schließen bereits reservierte Mutationen ab und belegen ihren freigegebenen Rest vor der Umverteilung. Erst die neue credit_epoch aktiviert die assignments; alte Credits dürfen danach nicht weiter verbraucht werden. Die Kontrollentscheidung prüft verbleibende Bucket-Nutzung plus alle neuen logischen Wachstumskontingente gegen A; ein geänderter Plan benutzt denselben Übergabevertrag. Dadurch kann kein Kontingent zeitgleich bei altem und neuem Primary gültig sein.
 
-ObjectInfo.payload_digest darf fehlen, wenn kein vollständiger Digest ohne Gesamtobjekt-Scan verfügbar ist; Transfer-/Recordchecksummen bleiben zwingend. Ein 10-Byte-Append darf für einen vollständigen Objektdigest keinen O(n)-Scan auslösen.
+Native Objekttransfers enthalten keine Prüfsumme. Metadaten und Journal bleiben geschützt.
 
 Round-/Snapshot-Digests sind SHA-256 über kanonische Bytes, ohne ihr eigenes Digest-Feld; bei Plan/Decision werden die übrigen Felder in Tabellenreihenfolge gehasht. Certificates sind nach Node-ID sortiert und enthalten genau einen Proof jedes erforderlichen Mitglieds. Das Modell schützt vor Crash/Netzfehlern, nicht vor bösartigen authentifizierten Cluster-Nodes; Proofs sind validierte Journalbelege aus gegenseitig authentifizierten Verbindungen, keine erfundene byzantinische Signaturgarantie.
 
@@ -1614,14 +1613,14 @@ Alle `=>`-Layouts beschreiben `result` einer erfolgreichen RESPONSE. Ohne `=>` u
 | 0x0003 | GOAWAY / Server / P | `reason:u8,operation:ID,addresses:Vec(NodeAddress),membership:u64,map_revision:u64` |
 | 0x0004 | EVENT / Server / P | `cause:ID,status:V,message:Text` |
 | 0x0005 | TRANSFER_CHUNK / Besitzer des Transfers / F/P | `operation:ID,part_index:u64,offset:u64,data:Blob` |
-| 0x0006 | TRANSFER_END / Besitzer des Transfers / F/P | `operation:ID,total_length:u64,digest:Digest` |
+| 0x0006 | TRANSFER_END / Besitzer des Transfers / F/P | `operation:ID,total_length:u64` |
 | 0x0007 | CANCEL / alle / F | `operation:ID` |
 | 0x0008 | STATS_GET / Admin,Node / Q | `filter:StatsFilter` => `snapshot:StatsSnapshot` oder gestreamt als StatsPart-Pushes, result dann `subscription:ID,snapshot_count:u32` |
 | 0x0009 | STATS_SUBSCRIBE / Admin,Node / Q/F | `subscription:ID,filter:StatsFilter,interval_ms:u32` => `subscription:ID` |
 | 0x000a | STATS_UNSUBSCRIBE / Admin,Node / Q/F | `subscription:ID` |
 | 0x000b | STATS_SNAPSHOT / Server / P | `subscription:ID,part:StatsPart` |
 | 0x000c | MAP_PATCH / Server / P | `patch:MapPatch` |
-| 0x000d | TRANSFER_BEGIN / Server / P | `operation:ID,total_length:u64,digest:Digest,info:Opt(ObjectInfo),range:Opt(RangeResult)` |
+| 0x000d | TRANSFER_BEGIN / Server / P | `operation:ID,total_length:u64,info:Opt(ObjectInfo),range:Opt(RangeResult)` |
 
 REBUILD_CONFLICT/REBUILD_ABORT sind reservierte vorläufige Nachrichten. Ihre Notwendigkeit, Reason-Codes und genaue Race-Semantik werden erst nach §4.2-Stresstests entschieden; keine feste Grant-/ABORT-Implementierung aus diesem Katalog ableiten. Nach verbindlicher Koordinatorbindung wird ein abgelehnter Plan vom selben Koordinator korrigiert; COPY/Progress-Kennungen binden immer denselben Range-/Round-Stand.
 
@@ -1665,7 +1664,7 @@ Normale Clients bekommen ausschließlich Objektzugriff und die dafür nötigen R
 
 CAS-Scope `0 RANGE,1 OBJECT`; OP_STATUS-State `0 UNKNOWN,1 PENDING,2 COMMITTED,3 FAILED,4 EXPIRED`. UNKNOWN/EXPIRED ist keine Zusicherung „nie ausgeführt“. ObjectUpdate-Change `0 REPLACE,1 RANGE_WRITE,2 APPEND,3 TRUNC,4 DELETE,5 RESYNC_REQUIRED,6 INVALIDATED`. SUBSCRIBE/INVALIDATE/UNSUBSCRIBE/ACK benötigen HELLO-Capability `512`; ohne Unterstützung gilt Q => 501 und F wird nicht gesendet. Die initiale SUBSCRIBE- oder INVALIDATE-Antwort belegt keinen Update-Journalplatz und benötigt daher kein zusätzliches ACK. Während des Snapshot-Aufbaus bereits gepufferte SUBSCRIBE-Updates und spätere SUBSCRIBE-Pushes werden über ihren Cursor bestätigt; das terminale INVALIDATED benötigt kein ACK. Die erste SUBSCRIBE-Implementierung publiziert vollständige Replacement-Snapshots, DELETE oder explizites RESYNC_REQUIRED; unvollständige oder unbekannte Teilupdate-Sätze invalidieren den Client-Snapshot.
 
-**Streaming-Regel:** PUT/PUT_RANGE/APPEND mit mode=STREAM eröffnen unter ihrer ID einen begrenzten Staging-Transfer. CHUNKs tragen explizite Offsets; END validiert Gesamtlänge/Digest. Erst dann darf eine Mutation sichtbar werden und Q seinen terminalen Erfolg bekommen. Bei Abbruch werden uncommittete Extents freigegeben. Für GET/SUBSCRIBE-Snapshots kann der Server CHUNK/END-Pushes unter der Request-ID senden und im terminalen result Transfer(mode=STREAM) referenzieren; Clientpufferung ist begrenzt/spoolbar. Nicht vorbereitete CHUNKs werden abgewiesen; der Server kündigt Downstream-Streams vor dem ersten Chunk durch TRANSFER_BEGIN an. Das ist keine zweite RESPONSE und kein Commit-ACK. Bei späteren OBJECT_UPDATE-Streams ist operation die ID des zugehörigen Pushes; dessen Cursor-/Teilmetadaten werden vor den Chunks gesendet. Kleinere Requests anderer IDs dürfen dazwischenliegen. Flow Control erfolgt über Queue-/Staging-Budgets und WebSocket/TCP-Backpressure.
+**Streaming-Regel:** PUT/PUT_RANGE/APPEND mit mode=STREAM eröffnen unter ihrer ID einen begrenzten Staging-Transfer. CHUNKs tragen explizite Offsets; END validiert die Gesamtlänge. Erst dann darf eine Mutation sichtbar werden und Q seinen terminalen Erfolg bekommen. Bei Abbruch werden uncommittete Extents freigegeben. Für GET/SUBSCRIBE-Snapshots kann der Server CHUNK/END-Pushes unter der Request-ID senden und im terminalen result Transfer(mode=STREAM) referenzieren; Clientpufferung ist begrenzt/spoolbar. Nicht vorbereitete CHUNKs werden abgewiesen; der Server kündigt Downstream-Streams vor dem ersten Chunk durch TRANSFER_BEGIN an. Das ist keine zweite RESPONSE und kein Commit-ACK. Bei späteren OBJECT_UPDATE-Streams ist operation die ID des zugehörigen Pushes; dessen Cursor-/Teilmetadaten werden vor den Chunks gesendet. Kleinere Requests anderer IDs dürfen dazwischenliegen. Flow Control erfolgt über Queue-/Staging-Budgets und WebSocket/TCP-Backpressure.
 
 ### 13.6 Node-/Wahl-/Plan-/Replikationsnachrichten
 
@@ -1688,7 +1687,7 @@ Nur authentifizierte NODE-Rolle, gebunden an Membership-Epoch. In der Tabelle be
 | 0x100c | PLAN_APPLIED / P | `round:RoundID,decision:Decision,proof:Proof` |
 | 0x100d | COPY_BEGIN / Q/F | `round:RoundID,range:RangeRef,source:ID,target:ID,snapshot_seq:u64,transfer:ID` |
 | 0x100e | COPY_RECORD / P | `transfer:ID,record_sequence:u64,record:Blob` |
-| 0x100f | COPY_END / P | `transfer:ID,last_sequence:u64,records_digest:Digest` |
+| 0x100f | COPY_END / P | `transfer:ID,last_sequence:u64` |
 | 0x1010 | APPLY_LOG / P | `round:RoundID,range:RangeRef,first_sequence:u64,records:Vec(Blob)` |
 | 0x1011 | RANGE_PROGRESS / P | `round:RoundID,range:RangeRef,copied_physical:u64,durable_sequence:u64,remaining_physical:u64,handoff_pending:u64` |
 | 0x1012 | SOURCE_FENCE / Q/F | `cutover:Cutover` => `last_sequence:u64,fence_proof:Proof` |
@@ -1716,8 +1715,8 @@ Nur authentifizierte NODE-Rolle, gebunden an Membership-Epoch. In der Tabelle be
 | 0x1028 | SHUTDOWN_STOP / P | `shutdown:ID,certificate:Certificate` |
 | 0x1029 | SUBSCRIPTIONS_HANDOFF / P, später | `round:RoundID,range:RangeRef,last_object_sequence:u64,descriptors:Vec(SubscriptionDescriptor),events:Vec(Blob),digest:Digest` |
 | 0x102a | SUBSCRIPTIONS_READY / P, später | `round:RoundID,range:RangeRef,digest:Digest,proof:Proof` |
-| 0x102b | CONTROL_TRANSFER_BEGIN / F | `operation:ID,opcode:u16,length:u64,digest:Digest` |
-| 0x102c | CONTROL_TRANSFER_END / F | `operation:ID,digest:Digest` |
+| 0x102b | CONTROL_TRANSFER_BEGIN / F | `operation:ID,opcode:u16,length:u64` |
+| 0x102c | CONTROL_TRANSFER_END / F | `operation:ID` |
 | 0x102d | MEMBERSHIP_PREPARE / P | `decision:Decision,next:Membership,forceful:Bool,accept_data_loss:Bool,external_fencing_confirmed:Bool` |
 | 0x102e | MEMBERSHIP_READY / P | `decision:Decision,status:V,proof:Proof` |
 | 0x102f | MEMBERSHIP_COMMIT / P | `decision:Decision,certificate:Certificate` |
@@ -1748,7 +1747,7 @@ Nur authentifizierte NODE-Rolle, gebunden an Membership-Epoch. In der Tabelle be
 | 0x1051 | RANGE_SNAPSHOT_BEGIN / Q | `schema:u16=1,plan:Digest,final:Bool` => leer |
 | 0x1052 | RANGE_OBJECT_BEGIN / Q | `schema:u16,plan:Digest,transfer:ID,record:RangeObjectRecord,[base_digest:Digest]` => leer; Schema 1 vollständige logische Extents, Schema 2 In-place-Delta einer Shadow-Kopie mit `base_digest`, Schema 3 nicht mehr verwendet |
 | 0x1053 | RANGE_OBJECT_CHUNK / Q | Schema 1: `schema:u16=1,plan:Digest,transfer:ID,offset:u64,data:Blob` => leer; höchstens 1 MiB Daten, Sparse-Lücken ausgelassen |
-| 0x1054 | RANGE_OBJECT_END / Q | `schema:u16=1,plan:Digest,transfer:ID,digest:Digest` => leer; kanonische Version vor Import-Memo dauerhaft schreiben |
+| 0x1054 | RANGE_OBJECT_END / Q | `schema:u16=1,plan:Digest,transfer:ID` => leer; kanonische Version vor Import-Memo dauerhaft schreiben |
 | 0x1055 | RANGE_REQUEST_RECORDS / Q | `schema:u16=1,plan:Digest,records:Vec(RangeRequestRecord)` => leer; maximal 64 Records |
 | 0x1056 | RANGE_SNAPSHOT_END / Q | `schema:u16=1,plan:Digest,digest:Digest` => `digest:Digest` für Bulk bzw. `proof:Proof` für finalen READY-Stand |
 | 0x1057 | RANGE_COMMIT / Q | `commit:RangeHandoffCommit` => `proof:Proof`; bindet exakt beide READY-Belege |
@@ -2215,7 +2214,7 @@ Membership-Aufnahme noch funktionierendes Rebuild/Placement. Die spätere
 Membership-Steuerung muss die Peer-Verbindung vor Freigabe dieser Abläufe
 an den committed Kontrollstand binden.
 
-Der erste Single-Node-Dashboard-Stand verwendet bereits diese Nachrichten, VOLUME_ADD/REMOVE und STATS_SUBSCRIBE/SNAPSHOT/UNSUBSCRIBE über binäre `stqr.v2`-WebSockets. Quelle bei VOLUME_ADD: `0 FILE,1 BLOCKDEVICE,2 RAM`. Empfang, Dispatch und Senden haben getrennte begrenzte Queues; Antworten werden korreliert, Telemetrie darf nur als vollständiger neuer Snapshot einen älteren ersetzen. Der CLI-Einstieg sammelt `--config`, `--port`, `--listen`, `--connect`, `--name`, `--advertise`, `--data-dir`, `--volumes-dir`, `--ram-bytes`, `--ramcache-bytes`, `--system-volume-bytes` und `--allow-subnet`. Standardport 7419, Standardzugriff nur IPv4-/IPv6-Loopback, erweiterbar auf explizite CIDRs. Listener/Verzeichnisse/RAM-Budget benötigen nach Config-Änderung einen Neustart; Name/Advertise/Subnetze gelten unmittelbar. Bekannte authentifizierte Kontakte verbinden sich automatisch und tauschen Statistik-Pushes sowie das persistente Peer-Verzeichnis aus. Ein neuer vorbereiteter Beitrittsknoten bleibt als JOINING sichtbar und für normale Authentifizierung/Objektzugriffe gesperrt, bis Systemkopie und Membership committed aktiviert sind. Die automatische Kontaktaufnahme allein ist kein fertiger Storage-Join; fehlende Clusteridentität/-Credentials erzeugen keinen neuen Ersatzcluster.
+Der erste Single-Node-Dashboard-Stand verwendet bereits diese Nachrichten, VOLUME_ADD/REMOVE und STATS_SUBSCRIBE/SNAPSHOT/UNSUBSCRIBE über binäre `stqr.v3`-WebSockets. Quelle bei VOLUME_ADD: `0 FILE,1 BLOCKDEVICE,2 RAM`. Empfang, Dispatch und Senden haben getrennte begrenzte Queues; Antworten werden korreliert, Telemetrie darf nur als vollständiger neuer Snapshot einen älteren ersetzen. Der CLI-Einstieg sammelt `--config`, `--port`, `--listen`, `--connect`, `--name`, `--advertise`, `--data-dir`, `--volumes-dir`, `--ram-bytes`, `--ramcache-bytes`, `--system-volume-bytes` und `--allow-subnet`. Standardport 7419, Standardzugriff nur IPv4-/IPv6-Loopback, erweiterbar auf explizite CIDRs. Listener/Verzeichnisse/RAM-Budget benötigen nach Config-Änderung einen Neustart; Name/Advertise/Subnetze gelten unmittelbar. Bekannte authentifizierte Kontakte verbinden sich automatisch und tauschen Statistik-Pushes sowie das persistente Peer-Verzeichnis aus. Ein neuer vorbereiteter Beitrittsknoten bleibt als JOINING sichtbar und für normale Authentifizierung/Objektzugriffe gesperrt, bis Systemkopie und Membership committed aktiviert sind. Die automatische Kontaktaufnahme allein ist kein fertiger Storage-Join; fehlende Clusteridentität/-Credentials erzeugen keinen neuen Ersatzcluster.
 
 
 ```text
@@ -2456,13 +2455,13 @@ Membership-Austritt beendet der Issuer erst seine laufenden Frontend-Aufträge.
 ### 16.2 Isolation
 
 - Bucket-spezifische Namespaces, Quotas, Backpressure und I/O-Scheduling verhindern, dass ein Kunde unbegrenzt den gesamten Cluster blockiert.
-- Objekt-Checksummen und optional AEAD-Verschlüsselung-at-Rest; wenn vorgesehen, Schlüsselmanagement getrennt vom Volume-Datenformat.
+- Optionale clientseitige AEAD-Verschlüsselung; wenn vorgesehen, Schlüsselmanagement getrennt vom Volume-Datenformat.
 - Der Admin kann Bucket-Policies verwalten, ohne die direkten Client-I/O-Pfade zu verändern.
 - Zentrale Storage-Einstellungen werden im PG-Editor verwaltet; Bucket-Ansichten zeigen die abgeleiteten Werte, PG-Zuordnung und den Umstellungsfortschritt. Eine Änderung muss alle referenzierenden Buckets erfassen.
 
 ### 16.3 Hardware-/Datenfehler
 
-- Checksummen pro Record/Segment; Scrubbing zur Erkennung stiller Korruption.
+- Prüfsummen für Metadaten und Journal. Stille Korruption externer Nutzdaten kann ohne zusätzliche Integritätsinformation unentdeckt bleiben.
 - Replikate/EC-Fragmente zum Reparieren verwenden; keine Reparatur aus unvalidierten Read-Caches.
 - Volume-Format und Recovery-Werkzeuge sind unabhängig von der Distribution verfügbar.
 - Disk full, Journal full, GC-Stall und failed flush müssen explizite Fehler liefern und dürfen nicht als `SUCCESS` interpretiert werden.
@@ -2898,7 +2897,7 @@ Persistierte private Sitzungsmarker ermöglichen die automatische Bereinigung ve
 
 ### Umsetzung des unversionierten Objektvertrags
 
-Das geänderte Objekt-Wireformat wird ausschließlich als `stqr.v2` mit HELLO-Version 2 verwendet. v1-Clients werden abgewiesen, statt ihre bisherigen Felder neu zu interpretieren. Authentifizierte Cluster-Peers dürfen den unveränderten v1-HELLO/NODE_HELLO-/Diagnosepfad weiter benutzen. Ein fehlendes Semantikprofil gilt als eingefrorenes Legacy-Profil; geänderte oder unbekannte Operations-Bodies werden vor Ausführung mit 426 abgewehrt, auch bei Weiterleitung und privaten Frontends. Die Nachrichtenhülle behält ihre eigene Formatkennung. Native Objektantworten enthalten keine Inhaltszähler.
+Alle Nodes und Clients verwenden ausschließlich `stqr.v3` mit HELLO-Version 3. Ältere WebSocket-Subprotokolle werden abgewiesen. Die Nachrichtenhülle behält ihre eigene Formatkennung.
 
 Optionale Byte-Prädikate vergleichen höchstens 1 MiB unter demselben Volume-Handle wie die anschließende Mutation beziehungsweise der Read. `Precondition.compare` schützt etwa einen kleinen S3-Metadatenkopf bei einem großen PUT, ohne den gesamten Payload vergleichen zu müssen. `ReadCondition` prüft Metadatenkopf und Länge vor der Übertragung unter gehaltenem Read-Lock; es fordert keinen historischen Inhalt an. Die Byte-Prädikate und Längenbedingungen gehören zum Retry-Fingerprint.
 
@@ -2938,7 +2937,7 @@ Die privaten COW-Bodies sind im v2-Codec wie folgt aufgebaut. `ObjectID` hat 32 
 
 Metadatenproben liefern eine Null-Transfer-ID ohne Extents und reservieren keinen Payload-Snapshot. Nur der öffentliche Readpfad darf eine vorhandene erforderliche Replica als Quelle wählen; die Sicherung vor Mutationen bleibt beim wirksamen Primary. `graphProof` bezeichnet die veröffentlichten Verbindungen, keine Inhaltsversion. Eine implizite Abwesenheit darf nur als expliziter Tombstone mit leerer Quelle materialisiert werden. GET_RANGE sichert höchstens die angefragten Bytes und den optionalen Bytevergleich (maximal zwei Bereiche); ein Write sichert stets die vollständige Präimage. Der optionale Range-Zusatz von COW_CAPTURE wird durch Opcode-Semantik 2 ausgehandelt. Die Auflösung ist rekursiv über Ketten und Verzweigungen, mit besuchten Buckets gegen Zyklen. Materialisierung direkter Nachbarn bewahrt deren gesamte transitiv abhängige Sicht; beim Entfernen eines Zwischen-Buckets bleiben die unterschiedlichen Nachbar-Sichten erhalten. Logische Quotas zählen geerbte Bytes genau einmal; die Clone-Veröffentlichung prüft endliche Zielquotas vorab. Ein verbundenes COW-Teilnetz ist auf 4096 Buckets begrenzt; weitere Clones werden vor der Veröffentlichung abgewiesen.
 
-Die Implementierung schreibt native Volumes im Format 6 und akzeptiert die bekannten Formate 2/3/4/5/6. Beim Öffnen wird ein älteres Volume transaktionsweise und in place auf Format 6 umgestellt; ein unterbrochenes Upgrade wird beim nächsten Öffnen fortgesetzt. Kleine Werte liegen unmittelbar im kompakten Objektrecord, einfache externe Werte verwenden einen verkürzten Descriptor. Dauerhafte APPEND-Retry-Belege liegen in einem separaten Baum; PUT, PUT_RANGE, CAS, TRUNC und DELETE legen keinen solchen Beleg an. Veraltete Inhaltszähler werden beim Lesen ignoriert. Unbekannte Formate werden ohne Neuformatierung abgewiesen; Downgrades bleiben unzulässig.
+Die Implementierung schreibt native Volumes im Format 7 und akzeptiert die bekannten Formate 2 bis 7. Beim Öffnen wird ein älteres Volume transaktionsweise und in place auf Format 7 umgestellt; ein unterbrochenes Upgrade wird beim nächsten Öffnen fortgesetzt. Kleine Werte liegen unmittelbar im kompakten Objektrecord, einfache externe Werte verwenden einen verkürzten Descriptor. Dauerhafte APPEND-Retry-Belege liegen in einem separaten Baum; PUT, PUT_RANGE, CAS, TRUNC und DELETE legen keinen solchen Beleg an. Veraltete Inhaltszähler werden beim Lesen ignoriert. Unbekannte Formate werden ohne Neuformatierung abgewiesen; Downgrades bleiben unzulässig.
 
 
 ### Clientformat-Grenze und Hintergrundarbeit

@@ -34,7 +34,7 @@ __pycache__/
 /client/c/libstqr.so
 /client/c/tests/integration
 /client/c/tests/fslog_protocol
-/client/c/tests/digest_trailer
+/client/c/tests/stream
 /client/c/tests/async_state
 /client/c/tests/fence_retry
 /kernel/kstqr/*.o

@@ -739,8 +739,8 @@ func (s *Server) execute(m client.Message, ws *wsSession, contexts ...context.Co
 		if e := guard(); e != nil {
 			return nil, 0, e
 		}
-		if min > 2 || max < 1 || (max < 2 && (ws == nil || ws.authorization == nil || !ws.authorization.clusterPeer)) {
-			return nil, 0, fail(400, "no compatible protocol version")
+		if min > client.WireVersion || max < client.WireVersion {
+			return nil, 0, fail(426, "native wire version 3 required")
 		}
 		if ws != nil {
 			ws.helloMu.Lock()
@@ -749,7 +749,6 @@ func (s *Server) execute(m client.Message, ws *wsSession, contexts ...context.Co
 				return nil, 0, fail(409, "connection capabilities cannot change after HELLO")
 			}
 			ws.helloDone, ws.helloCapabilities = true, requestedCapabilities
-			ws.digestTrailerCap.Store(requestedCapabilities&client.CapabilityDigestTrailer != 0)
 		}
 		if ws != nil && ws.authorization != nil {
 		}
@@ -762,16 +761,12 @@ func (s *Server) execute(m client.Message, ws *wsSession, contexts ...context.Co
 		c := s.cfg
 		s.mu.RUnlock()
 		e := client.Encoder{}
-		if max >= 2 {
-			e.U16(2)
-		} else {
-			e.U16(1)
-		}
+		e.U16(client.WireVersion)
 		// On an uninterrupted direct-owner WebSocket, publication queues the
 		// mutation's update (or a fail-closed RESYNC) before its reply. This is
 		// a visibility cut, not durability or ordering across owner sessions.
 		// Consumers must bind both the subscription and reply to that session.
-		caps, membership, revision := client.CapabilityShare|client.CapabilityEncryptedBuckets|client.CapabilityDigestTrailer|client.CapabilityOrderedMutationPush|capabilityRestartReconciliation|capabilityAcceptedStreams|client.CapabilityConnectionSync|client.CapabilityBucketFormat|client.CapabilityPeerTransport|client.CapabilityNodeAdmin|client.CapabilityObjectSubscriptions|client.CapabilityDurability, uint64(1), c.Generation
+		caps, membership, revision := client.CapabilityShare|client.CapabilityEncryptedBuckets|client.CapabilityOrderedMutationPush|capabilityRestartReconciliation|capabilityAcceptedStreams|client.CapabilityConnectionSync|client.CapabilityBucketFormat|client.CapabilityPeerTransport|client.CapabilityNodeAdmin|client.CapabilityObjectSubscriptions|client.CapabilityDurability, uint64(1), c.Generation
 		caps |= capabilitySocketDrain
 		if s.control != nil {
 			caps |= client.CapabilityClusterControl

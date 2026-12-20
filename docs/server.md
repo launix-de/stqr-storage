@@ -130,7 +130,7 @@ The dashboard derives a signing key locally, obtains a one-use challenge, and
 logs in through `POST /api/session` with a signed proof. Legacy accounts with
 only a password hash require an administrator password reset.
 It then uses
-an HttpOnly, SameSite=Strict session cookie. The WebSocket requests `stqr.v2` and
+an HttpOnly, SameSite=Strict session cookie. The WebSocket requests `stqr.v3` and
 passes the CSRF token in a second subprotocol. Origin, source subnet and current
 account/session state are checked at upgrade; text WebSocket messages are not accepted.
 The connection caches authenticated admin/cluster-peer flags. Account changes,
@@ -152,7 +152,7 @@ fire-and-forget does not. Queue overflow closes an overloaded connection rather
 than allocating unbounded pending work. Statistics use original `STATS_SUBSCRIBE`,
 `STATS_SNAPSHOT`/StatsPart and `STATS_UNSUBSCRIBE`, immediately and every 3 seconds.
 The Go collector is shared with the future generation-builder interface. Snapshot
-parts carry SHA-256 and are fully verified/assembled by the browser before render.
+parts are assembled by source, boot ID and sequence before the browser renders them.
 The JavaScript sender also has a bounded queue and correlates request promises by ID.
 
 Placement derives sampled volume/range byte rates from the existing counters.
@@ -230,9 +230,12 @@ absolute quotas plus physically backed guarantees. HDD buckets may use SSD; SSD 
 user data never falls back to the admin volume. Atomicity, disk flushes and
 request-ID deduplication come from the volume engine. The client connection
 remains bound to URL, username, password and bucket ID. Streaming uploads are
-staged and checksummed before publication (four transfers/1 GiB per connection);
-downloads spool a consistent snapshot (at most 1 GiB per request) before streaming, keeping network stalls
-outside volume locks. A learned single-node RAM runtime is retained across client
+staged before publication (four transfers/1 GiB per connection). Native clients and nodes
+require WebSocket subprotocol `stqr.v3` and HELLO version 3. Upgrade all nodes
+and clients together, including kernel drivers and dashboard assets. Inline
+and streamed transfers contain no digest fields. The receiver checks framing,
+ordering, offsets and lengths. A successful transfer cannot establish that the
+source bytes were intact. A learned single-node RAM runtime is retained across client
 reconnects; requests from a lost runtime return 410.
 
 GET returns one whole-object or ranged snapshot. SUBSCRIBE returns the same
@@ -443,7 +446,7 @@ the same socket (0x1037); it does not use copied/stale accounts. Durable members
 EVERYWHERE account/policy replication and activation still remain to implement.
 
 `startPeerObservation` subscribes to LOCAL stats every three seconds, validates
-fragments/digest/source/boot/sequence and relays only complete snapshots to CLUSTER
+fragments/source/boot/sequence and relays only complete snapshots to CLUSTER
 subscribers. Disconnect retains the last snapshot; a replacement connection cannot
 be overwritten by the old observer. Both Go and JS assemble interleaved sources
 independently with bounded buffers. WebSocket telemetry coalesces one complete
@@ -822,7 +825,7 @@ on ambiguous outcomes, and polls the original operation while it is running.
 ## Integrated multipart and copy routing
 
 The merged S3 implementation uses `openS3` for ordinary HTTP operations,
-CopyObject/UploadPartCopy sources and background multipart recovery/expiration.
+CopyObject/UploadPartCopy sources and explicit multipart completion retries.
 Every path routes through bucket objects when there are multiple members;
 private frontend credentials keep the original account/permission and are
 released at the end of the operation. A temporarily unreachable credential
@@ -830,7 +833,7 @@ issuer returns 503 instead of a false 401 during SHORT/reconnect.
 
 `TestDaemonS3MultipartCopyAndExpiryAfterMigration` moves an open multipart upload
 to the other node, completes it through the former owner, copies its content,
-recovers an interrupted publication after frontend restart, and expires staged
+retries an interrupted publication after frontend restart, and explicitly expires staged
 parts on the remote owner. Payloads, successful completion and reclaimed remote
 physical bytes are checked. `TestFrontendIssuerOfflineRemainsRetryable` checks
 that a missing issuer preserves 503 while invalid credentials remain rejected.
@@ -1277,7 +1280,7 @@ finish with just the PUT contents if APPEND published first.
 
 For replicated CAS and APPEND, only the primary evaluates the mutation and its
 predicates. Followers receive a PUT replacement of the primary's immutable
-prepared result, with sparse extents, a checked transfer digest and the original
+prepared result, with sparse extents and the original
 request fingerprint/result. They neither re-evaluate CAS nor append to their own
 potentially different prefix. The durable per-object pending record and existing
 ALL-copy decision protocol prevent the next mutation from publishing before the

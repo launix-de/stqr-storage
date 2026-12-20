@@ -2,9 +2,7 @@
 package volume
 
 import (
-	"bytes"
 	"errors"
-	"hash/crc32"
 	"io"
 )
 
@@ -22,7 +20,7 @@ type ReadSegment struct {
 }
 
 // ReadView contains a bounded, checked range. A file may have several physical
-// spans/checksum chunks or sparse gaps: it is never falsely presented as one
+// spans or sparse gaps: it is never falsely presented as one
 // contiguous slice. Existing Get/GetRange continue to return owned copies.
 type ReadView struct {
 	Offset   uint64
@@ -285,59 +283,6 @@ func (v *Volume) coalesceMappedSegments(off uint64, parts []ReadSegment) []ReadS
 	return out
 }
 
-func readSegmentsCRC(parts []ReadSegment) uint32 {
-	var crc uint32
-	for _, part := range parts {
-		if part.Data != nil {
-			crc = crc32.Update(crc, crcTable, part.Data)
-			continue
-		}
-		for left := part.Length; left > 0; {
-			n := min(left, uint64(PageSize))
-			crc = crc32.Update(crc, crcTable, readViewZeros[:n])
-			left -= n
-		}
-	}
-	return crc
-}
-
-// A partial owned slice must not retain a whole decoded chunk/page. Many small
-// imported slices can otherwise pin BlockSize bytes per returned byte. Whole
-// chunks keep their existing buffer; borrowed mmap/RAM data is never copied.
-func sliceOwnedReadData(data []byte, offset, length uint64) []byte {
-	selected := data[offset : offset+length : offset+length]
-	if offset == 0 && length == uint64(len(data)) {
-		return selected
-	}
-	return bytes.Clone(selected)
-}
-
-func sliceReadSegments(parts []ReadSegment, offset, length uint64) []ReadSegment {
-	var out []ReadSegment
-	for _, part := range parts {
-		if length == 0 {
-			break
-		}
-		if offset >= part.Length {
-			offset -= part.Length
-			continue
-		}
-		n := min(length, part.Length-offset)
-		if part.Data != nil {
-			if part.Borrowed {
-				part.Data = part.Data[offset : offset+n : offset+n]
-			} else {
-				part.Data = sliceOwnedReadData(part.Data, offset, n)
-			}
-		}
-		part.Length = n
-		out = append(out, part)
-		length -= n
-		offset = 0
-	}
-	return out
-}
-
 func (v *Volume) objectReadView(object *object, offset, length uint64) (ReadView, error) {
 	view := ReadView{Offset: offset}
 	if offset >= object.Info.Length || length == 0 {
@@ -374,56 +319,15 @@ func (v *Volume) spanReadView(span dataSpan, offset, length uint64) ([]ReadSegme
 	if offset > span.Length || length > span.Length-offset {
 		return nil, ErrRange
 	}
-	if span.Direct {
-		size := uint64(span.Checksums >> 32)
-		if size == 0 || size > BlockSize || span.Stored != size || span.Skip > size || span.Length > size-span.Skip {
-			return nil, ErrCorrupt
-		}
-		parts, err := v.physicalReadView(span.Location, span.Stored)
-		if err != nil {
-			return nil, err
-		}
-		crc := readSegmentsCRC(parts)
-		if crc != uint32(span.Checksums) || crc != span.CRC {
-			return nil, ErrCorrupt
-		}
-		return sliceReadSegments(parts, span.Skip+offset, length), nil
-	}
-	if span.Skip > span.Stored || span.Length > span.Stored-span.Skip {
+	if !span.validPayload(v.limit) {
 		return nil, ErrCorrupt
 	}
-	var out []ReadSegment
-	for position := span.Skip + offset; length > 0; {
-		index, within := position/BlockSize, position%BlockSize
-		if index > span.Stored/BlockSize || index*BlockSize >= span.Stored {
-			return nil, ErrCorrupt
-		}
-		n := min(uint64(BlockSize), span.Stored-index*BlockSize)
-		parts, err := v.physicalReadView(span.Location+index*BlockSize, n)
-		if err != nil {
-			return nil, err
-		}
-		crc := span.CRC
-		if span.Checksums != 0 {
-			if span.Checksums > v.limit || index > (v.limit-span.Checksums)/4 || 4 > v.limit-span.Checksums-index*4 {
-				return nil, ErrCorrupt
-			}
-			var raw [4]byte
-			if err = v.readBytes(raw[:], span.Checksums+index*4); err != nil {
-				return nil, err
-			}
-			crc = diskOrder.Uint32(raw[:])
-		}
-		if readSegmentsCRC(parts) != crc {
-			return nil, ErrCorrupt
-		}
-		if within >= n {
-			return nil, ErrCorrupt
-		}
-		used := min(length, n-within)
-		out = append(out, sliceReadSegments(parts, within, used)...)
-		position += used
-		length -= used
+	return v.physicalReadView(span.Location+span.Skip+offset, length)
+}
+
+func (s dataSpan) validPayload(limit uint64) bool {
+	if s.Direct && (s.Stored == 0 || s.Stored > BlockSize || s.Stored != s.Checksums>>32) {
+		return false
 	}
-	return out, nil
+	return s.Skip <= s.Stored && s.Length <= s.Stored-s.Skip && s.Location <= limit && s.Stored <= limit-s.Location
 }

@@ -20,21 +20,14 @@ func (v *Volume) reserveReadView(o *object, offset, length uint64) (*memorybudge
 		if from >= to {
 			continue
 		}
-		// CRC verification may inspect the enclosing full native chunk. Account
-		// for both intermediate and returned segment slices before they grow.
 		checked := to - from
-		if span.Direct {
-			checked = span.Stored
-		} else {
-			checked = min(span.Stored, checked+2*BlockSize)
-		}
 		cost += 256 + (checked/PageSize+2)*128
 	}
 	if meter, ok := v.dev.(*meteredIO); ok {
 		if _, borrow := meter.VolumeIO.(interface {
 			borrowAt(uint64, int) ([]byte, int, error)
 		}); !borrow {
-			cost += length + BlockSize
+			cost += length
 		}
 	}
 	return v.reserveControl(cost)

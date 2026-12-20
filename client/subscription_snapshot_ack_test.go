@@ -3,7 +3,7 @@ package client
 
 import (
 	"context"
-	"crypto/sha256"
+
 	"net/http"
 	"sync/atomic"
 	"testing"
@@ -21,7 +21,7 @@ func TestSubscriptionBufferedUpdateIsAcknowledgedAfterInitialSnapshot(t *testing
 func testSubscriptionSnapshotACK(t *testing.T, bufferedUpdate bool) {
 	var acknowledgments atomic.Int64
 	host := newSignedTestServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		conn, err := (&websocket.Upgrader{Subprotocols: []string{"stqr.v2"}}).Upgrade(w, r, nil)
+		conn, err := (&websocket.Upgrader{Subprotocols: []string{"stqr.v3"}}).Upgrade(w, r, nil)
 		if err != nil {
 			return
 		}
@@ -39,7 +39,7 @@ func testSubscriptionSnapshotACK(t *testing.T, bufferedUpdate bool) {
 			result := Encoder{}
 			switch m.Opcode {
 			case Hello:
-				result.U16(2)
+				result.U16(WireVersion)
 				result.U64(CapabilityObjectSubscriptions)
 				result.ID(ID{1})
 				result.ID(ID{2})
@@ -53,10 +53,10 @@ func testSubscriptionSnapshotACK(t *testing.T, bufferedUpdate bool) {
 				result.U64(1)
 				fixtureInfo(&result, 1, 4)
 				payload := []byte("data")
-				sum := sha256.Sum256(payload)
+
 				result.U8(0)
 				result.U64(uint64(len(payload)))
-				result.B = append(result.B, sum[:]...)
+
 				result.Blob(payload)
 				if bufferedUpdate {
 					update := ObjectUpdate{Subscription: id, Cursor: 2, Parts: 1, Change: UpdateReplace, NewLength: 4, Data: []byte("next")}

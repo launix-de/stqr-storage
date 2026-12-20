@@ -100,7 +100,7 @@ func DecodeSuperblock(b []byte) (Superblock, error) {
 		return s, ErrCorrupt
 	}
 	version := diskOrder.Uint16(b[8:])
-	if version != FormatVersion && version != 5 && version != 4 && version != 3 && version != 2 || version == 2 && string(b[:8]) != "STQRVOL2" {
+	if version < 2 || version > FormatVersion || version == 2 && string(b[:8]) != "STQRVOL2" {
 		return s, ErrVersion
 	}
 	s.Format = version

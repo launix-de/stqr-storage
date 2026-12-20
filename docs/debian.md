@@ -67,8 +67,8 @@ Nach `true` folgen Push-Nachrichten desselben Opcodes mit `Text(JSON(...))`;
 Der Server pusht nur Änderungen, spätestens beim nächsten Statistikzyklus.
 `NODE_CONFIG_GET` enthält dieselbe Ansicht bereits als `node_versions`.
 
-Das aktuelle Profil behält die Nachrichtenhülle 1 bei. Öffentliche Objektclients
-verwenden `stqr.v2`; `stqr.v1` bleibt nur für den unveränderten Peer-Bootstrap und
-kompatible Diagnoseoperationen zugelassen. Unversionierte Objekt-Bodies,
+Das aktuelle Profil behält die Nachrichtenhülle 1 bei. Alle Nodes und
+Clients brauchen `stqr.v3` und HELLO-Version 3. Ein gemeinsames Update ist
+erforderlich. Unversionierte Objekt-Bodies,
 Replikation und migrationsrelevante Kontrolldaten erfordern die passende
 Opcode-Semantik. Release-Nummern allein erteilen keine Schreibberechtigung.

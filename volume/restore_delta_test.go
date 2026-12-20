@@ -74,7 +74,7 @@ func TestRestoreDeltaRejectsAuthoritativeObjects(t *testing.T) {
 	}
 }
 
-func TestRestoreDeltaScatteredPagesReadChecksumBlockOnce(t *testing.T) {
+func TestRestoreDeltaScatteredPagesReadBaseOnce(t *testing.T) {
 	v, _ := memoryVolume(t, 8<<20)
 	key := testKey(1)
 	payload := bytes.Repeat([]byte("x"), BlockSize)

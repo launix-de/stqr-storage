@@ -7,7 +7,7 @@ import (
 	"testing"
 )
 
-func TestObjectUpdateCodecAndDigest(t *testing.T) {
+func TestObjectUpdateCodecAndLength(t *testing.T) {
 	want := ObjectUpdate{Subscription: NewRequestID(), Cursor: 7, Parts: 1, Change: UpdateReplace, NewLength: 3, Data: []byte("abc")}
 	raw, err := want.MarshalBinary()
 	if err != nil {
@@ -17,7 +17,7 @@ func TestObjectUpdateCodecAndDigest(t *testing.T) {
 	if err != nil || got.Cursor != 7 || !bytes.Equal(got.Data, want.Data) {
 		t.Fatal(got, err)
 	}
-	raw[len(raw)-1] ^= 1
+	raw = raw[:len(raw)-1]
 	if _, err = DecodeObjectUpdate(raw); !errors.Is(err, ErrProtocol) {
 		t.Fatal("accepted damaged update", err)
 	}

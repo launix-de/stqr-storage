@@ -3,7 +3,6 @@ package client
 
 import (
 	"context"
-	"crypto/sha256"
 	"sync"
 	"time"
 )
@@ -154,8 +153,6 @@ func (h *ShareHandle) Release(ctx context.Context) error {
 					return err
 				}
 			}
-			sum := sha256.Sum256(data)
-			e.B = append(e.B, sum[:]...)
 			e.Blob(data)
 		}
 		h.request = Message{Kind: Request, Opcode: ShareRelease, ID: NewRequestID(), Body: e.B}

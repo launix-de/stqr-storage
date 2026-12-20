@@ -54,7 +54,7 @@ func TestCASCheckedComparisonLayouts(t *testing.T) {
 		})
 	}
 }
-func TestCASCheckedComparisonValidatesBeforeMismatch(t *testing.T) {
+func TestCASMismatchDoesNotSyncOrPublish(t *testing.T) {
 	v, disk := memoryVolume(t, 8<<20)
 	defer v.Close()
 	key := testKey(1)
@@ -74,8 +74,8 @@ func TestCASCheckedComparisonValidatesBeforeMismatch(t *testing.T) {
 	expected := bytes.Clone(raw[4096 : 4096+BlockSize])
 	expected[0] ^= 1
 	before := v.IOStats().SyncOps
-	if _, err = testCAS(v, key, 4096, expected, bytes.Repeat([]byte("r"), len(expected)), Options{Accepted: true}); !errors.Is(err, ErrCorrupt) {
-		t.Fatal("later checksum corruption lost to earlier mismatch", err)
+	if _, err = testCAS(v, key, 4096, expected, bytes.Repeat([]byte("r"), len(expected)), Options{Accepted: true}); !errors.Is(err, ErrPrecondition) {
+		t.Fatal("payload mismatch", err)
 	}
 	if _, err = disk.WriteAt([]byte("v"), int64(badAt)); err != nil {
 		t.Fatal(err)

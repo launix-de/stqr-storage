@@ -4,7 +4,6 @@ package nbd
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -73,7 +72,7 @@ func TestNBDPipelineFUARealSDKWire(t *testing.T) {
 					_, _ = w.Write([]byte(`{"salt":"00000000000000000000000000000000","nonce":"0000000000000000000000000000000000000000000000000000000000000000"}`))
 					return
 				}
-				ws, err := (&websocket.Upgrader{Subprotocols: []string{"stqr.v2"}}).Upgrade(w, r, nil)
+				ws, err := (&websocket.Upgrader{Subprotocols: []string{"stqr.v3"}}).Upgrade(w, r, nil)
 				if err != nil {
 					return
 				}
@@ -115,7 +114,7 @@ func TestNBDPipelineFUARealSDKWire(t *testing.T) {
 					switch m.Opcode {
 					case client.Hello:
 						e := client.Encoder{}
-						e.U16(2)
+						e.U16(3)
 						e.U64(client.CapabilityDurability | client.CapabilityConnectionSync)
 						e.ID(client.ID{1})
 						e.ID(client.ID{42})
@@ -149,7 +148,6 @@ func TestNBDPipelineFUARealSDKWire(t *testing.T) {
 							d.Blob()
 						}
 						mode, n := d.U8(), d.U64()
-						d.Take(32)
 						payload := bytes.Clone(d.Blob())
 						if d.Done() != nil || mode != 0 || uint64(len(payload)) != n {
 							t.Error("invalid SDK payload")
@@ -219,7 +217,6 @@ func TestNBDPipelineFUARealSDKWire(t *testing.T) {
 						data := object[off : off+n]
 						e := client.Encoder{}
 						e.U64(uint64(len(object)))
-						e.Bool(false)
 						e.U32(0)
 						e.ID(client.ID{})
 						e.U16(1)
@@ -228,8 +225,6 @@ func TestNBDPipelineFUARealSDKWire(t *testing.T) {
 						e.U64(uint64(len(object)))
 						e.U8(0)
 						e.U64(n)
-						hash := sha256.Sum256(data)
-						e.B = append(e.B, hash[:]...)
 						e.Blob(data)
 						respond(m, 200, e.B)
 					default:
@@ -295,7 +290,6 @@ func TestNBDPipelineFUARealSDKWire(t *testing.T) {
 
 func wireObjectInfo(e *client.Encoder, n uint64) {
 	e.U64(n)
-	e.Bool(false)
 	e.U32(0)
 	e.ID(client.ID{})
 	e.U16(1)

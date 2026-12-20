@@ -2,13 +2,12 @@
 package server
 
 import (
-	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/binary"
 	"time"
 
 	"github.com/launix-de/stqr-storage/client"
+
 	"github.com/launix-de/stqr-storage/volume"
 )
 
@@ -151,10 +150,8 @@ func (s *Server) releaseShare(m client.Message, ws *wsSession, p principal) erro
 	id, generation, dirty := d.ID(), d.U64(), d.Bool()
 	var data []byte
 	if dirty {
-		digest := d.Take(32)
 		data = d.Blob()
-		hash := sha256.Sum256(data)
-		if len(data) > 2<<20 || !bytes.Equal(digest, hash[:]) {
+		if len(data) > 2<<20 {
 			return fail(400, "invalid SHARE replacement")
 		}
 	}

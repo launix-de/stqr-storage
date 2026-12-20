@@ -316,9 +316,8 @@ func TestDaemonS3MultipartCopyAndExpiryAfterMigration(t *testing.T) {
 	}
 	connection.Close()
 	source = restartDaemonTestNode(t, source)
-	if err = source.node.maintainS3(ctx, time.Now()); err != nil {
-		t.Fatal("remote completion recovery after frontend restart", err)
-	}
+	retry := completeS3XML(client.S3CompletedPart{Number: 1, ETag: recoveryPart.ETag})
+	requireS3Status(t, s3TestRequest(t, source.node, "POST", "/s3/fop-files/recovered?uploadId="+pending.ID, retry, nil), 200)
 	recovered := s3TestRequest(t, target.node, "GET", "/s3/fop-files/recovered", nil, nil)
 	requireS3Status(t, recovered, 200)
 	if recovered.Body.String() != recoveryData {
@@ -328,7 +327,17 @@ func TestDaemonS3MultipartCopyAndExpiryAfterMigration(t *testing.T) {
 	requireS3Status(t, s3TestRequest(t, source.node, "PUT", "/s3/fop-files/expired?uploadId="+abandoned+"&partNumber=1", payload, nil), 200)
 	allocated := target.node.volumes[remote.VolumeID].store.Stats().DataPhysical
 	// Cleanup runs on the node which no longer owns any object in this bucket.
-	if err = source.node.maintainS3(ctx, time.Now().Add(25*time.Hour)); err != nil {
+	connection, err = source.node.openFrontend(ctx, bucket.ID(), principal{User: owner, frontendPermission: BucketWrite}, "s3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer connection.Close()
+	api := client.NewS3(connection)
+	staged, err := api.Multipart(ctx, abandoned)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = api.ExpireMultipartUpload(ctx, staged, time.Now().Add(25*time.Hour), 24*time.Hour, time.Hour); err != nil {
 		t.Fatal(err)
 	}
 	requireS3Status(t, s3TestRequest(t, source.node, "GET", "/s3/fop-files/expired?uploadId="+abandoned, nil, nil), 404)

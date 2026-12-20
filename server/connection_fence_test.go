@@ -4,7 +4,6 @@ package server
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"net/http/httptest"
 	"sync"
 	"testing"
@@ -203,7 +202,7 @@ func connectionTestRaw(t *testing.T, s *Server, b *Bucket) *websocket.Conn {
 	header := testAuthHeaders(t, s, a.Username, a.Password)
 	header.Set(client.BucketHeader, b.ID().String())
 	header.Set(client.FormatHeader, "fs")
-	c, _, e := (&websocket.Dialer{Subprotocols: []string{"stqr.v2"}}).Dial("ws"+host.URL[4:]+"/api/ws", header)
+	c, _, e := (&websocket.Dialer{Subprotocols: []string{"stqr.v3"}}).Dial("ws"+host.URL[4:]+"/api/ws", header)
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -211,8 +210,8 @@ func connectionTestRaw(t *testing.T, s *Server, b *Bucket) *websocket.Conn {
 	c.SetReadDeadline(time.Now().Add(10 * time.Second))
 	hello := connectionTestMessage(client.Hello, client.Request)
 	enc := client.Encoder{}
-	enc.U16(2)
-	enc.U16(2)
+	enc.U16(client.WireVersion)
+	enc.U16(client.WireVersion)
 	enc.U64(client.CapabilityDurability | client.CapabilityConnectionSync)
 	enc.Text("fence-test")
 	hello.Body = enc.B
@@ -263,8 +262,6 @@ func connectionTestWirePut(b *Bucket, id client.ObjectID, payload []byte, absent
 	e.Bool(false)
 	e.U8(0)
 	e.U64(uint64(len(payload)))
-	digest := sha256.Sum256(payload)
-	e.B = append(e.B, digest[:]...)
 	e.Blob(payload)
 	m.Body = e.B
 	return m

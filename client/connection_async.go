@@ -3,7 +3,6 @@ package client
 
 import (
 	"context"
-	"crypto/sha256"
 	"errors"
 	"fmt"
 	"sort"
@@ -511,8 +510,6 @@ func (c *Client) putAsync(ctx context.Context, op uint16, id ObjectID, off uint6
 	}
 	e.U8(0)
 	e.U64(uint64(len(data)))
-	hash := sha256.Sum256(data)
-	e.B = append(e.B, hash[:]...)
 	e.Blob(data)
 	request := opt.RequestID
 	if request == (ID{}) {

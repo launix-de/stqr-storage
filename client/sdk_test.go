@@ -4,7 +4,6 @@ package client
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"errors"
 	"io"
 	"net/http"
@@ -50,12 +49,10 @@ type wireFixtureResult struct {
 	result []byte
 }
 type fixtureUpload struct {
-	trailer  bool
 	message  Message
 	object   ObjectID
 	offset   uint64
 	expected uint64
-	digest   [32]byte
 	bytes    bytes.Buffer
 	part     uint64
 }
@@ -68,7 +65,6 @@ func newWirePeer(t *testing.T) (*wireObjectPeer, *httptest.Server) {
 }
 func fixtureInfo(e *Encoder, version, length uint64) {
 	e.U64(length)
-	e.Bool(false)
 	e.U32(0)
 	e.ID(ID{})
 	e.U16(1)
@@ -96,14 +92,13 @@ func (p *wireObjectPeer) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	up := websocket.Upgrader{Subprotocols: []string{"stqr.v2"}}
+	up := websocket.Upgrader{Subprotocols: []string{"stqr.v3"}}
 	c, e := up.Upgrade(w, r, nil)
 	if e != nil {
 		return
 	}
 	defer c.Close()
 	uploads := map[ID]*fixtureUpload{}
-	trailer := false
 	acceptedIDs := map[ID]bool{}
 	send := func(m Message, status int, result []byte) error {
 		body := ResponseBody(status, result, "")
@@ -208,15 +203,14 @@ func (p *wireObjectPeer) serve(w http.ResponseWriter, r *http.Request) {
 		if m.Opcode == Hello {
 			d.U16()
 			d.U16()
-			requested := d.U64()
-			trailer = p.helloCaps.Load()&requested&CapabilityDigestTrailer != 0
+			d.U64()
 			d.Text()
 			if d.Done() != nil {
 				p.t.Error("invalid hello")
 				return
 			}
 			result := Encoder{}
-			result.U16(2)
+			result.U16(WireVersion)
 			result.U64(p.helloCaps.Load())
 			result.ID(ID{1})
 			result.ID(ID{2})
@@ -251,10 +245,8 @@ func (p *wireObjectPeer) serve(w http.ResponseWriter, r *http.Request) {
 				stage.part++
 			} else {
 				length := d.U64()
-				digest := d.Take(32)
-				sum := sha256.Sum256(stage.bytes.Bytes())
-				if length != stage.expected || uint64(stage.bytes.Len()) != length || !bytes.Equal(digest, sum[:]) || !stage.trailer && sum != stage.digest {
-					p.t.Error("upload digest/length")
+				if d.Done() != nil || length != stage.expected || uint64(stage.bytes.Len()) != length {
+					p.t.Error("upload length")
 					return
 				}
 				delete(uploads, operation)
@@ -292,25 +284,21 @@ func (p *wireObjectPeer) serve(w http.ResponseWriter, r *http.Request) {
 				d.U64()
 				d.Blob()
 			}
-			mode, length, digest, data := decodeTransfer(&d)
+			mode, length, data := decodeTransfer(&d)
 			if d.Done() != nil {
 				p.t.Error(d.Done())
 				return
 			}
-			if mode == 1 || mode == 2 {
-				if mode == 2 && !trailer {
-					p.t.Error("unnegotiated trailer upload")
-					return
-				}
+			if mode == 1 {
 				if len(data) != 0 {
 					p.t.Error("stream mode with inline payload")
 					return
 				}
-				uploads[m.ID] = &fixtureUpload{trailer: mode == 2, message: m, object: id, offset: off, expected: length, digest: digest}
+				uploads[m.ID] = &fixtureUpload{message: m, object: id, offset: off, expected: length}
 				continue
 			}
-			if length != uint64(len(data)) || sha256.Sum256(data) != digest {
-				p.t.Error("inline digest/length")
+			if length != uint64(len(data)) {
+				p.t.Error("inline length")
 				return
 			}
 			if e = commit(m, id, off, data); e != nil {
@@ -361,14 +349,10 @@ func (p *wireObjectPeer) serve(w http.ResponseWriter, r *http.Request) {
 			}
 			payload := data[off : off+length]
 			p.readBytes.Add(length)
-			digest := sha256.Sum256(payload)
 			if len(payload) > transferChunk {
 				begin := Encoder{}
 				begin.ID(m.ID)
 				begin.U64(uint64(len(payload)))
-				if !trailer {
-					begin.B = append(begin.B, digest[:]...)
-				}
 				begin.Bool(false)
 				begin.Bool(false)
 				c.WriteMessage(websocket.BinaryMessage, EncodeMessage(Message{Kind: Push, Opcode: 13, ID: NewRequestID(), Body: begin.B}))
@@ -388,25 +372,16 @@ func (p *wireObjectPeer) serve(w http.ResponseWriter, r *http.Request) {
 				end := Encoder{}
 				end.ID(m.ID)
 				end.U64(uint64(len(payload)))
-				end.B = append(end.B, digest[:]...)
 				if p.corruptRead.CompareAndSwap(true, false) {
 					end.B[len(end.B)-1] ^= 1
 				}
 				c.WriteMessage(websocket.BinaryMessage, EncodeMessage(Message{Kind: Push, Opcode: 6, ID: NewRequestID(), Body: end.B}))
-				if trailer {
-					result.U8(2)
-				} else {
-					result.U8(1)
-				}
+				result.U8(1)
 				result.U64(uint64(len(payload)))
-				if !trailer {
-					result.B = append(result.B, digest[:]...)
-				}
 				result.Blob(nil)
 			} else {
 				result.U8(0)
 				result.U64(uint64(len(payload)))
-				result.B = append(result.B, digest[:]...)
 				result.Blob(payload)
 			}
 			status := 200
@@ -611,7 +586,7 @@ func TestStreamCancellationAndDigestFailureUseNoSpoolFiles(t *testing.T) {
 	}
 	peer.corruptRead.Store(true)
 	if _, _, e = c.Get(ctx2, id); !errors.Is(e, ErrProtocol) {
-		t.Fatal("bad transfer digest accepted", e)
+		t.Fatal("bad length accepted", e)
 	}
 	files, _ = os.ReadDir(temp)
 	if len(files) != 0 {

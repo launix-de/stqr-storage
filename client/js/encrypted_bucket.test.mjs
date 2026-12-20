@@ -101,7 +101,7 @@ test('Client.connect refuses to expose a raw client for an encrypted bucket', as
 
 class RawBucket {
   constructor(){this.objects=new Map()}
-  info(data){return {length:BigInt(data.length),payloadDigest:null,flags:0,runtimeId:'0'.repeat(32),layoutVersion:0}}
+  info(data){return {length:BigInt(data.length),flags:0,runtimeId:'0'.repeat(32),layoutVersion:0}}
   value(id){const data=this.objects.get(id);if(!data)throw {status:404};return data}
   async stat(id){return this.info(this.value(id))}
   async get(id){const data=this.value(id);return {data:data.slice(),info:this.info(data)}}

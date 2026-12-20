@@ -290,7 +290,7 @@ func TestSDKHandshakeWireCreditLivesUntilWriterReturns(t *testing.T) {
 	ctx, cancel := context.WithTimeout(WithMemoryBudget(context.Background(), node), 3*time.Second)
 	defer cancel()
 	gate := &sdkPostWriteConn{entered: make(chan struct{}), release: make(chan struct{})}
-	dialer := websocket.Dialer{Subprotocols: []string{"stqr.v2"}, NetDialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+	dialer := websocket.Dialer{Subprotocols: []string{"stqr.v3"}, NetDialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
 		conn, err := (&net.Dialer{}).DialContext(ctx, network, address)
 		if err != nil {
 			return nil, err
@@ -312,9 +312,9 @@ func TestSDKHandshakeWireCreditLivesUntilWriterReturns(t *testing.T) {
 	transport := newObjectTransport(conn, c)
 	c.transport = transport
 	hello := Encoder{}
-	hello.U16(2)
-	hello.U16(2)
-	hello.U64(CapabilityDurability | CapabilityConnectionSync | CapabilityAcceptedStreams | CapabilityDigestTrailer)
+	hello.U16(WireVersion)
+	hello.U16(WireVersion)
+	hello.U64(CapabilityDurability | CapabilityConnectionSync | CapabilityAcceptedStreams)
 	hello.Text("stqr-go")
 	type result struct {
 		reply wireReply

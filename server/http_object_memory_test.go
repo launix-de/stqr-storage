@@ -4,7 +4,6 @@ package server
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
@@ -119,8 +118,6 @@ func TestHTTPObjectMemorySub8MiBDurableWrite(t *testing.T) {
 	e.Bool(false)
 	e.U8(0)
 	e.U64(uint64(len(payload)))
-	digest := sha256.Sum256(payload)
-	e.B = append(e.B, digest[:]...)
 	e.Blob(payload)
 	m := client.Message{Kind: client.Request, Opcode: 0x102, ID: client.NewRequestID(), Body: e.B}
 	before := b.allVolumes()[0].IOStats().SyncOps

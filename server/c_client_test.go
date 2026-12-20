@@ -5,7 +5,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"github.com/launix-de/stqr-storage/volume"
@@ -142,7 +141,7 @@ func TestCClient(t *testing.T) {
 			for _, name := range []string{"Connection", "Upgrade", "Sec-WebSocket-Version", "Sec-WebSocket-Key", "Sec-WebSocket-Protocol", "Sec-WebSocket-Extensions"} {
 				header.Del(name)
 			}
-			upstream, response, err := (&websocket.Dialer{Subprotocols: []string{"stqr.v2"}}).Dial("ws"+strings.TrimPrefix(backend.URL, "http")+r.URL.RequestURI(), header)
+			upstream, response, err := (&websocket.Dialer{Subprotocols: []string{"stqr.v3"}}).Dial("ws"+strings.TrimPrefix(backend.URL, "http")+r.URL.RequestURI(), header)
 			if err != nil {
 				if response != nil {
 					response.Body.Close()
@@ -155,7 +154,7 @@ func TestCClient(t *testing.T) {
 			if id := response.Header.Get(client.BucketHeader); id != "" {
 				canonical.Set(client.BucketHeader, id)
 			}
-			downstream, err := (&websocket.Upgrader{Subprotocols: []string{"stqr.v2"}}).Upgrade(w, r, canonical)
+			downstream, err := (&websocket.Upgrader{Subprotocols: []string{"stqr.v3"}}).Upgrade(w, r, canonical)
 			if err != nil {
 				return
 			}
@@ -252,7 +251,7 @@ func TestCClient(t *testing.T) {
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				host := cMockServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					u := websocket.Upgrader{Subprotocols: []string{"stqr.v2"}}
+					u := websocket.Upgrader{Subprotocols: []string{"stqr.v3"}}
 					conn, err := u.Upgrade(w, r, http.Header{client.BucketHeader: tc.headers})
 					if err == nil {
 						conn.Close()
@@ -414,7 +413,7 @@ func TestCClient(t *testing.T) {
 		}
 	})
 	t.Run("legacy-reconnect", func(t *testing.T) {
-		upgrade := websocket.Upgrader{Subprotocols: []string{"stqr.v2"}}
+		upgrade := websocket.Upgrader{Subprotocols: []string{"stqr.v3"}}
 		var connections, syncs atomic.Int32
 		mark := client.CommitMark{Boot: client.ID{8}, Sequence: 7}
 		host := cMockServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -438,7 +437,7 @@ func TestCClient(t *testing.T) {
 				includeMark := false
 				switch m.Opcode {
 				case client.Hello:
-					result.U16(2)
+					result.U16(client.WireVersion)
 					result.U64(client.CapabilityDurability)
 					result.ID(client.ID{})
 					result.ID(client.ID{})
@@ -446,7 +445,6 @@ func TestCClient(t *testing.T) {
 					result.U64(0)
 				case client.ObjectAccepted:
 					result.U64(5)
-					result.Bool(false)
 					result.U32(0)
 					result.ID(client.ID{})
 					result.U16(5)
@@ -489,7 +487,7 @@ func TestCClient(t *testing.T) {
 		}
 	})
 	t.Run("independent-fence", func(t *testing.T) {
-		upgrade := websocket.Upgrader{Subprotocols: []string{"stqr.v2"}}
+		upgrade := websocket.Upgrader{Subprotocols: []string{"stqr.v3"}}
 		syncStarted, statSeen := make(chan struct{}), make(chan struct{})
 		var syncOnce, statOnce sync.Once
 		var sequence atomic.Uint64
@@ -516,7 +514,7 @@ func TestCClient(t *testing.T) {
 				var mark *client.CommitMark
 				switch m.Opcode {
 				case client.Hello:
-					result.U16(2)
+					result.U16(client.WireVersion)
 					result.U64(client.CapabilityDurability)
 					result.ID(client.ID{})
 					result.ID(client.ID{})
@@ -524,7 +522,6 @@ func TestCClient(t *testing.T) {
 					result.U64(0)
 				case client.ObjectAccepted:
 					result.U64(5)
-					result.Bool(false)
 					result.U32(0)
 					result.ID(client.ID{})
 					result.U16(5)
@@ -539,7 +536,6 @@ func TestCClient(t *testing.T) {
 					}
 					statOnce.Do(func() { close(statSeen) })
 					result.U64(5)
-					result.Bool(false)
 					result.U32(0)
 					result.ID(client.ID{})
 					result.U16(5)
@@ -590,7 +586,7 @@ func TestCClient(t *testing.T) {
 	})
 	for _, mode := range []string{"transient", "unavailable", "transient-stream"} {
 		t.Run(mode, func(t *testing.T) {
-			upgrade := websocket.Upgrader{Subprotocols: []string{"stqr.v2"}}
+			upgrade := websocket.Upgrader{Subprotocols: []string{"stqr.v3"}}
 			var requests int
 			done := make(chan struct{})
 			var first client.Message
@@ -610,7 +606,7 @@ func TestCClient(t *testing.T) {
 					return
 				}
 				hello := client.Encoder{}
-				hello.U16(2)
+				hello.U16(client.WireVersion)
 				hello.U64(0)
 				hello.ID(client.ID{})
 				hello.ID(client.ID{})
@@ -629,7 +625,6 @@ func TestCClient(t *testing.T) {
 					// Consume and verify the complete streamed body before
 					// rejecting it. A retry must replay the exact payload and ID.
 					if mode == "transient-stream" {
-						hash := sha256.New()
 						var offset, part uint64
 						for {
 							_, raw, err = c.ReadMessage()
@@ -653,12 +648,11 @@ func TestCClient(t *testing.T) {
 									t.Error("invalid replayed chunk")
 									return
 								}
-								hash.Write(data)
 								offset += uint64(len(data))
 								part++
 							} else if frame.Opcode == 0x0006 {
-								size, digest := d.U64(), d.Take(32)
-								if d.Done() != nil || size != offset || size != (2<<20)+17 || !bytes.Equal(digest, hash.Sum(nil)) {
+								size := d.U64()
+								if d.Done() != nil || size != offset || size != (2<<20)+17 {
 									t.Error("upload retry lost or changed payload")
 									return
 								}
@@ -686,7 +680,6 @@ func TestCClient(t *testing.T) {
 							length = (2 << 20) + 17
 						}
 						e.U64(length)
-						e.Bool(false)
 						e.U32(0)
 						e.ID(client.ID{})
 						e.U16(5)
@@ -742,9 +735,9 @@ func TestCClient(t *testing.T) {
 		}
 		run(t, source.node.cfg.Node.Advertise, admin.Username, admin.Password, client.ID(bucket.ID()).String(), "routing")
 	})
-	for _, mode := range []string{"disconnect", "disconnect-stream", "digest", "malformed", "wrong-id", "varint", "text", "subscription-digest"} {
+	for _, mode := range []string{"disconnect", "disconnect-stream", "length", "malformed", "wrong-id", "varint", "text", "subscription-length"} {
 		t.Run(mode, func(t *testing.T) {
-			upgrade := websocket.Upgrader{Subprotocols: []string{"stqr.v2"}}
+			upgrade := websocket.Upgrader{Subprotocols: []string{"stqr.v3"}}
 			host := cMockServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				c, err := upgrade.Upgrade(w, r, nil)
 				if err != nil {
@@ -760,7 +753,7 @@ func TestCClient(t *testing.T) {
 					return
 				}
 				hello := client.Encoder{}
-				hello.U16(2)
+				hello.U16(client.WireVersion)
 				hello.U64(0)
 				hello.ID(client.ID{})
 				hello.ID(client.ID{})
@@ -775,10 +768,10 @@ func TestCClient(t *testing.T) {
 				if err != nil || mode == "disconnect" {
 					return
 				}
-				if mode == "subscription-digest" {
+				if mode == "subscription-length" {
 					update := client.ObjectUpdate{Subscription: client.NewRequestID(), Cursor: 1, Parts: 1, Data: []byte("x"), NewLength: 1}
 					body, _ := update.MarshalBinary()
-					body[len(body)-1] ^= 1
+					body = body[:len(body)-1]
 					c.WriteMessage(websocket.BinaryMessage, client.EncodeMessage(client.Message{Kind: client.Push, Opcode: client.ObjectUpdateMessage, Body: body}))
 					return
 				}
@@ -801,13 +794,11 @@ func TestCClient(t *testing.T) {
 				}
 				result := client.Encoder{}
 				result.U64(1)
-				result.Bool(false)
 				result.U32(0)
 				result.ID(client.ID{})
-				result.U16(2)
+				result.U16(client.WireVersion)
 				result.U8(0)
-				result.U64(1)
-				result.B = append(result.B, make([]byte, 32)...)
+				result.U64(2)
 				result.Blob([]byte("x"))
 				c.WriteMessage(websocket.BinaryMessage, client.EncodeMessage(client.Message{Kind: client.Response, Opcode: m.Opcode, ID: m.ID, Body: client.ResponseBody(200, result.B, "")}))
 			}))

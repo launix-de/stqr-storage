@@ -4,7 +4,6 @@ package client
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"errors"
 	"github.com/gorilla/websocket"
 	"net/http"
@@ -31,7 +30,7 @@ type deferredFSPeer struct {
 func newDeferredFSPeer(t *testing.T, caps uint64) (*deferredFSPeer, *httptest.Server) {
 	p := &deferredFSPeer{memory: NewMemoryFilesystemStore(), caps: caps, boot: ID{33}}
 	host := newSignedTestServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		ws, err := (&websocket.Upgrader{Subprotocols: []string{"stqr.v2"}}).Upgrade(w, r, nil)
+		ws, err := (&websocket.Upgrader{Subprotocols: []string{"stqr.v3"}}).Upgrade(w, r, nil)
 		if err != nil {
 			return
 		}
@@ -73,7 +72,7 @@ func newDeferredFSPeer(t *testing.T, caps uint64) (*deferredFSPeer, *httptest.Se
 				if advertised&CapabilityDurability == 0 {
 					t.Error("client did not advertise durability")
 				}
-				e.U16(2)
+				e.U16(WireVersion)
 				e.U64(caps)
 				e.ID(ID{1})
 				e.ID(ID{2})
@@ -132,10 +131,8 @@ func newDeferredFSPeer(t *testing.T, caps uint64) (*deferredFSPeer, *httptest.Se
 							e.U64(info.Length)
 						}
 						if op != objectStat {
-							sum := sha256.Sum256(payload)
 							e.U8(0)
 							e.U64(uint64(len(payload)))
-							e.B = append(e.B, sum[:]...)
 							e.Blob(payload)
 						}
 					}
@@ -155,8 +152,8 @@ func newDeferredFSPeer(t *testing.T, caps uint64) (*deferredFSPeer, *httptest.Se
 						off = d.U64()
 					}
 					opt := fixturePrecondition(&d)
-					mode, n, sum, payload := decodeTransfer(&d)
-					if mode != 0 || n != uint64(len(payload)) || sha256.Sum256(payload) != sum {
+					mode, n, payload := decodeTransfer(&d)
+					if mode != 0 || n != uint64(len(payload)) {
 						t.Error("invalid inline payload")
 						return
 					}

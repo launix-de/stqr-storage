@@ -4,7 +4,6 @@ package server
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"errors"
 	"io"
 	"time"
@@ -12,6 +11,7 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/internal/stripelock"
+
 	"github.com/launix-de/stqr-storage/volume"
 )
 
@@ -158,18 +158,15 @@ func (ws *wsSession) writeMappedObject(ctx context.Context, m client.Message, p 
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		hash := sha256.New()
 		if !borrow || len(view.Segments) > maxMappedDownloadSegments {
-			// Keep this already checked snapshot. Do not release the handle and
-			// ask dispatch to read/check it a second time. One owned segment also
+			// Keep the captured snapshot. Do not release the handle and
+			// ask dispatch to read it a second time. One owned segment also
 			// stays within the native WebSocket fragmentation bound.
 			capture := bytes.NewBuffer(make([]byte, 0, int(view.Length)))
-			if _, err := view.WriteTo(bucketContextWriter{ctx: ctx, w: io.MultiWriter(capture, hash)}); err != nil {
+			if _, err := view.WriteTo(bucketContextWriter{ctx: ctx, w: capture}); err != nil {
 				return err
 			}
 			captured = capture.Bytes()
-		} else if _, err := view.WriteTo(hash); err != nil {
-			return err
 		}
 		e := client.Encoder{B: make([]byte, 0, objectDownloadHeader)}
 		encodeObjectInfo(&e, info, runtime)
@@ -180,7 +177,6 @@ func (ws *wsSession) writeMappedObject(ctx context.Context, m client.Message, p 
 		}
 		e.U8(0)
 		e.U64(view.Length)
-		e.B = append(e.B, hash.Sum(nil)...)
 		e.V(view.Length)
 		body := ws.server.durabilityResponse(status, e.B, b.ID())
 		header = client.EncodeMessage(client.Message{Kind: client.Response, Opcode: m.Opcode, ID: m.ID, Body: body})

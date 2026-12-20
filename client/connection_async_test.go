@@ -45,7 +45,7 @@ func newConnectionTestPeer(t *testing.T, node byte) (*connectionTestPeer, *httpt
 	return p, host
 }
 func (p *connectionTestPeer) serve(w http.ResponseWriter, r *http.Request) {
-	ws, e := (&websocket.Upgrader{Subprotocols: []string{"stqr.v2"}}).Upgrade(w, r, nil)
+	ws, e := (&websocket.Upgrader{Subprotocols: []string{"stqr.v3"}}).Upgrade(w, r, nil)
 	if e != nil {
 		return
 	}
@@ -78,7 +78,7 @@ func (p *connectionTestPeer) serve(w http.ResponseWriter, r *http.Request) {
 		switch m.Opcode {
 		case Hello:
 			result := Encoder{}
-			result.U16(2)
+			result.U16(WireVersion)
 			result.U64(CapabilityConnectionSync | CapabilityDurability)
 			result.ID(p.node)
 			result.ID(ID{42})
@@ -107,7 +107,7 @@ func (p *connectionTestPeer) serve(w http.ResponseWriter, r *http.Request) {
 				d.U64()
 				d.Blob()
 			}
-			mode, size, _, data := decodeTransfer(&d)
+			mode, size, data := decodeTransfer(&d)
 			if d.Done() != nil || mode != 0 || size != uint64(len(data)) {
 				p.t.Error("bad no-ACK payload")
 				return

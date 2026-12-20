@@ -3,7 +3,6 @@ package server
 
 import (
 	"context"
-	"crypto/sha256"
 	"testing"
 
 	"github.com/launix-de/stqr-storage/client"
@@ -51,8 +50,6 @@ func testMutationReplyPressure(t *testing.T, exhausted bool) {
 	e.Bool(false)
 	e.U8(0)
 	e.U64(1)
-	digest := sha256.Sum256([]byte("B"))
-	e.B = append(e.B, digest[:]...)
 	e.Blob([]byte("B"))
 	request := client.Message{Kind: client.Request, Opcode: 0x104, ID: client.NewRequestID(), Body: e.B}
 	body, status := s.dispatchAs(request, nil, p)

@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -359,7 +358,7 @@ func TestWebSocketOriginalMessagesQueuesAndStats(t *testing.T) {
 	defer httpServer.Close()
 	req, _ := http.NewRequest("GET", httpServer.URL, nil)
 	req.Header = testAuthHeaders(t, s, s.cfg.Auth.BootstrapAdmin.Username, s.cfg.Auth.BootstrapAdmin.Password)
-	dial := websocket.Dialer{Subprotocols: []string{"stqr.v2"}}
+	dial := websocket.Dialer{Subprotocols: []string{"stqr.v3"}}
 	conn, _, e := dial.Dial("ws"+strings.TrimPrefix(httpServer.URL, "http")+"/api/ws", req.Header)
 	if e != nil {
 		t.Fatal(e)
@@ -424,11 +423,9 @@ func TestWebSocketOriginalMessagesQueuesAndStats(t *testing.T) {
 			if d.U32() != 0 || d.U32() != 1 {
 				t.Fatal("wrong multipart layout")
 			}
-			digest := d.Take(32)
 			data := d.Blob()
-			sum := sha256.Sum256(data)
-			if d.Done() != nil || !bytes.Equal(digest, sum[:]) {
-				t.Fatal("stats digest invalid")
+			if d.Done() != nil || len(data) == 0 {
+				t.Fatal("invalid stats frame")
 			}
 			found = true
 		}

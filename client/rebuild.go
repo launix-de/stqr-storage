@@ -18,7 +18,6 @@ type StatsPart struct {
 	Source, Boot ID
 	Sequence     uint64
 	Index, Count uint32
-	Digest       [32]byte
 	Data         []byte
 }
 type StatsFragment struct {
@@ -87,7 +86,6 @@ func (m StatsFragment) MarshalBinary() ([]byte, error) {
 	e.U64(p.Sequence)
 	e.U32(p.Index)
 	e.U32(p.Count)
-	e.B = append(e.B, p.Digest[:]...)
 	e.Blob(p.Data)
 	e.U64(m.ControlSequence)
 	e.V(uint64(len(m.PendingChanges)))
@@ -108,7 +106,6 @@ func DecodeStatsFragment(body []byte) (StatsFragment, error) {
 	p.Sequence = d.U64()
 	p.Index = d.U32()
 	p.Count = d.U32()
-	copy(p.Digest[:], d.Take(32))
 	p.Data = d.Blob()
 	m.ControlSequence = d.U64()
 	count := d.Count(MaxMessage / 16)

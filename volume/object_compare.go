@@ -4,9 +4,7 @@ package volume
 import "bytes"
 
 // compareObject uses an immutable snapshot or a caller-owned metadata cut and never retains a
-// borrowed mmap/overlay slice. Construct the entire checked view before testing
-// equality: corruption in a later chunk must still win over an earlier byte
-// mismatch, exactly as the previous readObject-then-Equal comparison did.
+// borrowed mmap/overlay slice. Stop at the first mismatching window.
 func (v *Volume) compareObject(o *object, offset uint64, expected []byte) (bool, error) {
 	if offset > o.Info.Length || uint64(len(expected)) > o.Info.Length-offset {
 		return false, ErrRange
@@ -60,6 +58,9 @@ func (v *Volume) compareObject(o *object, offset uint64, expected []byte) (bool,
 		}
 		if consumed != n {
 			return false, ErrCorrupt
+		}
+		if !equal {
+			return false, nil
 		}
 		at += n
 	}
