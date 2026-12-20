@@ -2,14 +2,12 @@
 package server
 
 import (
-	"context"
 	"fmt"
 	"io"
 	"net/http/httptest"
 	"sync"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
@@ -45,7 +43,6 @@ func TestSystemMetadataRAMLookupsDoNotReadAdminVolume(t *testing.T) {
 	}
 	id, _ := bucketID(target.ID)
 	before := s.system.IOStats()
-	var cursor s3MaintenanceCursor
 	for i := 0; i < 20; i++ {
 		if got, e := s.findAccount(target.Name); e != nil || got.ID != target.ID {
 			t.Fatal("name lookup", e)
@@ -72,12 +69,6 @@ func TestSystemMetadataRAMLookupsDoNotReadAdminVolume(t *testing.T) {
 			t.Fatal("ACL index", e)
 		}
 		s.CollectStats(client.StatsFilter{})
-		if e := s.maintainS3Page(context.Background(), time.Now(), &cursor); e != nil {
-			t.Fatal(e)
-		}
-		if e := s.maintainS3(context.Background(), time.Now()); e != nil {
-			t.Fatal(e)
-		}
 		if _, e := s.findAccount("nonexistent"); e == nil {
 			t.Fatal("missing account accepted")
 		}

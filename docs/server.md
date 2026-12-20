@@ -822,7 +822,7 @@ on ambiguous outcomes, and polls the original operation while it is running.
 ## Integrated multipart and copy routing
 
 The merged S3 implementation uses `openS3` for ordinary HTTP operations,
-CopyObject/UploadPartCopy sources and background multipart recovery/expiration.
+CopyObject/UploadPartCopy sources and explicit multipart completion retries.
 Every path routes through bucket objects when there are multiple members;
 private frontend credentials keep the original account/permission and are
 released at the end of the operation. A temporarily unreachable credential
@@ -830,7 +830,7 @@ issuer returns 503 instead of a false 401 during SHORT/reconnect.
 
 `TestDaemonS3MultipartCopyAndExpiryAfterMigration` moves an open multipart upload
 to the other node, completes it through the former owner, copies its content,
-recovers an interrupted publication after frontend restart, and expires staged
+retries an interrupted publication after frontend restart, and explicitly expires staged
 parts on the remote owner. Payloads, successful completion and reclaimed remote
 physical bytes are checked. `TestFrontendIssuerOfflineRemainsRetryable` checks
 that a missing issuer preserves 503 while invalid credentials remain rejected.

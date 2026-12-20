@@ -85,7 +85,7 @@ func TestS3MultipartCompleteAbortAndReclamation(t *testing.T) {
 	requireS3Status(t, s3TestRequest(t, s, "PUT", "/s3/fop-files/abort?uploadId="+abort+"&partNumber=1", first, nil), 200)
 	requireS3Status(t, s3TestRequest(t, s, "DELETE", "/s3/fop-files/abort?uploadId="+abort, nil, nil), 204)
 	requireS3Status(t, s3TestRequest(t, s, "DELETE", "/s3/fop-files/large", nil, nil), 204)
-	if e := s.maintainS3(context.Background(), time.Now().Add(25*time.Hour)); e != nil {
+	if e := client.NewS3(s3Store{b: b, p: userPrincipal(t, s)}).ExpireMultipart(context.Background(), time.Now().Add(25*time.Hour), 24*time.Hour, time.Hour); e != nil {
 		t.Fatal(e)
 	}
 	if physical := b.allVolumes()[0].Stats().DataPhysical; physical != 0 {
@@ -146,7 +146,7 @@ func TestS3MultipartRecoveryCannotOverwriteLaterWrite(t *testing.T) {
 		t.Fatal("crash not injected")
 	}
 	requireS3Status(t, s3TestRequest(t, s, "PUT", "/s3/fop-files/recover", []byte("newer write"), nil), 200)
-	if e = s.maintainS3(ctx, time.Now()); e != nil {
+	if _, e = api.CompleteMultipart(ctx, u.ID, parts, client.S3PutOptions{}); !errors.Is(e, client.ErrPrecondition) {
 		t.Fatal(e)
 	}
 	got := s3TestRequest(t, s, "GET", "/s3/fop-files/recover", nil, nil)
@@ -368,7 +368,7 @@ func (s multipartBeforePublishStore) PutFrom(ctx context.Context, id client.Obje
 	}
 	return s.S3Store.PutFrom(ctx, id, r, n, opt)
 }
-func TestS3MultipartRestartRecoversPendingCompletion(t *testing.T) {
+func TestS3MultipartRetryAfterRestartRecoversPendingCompletion(t *testing.T) {
 	s, b, user := s3TestSetup(t)
 	ctx := context.Background()
 	api := client.NewS3(multipartBeforePublishStore{S3Store: s3Store{b: b, p: userPrincipal(t, s)}, target: client.S3MetadataID("restart")})
@@ -392,21 +392,25 @@ func TestS3MultipartRestartRecoversPendingCompletion(t *testing.T) {
 		t.Fatal(e)
 	}
 	defer reopened.Close()
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	if e := reopened.WaitStorageReady(ctx); e != nil {
+		t.Fatal(e)
+	}
 	bucket, e := reopened.Bucket(b.ID())
 	if e != nil {
 		t.Fatal(e)
 	}
 	recovered := client.NewS3(s3Store{b: bucket, p: userPrincipal(t, reopened)})
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		record, e := recovered.Multipart(ctx, u.ID)
-		if e == nil && record.State == client.S3UploadDone {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("startup recovery did not finish", record.State, e)
-		}
-		time.Sleep(10 * time.Millisecond)
+	record, e := recovered.Multipart(ctx, u.ID)
+	if e != nil || record.State != client.S3UploadPublishing {
+		t.Fatal("pending publication lost on restart", record.State, e)
+	}
+	retry := completeS3XML(client.S3CompletedPart{Number: 1, ETag: part.ETag})
+	requireS3Status(t, s3TestRequest(t, reopened, "POST", "/s3/fop-files/restart?uploadId="+u.ID, retry, nil), 200)
+	record, e = recovered.Multipart(ctx, u.ID)
+	if e != nil || record.State != client.S3UploadDone {
+		t.Fatal("retry did not finish publication", record.State, e)
 	}
 	got := s3TestRequest(t, reopened, "GET", "/s3/fop-files/restart", nil, nil)
 	requireS3Status(t, got, 200)
@@ -437,14 +441,20 @@ func TestS3MultipartRecoveryRespectsRevokedGrants(t *testing.T) {
 	if _, status, _ := adminBucketMessage(t, s, client.BucketRevoke, enc.B); status != 200 {
 		t.Fatal(status)
 	}
-	if e = s.maintainS3(ctx, time.Now()); e != nil {
-		t.Fatal(e)
-	}
+	retry := completeS3XML(client.S3CompletedPart{Number: 1, ETag: part.ETag})
+	requireS3Status(t, s3TestRequest(t, s, "POST", "/s3/fop-files/revoked?uploadId="+u.ID, retry, nil), 403)
 	admin := client.NewS3(base)
 	if _, e = admin.Head(ctx, "revoked"); !errors.Is(e, client.ErrNotFound) {
 		t.Fatal("revoked completion published", e)
 	}
 	record, e := admin.Multipart(ctx, u.ID)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e = admin.DiscardMultipart(ctx, record); e != nil {
+		t.Fatal(e)
+	}
+	record, e = admin.Multipart(ctx, u.ID)
 	if e != nil || record.State != client.S3UploadFailed || len(record.Parts) != 0 {
 		t.Fatal("revoked parts retained", record.State, e)
 	}
@@ -532,7 +542,7 @@ func TestS3MaintenanceIgnoresUnrelatedNativeData(t *testing.T) {
 	if _, e = api.UploadPart(ctx, u.ID, 1, strings.NewReader("stale"), 5, client.S3PutOptions{}); e != nil {
 		t.Fatal(e)
 	}
-	if e = s.maintainS3(ctx, time.Now().Add(25*time.Hour)); e != nil {
+	if e = api.ExpireMultipart(ctx, time.Now().Add(25*time.Hour), 24*time.Hour, time.Hour); e != nil {
 		t.Fatal(e)
 	}
 	got, _, e := base.Get(ctx, id)

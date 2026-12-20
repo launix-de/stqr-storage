@@ -987,8 +987,8 @@ func (s *S3) MaintainMultipart(ctx context.Context, now time.Time, idle, receipt
 	return s.maintainMultipart(ctx, now, idle, receipts, true)
 }
 
-// ExpireMultipart only reclaims idle uploads/receipts; the server supplies an
-// owner-authorized completion path instead of elevating old writes to admin.
+// ExpireMultipart only reclaims idle uploads and receipts. Pending publications
+// require a separate authorized completion retry.
 func (s *S3) ExpireMultipart(ctx context.Context, now time.Time, idle, receipts time.Duration) error {
 	return s.maintainMultipart(ctx, now, idle, receipts, false)
 }

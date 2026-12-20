@@ -200,11 +200,6 @@ func (s *Server) startStorageWorkers(opts Options) {
 	s.startVolumeMemberships()
 	s.startDurabilityCleanup()
 	s.startBucketReclaimer()
-	// Transport fixtures drive recovery explicitly; autonomous housekeeping
-	// belongs to the production daemon lifecycle, including startup recovery.
-	if !opts.transportOnly {
-		s.startS3Maintenance()
-	}
 	for _, d := range s.bucketSnapshots() {
 		if !d.DeletionComplete && (d.State == BucketDeleting || d.DesiredPolicy != nil || d.CloneDetach) {
 			id, _ := bucketID(d.ID)

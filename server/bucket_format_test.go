@@ -213,17 +213,9 @@ func TestBucketFormatReadOnlyAndS3(t *testing.T) {
 	}
 }
 
-func TestBucketFormatBackgroundAndInvalidUpgradeDoNotBind(t *testing.T) {
+func TestBucketFormatInvalidUpgradeDoesNotBind(t *testing.T) {
 	s := testServer(t)
 	b, _ := createProtocolBucket(t, s, "unset-format")
-	for _, check := range []func() error{
-		func() error { return s.maintainS3(context.Background(), time.Now()) },
-		func() error { return s.maintainS3Page(context.Background(), time.Now(), &s3MaintenanceCursor{}) },
-	} {
-		if err := check(); err != nil {
-			t.Fatal(err)
-		}
-	}
 	host := httptest.NewServer(s.Handler())
 	defer host.Close()
 	req, err := http.NewRequest(http.MethodGet, host.URL+"/api/ws", nil)
