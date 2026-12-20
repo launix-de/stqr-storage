@@ -60,7 +60,7 @@ func TestLiveHandoffPrioritizesWritesAndKeepsRacingUpdates(t *testing.T) {
 		t.Fatal(hot, n, ok)
 	}
 	put("racing")
-	v.SentRangeObject(token, k.Object, 6)
+	v.SentRangeObject(&token, k.Object, 6)
 	changed, err := v.TakeRangeChanges(&token)
 	if err != nil || len(changed) != 1 || changed[k.Object] != 6 {
 		t.Fatal(changed, err)

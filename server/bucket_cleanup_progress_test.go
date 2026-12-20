@@ -16,6 +16,7 @@ import (
 )
 
 type cleanupProbeIO struct {
+	gate func() bool
 	volume.VolumeIO
 	reads            atomic.Uint64
 	count            atomic.Bool
@@ -47,6 +48,9 @@ func (p *cleanupProbeIO) ReadAt(b []byte, off int64) (int, error) {
 func (p *cleanupProbeIO) Sync() error {
 	p.mu.Lock()
 	entered, release, failure := p.entered, p.release, p.fail
+	if p.gate != nil && !p.gate() {
+		entered, release = nil, nil
+	}
 	if entered != nil {
 		p.entered = nil
 		close(entered)

@@ -4,9 +4,11 @@ package server
 import (
 	"context"
 	"errors"
-	"github.com/launix-de/stqr-storage/volume"
 	"testing"
 	"time"
+
+	"github.com/launix-de/stqr-storage/client"
+	"github.com/launix-de/stqr-storage/volume"
 )
 
 func TestLiveHandoffDelayedCommit(t *testing.T) {
@@ -15,7 +17,10 @@ func TestLiveHandoffDelayedCommit(t *testing.T) {
 	defer cancel()
 	r := source.node.scopes
 	id := p.id()
-	digest, proof, err := r.transferSnapshot(ctx, p, true, true)
+	if err := r.fence(id); err != nil {
+		t.Fatal(err)
+	}
+	digest, proof, err := r.sendSnapshot(ctx, p, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -53,5 +58,90 @@ func TestLiveHandoffDelayedCommit(t *testing.T) {
 	}
 	if _, err = target.node.scopes.commit(c); err != nil {
 		t.Fatal("late delivery", err)
+	}
+}
+
+func TestLiveHandoffSplitsOwnershipInsideOneRange(t *testing.T) {
+	source, target, _, probe, b, plan := rangeImportFixture(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+	actor := userPrincipal(t, source.node)
+	put := func(bucket *Bucket, k byte, value string) {
+		t.Helper()
+		_, err := bucket.Put(ctx, actor, volume.ObjectID{k}, []byte(value), volume.Options{Accepted: true, RequestID: volume.ID(client.NewRequestID())})
+		if err != nil {
+			t.Fatal("put", k, err)
+		}
+	}
+	for i := 9; i <= 132; i++ {
+		put(b, byte(i), "old")
+	}
+	incoming, err := target.node.Bucket(b.ID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	early, late := volume.ObjectID{1}, volume.ObjectID{130}
+	entered, release := make(chan struct{}), make(chan struct{})
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	}()
+	probe.mu.Lock()
+	probe.gate = func() bool { return target.node.keyOwner(b.ID(), early) != nil }
+	probe.entered, probe.release = entered, release
+	probe.mu.Unlock()
+	done := make(chan error, 1)
+	go func() { done <- source.node.scopes.move(ctx, plan) }()
+	select {
+	case <-entered:
+	case err := <-done:
+		t.Fatalf("no independent ownership (policy %+v): %v", b.storageDescription().Policy.Limits, err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	check := func(s *Server, key volume.ObjectID) {
+		t.Helper()
+		var redir *objectRedirect
+		if err := s.checkObjectOwner(b.ID(), key); !errors.As(err, &redir) || !redir.temporary {
+			t.Fatal("missing temporary redirect", key, err)
+		}
+	}
+	check(source.node, early)
+	check(target.node, late)
+	for _, r := range []*rangeManager{source.node.scopes, target.node.scopes} {
+		j := r.journal
+		cold := &controlJournal{store: j.store, node: j.node, cluster: j.cluster}
+		restored := &rangeManager{node: r.node, txns: map[[32]byte]*rangeTxn{}}
+		if err := cold.replay(restored.replay); err != nil {
+			t.Fatal("replay", err)
+		}
+		progress := restored.txns[plan.id()].cut
+		if !progress.owns(early) || progress.owns(late) {
+			t.Fatal("replay lost split ownership")
+		}
+		if err := r.abort(plan); err == nil {
+			t.Fatal("allowed rollback after release")
+		}
+	}
+	put(incoming, 1, "written at NEW")
+	put(b, 130, "written at OLD")
+	if err := incoming.Delete(ctx, actor, volume.ObjectID{2}, volume.Options{Accepted: true, RequestID: volume.ID(client.NewRequestID())}); err != nil {
+		t.Fatal("delete NEW", err)
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	for k, want := range map[volume.ObjectID]string{early: "written at NEW", late: "written at OLD"} {
+		got, _, err := incoming.Get(ctx, actor, k)
+		if err != nil || string(got) != want {
+			t.Fatal("lost update", k, len(got), err)
+		}
+	}
+	if _, _, err := incoming.Get(ctx, actor, volume.ObjectID{2}); !errors.Is(err, volume.ErrNotFound) {
+		t.Fatal("delete resurrected", err)
 	}
 }

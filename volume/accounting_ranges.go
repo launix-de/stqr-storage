@@ -1095,13 +1095,19 @@ func (v *Volume) NextRangeChange(t AccountingRangeToken) (ObjectID, uint64, bool
 
 // SentRangeObject records the actual staged length if the key changed
 // during transfer. It remains pending even for a same-length overwrite.
-func (v *Volume) SentRangeObject(t AccountingRangeToken, id ObjectID, length uint64) {
+func (v *Volume) SentRangeObject(t *AccountingRangeToken, id ObjectID, length uint64) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	if lease, ok := v.rangeAccountingLeases[t.scope]; ok {
 		if w := lease.row.watch; w != nil && w.scope == t.scope {
 			if _, dirty := w.keys[id]; dirty {
 				w.keys[id] = length
+			} else if len(w.keys) == 0 && !w.overflow && lease.sequence == t.sequence {
+				// All publications observed so far are represented in this
+				// stream. The release step still validates the token.
+				t.sequence = lease.row.sequence
+				lease.sequence = t.sequence
+				v.rangeAccountingLeases[t.scope] = lease
 			}
 		}
 	}

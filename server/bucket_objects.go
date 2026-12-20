@@ -262,7 +262,7 @@ func (b *Bucket) selectVolumeProofMode(d BucketDescription, key volume.Key, requ
 			}
 		}
 		info, err := h.RecordInfo(key)
-		if err == nil && b.server.controller != nil {
+		if err == nil && b.server.controller != nil && b.server.keyOwner(key.Bucket, key.Object) == nil {
 			if entry, ok := b.server.placement.Load().lookup(client.ID(key.Bucket), client.ObjectID(key.Object)); ok && len(entry.Locations) == 1 && entry.Locations[0].Volume == (client.ID{}) {
 				shadow, e := h.ImportShadow(key)
 				if e != nil {
@@ -864,15 +864,6 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 	if err := s.checkObjectBinding(ctx, b.ID(), id); err != nil {
 		return volume.Result{}, err
 	}
-	if s.scopes != nil {
-		fenced, err := s.scopes.tryPolicyFence(b.ID(), id)
-		if err != nil {
-			return volume.Result{}, err
-		}
-		if fenced {
-			return volume.Result{}, fail(503, "PG policy generation is committing")
-		}
-	}
 	if s.bucketFrozen(b.ID()) {
 		return volume.Result{}, fail(503, "bucket quota/policy change is in progress")
 	}
@@ -1463,6 +1454,9 @@ func (b *Bucket) Trunc(ctx context.Context, p principal, id volume.ObjectID, len
 
 // Object admission already excludes a competing snapshot until publication.
 func (s *Server) movingKey(key volume.Key) bool {
+	if s.keyOwner(key.Bucket, key.Object) != nil {
+		return false
+	}
 	r := s.scopes
 	if r == nil {
 		return false

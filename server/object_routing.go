@@ -60,7 +60,7 @@ func (s *Server) checkObjectOwner(bucket volume.ID, id volume.ObjectID, replicaR
 			return err
 		}
 	}
-	patch, ok := s.routingPatch(bucket, id)
+	patch, ok := s.objectPatch(bucket, id)
 	if !ok {
 		return fail(503, "committed placement is not available")
 	}
@@ -118,7 +118,7 @@ func (s *Server) checkObjectOwner(bucket volume.ID, id volume.ObjectID, replicaR
 			return nil
 		}
 	}
-	return &objectRedirect{patch: patch}
+	return &objectRedirect{patch: patch, temporary: s.keyOwner(bucket, id) != nil}
 }
 
 func (r *objectRedirect) response() []byte {

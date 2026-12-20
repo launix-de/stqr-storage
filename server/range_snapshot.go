@@ -177,6 +177,9 @@ func (r *rangeManager) receiveSnapshot(m client.Message, actor client.ID, force 
 			return nil, errControlConflict
 		}
 		t.snapshot = &rangeSnapshot{final: final, digest: sha256.New(), generation: generation}
+		if t.cut != nil {
+			t.snapshot.logicalUsed = t.cut.Used
+		}
 		return nil, nil
 	}
 	if snapshot == nil {
@@ -185,7 +188,8 @@ func (r *rangeManager) receiveSnapshot(m client.Message, actor client.ID, force 
 	snapshot.mu.Lock()
 	defer snapshot.mu.Unlock()
 	r.mu.Lock()
-	aborted := t.aborted || t.forceRetired
+	cut := t.cut
+	aborted := t.aborted || t.forceRetired || t.snapshot != snapshot || t.decision != nil
 	r.mu.Unlock()
 	if aborted {
 		return nil, errControlConflict
@@ -205,7 +209,7 @@ func (r *rangeManager) receiveSnapshot(m client.Message, actor client.ID, force 
 				return nil, client.ErrProtocol
 			}
 		}
-		if d.Done() != nil || key.Bucket != volume.ID(t.plan.Before.Bucket) || !t.plan.contains(key.Object) || snapshot.object != nil {
+		if d.Done() != nil || key.Bucket != volume.ID(t.plan.Before.Bucket) || !t.plan.contains(key.Object) || cut.owns(key.Object) || snapshot.object != nil {
 			return nil, client.ErrProtocol
 		}
 		// Memos from an earlier process cannot certify accepted bytes: a crash
@@ -293,7 +297,7 @@ func (r *rangeManager) receiveSnapshot(m client.Message, actor client.ID, force 
 			}
 			header = header[:len(header)-32]
 		}
-		if d.Done() != nil || schema == 2 && (baseDigest == ([32]byte{}) || info.Deleted) || transfer == (client.ID{}) || key.Bucket != volume.ID(t.plan.Before.Bucket) || !t.plan.contains(key.Object) || info.Deleted && info.Length != 0 {
+		if d.Done() != nil || schema == 2 && (baseDigest == ([32]byte{}) || info.Deleted) || transfer == (client.ID{}) || key.Bucket != volume.ID(t.plan.Before.Bucket) || !t.plan.contains(key.Object) || cut.owns(key.Object) || info.Deleted && info.Length != 0 {
 			return nil, client.ErrProtocol
 		}
 		if snapshot.object != nil {
@@ -356,6 +360,9 @@ func (r *rangeManager) receiveSnapshot(m client.Message, actor client.ID, force 
 		o := snapshot.object
 		if d.Done() != nil || o == nil || o.transfer != transfer {
 			return nil, client.ErrProtocol
+		}
+		if cut.owns(o.key.Object) {
+			return nil, errControlConflict
 		}
 		if err := o.reservation.Seal(); err != nil {
 			return nil, err
@@ -445,7 +452,7 @@ func (r *rangeManager) receiveSnapshot(m client.Message, actor client.ID, force 
 			b := append([]byte{}, d.Take(rangeReceiptBytes)...)
 			sub := client.Decoder{B: b}
 			record := decodeRangeReceipt(&sub)
-			if sub.Done() != nil || record.Key.Bucket != volume.ID(t.plan.Before.Bucket) || !t.plan.contains(record.Key.Object) {
+			if sub.Done() != nil || record.Key.Bucket != volume.ID(t.plan.Before.Bucket) || !t.plan.contains(record.Key.Object) || cut.owns(record.Key.Object) {
 				return nil, client.ErrProtocol
 			}
 			records = append(records, record)
@@ -528,6 +535,9 @@ func (r *rangeManager) receiveSnapshot(m client.Message, actor client.ID, force 
 			snapshot.generation = 0
 		}
 		if schema == 3 {
+			r.mu.Lock()
+			t.checkCut = true
+			r.mu.Unlock()
 			return append([]byte{}, digest...), nil
 		}
 		var sum [32]byte
@@ -623,6 +633,14 @@ func (r *rangeManager) transferSnapshot(ctx context.Context, p rangePlan, final,
 		}
 	}()
 	id := p.id()
+	r.mu.Lock()
+	prior := r.txns[id].cut
+	r.mu.Unlock()
+	if prior != nil {
+		if err := r.sendCut(ctx, p, prior); err != nil {
+			return [32]byte{}, client.Proof{}, err
+		}
+	}
 	e := rangeMessage(peerRangeSnapshot, id)
 	e.Bool(final)
 	if final && !online && !p.ram() && p.Source != p.Target {
@@ -677,6 +695,7 @@ func (r *rangeManager) transferSnapshot(ctx context.Context, p rangePlan, final,
 	// A physical debit can require durable source READY before the
 	// destination is ready. Keep that transcript reproducible on retry.
 	priority := online && len(seeds) == 1 && p.Source != p.Target && !p.ram() && !p.ReplicaAdd && !p.ReplicaRelocate && !p.ReplicaRemove && !p.ReplicaPromote
+	keywise := false
 	if priority {
 		b, err := r.server.Bucket(volume.ID(p.Before.Bucket))
 		if err != nil {
@@ -684,6 +703,8 @@ func (r *rangeManager) transferSnapshot(ctx context.Context, p rangePlan, final,
 		}
 		limits := quotaPolicy(b.storageDescription()).Limits
 		priority = limits.Unlimited || limits.Accounting != "physical"
+		d := b.storageDescription()
+		keywise = limits.Unlimited && len(d.ClonePeers) == 0 && !r.server.requiresUserQuotaLogicalHandoff(d) && forceScopeContext(ctx) == nil
 	}
 	if priority {
 		for v, seed := range seeds {
@@ -697,6 +718,16 @@ func (r *rangeManager) transferSnapshot(ctx context.Context, p rangePlan, final,
 	}
 	digest := sha256.New()
 	var logicalUsed uint64
+	if prior != nil {
+		logicalUsed = prior.Used
+	}
+	if live != nil && keywise {
+		for v := range seeds {
+			if err := r.sendSnapshotReceipts(ctx, p, v, live, false, digest); err != nil {
+				return [32]byte{}, client.Proof{}, err
+			}
+		}
+	}
 	send := func(v *volume.Volume, key volume.Key, previous *uint64) error {
 		header, hash, err := r.sendObject(ctx, p, v, key, previous)
 		if err != nil {
@@ -723,13 +754,19 @@ func (r *rangeManager) transferSnapshot(ctx context.Context, p rangePlan, final,
 			logicalUsed += info.Length
 		}
 		if live != nil {
-			v.SentRangeObject(live.token, key.Object, info.Length)
+			v.SentRangeObject(&live.token, key.Object, info.Length)
 		}
 		return nil
 	}
 	for _, v := range r.sourceVolumes(p) {
 		ahead := make(map[volume.ObjectID]bool)
 		var after *volume.ObjectID
+		if prior != nil && !seeds[v].needed {
+			after = &prior.Through
+			for _, k := range prior.Ahead {
+				ahead[k] = true
+			}
+		}
 		for {
 			phase, storeID = "source object inventory", v.Identity().VolumeID
 			h, err := v.Open(false)
@@ -767,6 +804,10 @@ func (r *rangeManager) transferSnapshot(ctx context.Context, p rangePlan, final,
 					return [32]byte{}, client.Proof{}, err
 				}
 				if !p.contains(record.Key.Object) {
+					continue
+				}
+				if prior.owns(record.Key.Object) {
+					delete(ahead, record.Key.Object)
 					continue
 				}
 				// Interleave at most one urgent key per inventory item. A
@@ -816,9 +857,28 @@ func (r *rangeManager) transferSnapshot(ctx context.Context, p rangePlan, final,
 			}
 			last := records[len(records)-1].Key.Object
 			after = &last
+			if live != nil && keywise && len(records) == 128 && capacityErr == nil && v.AccountingRangeUnchanged(live.token) {
+				var sum [32]byte
+				copy(sum[:], digest.Sum(nil))
+				if _, err := r.snapshotEnd(ctx, p, sum, 0, 3); err != nil {
+					return sum, client.Proof{}, err
+				}
+				c := &keyCut{Through: last, Used: logicalUsed}
+				for k := range ahead {
+					if bytes.Compare(k[:], last[:]) > 0 {
+						c.Ahead = append(c.Ahead, k)
+					}
+				}
+				if err := r.releaseKeys(ctx, p, v, live, c); err != nil && !errors.Is(err, volume.ErrBusy) {
+					return sum, client.Proof{}, err
+				}
+			}
 		}
 	}
 	for _, v := range r.sourceVolumes(p) {
+		if live != nil && keywise {
+			continue
+		}
 		phase, storeID = "receipt transfer", v.Identity().VolumeID
 		if err := r.sendSnapshotReceipts(ctx, p, v, seeds[v], capacityErr != nil, digest); err != nil {
 			return [32]byte{}, client.Proof{}, err
@@ -943,6 +1003,29 @@ func (r *rangeManager) transferSnapshot(ctx context.Context, p rangePlan, final,
 			return sum, client.Proof{}, err
 		}
 		if online {
+			if keywise {
+				end, toEnd, _ := client.RangeEnd(p.Moving.Start, p.Moving.PrefixBits)
+				if toEnd {
+					end = client.ObjectID{}
+				}
+				for i := len(end) - 1; i >= 0; i-- {
+					end[i]--
+					if end[i] != 255 {
+						break
+					}
+				}
+				c := &keyCut{Through: volume.ObjectID(end), Used: logicalUsed}
+				r.mu.Lock()
+				done := r.txns[id].cut.owns(c.Through) && r.txns[id].cut.Through == c.Through
+				r.mu.Unlock()
+				if !done {
+					for v, seed := range seeds {
+						if err := r.releaseKeys(ctx, p, v, seed, c); err != nil {
+							return sum, client.Proof{}, err
+						}
+					}
+				}
+			}
 			phase = "source inventory validation"
 			if err := r.fenceSnapshot(id, seeds); err != nil {
 				return sum, client.Proof{}, err

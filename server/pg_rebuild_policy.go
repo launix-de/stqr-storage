@@ -72,9 +72,6 @@ func (r *rangeManager) movePGPolicyUpdate(ctx context.Context, p rangePlan) erro
 	committed := t.decision != nil
 	r.mu.Unlock()
 	if !committed {
-		if err := r.fence(p.id()); err != nil {
-			return err
-		}
 		_, members, _, err := r.server.pgForPlan(p)
 		if err != nil {
 			return err
@@ -83,6 +80,9 @@ func (r *rangeManager) movePGPolicyUpdate(ctx context.Context, p rangePlan) erro
 			if _, err = r.pgCall(ctx, node, peerPGPolicyUpdate, p.id()); err != nil {
 				return err
 			}
+		}
+		if err := r.fence(p.id()); err != nil {
+			return err
 		}
 		digest := replicaTopologyDigest(p, 0)
 		source, err := r.ready(p.id(), digest, true)
@@ -140,31 +140,4 @@ func (s *Server) applyPGPolicyUpdate(_ context.Context, body []byte, actor clien
 		return nil, ErrBucketForbidden
 	}
 	return nil, nil
-}
-
-func (r *rangeManager) policyFence(bucket volume.ID, object volume.ObjectID) bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.policyFenceLocked(bucket, object)
-}
-
-func (r *rangeManager) tryPolicyFence(bucket volume.ID, object volume.ObjectID) (bool, error) {
-	if !r.mu.TryLock() {
-		return false, &rangeSnapshotWait{manager: r}
-	}
-	defer r.mu.Unlock()
-	return r.policyFenceLocked(bucket, object), nil
-}
-
-func (r *rangeManager) policyFenceLocked(bucket volume.ID, object volume.ObjectID) bool {
-	for _, state := range r.pgStates {
-		if state.Active == nil || !state.Active.Started {
-			continue
-		}
-		p := mustDecodePGPlan(state.Active.Round.Plan)
-		if p.PolicyOnly && p.Before.Bucket == client.ID(bucket) && p.Source == r.node && p.contains(object) {
-			return true
-		}
-	}
-	return false
 }

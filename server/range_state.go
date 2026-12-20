@@ -45,6 +45,7 @@ const (
 	rangePGOffered
 	rangePGOfferRetired
 	rangePGRetired
+	rangeKeysReleased
 )
 
 type rangeCommit struct {
@@ -54,6 +55,7 @@ type rangeCommit struct {
 	Source, Target client.Proof
 }
 type rangeEvent struct {
+	Cut               *keyCut         `json:",omitempty"`
 	RetiredMembership uint64          `json:",omitempty"`
 	PGGroup           client.ID       `json:",omitempty"`
 	PG                *pgRebuildRound `json:",omitempty"`
@@ -69,6 +71,8 @@ type rangeEvent struct {
 	TargetDone        client.Proof
 }
 type rangeTxn struct {
+	cut                                                           *keyCut
+	checkCut                                                      bool
 	activated                                                     chan struct{} // lazy COMMIT notification for foreground requests
 	usageApplied                                                  bool          // RAM-only: this causal decision has reached the published usage cut.
 	sourceBoot, targetBoot                                        client.ID
@@ -137,6 +141,12 @@ func (s *Server) initRanges(dataDir string) error {
 		return err
 	}
 	r.journal = j
+	// A restart may fall between durable release on OLD and local delivery.
+	for _, t := range r.txns {
+		if r.active(t) && t.plan.Target == r.node && t.plan.Source != r.node && !t.plan.ram() && t.decision == nil {
+			t.checkCut = true
+		}
+	}
 	s.scopes = r
 	if !r.initialized {
 		if _, err := r.persist(rangeGenesis, rangeEvent{}); err != nil {
@@ -252,6 +262,11 @@ func (r *rangeManager) replay(record controlRecord) error {
 		return volume.ErrCorrupt
 	}
 	switch record.Kind {
+	case rangeKeysReleased:
+		if !event.Cut.advances(t) || (r.node != t.plan.Source && r.node != t.plan.Target) {
+			return volume.ErrCorrupt
+		}
+		t.cut = event.Cut
 	case rangeForcePromoted:
 		if event.Exclusion == nil || !validExclusionClaim(*event.Exclusion) || !hasControlNode(event.Exclusion.Required, r.node) || !hasControlNode(event.Exclusion.Exclusion.Nodes, t.plan.Source) || t.plan.Target != r.node || t.targetReady.RecordSequence == 0 || t.decision != nil || t.aborted || t.forceRetired || t.plan.ram() && t.targetBoot != event.Boot {
 			return volume.ErrCorrupt
@@ -266,7 +281,7 @@ func (r *rangeManager) replay(record controlRecord) error {
 		t.forceRetired = true
 		t.remaining = 0
 	case rangeForceCancelled:
-		if event.Exclusion == nil || !validExclusionClaim(*event.Exclusion) || !hasControlNode(event.Exclusion.Required, r.node) || t.decision != nil || t.aborted {
+		if t.cut != nil || event.Exclusion == nil || !validExclusionClaim(*event.Exclusion) || !hasControlNode(event.Exclusion.Required, r.node) || t.decision != nil || t.aborted {
 			return volume.ErrCorrupt
 		}
 		t.aborted = true
@@ -283,7 +298,7 @@ func (r *rangeManager) replay(record controlRecord) error {
 		t.aborted = true
 		t.remaining = 0
 	case rangeAborted:
-		if t.decision != nil || t.fenced || t.sourceReady.RecordSequence != 0 || t.targetReady.RecordSequence != 0 || t.aborted {
+		if t.cut != nil || t.decision != nil || t.fenced || t.sourceReady.RecordSequence != 0 || t.targetReady.RecordSequence != 0 || t.aborted {
 			return volume.ErrCorrupt
 		}
 		t.aborted = true
@@ -344,6 +359,7 @@ func (r *rangeManager) replay(record controlRecord) error {
 		}
 		copy := *event.Commit
 		t.decision = &copy
+		t.cut = nil
 		t.commitProof = record.Proof
 	case rangeTargetDone:
 		if t.plan.Target != r.node || t.decision == nil || t.targetDone.RecordSequence != 0 {
@@ -951,6 +967,11 @@ func (r *rangeManager) guard(bucket volume.ID, object volume.ObjectID) (func(), 
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for _, t := range active {
+		if t.plan.Source == r.node && t.decision == nil && t.cut.owns(object) {
+			release()
+			patch, _ := r.server.objectPatch(bucket, object)
+			return nil, &objectRedirect{patch: patch, temporary: true}
+		}
 		if t.plan.Source == r.node && (t.fenced || t.fencing) && !(t.plan.Target == r.node && t.decision != nil) {
 			release()
 			return nil, fail(503, "range is fenced for durable handoff")
@@ -963,6 +984,7 @@ func (r *rangeManager) guard(bucket volume.ID, object volume.ObjectID) (func(), 
 // A caller may wait only AFTER dropping its complete object/identity guard,
 // then plan and validate again. Subscriptions may also return the503 directly.
 type rangeSnapshotWait struct {
+	probe       *volume.ObjectID
 	incoming    *rangeTxn
 	manager     *rangeManager
 	transaction *rangeTxn
@@ -980,12 +1002,19 @@ func (w *rangeSnapshotWait) wait(ctx context.Context) error {
 		id := p.id()
 		e := rangeMessage(peerRangeState, id)
 		e.B[0] = 2
+		if w.probe != nil {
+			e.B[0] = 4
+			e.B = append(e.B, w.probe[:]...)
+		}
 		body, err := w.manager.call(ctx, p.Source, peerRangeState, e.B)
 		if err != nil {
 			return err
 		}
 		if len(body) == 0 {
 			return &objectRedirect{patch: p.Before, temporary: true}
+		}
+		if w.probe != nil {
+			return w.manager.receiveCut(id, p.Source, body)
 		}
 		c, err := decodeRangeCommit(body)
 		if err != nil || c.ID != id {
@@ -1063,6 +1092,11 @@ func (r *rangeManager) guardSnapshot(bucket volume.ID, object volume.ObjectID) (
 			return nil, &rangeSnapshotWait{transaction: t}
 		}
 		held = append(held, t)
+		if t.plan.Source == r.node && t.decision == nil && t.cut.owns(object) {
+			release()
+			patch, _ := r.server.objectPatch(bucket, object)
+			return nil, &objectRedirect{patch: patch, temporary: true}
+		}
 		if t.plan.Source == r.node && (t.fenced || t.fencing) && !(t.plan.Target == r.node && t.decision != nil) {
 			release()
 			// A live handoff has a completion signal. Drop the whole object
@@ -1097,6 +1131,12 @@ func (r *rangeManager) tryIncoming(bucket volume.ID, object volume.ObjectID) (bo
 	}
 	defer r.mu.Unlock()
 	t := r.incomingLocked(bucket, object)
+	if t != nil && t.cut.owns(object) {
+		return false, nil
+	}
+	if t != nil && t.checkCut && t.targetReady.RecordSequence == 0 {
+		return false, &rangeSnapshotWait{manager: r, incoming: t, probe: &object}
+	}
 	if t != nil && t.targetReady.RecordSequence != 0 {
 		if !t.plan.ram() {
 			return false, &rangeSnapshotWait{manager: r, incoming: t}
