@@ -17,19 +17,17 @@ import (
 // before journal I/O: the journal has independent native object stripes.
 // An uncertain journal outcome retains this immutable fence until recovery.
 type controlAdmission struct {
-	claim                      controlClaim
-	priorClaim                 controlClaim
-	priorExists, priorShutdown bool
-	credit                     *memorybudget.Credit
-	mask                       stripelock.Set
-	writes                     []stripelock.Index
+	claim  controlClaim
+	credit *memorybudget.Credit
+	mask   stripelock.Set
+	writes []stripelock.Index
 }
 
 // Account the decoded vectors and strings, not just wire length: a tiny
 // encoded tag still retains two Go string headers. No count-based admission
 // ceiling is introduced; the shared node byte budget is the bound.
 func controlClaimMemory(c controlClaim) uint64 {
-	n := uint64(unsafe.Sizeof(controlAdmission{})) + uint64(len(c.Required)+len(c.FrozenBuckets)+len(c.Base.Membership.Excluded))*16
+	n := uint64(unsafe.Sizeof(controlAdmission{})) + uint64(len(c.Required)+len(c.Placement)+len(c.FrozenBuckets)+len(c.Base.Membership.Excluded))*16
 	n += uint64(len(c.Base.Membership.Members)) * uint64(unsafe.Sizeof(client.Member{}))
 	for _, m := range c.Base.Membership.Members {
 		n += uint64(len(m.Addresses))*uint64(unsafe.Sizeof("")) + uint64(len(m.Tags))*uint64(unsafe.Sizeof(client.MemberTag{}))
@@ -89,23 +87,22 @@ func (s *Server) controlQuotaClaimWrites(claim controlClaim, bucket client.ID) b
 	}
 	return false
 }
-func (s *Server) controlSlotWrites(slot *controlSlot, bucket client.ID) bool {
-	return slot != nil && (s.controlClaimWrites(slot.Claim, bucket) || slot.Proposal != nil && slot.Proposal.Kind == controlShutdown)
-}
 
-// With an active Reserve fence the old slot scope is snapshotted immutably.
-// Do not take ledger.mu in this case: it can be held by blocked journal I/O,
-// which must not stop unrelated buckets from progressing.
-func (r *controlRuntime) admissionWrites(bucket client.ID) (bool, bool) {
-	reserve := r.admission.Load()
-	for _, f := range []*controlAdmission{reserve, r.followup.Load()} {
-		if f != nil && (r.server.controlClaimWrites(f.claim, bucket) || f == reserve && f.priorExists && (r.server.controlClaimWrites(f.priorClaim, bucket) || f.priorShutdown)) {
-			return true, true
+// Reserve publishes admission before journal I/O, and replay publishes
+// the durable scope before admission is dropped. Check in that order so
+// foreground operations never queue behind journal writes.
+func (s *Server) controlBusy(bucket client.ID, blocks func(controlClaim, client.ID) bool) bool {
+	r := s.control
+	if r == nil {
+		return false
+	}
+	for _, f := range []*controlAdmission{r.admission.Load(), r.followup.Load()} {
+		if f != nil && blocks(f.claim, bucket) {
+			return true
 		}
 	}
-	// Only Reserve's immutable old-slot snapshot permits skipping ledger.mu.
-	// A retained follow-up may outlive unrelated later control transitions.
-	return false, reserve != nil
+	a := r.ledger.activity.Load()
+	return a != nil && blocks(a.writes, bucket)
 }
 
 // prepareFollowupAdmission is called before the system identity cut. The
@@ -225,15 +222,7 @@ func (r *controlRuntime) reserveAdmission(claim controlClaim, wire []byte) error
 			credit.Release()
 			return err
 		}
-		r.ledger.mu.Lock()
-		prior := r.ledger.slot
 		f = &controlAdmission{claim: owned, credit: credit}
-		if prior != nil {
-			f.priorExists = true
-			f.priorClaim = prior.Claim
-			f.priorShutdown = prior.Proposal != nil && prior.Proposal.Kind == controlShutdown
-		}
-		r.ledger.mu.Unlock()
 	}
 	mask, err := s.controlAdmissionMask(claim)
 	if err != nil {

@@ -124,31 +124,21 @@ func (r *rangeManager) moveSerial(ctx context.Context, p rangePlan) (retErr erro
 		return err
 	}
 	if !committed && !ramHandled {
-		stage = "bulk copy"
-		if !fenced {
-			if _, _, err := r.sendSnapshot(ctx, p, false); err != nil {
-				if statusOf(err) == 507 {
-					return r.cancelBeforeFence(ctx, p, err)
-				}
-				return err
-			}
-		}
-		// Validate the observed prefix at cutover. Replica relocation
-		// additionally transfers abort history before the snapshot.
-		online := !fenced && !p.ReplicaRelocate && (p.Source == p.Target || len(r.sourceVolumes(p)) > 0)
+		// The target checkpoints this same import before the source validates
+		// its observation. Physical credit checks never require a second copy.
+		online := !fenced && (p.Source == p.Target || len(r.sourceVolumes(p)) > 0)
 		if !online {
 			stage = "source fence"
 			if err := r.fence(id); err != nil {
 				return err
 			}
 		}
-		stage = "abort history"
-		if err := r.sendReplicaAbortHistory(ctx, p); err != nil {
-			return err
-		}
 		stage = "final snapshot"
 		digest, target, err := r.transferSnapshot(ctx, p, true, online)
 		if err != nil {
+			if statusOf(err) == 507 {
+				return r.cancelBeforeFence(ctx, p, err)
+			}
 			return err
 		}
 		if target.Node != p.Target {

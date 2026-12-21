@@ -330,10 +330,8 @@ func (b *Bucket) prepareReplicated(ctx context.Context, v *volume.Volume, key vo
 	if errors.As(err, &quotaFull) && quotaFull.Waiting {
 		return result, fail(503, "waiting for physical replica growth credits")
 	}
-	var required *volume.StripeRequirementsError
-	if errors.Is(err, volume.ErrBusy) && !errors.As(err, &required) {
-		err = fail(503, "an earlier replica transaction is still pending")
-	}
+	// Keep typed admission errors intact for the caller's pre-publication
+	// retry. An unresolved replica conflict already maps to 503 at the wire.
 	return result, err
 }
 

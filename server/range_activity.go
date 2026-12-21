@@ -10,6 +10,7 @@ import (
 // Immutable telemetry avoids taking the range lock under CollectStats' node
 // lock. It describes durable participant state, not a speculative election.
 type rangeActivity struct {
+	keys        map[volume.ID][]*rangeTxn
 	Accounting  []volume.AccountingRange
 	Active      uint64
 	Coordinator client.ID
@@ -33,6 +34,13 @@ func (r *rangeManager) publishActivityLocked() {
 			continue
 		}
 		status.Accounting = append(status.Accounting, volume.AccountingRange{Bucket: volume.ID(txn.plan.Before.Bucket), Start: volume.ObjectID(txn.plan.Moving.Start), PrefixBits: txn.plan.Moving.PrefixBits})
+		if txn.decision == nil && txn.plan.Source != txn.plan.Target {
+			if status.keys == nil {
+				status.keys = make(map[volume.ID][]*rangeTxn)
+			}
+			b := volume.ID(txn.plan.Before.Bucket)
+			status.keys[b] = append(status.keys[b], txn)
+		}
 		status.Active++
 		if status.Active != 1 {
 			continue

@@ -106,12 +106,18 @@ func TestCatchupWritesOnlyChangedPages(t *testing.T) {
 	if _, err = r.call(ctx, plan.Target, peerRangeReserve, mustRangeWire(plan)); err != nil {
 		t.Fatal(err)
 	}
+	firstRead := testStorageReadBytes(src.IOStats())
 	if _, _, err = r.sendSnapshot(ctx, plan, false); err != nil {
 		t.Fatal(err)
 	}
+	firstRead = testStorageReadBytes(src.IOStats()) - firstRead
+	t.Logf("initial 1 MiB transfer read %d bytes", firstRead)
+	if firstRead > 1536<<10 {
+		t.Fatal("initial copy walked the payload twice")
+	}
 	for _, read := range []bool{false, true} {
 		var redirect *objectRedirect
-		if e := target.node.checkObjectOwner(b.ID(), oid, read); !errors.As(e, &redirect) || redirect.patch.Entries[0].Locations[0].Node != plan.Source {
+		if e := target.node.checkObjectOwner(b.ID(), oid, read); !errors.As(e, &redirect) || redirect.status() != 302 || redirect.patch.Entries[0].Locations[0].Node != plan.Source {
 			t.Fatalf("incoming target read=%v should redirect to source: %v", read, e)
 		}
 	}
@@ -161,7 +167,7 @@ func TestCatchupWritesOnlyChangedPages(t *testing.T) {
 	if e != nil || !bytes.Equal(got, expected) {
 		t.Fatal("delta lost bytes", info, e)
 	}
-	if written > 128<<10 {
+	if read > 1536<<10 || written > 128<<10 {
 		t.Fatalf("2-byte update after bulk copy caused full catch-up: source reads=%d bytes, target writes=%d bytes", read, written)
 	}
 }

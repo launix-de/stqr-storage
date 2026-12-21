@@ -54,6 +54,7 @@ type controlBase struct {
 type controlClaim struct {
 	GlobalBarrier bool `json:",omitempty"`
 	FrozenBuckets []client.ID
+	Placement     []client.ID       `json:",omitempty"`
 	Exclusion     *controlExclusion `json:",omitempty"`
 	Round         client.RoundID
 	Base          controlBase
@@ -189,7 +190,7 @@ func equalControlBase(a, b controlBase) bool {
 }
 
 func equalControlClaim(a, b controlClaim) bool {
-	return a.GlobalBarrier == b.GlobalBarrier && a.Round == b.Round && equalControlBase(a.Base, b.Base) && reflect.DeepEqual(a.Required, b.Required) && reflect.DeepEqual(a.FrozenBuckets, b.FrozenBuckets) && reflect.DeepEqual(a.Exclusion, b.Exclusion)
+	return reflect.DeepEqual(a.Placement, b.Placement) && a.GlobalBarrier == b.GlobalBarrier && a.Round == b.Round && equalControlBase(a.Base, b.Base) && reflect.DeepEqual(a.Required, b.Required) && reflect.DeepEqual(a.FrozenBuckets, b.FrozenBuckets) && reflect.DeepEqual(a.Exclusion, b.Exclusion)
 }
 
 func equalControlProposal(a, b controlProposal) bool {
@@ -226,6 +227,13 @@ func (p controlProposal) decision() (client.Decision, error) {
 			return client.Decision{}, err
 		}
 		e.Blob(wire)
+	}
+	if len(claim.Placement) > 0 {
+		e.Text("placement changes v1")
+		e.V(uint64(len(claim.Placement)))
+		for _, id := range claim.Placement {
+			e.ID(id)
+		}
 	}
 	if len(claim.FrozenBuckets) > 0 {
 		e.Text("bucket mutation fences v1")
@@ -300,12 +308,17 @@ func (l *controlLedger) checkClaimShape(c controlClaim) bool {
 			}
 		}
 	}
-	if len(c.FrozenBuckets) > client.MaxMessage/16 {
+	if len(c.Placement) > 0 && (c.GlobalBarrier || c.Exclusion != nil) {
 		return false
 	}
-	for i, id := range c.FrozenBuckets {
-		if id == (client.ID{}) || id == client.ID(systemBucket) || i > 0 && bytes.Compare(c.FrozenBuckets[i-1][:], id[:]) >= 0 {
+	for _, ids := range [][]client.ID{c.FrozenBuckets, c.Placement} {
+		if len(ids) > client.MaxMessage/16 {
 			return false
+		}
+		for i, id := range ids {
+			if id == (client.ID{}) || id == client.ID(systemBucket) || i > 0 && bytes.Compare(ids[i-1][:], id[:]) >= 0 {
+				return false
+			}
 		}
 	}
 	return true
@@ -497,15 +510,15 @@ func (l *controlLedger) releasedProof(decision client.Decision) (client.Proof, e
 }
 
 func (l *controlLedger) beginRequest(kind uint16, required []client.ID, frozen ...client.ID) (controlClaim, error) {
-	return l.beginRequestWithExclusion(kind, required, nil, frozen...)
+	return l.beginRequestWithExclusion(kind, required, nil, nil, frozen...)
 }
-func (l *controlLedger) beginRequestWithExclusion(kind uint16, required []client.ID, exclusion *controlExclusion, frozen ...client.ID) (controlClaim, error) {
+func (l *controlLedger) beginRequestWithExclusion(kind uint16, required []client.ID, exclusion *controlExclusion, placement []client.ID, frozen ...client.ID) (controlClaim, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.request != nil && (exclusion == nil || !l.canSuspendRequest()) || l.attempt == ^uint64(0) || l.current.Membership.Epoch == 0 || !hasControlNode(membershipIDs(l.current.Membership), l.node) {
 		return controlClaim{}, errControlConflict
 	}
-	claim := controlClaim{GlobalBarrier: kind == controlMembership || kind == controlShutdown, Round: client.RoundID{Membership: l.current.Membership.Epoch, Generation: l.current.Generation, Initiator: l.node, Attempt: l.attempt + 1}, Base: cloneControlBase(l.current), Required: append([]client.ID{}, required...), Exclusion: exclusion, FrozenBuckets: append([]client.ID(nil), frozen...)}
+	claim := controlClaim{Placement: append([]client.ID(nil), placement...), GlobalBarrier: kind == controlMembership || kind == controlShutdown, Round: client.RoundID{Membership: l.current.Membership.Epoch, Generation: l.current.Generation, Initiator: l.node, Attempt: l.attempt + 1}, Base: cloneControlBase(l.current), Required: append([]client.ID{}, required...), Exclusion: exclusion, FrozenBuckets: append([]client.ID(nil), frozen...)}
 	if !l.checkClaim(claim) || !validControlKind(kind, claim) {
 		return controlClaim{}, errControlConflict
 	}

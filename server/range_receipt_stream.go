@@ -8,13 +8,12 @@ import (
 	"github.com/launix-de/stqr-storage/volume"
 )
 
-// The bulk pass is provisional; source-range writes are fenced before the
-// final pass (range_move.go). Each final relevant receipt is immutable while
-// this cursor advances. Unrelated buckets may still change the shared index;
-// ascending request-ID cursors do not require holding native locks over RPCs.
-// A changed provisional inventory is reconciled by the existing final pass.
-// This is an explicit continuable migration scan, never placement estimation.
+// Transfer replay receipts before releasing any keys. A concurrent receipt
+// publication invalidates the observation. Recovery skips released keys.
 func (r *rangeManager) sendSnapshotReceipts(ctx context.Context, p rangePlan, v *volume.Volume, seed *rangeAccountingSeed, learnOnly bool, digest io.Writer) error {
+	r.mu.Lock()
+	cut := r.txns[p.id()].cut
+	r.mu.Unlock()
 	pool := r.server.memoryBudgetPool()
 	_, limit := pool.Usage()
 	const capacity = 64 * rangeReceiptBytes
@@ -76,7 +75,7 @@ func (r *rangeManager) sendSnapshotReceipts(ctx context.Context, p rangePlan, v 
 		}
 		if !learnOnly {
 			for _, record := range records {
-				if record.Key.Bucket != volume.ID(p.Before.Bucket) || !p.contains(record.Key.Object) {
+				if record.Key.Bucket != volume.ID(p.Before.Bucket) || !p.contains(record.Key.Object) || cut.owns(record.Key.Object) {
 					continue
 				}
 				owner, err := r.snapshotReceiptOwner(p, record)

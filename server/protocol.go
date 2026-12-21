@@ -346,15 +346,6 @@ func (s *Server) dispatchAs(m client.Message, ws *wsSession, p principal) ([]byt
 			}
 			return s.bufferedResponse(ctx, ws, 200, result, "")
 		}
-		if m.Opcode == peerFrozenBucketUsage {
-			actor, _ := parseID(p.User.ID)
-			result, err := s.frozenBucketUsage(m.Body, client.ID(actor))
-			if err != nil {
-				status := statusOf(err)
-				return s.bufferedResponse(ctx, ws, status, nil, err.Error())
-			}
-			return s.bufferedResponse(ctx, ws, 200, result, "")
-		}
 		if m.Opcode == peerNodeLeave {
 			actor, _ := parseID(p.User.ID)
 			result, err := s.receiveNodeLeave(m, client.ID(actor))
@@ -524,6 +515,18 @@ func (s *Server) dispatchAs(m client.Message, ws *wsSession, p principal) ([]byt
 			status := statusOf(err)
 			return s.bufferedResponse(ctx, ws, status, nil, err.Error())
 		}
+		if next := s.nextOwner(m.Body); next != nil {
+			if err := s.retainBufferedReply(ctx, ws, 2*uint64(len(result))+512); err != nil {
+				return client.ResponseBody(503, nil, err.Error()), 503
+			}
+			h, e := client.Encoder{}, client.Encoder{}
+			h.V(1)
+			h.V(client.NextOwnerHeader)
+			h.Blob(next)
+			e.V(200)
+			e.Blob(h.B)
+			return append(e.B, result...), 200
+		}
 		return s.bufferedResponse(ctx, ws, 200, result, "")
 	}
 	if m.Opcode == client.BucketInfoGet {
@@ -611,7 +614,7 @@ func (s *Server) dispatchAs(m client.Message, ws *wsSession, p principal) ([]byt
 		if err != nil {
 			var redirect *objectRedirect
 			if errors.As(err, &redirect) {
-				return redirectResponse(redirect.patch), 301
+				return redirect.response(), redirect.status()
 			}
 			status = objectStatus(err)
 			return s.bufferedResponse(ctx, ws, status, nil, err.Error())
@@ -637,7 +640,7 @@ func (s *Server) dispatchAs(m client.Message, ws *wsSession, p principal) ([]byt
 			status = objectStatus(err)
 			var redirect *objectRedirect
 			if errors.As(err, &redirect) {
-				return redirectResponse(redirect.patch), 301
+				return redirect.response(), redirect.status()
 			}
 			return s.bufferedResponse(ctx, ws, status, nil, err.Error())
 		}

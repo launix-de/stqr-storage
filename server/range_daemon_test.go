@@ -127,12 +127,24 @@ func checkDaemonRangeHandoff(t *testing.T, source, target *daemonTestNode, bucke
 	if _, _, err := r.sendSnapshot(ctx, p, false); err != nil {
 		t.Fatal("bulk snapshot", err)
 	}
+	// A fresh client learns both endpoints after the import. The target's
+	// staged copy must remain invisible even after CURRENT accepts a write.
+	admin := source.node.cfg.Auth.BootstrapAdmin
+	reader, err := client.Dial(ctx, target.node.cfg.Node.Advertise, admin.Username, admin.Password, client.ID(bucket), "fs")
+	if err != nil {
+		t.Fatal(err)
+	}
 	appendID := client.NewRequestID()
 	length := uint64(len(payload))
 	delta := []byte("final delta")
 	first, err := objects.Append(ctx, object, delta, client.AppendOptions{RequestID: appendID, ExpectedLength: &length})
 	if err != nil {
 		t.Fatal("write during bulk copy", err)
+	}
+	got, _, err := reader.Get(ctx, object)
+	reader.Close()
+	if err != nil || !bytes.Equal(got, append(payload, delta...)) {
+		t.Fatalf("read during migration returned %d bytes: %v", len(got), err)
 	}
 	// Reopen the target with a live staged transfer. Canonical bytes, indexed
 	// copy memos and its own remaining physical reservation must reconstruct
@@ -198,8 +210,7 @@ func checkDaemonRangeHandoff(t *testing.T, source, target *daemonTestNode, bucke
 	// the owner of the unaffected half is still deliberately offline.
 	source.close()
 	target = restartDaemonTestNode(t, target)
-	admin := source.node.cfg.Auth.BootstrapAdmin
-	reader, err := client.Dial(ctx, target.node.cfg.Node.Advertise, admin.Username, admin.Password, client.BucketID(bucket), "fs")
+	reader, err = client.Dial(ctx, target.node.cfg.Node.Advertise, admin.Username, admin.Password, client.BucketID(bucket), "fs")
 	if err != nil {
 		t.Fatal(err)
 	}

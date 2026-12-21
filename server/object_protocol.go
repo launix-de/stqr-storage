@@ -20,7 +20,7 @@ func objectStatus(err error) int {
 	}
 	var redirect *objectRedirect
 	if errors.As(err, &redirect) {
-		return 301
+		return redirect.status()
 	}
 	if errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT) {
 		return 507

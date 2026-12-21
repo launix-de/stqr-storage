@@ -438,6 +438,8 @@ func (c *Client) do(ctx context.Context, opcode uint16, body []byte, id RequestI
 	}
 	m := Message{Kind: Request, Opcode: opcode, ID: id, Body: body}
 	backoff := 100 * time.Millisecond
+	routes := &c.routes
+	redirects, temporary := 0, 0
 	var lastServerResponse string
 	deadlineError := func() error {
 		err := ctx.Err()
@@ -454,7 +456,8 @@ func (c *Client) do(ctx context.Context, opcode uint16, body []byte, id RequestI
 			e = c.ensureRoute(ctx, m)
 		}
 		if e == nil {
-			endpoint, node, routeErr := c.routeMessage(&m)
+			endpoint, node, routeErr := c.routeVia(&m, routes)
+			routes = &c.routes
 			routeNode = node
 			if routeErr != nil {
 				return wireReply{}, routeErr
@@ -501,8 +504,18 @@ func (c *Client) do(ctx context.Context, opcode uint16, body []byte, id RequestI
 			}
 			var status *StatusError
 			if errors.As(e, &status) && (status.Status == 301 || status.Status == 302) {
-				if err := c.learnRedirect(m, status); err != nil {
-					return wireReply{}, err
+				redirects++
+				if status.Status == 301 {
+					temporary = 0
+				} else {
+					temporary++
+				}
+				if redirects > 16 || temporary > 2 || mutation && temporary > 1 {
+					return wireReply{}, &StatusError{Status: 503, RequestID: id, Message: "owner routing did not converge"}
+				}
+				routes, e = c.learnRedirect(m, status)
+				if e != nil {
+					return wireReply{}, e
 				}
 				continue
 			}

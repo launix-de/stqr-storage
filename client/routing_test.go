@@ -114,3 +114,57 @@ func TestPausedOwnerSubscriptionDoesNotAttachToReadReplica(t *testing.T) {
 		t.Fatal("uncached read did not reach available replica", endpoint, node, err)
 	}
 }
+
+func TestTemporaryRedirectLeavesRangeIntact(t *testing.T) {
+	p := testMapPatch()
+	c := &Client{bucket: p.Bucket}
+	if _, err := c.routes.Apply(p); err != nil {
+		t.Fatal(err)
+	}
+	p.Entries[0].Locations[0].Node = ID{3}
+	p.Addresses = []NodeAddress{{Node: ID{3}, Addresses: []string{"http://next:7419"}}}
+	wire, err := p.MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := Message{Opcode: 0x0106, Body: make([]byte, 80)}
+	copy(m.Body, p.Bucket[:])
+	retry, err := c.learnRedirect(m, &StatusError{Status: 302, Headers: map[uint64][]byte{2: wire}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, node, err := c.routeVia(&m, retry); err != nil || node != (ID{3}) {
+		t.Fatal("temporary target", node, err)
+	}
+	for _, m.Body[16] = range []byte{0, 1} {
+		if _, node, err := c.routeMessage(&m); err != nil || node != (ID{2}) {
+			t.Fatal("temporary redirect changed cached range", node, err)
+		}
+	}
+}
+
+func TestMovingPrefixUsesNextForReadsOnly(t *testing.T) {
+	p := testMapPatch()
+	p.Addresses = append(p.Addresses, NodeAddress{Node: ID{3}, Addresses: []string{"http://next:7419"}})
+	c := &Client{bucket: p.Bucket}
+	hint := Encoder{}
+	hint.ID(ID{3})
+	hint.B = append(hint.B, make([]byte, 32)...)
+	hint.U16(1)
+	if _, err := c.routes.apply(p, hint.B); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		op        uint16
+		key, want byte
+	}{
+		{objectGet, 0, 3}, {objectGet, 128, 2}, {0x102, 0, 2}, {0x106, 0, 2},
+	} {
+		m := Message{Opcode: tc.op, Body: make([]byte, 80)}
+		copy(m.Body, p.Bucket[:])
+		m.Body[16] = tc.key
+		if _, node, err := c.routeMessage(&m); err != nil || node != (ID{tc.want}) {
+			t.Fatalf("opcode %x key %x routed to %v: %v", tc.op, tc.key, node, err)
+		}
+	}
+}

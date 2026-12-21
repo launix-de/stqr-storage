@@ -720,7 +720,7 @@ func TestUserQuotaUnrelatedMetadataPreservesColdAllocationWithoutCheckpoint(t *t
 	if s.userQuotaImageNeedsCheckpoint(view, accountImage, descriptions) {
 		t.Fatal("cold RAM scalar expanded unrelated metadata into a checkpoint")
 	}
-	// Real administrative claims conservatively freeze all finite user domains.
+	// A recovered older claim may include unrelated finite user domains.
 	// With no changed authority/allocation input, even that freeze must preserve
 	// the prior epoch and every node's grant/range watermark without a peer RPC.
 	claim := controlClaim{FrozenBuckets: []client.ID{domain}, Required: membershipIDs(view.manifest.Membership)}
@@ -823,5 +823,28 @@ func TestUserQuotaMemberComparisonFollowsReadAncestors(t *testing.T) {
 	malformed[1].ClonePeers[0].Link = client.NewRequestID().String()
 	if userDomainMembersEqual(base, malformed, owner) {
 		t.Fatal("unproved malformed graph accepted")
+	}
+}
+
+func TestUnrelatedControlRoundAllowsQuotaWrites(t *testing.T) {
+	n := startDaemonTestNode(t, filepath.Join(t.TempDir(), "writer.yaml"), nil, false)
+	s := n.node
+	addReplicaDataVolume(t, s, "writer", "hdd", 16<<20)
+	actor := prefixTestUser(t, s, "writer", 100)
+	owned := prefixCreate(t, s, actor, "writer-data")
+	source, _ := createProtocolBucket(t, s, "unrelated-source")
+	ctx := context.Background()
+	stop := errors.New("end test round")
+	c := s.controller
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	_, _, err := c.change(ctx, nil, func() (*adminDraft, error) {
+		if _, err := owned.Put(ctx, actor, volume.ObjectID{1}, []byte("charged"), parallelOpts()); err != nil {
+			return nil, err
+		}
+		return nil, stop
+	}, client.ID(source.ID()))
+	if !errors.Is(err, stop) {
+		t.Fatalf("write during unrelated round: %v", err)
 	}
 }

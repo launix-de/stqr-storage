@@ -34,8 +34,6 @@ func (s *Server) clusterBucketCopy(ctx context.Context, m client.Message, p prin
 		envelope.Blob(m.Body)
 		return (peerControlParticipants{runtime: s.control}).call(ctx, ids[0], peerBucketCopy, envelope.B)
 	}
-	s.copyCoordinator.Lock()
-	defer s.copyCoordinator.Unlock()
 	defer func() {
 		var native *client.StatusError
 		if errors.As(err, &native) {
@@ -64,7 +62,7 @@ func (s *Server) clusterBucketCopy(ctx context.Context, m client.Message, p prin
 		return nil, e
 	}
 	receipt.Running = true
-	if e = s.saveClusterCopyReceipt(ctx, id, receipt); e != nil {
+	if e = s.saveClusterCopyReceipt(ctx, id, receipt, m, p); e != nil {
 		return nil, e
 	}
 	count := uint64(0)
@@ -74,7 +72,7 @@ func (s *Server) clusterBucketCopy(ctx context.Context, m client.Message, p prin
 		if err != nil {
 			receipt.Status = 500
 		}
-		err = errors.Join(err, s.saveClusterCopyReceipt(ctx, id, receipt))
+		err = errors.Join(err, s.saveClusterCopyReceipt(ctx, id, receipt, m, p))
 	}()
 	actor := p
 	actor.frontendPermission = BucketDelete
@@ -137,7 +135,7 @@ func (s *Server) receiveBucketCopy(ctx context.Context, body []byte, actor clien
 	}
 	return s.executeBucketCopy(ctx, client.Message{Kind: client.Request, Opcode: request.Opcode, ID: request.Operation, Body: request.Body}, identity)
 }
-func (s *Server) saveClusterCopyReceipt(ctx context.Context, destination volume.ID, receipt BucketReceipt) error {
+func (s *Server) saveClusterCopyReceipt(ctx context.Context, destination volume.ID, receipt BucketReceipt, m client.Message, p principal) error {
 	c := s.controller
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -152,22 +150,33 @@ func (s *Server) saveClusterCopyReceipt(ctx context.Context, destination volume.
 			return nil, e
 		}
 		draft := &adminDraft{server: preview, status: 200}
+		// Compare against the actual predecessor of this control image.
+		// Two CLEAR requests can both miss the initial receipt lookup, but
+		// only the first may publish a running receipt and start deleting.
+		prior, previous, e := preview.bucketReceipt(p, m)
+		if e != nil {
+			draft.close()
+			return nil, e
+		}
+		if receipt.Running && previous != nil || !receipt.Running && (previous == nil || !prior.Running || previous.ID() != destination) {
+			draft.close()
+			return nil, fail(409, "clear receipt changed")
+		}
 		b, e := preview.Bucket(destination)
 		if e != nil {
 			draft.close()
 			return nil, e
 		}
 		desc := b.Describe()
-		found := false
-		for i, r := range desc.Receipts {
-			if r.ID == receipt.ID {
-				desc.Receipts[i] = receipt
-				found = true
-				break
-			}
-		}
-		if !found {
+		if receipt.Running {
 			desc.Receipts = append(desc.Receipts, receipt)
+		} else {
+			for i := range desc.Receipts {
+				if desc.Receipts[i].ID == receipt.ID {
+					desc.Receipts[i] = receipt
+					break
+				}
+			}
 		}
 		if _, e = preview.buckets.Save(desc, desc.Revision); e != nil {
 			draft.close()

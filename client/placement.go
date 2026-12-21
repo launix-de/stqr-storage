@@ -9,6 +9,7 @@ import (
 	"unicode/utf8"
 )
 
+const NextOwnerHeader uint64 = 50
 const MapGetMessage uint16 = 0x010b
 const MapPatchMessage uint16 = 0x000c
 
@@ -282,7 +283,14 @@ type mapSegment struct {
 	begin, end ObjectID
 	toEnd      bool
 	patch      MapPatch
+	next       *nextOwner
 }
+type nextOwner struct {
+	node       ID
+	begin, end ObjectID
+	toEnd      bool
+}
+
 type PartialMap struct {
 	mu         sync.RWMutex
 	membership uint64
@@ -299,6 +307,7 @@ func (m *PartialMap) ForgetNode(node ID, membership uint64) {
 		for _, segment := range segments {
 			remove := false
 			if segment.patch.Membership <= membership {
+				remove = segment.next != nil && segment.next.node == node
 				for _, location := range segment.patch.Entries[0].Locations {
 					if location.Role == 0 && location.Node == node {
 						remove = true
@@ -319,11 +328,8 @@ func (m *PartialMap) ForgetObject(bucket ID, object ObjectID) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	segments := m.segments[bucket]
-	for i, segment := range segments {
-		if compareObject(object, segment.begin) >= 0 && beforeEnd(object, segment.end, segment.toEnd) {
-			m.segments[bucket] = append(segments[:i], segments[i+1:]...)
-			return
-		}
+	if i := m.segmentIndex(bucket, object); i >= 0 {
+		m.segments[bucket] = append(segments[:i], segments[i+1:]...)
 	}
 }
 
@@ -335,7 +341,7 @@ func learnedSegments(p MapPatch) []mapSegment {
 		end, toEnd, _ := RangeEnd(entry.Start, entry.PrefixBits)
 		piece := p
 		piece.Entries = []RangeEntry{entry}
-		out = append(out, mapSegment{entry.Start, end, toEnd, piece})
+		out = append(out, mapSegment{entry.Start, end, toEnd, piece, nil})
 	}
 	return out
 }
@@ -428,6 +434,10 @@ func mergeLearnedSegments(old, incoming []mapSegment) ([]mapSegment, bool, bool)
 	return next, accepted, conflict
 }
 func (m *PartialMap) Apply(p MapPatch) (bool, error) {
+	return m.apply(p, nil)
+}
+
+func (m *PartialMap) apply(p MapPatch, hint []byte) (bool, error) {
 	if err := p.Validate(); err != nil {
 		return false, err
 	}
@@ -441,6 +451,20 @@ func (m *PartialMap) Apply(p MapPatch) (bool, error) {
 		return false, err
 	}
 	incoming := learnedSegments(p)
+	if len(hint) != 0 {
+		d := Decoder{B: hint}
+		n := &nextOwner{node: d.ID()}
+		copy(n.begin[:], d.Take(32))
+		n.end, n.toEnd, err = RangeEnd(n.begin, d.U16())
+		if d.Done() != nil || err != nil || len(incoming) != 1 || compareObject(n.begin, p.Begin) < 0 || !p.ToEnd && (n.toEnd || compareObject(n.end, p.End) > 0) {
+			return false, ErrProtocol
+		}
+		for _, address := range p.Addresses {
+			if address.Node == n.node {
+				incoming[0].next = n
+			}
+		}
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if p.Membership < m.membership {
@@ -461,20 +485,39 @@ func (m *PartialMap) Apply(p MapPatch) (bool, error) {
 	return accepted, nil
 }
 func (m *PartialMap) Lookup(bucket ID, object ObjectID) (RangeEntry, uint64, uint64, []string, bool) {
+	return m.lookup(bucket, object, false)
+}
+
+func (m *PartialMap) known(bucket ID, object ObjectID) bool {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	return m.segmentIndex(bucket, object) >= 0
+}
+
+// Caller holds m.mu.
+func (m *PartialMap) segmentIndex(bucket ID, object ObjectID) int {
 	segments := m.segments[bucket]
 	i := sort.Search(len(segments), func(i int) bool { return compareObject(segments[i].begin, object) > 0 }) - 1
 	if i < 0 || !beforeEnd(object, segments[i].end, segments[i].toEnd) {
+		return -1
+	}
+	return i
+}
+
+func (m *PartialMap) lookup(bucket ID, object ObjectID, read bool) (RangeEntry, uint64, uint64, []string, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	i := m.segmentIndex(bucket, object)
+	if i < 0 {
 		return RangeEntry{}, 0, 0, nil, false
 	}
-	p := segments[i].patch
-	j := sort.Search(len(p.Entries), func(i int) bool { return compareObject(p.Entries[i].Start, object) > 0 }) - 1
-	if j < 0 {
-		return RangeEntry{}, 0, 0, nil, false
-	}
-	entry := p.Entries[j]
+	segment := &m.segments[bucket][i]
+	p := segment.patch
+	entry := p.Entries[0] // learnedSegments stores one entry per interval.
 	entry.Locations = append([]Location(nil), entry.Locations...)
+	if n := segment.next; read && n != nil && compareObject(object, n.begin) >= 0 && beforeEnd(object, n.end, n.toEnd) {
+		entry.Locations = []Location{{Node: n.node}}
+	}
 	var addresses []string
 	for _, loc := range entry.Locations {
 		if loc.Role != 0 && loc.Role != 1 {

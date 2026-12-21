@@ -64,7 +64,7 @@ int policy_send(struct stqr_socket *socket,const void *data,size_t size) {
     }
     assert(kind==1);
     int redirected=socket->redirect && op==0x118;
-    number(&message,1,1);number(&message,2,1);number(&message,op,2);put(&message,id,16);int response_status=redirected?301:(op==0x119 && socket->through_status?socket->through_status:200);
+    number(&message,1,1);number(&message,2,1);number(&message,op,2);put(&message,id,16);int response_status=redirected?(socket->redirect==2?302:301):(op==0x119 && socket->through_status?socket->through_status:200);
     if(op==0x122) {
         if(socket->calls[op]==1)memcpy(socket->fence_id,id,16);else if(memcmp(socket->fence_id,id,16))socket->fence_id_changed=1;
         if(socket->fence_status || socket->fence_failures){response_status=socket->fence_status?socket->fence_status:503;if(socket->fence_failures)socket->fence_failures--;}
@@ -289,7 +289,7 @@ static void redirected_result_precedes_fence(void) {
  * Its read loop can receive an older asynchronous CAS redirect first. That
  * redirect must not move the STATFS receive to the CAS's new owner socket. */
 static void synchronous_space_keeps_reply_owner(void) {
-    struct stqr_socket a={.redirect=1},b={.boot=2};
+    struct stqr_socket a={.redirect=2},b={.boot=2};
     struct sq_channel *left=sq_alloc(sizeof(*left)),*right=sq_alloc(sizeof(*right));
     stqr_client *c=sq_alloc(sizeof(*c));struct result result={0};
     stqr_options options={.accepted=1};stqr_object_id object={{7}};stqr_space space={0};
@@ -299,6 +299,7 @@ static void synchronous_space_keeps_reply_owner(void) {
     options.request_id.bytes[0]=7;
     assert(!stqr_cas_async(c,object,1,0,"old!",4,"new!",4,&options,completed,&result));
     assert(!stqr_bucket_space(c,&space));
+    assert(!c->routes); /* A temporary CAS redirect cannot move the range. */
     assert(space.used==1024&&space.total==4096&&space.free==3072&&space.available==2048&&space.quota_limited);
     assert(c->active==left&&a.calls[0x11b]==1&&!b.calls[0x11b]&&b.calls[0x118]==1);
     for(unsigned i=0;i<8&&!result.called;i++)assert(stqr_poll(c,0)>=0);

@@ -40,7 +40,6 @@ type Server struct {
 	joinHosted       bool
 	joinRequested    atomic.Bool
 	joinSignal       chan struct{}
-	copyCoordinator  sync.Mutex
 	cow              cowTransfers
 	cowTopologyCache cowTopologyCache
 	durability       durabilityState

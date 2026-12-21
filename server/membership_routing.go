@@ -88,7 +88,7 @@ func (b *Bucket) probeCohort(d BucketDescription, key volume.Key) (BucketDescrip
 			continue
 		}
 		if s.controller != nil {
-			if patch, ok := s.routingPatch(key.Bucket, key.Object); ok && !s.volumeAllowedForEntry(client.ID(b.ID()), patch.Entries[0], v.Identity().VolumeID, s.currentSystem.Load()) {
+			if patch, ok := s.objectPatch(key.Bucket, key.Object); ok && !s.volumeAllowedForEntry(client.ID(b.ID()), patch.Entries[0], v.Identity().VolumeID, s.currentSystem.Load()) {
 				continue
 			}
 		}

@@ -195,7 +195,6 @@ func TestRangeAdmissionContendedObservationsAreUnknown(t *testing.T) {
 	defer r.mu.Unlock()
 	for _, query := range []func() (bool, error){
 		func() (bool, error) { return r.tryIncoming(volume.ID{2}, volume.ObjectID{}) },
-		func() (bool, error) { return r.tryPolicyFence(volume.ID{2}, volume.ObjectID{}) },
 		func() (bool, error) {
 			return r.tryRAMAvailable(volume.ID{2}, volume.ObjectID{}, client.RangeEntry{Runtime: client.ID{3}})
 		},
@@ -208,7 +207,7 @@ func TestRangeAdmissionContendedObservationsAreUnknown(t *testing.T) {
 	}
 }
 
-func TestRangeAdmissionPublishedDeleteRetainsTombstoneOnContention(t *testing.T) {
+func TestRangeAdmissionDirectDeleteDoesNotReenterManager(t *testing.T) {
 	s := testServer(t)
 	v := addReplicaDataVolume(t, s, "range-delete", "hdd", 8<<20)
 	b, _ := createProtocolBucket(t, s, "range-delete")
@@ -263,8 +262,8 @@ func TestRangeAdmissionPublishedDeleteRetainsTombstoneOnContention(t *testing.T)
 	}
 	info, err := h.RecordInfo(key)
 	h.Close()
-	if err != nil || !info.Deleted {
-		t.Fatal("unknown movement discarded required tombstone", info, err)
+	if !errors.Is(err, volume.ErrNotFound) {
+		t.Fatal("direct delete left a record", info, err)
 	}
 	if v.IOStats().SyncOps != before.SyncOps {
 		t.Fatal("optional DELETE housekeeping started Sync")

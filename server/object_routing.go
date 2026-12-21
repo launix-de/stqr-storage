@@ -6,7 +6,17 @@ import (
 	"github.com/launix-de/stqr-storage/volume"
 )
 
-type objectRedirect struct{ patch client.MapPatch }
+type objectRedirect struct {
+	patch     client.MapPatch
+	temporary bool
+}
+
+func (e *objectRedirect) status() int {
+	if e.temporary {
+		return 302
+	}
+	return 301
+}
 
 func (e *objectRedirect) Error() string { return "object belongs to another committed owner" }
 
@@ -50,7 +60,7 @@ func (s *Server) checkObjectOwner(bucket volume.ID, id volume.ObjectID, replicaR
 			return err
 		}
 	}
-	patch, ok := s.routingPatch(bucket, id)
+	patch, ok := s.objectPatch(bucket, id)
 	if !ok {
 		return fail(503, "committed placement is not available")
 	}
@@ -60,7 +70,7 @@ func (s *Server) checkObjectOwner(bucket volume.ID, id volume.ObjectID, replicaR
 		// Never read the staging copy, even on a replica-capable request.
 		for _, loc := range patch.Entries[0].Locations {
 			if loc.Role == 0 && loc.Node != node && loc.Node != (client.ID{}) && patch.Entries[0].State != 4 {
-				return &objectRedirect{patch: patch}
+				return &objectRedirect{patch: patch, temporary: true}
 			}
 		}
 		return fail(503, "incoming range has no committed remote primary")
@@ -108,11 +118,11 @@ func (s *Server) checkObjectOwner(bucket volume.ID, id volume.ObjectID, replicaR
 			return nil
 		}
 	}
-	return &objectRedirect{patch: patch}
+	return &objectRedirect{patch: patch, temporary: s.keyOwner(bucket, id) != nil}
 }
 
-func redirectResponse(patch client.MapPatch) []byte {
-	wire, err := patch.MarshalBinary()
+func (r *objectRedirect) response() []byte {
+	wire, err := r.patch.MarshalBinary()
 	if err != nil {
 		return client.ResponseBody(503, nil, "routing patch is not available")
 	}
@@ -121,7 +131,7 @@ func redirectResponse(patch client.MapPatch) []byte {
 	h.V(2)
 	h.Blob(wire)
 	e := client.Encoder{}
-	e.V(301)
+	e.V(uint64(r.status()))
 	e.Blob(h.B)
 	return e.B
 }
@@ -173,4 +183,27 @@ func (s *Server) getObjectMap(m client.Message, p principal) ([]byte, error) {
 		}
 	}
 	return patch.MarshalBinary()
+}
+
+// The current placement remains authoritative. Advertise the other endpoint
+// only to readers of this exact moving interval. A missed hint is harmless.
+func (s *Server) nextOwner(body []byte) []byte {
+	r := s.scopes
+	if r == nil || len(body) != 48 || !r.mu.TryLock() {
+		return nil
+	}
+	defer r.mu.Unlock()
+	bucket, object := volume.ID(body[:16]), volume.ObjectID(body[16:])
+	for _, t := range r.activeBucketLocked(bucket) {
+		p := &t.plan
+		if !r.active(t) || t.decision != nil || p.Source == p.Target || p.PolicyOnly || p.ReplicaAdd || p.ReplicaRemove || p.ReplicaPromote || p.ReplicaRelocate || p.ram() || !p.contains(object) {
+			continue
+		}
+		e := client.Encoder{}
+		e.ID(p.Target)
+		e.B = append(e.B, p.Moving.Start[:]...)
+		e.U16(p.Moving.PrefixBits)
+		return e.B
+	}
+	return nil
 }

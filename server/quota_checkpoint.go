@@ -100,7 +100,7 @@ func (s *Server) quotaCheckpoint(body []byte, actor client.ID) ([]byte, error) {
 	s.quotas.ledger.mu.Unlock()
 	if r := s.scopes; r != nil {
 		r.mu.Lock()
-		snap.Ranges = r.journal.sequence
+		snap.Ranges = r.journal.currentSequence()
 		r.mu.Unlock()
 	}
 	for i, bucket := range buckets {
@@ -209,14 +209,14 @@ func (c *clusterController) captureQuotaAllocations(ctx context.Context, claim c
 				}
 			}
 		}
-		// Unrelated metadata must not checkpoint a moving PG's balances.
+		// Placement edits must also leave unrelated standalone balances alone.
 		// Keep its exact prior base and watermarks; subsequent grant/range
 		// deltas remain authoritative, even while this global slot waits.
 		// A conservative user-domain freeze alone does not change that base:
 		// unavailable RAM usage is not a metadata/accounting transition. Its
 		// recovery coordinator restores the scalar independently; writers fail
 		// closed until then, even if unused ledger credits are available.
-		if !changed && (description.Policy.PlacementGroup != "" || userDomain) && !claim.GlobalBarrier && claim.Exclusion == nil && (userDomain || !hasControlNode(claim.FrozenBuckets, a.Bucket)) && reflect.DeepEqual(membership, view.manifest.Membership) {
+		if !changed && (len(claim.Placement) > 0 || description.Policy.PlacementGroup != "" || userDomain) && !claim.GlobalBarrier && claim.Exclusion == nil && (userDomain || !hasControlNode(claim.FrozenBuckets, a.Bucket)) && reflect.DeepEqual(membership, view.manifest.Membership) {
 			preserved = append(preserved, *old)
 			continue
 		}
@@ -461,7 +461,7 @@ func (b *Bucket) plannedLogicalUsage(view *systemView) (uint64, error) {
 				}
 				return source.logicalUsage()
 			}
-			return b.plannedCowUsage(view)
+			return b.server.cowUsage(b.server.ctx, b.ID(), nil, volume.ObjectID{}, true, view)
 		}
 	}
 	placement := view.placement

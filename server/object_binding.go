@@ -44,29 +44,25 @@ func (s *Server) checkObjectBinding(ctx context.Context, bucket volume.ID, objec
 	if !known {
 		return fail(503, "object placement is not available")
 	}
-	owned := false
-	for _, loc := range entry.Locations {
-		if (loc.Role == 0 || len(replicaRead) > 0 && replicaRead[0] && loc.Role == 1) && loc.Node == s.control.ledger.node {
-			owned = true
-			break
+	p := s.keyOwner(bucket, object)
+	owned := p != nil && p.Target == s.control.ledger.node
+	if p == nil {
+		for _, loc := range entry.Locations {
+			if (loc.Role == 0 || len(replicaRead) > 0 && replicaRead[0] && loc.Role == 1) && loc.Node == s.control.ledger.node {
+				owned = true
+				break
+			}
 		}
 	}
-	if !owned {
-		patch, known := s.routingPatch(bucket, object)
-		if !known {
-			return fail(503, "object placement is not available")
-		}
-		return &objectRedirect{patch: patch}
-	}
-	if binding.runtime != (client.ID{}) && binding.runtime != entry.Runtime {
+	if owned && binding.runtime != (client.ID{}) && binding.runtime != entry.Runtime {
 		return fail(410, "RAM runtime reset")
 	}
-	if binding.epoch != 0 && binding.epoch != entry.OwnerEpoch {
-		patch, known := s.routingPatch(bucket, object)
+	if !owned || binding.epoch != 0 && binding.epoch != entry.OwnerEpoch {
+		patch, known := s.objectPatch(bucket, object)
 		if !known {
 			return fail(503, "object placement is not available")
 		}
-		return &objectRedirect{patch: patch}
+		return &objectRedirect{patch: patch, temporary: p != nil}
 	}
 	return nil
 }

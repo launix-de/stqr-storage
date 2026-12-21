@@ -287,7 +287,7 @@ func (r *rangeManager) cancelDeletedBucketRound(ctx context.Context, p rangePlan
 	state := r.pgStates[round.Group]
 	t := r.txns[p.id()]
 	active := found && state != nil && state.Active != nil && state.Active.Round.ID == p.id()
-	unsafe := t != nil && (t.fenced || t.fencing || t.decision != nil || t.sourceReady.RecordSequence != 0 || t.targetReady.RecordSequence != 0)
+	unsafe := t != nil && (t.pending != nil || t.cut != nil || t.fenced || t.fencing || t.decision != nil || t.sourceReady.RecordSequence != 0 || t.targetReady.RecordSequence != 0)
 	needsRangeAbort := t != nil && !t.aborted
 	r.mu.Unlock()
 	if !active || unsafe {
@@ -388,7 +388,7 @@ func (r *rangeManager) blocksGlobalLocked(claim controlClaim) bool {
 		}
 	}
 	for _, p := range r.pgOffers {
-		if claim.Exclusion != nil || r.server.quotaClaimFreezesBucket(claim, p.Before.Bucket) {
+		if claim.Exclusion != nil || r.server.blocksPlacement(claim, p.Before.Bucket) {
 			return true
 		}
 	}
@@ -396,7 +396,7 @@ func (r *rangeManager) blocksGlobalLocked(claim controlClaim) bool {
 		if !r.active(t) {
 			continue
 		}
-		if claim.Exclusion != nil || r.server.quotaClaimFreezesBucket(claim, t.plan.Before.Bucket) {
+		if claim.Exclusion != nil || r.server.blocksPlacement(claim, t.plan.Before.Bucket) {
 			return true
 		}
 	}
@@ -405,7 +405,7 @@ func (r *rangeManager) blocksGlobalLocked(claim controlClaim) bool {
 			continue
 		}
 		p, _ := decodeRangePlan(state.Active.Round.Plan)
-		if claim.Exclusion != nil || r.server.quotaClaimFreezesBucket(claim, p.Before.Bucket) {
+		if claim.Exclusion != nil || r.server.blocksPlacement(claim, p.Before.Bucket) {
 			return true
 		}
 	}

@@ -3,8 +3,10 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/launix-de/stqr-storage/client"
+	"github.com/launix-de/stqr-storage/volume"
 )
 
 func (c rangeCommit) marshal() ([]byte, error) {
@@ -75,6 +77,39 @@ func (s *Server) rangePeerMessagePermitted(m client.Message, actor client.ID, so
 		schema := d.U16()
 		var id [32]byte
 		copy(id[:], d.Take(32))
+		if schema == 3 && d.Err == nil {
+			if err := s.scopedTransition(force); err != nil {
+				return nil, err
+			}
+			return nil, r.receiveCut(id, actor, d.B)
+		}
+		if schema == 4 && len(d.B) == 32 && d.Err == nil {
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			t := r.txns[id]
+			if t == nil || t.plan.Target != actor || t.plan.Source != r.node || t.aborted || t.forceRetired {
+				return nil, errControlConflict
+			}
+			if t.cut.owns(volume.ObjectID(d.B)) {
+				return json.Marshal(t.cut)
+			}
+			return nil, nil
+		}
+		if schema == 2 && d.Done() == nil {
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			t := r.txns[id]
+			if t == nil || t.aborted || t.forceRetired || t.plan.ram() || t.plan.Source != r.node || t.plan.Target != actor {
+				return nil, errControlConflict
+			}
+			if t.decision == nil {
+				return nil, nil
+			}
+			if s.authorityPending(volume.ID(t.plan.Before.Bucket), volume.ObjectID(t.plan.Before.Begin)) {
+				return nil, fail(503, "range authority checkpoint is pending")
+			}
+			return t.decision.marshal()
+		}
 		if schema != 1 || d.Done() != nil {
 			return nil, client.ErrProtocol
 		}

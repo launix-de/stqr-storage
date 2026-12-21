@@ -11,7 +11,7 @@ import (
 	"github.com/launix-de/stqr-storage/volume"
 )
 
-// A range has one authoritative writer. Primary handoffs and explicit replica
+// Each key has one authoritative writer. Primary handoffs and explicit replica
 // additions/removals share the durable scoped journal. Only the current primary
 // initiates these transitions; an offline source never triggers writer election.
 type rangePlan struct {

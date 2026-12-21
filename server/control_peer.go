@@ -313,9 +313,6 @@ func (p peerControlParticipants) call(ctx context.Context, node client.ID, opcod
 		if opcode == peerBucketPurge {
 			return p.runtime.server.purgeDeletedBucket(body, p.runtime.ledger.node)
 		}
-		if opcode == peerFrozenBucketUsage {
-			return p.runtime.server.frozenBucketUsage(body, p.runtime.ledger.node)
-		}
 		if opcode == peerControlInfo || opcode == peerSystemChunk {
 			return p.runtime.server.systemPeerMessage(client.Message{Kind: client.Request, Opcode: opcode, Body: body})
 		}

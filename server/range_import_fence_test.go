@@ -4,6 +4,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"io"
 	"testing"
@@ -271,6 +272,14 @@ func TestRangeImportFailedFenceCannotPublishReady(t *testing.T) {
 	}
 }
 
+func rangeMemoKey(plan [32]byte, object volume.ObjectID) volume.Key {
+	e := client.Encoder{}
+	e.B = append(e.B, []byte("STQR transfer memo v1\x00")...)
+	e.B = append(e.B, plan[:]...)
+	e.B = append(e.B, object[:]...)
+	return volume.Key{Bucket: rangeMemoBucket, Object: volume.ObjectID(sha256.Sum256(e.B))}
+}
+
 func TestRangeImportProbeRejectsStaleDurableMemo(t *testing.T) {
 	source, target, dst, _, b, plan := rangeImportFixture(t)
 	ctx := context.Background()
@@ -299,7 +308,18 @@ func TestRangeImportProbeRejectsStaleDurableMemo(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = target.node.scopes.storeObjectMemo(plan.id(), rangeObjectMemo{Key: key, Info: info, Digest: sum}); err != nil {
+	id := plan.id()
+	memo := client.Encoder{B: append([]byte(nil), id[:]...)}
+	encodeRangeInfo(&memo, key, info)
+	memo.U8(0)
+	memo.B = append(memo.B, sum[:]...)
+	journal, err := target.node.scopes.journal.store.Open(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = journal.Put(rangeMemoKey(id, key.Object), memo.B, volume.Options{})
+	journal.Close()
+	if err != nil {
 		t.Fatal(err)
 	}
 	e := rangeMessage(peerRangeProbe, plan.id())
@@ -315,8 +335,17 @@ func TestRangeImportProbeRejectsStaleDurableMemo(t *testing.T) {
 	}
 }
 
-func TestLiveHandoffRoutesWriteAfterTargetDurability(t *testing.T) {
-	source, target, _, probe, b, plan := rangeImportFixture(t)
+func TestLiveHandoffKeepsSourceWritableDuringTargetCheckpoint(t *testing.T) {
+	for _, interrupt := range []bool{false, true} {
+		name := "lost-ready"
+		if interrupt {
+			name = "lost-delete"
+		}
+		t.Run(name, func(t *testing.T) { checkLiveCheckpoint(t, interrupt) })
+	}
+}
+func checkLiveCheckpoint(t *testing.T, interrupt bool) {
+	source, target, store, probe, b, plan := rangeImportFixture(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	entered, release := make(chan struct{}), make(chan struct{})
@@ -330,8 +359,13 @@ func TestLiveHandoffRoutesWriteAfterTargetDurability(t *testing.T) {
 	probe.mu.Lock()
 	probe.entered, probe.release = entered, release
 	probe.mu.Unlock()
+	attempt, stop := context.WithCancel(ctx)
+	defer stop()
 	moved := make(chan error, 1)
-	go func() { moved <- source.node.scopes.move(ctx, plan) }()
+	go func() {
+		_, _, err := source.node.scopes.transferSnapshot(attempt, plan, true, true)
+		moved <- err
+	}()
 	select {
 	case <-entered:
 	case err := <-moved:
@@ -345,27 +379,60 @@ func TestLiveHandoffRoutesWriteAfterTargetDurability(t *testing.T) {
 	if err != nil || !bytes.Equal(data, bytes.Repeat([]byte{1}, 32<<10)) {
 		t.Fatal("source read during cutover", err)
 	}
-	done := make(chan error, 1)
-	input := bytes.NewReader([]byte("new value"))
-	opts := volume.Options{RequestID: volume.ID(client.NewRequestID())}
-	go rangeAdmissionRequestProbe(ctx, b, p, id, "put", input, opts, done)
-	waitRangeAdmissionProbe(t, done)
-	close(release)
-	if err = <-moved; err != nil {
+	// The target is deliberately unable to acknowledge its checkpoint. Both
+	// same-key replacement and a second key in the same range must finish now.
+	opts := volume.Options{Accepted: true, RequestID: volume.ID(client.NewRequestID())}
+	if _, err = b.Put(ctx, p, id, bytes.Repeat([]byte{9}, len(data)), opts); err != nil {
 		t.Fatal(err)
 	}
-	var redirect *objectRedirect
-	if err = <-done; !errors.As(err, &redirect) || redirect.patch.Entries[0].Locations[0].Node != plan.Target || input.Len() != 9 {
-		t.Fatal("expected redirect before payload consumption", err, input.Len())
+	other := volume.ObjectID{2}
+	if err = b.Delete(ctx, p, other, volume.Options{Accepted: true, RequestID: volume.ID(client.NewRequestID())}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = b.Get(ctx, p, other); !errors.Is(err, volume.ErrNotFound) {
+		t.Fatal("deleted key visible at OLD", err)
+	}
+	hOld, e := source.node.scopes.sourceVolumes(plan)[0].Open(false)
+	if e != nil {
+		t.Fatal(e)
+	}
+	_, e = hOld.RecordInfo(volume.Key{Bucket: b.ID(), Object: other})
+	hOld.Close()
+	if !errors.Is(e, volume.ErrNotFound) {
+		t.Fatal("OLD retained a deletion record", e)
+	}
+	if interrupt {
+		stop()
+	}
+	close(release)
+	err = <-moved
+	if interrupt && err == nil {
+		t.Fatal("cancelled handoff completed before delete delivery")
+	}
+	if !interrupt && err != nil {
+		t.Fatal(err)
+	}
+	// Lose the final reply after destination READY. The ordinary restart
+	// path must recover this proof without replaying the copy in key order.
+	if err = source.node.scopes.move(ctx, plan); err != nil {
+		t.Fatal("resume READY after foreground changes", err)
 	}
 	dst, err := target.node.Bucket(b.ID())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = dst.PutReader(ctx, p, id, input, 9, opts); err != nil {
+	if data, _, err = dst.Get(ctx, p, id); err != nil || !bytes.Equal(data, bytes.Repeat([]byte{9}, 32<<10)) {
+		t.Fatal("late transfer overwrote PUT", err)
+	}
+	if _, _, err = dst.Get(ctx, p, other); !errors.Is(err, volume.ErrNotFound) {
+		t.Fatal("late transfer resurrected DELETE", err)
+	}
+	h, err := store.Open(false)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if data, _, err = dst.Get(ctx, p, id); err != nil || string(data) != "new value" {
-		t.Fatal("post-handoff write", err)
+	defer h.Close()
+	if _, err = h.RecordInfo(volume.Key{Bucket: b.ID(), Object: other}); !errors.Is(err, volume.ErrNotFound) {
+		t.Fatal("destination retained deleted shadow", err)
 	}
 }

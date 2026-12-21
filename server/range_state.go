@@ -45,6 +45,7 @@ const (
 	rangePGOffered
 	rangePGOfferRetired
 	rangePGRetired
+	rangeKeysReleased
 )
 
 type rangeCommit struct {
@@ -54,6 +55,7 @@ type rangeCommit struct {
 	Source, Target client.Proof
 }
 type rangeEvent struct {
+	Cut               *keyCut         `json:",omitempty"`
 	RetiredMembership uint64          `json:",omitempty"`
 	PGGroup           client.ID       `json:",omitempty"`
 	PG                *pgRebuildRound `json:",omitempty"`
@@ -69,6 +71,11 @@ type rangeEvent struct {
 	TargetDone        client.Proof
 }
 type rangeTxn struct {
+	published                                                     atomic.Pointer[keyCut]
+	pending                                                       *keyCut
+	directDelete                                                  bool
+	cut                                                           *keyCut
+	checkCut                                                      bool
 	activated                                                     chan struct{} // lazy COMMIT notification for foreground requests
 	usageApplied                                                  bool          // RAM-only: this causal decision has reached the published usage cut.
 	sourceBoot, targetBoot                                        client.ID
@@ -120,7 +127,7 @@ type rangeManager struct {
 	activeTxns       map[volume.ID]map[[32]byte]*rangeTxn
 	order            [][32]byte
 	initialized      bool
-	memoCursor       *volume.Key
+	memoCursor       *volume.ObjectID
 	needRebuild      atomic.Bool
 	rebuildWake      chan struct{}
 }
@@ -137,6 +144,12 @@ func (s *Server) initRanges(dataDir string) error {
 		return err
 	}
 	r.journal = j
+	// A restart may fall between durable release on OLD and local delivery.
+	for _, t := range r.txns {
+		if r.active(t) && t.plan.Target == r.node && t.plan.Source != r.node && !t.plan.ram() && t.decision == nil {
+			t.checkCut = true
+		}
+	}
 	s.scopes = r
 	if !r.initialized {
 		if _, err := r.persist(rangeGenesis, rangeEvent{}); err != nil {
@@ -252,6 +265,12 @@ func (r *rangeManager) replay(record controlRecord) error {
 		return volume.ErrCorrupt
 	}
 	switch record.Kind {
+	case rangeKeysReleased:
+		if !event.Cut.advances(t) || (r.node != t.plan.Source && r.node != t.plan.Target) {
+			return volume.ErrCorrupt
+		}
+		t.cut = event.Cut
+		t.published.Store(event.Cut)
 	case rangeForcePromoted:
 		if event.Exclusion == nil || !validExclusionClaim(*event.Exclusion) || !hasControlNode(event.Exclusion.Required, r.node) || !hasControlNode(event.Exclusion.Exclusion.Nodes, t.plan.Source) || t.plan.Target != r.node || t.targetReady.RecordSequence == 0 || t.decision != nil || t.aborted || t.forceRetired || t.plan.ram() && t.targetBoot != event.Boot {
 			return volume.ErrCorrupt
@@ -266,7 +285,7 @@ func (r *rangeManager) replay(record controlRecord) error {
 		t.forceRetired = true
 		t.remaining = 0
 	case rangeForceCancelled:
-		if event.Exclusion == nil || !validExclusionClaim(*event.Exclusion) || !hasControlNode(event.Exclusion.Required, r.node) || t.decision != nil || t.aborted {
+		if t.cut != nil || event.Exclusion == nil || !validExclusionClaim(*event.Exclusion) || !hasControlNode(event.Exclusion.Required, r.node) || t.decision != nil || t.aborted {
 			return volume.ErrCorrupt
 		}
 		t.aborted = true
@@ -283,7 +302,7 @@ func (r *rangeManager) replay(record controlRecord) error {
 		t.aborted = true
 		t.remaining = 0
 	case rangeAborted:
-		if t.decision != nil || t.fenced || t.sourceReady.RecordSequence != 0 || t.targetReady.RecordSequence != 0 || t.aborted {
+		if t.cut != nil || t.decision != nil || t.fenced || t.sourceReady.RecordSequence != 0 || t.targetReady.RecordSequence != 0 || t.aborted {
 			return volume.ErrCorrupt
 		}
 		t.aborted = true
@@ -344,6 +363,8 @@ func (r *rangeManager) replay(record controlRecord) error {
 		}
 		copy := *event.Commit
 		t.decision = &copy
+		t.cut = nil
+		t.published.Store(nil)
 		t.commitProof = record.Proof
 	case rangeTargetDone:
 		if t.plan.Target != r.node || t.decision == nil || t.targetDone.RecordSequence != 0 {
@@ -363,7 +384,7 @@ func (r *rangeManager) replay(record controlRecord) error {
 	return nil
 }
 func (r *rangeManager) validCommit(t *rangeTxn, c rangeCommit, observed bool) bool {
-	if t.aborted || c.ID != t.plan.id() || c.Source.Node != t.plan.Source || c.Target.Node != t.plan.Target || c.Digest == ([32]byte{}) {
+	if t.pending != nil || t.aborted || c.ID != t.plan.id() || c.Source.Node != t.plan.Source || c.Target.Node != t.plan.Target || c.Digest == ([32]byte{}) {
 		return false
 	}
 	if _, err := c.Source.MarshalBinary(); err != nil {
@@ -645,7 +666,7 @@ func (r *rangeManager) fenceAuthorityAttempt(id [32]byte, seeds map[*volume.Volu
 		t.lease.Unlock()
 		return err
 	}
-	if t.aborted || t.forceRetired {
+	if t.pending != nil || t.aborted || t.forceRetired {
 		r.mu.Unlock()
 		t.lease.Unlock()
 		return errControlConflict
@@ -931,38 +952,12 @@ func (r *rangeManager) updateActiveTxnLocked(id [32]byte) {
 	r.activeTxns[bucket][id] = txn
 }
 
-func (r *rangeManager) guard(bucket volume.ID, object volume.ObjectID) (func(), error) {
-	r.mu.Lock()
-	var active []*rangeTxn
-	for _, t := range r.activeBucketLocked(bucket) {
-		if r.active(t) && volume.ID(t.plan.Before.Bucket) == bucket && t.plan.contains(object) {
-			active = append(active, t)
-		}
-	}
-	r.mu.Unlock()
-	for _, t := range active {
-		t.lease.RLock()
-	}
-	release := func() {
-		for _, t := range active {
-			t.lease.RUnlock()
-		}
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	for _, t := range active {
-		if t.plan.Source == r.node && (t.fenced || t.fencing) && !(t.plan.Target == r.node && t.decision != nil) {
-			release()
-			return nil, fail(503, "range is fenced for durable handoff")
-		}
-	}
-	return release, nil
-}
-
 // A transient local lock miss is distinct from an authoritative handoff fence.
 // A caller may wait only AFTER dropping its complete object/identity guard,
-// then plan and validate again. Subscriptions may also return the503 directly.
+// then plan and validate again. Subscriptions may also return the 503 directly.
 type rangeSnapshotWait struct {
+	probe       *volume.ObjectID
+	incoming    *rangeTxn
 	manager     *rangeManager
 	transaction *rangeTxn
 	execution   *rangeExecution
@@ -972,6 +967,34 @@ type rangeSnapshotWait struct {
 func (*rangeSnapshotWait) Error() string { return "range snapshot admission is busy; retry" }
 func (*rangeSnapshotWait) Unwrap() error { return volume.ErrBusy }
 func (w *rangeSnapshotWait) wait(ctx context.Context) error {
+	if w.incoming != nil {
+		// Object stripes have been released. Recover a delayed COMMIT using
+		// the same durable proofs as the background delivery.
+		p := w.incoming.plan
+		id := p.id()
+		e := rangeMessage(peerRangeState, id)
+		e.B[0] = 2
+		if w.probe != nil {
+			e.B[0] = 4
+			e.B = append(e.B, w.probe[:]...)
+		}
+		body, err := w.manager.call(ctx, p.Source, peerRangeState, e.B)
+		if err != nil {
+			return err
+		}
+		if len(body) == 0 {
+			return &objectRedirect{patch: p.Before, temporary: true}
+		}
+		if w.probe != nil {
+			return w.manager.receiveCut(id, p.Source, body)
+		}
+		c, err := decodeRangeCommit(body)
+		if err != nil || c.ID != id {
+			return client.ErrProtocol
+		}
+		_, err = w.manager.commit(c)
+		return err
+	}
 	if w.activation != nil && w.execution == nil {
 		select {
 		case <-ctx.Done():
@@ -1041,6 +1064,15 @@ func (r *rangeManager) guardSnapshot(bucket volume.ID, object volume.ObjectID) (
 			return nil, &rangeSnapshotWait{transaction: t}
 		}
 		held = append(held, t)
+		if err := t.pendingKey(object); err != nil {
+			release()
+			return nil, err
+		}
+		if t.plan.Source == r.node && t.decision == nil && t.cut.owns(object) {
+			release()
+			patch, _ := r.server.objectPatch(bucket, object)
+			return nil, &objectRedirect{patch: patch, temporary: true}
+		}
 		if t.plan.Source == r.node && (t.fenced || t.fencing) && !(t.plan.Target == r.node && t.decision != nil) {
 			release()
 			// A live handoff has a completion signal. Drop the whole object
@@ -1060,12 +1092,6 @@ func (r *rangeManager) guardSnapshot(bucket volume.ID, object volume.ObjectID) (
 	return release, nil
 }
 
-func (r *rangeManager) incoming(bucket volume.ID, object volume.ObjectID) bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.incomingLocked(bucket, object) != nil
-}
-
 // Object admission already owns process-wide stripes. Control transitions may
 // hold mu while persisting a journal through that same pool, so it must never
 // wait for mu here. A miss is unknown authority, not an absent incoming move.
@@ -1075,7 +1101,21 @@ func (r *rangeManager) tryIncoming(bucket volume.ID, object volume.ObjectID) (bo
 	}
 	defer r.mu.Unlock()
 	t := r.incomingLocked(bucket, object)
+	if t != nil {
+		if err := t.pendingKey(object); err != nil {
+			return false, err
+		}
+	}
+	if t != nil && t.cut.owns(object) {
+		return false, nil
+	}
+	if t != nil && t.checkCut && t.targetReady.RecordSequence == 0 {
+		return false, &rangeSnapshotWait{manager: r, incoming: t, probe: &object}
+	}
 	if t != nil && t.targetReady.RecordSequence != 0 {
+		if !t.plan.ram() {
+			return false, &rangeSnapshotWait{manager: r, incoming: t}
+		}
 		// The source may already have redirected this very request here.
 		// Recheck after COMMIT instead of bouncing it to the old owner.
 		if t.activated == nil {

@@ -874,7 +874,16 @@ func (v *Volume) mutateCoreBody(op uint8, k Key, offset, length uint64, src io.R
 	if retireInline {
 		o.Base, o.Size = 0, 0 // Preserve preimages held by pinned readers.
 	}
-	if e = t.saveObject(k, o); e != nil {
+	if opts.removeRecord && op == opDelete {
+		if old == nil {
+			return Result{Info: o.Info}, nil
+		}
+		t.release(old.Base, old.Size, true)
+		e = t.remove(&t.sb.ObjectRoot, objectKey(k))
+	} else {
+		e = t.saveObject(k, o)
+	}
+	if e != nil {
 		return Result{}, e
 	}
 	if retireInline {

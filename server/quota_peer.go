@@ -42,22 +42,7 @@ func decodeQuotaGrant(body []byte) (quotaGrant, error) {
 }
 
 func (s *Server) quotaControlBusy(bucket client.ID) bool {
-	if s.control == nil {
-		return false
-	}
-	reserve := s.control.admission.Load()
-	for _, f := range []*controlAdmission{reserve, s.control.followup.Load()} {
-		if f != nil && (s.controlQuotaClaimWrites(f.claim, bucket) || f == reserve && f.priorExists && (s.controlQuotaClaimWrites(f.priorClaim, bucket) || f.priorShutdown)) {
-			return true
-		}
-	}
-	if reserve != nil {
-		return false
-	}
-	l := s.control.ledger
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.slot != nil && (s.controlQuotaClaimWrites(l.slot.Claim, bucket) || l.slot.Proposal != nil && l.slot.Proposal.Kind == controlShutdown)
+	return s.controlBusy(bucket, s.controlQuotaClaimWrites)
 }
 
 func (s *Server) quotaPeerMessage(m client.Message, actor client.ID) ([]byte, error) {

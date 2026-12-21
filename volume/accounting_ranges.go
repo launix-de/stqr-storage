@@ -15,6 +15,9 @@ type accountingRangeState struct {
 	totals         AccountingRangeTotals
 	known          bool
 	sequence, pins uint64
+	watch          *rangeChanges
+	// Only the speculative transaction projection carries this pointer.
+	change *rangeChange
 }
 type accountingRangeIndex struct {
 	rows         map[AccountingRange]*accountingRangeState
@@ -328,6 +331,9 @@ func (v *Volume) ReleaseAccountingRange(t AccountingRangeToken) error {
 		return ErrPrecondition
 	}
 	delete(v.rangeAccountingLeases, t.scope)
+	if watch := lease.row.watch; watch != nil && watch.scope == t.scope {
+		lease.row.watch = nil
+	}
 	lease.row.pins--
 	return nil
 }
@@ -617,6 +623,15 @@ func (t *transaction) projectRangeAccounting() (accountingRangeProjection, error
 			if row.sequence == math.MaxUint64 {
 				return nil, ErrRange
 			}
+			if row.watch != nil {
+				// Skip anything other than a single object publication. A receipt,
+				// multi-record batch requires a new authoritative observation.
+				if row.change == nil && key[0] == 0 {
+					row.change = &rangeChange{object: key.object().Object, previous: old.allocation.logical, valid: true}
+				} else {
+					row.change = &rangeChange{}
+				}
+			}
 			row.sequence++
 			out[r] = row
 		}
@@ -631,6 +646,14 @@ func (v *Volume) publishRangeAccounting(p accountingRangeProjection) {
 		row := v.rangeAccounting.add(r)
 		v.rangeAccounting.setKnown(row, projected.known)
 		row.totals, row.sequence = projected.totals, projected.sequence
+		if w := row.watch; w != nil {
+			c := projected.change
+			if c == nil || !c.valid || len(w.keys) >= 256 {
+				w.overflow = true
+			} else if _, ok := w.keys[c.object]; !ok {
+				w.keys[c.object] = c.previous
+			}
+		}
 	}
 }
 
@@ -1026,4 +1049,86 @@ func (v *Volume) AccountingRangeUnchanged(t AccountingRangeToken) bool {
 	lease, ok := v.rangeAccountingLeases[t.scope]
 	return ok && lease.r == t.Range && lease.sequence == t.sequence &&
 		v.rangeAccounting != nil && v.rangeAccounting.rows[t.Range] == lease.row && lease.row.sequence == t.sequence
+}
+
+// A bounded, transient change set for a live transfer.
+// It never blocks a publisher. Missing evidence invalidates the observation.
+type rangeChanges struct {
+	scope    uint64
+	keys     map[ObjectID]uint64
+	overflow bool
+}
+type rangeChange struct {
+	object   ObjectID
+	previous uint64
+	valid    bool
+}
+
+// WatchRangeChanges starts at a validated snapshot. Only the observer that
+// established the watch may consume it. A restart loses all observations.
+func (v *Volume) WatchRangeChanges(t AccountingRangeToken) error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	lease, ok := v.rangeAccountingLeases[t.scope]
+	if !ok || lease.r != t.Range || lease.sequence != t.sequence || lease.row == nil || lease.row.sequence != t.sequence || lease.row.watch != nil || v.rangeAccounting == nil || v.rangeAccounting.rows[t.Range] != lease.row {
+		return ErrBusy
+	}
+	lease.row.watch = &rangeChanges{scope: t.scope, keys: make(map[ObjectID]uint64)}
+	return nil
+}
+
+// NextRangeChange selects one foreground publication ahead of normal copy
+// work. The caller must transfer it or abandon this observation.
+func (v *Volume) NextRangeChange(t AccountingRangeToken) (ObjectID, uint64, bool) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if lease, ok := v.rangeAccountingLeases[t.scope]; ok {
+		if w := lease.row.watch; w != nil && w.scope == t.scope && !w.overflow {
+			for id, previous := range w.keys {
+				delete(w.keys, id)
+				return id, previous, true
+			}
+		}
+	}
+	return ObjectID{}, 0, false
+}
+
+// SentRangeObject records the actual staged length if the key changed
+// during transfer. It remains pending even for a same-length overwrite.
+func (v *Volume) SentRangeObject(t *AccountingRangeToken, id ObjectID, length uint64) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if lease, ok := v.rangeAccountingLeases[t.scope]; ok {
+		if w := lease.row.watch; w != nil && w.scope == t.scope {
+			if _, dirty := w.keys[id]; dirty {
+				w.keys[id] = length
+			} else if len(w.keys) == 0 && !w.overflow && lease.sequence == t.sequence {
+				// All publications observed so far are represented in this
+				// stream. The release step still validates the token.
+				t.sequence = lease.row.sequence
+				lease.sequence = t.sequence
+				v.rangeAccountingLeases[t.scope] = lease
+			}
+		}
+	}
+}
+
+// TakeRangeChanges returns the previous lengths to debit from the import.
+// The returned token must still be validated after resending these keys.
+func (v *Volume) TakeRangeChanges(t *AccountingRangeToken) (map[ObjectID]uint64, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	lease, ok := v.rangeAccountingLeases[t.scope]
+	if !ok || lease.r != t.Range || lease.sequence != t.sequence || lease.row == nil || v.rangeAccounting == nil || v.rangeAccounting.rows[t.Range] != lease.row {
+		return nil, ErrBusy
+	}
+	w := lease.row.watch
+	if w == nil || w.scope != t.scope || w.overflow {
+		return nil, ErrBusy
+	}
+	lease.row.watch = nil
+	t.sequence = lease.row.sequence
+	lease.sequence = t.sequence
+	v.rangeAccountingLeases[t.scope] = lease
+	return w.keys, nil
 }

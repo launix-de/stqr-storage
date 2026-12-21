@@ -303,3 +303,41 @@ func TestCOWRebaseRootAndLeafDeletion(t *testing.T) {
 		})
 	}
 }
+
+func TestDirectedLeafDetachDoesNotWalkDelta(t *testing.T) {
+	s := testServer(t)
+	addTestVolume(t, s, "leaf-delta", "hdd", 16<<20)
+	parent, _ := createProtocolBucket(t, s, "leaf-parent")
+	child, _ := createProtocolBucket(t, s, "leaf-child")
+	if err := referenceAdminClone(t, s, parent, child); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	actor := userPrincipal(t, s)
+	for i := 1; i <= 70; i++ {
+		if _, err := child.Put(ctx, actor, volume.ObjectID{byte(i)}, []byte("private"), volume.Options{RequestID: volume.ID(client.NewRequestID())}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A cold logical page on the parent must not enumerate its child's private keys.
+	page, _, more, err := s.cowLogicalPage(ctx, parent.ID(), nil, 1, true)
+	if err != nil || len(page) != 0 || more {
+		t.Errorf("child-only keys forced extra parent pages: more=%v err=%v", more, err)
+	}
+	d := child.Describe()
+	d.State = BucketDeleting
+	if _, err := s.buckets.Save(d, d.Revision); err != nil {
+		t.Fatal(err)
+	}
+	before := usageTestIO(s)
+	done, err := s.cowDetachStep(ctx, child.ID())
+	if err != nil || !done {
+		t.Fatal("directed leaf with no inheritors must detach in one step", done, err)
+	}
+	if after := usageTestIO(s); after != before {
+		t.Fatal("detaching a leaf touched object storage", before, after)
+	}
+	if len(parent.Describe().ClonePeers) != 0 || len(child.Describe().ClonePeers) != 0 {
+		t.Fatal("edge remains")
+	}
+}

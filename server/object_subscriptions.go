@@ -55,7 +55,6 @@ type objectSubscriptionRegistry struct {
 	snapshotBytes   uint64
 	mutations       map[volume.Key]int
 	writers         map[volume.ID]map[volume.ObjectID]*objectSubscription
-	cloneSource     *volume.ID
 }
 
 // Snapshot payloads are transient RAM, never temporary files or durable state.
@@ -132,9 +131,6 @@ func (r *objectSubscriptionRegistry) add(sub *objectSubscription) error {
 	}
 	if sub.ws.authorization == nil || sub.ws.authorization.invalid.Load() {
 		return ErrBucketForbidden
-	}
-	if sub.exclusive && r.cloneSource != nil && *r.cloneSource == sub.key.Bucket {
-		return fail(503, "clone in progress")
 	}
 	if sub.share && r.mutations[sub.key] != 0 {
 		return fail(503, "mutation in progress")

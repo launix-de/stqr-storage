@@ -60,12 +60,10 @@ func (r *objectSubscriptionRegistry) startRecallLocked(sub *objectSubscription) 
 	}
 }
 
-// copyCoordinator serializes clone operations. Fence only the source and
-// index live writers so a clone never walks unrelated buckets or readers.
-// Wait before taking catalog locks needed by the returning PUT.
-func (r *objectSubscriptionRegistry) fenceClone(ctx context.Context, source volume.ID) error {
+// Recall writers that predate this clone. Concurrent grants publish their
+// changes through ordinary COW writeback against the then-current graph.
+func (r *objectSubscriptionRegistry) recallCloneWriters(ctx context.Context, source volume.ID) error {
 	r.mu.Lock()
-	r.cloneSource = &source
 	writers := make([]*objectSubscription, 0, len(r.writers[source]))
 	for _, sub := range r.writers[source] {
 		r.startRecallLocked(sub)
@@ -90,12 +88,6 @@ func (r *objectSubscriptionRegistry) fenceClone(ctx context.Context, source volu
 		}
 	}
 	return nil
-}
-
-func (r *objectSubscriptionRegistry) unfenceClone() {
-	r.mu.Lock()
-	r.cloneSource = nil
-	r.mu.Unlock()
 }
 
 func (r *objectSubscriptionRegistry) recallShares(ctx context.Context, k volume.Key, write, mutation bool) error {

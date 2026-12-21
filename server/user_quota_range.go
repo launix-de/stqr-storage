@@ -2,7 +2,6 @@
 package server
 
 import (
-	"bytes"
 	"context"
 
 	"github.com/launix-de/stqr-storage/client"
@@ -41,15 +40,7 @@ func (s *Server) requiresUserQuotaLogicalHandoff(d BucketDescription) bool {
 }
 
 func (s *Server) cowLogicalPrefixUsage(ctx context.Context, bucket volume.ID, start client.ObjectID, bits uint16) (uint64, error) {
-	end, toEnd, err := client.RangeEnd(start, bits)
-	if err != nil {
-		return 0, err
-	}
-	g, err := s.cowTopology()
-	if err != nil {
-		return 0, err
-	}
-	proof, err := g.proof(bucket)
+	end, _, err := client.RangeEnd(start, bits)
 	if err != nil {
 		return 0, err
 	}
@@ -66,69 +57,5 @@ func (s *Server) cowLogicalPrefixUsage(ctx context.Context, bucket volume.ID, st
 		}
 		after = &prev
 	}
-	peers := g.graph.component(bucket)
-	var total uint64
-	for {
-		if err := ctx.Err(); err != nil {
-			return 0, err
-		}
-		seen := make(map[volume.ObjectID]bool)
-		more := false
-		for _, peer := range peers {
-			page, extra, err := s.cowPhysicalPage(ctx, peer, after, 128)
-			if err != nil {
-				return 0, err
-			}
-			more = more || extra
-			for _, id := range page {
-				seen[id] = true
-			}
-		}
-		ids := make([]volume.ObjectID, 0, len(seen))
-		for id := range seen {
-			ids = append(ids, id)
-		}
-		sortCowIDs(ids)
-		if len(ids) > 128 {
-			ids, more = ids[:128], true
-		}
-		done := false
-		for _, id := range ids {
-			if !toEnd && bytes.Compare(id[:], end[:]) >= 0 {
-				done = true
-				break
-			}
-			snap, err := g.graph.resolve(ctx, cowServerObjects{server: s, metadata: true, readReplica: true, topology: g}, bucket, id, map[volume.ID]bool{})
-			if err != nil {
-				return 0, cowStorageError(err)
-			}
-			if snap != nil && !snap.Info.Deleted {
-				n := snap.Info.Length
-				snap.close()
-				if n > ^uint64(0)-total {
-					return 0, volume.ErrRange
-				}
-				total += n
-			} else {
-				snap.close()
-			}
-		}
-		if done || !more || len(ids) == 0 {
-			break
-		}
-		next := ids[len(ids)-1]
-		after = &next
-	}
-	current, err := s.cowTopology()
-	if err != nil {
-		return 0, err
-	}
-	now, err := current.proof(bucket)
-	if err != nil {
-		return 0, err
-	}
-	if now != proof {
-		return 0, fail(503, "clone graph changed during logical handoff cut")
-	}
-	return total, nil
+	return s.cowUsage(ctx, bucket, after, volume.ObjectID(end), false, nil)
 }

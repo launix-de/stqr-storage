@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
@@ -251,7 +252,7 @@ func (j *controlJournal) append(kind uint16, payload []byte) (client.Proof, erro
 			j.failed = err
 			return client.Proof{}, err
 		}
-		j.sequence++
+		atomic.AddUint64(&j.sequence, 1)
 		j.last, j.length = digest, result.Info.Length
 		return client.Proof{Node: client.ID(j.node), RecordSequence: j.sequence, Digest: digest}, nil
 	}
@@ -262,3 +263,6 @@ func (j *controlJournal) close() error {
 	defer j.mu.Unlock()
 	return j.store.Close()
 }
+
+// Key releases append independently of the range manager mutex.
+func (j *controlJournal) currentSequence() uint64 { return atomic.LoadUint64(&j.sequence) }

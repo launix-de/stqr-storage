@@ -11,6 +11,12 @@ import (
 	"github.com/launix-de/stqr-storage/volume"
 )
 
+func (r *rangeManager) incoming(bucket volume.ID, object volume.ObjectID) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.incomingLocked(bucket, object) != nil
+}
+
 func activeIndexPlan(t testing.TB) rangePlan {
 	t.Helper()
 	entry := client.RangeEntry{PolicyVersion: 1, OwnerEpoch: 1, Locations: []client.Location{{Node: client.ID{1}, Volume: client.ID{4}, Class: uint8(volume.HDD)}}}
@@ -85,13 +91,13 @@ func TestRangeActiveIndexRecoveredHistoryAndGuard(t *testing.T) {
 		r.txns[id] = &rangeTxn{plan: p, sourceDone: client.Proof{RecordSequence: 1}}
 	}
 	r.txns[p.id()] = &rangeTxn{plan: p, fenced: true}
-	if _, err := r.guard(volume.ID(p.Before.Bucket), volume.ObjectID{}); err == nil {
+	if _, err := r.guardSnapshot(volume.ID(p.Before.Bucket), volume.ObjectID{}); err == nil {
 		t.Fatal("active source fence ignored")
 	}
 	if len(r.activeTxns[volume.ID(p.Before.Bucket)]) != 1 {
 		t.Fatal("history entered active index")
 	}
-	release, err := r.guard(volume.ID{99}, volume.ObjectID{})
+	release, err := r.guardSnapshot(volume.ID{99}, volume.ObjectID{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -100,7 +106,7 @@ func TestRangeActiveIndexRecoveredHistoryAndGuard(t *testing.T) {
 	r.txns[p.id()].forceRetired = true
 	r.updateActiveTxnLocked(p.id())
 	r.mu.Unlock()
-	release, err = r.guard(volume.ID(p.Before.Bucket), volume.ObjectID{})
+	release, err = r.guardSnapshot(volume.ID(p.Before.Bucket), volume.ObjectID{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -119,7 +125,7 @@ func TestRangeActiveIndexConcurrentTransitions(t *testing.T) {
 			defer workers.Done()
 			for j := 0; j < 1000; j++ {
 				r.incoming(volume.ID(p.Before.Bucket), volume.ObjectID{})
-				release, err := r.guard(volume.ID(p.Before.Bucket), volume.ObjectID{})
+				release, err := r.guardSnapshot(volume.ID(p.Before.Bucket), volume.ObjectID{})
 				if err == nil {
 					release()
 				}
@@ -164,10 +170,10 @@ func TestRangeActiveIndexDisjointIntervals(t *testing.T) {
 	q.Moving.Start[0] = 128
 	r := &rangeManager{node: p.Source, txns: map[[32]byte]*rangeTxn{{1}: {plan: p, fenced: true}, {2}: {plan: q}}}
 	bucket := volume.ID(p.Before.Bucket)
-	if _, err := r.guard(bucket, volume.ObjectID{1}); err == nil {
+	if _, err := r.guardSnapshot(bucket, volume.ObjectID{1}); err == nil {
 		t.Fatal("matching fenced half allowed")
 	}
-	release, err := r.guard(bucket, volume.ObjectID{128})
+	release, err := r.guardSnapshot(bucket, volume.ObjectID{128})
 	if err != nil {
 		t.Fatal("unrelated fenced interval blocked write", err)
 	}

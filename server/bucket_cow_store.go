@@ -29,8 +29,6 @@ type cowServerObjects struct {
 	metadata    bool
 	readReplica bool
 	topology    *cowTopologySnapshot
-	// Prospective quota evaluation must use its fenced future catalog snapshot.
-	graphDescriptions map[volume.ID]BucketDescription
 }
 
 func (store cowServerObjects) capture(ctx context.Context, bucket volume.ID, object volume.ObjectID) (*cowSnapshot, error) {
@@ -495,20 +493,11 @@ func (store cowServerObjects) cloneNeighbors(bucket volume.ID, preserve bool) ([
 		}
 		return store.topology.readPeers[bucket], nil
 	}
-	var d BucketDescription
-	if store.graphDescriptions != nil {
-		var ok bool
-		d, ok = store.graphDescriptions[bucket]
-		if !ok {
-			return nil, fail(503, "prospective clone namespace metadata is unavailable")
-		}
-	} else {
-		b, err := store.server.Bucket(bucket)
-		if err != nil {
-			return nil, fail(503, "clone namespace metadata is unavailable")
-		}
-		d = b.storageDescription()
+	b, err := store.server.Bucket(bucket)
+	if err != nil {
+		return nil, fail(503, "clone namespace metadata is unavailable")
 	}
+	d := b.storageDescription()
 	var ids []volume.ID
 	for _, edge := range d.ClonePeers {
 		if preserve && edge.Direction == "parent" || !preserve && edge.Direction == "child" {

@@ -16,6 +16,10 @@ func objectMessage(m Message) bool {
 }
 
 func (c *Client) routeMessage(m *Message) (string, ID, error) {
+	return c.routeVia(m, &c.routes)
+}
+
+func (c *Client) routeVia(m *Message, routes *PartialMap) (string, ID, error) {
 	if !objectMessage(*m) {
 		return c.endpoint, ID{}, nil
 	}
@@ -26,7 +30,8 @@ func (c *Client) routeMessage(m *Message) (string, ID, error) {
 	if bucket != c.bucket {
 		return c.endpoint, ID{}, nil
 	}
-	entry, revision, _, _, known := c.routes.Lookup(bucket, object)
+	read := m.Opcode == 0x0100 || m.Opcode == 0x0101 || m.Opcode == 0x0107
+	entry, revision, _, addresses, known := routes.lookup(bucket, object, read)
 	if !known {
 		return c.endpoint, ID{}, nil
 	}
@@ -39,9 +44,9 @@ func (c *Client) routeMessage(m *Message) (string, ID, error) {
 	binary.LittleEndian.PutUint64(m.Body[48:56], revision)
 	binary.LittleEndian.PutUint64(m.Body[56:64], entry.OwnerEpoch)
 	copy(m.Body[64:80], entry.Runtime[:])
-	// Endpoints are obtained from the learned segment belonging to this exact
-	// object. Other objects retain independent routes and transport queues.
-	_, _, _, addresses, _ := c.routes.Lookup(bucket, object)
+	if len(addresses) == 0 {
+		return c.endpoint, ID{}, nil
+	}
 	var owner ID
 	for _, loc := range entry.Locations {
 		if loc.Role == 0 {
@@ -49,12 +54,8 @@ func (c *Client) routeMessage(m *Message) (string, ID, error) {
 			break
 		}
 	}
-	if len(addresses) == 0 {
-		return c.endpoint, ID{}, nil
-	}
 	// A failed primary transport may change a read source, never the write
 	// authority. Select only nodes in this object's committed replica set.
-	read := m.Opcode == 0x0100 || m.Opcode == 0x0101 || m.Opcode == 0x0107
 	c.mu.Lock()
 	if (m.Opcode == ObjectSubscribe || m.Opcode == ObjectInvalidate || m.Opcode == ObjectShare) && c.paused[owner] {
 		// A replica can serve GET but cannot promise the primary's future
@@ -104,24 +105,29 @@ func (c *Client) routeMessage(m *Message) (string, ID, error) {
 	return u.String(), owner, nil
 }
 
-func (c *Client) learnRedirect(m Message, status *StatusError) error {
+func (c *Client) learnRedirect(m Message, status *StatusError) (*PartialMap, error) {
 	if !objectMessage(m) {
-		return status
+		return nil, status
 	}
 	patch, err := DecodeMapPatch(status.Headers[2])
 	if err != nil || patch.Bucket != c.bucket {
-		return ErrProtocol
+		return nil, ErrProtocol
 	}
 	var object ObjectID
 	copy(object[:], m.Body[16:48])
 	if compareObject(object, patch.Begin) < 0 || !beforeEnd(object, patch.End, patch.ToEnd) {
-		return ErrProtocol
+		return nil, ErrProtocol
 	}
-	_, err = c.routes.Apply(patch)
+	// A temporary target applies only to this retry, never to the range.
+	routes := &c.routes
+	if status.Status == 302 {
+		routes = new(PartialMap)
+	}
+	_, err = routes.Apply(patch)
 	if err == nil {
 		c.rememberRouters(patch)
 	}
-	return err
+	return routes, err
 }
 
 func (c *Client) rememberRouters(patch MapPatch) {
@@ -209,8 +215,16 @@ func (c *Client) learnGoAway(endpoint string, m Message) error {
 // mutation whose reply could be lost across process death. Learned ranges avoid
 // subsequent round trips; another known member can answer when the seed pauses.
 func (c *Client) ensureRoute(ctx context.Context, m Message) error {
+	var object ObjectID
+	copy(object[:], m.Body[16:48])
+	if c.routes.known(c.bucket, object) {
+		return nil
+	}
 	c.mu.Lock()
-	enabled := c.clusterRouting
+	if !c.clusterRouting {
+		c.mu.Unlock()
+		return nil
+	}
 	nodes := make(map[string]ID, len(c.routers))
 	priorities := make(map[string]int, len(c.routers))
 	for endpoint, node := range c.routers {
@@ -223,14 +237,6 @@ func (c *Client) ensureRoute(ctx context.Context, m Message) error {
 		}
 	}
 	c.mu.Unlock()
-	if !enabled {
-		return nil
-	}
-	var object ObjectID
-	copy(object[:], m.Body[16:48])
-	if _, _, _, _, known := c.routes.Lookup(c.bucket, object); known {
-		return nil
-	}
 	endpoints := make([]string, 0, len(nodes))
 	for endpoint := range nodes {
 		endpoints = append(endpoints, endpoint)
@@ -257,11 +263,12 @@ func (c *Client) ensureRoute(ctx context.Context, m Message) error {
 			continue
 		}
 		patch, err := DecodeMapPatch(reply.result)
+		hint := reply.headers[NextOwnerHeader]
 		reply.close()
 		if err != nil || patch.Bucket != c.bucket || compareObject(object, patch.Begin) < 0 || !beforeEnd(object, patch.End, patch.ToEnd) {
 			return ErrProtocol
 		}
-		if _, err := c.routes.Apply(patch); err != nil {
+		if _, err := c.routes.apply(patch, hint); err != nil {
 			return err
 		}
 		c.rememberRouters(patch)
