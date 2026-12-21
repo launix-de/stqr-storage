@@ -302,8 +302,8 @@ func (p rangePlan) inventoryPage(store *volume.Volume, seed *rangeAccountingSeed
 		return nil, err
 	}
 	defer h.Close()
-	rows, err := p.scanObjects(h, after, 128)
-	if err == nil && seed.needed {
+	rows, err := p.scanObjects(h, after, 32)
+	if err == nil && seed != nil && seed.needed {
 		for _, row := range rows {
 			accounting, e := h.AccountingForObject(row.Key)
 			if e != nil {

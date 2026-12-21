@@ -10,7 +10,7 @@ import (
 
 // Each leaf of the common refinement is a single demand. A missing CUR
 // contributes no allocation and no owner. An unavailable owner still has a row.
-func (r *rangeManager) placementShapes(group string, ds []BucketDescription, image *placementImage) ([]placementShape, []client.RangeEntry, map[client.ID]BucketDescription, []int) {
+func (r *rangeManager) placementShapes(group string, ds []BucketDescription, image *placementImage, hints []rangePressure) ([]placementShape, []client.RangeEntry, map[client.ID]BucketDescription, []int) {
 	byID := make(map[client.ID]BucketDescription, len(ds))
 	graph, err := cowGraphDescriptions(ds)
 	if err != nil {
@@ -49,6 +49,35 @@ func (r *rangeManager) placementShapes(group string, ds []BucketDescription, ima
 			copies = max(copies, r.replicaRemovalCount(quotaPolicy(byID[k])))
 			for _, row := range image.bucketEntries(k) {
 				leaves[row.Start] = max(leaves[row.Start], row.PrefixBits)
+			}
+		}
+		// Split only along a blocked key. A single record is indivisible.
+		// Counts and bytes come from the owner's incremental range accounting.
+		if len(family) == 1 && copies == 1 {
+			for _, h := range hints {
+				if client.ID(h.bucket) != id || h.records < 2 {
+					continue
+				}
+				row, ok := image.lookup(id, client.ObjectID(h.object))
+				if !ok || len(row.Locations) != 1 || row.OwnerEpoch != h.epoch {
+					continue
+				}
+				for n := h.bytes; row.PrefixBits < 256; n = (n + 1) / 2 {
+					left, right, e := client.SplitRange(row)
+					if e != nil {
+						break
+					}
+					leaves[left.Start] = max(leaves[left.Start], left.PrefixBits)
+					leaves[right.Start] = max(leaves[right.Start], right.PrefixBits)
+					if n <= 8<<20 {
+						break
+					}
+					row = left
+					if bytes.Compare(h.object[:], right.Start[:]) >= 0 {
+						row = right
+					}
+				}
+				break
 			}
 		}
 		starts := make([]client.ObjectID, 0, len(leaves))

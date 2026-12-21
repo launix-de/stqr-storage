@@ -91,13 +91,13 @@ func (r *rangeManager) placementRequired(d BucketDescription, entry client.Range
 // Only add optional read copies on sustained contention. Use hysteresis for
 // creation and retirement. Never publish a partial solution as a valid NEXT.
 
-func (r *rangeManager) planTargets(image *placementImage, group string, descriptions []BucketDescription, now time.Time, remote map[rangeMetricKey]placementMeasurement, fresh ...bool) *placementTargetMap {
+func (r *rangeManager) planTargets(image *placementImage, group string, descriptions []BucketDescription, now time.Time, remote map[rangeMetricKey]placementMeasurement, hints []rangePressure, fresh ...bool) *placementTargetMap {
 	s := r.server
 	view := s.currentSystem.Load()
 	if image == nil || view == nil {
 		return nil
 	}
-	shapes, current, byBucket, widths := r.placementShapes(group, descriptions, image)
+	shapes, current, byBucket, widths := r.placementShapes(group, descriptions, image, hints)
 	if byBucket == nil {
 		return nil
 	}
@@ -158,9 +158,22 @@ func (r *rangeManager) planTargets(image *placementImage, group string, descript
 	// Storage-access bytes include RAM, coordination and migration, not a
 	// measured hardware bottleneck. Healthy maps are incumbents, not permission
 	// to copy data. Keep the cheap mandatory/capacity checks live on every wake.
+	needs := map[rangeMetricKey]rangePressure{}
+	for _, h := range hints {
+		for i, x := range shapes {
+			if x.bucket == client.ID(h.bucket) && current[i].OwnerEpoch == h.epoch && (rangePlan{Moving: current[i]}).contains(h.object) {
+				k := rangeMetricKey{x.bucket, x.start, x.bits}
+				if old, ok := needs[k]; !ok || h.needed > old.needed {
+					needs[k] = h
+				}
+				break
+			}
+		}
+	}
 	required := make([]bool, len(shapes))
 	for i, shape := range shapes {
-		required[i] = r.placementRequired(byBucket[shape.bucket], current[i], shape.copies, eligibleVolumes[shape.bucket], pressured)
+		_, blocked := needs[rangeMetricKey{shape.bucket, shape.start, shape.bits}]
+		required[i] = blocked || r.placementRequired(byBucket[shape.bucket], current[i], shape.copies, eligibleVolumes[shape.bucket], pressured)
 	}
 	mixed := placementTargetSeed(group, result.membership, shapes, current, byBucket)
 	families := planCOWComponents(shapes, current, required, widths)
@@ -296,6 +309,14 @@ func (r *rangeManager) planTargets(image *placementImage, group string, descript
 			}
 		}
 		input.Work[i] = placementWorkload{Members: len(families[i]), Physical: float64(movement), Read: read, Write: write, Growth: measurement.growth, Primary: source, Replicated: len(entry.Locations) > 1}
+		var headroom uint64
+		blocked := map[client.ID]bool{}
+		for _, member := range families[i] {
+			if h, ok := needs[rangeMetricKey{member.bucket, member.start, member.bits}]; ok {
+				blocked[client.ID(h.failed)] = true
+				headroom = max(headroom, h.needed)
+			}
+		}
 		for _, id := range eligible[shape.bucket] {
 			destination := destinations[id]
 			if len(entry.Locations) == 0 && destination.free == 0 {
@@ -314,7 +335,7 @@ func (r *rangeManager) planTargets(image *placementImage, group string, descript
 					break
 				}
 			}
-			if stays && pressured[destination.volume.ID] {
+			if blocked[destination.volume.ID] || stays && pressured[destination.volume.ID] {
 				continue
 			}
 			if valid && !measured && !stays {
@@ -336,6 +357,7 @@ func (r *rangeManager) planTargets(image *placementImage, group string, descript
 			if stays {
 				allocate, move = 0, 0
 			}
+			allocate = addCapacity(allocate, headroom)
 			charge := uint64(0)
 			if shape.copies > len(entry.Locations) {
 				charge = allocate
@@ -505,12 +527,18 @@ func publishedStep(target placementTarget, before client.MapPatch) (rangePlan, b
 	goal := quotaPolicy(d)
 	makePlan := func(loc client.Location, next []client.Location, add, remove, promote, relocate bool) (rangePlan, bool) {
 		if len(entry.Locations) == 1 && !add {
-			p, err := planRangeMove(before, entry, loc.Node, volume.ID(loc.Volume), loc.Class, 0)
+			moving := entry
+			moving.Start, moving.PrefixBits = target.shape.start, target.shape.bits
+			p, err := planRangeMove(before, moving, loc.Node, volume.ID(loc.Volume), loc.Class, 0)
 			if err != nil {
 				return rangePlan{}, false
 			}
 			if len(target.locations) == 1 {
-				p.After.Entries[0].PolicyVersion = goal.Version
+				for i, row := range p.After.Entries {
+					if row.Start == moving.Start {
+						p.After.Entries[i].PolicyVersion = goal.Version
+					}
+				}
 			}
 			return p, p.validate() == nil
 		}

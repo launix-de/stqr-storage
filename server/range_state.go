@@ -517,6 +517,15 @@ func (r *rangeManager) reserve(p rangePlan, sourceBoot ...client.ID) error {
 				}
 			}
 		}
+		// Register a split before the first shadow record is imported. The
+		// active transaction then keeps this counter in the ownership partition.
+		if p.Moving.PrefixBits > p.Before.Entries[0].PrefixBits {
+			seed, err := observeRangeAccounting(store, p, false)
+			if err != nil {
+				return err
+			}
+			defer store.ReleaseAccountingRange(seed.token)
+		}
 		stats := store.Stats()
 		h, err := store.Open(false)
 		if err != nil {

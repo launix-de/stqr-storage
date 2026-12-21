@@ -52,8 +52,21 @@ func (c *clusterController) attachNext(ctx context.Context, b *systemBundle, pat
 			if rows == nil {
 				rows = intent.current.bucketEntries(id)
 			}
-			index := slices.IndexFunc(rows, func(row client.RangeEntry) bool { return row.Start == t.shape.start && row.PrefixBits == t.shape.bits })
-			if index < 0 {
+			index := slices.IndexFunc(rows, func(row client.RangeEntry) bool {
+				return (rangePlan{Moving: row}).contains(volume.ObjectID(t.shape.start))
+			})
+			for index >= 0 && rows[index].PrefixBits < t.shape.bits {
+				left, right, err := client.SplitRange(rows[index])
+				if err != nil {
+					return err
+				}
+				rows[index] = left
+				rows = slices.Insert(rows, index+1, right)
+				if !(rangePlan{Moving: left}).contains(volume.ObjectID(t.shape.start)) {
+					index++
+				}
+			}
+			if index < 0 || rows[index].Start != t.shape.start || rows[index].PrefixBits != t.shape.bits {
 				return errControlConflict
 			}
 			row := &rows[index]
@@ -214,9 +227,11 @@ func (r *rangeManager) advanceGroup(c *pgRebuildCatalog, group string) error {
 	ds := c.groups[group]
 	var plans []rangePlan
 	r.mu.Lock()
-	for _, t := range r.txns {
-		if t.plan.Source == r.node && r.active(t) && slices.ContainsFunc(ds, func(d BucketDescription) bool { return d.ID == t.plan.Before.Bucket.String() }) {
-			plans = append(plans, t.plan)
+	for _, d := range ds {
+		for _, t := range r.activeBucketLocked(newVolumeID(d.ID)) {
+			if t.plan.Source == r.node && r.active(t) {
+				plans = append(plans, t.plan)
+			}
 		}
 	}
 	r.mu.Unlock()
@@ -292,7 +307,7 @@ func (r *rangeManager) advanceGroup(c *pgRebuildCatalog, group string) error {
 		}
 	}
 	if members[0] != r.node {
-		return nil
+		return r.forwardPressure(ctx, members[0], ds)
 	}
 	if !pending {
 		if view.manifest.Sequence != c.sequence {
@@ -301,6 +316,10 @@ func (r *rangeManager) advanceGroup(c *pgRebuildCatalog, group string) error {
 		targets, err := r.coordinatedTargets(c, group)
 		if err != nil {
 			return err
+		}
+		if targets.pending != 0 {
+			// A new topology, policy or pressure event retries an infeasible plan.
+			return nil
 		}
 		if !slices.ContainsFunc(targets.targets, func(t placementTarget) bool {
 			row, ok := cur.lookup(t.shape.bucket, t.shape.start)

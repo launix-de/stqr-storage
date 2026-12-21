@@ -2,6 +2,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"math"
@@ -372,12 +373,37 @@ func (r *rangeManager) streamDiff(ctx context.Context, p rangePlan, t *rangeTxn)
 		if err := r.sendCut(ctx, p, prior); err != nil {
 			return err
 		}
-		if prior.Through == p.lastKey() {
-			return nil
+	}
+	var seed *rangeAccountingSeed
+	if len(stores) == 1 && p.Moving.PrefixBits > p.Before.Entries[0].PrefixBits {
+		v := stores[0]
+		var err error
+		seed, err = observeRangeAccounting(v, p, true)
+		if err != nil {
+			return err
 		}
+		defer v.ReleaseAccountingRange(seed.token)
+	}
+	if prior != nil && prior.Through == p.lastKey() && (seed == nil || !seed.needed) {
+		return nil
 	}
 	for _, v := range stores {
 		err := r.walkReceipts(ctx, p, v, func(records []volume.RequestRecord) error {
+			if seed != nil && seed.needed {
+				h, e := v.Open(false)
+				if e != nil {
+					return e
+				}
+				for _, rec := range records {
+					a, e := h.AccountingForRequest(rec.ID)
+					if e != nil {
+						h.Close()
+						return e
+					}
+					seed.add(a)
+				}
+				h.Close()
+			}
 			e := rangeMessage(peerRangeReceipts, p.id())
 			for _, rec := range records {
 				e.B = append(e.B, encodeRangeReceipt(rec)...)
@@ -395,7 +421,7 @@ func (r *rangeManager) streamDiff(ctx context.Context, p rangePlan, t *rangeTxn)
 	incremental := len(stores) == 1 && !p.ram() && !p.ReplicaAdd && !p.ReplicaRelocate && (p.Source != p.Target || p.localMove())
 	for _, v := range stores {
 		var after *volume.ObjectID
-		if prior != nil {
+		if prior != nil && (seed == nil || !seed.needed) {
 			after = &prior.Through
 		}
 		for {
@@ -403,18 +429,25 @@ func (r *rangeManager) streamDiff(ctx context.Context, p rangePlan, t *rangeTxn)
 				return err
 			}
 			allowDelete := r.closeDeleteWindow(t)
-			h, err := v.Open(false)
-			if err != nil {
-				return err
-			}
-			rows, err := p.scanObjects(h, after, 32)
-			h.Close()
+			rows, err := p.inventoryPage(v, seed, after)
 			if err != nil {
 				return err
 			}
 			last := p.lastKey()
 			if len(rows) == 32 {
 				last = rows[len(rows)-1].Key.Object
+			}
+			if seed != nil && seed.needed && last == p.lastKey() {
+				if err = v.SeedAccountingRange(seed.token, seed.totals); err != nil {
+					return err
+				}
+			}
+			if prior != nil && bytes.Compare(last[:], prior.Through[:]) <= 0 {
+				if last == p.lastKey() {
+					return nil
+				}
+				after = &last
+				continue
 			}
 			var cut *keyCut
 			if incremental {

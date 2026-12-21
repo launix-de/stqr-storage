@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"math"
+	"slices"
 	"sync"
 	"time"
 
@@ -160,6 +161,9 @@ func (r *rangeManager) placementPeer(actor client.ID, body []byte) ([]byte, erro
 		}
 		return e.B, nil
 	}
+	if action == 1 {
+		return nil, r.receivePressure(actor, image, &d)
+	}
 	if action != 0 {
 		return nil, client.ErrProtocol
 	}
@@ -274,7 +278,16 @@ func (r *rangeManager) solveGroup(group string, ds []BucketDescription, fresh ..
 	if len(fresh) > 0 {
 		incumbents = r.server.placementIncumbents(image, ds)
 	}
-	shapes, current, dsByID, _ := r.placementShapes(group, ds, incumbents)
+	var hints []rangePressure
+	if len(fresh) == 0 {
+		r.mu.Lock()
+		hints = slices.Clone(r.pressures)
+		r.mu.Unlock()
+		for i := range hints {
+			r.describePressure(&hints[i])
+		}
+	}
+	shapes, current, dsByID, _ := r.placementShapes(group, ds, incumbents, hints)
 	if dsByID == nil {
 		return nil, errControlConflict
 	}
@@ -325,7 +338,7 @@ func (r *rangeManager) solveGroup(group string, ds []BucketDescription, fresh ..
 	if image != r.server.placement.Load() {
 		return nil, errControlConflict
 	}
-	result := r.planTargets(incumbents, group, ds, time.Now(), remote, fresh...)
+	result := r.planTargets(incumbents, group, ds, time.Now(), remote, hints, fresh...)
 	if result == nil {
 		return nil, errControlConflict
 	}

@@ -2,64 +2,51 @@
 package server
 
 import (
+	"context"
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
-	"time"
+	"slices"
 )
 
 type rangePressure struct {
-	bucket    volume.ID
-	object    volume.ObjectID
-	needed    uint64
-	failed    volume.ID
-	requested time.Time
-	checked   time.Time
+	bytes, records uint64
+	bucket         volume.ID
+	object         volume.ObjectID
+	needed         uint64
+	failed         volume.ID
+	epoch          uint64
 }
 
-// Volatile scheduling hints are bounded; neither an admission promise nor an
-// ownership decision is made here. A retry recreates a dropped hint. All actual
-// movement still uses the normal durable source/target handoff barriers.
 func (r *rangeManager) requestSpace(bucket volume.ID, object volume.ObjectID, needed uint64, failed ...volume.ID) bool {
-	b, err := r.server.Bucket(bucket)
-	if err != nil {
+	image := r.server.placement.Load()
+	if image == nil {
 		return false
 	}
-	d := b.Describe()
-	if d.Policy.StorageStrategy == "ram" {
+	row, ok := image.lookup(client.ID(bucket), client.ObjectID(object))
+	if !ok || len(row.Locations) == 0 || row.Runtime != (client.ID{}) || row.Locations[0].Node != r.node {
 		return false
 	}
-	hint := rangePressure{bucket: bucket, object: object, needed: needed, requested: time.Now()}
-	if len(failed) > 0 {
-		hint.failed = failed[0]
+	disk := volume.ID(row.Locations[0].Volume)
+	if len(failed) > 0 && failed[0] != (volume.ID{}) {
+		disk = failed[0]
 	}
+	return r.queuePressure(rangePressure{bucket: bucket, object: object, needed: needed, failed: disk, epoch: row.OwnerEpoch})
+}
+
+func (r *rangeManager) queuePressure(h rangePressure) bool {
 	r.mu.Lock()
-	// A foreground retry must not repeatedly scan the bucket while the same
-	// durable handoff is already progressing. This is only a wait hint; it
-	// neither grants capacity nor acknowledges the original mutation.
-	for _, tx := range r.txns {
-		if tx.plan.Source == r.node && tx.plan.Before.Bucket == client.ID(bucket) && r.active(tx) && tx.plan.contains(object) {
-			r.mu.Unlock()
+	defer r.mu.Unlock()
+	for _, tx := range r.activeBucketLocked(h.bucket) {
+		if r.active(tx) && tx.plan.contains(h.object) {
 			return true
 		}
 	}
-	for _, prior := range r.pressures {
-		if prior.bucket == bucket && prior.object == object {
-			if hint.failed == prior.failed && needed <= prior.needed && time.Since(prior.checked) < 750*time.Millisecond {
-				r.mu.Unlock()
+	for i, old := range r.pressures {
+		if old.bucket == h.bucket && old.object == h.object {
+			if h.epoch == old.epoch && h.failed == old.failed && h.needed <= old.needed {
 				return true
 			}
-			hint.requested = prior.requested
-			hint.needed = max(needed, prior.needed)
-			break
-		}
-	}
-	r.mu.Unlock()
-	hint.checked = time.Now()
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	for i, prior := range r.pressures {
-		if prior.bucket == bucket && prior.object == object {
-			r.pressures[i] = hint
+			r.pressures[i] = h
 			r.requestRebuild()
 			return true
 		}
@@ -67,9 +54,84 @@ func (r *rangeManager) requestSpace(bucket volume.ID, object volume.ObjectID, ne
 	if len(r.pressures) >= 128 {
 		r.pressures = r.pressures[1:]
 	}
-	r.pressures = append(r.pressures, hint)
+	r.pressures = append(r.pressures, h)
 	r.requestRebuild()
 	return true
+}
+
+// Bundle only outstanding failed admissions. The coordinator determines
+// the range and the destination from the same CUR as all other constraints.
+func (r *rangeManager) forwardPressure(ctx context.Context, node client.ID, ds []BucketDescription) error {
+	r.mu.Lock()
+	hints := slices.Clone(r.pressures)
+	r.mu.Unlock()
+	if len(hints) == 0 {
+		return nil
+	}
+	var send []rangePressure
+	for _, h := range hints {
+		if slices.ContainsFunc(ds, func(d BucketDescription) bool { return d.ID == h.bucket.String() }) {
+			send = append(send, h)
+		}
+	}
+	if len(send) == 0 {
+		return nil
+	}
+	e := r.placementRequest(1)
+	for _, h := range send {
+		e.ID(client.ID(h.bucket))
+		e.B = append(e.B, h.object[:]...)
+		e.V(h.epoch)
+		e.ID(client.ID(h.failed))
+		e.V(h.needed)
+		r.describePressure(&h)
+		e.V(h.bytes)
+		e.V(h.records)
+	}
+	if _, err := (peerControlParticipants{runtime: r.server.control}).call(ctx, node, peerPGPlacement, e.B); err != nil {
+		return err
+	}
+	r.consumePressure(send)
+	return nil
+}
+func (r *rangeManager) consumePressure(sent []rangePressure) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.pressures = slices.DeleteFunc(r.pressures, func(h rangePressure) bool { return slices.Contains(sent, h) })
+}
+func (r *rangeManager) receivePressure(actor client.ID, image *placementImage, d *client.Decoder) error {
+	var hints []rangePressure
+	for len(d.B) > 0 {
+		h := rangePressure{bucket: volume.ID(d.ID())}
+		copy(h.object[:], d.Take(32))
+		h.epoch = d.V()
+		h.failed = volume.ID(d.ID())
+		h.needed = d.V()
+		h.bytes, h.records = d.V(), d.V()
+		if d.Err != nil || len(hints) >= 128 {
+			return client.ErrProtocol
+		}
+		row, ok := image.lookup(client.ID(h.bucket), client.ObjectID(h.object))
+		if !ok || row.OwnerEpoch != h.epoch {
+			continue
+		}
+		if len(row.Locations) == 0 || row.Locations[0].Node != actor || !slices.ContainsFunc(row.Locations, func(loc client.Location) bool { return loc.Volume == client.ID(h.failed) }) {
+			return ErrBucketForbidden
+		}
+		b, err := r.server.Bucket(h.bucket)
+		if err != nil {
+			return err
+		}
+		members, err := r.placementMembers(b.storageDescription())
+		if err != nil || members[0] != r.node {
+			return errControlConflict
+		}
+		hints = append(hints, h)
+	}
+	for _, h := range hints {
+		r.queuePressure(h)
+	}
+	return d.Done()
 }
 
 // Set the latch before signalling. A reason arriving during a round belongs
@@ -86,5 +148,12 @@ func (r *rangeManager) signalRebuild() {
 	select {
 	case r.rebuildWake <- struct{}{}:
 	default:
+	}
+}
+
+func (r *rangeManager) describePressure(h *rangePressure) {
+	p, ok := r.server.routingPatch(h.bucket, h.object)
+	if ok && p.Entries[0].Locations[0].Node == r.node && p.Entries[0].OwnerEpoch == h.epoch {
+		h.bytes, _, h.records, _ = r.placementCostTotals(p, p.Entries[0])
 	}
 }
