@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"slices"
 
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
@@ -194,9 +195,45 @@ func (c *clusterController) plannedQuotaAllocations(ctx context.Context, claim c
 			}
 		}
 	}
+	// A HOLD contributes no live bytes. Include only the newly proven
+	// ranges in the target's cut, even if the quota itself is unchanged.
+	restored := map[client.ID]volume.BucketStorage{}
+	if x := claim.Exclusion; x != nil && x.Restore != nil {
+		for _, o := range view.manifest.VolumeRecoveries {
+			if !slices.Contains(x.Restore.Origins, o.ID) {
+				continue
+			}
+			id := o.Before.Bucket
+			if findQuota(previous, id) == nil {
+				continue
+			}
+			totals := restored[id]
+			for _, vid := range o.Volumes {
+				store := c.server.recoveryStore(volume.ID(vid))
+				if store == nil {
+					return nil, errControlConflict
+				}
+				usage, known, e := store.QueryAccountingRangeUsage(volume.AccountingRange{Bucket: volume.ID(id), Start: volume.ObjectID(o.After.Start), PrefixBits: o.After.PrefixBits}, false)
+				if e != nil {
+					return nil, e
+				}
+				if !known {
+					return nil, volume.ErrAccountingNotReady
+				}
+				if totals.Logical, e = costAdd(totals.Logical, usage.Logical); e != nil {
+					return nil, e
+				}
+				if totals.Physical, e = costAdd(totals.Physical, usage.Physical); e != nil {
+					return nil, e
+				}
+			}
+			restored[id] = totals
+		}
+	}
 	add := func(id client.ID, limit uint64, kind string) {
 		_, clone := q.Inherited[id.String()]
-		if old := findQuota(previous, id); !clone && old != nil && old.Limit == limit && old.Accounting == kind && equalControlMembership(previous.manifest.Membership, view.manifest.Membership) {
+		_, restore := restored[id]
+		if old := findQuota(previous, id); !restore && !clone && old != nil && old.Limit == limit && old.Accounting == kind && equalControlMembership(previous.manifest.Membership, view.manifest.Membership) {
 			out = append(out, *old)
 			return
 		}
@@ -232,6 +269,16 @@ func (c *clusterController) plannedQuotaAllocations(ctx context.Context, claim c
 		for i, n := range cuts {
 			if n.Node != member.ID || n.Grants == 0 {
 				return nil, client.ErrProtocol
+			}
+			if usage, ok := restored[q.Domains[i].Bucket]; ok && member.ID == claim.Exclusion.Restore.Target {
+				delta := usage.Logical
+				if q.Domains[i].Accounting == "physical" {
+					delta = usage.Physical
+				}
+				n.Bytes, err = costAdd(n.Bytes, delta)
+				if err != nil {
+					return nil, err
+				}
 			}
 			q.Domains[i].Nodes = append(q.Domains[i].Nodes, n)
 		}

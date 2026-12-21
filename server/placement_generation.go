@@ -78,7 +78,7 @@ func (c *clusterController) attachNext(b *systemBundle, patches []client.MapPatc
 			row.OwnerEpoch++
 			row.PolicyVersion = goal.Version
 			row.Runtime = t.runtime
-			if row.OwnerEpoch == 0 || !validCopies(goal, view.manifest.Membership, policies, *row) {
+			if row.OwnerEpoch == 0 || !c.server.validGoal(goal, view.manifest.Membership, policies, *row) {
 				return errControlConflict
 			}
 			next[id] = rows
@@ -346,7 +346,7 @@ func (r *rangeManager) advanceGroup(c *pgRebuildCatalog, group string) error {
 			return err
 		}
 		if load != nil {
-			r.loads.CompareAndDelete(group, load)
+			r.consumeLoad(group, load.(*loadTrigger))
 		}
 		if targets.pending != 0 {
 			// A new topology, policy or pressure event retries an infeasible plan.
@@ -365,7 +365,7 @@ func (r *rangeManager) advanceGroup(c *pgRebuildCatalog, group string) error {
 			id := client.ID(newVolumeID(d.ID))
 			for _, row := range view.next.bucketEntries(id) {
 				old, ok := cur.lookup(id, row.Start)
-				if !ok || !slices.Equal(row.Locations, old.Locations) {
+				if !ok || row.Start != old.Start || row.PrefixBits != old.PrefixBits || !slices.Equal(row.Locations, old.Locations) {
 					return errControlConflict
 				}
 			}

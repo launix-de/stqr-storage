@@ -5,6 +5,7 @@ import (
 	"context"
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
+	"maps"
 	"slices"
 )
 
@@ -79,7 +80,7 @@ func (r *rangeManager) forwardPressure(ctx context.Context, node client.ID, ds [
 	e := r.placementRequest(1)
 	if load != nil {
 		e.U8(load.(*loadTrigger).reasons)
-		e.ID(client.ID(newVolumeID(ds[0].ID)))
+		e.ID(load.(*loadTrigger).bucket)
 	} else {
 		e.U8(0)
 	}
@@ -97,7 +98,7 @@ func (r *rangeManager) forwardPressure(ctx context.Context, node client.ID, ds [
 		return err
 	}
 	if load != nil {
-		r.loads.CompareAndDelete(group, load)
+		r.consumeLoad(group, load.(*loadTrigger))
 	}
 	r.consumePressure(send)
 	return nil
@@ -110,9 +111,11 @@ func (r *rangeManager) consumePressure(sent []rangePressure) {
 func (r *rangeManager) receivePressure(actor client.ID, image *placementImage, d *client.Decoder) error {
 	kind := d.U8()
 	var group string
+	var bucket client.ID
 	if kind != 0 {
-		b, err := r.server.Bucket(volume.ID(d.ID()))
-		if err != nil || kind & ^uint8(loadStorage|loadNetwork) != 0 {
+		bucket = d.ID()
+		b, err := r.server.Bucket(volume.ID(bucket))
+		if err != nil || kind & ^uint8(loadStorage|loadNetwork|loadQuiet) != 0 {
 			return client.ErrProtocol
 		}
 		desc := b.storageDescription()
@@ -154,7 +157,7 @@ func (r *rangeManager) receivePressure(actor client.ID, image *placementImage, d
 		return client.ErrProtocol
 	}
 	if kind != 0 {
-		r.requestLoad(group, kind)
+		r.requestLoad(group, kind, bucket)
 	}
 	for _, h := range hints {
 		r.queuePressure(h)
@@ -187,15 +190,45 @@ func (r *rangeManager) describePressure(h *rangePressure) {
 	}
 }
 
-type loadTrigger struct{ reasons uint8 }
+type loadTrigger struct {
+	reasons uint8
+	bucket  client.ID
+	pending map[client.ID]uint8
+}
 
-func (r *rangeManager) requestLoad(group string, kind uint8) {
+func (r *rangeManager) requestLoad(group string, kind uint8, bucket client.ID) {
 	for {
-		current, ok := r.loads.LoadOrStore(group, &loadTrigger{kind})
-		if !ok || r.loads.CompareAndSwap(group, current, &loadTrigger{kind | current.(*loadTrigger).reasons}) {
+		next := &loadTrigger{reasons: kind, bucket: bucket}
+		previous, loaded := r.loads.LoadOrStore(group, next)
+		if !loaded {
+			break
+		}
+		prior := previous.(*loadTrigger)
+		next.pending = maps.Clone(prior.pending)
+		if prior.bucket != bucket {
+			if next.pending == nil {
+				next.pending = map[client.ID]uint8{}
+			}
+			next.pending[prior.bucket] = prior.reasons
+			delete(next.pending, bucket)
+		}
+		if r.loads.CompareAndSwap(group, prior, next) {
 			break
 		}
 	}
 	r.needRebuild.Store(true)
 	r.signalRebuild()
+}
+
+func (r *rangeManager) consumeLoad(group string, done *loadTrigger) {
+	for id, kind := range done.pending {
+		next := &loadTrigger{bucket: id, reasons: kind, pending: maps.Clone(done.pending)}
+		delete(next.pending, id)
+		if r.loads.CompareAndSwap(group, done, next) {
+			r.needRebuild.Store(true)
+			r.signalRebuild()
+		}
+		return
+	}
+	r.loads.CompareAndDelete(group, done)
 }

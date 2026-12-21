@@ -137,8 +137,9 @@ func TestRecoveryQuotaRejectionDoesNotFreezeCluster(t *testing.T) {
 		}
 	}
 	setLimit(64 << 10)
-	if status, _ := commitTestRecoveredVolumes(t, target, admin, id); status != 507 {
-		t.Fatal("overfull rescued bucket", status)
+	if status, req := commitTestRecoveredVolumes(t, target, admin, id); status != 507 {
+		op, _ := target.node.operation(req.ID.String())
+		t.Fatal("overfull rescued bucket", status, op.Detail)
 	}
 	if target.node.forceFrozen() {
 		t.Fatal("unprepared takeover left cluster frozen")
@@ -332,23 +333,47 @@ func commitTestRecoveredVolumes(t *testing.T, node *daemonTestNode, admin Bootst
 func TestRecoveryRequiresCompleteCohort(t *testing.T) {
 	source, target := startAutomaticDaemonPair(t, false)
 	first := addTestVolume(t, source.node, "one", "hdd", 4<<20)
+	second := addTestVolume(t, source.node, "two", "hdd", 4<<20)
 	bucket, _ := createProtocolBucket(t, source.node, "cohort")
 	admin := source.node.cfg.Auth.BootstrapAdmin
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	c, err := client.Dial(ctx, source.node.cfg.Node.Advertise, admin.Username, admin.Password, client.BucketID(bucket.ID()), "fs")
-	if err != nil {
+	// Recreate an imported unpinned range. New buckets have explicit volume
+	// pins and cannot be made into a cohort by overflowing the first disk.
+	for _, n := range []*Server{source.node, target.node} {
+		view := *n.currentSystem.Load()
+		view.patches = append([]client.MapPatch(nil), view.patches...)
+		for i, p := range view.patches {
+			if p.Bucket == client.ID(bucket.ID()) {
+				p.Entries = view.placement.bucketEntries(p.Bucket)
+				p.Entries[0].Locations[0].Volume = client.ID{}
+				view.patches[i] = p
+			}
+		}
+		image, err := buildPlacement(view.patches)
+		if err != nil {
+			t.Fatal(err)
+		}
+		view.placement = image
+		n.currentSystem.Store(&view)
+		n.placement.Store(image)
+	}
+	source.node.dirtyVolumeAuthority()
+	if err := source.node.ensureVolumeAuthority(); err != nil {
 		t.Fatal(err)
 	}
 	payload := bytes.Repeat([]byte{7}, 2<<20)
-	if _, err = c.Put(ctx, client.ObjectID{1}, payload, client.PutOptions{}); err != nil {
-		t.Fatal(err)
+	for i, id := range []string{first.VolumeID, second.VolumeID} {
+		h, err := source.node.volumes[id].store.Open(true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = h.Put(volume.Key{Bucket: bucket.ID(), Object: volume.ObjectID{byte(i + 1)}}, payload, volume.Options{})
+		h.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
-	second := addTestVolume(t, source.node, "two", "hdd", 4<<20)
-	if _, err = c.Put(ctx, client.ObjectID{2}, payload, client.PutOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	c.Close()
 	paths := []string{source.node.volumes[first.VolumeID].config.Path, source.node.volumes[second.VolumeID].config.Path}
 	beginTestNodeRecovery(t, source, target)
 	one, err := target.node.StageRecoveryVolume("one", rescueVolumeFile(t, target.node, paths[0]))
@@ -369,7 +394,7 @@ func TestRecoveryRequiresCompleteCohort(t *testing.T) {
 	if status, _ := commitTestRecoveredVolumes(t, target, admin, one, two); status != 200 {
 		t.Fatal("complete cohort", status)
 	}
-	c, err = client.Dial(ctx, target.node.cfg.Node.Advertise, admin.Username, admin.Password, client.BucketID(bucket.ID()), "fs")
+	c, err := client.Dial(ctx, target.node.cfg.Node.Advertise, admin.Username, admin.Password, client.BucketID(bucket.ID()), "fs")
 	if err != nil {
 		t.Fatal(err)
 	}

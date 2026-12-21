@@ -293,13 +293,11 @@ func replicaOpcode(op uint16) uint8 {
 }
 
 func (b *Bucket) prepareReplicated(ctx context.Context, v *volume.Volume, key volume.Key, entry client.RangeEntry, opcode uint16, offset, length uint64, src io.Reader, expected []byte, opts volume.Options, guard *stripelock.Guard) (volume.Result, error) {
-	h, acquired, err := v.TryOpenGuarded(true, guard)
+	h, err := tryObjectHandle(v, true, opts.Accepted, guard)
 	if err != nil {
 		return volume.Result{}, err
 	}
-	if !acquired {
-		return volume.Result{}, &metadataAdmissionWait{volume: v}
-	}
+
 	defer h.Close()
 	prior, known, err := h.ReplicaStatus(opts.RequestID)
 	if err != nil {
@@ -380,6 +378,12 @@ func (s *Server) replicaPeerMessage(m client.Message, actor client.ID) ([]byte, 
 func (s *Server) replicaAuthorityAttempt(m client.Message, actor client.ID) (reply []byte, err error) {
 	if m.Kind != client.Request {
 		return nil, fail(400, "replica transition requires a request")
+	}
+	if m.Opcode == peerReadCopy {
+		return s.validateReadCopy(m.Body, actor)
+	}
+	if m.Opcode == peerReplicaSync {
+		return nil, s.checkpointReplica(m.Body, actor)
 	}
 	if m.Opcode == peerReplicaTopologyReady || m.Opcode == peerReplicaTopologyCleanup {
 		return nil, client.ErrProtocol
@@ -620,12 +624,9 @@ func (s *Server) publishReplicaLocal(m client.Message, header replicaHeader, act
 		localOptions.AdmissionTag = quotaTicket.tag
 		defer func() { s.finishPhysicalQuotaTicket(quotaTicket, err) }()
 	}
-	h, acquired, err := v.TryOpenGuarded(true, admission.guard)
+	h, err := tryObjectHandle(v, true, localOptions.Accepted || m.Opcode == peerReplicaForget, admission.guard)
 	if err != nil {
 		return nil, err
-	}
-	if !acquired {
-		return nil, &metadataAdmissionWait{volume: v}
 	}
 	defer h.Close()
 	switch m.Opcode {
@@ -680,9 +681,9 @@ func (s *Server) publishReplicaLocal(m client.Message, header replicaHeader, act
 			if record.Binding != header.Binding {
 				return nil, volume.ErrPrecondition
 			}
-			return nil, nil
+			return s.replicaMark(h, localOptions.Accepted)
 		}
-		if err = h.DecideReplica(header.Request.ID, header.Binding); err != nil {
+		if err = h.DecideReplicaWithOptions(header.Request.ID, header.Binding, localOptions); err != nil {
 			return nil, err
 		}
 		s.noteBucketUsagePublication(header.Request.Key.Bucket)
@@ -692,7 +693,10 @@ func (s *Server) publishReplicaLocal(m client.Message, header replicaHeader, act
 				s.objectSubscriptions.publish(header.Request.Key, result.Info, h, v)
 			}
 		}
-		return nil, err
+		if err != nil {
+			return nil, err
+		}
+		return s.replicaMark(h, localOptions.Accepted)
 	case peerReplicaCommitted:
 		record, ok, err := h.ReplicaStatus(header.Request.ID)
 		if err != nil {
@@ -725,6 +729,7 @@ func replicaWire(h replicaHeader) client.Encoder {
 // A phase joins every RPC before advancing or returning an error. In
 // particular, no local success can race a follower still serving old bytes.
 func replicaPhase(locations []client.Location, send func(int, client.Location) error) error {
+	locations = requiredLocations(locations)
 	if len(locations) == 2 && locations[0].Role == 0 && locations[1].Role == 1 {
 		return send(1, locations[1])
 	}
@@ -811,7 +816,10 @@ func (r *replicaManager) decisionPeers(ctx context.Context, entry client.RangeEn
 	return replicaPhase(entry.Locations, func(_ int, loc client.Location) error {
 		h := header
 		h.Volume = volume.ID(loc.Volume)
-		_, err := r.call(ctx, loc.Node, opcode, replicaWire(h).B)
+		raw, err := r.call(ctx, loc.Node, opcode, replicaWire(h).B)
+		if err == nil && opcode == peerReplicaCommit && h.Options.Accepted {
+			return r.server.noteReplica(h.Request.Key.Bucket, loc, raw)
+		}
 		return err
 	})
 }

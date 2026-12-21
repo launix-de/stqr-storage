@@ -30,7 +30,7 @@ type placementImage struct {
 	replication                      map[client.ID]bucketReplicationStatus
 	underreplicatedBuckets           uint64
 	failedRanges                     uint64
-	hasRAMRuntime                    bool
+	hasRAMRuntime, hasReadCopies     bool
 	replicationGroups                map[string]groupReplicationStatus
 }
 
@@ -65,6 +65,7 @@ func buildPlacement(patches []client.MapPatch) (*placementImage, error) {
 			for _, loc := range r.Locations {
 				maphash.WriteComparable(&hash, loc)
 			}
+			image.hasReadCopies = image.hasReadCopies || hasReadCopy(r.Locations)
 			image.hasRAMRuntime = image.hasRAMRuntime || r.Runtime != (client.ID{})
 			counters := image.counters[p.Bucket]
 			if counters.copies == nil {
@@ -73,7 +74,7 @@ func buildPlacement(patches []client.MapPatch) (*placementImage, error) {
 			copies := 0
 			if r.State != 4 && r.State != 5 {
 				for _, loc := range r.Locations {
-					if loc.Role <= 1 {
+					if loc.Role <= 1 && loc.Flags&readCopy == 0 {
 						copies++
 					}
 				}
@@ -244,6 +245,7 @@ func (base *placementImage) withProgress(view *systemView, changes map[client.ID
 		if err != nil {
 			return nil, err
 		}
+		out.hasReadCopies = out.hasReadCopies || delta.hasReadCopies
 		for _, old := range base.bucketEntries(id) {
 			if old.State == 0 && len(old.Locations) > 1 {
 				out.primaries[old.Locations[0].Node]--

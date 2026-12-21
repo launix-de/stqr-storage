@@ -235,6 +235,13 @@ func (s *Server) rangePeerMessagePermitted(m client.Message, actor client.ID, so
 		if err != nil {
 			return nil, err
 		}
+		if p.ReplicaPromote {
+			// The coordinator and the previous owner already receive DONE.
+			// Only the new primary can execute the remaining steps.
+			if b, e := s.Bucket(volume.ID(p.Before.Bucket)); e == nil {
+				r.resumePG(b.storageDescription().Policy.PlacementGroup)
+			}
+		}
 		return proof.MarshalBinary()
 	}
 	return nil, client.ErrProtocol

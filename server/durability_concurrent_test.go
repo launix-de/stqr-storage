@@ -213,3 +213,78 @@ func TestDefaultPutWaitsOnlyAtSync(t *testing.T) {
 		t.Fatal("failed barrier", err)
 	}
 }
+
+func TestReplicaVisibilityBeforeSync(t *testing.T) {
+	a, b := startAutomaticDaemonPair(t, false)
+	left := addReplicaDataVolume(t, a.node, "first", "hdd", 32<<20)
+	right := addReplicaDataVolume(t, b.node, "second", "hdd", 32<<20)
+	awaitReplicaDestinations(t, a.node, 2)
+	group := volume.ID(client.NewRequestID())
+	policy := storagePolicy(DefaultBucketPolicy())
+	policy.Redundancy = BucketRedundancy{Mode: "replication", Replicas: 2, ACK: "all"}
+	centralPGRequest(t, a.node, group, 0, PlacementMask{NodeSelection: "all", Storage: &policy})
+	bucket := replicaTestBucket(t, a.node, group, "deferred")
+	_, primary, _ := replicaPlacementNodes(t, a.node, b.node, bucket)
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	admin := a.node.cfg.Auth.BootstrapAdmin
+	c, err := client.Dial(ctx, primary.cfg.Node.Advertise, admin.Username, admin.Password, client.ID(bucket.ID()), "fs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	oid := client.ObjectID{17}
+	v := []*volume.Volume{left, right}
+	for _, store := range v {
+		if err := store.CheckpointThrough(store.Header().Generation); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err = c.Put(ctx, oid, []byte("vis"), client.PutOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	for i, store := range v {
+		if store.IsDurableThrough(store.Header().Generation) {
+			t.Errorf("PUT forced copy %d", i)
+		}
+	}
+	if _, err = c.Append(ctx, oid, []byte("ible"), client.AppendOptions{RequestID: client.NewRequestID()}); err != nil {
+		t.Fatal(err)
+	}
+	generations := []uint64{left.Header().Generation, right.Header().Generation}
+	for i, store := range v {
+		if store.IsDurableThrough(generations[i]) {
+			t.Errorf("copy %d already durable before Sync at generation %d", i, generations[i])
+		}
+	}
+	for _, n := range []*Server{a.node, b.node} {
+		live, e := n.Bucket(bucket.ID())
+		if e != nil {
+			t.Fatal(e)
+		}
+		data, _, e := live.Get(ctx, userPrincipal(t, a.node), volume.ObjectID(oid))
+		if e != nil || string(data) != "visible" {
+			t.Fatal("missing visible copy", e)
+		}
+	}
+	call := primary.replicas.call
+	primary.replicas.call = func(ctx context.Context, node client.ID, op uint16, body []byte) ([]byte, error) {
+		if op == peerReplicaSync {
+			return nil, fail(503, "required peer unavailable")
+		}
+		return call(ctx, node, op, body)
+	}
+	err = primary.syncReplicas(ctx, bucket.ID())
+	primary.replicas.call = call
+	if err == nil {
+		t.Fatal("Sync acknowledged without required peer")
+	}
+	if err = c.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for i, store := range v {
+		if !store.IsDurableThrough(generations[i]) {
+			t.Errorf("Sync missed copy %d", i)
+		}
+	}
+}

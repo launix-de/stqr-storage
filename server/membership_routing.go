@@ -133,6 +133,7 @@ func (b *Bucket) openSelectedRead(ctx context.Context, p principal, id volume.Ob
 // Every retry rechecks the same concrete permission after all guards unwind.
 func (b *Bucket) openSelectedReadPermission(ctx context.Context, p principal, id volume.ObjectID, permission BucketPermissions) (*volume.Volume, *volume.Handle, BucketDescription, volume.Info, error) {
 	for {
+		image := b.server.placement.Load()
 		v, h, d, prior, err := b.openSelectedReadAttempt(ctx, p, id, permission)
 		var rangeWait *rangeSnapshotWait
 		if errors.As(err, &rangeWait) {
@@ -143,6 +144,12 @@ func (b *Bucket) openSelectedReadPermission(ctx context.Context, p principal, id
 		}
 		var wait *metadataAdmissionWait
 		if !errors.As(err, &wait) {
+			if check := b.verifyReadCopy(ctx, id, image); check != nil {
+				if h != nil {
+					h.Close()
+				}
+				return nil, nil, d, volume.Info{}, check
+			}
 			return v, h, d, prior, err
 		}
 		// Attempt defers have released routing/key/admission guards. Wait only

@@ -25,9 +25,9 @@ func supportsReplicaPolicies(view *systemView, caps uint64) bool {
 	}
 	return view == nil || (view.manifest.ReplicationProtocol == 0 && !replicaPoliciesRequired(view.descriptions)) || (caps&client.CapabilityReplication != 0 && (view.manifest.ReplicationProtocol < 2 || caps&client.CapabilityReplicaTopology != 0))
 }
-func (s *Server) requireReplicaCapabilities(descriptions []BucketDescription, nodes []client.ID) error {
+func (s *Server) requireReplicaCapabilities(replicated bool, nodes []client.ID) error {
 	view := s.currentSystem.Load()
-	if !replicaPoliciesRequired(descriptions) && (view == nil || view.manifest.ReplicationProtocol == 0) {
+	if !replicated && (view == nil || view.manifest.ReplicationProtocol == 0) {
 		return nil
 	}
 	s.peerStatsMu.RLock()
@@ -43,9 +43,9 @@ func (s *Server) requireReplicaCapabilities(descriptions []BucketDescription, no
 	}
 	return nil
 }
-func (s *Server) preserveReplicaProtocol(bundle *systemBundle, descriptions []BucketDescription) error {
+func (s *Server) preserveReplicaProtocol(bundle *systemBundle, replicated bool) error {
 	view := s.currentSystem.Load()
-	if !replicaPoliciesRequired(descriptions) && (view == nil || view.manifest.ReplicationProtocol == 0) {
+	if !replicated && (view == nil || view.manifest.ReplicationProtocol == 0) {
 		return nil
 	}
 	var m systemManifest

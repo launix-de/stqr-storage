@@ -267,7 +267,7 @@ func withIdentitySetHandle[T any](h *Handle, keys []Key, requests []ID, buffered
 
 // Discover the immutable request/key binding, then acquire both identities in
 // one mask. Revalidate after acquisition; discovery itself is never authority.
-func withReplicaMutation[T any](h *Handle, id ID, run func(*Volume) (T, error)) (T, error) {
+func withReplicaMutation[T any](h *Handle, id ID, buffered bool, run func(*Volume) (T, error)) (T, error) {
 	var zero T
 	record, found, err := h.ReplicaStatus(id)
 	if err != nil {
@@ -277,7 +277,7 @@ func withReplicaMutation[T any](h *Handle, id ID, run func(*Volume) (T, error)) 
 		return zero, ErrNotFound
 	}
 	key := record.Request.Key
-	return withKeyHandle(h, key, true, id, func(v *Volume) (T, error) {
+	return withKeyHandleMode(h, key, true, buffered, id, func(v *Volume) (T, error) {
 		current, found, err := v.loadReplica(id)
 		if err != nil {
 			return zero, err
@@ -287,6 +287,15 @@ func withReplicaMutation[T any](h *Handle, id ID, run func(*Volume) (T, error)) 
 		}
 		if current.Request.Key != key {
 			return zero, ErrBusy
+		}
+		if buffered {
+			var result T
+			err := v.acceptedBuild(func() error {
+				var e error
+				result, e = run(v)
+				return e
+			})
+			return result, err
 		}
 		return run(v)
 	})

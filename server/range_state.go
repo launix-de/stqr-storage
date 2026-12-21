@@ -106,6 +106,8 @@ type rangeTxn struct {
 	remaining                                                     uint64
 }
 type rangeManager struct {
+	readCopies       sync.Map
+	publishing       sync.Map // writes admitted before the range reservation
 	offers           sync.Map // scope -> *planningOffer
 	metrics          sync.Map
 	activeMetrics    sync.Map
@@ -465,6 +467,28 @@ func (r *rangeManager) reserve(p rangePlan, sourceBoot ...client.ID) error {
 			return errControlConflict
 		}
 		return nil
+	}
+	if p.Source == r.node {
+		var writing bool
+		r.publishing.Range(func(k, _ any) bool {
+			key := k.(volume.Key)
+			writing = client.ID(key.Bucket) == p.Before.Bucket && p.contains(key.Object)
+			return !writing
+		})
+		if writing {
+			return volume.ErrBusy
+		}
+		q := &r.server.parallelQuota
+		if !q.mu.TryLock() {
+			return volume.ErrBusy
+		}
+		for _, ticket := range q.pending {
+			if client.ID(ticket.key.Bucket) == p.Before.Bucket && p.contains(ticket.key.Object) {
+				q.mu.Unlock()
+				return volume.ErrBusy
+			}
+		}
+		q.mu.Unlock()
 	}
 	l := r.server.control.ledger
 	l.mu.Lock()
@@ -923,7 +947,7 @@ func (w *rangeSnapshotWait) wait(ctx context.Context) error {
 			return nil
 		case <-w.activation:
 			return nil
-		case <-time.After(5 * time.Second):
+		case <-time.After(50 * time.Millisecond):
 			return fail(503, "key handoff still pending")
 		}
 	}
@@ -965,7 +989,7 @@ func (r *rangeManager) guardSnapshot(bucket volume.ID, object volume.ObjectID) (
 			t.lease.RUnlock()
 		}
 	}
-	for id, t := range r.activeBucketLocked(bucket) {
+	for _, t := range r.activeBucketLocked(bucket) {
 		if !r.active(t) || volume.ID(t.plan.Before.Bucket) != bucket || !t.plan.contains(object) {
 			continue
 		}
@@ -986,20 +1010,12 @@ func (r *rangeManager) guardSnapshot(bucket volume.ID, object volume.ObjectID) (
 			patch, _ := r.server.objectPatch(bucket, object)
 			return nil, &objectRedirect{patch: patch, temporary: !t.usageApplied}
 		}
-		if t.plan.Source == r.node && (t.fenced || t.fencing) && !(t.plan.Target == r.node && t.decision != nil) {
+		// A sealed but undecided OLD still owns all unreleased keys.
+		// Writers join guardMutationHandoff's priority queue. Once a decision
+		// exists the old copy is never a fallback for an unavailable owner.
+		if t.plan.Source == r.node && (t.fenced || t.fencing) && (r.server.storageWarming.Load() || t.decision != nil && !t.usageApplied) {
 			release()
-			// A live handoff has a completion signal. Drop the whole object
-			// admission before waiting and re-route before consuming input.
-			r.pgRuntime.executionsMu.Lock()
-			e := r.pgRuntime.executions[id]
-			r.pgRuntime.executionsMu.Unlock()
-			if e != nil && e.done != nil && !r.server.storageWarming.Load() {
-				if t.decision == nil && t.activated == nil {
-					t.activated = make(chan struct{})
-				}
-				return nil, &rangeSnapshotWait{execution: e, activation: t.activated}
-			}
-			return nil, fail(503, "range is fenced for durable handoff")
+			return nil, fail(503, "handoff authority pending")
 		}
 	}
 	return release, nil

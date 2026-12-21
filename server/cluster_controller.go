@@ -6,6 +6,7 @@ import (
 	"context"
 	"net"
 	"path/filepath"
+	"slices"
 	"sort"
 	"sync"
 
@@ -359,9 +360,6 @@ func (c *clusterController) finishReservedChange(ctx context.Context, claim cont
 	if err := c.server.requireQuotaCapabilities(descriptions, required); err != nil {
 		return nil, 0, err
 	}
-	if err := c.server.requireReplicaCapabilities(descriptions, required); err != nil {
-		return nil, 0, err
-	}
 	intent, _ := ctx.Value(generationIntentKey{}).(*generationIntent)
 	if intent == nil {
 		intent = &generationIntent{}
@@ -369,6 +367,10 @@ func (c *clusterController) finishReservedChange(ctx context.Context, claim cont
 	policies := source.placementGroups.Load()
 	patches, err := c.plannedPatches(ctx, membership, descriptions, policies, intent)
 	if err != nil {
+		return nil, 0, err
+	}
+	replicated := replicaPoliciesRequired(descriptions) || intent.plan != nil && slices.ContainsFunc(intent.plan.targets, func(t placementTarget) bool { return len(t.locations) > 1 })
+	if err := c.server.requireReplicaCapabilities(replicated, required); err != nil {
 		return nil, 0, err
 	}
 	origins, err := c.server.recoveryOriginsForChange(patches, exclusion)
@@ -429,7 +431,7 @@ func (c *clusterController) finishReservedChange(ctx context.Context, claim cont
 	if err := c.server.preserveQuotaProtocol(bundle, descriptions); err != nil {
 		return nil, 0, err
 	}
-	if err := c.server.preserveReplicaProtocol(bundle, descriptions); err != nil {
+	if err := c.server.preserveReplicaProtocol(bundle, replicated); err != nil {
 		return nil, 0, err
 	}
 	if err := setRecoveryBundle(bundle, origins); err != nil {

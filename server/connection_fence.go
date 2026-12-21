@@ -295,6 +295,12 @@ func (ws *wsSession) executeConnectionSync(ctx context.Context, m client.Message
 			failures = append(failures, *job.failure)
 		}
 	}
+	if len(touches) > 0 && ws.authorization != nil {
+		if err := ws.server.syncReplicas(ctx, ws.authorization.bucketID); err != nil {
+			status := objectStatus(err)
+			return client.ResponseBody(status, nil, err.Error()), status
+		}
+	}
 	// Every volume may already have been checkpointed by another socket or an
 	// explicitly durable operation. CheckpointThrough then returns without I/O.
 	var wait sync.WaitGroup

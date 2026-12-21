@@ -364,7 +364,7 @@ func (s *Server) dispatchAs(m client.Message, ws *wsSession, p principal) ([]byt
 			}
 			return s.bufferedResponse(ctx, ws, 200, result, "")
 		}
-		if m.Opcode == peerReplicaForget || m.Opcode >= peerReplicaPrepare && m.Opcode <= peerReplicaAbort || m.Opcode >= peerReplicaChunk && m.Opcode <= peerReplicaTopologyCleanup {
+		if m.Opcode == peerReadCopy || m.Opcode == peerReplicaSync || m.Opcode == peerReplicaForget || m.Opcode >= peerReplicaPrepare && m.Opcode <= peerReplicaAbort || m.Opcode >= peerReplicaChunk && m.Opcode <= peerReplicaTopologyCleanup {
 			actor, _ := parseID(p.User.ID)
 			result, err := s.replicaPeerMessage(m, client.ID(actor))
 			if err != nil {

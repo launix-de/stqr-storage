@@ -163,9 +163,7 @@ func (h *Handle) PrepareMutation(op uint8, k Key, offset, length uint64, src io.
 		return Result{}, ErrRange
 	}
 	opts.prepare = &binding
-	opts.Accepted = false
-	// The same native receive path reserves private final bytes before any slow
-	// source read. Replica durability is enforced by metadata commit afterwards.
+
 	return h.mutate(op, k, offset, length, src, expected, opts)
 }
 
@@ -344,7 +342,10 @@ func (h *Handle) scanReplicaWork(end byte, fn func(ReplicaRecord) error) error {
 }
 
 func (h *Handle) DecideReplica(id ID, binding ReplicaBinding) error {
-	_, err := withReplicaMutation(h, id, func(v *Volume) (struct{}, error) {
+	return h.DecideReplicaWithOptions(id, binding, Options{})
+}
+func (h *Handle) DecideReplicaWithOptions(id ID, binding ReplicaBinding, opts Options) error {
+	_, err := withReplicaMutation(h, id, opts.Accepted, func(v *Volume) (struct{}, error) {
 		return struct{}{}, func() error {
 			r, ok, err := v.loadReplica(id)
 			if err != nil {
@@ -387,9 +388,11 @@ func (h *Handle) PublishPrimaryReplica(id ID, binding ReplicaBinding, opts Optio
 	return h.publishReplica(id, binding, opts, true)
 }
 func (h *Handle) publishReplica(id ID, binding ReplicaBinding, opts Options, primary bool) (Result, error) {
-	return withReplicaMutation(h, id, func(v *Volume) (Result, error) {
-		if err := v.flushDeferred(); err != nil {
-			return Result{}, err
+	return withReplicaMutation(h, id, opts.Accepted, func(v *Volume) (Result, error) {
+		if !opts.Accepted {
+			if err := v.flushDeferred(); err != nil {
+				return Result{}, err
+			}
 		}
 		r, ok, err := v.loadReplica(id)
 		if err != nil {
@@ -487,7 +490,7 @@ func (h *Handle) AbortReplicaPending(id ID, binding ReplicaBinding, status uint1
 	return h.abortReplica(id, binding, true, status)
 }
 func (h *Handle) abortReplica(id ID, binding ReplicaBinding, hold bool, status uint16) error {
-	_, err := withReplicaMutation(h, id, func(v *Volume) (struct{}, error) {
+	_, err := withReplicaMutation(h, id, false, func(v *Volume) (struct{}, error) {
 		return struct{}{}, func() error {
 			r, ok, err := v.loadReplica(id)
 			if err != nil || !ok {
@@ -536,7 +539,7 @@ func (h *Handle) abortReplica(id ID, binding ReplicaBinding, hold bool, status u
 }
 
 func (h *Handle) FinishReplicaAbort(id ID, binding ReplicaBinding) error {
-	_, err := withReplicaMutation(h, id, func(v *Volume) (struct{}, error) {
+	_, err := withReplicaMutation(h, id, false, func(v *Volume) (struct{}, error) {
 		return struct{}{}, func() error {
 			r, ok, err := v.loadReplica(id)
 			if err != nil {

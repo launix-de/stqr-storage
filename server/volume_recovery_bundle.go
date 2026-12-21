@@ -74,7 +74,7 @@ func recoveryReplacement(s *Server, view *systemView, x *controlExclusion, bucke
 		return false
 	}
 	for _, old := range current.manifest.VolumeRecoveries {
-		if old.Complete || old.Before.Bucket != bucket || !reflect.DeepEqual(old.After, before) {
+		if old.Complete || old.Before.Bucket != bucket || !sameRangeAuthority(old.After, before) {
 			continue
 		}
 		chosen := false

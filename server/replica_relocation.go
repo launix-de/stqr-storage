@@ -58,7 +58,7 @@ func (s *Server) replicaLocationAllowed(goal BucketPolicy, loc client.Location) 
 
 func (s *Server) replicaSetSatisfies(goal BucketPolicy, locations []client.Location) bool {
 	view := s.currentSystem.Load()
-	if view == nil || len(locations) != s.requiredReplicas(goal, view.manifest.Membership) {
+	if view == nil || len(requiredLocations(locations)) < s.requiredReplicas(goal, view.manifest.Membership) {
 		return false
 	}
 	return s.replicaLocationsSatisfy(goal, locations)

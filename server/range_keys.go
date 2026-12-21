@@ -183,6 +183,12 @@ func (r *rangeManager) recordCut(t *rangeTxn, id [32]byte, c *keyCut) error {
 	}
 	t.pending = nil
 	t.checkCut = false
+	if t.cut == nil && t.plan.ReplicaAdd && t.plan.Source == r.node {
+		row := t.plan.destinationEntry()
+		if hasReadCopy(row.Locations) {
+			r.readCopies.Store(proofScope(t.plan.Before.Bucket, row), &readCopyProof{epoch: row.OwnerEpoch})
+		}
+	}
 	t.cut = c
 	t.published.Store(c)
 	if t.plan.Source == r.node && t.released() {

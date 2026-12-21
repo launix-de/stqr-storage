@@ -46,7 +46,7 @@ func (c *clusterController) solveRecoveryPlacement(ctx context.Context, patches 
 				if origin == nil {
 					continue
 				}
-				if row.State != 4 || !reflect.DeepEqual(row, origin.After) {
+				if row.State != 4 || !sameRangeAuthority(row, origin.After) {
 					return errControlConflict
 				}
 				cohort, err := s.validateRecoveryCohort(*origin, x.Restore.Volumes)

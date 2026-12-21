@@ -149,7 +149,7 @@ func TestRangeCleanupReleasesPriorityBetweenPages(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := &rangeManager{server: s, txns: map[[32]byte]*rangeTxn{p.id(): {plan: p, decision: &rangeCommit{}}}}
+	r := &rangeManager{node: p.Source, server: s, txns: map[[32]byte]*rangeTxn{p.id(): {plan: p, decision: &rangeCommit{}}}}
 	h, err := v.Open(true)
 	if err != nil {
 		t.Fatal(err)
@@ -293,7 +293,7 @@ func TestRangeCleanupAdvancesUnfinishedBucketPurgeBetweenPages(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := &rangeManager{server: s, txns: map[[32]byte]*rangeTxn{p.id(): {plan: p, decision: &rangeCommit{}}}}
+	r := &rangeManager{node: p.Source, server: s, txns: map[[32]byte]*rangeTxn{p.id(): {plan: p, decision: &rangeCommit{}}}}
 	oldView := s.currentSystem.Load()
 	description := doomed.Describe()
 	description.State = BucketDeleting

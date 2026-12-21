@@ -3,6 +3,7 @@ package server
 
 import (
 	"context"
+	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
 	"runtime"
 	"sync"
@@ -71,6 +72,7 @@ func (s *Server) waitUserMetadata(ctx context.Context, v *volume.Volume, bucket 
 const (
 	loadStorage uint8 = 1 << iota
 	loadNetwork
+	loadQuiet
 )
 
 type loadSource struct {
@@ -91,12 +93,35 @@ func (p *ioPriorities) recordDelay(bucket volume.ID, kind uint8, delay time.Dura
 	}
 	p.queues[k].delay += delay
 }
+
+// Crossing the upper threshold must persist for one dwell. Releasing a
+// read copy needs twice that period below half saturation.
+func (w *loadWindow) replicaLoad(now time.Time, delay time.Duration, kind uint8) uint8 {
+	elapsed := now.Sub(w.queueSample)
+	if w.observeQueueDelay(now, delay) && !w.overloaded {
+		w.overloaded = true
+		return kind
+	}
+	if !w.overloaded || elapsed < dashboardRateInterval || elapsed > 2*dashboardRateInterval || delay >= elapsed/2 {
+		w.coolSince = time.Time{}
+	} else {
+		if w.coolSince.IsZero() {
+			w.coolSince = now.Add(-elapsed)
+		}
+		if now.Sub(w.coolSince) >= 2*placementBalanceDwell {
+			w.overloaded = false
+			w.coolSince = time.Time{}
+			return loadQuiet
+		}
+	}
+	return 0
+}
 func (s *Server) sampleLoad(now time.Time) {
 	p := &s.ioPriority
 	p.loadMu.Lock()
 	var events []loadSource
 	for k, w := range p.queues {
-		if w.delay == 0 {
+		if w.delay == 0 && !w.overloaded {
 			delete(p.queues, k)
 			continue
 		}
@@ -107,14 +132,14 @@ func (s *Server) sampleLoad(now time.Time) {
 		if k.kind == loadNetwork {
 			delay += delay / 9
 		}
-		if w.observeQueueDelay(now, delay) {
-			events = append(events, k)
+		if kind := w.replicaLoad(now, delay, k.kind); kind != 0 {
+			events = append(events, loadSource{k.bucket, kind})
 		}
 	}
 	p.loadMu.Unlock()
 	for _, k := range events {
 		if b, err := s.Bucket(k.bucket); err == nil {
-			s.scopes.requestLoad(b.storageDescription().Policy.PlacementGroup, k.kind)
+			s.scopes.requestLoad(b.storageDescription().Policy.PlacementGroup, k.kind, client.ID(k.bucket))
 		}
 	}
 }

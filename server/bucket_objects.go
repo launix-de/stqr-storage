@@ -859,7 +859,10 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 				d.Policy = *d.DesiredPolicy
 			}
 		}
-		if known && len(entry.Locations) > 1 {
+		if known && hasReadCopy(entry.Locations) {
+			s.dirtyReadCopy(key, entry)
+		}
+		if known && len(requiredLocations(entry.Locations)) > 1 {
 			replicatedEntry = entry
 		}
 		if err := s.requireCommittedCopies(d, entry, known); err != nil {
@@ -1074,6 +1077,11 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 		}
 		releaseResult := !retainResult
 		if record.State == volume.ReplicaPublished {
+			if opt.Accepted {
+				generation := v.Header().Generation
+				s.recordAccepted(b.ID(), v, generation)
+				touchConnectionVolume(ctx, v, generation)
+			}
 			quotaOutcome = nil
 			if retained {
 				s.finishPendingMutationQuota(opt.RequestID, key, record.Request.Result.Info, nil)
@@ -1112,9 +1120,9 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 				releaseReplicaWaitGuards()
 				return result, fail(503, "replica decision is frozen for explicit exclusion")
 			}
-			h, e = tryObjectHandle(v, true, false, publicationGuard)
+			h, e = tryObjectHandle(v, true, opt.Accepted, publicationGuard)
 			if e == nil {
-				e = h.DecideReplica(opt.RequestID, record.Binding)
+				e = h.DecideReplicaWithOptions(opt.RequestID, record.Binding, opt)
 				h.Close()
 			}
 			releaseReplicaWaitGuards()
@@ -1139,7 +1147,7 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 		if s.forceFrozen() {
 			return result, fail(503, "replica publication is frozen for explicit exclusion")
 		}
-		h, e = tryObjectHandle(v, true, false, publicationGuard)
+		h, e = tryObjectHandle(v, true, opt.Accepted, publicationGuard)
 		if e != nil {
 			return result, e
 		}
@@ -1152,6 +1160,14 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 		result, e = h.PublishPrimaryReplica(opt.RequestID, record.Binding, opt)
 		if e == nil {
 			published = true
+			if opt.Accepted {
+				generation, err := h.Generation()
+				if err != nil {
+					return result, &volume.PublicationError{Cause: err}
+				}
+				s.recordAccepted(b.ID(), v, generation)
+				touchConnectionVolume(ctx, v, generation)
+			}
 			if !p.cowInternal && current.State != volume.ReplicaPublished && s.objectSubscriptions.watched(key) {
 				s.objectSubscriptions.publish(key, result.Info, h, v)
 			}

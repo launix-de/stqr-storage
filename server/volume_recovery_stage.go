@@ -12,8 +12,9 @@ import (
 )
 
 type stagedRecoveryVolume struct {
-	config VolumeConfig
-	store  *volume.Volume
+	config   VolumeConfig
+	store    *volume.Volume
+	counters bool
 }
 
 func (s *Server) openStagedRecoveryVolumes() error {

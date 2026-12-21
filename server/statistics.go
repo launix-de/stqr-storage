@@ -223,8 +223,9 @@ func (b *statisticsBook) observeSnapshot(snap client.StatsSnapshot, readUsers fu
 // One full frame of aggregate admission delay means at least one foreground
 // request queued on average. A single stall cannot establish sustained load.
 type loadWindow struct {
-	queueSample, queueSince time.Time
-	delay                   time.Duration
+	queueSample, queueSince, coolSince time.Time
+	overloaded                         bool
+	delay                              time.Duration
 }
 
 func (r *loadWindow) observeQueueDelay(now time.Time, delay time.Duration) bool {

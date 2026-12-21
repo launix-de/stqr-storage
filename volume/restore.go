@@ -201,7 +201,7 @@ func (v *Volume) scanRequestsLocked(fn func(RequestRecord) error) error {
 // decision protocol as ordinary mutations. No content becomes visible at prepare.
 func (h *Handle) PrepareRestore(k Key, info Info, source ExtentSource, opts Options, binding ReplicaBinding) (Result, error) {
 	opts.prepare = &binding
-	opts.Accepted = false
+
 	err := h.restoreWithImport(k, info, source, opts)
 	return Result{Info: info}, err
 }

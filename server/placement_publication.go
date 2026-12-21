@@ -15,13 +15,36 @@ func validCopies(p BucketPolicy, members client.Membership, groups *placementGro
 	return validTransition(p, requiredReplicas(p, members, groups), groups, row, nil)
 }
 
+// Every member validates NEXT. An EVERYWHERE member can be omitted
+// only after requesting its own drain. Offline members cannot consent.
+func (s *Server) validGoal(p BucketPolicy, m client.Membership, groups *placementGroupImage, row client.RangeEntry) bool {
+	if validCopies(p, m, groups, row) {
+		return true
+	}
+	if p.PlacementMode != "everywhere" || p.Redundancy.Mode != "replication" || s.scopes == nil {
+		return false
+	}
+	if groups.allowsNodeVersion(p.PlacementGroup, p.PlacementMaskVersion, s.scopes.node.String()) && !slices.ContainsFunc(requiredLocations(row.Locations), func(loc client.Location) bool { return loc.Node == s.scopes.node }) {
+		s.mu.RLock()
+		leaving := s.cfg.Node.Draining
+		s.mu.RUnlock()
+		if !leaving {
+			return false
+		}
+	}
+	return validTransition(p, s.scopes.replicaRemovalCount(p, groups), groups, row, nil)
+}
+
 // During a replacement, committed rows can mix old and new storage classes
 // and masks. Only exact destinations from validated NEXT may cross the mask.
 func validTransition(p BucketPolicy, minimum int, groups *placementGroupImage, row client.RangeEntry, next []client.Location) bool {
-	if row.State != 0 || len(row.Locations) < max(1, minimum) {
+	if row.State != 0 || len(requiredLocations(row.Locations)) < max(1, minimum) {
 		return false
 	}
 	for i, loc := range row.Locations {
+		if loc.Flags&readCopy != 0 && (i == 0 || i != len(row.Locations)-1) {
+			return false
+		}
 		if loc.Volume == (client.ID{}) || loc.Node == (client.ID{}) || loc.Role != uint8(min(i, 1)) {
 			return false
 		}
@@ -50,14 +73,30 @@ func (v *systemView) validCurrent(d BucketDescription, row client.RangeEntry, pr
 		}
 	}
 	minimum := requiredReplicas(d.Policy, v.manifest.Membership, v.groupImage)
+	if d.Policy.PlacementMode == "everywhere" && len(requiredLocations(row.Locations)) < minimum {
+		id := client.ID(newVolumeID(d.ID))
+		for _, img := range []*placementImage{v.next, prior} {
+			if img != nil {
+				goal, ok := img.lookup(id, row.Start)
+				if ok && goal.Start == row.Start && goal.PrefixBits == row.PrefixBits && slices.Equal(row.Locations, goal.Locations) {
+					minimum = len(requiredLocations(goal.Locations))
+					break
+				}
+			}
+		}
+	}
 	// An authorized exclusion installs verified survivors in CUR. Only
 	// that committed set may continue below the desired replication factor.
 	// Fresh allocations and NEXT still require the complete target.
-	if len(row.Locations) < minimum && len(v.manifest.Membership.Excluded) > 0 {
+	if len(requiredLocations(row.Locations)) < minimum && len(v.manifest.Membership.Excluded) > 0 {
 		old, ok := prior.lookup(client.ID(newVolumeID(d.ID)), row.Start)
 		if ok && old.OwnerEpoch > 1 && old.PolicyVersion == row.PolicyVersion && sameRangeAuthority(old, row) {
-			minimum = len(old.Locations)
+			minimum = len(requiredLocations(old.Locations))
 		}
+	}
+	if row.State == 0 && minimum <= 1 && row.PolicyVersion == d.Policy.Version && len(v.recoveredCohort(client.ID(newVolumeID(d.ID)), row)) > 0 {
+		// validateRecoveryCohort checks class, mask and authority on every disk.
+		return true
 	}
 	return validTransition(d.Policy, minimum, v.groupImage, row, next)
 }
@@ -93,8 +132,13 @@ func (b *Bucket) plannedCreateVolume(d BucketDescription, key volume.Key, volume
 	}
 	pin := row.Locations[0]
 	if pin.Node == s.scopes.node {
+		cohort := s.currentSystem.Load().recoveredCohort(client.ID(key.Bucket), row)
 		for _, v := range volumes {
-			if client.ID(v.Identity().VolumeID) != pin.Volume || uint8(v.Identity().Class) != pin.Class {
+			if len(cohort) > 0 {
+				if !hasControlNode(cohort, client.ID(v.Identity().VolumeID)) {
+					continue
+				}
+			} else if client.ID(v.Identity().VolumeID) != pin.Volume || uint8(v.Identity().Class) != pin.Class {
 				continue
 			}
 			var state volume.State
@@ -156,7 +200,7 @@ func (c *clusterController) plannedPatches(ctx context.Context, m client.Members
 	if view == nil || cur == nil {
 		return nil, errControlConflict
 	}
-	completed, _ := ctx.Value(completedGroupKey{}).(string)
+	completed, promoting := ctx.Value(completedGroupKey{}).(string)
 	incumbents := s.placementIncumbents(view.placement, ds)
 	groups := map[string][]BucketDescription{}
 	rows := map[client.ID][]client.RangeEntry{}
@@ -168,7 +212,7 @@ func (c *clusterController) plannedPatches(ctx context.Context, m client.Members
 		id := client.ID(newVolumeID(d.ID))
 		order = append(order, id)
 		rows[id] = incumbents.bucketEntries(id)
-		if completed != "" && d.Policy.PlacementGroup == completed && len(view.next.bucketEntries(id)) != 0 {
+		if promoting && d.Policy.PlacementGroup == completed && len(view.next.bucketEntries(id)) != 0 {
 			rows[id] = cur.bucketEntries(id)
 		}
 		for i := range rows[id] {
@@ -289,7 +333,7 @@ func (s *Server) validatePublishedPlacement(view *systemView, proposal controlPr
 		}
 		id := client.ID(newVolumeID(d.ID))
 		for _, row := range view.next.bucketEntries(id) {
-			if !validCopies(quotaPolicy(d), view.manifest.Membership, view.groupImage, row) {
+			if !s.validGoal(quotaPolicy(d), view.manifest.Membership, view.groupImage, row) {
 				return errControlConflict
 			}
 			for _, loc := range row.Locations {

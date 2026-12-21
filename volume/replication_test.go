@@ -81,7 +81,7 @@ func TestReplicaPrepareRecoveryVisibilityAndExactlyOnce(t *testing.T) {
 	}
 }
 
-func TestReplicaReadyIsDurableEvenWithAcceptedOption(t *testing.T) {
+func TestAcceptedReplicaReadyRequiresExplicitSync(t *testing.T) {
 	disk := newCrash(16 << 20)
 	v, err := Format(disk, FormatOptions{Class: SSD})
 	if err != nil {
@@ -95,6 +95,21 @@ func TestReplicaReadyIsDurableEvenWithAcceptedOption(t *testing.T) {
 	_, err = h.PrepareMutation(opAppend, k, 0, 1, bytes.NewBufferString("!"), nil, Options{RequestID: id, Accepted: true}, ReplicaBinding{Epoch: 1, Sequence: 1, SetHash: [32]byte{1}})
 	h.Close()
 	if err != nil {
+		t.Fatal(err)
+	}
+	volatile, err := Open(disk.crash(), OpenOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	probe, err := volatile.Open(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, e := probe.ReplicaStatus(id); e != nil || ok {
+		t.Fatal("implicit durable READY", ok, e)
+	}
+	probe.Close()
+	if err = v.CheckpointThrough(v.Header().Generation); err != nil {
 		t.Fatal(err)
 	}
 	recovered, err := Open(disk.crash(), OpenOptions{})

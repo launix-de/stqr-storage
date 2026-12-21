@@ -225,8 +225,25 @@ func (s *Server) commitRecoveredVolumes(m client.Message, p principal) ([]byte, 
 		s.opMu.Unlock()
 		return nil, 0, err
 	}
+	var staged []*stagedRecoveryVolume
+	for _, vid := range request.Volumes {
+		if v := s.recoveryVolumes[volume.ID(vid)]; v != nil && !v.counters {
+			staged = append(staged, v)
+		}
+	}
 	next := view.manifest.Membership
 	s.opMu.Unlock()
+	// Explicit rescue of a foreign device is a cold bootstrap. Do this
+	// outside normal admission and before requesting a control round.
+	for _, v := range staged {
+		if _, err = v.store.ConfigureAccounting(volume.AccountingOptions{Stamp: quotaOwnershipStamp{placement: view.placement}}); err == nil {
+			err = v.store.WarmAccounting(s.ctx)
+		}
+		if err != nil {
+			return s.finishRecoveryAdminOperation(m.ID, err)
+		}
+		v.counters = true
+	}
 	for _, member := range next.Members {
 		if member.ID == s.control.ledger.node {
 			continue

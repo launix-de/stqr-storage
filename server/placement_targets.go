@@ -171,6 +171,55 @@ func (r *rangeManager) planTargets(image *placementImage, group string, descript
 			}
 		}
 	}
+	var trigger *loadTrigger
+	if load, ok := r.loads.Load(group); ok && len(fresh) == 0 {
+		trigger = load.(*loadTrigger)
+	}
+	// One read-heavy range per sustained queue event. Optional copies never
+	// displace mandatory work, and must pass the same budget and node checks.
+	hottest := -1
+	var excess float64
+	if len(hints) == 0 && len(pressured) == 0 {
+		for start, width, index := 0, 0, 0; start < len(shapes); start, index = start+width, index+1 {
+			width = widths[index]
+			var reads, writes float64
+			hot, cool, extra, valid := false, false, true, true
+			for i := start; i < start+width; i++ {
+				x, row := shapes[i], current[i]
+				d := byBucket[x.bucket]
+				goal := quotaPolicy(d)
+				if row.PolicyVersion != goal.Version || d.DesiredPolicy != nil || row.Runtime != (client.ID{}) || goal.PlacementMode == "everywhere" || len(row.Locations) < x.copies || len(row.Locations) > x.copies+1 {
+					valid = false
+					break
+				}
+				extra = extra && len(row.Locations) == x.copies+1
+				if trigger == nil {
+					continue
+				}
+				if trigger.bucket == x.bucket {
+					cool = trigger.reasons == loadQuiet
+					hot = !cool
+				}
+				key := rangeMetricKey{x.bucket, x.start, x.bits}
+				read, write := r.rangeWorkload(key)
+				if m, ok := remote[key]; ok {
+					read, write = m.read, m.write
+				}
+				reads += read
+				writes += write
+			}
+			if !valid {
+				continue
+			}
+			if extra && !cool {
+				for i := start; i < start+width; i++ {
+					shapes[i].copies++
+				}
+			} else if !extra && hot && reads-writes > excess {
+				hottest, excess = start, reads-writes
+			}
+		}
+	}
 	resets := map[rangeMetricKey]client.ID{}
 	required := make([]bool, len(shapes))
 	for i, shape := range shapes {
@@ -184,6 +233,19 @@ func (r *rangeManager) planTargets(image *placementImage, group string, descript
 			resets[key] = reset
 		}
 		required[i] = reset != (client.ID{}) || blocked || r.placementRequired(byBucket[shape.bucket], current[i], shape.copies, eligibleVolumes[shape.bucket], pressured)
+	}
+	if hottest >= 0 && !slices.Contains(required, true) {
+		offset := 0
+		for _, width := range widths {
+			if offset == hottest {
+				for j := offset; j < offset+width; j++ {
+					shapes[j].copies++
+					required[j] = true
+				}
+				break
+			}
+			offset += width
+		}
 	}
 	mixed := placementTargetSeed(group, result.membership, shapes, current, byBucket)
 	families := planCOWComponents(shapes, current, required, widths)
@@ -469,6 +531,28 @@ func (r *rangeManager) planTargets(image *placementImage, group string, descript
 			}
 			if len(target.locations) != 0 {
 				target.locations[0].Role = 0
+				minimum := 0
+				for _, member := range families[i] {
+					minimum = max(minimum, requiredReplicas(quotaPolicy(byBucket[member.bucket]), view.manifest.Membership, policies))
+				}
+				if len(target.locations) > minimum {
+					// Keep every mandatory copy in place on an optional addition.
+					for slot, old := range requiredLocations(current[i].Locations) {
+						if slot >= minimum {
+							break
+						}
+						for j, loc := range target.locations {
+							if loc.Node == old.Node && loc.Volume == old.Volume {
+								target.locations[slot], target.locations[j] = target.locations[j], target.locations[slot]
+								break
+							}
+						}
+					}
+					for j := range target.locations {
+						target.locations[j].Role = uint8(min(j, 1))
+					}
+					target.locations[len(target.locations)-1].Flags |= readCopy
+				}
 			}
 			for _, member := range families[i] {
 				target.shape, target.description = member, byBucket[member.bucket]
@@ -494,6 +578,13 @@ func (r *rangeManager) planTargets(image *placementImage, group string, descript
 }
 
 func placementTargetSatisfied(target placementTarget, entry client.RangeEntry) bool {
+	if hasReadCopy(entry.Locations) {
+		if !hasReadCopy(target.locations) || entry.Locations[len(entry.Locations)-1] != target.locations[len(target.locations)-1] {
+			return false
+		}
+	} else if hasReadCopy(target.locations) {
+		return false
+	}
 	return len(entry.Locations) > 0 && len(target.locations) > 0 && entry.Locations[0].Node == target.locations[0].Node && sameStorageCopies(entry.Locations, target.locations)
 }
 
@@ -527,8 +618,15 @@ func placementTargetSatisfied(target placementTarget, entry client.RangeEntry) b
 // handoff operations. New copies precede removals; role swaps never copy bytes.
 func (r *rangeManager) diffPlacementTarget(target placementTarget, before client.MapPatch) (rangePlan, bool) {
 	p, ok := publishedStep(target, before)
-	if !ok || p.ReplicaRemove {
-		return p, ok
+	if ok && p.ReplicaRemove {
+		r.server.peerStatsMu.RLock()
+		peer := r.server.peerStats[p.Target]
+		online := peer != nil && peer.online
+		r.server.peerStatsMu.RUnlock()
+		return p, online
+	}
+	if !ok {
+		return p, false
 	}
 	var err error
 	if p.ReplicaPromote {
@@ -576,6 +674,13 @@ func publishedStep(target placementTarget, before client.MapPatch) (rangePlan, b
 		p := rangePlan{Attempt: client.NewRequestID(), Before: before, After: before, Source: entry.Locations[0].Node, Target: loc.Node, Volume: volume.ID(loc.Volume), Moving: entry, ReplicaAdd: add, ReplicaRemove: remove, ReplicaPromote: promote, ReplicaRelocate: relocate}
 		p.After.Entries = []client.RangeEntry{after}
 		return p, p.validate() == nil
+	}
+	// Even on the same disk a stale read snapshot cannot be promoted in place.
+	if hasReadCopy(entry.Locations) {
+		last := entry.Locations[len(entry.Locations)-1]
+		if !hasReadCopy(target.locations) || target.locations[len(target.locations)-1] != last {
+			return makePlan(last, requiredLocations(entry.Locations), false, true, false, false)
+		}
 	}
 	// Legacy single-owner cohorts must become concrete before adding replicas.
 	if entry.Locations[0].Volume == (client.ID{}) {

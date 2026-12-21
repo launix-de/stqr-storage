@@ -15,6 +15,7 @@ type durabilityVolume struct {
 	generation uint64
 }
 type bucketDurability struct {
+	peers             map[replicaDisk]uint64
 	sequence, durable uint64
 	volumes           map[*volume.Volume]uint64
 }
@@ -56,6 +57,11 @@ func (s *Server) recordAccepted(bucket volume.ID, v *volume.Volume, generation u
 	d := &s.durability
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	b := d.bucket(bucket)
+	b.sequence++
+	b.volumes[v] = generation
+}
+func (d *durabilityState) bucket(bucket volume.ID) *bucketDurability {
 	if d.buckets == nil {
 		d.buckets = map[volume.ID]*bucketDurability{}
 	}
@@ -64,8 +70,7 @@ func (s *Server) recordAccepted(bucket volume.ID, v *volume.Volume, generation u
 		b = &bucketDurability{volumes: map[*volume.Volume]uint64{}}
 		d.buckets[bucket] = b
 	}
-	b.sequence++
-	b.volumes[v] = generation
+	return b
 }
 func (s *Server) acceptedMark(bucket volume.ID) (client.CommitMark, bool) {
 	d := &s.durability
@@ -98,8 +103,8 @@ func (s *Server) durabilityResponse(status int, result []byte, bucket volume.ID)
 	for v, g := range b.volumes {
 		refs = append(refs, durabilityVolume{v, g})
 	}
+	confirmed := len(b.peers) == 0
 	d.mu.Unlock()
-	confirmed := true
 	for _, ref := range refs {
 		if !ref.v.TryIsDurableThrough(ref.generation) {
 			confirmed = false
@@ -175,6 +180,9 @@ func (s *Server) executeSync(ctx context.Context, m client.Message, ws *wsSessio
 	if err := ctx.Err(); err != nil {
 		return nil, 0, err
 	}
+	if err := s.syncReplicas(ctx, bucket); err != nil {
+		return nil, 0, err
+	}
 	// Independent local volumes share a logical cut, not an IO dependency.
 	// Start their explicit checkpoints together, as ConnectionSync already
 	// does. Each volume still coalesces its own captured generation and retains
@@ -228,7 +236,7 @@ func (s *Server) pruneDurability() {
 	d.mu.Lock()
 	work := make([]cleanup, 0, len(d.buckets))
 	for _, state := range d.buckets {
-		if len(state.volumes) == 0 {
+		if len(state.peers) != 0 || len(state.volumes) == 0 {
 			continue
 		}
 		item := cleanup{state: state, cut: state.sequence}

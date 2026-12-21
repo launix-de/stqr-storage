@@ -267,8 +267,8 @@ func TestSubscriptionStoreBoundedAndInvalidated(t *testing.T) {
 func TestDaemonSubscriptionResyncsBeforeRangeHandoff(t *testing.T) {
 	source, target := startAutomaticDaemonPair(t, false)
 	addTestVolume(t, source.node, "data", "hdd", 8<<20)
-	addTestVolume(t, target.node, "data", "hdd", 8<<20)
 	b, _ := createProtocolBucket(t, source.node, "subscription-handoff")
+	addTestVolume(t, target.node, "data", "hdd", 8<<20)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	admin := source.node.cfg.Auth.BootstrapAdmin

@@ -232,6 +232,11 @@ func (b *Bucket) pinnedLogicalUsageReady() (uint64, bool, error) {
 	var primaryBytes uint64
 	bound := true
 	for _, entry := range entries {
+		// HOLD has no active local quota owner. Its bytes are charged by
+		// takeover validation before the restored range becomes writable.
+		if entry.State == 4 {
+			continue
+		}
 		if (entry.State != 0 && entry.State != 5) || len(entry.Locations) == 0 || entry.Locations[0].Role != 0 {
 			return 0, false, nil
 		}

@@ -75,6 +75,10 @@ func (r *rangeManager) sendRecord(ctx context.Context, p rangePlan, v *volume.Vo
 		defer pin.Close()
 		info = pin.Info()
 	}
+	return r.sendPinnedRecord(ctx, p, v, key, info, pin)
+}
+
+func (r *rangeManager) sendPinnedRecord(ctx context.Context, p rangePlan, v *volume.Volume, key volume.Key, info volume.Info, pin *volume.PinnedRead) error {
 	transfer := client.NewRequestID()
 	call := func(op uint16, fill func(*client.Encoder)) error {
 		e := rangeMessage(op, p.id())
@@ -277,7 +281,7 @@ func (r *rangeManager) guardMutationHandoff(bucket volume.ID, id volume.ObjectID
 		if t.plan.Source != r.node || !t.plan.contains(id) || t.decision != nil || t.cut.owns(id) || !r.active(t) {
 			continue
 		}
-		if opcode == 0x0106 && request != (volume.ID{}) && t.directDelete && !t.copying.owns(id) {
+		if !t.sourceClosed() && !t.fencing && opcode == 0x0106 && request != (volume.ID{}) && t.directDelete && !t.copying.owns(id) {
 			t.deleting.Add(1)
 			return func() { t.deleting.Done(); release() }, nil
 		}
@@ -285,7 +289,11 @@ func (r *rangeManager) guardMutationHandoff(bucket volume.ID, id volume.ObjectID
 		release()
 		return nil, wait
 	}
-	return release, nil
+	// Bridge the interval between checking the route and creating the
+	// native pending record. Reserve inspects only active publications.
+	key := volume.Key{Bucket: bucket, Object: id}
+	r.publishing.Store(key, struct{}{})
+	return func() { r.publishing.Delete(key); release() }, nil
 }
 
 // Caller holds r.mu. Only unvisited keys need priority slots.

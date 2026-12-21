@@ -25,7 +25,7 @@ func survivingCopies(before client.RangeEntry, x *controlExclusion) []client.Loc
 		return nil
 	}
 	var copies []client.Location
-	for _, loc := range before.Locations {
+	for _, loc := range requiredLocations(before.Locations) {
 		if loc.Role <= 1 && !hasControlNode(x.Nodes, loc.Node) {
 			copies = append(copies, loc)
 		}

@@ -74,6 +74,19 @@ func (s *Server) dirtyVolumeAuthority() {
 // Recovery-only volumes participate solely in their committed imported scopes,
 // or in an explicit pinned placement. Unrelated unpinned ranges cannot see old
 // copies, even if an old object's numeric version exceeds their current value.
+// A recovered unpinned range is bound to the exact set witnessed by
+// every member. A zero volume alone never authorizes a new allocation.
+func (v *systemView) recoveredCohort(bucket client.ID, entry client.RangeEntry) []client.ID {
+	if v != nil && len(entry.Locations) == 1 && entry.Locations[0].Volume == (client.ID{}) {
+		for _, o := range v.manifest.VolumeRecoveries {
+			if o.Complete && o.Before.Bucket == bucket && o.Target == entry.Locations[0].Node && sameRangeAuthority(o.After, entry) {
+				return o.Volumes
+			}
+		}
+	}
+	return nil
+}
+
 func (s *Server) volumeAllowedForEntry(bucket client.ID, entry client.RangeEntry, id volume.ID, view *systemView) bool {
 	if len(entry.Locations) == 0 {
 		return false
@@ -95,12 +108,8 @@ func (s *Server) volumeAllowedForEntry(bucket client.ID, entry client.RangeEntry
 	if loc.Volume != (client.ID{}) {
 		return loc.Volume == client.ID(id)
 	}
-	if view != nil {
-		for _, origin := range view.manifest.VolumeRecoveries {
-			if origin.Complete && origin.Before.Bucket == bucket && sameRangeAuthority(origin.After, entry) {
-				return hasControlNode(origin.Volumes, client.ID(id))
-			}
-		}
+	if ids := view.recoveredCohort(bucket, entry); ids != nil {
+		return hasControlNode(ids, client.ID(id))
 	}
 	s.mu.RLock()
 	managed := s.volumes[id.String()]

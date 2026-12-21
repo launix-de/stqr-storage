@@ -2,6 +2,8 @@
 package server
 
 import (
+	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -237,5 +239,110 @@ func TestScopedOffersAndLoadForwarding(t *testing.T) {
 		if _, ok := first.scopes.loads.Load(group.String()); ok {
 			t.Fatal("acknowledged load left queued")
 		}
+	}
+}
+
+func TestReadReplicaHysteresis(t *testing.T) {
+	a, b := startAutomaticDaemonPair(t, false)
+	s := a.node
+	addReplicaDataVolume(t, s, "source", "hdd", 32<<20)
+	addReplicaDataVolume(t, b.node, "peer", "hdd", 32<<20)
+	awaitReplicaDestinations(t, s, 2)
+	group := volume.ID(client.NewRequestID())
+	policy := storagePolicy(DefaultBucketPolicy())
+	centralPGRequest(t, s, group, 0, PlacementMask{NodeSelection: "all", Storage: &policy})
+	bucket := replicaTestBucket(t, s, group, "read-load")
+	id := client.ID(bucket.ID())
+	key := rangeMetricKey{bucket: id}
+	cur := s.currentSystem.Load().placement
+	row, _ := cur.lookup(id, client.ObjectID{})
+	now := time.Unix(100, 0)
+	plan := func(image *placementImage, read, write float64) *placementTargetMap {
+		remote := map[rangeMetricKey]placementMeasurement{key: {read: read, write: write, cost: 4096, retained: map[volume.ID]uint64{volume.ID(row.Locations[0].Volume): 4096}}}
+		return s.scopes.planTargets(image, group.String(), []BucketDescription{bucket.Describe()}, now, remote, nil, s.placementGroups.Load())
+	}
+	sample := func(delay time.Duration) {
+		now = now.Add(dashboardRateInterval)
+		if delay > 0 {
+			s.ioPriority.recordDelay(bucket.ID(), loadStorage, delay)
+		}
+		s.sampleLoad(now)
+	}
+	for i := 0; i < 3; i++ {
+		sample(dashboardRateInterval)
+	}
+	if p := plan(cur, 100, 0); len(p.targets) != 0 {
+		t.Fatal("short burst added copies", p)
+	}
+	sample(dashboardRateInterval)
+	if p := plan(cur, 10, 100); len(p.targets) != 0 {
+		t.Fatal("write pressure added a read copy", p)
+	}
+	p := plan(cur, 100, 1)
+	if len(p.targets) != 1 || len(p.targets[0].locations) != 2 || p.targets[0].locations[0] != row.Locations[0] {
+		t.Fatal("missing or displaced read replica", p)
+	}
+	s.scopes.loads.Delete(group.String())
+	primary, other := s, b.node
+	if row.Locations[0].Node != s.scopes.node {
+		primary, other = other, primary
+	}
+	install := func(p *placementTargetMap) {
+		t.Helper()
+		p.coordinator = s.scopes.node
+		ctx := context.WithValue(s.ctx, generationIntentKey{}, &generationIntent{s.currentSystem.Load(), s.placement.Load(), p})
+		s.controller.mu.Lock()
+		_, _, err := s.controller.change(ctx, nil, nil)
+		s.controller.mu.Unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+		publishGroup(t, primary, group)
+		publishGroup(t, s, group)
+		if len(s.currentSystem.Load().next.bucketEntries(id)) != 0 {
+			t.Fatal("read replica transition pending")
+		}
+	}
+	live, _ := primary.Bucket(bucket.ID())
+	actor := userPrincipal(t, s)
+	if _, err := live.Put(s.ctx, actor, volume.ObjectID{}, []byte("visible"), volume.Options{RequestID: volume.ID(client.NewRequestID())}); err != nil {
+		t.Fatal(err)
+	}
+	install(p)
+	active := s.currentSystem.Load().placement
+	follower, _ := other.Bucket(bucket.ID())
+	if data, _, err := follower.Get(s.ctx, actor, volume.ObjectID{}); err != nil || string(data) != "visible" {
+		t.Fatal("additional copy not readable", err)
+	}
+	call := primary.replicas.call
+	primary.replicas.call = func(context.Context, client.ID, uint16, []byte) ([]byte, error) {
+		return nil, errors.New("optional peer offline")
+	}
+	_, err := live.Put(s.ctx, actor, volume.ObjectID{}, []byte("updated"), volume.Options{Accepted: true, RequestID: volume.ID(client.NewRequestID())})
+	primary.replicas.call = call
+	if err != nil {
+		t.Fatal("optional peer blocked ACK", err)
+	}
+	var redirect *objectRedirect
+	if data, _, err := follower.Get(s.ctx, actor, volume.ObjectID{}); !errors.As(err, &redirect) {
+		t.Fatalf("stale optional read: %q, %v", data, err)
+	}
+	for i := 0; i < 9; i++ {
+		sample(dashboardRateInterval * 3 / 4)
+	}
+	for i := 0; i < 5; i++ {
+		sample(0)
+	}
+	if p := plan(active, 10, 1); len(p.targets) != 0 {
+		t.Fatal("premature removal", p)
+	}
+	sample(0)
+	p = plan(active, 10, 1)
+	if len(p.targets) != 1 || len(p.targets[0].locations) != 1 {
+		t.Fatal("read replica not retired", p)
+	}
+	install(p)
+	if got := s.currentSystem.Load().placement.bucketEntries(id); len(got) != 1 || len(got[0].Locations) != 1 {
+		t.Fatal("read copy retained", got)
 	}
 }

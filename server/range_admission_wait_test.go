@@ -116,11 +116,13 @@ func TestRangeAdmissionUnwindsManagerAndLeaseWaits(t *testing.T) {
 				r.updateActiveTxnLocked(id)
 				r.mu.Unlock()
 				unlock = func() {
-					txn.lease.Unlock()
+					// Retire the synthetic plan before releasing its reader.
 					r.mu.Lock()
-					delete(r.txns, id)
+					txn.aborted = true
 					r.updateActiveTxnLocked(id)
+					delete(r.txns, id)
 					r.mu.Unlock()
+					txn.lease.Unlock()
 				}
 			} else {
 				r.mu.Lock()

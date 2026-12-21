@@ -82,10 +82,6 @@ func TestDaemonReplicaVolumeRelocationPreservesDataAndReceipts(t *testing.T) {
 				t.Fatalf("physical replicated bucket: %d %v", status, reply)
 			}
 			adminNode := source.node
-			coord := source.node
-			if target.node.scopes.node.String() < coord.scopes.node.String() {
-				coord = target.node
-			}
 			row, ok := source.node.placement.Load().lookup(idBucket, client.ObjectID{})
 			if !ok {
 				t.Fatal("missing initial placement")
@@ -129,8 +125,7 @@ func TestDaemonReplicaVolumeRelocationPreservesDataAndReceipts(t *testing.T) {
 				nextRequest := volume.Options{RequestID: volume.ID(client.NewRequestID())}
 				retryReplicaMutation(t, ctx, func() (volume.Result, error) { return b.Append(ctx, actor, id, []byte("!"), nextRequest) })
 			}
-			publishGroup(t, coord, group)
-			awaitPGVersion(t, source.node, group, 2)
+			awaitPGVersion(t, source.node, group, 2, target.node)
 			for _, node := range []*Server{source.node, target.node} {
 				copy, err := node.Bucket(b.ID())
 				if err != nil {
@@ -198,6 +193,14 @@ func testReplicaNodeReplacementQuota(t *testing.T, retireCredits bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 	defer cancel()
 	actor := userPrincipal(t, source.node)
+	adminNode := source.node
+	admin := source.node.cfg.Auth.BootstrapAdmin
+	_, owner, _ := replicaPlacementNodes(t, source.node, target.node, b)
+	if owner != source.node {
+		source, target = target, source
+		retained = old
+		b, _ = owner.Bucket(b.ID())
+	}
 	id := volume.ObjectID{1}
 	request := volume.Options{RequestID: volume.ID(client.NewRequestID())}
 	original := retryReplicaMutation(t, ctx, func() (volume.Result, error) { return b.Append(ctx, actor, id, []byte("confirmed"), request) })
@@ -205,7 +208,7 @@ func testReplicaNodeReplacementQuota(t *testing.T, retireCredits bool) {
 	source.node.mu.RLock()
 	config := copyConfig(source.node.cfg)
 	source.node.mu.RUnlock()
-	conn, err := client.Dial(ctx, config.Node.Advertise, config.Auth.BootstrapAdmin.Username, config.Auth.BootstrapAdmin.Password, client.BucketID(b.ID()), "fs")
+	conn, err := client.Dial(ctx, config.Node.Advertise, admin.Username, admin.Password, client.BucketID(b.ID()), "fs")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -213,8 +216,18 @@ func testReplicaNodeReplacementQuota(t *testing.T, retireCredits bool) {
 	if _, _, err := conn.Get(ctx, client.ObjectID(id)); err != nil {
 		t.Fatal(err)
 	}
-	centralPGRequest(t, source.node, group, 1, PlacementMask{NodeSelection: "list", Storage: &storage, Nodes: []PlacementNode{whitelistReplicaMask(target.node, retained), whitelistReplicaMask(third.node, added)}})
+	centralPGRequest(t, adminNode, group, 1, PlacementMask{NodeSelection: "list", Storage: &storage, Nodes: []PlacementNode{whitelistReplicaMask(target.node, retained), whitelistReplicaMask(third.node, added)}})
 	p := awaitReplicaPlan(t, source.node, b.ID())
+	if !p.ReplicaAdd {
+		t.Fatalf("expected replacement before retiring a copy: %+v", p)
+	}
+	if err = source.node.scopes.move(ctx, p); err != nil {
+		t.Fatal("add replacement", err)
+	}
+	p = awaitReplicaPlan(t, source.node, b.ID())
+	if p.Target == third.node.scopes.node {
+		target, third = third, target
+	}
 	if !p.ReplicaPromote {
 		t.Fatalf("expected primary role handoff: %+v", p)
 	}
@@ -229,18 +242,11 @@ func testReplicaNodeReplacementQuota(t *testing.T, retireCredits bool) {
 	if _, err = conn.PutRange(ctx, client.ObjectID(id), 0, []byte("C"), client.PutOptions{}); err != nil {
 		t.Fatal("new primary has no quota/write authority", err)
 	}
-	p = awaitReplicaPlan(t, target.node, b.ID())
-	if !p.ReplicaAdd {
-		t.Fatalf("old copy removed before building replacement: %+v", p)
-	}
-	if err = target.node.scopes.move(ctx, p); err != nil {
-		t.Fatal("add replacement", err)
-	}
 	// A missing old member is not an administrative permission to retire it.
 	source.close()
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		if online, _ := target.node.scopes.replicaLocationState(p.Before.Entries[0].Locations[1]); !online {
+		if online, _ := target.node.scopes.replicaLocationState(p.Before.Entries[0].Locations[0]); !online {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -259,7 +265,7 @@ func testReplicaNodeReplacementQuota(t *testing.T, retireCredits bool) {
 	if err = target.node.scopes.move(ctx, p); err != nil {
 		t.Fatal("retire old primary", err)
 	}
-	awaitPGVersion(t, target.node, group, 2)
+	awaitPGVersion(t, target.node, group, 2, source.node, third.node)
 	if retireCredits {
 		// Reproduce the valid post-handoff balances independently of worker
 		// timing: only live bytes moved with the primary, while all unused
@@ -537,8 +543,8 @@ func TestDaemonReplicaAutomaticVolumeDrain(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			source, target := startAutomaticDaemonPair(t, false)
 			third := addReplicaThirdNode(t, source)
-			first := addReplicaDataVolume(t, source.node, "data", "hdd", 8<<20)
-			second := addReplicaDataVolume(t, target.node, "data", "hdd", 8<<20)
+			addReplicaDataVolume(t, source.node, "data", "hdd", 8<<20)
+			addReplicaDataVolume(t, target.node, "data", "hdd", 8<<20)
 			addReplicaDataVolume(t, third.node, "replacement", "hdd", 8<<20)
 			group := volume.ID(client.NewRequestID())
 			storage := storagePolicy(DefaultBucketPolicy())
@@ -547,21 +553,18 @@ func TestDaemonReplicaAutomaticVolumeDrain(t *testing.T) {
 			centralPGRequest(t, source.node, group, 0, PlacementMask{NodeSelection: "all", Storage: &storage})
 			b := replicaTestBucket(t, source.node, group, "automatic-replica-drain")
 			entry, _ := source.node.placement.Load().lookup(client.ID(b.ID()), client.ObjectID{})
-			withdrawn, retiring := second, target
+			loc := entry.Locations[1]
 			if primary {
-				withdrawn, retiring = first, source
+				loc = entry.Locations[0]
 			}
-			// Pick the actual follower if initial candidate ordering selected node 3.
-			if !primary {
-				loc := entry.Locations[1]
-				for _, node := range []*daemonTestNode{source, target, third} {
-					if node.node.control.ledger.node == loc.Node {
-						retiring = node
-						node.node.mu.RLock()
-						withdrawn = node.node.volumes[loc.Volume.String()].store
-						node.node.mu.RUnlock()
-					}
+			var retiring *daemonTestNode
+			for _, node := range []*daemonTestNode{source, target, third} {
+				if node.node.scopes.node == loc.Node {
+					retiring = node
 				}
+			}
+			if retiring == nil {
+				t.Fatal("missing drain target")
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 			defer cancel()
@@ -578,7 +581,7 @@ func TestDaemonReplicaAutomaticVolumeDrain(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			vid := withdrawn.Identity().VolumeID.String()
+			vid := loc.Volume.String()
 			if _, err := retiring.node.RemoveVolume(newID(), vid); err != nil {
 				t.Fatal(err)
 			}
@@ -728,15 +731,7 @@ func TestDaemonReplicaDisjointNodeMaskReplacement(t *testing.T) {
 		}
 		count++
 	}
-	// Confirm the policy revision reaches the new primary.
-	entry, _ := source.node.placement.Load().lookup(client.ID(b.ID()), client.ObjectID{1})
-	for _, node := range nodes {
-		if node.node.control.ledger.node == entry.Locations[0].Node {
-			awaitPGVersion(t, node.node, group, 2)
-			break
-		}
-	}
-	awaitPGVersion(t, third.node, group, 2)
+	awaitPGVersion(t, third.node, group, 2, fourth.node, source.node, target.node)
 	retry, err := conn.Append(ctx, client.ObjectID{1}, []byte("base"), request)
 	if err != nil || retry != original {
 		t.Fatalf("original response not retained: %+v %v", retry, err)
@@ -791,8 +786,20 @@ func TestDaemonReplicaEverywhereNodeDrain(t *testing.T) {
 		t.Fatal(err)
 	}
 	actor := userPrincipal(t, source.node)
+	row, _ := source.node.placement.Load().lookup(client.ID(b.ID()), client.ObjectID{})
+	if row.Locations[0].Node == target.node.scopes.node {
+		source, target = target, source
+	} else if row.Locations[0].Node == third.node.scopes.node {
+		source, third = third, source
+	}
 	if err := source.node.beginNodeDrain(actor); err != nil {
 		t.Fatal(err)
+	}
+	for _, node := range []*daemonTestNode{source, target, third} {
+		if len(node.node.currentSystem.Load().next.bucketEntries(client.ID(b.ID()))) != 0 {
+			break
+		}
+		publishGroup(t, node.node, group)
 	}
 	promote := awaitReplicaPlan(t, source.node, b.ID())
 	if !promote.ReplicaPromote {
@@ -877,10 +884,22 @@ func TestDaemonReplicaHandoffRetainsAbortedOutcomes(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
 			actor := userPrincipal(t, source.node)
-			id := volume.ObjectID{1}
-			if _, err := b.Put(ctx, actor, id, []byte("base"), volume.Options{RequestID: volume.ID(client.NewRequestID())}); err != nil {
-				t.Fatal(err)
+			adminNode := source.node
+			_, owner, _ := replicaPlacementNodes(t, source.node, target.node, b)
+			if owner != source.node {
+				source, target = target, source
+				oldSource, oldTarget = oldTarget, oldSource
+				b, _ = owner.Bucket(b.ID())
+				if !promote {
+					newSource = addReplicaDataVolume(t, owner, "new", "hdd", 8<<20)
+				}
 			}
+			id := volume.ObjectID{1}
+			init := volume.Options{RequestID: volume.ID(client.NewRequestID())}
+			retryReplicaMutation(t, ctx, func() (volume.Result, error) {
+				info, e := b.Put(ctx, actor, id, []byte("base"), init)
+				return volume.Result{Info: info}, e
+			})
 			entry, _ := source.node.placement.Load().lookup(client.ID(b.ID()), client.ObjectID(id))
 			request := volume.Options{RequestID: volume.ID(client.NewRequestID())}
 			binding := volume.ReplicaBinding{Epoch: entry.OwnerEpoch, Sequence: 100, SetHash: replicaSetHash(b.ID(), entry)}
@@ -916,8 +935,9 @@ func TestDaemonReplicaHandoffRetainsAbortedOutcomes(t *testing.T) {
 					t.Fatal(err)
 				}
 				p = rangePlan{Attempt: client.NewRequestID(), Before: before, After: after, Moving: entry, Source: source.node.control.ledger.node, Target: target.node.control.ledger.node, Volume: volume.ID(entry.Locations[1].Volume), Physical: cost, ReplicaPromote: true}
+				splitNext(t, p, source, target)
 			} else {
-				centralPGRequest(t, source.node, group, 1, PlacementMask{NodeSelection: "list", Storage: &storage, Nodes: []PlacementNode{whitelistReplicaMask(source.node, newSource), whitelistReplicaMask(target.node, oldTarget)}})
+				centralPGRequest(t, adminNode, group, 1, PlacementMask{NodeSelection: "list", Storage: &storage, Nodes: []PlacementNode{whitelistReplicaMask(source.node, newSource), whitelistReplicaMask(target.node, oldTarget)}})
 				p = awaitReplicaPlan(t, source.node, b.ID())
 			}
 			if err := source.node.scopes.move(ctx, p); err != nil {
