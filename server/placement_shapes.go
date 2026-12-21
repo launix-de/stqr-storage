@@ -53,12 +53,12 @@ func (r *rangeManager) placementShapes(group string, ds []BucketDescription, ima
 		}
 		// Split only along a blocked key. A single record is indivisible.
 		// Counts and bytes come from the owner's incremental range accounting.
-		if len(family) == 1 && copies == 1 {
+		if copies == 1 {
 			for _, h := range hints {
-				if client.ID(h.bucket) != id || h.records < 2 {
+				if !slices.Contains(family, h.bucket) || h.records < 2 {
 					continue
 				}
-				row, ok := image.lookup(id, client.ObjectID(h.object))
+				row, ok := image.lookup(client.ID(h.bucket), client.ObjectID(h.object))
 				if !ok || len(row.Locations) != 1 || row.OwnerEpoch != h.epoch {
 					continue
 				}

@@ -132,13 +132,15 @@ func (b *Bucket) plannedCreateVolume(d BucketDescription, key volume.Key, volume
 	}
 	pin := row.Locations[0]
 	if pin.Node == s.scopes.node {
-		cohort := s.currentSystem.Load().recoveredCohort(client.ID(key.Bucket), row)
+		if pin.Volume == (client.ID{}) {
+			o := s.currentSystem.Load().recoveryOrigin(client.ID(key.Bucket), row)
+			if o == nil || o.WriteVolume == nil {
+				return nil, volume.Info{}, false, fail(503, "waiting for solver allocation on recovered range")
+			}
+			pin.Volume = *o.WriteVolume
+		}
 		for _, v := range volumes {
-			if len(cohort) > 0 {
-				if !hasControlNode(cohort, client.ID(v.Identity().VolumeID)) {
-					continue
-				}
-			} else if client.ID(v.Identity().VolumeID) != pin.Volume || uint8(v.Identity().Class) != pin.Class {
+			if client.ID(v.Identity().VolumeID) != pin.Volume || row.Locations[0].Volume != (client.ID{}) && uint8(v.Identity().Class) != pin.Class {
 				continue
 			}
 			var state volume.State

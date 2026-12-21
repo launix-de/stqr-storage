@@ -107,6 +107,11 @@ func TestDaemonReplicaVolumeRelocationPreservesDataAndReceipts(t *testing.T) {
 			if err = b.Delete(ctx, actor, volume.ObjectID{5}, volume.Options{RequestID: volume.ID(client.NewRequestID())}); err != nil {
 				t.Fatal(err)
 			}
+			for k := byte(6); k < 41; k++ {
+				if _, err = b.Put(ctx, actor, volume.ObjectID{k}, []byte("fill"), parallelOpts()); err != nil {
+					t.Fatal(err)
+				}
+			}
 			admin := adminNode.cfg.Auth.BootstrapAdmin
 			wire, err := client.Dial(ctx, source.node.cfg.Node.Advertise, admin.Username, admin.Password, idBucket, "fs")
 			if err != nil {
@@ -130,7 +135,16 @@ func TestDaemonReplicaVolumeRelocationPreservesDataAndReceipts(t *testing.T) {
 				r.mu.Lock()
 				tx := r.txns[p.id()]
 				r.mu.Unlock()
-				if err = r.streamDiff(ctx, p, tx); err != nil {
+				// Leave another page deliberately unstaged until APPEND has replied.
+				store := r.sourceVolumes(p)[0]
+				if err = r.sendReceipts(ctx, p, store, nil); err != nil {
+					t.Fatal(err)
+				}
+				rows, err := p.inventoryPage(store, nil)
+				if err != nil || len(rows) != 32 {
+					t.Fatal("missing second page", err, len(rows))
+				}
+				if err = r.transferPage(ctx, p, tx, store, rows, &keyCut{Through: rows[31].Key.Object}); err != nil {
 					t.Fatal(err)
 				}
 				req := client.AppendOptions{Accepted: true, RequestID: client.NewRequestID()}
@@ -138,6 +152,12 @@ func TestDaemonReplicaVolumeRelocationPreservesDataAndReceipts(t *testing.T) {
 					if _, err = wire.Append(ctx, client.ObjectID(id), []byte("!"), req); err != nil {
 						t.Fatalf("append before decision %d: %v", i, err)
 					}
+				}
+				if err = r.streamDiff(ctx, p, tx); err != nil {
+					t.Fatal(err)
+				}
+				if _, err = wire.Append(ctx, client.ObjectID(id), []byte("!"), req); err != nil {
+					t.Fatal("retry after final page", err)
 				}
 				if err = source.node.scopes.move(ctx, p); err != nil {
 					t.Fatal(err)

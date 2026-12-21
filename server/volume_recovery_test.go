@@ -399,6 +399,23 @@ func TestRecoveryRequiresCompleteCohort(t *testing.T) {
 	if status, _ := commitTestRecoveredVolumes(t, target, admin, one, two); status != 200 {
 		t.Fatal("complete cohort", status)
 	}
+	recovered, err := target.node.Bucket(bucket.ID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := volume.Key{Bucket: bucket.ID(), Object: volume.ObjectID{3}}
+	patch, _ := target.node.routingPatch(key.Bucket, key.Object)
+	origin := target.node.currentSystem.Load().recoveryOrigin(patch.Bucket, patch.Entries[0])
+	if origin == nil || origin.WriteVolume == nil {
+		t.Fatal("missing recovery allocation")
+	}
+	aa, bb := target.node.volumes[one.String()].store, target.node.volumes[two.String()].store
+	for _, order := range [][]*volume.Volume{{aa, bb}, {bb, aa}} {
+		chosen, _, _, e := recovered.plannedCreateVolume(recovered.Describe(), key, order, false)
+		if e != nil || client.ID(chosen.Identity().VolumeID) != *origin.WriteVolume {
+			t.Fatal("local enumeration overrode solver", e)
+		}
+	}
 	c, err := client.Dial(ctx, target.node.cfg.Node.Advertise, admin.Username, admin.Password, client.BucketID(bucket.ID()), "fs")
 	if err != nil {
 		t.Fatal(err)
@@ -415,18 +432,13 @@ func TestRecoveryRequiresCompleteCohort(t *testing.T) {
 func TestRecoveredStaleCopiesCannotOverrideOtherRanges(t *testing.T) {
 	source, target := startAutomaticDaemonPair(t, false)
 	old := addTestVolume(t, source.node, "rescued", "hdd", 8<<20)
-	addTestVolume(t, target.node, "current", "hdd", 8<<20)
 	rescued, _ := createProtocolBucket(t, source.node, "rescued-bucket")
 	admin := source.node.cfg.Auth.BootstrapAdmin
-	draft := newTestBucket(t, "other-bucket")
-	request := client.Message{Kind: client.Request, Opcode: client.BucketCreate, ID: client.NewRequestID(), Body: bucketPolicyBody(t, draft)}
-	if status, _ := bucketHTTPReply(t, target.node, request, admin.Username, admin.Password); status != 201 {
-		t.Fatal(status)
-	}
-	other, err := target.node.Bucket(draft.ID())
-	if err != nil {
-		t.Fatal(err)
-	}
+	currentStore := addReplicaDataVolume(t, target.node, "current", "hdd", 8<<20)
+	awaitReplicaDestinations(t, source.node, 2)
+	group := volume.ID(client.NewRequestID())
+	restrictPlacement(t, source.node, group, 0, target.node, currentStore)
+	other := centralBucket(t, source.node, group, "other-bucket", 1<<20)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	c, err := client.Dial(ctx, source.node.cfg.Node.Advertise, admin.Username, admin.Password, client.BucketID(rescued.ID()), "fs")
@@ -477,22 +489,13 @@ func TestRecoveredStaleCopiesCannotOverrideOtherRanges(t *testing.T) {
 		t.Fatal("stale copy overrode current data", err)
 	}
 	c.Close()
+	target.automatic = true
+	target = restartDaemonTestNode(t, target)
 	operation := client.NewRequestID().String()
 	if _, err := target.node.RemoveVolume(operation, id.String()); err != nil {
 		t.Fatal("drain recovered drive", err)
 	}
-	plan, ok := target.node.scopes.planNext()
-	if !ok {
-		t.Fatal("recovered drain was not planned")
-	}
-	if err := target.node.scopes.move(ctx, plan); err != nil {
-		t.Fatal("migrate recovered data", err)
-	}
-	for i := 0; i < 4; i++ {
-		if err := target.node.scopes.finishEmptyDrains(); err != nil {
-			t.Fatal("release recovered drive", err)
-		}
-	}
+	waitOperation(t, target.node, operation, "fulfilled")
 	target.node.mu.RLock()
 	attached := target.node.volumes[id.String()] != nil
 	target.node.mu.RUnlock()

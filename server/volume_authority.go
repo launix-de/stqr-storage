@@ -77,10 +77,17 @@ func (s *Server) dirtyVolumeAuthority() {
 // A recovered unpinned range is bound to the exact set witnessed by
 // every member. A zero volume alone never authorizes a new allocation.
 func (v *systemView) recoveredCohort(bucket client.ID, entry client.RangeEntry) []client.ID {
+	if o := v.recoveryOrigin(bucket, entry); o != nil {
+		return o.Volumes
+	}
+	return nil
+}
+func (v *systemView) recoveryOrigin(bucket client.ID, entry client.RangeEntry) *volumeRecoveryOrigin {
 	if v != nil && len(entry.Locations) == 1 && entry.Locations[0].Volume == (client.ID{}) {
-		for _, o := range v.manifest.VolumeRecoveries {
+		for i := range v.manifest.VolumeRecoveries {
+			o := &v.manifest.VolumeRecoveries[i]
 			if o.Complete && o.Before.Bucket == bucket && o.Target == entry.Locations[0].Node && sameRangeAuthority(o.After, entry) {
-				return o.Volumes
+				return o
 			}
 		}
 	}

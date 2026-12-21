@@ -117,7 +117,7 @@ func (r *rangeManager) finishEmptyDrains() error {
 		if err != nil {
 			return err
 		}
-		if len(usage.All) != 0 {
+		if len(usage.All) != 0 && (!disk.config.RecoveryOnly || len(usage.Owned) != 0) {
 			continue
 		}
 		if err = s.completeDetach(disk.config.OperationID, disk.config.ID, disk); err != nil {

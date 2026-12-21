@@ -175,8 +175,8 @@ func testPhysicalQuotaHandoff(t *testing.T, pendingAfterRestart bool) {
 	t.Helper()
 	source, target := startAutomaticDaemonPair(t, false)
 	addTestVolume(t, source.node, "source", "hdd", 4<<20)
-	targetVolume := addTestVolume(t, target.node, "target", "hdd", 4<<20)
 	b := createQuotaBucket(t, source.node, "physical-handoff", "physical", 0, 600<<10)
+	targetVolume := addTestVolume(t, target.node, "target", "hdd", 4<<20)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	admin := source.node.cfg.Auth.BootstrapAdmin
@@ -198,6 +198,7 @@ func testPhysicalQuotaHandoff(t *testing.T, pendingAfterRestart bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	splitNext(t, plan, source, target)
 	if err = source.node.scopes.move(ctx, plan); err != nil {
 		t.Fatal("handoff", err)
 	}
@@ -246,6 +247,11 @@ func testPhysicalQuotaHandoff(t *testing.T, pendingAfterRestart bool) {
 						_, err = n.node.quotas.ledger.debit(quotaGrant{ID: client.NewRequestID(), Bucket: client.ID(b.ID()), Epoch: allocation.Epoch, Source: n.node.quotas.ledger.node, Target: nodes[1-i].node.quotas.ledger.node, Bytes: 1}, a-u)
 						if err != nil {
 							t.Fatal(err)
+						}
+						// Publish the same wakeup as peerQuotaRequest after DEBIT.
+						select {
+						case n.node.quotas.wake <- struct{}{}:
+						default:
 						}
 						seeded = true
 						break
@@ -321,10 +327,10 @@ func testPhysicalQuotaHandoff(t *testing.T, pendingAfterRestart bool) {
 func TestDaemonGuaranteedImportCanUseOwnReserve(t *testing.T) {
 	source, target := startAutomaticDaemonPair(t, false)
 	addTestVolume(t, source.node, "source", "hdd", 4<<20)
-	targetVolume := addTestVolume(t, target.node, "target", "hdd", 4<<20)
 	// Restrict the promise to the future destination by making the source drain
 	// before the global quota edit. Data is still readable on its current owner.
 	b := createQuotaBucket(t, source.node, "guaranteed-import", "logical", 0, 0)
+	targetVolume := addTestVolume(t, target.node, "target", "hdd", 4<<20)
 	ctx := context.Background()
 	p := quotaPrincipal(t, source.node)
 	if _, err := b.Put(ctx, p, volume.ObjectID{1}, bytes.Repeat([]byte{3}, 1<<20), volume.Options{RequestID: volume.ID(client.NewRequestID())}); err != nil {
@@ -363,6 +369,7 @@ func TestDaemonGuaranteedImportCanUseOwnReserve(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	splitNext(t, plan, source, target)
 	if err = source.node.scopes.move(ctx, plan); err != nil {
 		t.Fatal("own guaranteed import blocked", err)
 	}
@@ -375,8 +382,8 @@ func TestDaemonGuaranteedImportCanUseOwnReserve(t *testing.T) {
 func TestDaemonPhysicalQuotaParallelOwners(t *testing.T) {
 	source, target := startAutomaticDaemonPair(t, false)
 	addTestVolume(t, source.node, "source", "hdd", 4<<20)
-	v := addTestVolume(t, target.node, "target", "hdd", 4<<20)
 	b := createQuotaBucket(t, source.node, "parallel-physical", "physical", 0, 1<<20)
+	v := addTestVolume(t, target.node, "target", "hdd", 4<<20)
 	before, _ := source.node.routingPatch(b.ID(), volume.ObjectID{})
 	_, right, err := client.SplitRange(before.Entries[0])
 	if err != nil {
@@ -389,6 +396,7 @@ func TestDaemonPhysicalQuotaParallelOwners(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
+	splitNext(t, plan, source, target)
 	if err = source.node.scopes.move(ctx, plan); err != nil {
 		t.Fatal(err)
 	}
@@ -648,6 +656,7 @@ func TestDaemonPhysicalQuotaLocalVolumeHandoffDoesNotChargeShadows(t *testing.T)
 		t.Fatal(err)
 	}
 	r := source.node.scopes
+	splitNext(t, plan, source)
 	if err = r.reserve(plan); err != nil {
 		t.Fatal(err)
 	}
@@ -666,8 +675,14 @@ func TestDaemonPhysicalQuotaLocalVolumeHandoffDoesNotChargeShadows(t *testing.T)
 	if err != nil || used > 600<<10 {
 		t.Fatal("shadow charged after restart", used, err)
 	}
-	// A new ranged write must stay on the original volume while its local target
-	// is uncommitted; otherwise quota and final-snapshot selection would diverge.
+	// The worker is stopped in this fixture. Resume the missing key
+	// checkpoint before issuing the write, leaving the decision pending.
+	r.mu.Lock()
+	tx := r.txns[plan.id()]
+	r.mu.Unlock()
+	if err = r.streamDiff(ctx, plan, tx); err != nil {
+		t.Fatal(err)
+	}
 	rangeRequest := volume.ID(client.NewRequestID())
 	if err = retryQuotaCall(func() error {
 		_, err := b.PutRange(ctx, p, volume.ObjectID{1}, 0, []byte{4}, volume.Options{RequestID: rangeRequest})
@@ -679,8 +694,8 @@ func TestDaemonPhysicalQuotaLocalVolumeHandoffDoesNotChargeShadows(t *testing.T)
 	h, _ := source.node.volumes[originalID.String()].store.Open(false)
 	got, _, err := h.Get(volume.Key{Bucket: b.ID(), Object: volume.ObjectID{1}})
 	h.Close()
-	if err != nil || got[0] != 4 {
-		t.Fatal("write incorrectly chose import shadow", err)
+	if err != nil || got[0] != 7 {
+		t.Fatal("write reached the retired source", err)
 	}
 	// Restart reopens the listener before peer handshakes finish. PG rounds
 	// now require the fixed PG participants even for a local volume handoff.

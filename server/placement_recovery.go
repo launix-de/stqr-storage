@@ -58,7 +58,15 @@ func (c *clusterController) solveRecoveryPlacement(ctx context.Context, patches 
 				state = prior.State
 				loc := prior.Locations[0]
 				loc.Node = x.Restore.Target
-				candidates = []client.Location{loc}
+				for _, id := range cohort {
+					store := s.recoveryStore(volume.ID(id))
+					if store == nil {
+						return errControlConflict
+					}
+					loc.Volume = id
+					loc.Class = uint8(store.Identity().Class)
+					candidates = append(candidates, loc)
+				}
 			} else {
 				if !slices.ContainsFunc(row.Locations, func(l client.Location) bool { return hasControlNode(x.Nodes, l.Node) }) {
 					continue
@@ -94,6 +102,14 @@ func (c *clusterController) solveRecoveryPlacement(ctx context.Context, patches 
 			next, err := solveRecoveryRow(patch.Bucket, row, state, candidates, copies, s.placement.Load().primaries)
 			if err != nil {
 				return err
+			}
+			if x.Restore != nil && origin.Before.Entries[0].Locations[0].Volume == (client.ID{}) {
+				// Preserve the full legacy read scope. The allocation decision is part
+				// of the same committed recovery origin, never a choice on the data path.
+				pin := next.Locations[0].Volume
+				origin.WriteVolume = &pin
+				next.Locations[0].Volume = client.ID{}
+				next.Locations[0].Class = origin.Before.Entries[0].Locations[0].Class
 			}
 			patch.Entries[j] = next
 			if origin != nil {

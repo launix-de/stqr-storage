@@ -12,6 +12,7 @@ import (
 // returns 503. It never invents absence or accepts replacement writes. Completed
 // origins retain the allowed source-volume cohort for unpinned imported ranges.
 type volumeRecoveryOrigin struct {
+	WriteVolume         *client.ID                   `json:",omitempty"` // Solver pin for new keys on a legacy multi-disk read cohort.
 	CancelledMigrations []volumeRecoveryCancellation `json:",omitempty"`
 	ID                  [32]byte
 	Before              client.MapPatch

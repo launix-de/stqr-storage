@@ -49,6 +49,9 @@ func validateRecoveryOrigins(view *systemView) error {
 			if origin.After.State != old.State || origin.Target == (client.ID{}) || origin.After.Locations[0].Node != origin.Target || len(origin.Volumes) == 0 {
 				return volume.ErrCorrupt
 			}
+			if origin.WriteVolume != nil && (old.Locations[0].Volume != (client.ID{}) || !hasControlNode(origin.Volumes, *origin.WriteVolume)) {
+				return volume.ErrCorrupt
+			}
 			for j, id := range origin.Volumes {
 				if id == (client.ID{}) || j > 0 && origin.Volumes[j-1].String() >= id.String() {
 					return volume.ErrCorrupt
@@ -57,7 +60,7 @@ func validateRecoveryOrigins(view *systemView) error {
 			if old.Locations[0].Volume != (client.ID{}) && (len(origin.Volumes) != 1 || origin.Volumes[0] != old.Locations[0].Volume) {
 				return volume.ErrCorrupt
 			}
-		} else if origin.After.State != 4 || len(origin.Volumes) != 0 || origin.Target != (client.ID{}) {
+		} else if origin.WriteVolume != nil || origin.After.State != 4 || len(origin.Volumes) != 0 || origin.Target != (client.ID{}) {
 			return volume.ErrCorrupt
 		}
 		previous = origin.ID

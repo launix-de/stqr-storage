@@ -379,3 +379,61 @@ func liveHandoffCOW(t *testing.T, parentFirst bool) {
 		t.Fatal("parent delete lost", err)
 	}
 }
+
+func TestLiveHandoffSplitCOWCredits(t *testing.T) {
+	source, target := startAutomaticDaemonPair(t, false)
+	addReplicaDataVolume(t, source.node, "source", "hdd", 16<<20)
+	parent := createQuotaBucket(t, source.node, "split-parent", "logical", 0, 1<<20)
+	child := createQuotaBucket(t, source.node, "split-child", "logical", 0, 1<<20)
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	actor := userPrincipal(t, source.node)
+	key := volume.ObjectID{1}
+	for _, k := range []volume.ObjectID{key, {0xf0}} {
+		if _, e := parent.Put(ctx, actor, k, []byte("original"), parallelOpts()); e != nil {
+			t.Fatal(e)
+		}
+	}
+	if err := referenceAdminClone(t, source.node, parent, child); err != nil {
+		t.Fatal(err)
+	}
+	addReplicaDataVolume(t, target.node, "dest", "hdd", 16<<20)
+	awaitReplicaDestinations(t, source.node, 2)
+	awaitReplicaDestinations(t, target.node, 2)
+	p, ok := publishedPressure(t, source, target, parent, key, 1<<20)
+	if !ok || p.Moving.PrefixBits == 0 || !p.contains(key) || p.contains(volume.ObjectID{0xf0}) {
+		t.Fatal("expected split", ok, p.Moving.PrefixBits)
+	}
+	p, ok = source.node.publishedKeyStep(volume.Key{Bucket: child.ID(), Object: key})
+	if !ok || p.Moving.PrefixBits == 0 {
+		t.Fatal("child did not share the split")
+	}
+	var err error
+	p.Physical, _, err = source.node.scopes.policyPlacementCost(p.Before, p.Moving, p.Target, p.Volume)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := source.node.scopes
+	if err := r.move(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	j := r.journal
+	cold := &controlJournal{store: j.store, node: j.node, cluster: j.cluster}
+	restored := &rangeManager{node: r.node, txns: map[[32]byte]*rangeTxn{}}
+	if err := cold.replay(restored.replay); err != nil {
+		t.Fatal(err)
+	}
+	tx := restored.txns[p.id()]
+	if tx == nil || tx.decision == nil || tx.decision.LogicalUsed != 8 {
+		t.Fatalf("expected 8 inherited bytes after replay: %+v", tx)
+	}
+	for _, m := range restored.txns {
+		if m.plan.Before.Bucket == client.ID(parent.ID()) && m.released() {
+			if err := r.move(ctx, m.plan); err != nil {
+				t.Fatal(err)
+			}
+			return
+		}
+	}
+	t.Fatal("missing common release")
+}
