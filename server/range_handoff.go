@@ -276,6 +276,9 @@ func (r *rangeManager) guardMutationHandoff(bucket volume.ID, id volume.ObjectID
 		if t.plan.Source != r.node || !t.plan.contains(id) || t.decision != nil || t.cut.owns(id) || !r.active(t) {
 			continue
 		}
+		if t.plan.ram() && !t.sourceClosed() && t.sourceBoot == r.server.boot && t.ramChanges.begin() {
+			return func() { t.ramChanges.finish(id); release() }, nil
+		}
 		if !t.sourceClosed() && opcode == 0x0106 && request != (volume.ID{}) && t.directDelete && !t.copying.owns(id) {
 			t.deleting.Add(1)
 			return func() { t.deleting.Done(); release() }, nil
@@ -315,7 +318,7 @@ func (r *rangeManager) finishDelete(ctx context.Context, bucket volume.ID, id vo
 		r.mu.Lock()
 		var wait *rangeSnapshotWait
 		for _, t := range r.activeBucketLocked(bucket) {
-			if t.plan.Source == r.node && t.plan.Target != r.node && t.plan.contains(id) && t.decision == nil && !t.cut.owns(id) && !t.aborted && !t.forceRetired {
+			if !t.plan.ram() && t.plan.Source == r.node && t.plan.Target != r.node && t.plan.contains(id) && t.decision == nil && !t.cut.owns(id) && !t.aborted && !t.forceRetired {
 				wait = r.prioritize(t, id)
 				break
 			}
@@ -423,8 +426,13 @@ func (r *rangeManager) streamDiff(ctx context.Context, p rangePlan, t *rangeTxn)
 	return nil
 }
 
-func (r *rangeManager) sendReceipts(ctx context.Context, p rangePlan, v *volume.Volume, seed *rangeAccountingSeed) error {
-	return r.walkReceipts(ctx, p, v, func(records []volume.RequestRecord) error {
+func (r *rangeManager) sendReceipts(ctx context.Context, p rangePlan, v *volume.Volume, seed *rangeAccountingSeed, only ...volume.ObjectID) error {
+	scan := p
+	if len(only) > 0 {
+		scan.Moving.Start = client.ObjectID(only[0])
+		scan.Moving.PrefixBits = 256
+	}
+	return r.walkReceipts(ctx, scan, v, func(records []volume.RequestRecord) error {
 		if seed != nil && seed.needed {
 			h, e := v.Open(false)
 			if e != nil {
@@ -748,6 +756,12 @@ func (r *rangeManager) preparePlacementDiff(ctx context.Context, p rangePlan) (r
 	logical := inherited && p.Source != p.Target && !p.ReplicaAdd && !p.ReplicaRemove && !p.ReplicaRelocate && r.server.requiresLogicalHandoff(d)
 	if err := r.streamDiff(ctx, p, t); err != nil {
 		return rangeCommit{}, err
+	}
+	if p.ram() {
+		if err := r.flushRAMChanges(ctx, t); err != nil {
+			return rangeCommit{}, err
+		}
+		defer t.ramChanges.reopen()
 	}
 	// READY transfers quota credit. Planner estimates cannot certify it.
 	var used uint64

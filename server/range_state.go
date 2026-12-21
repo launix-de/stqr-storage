@@ -71,6 +71,7 @@ type rangeEvent struct {
 	TargetDone        client.Proof
 }
 type rangeTxn struct {
+	ramChanges                                                    ramChanges
 	deleting                                                      sync.WaitGroup
 	copying                                                       *keyCut
 	priority                                                      map[volume.ObjectID]struct{}

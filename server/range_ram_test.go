@@ -12,7 +12,7 @@ import (
 )
 
 func TestDaemonRAMHandoffCrashRecovery(t *testing.T) {
-	for _, phase := range []string{"unsealed-source", "sealed-source", "sealed-target", "source-commit-target", "source-commit-both", "target-commit-target"} {
+	for _, phase := range []string{"live", "unsealed-source", "sealed-source", "sealed-target", "source-commit-target", "source-commit-both", "target-commit-target"} {
 		t.Run(phase, func(t *testing.T) {
 			source, target := startAutomaticDaemonPair(t, false)
 			for _, n := range []*daemonTestNode{source, target} {
@@ -57,6 +57,50 @@ func TestDaemonRAMHandoffCrashRecovery(t *testing.T) {
 			}
 			if _, err := r.call(ctx, p.Target, peerRangeReserve, mustRangeWire(p)); err != nil {
 				t.Fatal(err)
+			}
+			if phase == "live" {
+				if err = r.stageTestPage(ctx, p); err != nil {
+					t.Fatal(err)
+				}
+				req := client.AppendOptions{RequestID: client.NewRequestID(), Accepted: true}
+				for range 2 {
+					if _, err = c.Append(ctx, oid, []byte("!"), req); err != nil {
+						t.Fatal(err)
+					}
+				}
+				// Verify the staged copy before move can retry the transfer.
+				r.mu.Lock()
+				tx := r.txns[p.id()]
+				r.mu.Unlock()
+				if err = r.flushRAMChanges(ctx, tx); err != nil {
+					t.Fatal(err)
+				}
+				tx.ramChanges.reopen()
+				dst, err := target.node.scopes.destination(p)
+				if err != nil {
+					t.Fatal(err)
+				}
+				h, err := dst.Open(false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				staged, _, err := h.Get(volume.Key{Bucket: draft.ID(), Object: volume.ObjectID(oid)})
+				receipt, evidence := h.RequestRecord(volume.ID(req.RequestID))
+				h.Close()
+				if err != nil || !bytes.Equal(staged, append(payload, '!')) || evidence != nil || receipt.Key.Object != volume.ObjectID(oid) {
+					t.Fatal("stale staged data or missing receipt", len(staged), err, evidence)
+				}
+				if err = r.move(ctx, p); err != nil {
+					t.Fatal(err)
+				}
+				if _, err = c.Append(ctx, oid, []byte("!"), req); err != nil {
+					t.Fatal(err)
+				}
+				got, _, e := c.Get(ctx, oid)
+				if e != nil || !bytes.Equal(got, append(payload, '!')) {
+					t.Fatal("RAM APPEND replay", len(got), e)
+				}
+				return
 			}
 			if phase == "unsealed-source" {
 				if err := r.stageTestPage(ctx, p); err != nil {

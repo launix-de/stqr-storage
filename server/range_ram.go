@@ -2,7 +2,11 @@
 package server
 
 import (
+	"context"
 	"crypto/sha256"
+	"errors"
+	"sync"
+
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
 )
@@ -139,4 +143,97 @@ func (r *rangeManager) lostRAM(x placementShape, entry client.RangeEntry) client
 		return ramIdentity(r.server.boot, x.bucket)
 	}
 	return client.ID{}
+}
+
+// Volatile staging cannot authorize reads after a target restart. Keep OLD
+// authoritative until READY and revisit only keys changed during transfer.
+// The mutex never covers storage, object admission or a peer call.
+type ramChanges struct {
+	mu      sync.Mutex
+	writers int
+	changed chan struct{}
+	closing bool
+	keys    map[volume.ObjectID]struct{}
+}
+
+func (c *ramChanges) begin() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closing {
+		return false
+	}
+	c.writers++
+	return true
+}
+func (c *ramChanges) finish(id volume.ObjectID) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.keys == nil {
+		c.keys = make(map[volume.ObjectID]struct{})
+	}
+	c.keys[id] = struct{}{}
+	c.writers--
+	if c.changed != nil {
+		close(c.changed)
+		c.changed = nil
+	}
+}
+func (c *ramChanges) reopen() { c.mu.Lock(); c.closing = false; c.mu.Unlock() }
+
+func (r *rangeManager) flushRAMChanges(ctx context.Context, t *rangeTxn) error {
+	c := &t.ramChanges
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		c.mu.Lock()
+		keys := c.keys
+		c.keys = nil
+		if len(keys) == 0 && c.writers == 0 {
+			c.closing = true
+			c.mu.Unlock()
+			return nil
+		}
+		if len(keys) == 0 {
+			if c.changed == nil {
+				c.changed = make(chan struct{})
+			}
+			changed := c.changed
+			c.mu.Unlock()
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-changed:
+			}
+			continue
+		}
+		c.mu.Unlock()
+		stores := r.sourceVolumes(t.plan)
+		if len(stores) == 0 {
+			return fail(503, "handoff source unavailable")
+		}
+		for _, v := range stores {
+			for id := range keys {
+				key := volume.Key{Bucket: volume.ID(t.plan.Before.Bucket), Object: id}
+				h, err := v.Open(false)
+				if err != nil {
+					return err
+				}
+				info, err := h.RecordInfo(key)
+				h.Close()
+				if errors.Is(err, volume.ErrNotFound) {
+					continue
+				}
+				if err != nil {
+					return err
+				}
+				if err = r.sendRecord(ctx, t.plan, v, key, info); err != nil {
+					return err
+				}
+				if err = r.sendReceipts(ctx, t.plan, v, nil, id); err != nil {
+					return err
+				}
+			}
+		}
+	}
 }
