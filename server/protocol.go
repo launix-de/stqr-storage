@@ -502,12 +502,12 @@ func (s *Server) dispatchAs(m client.Message, ws *wsSession, p principal) ([]byt
 		return s.bufferedResponse(ctx, ws, status, result, "")
 	}
 	if m.Opcode == client.MapGetMessage {
-		result, err := s.getObjectMap(m, p)
+		result, next, err := s.getObjectMap(m, p)
 		if err != nil {
 			status := statusOf(err)
 			return s.bufferedResponse(ctx, ws, status, nil, err.Error())
 		}
-		if next := s.nextOwner(m.Body); next != nil {
+		if next != nil {
 			if err := s.retainBufferedReply(ctx, ws, 2*uint64(len(result))+512); err != nil {
 				return client.ResponseBody(503, nil, err.Error()), 503
 			}

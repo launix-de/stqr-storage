@@ -370,7 +370,7 @@ func TestCatalogPlacementThreeCopies(t *testing.T)  { checkCopies(t, false, fals
 func TestCatalogPlacementRaise(t *testing.T)        { checkCopies(t, true, false) }
 func TestCatalogPlacementOutsideGroup(t *testing.T) { checkCopies(t, false, true) }
 func checkCopies(t *testing.T, raise, outside bool) {
-	a, b := startAutomaticDaemonPair(t, true)
+	a, b := startAutomaticDaemonPair(t, !outside)
 	nodes := []*daemonTestNode{a, b}
 	add := func(n *daemonTestNode) {
 		if _, err := n.node.AddVolume(newID(), AddVolumeRequest{Name: "data", Class: "hdd", SizeBytes: 16 << 20}); err != nil {
@@ -408,7 +408,11 @@ func checkCopies(t *testing.T, raise, outside bool) {
 		mask := PlacementMask{NodeSelection: "all", Storage: &storage}
 		if outside {
 			storage = storagePolicy(DefaultBucketPolicy())
-			mask = PlacementMask{Nodes: []PlacementNode{{NodeID: b.node.scopes.node.String(), Mode: VolumesAll}}, Storage: &storage}
+			target := b.node
+			if rev > 0 {
+				target = a.node
+			}
+			mask = PlacementMask{Nodes: []PlacementNode{{NodeID: target.scopes.node.String(), Mode: VolumesAll}}, Storage: &storage}
 		}
 		raw, err := json.Marshal(mask)
 		if err != nil {
@@ -500,22 +504,58 @@ func checkCopies(t *testing.T, raise, outside bool) {
 		add(b)
 		awaitReplicaDestinations(t, s, 2)
 		change(client.BucketCreateInGroup, e.B, false)
-		for {
-			if row, ok := b.node.placement.Load().lookup(id, client.ObjectID{}); ok {
-				if len(row.Locations) != 1 || row.Locations[0].Node != b.node.scopes.node {
-					t.Fatal(row)
-				}
-				if err := write(b.node); err != nil {
-					t.Fatal(err)
-				}
-				return
+		row, ok := b.node.placement.Load().lookup(id, client.ObjectID{})
+		if !ok || len(row.Locations) != 1 || row.Locations[0].Node != b.node.scopes.node {
+			t.Fatal(row)
+		}
+		if err := write(b.node); err != nil {
+			t.Fatal(err)
+		}
+		set(1, false)
+		coord := s
+		if b.node.scopes.node.String() < s.scopes.node.String() {
+			coord = b.node
+		}
+		advance := func(n *Server) error {
+			c, _, _, err := n.scopes.preparePGCatalog(time.Now())
+			if err != nil {
+				return err
 			}
-			select {
-			case <-ctx.Done():
-				t.Fatal("eligible peer was never assigned")
-			case <-time.After(25 * time.Millisecond):
+			n.scopes.replacePGCatalog(c)
+			return n.scopes.advanceGroup(c, group.String())
+		}
+		if err := advance(coord); err != nil {
+			t.Fatal("plan remote", err)
+		}
+		for _, n := range nodes {
+			query := client.Encoder{}
+			query.ID(id)
+			query.B = append(query.B, make([]byte, 32)...)
+			wire, hint, err := n.node.getObjectMap(client.Message{Body: query.B}, principal{User: admin})
+			patch, decode := client.DecodeMapPatch(wire)
+			if err != nil || decode != nil || patch.Entries[0].Locations[0].Node != b.node.scopes.node || len(hint) != 50 || client.ID(hint[:16]) != s.scopes.node {
+				t.Fatal("missing published pair", err, decode, hint)
 			}
 		}
+		var redirect *objectRedirect
+		if err := s.checkObjectOwner(volume.ID(id), volume.ObjectID{1}); !errors.As(err, &redirect) || redirect.status() != 302 {
+			t.Fatal("NEW did not redirect to OLD", err)
+		}
+		if err := advance(b.node); err != nil && err != errControlConflict {
+			t.Fatal("execute remote", err)
+		}
+		if err := advance(coord); err != nil {
+			t.Fatal("complete remote", err)
+		}
+		bucket, err := s.Bucket(volume.ID(id))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, _, err := bucket.Get(ctx, principal{User: admin}, volume.ObjectID{1})
+		if err != nil || string(got) != "data" {
+			t.Fatal("remote move", string(got), err)
+		}
+		return
 	}
 	for {
 		ready := true

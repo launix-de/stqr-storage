@@ -118,7 +118,8 @@ func (s *Server) checkObjectOwner(bucket volume.ID, id volume.ObjectID, replicaR
 			return nil
 		}
 	}
-	return &objectRedirect{patch: patch, temporary: s.keyOwner(bucket, id) != nil}
+	_, moving := s.nextPrimary(patch, client.ObjectID(id))
+	return &objectRedirect{patch: patch, temporary: moving || s.keyOwner(bucket, id) != nil}
 }
 
 func (r *objectRedirect) response() []byte {
@@ -136,74 +137,73 @@ func (r *objectRedirect) response() []byte {
 	return e.B
 }
 
-func (s *Server) getObjectMap(m client.Message, p principal) ([]byte, error) {
+func (s *Server) getObjectMap(m client.Message, p principal) ([]byte, []byte, error) {
 	d := client.Decoder{B: m.Body}
 	bucket := volume.ID(d.ID())
 	var object volume.ObjectID
 	copy(object[:], d.Take(32))
 	if d.Done() != nil {
-		return nil, fail(400, "invalid map query")
+		return nil, nil, fail(400, "invalid map query")
 	}
 	if bucket == systemBucket {
-		return nil, ErrBucketForbidden
+		return nil, nil, ErrBucketForbidden
 	}
 	if p.connection != nil && p.connection.bucketID != bucket && !p.connection.admin {
-		return nil, ErrBucketForbidden
+		return nil, nil, ErrBucketForbidden
 	}
 	b, err := s.Bucket(bucket)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if p.connection == nil {
 		user, err := s.findAccount(p.User.Name)
 		if err != nil || user.ID != p.User.ID {
-			return nil, ErrBucketForbidden
+			return nil, nil, ErrBucketForbidden
 		}
 		id, _ := bucketID(user.ID)
 		info, err := b.Info(id, user.Role == "ADMIN")
 		if err != nil || info.Permissions == 0 {
-			return nil, ErrBucketForbidden
+			return nil, nil, ErrBucketForbidden
 		}
 	}
 	patch, ok := s.routingPatch(bucket, object)
 	if !ok {
-		return nil, fail(503, "placement not yet available")
+		return nil, nil, fail(503, "placement not yet available")
 	}
 	if entry := patch.Entries[0]; entry.Runtime != (client.ID{}) {
 		for _, loc := range entry.Locations {
 			if loc.Role == 0 && loc.Node == s.control.ledger.node {
 				available, err := s.scopes.tryRAMAvailable(bucket, object, entry)
 				if err != nil {
-					return nil, err
+					return nil, nil, err
 				}
 				if !available {
-					return nil, fail(503, "RAM runtime recovery is not yet committed")
+					return nil, nil, fail(503, "RAM runtime recovery is not yet committed")
 				}
 			}
 		}
 	}
-	return patch.MarshalBinary()
+	wire, err := patch.MarshalBinary()
+	if err != nil {
+		return nil, nil, err
+	}
+	var hint client.Encoder
+	if next, moving := s.nextPrimary(patch, client.ObjectID(object)); moving {
+		hint.ID(next.Locations[0].Node)
+		hint.B = append(hint.B, next.Start[:]...)
+		hint.U16(next.PrefixBits)
+	}
+	return wire, hint.B, nil
 }
 
-// The current placement remains authoritative. Advertise the other endpoint
-// only to readers of this exact moving interval. A missed hint is harmless.
-func (s *Server) nextOwner(body []byte) []byte {
-	r := s.scopes
-	if r == nil || len(body) != 48 || !r.mu.TryLock() {
-		return nil
+// Any member can advertise a published pair, even before either owner has
+// reserved a transfer. Replica additions leave the primary unchanged.
+func (s *Server) nextPrimary(patch client.MapPatch, object client.ObjectID) (client.RangeEntry, bool) {
+	v := s.currentSystem.Load()
+	if v == nil || v.manifest.Membership.Epoch != patch.Membership || v.manifest.Generation != patch.Generation || v.manifest.Revision != patch.Revision {
+		return client.RangeEntry{}, false
 	}
-	defer r.mu.Unlock()
-	bucket, object := volume.ID(body[:16]), volume.ObjectID(body[16:])
-	for _, t := range r.activeBucketLocked(bucket) {
-		p := &t.plan
-		if !r.active(t) || t.decision != nil || p.Source == p.Target || p.PolicyOnly || p.ReplicaAdd || p.ReplicaRemove || p.ReplicaPromote || p.ReplicaRelocate || p.ram() || !p.contains(object) {
-			continue
-		}
-		e := client.Encoder{}
-		e.ID(p.Target)
-		e.B = append(e.B, p.Moving.Start[:]...)
-		e.U16(p.Moving.PrefixBits)
-		return e.B
-	}
-	return nil
+	row, ok := v.next.lookup(patch.Bucket, object)
+	cur := patch.Entries[0]
+	return row, ok && cur.State == 0 && row.State == 0 && row.PrefixBits >= cur.PrefixBits && row.Runtime == cur.Runtime && len(cur.Locations) > 0 && len(row.Locations) > 0 && cur.Locations[0].Node != row.Locations[0].Node
 }
