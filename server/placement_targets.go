@@ -588,32 +588,6 @@ func placementTargetSatisfied(target placementTarget, entry client.RangeEntry) b
 	return len(entry.Locations) > 0 && len(target.locations) > 0 && entry.Locations[0].Node == target.locations[0].Node && sameStorageCopies(entry.Locations, target.locations)
 }
 
-// TODO(rebuild): Dispatch independent diffs in parallel under one generation.
-// validatePublishedMove must match the exact published range and owner pair.
-// executePlacementDiff handles replica additions, removals, role changes,
-// class changes, drain, recovery and COW detach. Add durable copies before
-// retiring old ones. Maintain ALL acknowledgements for the active write set.
-// Recover uncertain decisions before retry. Retire only receipts transferred
-// with their key. Release a device only after proving all references gone.
-//
-// TODO(rebuild): Use the same per-key handoff for background and urgent work.
-// GET tries NEW, OLD and finally NEW only on explicit migration evidence.
-// guardMutationHandoff prioritizes the key on OLD before consuming input.
-// Preserve preimages, logical generation and retry evidence, checkpoint NEW,
-// journal the one-way release and invalidate subscriptions before redirect.
-// DELETE removes on OLD and NEW without copying payload. Serialize against
-// in-flight imports to prevent resurrection. No lock spans client requests.
-// Keep redirects temporary. On timeout retry the same request ID, including
-// across restart. Test concurrent APPEND, CAS, DELETE and lost replies.
-//
-// TODO(rebuild): Clone by publishing a fresh target, both edges with the same
-// cluster generation and shared map in a single catalog commit. Use maintained
-// counters for emptiness and quota admission. Preserve the existing grant checks.
-// Resolve COW locally and durably retain older preimages only for dependent
-// peers. Represent deletion of inherited values explicitly within the link.
-// Move a whole component's key together. Detach must preserve predecessor and
-// successor reads across generations until the last dependency is discharged.
-
 // Compile one CURRENT -> target-map difference using the existing durable
 // handoff operations. New copies precede removals; role swaps never copy bytes.
 func (r *rangeManager) diffPlacementTarget(target placementTarget, before client.MapPatch) (rangePlan, bool) {

@@ -12,7 +12,13 @@ import (
 
 // The ordered cursor covers holes as well as records. Only writes that
 // jumped ahead of it need individual entries. Published cuts are immutable.
+type cutCredit struct {
+	ID      [32]byte
+	Logical uint64
+}
+
 type keyCut struct {
+	Family  []cutCredit `json:",omitempty"`
 	done    chan struct{}
 	failed  bool
 	Through volume.ObjectID
@@ -154,25 +160,55 @@ func (r *rangeManager) receiveCut(id [32]byte, actor client.ID, wire []byte) err
 	return r.recordCut(t, id, &c)
 }
 
+// A single journal event releases all namespaces needed to resolve this
+// page. Both live admission and replay validate the entire event first.
+func (r *rangeManager) cutMembers(t *rangeTxn, c *keyCut) []*rangeTxn {
+	if !c.advances(t) || t.pending != nil || t.fenced {
+		return nil
+	}
+	if len(c.Family) == 0 {
+		return []*rangeTxn{t}
+	}
+	members := make([]*rangeTxn, 0, len(c.Family))
+	seen := make(map[*rangeTxn]bool)
+	for _, part := range c.Family {
+		m := r.txns[part.ID]
+		if m == nil || seen[m] || !c.advances(m) || m.pending != nil || m.fenced || m.plan.Source != t.plan.Source || m.plan.Target != t.plan.Target || m.plan.Moving.Start != t.plan.Moving.Start || m.plan.Moving.PrefixBits != t.plan.Moving.PrefixBits {
+			return nil
+		}
+		seen[m] = true
+		members = append(members, m)
+	}
+	if !seen[t] {
+		return nil
+	}
+	return members
+}
+
 // Called with r.mu. The pending cut closes admission only for the keys
 // changing hands. Never retain the range lease or manager during disk I/O.
 // Independent journal records can finish while this one is being applied.
 func (r *rangeManager) recordCut(t *rangeTxn, id [32]byte, c *keyCut) error {
-	if !c.advances(t) || t.pending != nil || t.fenced {
+	members := r.cutMembers(t, c)
+	if len(members) == 0 {
 		return errControlConflict
 	}
 	c.done = make(chan struct{})
-	t.pending = c
+	for _, m := range members {
+		m.pending = c
+	}
 	r.mu.Unlock()
 	data, err := json.Marshal(rangeEvent{ID: id, Cut: c})
 	if err == nil {
 		_, err = r.journal.append(rangeKeysReleased, data)
 	}
 	if err == nil && t.plan.Source == r.node {
-		p := t.plan
-		r.server.objectSubscriptions.resyncWhere(func(k volume.Key) bool {
-			return client.ID(k.Bucket) == p.Before.Bucket && p.contains(k.Object) && c.owns(k.Object)
-		})
+		for _, m := range members {
+			p := m.plan
+			r.server.objectSubscriptions.resyncWhere(func(k volume.Key) bool {
+				return client.ID(k.Bucket) == p.Before.Bucket && p.contains(k.Object) && c.owns(k.Object)
+			})
+		}
 	}
 	r.mu.Lock()
 	close(c.done)
@@ -181,18 +217,24 @@ func (r *rangeManager) recordCut(t *rangeTxn, id [32]byte, c *keyCut) error {
 		c.failed = true
 		return err
 	}
-	t.pending = nil
-	t.checkCut = false
-	if t.cut == nil && t.plan.ReplicaAdd && t.plan.Source == r.node {
-		row := t.plan.destinationEntry()
-		if hasReadCopy(row.Locations) {
-			r.readCopies.Store(proofScope(t.plan.Before.Bucket, row), &readCopyProof{epoch: row.OwnerEpoch})
+	for _, t := range members {
+		if t.changed != nil {
+			close(t.changed)
+			t.changed = nil
 		}
-	}
-	t.cut = c
-	t.published.Store(c)
-	if t.plan.Source == r.node && t.released() {
-		r.server.dirtyVolumeAuthority()
+		t.pending = nil
+		t.checkCut = false
+		if t.cut == nil && t.plan.ReplicaAdd && t.plan.Source == r.node {
+			row := t.plan.destinationEntry()
+			if hasReadCopy(row.Locations) {
+				r.readCopies.Store(proofScope(t.plan.Before.Bucket, row), &readCopyProof{epoch: row.OwnerEpoch})
+			}
+		}
+		t.cut = c
+		t.published.Store(c)
+		if t.plan.Source == r.node && t.released() {
+			r.server.dirtyVolumeAuthority()
+		}
 	}
 	return nil
 }

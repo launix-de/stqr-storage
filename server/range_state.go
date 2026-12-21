@@ -272,11 +272,14 @@ func (r *rangeManager) replay(record controlRecord) error {
 	}
 	switch record.Kind {
 	case rangeKeysReleased:
-		if !event.Cut.advances(t) || (r.node != t.plan.Source && r.node != t.plan.Target) {
+		members := r.cutMembers(t, event.Cut)
+		if len(members) == 0 || (r.node != t.plan.Source && r.node != t.plan.Target) {
 			return volume.ErrCorrupt
 		}
-		t.cut = event.Cut
-		t.published.Store(event.Cut)
+		for _, m := range members {
+			m.cut = event.Cut
+			m.published.Store(event.Cut)
+		}
 	case rangeForcePromoted:
 		if event.Exclusion == nil || !validExclusionClaim(*event.Exclusion) || !hasControlNode(event.Exclusion.Required, r.node) || !hasControlNode(event.Exclusion.Exclusion.Nodes, t.plan.Source) || t.plan.Target != r.node || t.targetReady.RecordSequence == 0 || t.decision != nil || t.aborted || t.forceRetired || t.plan.ram() && t.targetBoot != event.Boot {
 			return volume.ErrCorrupt

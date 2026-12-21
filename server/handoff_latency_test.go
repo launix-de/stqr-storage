@@ -277,6 +277,10 @@ func TestLiveHandoffFinalReleaseSurvivesDecisionAndReplay(t *testing.T) {
 }
 
 func TestLiveHandoffCOW(t *testing.T) {
+	t.Run("child-first", func(t *testing.T) { liveHandoffCOW(t, false) })
+	t.Run("parent-first", func(t *testing.T) { liveHandoffCOW(t, true) })
+}
+func liveHandoffCOW(t *testing.T, parentFirst bool) {
 	source, target := startAutomaticDaemonPair(t, false)
 	old := addReplicaDataVolume(t, source.node, "clone-source", "hdd", 16<<20)
 	dst := addReplicaDataVolume(t, target.node, "clone-target", "hdd", 16<<20)
@@ -301,33 +305,44 @@ func TestLiveHandoffCOW(t *testing.T) {
 	if _, err := b.Put(ctx, actor, late, []byte("late"), parallelOpts()); err != nil {
 		t.Fatal(err)
 	}
-	restrictPlacement(t, source.node, group, 1, target.node, dst)
-	p := publishedMove(t, source.node, b)
-	cp := publishedMove(t, source.node, child)
-	if err := source.node.scopes.move(ctx, cp); err != nil {
-		t.Fatal("child", err)
-	}
-	child, err := target.node.Bucket(child.ID())
+	admin := source.node.cfg.Auth.BootstrapAdmin
+	wire, err := client.Dial(ctx, source.node.cfg.Node.Advertise, admin.Username, admin.Password, client.ID(child.ID()), "fs")
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer wire.Close()
+	read := func() {
+		t.Helper()
+		if got, _, e := wire.Get(ctx, client.ObjectID(key)); e != nil || string(got) != "original" {
+			t.Fatalf("inherited GET: %q %v", got, e)
+		}
+	}
+	read()
+	restrictPlacement(t, source.node, group, 1, target.node, dst)
+	first, second := child, b
+	if parentFirst {
+		first, second = b, child
+	}
 	r := source.node.scopes
-	if err = r.reserve(p); err != nil {
-		t.Fatal(err)
+	if err = r.move(ctx, publishedMove(t, source.node, first)); err != nil {
+		t.Fatal("first move", err)
 	}
-	if _, err = r.call(ctx, p.Target, peerRangeReserve, mustRangeWire(p)); err != nil {
-		t.Fatal(err)
-	}
-	if _, err = r.preparePlacementDiff(ctx, p); err != nil {
+	read()
+	child, err = target.node.Bucket(child.ID())
+	if err != nil {
 		t.Fatal(err)
 	}
 	r.mu.Lock()
-	tx := r.txns[p.id()]
-	online := tx.released() && !tx.fenced
+	var tx *rangeTxn
+	for _, m := range r.activeBucketLocked(second.ID()) {
+		tx = m
+	}
+	online := tx != nil && tx.released() && !tx.fenced
 	r.mu.Unlock()
 	if !online {
-		t.Fatal("COW range fenced")
+		t.Fatal("missing shared family release")
 	}
+	p := tx.plan
 	snap, err := target.node.cowCaptureLocal(ctx, b.ID(), key, true)
 	if err != nil || snap == nil {
 		t.Fatal("missing COW capture at NEW", err)

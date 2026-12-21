@@ -288,7 +288,19 @@ func (r *rangeManager) advanceGroup(c *pgRebuildCatalog, group string) error {
 		var failed sync.Once
 		var failure error
 		slots := make(chan struct{}, 4)
+		g, err := s.cowTopology()
+		if err != nil {
+			return err
+		}
+		started := map[placementShape]bool{}
 		for _, p := range plans {
+			if p.familyMove() && len(g.graph[volume.ID(p.Before.Bucket)]) > 0 {
+				key := placementShape{bucket: client.ID(g.graph.component(volume.ID(p.Before.Bucket))[0]), start: p.Moving.Start, bits: p.Moving.PrefixBits}
+				if started[key] {
+					continue
+				}
+				started[key] = true
+			}
 			slots <- struct{}{}
 			wg.Add(1)
 			go func() {

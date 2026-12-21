@@ -392,107 +392,276 @@ func (r *rangeManager) streamDiff(ctx context.Context, p rangePlan, t *rangeTxn)
 			return err
 		}
 	}
-	var seed *rangeAccountingSeed
-	if len(stores) == 1 && p.Moving.PrefixBits > p.Before.Entries[0].PrefixBits {
-		v := stores[0]
-		var err error
-		seed, err = observeRangeAccounting(v, p, true)
-		if err != nil {
-			return err
-		}
-		defer v.ReleaseAccountingRange(seed.token)
-	}
-	if prior != nil && prior.Through == p.lastKey() && (seed == nil || !seed.needed) {
+	if prior != nil && prior.Through == p.lastKey() {
 		return nil
 	}
+	incremental := !fenced && len(stores) == 1 && !p.ram() && (p.Source != p.Target || p.localMove())
 	for _, v := range stores {
-		err := r.walkReceipts(ctx, p, v, func(records []volume.RequestRecord) error {
-			if seed != nil && seed.needed {
-				h, e := v.Open(false)
+		ms := []handoffMember{{rangeTxn: t, store: v}}
+		var g *cowTopologySnapshot
+		if incremental && p.familyMove() {
+			var err error
+			g, err = r.server.cowTopology()
+			if err != nil {
+				return err
+			}
+			bucket := volume.ID(p.Before.Bucket)
+			for _, id := range g.graph.component(bucket) {
+				if id == bucket {
+					continue
+				}
+				other, err := r.familyMember(ctx, p, id)
+				if err != nil {
+					return err
+				}
+				src := r.sourceVolumes(other.plan)
+				if len(src) != 1 {
+					return errControlConflict
+				}
+				ms = append(ms, handoffMember{rangeTxn: other, store: src[0]})
+			}
+		}
+		if err := r.streamPages(ctx, ms, g, prior, incremental); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *rangeManager) sendReceipts(ctx context.Context, p rangePlan, v *volume.Volume, seed *rangeAccountingSeed) error {
+	return r.walkReceipts(ctx, p, v, func(records []volume.RequestRecord) error {
+		if seed != nil && seed.needed {
+			h, e := v.Open(false)
+			if e != nil {
+				return e
+			}
+			for _, rec := range records {
+				a, e := h.AccountingForRequest(rec.ID)
 				if e != nil {
+					h.Close()
 					return e
 				}
-				for _, rec := range records {
-					a, e := h.AccountingForRequest(rec.ID)
+				seed.add(a)
+			}
+			h.Close()
+		}
+		e := rangeMessage(peerRangeReceipts, p.id())
+		for _, rec := range records {
+			e.B = append(e.B, encodeRangeReceipt(rec)...)
+		}
+		_, err := r.call(ctx, p.Target, peerRangeReceipts, e.B)
+		return err
+	})
+}
+func (p rangePlan) familyMove() bool {
+	return !p.ram() && p.Source != p.Target && len(p.Before.Entries[0].Locations) == 1 && !p.ReplicaAdd && !p.ReplicaRemove && !p.ReplicaPromote && !p.PolicyOnly && !p.ReplicaRelocate
+}
+
+type handoffMember struct {
+	*rangeTxn
+	store *volume.Volume
+	seed  *rangeAccountingSeed
+	rows  []volume.ObjectRecord
+}
+
+func (r *rangeManager) familyMember(ctx context.Context, p rangePlan, id volume.ID) (*rangeTxn, error) {
+	var q rangePlan
+	r.mu.Lock()
+	for _, m := range r.activeBucketLocked(id) {
+		if r.active(m) && m.plan.Moving.Start == p.Moving.Start && m.plan.Moving.PrefixBits == p.Moving.PrefixBits {
+			q = m.plan
+			break
+		}
+	}
+	r.mu.Unlock()
+	if q.Source == (client.ID{}) {
+		var ok bool
+		q, ok = r.server.publishedKeyStep(volume.Key{Bucket: id, Object: volume.ObjectID(p.Moving.Start)})
+		if !ok {
+			return nil, errControlConflict
+		}
+		var err error
+		q.Physical, _, err = r.policyPlacementCost(q.Before, q.Moving, q.Target, q.Volume)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if !q.familyMove() || q.Source != p.Source || q.Target != p.Target || q.Moving.Start != p.Moving.Start || q.Moving.PrefixBits != p.Moving.PrefixBits {
+		return nil, errControlConflict
+	}
+	if err := r.reserve(q); err != nil {
+		return nil, err
+	}
+	if err := r.sendPredecessors(ctx, q); err != nil {
+		return nil, err
+	}
+	if _, err := r.call(ctx, q.Target, peerRangeReserve, mustRangeWire(q)); err != nil {
+		return nil, err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.txns[q.id()], nil
+}
+
+// Resolve each distinct object once per namespace using only the metadata
+// already needed for the transfer. Tombstones terminate inheritance.
+func (g *cowTopologySnapshot) creditPage(ms []handoffMember, cut, prior *keyCut) error {
+	keys := map[volume.ObjectID]map[volume.ID]volume.Info{}
+	for _, m := range ms {
+		part := cutCredit{ID: m.plan.id()}
+		if prior != nil {
+			for _, prev := range prior.Family {
+				if prev.ID == part.ID {
+					part.Logical = prev.Logical
+				}
+			}
+		}
+		cut.Family = append(cut.Family, part)
+		for _, row := range m.rows {
+			k := row.Key.Object
+			if keys[k] == nil {
+				keys[k] = map[volume.ID]volume.Info{}
+			}
+			keys[k][row.Key.Bucket] = row.Info
+		}
+	}
+	for _, infos := range keys {
+		var visible func(volume.ID, int) (volume.Info, bool)
+		visible = func(id volume.ID, depth int) (volume.Info, bool) {
+			if info, ok := infos[id]; ok {
+				return info, true
+			}
+			if depth < len(ms) {
+				for _, parent := range g.readPeers[id] {
+					if info, ok := visible(parent, depth+1); ok && g.inherits(id, info) {
+						infos[id] = info
+						return info, true
+					}
+				}
+			}
+			return volume.Info{}, false
+		}
+		for i, m := range ms {
+			if info, ok := visible(volume.ID(m.plan.Before.Bucket), 0); ok && !info.Deleted {
+				part := &cut.Family[i]
+				total, err := costAdd(part.Logical, info.Length)
+				if err != nil {
+					return err
+				}
+				part.Logical = total
+			}
+		}
+	}
+	return nil
+}
+
+func (r *rangeManager) streamPages(ctx context.Context, ms []handoffMember, g *cowTopologySnapshot, prior *keyCut, incremental bool) error {
+	p := ms[0].plan
+	var after *volume.ObjectID
+	if prior != nil {
+		after = &prior.Through
+	}
+	for i := range ms {
+		m := &ms[i]
+		if m.plan.Moving.PrefixBits > m.plan.Before.Entries[0].PrefixBits {
+			seed, err := observeRangeAccounting(m.store, m.plan, true)
+			if err != nil {
+				return err
+			}
+			defer m.store.ReleaseAccountingRange(seed.token)
+			m.seed = seed
+			if seed.needed {
+				after = nil
+			}
+		}
+		if err := r.sendReceipts(ctx, m.plan, m.store, m.seed); err != nil {
+			return err
+		}
+		if err := r.sendReplicaAbortHistory(ctx, m.plan); err != nil {
+			return err
+		}
+	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		last := p.lastKey()
+		allowDelete := false
+		for i := range ms {
+			m := &ms[i]
+			allowDelete = r.closeDeleteWindow(m.rangeTxn)
+			rows, err := m.plan.inventoryPage(m.store, after)
+			if err != nil {
+				return err
+			}
+			m.rows = rows
+			if len(rows) == 32 && bytes.Compare(rows[31].Key.Object[:], last[:]) < 0 {
+				last = rows[31].Key.Object
+			}
+		}
+		for i := range ms {
+			m := &ms[i]
+			m.rows = slices.DeleteFunc(m.rows, func(row volume.ObjectRecord) bool { return bytes.Compare(row.Key.Object[:], last[:]) > 0 })
+			if m.seed != nil && m.seed.needed {
+				h, err := m.store.Open(false)
+				if err != nil {
+					return err
+				}
+				for _, row := range m.rows {
+					a, e := h.AccountingForObject(row.Key)
 					if e != nil {
 						h.Close()
 						return e
 					}
-					seed.add(a)
+					m.seed.add(a)
 				}
 				h.Close()
-			}
-			e := rangeMessage(peerRangeReceipts, p.id())
-			for _, rec := range records {
-				e.B = append(e.B, encodeRangeReceipt(rec)...)
-			}
-			_, err := r.call(ctx, p.Target, peerRangeReceipts, e.B)
-			return err
-		})
-		if err != nil {
-			return err
-		}
-	}
-	if err := r.sendReplicaAbortHistory(ctx, p); err != nil {
-		return err
-	}
-	incremental := !fenced && len(stores) == 1 && !p.ram() && (p.Source != p.Target || p.localMove())
-	for _, v := range stores {
-		var after *volume.ObjectID
-		if prior != nil && (seed == nil || !seed.needed) {
-			after = &prior.Through
-		}
-		for {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			allowDelete := r.closeDeleteWindow(t)
-			rows, err := p.inventoryPage(v, seed, after)
-			if err != nil {
-				return err
-			}
-			last := p.lastKey()
-			if len(rows) == 32 {
-				last = rows[len(rows)-1].Key.Object
-			}
-			if seed != nil && seed.needed && last == p.lastKey() {
-				if err = v.SeedAccountingRange(seed.token, seed.totals); err != nil {
-					return err
-				}
-			}
-			if prior != nil && bytes.Compare(last[:], prior.Through[:]) <= 0 {
 				if last == p.lastKey() {
-					return nil
-				}
-				after = &last
-				continue
-			}
-			var cut *keyCut
-			if incremental {
-				cut = &keyCut{Through: last}
-				if prior != nil {
-					for _, k := range prior.Ahead {
-						if !cut.owns(k) {
-							cut.Ahead = append(cut.Ahead, k)
-						}
+					if err = m.store.SeedAccountingRange(m.seed.token, m.seed.totals); err != nil {
+						return err
 					}
-					rows = slices.DeleteFunc(rows, func(row volume.ObjectRecord) bool { return prior.owns(row.Key.Object) })
 				}
-				r.mu.Lock()
-				var priority []volume.ObjectID
-				for k := range t.priority {
+			}
+		}
+		after = &last
+		if prior != nil && bytes.Compare(last[:], prior.Through[:]) <= 0 {
+			if last == p.lastKey() {
+				return nil
+			}
+			continue
+		}
+		var cut *keyCut
+		if incremental {
+			cut = &keyCut{Through: last}
+			if prior != nil {
+				for _, k := range prior.Ahead {
+					if !cut.owns(k) {
+						cut.Ahead = append(cut.Ahead, k)
+					}
+				}
+			}
+			var priority []volume.ObjectID
+			r.mu.Lock()
+			for _, m := range ms {
+				for k := range m.priority {
 					if !cut.owns(k) && len(cut.Ahead) < 256 {
 						priority = append(priority, k)
 						cut.Ahead = append(cut.Ahead, k)
 					}
 					if cut.owns(k) {
-						delete(t.priority, k)
+						delete(m.priority, k)
 					}
 				}
-				r.mu.Unlock()
+			}
+			r.mu.Unlock()
+			for i := range ms {
+				m := &ms[i]
+				if prior != nil {
+					m.rows = slices.DeleteFunc(m.rows, func(row volume.ObjectRecord) bool { return prior.owns(row.Key.Object) })
+				}
 				for _, k := range priority {
-					key := volume.Key{Bucket: volume.ID(p.Before.Bucket), Object: k}
-					h, err := v.Open(false)
+					key := volume.Key{Bucket: volume.ID(m.plan.Before.Bucket), Object: k}
+					h, err := m.store.Open(false)
 					if err != nil {
 						return err
 					}
@@ -504,26 +673,36 @@ func (r *rangeManager) streamDiff(ctx context.Context, p rangePlan, t *rangeTxn)
 					if err != nil {
 						return err
 					}
-					rows = append(rows, volume.ObjectRecord{Key: key, Info: info})
+					m.rows = append(m.rows, volume.ObjectRecord{Key: key, Info: info})
 				}
 			}
-			if allowDelete && cut != nil && last != p.lastKey() {
+			if len(ms) > 1 {
+				if err := g.creditPage(ms, cut, prior); err != nil {
+					return err
+				}
+			} else if allowDelete && last != p.lastKey() {
 				r.mu.Lock()
-				t.copying = cut
-				t.directDelete = true
+				ms[0].copying = cut
+				ms[0].directDelete = true
 				r.mu.Unlock()
 			}
-			if err = r.transferPage(ctx, p, t, v, rows, cut); err != nil {
+		}
+		// Checkpoint every dependency before a single release on both nodes.
+		for i := len(ms) - 1; i >= 0; i-- {
+			m := ms[i]
+			var publish *keyCut
+			if i == 0 {
+				publish = cut
+			}
+			if err := r.transferPage(ctx, m.plan, m.rangeTxn, m.store, m.rows, publish); err != nil {
 				return err
 			}
-			after = &last
-			prior = cut
-			if last == p.lastKey() {
-				break
-			}
 		}
+		if last == p.lastKey() {
+			return nil
+		}
+		prior = cut
 	}
-	return nil
 }
 
 func (r *rangeManager) finishTransfer(ctx context.Context, p rangePlan, used, quota uint64) (client.Proof, error) {
@@ -572,19 +751,23 @@ func (r *rangeManager) preparePlacementDiff(ctx context.Context, p rangePlan) (r
 	d := b.storageDescription()
 	inherited := slices.ContainsFunc(d.ClonePeers, func(edge BucketClonePeer) bool { return edge.Direction != "child" })
 	logical := inherited && p.Source != p.Target && !p.ReplicaAdd && !p.ReplicaRemove && !p.ReplicaRelocate && (r.server.requiresUserQuotaLogicalHandoff(d) || !d.Policy.Limits.Unlimited && d.Policy.Limits.Accounting == "logical")
-	if logical && p.Moving.PrefixBits != 0 {
-		return rangeCommit{}, fail(503, "inherited usage needs exact prefix coverage")
-	}
 	if err := r.streamDiff(ctx, p, t); err != nil {
 		return rangeCommit{}, err
 	}
 	// READY transfers quota credit. Planner estimates cannot certify it.
 	var used uint64
 	if logical {
-		used, err = b.observedLogicalUsage()
-		if err != nil {
-			return rangeCommit{}, err
+		r.mu.Lock()
+		cut := t.cut
+		r.mu.Unlock()
+		if cut == nil || len(cut.Family) == 0 {
+			return rangeCommit{}, errControlConflict
 		}
+		i := slices.IndexFunc(cut.Family, func(part cutCredit) bool { return part.ID == p.id() })
+		if i < 0 {
+			return rangeCommit{}, errControlConflict
+		}
+		used = cut.Family[i].Logical
 	} else {
 		stores := r.sourceVolumes(p)
 		if len(stores) == 0 {

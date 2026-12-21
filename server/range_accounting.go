@@ -134,21 +134,11 @@ func appendAccountingChange(out []volume.AccountingOwnershipChange, c volume.Acc
 	return out
 }
 
-func (p rangePlan) inventoryPage(store *volume.Volume, seed *rangeAccountingSeed, after *volume.ObjectID) ([]volume.ObjectRecord, error) {
+func (p rangePlan) inventoryPage(store *volume.Volume, after *volume.ObjectID) ([]volume.ObjectRecord, error) {
 	h, err := store.Open(false)
 	if err != nil {
 		return nil, err
 	}
 	defer h.Close()
-	rows, err := p.scanObjects(h, after, 32)
-	if err == nil && seed != nil && seed.needed {
-		for _, row := range rows {
-			accounting, e := h.AccountingForObject(row.Key)
-			if e != nil {
-				return nil, e
-			}
-			seed.add(accounting)
-		}
-	}
-	return rows, err
+	return p.scanObjects(h, after, 32)
 }
