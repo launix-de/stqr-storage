@@ -2,6 +2,7 @@
 package server
 
 import (
+	"maps"
 	"time"
 
 	"github.com/launix-de/stqr-storage/client"
@@ -37,12 +38,16 @@ func (r *rangeManager) measuredPlacementWithGrowth(shape placementShape, entry c
 
 // Physical allocations belong to exactly one namespace. Inherited logical
 // bytes never enter the capacity or move budget a second time.
-func (r *rangeManager) familyMeasurement(members []placementShape, entry client.RangeEntry, work *placementWorkload, remote map[rangeMetricKey]placementMeasurement) (placementMeasurement, bool) {
+func (r *rangeManager) familyMeasurement(members []placementShape, image *placementImage, work *placementWorkload, remote map[rangeMetricKey]placementMeasurement) (placementMeasurement, bool) {
 	var total placementMeasurement
 	for i, shape := range members {
 		key := rangeMetricKey{shape.bucket, shape.start, shape.bits}
 		m, ok := remote[key]
-		if entry.Locations[0].Node == r.node {
+		if !ok && image != nil {
+			entry, found := image.lookup(shape.bucket, shape.start)
+			if !found || len(entry.Locations) == 0 || entry.Locations[0].Node != r.node || entry.Start != shape.start || entry.PrefixBits != shape.bits {
+				return placementMeasurement{}, false
+			}
 			m, ok = r.measuredPlacementWithGrowth(shape, entry)
 			m.read, m.write = r.rangeWorkload(key)
 		}
@@ -53,6 +58,9 @@ func (r *rangeManager) familyMeasurement(members []placementShape, entry client.
 		work.Write += m.write
 		if i == 0 {
 			total = m
+			if len(members) > 1 {
+				total.retained = maps.Clone(m.retained)
+			}
 			continue
 		}
 		total.cost = addCapacity(total.cost, m.cost)

@@ -192,25 +192,43 @@ func (c *clusterController) addresses(node client.ID) []string {
 }
 
 func (c *clusterController) patches(membership client.Membership, descriptions []BucketDescription) ([]client.MapPatch, error) {
-	var patches []client.MapPatch
-	view := c.server.currentSystem.Load()
+	patches := make([]client.MapPatch, 0, len(descriptions))
+	l := c.coordinator.ledger
+	l.mu.Lock()
+	generation, revision := l.current.Generation, l.current.MapRevision
+	l.mu.Unlock()
+	var addressesByNode []client.NodeAddress
+	for _, member := range membership.Members {
+		addresses := member.Addresses
+		if len(addresses) == 0 {
+			addresses = c.addresses(member.ID)
+		}
+		if len(addresses) > 0 {
+			addressesByNode = append(addressesByNode, client.NodeAddress{Node: member.ID, Addresses: addresses})
+		}
+	}
+
+	image := c.server.placement.Load()
+	prior := make(map[client.ID]*client.MapPatch)
+	if view := c.server.currentSystem.Load(); view != nil {
+		for i := range view.patches {
+			p := &view.patches[i]
+			prior[p.Bucket] = p
+		}
+	}
 	for _, description := range descriptions {
 		if description.ID == systemBucket.String() || description.DeletionComplete {
 			continue
 		}
 		id, _ := bucketID(description.ID)
 		var patch client.MapPatch
-		if view != nil {
-			for _, p := range view.patches {
-				if p.Bucket == client.ID(id) {
-					patch = p
-					break
-				}
+		if old := prior[client.ID(id)]; old != nil {
+			patch = *old
+			if image != nil {
+				patch.Entries = image.bucketEntries(patch.Bucket)
 			}
-		}
-		if image := c.server.placement.Load(); image != nil {
-			if entries := image.bucketEntries(client.ID(id)); len(entries) > 0 {
-				patch.Entries = entries
+			if len(patch.Entries) == 0 || image == nil {
+				patch.Entries = append([]client.RangeEntry(nil), old.Entries...)
 			}
 		}
 		if patch.Bucket == (client.ID{}) {
@@ -234,20 +252,7 @@ func (c *clusterController) patches(membership client.Membership, descriptions [
 			}
 		}
 		patch.Membership = membership.Epoch
-		c.coordinator.ledger.mu.Lock()
-		patch.Generation = c.coordinator.ledger.current.Generation
-		patch.Revision = c.coordinator.ledger.current.MapRevision
-		c.coordinator.ledger.mu.Unlock()
-		patch.Addresses = nil
-		for _, member := range membership.Members {
-			addresses := member.Addresses
-			if len(addresses) == 0 {
-				addresses = c.addresses(member.ID)
-			}
-			if len(addresses) > 0 {
-				patch.Addresses = append(patch.Addresses, client.NodeAddress{Node: member.ID, Addresses: addresses})
-			}
-		}
+		patch.Generation, patch.Revision, patch.Addresses = generation, revision, addressesByNode
 		patches = append(patches, patch)
 	}
 	return patches, nil

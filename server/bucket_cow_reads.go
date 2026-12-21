@@ -20,10 +20,9 @@ func (s *Server) cowLogicalSnapshot(ctx context.Context, bucket volume.ID, objec
 		if err != nil {
 			return nil, err
 		}
-		snapshot, err := g.graph.resolve(ctx, cowServerObjects{server: s, metadata: metadata, readReplica: true, topology: g}, bucket, object, map[volume.ID]bool{})
-		if err != nil {
-			return nil, cowStorageError(err)
-		}
+		snapshot, resolveErr := g.graph.resolve(ctx, cowServerObjects{server: s, metadata: metadata, readReplica: true, topology: g}, bucket, object, map[volume.ID]bool{})
+		// A detached parent can disappear during resolution. Validate the
+		// generation before accepting either its value or its error.
 		current, err := s.cowTopology()
 		if err != nil {
 			snapshot.close()
@@ -35,6 +34,10 @@ func (s *Server) cowLogicalSnapshot(ctx context.Context, bucket volume.ID, objec
 			return nil, err
 		}
 		if after == proof {
+			if resolveErr != nil {
+				snapshot.close()
+				return nil, cowStorageError(resolveErr)
+			}
 			return snapshot, nil
 		}
 		snapshot.close()

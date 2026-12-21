@@ -202,7 +202,6 @@ func (r *rangeManager) planTargets(group string, descriptions []BucketDescriptio
 	// measured hardware bottleneck. Healthy maps are incumbents, not permission
 	// to copy data. Keep the cheap mandatory/capacity checks live on every wake.
 	required := make([]bool, len(shapes))
-	anyRequired := false
 	for i, shape := range shapes {
 		required[i] = r.placementRequired(byBucket[shape.bucket], current[i], shape.copies, eligibleVolumes[shape.bucket], pressured)
 		if current[i].Locations[0].Node != r.node && current[i].Locations[0].Volume == (client.ID{}) {
@@ -211,8 +210,21 @@ func (r *rangeManager) planTargets(group string, descriptions []BucketDescriptio
 				required[i] = required[i] || n > 0 && (!eligibleVolumes[shape.bucket][id] || pressured[id])
 			}
 		}
-		anyRequired = anyRequired || required[i]
 	}
+	mixed := placementTargetSeed(group, result.membership, shapes, current, byBucket)
+	var topology *cowTopologySnapshot
+	for _, d := range byBucket {
+		if len(d.ClonePeers) > 0 {
+			var err error
+			if topology, err = s.cowTopology(); err != nil {
+				return nil
+			}
+			break
+		}
+	}
+	families := groupPlacementRanges(shapes, current, required, byBucket, topology)
+	shapes, current, required = shapes[:len(families)], current[:len(families)], required[:len(families)]
+	anyRequired := slices.Contains(required, true)
 	optionalReady := false
 	if !anyRequired {
 		// Rest, missing telemetry and the proposal cadence gate before building
@@ -281,19 +293,6 @@ func (r *rangeManager) planTargets(group string, descriptions []BucketDescriptio
 		}
 		budgets[bucket] = subtractCapacity(goal.Limits.Absolute, totalUsage[bucket])
 	}
-	mixed := placementTargetSeed(group, result.membership, shapes, current, byBucket)
-	var topology *cowTopologySnapshot
-	for _, d := range byBucket {
-		if len(d.ClonePeers) > 0 {
-			var err error
-			if topology, err = s.cowTopology(); err != nil {
-				return nil
-			}
-			break
-		}
-	}
-	families := groupPlacementRanges(shapes, current, required, byBucket, topology)
-	shapes, current, required = shapes[:len(families)], current[:len(families)], required[:len(families)]
 	demands := make([]placementDemand, len(shapes))
 	var options []placementOption
 	input := placementImproveInput{Work: make([]placementWorkload, len(shapes)), Horizon: 30, Cohorts: make(map[int][]placementCohort), Unbound: make([]bool, len(shapes))}
@@ -327,7 +326,7 @@ func (r *rangeManager) planTargets(group string, descriptions []BucketDescriptio
 		var cost uint64
 		var soleSource volume.ID
 		var retained map[volume.ID]uint64
-		measurement, measured := r.familyMeasurement(families[i], entry, &input.Work[i], remote)
+		measurement, measured := r.familyMeasurement(families[i], image, &input.Work[i], remote)
 		if measured {
 			cost, retained = measurement.cost, measurement.retained
 		} else if !valid {
@@ -356,7 +355,18 @@ func (r *rangeManager) planTargets(group string, descriptions []BucketDescriptio
 			movement = addCapacity(movement, n)
 		}
 		read, write := input.Work[i].Read, input.Work[i].Write
-		input.Work[i] = placementWorkload{Physical: float64(movement), Read: read, Write: write, Growth: measurement.growth, Primary: entry.Locations[0].Node, Replicated: len(entry.Locations) > 1}
+		if len(entry.Locations) > 1 {
+			// Remove the other family members from CURRENT before charging their
+			// shared NEXT primary. The optimizer subtracts the first member itself.
+			for _, other := range families[i][1:] {
+				row, ok := image.lookup(other.bucket, other.start)
+				if !ok || len(row.Locations) == 0 {
+					return nil
+				}
+				input.PrimaryLoads[row.Locations[0].Node] -= 1 << 20
+			}
+		}
+		input.Work[i] = placementWorkload{Members: len(families[i]), Physical: float64(movement), Read: read, Write: write, Growth: measurement.growth, Primary: entry.Locations[0].Node, Replicated: len(entry.Locations) > 1}
 		if unbound && valid {
 			key := volumeKey{source, client.ID{}}
 			virtual, exists := resourceIDs[key]
@@ -424,7 +434,7 @@ func (r *rangeManager) planTargets(group string, descriptions []BucketDescriptio
 			held := uint64(0)
 			if existing {
 				held = movement
-				if destination.node == source {
+				if destination.node == source && unbound {
 					if n, ok := retained[volume.ID(destination.volume.ID)]; ok {
 						held = n
 					}
@@ -568,25 +578,7 @@ func (r *rangeManager) nextPlacementTarget(m *placementTargetMap) (rangePlan, bo
 }
 
 func placementTargetSatisfied(target placementTarget, entry client.RangeEntry) bool {
-	if len(entry.Locations) != len(target.locations) {
-		return false
-	}
-	if len(entry.Locations) != 0 && entry.Locations[0].Node != target.locations[0].Node {
-		return false
-	}
-	for _, wanted := range target.locations {
-		found := false
-		for _, loc := range entry.Locations {
-			if loc.Node == wanted.Node && loc.Volume == wanted.Volume {
-				found = true
-				break
-			}
-		}
-		if !found {
-			return false
-		}
-	}
-	return true
+	return len(entry.Locations) > 0 && len(target.locations) > 0 && entry.Locations[0].Node == target.locations[0].Node && sameStorageCopies(entry.Locations, target.locations)
 }
 
 // Compile one CURRENT -> target-map difference using the existing durable
@@ -729,9 +721,9 @@ func groupPlacementRanges(shapes []placementShape, current []client.RangeEntry, 
 		if topology != nil && len(d.ClonePeers) > 0 && goal.Limits.Guaranteed == 0 && (goal.Limits.Unlimited || len(current[i].Locations) >= x.copies) {
 			if proof, ok := topology.proofs[volume.ID(x.bucket)]; ok {
 				k := key{proof, x.start, x.bits, x.copies}
-				if j, ok := index[k]; ok && slices.Equal(current[j].Locations, current[i].Locations) && cowSameStorage(goal, quotaPolicy(buckets[shapes[j].bucket])) {
+				if j, ok := index[k]; ok && sameStorageCopies(current[j].Locations, current[i].Locations) && cowSameStorage(goal, quotaPolicy(buckets[shapes[j].bucket])) {
 					out[j] = append(out[j], x)
-					required[j] = required[j] || required[i]
+					required[j] = required[j] || required[i] || current[j].Locations[0].Node != current[i].Locations[0].Node
 					continue
 				}
 				index[k] = len(out)
@@ -742,4 +734,34 @@ func groupPlacementRanges(shapes []placementShape, current []client.RangeEntry, 
 		out = append(out, shapes[j:j+1:j+1])
 	}
 	return out
+}
+
+// Role order may differ even though every physical replica is already present.
+// Compare only placement, without assigning extra copies to a COW family.
+func sameStorageCopies(a, b []client.Location) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	if slices.Equal(a, b) {
+		return true
+	}
+	// Location metadata can change without a payload move. Replicas have
+	// distinct node IDs, including during a partial generation.
+	if len(a) == 1 {
+		return a[0].Node == b[0].Node && a[0].Volume == b[0].Volume
+	}
+	copies := make(map[client.ID]client.ID, len(a))
+	for _, loc := range a {
+		if loc.Role > 1 {
+			return false
+		}
+		copies[loc.Node] = loc.Volume
+	}
+	for _, loc := range b {
+		if disk, ok := copies[loc.Node]; !ok || disk != loc.Volume || loc.Role > 1 {
+			return false
+		}
+		delete(copies, loc.Node)
+	}
+	return true
 }

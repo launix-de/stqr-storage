@@ -548,7 +548,11 @@ func TestStorageLivenessColdReplicatedFiniteQuotaBootstraps(t *testing.T) {
 		t.Fatal(err)
 	}
 	primary = clonePrimary
-	p = quotaPrincipal(t, primary)
+	// A joined owner need not have the originating node's bootstrap config.
+	// Keep the authenticated cluster identity across the owner change.
+	if account, err := primary.findAccount(p.User.Name); err != nil || account.ID != p.User.ID {
+		t.Fatal("clone owner lost the cluster account", err)
+	}
 	b.usage.mu.Lock()
 	b.usage.invalidate()
 	b.usage.mu.Unlock()

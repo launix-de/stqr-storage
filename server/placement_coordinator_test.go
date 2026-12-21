@@ -29,12 +29,12 @@ func TestPlacementCOWCombinedDemand(t *testing.T) {
 		{bucket: b}: {cost: 0, read: 8, write: 3, growth: 2, retained: map[volume.ID]uint64{}},
 	}
 	r := new(rangeManager)
-	m, ok := r.familyMeasurement(families[0], entry, &work, remote)
+	m, ok := r.familyMeasurement(families[0], nil, &work, remote)
 	if !ok || work.Read != 12 || work.Write != 9 || m.growth != 3 || m.cost != 123 || m.retained[volume.ID{1}] != 123 {
 		t.Fatal(work, m)
 	}
 	delete(remote, rangeMetricKey{bucket: b})
-	if _, ok = r.familyMeasurement(families[0], entry, &work, remote); ok {
+	if _, ok = r.familyMeasurement(families[0], nil, &work, remote); ok {
 		t.Fatal("missing owner counted as empty")
 	}
 }
@@ -97,5 +97,25 @@ func TestPlacementCoordinatorRemoteOwner(t *testing.T) {
 	}
 	if err := p.scopes.move(ctx, plan); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestPlacementCOWDifferentPrimariesShareOneDemand(t *testing.T) {
+	a, b := client.ID{1}, client.ID{2}
+	rows := []client.RangeEntry{
+		{Locations: []client.Location{{Node: a, Volume: client.ID{3}}, {Node: b, Volume: client.ID{4}, Role: 1}}},
+		{Locations: []client.Location{{Node: b, Volume: client.ID{4}}, {Node: a, Volume: client.ID{3}, Role: 1}}},
+	}
+	shapes := []placementShape{{bucket: a, copies: 2}, {bucket: b, copies: 2}}
+	bucket := BucketDescription{Policy: DefaultBucketPolicy(), ClonePeers: []BucketClonePeer{{}}}
+	topo := &cowTopologySnapshot{proofs: map[volume.ID][32]byte{{1}: {1}, {2}: {1}}}
+	required := []bool{false, false}
+	families := groupPlacementRanges(shapes, rows, required, map[client.ID]BucketDescription{a: bucket, b: bucket}, topo)
+	if len(families) != 1 || len(families[0]) != 2 || !required[0] {
+		t.Fatal("different primaries split identical storage", families, required)
+	}
+	rows[1].Locations[1].Volume = client.ID{5}
+	if sameStorageCopies(rows[0].Locations, rows[1].Locations) {
+		t.Fatal("different replica treated as present")
 	}
 }

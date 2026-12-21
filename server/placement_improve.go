@@ -19,6 +19,7 @@ type placementScore struct{ Move, Future, Traffic float64 }
 func (s placementScore) total() float64 { return s.Move + s.Future + s.Traffic }
 
 type placementWorkload struct {
+	Members                       int
 	Physical, Read, Write, Growth float64 // physical bytes; bytes/second
 	Primary                       client.ID
 	Replicated                    bool // whether CURRENT already has a replica set
@@ -379,7 +380,7 @@ func (s *placementImproveState) adjust(r, slot, id int, sign float64) {
 		apply(o.Volume, w.Physical, 1)
 	}
 	if slot == 0 && s.d[r].Copies > 1 {
-		s.roles[s.v[o.Volume].Node] += sign * (1 << 20)
+		s.roles[s.v[o.Volume].Node] += sign * float64(max(1, w.Members)) * (1 << 20)
 	}
 	s.score.Move += sign * float64(o.Move)
 	s.score.Traffic += sign * float64(s.in.Network[id])
