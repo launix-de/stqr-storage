@@ -181,7 +181,7 @@ test('stream upload reads each chunk once', async () => {
     c.close();
   }
 });
-test('submitted APPEND transport error is uncertain and never silently replayed', async () => {
+test('lost APPEND reply replays the original request once and returns its offset', async () => {
   const c = new Client({
     endpoint: 'http://localhost',
     bucket: BUCKET,
@@ -189,19 +189,32 @@ test('submitted APPEND transport error is uncertain and never silently replayed'
     WebSocket: Socket
   });
   c.bucket = BUCKET;
-  let calls = 0;
+  const receipts = new Map(), data = [42], calls = [];
   c.establish = async () => ({
-    capabilities: 0n,
-    request: async () => {
-      calls++;
-      throw Error('link lost');
+    request: async (op, body, {requestId}) => {
+      assert.equal(op, OP.APPEND);
+      calls.push({requestId,body});
+      if (!receipts.has(requestId)) {
+        const offset = data.length;
+        data.push(body.at(-1));
+        receipts.set(requestId, {result:info(new Writer(),data.length).u64(offset).bytes()});
+      }
+      if (calls.length === 1) throw Error('reply lost');
+      return receipts.get(requestId);
     }
   });
   try {
-    await assert.rejects(c.append(OID, new Uint8Array([1])), {
-      name: 'UnknownOutcomeError'
-    });
-    assert.equal(calls, 1);
+    assert.equal((await c.append(OID, new Uint8Array([1]))).startOffset, 1n);
+    assert.deepEqual(data, [42,1]);
+    assert.equal(calls.length, 2);
+    assert.deepEqual(calls[0], calls[1]);
+    const controller = new AbortController();
+    c.establish = async () => ({request: async () => {
+      controller.abort();
+      throw Error('lost');
+    }});
+    await assert.rejects(c.append(OID, new Uint8Array([1]), {signal:controller.signal,requestId:ID}),
+      {name:'UnknownOutcomeError',requestId:ID});
   } finally {
     c.close();
   }
