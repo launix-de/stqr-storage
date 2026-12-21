@@ -547,12 +547,44 @@ func (r *rangeManager) preparePlacementDiff(ctx context.Context, p rangePlan) (r
 	if !valid {
 		return rangeCommit{}, errControlConflict
 	}
+	b, err := r.server.Bucket(volume.ID(p.Before.Bucket))
+	if err != nil {
+		return rangeCommit{}, err
+	}
+	d := b.storageDescription()
+	inherited := slices.ContainsFunc(d.ClonePeers, func(edge BucketClonePeer) bool { return edge.Direction != "child" })
+	logical := inherited && p.Source != p.Target && !p.ReplicaAdd && !p.ReplicaRemove && !p.ReplicaRelocate && (r.server.requiresUserQuotaLogicalHandoff(d) || !d.Policy.Limits.Unlimited && d.Policy.Limits.Accounting == "logical")
+	if logical && p.Moving.PrefixBits != 0 {
+		return rangeCommit{}, fail(503, "inherited usage needs exact prefix coverage")
+	}
 	if err := r.streamDiff(ctx, p, t); err != nil {
 		return rangeCommit{}, err
 	}
-	_, used, _, err := r.placementCostTotals(p.Before, p.Moving)
-	if err != nil {
-		return rangeCommit{}, err
+	// READY transfers quota credit. Planner estimates cannot certify it.
+	var used uint64
+	if logical {
+		used, err = b.observedLogicalUsage()
+		if err != nil {
+			return rangeCommit{}, err
+		}
+	} else {
+		stores := r.sourceVolumes(p)
+		if len(stores) == 0 {
+			return rangeCommit{}, errControlConflict
+		}
+		for _, store := range stores {
+			usage, known, e := store.QueryAccountingRangeUsage(accountingPrefix(p), true)
+			if e != nil {
+				return rangeCommit{}, e
+			}
+			if !known {
+				return rangeCommit{}, fail(503, "handoff usage unavailable")
+			}
+			used, err = costAdd(used, usage.Logical)
+			if err != nil {
+				return rangeCommit{}, err
+			}
+		}
 	}
 	quota, err := r.physicalFootprint(p)
 	if err != nil {
