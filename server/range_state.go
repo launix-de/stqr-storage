@@ -321,7 +321,7 @@ func (r *rangeManager) replay(record controlRecord) error {
 		}
 		t.fenced = true
 	case rangeSourceReady:
-		if !t.fenced || t.plan.Source != r.node || t.sourceReady.RecordSequence != 0 {
+		if !t.sourceClosed() || t.plan.Source != r.node || t.sourceReady.RecordSequence != 0 {
 			return volume.ErrCorrupt
 		}
 		t.digest = event.Digest
@@ -364,8 +364,6 @@ func (r *rangeManager) replay(record controlRecord) error {
 		}
 		copy := *event.Commit
 		t.decision = &copy
-		t.cut = nil
-		t.published.Store(nil)
 		t.commitProof = record.Proof
 	case rangeTargetDone:
 		if t.plan.Target != r.node || t.decision == nil || t.targetDone.RecordSequence != 0 {
@@ -380,6 +378,10 @@ func (r *rangeManager) replay(record controlRecord) error {
 		t.sourceDone = record.Proof
 	default:
 		return volume.ErrCorrupt
+	}
+	if !r.active(t) && t.cut != nil {
+		t.cut = nil
+		t.published.Store(nil)
 	}
 	r.updateActiveTxnLocked(event.ID)
 	return nil
@@ -701,7 +703,7 @@ func (r *rangeManager) readyWithForce(id, digest [32]byte, source bool, force *c
 	if t == nil {
 		return client.Proof{}, errControlConflict
 	}
-	if t.aborted || t.forceRetired || digest == ([32]byte{}) || source && (t.plan.Source != r.node || !t.fenced) || !source && t.plan.Target != r.node || t.digest != ([32]byte{}) && t.digest != digest {
+	if t.aborted || t.forceRetired || digest == ([32]byte{}) || source && (t.plan.Source != r.node || !t.sourceClosed()) || !source && t.plan.Target != r.node || t.digest != ([32]byte{}) && t.digest != digest {
 		return client.Proof{}, errControlConflict
 	}
 	used := t.pendingUsed
@@ -1050,13 +1052,13 @@ func (r *rangeManager) guardSnapshot(bucket volume.ID, object volume.ObjectID) (
 			release()
 			return nil, err
 		}
-		if t.plan.Source == r.node && t.decision == nil && t.cut.owns(object) {
+		if t.plan.Source == r.node && t.cut.owns(object) {
 			if t.plan.Target == r.node {
 				continue
 			}
 			release()
 			patch, _ := r.server.objectPatch(bucket, object)
-			return nil, &objectRedirect{patch: patch, temporary: true}
+			return nil, &objectRedirect{patch: patch, temporary: !t.usageApplied}
 		}
 		if t.plan.Source == r.node && (t.fenced || t.fencing) && !(t.plan.Target == r.node && t.decision != nil) {
 			release()
@@ -1203,6 +1205,9 @@ func (r *rangeManager) publishPlacementLocked(p *rangePlacementPublication) {
 	r.server.placement.Store(p.image)
 	r.server.applyUserQuotaHandoffCuts(p.before, p.image, p.cuts)
 	for _, t := range p.applied {
+		// Readers can still hold the previous activity snapshot. Retire its
+		// per-key override only after the replacement map is public.
+		t.published.Store(nil)
 		t.usageApplied = true
 	}
 	// Retire learned planning leases after publication without acquiring a

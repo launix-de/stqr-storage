@@ -171,7 +171,7 @@ func (s *Server) planVolumeAuthorityLocked(allowances ...map[volume.ID]uint64) (
 	if r := s.scopes; r != nil {
 		r.mu.Lock()
 		for _, txn := range r.txns {
-			if txn.plan.Source == r.node && (txn.fenced || txn.fencing) && !txn.aborted && !txn.forceRetired {
+			if txn.plan.Source == r.node && (txn.sourceClosed() || txn.fencing) && !txn.aborted && !txn.forceRetired {
 				fences = append(fences, fence{txn.plan.Before.Bucket, txn.plan.Before.Entries[0], txn.plan.id()})
 			}
 		}

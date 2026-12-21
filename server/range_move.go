@@ -62,7 +62,7 @@ func (r *rangeManager) moveSerial(ctx context.Context, p rangePlan) (retErr erro
 	}
 	r.mu.Lock()
 	committed := t.decision != nil
-	fenced := t.fenced
+	closed := t.sourceClosed()
 	r.mu.Unlock()
 	if !committed && (p.ReplicaRemove || p.ReplicaPromote || p.PolicyOnly) {
 		stage = "replica topology agreement"
@@ -133,8 +133,8 @@ func (r *rangeManager) moveSerial(ctx context.Context, p rangePlan) (retErr erro
 	if !committed && !ramHandled {
 		// The target checkpoints this same import before the source validates
 		// its observation. Physical credit checks never require a second copy.
-		online := !fenced && (p.Source == p.Target || len(r.sourceVolumes(p)) > 0)
-		if !online {
+		online := !closed && (p.Source == p.Target || len(r.sourceVolumes(p)) > 0)
+		if !online && !closed {
 			stage = "source fence"
 			if err := r.fence(id); err != nil {
 				return err

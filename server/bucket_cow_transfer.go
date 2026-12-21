@@ -100,6 +100,9 @@ func (s *Server) cowOwner(bucket volume.ID, object volume.ObjectID) (client.ID, 
 	if s.controller == nil {
 		return client.ID{}, nil
 	}
+	if p := s.keyOwner(bucket, object); p != nil {
+		return p.Target, nil
+	}
 	entry, ok := s.placement.Load().lookup(client.ID(bucket), client.ObjectID(object))
 	if !ok || len(entry.Locations) == 0 || entry.State == 4 || entry.State == 5 {
 		return client.ID{}, fail(503, "clone object placement unavailable")
@@ -164,28 +167,12 @@ func (s *Server) cowCaptureLocal(ctx context.Context, bucket volume.ID, object v
 		return nil, err
 	}
 	if s.controller != nil {
-		if err := b.validateUsageOwners(s.placement.Load().bucketEntries(client.ID(bucket))); err != nil {
+		patch, ok := s.objectPatch(bucket, object)
+		if !ok || patch.Entries[0].State == 4 || patch.Entries[0].State == 5 {
+			return nil, fail(503, "clone object placement unavailable")
+		}
+		if err := b.validateUsageOwners(patch.Entries); err != nil {
 			return nil, err
-		}
-	}
-	owner, err := s.cowOwner(bucket, object)
-	if err != nil {
-		return nil, err
-	}
-	if !s.cowLocal(owner) {
-		allowed := false
-		if len(replicaRead) > 0 && replicaRead[0] && s.control != nil {
-			entry, ok := s.placement.Load().lookup(client.ID(bucket), client.ObjectID(object))
-			if ok {
-				for _, loc := range entry.Locations {
-					if loc.Role == 1 && loc.Node == s.control.ledger.node {
-						allowed = true
-					}
-				}
-			}
-		}
-		if !allowed {
-			return nil, fail(503, "clone object owner changed")
 		}
 	}
 	ctx = context.WithValue(ctx, objectBindingKey{}, struct{}{})
@@ -217,13 +204,14 @@ func (s *Server) cowCaptureLocal(ctx context.Context, bucket volume.ID, object v
 			var found bool
 			var e error
 			v, info, found, e = b.selectVolumeProofTry(description, key, volume.ID{}, false, proof)
+			// A negative lookup is authoritative only at the current owner.
+			if err := s.checkObjectBinding(ctx, bucket, object, replicaRead...); err != nil {
+				return err
+			}
 			if errors.Is(e, volume.ErrNotFound) || !found && e == nil {
 				return volume.ErrNotFound
 			}
 			if e != nil {
-				return e
-			}
-			if e = s.checkObjectBinding(ctx, bucket, object, len(replicaRead) > 0 && replicaRead[0]); e != nil {
 				return e
 			}
 			if info.Deleted || metadata {

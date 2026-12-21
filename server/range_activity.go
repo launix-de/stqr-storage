@@ -34,7 +34,7 @@ func (r *rangeManager) publishActivityLocked() {
 			continue
 		}
 		status.Accounting = append(status.Accounting, volume.AccountingRange{Bucket: volume.ID(txn.plan.Before.Bucket), Start: volume.ObjectID(txn.plan.Moving.Start), PrefixBits: txn.plan.Moving.PrefixBits})
-		if txn.decision == nil {
+		if txn.decision == nil || txn.published.Load() != nil {
 			if status.keys == nil {
 				status.keys = make(map[volume.ID][]*rangeTxn)
 			}

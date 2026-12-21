@@ -26,23 +26,50 @@ func (s *Server) cowMembers() []client.ID {
 	}
 	return membershipIDs(view.manifest.Membership)
 }
+
+// Each peer observes the same catalog round. Wait for every reply before
+// leaving that round, even if another member has already failed.
+func (s *Server) cowBroadcast(ctx context.Context, op uint16, body []byte) ([][]byte, error) {
+	nodes := s.cowMembers()
+	if len(nodes) == 0 {
+		return nil, fail(503, "clone membership unavailable")
+	}
+	replies := make([][]byte, len(nodes))
+	done := make(chan error, len(nodes))
+	for i, node := range nodes {
+		go func() {
+			var err error
+			replies[i], err = s.cowCall(ctx, node, op, body)
+			done <- err
+		}()
+	}
+	var first error
+	for range nodes {
+		if err := <-done; first == nil {
+			first = err
+		}
+	}
+	return replies, first
+}
+
 func (s *Server) cowPhysicalPage(ctx context.Context, bucket volume.ID, after *volume.ObjectID, limit int) ([]volume.ObjectID, bool, error) {
 	seen := map[volume.ObjectID]bool{}
 	more := false
-	for _, node := range s.cowMembers() {
-		e := client.Encoder{}
-		e.ID(client.ID(bucket))
-		var id volume.ObjectID
-		if after != nil {
-			id = *after
-		}
-		e.B = append(e.B, id[:]...)
-		e.Bool(after != nil)
-		e.U32(uint32(limit))
-		body, err := s.cowCall(ctx, node, peerCowInventory, e.B)
-		if err != nil {
-			return nil, false, err
-		}
+
+	e := client.Encoder{}
+	e.ID(client.ID(bucket))
+	var id volume.ObjectID
+	if after != nil {
+		id = *after
+	}
+	e.B = append(e.B, id[:]...)
+	e.Bool(after != nil)
+	e.U32(uint32(limit))
+	replies, err := s.cowBroadcast(ctx, peerCowInventory, e.B)
+	if err != nil {
+		return nil, false, err
+	}
+	for _, body := range replies {
 		d := client.Decoder{B: body}
 		more = d.Bool() || more
 		for n := d.Count(1000); n > 0; n-- {
@@ -69,21 +96,22 @@ func sortCowIDs(ids []volume.ObjectID) {
 	sort.Slice(ids, func(i, j int) bool { return string(ids[i][:]) < string(ids[j][:]) })
 }
 func (s *Server) cowSync(ctx context.Context, bucket volume.ID) error {
-	for _, node := range s.cowMembers() {
-		e := client.Encoder{}
-		e.ID(client.ID(bucket))
-		e.B = append(e.B, make([]byte, 32)...)
-		if _, err := s.cowCall(ctx, node, peerCowSync, e.B); err != nil {
-			return err
-		}
-	}
-	return nil
+	var e client.Encoder
+	e.ID(client.ID(bucket))
+	e.B = append(e.B, make([]byte, 32)...)
+	_, err := s.cowBroadcast(ctx, peerCowSync, e.B)
+	return err
 }
 
-// Every object, including a legacy reference-root object on an existing
-// volume, participates in the same logical accounting and COW transfer.
-func (b *Bucket) cowTransferableLogicalUsage(ctx context.Context) (uint64, error) {
-	return b.logicalUsage()
+func (s *Server) prepareClone(ctx context.Context, source, destination volume.ID) error {
+	page, _, err := s.cowPhysicalPage(ctx, destination, nil, 1)
+	if err != nil {
+		return err
+	}
+	if len(page) > 0 {
+		return fail(409, "clone destination contains physical records; use a fresh bucket")
+	}
+	return s.cowSync(ctx, source)
 }
 
 func (s *Server) cloneCow(ctx context.Context, m client.Message, p principal) ([]byte, error) {
@@ -153,7 +181,7 @@ func (s *Server) cloneCow(ctx context.Context, m client.Message, p principal) ([
 		}
 		a, b := src.Describe(), dst.Describe()
 		if !target.metadataPreview && !b.Policy.Limits.Unlimited && b.Policy.Limits.Accounting == "logical" {
-			used, err := src.cowTransferableLogicalUsage(ctx)
+			used, err := src.logicalUsage()
 			if err != nil {
 				return err
 			}
@@ -231,14 +259,7 @@ func (s *Server) cloneCow(ctx context.Context, m client.Message, p principal) ([
 				return nil, err
 			}
 		}
-		page, _, err := s.cowPhysicalPage(ctx, destination, nil, 1)
-		if err != nil {
-			return nil, err
-		}
-		if len(page) > 0 {
-			return nil, fail(409, "clone destination contains physical records; use a fresh bucket")
-		}
-		if err = s.cowSync(ctx, source); err != nil {
+		if err := s.prepareClone(ctx, source, destination); err != nil {
 			return nil, err
 		}
 		if err = build(s); err != nil {
@@ -268,14 +289,7 @@ func (s *Server) cloneCow(ctx context.Context, m client.Message, p principal) ([
 		return result.B, nil
 	}
 	_, _, err = c.change(ctx, nil, func() (*adminDraft, error) {
-		page, _, err := s.cowPhysicalPage(ctx, destination, nil, 1)
-		if err != nil {
-			return nil, err
-		}
-		if len(page) > 0 {
-			return nil, fail(409, "clone destination contains physical records; use a fresh bucket")
-		}
-		if err = s.cowSync(ctx, source); err != nil {
+		if err := s.prepareClone(ctx, source, destination); err != nil {
 			return nil, err
 		}
 		s.opMu.Lock()

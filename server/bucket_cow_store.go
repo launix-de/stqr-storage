@@ -31,6 +31,28 @@ type cowServerObjects struct {
 	topology    *cowTopologySnapshot
 }
 
+// Follow only explicit owner redirects. A timeout does not establish that
+// materialization failed. Transfer IDs remain pinned to the responding peer.
+func (s *Server) cowObjectCall(ctx context.Context, owner client.ID, op uint16, body []byte) ([]byte, client.ID, error) {
+	for range 3 {
+		reply, err := s.cowCall(ctx, owner, op, body)
+		var redirect *objectRedirect
+		if !errors.As(err, &redirect) {
+			return reply, owner, err
+		}
+		p := redirect.patch
+		if len(body) < 48 || p.Bucket != client.ID(body[:16]) || len(p.Entries) != 1 || len(p.Entries[0].Locations) == 0 || !(rangePlan{Moving: p.Entries[0]}).contains(volume.ObjectID(body[16:48])) {
+			return nil, owner, client.ErrProtocol
+		}
+		next := p.Entries[0].Locations[0].Node
+		if next == owner || next == (client.ID{}) {
+			break
+		}
+		owner = next
+	}
+	return nil, owner, fail(503, "clone owner changed repeatedly")
+}
+
 func (store cowServerObjects) capture(ctx context.Context, bucket volume.ID, object volume.ObjectID) (*cowSnapshot, error) {
 	s := store.server
 	owner, err := s.cowOwner(bucket, object)
@@ -50,7 +72,7 @@ func (store cowServerObjects) capture(ctx context.Context, bucket volume.ID, obj
 			e.U64(r.Length)
 		}
 	}
-	body, err := s.cowCall(ctx, owner, peerCowCapture, e.B)
+	body, owner, err := s.cowObjectCall(ctx, owner, peerCowCapture, e.B)
 	if err != nil && store.readReplica && s.controller != nil && ctx.Err() == nil {
 		entry, known := s.placement.Load().lookup(client.ID(bucket), client.ObjectID(object))
 		if known {
@@ -144,7 +166,7 @@ func (store cowServerObjects) materialize(ctx context.Context, bucket volume.ID,
 		e.U64(extent.Offset)
 		e.U64(extent.Length)
 	}
-	_, err = s.cowCall(ctx, owner, peerCowMaterialize, e.B)
+	_, _, err = s.cowObjectCall(ctx, owner, peerCowMaterialize, e.B)
 	return err
 }
 
@@ -284,11 +306,20 @@ func (s *Server) cowPeerMutation(ctx context.Context, m client.Message, bucket v
 		}
 		seen := map[volume.ObjectID]bool{}
 		for _, v := range b.allVolumes() {
+			// A fresh clone destination has no records, including tombstones.
+			totals, known, err := v.QueryAccountingRange(volume.AccountingRange{Bucket: bucket})
+			if err != nil {
+				return nil, err
+			}
+			if known && totals.Ordinary.Records == 0 && totals.Imported.Records == 0 {
+				continue
+			}
+
 			h, err := openUsageReadContext(ctx, v)
 			if err != nil {
 				return nil, err
 			}
-			page, err := h.ScanBucketObjects(bucket, after, int(limit)+1)
+			page, err := h.ScanBucketObjectsContext(ctx, bucket, after, int(limit)+1)
 			h.Close()
 			if err != nil {
 				return nil, err
@@ -301,7 +332,7 @@ func (s *Server) cowPeerMutation(ctx context.Context, m client.Message, bucket v
 		for id := range seen {
 			ids = append(ids, id)
 		}
-		sort.Slice(ids, func(i, j int) bool { return string(ids[i][:]) < string(ids[j][:]) })
+		sortCowIDs(ids)
 		more := len(ids) > int(limit)
 		if more {
 			ids = ids[:limit]
@@ -328,13 +359,6 @@ func (s *Server) cowPeerMutation(ctx context.Context, m client.Message, bucket v
 	}
 	if d.Done() != nil || info.Deleted && info.Length != 0 || !info.Deleted && transfer == (client.ID{}) {
 		return nil, client.ErrProtocol
-	}
-	owner, err := s.cowOwner(bucket, object)
-	if err != nil {
-		return nil, err
-	}
-	if !s.cowLocal(owner) {
-		return nil, fail(503, "clone materialization owner changed")
 	}
 	b, err := s.Bucket(bucket)
 	if err != nil {

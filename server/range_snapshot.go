@@ -612,7 +612,7 @@ func (r *rangeManager) transferSnapshot(ctx context.Context, p rangePlan, final,
 	e.Bool(final)
 	if final && !online && !p.ram() && (p.Source != p.Target || prior != nil) {
 		r.mu.Lock()
-		if r.txns[id].fenced {
+		if r.txns[id].sourceClosed() {
 			e.B[0] = 3
 		}
 		r.mu.Unlock()
@@ -667,7 +667,7 @@ func (r *rangeManager) transferSnapshot(ctx context.Context, p rangePlan, final,
 		}
 		d := b.storageDescription()
 		limits := quotaPolicy(d).Limits
-		keywise = limits.Unlimited && len(d.ClonePeers) == 0 && !r.server.requiresUserQuotaLogicalHandoff(d) && forceScopeContext(ctx) == nil
+		keywise = limits.Unlimited && !r.server.requiresUserQuotaLogicalHandoff(d) && forceScopeContext(ctx) == nil
 		priority = len(seeds) > 0 && (p.Source != p.Target || keywise && p.localMove() && (empty || prior != nil)) && (limits.Unlimited || limits.Accounting != "physical")
 	}
 	live := priority && !learnOnFailure
@@ -1003,20 +1003,18 @@ func (r *rangeManager) transferSnapshot(ctx context.Context, p rangePlan, final,
 			if keywise {
 				c := &keyCut{Through: p.lastKey(), Used: logicalUsed}
 				r.mu.Lock()
-				done := r.txns[id].cut.owns(c.Through)
+				done := r.txns[id].released()
 				r.mu.Unlock()
 				if !done {
 					if err := r.releaseKeys(ctx, p, seeds, c); err != nil {
 						return sum, client.Proof{}, err
 					}
 				}
-				// OLD already validated every source under its publication lease.
-				// Later writes at NEW are no longer part of the transfer.
-				seeds = nil
-			}
-			phase = "source inventory validation"
-			if err := r.fenceSnapshot(id, seeds); err != nil {
-				return sum, client.Proof{}, err
+			} else {
+				phase = "source inventory validation"
+				if err := r.fenceSnapshot(id, seeds); err != nil {
+					return sum, client.Proof{}, err
+				}
 			}
 		}
 		// Relocation must include every abort through the last source write.

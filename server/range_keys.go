@@ -49,6 +49,14 @@ func (p rangePlan) lastKey() volume.ObjectID {
 	return last
 }
 
+// A release covers the whole interval only when the ordered cursor reaches
+// its end. An early write may already have handed off the last key alone.
+func (t *rangeTxn) released() bool {
+	return t.cut != nil && t.cut.Through == t.plan.lastKey()
+}
+
+func (t *rangeTxn) sourceClosed() bool { return t.fenced || t.released() }
+
 func (c *keyCut) advances(t *rangeTxn) bool {
 	if c == nil || !t.plan.contains(c.Through) || len(c.Ahead) > 256 || t.aborted || t.forceRetired || t.decision != nil || t.plan.ram() || t.plan.Source == t.plan.Target && !t.plan.localMove() && c.Through != t.plan.lastKey() || t.plan.ReplicaAdd || t.plan.ReplicaRelocate || t.plan.ReplicaRemove || t.plan.ReplicaPromote || t.plan.PolicyOnly {
 		return false
@@ -87,8 +95,9 @@ func (s *Server) keyOwner(bucket volume.ID, k volume.ObjectID) *rangePlan {
 // MAP_GET continues to advertise the pair. Only this object's admission
 // and temporary redirect use the effective volume, with the pair's epoch.
 func (s *Server) objectPatch(bucket volume.ID, k volume.ObjectID) (client.MapPatch, bool) {
+	p := s.keyOwner(bucket, k)
 	patch, ok := s.routingPatch(bucket, k)
-	if p := s.keyOwner(bucket, k); ok && p != nil {
+	if ok && p != nil && patch.Entries[0].OwnerEpoch == p.Before.Entries[0].OwnerEpoch {
 		for _, e := range p.After.Entries {
 			if e.Start == p.Moving.Start && e.PrefixBits == p.Moving.PrefixBits {
 				patch.Entries[0].Locations = e.Locations
@@ -100,6 +109,13 @@ func (s *Server) objectPatch(bucket volume.ID, k volume.ObjectID) (client.MapPat
 }
 
 func (r *rangeManager) sendCut(ctx context.Context, p rangePlan, c *keyCut) error {
+	// Recovery must not advertise OLD as an independent copy. Complete the
+	// header checkpoint without holding a key lease or fencing client I/O.
+	if c.Through == p.lastKey() {
+		if err := r.server.ensureVolumeAuthority(); err != nil {
+			return err
+		}
+	}
 	if p.Source == p.Target {
 		return nil
 	}
@@ -215,6 +231,9 @@ func (r *rangeManager) recordCut(t *rangeTxn, id [32]byte, c *keyCut) error {
 	t.checkCut = false
 	t.cut = c
 	t.published.Store(c)
+	if t.plan.Source == r.node && t.released() {
+		r.server.dirtyVolumeAuthority()
+	}
 	return nil
 }
 

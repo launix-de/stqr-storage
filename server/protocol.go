@@ -209,6 +209,10 @@ func (s *Server) dispatchAs(m client.Message, ws *wsSession, p principal) ([]byt
 			}
 			result, err := s.cowPeerMessage(s.ctx, m)
 			if err != nil {
+				var redirect *objectRedirect
+				if errors.As(err, &redirect) {
+					return redirect.response(), redirect.status()
+				}
 				status := statusOf(err)
 				return s.bufferedResponse(ctx, ws, status, nil, err.Error())
 			}
