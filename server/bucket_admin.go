@@ -241,9 +241,6 @@ func (s *Server) executeBuckets(m client.Message, p principal) ([]byte, int, err
 		if receipt.Status >= 400 {
 			return nil, 0, fail(receipt.Status, "bucket operation was superseded")
 		}
-		if receipt.Running {
-			s.startBucketCleanup(replay.ID())
-		}
 		return encodeBucketAck(receipt.ID, replay.ID(), receipt.Running), receipt.Status, nil
 	}
 	d := client.Decoder{B: m.Body}
@@ -567,9 +564,6 @@ func (s *Server) executeBuckets(m client.Message, p principal) ([]byte, int, err
 		}
 	}
 	s.updateAdminCapacity()
-	if m.Opcode == client.BucketDelete || description.DesiredPolicy != nil {
-		s.startBucketCleanup(saved.ID())
-	}
 	return encodeBucketAck(receipt.ID, target, receipt.Running), receipt.Status, nil
 }
 func (s *Server) updateAdminCapacity() {

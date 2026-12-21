@@ -131,7 +131,7 @@ func TestUserDeleteBucketsDraftIsAtomicAndRejectsMaintenance(t *testing.T) {
 	if _, err := s.findAccount("draft-owner"); err != nil {
 		t.Fatal("uncommitted account deletion", err)
 	}
-	if len(draft.server.bucketJobs) != 0 {
+	if len(draft.server.cleanupJobs) != 0 {
 		t.Fatal("draft started physical cleanup")
 	}
 	if data, _, err := first.Get(context.Background(), userPrincipal(t, s), object); err != nil || string(data) != "keep until commit" {

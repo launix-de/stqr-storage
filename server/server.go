@@ -61,7 +61,6 @@ type Server struct {
 	bucketMu               sync.RWMutex
 	bucketsByID            map[volume.ID]*Bucket
 	bucketsByName          map[string]*Bucket
-	bucketJobs             map[volume.ID]bool
 	lock                   *os.File
 	ctx                    context.Context
 	cancel                 context.CancelFunc

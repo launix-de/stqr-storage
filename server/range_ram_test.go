@@ -61,24 +61,17 @@ func TestDaemonRAMHandoffCrashRecovery(t *testing.T) {
 			if _, err := r.call(ctx, p.Target, peerRangeReserve, mustRangeWire(p)); err != nil {
 				t.Fatal(err)
 			}
-			if _, _, err := r.sendSnapshot(ctx, p, false); err != nil {
-				t.Fatal(err)
-			}
-			var decision rangeCommit
-			if phase != "unsealed-source" {
-				if err := r.fence(p.id()); err != nil {
+			if phase == "unsealed-source" {
+				if err := r.stageTestPage(ctx, p); err != nil {
 					t.Fatal(err)
 				}
-				digest, proof, err := r.sendSnapshot(ctx, p, true)
+			} else {
+				decision, err := r.preparePlacementDiff(ctx, p)
 				if err != nil {
 					t.Fatal(err)
 				}
 				if phase == "source-commit-target" || phase == "source-commit-both" || phase == "target-commit-target" {
-					sourceProof, err := r.ready(p.id(), digest, true)
-					if err != nil {
-						t.Fatal(err)
-					}
-					decision = rangeCommit{ID: p.id(), Digest: digest, LogicalUsed: r.txns[p.id()].logicalUsed, Source: sourceProof, Target: proof}
+
 					if _, err := r.commit(decision); err != nil {
 						t.Fatal(err)
 					}

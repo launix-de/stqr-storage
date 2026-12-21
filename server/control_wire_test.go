@@ -119,11 +119,26 @@ func TestControlWireBucketFenceIsCanonicalAndBindsDecision(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p.Claim.FrozenBuckets = []client.ID{{9}}
-	wire, err := marshalControlClaim(p.Claim)
+	base, err := marshalControlClaim(p.Claim)
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Reproduce the retired v2 wire layout from the v1 prefix.
+	legacy := func(ids []client.ID) []byte {
+		e := client.Encoder{}
+		e.U16(2)
+		e.B = append(e.B, base[2:]...)
+		e.V(uint64(len(ids)))
+		for _, id := range ids {
+			e.ID(id)
+		}
+		return e.B
+	}
+	p.Claim.FrozenBuckets = []client.ID{{9}}
+	if _, err = marshalControlClaim(p.Claim); err == nil {
+		t.Fatal("emitted a retired claim")
+	}
+	wire := legacy(p.Claim.FrozenBuckets)
 	got, err := decodeControlClaim(wire)
 	if err != nil || !equalControlClaim(got, p.Claim) {
 		t.Fatal("fence lost in wire", err)
@@ -138,11 +153,11 @@ func TestControlWireBucketFenceIsCanonicalAndBindsDecision(t *testing.T) {
 		}
 	}
 	p.Claim.FrozenBuckets = []client.ID{{9}, {9}}
-	if _, err := marshalControlClaim(p.Claim); err == nil {
+	if _, err := decodeControlClaim(legacy(p.Claim.FrozenBuckets)); err == nil {
 		t.Fatal("accepted duplicate fence")
 	}
 	p.Claim.FrozenBuckets = []client.ID{{10}, {9}}
-	if _, err := marshalControlClaim(p.Claim); err == nil {
+	if _, err := decodeControlClaim(legacy(p.Claim.FrozenBuckets)); err == nil {
 		t.Fatal("accepted noncanonical fence")
 	}
 }

@@ -49,7 +49,7 @@ func (s *Server) purgeDeletedBucket(body []byte, actor client.ID) ([]byte, error
 		c, release := s.scopes.pinPGCatalog()
 		defer release()
 		if c != nil && c.sequence == sequence && sequence == view.manifest.Sequence {
-			if _, ok := c.preserved.Load(bucket); ok {
+			if c.cloneProgress(bucket).done {
 				return nil, nil
 			}
 		}

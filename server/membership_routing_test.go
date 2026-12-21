@@ -86,7 +86,7 @@ func membershipFixture(t *testing.T, smallB ...bool) (*Server, *Bucket, *volume.
 	if err == nil {
 		// Direct native seeding and manual placement edits bypass the admin
 		// bootstrap boundary. Establish that explicit cut before testing hints.
-		_, err = bucket.primeLogicalUsage()
+		_, err = bucket.logicalUsage()
 	}
 	if err == nil {
 		err = s.prepareParallelMutation(bucket, quotaPrincipal(t, s), volume.ObjectID{1})
@@ -143,7 +143,7 @@ func TestMembershipExistingUnpinnedVolumeProgress(t *testing.T) {
 	b.usage.mu.Lock()
 	b.usage.invalidate()
 	b.usage.mu.Unlock()
-	if _, e := b.primeLogicalUsage(); e != nil {
+	if _, e := b.logicalUsage(); e != nil {
 		t.Fatal(e)
 	}
 	gate := &parallelPayloadGate{Reader: bytes.NewReader([]byte("first")), entered: make(chan struct{}), release: make(chan struct{})}
@@ -397,7 +397,7 @@ func TestMembershipRealFalsepositiveCannotSelectCreateOwner(t *testing.T) {
 	b.usage.mu.Unlock()
 	err = s.refreshQuotaProtectionLocked()
 	if err == nil {
-		_, err = b.primeLogicalUsage()
+		_, err = b.logicalUsage()
 	}
 	if err == nil {
 		err = s.prepareParallelMutation(b, p, key.Object)

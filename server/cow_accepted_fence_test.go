@@ -101,13 +101,10 @@ func testCOWAcceptedPreservation(t *testing.T, remote bool) {
 	}
 	dst := dial(targetURL, target)
 	if remote {
-		owner, err := targetNode.cowOwner(target.ID(), volume.ObjectID(object))
-		if err != nil || !targetNode.cowLocal(owner) {
-			t.Fatal("target owner must be local", err)
-		}
-		owner, err = targetNode.cowOwner(source.ID(), volume.ObjectID(object))
-		if err != nil || targetNode.cowLocal(owner) {
-			t.Fatal("source must be a remote read", err)
+		a, ok := targetNode.routingPatch(target.ID(), volume.ObjectID(object))
+		b, found := targetNode.routingPatch(source.ID(), volume.ObjectID(object))
+		if !ok || !found || a.Entries[0].Locations[0] != b.Entries[0].Locations[0] {
+			t.Fatal("clone owners differ", a, b)
 		}
 	}
 	before := make(map[*volume.Volume]uint64)

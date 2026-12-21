@@ -57,12 +57,12 @@ func (s *Server) completeDetach(id, vid string, src *managedVolume) error {
 
 func (r *rangeManager) finishEmptyDrains() error {
 	s := r.server
+	if !s.drainPending() {
+		return nil
+	}
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
 	image := s.placement.Load()
-	if image == nil {
-		return errControlConflict
-	}
 	s.mu.RLock()
 	var disks []*managedVolume
 	for _, m := range s.volumes {
@@ -71,6 +71,15 @@ func (r *rangeManager) finishEmptyDrains() error {
 		}
 	}
 	s.mu.RUnlock()
+	if len(disks) == 0 {
+		return nil
+	}
+	if err := s.refreshQuotaProtectionLocked(); err != nil {
+		return err
+	}
+	if image == nil || s.currentSystem.Load() == nil {
+		return nil
+	}
 	for _, disk := range disks {
 		id := disk.store.Identity().VolumeID
 		if s.volumeBacksGuarantee(id) {
@@ -81,6 +90,14 @@ func (r *rangeManager) finishEmptyDrains() error {
 			if key.node == r.node && slices.Contains(pins, client.ID(id)) {
 				busy = true
 				break
+			}
+		}
+		if next := s.currentSystem.Load().next; !busy && next != nil {
+			for key, pins := range next.pins {
+				if key.node == r.node && slices.Contains(pins, client.ID(id)) {
+					busy = true
+					break
+				}
 			}
 		}
 		if busy {

@@ -402,46 +402,12 @@ func stageReplicaHandoff(t *testing.T, ctx context.Context, s *Server, p rangePl
 	if _, err := r.call(ctx, p.Target, peerRangeReserve, mustRangeWire(p)); err != nil {
 		t.Fatal(err)
 	}
-	if !p.ReplicaPromote {
-		if _, _, err := r.sendSnapshot(ctx, p, false); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := r.fence(p.id()); err != nil {
-		t.Fatal(err)
-	}
-	var digest [32]byte
-	var target client.Proof
-	var used uint64
-	if p.ReplicaPromote {
-		e := rangeMessage(peerReplicaTopologyReady, p.id())
-		body, err := r.call(ctx, p.Target, peerReplicaTopologyReady, e.B)
-		if err != nil {
-			t.Fatal(err)
-		}
-		d := client.Decoder{B: body}
-		target, err = client.DecodeProof(d.Take(56))
-		used = d.U64()
-		if err != nil || d.Done() != nil {
-			t.Fatal("invalid topology READY", err)
-		}
-		digest = replicaTopologyDigest(p, used)
-	} else {
-		var err error
-		digest, target, err = r.sendSnapshot(ctx, p, true)
-		if err != nil {
-			t.Fatal(err)
-		}
-		r.mu.Lock()
-		used = r.txns[p.id()].pendingUsed
-		r.mu.Unlock()
-	}
-	source, err := r.ready(p.id(), digest, true, used, 0)
+	decision, err := r.preparePlacementDiff(ctx, p)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if decide {
-		if _, err := r.commit(rangeCommit{ID: p.id(), Digest: digest, LogicalUsed: used, Source: source, Target: target}); err != nil {
+		if _, err = r.commit(decision); err != nil {
 			t.Fatal(err)
 		}
 	}

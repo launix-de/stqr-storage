@@ -8,7 +8,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/launix-de/stqr-storage/client"
-	"github.com/launix-de/stqr-storage/volume"
 )
 
 func TestBucketDeletionReleasesNameAndRemainsTerminal(t *testing.T) {
@@ -76,14 +75,9 @@ func TestBucketDeletionReleasesNameAndRemainsTerminal(t *testing.T) {
 // used by clustered changes. Cleanup is held pending so a successful terminal
 // check cannot be explained by the bucket having already disappeared.
 func TestBucketDeletionAdminRetriesAndResurrection(t *testing.T) {
-	s := testServer(t)
+	s := startDaemonTestNode(t, t.TempDir()+"/pending.yaml", nil, false).node
+	addTestVolume(t, s, "photos", "hdd", 8<<20)
 	original, _ := createProtocolBucket(t, s, "photos")
-	s.mu.Lock()
-	if s.bucketJobs == nil {
-		s.bucketJobs = make(map[volume.ID]bool)
-	}
-	s.bucketJobs[original.ID()] = true
-	s.mu.Unlock()
 	body := client.Encoder{}
 	body.ID(client.ID(original.ID()))
 	deletion, status, _ := adminBucketMessage(t, s, client.BucketDelete, body.B)

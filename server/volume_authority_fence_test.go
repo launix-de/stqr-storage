@@ -391,7 +391,7 @@ func TestAuthorityFenceSourceInvalidationCannotBeAbortedWhilePending(t *testing.
 	probe.release = release
 	probe.mu.Unlock()
 	done := make(chan error, 1)
-	go func() { done <- s.scopes.fence(plan.id()) }()
+	go func() { _, err := s.scopes.preparePlacementDiff(context.Background(), plan); done <- err }()
 	select {
 	case <-entered:
 	case <-time.After(3 * time.Second):

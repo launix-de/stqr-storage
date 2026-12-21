@@ -80,7 +80,7 @@ func checkDaemonRangeHandoff(t *testing.T, source, target *daemonTestNode, bucke
 	if _, err := r.call(ctx, p.Target, peerRangeReserve, mustRangeWire(p)); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := r.sendSnapshot(ctx, p, false); err != nil {
+	if err := r.stageTestPage(ctx, p); err != nil {
 		t.Fatal(err)
 	}
 	if err := r.cancelBeforeFence(ctx, p, errors.New("test interrupts bulk offer")); err == nil {
@@ -124,7 +124,7 @@ func checkDaemonRangeHandoff(t *testing.T, source, target *daemonTestNode, bucke
 	if _, err := r.call(ctx, p.Target, peerRangeReserve, mustRangeWire(p)); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := r.sendSnapshot(ctx, p, false); err != nil {
+	if err := r.stageTestPage(ctx, p); err != nil {
 		t.Fatal("bulk snapshot", err)
 	}
 	// A fresh client learns both endpoints after the import. The target's
@@ -651,7 +651,7 @@ func TestDaemonExtensionWithConcentratedObjectHashes(t *testing.T) {
 	}
 	for _, node := range []*Server{source.node, target.node} {
 		b, err := node.Bucket(bucket.ID())
-		if err != nil || !b.Describe().Policy.Limits.Unlimited || node.bucketFrozen(bucket.ID()) {
+		if err != nil || !b.Describe().Policy.Limits.Unlimited || node.controlBusy(client.ID(bucket.ID()), node.controlClaimWrites) {
 			t.Fatal("failed shrink leaked policy or mutation fence", err)
 		}
 	}

@@ -27,7 +27,23 @@ type pgRebuildCatalog struct {
 // full bucket catalog. There is no global network wait in this dispatcher.
 func (r *rangeManager) startPGWorkers() {
 	s := r.server
-	s.workers.Add(1)
+	// Drain completion may wait on membership RPCs. Keep it off the solver
+	// dispatcher. Only an outstanding drain arms the continuation timer.
+	drain := make(chan struct{}, 1)
+	s.workers.Add(2)
+	go func() {
+		defer s.workers.Done()
+		var retry <-chan time.Time
+		for {
+			select {
+			case <-s.ctx.Done():
+				return
+			case <-drain:
+			case <-retry:
+			}
+			retry = r.continueDrain()
+		}
+	}()
 	go func() {
 		defer s.workers.Done()
 		for {
@@ -103,6 +119,12 @@ func (r *rangeManager) startPGWorkers() {
 				}
 			}
 			r.pgRuntime.workersMu.Unlock()
+			if s.drainPending() {
+				select {
+				case drain <- struct{}{}:
+				default:
+				}
+			}
 		}
 	}()
 }

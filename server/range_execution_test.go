@@ -36,8 +36,8 @@ func TestRangeExecutionSharesWorkerWithForegroundHelper(t *testing.T) {
 	if err = s.scopes.move(ctx, pin); err != nil {
 		t.Fatal(err)
 	}
-	if helped, err := s.scopes.stealSpace(ctx, bucket.ID(), a.Identity().VolumeID); helped || err != nil {
-		t.Fatal("helper invented an unplanned move", helped, err)
+	if err := s.scopes.validatePublishedMove(pin); err == nil {
+		t.Fatal("unpublished move accepted")
 	}
 	before, _ = s.routingPatch(bucket.ID(), object)
 	p, err := planRangeMove(before, before.Entries[0], s.scopes.node, b.Identity().VolumeID, uint8(volume.HDD), 1<<20)
@@ -58,11 +58,7 @@ func TestRangeExecutionSharesWorkerWithForegroundHelper(t *testing.T) {
 	go func() { worker <- s.scopes.move(ctx, p) }()
 	helper := make(chan error, 1)
 	go func() {
-		helped, err := s.scopes.stealSpace(ctx, bucket.ID(), a.Identity().VolumeID)
-		if !helped && err == nil {
-			err = errControlConflict
-		}
-		helper <- err
+		helper <- s.scopes.executeMove(ctx, p, true)
 	}()
 	for {
 		s.scopes.pgRuntime.executionsMu.Lock()
@@ -183,7 +179,7 @@ func testRangeCapacityHelperRetry(t *testing.T, alreadyAborted bool) {
 		t.Fatal(err)
 	}
 	before, _ = s.routingPatch(bucket.ID(), object)
-	source := a.Identity().VolumeID
+
 	target := b
 	p, err := planRangeMove(before, before.Entries[0], s.scopes.node, target.Identity().VolumeID, uint8(volume.HDD), 1<<20)
 	if err != nil {
@@ -199,11 +195,11 @@ func testRangeCapacityHelperRetry(t *testing.T, alreadyAborted bool) {
 		if err := target.SetAdmission(func(volume.StorageChange) (uint64, error) { return 0, volume.ErrFull }); err != nil {
 			t.Fatal(err)
 		}
-		helped, err := s.scopes.stealSpace(ctx, bucket.ID(), source)
+		err := s.scopes.executeMove(ctx, p, true)
 		response := httptest.NewRecorder()
 		s3Failure(response, err)
-		if !helped || objectStatus(err) != 503 || response.Code != 503 {
-			t.Fatalf("helper's rejected candidate must retry: helped=%v native=%d S3=%d err=%v", helped, objectStatus(err), response.Code, err)
+		if objectStatus(err) != 503 || response.Code != 503 {
+			t.Fatalf("expected retry, got native=%d s3=%d err=%v", objectStatus(err), response.Code, err)
 		}
 		h, e := a.Open(false)
 		if e != nil {
@@ -241,11 +237,7 @@ func testRangeCapacityHelperRetry(t *testing.T, alreadyAborted bool) {
 	}()
 	done := make(chan error, 1)
 	go func() {
-		helped, err := r.stealSpace(ctx, bucket.ID(), source)
-		if !helped && err == nil {
-			err = errors.New("helper did not select the reserved capacity offer")
-		}
-		done <- err
+		done <- r.executeMove(ctx, p, true)
 	}()
 	for e.urgent.Load() != 1 {
 		select {

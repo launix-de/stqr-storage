@@ -197,12 +197,6 @@ func (s *Server) startStorageWorkers(opts Options) {
 	s.startVolumeMemberships()
 	s.startDurabilityCleanup()
 	s.startBucketReclaimer()
-	for _, d := range s.bucketSnapshots() {
-		if !d.DeletionComplete && (d.State == BucketDeleting || d.DesiredPolicy != nil || d.CloneDetach) {
-			id, _ := bucketID(d.ID)
-			s.startBucketCleanup(id)
-		}
-	}
 	for _, v := range s.running.Volumes {
 		if v.State == "draining" {
 			id := v.OperationID

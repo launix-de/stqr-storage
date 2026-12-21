@@ -10,7 +10,7 @@ import (
 )
 
 func TestDeletedBucketIDReleaseAndRecreate(t *testing.T) {
-	s := testServer(t)
+	s := startDaemonTestNode(t, t.TempDir()+"/release.yaml", nil, true).node
 	addTestVolume(t, s, "bucket-id-release", "hdd", 8<<20)
 	b, _ := createProtocolBucket(t, s, "plain")
 	id := b.ID()
@@ -51,8 +51,9 @@ func TestDeletedBucketIDReleaseAndRecreate(t *testing.T) {
 }
 
 func TestConfidentialBucketIDReleaseAcrossCluster(t *testing.T) {
-	first, second := startAutomaticDaemonPair(t, false)
+	first, second := startAutomaticDaemonPair(t, true)
 	s := first.node
+	addTestVolume(t, s, "data", "hdd", 8<<20)
 	b, _ := createProtocolBucket(t, s, "cluster-plaintext")
 	id := b.ID()
 	request := client.Encoder{}

@@ -57,7 +57,7 @@ func dashboardBucketCopyBrowser(t *testing.T, cluster bool) {
 		t.Fatal(err)
 	}
 	desc := backup.Describe()
-	if desc.Format != "backup-test" || len(desc.ClonePeers) != 1 || desc.ClonePeers[0].Bucket != b.ID().String() || desc.ClonePeers[0].Direction != "parent" || desc.CloneDetach || !cowSameStorage(b.Describe().Policy, desc.Policy) {
+	if desc.Format != "backup-test" || len(desc.ClonePeers) != 1 || desc.ClonePeers[0].Bucket != b.ID().String() || desc.ClonePeers[0].Direction != "parent" || desc.CloneDetach || storagePolicy(b.Describe().Policy) != storagePolicy(desc.Policy) {
 		t.Fatal("backup lost its COW source, format or storage policy", desc)
 	}
 	// A successful dashboard action must publish a COW link, not copy payloads.

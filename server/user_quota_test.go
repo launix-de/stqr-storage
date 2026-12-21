@@ -183,10 +183,10 @@ func TestUserQuotaParallelIndependentVolumes(t *testing.T) {
 		da.PrefixOwnerID, db.PrefixOwnerID = owner.User.ID, owner.User.ID
 		err := s.buckets.saveBatch([]BucketDescription{da, db})
 		if err == nil {
-			_, err = a.primeLogicalUsage()
+			_, err = a.logicalUsage()
 		}
 		if err == nil {
-			_, err = b.primeLogicalUsage()
+			_, err = b.logicalUsage()
 		}
 		p := quotaPrincipal(t, s)
 		if err == nil {
@@ -643,7 +643,7 @@ func TestUserQuotaOwnerRemovalResumesCOWDeletionAfterRestart(t *testing.T) {
 	if _, err := f.s.buckets.Save(d, d.Revision); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := middle.primeLogicalUsage(); err != nil {
+	if _, err := middle.logicalUsage(); err != nil {
 		t.Fatal(err)
 	}
 	f.sync()
@@ -658,13 +658,7 @@ func TestUserQuotaOwnerRemovalResumesCOWDeletionAfterRestart(t *testing.T) {
 	id := middle.ID()
 	deadline := time.Now().Add(10 * time.Second)
 	for {
-		f.s.cow.mu.Lock()
-		progress, exists := f.s.cow.detaches[id]
-		partial := exists && progress.after != nil && !progress.complete
-		if partial {
-			f.s.cancel()
-		}
-		f.s.cow.mu.Unlock()
+		partial := f.interruptClonePage(id)
 		if partial {
 			break
 		}
@@ -713,6 +707,10 @@ func TestUserQuotaUnrelatedMetadataPreservesColdAllocationWithoutCheckpoint(t *t
 		}
 	}
 	accountImage := s.accounts.Load().image
+	bundle, err := s.exportSystemBundle(view.root)
+	if err != nil {
+		t.Fatal(err)
+	}
 	owned.usage.mu.Lock()
 	owned.usage.valid = false
 	owned.usage.mu.Unlock()
@@ -724,7 +722,7 @@ func TestUserQuotaUnrelatedMetadataPreservesColdAllocationWithoutCheckpoint(t *t
 	// With no changed authority/allocation input, even that freeze must preserve
 	// the prior epoch and every node's grant/range watermark without a peer RPC.
 	claim := controlClaim{FrozenBuckets: []client.ID{domain}, Required: membershipIDs(view.manifest.Membership)}
-	got, err := s.controller.captureQuotaAllocations(context.Background(), claim, view.manifest.Membership, descriptions, s.placementGroups.Load(), accountImage)
+	got, err := s.controller.plannedQuotaAllocations(context.Background(), claim, bundle)
 	if err != nil {
 		t.Fatal("unchanged cold allocation requested checkpoint RPC", err)
 	}
@@ -746,7 +744,7 @@ func TestUserQuotaUnrelatedMetadataPreservesColdAllocationWithoutCheckpoint(t *t
 		if s.userQuotaImageNeedsCheckpoint(view, accountImage, descriptions) {
 			t.Fatal("busy RAM scalar expanded unrelated metadata into a checkpoint")
 		}
-		same, err := s.controller.captureQuotaAllocations(context.Background(), claim, view.manifest.Membership, descriptions, s.placementGroups.Load(), accountImage)
+		same, err := s.controller.plannedQuotaAllocations(context.Background(), claim, bundle)
 		if err != nil || !reflect.DeepEqual(same, got) {
 			t.Fatal("busy scalar changed stable allocation", same, err)
 		}

@@ -482,7 +482,7 @@ func TestPGWorkerDoesNotWaitForUnrelatedPG(t *testing.T) {
 	if _, err = source.node.scopes.call(ctx, pending.Target, peerRangeReserve, mustRangeWire(pending)); err != nil {
 		t.Fatal(err)
 	}
-	if err = source.node.scopes.fence(pending.id()); err != nil {
+	if _, err = source.node.scopes.preparePlacementDiff(ctx, pending); err != nil {
 		t.Fatal(err)
 	}
 	g.split(nodes)

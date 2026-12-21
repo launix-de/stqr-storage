@@ -16,37 +16,14 @@ func TestLiveHandoffDelayedCommit(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	r := source.node.scopes
-	id := p.id()
-	if err := r.fence(id); err != nil {
-		t.Fatal(err)
-	}
-	digest, proof, err := r.sendSnapshot(ctx, p, true)
+	c, err := r.preparePlacementDiff(ctx, p)
 	if err != nil {
 		t.Fatal(err)
 	}
-	check := func() error {
-		t.Helper()
-		ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		defer cancel()
-		_, err := target.node.scopes.tryIncoming(b.ID(), volume.ObjectID{1})
-		var wait *rangeSnapshotWait
-		if !errors.As(err, &wait) {
-			t.Fatalf("expected pending handoff, got %v", err)
-		}
-		return wait.wait(ctx)
+	check := func() error { return target.node.checkObjectOwner(b.ID(), volume.ObjectID{1}) }
+	if err = check(); err != nil {
+		t.Fatal("NEW rejected released key before range decision", err)
 	}
-	var redirect *objectRedirect
-	if err = check(); !errors.As(err, &redirect) || !redirect.temporary {
-		t.Fatal("expected temporary return to OLD", err)
-	}
-	src, err := r.ready(id, digest, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	r.mu.Lock()
-	txn := r.txns[id]
-	c := rangeCommit{ID: id, Digest: digest, Source: src, Target: proof, LogicalUsed: txn.logicalUsed, QuotaUsed: txn.quotaUsed}
-	r.mu.Unlock()
 	if _, err = r.commit(c); err != nil {
 		t.Fatal(err)
 	}
@@ -62,52 +39,44 @@ func TestLiveHandoffDelayedCommit(t *testing.T) {
 }
 
 func TestLiveHandoffSplitsOwnershipInsideOneRange(t *testing.T) {
-	source, target, _, probe, b, plan := rangeImportFixture(t)
-	second := addReplicaDataVolume(t, source.node, "second-source", "hdd", 8<<20)
-	if len(source.node.scopes.sourceVolumes(plan)) != 2 {
-		t.Fatal("expected two OLD volumes")
-	}
-	h, err := second.Open(true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = h.Put(volume.Key{Bucket: b.ID(), Object: volume.ObjectID{10}}, []byte("old"), volume.Options{Accepted: true})
-	h.Close()
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	source, target, _, probe, b, plan := rangeImportFixture(t, 70)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
+	actor := userPrincipal(t, source.node)
 	admin := source.node.cfg.Auth.BootstrapAdmin
 	wire, err := client.Dial(ctx, source.node.cfg.Node.Advertise, admin.Username, admin.Password, client.ID(b.ID()), "fs")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer wire.Close()
-	actor := userPrincipal(t, source.node)
-	put := func(bucket *Bucket, k byte, value string) {
-		t.Helper()
-		_, err := bucket.Put(ctx, actor, volume.ObjectID{k}, []byte(value), volume.Options{Accepted: true, RequestID: volume.ID(client.NewRequestID())})
-		if err != nil {
-			t.Fatal("put", k, err)
-		}
-	}
-	for i := 9; i <= 132; i++ {
-		put(b, byte(i), "old")
-	}
-	appendOptions := client.AppendOptions{Accepted: true, RequestID: client.NewRequestID()}
-	appendOnce := func() {
-		t.Helper()
-		if _, err := wire.Append(ctx, client.ObjectID{10}, []byte("+"), appendOptions); err != nil {
-			t.Fatal(err)
-		}
-	}
-	appendOnce()
 	incoming, err := target.node.Bucket(b.ID())
 	if err != nil {
 		t.Fatal(err)
 	}
-	early, late := volume.ObjectID{1}, volume.ObjectID{130}
+	early, late := volume.ObjectID{1}, volume.ObjectID{69}
+	r := source.node.scopes
+	r.mu.Lock()
+	tx := r.txns[plan.id()]
+	r.mu.Unlock()
+	request := client.AppendOptions{Accepted: true, RequestID: client.NewRequestID()}
+	appendDone := make(chan error, 1)
+	go func() { _, err := wire.Append(ctx, client.ObjectID{132}, []byte("once"), request); appendDone <- err }()
+	for {
+		r.mu.Lock()
+		_, ok := tx.priority[volume.ObjectID{132}]
+		r.mu.Unlock()
+		if ok {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("OLD failed to prioritize append")
+		case err := <-appendDone:
+			t.Fatal("append completed before transfer", err)
+		case <-time.After(time.Millisecond):
+		}
+	}
+	// Pause the next checkpoint after the first page releases the prioritized key.
 	entered, release := make(chan struct{}), make(chan struct{})
 	defer func() {
 		select {
@@ -117,50 +86,23 @@ func TestLiveHandoffSplitsOwnershipInsideOneRange(t *testing.T) {
 		}
 	}()
 	probe.mu.Lock()
-	r := source.node.scopes
-	journalHeld := make(chan struct{})
-	probe.gate = func() bool {
-		select {
-		case <-journalHeld:
-		default:
-			r.journal.mu.Lock()
-			close(journalHeld)
-		}
-		return target.node.keyOwner(b.ID(), volume.ObjectID{132}) != nil
-	}
+	probe.gate = func() bool { return target.node.keyOwner(b.ID(), volume.ObjectID{132}) != nil }
 	probe.entered, probe.release = entered, release
 	probe.mu.Unlock()
 	done := make(chan error, 1)
-	go func() { done <- source.node.scopes.move(ctx, plan) }()
-	select {
-	case <-journalHeld:
-	case err := <-done:
-		t.Fatal(err)
-	case <-ctx.Done():
-		t.Fatal(ctx.Err())
-	}
-	func() {
-		defer r.journal.mu.Unlock()
-		for {
-			if r.mu.TryLock() {
-				pending := r.txns[plan.id()].pending
-				r.mu.Unlock()
-				if pending != nil {
-					break
-				}
-			}
-			select {
-			case <-ctx.Done():
-				t.Fatal("journal stalled admission")
-			case <-time.After(time.Millisecond):
-			}
-		}
-		put(b, 132, "during journal")
-	}()
+	go func() { done <- r.move(ctx, plan) }()
 	select {
 	case <-entered:
 	case err := <-done:
-		t.Fatalf("no independent ownership (policy %+v): %v", b.storageDescription().Policy.Limits, err)
+		t.Fatal("missing second page", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	select {
+	case err := <-appendDone:
+		if err != nil {
+			t.Fatal(err)
+		}
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
@@ -189,31 +131,12 @@ func TestLiveHandoffSplitsOwnershipInsideOneRange(t *testing.T) {
 			t.Fatal("allowed rollback after release")
 		}
 	}
-	for _, op := range []struct {
-		id    volume.ObjectID
-		value string
-	}{{early, "written at NEW"}, {late, "written at OLD"}} {
-		request, cancel := context.WithTimeout(ctx, 2*time.Second)
-		_, err := wire.Put(request, client.ObjectID(op.id), []byte(op.value), client.PutOptions{Accepted: true})
-		if err != nil {
-			cancel()
-			t.Fatal("wire PUT", op.id, err)
-		}
-		got, _, err := wire.Get(request, client.ObjectID(op.id))
-		cancel()
-		if err != nil || string(got) != op.value {
-			t.Fatal("wire GET", op.id, err)
-		}
+	if _, err = wire.Put(ctx, client.ObjectID(early), []byte("written at NEW"), client.PutOptions{Accepted: true}); err != nil {
+		t.Fatal(err)
 	}
-	appendOnce()
-	lateAppend := client.AppendOptions{Accepted: true, RequestID: client.NewRequestID()}
-	appendLate := func() {
-		t.Helper()
-		if _, err := wire.Append(ctx, client.ObjectID(late), []byte("+"), lateAppend); err != nil {
-			t.Fatal(err)
-		}
+	if got, _, err := wire.Get(ctx, client.ObjectID(late)); err != nil || len(got) != 32<<10 {
+		t.Fatal("late OLD read", len(got), err)
 	}
-	appendLate()
 	if err := wire.Delete(ctx, client.ObjectID{2}, client.DeleteOptions{Accepted: true}); err != nil {
 		t.Fatal("delete NEW", err)
 	}
@@ -221,8 +144,10 @@ func TestLiveHandoffSplitsOwnershipInsideOneRange(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
-	appendLate()
-	for k, want := range map[volume.ObjectID]string{early: "written at NEW", late: "written at OLD+", {132}: "during journal", {10}: "old+"} {
+	if _, err = wire.Append(ctx, client.ObjectID{132}, []byte("once"), request); err != nil {
+		t.Fatal(err)
+	}
+	for k, want := range map[volume.ObjectID]string{early: "written at NEW", {132}: "once"} {
 		got, _, err := incoming.Get(ctx, actor, k)
 		if err != nil || string(got) != want {
 			t.Fatal("lost update", k, len(got), err)
@@ -234,24 +159,27 @@ func TestLiveHandoffSplitsOwnershipInsideOneRange(t *testing.T) {
 }
 
 func TestLiveHandoffLocalPinBeforeCommit(t *testing.T) {
-	s, old, b, pin := localRangeAccountingFixture(t, false)
+	s := startDaemonTestNode(t, t.TempDir()+"/local.yaml", nil, false).node
+	old := addReplicaDataVolume(t, s, "old-local", "hdd", 8<<20)
+	dst := addReplicaDataVolume(t, s, "new-local", "hdd", 8<<20)
+	group := volume.ID(client.NewRequestID())
+	restrictPlacement(t, s, group, 0, s, old)
+	b := centralBucket(t, s, group, "local", 1<<20)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	r := s.scopes
-	if err := r.move(ctx, pin); err != nil {
-		t.Fatal(err)
-	}
-	dst := addReplicaDataVolume(t, s, "new-local", "hdd", 8<<20)
 	k := volume.Key{Bucket: b.ID(), Object: volume.ObjectID{0x90}}
-	before, _ := s.routingPatch(b.ID(), k.Object)
-	p, err := planRangeMove(before, before.Entries[0], r.node, dst.Identity().VolumeID, uint8(volume.HDD), 1<<20)
+	_, err := b.Put(ctx, userPrincipal(t, s), k.Object, []byte("canonical"), parallelOpts())
 	if err != nil {
 		t.Fatal(err)
 	}
+	restrictPlacement(t, s, group, 1, s, dst)
+	publishGroup(t, s, group)
+	p := publishedMove(t, s, b)
 	if err = r.reserve(p); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err = r.transferSnapshot(ctx, p, true, true); err != nil {
+	if _, err = r.preparePlacementDiff(ctx, p); err != nil {
 		t.Fatal(err)
 	}
 	r.mu.Lock()
@@ -305,7 +233,7 @@ func TestLiveHandoffFinalReleaseSurvivesDecisionAndReplay(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	r, id := source.node.scopes, p.id()
-	digest, proof, err := r.transferSnapshot(ctx, p, true, true)
+	decision, err := r.preparePlacementDiff(ctx, p)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -326,14 +254,7 @@ func TestLiveHandoffFinalReleaseSurvivesDecisionAndReplay(t *testing.T) {
 		}
 	}
 	check(true)
-	src, err := r.ready(id, digest, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	r.mu.Lock()
-	tx := r.txns[id]
-	decision := rangeCommit{ID: id, Digest: digest, Source: src, Target: proof, LogicalUsed: tx.logicalUsed, QuotaUsed: tx.quotaUsed}
-	r.mu.Unlock()
+
 	if _, err = r.commit(decision); err != nil {
 		t.Fatal(err)
 	}
@@ -358,10 +279,13 @@ func TestLiveHandoffFinalReleaseSurvivesDecisionAndReplay(t *testing.T) {
 
 func TestLiveHandoffCOW(t *testing.T) {
 	source, target := startAutomaticDaemonPair(t, false)
-	addReplicaDataVolume(t, source.node, "clone-source", "hdd", 16<<20)
+	old := addReplicaDataVolume(t, source.node, "clone-source", "hdd", 16<<20)
 	dst := addReplicaDataVolume(t, target.node, "clone-target", "hdd", 16<<20)
-	b, _ := createProtocolBucket(t, source.node, "parent")
-	child, _ := createProtocolBucket(t, source.node, "child")
+	group := volume.ID(client.NewRequestID())
+	awaitReplicaDestinations(t, source.node, 2)
+	restrictPlacement(t, source.node, group, 0, source.node, old)
+	b := centralBucket(t, source.node, group, "parent", 1<<20)
+	child := centralBucket(t, source.node, group, "child", 1<<20)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	actor, key := userPrincipal(t, source.node), volume.ObjectID{1}
@@ -378,11 +302,18 @@ func TestLiveHandoffCOW(t *testing.T) {
 	if _, err := b.Put(ctx, actor, late, []byte("late"), parallelOpts()); err != nil {
 		t.Fatal(err)
 	}
-	before, ok := source.node.routingPatch(b.ID(), key)
-	if !ok {
-		t.Fatal("missing parent placement")
+	restrictPlacement(t, source.node, group, 1, target.node, dst)
+	coord := source.node
+	if target.node.scopes.node.String() < coord.scopes.node.String() {
+		coord = target.node
 	}
-	p, err := planRangeMove(before, before.Entries[0], target.node.control.ledger.node, dst.Identity().VolumeID, uint8(volume.HDD), 2<<20)
+	publishGroup(t, coord, group)
+	p := publishedMove(t, source.node, b)
+	cp := publishedMove(t, source.node, child)
+	if err := source.node.scopes.move(ctx, cp); err != nil {
+		t.Fatal("child", err)
+	}
+	child, err := target.node.Bucket(child.ID())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -393,7 +324,7 @@ func TestLiveHandoffCOW(t *testing.T) {
 	if _, err = r.call(ctx, p.Target, peerRangeReserve, mustRangeWire(p)); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err = r.transferSnapshot(ctx, p, true, true); err != nil {
+	if _, err = r.preparePlacementDiff(ctx, p); err != nil {
 		t.Fatal(err)
 	}
 	r.mu.Lock()
@@ -403,15 +334,11 @@ func TestLiveHandoffCOW(t *testing.T) {
 	if !online {
 		t.Fatal("COW range fenced")
 	}
-	var e client.Encoder
-	e.ID(client.ID(b.ID()))
-	e.B = append(e.B, key[:]...)
-	e.Bool(true)
-	e.Bool(false)
-	body, peer, err := target.node.cowObjectCall(ctx, source.node.control.ledger.node, peerCowCapture, e.B)
-	if err != nil || peer != p.Target || len(body) == 0 || body[0] != 1 {
-		t.Fatal("stale COW capture", peer, body, err)
+	snap, err := target.node.cowCaptureLocal(ctx, b.ID(), key, true)
+	if err != nil || snap == nil {
+		t.Fatal("missing COW capture at NEW", err)
 	}
+	snap.close()
 	check := func() {
 		t.Helper()
 		if _, _, err := child.Get(ctx, actor, late); !errors.Is(err, volume.ErrNotFound) {

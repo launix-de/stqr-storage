@@ -245,7 +245,6 @@ func (s *Server) executePlacementAdmin(m client.Message, p principal) ([]byte, i
 		if _, err := s.buckets.Save(description, description.Revision); err != nil {
 			return nil, 0, err
 		}
-		s.startBucketCleanup(bucket)
 		return encodeBucketAck(receipt.ID, bucket, receipt.Running), receipt.Status, nil
 	}
 	id, expected := volume.ID(d.ID()), d.U64()

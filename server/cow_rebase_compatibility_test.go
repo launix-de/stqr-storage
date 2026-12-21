@@ -115,78 +115,6 @@ func TestCOWGenerationRejectsLossyMaterialization(t *testing.T) {
 	}
 }
 
-func TestCOWRebasePlanEligibility(t *testing.T) {
-	for _, tc := range []struct {
-		name     string
-		change   func(*Server, *BucketDescription)
-		eligible bool
-	}{
-		{"directed-compatible", func(*Server, *BucketDescription) {}, true},
-		{"legacy-symmetric-edge", func(_ *Server, d *BucketDescription) { d.ClonePeers[0].Direction = "" }, false},
-		{"middle-policy-transition", func(_ *Server, d *BucketDescription) { p := d.Policy; d.DesiredPolicy = &p }, false},
-		{"parent-policy-transition", func(s *Server, d *BucketDescription) {
-			id, _ := bucketID(d.ClonePeers[0].Bucket)
-			b := s.bucketsByID[id]
-			p := b.description.Policy
-			b.description.DesiredPolicy = &p
-		}, false},
-		{"parent-class-mismatch", func(s *Server, d *BucketDescription) {
-			id, _ := bucketID(d.ClonePeers[0].Bucket)
-			s.bucketsByID[id].description.Policy.StorageStrategy = "ssd"
-		}, false},
-		{"child-class-mismatch", func(s *Server, d *BucketDescription) {
-			id, _ := bucketID(d.ClonePeers[1].Bucket)
-			s.bucketsByID[id].description.Policy.StorageStrategy = "ram"
-		}, false},
-		{"neighbor-detaching", func(s *Server, d *BucketDescription) {
-			id, _ := bucketID(d.ClonePeers[1].Bucket)
-			s.bucketsByID[id].description.CloneDetach = true
-		}, false},
-		{"neighbor-deleting", func(s *Server, d *BucketDescription) {
-			id, _ := bucketID(d.ClonePeers[1].Bucket)
-			s.bucketsByID[id].description.State = BucketDeleting
-		}, false},
-		{"missing-neighbor", func(s *Server, d *BucketDescription) {
-			id, _ := bucketID(d.ClonePeers[1].Bucket)
-			delete(s.bucketsByID, id)
-		}, false},
-		{"no-delete-actor", func(_ *Server, d *BucketDescription) { d.Receipts = nil }, false},
-		{"not-deleting", func(_ *Server, d *BucketDescription) { d.State = BucketActive }, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			p, m, c := volume.ID{15: 1}, volume.ID{15: 2}, volume.ID{15: 3}
-			policy := BucketPolicy{StorageStrategy: "hdd"}
-			parent := BucketDescription{Schema: 3, ID: p.String(), State: BucketActive, Policy: policy, ClonePeers: []BucketClonePeer{{Bucket: m.String(), Link: "pm", Direction: "child"}}}
-			middle := BucketDescription{Schema: 3, ID: m.String(), State: BucketDeleting, Policy: policy, ClonePeers: []BucketClonePeer{{Bucket: p.String(), Link: "pm", Direction: "parent"}, {Bucket: c.String(), Link: "mc", Direction: "child"}}, Receipts: []BucketReceipt{{Opcode: client.BucketDelete, Actor: "deleting-admin"}}}
-			child := BucketDescription{Schema: 3, ID: c.String(), State: BucketActive, Policy: policy, ClonePeers: []BucketClonePeer{{Bucket: m.String(), Link: "mc", Direction: "parent"}}}
-			s := &Server{bucketsByID: map[volume.ID]*Bucket{p: {description: parent}, m: {description: middle}, c: {description: child}}}
-			tc.change(s, &middle)
-			before := map[volume.ID]BucketDescription{}
-			for id, b := range s.bucketsByID {
-				before[id] = b.Describe()
-			}
-			original := cloneBucketDescription(middle)
-			plan, ok := s.cowDeletionRebasePlan(middle)
-			if ok != tc.eligible {
-				t.Fatalf("eligible=%v, want %v: %+v", ok, tc.eligible, plan)
-			}
-			if ok && (plan.parent != p || !reflect.DeepEqual(plan.children, []volume.ID{c}) || plan.actor != "deleting-admin") {
-				t.Fatal("wrong directed plan", plan)
-			}
-			if !reflect.DeepEqual(middle, original) {
-				t.Fatal("classification mutated input edges")
-			}
-			after := map[volume.ID]BucketDescription{}
-			for id, b := range s.bucketsByID {
-				after[id] = b.Describe()
-			}
-			if !reflect.DeepEqual(before, after) {
-				t.Fatal("classification published/rewired catalog edges")
-			}
-		})
-	}
-}
-
 func TestCOWRebaseAdminRejectsBeforeDeletionIntent(t *testing.T) {
 	s := testServer(t)
 	addTestVolume(t, s, "rebase-compat-data", "hdd", 8<<20)
@@ -246,51 +174,15 @@ func TestCOWRebaseAdminRejectsBeforeDeletionIntent(t *testing.T) {
 	}
 }
 
-func TestCOWRebaseWorkContextRetainsParentControl(t *testing.T) {
-	p, m, c := volume.ID{15: 11}, volume.ID{15: 12}, volume.ID{15: 13}
-	policy := BucketPolicy{StorageStrategy: "hdd"}
-	middle := BucketDescription{ID: m.String(), State: BucketDeleting, Policy: policy, ClonePeers: []BucketClonePeer{{Bucket: p.String(), Direction: "parent"}, {Bucket: c.String(), Direction: "child"}}, Receipts: []BucketReceipt{{Opcode: client.BucketDelete, Actor: "admin"}}}
-	s := &Server{bucketsByID: map[volume.ID]*Bucket{p: {description: BucketDescription{ID: p.String(), State: BucketActive, Policy: policy}}, c: {description: BucketDescription{ID: c.String(), State: BucketActive, Policy: policy}}}}
-	if _, ok := s.cowDeletionRebasePlan(middle); !ok {
-		t.Fatal("test requires eligible metadata-only plan")
-	}
-	work, stop := s.cowDetachWorkContext(context.Background(), middle)
-	if _, limited := work.Deadline(); limited {
-		stop()
-		t.Fatal("eligible rebase introduced a fixed deadline")
-	}
-	stop()
-	if !errors.Is(work.Err(), context.Canceled) {
-		t.Fatal("explicit work cancellation lost")
-	}
-	parent, cancel := context.WithCancel(context.Background())
-	work, stop = s.cowDetachWorkContext(parent, middle)
-	cancel()
-	if !errors.Is(work.Err(), context.Canceled) {
-		stop()
-		t.Fatal("parent cancellation ignored")
-	}
-	stop()
-	deadline := time.Now().Add(30 * time.Second)
-	parent, cancel = context.WithDeadline(context.Background(), deadline)
-	defer cancel()
-	work, stop = s.cowDetachWorkContext(parent, middle)
-	defer stop()
-	if got, ok := work.Deadline(); !ok || !got.Equal(deadline) {
-		t.Fatal("parent deadline replaced by internal timeout", got, ok)
-	}
-	expired, cancelExpired := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
-	defer cancelExpired()
-	work, stopExpired := s.cowDetachWorkContext(expired, middle)
-	defer stopExpired()
-	if !errors.Is(work.Err(), context.DeadlineExceeded) {
-		t.Fatal("expired parent ignored")
-	}
-	legacy := cloneBucketDescription(middle)
-	legacy.ClonePeers[0].Direction = ""
-	bounded, cancelBounded := s.cowDetachWorkContext(context.Background(), legacy)
-	defer cancelBounded()
-	if got, ok := bounded.Deadline(); !ok || time.Until(got) <= 0 || time.Until(got) > 5*time.Second {
-		t.Fatal("legacy fallback lost existing finite work deadline", got, ok)
+func TestCOWPreservationHonorsCancellation(t *testing.T) {
+	for _, test := range []struct {
+		delay time.Duration
+		want  error
+	}{{-time.Second, context.DeadlineExceeded}, {time.Hour, context.Canceled}} {
+		ctx, cancel := context.WithTimeout(context.Background(), test.delay)
+		cancel()
+		if err := (&rangeManager{}).preserveChildren(ctx, &pgRebuildCatalog{}, nil, BucketDescription{ID: volume.ID{1}.String()}); !errors.Is(err, test.want) {
+			t.Fatal(err)
+		}
 	}
 }

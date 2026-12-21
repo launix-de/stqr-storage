@@ -387,9 +387,25 @@ func (st cowServerObjects) preserveChildren(ctx context.Context, id volume.ID, k
 
 // Visit only the departing namespace on its primary. An interrupted page
 // may be repeated because preservation never replaces an existing record.
+type cloneCursor struct {
+	row   int
+	after *volume.ObjectID
+	done  bool
+}
+
+func (c *pgRebuildCatalog) cloneProgress(id volume.ID) cloneCursor {
+	value, _ := c.preserved.Load(id)
+	cursor, _ := value.(cloneCursor)
+	return cursor
+}
+
 func (r *rangeManager) preserveChildren(ctx context.Context, c *pgRebuildCatalog, view *systemView, d BucketDescription) error {
 	id := newVolumeID(d.ID)
-	if _, ok := c.preserved.Load(id); ok {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	cursor := c.cloneProgress(id)
+	if cursor.done {
 		return nil
 	}
 	s := r.server
@@ -403,7 +419,12 @@ func (r *rangeManager) preserveChildren(ctx context.Context, c *pgRebuildCatalog
 	}
 	ctx = context.WithValue(ctx, cowProofKey{}, proof)
 	store := cowServerObjects{server: s, topology: g}
-	for _, row := range s.placement.Load().bucketEntries(client.ID(id)) {
+	rows := s.placement.Load().bucketEntries(client.ID(id))
+	if len(rows) == 0 {
+		return errControlConflict
+	}
+	for i := cursor.row; i < len(rows); i++ {
+		row := rows[i]
 		if row.State != 0 || len(row.Locations) == 0 {
 			return errControlConflict
 		}
@@ -416,50 +437,48 @@ func (r *rangeManager) preserveChildren(ctx context.Context, c *pgRebuildCatalog
 		if v == nil {
 			return errControlConflict
 		}
-		var after *volume.ObjectID
-		for {
-			if view != s.currentSystem.Load() {
+		if view != s.currentSystem.Load() {
+			return errControlConflict
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		h, err := v.store.Open(false)
+		if err != nil {
+			return err
+		}
+		page, err := (rangePlan{Before: client.MapPatch{Bucket: client.ID(id)}, Moving: row}).scanObjects(h, cursor.after, 64)
+		h.Close()
+		if err != nil {
+			return err
+		}
+		for _, record := range page {
+			key := record.Key.Object
+			src, err := store.capture(ctx, id, key)
+			if err != nil {
+				return err
+			}
+			if src == nil {
 				return errControlConflict
 			}
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			h, err := v.store.Open(false)
+			err = store.preserveChildren(ctx, id, key, src)
+			src.close()
 			if err != nil {
 				return err
 			}
-			page, err := (rangePlan{Before: client.MapPatch{Bucket: client.ID(id)}, Moving: row}).scanObjects(h, after, 64)
-			h.Close()
-			if err != nil {
-				return err
-			}
-			for _, record := range page {
-				key := record.Key.Object
-				src, err := store.capture(ctx, id, key)
-				if err != nil {
-					return err
-				}
-				if src == nil {
-					return errControlConflict
-				}
-				err = store.preserveChildren(ctx, id, key, src)
-				src.close()
-				if err != nil {
-					return err
-				}
-			}
-			if len(page) < 64 {
-				break
-			}
-			after = &page[len(page)-1].Key.Object
 		}
+		if len(page) == 64 {
+			c.preserved.Store(id, cloneCursor{row: i, after: &page[63].Key.Object})
+			return nil
+		}
+		cursor.after = nil
 	}
 	for _, child := range g.writePeers[id] {
 		if err := s.checkpointCloneSource(child); err != nil {
 			return err
 		}
 	}
-	c.preserved.Store(id, true)
+	c.preserved.Store(id, cloneCursor{done: true})
 	return nil
 }
 
@@ -480,12 +499,15 @@ func (s *Server) unlinkClone(d BucketDescription) ([]BucketDescription, error) {
 		other := b.Describe()
 		n := len(other.ClonePeers)
 		other.ClonePeers = slices.DeleteFunc(other.ClonePeers, func(e BucketClonePeer) bool {
-			return e.Link == edge.Link && e.Bucket == d.ID && cowDirectionsMatch(e.Direction, edge.Direction)
+			return e.Link == edge.Link && e.Bucket == d.ID && e.Generation == edge.Generation && cowDirectionsMatch(e.Direction, edge.Direction)
 		})
 		if len(other.ClonePeers) != n-1 {
 			return nil, errControlConflict
 		}
 		if edge.Direction == "parent" {
+			if parent >= 0 {
+				return nil, errControlConflict
+			}
 			parent = len(changes)
 			boundary = edge.Generation
 		}

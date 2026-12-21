@@ -107,11 +107,8 @@ func TestAdminDraftBucketDeletionCannotTouchData(t *testing.T) {
 	if err != nil || private.Describe().State != BucketDeleting || draft.status != 202 {
 		t.Fatal("deletion intent missing", err)
 	}
-	if len(draft.server.bucketJobs) != 0 {
+	if len(draft.server.cleanupJobs) != 0 {
 		t.Fatal("draft started background cleanup")
-	}
-	if err := draft.server.bucketLifecycleOnce(b.ID()); statusOf(err) != 503 {
-		t.Fatal("private draft ran user-data cleanup", err)
 	}
 	if _, err := private.Put(context.Background(), actor, object, []byte("overwrite"), volume.Options{RequestID: volume.ID(client.NewRequestID())}); statusOf(err) != 503 {
 		t.Fatal("private draft mutated borrowed user volume", err)

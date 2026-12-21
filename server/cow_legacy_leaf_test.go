@@ -35,21 +35,13 @@ func TestLegacyDeletingLeafScansOnlyItsDelta(t *testing.T) {
 	if err := s.buckets.saveBatch([]BucketDescription{p, d}); err != nil {
 		t.Fatal(err)
 	}
-	if got, ok := s.cowLegacyDeletingLeaf(leaf.Describe()); !ok || got != parent.ID() {
-		t.Fatal("legacy leaf not classified", got, ok)
-	}
+
 	got, _, err := parent.Get(ctx, actor, leafOnly)
 	if err != nil || string(got) != "leaf value" {
 		t.Fatal("legacy parent did not inherit leaf delta", string(got), err)
 	}
-	// The old generic detach would yield after 32 of the parent's 70 records.
-	// This leaf has only one physical delta and can finish in one step.
-	done, err := s.cowDetachStep(ctx, leaf.ID())
-	if err != nil || !done {
-		t.Fatal("legacy leaf did not detach from its own delta", done, err)
-	}
-	if len(parent.Describe().ClonePeers) != 0 || len(leaf.Describe().ClonePeers) != 0 {
-		t.Fatal("legacy edge remains")
+	if _, err = s.unlinkClone(leaf.Describe()); err == nil {
+		t.Fatal("ambiguous legacy edge discarded without preservation")
 	}
 	got, _, err = parent.Get(ctx, actor, leafOnly)
 	if err != nil || string(got) != "leaf value" {

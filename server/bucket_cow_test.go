@@ -472,7 +472,7 @@ func TestBucketCOWReplicatedSparseMaterialization(t *testing.T) {
 }
 
 func TestBucketCOWDetachPreservesBothSidesAndAllowsIndependentWrites(t *testing.T) {
-	s := testServer(t)
+	s := startDaemonTestNode(t, t.TempDir()+"/detach.yaml", nil, false).node
 	addTestVolume(t, s, "cow-detach", "hdd", 16<<20)
 	a, _ := createProtocolBucket(t, s, "cow-detach-source")
 	b, _ := createProtocolBucket(t, s, "cow-detach-copy")
@@ -489,7 +489,24 @@ func TestBucketCOWDetachPreservesBothSidesAndAllowsIndependentWrites(t *testing.
 	if _, err := s.executeBucketCopy(ctx, client.Message{Kind: client.Request, Opcode: client.BucketClone, ID: client.NewRequestID(), Body: e.B}, actor); err != nil {
 		t.Fatal(err)
 	}
-	done, err := s.cowDetachStep(ctx, b.ID())
+	catalog := &pgRebuildCatalog{}
+	step := func() (bool, error) {
+		d := a.Describe()
+		err := s.scopes.preserveChildren(ctx, catalog, s.currentSystem.Load(), d)
+		if err != nil || !catalog.cloneProgress(a.ID()).done {
+			return false, err
+		}
+		changes, err := s.unlinkClone(d)
+		if err != nil {
+			return false, err
+		}
+		d.ClonePeers = nil
+		s.controller.mu.Lock()
+		defer s.controller.mu.Unlock()
+		_, _, err = s.controller.change(ctx, nil, func() (*adminDraft, error) { return s.catalogDraft(append(changes, d)) })
+		return err == nil, err
+	}
+	done, err := step()
 	if err != nil || done {
 		t.Fatal("detach should yield between metadata pages", done, err)
 	}
@@ -499,7 +516,7 @@ func TestBucketCOWDetachPreservesBothSidesAndAllowsIndependentWrites(t *testing.
 		t.Fatal(err)
 	}
 	for attempts := 0; !done && attempts < 10; attempts++ {
-		done, err = s.cowDetachStep(ctx, b.ID())
+		done, err = step()
 		if err != nil {
 			t.Fatal(err)
 		}

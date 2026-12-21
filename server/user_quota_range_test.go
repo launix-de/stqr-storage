@@ -4,6 +4,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"errors"
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
 	"testing"
@@ -45,17 +46,18 @@ func TestUserQuotaCOWLogicalPrefixCut(t *testing.T) {
 	if err := child.Delete(ctx, actor, volume.ObjectID{0x82}, volume.Options{RequestID: volume.ID(client.NewRequestID())}); err != nil {
 		t.Fatal(err)
 	}
-	got, err := s.cowLogicalPrefixUsage(ctx, child.ID(), client.ObjectID{0x80}, 2)
-	if err != nil || got != uint64(len("inherited")+len("own")) {
-		t.Fatal(got, err)
+	got, err := child.observedLogicalUsage()
+	if err != nil || got != uint64(len("zerooutside-lowinheritedownoutside-high")) {
+		t.Fatal("inherited logical charge", got, err)
 	}
-	got, err = s.cowLogicalPrefixUsage(ctx, child.ID(), client.ObjectID{}, 256)
-	if err != nil || got != 4 {
-		t.Fatal("zero inclusive", got, err)
-	}
-	got, err = s.cowLogicalPrefixUsage(ctx, child.ID(), client.ObjectID{0xff}, 8)
-	if err != nil || got != 0 {
-		t.Fatal("empty end-prefix", got, err)
+	for _, test := range []struct {
+		id   byte
+		want string
+	}{{0, "zero"}, {0x80, "inherited"}, {0x81, "own"}, {0x82, ""}, {0xff, ""}} {
+		data, _, err := child.Get(ctx, actor, volume.ObjectID{test.id})
+		if test.want == "" && !errors.Is(err, volume.ErrNotFound) || test.want != "" && (err != nil || string(data) != test.want) {
+			t.Fatal(test.id, data, err)
+		}
 	}
 	// Reading a logical cut must not materialize inherited objects into the child.
 	for _, v := range child.allVolumes() {
@@ -171,7 +173,7 @@ func TestUserQuotaCOWReplicaPromotionLogicalCut(t *testing.T) {
 				if _, err := r.call(ctx, p.Target, peerRangeReserve, mustRangeWire(p)); err != nil {
 					t.Fatal(err)
 				}
-				if err := r.fence(p.id()); err != nil {
+				if err := r.persistLegacyFence(p.id()); err != nil {
 					t.Fatal(err)
 				}
 				metadata, err := from.node.cowCaptureLocal(ctx, child.ID(), volume.ObjectID{0x83}, true)
@@ -298,12 +300,10 @@ func TestUserQuotaLogicalHandoffFiniteDomainGate(t *testing.T) {
 	s := &Server{bucketsByID: map[volume.ID]*Bucket{}}
 	b := &Bucket{server: s, description: d}
 	s.bucketsByID[bucket] = b
-	p := rangePlan{Before: client.MapPatch{Bucket: client.ID(bucket)}, Source: client.ID{1}, Target: client.ID{2}}
 	checkPhysical := func(label string) {
 		t.Helper()
-		n, err := (&rangeManager{server: s}).handoffLogicalUsage(context.Background(), p, 41)
-		if err != nil || n != 41 {
-			t.Fatal(label, n, err)
+		if s.requiresUserQuotaLogicalHandoff(b.Describe()) {
+			t.Fatal(label)
 		}
 	}
 	s.currentSystem.Store(&systemView{})
@@ -315,9 +315,7 @@ func TestUserQuotaLogicalHandoffFiniteDomainGate(t *testing.T) {
 	if !s.requiresUserQuotaLogicalHandoff(d) {
 		t.Fatal("committed finite user domain ignored")
 	}
-	if _, err := (&rangeManager{server: s}).handoffLogicalUsage(context.Background(), p, 41); err == nil {
-		t.Fatal("finite domain failed to enter logical topology path")
-	}
+
 	b.description.State = BucketDeleting
 	checkPhysical("deleting namespace no longer contributes account logical usage")
 	b.description.State = BucketActive
@@ -325,7 +323,5 @@ func TestUserQuotaLogicalHandoffFiniteDomainGate(t *testing.T) {
 	if s.requiresUserQuotaLogicalHandoff(b.description) {
 		t.Fatal("deleted namespace requests logical topology")
 	}
-	if _, err := (&rangeManager{server: s}).handoffLogicalUsage(context.Background(), p, 41); err != ErrBucketNotFound {
-		t.Fatal("deleted namespace must remain unavailable", err)
-	}
+
 }

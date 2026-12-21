@@ -377,7 +377,7 @@ func TestStorageWarmupRemoteLowerOrdinaryCOWRead(t *testing.T) {
 	if _, status, reply := adminBucketMessage(t, first.node, client.BucketClone, clone.B); status != 200 {
 		t.Fatal("clone across committed owners", status, reply)
 	}
-	if copyBucket.Describe().CloneDetach || !cowSameStorage(lower.Describe().Policy, copyBucket.Describe().Policy) {
+	if copyBucket.Describe().CloneDetach || storagePolicy(lower.Describe().Policy) != storagePolicy(copyBucket.Describe().Policy) {
 		t.Fatal("fixture would materialize/detach instead of retaining a clone link")
 	}
 	password := "remote-cold-reader-password"

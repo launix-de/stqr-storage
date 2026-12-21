@@ -364,9 +364,9 @@ func (r *rangeManager) streamDiff(ctx context.Context, p rangePlan, t *rangeTxn)
 	}
 	r.mu.Lock()
 	prior := t.cut
-	fenced := t.fenced
+	sealed, fenced := t.sourceReady.RecordSequence != 0, t.fenced
 	r.mu.Unlock()
-	if fenced && !p.ram() {
+	if sealed && !p.ram() {
 		return nil
 	}
 	if prior != nil {
@@ -418,7 +418,7 @@ func (r *rangeManager) streamDiff(ctx context.Context, p rangePlan, t *rangeTxn)
 	if err := r.sendReplicaAbortHistory(ctx, p); err != nil {
 		return err
 	}
-	incremental := len(stores) == 1 && !p.ram() && !p.ReplicaAdd && !p.ReplicaRelocate && (p.Source != p.Target || p.localMove())
+	incremental := !fenced && len(stores) == 1 && !p.ram() && !p.ReplicaAdd && !p.ReplicaRelocate && (p.Source != p.Target || p.localMove())
 	for _, v := range stores {
 		var after *volume.ObjectID
 		if prior != nil && (seed == nil || !seed.needed) {
@@ -531,16 +531,32 @@ func (r *rangeManager) executePlacementDiff(ctx context.Context, p rangePlan, t 
 		}
 		r.mu.Unlock()
 	}()
-	if err := r.streamDiff(ctx, p, t); err != nil {
+	decision, err := r.preparePlacementDiff(ctx, p)
+	if err != nil {
 		return err
+	}
+	_, err = r.commitWithForce(decision, forceScopeContext(ctx))
+	return err
+}
+
+func (r *rangeManager) preparePlacementDiff(ctx context.Context, p rangePlan) (rangeCommit, error) {
+	r.mu.Lock()
+	t := r.txns[p.id()]
+	valid := t != nil && !t.aborted && !t.forceRetired && p.Source == r.node
+	r.mu.Unlock()
+	if !valid {
+		return rangeCommit{}, errControlConflict
+	}
+	if err := r.streamDiff(ctx, p, t); err != nil {
+		return rangeCommit{}, err
 	}
 	_, used, _, err := r.placementCostTotals(p.Before, p.Moving)
 	if err != nil {
-		return err
+		return rangeCommit{}, err
 	}
 	quota, err := r.physicalFootprint(p)
 	if err != nil {
-		return err
+		return rangeCommit{}, err
 	}
 	r.mu.Lock()
 	if !t.sourceClosed() {
@@ -548,20 +564,20 @@ func (r *rangeManager) executePlacementDiff(ctx context.Context, p rangePlan, t 
 	}
 	r.mu.Unlock()
 	if err != nil {
-		return err
+		return rangeCommit{}, err
 	}
 	target, err := r.finishTransfer(ctx, p, used, quota)
 	if err != nil {
-		return err
+		return rangeCommit{}, err
 	}
 	id := p.id()
 	source, err := r.readyWithForce(id, id, true, forceScopeContext(ctx), used, quota)
 	if err != nil {
-		return err
+		return rangeCommit{}, err
 	}
-	_, err = r.commitWithForce(rangeCommit{ID: id, Digest: id, Source: source, Target: target, LogicalUsed: used, QuotaUsed: quota}, forceScopeContext(ctx))
-	return err
+	return rangeCommit{ID: id, Digest: id, Source: source, Target: target, LogicalUsed: used, QuotaUsed: quota}, nil
 }
+
 func (r *rangeManager) resumeRAMHandoff(ctx context.Context, p rangePlan, c *rangeCommit) ([32]byte, client.Proof, error) {
 	id := p.id()
 	r.mu.Lock()

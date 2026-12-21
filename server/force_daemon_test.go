@@ -307,20 +307,10 @@ func checkExclusionWithSurvivingHandoff(t *testing.T, restartRAMSource bool) {
 	if _, err := r.call(ctx, survivingPlan.Target, peerRangeReserve, mustRangeWire(survivingPlan)); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.fence(survivingPlan.id()); err != nil {
-		t.Fatal(err)
-	}
-	digest, targetProof, err := r.sendSnapshot(ctx, survivingPlan, true)
+	decision, err := r.preparePlacementDiff(ctx, survivingPlan)
 	if err != nil {
 		t.Fatal(err)
 	}
-	sourceProof, err := r.ready(survivingPlan.id(), digest, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	r.mu.Lock()
-	used := r.txns[survivingPlan.id()].logicalUsed
-	r.mu.Unlock()
 	if restartRAMSource {
 		// The durable source fence remains but its RAM payload is gone. Only the
 		// target's sealed live snapshot can finish this uncommitted offer.
@@ -339,7 +329,7 @@ func checkExclusionWithSurvivingHandoff(t *testing.T, restartRAMSource bool) {
 			}
 			time.Sleep(25 * time.Millisecond)
 		}
-	} else if _, err := r.commit(rangeCommit{ID: survivingPlan.id(), Digest: digest, LogicalUsed: used, Source: sourceProof, Target: targetProof}); err != nil {
+	} else if _, err := r.commit(decision); err != nil {
 		t.Fatal(err)
 	}
 	victim := original.node.control.ledger.node
@@ -456,28 +446,16 @@ func TestDaemonExclusionCancelsUncommittedHandoffs(t *testing.T) {
 			if _, err := r.call(ctx, p.Target, peerRangeReserve, mustRangeWire(p)); err != nil {
 				t.Fatal(err)
 			}
-			if tc.sealed {
-				if err := r.fence(p.id()); err != nil {
+			if !tc.sealed {
+				if err := r.stageTestPage(ctx, p); err != nil {
 					t.Fatal(err)
 				}
-			}
-			digest, _, err := r.sendSnapshot(ctx, p, tc.sealed)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if tc.sealed {
-				sourceProof, err := r.ready(p.id(), digest, true)
+			} else {
+				decision, err := r.preparePlacementDiff(ctx, p)
 				if err != nil {
 					t.Fatal(err)
 				}
 				if tc.committed {
-					r.mu.Lock()
-					used := r.txns[p.id()].logicalUsed
-					r.mu.Unlock()
-					target.node.scopes.mu.Lock()
-					targetProof := target.node.scopes.txns[p.id()].targetReady
-					target.node.scopes.mu.Unlock()
-					decision := rangeCommit{ID: p.id(), Digest: digest, LogicalUsed: used, Source: sourceProof, Target: targetProof}
 					if _, err := r.commit(decision); err != nil {
 						t.Fatal(err)
 					}

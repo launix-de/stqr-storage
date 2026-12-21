@@ -191,26 +191,14 @@ func TestFrontendCredentialsStayPrivateAndBucketBound(t *testing.T) {
 
 func TestNodeDrainLetsActiveFrontendFinishBeforeMembershipLeave(t *testing.T) {
 	source, target := startAutomaticDaemonPair(t)
-	// Keep the initial owner local so the explicit transfer below is real.
-	addTestVolume(t, source.node, "source", "hdd", 4<<20)
-	remote := addTestVolume(t, target.node, "data", "hdd", 4<<20)
-	bucket, _ := createProtocolBucket(t, source.node, "frontend-drain")
+	// Pin the bucket to the remaining node through the PG coordinator.
+	remote := addReplicaDataVolume(t, target.node, "data", "hdd", 8<<20)
+	group := volume.ID(client.NewRequestID())
+	awaitReplicaDestinations(t, source.node, 1)
+	restrictPlacement(t, source.node, group, 0, target.node, remote)
+	bucket := centralBucket(t, source.node, group, "frontend-drain", 1<<20)
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
-	// This test needs a remote owner before admitting the frontend operation;
-	// request that handoff explicitly rather than depending on idle rebalancing.
-	before, known := source.node.routingPatch(bucket.ID(), volume.ObjectID{})
-	if !known {
-		t.Fatal("missing initial placement")
-	}
-	vid, _ := parseID(remote.VolumeID)
-	plan, err := planRangeMove(before, before.Entries[0], target.node.control.ledger.node, vid, uint8(volume.HDD), 64<<10)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = source.node.scopes.move(ctx, plan); err != nil {
-		t.Fatal(err)
-	}
 	p := userPrincipal(t, source.node)
 	p.frontendPermission = BucketRead
 	connection, err := source.node.openFrontend(ctx, bucket.ID(), p)

@@ -283,7 +283,7 @@ func TestRecoveredPublicationPendingRestoreRetryAfterInventoryCut(t *testing.T) 
 		p.Close()
 		t.Fatal("expected retryable interrupted quota publication", interrupted)
 	}
-	if !s.bucketFrozen(bucket) {
+	if !s.controlBusy(client.ID(bucket), s.controlClaimWrites) {
 		p.Close()
 		t.Fatal("failed pending restore dropped global follow-up fence")
 	}
@@ -318,7 +318,7 @@ func TestRecoveredPublicationPendingRestoreRetryAfterInventoryCut(t *testing.T) 
 		t.Fatal("repeated restore double-counted", got)
 	}
 	s.control.clearFollowupAdmission(followup)
-	if s.bucketFrozen(bucket) {
+	if s.controlBusy(client.ID(bucket), s.controlClaimWrites) {
 		t.Fatal("successful restored quota cut left global fence")
 	}
 	h, err = v.Open(true)

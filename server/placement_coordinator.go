@@ -281,6 +281,10 @@ func (r *rangeManager) solveGroup(group string, ds []BucketDescription, fresh ..
 	var hints []rangePressure
 	if len(fresh) == 0 {
 		r.mu.Lock()
+		r.pressures = slices.DeleteFunc(r.pressures, func(h rangePressure) bool {
+			row, ok := image.lookup(client.ID(h.bucket), client.ObjectID(h.object))
+			return !ok || row.OwnerEpoch != h.epoch
+		})
 		hints = slices.Clone(r.pressures)
 		r.mu.Unlock()
 		for i := range hints {

@@ -158,7 +158,7 @@ func TestStorageLivenessCanceledCensusVolumeWait(t *testing.T) {
 	defer h.Close()
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { _, err := a.scanLogicalObjectUsageContext(ctx); done <- err }()
+	go func() { _, err := referenceUsage(ctx, a); done <- err }()
 	cancel()
 	select {
 	case err = <-done:
@@ -278,10 +278,7 @@ func TestStorageLivenessConcurrentAttachRejectsStaleCensus(t *testing.T) {
 	if _, err = s.receiveBucketUsage(context.Background(), livenessUsageBody(s, a), s.control.ledger.node); statusOf(err) != 503 {
 		t.Fatal(err)
 	}
-	a.usage.mu.Lock()
-	a.scheduleLogicalUsageBootstrapLocked()
-	a.usage.mu.Unlock()
-	waitLivenessBootstrap(t, a, true)
+	waitLivenessBootstrap(t, a, false)
 	attached := make(chan error, 1)
 	go func() {
 		_, err := s.AddVolume(newID(), AddVolumeRequest{Name: "late-census", Class: "hdd", SizeBytes: 4 << 20})
@@ -362,10 +359,7 @@ func TestStorageLivenessBootstrapSurvivesUnrelatedWritesOnSameVolume(t *testing.
 	if _, err = s.receiveBucketUsage(context.Background(), livenessUsageBody(s, a), s.control.ledger.node); statusOf(err) != 503 {
 		t.Fatal(err)
 	}
-	a.usage.mu.Lock()
-	a.scheduleLogicalUsageBootstrapLocked()
-	a.usage.mu.Unlock()
-	waitLivenessBootstrap(t, a, true)
+	waitLivenessBootstrap(t, a, false)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	wrote := make(chan error, 1)
@@ -771,7 +765,7 @@ func TestStorageLivenessNativeAttachInvalidatesInheritedLocalCut(t *testing.T) {
 	source.usage.invalidate()
 	source.usage.mu.Unlock()
 	for _, b := range []*Bucket{source, target} {
-		if _, err := b.primeLogicalUsage(); err != nil {
+		if _, err := b.logicalUsage(); err != nil {
 			s.opMu.Unlock()
 			t.Fatal(err)
 		}
@@ -881,9 +875,7 @@ func TestStorageLivenessBootstrapRevalidatesScheduledCut(t *testing.T) {
 				s.opMu.Lock()
 				s.placement.Store(pinned)
 				s.opMu.Unlock()
-				if !a.automaticCOWUsageAvailable() {
-					t.Fatal("pinned scheduling proof unavailable")
-				}
+
 			}
 			va.SetCacheLimits(0, 0)
 			vb.SetCacheLimits(0, 0)
@@ -891,14 +883,7 @@ func TestStorageLivenessBootstrapRevalidatesScheduledCut(t *testing.T) {
 			s.opMu.Lock()
 			a.usage.mu.Lock()
 			a.usage.invalidate()
-			a.scheduleLogicalUsageBootstrapLocked()
-			if !a.usage.backgroundScheduled {
-				a.usage.mu.Unlock()
-				s.opMu.Unlock()
-				t.Fatal("worker was not scheduled")
-			}
-			// Hold usage.mu across scheduling and the change: the worker cannot bind
-			// its actual census cut until the new descriptor/map is already visible.
+			// Change the authority before the next counter read.
 			if change == "descriptor_becomes_cow" {
 				a.mu.Lock()
 				d := a.description

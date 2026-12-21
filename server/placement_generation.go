@@ -165,6 +165,12 @@ func (r *rangeManager) resumePublishedGeneration() {
 		pending = pending || r.active(t)
 	}
 	r.mu.Unlock()
+	for _, d := range view.descriptions {
+		if !d.DeletionComplete && (d.State == BucketDeleting || d.DesiredPolicy != nil || d.CloneDetach) {
+			pending = true
+			break
+		}
+	}
 	if pending || r.server.drainPending() {
 		r.requestRebuild()
 	}
@@ -284,7 +290,7 @@ func (r *rangeManager) advanceGroup(c *pgRebuildCatalog, group string) error {
 		return nil
 	}
 	if len(ds) == 0 {
-		return r.finishEmptyDrains()
+		return nil
 	}
 	members, err := r.placementMembers(ds[0])
 	if err != nil {
@@ -298,6 +304,10 @@ func (r *rangeManager) advanceGroup(c *pgRebuildCatalog, group string) error {
 			if !deletingCowLeaf(d) {
 				if err := r.preserveChildren(ctx, c, view, d); err != nil {
 					return err
+				}
+				if !c.cloneProgress(newVolumeID(d.ID)).done {
+					r.resumePG(group)
+					return nil
 				}
 			}
 			if members[0] == r.node {
@@ -325,7 +335,7 @@ func (r *rangeManager) advanceGroup(c *pgRebuildCatalog, group string) error {
 			row, ok := cur.lookup(t.shape.bucket, t.shape.start)
 			return !ok || !placementTargetSatisfied(t, row) || row.PolicyVersion != quotaPolicy(t.description).Version
 		}) {
-			return r.finishEmptyDrains()
+			return nil
 		}
 		ctx = context.WithValue(ctx, generationIntentKey{}, &generationIntent{view, cur, targets})
 	} else {

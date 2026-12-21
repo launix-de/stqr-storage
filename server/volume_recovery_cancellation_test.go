@@ -63,7 +63,7 @@ func checkRecoveryCancelledSourceFence(t *testing.T, interrupt bool) {
 	if _, err := r.call(ctx, plan.Target, peerRangeReserve, mustRangeWire(plan)); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := r.sendSnapshot(ctx, plan, false); err != nil {
+	if err := r.stageTestPage(ctx, plan); err != nil {
 		t.Fatal(err)
 	}
 	request := client.NewRequestID()
@@ -73,7 +73,7 @@ func checkRecoveryCancelledSourceFence(t *testing.T, interrupt bool) {
 	}
 	payload = append(payload, []byte("last acknowledged tail")...)
 	c.Close()
-	if err := r.fence(plan.id()); err != nil {
+	if err := r.persistLegacyFence(plan.id()); err != nil {
 		t.Fatal(err)
 	}
 	if interrupt {

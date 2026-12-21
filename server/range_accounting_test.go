@@ -219,7 +219,7 @@ func testRangeAccountingCapacityRefusal(t *testing.T, cancelDuringImport bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, _, err = r.sendSnapshot(ctx, plan, false)
+	_, err = r.preparePlacementDiff(ctx, plan)
 	if cancelDuringImport {
 		if err == nil {
 			t.Fatal("cancelled transfer succeeded")
@@ -389,7 +389,7 @@ func TestRangeAccountingConcurrentBulkWriteInvalidatesOnlyOptionalSeed(t *testin
 	finished := make(chan struct{})
 	go func() {
 		defer close(finished)
-		_, _, e := r.sendSnapshot(bulk, plan, false)
+		e := r.stageTestPage(bulk, plan)
 		copied <- e
 	}()
 	defer func() {
@@ -436,10 +436,7 @@ func TestRangeAccountingConcurrentBulkWriteInvalidatesOnlyOptionalSeed(t *testin
 	if _, known, err := src.QueryAccountingRange(accountingPrefix(plan)); err != nil || known {
 		t.Fatal("invalidated bulk observation became an exact baseline", known, err)
 	}
-	if err = r.fence(plan.id()); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err = r.sendSnapshot(ctx, plan, true); err != nil {
+	if _, err = r.preparePlacementDiff(ctx, plan); err != nil {
 		t.Fatal("frozen pass could not establish exact accounting", err)
 	}
 	totals, known, err := src.QueryAccountingRange(accountingPrefix(plan))

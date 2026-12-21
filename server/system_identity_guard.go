@@ -363,6 +363,9 @@ func (s *Server) retireRemovedSystemBuckets(prior, next *systemView, guard *stri
 		b.setDescription(d)
 		b.mu.Unlock()
 		s.invalidateBucketConnections(b, d)
+		// Retired handles stay terminal. A later create with the released ID
+		// must receive a fresh bucket and an empty admission history.
+		delete(s.bucketsByID, id)
 	}
 	return nil
 }

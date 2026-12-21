@@ -16,7 +16,7 @@ import (
 
 // A real two-node transport/control setup, with only the target data device
 // wrapped so a requested persistence barrier can be held or failed precisely.
-func rangeImportFixture(t *testing.T) (*daemonTestNode, *daemonTestNode, *volume.Volume, *cleanupProbeIO, *Bucket, rangePlan) {
+func rangeImportFixture(t *testing.T, counts ...byte) (*daemonTestNode, *daemonTestNode, *volume.Volume, *cleanupProbeIO, *Bucket, rangePlan) {
 	t.Helper()
 	source, target := startAutomaticDaemonPair(t, false)
 	addReplicaDataVolume(t, source.node, "bulk-source", "hdd", 16<<20)
@@ -96,7 +96,11 @@ func rangeImportFixture(t *testing.T) (*daemonTestNode, *daemonTestNode, *volume
 		t.Fatal(err)
 	}
 	actor := userPrincipal(t, source.node)
-	for i := byte(1); i <= 8; i++ {
+	count := byte(8)
+	if len(counts) > 0 {
+		count = counts[0]
+	}
+	for i := byte(1); i <= count; i++ {
 		key := volume.ObjectID{i}
 		if _, err = b.Put(context.Background(), actor, key, bytes.Repeat([]byte{i}, 32<<10), volume.Options{Accepted: true, RequestID: volume.ID(client.NewRequestID())}); err != nil {
 			t.Fatal(err)
@@ -546,5 +550,69 @@ func checkLiveCheckpoint(t *testing.T, interrupt bool) {
 	defer h.Close()
 	if _, err = h.RecordInfo(volume.Key{Bucket: b.ID(), Object: other}); !errors.Is(err, volume.ErrNotFound) {
 		t.Fatal("destination retained deleted shadow", err)
+	}
+}
+
+// Simulate recovery of a journal written before per-key release existed.
+func (r *rangeManager) persistLegacyFence(id [32]byte) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	_, err := r.persist(rangeFenced, rangeEvent{ID: id})
+	return err
+}
+
+func restrictPlacement(t *testing.T, s *Server, group volume.ID, rev uint64, owner *Server, v *volume.Volume) {
+	t.Helper()
+	storage := storagePolicy(DefaultBucketPolicy())
+	centralPGRequest(t, s, group, rev, PlacementMask{Nodes: []PlacementNode{{NodeID: owner.scopes.node.String(), Mode: VolumesWhitelist, Volumes: []string{v.Identity().VolumeID.String()}}}, Storage: &storage})
+}
+func publishGroup(t *testing.T, s *Server, group volume.ID) {
+	t.Helper()
+	c, _, _, err := s.scopes.preparePGCatalog(time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.scopes.replacePGCatalog(c)
+	if err = s.scopes.advanceGroup(c, group.String()); err != nil {
+		t.Fatal(err)
+	}
+}
+func publishedMove(t *testing.T, s *Server, b *Bucket) rangePlan {
+	t.Helper()
+	before, ok := s.routingPatch(b.ID(), volume.ObjectID{})
+	if !ok {
+		t.Fatal("missing CUR")
+	}
+	goal, ok := s.currentSystem.Load().next.lookup(client.ID(b.ID()), client.ObjectID{})
+	if !ok {
+		t.Fatal("missing NEXT")
+	}
+	p, ok := s.scopes.diffPlacementTarget(placementTarget{description: b.Describe(), shape: placementShape{bucket: client.ID(b.ID()), copies: 1}, locations: goal.Locations}, before)
+	if !ok {
+		t.Fatal("missing diff")
+	}
+	return p
+}
+
+func TestRangeImportLegacyFenceStillTransfersUnsealedData(t *testing.T) {
+	source, target, _, _, b, p := rangeImportFixture(t)
+	r := source.node.scopes
+	if err := r.persistLegacyFence(p.id()); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	if err := r.move(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	incoming, err := target.node.Bucket(b.ID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := byte(1); i <= 8; i++ {
+		got, _, err := incoming.Get(ctx, userPrincipal(t, source.node), volume.ObjectID{i})
+		if err != nil || !bytes.Equal(got, bytes.Repeat([]byte{i}, 32<<10)) {
+			t.Fatal("unsealed legacy transfer lost data", i, len(got), err)
+		}
 	}
 }

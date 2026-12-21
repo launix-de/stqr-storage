@@ -225,11 +225,24 @@ func testDaemonCOWMiddleDeletion(t *testing.T, manualBoundary bool) {
 			t.Fatal("manual ALL delete intent", status, err)
 		}
 		for {
-			done, err := first.node.cowDetachStep(ctx, buckets[1].ID())
-			if err != nil {
-				t.Fatal("manual rebase boundary", err)
+			d := buckets[1].Describe()
+			for _, s := range []*Server{first.node, second.node} {
+				c, release := s.scopes.pinPGCatalog()
+				if c == nil {
+					release()
+					t.Fatal("missing rebuild catalog")
+				}
+				err := s.scopes.preserveChildren(ctx, c, s.currentSystem.Load(), d)
+				done := c.cloneProgress(buckets[1].ID()).done
+				release()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !done {
+					continue
+				}
 			}
-			if done {
+			if err := first.node.scopes.advanceDeletion(ctx, first.node.currentSystem.Load(), d); err == nil {
 				break
 			}
 			if ctx.Err() != nil {
