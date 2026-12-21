@@ -58,7 +58,7 @@ func (t *rangeTxn) released() bool {
 func (t *rangeTxn) sourceClosed() bool { return t.fenced || t.released() }
 
 func (c *keyCut) advances(t *rangeTxn) bool {
-	if c == nil || !t.plan.contains(c.Through) || len(c.Ahead) > 256 || t.aborted || t.forceRetired || t.decision != nil || t.plan.ram() || t.plan.Source == t.plan.Target && !t.plan.localMove() && c.Through != t.plan.lastKey() || t.plan.ReplicaRelocate || t.plan.ReplicaRemove || t.plan.ReplicaPromote || t.plan.PolicyOnly {
+	if c == nil || !t.plan.contains(c.Through) || len(c.Ahead) > 256 || t.aborted || t.forceRetired || t.decision != nil || t.plan.ram() || t.plan.Source == t.plan.Target && !t.plan.localMove() && c.Through != t.plan.lastKey() || t.plan.ReplicaRemove || t.plan.ReplicaPromote || t.plan.PolicyOnly {
 		return false
 	}
 	for _, a := range c.Ahead {
@@ -211,7 +211,7 @@ func (t *rangeTxn) pendingKey(id volume.ObjectID) error {
 // changing the primary or advertising the follower to readers.
 func (s *Server) keyOwner(bucket volume.ID, k volume.ObjectID) *rangePlan {
 	p := s.releasedPlan(bucket, k)
-	if p != nil && p.ReplicaAdd {
+	if p != nil && (p.ReplicaAdd || p.ReplicaRelocate && p.Target != s.scopes.node) {
 		return nil
 	}
 	return p
@@ -223,7 +223,7 @@ func (s *Server) replicaEntry(key volume.Key, binding *volume.ReplicaBinding) (c
 	if !ok {
 		return entry, false
 	}
-	if p := s.releasedPlan(key.Bucket, key.Object); p != nil && p.ReplicaAdd && p.Before.Entries[0].OwnerEpoch == entry.OwnerEpoch {
+	if p := s.releasedPlan(key.Bucket, key.Object); p != nil && (p.ReplicaAdd || p.ReplicaRelocate) && p.Before.Entries[0].OwnerEpoch == entry.OwnerEpoch {
 		return p.destinationEntry(), true
 	}
 	// A retained follower has no import journal. Accept the primary's newer
@@ -233,7 +233,7 @@ func (s *Server) replicaEntry(key volume.Key, binding *volume.ReplicaBinding) (c
 			if loc.Node != s.scopes.node {
 				continue
 			}
-			if p, valid := s.publishedKeyStep(key); valid && p.ReplicaAdd && p.Before.Entries[0].OwnerEpoch == entry.OwnerEpoch && replicaSetHash(key.Bucket, p.destinationEntry()) == binding.SetHash {
+			if p, valid := s.publishedKeyStep(key); valid && (p.ReplicaAdd || p.ReplicaRelocate && p.Target != s.scopes.node) && p.Before.Entries[0].OwnerEpoch == entry.OwnerEpoch && replicaSetHash(key.Bucket, p.destinationEntry()) == binding.SetHash {
 				return p.destinationEntry(), true
 			}
 			break

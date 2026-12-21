@@ -107,12 +107,37 @@ func TestDaemonReplicaVolumeRelocationPreservesDataAndReceipts(t *testing.T) {
 			if err = b.Delete(ctx, actor, volume.ObjectID{5}, volume.Options{RequestID: volume.ID(client.NewRequestID())}); err != nil {
 				t.Fatal(err)
 			}
+			admin := adminNode.cfg.Auth.BootstrapAdmin
+			wire, err := client.Dial(ctx, source.node.cfg.Node.Advertise, admin.Username, admin.Password, idBucket, "fs")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer wire.Close()
 			storage.StorageStrategy = tc.after
 			centralPGRequest(t, adminNode, group, 1, PlacementMask{NodeSelection: "list", Storage: &storage, Nodes: []PlacementNode{whitelistReplicaMask(source.node, newSource), whitelistReplicaMask(target.node, newTarget)}})
 			for i := 0; i < 2; i++ {
 				p := awaitReplicaPlan(t, source.node, b.ID())
 				if !p.ReplicaRelocate {
 					t.Fatalf("expected volume relocation: %+v", p)
+				}
+				r := source.node.scopes
+				if err = r.reserve(p); err != nil {
+					t.Fatal(err)
+				}
+				if _, err = r.call(ctx, p.Target, peerRangeReserve, mustRangeWire(p)); err != nil {
+					t.Fatal(err)
+				}
+				r.mu.Lock()
+				tx := r.txns[p.id()]
+				r.mu.Unlock()
+				if err = r.streamDiff(ctx, p, tx); err != nil {
+					t.Fatal(err)
+				}
+				req := client.AppendOptions{Accepted: true, RequestID: client.NewRequestID()}
+				for range 2 {
+					if _, err = wire.Append(ctx, client.ObjectID(id), []byte("!"), req); err != nil {
+						t.Fatalf("append before decision %d: %v", i, err)
+					}
 				}
 				if err = source.node.scopes.move(ctx, p); err != nil {
 					t.Fatal(err)
@@ -122,8 +147,7 @@ func TestDaemonReplicaVolumeRelocationPreservesDataAndReceipts(t *testing.T) {
 				if _, _, err = b.Get(ctx, actor, id); err != nil {
 					t.Fatal("read during mixed mask versions", err)
 				}
-				nextRequest := volume.Options{RequestID: volume.ID(client.NewRequestID())}
-				retryReplicaMutation(t, ctx, func() (volume.Result, error) { return b.Append(ctx, actor, id, []byte("!"), nextRequest) })
+
 			}
 			awaitPGVersion(t, source.node, group, 2, target.node)
 			for _, node := range []*Server{source.node, target.node} {

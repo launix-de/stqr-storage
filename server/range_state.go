@@ -1002,7 +1002,7 @@ func (r *rangeManager) guardSnapshot(bucket volume.ID, object volume.ObjectID) (
 			return nil, err
 		}
 		if t.plan.Source == r.node && t.cut.owns(object) {
-			if t.plan.ReplicaAdd || t.plan.Target == r.node {
+			if t.plan.ReplicaRelocate || t.plan.ReplicaAdd || t.plan.Target == r.node {
 				continue
 			}
 			release()

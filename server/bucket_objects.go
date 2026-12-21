@@ -847,7 +847,7 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 	var replicatedEntry client.RangeEntry
 	if s.controller != nil {
 		entry, known := s.replicaEntry(volume.Key{Bucket: b.ID(), Object: id}, nil)
-		if s.keyOwner(b.ID(), id) != nil {
+		if p := s.keyOwner(b.ID(), id); p != nil && !p.ReplicaRelocate {
 			patch, ok := s.objectPatch(b.ID(), id)
 			known = ok
 			if ok {
