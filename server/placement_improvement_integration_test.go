@@ -182,6 +182,9 @@ func TestDaemonPlacementImprovement(t *testing.T) {
 	if after := entryForObject(t, s, b.ID(), object); !reflect.DeepEqual(before, after) {
 		t.Fatal("healthy range moved without a rebuild reason", before, after)
 	}
+	s.scopes.mu.Lock()
+	previousRest := s.scopes.balanceRestUntil
+	s.scopes.mu.Unlock()
 	// Cross the real watermark on the shared disk. Only the movable PG
 	// can relieve the pressure, and it must wake without an admin request.
 	for i := byte(11); i < 14; i++ {
@@ -208,10 +211,9 @@ func TestDaemonPlacementImprovement(t *testing.T) {
 				break
 			}
 		}
-		// sourceDone retires the handoff before move returns from finishPG.
-		// Rest is published at worker completion; map/authority readiness alone
-		// cannot establish that the optional worker has released its lease.
-		ready = ready && !s.scopes.balanceBusy
+		// Pressure moves can bypass balanceBusy. The worker publishes the
+		// new rest deadline only after move returns, after the handoff retires.
+		ready = ready && s.scopes.balanceRestUntil.After(previousRest)
 		s.scopes.mu.Unlock()
 		s.opMu.RUnlock()
 		if len(entry.Locations) == 1 && entry.Locations[0].Volume == client.ID(cold.Identity().VolumeID) && ready {
@@ -228,7 +230,7 @@ func TestDaemonPlacementImprovement(t *testing.T) {
 			for _, destination := range available {
 				t.Logf("volume=%s free=%d growth=%g", destination.volume.ID, destination.free, s.statistics.volumeGrowthForecast(destination.node, destination.boot, destination.volume.ID, time.Now()))
 			}
-			t.Fatal("pressure did not wake placement", entry, "authority/handoff ready", ready)
+			t.Fatal("pressure relocation did not finish", entry, "authority, handoff and rest ready", ready)
 		case <-time.After(20 * time.Millisecond):
 		}
 	}
