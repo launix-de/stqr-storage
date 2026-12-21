@@ -63,6 +63,19 @@ func TestLiveHandoffDelayedCommit(t *testing.T) {
 
 func TestLiveHandoffSplitsOwnershipInsideOneRange(t *testing.T) {
 	source, target, _, probe, b, plan := rangeImportFixture(t)
+	second := addReplicaDataVolume(t, source.node, "second-source", "hdd", 8<<20)
+	if len(source.node.scopes.sourceVolumes(plan)) != 2 {
+		t.Fatal("expected two OLD volumes")
+	}
+	h, err := second.Open(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = h.Put(volume.Key{Bucket: b.ID(), Object: volume.ObjectID{10}}, []byte("old"), volume.Options{Accepted: true})
+	h.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
 	admin := source.node.cfg.Auth.BootstrapAdmin

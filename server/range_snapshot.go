@@ -637,50 +637,44 @@ func (r *rangeManager) transferSnapshot(ctx context.Context, p rangePlan, final,
 		return sum, proof, nil
 	}
 	seeds := map[*volume.Volume]*rangeAccountingSeed{}
-	{
-		for _, v := range r.sourceVolumes(p) {
-			phase, storeID = "source accounting observation", v.Identity().VolumeID
-			seed, err := observeRangeAccounting(v, p, true)
-			if err != nil {
-				return [32]byte{}, client.Proof{}, err
-			}
-			seeds[v] = seed
-			defer func(v *volume.Volume, seed *rangeAccountingSeed) {
-				if !seed.retained {
-					_ = v.ReleaseAccountingRange(seed.token)
-				}
-			}(v, seed)
+	stores := r.sourceVolumes(p)
+	for _, v := range stores {
+		phase, storeID = "source accounting observation", v.Identity().VolumeID
+		seed, err := observeRangeAccounting(v, p, true)
+		if err != nil {
+			return [32]byte{}, client.Proof{}, err
 		}
+		seeds[v] = seed
+		defer func(v *volume.Volume, seed *rangeAccountingSeed) {
+			if !seed.retained {
+				_ = v.ReleaseAccountingRange(seed.token)
+			}
+		}(v, seed)
 	}
 	var capacityErr error
 	learnOnFailure := false
 	for _, seed := range seeds {
 		learnOnFailure = learnOnFailure || seed.needed
 	}
-	// A measured single source has an unambiguous ordered cursor. Track
-	// foreground publications from the start, including inserts into gaps.
-	var live *rangeAccountingSeed
 	// A physical debit can require durable source READY before the
 	// destination is ready. Keep that transcript reproducible on retry.
-	priority := online && len(seeds) == 1 && (p.Source != p.Target || p.localMove() && (empty || prior != nil)) && !p.ram() && !p.ReplicaAdd && !p.ReplicaRelocate && !p.ReplicaRemove && !p.ReplicaPromote
+	priority := online && !p.ram() && !p.ReplicaAdd && !p.ReplicaRelocate && !p.ReplicaRemove && !p.ReplicaPromote
 	keywise := false
 	if priority {
 		b, err := r.server.Bucket(volume.ID(p.Before.Bucket))
 		if err != nil {
 			return [32]byte{}, client.Proof{}, err
 		}
-		limits := quotaPolicy(b.storageDescription()).Limits
-		priority = limits.Unlimited || limits.Accounting != "physical"
 		d := b.storageDescription()
+		limits := quotaPolicy(d).Limits
 		keywise = limits.Unlimited && len(d.ClonePeers) == 0 && !r.server.requiresUserQuotaLogicalHandoff(d) && forceScopeContext(ctx) == nil
+		priority = len(seeds) > 0 && (p.Source != p.Target || keywise && p.localMove() && (empty || prior != nil)) && (limits.Unlimited || limits.Accounting != "physical")
 	}
-	if priority {
+	live := priority && !learnOnFailure
+	if live {
 		for v, seed := range seeds {
-			if !seed.needed {
-				if err := v.WatchRangeChanges(seed.token); err != nil {
-					return [32]byte{}, client.Proof{}, err
-				}
-				live = seed
+			if err := v.WatchRangeChanges(seed.token); err != nil {
+				return [32]byte{}, client.Proof{}, err
 			}
 		}
 	}
@@ -689,22 +683,20 @@ func (r *rangeManager) transferSnapshot(ctx context.Context, p rangePlan, final,
 	if prior != nil {
 		logicalUsed = prior.Used
 	}
-	if live != nil && keywise {
+	if live && keywise {
 		r.mu.Lock()
 		r.txns[id].directDelete = true
 		r.mu.Unlock()
-		for v := range seeds {
-			if err := r.sendSnapshotReceipts(ctx, p, v, live, false, digest); err != nil {
+		for _, v := range stores {
+			if err := r.sendSnapshotReceipts(ctx, p, v, seeds[v], false, digest); err != nil {
 				return [32]byte{}, client.Proof{}, err
 			}
 		}
 	}
-	selectSource := func(key volume.Key) (*volume.Volume, error) {
+	selectSource := func(key volume.Key, fallback *volume.Volume) (*volume.Volume, error) {
 		v, err := r.selectSnapshotSource(p, key)
 		if keywise && errors.Is(err, volume.ErrNotFound) {
-			for store := range seeds {
-				return store, nil
-			}
+			return fallback, nil
 		}
 		return v, err
 	}
@@ -750,144 +742,135 @@ func (r *rangeManager) transferSnapshot(ctx context.Context, p rangePlan, final,
 			}
 			logicalUsed += info.Length
 		}
-		if live != nil {
-			v.SentRangeObject(&live.token, key.Object, info.Length)
+		if live {
+			v.SentRangeObject(&seeds[v].token, key.Object, info.Length)
 		}
 		return nil
 	}
-	for _, v := range r.sourceVolumes(p) {
-		ahead := make(map[volume.ObjectID]bool)
-		var after *volume.ObjectID
-		if prior != nil && !seeds[v].needed {
-			after = &prior.Through
-			for _, k := range prior.Ahead {
-				ahead[k] = true
-			}
-		}
-		for {
-			phase, storeID = "source object inventory", v.Identity().VolumeID
-			h, err := v.Open(false)
-			if err != nil {
-				return [32]byte{}, client.Proof{}, err
-			}
-			records, err := p.scanObjects(h, after, 128)
-			if err == nil && seeds[v] != nil && seeds[v].needed {
-				for _, record := range records {
-					row, e := h.AccountingForObject(record.Key)
-					if e != nil {
-						err = e
-						break
-					}
-					seeds[v].add(row)
-				}
-			}
-			h.Close()
-			if err != nil {
-				return [32]byte{}, client.Proof{}, err
-			}
-			if len(records) == 0 {
-				break
-			}
-			prioritized := false
-			for index, record := range records {
-				urgent := false
-				if err := ctx.Err(); err != nil {
-					return [32]byte{}, client.Proof{}, err
-				}
-				// Finish only this already-started metadata pass after a
-				// capacity refusal. Never read/send further object payloads.
-				if capacityErr != nil {
-					continue
-				}
-				if err := r.server.waitForUserIO(ctx); err != nil {
-					return [32]byte{}, client.Proof{}, err
-				}
-				if !p.contains(record.Key.Object) {
-					continue
-				}
-				if prior.owns(record.Key.Object) {
-					delete(ahead, record.Key.Object)
-					continue
-				}
-				// Interleave at most one urgent key per inventory item. A
-				// hot key cannot starve the cursor. Skip its later bulk copy.
-				if live != nil {
-					if len(ahead) < 256 {
-						if hot, old, ok := v.NextRangeChange(live.token); ok {
-							urgent = true
-							key := volume.Key{Bucket: record.Key.Bucket, Object: hot}
-							selected, err := selectSource(key)
-							if err != nil {
-								return [32]byte{}, client.Proof{}, err
-							}
-							if selected != v {
-								return [32]byte{}, client.Proof{}, volume.ErrBusy
-							}
-							previous := &old.Previous
-							if bytes.Compare(hot[:], record.Key.Object[:]) >= 0 && !ahead[hot] {
-								previous = nil
-								ahead[hot] = true
-							}
-							if err := send(v, key, previous, old.Requests); err != nil {
-								return [32]byte{}, client.Proof{}, err
-							}
-						}
-					}
-				}
-				if ahead[record.Key.Object] {
-					delete(ahead, record.Key.Object)
-				} else {
-					phase, object = "source selection", record.Key.Object
-					selected, err := selectSource(record.Key)
-					if err != nil {
-						return [32]byte{}, client.Proof{}, err
-					}
-					if selected != v {
-						continue
-					}
-					phase = "object transfer"
-					if err := send(v, record.Key, nil, nil); err != nil {
-						if statusOf(err) == 507 && learnOnFailure {
-							capacityErr = err
-							continue
-						}
-						return [32]byte{}, client.Proof{}, err
-					}
-				}
-				if keywise && live != nil && (urgent && !prioritized || index == 127) && capacityErr == nil && v.AccountingRangeUnchanged(live.token) {
-					prioritized = true
-					last := record.Key.Object
-					var sum [32]byte
-					copy(sum[:], digest.Sum(nil))
-					if _, err := r.snapshotEnd(ctx, p, sum, 0, 3); err != nil {
-						return sum, client.Proof{}, err
-					}
-					c := &keyCut{Through: last, Used: logicalUsed}
-					for k := range ahead {
-						if bytes.Compare(k[:], last[:]) > 0 {
-							c.Ahead = append(c.Ahead, k)
-						}
-					}
-					if err := r.releaseKeys(ctx, p, v, live, c); err != nil && !errors.Is(err, volume.ErrBusy) {
-						return sum, client.Proof{}, err
-					}
-				}
-			}
-			last := records[len(records)-1].Key.Object
-			after = &last
+	// Merge the source indexes in key order. Only a prefix visited on
+	// every source may be published. Never hold a volume across a peer call.
+	ahead := make(map[volume.ObjectID]bool)
+	var after *volume.ObjectID
+	if prior != nil && !learnOnFailure {
+		after = &prior.Through
+		for _, k := range prior.Ahead {
+			ahead[k] = true
 		}
 	}
-	for _, v := range r.sourceVolumes(p) {
-		if live != nil && keywise {
+	pages := make(map[*volume.Volume][]volume.ObjectRecord)
+	prioritized := false
+	for index := 0; ; index++ {
+		phase = "source object inventory"
+		if err := r.server.waitForUserIO(ctx); err != nil {
+			return [32]byte{}, client.Proof{}, err
+		}
+		var key volume.Key
+		found := false
+		for _, v := range stores {
+			rows, loaded := pages[v]
+			if loaded && len(rows) > 0 && after != nil && rows[0].Key.Object == *after {
+				rows = rows[1:]
+				loaded = len(rows) > 0
+			}
+			if !loaded {
+				storeID = v.Identity().VolumeID
+				var err error
+				rows, err = p.inventoryPage(v, seeds[v], after)
+				if err != nil {
+					return [32]byte{}, client.Proof{}, err
+				}
+			}
+			pages[v] = rows
+			if len(rows) > 0 && (!found || bytes.Compare(rows[0].Key.Object[:], key.Object[:]) < 0) {
+				key, found = rows[0].Key, true
+			}
+		}
+		if !found {
+			break
+		}
+		object = key.Object
+		after = &object
+		if index%128 == 0 {
+			prioritized = false
+		}
+		if capacityErr != nil || prior.owns(object) {
+			delete(ahead, object)
 			continue
 		}
-		phase, storeID = "receipt transfer", v.Identity().VolumeID
-		if err := r.sendSnapshotReceipts(ctx, p, v, seeds[v], capacityErr != nil, digest); err != nil {
-			return [32]byte{}, client.Proof{}, err
+		urgent := false
+		if live && len(ahead) < 256 {
+			for v, seed := range seeds {
+				hot, change, ok := v.NextRangeChange(seed.token)
+				if !ok {
+					continue
+				}
+				k := volume.Key{Bucket: key.Bucket, Object: hot}
+				selected, err := selectSource(k, v)
+				if err != nil {
+					return [32]byte{}, client.Proof{}, err
+				}
+				if selected != v {
+					return [32]byte{}, client.Proof{}, volume.ErrBusy
+				}
+				previous := &change.Previous
+				if bytes.Compare(hot[:], object[:]) >= 0 && !ahead[hot] {
+					previous = nil
+					ahead[hot] = true
+				}
+				if err := send(v, k, previous, change.Requests); err != nil {
+					return [32]byte{}, client.Proof{}, err
+				}
+				urgent = true
+				break
+			}
+		}
+		if ahead[object] {
+			delete(ahead, object)
+		} else {
+			phase = "source selection"
+			v, err := selectSource(key, stores[0])
+			if err != nil {
+				return [32]byte{}, client.Proof{}, err
+			}
+			if seeds[v] != nil {
+				phase = "object transfer"
+				if err := send(v, key, nil, nil); err != nil {
+					if statusOf(err) == 507 && learnOnFailure {
+						capacityErr = err
+						continue
+					}
+					return [32]byte{}, client.Proof{}, err
+				}
+			}
+		}
+		if keywise && live && (urgent && !prioritized || index%128 == 127) && r.unchangedSources(p, seeds) {
+			prioritized = true
+			var sum [32]byte
+			copy(sum[:], digest.Sum(nil))
+			if _, err := r.snapshotEnd(ctx, p, sum, 0, 3); err != nil {
+				return sum, client.Proof{}, err
+			}
+			c := &keyCut{Through: object, Used: logicalUsed}
+			for k := range ahead {
+				if bytes.Compare(k[:], object[:]) > 0 {
+					c.Ahead = append(c.Ahead, k)
+				}
+			}
+			if err := r.releaseKeys(ctx, p, seeds, c); err != nil && !errors.Is(err, volume.ErrBusy) {
+				return sum, client.Proof{}, err
+			}
+		}
+	}
+	if !live || !keywise {
+		for _, v := range stores {
+			phase, storeID = "receipt transfer", v.Identity().VolumeID
+			if err := r.sendSnapshotReceipts(ctx, p, v, seeds[v], capacityErr != nil, digest); err != nil {
+				return [32]byte{}, client.Proof{}, err
+			}
 		}
 	}
 
-	if p.Source == p.Target && !(keywise || prior != nil) {
+	if p.Source == p.Target && !(keywise && priority || prior != nil) {
 		local, err := r.destination(p)
 		if err != nil {
 			return [32]byte{}, client.Proof{}, err
@@ -966,7 +949,7 @@ func (r *rangeManager) transferSnapshot(ctx context.Context, p rangePlan, final,
 			// during that wait, before asking OLD to relinquish authority.
 			for {
 				for v, seed := range seeds {
-					if seed == live {
+					if live {
 						continue
 					}
 					if err := v.WatchRangeChanges(seed.token); err != nil {
@@ -977,7 +960,7 @@ func (r *rangeManager) transferSnapshot(ctx context.Context, p rangePlan, final,
 				if _, err := r.snapshotEnd(ctx, p, sum, quotaUsed, 3); err != nil {
 					return sum, client.Proof{}, err
 				}
-				live = nil
+				live = false
 				changed := false
 				for v, seed := range seeds {
 					keys, err := v.TakeRangeChanges(&seed.token)
@@ -989,7 +972,7 @@ func (r *rangeManager) transferSnapshot(ctx context.Context, p rangePlan, final,
 					}
 					for object, previous := range keys {
 						key := volume.Key{Bucket: seed.token.Range.Bucket, Object: object}
-						selected, err := selectSource(key)
+						selected, err := selectSource(key, v)
 						if err != nil {
 							return sum, client.Proof{}, err
 						}
@@ -1018,27 +1001,18 @@ func (r *rangeManager) transferSnapshot(ctx context.Context, p rangePlan, final,
 		}
 		if online {
 			if keywise {
-				end, toEnd, _ := client.RangeEnd(p.Moving.Start, p.Moving.PrefixBits)
-				if toEnd {
-					end = client.ObjectID{}
-				}
-				for i := len(end) - 1; i >= 0; i-- {
-					end[i]--
-					if end[i] != 255 {
-						break
-					}
-				}
-				c := &keyCut{Through: volume.ObjectID(end), Used: logicalUsed}
+				c := &keyCut{Through: p.lastKey(), Used: logicalUsed}
 				r.mu.Lock()
-				done := r.txns[id].cut.owns(c.Through) && r.txns[id].cut.Through == c.Through
+				done := r.txns[id].cut.owns(c.Through)
 				r.mu.Unlock()
 				if !done {
-					for v, seed := range seeds {
-						if err := r.releaseKeys(ctx, p, v, seed, c); err != nil {
-							return sum, client.Proof{}, err
-						}
+					if err := r.releaseKeys(ctx, p, seeds, c); err != nil {
+						return sum, client.Proof{}, err
 					}
 				}
+				// OLD already validated every source under its publication lease.
+				// Later writes at NEW are no longer part of the transfer.
+				seeds = nil
 			}
 			phase = "source inventory validation"
 			if err := r.fenceSnapshot(id, seeds); err != nil {
@@ -1121,6 +1095,14 @@ func (r *rangeManager) sendObject(ctx context.Context, p rangePlan, v *volume.Vo
 		return nil, [32]byte{}, err
 	}
 	info, err = h.RecordInfo(key)
+	if direct && err == nil && p.Before.Entries[0].Locations[0].Volume == (client.ID{}) {
+		shadow, e := h.ImportShadow(key)
+		if e != nil {
+			err = e
+		} else if shadow {
+			err = volume.ErrNotFound
+		}
+	}
 	if direct && errors.Is(err, volume.ErrNotFound) {
 		// OLD is the sole authority. An observed absence invalidates
 		// a staged value without reading or sending any object bytes.

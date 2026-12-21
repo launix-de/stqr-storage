@@ -41,8 +41,16 @@ func (p rangePlan) localMove() bool {
 	return p.Source == p.Target && p.Before.Entries[0].Locations[0].Volume != (client.ID{}) && p.Before.Entries[0].Locations[0].Volume != client.ID(p.Volume)
 }
 
+func (p rangePlan) lastKey() volume.ObjectID {
+	last := volume.ObjectID(p.Moving.Start)
+	for bit := int(p.Moving.PrefixBits); bit < len(last)*8; bit++ {
+		last[bit/8] |= 128 >> uint(bit%8)
+	}
+	return last
+}
+
 func (c *keyCut) advances(t *rangeTxn) bool {
-	if c == nil || !t.plan.contains(c.Through) || len(c.Ahead) > 256 || t.aborted || t.forceRetired || t.decision != nil || t.plan.ram() || t.plan.Source == t.plan.Target && !t.plan.localMove() || t.plan.ReplicaAdd || t.plan.ReplicaRelocate || t.plan.ReplicaRemove || t.plan.ReplicaPromote || t.plan.PolicyOnly {
+	if c == nil || !t.plan.contains(c.Through) || len(c.Ahead) > 256 || t.aborted || t.forceRetired || t.decision != nil || t.plan.ram() || t.plan.Source == t.plan.Target && !t.plan.localMove() && c.Through != t.plan.lastKey() || t.plan.ReplicaAdd || t.plan.ReplicaRelocate || t.plan.ReplicaRemove || t.plan.ReplicaPromote || t.plan.PolicyOnly {
 		return false
 	}
 	for _, a := range c.Ahead {
@@ -105,15 +113,40 @@ func (r *rangeManager) sendCut(ctx context.Context, p rangePlan, c *keyCut) erro
 	return err
 }
 
+// A newly attached volume must not create an unchecked gap in the cursor.
+func (r *rangeManager) unchangedSources(p rangePlan, seeds map[*volume.Volume]*rangeAccountingSeed) bool {
+	stores := r.sourceVolumes(p)
+	if p.Source == p.Target {
+		dst, err := r.destination(p)
+		if err != nil {
+			return false
+		}
+		if seeds[dst] != nil {
+			stores = append(stores, dst)
+		} else if !p.localMove() {
+			return false
+		}
+	}
+	if len(stores) == 0 || len(stores) != len(seeds) {
+		return false
+	}
+	for _, v := range stores {
+		if seed := seeds[v]; seed == nil || !v.AccountingRangeUnchanged(seed.token) {
+			return false
+		}
+	}
+	return true
+}
+
 // Check the observation under the same short lease as local publication.
 // No peer request or target checkpoint runs under the lease.
-func (r *rangeManager) releaseKeys(ctx context.Context, p rangePlan, v *volume.Volume, seed *rangeAccountingSeed, c *keyCut) error {
+func (r *rangeManager) releaseKeys(ctx context.Context, p rangePlan, seeds map[*volume.Volume]*rangeAccountingSeed, c *keyCut) error {
 	id := p.id()
 	r.mu.Lock()
 	t := r.txns[id]
 	r.mu.Unlock()
 	t.lease.Lock()
-	if !v.AccountingRangeUnchanged(seed.token) {
+	if !r.unchangedSources(p, seeds) {
 		t.lease.Unlock()
 		return volume.ErrBusy
 	}

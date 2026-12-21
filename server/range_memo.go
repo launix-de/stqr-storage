@@ -16,70 +16,25 @@ var rangeMemoBucket = func() volume.ID {
 	return id
 }()
 
-// collectMemos reclaims one bounded page after completed handoffs. It never
-// deletes active progress and does not put a per-object fsync on the DONE path.
-// The cursor is advisory too: a restart can scan the private index from zero.
+// The private memo bucket has no writers or readers left. A successful
+// purge advances the cursor by removing the first page. Ownership and
+// replay receipts live in separate journals and indexes.
 func (r *rangeManager) collectMemos() error {
-	r.mu.Lock()
-	cursor := r.memoCursor
-	r.mu.Unlock()
 	h, err := r.journal.store.Open(false)
 	if err != nil {
 		return err
 	}
-	records, err := h.ScanBucketObjects(rangeMemoBucket, cursor, 128)
-	if err != nil {
-		h.Close()
+	rows, err := h.ScanBucketObjects(rangeMemoBucket, nil, 128)
+	h.Close()
+	if err != nil || len(rows) == 0 {
 		return err
 	}
-	var candidates []struct {
-		record volume.ObjectRecord
-		id     [32]byte
+	r.journal.mu.Lock()
+	defer r.journal.mu.Unlock()
+	h, err = r.journal.store.Open(true)
+	if err != nil {
+		return err
 	}
-	for _, record := range records {
-		var id [32]byte
-		n, err := h.ReadAt(record.Key, id[:], 0)
-		if err != nil || n != len(id) {
-			h.Close()
-			if err != nil {
-				return err
-			}
-			return volume.ErrCorrupt
-		}
-		candidates = append(candidates, struct {
-			record volume.ObjectRecord
-			id     [32]byte
-		}{record, id})
-	}
-	h.Close()
-	var obsolete []volume.ObjectRecord
-	r.mu.Lock()
-	for _, candidate := range candidates {
-		txn := r.txns[candidate.id]
-		if txn != nil && (txn.aborted || txn.targetDone.RecordSequence != 0 || txn.sourceDone.RecordSequence != 0) {
-			obsolete = append(obsolete, candidate.record)
-		}
-	}
-	r.mu.Unlock()
-	if len(obsolete) > 0 {
-		r.journal.mu.Lock()
-		h, err = r.journal.store.Open(true)
-		if err == nil {
-			err = h.PurgeBatch(obsolete)
-			h.Close()
-		}
-		r.journal.mu.Unlock()
-		if err != nil {
-			return err
-		}
-	}
-	r.mu.Lock()
-	if len(records) == 0 {
-		r.memoCursor = nil
-	} else {
-		next := records[len(records)-1].Key.Object
-		r.memoCursor = &next
-	}
-	r.mu.Unlock()
-	return nil
+	defer h.Close()
+	return h.PurgeBatch(rows)
 }

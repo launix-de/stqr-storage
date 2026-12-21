@@ -127,7 +127,6 @@ type rangeManager struct {
 	activeTxns       map[volume.ID]map[[32]byte]*rangeTxn
 	order            [][32]byte
 	initialized      bool
-	memoCursor       *volume.ObjectID
 	needRebuild      atomic.Bool
 	rebuildWake      chan struct{}
 }
@@ -637,28 +636,9 @@ func (r *rangeManager) fenceAuthorityAttempt(id [32]byte, seeds map[*volume.Volu
 	// Writers release the shared lease after local publication. Validate the
 	// exact prefix under the exclusive lease, before changing authority. A
 	// racing write wins and leaves the current owner fully operational.
-	if seeds != nil {
-		stores := r.sourceVolumes(t.plan)
-		if t.plan.Source == t.plan.Target && t.published.Load() == nil {
-			// Local inventory starts after import and covers any existing
-			// records on the destination disk as well.
-			dst, err := r.destination(t.plan)
-			if err != nil {
-				t.lease.Unlock()
-				return err
-			}
-			stores = append(stores, dst)
-		}
-		if len(stores) == 0 || len(stores) != len(seeds) {
-			t.lease.Unlock()
-			return volume.ErrBusy
-		}
-		for _, v := range stores {
-			if seed := seeds[v]; seed == nil || !v.AccountingRangeUnchanged(seed.token) {
-				t.lease.Unlock()
-				return volume.ErrBusy
-			}
-		}
+	if seeds != nil && !r.unchangedSources(t.plan, seeds) {
+		t.lease.Unlock()
+		return volume.ErrBusy
 	}
 	r.mu.Lock()
 	if err := r.server.scopedTransition(nil); err != nil {

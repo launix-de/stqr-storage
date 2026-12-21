@@ -218,22 +218,7 @@ func (r *rangeManager) seedLocalRange(ctx context.Context, p rangePlan, store *v
 		if err := r.server.waitForUserIO(ctx); err != nil {
 			return err
 		}
-		h, err := store.Open(false)
-		if err != nil {
-			return err
-		}
-		records, err := p.scanObjects(h, after, 128)
-		if err == nil && seed.needed {
-			for _, record := range records {
-				row, e := h.AccountingForObject(record.Key)
-				if e != nil {
-					err = e
-					break
-				}
-				seed.add(row)
-			}
-		}
-		h.Close()
+		records, err := p.inventoryPage(store, seed, after)
 		if err != nil {
 			return err
 		}
@@ -343,4 +328,23 @@ func (r *rangeManager) snapshotReceiptOwner(p rangePlan, record volume.RequestRe
 		return store, nil
 	}
 	return nil, volume.ErrNotFound
+}
+
+func (p rangePlan) inventoryPage(store *volume.Volume, seed *rangeAccountingSeed, after *volume.ObjectID) ([]volume.ObjectRecord, error) {
+	h, err := store.Open(false)
+	if err != nil {
+		return nil, err
+	}
+	defer h.Close()
+	rows, err := p.scanObjects(h, after, 128)
+	if err == nil && seed.needed {
+		for _, row := range rows {
+			accounting, e := h.AccountingForObject(row.Key)
+			if e != nil {
+				return nil, e
+			}
+			seed.add(accounting)
+		}
+	}
+	return rows, err
 }
