@@ -121,6 +121,9 @@ func (r *rangeManager) placementPeer(actor client.ID, body []byte) ([]byte, erro
 	if action == 3 {
 		return r.solveCapacity(actor, &d)
 	}
+	if action == 4 {
+		return r.solveInitial(actor, &d)
+	}
 	if action > 3 {
 		return nil, client.ErrProtocol
 	}
@@ -406,5 +409,105 @@ func (r *rangeManager) solveCapacity(actor client.ID, d *client.Decoder) ([]byte
 	}
 	var e client.Encoder
 	e.V(uint64(indices[s.Assignments[0][0]]))
+	return e.B, nil
+}
+
+// An empty bucket has no previous owner to query. The catalog proposer supplies
+// its eligible pool and the PG coordinator returns indices into that exact pool.
+func (r *rangeManager) initialPlacement(b BucketDescription, membership client.Membership) ([]client.Location, error) {
+	if b.Policy.StorageStrategy == "ram" {
+		return nil, nil
+	}
+	pool, _ := r.destinations(b, true)
+	if len(pool) == 0 {
+		return nil, nil
+	}
+	members, err := r.placementMembers(b)
+	if err != nil {
+		return nil, err
+	}
+	copies := r.server.requiredReplicas(b.Policy, membership)
+	e := r.placementRequest(4)
+	e.Text(b.Policy.PlacementGroup)
+	e.V(b.Policy.PlacementMaskVersion)
+	e.V(uint64(copies))
+	hint := b.Policy.Limits.Absolute
+	if b.Policy.Limits.Unlimited {
+		hint = 0
+	}
+	e.V(hint)
+	for _, v := range pool {
+		e.ID(v.node)
+		e.ID(v.volume.ID)
+		e.V(v.capacity)
+		e.V(v.free)
+	}
+	ctx, cancel := context.WithTimeout(r.server.ctx, 5*time.Second)
+	defer cancel()
+	raw, err := (peerControlParticipants{runtime: r.server.control}).call(ctx, members[0], peerPGPlacement, e.B)
+	if err != nil {
+		return nil, err
+	}
+	d := client.Decoder{B: raw}
+	var out []client.Location
+	for len(d.B) > 0 && d.Err == nil {
+		i := d.V()
+		if i >= uint64(len(pool)) || len(out) >= copies {
+			return nil, client.ErrProtocol
+		}
+		v := pool[i]
+		if copies == 1 && v.node == r.node {
+			return nil, d.Done()
+		}
+		out = append(out, client.Location{Node: v.node, Volume: v.volume.ID, Class: v.volume.Class, Role: 1})
+	}
+	if len(out) == 0 || d.Done() != nil {
+		return nil, client.ErrProtocol
+	}
+	out[0].Role = 0
+	return out, nil
+}
+
+func (r *rangeManager) solveInitial(actor client.ID, d *client.Decoder) ([]byte, error) {
+	policy := BucketPolicy{PlacementGroup: d.Text(), PlacementMaskVersion: d.V()}
+	copies, hint := d.V(), d.V()
+	members, err := r.placementMembers(BucketDescription{Policy: policy})
+	if err != nil || len(members) == 0 || members[0] != r.node || copies < 1 || copies > 256 {
+		return nil, errControlConflict
+	}
+	var resources []placementResource
+	var options []placementOption
+	for len(d.B) > 0 && d.Err == nil {
+		node, disk := d.ID(), d.ID()
+		capacity, free := d.V(), d.V()
+		if !hasControlNode(members, node) || !r.server.placementGroups.Load().allowsVersion(policy.PlacementGroup, policy.PlacementMaskVersion, node.String(), disk.String()) {
+			return nil, errControlConflict
+		}
+		// The absolute limit is a sizing hint, never a physical reservation.
+		want := min(capacity/10, uint64(4<<20))
+		if copies == 1 {
+			want = max(want, hint)
+		}
+		options = append(options, placementOption{Volume: len(resources), Shortfall: subtractCapacity(want, free), Local: node == actor})
+		resources = append(resources, placementResource{Node: node, Capacity: capacity, Free: free})
+	}
+	if d.Done() != nil || len(resources) == 0 {
+		return nil, client.ErrProtocol
+	}
+	if copies > 1 {
+		image := r.server.placement.Load()
+		capacities := make(map[client.ID]float64)
+		for _, v := range resources {
+			capacities[v.Node] += float64(v.Capacity)
+		}
+		for i, v := range resources {
+			options[i].PrimaryLoad = float64(image.primaries[v.Node]) / max(1, capacities[v.Node])
+		}
+	}
+	solution := solvePlacement([]placementDemand{{Copies: int(copies), MinimumCopies: 1}}, resources, options, nil)
+	var e client.Encoder
+	for _, i := range solution.Assignments[0] {
+		e.V(uint64(i))
+	}
 	return e.B, nil
 }

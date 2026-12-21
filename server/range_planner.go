@@ -473,7 +473,7 @@ func (r *rangeManager) planRuntimeReset(d BucketDescription) (rangePlan, bool) {
 			effective.Policy = *d.DesiredPolicy
 		}
 		destinations, _ := r.destinations(effective)
-		sort.SliceStable(destinations, func(i, j int) bool { return destinations[i].node == r.node && destinations[j].node != r.node })
+		var choices []capacityMove
 		for _, target := range destinations {
 			plan, err := planRangeMove(before, entry, target.node, volume.ID(target.volume.ID), uint8(volume.RAM), 0)
 			if err != nil {
@@ -481,10 +481,12 @@ func (r *rangeManager) planRuntimeReset(d BucketDescription) (rangePlan, bool) {
 			}
 			plan.After.Entries[0].Runtime = s.boot
 			if plan.validate() == nil {
-				return plan, true
+				choices = append(choices, capacityMove{plan: plan})
 			}
 		}
-		continue
+		if p, ok := r.chooseCapacity(choices, 0); ok {
+			return p, true
+		}
 	}
 	return rangePlan{}, false
 }

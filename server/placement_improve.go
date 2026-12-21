@@ -283,6 +283,24 @@ func improvePlacement(ctx context.Context, d []placementDemand, v []placementRes
 		s.score.Traffic += s.roleScore(node)
 	}
 	result.Before, result.After = s.score, s.score
+	// Try role swaps in Greedy order before sampling payload changes.
+	// This keeps equal-cost primary choices deterministic. Every swap goes
+	// through the same admission checks, score and deadline as a copy.
+	if in.PrimaryLoads != nil {
+		for _, r := range movable {
+			ids := x.Assignments[r]
+			for j := 1; j < len(ids); j++ {
+				if stop() || result.Attempts >= 65536 {
+					return finish()
+				}
+				result.Attempts++
+				if s.trial([]placementEdit{{r, 0, ids[j]}, {r, j, ids[0]}}, stop) {
+					result.Accepted++
+					result.After = s.score
+				}
+			}
+		}
+	}
 	// Deterministic given seed, with a changing per-PG seed across cycles. Random
 	// trials avoid rescoring all R ranges after every accepted transformation.
 	if seed == 0 {

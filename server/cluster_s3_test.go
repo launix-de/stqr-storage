@@ -191,6 +191,8 @@ func TestFrontendCredentialsStayPrivateAndBucketBound(t *testing.T) {
 
 func TestNodeDrainLetsActiveFrontendFinishBeforeMembershipLeave(t *testing.T) {
 	source, target := startAutomaticDaemonPair(t)
+	// Keep the initial owner local so the explicit transfer below is real.
+	addTestVolume(t, source.node, "source", "hdd", 4<<20)
 	remote := addTestVolume(t, target.node, "data", "hdd", 4<<20)
 	bucket, _ := createProtocolBucket(t, source.node, "frontend-drain")
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)

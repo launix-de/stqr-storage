@@ -284,7 +284,11 @@ func TestDaemonControlBootstrapAndAutomaticJoin(t *testing.T) {
 			}
 			roots[node] = info.root
 		}
-		bundle, err := draft.server.captureSystemImage(base.Membership, base.Sequence+1, base.Generation, base.MapRevision, roots, c.patches(base.Membership, draft.server.bucketSnapshots()))
+		patches, err := c.patches(base.Membership, draft.server.bucketSnapshots())
+		if err != nil {
+			return err
+		}
+		bundle, err := draft.server.captureSystemImage(base.Membership, base.Sequence+1, base.Generation, base.MapRevision, roots, patches)
 		if err != nil {
 			return err
 		}

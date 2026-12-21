@@ -222,3 +222,30 @@ func TestPlacementSolverPartialReplicaGenerationKeepsTarget(t *testing.T) {
 		t.Fatal("partial generation ignored physical quota", got)
 	}
 }
+
+func TestInitialPlacementHintsCannotOverrideAdmissionOrMovement(t *testing.T) {
+	resources := []placementResource{
+		{Node: client.ID{1}, Capacity: 128, Free: 64},
+		{Node: client.ID{2}, Capacity: 128, Free: 64},
+		{Node: client.ID{3}, Capacity: 128, Free: 0},
+	}
+	options := []placementOption{
+		{Volume: 0, Allocate: 1, Local: true, PrimaryLoad: 0.5},
+		{Volume: 1, Allocate: 1, PrimaryLoad: 0.25},
+		{Volume: 2, Allocate: 1},
+	}
+	check := func(want int) {
+		t.Helper()
+		got := solvePlacement([]placementDemand{{Copies: 1}}, resources, options, nil)
+		if len(got.Assignments[0]) != 1 || got.Assignments[0][0] != want {
+			t.Fatalf("expected option %d, got %v", want, got.Assignments)
+		}
+	}
+	check(1)
+	options[1].Shortfall = 10
+	check(0)
+	options[0].Move = 1
+	check(1)
+	resources[1].Free = 0
+	check(0)
+}

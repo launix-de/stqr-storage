@@ -26,7 +26,10 @@ type placementResource struct {
 	Reserved       map[client.ID]uint64 // protected, unused backing of each bucket
 }
 type placementOption struct {
+	PrimaryLoad    float64 // current primary count per byte of eligible node capacity
 	Range, Volume  int
+	Shortfall      uint64 // projected deficit at initial placement
+	Local          bool   // locality among equally feasible empty placements
 	Allocate, Move uint64 // staying costs zero payload movement
 	Quota          uint64 // final additional bucket charge; replacement staging is not growth
 	Existing       bool   // prefer retaining a copy when payload movement ties
@@ -279,6 +282,15 @@ func solvePlacement(demands []placementDemand, resources []placementResource, op
 			}
 			if a.Allocate != b.Allocate {
 				return a.Allocate < b.Allocate
+			}
+			if a.Shortfall != b.Shortfall {
+				return a.Shortfall < b.Shortfall
+			}
+			if a.PrimaryLoad != b.PrimaryLoad {
+				return a.PrimaryLoad < b.PrimaryLoad
+			}
+			if a.Local != b.Local {
+				return a.Local
 			}
 			x, y := resources[a.Volume], resources[b.Volume]
 			// Among equally cheap choices prefer relative usable headroom.
