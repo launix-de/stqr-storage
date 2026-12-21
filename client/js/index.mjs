@@ -363,7 +363,7 @@ class Transport {
     } else this.pending.delete(id);
     p.cleanup();
     try {
-      invariant(op === p.op, "Response opcode mismatch");
+      invariant(op === p.op, `Response opcode mismatch ${op} vs ${p.op}`);
       const q = new Reader(body),
         status = Number(q.v()),
         h = new Reader(q.blob()),

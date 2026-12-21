@@ -190,7 +190,7 @@ func (ws *wsSession) finishUploadOnce(u *serverObjectUpload, result []byte, stat
 			return
 		}
 		opcode := u.op.message.Opcode
-		if u.op.accepted {
+		if u.op.wrapped {
 			opcode = client.ObjectAccepted
 		}
 		sendErr = ws.sendMessage(client.Message{Kind: client.Response, Opcode: opcode, ID: u.op.message.ID, Body: body})

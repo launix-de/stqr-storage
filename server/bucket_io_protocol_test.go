@@ -11,10 +11,7 @@ import (
 )
 
 func TestBucketTrafficIncludesStreamingAcceptedObjectProtocol(t *testing.T) {
-	// Exact protocol byte counts need an isolated transport fixture. Production
-	// daemons independently read object prefixes during S3 housekeeping; those
-	// reads must not race the assertion about this test's own requests.
-	source := testServer(t)
+	source := storageTestServer(t)
 	host := httptest.NewServer(source.Handler())
 	defer host.Close()
 	addReplicaDataVolume(t, source, "metered-protocol", "hdd", 32<<20)

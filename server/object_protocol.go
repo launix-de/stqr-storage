@@ -72,6 +72,7 @@ type objectMutation struct {
 	inline         []byte
 	stream         bool
 	accepted       bool
+	wrapped        bool // Reply with ObjectAccepted only for an explicit wrapper.
 }
 
 func (s *Server) parseObject(m client.Message, ws *wsSession, p principal) (*objectMutation, *client.Decoder, error) {
@@ -213,6 +214,7 @@ func (s *Server) executeObjects(m client.Message, ws *wsSession, p principal) ([
 		op, d, err = s.parseObjectEnvelope(m, ws, p, accepted)
 	}
 	op.accepted = accepted || ws != nil && ws.durabilityCap.Load()
+	op.wrapped = accepted
 	if m.Opcode == 0x0100 || m.Opcode == 0x0101 || m.Opcode == 0x0107 {
 		ctx = bindObjectRequest(ctx, m)
 	}
