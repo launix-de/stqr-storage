@@ -39,8 +39,8 @@ func (r *rangeManager) moveSerial(ctx context.Context, p rangePlan) (retErr erro
 	if finished {
 		return r.finishPG(ctx, p)
 	}
-	stage = "history transfer"
-	if err := r.sendHistory(ctx, p.Target, id); err != nil {
+	stage = "prior range decisions"
+	if err := r.sendPredecessors(ctx, p); err != nil {
 		return r.cancelBeforeFence(ctx, p, err)
 	}
 	stage = "target reservation"
@@ -104,8 +104,17 @@ func (r *rangeManager) moveSerial(ctx context.Context, p rangePlan) (retErr erro
 	return r.finishPG(ctx, p)
 }
 
-func (r *rangeManager) sendHistory(ctx context.Context, node client.ID, skip [32]byte) error {
-	if node == r.node {
+// Publication already includes all decisions through CUR. Only the
+// overlapping steps committed since then can be missing on a new owner.
+func (r *rangeManager) sendPredecessors(ctx context.Context, p rangePlan) error {
+	if p.Target == r.node {
+		return nil
+	}
+	base, ok := r.server.currentSystem.Load().placement.lookup(p.Before.Bucket, p.Moving.Start)
+	if !ok {
+		return errControlConflict
+	}
+	if base.OwnerEpoch == p.Before.Entries[0].OwnerEpoch {
 		return nil
 	}
 	r.mu.Lock()
@@ -115,11 +124,8 @@ func (r *rangeManager) sendHistory(ctx context.Context, node client.ID, skip [32
 	}
 	var records []record
 	for _, id := range r.order {
-		if id == skip {
-			continue
-		}
 		t := r.txns[id]
-		if t.decision != nil {
+		if t.decision != nil && t.plan.Before.Generation == p.Before.Generation && t.plan.Before.Revision == p.Before.Revision && rangePlansOverlap(p, t.plan) && t.plan.Before.Entries[0].OwnerEpoch >= base.OwnerEpoch && t.plan.Before.Entries[0].OwnerEpoch < p.Before.Entries[0].OwnerEpoch {
 			records = append(records, record{t.plan, *t.decision})
 		}
 	}
@@ -132,7 +138,7 @@ func (r *rangeManager) sendHistory(ctx context.Context, node client.ID, skip [32
 			return err
 		}
 		e.Blob(wire)
-		if _, err := r.call(ctx, node, peerRangeObserve, e.B); err != nil {
+		if _, err := r.call(ctx, p.Target, peerRangeObserve, e.B); err != nil {
 			return err
 		}
 	}

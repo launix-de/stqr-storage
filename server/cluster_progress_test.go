@@ -102,6 +102,8 @@ func TestRangeCleanupBatchesDurableWrites(t *testing.T) {
 		t.Fatal(err)
 	}
 	addReplicaDataVolume(t, target.node, "cleanup-target", "hdd", 16<<20)
+	awaitReplicaDestinations(t, source.node, 2)
+	awaitReplicaDestinations(t, target.node, 2)
 	plan, ok := publishedPressure(t, source, target, b, volume.ObjectID{0x80}, 1<<20)
 	if !ok || plan.contains(keep) {
 		t.Fatal("missing split under pressure")

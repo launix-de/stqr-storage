@@ -301,7 +301,7 @@ func checkExclusionWithSurvivingHandoff(t *testing.T, restartRAMSource bool) {
 	// The third node need not have received the first handoff's asynchronous
 	// announcement yet. Reserving against that stale map must be rejected;
 	// this fixture must not rely on gossip winning a timing race.
-	if err := r.sendHistory(ctx, survivingPlan.Target, survivingPlan.id()); err != nil {
+	if err := r.sendPredecessors(ctx, survivingPlan); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := r.call(ctx, survivingPlan.Target, peerRangeReserve, mustRangeWire(survivingPlan)); err != nil {

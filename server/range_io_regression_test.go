@@ -58,14 +58,21 @@ func TestReplicaReductionCopiesWhenNoExistingLocationRemainsAllowed(t *testing.T
 func testReplicaReductionPlacement(t *testing.T, keepExisting bool) {
 	source, target := startAutomaticDaemonPair(t, false)
 	old := addReplicaDataVolume(t, source.node, "old", "hdd", 8<<20)
-	spare := addReplicaDataVolume(t, source.node, "spare", "hdd", 8<<20)
+	admin := source.node
 	peer := addReplicaDataVolume(t, target.node, "peer", "hdd", 8<<20)
 	group := volume.ID(client.NewRequestID())
 	storage := storagePolicy(DefaultBucketPolicy())
 	storage.Redundancy = BucketRedundancy{Mode: "replication", Replicas: 2, ACK: "all"}
 	centralPGRequest(t, source.node, group, 0, PlacementMask{NodeSelection: "list", Storage: &storage, Nodes: []PlacementNode{whitelistReplicaMask(source.node, old), whitelistReplicaMask(target.node, peer)}})
 	b := replicaTestBucket(t, source.node, group, "review-reduction")
-	if _, e := b.Put(context.Background(), userPrincipal(t, source.node), volume.ObjectID{3}, bytes.Repeat([]byte{1}, 1<<20), volume.Options{RequestID: volume.ID(client.NewRequestID())}); e != nil {
+	before, _ := source.node.routingPatch(b.ID(), volume.ObjectID{})
+	if before.Entries[0].Locations[0].Node != source.node.scopes.node {
+		source, target = target, source
+		peer = old
+		b, _ = source.node.Bucket(b.ID())
+	}
+	spare := addReplicaDataVolume(t, source.node, "spare", "hdd", 8<<20)
+	if _, e := b.Put(context.Background(), userPrincipal(t, admin), volume.ObjectID{3}, bytes.Repeat([]byte{1}, 1<<20), volume.Options{RequestID: volume.ID(client.NewRequestID())}); e != nil {
 		t.Fatal(e)
 	}
 	storage.Redundancy = BucketRedundancy{Mode: "single", Replicas: 1, ACK: "all"}
@@ -73,7 +80,12 @@ func testReplicaReductionPlacement(t *testing.T, keepExisting bool) {
 	if keepExisting {
 		nodes = append(nodes, whitelistReplicaMask(target.node, peer))
 	}
-	centralPGRequest(t, source.node, group, 1, PlacementMask{NodeSelection: "list", Storage: &storage, Nodes: nodes})
+	centralPGRequest(t, admin, group, 1, PlacementMask{NodeSelection: "list", Storage: &storage, Nodes: nodes})
+	coord := source.node
+	if target.node.scopes.node.String() < coord.scopes.node.String() {
+		coord = target.node
+	}
+	publishGroup(t, coord, group)
 	plan := awaitReplicaPlan(t, source.node, b.ID())
 	if keepExisting && !plan.ReplicaPromote {
 		t.Fatalf("existing valid replica could remain alone, but planner copies payload: relocate=%v add=%v reserved=%d", plan.ReplicaRelocate, plan.ReplicaAdd, plan.Physical)

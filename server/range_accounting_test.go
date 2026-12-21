@@ -141,6 +141,8 @@ func testRangeAccountingCapacityRefusal(t *testing.T, cancelDuringImport bool) {
 		}
 	}
 	dst := addReplicaDataVolume(t, target.node, "accounting-target", "hdd", 16<<20)
+	awaitReplicaDestinations(t, source.node, 2)
+	awaitReplicaDestinations(t, target.node, 2)
 	plan, ok := publishedPressure(t, source, target, b, volume.ObjectID{0x10, 1}, 1<<20)
 	if !ok || plan.Moving.PrefixBits == 0 {
 		t.Fatal("missing pressure split")
@@ -268,6 +270,8 @@ func TestRangeAccountingResumedSplitCountsNewOwnerWriteOnce(t *testing.T) {
 		}
 	}
 	dst := addReplicaDataVolume(t, target.node, "changing-target", "hdd", 16<<20)
+	awaitReplicaDestinations(t, source.node, 2)
+	awaitReplicaDestinations(t, target.node, 2)
 	plan, ok := publishedPressure(t, source, target, b, volume.ObjectID{1, 31: 1}, 1<<20)
 	if !ok || plan.Moving.PrefixBits == 0 {
 		t.Fatal("missing pressure split")

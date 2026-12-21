@@ -412,7 +412,7 @@ func stageReplicaHandoff(t *testing.T, ctx context.Context, s *Server, p rangePl
 	if err := r.reserve(p); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.sendHistory(ctx, p.Target, p.id()); err != nil {
+	if err := r.sendPredecessors(ctx, p); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := r.call(ctx, p.Target, peerRangeReserve, mustRangeWire(p)); err != nil {
@@ -451,7 +451,7 @@ func TestDaemonReplicaHandoffRestartBoundaries(t *testing.T) {
 					source, target := startAutomaticDaemonPair(t, false)
 					oldSource := addReplicaDataVolume(t, source.node, "old", "hdd", 8<<20)
 					oldTarget := addReplicaDataVolume(t, target.node, "old", "hdd", 8<<20)
-					newTarget := addReplicaDataVolume(t, target.node, "new", "hdd", 8<<20)
+					admin := source.node
 					group := volume.ID(client.NewRequestID())
 					storage := storagePolicy(DefaultBucketPolicy())
 					storage.Redundancy = BucketRedundancy{Mode: "replication", Replicas: 2, ACK: "all"}
@@ -460,27 +460,34 @@ func TestDaemonReplicaHandoffRestartBoundaries(t *testing.T) {
 					ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 					defer cancel()
 					actor := userPrincipal(t, source.node)
+					before, _ := source.node.routingPatch(b.ID(), volume.ObjectID{})
+					if before.Entries[0].Locations[0].Node != source.node.scopes.node {
+						source, target = target, source
+						oldSource, oldTarget = oldTarget, oldSource
+						b, _ = source.node.Bucket(b.ID())
+					}
 					id := volume.ObjectID{3}
 					request := volume.Options{RequestID: volume.ID(client.NewRequestID())}
 					original, err := b.Append(ctx, actor, id, []byte("durable"), request)
 					if err != nil {
 						t.Fatal(err)
 					}
-					var p rangePlan
+					nodes := []PlacementNode{whitelistReplicaMask(target.node, oldTarget)}
 					if promote {
-						before, _ := source.node.routingPatch(b.ID(), id)
-						entry := before.Entries[0]
-						next := entry
-						next.OwnerEpoch++
-						next.Locations = append([]client.Location(nil), entry.Locations...)
-						next.Locations[0], next.Locations[1] = next.Locations[1], next.Locations[0]
-						next.Locations[0].Role, next.Locations[1].Role = 0, 1
-						after := before
-						after.Entries = []client.RangeEntry{next}
-						p = rangePlan{Attempt: client.NewRequestID(), Before: before, After: after, Moving: entry, Source: source.node.control.ledger.node, Target: target.node.control.ledger.node, Volume: volume.ID(entry.Locations[1].Volume), ReplicaPromote: true}
+						storage = storagePolicy(DefaultBucketPolicy())
 					} else {
-						centralPGRequest(t, source.node, group, 1, PlacementMask{NodeSelection: "list", Storage: &storage, Nodes: []PlacementNode{whitelistReplicaMask(source.node, oldSource), whitelistReplicaMask(target.node, newTarget)}})
-						p = awaitReplicaPlan(t, source.node, b.ID())
+						newTarget := addReplicaDataVolume(t, target.node, "new", "hdd", 8<<20)
+						nodes = []PlacementNode{whitelistReplicaMask(source.node, oldSource), whitelistReplicaMask(target.node, newTarget)}
+					}
+					centralPGRequest(t, admin, group, 1, PlacementMask{NodeSelection: "list", Storage: &storage, Nodes: nodes})
+					coord := source.node
+					if target.node.scopes.node.String() < coord.scopes.node.String() {
+						coord = target.node
+					}
+					publishGroup(t, coord, group)
+					p := awaitReplicaPlan(t, source.node, b.ID())
+					if p.ReplicaPromote != promote || p.ReplicaRelocate == promote || p.Target != target.node.scopes.node {
+						t.Fatal("unexpected diff", p)
 					}
 					stageReplicaHandoff(t, ctx, source.node, p, decide)
 					if restartSource {

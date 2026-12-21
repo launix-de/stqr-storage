@@ -68,7 +68,17 @@ func TestRangeCleanupBatchesReceiptsAndPreservesOtherBuckets(t *testing.T) {
 	if err := v.FlushAccepted(); err != nil {
 		t.Fatal(err)
 	}
+	// No receipt from the populated retry index belongs to this bucket.
+	empty := plan
+	empty.Before.Bucket = client.ID{78}
 	beforeIO := v.IOStats()
+	if err := r.walkReceipts(context.Background(), empty, v, func([]volume.RequestRecord) error { t.Fatal("unrelated receipt"); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if testStorageReadOps(v.IOStats()) != testStorageReadOps(beforeIO) {
+		t.Fatal("walked unrelated retry index")
+	}
+
 	if err := r.cleanup(context.Background(), plan); err != nil {
 		t.Fatal(err)
 	}

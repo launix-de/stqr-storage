@@ -15,6 +15,16 @@ import (
 // Keep a single replayable receipt stream per move. The retire pass is
 // permitted only after the destination has acknowledged the decision.
 func (r *rangeManager) walkReceipts(ctx context.Context, p rangePlan, v *volume.Volume, visit func([]volume.RequestRecord) error) error {
+	// Every receipt adds a record without adding a live object. Exact
+	// equality, even for an ancestor, excludes receipts for this prefix.
+	basis, known, err := v.QueryAccountingRangeBasis(accountingPrefix(p))
+	if err != nil {
+		return err
+	}
+	counts := basis.Totals
+	if known && counts.Ordinary.Records == counts.Ordinary.Objects && counts.Imported.Records == counts.Imported.Objects {
+		return nil
+	}
 	var after *volume.ID
 	for {
 		if err := ctx.Err(); err != nil {
