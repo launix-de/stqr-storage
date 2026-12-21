@@ -117,17 +117,20 @@ func (r *rangeManager) placementPeer(actor client.ID, body []byte) ([]byte, erro
 		includeExisting := d.Bool()
 		policies := view.groupImage
 		if data := d.Blob(); len(data) > 0 {
-			var proposed PlacementMask
+			var proposed PlacementGroup
 			if json.Unmarshal(data, &proposed) != nil {
 				return nil, client.ErrProtocol
 			}
 			object := policies.object
 			object.Groups = slices.Clone(object.Groups)
-			i := slices.IndexFunc(object.Groups, func(g PlacementGroup) bool { return g.ID == group })
-			if i < 0 || object.Groups[i].Desired != nil || proposed.Version != object.Groups[i].Effective.Version+1 {
+			i := slices.IndexFunc(object.Groups, func(g PlacementGroup) bool { return g.ID == proposed.ID })
+			if i < 0 && proposed.Revision == 1 && proposed.Effective.Version == 1 && proposed.Desired == nil {
+				object.Groups = append(object.Groups, proposed)
+			} else if i >= 0 && proposed.ID == group && object.Groups[i].Desired == nil && proposed.Desired != nil && proposed.Desired.Version == object.Groups[i].Effective.Version+1 {
+				object.Groups[i].Desired = proposed.Desired
+			} else {
 				return nil, errControlConflict
 			}
-			object.Groups[i].Desired = &proposed
 			var err error
 			policies, err = compilePlacementGroups(object)
 			if err != nil {
@@ -207,9 +210,7 @@ func (r *rangeManager) placementPeer(actor client.ID, body []byte) ([]byte, erro
 		if !ok || entry.PrefixBits > x.bits || entry.OwnerEpoch != epoch || len(entry.Locations) == 0 || entry.Locations[0].Node != r.node {
 			return nil, errControlConflict
 		}
-		if entry.Runtime != (client.ID{}) && !r.ramAvailable(volume.ID(x.bucket), volume.ObjectID(x.start), entry) {
-			return nil, errControlConflict
-		}
+		e.ID(r.lostRAM(x, entry))
 		entry.Start, entry.PrefixBits = x.start, x.bits
 		m, ok := r.measuredPlacementWithGrowth(x, entry)
 		if !ok {
@@ -233,17 +234,18 @@ func (r *rangeManager) placementPeer(actor client.ID, body []byte) ([]byte, erro
 
 // Before the change commits, only the current coordinator can obtain
 // authoritative measurements from the owners of the existing group.
-func (r *rangeManager) catalogMembers(d BucketDescription) ([]client.ID, error) {
+func (r *rangeManager) catalogMembers(d BucketDescription, policies *placementGroupImage) ([]client.ID, error) {
 	if b, err := r.server.Bucket(newVolumeID(d.ID)); err == nil {
-		d = b.storageDescription()
+		return r.placementMembers(b.storageDescription())
 	}
-	return r.placementMembers(d)
+	members, _, err := pgMembersFrom(d, r.server.currentSystem.Load(), policies)
+	return members, err
 }
 
 // A proposer sends only changed placement inputs. Unchanged buckets and
 // their usage are read from the same committed catalog on the coordinator.
 func (r *rangeManager) catalogTargets(ctx context.Context, group string, ds []BucketDescription, policies *placementGroupImage, includeExisting bool) (*placementTargetMap, error) {
-	members, err := r.catalogMembers(ds[0])
+	members, err := r.catalogMembers(ds[0], policies)
 	if err != nil {
 		return nil, err
 	}
@@ -260,16 +262,21 @@ func (r *rangeManager) catalogTargets(ctx context.Context, group string, ds []Bu
 	e.Text(group)
 	e.Bool(includeExisting)
 	var proposal []byte
-	for _, g := range policies.object.Groups {
-		if g.ID == group && g.Desired != nil {
-			if _, known := view.groupImage.mask(group, g.Desired.Version); !known {
-				proposal, err = json.Marshal(g.Desired)
+	for _, b := range ds {
+		goal := quotaPolicy(b)
+		if _, known := view.groupImage.mask(goal.PlacementGroup, goal.PlacementMaskVersion); known {
+			continue
+		}
+		for _, g := range policies.object.Groups {
+			if g.ID == goal.PlacementGroup {
+				proposal, err = json.Marshal(g)
 				if err != nil {
 					return nil, err
 				}
+				break
 			}
-			break
 		}
+		break
 	}
 	e.Blob(proposal)
 	for _, b := range ds {
@@ -309,11 +316,13 @@ func (r *rangeManager) solveGroup(group string, ds []BucketDescription, policies
 	if len(ds) == 0 {
 		return nil, errControlConflict
 	}
-	membersFor := r.placementMembers
+	var members []client.ID
+	var err error
 	if len(fresh) > 0 {
-		membersFor = r.catalogMembers
+		members, err = r.catalogMembers(ds[0], policies)
+	} else {
+		members, err = r.placementMembers(ds[0])
 	}
-	members, err := membersFor(ds[0])
 	if err != nil || members[0] != r.node {
 		return nil, errControlConflict
 	}
@@ -370,7 +379,7 @@ func (r *rangeManager) solveGroup(group string, ds []BucketDescription, policies
 			d := client.Decoder{B: raw}
 			for _, i := range page {
 				x := shapes[i]
-				m := placementMeasurement{read: math.Float64frombits(d.U64()), write: math.Float64frombits(d.U64()), growth: math.Float64frombits(d.U64()), retained: make(map[volume.ID]uint64)}
+				m := placementMeasurement{reset: d.ID(), read: math.Float64frombits(d.U64()), write: math.Float64frombits(d.U64()), growth: math.Float64frombits(d.U64()), retained: make(map[volume.ID]uint64)}
 				for n := d.Count(65536); n > 0; n-- {
 					disk := volume.ID(d.ID())
 					m.retained[disk] = d.V()

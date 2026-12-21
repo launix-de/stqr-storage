@@ -482,7 +482,7 @@ func (r *rangeManager) reserve(p rangePlan, sourceBoot ...client.ID) error {
 		return errControlConflict
 	}
 	if p.ram() && p.destinationEntry().Runtime != p.Before.Entries[0].Runtime {
-		if p.destinationEntry().Runtime != boot {
+		if p.destinationEntry().Runtime != ramIdentity(boot, p.Before.Bucket) {
 			return errControlConflict
 		}
 		if p.Source == r.node && r.ramAvailableLocked(volume.ID(p.Before.Bucket), volume.ObjectID(p.Before.Begin), p.Before.Entries[0]) {

@@ -20,12 +20,14 @@ func TestDaemonRAMHandoffCrashRecovery(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			draft := newTestBucket(t, "ram-crash")
-			draft.description.Policy.StorageStrategy = "ram"
-			_, status, _ := adminBucketMessage(t, source.node, client.BucketCreate, bucketPolicyBody(t, draft))
-			if status != 201 {
-				t.Fatal(status)
+			group := volume.ID(client.NewRequestID())
+			storage := storagePolicy(DefaultBucketPolicy())
+			storage.StorageStrategy = "ram"
+			set := func(rev uint64, n *daemonTestNode) {
+				centralPGRequest(t, source.node, group, rev, PlacementMask{Nodes: []PlacementNode{{NodeID: n.node.scopes.node.String(), Mode: VolumesAll}}, Storage: &storage})
 			}
+			set(0, source)
+			draft := replicaTestBucket(t, source.node, group, "ram-crash")
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
 			admin := source.node.cfg.Auth.BootstrapAdmin
@@ -44,15 +46,10 @@ func TestDaemonRAMHandoffCrashRecovery(t *testing.T) {
 			if !known || before.Entries[0].Locations[0].Node != source.node.control.ledger.node {
 				t.Fatal("unexpected initial owner")
 			}
-			var destination *volume.Volume
-			for _, v := range target.node.volumes {
-				if !v.config.System {
-					destination = v.store
-				}
-			}
-			p, err := planRangeMove(before, before.Entries[0], target.node.control.ledger.node, destination.Identity().VolumeID, uint8(volume.RAM), 2<<20)
-			if err != nil {
-				t.Fatal(err)
+			set(1, target)
+			p := publishedMove(t, source.node, draft)
+			if p.destinationEntry().Runtime != initial.RuntimeID || initial.RuntimeID == source.node.boot {
+				t.Fatal("RAM identity changed or bound directly to boot")
 			}
 			r := source.node.scopes
 			if err := r.reserve(p); err != nil {

@@ -16,6 +16,7 @@ type placementMeasurement struct {
 	retained     map[volume.ID]uint64
 	growth       float64
 	estimateOnly bool
+	reset        client.ID
 	read, write  float64
 }
 

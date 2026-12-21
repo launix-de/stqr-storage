@@ -156,7 +156,7 @@ func (r *rangeManager) resumePublishedGeneration() {
 	}
 	r.mu.Unlock()
 	for _, d := range view.descriptions {
-		if !d.DeletionComplete && (d.State == BucketDeleting || d.DesiredPolicy != nil || d.CloneDetach) {
+		if !d.DeletionComplete && (d.State == BucketDeleting || d.DesiredPolicy != nil || d.CloneDetach || d.Policy.StorageStrategy == "ram") {
 			pending = true
 			break
 		}
@@ -323,7 +323,7 @@ func (r *rangeManager) advanceGroup(c *pgRebuildCatalog, group string) error {
 		}
 		if !slices.ContainsFunc(targets.targets, func(t placementTarget) bool {
 			row, ok := cur.lookup(t.shape.bucket, t.shape.start)
-			return !ok || !placementTargetSatisfied(t, row) || row.PolicyVersion != quotaPolicy(t.description).Version
+			return !ok || row.Runtime != t.runtime || !placementTargetSatisfied(t, row) || row.PolicyVersion != quotaPolicy(t.description).Version
 		}) {
 			return nil
 		}

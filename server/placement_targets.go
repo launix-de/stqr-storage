@@ -170,10 +170,19 @@ func (r *rangeManager) planTargets(image *placementImage, group string, descript
 			}
 		}
 	}
+	resets := map[rangeMetricKey]client.ID{}
 	required := make([]bool, len(shapes))
 	for i, shape := range shapes {
 		_, blocked := needs[rangeMetricKey{shape.bucket, shape.start, shape.bits}]
-		required[i] = blocked || r.placementRequired(byBucket[shape.bucket], current[i], shape.copies, eligibleVolumes[shape.bucket], pressured)
+		key := rangeMetricKey{shape.bucket, shape.start, shape.bits}
+		reset := remote[key].reset
+		if reset == (client.ID{}) {
+			reset = r.lostRAM(shape, current[i])
+		}
+		if reset != (client.ID{}) {
+			resets[key] = reset
+		}
+		required[i] = reset != (client.ID{}) || blocked || r.placementRequired(byBucket[shape.bucket], current[i], shape.copies, eligibleVolumes[shape.bucket], pressured)
 	}
 	mixed := placementTargetSeed(group, result.membership, shapes, current, byBucket)
 	families := planCOWComponents(shapes, current, required, widths)
@@ -415,9 +424,6 @@ func (r *rangeManager) planTargets(image *placementImage, group string, descript
 			target := placementTarget{}
 			for _, option := range ids {
 				destination := destinations[options[option].Volume]
-				if len(target.locations) == 0 && volume.Class(destination.volume.Class) == volume.RAM {
-					target.runtime = destination.boot
-				}
 				target.locations = append(target.locations, client.Location{Node: destination.node, Volume: destination.volume.ID})
 				input.CopyBudget = input.CopyBudget.add(placementAmount{lo: options[option].Move})
 				input.NetworkBudget = input.NetworkBudget.add(placementAmount{lo: input.Network[option]})
@@ -458,9 +464,6 @@ func (r *rangeManager) planTargets(image *placementImage, group string, descript
 			target := placementTarget{shape: shape, description: byBucket[shape.bucket]}
 			for _, option := range solution.Assignments[i] {
 				destination := destinations[options[option].Volume]
-				if len(target.locations) == 0 && volume.Class(destination.volume.Class) == volume.RAM {
-					target.runtime = destination.boot
-				}
 				target.locations = append(target.locations, client.Location{Node: destination.node, Volume: destination.volume.ID, Class: destination.volume.Class, Role: 1})
 			}
 			if len(target.locations) != 0 {
@@ -468,6 +471,20 @@ func (r *rangeManager) planTargets(image *placementImage, group string, descript
 			}
 			for _, member := range families[i] {
 				target.shape, target.description = member, byBucket[member.bucket]
+				if len(target.locations) > 0 && target.locations[0].Class == uint8(volume.RAM) {
+					old, known := image.lookup(member.bucket, member.start)
+					if known {
+						target.runtime = old.Runtime
+						if era := resets[rangeMetricKey{member.bucket, member.start, member.bits}]; era != (client.ID{}) {
+							if !placementTargetSatisfied(target, old) {
+								return nil
+							}
+							target.runtime = era
+						}
+					} else {
+						target.runtime = ramIdentity(destinations[options[solution.Assignments[i][0]].Volume].boot, member.bucket)
+					}
+				}
 				result.targets = append(result.targets, target)
 			}
 		}

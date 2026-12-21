@@ -2,12 +2,22 @@
 package server
 
 import (
+	"crypto/sha256"
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
 )
 
+// Namespaces start distinct RAM eras even on the same host. A successful
+// relocation retains the entire era via the target journal below.
+func ramIdentity(boot, bucket client.ID) client.ID {
+	var data [32]byte
+	copy(data[:], boot[:])
+	copy(data[16:], bucket[:])
+	digest := sha256.Sum256(data[:])
+	return client.ID(digest[:16])
+}
 func (r *rangeManager) ramAvailable(bucket volume.ID, object volume.ObjectID, entry client.RangeEntry) bool {
-	if entry.Runtime == r.server.boot {
+	if entry.Runtime == ramIdentity(r.server.boot, client.ID(bucket)) {
 		return true
 	}
 	r.mu.Lock()
@@ -18,7 +28,7 @@ func (r *rangeManager) ramAvailable(bucket volume.ID, object volume.ObjectID, en
 // The caller may own an object/identity guard. Never turn manager contention
 // into a missing RAM era, or wait for a control journal's colliding stripe.
 func (r *rangeManager) tryRAMAvailable(bucket volume.ID, object volume.ObjectID, entry client.RangeEntry) (bool, error) {
-	if entry.Runtime == r.server.boot {
+	if entry.Runtime == ramIdentity(r.server.boot, client.ID(bucket)) {
 		return true, nil
 	}
 	if !r.mu.TryLock() {
@@ -28,7 +38,7 @@ func (r *rangeManager) tryRAMAvailable(bucket volume.ID, object volume.ObjectID,
 	return r.ramAvailableLocked(bucket, object, entry), nil
 }
 func (r *rangeManager) ramAvailableLocked(bucket volume.ID, object volume.ObjectID, entry client.RangeEntry) bool {
-	if entry.Runtime == r.server.boot {
+	if entry.Runtime == ramIdentity(r.server.boot, client.ID(bucket)) {
 		return true
 	}
 	for _, txn := range r.txns {
@@ -128,4 +138,11 @@ func (r *rangeManager) clearRAMStagingLocked(store *volume.Volume, p rangePlan) 
 		cursor = &next
 	}
 	return nil
+}
+
+func (r *rangeManager) lostRAM(x placementShape, entry client.RangeEntry) client.ID {
+	if entry.State == 0 && entry.Runtime != (client.ID{}) && len(entry.Locations) == 1 && entry.Locations[0].Node == r.node && !r.ramAvailable(volume.ID(x.bucket), volume.ObjectID(x.start), entry) {
+		return ramIdentity(r.server.boot, x.bucket)
+	}
+	return client.ID{}
 }

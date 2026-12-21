@@ -193,12 +193,12 @@ func (c *clusterController) applyRecoveredRanges(patches []client.MapPatch, reco
 							next.State = 5
 							if p.ram() {
 								if p.Target == c.coordinator.ledger.node {
-									next.Runtime = c.server.boot
+									next.Runtime = ramIdentity(c.server.boot, p.Before.Bucket)
 								} else {
 									c.server.peerStatsMu.RLock()
 									observation := c.server.peerStats[p.Target]
 									if observation != nil && observation.snapshot != nil {
-										next.Runtime = observation.snapshot.BootID
+										next.Runtime = ramIdentity(observation.snapshot.BootID, p.Before.Bucket)
 									}
 									c.server.peerStatsMu.RUnlock()
 								}

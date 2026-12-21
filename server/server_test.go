@@ -34,6 +34,9 @@ func testBootstrapPublicKey() string {
 }
 func openTransportTestNode(opts Options) (*Server, error) {
 	opts.transportOnly = true
+	return openTestNode(opts)
+}
+func openTestNode(opts Options) (*Server, error) {
 	if opts.values == nil {
 		opts.values = make(map[string]string)
 	}
@@ -44,24 +47,33 @@ func openTransportTestNode(opts Options) (*Server, error) {
 	if err == nil {
 		// Tests retain this local input for existing client fixtures. Production
 		// configuration neither parses nor stores the password.
+		s.mu.Lock()
 		s.cfg.Auth.BootstrapAdmin.Password = "test-bootstrap-password"
+		s.mu.Unlock()
 	}
 	return s, err
 }
 
 func testServer(t *testing.T) *Server {
 	t.Helper()
-	_, public, e := client.DeriveCredential("test-bootstrap-password", [16]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16})
+	return newTestServer(t, true)
+}
+
+func storageTestServer(t *testing.T) *Server {
+	t.Helper()
+	return newTestServer(t, false)
+}
+
+func newTestServer(t *testing.T, transport bool) *Server {
+	t.Helper()
+	opts := Options{ConfigPath: filepath.Join(t.TempDir(), "node.yaml"), transportOnly: transport}
+	if transport {
+		opts.values = map[string]string{"system-volume-bytes": "262144"}
+	}
+	s, e := openTestNode(opts)
 	if e != nil {
 		t.Fatal(e)
 	}
-	s, e := openTransportTestNode(Options{ConfigPath: filepath.Join(t.TempDir(), "node.yaml"), values: map[string]string{"system-volume-bytes": "262144", "bootstrap-public-key": public}})
-	if e != nil {
-		t.Fatal(e)
-	}
-	s.mu.Lock()
-	s.cfg.Auth.BootstrapAdmin.Password = "test-bootstrap-password"
-	s.mu.Unlock()
 	t.Cleanup(func() { s.Close() })
 	return s
 }

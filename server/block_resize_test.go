@@ -14,7 +14,7 @@ import (
 )
 
 func TestNativeBlockResizePersistsAcrossReopen(t *testing.T) {
-	s := testServer(t)
+	s := storageTestServer(t)
 	addTestVolume(t, s, "block-grow", "hdd", 16<<20)
 	b, _ := createProtocolBucket(t, s, "block-grow")
 	host := httptest.NewServer(s.Handler())

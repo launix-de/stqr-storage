@@ -208,7 +208,7 @@ func (c *clusterController) plannedPatches(ctx context.Context, m client.Members
 					return nil, errControlConflict
 				}
 			}
-			if !validCopies(t.description.Policy, m, view.groupImage, row) {
+			if !validCopies(t.description.Policy, m, policies, row) {
 				return nil, fail(503, "unsatisfied placement constraints")
 			}
 			for _, peer := range t.description.ClonePeers {
@@ -220,6 +220,32 @@ func (c *clusterController) plannedPatches(ctx context.Context, m client.Members
 				row.OwnerEpoch = max(row.OwnerEpoch, old.OwnerEpoch)
 			}
 			rows[id] = append(rows[id], row)
+		}
+	}
+	// A confirmed loss of the sole RAM copy starts an empty era in the
+	// ordered catalog commit. No payload or dedupe state can be migrated.
+	if intent.plan != nil {
+		for _, t := range intent.plan.targets {
+			if t.runtime == (client.ID{}) {
+				continue
+			}
+			id := t.shape.bucket
+			if _, known := cur.bounds[id]; !known {
+				continue
+			}
+			i := cur.position(id, t.shape.start) - cur.bounds[id][0]
+			if i < 0 || i >= len(rows[id]) {
+				return nil, errControlConflict
+			}
+			old := &rows[id][i]
+			if old.Runtime == t.runtime {
+				continue
+			}
+			if old.Start != t.shape.start || old.PrefixBits != t.shape.bits || len(old.Locations) != 1 || old.State != 0 || old.OwnerEpoch == ^uint64(0) || !placementTargetSatisfied(t, *old) {
+				return nil, errControlConflict
+			}
+			old.Runtime = t.runtime
+			old.OwnerEpoch++
 		}
 	}
 	if cur != s.placement.Load() || view != s.currentSystem.Load() {
