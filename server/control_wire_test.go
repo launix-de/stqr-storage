@@ -2,6 +2,8 @@
 package server
 
 import (
+	"bytes"
+	"encoding/json"
 	"testing"
 
 	"github.com/launix-de/stqr-storage/client"
@@ -135,12 +137,29 @@ func TestControlRejectsRetiredClaims(t *testing.T) {
 			t.Fatal("accepted retired schema", ids)
 		}
 	}
-	for _, raw := range []string{`{"FrozenBuckets":[]}`, `{"FrozenBuckets":[[9]]}`} {
-		if err := decodeControlRecord([]byte(raw), &controlClaim{}); err == nil {
-			t.Fatal("accepted retired journal record")
+}
+
+func TestJournalDiscardsRetiredBucketLists(t *testing.T) {
+	want := controlJoinProposal().Claim
+	canonical, err := json.Marshal(want)
+	if err != nil || bytes.Contains(canonical, []byte("FrozenBuckets")) {
+		t.Fatal("obsolete field written", err)
+	}
+	for _, value := range []string{"null", "[]", "[[9]]", `["00112233445566778899aabbccddeeff"]`} {
+		raw := append([]byte(`{"FrozenBuckets":`+value+","), canonical[1:]...)
+		var got controlClaim
+		if err := decodeControlRecord(raw, &got); err != nil || !equalControlClaim(got, want) {
+			t.Fatal(value, err)
+		}
+		out, err := json.Marshal(got)
+		if err != nil || !bytes.Equal(out, canonical) {
+			t.Fatal("retired field survived replay", value, err)
 		}
 	}
-	if err := decodeControlRecord([]byte(`{"FrozenBuckets":null}`), &controlClaim{}); err != nil {
-		t.Fatal(err)
+	for _, raw := range []string{`{"Unknown":[]}`, `{"FrozenBuckets":true}`} {
+		if decodeControlRecord([]byte(raw), &controlClaim{}) == nil {
+			t.Fatal("invalid journal accepted", raw)
+		}
 	}
+
 }

@@ -53,9 +53,9 @@ type controlBase struct {
 
 type controlClaim struct {
 	GlobalBarrier bool `json:",omitempty"`
-	// Strict journal decoding accepts the null field written in prior
-	// ordinary claims. An array (even empty) is an unsupported record.
-	Reserved  *struct{}         `json:"FrozenBuckets,omitempty"`
+	// encoding/json discards surplus array elements. This zero-length
+	// field consumes old journal lists without retaining or emitting them.
+	Reserved  [0]client.ID      `json:"FrozenBuckets,omitempty"`
 	Placement []client.ID       `json:",omitempty"`
 	Exclusion *controlExclusion `json:",omitempty"`
 	Round     client.RoundID
@@ -283,9 +283,6 @@ func (l *controlLedger) validBase(base controlBase) bool {
 }
 
 func (l *controlLedger) checkClaimShape(c controlClaim) bool {
-	if c.Reserved != nil {
-		return false
-	}
 	if len(c.Required) > 10000 || !l.validBase(c.Base) || c.Base.Membership.Epoch == 0 || c.Round.Membership != c.Base.Membership.Epoch || c.Round.Generation != c.Base.Generation || c.Round.Attempt == 0 || !hasControlNode(membershipIDs(c.Base.Membership), c.Round.Initiator) || !hasControlNode(c.Required, l.node) {
 		return false
 	}
