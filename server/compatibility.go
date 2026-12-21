@@ -386,7 +386,7 @@ func currentOperationSemantics() map[string]operationSemantics {
 	result[fmt.Sprintf("%04x", client.StatsRatesGet)] = operationSemantics{Emit: 1, Min: 1, Max: 1}
 	result[fmt.Sprintf("%04x", client.ConnectionSync)] = operationSemantics{Emit: 1, Min: 1, Max: 1}
 	result[fmt.Sprintf("%04x", client.BucketFormatOpen)] = operationSemantics{Emit: 1, Min: 1, Max: 1}
-	for _, op := range []uint16{client.ObjectInvalidate, client.ObjectShare, client.ShareRelease} {
+	for _, op := range []uint16{client.ObjectInvalidate} {
 		result[fmt.Sprintf("%04x", op)] = operationSemantics{Emit: 1, Min: 1, Max: 1}
 	}
 	result[fmt.Sprintf("%04x", peerBucketFormat)] = operationSemantics{Emit: 1, Min: 1, Max: 1}

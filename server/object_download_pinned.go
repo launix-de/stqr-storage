@@ -30,52 +30,21 @@ func (ws *wsSession) pinnedWriteJob(ctx context.Context, run func() borrowedWrit
 	return result.err
 }
 
-func (ws *wsSession) pinnedControlFrame(ctx context.Context, message client.Message) error {
-	credit, ok := ws.reserveControlMemory(uint64(20 + len(message.Body)))
-	if !ok {
-		return fail(503, "download control memory is busy; retry")
-	}
-	defer credit.Release()
-	return ws.pinnedWriteJob(ctx, func() borrowedWriteResult {
-		if err := ctx.Err(); err != nil {
-			return borrowedWriteResult{err: err}
-		}
-		_ = ws.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-		err := ws.conn.WriteMessage(websocket.BinaryMessage, client.EncodeMessage(message))
-		if err != nil {
-			ws.close()
-		}
-		return borrowedWriteResult{sent: true, err: err}
-	})
-}
-
-func (ws *wsSession) sendPinnedObjectStream(ctx context.Context, id client.ID, read *bucketReadPin) error {
-	e := client.Encoder{}
-	e.ID(id)
-	e.U64(read.length)
-	e.Bool(false)
-	e.Bool(false)
-	if err := ws.pinnedControlFrame(ctx, client.Message{Kind: client.Push, Opcode: 13, ID: client.NewRequestID(), Body: e.B}); err != nil {
-		return err
-	}
-	for offset, part := uint64(0), uint64(0); offset < read.length; part++ {
+func (ws *wsSession) sendPinnedObjectStream(ctx context.Context, opcode uint16, id client.ID, read *bucketReadPin) error {
+	for offset := uint64(0); offset < read.length; {
 		count := min(read.length-offset, ws.downloadChunkSize())
-		e = client.Encoder{}
+		e := client.Encoder{}
 		e.ID(id)
-		e.U64(part)
+		e.U64(read.length)
 		e.U64(offset)
 		e.V(count)
-		header := client.EncodeMessage(client.Message{Kind: client.Push, Opcode: 5, ID: client.NewRequestID(), Body: e.B})
+		header := client.EncodeMessage(client.Message{Kind: client.Continuation, Opcode: opcode, ID: client.NewRequestID(), Body: e.B})
 		if err := ws.sendPinnedChunk(ctx, read, offset, count, header); err != nil {
 			return err
 		}
 		offset += count
 	}
-	e = client.Encoder{}
-	e.ID(id)
-	e.U64(read.length)
-	err := ws.pinnedControlFrame(ctx, client.Message{Kind: client.Push, Opcode: 6, ID: client.NewRequestID(), Body: e.B})
-	return err
+	return nil
 }
 
 func (ws *wsSession) sendPinnedChunk(ctx context.Context, read *bucketReadPin, offset, count uint64, header []byte) error {

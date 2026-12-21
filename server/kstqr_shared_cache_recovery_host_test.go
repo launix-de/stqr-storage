@@ -42,7 +42,7 @@ func TestKernelSharedCacheRecoveryHost(t *testing.T) {
 		t.Fatal("missing precise recovery/loss guards for negative controls")
 	}
 
-	for _, name := range []string{"plain", "sanitized", "old-unavailable-gate-negative", "old-loss-handler-negative", "invalid-ready-resurrection-negative", "old-root-victim-negative", "old-entry-cap-negative"} {
+	for _, name := range []string{"plain", "sanitized", "old-unavailable-gate-negative", "old-loss-handler-negative", "ignored-invalidation-negative", "old-root-victim-negative", "old-entry-cap-negative"} {
 		sanitize := name == "sanitized"
 		actual := prefix + update + copyEntry + get
 		if name == "old-unavailable-gate-negative" {
@@ -51,13 +51,12 @@ func TestKernelSharedCacheRecoveryHost(t *testing.T) {
 		if name == "old-loss-handler-negative" {
 			actual = prefix + strings.Replace(update, "e->early = true;", "/* Old NULL handler did not reject an in-flight ACK. */", 1) + copyEntry + get
 		}
-		if name == "invalid-ready-resurrection-negative" {
-			guard := "if (e->valid && u->cursor"
+		if name == "ignored-invalidation-negative" {
+			guard := "discard_data(c, e);\n\t\tks_queue_invalidation"
 			if !strings.Contains(update, guard) {
-				t.Fatal("missing ready-update validity guard")
+				t.Fatal("missing invalidation guard")
 			}
-			// Deliberate single-guard mutation, not a historical source claim.
-			actual = prefix + strings.Replace(update, guard, "if (u->cursor", 1) + copyEntry + get
+			actual = prefix + strings.Replace(update, guard, "ks_queue_invalidation", 1) + copyEntry + get
 		}
 		if name == "old-entry-cap-negative" {
 			guard := "e = (sizeof(*e) > c->fs->cache_budget - c->bytes)"
@@ -103,8 +102,8 @@ func TestKernelSharedCacheRecoveryHost(t *testing.T) {
 				if name == "old-loss-handler-negative" {
 					want = "get(3)==-ENODATA"
 				}
-				if name == "invalid-ready-resurrection-negative" {
-					want = "!old->valid && old->raw==NULL"
+				if name == "ignored-invalidation-negative" {
+					want = "!held->valid && !held->raw"
 				}
 				if name == "old-root-victim-negative" {
 					want = "root && root->valid"

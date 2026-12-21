@@ -413,12 +413,6 @@ export class EncryptedClient {
   }
   async subscribe(oid,o={}) {return this._subscribe(oid,o,false)}
   async invalidate(oid,o={}) {return this._subscribe(oid,o,true)}
-  async share(oid,o={}) {
-    const raw=await this.raw.share(await this._id(oid),o);
-    const wrapped=new EncryptedSubscription(this,raw,oid,o);
-    try { await wrapped.initialize(); return wrapped; }
-    catch (error) { await raw.close(); throw error; }
-  }
   async _subscribe(oid,o,invalidate){
     const raw=await this.raw[invalidate?'invalidate':'subscribe'](await this._id(oid),{...o,ranged:false});
     const wrapped=new EncryptedSubscription(this,raw,oid,o);
@@ -458,12 +452,5 @@ class EncryptedSubscription {
     this.data=data;this.info={...this.info,length:BigInt(data.length)};
     return {value:{...update,data,newLength:BigInt(data.length),offset:0n,change:0},done:false};
   }
-  async replace(data) {
-    const copy=Uint8Array.from(data);
-    this.raw.replace(await this.client.codec.encryptObject(this.oid,copy));
-    this.data=copy;
-    this.info={...this.info,length:BigInt(copy.length)};
-  }
-  async release(){return this.close()}
   async close(){this.closed=true;return this.raw.close()}
 }

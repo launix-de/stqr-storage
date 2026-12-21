@@ -505,9 +505,6 @@ func (b *Bucket) Stat(ctx context.Context, p principal, id volume.ObjectID) (vol
 	if err != nil {
 		return volume.Info{}, err
 	}
-	if err = b.server.objectSubscriptions.recallShares(ctx, volume.Key{Bucket: b.ID(), Object: id}, false, false); err != nil {
-		return volume.Info{}, err
-	}
 	v, h, d, info, err := b.openSelectedReadPermission(ctx, p, id, permission)
 	if err == nil && v != nil {
 		info, err = h.Stat(volume.Key{Bucket: b.ID(), Object: id})

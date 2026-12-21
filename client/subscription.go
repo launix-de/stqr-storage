@@ -3,7 +3,6 @@ package client
 
 import (
 	"context"
-	"crypto/sha256"
 	"errors"
 	"runtime"
 	"sync"
@@ -20,7 +19,6 @@ var ErrSubscriptionInvalidated = errors.New("client: subscribed snapshot was inv
 // or owner movement is observed. Cached snapshots are not linearizable reads
 // across independent connections: an update may still be in flight.
 type Subscription struct {
-	preimage             [32]byte
 	retention            *subscriptionRetention
 	cacheContext         context.Context
 	mu                   sync.RWMutex
@@ -31,8 +29,6 @@ type Subscription struct {
 	id                   ID
 	source               *objectTransport
 	options              SubscribeOptions
-	share, exclusive     bool
-	grant                uint64
 	data                 []byte
 	info                 ObjectInfo
 	cursor               uint64
@@ -52,16 +48,16 @@ type subscriptionCleanup struct {
 }
 
 func (c *Client) Subscribe(ctx context.Context, id ObjectID, opt SubscribeOptions) (*Subscription, error) {
-	return c.subscribe(ctx, id, opt, ObjectSubscribe, false)
+	return c.subscribe(ctx, id, opt, ObjectSubscribe)
 }
 
 // Invalidate returns the same initial whole-object or ranged snapshot as
 // Subscribe. Its first later publication sends only a terminal invalidation.
 func (c *Client) Invalidate(ctx context.Context, id ObjectID, opt InvalidateOptions) (*Subscription, error) {
-	return c.subscribe(ctx, id, opt, ObjectInvalidate, false)
+	return c.subscribe(ctx, id, opt, ObjectInvalidate)
 }
 
-func (c *Client) subscribe(ctx context.Context, id ObjectID, opt SubscribeOptions, opcode uint16, write bool) (*Subscription, error) {
+func (c *Client) subscribe(ctx context.Context, id ObjectID, opt SubscribeOptions, opcode uint16) (*Subscription, error) {
 	key, encrypted := c.encryptedKey()
 	ctx = c.memoryContext(ctx)
 	if err := c.ready(ctx); err != nil {
@@ -77,7 +73,7 @@ func (c *Client) subscribe(ctx context.Context, id ObjectID, opt SubscribeOption
 	if pool := contextMemory(ctx); pool != nil {
 		cacheContext = WithMemoryBudget(cacheContext, pool)
 	}
-	sub := &Subscription{share: opcode == ObjectShare, exclusive: write, retention: &subscriptionRetention{}, cacheContext: cacheContext, client: c, encryptionKey: key, encrypted: encrypted, objectID: id, id: opt.ID, options: opt, changed: make(chan struct{}, 1)}
+	sub := &Subscription{retention: &subscriptionRetention{}, cacheContext: cacheContext, client: c, encryptionKey: key, encrypted: encrypted, objectID: id, id: opt.ID, options: opt, changed: make(chan struct{}, 1)}
 	c.subMu.Lock()
 	if c.subscriptions == nil {
 		c.subscriptions = map[ID]weak.Pointer[Subscription]{}
@@ -107,9 +103,6 @@ func (c *Client) subscribe(ctx context.Context, id ObjectID, opt SubscribeOption
 	e.Bool(opt.Resume != nil)
 	if opt.Resume != nil {
 		e.U64(*opt.Resume)
-	}
-	if sub.share {
-		e.Bool(sub.exclusive)
 	}
 	r, err := c.do(ctx, opcode, e.B, ID{}, false, nil)
 	if err != nil {
@@ -145,7 +138,7 @@ func (c *Client) subscribe(ctx context.Context, id ObjectID, opt SubscribeOption
 					data = append([]byte(nil), data...)
 				}
 			}
-		} else if mode == 1 && r.transfer != nil && r.transfer.ended && r.transfer.length == total {
+		} else if mode == StreamBody && r.transfer != nil && r.transfer.ended && r.transfer.length == total {
 			if r.transfer.memory == nil {
 				err = ErrProtocol
 			} else {
@@ -160,9 +153,6 @@ func (c *Client) subscribe(ctx context.Context, id ObjectID, opt SubscribeOption
 	}
 	if err == nil {
 		err = c.acceptObjectInfo(info)
-	}
-	if err == nil && sub.exclusive {
-		sub.preimage = sha256.Sum256(data)
 	}
 	if err == nil && encrypted {
 		var cleartext []byte
@@ -190,7 +180,6 @@ func (c *Client) subscribe(ctx context.Context, id ObjectID, opt SubscribeOption
 	dataCredit = nil
 	sub.info = info
 	sub.cursor = cursor
-	sub.grant = cursor
 	sub.ready = true
 	sub.valid = sub.err == nil
 	if !sub.valid {
@@ -290,9 +279,6 @@ func (s *Subscription) applyLocked(u ObjectUpdate) {
 		s.err = ErrSubscriptionInvalidated
 		s.data = nil
 		return
-	}
-	if s.share && u.Change == UpdateResyncRequired && u.Cursor == s.cursor+1 {
-		s.cursor = u.Cursor
 	}
 	if u.Change == UpdateResyncRequired || u.Part != 0 || u.Parts != 1 || u.Cursor != s.cursor+1 {
 		s.valid = false
@@ -396,7 +382,7 @@ func (s *Subscription) receive(t *objectTransport, u ObjectUpdate) {
 }
 func (s *Subscription) ack() {
 	s.mu.RLock()
-	t, cursor, valid := s.source, s.cursor, s.valid || (s.share && !s.exclusive && s.cursor > s.grant)
+	t, cursor, valid := s.source, s.cursor, s.valid
 	s.mu.RUnlock()
 	if t == nil || !valid {
 		return
@@ -531,7 +517,7 @@ func (c *Client) receiveSubscription(t *objectTransport, m Message) error {
 	if bound, known := c.subscriptionSources[u.Subscription]; known && bound != t {
 		sub = nil // includes a present nil terminal binding
 	} else if registered {
-		if (u.Change == UpdateResyncRequired || u.Change == UpdateInvalidated) && (sub == nil || !sub.share) {
+		if u.Change == UpdateResyncRequired || u.Change == UpdateInvalidated {
 			// The server has already removed this listener. Keep a nil marker
 			// until Close/GC removes the weak entry, so optional cleanup cannot
 			// flood a live connection with redundant UNSUBSCRIBE messages.

@@ -176,7 +176,7 @@ func (p *wireObjectPeer) serve(w http.ResponseWriter, r *http.Request) {
 			p.t.Error(e)
 			return
 		}
-		if m.Opcode == ObjectAccepted {
+		if m.Kind != Continuation && m.Opcode == ObjectAccepted {
 			if len(m.Body) < 82 {
 				p.t.Error("short accepted header")
 				return
@@ -185,7 +185,7 @@ func (p *wireObjectPeer) serve(w http.ResponseWriter, r *http.Request) {
 			p.acceptedHeaders.Add(1)
 			m.Opcode = uint16(m.Body[80]) | uint16(m.Body[81])<<8
 			m.Body = append(append([]byte(nil), m.Body[:80]...), m.Body[82:]...)
-		} else if m.Opcode >= objectPut && m.Opcode <= objectAppend {
+		} else if m.Kind != Continuation && m.Opcode >= objectPut && m.Opcode <= objectAppend {
 			p.nativeHeaders.Add(1)
 		}
 		d := Decoder{B: m.Body}
@@ -224,15 +224,15 @@ func (p *wireObjectPeer) serve(w http.ResponseWriter, r *http.Request) {
 			p.cancels.Add(1)
 			continue
 		}
-		if m.Opcode == 5 || m.Opcode == 6 {
+		if m.Kind == Continuation {
 			operation := d.ID()
 			stage := uploads[operation]
 			if stage == nil {
 				p.t.Error("chunk without request")
 				return
 			}
-			if m.Opcode == 5 {
-				if d.U64() != stage.part || d.U64() != uint64(stage.bytes.Len()) {
+			{
+				if d.U64() != stage.expected || d.U64() != uint64(stage.bytes.Len()) {
 					p.t.Error("chunk index/offset")
 					return
 				}
@@ -242,9 +242,10 @@ func (p *wireObjectPeer) serve(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 				stage.bytes.Write(part)
-				stage.part++
-			} else {
-				length := d.U64()
+				if uint64(stage.bytes.Len()) < stage.expected {
+					continue
+				}
+				length := stage.expected
 				if d.Done() != nil || length != stage.expected || uint64(stage.bytes.Len()) != length {
 					p.t.Error("upload length")
 					return
@@ -289,7 +290,7 @@ func (p *wireObjectPeer) serve(w http.ResponseWriter, r *http.Request) {
 				p.t.Error(d.Done())
 				return
 			}
-			if mode == 1 {
+			if mode == StreamBody {
 				if len(data) != 0 {
 					p.t.Error("stream mode with inline payload")
 					return
@@ -350,33 +351,23 @@ func (p *wireObjectPeer) serve(w http.ResponseWriter, r *http.Request) {
 			payload := data[off : off+length]
 			p.readBytes.Add(length)
 			if len(payload) > transferChunk {
-				begin := Encoder{}
-				begin.ID(m.ID)
-				begin.U64(uint64(len(payload)))
-				begin.Bool(false)
-				begin.Bool(false)
-				c.WriteMessage(websocket.BinaryMessage, EncodeMessage(Message{Kind: Push, Opcode: 13, ID: NewRequestID(), Body: begin.B}))
-				if p.stallRead.CompareAndSwap(true, false) {
-					<-p.readGate
-				}
 				var part uint64
 				for at := 0; at < len(payload); at += transferChunk {
 					chunk := Encoder{}
 					chunk.ID(m.ID)
-					chunk.U64(part)
+					chunk.U64(uint64(len(payload)))
 					chunk.U64(uint64(at))
 					chunk.Blob(payload[at:min(at+transferChunk, len(payload))])
-					c.WriteMessage(websocket.BinaryMessage, EncodeMessage(Message{Kind: Push, Opcode: 5, ID: NewRequestID(), Body: chunk.B}))
+					if part > 0 && p.corruptRead.CompareAndSwap(true, false) {
+						chunk.B[16] ^= 1
+					}
+					c.WriteMessage(websocket.BinaryMessage, EncodeMessage(Message{Kind: Continuation, Opcode: m.Opcode, ID: NewRequestID(), Body: chunk.B}))
+					if p.stallRead.CompareAndSwap(true, false) {
+						<-p.readGate
+					}
 					part++
 				}
-				end := Encoder{}
-				end.ID(m.ID)
-				end.U64(uint64(len(payload)))
-				if p.corruptRead.CompareAndSwap(true, false) {
-					end.B[len(end.B)-1] ^= 1
-				}
-				c.WriteMessage(websocket.BinaryMessage, EncodeMessage(Message{Kind: Push, Opcode: 6, ID: NewRequestID(), Body: end.B}))
-				result.U8(1)
+				result.U8(StreamBody)
 				result.U64(uint64(len(payload)))
 				result.Blob(nil)
 			} else {

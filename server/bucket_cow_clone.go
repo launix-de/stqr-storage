@@ -130,18 +130,6 @@ func (s *Server) cloneCow(ctx context.Context, m client.Message, p principal) ([
 	if err := s.requireDirectedCOWCompatibility(ctx); err != nil {
 		return nil, err
 	}
-	// Replaying a completed operation must leave later writers alone.
-	s.opMu.Lock()
-	_, prior, checkErr := s.bucketReceipt(p, m)
-	s.opMu.Unlock()
-	if checkErr != nil {
-		return nil, checkErr
-	}
-	if prior == nil && s.shareExclusiveAllowed() {
-		if err := s.objectSubscriptions.recallCloneWriters(ctx, source); err != nil {
-			return nil, err
-		}
-	}
 	result := client.Encoder{}
 	result.U64(0) // number of objects physically copied up front
 	build := func(target *Server) error {

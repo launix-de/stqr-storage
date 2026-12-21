@@ -58,15 +58,15 @@ func TestStreamingPutFinishesWithMapRedirectAfterHandoff(t *testing.T) {
 	e.Bool(false)
 	e.Bool(false)
 	e.Bool(false)
-	encodeObjectTransfer(&e, 1, uint64(len(payload)), nil)
+	encodeObjectTransfer(&e, client.StreamBody, uint64(len(payload)), nil)
 	write(client.Message{Kind: client.Request, Opcode: 0x0102, ID: request, Body: e.B})
 	chunk := func(part uint64) {
 		e := client.Encoder{}
 		e.ID(request)
-		e.U64(part)
+		e.U64(uint64(len(payload)))
 		e.U64(part << 20)
 		e.Blob(payload[part<<20 : (part+1)<<20])
-		write(client.Message{Kind: client.FireAndForget, Opcode: 5, ID: client.NewRequestID(), Body: e.B})
+		write(client.Message{Kind: client.Continuation, Opcode: 0x102, ID: client.NewRequestID(), Body: e.B})
 	}
 	chunk(0)
 	// The PING barrier uses the same ordered receive queue. Its reply proves
@@ -94,10 +94,6 @@ func TestStreamingPutFinishesWithMapRedirectAfterHandoff(t *testing.T) {
 		t.Fatal(err)
 	}
 	chunk(1)
-	end := client.Encoder{}
-	end.ID(request)
-	end.U64(uint64(len(payload)))
-	write(client.Message{Kind: client.FireAndForget, Opcode: 6, ID: client.NewRequestID(), Body: end.B})
 	reply := read()
 	d := client.Decoder{B: reply.Body}
 	status, headers := d.V(), d.Blob()

@@ -12,8 +12,8 @@ import (
 func TestMutableFilesystemConcurrentSubscribedMounts(t *testing.T) {
 	runConcurrentMounts(t, client.NewSubscriptionStore)
 }
-func TestShareConcurrentMounts(t *testing.T) {
-	runConcurrentMounts(t, client.NewShareStore)
+func TestInvalidationConcurrentMounts(t *testing.T) {
+	runConcurrentMounts(t, client.NewInvalidationStore)
 }
 func runConcurrentMounts(t *testing.T, store func(*client.Client, uint64) *client.SubscriptionStore) {
 	_, a, b, ctx := subscriptionClients(t)

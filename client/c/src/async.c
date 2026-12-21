@@ -381,7 +381,7 @@ static int async_submit_scoped(stqr_client *c,unsigned op,struct buf *body,stqr_
                         stqr_u64 off,stqr_u64 len,stqr_completion cb,void *arg,stqr_transport_scope *scope) {
     struct sq_async *p;unsigned h;int err;
     if(encrypted_object_wire_forbidden(c,op))return -EOPNOTSUPP;
-    if(c&&c->retiring){int failed=0;err=drain_retirements(c,&failed);if(err&&(failed||op==0x110||op==0x124||op==0x123))return err;}
+    if(c&&c->retiring){int failed=0;err=drain_retirements(c,&failed);if(err&&(failed||op==0x110||op==0x123))return err;}
     if(!c || !c->socket || body->err)return body->err?body->err:-ENOTCONN;
     if(!cb && !fire)return -EINVAL;
     if(zero(id.bytes,16)) {err=stqr_request_id(&id);if(err)return err;}
@@ -436,12 +436,12 @@ static int async_decode_get(stqr_client *c,struct sq_async *p,struct buf *r,void
         if(readnum(r,8)!=p->offset)r->err=-EPROTO;
         range=readnum(r,8);
         if(readnum(r,8)!=info->length||range>p->length||p->offset>info->length||range>info->length-p->offset)r->err=-EPROTO;
-    } else if((p->op==0x110||p->op==0x124||p->op==0x123)&&p->ranged) {
+    } else if((p->op==0x110||p->op==0x123)&&p->ranged) {
         if(p->offset>info->length)return -EPROTO;
         range=p->length<info->length-p->offset?p->length:info->length-p->offset;
     }
     mode=(unsigned)readnum(r,1);total=readnum(r,8);in=readblob(r,&n);
-    if(done(r)||mode>1||total!=((p->op==0x101||((p->op==0x110||p->op==0x124||p->op==0x123)&&p->ranged))?range:info->length)||total>STQR_BUFFER_LIMIT)return -EPROTO;
+    if(done(r)||(mode!=0&&mode!=2)||total!=((p->op==0x101||((p->op==0x110||p->op==0x123)&&p->ranged))?range:info->length)||total>STQR_BUFFER_LIMIT)return -EPROTO;
     if(!mode) {
         if(p->stream.started||n!=total)return -EPROTO;
         put(&p->stream.data,in,n);if(p->stream.data.err)return p->stream.data.err;
@@ -567,10 +567,13 @@ static int async_retry_progress(stqr_client *c) {
 }
 static int async_dispatch(stqr_client *c,unsigned kind,unsigned op,const stqr_u8 *id,struct buf *m) {
     struct sq_async *p;int err,status=0;stqr_info info={0};void *data=NULL;size_t n=0;
-    if(kind==3&&(op==5||op==6||op==13)) {
-        const stqr_u8 *parent=take(m,16);p=async_find(c,parent);
+    if(kind==4) {
+        const stqr_u8 *parent=take(m,16);
+        if(!parent)return -EPROTO;
+        p=async_find(c,parent);
         if(!p)return 0;
-        err=stream_push(&p->stream,op,m);return err?err:1;
+        if(op!=p->wire_op)return -EPROTO;
+        err=receive_body(&p->stream,m);return err?err:1;
     }
     if(kind!=2 || !(p=async_find(c,id)))return 0;
     if(op!=p->wire_op)return -EPROTO;
@@ -600,7 +603,7 @@ static int async_dispatch(stqr_client *c,unsigned kind,unsigned op,const stqr_u8
         }
         err=-ETIMEDOUT;
     }
-    if(!err&&(p->op==0x110||p->op==0x124||p->op==0x123)) {
+    if(!err&&(p->op==0x110||p->op==0x123)) {
         const stqr_u8 *sid=take(m,16);stqr_u64 cursor=readnum(m,8);
         if(!sid||memcmp(sid,p->subscription.bytes,16)||!cursor)err=-EPROTO;
         if(!err)err=async_decode_get(c,p,m,&data,&n,&info);
@@ -662,7 +665,7 @@ static int async_dispatch(stqr_client *c,unsigned kind,unsigned op,const stqr_u8
     }
     if(p->op==0x123&&err){struct sq_binding **at=binding_slot(c,p->subscription);if(*at&&(*at)->pending&&(*at)->invalidate)unlink_binding(c,at);sq_free(data);data=NULL;n=0;}
     if(!err&&p->mutation)unknown_note_success(c,p);
-    async_finish(c,p,err,status,data,n,(p->op==0x100||p->op==0x101||p->op==0x107||p->op==0x108||p->op==0x110||p->op==0x124||p->op==0x123||p->op==0x102||p->op==0x103||p->op==0x104||p->op==0x105)?&info:NULL);
+    async_finish(c,p,err,status,data,n,(p->op==0x100||p->op==0x101||p->op==0x107||p->op==0x108||p->op==0x110||p->op==0x123||p->op==0x102||p->op==0x103||p->op==0x104||p->op==0x105)?&info:NULL);
     return 1;
 }
 int stqr_delete_async(stqr_client *c,stqr_object_id id,const stqr_options *o,stqr_completion cb,void *arg) {
@@ -693,7 +696,7 @@ struct sq_encrypted_read {
     void *arg;
 };
 static void encrypted_read_done(void *,int,int,void *,size_t,const stqr_info *);
-static int subscribe_async(stqr_client *c,stqr_object_id id,stqr_id sid,stqr_u64 *cursor,stqr_completion cb,void *arg,unsigned op) {
+int stqr_subscribe_async(stqr_client *c,stqr_object_id id,stqr_id sid,stqr_u64 *cursor,stqr_completion cb,void *arg) {
     struct buf b={0};stqr_id rid;struct sq_async *p;int err;
     if(!c||!cursor||!cb||zero(sid.bytes,16))return -EINVAL;
     if(c->encrypted&&!c->crypto_internal){
@@ -701,7 +704,7 @@ static int subscribe_async(stqr_client *c,stqr_object_id id,stqr_id sid,stqr_u64
         job->client=c;job->id=id;job->offset=0;job->length=0;
         job->ranged=0;job->metadata_only=0;job->complete=cb;job->arg=arg;
         c->crypto_internal=1;
-        err=subscribe_async(c,id,sid,cursor,encrypted_read_done,job,op);
+        err=stqr_subscribe_async(c,id,sid,cursor,encrypted_read_done,job);
         c->crypto_internal=0;
         if(err)sq_free(job);
         return err;
@@ -711,17 +714,9 @@ static int subscribe_async(stqr_client *c,stqr_object_id id,stqr_id sid,stqr_u64
     err=stqr_request_id(&rid);if(err)return err;
     reference(c,&b,id);put(&b,sid.bytes,16);number(&b,0,1);
     number(&b,0,8);number(&b,0,8);number(&b,0,1);
-    if(op==0x124)number(&b,0,1);
-    err=async_submit(c,op,&b,rid,id,0,0,0,0,cb,arg);drop(&b);
+    err=async_submit(c,0x110,&b,rid,id,0,0,0,0,cb,arg);drop(&b);
     if(!err){p=async_find(c,rid.bytes);p->subscription=sid;p->cursor=cursor;}
     return err;
-}
-int stqr_subscribe_async(stqr_client *c,stqr_object_id id,stqr_id sid,stqr_u64 *cursor,stqr_completion cb,void *arg) {
-    return subscribe_async(c,id,sid,cursor,cb,arg,0x110);
-}
-int stqr_share_read_async(stqr_client *c,stqr_object_id id,stqr_id sid,stqr_u64 *cursor,stqr_completion cb,void *arg) {
-    if(!c||!(c->capabilities&STQR_CAP_SHARE))return -EOPNOTSUPP;
-    return subscribe_async(c,id,sid,cursor,cb,arg,0x124);
 }
 int stqr_invalidate_async(stqr_client *c,stqr_object_id id,stqr_id sid,int ranged,
                           stqr_u64 offset,stqr_u64 length,const stqr_u64 *resume,

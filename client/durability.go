@@ -75,17 +75,6 @@ func (c *Client) Sync(ctx context.Context) error {
 	if c == nil {
 		return ErrClosed
 	}
-	c.mu.Lock()
-	var active []*ShareHandle
-	for h := range c.shares {
-		active = append(active, h)
-	}
-	c.mu.Unlock()
-	for _, h := range active {
-		if err := h.Release(ctx); err != nil {
-			return err
-		}
-	}
 	return c.syncExcept(ctx, nil)
 }
 func (c *Client) syncExcept(ctx context.Context, except *objectTransport) error {

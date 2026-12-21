@@ -147,7 +147,7 @@ func TestUploadFrameBudgetIncludesWaitingCallbacks(t *testing.T) {
 	ws.admitConnectionMessage(work) // Keep headerReady blocked for every frame.
 	e := client.Encoder{}
 	e.ID(work.ID)
-	frame := client.Message{Opcode: 5, Body: e.B}
+	frame := client.Message{Kind: client.Continuation, Opcode: work.Opcode, Body: e.B}
 	stopped := make(chan struct{})
 	go func() { ws.requestLoop(); close(stopped) }()
 	for i := 0; i < maxPendingUploadFrames; i++ {

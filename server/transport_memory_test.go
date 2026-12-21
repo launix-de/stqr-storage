@@ -276,7 +276,7 @@ func TestTransportMemoryReceiverUploadOrderPrecedesDispatch(t *testing.T) {
 	if !ws.admitConnectionMessage(header) {
 		t.Fatal("header")
 	}
-	a, b := connectionTestMessage(5, client.FireAndForget), connectionTestMessage(5, client.FireAndForget)
+	a, b := connectionTestMessage(header.Opcode, client.Continuation), connectionTestMessage(header.Opcode, client.Continuation)
 	ws.markUploadFrame(a, header.ID)
 	ws.markUploadFrame(b, header.ID)
 	beforeB, finishB := ws.takeUploadFrame(b, header.ID)

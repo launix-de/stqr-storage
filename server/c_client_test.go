@@ -625,7 +625,7 @@ func TestCClient(t *testing.T) {
 					// Consume and verify the complete streamed body before
 					// rejecting it. A retry must replay the exact payload and ID.
 					if mode == "transient-stream" {
-						var offset, part uint64
+						var offset uint64
 						for {
 							_, raw, err = c.ReadMessage()
 							if err != nil {
@@ -642,21 +642,16 @@ func TestCClient(t *testing.T) {
 								t.Error("upload retry changed parent ID")
 								return
 							}
-							if frame.Opcode == 0x0005 {
-								sequence, at, data := d.U64(), d.U64(), d.Blob()
-								if d.Done() != nil || sequence != part || at != offset || len(data) == 0 {
-									t.Error("invalid replayed chunk")
+							if frame.Kind == client.Continuation && frame.Opcode == m.Opcode {
+								size, at, data := d.U64(), d.U64(), d.Blob()
+								if d.Done() != nil || size != (2<<20)+17 || at != offset || len(data) == 0 || uint64(len(data)) > size-offset {
+									t.Error("invalid replayed body")
 									return
 								}
 								offset += uint64(len(data))
-								part++
-							} else if frame.Opcode == 0x0006 {
-								size := d.U64()
-								if d.Done() != nil || size != offset || size != (2<<20)+17 {
-									t.Error("upload retry lost or changed payload")
-									return
+								if offset == size {
+									break
 								}
-								break
 							} else {
 								t.Error("unexpected upload frame", frame.Opcode)
 								return

@@ -596,7 +596,7 @@ func TestBucketStreamingLengthFailureDoesNotCommit(t *testing.T) {
 	body.Bool(false)
 	body.Bool(false)
 	body.Bool(false)
-	body.U8(1)
+	body.U8(client.StreamBody)
 	body.U64(3)
 	body.Blob(nil)
 	// A rejected transfer may immediately reuse its ID. Its context and
@@ -607,14 +607,10 @@ func TestBucketStreamingLengthFailureDoesNotCommit(t *testing.T) {
 		}
 		chunk := client.Encoder{}
 		chunk.ID(id)
-		chunk.U64(0)
+		chunk.U64(4)
 		chunk.U64(0)
 		chunk.Blob([]byte("xyz"))
-		conn.WriteMessage(websocket.BinaryMessage, client.EncodeMessage(client.Message{Kind: client.FireAndForget, Opcode: 5, ID: client.NewRequestID(), Body: chunk.B}))
-		end := client.Encoder{}
-		end.ID(id)
-		end.U64(4)
-		conn.WriteMessage(websocket.BinaryMessage, client.EncodeMessage(client.Message{Kind: client.FireAndForget, Opcode: 6, ID: client.NewRequestID(), Body: end.B}))
+		conn.WriteMessage(websocket.BinaryMessage, client.EncodeMessage(client.Message{Kind: client.Continuation, Opcode: 0x102, ID: client.NewRequestID(), Body: chunk.B}))
 		conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 		_, replyBytes, err := conn.ReadMessage()
 		if err != nil {

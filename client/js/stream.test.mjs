@@ -59,24 +59,20 @@ async function stream(t, data, {
     reject() {}
   };
   t.pending.set(ID, p);
-  let begin = new Writer().id(ID).u64(data.length);
-  begin.bool(false).bool(false);
-  await t.stream(13, begin.bytes());
-  if (data.length) await t.stream(5, new Writer().id(ID).u64(0).u64(0).blob(data).bytes());
-  const end = new Writer().id(ID).u64(data.length + Number(bad)).bytes();
-  await t.stream(6, truncated ? end.slice(0,-1) : end);
+  p.op = OP.GET;
+  const frame = new Writer().id(ID).u64(data.length).u64(Number(bad)).blob(data).bytes();
+  await t.stream(OP.GET, truncated ? frame.slice(0,-1) : frame);
   return p.stream;
 }
-for (const size of [0,7]) test(`buffered GET verifies END, size ${size}`, async () => {
+for (const size of [0,7]) test(`buffered GET verifies length, size ${size}`, async () => {
   const {
     c,
     t
   } = await fixture();
   try {
     const data = new Uint8Array(size).fill(7),
-      s = await stream(t, data, {
-      });
-    const result = info(new Writer(), size).u8(1).u64(size);
+      s = size ? await stream(t, data) : null;
+    const result = info(new Writer(), size).u8(size ? 2 : 0).u64(size);
     result.blob(new Uint8Array());
     c.call = async () => ({
       result: result.bytes(),
@@ -92,14 +88,14 @@ for (const variation of [{
   bad: true
 }, {
   truncated: true
-}]) test(`invalid END cannot publish success ${JSON.stringify(variation)}`, async () => {
+}]) test(`invalid body cannot publish success ${JSON.stringify(variation)}`, async () => {
   const {
     c,
     t
   } = await fixture();
   try {
     await assert.rejects(stream(t, new Uint8Array([1, 2]), variation));
-    assert.equal(t.pending.get(ID).stream.ended, false);
+    assert.ok(!t.pending.get(ID).stream?.ended);
   } finally {
     c.close();
   }
@@ -112,7 +108,7 @@ test('range GET accepts short readable transfer and requires completion', async 
   try {
     const data = new Uint8Array([8, 9]),
       s = await stream(t, data);
-    const result = info(new Writer(), 5).u64(3).u64(2).u64(5).u8(1).u64(2).blob(new Uint8Array()).bytes();
+    const result = info(new Writer(), 5).u64(3).u64(2).u64(5).u8(2).u64(2).blob(new Uint8Array()).bytes();
     c.call = async () => ({
       result,
       transport: t,
@@ -138,18 +134,15 @@ test('stream upload reads each chunk once', async () => {
   let mode, ended;
   const transport = {
     pending: new Map(),
-    send: async (op, body) => {
+    send: async (op, body, id, kind) => {
       const r = new Reader(body);
       r.id();
-      if (op === 5) {
-        r.u64();
-        r.u64();
-        received.push(r.blob());
-      } else {
-        assert.equal(op, 6);
-        assert.equal(r.u64(), BigInt(data.length));
-        ended = true;
-      }
+      assert.equal(op, OP.PUT);
+      assert.equal(kind, 4);
+      assert.equal(r.u64(), BigInt(data.length));
+      const offset = r.u64();
+      received.push(r.blob());
+      ended = offset + BigInt(received.at(-1).length) === BigInt(data.length);
       r.done();
     },
     request: async (op, body, o) => {
@@ -160,11 +153,11 @@ test('stream upload reads each chunk once', async () => {
       assert.equal(r.bool(), false);
       assert.equal(r.bool(), false);
       mode = r.u8();
-      assert.equal(mode, 1);
+      assert.equal(mode, 2);
       assert.equal(r.u64(), BigInt(data.length));
       assert.equal(r.blob().length, 0);
       r.done();
-      transport.pending.set(ID, {});
+      transport.pending.set(ID, {op});
       await o.upload(transport, ID, o.signal);
       return {
         result: info(new Writer(), data.length).bytes()
@@ -262,7 +255,7 @@ test('async iterable staging rejects oversized yielded chunks and releases its s
     c.close();
   }
 });
-test('subscription snapshots verify the same negotiated END and reject missing completion', async () => {
+test('subscription snapshots verify the declared length and reject missing completion', async () => {
   const {
     c,
     t
@@ -270,7 +263,7 @@ test('subscription snapshots verify the same negotiated END and reject missing c
   try {
     const data = new Uint8Array([5]),
       s = await stream(t, data);
-    let result = info(new Writer().id(ID).u64(1), 1).u8(1).u64(1).blob(new Uint8Array()).bytes();
+    let result = info(new Writer().id(ID).u64(1), 1).u8(2).u64(1).blob(new Uint8Array()).bytes();
     c.call = async () => ({
       result,
       transport: t,

@@ -158,52 +158,14 @@ budgets, reconnect behavior, fallback boundaries and isolated VM tests. The C an
 kernel adapters still do not follow cluster redirects; subscriptions do not add
 multinode routing to those adapters.
 
-## Whole-object SHARE
+## Filesystem caches
 
-HELLO capability bit 28 enables SHARE (0x0124) and SHARE_RELEASE (0x0125)
-on a bucket WebSocket. GET remains a single read. SUBSCRIBE and INVALIDATE
-keep their existing snapshot and notification semantics. Ordinary subscribers
-see published changes, including a dirty handback. They cannot see private edits.
+FUSE, WinFsp and KSTQR use INVALIDATE to cache metadata. The initial
+response supplies the snapshot. A change sends one payload-free invalidation
+and retires the listener. Drop the snapshot and any derived directory listing
+together. Refill on demand. A writer never waits for cache acknowledgements.
 
-SHARE uses the SUBSCRIBE body with a fresh subscription ID, range disabled,
-zero offset and length, resume disabled, followed by a boolean requesting write
-access. The response is a SUBSCRIBE snapshot. Its initial cursor is a random
-grant generation scoped to this WebSocket and subscription ID.
-
-* A read request requires READ and grants S. Multiple readers can coexist.
-* A write request requires READ and WRITE and grants E after other shares
-  retire. The holder can replace the object locally (M) without sending PUTs.
-  E currently requires a single-node cluster. Other topologies return 501
-  because replica reads could bypass E. A COW source and its clones hold
-  independent grants. Dirty handback uses normal copy-before-write.
-* A conflicting read recalls E/M. A mutation or exclusive request recalls
-  all shares on that object. The owner sends a one-part RESYNC_REQUIRED
-  update at the next cursor. The client must immediately invalidate its
-  grant. Readers acknowledge that cursor or unsubscribe. Writers return
-  their grant explicitly. Reacquire S to keep reading after handback.
-  An outstanding recall can cause a retryable 503 after three seconds.
-
-SHARE_RELEASE requires a nonzero request ID on the original connection.
-The body contains the subscription ID, initial u64 generation and dirty
-boolean. A dirty release appends a length-prefixed
-blob of the complete replacement, up to 2 MiB on the wire. An empty blob
-replaces the object with zero bytes. Encrypted buckets send ciphertext. A successful dirty release publishes an accepted PUT. Only an
-explicit SYNC confirms durability.
-
-The server holds grants in RAM. Socket loss and restart discard ownership.
-A disconnected client must stop using cached rights. Unreturned edits can
-be lost. In Go, ShareHandle.Pending exposes recovery bytes and Reconnect
-can acquire a fresh write grant on the same bucket and restore local edits
-when the original wire content still matches. This check cannot detect an
-intervening change followed by a byte-identical restoration.
-
-Go Client.Share and JavaScript client.share handle recalls automatically.
-Release writable handles before closing the connection. Sync drains them
-before the durability barrier. In C, keep processing updates with stqr_poll,
-stop using the object on recall and call stqr_share_release outside the
-callback for a writer. Return local edits before calling stqr_sync.
-
-Linux FUSE, Windows WinFsp and KSTQR use S for cached metadata and fall
-back to subscriptions on older servers. Filesystem mutations retain their
-existing CAS, transaction and range-write paths. Closing a file adds no
-durability barrier.
+A cached read can race a notification. Use GET for one consistent object
+snapshot. Each GET_RANGE is consistent individually. Separate reads can
+observe different states. Use CAS to reject a stale edit. Clone a bucket
+through the ordinary copy-on-write operation.

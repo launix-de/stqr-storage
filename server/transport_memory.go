@@ -131,7 +131,7 @@ func (ws *wsSession) reserveControlMemory(n uint64) (*memorybudget.Credit, bool)
 }
 
 func transportControl(m client.Message) bool {
-	return m.Kind == client.Response || m.Opcode == client.ConnectionSync || m.Opcode == client.Hello || m.Opcode == client.Ping || m.Opcode == 6 || m.Opcode == 7 || isObjectSubscriptionControl(m.Opcode)
+	return m.Kind == client.Response || m.Opcode == client.ConnectionSync || m.Opcode == client.Hello || m.Opcode == client.Ping || m.Opcode == 7 || isObjectSubscriptionControl(m.Opcode)
 }
 
 // readMemoryMessage never asks gorilla to allocate a complete uncharged frame.
@@ -150,7 +150,12 @@ func (ws *wsSession) readMemoryMessage(r io.Reader) (m client.Message, buffer *t
 	}
 	// Bucket/admin clients cannot submit replies or pushes. Reject at the fixed
 	// header rather than allowing a forged control kind to consume headroom.
-	if ws.conn != nil && !ws.principal.isPeer() && m.Kind != client.Request && m.Kind != client.FireAndForget {
+	if m.Kind == client.Continuation {
+		if m.Opcode != client.ObjectAccepted && (m.Opcode < 0x102 || m.Opcode > 0x104) {
+			err = client.ErrProtocol
+			return
+		}
+	} else if ws.conn != nil && !ws.principal.isPeer() && m.Kind != client.Request && m.Kind != client.FireAndForget {
 		err = client.ErrProtocol
 		return
 	}
@@ -178,7 +183,7 @@ func (ws *wsSession) readMemoryMessage(r io.Reader) (m client.Message, buffer *t
 		var n int
 		n, err = r.Read(block[:])
 		if n > 0 {
-			if (m.Opcode == 5 || m.Opcode == 6 || m.Opcode == 7) && !buffer.parentKnown && len(buffer.data)+n >= 16 {
+			if (m.Kind == client.Continuation || m.Opcode == 7) && !buffer.parentKnown && len(buffer.data)+n >= 16 {
 				prefix := len(buffer.data)
 				copy(buffer.parent[:], buffer.data)
 				copy(buffer.parent[prefix:], block[:min(n, 16-prefix)])
