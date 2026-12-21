@@ -288,7 +288,7 @@ func (r *rangeManager) advanceGroup(c *pgRebuildCatalog, group string) error {
 	}
 	if !pending && view.manifest.Sequence == c.sequence {
 		for _, d := range ds {
-			if d.State != BucketDeleting {
+			if d.State != BucketDeleting && !d.CloneDetach {
 				continue
 			}
 			if !deletingCowLeaf(d) {
@@ -436,7 +436,7 @@ func (r *rangeManager) advanceDeletion(ctx context.Context, view *systemView, d 
 	id := newVolumeID(d.ID)
 	d = cloneBucketDescription(d)
 	var changes []BucketDescription
-	if len(d.ClonePeers) == 0 || !deletingCowLeaf(d) {
+	if d.State == BucketDeleting && len(d.ClonePeers) == 0 || len(d.ClonePeers) > 0 && !deletingCowLeaf(d) {
 		var e client.Encoder
 		e.Blob(nil)
 		e.ID(client.ID(id))
@@ -469,8 +469,7 @@ func (r *rangeManager) advanceDeletion(ctx context.Context, view *systemView, d 
 			return err
 		}
 		d.ClonePeers = nil
-		d.CloneDetach = false
-	} else {
+	} else if d.State == BucketDeleting {
 		d.DeletionComplete = true
 		for i, receipt := range d.Receipts {
 			if receipt.Running {
@@ -482,6 +481,7 @@ func (r *rangeManager) advanceDeletion(ctx context.Context, view *systemView, d 
 			}
 		}
 	}
+	d.CloneDetach = false
 	s.controller.mu.Lock()
 	defer s.controller.mu.Unlock()
 	if view != s.currentSystem.Load() {

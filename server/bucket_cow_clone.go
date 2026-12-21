@@ -208,6 +208,9 @@ func (s *Server) cloneCow(ctx context.Context, m client.Message, p principal) ([
 		if a.State != BucketActive && a.State != BucketLocked || b.State != BucketActive || a.DesiredPolicy != nil || b.DesiredPolicy != nil || len(b.ClonePeers) > 0 {
 			return fail(409, "clone needs active source and fresh destination")
 		}
+		if a.Policy.PlacementGroup != b.Policy.PlacementGroup {
+			return fail(409, "clone needs a common placement group and generation scope")
+		}
 		graph, err := target.cowTopology()
 		if err != nil {
 			return err
@@ -429,7 +432,7 @@ func (s *Server) linkUsageSource(d BucketDescription, next *placementImage) *Buc
 				continue
 			}
 			old, e := s.Bucket(newVolumeID(edge.Bucket))
-			if e == nil && old.storageDescription().State == BucketDeleting {
+			if e == nil && (old.storageDescription().State == BucketDeleting || old.storageDescription().CloneDetach || before.CloneDetach) {
 				src = b
 			}
 		}

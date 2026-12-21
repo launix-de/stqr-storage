@@ -333,7 +333,7 @@ func (store cowServerObjects) materialize(ctx context.Context, id volume.ID, obj
 	}
 	// A parent may preserve into a retiring middle bucket behind the
 	// rebuild cursor. Protect its children before the parent's write.
-	if b.storageDescription().State == BucketDeleting {
+	if d := b.storageDescription(); d.State == BucketDeleting || d.CloneDetach {
 		if err := store.preserveChildren(ctx, id, object, src); err != nil {
 			return err
 		}
@@ -385,12 +385,13 @@ func (st cowServerObjects) preserveChildren(ctx context.Context, id volume.ID, k
 	return nil
 }
 
-// Visit only the departing namespace on its primary. An interrupted page
-// may be repeated because preservation never replaces an existing record.
+// Deletion visits the departing delta. A surviving detached bucket also needs
+// inherited values from its ancestors. Each primary can repeat a page safely.
 type cloneCursor struct {
-	row   int
-	after *volume.ObjectID
-	done  bool
+	source volume.ID
+	row    int
+	after  *volume.ObjectID
+	done   bool
 }
 
 func (c *pgRebuildCatalog) cloneProgress(id volume.ID) cloneCursor {
@@ -419,7 +420,11 @@ func (r *rangeManager) preserveChildren(ctx context.Context, c *pgRebuildCatalog
 	}
 	ctx = context.WithValue(ctx, cowProofKey{}, proof)
 	store := cowServerObjects{server: s, topology: g}
-	rows := s.placement.Load().bucketEntries(client.ID(id))
+	source := cursor.source
+	if source == (volume.ID{}) {
+		source = id
+	}
+	rows := s.placement.Load().bucketEntries(client.ID(source))
 	if len(rows) == 0 {
 		return errControlConflict
 	}
@@ -447,13 +452,30 @@ func (r *rangeManager) preserveChildren(ctx context.Context, c *pgRebuildCatalog
 		if err != nil {
 			return err
 		}
-		page, err := (rangePlan{Before: client.MapPatch{Bucket: client.ID(id)}, Moving: row}).scanObjects(h, cursor.after, 64)
+		page, err := (rangePlan{Before: client.MapPatch{Bucket: client.ID(source)}, Moving: row}).scanObjects(h, cursor.after, 64)
 		h.Close()
 		if err != nil {
 			return err
 		}
 		for _, record := range page {
 			key := record.Key.Object
+			if source != id {
+				src, err := g.graph.resolve(ctx, store, id, key, map[volume.ID]bool{})
+				if err != nil {
+					return err
+				}
+				if src == nil {
+					continue
+				}
+				if src.bucket != id && !src.Info.Deleted {
+					err = store.materialize(ctx, id, key, src)
+				}
+				src.close()
+				if err != nil {
+					return err
+				}
+				continue
+			}
 			src, err := store.capture(ctx, id, key)
 			if err != nil {
 				return err
@@ -468,10 +490,22 @@ func (r *rangeManager) preserveChildren(ctx context.Context, c *pgRebuildCatalog
 			}
 		}
 		if len(page) == 64 {
-			c.preserved.Store(id, cloneCursor{row: i, after: &page[63].Key.Object})
+			c.preserved.Store(id, cloneCursor{source: source, row: i, after: &page[63].Key.Object})
 			return nil
 		}
 		cursor.after = nil
+	}
+	if d.CloneDetach && d.State != BucketDeleting {
+		if parents := g.readPeers[source]; len(parents) > 0 {
+			if len(parents) != 1 || g.inheritedBefore[source] == 0 {
+				return errControlConflict
+			}
+			c.preserved.Store(id, cloneCursor{source: parents[0]})
+			return nil
+		}
+		if err := s.checkpointCloneSource(id); err != nil {
+			return err
+		}
 	}
 	for _, child := range g.writePeers[id] {
 		if err := s.checkpointCloneSource(child); err != nil {

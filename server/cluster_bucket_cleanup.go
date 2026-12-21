@@ -42,7 +42,7 @@ func (s *Server) purgeDeletedBucket(body []byte, actor client.ID) ([]byte, error
 		return nil, err
 	}
 	desc := b.Describe()
-	if desc.State != BucketDeleting || desc.Revision != revision {
+	if desc.State != BucketDeleting && (!desc.CloneDetach || len(desc.ClonePeers) == 0) || desc.Revision != revision {
 		return nil, errControlConflict
 	}
 	if len(desc.ClonePeers) > 0 {

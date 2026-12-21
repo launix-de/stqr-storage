@@ -82,7 +82,7 @@ func TestAdminDraftUserMutationDoesNotPublish(t *testing.T) {
 }
 
 func TestAdminDraftBucketDeletionCannotTouchData(t *testing.T) {
-	s := testServer(t)
+	s := startDaemonTestNode(t, t.TempDir()+"/draft.yaml", nil, false).node
 	addTestVolume(t, s, "data", "hdd", 2<<20)
 	b, _ := createProtocolBucket(t, s, "preview-delete")
 	actor := userPrincipal(t, s)

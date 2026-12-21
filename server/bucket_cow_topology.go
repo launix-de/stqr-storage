@@ -154,7 +154,7 @@ func buildCowTopology(descriptions []BucketDescription) *cowTopologySnapshot {
 				return image
 			}
 			e.ID(client.ID(id))
-			if d.State == BucketDeleting {
+			if d.State == BucketDeleting || d.CloneDetach {
 				e.Text("retiring")
 			}
 			for _, edge := range d.ClonePeers {

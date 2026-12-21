@@ -489,23 +489,7 @@ func TestBucketCOWDetachPreservesBothSidesAndAllowsIndependentWrites(t *testing.
 	if _, err := s.executeBucketCopy(ctx, client.Message{Kind: client.Request, Opcode: client.BucketClone, ID: client.NewRequestID(), Body: e.B}, actor); err != nil {
 		t.Fatal(err)
 	}
-	catalog := &pgRebuildCatalog{}
-	step := func() (bool, error) {
-		d := a.Describe()
-		err := s.scopes.preserveChildren(ctx, catalog, s.currentSystem.Load(), d)
-		if err != nil || !catalog.cloneProgress(a.ID()).done {
-			return false, err
-		}
-		changes, err := s.unlinkClone(d)
-		if err != nil {
-			return false, err
-		}
-		d.ClonePeers = nil
-		s.controller.mu.Lock()
-		defer s.controller.mu.Unlock()
-		_, _, err = s.controller.change(ctx, nil, func() (*adminDraft, error) { return s.catalogDraft(append(changes, d)) })
-		return err == nil, err
-	}
+	step := startCloneDetach(t, s, a)
 	done, err := step()
 	if err != nil || done {
 		t.Fatal("detach should yield between metadata pages", done, err)
@@ -814,7 +798,7 @@ func TestBucketCOWDeletingIntermediateBucketPreservesDifferentNeighborViews(t *t
 	}
 }
 
-func TestBucketCOWDifferentReplicationPolicyMaterializesInBackground(t *testing.T) {
+func TestBucketCOWIncompatiblePlacementLeavesBothNamespacesIntact(t *testing.T) {
 	first, second := startAutomaticDaemonPair(t, false)
 	addTestVolume(t, first.node, "cow-policy", "hdd", 16<<20)
 	addTestVolume(t, second.node, "cow-policy", "hdd", 16<<20)
@@ -850,44 +834,19 @@ func TestBucketCOWDifferentReplicationPolicyMaterializesInBackground(t *testing.
 	e := client.Encoder{}
 	e.ID(client.ID(source.ID()))
 	e.ID(client.ID(target.ID()))
-	if _, err = first.node.executeBucketCopy(ctx, client.Message{Kind: client.Request, Opcode: client.BucketClone, ID: client.NewRequestID(), Body: e.B}, userPrincipal(t, first.node)); err != nil {
-		t.Fatal(err)
-	}
-	deadline = time.Now().Add(10 * time.Second)
-	for {
-		ready := true
-		for _, node := range []*Server{first.node, second.node} {
-			b, err := node.Bucket(target.ID())
-			if err != nil || len(b.Describe().ClonePeers) > 0 || b.Describe().CloneDetach {
-				ready = false
-				break
-			}
-		}
-		if ready {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("different replication policy did not finish background materialization")
-		}
-		time.Sleep(20 * time.Millisecond)
+	if _, err = first.node.executeBucketCopy(ctx, client.Message{Kind: client.Request, Opcode: client.BucketClone, ID: client.NewRequestID(), Body: e.B}, userPrincipal(t, first.node)); statusOf(err) != 409 {
+		t.Fatal("incompatible generation scopes", err)
 	}
 	for _, node := range []*Server{first.node, second.node} {
-		b, err := node.Bucket(target.ID())
-		if err != nil {
-			t.Fatal(err)
+		for _, bucket := range []*Bucket{source, target} {
+			b, err := node.Bucket(bucket.ID())
+			if err != nil || len(b.Describe().ClonePeers) != 0 || b.Describe().CloneDetach {
+				t.Fatal("published partial clone", err)
+			}
 		}
-		v, _, found, err := b.selectVolume(b.Describe(), volume.Key{Bucket: b.ID(), Object: volume.ObjectID(id)}, volume.ID{}, false)
-		if err != nil || !found {
-			t.Fatal("required copy missing after detach", found, err)
-		}
-		h, err := v.Open(false)
-		if err != nil {
-			t.Fatal(err)
-		}
-		data, _, err := h.Get(volume.Key{Bucket: b.ID(), Object: volume.ObjectID(id)})
-		h.Close()
-		if err != nil || string(data) != "one durable source copy" {
-			t.Fatal(string(data), err)
+		b, _ := node.Bucket(target.ID())
+		if _, _, err := b.Get(ctx, userPrincipal(t, first.node), volume.ObjectID(id)); !errors.Is(err, volume.ErrNotFound) {
+			t.Fatal("target changed", err)
 		}
 	}
 	if _, err = c.Put(ctx, id, []byte("source changed later"), client.PutOptions{}); err != nil {
@@ -1182,5 +1141,99 @@ func TestCOWGenerationForksDoNotWriteAbsenceRecords(t *testing.T) {
 	checkAbsent()
 	if got, _, err := second.Get(ctx, actor, key); err != nil || string(got) != "between" {
 		t.Fatal("lost preimage", string(got), err)
+	}
+}
+
+func startCloneDetach(t *testing.T, s *Server, b *Bucket) func() (bool, error) {
+	t.Helper()
+	d := b.Describe()
+	d.CloneDetach = true
+	s.controller.mu.Lock()
+	_, _, err := s.controller.change(s.ctx, nil, func() (*adminDraft, error) { return s.catalogDraft([]BucketDescription{d}) })
+	s.controller.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, _, _, err := s.scopes.preparePGCatalog(time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.scopes.replacePGCatalog(c)
+	return func() (bool, error) {
+		err := s.scopes.advanceGroup(c, d.Policy.PlacementGroup)
+		return !b.Describe().CloneDetach, err
+	}
+}
+
+func TestBucketCOWDetachMiddle(t *testing.T) {
+	node := startDaemonTestNode(t, t.TempDir()+"/detach.yaml", nil, false)
+	s := node.node
+	addTestVolume(t, s, "data", "hdd", 16<<20)
+	a, _ := createProtocolBucket(t, s, "parent")
+	b, _ := createProtocolBucket(t, s, "middle")
+	c, _ := createProtocolBucket(t, s, "child")
+	actor := userPrincipal(t, s)
+	ctx := context.Background()
+	put := func(b *Bucket, i byte, value string) {
+		if _, err := b.Put(ctx, actor, volume.ObjectID{i}, []byte(value), volume.Options{RequestID: volume.ID(client.NewRequestID())}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	clone := func(src, dst *Bucket) {
+		var e client.Encoder
+		e.ID(client.ID(src.ID()))
+		e.ID(client.ID(dst.ID()))
+		if _, err := s.executeBucketCopy(ctx, client.Message{Kind: client.Request, Opcode: client.BucketClone, ID: client.NewRequestID(), Body: e.B}, actor); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put(a, 1, "inherited")
+	put(a, 2, "old")
+	put(a, 4, "untouched")
+	clone(a, b)
+	put(b, 2, "private")
+	clone(b, c)
+	put(b, 2, "later")
+	step := startCloneDetach(t, s, b)
+	if done, err := step(); err != nil || done {
+		t.Fatal("ancestor page skipped", err)
+	}
+	put(a, 1, "changed")
+	put(a, 3, "late")
+	if err := s.prepareShortShutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+	node.automatic = true
+	s = restartDaemonTestNode(t, node).node
+	reopen := func(old *Bucket) *Bucket {
+		current, err := s.Bucket(old.ID())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return current
+	}
+	b, c = reopen(b), reopen(c)
+	for deadline := time.Now().Add(8 * time.Second); b.Describe().CloneDetach && time.Now().Before(deadline); {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if d := b.Describe(); d.CloneDetach || d.DeletionComplete || len(d.ClonePeers) != 0 || d.State != BucketActive {
+		t.Fatal("middle not independent", d)
+	}
+	for _, bucket := range []*Bucket{b, c} {
+		if got, _, e := bucket.Get(ctx, actor, volume.ObjectID{4}); e != nil || string(got) != "untouched" {
+			t.Fatal("lost inherited key", e)
+		}
+		for i, want := range []string{"inherited", "private"} {
+			if i == 1 && bucket == b {
+				want = "later"
+			}
+			got, _, err := bucket.Get(ctx, actor, volume.ObjectID{byte(i + 1)})
+			if err != nil || string(got) != want {
+				t.Fatal(bucket.ID(), i, want, string(got), err)
+			}
+		}
+		if _, _, err := bucket.Get(ctx, actor, volume.ObjectID{3}); !errors.Is(err, volume.ErrNotFound) {
+			t.Fatal("late creation leaked", err)
+		}
 	}
 }

@@ -116,7 +116,7 @@ func TestCOWGenerationRejectsLossyMaterialization(t *testing.T) {
 }
 
 func TestCOWRebaseAdminRejectsBeforeDeletionIntent(t *testing.T) {
-	s := testServer(t)
+	s := startDaemonTestNode(t, t.TempDir()+"/rebase.yaml", nil, false).node
 	addTestVolume(t, s, "rebase-compat-data", "hdd", 8<<20)
 	parent, _ := createProtocolBucket(t, s, "rebase-compat-parent")
 	middle, _ := createProtocolBucket(t, s, "rebase-compat-middle")
