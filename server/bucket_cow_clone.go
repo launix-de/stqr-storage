@@ -103,7 +103,10 @@ func (s *Server) cowSync(ctx context.Context, bucket volume.ID) error {
 	return err
 }
 
-func (s *Server) prepareClone(ctx context.Context, source, destination volume.ID) error {
+func (s *Server) prepareClone(ctx context.Context, source, destination volume.ID, fresh bool) error {
+	if fresh {
+		return s.cowSync(ctx, source)
+	}
 	page, _, err := s.cowPhysicalPage(ctx, destination, nil, 1)
 	if err != nil {
 		return err
@@ -114,6 +117,46 @@ func (s *Server) prepareClone(ctx context.Context, source, destination volume.ID
 	return s.cowSync(ctx, source)
 }
 
+func decodeClone(m client.Message) (volume.ID, volume.ID, string, error) {
+	d := client.Decoder{B: m.Body}
+	source, destination := volume.ID(d.ID()), volume.ID(d.ID())
+	var name string
+	if len(d.B) > 0 {
+		name = d.Text()
+		if name == "" {
+			return source, destination, "", client.ErrProtocol
+		}
+	}
+	if d.Done() != nil || source == destination || source == systemBucket || destination == systemBucket || destination == (volume.ID{}) {
+		return source, destination, "", fail(400, "invalid clone namespaces")
+	}
+	return source, destination, name, nil
+}
+
+// A fresh child on the same single owner becomes visible at the very
+// identity cut that changes its source generation. In-flight mutations
+// recheck the COW proof there. No reservation has to exclude writers.
+func (s *Server) localCloneCut(source volume.ID) bool {
+	b, err := s.Bucket(source)
+	if err != nil {
+		return false
+	}
+	d := b.storageDescription()
+	if !d.Policy.Limits.Unlimited || d.DesiredPolicy != nil || s.requiresUserQuotaLogicalHandoff(d) || d.Policy.StorageStrategy == "ram" {
+		return false
+	}
+	entries := s.placement.Load().bucketEntries(client.ID(source))
+	if !stablePrimaryCoverage(entries, client.ID{}) {
+		return false
+	}
+	for _, entry := range entries {
+		if len(entry.Locations) != 1 || entry.Locations[0].Node != entries[0].Locations[0].Node {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *Server) cloneCow(ctx context.Context, m client.Message, p principal) ([]byte, error) {
 	s.opMu.Lock()
 	_, authErr := s.requireBucketAdminOperation(m, p)
@@ -121,10 +164,9 @@ func (s *Server) cloneCow(ctx context.Context, m client.Message, p principal) ([
 	if authErr != nil {
 		return nil, authErr
 	}
-	d := client.Decoder{B: m.Body}
-	source, destination := volume.ID(d.ID()), volume.ID(d.ID())
-	if d.Done() != nil || source == destination || source == systemBucket || destination == systemBucket {
-		return nil, fail(400, "invalid clone namespaces")
+	source, destination, name, err := decodeClone(m)
+	if err != nil {
+		return nil, err
 	}
 	if s.controller != nil {
 		members := s.cowMembers()
@@ -175,11 +217,36 @@ func (s *Server) cloneCow(ctx context.Context, m client.Message, p principal) ([
 		if err != nil {
 			return err
 		}
-		dst, err := target.Bucket(destination)
-		if err != nil {
-			return err
+		a := src.Describe()
+		var b BucketDescription
+		if name != "" {
+			if _, reserved := target.quotaDomainAccount(client.ID(destination)); reserved {
+				return ErrBucketConflict
+			}
+			dst, err := NewBucket(destination, name)
+			if err != nil {
+				return err
+			}
+			b = dst.Describe()
+			b.Revision = 0
+			if p.isAdmin() {
+				b.Policy = a.Policy
+				b.Policy.Limits = DefaultBucketPolicy().Limits
+			} else {
+				b.Policy, err = target.policyForGroup(b.Policy, p.User.PrefixGroup, true)
+				if err != nil {
+					return err
+				}
+				b.PrefixOwnerID = p.User.ID
+				b.Grants = []BucketGrant{{UserID: p.User.ID, Permissions: BucketAllPermissions}}
+			}
+		} else {
+			dst, err := target.Bucket(destination)
+			if err != nil {
+				return err
+			}
+			b = dst.Describe()
 		}
-		a, b := src.Describe(), dst.Describe()
 		if !target.metadataPreview && !b.Policy.Limits.Unlimited && b.Policy.Limits.Accounting == "logical" {
 			used, err := src.logicalUsage()
 			if err != nil {
@@ -204,13 +271,25 @@ func (s *Server) cloneCow(ctx context.Context, m client.Message, p principal) ([
 		// fresh destination's provisional metadata.
 		if a.Encrypted {
 			b.Encrypted = true
-			b.Grants = append([]BucketGrant(nil), a.Grants...)
+			if p.isAdmin() {
+				b.Grants = append([]BucketGrant(nil), a.Grants...)
+			} else {
+				for _, grant := range a.Grants {
+					if grant.UserID == p.User.ID {
+						b.Grants = []BucketGrant{{UserID: grant.UserID, Permissions: BucketAllPermissions, PackedKey: grant.PackedKey}}
+					}
+				}
+			}
 			b.Schema = 4
 		} else if b.Encrypted {
 			return fail(409, "raw source cannot clone into an encrypted destination")
 		}
 		// Both links and their generation are published in one catalog image.
-		generation := max(a.COWGeneration, b.COWGeneration) + 1
+		base := max(a.COWGeneration, b.COWGeneration)
+		if view := s.currentSystem.Load(); view != nil {
+			base = max(base, view.manifest.Sequence)
+		}
+		generation := base + 1
 		if generation == 0 {
 			return fail(507, "clone generation exhausted")
 		}
@@ -259,13 +338,7 @@ func (s *Server) cloneCow(ctx context.Context, m client.Message, p principal) ([
 			}
 			return result.B, nil
 		}
-		for _, id := range []volume.ID{source, destination} {
-			_, err := s.Bucket(id)
-			if err != nil {
-				return nil, err
-			}
-		}
-		if err := s.prepareClone(ctx, source, destination); err != nil {
+		if err := s.prepareClone(ctx, source, destination, name != ""); err != nil {
 			return nil, err
 		}
 		if err = build(s); err != nil {
@@ -292,10 +365,28 @@ func (s *Server) cloneCow(ctx context.Context, m client.Message, p principal) ([
 		if receipt.Status != 200 {
 			return nil, fail(409, "previous clone failed")
 		}
+		if name != "" {
+			return result.B, s.cowSync(ctx, source)
+		}
 		return result.B, nil
 	}
-	_, _, err = c.change(ctx, nil, func() (*adminDraft, error) {
-		if err := s.prepareClone(ctx, source, destination); err != nil {
+	var placement, frozen []client.ID
+	if name != "" && (p.isAdmin() || p.User.PrefixQuota < 0) && s.localCloneCut(source) {
+		placement = []client.ID{client.ID(source)}
+	} else {
+		frozen = []client.ID{client.ID(source)}
+		if name == "" {
+			frozen = append(frozen, client.ID(destination))
+		} else if !p.isAdmin() && p.User.PrefixQuota >= 0 {
+			frozen = append(frozen, userQuotaDomain(p.User.ID))
+		}
+	}
+	_, _, err = c.changeScoped(ctx, nil, func() (*adminDraft, error) {
+		if len(placement) > 0 {
+			if !s.localCloneCut(source) {
+				return nil, errControlConflict
+			}
+		} else if err := s.prepareClone(ctx, source, destination, name != ""); err != nil {
 			return nil, err
 		}
 		s.opMu.Lock()
@@ -310,7 +401,7 @@ func (s *Server) cloneCow(ctx context.Context, m client.Message, p principal) ([
 			return nil, err
 		}
 		return draft, nil
-	}, client.ID(source), client.ID(destination))
+	}, nil, nil, placement, frozen...)
 	if err != nil {
 		var native *client.StatusError
 		if errors.As(err, &native) {
@@ -318,8 +409,8 @@ func (s *Server) cloneCow(ctx context.Context, m client.Message, p principal) ([
 		}
 		return nil, err
 	}
+	if len(placement) > 0 {
+		return result.B, s.cowSync(ctx, source)
+	}
 	return result.B, nil
 }
-
-// The protocol envelope carries a stable request ID, never an application
-// pathname. Filesystems and block devices remain opaque bucket objects.

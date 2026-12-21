@@ -10,11 +10,15 @@ import (
 	"github.com/launix-de/stqr-storage/volume"
 )
 
-// saveBatch replaces existing descriptions with one catalog CAS. PG fanout must
+// saveBatch installs descriptions with one catalog CAS. PG fanout must
 // not re-read/rewrite an entire thousand-bucket catalog for every bucket. Staged
 // descriptions remain unreachable until the new catalog root is durable.
 // Callers pass the expected revision in each input description.
 func (c *BucketCatalog) saveBatch(changes []BucketDescription) error {
+	return c.saveCatalog(changes, nil)
+}
+
+func (c *BucketCatalog) saveCatalog(changes []BucketDescription, saved *BucketDescription) error {
 	if len(changes) == 0 {
 		return nil
 	}
@@ -23,6 +27,7 @@ func (c *BucketCatalog) saveBatch(changes []BucketDescription) error {
 		if err != nil {
 			return err
 		}
+		prior := append([]BucketDescription(nil), current...)
 		indices := make(map[string]int, len(current))
 		for i, d := range current {
 			indices[d.ID] = i
@@ -30,32 +35,55 @@ func (c *BucketCatalog) saveBatch(changes []BucketDescription) error {
 		replacements := make([]BucketDescription, len(changes))
 		seen := make(map[string]bool, len(changes))
 		for i, d := range changes {
-			index, ok := indices[d.ID]
-			if !ok {
-				return ErrBucketNotFound
-			}
-			old := current[index]
-			if err := validateBucketLineageEdit(old, d); err != nil {
-				return err
-			}
-			if old.Format != "" && old.Format != d.Format {
-				return ErrBucketInvalid
-			}
-			if seen[d.ID] || d.Revision != old.Revision {
-				return ErrBucketConflict
-			}
-			seen[d.ID] = true
 			if d.Revision == math.MaxUint64 {
 				return ErrBucketInvalid
 			}
-			if !c.upgrading && (d.Policy.Version < old.Policy.Version || d.Policy != old.Policy && d.Policy.Version == old.Policy.Version) {
-				return ErrBucketInvalid
-			}
+			expected := d.Revision
 			d.Schema = bucketDescriptionSchema(d)
 			d.Revision++
 			d, err = normalizeBucketDescription(d)
 			if err != nil {
 				return err
+			}
+			index, ok := indices[d.ID]
+			if seen[d.ID] {
+				return ErrBucketConflict
+			}
+			seen[d.ID] = true
+			if !ok {
+				if saved == nil && (expected != 0 || len(d.ClonePeers) != 1 || d.ClonePeers[0].Direction != "parent") {
+					return ErrBucketNotFound
+				}
+				if expected != 0 {
+					return ErrBucketConflict
+				}
+				index = len(current)
+				indices[d.ID] = index
+				current = append(current, BucketDescription{})
+				hashes = append(hashes, volume.ObjectID{})
+			} else {
+				old := current[index]
+				if old.Revision != expected {
+					return ErrBucketConflict
+				}
+				if err := validateBucketLineageEdit(old, d); err != nil {
+					return err
+				}
+				if old.State == BucketDeleting && (d.State != BucketDeleting || d.Name != old.Name || old.DeletionComplete && !d.DeletionComplete) {
+					return ErrBucketConflict
+				}
+				if old.State != BucketDeleting && d.State == BucketDeleting {
+					d.Name = unusedDeletedBucketName(old.Name, current)
+				}
+				if old.Format != "" && old.Format != d.Format {
+					return ErrBucketInvalid
+				}
+				if old.Encrypted != d.Encrypted && (saved != nil || old.Encrypted || len(d.ClonePeers) != 1 || d.ClonePeers[0].Direction != "parent") || old.Encrypted && len(old.Grants) > 0 && len(d.Grants) == 0 && d.State != BucketDeleting {
+					return ErrBucketInvalid
+				}
+				if !c.upgrading && (d.Policy.Version < old.Policy.Version || d.Policy != old.Policy && d.Policy.Version == old.Policy.Version) {
+					return ErrBucketInvalid
+				}
 			}
 			current[index] = d
 			replacements[i] = d
@@ -84,20 +112,16 @@ func (c *BucketCatalog) saveBatch(changes []BucketDescription) error {
 		for _, hash := range hashes {
 			list = append(list, hash[:]...)
 		}
-		err = c.write(func(h *volume.Handle) error {
-			_, err := h.CAS(BucketCatalogKey(), 0, before, list, volume.Options{WholeObject: true})
-			return err
-		})
-		if errors.Is(err, volume.ErrPrecondition) {
+		err = c.publishCandidates(replacements, prior, current, before, list)
+		var published *volume.PublicationError
+		if errors.Is(err, volume.ErrPrecondition) && !errors.As(err, &published) && !errors.Is(err, volume.ErrRecovery) {
 			continue
 		}
 		if err != nil {
 			return err
 		}
-		if c.onSave != nil {
-			for _, d := range replacements {
-				c.onSave(cloneBucketDescription(d))
-			}
+		if saved != nil {
+			*saved = replacements[0]
 		}
 		return nil
 	}

@@ -48,30 +48,24 @@ server-side.
 
 ## COW copies from readable buckets
 
-Ordinary users may also send the existing `BUCKET_CLONE` control request with
-`source:ID, destination:ID`. The destination must be a fresh, empty bucket bound
-to the same immutable creator account, still named `username-…`, with WRITE
-permission for that account. The current account budget must be nonzero. READ
-permission is sufficient on the source, including a locked source. System
-buckets are excluded. Existing source and destination lifecycle, COW and storage
-policy checks remain in force.
+With `BUCKET_CLONE(source:ID, destination:ID, name:Text)` the coordinator
+publishes the new bucket, both COW links and their generation in one catalog
+update. A rejected quota check leaves no destination behind. The caller must
+have READ on the source, a nonzero prefix quota and a name under its own
+`username-` prefix. A locked source is readable. System buckets are excluded.
+The destination inherits the account's placement policy and charges inherited
+logical bytes to its prefix quota. It gets an independent ACL.
 
-The snapshot's inherited logical bytes count against the combined prefix budget.
-An over-budget clone fails before publishing either COW edge. Copying does not
-copy source ACLs or grant source write access; the new bucket retains its own
-ACL. A later source change or ACL revocation does not retroactively revoke a
-snapshot already granted to its owner. Revocation before publication prevents a
-new clone. The receiving cluster coordinator independently rechecks permissions;
-a bucket-bound object connection never obtains clone/administration privileges.
+The two-ID form links an existing empty destination. It requires WRITE and
+ownership of that bucket under the current prefix. Both forms recheck access
+at the coordinator. A later source change or ACL revocation leaves previously
+granted snapshots intact.
 
 Go callers can use `CreatePrefixBucketCopy(ctx, endpoint, username, password,
-name, sourceID)` or create a bucket first and call `ClonePrefixBucket` with a
-stable operation ID. The convenience helper performs two operations: a failed
-clone may leave the newly created destination empty. It returns the destination
-ID even on failure. Reconcile uncertain outcomes and retry the clone with
-`operation=client.ID(destination)` rather than creating another bucket. A retry
-of the same completed clone preserves that original snapshot, even after the
-source changes. Reusing an operation ID with different inputs is rejected.
+name, sourceID)`. It returns the destination ID even on error. Retry an
+uncertain result with `CreatePrefixBucketCopyWithID`, passing the same arguments
+and that ID. The operation ID is stable across retries. For a separately
+provisioned empty bucket use `ClonePrefixBucket` with its own operation ID.
 
 ## Accounting and concurrency
 

@@ -211,7 +211,11 @@ func (s *Server) validateUserQuotaClone(changes []BucketDescription) error {
 	for i, d := range descriptions {
 		if next, ok := byID[d.ID]; ok {
 			descriptions[i] = next
+			delete(byID, d.ID)
 		}
+	}
+	for _, d := range byID {
+		descriptions = append(descriptions, d)
 	}
 	view := &systemView{descriptions: descriptions, placement: s.placement.Load()}
 	if current := s.currentSystem.Load(); current != nil {

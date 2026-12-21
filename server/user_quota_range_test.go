@@ -201,9 +201,11 @@ func TestUserQuotaCOWReplicaPromotionLogicalCut(t *testing.T) {
 			if err := from.node.scopes.move(ctx, p); err != nil {
 				t.Fatal(err)
 			}
-			if snap, err := from.node.cowCaptureLocal(ctx, child.ID(), volume.ObjectID{0x83}, true); statusOf(err) != 503 {
+			snap, err := from.node.cowCaptureLocal(ctx, child.ID(), volume.ObjectID{0x83}, true)
+			redirect, ok := err.(*objectRedirect)
+			if snap != nil || !ok || redirect.status() != 301 || redirect.patch.Entries[0].Locations[0].Node != p.Target {
 				snap.close()
-				t.Fatal("old-owner metadata accepted after commit", err)
+				t.Fatal("OLD must redirect metadata to the committed owner", err)
 			}
 			for _, n := range []*daemonTestNode{first, second} {
 				n.node.scopes.mu.Lock()

@@ -77,7 +77,23 @@ func (s *Server) plannedUserQuotaUsage(view *systemView, owner string) (uint64, 
 			_, known := s.bucketsByID[id]
 			s.bucketMu.RUnlock()
 			fresh := false
+			var inherited uint64
 			for _, r := range d.Receipts {
+				if !known && r.Status == 200 && r.Opcode == client.BucketClone && len(d.ClonePeers) == 1 && d.ClonePeers[0].Link == r.ID && d.ClonePeers[0].Direction == "parent" {
+					source, err := s.Bucket(mustBucketID(d.ClonePeers[0].Bucket))
+					if err != nil {
+						return 0, err
+					}
+					if s.controller != nil && !sameClonePrimaries(s.placement.Load().bucketEntries(client.ID(source.ID())), view.placement.bucketEntries(client.ID(id))) {
+						return 0, fail(503, "clone quota requires matching primary ranges")
+					}
+					inherited, err = source.logicalUsage()
+					if err != nil {
+						return 0, err
+					}
+					fresh = true
+					break
+				}
 				if r.Status == 201 && (r.Opcode == client.BucketCreate || r.Opcode == client.BucketCreateInGroup) {
 					fresh = true
 					break
@@ -86,7 +102,11 @@ func (s *Server) plannedUserQuotaUsage(view *systemView, owner string) (uint64, 
 			if known || !fresh {
 				return 0, fail(503, "prospective account bucket has no authoritative namespace")
 			}
-			if err := s.stageUserQuotaUsageCut(round, id, plannedScope, 0); err != nil {
+			total, err = checkedUserQuotaSum(total, inherited)
+			if err != nil {
+				return 0, err
+			}
+			if err := s.stageUserQuotaUsageCut(round, id, plannedScope, inherited); err != nil {
 				return 0, err
 			}
 			continue

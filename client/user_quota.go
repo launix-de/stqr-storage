@@ -303,12 +303,19 @@ func SetUserQuota(ctx context.Context, endpoint, username, password string, user
 // it identifies this same snapshot and must never be reused with other inputs.
 // This control request does not change a bucket-bound Client's capabilities.
 func ClonePrefixBucket(ctx context.Context, endpoint, username, password string, source, destination BucketID, operation ID) error {
+	return cloneBucket(ctx, endpoint, username, password, source, destination, operation, "")
+}
+
+func cloneBucket(ctx context.Context, endpoint, username, password string, source, destination BucketID, operation ID, name string) error {
 	if operation == (ID{}) || source == destination {
 		return ErrRange
 	}
 	e := Encoder{}
 	e.ID(ID(source))
 	e.ID(ID(destination))
+	if name != "" {
+		e.Text(name)
+	}
 	raw, err := userControlRequest(ctx, endpoint, username, password, BucketClone, e.B, operation)
 	if err != nil {
 		return err
@@ -318,12 +325,7 @@ func ClonePrefixBucket(ctx context.Context, endpoint, username, password string,
 	return d.Done()
 }
 
-// CreatePrefixBucketCopy creates name and links a COW snapshot from source.
-// On failure destination is returned for reconciliation and may be absent/empty;
-// creation and cloning are two explicit operations, not a cross-request atomic
-// transaction. The clone operation ID is derived from the destination with a
-// separate domain so it cannot collide with the preceding create receipt.
-// Retry only ClonePrefixBucket with operation=PrefixCloneOperationID(destination).
+// PrefixCloneOperationID binds retries to one destination.
 func PrefixCloneOperationID(destination BucketID) ID {
 	hash := sha256.New()
 	hash.Write([]byte("stqr-prefix-clone-v1"))
@@ -333,10 +335,16 @@ func PrefixCloneOperationID(destination BucketID) ID {
 	return id
 }
 
+// CreatePrefixBucketCopy publishes a fresh bucket and its snapshot together.
+// Retry an uncertain operation with the returned ID and the same inputs.
 func CreatePrefixBucketCopy(ctx context.Context, endpoint, username, password, name string, source BucketID) (BucketID, error) {
-	destination, err := CreatePrefixBucket(ctx, endpoint, username, password, name)
-	if err != nil {
-		return destination, err
+	destination := BucketID(NewRequestID())
+	return destination, CreatePrefixBucketCopyWithID(ctx, endpoint, username, password, name, source, destination)
+}
+
+func CreatePrefixBucketCopyWithID(ctx context.Context, endpoint, username, password, name string, source, destination BucketID) error {
+	if name == "" || destination == (BucketID{}) {
+		return ErrRange
 	}
-	return destination, ClonePrefixBucket(ctx, endpoint, username, password, source, destination, PrefixCloneOperationID(destination))
+	return cloneBucket(ctx, endpoint, username, password, source, destination, PrefixCloneOperationID(destination), name)
 }

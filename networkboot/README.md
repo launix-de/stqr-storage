@@ -586,8 +586,10 @@ is needed for this runtime update. The shared lower stays unchanged. Since this
 PXE session supplies its own network configuration and identity, cloud metadata
 initialization and local GRUB bookkeeping are disabled in the private clone.
 
-The normal boot uses generic bucket COW. Its clone has a stable filesystem root
-and can be mounted writable by itself; changes never modify the published image.
+The gateway creates the boot bucket and its COW links in one catalog update.
+It then updates the inherited manifest to point at the new root and syncs it
+before handing the session to the guest. The guest mounts that root writable.
+Changes stay private to the clone.
 The older `--reuse` mode still uses the STOR/STOM filesystem overlay format.
 There is no SquashFS, Linux OverlayFS, NFS root or NBD root upper in the normal
 boot path. QEMU's builder disk still uses the independent NBD frontend.

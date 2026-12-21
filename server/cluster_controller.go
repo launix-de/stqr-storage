@@ -231,6 +231,13 @@ func (c *clusterController) patches(membership client.Membership, descriptions [
 				patch.Entries = append([]client.RangeEntry(nil), old.Entries...)
 			}
 		}
+		// A fresh compatible child starts on exactly its parent's owners.
+		if patch.Bucket == (client.ID{}) && len(description.ClonePeers) == 1 && !description.CloneDetach && description.ClonePeers[0].Direction == "parent" && image != nil {
+			parent := client.ID(mustBucketID(description.ClonePeers[0].Bucket))
+			if entries := image.bucketEntries(parent); len(entries) > 0 {
+				patch = client.MapPatch{Bucket: client.ID(id), ToEnd: true, Entries: entries}
+			}
+		}
 		if patch.Bucket == (client.ID{}) {
 			patch = client.MapPatch{Bucket: client.ID(id), ToEnd: true, Entries: []client.RangeEntry{{PolicyVersion: description.Policy.Version, OwnerEpoch: 1, Locations: []client.Location{{Node: c.coordinator.ledger.node, Class: uint8(bucketClass(description.Policy))}}}}}
 			if c.server.scopes != nil {

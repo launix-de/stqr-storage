@@ -35,7 +35,7 @@ func addCOWPublicationIdentities(mask *stripelock.Set, before, after []BucketDes
 	}
 	for _, d := range after {
 		prior, exists := old[d.ID]
-		if !exists || prior.DeletionComplete != d.DeletionComplete || prior.CloneDetach != d.CloneDetach || !reflect.DeepEqual(prior.ClonePeers, d.ClonePeers) {
+		if !exists || !sameCOWTopology(prior, d) {
 			mark(d)
 			if exists {
 				mark(prior)

@@ -496,7 +496,7 @@ func (i BucketInfo) MarshalBinary() ([]byte, error) {
 // must fit MaxBufferedRead. Payload object sizes are unrelated to this budget.
 type BucketCatalog struct {
 	admin     *volume.Volume
-	onSave    func(BucketDescription)
+	onSave    func(...BucketDescription)
 	onRemove  func(BucketDescription)
 	upgrading bool // startup-only enrichment of unchanged legacy storage contracts
 }
@@ -657,89 +657,12 @@ func (c *BucketCatalog) LookupName(name string) (*Bucket, error) {
 // a catalog entry: deletion is first described by State=deleting. Payload cleanup
 // and physical reservations are intentionally outside this metadata library.
 func (c *BucketCatalog) Save(d BucketDescription, expectedRevision uint64) (*Bucket, error) {
-	if expectedRevision == math.MaxUint64 {
-		return nil, ErrBucketInvalid
-	}
-	d.Schema = bucketDescriptionSchema(d)
-	d.Revision = expectedRevision + 1
-	d, err := normalizeBucketDescription(d)
-	if err != nil {
+	d.Revision = expectedRevision
+	var saved BucketDescription
+	if err := c.saveCatalog([]BucketDescription{d}, &saved); err != nil {
 		return nil, err
 	}
-	for attempt := 0; attempt < 64; attempt++ {
-		hashes, descriptions, before, err := c.load()
-		if err != nil {
-			return nil, err
-		}
-		index := -1
-		var previous *BucketDescription
-		candidate := cloneBucketDescription(d)
-		for i, current := range descriptions {
-			if current.ID == d.ID {
-				copy := cloneBucketDescription(current)
-				previous = &copy
-				index = i
-				// Cleanup relies on a committed deletion being irreversible even
-				// when physical I/O runs outside node admission.
-				if current.State == BucketDeleting && (candidate.State != BucketDeleting || candidate.Name != current.Name || current.DeletionComplete && !candidate.DeletionComplete) {
-					return nil, ErrBucketConflict
-				}
-				if current.State != BucketDeleting && candidate.State == BucketDeleting {
-					candidate.Name = unusedDeletedBucketName(current.Name, descriptions)
-				}
-				if err := validateBucketLineageEdit(current, candidate); err != nil {
-					return nil, err
-				}
-				if current.Format != "" && current.Format != d.Format {
-					return nil, ErrBucketInvalid
-				}
-				if current.Encrypted != candidate.Encrypted || current.Encrypted && len(current.Grants) > 0 && len(candidate.Grants) == 0 && candidate.State != BucketDeleting {
-					return nil, ErrBucketInvalid
-				}
-				if current.Revision != expectedRevision {
-					return nil, ErrBucketConflict
-				}
-				if !c.upgrading && (d.Policy.Version < current.Policy.Version || (d.Policy != current.Policy && d.Policy.Version == current.Policy.Version)) {
-					return nil, ErrBucketInvalid
-				}
-			}
-		}
-		for _, current := range descriptions {
-			if current.ID != candidate.ID && current.Name == candidate.Name && !current.DeletionComplete && !candidate.DeletionComplete {
-				return nil, ErrBucketConflict
-			}
-		}
-		if (index < 0 && expectedRevision != 0) || (index >= 0 && expectedRevision == 0) {
-			return nil, ErrBucketConflict
-		}
-		hash, err := c.persistDescription(candidate)
-		if err != nil {
-			return nil, err
-		}
-		if index < 0 {
-			hashes = append(hashes, hash)
-		} else {
-			hashes[index] = hash
-		}
-		sort.Slice(hashes, func(i, j int) bool { return bytes.Compare(hashes[i][:], hashes[j][:]) < 0 })
-		var list []byte
-		for _, id := range hashes {
-			list = append(list, id[:]...)
-		}
-		if len(list) > volume.MaxBufferedRead {
-			return nil, volume.ErrRange
-		}
-		err = c.publishCandidate(candidate, previous, descriptions, before, list)
-		if errors.Is(err, volume.ErrPrecondition) {
-			continue
-		}
-		if err != nil {
-			return nil, err
-		}
-
-		return bucketSnapshot(candidate), nil
-	}
-	return nil, ErrBucketConflict
+	return bucketSnapshot(saved), nil
 }
 
 // Choose from the committed original name on every catalog CAS attempt. Keep

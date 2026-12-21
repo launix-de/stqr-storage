@@ -119,13 +119,21 @@ func (s *Server) installSystemAuthorityAttemptMask(view *systemView, writes []st
 	for _, index := range writes {
 		mask.Add(index, true)
 	}
-	if s.systemRecoveryNeedsInventory(view, node) {
+	recovering := s.systemRecoveryNeedsInventory(view, node)
+	if recovering {
 		mask.Add(s.inventoryStripe(), true)
 	}
 	// Catch-up can install a committed view after its original control slot
 	// was retired. Bridge the RAM policy cut to native guaranteed-reserve
 	// installation with a process-local fence, independently of that slot.
-	followup, err := s.control.prepareFollowupAdmission(controlClaim{GlobalBarrier: true})
+	// An ordinary catalog publication with no quota floors has no second
+	// data-plane transition. The changed identities already cover the cut.
+	barrier := recovering || prior == nil || prior.manifest.Membership.Epoch != view.manifest.Membership.Epoch ||
+		len(prior.manifest.Quotas)+len(view.manifest.Quotas)+len(prior.manifest.QuotaReserves)+len(view.manifest.QuotaReserves) > 0
+	if pending := s.control.followup.Load(); pending != nil {
+		barrier = barrier || pending.claim.GlobalBarrier
+	}
+	followup, err := s.control.prepareFollowupAdmission(controlClaim{GlobalBarrier: barrier})
 	if err != nil {
 		return err
 	}

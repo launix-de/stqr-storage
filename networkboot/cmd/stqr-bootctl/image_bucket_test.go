@@ -119,9 +119,12 @@ func imageTestNode(t *testing.T) (config, *[]string, *imageListener) {
 			if e == nil && m.Opcode == client.UserCreate {
 				listener.userCreates.Add(1)
 			}
-			if e == nil && (m.Opcode == client.BucketCreate || m.Opcode == client.BucketCreateInGroup) {
+			if e == nil && (m.Opcode == client.BucketCreate || m.Opcode == client.BucketCreateInGroup || m.Opcode == client.BucketClone && len(m.Body) > 32) {
 				d := client.Decoder{B: m.Body}
-				if m.Opcode == client.BucketCreateInGroup {
+				if m.Opcode == client.BucketClone {
+					d.ID()
+					d.ID()
+				} else if m.Opcode == client.BucketCreateInGroup {
 					d.U16()
 					d.ID()
 				} else {

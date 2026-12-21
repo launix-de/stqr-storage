@@ -14,6 +14,9 @@ import (
 // coordinate application writers; the server does not hold a bucket lock
 // across the scan and the deletes.
 func (s *Server) executeBucketCopy(ctx context.Context, m client.Message, p principal) (out []byte, err error) {
+	if m.Opcode == client.BucketClone {
+		return s.cloneCow(ctx, m, p)
+	}
 	s.opMu.Lock()
 	_, err = s.requireBucketAdminOperation(m, p)
 	s.opMu.Unlock()
@@ -22,15 +25,8 @@ func (s *Server) executeBucketCopy(ctx context.Context, m client.Message, p prin
 	}
 	d := client.Decoder{B: m.Body}
 	srcID := volume.ID(d.ID())
-	dstID := srcID
-	if m.Opcode == client.BucketClone {
-		dstID = volume.ID(d.ID())
-	}
-	if d.Done() != nil || srcID == systemBucket || dstID == systemBucket || m.Opcode == client.BucketClone && srcID == dstID {
-		return nil, fail(400, "invalid clear/clone buckets")
-	}
-	if m.Opcode == client.BucketClone {
-		return s.cloneCow(ctx, m, p)
+	if d.Done() != nil || srcID == systemBucket || m.Opcode != client.BucketClear {
+		return nil, fail(400, "invalid bucket clear")
 	}
 	if s.controller != nil {
 		return s.clusterBucketCopy(ctx, m, p)

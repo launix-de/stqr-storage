@@ -5,7 +5,6 @@ import (
 	"strings"
 
 	"github.com/launix-de/stqr-storage/client"
-	"github.com/launix-de/stqr-storage/volume"
 )
 
 // authorizePrefixClone runs under admission, including again in the clone's
@@ -14,10 +13,9 @@ import (
 // current prefix and WRITE permission must all agree. It is not a general grant
 // to clear, overwrite, administer or copy into somebody else's namespace.
 func (s *Server) authorizePrefixClone(m client.Message, user account) (account, error) {
-	d := client.Decoder{B: m.Body}
-	source, destination := volume.ID(d.ID()), volume.ID(d.ID())
-	if d.Done() != nil || source == destination || source == systemBucket || destination == systemBucket {
-		return account{}, fail(400, "invalid clone namespaces")
+	source, destination, name, err := decodeClone(m)
+	if err != nil {
+		return account{}, err
 	}
 	if user.PrefixQuota == 0 {
 		return account{}, ErrBucketForbidden
@@ -33,6 +31,17 @@ func (s *Server) authorizePrefixClone(m client.Message, user account) (account, 
 	info, err := src.Info(uid, false)
 	if err != nil || info.Permissions&BucketRead == 0 {
 		return account{}, ErrBucketForbidden
+	}
+	if name != "" {
+		if !strings.HasPrefix(name, user.Name+"-") {
+			return account{}, ErrBucketForbidden
+		}
+		if !s.metadataPreview {
+			if err := s.requireUserQuotaActivation(s.ctx); err != nil {
+				return account{}, err
+			}
+		}
+		return user, nil
 	}
 	dst, err := s.Bucket(destination)
 	if err != nil {

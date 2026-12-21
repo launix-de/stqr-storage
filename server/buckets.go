@@ -129,35 +129,38 @@ func (s *Server) bucketInfo(m client.Message, p principal) ([]byte, error) {
 
 // publishBucket runs only after the description and replacement catalog synced.
 // Existing handles retain the same RAM object across configuration changes.
-func (s *Server) publishBucket(d BucketDescription) {
-	id, _ := bucketID(d.ID)
+func (s *Server) publishBucket(changes ...BucketDescription) {
 	s.bucketMu.Lock()
 	defer s.bucketMu.Unlock()
-	b := s.bucketsByID[id]
-	if b == nil {
-		b = bucketSnapshot(d)
-		b.server = s
-		s.bucketsByID[id] = b
-		s.cowTopologyCache.revision.Add(1)
-	} else {
-		b.mu.Lock()
-		old := b.description
-		if old.Revision >= d.Revision {
+	for _, next := range changes {
+		d := cloneBucketDescription(next)
+		id, _ := bucketID(d.ID)
+		b := s.bucketsByID[id]
+		if b == nil {
+			b = bucketSnapshot(d)
+			b.server = s
+			s.bucketsByID[id] = b
+			s.cowTopologyCache.revision.Add(1)
+		} else {
+			b.mu.Lock()
+			old := b.description
+			if old.Revision >= d.Revision {
+				b.mu.Unlock()
+				continue
+			}
+			if s.bucketsByName[old.Name] == b {
+				delete(s.bucketsByName, old.Name)
+			}
+			s.changeBucketGroupCounts(old, false)
+			b.setDescription(d)
 			b.mu.Unlock()
-			return
 		}
-		if s.bucketsByName[old.Name] == b {
-			delete(s.bucketsByName, old.Name)
+		s.changeBucketGroupCounts(d, true)
+		if !d.DeletionComplete {
+			s.bucketsByName[d.Name] = b
 		}
-		s.changeBucketGroupCounts(old, false)
-		b.setDescription(d)
-		b.mu.Unlock()
+		s.invalidateBucketConnections(b, d)
 	}
-	s.changeBucketGroupCounts(d, true)
-	if !d.DeletionComplete {
-		s.bucketsByName[d.Name] = b
-	}
-	s.invalidateBucketConnections(b, d)
 	s.publishQuotaPoliciesLocked()
 }
 
