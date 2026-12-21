@@ -15,7 +15,7 @@ import (
 )
 
 func TestUsageAdmissionContentionUnwindsAndCancelsBeforePublication(t *testing.T) {
-	s := testServer(t)
+	s := startDaemonTestNode(t, t.TempDir()+"/usage.yaml", nil, false).node
 	v := addReplicaDataVolume(t, s, "usage-wait", "hdd", 8<<20)
 	b, _ := createProtocolBucket(t, s, "usage-wait")
 	actor := quotaPrincipal(t, s)
@@ -85,13 +85,14 @@ func TestUsageAdmissionContentionUnwindsAndCancelsBeforePublication(t *testing.T
 }
 
 func TestUsageAdmissionUnknownIsNotMutexContention(t *testing.T) {
-	s := testServer(t)
+	s := startDaemonTestNode(t, t.TempDir()+"/usage.yaml", nil, false).node
 	addReplicaDataVolume(t, s, "usage-unknown", "hdd", 8<<20)
-	b, _ := createProtocolBucket(t, s, "usage-unknown")
+	b := createQuotaBucket(t, s, "usage-unknown", "logical", 0, 16)
 	b.usage.mu.Lock()
-	b.usage.bootstrapActive = true
+	b.usage.invalidate()
+	b.usage.activeAdmissions++
 	b.usage.mu.Unlock()
-	defer func() { b.usage.mu.Lock(); b.usage.bootstrapActive = false; b.usage.mu.Unlock() }()
+	defer func() { b.usage.mu.Lock(); b.usage.activeAdmissions--; b.usage.mu.Unlock() }()
 	_, err := b.Put(context.Background(), quotaPrincipal(t, s), volume.ObjectID{31: 9}, []byte("not admitted"), volume.Options{Accepted: true})
 	var wait *usageAdmissionWait
 	if statusOf(err) != 503 || errors.As(err, &wait) {

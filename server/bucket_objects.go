@@ -870,15 +870,8 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 		}
 	}
 	if !trackLogical && d.PrefixOwnerID != "" {
-		// Cold bootstrap may hold usage.mu across an unavailable ancestor.
-		// Never wait for it under node admission, and exclude bootstrap from
-		// every admitted publisher, including legacy replica publication.
 		if !b.usage.mu.TryLock() {
-			return volume.Result{}, fail(503, "prefix logical usage bootstrap is busy")
-		}
-		if b.usage.bootstrapActive {
-			b.usage.mu.Unlock()
-			return volume.Result{}, fail(503, "prefix logical usage bootstrap is active")
+			return volume.Result{}, fail(503, "prefix logical usage is busy")
 		}
 		b.usage.activeAdmissions++
 		b.usage.mu.Unlock()

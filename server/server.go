@@ -42,8 +42,6 @@ type Server struct {
 	cowTopologyCache cowTopologyCache
 	durability       durabilityState
 
-	membershipJobs map[*volume.Volume]*membershipJob
-
 	objectSubscriptions    objectSubscriptionRegistry
 	recoveryVolumes        map[volume.ID]*stagedRecoveryVolume
 	authority              *volumeAuthorityState

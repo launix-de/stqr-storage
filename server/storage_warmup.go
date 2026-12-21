@@ -194,7 +194,6 @@ func (s *Server) WaitStorageReady(ctx context.Context) error {
 }
 
 func (s *Server) startStorageWorkers(opts Options) {
-	s.startVolumeMemberships()
 	s.startDurabilityCleanup()
 	s.startBucketReclaimer()
 	for _, v := range s.running.Volumes {

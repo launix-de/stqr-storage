@@ -589,10 +589,10 @@ func TestUserQuotaBusyBootstrapDoesNotHoldGlobalReservations(t *testing.T) {
 	}
 }
 
-func TestUserQuotaBootstrapActiveRejectsPublisherBeforeBytes(t *testing.T) {
+func TestUserQuotaUnknownUsageRejectsPublisherBeforeBytes(t *testing.T) {
 	for _, limit := range []int64{10, -1} {
 		t.Run(fmt.Sprint(limit), func(t *testing.T) {
-			s := testServer(t)
+			s := startDaemonTestNode(t, t.TempDir()+"/quota.yaml", nil, false).node
 			addTestVolume(t, s, "bootstrap-publisher", "hdd", 16<<20)
 			actor := prefixTestUser(t, s, "bootstrap-publisher", limit)
 			b := prefixCreate(t, s, actor, "bootstrap-publisher-data")
@@ -600,27 +600,35 @@ func TestUserQuotaBootstrapActiveRejectsPublisherBeforeBytes(t *testing.T) {
 				t.Fatal(err)
 			}
 			b.usage.mu.Lock()
-			b.usage.bootstrapActive = true
+			b.usage.activeAdmissions++
 			b.usage.valid = false
 			b.usage.mu.Unlock()
 			opt := parallelOpts()
 			_, err := b.Put(context.Background(), actor, volume.ObjectID{2}, []byte("y"), opt)
-			if statusOf(err) != 503 {
-				t.Fatal("publisher passed active bootstrap", err)
-			}
-			if _, _, e := b.Get(context.Background(), actor, volume.ObjectID{2}); !errors.Is(e, volume.ErrNotFound) {
-				t.Fatal("rejected publisher wrote bytes", e)
+			if limit >= 0 {
+				if statusOf(err) != 503 {
+					t.Fatal("finite quota admitted unknown usage", err)
+				}
+				if _, _, e := b.Get(context.Background(), actor, volume.ObjectID{2}); !errors.Is(e, volume.ErrNotFound) {
+					t.Fatal("rejected publisher wrote bytes", e)
+				}
+			} else if err != nil {
+				t.Fatal("unlimited publisher stalled", err)
 			}
 			b.usage.mu.Lock()
+			b.usage.activeAdmissions--
 			active := b.usage.activeAdmissions
-			b.usage.bootstrapActive = false
-			b.usage.valid = true
 			b.usage.mu.Unlock()
 			if active != 0 {
-				t.Fatal("failed publisher leaked admission", active)
+				t.Fatal("leaked admission", active)
 			}
-			if _, err = b.Put(context.Background(), actor, volume.ObjectID{2}, []byte("y"), opt); err != nil {
-				t.Fatal("same request failed after bootstrap", err)
+			if _, err = b.logicalUsage(); err != nil {
+				t.Fatal(err)
+			}
+			if limit >= 0 {
+				if _, err = b.Put(context.Background(), actor, volume.ObjectID{2}, []byte("y"), opt); err != nil {
+					t.Fatal(err)
+				}
 			}
 			b.usage.mu.Lock()
 			active = b.usage.activeAdmissions

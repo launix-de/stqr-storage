@@ -50,7 +50,7 @@ func (b *Bucket) beginParallelUsage(physicalOnly bool) error {
 	}
 	defer u.mu.Unlock()
 	placement, revision := b.usageStamp()
-	if u.bootstrapActive || !physicalOnly && (!u.valid || u.placement != placement || u.generation != revision) {
+	if !physicalOnly && (!u.valid || u.placement != placement || u.generation != revision) {
 		return &exclusiveMutationRetry{}
 	}
 	u.activeAdmissions++
@@ -216,9 +216,6 @@ func (s *Server) reserveMutationQuota(b *Bucket, d BucketDescription, device vol
 		return nil, &usageAdmissionWait{bucket: b}
 	}
 	defer u.mu.Unlock()
-	if u.bootstrapActive {
-		return nil, &exclusiveMutationRetry{}
-	}
 	placement, revision := b.usageStamp()
 	if kind != mutationPhysicalOnlyQuota && (!u.valid || u.placement != placement || u.generation != revision) {
 		return nil, &exclusiveMutationRetry{}
@@ -788,7 +785,7 @@ func (s *Server) quotaDonationUsage(domain client.ID, accounting string) (uint64
 	// a cold scalar from maintained native aggregates before q.mu; false
 	// forbids scheduling a census when the aggregate cut is unavailable.
 	if accounting != "physical" && !user {
-		if _, err := members[0].observedLogicalUsageMode(false); err != nil {
+		if _, err := members[0].observedLogicalUsage(); err != nil {
 			return 0, err
 		}
 	}
@@ -817,7 +814,7 @@ func (s *Server) quotaDonationUsage(domain client.ID, accounting string) (uint64
 	// between the readiness check above and this final scalar cut.
 	placement, revision := members[0].usageStamp()
 	current, err := members[0].refreshLogicalUsageStampLocked(placement, revision)
-	if err == nil && (!current || u.bootstrapActive) {
+	if err == nil && !current {
 		err = &exclusiveMutationRetry{}
 	}
 	used = addCapacity(u.bytes, u.reservedGrowth)

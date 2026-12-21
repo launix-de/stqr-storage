@@ -382,7 +382,6 @@ func (s *Server) AddVolume(id string, r AddVolumeRequest) (op Operation, err err
 	keep = true
 	s.invalidateAttachedLogicalUsage(rows)
 	inventory.Close()
-	s.startVolumeMembership(v)
 	s.scopes.requestRebuild()
 	op.VolumeID = vid
 	op, err = s.finishOperation(op, nil)

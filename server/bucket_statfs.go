@@ -44,7 +44,7 @@ func (s *Server) executeBucketStatFS(ctx context.Context, m client.Message, p pr
 	if ownerQuota < 0 && desc.Policy.Limits.Unlimited && !physicalPool {
 		// Preserve known logical occupancy; a cold unlimited probe can use its
 		// physical pool immediately without scheduling a namespace census.
-		_, usageErr := b.observedLogicalUsageMode(false)
+		_, usageErr := b.observedLogicalUsage()
 		physicalPool = usageErr != nil
 	}
 	// Account quotas charge logical bytes, so the displayed bucket usage must

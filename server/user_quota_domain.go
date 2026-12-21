@@ -223,7 +223,7 @@ func (s *Server) parallelUserQuotaUsedLocked(members []*Bucket) (uint64, error) 
 		// Unpublished replicated growth is already retained in q.userReserved.
 		// Requiring a zero-pending receipt census would reject every concurrent
 		// prefix write and force normal requests back into disk scans.
-		valid := !u.bootstrapActive && current
+		valid := current
 		value := u.bytes
 		u.mu.Unlock()
 		if !valid {

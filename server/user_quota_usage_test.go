@@ -726,10 +726,10 @@ func TestUserQuotaColdInheritanceAvoidsBusyVolume(t *testing.T) {
 		t.Fatal("stale cold cut was published", err)
 	}
 	child.usage.mu.Lock()
-	valid, active := child.usage.valid, child.usage.bootstrapActive
+	valid := child.usage.valid
 	child.usage.mu.Unlock()
-	if valid || active {
-		t.Fatal("stale proof remained ready or bootstrap leaked", valid, active)
+	if valid {
+		t.Fatal("stale proof remained ready")
 	}
 }
 

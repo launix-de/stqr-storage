@@ -55,12 +55,6 @@ func TestUnboundUsageExcludesZeroOtherVolumesWithoutCensus(t *testing.T) {
 		if got := d.U64(); got != 4 || d.Done() != nil {
 			t.Fatal("wrong maintained usage", got)
 		}
-		b.usage.mu.Lock()
-		scheduled := b.usage.bootstrapActive || b.usage.backgroundScheduled
-		b.usage.mu.Unlock()
-		if scheduled {
-			t.Fatal("zero-candidate proof scheduled a descriptor census")
-		}
 		for _, v := range stores {
 			after := v.IOStats()
 			prior := before[v]
@@ -83,7 +77,7 @@ func TestUnboundUsageExcludesZeroOtherVolumesWithoutCensus(t *testing.T) {
 	b.usage.mu.Lock()
 	b.usage.invalidate()
 	b.usage.mu.Unlock()
-	if _, err = b.observedLogicalUsageMode(false); statusOf(err) != 503 {
+	if _, err = b.observedLogicalUsage(); statusOf(err) != 503 {
 		t.Fatal("zero-byte record falsely proved empty candidate", err)
 	}
 }

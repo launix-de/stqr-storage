@@ -21,9 +21,6 @@ type bucketUsage struct {
 	reservedGrowth        uint64
 	activeTickets         uint64
 	activeAdmissions      uint64
-	bootstrapActive       bool
-	bootstrapPending      bool
-	backgroundScheduled   bool
 	changeSerial          uint64
 	replicaProofSequence  uint64
 	replicaProofPlacement *placementImage
@@ -74,8 +71,7 @@ func (b *Bucket) logicalUsage() (uint64, error) {
 
 // observedLogicalUsage is the normal request path. Reconstruction belongs to
 // explicit recovery/bootstrap, never a capacity probe or quota admission.
-func (b *Bucket) observedLogicalUsage() (uint64, error) { return b.observedLogicalUsageMode(true) }
-func (b *Bucket) observedLogicalUsageMode(bootstrap bool) (uint64, error) {
+func (b *Bucket) observedLogicalUsage() (uint64, error) {
 	if b.server.storageWarming.Load() {
 		return 0, b.server.storageUnavailable()
 	}
@@ -94,9 +90,6 @@ func (b *Bucket) observedLogicalUsageMode(bootstrap bool) (uint64, error) {
 		return 0, err
 	} else if current {
 		return u.bytes, nil
-	}
-	if u.bootstrapActive {
-		return 0, fail(503, "bucket logical usage bootstrap is active")
 	}
 	if u.activeAdmissions != 0 {
 		return 0, fail(503, "bucket usage awaits publishers")
