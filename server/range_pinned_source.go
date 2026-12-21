@@ -8,13 +8,12 @@ import (
 	"github.com/launix-de/stqr-storage/volume"
 )
 
-// Chunk boundaries are part of the existing snapshot digest wire contract.
-// Callers precharge the bounded scratch and encoded message copies before use.
+// Release local bandwidth admission before waiting for a peer.
 func (s *Server) walkRangePin(ctx context.Context, v *volume.Volume, pin *volume.PinnedRead, yield func(uint64, []byte) error) error {
 	if pin == nil {
 		return nil
 	}
-	buffer := make([]byte, min(pin.Info().Length, 1<<20))
+	buffer := make([]byte, min(pin.Info().Length, 128<<10))
 	for _, extent := range pin.Extents() {
 		if extent.Zero {
 			continue

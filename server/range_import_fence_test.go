@@ -70,7 +70,31 @@ func rangeImportFixture(t *testing.T) (*daemonTestNode, *daemonTestNode, *volume
 		}
 		time.Sleep(time.Millisecond)
 	}
-	b, _ := createProtocolBucket(t, source.node, "bulk-fence")
+	group := volume.ID(client.NewRequestID())
+	set := func(rev uint64, n *Server) {
+		storage := storagePolicy(DefaultBucketPolicy())
+		centralPGRequest(t, source.node, group, rev, PlacementMask{Nodes: []PlacementNode{{NodeID: n.scopes.node.String(), Mode: VolumesAll}}, Storage: &storage})
+	}
+	awaitReplicaDestinations(t, source.node, 2)
+	set(0, source.node)
+	id := client.NewRequestID()
+	var e client.Encoder
+	e.U16(1)
+	e.ID(id)
+	e.Text("bulk-fence")
+	e.ID(client.ID(group))
+	e.U8(0)
+	e.U64(0)
+	e.Bool(true)
+	e.U64(0)
+	e.U32(540)
+	if _, status, msg := adminBucketMessage(t, source.node, client.BucketCreateInGroup, e.B); status != 201 {
+		t.Fatal(status, msg)
+	}
+	b, err := source.node.Bucket(volume.ID(id))
+	if err != nil {
+		t.Fatal(err)
+	}
 	actor := userPrincipal(t, source.node)
 	for i := byte(1); i <= 8; i++ {
 		key := volume.ObjectID{i}
@@ -78,13 +102,30 @@ func rangeImportFixture(t *testing.T) (*daemonTestNode, *daemonTestNode, *volume
 			t.Fatal(err)
 		}
 	}
-	before, ok := source.node.routingPatch(b.ID(), volume.ObjectID{1})
-	if !ok {
-		t.Fatal("missing source map")
+	set(1, target.node)
+	coord := source.node
+	if target.node.scopes.node.String() < coord.scopes.node.String() {
+		coord = target.node
 	}
-	plan, err := planRangeMove(before, before.Entries[0], target.node.control.ledger.node, dst.Identity().VolumeID, uint8(volume.HDD), 2<<20)
+	catalog, _, _, err := coord.scopes.preparePGCatalog(time.Now())
 	if err != nil {
 		t.Fatal(err)
+	}
+	coord.scopes.replacePGCatalog(catalog)
+	if err = coord.scopes.advanceGroup(catalog, group.String()); err != nil {
+		t.Fatal(err)
+	}
+	before, ok := source.node.routingPatch(b.ID(), volume.ObjectID{1})
+	if !ok {
+		t.Fatal("missing CUR")
+	}
+	goal, ok := source.node.currentSystem.Load().next.lookup(id, client.ObjectID{1})
+	if !ok {
+		t.Fatal("missing NEXT")
+	}
+	plan, ok := source.node.scopes.diffPlacementTarget(placementTarget{description: b.Describe(), shape: placementShape{bucket: id, copies: 1}, locations: goal.Locations}, before)
+	if !ok || plan.Volume != identity.VolumeID {
+		t.Fatal("missing published transfer")
 	}
 	r := source.node.scopes
 	if err = r.reserve(plan); err != nil {
@@ -123,13 +164,40 @@ func rangeImportCrashImage(t *testing.T, probe *cleanupProbeIO) *volume.Volume {
 	return reopened
 }
 
+// Stop exactly before the first page checkpoint for crash injection.
+func (r *rangeManager) stageTestPage(ctx context.Context, p rangePlan) error {
+	v := r.sourceVolumes(p)[0]
+	h, err := v.Open(false)
+	if err != nil {
+		return err
+	}
+	rows, err := p.scanObjects(h, nil, 32)
+	h.Close()
+	if err != nil {
+		return err
+	}
+	for _, row := range rows {
+		if err = r.sendRecord(ctx, p, v, row.Key, row.Info); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *rangeManager) releaseTestPage(ctx context.Context, p rangePlan) error {
+	r.mu.Lock()
+	tx := r.txns[p.id()]
+	r.mu.Unlock()
+	return r.transferPage(ctx, p, tx, r.sourceVolumes(p)[0], nil, &keyCut{Through: p.lastKey()})
+}
+
 func TestRangeImportBulkNoSyncAndFinalReadyOutsideAdmission(t *testing.T) {
 	source, target, dst, probe, b, plan := rangeImportFixture(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	before := dst.IOStats()
 	journalBefore := target.node.scopes.journal.store.IOStats()
-	if _, _, err := source.node.scopes.sendSnapshot(ctx, plan, false); err != nil {
+	if err := source.node.scopes.stageTestPage(ctx, plan); err != nil {
 		t.Fatal(err)
 	}
 	if diff := dst.IOStats().SyncOps - before.SyncOps; diff != 0 {
@@ -161,9 +229,7 @@ func TestRangeImportBulkNoSyncAndFinalReadyOutsideAdmission(t *testing.T) {
 	if err != nil || !bytes.Equal(got, bytes.Repeat([]byte{1}, 32<<10)) {
 		t.Fatal("accepted import unavailable", err)
 	}
-	if err = source.node.scopes.fence(plan.id()); err != nil {
-		t.Fatal(err)
-	}
+
 	entered, release := make(chan struct{}), make(chan struct{})
 	defer func() {
 		select {
@@ -177,7 +243,7 @@ func TestRangeImportBulkNoSyncAndFinalReadyOutsideAdmission(t *testing.T) {
 	probe.release = release
 	probe.mu.Unlock()
 	done := make(chan error, 1)
-	go func() { _, _, err := source.node.scopes.sendSnapshot(ctx, plan, true); done <- err }()
+	go func() { err := source.node.scopes.releaseTestPage(ctx, plan); done <- err }()
 	select {
 	case <-entered:
 	case <-ctx.Done():
@@ -241,16 +307,14 @@ func TestRangeImportBulkNoSyncAndFinalReadyOutsideAdmission(t *testing.T) {
 func TestRangeImportFailedFenceCannotPublishReady(t *testing.T) {
 	source, target, dst, probe, _, plan := rangeImportFixture(t)
 	ctx := context.Background()
-	if _, _, err := source.node.scopes.sendSnapshot(ctx, plan, false); err != nil {
+	if err := source.node.scopes.stageTestPage(ctx, plan); err != nil {
 		t.Fatal(err)
 	}
-	if err := source.node.scopes.fence(plan.id()); err != nil {
-		t.Fatal(err)
-	}
+
 	probe.mu.Lock()
 	probe.fail = errors.New("injected final data fence failure")
 	probe.mu.Unlock()
-	if _, _, err := source.node.scopes.sendSnapshot(ctx, plan, true); err == nil {
+	if err := source.node.scopes.releaseTestPage(ctx, plan); err == nil {
 		t.Fatal("failed data fence acknowledged READY")
 	}
 	target.node.scopes.mu.Lock()
@@ -265,12 +329,19 @@ func TestRangeImportFailedFenceCannotPublishReady(t *testing.T) {
 	source.node.scopes.mu.Lock()
 	txn := source.node.scopes.txns[plan.id()]
 	committed := txn.decision != nil
-	fenced := txn.fenced
+	fenced := txn.sourceClosed()
 	source.node.scopes.mu.Unlock()
-	if committed || !fenced {
+	if committed || fenced {
 		t.Fatal("failed target fence changed source authority")
 	}
 }
+
+var rangeMemoBucket = func() volume.ID {
+	sum := sha256.Sum256([]byte("STQR private range transfer memos v1"))
+	var id volume.ID
+	copy(id[:], sum[:16])
+	return id
+}()
 
 func rangeMemoKey(plan [32]byte, object volume.ObjectID) volume.Key {
 	e := client.Encoder{}
@@ -283,7 +354,7 @@ func rangeMemoKey(plan [32]byte, object volume.ObjectID) volume.Key {
 func TestRangeImportProbeRejectsStaleDurableMemo(t *testing.T) {
 	source, target, dst, _, b, plan := rangeImportFixture(t)
 	ctx := context.Background()
-	if _, _, err := source.node.scopes.sendSnapshot(ctx, plan, false); err != nil {
+	if err := source.node.scopes.stageTestPage(ctx, plan); err != nil {
 		t.Fatal(err)
 	}
 	key := volume.Key{Bucket: b.ID(), Object: volume.ObjectID{1}}
@@ -326,7 +397,7 @@ func TestRangeImportProbeRejectsStaleDurableMemo(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err = source.node.scopes.sendSnapshot(ctx, plan, false); err != nil {
+	if err = source.node.scopes.stageTestPage(ctx, plan); err != nil {
 		t.Fatal(err)
 	}
 	h, err = dst.Open(false)
@@ -368,7 +439,14 @@ func checkLiveCheckpoint(t *testing.T, interrupt bool) {
 	defer stop()
 	moved := make(chan error, 1)
 	go func() {
-		_, _, err := source.node.scopes.transferSnapshot(attempt, plan, true, true)
+		r := source.node.scopes
+		r.mu.Lock()
+		tx := r.txns[plan.id()]
+		cut := &keyCut{Through: volume.ObjectID{1}}
+		tx.copying = cut
+		r.mu.Unlock()
+		v := r.sourceVolumes(plan)[0]
+		err := r.transferPage(attempt, plan, tx, v, []volume.ObjectRecord{{Key: volume.Key{Bucket: b.ID(), Object: cut.Through}}}, cut)
 		moved <- err
 	}()
 	select {
@@ -384,15 +462,33 @@ func checkLiveCheckpoint(t *testing.T, interrupt bool) {
 	if err != nil || !bytes.Equal(data, bytes.Repeat([]byte{1}, 32<<10)) {
 		t.Fatal("source read during cutover", err)
 	}
-	// The target is deliberately unable to acknowledge its checkpoint. Both
-	// same-key replacement and a second key in the same range must finish now.
+	// OLD must keep reads available and delete an unvisited key directly.
+	// Both mutations wait for the corresponding redirects before retrying on NEW.
 	opts := volume.Options{Accepted: true, RequestID: volume.ID(client.NewRequestID())}
-	if _, err = b.Put(ctx, p, id, bytes.Repeat([]byte{9}, len(data)), opts); err != nil {
-		t.Fatal(err)
-	}
+	put := make(chan error, 1)
+	replacement := bytes.Repeat([]byte{9}, len(data))
+	go func() { _, e := b.Put(ctx, p, id, replacement, opts); put <- e }()
 	other := volume.ObjectID{2}
-	if err = b.Delete(ctx, p, other, volume.Options{Accepted: true, RequestID: volume.ID(client.NewRequestID())}); err != nil {
-		t.Fatal(err)
+	del := volume.Options{Accepted: true, RequestID: volume.ID(client.NewRequestID())}
+	deleted := make(chan error, 1)
+	go func() { deleted <- b.Delete(ctx, p, other, del) }()
+	r := source.node.scopes
+	for {
+		r.mu.Lock()
+		queued := len(r.txns[plan.id()].priority)
+		r.mu.Unlock()
+		if queued == 2 {
+			break
+		}
+		select {
+		case e := <-put:
+			t.Fatal("premature PUT", e)
+		case e := <-deleted:
+			t.Fatal("premature DELETE", e)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case <-time.After(time.Millisecond):
+		}
 	}
 	if _, _, err = b.Get(ctx, p, other); !errors.Is(err, volume.ErrNotFound) {
 		t.Fatal("deleted key visible at OLD", err)
@@ -417,14 +513,25 @@ func checkLiveCheckpoint(t *testing.T, interrupt bool) {
 	if !interrupt && err != nil {
 		t.Fatal(err)
 	}
-	// Lose the final reply after destination READY. The ordinary restart
-	// path must recover this proof without replaying the copy in key order.
+	// Resume the same published plan even if the previous reply was lost.
 	if err = source.node.scopes.move(ctx, plan); err != nil {
 		t.Fatal("resume READY after foreground changes", err)
 	}
 	dst, err := target.node.Bucket(b.ID())
 	if err != nil {
 		t.Fatal(err)
+	}
+	for _, result := range []chan error{put, deleted} {
+		var redirect *objectRedirect
+		if e := <-result; !errors.As(e, &redirect) || redirect.patch.Entries[0].Locations[0].Node != plan.Target {
+			t.Fatal("missing redirect", e)
+		}
+	}
+	if _, e := dst.Put(ctx, p, id, replacement, opts); e != nil {
+		t.Fatal(e)
+	}
+	if e := dst.Delete(ctx, p, other, del); e != nil {
+		t.Fatal(e)
 	}
 	if data, _, err = dst.Get(ctx, p, id); err != nil || !bytes.Equal(data, bytes.Repeat([]byte{9}, 32<<10)) {
 		t.Fatal("late transfer overwrote PUT", err)

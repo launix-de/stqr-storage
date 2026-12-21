@@ -75,23 +75,10 @@ func (r *rangeManager) sendRecord(ctx context.Context, p rangePlan, v *volume.Vo
 	if err := call(peerRangeObject, func(e *client.Encoder) { encodeRangeInfo(e, key, info) }); err != nil {
 		return err
 	}
-	if pin != nil {
-		buf := make([]byte, 128<<10)
-		for _, span := range pin.Extents() {
-			if span.Zero {
-				continue
-			}
-			for at, end := span.Offset, span.Offset+span.Length; at < end; {
-				data := buf[:min(uint64(len(buf)), end-at)]
-				if _, err := pin.ReadAt(data, int64(at)); err != nil {
-					return err
-				}
-				if err := call(peerRangeChunk, func(e *client.Encoder) { e.U64(at); e.Blob(data) }); err != nil {
-					return err
-				}
-				at += uint64(len(data))
-			}
-		}
+	if err := r.server.walkRangePin(ctx, v, pin, func(at uint64, data []byte) error {
+		return call(peerRangeChunk, func(e *client.Encoder) { e.U64(at); e.Blob(data) })
+	}); err != nil {
+		return err
 	}
 	return call(peerRangeObjectEnd, func(e *client.Encoder) { e.ID(client.ID(key.Bucket)); e.B = append(e.B, key.Object[:]...) })
 }
