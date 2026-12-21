@@ -2,6 +2,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"path/filepath"
@@ -46,13 +47,31 @@ func (s *Server) quotaAdmission(store *volume.Volume, device client.ID) volume.A
 		if policies == nil {
 			return s.quotaReserve(device, change.After), nil
 		}
-		for _, d := range policies.descriptions {
-			p := quotaPolicy(d)
-			if d.DeletionComplete || d.ID == systemBucket.String() || p.Limits.Unlimited || p.Limits.Accounting != "physical" {
+		if change.Unchanged {
+			image := s.quotaUsage.Load()
+			if image == nil {
+				return 0, volume.ErrAccountingNotReady
+			}
+			if ticket != nil {
+				q.releasePhysicalLocked(ticket)
+			}
+			return s.quotaReserve(device, image.all[volume.ID(device)]), nil
+		}
+		// Shared B-tree bytes can change charges outside the modified bucket.
+		// Merge sorted counters once and look up only growing quota domains.
+		for _, row := range after {
+			bid, next := row.Bucket, row.Physical
+			p, finite := policies.physical[bid]
+			if !finite {
 				continue
 			}
-			bid, _ := bucketID(d.ID)
-			prior, next := storagePhysical(before, bid), storagePhysical(after, bid)
+			for len(before) > 0 && bytes.Compare(before[0].Bucket[:], bid[:]) < 0 {
+				before = before[1:]
+			}
+			var prior uint64
+			if len(before) > 0 && before[0].Bucket == bid {
+				prior = before[0].Physical
+			}
 			if next <= prior {
 				continue
 			}
@@ -195,7 +214,7 @@ func (s *Server) ensureQuotaPolicies() *quotaPolicyImage {
 // admission/stats need only these scalar policy fields, never ACLs, receipts,
 // clone graphs or local placement arrays. DesiredPolicy is separately owned.
 func (s *Server) publishQuotaPoliciesLocked() *quotaPolicyImage {
-	image := &quotaPolicyImage{prefixBuckets: make(map[string][]volume.ID), prefixDomains: make(map[client.ID]client.ID), source: s.currentSystem.Load(), descriptions: make([]BucketDescription, 0, len(s.bucketsByID))}
+	image := &quotaPolicyImage{physical: map[volume.ID]BucketPolicy{}, prefixBuckets: make(map[string][]volume.ID), prefixDomains: make(map[client.ID]client.ID), source: s.currentSystem.Load(), descriptions: make([]BucketDescription, 0, len(s.bucketsByID))}
 	for _, b := range s.bucketsByID {
 		d := b.storageDescription()
 		compact := BucketDescription{ID: d.ID, PrefixOwnerID: d.PrefixOwnerID, Policy: d.Policy, DeletionComplete: d.DeletionComplete}
@@ -204,6 +223,9 @@ func (s *Server) publishQuotaPoliciesLocked() *quotaPolicyImage {
 			compact.DesiredPolicy = &desired
 		}
 		image.descriptions = append(image.descriptions, compact)
+		if p := quotaPolicy(compact); !compact.DeletionComplete && compact.ID != systemBucket.String() && !p.Limits.Unlimited && p.Limits.Accounting == "physical" {
+			image.physical[newVolumeID(compact.ID)] = p
+		}
 		if d.PrefixOwnerID != "" && d.State != BucketDeleting && !d.DeletionComplete {
 			id, _ := bucketID(d.ID)
 			image.prefixBuckets[d.PrefixOwnerID] = append(image.prefixBuckets[d.PrefixOwnerID], id)
@@ -237,8 +259,8 @@ func (s *Server) applyQuotaProtectionLocked() error {
 			_, err := v.ConfigureAccounting(volume.AccountingOptions{
 				CachePath: filepath.Join(s.accountingDir, id.String()+".cache"),
 				Stamp:     stamp, Include: stamp.includesRecord,
-				Admission: s.quotaAdmission(v, client.ID(id)),
-				Observer:  func(usage volume.StorageSnapshot) { s.publishQuotaUsageSnapshot(id, usage) },
+				Admission: s.quotaAdmission(v, client.ID(id)), CompactAdmission: true,
+				Observer: func(usage volume.StorageSnapshot) { s.publishQuotaUsageSnapshot(id, usage) },
 			})
 			if err != nil {
 				return err
@@ -360,7 +382,7 @@ func (s *Server) installQuotaVolumeProtectionWithStampLocked(v *volume.Volume, s
 		return err
 	}
 	if !s.quotaVolumeHooked(id, v) {
-		if err := v.SetAdmission(s.quotaAdmission(v, client.ID(id)), func(usage volume.StorageSnapshot) { s.publishQuotaUsageSnapshot(id, usage) }); err != nil {
+		if err := v.SetCompactAdmission(s.quotaAdmission(v, client.ID(id)), func(usage volume.StorageSnapshot) { s.publishQuotaUsageSnapshot(id, usage) }); err != nil {
 			return err
 		}
 		s.publishQuotaVolumeHook(v)

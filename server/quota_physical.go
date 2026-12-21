@@ -2,6 +2,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -118,10 +119,11 @@ func (b *Bucket) physicalUsage() (uint64, error) {
 }
 
 func storagePhysical(usage []volume.BucketStorage, id volume.ID) uint64 {
-	for _, u := range usage {
-		if u.Bucket == id {
-			return u.Physical
-		}
+	i, found := slices.BinarySearchFunc(usage, id, func(row volume.BucketStorage, key volume.ID) int {
+		return bytes.Compare(row.Bucket[:], key[:])
+	})
+	if found {
+		return usage[i].Physical
 	}
 	return 0
 }

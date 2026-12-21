@@ -27,7 +27,7 @@ type transaction struct {
 
 	v                                *Volume
 	changed                          map[indexKey]bool
-	replaceAccounting                bool
+	replaceAccounting, changedUsage  bool
 	replacementAll, replacementOwned map[ID]bucketAllocation
 	sb                               Superblock
 	pages                            map[uint64][]byte
@@ -599,12 +599,18 @@ func (t *transaction) commitReserved(useGuaranteed bool, allowance, guaranteedAl
 	}
 	dynamicReserve := uint64(0)
 	var afterUsage StorageSnapshot
-	if t.v.admission != nil || accounts != nil && t.v.observer != nil {
+	unchanged := t.v.compactAdmission && !t.changedUsage && !t.replaceAccounting && accounts != nil && t.sb.MetadataBytes == t.v.sb.MetadataBytes && t.sb.LocalMetadataSize == t.v.sb.LocalMetadataSize
+	if unchanged {
+		afterUsage = StorageSnapshot{Unchanged: true, AdmissionTag: t.admissionTag}
+	} else if t.v.admission != nil || accounts != nil && t.v.observer != nil {
 		afterUsage = t.v.storageSnapshot(accounts, owned, t.sb)
 		afterUsage.AdmissionTag = t.admissionTag
 	}
 	if t.v.admission != nil {
-		beforeUsage := t.v.storageSnapshot(t.v.accounting, t.v.owned, t.v.sb)
+		var beforeUsage StorageSnapshot
+		if !unchanged {
+			beforeUsage = t.v.storageSnapshot(t.v.accounting, t.v.owned, t.v.sb)
+		}
 		admissionAfter := afterUsage
 		if accounts != nil && t.v.observer != nil {
 			// A callback may alter its temporary slices. Keep the later observer's
@@ -612,7 +618,7 @@ func (t *transaction) commitReserved(useGuaranteed bool, allowance, guaranteedAl
 			admissionAfter.All = slices.Clone(afterUsage.All)
 			admissionAfter.Owned = slices.Clone(afterUsage.Owned)
 		}
-		dynamicReserve, err = t.v.admission(StorageChange{AdmissionTag: t.admissionTag, Before: beforeUsage.All, After: admissionAfter.All, BeforeOwned: beforeUsage.Owned, AfterOwned: admissionAfter.Owned, Temporary: allowance != 0})
+		dynamicReserve, err = t.v.admission(StorageChange{Unchanged: unchanged, AdmissionTag: t.admissionTag, Before: beforeUsage.All, After: admissionAfter.All, BeforeOwned: beforeUsage.Owned, AfterOwned: admissionAfter.Owned, Temporary: allowance != 0})
 		if err != nil {
 			return err
 		}

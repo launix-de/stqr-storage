@@ -107,6 +107,7 @@ type Volume struct {
 	ownerStamp         any
 	ownerFilter        func(Key, bool) bool
 	admission          Admission
+	compactAdmission   bool
 	observer           func(StorageSnapshot)
 	lowSpace           func()
 	lowSpaceThreshold  uint64

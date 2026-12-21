@@ -14,6 +14,7 @@ type quotaUsageImage struct {
 	all     map[volume.ID][]volume.BucketStorage
 }
 type quotaPolicyImage struct {
+	physical      map[volume.ID]BucketPolicy
 	source        *systemView // identifies bulk control installs which bypass publishBucket
 	descriptions  []BucketDescription
 	prefixBuckets map[string][]volume.ID
@@ -39,6 +40,9 @@ func (s *Server) publishQuotaUsageSnapshot(id volume.ID, snapshot volume.Storage
 		}
 		delete(q.quarantine, id)
 		q.releaseQuarantineMemoryLocked(id)
+	}
+	if snapshot.Unchanged {
+		return
 	}
 	for {
 		prior := s.quotaUsage.Load()

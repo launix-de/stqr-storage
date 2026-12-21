@@ -5,13 +5,14 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"maps"
 	"math/bits"
 	"slices"
 	"sort"
 )
 
 // BucketStorage measures allocated bytes, including tombstones, retry receipts,
-// append arenas, checksums and an exact deterministic share of shared metadata.
+// append arenas and an exact deterministic share of shared metadata.
 // Logical counts live payload length once. No sparse estimate is
 // used in Physical. Fixed volume headers and empty-volume metadata are operating
 // overhead; shared metadata above that baseline is apportioned by record count.
@@ -26,11 +27,15 @@ type BucketStorage struct {
 // aborts the whole transaction. The owner must serialize cross-volume budgets.
 // Slices are sorted by Bucket and are valid only during the callback.
 type StorageChange struct {
+	// Unchanged omits both snapshots when the registered consumer already
+	// holds the exact allocation image. AdmissionTag still needs settlement.
+	Unchanged                              bool
 	AdmissionTag                           uint64 `json:"-"`
 	Before, After, BeforeOwned, AfterOwned []BucketStorage
 	Temporary                              bool
 }
 type StorageSnapshot struct {
+	Unchanged    bool
 	All, Owned   []BucketStorage
 	AdmissionTag uint64 `json:"-"`
 }
@@ -43,6 +48,15 @@ type bucketAllocation struct{ logical, payload, metadata, records, objects uint6
 // Later transactions update only keys they changed; reopen reconstructs counters
 // from the same canonical records rather than trusting a separately synced log.
 func (v *Volume) SetAdmission(f Admission, observers ...func(StorageSnapshot)) error {
+	return v.setAdmission(f, false, observers...)
+}
+
+// SetCompactAdmission sends only the tag on unchanged publications.
+func (v *Volume) SetCompactAdmission(f Admission, observer func(StorageSnapshot)) error {
+	return v.setAdmission(f, true, observer)
+}
+
+func (v *Volume) setAdmission(f Admission, compact bool, observers ...func(StorageSnapshot)) error {
 	if !v.AccountingReady() {
 		return ErrAccountingNotReady
 	}
@@ -54,6 +68,7 @@ func (v *Volume) SetAdmission(f Admission, observers ...func(StorageSnapshot)) e
 	if err := v.initAccounting(); err != nil {
 		return err
 	}
+	v.compactAdmission = compact
 	v.admission = f
 	if len(observers) > 0 {
 		v.observer = observers[0]
@@ -336,9 +351,12 @@ func (t *transaction) projectAccounts(base map[ID]bucketAllocation, include func
 	if base == nil {
 		return nil, nil
 	}
-	next := make(map[ID]bucketAllocation, len(base))
-	for id, a := range base {
-		next[id] = a
+	delta := make(map[ID]bucketAllocation)
+	get := func(id ID) bucketAllocation {
+		if a, ok := delta[id]; ok {
+			return a
+		}
+		return base[id]
 	}
 	view := &Volume{dev: t.v.dev, sb: t.sb, limit: t.v.limit, overlay: t, cache: newCache(-1, 1), nodes: newNodeCache(-1, 1), metadataLease: t.v.metadataLease}
 	view.memoryBudget.Store(t.v.memoryBudget.Load())
@@ -356,7 +374,7 @@ func (t *transaction) projectAccounts(base map[ID]bucketAllocation, include func
 				old = bucketAllocation{}
 			}
 		}
-		a := next[id]
+		a := get(id)
 		if old.logical > a.logical || old.payload > a.payload || old.metadata > a.metadata || old.records > a.records || old.objects > a.objects {
 			return nil, ErrCorrupt
 		}
@@ -365,7 +383,7 @@ func (t *transaction) projectAccounts(base map[ID]bucketAllocation, include func
 		a.metadata -= old.metadata
 		a.records -= old.records
 		a.objects -= old.objects
-		next[id] = a
+		delta[id] = a
 		id, new, err := view.accountRecord(key)
 		if err != nil {
 			return nil, err
@@ -379,15 +397,23 @@ func (t *transaction) projectAccounts(base map[ID]bucketAllocation, include func
 				new = bucketAllocation{}
 			}
 		}
-		a = next[id]
+		a = get(id)
 		a.logical += new.logical
 		a.payload += new.payload
 		a.metadata += new.metadata
 		a.records += new.records
 		a.objects += new.objects
-		next[id] = a
+		delta[id] = a
 	}
-	return next, nil
+	for id, a := range delta {
+		if base[id] != a {
+			t.changedUsage = true
+			next := maps.Clone(base)
+			maps.Copy(next, delta)
+			return next, nil
+		}
+	}
+	return base, nil
 }
 
 // StorageUsageWhere measures a portable handoff footprint. It includes retained
