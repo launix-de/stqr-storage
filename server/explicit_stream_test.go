@@ -22,10 +22,26 @@ func acceptedStreamHeader(b *Bucket, id client.ObjectID, payload []byte) client.
 	e.Bool(false)
 	e.Bool(false)
 	e.Bool(false)
-	e.U8(1)
+	e.U8(client.StreamBody)
 	e.U64(uint64(len(payload)))
 	e.Blob(nil)
 	return client.Message{Kind: client.Request, Opcode: client.ObjectAccepted, ID: client.NewRequestID(), Body: e.B}
+}
+
+func TestStreamRejectsRetiredModeBeforeStaging(t *testing.T) {
+	s := testServer(t)
+	addTestVolume(t, s, "legacy", "hdd", 16<<20)
+	b, _ := createProtocolBucket(t, s, "legacy")
+	ws := connectionTestSession(s)
+	ws.authorization = &connectionAuthorization{bucket: b, bucketID: b.ID()}
+	ws.durabilityCap.Store(true)
+	ws.acceptedStreamsCap.Store(true)
+	m := acceptedStreamHeader(b, client.ObjectID{1}, []byte("old"))
+	m.Body[len(m.Body)-10] = 1 // Old mode before length and empty inline blob.
+	_, _, err := s.executeObjects(m, ws, quotaPrincipal(t, s))
+	if statusOf(err) != 400 || objectUploadHeader(m) || len(ws.uploads) != 0 {
+		t.Fatalf("legacy transfer opened an upload: %v", err)
+	}
 }
 
 func TestAcceptedStreamRequiresNegotiation(t *testing.T) {
@@ -81,17 +97,11 @@ func TestAcceptedStreamWaitsForExplicitFence(t *testing.T) {
 	}
 	chunk := client.Encoder{}
 	chunk.ID(m.ID)
-	chunk.U64(0)
+	chunk.U64(uint64(len(payload)))
 	chunk.U64(0)
 	chunk.Blob(payload)
 	run := func(fn func()) bool { fn(); return true }
-	if err := ws.objectTransfer(client.Message{Opcode: 5, Body: chunk.B}, p, run); err != nil {
-		t.Fatal(err)
-	}
-	end := client.Encoder{}
-	end.ID(m.ID)
-	end.U64(uint64(len(payload)))
-	if err := ws.objectTransfer(client.Message{Opcode: 6, Body: end.B}, p, run); err != nil {
+	if err := ws.objectTransfer(client.Message{Kind: client.Continuation, Opcode: m.Opcode, Body: chunk.B}, p, run); err != nil {
 		t.Fatal(err)
 	}
 	reply, err := client.DecodeMessage(<-ws.responses)

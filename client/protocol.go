@@ -21,11 +21,18 @@ const CapabilityEncryptedBuckets uint64 = 1 << 27
 const FormatHeader = "X-STQR-Format"
 
 const MaxMessage = 16 << 20
+
+// StreamBody distinguishes length-delimited bodies from retired transfer mode 1.
+const StreamBody uint8 = 2
 const (
 	FireAndForget uint8 = iota
 	Request
 	Response
 	Push
+	// Continuation carries bytes of an existing operation. Its opcode is the
+	// original operation's opcode. The body is parent ID, total length, offset,
+	// and a nonempty blob. Each frame has its own ID for queue accounting.
+	Continuation
 )
 const (
 	Hello                   uint16 = 0x0001
@@ -118,7 +125,7 @@ func EncodeMessage(m Message) []byte {
 }
 func DecodeMessage(b []byte) (Message, error) {
 	var m Message
-	if len(b) < 20 || len(b) > MaxMessage || b[0] != 1 || b[1] > Push {
+	if len(b) < 20 || len(b) > MaxMessage || b[0] != 1 || b[1] > Continuation {
 		return m, errors.New("invalid STQR envelope")
 	}
 	m.Kind = b[1]

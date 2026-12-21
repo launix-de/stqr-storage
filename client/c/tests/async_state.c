@@ -57,8 +57,9 @@ int policy_send(struct stqr_socket *socket,const void *data,size_t size) {
     }
     if(op==0x110&&socket->expect_retired_before_subscribe)assert(socket->calls[0x111]==(unsigned)socket->expect_retired_before_subscribe);
     if(op==0x11b && socket->fail_space_send){drop(&input);return socket->fail_space_send==1?SQ_SEND_NOT_SUBMITTED:-EINTR;}
+    if(kind==4){assert(op==0x118);drop(&input);return 0;}
     if(kind==0){
-        assert(op==5 || op==6 || op==0x118 || op==0x111 || op==0x114);
+        assert(op==0x118 || op==0x111 || op==0x114);
         if(op==0x111){assert(!zero(id,16));assert(input.n-input.pos==16);}
         drop(&input);return 0;
     }
@@ -744,7 +745,8 @@ static void rejected_later_stream_frame(unsigned fail_call) {
     assert(c&&owner);c->channels=owner;c->channel_count=1;c->bucket.bytes[0]=1;
     owner->socket=&socket;owner->capabilities=STQR_CAP_DURABILITY|STQR_CAP_ACCEPTED_STREAMS;
     load_channel(c,owner);put(&body,zeroes,sizeof(zeroes));
-    assert(request_payload(c,0x102,&body,id,2,&result,NULL,"abc",3)==-EINPROGRESS);
+    static const char payload[SQ_CHUNK+1]={0};
+    assert(request_payload(c,0x102,&body,id,2,&result,NULL,payload,sizeof(payload))==-EINPROGRESS);
     assert(c->durability_lost&&socket.closed&&socket.sends==fail_call);
     drop(&body);drop(&result);stqr_close(c);
 }

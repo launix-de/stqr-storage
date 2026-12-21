@@ -379,3 +379,23 @@ The first binding is a normal committed cluster metadata change and requires
 all current members to support format binding. Already bound matching openings
 remain local and do not introduce a new online-member requirement. Upgrade all
 members before assigning the first format in an existing cluster.
+
+### Streaming object bodies
+
+A streamed PUT, PUT_RANGE or APPEND is one mutation. The initial request declares
+the total byte length in its mode-2 payload descriptor. Empty payloads use
+inline mode. The server stages bytes until it has the complete declared length
+and then evaluates the mutation once. GET and subscription snapshots send body
+bytes before their one terminal response. Discard incomplete or failed replies.
+
+A binary WebSocket body continuation uses envelope kind 4 and the opcode of the
+request, including the outer opcode for accepted writes. It has a unique frame
+ID for multiplexing. Its body contains the original request ID, total length
+and offset (both unsigned little-endian 64-bit byte counts), and a length-prefixed
+blob of 1 byte to 1 MiB. Offsets start at zero and advance by the blob length.
+The total must stay constant. The last byte completes the body. A continuation
+cannot start a request or independently publish a mutation. Different request IDs
+may interleave on one connection.
+
+This framing replaces the old transfer operations. Upgrade both ends together
+before using streamed bodies.

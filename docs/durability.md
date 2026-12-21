@@ -37,8 +37,8 @@ and endpoint are learned from that connection, not embedded credentials.
 | `0x011a` | DURABILITY_NOTICE / server push | `CommitMark`, sent before a subscription update which can expose accepted state |
 
 ObjectRef is unchanged (80 bytes). The wrapper preserves the original request ID,
-preconditions, CAS scope and payload checksums. Accepted streams use the same
-wrapper around their mode-1 header and unchanged chunk/end messages. New requests require a bucket-bound WebSocket which negotiated the
+preconditions and CAS scope. Accepted streams use the same
+wrapper around their mode-2 header and carry the body as described in [client operations](client-api.md#streaming-object-bodies). New requests require a bucket-bound WebSocket which negotiated the
 capability. Response header TLV `48` carries an unconfirmed CommitMark on relevant
 successful reads, snapshots and mutations; old decoders can skip this optional TLV.
 

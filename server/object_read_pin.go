@@ -47,7 +47,7 @@ func (p *bucketReadPin) WriteTo(dst io.Writer) (int64, error) {
 // A read-through COW snapshot owns the same generic object bytes as a local
 // read. No client format is interpreted and no intermediate payload is staged.
 func (b *Bucket) pinRead(ctx context.Context, p principal, id volume.ObjectID, offset, length uint64, condition *volume.Options) (*bucketReadPin, error) {
-	if err := b.recallWriter(ctx, p, id); err != nil {
+	if _, err := b.authorize(p, BucketRead); err != nil {
 		return nil, err
 	}
 	pin, description, prior, err := b.pinLocalRead(ctx, p, id, offset, length, condition)

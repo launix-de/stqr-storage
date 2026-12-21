@@ -12,7 +12,7 @@ func objectMessage(m Message) bool {
 	if m.Opcode == BucketInfoGet {
 		return false
 	}
-	return (m.Opcode >= 0x0100 && m.Opcode <= 0x0110 || m.Opcode == ObjectInvalidate || m.Opcode == ObjectShare || m.Opcode == BucketObjectList) && len(m.Body) >= 80
+	return (m.Opcode >= 0x0100 && m.Opcode <= 0x0110 || m.Opcode == ObjectInvalidate || m.Opcode == BucketObjectList) && len(m.Body) >= 80
 }
 
 func (c *Client) routeMessage(m *Message) (string, ID, error) {
@@ -57,7 +57,7 @@ func (c *Client) routeVia(m *Message, routes *PartialMap) (string, ID, error) {
 	// A failed primary transport may change a read source, never the write
 	// authority. Select only nodes in this object's committed replica set.
 	c.mu.Lock()
-	if (m.Opcode == ObjectSubscribe || m.Opcode == ObjectInvalidate || m.Opcode == ObjectShare) && c.paused[owner] {
+	if (m.Opcode == ObjectSubscribe || m.Opcode == ObjectInvalidate) && c.paused[owner] {
 		// A replica can serve GET but cannot promise the primary's future
 		// updates. Let subscription-backed caches fall back to uncached GET
 		// instead of parking a readable replica behind the paused writer.

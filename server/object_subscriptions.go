@@ -24,20 +24,17 @@ const maxSubscriptionEntryBytes = 1 << 20
 const maxSubscriptionJournalEvents = 16
 
 type objectSubscription struct {
-	ws                                    *wsSession
-	id                                    client.ID
-	key                                   volume.Key
-	ranged                                bool
-	invalidate                            bool
-	share, exclusive, releasing, returned bool
-	grant                                 uint64
-	recall                                chan struct{}
-	offset, length, cursor                uint64
-	epoch                                 uint64
-	runtime                               client.ID
-	journal                               []subscriptionJournalEntry
-	bytes                                 int
-	memory                                *subscriptionMemoryCredit
+	ws                     *wsSession
+	id                     client.ID
+	key                    volume.Key
+	ranged                 bool
+	invalidate             bool
+	offset, length, cursor uint64
+	epoch                  uint64
+	runtime                client.ID
+	journal                []subscriptionJournalEntry
+	bytes                  int
+	memory                 *subscriptionMemoryCredit
 }
 type subscriptionJournalEntry struct {
 	cursor uint64
@@ -53,8 +50,6 @@ type objectSubscriptionRegistry struct {
 	resyncCount     atomic.Int64
 	descriptorBytes atomic.Int64
 	snapshotBytes   uint64
-	mutations       map[volume.Key]int
-	writers         map[volume.ID]map[volume.ObjectID]*objectSubscription
 }
 
 // Snapshot payloads are transient RAM, never temporary files or durable state.
@@ -79,16 +74,6 @@ func (r *objectSubscriptionRegistry) releaseSnapshot(n uint64) {
 func (r *objectSubscriptionRegistry) removeLocked(sub *objectSubscription) {
 	if r.sessions[sub.ws][sub.id] != sub {
 		return
-	}
-	if sub.exclusive {
-		bucket := sub.key.Bucket
-		delete(r.writers[bucket], sub.key.Object)
-		if len(r.writers[bucket]) == 0 {
-			delete(r.writers, bucket)
-		}
-	}
-	if sub.recall != nil {
-		close(sub.recall)
 	}
 	delete(r.sessions[sub.ws], sub.id)
 	if len(r.sessions[sub.ws]) == 0 {
@@ -132,21 +117,6 @@ func (r *objectSubscriptionRegistry) add(sub *objectSubscription) error {
 	if sub.ws.authorization == nil || sub.ws.authorization.invalid.Load() {
 		return ErrBucketForbidden
 	}
-	if sub.share && r.mutations[sub.key] != 0 {
-		return fail(503, "mutation in progress")
-	}
-	// Ordinary subscriptions are frequent and can share one key. Scanning
-	// all its readers on each registration makes empty watches quadratic.
-	if r.writers[sub.key.Bucket][sub.key.Object] != nil {
-		return fail(503, "share conflict")
-	}
-	if sub.exclusive {
-		for other := range r.objects[sub.key] {
-			if other.share {
-				return fail(503, "share conflict")
-			}
-		}
-	}
 	if old := r.sessions[sub.ws][sub.id]; old != nil {
 		return fail(409, "subscription ID is already active; unsubscribe before reusing it")
 	}
@@ -164,16 +134,6 @@ func (r *objectSubscriptionRegistry) add(sub *objectSubscription) error {
 		return err
 	}
 	sub.memory = memory
-	if sub.exclusive {
-		bucket := sub.key.Bucket
-		if r.writers == nil {
-			r.writers = make(map[volume.ID]map[volume.ObjectID]*objectSubscription)
-		}
-		if r.writers[bucket] == nil {
-			r.writers[bucket] = make(map[volume.ObjectID]*objectSubscription)
-		}
-		r.writers[bucket][sub.key.Object] = sub
-	}
 	if r.objects[sub.key] == nil {
 		r.objects[sub.key] = map[*objectSubscription]struct{}{}
 	}
@@ -252,9 +212,6 @@ func (r *objectSubscriptionRegistry) publishCaptured(key volume.Key, info volume
 	}
 	targets := make([]ticket, 0, len(r.objects[key]))
 	for sub := range r.objects[key] {
-		if sub.releasing {
-			continue
-		}
 		targets = append(targets, ticket{sub, sub.cursor, sub.epoch, sub.runtime})
 	}
 	type window struct{ off, length uint64 }
@@ -402,7 +359,7 @@ func (s *Server) executeObjectSubscription(m client.Message, ws *wsSession, p pr
 		return nil, 0, fail(400, "subscriptions require a bucket WebSocket")
 	}
 	r := &s.objectSubscriptions
-	if m.Opcode != client.ObjectSubscribe && m.Opcode != client.ObjectInvalidate && m.Opcode != client.ObjectShare {
+	if m.Opcode != client.ObjectSubscribe && m.Opcode != client.ObjectInvalidate {
 		d := client.Decoder{B: m.Body}
 		id := d.ID()
 		cursor := uint64(0)
@@ -422,10 +379,6 @@ func (s *Server) executeObjectSubscription(m client.Message, ws *wsSession, p pr
 			return nil, 200, nil
 		}
 		if m.Opcode == client.ObjectUnsubscribe {
-			r.removeLocked(sub)
-			return nil, 200, nil
-		}
-		if sub.share && !sub.exclusive && sub.recall != nil && cursor == sub.cursor {
 			r.removeLocked(sub)
 			return nil, 200, nil
 		}
@@ -456,11 +409,6 @@ func (s *Server) executeObjectSubscription(m client.Message, ws *wsSession, p pr
 	if d.Bool() {
 		resume = d.U64()
 	}
-	share := m.Opcode == client.ObjectShare
-	exclusive := share && d.Bool()
-	if share && (ranged || off != 0 || length != 0 || resume != 0) {
-		return nil, 0, fail(400, "SHARE requires a whole object")
-	}
 	if d.Done() != nil || id == (client.ID{}) || length > math.MaxUint64-off || resume == math.MaxUint64 {
 		return nil, 0, fail(400, "invalid SUBSCRIBE body")
 	}
@@ -468,20 +416,6 @@ func (s *Server) executeObjectSubscription(m client.Message, ws *wsSession, p pr
 		return nil, 0, err
 	}
 	ctx := bindObjectRequest(ws.objectContext(m.ID), m)
-	if exclusive {
-		if _, err = op.bucket.authorize(p, BucketWrite); err != nil {
-			return nil, 0, err
-		}
-		if !s.shareExclusiveAllowed() {
-			return nil, 0, fail(501, "exclusive SHARE requires a single-node cluster")
-		}
-	}
-	if err = r.recallShares(ctx, volume.Key{Bucket: op.bucket.ID(), Object: op.object}, exclusive, false); err != nil {
-		return nil, 0, err
-	}
-	if share {
-		resume = shareGeneration()
-	}
 	var release func()
 	defer func() {
 		if release != nil {
@@ -599,7 +533,7 @@ func (s *Server) executeObjectSubscription(m client.Message, ws *wsSession, p pr
 	if err != nil {
 		return nil, 0, err
 	}
-	sub := &objectSubscription{share: share, exclusive: exclusive, grant: resume + 1, ws: ws, id: id, key: key, ranged: ranged, invalidate: m.Opcode == client.ObjectInvalidate, offset: off, length: length, cursor: resume + 1}
+	sub := &objectSubscription{ws: ws, id: id, key: key, ranged: ranged, invalidate: m.Opcode == client.ObjectInvalidate, offset: off, length: length, cursor: resume + 1}
 	if err = ctx.Err(); err != nil {
 		return nil, 0, err
 	}
@@ -696,9 +630,9 @@ func (s *Server) executeObjectSubscription(m client.Message, ws *wsSession, p pr
 	if copied <= maxSubscriptionEntryBytes {
 		encodeObjectTransfer(&e, 0, copied, snapshot.Bytes())
 	} else {
-		err = ws.sendObjectStream(m.ID, snapshot, copied)
+		err = ws.sendObjectStream(m.Opcode, m.ID, snapshot, copied)
 		if err == nil {
-			encodeObjectTransfer(&e, 1, copied, nil)
+			encodeObjectTransfer(&e, client.StreamBody, copied, nil)
 		}
 	}
 
@@ -717,8 +651,6 @@ func (s *Server) resyncMovedSubscriptions(image *placementImage) {
 	r := &s.objectSubscriptions
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	view := s.currentSystem.Load()
-	single := view != nil && len(view.manifest.Membership.Members) == 1
 	for key, subs := range r.objects {
 		entry, ok := image.lookup(client.ID(key.Bucket), client.ObjectID(key.Object))
 		local := false
@@ -730,7 +662,7 @@ func (s *Server) resyncMovedSubscriptions(image *placementImage) {
 			}
 		}
 		for sub := range subs {
-			if local && entry.OwnerEpoch == sub.epoch && entry.Runtime == sub.runtime && (!sub.exclusive || len(entry.Locations) == 1 && single) {
+			if local && entry.OwnerEpoch == sub.epoch && entry.Runtime == sub.runtime {
 				continue
 			}
 			sub.cursor++

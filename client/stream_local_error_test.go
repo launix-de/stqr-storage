@@ -63,20 +63,12 @@ func testIncomingTransferLocalSinkFailure(t *testing.T, pendingWrite bool) {
 				// Its missing confirmation must remain an unknown outcome.
 			case objectGetRange:
 				requests.Add(1)
-				begin := Encoder{}
-				begin.ID(m.ID)
-				begin.U64(2 << 20)
-				begin.Bool(false)
-				begin.Bool(false)
-				if err = conn.WriteMessage(websocket.BinaryMessage, EncodeMessage(Message{Kind: Push, Opcode: 13, ID: NewRequestID(), Body: begin.B})); err != nil {
-					return
-				}
 				chunk := Encoder{}
 				chunk.ID(m.ID)
-				chunk.U64(0)
+				chunk.U64(2 << 20)
 				chunk.U64(0)
 				chunk.Blob([]byte("x"))
-				if err = conn.WriteMessage(websocket.BinaryMessage, EncodeMessage(Message{Kind: Push, Opcode: 5, ID: NewRequestID(), Body: chunk.B})); err != nil {
+				if err = conn.WriteMessage(websocket.BinaryMessage, EncodeMessage(Message{Kind: Continuation, Opcode: m.Opcode, ID: NewRequestID(), Body: chunk.B})); err != nil {
 					return
 				}
 
@@ -151,11 +143,11 @@ func TestIncomingTransferSinkIOErrorsKeepLocalOrigin(t *testing.T) {
 			transfer := &incomingTransfer{sink: failingStreamWriter{cause}, length: 1}
 			body := Encoder{}
 			body.ID(id)
-			body.U64(0)
+			body.U64(1)
 			body.U64(0)
 			body.Blob([]byte("x"))
 			transport := &objectTransport{pending: map[ID]*pendingObject{id: {opcode: objectGetRange, transfer: transfer}}}
-			err := transport.streamMessage(Message{Kind: Push, Opcode: 5, Body: body.B})
+			err := transport.streamMessage(Message{Kind: Continuation, Opcode: objectGetRange, Body: body.B})
 			var local *incomingTransferError
 			if !errors.As(err, &local) || !errors.Is(err, cause) {
 				t.Fatalf("local sink failure lost provenance: %v", err)

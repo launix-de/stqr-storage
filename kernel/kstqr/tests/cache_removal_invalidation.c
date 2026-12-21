@@ -80,8 +80,8 @@ typedef struct {
  size_t size;
 } stqr_update;
 #define STQR_UPDATE_REPLACE 0
+#define STQR_UPDATE_INVALIDATED 6
 #define GFP_NOFS 0
-static void *sq_alloc(size_t n) { return calloc(1, n ? n : 1); }
 #define hash_for_each_possible(table,e,member,key) for((void)(key),(e)=(table);(e);(e)=NULL)
 #define list_for_each_entry(e,head,member) for((e)=*(head);(e);(e)=NULL)
 #ifndef UPDATE_SOURCE
@@ -128,8 +128,9 @@ int main(void) {
    CHECK(subscription_hash(late.subscription)==subscription_hash(replacement.subscription));
    update(&c,&late);
    CHECK(replacement.cursor==7 && replacement.valid && !memcmp(replacement.raw,"new",3) && f.invalidations==0);
-   late.subscription=replacement.subscription;late.cursor=8;late.data="yes";update(&c,&late);
-   CHECK(replacement.cursor==8 && replacement.valid && !memcmp(replacement.raw,"yes",3) && f.invalidations==1);
+   stqr_update invalidated={.subscription=replacement.subscription,.cursor=8,.parts=1,.change=STQR_UPDATE_INVALIDATED};
+   update(&c,&invalidated);
+   CHECK(!replacement.valid && !replacement.raw && f.invalidations==1);
    free(replacement.raw);
   }
   puts("CACHE_REMOVAL_INVALIDATION_PASS absent_never_ready_quiet existing_rejected_invalidates ready_invalidates "

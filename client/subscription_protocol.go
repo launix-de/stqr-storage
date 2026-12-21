@@ -7,9 +7,6 @@ import (
 
 const (
 	ObjectSubscribe               uint16 = 0x0110
-	ObjectShare                   uint16 = 0x124
-	ShareRelease                  uint16 = 0x125
-	CapabilityShare               uint64 = 1 << 28
 	ObjectInvalidate              uint16 = 0x0123
 	ObjectUnsubscribe             uint16 = 0x0111
 	ObjectUpdateMessage           uint16 = 0x0112

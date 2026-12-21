@@ -206,19 +206,19 @@ func (c *Client) getToChecked(ctx context.Context, id ObjectID, off, length uint
 		}
 		return info, err
 	}
-	if mode != 1 || len(data) != 0 || r.transfer == nil || !r.transfer.ended || r.transfer.length != total {
+	if mode != StreamBody || len(data) != 0 || r.transfer == nil || !r.transfer.ended || r.transfer.length != total {
 		return info, ErrProtocol
 	}
 	if err := c.acceptObjectInfo(info); err != nil {
 		return info, err
 	}
-	return info, nil // the request worker delivered bounded chunks before END validation
+	return info, nil // the request worker delivered bounded chunks before length validation
 }
 func decodeTransfer(d *Decoder) (mode uint8, total uint64, inline []byte) {
 	mode = d.U8()
 	total = d.U64()
 	inline = d.Blob()
-	if mode > 1 {
+	if mode != 0 && mode != StreamBody {
 		d.Err = ErrProtocol
 	}
 	return

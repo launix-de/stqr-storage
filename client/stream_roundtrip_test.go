@@ -64,7 +64,7 @@ func TestSinglePassRoundTripNoTemporaryFiles(t *testing.T) {
 	}
 	peer.corruptRead.Store(true)
 	if _, e = c.GetTo(ctx, ObjectID{47}, io.Discard); !errors.Is(e, ErrProtocol) {
-		t.Fatalf("corrupt END length accepted: %v", e)
+		t.Fatalf("inconsistent body length accepted: %v", e)
 	}
 }
 func TestReplaySourceRejectsOversizeOneShotBeforeConsumption(t *testing.T) {
@@ -174,18 +174,12 @@ func TestStreamDisconnectDoesNotReplayAlreadyDeliveredPrefix(t *testing.T) {
 				return
 			}
 			reads.Add(1)
-			begin := Encoder{}
-			begin.ID(m.ID)
-			begin.U64(2)
-			begin.Bool(false)
-			begin.Bool(false)
-			send(Message{Kind: Push, Opcode: 13, ID: NewRequestID(), Body: begin.B})
 			chunk := Encoder{}
 			chunk.ID(m.ID)
-			chunk.U64(0)
+			chunk.U64(2)
 			chunk.U64(0)
 			chunk.Blob([]byte("x"))
-			send(Message{Kind: Push, Opcode: 5, ID: NewRequestID(), Body: chunk.B})
+			send(Message{Kind: Continuation, Opcode: m.Opcode, ID: NewRequestID(), Body: chunk.B})
 			select {
 			case <-written:
 			case <-time.After(2 * time.Second):

@@ -37,7 +37,7 @@ func TestJSClientNative(t *testing.T) {
 			host := httptest.NewServer(s.Handler())
 			defer host.Close()
 			a := s.cfg.Auth.BootstrapAdmin
-			runJSClient(t, map[string]any{"share": true, "endpoint": host.URL, "username": a.Username, "password": a.Password, "bucket": b.Describe().Name, "bucketID": b.ID().String(), "routing": routing})
+			runJSClient(t, map[string]any{"invalidate": true, "endpoint": host.URL, "username": a.Username, "password": a.Password, "bucket": b.Describe().Name, "bucketID": b.ID().String(), "routing": routing})
 		})
 	}
 }
