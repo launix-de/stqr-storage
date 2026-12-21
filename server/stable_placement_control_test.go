@@ -150,7 +150,7 @@ func TestUnboundPlacementRequiresRealPhysicalRepair(t *testing.T) {
 			t.Fatal("unbound physical exclusion declared healthy", reason)
 		}
 	}
-	if !r.placementRequired(d, entry, 1, map[client.ID]bool{id: true}, map[client.ID]bool{id: true}) {
+	if !r.placementRequired(d, entry, 1, map[client.ID]bool{id: true}, map[client.ID]uint64{id: 1}) {
 		t.Fatal("unbound pressure ignored")
 	}
 	// A registered scope can prove exact absence. Excluding an unrelated empty

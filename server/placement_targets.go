@@ -61,11 +61,11 @@ func placementTargetSeed(group string, membership uint64, shapes []placementShap
 	return h.Sum64()
 }
 
-func (r *rangeManager) placementRequired(d BucketDescription, entry client.RangeEntry, copies int, eligible, pressured map[client.ID]bool) bool {
+func (r *rangeManager) placementRequired(d BucketDescription, entry client.RangeEntry, copies int, eligible map[client.ID]bool, pressured map[client.ID]uint64) bool {
 	goal := quotaPolicy(d)
 	valid := entry.PolicyVersion == goal.Version && len(entry.Locations) == copies && r.server.replicaSetSatisfies(goal, entry.Locations)
 	for _, loc := range entry.Locations {
-		if !eligible[loc.Volume] || pressured[loc.Volume] {
+		if !eligible[loc.Volume] || pressured[loc.Volume] > 0 {
 			return true
 		}
 	}
@@ -111,7 +111,7 @@ func (r *rangeManager) planTargets(image *placementImage, group string, descript
 	var destinations []rangeDestination
 	eligible := make(map[client.ID][]int)
 	eligibleVolumes := make(map[client.ID]map[client.ID]bool)
-	pressured := make(map[client.ID]bool)
+	pressured := make(map[client.ID]uint64)
 	// Reuse equal policy pools across thousands of buckets. Quota backing is
 	// bucket-specific and is filled independently below.
 	type poolKey = capacityPolicyPool
@@ -135,7 +135,7 @@ func (r *rangeManager) planTargets(image *placementImage, group string, descript
 		available, _ := r.destinations(d, fresh...)
 		for id, needed := range r.capacityNeeds(available, goal) {
 			if needed > 0 {
-				pressured[id] = true
+				pressured[id] = max(pressured[id], needed)
 			}
 		}
 		var ids []int
@@ -266,7 +266,7 @@ func (r *rangeManager) planTargets(image *placementImage, group string, descript
 		unbound := len(entry.Locations) == 1 && entry.Locations[0].Volume == (client.ID{})
 		input.Unbound[i] = unbound
 		for _, loc := range entry.Locations {
-			if pressured[loc.Volume] || loc.Volume != (client.ID{}) && !eligibleVolumes[shape.bucket][loc.Volume] {
+			if pressured[loc.Volume] > 0 || loc.Volume != (client.ID{}) && !eligibleVolumes[shape.bucket][loc.Volume] {
 				valid = false
 			}
 		}
@@ -317,6 +317,8 @@ func (r *rangeManager) planTargets(image *placementImage, group string, descript
 				headroom = max(headroom, h.needed)
 			}
 		}
+		capacity := map[client.ID]uint64{}
+		first := len(options)
 		for _, id := range eligible[shape.bucket] {
 			destination := destinations[id]
 			if len(entry.Locations) == 0 && destination.free == 0 {
@@ -335,7 +337,7 @@ func (r *rangeManager) planTargets(image *placementImage, group string, descript
 					break
 				}
 			}
-			if blocked[destination.volume.ID] || stays && pressured[destination.volume.ID] {
+			if blocked[destination.volume.ID] || stays && pressured[destination.volume.ID] > 0 {
 				continue
 			}
 			if valid && !measured && !stays {
@@ -365,7 +367,8 @@ func (r *rangeManager) planTargets(image *placementImage, group string, descript
 					charge = 0
 				}
 			}
-			options = append(options, placementOption{Range: i, Volume: id, Allocate: allocate, Move: move, Quota: charge, Existing: existing, Current: stays && (shape.copies >= len(entry.Locations) || source == destination.node)})
+			capacity[destination.node] = addCapacity(capacity[destination.node], destination.capacity)
+			options = append(options, placementOption{Range: i, Volume: id, Shortfall: pressured[destination.volume.ID], Allocate: allocate, Move: move, Quota: charge, Existing: existing, Current: stays && (shape.copies >= len(entry.Locations) || source == destination.node)})
 			held := uint64(0)
 			if existing {
 				held = movement
@@ -381,6 +384,10 @@ func (r *rangeManager) planTargets(image *placementImage, group string, descript
 				network = move
 			}
 			input.Network = append(input.Network, network)
+		}
+		for j := first; j < len(options); j++ {
+			node := resources[options[j].Volume].Node
+			options[j].PrimaryLoad = float64(image.primaries[node]) / float64(max(1, capacity[node]))
 		}
 	}
 	solution := solvePlacement(demands, resources, options, budgets)
