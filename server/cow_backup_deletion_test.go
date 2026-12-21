@@ -285,6 +285,11 @@ func (f *backupDeletionFixture) finishDeletion(operation client.ID) {
 		f.check("while deletion is pending")
 		time.Sleep(20 * time.Millisecond)
 	}
+	f.checkDeletedBackup()
+}
+
+func (f *backupDeletionFixture) checkDeletedBackup() {
+	f.t.Helper()
 	deleted := f.buckets["backup-2.12"].ID()
 	if _, err := f.s.Bucket(deleted); !errors.Is(err, ErrBucketNotFound) {
 		f.t.Fatal("deleted backing bucket remains accessible", err)

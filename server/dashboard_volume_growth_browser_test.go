@@ -20,12 +20,12 @@ func TestDashboardStorageVolumeGrowthBrowser(t *testing.T) {
 	}
 	source, target := startAutomaticDaemonPair(t, false)
 	file := addTestVolume(t, source.node, "grow-storage-file", "hdd", 4<<20)
-	other := addTestVolume(t, target.node, "leave-this-volume", "hdd", 4<<20)
 	ram, err := source.node.AddVolume(newID(), AddVolumeRequest{Name: "grow-storage-ram", Class: "ram", Source: 2, SizeBytes: 2 << 20})
 	if err != nil {
 		t.Fatal(err)
 	}
 	b, _ := createProtocolBucket(t, source.node, "storage-growth-data")
+	other := addTestVolume(t, target.node, "leave-this-volume", "hdd", 4<<20)
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 	a := source.node.cfg.Auth.BootstrapAdmin

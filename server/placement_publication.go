@@ -11,6 +11,10 @@ import (
 	"github.com/launix-de/stqr-storage/volume"
 )
 
+func unboundPrimary(row client.RangeEntry) bool {
+	return row.State == 0 && len(row.Locations) == 1 && row.Locations[0].Volume == (client.ID{})
+}
+
 func validCopies(p BucketPolicy, members client.Membership, groups *placementGroupImage, row client.RangeEntry) bool {
 	return validTransition(p, requiredReplicas(p, members, groups), groups, row, nil)
 }
@@ -405,6 +409,14 @@ func (s *Server) validatePublishedPlacement(view *systemView, proposal controlPr
 			}
 			if prior, exists := old.lookup(id, row.Start); exists && proposal.Kind == controlForceDisconnect && replicaExclusionReplacement(proposal.Claim.Exclusion, prior, row) {
 				continue
+			}
+			// An old catalog can name a single node without a volume.
+			// Retain only its exact CUR while the solver supplies a pinned
+			// NEXT. This does not grant write admission on an unbound row.
+			if unboundPrimary(row) {
+				if prior, ok := old.lookup(id, row.Start); ok && prior.PolicyVersion == row.PolicyVersion && sameRangeAuthority(prior, row) {
+					continue
+				}
 			}
 			if !view.validCurrent(active, row, old) {
 				return fail(409, "placement violates committed policy")

@@ -59,79 +59,136 @@ func (r *rangeManager) requestSpace(bucket volume.ID, object volume.ObjectID, ne
 	return r.queuePressure(rangePressure{bucket: bucket, object: object, needed: needed, failed: disk, epoch: row.OwnerEpoch})
 }
 
+// Keep the maximum failed allocation per disk and placement leaf, not
+// one entry per write. A pending split can distinguish two keys in CUR.
+type pressureKey struct {
+	current, next rangeMetricKey
+	failed        volume.ID
+}
+
 func (r *rangeManager) queuePressure(h rangePressure) bool {
+	id, key := client.ID(h.bucket), client.ObjectID(h.object)
+	current, ok := r.server.placement.Load().metricKey(id, key)
+	if !ok {
+		return false
+	}
+	k := pressureKey{current: current, failed: h.failed}
+	if v := r.server.currentSystem.Load(); v != nil {
+		k.next, _ = v.next.metricKey(id, key)
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	for _, tx := range r.activeBucketLocked(h.bucket) {
-		if r.active(tx) && tx.plan.contains(h.object) {
-			return true
-		}
+	if r.pressures == nil {
+		r.pressures = make(map[volume.ID]map[pressureKey]*rangePressure)
 	}
-	for i, old := range r.pressures {
-		if old.bucket == h.bucket && old.object == h.object {
-			if h.epoch == old.epoch && h.failed == old.failed && h.needed <= old.needed {
-				return true
-			}
-			r.pressures[i] = h
-			r.requestRebuild()
-			return true
-		}
+	if r.pressures[h.bucket] == nil {
+		r.pressures[h.bucket] = make(map[pressureKey]*rangePressure)
 	}
-	if len(r.pressures) >= 128 {
-		r.pressures = r.pressures[1:]
+	if old := r.pressures[h.bucket][k]; old != nil && old.needed >= h.needed {
+		return true
 	}
-	r.pressures = append(r.pressures, h)
-	r.requestRebuild()
+	r.pressures[h.bucket][k] = &h
+	r.needRebuild.Store(true)
+	r.signalRebuild()
 	return true
 }
 
-// Bundle scoped load events and failed admissions. The coordinator determines
-// the range and the destination from the same CUR as all other constraints.
-func (r *rangeManager) forwardPressure(ctx context.Context, node client.ID, ds []BucketDescription) error {
-	r.mu.Lock()
-	hints := slices.Clone(r.pressures)
-	r.mu.Unlock()
-	group := ds[0].Policy.PlacementGroup
-	load, _ := r.loads.Load(group)
-	var send []rangePressure
-	for _, h := range hints {
-		if slices.ContainsFunc(ds, func(d BucketDescription) bool { return d.ID == h.bucket.String() }) {
-			send = append(send, h)
+func (r *rangeManager) prunePressureLocked(image *placementImage) {
+	if image != nil {
+		for bucket := range r.pressures {
+			if _, exists := image.bounds[client.ID(bucket)]; !exists {
+				delete(r.pressures, bucket)
+			}
 		}
 	}
-	if len(send) == 0 && load == nil {
-		return nil
-	}
-	e := r.placementRequest(1)
-	if load != nil {
-		e.U8(load.(*loadTrigger).reasons)
-		e.ID(load.(*loadTrigger).bucket)
-	} else {
-		e.U8(0)
-	}
-	for _, h := range send {
-		e.ID(client.ID(h.bucket))
-		e.B = append(e.B, h.object[:]...)
-		e.V(h.epoch)
-		e.ID(client.ID(h.failed))
-		e.V(h.needed)
-		r.describePressure(&h)
-		e.V(h.bytes)
-		e.V(h.records)
-	}
-	if _, err := (peerControlParticipants{runtime: r.server.control}).call(ctx, node, peerPGPlacement, e.B); err != nil {
-		return err
-	}
-	if load != nil {
-		r.consumeLoad(group, load.(*loadTrigger))
-	}
-	r.consumePressure(send)
-	return nil
 }
-func (r *rangeManager) consumePressure(sent []rangePressure) {
+
+func (r *rangeManager) hasPressure(ds []BucketDescription) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.pressures = slices.DeleteFunc(r.pressures, func(h rangePressure) bool { return slices.Contains(sent, h) })
+	if len(r.pressures) == 0 {
+		return false
+	}
+	return slices.ContainsFunc(ds, func(d BucketDescription) bool { return len(r.pressures[newVolumeID(d.ID)]) > 0 })
+}
+
+// Only the failed disk leaving this range resolves an outstanding failure.
+// A replica addition or split can increment OwnerEpoch without freeing space.
+func (r *rangeManager) pendingPressure(ds []BucketDescription, image *placementImage) (map[pressureKey]*rangePressure, []rangePressure) {
+	r.mu.Lock()
+	if len(r.pressures) == 0 {
+		r.mu.Unlock()
+		return nil, nil
+	}
+	selected := make(map[pressureKey]*rangePressure)
+	for _, desc := range ds {
+		maps.Copy(selected, r.pressures[newVolumeID(desc.ID)])
+	}
+	r.mu.Unlock()
+	var hints []rangePressure
+	for _, pending := range selected {
+		h := *pending
+		row, ok := image.lookup(client.ID(h.bucket), client.ObjectID(h.object))
+		if !ok || !slices.ContainsFunc(row.Locations, func(loc client.Location) bool {
+			return loc.Volume == client.ID(h.failed) || loc.Volume == (client.ID{})
+		}) {
+			continue
+		}
+		h.epoch = row.OwnerEpoch
+		hints = append(hints, h)
+	}
+	return selected, hints
+}
+
+// Limit the wire frame, never the number of ranges waiting for relief.
+const pressureFrame = 128
+
+func (r *rangeManager) forwardPressure(ctx context.Context, node client.ID, ds []BucketDescription) error {
+	selected, hints := r.pendingPressure(ds, r.server.placement.Load())
+	group := ds[0].Policy.PlacementGroup
+	load, _ := r.loads.Load(group)
+	for len(hints) > 0 || load != nil {
+		e := r.placementRequest(1)
+		if load != nil {
+			e.U8(load.(*loadTrigger).reasons)
+			e.ID(load.(*loadTrigger).bucket)
+		} else {
+			e.U8(0)
+		}
+		page := hints[:min(len(hints), pressureFrame)]
+		hints = hints[len(page):]
+		for _, h := range page {
+			e.ID(client.ID(h.bucket))
+			e.B = append(e.B, h.object[:]...)
+			e.V(h.epoch)
+			e.ID(client.ID(h.failed))
+			e.V(h.needed)
+			r.describePressure(&h)
+			e.V(h.bytes)
+			e.V(h.records)
+		}
+		if _, err := (peerControlParticipants{runtime: r.server.control}).call(ctx, node, peerPGPlacement, e.B); err != nil {
+			return err
+		}
+		if load != nil {
+			r.consumeLoad(group, load.(*loadTrigger))
+			load = nil
+		}
+	}
+	r.consumePressure(selected)
+	return nil
+}
+func (r *rangeManager) consumePressure(sent map[pressureKey]*rangePressure) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for k, h := range sent {
+		if m := r.pressures[h.bucket]; m[k] == h {
+			delete(m, k)
+			if len(m) == 0 {
+				delete(r.pressures, h.bucket)
+			}
+		}
+	}
 }
 func (r *rangeManager) receivePressure(actor client.ID, image *placementImage, d *client.Decoder) error {
 	kind := d.U8()
@@ -158,12 +215,12 @@ func (r *rangeManager) receivePressure(actor client.ID, image *placementImage, d
 		h.failed = volume.ID(d.ID())
 		h.needed = d.V()
 		h.bytes, h.records = d.V(), d.V()
-		if d.Err != nil || len(hints) >= 128 {
+		if d.Err != nil || len(hints) >= pressureFrame {
 			return client.ErrProtocol
 		}
 		row, ok := image.lookup(client.ID(h.bucket), client.ObjectID(h.object))
 		if !ok || row.OwnerEpoch != h.epoch {
-			continue
+			return errControlConflict
 		}
 		if len(row.Locations) == 0 || row.Locations[0].Node != actor || !slices.ContainsFunc(row.Locations, func(loc client.Location) bool { return loc.Volume == client.ID(h.failed) }) {
 			return ErrBucketForbidden
@@ -185,7 +242,9 @@ func (r *rangeManager) receivePressure(actor client.ID, image *placementImage, d
 		r.requestLoad(group, kind, bucket)
 	}
 	for _, h := range hints {
-		r.queuePressure(h)
+		if !r.queuePressure(h) {
+			return errControlConflict
+		}
 	}
 	return d.Done()
 }

@@ -119,11 +119,16 @@ func TestCClient(t *testing.T) {
 		defer host.Close()
 		run(t, host.URL, user.Name, "bucket-test-password", draft.ID().String(), "encrypted")
 	})
-	for _, mode := range []string{"append-lost", "encrypted-append-lost"} {
+	for _, mode := range []string{"append-lost", "append-lost-twice", "cas-lost", "encrypted-append-lost"} {
 		t.Run(mode, func(t *testing.T) {
 			encrypted := mode == "encrypted-append-lost"
-			opcode := uint16(0x104)
-			if encrypted {
+			opcode, status, losses := uint16(0x104), uint64(200), int32(1)
+			switch mode {
+			case "append-lost-twice":
+				losses = 2
+			case "cas-lost":
+				opcode, status = 0x108, 412
+			case "encrypted-append-lost":
 				opcode = 0x103
 			}
 			s, proxy := cTestHost(t)
@@ -195,7 +200,8 @@ func TestCClient(t *testing.T) {
 						}
 						if kind == websocket.BinaryMessage {
 							m, decodeErr := client.DecodeMessage(raw)
-							if decodeErr == nil && m.Kind == client.Response && m.Opcode == opcode && (&client.Decoder{B: m.Body}).V() == 200 && dropped.CompareAndSwap(0, 1) {
+							if decodeErr == nil && m.Kind == client.Response && m.Opcode == opcode && (&client.Decoder{B: m.Body}).V() == status && dropped.Load() < losses {
+								dropped.Add(1)
 								if !encrypted {
 									return
 								}
@@ -231,12 +237,12 @@ func TestCClient(t *testing.T) {
 			})
 			proxy.Start()
 			run(t, proxy.URL, user.Name, "bucket-test-password", draft.ID().String(), mode)
-			want := int32(2)
+			want := losses + 1
 			if encrypted {
 				want = 1
 			}
-			if attempts.Load() != want || dropped.Load() != 1 {
-				t.Fatalf("append replay reached server or response was not dropped: attempts=%d dropped=%d", attempts.Load(), dropped.Load())
+			if attempts.Load() != want || dropped.Load() != losses {
+				t.Fatalf("mutation replay reached server or response was not dropped: attempts=%d dropped=%d", attempts.Load(), dropped.Load())
 			}
 		})
 	}

@@ -3,6 +3,8 @@ package server
 
 import (
 	"errors"
+	"slices"
+
 	"github.com/launix-de/stqr-storage/client"
 
 	"github.com/launix-de/stqr-storage/internal/stripelock"
@@ -131,6 +133,13 @@ func (s *Server) installSystemAuthorityAttemptMask(view *systemView, writes []st
 	// data-plane transition. The changed identities already cover the cut.
 	barrier := recovering || prior == nil || prior.manifest.Membership.Epoch != view.manifest.Membership.Epoch ||
 		len(prior.manifest.Quotas)+len(view.manifest.Quotas)+len(prior.manifest.QuotaReserves)+len(view.manifest.QuotaReserves) > 0
+	// An immediate additive successor retains all installed floors,
+	// credit epochs and current owners. Catch-up and recovery still fence.
+	if !recovering && prior != nil && view.manifest.Sequence == prior.manifest.Sequence+1 &&
+		len(view.manifest.Membership.Members) > len(prior.manifest.Membership.Members) &&
+		slices.Equal(view.manifest.QuotaReserves, prior.manifest.QuotaReserves) {
+		barrier = false
+	}
 	if pending := s.control.followup.Load(); pending != nil {
 		barrier = barrier || pending.claim.GlobalBarrier
 	}

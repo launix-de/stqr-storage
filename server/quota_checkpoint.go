@@ -178,6 +178,29 @@ func (c *clusterController) plannedQuotaAllocations(ctx context.Context, claim c
 		return nil, err
 	}
 	previous := c.server.currentSystem.Load()
+	if claim.addsMembers() {
+		// RESERVE admits only fresh, epoch-zero candidates. They have no
+		// credit and start at their grant journal genesis. Keep every live
+		// balance and watermark: a new epoch based on a usage snapshot could
+		// double-spend a concurrent write or an in-flight grant.
+		out := slices.Clone(previous.manifest.Quotas)
+		for i, a := range out {
+			nodes := make([]quotaNodeAllocation, len(view.manifest.Membership.Members))
+			old := a.Nodes
+			for j, member := range view.manifest.Membership.Members {
+				if len(old) > 0 && old[0].Node == member.ID {
+					nodes[j], old = old[0], old[1:]
+				} else {
+					nodes[j] = quotaNodeAllocation{Node: member.ID, Grants: 1}
+				}
+			}
+			if len(old) != 0 {
+				return nil, errControlConflict
+			}
+			out[i].Nodes = nodes
+		}
+		return out, nil
+	}
 	accounts, err := viewAccounts(view)
 	if err != nil {
 		return nil, err

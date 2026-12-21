@@ -23,7 +23,7 @@ func TestBucketFilesystemKernelNamespace(t *testing.T) {
 	if os.Getenv("STQR_TEST_FUSE") != "1" {
 		t.Skip("set STQR_TEST_FUSE=1 for a real kernel mount")
 	}
-	s := testServer(t)
+	s := storageTestServer(t)
 	addTestVolume(t, s, "kernel-fuse", "hdd", 16<<20)
 	b, _ := createProtocolBucket(t, s, "kernel-fuse")
 	host := httptest.NewServer(s.Handler())

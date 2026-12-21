@@ -106,6 +106,7 @@ func (r *rangeManager) startPGWorkers() {
 				}
 			}
 			r.pruneCapacityGoalsLocked(policyPools, knownVolumes)
+			r.prunePressureLocked(s.placement.Load())
 			for group := range r.balanceGroups {
 				if _, ok := catalog.groups[group]; !ok {
 					delete(r.balanceGroups, group)
@@ -126,7 +127,7 @@ func (r *rangeManager) startPGWorkers() {
 			for group := range catalog.groups {
 				worker, exists := r.pgRuntime.workers[group]
 				_, loaded := r.loads.Load(group)
-				solve := all || loaded
+				solve := all || loaded || r.hasPressure(catalog.groups[group])
 				if !solve && !exists && !r.unfinished(catalog, group, s.currentSystem.Load()) {
 					continue
 				}
@@ -242,7 +243,7 @@ func (r *rangeManager) retireOffer(group client.ID) error {
 // A global slot only fences scopes it actually changes. PG payload work is not
 // a completion condition for an unrelated global administrative generation.
 func (r *rangeManager) blocksGlobalLocked(claim controlClaim) bool {
-	if claim.GlobalBarrier {
+	if claim.GlobalBarrier || claim.addsMembers() {
 		if r.busyLocked() || len(r.pgOffers) > 0 {
 			return true
 		}

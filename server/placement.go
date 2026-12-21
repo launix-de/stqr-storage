@@ -68,6 +68,7 @@ func buildPlacement(patches []client.MapPatch) (*placementImage, error) {
 			image.hasReadCopies = image.hasReadCopies || hasReadCopy(r.Locations)
 			image.hasRAMRuntime = image.hasRAMRuntime || r.Runtime != (client.ID{})
 			counters := image.counters[p.Bucket]
+			counters.unbound = counters.unbound || unboundPrimary(r)
 			if counters.copies == nil {
 				counters.copies = make(map[int]uint64)
 			}

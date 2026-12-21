@@ -459,11 +459,13 @@ func checkLiveCheckpoint(t *testing.T, interrupt bool) {
 	opts := volume.Options{Accepted: true, RequestID: volume.ID(client.NewRequestID())}
 	put := make(chan error, 1)
 	replacement := bytes.Repeat([]byte{9}, len(data))
-	go func() { _, e := b.Put(ctx, p, id, replacement, opts); put <- e }()
+	// Exercise the retryable admission contract with the original operation
+	// IDs. A blocked checkpoint can exceed a single key handoff deadline.
+	go func() { put <- retryQuotaCall(func() error { _, e := b.Put(ctx, p, id, replacement, opts); return e }) }()
 	other := volume.ObjectID{2}
 	del := volume.Options{Accepted: true, RequestID: volume.ID(client.NewRequestID())}
 	deleted := make(chan error, 1)
-	go func() { deleted <- b.Delete(ctx, p, other, del) }()
+	go func() { deleted <- retryQuotaCall(func() error { return b.Delete(ctx, p, other, del) }) }()
 	r := source.node.scopes
 	for {
 		r.mu.Lock()

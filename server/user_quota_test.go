@@ -694,8 +694,20 @@ func TestUserQuotaOwnerRemovalResumesCOWDeletionAfterRestart(t *testing.T) {
 	f.check("owner removed during COW deletion restart")
 	f.put("data2", "after-owner-removal", []byte("survivor remains writable"))
 	f.check("COW survivor write without removed owner")
-	operation := f.startDeletion()
-	f.finishDeletion(operation)
+	// Account deletion already submitted this intent. Reissuing BucketDelete
+	// races the resumed purge and cannot prove that recovery finished it.
+	f.s.bucketMu.RLock()
+	resumed := f.s.bucketsByID[id]
+	f.s.bucketMu.RUnlock()
+	deadline = time.Now().Add(30 * time.Second)
+	for !resumed.Describe().DeletionComplete {
+		if time.Now().After(deadline) {
+			t.Fatal("owner deletion did not resume")
+		}
+		f.check("while owner deletion resumes")
+		time.Sleep(20 * time.Millisecond)
+	}
+	f.checkDeletedBackup()
 	f.sync()
 	f.restart()
 	f.check("owner removal COW deletion completed")

@@ -119,7 +119,7 @@ type rangeManager struct {
 	pgOrder          [][32]byte
 	activity         atomic.Pointer[rangeActivity]
 	lastError        error
-	pressures        []rangePressure
+	pressures        map[volume.ID]map[pressureKey]*rangePressure
 	capacityGoals    map[capacityGoalKey]*capacityGoal
 	balanceGroups    map[string]*placementBalanceGate
 	balanceActive    int
@@ -562,7 +562,7 @@ func (r *rangeManager) reserve(p rangePlan, sourceBoot ...client.ID) error {
 			if err != nil {
 				return err
 			}
-			if !known || counts.Imported.Objects != 0 || counts.Ordinary.Objects != 0 {
+			if !known || counts.Imported.Objects != 0 || counts.Ordinary.Objects != 0 && !r.retainsLocal(p) {
 				return fail(503, "handoff destination is not empty")
 			}
 		}

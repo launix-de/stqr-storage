@@ -584,11 +584,11 @@ func (s *Server) prepareSystemImage(ledger *controlLedger, proposal controlPropo
 		return proof, nil
 	}
 	ledger.mu.Unlock()
-	// Legacy journal entries may still replay their recorded proof above. A
-	// NEW membership/shutdown promise must prove a global data drain at RESERVE;
-	// discovering its scope only now, after PREPARE, would be too late.
-	if (proposal.Kind == controlMembership || proposal.Kind == controlShutdown) && !proposal.Claim.GlobalBarrier {
-		return client.Proof{}, fail(409, "membership and shutdown require a global reservation barrier")
+	// The exact union is checked by checkProposal. Only an additive
+	// successor can use the current owners without a write barrier.
+	if !proposal.Claim.GlobalBarrier && (proposal.Kind == controlShutdown ||
+		proposal.Kind == controlMembership && (!proposal.Claim.addsMembers() || proposal.NextMembership == nil || len(proposal.NextMembership.Members) != len(proposal.Claim.Required))) {
+		return client.Proof{}, fail(409, "membership removal and shutdown require a global reservation barrier")
 	}
 	view, err := s.loadSystemView(volume.ObjectID(proposal.Image))
 	if err != nil {

@@ -323,7 +323,7 @@ func (c *clusterController) finishReservedChange(ctx context.Context, claim cont
 			}
 		} else {
 			var err error
-			if claim.GlobalBarrier {
+			if kind == controlMembership || claim.GlobalBarrier {
 				err = c.server.scopes.syncArchives(ctx)
 			} else {
 				err = c.server.scopes.syncGlobalArchives(ctx)
@@ -332,7 +332,7 @@ func (c *clusterController) finishReservedChange(ctx context.Context, claim cont
 				return nil, 0, err
 			}
 		}
-		if claim.GlobalBarrier || exclusion != nil {
+		if kind == controlMembership || claim.GlobalBarrier || exclusion != nil {
 			for _, g := range c.server.placementGroups.Load().object.Groups {
 				id, e := bucketID(g.ID)
 				if e != nil || id == systemPlacementGroup {
@@ -423,7 +423,9 @@ func (c *clusterController) finishReservedChange(ctx context.Context, claim cont
 		}
 	}
 	var reserves []quotaPhysicalReservation
-	if stop != nil {
+	// A joining member has no existing placement or credit. Preserve
+	// established guarantees while the current owners continue writing.
+	if stop != nil || claim.addsMembers() {
 		if current := c.server.currentSystem.Load(); current != nil {
 			reserves = append(reserves, current.manifest.QuotaReserves...)
 		}

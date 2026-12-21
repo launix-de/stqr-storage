@@ -25,7 +25,7 @@ func TestFSLogMountedFuse(t *testing.T) {
 	if os.Getenv("STQR_TEST_FUSE") != "1" {
 		t.Skip("set STQR_TEST_FUSE=1 to require real FUSE mounts")
 	}
-	s := testServer(t)
+	s := storageTestServer(t)
 	addTestVolume(t, s, "logs", "hdd", 16<<20)
 	b, _ := createProtocolBucket(t, s, "flat-logs")
 	user := bucketProtocolUser(t, s)

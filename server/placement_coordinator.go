@@ -318,14 +318,9 @@ func (r *rangeManager) solveGroup(group string, ds []BucketDescription, policies
 		incumbents = r.server.placementIncumbents(image, ds)
 	}
 	var hints []rangePressure
+	var selected map[pressureKey]*rangePressure
 	if len(fresh) == 0 {
-		r.mu.Lock()
-		r.pressures = slices.DeleteFunc(r.pressures, func(h rangePressure) bool {
-			row, ok := image.lookup(client.ID(h.bucket), client.ObjectID(h.object))
-			return !ok || row.OwnerEpoch != h.epoch
-		})
-		hints = slices.Clone(r.pressures)
-		r.mu.Unlock()
+		selected, hints = r.pendingPressure(ds, image)
 		for i := range hints {
 			r.describePressure(&hints[i])
 		}
@@ -385,6 +380,7 @@ func (r *rangeManager) solveGroup(group string, ds []BucketDescription, policies
 	if result == nil {
 		return nil, errControlConflict
 	}
+	result.pressure = selected
 	result.coordinator = r.node
 	return result, nil
 }

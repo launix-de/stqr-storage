@@ -3,6 +3,7 @@ package server
 
 import (
 	"context"
+	"slices"
 	"sort"
 	"sync"
 
@@ -128,7 +129,22 @@ func (r *rangeManager) call(ctx context.Context, node client.ID, opcode uint16, 
 
 // sourceVolumes contains authoritative storage only; retained stale copies from
 // an earlier handoff must never be re-exported over a newer range location.
+// Binding a legacy cohort to a disk it already owns leaves that disk's
+// records in place. Never include it in transfer or reclamation.
 func (r *rangeManager) sourceVolumes(p rangePlan) []*volume.Volume {
+	stores := r.sourceCohort(p)
+	if p.Source == p.Target {
+		stores = slices.DeleteFunc(stores, func(v *volume.Volume) bool { return v.Identity().VolumeID == p.Volume })
+	}
+	return stores
+}
+
+func (r *rangeManager) retainsLocal(p rangePlan) bool {
+	return p.Source == p.Target && len(p.Moving.Locations) == 1 && p.Moving.Locations[0].Volume == (client.ID{}) &&
+		slices.ContainsFunc(r.sourceCohort(p), func(v *volume.Volume) bool { return v.Identity().VolumeID == p.Volume })
+}
+
+func (r *rangeManager) sourceCohort(p rangePlan) []*volume.Volume {
 	b, err := r.server.Bucket(volume.ID(p.Before.Bucket))
 	if err != nil {
 		return nil
@@ -142,9 +158,6 @@ func (r *rangeManager) sourceVolumes(p rangePlan) []*volume.Volume {
 	pin := volume.ID(p.Before.Entries[0].Locations[0].Volume)
 	for _, v := range all {
 		if !r.server.volumeAllowedForEntry(p.Before.Bucket, p.Before.Entries[0], v.Identity().VolumeID, r.server.currentSystem.Load()) {
-			continue
-		}
-		if p.Source == p.Target && v.Identity().VolumeID == p.Volume {
 			continue
 		}
 		if pin == (volume.ID{}) || v.Identity().VolumeID == pin {

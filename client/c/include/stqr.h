@@ -74,7 +74,7 @@ int stqr_owner_reconnect_finish(stqr_client *,stqr_owner_reconnect *);
 void stqr_owner_reconnect_cancel(stqr_owner_reconnect *);
 
 int stqr_status(const stqr_client *client);
-/* Synchronous native object mutations can reconnect and replay once with
+/* Synchronous native object mutations can reconnect and replay with
  * the caller's request_id within the timeout. -EINPROGRESS means the outcome
  * is still unknown. Never retry under a new ID or assume earlier writes synced.
  */

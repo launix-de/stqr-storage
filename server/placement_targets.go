@@ -28,6 +28,7 @@ type placementTarget struct {
 	locations   []client.Location
 }
 type placementTargetMap struct {
+	pressure    map[pressureKey]*rangePressure
 	coordinator client.ID
 	membership  uint64
 	targets     []placementTarget
@@ -147,14 +148,13 @@ func (r *rangeManager) planTargets(image *placementImage, group string, descript
 	// Storage-access bytes include RAM, coordination and migration, not a
 	// measured hardware bottleneck. Healthy maps are incumbents, not permission
 	// to copy data. Keep the cheap mandatory/capacity checks live on every wake.
-	needs := map[rangeMetricKey]rangePressure{}
+	needs := map[rangeMetricKey][]rangePressure{}
 	for _, h := range hints {
+		id := client.ID(h.bucket)
 		for i, x := range shapes {
-			if x.bucket == client.ID(h.bucket) && current[i].OwnerEpoch == h.epoch && (rangePlan{Moving: current[i]}).contains(h.object) {
-				k := rangeMetricKey{x.bucket, x.start, x.bits}
-				if old, ok := needs[k]; !ok || h.needed > old.needed {
-					needs[k] = h
-				}
+			if x.bucket == id && current[i].OwnerEpoch == h.epoch && (rangePlan{Moving: current[i]}).contains(h.object) {
+				k := rangeMetricKey{id, x.start, x.bits}
+				needs[k] = append(needs[k], h)
 				break
 			}
 		}
@@ -372,7 +372,7 @@ func (r *rangeManager) planTargets(image *placementImage, group string, descript
 		var headroom uint64
 		blocked := map[client.ID]bool{}
 		for _, member := range families[i] {
-			if h, ok := needs[rangeMetricKey{member.bucket, member.start, member.bits}]; ok {
+			for _, h := range needs[rangeMetricKey{member.bucket, member.start, member.bits}] {
 				blocked[client.ID(h.failed)] = true
 				headroom = max(headroom, h.needed)
 			}

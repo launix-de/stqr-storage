@@ -955,6 +955,16 @@ static int map_patch(stqr_client *c, const stqr_u8 *raw, size_t size, int status
     }
     /* Direct routing patches do not contain policy descriptors. */
     if (readvar(&d)!=0 || done(&d) || !endpoint[0]) return -EPROTO;
+    /* Keep the authenticated channel for its own node. The server may
+     * advertise a different address unreachable from this network. */
+    if(c->authority[0] && (!memcmp(owner.bytes,c->node.bytes,16) ||
+       (next && !memcmp(next,c->node.bytes,16)))) {
+        size_t length=strlen(c->authority)+7;
+        memcpy(c->redirect,"http://",7);
+        memcpy(c->redirect+7,c->authority,length-7+1);
+        if(!memcmp(owner.bytes,c->node.bytes,16))memcpy(endpoint,c->redirect,length+1);
+        else {address=(const stqr_u8 *)c->redirect;address_len=length;}
+    }
     /* parse_url validates schemes/authority when the redirect is followed. */
     if (status == 302) { memcpy(c->redirect,endpoint,sizeof(endpoint)); return 0; } /* one request, never the whole prefix */
     {
@@ -1130,7 +1140,7 @@ static int send_payload(stqr_client *c, unsigned op, stqr_id id, const void *dat
     }
     return err;
 }
-static int request_attempt(stqr_client *c, unsigned op, struct buf *body, stqr_id id, int mutation, struct buf *result, struct download *s, const void *payload, size_t size, int replayable) {
+static int request_attempt(stqr_client *c, unsigned op, struct buf *body, stqr_id id, int mutation, struct buf *result, struct download *s, const void *payload, size_t size, int *outcome_known) {
     int err;
     stqr_u64 started = sq_now_ms();
     if(encrypted_object_wire_forbidden(c,op))return -EOPNOTSUPP;
@@ -1196,7 +1206,7 @@ static int request_attempt(stqr_client *c, unsigned op, struct buf *body, stqr_i
             continue;
         }
         if (err && !c->status) {
-            if (mutation && (!replayable || err==-EPROTO || err==-EBADMSG)) c->durability_lost=1;
+            if (mutation && (!outcome_known || err==-EPROTO || err==-EBADMSG)) c->durability_lost=1;
             broken_error(c,err);
             /* Reads may be retried under the original ID. A submitted write
              * remains uncertain; reconnect must never erase its fence error. */
@@ -1211,6 +1221,11 @@ static int request_attempt(stqr_client *c, unsigned op, struct buf *body, stqr_i
             }
             return mutation ? -EINPROGRESS : err;
         }
+        /* Only the mutation response can settle an earlier submission.
+         * A redirect, handshake failure or local error cannot do so. */
+        if (outcome_known && (!err || (err==status_errno(c->status) &&
+            (c->status==404 || c->status==412 || c->status==413 || c->status==416 || c->status==507))))
+            *outcome_known=1;
         if (err==-EPROTO || err==-EBADMSG) { if (mutation) c->durability_lost=1; broken_error(c,err); }
         return err;
     }
@@ -1219,25 +1234,30 @@ static int request_attempt(stqr_client *c, unsigned op, struct buf *body, stqr_i
 static int request_payload(stqr_client *c, unsigned op, struct buf *body, stqr_id id, int mutation, struct buf *result, struct download *s, const void *payload, size_t size) {
     /* Only native object mutations map one caller ID to one server receipt.
      * Preserve every prior sync fence, including losses detected on reconnect. */
-    int replayable=c && mutation && !c->encrypted && ((op>=0x102 && op<=0x106) || op==0x108);
-    unsigned budget=c?c->timeout:0;
+    int native=c && mutation && !c->encrypted && ((op>=0x102 && op<=0x106) || op==0x108);
+    int known=0;
+    unsigned budget=c?c->timeout:0, backoff=50;
     stqr_u64 started=sq_now_ms();
-    int err=request_attempt(c,op,body,id,mutation,result,s,payload,size,replayable);
-    if(!replayable || err!=-EINPROGRESS || c->durability_lost)return err;
-    stqr_u64 elapsed=sq_now_ms()-started;
-    if(elapsed<budget){
+    int err=request_attempt(c,op,body,id,mutation,result,s,payload,size,native?&known:NULL);
+    if(!native || err!=-EINPROGRESS)return err;
+    while(!c->durability_lost){
+        stqr_u64 elapsed=sq_now_ms()-started;
+        if(elapsed+backoff>=budget || sq_pause(backoff))break;
+        if(backoff<800)backoff*=2;
+        elapsed=sq_now_ms()-started;
+        if(elapsed>=budget)break;
         c->timeout=budget-(unsigned)elapsed;
         err=reconnect_active(c);
         elapsed=sq_now_ms()-started;
-        if(!err && elapsed<budget){
-            c->timeout=budget-(unsigned)elapsed;
-            drop(result);
-            err=request_attempt(c,op,body,id,mutation,result,s,payload,size,0);
-            c->timeout=budget;
-            if(!err)return 0;
-        }
+        if(err || elapsed>=budget)break;
+        c->timeout=budget-(unsigned)elapsed;
+        drop(result);
+        err=request_attempt(c,op,body,id,mutation,result,s,payload,size,&known);
         c->timeout=budget;
+        if(known)return err;
+        if(err!=-EINPROGRESS)break;
     }
+    c->timeout=budget;
     c->durability_lost=1;
     return -EINPROGRESS;
 }

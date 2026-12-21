@@ -833,22 +833,29 @@ func TestDaemonRAMGuaranteeProtectsOnlyRAMPool(t *testing.T) {
 }
 
 func TestControlPlacementLeavesUnrelatedQuotaLive(t *testing.T) {
-	n, _ := startAutomaticDaemonPair(t, false)
+	n, peer := startAutomaticDaemonPair(t, false)
+	// Use the lowest-ID member and check it has local credits before the write.
+	// Place the writer there so this tests isolation without first borrowing
+	// credits from the other node during the control round.
 	s := n.node
+	if peer.node.cfg.Node.ID < s.cfg.Node.ID {
+		s = peer.node
+	}
 	addTestVolume(t, s, "unrelated", "hdd", 8<<20)
-	b := createQuotaBucket(t, s, "physical", "physical", 0, 128<<10)
-	other, _ := createProtocolBucket(t, s, "moving")
-	ctx := context.Background()
-	// Grow once before the placement edit. The initial credit holder can
-	// be either node, independent of which node has the data volume.
-	actor, opts := quotaPrincipal(t, s), parallelOpts()
-	if err := retryQuotaCall(func() error {
-		_, err := b.Put(ctx, actor, volume.ObjectID{1}, []byte("seed"), opts)
-		return err
-	}); err != nil {
+	const limit = 128 << 10
+	created := createQuotaBucket(t, n.node, "physical", "physical", 0, limit)
+	other, _ := createProtocolBucket(t, n.node, "moving")
+	b, err := s.Bucket(created.ID())
+	if err != nil {
 		t.Fatal(err)
 	}
-	_, _, err := s.controller.changeScoped(ctx, nil, func() (*adminDraft, error) {
+	allocation := findQuota(s.currentSystem.Load(), client.ID(b.ID()))
+	if allocation == nil || len(allocation.Nodes) == 0 || allocation.Nodes[0].Node != s.control.ledger.node || allocation.Nodes[0].Bytes == 0 || allocation.Limit != limit {
+		t.Fatalf("expected initial quota on writer %s, got %+v", s.cfg.Node.ID, allocation)
+	}
+	actor := quotaPrincipal(t, n.node)
+	ctx := context.Background()
+	_, _, err = s.controller.changeScoped(ctx, nil, func() (*adminDraft, error) {
 		if s.controlBusy(client.ID(b.ID()), s.controlClaimWrites) || s.quotaControlBusy(client.ID(b.ID())) {
 			return nil, errors.New("unrelated placement stopped physical quota writes")
 		}
@@ -857,5 +864,8 @@ func TestControlPlacementLeavesUnrelatedQuotaLive(t *testing.T) {
 	}, nil, nil, []client.ID{client.ID(other.ID())})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if data, _, err := b.Get(ctx, actor, volume.ObjectID{1}); err != nil || string(data) != "live" {
+		t.Fatalf("unrelated write was not visible after placement: %q, %v", data, err)
 	}
 }

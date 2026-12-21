@@ -282,6 +282,12 @@ func (l *controlLedger) validBase(base controlBase) bool {
 	return base.Generation > 0 && (base.Sequence == 0 && base.Head == ([32]byte{}) || base.Sequence != 0 && base.Head != ([32]byte{}) && base.SystemImage != ([32]byte{}))
 }
 
+// Required is the union of current and proposed members. A larger
+// union identifies a join as early as RESERVE, before the proposal arrives.
+func (c controlClaim) addsMembers() bool {
+	return len(c.Required) > len(c.Base.Membership.Members)
+}
+
 func (l *controlLedger) checkClaimShape(c controlClaim) bool {
 	if len(c.Required) > 10000 || !l.validBase(c.Base) || c.Base.Membership.Epoch == 0 || c.Round.Membership != c.Base.Membership.Epoch || c.Round.Generation != c.Base.Generation || c.Round.Attempt == 0 || !hasControlNode(membershipIDs(c.Base.Membership), c.Round.Initiator) || !hasControlNode(c.Required, l.node) {
 		return false
@@ -510,7 +516,10 @@ func (l *controlLedger) beginRequestWithExclusion(kind uint16, required []client
 	if l.request != nil && (exclusion == nil || !l.canSuspendRequest()) || l.attempt == ^uint64(0) || l.current.Membership.Epoch == 0 || !hasControlNode(membershipIDs(l.current.Membership), l.node) {
 		return controlClaim{}, errControlConflict
 	}
-	claim := controlClaim{Placement: append([]client.ID(nil), placement...), GlobalBarrier: kind == controlMembership || kind == controlShutdown, Round: client.RoundID{Membership: l.current.Membership.Epoch, Generation: l.current.Generation, Initiator: l.node, Attempt: l.attempt + 1}, Base: cloneControlBase(l.current), Required: append([]client.ID{}, required...), Exclusion: exclusion}
+	claim := controlClaim{Placement: append([]client.ID(nil), placement...), Round: client.RoundID{Membership: l.current.Membership.Epoch, Generation: l.current.Generation, Initiator: l.node, Attempt: l.attempt + 1}, Base: cloneControlBase(l.current), Required: append([]client.ID{}, required...), Exclusion: exclusion}
+	// A pure join adds participants to the promise without revoking
+	// existing write authority. PREPARE checks that nobody was removed.
+	claim.GlobalBarrier = kind == controlShutdown || kind == controlMembership && !claim.addsMembers()
 	if !l.checkClaim(claim) || !validControlKind(kind, claim) {
 		return controlClaim{}, errControlConflict
 	}

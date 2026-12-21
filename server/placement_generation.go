@@ -187,6 +187,15 @@ func (r *rangeManager) resumePublishedGeneration() {
 			continue
 		}
 		pending = pending || d.State == BucketDeleting
+		id := client.ID(newVolumeID(d.ID))
+		if view.placement != nil && view.placement.counters[id].unbound && (view.next == nil || view.next.bounds[id][1] == 0) {
+			for _, row := range view.placement.bucketEntries(id) {
+				if unboundPrimary(row) && view.recoveryOrigin(id, row) == nil {
+					r.requestRebuild()
+					return
+				}
+			}
+		}
 		if d.Policy.StorageStrategy == "ram" || (d.DesiredPolicy != nil || d.CloneDetach) && len(view.next.bucketEntries(client.ID(newVolumeID(d.ID)))) == 0 {
 			r.requestRebuild()
 			return
@@ -235,7 +244,7 @@ func (r *rangeManager) runPGWorker(group string, w pgRebuildWorker) {
 	}
 }
 
-func (r *rangeManager) advanceGroup(c *pgRebuildCatalog, group string, solve bool) error {
+func (r *rangeManager) advanceGroup(c *pgRebuildCatalog, group string, solve bool) (result error) {
 	s := r.server
 	ctx := s.ctx
 	view, cur := s.currentSystem.Load(), s.placement.Load()
@@ -394,6 +403,11 @@ func (r *rangeManager) advanceGroup(c *pgRebuildCatalog, group string, solve boo
 		if err != nil {
 			return err
 		}
+		defer func() {
+			if result == nil {
+				r.consumePressure(targets.pressure)
+			}
+		}()
 		if load != nil {
 			r.consumeLoad(group, load.(*loadTrigger))
 		}

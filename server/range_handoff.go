@@ -385,7 +385,7 @@ func (r *rangeManager) closeDeleteWindow(t *rangeTxn) bool {
 
 func (r *rangeManager) streamDiff(ctx context.Context, p rangePlan, t *rangeTxn) error {
 	stores := r.sourceVolumes(p)
-	if len(stores) == 0 {
+	if len(stores) == 0 && !r.retainsLocal(p) {
 		return fail(503, "handoff source unavailable")
 	}
 
@@ -841,7 +841,7 @@ func (r *rangeManager) preparePlacementDiff(ctx context.Context, p rangePlan) (r
 			return rangeCommit{}, errControlConflict
 		}
 		used = cut.Family[i].Logical
-	} else if !logical && !p.ReplicaPromote && !p.ReplicaRemove {
+	} else if !logical && !p.ReplicaPromote && !p.ReplicaRemove && !r.retainsLocal(p) {
 		used, err = r.sourcePrefixUsage(p)
 		if err != nil {
 			return rangeCommit{}, err

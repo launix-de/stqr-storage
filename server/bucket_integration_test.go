@@ -151,7 +151,10 @@ func TestBucketAdminAndClientObjectsEndToEnd(t *testing.T) {
 	if status != 200 {
 		t.Fatal(status)
 	}
-	if _, _, err = c.Get(ctx, oid); !errors.Is(err, client.ErrUnauthorized) {
+	// Give the post-change authorization probe its own request deadline.
+	probe, stop := context.WithTimeout(context.Background(), 5*time.Second)
+	defer stop()
+	if _, _, err = c.Get(probe, oid); !errors.Is(err, client.ErrUnauthorized) {
 		t.Fatal("existing connection retained revoked rights", err)
 	}
 }
@@ -273,7 +276,10 @@ func TestBucketConfigurationAndAsynchronousDeletion(t *testing.T) {
 	if err != nil || op.State != "fulfilled" {
 		t.Fatal(op, err)
 	}
-	if _, _, err = c.Get(ctx, oid); !errors.Is(err, client.ErrNotFound) && !errors.Is(err, client.ErrUnauthorized) {
+	// Give the post-change authorization probe its own request deadline.
+	probe, stop := context.WithTimeout(context.Background(), 5*time.Second)
+	defer stop()
+	if _, _, err = c.Get(probe, oid); !errors.Is(err, client.ErrNotFound) && !errors.Is(err, client.ErrUnauthorized) {
 		t.Fatal("deleted bucket readable", err)
 	}
 	recreated, _ := createProtocolBucket(t, s, "renamed")
