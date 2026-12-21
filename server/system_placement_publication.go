@@ -93,9 +93,14 @@ func (r *rangeManager) trySystemPlacement(view *systemView) (*systemPlacementGua
 // Control publication carries both images. Disjoint decisions installed since
 // its reservation must never be replaced with a stale catalog pointer.
 func (r *rangeManager) preparePublishedGenerationLocked(view *systemView) (*rangePlacementPublication, error) {
-	before := r.server.placement.Load()
 	if view == nil || view.placement == nil {
 		return nil, errControlConflict
+	}
+	// Compare routing on both sides of installation. A committed move may
+	// already be visible while its cleanup is still active and CUR unchanged.
+	publication, err := r.preparePlacementLocked(view)
+	if err != nil {
+		return nil, err
 	}
 	for _, txn := range r.txns {
 		if !r.active(txn) {
@@ -103,14 +108,14 @@ func (r *rangeManager) preparePublishedGenerationLocked(view *systemView) (*rang
 		}
 		p := txn.plan
 		for _, e := range p.Before.Entries {
-			old, ok := before.lookup(p.Before.Bucket, e.Start)
-			next, known := view.placement.lookup(p.Before.Bucket, e.Start)
+			old, ok := publication.before.lookup(p.Before.Bucket, e.Start)
+			next, known := publication.image.lookup(p.Before.Bucket, e.Start)
 			if ok && (!known || !reflect.DeepEqual(old, next)) {
 				return nil, errControlConflict
 			}
 		}
 	}
-	return r.preparePlacementLocked(view)
+	return publication, nil
 }
 
 // A decision may cover several keys. Publish an updated range table only

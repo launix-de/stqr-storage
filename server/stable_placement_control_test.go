@@ -218,6 +218,23 @@ func TestUnboundCURSurvivesProgressBeforePromotion(t *testing.T) {
 	if err := s.validatePublishedPlacement(&proposed, proposal); err != nil {
 		t.Fatal(err)
 	}
+	// The decision is visible to routing but cleanup has not finished.
+	// Installation must preserve it and reject an unproven change.
+	node := cur.next.bucketEntries(id)[0].Locations[0].Node
+	plan := rangePlan{Source: node, Before: client.MapPatch{Bucket: id, Entries: cur.placement.bucketEntries(id)[:1]}, After: client.MapPatch{Bucket: id, Entries: cur.next.bucketEntries(id)[:1]}}
+	txn := &rangeTxn{plan: plan, decision: &rangeCommit{}, usageApplied: true}
+	r := rangeManager{server: s, node: node, order: [][32]byte{{1}}, txns: map[[32]byte]*rangeTxn{{1}: txn}}
+	pub, err := r.preparePublishedGenerationLocked(&proposed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := pub.image.bucketEntries(id)[0]; !sameRangeAuthority(got, plan.After.Entries[0]) {
+		t.Fatal("installation lost handoff progress")
+	}
+	txn.decision = nil
+	if _, err := r.preparePublishedGenerationLocked(&proposed); err != errControlConflict {
+		t.Fatal("accepted unproven routing change", err)
+	}
 	// The same proposal after promotion would roll back authority.
 	promoted := cur
 	promoted.placement = cur.next
