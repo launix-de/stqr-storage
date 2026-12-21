@@ -33,10 +33,36 @@ func (r *rangeManager) coordinatedTargets(c *pgRebuildCatalog, group string) (*p
 		return nil, err
 	}
 	if members[0] != r.node {
-		return r.fetchTargets(members[0], ds)
+		return r.fetchTargets(members[0], ds, c.sequence)
 	}
 	run, _ := c.plans.LoadOrStore(group, sync.OnceValues(func() (*placementTargetMap, error) {
-		return r.solveGroup(group, ds)
+		plan, err := r.solveGroup(group, ds)
+		if err != nil {
+			return nil, err
+		}
+		// Owner startup and statistics publication are independent. An owner
+		// that saw an earlier empty plan must learn about a new assignment.
+		notified := make(map[client.ID]bool)
+		image := r.server.placement.Load()
+		ctx, cancel := context.WithTimeout(r.server.ctx, 3*time.Second)
+		defer cancel()
+		for _, t := range plan.targets {
+			entry, ok := image.lookup(t.shape.bucket, t.shape.start)
+			if !ok || len(entry.Locations) == 0 || placementTargetSatisfied(t, entry) {
+				continue
+			}
+			node := entry.Locations[0].Node
+			if node == r.node || notified[node] {
+				continue
+			}
+			e := r.placementRequest(2)
+			e.ID(t.shape.bucket)
+			if _, err := (peerControlParticipants{runtime: r.server.control}).call(ctx, node, peerPGPlacement, e.B); err != nil {
+				return nil, err
+			}
+			notified[node] = true
+		}
+		return plan, nil
 	}))
 	result, err := run.(func() (*placementTargetMap, error))()
 	if err != nil {
@@ -47,9 +73,9 @@ func (r *rangeManager) coordinatedTargets(c *pgRebuildCatalog, group string) (*p
 	return &local, nil
 }
 
-func (r *rangeManager) placementRequest(targets bool) client.Encoder {
+func (r *rangeManager) placementRequest(action byte) client.Encoder {
 	var e client.Encoder
-	e.Bool(targets)
+	e.U8(action)
 	e.V(r.server.currentSystem.Load().manifest.Sequence)
 	return e
 }
@@ -72,15 +98,32 @@ func getShape(d *client.Decoder) (x placementShape) {
 
 func (r *rangeManager) placementPeer(actor client.ID, body []byte) ([]byte, error) {
 	d := client.Decoder{B: body}
-	targets := d.Bool()
+	action := d.U8()
 	view := r.server.currentSystem.Load()
 	image := r.server.placement.Load()
 	if view == nil || image == nil || view.manifest.Sequence != d.V() {
 		return nil, errControlConflict
 	}
 	var e client.Encoder
-	if targets {
+	if action == 2 {
+		b, err := r.server.Bucket(volume.ID(d.ID()))
+		if err != nil || d.Done() != nil {
+			return nil, client.ErrProtocol
+		}
+		desc := b.storageDescription()
+		members, err := r.placementMembers(desc)
+		if err != nil || members[0] != actor {
+			return nil, ErrBucketForbidden
+		}
+		r.resumePG(desc.Policy.PlacementGroup)
+		return nil, nil
+	}
+	if action > 2 {
+		return nil, client.ErrProtocol
+	}
+	if action == 1 {
 		id := d.ID()
+		minimum := d.V()
 		b, err := r.server.Bucket(volume.ID(id))
 		if err != nil || d.Done() != nil {
 			return nil, client.ErrProtocol
@@ -93,7 +136,16 @@ func (r *rangeManager) placementPeer(actor client.ID, body []byte) ([]byte, erro
 		c, release := r.pinPGCatalog()
 		defer release()
 		group := desc.Policy.PlacementGroup
-		if c == nil || len(c.groups[group]) == 0 {
+		// RELEASE reaches different members at different times. An older
+		// catalog must never answer a new goal with an empty assignment.
+		if minimum > view.manifest.Sequence {
+			return nil, errControlConflict
+		}
+		if c == nil || c.sequence < minimum {
+			r.requestRebuild()
+			return nil, errControlConflict
+		}
+		if len(c.groups[group]) == 0 {
 			return nil, errControlConflict
 		}
 		first, err := r.placementMembers(c.groups[group][0])
@@ -169,9 +221,10 @@ func (r *rangeManager) placementPeer(actor client.ID, body []byte) ([]byte, erro
 	return e.B, d.Done()
 }
 
-func (r *rangeManager) fetchTargets(coordinator client.ID, ds []BucketDescription) (*placementTargetMap, error) {
-	e := r.placementRequest(true)
+func (r *rangeManager) fetchTargets(coordinator client.ID, ds []BucketDescription, minimum uint64) (*placementTargetMap, error) {
+	e := r.placementRequest(1)
 	e.ID(client.ID(newVolumeID(ds[0].ID)))
+	e.V(minimum)
 	ctx, cancel := context.WithTimeout(r.server.ctx, 15*time.Second)
 	defer cancel()
 	raw, err := (peerControlParticipants{runtime: r.server.control}).call(ctx, coordinator, peerPGPlacement, e.B)
@@ -231,7 +284,7 @@ func (r *rangeManager) solveGroup(group string, ds []BucketDescription, fresh ..
 		for len(indices) > 0 {
 			page := indices[:min(len(indices), 1024)]
 			indices = indices[len(page):]
-			e := r.placementRequest(false)
+			e := r.placementRequest(0)
 			for _, i := range page {
 				putShape(&e, shapes[i])
 				e.V(current[i].OwnerEpoch)

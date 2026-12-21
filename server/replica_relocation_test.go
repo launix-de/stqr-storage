@@ -185,7 +185,7 @@ func addReplicaThirdNode(t *testing.T, source *daemonTestNode) *daemonTestNode {
 	cfg.ControlVersion, cfg.RangeVersion, cfg.QuotaVersion, cfg.PeerDirectoryVersion, cfg.BucketCatalogVersion, cfg.PlacementGroupsVersion = 0, 0, 0, 0, 0, 0
 	cfg.JoinPending = true
 	cfg.Auth.BootstrapAdmin = BootstrapAdmin{}
-	third := startDaemonTestNode(t, filepath.Join(t.TempDir(), "third.yaml"), &cfg, false)
+	third := startDaemonTestNode(t, filepath.Join(t.TempDir(), "third.yaml"), &cfg, source.automatic)
 	deadline := time.Now().Add(15 * time.Second)
 	for {
 		a, b := source.node.currentSystem.Load(), third.node.currentSystem.Load()

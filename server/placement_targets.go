@@ -573,7 +573,10 @@ func (r *rangeManager) nextPlacementTarget(m *placementTargetMap) (rangePlan, bo
 	for m.cursor < len(m.targets) {
 		target := m.targets[m.cursor]
 		b, err := r.server.Bucket(volume.ID(target.shape.bucket))
-		if err != nil || b.Describe().Revision != target.description.Revision || r.server.controlBlocksPG(target.shape.bucket) {
+		if r.server.controlBlocksPG(target.shape.bucket) {
+			return rangePlan{}, false
+		}
+		if err != nil || b.Describe().Revision != target.description.Revision {
 			m.cursor++
 			continue
 		}

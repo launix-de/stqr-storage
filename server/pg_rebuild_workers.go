@@ -16,6 +16,7 @@ import (
 type pgRebuildWorker struct{ wake, resume, stop chan struct{} }
 
 type pgRebuildCatalog struct {
+	sequence  uint64
 	plans     sync.Map
 	memory    *pgCatalogMemory
 	groups    map[string][]BucketDescription
@@ -161,8 +162,8 @@ func (r *rangeManager) runPGWorker(group string, worker pgRebuildWorker) {
 			targets = nil
 		}
 		descriptions := catalog.groups[group]
-		// Descriptions borrow immutable catalog metadata; plan construction
-		// below has no network wait. The eventual move owns its own proofs.
+		// Keep the immutable catalog pinned while exchanging PG aggregates.
+		// No journal or storage lock spans the calls.
 		optional := false
 		plan, ok := r.pendingPGPlan(group)
 		if !ok {
@@ -181,6 +182,11 @@ func (r *rangeManager) runPGWorker(group string, worker pgRebuildWorker) {
 			}
 			plan, ok = r.nextPlacementTarget(targets)
 			optional = ok && targets.optional
+			if !ok && targets != nil && targets.cursor < len(targets.targets) {
+				releaseCatalog()
+				retry = time.After(time.Second)
+				continue
+			}
 		}
 		if !ok {
 			// RAM recovery and bounded capacity splits retain their existing
