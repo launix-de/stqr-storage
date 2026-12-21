@@ -54,7 +54,7 @@ func (r *rangeManager) placementShapes(group string, descriptions []BucketDescri
 	for _, bucket := range buckets {
 		span := image.bounds[bucket]
 		for i := span[0]; i < span[1]; i++ {
-			_, entry := image.entry(i)
+			entry := image.entry(i)
 			d := byBucket[bucket]
 			if entry.State != 0 || entry.Runtime != (client.ID{}) || len(entry.Locations) == 0 || entry.Locations[0].Node != r.node {
 				continue
@@ -344,6 +344,13 @@ func (r *rangeManager) buildPlacementTargetsAt(group string, descriptions []Buck
 		input.Work[i].Read, input.Work[i].Write = r.rangeWorkload(rangeMetricKey{shape.bucket, shape.start, shape.bits})
 	}
 	weights := r.placementWeights(image, byBucket)
+	type cowRange struct {
+		component [32]byte
+		start     client.ObjectID
+		bits      uint16
+	}
+	groups := make(map[cowRange]int)
+	var topology *cowTopologySnapshot
 	for i, shape := range shapes {
 		d, entry := byBucket[shape.bucket], current[i]
 		goal := d.Policy
@@ -351,6 +358,21 @@ func (r *rangeManager) buildPlacementTargetsAt(group string, descriptions []Buck
 			goal = *d.DesiredPolicy
 		}
 		demands[i] = placementDemand{Bucket: shape.bucket, Copies: shape.copies, MinimumCopies: min(shape.copies, max(1, len(entry.Locations)))}
+		if len(d.ClonePeers) > 0 {
+			if topology == nil {
+				var err error
+				if topology, err = s.cowTopology(); err != nil {
+					return nil
+				}
+			}
+			if proof, ok := topology.proofs[volume.ID(shape.bucket)]; ok {
+				key := cowRange{proof, shape.start, shape.bits}
+				if groups[key] == 0 {
+					groups[key] = i + 1
+				}
+				demands[i].COWRange = groups[key]
+			}
+		}
 		valid := len(entry.Locations) == shape.copies && s.replicaSetSatisfies(goal, entry.Locations)
 		unbound := len(entry.Locations) == 1 && entry.Locations[0].Volume == (client.ID{})
 		input.Unbound[i] = unbound

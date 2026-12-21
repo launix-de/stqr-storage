@@ -222,3 +222,22 @@ func TestPlacementSolverPartialReplicaGenerationKeepsTarget(t *testing.T) {
 		t.Fatal("partial generation ignored physical quota", got)
 	}
 }
+
+func TestPlacementCOWLocality(t *testing.T) {
+	d := []placementDemand{{Copies: 1, COWRange: 1}, {Copies: 1, COWRange: 1}}
+	v := []placementResource{{Node: client.ID{1}, Free: 10, Capacity: 10}, {Node: client.ID{2}, Free: 10, Capacity: 10}}
+	o := []placementOption{{Volume: 0, Allocate: 4}, {Range: 1, Volume: 0, Allocate: 4}, {Range: 1, Volume: 1, Allocate: 4}}
+	check := func(want int) {
+		t.Helper()
+		x := solvePlacement(d, v, o, nil)
+		if len(x.Assignments[1]) != 1 || o[x.Assignments[1][0]].Volume != want {
+			t.Fatal(x)
+		}
+	}
+	check(0)
+	o[1].Move = 1
+	check(1)
+	o[1].Move = 0
+	v[0].Free = 6
+	check(1)
+}
