@@ -3,6 +3,7 @@ package server
 
 import (
 	"crypto/sha256"
+	"errors"
 	"io"
 
 	"github.com/launix-de/stqr-storage/volume"
@@ -14,12 +15,7 @@ const rangeDeltaMaxPages = 16384 // Bounded optional manifest: at most 512 KiB.
 // Catch-up compares logical pages of the previously imported shadow. The exact
 // shadow content digest fences the eventual in-place patch. Sparse objects and
 // oversized manifests retain the general extent transfer path.
-func (r *rangeManager) deltaHashes(t *rangeTxn, key volume.Key, source volume.Info) ([][32]byte, [32]byte, error) {
-	if source.Deleted || source.Length == 0 || source.Length > rangeDeltaPage*rangeDeltaMaxPages {
-		return nil, [32]byte{}, nil
-	}
-	// The current shadow and its exact content hash are the precondition.
-	// Advisory persisted transfer memos can outlive accepted shadow bytes.
+func (r *rangeManager) deltaHashes(t *rangeTxn, key volume.Key, source volume.Info, replacing bool, previous uint64) ([][32]byte, [32]byte, error) {
 	store, err := r.destination(t.plan)
 	if err != nil {
 		return nil, [32]byte{}, err
@@ -30,10 +26,16 @@ func (r *rangeManager) deltaHashes(t *rangeTxn, key volume.Key, source volume.In
 	}
 	defer h.Close()
 	info, err := h.RecordInfo(key)
+	if errors.Is(err, volume.ErrNotFound) && previous == 0 {
+		return nil, [32]byte{}, nil
+	}
 	if err != nil {
 		return nil, [32]byte{}, err
 	}
-	if info.Length != source.Length || info.Deleted {
+	if replacing && info.Length != previous {
+		return nil, [32]byte{}, errControlConflict
+	}
+	if info.Length != source.Length || info.Deleted || source.Deleted || source.Length == 0 || source.Length > rangeDeltaPage*rangeDeltaMaxPages {
 		return nil, [32]byte{}, nil
 	}
 	extents, err := h.Extents(key)
@@ -47,7 +49,7 @@ func (r *rangeManager) deltaHashes(t *rangeTxn, key volume.Key, source volume.In
 	}
 	hash := sha256.New()
 	sums := make([][32]byte, 0, (source.Length+rangeDeltaPage-1)/rangeDeltaPage)
-	// Read checksum blocks once, then hash their 4-KiB logical pages in memory.
+	// Read storage blocks once, then hash their 4-KiB logical pages in memory.
 	for off := uint64(0); off < info.Length; {
 		data := make([]byte, int(min(info.Length-off, uint64(volume.BlockSize))))
 		n, e := h.ReadAt(key, data, off)

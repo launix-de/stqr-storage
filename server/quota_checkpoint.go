@@ -203,7 +203,7 @@ func (c *clusterController) captureQuotaAllocations(ctx context.Context, claim c
 		}
 		if view != nil {
 			for _, before := range view.descriptions {
-				if before.ID == description.ID && (!slices.Equal(before.ClonePeers, description.ClonePeers) || quotaPolicy(before).PlacementGroup != p.PlacementGroup || quotaPolicy(before).PlacementMaskVersion != p.PlacementMaskVersion) {
+				if before.ID == description.ID && (!slices.Equal(before.ClonePeers, description.ClonePeers) || !hasControlNode(claim.Placement, a.Bucket) && (quotaPolicy(before).PlacementGroup != p.PlacementGroup || quotaPolicy(before).PlacementMaskVersion != p.PlacementMaskVersion)) {
 					changed = true
 					break
 				}
@@ -216,7 +216,7 @@ func (c *clusterController) captureQuotaAllocations(ctx context.Context, claim c
 		// unavailable RAM usage is not a metadata/accounting transition. Its
 		// recovery coordinator restores the scalar independently; writers fail
 		// closed until then, even if unused ledger credits are available.
-		if !changed && (len(claim.Placement) > 0 || description.Policy.PlacementGroup != "" || userDomain) && !claim.GlobalBarrier && claim.Exclusion == nil && (userDomain || !hasControlNode(claim.FrozenBuckets, a.Bucket)) && reflect.DeepEqual(membership, view.manifest.Membership) {
+		if !changed && !claim.GlobalBarrier && claim.Exclusion == nil && (userDomain || !hasControlNode(claim.FrozenBuckets, a.Bucket)) && reflect.DeepEqual(membership, view.manifest.Membership) {
 			preserved = append(preserved, *old)
 			continue
 		}

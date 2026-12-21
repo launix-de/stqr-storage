@@ -457,14 +457,10 @@ func (s *Server) RemoveVolume(id, vid string) (Operation, error) {
 	s.notifyStats()
 	return op, nil
 }
-func (s *Server) candidates() ([]volume.BlockDevice, error) {
-	return volume.ListBlockdevices(s.volumesDir)
-}
 func (s *Server) candidatesMetadata(ctx context.Context) ([]volume.BlockDevice, func(), error) {
 	return volume.ListBlockdevicesContext(ctx, func(n uint64) (func(), error) { return s.metadataScratch(ctx, n) }, s.volumesDir)
 }
 
-func (s *Server) configView() map[string]any { view, _ := s.configViewMetadata(nil); return view }
 func (s *Server) configViewMetadata(ctx context.Context) (map[string]any, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()

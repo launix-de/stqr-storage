@@ -88,15 +88,6 @@ func quotaCapacity(nodes []quotaNodeCapacity, strategy uint8, used uint64, guara
 	return out
 }
 
-// Called under opMu, like the bucket/object mutation paths. TODO(multinode):
-// add every admitted peer's validated capacity image and bucket-usage totals;
-// do not omit an unavailable peer or fabricate capacity on its behalf. Current
-// guaranteed quotas remain unsupported by admission; this preview also protects
-// reservations present in catalog metadata and volume-level reserve counters.
-func (s *Server) bucketQuotaCapacity(id volume.ID, strategy uint8, selection ...BucketPolicy) (bucketQuotaCapacity, error) {
-	return s.bucketQuotaCapacityMode(id, strategy, false, selection...)
-}
-
 // physicalPool is reserved for unlimited COW STATFS. It measures the eligible
 // storage pool, never claims to have counted an inherited logical namespace.
 func (s *Server) bucketQuotaCapacityMode(id volume.ID, strategy uint8, physicalPool bool, selection ...BucketPolicy) (bucketQuotaCapacity, error) {

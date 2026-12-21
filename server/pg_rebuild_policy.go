@@ -3,14 +3,11 @@ package server
 
 import (
 	"context"
-	"encoding/json"
 	"reflect"
 
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
 )
-
-const peerPGPolicyUpdate uint16 = 0x10a3
 
 // A policy revision can retain an already valid replica set.
 func (r *rangeManager) planPGPolicyUpdate(d BucketDescription) (rangePlan, bool) {
@@ -72,15 +69,7 @@ func (r *rangeManager) movePGPolicyUpdate(ctx context.Context, p rangePlan) erro
 	committed := t.decision != nil
 	r.mu.Unlock()
 	if !committed {
-		_, members, _, err := r.server.pgForPlan(p)
-		if err != nil {
-			return err
-		}
-		for _, node := range members {
-			if _, err = r.pgCall(ctx, node, peerPGPolicyUpdate, p.id()); err != nil {
-				return err
-			}
-		}
+		// beginPG already collected START for this plan from every member.
 		if err := r.fence(p.id()); err != nil {
 			return err
 		}
@@ -109,35 +98,4 @@ func (r *rangeManager) movePGPolicyUpdate(ctx context.Context, p rangePlan) erro
 	}
 	r.announce(p, decision)
 	return r.finishPG(ctx, p)
-}
-
-// A policy-only transition has no object payload work on participants. The
-// coordinator still requires each participant to acknowledge the active round.
-func (s *Server) applyPGPolicyUpdate(_ context.Context, body []byte, actor client.ID) ([]byte, error) {
-	var id [32]byte
-	if json.Unmarshal(body, &id) != nil {
-		return nil, client.ErrProtocol
-	}
-	r := s.scopes
-	r.mu.Lock()
-	var p rangePlan
-	found := false
-	for _, state := range r.pgStates {
-		if state.Active != nil && state.Active.Started && state.Active.Round.ID == id {
-			p = mustDecodePGPlan(state.Active.Round.Plan)
-			found = true
-			break
-		}
-	}
-	if !found {
-		if completed, ok := r.pgRounds[id]; ok && !completed.Cancelled {
-			r.mu.Unlock()
-			return nil, nil
-		}
-	}
-	r.mu.Unlock()
-	if !found || !p.PolicyOnly || p.Source != actor {
-		return nil, ErrBucketForbidden
-	}
-	return nil, nil
 }

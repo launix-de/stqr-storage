@@ -639,7 +639,7 @@ func (r *rangeManager) fenceAuthorityAttempt(id [32]byte, seeds map[*volume.Volu
 	// racing write wins and leaves the current owner fully operational.
 	if seeds != nil {
 		stores := r.sourceVolumes(t.plan)
-		if t.plan.Source == t.plan.Target {
+		if t.plan.Source == t.plan.Target && t.published.Load() == nil {
 			// Local inventory starts after import and covers any existing
 			// records on the destination disk as well.
 			dst, err := r.destination(t.plan)
@@ -1069,6 +1069,9 @@ func (r *rangeManager) guardSnapshot(bucket volume.ID, object volume.ObjectID) (
 			return nil, err
 		}
 		if t.plan.Source == r.node && t.decision == nil && t.cut.owns(object) {
+			if t.plan.Target == r.node {
+				continue
+			}
 			release()
 			patch, _ := r.server.objectPatch(bucket, object)
 			return nil, &objectRedirect{patch: patch, temporary: true}

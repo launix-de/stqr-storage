@@ -191,7 +191,6 @@ func (r *rangeManager) awaitPressureStats(hint rangePressure) bool {
 	}
 	return false
 }
-func (r *rangeManager) nextPressure() (rangePlan, bool) { return r.nextPressureGroup("*") }
 func (r *rangeManager) nextPressureGroup(group string) (rangePlan, bool) {
 	r.mu.Lock()
 	hints := append([]rangePressure(nil), r.pressures...)

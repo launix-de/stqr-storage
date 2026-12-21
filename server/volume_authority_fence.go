@@ -357,21 +357,6 @@ func (s *Server) ensureVolumeAuthority() error {
 		}
 	}
 }
-func (s *Server) ensureObjectAuthorityLocked(key volume.Key) error {
-	// The normalized wanted image and pending index already prove unchanged
-	// cohorts. Do not walk any buckets/ranges or restage an unrelated failure
-	// on each foreground write while another scope waits for its device.
-	if a := s.authority; a != nil && a.wanted != nil && a.wantedRevision == a.revision.Load() && !s.authorityPending(key.Bucket, key.Object) {
-		return nil
-	}
-	err := s.ensureVolumeAuthorityLocked()
-	var wait *authorityWait
-	var staged *authorityStageError
-	if (errors.As(err, &wait) || errors.As(err, &staged)) && !s.authorityPending(key.Bucket, key.Object) {
-		return nil
-	}
-	return err
-}
 
 // A recovered device remains staged and RecoveryOnly until owner+proof are
 // confirmed together. Retry observes the accepted owner but cannot attach it

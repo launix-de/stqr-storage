@@ -282,26 +282,6 @@ func (s *Server) planVolumeAuthorityLocked(allowances ...map[volume.ID]uint64) (
 	a.wantedIDs = ids
 	return targets, nil
 }
-func writeVolumeAuthority(store *volume.Volume, record volumeAuthorityRecord) error {
-	return writeVolumeAuthorityBudget(store, record, 0)
-}
-func writeVolumeAuthorityBudget(store *volume.Volume, record volumeAuthorityRecord, budget uint64, compact ...bool) error {
-	h, err := store.Open(true)
-	if err != nil {
-		return err
-	}
-	defer h.Close()
-	current, err := h.LocalMetadata()
-	if err != nil {
-		return err
-	}
-	useCompact := len(compact) > 0 && compact[0] || len(current) >= 4 && string(current[:4]) == "STVA"
-	raw, err := marshalStableVolumeAuthority(record, useCompact, current)
-	if err != nil {
-		return err
-	}
-	return h.SetLocalMetadataWithOptions(raw, volume.Options{InFlightAllowance: budget})
-}
 
 // A committed location is the effective storage contract during a policy
 // migration. The bucket's desired class cannot invalidate an already activated

@@ -768,8 +768,6 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 	trackLogical := !p.cowInternal
 	physicalOnly := parallelUsageUnbounded(b, p)
 	// Account/bucket publication takes its matching identity W stripes.
-	membership := b.membershipProof(b.storageDescription(), volume.Key{Bucket: b.ID(), Object: id}, opt.RequestID)
-	membership.bind(admission)
 	if trackLogical {
 		physicalOnly = parallelUsageUnbounded(b, p)
 		if !physicalOnly {
@@ -908,6 +906,9 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 		return volume.Result{}, fail(400, "mutation request ID is required")
 	}
 	key := volume.Key{Bucket: b.ID(), Object: id}
+	// A local key can switch volumes until guardSnapshot admits the write.
+	membership := b.membershipProof(b.storageDescription(), key, opt.RequestID)
+	membership.bind(admission)
 	v, old, exists, err := b.selectMutationVolumeProofTry(d, key, opt.RequestID, membership, opt.PayloadVolume())
 	if err != nil {
 		if errors.Is(err, volume.ErrFull) && s.scopes != nil {

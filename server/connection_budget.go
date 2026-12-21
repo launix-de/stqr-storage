@@ -68,18 +68,6 @@ func (b *connectionBudget) release(n int) {
 	b.mu.Unlock()
 }
 
-func (b *connectionBudget) usage() (count, bytes int) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.count, b.bytes
-}
-
-// admitClientMessage reserves the request budget before connection admission.
-// Peer sockets are duplex: their workers may wait for replies read by this same
-// receiver, so authenticated cluster nodes are not budgeted as clients.
-func (ws *wsSession) admitClientMessage(m client.Message) bool {
-	return ws.admitClientMessageMode(m, true)
-}
 func (ws *wsSession) tryAdmitClientMessage(m client.Message) bool {
 	return ws.admitClientMessageMode(m, false)
 }

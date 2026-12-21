@@ -128,42 +128,6 @@ func (l *quotaLedger) replay(record controlRecord) error {
 	return nil
 }
 
-// balance applies only events after the node's committed checkpoint. The caller
-// adds ownership-handoff deltas separately and serializes admission with opMu.
-// Returning an error on underflow is essential: saturating arithmetic would
-// disguise a corrupt checkpoint and could authorize excess bucket growth.
-func (l *quotaLedger) balance(bucket, epoch client.ID, checkpoint, base uint64) (uint64, error) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.balanceLocked(bucket, epoch, checkpoint, base)
-}
-
-func (l *quotaLedger) balanceLocked(bucket, epoch client.ID, checkpoint, base uint64) (uint64, error) {
-	if checkpoint > l.sequence {
-		return 0, volume.ErrCorrupt
-	}
-	delta, err := l.deltaLocked(bucket, epoch, checkpoint)
-	if err != nil {
-		return 0, err
-	}
-	value := new(big.Int).Add(new(big.Int).SetUint64(base), delta)
-	if value.Sign() < 0 {
-		return 0, volume.ErrCorrupt
-	}
-	if !value.IsUint64() {
-		return 0, volume.ErrRange
-	}
-	return value.Uint64(), nil
-}
-
-// debit receives the current locally spendable allowance from admission, not a
-// stale heartbeat. The donor retains the coherent ledger cut through append.
-func (l *quotaLedger) debit(g quotaGrant, available uint64) (quotaGrant, error) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.debitLocked(g, available)
-}
-
 // debitLocked requires l.mu, including the preceding allowance/usage cut.
 func (l *quotaLedger) debitLocked(g quotaGrant, available uint64) (quotaGrant, error) {
 	if !validQuotaGrant(g) || g.Source != l.node || g.Debit != (client.Proof{}) {

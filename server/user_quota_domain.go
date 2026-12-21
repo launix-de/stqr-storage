@@ -171,44 +171,6 @@ func userQuotaDemandObject(bucket volume.ID, object volume.ObjectID) volume.Obje
 	copy(out[:], sum.Sum(nil))
 	return out
 }
-func (s *Server) admitUserQuota(d BucketDescription, object volume.ObjectID, old, next uint64) error {
-	if d.PrefixOwnerID == "" || next <= old {
-		return nil
-	}
-	owner, err := s.findAccountID(d.PrefixOwnerID)
-	if err != nil {
-		return fail(503, "user quota owner unavailable")
-	}
-	if owner.PrefixQuota < 0 {
-		return nil
-	}
-	if owner.PrefixQuota == 0 {
-		return &prepublicationQuotaFull{}
-	}
-	used, err := s.userQuotaCommittedAndPending(owner.ID)
-	if err != nil {
-		return err
-	}
-	limit := uint64(owner.PrefixQuota)
-	domain := userQuotaDomain(owner.ID)
-	if s.controller != nil {
-		limit, err = s.quotaAllowance(domain)
-		if err != nil {
-			return err
-		}
-	}
-	growth := next - old
-	if used > limit || growth > limit-used {
-		if used >= uint64(owner.PrefixQuota) || growth > uint64(owner.PrefixQuota)-used {
-			return &prepublicationQuotaFull{}
-		}
-		if s.quotas != nil && s.quotas.request(volume.ID(domain), userQuotaDemandObject(newVolumeID(d.ID), object), growth) {
-			return fail(503, "waiting for user quota growth credits")
-		}
-		return &prepublicationQuotaFull{}
-	}
-	return nil
-}
 func (s *Server) userQuotaCommittedAndPending(owner string) (uint64, error) {
 	used, err := s.userQuotaUsage(owner)
 	if err != nil {
@@ -372,18 +334,4 @@ func (s *Server) parallelUserQuotaUsedLocked(members []*Bucket) (uint64, error) 
 		}
 	}
 	return used, nil
-}
-func (s *Server) parallelUserQuotaReady(owner string) bool {
-	members, u, err := s.parallelUserQuotaMembers(owner)
-	if err != nil {
-		return false
-	}
-	if u.PrefixQuota < 0 {
-		return true
-	}
-	q := &s.parallelQuota
-	q.mu.Lock()
-	_, err = s.parallelUserQuotaUsedLocked(members)
-	q.mu.Unlock()
-	return err == nil
 }

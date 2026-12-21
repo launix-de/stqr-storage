@@ -167,7 +167,7 @@ func (r *rangeManager) receiveSnapshot(m client.Message, actor client.ID, force 
 		retry := snapshot != nil && snapshot.final || snapshot == nil && (t.checkCut || prior != nil)
 		sealed := t.targetReady.RecordSequence != 0
 		r.mu.Unlock()
-		if final && retry && !sealed && !t.plan.ram() && t.plan.Source != t.plan.Target && !t.plan.ReplicaAdd && !t.plan.ReplicaRelocate {
+		if final && retry && !sealed && !t.plan.ram() && (t.plan.Source != t.plan.Target || t.plan.localMove()) && !t.plan.ReplicaAdd && !t.plan.ReplicaRelocate {
 			if err := r.discardStaging(t, store, prior); err != nil {
 				return nil, err
 			}
@@ -214,11 +214,6 @@ func (r *rangeManager) receiveSnapshot(m client.Message, actor client.ID, force 
 	switch m.Opcode {
 	case peerRangeProbe:
 		key, info := decodeRangeInfo(&d)
-		headerEncoder := client.Encoder{}
-		encodeRangeInfo(&headerEncoder, key, info)
-		header := headerEncoder.B
-		var expected [32]byte
-		copy(expected[:], d.Take(32))
 		var replaced uint64
 		if schema == 3 {
 			replaced = d.U64()
@@ -229,71 +224,20 @@ func (r *rangeManager) receiveSnapshot(m client.Message, actor client.ID, force 
 		if d.Done() != nil || key.Bucket != volume.ID(t.plan.Before.Bucket) || !t.plan.contains(key.Object) || cut.owns(key.Object) || snapshot.object != nil {
 			return nil, client.ErrProtocol
 		}
-		// Memos from an earlier process cannot certify accepted bytes: a crash
-		// may discard them while a private journal checkpoint survives. Compare
-		// the actual shadow content instead of trusting an on-disk digest.
-		store, err := r.destination(t.plan)
-		if err != nil {
-			return nil, err
-		}
+		// Compare pages of the actual shadow once. A saved transfer memo
+		// cannot establish that the accepted data survived a restart.
 		end, err := r.server.beginRebuildIO(r.server.ctx)
 		if err != nil {
 			return nil, err
 		}
-		var actual [32]byte
-		available := false
-		err = func() error {
-			defer end()
-			h, err := store.Open(false)
-			if err != nil {
-				return err
-			}
-			defer h.Close()
-			current, err := h.RecordInfo(key)
-			if errors.Is(err, volume.ErrNotFound) && replaced == 0 {
-				return nil
-			}
-			if err != nil {
-				return err
-			}
-			if schema == 3 && current.Length != replaced {
-				return errControlConflict
-			}
-			if current.Length != info.Length || current.Deleted != info.Deleted {
-				return nil
-			}
-			actual, err = rangeObjectDigest(r.server.ctx, h, key, info)
-			if err != nil {
-				return err
-			}
-			available = actual == expected
-			if available {
-				generation, err := h.Generation()
-				if err != nil {
-					return err
-				}
-				snapshot.generation = max(snapshot.generation, generation)
-			}
-			return nil
-		}()
+		defer end()
+		hashes, base, err := r.deltaHashes(t, key, info, schema == 3, replaced)
 		if err != nil {
 			return nil, err
 		}
-		e := client.Encoder{}
-		e.Bool(available)
 		snapshot.logicalUsed -= replaced
-		if available {
-			e.B = append(e.B, actual[:]...)
-			snapshot.digest.Write([]byte{0})
-			snapshot.digest.Write(header)
-			snapshot.digest.Write(actual[:])
-			if !info.Deleted {
-				if info.Length > math.MaxUint64-snapshot.logicalUsed {
-					return nil, volume.ErrRange
-				}
-				snapshot.logicalUsed += info.Length
-			}
-		} else if hashes, base, e2 := r.deltaHashes(t, key, info); e2 == nil && len(hashes) != 0 {
+		e := client.Encoder{}
+		if len(hashes) != 0 {
 			e.B = append(e.B, base[:]...)
 			e.U32(rangeDeltaPage)
 			e.U32(uint32(len(hashes)))
@@ -412,7 +356,7 @@ func (r *rangeManager) receiveSnapshot(m client.Message, actor client.ID, force 
 			source := o.reservation.Source()
 			opts := volume.Options{Accepted: true, InFlightAllowance: allowance, ImportShadow: true}.WithImportReservation(o.reservation)
 			r.server.noteBucketUsagePublication(o.key.Bucket)
-			if info.Deleted && !t.plan.ram() && t.plan.Source != t.plan.Target && !t.plan.ReplicaAdd && !t.plan.ReplicaRelocate {
+			if info.Deleted && !t.plan.ram() && (t.plan.Source != t.plan.Target || t.plan.localMove()) && !t.plan.ReplicaAdd && !t.plan.ReplicaRelocate {
 				// A staged shadow has never been authoritative. Discard it
 				// directly unless absence could expose an inherited value.
 				b, err := r.server.Bucket(o.key.Bucket)
@@ -666,7 +610,7 @@ func (r *rangeManager) transferSnapshot(ctx context.Context, p rangePlan, final,
 	}
 	e := rangeMessage(peerRangeSnapshot, id)
 	e.Bool(final)
-	if final && !online && !p.ram() && p.Source != p.Target {
+	if final && !online && !p.ram() && (p.Source != p.Target || prior != nil) {
 		r.mu.Lock()
 		if r.txns[id].fenced {
 			e.B[0] = 3
@@ -718,7 +662,7 @@ func (r *rangeManager) transferSnapshot(ctx context.Context, p rangePlan, final,
 	var live *rangeAccountingSeed
 	// A physical debit can require durable source READY before the
 	// destination is ready. Keep that transcript reproducible on retry.
-	priority := online && len(seeds) == 1 && p.Source != p.Target && !p.ram() && !p.ReplicaAdd && !p.ReplicaRelocate && !p.ReplicaRemove && !p.ReplicaPromote
+	priority := online && len(seeds) == 1 && (p.Source != p.Target || p.localMove() && (empty || prior != nil)) && !p.ram() && !p.ReplicaAdd && !p.ReplicaRelocate && !p.ReplicaRemove && !p.ReplicaPromote
 	keywise := false
 	if priority {
 		b, err := r.server.Bucket(volume.ID(p.Before.Bucket))
@@ -764,7 +708,24 @@ func (r *rangeManager) transferSnapshot(ctx context.Context, p rangePlan, final,
 		}
 		return v, err
 	}
-	send := func(v *volume.Volume, key volume.Key, previous *uint64) error {
+	send := func(v *volume.Volume, key volume.Key, previous *uint64, receipts []volume.ID) error {
+		for _, request := range receipts {
+			h, err := v.Open(false)
+			if err != nil {
+				return err
+			}
+			record, ok, err := snapshotAuthoritativeRequest(h, p, request)
+			h.Close()
+			if err != nil {
+				return err
+			}
+			if !ok || record.Key != key {
+				return volume.ErrBusy
+			}
+			if err = r.sendReceiptBatch(ctx, p, encodeRangeReceipt(record), digest); err != nil {
+				return err
+			}
+		}
 		header, hash, err := r.sendObject(ctx, p, v, key, previous, keywise, empty)
 		if err != nil {
 			return err
@@ -862,12 +823,12 @@ func (r *rangeManager) transferSnapshot(ctx context.Context, p rangePlan, final,
 							if selected != v {
 								return [32]byte{}, client.Proof{}, volume.ErrBusy
 							}
-							previous := &old
+							previous := &old.Previous
 							if bytes.Compare(hot[:], record.Key.Object[:]) >= 0 && !ahead[hot] {
 								previous = nil
 								ahead[hot] = true
 							}
-							if err := send(v, key, previous); err != nil {
+							if err := send(v, key, previous, old.Requests); err != nil {
 								return [32]byte{}, client.Proof{}, err
 							}
 						}
@@ -885,7 +846,7 @@ func (r *rangeManager) transferSnapshot(ctx context.Context, p rangePlan, final,
 						continue
 					}
 					phase = "object transfer"
-					if err := send(v, record.Key, nil); err != nil {
+					if err := send(v, record.Key, nil, nil); err != nil {
 						if statusOf(err) == 507 && learnOnFailure {
 							capacityErr = err
 							continue
@@ -926,7 +887,7 @@ func (r *rangeManager) transferSnapshot(ctx context.Context, p rangePlan, final,
 		}
 	}
 
-	if p.Source == p.Target {
+	if p.Source == p.Target && !(keywise || prior != nil) {
 		local, err := r.destination(p)
 		if err != nil {
 			return [32]byte{}, client.Proof{}, err
@@ -942,15 +903,27 @@ func (r *rangeManager) transferSnapshot(ctx context.Context, p rangePlan, final,
 				_ = local.ReleaseAccountingRange(seed.token)
 			}
 		}()
-		phase = "local inventory"
-		n, err := r.sendLocalSnapshotInventory(ctx, p, local, seed, digest, capacityErr != nil)
-		if err != nil {
-			return [32]byte{}, client.Proof{}, err
+		if seed.needed || !empty {
+			if err := r.seedLocalRange(ctx, p, local, seed, !empty); err != nil {
+				return [32]byte{}, client.Proof{}, err
+			}
 		}
-		if n > math.MaxUint64-logicalUsed {
-			return [32]byte{}, client.Proof{}, volume.ErrRange
+		// The observation token covers local writes through activation.
+		// Checkpoint the latest generation even if no bytes were imported.
+		_, snap, err := r.snapshot(id)
+		if err != nil || snap == nil {
+			return [32]byte{}, client.Proof{}, errControlConflict
 		}
-		logicalUsed += n
+		if r.server.quotaOwnership(local).includesEntry(volume.Key{Bucket: seed.token.Range.Bucket, Object: seed.token.Range.Start}, false, p.Before.Entries[0]) {
+			if seed.totals.Ordinary.Logical > math.MaxUint64-logicalUsed {
+				return [32]byte{}, client.Proof{}, volume.ErrRange
+			}
+			logicalUsed += seed.totals.Ordinary.Logical
+		}
+		snap.mu.Lock()
+		snap.logicalUsed = logicalUsed
+		snap.generation = max(snap.generation, local.Stats().Generation)
+		snap.mu.Unlock()
 	}
 	for v, seed := range seeds {
 		if seed.needed {
@@ -1023,7 +996,7 @@ func (r *rangeManager) transferSnapshot(ctx context.Context, p rangePlan, final,
 						if selected != v {
 							return sum, client.Proof{}, volume.ErrBusy
 						}
-						if err = send(v, key, &previous); err != nil {
+						if err = send(v, key, &previous.Previous, previous.Requests); err != nil {
 							return sum, client.Proof{}, err
 						}
 						changed = true
@@ -1169,26 +1142,11 @@ func (r *rangeManager) sendObject(ctx context.Context, p rangePlan, v *volume.Vo
 	}
 	header := client.Encoder{}
 	encodeRangeInfo(&header, key, info)
-	walk := r.server.rangeWalker(ctx, v, pin)
 	var deltaBase [32]byte
 	var deltaHashes [][32]byte
 	if !empty || replaced != nil {
-		digest := sha256.New()
-		digest.Write(header.B)
-		err := walk(func(offset uint64, data []byte) error {
-			chunk := client.Encoder{}
-			chunk.U64(offset)
-			chunk.Blob(data)
-			_, err := digest.Write(chunk.B)
-			return err
-		})
-		if err != nil {
-			return nil, [32]byte{}, err
-		}
-
 		probe := rangeMessage(peerRangeProbe, p.id())
 		probe.B = append(probe.B, header.B...)
-		probe.B = digest.Sum(probe.B)
 		if replaced != nil {
 			probe.B[0] = 3
 			probe.U64(*replaced)
@@ -1198,12 +1156,7 @@ func (r *rangeManager) sendObject(ctx context.Context, p rangePlan, v *volume.Vo
 			return nil, [32]byte{}, err
 		}
 		decoder := client.Decoder{B: probeBody}
-		have := decoder.Bool()
-		var prior [32]byte
-		if have {
-			copy(prior[:], decoder.Take(32))
-		}
-		if !have && len(decoder.B) != 0 {
+		if len(decoder.B) != 0 {
 			copy(deltaBase[:], decoder.Take(32))
 			page, count := decoder.U32(), decoder.U32()
 			if page != rangeDeltaPage || count == 0 || count > rangeDeltaMaxPages || uint64(count)*32 != uint64(len(decoder.B)) || info.Length == 0 || uint64(count) != (info.Length+rangeDeltaPage-1)/rangeDeltaPage {
@@ -1216,9 +1169,6 @@ func (r *rangeManager) sendObject(ctx context.Context, p rangePlan, v *volume.Vo
 		}
 		if decoder.Done() != nil {
 			return nil, [32]byte{}, client.ErrProtocol
-		}
-		if have {
-			return header.B, prior, nil
 		}
 	}
 	id := p.id()
@@ -1248,7 +1198,7 @@ func (r *rangeManager) sendObject(ctx context.Context, p rangePlan, v *volume.Vo
 	if _, err := r.call(ctx, p.Target, peerRangeObject, e.B); err != nil {
 		return nil, [32]byte{}, err
 	}
-	err = walk(func(offset uint64, payload []byte) error {
+	err = r.server.walkRangePin(ctx, v, pin, func(offset uint64, payload []byte) error {
 		unchanged := func(at, stop int) bool {
 			pos := offset + uint64(at)
 			return useDelta && pos%rangeDeltaPage == 0 && pos/rangeDeltaPage < uint64(len(deltaHashes)) && sha256.Sum256(payload[at:stop]) == deltaHashes[pos/rangeDeltaPage]
@@ -1300,47 +1250,4 @@ func (r *rangeManager) sendObject(ctx context.Context, p rangePlan, v *volume.Vo
 		return nil, [32]byte{}, err
 	}
 	return header.B, sum, nil
-}
-
-// Compare actual bytes when reusing transfer progress. Equal lengths
-// do not establish that a source object remained unchanged between snapshots.
-func rangeObjectDigest(ctx context.Context, h *volume.Handle, key volume.Key, info volume.Info) ([32]byte, error) {
-	e := client.Encoder{}
-	encodeRangeInfo(&e, key, info)
-	hash := sha256.New()
-	hash.Write(e.B)
-	var sum [32]byte
-	if !info.Deleted {
-		extents, err := h.Extents(key)
-		if err != nil {
-			return sum, err
-		}
-		for _, extent := range extents {
-			if extent.Zero {
-				continue
-			}
-			for offset, left := extent.Offset, extent.Length; left > 0; {
-				if err := ctx.Err(); err != nil {
-					return sum, err
-				}
-				length := min(left, 1<<20)
-				data := make([]byte, int(length))
-				n, err := h.ReadAt(key, data, offset)
-				if err != nil && err != io.EOF {
-					return sum, err
-				}
-				if uint64(n) != length {
-					return sum, io.ErrUnexpectedEOF
-				}
-				chunk := client.Encoder{}
-				chunk.U64(offset)
-				chunk.Blob(data)
-				hash.Write(chunk.B)
-				offset += length
-				left -= length
-			}
-		}
-	}
-	copy(sum[:], hash.Sum(nil))
-	return sum, nil
 }

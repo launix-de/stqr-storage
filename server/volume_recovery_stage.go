@@ -2,7 +2,6 @@
 package server
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"reflect"
@@ -258,25 +257,4 @@ func (s *Server) recoveryStore(id volume.ID) *volume.Volume {
 		return managed.store
 	}
 	return nil
-}
-
-// Compatibility entry point for callers already holding the control planner.
-// Native preparation always precedes acquiring the inventory publication stripe.
-func (s *Server) activateRecoveredVolumesLocked(view *systemView) error {
-	draft, err := s.prepareRecoveredVolumes(view)
-	if err != nil {
-		return err
-	}
-	defer draft.Close()
-	guard := s.lockInventoryPublication()
-	err = draft.Publish(guard)
-	guard.Close()
-	if err != nil {
-		return err
-	}
-	ctx := s.ctx
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	return draft.RestorePending(ctx)
 }

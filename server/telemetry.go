@@ -31,26 +31,6 @@ func batchBytes(batch [][]byte) (n int) {
 	return
 }
 
-func (q *statsSendQueue) put(source client.ID, batch [][]byte) bool {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	old, exists := q.pending[source]
-	size := q.bytes - batchBytes(old) + batchBytes(batch)
-	if len(batch) == 0 || size > maxQueuedTelemetry || (!exists && len(q.pending) >= 10000) {
-		return false
-	}
-	if !exists {
-		q.order = append(q.order, source)
-	}
-	q.pending[source] = batch
-	q.bytes = size
-	select {
-	case q.wake <- struct{}{}:
-	default:
-	}
-	return true
-}
-
 func (q *statsSendQueue) take() [][]byte {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -69,12 +49,4 @@ func (q *statsSendQueue) take() [][]byte {
 		}
 	}
 	return batch
-}
-
-func (q *statsSendQueue) clear() {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	clear(q.pending)
-	q.order = nil
-	q.bytes = 0
 }

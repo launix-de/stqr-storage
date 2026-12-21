@@ -811,12 +811,6 @@ func (ws *wsSession) pushStats(snapshot client.StatsSnapshot) {
 	}
 }
 
-// Reserve before enqueueing, so waiting callbacks and the receive queue share
-// one budget. Only upload frame admission waits; storage calls keep independent
-// goroutines. The receiver holds at most one additional decoded frame.
-func (ws *wsSession) reserveUploadFrame(n int) bool {
-	return ws.uploadFrames.reserve(ws.done, n, maxPendingUploadFrames, maxPendingUploadFrameBytes)
-}
 func (ws *wsSession) releaseUploadFrame(n int) { ws.uploadFrames.release(n) }
 
 // A refused chunk follows exactly its transfer predecessors, never blocks the

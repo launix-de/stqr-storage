@@ -34,8 +34,15 @@ func (c *keyCut) owns(k volume.ObjectID) bool {
 	}
 	return false
 }
+
+// An explicit OLD pin excludes the destination from the source cohort.
+// Both volumes then share one journal and need no peer acknowledgement.
+func (p rangePlan) localMove() bool {
+	return p.Source == p.Target && p.Before.Entries[0].Locations[0].Volume != (client.ID{}) && p.Before.Entries[0].Locations[0].Volume != client.ID(p.Volume)
+}
+
 func (c *keyCut) advances(t *rangeTxn) bool {
-	if c == nil || !t.plan.contains(c.Through) || len(c.Ahead) > 256 || t.aborted || t.forceRetired || t.decision != nil || t.plan.ram() || t.plan.Source == t.plan.Target || t.plan.ReplicaAdd || t.plan.ReplicaRelocate || t.plan.ReplicaRemove || t.plan.ReplicaPromote || t.plan.PolicyOnly {
+	if c == nil || !t.plan.contains(c.Through) || len(c.Ahead) > 256 || t.aborted || t.forceRetired || t.decision != nil || t.plan.ram() || t.plan.Source == t.plan.Target && !t.plan.localMove() || t.plan.ReplicaAdd || t.plan.ReplicaRelocate || t.plan.ReplicaRemove || t.plan.ReplicaPromote || t.plan.PolicyOnly {
 		return false
 	}
 	for _, a := range c.Ahead {
@@ -85,6 +92,9 @@ func (s *Server) objectPatch(bucket volume.ID, k volume.ObjectID) (client.MapPat
 }
 
 func (r *rangeManager) sendCut(ctx context.Context, p rangePlan, c *keyCut) error {
+	if p.Source == p.Target {
+		return nil
+	}
 	e := rangeMessage(peerRangeState, p.id())
 	e.B[0] = 3
 	wire, err := json.Marshal(c)

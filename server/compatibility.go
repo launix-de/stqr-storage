@@ -202,10 +202,6 @@ func (s *Server) rememberVersion(id client.ID, p protocolProfile) {
 		s.notifyStats()
 	}
 }
-func (s *Server) versionsView() map[string]nodeVersionStatus {
-	view, _ := s.versionsViewMetadata(nil)
-	return view
-}
 func (s *Server) versionsViewMetadata(ctx context.Context) (map[string]nodeVersionStatus, error) {
 	local := s.protocolVersion()
 	s.versions.Lock()
@@ -394,13 +390,14 @@ func currentOperationSemantics() map[string]operationSemantics {
 		result[fmt.Sprintf("%04x", op)] = operationSemantics{Emit: 2, Min: 2, Max: 2}
 	}
 
-	for _, op := range []uint16{client.BucketClone, client.BucketClear, client.BucketCreate, client.BucketCreateInGroup, client.BucketSetPolicy, client.BucketDelete, client.PeerControlReserve, client.PeerControlPrepare, client.PeerControlCommit, client.PeerControlApply, client.PeerControlRelease, client.PeerControlAbort, peerControlInfo, peerSystemChunk, peerRangeObject, peerRangeProbe, peerRangeReceipts, peerReplicaPrepare, peerReplicaReady, peerReplicaCommit, peerReplicaCommitted, peerReplicaAbort, peerReplicaChunk, peerReplicaForget} {
+	for _, op := range []uint16{client.BucketClone, client.BucketClear, client.BucketCreate, client.BucketCreateInGroup, client.BucketSetPolicy, client.BucketDelete, client.PeerControlReserve, client.PeerControlPrepare, client.PeerControlCommit, client.PeerControlApply, client.PeerControlRelease, client.PeerControlAbort, peerControlInfo, peerSystemChunk, peerRangeObject, peerRangeReceipts, peerReplicaPrepare, peerReplicaReady, peerReplicaCommit, peerReplicaCommitted, peerReplicaAbort, peerReplicaChunk, peerReplicaForget} {
 		result[fmt.Sprintf("%04x", op)] = operationSemantics{Emit: 2, Min: 2, Max: 2}
 	}
 	for op := uint16(0x1050); op <= 0x105f; op++ {
 		result[fmt.Sprintf("%04x", op)] = operationSemantics{Emit: 2, Min: 2, Max: 2}
 	}
-	for _, op := range []uint16{peerPGRebuildRequest, peerPGRebuildState, peerPGRebuildArchive, peerPGPolicyUpdate, peerPGRebuildRanges, peerBucketPurge, peerBucketInventory, peerReplicaTopologyReady, peerReplicaTopologyCleanup, peerReplicaAbortHistory, peerForceAdmin, peerForceScopeEnvelope, peerForceScopes, peerForceControlState, peerForceConstruction, peerForceAdoptCommit, peerRecoveryReady} {
+	result[fmt.Sprintf("%04x", peerRangeProbe)] = operationSemantics{Emit: 3, Min: 3, Max: 3}
+	for _, op := range []uint16{peerPGRebuildRequest, peerPGRebuildState, peerPGRebuildArchive, peerPGRebuildRanges, peerBucketPurge, peerBucketInventory, peerReplicaTopologyReady, peerReplicaTopologyCleanup, peerReplicaAbortHistory, peerForceAdmin, peerForceScopeEnvelope, peerForceScopes, peerForceControlState, peerForceConstruction, peerForceAdoptCommit, peerRecoveryReady} {
 		result[fmt.Sprintf("%04x", op)] = operationSemantics{Emit: 2, Min: 2, Max: 2}
 	}
 	for op := peerCowCapture; op <= peerCowSync; op++ {

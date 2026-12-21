@@ -36,12 +36,6 @@ func encodeAck(op Operation) []byte {
 	}
 	return e.B
 }
-func jsonText(v any) []byte {
-	b, _ := json.Marshal(v)
-	e := client.Encoder{}
-	e.Blob(b)
-	return e.B
-}
 
 // Normal bucket connections can negotiate and use only object/routing messages.
 // This gate is shared by HTTP and WebSocket, not claimed by a client enum.

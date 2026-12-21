@@ -20,9 +20,6 @@ type quotaPolicyImage struct {
 	prefixDomains map[client.ID]client.ID
 }
 
-func (s *Server) publishQuotaUsage(id volume.ID, usage []volume.BucketStorage, all []volume.BucketStorage) {
-	s.publishQuotaUsageSnapshot(id, volume.StorageSnapshot{Owned: usage, All: all})
-}
 func (s *Server) publishQuotaUsageSnapshot(id volume.ID, snapshot volume.StorageSnapshot) {
 	usage, all := snapshot.Owned, snapshot.All
 	q := &s.parallelQuota

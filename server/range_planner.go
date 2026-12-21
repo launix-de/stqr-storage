@@ -303,12 +303,6 @@ func (r *rangeManager) planRequiredRangeMove(d BucketDescription, before client.
 }
 func newVolumeID(raw string) volume.ID { id, _ := bucketID(raw); return id }
 
-func (r *rangeManager) rangeCost(before client.MapPatch, moving client.RangeEntry) (uint64, uint64, error) {
-	costOf, closeCosts := r.rangeCosts(before)
-	defer closeCosts()
-	return costOf(moving, nil)
-}
-
 func (r *rangeManager) rangeOnDraining(before client.MapPatch, draining map[volume.ID]bool) bool {
 	for _, location := range before.Entries[0].Locations {
 		if location.Node == r.node && draining[volume.ID(location.Volume)] {

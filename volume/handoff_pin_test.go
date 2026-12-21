@@ -56,13 +56,13 @@ func TestLiveHandoffPrioritizesWritesAndKeepsRacingUpdates(t *testing.T) {
 	}
 	put("before")
 	put("pinned")
-	if hot, n, ok := v.NextRangeChange(token); !ok || hot != k.Object || n != 3 {
+	if hot, n, ok := v.NextRangeChange(token); !ok || hot != k.Object || n.Previous != 3 {
 		t.Fatal(hot, n, ok)
 	}
 	put("racing")
 	v.SentRangeObject(&token, k.Object, 6)
 	changed, err := v.TakeRangeChanges(&token)
-	if err != nil || len(changed) != 1 || changed[k.Object] != 6 {
+	if err != nil || len(changed) != 1 || changed[k.Object].Previous != 6 {
 		t.Fatal(changed, err)
 	}
 	if !v.AccountingRangeUnchanged(token) {

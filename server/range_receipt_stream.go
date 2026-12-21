@@ -8,8 +8,7 @@ import (
 	"github.com/launix-de/stqr-storage/volume"
 )
 
-// Transfer replay receipts before releasing any keys. A concurrent receipt
-// publication invalidates the observation. Recovery skips released keys.
+// Transfer replay receipts before releasing any keys. Recovery skips released keys.
 func (r *rangeManager) sendSnapshotReceipts(ctx context.Context, p rangePlan, v *volume.Volume, seed *rangeAccountingSeed, learnOnly bool, digest io.Writer) error {
 	r.mu.Lock()
 	cut := r.txns[p.id()].cut
@@ -27,19 +26,8 @@ func (r *rangeManager) sendSnapshotReceipts(ctx context.Context, p rangePlan, v 
 		if len(batch) == 0 {
 			return nil
 		}
-		e := rangeMessage(peerRangeReceipts, p.id())
-		e.V(uint64(len(batch) / rangeReceiptBytes))
-		e.B = append(e.B, batch...)
-		if _, err := r.call(ctx, p.Target, peerRangeReceipts, e.B); err != nil {
+		if err := r.sendReceiptBatch(ctx, p, batch, digest); err != nil {
 			return err
-		}
-		for i := 0; i < len(batch); i += rangeReceiptBytes {
-			if _, err := digest.Write([]byte{1}); err != nil {
-				return err
-			}
-			if _, err := digest.Write(batch[i : i+rangeReceiptBytes]); err != nil {
-				return err
-			}
 		}
 		batch = batch[:0]
 		return nil
@@ -96,4 +84,22 @@ func (r *rangeManager) sendSnapshotReceipts(ctx context.Context, p rangePlan, v 
 		next := records[len(records)-1].ID
 		cursor = &next
 	}
+}
+
+func (r *rangeManager) sendReceiptBatch(ctx context.Context, p rangePlan, batch []byte, digest io.Writer) error {
+	e := rangeMessage(peerRangeReceipts, p.id())
+	e.V(uint64(len(batch) / rangeReceiptBytes))
+	e.B = append(e.B, batch...)
+	if _, err := r.call(ctx, p.Target, peerRangeReceipts, e.B); err != nil {
+		return err
+	}
+	for i := 0; i < len(batch); i += rangeReceiptBytes {
+		if _, err := digest.Write([]byte{1}); err != nil {
+			return err
+		}
+		if _, err := digest.Write(batch[i : i+rangeReceiptBytes]); err != nil {
+			return err
+		}
+	}
+	return nil
 }

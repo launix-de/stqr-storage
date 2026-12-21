@@ -19,9 +19,6 @@ type forceDisconnectRequest struct {
 	Membership                               uint64
 }
 
-func decodeForceDisconnect(body []byte) (forceDisconnectRequest, error) {
-	return decodeForceDisconnectMode(body, false)
-}
 func decodeForceDisconnectMode(body []byte, recovery bool) (forceDisconnectRequest, error) {
 	d := client.Decoder{B: body}
 	count := d.Count(10000)

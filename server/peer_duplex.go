@@ -10,12 +10,6 @@ import (
 	"github.com/launix-de/stqr-storage/client"
 )
 
-// Both directions share the authenticated socket. A node behind a firewall
-// does not need a second connection just to answer a reverse control request.
-func decodePeerReply(m client.Message, opcode uint16) peerReply {
-	return decodePeerReplyMode(m, opcode, true)
-}
-
 func decodePeerReplyMode(m client.Message, opcode uint16, copyBody bool) peerReply {
 	if m.Opcode != opcode {
 		return peerReply{err: client.ErrProtocol}
@@ -119,10 +113,6 @@ func (ws *wsSession) requestDuplex(ctx context.Context, opcode uint16, body []by
 }
 
 func releasePeerFrame(release func()) { release() }
-
-func (ws *wsSession) receivePeerReply(m client.Message) bool {
-	return ws.receivePeerReplyMemory(m, nil)
-}
 
 // release must own credits only; it must not retain m.Body or its containing
 // parser buffer. Ownership transfers to the pending result, including errors.

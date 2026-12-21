@@ -296,7 +296,7 @@ func TestRangeImportProbeRejectsStaleDurableMemo(t *testing.T) {
 		h.Close()
 		t.Fatal(err)
 	}
-	sum, err := rangeObjectDigest(ctx, h, key, info)
+	want, _, err := h.Get(key)
 	if err != nil {
 		h.Close()
 		t.Fatal(err)
@@ -311,6 +311,10 @@ func TestRangeImportProbeRejectsStaleDurableMemo(t *testing.T) {
 	id := plan.id()
 	memo := client.Encoder{B: append([]byte(nil), id[:]...)}
 	encodeRangeInfo(&memo, key, info)
+	chunk := client.Encoder{}
+	chunk.U64(0)
+	chunk.Blob(want)
+	sum := sha256.Sum256(append(memo.B[32:], chunk.B...))
 	memo.U8(0)
 	memo.B = append(memo.B, sum[:]...)
 	journal, err := target.node.scopes.journal.store.Open(true)
@@ -322,16 +326,17 @@ func TestRangeImportProbeRejectsStaleDurableMemo(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e := rangeMessage(peerRangeProbe, plan.id())
-	encodeRangeInfo(&e, key, info)
-	e.B = append(e.B, sum[:]...)
-	raw, err := source.node.scopes.call(ctx, plan.Target, peerRangeProbe, e.B)
+	if _, _, err = source.node.scopes.sendSnapshot(ctx, plan, false); err != nil {
+		t.Fatal(err)
+	}
+	h, err = dst.Open(false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	d := client.Decoder{B: raw}
-	if d.Bool() {
-		t.Fatal("stale memo accepted different target bytes with identical shape")
+	defer h.Close()
+	got, _, err := h.Get(key)
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatal("stale memo accepted different target bytes with identical shape", err)
 	}
 }
 

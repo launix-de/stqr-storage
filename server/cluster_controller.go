@@ -403,10 +403,9 @@ func (c *clusterController) changeScoped(ctx context.Context, next *client.Membe
 	// Older checkpoints predate transferable quotas. Freeze existing finite
 	// buckets while establishing their first exact allocation.
 	for _, d := range descriptions {
-		if !d.DeletionComplete && (!quotaPolicy(d).Limits.Unlimited || quotaPolicy(d).Limits.Guaranteed != 0) {
+		if !d.DeletionComplete && !quotaPolicy(d).Limits.Unlimited {
 			id, _ := bucketID(d.ID)
-			checkpoint := len(placement) == 0 && d.Policy.PlacementGroup == "" && (quotaPolicy(d).Limits.Guaranteed != 0 || quotaPolicy(d).Limits.Accounting == "physical")
-			if (findQuota(view, client.ID(id)) == nil || checkpoint) && !hasControlNode(frozen, client.ID(id)) {
+			if findQuota(view, client.ID(id)) == nil && !hasControlNode(frozen, client.ID(id)) {
 				frozen = append(frozen, client.ID(id))
 			}
 		}
@@ -802,7 +801,7 @@ func (s *Server) executeGlobalAdmin(m client.Message, actor principal) ([]byte, 
 				return nil, 0, err
 			}
 			d := b.storageDescription()
-			metadata := quotaPolicy(d).Limits.Unlimited && len(d.ClonePeers) == 0 && !s.requiresUserQuotaLogicalHandoff(d)
+			metadata := quotaPolicy(d).Limits.Guaranteed == 0
 			if m.Opcode == client.BucketSetPolicy {
 				_, _, state, next := decodeBucketPolicy(&client.Decoder{B: m.Body})
 				metadata = metadata && next.Limits == d.Policy.Limits && state == d.State

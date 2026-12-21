@@ -192,12 +192,6 @@ func (r *rangeManager) abortLostRAM(p rangePlan, oldBoot, newBoot client.ID) err
 	return err
 }
 
-// This is a historical COMMIT with explicit RAM loss, not a claim that the old
-// runtime is readable. A newer process exists on both sides, neither old copy
-// survives, and the target immediately retires that era before serving objects.
-func (r *rangeManager) commitLostRAM(c rangeCommit, oldBoot, newBoot client.ID) (client.Proof, error) {
-	return r.commitLostRAMWithForce(c, oldBoot, newBoot, nil)
-}
 func (r *rangeManager) commitLostRAMWithForce(c rangeCommit, oldBoot, newBoot client.ID, force *controlClaim) (client.Proof, error) {
 	r.server.opMu.Lock()
 	defer r.server.opMu.Unlock()

@@ -68,9 +68,6 @@ func (s *Server) installSystemView(view *systemView) error {
 		}
 	}
 }
-func (s *Server) installSystemAuthorityAttempt(view *systemView) error {
-	return s.installSystemAuthorityAttemptMask(view, nil)
-}
 func (s *Server) installSystemAuthorityAttemptMask(view *systemView, writes []stripelock.Index) error {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()

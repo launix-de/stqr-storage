@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"context"
 	"github.com/launix-de/stqr-storage/client"
-	"io"
 	"time"
 
 	"github.com/launix-de/stqr-storage/volume"
@@ -41,51 +40,6 @@ func (s *Server) cowLogicalSnapshot(ctx context.Context, bucket volume.ID, objec
 		snapshot.close()
 	}
 	return nil, fail(503, "clone graph changed repeatedly during read")
-}
-func (b *Bucket) cowCopyTo(ctx context.Context, id volume.ObjectID, offset, length uint64, dst io.Writer, condition *volume.Options) (volume.Info, uint64, error) {
-	// Preserve only the bytes this read can observe, under the volume's read
-	// lock. Write preservation never sets this key and still captures all data.
-	ranges := []volume.Extent{{Offset: offset, Length: length}}
-	if condition != nil && len(condition.Compare) != 0 {
-		ranges = append(ranges, volume.Extent{Offset: condition.CompareOffset, Length: uint64(len(condition.Compare))})
-	}
-	ctx = context.WithValue(ctx, cowCaptureRangesKey{}, ranges)
-	snapshot, err := b.server.cowLogicalSnapshot(ctx, b.ID(), id, false)
-	if err != nil {
-		return volume.Info{}, 0, err
-	}
-	defer snapshot.close()
-	if snapshot == nil || snapshot.Info.Deleted {
-		return volume.Info{}, 0, volume.ErrNotFound
-	}
-	info := snapshot.Info
-	if condition != nil {
-		if condition.ExpectedLength != nil && *condition.ExpectedLength != info.Length {
-			return info, 0, volume.ErrPrecondition
-		}
-		if condition.Compare != nil {
-			off := condition.CompareOffset
-			if off > info.Length || uint64(len(condition.Compare)) > info.Length-off {
-				return info, 0, volume.ErrPrecondition
-			}
-			actual := make([]byte, len(condition.Compare))
-			if len(actual) > 0 {
-				_, err = snapshot.Data.ReadAt(actual, int64(off))
-				if err != nil {
-					return info, 0, err
-				}
-			}
-			if !bytes.Equal(actual, condition.Compare) {
-				return info, 0, volume.ErrPrecondition
-			}
-		}
-	}
-	if offset > info.Length {
-		return info, 0, volume.ErrRange
-	}
-	length = min(length, info.Length-offset)
-	n, err := io.CopyN(bucketContextWriter{ctx: ctx, w: dst}, io.NewSectionReader(snapshot.Data, int64(offset), int64(length)), int64(length))
-	return info, uint64(n), err
 }
 
 func (s *Server) cowLogicalPage(ctx context.Context, bucket volume.ID, after *volume.ObjectID, limit int, local bool) ([]volume.ObjectRecord, volume.ObjectID, bool, error) {

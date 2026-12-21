@@ -55,16 +55,6 @@ func (s *Server) beginRebuildIO(ctx context.Context) (func(), error) {
 	return func() { s.ioPriority.rebuilds.Add(-1) }, nil
 }
 
-// Count local running/queued storage work, not time waiting on a remote peer.
-// A dependency on a rebuild must not itself prevent that rebuild from running.
-func (s *Server) lockUserObjectIO()   { s.ioPriority.users.Add(1) }
-func (s *Server) unlockUserObjectIO() { s.ioPriority.users.Add(-1) }
-
-// Compatibility counters only. Safety comes from explicit objectAdmission and
-// the shared native guard, never a node-wide storage mutex.
-func (s *Server) lockParallelUserObjectIO()   { s.lockUserObjectIO() }
-func (s *Server) unlockParallelUserObjectIO() { s.unlockUserObjectIO() }
-
 // Queued foreground metadata work retains priority without holding node
 // admission or routing guards while the native lock is unavailable.
 func (s *Server) waitUserMetadata(ctx context.Context, v *volume.Volume) (*volume.Handle, error) {

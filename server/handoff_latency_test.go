@@ -193,6 +193,14 @@ func TestLiveHandoffSplitsOwnershipInsideOneRange(t *testing.T) {
 		}
 	}
 	appendOnce()
+	lateAppend := client.AppendOptions{Accepted: true, RequestID: client.NewRequestID()}
+	appendLate := func() {
+		t.Helper()
+		if _, err := wire.Append(ctx, client.ObjectID(late), []byte("+"), lateAppend); err != nil {
+			t.Fatal(err)
+		}
+	}
+	appendLate()
 	if err := wire.Delete(ctx, client.ObjectID{2}, client.DeleteOptions{Accepted: true}); err != nil {
 		t.Fatal("delete NEW", err)
 	}
@@ -200,7 +208,8 @@ func TestLiveHandoffSplitsOwnershipInsideOneRange(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
-	for k, want := range map[volume.ObjectID]string{early: "written at NEW", late: "written at OLD", {132}: "during journal", {10}: "old+"} {
+	appendLate()
+	for k, want := range map[volume.ObjectID]string{early: "written at NEW", late: "written at OLD+", {132}: "during journal", {10}: "old+"} {
 		got, _, err := incoming.Get(ctx, actor, k)
 		if err != nil || string(got) != want {
 			t.Fatal("lost update", k, len(got), err)
@@ -208,5 +217,52 @@ func TestLiveHandoffSplitsOwnershipInsideOneRange(t *testing.T) {
 	}
 	if _, _, err := incoming.Get(ctx, actor, volume.ObjectID{2}); !errors.Is(err, volume.ErrNotFound) {
 		t.Fatal("delete resurrected", err)
+	}
+}
+
+func TestLiveHandoffLocalPinBeforeCommit(t *testing.T) {
+	s, old, b, pin := localRangeAccountingFixture(t, false)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	r := s.scopes
+	if err := r.move(ctx, pin); err != nil {
+		t.Fatal(err)
+	}
+	dst := addReplicaDataVolume(t, s, "new-local", "hdd", 8<<20)
+	k := volume.Key{Bucket: b.ID(), Object: volume.ObjectID{0x90}}
+	before, _ := s.routingPatch(b.ID(), k.Object)
+	p, err := planRangeMove(before, before.Entries[0], r.node, dst.Identity().VolumeID, uint8(volume.HDD), 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = r.reserve(p); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = r.transferSnapshot(ctx, p, true, true); err != nil {
+		t.Fatal(err)
+	}
+	if s.keyOwner(b.ID(), k.Object) == nil {
+		t.Fatal("local release missing")
+	}
+	actor := userPrincipal(t, s)
+	if _, err = b.Put(ctx, actor, k.Object, []byte("new"), parallelOpts()); err != nil {
+		t.Fatal(err)
+	}
+	for store, want := range map[*volume.Volume]string{old: "canonical", dst: "new"} {
+		h, err := store.Open(false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, _, err := h.Get(k)
+		h.Close()
+		if err != nil || string(got) != want {
+			t.Fatal("wrong volume", string(got), want, err)
+		}
+	}
+	if err = r.move(ctx, p); err != nil {
+		t.Fatal("resume", err)
+	}
+	if got, _, err := b.Get(ctx, actor, k.Object); err != nil || string(got) != "new" {
+		t.Fatal("lost local write", err)
 	}
 }

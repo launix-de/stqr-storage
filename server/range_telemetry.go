@@ -133,9 +133,6 @@ func (m *rangeMetric) workload() (read, write float64) {
 	return
 }
 
-func (r *rangeManager) collectRangeTelemetry(snap *client.StatsSnapshot) {
-	_ = r.collectRangeTelemetryMetadata(nil, snap)
-}
 func (r *rangeManager) collectRangeTelemetryMetadata(ctx context.Context, snap *client.StatsSnapshot) error {
 	image := r.server.placement.Load()
 	if image == nil {

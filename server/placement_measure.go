@@ -2,9 +2,7 @@
 package server
 
 import (
-	"bytes"
 	"math"
-	"sort"
 	"time"
 
 	"github.com/launix-de/stqr-storage/client"
@@ -46,15 +44,6 @@ func (r *rangeManager) placementWeights(image *placementImage, buckets map[clien
 	return weights
 }
 
-// Software contract: the periodic planner uses RAM aggregates exclusively,
-// even for expired samples, invalid placements, pressure and policy changes.
-// Missing statistics mean unknown, not an empty range. No cache miss or timer
-// is permission to census object, request or replica indexes. Exact inventory
-// belongs to execution of a selected map difference, not optimization scoring.
-func (r *rangeManager) measuredPlacement(shape placementShape, entry client.RangeEntry) (placementMeasurement, bool) {
-	return r.measuredPlacementWithGrowth(shape, entry, nil)
-}
-
 func (r *rangeManager) measuredPlacementWithGrowth(shape placementShape, entry client.RangeEntry, weights map[placementWeightKey]float64) (placementMeasurement, bool) {
 	before, ok := r.server.routingPatch(volume.ID(shape.bucket), volume.ObjectID(shape.start))
 	if !ok {
@@ -73,16 +62,4 @@ func (r *rangeManager) measuredPlacementWithGrowth(shape placementShape, entry c
 		}
 	}
 	return measurement, true
-}
-
-// Local quota images originate in volume.usage and are sorted by bucket. Keep
-// this fast path separate from storagePhysical's externally supplied slices.
-func sortedStoragePhysical(rows []volume.BucketStorage, bucket volume.ID) uint64 {
-	i := sort.Search(len(rows), func(i int) bool {
-		return bytes.Compare(rows[i].Bucket[:], bucket[:]) >= 0
-	})
-	if i < len(rows) && rows[i].Bucket == bucket {
-		return rows[i].Physical
-	}
-	return 0
 }

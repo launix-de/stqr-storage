@@ -312,7 +312,3 @@ func (b *statisticsBook) volumeSample(node, boot, id client.ID, now time.Time) (
 	})
 	return
 }
-func (b *statisticsBook) volumeForecast(node, boot, id client.ID, now time.Time) (read, write float64) {
-	frame := b.volumeSample(node, boot, id, now)
-	return frame.Read.Average, frame.Write.Average
-}

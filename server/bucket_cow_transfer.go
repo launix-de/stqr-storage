@@ -53,38 +53,7 @@ type cowTransfers struct {
 	entries  map[client.ID]*cowTransfer
 	detaches map[volume.ID]cowDetachProgress
 }
-type cowPackedExtent struct{ logical, physical, length uint64 }
-type cowPackedReader struct {
-	file   io.ReaderAt
-	spans  []cowPackedExtent
-	length uint64
-}
 
-func (r *cowPackedReader) ReadAt(p []byte, off int64) (int, error) {
-	if off < 0 {
-		return 0, volume.ErrRange
-	}
-	start := uint64(off)
-	if start >= r.length {
-		return 0, io.EOF
-	}
-	n := int(min(uint64(len(p)), r.length-start))
-	clear(p[:n])
-	end := start + uint64(n)
-	at := sort.Search(len(r.spans), func(i int) bool { return r.spans[i].logical+r.spans[i].length > start })
-	for ; at < len(r.spans) && r.spans[at].logical < end; at++ {
-		s := r.spans[at]
-		a, b := max(start, s.logical), min(end, s.logical+s.length)
-		count, err := r.file.ReadAt(p[a-start:b-start], int64(s.physical+a-s.logical))
-		if err != nil {
-			return int(a-start) + count, err
-		}
-	}
-	if n < len(p) {
-		return n, io.EOF
-	}
-	return n, nil
-}
 func cowGraphDescriptions(descriptions []BucketDescription) (cowGraph, error) {
 	g := cowGraph{}
 	links := map[volume.ID]map[volume.ID]string{}

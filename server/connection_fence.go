@@ -134,10 +134,6 @@ func connectionWorkFrom(ctx context.Context) *connectionWork {
 	job, _ := ctx.Value(connectionWorkKey{}).(*connectionWork)
 	return job
 }
-func connectionFenced(ctx context.Context) bool {
-	job := connectionWorkFrom(ctx)
-	return job != nil && job.session.connectionFenceCap.Load()
-}
 func touchConnectionVolume(ctx context.Context, v *volume.Volume, g uint64) {
 	job := connectionWorkFrom(ctx)
 	if job == nil || !job.session.connectionFenceCap.Load() {
@@ -150,14 +146,6 @@ func touchConnectionVolume(ctx context.Context, v *volume.Volume, g uint64) {
 		return
 	}
 	job.touches[v] = max(job.touches[v], g)
-}
-func (ws *wsSession) connectionHeaderReady(id client.ID) {
-	ws.fenceMu.Lock()
-	job := ws.connectionJobs[id]
-	ws.fenceMu.Unlock()
-	if job != nil {
-		job.headerOnce.Do(func() { close(job.headerReady) })
-	}
 }
 func (ws *wsSession) completeConnectionMessage(m client.Message, status int, body []byte) {
 	ws.completeConnectionMessageBeforeReply(m, status, body, nil)
