@@ -384,7 +384,7 @@ test('streaming redirects follow NEW OLD NEW only before delivery', async () => 
       if (calls.length < 3) throw new StatusError(302, 'moving', requestId, new Map());
       const w = info(new Writer(), 1);
       if (ranged) w.u64(0).u64(1).u64(1);
-      return {result:w.u8(1).u64(1).blob(new Uint8Array()).bytes(), stream:{ended:true,length:1n}};
+      return {result:w.u8(2).u64(1).blob(new Uint8Array()).bytes(), stream:{ended:true,length:1n}};
     }});
     const sink = bytes => output.push(...bytes);
     try {
