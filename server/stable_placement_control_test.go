@@ -186,3 +186,43 @@ func TestPlacementMissingTelemetryResetsOptionalDwell(t *testing.T) {
 		t.Fatal("unknown interval retained optional admission", gate)
 	}
 }
+
+func TestUnboundCURSurvivesProgressBeforePromotion(t *testing.T) {
+	s := storageTestServer(t)
+	addTestVolume(t, s, "data", "hdd", 8<<20)
+	b, _ := createProtocolBucket(t, s, "upgrade")
+	id := client.ID(b.ID())
+	cur := *s.currentSystem.Load()
+	// The range journal has pinned the imported row, but the coordinator
+	// has not promoted NEXT. A user creation must still carry the old CUR.
+	cur.next = cur.placement
+	cur.patches = append([]client.MapPatch(nil), cur.patches...)
+	for i, p := range cur.patches {
+		if p.Bucket == id {
+			rows := cur.placement.bucketEntries(id)
+			rows[0].Locations[0].Volume = client.ID{}
+			cur.patches[i].Entries = rows
+		}
+	}
+	var err error
+	cur.placement, err = buildPlacement(cur.patches)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.currentSystem.Store(&cur)
+	proposed := cur
+	proposed.manifest.Sequence++
+	proposed.manifest.ScopeGenerations = scopeGenerations(&cur, proposed.manifest, proposed.descriptions)
+	var proposal controlProposal
+	proposal.Claim.Base.Sequence = cur.manifest.Sequence
+	if err := s.validatePublishedPlacement(&proposed, proposal); err != nil {
+		t.Fatal(err)
+	}
+	// The same proposal after promotion would roll back authority.
+	promoted := cur
+	promoted.placement = cur.next
+	s.currentSystem.Store(&promoted)
+	if err := s.validatePublishedPlacement(&proposed, proposal); err == nil {
+		t.Fatal("accepted a return to the unbound owner after promotion")
+	}
+}

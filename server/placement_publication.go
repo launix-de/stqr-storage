@@ -350,7 +350,9 @@ func (c *clusterController) plannedPatches(ctx context.Context, m client.Members
 
 func (s *Server) validatePublishedPlacement(view *systemView, proposal controlProposal) error {
 	old := s.placement.Load()
+	var committed *placementImage
 	if current := s.currentSystem.Load(); current != nil && current.manifest.Sequence == proposal.Claim.Base.Sequence {
+		committed = current.placement
 		want := scopeGenerations(current, view.manifest, view.descriptions)
 		if !maps.Equal(view.manifest.ScopeGenerations, want) {
 			return errControlConflict
@@ -413,8 +415,9 @@ func (s *Server) validatePublishedPlacement(view *systemView, proposal controlPr
 			// An old catalog can name a single node without a volume.
 			// Retain only its exact CUR while the solver supplies a pinned
 			// NEXT. This does not grant write admission on an unbound row.
-			if unboundPrimary(row) {
-				if prior, ok := old.lookup(id, row.Start); ok && prior.PolicyVersion == row.PolicyVersion && sameRangeAuthority(prior, row) {
+			// Live routing can already include completed moves before promotion.
+			if unboundPrimary(row) && committed != nil {
+				if prior, ok := committed.lookup(id, row.Start); ok && prior.PolicyVersion == row.PolicyVersion && sameRangeAuthority(prior, row) {
 					continue
 				}
 			}
