@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { Client, Writer, Reader, OP } from './index.mjs';
+import { Client, Writer, Reader, OP, StatusError } from './index.mjs';
 const ZERO = '0'.repeat(32),
   BUCKET = '1'.repeat(32),
   OID = '2'.repeat(64),
@@ -363,5 +363,36 @@ test('inline final replies cannot follow a streamed snapshot', async () => {
     await assert.rejects(c.get(OID));
   } finally {
     c.close();
+  }
+});
+
+test('streaming redirects follow NEW OLD NEW only before delivery', async () => {
+  for (const ranged of [false, true]) for (const partial of [false, true]) {
+    const c = new Client({endpoint:'http://localhost', bucket:BUCKET, format:'opaque', WebSocket:Socket});
+    c.bucket = BUCKET;
+    const owner = endpoint => ({endpoint, node:ID, revision:1n, epoch:1n, runtime:ZERO});
+    const calls = [], output = [];
+    c.route = () => ({...owner('old'), next:{...owner('new'), begin:OID}});
+    c.learn = (_, oid, temporary) => {
+      assert.equal(oid, OID);
+      assert.equal(temporary, true);
+      return owner(calls.length === 1 ? 'old' : 'new');
+    };
+    c.establish = async endpoint => ({request: async (op, body, {sink, requestId}) => {
+      calls.push(endpoint);
+      if (partial || calls.length === 3) await sink(Uint8Array.of(7));
+      if (calls.length < 3) throw new StatusError(302, 'moving', requestId, new Map());
+      const w = info(new Writer(), 1);
+      if (ranged) w.u64(0).u64(1).u64(1);
+      return {result:w.u8(1).u64(1).blob(new Uint8Array()).bytes(), stream:{ended:true,length:1n}};
+    }});
+    const sink = bytes => output.push(...bytes);
+    try {
+      const read = ranged ? c.getRangeTo(OID, 0n, 1n, sink) : c.getTo(OID, sink);
+      if (partial) await assert.rejects(read, {status:302});
+      else await read;
+      assert.deepEqual(calls, partial ? ['new'] : ['new','old','new']);
+      assert.deepEqual(output, [7]);
+    } finally { c.close(); }
   }
 });

@@ -736,7 +736,7 @@ export class Client {
     try {
       for (let attempt = 0, redirects = 0; ; attempt++) {
         checkSignal(signal);
-        let submitted = false;
+        let submitted = false, delivered = false;
         try {
         let outgoing = body.slice();
         if (routed) {
@@ -764,14 +764,17 @@ export class Client {
             requestId,
             signal,
             upload: o.upload,
-            sink: o.sink,
+            sink: o.sink && ((data) => {
+              if (data.length) delivered = true;
+              return o.sink(data);
+            }),
             maxBuffered: o.maxBuffered,
           });
           return reply;
         } catch (error) {
           // A sink may already contain tentative bytes. Replaying into it would
           // duplicate a prefix; surface the failure and recover on the next call.
-          if (submitted && o.sink) throw error;
+          if (delivered) throw error;
           if (submitted && o.mutation && !(error instanceof StatusError)) uncertain = true;
 
           if (
