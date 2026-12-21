@@ -11,9 +11,16 @@ import (
 )
 
 func TestMembershipProofRequiresLiveExactAdmissionAndRejectsUnguardedAbsence(t *testing.T) {
-	s := testServer(t)
+	s := storageTestServer(t)
+	addTestVolume(t, s, "second", "hdd", 8<<20)
 	addTestVolume(t, s, "proof-binding", "hdd", 8<<20)
 	b, _ := createProtocolBucket(t, s, "proof-binding")
+	unpinTestBucket(t, s, b)
+	for _, v := range b.volumesFor(b.storageDescription()) {
+		if err := v.WarmKeyMembership(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
 	key := volume.Key{Bucket: b.ID(), Object: volume.ObjectID{0x51}}
 	request := volume.ID(client.NewRequestID())
 	a, err := acquireObjectAdmission(context.Background(), b, quotaPrincipal(t, s), key.Object, request, false, nil)

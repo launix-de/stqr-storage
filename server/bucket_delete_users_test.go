@@ -137,8 +137,9 @@ func TestBucketDeleteUsersDraftAtomicAndValidation(t *testing.T) {
 	}
 }
 func TestDaemonBucketDeleteUsersAcrossClusterAndRestart(t *testing.T) {
-	source, target := startAutomaticDaemonPair(t, false)
+	source, target := startAutomaticDaemonPair(t)
 	s := source.node
+	addTestVolume(t, s, "data", "hdd", 8<<20)
 	bucket, _ := createProtocolBucket(t, s, "last")
 	other, _ := createProtocolBucket(t, s, "other")
 	orphan := createDeleteTestUser(t, s, "orphan")

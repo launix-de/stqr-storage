@@ -236,9 +236,20 @@ func (s *Server) cloneCow(ctx context.Context, m client.Message, p principal) ([
 		} else if b.Encrypted {
 			return fail(409, "raw source cannot clone into an encrypted destination")
 		}
-		generation := max(a.COWGeneration, b.COWGeneration)
+		generation := max(s.logicalGeneration(a), s.logicalGeneration(b))
 		if view := s.currentSystem.Load(); view != nil {
-			generation = max(generation, view.manifest.Sequence)
+			// An already bound handoff cannot acquire another family member.
+			if view.next != nil {
+				_, movingSource := view.next.bounds[client.ID(source)]
+				_, movingTarget := view.next.bounds[client.ID(destination)]
+				if movingSource || movingTarget {
+					return fail(503, "clone waits for endpoint placement to settle")
+				}
+			}
+			if generation > view.manifest.Sequence {
+				return errControlConflict
+			}
+			generation = view.manifest.Sequence
 		}
 		generation++
 		if generation == 0 {

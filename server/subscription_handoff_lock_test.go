@@ -18,7 +18,7 @@ import (
 // handoff admission explicit rather than depending on planner timing or sleeps.
 func subscriptionLockFixture(t *testing.T, inherited bool) (*Server, *Bucket, principal, *wsSession, client.Message, *rangeTxn) {
 	t.Helper()
-	s := testServer(t)
+	s := storageTestServer(t)
 	addTestVolume(t, s, "subscription-a", "hdd", 8<<20)
 	addTestVolume(t, s, "subscription-b", "hdd", 8<<20)
 	source, _ := createProtocolBucket(t, s, "subscription-source")
@@ -35,6 +35,7 @@ func subscriptionLockFixture(t *testing.T, inherited bool) (*Server, *Bucket, pr
 		}
 	}
 	// Model an existing unpinned cohort, as used by deployed multi-volume buckets.
+	unpinTestBucket(t, s, b)
 	description := b.storageDescription()
 	description.LocalVolumes = nil
 	b.mu.Lock()
@@ -60,8 +61,9 @@ func subscriptionLockFixture(t *testing.T, inherited bool) (*Server, *Bucket, pr
 	node := client.ID{1}
 	txn := &rangeTxn{plan: rangePlan{Source: node, Target: client.ID{2}, Before: client.MapPatch{Bucket: client.ID(b.ID())}, Moving: client.RangeEntry{PrefixBits: 0}}}
 	r := &rangeManager{server: s, node: node, txns: map[[32]byte]*rangeTxn{{1}: txn}}
+	priorScopes := s.scopes
 	s.scopes = r
-	t.Cleanup(func() { s.scopes = nil; s.replicas = previousReplicas })
+	t.Cleanup(func() { s.scopes = priorScopes; s.replicas = previousReplicas })
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	t.Cleanup(cancel)
 	ws := &wsSession{server: s, ctx: ctx, authorization: &connectionAuthorization{bucket: b, bucketID: b.ID()}, done: make(chan struct{}), responses: make(chan []byte, 8)}

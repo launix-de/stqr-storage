@@ -52,23 +52,7 @@ func membershipFixture(t *testing.T, smallB ...bool) (*Server, *Bucket, *volume.
 	s.opMu.Lock()
 	// Model the already-deployed unpinned cohort; new bucket allocation may
 	// choose an explicit pin. The cohort still contains both actual PG stores.
-	patches := append([]client.MapPatch{}, s.currentSystem.Load().patches...)
-	for i := range patches {
-		if patches[i].Bucket == client.ID(bucket.ID()) {
-			patches[i].Entries = append([]client.RangeEntry{}, s.placement.Load().bucketEntries(client.ID(bucket.ID()))...)
-			for j := range patches[i].Entries {
-				patches[i].Entries[j].Locations = append([]client.Location{}, patches[i].Entries[j].Locations...)
-				patches[i].Entries[j].Locations[0].Volume = client.ID{}
-			}
-		}
-	}
-	image, err := buildPlacement(patches)
-	if err != nil {
-		s.opMu.Unlock()
-		t.Fatal(err)
-	}
-	s.placement.Store(image)
-	s.dirtyVolumeAuthority()
+	unpinTestBucket(t, s, bucket)
 	for i, v := range []*volume.Volume{a, b} {
 		h, e := v.Open(true)
 		if e != nil {
@@ -86,7 +70,7 @@ func membershipFixture(t *testing.T, smallB ...bool) (*Server, *Bucket, *volume.
 	if err == nil {
 		// Direct native seeding and manual placement edits bypass the admin
 		// bootstrap boundary. Establish that explicit cut before testing hints.
-		_, err = bucket.logicalUsage()
+		err = seedMembershipUsage(bucket, 8)
 	}
 	if err == nil {
 		err = s.prepareParallelMutation(bucket, quotaPrincipal(t, s), volume.ObjectID{1})
@@ -121,6 +105,18 @@ func membershipFixture(t *testing.T, smallB ...bool) (*Server, *Bucket, *volume.
 	return s, bucket, a, b
 }
 
+func seedMembershipUsage(b *Bucket, used uint64) error {
+	scope, err := b.currentLogicalUsageScope()
+	if err != nil {
+		return err
+	}
+	b.usage.mu.Lock()
+	defer b.usage.mu.Unlock()
+	placement, revision := b.usageStamp()
+	_, err = b.publishLogicalUsageObservationLocked(logicalUsageObservation{placement, revision, scope, b.usage.changeSerial, b.logicalCensusTopology()}, used)
+	return err
+}
+
 func TestMembershipExistingUnpinnedVolumeProgress(t *testing.T) {
 	s, b, _, a, other, p, firstID, secondID := parallelIndependentFixture(t, func() (*Server, *Bucket, *Bucket, *volume.Volume, *volume.Volume, principal) {
 		s, b, a, other := membershipFixture(t, true)
@@ -143,7 +139,7 @@ func TestMembershipExistingUnpinnedVolumeProgress(t *testing.T) {
 	b.usage.mu.Lock()
 	b.usage.invalidate()
 	b.usage.mu.Unlock()
-	if _, e := b.logicalUsage(); e != nil {
+	if e := seedMembershipUsage(b, 16); e != nil {
 		t.Fatal(e)
 	}
 	gate := &parallelPayloadGate{Reader: bytes.NewReader([]byte("first")), entered: make(chan struct{}), release: make(chan struct{})}
@@ -157,6 +153,8 @@ func TestMembershipExistingUnpinnedVolumeProgress(t *testing.T) {
 		first <- err
 	}()
 	select {
+	case err := <-first:
+		t.Fatal("writer exited", err)
 	case <-gate.entered:
 	case <-time.After(3 * time.Second):
 		t.Fatal("first writer did not enter")
@@ -201,6 +199,8 @@ func TestMembershipRequestIdentityGuardAcrossExistingObjects(t *testing.T) {
 		first <- err
 	}()
 	select {
+	case err := <-first:
+		t.Fatal("writer exited", err)
 	case <-gate.entered:
 	case <-time.After(3 * time.Second):
 		t.Fatal("first writer not active")
@@ -397,7 +397,7 @@ func TestMembershipRealFalsepositiveCannotSelectCreateOwner(t *testing.T) {
 	b.usage.mu.Unlock()
 	err = s.refreshQuotaProtectionLocked()
 	if err == nil {
-		_, err = b.logicalUsage()
+		err = seedMembershipUsage(b, 8)
 	}
 	if err == nil {
 		err = s.prepareParallelMutation(b, p, key.Object)
@@ -548,4 +548,25 @@ func TestMembershipHintedReadFallsBackInsteadOfWaitingForAdmission(t *testing.T)
 	assertObjectStripeFree(t, key, true)
 	s.opMu.Unlock()
 	locked = false
+}
+
+func unpinTestBucket(t *testing.T, s *Server, bucket *Bucket) {
+	t.Helper()
+	patches := append([]client.MapPatch{}, s.currentSystem.Load().patches...)
+	for i := range patches {
+		if patches[i].Bucket == client.ID(bucket.ID()) {
+			patches[i].Entries = append([]client.RangeEntry{}, s.placement.Load().bucketEntries(client.ID(bucket.ID()))...)
+			for j := range patches[i].Entries {
+				patches[i].Entries[j].Locations = append([]client.Location{}, patches[i].Entries[j].Locations...)
+				patches[i].Entries[j].Locations[0].Volume = client.ID{}
+			}
+		}
+	}
+	image, err := buildPlacement(patches)
+	if err != nil {
+
+		t.Fatal(err)
+	}
+	s.placement.Store(image)
+	s.dirtyVolumeAuthority()
 }

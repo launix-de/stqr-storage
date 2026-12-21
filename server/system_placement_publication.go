@@ -116,7 +116,7 @@ func (r *rangeManager) preparePublishedGenerationLocked(view *systemView) (*rang
 // A decision may cover several keys. Publish an updated range table only
 // after a whole range is committed, never during an individual key cut.
 func (r *rangeManager) publishGenerationProgressLocked() error {
-	if r.server.currentSystem.Load() == nil && r.server.joinPending() && len(r.order) == 0 {
+	if r.server.currentSystem.Load() == nil && len(r.order) == 0 {
 		return nil
 	}
 	view := r.server.currentSystem.Load()

@@ -83,6 +83,9 @@ func (s *Server) rangePeerMessagePermitted(m client.Message, actor client.ID, so
 			}
 			return nil, r.receiveCut(id, actor, d.B)
 		}
+		if schema == 5 && d.Err == nil && len(sourceBoot) > 0 {
+			return r.commitRAMCut(id, actor, sourceBoot[0], d.B)
+		}
 		if schema == 4 && len(d.B) == 32 && d.Err == nil {
 			r.mu.Lock()
 			defer r.mu.Unlock()

@@ -18,7 +18,7 @@ func TestMutationReplyPrepaidEnvelopeNeedsNoSecondReservation(t *testing.T) {
 }
 
 func testMutationReplyPressure(t *testing.T, exhausted bool) {
-	s := testServer(t)
+	s := storageTestServer(t)
 	addTestVolume(t, s, "reply-pressure", "hdd", 16<<20)
 	b, _ := createProtocolBucket(t, s, "reply-pressure")
 	p := quotaPrincipal(t, s)

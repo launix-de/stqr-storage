@@ -53,7 +53,9 @@ func (r *rangeManager) eligibleDestinations(d BucketDescription, groups *placeme
 			return nil, nil
 		}
 		defer cleanupStats()
-		local, err := s.collectStatsMetadata(statsCtx, client.StatsFilter{})
+		// Initial placement can use restored counters while client admission
+		// and peer telemetry remain gated until publication.
+		local, err := s.statsSnapshot(statsCtx, client.StatsFilter{}, s.storageWarming.Load() && !s.storageAccountingWarmed.Load())
 		if err != nil {
 			return nil, nil
 		}

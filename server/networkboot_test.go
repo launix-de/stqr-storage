@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"io"
 	"net"
-	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -22,7 +21,7 @@ import (
 )
 
 func TestBucketClearCloneOfflineAndReplay(t *testing.T) {
-	s := testServer(t)
+	s := startDaemonTestNode(t, filepath.Join(t.TempDir(), "node.yaml"), nil, false).node
 	addTestVolume(t, s, "copy", "hdd", 16<<20)
 	src, _ := createProtocolBucket(t, s, "copy-source")
 	dst, _ := createProtocolBucket(t, s, "copy-target")
@@ -81,10 +80,8 @@ func TestNetworkbootNBDWithQEMU(t *testing.T) {
 	if _, err := exec.LookPath("qemu-io"); err != nil {
 		t.Skip(err)
 	}
-	s := testServer(t)
+	s := startDaemonTestNode(t, filepath.Join(t.TempDir(), "node.yaml"), nil).node
 	addTestVolume(t, s, "nbd", "hdd", 64<<20)
-	host := httptest.NewServer(s.Handler())
-	defer host.Close()
 	dir := t.TempDir()
 	binary := filepath.Join(dir, "stqr-bootctl")
 	cmd := exec.Command("go", "build", "-buildvcs=false", "-race", "-o", binary, "./cmd/stqr-bootctl")
@@ -94,7 +91,7 @@ func TestNetworkbootNBDWithQEMU(t *testing.T) {
 	}
 	cfg := filepath.Join(dir, "credentials.json")
 	a := s.cfg.Auth.BootstrapAdmin
-	raw, _ := json.Marshal(map[string]string{"uri": host.URL, "username": a.Username, "password": a.Password})
+	raw, _ := json.Marshal(map[string]string{"uri": s.cfg.Node.Advertise, "username": a.Username, "password": a.Password})
 	if err := os.WriteFile(cfg, raw, 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -332,7 +329,7 @@ with tempfile.TemporaryDirectory(prefix='stqr-gateway-') as work:
 		t.Fatal("publishing changed installation disk format")
 	}
 	ctx := context.Background()
-	lower, err := client.Dial(ctx, host.URL, a.Username, a.Password, nativeManifest.RootBucket, "fs")
+	lower, err := client.Dial(ctx, s.cfg.Node.Advertise, a.Username, a.Password, nativeManifest.RootBucket, "fs")
 	if err != nil {
 		t.Fatal(err)
 	}

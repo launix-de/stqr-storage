@@ -13,7 +13,7 @@ import (
 )
 
 func TestLargeMutationAfterRejectedBufferedWrite(t *testing.T) {
-	s := testServer(t)
+	s := storageTestServer(t)
 	addTestVolume(t, s, "empty-buffer", "hdd", 16<<20)
 	b, _ := createProtocolBucket(t, s, "empty-buffer")
 	p := quotaPrincipal(t, s)

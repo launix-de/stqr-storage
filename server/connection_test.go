@@ -91,7 +91,7 @@ func TestConnectionChecksBucketGrantAtUpgrade(t *testing.T) {
 	}
 }
 func TestConnectionDataPathHasNoAccountOrGrantLookups(t *testing.T) {
-	s := testServer(t)
+	s := storageTestServer(t)
 	addTestVolume(t, s, "cached-grant-data", "hdd", 8<<20)
 	b, _ := createProtocolBucket(t, s, "cached-access")
 	user := bucketProtocolUser(t, s)

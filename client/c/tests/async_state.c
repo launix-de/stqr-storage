@@ -23,7 +23,19 @@
 void *sq_alloc(size_t n);
 static int reject_allocation;
 void *policy_alloc(size_t n) {return reject_allocation?NULL:sq_alloc(n);}
-struct stqr_socket { struct buf replies,held,space_held; unsigned calls[512],pongs; stqr_u64 sequence,reply_length; unsigned boot,read_mark_tag,through_boots;int closed,hold,redirect,hold_through,through_status,hold_space,fail_space_send,fail_send,send_error,fail_call,expect_retired_before_subscribe,interrupt_wait,interrupt_recv;unsigned sends; int fence_status,hold_fence,through_exact; unsigned fence_failures,through_failures; stqr_u8 fence_id[16],through_id[16],through_body[40]; int fence_id_changed,through_id_changed,through_body_changed; };
+enum lookup_case { ROUTED, UNAVAILABLE, DISCONNECTED, NO_OWNER, LOOP };
+struct route_trace { int write; enum lookup_case fail; unsigned step; stqr_id id; };
+static struct buf pair_patch(const stqr_u8 *bucket) {
+    struct buf patch={0};stqr_u8 zeros[32]={0},owner[16]={1},hint[50]={2},volume[16]={3};
+    number(&patch,1,8);number(&patch,1,8);number(&patch,42,8);put(&patch,bucket,16);
+    put(&patch,zeros,32);number(&patch,1,1);put(&patch,zeros,32);varint(&patch,1);
+    put(&patch,zeros,32);number(&patch,0,2);number(&patch,1,8);number(&patch,1,8);number(&patch,0,1);put(&patch,zeros,16);
+    varint(&patch,1);put(&patch,owner,16);put(&patch,volume,16);number(&patch,0,8);
+    varint(&patch,2);put(&patch,owner,16);varint(&patch,1);blob(&patch,"http://owner-a:80",17);
+    put(&patch,hint,16);varint(&patch,1);blob(&patch,"http://owner-b:80",17);varint(&patch,0);
+    return patch;
+}
+struct stqr_socket { struct route_trace *trace; struct buf replies,held,space_held; unsigned calls[512],pongs; stqr_u64 sequence,reply_length; unsigned boot,read_mark_tag,through_boots;int closed,hold,redirect,hold_through,through_status,hold_space,fail_space_send,fail_send,send_error,fail_call,expect_retired_before_subscribe,interrupt_wait,interrupt_recv;unsigned sends; int fence_status,hold_fence,through_exact; unsigned fence_failures,through_failures; stqr_u8 fence_id[16],through_id[16],through_body[40]; int fence_id_changed,through_id_changed,through_body_changed; };
 int policy_connect(struct stqr_socket **out,const char *host,unsigned port,unsigned ms) {
     (void)out;(void)host;(void)port;(void)ms;return -EOPNOTSUPP;
 }
@@ -64,7 +76,20 @@ int policy_send(struct stqr_socket *socket,const void *data,size_t size) {
         drop(&input);return 0;
     }
     assert(kind==1);
-    int redirected=socket->redirect && op==0x118;
+    struct route_trace *trace=socket->trace;
+    if(trace) {
+        assert(input.n-input.pos>=48 && input.p[input.pos]==1 && input.p[input.pos+16]==7);
+        if(op==0x10b) {
+            assert(!trace->step && input.n-input.pos==48);
+        } else {
+            assert(op==(trace->write?0x106:0x100));
+            assert(socket->boot==(trace->write?1+trace->step:2-trace->step%2));
+            if(!trace->step&&!trace->write)memcpy(trace->id.bytes,id,16);
+            assert(!zero(id,16)&&!memcmp(trace->id.bytes,id,16));
+            if(++trace->step<(trace->write?2U:3U) || trace->fail==LOOP)socket->redirect=2;
+        }
+    }
+    int redirected=socket->redirect && (trace || op==0x118);
     number(&message,1,1);number(&message,2,1);number(&message,op,2);put(&message,id,16);int response_status=redirected?(socket->redirect==2?302:301):(op==0x119 && socket->through_status?socket->through_status:200);
     if(op==0x122) {
         if(socket->calls[op]==1)memcpy(socket->fence_id,id,16);else if(memcmp(socket->fence_id,id,16))socket->fence_id_changed=1;
@@ -75,22 +100,31 @@ int policy_send(struct stqr_socket *socket,const void *data,size_t size) {
         else {if(memcmp(socket->through_id,id,16))socket->through_id_changed=1;if(memcmp(socket->through_body,input.p+input.pos,40))socket->through_body_changed=1;}
         if(socket->through_failures){response_status=503;socket->through_failures--;}
     }
+    if(op==0x10b && trace->fail==UNAVAILABLE)response_status=404;
     varint(&message,response_status);
     if(redirected) {
         struct buf patch={0};stqr_u8 zeroes[32]={0},node[16]={2},volume[16]={3},runtime[16]={9};
+        if(trace && socket->boot==2)node[0]=1;
         number(&patch,1,8);number(&patch,1,8);number(&patch,41,8);put(&patch,input.p+input.pos,16);
         put(&patch,zeroes,32);number(&patch,1,1);put(&patch,zeroes,32);varint(&patch,1);
         put(&patch,zeroes,32);number(&patch,0,2);number(&patch,1,8);number(&patch,1,8);number(&patch,0,1);put(&patch,runtime,16);
         varint(&patch,1);put(&patch,node,16);put(&patch,volume,16);number(&patch,0,1);number(&patch,0,1);number(&patch,0,2);number(&patch,0,4);
-        varint(&patch,1);put(&patch,node,16);varint(&patch,1);blob(&patch,"http://owner-b:80",17);varint(&patch,0);
+        varint(&patch,1);put(&patch,node,16);varint(&patch,1);blob(&patch,node[0]==1?"http://owner-a:80":"http://owner-b:80",17);varint(&patch,0);
         varint(&headers,1);varint(&headers,2);blob(&headers,patch.p,patch.n);drop(&patch);socket->redirect=0;
-    }else if(op==0x121 || op==0x118 || (op==0x100 && socket->read_mark_tag)) {
+    }else if(op==0x10b) {
+        stqr_u8 hint[50]={2};
+        varint(&headers,1);varint(&headers,50);blob(&headers,hint,sizeof(hint));
+    }else if(op==0x106)varint(&headers,0);
+    else if(op==0x121 || op==0x118 || (op==0x100 && socket->read_mark_tag)) {
         if(op==0x121)assert(input.p[input.n-1]==1); /* accepted reference trailer */
         stqr_u8 boot[16]={1};boot[0]=(stqr_u8)(socket->boot?socket->boot:1);put(&mark,boot,16);number(&mark,++socket->sequence,8);
     varint(&headers,1);varint(&headers,op==0x100?socket->read_mark_tag:48);blob(&headers,mark.p,mark.n);
     }else { assert(op==0x122 || op==0x119 || op==0x11b || op==0x100 || op==0x107 || op==0x110);varint(&headers,0); }
     blob(&message,headers.p,headers.n);
     if(redirected) { /* A rejected original owner publishes no object result. */ }
+    else if(op==0x10b){
+        struct buf patch=pair_patch(input.p+input.pos);put(&message,patch.p,patch.n);drop(&patch);
+    }else if(op==0x106){ /* Empty DELETE acknowledgement. */ }
     else if(op==0x121)number(&message,1,1);
     else if(op==0x118) {
         stqr_u8 runtime[16]={0};number(&message,socket->reply_length?socket->reply_length:4,8);number(&message,0,4);
@@ -1021,13 +1055,7 @@ static void learned_owner_pair(void) {
     assert(c&&left&&right);c->bucket.bytes[0]=1;c->channels=left;left->next=right;c->channel_count=2;
     left->socket=&old;right->socket=&next;left->capabilities=right->capabilities=STQR_CAP_DURABILITY;
     strcpy(left->authority,"owner-a:80");strcpy(right->authority,"owner-b:80");load_channel(c,left);
-    struct buf patch={0};stqr_u8 zeros[32]={0},owner[16]={1},hint[50]={2},volume[16]={3};
-    number(&patch,1,8);number(&patch,1,8);number(&patch,42,8);put(&patch,c->bucket.bytes,16);
-    put(&patch,zeros,32);number(&patch,1,1);put(&patch,zeros,32);varint(&patch,1);
-    put(&patch,zeros,32);number(&patch,0,2);number(&patch,1,8);number(&patch,1,8);number(&patch,0,1);put(&patch,zeros,16);
-    varint(&patch,1);put(&patch,owner,16);put(&patch,volume,16);number(&patch,0,8);
-    varint(&patch,2);put(&patch,owner,16);varint(&patch,1);blob(&patch,"http://owner-a:80",17);
-    put(&patch,hint,16);varint(&patch,1);blob(&patch,"http://owner-b:80",17);varint(&patch,0);
+    struct buf patch=pair_patch(c->bucket.bytes);stqr_u8 hint[50]={2};
     c->query_valid=1;c->query=object;
     assert(!map_patch(c,patch.p,patch.n,200,hint));drop(&patch);
     stqr_info info;void *data=NULL;size_t n=0;
@@ -1043,7 +1071,42 @@ static void learned_owner_pair(void) {
     }
     stqr_close(c);
 }
+static void cold_owner_pair(int write,enum lookup_case fail) {
+    struct route_trace trace={.write=write,.fail=fail,.id={{42}}};
+    struct stqr_socket old={.trace=&trace,.boot=1},next={.trace=&trace,.boot=2};
+    struct sq_channel *left=sq_alloc(sizeof(*left)),*right=sq_alloc(sizeof(*right));
+    stqr_client *c=sq_alloc(sizeof(*c));stqr_object_id object={{7}};
+    assert(c&&left&&right);c->bucket.bytes[0]=1;c->channels=left;left->next=right;c->channel_count=2;
+    left->socket=&old;right->socket=&next;left->capabilities=right->capabilities=8;
+    strcpy(left->authority,"owner-a:80");strcpy(right->authority,"owner-b:80");
+    load_channel(c,write?right:left);c->nonblocking_owners=1;
+    struct stqr_socket *seed=c->socket;seed->hold=1;
+    struct result r={0};stqr_options options={.request_id=trace.id};
+    assert(!(write?stqr_delete_async(c,object,&options,completed,&r):stqr_get_async(c,object,completed,&r)));
+    assert(seed->calls[0x10b]==1 && !trace.step && !stqr_poll(c,0) && !r.called);
+    if(fail==DISCONNECTED) {
+        disconnect_channels(c);
+        assert(r.called==1 && r.error==-ECONNRESET && !any_lost(c) && !trace.step);
+        stqr_close(c);return;
+    }
+    if(fail==NO_OWNER)left->socket=NULL;
+    seed->hold=0;put(&seed->replies,seed->held.p,seed->held.n);drop(&seed->held);
+    for(unsigned i=0;i<5&&!r.called;i++)assert(stqr_poll(c,0)>0);
+    assert(r.called==1 && !any_lost(c));
+    if(fail==NO_OWNER)assert(r.error==-ENOTCONN && c->failed_owner.owner==left->owner_id && !trace.step);
+    else if(fail==UNAVAILABLE)assert(r.error && r.status==503 && !trace.step);
+    else {
+        assert(trace.step==(write?2U:3U));
+        if(fail==LOOP)assert(r.error==-ELOOP);
+        else assert(!r.error && r.status==200);
+    }
+    stqr_close(c);
+}
 int main(void) {
+    cold_owner_pair(0,ROUTED);cold_owner_pair(1,ROUTED);
+    cold_owner_pair(0,LOOP);cold_owner_pair(1,LOOP);
+    cold_owner_pair(1,UNAVAILABLE);cold_owner_pair(1,DISCONNECTED);cold_owner_pair(1,NO_OWNER);
+    puts("Cold MAP_GET precedes GET NEW OLD NEW and DELETE OLD NEW with stable IDs");
     learned_owner_pair();
     request_body_ownership();
     encrypted_observation_scope();

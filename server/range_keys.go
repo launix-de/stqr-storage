@@ -24,6 +24,8 @@ type keyCut struct {
 	Through volume.ObjectID
 	Ahead   []volume.ObjectID
 	Used    uint64
+	Quota   uint64 `json:",omitempty"`
+	Boot    client.ID
 }
 
 func (c *keyCut) owns(k volume.ObjectID) bool {
@@ -64,7 +66,14 @@ func (t *rangeTxn) released() bool {
 func (t *rangeTxn) sourceClosed() bool { return t.fenced || t.released() }
 
 func (c *keyCut) advances(t *rangeTxn) bool {
-	if c == nil || !t.plan.contains(c.Through) || len(c.Ahead) > 256 || t.aborted || t.forceRetired || t.decision != nil || t.plan.ram() || t.plan.Source == t.plan.Target && !t.plan.localMove() && c.Through != t.plan.lastKey() || t.plan.ReplicaRemove || t.plan.ReplicaPromote || t.plan.PolicyOnly {
+	if c == nil || !t.plan.contains(c.Through) || len(c.Ahead) > 256 || t.aborted || t.forceRetired || t.decision != nil {
+		return false
+	}
+	p := t.plan
+	if p.ram() && c.Boot == (client.ID{}) {
+		return false
+	}
+	if c.Through != p.lastKey() && (p.ram() || p.Source == p.Target && !p.localMove() || p.ReplicaRemove || p.ReplicaPromote || p.PolicyOnly) {
 		return false
 	}
 	for _, a := range c.Ahead {
@@ -142,7 +151,7 @@ func (r *rangeManager) receiveCut(id [32]byte, actor client.ID, wire []byte) err
 		return client.ErrProtocol
 	}
 	t, snap, err := r.snapshot(id)
-	if err != nil || t.plan.Source != actor {
+	if err != nil || t.plan.Source != actor || t.plan.ram() {
 		return errControlConflict
 	}
 	if snap != nil {
@@ -253,7 +262,7 @@ func (t *rangeTxn) pendingKey(id volume.ObjectID) error {
 // changing the primary or advertising the follower to readers.
 func (s *Server) keyOwner(bucket volume.ID, k volume.ObjectID) *rangePlan {
 	p := s.releasedPlan(bucket, k)
-	if p != nil && (p.ReplicaAdd || p.ReplicaRelocate && p.Target != s.scopes.node) {
+	if p != nil && (p.ReplicaAdd || p.ReplicaRemove || p.ReplicaRelocate && p.Target != s.scopes.node) {
 		return nil
 	}
 	return p
@@ -265,21 +274,37 @@ func (s *Server) replicaEntry(key volume.Key, binding *volume.ReplicaBinding) (c
 	if !ok {
 		return entry, false
 	}
-	if p := s.releasedPlan(key.Bucket, key.Object); p != nil && (p.ReplicaAdd || p.ReplicaRelocate) && p.Before.Entries[0].OwnerEpoch == entry.OwnerEpoch {
+	if p := s.releasedPlan(key.Bucket, key.Object); p != nil && p.changesReplicas() && p.Before.Entries[0].OwnerEpoch == entry.OwnerEpoch {
 		return p.destinationEntry(), true
 	}
 	// A retained follower has no import journal. Accept the primary's newer
-	// binding only for the exact addition prescribed by the published NEXT.
+	// binding only for the exact change prescribed by the published NEXT.
 	if binding != nil && binding.Epoch == entry.OwnerEpoch+1 && len(entry.Locations) > 1 && entry.Locations[0].Node != s.scopes.node {
 		for _, loc := range entry.Locations[1:] {
 			if loc.Node != s.scopes.node {
 				continue
 			}
-			if p, valid := s.publishedKeyStep(key); valid && (p.ReplicaAdd || p.ReplicaRelocate && p.Target != s.scopes.node) && p.Before.Entries[0].OwnerEpoch == entry.OwnerEpoch && replicaSetHash(key.Bucket, p.destinationEntry()) == binding.SetHash {
+			if p, valid := s.publishedKeyStep(key); valid && p.changesReplicas() && p.Target != s.scopes.node && p.Before.Entries[0].OwnerEpoch == entry.OwnerEpoch && replicaSetHash(key.Bucket, p.destinationEntry()) == binding.SetHash {
 				return p.destinationEntry(), true
 			}
 			break
 		}
 	}
 	return entry, true
+}
+
+// An OLD delete must leave a record until the transfer has replaced any
+// staged bytes and copied the original request receipt, even after restart.
+// Admission has already registered the mutation against the active move.
+func (s *Server) retainHandoffDelete(bucket volume.ID, id volume.ObjectID) bool {
+	if s.scopes != nil {
+		if a := s.scopes.activity.Load(); a != nil {
+			for _, t := range a.keys[bucket] {
+				if t.plan.Source == s.scopes.node && (t.plan.ram() || t.plan.ReplicaAdd || t.plan.ReplicaRelocate) && t.plan.contains(id) && !t.published.Load().owns(id) {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }

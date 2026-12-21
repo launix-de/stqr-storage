@@ -187,7 +187,7 @@ func (s *Server) serveS3(w http.ResponseWriter, r *http.Request) {
 		var staged s3BodyStage
 		var n int64
 		var e error
-		for {
+		for attempts := 0; ; attempts++ {
 			staged, n, e = s3StageRequest(r, bodySHA, limit, func(n uint64) (s3BodyStage, error) {
 				if r.Method == http.MethodPut && key != "" && q.Get("uploadId") != "" && r.Header.Get("X-Amz-Copy-Source") == "" {
 					api := client.NewS3(s3Store{b: b, p: p})
@@ -214,7 +214,7 @@ func (s *Server) serveS3(w http.ResponseWriter, r *http.Request) {
 				return newS3MemoryStage(r.Context(), s.memoryBudgetPool(), n)
 			})
 			var retry *s3BeforeBodyRetry
-			if !errors.As(e, &retry) {
+			if !errors.As(e, &retry) || attempts >= 2 {
 				break
 			}
 			target := client.S3MetadataID(key)

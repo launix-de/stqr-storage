@@ -304,6 +304,7 @@ func TestDaemonSubscriptionResyncsBeforeRangeHandoff(t *testing.T) {
 		t.Fatal(err)
 	}
 	splitNext(t, plan, source, target)
+	publishDaemonMove(t, ctx, source.node, plan)
 	if err = source.node.scopes.move(ctx, plan); err != nil {
 		t.Fatal(err)
 	}

@@ -12,7 +12,7 @@ import (
 )
 
 func TestDurableACKDoesNotBlockPublishedReadsOrLaterWrites(t *testing.T) {
-	s := testServer(t)
+	s := storageTestServer(t)
 	addTestVolume(t, s, "fenced", "hdd", 32<<20)
 	var managed *managedVolume
 	s.mu.RLock()

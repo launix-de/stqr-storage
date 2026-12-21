@@ -23,6 +23,7 @@ import (
 // discovery directory are not copied into another node's configuration.
 type systemManifest struct {
 	Coordinators         map[string]client.ID       `json:",omitempty"`
+	ScopeGenerations     map[string]uint64          `json:",omitempty"`
 	MaxRAMPercent        uint64                     `json:",omitempty"`
 	VolumeRecoveries     []volumeRecoveryOrigin     `json:",omitempty"`
 	QuotaReserves        []quotaPhysicalReservation `json:",omitempty"`

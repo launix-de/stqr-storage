@@ -17,7 +17,7 @@ import (
 )
 
 func TestDirectedCOWRecursiveLeafWritesWithoutAncestorSync(t *testing.T) {
-	s := testServer(t)
+	s := storageTestServer(t)
 	volumes := []*volume.Volume{addReplicaDataVolume(t, s, "directed-one", "hdd", 16<<20), addReplicaDataVolume(t, s, "directed-two", "hdd", 16<<20)}
 	http := httptest.NewServer(s.Handler())
 	defer http.Close()
@@ -249,7 +249,7 @@ func TestDirectedCOWLegacySchemaAndReciprocity(t *testing.T) {
 }
 
 func TestDirectedCOWUnavailableNeighborMetadata(t *testing.T) {
-	s := testServer(t)
+	s := storageTestServer(t)
 	addReplicaDataVolume(t, s, "neighbor-metadata", "hdd", 4<<20)
 	b, _ := createProtocolBucket(t, s, "neighbor-metadata")
 	g := cowGraph{b.ID(): {volume.ID{0xfe}}}

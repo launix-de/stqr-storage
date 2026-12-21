@@ -7,6 +7,7 @@ import (
 	"errors"
 	"math"
 	"slices"
+	"sync"
 
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
@@ -141,6 +142,9 @@ func (r *rangeManager) receiveKeyHandoff(m client.Message, actor client.ID, forc
 	}
 	if m.Opcode == peerRangeSnapshotEnd {
 		used, quota := d.U64(), d.U64()
+		if p.ram() && d.ID() != r.server.boot {
+			return nil, errControlConflict
+		}
 		if d.Done() != nil || snap.object != nil {
 			return nil, client.ErrProtocol
 		}
@@ -169,7 +173,7 @@ func (r *rangeManager) receiveKeyHandoff(m client.Message, actor client.ID, forc
 		}
 		// Once acknowledged, OLD can durably release a page even if the
 		// notification is lost. Probe OLD on ambiguous keys until it arrives.
-		if p.Source != p.Target && !p.ram() && !p.ReplicaAdd && !p.ReplicaRelocate {
+		if p.Source != p.Target && !p.ReplicaAdd && !p.ReplicaRelocate {
 			r.mu.Lock()
 			t.checkCut = true
 			r.mu.Unlock()
@@ -262,21 +266,27 @@ func (r *rangeManager) receiveKeyHandoff(m client.Message, actor client.ID, forc
 	return nil, client.ErrProtocol
 }
 
+func (p rangePlan) changesReplicas() bool {
+	return p.ReplicaAdd || p.ReplicaRelocate || p.ReplicaRemove || p.ReplicaPromote
+}
+
 func (r *rangeManager) guardMutationHandoff(bucket volume.ID, id volume.ObjectID, opcode uint16, request volume.ID) (func(), error) {
-	release, err := r.guardSnapshot(bucket, id)
-	if err != nil {
-		return nil, err
-	}
 	if !r.mu.TryLock() {
-		release()
 		return nil, &rangeSnapshotWait{manager: r}
 	}
 	defer r.mu.Unlock()
+	// Validate the route and register the write in the same critical
+	// section. A cut cannot slip between observation and admission.
+	release, err := r.guardSnapshotLocked(bucket, id)
+	if err != nil {
+		return nil, err
+	}
 	for _, t := range r.activeBucketLocked(bucket) {
 		if t.plan.Source != r.node || !t.plan.contains(id) || t.decision != nil || t.cut.owns(id) || !r.active(t) {
 			continue
 		}
-		if t.plan.ram() && !t.sourceClosed() && t.sourceBoot == r.server.boot && t.ramChanges.begin() {
+		online := t.plan.changesReplicas() || t.plan.ram() && t.sourceBoot == r.server.boot
+		if online && !t.sourceClosed() && t.ramChanges.begin(id) {
 			return func() { t.ramChanges.finish(id); release() }, nil
 		}
 		if !t.sourceClosed() && opcode == 0x0106 && request != (volume.ID{}) && t.directDelete && !t.copying.owns(id) {
@@ -318,7 +328,7 @@ func (r *rangeManager) finishDelete(ctx context.Context, bucket volume.ID, id vo
 		r.mu.Lock()
 		var wait *rangeSnapshotWait
 		for _, t := range r.activeBucketLocked(bucket) {
-			if !t.plan.ram() && t.plan.Source == r.node && t.plan.Target != r.node && t.plan.contains(id) && t.decision == nil && !t.cut.owns(id) && !t.aborted && !t.forceRetired {
+			if !t.plan.ram() && !t.plan.changesReplicas() && t.plan.Source == r.node && t.plan.Target != r.node && t.plan.contains(id) && t.decision == nil && !t.cut.owns(id) && !t.aborted && !t.forceRetired {
 				wait = r.prioritize(t, id)
 				break
 			}
@@ -345,6 +355,9 @@ func (r *rangeManager) transferPage(ctx context.Context, p rangePlan, t *rangeTx
 	}
 	if cut == nil {
 		return nil
+	}
+	if p.changesReplicas() {
+		return r.releaseChangedKeys(ctx, t, []*volume.Volume{v}, cut, nil)
 	}
 	r.mu.Lock()
 	err := r.recordCut(t, p.id(), cut)
@@ -375,15 +388,16 @@ func (r *rangeManager) streamDiff(ctx context.Context, p rangePlan, t *rangeTxn)
 	if len(stores) == 0 {
 		return fail(503, "handoff source unavailable")
 	}
-	if p.ReplicaRemove || p.ReplicaPromote || p.PolicyOnly {
-		return r.sendReplicaAbortHistory(ctx, p)
-	}
+
 	r.mu.Lock()
 	prior := t.cut
 	sealed, fenced := t.sourceReady.RecordSequence != 0, t.fenced
 	r.mu.Unlock()
 	if sealed && !p.ram() {
 		return nil
+	}
+	if p.ram() {
+		prior = nil
 	}
 	if prior != nil {
 		if err := r.sendCut(ctx, p, prior); err != nil {
@@ -392,6 +406,9 @@ func (r *rangeManager) streamDiff(ctx context.Context, p rangePlan, t *rangeTxn)
 	}
 	if prior != nil && prior.Through == p.lastKey() {
 		return nil
+	}
+	if p.ReplicaRemove || p.ReplicaPromote || p.PolicyOnly {
+		return r.sendReplicaAbortHistory(ctx, p)
 	}
 	incremental := !fenced && len(stores) == 1 && !p.ram() && (p.Source != p.Target || p.localMove())
 	for _, v := range stores {
@@ -708,10 +725,13 @@ func (r *rangeManager) streamPages(ctx context.Context, ms []handoffMember, g *c
 	}
 }
 
-func (r *rangeManager) finishTransfer(ctx context.Context, p rangePlan, used, quota uint64) (client.Proof, error) {
+func (r *rangeManager) finishTransfer(ctx context.Context, p rangePlan, used, quota uint64, boot client.ID) (client.Proof, error) {
 	e := rangeMessage(peerRangeSnapshotEnd, p.id())
 	e.U64(used)
 	e.U64(quota)
+	if p.ram() {
+		e.ID(boot)
+	}
 	raw, err := r.call(ctx, p.Target, peerRangeSnapshotEnd, e.B)
 	if err != nil {
 		return client.Proof{}, err
@@ -754,25 +774,62 @@ func (r *rangeManager) preparePlacementDiff(ctx context.Context, p rangePlan) (r
 	d := b.storageDescription()
 	inherited := slices.ContainsFunc(d.ClonePeers, func(edge BucketClonePeer) bool { return edge.Direction != "child" })
 	logical := inherited && p.Source != p.Target && !p.ReplicaAdd && !p.ReplicaRemove && !p.ReplicaRelocate && r.server.requiresLogicalHandoff(d)
+	var boot client.ID
+	if p.ram() {
+		state, e := r.targetRAMState(ctx, p)
+		if e != nil {
+			return rangeCommit{}, e
+		}
+		boot = state.boot
+	}
 	if err := r.streamDiff(ctx, p, t); err != nil {
 		return rangeCommit{}, err
 	}
+	// READY transfers quota credit. Planner estimates cannot certify it.
+	var used uint64
+	var usage func() (uint64, error)
+	if logical && (p.ram() || p.ReplicaPromote) {
+		usage = func() (uint64, error) { return r.inheritedPrefixUsage(ctx, p, b) }
+	}
 	if p.ram() {
-		if err := r.flushRAMChanges(ctx, t); err != nil {
+		if usage == nil {
+			err = r.flushRAMChanges(ctx, t)
+		} else {
+			final := &keyCut{Through: p.lastKey()}
+			err = r.releaseChangedKeys(ctx, t, r.sourceVolumes(p), final, usage)
+			used = final.Used
+		}
+		if err != nil {
 			return rangeCommit{}, err
 		}
 		defer t.ramChanges.reopen()
 	}
-	// READY transfers quota credit. Planner estimates cannot certify it.
-	var used uint64
-	if logical && p.ReplicaPromote && p.Moving.PrefixBits == 0 {
-		// The complete namespace already exists on the replica. No copy page
-		// runs, so take the committed primary's inherited usage directly.
-		used, err = b.observedCOWLogicalUsage()
-		if err != nil {
-			return rangeCommit{}, err
+	if p.ReplicaPromote || p.ReplicaRemove {
+		// Once the cut is visible, the retained source can be modified by
+		// NEW as a follower. Capture the old debit before releasing it.
+		if usage == nil {
+			usage = func() (uint64, error) { return r.sourcePrefixUsage(p) }
 		}
-	} else if logical {
+		r.mu.Lock()
+		closed, cut := t.sourceClosed(), t.cut
+		r.mu.Unlock()
+		if !closed {
+			cut = &keyCut{Through: p.lastKey()}
+			if err := r.releaseChangedKeys(ctx, t, r.sourceVolumes(p), cut, usage); err != nil {
+				return rangeCommit{}, err
+			}
+		}
+		if cut != nil {
+			used = cut.Used
+		} else {
+			// Recover an undecided legacy transfer with no release record.
+			used, err = usage()
+			if err != nil {
+				return rangeCommit{}, err
+			}
+		}
+	}
+	if logical && usage == nil {
 		r.mu.Lock()
 		cut := t.cut
 		r.mu.Unlock()
@@ -784,23 +841,10 @@ func (r *rangeManager) preparePlacementDiff(ctx context.Context, p rangePlan) (r
 			return rangeCommit{}, errControlConflict
 		}
 		used = cut.Family[i].Logical
-	} else {
-		stores := r.sourceVolumes(p)
-		if len(stores) == 0 {
-			return rangeCommit{}, errControlConflict
-		}
-		for _, store := range stores {
-			usage, known, e := store.QueryAccountingRangeUsage(accountingPrefix(p), true)
-			if e != nil {
-				return rangeCommit{}, e
-			}
-			if !known {
-				return rangeCommit{}, fail(503, "handoff usage unavailable")
-			}
-			used, err = costAdd(used, usage.Logical)
-			if err != nil {
-				return rangeCommit{}, err
-			}
+	} else if !logical && !p.ReplicaPromote && !p.ReplicaRemove {
+		used, err = r.sourcePrefixUsage(p)
+		if err != nil {
+			return rangeCommit{}, err
 		}
 	}
 	quota, err := r.physicalFootprint(p)
@@ -809,13 +853,13 @@ func (r *rangeManager) preparePlacementDiff(ctx context.Context, p rangePlan) (r
 	}
 	r.mu.Lock()
 	if !t.sourceClosed() {
-		_, err = r.persist(rangeFenced, rangeEvent{ID: p.id()})
+		err = r.recordCut(t, p.id(), &keyCut{Through: p.lastKey(), Used: used, Quota: quota, Boot: boot})
 	}
 	r.mu.Unlock()
 	if err != nil {
 		return rangeCommit{}, err
 	}
-	target, err := r.finishTransfer(ctx, p, used, quota)
+	target, err := r.finishTransfer(ctx, p, used, quota, boot)
 	if err != nil {
 		return rangeCommit{}, err
 	}
@@ -827,11 +871,11 @@ func (r *rangeManager) preparePlacementDiff(ctx context.Context, p rangePlan) (r
 	return rangeCommit{ID: id, Digest: id, Source: source, Target: target, LogicalUsed: used, QuotaUsed: quota}, nil
 }
 
-func (r *rangeManager) resumeRAMHandoff(ctx context.Context, p rangePlan, c *rangeCommit) ([32]byte, client.Proof, error) {
+func (r *rangeManager) resumeRAMHandoff(ctx context.Context, p rangePlan, c *rangeCommit, boot client.ID) ([32]byte, client.Proof, error) {
 	id := p.id()
 	r.mu.Lock()
 	t := r.txns[id]
-	valid := t != nil && t.sourceBoot == r.server.boot && t.fenced && t.decision != nil && *t.decision == *c && c.ID == id && p.ram()
+	valid := t != nil && t.sourceBoot == r.server.boot && t.sourceClosed() && t.decision != nil && *t.decision == *c && c.ID == id && p.ram()
 	r.mu.Unlock()
 	if !valid {
 		return id, client.Proof{}, errControlConflict
@@ -839,6 +883,162 @@ func (r *rangeManager) resumeRAMHandoff(ctx context.Context, p rangePlan, c *ran
 	if err := r.streamDiff(ctx, p, t); err != nil {
 		return id, client.Proof{}, err
 	}
-	proof, err := r.finishTransfer(ctx, p, c.LogicalUsed, c.QuotaUsed)
+	proof, err := r.finishTransfer(ctx, p, c.LogicalUsed, c.QuotaUsed, boot)
 	return id, proof, err
+}
+
+// Keep one entry per changed, unreleased key. Admission also holds r.mu.
+// Completion takes only this short local mutex, even under object guards.
+type handoffChanges struct {
+	mu      sync.Mutex
+	closing bool
+	keys    map[volume.ObjectID]handoffWrite
+}
+type handoffWrite struct {
+	version uint64
+	writers int
+}
+
+func (c *handoffChanges) begin(id volume.ObjectID) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closing {
+		return false
+	}
+	if c.keys == nil {
+		c.keys = make(map[volume.ObjectID]handoffWrite)
+	}
+	w := c.keys[id]
+	w.writers++
+	w.version++
+	c.keys[id] = w
+	return true
+}
+func (c *handoffChanges) finish(id volume.ObjectID) {
+	c.mu.Lock()
+	w := c.keys[id]
+	w.writers--
+	c.keys[id] = w
+	c.mu.Unlock()
+}
+func (c *handoffChanges) reopen() { c.mu.Lock(); c.closing = false; c.mu.Unlock() }
+
+func (c *handoffChanges) page(cut *keyCut) (map[volume.ObjectID]handoffWrite, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	dirty := make(map[volume.ObjectID]handoffWrite)
+	for k, w := range c.keys {
+		if !cut.owns(k) {
+			continue
+		}
+		if w.writers != 0 {
+			return nil, volume.ErrBusy
+		}
+		dirty[k] = w
+	}
+	return dirty, nil
+}
+
+// Called under r.mu, immediately before installing the pending release.
+func (c *handoffChanges) unchanged(cut *keyCut, dirty map[volume.ObjectID]handoffWrite, ram bool) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for k, w := range c.keys {
+		if cut.owns(k) && dirty[k] != w {
+			return false
+		}
+	}
+	for k := range dirty {
+		delete(c.keys, k)
+	}
+	c.closing = ram
+	return true
+}
+
+// A native PREPARED record can outlive the short mutation admission guard.
+// Revisit complete records, receipts and abort evidence before publishing.
+func (r *rangeManager) refreshChangedKey(ctx context.Context, p rangePlan, v *volume.Volume, k volume.ObjectID) error {
+	key := volume.Key{Bucket: volume.ID(p.Before.Bucket), Object: k}
+	h, err := v.Open(false)
+	if err != nil {
+		return err
+	}
+	if p.changesReplicas() {
+		pending, e := h.HasPendingReplica(key)
+		if e != nil || pending {
+			h.Close()
+			if e != nil {
+				return e
+			}
+			return volume.ErrBusy
+		}
+	}
+	info, err := h.RecordInfo(key)
+	h.Close()
+	if err != nil && !errors.Is(err, volume.ErrNotFound) {
+		return err
+	}
+	if p.ram() || p.ReplicaAdd || p.ReplicaRelocate {
+		if err == nil {
+			if err = r.sendRecord(ctx, p, v, key, info); err != nil {
+				return err
+			}
+		}
+		if err = r.sendReceipts(ctx, p, v, nil, k); err != nil {
+			return err
+		}
+	}
+	return r.sendReplicaAbortHistory(ctx, p, k)
+}
+
+// OLD stays writable throughout the copy. A racing mutation invalidates only
+// the tentative page. Revalidate under the same mutex used to admit writes.
+func (r *rangeManager) releaseChangedKeys(ctx context.Context, t *rangeTxn, stores []*volume.Volume, cut *keyCut, logical func() (uint64, error)) error {
+	p := t.plan
+	if len(stores) == 0 {
+		return fail(503, "handoff source unavailable")
+	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		dirty, err := t.ramChanges.page(cut)
+		if err != nil {
+			return err
+		}
+		for _, v := range stores {
+			for k := range dirty {
+				if err = r.refreshChangedKey(ctx, p, v, k); err != nil {
+					return err
+				}
+			}
+		}
+		if len(dirty) > 0 && !p.ReplicaRemove {
+			e := rangeMessage(peerRangeSnapshot, p.id())
+			if _, err := r.call(ctx, p.Target, peerRangeSnapshot, e.B); err != nil {
+				return err
+			}
+		}
+		if logical != nil {
+			cut.Used, err = logical()
+			if err != nil {
+				return err
+			}
+		}
+		r.mu.Lock()
+		if !t.ramChanges.unchanged(cut, dirty, p.ram()) {
+			r.mu.Unlock()
+			continue
+		}
+		if p.ram() {
+			r.mu.Unlock()
+			return nil
+		}
+		err = r.recordCut(t, p.id(), cut)
+		r.mu.Unlock()
+		if err != nil {
+			return err
+		}
+		return r.sendCut(ctx, p, cut)
+	}
 }

@@ -22,6 +22,9 @@ func (s *Server) CollectStats(filter client.StatsFilter) client.StatsSnapshot {
 	return snap
 }
 func (s *Server) collectStatsMetadata(ctx context.Context, filter client.StatsFilter) (client.StatsSnapshot, error) {
+	return s.statsSnapshot(ctx, filter, s.storageWarming.Load())
+}
+func (s *Server) statsSnapshot(ctx context.Context, filter client.StatsFilter, warming bool) (client.StatsSnapshot, error) {
 	// Pin the configuration/cohort and retired counters together, then release
 	// the node lock before native Volume accessors can wait for storage locks.
 	// Otherwise a writer holding a Volume handle and needing node admission can
@@ -115,7 +118,7 @@ func (s *Server) collectStatsMetadata(ctx context.Context, filter client.StatsFi
 		snap.ReasonBits |= 1 << 6
 	}
 
-	if s.storageWarming.Load() {
+	if warming {
 		snap.NodeState = 2         // runtime pause only; never persistent drain/admin intent
 		snap.ReasonBits |= 1 << 10 // accounting/recovery warmup
 	}
@@ -138,7 +141,7 @@ func (s *Server) collectStatsMetadata(ctx context.Context, filter client.StatsFi
 		id := client.ID(v.Identity.VolumeID)
 		io := volumeAccessIO(v.IO)
 		state := uint8(m.store.State())
-		if state != uint8(volume.Failed) && (s.storageWarming.Load() || m.pending) {
+		if state != uint8(volume.Failed) && (warming || m.pending) {
 			state = 0
 		}
 		if state != uint8(volume.Failed) && hasController && m.draining {

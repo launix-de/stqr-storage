@@ -116,15 +116,15 @@ func TestS3PayloadCapacityOwnerChangeBeforeBody(t *testing.T) {
 	}
 }
 
-// Hold only the capacity planner's own mutex to place the committed-map change
+// Hold only the peer capacity snapshot to place the committed-map change
 // after the first owner check and before its definite-capacity decision.
 func s3CapacityOwnerDuringAssist(t *testing.T, s *Server, b *Bucket, id client.ObjectID, length uint64, source *volume.Volume, full error, changeOwner func()) error {
 	t.Helper()
-	s.scopes.mu.Lock()
+	s.peerStatsMu.Lock()
 	locked := true
 	defer func() {
 		if locked {
-			s.scopes.mu.Unlock()
+			s.peerStatsMu.Unlock()
 		}
 	}()
 	done := make(chan error, 1)
@@ -139,7 +139,7 @@ func s3CapacityOwnerDuringAssist(t *testing.T, s *Server, b *Bucket, id client.O
 		}
 		found := false
 		for _, frame := range strings.Split(string(stack[:n]), "\n\n") {
-			if strings.Contains(frame, "s3PayloadAdmissionError") && strings.Contains(frame, "stealSpace") && strings.Contains(frame, "[sync.Mutex.Lock]") {
+			if strings.Contains(frame, "s3PayloadAdmissionError") && strings.Contains(frame, "requestSpace") && strings.Contains(frame, "RWMutex") {
 				found = true
 				break
 			}
@@ -158,7 +158,7 @@ func s3CapacityOwnerDuringAssist(t *testing.T, s *Server, b *Bucket, id client.O
 		runtime.Gosched()
 	}
 	changeOwner()
-	s.scopes.mu.Unlock()
+	s.peerStatsMu.Unlock()
 	locked = false
 	select {
 	case err := <-done:

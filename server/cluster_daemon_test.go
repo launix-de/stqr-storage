@@ -127,8 +127,8 @@ func TestDaemonControlBootstrapAndAutomaticJoin(t *testing.T) {
 		t.Fatal("user password leaked into node config")
 	}
 	addTestVolume(t, source.node, "objects", "hdd", 5<<20)
-	addTestVolume(t, target.node, "objects", "hdd", 5<<20)
 	bucket, _ := createProtocolBucket(t, source.node, "routed-objects")
+	addTestVolume(t, target.node, "objects", "hdd", 5<<20)
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 	admin := source.node.cfg.Auth.BootstrapAdmin
@@ -228,6 +228,9 @@ func TestDaemonControlBootstrapAndAutomaticJoin(t *testing.T) {
 		if err != nil {
 			return err
 		}
+		if err := c.attachScopeGenerations(bundle, draft.server.bucketSnapshots()); err != nil {
+			return err
+		}
 		if err := source.node.stageSystemBundle(bundle); err != nil {
 			return err
 		}
@@ -256,4 +259,35 @@ func TestDaemonControlBootstrapAndAutomaticJoin(t *testing.T) {
 		time.Sleep(25 * time.Millisecond)
 	}
 	checkDaemonRangeHandoff(t, source, target, bucket.ID(), returning)
+}
+
+// Exercise normal catalog agreement with a deterministic target so the
+// handoff test can stop at an exact point in the transfer.
+func publishDaemonMove(t *testing.T, ctx context.Context, s *Server, p rangePlan) {
+	t.Helper()
+	b, err := s.Bucket(volume.ID(p.Before.Bucket))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Source != s.scopes.node {
+		t.Fatal("wrong source", p.Source, s.scopes.node)
+	}
+	move := placementTarget{description: b.Describe(), shape: placementShape{bucket: p.Before.Bucket, start: p.Moving.Start, bits: p.Moving.PrefixBits, copies: 1}}
+	for _, row := range p.After.Entries {
+		if row.Start == p.Moving.Start && row.PrefixBits == p.Moving.PrefixBits {
+			move.locations = row.Locations
+			move.runtime = row.Runtime
+		}
+	}
+	if len(move.locations) != 1 || move.locations[0].Node != p.Target {
+		t.Fatal("missing target", p.Target)
+	}
+	c := s.controller
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	plan := &placementTargetMap{coordinator: s.scopes.node, targets: []placementTarget{move}}
+	intent := &generationIntent{base: s.currentSystem.Load(), current: s.placement.Load(), plan: plan}
+	if _, _, err := c.change(context.WithValue(ctx, generationIntentKey{}, intent), nil, nil); err != nil {
+		t.Fatal("publish target", err)
+	}
 }

@@ -44,6 +44,9 @@ func (s *Server) prepareExclusionImage(view *systemView, proposal controlProposa
 				continue
 			}
 			next, known := view.placement.lookup(client.ID(bucket), entry.Start)
+			if known && !reflect.DeepEqual(next, entry) && s.releasedForExclusion(proposal.Claim, view, client.ID(bucket), entry) {
+				continue
+			}
 			if !known || !reflect.DeepEqual(next, entry) && !replicaExclusionReplacement(proposal.Claim.Exclusion, entry, next) && !recoveryReplacement(s, view, proposal.Claim.Exclusion, client.ID(bucket), entry, next) {
 				return fail(409, "exclusion would replace an authoritative survivor range")
 			}
@@ -55,7 +58,7 @@ func (s *Server) prepareExclusionImage(view *systemView, proposal controlProposa
 				old, known := current.lookup(patch.Bucket, entry.Start)
 				if !known || !reflect.DeepEqual(old, entry) {
 					for _, location := range entry.Locations {
-						if location.Role == 0 && location.Node == l.node && !s.hasSealedExclusionRange(proposal.Claim, patch.Bucket, entry) && !recoveryHold(view, proposal.Claim.Exclusion, patch.Bucket, entry) && !replicaExclusionReplacement(proposal.Claim.Exclusion, old, entry) && !isRestoredEntry(view, proposal.Claim.Exclusion, patch.Bucket, entry) {
+						if location.Role == 0 && location.Node == l.node && !s.hasSealedExclusionRange(proposal.Claim, patch.Bucket, entry) && !s.releasedForExclusion(proposal.Claim, view, patch.Bucket, old) && !recoveryHold(view, proposal.Claim.Exclusion, patch.Bucket, entry) && !replicaExclusionReplacement(proposal.Claim.Exclusion, old, entry) && !isRestoredEntry(view, proposal.Claim.Exclusion, patch.Bucket, entry) {
 							return fail(409, "new survivor ownership lacks a sealed recovery snapshot")
 						}
 					}
@@ -74,6 +77,35 @@ func (s *Server) prepareExclusionImage(view *systemView, proposal controlProposa
 		}
 	}
 	return s.syncVolumes()
+}
+
+// A split can leave one child on OLD. Validate every child against
+// the recorded plan before allowing a LOST replacement for the other.
+func (s *Server) releasedForExclusion(claim controlClaim, view *systemView, bucket client.ID, before client.RangeEntry) bool {
+	r := s.scopes
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, t := range r.txns {
+		p := t.plan
+		if t.forcePromotion == nil || !equalControlClaim(*t.forcePromotion, claim) || p.Before.Bucket != bucket || !reflect.DeepEqual(p.Before.Entries[0], before) || !t.releasedToExcludedTarget(r.node, &claim) {
+			continue
+		}
+		for _, child := range p.After.Entries {
+			row, ok := view.placement.lookup(bucket, child.Start)
+			if !ok || child.Start != row.Start || child.PrefixBits != row.PrefixBits {
+				return false
+			}
+			if child.Start == p.Moving.Start {
+				if row.State != 5 && !(claim.Exclusion.RecoverOnly && row.State == 4) {
+					return false
+				}
+			} else if !reflect.DeepEqual(row, child) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
 }
 
 func (s *Server) hasSealedExclusionRange(claim controlClaim, bucket client.ID, entry client.RangeEntry) bool {

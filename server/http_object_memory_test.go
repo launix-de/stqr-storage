@@ -50,7 +50,7 @@ func httpObjectRequest(t *testing.T, s *Server, body []byte) *http.Request {
 	return r
 }
 func TestHTTPObjectMemoryBlockedConsumerAndCancellation(t *testing.T) {
-	s := testServer(t)
+	s := storageTestServer(t)
 	minimumHTTPMemory(t, s)
 	addTestVolume(t, s, "http-reply", "hdd", 16<<20)
 	b, _ := createProtocolBucket(t, s, "http-reply")
@@ -103,7 +103,7 @@ func TestHTTPObjectMemoryBlockedConsumerAndCancellation(t *testing.T) {
 	}
 }
 func TestHTTPObjectMemorySub8MiBDurableWrite(t *testing.T) {
-	s := testServer(t)
+	s := storageTestServer(t)
 	minimumHTTPMemory(t, s)
 	addTestVolume(t, s, "http-write", "hdd", 32<<20)
 	b, _ := createProtocolBucket(t, s, "http-write")
@@ -136,7 +136,7 @@ func TestHTTPObjectMemorySub8MiBDurableWrite(t *testing.T) {
 }
 
 func TestHTTPObjectMemoryCancellationReachesObjectAdmission(t *testing.T) {
-	s := testServer(t)
+	s := storageTestServer(t)
 	addTestVolume(t, s, "http-cancel", "hdd", 8<<20)
 	b, _ := createProtocolBucket(t, s, "http-cancel")
 	if err := s.openBucketFormat(context.Background(), b.ID().String(), "objects", quotaPrincipal(t, s)); err != nil {

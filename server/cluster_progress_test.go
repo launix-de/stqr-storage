@@ -208,20 +208,13 @@ func TestRangeCleanupReleasesPriorityBetweenPages(t *testing.T) {
 func TestNativeStatFSColdQuotaUsesPinnedCounters(t *testing.T) {
 	source, target := startAutomaticDaemonPair(t, false)
 	src := addReplicaDataVolume(t, source.node, "statfs-counters", "hdd", 16<<20)
-	addReplicaDataVolume(t, target.node, "statfs-peer", "hdd", 16<<20)
 	b, _ := createProtocolBucket(t, source.node, "statfs-counters")
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
+	addReplicaDataVolume(t, target.node, "statfs-peer", "hdd", 16<<20)
 	before, known := source.node.routingPatch(b.ID(), volume.ObjectID{})
-	if !known {
-		t.Fatal("missing placement")
-	}
-	p, err := planRangeMove(before, before.Entries[0], source.node.control.ledger.node, src.Identity().VolumeID, uint8(volume.HDD), 1<<20)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = source.node.scopes.move(ctx, p); err != nil {
-		t.Fatal(err)
+	if !known || before.Entries[0].Locations[0].Node != source.node.control.ledger.node || before.Entries[0].Locations[0].Volume != client.ID(src.Identity().VolumeID) {
+		t.Fatal("missing local placement", before)
 	}
 	const objects = 1024
 	h, err := src.Open(true)

@@ -3,6 +3,8 @@ package server
 
 import (
 	"context"
+	"encoding/json"
+
 	"github.com/launix-de/stqr-storage/client"
 )
 
@@ -53,7 +55,7 @@ func (r *rangeManager) prepareRAMRecovery(ctx context.Context, p rangePlan, t *r
 	r.mu.Lock()
 	sourceBoot := t.sourceBoot
 	sourceLive := sourceBoot == r.server.boot
-	fenced := t.fenced
+	closed := t.sourceClosed()
 	var decision *rangeCommit
 	if t.decision != nil {
 		copy := *t.decision
@@ -65,7 +67,7 @@ func (r *rangeManager) prepareRAMRecovery(ctx context.Context, p rangePlan, t *r
 	}
 	if !committed {
 		if state.ready {
-			if !fenced {
+			if !closed {
 				return true, errControlConflict
 			}
 			source, err := r.readyWithForce(p.id(), state.digest, true, forceScopeContext(ctx), state.logicalUsed, state.quotaUsed)
@@ -110,7 +112,7 @@ func (r *rangeManager) prepareRAMRecovery(ctx context.Context, p rangePlan, t *r
 	}
 	// The source's RAM process survived, and remains fenced. Rebuild the lost
 	// pre-COMMIT target from the BEFORE data, retaining its original READY proof.
-	digest, proof, err := r.resumeRAMHandoff(ctx, p, decision)
+	digest, proof, err := r.resumeRAMHandoff(ctx, p, decision, state.boot)
 	if err != nil {
 		return true, err
 	}
@@ -227,4 +229,58 @@ func (r *rangeManager) commitLostRAMWithForce(c rangeCommit, oldBoot, newBoot cl
 		return client.Proof{}, err
 	}
 	return proof, nil
+}
+
+// A redirected request may outrun delivery of READY or COMMIT. Finish those
+// exact steps from the durable release, after dropping all object guards.
+// Never promote volatile staging reconstructed by a different process.
+func (r *rangeManager) activateRAMCut(ctx context.Context, p rangePlan, wire []byte) error {
+	var cut keyCut
+	if json.Unmarshal(wire, &cut) != nil || cut.Boot != r.server.boot || cut.Through != p.lastKey() {
+		return fail(503, "RAM release belongs to another process")
+	}
+	end := rangeMessage(peerRangeSnapshotEnd, p.id())
+	end.U64(cut.Used)
+	end.U64(cut.Quota)
+	end.ID(cut.Boot)
+	raw, err := r.receiveKeyHandoff(client.Message{Opcode: peerRangeSnapshotEnd, Body: end.B}, p.Source, nil)
+	if err != nil {
+		return err
+	}
+	e := rangeMessage(peerRangeState, p.id())
+	e.B[0] = 5
+	response, err := r.call(ctx, p.Source, peerRangeState, append(e.B, raw...))
+	if err != nil {
+		return err
+	}
+	decision, err := decodeRangeCommit(response)
+	if err != nil || decision.ID != p.id() {
+		return client.ErrProtocol
+	}
+	_, err = r.commit(decision)
+	return err
+}
+
+func (r *rangeManager) commitRAMCut(id [32]byte, actor, boot client.ID, wire []byte) ([]byte, error) {
+	target, err := client.DecodeProof(wire)
+	if err != nil || target.Node != actor {
+		return nil, client.ErrProtocol
+	}
+	r.mu.Lock()
+	t := r.txns[id]
+	if t == nil || !t.plan.ram() || t.plan.Source != r.node || t.plan.Target != actor || !t.released() || t.cut.Boot != boot || t.aborted || t.forceRetired {
+		r.mu.Unlock()
+		return nil, errControlConflict
+	}
+	cut := t.cut
+	r.mu.Unlock()
+	source, err := r.readyWithForce(id, id, true, nil, cut.Used, cut.Quota)
+	if err != nil {
+		return nil, err
+	}
+	c := rangeCommit{ID: id, Digest: id, Source: source, Target: target, LogicalUsed: cut.Used, QuotaUsed: cut.Quota}
+	if _, err = r.commit(c); err != nil {
+		return nil, err
+	}
+	return c.marshal()
 }

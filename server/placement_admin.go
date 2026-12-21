@@ -335,7 +335,7 @@ func (s *Server) executePlacementAdmin(m client.Message, p principal) ([]byte, i
 			}
 		} else {
 			g := object.Groups[index]
-			if g.Revision != expected || g.Desired != nil {
+			if g.Revision != expected {
 				return nil, 0, ErrBucketConflict
 			}
 			if g.Revision == ^uint64(0) || g.Effective.Version == ^uint64(0) {
@@ -358,7 +358,32 @@ func (s *Server) executePlacementAdmin(m client.Message, p principal) ([]byte, i
 			g := object.Groups[index]
 			g.Revision++
 			g.Name = name
-			if !reflect.DeepEqual(mask.Nodes, g.Effective.Nodes) || mask.NodeSelection != g.Effective.NodeSelection || !reflect.DeepEqual(mask.Storage, g.Effective.Storage) || !reflect.DeepEqual(mask.FailureDomains, g.Effective.FailureDomains) {
+			mask.Version = g.Effective.Version
+			changed := !reflect.DeepEqual(mask, g.Effective)
+			if g.Desired != nil {
+				// An infeasible goal has no NEXT. Cancel only that proposal,
+				// retaining the effective version and the entire current map.
+				if changed || s.draftSource == nil {
+					return nil, 0, ErrBucketConflict
+				}
+				view := s.draftSource.currentSystem.Load()
+				var changes []BucketDescription
+				for _, b := range s.bucketSnapshots() {
+					if b.DeletionComplete || b.Policy.PlacementGroup != g.ID {
+						continue
+					}
+					if b.DesiredPolicy == nil || b.DesiredPolicy.PlacementGroup != g.ID || b.DesiredPolicy.PlacementMaskVersion != g.Desired.Version || len(view.next.bucketEntries(client.ID(newVolumeID(b.ID)))) != 0 {
+						return nil, 0, ErrBucketConflict
+					}
+					b.DesiredPolicy = nil
+					changes = append(changes, b)
+				}
+				if err := s.buckets.saveBatch(changes); err != nil {
+					return nil, 0, err
+				}
+				g.Desired = nil
+			} else if changed {
+				mask.Version++
 				g.Desired = &mask
 				for _, description := range s.bucketSnapshots() {
 					if description.DeletionComplete || description.Policy.PlacementGroup != g.ID {

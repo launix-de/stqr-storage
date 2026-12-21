@@ -4,6 +4,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"net"
 	"path/filepath"
 	"slices"
@@ -88,6 +89,25 @@ func (c *clusterController) initialCheckpoint() error {
 	}
 	if base.Membership.Epoch == 0 || base.Sequence != 0 {
 		return nil
+	}
+	// A discovery-only node has a catalog but no previous assignment.
+	// Use the ledger's initial membership as the solver's empty baseline.
+	s := c.server
+	if s.currentSystem.Load() == nil && len(s.bucketSnapshots()) > 1 {
+		empty, err := buildPlacement(nil)
+		if err != nil {
+			return err
+		}
+		idx, err := s.accountIndex()
+		if err != nil {
+			return err
+		}
+		accounts, err := json.Marshal(idx.image)
+		if err != nil {
+			return err
+		}
+		s.placement.Store(empty)
+		s.currentSystem.Store(&systemView{accounts: accounts, manifest: systemManifest{Membership: base.Membership, Generation: base.Generation, Revision: base.MapRevision}, groupImage: s.placementGroups.Load(), placement: empty})
 	}
 	_, _, err := c.change(c.server.ctx, nil, nil)
 	return err
@@ -398,7 +418,7 @@ func (c *clusterController) finishReservedChange(ctx context.Context, claim cont
 				return nil, 0, err
 			}
 		}
-		if err := c.solveRecoveryPlacement(ctx, patches, descriptions, claim, origins); err != nil {
+		if err := c.solveRecoveryPlacement(ctx, patches, descriptions, claim, origins, recovered); err != nil {
 			return nil, 0, err
 		}
 	}
@@ -441,6 +461,9 @@ func (c *clusterController) finishReservedChange(ctx context.Context, claim cont
 		err = c.attachNext(bundle, patches, policies, intent, descriptions)
 	}
 	if err != nil {
+		return nil, 0, err
+	}
+	if err := c.attachScopeGenerations(bundle, descriptions); err != nil {
 		return nil, 0, err
 	}
 	allocations, err := c.plannedQuotaAllocations(ctx, claim, bundle)

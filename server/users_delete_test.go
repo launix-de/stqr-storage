@@ -97,7 +97,7 @@ func TestUserDeleteExclusiveBuckets(t *testing.T) {
 }
 
 func TestUserDeleteBucketsDraftIsAtomicAndRejectsMaintenance(t *testing.T) {
-	s := testServer(t)
+	s := storageTestServer(t)
 	addTestVolume(t, s, "data", "hdd", 4<<20)
 	create, user := createUserMessage("draft-owner", "secret")
 	if _, status := s.dispatchAs(create, nil, userPrincipal(t, s)); status != 201 {

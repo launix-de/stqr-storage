@@ -14,7 +14,7 @@ import (
 )
 
 func TestBucketFsckOfflineSweep(t *testing.T) {
-	s := testServer(t)
+	s := storageTestServer(t)
 	addTestVolume(t, s, "fsck-data", "hdd", 16<<20)
 	b, _ := createProtocolBucket(t, s, "fsck")
 	host := httptest.NewServer(s.Handler())
@@ -209,7 +209,7 @@ func (s fsckCrashOnRootLock) CAS(ctx context.Context, id client.ObjectID, offset
 }
 
 func TestBucketFsckRecoversInterruptedRmdir(t *testing.T) {
-	s := testServer(t)
+	s := storageTestServer(t)
 	addTestVolume(t, s, "recovery", "hdd", 8<<20)
 	b, _ := createProtocolBucket(t, s, "recovery")
 	host := httptest.NewServer(s.Handler())

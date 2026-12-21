@@ -136,6 +136,7 @@ func TestS3MultipartCompletionRecoversConditionalShrinkAfterMigration(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
+	publishDaemonMove(t, ctx, source.node, plan)
 	if err = source.node.scopes.move(ctx, plan); err != nil {
 		t.Fatal(err)
 	}

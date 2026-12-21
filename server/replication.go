@@ -681,7 +681,7 @@ func (s *Server) publishReplicaLocal(m client.Message, header replicaHeader, act
 			if record.Binding != header.Binding {
 				return nil, volume.ErrPrecondition
 			}
-			return s.replicaMark(h, localOptions.Accepted)
+			return s.replicaMark(header.Request.Key.Bucket, v, h, localOptions.Accepted)
 		}
 		if err = h.DecideReplicaWithOptions(header.Request.ID, header.Binding, localOptions); err != nil {
 			return nil, err
@@ -696,7 +696,7 @@ func (s *Server) publishReplicaLocal(m client.Message, header replicaHeader, act
 		if err != nil {
 			return nil, err
 		}
-		return s.replicaMark(h, localOptions.Accepted)
+		return s.replicaMark(header.Request.Key.Bucket, v, h, localOptions.Accepted)
 	case peerReplicaCommitted:
 		record, ok, err := h.ReplicaStatus(header.Request.ID)
 		if err != nil {

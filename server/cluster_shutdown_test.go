@@ -156,7 +156,7 @@ func TestDaemonClusterShutdownWaitsForEveryReadyAfterCrash(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !source.node.clusterPaused() {
+	if !source.node.controlBusy(client.ID(bucket.ID()), source.node.controlClaimWrites) {
 		t.Fatal("restart forgot PREPARE mutation fence")
 	}
 	if _, err := b.Put(ctx, userPrincipal(t, source.node), oid, []byte("must fail"), volume.Options{RequestID: volume.ID(client.NewRequestID())}); statusOf(err) != 503 {

@@ -716,7 +716,7 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 		}
 	}
 	if !p.cowInternal {
-		opt.Generation = d.COWGeneration
+		opt.Generation = s.logicalGeneration(d)
 		if cowLinked {
 			g, e := s.cowTopology()
 			if e != nil {
@@ -1236,7 +1236,7 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 	case 0x0105:
 		result.Info, err = h.Trunc(key, length, opt)
 	case 0x0106:
-		if !p.cowInternal && len(d.ClonePeers) == 0 && !b.lostRange(id) {
+		if !p.cowInternal && len(d.ClonePeers) == 0 && !b.lostRange(id) && !s.retainHandoffDelete(b.ID(), id) {
 			err = h.DeleteUnshared(key, opt)
 		} else {
 			err = h.Delete(key, opt)

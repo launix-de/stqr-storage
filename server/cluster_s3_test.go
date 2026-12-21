@@ -240,8 +240,8 @@ func TestNodeDrainLetsActiveFrontendFinishBeforeMembershipLeave(t *testing.T) {
 func TestDaemonS3MultipartCopyAndExpiryAfterMigration(t *testing.T) {
 	source, target := startAutomaticDaemonPair(t, false)
 	addTestVolume(t, source.node, "data", "hdd", 16<<20)
-	remote := addTestVolume(t, target.node, "data", "hdd", 16<<20)
 	bucket, _ := createProtocolBucket(t, source.node, "fop-files")
+	remote := addTestVolume(t, target.node, "data", "hdd", 16<<20)
 	user := bucketProtocolUser(t, source.node)
 	uid, _ := parseID(user.ID)
 	e := client.Encoder{}
@@ -270,6 +270,7 @@ func TestDaemonS3MultipartCopyAndExpiryAfterMigration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	publishDaemonMove(t, ctx, source.node, plan)
 	if err = source.node.scopes.move(ctx, plan); err != nil {
 		t.Fatal(err)
 	}

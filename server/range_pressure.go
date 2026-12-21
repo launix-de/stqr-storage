@@ -31,6 +31,31 @@ func (r *rangeManager) requestSpace(bucket volume.ID, object volume.ObjectID, ne
 	if len(failed) > 0 && failed[0] != (volume.ID{}) {
 		disk = failed[0]
 	}
+	// An indivisible write larger than every disk cannot be helped by
+	// relocation. Reject it before queuing work, without choosing an owner.
+	s := r.server
+	s.mu.RLock()
+	possible := false
+	for _, v := range s.volumes {
+		if !v.config.System && v.config.SizeBytes > 0 && uint64(v.config.SizeBytes) >= needed {
+			possible = true
+			break
+		}
+	}
+	s.mu.RUnlock()
+	if !possible {
+		s.peerStatsMu.RLock()
+		for _, peer := range s.peerStats {
+			if peer.online && peer.snapshot != nil && slices.ContainsFunc(peer.snapshot.Volumes, func(v client.VolumeStats) bool { return v.CapacityPhysical >= needed }) {
+				possible = true
+				break
+			}
+		}
+		s.peerStatsMu.RUnlock()
+		if !possible {
+			return false
+		}
+	}
 	return r.queuePressure(rangePressure{bucket: bucket, object: object, needed: needed, failed: disk, epoch: row.OwnerEpoch})
 }
 

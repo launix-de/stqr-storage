@@ -39,7 +39,7 @@ func prefixReadGrant(t *testing.T, s *Server, b *Bucket, p principal, rights Buc
 	}
 }
 func TestPrefixCOWReadableSourceQuotaAndReplay(t *testing.T) {
-	s := testServer(t)
+	s := storageTestServer(t)
 	addTestVolume(t, s, "prefix-cow", "hdd", 32<<20)
 	alice := prefixTestUser(t, s, "alice", 10)
 	bob := prefixTestUser(t, s, "bob", -1)
@@ -96,7 +96,7 @@ func TestPrefixCOWReadableSourceQuotaAndReplay(t *testing.T) {
 }
 
 func TestPrefixCOWAuthorizationBoundaries(t *testing.T) {
-	s := testServer(t)
+	s := storageTestServer(t)
 	addTestVolume(t, s, "prefix-cow-auth", "hdd", 32<<20)
 	alice := prefixTestUser(t, s, "alice", -1)
 	bob := prefixTestUser(t, s, "bob", -1)
@@ -241,7 +241,7 @@ func TestPrefixCOWSDKAndForwardedCluster(t *testing.T) {
 }
 
 func TestPrefixCOWSDKStandalone(t *testing.T) {
-	s := testServer(t)
+	s := storageTestServer(t)
 	addTestVolume(t, s, "prefix-cow-sdk", "hdd", 16<<20)
 	p := prefixTestUser(t, s, "sdk", -1)
 	source, _ := createProtocolBucket(t, s, "base")

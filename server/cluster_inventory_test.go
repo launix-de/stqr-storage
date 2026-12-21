@@ -15,8 +15,8 @@ import (
 func TestDaemonInventoryMergesTombstonesAndWaitsOnlyForOwners(t *testing.T) {
 	source, target := startAutomaticDaemonPair(t, false)
 	addTestVolume(t, source.node, "data", "hdd", 4<<20)
-	addTestVolume(t, target.node, "data", "hdd", 4<<20)
 	bucket, _ := createProtocolBucket(t, source.node, "inventory")
+	addTestVolume(t, target.node, "data", "hdd", 4<<20)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	admin := source.node.cfg.Auth.BootstrapAdmin
@@ -69,6 +69,7 @@ func TestDaemonInventoryMergesTombstonesAndWaitsOnlyForOwners(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	publishDaemonMove(t, ctx, source.node, plan)
 	if err := source.node.scopes.move(ctx, plan); err != nil {
 		t.Fatal(err)
 	}

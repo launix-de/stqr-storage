@@ -120,7 +120,7 @@ func overlayCountingProxy(t *testing.T, backend string) (*httptest.Server, *over
 }
 
 func TestOverlayCacheWireChurn(t *testing.T) {
-	s := testServer(t)
+	s := storageTestServer(t)
 	addTestVolume(t, s, "data", "hdd", 32<<20)
 	lowerBucket, _ := createProtocolBucket(t, s, "wire-lower")
 	upperBucket, _ := createProtocolBucket(t, s, "wire-upper")

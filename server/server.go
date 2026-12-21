@@ -362,14 +362,15 @@ func Open(opts Options) (s *Server, err error) {
 		if e = s.initQuota(dataDir); e != nil {
 			return s, fmt.Errorf("initQuota: %w", e)
 		}
+		if e = s.initRanges(dataDir); e != nil {
+			return s, fmt.Errorf("initRanges: %w", e)
+		}
 		if s.storageAllAccountingReady() {
 			if e = s.controller.initialCheckpoint(); e != nil {
 				return s, fmt.Errorf("initialCheckpoint: %w", e)
 			}
 		}
-		if e = s.initRanges(dataDir); e != nil {
-			return s, fmt.Errorf("initRanges: %w", e)
-		}
+
 	}
 	if e = s.restoreQuotaProtection(); e != nil {
 		return s, fmt.Errorf("restoreQuotaProtection: %w", e)

@@ -591,7 +591,7 @@ func (f *kernelWritebackFault) proxy(w http.ResponseWriter, r *http.Request, ups
 }
 
 func TestKernelWritebackFaultKeepsAuthenticatedSession(t *testing.T) {
-	s := testServer(t)
+	s := storageTestServer(t)
 	addTestVolume(t, s, "writeback-fault", "hdd", 8<<20)
 	b, _ := createProtocolBucket(t, s, "writeback-fault")
 	upstream := httptest.NewServer(s.Handler())

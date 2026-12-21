@@ -59,7 +59,7 @@ func (s *Server) recordAccepted(bucket volume.ID, v *volume.Volume, generation u
 	defer d.mu.Unlock()
 	b := d.bucket(bucket)
 	b.sequence++
-	b.volumes[v] = generation
+	b.volumes[v] = max(b.volumes[v], generation)
 }
 func (d *durabilityState) bucket(bucket volume.ID) *bucketDurability {
 	if d.buckets == nil {

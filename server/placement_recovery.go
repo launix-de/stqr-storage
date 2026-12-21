@@ -12,7 +12,7 @@ import (
 
 // Recovery restricts the solver to proven copies. HOLD and LOST need a
 // custodian, never a claim that the original bytes survived.
-func (c *clusterController) solveRecoveryPlacement(ctx context.Context, patches []client.MapPatch, ds []BucketDescription, claim controlClaim, origins []volumeRecoveryOrigin) error {
+func (c *clusterController) solveRecoveryPlacement(ctx context.Context, patches []client.MapPatch, ds []BucketDescription, claim controlClaim, origins []volumeRecoveryOrigin, recovered []forceRecoveredRange) error {
 	s, x := c.server, claim.Exclusion
 	if !validExclusionClaim(claim) || claim.Round.Initiator != s.control.ledger.node {
 		return errControlConflict
@@ -72,7 +72,9 @@ func (c *clusterController) solveRecoveryPlacement(ctx context.Context, patches 
 					continue
 				}
 				before, ok := s.routingPatch(volume.ID(patch.Bucket), volume.ObjectID(row.Start))
-				if !ok || !reflect.DeepEqual(row, before.Entries[0]) {
+				if !ok || !reflect.DeepEqual(row, before.Entries[0]) && !slices.ContainsFunc(recovered, func(rr forceRecoveredRange) bool {
+					return rr.Plan.Before.Bucket == patch.Bucket && reflect.DeepEqual(rr.Plan.Before.Entries[0], before.Entries[0]) && slices.ContainsFunc(rr.Plan.After.Entries, func(e client.RangeEntry) bool { return reflect.DeepEqual(e, row) })
+				}) {
 					return errControlConflict
 				}
 				candidates = survivingCopies(row, x)

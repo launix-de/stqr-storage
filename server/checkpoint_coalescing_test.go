@@ -100,12 +100,7 @@ func TestCowSyncOnlyFencesSourceBucketAcceptedWrites(t *testing.T) {
 	for i, v := range stores {
 		before[i] = v.IOStats().SyncOps
 	}
-	syncSource := func() error {
-		d := client.Decoder{}
-		_, err := s.cowPeerMutation(context.Background(), client.Message{Opcode: peerCowSync}, source.ID(), volume.ObjectID{}, &d)
-		return err
-	}
-	if err := syncSource(); err != nil {
+	if err := s.checkpointCloneSource(source.ID()); err != nil {
 		t.Fatal(err)
 	}
 	for i, v := range stores {
@@ -114,7 +109,7 @@ func TestCowSyncOnlyFencesSourceBucketAcceptedWrites(t *testing.T) {
 		}
 	}
 	publishCheckpointServerCut(t, s, source, stores)
-	if err := syncSource(); err != nil {
+	if err := s.checkpointCloneSource(source.ID()); err != nil {
 		t.Fatal(err)
 	}
 	for i, v := range stores {

@@ -6,7 +6,7 @@
 #define SQ_CHANNEL_LIMIT 32
 #define SQ_PREFIX_LIMIT 32
 #define SQ_FENCE_LIMIT (SQ_CHANNEL_LIMIT * (SQ_PREFIX_LIMIT + 1))
-struct buf { stqr_u8 *p; size_t n, cap, pos; int err; };
+struct buf { stqr_u8 *p; size_t n, cap, pos; int err, lookup; };
 /* Partial frames belong to a socket incarnation, never mutable active owner. */
 struct sq_receive {
     struct buf message;
@@ -986,9 +986,9 @@ static void async_fail(stqr_client *, struct sq_channel *, int);
 /* An opaque process identity is not an accepted/durable mark. It is usable
  * for reconciliation only after HELLO also negotiated the capability and
  * bound NodeID/ClusterID. Missing metadata is cleared on every reconnect. */
-static int redirect_patch(stqr_client *c,const stqr_u8 *raw,size_t size,int status,unsigned op) {
-    int err=map_patch(c,raw,size,status,NULL);
-    if(err || status!=301)return err;
+static int redirect_patch(stqr_client *c,const stqr_u8 *raw,size_t size,int status,unsigned op,const stqr_u8 *next) {
+    int err=map_patch(c,raw,size,status,next);
+    if(err || status==302)return err;
     struct sq_route *best=route_for(c,c->query);
     if(!best)return -EPROTO;
     int read_op=op==0x100 || op==0x101 || op==0x107;
@@ -1060,7 +1060,7 @@ static int reply_active(stqr_client *c, unsigned op, stqr_id id, struct buf *res
               for (j = 0; j < i; j++) if (tags[j] == tags[i]) headers.err = -EPROTO;
               { const stqr_u8 *value = readblob(&headers, &n);
                 if (tags[i] == 2 && (c->status == 301 || c->status == 302) && !headers.err) {
-                    int decoded = redirect_patch(c,value,n,c->status,op);
+                    int decoded = redirect_patch(c,value,n,c->status,op,NULL);
                     if (decoded) headers.err = decoded;
                 }
                 if (tags[i] == 51 && op == 1 && !headers.err) {
@@ -1439,7 +1439,7 @@ static void sq_append_attempt_forget(stqr_client *c,stqr_id request_id){
     }
 }
 static void reference_mode(stqr_client *c, struct buf *b, stqr_object_id id,int connect,int read_op) {
-    struct sq_route *best;int queried=0;
+    struct sq_route *best;
     if(c->encrypted){
         stqr_object_id wire;
         if(!c->encryption_ready){b->err=-EACCES;return;}
@@ -1447,17 +1447,18 @@ static void reference_mode(stqr_client *c, struct buf *b, stqr_object_id id,int 
         if(b->err)return;
         id=wire;
     }
-lookup:
     best=route_for(c,id);
-    if(!best && connect && !c->nonblocking_owners && (c->capabilities&8)){
-        if(queried){b->err=-EPROTO;return;}
-        queried=1;
-        struct buf query={0},result={0};
-        put(&query,c->bucket.bytes,16);put(&query,id.bytes,32);
-        b->err=request(c,0x10b,&query,(stqr_id){{0}},0,&result,NULL);
-        drop(&query);drop(&result);
-        if(b->err)return;
-        goto lookup;
+    if(!best && connect && (c->capabilities&8)){
+        if(c->nonblocking_owners)b->lookup=1;
+        else {
+            struct buf query={0},result={0};
+            put(&query,c->bucket.bytes,16);put(&query,id.bytes,32);
+            b->err=request(c,0x10b,&query,(stqr_id){{0}},0,&result,NULL);
+            drop(&query);drop(&result);
+            if(b->err)return;
+            best=route_for(c,id);
+            if(!best){b->err=-EPROTO;return;}
+        }
     }
     if(best) {int err=select_endpoint_mode(c,read_op&&best->next_owner?best->next_owner:best->endpoint,connect&&!c->nonblocking_owners);if(err){b->err=err;return;}}
     if(connect&&c->nonblocking_owners&&!c->socket){stqr_current_owner(c,&c->failed_owner);b->err=-ENOTCONN;return;}

@@ -11,7 +11,7 @@ import (
 )
 
 func TestBucketUsageCountsCommitsWithoutRepeatedIndexScans(t *testing.T) {
-	s := testServer(t)
+	s := storageTestServer(t)
 	op := addTestVolume(t, s, "usage", "hdd", 4<<20)
 	b, _ := createProtocolBucket(t, s, "usage")
 	p := userPrincipal(t, s)
@@ -86,7 +86,7 @@ func TestBucketUsageCountsCommitsWithoutRepeatedIndexScans(t *testing.T) {
 }
 
 func TestBucketUsageConcurrentMeasurementsAndAppends(t *testing.T) {
-	s := testServer(t)
+	s := storageTestServer(t)
 	addTestVolume(t, s, "usage", "hdd", 4<<20)
 	b, _ := createProtocolBucket(t, s, "usage-concurrent")
 	p := userPrincipal(t, s)
@@ -110,6 +110,10 @@ func TestBucketUsageConcurrentMeasurementsAndAppends(t *testing.T) {
 		defer wg.Done()
 		for i := 0; i < 100; i++ {
 			if _, err := b.logicalUsage(); err != nil {
+				if wait, ok := err.(*usageAdmissionWait); ok && wait.wait(ctx) == nil {
+					i--
+					continue
+				}
 				errors <- err
 				return
 			}

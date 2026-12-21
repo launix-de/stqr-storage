@@ -14,7 +14,7 @@ import (
 	"github.com/launix-de/stqr-storage/volume"
 )
 
-func centralPGRequest(t *testing.T, s *Server, id volume.ID, revision uint64, mask PlacementMask) client.Message {
+func tryCentralPGRequest(t *testing.T, s *Server, id volume.ID, revision uint64, mask PlacementMask) (client.Message, int, client.Message) {
 	t.Helper()
 	raw, err := json.Marshal(mask)
 	if err != nil {
@@ -26,7 +26,11 @@ func centralPGRequest(t *testing.T, s *Server, id volume.ID, revision uint64, ma
 	e.U64(revision)
 	e.Text("Hosting DB")
 	e.Blob(raw)
-	m, status, reply := adminBucketMessage(t, s, placementGroupSet, e.B)
+	return adminBucketMessage(t, s, placementGroupSet, e.B)
+}
+func centralPGRequest(t *testing.T, s *Server, id volume.ID, revision uint64, mask PlacementMask) client.Message {
+	t.Helper()
+	m, status, reply := tryCentralPGRequest(t, s, id, revision, mask)
 	if status != 200 && status != 201 && status != 202 {
 		t.Fatalf("PG request status %d: %v", status, reply)
 	}

@@ -19,7 +19,7 @@ func TestTicket32JavaScriptNativeCASReuse(t *testing.T) {
 	if err != nil {
 		t.Skip("Node.js required for JavaScript/native interoperability")
 	}
-	s := testServer(t)
+	s := storageTestServer(t)
 	addTestVolume(t, s, "js-reuse", "hdd", 4<<20)
 	b, _ := createProtocolBucket(t, s, "js-reuse")
 	host := httptest.NewServer(s.Handler())

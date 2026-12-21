@@ -23,7 +23,13 @@ func TestPGRebuildHistoryOutOfOrder(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			s := &Server{}
-			s.currentSystem.Store(&systemView{patches: []client.MapPatch{parent.Before}})
+			patches := []client.MapPatch{parent.Before}
+			image, err := buildPlacement(patches)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.currentSystem.Store(&systemView{patches: patches, placement: image})
+			s.placement.Store(image)
 			r := &rangeManager{server: s, node: client.ID{9}, txns: map[[32]byte]*rangeTxn{}}
 			for _, p := range []rangePlan{parent, child} {
 				c := &rangeCommit{ID: p.id(), Digest: [32]byte{1}, Source: client.Proof{Node: p.Source, RecordSequence: 1, Digest: [32]byte{2}}, Target: client.Proof{Node: p.Target, RecordSequence: 2, Digest: [32]byte{3}}}

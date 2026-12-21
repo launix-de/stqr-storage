@@ -13,7 +13,7 @@ const peerReplicaSync uint16 = 0x10a5
 
 type replicaDisk struct{ node, boot, disk client.ID }
 
-func (s *Server) replicaMark(h *volume.Handle, accepted bool) ([]byte, error) {
+func (s *Server) replicaMark(bucket volume.ID, v *volume.Volume, h *volume.Handle, accepted bool) ([]byte, error) {
 	if !accepted {
 		return nil, nil
 	}
@@ -21,6 +21,9 @@ func (s *Server) replicaMark(h *volume.Handle, accepted bool) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	// This node may be asked to retire a COW dependency independently
+	// of the primary's client Sync. Include this copy in the local cut.
+	s.recordAccepted(bucket, v, g)
 	return (client.CommitMark{Boot: s.boot, Sequence: g}).MarshalBinary(), nil
 }
 

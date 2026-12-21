@@ -71,7 +71,7 @@ type rangeEvent struct {
 	TargetDone        client.Proof
 }
 type rangeTxn struct {
-	ramChanges                                                    ramChanges
+	ramChanges                                                    handoffChanges
 	deleting                                                      sync.WaitGroup
 	copying                                                       *keyCut
 	priority                                                      map[volume.ObjectID]struct{}
@@ -81,8 +81,7 @@ type rangeTxn struct {
 	directDelete                                                  bool
 	cut                                                           *keyCut
 	checkCut                                                      bool
-	activated                                                     chan struct{} // lazy COMMIT notification for foreground requests
-	usageApplied                                                  bool          // RAM-only: this causal decision has reached the published usage cut.
+	usageApplied                                                  bool // RAM-only: this causal decision has reached the published usage cut.
 	sourceBoot, targetBoot                                        client.ID
 	logicalUsed, pendingUsed                                      uint64
 	quotaUsed, pendingQuota                                       uint64
@@ -289,11 +288,14 @@ func (r *rangeManager) replay(record controlRecord) error {
 		t.forceRetired = true
 		t.remaining = 0
 	case rangeForceRetired:
-		if event.Exclusion == nil || !validExclusionClaim(*event.Exclusion) || !hasControlNode(event.Exclusion.Required, r.node) || t.decision == nil || t.forceRetired || !hasControlNode(event.Exclusion.Exclusion.Nodes, t.plan.Source) && !hasControlNode(event.Exclusion.Exclusion.Nodes, t.plan.Target) {
+		if event.Exclusion == nil || !validExclusionClaim(*event.Exclusion) || !hasControlNode(event.Exclusion.Required, r.node) || t.decision == nil && !t.releasedToExcludedTarget(r.node, event.Exclusion) || t.forceRetired || !hasControlNode(event.Exclusion.Exclusion.Nodes, t.plan.Source) && !hasControlNode(event.Exclusion.Exclusion.Nodes, t.plan.Target) {
 			return volume.ErrCorrupt
 		}
 		t.forceRetired = true
 		t.remaining = 0
+		if t.decision == nil {
+			t.forcePromotion = event.Exclusion
+		}
 	case rangeForceCancelled:
 		if t.cut != nil || event.Exclusion == nil || !validExclusionClaim(*event.Exclusion) || !hasControlNode(event.Exclusion.Required, r.node) || t.decision != nil || t.aborted {
 			return volume.ErrCorrupt
@@ -706,14 +708,6 @@ func (r *rangeManager) commitWithForce(c rangeCommit, force *controlClaim) (clie
 	for {
 		proof, err := r.commitAuthorityAttempt(c, force)
 		if err == nil {
-			// Journal replay precedes placement publication and its durable
-			// authority checkpoint. Only wake clients after both complete.
-			r.mu.Lock()
-			if t := r.txns[c.ID]; t != nil && t.activated != nil {
-				close(t.activated)
-				t.activated = nil
-			}
-			r.mu.Unlock()
 			return proof, nil
 		}
 		var wait *authorityWait
@@ -927,6 +921,9 @@ func (w *rangeSnapshotWait) wait(ctx context.Context) error {
 			return &objectRedirect{patch: p.Before, temporary: true}
 		}
 		if w.probe != nil {
+			if p.ram() {
+				return w.manager.activateRAMCut(ctx, p, body)
+			}
 			return w.manager.receiveCut(id, p.Source, body)
 		}
 		c, err := decodeRangeCommit(body)
@@ -986,6 +983,10 @@ func (r *rangeManager) guardSnapshot(bucket volume.ID, object volume.ObjectID) (
 		return nil, &rangeSnapshotWait{manager: r}
 	}
 	defer r.mu.Unlock()
+	return r.guardSnapshotLocked(bucket, object)
+}
+
+func (r *rangeManager) guardSnapshotLocked(bucket volume.ID, object volume.ObjectID) (func(), error) {
 	var held []*rangeTxn
 	release := func() {
 		for _, t := range held {
@@ -1006,7 +1007,7 @@ func (r *rangeManager) guardSnapshot(bucket volume.ID, object volume.ObjectID) (
 			return nil, err
 		}
 		if t.plan.Source == r.node && t.cut.owns(object) {
-			if t.plan.ReplicaRelocate || t.plan.ReplicaAdd || t.plan.Target == r.node {
+			if t.plan.ReplicaRelocate || t.plan.ReplicaAdd || t.plan.ReplicaRemove || t.plan.Target == r.node {
 				continue
 			}
 			release()
@@ -1038,29 +1039,26 @@ func (r *rangeManager) tryIncoming(bucket volume.ID, object volume.ObjectID) (bo
 			return false, err
 		}
 	}
+	// A retiring follower can miss writes immediately after OLD publishes
+	// its cut, including when that notification is delayed.
+	if t != nil && t.plan.ReplicaRemove {
+		return true, nil
+	}
 	if t != nil && t.cut.owns(object) {
 		return false, nil
 	}
-	if t != nil && t.checkCut && t.targetReady.RecordSequence == 0 {
+	if t != nil && ((t.checkCut || t.plan.ReplicaPromote) && t.targetReady.RecordSequence == 0 || t.plan.ram() && t.targetReady.RecordSequence != 0) {
 		return false, &rangeSnapshotWait{manager: r, incoming: t, probe: &object}
 	}
 	if t != nil && t.targetReady.RecordSequence != 0 {
-		if !t.plan.ram() {
-			return false, &rangeSnapshotWait{manager: r, incoming: t}
-		}
-		// The source may already have redirected this very request here.
-		// Recheck after COMMIT instead of bouncing it to the old owner.
-		if t.activated == nil {
-			t.activated = make(chan struct{})
-		}
-		return false, &rangeSnapshotWait{activation: t.activated}
+		return false, &rangeSnapshotWait{manager: r, incoming: t}
 	}
 	return t != nil, nil
 }
 
 func (r *rangeManager) incomingLocked(bucket volume.ID, object volume.ObjectID) *rangeTxn {
 	for _, t := range r.activeBucketLocked(bucket) {
-		if !t.plan.ReplicaRemove && !t.plan.ReplicaPromote && !t.plan.ReplicaRelocate && r.active(t) && t.plan.Target == r.node && t.plan.Source != r.node && t.decision == nil && volume.ID(t.plan.Before.Bucket) == bucket && t.plan.contains(object) {
+		if !t.plan.ReplicaRelocate && r.active(t) && t.plan.Target == r.node && t.plan.Source != r.node && t.decision == nil && volume.ID(t.plan.Before.Bucket) == bucket && t.plan.contains(object) {
 			return t
 		}
 	}

@@ -17,6 +17,7 @@ type forceScopeReport struct {
 	Cancellation *client.Proof `json:",omitempty"`
 	Plan         []byte
 	SourceLive   bool
+	Released     bool
 	Ready        bool
 	Decision     *rangeCommit
 	Promoted     bool
@@ -61,6 +62,7 @@ func (s *Server) receiveForceScopes(body []byte, actor client.ID) ([]byte, error
 			}
 			report := forceScopeReport{Plan: mustRangeWire(t.plan), SourceLive: t.plan.Source == r.node && (!t.plan.ram() || t.sourceBoot == s.boot), Ready: t.targetReady.RecordSequence != 0 && (!t.plan.ram() || t.targetBoot == s.boot)}
 			report.Promoted = pendingPromotion
+			report.Released = t.released() || pendingPromotion && t.plan.Source == r.node
 			if cancelled {
 				proof := t.cancellationProof
 				report.Cancellation = &proof
@@ -252,6 +254,20 @@ func (c *clusterController) reconcileExcludedScopes(ctx context.Context, claim c
 			if !ok {
 				return nil, errControlConflict
 			}
+			if source.Released && !hasControlNode(claim.Required, p.Target) {
+				// OLD has already relinquished authority. The missing NEW may
+				// have acknowledged writes even without a range COMMIT.
+				e := client.Encoder{}
+				e.U16(1)
+				e.Blob(wire)
+				e.U8(2)
+				e.Blob(mustRangeWire(p))
+				if _, err := transport.call(ctx, p.Source, peerForceScopes, e.B); err != nil {
+					return nil, err
+				}
+				recovered = append(recovered, forceRecoveredRange{Plan: p})
+				continue
+			}
 			if !source.SourceLive {
 				if target, known := pair.reports[p.Target]; known && target.Ready {
 					e := client.Encoder{}
@@ -299,6 +315,10 @@ func (c *clusterController) reconcileExcludedScopes(ctx context.Context, claim c
 	return recovered, nil
 }
 
+func (t *rangeTxn) releasedToExcludedTarget(node client.ID, claim *controlClaim) bool {
+	return t.plan.Source == node && (t.released() || t.forcePromotion != nil && equalControlClaim(*t.forcePromotion, *claim)) && hasControlNode(claim.Exclusion.Nodes, t.plan.Target)
+}
+
 // A confirmed COMMIT retains its historical proof and placement overlay. Only
 // the now-unfinishable participant claim is retired; this never rolls back to
 // the obsolete source, even when the excluded target had newer writes.
@@ -311,7 +331,7 @@ func (r *rangeManager) retireForExclusion(claim controlClaim, p rangePlan) error
 		return err
 	}
 	t := r.txns[p.id()]
-	if t == nil || t.decision == nil || !hasControlNode(claim.Exclusion.Nodes, p.Source) && !hasControlNode(claim.Exclusion.Nodes, p.Target) {
+	if t == nil || t.decision == nil && !t.releasedToExcludedTarget(r.node, &claim) || !hasControlNode(claim.Exclusion.Nodes, p.Source) && !hasControlNode(claim.Exclusion.Nodes, p.Target) {
 		return errControlConflict
 	}
 	if !t.forceRetired {

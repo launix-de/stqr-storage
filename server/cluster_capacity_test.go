@@ -182,6 +182,14 @@ func TestClusterReplicaCapacityUsesSelectedNodesAndAllLocalVolumes(t *testing.T)
 		{NodeID: source.node.control.ledger.node.String(), Mode: VolumesAll},
 		{NodeID: target.node.control.ledger.node.String(), Mode: VolumesAll},
 	}}
+	before := source.node.currentSystem.Load()
+	if _, status, _ := tryCentralPGRequest(t, source.node, group, 0, mask); status != 409 {
+		t.Fatalf("three copies on two eligible nodes: %d", status)
+	}
+	if source.node.currentSystem.Load() != before {
+		t.Fatal("rejected group changed the current decision")
+	}
+	storage.Redundancy.Replicas = 2
 	centralPGRequest(t, source.node, group, 0, mask)
 	policy, err := source.node.policyForGroup(DefaultBucketPolicy(), group.String(), false)
 	if err != nil {
@@ -200,7 +208,7 @@ func TestClusterReplicaCapacityUsesSelectedNodesAndAllLocalVolumes(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Three requested copies on two selected nodes use two physical copies.
+	// Both selected nodes must contribute one complete copy.
 	// The smaller node contains two volumes, and both must contribute.
 	if raw.Nodes != 2 || logical.Nodes != 2 || raw.Available < 35<<20 || raw.Available > 40<<20 || logical.Available < 14<<20 || logical.Available > 16<<20 || logical.Available*2 > raw.Available {
 		t.Fatalf("incorrect selected/striped/replicated pool: raw=%+v logical=%+v", raw, logical)

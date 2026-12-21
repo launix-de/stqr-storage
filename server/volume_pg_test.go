@@ -10,7 +10,7 @@ import (
 )
 
 func TestNewVolumeWaitsForSelectedPGLists(t *testing.T) {
-	s := testServer(t)
+	s := storageTestServer(t)
 	policy := storagePolicy(DefaultBucketPolicy())
 	group := volume.ID(client.NewRequestID())
 	mask := PlacementMask{Storage: &policy, Nodes: []PlacementNode{{NodeID: s.cfg.Node.ID, Mode: VolumesBlacklist}}}
@@ -34,7 +34,7 @@ func TestNewVolumeWaitsForSelectedPGLists(t *testing.T) {
 	// A restart retains the hold even though the physical volume is mounted.
 	path := s.configPath
 	s.Close()
-	reopened, err := openTransportTestNode(Options{ConfigPath: path})
+	reopened, err := openTestNode(Options{ConfigPath: path})
 	if err != nil {
 		t.Fatal(err)
 	}

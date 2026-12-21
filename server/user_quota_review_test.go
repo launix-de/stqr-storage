@@ -11,7 +11,7 @@ import (
 )
 
 func TestReviewUserQuotaZeroIsEmptyBudget(t *testing.T) {
-	s := testServer(t)
+	s := storageTestServer(t)
 	addTestVolume(t, s, "zero-quota", "hdd", 16<<20)
 	owner := prefixTestUser(t, s, "zero-budget", 10)
 	b := prefixCreate(t, s, owner, "zero-budget-data")
@@ -64,7 +64,7 @@ func TestReviewUserQuotaZeroIsEmptyBudget(t *testing.T) {
 }
 
 func TestReviewUserQuotaChargesCreatorAcrossWriterAndRename(t *testing.T) {
-	s := testServer(t)
+	s := storageTestServer(t)
 	addTestVolume(t, s, "creator-quota", "hdd", 16<<20)
 	alice := prefixTestUser(t, s, "quota-alice", 4)
 	bob := prefixTestUser(t, s, "quota-bob", 100)

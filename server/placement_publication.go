@@ -214,8 +214,16 @@ func (c *clusterController) plannedPatches(ctx context.Context, m client.Members
 		id := client.ID(newVolumeID(d.ID))
 		order = append(order, id)
 		rows[id] = incumbents.bucketEntries(id)
-		if promoting && d.Policy.PlacementGroup == completed && len(view.next.bucketEntries(id)) != 0 {
-			rows[id] = cur.bucketEntries(id)
+		if promoting && len(view.next.bucketEntries(id)) != 0 {
+			// A storage transition may change groups. The group that issued
+			// NEXT still owns completion until this decision is published.
+			b, err := s.Bucket(volume.ID(id))
+			if err != nil {
+				return nil, err
+			}
+			if b.storageDescription().Policy.PlacementGroup == completed {
+				rows[id] = cur.bucketEntries(id)
+			}
 		}
 		for i := range rows[id] {
 			if d.DesiredPolicy == nil {
@@ -333,6 +341,12 @@ func (c *clusterController) plannedPatches(ctx context.Context, m client.Members
 
 func (s *Server) validatePublishedPlacement(view *systemView, proposal controlProposal) error {
 	old := s.placement.Load()
+	if current := s.currentSystem.Load(); current != nil && current.manifest.Sequence == proposal.Claim.Base.Sequence {
+		want := scopeGenerations(current, view.manifest, view.descriptions)
+		if !maps.Equal(view.manifest.ScopeGenerations, want) {
+			return errControlConflict
+		}
+	}
 	for _, d := range view.descriptions {
 		if d.DeletionComplete || d.ID == systemBucket.String() {
 			continue
@@ -351,6 +365,9 @@ func (s *Server) validatePublishedPlacement(view *systemView, proposal controlPr
 		if live, err := s.Bucket(volume.ID(id)); err == nil {
 			prior := live.storageDescription()
 			if d.COWGeneration > prior.COWGeneration {
+				if !s.joinPending() && d.COWGeneration != view.manifest.ScopeGenerations[d.Policy.PlacementGroup] {
+					return errControlConflict
+				}
 				for _, edge := range d.ClonePeers {
 					if edge.Generation != d.COWGeneration {
 						continue
