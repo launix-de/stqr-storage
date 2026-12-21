@@ -200,7 +200,13 @@ func (b *Bucket) pinnedLogicalUsage() (uint64, bool, error) {
 }
 func (b *Bucket) pinnedLogicalUsageReady() (uint64, bool, error) {
 	s := b.server
-	inherited := len(b.storageDescription().ClonePeers) != 0
+	inherited := false
+	for _, edge := range b.storageDescription().ClonePeers {
+		if edge.Direction != "child" {
+			inherited = true
+			break
+		}
+	}
 	if s.controller == nil {
 		if inherited {
 			return 0, false, nil

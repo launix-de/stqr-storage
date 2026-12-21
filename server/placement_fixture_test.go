@@ -4,7 +4,6 @@ package server
 import (
 	"context"
 	"github.com/launix-de/stqr-storage/client"
-	"github.com/launix-de/stqr-storage/volume"
 	"net"
 	"net/http"
 	"path/filepath"
@@ -148,16 +147,4 @@ func awaitReplicaDestinations(t *testing.T, s *Server, count int) {
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
-}
-
-func addReplicaDataVolume(t *testing.T, s *Server, name, class string, size int64) *volume.Volume {
-	t.Helper()
-	op := addTestVolume(t, s, name, class, size)
-	s.mu.RLock()
-	managed := s.volumes[op.VolumeID]
-	s.mu.RUnlock()
-	if managed == nil {
-		t.Fatal("new volume missing")
-	}
-	return managed.store
 }

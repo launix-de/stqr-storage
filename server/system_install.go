@@ -3,6 +3,7 @@ package server
 
 import (
 	"errors"
+	"github.com/launix-de/stqr-storage/client"
 
 	"github.com/launix-de/stqr-storage/internal/stripelock"
 	"github.com/launix-de/stqr-storage/volume"
@@ -167,6 +168,22 @@ func (s *Server) installSystemAuthorityAttemptMask(view *systemView, writes []st
 	}, nil); err != nil {
 		return err
 	}
+	newLinks := make(map[volume.ID]uint64)
+	if prior != nil && view.manifest.Sequence == prior.manifest.Sequence+1 {
+		for _, d := range view.descriptions {
+			if d.PrefixOwnerID != "" && d.Revision == 1 && d.State == BucketActive && len(d.ClonePeers) == 0 {
+				id := newVolumeID(d.ID)
+				if _, known := prior.placement.bounds[client.ID(id)]; !known {
+					newLinks[id] = 0
+				}
+			}
+			if src := s.linkUsageSource(d, view.placement); src != nil {
+				if n, e := src.observedLogicalUsage(); e == nil {
+					newLinks[newVolumeID(d.ID)] = n
+				}
+			}
+		}
+	}
 	var placement *systemPlacementGuard
 	if s.scopes != nil {
 		placement, err = s.scopes.trySystemPlacement(view)
@@ -189,6 +206,7 @@ func (s *Server) installSystemAuthorityAttemptMask(view *systemView, writes []st
 	s.bucketGroupCounts = nil
 	s.pendingBucketPolicies, s.pendingBucketDeletions = 0, 0
 	names := make(map[string]*Bucket)
+
 	for _, d := range view.descriptions {
 		s.changeBucketGroupCounts(d, true)
 		id, _ := bucketID(d.ID)
@@ -229,6 +247,11 @@ func (s *Server) installSystemAuthorityAttemptMask(view *systemView, writes []st
 	} else {
 		s.resyncMovedSubscriptions(view.placement)
 		s.placement.Store(view.placement)
+	}
+	for id, n := range newLinks {
+		if child, e := s.Bucket(id); e == nil {
+			child.inheritCloneUsage(n)
+		}
 	}
 	// Native authority/config follow-up may discover independent keys. The
 	// complete RAM authority cut is published; no pooled guard crosses I/O.

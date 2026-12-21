@@ -347,29 +347,6 @@ func (s *Server) parallelUserQuotaReady(owner string) bool {
 	return err == nil
 }
 
-func (s *Server) stageUserQuotaUsage(round client.RoundID, view *systemView, d BucketDescription, n uint64) error {
-	if round == (client.RoundID{}) {
-		return nil
-	} // Standalone has no future ALL cut.
-	id, err := bucketID(d.ID)
-	if err != nil {
-		return err
-	}
-	g := buildCowTopology(view.descriptions)
-	if g.err != nil {
-		return g.err
-	}
-	proof, err := g.logicalReadProof(id)
-	if err != nil {
-		return err
-	}
-	scope, err := s.logicalUsageScope(d, view.placement, proof, view.manifest.VolumeRecoveries)
-	if err != nil {
-		return err
-	}
-	return s.stageUserQuotaUsageCut(round, id, scope, n)
-}
-
 func writeVolumeAuthorityBudget(store *volume.Volume, record volumeAuthorityRecord, budget uint64, compact ...bool) error {
 	h, err := store.Open(true)
 	if err != nil {

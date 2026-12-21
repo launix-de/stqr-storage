@@ -216,6 +216,10 @@ func (s *Server) validatePublishedPlacement(view *systemView, proposal controlPr
 						continue
 					}
 					if edge.Direction == "child" {
+						child := client.ID(newVolumeID(edge.Bucket))
+						if !alignedPrimaries(view.placement.bucketEntries(id), view.placement.bucketEntries(child)) {
+							return fail(409, "clone requires the same primary volumes")
+						}
 						if err := s.checkpointCloneSource(volume.ID(id)); err != nil {
 							return err
 						}

@@ -4,6 +4,7 @@ package server
 import (
 	"context"
 	"errors"
+	"slices"
 	"sort"
 
 	"github.com/launix-de/stqr-storage/client"
@@ -273,8 +274,16 @@ func (s *Server) cloneCow(ctx context.Context, m client.Message, p principal) ([
 		if err := s.validateCloneTarget(destination, name); err != nil {
 			return nil, err
 		}
+		parent, e := s.Bucket(source)
+		if e != nil {
+			return nil, e
+		}
+		n, usageErr := parent.observedLogicalUsage()
 		if err = build(s); err != nil {
 			return nil, err
+		}
+		if child, e := s.Bucket(destination); e == nil && usageErr == nil {
+			child.inheritCloneUsage(n)
 		}
 		return result.B, nil
 	}
@@ -366,4 +375,78 @@ func (s *Server) checkpointCloneSource(id volume.ID) error {
 		}
 	}
 	return nil
+}
+
+// Both endpoints are still under local publication admission. Only a new
+// link shares the parent's current logical size. Replay of a later catalog
+// cannot derive that historical value from the live parent.
+func (child *Bucket) inheritCloneUsage(n uint64) {
+	scope, err := child.currentLogicalUsageScope()
+	if err != nil {
+		return
+	}
+	u := &child.usage
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.activeAdmissions != 0 || u.activeTickets != 0 {
+		return
+	}
+	u.placement, u.generation = child.usageStamp()
+	u.bytes, u.scope, u.scopeKnown, u.valid = n, scope, true, true
+	u.changeSerial++
+}
+
+func (s *Server) freshCloneSource(d BucketDescription) *Bucket {
+	if d.COWGeneration == 0 || len(d.ClonePeers) != 1 {
+		return nil
+	}
+	edge := d.ClonePeers[0]
+	if edge.Direction != "parent" || edge.Generation != d.COWGeneration {
+		return nil
+	}
+	if old, e := s.Bucket(newVolumeID(d.ID)); e == nil && old.storageDescription().COWGeneration >= d.COWGeneration {
+		return nil
+	}
+	src, _ := s.Bucket(newVolumeID(edge.Bucket))
+	return src
+}
+
+// A new clone inherits its source's counter. During a validated unlink the
+// surviving child keeps its own count, including private overwrites/deletes.
+func (s *Server) linkUsageSource(d BucketDescription, next *placementImage) *Bucket {
+	if d.COWGeneration == 0 || d.State == BucketDeleting {
+		return nil
+	}
+	src := s.freshCloneSource(d)
+	if src == nil {
+		b, e := s.Bucket(newVolumeID(d.ID))
+		if e != nil {
+			return nil
+		}
+		before := b.storageDescription()
+		for _, edge := range before.ClonePeers {
+			if edge.Direction != "parent" || slices.Contains(d.ClonePeers, edge) {
+				continue
+			}
+			old, e := s.Bucket(newVolumeID(edge.Bucket))
+			if e == nil && old.storageDescription().State == BucketDeleting {
+				src = b
+			}
+		}
+	}
+	if src == nil {
+		return nil
+	}
+	was := s.placement.Load().bucketEntries(client.ID(src.ID()))
+	now := next.bucketEntries(client.ID(newVolumeID(d.ID)))
+	if !alignedPrimaries(was, now) {
+		return nil
+	}
+	return src
+}
+
+func alignedPrimaries(a, b []client.RangeEntry) bool {
+	return len(a) > 0 && slices.EqualFunc(a, b, func(x, y client.RangeEntry) bool {
+		return x.State == 0 && y.State == 0 && x.Start == y.Start && x.PrefixBits == y.PrefixBits && len(x.Locations) > 0 && len(y.Locations) > 0 && x.Locations[0].Node == y.Locations[0].Node && x.Locations[0].Volume == y.Locations[0].Volume
+	})
 }

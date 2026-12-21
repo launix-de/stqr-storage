@@ -282,13 +282,26 @@ func TestCOWCreateInheritsOwnerAndPublishesOneGeneration(t *testing.T) {
 	addTestVolume(t, a.node, "first", "hdd", 16<<20)
 	addTestVolume(t, b.node, "second", "hdd", 16<<20)
 	source, _ := createProtocolBucket(t, a.node, "template")
-	actor, key := userPrincipal(t, a.node), volume.ObjectID{17}
+	origin := a.node
+	row, ok := a.node.placement.Load().lookup(client.ID(source.ID()), client.ObjectID{17})
+	if !ok || len(row.Locations) != 1 {
+		t.Fatal("expected one primary")
+	}
+	if row.Locations[0].Node == b.node.scopes.node {
+		a, b = b, a
+		var err error
+		source, err = a.node.Bucket(source.ID())
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	actor, key := userPrincipal(t, origin), volume.ObjectID{17}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	if _, err := source.Put(ctx, actor, key, []byte("before"), parallelOpts()); err != nil {
 		t.Fatal(err)
 	}
-	if !a.node.localCloneCut(source.ID()) {
+	if rows := a.node.placement.Load().bucketEntries(client.ID(source.ID())); len(rows) != 1 || len(rows[0].Locations) != 1 {
 		t.Fatal("expected one primary")
 	}
 	dst := client.NewRequestID()
@@ -297,7 +310,7 @@ func TestCOWCreateInheritsOwnerAndPublishesOneGeneration(t *testing.T) {
 	e.ID(dst)
 	e.Text("snapshot")
 	before := a.node.currentSystem.Load().manifest.Sequence
-	if _, status, reply := adminBucketMessage(t, a.node, client.BucketClone, e.B); status != 200 {
+	if _, status, reply := adminBucketMessage(t, origin, client.BucketClone, e.B); status != 200 {
 		t.Fatal(status, reply)
 	}
 	if _, err := source.Put(ctx, actor, key, []byte("after"), parallelOpts()); err != nil {
@@ -308,7 +321,7 @@ func TestCOWCreateInheritsOwnerAndPublishesOneGeneration(t *testing.T) {
 		if view.manifest.Sequence != before+1 {
 			t.Fatal(view.manifest.Sequence, before)
 		}
-		if !sameClonePrimaries(view.placement.bucketEntries(client.ID(source.ID())), view.placement.bucketEntries(dst)) {
+		if !alignedPrimaries(view.placement.bucketEntries(client.ID(source.ID())), view.placement.bucketEntries(dst)) {
 			t.Fatal("different owners")
 		}
 		child, err := node.Bucket(volume.ID(dst))

@@ -290,20 +290,37 @@ func TestCatalogPlacement(t *testing.T) {
 	if _, err = live.Put(ctx, principal{User: admin}, hidden, []byte("parent only"), volume.Options{RequestID: volume.ID(client.NewRequestID())}); err != nil {
 		t.Fatal(err)
 	}
-	clone := client.NewRequestID()
-	e = client.Encoder{}
-	e.U16(1)
-	e.ID(clone)
-	e.Text("leaf")
-	e.ID(group)
-	e.U8(0)
-	e.U64(0)
-	e.Bool(true)
-	e.U64(0)
-	e.U32(540)
-	if err = change(client.BucketCreateInGroup, e.B); err != nil {
-		t.Fatal(err)
+	makeLeaf := func(name string, limit uint64) client.ID {
+		t.Helper()
+		clone := client.NewRequestID()
+		e = client.Encoder{}
+		e.U16(1)
+		e.ID(clone)
+		e.Text(name)
+		e.ID(group)
+		e.U8(0)
+		e.U64(0)
+		e.Bool(false)
+		e.U64(limit)
+		e.U32(540)
+		if err = change(client.BucketCreateInGroup, e.B); err != nil {
+			t.Fatal(err)
+		}
+		return clone
 	}
+	tiny := makeLeaf("tiny", 16)
+	e = client.Encoder{}
+	e.ID(client.ID(id))
+	e.ID(tiny)
+	if _, err = s.cloneCow(ctx, client.Message{Kind: client.Request, Opcode: client.BucketClone, ID: client.NewRequestID(), Body: e.B}, principal{User: admin}); err == nil {
+		t.Fatal("clone exceeded logical quota")
+	} else if statusOf(err) != 507 {
+		t.Fatal("expected quota rejection", err)
+	}
+	if b, e := s.Bucket(volume.ID(tiny)); e != nil || len(b.Describe().ClonePeers) != 0 || len(live.Describe().ClonePeers) != 0 {
+		t.Fatal("failed clone published edges", e)
+	}
+	clone := makeLeaf("leaf", 17)
 	e = client.Encoder{}
 	e.ID(client.ID(id))
 	e.ID(clone)
@@ -313,6 +330,9 @@ func TestCatalogPlacement(t *testing.T) {
 	child, err := s.Bucket(volume.ID(clone))
 	if err != nil {
 		t.Fatal(err)
+	}
+	if size, e := child.logicalUsage(); e != nil || size != 17 {
+		t.Fatal("clone usage", size, e)
 	}
 	got, _, err = child.Get(ctx, principal{User: admin}, key)
 	if err != nil || string(got) != "first!" {
@@ -340,6 +360,9 @@ func TestCatalogPlacement(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if n, e := grand.logicalUsage(); e != nil || n != 6 {
+		t.Fatal("grandchild inherited size", n, e)
+	}
 	remove := func(target client.ID, victim *Bucket) {
 		t.Helper()
 		if err = change(client.BucketDelete, target[:]); err != nil {
@@ -357,6 +380,9 @@ func TestCatalogPlacement(t *testing.T) {
 		}
 	}
 	remove(clone, child)
+	if n, e := grand.logicalUsage(); e != nil || n != 6 {
+		t.Fatal("reparented size", n, e)
+	}
 	got, _, err = grand.Get(ctx, principal{User: admin}, key)
 	if err != nil || string(got) != "first!" {
 		t.Fatal("middle deletion lost preimage", string(got), err)

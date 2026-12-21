@@ -666,3 +666,14 @@ func TestNodeIOCountersKeepDetachedVolumeHistory(t *testing.T) {
 
 }
 func (s *Server) configView() map[string]any { view, _ := s.configViewMetadata(nil); return view }
+func addReplicaDataVolume(t *testing.T, s *Server, name, class string, size int64) *volume.Volume {
+	t.Helper()
+	op := addTestVolume(t, s, name, class, size)
+	s.mu.RLock()
+	managed := s.volumes[op.VolumeID]
+	s.mu.RUnlock()
+	if managed == nil {
+		t.Fatal("new volume missing")
+	}
+	return managed.store
+}

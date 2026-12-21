@@ -94,8 +94,9 @@ func validateQuotaAllocations(view *systemView) error {
 // A limit change needs a cut of the affected domains only. Unchanged domains
 // retain both watermarks, including credits debited while an ACK is in flight.
 type quotaCutRequest struct {
-	Claim   controlClaim
-	Domains []quotaAllocation
+	Claim     controlClaim
+	Domains   []quotaAllocation
+	Inherited map[string]client.ID `json:",omitempty"`
 }
 
 func (s *Server) quotaCut(body []byte, actor client.ID, view *systemView) ([]byte, error) {
@@ -144,6 +145,20 @@ func (s *Server) quotaCut(body []byte, actor client.ID, view *systemView) ([]byt
 		if err != nil {
 			return nil, err
 		}
+		if id, ok := q.Inherited[a.Bucket.String()]; ok {
+			parent, e := s.Bucket(volume.ID(id))
+			if e != nil {
+				return nil, e
+			}
+			inherited, e := parent.observedLogicalUsage()
+			if e != nil {
+				return nil, e
+			}
+			n.Bytes, e = checkedUserQuotaSum(n.Bytes, inherited)
+			if e != nil {
+				return nil, e
+			}
+		}
 		nodes[i] = n
 	}
 	return json.Marshal(nodes)
@@ -166,9 +181,22 @@ func (c *clusterController) plannedQuotaAllocations(ctx context.Context, claim c
 		return nil, err
 	}
 	var out []quotaAllocation
-	q := quotaCutRequest{Claim: claim}
+	q := quotaCutRequest{Claim: claim, Inherited: make(map[string]client.ID)}
+	// An existing empty destination also acquires a logical namespace, even
+	// when the quota limit itself did not change.
+	for _, d := range view.descriptions {
+		if src := c.server.freshCloneSource(d); src != nil {
+			if quotaPolicy(d).Limits.Accounting != "physical" {
+				q.Inherited[d.ID] = client.ID(src.ID())
+			}
+			if d.PrefixOwnerID != "" {
+				q.Inherited[userQuotaDomain(d.PrefixOwnerID).String()] = client.ID(src.ID())
+			}
+		}
+	}
 	add := func(id client.ID, limit uint64, kind string) {
-		if old := findQuota(previous, id); old != nil && old.Limit == limit && old.Accounting == kind && equalControlMembership(previous.manifest.Membership, view.manifest.Membership) {
+		_, clone := q.Inherited[id.String()]
+		if old := findQuota(previous, id); !clone && old != nil && old.Limit == limit && old.Accounting == kind && equalControlMembership(previous.manifest.Membership, view.manifest.Membership) {
 			out = append(out, *old)
 			return
 		}
