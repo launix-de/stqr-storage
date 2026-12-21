@@ -29,6 +29,9 @@ func TestLegacyDeletingLeafScansOnlyItsDelta(t *testing.T) {
 		t.Fatal(err)
 	}
 	p, d := parent.Describe(), leaf.Describe()
+	// Legacy links predate both direction and generation metadata.
+	p.COWGeneration, d.COWGeneration = 0, 0
+	p.ClonePeers[0].Generation, d.ClonePeers[0].Generation = 0, 0
 	p.ClonePeers[0].Direction = ""
 	d.ClonePeers[0].Direction = ""
 	d.State = BucketDeleting
