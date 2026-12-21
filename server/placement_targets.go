@@ -192,7 +192,7 @@ func (r *rangeManager) planTargets(image *placementImage, group string, descript
 					valid = false
 					break
 				}
-				extra = extra && len(row.Locations) == x.copies+1
+				extra = extra && hasReadCopy(row.Locations) && len(row.Locations) == x.copies+1
 				if trigger == nil {
 					continue
 				}

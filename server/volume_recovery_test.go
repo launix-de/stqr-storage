@@ -330,17 +330,11 @@ func commitTestRecoveredVolumes(t *testing.T, node *daemonTestNode, admin Bootst
 	status, _ := bucketHTTPReply(t, node.node, m, admin.Username, admin.Password)
 	return status, m
 }
-func TestRecoveryRequiresCompleteCohort(t *testing.T) {
-	source, target := startAutomaticDaemonPair(t, false)
-	first := addTestVolume(t, source.node, "one", "hdd", 4<<20)
-	second := addTestVolume(t, source.node, "two", "hdd", 4<<20)
-	bucket, _ := createProtocolBucket(t, source.node, "cohort")
-	admin := source.node.cfg.Auth.BootstrapAdmin
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
+func installHistoricalCohort(t *testing.T, bucket *Bucket, nodes ...*Server) {
+	t.Helper()
 	// Recreate an imported unpinned range. New buckets have explicit volume
 	// pins and cannot be made into a cohort by overflowing the first disk.
-	for _, n := range []*Server{source.node, target.node} {
+	for _, n := range nodes {
 		view := *n.currentSystem.Load()
 		view.patches = append([]client.MapPatch(nil), view.patches...)
 		for i, p := range view.patches {
@@ -358,6 +352,17 @@ func TestRecoveryRequiresCompleteCohort(t *testing.T) {
 		n.currentSystem.Store(&view)
 		n.placement.Store(image)
 	}
+}
+
+func TestRecoveryRequiresCompleteCohort(t *testing.T) {
+	source, target := startAutomaticDaemonPair(t, false)
+	first := addTestVolume(t, source.node, "one", "hdd", 4<<20)
+	second := addTestVolume(t, source.node, "two", "hdd", 4<<20)
+	bucket, _ := createProtocolBucket(t, source.node, "cohort")
+	admin := source.node.cfg.Auth.BootstrapAdmin
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	installHistoricalCohort(t, bucket, source.node, target.node)
 	source.node.dirtyVolumeAuthority()
 	if err := source.node.ensureVolumeAuthority(); err != nil {
 		t.Fatal(err)

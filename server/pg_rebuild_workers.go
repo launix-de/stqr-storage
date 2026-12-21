@@ -172,7 +172,7 @@ func (r *rangeManager) cancelDeletedBucketRound(ctx context.Context, p rangePlan
 	state := r.pgStates[round.Group]
 	t := r.txns[p.id()]
 	active := found && state != nil && state.Active != nil && state.Active.Round.ID == p.id()
-	unsafe := t != nil && (t.pending != nil || t.cut != nil || t.fenced || t.fencing || t.decision != nil || t.sourceReady.RecordSequence != 0 || t.targetReady.RecordSequence != 0)
+	unsafe := t != nil && (t.pending != nil || t.cut != nil || t.fenced || t.decision != nil || t.sourceReady.RecordSequence != 0 || t.targetReady.RecordSequence != 0)
 	needsRangeAbort := t != nil && !t.aborted
 	r.mu.Unlock()
 	if !active || unsafe {

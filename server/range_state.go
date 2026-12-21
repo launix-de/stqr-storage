@@ -99,7 +99,6 @@ type rangeTxn struct {
 	plan                                                          rangePlan
 	lease                                                         sync.RWMutex
 	fenced                                                        bool
-	fencing                                                       bool // transient authority-header invalidation; protected by r.mu
 	digest                                                        [32]byte
 	sourceReady, targetReady, commitProof, targetDone, sourceDone client.Proof
 	decision                                                      *rangeCommit
@@ -1013,7 +1012,7 @@ func (r *rangeManager) guardSnapshot(bucket volume.ID, object volume.ObjectID) (
 		// A sealed but undecided OLD still owns all unreleased keys.
 		// Writers join guardMutationHandoff's priority queue. Once a decision
 		// exists the old copy is never a fallback for an unavailable owner.
-		if t.plan.Source == r.node && (t.fenced || t.fencing) && (r.server.storageWarming.Load() || t.decision != nil && !t.usageApplied) {
+		if t.plan.Source == r.node && t.fenced && (r.server.storageWarming.Load() || t.decision != nil && !t.usageApplied) {
 			release()
 			return nil, fail(503, "handoff authority pending")
 		}
@@ -1149,6 +1148,12 @@ func (r *rangeManager) publishPlacementLocked(p *rangePlacementPublication) {
 	r.server.placement.Store(p.image)
 	r.server.applyUserQuotaHandoffCuts(p.before, p.image, p.cuts)
 	for _, t := range p.applied {
+		if t.plan.ReplicaRemove && t.plan.Source == r.node && hasReadCopy(t.plan.Before.Entries[0].Locations) {
+			key := proofScope(t.plan.Before.Bucket, t.plan.Before.Entries[0])
+			if v, ok := r.readCopies.Load(key); ok && v.(*readCopyProof).epoch == t.plan.Before.Entries[0].OwnerEpoch {
+				r.readCopies.CompareAndDelete(key, v)
+			}
+		}
 		// Readers can still hold the previous activity snapshot. Retire its
 		// per-key override only after the replacement map is public.
 		t.published.Store(nil)

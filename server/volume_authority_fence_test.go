@@ -358,13 +358,13 @@ func TestAuthorityFenceSourceInvalidationCannotBeAbortedWhilePending(t *testing.
 	source, target := startAutomaticDaemonPair(t, false)
 	s := source.node
 	addTestVolume(t, s, "fencing-source", "hdd", 16<<20)
-	dst := addReplicaDataVolume(t, target.node, "fencing-target", "hdd", 16<<20)
 	var probe *authorityProbe
 	replaceTestVolumeIO(t, s, "fencing-source", func(dev volume.VolumeIO) volume.VolumeIO {
 		probe = &authorityProbe{serverFlushGate: serverFlushGate{VolumeIO: dev}}
 		return probe
 	})
 	a, _ := createProtocolBucket(t, s, "fencing-bucket")
+	dst := addReplicaDataVolume(t, target.node, "fencing-target", "hdd", 16<<20)
 	if err := s.ensureVolumeAuthority(); err != nil {
 		t.Fatal(err)
 	}
@@ -376,6 +376,7 @@ func TestAuthorityFenceSourceInvalidationCannotBeAbortedWhilePending(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
+	splitNext(t, plan, source, target)
 	if err = s.scopes.reserve(plan); err != nil {
 		t.Fatal(err)
 	}
@@ -409,21 +410,22 @@ func TestAuthorityFenceSourceInvalidationCannotBeAbortedWhilePending(t *testing.
 	}
 	s.scopes.mu.Lock()
 	txn := s.scopes.txns[plan.id()]
-	fencing, fenced := txn.fencing, txn.fenced
+	released, fenced := txn.released(), txn.fenced
 	s.scopes.mu.Unlock()
-	if !fencing || fenced {
-		t.Fatal("source FENCE preceded durable header invalidation")
+	if !released || fenced {
+		t.Fatal("durable key release must precede header cleanup without a range fence")
 	}
 	unblock()
 	if err = <-done; err != nil {
 		t.Fatal(err)
 	}
-	s.scopes.mu.Lock()
-	fencing, fenced = txn.fencing, txn.fenced
-	s.scopes.mu.Unlock()
-	if fencing || !fenced {
-		t.Fatal("confirmed header did not finalize source FENCE")
+	if err = s.ensureVolumeAuthority(); err != nil {
+		t.Fatal(err)
 	}
+	if s.authorityPending(a.ID(), volume.ObjectID{1}) {
+		t.Fatal("authority change still pending")
+	}
+
 }
 
 func TestAuthorityFenceRequiresEveryCohortHeader(t *testing.T) {
@@ -441,6 +443,8 @@ func TestAuthorityFenceRequiresEveryCohortHeader(t *testing.T) {
 		probes = append(probes, probe)
 	}
 	a, _ := createProtocolBucket(t, s, "cohort-authority")
+	installHistoricalCohort(t, a, s)
+	s.dirtyVolumeAuthority()
 	if err := s.ensureVolumeAuthority(); err != nil {
 		t.Fatal(err)
 	}

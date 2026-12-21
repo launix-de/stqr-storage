@@ -345,4 +345,7 @@ func TestReadReplicaHysteresis(t *testing.T) {
 	if got := s.currentSystem.Load().placement.bucketEntries(id); len(got) != 1 || len(got[0].Locations) != 1 {
 		t.Fatal("read copy retained", got)
 	}
+	if _, ok := primary.scopes.readCopies.Load(key); ok {
+		t.Fatal("retained retired snapshot proof")
+	}
 }

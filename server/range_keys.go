@@ -158,7 +158,7 @@ func (r *rangeManager) receiveCut(id [32]byte, actor client.ID, wire []byte) err
 // changing hands. Never retain the range lease or manager during disk I/O.
 // Independent journal records can finish while this one is being applied.
 func (r *rangeManager) recordCut(t *rangeTxn, id [32]byte, c *keyCut) error {
-	if !c.advances(t) || t.pending != nil || t.fencing || t.fenced {
+	if !c.advances(t) || t.pending != nil || t.fenced {
 		return errControlConflict
 	}
 	c.done = make(chan struct{})

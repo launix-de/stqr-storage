@@ -183,7 +183,7 @@ func TestLiveHandoffLocalPinBeforeCommit(t *testing.T) {
 	}
 	r.mu.Lock()
 	tx := r.txns[p.id()]
-	released, fenced := tx.released(), tx.fenced || tx.fencing
+	released, fenced := tx.released(), tx.fenced
 	r.mu.Unlock()
 	if !released || fenced {
 		t.Fatal("complete key release must replace the range fence", released, fenced)

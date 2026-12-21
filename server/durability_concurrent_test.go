@@ -7,6 +7,8 @@ import (
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -286,5 +288,39 @@ func TestReplicaVisibilityBeforeSync(t *testing.T) {
 		if !store.IsDurableThrough(generations[i]) {
 			t.Errorf("Sync missed copy %d", i)
 		}
+		// Reopen a byte-for-byte image before closing either daemon. A graceful
+		// shutdown checkpoint would conceal an incomplete client barrier.
+		node := []*Server{a.node, b.node}[i]
+		node.mu.RLock()
+		path := node.volumes[store.Identity().VolumeID.String()].config.Path
+		node.mu.RUnlock()
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		image := filepath.Join(t.TempDir(), "post-sync")
+		if err = os.WriteFile(image, raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+		dev, err := volume.OpenFile(image)
+		if err != nil {
+			t.Fatal(err)
+		}
+		recovered, err := volume.Open(dev, volume.OpenOptions{})
+		if err != nil {
+			dev.Close()
+			t.Fatal(err)
+		}
+		defer recovered.Close()
+		h, err := recovered.Open(false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, _, err := h.Get(volume.Key{Bucket: bucket.ID(), Object: volume.ObjectID(oid)})
+		h.Close()
+		if err != nil || string(data) != "visible" {
+			t.Fatalf("copy %d lost synced data: %q, %v", i, data, err)
+		}
+
 	}
 }

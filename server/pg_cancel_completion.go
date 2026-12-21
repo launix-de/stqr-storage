@@ -45,7 +45,7 @@ func (r *rangeManager) acceptPGCancellation(a pgRebuildRound) error {
 	if p.Source == r.node && state.Active.Cancellation != a.Done && !state.Active.Cancellations[a.Done] {
 		return errControlConflict
 	}
-	if txn := r.txns[a.ID]; txn != nil && (!txn.aborted || txn.forceRetired || txn.decision != nil || txn.fenced || txn.fencing || txn.sourceReady.RecordSequence != 0 || txn.targetReady.RecordSequence != 0) {
+	if txn := r.txns[a.ID]; txn != nil && (!txn.aborted || txn.forceRetired || txn.decision != nil || txn.fenced || txn.sourceReady.RecordSequence != 0 || txn.targetReady.RecordSequence != 0) {
 		return errControlConflict
 	}
 	_, err := r.persist(rangePGCompleted, rangeEvent{PG: &a})

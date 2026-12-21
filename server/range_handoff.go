@@ -281,7 +281,7 @@ func (r *rangeManager) guardMutationHandoff(bucket volume.ID, id volume.ObjectID
 		if t.plan.Source != r.node || !t.plan.contains(id) || t.decision != nil || t.cut.owns(id) || !r.active(t) {
 			continue
 		}
-		if !t.sourceClosed() && !t.fencing && opcode == 0x0106 && request != (volume.ID{}) && t.directDelete && !t.copying.owns(id) {
+		if !t.sourceClosed() && opcode == 0x0106 && request != (volume.ID{}) && t.directDelete && !t.copying.owns(id) {
 			t.deleting.Add(1)
 			return func() { t.deleting.Done(); release() }, nil
 		}
