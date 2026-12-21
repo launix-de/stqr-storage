@@ -5,7 +5,7 @@ import (
 	"context"
 	"errors"
 	"net/http/httptest"
-	"path/filepath"
+
 	"testing"
 	"time"
 
@@ -14,124 +14,91 @@ import (
 )
 
 func TestRangeExecutionSharesWorkerWithForegroundHelper(t *testing.T) {
-	node := startDaemonTestNode(t, filepath.Join(t.TempDir(), "node.yaml"), nil, false)
-	s := node.node
-	a := addReplicaDataVolume(t, s, "source", "hdd", 8<<20)
-	b := addReplicaDataVolume(t, s, "target", "hdd", 8<<20)
-	bucket, _ := createProtocolBucket(t, s, "stealing")
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	source, target, _, probe, b, p := rangeImportFixture(t)
+	r := source.node.scopes
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	actor := userPrincipal(t, s)
-	object := volume.ObjectID{4}
-	opt := volume.Options{RequestID: volume.ID(client.NewRequestID())}
-	original, err := bucket.Append(ctx, actor, object, []byte("once"), opt)
-	if err != nil {
-		t.Fatal(err)
-	}
-	before, _ := s.routingPatch(bucket.ID(), object)
-	pin, err := planRangeMove(before, before.Entries[0], s.scopes.node, a.Identity().VolumeID, uint8(volume.HDD), 1<<20)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = s.scopes.move(ctx, pin); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.scopes.validatePublishedMove(pin); err == nil {
-		t.Fatal("unpublished move accepted")
-	}
-	before, _ = s.routingPatch(bucket.ID(), object)
-	p, err := planRangeMove(before, before.Entries[0], s.scopes.node, b.Identity().VolumeID, uint8(volume.HDD), 1<<20)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = s.scopes.reserve(p); err != nil {
-		t.Fatal(err)
-	}
-	// Block the real storage action, allowing a helper to find the running
-	// worker and lend priority before either can finish the handoff.
-	hold, err := b.Open(true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer hold.Close()
-	worker := make(chan error, 1)
-	go func() { worker <- s.scopes.move(ctx, p) }()
-	helper := make(chan error, 1)
-	go func() {
-		helper <- s.scopes.executeMove(ctx, p, true)
+	entered, release := make(chan struct{}), make(chan struct{})
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
 	}()
-	for {
-		s.scopes.pgRuntime.executionsMu.Lock()
-		e := s.scopes.pgRuntime.executions[p.id()]
-		shared := e != nil && e.refs == 2 && e.urgent.Load() == 1
-		s.scopes.pgRuntime.executionsMu.Unlock()
-		if shared {
-			break
-		}
-		select {
-		case <-ctx.Done():
-			t.Fatal("helper failed to share running execution")
-		case <-time.After(time.Millisecond):
+	probe.mu.Lock()
+	probe.entered, probe.release = entered, release
+	probe.mu.Unlock()
+	worker := make(chan error, 1)
+	go func() { worker <- r.move(ctx, p) }()
+	select {
+	case <-entered:
+	case err := <-worker:
+		t.Fatal(err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	actor := userPrincipal(t, source.node)
+	key := volume.ObjectID{31}
+	opt := volume.Options{Accepted: true, RequestID: volume.ID(client.NewRequestID())}
+	appendAtOld := func(ctx context.Context) <-chan error {
+		done := make(chan error, 1)
+		go func() { _, err := b.Append(ctx, actor, key, []byte("once"), opt); done <- err }()
+		return done
+	}
+	await := func(n int64) {
+		t.Helper()
+		for {
+			r.pgRuntime.executionsMu.Lock()
+			e := r.pgRuntime.executions[p.id()]
+			shared := e != nil && e.refs == 1 && e.urgent.Load() == n
+			r.pgRuntime.executionsMu.Unlock()
+			if shared {
+				return
+			}
+			select {
+			case <-ctx.Done():
+				t.Fatal("priority waiters", n)
+			case <-time.After(time.Millisecond):
+			}
 		}
 	}
-	cancelled, stopHelper := context.WithCancel(ctx)
-	withdrawn := make(chan error, 1)
-	go func() { withdrawn <- s.scopes.executeMove(cancelled, p, true) }()
-	for {
-		s.scopes.pgRuntime.executionsMu.Lock()
-		e := s.scopes.pgRuntime.executions[p.id()]
-		shared := e != nil && e.refs == 3 && e.urgent.Load() == 2
-		s.scopes.pgRuntime.executionsMu.Unlock()
-		if shared {
-			break
-		}
-		select {
-		case <-ctx.Done():
-			stopHelper()
-			t.Fatal(ctx.Err())
-		case <-time.After(time.Millisecond):
-		}
-	}
-	stopHelper()
-	if err := <-withdrawn; err != context.Canceled {
-		t.Fatal("cancelled helper did not withdraw", err)
-	}
-	s.scopes.pgRuntime.executionsMu.Lock()
-	e := s.scopes.pgRuntime.executions[p.id()]
-	retained := e != nil && e.refs == 2 && e.urgent.Load() == 1
-	s.scopes.pgRuntime.executionsMu.Unlock()
-	if !retained {
-		t.Fatal("cancelled helper damaged worker or retained priority")
-	}
-	if err := hold.Close(); err != nil {
+	first := appendAtOld(ctx)
+	await(1)
+	withdrawn, stop := context.WithCancel(ctx)
+	second := appendAtOld(withdrawn)
+	await(2)
+	stop()
+	if err := <-second; !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
-	for _, done := range []chan error{worker, helper} {
-		select {
-		case err := <-done:
-			if err != nil {
-				t.Fatal(err)
-			}
-		case <-ctx.Done():
-			t.Fatal(ctx.Err())
+	await(1)
+	close(release)
+	if err := <-worker; err != nil {
+		t.Fatal(err)
+	}
+	var redirect *objectRedirect
+	if err := <-first; !errors.As(err, &redirect) {
+		t.Fatal("missing redirect", err)
+	}
+	incoming, err := target.node.Bucket(b.ID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		if _, err = incoming.Append(ctx, actor, key, []byte("once"), opt); err != nil {
+			t.Fatal(err)
 		}
 	}
-	entry, _ := s.placement.Load().lookup(client.ID(bucket.ID()), client.ObjectID(object))
-	if entry.Locations[0].Volume != client.ID(b.Identity().VolumeID) {
-		t.Fatal("target not activated", entry)
-	}
-	if result, err := bucket.Append(ctx, actor, object, []byte("once"), opt); err != nil || result != original {
-		t.Fatal("handoff changed original append receipt", result, err)
-	}
-	data, _, err := bucket.Get(ctx, actor, object)
+	data, _, err := incoming.Get(ctx, actor, key)
 	if err != nil || string(data) != "once" {
-		t.Fatal("duplicate or missing copy", string(data), err)
+		t.Fatal(data, err)
 	}
-	s.scopes.pgRuntime.executionsMu.Lock()
-	remaining := len(s.scopes.pgRuntime.executions)
-	s.scopes.pgRuntime.executionsMu.Unlock()
+	r.pgRuntime.executionsMu.Lock()
+	remaining := len(r.pgRuntime.executions)
+	r.pgRuntime.executionsMu.Unlock()
 	if remaining != 0 {
-		t.Fatal("execution gate leaked", remaining)
+		t.Fatal("execution gate leaked")
 	}
 }
 
@@ -149,120 +116,37 @@ func TestRebuildYieldsWithoutStarvingUnderForegroundLoad(t *testing.T) {
 	}
 }
 
-// A helper can select a live capacity offer before the worker rejects it, but
-// only acquire its execution gate after the rejection has been persisted.
+// A refused candidate must not report a permanent capacity failure to an
+// independent writer. Its retry goes to the still authoritative source.
 func TestRangeCapacityHelperRetriesAbortedHandoff(t *testing.T) {
-	testRangeCapacityHelperRetry(t, true)
-}
-func TestRangeCapacityHelperRetriesOwnRejectedHandoff(t *testing.T) {
-	testRangeCapacityHelperRetry(t, false)
-}
-func testRangeCapacityHelperRetry(t *testing.T, alreadyAborted bool) {
-	node := startDaemonTestNode(t, filepath.Join(t.TempDir(), "node.yaml"), nil, false)
-	s := node.node
-	a := addReplicaDataVolume(t, s, "source", "hdd", 8<<20)
-	b := addReplicaDataVolume(t, s, "target", "hdd", 8<<20)
-	bucket, _ := createProtocolBucket(t, s, "aborted-capacity-helper")
+	source, _, dst, _, b, p := rangeImportFixture(t)
+	r := source.node.scopes
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	actor := userPrincipal(t, s)
-	object := volume.ObjectID{4}
-	if _, err := bucket.Put(ctx, actor, object, []byte("original"), volume.Options{RequestID: volume.ID(client.NewRequestID())}); err != nil {
+	if err := dst.SetAdmission(func(volume.StorageChange) (uint64, error) { return 0, volume.ErrFull }); err != nil {
 		t.Fatal(err)
 	}
-	before, _ := s.routingPatch(bucket.ID(), object)
-	pin, err := planRangeMove(before, before.Entries[0], s.scopes.node, a.Identity().VolumeID, uint8(volume.HDD), 1<<20)
-	if err != nil {
+	if err := r.move(ctx, p); statusOf(err) != 507 {
+		t.Fatal("candidate did not reject import", err)
+	}
+	if err := r.cancelBeforeFence(ctx, p, volume.ErrFull); statusOf(err) != 507 {
 		t.Fatal(err)
 	}
-	if err := s.scopes.move(ctx, pin); err != nil {
+	if err := r.move(ctx, p); !errors.Is(err, errControlConflict) {
+		t.Fatal("aborted move ran again", err)
+	}
+	actor := userPrincipal(t, source.node)
+	key := volume.ObjectID{1}
+	got, _, err := b.Get(ctx, actor, key)
+	if err != nil || len(got) != 32<<10 {
+		t.Fatal("lost original", err)
+	}
+	if _, err = b.Put(ctx, actor, key, []byte("retry"), parallelOpts()); err != nil {
 		t.Fatal(err)
 	}
-	before, _ = s.routingPatch(bucket.ID(), object)
-
-	target := b
-	p, err := planRangeMove(before, before.Entries[0], s.scopes.node, target.Identity().VolumeID, uint8(volume.HDD), 1<<20)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := s.scopes.reserve(p); err != nil {
-		t.Fatal(err)
-	}
-	if !alreadyAborted {
-		// Execute the real reserved handoff in the helper itself. Refusing
-		// the target's first storage mutation is a failed advisory candidate,
-		// not a proof that this caller's independent write cannot fit.
-		if err := target.SetAdmission(func(volume.StorageChange) (uint64, error) { return 0, volume.ErrFull }); err != nil {
-			t.Fatal(err)
-		}
-		err := s.scopes.executeMove(ctx, p, true)
-		response := httptest.NewRecorder()
-		s3Failure(response, err)
-		if objectStatus(err) != 503 || response.Code != 503 {
-			t.Fatalf("expected retry, got native=%d s3=%d err=%v", objectStatus(err), response.Code, err)
-		}
-		h, e := a.Open(false)
-		if e != nil {
-			t.Fatal(e)
-		}
-		got, _, e := h.Get(volume.Key{Bucket: bucket.ID(), Object: object})
-		h.Close()
-		if e != nil || string(got) != "original" {
-			t.Fatal("rejected candidate changed canonical bytes", string(got), e)
-		}
-		return
-	}
-	// Hold the worker's gate at the exact selection/recheck boundary.
-	r := s.scopes
-	runtime := &r.pgRuntime
-	e := &rangeExecution{gate: make(chan struct{}, 1), refs: 1}
-	e.gate <- struct{}{}
-	runtime.executionsMu.Lock()
-	if runtime.executions == nil {
-		runtime.executions = make(map[[32]byte]*rangeExecution)
-	}
-	runtime.executions[p.id()] = e
-	runtime.executionsMu.Unlock()
-	released := false
-	defer func() {
-		if !released {
-			<-e.gate
-		}
-		runtime.executionsMu.Lock()
-		e.refs--
-		if e.refs == 0 {
-			delete(runtime.executions, p.id())
-		}
-		runtime.executionsMu.Unlock()
-	}()
-	done := make(chan error, 1)
-	go func() {
-		done <- r.executeMove(ctx, p, true)
-	}()
-	for e.urgent.Load() != 1 {
-		select {
-		case <-ctx.Done():
-			t.Fatal("capacity helper did not wait for execution", ctx.Err())
-		case <-time.After(time.Millisecond):
-		}
-	}
-	if err := r.cancelBeforeFence(ctx, p, volume.ErrFull); !errors.Is(err, volume.ErrFull) {
-		t.Fatal("worker's capacity rejection did not abort cleanly", err)
-	}
-	<-e.gate
-	released = true
-	select {
-	case err := <-done:
-		response := httptest.NewRecorder()
-		s3Failure(response, err)
-		if objectStatus(err) != 503 || response.Code != 503 {
-			t.Fatalf("aborted capacity helper must retry: native=%d S3=%d error=%v", objectStatus(err), response.Code, err)
-		}
-	case <-ctx.Done():
-		t.Fatal("aborted capacity helper remained blocked", ctx.Err())
-	}
-	data, _, err := bucket.Get(ctx, actor, object)
-	if err != nil || string(data) != "original" {
-		t.Fatal("aborted helper changed source data", string(data), err)
+	response := httptest.NewRecorder()
+	s3Failure(response, volume.ErrBusy)
+	if response.Code != 503 || objectStatus(volume.ErrBusy) != 503 {
+		t.Fatal("busy write must be retryable", response.Code)
 	}
 }

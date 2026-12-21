@@ -6,7 +6,7 @@ import (
 	"sync/atomic"
 )
 
-// A worker and a foreground helper share the same execution. Helpers raise
+// The worker owns the transfer. Foreground mutations raise
 // its priority while waiting; they never start a second snapshot transfer.
 // Entries live only while callers hold a reference, including gate waiters.
 type rangeExecution struct {
@@ -17,7 +17,7 @@ type rangeExecution struct {
 }
 type rangeExecutionKey struct{}
 
-func (r *rangeManager) executeMove(ctx context.Context, p rangePlan, foreground bool) error {
+func (r *rangeManager) move(ctx context.Context, p rangePlan) error {
 	id := p.id()
 	runtime := &r.pgRuntime
 	runtime.executionsMu.Lock()
@@ -30,15 +30,9 @@ func (r *rangeManager) executeMove(ctx context.Context, p rangePlan, foreground 
 		runtime.executions[id] = e
 	}
 	e.refs++
-	if foreground {
-		e.urgent.Add(1)
-	}
 	runtime.executionsMu.Unlock()
 	defer func() {
 		runtime.executionsMu.Lock()
-		if foreground {
-			e.urgent.Add(-1)
-		}
 		e.refs--
 		if e.refs == 0 {
 			delete(runtime.executions, id)

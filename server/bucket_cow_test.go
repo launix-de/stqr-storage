@@ -176,7 +176,7 @@ func TestBucketCOWConcurrentMaterializationCannotOverwriteUserData(t *testing.T)
 }
 
 func TestBucketCOWNativeCloneReadWriteAndSparse(t *testing.T) {
-	s := testServer(t)
+	s := startDaemonTestNode(t, t.TempDir()+"/cow.yaml", nil, true).node
 	addTestVolume(t, s, "cow-data", "hdd", 32<<20)
 	a, _ := createProtocolBucket(t, s, "cow-source")
 	b, _ := createProtocolBucket(t, s, "cow-copy")
@@ -239,7 +239,7 @@ func TestBucketCOWNativeCloneReadWriteAndSparse(t *testing.T) {
 }
 
 func TestBucketCOWFilesystemFsckPreservesSource(t *testing.T) {
-	s := testServer(t)
+	s := startDaemonTestNode(t, t.TempDir()+"/cow.yaml", nil, true).node
 	addTestVolume(t, s, "cow-fsck-data", "hdd", 32<<20)
 	source, _ := createProtocolBucket(t, s, "cow-fsck-source")
 	target, _ := createProtocolBucket(t, s, "cow-fsck-copy")
@@ -306,7 +306,7 @@ func TestBucketCOWFilesystemFsckPreservesSource(t *testing.T) {
 }
 
 func TestBucketCOWSubscriptionUsesNoReadMaterializationAndEnforcesOriginalGrant(t *testing.T) {
-	s := testServer(t)
+	s := startDaemonTestNode(t, t.TempDir()+"/cow.yaml", nil, true).node
 	addTestVolume(t, s, "cow-sub-data", "hdd", 16<<20)
 	source, _ := createProtocolBucket(t, s, "cow-sub-source")
 	target, _ := createProtocolBucket(t, s, "cow-sub-copy")
@@ -585,7 +585,7 @@ func TestBucketCOWInterruptedMaterializationRecoversAfterPrimaryRestart(t *testi
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	actor := userPrincipal(t, primary.node)
+	actor := userPrincipal(t, first.node)
 	a, _ = primary.node.Bucket(a.ID())
 	if _, err := a.Put(ctx, actor, id, []byte("before"), volume.Options{RequestID: volume.ID(client.NewRequestID())}); err != nil {
 		t.Fatal(err)
@@ -637,8 +637,13 @@ func TestBucketCOWInterruptedMaterializationRecoversAfterPrimaryRestart(t *testi
 	if !foundPrepared {
 		t.Fatal("test did not reach a durable private PREPARE")
 	}
+	issuer := primary == first
 	primary = restartDaemonTestNode(t, primary)
 	offline = restartDaemonTestNode(t, offline)
+	first = offline
+	if issuer {
+		first = primary
+	}
 	local, _ = primary.node.Bucket(b.ID())
 	nextID, err := local.cowMaterializationRequest(id, proof)
 	if err != nil || nextID == pendingID {
@@ -648,7 +653,7 @@ func TestBucketCOWInterruptedMaterializationRecoversAfterPrimaryRestart(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer snapshot.close()
+	defer func() { snapshot.close() }()
 	deadline = time.Now().Add(10 * time.Second)
 	for {
 		err = (cowServerObjects{server: primary.node}).materialize(context.WithValue(ctx, cowProofKey{}, proof), b.ID(), id, snapshot)
@@ -678,14 +683,16 @@ func TestBucketCOWInterruptedMaterializationRecoversAfterPrimaryRestart(t *testi
 	}
 	// A fresh, still unmaterialized clone remains readable through an existing
 	// required source replica when the source primary is offline.
-	readCopy := replicaTestBucket(t, primary.node, group, "cow-resume-read-replica")
+	readCopy := replicaTestBucket(t, first.node, group, "cow-resume-read-replica")
 	e = client.Encoder{}
 	e.ID(client.ID(a.ID()))
 	e.ID(client.ID(readCopy.ID()))
-	if _, err = primary.node.executeBucketCopy(ctx, client.Message{Kind: client.Request, Opcode: client.BucketClone, ID: client.NewRequestID(), Body: e.B}, userPrincipal(t, primary.node)); err != nil {
+	if _, err = primary.node.executeBucketCopy(ctx, client.Message{Kind: client.Request, Opcode: client.BucketClone, ID: client.NewRequestID(), Body: e.B}, userPrincipal(t, first.node)); err != nil {
 		t.Fatal(err)
 	}
-	credentials := primary.node.cfg.Auth.BootstrapAdmin
+	credentials := first.node.cfg.Auth.BootstrapAdmin
+	snapshot.close()
+	snapshot = nil
 	primary.close()
 	reader, err := client.Dial(ctx, offline.node.cfg.Node.Advertise, credentials.Username, credentials.Password, client.ID(readCopy.ID()), "fs")
 	if err != nil {
@@ -700,7 +707,7 @@ func TestBucketCOWInterruptedMaterializationRecoversAfterPrimaryRestart(t *testi
 }
 
 func TestBucketCOWDeletingLeafDoesNotBlockParentWrites(t *testing.T) {
-	s := testServer(t)
+	s := startDaemonTestNode(t, t.TempDir()+"/cow.yaml", nil, true).node
 	addTestVolume(t, s, "cow-delete-leaf", "hdd", 16<<20)
 	parent, _ := createProtocolBucket(t, s, "cow-delete-leaf-parent")
 	child, _ := createProtocolBucket(t, s, "cow-delete-leaf-child")
@@ -734,7 +741,7 @@ func TestBucketCOWDeletingLeafDoesNotBlockParentWrites(t *testing.T) {
 }
 
 func TestBucketCOWDeletingIntermediateBucketPreservesDifferentNeighborViews(t *testing.T) {
-	s := testServer(t)
+	s := startDaemonTestNode(t, t.TempDir()+"/cow.yaml", nil, true).node
 	addTestVolume(t, s, "cow-delete", "hdd", 16<<20)
 	a, _ := createProtocolBucket(t, s, "cow-delete-a")
 	b, _ := createProtocolBucket(t, s, "cow-delete-b")
@@ -951,7 +958,7 @@ func TestBucketCOWCloneLogicalQuotaAndCachedMaterialization(t *testing.T) {
 				node, _ := startAutomaticDaemonPair(t, false)
 				s = node.node
 			} else {
-				s = testServer(t)
+				s = startDaemonTestNode(t, t.TempDir()+"/cow.yaml", nil, true).node
 			}
 			addTestVolume(t, s, "quota-cow", "hdd", 8<<20)
 			source := createQuotaBucket(t, s, "quota-source", "logical", 0, 0)
@@ -999,7 +1006,7 @@ func TestBucketCOWCloneLogicalQuotaAndCachedMaterialization(t *testing.T) {
 }
 
 func TestBucketCOWRecursiveRangeReadCopiesOnlyObservedBytes(t *testing.T) {
-	s := testServer(t)
+	s := startDaemonTestNode(t, t.TempDir()+"/cow.yaml", nil, true).node
 	addTestVolume(t, s, "cow-ranges", "hdd", 32<<20)
 	ctx := context.Background()
 	actor := userPrincipal(t, s)
@@ -1056,7 +1063,7 @@ func TestBucketCOWRecursiveRangeReadCopiesOnlyObservedBytes(t *testing.T) {
 }
 
 func TestBucketCOWRecursiveNativeMutations(t *testing.T) {
-	s := testServer(t)
+	s := startDaemonTestNode(t, t.TempDir()+"/cow.yaml", nil, true).node
 	addTestVolume(t, s, "recursive-native", "hdd", 16<<20)
 	ctx := context.Background()
 	actor := userPrincipal(t, s)
@@ -1136,7 +1143,7 @@ func TestBucketCOWRecursiveNativeMutations(t *testing.T) {
 }
 
 func TestCOWGenerationForksDoNotWriteAbsenceRecords(t *testing.T) {
-	s := testServer(t)
+	s := startDaemonTestNode(t, t.TempDir()+"/cow.yaml", nil, true).node
 	addTestVolume(t, s, "forks", "hdd", 32<<20)
 	root, _ := createProtocolBucket(t, s, "root")
 	first, _ := createProtocolBucket(t, s, "first")

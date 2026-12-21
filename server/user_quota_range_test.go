@@ -22,7 +22,7 @@ func quotaTestDial(t *testing.T, ctx context.Context, n *daemonTestNode, b *Buck
 }
 
 func TestUserQuotaCOWLogicalPrefixCut(t *testing.T) {
-	s := testServer(t)
+	s := startDaemonTestNode(t, t.TempDir()+"/quota.yaml", nil, false).node
 	addTestVolume(t, s, "logical-prefix", "hdd", 16<<20)
 	parent, _ := createProtocolBucket(t, s, "logical-prefix-parent")
 	child, _ := createProtocolBucket(t, s, "logical-prefix-child")

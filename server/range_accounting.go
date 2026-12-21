@@ -2,10 +2,8 @@
 package server
 
 import (
-	"errors"
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
-	"sort"
 )
 
 func accountingPrefix(p rangePlan) volume.AccountingRange {
@@ -206,94 +204,6 @@ func appendAccountingChange(out []volume.AccountingOwnershipChange, c volume.Acc
 		out = append(out[:len(out)-2], a)
 	}
 	return out
-}
-
-// Request IDs have their own index. A bounded point lookup avoids keeping a
-// per-request seen set while choosing one authoritative copy for the digest.
-func snapshotRequest(h *volume.Handle, id volume.ID) (volume.RequestRecord, bool, error) {
-	cursor := id
-	for i := len(cursor) - 1; i >= 0; i-- {
-		if cursor[i] != 0 {
-			cursor[i]--
-			break
-		}
-		cursor[i] = 255
-	}
-	records, err := h.ScanRequestRecords(&cursor, 1)
-	if err != nil {
-		return volume.RequestRecord{}, false, err
-	}
-	if len(records) == 0 || records[0].ID != id {
-		return volume.RequestRecord{}, false, nil
-	}
-	return records[0], true, nil
-}
-func snapshotAuthoritativeRequest(h *volume.Handle, p rangePlan, id volume.ID) (volume.RequestRecord, bool, error) {
-	record, found, err := snapshotRequest(h, id)
-	if err != nil || !found {
-		return record, found, err
-	}
-	if p.Before.Entries[0].Locations[0].Volume == (client.ID{}) {
-		row, e := h.AccountingForRequest(id)
-		if e != nil {
-			return volume.RequestRecord{}, false, e
-		}
-		if row.Imported {
-			return volume.RequestRecord{}, false, nil
-		}
-	}
-	return record, true, nil
-}
-func (r *rangeManager) snapshotReceiptOwner(p rangePlan, record volume.RequestRecord) (*volume.Volume, error) {
-	if selected, err := r.selectSnapshotSource(p, record.Key); err == nil {
-		h, e := selected.Open(false)
-		if e != nil {
-			return nil, e
-		}
-		actual, found, e := snapshotAuthoritativeRequest(h, p, record.ID)
-		h.Close()
-		if e != nil {
-			return nil, e
-		}
-		if found {
-			if actual != record {
-				return nil, volume.ErrRequestID
-			}
-			return selected, nil
-		}
-	} else if !errors.Is(err, volume.ErrNotFound) {
-		return nil, err
-	}
-	stores := r.sourceVolumes(p)
-	if p.Source == p.Target {
-		local, err := r.destination(p)
-		if err != nil {
-			return nil, err
-		}
-		stores = append(stores, local)
-	}
-	sort.Slice(stores, func(i, j int) bool {
-		return stores[i].Identity().VolumeID.String() < stores[j].Identity().VolumeID.String()
-	})
-	for _, store := range stores {
-		h, err := store.Open(false)
-		if err != nil {
-			return nil, err
-		}
-		found, ok, err := snapshotAuthoritativeRequest(h, p, record.ID)
-		h.Close()
-		if err != nil {
-			return nil, err
-		}
-		if !ok {
-			continue
-		}
-		if found != record {
-			return nil, volume.ErrRequestID
-		}
-		return store, nil
-	}
-	return nil, volume.ErrNotFound
 }
 
 func (p rangePlan) inventoryPage(store *volume.Volume, seed *rangeAccountingSeed, after *volume.ObjectID) ([]volume.ObjectRecord, error) {

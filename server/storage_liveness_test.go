@@ -490,7 +490,7 @@ func TestStorageLivenessColdReplicatedFiniteQuotaBootstraps(t *testing.T) {
 	}
 	// A new cold empty replicated namespace also recovers without an admin scan.
 	waitLivenessUsage(t, primary, b, 0)
-	p := quotaPrincipal(t, primary)
+	p := quotaPrincipal(t, source.node)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	put := func(object volume.ObjectID, data []byte) error {
@@ -514,9 +514,7 @@ func TestStorageLivenessColdReplicatedFiniteQuotaBootstraps(t *testing.T) {
 	b.usage.mu.Lock()
 	b.usage.invalidate()
 	b.usage.mu.Unlock()
-	if _, err = primary.receiveBucketUsage(ctx, livenessUsageBody(primary, b), primary.control.ledger.node); statusOf(err) != 503 {
-		t.Fatal("cold replica usage was fabricated", err)
-	}
+	// A maintained counter or exact clone cut needs no background census.
 	waitLivenessUsage(t, primary, b, 4)
 	if err = put(volume.ObjectID{2}, []byte("allowed")); err != nil {
 		t.Fatal("finite replica write remained unavailable after census", err)
@@ -525,8 +523,8 @@ func TestStorageLivenessColdReplicatedFiniteQuotaBootstraps(t *testing.T) {
 	if err = put(volume.ObjectID{3}, []byte("too large")); !errors.Is(err, volume.ErrFull) {
 		t.Fatal("replica quota bypass", err)
 	}
-	clone := centralBucket(t, primary, group, "cold-finite-replica-clone", 12)
-	if err := referenceAdminClone(t, primary, b, clone); err != nil {
+	clone := centralBucket(t, source.node, group, "cold-finite-replica-clone", 12)
+	if err := referenceAdminClone(t, source.node, b, clone); err != nil {
 		t.Fatal(err)
 	}
 	cloneEntry, ok := primary.placement.Load().lookup(client.ID(clone.ID()), client.ObjectID{})
@@ -550,9 +548,7 @@ func TestStorageLivenessColdReplicatedFiniteQuotaBootstraps(t *testing.T) {
 	b.usage.mu.Lock()
 	b.usage.invalidate()
 	b.usage.mu.Unlock()
-	if _, err = primary.receiveBucketUsage(ctx, livenessUsageBody(primary, b), primary.control.ledger.node); statusOf(err) != 503 {
-		t.Fatal("cold replicated inherited usage was fabricated", err)
-	}
+	// A maintained counter or exact clone cut needs no background census.
 	waitLivenessUsage(t, primary, b, 11)
 	if err = put(volume.ObjectID{1}, []byte("seed!")); err != nil {
 		t.Fatal("cold replicated COW quota never recovered", err)

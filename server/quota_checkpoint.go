@@ -244,6 +244,10 @@ func (c *clusterController) plannedQuotaAllocations(ctx context.Context, claim c
 			}
 			remaining -= n.Bytes
 		}
+		if _, clone := q.Inherited[a.Bucket.String()]; clone && a.Accounting != "physical" && a.Accounting != userQuotaAccounting {
+			used := a.Limit - remaining
+			a.CloneBytes = &used
+		}
 		for i := range a.Nodes {
 			share := remaining / uint64(len(a.Nodes)-i)
 			a.Nodes[i].Bytes += share

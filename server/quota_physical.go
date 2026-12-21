@@ -224,12 +224,6 @@ func validatePhysicalReservations(view *systemView) error {
 	return nil
 }
 
-func quotaAccounting(a string) string {
-	if a == "" {
-		return "logical"
-	}
-	return a
-}
 func (s *Server) quotaVolumes() []*volume.Volume {
 	s.mu.RLock()
 	defer s.mu.RUnlock()

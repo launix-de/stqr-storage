@@ -6,7 +6,7 @@ import (
 	"context"
 	"math/big"
 	"path/filepath"
-	"sort"
+
 	"sync"
 	"time"
 
@@ -22,6 +22,9 @@ type quotaNodeAllocation struct {
 	Bytes, Grants, Ranges uint64
 }
 type quotaAllocation struct {
+	// Recorded before allocating unused credit. Only an unchanged, empty
+	// clone delta can reuse this logical size after a cold start.
+	CloneBytes    *uint64 `json:",omitempty"`
 	Bucket, Epoch client.ID
 	Limit         uint64
 	Accounting    string `json:",omitempty"`
@@ -266,10 +269,6 @@ func (q *quotaManager) fulfilled(bucket volume.ID, object volume.ObjectID) {
 			return
 		}
 	}
-}
-
-func sortQuotaNodes(nodes []quotaNodeAllocation) {
-	sort.Slice(nodes, func(i, j int) bool { return nodes[i].Node.String() < nodes[j].Node.String() })
 }
 
 func (q *quotaManager) requestActivation(bucket volume.ID, object volume.ObjectID, allowance uint64) bool {

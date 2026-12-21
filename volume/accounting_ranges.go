@@ -393,11 +393,25 @@ func (v *Volume) SeedAccountingRange(t AccountingRangeToken, total AccountingRan
 }
 
 func (v *Volume) QueryAccountingRange(r AccountingRange) (AccountingRangeTotals, bool, error) {
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	return v.queryAccountingRangeLocked(r)
+}
+
+// TryQueryAccountingRange reads the same counters without waiting behind a
+// writer. A busy volume gives no evidence about the contents of the range.
+func (v *Volume) TryQueryAccountingRange(r AccountingRange) (AccountingRangeTotals, bool, error) {
+	if !v.mu.TryRLock() {
+		return AccountingRangeTotals{}, false, ErrBusy
+	}
+	defer v.mu.RUnlock()
+	return v.queryAccountingRangeLocked(r)
+}
+
+func (v *Volume) queryAccountingRangeLocked(r AccountingRange) (AccountingRangeTotals, bool, error) {
 	if !validAccountingRange(r) {
 		return AccountingRangeTotals{}, false, ErrRange
 	}
-	v.mu.RLock()
-	defer v.mu.RUnlock()
 	if err := v.check(false); err != nil {
 		return AccountingRangeTotals{}, false, err
 	}

@@ -91,32 +91,6 @@ func checkedUserQuotaSum(total, n uint64) (uint64, error) {
 	return total + n, nil
 }
 
-func isUserQuotaDescription(d BucketDescription) bool {
-	return d.PrefixOwnerID != "" && d.ID == userQuotaDomain(d.PrefixOwnerID).String()
-}
-func userQuotaDescriptions(accounts accountsImage, descriptions []BucketDescription) ([]BucketDescription, error) {
-	out := append([]BucketDescription(nil), descriptions...)
-	real := make(map[string]bool, len(descriptions))
-	for _, d := range descriptions {
-		real[d.ID] = true
-	}
-	for _, u := range accounts.Users {
-		if u.PrefixQuota < 0 || u.PrefixQuota == 0 && len(userQuotaMembers(descriptions, u.ID)) == 0 {
-			continue
-		}
-		domain := userQuotaDomain(u.ID)
-		if real[domain.String()] {
-			return nil, fail(409, "bucket ID collides with account quota domain")
-		}
-		p := DefaultBucketPolicy()
-		p.PlacementGroup = ""
-		p.Limits.Unlimited = false
-		p.Limits.Absolute = uint64(u.PrefixQuota)
-		p.Limits.Accounting = "logical"
-		out = append(out, BucketDescription{ID: domain.String(), PrefixOwnerID: u.ID, Policy: p})
-	}
-	return out, nil
-}
 func userDomainMembersEqual(before, after []BucketDescription, owner string) bool {
 	a, b := userQuotaMembers(before, owner), userQuotaMembers(after, owner)
 	if len(a) != len(b) {

@@ -2,7 +2,6 @@
 package server
 
 import (
-	"crypto/sha256"
 	"reflect"
 
 	"github.com/launix-de/stqr-storage/client"
@@ -51,25 +50,6 @@ func (p rangePlan) validateReplicaTransition(old client.RangeEntry) error {
 		return client.ErrProtocol
 	}
 	return nil
-}
-
-func replicaTopologyDigest(p rangePlan, used uint64) [32]byte {
-	e := client.Encoder{B: mustRangeWire(p)}
-	if p.ReplicaPromote {
-		e.U64(used)
-	}
-	return sha256.Sum256(e.B)
-}
-
-func (r *rangeManager) replicaLogicalUsage(p rangePlan, store *volume.Volume) (uint64, error) {
-	totals, known, err := store.QueryAccountingRange(accountingPrefix(p))
-	if err != nil {
-		return 0, err
-	}
-	if !known {
-		return 0, fail(503, "replica range accounting is not yet established")
-	}
-	return addCapacity(totals.Ordinary.Logical, totals.Imported.Logical), nil
 }
 
 func (s *Server) replicaLocationAllowed(goal BucketPolicy, loc client.Location) bool {
@@ -132,15 +112,6 @@ func (r *rangeManager) replicaLocationState(loc client.Location) (online, draini
 		}
 	}
 	return false, false
-}
-
-func (r *rangeManager) replicaSetOnline(entry client.RangeEntry) bool {
-	for _, loc := range entry.Locations {
-		if online, _ := r.replicaLocationState(loc); !online {
-			return false
-		}
-	}
-	return true
 }
 
 // EVERYWHERE shrinks only as part of an explicitly requested membership leave.

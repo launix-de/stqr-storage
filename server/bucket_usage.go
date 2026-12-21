@@ -188,10 +188,8 @@ func (b *Bucket) updateUsage(old, next uint64, repeated bool, err error) {
 	u.bytes = u.bytes - old + next
 }
 
-// Fully pinned single-copy maps have one physical record per logical object.
-// Maintained ownership counters therefore give the exact logical total without
-// walking every object on a cold quota/dashboard read. Unbound maps, replicas
-// and inherited COW views keep the logical merge path.
+// Count each pinned range on its primary, including imported values. Replica
+// copies belong to physical usage only. Inherited bytes need a separate proof.
 func (b *Bucket) pinnedLogicalUsage() (uint64, bool, error) {
 	if b.server.storageWarming.Load() {
 		return 0, true, b.server.storageUnavailable()
@@ -245,22 +243,65 @@ func (b *Bucket) pinnedLogicalUsageReady() (uint64, bool, error) {
 	if stableForeignPrimaryCoverage(entries, s.control.ledger.node) {
 		return 0, true, nil
 	}
-	if inherited {
-		return 0, false, nil
-	}
+	var primaryBytes uint64
+	bound := true
 	for _, entry := range entries {
-		if entry.State != 0 || len(entry.Locations) != 1 || entry.Locations[0].Role != 0 {
+		if entry.State != 0 || len(entry.Locations) == 0 || entry.Locations[0].Role != 0 {
 			return 0, false, nil
 		}
+		loc := entry.Locations[0]
+		if loc.Node != s.control.ledger.node {
+			continue
+		}
+		if loc.Volume == (client.ID{}) {
+			if len(entry.Locations) > 1 {
+				return 0, false, nil
+			}
+			bound = false
+			continue
+		}
+		s.mu.RLock()
+		v := s.volumes[loc.Volume.String()]
+		s.mu.RUnlock()
+		if v == nil {
+			return 0, false, fail(503, "primary volume unavailable")
+		}
+		counts, known, err := v.store.TryQueryAccountingRange(volume.AccountingRange{Bucket: b.ID(), Start: volume.ObjectID(entry.Start), PrefixBits: entry.PrefixBits})
+		if err != nil {
+			return 0, false, foregroundUsageError(err)
+		}
+		if !known {
+			return 0, false, nil
+		}
+		if inherited {
+			// A whole-bucket clone cut applies to the sole primary only.
+			// Private writes, including empty objects and tombstones, invalidate it.
+			if len(entries) != 1 || entry.PrefixBits != 0 || counts.Ordinary.Records != 0 || counts.Imported.Records != 0 {
+				return 0, false, nil
+			}
+			q := findQuota(s.currentSystem.Load(), client.ID(b.ID()))
+			if q == nil || q.CloneBytes == nil {
+				return 0, false, nil
+			}
+			return *q.CloneBytes, true, nil
+		}
+		for _, n := range []uint64{counts.Ordinary.Logical, counts.Imported.Logical} {
+			if math.MaxUint64-primaryBytes < n {
+				return 0, false, volume.ErrRange
+			}
+			primaryBytes += n
+		}
+	}
+	if bound {
+		return primaryBytes, true, nil
+	}
+	if inherited {
+		return 0, false, nil
 	}
 	// Unbound placement may contain interrupted copies on multiple volumes.
 	// Exact zero counters exclude candidates without reading object descriptors.
 	// At most one nonempty candidate then proves there are no duplicate copies.
 	stores := s.quotaVolumes()
-	unbound := false
-	for _, entry := range entries {
-		unbound = unbound || entry.Locations[0].Volume == (client.ID{})
-	}
 	nonempty := 0
 	stamp := inventoryStamp(entries, client.ID{})
 	var total uint64
@@ -278,7 +319,7 @@ func (b *Bucket) pinnedLogicalUsageReady() (uint64, bool, error) {
 			if u.Physical != 0 || u.Logical != 0 || u.Objects != 0 {
 				nonempty++
 			}
-			if unbound && nonempty > 1 {
+			if nonempty > 1 {
 				return 0, false, nil
 			}
 			if u.Logical > math.MaxUint64-total {

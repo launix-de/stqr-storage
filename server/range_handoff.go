@@ -170,12 +170,9 @@ func (r *rangeManager) receiveKeyHandoff(m client.Message, actor client.ID, forc
 	before := store.ImportReservedPhysical()
 	defer r.consumed(t, store, before)
 	publish := func(write func(*volume.Handle) error) error {
-		h, ok, err := store.TryOpenBuffered()
+		h, err := store.Open(true)
 		if err != nil {
 			return err
-		}
-		if !ok {
-			return volume.ErrBusy
 		}
 		defer h.Close()
 		if err = write(h); err != nil {
@@ -274,7 +271,7 @@ func (r *rangeManager) guardMutationHandoff(bucket volume.ID, id volume.ObjectID
 			t.deleting.Add(1)
 			return func() { t.deleting.Done(); release() }, nil
 		}
-		wait := t.prioritize(id)
+		wait := r.prioritize(t, id)
 		release()
 		return nil, wait
 	}
@@ -282,7 +279,7 @@ func (r *rangeManager) guardMutationHandoff(bucket volume.ID, id volume.ObjectID
 }
 
 // Caller holds r.mu. Only unvisited keys need priority slots.
-func (t *rangeTxn) prioritize(id volume.ObjectID) *rangeSnapshotWait {
+func (r *rangeManager) prioritize(t *rangeTxn, id volume.ObjectID) *rangeSnapshotWait {
 	if t.priority == nil {
 		t.priority = make(map[volume.ObjectID]struct{})
 	}
@@ -292,7 +289,10 @@ func (t *rangeTxn) prioritize(id volume.ObjectID) *rangeSnapshotWait {
 	if t.changed == nil {
 		t.changed = make(chan struct{})
 	}
-	return &rangeSnapshotWait{activation: t.changed}
+	r.pgRuntime.executionsMu.Lock()
+	e := r.pgRuntime.executions[t.plan.id()]
+	r.pgRuntime.executionsMu.Unlock()
+	return &rangeSnapshotWait{activation: t.changed, execution: e}
 }
 
 // The local deletion has already released its write guards. OLD can now
@@ -303,7 +303,7 @@ func (r *rangeManager) finishDelete(ctx context.Context, bucket volume.ID, id vo
 		var wait *rangeSnapshotWait
 		for _, t := range r.activeBucketLocked(bucket) {
 			if t.plan.Source == r.node && t.plan.Target != r.node && t.plan.contains(id) && t.decision == nil && !t.cut.owns(id) && !t.aborted && !t.forceRetired {
-				wait = t.prioritize(id)
+				wait = r.prioritize(t, id)
 				break
 			}
 		}

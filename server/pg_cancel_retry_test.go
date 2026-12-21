@@ -136,7 +136,7 @@ func testAbortedPGCancellation(t *testing.T, deleteBucket, preparedOnly bool) {
 			t.Fatal(err)
 		}
 	} else {
-		if err = r.executeMove(ctx, p, false); !errors.Is(err, errControlConflict) {
+		if err = r.move(ctx, p); !errors.Is(err, errControlConflict) {
 			t.Fatal("aborted range retry", err)
 		}
 	}
@@ -167,7 +167,7 @@ func testAbortedPGCancellation(t *testing.T, deleteBucket, preparedOnly bool) {
 			t.Fatal(err)
 		}
 	} else {
-		if err = r.executeMove(ctx, p, false); !errors.Is(err, errControlConflict) {
+		if err = r.move(ctx, p); !errors.Is(err, errControlConflict) {
 			t.Fatal(err)
 		}
 	}

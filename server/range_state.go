@@ -526,6 +526,17 @@ func (r *rangeManager) reserve(p rangePlan, sourceBoot ...client.ID) error {
 			}
 			defer store.ReleaseAccountingRange(seed.token)
 		}
+		// An unrelated shadow must never become visible when the new owner
+		// is published. A retry of this transaction returned above.
+		if !p.ram() && !p.ReplicaRemove && !p.ReplicaPromote && !p.PolicyOnly {
+			counts, known, err := store.QueryAccountingRange(accountingPrefix(p))
+			if err != nil {
+				return err
+			}
+			if !known || counts.Imported.Objects != 0 || counts.Ordinary.Objects != 0 {
+				return fail(503, "handoff destination is not empty")
+			}
+		}
 		stats := store.Stats()
 		h, err := store.Open(false)
 		if err != nil {
@@ -904,26 +915,22 @@ func (w *rangeSnapshotWait) wait(ctx context.Context) error {
 		_, err = w.manager.commit(c)
 		return err
 	}
-	if w.activation != nil && w.execution == nil {
+	if w.activation != nil || w.execution != nil {
+		var finished <-chan struct{}
+		if e := w.execution; e != nil {
+			e.urgent.Add(1)
+			defer e.urgent.Add(-1)
+			finished = e.done
+		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-finished:
+			return nil
 		case <-w.activation:
 			return nil
 		case <-time.After(5 * time.Second):
-			return fail(503, "target still awaiting source decision")
-		}
-	}
-	if e := w.execution; e != nil {
-		e.urgent.Add(1)
-		defer e.urgent.Add(-1)
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-w.activation:
-			return nil
-		case <-e.done:
-			return nil
+			return fail(503, "key handoff still pending")
 		}
 	}
 	ticker := time.NewTicker(time.Millisecond)

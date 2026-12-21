@@ -10,10 +10,6 @@ import (
 	"github.com/launix-de/stqr-storage/volume"
 )
 
-func (r *rangeManager) move(ctx context.Context, p rangePlan) error {
-	return r.executeMove(ctx, p, false)
-}
-
 func (r *rangeManager) moveSerial(ctx context.Context, p rangePlan) (retErr error) {
 	defer r.pruneAccountingHints()
 	if err := r.validatePublishedMove(p); err != nil {
