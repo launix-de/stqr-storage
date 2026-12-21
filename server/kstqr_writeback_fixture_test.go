@@ -53,7 +53,6 @@ type kernelRangeGate struct {
 	visited            map[client.ObjectID]bool
 	failureLeaves      map[client.ObjectID]bool
 	failure            bool
-	failureFirst       client.ID
 	failurePending     map[client.ID]bool
 	failureRelease     chan struct{}
 	failureDelivered   int
@@ -66,26 +65,20 @@ func (g *kernelRangeGate) configureFailure(ids []client.ObjectID) {
 	g.failureLeaves = make(map[client.ObjectID]bool)
 	for _, id := range ids {
 		g.failureLeaves[id] = true
-		g.leaves[id] = true
 	}
 }
 
 func (g *kernelRangeGate) beginFailure() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	// Re-arm the same overlap check for the faulting read. Otherwise a
+	// fast first reply can fail the read before a sibling even arrives.
+	g.leaves = g.failureLeaves
+	g.seen, g.released = 0, false
+	g.release = make(chan struct{})
 	g.failure = true
 	g.failurePending = make(map[client.ID]bool)
 	g.failureRelease = make(chan struct{})
-}
-
-func (g *kernelRangeGate) failureReply(raw []byte) (bool, bool, <-chan struct{}) {
-	m, err := client.DecodeMessage(raw)
-	if err != nil {
-		return false, false, nil
-	}
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	return g.failure && g.failurePending[m.ID], m.ID == g.failureFirst, g.failureRelease
 }
 
 func (g *kernelRangeGate) deliveredFailure(raw []byte, first bool) {
@@ -103,7 +96,7 @@ func (g *kernelRangeGate) deliveredFailure(raw []byte, first bool) {
 func (g *kernelRangeGate) verifyFailure() (int, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if !g.failure || g.failureDelivered < 2 || g.failureOverlap == 0 || len(g.failurePending) != 0 {
+	if !g.failure || g.timedOut || g.failureDelivered < 2 || g.failureOverlap == 0 || len(g.failurePending) != 0 {
 		return g.failureDelivered, fmt.Errorf("failed read returned without draining its overlapping ranges: delivered=%d overlapping=%d pending=%d", g.failureDelivered, g.failureOverlap, len(g.failurePending))
 	}
 	g.failure = false
@@ -156,10 +149,7 @@ func (g *kernelRangeGate) request(raw []byte) {
 	if !g.leaves[leaf] {
 		return
 	}
-	if g.failure && g.failureLeaves[leaf] {
-		if g.failureFirst == (client.ID{}) {
-			g.failureFirst = m.ID
-		}
+	if g.failure {
 		g.failurePending[m.ID] = true
 	}
 	g.seen++
@@ -173,10 +163,10 @@ func (g *kernelRangeGate) request(raw []byte) {
 		g.released = true
 	}
 }
-func (g *kernelRangeGate) reply(raw []byte) (bool, bool, <-chan struct{}) {
+func (g *kernelRangeGate) reply(raw []byte) (bool, bool, <-chan struct{}, <-chan struct{}) {
 	m, err := client.DecodeMessage(raw)
 	if err != nil || m.Kind != client.Response {
-		return false, false, nil
+		return false, false, nil, nil
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -184,7 +174,10 @@ func (g *kernelRangeGate) reply(raw []byte) (bool, bool, <-chan struct{}) {
 	if ok {
 		delete(g.requests, m.ID)
 	}
-	return ok, first, g.release
+	if g.failurePending[m.ID] {
+		return ok, first, g.release, g.failureRelease
+	}
+	return ok, first, g.release, nil
 }
 func (g *kernelRangeGate) verify() error {
 	g.mu.Lock()
@@ -444,13 +437,24 @@ func (f *kernelWritebackFault) proxy(w http.ResponseWriter, r *http.Request, ups
 				downstream.Close()
 				return
 			}
-			selected, first, release := f.ranges.reply(raw)
+			selected, first, release, failureRelease := f.ranges.reply(raw)
 			if selected {
 				replies.Add(1)
 				go func() {
 					defer replies.Done()
-					if failed, failFirst, failureRelease := f.ranges.failureReply(raw); failed {
-						if failFirst {
+					if first {
+						select {
+						case <-release:
+						case <-time.After(2 * time.Second):
+							f.ranges.mu.Lock()
+							f.ranges.timedOut = true
+							f.ranges.mu.Unlock()
+						case <-ctx.Done():
+							return
+						}
+					}
+					if failureRelease != nil {
+						if first {
 							m, _ := client.DecodeMessage(raw)
 							m.Body = client.ResponseBody(403, nil, "injected selected-range rejection")
 							raw = client.EncodeMessage(m)
@@ -470,19 +474,8 @@ func (f *kernelWritebackFault) proxy(w http.ResponseWriter, r *http.Request, ups
 							downstream.Close()
 							return
 						}
-						f.ranges.deliveredFailure(raw, failFirst)
+						f.ranges.deliveredFailure(raw, first)
 						return
-					}
-					if first {
-						select {
-						case <-release:
-						case <-time.After(2 * time.Second):
-							f.ranges.mu.Lock()
-							f.ranges.timedOut = true
-							f.ranges.mu.Unlock()
-						case <-ctx.Done():
-							return
-						}
 					}
 					select {
 					case <-time.After(20 * time.Millisecond):
