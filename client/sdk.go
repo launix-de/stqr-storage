@@ -497,6 +497,9 @@ func (c *Client) do(ctx context.Context, opcode uint16, body []byte, id RequestI
 				if partial := partialStreamError(ctx, e); partial != nil {
 					return wireReply{}, partial
 				}
+				if websocket.IsCloseError(e, websocket.ClosePolicyViolation) {
+					return wireReply{}, ErrUnauthorized
+				}
 			}
 			var status *StatusError
 			if errors.As(e, &status) && (status.Status == 301 || status.Status == 302) {

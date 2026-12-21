@@ -1259,6 +1259,9 @@ static int request_payload(stqr_client *c, unsigned op, struct buf *body, stqr_i
     }
     c->timeout=budget;
     c->durability_lost=1;
+    /* A reconnect can finish after the replay deadline. Do not expose
+     * that channel as usable when the original outcome is still unknown. */
+    if(c->socket)broken(c);
     return -EINPROGRESS;
 }
 static int request(stqr_client *c, unsigned op, struct buf *body, stqr_id id, int mutation, struct buf *result, struct download *s) {
