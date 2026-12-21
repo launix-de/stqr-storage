@@ -196,7 +196,7 @@ func (r *rangeManager) runPGWorker(group string, worker pgRebuildWorker) {
 		releaseCatalog()
 		var err error
 		if ok {
-			if optional && !r.beginOptionalBalance(time.Now()) {
+			if !r.beginBalanceStep(time.Now(), optional) {
 				targets = nil
 				continue
 			}
@@ -204,6 +204,8 @@ func (r *rangeManager) runPGWorker(group string, worker pgRebuildWorker) {
 			started := time.Now()
 			err = r.move(ctx, plan)
 			cancel()
+			elapsed := time.Since(started)
+			r.finishBalanceStep(time.Now(), elapsed, optional || err == nil)
 			if errors.Is(err, ErrBucketNotFound) {
 				// A committed bucket deletion may also strand a started PG round
 				// before its range fences. Complete the ordinary, proof-backed
@@ -235,10 +237,6 @@ func (r *rangeManager) runPGWorker(group string, worker pgRebuildWorker) {
 					}
 					continue
 				}
-			}
-			elapsed := time.Since(started)
-			if optional || err == nil {
-				r.finishBalanceStep(time.Now(), elapsed, optional)
 			}
 			if optional {
 				targets = nil

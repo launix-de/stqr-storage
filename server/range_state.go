@@ -119,7 +119,7 @@ type rangeManager struct {
 	pressures        []rangePressure
 	capacityGoals    map[capacityGoalKey]*capacityGoal
 	balanceGroups    map[string]*placementBalanceGate
-	balanceBusy      bool
+	balanceActive    int
 	balanceRestUntil time.Time
 	mu               sync.Mutex
 	server           *Server

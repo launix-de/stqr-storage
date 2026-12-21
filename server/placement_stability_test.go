@@ -82,7 +82,7 @@ func TestRebalanceRestBudgetSharedAcrossGroups(t *testing.T) {
 		done.Add(1)
 		go func() {
 			defer done.Done()
-			if r.beginOptionalBalance(now) {
+			if r.beginBalanceStep(now, true) {
 				admitted.Add(1)
 			}
 		}()
@@ -95,10 +95,10 @@ func TestRebalanceRestBudgetSharedAcrossGroups(t *testing.T) {
 		t.Fatal("other PG ignored busy node")
 	}
 	r.finishBalanceStep(now.Add(10*time.Second), 10*time.Second, true)
-	if r.beginOptionalBalance(now.Add(49*time.Second)) || r.proposeOptionalBalance("b", now.Add(49*time.Second)) {
+	if r.beginBalanceStep(now.Add(49*time.Second), true) || r.proposeOptionalBalance("b", now.Add(49*time.Second)) {
 		t.Fatal("rest budget did not cover four times the transfer duration")
 	}
-	if !r.beginOptionalBalance(now.Add(50 * time.Second)) {
+	if !r.beginBalanceStep(now.Add(50*time.Second), true) {
 		t.Fatal("optional progress disabled permanently")
 	}
 }
@@ -155,18 +155,21 @@ func TestSharedForecastOptimizerConservesResidentWork(t *testing.T) {
 func TestRebalanceRequiredCompletionCannotReleaseOtherOptionalMove(t *testing.T) {
 	r := &rangeManager{server: &Server{}}
 	now := time.Now()
-	if !r.beginOptionalBalance(now) {
+	if !r.beginBalanceStep(now, true) {
 		t.Fatal("could not admit first optional move")
 	}
-	r.finishBalanceStep(now.Add(time.Second), 20*time.Second, false)
-	if r.beginOptionalBalance(now.Add(2 * time.Second)) {
+	if !r.beginBalanceStep(now, false) {
+		t.Fatal("mandatory transfer was blocked")
+	}
+	r.finishBalanceStep(now.Add(time.Second), 20*time.Second, true)
+	if r.beginBalanceStep(now.Add(2*time.Second), true) {
 		t.Fatal("required completion released a different worker's optional lease")
 	}
 	r.finishBalanceStep(now.Add(3*time.Second), time.Second, true)
-	if r.beginOptionalBalance(now.Add(50 * time.Second)) {
+	if r.beginBalanceStep(now.Add(50*time.Second), true) {
 		t.Fatal("shorter completion shortened existing rest")
 	}
-	if !r.beginOptionalBalance(now.Add(81 * time.Second)) {
+	if !r.beginBalanceStep(now.Add(81*time.Second), true) {
 		t.Fatal("node never left completed-move rest")
 	}
 }
@@ -254,5 +257,21 @@ func TestRebuildLoadRequiresSustainedQueueDelay(t *testing.T) {
 	}
 	if book.observeQueueDelay(start.Add(20*frame), 30*frame) {
 		t.Fatal("a gap in measurements counted as sustained contention")
+	}
+}
+
+func TestRebalanceTracksOverlappingMandatoryMoves(t *testing.T) {
+	r := &rangeManager{server: &Server{}}
+	now := time.Now()
+	if !r.beginBalanceStep(now, false) || !r.beginBalanceStep(now, false) {
+		t.Fatal("mandatory moves serialized")
+	}
+	r.finishBalanceStep(now, time.Second, false)
+	if r.beginBalanceStep(now, true) || r.proposeOptionalBalance("other", now) {
+		t.Fatal("optional work overtook running mandatory move")
+	}
+	r.finishBalanceStep(now, time.Second, true)
+	if r.beginBalanceStep(now, true) || !r.beginBalanceStep(now.Add(time.Hour), true) {
+		t.Fatal("rest not atomic with last completion")
 	}
 }

@@ -151,7 +151,7 @@ func TestPlacementTargetMapExecutesStorageClassDiff(t *testing.T) {
 	// The plan is solved once. Executing the second difference must not
 	// reconstruct or rescore the first range after its first copy has moved.
 	// A busy optional transfer and node rest must never delay class/replica repair.
-	source.node.scopes.balanceBusy = true
+	source.node.scopes.balanceActive = 1
 	source.node.scopes.balanceRestUntil = time.Now().Add(time.Hour)
 	m := source.node.scopes.buildPlacementTargets(group.String(), source.node.bucketSnapshots())
 	if m == nil || m.pending != 0 || len(m.targets) != 1 {

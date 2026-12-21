@@ -80,7 +80,7 @@ func (r *rangeManager) balanceGateLocked(group string) *placementBalanceGate {
 func (r *rangeManager) proposeOptionalBalance(group string, now time.Time, memberships ...uint64) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.balanceBusy || now.Before(r.balanceRestUntil) {
+	if r.balanceActive != 0 || now.Before(r.balanceRestUntil) {
 		return false
 	}
 	g := r.balanceGateLocked(group)
@@ -112,21 +112,24 @@ func (r *rangeManager) acceptOptionalBalance(group string, now time.Time, direct
 	defer r.mu.Unlock()
 	return r.balanceGateLocked(group).observe(now, direction, gain, movement)
 }
-func (r *rangeManager) beginOptionalBalance(now time.Time) bool {
+func (r *rangeManager) beginBalanceStep(now time.Time, optional bool) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.balanceBusy || now.Before(r.balanceRestUntil) {
+	// Mandatory work in disjoint groups can overlap. An optional move
+	// must wait for all running transfers and their published rest periods.
+	if optional && (r.balanceActive != 0 || now.Before(r.balanceRestUntil)) {
 		return false
 	}
-	r.balanceBusy = true
+	r.balanceActive++
 	return true
 }
-func (r *rangeManager) finishBalanceStep(now time.Time, elapsed time.Duration, optional bool) {
+func (r *rangeManager) finishBalanceStep(now time.Time, elapsed time.Duration, resting bool) {
 	rest := max(r.server.statistics.moveHorizon(), 4*min(elapsed, 6*time.Hour))
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if optional {
-		r.balanceBusy = false
+	r.balanceActive--
+	if !resting {
+		return
 	}
 	until := now.Add(rest)
 	if until.After(r.balanceRestUntil) {

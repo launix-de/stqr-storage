@@ -205,7 +205,7 @@ func TestDaemonPlacementImprovement(t *testing.T) {
 		}
 		s.scopes.mu.Lock()
 		// The authority cut precedes worker completion and its rest accounting.
-		ready = ready && !s.scopes.balanceBusy
+		ready = ready && s.scopes.balanceActive == 0
 		for _, txn := range s.scopes.activeBucketLocked(b.ID()) {
 			if s.scopes.active(txn) && txn.plan.contains(object) {
 				ready = false
@@ -224,7 +224,7 @@ func TestDaemonPlacementImprovement(t *testing.T) {
 		case <-ctx.Done():
 			s.scopes.mu.Lock()
 			gate := s.scopes.balanceGroups[group.String()]
-			t.Logf("balance gate=%+v busy=%v rest=%v error=%v", gate, s.scopes.balanceBusy, s.scopes.balanceRestUntil, s.scopes.lastError)
+			t.Logf("balance gate=%+v busy=%v rest=%v error=%v", gate, s.scopes.balanceActive, s.scopes.balanceRestUntil, s.scopes.lastError)
 			s.scopes.mu.Unlock()
 			diagnostic := s.scopes.buildPlacementTargetsAt(group.String(), s.bucketSnapshots(), time.Now().Add(dashboardRateInterval))
 			t.Logf("candidate=%+v deferred=%v pending=%d", diagnostic.improvement, diagnostic.deferred, diagnostic.pending)
