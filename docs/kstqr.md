@@ -235,7 +235,11 @@ fsync calls can therefore still limit sustained throughput. Automatic server
 mtime/ctime are assigned during publication, as for existing mmap writeback;
 explicit timestamp changes are ordered after prior local data publication.
 
-Ordinary reads validate their inode through a live object subscription. The
+Ordinary reads cache an inode snapshot returned by INVALIDATE. The first
+change retires that subscription and sends a payload-free notification.
+The next access obtains a new snapshot. A cached read can still see the
+previous value until the notification arrives. Conditional mutations use
+the server's CAS checks regardless of the cached value. The
 metadata cache starts at 8 MiB per bucket. Every half second it can double
 when at least seven eighths full with eight or more misses and at least a
 quarter of RAM available. Growth stops at 1/32 of RAM, clamped to 8–64 MiB.
@@ -255,8 +259,7 @@ eviction or disconnect forces a fresh lookup; unchanged directories are not
 repeatedly merged and sorted during stat calls. These proofs live only in RAM
 and do not change the object format.
 
-The protocol validates update hashes. Cursor gaps, multipart or unsupported
-changes and socket loss invalidate cached snapshots. Eviction unsubscribes; unmount
+Any notification or socket loss invalidates the affected cached snapshots. Eviction unsubscribes; unmount
 stops the reader, drains invalidation work and closes all connections. The reader
 reconnects after loss, but old snapshots remain invalid and resubscribe on demand.
 Reconnection also invalidates pages refaulted through the uncached fallback

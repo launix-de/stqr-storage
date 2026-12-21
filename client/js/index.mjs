@@ -34,8 +34,6 @@ export const OP = Object.freeze({
   BUCKET_INFO: 0x10c,
   SUBSCRIBE: 0x110,
   INVALIDATE: 0x123,
-  SHARE: 0x124,
-  SHARE_RELEASE: 0x125,
   UNSUBSCRIBE: 0x111,
   UPDATE: 0x112,
   MOVED: 0x113,
@@ -122,7 +120,7 @@ export function readInfo(r) {
 function transfer(r) {
   const mode = r.u8(),
     length = r.u64();
-  invariant(mode <= 1);
+  invariant(mode === 0 || mode === 2);
   const data = r.blob().slice();
   invariant(mode === 0 || data.length === 0);
   return {
@@ -319,8 +317,8 @@ class Transport {
       op = r.u16(),
       id = r.id(),
       body = r.take(r.b.length - r.at);
+    if (kind === 4) return this.stream(op, body);
     if (kind === 3) {
-      if ([13, 5, 6].includes(op)) return this.stream(op, body);
       if (op === OP.UPDATE) return this.client.update(this, body);
       if (op === OP.MOVED) {
         const q = new Reader(body),
@@ -405,54 +403,22 @@ class Transport {
       id = r.id(),
       p = this.pending.get(id);
     if (!p) return;
-    if (op === 13) {
-      invariant(!p.stream);
-      const length = r.u64();
-      if (r.bool()) readInfo(r);
-      if (r.bool()) {
-        r.u64();
-        r.u64();
-        r.u64();
-      }
-      r.done();
-      invariant(length <= BigInt(Number.MAX_SAFE_INTEGER));
-      invariant(
-        p.sink || length <= BigInt(p.maxBuffered),
-        "Use a streaming sink for large transfers",
-      );
-      p.stream = {
-        length,
-        chunks: [],
-        next: 0n,
-        part: 0n,
-        ended: false,
-      };
-      return;
+    const length = r.u64(), offset = r.u64(), data = r.blob();
+    r.done();
+    invariant(op === p.op && data.length > 0 && data.length <= CHUNK &&
+      length <= BigInt(Number.MAX_SAFE_INTEGER));
+    if (!p.stream) {
+      invariant(p.sink || length <= BigInt(p.maxBuffered),
+        "Use a streaming sink for large transfers");
+      p.stream = {length, chunks: [], next: 0n, ended: false};
     }
     const s = p.stream;
-    invariant(s && !s.ended);
-    if (op === 5) {
-      const part = r.u64(),
-        offset = r.u64(),
-        data = r.blob().slice();
-      r.done();
-      invariant(
-        part === s.part &&
-          offset === s.next &&
-          data.length <= CHUNK &&
-          s.next + BigInt(data.length) <= s.length,
-      );
-      if (p.sink) await p.sink(data);
-      else s.chunks.push(data);
-      s.next += BigInt(data.length);
-      s.part++;
-      return;
-    }
-    const length = r.u64();
-    r.done();
-    invariant(
-      length === s.length && s.next === s.length,
-    );
+    invariant(!s.ended && length === s.length && offset === s.next &&
+      s.next + BigInt(data.length) <= length);
+    if (p.sink) await p.sink(data);
+    else s.chunks.push(data);
+    s.next += BigInt(data.length);
+    if (s.next < length) return;
     if (!p.sink) {
       s.data = new Uint8Array(Number(s.length));
       let at = 0;
@@ -762,7 +728,7 @@ export class Client {
     let routed =
         body.length >= 80 &&
         ((op >= 0x100 && op <= 0x110) ||
-          op === OP.INVALIDATE || op === OP.SHARE ||
+          op === OP.INVALIDATE ||
           op === OP.LIST ||
           op === OP.ACCEPTED),
       oid = routed ? hex(body.subarray(16, 48)) : null;
@@ -1091,16 +1057,17 @@ export class Client {
       opcode = OP.ACCEPTED;
       base = new Writer().raw(base.subarray(0, 80)).u16(op).raw(base.subarray(80)).bytes();
     }
-    const body = new Writer().raw(base).u8(streamed ? 1 : 0).u64(length);
+    const body = new Writer().raw(base).u8(streamed ? 2 : 0).u64(length);
     body.blob(streamed ? new Uint8Array() : await chunkAt(0));
     const upload = streamed ? async (t, parent, signal) => {
-      for (let at = 0, part = 0; at < length; at += CHUNK, part++) {
+      for (let at = 0; at < length; at += CHUNK) {
         if (!t.pending.has(parent)) return;
         checkSignal(signal);
         const chunk = await chunkAt(at);
-        await t.send(5, new Writer().id(parent).u64(part).u64(at).blob(chunk).bytes(), newID(), 0, signal);
+        await t.send(t.pending.get(parent).op,
+          new Writer().id(parent).u64(length).u64(at).blob(chunk).bytes(),
+          newID(), 4, signal);
       }
-      if (t.pending.has(parent)) await t.send(6, new Writer().id(parent).u64(length).bytes(), newID(), 0, signal);
     } : null;
     const reply = await this.call(opcode, body.bytes(), {
         ...o,
@@ -1504,8 +1471,6 @@ export class Client {
     return new Fence().add(this);
   }
   async sync(o = {}) {
-    for (const sub of this.subscriptions.values())
-      if (sub.exclusive) await sub.release();
     for (const t of this.allTransports) {
       await this.syncConnection(t, o);
       for (const [boot, sequence] of t.durability) {
@@ -1527,19 +1492,11 @@ export class Client {
   async invalidate(oid, o = {}) {
     return this.listen(oid, o, OP.INVALIDATE);
   }
-  async share(oid, o = {}) {
-    if (!(this.capabilities & (1n << 28n))) throw new ProtocolError("SHARE unsupported");
-    if (o.ranged || o.resume != null || o.id != null)
-      throw RangeError("SHARE requires a new whole-object grant");
-    return this.listen(oid, o, OP.SHARE);
-  }
   async listen(oid, o, opcode) {
     const id = o.id ?? newID();
     if (this.subscriptions.has(id))
       throw RangeError("Duplicate subscription ID");
     const sub = new Subscription(this, id, { ...o, invalidate: opcode === OP.INVALIDATE });
-    sub.share = opcode === OP.SHARE;
-    sub.exclusive = sub.share && !!o.write;
     this.subscriptions.set(id, sub);
     const w = this.ref(oid)
       .id(id)
@@ -1548,13 +1505,11 @@ export class Client {
       .u64(range(o.length ?? 0n))
       .bool(o.resume != null);
     if (o.resume != null) w.u64(range(o.resume));
-    if (sub.share) w.bool(sub.exclusive);
     try {
       const reply = await this.call(opcode, w.bytes(), o),
         r = new Reader(reply.result);
       invariant(r.id() === id);
       sub.cursor = r.u64();
-      sub.grant = sub.cursor;
       sub.info = this.acceptInfo(readInfo(r));
       const t = transfer(r);
       r.done();
@@ -1666,16 +1621,6 @@ class Subscription {
       this.waiters = [];
       return;
     }
-    if (update.change === 5 && this.share) {
-      this.fail(new ProtocolError("SHARE recalled"));
-      if (this.exclusive) this.release().catch(error => { this.releaseError = error; });
-      else {
-        this.client.subscriptions.delete(this.id);
-        this.transport.send(OP.ACK, new Writer().id(this.id).u64(update.cursor).bytes(), newID(), 0)
-          .catch(error => this.transport.fail(error));
-      }
-      return;
-    }
     if (update.change === 5) {
       if (this.options.invalidate) {
         this.client.subscriptions.delete(this.id);
@@ -1736,7 +1681,6 @@ class Subscription {
     this.waiters = [];
   }
   snapshot() {
-    if (this.share && (this.closed || this.returning)) throw new ProtocolError("SHARE inactive");
     if (this.error) throw this.error;
     if (this.snapshotError) throw this.snapshotError;
     return {
@@ -1760,31 +1704,7 @@ class Subscription {
       this.waiters.push({ resolve, reject }),
     );
   }
-  replace(data) {
-    if (!this.exclusive || this.closed || this.returning || !(data instanceof Uint8Array))
-      throw new ProtocolError("No writable SHARE");
-    if (data.length > 2 ** 21) throw RangeError("SHARE replacement too large");
-    this.data = Uint8Array.from(data);
-    this.info = { ...this.info, length: BigInt(data.length) };
-    this.dirty = true;
-  }
-  release() {
-    if (!this.exclusive) return this.close();
-    if (!this.returning) {
-      const w = new Writer().id(this.id).u64(this.grant).bool(!!this.dirty);
-      if (this.dirty) w.blob(this.data);
-      this.returning = this.transport.request(OP.SHARE_RELEASE, w.bytes()).then(() => {
-        this.client.subscriptions.delete(this.id);
-        this.closed = true;
-        this.data = null;
-        for (const waiter of this.waiters) waiter.resolve({ done: true });
-        this.waiters = [];
-      });
-    }
-    return this.returning;
-  }
   async close() {
-    if (this.exclusive) return this.release();
     this.client.subscriptions.delete(this.id);
     if (!this.retired && !this.transport?.closed)
       await this.transport.request(

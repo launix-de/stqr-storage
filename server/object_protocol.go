@@ -141,7 +141,7 @@ func (s *Server) parseObjectEnvelope(m client.Message, ws *wsSession, p principa
 		} else if _, err := b.authorize(p, permission); err != nil {
 			return nil, d, err
 		}
-		if err := s.checkObjectOwner(bucketID, oid, (permission&BucketRead != 0 || m.Opcode == 0x0107) && m.Opcode != client.ObjectSubscribe && m.Opcode != client.ObjectInvalidate && m.Opcode != client.ObjectShare); err != nil && !bucketScoped {
+		if err := s.checkObjectOwner(bucketID, oid, (permission&BucketRead != 0 || m.Opcode == 0x0107) && m.Opcode != client.ObjectSubscribe && m.Opcode != client.ObjectInvalidate); err != nil && !bucketScoped {
 			return nil, d, err
 		}
 		patch, known := s.routingPatch(bucketID, oid)
@@ -300,13 +300,13 @@ func (s *Server) executeObjects(m client.Message, ws *wsSession, p principal) ([
 			e.V(n)
 			e.B = snapshot.inline(e.B)
 		} else {
-			sendErr := ws.sendPinnedObjectStream(ctx, m.ID, read)
+			sendErr := ws.sendPinnedObjectStream(ctx, m.Opcode, m.ID, read)
 			if sendErr != nil {
 				return nil, 0, sendErr
 			}
 			op.bucket.recordTraffic(p, n, 0)
 			op.bucket.recordRangeTraffic(p, op.object, n, 0)
-			encodeObjectTransfer(&e, 1, n, nil)
+			encodeObjectTransfer(&e, client.StreamBody, n, nil)
 		}
 		status := 200
 		if m.Opcode == 0x0101 {
@@ -332,15 +332,15 @@ func (s *Server) executeObjects(m client.Message, ws *wsSession, p principal) ([
 		mode := d.U8()
 		op.length = d.U64()
 		op.inline = d.Blob()
-		op.stream = mode == 1
-		if d.Done() != nil || mode > 1 || op.length > math.MaxInt64 || op.length > math.MaxUint64-op.offset {
+		op.stream = mode == client.StreamBody
+		if d.Done() != nil || (mode != 0 && !op.stream) || op.length > math.MaxInt64 || op.length > math.MaxUint64-op.offset {
 			return nil, 0, fail(400, "invalid mutation transfer")
 		}
 		if op.stream {
 			if accepted && (ws == nil || !ws.acceptedStreamsCap.Load()) {
 				return nil, 0, fail(501, "accepted streaming capability was not negotiated")
 			}
-			if len(op.inline) != 0 || ws == nil {
+			if op.length == 0 || len(op.inline) != 0 || ws == nil {
 				return nil, 0, fail(400, "streaming upload requires WebSocket")
 			}
 			if err = ws.beginObjectUpload(op, p); err != nil {
@@ -419,7 +419,7 @@ func (op *objectMutation) commit(ctx context.Context, p principal, src io.Reader
 	return e.B, 200, nil
 }
 
-var errObjectStaged = errors.New("object request staged until TRANSFER_END")
+var errObjectStaged = errors.New("object request staged until complete")
 
 type objectBudgetWriter struct {
 	dst       io.Writer

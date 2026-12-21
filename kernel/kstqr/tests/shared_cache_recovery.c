@@ -23,8 +23,8 @@ struct ks_cache{struct ks_fs*fs;struct mutex lock,wire;struct list_head lru;stqr
 struct ks_subscribe_result{struct completion done;int error;void*data;size_t size;stqr_info info;};
 #define GFP_NOFS 0
 #define STQR_CAP_SUBSCRIPTIONS 1
-#define STQR_CAP_SHARE (1U << 28)
 #define STQR_UPDATE_REPLACE 0
+#define STQR_UPDATE_INVALIDATED 6
 #define READ_ONCE(x) (x)
 #define atomic64_inc(p) (++*(p))
 #define container_of(p,t,m) ((t*)((char*)(p)-offsetof(t,m)))
@@ -58,22 +58,8 @@ static void init_completion(struct completion*c){c->done=false;}
 static void complete(struct completion*c){assert(!c->done);c->done=true;}
 typedef void(*complete_fn)(void*,int,int,void*,size_t,const stqr_info*);
 struct pending{complete_fn fn;void*arg;u64*cursor;};static struct pending pending[8];
-static int stqr_subscribe_async(stqr_client*c,stqr_object_id id,stqr_id sid,u64*cursor,complete_fn fn,void*arg){(void)c;(void)id;(void)sid;assert(active_fs->cache->wire.held);assert(pending_count<8);pending[pending_count++]=(struct pending){fn,arg,cursor};submits++;return 0;}
-static int stqr_subscribe(stqr_client*c,stqr_object_id id,stqr_id sid,int a,int b,int d,void*r,void**raw,size_t*size,stqr_info*info,u64*cursor){(void)c;(void)id;(void)sid;(void)a;(void)b;(void)d;(void)r;(void)raw;(void)size;(void)info;(void)cursor;return -ENOTCONN;}
-static unsigned share_reads;
-static int stqr_share_read_async(stqr_client *c, stqr_object_id id, stqr_id sid,
-                                 u64 *cursor, complete_fn fn, void *arg)
-{
-    assert(c->capabilities & STQR_CAP_SHARE);
-    share_reads++;
-    return stqr_subscribe_async(c, id, sid, cursor, fn, arg);
-}
-static int stqr_share(stqr_client *c, stqr_object_id id, stqr_id sid, int write,
-                      void **raw, size_t *size, stqr_info *info, u64 *cursor)
-{
-    assert(!write && (c->capabilities & STQR_CAP_SHARE));
-    return stqr_subscribe(c, id, sid, 0, 0, 0, NULL, raw, size, info, cursor);
-}
+static int stqr_invalidate_async(stqr_client*c,stqr_object_id id,stqr_id sid,int ranged,u64 off,u64 len,const u64*resume,u64*cursor,complete_fn fn,void*arg){assert(!ranged&&!off&&!len&&!resume);(void)c;(void)id;(void)sid;assert(active_fs->cache->wire.held);assert(pending_count<8);pending[pending_count++]=(struct pending){fn,arg,cursor};submits++;return 0;}
+static int stqr_invalidate(stqr_client*c,stqr_object_id id,stqr_id sid,int a,int b,int d,void*r,void**raw,size_t*size,stqr_info*info,u64*cursor){(void)c;(void)id;(void)sid;(void)a;(void)b;(void)d;(void)r;(void)raw;(void)size;(void)info;(void)cursor;return -ENOTCONN;}
 static void wait_for_completion(struct completion*done);
 #include "shared_cache_recovery_actual.h"
 static void lose(void){struct ks_cache*c=active_fs->cache;mutex_lock(&c->wire);update(c,NULL);mutex_unlock(&c->wire);assert(!c->available);}
@@ -86,8 +72,7 @@ int main(void){
  assert(!get(1));assert(submits==1&&f.cache_hits==0);assert(!get(1));assert(f.cache_hits==1&&submits==1);
  lose();assert(!find(&c,(stqr_object_id){{1}})->valid);assert(!get(2));assert(c.available&&f.rearms==1);assert(!get(2));assert(submits==2&&f.cache_hits==2);
  // A previously READY subscription can still deliver a queued push after
- // another owner supplied fresh coverage. Early only guards loading ACKs:
- // the existing valid-bit guard must also prevent old ready data resurrection.
+ // another owner supplied fresh coverage. A late payload must not revive it.
  struct cached_inode*old=find(&c,(stqr_object_id){{1}}),*fresh=find(&c,(stqr_object_id){{2}});
  assert(old&&old->ready&&!old->valid&&fresh&&fresh->valid);
  stqr_id fresh_sid=fresh->subscription;u64 fresh_cursor=fresh->cursor;
@@ -109,11 +94,15 @@ int main(void){
  f.cache_budget=c.bytes+sizeof(struct cached_inode)+2;assert(get(5)==-ENODATA&&!c.available);f.cache_budget=8U<<20;
  assert(!get(5));assert(c.available&&f.rearms==3);lose();assert(!c.available);assert(!get(6));assert(c.available&&f.rearms==4);
  assert(!pending_count&&!c.lock.held&&!c.wire.held);clear(&c);
- assert(!share_reads);
- client.capabilities |= STQR_CAP_SHARE;
- assert(!get(7) && !get(7) && share_reads == 1);
+ unsigned first=submits;
+ assert(!get(7) && !get(7) && submits == first + 1);
+ struct cached_inode *held=find(&c,(stqr_object_id){{7}});
+ stqr_update end={.subscription=held->subscription,.cursor=held->cursor+1,.parts=1,.change=STQR_UPDATE_INVALIDATED};
+ mutex_lock(&c.wire);update(&c,&end);mutex_unlock(&c.wire);
+ assert(!held->valid && !held->raw);
+ assert(!get(7) && submits == first + 2);
  lose();
- assert(!get(7) && share_reads == 2);
+ assert(!get(7) && submits == first + 3);
  clear(&c);
  client.capabilities = STQR_CAP_SUBSCRIPTIONS;
  // More than 2048 small descriptors must fit when the byte budget permits.

@@ -303,11 +303,11 @@ func (s *Server) serveWebSocket(w http.ResponseWriter, r *http.Request, p princi
 		}
 		m, memory, e := ws.readMemoryMessage(reader)
 		if errors.Is(e, errTransportMemory) {
-			if (m.Opcode == 5 || m.Opcode == 6 || m.Opcode == 7) && memory != nil && memory.parentKnown {
+			if (m.Kind == client.Continuation || m.Opcode == 7) && memory != nil && memory.parentKnown {
 				ws.rejectUploadMemoryOrdered(memory.parent)
 				continue
 			}
-			if (m.Kind == client.Request || m.Kind == client.FireAndForget) && m.Opcode != 5 && m.Opcode != 6 && m.Opcode != 7 {
+			if (m.Kind == client.Request || m.Kind == client.FireAndForget) && m.Opcode != 7 {
 				if !ws.rejectMemoryMessage(m) {
 					return
 				}
@@ -329,7 +329,7 @@ func (s *Server) serveWebSocket(w http.ResponseWriter, r *http.Request, p princi
 		if !ws.retainInputMemory(m, memory) {
 			return
 		}
-		if m.Kind != client.Request && m.Kind != client.FireAndForget {
+		if m.Kind != client.Continuation && m.Kind != client.Request && m.Kind != client.FireAndForget {
 			return
 		}
 		if isObjectSubscriptionControl(m.Opcode) {
@@ -350,7 +350,7 @@ func (s *Server) serveWebSocket(w http.ResponseWriter, r *http.Request, p princi
 			}
 			continue
 		}
-		if m.Opcode != 5 && m.Opcode != 6 && m.Opcode != 7 {
+		if m.Kind != client.Continuation && m.Opcode != 7 {
 			if !ws.tryAdmitClientMessage(m) {
 				ws.releaseInputMemory(m)
 				if !ws.rejectMemoryMessage(m) {
@@ -359,7 +359,7 @@ func (s *Server) serveWebSocket(w http.ResponseWriter, r *http.Request, p princi
 				continue
 			}
 		}
-		if usesObjectRequestContext(m.Opcode) {
+		if m.Kind != client.Continuation && usesObjectRequestContext(m.Opcode) {
 			if !ws.registerObjectContext(m.ID) {
 				return
 			}
@@ -374,7 +374,7 @@ func (s *Server) serveWebSocket(w http.ResponseWriter, r *http.Request, p princi
 		}
 		// Frame admission counts callbacks waiting for their own parent as well
 		// as active staging. The paid FIFO itself never rejects scheduling gaps.
-		if m.Opcode == 5 || m.Opcode == 6 || m.Opcode == 7 {
+		if m.Kind == client.Continuation || m.Opcode == 7 {
 			if !ws.uploadFrames.tryReserve(ws.done, len(m.Body), maxPendingUploadFrames, maxPendingUploadFrameBytes) {
 				ws.rejectUploadMemoryOrdered(memory.parent)
 				ws.releaseInputMemory(m)
@@ -629,7 +629,7 @@ func (ws *wsSession) requestLoop() {
 				})
 				continue
 			}
-			if m.Opcode == 5 || m.Opcode == 6 || m.Opcode == 7 {
+			if m.Kind == client.Continuation || m.Opcode == 7 {
 				d := client.Decoder{B: m.Body}
 				id := d.ID()
 				previous, finished := ws.takeUploadFrame(m, id)
@@ -710,7 +710,7 @@ func (ws *wsSession) executeRequest(m client.Message, p principal) {
 	if alreadySent {
 		status = -status
 	}
-	if usesObjectRequestContext(m.Opcode) {
+	if m.Kind != client.Continuation && usesObjectRequestContext(m.Opcode) {
 		ws.releaseObjectContext(m.ID)
 	}
 	ws.completeConnectionMessageBeforeReply(m, status, body, func() {

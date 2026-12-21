@@ -113,30 +113,12 @@ static void update(void *arg, const stqr_update *u)
 			       subscription_hash(u->subscription))
 		if (!memcmp(e->subscription.bytes, u->subscription.bytes, 16))
 	{
-		void *raw = NULL;
 		if (!e->ready) {
 			e->early = true;
 			goto out;
 		}
-		if (u->cursor && u->cursor <= e->cursor)
-			goto out;
-		if (e->valid && u->cursor == e->cursor + 1 && u->parts == 1 && !u->part &&
-		    u->change == STQR_UPDATE_REPLACE && !u->offset && u->size == u->length &&
-		    u->size <= (1U << 20) && u->size <= c->fs->cache_budget - (c->bytes - e->size))
-		{
-			raw = sq_alloc(u->size);
-			if (raw && u->size)
-				memcpy(raw, u->data, u->size);
-		}
+		/* INVALIDATE is one-shot. Never install data from a push. */
 		discard_data(c, e);
-		if (raw) {
-			e->raw = raw;
-			e->size = u->size;
-			e->info.length = u->length;
-			e->cursor = u->cursor;
-			e->valid = true;
-			c->bytes += e->size;
-		}
 		ks_queue_invalidation(c->fs, &e->id);
 		break;
 	}
@@ -469,7 +451,7 @@ int ks_cache_get(struct ks_fs *f, stqr_object_id id, void **p, size_t *n, stqr_i
 		goto out;
 	/* A shared SDK can lose one owner/subscription channel while other
 	 * channels keep serving GETs. It has no dedicated cache reader, so a
-	 * fresh SUBSCRIBE must be allowed to prove coverage again. Capability
+	 * fresh INVALIDATE must be allowed to prove coverage again. Capability
 	 * bits alone never re-enable cached data; only its validated ACK may. */
 	if (READ_ONCE(f->stopping) ||
 	    !(stqr_capabilities(c->client) & STQR_CAP_SUBSCRIPTIONS) ||
@@ -534,18 +516,16 @@ int ks_cache_get(struct ks_fs *f, stqr_object_id id, void **p, size_t *n, stqr_i
 	mutex_unlock(&c->lock);
 	if(c->shared) {
         struct ks_subscribe_result result={0};init_completion(&result.done);
-        if (stqr_capabilities(c->client) & STQR_CAP_SHARE)
-            err=stqr_share_read_async(c->client,id,e->subscription,&cursor,subscribe_completed,&result);
-        else
-            err=stqr_subscribe_async(c->client,id,e->subscription,&cursor,subscribe_completed,&result);
+        err = stqr_invalidate_async(c->client, id, e->subscription, 0, 0, 0,
+                                    NULL, &cursor, subscribe_completed, &result);
         mutex_unlock(cache_wire(c));
         if(!err){wait_for_completion(&result.done);err=result.error;}
         raw=result.data;size=result.size;meta=result.info;
         mutex_lock(cache_wire(c));
-    } else if (stqr_capabilities(c->client) & STQR_CAP_SHARE)
-        err = stqr_share(c->client, id, e->subscription, 0, &raw, &size, &meta, &cursor);
-    else err = stqr_subscribe(c->client, id, e->subscription, 0, 0, 0, NULL, &raw, &size, &meta,
-			     &cursor);
+    } else {
+        err = stqr_invalidate(c->client, id, e->subscription, 0, 0, 0, NULL,
+                              &raw, &size, &meta, &cursor);
+    }
     e->loading=false;
 	if (!err && size <= (1U << 20)) {
 		mutex_lock(&c->lock);

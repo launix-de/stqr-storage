@@ -65,6 +65,7 @@ type outboundObject struct {
 	credit  *sdkCredit
 	message Message
 	parent  ID
+	final   bool
 }
 type uploadFunc func(context.Context, *objectTransport, *pendingObject, ID) error
 type objectTransport struct {
@@ -347,7 +348,7 @@ func (t *objectTransport) writeLoop() {
 			} else if out.parent != (ID{}) {
 				parent := t.pending[out.parent]
 				valid = parent != nil
-				if valid && out.message.Opcode == 6 {
+				if valid && out.final {
 					parent.uploadFinished.Store(true)
 				}
 			}
@@ -412,15 +413,16 @@ func (t *objectTransport) readLoop() {
 				}
 				continue
 			}
-			if m.Opcode >= 5 && m.Opcode <= 6 || m.Opcode == 13 {
-				d := Decoder{B: m.Body}
-				id := d.ID()
-				if d.Err != nil {
-					t.fail(ErrProtocol)
-					return
-				}
-				t.queueReply(id, m)
+			continue
+		}
+		if m.Kind == Continuation {
+			d := Decoder{B: m.Body}
+			id := d.ID()
+			if d.Err != nil {
+				t.fail(ErrProtocol)
+				return
 			}
+			t.queueReply(id, m)
 			continue
 		}
 		if m.Kind != Response {
@@ -549,7 +551,7 @@ func (t *objectTransport) requestReplies(ctx context.Context, id ID, p *pendingO
 			continue
 		}
 		m := queued.message
-		if m.Kind == Push {
+		if m.Kind == Continuation {
 			err := t.streamMessage(m)
 			queued.credit.Release()
 			if err != nil {

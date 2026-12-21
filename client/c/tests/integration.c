@@ -106,12 +106,12 @@ int main(void) {
         object.bytes[0]^=0x65;
         o=fresh();CHECK(!stqr_put(c,object,"base",4,&o,&info));
         CHECK(!stqr_request_id(&sid));
-        CHECK(!stqr_share(c,object,sid,1,&data,&n,&info,&generation));
+        CHECK(!stqr_invalidate(c,object,sid,0,0,0,NULL,&data,&n,&info,&generation));
         CHECK(n==4 && !memcmp(data,"base",4));stqr_free(data);
-        CHECK(!stqr_share_release(c,sid,generation,1,"dirty",5));
-        CHECK(stqr_share_release(c,sid,generation,1,"stale",5)==-ESTALE);
+        CHECK(!stqr_unsubscribe(c,sid));
+        o=fresh();CHECK(!stqr_put(c,object,"dirty",5,&o,&info));
         CHECK(!stqr_request_id(&sid));
-        CHECK(!stqr_share(c,object,sid,0,&data,&n,&info,&generation));
+        CHECK(!stqr_invalidate(c,object,sid,0,0,0,NULL,&data,&n,&info,&generation));
         CHECK(n==5 && !memcmp(data,"dirty",5));stqr_free(data);data=NULL;
         CHECK(!stqr_unsubscribe(c,sid));
         o=fresh();CHECK(!stqr_delete(c,object,&o));

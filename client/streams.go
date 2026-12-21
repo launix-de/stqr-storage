@@ -30,11 +30,11 @@ func (e *incomingTransferError) outcome(id RequestID, mutation bool) error {
 }
 
 type incomingTransfer struct {
-	credit             *sdkCredit
-	sink               io.Writer
-	memory             *bytes.Buffer
-	length, next, part uint64
-	ended              bool
+	credit       *sdkCredit
+	sink         io.Writer
+	memory       *bytes.Buffer
+	length, next uint64
+	ended        bool
 }
 
 func (t *incomingTransfer) close() { t.credit.Release(); t.credit = nil; t.memory = nil; t.sink = nil }
@@ -80,24 +80,16 @@ func (t *objectTransport) streamMessage(m Message) error {
 	if p.canceled {
 		return nil
 	}
-	if p.opcode != objectGet && p.opcode != objectGetRange && p.opcode != ObjectSubscribe && p.opcode != ObjectInvalidate && p.opcode != ObjectShare {
+	if p.opcode != objectGet && p.opcode != objectGetRange && p.opcode != ObjectSubscribe && p.opcode != ObjectInvalidate {
 		return ErrProtocol
 	}
-	switch m.Opcode {
-	case 13:
-		if p.transfer != nil {
-			return ErrProtocol
-		}
-		total := d.U64()
-		if d.Bool() {
-			readObjectInfo(&d)
-		}
-		if d.Bool() {
-			d.U64()
-			d.U64()
-			d.U64()
-		}
-		if d.Done() != nil || total > math.MaxInt64 {
+	total, offset := d.U64(), d.U64()
+	data := d.Blob()
+	if d.Done() != nil || p.opcode != m.Opcode || total > math.MaxInt64 || len(data) == 0 || len(data) > transferChunk || offset > total || uint64(len(data)) > total-offset {
+		return ErrProtocol
+	}
+	if p.transfer == nil {
+		if offset != 0 {
 			return ErrProtocol
 		}
 		s := &incomingTransfer{length: total}
@@ -120,32 +112,20 @@ func (t *objectTransport) streamMessage(m Message) error {
 			s.sink = s.memory
 		}
 		p.transfer = s
-	case 5:
-		part, offset := d.U64(), d.U64()
-		data := d.Blob()
-		s := p.transfer
-		if d.Done() != nil || s == nil || s.ended || len(data) > transferChunk || part != s.part || offset != s.next || uint64(len(data)) > s.length-s.next {
-			return ErrProtocol
-		}
-		dst := s.sink
-		if n, e := dst.Write(data); e != nil || n != len(data) {
-			if e == nil {
-				e = io.ErrShortWrite
-			}
-			return &incomingTransferError{Cause: e}
-		}
-		s.next += uint64(len(data))
-		s.part++
-	case 6:
-		length := d.U64()
-		s := p.transfer
-		if d.Done() != nil || s == nil || s.ended || length != s.length || s.next != s.length {
-			return ErrProtocol
-		}
-		s.ended = true
-	default:
+	}
+	s := p.transfer
+	if s.length != total || s.ended || s.next != offset {
 		return ErrProtocol
 	}
+	dst := s.sink
+	if n, e := dst.Write(data); e != nil || n != len(data) {
+		if e == nil {
+			e = io.ErrShortWrite
+		}
+		return &incomingTransferError{Cause: e}
+	}
+	s.next += uint64(len(data))
+	s.ended = s.next == s.length
 	return nil
 }
 
@@ -205,7 +185,7 @@ func preparePayload(ctx context.Context, src io.Reader, length uint64) (*prepare
 }
 func (p *preparedPayload) encode(e *Encoder) {
 	if p.source != nil {
-		e.U8(1)
+		e.U8(StreamBody)
 	} else {
 		e.U8(0)
 	}
@@ -226,7 +206,7 @@ func (p *preparedPayload) uploader() uploadFunc {
 		}
 		defer scratch.Release()
 		buffer := make([]byte, transferChunk)
-		var off, part uint64
+		var off uint64
 		for off < p.length {
 			if pending.completed.Load() {
 				return errEarlyReply
@@ -241,10 +221,10 @@ func (p *preparedPayload) uploader() uploadFunc {
 			}
 			e := Encoder{}
 			e.ID(id)
-			e.U64(part)
+			e.U64(p.length)
 			e.U64(off)
 			e.Blob(buffer[:n])
-			if err := t.enqueue(ctx, outboundObject{credit: frameCredit, message: Message{Kind: FireAndForget, Opcode: 5, ID: NewRequestID(), Body: e.B}, parent: id}, true); err != nil {
+			if err := t.enqueue(ctx, outboundObject{credit: frameCredit, message: Message{Kind: Continuation, Opcode: pending.opcode, ID: NewRequestID(), Body: e.B}, parent: id, final: off+n == p.length}, true); err != nil {
 				select {
 				case <-t.done:
 					return errEarlyReply
@@ -253,12 +233,8 @@ func (p *preparedPayload) uploader() uploadFunc {
 				}
 			}
 			off += n
-			part++
 		}
-		end := Encoder{}
-		end.ID(id)
-		end.U64(p.length)
-		return t.enqueue(ctx, outboundObject{message: Message{Kind: FireAndForget, Opcode: 6, ID: NewRequestID(), Body: end.B}, parent: id}, true)
+		return nil
 	}
 }
 func (c *Client) writePayload(ctx context.Context, opcode uint16, id ObjectID, off uint64, src io.Reader, length uint64, opt MutationOptions) (AppendResult, error) {

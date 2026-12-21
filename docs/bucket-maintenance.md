@@ -19,11 +19,9 @@ policy and then sends the native clone command. Grants are independent and must
 be configured separately. Retrying uses the same operation ID.
 
 Clone publishes symmetric per-bucket connections through an ALL-member catalog
-change. Existing clients may stay connected; short write fences drain prior
-mutations. Before publishing a clone, the server blocks new exclusive SHARE
-grants on the source and recalls its active writers. A timeout or lost writer
-during recall fails the clone attempt. Existing readers can keep their grants.
-No object inventory or payload copy is needed up front. The reply's
+change. Existing clients may stay connected. A clone observes changes
+published before its creation boundary. Clients publish edits through
+ordinary object mutations. No object inventory or payload copy is needed up front. The reply's
 `objects=0` counts objects physically copied during this initial operation.
 Applications needing a consistent running database/VM image must flush or freeze
 their own writers around clone.

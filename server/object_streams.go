@@ -40,16 +40,16 @@ func objectUploadHeader(m client.Message) bool {
 	}
 	decodeObjectOptions(&d, m.ID)
 	mode := d.U8()
-	return d.Err == nil && (mode == 1)
+	return d.Err == nil && mode == client.StreamBody
 }
 
 type serverObjectUpload struct {
-	terminal   sync.Once
-	op         *objectMutation
-	payload    *volume.PayloadReservation
-	credit     *memorybudget.Credit
-	next, part uint64
-	finishing  bool // uploadMu; the commit goroutine owns the file while true
+	terminal  sync.Once
+	op        *objectMutation
+	payload   *volume.PayloadReservation
+	credit    *memorybudget.Credit
+	next      uint64
+	finishing bool // uploadMu; the commit goroutine owns the file while true
 }
 
 func (u *serverObjectUpload) close() {
@@ -244,30 +244,25 @@ func (ws *wsSession) objectTransfer(m client.Message, p principal, startCall fun
 		return nil
 	} // Late chunks after cancellation cannot recreate a request.
 	var err error
-	if m.Opcode == 5 {
-		part, offset := d.U64(), d.U64()
-		data := d.Blob()
-		if d.Done() != nil || part != u.part || offset != u.next || len(data) > 1<<20 || uint64(len(data)) > u.op.length-u.next {
-			err = fail(400, "invalid upload chunk")
-		} else {
-			var n int
-			n, err = u.payload.WriteAt(data, int64(offset))
-			if err == nil && n != len(data) {
-				err = io.ErrShortWrite
-			}
-			if err == nil {
-				u.next += uint64(len(data))
-				u.part++
-			}
+	wireOp := u.op.message.Opcode
+	if u.op.accepted {
+		wireOp = client.ObjectAccepted
+	}
+	length, offset := d.U64(), d.U64()
+	data := d.Blob()
+	if m.Kind != client.Continuation || m.Opcode != wireOp || d.Done() != nil || length != u.op.length || offset != u.next || len(data) == 0 || len(data) > 1<<20 || uint64(len(data)) > length-u.next {
+		err = fail(400, "invalid upload body")
+	} else {
+		var n int
+		n, err = u.payload.WriteAt(data, int64(offset))
+		if err == nil && n != len(data) {
+			err = io.ErrShortWrite
 		}
 		if err == nil {
-			return nil
-		}
-	} else {
-		length := d.U64()
-		if d.Done() != nil || length != u.op.length || u.next != length {
-			err = fail(400, "upload length mismatch")
-		} else {
+			u.next += uint64(n)
+			if u.next < length {
+				return nil
+			}
 			err = u.payload.Seal()
 			if err == nil {
 				runtime := client.ID{}
@@ -304,36 +299,24 @@ func (ws *wsSession) objectTransfer(m client.Message, p principal, startCall fun
 	ws.discardUpload(id)
 	return ws.finishUpload(u, nil, 0, err)
 }
-func (ws *wsSession) sendObjectStream(id client.ID, src io.Reader, length uint64) error {
+func (ws *wsSession) sendObjectStream(opcode uint16, id client.ID, src io.Reader, length uint64) error {
 	ctx := ws.objectContext(id)
-	e := client.Encoder{}
-	e.ID(id)
-	e.U64(length)
-	e.Bool(false)
-	e.Bool(false)
-	if err := ws.sendMessageContext(ctx, client.Message{Kind: client.Push, Opcode: 13, ID: client.NewRequestID(), Body: e.B}); err != nil {
-		return err
-	}
 	buffer := make([]byte, 1<<20)
-	var offset, part uint64
+	var offset uint64
 	for offset < length {
 		count := int(min(uint64(len(buffer)), length-offset))
 		if _, err := io.ReadFull(src, buffer[:count]); err != nil {
 			return err
 		}
-		e = client.Encoder{}
+		e := client.Encoder{}
 		e.ID(id)
-		e.U64(part)
+		e.U64(length)
 		e.U64(offset)
 		e.Blob(buffer[:count])
-		if err := ws.sendMessageContext(ctx, client.Message{Kind: client.Push, Opcode: 5, ID: client.NewRequestID(), Body: e.B}); err != nil {
+		if err := ws.sendMessageContext(ctx, client.Message{Kind: client.Continuation, Opcode: opcode, ID: client.NewRequestID(), Body: e.B}); err != nil {
 			return err
 		}
 		offset += uint64(count)
-		part++
 	}
-	e = client.Encoder{}
-	e.ID(id)
-	e.U64(length)
-	return ws.sendMessageContext(ctx, client.Message{Kind: client.Push, Opcode: 6, ID: client.NewRequestID(), Body: e.B})
+	return nil
 }

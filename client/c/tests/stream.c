@@ -8,27 +8,12 @@ static void info_wire(struct buf *b, stqr_u64 n) {
     put(b, (stqr_u8[16]){0}, 16);
     number(b, 1, 2);
 }
-static void begin(struct download *s, size_t n) {
+static int fragment(struct download *s, size_t total, size_t offset, const void *data, size_t n) {
     struct buf b = {0};
-    number(&b, n, 8);
-    number(&b, 0, 1);
-    number(&b, 0, 1);
-    assert(!stream_push(s, 13, &b));
-    drop(&b);
-}
-static void chunk(struct download *s, const void *data, size_t n) {
-    struct buf b = {0};
-    number(&b, 0, 8);
-    number(&b, 0, 8);
+    number(&b, total, 8);
+    number(&b, offset, 8);
     blob(&b, data, n);
-    assert(!stream_push(s, 5, &b));
-    drop(&b);
-}
-static int end(struct download *s, size_t n, int truncate) {
-    struct buf b = {0};
-    number(&b, n, 8);
-    b.n -= truncate;
-    int e = stream_push(s, 6, &b);
+    int e = receive_body(s, &b);
     drop(&b);
     return e;
 }
@@ -40,13 +25,9 @@ static void vector(size_t n) {
     void *out = NULL;
     size_t actual = 999;
     stqr_info info;
-    begin(&p.stream, n);
-    if (n)
-        chunk(&p.stream, data, n);
-    assert(!p.stream.ended);
-    assert(!end(&p.stream, n, 0));
+    if (n) assert(!fragment(&p.stream, n, 0, data, n) && p.stream.ended);
     info_wire(&b, n);
-    number(&b, 1, 1);
+    number(&b, n ? 2 : 0, 1);
     number(&b, n, 8);
     blob(&b, NULL, 0);
     assert(!async_decode_get(&c, &p, &b, &out, &actual, &info));
@@ -83,22 +64,13 @@ static stqr_id dispatch_ticket(stqr_client *c, unsigned id, struct dispatch_resu
     c->async_count++;
     return p->id;
 }
-static void dispatch_frame(stqr_client *c, stqr_id id, unsigned op, const char *data, size_t n) {
+static void dispatch_frame(stqr_client *c, stqr_id id, const char *data, size_t n) {
     struct buf b = {0};
     put(&b, id.bytes, 16);
-    if (op == 13) {
-        number(&b, n, 8);
-        number(&b, 0, 1);
-        number(&b, 0, 1);
-    } else if (op == 5) {
-        number(&b, 0, 8);
-        number(&b, 0, 8);
-        blob(&b, data, n);
-    } else {
-        assert(op == 6);
-        number(&b, n, 8);
-    }
-    assert(async_dispatch(c, 3, op, id.bytes, &b) == 1);
+    number(&b, n, 8);
+    number(&b, 0, 8);
+    blob(&b, data, n);
+    assert(async_dispatch(c, 4, 0x100, id.bytes, &b) == 1);
     drop(&b);
 }
 static void dispatch_response(stqr_client *c, stqr_id id, size_t n) {
@@ -107,7 +79,7 @@ static void dispatch_response(stqr_client *c, stqr_id id, size_t n) {
     varint(&headers, 0);
     blob(&b, headers.p, headers.n);
     info_wire(&b, n);
-    number(&b, 1, 1);
+    number(&b, 2, 1);
     number(&b, n, 8);
     blob(&b, NULL, 0);
     assert(async_dispatch(c, 2, 0x100, id.bytes, &b) == 1);
@@ -118,12 +90,8 @@ static void interleaved_owner_streams(void) {
     stqr_client c = {0};
     struct dispatch_result first = {0}, second = {0};
     stqr_id a = dispatch_ticket(&c, 1, &first), b = dispatch_ticket(&c, 2, &second);
-    dispatch_frame(&c, a, 13, "new", 3);
-    dispatch_frame(&c, b, 13, "old", 3);
-    dispatch_frame(&c, b, 5, "old", 3);
-    dispatch_frame(&c, a, 5, "new", 3);
-    dispatch_frame(&c, a, 6, "new", 3);
-    dispatch_frame(&c, b, 6, "old", 3);
+    dispatch_frame(&c, b, "old", 3);
+    dispatch_frame(&c, a, "new", 3);
     assert(!first.calls && !second.calls && c.async_count == 2);
     dispatch_response(&c, b, 3);
     assert(second.calls == 1 && !second.error && second.length == 3 && !memcmp(second.bytes, "old", 3));
@@ -137,10 +105,11 @@ int main(void) {
     vector(7);
     vector(0);
     struct download s = {0};
-    begin(&s, 3);
-    chunk(&s, "abc", 3);
-    assert(end(&s, 3 + 1, 0) == -EPROTO && !s.ended);
-    assert(end(&s, 3, 1) == -EPROTO && !s.ended);
+    assert(!fragment(&s, 3, 0, "ab", 2) && !s.ended);
+    assert(fragment(&s, 4, 2, "c", 1) == -EPROTO);
+    assert(fragment(&s, 3, 1, "c", 1) == -EPROTO);
+    assert(!fragment(&s, 3, 2, "c", 1) && s.ended);
+    assert(fragment(&s, 3, 2, "c", 1) == -EPROTO);
     drop(&s.data);
     {
         struct sq_async p = {.op = 0x100};
@@ -150,7 +119,7 @@ int main(void) {
         size_t n = 0;
         stqr_info info;
         info_wire(&b, 0);
-        number(&b, 2, 1);
+        number(&b, 1, 1);
         number(&b, 0, 8);
         blob(&b, NULL, 0);
         assert(async_decode_get(&c, &p, &b, &out, &n, &info) == -EPROTO && !out);
@@ -164,14 +133,12 @@ int main(void) {
         void *out = NULL;
         size_t n = 0;
         stqr_info info;
-        begin(&p.stream, 2);
-        chunk(&p.stream, "xy", 2);
-        assert(!end(&p.stream, 2, 0));
+        assert(!fragment(&p.stream, 2, 0, "xy", 2));
         info_wire(&b, 5);
         number(&b, 3, 8);
         number(&b, 2, 8);
         number(&b, 5, 8);
-        number(&b, 1, 1);
+        number(&b, 2, 1);
         number(&b, 2, 8);
         blob(&b, NULL, 0);
         assert(!async_decode_get(&c, &p, &b, &out, &n, &info));
@@ -179,7 +146,7 @@ int main(void) {
         sq_free(out);
         drop(&b);
     }
-    /* Missing END, wrong final mode, wrong chunk offsets and truncated input fail. */
+    /* Incomplete data, wrong final mode, wrong chunk offsets and truncated input fail. */
     {
         struct sq_async p = {.op = 0x100};
         stqr_client c = {0};
@@ -187,16 +154,15 @@ int main(void) {
         void *out = NULL;
         size_t n = 0;
         stqr_info info;
-        begin(&p.stream, 1);
-        chunk(&p.stream, "x", 1);
+        assert(!fragment(&p.stream, 2, 0, "x", 1));
         info_wire(&b, 1);
-        number(&b, 1, 1);
+        number(&b, 2, 1);
         number(&b, 1, 8);
         blob(&b, NULL, 0);
         assert(async_decode_get(&c, &p, &b, &out, &n, &info) == -EPROTO && !out);
         b.pos = 0;
-        assert(!end(&p.stream, 1, 0));
-        b.p[30] = 2;
+        assert(!fragment(&p.stream, 2, 1, "y", 1));
+        b.p[30] = 1;
         assert(async_decode_get(&c, &p, &b, &out, &n, &info) == -EPROTO && !out);
         drop(&b);
         drop(&p.stream.data);
@@ -204,13 +170,12 @@ int main(void) {
     {
         struct download d = {0};
         struct buf b = {0};
-        begin(&d, 1);
-        number(&b, 0, 8);
         number(&b, 1, 8);
+        number(&b, 0, 8);
         blob(&b, "x", 1);
-        assert(stream_push(&d, 5, &b) == -EPROTO && !d.data.n);
+        b.n--;
+        assert(receive_body(&d, &b) == -EPROTO && !d.data.n);
         drop(&b);
-        assert(end(&d, 1, 0) == -EPROTO);
         drop(&d.data);
     }
     puts("STREAM_PASS");

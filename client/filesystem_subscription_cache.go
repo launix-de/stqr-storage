@@ -16,9 +16,9 @@ import (
 // Payload range reads keep the streaming/range path rather than populating a
 // second whole-file cache beside the kernel page cache.
 type SubscriptionStore struct {
-	useShares bool
-	accepted  bool
-	deferred  bool
+	invalidate bool
+	accepted   bool
+	deferred   bool
 
 	client          *Client
 	life            context.Context
@@ -43,6 +43,14 @@ type subscriptionCacheEntry struct {
 }
 
 const subscriptionCacheOverhead = 512 + 256 // include decoded attributes and directory key
+
+// NewInvalidationStore caches filesystem metadata until the next change.
+// Refill on demand, without receiving replacement data or blocking writers.
+func NewInvalidationStore(c *Client, budget uint64) *SubscriptionStore {
+	store := NewSubscriptionStore(c, budget)
+	store.invalidate = true
+	return store
+}
 
 func NewSubscriptionStore(c *Client, budget uint64) *SubscriptionStore {
 	life, cancel := context.WithCancel(context.Background())
@@ -137,7 +145,7 @@ func (c *SubscriptionStore) Get(ctx context.Context, id ObjectID) ([]byte, Objec
 		delete(c.loading, id)
 		close(done)
 		c.mu.Unlock()
-		if !errors.Is(err, ErrSubscriptionResync) {
+		if !errors.Is(err, ErrSubscriptionResync) && !errors.Is(err, ErrSubscriptionInvalidated) {
 			return data, info, err
 		}
 		attempts++
@@ -151,10 +159,10 @@ func (c *SubscriptionStore) load(ctx context.Context, id ObjectID) ([]byte, Obje
 	}
 	defer release()
 	var sub *Subscription
-	if c.useShares {
-		sub, err = c.client.subscribe(ctx, id, SubscribeOptions{}, ObjectShare, false)
+	if c.invalidate {
+		sub, err = c.client.Invalidate(ctx, id, InvalidateOptions{})
 	}
-	if !c.useShares || errors.Is(err, ErrNotImplemented) {
+	if !c.invalidate || errors.Is(err, ErrNotImplemented) {
 		sub, err = c.client.Subscribe(ctx, id, SubscribeOptions{})
 	}
 	if err != nil {

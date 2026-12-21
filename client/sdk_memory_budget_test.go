@@ -77,7 +77,7 @@ func TestCompatibilityMemoryCreditsReleaseOnEveryOwnedExit(t *testing.T) {
 func TestQueuedFireAndForgetKeepsCreditUntilActualDiscard(t *testing.T) {
 	before, _ := wireMemory.Usage()
 	transport := &objectTransport{send: make(chan outboundObject, 1), done: make(chan struct{})}
-	if e := transport.enqueue(context.Background(), outboundObject{message: Message{Kind: FireAndForget, Opcode: 5, Body: make([]byte, 1024)}}, false); e != nil {
+	if e := transport.enqueue(context.Background(), outboundObject{message: Message{Kind: Continuation, Opcode: objectPut, Body: make([]byte, 1024)}}, false); e != nil {
 		t.Fatal(e)
 	}
 	during, _ := wireMemory.Usage()
@@ -111,7 +111,7 @@ func TestReceiveBudgetExhaustionAbortsOnlyAffectedRequest(t *testing.T) {
 	id, other := NewRequestID(), NewRequestID()
 	p := &pendingObject{messageReady: make(chan struct{}, 1), reply: make(chan wireReply, 1), stopDelivery: cancel}
 	transport := &objectTransport{pending: map[ID]*pendingObject{id: p, other: {}}, send: make(chan outboundObject, 1), done: make(chan struct{})}
-	transport.queueReply(id, Message{Kind: Push, Opcode: 13, Body: make([]byte, 64)})
+	transport.queueReply(id, Message{Kind: Continuation, Opcode: objectGet, Body: make([]byte, 64)})
 	result := <-p.reply
 	var local *incomingTransferError
 	if !errors.As(result.err, &local) || !errors.Is(result.err, ErrWouldBlock) {
