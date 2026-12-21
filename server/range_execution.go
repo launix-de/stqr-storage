@@ -3,11 +3,7 @@ package server
 
 import (
 	"context"
-	"errors"
 	"sync/atomic"
-
-	"github.com/launix-de/stqr-storage/client"
-	"github.com/launix-de/stqr-storage/volume"
 )
 
 // A worker and a foreground helper share the same execution. Helpers raise
@@ -82,83 +78,4 @@ func (r *rangeManager) executeMove(ctx context.Context, p rangePlan, foreground 
 		return r.finishPG(ctx, p)
 	}
 	return r.moveSerial(context.WithValue(ctx, rangeExecutionKey{}, e), p)
-}
-
-// Only borrow an already bound diff that actually retires the full volume's
-// copy. Registering a capacity hint and choosing a new placement remain the
-// planner's job. The caller must first release its object/range/volume locks.
-func (r *rangeManager) stealSpace(ctx context.Context, bucket volume.ID, failed volume.ID) (bool, error) {
-	if failed == (volume.ID{}) {
-		return false, nil
-	}
-	r.mu.Lock()
-	var plan rangePlan
-	found := false
-	useful := func(p rangePlan) bool {
-		if p.Source != r.node || p.Before.Bucket != client.ID(bucket) || p.ReplicaAdd || p.ReplicaPromote || p.PolicyOnly {
-			return false
-		}
-		was, remains := false, false
-		for _, entry := range p.Before.Entries {
-			for _, loc := range entry.Locations {
-				was = was || (loc.Node == r.node && loc.Volume == client.ID(failed))
-			}
-		}
-		for _, entry := range p.After.Entries {
-			for _, loc := range entry.Locations {
-				remains = remains || (loc.Node == r.node && loc.Volume == client.ID(failed))
-			}
-		}
-		// A split retains siblings on the old volume; the moving subrange is
-		// sufficient to free space even if its siblings stay there.
-		if !was {
-			return false
-		}
-		if p.ReplicaRemove || p.ReplicaRelocate {
-			return !remains
-		}
-		return p.Target != r.node || p.Volume != failed
-	}
-	for _, id := range r.order {
-		t := r.txns[id]
-		if r.active(t) && useful(t.plan) {
-			plan, found = t.plan, true
-			break
-		}
-	}
-	if !found {
-		for _, p := range r.pgOffers {
-			if useful(p) {
-				plan, found = p, true
-				break
-			}
-		}
-	}
-	r.mu.Unlock()
-	if !found {
-		return false, nil
-	}
-	err := r.executeMove(ctx, plan, true)
-	if statusOf(err) == 507 {
-		// A selected migration's estimate did not fit its destination. That
-		// does not prove the waiting object's write cannot fit the cluster.
-		// The completed inventory may have learned a narrower exact prefix;
-		// retry admission/placement instead of forwarding this different
-		// operation's capacity failure as the foreground write's outcome.
-		r.requestRebuild()
-		return true, fail(503, "capacity handoff needs replanning; retry current placement")
-	}
-	if errors.Is(err, errControlConflict) {
-		// The worker may have durably cancelled this offer while the helper
-		// waited for its execution gate. Retry the original object against
-		// current placement/capacity; the obsolete offer is not an I/O fault.
-		r.mu.Lock()
-		t := r.txns[plan.id()]
-		cancelled := t != nil && (t.aborted || t.forceRetired)
-		r.mu.Unlock()
-		if cancelled {
-			return true, fail(503, "capacity handoff was cancelled; retry current placement")
-		}
-	}
-	return true, err
 }

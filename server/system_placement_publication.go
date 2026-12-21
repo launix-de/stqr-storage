@@ -78,7 +78,7 @@ func (r *rangeManager) trySystemPlacement(view *systemView) (*systemPlacementGua
 			return nil, &systemPlacementWait{r: r, view: view, retire: true}
 		}
 	}
-	publication, err := r.preparePlacementLocked(view)
+	publication, err := r.preparePublishedGenerationLocked(view)
 	if err != nil {
 		r.mu.Unlock()
 		return nil, err

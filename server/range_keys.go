@@ -129,53 +129,6 @@ func (r *rangeManager) sendCut(ctx context.Context, p rangePlan, c *keyCut) erro
 	return err
 }
 
-// A newly attached volume must not create an unchecked gap in the cursor.
-func (r *rangeManager) unchangedSources(p rangePlan, seeds map[*volume.Volume]*rangeAccountingSeed) bool {
-	stores := r.sourceVolumes(p)
-	if p.Source == p.Target {
-		dst, err := r.destination(p)
-		if err != nil {
-			return false
-		}
-		if seeds[dst] != nil {
-			stores = append(stores, dst)
-		} else if !p.localMove() {
-			return false
-		}
-	}
-	if len(stores) == 0 || len(stores) != len(seeds) {
-		return false
-	}
-	for _, v := range stores {
-		if seed := seeds[v]; seed == nil || !v.AccountingRangeUnchanged(seed.token) {
-			return false
-		}
-	}
-	return true
-}
-
-// Check the observation under the same short lease as local publication.
-// No peer request or target checkpoint runs under the lease.
-func (r *rangeManager) releaseKeys(ctx context.Context, p rangePlan, seeds map[*volume.Volume]*rangeAccountingSeed, c *keyCut) error {
-	id := p.id()
-	r.mu.Lock()
-	t := r.txns[id]
-	r.mu.Unlock()
-	t.lease.Lock()
-	if !r.unchangedSources(p, seeds) {
-		t.lease.Unlock()
-		return volume.ErrBusy
-	}
-	r.mu.Lock()
-	t.lease.Unlock()
-	err := r.recordCut(t, id, c)
-	r.mu.Unlock()
-	if err != nil {
-		return err
-	}
-	return r.sendCut(ctx, p, c)
-}
-
 func (r *rangeManager) receiveCut(id [32]byte, actor client.ID, wire []byte) error {
 	var c keyCut
 	if json.Unmarshal(wire, &c) != nil {

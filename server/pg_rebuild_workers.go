@@ -3,9 +3,6 @@ package server
 
 import (
 	"context"
-	"errors"
-	"log"
-	"runtime"
 	"sync"
 	"time"
 
@@ -120,153 +117,6 @@ func (r *rangeManager) resumePG(group string) {
 	}
 }
 
-func (r *rangeManager) runPGWorker(group string, worker pgRebuildWorker) {
-	defer r.server.workers.Done()
-	s := r.server
-	var reported string
-	var reportedAt time.Time
-	var targets *placementTargetMap
-	var planned time.Time
-	var retry <-chan time.Time
-	var drainOnly bool
-	for {
-		select {
-		case <-s.ctx.Done():
-			return
-		case <-worker.stop:
-			return
-		case <-worker.wake:
-			drainOnly = false
-		case <-worker.resume:
-			drainOnly = false
-			planned = time.Time{}
-		case <-retry:
-		}
-		retry = nil
-		if s.joinPending() || s.shortStopping.Load() || s.clusterPaused() || s.forceFrozen() {
-			continue
-		}
-		if drainOnly {
-			// A pending detach or leave needs only completion checks.
-			retry = r.continueDrain()
-			continue
-		}
-		catalog, releaseCatalog := r.pinPGCatalog()
-		if catalog == nil {
-			releaseCatalog()
-			continue
-		}
-		// Continuations consume the existing targets. Only publication of a
-		// new catalog after needRebuild may invoke the solver again.
-		if planned != catalog.captured {
-			targets = nil
-		}
-		descriptions := catalog.groups[group]
-		// Keep the immutable catalog pinned while exchanging PG aggregates.
-		// No journal or storage lock spans the calls.
-		optional := false
-		plan, ok := r.pendingPGPlan(group)
-		if !ok {
-			plan, ok = r.nextPressureGroup(group)
-		}
-		if !ok {
-			if planned != catalog.captured {
-				var err error
-				targets, err = r.coordinatedTargets(catalog, group)
-				if err != nil {
-					releaseCatalog()
-					retry = time.After(time.Second)
-					continue
-				}
-				planned = catalog.captured
-			}
-			plan, ok = r.nextPlacementTarget(targets)
-			optional = ok && targets.optional
-			if !ok && targets != nil && targets.cursor < len(targets.targets) {
-				releaseCatalog()
-				retry = time.After(time.Second)
-				continue
-			}
-		}
-		if !ok {
-			// RAM recovery and bounded capacity splits retain their existing
-			// specialized paths. Infeasible whole ranges can require a split.
-			plan, ok = r.planNextGroup(group, descriptions)
-		}
-		releaseCatalog()
-		var err error
-		if ok {
-			if !r.beginBalanceStep(time.Now(), optional) {
-				targets = nil
-				continue
-			}
-			ctx, cancel := context.WithCancel(s.ctx)
-			started := time.Now()
-			err = r.move(ctx, plan)
-			cancel()
-			elapsed := time.Since(started)
-			r.finishBalanceStep(time.Now(), elapsed, optional || err == nil)
-			if errors.Is(err, ErrBucketNotFound) {
-				// A committed bucket deletion may also strand a started PG round
-				// before its range fences. Complete the ordinary, proof-backed
-				// abort handshake before considering an unaccepted offer.
-				cleanup, stop := context.WithTimeout(s.ctx, 3*time.Second)
-				cancelled, cancelErr := r.cancelDeletedBucketRound(cleanup, plan)
-				stop()
-				if cancelErr != nil {
-					err = cancelErr
-				} else if cancelled {
-					targets = nil
-					select {
-					case worker.wake <- struct{}{}:
-					default:
-					}
-					continue
-				}
-				// An offer can outlive a committed bucket tombstone if deletion
-				// wins before the PG round is accepted. Retire only that unaccepted
-				// scheduling shell; accepted rounds need the proof-based handshake.
-				retired, retireErr := r.retireDeletedBucketOffer(plan)
-				if retireErr != nil {
-					err = retireErr
-				} else if retired {
-					targets = nil
-					select {
-					case worker.wake <- struct{}{}:
-					default:
-					}
-					continue
-				}
-			}
-			if optional {
-				targets = nil
-			}
-			if err == nil {
-				s.statistics.recordMove(elapsed)
-				select {
-				case worker.wake <- struct{}{}:
-				default:
-				}
-			}
-		} else if group == "" {
-			if s.cleanupIdle() {
-				_ = r.collectMemos()
-				_ = r.collectAbortedImports()
-			}
-			retry = r.continueDrain()
-			drainOnly = retry != nil
-		}
-		if err != nil {
-			retry = time.After(time.Second)
-		}
-		runtime.Gosched()
-		if err != nil && (err.Error() != reported || time.Since(reportedAt) > 30*time.Second) {
-			log.Printf("STQR rebuild node=%s pg=%q: %v", r.node, group, err)
-			reported, reportedAt = err.Error(), time.Now()
-		}
-	}
-}
-
 func (r *rangeManager) continueDrain() <-chan time.Time {
 	s := r.server
 	if !s.drainPending() {
@@ -348,38 +198,6 @@ func (r *rangeManager) retireDeletedBucketOffer(p rangePlan) (bool, error) {
 		return err == nil, err
 	}
 	return false, nil
-}
-func (r *rangeManager) pendingPGPlan(group string) (rangePlan, bool) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	// Accepted work must resume before an older, unaccepted local proposal.
-	// A competing source may have won while that proposal was in flight.
-	for id, state := range r.pgStates {
-		if id.String() != group || state.Active == nil {
-			continue
-		}
-		p, err := decodeRangePlan(state.Active.Round.Plan)
-		if err == nil && p.Source == r.node {
-			return p, true
-		}
-		return rangePlan{}, false
-	}
-	for id, p := range r.pgOffers {
-		if id.String() == group && p.Source == r.node {
-			return p, true
-		}
-	}
-	for _, id := range r.order {
-		t := r.txns[id]
-		if t.plan.Source != r.node || !r.active(t) {
-			continue
-		}
-		b, err := r.server.Bucket(newVolumeID(t.plan.Before.Bucket.String()))
-		if err == nil && b.Describe().Policy.PlacementGroup == group {
-			return t.plan, true
-		}
-	}
-	return rangePlan{}, false
 }
 
 // A global slot only fences scopes it actually changes. PG payload work is not

@@ -17,11 +17,8 @@ func (l *controlLedger) publishControlActivity() {
 	var claim *controlClaim
 	if l.slot != nil {
 		claim = &l.slot.Claim
-		// The journal owns the immutable ID slice. A local request without
-		// a reserved slot has no authority to block writers.
 		activity.writes = controlClaim{
 			GlobalBarrier: claim.GlobalBarrier || claim.Exclusion != nil || l.slot.Proposal != nil && l.slot.Proposal.Kind == controlShutdown,
-			FrozenBuckets: claim.FrozenBuckets,
 		}
 	} else if l.request != nil {
 		claim = &l.request.Claim

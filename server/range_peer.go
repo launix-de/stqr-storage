@@ -173,7 +173,7 @@ func (s *Server) rangePeerMessagePermitted(m client.Message, actor client.ID, so
 		return nil, r.reserve(p, sourceBoot...)
 	}
 	if m.Opcode >= peerRangeSnapshot && m.Opcode <= peerRangeSnapshotEnd || m.Opcode == peerRangeProbe {
-		return r.receiveSnapshot(m, actor, force)
+		return r.receiveKeyHandoff(m, actor, force)
 	}
 	if m.Opcode == peerRangeArchive {
 		return r.archive(m.Body)

@@ -2,7 +2,6 @@
 package server
 
 import (
-	"context"
 	"errors"
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
@@ -207,39 +206,6 @@ func appendAccountingChange(out []volume.AccountingOwnershipChange, c volume.Acc
 		out = append(out[:len(out)-2], a)
 	}
 	return out
-}
-
-// A local destination already owns its ordinary records when OLD was
-// unpinned. They never cross the wire or enter the transfer transcript.
-// Only an unmeasured child needs to seed its metadata counters.
-func (r *rangeManager) seedLocalRange(ctx context.Context, p rangePlan, store *volume.Volume, seed *rangeAccountingSeed, verify bool) error {
-	var after *volume.ObjectID
-	for {
-		if err := r.server.waitForUserIO(ctx); err != nil {
-			return err
-		}
-		records, err := p.inventoryPage(store, seed, after)
-		if err != nil {
-			return err
-		}
-		if len(records) == 0 {
-			break
-		}
-		if verify {
-			// A shadow left by an interrupted import needs an OLD source.
-			for _, row := range records {
-				if _, err := r.selectSnapshotSource(p, row.Key); err != nil {
-					return err
-				}
-			}
-		}
-		next := records[len(records)-1].Key.Object
-		after = &next
-	}
-	if seed.needed {
-		return r.sendSnapshotReceipts(ctx, p, store, seed, true, nil)
-	}
-	return nil
 }
 
 // Request IDs have their own index. A bounded point lookup avoids keeping a

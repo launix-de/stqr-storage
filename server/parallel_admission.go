@@ -61,7 +61,6 @@ func (b *Bucket) endParallelUsage() {
 	u.mu.Lock()
 	u.activeAdmissions--
 	u.mu.Unlock()
-	b.wakePendingUserQuotaBootstrap()
 }
 
 // Only bounded in-flight tickets are stored. No object metadata, object version

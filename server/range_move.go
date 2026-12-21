@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"time"
 
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
@@ -17,15 +16,7 @@ func (r *rangeManager) move(ctx context.Context, p rangePlan) error {
 
 func (r *rangeManager) moveSerial(ctx context.Context, p rangePlan) (retErr error) {
 	defer r.pruneAccountingHints()
-	defer func() {
-		if retErr != nil {
-			cleanup, cancel := context.WithTimeout(r.server.ctx, 3*time.Second)
-			defer cancel()
-			_ = r.abortPG(cleanup, p)
-		}
-	}()
-
-	if err := r.beginPG(ctx, p); err != nil {
+	if err := r.validatePublishedMove(p); err != nil {
 		return err
 	}
 	if err := r.server.waitForUserIO(ctx); err != nil {
@@ -62,102 +53,10 @@ func (r *rangeManager) moveSerial(ctx context.Context, p rangePlan) (retErr erro
 	}
 	r.mu.Lock()
 	committed := t.decision != nil
-	closed := t.sourceClosed()
 	r.mu.Unlock()
-	if !committed && (p.ReplicaRemove || p.ReplicaPromote || p.PolicyOnly) {
-		stage = "replica topology agreement"
-		if err := r.fence(id); err != nil {
-			return err
-		}
-		used := uint64(0)
-		if p.ReplicaPromote {
-			for _, store := range r.sourceVolumes(p) {
-				n, err := r.replicaLogicalUsage(p, store)
-				if err != nil {
-					return err
-				}
-				used = addCapacity(used, n)
-			}
-		}
-		if p.ReplicaPromote {
-			var err error
-			used, err = r.handoffLogicalUsage(ctx, p, used)
-			if err != nil {
-				return err
-			}
-		}
-		digest := replicaTopologyDigest(p, used)
-		var target client.Proof
-		var err error
-		if p.PolicyOnly {
-			target, err = r.ready(id, digest, false)
-			if err != nil {
-				return err
-			}
-		} else {
-			if err := r.sendReplicaAbortHistory(ctx, p); err != nil {
-				return err
-			}
-
-			e := rangeMessage(peerReplicaTopologyReady, id)
-			body, err := r.call(ctx, p.Target, peerReplicaTopologyReady, e.B)
-			if err != nil {
-				return err
-			}
-			if p.ReplicaPromote {
-				d := client.Decoder{B: body}
-				body = d.Take(56)
-				if d.U64() != used || d.Done() != nil {
-					return errControlConflict
-				}
-			}
-			target, err = client.DecodeProof(body)
-			if err != nil {
-				return err
-			}
-		}
-		source, err := r.ready(id, digest, true, used, 0)
-		if err != nil {
-			return err
-		}
-		if _, err = r.commit(rangeCommit{ID: id, Digest: digest, LogicalUsed: used, Source: source, Target: target}); err != nil {
-			return err
-		}
-		committed = true
-	}
-	stage = "RAM handoff recovery"
-	ramHandled, err := r.prepareRAMRecovery(ctx, p, t, committed)
-	if err != nil {
-		return err
-	}
-	if !committed && !ramHandled {
-		// The target checkpoints this same import before the source validates
-		// its observation. Physical credit checks never require a second copy.
-		online := !closed && (p.Source == p.Target || len(r.sourceVolumes(p)) > 0)
-		if !online && !closed {
-			stage = "source fence"
-			if err := r.fence(id); err != nil {
-				return err
-			}
-		}
-		stage = "final snapshot"
-		digest, target, err := r.transferSnapshot(ctx, p, true, online)
-		if err != nil {
-			if statusOf(err) == 507 {
-				return r.cancelBeforeFence(ctx, p, err)
-			}
-			return err
-		}
-		if target.Node != p.Target {
-			return client.ErrProtocol
-		}
-		stage = "source READY"
-		source, err := r.ready(id, digest, true)
-		if err != nil {
-			return err
-		}
-		stage = "source commit"
-		if _, err := r.commit(rangeCommit{ID: id, Digest: digest, LogicalUsed: t.logicalUsed, QuotaUsed: t.quotaUsed, Source: source, Target: target}); err != nil {
+	if !committed {
+		stage = "execute published placement diff"
+		if err := r.executePlacementDiff(ctx, p, t); err != nil {
 			return err
 		}
 	}
@@ -178,23 +77,8 @@ func (r *rangeManager) moveSerial(ctx context.Context, p rangePlan) (retErr erro
 		return client.ErrProtocol
 	}
 	stage = "source cleanup"
-	if p.ReplicaAdd || p.ReplicaRemove || p.ReplicaPromote || p.ReplicaRelocate {
-		for _, loc := range p.Before.Entries[0].Locations {
-			if loc.Node != p.Source && loc.Node != p.Target {
-				if err := r.sendHistory(ctx, loc.Node, [32]byte{}); err != nil {
-					return err
-				}
-			}
-		}
-	}
 	if err := r.cleanup(ctx, p); err != nil {
 		return err
-	}
-	if p.ReplicaRemove || p.ReplicaRelocate {
-		e := rangeMessage(peerReplicaTopologyCleanup, id)
-		if _, err = r.call(ctx, p.Target, peerReplicaTopologyCleanup, e.B); err != nil {
-			return err
-		}
 	}
 	stage = "target DONE"
 	e := rangeMessage(peerRangeDone, id)
@@ -273,9 +157,6 @@ func (r *rangeManager) announce(p rangePlan, c rangeCommit) {
 // Reclamation is background work. Scan bounded index pages and publish one
 // batch per lock hold; wait for its durability outside node and volume locks.
 func (r *rangeManager) cleanup(ctx context.Context, p rangePlan) error {
-	if p.ReplicaAdd || p.ReplicaRemove || p.ReplicaPromote || p.ReplicaRelocate {
-		return nil
-	}
 	const pageSize = 32
 	for _, v := range r.sourceVolumes(p) {
 		var after *volume.ObjectID
@@ -309,36 +190,8 @@ func (r *rangeManager) cleanup(ctx context.Context, p rangePlan) error {
 			last := records[len(records)-1].Key.Object
 			after = &last
 		}
-		var cursor *volume.ID
-		for {
-			if err := r.server.waitForUserIO(ctx); err != nil {
-				return err
-			}
-			h, err := v.Open(false)
-			if err != nil {
-				return err
-			}
-			records, err := h.ScanRequestRecords(cursor, 128)
-			h.Close()
-			if err != nil {
-				return err
-			}
-			if len(records) == 0 {
-				break
-			}
-			var ids []volume.ID
-			for _, record := range records {
-				if record.Key.Bucket == volume.ID(p.Before.Bucket) && p.contains(record.Key.Object) {
-					ids = append(ids, record.ID)
-				}
-			}
-			if len(ids) > 0 {
-				if err := r.cleanupBatch(ctx, p, v, nil, ids); err != nil {
-					return err
-				}
-			}
-			last := records[len(records)-1].ID
-			cursor = &last
+		if err := r.retireMovedReceipts(ctx, p, v); err != nil {
+			return err
 		}
 	}
 	return nil

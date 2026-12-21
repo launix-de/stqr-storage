@@ -40,7 +40,7 @@ func marshalControlClaim(c controlClaim) ([]byte, error) {
 	e := client.Encoder{}
 	schema := controlWireSchema
 	if len(c.FrozenBuckets) > 0 {
-		schema = 2
+		return nil, errControlConflict
 	}
 	if len(c.Placement) > 0 {
 		if c.Exclusion != nil {
@@ -76,10 +76,7 @@ func marshalControlClaim(c controlClaim) ([]byte, error) {
 		e.ID(id)
 	}
 	if schema >= 2 {
-		e.V(uint64(len(c.FrozenBuckets)))
-		for _, id := range c.FrozenBuckets {
-			e.ID(id)
-		}
+		e.V(0) // Reserved legacy fence vector.
 	}
 	if schema == 8 {
 		e.V(uint64(len(c.Placement)))

@@ -150,12 +150,6 @@ func (s *Server) dispatchAs(m client.Message, ws *wsSession, p principal) ([]byt
 				return s.bufferedResponse(ctx, ws, 403, nil, "peer is excluded from committed membership")
 			}
 		}
-		if m.Kind == client.Request {
-			node, _ := parseID(p.User.ID)
-			if view := s.currentSystem.Load(); view != nil && hasControlNode(membershipIDs(view.manifest.Membership), client.ID(node)) {
-				s.userQuotaPeerOperational(p.connection)
-			}
-		}
 		if m.Opcode == peerBucketFormat {
 			result, err := s.receiveBucketFormat(s.ctx, m.Body)
 			if err != nil {

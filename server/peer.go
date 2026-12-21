@@ -261,7 +261,6 @@ func (s *Server) dialPeer(ctx context.Context, address string, expected client.I
 	p.Capabilities = capabilities
 	close(p.ready)
 	success = true
-	s.requestUserQuotaBootstrap()
 	return p, nil
 }
 func (p *peerConnection) close() {

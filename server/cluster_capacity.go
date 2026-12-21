@@ -185,7 +185,7 @@ func (s *Server) quotaCapacitySnapshotMode(ctx context.Context, id volume.ID, st
 		targetPolicy = selection[0]
 		group, maskVersion = selection[0].PlacementGroup, selection[0].PlacementMaskVersion
 	}
-	shares, err := s.quotaPreviewShares(ctx, view, id)
+	shares, err := s.plannedQuotaShares(ctx, view, id)
 	if err != nil {
 		return bucketQuotaCapacity{}, err
 	}

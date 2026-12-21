@@ -8,12 +8,8 @@ import (
 	"io"
 	"math"
 	"sort"
-	"sync"
-	"sync/atomic"
-	"time"
 
 	"github.com/launix-de/stqr-storage/client"
-	"github.com/launix-de/stqr-storage/internal/memorybudget"
 	"github.com/launix-de/stqr-storage/volume"
 )
 
@@ -26,33 +22,6 @@ const (
 	peerCowSync
 )
 const cowRestoreOpcode uint16 = 0xf001 // internal only; never a client opcode
-
-type cowTransfer struct {
-	mu       sync.RWMutex
-	closed   bool
-	snapshot *cowSnapshot
-	touched  atomic.Int64
-	credit   *memorybudget.Credit
-}
-
-func (t *cowTransfer) close() {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.closed {
-		return
-	}
-	t.closed = true
-	t.snapshot.close()
-	t.snapshot = nil
-	t.credit.Release()
-}
-
-type cowTransfers struct {
-	once     sync.Once
-	mu       sync.Mutex
-	entries  map[client.ID]*cowTransfer
-	detaches map[volume.ID]cowDetachProgress
-}
 
 func cowGraphDescriptions(descriptions []BucketDescription) (cowGraph, error) {
 	g := cowGraph{}
@@ -93,19 +62,6 @@ func cowGraphDescriptions(descriptions []BucketDescription) (cowGraph, error) {
 	}
 	return g, nil
 }
-func (s *Server) cowOwner(bucket volume.ID, object volume.ObjectID) (client.ID, error) {
-	if s.controller == nil {
-		return client.ID{}, nil
-	}
-	if p := s.keyOwner(bucket, object); p != nil {
-		return p.Target, nil
-	}
-	entry, ok := s.placement.Load().lookup(client.ID(bucket), client.ObjectID(object))
-	if !ok || len(entry.Locations) == 0 || entry.State == 4 || entry.State == 5 {
-		return client.ID{}, fail(503, "clone object placement unavailable")
-	}
-	return entry.Locations[0].Node, nil
-}
 func (s *Server) cowLocal(node client.ID) bool {
 	return node == (client.ID{}) || s.control != nil && node == s.control.ledger.node
 }
@@ -118,46 +74,6 @@ func (s *Server) cowCall(ctx context.Context, node client.ID, op uint16, body []
 	}
 	return (peerControlParticipants{runtime: s.control}).call(ctx, node, op, body)
 }
-func (s *Server) cowStartTransfers() {
-	s.cow.once.Do(func() {
-		s.mu.Lock()
-		if s.closed {
-			s.mu.Unlock()
-			return
-		}
-		s.workers.Add(1)
-		s.mu.Unlock()
-		go func() {
-			defer s.workers.Done()
-			timer := time.NewTicker(15 * time.Second)
-			defer timer.Stop()
-			defer s.cowExpire(true)
-			for {
-				select {
-				case <-s.ctx.Done():
-					return
-				case <-timer.C:
-					s.cowExpire(false)
-				}
-			}
-		}()
-	})
-}
-func (s *Server) cowExpire(all bool) {
-	s.cow.mu.Lock()
-	var expired []*cowTransfer
-	for id, t := range s.cow.entries {
-		if all || time.Since(time.Unix(0, t.touched.Load())) > time.Minute {
-			delete(s.cow.entries, id)
-			expired = append(expired, t)
-		}
-	}
-	s.cow.mu.Unlock()
-	for _, t := range expired {
-		t.close()
-	}
-}
-
 func (s *Server) cowCaptureLocal(ctx context.Context, bucket volume.ID, object volume.ObjectID, metadata bool, replicaRead ...bool) (out *cowSnapshot, err error) {
 	b, err := s.Bucket(bucket)
 	if err != nil {
@@ -289,180 +205,15 @@ func writeCowInfo(e *client.Encoder, info volume.Info) {
 func readCowInfo(d *client.Decoder) volume.Info {
 	return volume.Info{Length: d.U64(), Deleted: d.Bool(), Generation: d.U64()}
 }
-func (s *Server) cowRegister(snapshot *cowSnapshot) (client.ID, error) {
-	s.cowStartTransfers()
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if s.closed || s.ctx.Err() != nil {
-		return client.ID{}, fail(503, "server is stopping")
-	}
-	pool := s.memoryBudgetPool()
-	_, limit := pool.Usage()
-	credit, ok := pool.TryReserveFloor(nil, 1024+64*uint64(len(snapshot.Extents)), min(limit/8, 1<<20))
-	if !ok {
-		return client.ID{}, fail(503, "clone snapshot memory budget busy; retry")
-	}
-	s.cow.mu.Lock()
-	defer s.cow.mu.Unlock()
-	if s.cow.entries == nil {
-		s.cow.entries = map[client.ID]*cowTransfer{}
-	}
-	id := client.NewRequestID()
-	transfer := &cowTransfer{snapshot: snapshot, credit: credit}
-	transfer.touched.Store(time.Now().UnixNano())
-	s.cow.entries[id] = transfer
-	return id, nil
-}
 func (s *Server) cowPeerMessage(ctx context.Context, m client.Message) ([]byte, error) {
 	if m.Kind != client.Request {
 		return nil, client.ErrProtocol
 	}
 	d := client.Decoder{B: m.Body}
-	e := client.Encoder{}
-	if m.Opcode == peerCowRead || m.Opcode == peerCowClose {
-		id := d.ID()
-		var off, n uint64
-		if m.Opcode == peerCowRead {
-			off, n = d.U64(), d.U64()
-		}
-		if d.Done() != nil || n > 1<<20 || off > math.MaxInt64 {
-			return nil, client.ErrProtocol
-		}
-		s.cow.mu.Lock()
-		transfer := s.cow.entries[id]
-		if m.Opcode == peerCowClose {
-			delete(s.cow.entries, id)
-		}
-		s.cow.mu.Unlock()
-		if transfer == nil {
-			return nil, fail(503, "clone read snapshot expired")
-		}
-		if m.Opcode == peerCowClose {
-			transfer.close()
-			return nil, nil
-		}
-		t := transfer
-		t.mu.RLock()
-		defer t.mu.RUnlock()
-		if t.closed {
-			return nil, fail(503, "clone read snapshot expired")
-		}
-		t.touched.Store(time.Now().UnixNano())
-
-		if t.snapshot.Info.Deleted || off > t.snapshot.Info.Length || n > t.snapshot.Info.Length-off {
-			return nil, volume.ErrRange
-		}
-		credit, ok := s.reserveOperationMemory(ctx, 2*n+64)
-		if !ok {
-			return nil, fail(503, "clone read memory budget busy; retry")
-		}
-		defer credit.Release()
-		data := make([]byte, int(n))
-		if n > 0 {
-			actual, err := t.snapshot.Data.ReadAt(data, int64(off))
-			if err != nil && err != io.EOF {
-				return nil, err
-			}
-			if actual != len(data) {
-				return nil, io.ErrUnexpectedEOF
-			}
-		}
-		e.Blob(data)
-		return e.B, nil
-	}
 	bucket := volume.ID(d.ID())
 	var object volume.ObjectID
 	copy(object[:], d.Take(32))
-	if m.Opcode == peerCowCapture {
-		metadata := d.Bool()
-		replicaRead := d.Bool()
-		if len(d.B) != 0 {
-			var ranges []volume.Extent
-			for n := d.Count(2); n > 0; n-- {
-				ranges = append(ranges, volume.Extent{Offset: d.U64(), Length: d.U64()})
-			}
-			if metadata || len(ranges) == 0 {
-				return nil, client.ErrProtocol
-			}
-			ctx = context.WithValue(ctx, cowCaptureRangesKey{}, ranges)
-		}
-		if d.Done() != nil || bucket == systemBucket {
-			return nil, client.ErrProtocol
-		}
-		snapshot, err := s.cowCaptureLocal(ctx, bucket, object, metadata, replicaRead)
-		if err != nil {
-			return nil, err
-		}
-		e.Bool(snapshot != nil)
-		if snapshot == nil {
-			return e.B, nil
-		}
-		if metadata {
-			e.ID(client.ID{})
-			writeCowInfo(&e, snapshot.Info)
-			e.V(0)
-			snapshot.close()
-			return e.B, nil
-		}
-		id, err := s.cowRegister(snapshot)
-		if err != nil {
-			snapshot.close()
-			return nil, err
-		}
-		e.ID(id)
-		writeCowInfo(&e, snapshot.Info)
-		e.V(uint64(len(snapshot.Extents)))
-		for _, x := range snapshot.Extents {
-			e.U64(x.Offset)
-			e.U64(x.Length)
-		}
-		if len(e.B) > client.MaxMessage {
-			_, _ = s.cowCall(ctx, client.ID{}, peerCowClose, func() []byte { x := client.Encoder{}; x.ID(id); return x.B }())
-			return nil, fail(503, "clone extent map exceeds transfer metadata budget")
-		}
-		return e.B, nil
-	}
 	return s.cowPeerMutation(ctx, m, bucket, object, &d)
-}
-
-type cowRemoteReader struct {
-	ctx            context.Context
-	server         *Server
-	node, transfer client.ID
-	length         uint64
-}
-
-func (r *cowRemoteReader) ReadAt(p []byte, off int64) (int, error) {
-	if off < 0 {
-		return 0, volume.ErrRange
-	}
-	if uint64(off) >= r.length {
-		return 0, io.EOF
-	}
-	n := int(min(uint64(len(p)), r.length-uint64(off)))
-	total := 0
-	for total < n {
-		part := min(n-total, 1<<20)
-		e := client.Encoder{}
-		e.ID(r.transfer)
-		e.U64(uint64(off) + uint64(total))
-		e.U64(uint64(part))
-		body, err := r.server.cowCall(r.ctx, r.node, peerCowRead, e.B)
-		if err != nil {
-			return total, err
-		}
-		d := client.Decoder{B: body}
-		data := d.Blob()
-		if d.Done() != nil || len(data) != part {
-			return total, client.ErrProtocol
-		}
-		copy(p[total:], data)
-		total += part
-	}
-	if total < len(p) {
-		return total, io.EOF
-	}
-	return total, nil
 }
 
 // Extent streams contain only allocated bytes, independent of logical length.

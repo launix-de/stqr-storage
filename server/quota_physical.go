@@ -2,7 +2,6 @@
 package server
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -164,106 +163,6 @@ func (s *Server) quotaPhysicalSnapshot(body []byte, actor client.ID) ([]byte, er
 	return json.Marshal(snap)
 }
 
-func (c *clusterController) capturePhysicalReservations(ctx context.Context, claim controlClaim, membership client.Membership, descriptions []BucketDescription, source ...*Server) ([]quotaPhysicalReservation, error) {
-	var buckets []BucketDescription
-	for _, d := range descriptions {
-		if !d.DeletionComplete && d.ID != systemBucket.String() && quotaPolicy(d).Limits.Guaranteed != 0 {
-			buckets = append(buckets, d)
-		}
-	}
-	if len(buckets) == 0 {
-		return nil, nil
-	}
-	sort.Slice(buckets, func(i, j int) bool { return buckets[i].ID < buckets[j].ID })
-	raw, err := json.Marshal(claim)
-	if err != nil {
-		return nil, err
-	}
-	type device struct {
-		node client.ID
-		v    quotaPhysicalVolume
-	}
-	var devices []device
-	for _, node := range claim.Required {
-		body, err := (peerControlParticipants{runtime: c.server.control}).call(ctx, node, peerQuotaPhysical, raw)
-		if err != nil {
-			return nil, err
-		}
-		var snap quotaPhysicalSnapshot
-		if decodeControlRecord(body, &snap) != nil || snap.Node != node {
-			return nil, client.ErrProtocol
-		}
-		if !hasControlNode(membershipIDs(membership), node) {
-			continue
-		}
-		for _, v := range snap.Volumes {
-			if v.Active {
-				devices = append(devices, device{node, v})
-			}
-		}
-	}
-	groups := c.server.placementGroups.Load()
-	if len(source) > 0 {
-		groups = source[0].placementGroups.Load()
-	}
-	// Existing bucket-owned allocation covers its promise first. The remaining
-	// bipartite max-flow handles overlapping PG masks and HDD->SSD fallback; a
-	// greedy sum can incorrectly approve incompatible promises or reject a fit.
-	g := newQuotaFlow(2 + len(buckets) + len(devices))
-	sink := len(g.edges) - 1
-	var out []quotaPhysicalReservation
-	for j, d := range devices {
-		g.add(1+len(buckets)+j, sink, d.v.Free)
-	}
-	for i, d := range buckets {
-		p := quotaPolicy(d)
-		remaining := guaranteedPhysical(p)
-		bid, _ := bucketID(d.ID)
-		for j, dev := range devices {
-			if !bucketClass(p).Allows(dev.v.Class) || !groups.allowsVersion(p.PlacementGroup, p.PlacementMaskVersion, dev.node.String(), dev.v.ID.String()) {
-				continue
-			}
-			covered := min(remaining, storagePhysical(dev.v.Usage, bid))
-			remaining -= covered
-			if covered != 0 {
-				out = append(out, quotaPhysicalReservation{Bucket: client.ID(bid), Node: dev.node, Volume: dev.v.ID, Backing: covered})
-			}
-			g.add(1+i, 1+len(buckets)+j, ^uint64(0))
-		}
-		g.add(0, 1+i, remaining)
-	}
-	g.run(0, sink)
-	for i, d := range buckets {
-		bid, _ := bucketID(d.ID)
-		for _, e := range g.edges[0] {
-			if e.to == 1+i && e.cap != 0 {
-				return nil, volume.ErrFull
-			}
-		}
-		for _, e := range g.edges[1+i] {
-			if e.to < 1+len(buckets) || e.to >= sink {
-				continue
-			}
-			n := g.edges[e.to][e.rev].cap
-			if n == 0 {
-				continue
-			}
-			dev := devices[e.to-1-len(buckets)]
-			out = append(out, quotaPhysicalReservation{Bucket: client.ID(bid), Node: dev.node, Volume: dev.v.ID, Backing: n})
-		}
-	}
-	// Combine covered bytes and new reservations for the same stable identity.
-	sortPhysicalReservations(out)
-	merged := out[:0]
-	for _, r := range out {
-		if len(merged) > 0 && samePhysicalReservation(merged[len(merged)-1], r) {
-			merged[len(merged)-1].Backing = addCapacity(merged[len(merged)-1].Backing, r.Backing)
-		} else {
-			merged = append(merged, r)
-		}
-	}
-	return merged, nil
-}
 func samePhysicalReservation(a, b quotaPhysicalReservation) bool {
 	return a.Bucket == b.Bucket && a.Node == b.Node && a.Volume == b.Volume
 }
@@ -324,56 +223,6 @@ func validatePhysicalReservations(view *systemView) error {
 	return nil
 }
 
-// A residual network uses uint64 capacities without ever summing unrelated
-// unlimited edges, so volumes larger than MaxInt64 cannot overflow a flow sum.
-type quotaFlowEdge struct {
-	to, rev int
-	cap     uint64
-}
-type quotaFlow struct{ edges [][]quotaFlowEdge }
-
-func newQuotaFlow(n int) *quotaFlow { return &quotaFlow{edges: make([][]quotaFlowEdge, n)} }
-func (g *quotaFlow) add(a, b int, n uint64) {
-	g.edges[a] = append(g.edges[a], quotaFlowEdge{b, len(g.edges[b]), n})
-	g.edges[b] = append(g.edges[b], quotaFlowEdge{a, len(g.edges[a]) - 1, 0})
-}
-func (g *quotaFlow) run(source, sink int) {
-	for {
-		parent := make([]int, len(g.edges))
-		edge := make([]int, len(g.edges))
-		for i := range parent {
-			parent[i] = -1
-		}
-		parent[source] = source
-		q := []int{source}
-		for len(q) > 0 && parent[sink] < 0 {
-			a := q[0]
-			q = q[1:]
-			for i, e := range g.edges[a] {
-				if e.cap > 0 && parent[e.to] < 0 {
-					parent[e.to] = a
-					edge[e.to] = i
-					q = append(q, e.to)
-				}
-			}
-		}
-		if parent[sink] < 0 {
-			return
-		}
-		n := ^uint64(0)
-		for b := sink; b != source; b = parent[b] {
-			n = min(n, g.edges[parent[b]][edge[b]].cap)
-		}
-		for b := sink; b != source; b = parent[b] {
-			a := parent[b]
-			i := edge[b]
-			r := g.edges[a][i].rev
-			g.edges[a][i].cap -= n
-			g.edges[b][r].cap += n
-		}
-	}
-}
-
 func quotaAccounting(a string) string {
 	if a == "" {
 		return "logical"
@@ -424,62 +273,6 @@ func (s *Server) requireQuotaCapabilities(descriptions []BucketDescription, node
 }
 
 const peerQuotaPreview uint16 = 0x1073
-
-// Advisory per-volume ownership of the aggregate reserve. Returning the actual
-// unconsumed share lets the editor reuse its OWN promise without subtracting or
-// exposing another bucket's protected space as available capacity.
-func (s *Server) quotaPreview(body []byte, actor client.ID) ([]byte, error) {
-	d := client.Decoder{B: body}
-	bucket := volume.ID(d.ID())
-	if d.Done() != nil {
-		return nil, client.ErrProtocol
-	}
-	view := s.currentSystem.Load()
-	if view == nil || !hasControlNode(membershipIDs(view.manifest.Membership), actor) {
-		return nil, ErrBucketForbidden
-	}
-	amounts := make(map[string]uint64)
-	for _, v := range s.quotaVolumes() {
-		h, err := v.Open(false)
-		if err != nil {
-			return nil, err
-		}
-		u, err := h.StorageUsage()
-		h.Close()
-		if err != nil {
-			return nil, err
-		}
-		id := v.Identity().VolumeID
-		n := uint64(0)
-		for _, r := range view.manifest.QuotaReserves {
-			if r.Bucket == client.ID(bucket) && r.Node == s.quotaNode && r.Volume == client.ID(id) {
-				n = addCapacity(n, subtractCapacity(r.Backing, storagePhysical(u, bucket)))
-			}
-		}
-		amounts[id.String()] = n
-	}
-	return json.Marshal(amounts)
-}
-func (s *Server) quotaPreviewShares(ctx context.Context, view *systemView, bucket volume.ID) (map[client.ID]map[string]uint64, error) {
-	out := make(map[client.ID]map[string]uint64)
-	if bucket == (volume.ID{}) || view == nil || len(view.manifest.QuotaReserves) == 0 {
-		return out, nil
-	}
-	e := client.Encoder{}
-	e.ID(client.ID(bucket))
-	for _, m := range view.manifest.Membership.Members {
-		raw, err := (peerControlParticipants{runtime: s.control}).call(ctx, m.ID, peerQuotaPreview, e.B)
-		if err != nil {
-			return nil, err
-		}
-		var amounts map[string]uint64
-		if decodeControlRecord(raw, &amounts) != nil {
-			return nil, client.ErrProtocol
-		}
-		out[m.ID] = amounts
-	}
-	return out, nil
-}
 
 // Enabling the feature is monotonic. Even after deleting its last bucket, older
 // peers must not receive historical physical-credit commits they cannot decode.

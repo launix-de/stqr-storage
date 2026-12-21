@@ -34,13 +34,11 @@ type Server struct {
 	storageWarmDone         chan struct{}
 	storageWarmDoneOnce     sync.Once
 	storageWarmError        atomic.Pointer[storageWarmFailure]
-	userQuotaBootstrap      userQuotaBootstrap
 	accountingDir           string
 
 	joinHosted       bool
 	joinRequested    atomic.Bool
 	joinSignal       chan struct{}
-	cow              cowTransfers
 	cowTopologyCache cowTopologyCache
 	durability       durabilityState
 

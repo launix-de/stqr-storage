@@ -382,7 +382,7 @@ func (s *Server) replicaAuthorityAttempt(m client.Message, actor client.ID) (rep
 		return nil, fail(400, "replica transition requires a request")
 	}
 	if m.Opcode == peerReplicaTopologyReady || m.Opcode == peerReplicaTopologyCleanup {
-		return s.replicaTopologyMessage(m, actor)
+		return nil, client.ErrProtocol
 	}
 	if s.replicas == nil {
 		return nil, fail(503, "replication unavailable")

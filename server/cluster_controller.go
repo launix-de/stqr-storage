@@ -8,14 +8,12 @@ import (
 	"path/filepath"
 	"sort"
 	"sync"
-	"time"
 
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
 )
 
 type clusterController struct {
-	cowDetachAfter     string
 	finishedExclusions map[client.ID]bool
 	stopSender         func(context.Context, client.ID, []byte) error
 	stopNotified       map[client.ID]shutdownDelivery
@@ -99,13 +97,10 @@ func (c *clusterController) start() {
 	s.workers.Add(1)
 	go func() {
 		defer s.workers.Done()
-		timer := time.NewTicker(time.Second)
-		defer timer.Stop()
 		for {
 			select {
 			case <-s.ctx.Done():
 				return
-			case <-timer.C:
 			case <-c.wake:
 			}
 			c.mu.Lock()
@@ -120,13 +115,8 @@ func (c *clusterController) start() {
 			s.mu.RUnlock()
 			if !s.joinPending() && !s.retiring() && !s.shortStopping.Load() {
 				if !draining {
-					c.ensureQuotaAllocations(s.ctx)
 					c.admitDiscovered(s.ctx)
 				}
-				c.finishCowDetaches(s.ctx)
-				c.finishBucketDeletions(s.ctx)
-				c.finishBucketPolicies(s.ctx)
-				c.finishPlacementGroups(s.ctx)
 			}
 			c.mu.Unlock()
 		}
@@ -191,99 +181,23 @@ func (c *clusterController) addresses(node client.ID) []string {
 	return nil
 }
 
-func (c *clusterController) patches(membership client.Membership, descriptions []BucketDescription) ([]client.MapPatch, error) {
-	patches := make([]client.MapPatch, 0, len(descriptions))
-	l := c.coordinator.ledger
-	l.mu.Lock()
-	generation, revision := l.current.Generation, l.current.MapRevision
-	l.mu.Unlock()
-	var addressesByNode []client.NodeAddress
-	for _, member := range membership.Members {
-		addresses := member.Addresses
-		if len(addresses) == 0 {
-			addresses = c.addresses(member.ID)
-		}
-		if len(addresses) > 0 {
-			addressesByNode = append(addressesByNode, client.NodeAddress{Node: member.ID, Addresses: addresses})
-		}
-	}
-
-	image := c.server.placement.Load()
-	prior := make(map[client.ID]*client.MapPatch)
-	if view := c.server.currentSystem.Load(); view != nil {
-		for i := range view.patches {
-			p := &view.patches[i]
-			prior[p.Bucket] = p
-		}
-	}
-	for _, description := range descriptions {
-		if description.ID == systemBucket.String() || description.DeletionComplete {
-			continue
-		}
-		id, _ := bucketID(description.ID)
-		var patch client.MapPatch
-		if old := prior[client.ID(id)]; old != nil {
-			patch = *old
-			if image != nil {
-				patch.Entries = image.bucketEntries(patch.Bucket)
-			}
-			if len(patch.Entries) == 0 || image == nil {
-				patch.Entries = append([]client.RangeEntry(nil), old.Entries...)
-			}
-		}
-		// A fresh compatible child starts on exactly its parent's owners.
-		if patch.Bucket == (client.ID{}) && len(description.ClonePeers) == 1 && !description.CloneDetach && description.ClonePeers[0].Direction == "parent" && image != nil {
-			parent := client.ID(mustBucketID(description.ClonePeers[0].Bucket))
-			if entries := image.bucketEntries(parent); len(entries) > 0 {
-				patch = client.MapPatch{Bucket: client.ID(id), ToEnd: true, Entries: entries}
-			}
-		}
-		if patch.Bucket == (client.ID{}) {
-			patch = client.MapPatch{Bucket: client.ID(id), ToEnd: true, Entries: []client.RangeEntry{{PolicyVersion: description.Policy.Version, OwnerEpoch: 1, Locations: []client.Location{{Node: c.coordinator.ledger.node, Class: uint8(bucketClass(description.Policy))}}}}}
-			if c.server.scopes != nil {
-				locations, err := c.server.scopes.initialPlacement(description, membership)
-				if err != nil {
-					return nil, err
-				}
-				if len(locations) > 0 {
-					patch.Entries[0].Locations = locations
-				}
-			}
-			if description.Policy.StorageStrategy == "ram" {
-				patch.Entries[0].Runtime = c.server.boot
-			}
-		}
-		for i := range patch.Entries {
-			if description.DesiredPolicy == nil || patch.Entries[i].PolicyVersion != description.DesiredPolicy.Version {
-				patch.Entries[i].PolicyVersion = description.Policy.Version
-			}
-		}
-		patch.Membership = membership.Epoch
-		patch.Generation, patch.Revision, patch.Addresses = generation, revision, addressesByNode
-		patches = append(patches, patch)
-	}
-	return patches, nil
-}
-
 // change runs with the local controller mutex held (Open is single threaded).
 // The builder is isolated; no live account/catalog mutation precedes COMMIT.
-func (c *clusterController) change(ctx context.Context, next *client.Membership, build func() (*adminDraft, error), frozen ...client.ID) ([]byte, int, error) {
-	return c.changeScoped(ctx, next, build, nil, nil, nil, frozen...)
+func (c *clusterController) change(ctx context.Context, next *client.Membership, build func() (*adminDraft, error)) ([]byte, int, error) {
+	return c.changeScoped(ctx, next, build, nil, nil, nil)
 }
 
-func (c *clusterController) changeWithShutdown(ctx context.Context, next *client.Membership, build func() (*adminDraft, error), stop *clusterShutdown, frozen ...client.ID) ([]byte, int, error) {
-	return c.changeScoped(ctx, next, build, stop, nil, nil, frozen...)
+func (c *clusterController) changeWithShutdown(ctx context.Context, next *client.Membership, build func() (*adminDraft, error), stop *clusterShutdown) ([]byte, int, error) {
+	return c.changeScoped(ctx, next, build, stop, nil, nil)
 }
 func (c *clusterController) changeWithExclusion(ctx context.Context, next *client.Membership, build func() (*adminDraft, error), stop *clusterShutdown, exclusion *controlExclusion) ([]byte, int, error) {
 	return c.changeScoped(ctx, next, build, stop, exclusion, nil)
 }
 
-// A placement edit conflicts with another planner for the same bucket.
-// Only quota or COW changes require a stable usage or inheritance cut.
 func (s *Server) blocksPlacement(claim controlClaim, id client.ID) bool {
-	return hasControlNode(claim.Placement, id) || s.quotaClaimFreezesBucket(claim, id)
+	return hasControlNode(claim.Placement, id) || claim.Exclusion != nil
 }
-func (c *clusterController) changeScoped(ctx context.Context, next *client.Membership, build func() (*adminDraft, error), stop *clusterShutdown, exclusion *controlExclusion, placement []client.ID, frozen ...client.ID) ([]byte, int, error) {
+func (c *clusterController) changeScoped(ctx context.Context, next *client.Membership, build func() (*adminDraft, error), stop *clusterShutdown, exclusion *controlExclusion, placement []client.ID) ([]byte, int, error) {
 	l := c.coordinator.ledger
 	l.mu.Lock()
 	base := cloneControlBase(l.current)
@@ -297,59 +211,6 @@ func (c *clusterController) changeScoped(ctx context.Context, next *client.Membe
 		membership = *next
 		kind = controlMembership
 	}
-	// Only account allocations whose members or read ancestors can change
-	// need a new usage cut. An unrelated control round retains the old epoch.
-	frozen = append([]client.ID(nil), frozen...)
-	descriptions := c.server.bucketSnapshots()
-	view := c.server.currentSystem.Load()
-	if index, err := c.server.accountIndex(); err == nil {
-		topology, err := c.server.cowTopology()
-		if err != nil {
-			return nil, 0, err
-		}
-		affected := make(map[volume.ID]bool)
-		queue := append([]client.ID(nil), frozen...)
-		for len(queue) > 0 {
-			id := volume.ID(queue[0])
-			queue = queue[1:]
-			if !affected[id] {
-				affected[id] = true
-				for _, child := range topology.writePeers[id] {
-					queue = append(queue, client.ID(child))
-				}
-			}
-		}
-		members, changed := map[string]bool{}, map[string]bool{}
-		for _, d := range descriptions {
-			if d.PrefixOwnerID != "" && d.State != BucketDeleting && !d.DeletionComplete {
-				members[d.PrefixOwnerID] = true
-				id, _ := bucketID(d.ID)
-				if affected[id] {
-					changed[d.PrefixOwnerID] = true
-				}
-			}
-		}
-		for _, u := range index.image.Users {
-			if u.PrefixQuota < 0 || u.PrefixQuota == 0 && !members[u.ID] {
-				continue
-			}
-			domain := userQuotaDomain(u.ID)
-			if (changed[u.ID] || findQuota(view, domain) == nil) && !hasControlNode(frozen, domain) {
-				frozen = append(frozen, domain)
-			}
-		}
-	}
-	// Older checkpoints predate transferable quotas. Freeze existing finite
-	// buckets while establishing their first exact allocation.
-	for _, d := range descriptions {
-		if !d.DeletionComplete && !quotaPolicy(d).Limits.Unlimited {
-			id, _ := bucketID(d.ID)
-			if findQuota(view, client.ID(id)) == nil && !hasControlNode(frozen, client.ID(id)) {
-				frozen = append(frozen, client.ID(id))
-			}
-		}
-	}
-
 	required := membershipIDs(base.Membership)
 	for _, id := range membershipIDs(membership) {
 		if !hasControlNode(required, id) {
@@ -366,9 +227,8 @@ func (c *clusterController) changeScoped(ctx context.Context, next *client.Membe
 		return nil, 0, err
 	}
 	sort.Slice(required, func(i, j int) bool { return bytes.Compare(required[i][:], required[j][:]) < 0 })
-	sort.Slice(frozen, func(i, j int) bool { return bytes.Compare(frozen[i][:], frozen[j][:]) < 0 })
 	sort.Slice(placement, func(i, j int) bool { return bytes.Compare(placement[i][:], placement[j][:]) < 0 })
-	claim, err := c.coordinator.beginScoped(ctx, kind, required, exclusion, placement, frozen...)
+	claim, err := c.coordinator.beginScoped(ctx, kind, required, exclusion, placement)
 	if err != nil {
 		if exclusion != nil && claim.Exclusion != nil {
 			// No scope reconciliation has started yet. Close partial force
@@ -496,7 +356,7 @@ func (c *clusterController) finishReservedChange(ctx context.Context, claim cont
 	if err := c.server.requireReplicaCapabilities(descriptions, required); err != nil {
 		return nil, 0, err
 	}
-	patches, err := c.patches(membership, descriptions)
+	patches, err := c.plannedPatches(ctx, membership, descriptions)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -517,7 +377,7 @@ func (c *clusterController) finishReservedChange(ctx context.Context, claim cont
 				return nil, 0, err
 			}
 		}
-		if err := c.markExcludedRangesLost(ctx, patches, descriptions, claim, membership); err != nil {
+		if err := c.planExcludedRanges(ctx, patches, descriptions, claim, membership); err != nil {
 			return nil, 0, err
 		}
 	}
@@ -527,7 +387,7 @@ func (c *clusterController) finishReservedChange(ctx context.Context, claim cont
 			reserves = append(reserves, current.manifest.QuotaReserves...)
 		}
 	} else {
-		reserves, err = c.capturePhysicalReservations(ctx, claim, membership, descriptions, source)
+		reserves, err = c.plannedReservations(ctx, claim, membership, descriptions, source)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -556,22 +416,7 @@ func (c *clusterController) finishReservedChange(ctx context.Context, claim cont
 	if err := c.server.setRecoveryBundle(bundle, patches, origins, exclusion); err != nil {
 		return nil, 0, err
 	}
-	var planned volume.ObjectID
-	currentImage := c.server.currentSystem.Load()
-	if exclusion != nil || c.server.userQuotaImageNeedsCheckpoint(currentImage, source.accounts.Load().image, descriptions) || currentImage != nil && cloneQuotaCheckpointNeeded(currentImage.descriptions, descriptions) {
-		if err := c.server.stageSystemBundle(bundle); err != nil {
-			return nil, 0, err
-		}
-		for _, node := range required {
-			if node != l.node {
-				if err := c.sendBundle(ctx, node, bundle); err != nil {
-					return nil, 0, err
-				}
-			}
-		}
-		planned = bundle.Root
-	}
-	allocations, err := c.captureQuotaAllocations(ctx, claim, membership, descriptions, source.placementGroups.Load(), source.accounts.Load().image, planned)
+	allocations, err := c.plannedQuotaAllocations(ctx, claim, bundle)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -657,40 +502,22 @@ func (s *Server) executeGlobalAdmin(m client.Message, actor principal) ([]byte, 
 	if _, err := c.resume(s.ctx); err != nil {
 		return nil, 0, err
 	}
-	var frozen, affected, placement []client.ID
+	var affected []client.ID
 	if m.Opcode == client.BucketDelete && len(m.Body) >= 16 {
 		if err := s.requireAdmin(actor); err != nil {
 			return nil, 0, err
 		}
-		var id volume.ID
-		copy(id[:], m.Body[:16])
-		if b, err := s.Bucket(id); err == nil {
-			d := b.Describe()
-			if d.PrefixOwnerID != "" {
-				frozen = append(frozen, userQuotaDomain(d.PrefixOwnerID))
-			}
-			d.State = BucketDeleting
-			// The actual delete receipt is added by the draft below. Only its
-			// actor is needed to classify this prospective directed rebase.
-			d.Receipts = append(d.Receipts, BucketReceipt{Actor: actor.User.ID, Opcode: client.BucketDelete})
-			if _, rebase := s.cowDeletionRebasePlan(d); rebase {
-				if err := s.requireDirectedCOWCompatibility(s.ctx); err != nil {
-					return nil, 0, err
-				}
-			}
+		if err := s.requireDirectedCOWCompatibility(s.ctx); err != nil {
+			return nil, 0, err
 		}
 	}
 
-	if prefixBucketCreateOpcode(m.Opcode) && actor.User.Role == "USER" && actor.User.PrefixQuota >= 0 {
-		frozen = append(frozen, userQuotaDomain(actor.User.ID))
-	}
 	if m.Opcode == client.UserQuotaSet {
 		d := client.Decoder{B: m.Body}
-		owner := d.ID()
+		d.ID()
 		if d.Err != nil {
 			return nil, 0, client.ErrProtocol
 		}
-		frozen = append(frozen, userQuotaDomain(owner.String()))
 		revision := uint16(1)
 		if len(m.Body) > 24 {
 			revision = 2
@@ -730,56 +557,11 @@ func (s *Server) executeGlobalAdmin(m client.Message, actor principal) ([]byte, 
 			}
 		}
 	}
-	for _, id := range affected {
-		b, err := s.Bucket(volume.ID(id))
-		if err != nil {
-			return nil, 0, err
-		}
-		d := b.storageDescription()
-		current := quotaPolicy(d).Limits
-		next, state := current, d.State
-		switch m.Opcode {
-		case client.BucketSetQuota:
-			next, _, err = decodeBucketLimits(&client.Decoder{B: m.Body[16:]})
-			if err != nil {
-				return nil, 0, err
-			}
-		case client.BucketSetPolicy:
-			_, _, requested, policy := decodeBucketPolicy(&client.Decoder{B: m.Body})
-			next, state = policy.Limits, requested
-		}
-		// Both admin commands can issue additional credit without calling
-		// back any existing grant or changing its accounting domain.
-		grows := !current.Unlimited && !next.Unlimited && next.Absolute >= current.Absolute && current.Accounting == next.Accounting
-		if state == d.State && current.Guaranteed == 0 && next.Guaranteed == 0 && (next == current || grows) {
-			placement = append(placement, id)
-		} else {
-			frozen = append(frozen, id)
-		}
-	}
 	return c.changeScoped(s.ctx, nil, func() (*adminDraft, error) {
 		draft, err := s.prepareAdminDraft(m, actor)
 		if err != nil {
 			return nil, err
 		}
-		if m.Opcode == client.BucketSetPolicy || m.Opcode == bucketSetPlacementGroup || m.Opcode == placementGroupSet {
-			for _, id := range affected {
-				original, err := s.Bucket(volume.ID(id))
-				if err != nil {
-					draft.close()
-					return nil, err
-				}
-				candidate, err := draft.server.Bucket(volume.ID(id))
-				if err != nil {
-					draft.close()
-					return nil, err
-				}
-				if (original.Describe().Policy.StorageStrategy == "ram") != (quotaPolicy(candidate.Describe()).StorageStrategy == "ram") {
-					draft.close()
-					return nil, fail(501, "cluster RAM/disk policy conversion requires runtime handoff")
-				}
-			}
-		}
 		return draft, nil
-	}, nil, nil, placement, frozen...)
+	}, nil, nil, affected)
 }

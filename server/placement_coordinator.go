@@ -21,6 +21,44 @@ func (r *rangeManager) placementMembers(d BucketDescription) ([]client.ID, error
 	return members, err
 }
 
+// TODO(placement): Make solveGroup the sole entry to the solver, including on a
+// standalone node. Feed it desired catalog state and immutable CUR. A policy or
+// constraint change, topology change (including drain or failure), actual space
+// pressure or measured bottleneck sets needRebuild. Coalesce concurrent reasons.
+// resumePublishedGeneration must resume unfinished work from the journal without
+// a fresh solve. Idle nodes wait for events. Retry only outstanding operations.
+//
+// TODO(placement): Build placementShapes from desired ranges, including empty
+// buckets without a CUR row, RAM incarnations and failed owners. Gather compact
+// counters from owners. Split pressured prefixes here from maintained range
+// statistics. Never delegate a choice of prefix, node or disk to the requester.
+// Missing telemetry or an unreachable owner is unknown. planExcludedRanges must
+// establish survivor proofs, preserve explicit loss and respect exclusion fences
+// before using the same solver for replacements.
+//
+// TODO(placement): plannedPatches must publish one validated immutable NEXT for
+// the whole generation. Bind the plan to the catalog revision, membership and CUR
+// generation. Page owner assignments under this identity. A worker waking late
+// must see the same targets. Keep CUR until all required work is durably complete,
+// then atomically promote NEXT and retire CUR after its last user releases it.
+// Queue new reasons during the transition. Do not replace an in-flight owner pair.
+// Complete policy, group, drain and deletion receipts from committed progress.
+// Restart must recover the same pair and resume outstanding receipts and grants.
+// Implement recoverLegacyClaims for unfinished old rounds before admitting writes.
+// Keep legacy hashes and wire IDs stable. Never silently ignore an old fence.
+
+// TODO(placement): In preparePublishedGenerationLocked install the coordinator's
+// map pair. publishGenerationProgressLocked records completion without rebuilding
+// the whole map per key. runPGWorker dispatches independent ranges under the same
+// generation. handleGenerationProgress verifies the submitting owner's identity,
+// generation, range and completion proof. Route cancellation and finishPG through
+// that same path. Resume RAM handoff only with proof of the correct incarnation.
+// Use plannedReservations for committed floors and plannedQuotaShares for the
+// admin preview. Schedule nextPendingQuotaRetry only for unsettled ledger work.
+// publishCloneIntent must validate inherited usage and establish durability of
+// the source cut before acknowledging the clone. Implement local materialize and
+// preserveExisting using create-if-absent and finite checkpoint dependencies.
+
 // One result per requested catalog and PG. Workers own their cursors, never
 // the shared result. Failed collections may be retried without a new catalog.
 func (r *rangeManager) coordinatedTargets(c *pgRebuildCatalog, group string) (*placementTargetMap, error) {
@@ -118,13 +156,7 @@ func (r *rangeManager) placementPeer(actor client.ID, body []byte) ([]byte, erro
 		r.resumePG(desc.Policy.PlacementGroup)
 		return nil, nil
 	}
-	if action == 3 {
-		return r.solveCapacity(actor, &d)
-	}
-	if action == 4 {
-		return r.solveInitial(actor, &d)
-	}
-	if action > 3 {
+	if action > 1 {
 		return nil, client.ErrProtocol
 	}
 	if action == 1 {
@@ -276,7 +308,7 @@ func (r *rangeManager) solveGroup(group string, ds []BucketDescription, fresh ..
 	if image == nil {
 		return nil, errControlConflict
 	}
-	shapes, current, _ := r.placementShapes(group, ds, image, true)
+	shapes, current, _ := r.placementShapes(group, ds, image)
 	remote := make(map[rangeMetricKey]placementMeasurement)
 	requests := make(map[client.ID][]int)
 	for i, e := range current {
@@ -326,188 +358,4 @@ func (r *rangeManager) solveGroup(group string, ds []BucketDescription, fresh ..
 		return nil, errControlConflict
 	}
 	return result, nil
-}
-
-// A split has no existing row in NEXT. Only the owner can measure its
-// prospective children. Send one compact set of alternatives to the same PG
-// coordinator; the owner retains the exact plan and checks admission on move.
-func (r *rangeManager) chooseCapacity(choices []capacityMove, needed uint64) (rangePlan, bool) {
-	if len(choices) == 0 {
-		return rangePlan{}, false
-	}
-	first := choices[0].plan
-	b, err := r.server.Bucket(volume.ID(first.Before.Bucket))
-	if err != nil {
-		return rangePlan{}, false
-	}
-	members, err := r.placementMembers(b.storageDescription())
-	if err != nil {
-		return rangePlan{}, false
-	}
-	e := r.placementRequest(3)
-	e.V(needed)
-	parent := first.Before.Entries[0]
-	putShape(&e, placementShape{bucket: first.Before.Bucket, start: parent.Start, bits: parent.PrefixBits})
-	e.V(parent.OwnerEpoch)
-	for _, choice := range choices {
-		e.ID(client.ID(choice.plan.Volume))
-		e.V(choice.plan.Physical)
-	}
-	ctx, cancel := context.WithTimeout(r.server.ctx, 5*time.Second)
-	defer cancel()
-	raw, err := (peerControlParticipants{runtime: r.server.control}).call(ctx, members[0], peerPGPlacement, e.B)
-	d := client.Decoder{B: raw}
-	selected := d.V()
-	if err != nil || d.Done() != nil || selected >= uint64(len(choices)) {
-		return rangePlan{}, false
-	}
-	return choices[selected].plan, true
-}
-
-func (r *rangeManager) solveCapacity(actor client.ID, d *client.Decoder) ([]byte, error) {
-	needed := d.V()
-	x := getShape(d)
-	epoch := d.V()
-	row, ok := r.server.placement.Load().lookup(x.bucket, x.start)
-	if d.Err != nil || !ok || row.OwnerEpoch != epoch || len(row.Locations) != 1 || row.Locations[0].Node != actor || x.bits != row.PrefixBits || row.Start != x.start {
-		return nil, errControlConflict
-	}
-	b, err := r.server.Bucket(volume.ID(x.bucket))
-	if err != nil {
-		return nil, err
-	}
-	desc := b.storageDescription()
-	members, err := r.placementMembers(desc)
-	if err != nil || members[0] != r.node {
-		return nil, ErrBucketForbidden
-	}
-	pool := make(map[client.ID]rangeDestination)
-	available, _ := r.destinations(desc, true)
-	for _, v := range available {
-		pool[v.volume.ID] = v
-	}
-	var resources []placementResource
-	var options []placementOption
-	var indices []int
-	for i := 0; len(d.B) > 0 && d.Err == nil; i++ {
-		id, cost := d.ID(), d.V()
-		v, ok := pool[id]
-		if !ok || cost > v.free || needed > v.free-cost {
-			continue
-		}
-		delete(pool, id)
-		indices = append(indices, i)
-		options = append(options, placementOption{Volume: len(resources), Move: cost, Allocate: needed + cost})
-		resources = append(resources, placementResource{Node: v.node, Free: v.free, Capacity: v.capacity})
-	}
-	if d.Done() != nil || len(options) == 0 {
-		return nil, client.ErrProtocol
-	}
-	s := solvePlacement([]placementDemand{{Copies: 1}}, resources, options, nil)
-	if len(s.Assignments[0]) == 0 {
-		return nil, volume.ErrFull
-	}
-	var e client.Encoder
-	e.V(uint64(indices[s.Assignments[0][0]]))
-	return e.B, nil
-}
-
-// An empty bucket has no previous owner to query. The catalog proposer supplies
-// its eligible pool and the PG coordinator returns indices into that exact pool.
-func (r *rangeManager) initialPlacement(b BucketDescription, membership client.Membership) ([]client.Location, error) {
-	if b.Policy.StorageStrategy == "ram" {
-		return nil, nil
-	}
-	pool, _ := r.destinations(b, true)
-	if len(pool) == 0 {
-		return nil, nil
-	}
-	members, err := r.placementMembers(b)
-	if err != nil {
-		return nil, err
-	}
-	copies := r.server.requiredReplicas(b.Policy, membership)
-	e := r.placementRequest(4)
-	e.Text(b.Policy.PlacementGroup)
-	e.V(b.Policy.PlacementMaskVersion)
-	e.V(uint64(copies))
-	hint := b.Policy.Limits.Absolute
-	if b.Policy.Limits.Unlimited {
-		hint = 0
-	}
-	e.V(hint)
-	for _, v := range pool {
-		e.ID(v.node)
-		e.ID(v.volume.ID)
-		e.V(v.capacity)
-		e.V(v.free)
-	}
-	ctx, cancel := context.WithTimeout(r.server.ctx, 5*time.Second)
-	defer cancel()
-	raw, err := (peerControlParticipants{runtime: r.server.control}).call(ctx, members[0], peerPGPlacement, e.B)
-	if err != nil {
-		return nil, err
-	}
-	d := client.Decoder{B: raw}
-	var out []client.Location
-	for len(d.B) > 0 && d.Err == nil {
-		i := d.V()
-		if i >= uint64(len(pool)) || len(out) >= copies {
-			return nil, client.ErrProtocol
-		}
-		v := pool[i]
-		if copies == 1 && v.node == r.node {
-			return nil, d.Done()
-		}
-		out = append(out, client.Location{Node: v.node, Volume: v.volume.ID, Class: v.volume.Class, Role: 1})
-	}
-	if len(out) == 0 || d.Done() != nil {
-		return nil, client.ErrProtocol
-	}
-	out[0].Role = 0
-	return out, nil
-}
-
-func (r *rangeManager) solveInitial(actor client.ID, d *client.Decoder) ([]byte, error) {
-	policy := BucketPolicy{PlacementGroup: d.Text(), PlacementMaskVersion: d.V()}
-	copies, hint := d.V(), d.V()
-	members, err := r.placementMembers(BucketDescription{Policy: policy})
-	if err != nil || len(members) == 0 || members[0] != r.node || copies < 1 || copies > 256 {
-		return nil, errControlConflict
-	}
-	var resources []placementResource
-	var options []placementOption
-	for len(d.B) > 0 && d.Err == nil {
-		node, disk := d.ID(), d.ID()
-		capacity, free := d.V(), d.V()
-		if !hasControlNode(members, node) || !r.server.placementGroups.Load().allowsVersion(policy.PlacementGroup, policy.PlacementMaskVersion, node.String(), disk.String()) {
-			return nil, errControlConflict
-		}
-		// The absolute limit is a sizing hint, never a physical reservation.
-		want := min(capacity/10, uint64(4<<20))
-		if copies == 1 {
-			want = max(want, hint)
-		}
-		options = append(options, placementOption{Volume: len(resources), Shortfall: subtractCapacity(want, free), Local: node == actor})
-		resources = append(resources, placementResource{Node: node, Capacity: capacity, Free: free})
-	}
-	if d.Done() != nil || len(resources) == 0 {
-		return nil, client.ErrProtocol
-	}
-	if copies > 1 {
-		image := r.server.placement.Load()
-		capacities := make(map[client.ID]float64)
-		for _, v := range resources {
-			capacities[v.Node] += float64(v.Capacity)
-		}
-		for i, v := range resources {
-			options[i].PrimaryLoad = float64(image.primaries[v.Node]) / max(1, capacities[v.Node])
-		}
-	}
-	solution := solvePlacement([]placementDemand{{Copies: int(copies), MinimumCopies: 1}}, resources, options, nil)
-	var e client.Encoder
-	for _, i := range solution.Assignments[0] {
-		e.V(uint64(i))
-	}
-	return e.B, nil
 }

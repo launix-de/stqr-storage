@@ -2,109 +2,11 @@
 package server
 
 import (
-	"context"
 	"reflect"
 
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
 )
-
-func (c *clusterController) markExcludedRangesLost(ctx context.Context, patches []client.MapPatch, descriptions []BucketDescription, claim controlClaim, membership client.Membership) error {
-	x := claim.Exclusion
-	s := c.server
-	for i := range patches {
-		p := &patches[i]
-		var description BucketDescription
-		for _, d := range descriptions {
-			if d.ID == p.Bucket.String() {
-				description = d
-				break
-			}
-		}
-		if description.ID == "" {
-			return volume.ErrCorrupt
-		}
-		for j := range p.Entries {
-			entry := &p.Entries[j]
-			if next, changed := replicaSurvivors(*entry, x); changed {
-				before := *p
-				before.Membership = claim.Base.Membership.Epoch
-				before.Addresses = nil
-				for _, member := range claim.Base.Membership.Members {
-					addresses := member.Addresses
-					if len(addresses) == 0 {
-						addresses = c.addresses(member.ID)
-					}
-					if len(addresses) > 0 {
-						before.Addresses = append(before.Addresses, client.NodeAddress{Node: member.ID, Addresses: addresses})
-					}
-				}
-				before.Begin = entry.Start
-				before.End, before.ToEnd, _ = client.RangeEnd(entry.Start, entry.PrefixBits)
-				before.Entries = []client.RangeEntry{*entry}
-				if err := c.checkReplicaSurvivors(ctx, claim, before, next); err != nil {
-					return err
-				}
-				*entry = next
-				continue
-			}
-			removed := false
-			for _, loc := range entry.Locations {
-				if loc.Role == 0 && hasControlNode(x.Nodes, loc.Node) {
-					removed = true
-				}
-			}
-			if !removed {
-				continue
-			}
-			if entry.OwnerEpoch == ^uint64(0) {
-				return volume.ErrRange
-			}
-			goal := description
-			if description.DesiredPolicy != nil && entry.PolicyVersion == description.DesiredPolicy.Version {
-				goal.Policy = *description.DesiredPolicy
-			}
-			owner, class, pin := membership.Members[0].ID, uint8(bucketClass(goal.Policy)), volume.ID{}
-			if s.scopes != nil {
-				destinations, _ := s.scopes.destinations(goal)
-				for _, destination := range destinations {
-					if hasControlNode(membershipIDs(membership), destination.node) {
-						owner, class, pin = destination.node, destination.volume.Class, volume.ID(destination.volume.ID)
-						break
-					}
-				}
-			}
-			entry.OwnerEpoch++
-			if x.RecoverOnly && (entry.State == 0 || entry.State == 5) && entry.Runtime == (client.ID{}) || entry.State == 4 {
-				entry.State = 4
-			} else {
-				entry.State = 5
-			}
-			entry.Locations = []client.Location{{Node: owner, Volume: client.ID(pin), Class: class}}
-			if goal.Policy.StorageStrategy == "ram" {
-				if owner == c.coordinator.ledger.node {
-					entry.Runtime = s.boot
-				} else {
-					s.peerStatsMu.RLock()
-					observation := s.peerStats[owner]
-					if observation != nil && observation.snapshot != nil {
-						entry.Runtime = observation.snapshot.BootID
-					} else {
-						entry.Runtime = client.ID{}
-					}
-					s.peerStatsMu.RUnlock()
-					if entry.Runtime == (client.ID{}) {
-						return fail(503, "RAM loss recovery needs the target process identity")
-					}
-				}
-			}
-		}
-		if err := p.Validate(); err != nil {
-			return err
-		}
-	}
-	return nil
-}
 
 // Force PREPARE may remove only unowned stale data. Every survivor first checks
 // that all of its current authoritative groups remain exactly present. Thus a

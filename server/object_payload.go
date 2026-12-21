@@ -54,12 +54,6 @@ func (b *Bucket) payloadCapacityError(ctx context.Context, key volume.Key, lengt
 		failed = store.Identity().VolumeID
 	}
 	scopes := b.server.scopes
-	if helped, helpErr := scopes.stealSpace(ctx, b.ID(), failed); helped {
-		if helpErr != nil {
-			return helpErr
-		}
-		return fail(503, "retry payload admission after range capacity handoff")
-	}
 	if scopes.requestSpace(b.ID(), key.Object, addCapacity(length, 64<<10), failed) {
 		return fail(503, "retry payload admission after range capacity handoff")
 	}

@@ -49,14 +49,8 @@ func (s *Server) quotaPeerMessage(m client.Message, actor client.ID) ([]byte, er
 	if m.Kind != client.Request || s.quotas == nil {
 		return nil, client.ErrProtocol
 	}
-	if m.Opcode == peerQuotaPreview {
-		return s.quotaPreview(m.Body, actor)
-	}
 	if m.Opcode == peerQuotaPhysical {
 		return s.quotaPhysicalSnapshot(m.Body, actor)
-	}
-	if m.Opcode == peerQuotaCheckpoint {
-		return s.quotaCheckpoint(m.Body, actor)
 	}
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
@@ -161,13 +155,12 @@ func (s *Server) startQuotaWorker() {
 	s.workers.Add(1)
 	go func() {
 		defer s.workers.Done()
-		timer := time.NewTicker(time.Second)
-		defer timer.Stop()
+		retry := s.nextPendingQuotaRetry()
 		for {
 			select {
 			case <-s.ctx.Done():
 				return
-			case <-timer.C:
+			case <-retry:
 			case <-q.wake:
 			}
 			// Independent of request handlers: no peer's request queue waits
@@ -197,6 +190,7 @@ func (s *Server) startQuotaWorker() {
 					s.fulfillQuotaDemand(h)
 				}
 			}
+			retry = s.nextPendingQuotaRetry()
 		}
 	}()
 }

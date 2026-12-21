@@ -46,10 +46,10 @@ func (c *controlCoordinator) requestSnapshot() *controlRequest {
 	return &request
 }
 
-func (c *controlCoordinator) beginScoped(ctx context.Context, kind uint16, required []client.ID, exclusion *controlExclusion, placement []client.ID, frozen ...client.ID) (controlClaim, error) {
+func (c *controlCoordinator) beginScoped(ctx context.Context, kind uint16, required []client.ID, exclusion *controlExclusion, placement []client.ID) (controlClaim, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	claim, err := c.ledger.beginRequestWithExclusion(kind, required, exclusion, placement, frozen...)
+	claim, err := c.ledger.beginRequestWithExclusion(kind, required, exclusion, placement)
 	if err != nil {
 		return controlClaim{}, err
 	}

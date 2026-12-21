@@ -575,7 +575,7 @@ func (s *Server) prepareSystemImage(ledger *controlLedger, proposal controlPropo
 	if err := s.validateSystemProposal(view, proposal, ledger.node); err != nil {
 		return client.Proof{}, err
 	}
-	if err := s.requireBucketReplicaIncreases(view); err != nil {
+	if err := s.validatePublishedPlacement(view, proposal); err != nil {
 		return client.Proof{}, err
 	}
 	if err := s.prepareVolumeTakeover(view, proposal); err != nil {

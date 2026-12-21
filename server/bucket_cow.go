@@ -7,7 +7,6 @@ import (
 	"io"
 	"sort"
 
-	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
 )
 
@@ -17,12 +16,11 @@ import (
 type cowGraph map[volume.ID][]volume.ID
 
 type cowSnapshot struct {
-	bucket         volume.ID
-	node, transfer client.ID
-	Info           volume.Info
-	Data           io.ReaderAt
-	Extents        []volume.Extent
-	Close          func() error
+	bucket  volume.ID
+	Info    volume.Info
+	Data    io.ReaderAt
+	Extents []volume.Extent
+	Close   func() error
 	// Local-only finite publication cut, not an object version or wire metadata.
 	store      *volume.Volume
 	generation uint64

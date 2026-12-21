@@ -2,7 +2,6 @@
 package server
 
 import (
-	"context"
 	"errors"
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
@@ -12,92 +11,6 @@ import (
 )
 
 const peerBucketPurge uint16 = 0x1049
-
-func (c *clusterController) finishBucketDeletions(ctx context.Context) {
-	s := c.server
-	l := c.coordinator.ledger
-	l.mu.Lock()
-	base := cloneControlBase(l.current)
-	busy := l.slot != nil || l.request != nil
-	l.mu.Unlock()
-	members := membershipIDs(base.Membership)
-	if busy || len(members) == 0 || members[0] != l.node {
-		return
-	}
-	for _, description := range s.bucketSnapshots() {
-		if description.State != BucketDeleting || description.DeletionComplete || len(description.ClonePeers) > 0 {
-			continue
-		}
-		bucket, err := bucketID(description.ID)
-		if err != nil {
-			return
-		}
-		// Probe local background completion before reserving a global round.
-		// The committed DELETING description survives subsequent generations.
-		ready := true
-		for _, node := range members {
-			e := client.Encoder{}
-			e.Blob(nil)
-			e.ID(client.ID(bucket))
-			e.U64(description.Revision)
-			if _, err := (peerControlParticipants{runtime: s.control}).call(ctx, node, peerBucketPurge, e.B); err != nil {
-				ready = false
-				break
-			}
-		}
-		if !ready {
-			continue
-		}
-		_, _, _ = c.change(ctx, nil, func() (*adminDraft, error) {
-			current, err := s.Bucket(bucket)
-			if err != nil {
-				return nil, err
-			}
-			expected := current.Describe()
-			if expected.State != BucketDeleting || expected.DeletionComplete {
-				return nil, errControlConflict
-			}
-
-			s.opMu.Lock()
-			preview, err := s.newAdminPreview()
-			s.opMu.Unlock()
-			if err != nil {
-				return nil, err
-			}
-			draft := &adminDraft{server: preview, status: 200}
-			complete := false
-			defer func() {
-				if !complete {
-					draft.close()
-				}
-			}()
-			local, err := preview.Bucket(bucket)
-			if err != nil {
-				return nil, err
-			}
-			next := local.Describe()
-			if next.Revision != expected.Revision {
-				return nil, errControlConflict
-			}
-			next.DeletionComplete = true
-			for i := range next.Receipts {
-				if next.Receipts[i].Running {
-					next.Receipts[i].Running = false
-					next.Receipts[i].Status = 200
-					if next.Receipts[i].Opcode != client.BucketDelete {
-						next.Receipts[i].Status = 409
-					}
-				}
-			}
-			if _, err := preview.buckets.Save(next, next.Revision); err != nil {
-				return nil, err
-			}
-			complete = true
-			return draft, nil
-		})
-		return
-	}
-}
 
 // A committed DELETING catalog entry is the durable cleanup intent. Peer
 // requests only observe completion, never perform bulk work inside ALL/control.

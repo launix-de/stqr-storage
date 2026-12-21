@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"context"
 	"github.com/launix-de/stqr-storage/client"
-	"time"
 
 	"github.com/launix-de/stqr-storage/volume"
 )
@@ -74,63 +73,6 @@ func (s *Server) cowLogicalPage(ctx context.Context, bucket volume.ID, after *vo
 	}
 	return out, next, more, nil
 }
-func (b *Bucket) cowLogicalUsage() (uint64, error) { return b.cowLogicalUsageContext(b.server.ctx) }
-func (b *Bucket) cowLogicalUsageContext(ctx context.Context) (uint64, error) {
-	return b.server.cowUsage(ctx, b.ID(), nil, volume.ObjectID{}, true, nil)
-}
-
-// Count a single logical read view. A planned catalog already pins its graph.
-// A live inventory checks its read ancestors once across the complete walk.
-func (s *Server) cowUsage(ctx context.Context, bucket volume.ID, after *volume.ObjectID, end volume.ObjectID, local bool, view *systemView) (uint64, error) {
-	g, err := s.cowTopology()
-	placement := s.placement.Load()
-	if view != nil {
-		g = buildCowTopology(view.descriptions)
-		err, placement = g.err, view.placement
-	}
-	if err != nil {
-		return 0, err
-	}
-	proof, err := g.logicalReadProof(bucket)
-	if err != nil {
-		return 0, err
-	}
-	var used uint64
-	for {
-		page, next, more, err := s.cowTopologyPage(ctx, bucket, after, 128, local, g, placement, end)
-		if err != nil {
-			return 0, cowStorageError(err)
-		}
-		for _, r := range page {
-			used, err = checkedUserQuotaSum(used, r.Info.Length)
-			if err != nil {
-				return 0, err
-			}
-		}
-		if !more {
-			break
-		}
-		after = &next
-		if local && view == nil {
-			select {
-			case <-ctx.Done():
-				return 0, ctx.Err()
-			case <-time.After(time.Millisecond):
-			}
-		}
-	}
-	if view == nil {
-		current, err := s.cowTopology()
-		if err != nil {
-			return 0, err
-		}
-		if now, err := current.logicalReadProof(bucket); err != nil || now != proof {
-			return 0, fail(503, "clone ancestry changed during inventory")
-		}
-	}
-	return used, nil
-}
-
 func (s *Server) cowTopologyPage(ctx context.Context, bucket volume.ID, after *volume.ObjectID, limit int, local bool, g *cowTopologySnapshot, placement *placementImage, end volume.ObjectID) ([]volume.ObjectRecord, volume.ObjectID, bool, error) {
 	// Enumeration and resolution must follow the same directed read edges.
 	// Lifetime edges also contain descendants with private, invisible keys.

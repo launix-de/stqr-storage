@@ -37,49 +37,6 @@ type placementTargetMap struct {
 	deferred    bool
 }
 
-func (r *rangeManager) placementShapes(group string, descriptions []BucketDescription, image *placementImage, all bool) ([]placementShape, []client.RangeEntry, map[client.ID]BucketDescription) {
-	byBucket := make(map[client.ID]BucketDescription, len(descriptions))
-	for _, d := range descriptions {
-		if (group == "*" || group == d.Policy.PlacementGroup) && d.ID != systemBucket.String() && d.State != BucketDeleting && !d.DeletionComplete && (d.Policy.StorageStrategy != "ram" || d.DesiredPolicy != nil) {
-			byBucket[client.ID(newVolumeID(d.ID))] = d
-		}
-	}
-	var shapes []placementShape
-	var current []client.RangeEntry
-	// Visit only this PG's indexed bucket spans, not the global map per worker.
-	buckets := make([]client.ID, 0, len(byBucket))
-	for bucket := range byBucket {
-		buckets = append(buckets, bucket)
-	}
-	sort.Slice(buckets, func(i, j int) bool { return bytes.Compare(buckets[i][:], buckets[j][:]) < 0 })
-	for _, bucket := range buckets {
-		span := image.bounds[bucket]
-		for i := span[0]; i < span[1]; i++ {
-			entry := image.entry(i)
-			d := byBucket[bucket]
-			if entry.State != 0 || len(entry.Locations) == 0 || !all && entry.Locations[0].Node != r.node {
-				continue
-			}
-			goal := quotaPolicy(d)
-			if (goal.StorageStrategy == "ram") != (d.Policy.StorageStrategy == "ram") || goal.Redundancy.Mode == "erasure" || entry.Runtime != (client.ID{}) && entry.Locations[0].Node == r.node && !r.ramAvailable(volume.ID(bucket), volume.ObjectID(entry.Start), entry) {
-				continue
-			}
-			copies := r.replicaRemovalCount(goal)
-			if copies < 1 {
-				continue
-			}
-			// Temporary offline copies remain untouched. Explicit exclusion first
-			// commits a smaller surviving set; that set can then be repaired here.
-			if entry.Locations[0].Volume != (client.ID{}) && !r.replicaSetOnline(entry) {
-				continue
-			}
-			shapes = append(shapes, placementShape{bucket, entry.Start, entry.PrefixBits, copies})
-			current = append(current, entry)
-		}
-	}
-	return shapes, current, byBucket
-}
-
 // Metadata identity, never a planner query clock, determines trial order.
 func placementTargetSeed(group string, membership uint64, shapes []placementShape, current []client.RangeEntry, descriptions map[client.ID]BucketDescription) uint64 {
 	h := fnv.New64a()
@@ -137,13 +94,32 @@ func (r *rangeManager) placementRequired(d BucketDescription, entry client.Range
 	return !valid
 }
 
+// TODO(placement): planCOWComponents must normalize range boundaries across the
+// entire connected component before scoring. Sum workload across members, charge
+// each physical allocation once and retain each logical quota domain. Enforce
+// the intersection of storage rules even when old owners or guarantees differ.
+// Share both maps by reference. Incompatible policies require a planned detach.
+//
+// TODO(placement): Use the same capacity budget for plannedQuotaAllocations,
+// physical guarantees, staging space and moves. Count outstanding grants until
+// settled. Maintain logical, physical and per-range totals with KV transactions
+// and checkpoints. Never derive usage by walking keys or freezing a bucket.
+// An infeasible target stays pending. Keep the last valid guarantee, and reject
+// first writes until a concrete placement satisfies every hard minimum.
+// plannedCreateVolume must use that pin, including for standalone buckets.
+//
+// TODO(placement): After hard constraints, minimize movement, relieve pressure
+// and use decayed load, client latency and network measurements to rank owners.
+// Only add optional read copies on sustained contention. Use hysteresis for
+// creation and retirement. Never publish a partial solution as a valid NEXT.
+
 func (r *rangeManager) planTargets(group string, descriptions []BucketDescription, now time.Time, remote map[rangeMetricKey]placementMeasurement, fresh ...bool) *placementTargetMap {
 	s := r.server
 	image, view := s.placement.Load(), s.currentSystem.Load()
 	if image == nil || view == nil {
 		return nil
 	}
-	shapes, current, byBucket := r.placementShapes(group, descriptions, image, remote != nil)
+	shapes, current, byBucket := r.placementShapes(group, descriptions, image)
 	result := &placementTargetMap{membership: view.manifest.Membership.Epoch}
 	if len(shapes) == 0 {
 		return result
@@ -222,7 +198,7 @@ func (r *rangeManager) planTargets(group string, descriptions []BucketDescriptio
 			break
 		}
 	}
-	families := groupPlacementRanges(shapes, current, required, byBucket, topology)
+	families := planCOWComponents(shapes, current, required, byBucket, topology)
 	shapes, current, required = shapes[:len(families)], current[:len(families)], required[:len(families)]
 	anyRequired := slices.Contains(required, true)
 	optionalReady := false
@@ -304,13 +280,10 @@ func (r *rangeManager) planTargets(group string, descriptions []BucketDescriptio
 		d, entry := byBucket[shape.bucket], current[i]
 		source := entry.Locations[0].Node
 		goal := quotaPolicy(d)
-		demands[i] = placementDemand{Bucket: shape.bucket, Copies: shape.copies, MinimumCopies: min(shape.copies, max(1, len(entry.Locations)))}
+		demands[i] = placementDemand{Bucket: shape.bucket, Copies: shape.copies}
 		valid := len(entry.Locations) == shape.copies && s.replicaSetSatisfies(goal, entry.Locations)
 		unbound := len(entry.Locations) == 1 && entry.Locations[0].Volume == (client.ID{})
 		input.Unbound[i] = unbound
-		if unbound && d.DesiredPolicy == nil && shape.copies == 1 {
-			valid = true
-		}
 		for _, loc := range entry.Locations {
 			if pressured[loc.Volume] || loc.Volume != (client.ID{}) && !eligibleVolumes[shape.bucket][loc.Volume] {
 				valid = false
@@ -331,18 +304,6 @@ func (r *rangeManager) planTargets(group string, descriptions []BucketDescriptio
 			cost, retained = measurement.cost, measurement.retained
 		} else if !valid {
 			continue
-		}
-		if unbound && valid && measured {
-			for id, n := range retained {
-				if n > 0 {
-					if _, ok := resourceIDs[volumeKey{source, client.ID(id)}]; !ok {
-						measured = false
-						cost = 0
-						retained = nil
-						break
-					}
-				}
-			}
 		}
 		if !valid && unbound && len(retained) == 1 {
 			for id := range retained {
@@ -367,28 +328,6 @@ func (r *rangeManager) planTargets(group string, descriptions []BucketDescriptio
 			}
 		}
 		input.Work[i] = placementWorkload{Members: len(families[i]), Physical: float64(movement), Read: read, Write: write, Growth: measurement.growth, Primary: entry.Locations[0].Node, Replicated: len(entry.Locations) > 1}
-		if unbound && valid {
-			key := volumeKey{source, client.ID{}}
-			virtual, exists := resourceIDs[key]
-			if !exists {
-				virtual = len(resources)
-				resourceIDs[key] = virtual
-				resources = append(resources, placementResource{Node: source})
-				destinations = append(destinations, rangeDestination{node: source, volume: client.VolumeStats{Class: entry.Locations[0].Class}})
-			}
-			option := len(options)
-			options = append(options, placementOption{Range: i, Volume: virtual, Existing: true, Current: true})
-			input.Network = append(input.Network, 0)
-			input.Held = append(input.Held, 0)
-			input.Cohorts[option] = nil
-			for id, n := range retained {
-				if n > 0 {
-					resource := resourceIDs[volumeKey{source, client.ID(id)}]
-					input.Cohorts[option] = append(input.Cohorts[option], placementCohort{resource, n})
-				}
-			}
-			sort.Slice(input.Cohorts[option], func(a, b int) bool { return input.Cohorts[option][a].volume < input.Cohorts[option][b].volume })
-		}
 		for _, id := range eligible[shape.bucket] {
 			destination := destinations[id]
 			stays := false
@@ -581,6 +520,32 @@ func placementTargetSatisfied(target placementTarget, entry client.RangeEntry) b
 	return len(entry.Locations) > 0 && len(target.locations) > 0 && entry.Locations[0].Node == target.locations[0].Node && sameStorageCopies(entry.Locations, target.locations)
 }
 
+// TODO(rebuild): Dispatch independent diffs in parallel under one generation.
+// validatePublishedMove must match the exact published range and owner pair.
+// executePlacementDiff handles replica additions, removals, role changes,
+// class changes, drain, recovery and COW detach. Add durable copies before
+// retiring old ones. Maintain ALL acknowledgements for the active write set.
+// Recover uncertain decisions before retry. Retire only receipts transferred
+// with their key. Release a device only after proving all references gone.
+//
+// TODO(rebuild): Use the same per-key handoff for background and urgent work.
+// GET tries NEW, OLD and finally NEW only on explicit migration evidence.
+// guardMutationHandoff prioritizes the key on OLD before consuming input.
+// Preserve preimages, logical generation and retry evidence, checkpoint NEW,
+// journal the one-way release and invalidate subscriptions before redirect.
+// DELETE removes on OLD and NEW without copying payload. Serialize against
+// in-flight imports to prevent resurrection. No lock spans client requests.
+// Keep redirects temporary. On timeout retry the same request ID, including
+// across restart. Test concurrent APPEND, CAS, DELETE and lost replies.
+//
+// TODO(rebuild): Clone by publishing a fresh target, both edges with the same
+// cluster generation and shared map in a single catalog commit. Use maintained
+// counters for emptiness and quota admission. Preserve the existing grant checks.
+// Resolve COW locally and durably retain older preimages only for dependent
+// peers. Represent deletion of inherited values explicitly within the link.
+// Move a whole component's key together. Detach must preserve predecessor and
+// successor reads across generations until the last dependency is discharged.
+
 // Compile one CURRENT -> target-map difference using the existing durable
 // handoff operations. New copies precede removals; role swaps never copy bytes.
 func (r *rangeManager) diffPlacementTarget(target placementTarget, before client.MapPatch) (rangePlan, bool) {
@@ -702,38 +667,6 @@ func (r *rangeManager) diffPlacementTarget(target placementTarget, before client
 	}
 
 	return rangePlan{}, false
-}
-
-// Compact matching COW ranges before allocating solver options. Keep distinct
-// reservation domains separate when growing a quota-backed replica set.
-func groupPlacementRanges(shapes []placementShape, current []client.RangeEntry, required []bool, buckets map[client.ID]BucketDescription, topology *cowTopologySnapshot) [][]placementShape {
-	type key struct {
-		component [32]byte
-		start     client.ObjectID
-		bits      uint16
-		copies    int
-	}
-	index := make(map[key]int)
-	out := make([][]placementShape, 0, len(shapes))
-	for i, x := range shapes {
-		d := buckets[x.bucket]
-		goal := quotaPolicy(d)
-		if topology != nil && len(d.ClonePeers) > 0 && goal.Limits.Guaranteed == 0 && (goal.Limits.Unlimited || len(current[i].Locations) >= x.copies) {
-			if proof, ok := topology.proofs[volume.ID(x.bucket)]; ok {
-				k := key{proof, x.start, x.bits, x.copies}
-				if j, ok := index[k]; ok && sameStorageCopies(current[j].Locations, current[i].Locations) && cowSameStorage(goal, quotaPolicy(buckets[shapes[j].bucket])) {
-					out[j] = append(out[j], x)
-					required[j] = required[j] || required[i] || current[j].Locations[0].Node != current[i].Locations[0].Node
-					continue
-				}
-				index[k] = len(out)
-			}
-		}
-		j := len(out)
-		shapes[j], current[j], required[j] = x, current[i], required[i]
-		out = append(out, shapes[j:j+1:j+1])
-	}
-	return out
 }
 
 // Role order may differ even though every physical replica is already present.

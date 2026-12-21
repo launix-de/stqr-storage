@@ -2,13 +2,11 @@
 package server
 
 import (
-	"context"
 	"errors"
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
 	"math"
 	"sync"
-	"time"
 )
 
 // The cache contains one scalar per bucket, not one entry per object. Growth
@@ -71,7 +69,7 @@ func (b *Bucket) logicalUsage() (uint64, error) {
 	if b.server.storageWarming.Load() {
 		return 0, b.server.storageUnavailable()
 	}
-	return b.primeLogicalUsage()
+	return b.observedLogicalUsage()
 }
 
 // observedLogicalUsage is the normal request path. Reconstruction belongs to
@@ -123,9 +121,6 @@ func (b *Bucket) observedLogicalUsageMode(bootstrap bool) (uint64, error) {
 		}
 	}
 	if !exact {
-		if bootstrap {
-			b.scheduleLogicalUsageBootstrapLocked()
-		}
 		return 0, fail(503, "bucket logical usage requires bootstrap")
 	}
 	return b.publishLogicalUsageObservationLocked(proof, n)
@@ -156,58 +151,6 @@ func (b *Bucket) publishLogicalUsageObservationLocked(proof logicalUsageObservat
 	u.valid, u.bytes, u.placement, u.generation = true, n, proof.placement, proof.revision
 	u.scope, u.scopeKnown = proof.scope, true
 	return n, nil
-}
-
-// Explicit bootstrap/admin recovery may populate a missing scalar. Normal user
-// quota admission calls observedCOWLogicalUsage instead and never enters here.
-func (b *Bucket) primeLogicalUsage() (uint64, error) {
-	if b.storageDescription().PrefixOwnerID != "" {
-		return b.bootstrapUserLogicalUsage()
-	}
-	u := &b.usage
-	u.mu.Lock()
-	defer u.mu.Unlock()
-	if u.bootstrapActive {
-		return 0, fail(503, "bucket logical usage bootstrap is active")
-	}
-	placement, generation := b.usageStamp()
-	if current, err := b.refreshLogicalUsageStampLocked(placement, generation); err != nil {
-		return 0, err
-	} else if current {
-		return u.bytes, nil
-	}
-	// Never scan volumes while a parallel publisher can need this mutex to
-	// settle its counters under its Volume handle. Exclusive cold admission
-	// waits for those publishers and reconstructs once; stats report unknown.
-	if u.activeAdmissions != 0 {
-		return 0, fail(503, "bucket usage awaits active publishers")
-	}
-	scope, err := b.currentLogicalUsageScope()
-	if err != nil {
-		return 0, err
-	}
-	var value uint64
-	if len(b.storageDescription().ClonePeers) > 0 {
-		value, err = b.cowLogicalUsage()
-	} else if b.server.storageWarming.Load() {
-		var exact bool
-		value, exact, err = b.pinnedLogicalUsageReady()
-		if err == nil && !exact {
-			value, err = b.scanLogicalObjectUsage()
-		}
-	} else {
-		value, err = b.scanLogicalUsage()
-	}
-	if err != nil {
-		return 0, err
-	}
-	current, currentGeneration := b.usageStamp()
-	if current != placement || currentGeneration != generation {
-		return 0, fail(503, "bucket placement changed during usage measurement")
-	}
-	u.valid, u.bytes, u.placement, u.generation = true, value, placement, generation
-	u.scope, u.scopeKnown = scope, true
-	return value, nil
 }
 
 // Caller holds usage.mu. Exclusive callers have closed their Volume handle;
@@ -387,231 +330,6 @@ func stablePrimaryCoverage(entries []client.RangeEntry, excluded client.ID) bool
 	return toEnd
 }
 
-// Prefix bootstrap excludes publishers only in this namespace. The mutex is
-// never held during metadata RPCs, so range/admin/global quota locks cannot be
-// held waiting on an offline ancestor. Identity changes discard the cold cut.
-func (b *Bucket) bootstrapUserLogicalUsage() (uint64, error) {
-	u := &b.usage
-	u.mu.Lock()
-	placement, revision := b.usageStamp()
-	current, err := b.refreshLogicalUsageStampLocked(placement, revision)
-	if err != nil {
-		u.mu.Unlock()
-		return 0, err
-	}
-	if current {
-		n := u.bytes
-		u.mu.Unlock()
-		return n, nil
-	}
-	if u.bootstrapActive {
-		u.mu.Unlock()
-		return 0, fail(503, "account usage bootstrap is in progress")
-	}
-	if u.activeAdmissions != 0 {
-		u.bootstrapPending = true
-		u.mu.Unlock()
-		return 0, fail(503, "account usage bootstrap awaits active publishers")
-	}
-	scope, err := b.currentLogicalUsageScope()
-	if err != nil {
-		u.mu.Unlock()
-		return 0, err
-	}
-	u.bootstrapActive = true
-	u.bootstrapPending = false
-	u.invalidate()
-	u.mu.Unlock()
-	var n uint64
-	if len(b.storageDescription().ClonePeers) > 0 {
-		n, err = b.cowLogicalUsage()
-	} else if b.server.storageWarming.Load() {
-		var exact bool
-		n, exact, err = b.pinnedLogicalUsageReady()
-		if err == nil && !exact {
-			n, err = b.scanLogicalObjectUsage()
-		}
-	} else {
-		n, err = b.scanLogicalUsage()
-	}
-	u.mu.Lock()
-	defer u.mu.Unlock()
-	u.bootstrapActive = false
-	if err != nil {
-		return 0, err
-	}
-	after, afterRevision := b.usageStamp()
-	afterScope, scopeErr := b.currentLogicalUsageScope()
-	if scopeErr != nil {
-		return 0, scopeErr
-	}
-	if after != placement || afterRevision != revision || afterScope != scope || u.activeAdmissions != 0 {
-		return 0, fail(503, "account usage scope changed during bootstrap")
-	}
-	u.valid, u.bytes, u.placement, u.generation = true, n, placement, revision
-	u.scope, u.scopeKnown = scope, true
-	return n, nil
-}
-
-// The last publisher wakes only a bootstrap that actually observed its active
-// publication. Call after releasing node/quota/usage critical sections.
-func (b *Bucket) wakePendingUserQuotaBootstrap() {
-	u := &b.usage
-	u.mu.Lock()
-	wake := u.bootstrapPending && u.activeAdmissions == 0
-	if wake {
-		u.bootstrapPending = false
-	}
-	u.mu.Unlock()
-	if wake {
-		b.server.requestUserQuotaBootstrap()
-	}
-}
-
-// At most two node-local workers reconstruct missing scalars with the existing
-// primary-only deduplicating census. A bucket bootstrap fence and short mutex
-// sections protect each cut; census IO never holds node admission. Publishers
-// in that bucket retry while other buckets stay live.
-// A failed/cancelled reconstruction leaves UNKNOWN and the next probe retries.
-func (b *Bucket) scheduleLogicalUsageBootstrapLocked() {
-	u := &b.usage
-	s := b.server
-	d := b.storageDescription()
-	if u.backgroundScheduled || u.activeAdmissions != 0 || d.PrefixOwnerID != "" || s.ctx == nil || s.ctx.Err() != nil {
-		return
-	}
-	if len(d.ClonePeers) != 0 && !b.automaticCOWUsageAvailable() {
-		return
-	}
-	if s.controller != nil {
-		entries := s.placement.Load().bucketEntries(client.ID(b.ID()))
-		if len(entries) == 0 {
-			return
-		}
-		for _, e := range entries {
-			// Lost ranges retain a repair owner. Their surviving/new canonical
-			// records still count toward quota; HOLD/recovery transitions do not.
-			if e.State != 0 && e.State != 5 {
-				return
-			}
-			primaries := 0
-			for _, loc := range e.Locations {
-				if loc.Role == 0 {
-					primaries++
-				} else if loc.Role != 1 {
-					return
-				}
-			}
-			if primaries != 1 {
-				return
-			}
-		}
-	}
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
-		return
-	}
-	if s.usageBootstrapSlot == nil {
-		s.usageBootstrapSlot = make(chan struct{}, 2)
-	}
-	select {
-	case s.usageBootstrapSlot <- struct{}{}:
-	default:
-		s.mu.Unlock()
-		return
-	}
-	u.backgroundScheduled = true
-	s.workers.Add(1)
-	s.mu.Unlock()
-	go func() {
-		defer s.workers.Done()
-		defer func() { <-s.usageBootstrapSlot }()
-		u.mu.Lock()
-		if u.activeAdmissions != 0 || u.bootstrapActive || s.ctx.Err() != nil {
-			u.backgroundScheduled = false
-			u.mu.Unlock()
-			return
-		}
-		placement, revision := b.usageStamp()
-		// Scheduling never certifies a later descriptor or read graph. A new
-		// namespace/prefix mode must be scheduled afresh with its own proof.
-		if revision != d.Revision {
-			u.backgroundScheduled = false
-			u.mu.Unlock()
-			return
-		}
-		if current, err := b.refreshLogicalUsageStampLocked(placement, revision); current || err != nil {
-			u.backgroundScheduled = false
-			u.mu.Unlock()
-			return
-		}
-		scope, err := b.currentLogicalUsageScope()
-		if err != nil {
-			u.backgroundScheduled = false
-			u.mu.Unlock()
-			return
-		}
-		if len(d.ClonePeers) != 0 && !b.automaticCOWUsageAvailable() {
-			u.backgroundScheduled = false
-			u.mu.Unlock()
-			return
-		}
-		currentPlacement, currentRevision := b.usageStamp()
-		currentScope, scopeErr := b.currentLogicalUsageScope()
-		if scopeErr != nil || currentPlacement != placement || currentRevision != revision || currentScope != scope {
-			u.backgroundScheduled = false
-			u.mu.Unlock()
-			return
-		}
-		serial := u.changeSerial
-		topology := b.logicalCensusTopology()
-		u.bootstrapActive = true
-		u.mu.Unlock()
-		// Only the bucket fence spans the census. Invalidators never wait for
-		// storage IO while holding node admission, and every page releases handles.
-		ctx, cancel := context.WithTimeout(s.ctx, time.Hour)
-		defer cancel()
-		var n uint64
-		if len(d.ClonePeers) != 0 {
-			n, err = b.cowLogicalUsageContext(ctx)
-		} else {
-			n, err = b.scanLogicalObjectUsageContext(ctx)
-		}
-		// Retry only the short publication cut after unrelated contention;
-		// never throw away a completed census merely because another bucket
-		// was publishing at that instant.
-		for err == nil && ctx.Err() == nil {
-			admission, admitErr := acquireObjectAdmission(ctx, b, principal{cowInternal: true}, volume.ObjectID{}, volume.ID{}, false, nil)
-			if admitErr != nil {
-				err = admitErr
-				break
-			}
-			{
-				if u.mu.TryLock() {
-					after, afterRevision := b.usageStamp()
-					afterScope, scopeErr := b.currentLogicalUsageScope()
-					if scopeErr == nil && ctx.Err() == nil && u.changeSerial == serial && after == placement && afterRevision == revision && afterScope == scope && sameCensusTopology(topology, b.logicalCensusTopology()) && (len(d.ClonePeers) == 0 || b.automaticCOWUsageAvailable()) {
-						u.valid, u.bytes, u.placement, u.generation = true, n, placement, revision
-						u.scope, u.scopeKnown = scope, true
-					}
-					u.mu.Unlock()
-					admission.Close()
-					break
-				}
-				admission.Close()
-			}
-			select {
-			case <-ctx.Done():
-			case <-time.After(time.Millisecond):
-			}
-		}
-		u.mu.Lock()
-		u.backgroundScheduled, u.bootstrapActive = false, false
-		u.mu.Unlock()
-	}()
-}
-
 // Actual attached/recovery volume pointers are part of the census cut. Bucket
 // metadata alone does not change when an unbound namespace gains a new disk.
 type usageCensusTopology struct {
@@ -736,76 +454,6 @@ func (b *Bucket) maintainedZeroLogicalUsage() (bool, error) {
 		}
 	}
 	return true, nil
-}
-
-// A pinned remote read ancestor cannot gain newly visible native records when
-// another volume attaches. Unbound remote ancestors have no topology cut in
-// this protocol, so only existing explicit administration may measure them.
-func (b *Bucket) automaticCOWUsageAvailable() bool {
-	s := b.server
-	if s.controller == nil {
-		return true
-	}
-	graph, err := s.cowTopology()
-	if err != nil {
-		return false
-	}
-	placement := s.placement.Load()
-	if placement == nil {
-		return false
-	}
-	pending := []volume.ID{b.ID()}
-	seen := make(map[volume.ID]bool)
-	for len(pending) > 0 {
-		id := pending[len(pending)-1]
-		pending = pending[:len(pending)-1]
-		if seen[id] {
-			continue
-		}
-		seen[id] = true
-		entries := placement.bucketEntries(client.ID(id))
-		if len(entries) == 0 {
-			return false
-		}
-		for _, entry := range entries {
-			if entry.State != 0 {
-				return false
-			}
-			primaries := 0
-			for _, loc := range entry.Locations {
-				if loc.Role != 0 {
-					continue
-				}
-				primaries++
-				if loc.Node == s.control.ledger.node {
-					continue
-				}
-				if loc.Volume == (client.ID{}) {
-					return false
-				}
-				s.peerStatsMu.RLock()
-				peer := s.peerStats[loc.Node]
-				available := false
-				if peer != nil && peer.online && peer.connection != nil && peer.snapshot != nil && peer.snapshot.Node == peer.connection.Node && peer.snapshot.BootID == peer.connection.Boot && time.Since(peer.lastSeen) < 10*time.Second {
-					for _, v := range peer.snapshot.Volumes {
-						if v.ID == loc.Volume && (v.State == uint8(volume.Active) || v.State == uint8(volume.Draining)) {
-							available = true
-							break
-						}
-					}
-				}
-				s.peerStatsMu.RUnlock()
-				if !available {
-					return false
-				}
-			}
-			if primaries != 1 {
-				return false
-			}
-		}
-		pending = append(pending, graph.readPeers[id]...)
-	}
-	return true
 }
 
 // Attaching native records can extend inherited namespaces without changing

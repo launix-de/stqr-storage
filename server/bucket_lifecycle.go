@@ -8,9 +8,6 @@ import (
 	"github.com/launix-de/stqr-storage/volume"
 )
 
-// Deletion first publishes a blocked namespace. Policy changes first publish a
-// desired policy. Resumable workers retain those intents until local copies and
-// metadata are committed. Reads remain possible during a policy transition.
 func (s *Server) startBucketCleanup(id volume.ID) {
 	if s.metadataPreview || s.controller != nil {
 		return
@@ -44,11 +41,8 @@ func (s *Server) startBucketCleanup(id volume.ID) {
 			if s.ctx.Err() != nil {
 				return
 			}
-			err := s.cowLocalDetachStep(id)
 			s.opMu.Lock()
-			if err == nil {
-				err = s.bucketLifecycleOnce(id)
-			}
+			err := s.bucketLifecycleOnce(id)
 			if err == nil {
 				s.mu.Lock()
 				delete(s.bucketJobs, id)
@@ -80,7 +74,7 @@ func (s *Server) bucketLifecycleOnce(id volume.ID) error {
 	}
 	d := b.Describe()
 	if len(d.ClonePeers) > 0 && (d.CloneDetach || d.State == BucketDeleting || d.DesiredPolicy != nil) {
-		return fail(503, "clone connections must materialize before physical cleanup")
+		return s.enqueuePolicyRebuild(id)
 	}
 	if d.State == BucketDeleting {
 		volumes := s.quotaVolumes()
@@ -129,53 +123,7 @@ func (s *Server) bucketLifecycleOnce(id volume.ID) error {
 		}
 		d.DeletionComplete = true
 	} else if d.DesiredPolicy != nil {
-		desired := *d.DesiredPolicy
-		var target *volume.Volume
-		for _, v := range s.placementVolumesAt(desired.PlacementGroup, desired.PlacementMaskVersion) {
-			if v.State() == volume.Active && bucketClass(desired).Allows(v.Identity().Class) {
-				if target == nil || v.Stats().AdmissionFreePhysical > target.Stats().AdmissionFreePhysical {
-					target = v
-				}
-			}
-		}
-		if target == nil {
-			return volume.ErrFull
-		}
-		for _, source := range b.localVolumes() {
-			var after *volume.Key
-			for {
-				h, err := source.Open(false)
-				if err != nil {
-					return err
-				}
-				records, err := h.ScanObjects(after, 128)
-				h.Close()
-				if err != nil {
-					return err
-				}
-				if len(records) == 0 {
-					break
-				}
-				for _, r := range records {
-					if r.Key.Bucket != id {
-						continue
-					}
-					if source != target {
-						if err := copyObject(s.ctx, source, target, r.Key, r.Info); err != nil {
-							return err
-						}
-					}
-				}
-				last := records[len(records)-1].Key
-				after = &last
-				if s.ctx.Err() != nil {
-					return s.ctx.Err()
-				}
-			}
-		}
-		d.Policy = desired
-		d.DesiredPolicy = nil
-		d.LocalVolumes = []string{target.Identity().VolumeID.String()}
+		return s.enqueuePolicyRebuild(id)
 	} else {
 		return nil
 	}
@@ -191,45 +139,6 @@ func (s *Server) bucketLifecycleOnce(id volume.ID) error {
 	_, err = s.buckets.Save(d, d.Revision)
 	if err == nil {
 		s.updateAdminCapacity()
-		err = s.finishLocalPlacementGroups()
 	}
 	return err
-}
-
-// noteBucketDrain publishes replacement locations after copies, before the
-// source is detached. Restart/retry therefore never routes to a retired volume.
-func (s *Server) noteBucketDrain(source string, targets map[volume.ID]map[string]bool) error {
-	for id, destinations := range targets {
-		b, err := s.Bucket(id)
-		if errors.Is(err, ErrBucketNotFound) {
-			continue
-		}
-		if err != nil {
-			return err
-		}
-		d := b.Describe()
-		if len(d.LocalVolumes) == 0 {
-			continue
-		}
-		out := []string{}
-		for _, v := range d.LocalVolumes {
-			if v != source {
-				out = append(out, v)
-			}
-		}
-		for v := range destinations {
-			present := false
-			for _, old := range out {
-				present = present || old == v
-			}
-			if !present {
-				out = append(out, v)
-			}
-		}
-		d.LocalVolumes = out
-		if _, err = s.buckets.Save(d, d.Revision); err != nil {
-			return err
-		}
-	}
-	return nil
 }

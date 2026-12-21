@@ -91,17 +91,6 @@ func checkedUserQuotaSum(total, n uint64) (uint64, error) {
 	return total + n, nil
 }
 
-func (s *Server) quotaClaimFreezesBucket(claim controlClaim, bucket client.ID) bool {
-	if claim.Exclusion != nil || hasControlNode(claim.FrozenBuckets, bucket) {
-		return true
-	}
-	image := s.quotaPolicies.Load()
-	if image == nil {
-		return false
-	}
-	domain, ok := image.prefixDomains[bucket]
-	return ok && hasControlNode(claim.FrozenBuckets, domain)
-}
 func isUserQuotaDescription(d BucketDescription) bool {
 	return d.PrefixOwnerID != "" && d.ID == userQuotaDomain(d.PrefixOwnerID).String()
 }
@@ -190,72 +179,6 @@ func (s *Server) userQuotaCommittedAndPending(owner string) (uint64, error) {
 		}
 	}
 	return used, nil
-}
-
-// A standalone administrative clone can inspect a prospective namespace while
-// holding exclusive admission. It must reject excess inherited bytes BEFORE
-// publishing links; normal mutations never use this census path.
-func (s *Server) validateUserQuotaClone(changes []BucketDescription) error {
-	if s.metadataPreview {
-		return nil
-	}
-	descriptions := s.bucketSnapshots()
-	owners := map[string]bool{}
-	byID := make(map[string]BucketDescription, len(changes))
-	for _, d := range changes {
-		byID[d.ID] = d
-		if d.PrefixOwnerID != "" {
-			owners[d.PrefixOwnerID] = true
-		}
-	}
-	for i, d := range descriptions {
-		if next, ok := byID[d.ID]; ok {
-			descriptions[i] = next
-			delete(byID, d.ID)
-		}
-	}
-	for _, d := range byID {
-		descriptions = append(descriptions, d)
-	}
-	view := &systemView{descriptions: descriptions, placement: s.placement.Load()}
-	if current := s.currentSystem.Load(); current != nil {
-		view.manifest = current.manifest
-	}
-	for owner := range owners {
-		u, err := s.findAccountID(owner)
-		if err != nil {
-			return fail(503, "clone quota owner unavailable")
-		}
-		if u.PrefixQuota < 0 {
-			continue
-		}
-		used, err := s.plannedUserQuotaUsage(view, owner)
-		if err != nil {
-			return err
-		}
-		if used > uint64(u.PrefixQuota) {
-			return volume.ErrFull
-		}
-	}
-	return nil
-}
-
-// Only explicit administration invokes this helper, and only for namespaces
-// whose logical view actually changed. Preserved ancestors/siblings are restamped.
-func (s *Server) primeUserQuotaBuckets(ids ...volume.ID) error {
-	for _, id := range ids {
-		b, err := s.Bucket(id)
-		if err != nil {
-			return err
-		}
-		if b.storageDescription().PrefixOwnerID == "" {
-			continue
-		}
-		if _, err = b.primeLogicalUsage(); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 // Called once after a proven first replica publication under node admission.

@@ -110,7 +110,7 @@ func (r *rangeManager) prepareRAMRecovery(ctx context.Context, p rangePlan, t *r
 	}
 	// The source's RAM process survived, and remains fenced. Rebuild the lost
 	// pre-COMMIT target from the BEFORE data, retaining its original READY proof.
-	digest, proof, err := r.sendSnapshot(ctx, p, true)
+	digest, proof, err := r.resumeRAMHandoff(ctx, p, decision)
 	if err != nil {
 		return true, err
 	}

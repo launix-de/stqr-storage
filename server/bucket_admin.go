@@ -540,7 +540,7 @@ func (s *Server) executeBuckets(m client.Message, p principal) ([]byte, int, err
 	}
 	description.Receipts = append(description.Receipts, receipt)
 	if m.Opcode == client.BucketDelete && !s.metadataPreview {
-		if _, rebase := s.cowDeletionRebasePlan(description); rebase {
+		if len(description.ClonePeers) > 0 {
 			if err := s.requireDirectedCOWCompatibility(s.ctx); err != nil {
 				return nil, 0, err
 			}

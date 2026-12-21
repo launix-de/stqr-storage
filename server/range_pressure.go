@@ -2,7 +2,6 @@
 package server
 
 import (
-	"bytes"
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
 	"time"
@@ -56,17 +55,6 @@ func (r *rangeManager) requestSpace(bucket volume.ID, object volume.ObjectID, ne
 	}
 	r.mu.Unlock()
 	hint.checked = time.Now()
-	if choices, stale := r.pressureChoices(hint); len(choices) == 0 && !stale {
-		r.mu.Lock()
-		for i, prior := range r.pressures {
-			if prior.bucket == bucket && prior.object == object {
-				r.pressures = append(r.pressures[:i], r.pressures[i+1:]...)
-				break
-			}
-		}
-		r.mu.Unlock()
-		return false
-	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for i, prior := range r.pressures {
@@ -99,107 +87,4 @@ func (r *rangeManager) signalRebuild() {
 	case r.rebuildWake <- struct{}{}:
 	default:
 	}
-}
-
-func (r *rangeManager) pressurePlan(hint rangePressure) (rangePlan, bool) {
-	choices, _ := r.pressureChoices(hint)
-	return r.chooseCapacity(choices, hint.needed)
-}
-
-// Foreground admission checks only local counters. Only the rebuild worker
-// submits feasible alternatives to the coordinator.
-func (r *rangeManager) pressureChoices(hint rangePressure) ([]capacityMove, bool) {
-	s := r.server
-	before, ok := s.routingPatch(hint.bucket, hint.object)
-	if !ok || len(before.Entries) != 1 || len(before.Entries[0].Locations) != 1 || before.Entries[0].Locations[0].Node != r.node {
-		return nil, false
-	}
-	b, err := s.Bucket(hint.bucket)
-	if err != nil {
-		return nil, false
-	}
-	destinations, _ := r.destinations(b.Describe(), true)
-	old := before.Entries[0]
-	failed := hint.failed
-	selected, _, found, selectErr := b.selectVolume(b.Describe(), volume.Key{Bucket: hint.bucket, Object: hint.object}, volume.ID{}, true)
-	existing := selectErr == nil && found
-	if failed == (volume.ID{}) && selected != nil {
-		failed = selected.Identity().VolumeID
-	}
-	costOf, closeCosts := r.rangeCosts(before)
-	defer closeCosts()
-	var choices []capacityMove
-	var stale bool
-	for _, destination := range destinations {
-		if destination.node == r.node && (old.Locations[0].Volume == destination.volume.ID || failed == volume.ID(destination.volume.ID)) {
-			continue
-		}
-		// Do not return a hard 507 on a sample older than the failed write.
-		stale = stale || destination.capacity >= addCapacity(hint.needed, 64<<10) && destination.observed.Before(hint.requested)
-		if destination.free < hint.needed {
-			continue
-		}
-		// Capacity pressure blocks the foreground writer. An otherwise huge
-		// destination must not make that writer wait for a whole bucket copy.
-		// Reclaim a useful bounded batch; one indivisible object may exceed
-		// this soft bound, but must still fit the destination's hard capacity.
-		budget := min(destination.free-hint.needed, max(hint.needed, uint64(4<<20)))
-		moving := old
-		cost, count, err := costOf(moving, nil)
-		if err != nil {
-			continue
-		}
-		// Keep updates to existing objects narrow. For new objects, move the
-		// largest containing range within the batch budget: isolating empty leaves
-		// never frees the full source and creates a handoff for every new ID.
-		for moving.PrefixBits < 256 && count > 0 && !(existing && count == 1) && (existing || cost > budget) && (count > 1 || cost > destination.free-hint.needed) {
-			left, right, e := client.SplitRange(moving)
-			if e != nil {
-				break
-			}
-			child := left
-			if bytes.Compare(hint.object[:], right.Start[:]) >= 0 {
-				child = right
-			}
-			childCost, childCount, e := costOf(child, nil)
-			if e != nil {
-				break
-			}
-			moving, cost, count = child, childCost, childCount
-		}
-		if cost <= destination.free-hint.needed {
-			plan, e := planRangeMove(before, moving, destination.node, volume.ID(destination.volume.ID), destination.volume.Class, cost)
-			if e == nil {
-				choices = append(choices, capacityMove{plan: plan})
-			}
-		}
-	}
-	return choices, stale
-}
-func (r *rangeManager) nextPressureGroup(group string) (rangePlan, bool) {
-	r.mu.Lock()
-	hints := append([]rangePressure(nil), r.pressures...)
-	r.mu.Unlock()
-	for _, hint := range hints {
-		if group != "*" {
-			b, err := r.server.Bucket(hint.bucket)
-			if err != nil || b.Describe().Policy.PlacementGroup != group {
-				continue
-			}
-		}
-		plan, ok := r.pressurePlan(hint)
-		if !ok {
-			continue
-		}
-		r.mu.Lock()
-		for i, prior := range r.pressures {
-			if prior.bucket == hint.bucket && prior.object == hint.object {
-				r.pressures = append(r.pressures[:i], r.pressures[i+1:]...)
-				break
-			}
-		}
-		r.mu.Unlock()
-		return plan, true
-	}
-	return rangePlan{}, false
 }

@@ -16,9 +16,7 @@ import (
 type placementDemand struct {
 	Bucket client.ID
 	Copies int
-	// MinimumCopies permits a partial generation; zero requires the full target.
-	MinimumCopies int
-	Bytes         uint64
+	Bytes  uint64
 }
 type placementResource struct {
 	Node           client.ID
@@ -200,12 +198,8 @@ func solvePlacement(demands []placementDemand, resources []placementResource, op
 		id := ranges.pop()
 		done[id] = true
 		demand := demands[id]
-		minimumCopies := demand.MinimumCopies
-		if minimumCopies == 0 {
-			minimumCopies = demand.Copies
-		}
-		plannedCopies := min(demand.Copies, available[id])
-		if minimumCopies < 1 || minimumCopies > demand.Copies || plannedCopies < minimumCopies {
+		plannedCopies := demand.Copies
+		if plannedCopies < 1 || available[id] < plannedCopies {
 			result.Pending = append(result.Pending, id)
 			continue
 		}
@@ -251,19 +245,6 @@ func solvePlacement(demands []placementDemand, resources []placementResource, op
 			ranks[cost.node] = rank
 			f.change(rank, 1, cost.cost)
 		}
-		// Choose the largest feasible copy count without changing the requested
-		// target. Pending work survives to the next placement generation.
-		low, high := minimumCopies, plannedCopies
-		for low < high {
-			mid := low + (high-low+1)/2
-			cost, known := f.cheapest(mid)
-			if known && cost <= budgetOf(demand.Bucket) {
-				low = mid
-			} else {
-				high = mid - 1
-			}
-		}
-		plannedCopies = low
 		least, ok := f.cheapest(plannedCopies)
 		if !ok || least > budgetOf(demand.Bucket) {
 			result.Pending = append(result.Pending, id)
@@ -330,9 +311,6 @@ func solvePlacement(demands []placementDemand, resources []placementResource, op
 		if len(selected) != plannedCopies {
 			result.Pending = append(result.Pending, id)
 			continue
-		}
-		if plannedCopies < demand.Copies {
-			result.Pending = append(result.Pending, id)
 		}
 		result.Assignments[id] = selected
 		result.Order = append(result.Order, id)

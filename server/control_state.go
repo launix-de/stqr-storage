@@ -53,6 +53,7 @@ type controlBase struct {
 
 type controlClaim struct {
 	GlobalBarrier bool `json:",omitempty"`
+	// Replay only. This field participates in the decision hash of older rounds.
 	FrozenBuckets []client.ID
 	Placement     []client.ID       `json:",omitempty"`
 	Exclusion     *controlExclusion `json:",omitempty"`
@@ -69,8 +70,7 @@ type controlProposal struct {
 }
 
 type controlSlot struct {
-	userQuotaUsage            map[volume.ID]userQuotaUsageStage `json:"-"`
-	Suspended                 *controlSlot                      `json:",omitempty"`
+	Suspended                 *controlSlot `json:",omitempty"`
 	ConstructionStarted       bool
 	Claim                     controlClaim
 	Proposal                  *controlProposal
@@ -509,13 +509,13 @@ func (l *controlLedger) releasedProof(decision client.Decision) (client.Proof, e
 	return prior.Proof, nil
 }
 
-func (l *controlLedger) beginRequestWithExclusion(kind uint16, required []client.ID, exclusion *controlExclusion, placement []client.ID, frozen ...client.ID) (controlClaim, error) {
+func (l *controlLedger) beginRequestWithExclusion(kind uint16, required []client.ID, exclusion *controlExclusion, placement []client.ID) (controlClaim, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.request != nil && (exclusion == nil || !l.canSuspendRequest()) || l.attempt == ^uint64(0) || l.current.Membership.Epoch == 0 || !hasControlNode(membershipIDs(l.current.Membership), l.node) {
 		return controlClaim{}, errControlConflict
 	}
-	claim := controlClaim{Placement: append([]client.ID(nil), placement...), GlobalBarrier: kind == controlMembership || kind == controlShutdown, Round: client.RoundID{Membership: l.current.Membership.Epoch, Generation: l.current.Generation, Initiator: l.node, Attempt: l.attempt + 1}, Base: cloneControlBase(l.current), Required: append([]client.ID{}, required...), Exclusion: exclusion, FrozenBuckets: append([]client.ID(nil), frozen...)}
+	claim := controlClaim{Placement: append([]client.ID(nil), placement...), GlobalBarrier: kind == controlMembership || kind == controlShutdown, Round: client.RoundID{Membership: l.current.Membership.Epoch, Generation: l.current.Generation, Initiator: l.node, Attempt: l.attempt + 1}, Base: cloneControlBase(l.current), Required: append([]client.ID{}, required...), Exclusion: exclusion}
 	if !l.checkClaim(claim) || !validControlKind(kind, claim) {
 		return controlClaim{}, errControlConflict
 	}

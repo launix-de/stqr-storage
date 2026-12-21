@@ -326,36 +326,6 @@ func (s *Server) bindLegacyGroupStorage(id string, policy StoragePolicy) error {
 	return ErrBucketNotFound
 }
 
-func (s *Server) finishLocalPlacementGroups() error {
-	if s.controller != nil || s.metadataPreview {
-		return nil
-	}
-	object := s.placementGroups.Load().object
-	object.Groups = append([]PlacementGroup{}, object.Groups...)
-	object.Receipts = append([]placementGroupReceipt{}, object.Receipts...)
-	changed := false
-	for i, g := range object.Groups {
-		if placementMaskReady(g, s.bucketSnapshots()) {
-			g.Effective = *g.Desired
-			g.Desired = nil
-			g.Revision++
-			object.Groups[i] = g
-			changed = true
-			for j := range object.Receipts {
-				r := &object.Receipts[j]
-				if r.Target == g.ID && r.Running {
-					r.Running = false
-					r.Status = 200
-				}
-			}
-		}
-	}
-	if changed {
-		return s.savePlacementGroups(object)
-	}
-	return nil
-}
-
 func decodePGLimits(d *client.Decoder) BucketLimits {
 	accounting := d.U8()
 	p := BucketLimits{Guaranteed: d.U64(), Unlimited: d.Bool(), Absolute: d.U64(), MetadataReservePPM: d.U32()}

@@ -425,7 +425,7 @@ func (r *rangeManager) busyLocked() bool {
 }
 
 func (r *rangeManager) reserve(p rangePlan, sourceBoot ...client.ID) error {
-	if err := r.ensurePGPrepared(r.server.ctx, p); err != nil {
+	if err := r.validatePublishedMove(p); err != nil {
 		return err
 	}
 	wire, err := p.marshal()
@@ -596,99 +596,6 @@ func (r *rangeManager) destination(p rangePlan) (*volume.Volume, error) {
 		return nil, volume.ErrFull
 	}
 	return managed.store, nil
-}
-func (r *rangeManager) fence(id [32]byte) error {
-	return r.fenceSnapshot(id, nil)
-}
-
-func (r *rangeManager) fenceSnapshot(id [32]byte, seeds map[*volume.Volume]*rangeAccountingSeed) error {
-	for {
-		err := r.fenceAuthorityAttempt(id, seeds)
-		var wait *authorityWait
-		if !errors.As(err, &wait) {
-			return err
-		}
-		if err = wait.wait(r.server.ctx); err != nil {
-			return err
-		}
-	}
-}
-func (r *rangeManager) fenceAuthorityAttempt(id [32]byte, seeds map[*volume.Volume]*rangeAccountingSeed) error {
-	r.server.opMu.Lock()
-	defer r.server.opMu.Unlock()
-	r.mu.Lock()
-	t := r.txns[id]
-	r.mu.Unlock()
-	if t == nil {
-		return errControlConflict
-	}
-	if err := r.server.checkPendingReplicas(func(k volume.Key) bool {
-		return client.ID(k.Bucket) == t.plan.Before.Bucket && t.plan.contains(k.Object)
-	}); err != nil {
-		return err
-	}
-	t.lease.Lock()
-	// Ordinary preparation no longer takes opMu. Drain its local range lease
-	// first, then repeat the pending proof: a PREPARE may have published after
-	// the optimistic check above and released its lease for peer ACK waits.
-	if err := r.server.checkPendingReplicas(func(k volume.Key) bool {
-		return client.ID(k.Bucket) == t.plan.Before.Bucket && t.plan.contains(k.Object)
-	}); err != nil {
-		t.lease.Unlock()
-		return err
-	}
-	// Writers release the shared lease after local publication. Validate the
-	// exact prefix under the exclusive lease, before changing authority. A
-	// racing write wins and leaves the current owner fully operational.
-	if seeds != nil && !r.unchangedSources(t.plan, seeds) {
-		t.lease.Unlock()
-		return volume.ErrBusy
-	}
-	r.mu.Lock()
-	if err := r.server.scopedTransition(nil); err != nil {
-		r.mu.Unlock()
-		t.lease.Unlock()
-		return err
-	}
-	if t.pending != nil || t.aborted || t.forceRetired {
-		r.mu.Unlock()
-		t.lease.Unlock()
-		return errControlConflict
-	}
-	if t.fenced {
-		r.mu.Unlock()
-		t.lease.Unlock()
-		return nil
-	}
-	if t.plan.Source != r.node {
-		r.mu.Unlock()
-		t.lease.Unlock()
-		return errControlConflict
-	}
-	if !t.fencing {
-		t.fencing = true
-		r.server.dirtyVolumeAuthority()
-	}
-	r.mu.Unlock()
-	t.lease.Unlock()
-	// New writers recheck this transient range fence under opMu. No broad
-	// mutex or range lease survives the returned physical-wait token.
-	if err := r.server.ensureVolumeAuthorityLocked(); err != nil {
-		return err
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if t.aborted || t.forceRetired {
-		return errControlConflict
-	}
-	_, err := r.persist(rangeFenced, rangeEvent{ID: id})
-	if err == nil {
-		t.fencing = false
-		r.server.objectSubscriptions.resyncWhere(func(key volume.Key) bool {
-			return client.ID(key.Bucket) == t.plan.Before.Bucket && t.plan.contains(key.Object)
-		})
-	}
-	return err
 }
 func (r *rangeManager) ready(id, digest [32]byte, source bool, logicalUsed ...uint64) (client.Proof, error) {
 	return r.readyWithForce(id, digest, source, nil, logicalUsed...)
@@ -1130,14 +1037,9 @@ type rangePlacementPublication struct {
 	applied       []*rangeTxn
 }
 
-func (r *rangeManager) rebuildLocked() error {
-	publication, err := r.preparePlacementLocked(r.server.currentSystem.Load())
-	if err != nil {
-		return err
-	}
-	r.publishPlacementLocked(publication)
-	return nil
-}
+func (r *rangeManager) rebuildLocked() error { return r.publishGenerationProgressLocked() }
+
+// Legacy journal replay only. Never derive a live generation from individual range commits.
 func (r *rangeManager) preparePlacementLocked(view *systemView) (*rangePlacementPublication, error) {
 	if view == nil {
 		return nil, nil
