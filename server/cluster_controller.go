@@ -438,7 +438,7 @@ func (c *clusterController) finishReservedChange(ctx context.Context, claim cont
 		return nil, 0, err
 	}
 	if exclusion == nil {
-		err = c.attachNext(bundle, patches, policies, intent)
+		err = c.attachNext(bundle, patches, policies, intent, descriptions)
 	}
 	if err != nil {
 		return nil, 0, err
@@ -530,7 +530,7 @@ func (s *Server) executeGlobalAdmin(m client.Message, actor principal) ([]byte, 
 		return nil, 0, err
 	}
 	var affected []client.ID
-	if m.Opcode == client.BucketDelete && len(m.Body) >= 16 {
+	if (m.Opcode == client.BucketDelete || m.Opcode == client.BucketDetach) && len(m.Body) >= 16 {
 		if err := s.requireAdmin(actor); err != nil {
 			return nil, 0, err
 		}

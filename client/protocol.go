@@ -63,6 +63,7 @@ const (
 	BucketGrant             uint16 = 0x2009
 	BucketRevoke            uint16 = 0x200a
 	BucketReleaseID         uint16 = 0x2044
+	BucketDetach            uint16 = 0x2045
 	BucketList              uint16 = 0x2022
 	BucketQuotaCapacity     uint16 = 0x2023
 	BucketClear             uint16 = 0x2028

@@ -405,6 +405,7 @@ func currentOperationSemantics() map[string]operationSemantics {
 	for _, op := range []uint16{peerReplicaPrepare, peerReplicaReady, peerReplicaChunk, peerReplicaCommit, peerReplicaCommitted, peerReplicaAbort, peerReplicaForget} {
 		result[fmt.Sprintf("%04x", op)] = operationSemantics{Emit: 3, Min: 2, Max: 3}
 	}
+	result[fmt.Sprintf("%04x", client.BucketDetach)] = operationSemantics{Emit: 1, Min: 1, Max: 1}
 	result[fmt.Sprintf("%04x", client.BucketReleaseID)] = operationSemantics{Emit: 1, Min: 1, Max: 1}
 
 	for _, op := range []uint16{peerForceReplicaState, clusterJoinStatus, clusterJoinInfo, clusterJoinPrepare} {

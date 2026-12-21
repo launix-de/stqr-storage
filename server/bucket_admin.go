@@ -28,7 +28,7 @@ type bucketListEntry struct {
 }
 
 func bucketAdminOpcode(op uint16) bool {
-	return op == client.BucketListPage || op == client.BucketGroupCapacity || op == client.BucketCreateInGroup || op == client.BucketReleaseID || op >= 0x2003 && op <= 0x200a || op == client.BucketList || op == client.BucketQuotaCapacity
+	return op == client.BucketDetach || op == client.BucketListPage || op == client.BucketGroupCapacity || op == client.BucketCreateInGroup || op == client.BucketReleaseID || op >= 0x2003 && op <= 0x200a || op == client.BucketList || op == client.BucketQuotaCapacity
 }
 func encodeBucketAck(operation string, id volume.ID, running bool) []byte {
 	e := client.Encoder{}
@@ -406,6 +406,12 @@ func (s *Server) executeBuckets(m client.Message, p principal) ([]byte, int, err
 			if err == nil {
 				description = b.Describe()
 				switch m.Opcode {
+				case client.BucketDetach:
+					if len(description.ClonePeers) > 0 {
+						description.CloneDetach = true
+						receipt.Running = true
+						receipt.Status = 202
+					}
 				case client.BucketDelete:
 					if len(m.Body) > 16 {
 						deleteUsers = d.Bool()

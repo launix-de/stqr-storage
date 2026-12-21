@@ -21,13 +21,21 @@ type generationIntent struct {
 	plan    *placementTargetMap
 }
 
-func (c *clusterController) attachNext(b *systemBundle, patches []client.MapPatch, policies *placementGroupImage, intent *generationIntent) error {
+func (c *clusterController) attachNext(b *systemBundle, patches []client.MapPatch, policies *placementGroupImage, intent *generationIntent, ds []BucketDescription) error {
 	view := c.server.currentSystem.Load()
 	if view == nil {
 		return nil
 	}
 
 	next := map[client.ID][]client.RangeEntry{}
+	for _, d := range ds {
+		if d.CloneDetach {
+			id := client.ID(newVolumeID(d.ID))
+			if rows := view.next.bucketEntries(id); len(rows) > 0 {
+				next[id] = rows
+			}
+		}
+	}
 	for _, p := range patches {
 		rows := view.next.bucketEntries(p.Bucket)
 		if len(rows) > 0 && !slices.EqualFunc(rows, p.Entries, func(a, b client.RangeEntry) bool {
@@ -72,6 +80,10 @@ func (c *clusterController) attachNext(b *systemBundle, patches []client.MapPatc
 			row := &rows[index]
 			goal := quotaPolicy(t.description)
 			if placementTargetSatisfied(t, *row) && row.PolicyVersion == goal.Version {
+				// Detach is dependency work even if storage stays on the same volume.
+				if t.description.CloneDetach {
+					next[id] = rows
+				}
 				continue
 			}
 			row.Locations = t.locations
@@ -313,9 +325,13 @@ func (r *rangeManager) advanceGroup(c *pgRebuildCatalog, group string) error {
 		}
 		defer release()
 	}
-	if !pending && view.manifest.Sequence == c.sequence {
+	if view.manifest.Sequence == c.sequence {
 		for _, d := range ds {
-			if d.State != BucketDeleting && !d.CloneDetach {
+			if d.CloneDetach {
+				if len(view.next.bucketEntries(client.ID(newVolumeID(d.ID)))) == 0 {
+					continue
+				}
+			} else if pending || d.State != BucketDeleting {
 				continue
 			}
 			if !deletingCowLeaf(d) {
@@ -517,7 +533,15 @@ func (r *rangeManager) advanceDeletion(ctx context.Context, view *systemView, d 
 			}
 		}
 	}
-	d.CloneDetach = false
+	if d.CloneDetach {
+		for i := range d.Receipts {
+			if d.Receipts[i].Opcode == client.BucketDetach {
+				d.Receipts[i].Status = 200
+				d.Receipts[i].Running = false
+			}
+		}
+		d.CloneDetach = false
+	}
 	s.controller.mu.Lock()
 	defer s.controller.mu.Unlock()
 	if view != s.currentSystem.Load() {

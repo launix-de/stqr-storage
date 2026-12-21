@@ -1147,12 +1147,15 @@ func TestCOWGenerationForksDoNotWriteAbsenceRecords(t *testing.T) {
 func startCloneDetach(t *testing.T, s *Server, b *Bucket) func() (bool, error) {
 	t.Helper()
 	d := b.Describe()
-	d.CloneDetach = true
-	s.controller.mu.Lock()
-	_, _, err := s.controller.change(s.ctx, nil, func() (*adminDraft, error) { return s.catalogDraft([]BucketDescription{d}) })
-	s.controller.mu.Unlock()
-	if err != nil {
-		t.Fatal(err)
+	admin := s.cfg.Auth.BootstrapAdmin
+	op := client.NewRequestID()
+	for i := 0; i < 2; i++ {
+		if err := client.DetachBucket(s.ctx, s.cfg.Node.Advertise, admin.Username, admin.Password, client.BucketID(b.ID()), op); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !b.Describe().CloneDetach || len(s.currentSystem.Load().next.bucketEntries(client.ID(b.ID()))) == 0 {
+		t.Fatal("missing detach generation", b.Describe().CloneDetach, s.currentSystem.Load().manifest.Sequence)
 	}
 	c, _, _, err := s.scopes.preparePGCatalog(time.Now())
 	if err != nil {

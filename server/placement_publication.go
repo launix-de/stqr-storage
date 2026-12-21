@@ -230,11 +230,15 @@ func (c *clusterController) plannedPatches(ctx context.Context, m client.Members
 		change := slices.ContainsFunc(list, func(d BucketDescription) bool {
 			id := newVolumeID(d.ID)
 
-			if d.DesiredPolicy == nil {
+			if d.DesiredPolicy == nil && !d.CloneDetach {
 				return false
 			}
 			live, e := s.Bucket(id)
-			return e == nil && live.storageDescription().DesiredPolicy == nil
+			if e != nil {
+				return false
+			}
+			prior := live.storageDescription()
+			return d.CloneDetach && !prior.CloneDetach || d.DesiredPolicy != nil && prior.DesiredPolicy == nil
 		})
 		if !change && !slices.ContainsFunc(list, func(d BucketDescription) bool { return len(rows[client.ID(newVolumeID(d.ID))]) == 0 }) {
 			continue

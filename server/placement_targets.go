@@ -232,7 +232,7 @@ func (r *rangeManager) planTargets(image *placementImage, group string, descript
 		if reset != (client.ID{}) {
 			resets[key] = reset
 		}
-		required[i] = reset != (client.ID{}) || blocked || r.placementRequired(byBucket[shape.bucket], current[i], shape.copies, eligibleVolumes[shape.bucket], pressured)
+		required[i] = byBucket[shape.bucket].CloneDetach || reset != (client.ID{}) || blocked || r.placementRequired(byBucket[shape.bucket], current[i], shape.copies, eligibleVolumes[shape.bucket], pressured)
 	}
 	if hottest >= 0 && !slices.Contains(required, true) {
 		offset := 0

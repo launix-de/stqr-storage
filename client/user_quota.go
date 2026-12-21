@@ -297,6 +297,24 @@ func SetUserQuota(ctx context.Context, endpoint, username, password string, user
 	return err
 }
 
+// DetachBucket requests an independent bucket. The admin operation is
+// asynchronous. Reuse operation after a lost response.
+func DetachBucket(ctx context.Context, endpoint, username, password string, bucket BucketID, operation ID) error {
+	if operation == (ID{}) || bucket == (BucketID{}) {
+		return ErrRange
+	}
+	raw, err := userControlRequest(ctx, endpoint, username, password, BucketDetach, bucket[:], operation)
+	if err != nil {
+		return err
+	}
+	d := Decoder{B: raw}
+	id, state, ok, target := d.ID(), d.U8(), d.Bool(), d.ID()
+	if d.Done() != nil || id != operation || (state != 1 && state != 2) || !ok || target != ID(bucket) {
+		return ErrProtocol
+	}
+	return nil
+}
+
 // ClonePrefixBucket links a readable source into an existing fresh prefix bucket
 // owned by this account. Its inherited logical bytes consume the shared account
 // budget. Source grants are not copied. Reuse operation after an uncertain reply;
