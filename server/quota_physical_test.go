@@ -779,9 +779,9 @@ func TestDaemonRAMGuaranteeProtectsOnlyRAMPool(t *testing.T) {
 		draft.description.Policy.Limits.Guaranteed = g
 		draft.description.Policy.Limits.Unlimited = a == 0
 		draft.description.Policy.Limits.Absolute = a
-		_, status, _ := adminBucketMessage(t, source.node, client.BucketCreate, bucketPolicyBody(t, draft))
+		_, status, reply := adminBucketMessage(t, source.node, client.BucketCreate, bucketPolicyBody(t, draft))
 		if status != 201 {
-			t.Fatal("RAM quota", status)
+			t.Fatal("RAM quota", status, string(reply.Body))
 		}
 		b, err := source.node.Bucket(draft.ID())
 		if err != nil {

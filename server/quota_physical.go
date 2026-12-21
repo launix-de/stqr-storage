@@ -145,7 +145,9 @@ func (s *Server) quotaPhysicalSnapshot(body []byte, actor client.ID) ([]byte, er
 	s.mu.RLock()
 	stores := make([]*managedVolume, 0, len(s.volumes))
 	for _, m := range s.volumes {
-		stores = append(stores, m)
+		if m.store != s.system {
+			stores = append(stores, m)
+		}
 	}
 	s.mu.RUnlock()
 	for _, m := range stores {
