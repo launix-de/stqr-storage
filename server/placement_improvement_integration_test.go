@@ -56,13 +56,9 @@ func TestPlacementImproveRangeTraffic(t *testing.T) {
 	s := node.node
 	store := addReplicaDataVolume(t, s, "data", "hdd", 8<<20)
 	b, _ := createProtocolBucket(t, s, "range-traffic")
-	before, _ := s.routingPatch(b.ID(), volume.ObjectID{})
-	plan, err := planRangeMove(before, before.Entries[0], s.scopes.node, store.Identity().VolumeID, uint8(volume.HDD), 64<<10)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = s.scopes.move(context.Background(), plan); err != nil {
-		t.Fatal(err)
+	before, ok := s.routingPatch(b.ID(), volume.ObjectID{})
+	if !ok || before.Entries[0].Locations[0].Volume != client.ID(store.Identity().VolumeID) {
+		t.Fatal("missing initial owner")
 	}
 	p := userPrincipal(t, s)
 	ctx := context.Background()
@@ -130,36 +126,27 @@ func TestDaemonPlacementImprovement(t *testing.T) {
 	storage := storagePolicy(DefaultBucketPolicy())
 	group, foreign := volume.ID(client.NewRequestID()), volume.ID(client.NewRequestID())
 	centralPGRequest(t, s, group, 0, PlacementMask{Storage: &storage, Nodes: []PlacementNode{{NodeID: s.cfg.Node.ID, Mode: VolumesWhitelist, Volumes: []string{hot.Identity().VolumeID.String(), cold.Identity().VolumeID.String()}}}})
-	centralPGRequest(t, s, foreign, 0, PlacementMask{Storage: &storage, Nodes: []PlacementNode{{NodeID: s.cfg.Node.ID, Mode: VolumesWhitelist, Volumes: []string{hot.Identity().VolumeID.String()}}}})
 	b := replicaTestBucket(t, s, group, "pressure-relief")
+	initial := entryForObject(t, s, b.ID(), volume.ObjectID{})
+	if initial.Locations[0].Volume == client.ID(cold.Identity().VolumeID) {
+		hot, cold = cold, hot
+	}
+	centralPGRequest(t, s, foreign, 0, PlacementMask{Storage: &storage, Nodes: []PlacementNode{{NodeID: s.cfg.Node.ID, Mode: VolumesWhitelist, Volumes: []string{hot.Identity().VolumeID.String()}}}})
 	fixed := replicaTestBucket(t, s, foreign, "fixed-other-pg")
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	pin := func(bucket *Bucket) {
-		t.Helper()
-		before, _ := s.routingPatch(bucket.ID(), volume.ObjectID{})
-		plan, err := planRangeMove(before, before.Entries[0], s.scopes.node, hot.Identity().VolumeID, uint8(volume.HDD), 64<<10)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err = s.scopes.move(ctx, plan); err != nil {
-			t.Fatal("initial pin", err)
-		}
-	}
-	pin(b)
-	pin(fixed)
 	actor := userPrincipal(t, s)
 	object := volume.ObjectID{1}
 	payload := bytes.Repeat([]byte{0x59}, 1<<20)
 	request := volume.Options{RequestID: volume.ID(client.NewRequestID())}
-	first, err := b.Put(ctx, actor, object, payload, request)
+	first, err := b.Append(ctx, actor, object, payload, request)
 	if err != nil {
 		t.Fatal(err)
 	}
 	// Initially both disks are healthy. Merely discovering an empty volume must
 	// not move the old valid placement, and the desired policy is unchanged.
-	m := s.scopes.buildPlacementTargets(group.String(), s.bucketSnapshots())
-	if p, ok := s.scopes.inspectSolverDiff(m); ok {
+	publishGroup(t, s, group)
+	if p, ok := s.scopes.fixturePlacementStep(b.Describe()); ok {
 		t.Fatal("idle cluster moved data", p)
 	}
 	beforePolicy := b.Describe().Policy
@@ -226,8 +213,6 @@ func TestDaemonPlacementImprovement(t *testing.T) {
 			gate := s.scopes.balanceGroups[group.String()]
 			t.Logf("balance gate=%+v busy=%v rest=%v error=%v", gate, s.scopes.balanceActive, s.scopes.balanceRestUntil, s.scopes.lastError)
 			s.scopes.mu.Unlock()
-			diagnostic := s.scopes.buildPlacementTargetsAt(group.String(), s.bucketSnapshots(), time.Now().Add(dashboardRateInterval))
-			t.Logf("candidate=%+v deferred=%v pending=%d", diagnostic.improvement, diagnostic.deferred, diagnostic.pending)
 			for _, destination := range available {
 				t.Logf("volume=%s free=%d growth=%g", destination.volume.ID, destination.free, s.statistics.volumeGrowthForecast(destination.node, destination.boot, destination.volume.ID, time.Now()))
 			}
@@ -271,7 +256,7 @@ func TestDaemonPlacementImprovement(t *testing.T) {
 	if err != nil || !bytes.Equal(data, payload) {
 		t.Fatal("payload after pressure relief", len(data), err)
 	}
-	if again, err := b.Put(ctx, actor, object, payload, request); err != nil || again != first {
+	if again, err := b.Append(ctx, actor, object, payload, request); err != nil || again != first {
 		t.Fatal("move lost retry receipt", again, err)
 	}
 	for i := byte(0); i < 14; i++ {

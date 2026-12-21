@@ -47,8 +47,8 @@ func TestPlacementCoordinatorRemoteOwner(t *testing.T) {
 	awaitReplicaDestinations(t, s, 2)
 	group := volume.ID(client.NewRequestID())
 	storage := storagePolicy(DefaultBucketPolicy())
-	centralPGRequest(t, s, group, 0, PlacementMask{Nodes: []PlacementNode{whitelistReplicaMask(p, dst)}, Storage: &storage})
-	bucket := replicaTestBucket(t, s, group, "coordinator-remote")
+	centralPGRequest(t, a.node, group, 0, PlacementMask{Nodes: []PlacementNode{whitelistReplicaMask(p, dst)}, Storage: &storage})
+	bucket := replicaTestBucket(t, a.node, group, "coordinator-remote")
 	before, ok := s.routingPatch(bucket.ID(), volume.ObjectID{})
 	if !ok || before.Entries[0].Locations[0].Node != p.scopes.node {
 		t.Fatal("missing peer placement")

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"time"
 
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
@@ -55,6 +56,11 @@ func (r *rangeManager) moveSerial(ctx context.Context, p rangePlan) (retErr erro
 		return err
 	}
 	if !handled && !committed {
+		// NEXT is binding. Only future optional plans observe the rest
+		// interval; concurrent required transfers remain independent.
+		started := time.Now()
+		r.beginBalanceStep(started, false)
+		defer func() { r.finishBalanceStep(time.Now(), time.Since(started), retErr == nil) }()
 		stage = "execute published placement diff"
 		if err := r.executePlacementDiff(ctx, p, t); err != nil {
 			return err
