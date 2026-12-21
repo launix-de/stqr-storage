@@ -567,7 +567,7 @@ func (b *Bucket) mutateUnmetered(ctx context.Context, p principal, id volume.Obj
 			if err = ctx.Err(); err != nil {
 				return volume.Result{}, err
 			}
-			h, waitErr := b.server.waitUserMetadata(ctx, admission.volume)
+			h, waitErr := b.server.waitUserMetadata(ctx, admission.volume, b.ID())
 			if waitErr != nil {
 				return volume.Result{}, waitErr
 			}
@@ -1078,15 +1078,10 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 			if retained {
 				s.finishPendingMutationQuota(opt.RequestID, key, record.Request.Result.Info, nil)
 			}
-			if !releaseResult {
-				return result, nil
+			if releaseResult {
+				s.replicas.resolveLater(v, opt.RequestID)
 			}
-			if mutationRelease != nil {
-				mutationRelease()
-				mutationRelease = nil
-			}
-			releaseReplicaWaitGuards()
-			return result, b.releaseCompletedResult(ctx, v, replicatedEntry, header)
+			return result, nil
 		}
 		if !retained {
 			if e = s.retainPendingMutationQuota(opt.RequestID, key, record.PreviousLength, ticket); e != nil {
@@ -1169,9 +1164,7 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 			}
 		}
 		if e == nil && releaseResult {
-			h.Close()
-			releaseReplicaWaitGuards()
-			e = b.releaseCompletedResult(ctx, v, replicatedEntry, header)
+			s.replicas.resolveLater(v, opt.RequestID)
 		}
 		return result, e
 	}

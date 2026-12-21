@@ -11,11 +11,11 @@ import (
 )
 
 func TestDeletingBucketDoesNotHoldGenerationAndRespectsIOPriorities(t *testing.T) {
-	source, target := startAutomaticDaemonPair(t, false)
+	source, target := startAutomaticDaemonPair(t, true)
 	src := addReplicaDataVolume(t, source.node, "idle-delete-data", "hdd", 8<<20)
 	addReplicaDataVolume(t, target.node, "idle-peer-data", "hdd", 16<<20)
-	doomed, _ := createProtocolBucket(t, source.node, "idle-doomed")
-	live, _ := createProtocolBucket(t, source.node, "idle-live")
+	doomed := placedTestBucket(t, source.node, "idle-doomed", src)
+	live := placedTestBucket(t, source.node, "idle-live", src)
 	actor := userPrincipal(t, source.node)
 	ctx := context.Background()
 	for i := 0; i < 24; i++ {

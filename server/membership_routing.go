@@ -147,7 +147,7 @@ func (b *Bucket) openSelectedReadPermission(ctx context.Context, p principal, id
 		}
 		// Attempt defers have released routing/key/admission guards. Wait only
 		// on this physical metadata lock, then rebuild every authority proof.
-		ready, waitErr := b.server.waitUserMetadata(ctx, wait.volume)
+		ready, waitErr := b.server.waitUserMetadata(ctx, wait.volume, b.ID())
 		if waitErr != nil {
 			return nil, nil, d, prior, waitErr
 		}

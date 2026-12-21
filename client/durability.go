@@ -169,15 +169,16 @@ func withAccepted(ctx context.Context, enabled bool) context.Context {
 	return ctx
 }
 
-// outgoingMutation never silently strengthens an accepted write into a durable
-// native operation. Legacy native requests keep their existing ACK contract;
-// requested acceptance requires negotiated support, including streaming bodies.
+// Native writes acknowledge visibility. Sync is the explicit durability boundary.
 func outgoingMutation(ctx context.Context, t *objectTransport, m Message, mutation bool, upload uploadFunc) (Message, bool, error) {
-	if mutation && ctx.Value(acceptedContextKey{}) == true {
-		if t.capabilities&CapabilityDurability == 0 || upload != nil && t.capabilities&CapabilityAcceptedStreams == 0 {
+	native := m.Opcode >= objectPut && m.Opcode <= objectDelete || m.Opcode == objectCAS
+	if mutation && native {
+		if t.capabilities&CapabilityDurability != 0 && (upload == nil || t.capabilities&CapabilityAcceptedStreams != 0) {
+			return acceptedMessage(m), false, nil
+		}
+		if ctx.Value(acceptedContextKey{}) == true {
 			return m, false, &StatusError{Status: 426, Message: "peer cannot accept this write without an implicit durability fence"}
 		}
-		return acceptedMessage(m), false, nil
 	}
 	return m, false, nil
 }

@@ -6,6 +6,7 @@ import (
 	"context"
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
+	"net/http/httptest"
 	"sync"
 	"testing"
 	"time"
@@ -31,49 +32,14 @@ func (d *serverFlushGate) Sync() error {
 	return d.VolumeIO.Sync()
 }
 func TestAcceptedVolumeSwitchWaitsOnlyForExplicitSync(t *testing.T) {
-	s := testServer(t)
-	for _, name := range []string{"a", "b", "other"} {
-		addTestVolume(t, s, name, "hdd", 32<<20)
-	}
-	var a, b, other *volume.Volume
-	var managedA *managedVolume
-	s.mu.RLock()
-	for _, m := range s.volumes {
-		switch m.config.Name {
-		case "a":
-			a, managedA = m.store, m
-		case "b":
-			b = m.store
-		case "other":
-			other = m.store
-		}
-	}
-	s.mu.RUnlock()
-	if a == nil || b == nil || other == nil {
-		t.Fatal("missing fixture volumes")
-	}
-	identity := a.Identity()
-	a.Close()
-	memory, err := volume.NewMemory(32 << 20)
-	if err != nil {
-		t.Fatal(err)
-	}
-	gate := &serverFlushGate{VolumeIO: memory}
-	a, err = volume.Format(gate, volume.FormatOptions{Class: volume.HDD, ClusterID: identity.ClusterID, NodeID: identity.NodeID, VolumeID: identity.VolumeID})
-	if err != nil {
-		t.Fatal(err)
-	}
-	s.mu.Lock()
-	managedA.store = a
-	s.mu.Unlock()
-	bucket, _ := createProtocolBucket(t, s, "switching")
-	independent, _ := createProtocolBucket(t, s, "independent")
-	bucket.mu.Lock()
-	bucket.description.LocalVolumes = []string{a.Identity().VolumeID.String(), b.Identity().VolumeID.String()}
-	bucket.mu.Unlock()
-	independent.mu.Lock()
-	independent.description.LocalVolumes = []string{other.Identity().VolumeID.String()}
-	independent.mu.Unlock()
+	s := storageTestServer(t)
+	addTestVolume(t, s, "a", "hdd", 32<<20)
+	b := addReplicaDataVolume(t, s, "b", "hdd", 32<<20)
+	other := addReplicaDataVolume(t, s, "other", "hdd", 32<<20)
+	var gate *serverFlushGate
+	a := replaceTestVolumeIO(t, s, "a", func(v volume.VolumeIO) volume.VolumeIO { gate = &serverFlushGate{VolumeIO: v}; return gate })
+	bucket := placedTestBucket(t, s, "switching", b)
+	independent := placedTestBucket(t, s, "independent", other)
 	key := volume.Key{Bucket: bucket.ID(), Object: volume.ObjectID{1}}
 	h, err := b.Open(true)
 	if err != nil {
@@ -178,5 +144,72 @@ func TestAcceptedVolumeSwitchWaitsOnlyForExplicitSync(t *testing.T) {
 	}
 	if !a.IsDurableThrough(generation) {
 		t.Fatal("dependency was not durable")
+	}
+}
+
+func placedTestBucket(t *testing.T, s *Server, name string, v *volume.Volume) *Bucket {
+	t.Helper()
+	g := volume.ID(client.NewRequestID())
+	storage := storagePolicy(DefaultBucketPolicy())
+	centralPGRequest(t, s, g, 0, PlacementMask{Storage: &storage, Nodes: []PlacementNode{{NodeID: s.cfg.Node.ID, Mode: VolumesWhitelist, Volumes: []string{v.Identity().VolumeID.String()}}}})
+	return replicaTestBucket(t, s, g, name)
+}
+
+func TestDefaultPutWaitsOnlyAtSync(t *testing.T) {
+	s := storageTestServer(t)
+	addTestVolume(t, s, "default-write", "hdd", 32<<20)
+	var gate *serverFlushGate
+	var disk *referenceFailureIO
+	replaceTestVolumeIO(t, s, "default-write", func(v volume.VolumeIO) volume.VolumeIO {
+		disk = &referenceFailureIO{VolumeIO: v}
+		gate = &serverFlushGate{VolumeIO: disk}
+		return gate
+	})
+	b, _ := createProtocolBucket(t, s, "default-write")
+	host := httptest.NewServer(s.Handler())
+	defer host.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	a := s.cfg.Auth.BootstrapAdmin
+	c, err := client.Dial(ctx, host.URL, a.Username, a.Password, client.ID(b.ID()), "fs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	entered, release := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	gate.mu.Lock()
+	gate.entered, gate.release = entered, release
+	gate.mu.Unlock()
+	id := client.ObjectID{17}
+	done := make(chan error, 1)
+	go func() { _, err := c.Put(ctx, id, []byte("visible"), client.PutOptions{}); done <- err }()
+	select {
+	case <-entered:
+		t.Fatal("default PUT requested a flush")
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	data, _, err := c.Get(ctx, id)
+	if err != nil || string(data) != "visible" {
+		t.Fatal(string(data), err)
+	}
+	go func() { done <- c.Sync(ctx) }()
+	select {
+	case <-entered:
+	case err := <-done:
+		t.Fatal("Sync bypassed flush", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	disk.fail.Store(true)
+	unblock()
+	if err := <-done; err == nil {
+		t.Fatal("failed barrier", err)
 	}
 }

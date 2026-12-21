@@ -455,9 +455,22 @@ func (ws *wsSession) discardQueuedRequests() {
 }
 func (ws *wsSession) writeLoop() {
 	defer func() { ws.close(); ws.clearTelemetryMemory(); ws.releaseQueuedOutputMemory() }()
+	observe := func(start time.Time) {
+		if ws.authorization != nil && ws.authorization.bucket != nil && len(ws.responses) > 0 {
+			ws.server.ioPriority.recordDelay(ws.authorization.bucketID, loadNetwork, time.Since(start))
+		}
+	}
+	borrowed := func(job borrowedWriteJob) {
+		start := time.Now()
+		result := job.run()
+		observe(start)
+		job.done <- result
+	}
 	write := func(wire []byte) bool {
 		defer ws.releaseOutputMemory(wire)
-		ws.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+		start := time.Now()
+		defer observe(start)
+		ws.conn.SetWriteDeadline(start.Add(10 * time.Second))
 		return ws.conn.WriteMessage(websocket.BinaryMessage, wire) == nil
 	}
 	resyncReady := ws.subscriptionResync.ready()
@@ -483,7 +496,7 @@ func (ws *wsSession) writeLoop() {
 			}
 			select {
 			case job := <-ws.borrowedWrites:
-				job.done <- job.run()
+				borrowed(job)
 			case <-ws.telemetry.wake:
 				for _, wire := range ws.telemetry.take() {
 					if !write(wire) {
@@ -517,7 +530,7 @@ func (ws *wsSession) writeLoop() {
 			close(terminal.done)
 			return
 		case job := <-ws.borrowedWrites:
-			job.done <- job.run()
+			borrowed(job)
 			continue
 		case b := <-ws.responses:
 			batch = [][]byte{b}

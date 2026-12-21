@@ -2,6 +2,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"math"
@@ -112,6 +113,20 @@ func (r *rangeManager) placementPeer(actor client.ID, body []byte) ([]byte, erro
 		return nil, errControlConflict
 	}
 	var e client.Encoder
+	if action == 2 {
+		bucket := volume.ID(d.ID())
+		b, err := r.server.Bucket(bucket)
+		if err != nil || d.Done() != nil {
+			return nil, client.ErrProtocol
+		}
+		desc := b.storageDescription()
+		members, err := r.placementMembers(desc)
+		if err != nil || !hasControlNode(members, actor) || !hasControlNode(members, r.node) {
+			return nil, ErrBucketForbidden
+		}
+		e.ID(r.considerOffer(desc.Policy.PlacementGroup, view, actor))
+		return e.B, nil
+	}
 	if action == 3 && hasControlNode(membershipIDs(view.manifest.Membership), actor) {
 		group := d.Text()
 		includeExisting := d.Bool()
@@ -156,6 +171,10 @@ func (r *rangeManager) placementPeer(actor client.ID, body []byte) ([]byte, erro
 		}
 		for _, b := range updates {
 			ds = append(ds, b)
+		}
+		members, err := r.catalogMembers(ds[0], policies)
+		if err != nil || catalogDelegate(actor, members, view) != r.node {
+			return nil, ErrBucketForbidden
 		}
 		plan, err := r.solveGroup(group, ds, policies, true)
 		if err != nil {
@@ -203,7 +222,7 @@ func (r *rangeManager) placementPeer(actor client.ID, body []byte) ([]byte, erro
 			return nil, err
 		}
 		members, err := r.placementMembers(b.storageDescription())
-		if err != nil || members[0] != actor {
+		if err != nil || !hasControlNode(members, actor) {
 			return nil, ErrBucketForbidden
 		}
 		entry, ok := image.lookup(x.bucket, x.start)
@@ -232,8 +251,7 @@ func (r *rangeManager) placementPeer(actor client.ID, body []byte) ([]byte, erro
 	return e.B, d.Done()
 }
 
-// Before the change commits, only the current coordinator can obtain
-// authoritative measurements from the owners of the existing group.
+// Existing groups use the admitted participants until the change commits.
 func (r *rangeManager) catalogMembers(d BucketDescription, policies *placementGroupImage) ([]client.ID, error) {
 	if b, err := r.server.Bucket(newVolumeID(d.ID)); err == nil {
 		return r.placementMembers(b.storageDescription())
@@ -249,7 +267,10 @@ func (r *rangeManager) catalogTargets(ctx context.Context, group string, ds []Bu
 	if err != nil {
 		return nil, err
 	}
-	if members[0] == r.node {
+	// Administrative changes already have a durable initiator. When it is
+	// outside this scope, rotate the delegate with the catalog sequence.
+	coordinator := catalogDelegate(r.node, members, r.server.currentSystem.Load())
+	if coordinator == r.node {
 		return r.solveGroup(group, ds, policies, true)
 	}
 	view := r.server.currentSystem.Load()
@@ -291,12 +312,12 @@ func (r *rangeManager) catalogTargets(ctx context.Context, group string, ds []Bu
 		}
 		e.Blob(wire)
 	}
-	raw, err := (peerControlParticipants{runtime: r.server.control}).call(ctx, members[0], peerPGPlacement, e.B)
+	raw, err := (peerControlParticipants{runtime: r.server.control}).call(ctx, coordinator, peerPGPlacement, e.B)
 	if err != nil {
 		return nil, err
 	}
 	d := client.Decoder{B: raw}
-	m := &placementTargetMap{membership: view.manifest.Membership.Epoch, pending: int(d.V())}
+	m := &placementTargetMap{coordinator: coordinator, membership: view.manifest.Membership.Epoch, pending: int(d.V())}
 	for len(d.B) > 0 && d.Err == nil {
 		x := getShape(&d)
 		b, ok := byID[x.bucket]
@@ -323,7 +344,7 @@ func (r *rangeManager) solveGroup(group string, ds []BucketDescription, policies
 	} else {
 		members, err = r.placementMembers(ds[0])
 	}
-	if err != nil || members[0] != r.node {
+	if err != nil || !hasControlNode(members, r.node) {
 		return nil, errControlConflict
 	}
 	image := r.server.placement.Load()
@@ -402,5 +423,81 @@ func (r *rangeManager) solveGroup(group string, ds []BucketDescription, policies
 	if result == nil {
 		return nil, errControlConflict
 	}
+	result.coordinator = r.node
 	return result, nil
+}
+
+func catalogDelegate(actor client.ID, members []client.ID, view *systemView) client.ID {
+	if hasControlNode(members, actor) {
+		return actor
+	}
+	return members[view.manifest.Sequence%uint64(len(members))]
+}
+
+// Offers arbitrate computation only. The control journal binds publication.
+// An idle participant is not a contender. A competing observer must consult
+// every member, including this node, before it can start a solve.
+type planningOffer struct {
+	mu        sync.Mutex
+	view      *systemView
+	preferred client.ID
+	bound     bool
+}
+
+func (r *rangeManager) considerOffer(group string, view *systemView, actor client.ID) client.ID {
+	if id, ok := view.manifest.Coordinators[group]; ok {
+		return id
+	}
+	v, ok := r.offers.Load(group)
+	if !ok {
+		return actor
+	}
+	o := v.(*planningOffer)
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.view != view {
+		return actor
+	}
+	if !o.bound && bytes.Compare(actor[:], o.preferred[:]) < 0 {
+		o.preferred = actor
+	}
+	return o.preferred
+}
+func (r *rangeManager) offerPlanning(ctx context.Context, view *systemView, d BucketDescription, members []client.ID) (client.ID, func(), error) {
+	group := d.Policy.PlacementGroup
+	o := &planningOffer{view: view, preferred: r.node}
+	if _, busy := r.offers.LoadOrStore(group, o); busy {
+		return client.ID{}, nil, errControlConflict
+	}
+	release := func() { r.offers.CompareAndDelete(group, o) }
+	e := r.placementRequest(2)
+	e.ID(client.ID(newVolumeID(d.ID)))
+	for _, node := range members {
+		if node == r.node {
+			continue
+		}
+		raw, err := (peerControlParticipants{runtime: r.server.control}).call(ctx, node, peerPGPlacement, e.B)
+		reply := client.Decoder{B: raw}
+		id := reply.ID()
+		if err != nil {
+			release()
+			return client.ID{}, nil, err
+		}
+		if reply.Done() != nil || !hasControlNode(members, id) {
+			release()
+			return client.ID{}, nil, errControlConflict
+		}
+		if id != r.node {
+			release()
+			return id, func() {}, nil
+		}
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if view != r.server.currentSystem.Load() {
+		release()
+		return client.ID{}, nil, errControlConflict
+	}
+	o.bound = true
+	return o.preferred, release, nil
 }

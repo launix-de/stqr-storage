@@ -106,6 +106,7 @@ type rangeTxn struct {
 	remaining                                                     uint64
 }
 type rangeManager struct {
+	offers           sync.Map // scope -> *planningOffer
 	metrics          sync.Map
 	activeMetrics    sync.Map
 	metricFrame      atomic.Pointer[rangeFrame]
@@ -131,6 +132,8 @@ type rangeManager struct {
 	order            [][32]byte
 	initialized      bool
 	needRebuild      atomic.Bool
+	allGroups        atomic.Bool
+	loads            sync.Map // scope -> *loadTrigger
 	rebuildWake      chan struct{}
 }
 

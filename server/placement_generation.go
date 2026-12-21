@@ -91,6 +91,20 @@ func (c *clusterController) attachNext(b *systemBundle, patches []client.MapPatc
 	if err := decodeControlRecord(b.Objects[b.Root], &manifest); err != nil {
 		return err
 	}
+	manifest.Coordinators = map[string]client.ID{}
+	for _, d := range view.descriptions {
+		if len(next[client.ID(newVolumeID(d.ID))]) == 0 {
+			continue
+		}
+		group := d.Policy.PlacementGroup
+		owner, ok := view.manifest.Coordinators[group]
+		if !ok && intent.plan != nil {
+			owner = intent.plan.coordinator
+		}
+		if owner != (client.ID{}) {
+			manifest.Coordinators[group] = owner
+		}
+	}
 	refs := map[client.ID]volume.ObjectID{}
 	for _, p := range patches {
 		if rows := next[p.Bucket]; len(rows) > 0 {
@@ -286,6 +300,18 @@ func (r *rangeManager) advanceGroup(c *pgRebuildCatalog, group string) error {
 	if err != nil {
 		return err
 	}
+	if !hasControlNode(members, r.node) {
+		return nil
+	}
+	coordinator := view.manifest.Coordinators[group]
+	if coordinator == (client.ID{}) {
+		var release func()
+		coordinator, release, err = r.offerPlanning(ctx, view, ds[0], members)
+		if err != nil {
+			return err
+		}
+		defer release()
+	}
 	if !pending && view.manifest.Sequence == c.sequence {
 		for _, d := range ds {
 			if d.State != BucketDeleting && !d.CloneDetach {
@@ -300,22 +326,26 @@ func (r *rangeManager) advanceGroup(c *pgRebuildCatalog, group string) error {
 					return nil
 				}
 			}
-			if members[0] == r.node {
+			if coordinator == r.node {
 				return r.advanceDeletion(ctx, view, d)
 			}
-			return nil
+			break
 		}
 	}
-	if members[0] != r.node {
-		return r.forwardPressure(ctx, members[0], ds)
+	if coordinator != r.node {
+		return r.forwardPressure(ctx, coordinator, ds)
 	}
 	if !pending {
 		if view.manifest.Sequence != c.sequence {
 			return nil
 		}
+		load, _ := r.loads.Load(group)
 		targets, err := r.coordinatedTargets(c, group)
 		if err != nil {
 			return err
+		}
+		if load != nil {
+			r.loads.CompareAndDelete(group, load)
 		}
 		if targets.pending != 0 {
 			// A new topology, policy or pressure event retries an infeasible plan.
@@ -352,6 +382,10 @@ func (r *rangeManager) advanceGroup(c *pgRebuildCatalog, group string) error {
 		build = func() (*adminDraft, error) { return s.completePolicies(view, cur, group, ds) }
 	}
 	_, _, err = s.controller.change(ctx, nil, build)
+	if _, loaded := r.loads.Load(group); err == nil && loaded {
+		r.needRebuild.Store(true)
+		r.signalRebuild()
+	}
 	return err
 }
 

@@ -239,6 +239,7 @@ func (s *Server) installSystemAuthorityAttemptMask(view *systemView, writes []st
 	if s.scopes != nil && (prior != nil && (prior.manifest.Membership.Epoch != view.manifest.Membership.Epoch ||
 		prior.manifest.Groups != view.manifest.Groups) || view.groupImage != nil && view.groupImage.pending > 0 ||
 		view.placement != nil && (view.placement.underreplicatedBuckets != 0 || view.placement.failedRanges != 0) || pendingPolicies != 0 || len(view.next.bounds) > 0 || deletions != 0) {
+		s.scopes.allGroups.Store(true)
 		s.scopes.needRebuild.Store(true)
 	}
 	if placement != nil {

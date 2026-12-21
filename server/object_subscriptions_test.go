@@ -18,7 +18,7 @@ import (
 
 func subscriptionClients(t *testing.T) (*Server, *client.Client, *client.Client, context.Context) {
 	t.Helper()
-	s := testServer(t)
+	s := storageTestServer(t)
 	addTestVolume(t, s, "data", "hdd", 32<<20)
 	b, _ := createProtocolBucket(t, s, "subscribed")
 	host := httptest.NewServer(s.Handler())

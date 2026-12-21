@@ -175,7 +175,7 @@ func (b *Bucket) pinLocalRead(ctx context.Context, p principal, id volume.Object
 		if !errors.As(err, &wait) {
 			return pin, d, prior, err
 		}
-		ready, e := b.server.waitUserMetadata(ctx, wait.volume)
+		ready, e := b.server.waitUserMetadata(ctx, wait.volume, b.ID())
 		if e != nil {
 			return nil, d, prior, e
 		}

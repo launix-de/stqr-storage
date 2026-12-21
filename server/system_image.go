@@ -22,6 +22,7 @@ import (
 // Local volume configuration, local admin-operation receipts and the mergeable
 // discovery directory are not copied into another node's configuration.
 type systemManifest struct {
+	Coordinators         map[string]client.ID       `json:",omitempty"`
 	MaxRAMPercent        uint64                     `json:",omitempty"`
 	VolumeRecoveries     []volumeRecoveryOrigin     `json:",omitempty"`
 	QuotaReserves        []quotaPhysicalReservation `json:",omitempty"`

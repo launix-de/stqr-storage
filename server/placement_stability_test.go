@@ -247,7 +247,7 @@ func TestSharedForecastOptimizerConservesTrafficAfterRequiredSeedMove(t *testing
 }
 
 func TestRebuildLoadRequiresSustainedQueueDelay(t *testing.T) {
-	var book statisticsBook
+	var book loadWindow
 	start := time.Unix(100, 0)
 	frame := dashboardRateInterval
 	for i, delay := range []time.Duration{0, 10 * frame, 0, frame, frame, frame, 0} {

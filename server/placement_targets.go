@@ -28,6 +28,7 @@ type placementTarget struct {
 	locations   []client.Location
 }
 type placementTargetMap struct {
+	coordinator client.ID
 	membership  uint64
 	targets     []placementTarget
 	pending     int

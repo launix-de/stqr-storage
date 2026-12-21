@@ -59,25 +59,30 @@ func (r *rangeManager) queuePressure(h rangePressure) bool {
 	return true
 }
 
-// Bundle only outstanding failed admissions. The coordinator determines
+// Bundle scoped load events and failed admissions. The coordinator determines
 // the range and the destination from the same CUR as all other constraints.
 func (r *rangeManager) forwardPressure(ctx context.Context, node client.ID, ds []BucketDescription) error {
 	r.mu.Lock()
 	hints := slices.Clone(r.pressures)
 	r.mu.Unlock()
-	if len(hints) == 0 {
-		return nil
-	}
+	group := ds[0].Policy.PlacementGroup
+	load, _ := r.loads.Load(group)
 	var send []rangePressure
 	for _, h := range hints {
 		if slices.ContainsFunc(ds, func(d BucketDescription) bool { return d.ID == h.bucket.String() }) {
 			send = append(send, h)
 		}
 	}
-	if len(send) == 0 {
+	if len(send) == 0 && load == nil {
 		return nil
 	}
 	e := r.placementRequest(1)
+	if load != nil {
+		e.U8(load.(*loadTrigger).reasons)
+		e.ID(client.ID(newVolumeID(ds[0].ID)))
+	} else {
+		e.U8(0)
+	}
 	for _, h := range send {
 		e.ID(client.ID(h.bucket))
 		e.B = append(e.B, h.object[:]...)
@@ -91,6 +96,9 @@ func (r *rangeManager) forwardPressure(ctx context.Context, node client.ID, ds [
 	if _, err := (peerControlParticipants{runtime: r.server.control}).call(ctx, node, peerPGPlacement, e.B); err != nil {
 		return err
 	}
+	if load != nil {
+		r.loads.CompareAndDelete(group, load)
+	}
 	r.consumePressure(send)
 	return nil
 }
@@ -100,6 +108,20 @@ func (r *rangeManager) consumePressure(sent []rangePressure) {
 	r.pressures = slices.DeleteFunc(r.pressures, func(h rangePressure) bool { return slices.Contains(sent, h) })
 }
 func (r *rangeManager) receivePressure(actor client.ID, image *placementImage, d *client.Decoder) error {
+	kind := d.U8()
+	var group string
+	if kind != 0 {
+		b, err := r.server.Bucket(volume.ID(d.ID()))
+		if err != nil || kind & ^uint8(loadStorage|loadNetwork) != 0 {
+			return client.ErrProtocol
+		}
+		desc := b.storageDescription()
+		members, err := r.placementMembers(desc)
+		if err != nil || !hasControlNode(members, actor) || !hasControlNode(members, r.node) {
+			return ErrBucketForbidden
+		}
+		group = desc.Policy.PlacementGroup
+	}
 	var hints []rangePressure
 	for len(d.B) > 0 {
 		h := rangePressure{bucket: volume.ID(d.ID())}
@@ -123,10 +145,16 @@ func (r *rangeManager) receivePressure(actor client.ID, image *placementImage, d
 			return err
 		}
 		members, err := r.placementMembers(b.storageDescription())
-		if err != nil || members[0] != r.node {
+		if err != nil || !hasControlNode(members, r.node) {
 			return errControlConflict
 		}
 		hints = append(hints, h)
+	}
+	if d.Done() != nil {
+		return client.ErrProtocol
+	}
+	if kind != 0 {
+		r.requestLoad(group, kind)
 	}
 	for _, h := range hints {
 		r.queuePressure(h)
@@ -140,6 +168,7 @@ func (r *rangeManager) requestRebuild() {
 	if r == nil {
 		return
 	}
+	r.allGroups.Store(true)
 	r.needRebuild.Store(true)
 	r.signalRebuild()
 }
@@ -156,4 +185,17 @@ func (r *rangeManager) describePressure(h *rangePressure) {
 	if ok && p.Entries[0].Locations[0].Node == r.node && p.Entries[0].OwnerEpoch == h.epoch {
 		h.bytes, _, h.records, _ = r.placementCostTotals(p, p.Entries[0])
 	}
+}
+
+type loadTrigger struct{ reasons uint8 }
+
+func (r *rangeManager) requestLoad(group string, kind uint8) {
+	for {
+		current, ok := r.loads.LoadOrStore(group, &loadTrigger{kind})
+		if !ok || r.loads.CompareAndSwap(group, current, &loadTrigger{kind | current.(*loadTrigger).reasons}) {
+			break
+		}
+	}
+	r.needRebuild.Store(true)
+	r.signalRebuild()
 }

@@ -560,6 +560,10 @@ func TestDaemonReplicaSetDoesNotWaitForUnrelatedOfflineThirdMember(t *testing.T)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	actor := userPrincipal(t, source.node)
+	_, primary, b := replicaPlacementNodes(t, source.node, target.node, b)
+	if primary != source.node {
+		source, target = target, source
+	}
 	if _, err := b.Put(ctx, actor, volume.ObjectID{1}, []byte("two required copies, three members"), volume.Options{RequestID: volume.ID(client.NewRequestID())}); err != nil {
 		t.Fatal("data ALL waited for an unrelated member", err)
 	}

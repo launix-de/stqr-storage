@@ -49,7 +49,7 @@ func (r *replicaManager) withLocalAdmission(ctx context.Context, store *volume.V
 		}
 		var metadata *metadataAdmissionWait
 		if errors.As(err, &metadata) {
-			wait, e := s.waitUserMetadata(ctx, metadata.volume)
+			wait, e := s.waitUserMetadata(ctx, metadata.volume, record.Request.Key.Bucket)
 			if e != nil {
 				return e
 			}

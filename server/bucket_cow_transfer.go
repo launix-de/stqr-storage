@@ -154,7 +154,7 @@ func (s *Server) cowCaptureLocal(ctx context.Context, bucket volume.ID, object v
 		}
 		var wait *metadataAdmissionWait
 		if errors.As(err, &wait) {
-			ready, e := s.waitUserMetadata(ctx, wait.volume)
+			ready, e := s.waitUserMetadata(ctx, wait.volume, bucket)
 			if e != nil {
 				return nil, e
 			}

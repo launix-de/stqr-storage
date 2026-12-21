@@ -64,7 +64,7 @@ type AppendResult struct {
 // MutationOptions must be preserved across retries. Nil preconditions are absent;
 // pointers allow an explicit expected length of zero.
 type MutationOptions struct {
-	Accepted bool // opt-in weaker ACK; Sync confirms durability
+	Accepted bool // require negotiated visibility ACK, Sync confirms durability
 
 	RequestID      RequestID
 	ExpectedLength *uint64

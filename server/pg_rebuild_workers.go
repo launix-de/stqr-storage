@@ -59,6 +59,7 @@ func (r *rangeManager) startPGWorkers() {
 				r.needRebuild.Store(true)
 				continue
 			}
+			all := r.allGroups.Swap(false)
 			catalog, policyPools, knownVolumes, err := r.preparePGCatalog(time.Now())
 			if err != nil {
 				// Retry only a requested pass whose catalog could not be built.
@@ -102,6 +103,9 @@ func (r *rangeManager) startPGWorkers() {
 				}
 			}
 			for group := range catalog.groups {
+				if _, loaded := r.loads.Load(group); !all && !loaded {
+					continue
+				}
 				worker, exists := r.pgRuntime.workers[group]
 				if !exists {
 					worker = pgRebuildWorker{wake: make(chan struct{}, 1), resume: make(chan struct{}, 1), stop: make(chan struct{})}

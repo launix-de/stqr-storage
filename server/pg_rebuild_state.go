@@ -26,8 +26,7 @@ const (
 
 // A PG generation is a placement round, never an object content version. The
 // immutable binding includes the PG, prior round, membership and policy mask.
-// The lowest admitted PG member coordinates; transport loss never elects a new
-// owner. Other PGs have independent gates, journals and execution workers.
+// Journaled rounds retain their original coordinator across transport loss.
 type pgRebuildRound struct {
 	Cancelled                    bool `json:",omitempty"`
 	Group                        client.ID
@@ -601,8 +600,12 @@ func (r *rangeManager) finishPG(ctx context.Context, p rangePlan) error {
 	if err != nil {
 		return err
 	}
-	if members[0] != r.node {
-		if _, err = r.pgCall(ctx, members[0], peerPGRebuildRequest, req); err != nil {
+	coordinator := r.server.currentSystem.Load().manifest.Coordinators[d.Policy.PlacementGroup]
+	if coordinator == (client.ID{}) {
+		coordinator = members[0]
+	}
+	if coordinator != r.node {
+		if _, err = r.pgCall(ctx, coordinator, peerPGRebuildRequest, req); err != nil {
 			return err
 		}
 	}
@@ -653,7 +656,8 @@ func (r *rangeManager) handleGenerationProgress(ctx context.Context, m client.Me
 	}
 	d := b.storageDescription()
 	members, err := r.placementMembers(d)
-	if err != nil || members[0] != r.node || !hasControlNode(members, actor) {
+	coordinator := r.server.currentSystem.Load().manifest.Coordinators[d.Policy.PlacementGroup]
+	if err != nil || !hasControlNode(members, r.node) || coordinator != (client.ID{}) && coordinator != r.node || !hasControlNode(members, actor) {
 		return nil, ErrBucketForbidden
 	}
 	if err = r.validatePublishedMove(p); err != nil {
