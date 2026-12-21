@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"net"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -17,14 +16,12 @@ import (
 func TestJSClientUnicodeFormat(t *testing.T) {
 	for _, routing := range []string{"direct", "gateway"} {
 		t.Run(routing, func(t *testing.T) {
-			s := testServer(t)
+			s := startDaemonTestNode(t, t.TempDir()+"/js.yaml", nil, true).node
 			addTestVolume(t, s, "unicode-data", "hdd", 32<<20)
 			b, _ := createProtocolBucket(t, s, "unicode-format")
-			host := httptest.NewServer(s.Handler())
-			defer host.Close()
 			a := s.cfg.Auth.BootstrapAdmin
 			const format = "形式-ä-📦"
-			runJSClient(t, map[string]any{"endpoint": host.URL, "username": a.Username, "password": a.Password, "bucket": b.Describe().Name, "bucketID": b.ID().String(), "routing": routing, "format": format})
+			runJSClient(t, map[string]any{"endpoint": s.cfg.Node.Advertise, "username": a.Username, "password": a.Password, "bucket": b.Describe().Name, "bucketID": b.ID().String(), "routing": routing, "format": format})
 			if b.Describe().Format != format {
 				t.Fatal("opaque Unicode format was changed")
 			}

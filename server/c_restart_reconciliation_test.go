@@ -49,7 +49,7 @@ func TestCUncertaintyOwnedTickets(t *testing.T) {
 }
 func TestCOwnerReconnectDoesNotBlockHealthyOwner(t *testing.T) {
 	binary := buildReconciliationC(t, "owner_reconnect.c")
-	s := testServer(t)
+	s := storageTestServer(t)
 	addTestVolume(t, s, "owners", "hdd", 16<<20)
 	bucket, _ := createProtocolBucket(t, s, "owners")
 	entered, release := make(chan struct{}), make(chan struct{})
@@ -166,7 +166,7 @@ func TestCLiveUnknownRequestAcrossTwoDaemonRestarts(t *testing.T) {
 		t.Skip("trusted OS boot unavailable")
 	}
 	binary := buildReconciliationC(t, "restart_reconciliation_live.c")
-	s := testServer(t)
+	s := storageTestServer(t)
 	path := s.configPath
 	addTestVolume(t, s, "live-reconcile", "hdd", 16<<20)
 	bucket, _ := createProtocolBucket(t, s, "live-reconcile")
@@ -235,7 +235,7 @@ func TestCLiveUnknownRequestAcrossTwoDaemonRestarts(t *testing.T) {
 					t.Error("daemon Close forced Sync")
 				}
 			}
-			next, err := openTransportTestNode(Options{ConfigPath: path})
+			next, err := openTestNode(Options{ConfigPath: path})
 			if err != nil {
 				t.Error(err)
 				cancel()

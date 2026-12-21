@@ -38,7 +38,7 @@ const testS3Secret = "s3-test-secret-not-a-production-credential"
 
 func s3TestSetup(t *testing.T) (*Server, *Bucket, account) {
 	t.Helper()
-	s := testServer(t)
+	s := storageTestServer(t)
 	addTestVolume(t, s, "s3-test", "hdd", 96<<20)
 	b, _ := createProtocolBucket(t, s, "fop-files")
 	user := bucketProtocolUser(t, s)

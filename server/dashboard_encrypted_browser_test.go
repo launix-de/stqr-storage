@@ -18,7 +18,7 @@ func TestEncryptedBucketBrowser(t *testing.T) {
 	if os.Getenv("STQR_TEST_BROWSER_MODULE") == "" {
 		t.Skip("set STQR_TEST_BROWSER_MODULE for Playwright")
 	}
-	s := testServer(t)
+	s := storageTestServer(t)
 	addTestVolume(t, s, "encrypted-browser", "hdd", 96<<20)
 	first := bucketProtocolUser(t, s)
 	_, secondPublic, err := client.DeriveCredential("second-bucket-password", [16]byte{16, 14, 12, 10, 8, 6, 4, 2, 15, 13, 11, 9, 7, 5, 3, 1})

@@ -45,7 +45,7 @@ func TestStreamRejectsRetiredModeBeforeStaging(t *testing.T) {
 }
 
 func TestAcceptedStreamRequiresNegotiation(t *testing.T) {
-	s := testServer(t)
+	s := storageTestServer(t)
 	addTestVolume(t, s, "stream", "hdd", 16<<20)
 	b, _ := createProtocolBucket(t, s, "stream")
 	ws := connectionTestSession(s)
@@ -68,7 +68,7 @@ func TestAcceptedStreamRequiresNegotiation(t *testing.T) {
 }
 
 func TestAcceptedStreamWaitsForExplicitFence(t *testing.T) {
-	s := testServer(t)
+	s := storageTestServer(t)
 	addTestVolume(t, s, "stream", "hdd", 16<<20)
 	var v *volume.Volume
 	s.mu.RLock()
@@ -130,7 +130,7 @@ func TestAcceptedStreamWaitsForExplicitFence(t *testing.T) {
 }
 
 func TestS3ExplicitFence(t *testing.T) {
-	s := testServer(t)
+	s := storageTestServer(t)
 	addTestVolume(t, s, "s3fence", "hdd", 16<<20)
 	b, _ := createProtocolBucket(t, s, "s3fence")
 	p := quotaPrincipal(t, s)
@@ -161,7 +161,7 @@ func TestS3ExplicitFence(t *testing.T) {
 }
 
 func TestExplicitOnlyShortShutdownDoesNotFence(t *testing.T) {
-	s := testServer(t)
+	s := storageTestServer(t)
 	addTestVolume(t, s, "short-shutdown", "hdd", 16<<20)
 	b, _ := createProtocolBucket(t, s, "short-shutdown")
 	p := quotaPrincipal(t, s)

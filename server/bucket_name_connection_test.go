@@ -14,7 +14,7 @@ import (
 )
 
 func TestBucketNameConnectionCanonicalIDAndRename(t *testing.T) {
-	s := testServer(t)
+	s := storageTestServer(t)
 	addTestVolume(t, s, "names", "hdd", 8<<20)
 	b, _ := createProtocolBucket(t, s, "my files Ä")
 	var mu sync.Mutex

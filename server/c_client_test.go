@@ -76,7 +76,7 @@ func TestCClient(t *testing.T) {
 		}
 	}
 	t.Run("encrypted", func(t *testing.T) {
-		s := testServer(t)
+		s := storageTestServer(t)
 		addTestVolume(t, s, "c-encrypted", "hdd", 16<<20)
 		user := bucketProtocolUser(t, s)
 		draft := newTestBucket(t, "c-encrypted")
@@ -106,7 +106,7 @@ func TestCClient(t *testing.T) {
 		run(t, host.URL, user.Name, "bucket-test-password", draft.ID().String(), "encrypted")
 	})
 	t.Run("encrypted-append-lost", func(t *testing.T) {
-		s := testServer(t)
+		s := storageTestServer(t)
 		addTestVolume(t, s, "c-encrypted-append-lost", "hdd", 16<<20)
 		user := bucketProtocolUser(t, s)
 		draft := newTestBucket(t, "c-encrypted-append-lost")
@@ -205,7 +205,7 @@ func TestCClient(t *testing.T) {
 		}
 	})
 	t.Run("named", func(t *testing.T) {
-		s := testServer(t)
+		s := storageTestServer(t)
 		addTestVolume(t, s, "c-client-named", "hdd", 8<<20)
 		b, _ := createProtocolBucket(t, s, "c-client-named")
 		var upgrades atomic.Int32
@@ -267,7 +267,7 @@ func TestCClient(t *testing.T) {
 		}
 	})
 	t.Run("objects", func(t *testing.T) {
-		s := testServer(t)
+		s := storageTestServer(t)
 		addTestVolume(t, s, "c-client", "hdd", 32<<20)
 		b, _ := createProtocolBucket(t, s, "c-client")
 		host := httptest.NewServer(s.Handler())
@@ -277,7 +277,7 @@ func TestCClient(t *testing.T) {
 	})
 	for _, mode := range []string{"async", "async-close", "accepted-cas-reconnect", "subscription-discard"} {
 		t.Run(mode, func(t *testing.T) {
-			s := testServer(t)
+			s := storageTestServer(t)
 			addTestVolume(t, s, "c-async", "hdd", 32<<20)
 			b, _ := createProtocolBucket(t, s, "c-async")
 			host := httptest.NewServer(s.Handler())
@@ -287,7 +287,7 @@ func TestCClient(t *testing.T) {
 		})
 	}
 	t.Run("async-progress", func(t *testing.T) {
-		s := testServer(t)
+		s := storageTestServer(t)
 		addTestVolume(t, s, "c-progress", "hdd", 32<<20)
 		var managed *managedVolume
 		s.mu.RLock()
@@ -380,7 +380,7 @@ func TestCClient(t *testing.T) {
 		}
 	})
 	t.Run("reuse", func(t *testing.T) {
-		s := testServer(t)
+		s := storageTestServer(t)
 		addTestVolume(t, s, "c-reuse", "hdd", 4<<20)
 		b, _ := createProtocolBucket(t, s, "c-reuse")
 		host := httptest.NewServer(s.Handler())
