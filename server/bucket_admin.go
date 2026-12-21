@@ -377,20 +377,23 @@ func (s *Server) executeBuckets(m client.Message, p principal) ([]byte, int, err
 					if err = bucketLocalPolicy(policy); err != nil {
 						return nil, 0, err
 					}
-					usage, e := b.logicalUsage()
-					if e != nil {
-						return nil, 0, e
+					// A metadata preview only publishes the desired placement.
+					// Only local conversion or an empty local shortcut needs usage.
+					data := policy
+					data.Version, data.Limits = description.Policy.Version, description.Policy.Limits
+					immediate := data == description.Policy
+					convert := (description.Policy.StorageStrategy == "ram") != (policy.StorageStrategy == "ram")
+					if !s.metadataPreview && !immediate && (convert || len(description.LocalVolumes) == 0) {
+						usage, e := b.logicalUsage()
+						if e != nil {
+							return nil, 0, e
+						}
+						if convert && usage != 0 {
+							return nil, 0, fail(501, "nonempty RAM/disk policy conversion is not implemented")
+						}
+						immediate = usage == 0 && len(description.LocalVolumes) == 0
 					}
-					if usage != 0 && (description.Policy.StorageStrategy == "ram") != (policy.StorageStrategy == "ram") {
-						return nil, 0, fail(501, "nonempty RAM/disk policy conversion is not implemented")
-					}
-					// A quota-only policy edit changes no object placement or
-					// encoding. Commit it with the administrative metadata instead
-					// of creating a rebuild job that has no data work to do.
-					unchangedDataPolicy := policy
-					unchangedDataPolicy.Version = description.Policy.Version
-					unchangedDataPolicy.Limits = description.Policy.Limits
-					if unchangedDataPolicy == description.Policy || usage == 0 && len(description.LocalVolumes) == 0 && !s.metadataPreview {
+					if immediate {
 						description.Policy = policy
 						description.DesiredPolicy = nil
 					} else {

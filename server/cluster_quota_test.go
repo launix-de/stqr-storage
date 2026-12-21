@@ -238,6 +238,18 @@ func TestDaemonQuotaMovesLiveBytesAndChangesLimits(t *testing.T) {
 			t.Fatal("growth disturbed prior transfers", old, n)
 		}
 	}
+	b, _ := source.node.Bucket(draft.ID())
+	policy := b.Describe()
+	policy.Policy.Version++
+	policy.Policy.Limits.Absolute = 4 << 20
+	body := client.Encoder{B: bucketPolicyBody(t, &Bucket{description: policy})}
+	body.U64(policy.Policy.Version - 1)
+	if _, status, _ := adminBucketMessage(t, source.node, client.BucketSetPolicy, body.B); status != 200 {
+		t.Fatal("policy raise", status)
+	}
+	if q := findQuota(source.node.currentSystem.Load(), client.ID(draft.ID())); q.Epoch != original || q.Limit != 4<<20 {
+		t.Fatal("policy raise replaced outstanding grants", q)
+	}
 	setLimit(2<<20, 200)
 	current := findQuota(source.node.currentSystem.Load(), client.ID(draft.ID()))
 	if current.Epoch == original {

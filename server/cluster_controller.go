@@ -650,6 +650,7 @@ func (s *Server) executeGlobalAdmin(m client.Message, actor principal) ([]byte, 
 	if _, err := c.resume(s.ctx); err != nil {
 		return nil, 0, err
 	}
+	var frozen, affected, placement []client.ID
 	if m.Opcode == client.BucketDelete && len(m.Body) >= 16 {
 		if err := s.requireAdmin(actor); err != nil {
 			return nil, 0, err
@@ -658,6 +659,9 @@ func (s *Server) executeGlobalAdmin(m client.Message, actor principal) ([]byte, 
 		copy(id[:], m.Body[:16])
 		if b, err := s.Bucket(id); err == nil {
 			d := b.Describe()
+			if d.PrefixOwnerID != "" {
+				frozen = append(frozen, userQuotaDomain(d.PrefixOwnerID))
+			}
 			d.State = BucketDeleting
 			// The actual delete receipt is added by the draft below. Only its
 			// actor is needed to classify this prospective directed rebase.
@@ -669,16 +673,9 @@ func (s *Server) executeGlobalAdmin(m client.Message, actor principal) ([]byte, 
 			}
 		}
 	}
-	var frozen []client.ID
+
 	if prefixBucketCreateOpcode(m.Opcode) && actor.User.Role == "USER" && actor.User.PrefixQuota >= 0 {
 		frozen = append(frozen, userQuotaDomain(actor.User.ID))
-	}
-	if m.Opcode == client.BucketDelete && len(m.Body) >= 16 {
-		if b, err := s.Bucket(volume.ID(m.Body[:16])); err == nil {
-			if owner := b.Describe().PrefixOwnerID; owner != "" {
-				frozen = append(frozen, userQuotaDomain(owner))
-			}
-		}
 	}
 	if m.Opcode == client.UserQuotaSet {
 		d := client.Decoder{B: m.Body}
@@ -699,7 +696,7 @@ func (s *Server) executeGlobalAdmin(m client.Message, actor principal) ([]byte, 
 		if len(m.Body) < 16 {
 			return nil, 0, client.ErrProtocol
 		}
-		frozen = []client.ID{client.ID(m.Body[:16])}
+		affected = []client.ID{client.ID(m.Body[:16])}
 	}
 	if m.Opcode == bucketSetPlacementGroup {
 		d := client.Decoder{B: m.Body}
@@ -708,7 +705,7 @@ func (s *Server) executeGlobalAdmin(m client.Message, actor principal) ([]byte, 
 		if d.Err != nil || schema != 1 && schema != 2 && schema != 3 {
 			return nil, 0, client.ErrProtocol
 		}
-		frozen = append(frozen, id)
+		affected = append(affected, id)
 	}
 	if m.Opcode == placementGroupSet {
 		d := client.Decoder{B: m.Body}
@@ -722,39 +719,35 @@ func (s *Server) executeGlobalAdmin(m client.Message, actor principal) ([]byte, 
 				if err != nil {
 					return nil, 0, err
 				}
-				frozen = append(frozen, client.ID(id))
+				affected = append(affected, client.ID(id))
 			}
 		}
 	}
-	var placement []client.ID
-	affected := frozen
-	if m.Opcode == client.BucketSetQuota || m.Opcode == client.BucketSetPolicy || m.Opcode == bucketSetPlacementGroup || m.Opcode == placementGroupSet {
-		frozen = nil
-		for _, id := range affected {
-			b, err := s.Bucket(volume.ID(id))
+	for _, id := range affected {
+		b, err := s.Bucket(volume.ID(id))
+		if err != nil {
+			return nil, 0, err
+		}
+		d := b.storageDescription()
+		current := quotaPolicy(d).Limits
+		next, state := current, d.State
+		switch m.Opcode {
+		case client.BucketSetQuota:
+			next, _, err = decodeBucketLimits(&client.Decoder{B: m.Body[16:]})
 			if err != nil {
 				return nil, 0, err
 			}
-			d := b.storageDescription()
-			metadata := quotaPolicy(d).Limits.Guaranteed == 0
-			if m.Opcode == client.BucketSetQuota {
-				dec := client.Decoder{B: m.Body[16:]}
-				next, _, err := decodeBucketLimits(&dec)
-				if err != nil {
-					return nil, 0, err
-				}
-				current := d.Policy.Limits
-				metadata = metadata && !current.Unlimited && !next.Unlimited && next.Absolute >= current.Absolute
-				metadata = metadata && next.Guaranteed == 0 && current.Accounting == next.Accounting
-			} else if m.Opcode == client.BucketSetPolicy {
-				_, _, state, next := decodeBucketPolicy(&client.Decoder{B: m.Body})
-				metadata = metadata && next.Limits == d.Policy.Limits && state == d.State
-			}
-			if metadata {
-				placement = append(placement, id)
-			} else {
-				frozen = append(frozen, id)
-			}
+		case client.BucketSetPolicy:
+			_, _, requested, policy := decodeBucketPolicy(&client.Decoder{B: m.Body})
+			next, state = policy.Limits, requested
+		}
+		// Both admin commands can issue additional credit without calling
+		// back any existing grant or changing its accounting domain.
+		grows := !current.Unlimited && !next.Unlimited && next.Absolute >= current.Absolute && current.Accounting == next.Accounting
+		if state == d.State && current.Guaranteed == 0 && next.Guaranteed == 0 && (next == current || grows) {
+			placement = append(placement, id)
+		} else {
+			frozen = append(frozen, id)
 		}
 	}
 	return c.changeScoped(s.ctx, nil, func() (*adminDraft, error) {
