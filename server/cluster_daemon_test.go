@@ -220,7 +220,7 @@ func TestDaemonControlBootstrapAndAutomaticJoin(t *testing.T) {
 			}
 			roots[node] = info.root
 		}
-		patches, err := c.plannedPatches(context.Background(), base.Membership, draft.server.bucketSnapshots(), draft.server.placementGroups.Load())
+		patches, err := c.plannedPatches(context.Background(), base.Membership, draft.server.bucketSnapshots(), draft.server.placementGroups.Load(), &generationIntent{})
 		if err != nil {
 			return err
 		}

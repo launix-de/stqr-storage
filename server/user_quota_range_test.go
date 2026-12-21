@@ -132,13 +132,8 @@ func TestUserQuotaCOWReplicaPromotionLogicalCut(t *testing.T) {
 			if entry.Locations[0].Node != first.node.control.ledger.node {
 				from, to = second, first
 			}
-			coord := first.node
-			if second.node.scopes.node.String() < coord.scopes.node.String() {
-				coord = second.node
-			}
 			policy = storagePolicy(DefaultBucketPolicy())
 			centralPGRequest(t, first.node, group, 1, PlacementMask{Storage: &policy, Nodes: []PlacementNode{{NodeID: to.node.scopes.node.String(), Mode: VolumesAll}}})
-			publishGroup(t, coord, group)
 			p := publishedMove(t, from.node, child)
 			if p.ReplicaPromote != promote {
 				t.Fatal("unexpected placement transition")

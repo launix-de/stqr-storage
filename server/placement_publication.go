@@ -138,7 +138,7 @@ func (s *Server) placementIncumbents(cur *placementImage, ds []BucketDescription
 
 // A catalog change can install an initial assignment immediately only for a
 // namespace without a previous owner. Existing authority survives until handoff.
-func (c *clusterController) plannedPatches(ctx context.Context, m client.Membership, ds []BucketDescription, policies *placementGroupImage) ([]client.MapPatch, error) {
+func (c *clusterController) plannedPatches(ctx context.Context, m client.Membership, ds []BucketDescription, policies *placementGroupImage, intent *generationIntent) ([]client.MapPatch, error) {
 	s := c.server
 	cur := s.placement.Load()
 	view := s.currentSystem.Load()
@@ -171,25 +171,30 @@ func (c *clusterController) plannedPatches(ctx context.Context, m client.Members
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if !slices.ContainsFunc(list, func(d BucketDescription) bool {
+		change := slices.ContainsFunc(list, func(d BucketDescription) bool {
 			id := newVolumeID(d.ID)
-			if len(rows[client.ID(id)]) == 0 {
-				return true
-			}
+
 			if d.DesiredPolicy == nil {
 				return false
 			}
 			live, e := s.Bucket(id)
 			return e == nil && live.storageDescription().DesiredPolicy == nil
-		}) {
+		})
+		if !change && !slices.ContainsFunc(list, func(d BucketDescription) bool { return len(rows[client.ID(newVolumeID(d.ID))]) == 0 }) {
 			continue
 		}
-		plan, err := s.scopes.catalogTargets(ctx, group, list, policies)
+		plan, err := s.scopes.catalogTargets(ctx, group, list, policies, change)
 		if err != nil {
 			return nil, err
 		}
 		if plan.pending != 0 {
 			return nil, fail(409, "insufficient capacity for placement")
+		}
+		if change {
+			if intent.plan != nil {
+				return nil, errControlConflict
+			}
+			*intent = generationIntent{view, cur, plan}
 		}
 		for _, t := range plan.targets {
 			id := t.shape.bucket

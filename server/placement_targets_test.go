@@ -150,7 +150,6 @@ func TestPlacementTargetMapExecutesStorageClassDiff(t *testing.T) {
 	// A busy optional transfer and node rest must never delay class/replica repair.
 	coord.scopes.balanceActive = 1
 	coord.scopes.balanceRestUntil = time.Now().Add(time.Hour)
-	publishGroup(t, coord, group)
 	moved := make(map[client.ID]bool)
 	for i := 0; i < 2; i++ {
 		p, ok := primary.scopes.fixturePlacementStep(bucket.Describe())

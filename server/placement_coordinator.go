@@ -114,6 +114,7 @@ func (r *rangeManager) placementPeer(actor client.ID, body []byte) ([]byte, erro
 	var e client.Encoder
 	if action == 3 && hasControlNode(membershipIDs(view.manifest.Membership), actor) {
 		group := d.Text()
+		includeExisting := d.Bool()
 		policies := view.groupImage
 		if data := d.Blob(); len(data) > 0 {
 			var proposed PlacementMask
@@ -160,7 +161,7 @@ func (r *rangeManager) placementPeer(actor client.ID, body []byte) ([]byte, erro
 		incumbents := r.server.placementIncumbents(image, ds)
 		e.V(uint64(plan.pending))
 		for _, t := range plan.targets {
-			if _, exists := incumbents.bounds[t.shape.bucket]; exists {
+			if _, exists := incumbents.bounds[t.shape.bucket]; exists && !includeExisting {
 				continue
 			}
 			putShape(&e, t.shape)
@@ -241,7 +242,7 @@ func (r *rangeManager) catalogMembers(d BucketDescription) ([]client.ID, error) 
 
 // A proposer sends only changed placement inputs. Unchanged buckets and
 // their usage are read from the same committed catalog on the coordinator.
-func (r *rangeManager) catalogTargets(ctx context.Context, group string, ds []BucketDescription, policies *placementGroupImage) (*placementTargetMap, error) {
+func (r *rangeManager) catalogTargets(ctx context.Context, group string, ds []BucketDescription, policies *placementGroupImage, includeExisting bool) (*placementTargetMap, error) {
 	members, err := r.catalogMembers(ds[0])
 	if err != nil {
 		return nil, err
@@ -257,6 +258,7 @@ func (r *rangeManager) catalogTargets(ctx context.Context, group string, ds []Bu
 	byID := map[client.ID]BucketDescription{}
 	e := r.placementRequest(3)
 	e.Text(group)
+	e.Bool(includeExisting)
 	var proposal []byte
 	for _, g := range policies.object.Groups {
 		if g.ID == group && g.Desired != nil {

@@ -362,7 +362,12 @@ func (c *clusterController) finishReservedChange(ctx context.Context, claim cont
 	if err := c.server.requireReplicaCapabilities(descriptions, required); err != nil {
 		return nil, 0, err
 	}
-	patches, err := c.plannedPatches(ctx, membership, descriptions, source.placementGroups.Load())
+	intent, _ := ctx.Value(generationIntentKey{}).(*generationIntent)
+	if intent == nil {
+		intent = &generationIntent{}
+	}
+	policies := source.placementGroups.Load()
+	patches, err := c.plannedPatches(ctx, membership, descriptions, policies, intent)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -422,7 +427,7 @@ func (c *clusterController) finishReservedChange(ctx context.Context, claim cont
 	if err := c.server.setRecoveryBundle(bundle, patches, origins, exclusion); err != nil {
 		return nil, 0, err
 	}
-	if err = c.attachNext(ctx, bundle, patches); err != nil {
+	if err = c.attachNext(bundle, patches, policies, intent); err != nil {
 		return nil, 0, err
 	}
 	allocations, err := c.plannedQuotaAllocations(ctx, claim, bundle)

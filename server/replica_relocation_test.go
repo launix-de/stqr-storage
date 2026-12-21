@@ -113,7 +113,6 @@ func TestDaemonReplicaVolumeRelocationPreservesDataAndReceipts(t *testing.T) {
 			}
 			storage.StorageStrategy = tc.after
 			centralPGRequest(t, adminNode, group, 1, PlacementMask{NodeSelection: "list", Storage: &storage, Nodes: []PlacementNode{whitelistReplicaMask(source.node, newSource), whitelistReplicaMask(target.node, newTarget)}})
-			publishGroup(t, coord, group)
 			for i := 0; i < 2; i++ {
 				p := awaitReplicaPlan(t, source.node, b.ID())
 				if !p.ReplicaRelocate {
@@ -480,11 +479,6 @@ func TestDaemonReplicaHandoffRestartBoundaries(t *testing.T) {
 						nodes = []PlacementNode{whitelistReplicaMask(source.node, oldSource), whitelistReplicaMask(target.node, newTarget)}
 					}
 					centralPGRequest(t, admin, group, 1, PlacementMask{NodeSelection: "list", Storage: &storage, Nodes: nodes})
-					coord := source.node
-					if target.node.scopes.node.String() < coord.scopes.node.String() {
-						coord = target.node
-					}
-					publishGroup(t, coord, group)
 					p := awaitReplicaPlan(t, source.node, b.ID())
 					if p.ReplicaPromote != promote || p.ReplicaRelocate == promote || p.Target != target.node.scopes.node {
 						t.Fatal("unexpected diff", p)

@@ -178,9 +178,7 @@ func TestCatalogPlacement(t *testing.T) {
 		s.scopes.replacePGCatalog(c)
 		return s.scopes.advanceGroup(c, group.String())
 	}
-	if err = step(); err != nil {
-		t.Fatal("publish NEXT", err)
-	}
+
 	for i := 0; i < 2; i++ {
 		if i == 1 {
 			s.Close()
@@ -572,9 +570,7 @@ func checkCopies(t *testing.T, raise, outside bool) {
 			n.scopes.replacePGCatalog(c)
 			return n.scopes.advanceGroup(c, group.String())
 		}
-		if err := advance(coord); err != nil {
-			t.Fatal("plan remote", err)
-		}
+
 		for _, n := range nodes {
 			query := client.Encoder{}
 			query.ID(id)

@@ -107,18 +107,6 @@ func rangeImportFixture(t *testing.T, counts ...byte) (*daemonTestNode, *daemonT
 		}
 	}
 	set(1, target.node)
-	coord := source.node
-	if target.node.scopes.node.String() < coord.scopes.node.String() {
-		coord = target.node
-	}
-	catalog, _, _, err := coord.scopes.preparePGCatalog(time.Now())
-	if err != nil {
-		t.Fatal(err)
-	}
-	coord.scopes.replacePGCatalog(catalog)
-	if err = coord.scopes.advanceGroup(catalog, group.String()); err != nil {
-		t.Fatal(err)
-	}
 	before, ok := source.node.routingPatch(b.ID(), volume.ObjectID{1})
 	if !ok {
 		t.Fatal("missing CUR")

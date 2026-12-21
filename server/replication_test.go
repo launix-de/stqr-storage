@@ -190,7 +190,6 @@ func TestDaemonReplicaAddPreservesPrimaryDataAndOriginalReceipts(t *testing.T) {
 	}
 	storage.Redundancy = BucketRedundancy{Mode: "replication", Replicas: 2, ACK: "all"}
 	centralPGRequest(t, admin, group, 1, PlacementMask{NodeSelection: "all", Storage: &storage})
-	publishGroup(t, coord, group)
 	plan, early := releaseReplicaPrefix(t, ctx, primary, b)
 	r := primary.scopes
 	opt := volume.Options{RequestID: volume.ID(client.NewRequestID())}
@@ -255,7 +254,6 @@ func TestDaemonReplicaAddPreservesPrimaryDataAndOriginalReceipts(t *testing.T) {
 		}
 	}
 	centralPGRequest(t, admin, group, revision, PlacementMask{NodeSelection: "list", Nodes: []PlacementNode{{NodeID: primary.scopes.node.String(), Mode: VolumesAll}}, Storage: &storage})
-	publishGroup(t, coord, group)
 	plan = awaitReplicaPlan(t, primary, b.ID())
 	if !plan.ReplicaRemove {
 		t.Fatalf("expected follower removal, got %+v", plan)
@@ -622,7 +620,6 @@ func TestReplicaAddRetainedFollower(t *testing.T) {
 	}
 	storage.Redundancy.Replicas = 3
 	centralPGRequest(t, a.node, group, 1, PlacementMask{NodeSelection: "all", Storage: &storage})
-	publishGroup(t, coord, group)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	plan, key := releaseReplicaPrefix(t, ctx, primary, bucket)

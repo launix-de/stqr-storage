@@ -368,7 +368,6 @@ func localRangeAccountingFixture(t *testing.T, extraShadow bool) (*Server, *volu
 		}
 	}
 	restrictPlacement(t, node.node, group, 1, node.node, dst)
-	publishGroup(t, node.node, group)
 	return node.node, dst, bucket, publishedMove(t, node.node, bucket)
 }
 

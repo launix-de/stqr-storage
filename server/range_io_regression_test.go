@@ -81,11 +81,6 @@ func testReplicaReductionPlacement(t *testing.T, keepExisting bool) {
 		nodes = append(nodes, whitelistReplicaMask(target.node, peer))
 	}
 	centralPGRequest(t, admin, group, 1, PlacementMask{NodeSelection: "list", Storage: &storage, Nodes: nodes})
-	coord := source.node
-	if target.node.scopes.node.String() < coord.scopes.node.String() {
-		coord = target.node
-	}
-	publishGroup(t, coord, group)
 	plan := awaitReplicaPlan(t, source.node, b.ID())
 	if keepExisting && !plan.ReplicaPromote {
 		t.Fatalf("existing valid replica could remain alone, but planner copies payload: relocate=%v add=%v reserved=%d", plan.ReplicaRelocate, plan.ReplicaAdd, plan.Physical)

@@ -174,7 +174,6 @@ func TestLiveHandoffLocalPinBeforeCommit(t *testing.T) {
 		t.Fatal(err)
 	}
 	restrictPlacement(t, s, group, 1, s, dst)
-	publishGroup(t, s, group)
 	p := publishedMove(t, s, b)
 	if err = r.reserve(p); err != nil {
 		t.Fatal(err)
@@ -303,11 +302,6 @@ func TestLiveHandoffCOW(t *testing.T) {
 		t.Fatal(err)
 	}
 	restrictPlacement(t, source.node, group, 1, target.node, dst)
-	coord := source.node
-	if target.node.scopes.node.String() < coord.scopes.node.String() {
-		coord = target.node
-	}
-	publishGroup(t, coord, group)
 	p := publishedMove(t, source.node, b)
 	cp := publishedMove(t, source.node, child)
 	if err := source.node.scopes.move(ctx, cp); err != nil {

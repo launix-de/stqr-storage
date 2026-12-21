@@ -63,9 +63,6 @@ func TestPlacementCoordinatorRemoteOwner(t *testing.T) {
 		node.scopes.replacePGCatalog(catalog)
 		defer node.scopes.replacePGCatalog(nil)
 	}
-	if err := s.scopes.advanceGroup(s.scopes.pgCatalog.Load(), group.String()); err != nil {
-		t.Fatal(err)
-	}
 	next, ok := p.currentSystem.Load().next.lookup(client.ID(bucket.ID()), client.ObjectID{})
 	if !ok || next.Locations[0].Volume != client.ID(ssd.Identity().VolumeID) {
 		t.Fatal(next)
@@ -73,11 +70,16 @@ func TestPlacementCoordinatorRemoteOwner(t *testing.T) {
 	if _, ok := p.scopes.pgCatalog.Load().plans.Load(group.String()); ok {
 		t.Fatal("owner ran solver")
 	}
-	if _, ok := s.scopes.pgCatalog.Load().plans.Load(group.String()); !ok {
-		t.Fatal("no coordinator decision")
+	if local, ok := s.currentSystem.Load().next.lookup(client.ID(bucket.ID()), client.ObjectID{}); !ok || !sameRangeAuthority(local, next) {
+		t.Fatal("different NEXT on participants", local, next)
 	}
 	if err := p.scopes.advanceGroup(p.scopes.pgCatalog.Load(), group.String()); err != nil && err != errControlConflict {
 		t.Fatal(err)
+	}
+	for _, node := range []*Server{s, p} {
+		if _, ok := node.scopes.pgCatalog.Load().plans.Load(group.String()); ok {
+			t.Fatal("worker solved published generation again")
+		}
 	}
 	after, ok := p.routingPatch(bucket.ID(), volume.ObjectID{})
 	if !ok || after.Entries[0].Locations[0].Node != s.scopes.node {

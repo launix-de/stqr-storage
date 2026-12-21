@@ -21,12 +21,12 @@ type generationIntent struct {
 	plan    *placementTargetMap
 }
 
-func (c *clusterController) attachNext(ctx context.Context, b *systemBundle, patches []client.MapPatch) error {
+func (c *clusterController) attachNext(b *systemBundle, patches []client.MapPatch, policies *placementGroupImage, intent *generationIntent) error {
 	view := c.server.currentSystem.Load()
 	if view == nil {
 		return nil
 	}
-	intent, _ := ctx.Value(generationIntentKey{}).(*generationIntent)
+
 	next := map[client.ID][]client.RangeEntry{}
 	for _, p := range patches {
 		rows := view.next.bucketEntries(p.Bucket)
@@ -36,7 +36,7 @@ func (c *clusterController) attachNext(ctx context.Context, b *systemBundle, pat
 			next[p.Bucket] = rows
 		}
 	}
-	if intent != nil {
+	if intent.plan != nil {
 		if intent.base != view || intent.current != c.server.placement.Load() {
 			return errControlConflict
 		}
@@ -78,7 +78,7 @@ func (c *clusterController) attachNext(ctx context.Context, b *systemBundle, pat
 			row.OwnerEpoch++
 			row.PolicyVersion = goal.Version
 			row.Runtime = t.runtime
-			if row.OwnerEpoch == 0 || !validCopies(goal, view.manifest.Membership, view.groupImage, *row) {
+			if row.OwnerEpoch == 0 || !validCopies(goal, view.manifest.Membership, policies, *row) {
 				return errControlConflict
 			}
 			next[id] = rows
