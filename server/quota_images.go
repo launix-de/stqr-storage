@@ -2,6 +2,9 @@
 package server
 
 import (
+	"slices"
+	"sync"
+
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
 )
@@ -13,6 +16,44 @@ type quotaUsageImage struct {
 	volumes map[volume.ID][]volume.BucketStorage
 	all     map[volume.ID][]volume.BucketStorage
 }
+
+// Admission reads current under parallelQuota.mu. Statistics and management
+// share an immutable copy, built only when they request a changed image.
+type quotaUsageStore struct {
+	mu                sync.Mutex
+	current, snapshot *quotaUsageImage
+}
+
+func (image *quotaUsageImage) clone() *quotaUsageImage {
+	if image == nil {
+		return nil
+	}
+	dup := &quotaUsageImage{volumes: make(map[volume.ID][]volume.BucketStorage), all: make(map[volume.ID][]volume.BucketStorage)}
+	for k, v := range image.volumes {
+		dup.volumes[k] = slices.Clone(v)
+	}
+	for k, v := range image.all {
+		dup.all[k] = slices.Clone(v)
+	}
+	return dup
+}
+func (q *quotaUsageStore) Load() *quotaUsageImage {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.snapshot == nil {
+		q.snapshot = q.current.clone()
+	}
+	return q.snapshot
+}
+func changedStorage(rows []volume.BucketStorage, old, next volume.BucketStorage) (int, volume.BucketStorage) {
+	i, found := storageIndex(rows, old.Bucket)
+	if !found || rows[i].Physical < old.Physical {
+		return -1, volume.BucketStorage{}
+	}
+	next.Physical += rows[i].Physical - old.Physical
+	return i, next
+}
+
 type quotaPolicyImage struct {
 	physical      map[volume.ID]BucketPolicy
 	source        *systemView // identifies bulk control installs which bypass publishBucket
@@ -44,21 +85,25 @@ func (s *Server) publishQuotaUsageSnapshot(id volume.ID, snapshot volume.Storage
 	if snapshot.Unchanged {
 		return
 	}
-	for {
-		prior := s.quotaUsage.Load()
-		next := &quotaUsageImage{volumes: make(map[volume.ID][]volume.BucketStorage), all: make(map[volume.ID][]volume.BucketStorage)}
-		if prior != nil {
-			for id, u := range prior.volumes {
-				next.volumes[id] = u
-				next.all[id] = prior.all[id]
-			}
-		}
-		next.volumes[id] = usage
-		next.all[id] = all
-		if s.quotaUsage.CompareAndSwap(prior, next) {
-			return
-		}
+	store := &s.quotaUsage
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	store.snapshot = nil
+	if store.current == nil {
+		store.current = &quotaUsageImage{volumes: make(map[volume.ID][]volume.BucketStorage), all: make(map[volume.ID][]volume.BucketStorage)}
 	}
+	current := store.current
+	if d := snapshot.Delta; d != nil {
+		if i, row := changedStorage(current.all[id], d.Before, d.After); i >= 0 {
+			current.all[id][i] = row
+		}
+		if i, row := changedStorage(current.volumes[id], d.BeforeOwned, d.AfterOwned); i >= 0 {
+			current.volumes[id][i] = row
+		}
+		return
+	}
+	current.volumes[id] = usage
+	current.all[id] = all
 }
 
 type quotaRangeDelta struct {

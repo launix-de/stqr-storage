@@ -121,7 +121,7 @@ type Server struct {
 	// Routing snapshot only. Published CUR and NEXT live in currentSystem.
 	placement     atomic.Pointer[placementImage]
 	quotaNode     client.ID
-	quotaUsage    atomic.Pointer[quotaUsageImage]
+	quotaUsage    quotaUsageStore
 	quotaPolicies atomic.Pointer[quotaPolicyImage]
 	quotaRanges   atomic.Pointer[quotaRangeImage]
 	quotaImports  atomic.Pointer[quotaImportImage]

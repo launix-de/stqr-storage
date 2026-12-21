@@ -12,22 +12,29 @@ import (
 	"github.com/launix-de/stqr-storage/volume"
 )
 
-func (s *Server) remainingPhysical(view *systemView, node, device client.ID, usage []volume.BucketStorage) uint64 {
+func (s *Server) remainingPhysical(view *systemView, node, device client.ID, usage []volume.BucketStorage, override *volume.BucketStorage) uint64 {
 	if view == nil {
 		return 0
 	}
 	var n uint64
 	for _, r := range view.manifest.QuotaReserves {
 		if r.Node == node && r.Volume == device {
-			remaining := subtractCapacity(r.Backing, storagePhysical(usage, volume.ID(r.Bucket)))
+			used := storagePhysical(usage, volume.ID(r.Bucket))
+			if override != nil && override.Bucket == volume.ID(r.Bucket) {
+				used = override.Physical
+			}
+			remaining := subtractCapacity(r.Backing, used)
 			n = addCapacity(n, subtractCapacity(remaining, s.importReserved(r.Bucket, device)))
 		}
 	}
 	return n
 }
 func (s *Server) quotaReserve(device client.ID, usage []volume.BucketStorage) uint64 {
+	return s.reserveWithChange(device, usage, nil)
+}
+func (s *Server) reserveWithChange(device client.ID, usage []volume.BucketStorage, override *volume.BucketStorage) uint64 {
 	node := s.quotaNode
-	return max(s.remainingPhysical(s.currentSystem.Load(), client.ID(node), device, usage), s.remainingPhysical(s.pendingQuotas.Load(), client.ID(node), device, usage))
+	return max(s.remainingPhysical(s.currentSystem.Load(), client.ID(node), device, usage, override), s.remainingPhysical(s.pendingQuotas.Load(), client.ID(node), device, usage, override))
 }
 func (s *Server) quotaAdmission(store *volume.Volume, device client.ID) volume.Admission {
 	return func(change volume.StorageChange) (uint64, error) {
@@ -44,18 +51,33 @@ func (s *Server) quotaAdmission(store *volume.Volume, device client.ID) volume.A
 		}
 		var planned map[volume.ID]uint64
 		policies := s.quotaPolicies.Load()
-		if policies == nil {
-			return s.quotaReserve(device, change.After), nil
-		}
-		if change.Unchanged {
-			image := s.quotaUsage.Load()
+		var override *volume.BucketStorage
+		if change.Unchanged || change.Delta != nil {
+			image := s.quotaUsage.current
 			if image == nil {
 				return 0, volume.ErrAccountingNotReady
 			}
-			if ticket != nil {
-				q.releasePhysicalLocked(ticket)
+			rows, ok := image.all[volume.ID(device)]
+			if !ok {
+				return 0, volume.ErrAccountingNotReady
 			}
-			return s.quotaReserve(device, image.all[volume.ID(device)]), nil
+			change.After = rows
+			if d := change.Delta; d != nil {
+				i, row := changedStorage(rows, d.Before, d.After)
+				if i < 0 {
+					return 0, volume.ErrAccountingNotReady
+				}
+				override = &row
+				selected := image.volumes[volume.ID(device)]
+				if j, next := changedStorage(selected, d.BeforeOwned, d.AfterOwned); j >= 0 {
+					before, after = selected[j:j+1], []volume.BucketStorage{next}
+				} else if d.AfterOwned.Physical != 0 {
+					return 0, volume.ErrAccountingNotReady
+				}
+			}
+		}
+		if policies == nil {
+			return s.reserveWithChange(device, change.After, override), nil
 		}
 		// Shared B-tree bytes can change charges outside the modified bucket.
 		// Merge sorted counters once and look up only growing quota domains.
@@ -78,7 +100,7 @@ func (s *Server) quotaAdmission(store *volume.Volume, device client.ID) volume.A
 			// Imported objects remain an uncommitted, fenced operating copy. Their
 			// activation separately checks the destination's post-handoff allowance.
 			var others uint64
-			if image := s.quotaUsage.Load(); image != nil {
+			if image := s.quotaUsage.current; image != nil {
 				for vid, usage := range image.volumes {
 					if vid != volume.ID(device) {
 						others = addCapacity(others, storagePhysical(usage, bid))
@@ -122,7 +144,7 @@ func (s *Server) quotaAdmission(store *volume.Volume, device client.ID) volume.A
 				q.physical[id] = addCapacity(q.physical[id], n)
 			}
 		}
-		return s.quotaReserve(device, change.After), nil
+		return s.reserveWithChange(device, change.After, override), nil
 	}
 }
 func (s *Server) refreshQuotaProtectionLocked() error {

@@ -69,7 +69,7 @@ func TestQuotaAllowanceStripeCollisionRejectsInFlightLedgerCut(t *testing.T) {
 	policy.Limits.Unlimited = false
 	policy.Limits.Accounting = "physical"
 	policy.Limits.Absolute = 100
-	s.quotaPolicies.Store(&quotaPolicyImage{descriptions: []BucketDescription{{ID: volume.ID(bucket).String(), Policy: policy}}})
+	s.quotaPolicies.Store(&quotaPolicyImage{physical: map[volume.ID]BucketPolicy{volume.ID(bucket): policy}, descriptions: []BucketDescription{{ID: volume.ID(bucket).String(), Policy: policy}}})
 	if allowance, e := s.quotaAllowance(bucket); e != nil || allowance != 100 {
 		t.Fatal(allowance, e)
 	}

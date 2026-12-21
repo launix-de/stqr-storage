@@ -118,10 +118,13 @@ func (b *Bucket) physicalUsage() (uint64, error) {
 	return total, nil
 }
 
-func storagePhysical(usage []volume.BucketStorage, id volume.ID) uint64 {
-	i, found := slices.BinarySearchFunc(usage, id, func(row volume.BucketStorage, key volume.ID) int {
+func storageIndex(usage []volume.BucketStorage, id volume.ID) (int, bool) {
+	return slices.BinarySearchFunc(usage, id, func(row volume.BucketStorage, key volume.ID) int {
 		return bytes.Compare(row.Bucket[:], key[:])
 	})
+}
+func storagePhysical(usage []volume.BucketStorage, id volume.ID) uint64 {
+	i, found := storageIndex(usage, id)
 	if found {
 		return usage[i].Physical
 	}

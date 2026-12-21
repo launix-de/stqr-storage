@@ -7,6 +7,7 @@ import (
 	"errors"
 	"github.com/launix-de/stqr-storage/internal/memorybudget"
 	"github.com/launix-de/stqr-storage/internal/stripelock"
+	"maps"
 	"slices"
 	"sort"
 )
@@ -27,7 +28,7 @@ type transaction struct {
 
 	v                                *Volume
 	changed                          map[indexKey]bool
-	replaceAccounting, changedUsage  bool
+	replaceAccounting                bool
 	replacementAll, replacementOwned map[ID]bucketAllocation
 	sb                               Superblock
 	pages                            map[uint64][]byte
@@ -581,11 +582,11 @@ func (t *transaction) commitReserved(useGuaranteed bool, allowance, guaranteedAl
 	if e := t.finalize(); e != nil {
 		return e
 	}
-	accounts, err := t.projectAccounting()
+	allDelta, err := t.projectAccounts(t.v.accounting, nil)
 	if err != nil {
 		return err
 	}
-	owned, err := t.projectAccounts(t.v.owned, t.v.ownerFilter)
+	ownedDelta, err := t.projectAccounts(t.v.owned, t.v.ownerFilter)
 	if err != nil {
 		return err
 	}
@@ -593,34 +594,54 @@ func (t *transaction) commitReserved(useGuaranteed bool, allowance, guaranteedAl
 	if err != nil {
 		return err
 	}
+	accounts, owned := t.v.accounting, t.v.owned
+	delta, compact := t.compactChange(allDelta, ownedDelta)
 	if t.replaceAccounting {
-		accounts = t.replacementAll
-		owned = t.replacementOwned
+		accounts, owned = t.replacementAll, t.replacementOwned
+	} else if !compact {
+		accounts = projected(accounts, allDelta)
+		owned = projected(owned, ownedDelta)
 	}
 	dynamicReserve := uint64(0)
 	var afterUsage StorageSnapshot
-	unchanged := t.v.compactAdmission && !t.changedUsage && !t.replaceAccounting && accounts != nil && t.sb.MetadataBytes == t.v.sb.MetadataBytes && t.sb.LocalMetadataSize == t.v.sb.LocalMetadataSize
-	if unchanged {
-		afterUsage = StorageSnapshot{Unchanged: true, AdmissionTag: t.admissionTag}
+	if compact {
+		afterUsage = StorageSnapshot{Unchanged: delta == nil, Delta: delta, AdmissionTag: t.admissionTag}
 	} else if t.v.admission != nil || accounts != nil && t.v.observer != nil {
 		afterUsage = t.v.storageSnapshot(accounts, owned, t.sb)
 		afterUsage.AdmissionTag = t.admissionTag
 	}
 	if t.v.admission != nil {
 		var beforeUsage StorageSnapshot
-		if !unchanged {
+		if !compact {
 			beforeUsage = t.v.storageSnapshot(t.v.accounting, t.v.owned, t.v.sb)
 		}
 		admissionAfter := afterUsage
+		if delta != nil {
+			copy := *delta
+			admissionAfter.Delta = &copy
+		}
 		if accounts != nil && t.v.observer != nil {
 			// A callback may alter its temporary slices. Keep the later observer's
 			// publication isolated without repeating the accounting calculation.
 			admissionAfter.All = slices.Clone(afterUsage.All)
 			admissionAfter.Owned = slices.Clone(afterUsage.Owned)
 		}
-		dynamicReserve, err = t.v.admission(StorageChange{Unchanged: unchanged, AdmissionTag: t.admissionTag, Before: beforeUsage.All, After: admissionAfter.All, BeforeOwned: beforeUsage.Owned, AfterOwned: admissionAfter.Owned, Temporary: allowance != 0})
+		dynamicReserve, err = t.v.admission(StorageChange{Delta: admissionAfter.Delta, Unchanged: afterUsage.Unchanged, AdmissionTag: t.admissionTag, Before: beforeUsage.All, After: admissionAfter.All, BeforeOwned: beforeUsage.Owned, AfterOwned: admissionAfter.Owned, Temporary: allowance != 0})
 		if err != nil {
 			return err
+		}
+	}
+	publishAccounts := func() {
+		if accounts == nil {
+			return
+		}
+		if compact {
+			maps.Copy(accounts, allDelta)
+			maps.Copy(owned, ownedDelta)
+		}
+		t.v.accounting, t.v.owned = accounts, owned
+		if t.v.observer != nil {
+			t.v.observer(afterUsage)
 		}
 	}
 	allowance = min(allowance, t.v.inFlightReserved)
@@ -689,13 +710,7 @@ func (t *transaction) commitReserved(useGuaranteed bool, allowance, guaranteedAl
 		t.v.publishIdentity()
 		t.v.publishRead(t.nextRead)
 		t.nextRead = nil
-		if accounts != nil {
-			t.v.accounting = accounts
-			t.v.owned = owned
-			if t.v.observer != nil {
-				t.v.observer(afterUsage)
-			}
-		}
+		publishAccounts()
 		t.v.inFlightReserved -= consumed
 		t.v.guaranteed -= guaranteedConsumed
 		if t.v.admission != nil {
@@ -799,13 +814,7 @@ func (t *transaction) commitReserved(useGuaranteed bool, allowance, guaranteedAl
 	t.v.publishIdentity()
 	t.v.publishRead(t.nextRead)
 	t.nextRead = nil
-	if accounts != nil {
-		t.v.accounting = accounts
-		t.v.owned = owned
-		if t.v.observer != nil {
-			t.v.observer(afterUsage)
-		}
-	}
+	publishAccounts()
 	t.v.inFlightReserved -= consumed
 	t.v.guaranteed -= guaranteedConsumed
 	if t.v.admission != nil {
