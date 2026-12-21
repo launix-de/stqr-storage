@@ -22,7 +22,7 @@ func (r *rangeManager) placementShapes(group string, ds []BucketDescription, ima
 			continue
 		}
 		id := client.ID(newVolumeID(d.ID))
-		if id == (client.ID{}) || quotaPolicy(d).PlacementGroup != group || byID[id].ID != "" {
+		if id == (client.ID{}) || (d.Policy.PlacementGroup != group && quotaPolicy(d).PlacementGroup != group) || byID[id].ID != "" {
 			return nil, nil, nil, nil
 		}
 		byID[id] = d

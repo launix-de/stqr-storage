@@ -171,12 +171,25 @@ func (c *clusterController) plannedPatches(ctx context.Context, m client.Members
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if !slices.ContainsFunc(list, func(d BucketDescription) bool { return len(rows[client.ID(newVolumeID(d.ID))]) == 0 }) {
+		if !slices.ContainsFunc(list, func(d BucketDescription) bool {
+			id := newVolumeID(d.ID)
+			if len(rows[client.ID(id)]) == 0 {
+				return true
+			}
+			if d.DesiredPolicy == nil || d.DesiredPolicy.ReplicaOverride <= d.Policy.ReplicaOverride {
+				return false
+			}
+			live, e := s.Bucket(id)
+			return e == nil && live.storageDescription().DesiredPolicy == nil
+		}) {
 			continue
 		}
 		plan, err := s.scopes.catalogTargets(ctx, group, list)
 		if err != nil {
 			return nil, err
+		}
+		if plan.pending != 0 {
+			return nil, fail(409, "insufficient capacity for placement")
 		}
 		for _, t := range plan.targets {
 			id := t.shape.bucket
