@@ -168,7 +168,7 @@ func (s *Server) applyUserQuotaHandoffCuts(before, after *placementImage, cuts [
 			continue
 		}
 		d := b.storageDescription()
-		if d.PrefixOwnerID == "" || d.State == BucketDeleting || d.DeletionComplete {
+		if d.PrefixOwnerID == "" && !s.requiresLogicalHandoff(d) || d.State == BucketDeleting || d.DeletionComplete {
 			continue
 		}
 		value := changes[id]
@@ -185,9 +185,9 @@ func (s *Server) applyUserQuotaHandoffCuts(before, after *placementImage, cuts [
 			continue
 		}
 		// Legacy/unlimited handoffs retain physical OWN-record READY lengths.
-		// Those cannot certify a COW namespace's inherited logical bytes. Only
-		// the activated user-logical domain negotiates that stronger cut.
-		if len(d.ClonePeers) != 0 && (p.Source == node || p.Target == node) && !s.requiresUserQuotaLogicalHandoff(d) {
+		// Those cannot certify a COW namespace's inherited logical bytes. Both
+		// finite logical domains use the inherited count.
+		if len(d.ClonePeers) != 0 && (p.Source == node || p.Target == node) && !s.requiresLogicalHandoff(d) {
 			value.invalid = true
 			continue
 		}
@@ -213,7 +213,7 @@ func (s *Server) applyUserQuotaHandoffCuts(before, after *placementImage, cuts [
 			continue
 		}
 		d := b.storageDescription()
-		if d.PrefixOwnerID == "" || d.State == BucketDeleting || d.DeletionComplete {
+		if d.PrefixOwnerID == "" && !s.requiresLogicalHandoff(d) || d.State == BucketDeleting || d.DeletionComplete {
 			continue
 		}
 		var oldScope, nextScope [32]byte
@@ -235,6 +235,11 @@ func (s *Server) applyUserQuotaHandoffCuts(before, after *placementImage, cuts [
 		}
 		b.usage.mu.Lock()
 		u := &b.usage
+		// A newly joined target may never have observed this bucket.
+		// A complete foreign-primary partition proves its prior local share.
+		if valid && !u.valid && before != nil && u.activeAdmissions == 0 && stableForeignPrimaryCoverage(before.bucketEntries(client.ID(id)), node) {
+			u.valid, u.bytes, u.scopeKnown, u.scope = true, 0, true, oldScope
+		}
 		if !valid || !u.valid || !u.scopeKnown || u.scope != oldScope || u.activeAdmissions != 0 {
 			u.invalidate()
 			b.usage.mu.Unlock()

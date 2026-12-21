@@ -137,6 +137,13 @@ func TestDaemonReplicaVolumeRelocationPreservesDataAndReceipts(t *testing.T) {
 				r.mu.Unlock()
 				// Leave another page deliberately unstaged until APPEND has replied.
 				store := r.sourceVolumes(p)[0]
+				if tc.before == "hdd" && tc.after == "hdd" && i == 0 {
+					dest := target.node.scopes
+					if p.Target == r.node {
+						dest = r
+					}
+					checkRangeRecoveryCost(t, ctx, p, r, dest, store)
+				}
 				if err = r.sendReceipts(ctx, p, store, nil); err != nil {
 					t.Fatal(err)
 				}
@@ -1009,5 +1016,58 @@ func TestDaemonReplicaHandoffRetainsAbortedOutcomes(t *testing.T) {
 				t.Fatalf("aborted payload became visible: %q %v", data, err)
 			}
 		})
+	}
+}
+
+func checkRangeRecoveryCost(t *testing.T, ctx context.Context, p rangePlan, src, dst *rangeManager, store *volume.Volume) {
+	t.Helper()
+	target, err := dst.destination(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	abort := volume.ReplicaRecord{State: volume.ReplicaAborted, AbortStatus: 507, Binding: volume.ReplicaBinding{Epoch: 1, Sequence: 4, SetHash: [32]byte{1}}, Request: volume.RequestRecord{ID: volume.ID(client.NewRequestID()), Key: volume.Key{Bucket: volume.ID(p.Before.Bucket), Object: volume.ObjectID{4}}, Fingerprint: [32]byte{5}}}
+	from, err := store.Open(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer from.Close()
+	if err = from.RestoreReplicaAbort(abort, volume.Options{}); err != nil {
+		t.Fatal(err)
+	}
+	to, err := target.Open(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer to.Close()
+	for _, n := range []int{0, 128} {
+		for i := 0; i < n; i++ {
+			foreign := abort
+			foreign.Request.ID = volume.ID(client.NewRequestID())
+			foreign.Request.Key.Bucket = volume.ID{0x7f}
+			if err = from.RestoreReplicaAbort(foreign, volume.Options{}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err = to.Append(foreign.Request.Key, []byte("x"), volume.Options{RequestID: volume.ID(client.NewRequestID())}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		before := testStorageReadOps(store.IOStats())
+		if err = src.sendReplicaAbortHistory(ctx, p); err != nil {
+			t.Fatal(err)
+		}
+		reads := testStorageReadOps(store.IOStats()) - before
+		got, ok, err := to.ReplicaStatus(abort.Request.ID)
+		if err != nil || !ok || got.AbortStatus != 507 || got.State != volume.ReplicaAborted {
+			t.Fatal("missing terminal abort", got, err)
+		}
+		before = testStorageReadOps(target.IOStats())
+		dst.server.opMu.Lock()
+		err = dst.restoreReservations()
+		dst.server.opMu.Unlock()
+		restore := testStorageReadOps(target.IOStats()) - before
+		t.Logf("%d unrelated records, abort reads %d, reservation reads %d", n, reads, restore)
+		if err != nil || reads > 48 || restore > 48 {
+			t.Fatal("unrelated inventory", err, reads, restore)
+		}
 	}
 }

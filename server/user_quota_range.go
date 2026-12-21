@@ -11,3 +11,9 @@ func (s *Server) requiresUserQuotaLogicalHandoff(d BucketDescription) bool {
 	a := findQuota(s.currentSystem.Load(), userQuotaDomain(d.PrefixOwnerID))
 	return a != nil && a.Accounting == userQuotaAccounting
 }
+
+// Both finite domains require the same inherited byte count at READY and
+// when applying the decision to the local usage counter.
+func (s *Server) requiresLogicalHandoff(d BucketDescription) bool {
+	return !d.Policy.Limits.Unlimited && d.Policy.Limits.Accounting == "logical" || s.requiresUserQuotaLogicalHandoff(d)
+}

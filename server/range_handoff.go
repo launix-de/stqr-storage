@@ -745,7 +745,7 @@ func (r *rangeManager) preparePlacementDiff(ctx context.Context, p rangePlan) (r
 	}
 	d := b.storageDescription()
 	inherited := slices.ContainsFunc(d.ClonePeers, func(edge BucketClonePeer) bool { return edge.Direction != "child" })
-	logical := inherited && p.Source != p.Target && !p.ReplicaAdd && !p.ReplicaRemove && !p.ReplicaRelocate && (r.server.requiresUserQuotaLogicalHandoff(d) || !d.Policy.Limits.Unlimited && d.Policy.Limits.Accounting == "logical")
+	logical := inherited && p.Source != p.Target && !p.ReplicaAdd && !p.ReplicaRemove && !p.ReplicaRelocate && r.server.requiresLogicalHandoff(d)
 	if err := r.streamDiff(ctx, p, t); err != nil {
 		return rangeCommit{}, err
 	}

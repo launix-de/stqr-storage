@@ -277,10 +277,14 @@ func TestLiveHandoffFinalReleaseSurvivesDecisionAndReplay(t *testing.T) {
 }
 
 func TestLiveHandoffCOW(t *testing.T) {
-	t.Run("child-first", func(t *testing.T) { liveHandoffCOW(t, false) })
-	t.Run("parent-first", func(t *testing.T) { liveHandoffCOW(t, true) })
+	t.Run("child-first", func(t *testing.T) { liveHandoffCOW(t, false, false) })
+	t.Run("parent-first", func(t *testing.T) { liveHandoffCOW(t, true, false) })
 }
-func liveHandoffCOW(t *testing.T, parentFirst bool) {
+func TestLiveHandoffCOWRestart(t *testing.T) {
+	t.Run("child-first", func(t *testing.T) { liveHandoffCOW(t, false, true) })
+	t.Run("parent-first", func(t *testing.T) { liveHandoffCOW(t, true, true) })
+}
+func liveHandoffCOW(t *testing.T, parentFirst, restart bool) {
 	source, target := startAutomaticDaemonPair(t, false)
 	old := addReplicaDataVolume(t, source.node, "clone-source", "hdd", 16<<20)
 	dst := addReplicaDataVolume(t, target.node, "clone-target", "hdd", 16<<20)
@@ -324,7 +328,30 @@ func liveHandoffCOW(t *testing.T, parentFirst bool) {
 		first, second = b, child
 	}
 	r := source.node.scopes
-	if err = r.move(ctx, publishedMove(t, source.node, first)); err != nil {
+	plan := publishedMove(t, source.node, first)
+	if restart {
+		if err = r.reserve(plan); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = r.call(ctx, plan.Target, peerRangeReserve, mustRangeWire(plan)); err != nil {
+			t.Fatal(err)
+		}
+		sibling, e := r.familyMember(ctx, plan, second.ID())
+		if e != nil {
+			t.Fatal(e)
+		}
+		for _, part := range []rangePlan{plan, sibling.plan} {
+			if err = r.stageTestPage(ctx, part); err != nil {
+				t.Fatal(err)
+			}
+		}
+		read()
+		target = restartDaemonTestNode(t, target)
+		awaitReplicaDestinations(t, source.node, 2)
+		awaitReplicaDestinations(t, target.node, 2)
+		read()
+	}
+	if err = retryQuotaCall(func() error { return r.move(ctx, plan) }); err != nil {
 		t.Fatal("first move", err)
 	}
 	read()
@@ -364,12 +391,15 @@ func liveHandoffCOW(t *testing.T, parentFirst bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = incoming.Put(ctx, actor, key, []byte("updated"), parallelOpts()); err != nil {
-		t.Fatal(err)
+	results := make(chan error, 2)
+	go func() { _, e := incoming.Put(ctx, actor, key, []byte("updated"), parallelOpts()); results <- e }()
+	go func() { results <- incoming.Delete(ctx, actor, deleted, parallelOpts()) }()
+	for range 2 {
+		if e := <-results; e != nil {
+			t.Fatal(e)
+		}
 	}
-	if err = incoming.Delete(ctx, actor, deleted, parallelOpts()); err != nil {
-		t.Fatal(err)
-	}
+	read()
 	check()
 	if err = r.move(ctx, p); err != nil {
 		t.Fatal(err)
@@ -400,6 +430,14 @@ func TestLiveHandoffSplitCOWCredits(t *testing.T) {
 	addReplicaDataVolume(t, target.node, "dest", "hdd", 16<<20)
 	awaitReplicaDestinations(t, source.node, 2)
 	awaitReplicaDestinations(t, target.node, 2)
+	verifyTotal := func() {
+		t.Helper()
+		n, e := child.clusterUsageMode(ctx, actor, "logical", true)
+		if e != nil || n != 16 {
+			t.Fatalf("inherited logical total %d: %v", n, e)
+		}
+	}
+	verifyTotal()
 	p, ok := publishedPressure(t, source, target, parent, key, 1<<20)
 	if !ok || p.Moving.PrefixBits == 0 || !p.contains(key) || p.contains(volume.ObjectID{0xf0}) {
 		t.Fatal("expected split", ok, p.Moving.PrefixBits)
@@ -414,7 +452,24 @@ func TestLiveHandoffSplitCOWCredits(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := source.node.scopes
-	if err := r.move(ctx, p); err != nil {
+	// Restart with an inherited object on the target but no family release yet.
+	if err = r.reserve(p); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = r.call(ctx, p.Target, peerRangeReserve, mustRangeWire(p)); err != nil {
+		t.Fatal(err)
+	}
+	m, err := r.familyMember(ctx, p, parent.ID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = r.stageTestPage(ctx, m.plan); err != nil {
+		t.Fatal(err)
+	}
+	target = restartDaemonTestNode(t, target)
+	awaitReplicaDestinations(t, source.node, 2)
+	awaitReplicaDestinations(t, target.node, 2)
+	if err := retryQuotaCall(func() error { return r.move(ctx, p) }); err != nil {
 		t.Fatal(err)
 	}
 	j := r.journal
@@ -432,6 +487,11 @@ func TestLiveHandoffSplitCOWCredits(t *testing.T) {
 			if err := r.move(ctx, m.plan); err != nil {
 				t.Fatal(err)
 			}
+			verifyTotal()
+			if err := r.move(ctx, p); err != nil {
+				t.Fatal(err)
+			}
+			verifyTotal()
 			return
 		}
 	}
