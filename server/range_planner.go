@@ -164,8 +164,7 @@ func (r *rangeManager) planNextGroup(group string, descriptions []BucketDescript
 		}
 	}
 	s.mu.RUnlock()
-	var balance capacityMove
-	var balancing bool
+	var balance []capacityMove
 	for _, d := range descriptions {
 		if group != "*" && d.Policy.PlacementGroup != group {
 			continue
@@ -185,12 +184,8 @@ func (r *rangeManager) planNextGroup(group string, descriptions []BucketDescript
 		if err != nil {
 			continue
 		}
-		destinations, capacity := r.destinations(d)
-		var total uint64
-		for _, n := range capacity {
-			total = addCapacity(total, n)
-		}
-		if total == 0 {
+		destinations, _ := r.destinations(d)
+		if len(destinations) == 0 {
 			continue
 		}
 		entries := image.bucketEntries(client.ID(b.ID()))
@@ -207,9 +202,7 @@ func (r *rangeManager) planNextGroup(group string, descriptions []BucketDescript
 			}
 			volumeDrain := r.rangeOnDraining(before, draining)
 			if !drainingNode && !volumeDrain {
-				if candidate, ok := r.planLazyCapacity(d, before, entry, destinations); ok && (!balancing || candidate.betterThan(balance)) {
-					balance, balancing = candidate, true
-				}
+				balance = r.capacityOptions(balance, d, before, entry, destinations)
 				continue
 			}
 			if plan, ok := r.planRequiredRangeMove(d, before, entry, destinations, draining, drainingNode, volumeDrain); ok {
@@ -218,15 +211,13 @@ func (r *rangeManager) planNextGroup(group string, descriptions []BucketDescript
 
 		}
 	}
-	if !balancing {
-		return rangePlan{}, false
-	}
-	return balance.plan, balancing
+	return r.chooseCapacity(balance, 0)
 }
 
 func (r *rangeManager) planRequiredRangeMove(d BucketDescription, before client.MapPatch, entry client.RangeEntry, destinations []rangeDestination, draining map[volume.ID]bool, drainingNode, volumeDrain bool) (rangePlan, bool) {
 	costOf, closeCosts := r.rangeCosts(before)
 	defer closeCosts()
+	var choices []capacityMove
 	for _, destination := range destinations {
 		if destination.node == r.node && (!volumeDrain || draining[volume.ID(destination.volume.ID)]) {
 			continue
@@ -243,7 +234,7 @@ func (r *rangeManager) planRequiredRangeMove(d BucketDescription, before client.
 			if cost <= destination.free {
 				plan, err := planRangeMove(before, moving, destination.node, volume.ID(destination.volume.ID), destination.volume.Class, cost)
 				if err == nil {
-					return plan, true
+					choices = append(choices, capacityMove{plan: plan})
 				}
 				break
 			}
@@ -268,7 +259,7 @@ func (r *rangeManager) planRequiredRangeMove(d BucketDescription, before client.
 			}
 		}
 	}
-	return rangePlan{}, false
+	return r.chooseCapacity(choices, 0)
 }
 func newVolumeID(raw string) volume.ID { id, _ := bucketID(raw); return id }
 

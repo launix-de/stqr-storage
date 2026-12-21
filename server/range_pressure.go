@@ -56,8 +56,7 @@ func (r *rangeManager) requestSpace(bucket volume.ID, object volume.ObjectID, ne
 	}
 	r.mu.Unlock()
 	hint.checked = time.Now()
-	_, ready := r.pressurePlan(hint)
-	if !ready && !r.awaitPressureStats(hint) {
+	if choices, stale := r.pressureChoices(hint); len(choices) == 0 && !stale {
 		r.mu.Lock()
 		for i, prior := range r.pressures {
 			if prior.bucket == bucket && prior.object == object {
@@ -103,14 +102,21 @@ func (r *rangeManager) signalRebuild() {
 }
 
 func (r *rangeManager) pressurePlan(hint rangePressure) (rangePlan, bool) {
+	choices, _ := r.pressureChoices(hint)
+	return r.chooseCapacity(choices, hint.needed)
+}
+
+// Foreground admission checks only local counters. Only the rebuild worker
+// submits feasible alternatives to the coordinator.
+func (r *rangeManager) pressureChoices(hint rangePressure) ([]capacityMove, bool) {
 	s := r.server
 	before, ok := s.routingPatch(hint.bucket, hint.object)
 	if !ok || len(before.Entries) != 1 || len(before.Entries[0].Locations) != 1 || before.Entries[0].Locations[0].Node != r.node {
-		return rangePlan{}, false
+		return nil, false
 	}
 	b, err := s.Bucket(hint.bucket)
 	if err != nil {
-		return rangePlan{}, false
+		return nil, false
 	}
 	destinations, _ := r.destinations(b.Describe(), true)
 	old := before.Entries[0]
@@ -122,10 +128,14 @@ func (r *rangeManager) pressurePlan(hint rangePressure) (rangePlan, bool) {
 	}
 	costOf, closeCosts := r.rangeCosts(before)
 	defer closeCosts()
+	var choices []capacityMove
+	var stale bool
 	for _, destination := range destinations {
 		if destination.node == r.node && (old.Locations[0].Volume == destination.volume.ID || failed == volume.ID(destination.volume.ID)) {
 			continue
 		}
+		// Do not return a hard 507 on a sample older than the failed write.
+		stale = stale || destination.capacity >= addCapacity(hint.needed, 64<<10) && destination.observed.Before(hint.requested)
 		if destination.free < hint.needed {
 			continue
 		}
@@ -160,36 +170,11 @@ func (r *rangeManager) pressurePlan(hint rangePressure) (rangePlan, bool) {
 		if cost <= destination.free-hint.needed {
 			plan, e := planRangeMove(before, moving, destination.node, volume.ID(destination.volume.ID), destination.volume.Class, cost)
 			if e == nil {
-				return plan, true
+				choices = append(choices, capacityMove{plan: plan})
 			}
 		}
 	}
-	return rangePlan{}, false
-}
-
-// A stale low-free snapshot must not manufacture a hard 507 immediately
-// after cleanup freed the peer. Wait for a fresh capacity observation, not a
-// failure timeout; if all eligible fresh views still cannot fit it, reject.
-func (r *rangeManager) awaitPressureStats(hint rangePressure) bool {
-	before, known := r.server.routingPatch(hint.bucket, hint.object)
-	if !known || len(before.Entries[0].Locations) != 1 {
-		return false
-	}
-	b, err := r.server.Bucket(hint.bucket)
-	if err != nil {
-		return false
-	}
-	destinations, _ := r.destinations(b.Describe(), true)
-	old := before.Entries[0]
-	for _, destination := range destinations {
-		if destination.node == r.node && (old.Locations[0].Volume == destination.volume.ID || hint.failed == volume.ID(destination.volume.ID)) {
-			continue
-		}
-		if destination.capacity >= addCapacity(hint.needed, 64<<10) && destination.observed.Before(hint.requested) {
-			return true
-		}
-	}
-	return false
+	return choices, stale
 }
 func (r *rangeManager) nextPressureGroup(group string) (rangePlan, bool) {
 	r.mu.Lock()

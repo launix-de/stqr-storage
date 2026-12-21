@@ -163,11 +163,7 @@ type capacityMove struct {
 	relief uint64 // progress toward the actual reserve, not merely copied bytes
 }
 
-func (a capacityMove) betterThan(b capacityMove) bool {
-	return a.relief > b.relief || a.relief == b.relief && a.plan.Physical < b.plan.Physical
-}
-
-func (r *rangeManager) planLazyCapacity(d BucketDescription, before client.MapPatch, entry client.RangeEntry, destinations []rangeDestination) (capacityMove, bool) {
+func (r *rangeManager) capacityOptions(out []capacityMove, d BucketDescription, before client.MapPatch, entry client.RangeEntry, destinations []rangeDestination) []capacityMove {
 	// Every source volume must be individually healthy. An idle new node does not
 	// justify draining a healthy old one; a hot pinned disk is not hidden by the
 	// free space of other local disks.
@@ -188,12 +184,11 @@ func (r *rangeManager) planLazyCapacity(d BucketDescription, before client.MapPa
 		}
 	}
 	if need == 0 {
-		return capacityMove{}, false
+		return out
 	}
 	costOf, closeCosts := r.rangeCosts(before)
 	defer closeCosts()
-	var best capacityMove
-	known := false
+
 	for _, destination := range destinations {
 		if destination.node == r.node && destination.volume.ID == client.ID(hot) {
 			continue
@@ -246,11 +241,17 @@ func (r *rangeManager) planLazyCapacity(d BucketDescription, before client.MapPa
 		}
 		plan, e := planRangeMove(before, moving, destination.node, volume.ID(destination.volume.ID), destination.volume.Class, cost)
 		candidate := capacityMove{plan: plan, relief: min(need, released)}
-		if e == nil && (!known || candidate.betterThan(best)) {
-			best, known = candidate, true
+		if e == nil {
+			// Only the most useful relief needs to enter this split decision.
+			if len(out) > 0 && (candidate.relief > out[0].relief || candidate.relief == out[0].relief && cost < out[0].plan.Physical) {
+				out = out[:0]
+			}
+			if len(out) == 0 || candidate.relief == out[0].relief && cost == out[0].plan.Physical && before.Bucket == out[0].plan.Before.Bucket && entry.Start == out[0].plan.Before.Entries[0].Start {
+				out = append(out, candidate)
+			}
 		}
 	}
-	return best, known
+	return out
 }
 
 // Caller holds r.mu. Retain current/desired policy pools only, independently of

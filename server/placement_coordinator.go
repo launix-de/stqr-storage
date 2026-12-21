@@ -118,7 +118,10 @@ func (r *rangeManager) placementPeer(actor client.ID, body []byte) ([]byte, erro
 		r.resumePG(desc.Policy.PlacementGroup)
 		return nil, nil
 	}
-	if action > 2 {
+	if action == 3 {
+		return r.solveCapacity(actor, &d)
+	}
+	if action > 3 {
 		return nil, client.ErrProtocol
 	}
 	if action == 1 {
@@ -320,4 +323,88 @@ func (r *rangeManager) solveGroup(group string, ds []BucketDescription, fresh ..
 		return nil, errControlConflict
 	}
 	return result, nil
+}
+
+// A split has no existing row in NEXT. Only the owner can measure its
+// prospective children. Send one compact set of alternatives to the same PG
+// coordinator; the owner retains the exact plan and checks admission on move.
+func (r *rangeManager) chooseCapacity(choices []capacityMove, needed uint64) (rangePlan, bool) {
+	if len(choices) == 0 {
+		return rangePlan{}, false
+	}
+	first := choices[0].plan
+	b, err := r.server.Bucket(volume.ID(first.Before.Bucket))
+	if err != nil {
+		return rangePlan{}, false
+	}
+	members, err := r.placementMembers(b.storageDescription())
+	if err != nil {
+		return rangePlan{}, false
+	}
+	e := r.placementRequest(3)
+	e.V(needed)
+	parent := first.Before.Entries[0]
+	putShape(&e, placementShape{bucket: first.Before.Bucket, start: parent.Start, bits: parent.PrefixBits})
+	e.V(parent.OwnerEpoch)
+	for _, choice := range choices {
+		e.ID(client.ID(choice.plan.Volume))
+		e.V(choice.plan.Physical)
+	}
+	ctx, cancel := context.WithTimeout(r.server.ctx, 5*time.Second)
+	defer cancel()
+	raw, err := (peerControlParticipants{runtime: r.server.control}).call(ctx, members[0], peerPGPlacement, e.B)
+	d := client.Decoder{B: raw}
+	selected := d.V()
+	if err != nil || d.Done() != nil || selected >= uint64(len(choices)) {
+		return rangePlan{}, false
+	}
+	return choices[selected].plan, true
+}
+
+func (r *rangeManager) solveCapacity(actor client.ID, d *client.Decoder) ([]byte, error) {
+	needed := d.V()
+	x := getShape(d)
+	epoch := d.V()
+	row, ok := r.server.placement.Load().lookup(x.bucket, x.start)
+	if d.Err != nil || !ok || row.OwnerEpoch != epoch || len(row.Locations) != 1 || row.Locations[0].Node != actor || x.bits != row.PrefixBits || row.Start != x.start {
+		return nil, errControlConflict
+	}
+	b, err := r.server.Bucket(volume.ID(x.bucket))
+	if err != nil {
+		return nil, err
+	}
+	desc := b.storageDescription()
+	members, err := r.placementMembers(desc)
+	if err != nil || members[0] != r.node {
+		return nil, ErrBucketForbidden
+	}
+	pool := make(map[client.ID]rangeDestination)
+	available, _ := r.destinations(desc, true)
+	for _, v := range available {
+		pool[v.volume.ID] = v
+	}
+	var resources []placementResource
+	var options []placementOption
+	var indices []int
+	for i := 0; len(d.B) > 0 && d.Err == nil; i++ {
+		id, cost := d.ID(), d.V()
+		v, ok := pool[id]
+		if !ok || cost > v.free || needed > v.free-cost {
+			continue
+		}
+		delete(pool, id)
+		indices = append(indices, i)
+		options = append(options, placementOption{Volume: len(resources), Move: cost, Allocate: needed + cost})
+		resources = append(resources, placementResource{Node: v.node, Free: v.free, Capacity: v.capacity})
+	}
+	if d.Done() != nil || len(options) == 0 {
+		return nil, client.ErrProtocol
+	}
+	s := solvePlacement([]placementDemand{{Copies: 1}}, resources, options, nil)
+	if len(s.Assignments[0]) == 0 {
+		return nil, volume.ErrFull
+	}
+	var e client.Encoder
+	e.V(uint64(indices[s.Assignments[0][0]]))
+	return e.B, nil
 }
