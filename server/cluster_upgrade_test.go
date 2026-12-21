@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/launix-de/stqr-storage/client"
+	"github.com/launix-de/stqr-storage/volume"
 )
 
 // The previous deployed build already had discovery and local catalogs, but no
@@ -56,17 +57,23 @@ func TestDaemonUpgradeFromDiscoveryOnlyCluster(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
 	admin := source.node.cfg.Auth.BootstrapAdmin
-	c, err := client.Dial(ctx, source.node.cfg.Node.Advertise, admin.Username, admin.Password, client.BucketID(draft.ID()), "fs")
+	// A discovery-only node has no placement map. Seed the on-disk
+	// record as the legacy writer would before starting the new daemon.
+	store := source.node.volumes[local.VolumeID].store
+	h, err := store.Open(true)
 	if err != nil {
 		t.Fatal(err)
 	}
 	oid := client.ObjectID{42}
 	data := bytes.Repeat([]byte("existing acknowledged data"), 200)
-	before, err := c.Put(ctx, oid, data, client.PutOptions{})
+	before, err := h.Put(volume.Key{Bucket: draft.ID(), Object: volume.ObjectID(oid)}, data, volume.Options{})
+	h.Close()
 	if err != nil {
 		t.Fatal(err)
 	}
-	c.Close()
+	if err := store.Sync(); err != nil {
+		t.Fatal(err)
+	}
 	config := copyConfig(source.node.cfg)
 	config.Node.ID = newID()
 	config.Node.DataDir = "."
@@ -96,7 +103,7 @@ func TestDaemonUpgradeFromDiscoveryOnlyCluster(t *testing.T) {
 	if source.node.volumes[local.VolumeID] == nil || target.node.volumes[local.VolumeID] != nil {
 		t.Fatal("upgrade changed local volume ownership")
 	}
-	c, err = client.Dial(ctx, target.node.cfg.Node.Advertise, admin.Username, admin.Password, client.BucketID(draft.ID()), "fs")
+	c, err := client.Dial(ctx, target.node.cfg.Node.Advertise, admin.Username, admin.Password, client.BucketID(draft.ID()), "fs")
 	if err != nil {
 		t.Fatal(err)
 	}

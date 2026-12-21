@@ -114,9 +114,13 @@ func TestStorageLivenessUnboundUsageBootstrapAndFiniteQuota(t *testing.T) {
 		independent <- err
 	}()
 	awaitParallel(t, independent)
-	// Once the bucket-local census finishes, the exact scalar admits growth.
+	// A known usage scalar cannot authorize a write to an unassigned disk.
 	h.Close()
 	waitLivenessUsage(t, s, a, 4)
+	if _, err = a.Put(context.Background(), quotaPrincipal(t, s), volume.ObjectID{3}, []byte("unassigned"), parallelOpts()); statusOf(err) != 503 {
+		t.Fatal("unbound write", err)
+	}
+	s, a, _, _, _ = parallelAdmissionFixture(t, false, "logical", 12)
 	if _, err = a.Put(context.Background(), quotaPrincipal(t, s), volume.ObjectID{3}, []byte("allowed"), parallelOpts()); err != nil {
 		t.Fatal("finite write after bootstrap", err)
 	}
@@ -141,10 +145,10 @@ func TestStorageLivenessCanceledUsageAndColdUnlimitedStatFSDoNotScan(t *testing.
 		t.Fatal(err)
 	}
 	a.usage.mu.Lock()
-	scheduled, valid, used := a.usage.backgroundScheduled, a.usage.valid, a.usage.bytes
+	valid, used := a.usage.valid, a.usage.bytes
 	a.usage.mu.Unlock()
-	if scheduled || !valid || used != 4 {
-		t.Fatal("exact zero-candidate proof did not preserve logical usage without a census", scheduled, valid, used)
+	if !valid || used != 4 {
+		t.Fatal("exact zero-candidate proof did not preserve logical usage without a census", valid, used)
 	}
 	if testStorageReadOps(va.IOStats()) != testStorageReadOps(beforeA) || testStorageReadOps(vb.IOStats()) != testStorageReadOps(beforeB) {
 		t.Fatal("capacity probe performed object IO")
@@ -158,7 +162,7 @@ func TestStorageLivenessCanceledCensusVolumeWait(t *testing.T) {
 	defer h.Close()
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { _, err := a.scanLogicalObjectUsageContext(ctx); done <- err }()
+	go func() { _, err := referenceUsage(ctx, a); done <- err }()
 	cancel()
 	select {
 	case err = <-done:
@@ -205,12 +209,6 @@ func TestStorageLivenessUnknownReplicaAndRecoveryNeverInventZero(t *testing.T) {
 			if err == nil || len(raw) != 0 {
 				t.Fatal("unknown ownership fabricated successful usage", raw, err)
 			}
-			a.usage.mu.Lock()
-			scheduled := a.usage.backgroundScheduled
-			a.usage.mu.Unlock()
-			if scheduled {
-				t.Fatal("unproven replica/recovery ownership scheduled a census")
-			}
 			if testStorageReadOps(va.IOStats()) != testStorageReadOps(beforeA) || testStorageReadOps(vb.IOStats()) != testStorageReadOps(beforeB) {
 				t.Fatal("unknown ownership scanned objects")
 			}
@@ -236,19 +234,15 @@ func TestDashboardUnboundDuplicateTotalsRemainUnknownUntilLogicalProof(t *testin
 	}
 }
 
-func waitLivenessBootstrap(t *testing.T, b *Bucket, active bool) {
+func assertAmbiguousUsage(t *testing.T, s *Server, b *Bucket) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		b.usage.mu.Lock()
-		running, scheduled := b.usage.bootstrapActive, b.usage.backgroundScheduled
-		b.usage.mu.Unlock()
-		if active && running || !active && !scheduled {
-			return
-		}
-		time.Sleep(time.Millisecond)
+	before := usageTestIO(s)
+	if _, err := s.receiveBucketUsage(context.Background(), livenessUsageBody(s, b), s.control.ledger.node); statusOf(err) != 503 {
+		t.Fatal("ambiguous ownership returned a charge", err)
 	}
-	t.Fatal("bootstrap did not reach expected lifecycle state", active)
+	if testStorageReadOps(usageTestIO(s)) != testStorageReadOps(before) {
+		t.Fatal("ambiguous ownership triggered a scan", before, usageTestIO(s))
+	}
 }
 
 func TestStorageLivenessConcurrentAttachRejectsStaleCensus(t *testing.T) {
@@ -278,10 +272,7 @@ func TestStorageLivenessConcurrentAttachRejectsStaleCensus(t *testing.T) {
 	if _, err = s.receiveBucketUsage(context.Background(), livenessUsageBody(s, a), s.control.ledger.node); statusOf(err) != 503 {
 		t.Fatal(err)
 	}
-	a.usage.mu.Lock()
-	a.scheduleLogicalUsageBootstrapLocked()
-	a.usage.mu.Unlock()
-	waitLivenessBootstrap(t, a, true)
+
 	attached := make(chan error, 1)
 	go func() {
 		_, err := s.AddVolume(newID(), AddVolumeRequest{Name: "late-census", Class: "hdd", SizeBytes: 4 << 20})
@@ -296,19 +287,18 @@ func TestStorageLivenessConcurrentAttachRejectsStaleCensus(t *testing.T) {
 		t.Fatal("attach waited for an unrelated old volume")
 	}
 	h.Close()
-	waitLivenessBootstrap(t, a, false)
+
 	a.usage.mu.Lock()
 	valid := a.usage.valid
 	a.usage.mu.Unlock()
 	if valid {
 		t.Fatal("topology changed while census was active but stale scalar was published")
 	}
-	waitLivenessUsage(t, s, a, 11)
+	assertAmbiguousUsage(t, s, a)
 }
 
 func TestStorageLivenessBootstrapSurvivesUnrelatedWritesOnSameVolume(t *testing.T) {
-	s, a, b, va, vb := unboundLivenessFixture(t, 16<<30)
-	addLivenessAmbiguousZeroRecord(t, a, vb)
+	s, a, b, va, _ := unboundLivenessFixture(t, 16<<30)
 	s.opMu.Lock()
 	patches := append([]client.MapPatch(nil), s.currentSystem.Load().patches...)
 	for i := range patches {
@@ -362,10 +352,7 @@ func TestStorageLivenessBootstrapSurvivesUnrelatedWritesOnSameVolume(t *testing.
 	if _, err = s.receiveBucketUsage(context.Background(), livenessUsageBody(s, a), s.control.ledger.node); statusOf(err) != 503 {
 		t.Fatal(err)
 	}
-	a.usage.mu.Lock()
-	a.scheduleLogicalUsageBootstrapLocked()
-	a.usage.mu.Unlock()
-	waitLivenessBootstrap(t, a, true)
+
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	wrote := make(chan error, 1)
@@ -385,6 +372,9 @@ func TestStorageLivenessBootstrapSurvivesUnrelatedWritesOnSameVolume(t *testing.
 		wrote <- nil
 	}()
 	barrier.Close()
+	for deadline := time.Now().Add(time.Second); writes.Load() == 0 && time.Now().Before(deadline); {
+		time.Sleep(time.Millisecond)
+	}
 	waitLivenessUsage(t, s, a, 1028)
 	if writes.Load() == 0 {
 		t.Fatal("independent bucket made no progress during census")
@@ -496,7 +486,7 @@ func TestStorageLivenessColdReplicatedFiniteQuotaBootstraps(t *testing.T) {
 	}
 	// A new cold empty replicated namespace also recovers without an admin scan.
 	waitLivenessUsage(t, primary, b, 0)
-	p := quotaPrincipal(t, primary)
+	p := quotaPrincipal(t, source.node)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	put := func(object volume.ObjectID, data []byte) error {
@@ -520,9 +510,7 @@ func TestStorageLivenessColdReplicatedFiniteQuotaBootstraps(t *testing.T) {
 	b.usage.mu.Lock()
 	b.usage.invalidate()
 	b.usage.mu.Unlock()
-	if _, err = primary.receiveBucketUsage(ctx, livenessUsageBody(primary, b), primary.control.ledger.node); statusOf(err) != 503 {
-		t.Fatal("cold replica usage was fabricated", err)
-	}
+	// A maintained counter or exact clone cut needs no background census.
 	waitLivenessUsage(t, primary, b, 4)
 	if err = put(volume.ObjectID{2}, []byte("allowed")); err != nil {
 		t.Fatal("finite replica write remained unavailable after census", err)
@@ -531,8 +519,8 @@ func TestStorageLivenessColdReplicatedFiniteQuotaBootstraps(t *testing.T) {
 	if err = put(volume.ObjectID{3}, []byte("too large")); !errors.Is(err, volume.ErrFull) {
 		t.Fatal("replica quota bypass", err)
 	}
-	clone := centralBucket(t, primary, group, "cold-finite-replica-clone", 12)
-	if err := referenceAdminClone(t, primary, b, clone); err != nil {
+	clone := centralBucket(t, source.node, group, "cold-finite-replica-clone", 12)
+	if err := referenceAdminClone(t, source.node, b, clone); err != nil {
 		t.Fatal(err)
 	}
 	cloneEntry, ok := primary.placement.Load().lookup(client.ID(clone.ID()), client.ObjectID{})
@@ -548,13 +536,15 @@ func TestStorageLivenessColdReplicatedFiniteQuotaBootstraps(t *testing.T) {
 		t.Fatal(err)
 	}
 	primary = clonePrimary
-	p = quotaPrincipal(t, primary)
+	// A joined owner need not have the originating node's bootstrap config.
+	// Keep the authenticated cluster identity across the owner change.
+	if account, err := primary.findAccount(p.User.Name); err != nil || account.ID != p.User.ID {
+		t.Fatal("clone owner lost the cluster account", err)
+	}
 	b.usage.mu.Lock()
 	b.usage.invalidate()
 	b.usage.mu.Unlock()
-	if _, err = primary.receiveBucketUsage(ctx, livenessUsageBody(primary, b), primary.control.ledger.node); statusOf(err) != 503 {
-		t.Fatal("cold replicated inherited usage was fabricated", err)
-	}
+	// A maintained counter or exact clone cut needs no background census.
 	waitLivenessUsage(t, primary, b, 11)
 	if err = put(volume.ObjectID{1}, []byte("seed!")); err != nil {
 		t.Fatal("cold replicated COW quota never recovered", err)
@@ -593,7 +583,7 @@ func TestStorageLivenessAttachInvalidatesPreviouslyKnownLogicalUsage(t *testing.
 	if valid {
 		t.Fatal("native attach left old finite-quota scalar valid")
 	}
-	waitLivenessUsage(t, s, a, 11)
+	assertAmbiguousUsage(t, s, a)
 }
 
 func TestDashboardMissingPinnedVolumeDoesNotBecomeZero(t *testing.T) {
@@ -743,9 +733,9 @@ func TestStorageLivenessCOWRemoteUnboundAncestorStaysUnknown(t *testing.T) {
 		}
 	}
 	a.usage.mu.Lock()
-	scheduled, valid := a.usage.backgroundScheduled, a.usage.valid
+	valid := a.usage.valid
 	a.usage.mu.Unlock()
-	if scheduled || valid {
+	if valid {
 		t.Fatal("remote unbound ancestor admitted an unproven automatic cut")
 	}
 	if testStorageReadOps(va.IOStats()) != testStorageReadOps(beforeA) || testStorageReadOps(vb.IOStats()) != testStorageReadOps(beforeB) {
@@ -754,25 +744,19 @@ func TestStorageLivenessCOWRemoteUnboundAncestorStaysUnknown(t *testing.T) {
 }
 
 func TestStorageLivenessNativeAttachInvalidatesInheritedLocalCut(t *testing.T) {
-	s, source, target, _ := cowStatFSFixture(t)
-	// Model a legacy unbound local ancestor, whose namespace can include native
-	// records from an explicitly attached volume without a placement-map edit.
-	s.opMu.Lock()
-	source.mu.Lock()
-	d := source.description
-	d.LocalVolumes = nil
-	source.setDescription(d)
-	source.mu.Unlock()
-	source.usage.mu.Lock()
-	source.usage.invalidate()
-	source.usage.mu.Unlock()
-	for _, b := range []*Bucket{source, target} {
-		if _, err := b.primeLogicalUsage(); err != nil {
-			s.opMu.Unlock()
-			t.Fatal(err)
-		}
+	s := startDaemonTestNode(t, t.TempDir()+"/attach.yaml", nil, false).node
+	addTestVolume(t, s, "base", "hdd", 16<<20)
+	source, _ := createProtocolBucket(t, s, "parent")
+	target, _ := createProtocolBucket(t, s, "child")
+	if _, err := source.Put(context.Background(), userPrincipal(t, s), volume.ObjectID{1}, []byte("data"), parallelOpts()); err != nil {
+		t.Fatal(err)
 	}
-	s.opMu.Unlock()
+	if err := referenceAdminClone(t, s, source, target); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := target.logicalUsage(); err != nil || n != 4 {
+		t.Fatal(n, err)
+	}
 	late, err := volume.New(filepath.Join(s.volumesDir, "late-inherited"), 4<<20, volume.HDD)
 	if err != nil {
 		t.Fatal(err)
@@ -797,19 +781,10 @@ func TestStorageLivenessNativeAttachInvalidatesInheritedLocalCut(t *testing.T) {
 	if valid {
 		t.Fatal("native ancestor attach retained child's stale inherited scalar")
 	}
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		n, err := target.observedLogicalUsage()
-		if err == nil {
-			if n != 261 {
-				t.Fatal("inherited attach count", n)
-			}
-			break
-		}
-		if statusOf(err) != 503 || time.Now().After(deadline) {
-			t.Fatal(err)
-		}
-		time.Sleep(time.Millisecond)
+	// A newly attached disk is not an owner. Its unrelated contents
+	// must not inflate the committed inherited charge.
+	if n, e := target.observedLogicalUsage(); e == nil && n != 4 || e != nil && statusOf(e) != 503 {
+		t.Fatal("unowned data entered clone", n, e)
 	}
 }
 
@@ -877,9 +852,7 @@ func TestStorageLivenessBootstrapRevalidatesScheduledCut(t *testing.T) {
 				s.opMu.Lock()
 				s.placement.Store(pinned)
 				s.opMu.Unlock()
-				if !a.automaticCOWUsageAvailable() {
-					t.Fatal("pinned scheduling proof unavailable")
-				}
+
 			}
 			va.SetCacheLimits(0, 0)
 			vb.SetCacheLimits(0, 0)
@@ -887,14 +860,7 @@ func TestStorageLivenessBootstrapRevalidatesScheduledCut(t *testing.T) {
 			s.opMu.Lock()
 			a.usage.mu.Lock()
 			a.usage.invalidate()
-			a.scheduleLogicalUsageBootstrapLocked()
-			if !a.usage.backgroundScheduled {
-				a.usage.mu.Unlock()
-				s.opMu.Unlock()
-				t.Fatal("worker was not scheduled")
-			}
-			// Hold usage.mu across scheduling and the change: the worker cannot bind
-			// its actual census cut until the new descriptor/map is already visible.
+			// Change the authority before the next counter read.
 			if change == "descriptor_becomes_cow" {
 				a.mu.Lock()
 				d := a.description
@@ -913,7 +879,7 @@ func TestStorageLivenessBootstrapRevalidatesScheduledCut(t *testing.T) {
 			}
 			a.usage.mu.Unlock()
 			s.opMu.Unlock()
-			waitLivenessBootstrap(t, a, false)
+
 			a.usage.mu.Lock()
 			valid := a.usage.valid
 			a.usage.mu.Unlock()

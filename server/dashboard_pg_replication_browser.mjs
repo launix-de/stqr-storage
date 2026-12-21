@@ -10,9 +10,12 @@ try{
  await page.locator('[data-view="groups"]').click();await page.locator('#pg-add').click();await page.locator('#pg-name').fill('Replicated DB');
  const copies=page.locator('#pg-replicas'),placement=page.locator('#pg-placement');
  assert.equal(await copies.isEditable(),true);await copies.fill('2');
- async function save(){await page.locator('#pg-submit').click();await page.locator('#pg-dialog').waitFor({state:'hidden'})}
+ async function save(){await page.locator('#pg-submit').click();await page.waitForFunction(()=>!document.getElementById('pg-dialog').open||document.getElementById('pg-edit-error').textContent);assert.equal(await page.locator('#pg-edit-error').textContent(),'')}
  async function edit(){await page.locator('#pg-rows tr').filter({hasText:'Replicated DB'}).locator('[data-edit-pg]').click()}
  await save();await edit();assert.equal(await copies.inputValue(),'2');
+ await copies.fill('3');await page.locator('#pg-submit').click();
+ await page.locator('#pg-edit-error').filter({hasText:'eigene geeignete Node'}).waitFor();
+ await page.locator('#pg-cancel').click();await edit();assert.equal(await copies.inputValue(),'2');
  // Changing another setting must retain the saved replica count.
  await page.locator('#pg-domain').selectOption('node');await save();await edit();assert.equal(await copies.inputValue(),'2');
  assert.equal(await page.locator('#pg-domain').inputValue(),'node');

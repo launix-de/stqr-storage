@@ -29,7 +29,7 @@ func (h *Handle) PrepareReplicaPut(record RequestRecord, operation uint8, source
 	opts.RequestID = record.ID
 	opts.ExpectedLength, opts.Compare = nil, nil
 	opts.CompareOffset, opts.CreateOnly, opts.WholeObject = 0, false, false
-	opts.prepare, opts.Accepted = &binding, false
+	opts.prepare = &binding
 	opts.replicaPut = &replicaPut{record, operation}
 	err := h.restoreWithImport(record.Key, record.Result.Info, source, opts)
 	return record.Result, err

@@ -3,8 +3,10 @@ package server
 
 import (
 	"context"
+	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
 	"runtime"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -13,7 +15,8 @@ import (
 // finishes atomically; lower-priority work must not wait while holding its locks.
 type ioPriorities struct {
 	users, rebuilds atomic.Int64
-	metadataWaitNS  atomic.Int64
+	loadMu          sync.Mutex
+	queues          map[loadSource]*loadWindow
 	transfers       transferLimits
 }
 
@@ -55,23 +58,88 @@ func (s *Server) beginRebuildIO(ctx context.Context) (func(), error) {
 	return func() { s.ioPriority.rebuilds.Add(-1) }, nil
 }
 
-// Count local running/queued storage work, not time waiting on a remote peer.
-// A dependency on a rebuild must not itself prevent that rebuild from running.
-func (s *Server) lockUserObjectIO()   { s.ioPriority.users.Add(1) }
-func (s *Server) unlockUserObjectIO() { s.ioPriority.users.Add(-1) }
-
-// Compatibility counters only. Safety comes from explicit objectAdmission and
-// the shared native guard, never a node-wide storage mutex.
-func (s *Server) lockParallelUserObjectIO()   { s.lockUserObjectIO() }
-func (s *Server) unlockParallelUserObjectIO() { s.unlockUserObjectIO() }
-
 // Queued foreground metadata work retains priority without holding node
 // admission or routing guards while the native lock is unavailable.
-func (s *Server) waitUserMetadata(ctx context.Context, v *volume.Volume) (*volume.Handle, error) {
+func (s *Server) waitUserMetadata(ctx context.Context, v *volume.Volume, bucket volume.ID) (*volume.Handle, error) {
 	s.ioPriority.users.Add(1)
 	defer s.ioPriority.users.Add(-1)
 	start := time.Now()
 	h, err := openUsageReadContext(ctx, v)
-	s.ioPriority.metadataWaitNS.Add(int64(time.Since(start)))
+	s.ioPriority.recordDelay(bucket, loadStorage, time.Since(start))
 	return h, err
+}
+
+const (
+	loadStorage uint8 = 1 << iota
+	loadNetwork
+	loadQuiet
+)
+
+type loadSource struct {
+	bucket volume.ID
+	kind   uint8
+}
+
+// Only queues with actual contention own a frame. Idle buckets cost no sampling.
+func (p *ioPriorities) recordDelay(bucket volume.ID, kind uint8, delay time.Duration) {
+	p.loadMu.Lock()
+	defer p.loadMu.Unlock()
+	if p.queues == nil {
+		p.queues = make(map[loadSource]*loadWindow)
+	}
+	k := loadSource{bucket, kind}
+	if p.queues[k] == nil {
+		p.queues[k] = &loadWindow{}
+	}
+	p.queues[k].delay += delay
+}
+
+// Crossing the upper threshold must persist for one dwell. Releasing a
+// read copy needs twice that period below half saturation.
+func (w *loadWindow) replicaLoad(now time.Time, delay time.Duration, kind uint8) uint8 {
+	elapsed := now.Sub(w.queueSample)
+	if w.observeQueueDelay(now, delay) && !w.overloaded {
+		w.overloaded = true
+		return kind
+	}
+	if !w.overloaded || elapsed < dashboardRateInterval || elapsed > 2*dashboardRateInterval || delay >= elapsed/2 {
+		w.coolSince = time.Time{}
+	} else {
+		if w.coolSince.IsZero() {
+			w.coolSince = now.Add(-elapsed)
+		}
+		if now.Sub(w.coolSince) >= 2*placementBalanceDwell {
+			w.overloaded = false
+			w.coolSince = time.Time{}
+			return loadQuiet
+		}
+	}
+	return 0
+}
+func (s *Server) sampleLoad(now time.Time) {
+	p := &s.ioPriority
+	p.loadMu.Lock()
+	var events []loadSource
+	for k, w := range p.queues {
+		if w.delay == 0 && !w.overloaded {
+			delete(p.queues, k)
+			continue
+		}
+		delay := w.delay
+		w.delay = 0
+		// A single socket cannot spend more than a frame writing. Count it
+		// as saturated at 90% occupancy with additional replies queued.
+		if k.kind == loadNetwork {
+			delay += delay / 9
+		}
+		if kind := w.replicaLoad(now, delay, k.kind); kind != 0 {
+			events = append(events, loadSource{k.bucket, kind})
+		}
+	}
+	p.loadMu.Unlock()
+	for _, k := range events {
+		if b, err := s.Bucket(k.bucket); err == nil {
+			s.scopes.requestLoad(b.storageDescription().Policy.PlacementGroup, k.kind, client.ID(k.bucket))
+		}
+	}
 }

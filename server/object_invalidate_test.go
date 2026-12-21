@@ -86,3 +86,35 @@ func TestObjectInvalidateWholeAndRange(t *testing.T) {
 		})
 	}
 }
+
+func TestWriteWithoutCacheAcknowledgement(t *testing.T) {
+	s, _, writer, ctx := subscriptionClients(t)
+	b, err := s.BucketByName("subscribed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := client.ObjectID{31}
+	if _, err = writer.Put(ctx, id, []byte("original"), client.PutOptions{RequestID: client.NewRequestID()}); err != nil {
+		t.Fatal(err)
+	}
+	c := connectionTestRaw(t, s, b)
+	request := connectionTestMessage(client.ObjectInvalidate, client.Request)
+	enc := connectionTestRef(b, id)
+	enc.ID(client.NewRequestID())
+	enc.Bool(false)
+	enc.U64(0)
+	enc.U64(0)
+	enc.Bool(false)
+	request.Body = enc.B
+	connectionTestSend(t, c, request)
+	reply := connectionTestRead(t, c)
+	if reply.ID != request.ID || connectionTestStatus(reply.Body) != 200 {
+		t.Fatal("invalidate", reply)
+	}
+	// Never send SubscriptionAck or even read the queued invalidation.
+	deadline, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	if _, err = writer.Put(deadline, id, []byte("changed"), client.PutOptions{RequestID: client.NewRequestID()}); err != nil {
+		t.Fatal(err)
+	}
+}

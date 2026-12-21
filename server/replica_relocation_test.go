@@ -4,7 +4,7 @@ package server
 import (
 	"bytes"
 	"context"
-	"path/filepath"
+
 	"testing"
 	"time"
 
@@ -39,10 +39,7 @@ func awaitReplicaPlan(t *testing.T, s *Server, bucket volume.ID) rangePlan {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if p, ok := s.scopes.planReplicaRelocation(b.Describe()); ok {
-			return p
-		}
-		if p, ok := s.scopes.planReplicaRemove(b.Describe()); ok {
+		if p, ok := s.scopes.fixturePlacementStep(b.Describe()); ok {
 			return p
 		}
 		if time.Now().After(deadline) {
@@ -50,18 +47,6 @@ func awaitReplicaPlan(t *testing.T, s *Server, bucket volume.ID) rangePlan {
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
-}
-
-func addReplicaDataVolume(t *testing.T, s *Server, name, class string, size int64) *volume.Volume {
-	t.Helper()
-	op := addTestVolume(t, s, name, class, size)
-	s.mu.RLock()
-	managed := s.volumes[op.VolumeID]
-	s.mu.RUnlock()
-	if managed == nil {
-		t.Fatal("new volume missing")
-	}
-	return managed.store
 }
 
 func whitelistReplicaMask(s *Server, v *volume.Volume) PlacementNode {
@@ -96,13 +81,23 @@ func TestDaemonReplicaVolumeRelocationPreservesDataAndReceipts(t *testing.T) {
 			if status != 201 {
 				t.Fatalf("physical replicated bucket: %d %v", status, reply)
 			}
+			adminNode := source.node
+			row, ok := source.node.placement.Load().lookup(idBucket, client.ObjectID{})
+			if !ok {
+				t.Fatal("missing initial placement")
+			}
+			if row.Locations[0].Node != source.node.scopes.node {
+				source, target = target, source
+				oldSource, oldTarget = oldTarget, oldSource
+				newSource, newTarget = newTarget, newSource
+			}
 			b, err := source.node.Bucket(volume.ID(idBucket))
 			if err != nil {
 				t.Fatal(err)
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
-			actor := userPrincipal(t, source.node)
+			actor := userPrincipal(t, adminNode)
 			id := volume.ObjectID{4}
 			request := volume.Options{RequestID: volume.ID(client.NewRequestID())}
 			original := retryReplicaMutation(t, ctx, func() (volume.Result, error) { return b.Append(ctx, actor, id, []byte("before"), request) })
@@ -112,12 +107,64 @@ func TestDaemonReplicaVolumeRelocationPreservesDataAndReceipts(t *testing.T) {
 			if err = b.Delete(ctx, actor, volume.ObjectID{5}, volume.Options{RequestID: volume.ID(client.NewRequestID())}); err != nil {
 				t.Fatal(err)
 			}
+			for k := byte(6); k < 41; k++ {
+				if _, err = b.Put(ctx, actor, volume.ObjectID{k}, []byte("fill"), parallelOpts()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			admin := adminNode.cfg.Auth.BootstrapAdmin
+			wire, err := client.Dial(ctx, source.node.cfg.Node.Advertise, admin.Username, admin.Password, idBucket, "fs")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer wire.Close()
 			storage.StorageStrategy = tc.after
-			centralPGRequest(t, source.node, group, 1, PlacementMask{NodeSelection: "list", Storage: &storage, Nodes: []PlacementNode{whitelistReplicaMask(source.node, newSource), whitelistReplicaMask(target.node, newTarget)}})
+			centralPGRequest(t, adminNode, group, 1, PlacementMask{NodeSelection: "list", Storage: &storage, Nodes: []PlacementNode{whitelistReplicaMask(source.node, newSource), whitelistReplicaMask(target.node, newTarget)}})
 			for i := 0; i < 2; i++ {
 				p := awaitReplicaPlan(t, source.node, b.ID())
 				if !p.ReplicaRelocate {
 					t.Fatalf("expected volume relocation: %+v", p)
+				}
+				r := source.node.scopes
+				if err = r.reserve(p); err != nil {
+					t.Fatal(err)
+				}
+				if _, err = r.call(ctx, p.Target, peerRangeReserve, mustRangeWire(p)); err != nil {
+					t.Fatal(err)
+				}
+				r.mu.Lock()
+				tx := r.txns[p.id()]
+				r.mu.Unlock()
+				// Leave another page deliberately unstaged until APPEND has replied.
+				store := r.sourceVolumes(p)[0]
+				if tc.before == "hdd" && tc.after == "hdd" && i == 0 {
+					dest := target.node.scopes
+					if p.Target == r.node {
+						dest = r
+					}
+					checkRangeRecoveryCost(t, ctx, p, r, dest, store)
+				}
+				if err = r.sendReceipts(ctx, p, store, nil); err != nil {
+					t.Fatal(err)
+				}
+				rows, err := p.inventoryPage(store, nil)
+				if err != nil || len(rows) != 32 {
+					t.Fatal("missing second page", err, len(rows))
+				}
+				if err = r.transferPage(ctx, p, tx, store, rows, &keyCut{Through: rows[31].Key.Object}); err != nil {
+					t.Fatal(err)
+				}
+				req := client.AppendOptions{Accepted: true, RequestID: client.NewRequestID()}
+				for range 2 {
+					if _, err = wire.Append(ctx, client.ObjectID(id), []byte("!"), req); err != nil {
+						t.Fatalf("append before decision %d: %v", i, err)
+					}
+				}
+				if err = r.streamDiff(ctx, p, tx); err != nil {
+					t.Fatal(err)
+				}
+				if _, err = wire.Append(ctx, client.ObjectID(id), []byte("!"), req); err != nil {
+					t.Fatal("retry after final page", err)
 				}
 				if err = source.node.scopes.move(ctx, p); err != nil {
 					t.Fatal(err)
@@ -127,10 +174,9 @@ func TestDaemonReplicaVolumeRelocationPreservesDataAndReceipts(t *testing.T) {
 				if _, _, err = b.Get(ctx, actor, id); err != nil {
 					t.Fatal("read during mixed mask versions", err)
 				}
-				nextRequest := volume.Options{RequestID: volume.ID(client.NewRequestID())}
-				retryReplicaMutation(t, ctx, func() (volume.Result, error) { return b.Append(ctx, actor, id, []byte("!"), nextRequest) })
+
 			}
-			awaitPGVersion(t, source.node, group, 2)
+			awaitPGVersion(t, source.node, group, 2, target.node)
 			for _, node := range []*Server{source.node, target.node} {
 				copy, err := node.Bucket(b.ID())
 				if err != nil {
@@ -175,33 +221,6 @@ func TestDaemonReplicaVolumeRelocationPreservesDataAndReceipts(t *testing.T) {
 	}
 }
 
-func addReplicaThirdNode(t *testing.T, source *daemonTestNode) *daemonTestNode {
-	t.Helper()
-	expectedMembers := len(source.node.currentSystem.Load().manifest.Membership.Members) + 1
-	source.node.mu.RLock()
-	cfg := copyConfig(source.node.cfg)
-	source.node.mu.RUnlock()
-	seed := PeerConfig{NodeID: cfg.Node.ID, URL: cfg.Node.Advertise}
-	cfg.Node.ID, cfg.Node.Name, cfg.Node.DataDir = newID(), "third", "."
-	cfg.Volumes = nil
-	cfg.Peers = []PeerConfig{seed}
-	cfg.ControlVersion, cfg.RangeVersion, cfg.QuotaVersion, cfg.PeerDirectoryVersion, cfg.BucketCatalogVersion, cfg.PlacementGroupsVersion = 0, 0, 0, 0, 0, 0
-	cfg.JoinPending = true
-	cfg.Auth.BootstrapAdmin = BootstrapAdmin{}
-	third := startDaemonTestNode(t, filepath.Join(t.TempDir(), "third.yaml"), &cfg, false)
-	deadline := time.Now().Add(15 * time.Second)
-	for {
-		a, b := source.node.currentSystem.Load(), third.node.currentSystem.Load()
-		if a != nil && b != nil && a.root == b.root && len(a.manifest.Membership.Members) == expectedMembers && !third.node.joinPending() {
-			return third
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("third member did not join")
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
-}
-
 func TestDaemonReplicaNodeReplacementPromotesAndPreservesQuota(t *testing.T) {
 	testReplicaNodeReplacementQuota(t, false)
 }
@@ -225,6 +244,14 @@ func testReplicaNodeReplacementQuota(t *testing.T, retireCredits bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 	defer cancel()
 	actor := userPrincipal(t, source.node)
+	adminNode := source.node
+	admin := source.node.cfg.Auth.BootstrapAdmin
+	_, owner, _ := replicaPlacementNodes(t, source.node, target.node, b)
+	if owner != source.node {
+		source, target = target, source
+		retained = old
+		b, _ = owner.Bucket(b.ID())
+	}
 	id := volume.ObjectID{1}
 	request := volume.Options{RequestID: volume.ID(client.NewRequestID())}
 	original := retryReplicaMutation(t, ctx, func() (volume.Result, error) { return b.Append(ctx, actor, id, []byte("confirmed"), request) })
@@ -232,7 +259,7 @@ func testReplicaNodeReplacementQuota(t *testing.T, retireCredits bool) {
 	source.node.mu.RLock()
 	config := copyConfig(source.node.cfg)
 	source.node.mu.RUnlock()
-	conn, err := client.Dial(ctx, config.Node.Advertise, config.Auth.BootstrapAdmin.Username, config.Auth.BootstrapAdmin.Password, client.BucketID(b.ID()), "fs")
+	conn, err := client.Dial(ctx, config.Node.Advertise, admin.Username, admin.Password, client.BucketID(b.ID()), "fs")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -240,8 +267,18 @@ func testReplicaNodeReplacementQuota(t *testing.T, retireCredits bool) {
 	if _, _, err := conn.Get(ctx, client.ObjectID(id)); err != nil {
 		t.Fatal(err)
 	}
-	centralPGRequest(t, source.node, group, 1, PlacementMask{NodeSelection: "list", Storage: &storage, Nodes: []PlacementNode{whitelistReplicaMask(target.node, retained), whitelistReplicaMask(third.node, added)}})
+	centralPGRequest(t, adminNode, group, 1, PlacementMask{NodeSelection: "list", Storage: &storage, Nodes: []PlacementNode{whitelistReplicaMask(target.node, retained), whitelistReplicaMask(third.node, added)}})
 	p := awaitReplicaPlan(t, source.node, b.ID())
+	if !p.ReplicaAdd {
+		t.Fatalf("expected replacement before retiring a copy: %+v", p)
+	}
+	if err = source.node.scopes.move(ctx, p); err != nil {
+		t.Fatal("add replacement", err)
+	}
+	p = awaitReplicaPlan(t, source.node, b.ID())
+	if p.Target == third.node.scopes.node {
+		target, third = third, target
+	}
 	if !p.ReplicaPromote {
 		t.Fatalf("expected primary role handoff: %+v", p)
 	}
@@ -256,18 +293,11 @@ func testReplicaNodeReplacementQuota(t *testing.T, retireCredits bool) {
 	if _, err = conn.PutRange(ctx, client.ObjectID(id), 0, []byte("C"), client.PutOptions{}); err != nil {
 		t.Fatal("new primary has no quota/write authority", err)
 	}
-	p = awaitReplicaPlan(t, target.node, b.ID())
-	if !p.ReplicaAdd {
-		t.Fatalf("old copy removed before building replacement: %+v", p)
-	}
-	if err = target.node.scopes.move(ctx, p); err != nil {
-		t.Fatal("add replacement", err)
-	}
 	// A missing old member is not an administrative permission to retire it.
 	source.close()
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		if online, _ := target.node.scopes.replicaLocationState(p.Before.Entries[0].Locations[1]); !online {
+		if online, _ := target.node.scopes.replicaLocationState(p.Before.Entries[0].Locations[0]); !online {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -275,7 +305,7 @@ func testReplicaNodeReplacementQuota(t *testing.T, retireCredits bool) {
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
-	if _, ok := target.node.scopes.planReplicaRemove(primary.Describe()); ok {
+	if _, ok := target.node.scopes.fixturePlacementStep(primary.Describe()); ok {
 		t.Fatal("offline old copy was removed")
 	}
 	source = restartDaemonTestNode(t, source)
@@ -286,7 +316,7 @@ func testReplicaNodeReplacementQuota(t *testing.T, retireCredits bool) {
 	if err = target.node.scopes.move(ctx, p); err != nil {
 		t.Fatal("retire old primary", err)
 	}
-	awaitPGVersion(t, target.node, group, 2)
+	awaitPGVersion(t, target.node, group, 2, source.node, third.node)
 	if retireCredits {
 		// Reproduce the valid post-handoff balances independently of worker
 		// timing: only live bytes moved with the primary, while all unused
@@ -438,52 +468,18 @@ func stageReplicaHandoff(t *testing.T, ctx context.Context, s *Server, p rangePl
 	if err := r.reserve(p); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.sendHistory(ctx, p.Target, p.id()); err != nil {
+	if err := r.sendPredecessors(ctx, p); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := r.call(ctx, p.Target, peerRangeReserve, mustRangeWire(p)); err != nil {
 		t.Fatal(err)
 	}
-	if !p.ReplicaPromote {
-		if _, _, err := r.sendSnapshot(ctx, p, false); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := r.fence(p.id()); err != nil {
-		t.Fatal(err)
-	}
-	var digest [32]byte
-	var target client.Proof
-	var used uint64
-	if p.ReplicaPromote {
-		e := rangeMessage(peerReplicaTopologyReady, p.id())
-		body, err := r.call(ctx, p.Target, peerReplicaTopologyReady, e.B)
-		if err != nil {
-			t.Fatal(err)
-		}
-		d := client.Decoder{B: body}
-		target, err = client.DecodeProof(d.Take(56))
-		used = d.U64()
-		if err != nil || d.Done() != nil {
-			t.Fatal("invalid topology READY", err)
-		}
-		digest = replicaTopologyDigest(p, used)
-	} else {
-		var err error
-		digest, target, err = r.sendSnapshot(ctx, p, true)
-		if err != nil {
-			t.Fatal(err)
-		}
-		r.mu.Lock()
-		used = r.txns[p.id()].pendingUsed
-		r.mu.Unlock()
-	}
-	source, err := r.ready(p.id(), digest, true, used, 0)
+	decision, err := r.preparePlacementDiff(ctx, p)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if decide {
-		if _, err := r.commit(rangeCommit{ID: p.id(), Digest: digest, LogicalUsed: used, Source: source, Target: target}); err != nil {
+		if _, err = r.commit(decision); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -511,7 +507,7 @@ func TestDaemonReplicaHandoffRestartBoundaries(t *testing.T) {
 					source, target := startAutomaticDaemonPair(t, false)
 					oldSource := addReplicaDataVolume(t, source.node, "old", "hdd", 8<<20)
 					oldTarget := addReplicaDataVolume(t, target.node, "old", "hdd", 8<<20)
-					newTarget := addReplicaDataVolume(t, target.node, "new", "hdd", 8<<20)
+					admin := source.node
 					group := volume.ID(client.NewRequestID())
 					storage := storagePolicy(DefaultBucketPolicy())
 					storage.Redundancy = BucketRedundancy{Mode: "replication", Replicas: 2, ACK: "all"}
@@ -520,27 +516,29 @@ func TestDaemonReplicaHandoffRestartBoundaries(t *testing.T) {
 					ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 					defer cancel()
 					actor := userPrincipal(t, source.node)
+					before, _ := source.node.routingPatch(b.ID(), volume.ObjectID{})
+					if before.Entries[0].Locations[0].Node != source.node.scopes.node {
+						source, target = target, source
+						oldSource, oldTarget = oldTarget, oldSource
+						b, _ = source.node.Bucket(b.ID())
+					}
 					id := volume.ObjectID{3}
 					request := volume.Options{RequestID: volume.ID(client.NewRequestID())}
 					original, err := b.Append(ctx, actor, id, []byte("durable"), request)
 					if err != nil {
 						t.Fatal(err)
 					}
-					var p rangePlan
+					nodes := []PlacementNode{whitelistReplicaMask(target.node, oldTarget)}
 					if promote {
-						before, _ := source.node.routingPatch(b.ID(), id)
-						entry := before.Entries[0]
-						next := entry
-						next.OwnerEpoch++
-						next.Locations = append([]client.Location(nil), entry.Locations...)
-						next.Locations[0], next.Locations[1] = next.Locations[1], next.Locations[0]
-						next.Locations[0].Role, next.Locations[1].Role = 0, 1
-						after := before
-						after.Entries = []client.RangeEntry{next}
-						p = rangePlan{Attempt: client.NewRequestID(), Before: before, After: after, Moving: entry, Source: source.node.control.ledger.node, Target: target.node.control.ledger.node, Volume: volume.ID(entry.Locations[1].Volume), ReplicaPromote: true}
+						storage = storagePolicy(DefaultBucketPolicy())
 					} else {
-						centralPGRequest(t, source.node, group, 1, PlacementMask{NodeSelection: "list", Storage: &storage, Nodes: []PlacementNode{whitelistReplicaMask(source.node, oldSource), whitelistReplicaMask(target.node, newTarget)}})
-						p = awaitReplicaPlan(t, source.node, b.ID())
+						newTarget := addReplicaDataVolume(t, target.node, "new", "hdd", 8<<20)
+						nodes = []PlacementNode{whitelistReplicaMask(source.node, oldSource), whitelistReplicaMask(target.node, newTarget)}
+					}
+					centralPGRequest(t, admin, group, 1, PlacementMask{NodeSelection: "list", Storage: &storage, Nodes: nodes})
+					p := awaitReplicaPlan(t, source.node, b.ID())
+					if p.ReplicaPromote != promote || p.ReplicaRelocate == promote || p.Target != target.node.scopes.node {
+						t.Fatal("unexpected diff", p)
 					}
 					stageReplicaHandoff(t, ctx, source.node, p, decide)
 					if restartSource {
@@ -596,8 +594,8 @@ func TestDaemonReplicaAutomaticVolumeDrain(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			source, target := startAutomaticDaemonPair(t, false)
 			third := addReplicaThirdNode(t, source)
-			first := addReplicaDataVolume(t, source.node, "data", "hdd", 8<<20)
-			second := addReplicaDataVolume(t, target.node, "data", "hdd", 8<<20)
+			addReplicaDataVolume(t, source.node, "data", "hdd", 8<<20)
+			addReplicaDataVolume(t, target.node, "data", "hdd", 8<<20)
 			addReplicaDataVolume(t, third.node, "replacement", "hdd", 8<<20)
 			group := volume.ID(client.NewRequestID())
 			storage := storagePolicy(DefaultBucketPolicy())
@@ -606,21 +604,18 @@ func TestDaemonReplicaAutomaticVolumeDrain(t *testing.T) {
 			centralPGRequest(t, source.node, group, 0, PlacementMask{NodeSelection: "all", Storage: &storage})
 			b := replicaTestBucket(t, source.node, group, "automatic-replica-drain")
 			entry, _ := source.node.placement.Load().lookup(client.ID(b.ID()), client.ObjectID{})
-			withdrawn, retiring := second, target
+			loc := entry.Locations[1]
 			if primary {
-				withdrawn, retiring = first, source
+				loc = entry.Locations[0]
 			}
-			// Pick the actual follower if initial candidate ordering selected node 3.
-			if !primary {
-				loc := entry.Locations[1]
-				for _, node := range []*daemonTestNode{source, target, third} {
-					if node.node.control.ledger.node == loc.Node {
-						retiring = node
-						node.node.mu.RLock()
-						withdrawn = node.node.volumes[loc.Volume.String()].store
-						node.node.mu.RUnlock()
-					}
+			var retiring *daemonTestNode
+			for _, node := range []*daemonTestNode{source, target, third} {
+				if node.node.scopes.node == loc.Node {
+					retiring = node
 				}
+			}
+			if retiring == nil {
+				t.Fatal("missing drain target")
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 			defer cancel()
@@ -637,7 +632,7 @@ func TestDaemonReplicaAutomaticVolumeDrain(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			vid := withdrawn.Identity().VolumeID.String()
+			vid := loc.Volume.String()
 			if _, err := retiring.node.RemoveVolume(newID(), vid); err != nil {
 				t.Fatal(err)
 			}
@@ -787,15 +782,7 @@ func TestDaemonReplicaDisjointNodeMaskReplacement(t *testing.T) {
 		}
 		count++
 	}
-	// Confirm the policy revision reaches the new primary.
-	entry, _ := source.node.placement.Load().lookup(client.ID(b.ID()), client.ObjectID{1})
-	for _, node := range nodes {
-		if node.node.control.ledger.node == entry.Locations[0].Node {
-			awaitPGVersion(t, node.node, group, 2)
-			break
-		}
-	}
-	awaitPGVersion(t, third.node, group, 2)
+	awaitPGVersion(t, third.node, group, 2, fourth.node, source.node, target.node)
 	retry, err := conn.Append(ctx, client.ObjectID{1}, []byte("base"), request)
 	if err != nil || retry != original {
 		t.Fatalf("original response not retained: %+v %v", retry, err)
@@ -850,8 +837,20 @@ func TestDaemonReplicaEverywhereNodeDrain(t *testing.T) {
 		t.Fatal(err)
 	}
 	actor := userPrincipal(t, source.node)
+	row, _ := source.node.placement.Load().lookup(client.ID(b.ID()), client.ObjectID{})
+	if row.Locations[0].Node == target.node.scopes.node {
+		source, target = target, source
+	} else if row.Locations[0].Node == third.node.scopes.node {
+		source, third = third, source
+	}
 	if err := source.node.beginNodeDrain(actor); err != nil {
 		t.Fatal(err)
+	}
+	for _, node := range []*daemonTestNode{source, target, third} {
+		if len(node.node.currentSystem.Load().next.bucketEntries(client.ID(b.ID()))) != 0 {
+			break
+		}
+		publishGroup(t, node.node, group)
 	}
 	promote := awaitReplicaPlan(t, source.node, b.ID())
 	if !promote.ReplicaPromote {
@@ -936,10 +935,22 @@ func TestDaemonReplicaHandoffRetainsAbortedOutcomes(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
 			actor := userPrincipal(t, source.node)
-			id := volume.ObjectID{1}
-			if _, err := b.Put(ctx, actor, id, []byte("base"), volume.Options{RequestID: volume.ID(client.NewRequestID())}); err != nil {
-				t.Fatal(err)
+			adminNode := source.node
+			_, owner, _ := replicaPlacementNodes(t, source.node, target.node, b)
+			if owner != source.node {
+				source, target = target, source
+				oldSource, oldTarget = oldTarget, oldSource
+				b, _ = owner.Bucket(b.ID())
+				if !promote {
+					newSource = addReplicaDataVolume(t, owner, "new", "hdd", 8<<20)
+				}
 			}
+			id := volume.ObjectID{1}
+			init := volume.Options{RequestID: volume.ID(client.NewRequestID())}
+			retryReplicaMutation(t, ctx, func() (volume.Result, error) {
+				info, e := b.Put(ctx, actor, id, []byte("base"), init)
+				return volume.Result{Info: info}, e
+			})
 			entry, _ := source.node.placement.Load().lookup(client.ID(b.ID()), client.ObjectID(id))
 			request := volume.Options{RequestID: volume.ID(client.NewRequestID())}
 			binding := volume.ReplicaBinding{Epoch: entry.OwnerEpoch, Sequence: 100, SetHash: replicaSetHash(b.ID(), entry)}
@@ -975,8 +986,9 @@ func TestDaemonReplicaHandoffRetainsAbortedOutcomes(t *testing.T) {
 					t.Fatal(err)
 				}
 				p = rangePlan{Attempt: client.NewRequestID(), Before: before, After: after, Moving: entry, Source: source.node.control.ledger.node, Target: target.node.control.ledger.node, Volume: volume.ID(entry.Locations[1].Volume), Physical: cost, ReplicaPromote: true}
+				splitNext(t, p, source, target)
 			} else {
-				centralPGRequest(t, source.node, group, 1, PlacementMask{NodeSelection: "list", Storage: &storage, Nodes: []PlacementNode{whitelistReplicaMask(source.node, newSource), whitelistReplicaMask(target.node, oldTarget)}})
+				centralPGRequest(t, adminNode, group, 1, PlacementMask{NodeSelection: "list", Storage: &storage, Nodes: []PlacementNode{whitelistReplicaMask(source.node, newSource), whitelistReplicaMask(target.node, oldTarget)}})
 				p = awaitReplicaPlan(t, source.node, b.ID())
 			}
 			if err := source.node.scopes.move(ctx, p); err != nil {
@@ -1004,5 +1016,58 @@ func TestDaemonReplicaHandoffRetainsAbortedOutcomes(t *testing.T) {
 				t.Fatalf("aborted payload became visible: %q %v", data, err)
 			}
 		})
+	}
+}
+
+func checkRangeRecoveryCost(t *testing.T, ctx context.Context, p rangePlan, src, dst *rangeManager, store *volume.Volume) {
+	t.Helper()
+	target, err := dst.destination(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	abort := volume.ReplicaRecord{State: volume.ReplicaAborted, AbortStatus: 507, Binding: volume.ReplicaBinding{Epoch: 1, Sequence: 4, SetHash: [32]byte{1}}, Request: volume.RequestRecord{ID: volume.ID(client.NewRequestID()), Key: volume.Key{Bucket: volume.ID(p.Before.Bucket), Object: volume.ObjectID{4}}, Fingerprint: [32]byte{5}}}
+	from, err := store.Open(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer from.Close()
+	if err = from.RestoreReplicaAbort(abort, volume.Options{}); err != nil {
+		t.Fatal(err)
+	}
+	to, err := target.Open(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer to.Close()
+	for _, n := range []int{0, 128} {
+		for i := 0; i < n; i++ {
+			foreign := abort
+			foreign.Request.ID = volume.ID(client.NewRequestID())
+			foreign.Request.Key.Bucket = volume.ID{0x7f}
+			if err = from.RestoreReplicaAbort(foreign, volume.Options{}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err = to.Append(foreign.Request.Key, []byte("x"), volume.Options{RequestID: volume.ID(client.NewRequestID())}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		before := testStorageReadOps(store.IOStats())
+		if err = src.sendReplicaAbortHistory(ctx, p); err != nil {
+			t.Fatal(err)
+		}
+		reads := testStorageReadOps(store.IOStats()) - before
+		got, ok, err := to.ReplicaStatus(abort.Request.ID)
+		if err != nil || !ok || got.AbortStatus != 507 || got.State != volume.ReplicaAborted {
+			t.Fatal("missing terminal abort", got, err)
+		}
+		before = testStorageReadOps(target.IOStats())
+		dst.server.opMu.Lock()
+		err = dst.restoreReservations()
+		dst.server.opMu.Unlock()
+		restore := testStorageReadOps(target.IOStats()) - before
+		t.Logf("%d unrelated records, abort reads %d, reservation reads %d", n, reads, restore)
+		if err != nil || reads > 48 || restore > 48 {
+			t.Fatal("unrelated inventory", err, reads, restore)
+		}
 	}
 }

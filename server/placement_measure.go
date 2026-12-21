@@ -2,9 +2,7 @@
 package server
 
 import (
-	"bytes"
-	"math"
-	"sort"
+	"maps"
 	"time"
 
 	"github.com/launix-de/stqr-storage/client"
@@ -18,44 +16,11 @@ type placementMeasurement struct {
 	retained     map[volume.ID]uint64
 	growth       float64
 	estimateOnly bool
+	reset        client.ID
+	read, write  float64
 }
 
-// placementWeight is bounded by map entries and volumes, never object count.
-// A split has no exact child byte count until work on those children supplies
-// one. Apportion maintained bucket totals by owned hash width, rather than
-// reconstructing child totals by reading object/receipt metadata. These are
-// optimization estimates only: PREPARE still reserves the actual move.
-type placementWeightKey struct {
-	bucket client.ID
-	volume volume.ID
-}
-
-func (r *rangeManager) placementWeights(image *placementImage, buckets map[client.ID]BucketDescription) map[placementWeightKey]float64 {
-	weights := make(map[placementWeightKey]float64)
-	for bucket := range buckets {
-		for _, entry := range image.bucketEntries(bucket) {
-			if len(entry.Locations) == 0 || entry.Locations[0].Node != r.node {
-				continue
-			}
-			before := client.MapPatch{Bucket: bucket, Entries: []client.RangeEntry{entry}}
-			for _, store := range r.sourceVolumes(rangePlan{Before: before, Moving: entry, Source: r.node}) {
-				weights[placementWeightKey{bucket, store.Identity().VolumeID}] += math.Ldexp(1, -int(entry.PrefixBits))
-			}
-		}
-	}
-	return weights
-}
-
-// Software contract: the periodic planner uses RAM aggregates exclusively,
-// even for expired samples, invalid placements, pressure and policy changes.
-// Missing statistics mean unknown, not an empty range. No cache miss or timer
-// is permission to census object, request or replica indexes. Exact inventory
-// belongs to execution of a selected map difference, not optimization scoring.
-func (r *rangeManager) measuredPlacement(shape placementShape, entry client.RangeEntry) (placementMeasurement, bool) {
-	return r.measuredPlacementWithGrowth(shape, entry, nil)
-}
-
-func (r *rangeManager) measuredPlacementWithGrowth(shape placementShape, entry client.RangeEntry, weights map[placementWeightKey]float64) (placementMeasurement, bool) {
+func (r *rangeManager) measuredPlacementWithGrowth(shape placementShape, entry client.RangeEntry) (placementMeasurement, bool) {
 	before, ok := r.server.routingPatch(volume.ID(shape.bucket), volume.ObjectID(shape.start))
 	if !ok {
 		return placementMeasurement{}, false
@@ -66,23 +31,51 @@ func (r *rangeManager) measuredPlacementWithGrowth(shape placementShape, entry c
 		return placementMeasurement{}, false
 	}
 	measurement.cost = cost
-	for disk := range measurement.retained {
-		weight := weights[placementWeightKey{shape.bucket, disk}]
-		if weight > 0 {
-			measurement.growth += r.server.statistics.allocationGrowth(shape.bucket, disk, time.Now()) * math.Min(1, math.Ldexp(1, -int(shape.bits))/weight)
-		}
+	for disk, held := range measurement.retained {
+		measurement.growth += r.server.statistics.allocationGrowth(shape.bucket, disk, time.Now(), held)
 	}
 	return measurement, true
 }
 
-// Local quota images originate in volume.usage and are sorted by bucket. Keep
-// this fast path separate from storagePhysical's externally supplied slices.
-func sortedStoragePhysical(rows []volume.BucketStorage, bucket volume.ID) uint64 {
-	i := sort.Search(len(rows), func(i int) bool {
-		return bytes.Compare(rows[i].Bucket[:], bucket[:]) >= 0
-	})
-	if i < len(rows) && rows[i].Bucket == bucket {
-		return rows[i].Physical
+// Physical allocations belong to exactly one namespace. Inherited logical
+// bytes never enter the capacity or move budget a second time.
+func (r *rangeManager) familyMeasurement(members []placementShape, image *placementImage, work *placementWorkload, remote map[rangeMetricKey]placementMeasurement) (placementMeasurement, bool) {
+	var total placementMeasurement
+	for i, shape := range members {
+		key := rangeMetricKey{shape.bucket, shape.start, shape.bits}
+		m, ok := remote[key]
+		if !ok && image != nil {
+			entry, found := image.lookup(shape.bucket, shape.start)
+			if !found {
+				continue
+			}
+			if len(entry.Locations) == 0 || entry.Locations[0].Node != r.node || entry.PrefixBits > shape.bits {
+				return placementMeasurement{}, false
+			}
+			entry.Start, entry.PrefixBits = shape.start, shape.bits
+			m, ok = r.measuredPlacementWithGrowth(shape, entry)
+			m.read, m.write = r.rangeWorkload(key)
+		}
+		if !ok {
+			return placementMeasurement{}, false
+		}
+		work.Read += m.read
+		work.Write += m.write
+		if i == 0 {
+			total = m
+			if len(members) > 1 {
+				total.retained = maps.Clone(m.retained)
+			}
+			continue
+		}
+		if total.retained == nil {
+			total.retained = make(map[volume.ID]uint64)
+		}
+		total.cost = addCapacity(total.cost, m.cost)
+		total.growth += m.growth
+		for disk, n := range m.retained {
+			total.retained[disk] = addCapacity(total.retained[disk], n)
+		}
 	}
-	return 0
+	return total, true
 }

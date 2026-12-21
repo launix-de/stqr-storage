@@ -31,11 +31,12 @@ type OwnershipCheckpointKey interface{ OwnershipCheckpointKey() [32]byte }
 // superblock. Missing/stale/corrupt caches require WarmAccounting, not zero quota.
 // Admission/Observer obey SetAdmission's non-reentrant callback contract.
 type AccountingOptions struct {
-	CachePath string
-	Stamp     any
-	Include   func(Key, bool) bool
-	Admission Admission
-	Observer  func(StorageSnapshot)
+	CachePath        string
+	Stamp            any
+	Include          func(Key, bool) bool
+	Admission        Admission
+	CompactAdmission bool
+	Observer         func(StorageSnapshot)
 }
 
 // ConfigureAccounting installs hooks and attempts only a bounded sidecar read.
@@ -55,6 +56,7 @@ func (v *Volume) ConfigureAccounting(o AccountingOptions) (ready bool, err error
 	oldManaged, oldReady := v.accountManaged.Load(), v.accountReady.Load()
 	oldEpoch, oldPath := v.accountEpoch, v.accountCachePath
 	oldStamp, oldFilter := v.ownerStamp, v.ownerFilter
+	oldCompact := v.compactAdmission
 	oldAdmission, oldObserver := v.admission, v.observer
 	oldKey, oldKnown := v.accountOwnerKey, v.accountOwnerKnown
 	oldAll, oldOwned, oldRanges := v.accounting, v.owned, v.rangeAccounting
@@ -64,6 +66,7 @@ func (v *Volume) ConfigureAccounting(o AccountingOptions) (ready bool, err error
 			v.accountReady.Store(oldReady)
 			v.accountEpoch, v.accountCachePath = oldEpoch, oldPath
 			v.ownerStamp, v.ownerFilter = oldStamp, oldFilter
+			v.compactAdmission = oldCompact
 			v.admission, v.observer = oldAdmission, oldObserver
 			v.accountOwnerKey, v.accountOwnerKnown = oldKey, oldKnown
 			v.accounting, v.owned, v.rangeAccounting = oldAll, oldOwned, oldRanges
@@ -77,6 +80,7 @@ func (v *Volume) ConfigureAccounting(o AccountingOptions) (ready bool, err error
 	v.accountEpoch++
 	v.accountCachePath = o.CachePath
 	v.ownerStamp, v.ownerFilter = o.Stamp, o.Include
+	v.compactAdmission = o.CompactAdmission
 	v.admission, v.observer = o.Admission, o.Observer
 	v.accountOwnerKey, v.accountOwnerKnown = ownershipKey(o.Stamp, o.Include)
 	// A prior complete live census remains valid only if it was selected by the

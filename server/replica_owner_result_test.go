@@ -6,8 +6,10 @@ import (
 	"context"
 
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -36,6 +38,31 @@ func TestOwnerResultPutRepairsReplicaAndPreservesRetry(t *testing.T) {
 	centralPGRequest(t, source.node, group, 0, PlacementMask{NodeSelection: "all", Storage: &storage})
 	b := replicaTestBucket(t, source.node, group, "owner-result")
 	actor := userPrincipal(t, source.node)
+	_, primary, b := replicaPlacementNodes(t, source.node, target.node, b)
+	if primary != source.node {
+		source, target = target, source
+	}
+	casOpts := volume.Options{RequestID: volume.ID(client.NewRequestID())}
+	var drop atomic.Bool
+	drop.Store(true)
+	dropped := make(chan struct{}, 1)
+	call := primary.replicas.call
+	primary.replicas.call = func(ctx context.Context, node client.ID, op uint16, body []byte) ([]byte, error) {
+		reply, err := call(ctx, node, op, body)
+		if err == nil && op == peerReplicaForget && drop.Load() {
+			d := client.Decoder{B: body}
+			var header replicaHeader
+			if json.Unmarshal(d.Blob(), &header) != nil || header.Request.ID != casOpts.RequestID {
+				return reply, err
+			}
+			select {
+			case dropped <- struct{}{}:
+			default:
+			}
+			return nil, context.DeadlineExceeded
+		}
+		return reply, err
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 	id := volume.ObjectID{17}
@@ -88,7 +115,7 @@ func TestOwnerResultPutRepairsReplicaAndPreservesRetry(t *testing.T) {
 	// The follower's bytes deliberately fail the predicate; only the owner may
 	// evaluate CAS. Its complete result must replace that divergent copy.
 	corruptCopy("zzzzz")
-	casOpts := opts()
+
 	changed, err := b.CAS(ctx, actor, id, 0, []byte("base"), []byte("BASE"), casOpts)
 	if err != nil || changed.Length != 5 {
 		t.Fatal(changed, err)
@@ -102,14 +129,36 @@ func TestOwnerResultPutRepairsReplicaAndPreservesRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	check("BASE!?")
-	// APPEND retains its result; CAS compares its original expected bytes.
+	select {
+	case <-dropped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no FORGET")
+	}
+	// A lost CAS reply must replay the original comparison while cleanup is outstanding.
 	if replay, e := b.Append(ctx, actor, id, []byte("!"), appendOpts); e != nil || replay != appended {
 		t.Fatal(replay, e)
 	}
-	if _, e := b.CAS(ctx, actor, id, 0, []byte("base"), []byte("BASE"), casOpts); !errors.Is(e, volume.ErrPrecondition) {
-		t.Fatal("CAS retry did not compare changed bytes", e)
+	if replay, e := b.CAS(ctx, actor, id, 0, []byte("base"), []byte("BASE"), casOpts); e != nil || replay != changed {
+		t.Fatal("lost CAS reply", replay, e)
 	}
 	check("BASE!?")
+	drop.Store(false)
+	deadline = time.Now().Add(5 * time.Second)
+	for {
+		primary.replicas.mu.Lock()
+		pending := false
+		for job := range primary.replicas.resolving {
+			pending = pending || job.id == casOpts.RequestID
+		}
+		primary.replicas.mu.Unlock()
+		if !pending {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("cleanup did not resume")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	target = restartDaemonTestNode(t, target)
 	follower, err = target.node.Bucket(b.ID())
 	if err != nil {
@@ -179,5 +228,61 @@ func TestOwnerResultPutSplitFrames(t *testing.T) {
 	}
 	if err = spool.snapshot.Seal(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestFollowerPhasesJoinBeforePublication(t *testing.T) {
+	r := newReplicaManager(testServer(t))
+	e := client.RangeEntry{Locations: []client.Location{{Node: client.ID{1}}, {Node: client.ID{2}, Role: 1}, {Node: client.ID{3}, Role: 1}}}
+	payload := bytes.Repeat([]byte{7}, 600<<10)
+	h := replicaHeader{Opcode: 1, Length: uint64(len(payload))}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	var started [4]atomic.Int32
+	both := [4]chan struct{}{}
+	for i := range both {
+		both[i] = make(chan struct{})
+	}
+	var copies [4][]byte
+	r.call = func(ctx context.Context, node client.ID, op uint16, body []byte) ([]byte, error) {
+		phase := 0
+		switch op {
+		case peerReplicaPrepare:
+		case peerReplicaChunk:
+			d := client.Decoder{B: body}
+			d.Blob()
+			if d.U64() != uint64(len(copies[node[0]])) {
+				return nil, client.ErrProtocol
+			}
+			copies[node[0]] = append(copies[node[0]], d.Blob()...)
+			return nil, d.Done()
+		case peerReplicaReady:
+			phase = 1
+		case peerReplicaCommit:
+			phase = 2
+		default:
+			return nil, client.ErrProtocol
+		}
+		if started[phase].Add(1) == 2 {
+			close(both[phase])
+		}
+		select {
+		case <-both[phase]:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		if phase == 2 && node[0] == 3 {
+			return nil, volume.ErrPrecondition
+		}
+		return []byte{0}, nil
+	}
+	if err := r.preparePeers(ctx, e, h, bytes.NewReader(payload)); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(copies[2], payload) || !bytes.Equal(copies[3], payload) {
+		t.Fatal("followers did not receive identical chunks")
+	}
+	if err := r.commitPeers(ctx, e, h); !errors.Is(err, volume.ErrPrecondition) {
+		t.Fatal("missing follower failure", err)
 	}
 }

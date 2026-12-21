@@ -455,9 +455,22 @@ func (ws *wsSession) discardQueuedRequests() {
 }
 func (ws *wsSession) writeLoop() {
 	defer func() { ws.close(); ws.clearTelemetryMemory(); ws.releaseQueuedOutputMemory() }()
+	observe := func(start time.Time) {
+		if ws.authorization != nil && ws.authorization.bucket != nil && len(ws.responses) > 0 {
+			ws.server.ioPriority.recordDelay(ws.authorization.bucketID, loadNetwork, time.Since(start))
+		}
+	}
+	borrowed := func(job borrowedWriteJob) {
+		start := time.Now()
+		result := job.run()
+		observe(start)
+		job.done <- result
+	}
 	write := func(wire []byte) bool {
 		defer ws.releaseOutputMemory(wire)
-		ws.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+		start := time.Now()
+		defer observe(start)
+		ws.conn.SetWriteDeadline(start.Add(10 * time.Second))
 		return ws.conn.WriteMessage(websocket.BinaryMessage, wire) == nil
 	}
 	resyncReady := ws.subscriptionResync.ready()
@@ -483,7 +496,7 @@ func (ws *wsSession) writeLoop() {
 			}
 			select {
 			case job := <-ws.borrowedWrites:
-				job.done <- job.run()
+				borrowed(job)
 			case <-ws.telemetry.wake:
 				for _, wire := range ws.telemetry.take() {
 					if !write(wire) {
@@ -517,7 +530,7 @@ func (ws *wsSession) writeLoop() {
 			close(terminal.done)
 			return
 		case job := <-ws.borrowedWrites:
-			job.done <- job.run()
+			borrowed(job)
 			continue
 		case b := <-ws.responses:
 			batch = [][]byte{b}
@@ -606,6 +619,12 @@ func (ws *wsSession) requestLoop() {
 		{
 			p, ok := ws.principalNow()
 			if !ok {
+				// Report revocation before closing so reads do not reconnect
+				// as if the transport had failed.
+				if ws.conn != nil && ws.authorization != nil && ws.authorization.bucket != nil {
+					frame := websocket.FormatCloseMessage(websocket.ClosePolicyViolation, "bucket access revoked")
+					_ = ws.conn.WriteControl(websocket.CloseMessage, frame, time.Now().Add(time.Second))
+				}
 				return
 			}
 			if auxiliary {
@@ -811,12 +830,6 @@ func (ws *wsSession) pushStats(snapshot client.StatsSnapshot) {
 	}
 }
 
-// Reserve before enqueueing, so waiting callbacks and the receive queue share
-// one budget. Only upload frame admission waits; storage calls keep independent
-// goroutines. The receiver holds at most one additional decoded frame.
-func (ws *wsSession) reserveUploadFrame(n int) bool {
-	return ws.uploadFrames.reserve(ws.done, n, maxPendingUploadFrames, maxPendingUploadFrameBytes)
-}
 func (ws *wsSession) releaseUploadFrame(n int) { ws.uploadFrames.release(n) }
 
 // A refused chunk follows exactly its transfer predecessors, never blocks the

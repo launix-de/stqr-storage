@@ -2,7 +2,6 @@
 package server
 
 import (
-	"context"
 	"errors"
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
@@ -13,92 +12,6 @@ import (
 
 const peerBucketPurge uint16 = 0x1049
 
-func (c *clusterController) finishBucketDeletions(ctx context.Context) {
-	s := c.server
-	l := c.coordinator.ledger
-	l.mu.Lock()
-	base := cloneControlBase(l.current)
-	busy := l.slot != nil || l.request != nil
-	l.mu.Unlock()
-	members := membershipIDs(base.Membership)
-	if busy || len(members) == 0 || members[0] != l.node {
-		return
-	}
-	for _, description := range s.bucketSnapshots() {
-		if description.State != BucketDeleting || description.DeletionComplete || len(description.ClonePeers) > 0 {
-			continue
-		}
-		bucket, err := bucketID(description.ID)
-		if err != nil {
-			return
-		}
-		// Probe local background completion before reserving a global round.
-		// The committed DELETING description survives subsequent generations.
-		ready := true
-		for _, node := range members {
-			e := client.Encoder{}
-			e.Blob(nil)
-			e.ID(client.ID(bucket))
-			e.U64(description.Revision)
-			if _, err := (peerControlParticipants{runtime: s.control}).call(ctx, node, peerBucketPurge, e.B); err != nil {
-				ready = false
-				break
-			}
-		}
-		if !ready {
-			continue
-		}
-		_, _, _ = c.change(ctx, nil, func() (*adminDraft, error) {
-			current, err := s.Bucket(bucket)
-			if err != nil {
-				return nil, err
-			}
-			expected := current.Describe()
-			if expected.State != BucketDeleting || expected.DeletionComplete {
-				return nil, errControlConflict
-			}
-
-			s.opMu.Lock()
-			preview, err := s.newAdminPreview()
-			s.opMu.Unlock()
-			if err != nil {
-				return nil, err
-			}
-			draft := &adminDraft{server: preview, status: 200}
-			complete := false
-			defer func() {
-				if !complete {
-					draft.close()
-				}
-			}()
-			local, err := preview.Bucket(bucket)
-			if err != nil {
-				return nil, err
-			}
-			next := local.Describe()
-			if next.Revision != expected.Revision {
-				return nil, errControlConflict
-			}
-			next.DeletionComplete = true
-			for i := range next.Receipts {
-				if next.Receipts[i].Running {
-					next.Receipts[i].Running = false
-					next.Receipts[i].Status = 200
-					if next.Receipts[i].Opcode != client.BucketDelete {
-						next.Receipts[i].Status = 409
-					}
-				}
-			}
-			if _, err := preview.buckets.Save(next, next.Revision); err != nil {
-				return nil, err
-			}
-			complete = true
-			return draft, nil
-		})
-		return
-	}
-}
-
 // A committed DELETING catalog entry is the durable cleanup intent. Peer
 // requests only observe completion, never perform bulk work inside ALL/control.
 // Empty claim is the new status-only form; old claim-bearing requests are also
@@ -107,6 +20,10 @@ func (s *Server) purgeDeletedBucket(body []byte, actor client.ID) ([]byte, error
 	d := client.Decoder{B: body}
 	raw := d.Blob()
 	bucket, revision := volume.ID(d.ID()), d.U64()
+	var sequence uint64
+	if len(d.B) > 0 {
+		sequence = d.U64()
+	}
 	if d.Done() != nil || bucket == systemBucket || s.control == nil {
 		return nil, fail(403, "invalid bucket cleanup status")
 	}
@@ -125,7 +42,20 @@ func (s *Server) purgeDeletedBucket(body []byte, actor client.ID) ([]byte, error
 		return nil, err
 	}
 	desc := b.Describe()
-	if desc.State != BucketDeleting || desc.Revision != revision || len(desc.ClonePeers) > 0 {
+	if desc.State != BucketDeleting && (!desc.CloneDetach || len(desc.ClonePeers) == 0) || desc.Revision != revision {
+		return nil, errControlConflict
+	}
+	if len(desc.ClonePeers) > 0 {
+		c, release := s.scopes.pinPGCatalog()
+		defer release()
+		if c != nil && c.sequence == sequence && sequence == view.manifest.Sequence {
+			if c.cloneProgress(bucket).done {
+				return nil, nil
+			}
+		}
+		return nil, fail(503, "clone preservation still in progress")
+	}
+	if sequence != 0 {
 		return nil, errControlConflict
 	}
 	// Status must never wait for a physical cleanup fence while the caller
@@ -172,23 +102,35 @@ func (s *Server) startBucketReclaimer() {
 	s.workers.Add(1)
 	go func() {
 		defer s.workers.Done()
-		delay := 5 * time.Millisecond
+		var retry <-chan time.Time
 		for {
 			select {
 			case <-s.ctx.Done():
 				return
-			case <-time.After(delay):
+			case <-s.cleanupWake:
+			case <-retry:
 			}
 			begin := time.Now()
 			worked := s.reclaimBucketStep()
 			runtime.Gosched()
-			delay = 5 * time.Millisecond
+			retry = nil
+			s.cleanupMu.Lock()
+			pending := s.cleanupView != s.currentSystem.Load()
+			for _, job := range s.cleanupJobs {
+				pending = pending || !job.done
+			}
+			s.cleanupMu.Unlock()
+			if !pending {
+				continue
+			}
+			delay := 5 * time.Millisecond
 			if !worked {
 				delay = 25 * time.Millisecond
 			}
 			if s.ioPriority.users.Load() > 0 {
 				delay = min(cleanupMaxWait, max(delay, 9*time.Since(begin)))
 			}
+			retry = time.After(delay)
 		}
 	}()
 }

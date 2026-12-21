@@ -39,7 +39,7 @@ func prefixReadGrant(t *testing.T, s *Server, b *Bucket, p principal, rights Buc
 	}
 }
 func TestPrefixCOWReadableSourceQuotaAndReplay(t *testing.T) {
-	s := testServer(t)
+	s := storageTestServer(t)
 	addTestVolume(t, s, "prefix-cow", "hdd", 32<<20)
 	alice := prefixTestUser(t, s, "alice", 10)
 	bob := prefixTestUser(t, s, "bob", -1)
@@ -96,7 +96,7 @@ func TestPrefixCOWReadableSourceQuotaAndReplay(t *testing.T) {
 }
 
 func TestPrefixCOWAuthorizationBoundaries(t *testing.T) {
-	s := testServer(t)
+	s := storageTestServer(t)
 	addTestVolume(t, s, "prefix-cow-auth", "hdd", 32<<20)
 	alice := prefixTestUser(t, s, "alice", -1)
 	bob := prefixTestUser(t, s, "bob", -1)
@@ -196,11 +196,15 @@ func TestPrefixCOWSDKAndForwardedCluster(t *testing.T) {
 	if a.node.control.ledger.node == a.node.cowMembers()[0] {
 		entry = b
 	}
+	before := a.node.currentSystem.Load().manifest.Sequence
 	destination, err := client.CreatePrefixBucketCopy(ctx, entry.node.cfg.Node.Advertise, user.User.Name, "prefix-password", "cloner-copy", client.BucketID(source.ID()))
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, node := range []*daemonTestNode{a, b} {
+		if view := node.node.currentSystem.Load(); view.manifest.Sequence != before+1 {
+			t.Fatal("create and clone used multiple catalog rounds", before, view.manifest.Sequence)
+		}
 		reader, err := client.Dial(ctx, node.node.cfg.Node.Advertise, user.User.Name, "prefix-password", client.ID(destination), "cow-test")
 		if err != nil {
 			t.Fatal(err)
@@ -215,8 +219,14 @@ func TestPrefixCOWSDKAndForwardedCluster(t *testing.T) {
 	if _, err = client.CreatePrefixBucketCopy(ctx, entry.node.cfg.Node.Advertise, user.User.Name, "prefix-password", "cloner-second", client.BucketID(source.ID())); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = client.CreatePrefixBucketCopy(ctx, entry.node.cfg.Node.Advertise, user.User.Name, "prefix-password", "cloner-third", client.BucketID(source.ID())); err == nil {
+	failed, err := client.CreatePrefixBucketCopy(ctx, entry.node.cfg.Node.Advertise, user.User.Name, "prefix-password", "cloner-third", client.BucketID(source.ID()))
+	if err == nil {
 		t.Fatal("distributed COW exceeded shared quota")
+	}
+	for _, node := range []*daemonTestNode{a, b} {
+		if _, err := node.node.Bucket(volume.ID(failed)); !errors.Is(err, ErrBucketNotFound) {
+			t.Fatal("rejected clone left a bucket", err)
+		}
 	}
 	prefixReadGrant(t, a.node, source, user, 0)
 	dest, err := client.CreatePrefixBucket(ctx, entry.node.cfg.Node.Advertise, user.User.Name, "prefix-password", "cloner-revoked")
@@ -231,7 +241,7 @@ func TestPrefixCOWSDKAndForwardedCluster(t *testing.T) {
 }
 
 func TestPrefixCOWSDKStandalone(t *testing.T) {
-	s := testServer(t)
+	s := storageTestServer(t)
 	addTestVolume(t, s, "prefix-cow-sdk", "hdd", 16<<20)
 	p := prefixTestUser(t, s, "sdk", -1)
 	source, _ := createProtocolBucket(t, s, "base")
@@ -258,8 +268,72 @@ func TestPrefixCOWSDKStandalone(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := client.CreatePrefixBucketCopyWithID(context.Background(), http.URL, p.User.Name, "prefix-password", "sdk-copy", client.BucketID(source.ID()), id); err != nil {
+		t.Fatal("atomic clone replay", err)
+	}
 	target, err := s.Bucket(volume.ID(id))
 	if err != nil || len(target.Describe().ClonePeers) != 1 {
 		t.Fatal("empty-source COW", err)
+	}
+}
+
+func TestCOWCreateInheritsOwnerAndPublishesOneGeneration(t *testing.T) {
+	a, b := startAutomaticDaemonPair(t, false)
+	addTestVolume(t, a.node, "first", "hdd", 16<<20)
+	addTestVolume(t, b.node, "second", "hdd", 16<<20)
+	source, _ := createProtocolBucket(t, a.node, "template")
+	origin := a.node
+	row, ok := a.node.placement.Load().lookup(client.ID(source.ID()), client.ObjectID{17})
+	if !ok || len(row.Locations) != 1 {
+		t.Fatal("expected one primary")
+	}
+	if row.Locations[0].Node == b.node.scopes.node {
+		a, b = b, a
+		var err error
+		source, err = a.node.Bucket(source.ID())
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	actor, key := userPrincipal(t, origin), volume.ObjectID{17}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if _, err := source.Put(ctx, actor, key, []byte("before"), parallelOpts()); err != nil {
+		t.Fatal(err)
+	}
+	if rows := a.node.placement.Load().bucketEntries(client.ID(source.ID())); len(rows) != 1 || len(rows[0].Locations) != 1 {
+		t.Fatal("expected one primary")
+	}
+	dst := client.NewRequestID()
+	var e client.Encoder
+	e.ID(client.ID(source.ID()))
+	e.ID(dst)
+	e.Text("snapshot")
+	before := a.node.currentSystem.Load().manifest.Sequence
+	if _, status, reply := adminBucketMessage(t, origin, client.BucketClone, e.B); status != 200 {
+		t.Fatal(status, reply)
+	}
+	if _, err := source.Put(ctx, actor, key, []byte("after"), parallelOpts()); err != nil {
+		t.Fatal(err)
+	}
+	for _, node := range []*Server{a.node, b.node} {
+		view := node.currentSystem.Load()
+		if view.manifest.Sequence != before+1 {
+			t.Fatal(view.manifest.Sequence, before)
+		}
+		if !alignedPrimaries(view.placement.bucketEntries(client.ID(source.ID())), view.placement.bucketEntries(dst)) {
+			t.Fatal("different owners")
+		}
+		child, err := node.Bucket(volume.ID(dst))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if d := child.Describe(); d.Revision != 1 || d.COWGeneration != before+1 || len(d.ClonePeers) != 1 {
+			t.Fatal("partial publication", d.Revision, d.COWGeneration)
+		}
+	}
+	child, _ := a.node.Bucket(volume.ID(dst))
+	if data, _, err := child.Get(ctx, actor, key); err != nil || string(data) != "before" {
+		t.Fatal("snapshot", string(data), err)
 	}
 }

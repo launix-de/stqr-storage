@@ -11,7 +11,7 @@ import (
 )
 
 func TestBucketUsageCountsCommitsWithoutRepeatedIndexScans(t *testing.T) {
-	s := testServer(t)
+	s := storageTestServer(t)
 	op := addTestVolume(t, s, "usage", "hdd", 4<<20)
 	b, _ := createProtocolBucket(t, s, "usage")
 	p := userPrincipal(t, s)
@@ -30,7 +30,7 @@ func TestBucketUsageCountsCommitsWithoutRepeatedIndexScans(t *testing.T) {
 	// Positive control: an explicit census really traverses the cold index.
 	// Maintained usage itself is now allowed to avoid that IO even when cold.
 	before := v.IOStats()
-	if counted, err := b.scanLogicalObjectUsage(); err != nil || counted != total {
+	if counted, err := referenceUsage(context.Background(), b); err != nil || counted != total {
 		t.Fatal("explicit census", counted, total, err)
 	}
 	if testStorageReadOps(v.IOStats()) <= testStorageReadOps(before) {
@@ -86,7 +86,7 @@ func TestBucketUsageCountsCommitsWithoutRepeatedIndexScans(t *testing.T) {
 }
 
 func TestBucketUsageConcurrentMeasurementsAndAppends(t *testing.T) {
-	s := testServer(t)
+	s := storageTestServer(t)
 	addTestVolume(t, s, "usage", "hdd", 4<<20)
 	b, _ := createProtocolBucket(t, s, "usage-concurrent")
 	p := userPrincipal(t, s)
@@ -110,6 +110,10 @@ func TestBucketUsageConcurrentMeasurementsAndAppends(t *testing.T) {
 		defer wg.Done()
 		for i := 0; i < 100; i++ {
 			if _, err := b.logicalUsage(); err != nil {
+				if wait, ok := err.(*usageAdmissionWait); ok && wait.wait(ctx) == nil {
+					i--
+					continue
+				}
 				errors <- err
 				return
 			}
@@ -124,4 +128,37 @@ func TestBucketUsageConcurrentMeasurementsAndAppends(t *testing.T) {
 	if err != nil || used != 100 {
 		t.Fatal("measurement raced a commit", used, err)
 	}
+}
+
+// Independent positive control for tests measuring I/O on the counter path.
+// Only used for fixtures with disjoint local volume contents.
+func referenceUsage(ctx context.Context, b *Bucket) (uint64, error) {
+	var total uint64
+	for _, v := range b.allVolumes() {
+		var cursor *volume.ObjectID
+		for {
+			if err := ctx.Err(); err != nil {
+				return 0, err
+			}
+			h, err := openUsageReadContext(ctx, v)
+			if err != nil {
+				return 0, err
+			}
+			rows, err := h.ScanBucketObjectsContext(ctx, b.ID(), cursor, 128)
+			h.Close()
+			if err != nil {
+				return 0, err
+			}
+			for _, r := range rows {
+				if !r.Info.Deleted {
+					total += r.Info.Length
+				}
+			}
+			if len(rows) < 128 {
+				break
+			}
+			cursor = &rows[len(rows)-1].Key.Object
+		}
+	}
+	return total, nil
 }

@@ -15,8 +15,8 @@ import (
 
 func TestDaemonFiniteQuotaAcrossOwnersAndRestart(t *testing.T) {
 	source, target := startAutomaticDaemonPair(t, false)
-	addTestVolume(t, source.node, "data", "hdd", 8<<20)
-	v := addTestVolume(t, target.node, "data", "hdd", 8<<20)
+	addTestVolume(t, source.node, "data", "hdd", 16<<20)
+	addTestVolume(t, target.node, "data", "hdd", 8<<20)
 	draft := newTestBucket(t, "distributed-quota")
 	draft.description.Policy.Limits.Unlimited = false
 	draft.description.Policy.Limits.Absolute = 1 << 20
@@ -31,18 +31,31 @@ func TestDaemonFiniteQuotaAcrossOwnersAndRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.Close()
-	before, _ := source.node.routingPatch(draft.ID(), volume.ObjectID{})
-	_, right, err := client.SplitRange(before.Entries[0])
-	if err != nil {
-		t.Fatal(err)
+	// Give both halves a physical incumbent before requesting a split.
+	for _, id := range []client.ObjectID{{1, 255}, {129, 255}} {
+		if _, err = c.Put(ctx, id, []byte{1}, client.PutOptions{}); err != nil {
+			t.Fatal(err)
+		}
 	}
-	vid, _ := parseID(v.VolumeID)
-	plan, err := planRangeMove(before, right, target.node.control.ledger.node, vid, uint8(volume.HDD), 0)
-	if err != nil {
-		t.Fatal(err)
+	if entry := entryForObject(t, source.node, draft.ID(), volume.ObjectID{}); entry.Locations[0].Node == target.node.scopes.node {
+		source, target = target, source
+	}
+	bucket, _ := source.node.Bucket(draft.ID())
+	awaitReplicaDestinations(t, source.node, 2)
+	awaitReplicaDestinations(t, target.node, 2)
+	plan, ok := publishedPressure(t, source, target, bucket, volume.ObjectID{0x81}, 1<<20)
+	if !ok || !plan.contains(volume.ObjectID{0x81}) || plan.contains(volume.ObjectID{1}) {
+		t.Fatal("missing pressure split")
 	}
 	if err := source.node.scopes.move(ctx, plan); err != nil {
 		t.Fatal(err)
+	}
+	finishQuotaSplit(t, source, target, bucket)
+
+	for _, id := range []client.ObjectID{{1, 255}, {129, 255}} {
+		if err = c.Delete(ctx, id, client.DeleteOptions{}); err != nil {
+			t.Fatal(err)
+		}
 	}
 	// Concurrent writers on both owners must share one hard quota. Neither
 	// owner may treat the complete bucket limit as its personal allowance.
@@ -164,12 +177,13 @@ func TestDaemonFiniteQuotaAcrossOwnersAndRestart(t *testing.T) {
 
 func TestDaemonQuotaMovesLiveBytesAndChangesLimits(t *testing.T) {
 	source, target := startAutomaticDaemonPair(t, false)
-	addTestVolume(t, source.node, "data", "hdd", 8<<20)
-	v := addTestVolume(t, target.node, "data", "hdd", 8<<20)
+	adminNode := source.node
+	addTestVolume(t, source.node, "data", "hdd", 16<<20)
+	addTestVolume(t, target.node, "data", "hdd", 8<<20)
 	draft := newTestBucket(t, "quota-handoff")
 	draft.description.Policy.Limits.Unlimited = false
 	draft.description.Policy.Limits.Absolute = 2 << 20
-	if _, status, _ := adminBucketMessage(t, source.node, client.BucketCreate, bucketPolicyBody(t, draft)); status != 201 {
+	if _, status, _ := adminBucketMessage(t, adminNode, client.BucketCreate, bucketPolicyBody(t, draft)); status != 201 {
 		t.Fatal("create", status)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -185,19 +199,21 @@ func TestDaemonQuotaMovesLiveBytesAndChangesLimits(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	before, _ := source.node.routingPatch(draft.ID(), volume.ObjectID{0x81})
-	_, right, err := client.SplitRange(before.Entries[0])
-	if err != nil {
-		t.Fatal(err)
+	if entry := entryForObject(t, source.node, draft.ID(), volume.ObjectID{}); entry.Locations[0].Node == target.node.scopes.node {
+		source, target = target, source
 	}
-	vid, _ := parseID(v.VolumeID)
-	plan, err := planRangeMove(before, right, target.node.control.ledger.node, vid, uint8(volume.HDD), 1<<20)
-	if err != nil {
-		t.Fatal(err)
+	bucket, _ := source.node.Bucket(draft.ID())
+	awaitReplicaDestinations(t, source.node, 2)
+	awaitReplicaDestinations(t, target.node, 2)
+	plan, ok := publishedPressure(t, source, target, bucket, volume.ObjectID{0x81}, 1<<20)
+	if !ok || !plan.contains(volume.ObjectID{0x81}) || plan.contains(volume.ObjectID{1}) {
+		t.Fatal("missing pressure split")
 	}
 	if err := source.node.scopes.move(ctx, plan); err != nil {
 		t.Fatal(err)
 	}
+	finishQuotaSplit(t, source, target, bucket)
+
 	for _, n := range []*daemonTestNode{source, target} {
 		n.node.opMu.Lock()
 		b, _ := n.node.Bucket(draft.ID())
@@ -219,15 +235,37 @@ func TestDaemonQuotaMovesLiveBytesAndChangesLimits(t *testing.T) {
 		e.U64(limit)
 		e.U32(0)
 		e.U64(b.Describe().Policy.Version)
-		if _, status, _ := adminBucketMessage(t, source.node, client.BucketSetQuota, e.B); status != want {
+		if _, status, _ := adminBucketMessage(t, adminNode, client.BucketSetQuota, e.B); status != want {
 			t.Fatal("quota change", limit, status, "want", want)
 		}
 	}
-	// Shrinking checks both owners under the durable bucket fence. Raising
-	// and subsequently restoring a limit creates a new, non-ABA quota epoch.
+	// A raise retains grants. A shrink must establish a new non-ABA epoch.
 	original := findQuota(source.node.currentSystem.Load(), client.ID(draft.ID())).Epoch
 	setLimit(900<<10, 507)
+	beforeRaise := findQuota(source.node.currentSystem.Load(), client.ID(draft.ID()))
 	setLimit(3<<20, 200)
+	raised := findQuota(source.node.currentSystem.Load(), client.ID(draft.ID()))
+	if raised.Epoch != original || raised.Limit != 3<<20 || beforeRaise.Limit != 2<<20 {
+		t.Fatal("growth replaced the credit epoch or mutated the prior generation", raised, original, beforeRaise)
+	}
+	for i, n := range raised.Nodes {
+		old := beforeRaise.Nodes[i]
+		if n.Grants != old.Grants || n.Ranges != old.Ranges || n.Bytes < old.Bytes {
+			t.Fatal("growth disturbed prior transfers", old, n)
+		}
+	}
+	b, _ := source.node.Bucket(draft.ID())
+	policy := b.Describe()
+	policy.Policy.Version++
+	policy.Policy.Limits.Absolute = 4 << 20
+	body := client.Encoder{B: bucketPolicyBody(t, &Bucket{description: policy})}
+	body.U64(policy.Policy.Version - 1)
+	if _, status, _ := adminBucketMessage(t, adminNode, client.BucketSetPolicy, body.B); status != 200 {
+		t.Fatal("policy raise", status)
+	}
+	if q := findQuota(source.node.currentSystem.Load(), client.ID(draft.ID())); q.Epoch != original || q.Limit != 4<<20 {
+		t.Fatal("policy raise replaced outstanding grants", q)
+	}
 	setLimit(2<<20, 200)
 	current := findQuota(source.node.currentSystem.Load(), client.ID(draft.ID()))
 	if current.Epoch == original {
@@ -273,6 +311,7 @@ func testReusableQuotaBudget(t *testing.T, limit, minimum uint64) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
+	splitNext(t, plan, source, target)
 	if err = source.node.scopes.move(ctx, plan); err != nil {
 		t.Fatal(err)
 	}
@@ -321,5 +360,24 @@ func testReusableQuotaBudget(t *testing.T, limit, minimum uint64) {
 	source.node.opMu.Unlock()
 	if err != nil || remaining+allowance != draft.description.Policy.Limits.Absolute {
 		t.Fatal("grant changed total quota", remaining, allowance, err)
+	}
+}
+
+func finishQuotaSplit(t *testing.T, source, target *daemonTestNode, b *Bucket) {
+	t.Helper()
+	group := b.Describe().Policy.PlacementGroup
+	for _, n := range []*daemonTestNode{source, target} {
+		if _, ok := n.node.currentSystem.Load().next.lookup(client.ID(b.ID()), client.ObjectID{}); ok {
+			publishGroup(t, n.node, newVolumeID(group))
+		}
+	}
+	for _, n := range []*daemonTestNode{source, target} {
+		view := n.node.currentSystem.Load()
+		if _, ok := view.next.lookup(client.ID(b.ID()), client.ObjectID{}); ok {
+			t.Fatal("split still pending", view.manifest.Coordinators[group])
+		}
+		if rows := view.placement.bucketEntries(client.ID(b.ID())); len(rows) < 2 {
+			t.Fatal("split not committed", rows)
+		}
 	}
 }

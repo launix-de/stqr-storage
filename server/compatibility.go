@@ -202,10 +202,6 @@ func (s *Server) rememberVersion(id client.ID, p protocolProfile) {
 		s.notifyStats()
 	}
 }
-func (s *Server) versionsView() map[string]nodeVersionStatus {
-	view, _ := s.versionsViewMetadata(nil)
-	return view
-}
 func (s *Server) versionsViewMetadata(ctx context.Context) (map[string]nodeVersionStatus, error) {
 	local := s.protocolVersion()
 	s.versions.Lock()
@@ -394,56 +390,37 @@ func currentOperationSemantics() map[string]operationSemantics {
 		result[fmt.Sprintf("%04x", op)] = operationSemantics{Emit: 2, Min: 2, Max: 2}
 	}
 
-	for _, op := range []uint16{client.BucketClone, client.BucketClear, client.BucketCreate, client.BucketCreateInGroup, client.BucketSetPolicy, client.BucketDelete, client.PeerControlReserve, client.PeerControlPrepare, client.PeerControlCommit, client.PeerControlApply, client.PeerControlRelease, client.PeerControlAbort, peerControlInfo, peerSystemChunk, peerRangeObject, peerRangeProbe, peerRangeReceipts, peerReplicaPrepare, peerReplicaReady, peerReplicaCommit, peerReplicaCommitted, peerReplicaAbort, peerReplicaChunk, peerReplicaForget} {
-		result[fmt.Sprintf("%04x", op)] = operationSemantics{Emit: 2, Min: 2, Max: 2}
+	for _, op := range []uint16{client.BucketClear, client.BucketCreate, client.BucketCreateInGroup, client.BucketSetPolicy} {
+		result[operationKey(op)] = operationSemantics{Emit: 2, Min: 2, Max: 2}
 	}
 	for op := uint16(0x1050); op <= 0x105f; op++ {
 		result[fmt.Sprintf("%04x", op)] = operationSemantics{Emit: 2, Min: 2, Max: 2}
 	}
-	for _, op := range []uint16{peerPGRebuildRequest, peerPGRebuildState, peerPGRebuildArchive, peerPGPolicyUpdate, peerPGRebuildRanges, peerBucketPurge, peerBucketInventory, peerReplicaTopologyReady, peerReplicaTopologyCleanup, peerReplicaAbortHistory, peerForceAdmin, peerForceScopeEnvelope, peerForceScopes, peerForceControlState, peerForceConstruction, peerForceAdoptCommit, peerRecoveryReady} {
+
+	for _, op := range []uint16{peerReadCopy, peerReplicaSync, peerPGPlacement, peerPGRebuildRequest, peerPGRebuildState, peerPGRebuildArchive, peerPGRebuildRanges, peerBucketPurge, peerBucketInventory, peerReplicaTopologyReady, peerReplicaTopologyCleanup, peerReplicaAbortHistory, peerForceAdmin, peerForceScopeEnvelope, peerForceScopes, peerForceControlState, peerForceConstruction, peerForceAdoptCommit, peerRecoveryReady} {
 		result[fmt.Sprintf("%04x", op)] = operationSemantics{Emit: 2, Min: 2, Max: 2}
-	}
-	for op := peerCowCapture; op <= peerCowSync; op++ {
-		result[fmt.Sprintf("%04x", op)] = operationSemantics{Emit: 1, Min: 1, Max: 1}
 	}
 	// Older peers may send legacy operations; owner-result PUT envelopes must
 	// never be emitted to a peer that would interpret their framed image as input.
 	for _, op := range []uint16{peerReplicaPrepare, peerReplicaReady, peerReplicaChunk, peerReplicaCommit, peerReplicaCommitted, peerReplicaAbort, peerReplicaForget} {
 		result[fmt.Sprintf("%04x", op)] = operationSemantics{Emit: 3, Min: 2, Max: 3}
 	}
-	result[fmt.Sprintf("%04x", client.BucketClone)] = operationSemantics{Emit: 3, Min: 3, Max: 3}
-	for _, op := range []uint16{client.PeerControlReserve, client.PeerControlPrepare, client.PeerControlCommit, client.PeerControlApply, client.PeerControlRelease, client.PeerControlAbort} {
-		result[fmt.Sprintf("%04x", op)] = operationSemantics{Emit: 3, Min: 3, Max: 3}
-	}
-	result[fmt.Sprintf("%04x", client.BucketDelete)] = operationSemantics{Emit: 3, Min: 2, Max: 3}
+	result[fmt.Sprintf("%04x", client.BucketDetach)] = operationSemantics{Emit: 1, Min: 1, Max: 1}
 	result[fmt.Sprintf("%04x", client.BucketReleaseID)] = operationSemantics{Emit: 1, Min: 1, Max: 1}
-	result[fmt.Sprintf("%04x", peerCowCapture)] = operationSemantics{Emit: 2, Min: 2, Max: 2}
+
 	for _, op := range []uint16{peerForceReplicaState, clusterJoinStatus, clusterJoinInfo, clusterJoinPrepare} {
 		result[fmt.Sprintf("%04x", op)] = operationSemantics{Emit: 1, Min: 1, Max: 1}
 	}
 	result[fmt.Sprintf("%04x", clusterJoinChallenge)] = operationSemantics{Emit: 1, Min: 1, Max: 1}
-	// Directed inheritance changes which namespaces may supply a read and
-	// which dependants need a preimage. Never let an undirected peer consume
-	// the new catalog or serve a read through a descendant.
-	result[fmt.Sprintf("%04x", client.BucketClone)] = operationSemantics{Emit: 4, Min: 4, Max: 4}
-	for _, op := range []uint16{client.PeerControlReserve, client.PeerControlPrepare, client.PeerControlCommit, client.PeerControlApply, client.PeerControlRelease, client.PeerControlAbort} {
-		result[fmt.Sprintf("%04x", op)] = operationSemantics{Emit: 4, Min: 4, Max: 4}
-	}
-	for _, op := range []uint16{peerControlInfo, peerSystemChunk} {
-		result[fmt.Sprintf("%04x", op)] = operationSemantics{Emit: 3, Min: 3, Max: 3}
-	}
-	for op := peerCowCapture; op <= peerCowSync; op++ {
-		result[fmt.Sprintf("%04x", op)] = operationSemantics{Emit: 3, Min: 3, Max: 3}
+	// A peer that drops a generation could expose post-clone data.
+	for op, revision := range directedCOWRequiredSemantics() {
+		result[operationKey(op)] = operationSemantics{Emit: revision, Min: revision, Max: revision}
 	}
 	// Optional provenance parser contract: info revision 4 retains the same
 	// core fields and guarantees support for reference_lineage_complete in
 	// installed catalogs. Keep emitting revision 3 so ordinary mixed-cluster
 	// requests continue unchanged; fresh provenance requires every Max >= 4.
 	result[fmt.Sprintf("%04x", peerControlInfo)] = operationSemantics{Emit: 3, Min: 3, Max: 4}
-	// Revision 4 guarantees the deleting-source admission fence used by COW
-	// rebase. The body is unchanged; keep emitting 3 for mixed-cluster ordinary
-	// preservation. Rebase activation requires every member's Max >= 4.
-	result[fmt.Sprintf("%04x", peerCowMaterialize)] = operationSemantics{Emit: 3, Min: 3, Max: 4}
 	result[fmt.Sprintf("%04x", client.BucketDelete)] = operationSemantics{Emit: 4, Min: 2, Max: 4}
 
 	return result

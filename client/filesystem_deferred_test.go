@@ -304,13 +304,13 @@ func TestFilesystemNativeMutationsDeferUntilExplicitSync(t *testing.T) {
 			if p.fences.Load() != 1 {
 				t.Fatal("explicit Sync did not cover owner", p.fences.Load())
 			}
-			// Same native client remains durable outside the filesystem wrapper.
-			before := p.durable.Load()
-			if _, err = c.Put(ctx, ObjectID{91}, []byte("default durable"), PutOptions{}); err != nil {
+			// Raw native writes use the same negotiated visibility contract.
+			before := p.accepted.Load()
+			if _, err = c.Put(ctx, ObjectID{91}, []byte("default accepted"), PutOptions{}); err != nil {
 				t.Fatal(err)
 			}
-			if p.durable.Load() != before+1 {
-				t.Fatal("filesystem weakened raw client")
+			if p.accepted.Load() != before+1 {
+				t.Fatal("native write requested a checkpoint")
 			}
 
 		})

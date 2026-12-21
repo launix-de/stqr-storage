@@ -94,7 +94,7 @@ func TestManualGrowthAndBounds(t *testing.T) {
 }
 
 func TestStorageGrowthRecoveryAfterCommittedLayout(t *testing.T) {
-	s := testServer(t)
+	s := storageTestServer(t)
 	added := addTestVolume(t, s, "growth-recovery", "hdd", 1<<20)
 	b, _ := createProtocolBucket(t, s, "growth-recovery-data")
 	oid := volume.ObjectID{0x71}
@@ -123,11 +123,14 @@ func TestStorageGrowthRecoveryAfterCommittedLayout(t *testing.T) {
 	if err = s.Close(); err != nil {
 		t.Fatal(err)
 	}
-	reopened, err := openTransportTestNode(Options{ConfigPath: path})
+	reopened, err := openTestNode(Options{ConfigPath: path})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer reopened.Close()
+	if err := reopened.WaitStorageReady(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 	recovered, err := reopened.operation(op.ID)
 	if err != nil || recovered.State != "fulfilled" || reopened.volumes[added.VolumeID].config.SizeBytes != 2<<20 {
 		t.Fatal("growth not recovered", recovered, err)

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -32,6 +33,7 @@ const (
 
 type replicaManager struct {
 	server    *Server
+	call      func(context.Context, client.ID, uint16, []byte) ([]byte, error)
 	mu        sync.Mutex
 	uploads   map[volume.ID]*replicaUpload
 	resolving map[replicaResolution]struct{}
@@ -149,7 +151,9 @@ func (s *replicaSpool) Close() {
 }
 
 func newReplicaManager(s *Server) *replicaManager {
-	return &replicaManager{server: s, uploads: make(map[volume.ID]*replicaUpload), resolving: make(map[replicaResolution]struct{}), wake: make(chan struct{}, 1)}
+	return &replicaManager{server: s, call: func(ctx context.Context, node client.ID, op uint16, body []byte) ([]byte, error) {
+		return (peerControlParticipants{runtime: s.control}).call(ctx, node, op, body)
+	}, uploads: make(map[volume.ID]*replicaUpload), resolving: make(map[replicaResolution]struct{}), wake: make(chan struct{}, 1)}
 }
 func (r *replicaManager) signal() {
 	select {
@@ -177,30 +181,21 @@ func (s *Server) initReplicas() error {
 		if err != nil {
 			return err
 		}
-		err = h.ScanReplicas(func(x volume.ReplicaRecord) error {
-			if x.Binding.Sequence > r.sequence.Load() {
-				r.sequence.Store(x.Binding.Sequence)
-			}
-			return nil
-		})
-		h.Close()
-		if err != nil {
-			return err
+		// The high-water mark shares the replica transaction. Pre-index
+		// volumes used a small counter, so enter a fresh sequence domain once.
+		high := v.Header().ReplicaSequence
+		if high == 0 {
+			high = 1 << 63
 		}
-		// A restored PREPARED primary has no durable COMMIT decision and could
-		// never have acknowledged this request. Explicitly abort that orphan;
-		// do not strand the object/lease waiting for a client that may be gone.
-		// Followers wait for their primary's decision, and decided writes finish.
-		h, err = v.Open(false)
-		if err != nil {
-			return err
+		if high > r.sequence.Load() {
+			r.sequence.Store(high)
 		}
-		err = h.ScanPendingReplicas(func(x volume.ReplicaRecord) error {
-			entry, ok := s.placement.Load().lookup(client.ID(x.Request.Key.Bucket), client.ObjectID(x.Request.Key.Object))
+		err = h.ScanReplicaWork(func(x volume.ReplicaRecord) error {
+			entry, ok := s.replicaEntry(x.Request.Key, &x.Binding)
 			if !ok || s.control == nil || len(entry.Locations) <= 1 || entry.Locations[0].Node != s.control.ledger.node || replicaSetHash(x.Request.Key.Bucket, entry) != x.Binding.SetHash {
 				return nil
 			}
-			if x.State == volume.ReplicaDecided || x.State == volume.ReplicaAborted {
+			if x.State == volume.ReplicaPublished || x.State == volume.ReplicaDecided || x.State == volume.ReplicaAborted {
 				r.resolveLater(v, x.Request.ID)
 				return nil
 			}
@@ -298,13 +293,11 @@ func replicaOpcode(op uint16) uint8 {
 }
 
 func (b *Bucket) prepareReplicated(ctx context.Context, v *volume.Volume, key volume.Key, entry client.RangeEntry, opcode uint16, offset, length uint64, src io.Reader, expected []byte, opts volume.Options, guard *stripelock.Guard) (volume.Result, error) {
-	h, acquired, err := v.TryOpenGuarded(true, guard)
+	h, err := tryObjectHandle(v, true, opts.Accepted, guard)
 	if err != nil {
 		return volume.Result{}, err
 	}
-	if !acquired {
-		return volume.Result{}, &metadataAdmissionWait{volume: v}
-	}
+
 	defer h.Close()
 	prior, known, err := h.ReplicaStatus(opts.RequestID)
 	if err != nil {
@@ -340,7 +333,12 @@ func (r *replicaManager) validate(header replicaHeader, actor client.ID) (*volum
 	if s.forceFrozen() {
 		return nil, fail(503, "replica mutations are frozen for explicit exclusion")
 	}
-	entry, ok := s.placement.Load().lookup(client.ID(header.Request.Key.Bucket), client.ObjectID(header.Request.Key.Object))
+	entry, ok := s.replicaEntry(header.Request.Key, &header.Binding)
+	// A newer binding can arrive while the committed diff is still in
+	// flight. A permanent rejection here would abort an otherwise valid PUT.
+	if ok && header.Binding.Epoch > entry.OwnerEpoch {
+		return nil, fail(503, "replica placement update pending")
+	}
 	if !ok || len(entry.Locations) < 2 || entry.State == 4 || entry.State == 5 || entry.Locations[0].Node != actor || header.Binding.Epoch != entry.OwnerEpoch || header.Binding.SetHash != replicaSetHash(header.Request.Key.Bucket, entry) {
 		return nil, fail(409, "replica authority changed")
 	}
@@ -381,8 +379,14 @@ func (s *Server) replicaAuthorityAttempt(m client.Message, actor client.ID) (rep
 	if m.Kind != client.Request {
 		return nil, fail(400, "replica transition requires a request")
 	}
+	if m.Opcode == peerReadCopy {
+		return s.validateReadCopy(m.Body, actor)
+	}
+	if m.Opcode == peerReplicaSync {
+		return nil, s.checkpointReplica(m.Body, actor)
+	}
 	if m.Opcode == peerReplicaTopologyReady || m.Opcode == peerReplicaTopologyCleanup {
-		return s.replicaTopologyMessage(m, actor)
+		return nil, client.ErrProtocol
 	}
 	if s.replicas == nil {
 		return nil, fail(503, "replication unavailable")
@@ -558,7 +562,7 @@ func (s *Server) replicaAuthorityAttempt(m client.Message, actor client.ID) (rep
 		}
 		var metadata *metadataAdmissionWait
 		if errors.As(err, &metadata) {
-			wait, e := s.waitUserMetadata(s.ctx, metadata.volume)
+			wait, e := s.waitUserMetadata(s.ctx, metadata.volume, header.Request.Key.Bucket)
 			if e != nil {
 				return nil, e
 			}
@@ -620,12 +624,9 @@ func (s *Server) publishReplicaLocal(m client.Message, header replicaHeader, act
 		localOptions.AdmissionTag = quotaTicket.tag
 		defer func() { s.finishPhysicalQuotaTicket(quotaTicket, err) }()
 	}
-	h, acquired, err := v.TryOpenGuarded(true, admission.guard)
+	h, err := tryObjectHandle(v, true, localOptions.Accepted || m.Opcode == peerReplicaForget, admission.guard)
 	if err != nil {
 		return nil, err
-	}
-	if !acquired {
-		return nil, &metadataAdmissionWait{volume: v}
 	}
 	defer h.Close()
 	switch m.Opcode {
@@ -635,20 +636,7 @@ func (s *Server) publishReplicaLocal(m client.Message, header replicaHeader, act
 		if header.Opcode == 3 {
 			return nil, ErrBucketForbidden
 		}
-		record, ok, e := h.ReplicaStatus(header.Request.ID)
-		if e != nil {
-			return nil, e
-		}
-		if !ok {
-			return nil, nil
-		}
-		if record.IsAppend() {
-			return nil, ErrBucketForbidden
-		}
-		if record.State != volume.ReplicaPublished || record.Binding != header.Binding || record.Request != header.Request {
-			return nil, volume.ErrPrecondition
-		}
-		return nil, h.ForgetRequest(header.Request.ID)
+		return nil, forgetPublished(h, header)
 	case peerReplicaReady:
 		u := readyUpload
 		_, e := h.RecordInfo(header.Request.Key)
@@ -693,9 +681,9 @@ func (s *Server) publishReplicaLocal(m client.Message, header replicaHeader, act
 			if record.Binding != header.Binding {
 				return nil, volume.ErrPrecondition
 			}
-			return nil, nil
+			return s.replicaMark(header.Request.Key.Bucket, v, h, localOptions.Accepted)
 		}
-		if err = h.DecideReplica(header.Request.ID, header.Binding); err != nil {
+		if err = h.DecideReplicaWithOptions(header.Request.ID, header.Binding, localOptions); err != nil {
 			return nil, err
 		}
 		s.noteBucketUsagePublication(header.Request.Key.Bucket)
@@ -705,7 +693,10 @@ func (s *Server) publishReplicaLocal(m client.Message, header replicaHeader, act
 				s.objectSubscriptions.publish(header.Request.Key, result.Info, h, v)
 			}
 		}
-		return nil, err
+		if err != nil {
+			return nil, err
+		}
+		return s.replicaMark(header.Request.Key.Bucket, v, h, localOptions.Accepted)
 	case peerReplicaCommitted:
 		record, ok, err := h.ReplicaStatus(header.Request.ID)
 		if err != nil {
@@ -732,79 +723,105 @@ func replicaWire(h replicaHeader) client.Encoder {
 	e.Blob(wire)
 	return e
 }
-func (r *replicaManager) call(ctx context.Context, node client.ID, op uint16, body []byte) ([]byte, error) {
-	return (peerControlParticipants{runtime: r.server.control}).call(ctx, node, op, body)
-}
 
-func (r *replicaManager) preparePeers(ctx context.Context, entry client.RangeEntry, header replicaHeader, src io.ReadSeeker) error {
-	// Reserve the caller-owned payload/header builders before allocation. The
-	// socket separately owns its encoded output. A tiny APPEND must not allocate
-	// a fixed 1 MiB buffer for each concurrently prepared replica operation.
-	var chunkSize uint64
-	if header.Opcode != 4 && header.Opcode != 5 {
-		chunkSize = min(header.Length, uint64(1<<20))
+// Each follower sees PREPARE, ordered chunks, READY, then the owner's
+// decision. Peers have distinct stores and use the same immutable binding.
+// A phase joins every RPC before advancing or returning an error. In
+// particular, no local success can race a follower still serving old bytes.
+func replicaPhase(locations []client.Location, send func(int, client.Location) error) error {
+	locations = requiredLocations(locations)
+	if len(locations) == 2 && locations[0].Role == 0 && locations[1].Role == 1 {
+		return send(1, locations[1])
 	}
-	credit, ok := r.server.reserveOperationMemory(ctx, 3*chunkSize+(16<<10))
-	if !ok {
-		return client.ErrWouldBlock
-	}
-	defer credit.Release()
-	for _, loc := range entry.Locations {
+	var wg sync.WaitGroup
+	failures := make([]error, len(locations))
+	for i, loc := range locations {
 		if loc.Role != 1 {
 			continue
 		}
-		header.Volume = volume.ID(loc.Volume)
-		e := replicaWire(header)
-		body, err := r.call(ctx, loc.Node, peerReplicaPrepare, e.B)
+		wg.Add(1)
+		go func() { defer wg.Done(); failures[i] = send(i, loc) }()
+	}
+	wg.Wait()
+	for _, err := range failures {
 		if err != nil {
-			return err
-		}
-		if bytes.Equal(body, []byte{1}) {
-			continue
-		}
-		if !bytes.Equal(body, []byte{0}) {
-			return client.ErrProtocol
-		}
-		if header.Opcode != 4 && header.Opcode != 5 {
-			if _, err = src.Seek(0, io.SeekStart); err != nil {
-				return err
-			}
-			buf := make([]byte, int(chunkSize))
-			for offset := uint64(0); offset < header.Length; {
-				n := min(uint64(len(buf)), header.Length-offset)
-				if _, err = io.ReadFull(src, buf[:n]); err != nil {
-					return err
-				}
-				chunk := replicaWire(header)
-				chunk.U64(offset)
-				chunk.Blob(buf[:n])
-				if _, err = r.call(ctx, loc.Node, peerReplicaChunk, chunk.B); err != nil {
-					return err
-				}
-				offset += n
-			}
-		}
-		if _, err = r.call(ctx, loc.Node, peerReplicaReady, e.B); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func (r *replicaManager) preparePeers(ctx context.Context, entry client.RangeEntry, header replicaHeader, src io.ReadSeeker) error {
+	// Read the shared stream once. Limit total in-flight payload across followers.
+	followers := uint64(max(1, len(entry.Locations)-1))
+	var chunkSize uint64
+	if header.Opcode != 4 && header.Opcode != 5 {
+		chunkSize = min(header.Length, (1<<20)/followers)
+	}
+	credit, ok := r.server.reserveOperationMemory(ctx, (1+2*followers)*chunkSize+followers*(16<<10))
+	if !ok {
+		return client.ErrWouldBlock
+	}
+	defer credit.Release()
+	pending := make([]bool, len(entry.Locations))
+	var buf []byte
+	var offset uint64
+	phase := func(op uint16) error {
+		return replicaPhase(entry.Locations, func(i int, loc client.Location) error {
+			if op != peerReplicaPrepare && !pending[i] {
+				return nil
+			}
+			h := header
+			h.Volume = volume.ID(loc.Volume)
+			e := replicaWire(h)
+			if op == peerReplicaChunk {
+				e.U64(offset)
+				e.Blob(buf)
+			}
+			body, err := r.call(ctx, loc.Node, op, e.B)
+			if err == nil && op == peerReplicaPrepare {
+				if len(body) != 1 || body[0] > 1 {
+					return client.ErrProtocol
+				}
+				pending[i] = body[0] == 0
+			}
+			return err
+		})
+	}
+	if err := phase(peerReplicaPrepare); err != nil {
+		return err
+	}
+	if chunkSize > 0 && slices.Contains(pending, true) {
+		if _, err := src.Seek(0, io.SeekStart); err != nil {
+			return err
+		}
+		buf = make([]byte, chunkSize)
+		for offset < header.Length {
+			buf = buf[:min(chunkSize, header.Length-offset)]
+			if _, err := io.ReadFull(src, buf); err != nil {
+				return err
+			}
+			if err := phase(peerReplicaChunk); err != nil {
+				return err
+			}
+			offset += uint64(len(buf))
+		}
+	}
+	return phase(peerReplicaReady)
 }
 func (r *replicaManager) commitPeers(ctx context.Context, entry client.RangeEntry, header replicaHeader) error {
 	return r.decisionPeers(ctx, entry, header, peerReplicaCommit)
 }
 func (r *replicaManager) decisionPeers(ctx context.Context, entry client.RangeEntry, header replicaHeader, opcode uint16) error {
-	for _, loc := range entry.Locations {
-		if loc.Role != 1 {
-			continue
+	return replicaPhase(entry.Locations, func(_ int, loc client.Location) error {
+		h := header
+		h.Volume = volume.ID(loc.Volume)
+		raw, err := r.call(ctx, loc.Node, opcode, replicaWire(h).B)
+		if err == nil && opcode == peerReplicaCommit && h.Options.Accepted {
+			return r.server.noteReplica(h.Request.Key.Bucket, loc, raw)
 		}
-		header.Volume = volume.ID(loc.Volume)
-		e := replicaWire(header)
-		if _, err := r.call(ctx, loc.Node, opcode, e.B); err != nil {
-			return err
-		}
-	}
-	return nil
+		return err
+	})
 }
 
 func (r *replicaManager) abortPrepared(ctx context.Context, v *volume.Volume, entry client.RangeEntry, record volume.ReplicaRecord, status uint16) error {
@@ -840,20 +857,31 @@ func (r *replicaManager) resolveOne(key replicaResolution) bool {
 	if err != nil {
 		return false
 	}
-	record, known, err := h.PendingReplicaStatus(key.id)
+	record, known, err := h.ReplicaStatus(key.id)
 	h.Close()
 	if err != nil {
 		return false
 	}
-	if !known || record.State != volume.ReplicaDecided && record.State != volume.ReplicaAborted {
+	if !known || record.State == volume.ReplicaPrepared || record.State == volume.ReplicaPublished && record.IsAppend() {
 		return true
 	}
-	entry, ok := s.placement.Load().lookup(client.ID(record.Request.Key.Bucket), client.ObjectID(record.Request.Key.Object))
+	entry, ok := s.replicaEntry(record.Request.Key, &record.Binding)
 	if !ok || len(entry.Locations) < 2 || entry.Locations[0].Node != s.control.ledger.node || replicaSetHash(record.Request.Key.Bucket, entry) != record.Binding.SetHash {
-		return false
+		// Once a new placement owns the object the old set must never issue
+		// FORGET against it. Unfinished decisions still need resolution.
+		return ok && record.State == volume.ReplicaPublished
 	}
 	ctx, cancel := context.WithTimeout(s.ctx, 2*time.Second)
 	header := replicaHeader{Request: record.Request, Binding: record.Binding, Options: volume.Options{RequestID: record.Request.ID}}
+	// Retain the owner's replay result until every follower has acknowledged
+	// FORGET. A dropped reply leaves only idempotent cleanup to retry.
+	if record.State == volume.ReplicaPublished {
+		defer cancel()
+		if r.decisionPeers(ctx, entry, header, peerReplicaForget) != nil {
+			return false
+		}
+		return r.withLocalAdmission(ctx, key.store, record, func(h *volume.Handle) error { return forgetPublished(h, header) }) == nil
+	}
 	if record.State == volume.ReplicaAborted {
 		err = r.decisionPeers(ctx, entry, header, peerReplicaAbort)
 	} else {
@@ -863,7 +891,7 @@ func (r *replicaManager) resolveOne(key replicaResolution) bool {
 	if err != nil {
 		return false
 	}
-	return r.finishDecidedLocally(s.ctx, key.store, record) == nil
+	return r.finishDecidedLocally(s.ctx, key.store, record) == nil && (record.State == volume.ReplicaAborted || record.IsAppend())
 }
 
 // Upload expiry and durable per-write completion are event driven. No idle
@@ -929,51 +957,20 @@ func (r *replicaManager) start() {
 	}()
 }
 
-// All copies are published before temporary non-APPEND operation evidence is
-// released. Missing evidence is idempotent; unfinished decisions are never GC'd.
-func (r *replicaManager) forgetCompletedPeers(ctx context.Context, entry client.RangeEntry, header replicaHeader) error {
-	return r.decisionPeers(ctx, entry, header, peerReplicaForget)
-}
-func (b *Bucket) releaseCompletedResult(ctx context.Context, v *volume.Volume, entry client.RangeEntry, header replicaHeader) error {
-	s := b.server
-	if err := s.replicas.forgetCompletedPeers(ctx, entry, header); err != nil {
-		return fail(503, "published write is waiting for replica result cleanup: "+err.Error())
+func forgetPublished(h *volume.Handle, header replicaHeader) error {
+	record, ok, e := h.ReplicaStatus(header.Request.ID)
+	if e != nil {
+		return e
 	}
-	var retry objectAdmissionRetry
-	for {
-		admission, err := acquireObjectAdmission(ctx, b, principal{cowInternal: true}, header.Request.Key.Object, header.Request.ID, true, &retry)
-		if err != nil {
-			return err
-		}
-		err = func() error {
-			current, known := s.placement.Load().lookup(client.ID(b.ID()), client.ObjectID(header.Request.Key.Object))
-			if !known || current.OwnerEpoch != header.Binding.Epoch || replicaSetHash(b.ID(), current) != header.Binding.SetHash {
-				return nil
-			}
-			h, acquired, err := v.TryOpenGuarded(true, admission.guard)
-			if err != nil {
-				return err
-			}
-			if !acquired {
-				return &metadataAdmissionWait{volume: v}
-			}
-			defer h.Close()
-			record, ok, err := h.ReplicaStatus(header.Request.ID)
-			if err != nil {
-				return err
-			}
-			if !ok {
-				return nil
-			}
-			if record.State != volume.ReplicaPublished || record.Binding != header.Binding || record.Request != header.Request {
-				return volume.ErrPrecondition
-			}
-			return h.ForgetRequest(header.Request.ID)
-		}()
-		admission.Close()
-		if retry.include(err) {
-			continue
-		}
-		return err
+	if !ok {
+		return nil
 	}
+	if record.IsAppend() {
+		return ErrBucketForbidden
+	}
+	if record.State != volume.ReplicaPublished || record.Binding != header.Binding || record.Request != header.Request {
+		return volume.ErrPrecondition
+	}
+	_, e = h.ForgetRequestsAccepted([]volume.ID{header.Request.ID})
+	return e
 }

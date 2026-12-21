@@ -14,7 +14,7 @@ import (
 )
 
 func TestTicket32NativeOverwriteResultsAreBoundedAndAppendRetries(t *testing.T) {
-	s := testServer(t)
+	s := storageTestServer(t)
 	addTestVolume(t, s, "overwrite-results", "hdd", 8<<20)
 	b, _ := createProtocolBucket(t, s, "overwrite-results")
 	host := httptest.NewServer(s.Handler())

@@ -12,11 +12,12 @@ import (
 )
 
 func TestBucketConcurrentInitialPlacementDoesNotFailObjectWrites(t *testing.T) {
-	s := testServer(t)
+	s := storageTestServer(t)
 	addTestVolume(t, s, "initial-create-burst", "hdd", 16<<20)
 	b, _ := createProtocolBucket(t, s, "initial-create-burst")
-	if len(b.Describe().LocalVolumes) != 0 {
-		t.Fatal("fixture already pinned")
+	row, ok := s.placement.Load().lookup(client.ID(b.ID()), client.ObjectID{})
+	if !ok || len(row.Locations) != 1 || row.Locations[0].Volume == (client.ID{}) {
+		t.Fatal("creation did not publish the initial owner", row)
 	}
 	p := quotaPrincipal(t, s)
 	const count = 32
@@ -41,8 +42,9 @@ func TestBucketConcurrentInitialPlacementDoesNotFailObjectWrites(t *testing.T) {
 			t.Fatal("concurrent first-write metadata preparation failed", err)
 		}
 	}
-	if len(b.Describe().LocalVolumes) != 1 {
-		t.Fatal("first placement not published")
+	after, ok := s.placement.Load().lookup(client.ID(b.ID()), client.ObjectID{})
+	if !ok || len(after.Locations) != 1 || after.Locations[0] != row.Locations[0] || after.OwnerEpoch != row.OwnerEpoch {
+		t.Fatal("foreground writes changed placement", after)
 	}
 	for i := 0; i < count; i++ {
 		raw, _, err := b.Get(context.Background(), p, volume.ObjectID{byte(i)})

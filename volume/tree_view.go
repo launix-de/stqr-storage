@@ -32,7 +32,7 @@ func parseRawTreePage(data []byte, id ID) (rawTreePage, error) {
 			p.stride = 32
 		}
 	}
-	if p.kind < treeObjects || p.kind > treeReceipts || p.level > 32 || p.count > (PageSize-36)/p.stride || p.level > 0 && p.count == 0 {
+	if p.kind < treeObjects || p.kind > treeOutcomes || p.level > 32 || p.count > (PageSize-36)/p.stride || p.level > 0 && p.count == 0 {
 		return rawTreePage{}, ErrCorrupt
 	}
 	for i := 1; i < p.count; i++ {
@@ -87,7 +87,7 @@ func (v *Volume) lookupView(key indexKey) (uint64, error) {
 		}
 		if page.level == 0 {
 			i := page.lower(key, false)
-			if i < page.count && bytes.Equal(page.key(i), key[:]) {
+			if i < page.count && bytes.Equal(page.key(i), key[:page.keyBytes]) {
 				return page.value(i), nil
 			}
 			return 0, nil
@@ -136,7 +136,7 @@ func (v *Volume) walkRawIndex(lower, upper *indexKey, fn func([]byte, uint64) er
 			}
 		}
 		for i := start; i < p.count; i++ {
-			if upper != nil && bytes.Compare(p.key(i), upper[:]) >= 0 {
+			if upper != nil && bytes.Compare(p.key(i), upper[:p.keyBytes]) >= 0 {
 				break
 			}
 			if p.level == 0 {

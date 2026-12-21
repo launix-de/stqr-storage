@@ -12,7 +12,7 @@ import (
 	"github.com/launix-de/stqr-storage/volume"
 )
 
-func TestPlacementUnboundPressureRepairsImmediately(t *testing.T) {
+func TestPlacementPressureMovesOnlyAffectedGroup(t *testing.T) {
 	node := startDaemonTestNode(t, filepath.Join(t.TempDir(), "node.yaml"), nil, false)
 	s := node.node
 	hot := addReplicaDataVolume(t, s, "hot", "hdd", 16<<20)
@@ -20,51 +20,48 @@ func TestPlacementUnboundPressureRepairsImmediately(t *testing.T) {
 	group, foreign := volume.ID(client.NewRequestID()), volume.ID(client.NewRequestID())
 	storage := storagePolicy(DefaultBucketPolicy())
 	centralPGRequest(t, s, group, 0, PlacementMask{Storage: &storage, Nodes: []PlacementNode{{NodeID: s.cfg.Node.ID, Mode: VolumesWhitelist, Volumes: []string{hot.Identity().VolumeID.String(), cold.Identity().VolumeID.String()}}}})
-	centralPGRequest(t, s, foreign, 0, PlacementMask{Storage: &storage, Nodes: []PlacementNode{{NodeID: s.cfg.Node.ID, Mode: VolumesWhitelist, Volumes: []string{hot.Identity().VolumeID.String()}}}})
-	b := replicaTestBucket(t, s, group, "unbound")
+	b := replicaTestBucket(t, s, group, "movable")
+	row, ok := s.placement.Load().lookup(client.ID(b.ID()), client.ObjectID{})
+	if !ok {
+		t.Fatal("missing initial owner")
+	}
+	if row.Locations[0].Volume == client.ID(cold.Identity().VolumeID) {
+		hot, cold = cold, hot
+	}
+	centralPGRequest(t, s, foreign, 0, PlacementMask{Storage: &storage, Nodes: []PlacementNode{whitelistReplicaMask(s, hot)}})
 	fixed := replicaTestBucket(t, s, foreign, "other-pg")
 	payload := bytes.Repeat([]byte{0x51}, 1<<20)
-	put := func(store *volume.Volume, bucket volume.ID, object byte) {
+	actor := userPrincipal(t, s)
+	put := func(bucket *Bucket, key byte) {
 		t.Helper()
-		h, err := store.Open(true)
-		if err != nil {
-			t.Fatal(err)
-		}
-		_, err = h.Put(volume.Key{Bucket: bucket, Object: volume.ObjectID{object}}, payload, volume.Options{RequestID: volume.ID(client.NewRequestID())})
-		h.Close()
-		if err != nil {
+		if _, err := bucket.Put(context.Background(), actor, volume.ObjectID{key}, payload, parallelOpts()); err != nil {
 			t.Fatal(err)
 		}
 	}
-	put(hot, b.ID(), 1)
-	put(cold, b.ID(), 2)
-	before, _ := s.placement.Load().lookup(client.ID(b.ID()), client.ObjectID{})
-	if before.Locations[0].Volume != (client.ID{}) {
-		t.Fatal("fixture is not unpinned")
-	}
-	m := s.scopes.buildPlacementTargets(group.String(), s.bucketSnapshots())
-	if p, ok := s.scopes.nextPlacementTarget(m); ok {
-		t.Fatal("healthy unpinned map was consolidated", p)
+	put(b, 1)
+	put(b, 2)
+	publishGroup(t, s, group)
+	if _, ok := s.scopes.fixturePlacementStep(b.Describe()); ok {
+		t.Fatal("healthy owner moved")
 	}
 	fixedBefore, _ := s.placement.Load().lookup(client.ID(fixed.ID()), client.ObjectID{})
-	for i := byte(0); i < 11; i++ {
-		put(hot, fixed.ID(), i)
+	for i := byte(0); i < 8; i++ {
+		put(fixed, i)
 	}
-	// Apparent utilization imbalance is not a hardware bottleneck. Require an
-	// actual lazy free-space deficit before consolidating this valid cohort.
-	for i := byte(11); hot.Stats().AdmissionFreePhysical >= hot.Stats().CapacityPhysical/10; i++ {
+	publishGroup(t, s, group)
+	if _, ok := s.scopes.fixturePlacementStep(b.Describe()); ok {
+		t.Fatal("transient imbalance moved data")
+	}
+	for i := byte(8); hot.Stats().AdmissionFreePhysical >= hot.Stats().CapacityPhysical/10; i++ {
 		if i == 32 {
-			t.Fatal("fixture did not reach real headroom pressure")
+			t.Fatal("failed to fill volume")
 		}
-		put(hot, fixed.ID(), i)
+		put(fixed, i)
 	}
-	m = s.scopes.buildPlacementTargets(group.String(), s.bucketSnapshots())
-	p, ok := s.scopes.nextPlacementTarget(m)
-	if !ok || p.Volume != cold.Identity().VolumeID {
-		t.Fatal("did not retain the cold cohort", p, m.improvement)
-	}
-	if p.Physical > 2<<20 {
-		t.Fatal("move budget charged already-retained bytes", p.Physical)
+	publishGroup(t, s, group)
+	p := publishedMove(t, s, b)
+	if p.Volume != cold.Identity().VolumeID || p.Physical > 3<<20 {
+		t.Fatal("expected only the movable bucket", p)
 	}
 	if err := s.scopes.move(context.Background(), p); err != nil {
 		t.Fatal(err)
@@ -72,7 +69,7 @@ func TestPlacementUnboundPressureRepairsImmediately(t *testing.T) {
 	for _, object := range []byte{1, 2} {
 		data, _, err := b.Get(context.Background(), userPrincipal(t, s), volume.ObjectID{object})
 		if err != nil || !bytes.Equal(data, payload) {
-			t.Fatal("unbound payload", object, err)
+			t.Fatal("moved payload", object, err)
 		}
 	}
 	fixedAfter, _ := s.placement.Load().lookup(client.ID(fixed.ID()), client.ObjectID{})

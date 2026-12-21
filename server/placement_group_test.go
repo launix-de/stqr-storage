@@ -72,27 +72,15 @@ func installTestPlacementGroup(t *testing.T, s *Server, g PlacementGroup) {
 }
 
 func TestPlacementGroupConstrainsWritesAndSurvivesRestart(t *testing.T) {
-	s := testServer(t)
-	hdd := addTestVolume(t, s, "excluded", "hdd", 2<<20)
-	ssd := addTestVolume(t, s, "allowed", "ssd", 2<<20)
-	g := PlacementGroup{ID: pgID(9), Name: "one device", Revision: 1, Effective: PlacementMask{Version: 1, Nodes: []PlacementNode{{NodeID: s.running.Node.ID, Mode: VolumesWhitelist, Volumes: []string{ssd.VolumeID}}}}, Desired: &PlacementMask{Version: 2, Nodes: []PlacementNode{}}}
-	installTestPlacementGroup(t, s, g)
-	if stats := s.CollectStats(client.StatsFilter{}); !stats.NeedRebuild || stats.ReasonBits&(1<<6) == 0 {
-		t.Fatal("desired PG change was absent from generation-builder statistics")
-	}
-	draft := newTestBucket(t, "pg-data").Describe()
-	draft.Policy.PlacementGroup = g.ID
-	if _, err := s.buckets.Save(draft, 0); err != nil {
-		t.Fatal(err)
-	}
-	b, err := s.BucketByName("pg-data")
-	if err != nil {
-		t.Fatal(err)
-	}
-	user, err := s.findAccount(s.running.Auth.BootstrapAdmin.Username)
-	if err != nil {
-		t.Fatal(err)
-	}
+	n := startDaemonTestNode(t, t.TempDir()+"/placement.yaml", nil, false)
+	s := n.node
+	hdd := addTestVolume(t, s, "excluded", "hdd", 8<<20)
+	ssd := addTestVolume(t, s, "allowed", "ssd", 8<<20)
+	g := volume.ID(client.NewRequestID())
+	storage := storagePolicy(DefaultBucketPolicy())
+	centralPGRequest(t, s, g, 0, PlacementMask{Storage: &storage, Nodes: []PlacementNode{{NodeID: s.cfg.Node.ID, Mode: VolumesWhitelist, Volumes: []string{ssd.VolumeID}}}})
+	b := replicaTestBucket(t, s, g, "pg-data")
+	user := userPrincipal(t, s).User
 	key := volume.ObjectID{12}
 	if _, err := b.Put(context.Background(), principal{User: user}, key, []byte("payload"), volume.Options{RequestID: volume.ID{13}}); err != nil {
 		t.Fatal(err)
@@ -107,32 +95,20 @@ func TestPlacementGroupConstrainsWritesAndSurvivesRestart(t *testing.T) {
 	if err != nil || capacity.Available != s.volumes[ssd.VolumeID].store.Stats().AdmissionFreePhysical {
 		t.Fatal("quota preview included capacity outside the PG", err)
 	}
-	empty := PlacementGroup{ID: pgID(10), Name: "empty", Revision: 1, Effective: PlacementMask{Version: 1, Nodes: []PlacementNode{{NodeID: s.running.Node.ID, Mode: VolumesWhitelist}}}}
-	installTestPlacementGroup(t, s, empty)
-	draft = newTestBucket(t, "blocked").Describe()
-	draft.Policy.PlacementGroup = empty.ID
-	if _, err := s.buckets.Save(draft, 0); err != nil {
-		t.Fatal(err)
+	centralPGRequest(t, s, g, 1, PlacementMask{Storage: &storage, Nodes: []PlacementNode{{NodeID: s.cfg.Node.ID, Mode: VolumesWhitelist, Volumes: []string{hdd.VolumeID}}}})
+	if stats := s.CollectStats(client.StatsFilter{}); !stats.NeedRebuild {
+		t.Fatal("desired PG change missing")
 	}
-	blocked, _ := s.BucketByName("blocked")
-	if _, err := blocked.Put(context.Background(), principal{User: user}, key, []byte("no escape"), volume.Options{RequestID: volume.ID{14}}); statusOf(err) != 507 {
-		t.Fatal("empty whitelist did not fail with 507", err)
-	}
-	path := s.configPath
-	if err := s.Close(); err != nil {
-		t.Fatal(err)
-	}
-	reopened, err := openTransportTestNode(Options{ConfigPath: path})
+	reopened := restartDaemonTestNode(t, n).node
+	b, err = reopened.BucketByName("pg-data")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer reopened.Close()
-	b, _ = reopened.BucketByName("pg-data")
 	data, _, err := b.Get(context.Background(), principal{User: user}, key)
-	if err != nil || string(data) != "payload" || b.Describe().Policy.PlacementGroup != g.ID {
+	if err != nil || string(data) != "payload" || b.Describe().Policy.PlacementGroup != g.String() {
 		t.Fatal("PG or payload lost on restart", err)
 	}
-	if reopened.placementGroups.Load().allows(g.ID, reopened.running.Node.ID, ssd.VolumeID) != true {
+	if reopened.placementGroups.Load().allows(g.String(), reopened.running.Node.ID, ssd.VolumeID) != true {
 		t.Fatal("desired mask replaced effective mask before rebuild")
 	}
 }
@@ -144,7 +120,7 @@ func TestSystemMetadataUsesGeneralPlacementGroup(t *testing.T) {
 	if err != nil || system.Describe().Policy.PlacementGroup != systemPlacementGroup.String() {
 		t.Fatal("system policy has no PG reference", err)
 	}
-	stores := system.localVolumes()
+	stores := system.volumesFor(system.storageDescription())
 	if len(stores) != 1 || stores[0] != s.system {
 		t.Fatal("general bucket placement did not resolve the metadata PG")
 	}

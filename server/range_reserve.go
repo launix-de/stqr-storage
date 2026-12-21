@@ -72,7 +72,7 @@ func (r *rangeManager) restoreReservations() error {
 				h.Close()
 				return err
 			}
-			records, err := h.ScanBucketObjects(volume.ID(t.plan.Before.Bucket), after, 128)
+			records, err := t.plan.scanObjects(h, after, 128)
 			if err != nil {
 				h.Close()
 				return err
@@ -81,9 +81,6 @@ func (r *rangeManager) restoreReservations() error {
 				break
 			}
 			for _, record := range records {
-				if !t.plan.contains(record.Key.Object) {
-					continue
-				}
 				size, err := h.AllocatedPhysical(record.Key)
 				if err != nil {
 					h.Close()
@@ -95,17 +92,12 @@ func (r *rangeManager) restoreReservations() error {
 			next := records[len(records)-1].Key.Object
 			after = &next
 		}
-		err = h.ScanRequests(func(record volume.RequestRecord) error {
-			if err := r.server.ctx.Err(); err != nil {
-				return err
-			}
-			if record.Key.Bucket == volume.ID(t.plan.Before.Bucket) && t.plan.contains(record.Key.Object) {
-				used = addCapacity(used, 512)
-				found = true
-			}
+		h.Close()
+		err = r.walkReceipts(r.server.ctx, t.plan, store, func(rows []volume.RequestRecord) error {
+			used = addCapacity(used, uint64(len(rows))*512)
+			found = true
 			return nil
 		})
-		h.Close()
 		if err != nil {
 			return err
 		}

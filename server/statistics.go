@@ -116,12 +116,12 @@ func (c *statisticsIOCounters) rates() dashboardIORates {
 // A book is one source incarnation. Only the existing statistics publisher
 // advances it; readers, subscriptions, admin pages and placement never tick it.
 type statisticsBook struct {
-	mu                      sync.Mutex
-	node, boot              client.ID
-	sequence                uint64
-	observed                time.Time
-	received                time.Time
-	queueSample, queueSince time.Time
+	mu         sync.Mutex
+	node, boot client.ID
+	sequence   uint64
+	observed   time.Time
+	received   time.Time
+
 	peers                   map[client.ID]*statisticsBook
 	io, userIO              statisticsIOCounters
 	volumes, buckets, users map[string]*statisticsIOCounters
@@ -222,9 +222,13 @@ func (b *statisticsBook) observeSnapshot(snap client.StatsSnapshot, readUsers fu
 // Only the existing local statistics publisher advances this observation.
 // One full frame of aggregate admission delay means at least one foreground
 // request queued on average. A single stall cannot establish sustained load.
-func (r *statisticsBook) observeQueueDelay(now time.Time, delay time.Duration) bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
+type loadWindow struct {
+	queueSample, queueSince, coolSince time.Time
+	overloaded                         bool
+	delay                              time.Duration
+}
+
+func (r *loadWindow) observeQueueDelay(now time.Time, delay time.Duration) bool {
 	elapsed := now.Sub(r.queueSample)
 	r.queueSample = now
 	if elapsed < dashboardRateInterval || elapsed > 2*dashboardRateInterval || delay < elapsed {
@@ -232,7 +236,7 @@ func (r *statisticsBook) observeQueueDelay(now time.Time, delay time.Duration) b
 	} else if r.queueSince.IsZero() {
 		r.queueSince = now.Add(-elapsed)
 	}
-	return !r.queueSince.IsZero() && now.Sub(r.queueSince) >= placementBalanceDwell
+	return !r.queueSince.IsZero() && now.Sub(r.queueSince) >= placementBalanceDwell && now.Add(-elapsed).Sub(r.queueSince) < placementBalanceDwell
 }
 
 // Local publication and received peer frames are the only sampling owners.
@@ -256,9 +260,7 @@ func (s *Server) observeStatistics(snap client.StatsSnapshot) {
 	if sampled && s.scopes != nil {
 		now := time.Unix(0, int64(snap.CapturedUnixNS))
 		s.scopes.sampleRangeStatistics(now, halfLife)
-		if s.statistics.observeQueueDelay(now, time.Duration(s.ioPriority.metadataWaitNS.Swap(0))) {
-			s.scopes.requestRebuild()
-		}
+		s.sampleLoad(now)
 	}
 }
 
@@ -311,8 +313,4 @@ func (b *statisticsBook) volumeSample(node, boot, id client.ID, now time.Time) (
 		}
 	})
 	return
-}
-func (b *statisticsBook) volumeForecast(node, boot, id client.ID, now time.Time) (read, write float64) {
-	frame := b.volumeSample(node, boot, id, now)
-	return frame.Read.Average, frame.Write.Average
 }

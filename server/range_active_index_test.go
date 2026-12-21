@@ -84,20 +84,26 @@ func TestRangeActiveIndexReplayLifecycle(t *testing.T) {
 }
 func TestRangeActiveIndexRecoveredHistoryAndGuard(t *testing.T) {
 	p := activeIndexPlan(t)
-	r := &rangeManager{node: p.Source, txns: map[[32]byte]*rangeTxn{}}
+	r := &rangeManager{server: &Server{}, node: p.Source, txns: map[[32]byte]*rangeTxn{}}
 	for i := 1; i <= 10000; i++ {
 		var id [32]byte
 		binary.LittleEndian.PutUint64(id[:], uint64(i))
 		r.txns[id] = &rangeTxn{plan: p, sourceDone: client.Proof{RecordSequence: 1}}
 	}
 	r.txns[p.id()] = &rangeTxn{plan: p, fenced: true}
-	if _, err := r.guardSnapshot(volume.ID(p.Before.Bucket), volume.ObjectID{}); err == nil {
-		t.Fatal("active source fence ignored")
+	release, err := r.guardSnapshot(volume.ID(p.Before.Bucket), volume.ObjectID{})
+	if err != nil {
+		t.Fatal("unreleased key lost its OLD reader", err)
+	}
+	release()
+	r.txns[p.id()].decision = &rangeCommit{}
+	if _, err = r.guardSnapshot(volume.ID(p.Before.Bucket), volume.ObjectID{}); err == nil {
+		t.Fatal("decided source still readable")
 	}
 	if len(r.activeTxns[volume.ID(p.Before.Bucket)]) != 1 {
 		t.Fatal("history entered active index")
 	}
-	release, err := r.guardSnapshot(volume.ID{99}, volume.ObjectID{})
+	release, err = r.guardSnapshot(volume.ID{99}, volume.ObjectID{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -168,7 +174,7 @@ func TestRangeActiveIndexDisjointIntervals(t *testing.T) {
 	p.Moving.PrefixBits = 1
 	q := p
 	q.Moving.Start[0] = 128
-	r := &rangeManager{node: p.Source, txns: map[[32]byte]*rangeTxn{{1}: {plan: p, fenced: true}, {2}: {plan: q}}}
+	r := &rangeManager{server: &Server{}, node: p.Source, txns: map[[32]byte]*rangeTxn{{1}: {plan: p, fenced: true, decision: &rangeCommit{}}, {2}: {plan: q}}}
 	bucket := volume.ID(p.Before.Bucket)
 	if _, err := r.guardSnapshot(bucket, volume.ObjectID{1}); err == nil {
 		t.Fatal("matching fenced half allowed")

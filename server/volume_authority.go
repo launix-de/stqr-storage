@@ -74,6 +74,26 @@ func (s *Server) dirtyVolumeAuthority() {
 // Recovery-only volumes participate solely in their committed imported scopes,
 // or in an explicit pinned placement. Unrelated unpinned ranges cannot see old
 // copies, even if an old object's numeric version exceeds their current value.
+// A recovered unpinned range is bound to the exact set witnessed by
+// every member. A zero volume alone never authorizes a new allocation.
+func (v *systemView) recoveredCohort(bucket client.ID, entry client.RangeEntry) []client.ID {
+	if o := v.recoveryOrigin(bucket, entry); o != nil {
+		return o.Volumes
+	}
+	return nil
+}
+func (v *systemView) recoveryOrigin(bucket client.ID, entry client.RangeEntry) *volumeRecoveryOrigin {
+	if v != nil && len(entry.Locations) == 1 && entry.Locations[0].Volume == (client.ID{}) {
+		for i := range v.manifest.VolumeRecoveries {
+			o := &v.manifest.VolumeRecoveries[i]
+			if o.Complete && o.Before.Bucket == bucket && o.Target == entry.Locations[0].Node && sameRangeAuthority(o.After, entry) {
+				return o
+			}
+		}
+	}
+	return nil
+}
+
 func (s *Server) volumeAllowedForEntry(bucket client.ID, entry client.RangeEntry, id volume.ID, view *systemView) bool {
 	if len(entry.Locations) == 0 {
 		return false
@@ -95,12 +115,8 @@ func (s *Server) volumeAllowedForEntry(bucket client.ID, entry client.RangeEntry
 	if loc.Volume != (client.ID{}) {
 		return loc.Volume == client.ID(id)
 	}
-	if view != nil {
-		for _, origin := range view.manifest.VolumeRecoveries {
-			if origin.Complete && origin.Before.Bucket == bucket && sameRangeAuthority(origin.After, entry) {
-				return hasControlNode(origin.Volumes, client.ID(id))
-			}
-		}
+	if ids := view.recoveredCohort(bucket, entry); ids != nil {
+		return hasControlNode(ids, client.ID(id))
 	}
 	s.mu.RLock()
 	managed := s.volumes[id.String()]
@@ -171,7 +187,7 @@ func (s *Server) planVolumeAuthorityLocked(allowances ...map[volume.ID]uint64) (
 	if r := s.scopes; r != nil {
 		r.mu.Lock()
 		for _, txn := range r.txns {
-			if txn.plan.Source == r.node && (txn.fenced || txn.fencing) && !txn.aborted && !txn.forceRetired {
+			if txn.plan.Source == r.node && txn.sourceClosed() && !txn.aborted && !txn.forceRetired {
 				fences = append(fences, fence{txn.plan.Before.Bucket, txn.plan.Before.Entries[0], txn.plan.id()})
 			}
 		}
@@ -281,26 +297,6 @@ func (s *Server) planVolumeAuthorityLocked(allowances ...map[volume.ID]uint64) (
 	a.wantedStores = stores
 	a.wantedIDs = ids
 	return targets, nil
-}
-func writeVolumeAuthority(store *volume.Volume, record volumeAuthorityRecord) error {
-	return writeVolumeAuthorityBudget(store, record, 0)
-}
-func writeVolumeAuthorityBudget(store *volume.Volume, record volumeAuthorityRecord, budget uint64, compact ...bool) error {
-	h, err := store.Open(true)
-	if err != nil {
-		return err
-	}
-	defer h.Close()
-	current, err := h.LocalMetadata()
-	if err != nil {
-		return err
-	}
-	useCompact := len(compact) > 0 && compact[0] || len(current) >= 4 && string(current[:4]) == "STVA"
-	raw, err := marshalStableVolumeAuthority(record, useCompact, current)
-	if err != nil {
-		return err
-	}
-	return h.SetLocalMetadataWithOptions(raw, volume.Options{InFlightAllowance: budget})
 }
 
 // A committed location is the effective storage contract during a policy

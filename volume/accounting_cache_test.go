@@ -445,7 +445,7 @@ func testFormat6AccountingUpgrade(t *testing.T, committed bool) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if upgraded.sb.Format != 7 {
+		if upgraded.sb.Format != FormatVersion {
 			t.Fatal("expected upgraded disk")
 		}
 		if err := upgraded.Close(); err != nil {

@@ -11,11 +11,10 @@ import (
 	"time"
 
 	"github.com/launix-de/stqr-storage/client"
-	"github.com/launix-de/stqr-storage/volume"
 )
 
 func TestBucketNameConnectionCanonicalIDAndRename(t *testing.T) {
-	s := testServer(t)
+	s := storageTestServer(t)
 	addTestVolume(t, s, "names", "hdd", 8<<20)
 	b, _ := createProtocolBucket(t, s, "my files Ä")
 	var mu sync.Mutex
@@ -152,7 +151,7 @@ func TestBucketNameConnectionAuthorizationAndFormat(t *testing.T) {
 }
 
 func TestBucketNameConnectionDoesNotReuseDeletingName(t *testing.T) {
-	s := testServer(t)
+	s := startDaemonTestNode(t, t.TempDir()+"/pending.yaml", nil, false).node
 	addTestVolume(t, s, "deleted-name", "hdd", 8<<20)
 	original, _ := createProtocolBucket(t, s, "reused-name")
 	host := httptest.NewServer(s.Handler())
@@ -172,12 +171,6 @@ func TestBucketNameConnectionDoesNotReuseDeletingName(t *testing.T) {
 	}
 	defer old.Close()
 	// Keep cleanup pending so name reuse is tested while the old ID still exists.
-	s.mu.Lock()
-	if s.bucketJobs == nil {
-		s.bucketJobs = make(map[volume.ID]bool)
-	}
-	s.bucketJobs[original.ID()] = true
-	s.mu.Unlock()
 	e := client.Encoder{}
 	e.ID(client.ID(original.ID()))
 	if _, status, _ := adminBucketMessage(t, s, client.BucketDelete, e.B); status != 202 {

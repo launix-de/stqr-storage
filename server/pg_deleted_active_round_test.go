@@ -29,10 +29,10 @@ func TestDeletedBucketCancelsUnfencedActivePGRound(t *testing.T) {
 	r := s.scopes
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if err = r.beginPG(ctx, p); err != nil {
+	if err = seedPGRound(r, p, true); err != nil {
 		t.Fatal(err)
 	}
-	if err = r.reserve(p); err != nil {
+	if err = seedReservedRange(r, p); err != nil {
 		t.Fatal(err)
 	}
 	group, _, _, err := s.pgForPlan(p)
@@ -50,22 +50,22 @@ func TestDeletedBucketCancelsUnfencedActivePGRound(t *testing.T) {
 	if _, status, _ := adminBucketMessage(t, s, client.BucketDelete, deletion.B); status != 202 {
 		t.Fatalf("bucket deletion status %d", status)
 	}
+	closed, err := r.cancelDeletedBucketRound(ctx, p)
+	if err != nil || !closed {
+		t.Fatalf("cancel before deletion: closed=%v err=%v", closed, err)
+	}
 	for {
 		if _, err = s.Bucket(bucket.ID()); errors.Is(err, ErrBucketNotFound) {
 			break
+		}
+		if err = r.advanceDeletion(ctx, s.currentSystem.Load(), bucket.Describe()); err != nil && statusOf(err) != 503 {
+			t.Fatal(err)
 		}
 		select {
 		case <-ctx.Done():
 			t.Fatal("bucket was not purged", ctx.Err())
 		case <-time.After(time.Millisecond):
 		}
-	}
-	if err = r.move(ctx, p); !errors.Is(err, ErrBucketNotFound) {
-		t.Fatalf("expected the live retry failure, got %v", err)
-	}
-	closed, err := r.cancelDeletedBucketRound(ctx, p)
-	if err != nil || !closed {
-		t.Fatalf("cancel deleted active PG: closed=%v err=%v", closed, err)
 	}
 	r.mu.Lock()
 	state := r.pgStates[group]

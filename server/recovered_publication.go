@@ -274,8 +274,5 @@ func (p *recoveredVolumePublication) RestorePending(ctx context.Context) error {
 		return err
 	}
 	p.server.dirtyVolumeAuthority()
-	for _, entry := range p.entries {
-		p.server.startVolumeMembership(entry.store)
-	}
 	return nil
 }

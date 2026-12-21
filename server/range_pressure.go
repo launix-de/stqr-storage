@@ -2,87 +2,251 @@
 package server
 
 import (
-	"bytes"
+	"context"
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
-	"time"
+	"maps"
+	"slices"
 )
 
 type rangePressure struct {
-	bucket    volume.ID
-	object    volume.ObjectID
-	needed    uint64
-	failed    volume.ID
-	requested time.Time
-	checked   time.Time
+	bytes, records uint64
+	bucket         volume.ID
+	object         volume.ObjectID
+	needed         uint64
+	failed         volume.ID
+	epoch          uint64
 }
 
-// Volatile scheduling hints are bounded; neither an admission promise nor an
-// ownership decision is made here. A retry recreates a dropped hint. All actual
-// movement still uses the normal durable source/target handoff barriers.
 func (r *rangeManager) requestSpace(bucket volume.ID, object volume.ObjectID, needed uint64, failed ...volume.ID) bool {
-	b, err := r.server.Bucket(bucket)
-	if err != nil {
+	image := r.server.placement.Load()
+	if image == nil {
 		return false
 	}
-	d := b.Describe()
-	if d.Policy.StorageStrategy == "ram" {
+	row, ok := image.lookup(client.ID(bucket), client.ObjectID(object))
+	if !ok || len(row.Locations) == 0 || row.Runtime != (client.ID{}) || row.Locations[0].Node != r.node {
 		return false
 	}
-	hint := rangePressure{bucket: bucket, object: object, needed: needed, requested: time.Now()}
-	if len(failed) > 0 {
-		hint.failed = failed[0]
+	disk := volume.ID(row.Locations[0].Volume)
+	if len(failed) > 0 && failed[0] != (volume.ID{}) {
+		disk = failed[0]
 	}
-	r.mu.Lock()
-	// A foreground retry must not repeatedly scan the bucket while the same
-	// durable handoff is already progressing. This is only a wait hint; it
-	// neither grants capacity nor acknowledges the original mutation.
-	for _, tx := range r.txns {
-		if tx.plan.Source == r.node && tx.plan.Before.Bucket == client.ID(bucket) && r.active(tx) && tx.plan.contains(object) {
-			r.mu.Unlock()
-			return true
-		}
-	}
-	for _, prior := range r.pressures {
-		if prior.bucket == bucket && prior.object == object {
-			if hint.failed == prior.failed && needed <= prior.needed && time.Since(prior.checked) < 750*time.Millisecond {
-				r.mu.Unlock()
-				return true
-			}
-			hint.requested = prior.requested
-			hint.needed = max(needed, prior.needed)
+	// An indivisible write larger than every disk cannot be helped by
+	// relocation. Reject it before queuing work, without choosing an owner.
+	s := r.server
+	s.mu.RLock()
+	possible := false
+	for _, v := range s.volumes {
+		if !v.config.System && v.config.SizeBytes > 0 && uint64(v.config.SizeBytes) >= needed {
+			possible = true
 			break
 		}
 	}
-	r.mu.Unlock()
-	hint.checked = time.Now()
-	_, ready := r.pressurePlan(hint)
-	if !ready && !r.awaitPressureStats(hint) {
-		r.mu.Lock()
-		for i, prior := range r.pressures {
-			if prior.bucket == bucket && prior.object == object {
-				r.pressures = append(r.pressures[:i], r.pressures[i+1:]...)
+	s.mu.RUnlock()
+	if !possible {
+		s.peerStatsMu.RLock()
+		for _, peer := range s.peerStats {
+			if peer.online && peer.snapshot != nil && slices.ContainsFunc(peer.snapshot.Volumes, func(v client.VolumeStats) bool { return v.CapacityPhysical >= needed }) {
+				possible = true
 				break
 			}
 		}
-		r.mu.Unlock()
+		s.peerStatsMu.RUnlock()
+		if !possible {
+			return false
+		}
+	}
+	return r.queuePressure(rangePressure{bucket: bucket, object: object, needed: needed, failed: disk, epoch: row.OwnerEpoch})
+}
+
+// Keep the maximum failed allocation per disk and placement leaf, not
+// one entry per write. A pending split can distinguish two keys in CUR.
+type pressureKey struct {
+	current, next rangeMetricKey
+	failed        volume.ID
+}
+
+func (r *rangeManager) queuePressure(h rangePressure) bool {
+	id, key := client.ID(h.bucket), client.ObjectID(h.object)
+	current, ok := r.server.placement.Load().metricKey(id, key)
+	if !ok {
 		return false
+	}
+	k := pressureKey{current: current, failed: h.failed}
+	if v := r.server.currentSystem.Load(); v != nil {
+		k.next, _ = v.next.metricKey(id, key)
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	for i, prior := range r.pressures {
-		if prior.bucket == bucket && prior.object == object {
-			r.pressures[i] = hint
-			r.requestRebuild()
-			return true
+	if r.pressures == nil {
+		r.pressures = make(map[volume.ID]map[pressureKey]*rangePressure)
+	}
+	if r.pressures[h.bucket] == nil {
+		r.pressures[h.bucket] = make(map[pressureKey]*rangePressure)
+	}
+	if old := r.pressures[h.bucket][k]; old != nil && old.needed >= h.needed {
+		return true
+	}
+	r.pressures[h.bucket][k] = &h
+	r.needRebuild.Store(true)
+	r.signalRebuild()
+	return true
+}
+
+func (r *rangeManager) prunePressureLocked(image *placementImage) {
+	if image != nil {
+		for bucket := range r.pressures {
+			if _, exists := image.bounds[client.ID(bucket)]; !exists {
+				delete(r.pressures, bucket)
+			}
 		}
 	}
-	if len(r.pressures) >= 128 {
-		r.pressures = r.pressures[1:]
+}
+
+func (r *rangeManager) hasPressure(ds []BucketDescription) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.pressures) == 0 {
+		return false
 	}
-	r.pressures = append(r.pressures, hint)
-	r.requestRebuild()
-	return true
+	return slices.ContainsFunc(ds, func(d BucketDescription) bool { return len(r.pressures[newVolumeID(d.ID)]) > 0 })
+}
+
+// Only the failed disk leaving this range resolves an outstanding failure.
+// A replica addition or split can increment OwnerEpoch without freeing space.
+func (r *rangeManager) pendingPressure(ds []BucketDescription, image *placementImage) (map[pressureKey]*rangePressure, []rangePressure) {
+	r.mu.Lock()
+	if len(r.pressures) == 0 {
+		r.mu.Unlock()
+		return nil, nil
+	}
+	selected := make(map[pressureKey]*rangePressure)
+	for _, desc := range ds {
+		maps.Copy(selected, r.pressures[newVolumeID(desc.ID)])
+	}
+	r.mu.Unlock()
+	var hints []rangePressure
+	for _, pending := range selected {
+		h := *pending
+		row, ok := image.lookup(client.ID(h.bucket), client.ObjectID(h.object))
+		if !ok || !slices.ContainsFunc(row.Locations, func(loc client.Location) bool {
+			return loc.Volume == client.ID(h.failed) || loc.Volume == (client.ID{})
+		}) {
+			continue
+		}
+		h.epoch = row.OwnerEpoch
+		hints = append(hints, h)
+	}
+	return selected, hints
+}
+
+// Limit the wire frame, never the number of ranges waiting for relief.
+const pressureFrame = 128
+
+func (r *rangeManager) forwardPressure(ctx context.Context, node client.ID, ds []BucketDescription) error {
+	selected, hints := r.pendingPressure(ds, r.server.placement.Load())
+	group := ds[0].Policy.PlacementGroup
+	load, _ := r.loads.Load(group)
+	for len(hints) > 0 || load != nil {
+		e := r.placementRequest(1)
+		if load != nil {
+			e.U8(load.(*loadTrigger).reasons)
+			e.ID(load.(*loadTrigger).bucket)
+		} else {
+			e.U8(0)
+		}
+		page := hints[:min(len(hints), pressureFrame)]
+		hints = hints[len(page):]
+		for _, h := range page {
+			e.ID(client.ID(h.bucket))
+			e.B = append(e.B, h.object[:]...)
+			e.V(h.epoch)
+			e.ID(client.ID(h.failed))
+			e.V(h.needed)
+			r.describePressure(&h)
+			e.V(h.bytes)
+			e.V(h.records)
+		}
+		if _, err := (peerControlParticipants{runtime: r.server.control}).call(ctx, node, peerPGPlacement, e.B); err != nil {
+			return err
+		}
+		if load != nil {
+			r.consumeLoad(group, load.(*loadTrigger))
+			load = nil
+		}
+	}
+	r.consumePressure(selected)
+	return nil
+}
+func (r *rangeManager) consumePressure(sent map[pressureKey]*rangePressure) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for k, h := range sent {
+		if m := r.pressures[h.bucket]; m[k] == h {
+			delete(m, k)
+			if len(m) == 0 {
+				delete(r.pressures, h.bucket)
+			}
+		}
+	}
+}
+func (r *rangeManager) receivePressure(actor client.ID, image *placementImage, d *client.Decoder) error {
+	kind := d.U8()
+	var group string
+	var bucket client.ID
+	if kind != 0 {
+		bucket = d.ID()
+		b, err := r.server.Bucket(volume.ID(bucket))
+		if err != nil || kind & ^uint8(loadStorage|loadNetwork|loadQuiet) != 0 {
+			return client.ErrProtocol
+		}
+		desc := b.storageDescription()
+		members, err := r.placementMembers(desc)
+		if err != nil || !hasControlNode(members, actor) || !hasControlNode(members, r.node) {
+			return ErrBucketForbidden
+		}
+		group = desc.Policy.PlacementGroup
+	}
+	var hints []rangePressure
+	for len(d.B) > 0 {
+		h := rangePressure{bucket: volume.ID(d.ID())}
+		copy(h.object[:], d.Take(32))
+		h.epoch = d.V()
+		h.failed = volume.ID(d.ID())
+		h.needed = d.V()
+		h.bytes, h.records = d.V(), d.V()
+		if d.Err != nil || len(hints) >= pressureFrame {
+			return client.ErrProtocol
+		}
+		row, ok := image.lookup(client.ID(h.bucket), client.ObjectID(h.object))
+		if !ok || row.OwnerEpoch != h.epoch {
+			return errControlConflict
+		}
+		if len(row.Locations) == 0 || row.Locations[0].Node != actor || !slices.ContainsFunc(row.Locations, func(loc client.Location) bool { return loc.Volume == client.ID(h.failed) }) {
+			return ErrBucketForbidden
+		}
+		b, err := r.server.Bucket(h.bucket)
+		if err != nil {
+			return err
+		}
+		members, err := r.placementMembers(b.storageDescription())
+		if err != nil || !hasControlNode(members, r.node) {
+			return errControlConflict
+		}
+		hints = append(hints, h)
+	}
+	if d.Done() != nil {
+		return client.ErrProtocol
+	}
+	if kind != 0 {
+		r.requestLoad(group, kind, bucket)
+	}
+	for _, h := range hints {
+		if !r.queuePressure(h) {
+			return errControlConflict
+		}
+	}
+	return d.Done()
 }
 
 // Set the latch before signalling. A reason arriving during a round belongs
@@ -91,6 +255,7 @@ func (r *rangeManager) requestRebuild() {
 	if r == nil {
 		return
 	}
+	r.allGroups.Store(true)
 	r.needRebuild.Store(true)
 	r.signalRebuild()
 }
@@ -102,120 +267,52 @@ func (r *rangeManager) signalRebuild() {
 	}
 }
 
-func (r *rangeManager) pressurePlan(hint rangePressure) (rangePlan, bool) {
-	s := r.server
-	before, ok := s.routingPatch(hint.bucket, hint.object)
-	if !ok || len(before.Entries) != 1 || len(before.Entries[0].Locations) != 1 || before.Entries[0].Locations[0].Node != r.node {
-		return rangePlan{}, false
+func (r *rangeManager) describePressure(h *rangePressure) {
+	p, ok := r.server.routingPatch(h.bucket, h.object)
+	if ok && p.Entries[0].Locations[0].Node == r.node && p.Entries[0].OwnerEpoch == h.epoch {
+		h.bytes, _, h.records, _ = r.placementCostTotals(p, p.Entries[0])
 	}
-	b, err := s.Bucket(hint.bucket)
-	if err != nil {
-		return rangePlan{}, false
-	}
-	destinations, _ := r.destinations(b.Describe(), true)
-	old := before.Entries[0]
-	failed := hint.failed
-	selected, _, found, selectErr := b.selectVolume(b.Describe(), volume.Key{Bucket: hint.bucket, Object: hint.object}, volume.ID{}, true)
-	existing := selectErr == nil && found
-	if failed == (volume.ID{}) && selected != nil {
-		failed = selected.Identity().VolumeID
-	}
-	costOf, closeCosts := r.rangeCosts(before)
-	defer closeCosts()
-	for _, destination := range destinations {
-		if destination.node == r.node && (old.Locations[0].Volume == destination.volume.ID || failed == volume.ID(destination.volume.ID)) {
-			continue
-		}
-		if destination.free < hint.needed {
-			continue
-		}
-		// Capacity pressure blocks the foreground writer. An otherwise huge
-		// destination must not make that writer wait for a whole bucket copy.
-		// Reclaim a useful bounded batch; one indivisible object may exceed
-		// this soft bound, but must still fit the destination's hard capacity.
-		budget := min(destination.free-hint.needed, max(hint.needed, uint64(4<<20)))
-		moving := old
-		cost, count, err := costOf(moving, nil)
-		if err != nil {
-			continue
-		}
-		// Keep updates to existing objects narrow. For new objects, move the
-		// largest containing range within the batch budget: isolating empty leaves
-		// never frees the full source and creates a handoff for every new ID.
-		for moving.PrefixBits < 256 && count > 0 && !(existing && count == 1) && (existing || cost > budget) && (count > 1 || cost > destination.free-hint.needed) {
-			left, right, e := client.SplitRange(moving)
-			if e != nil {
-				break
-			}
-			child := left
-			if bytes.Compare(hint.object[:], right.Start[:]) >= 0 {
-				child = right
-			}
-			childCost, childCount, e := costOf(child, nil)
-			if e != nil {
-				break
-			}
-			moving, cost, count = child, childCost, childCount
-		}
-		if cost <= destination.free-hint.needed {
-			plan, e := planRangeMove(before, moving, destination.node, volume.ID(destination.volume.ID), destination.volume.Class, cost)
-			if e == nil {
-				return plan, true
-			}
-		}
-	}
-	return rangePlan{}, false
 }
 
-// A stale low-free snapshot must not manufacture a hard 507 immediately
-// after cleanup freed the peer. Wait for a fresh capacity observation, not a
-// failure timeout; if all eligible fresh views still cannot fit it, reject.
-func (r *rangeManager) awaitPressureStats(hint rangePressure) bool {
-	before, known := r.server.routingPatch(hint.bucket, hint.object)
-	if !known || len(before.Entries[0].Locations) != 1 {
-		return false
-	}
-	b, err := r.server.Bucket(hint.bucket)
-	if err != nil {
-		return false
-	}
-	destinations, _ := r.destinations(b.Describe(), true)
-	old := before.Entries[0]
-	for _, destination := range destinations {
-		if destination.node == r.node && (old.Locations[0].Volume == destination.volume.ID || hint.failed == volume.ID(destination.volume.ID)) {
-			continue
-		}
-		if destination.capacity >= addCapacity(hint.needed, 64<<10) && destination.observed.Before(hint.requested) {
-			return true
-		}
-	}
-	return false
+type loadTrigger struct {
+	reasons uint8
+	bucket  client.ID
+	pending map[client.ID]uint8
 }
-func (r *rangeManager) nextPressure() (rangePlan, bool) { return r.nextPressureGroup("*") }
-func (r *rangeManager) nextPressureGroup(group string) (rangePlan, bool) {
-	r.mu.Lock()
-	hints := append([]rangePressure(nil), r.pressures...)
-	r.mu.Unlock()
-	for _, hint := range hints {
-		if group != "*" {
-			b, err := r.server.Bucket(hint.bucket)
-			if err != nil || b.Describe().Policy.PlacementGroup != group {
-				continue
+
+func (r *rangeManager) requestLoad(group string, kind uint8, bucket client.ID) {
+	for {
+		next := &loadTrigger{reasons: kind, bucket: bucket}
+		previous, loaded := r.loads.LoadOrStore(group, next)
+		if !loaded {
+			break
+		}
+		prior := previous.(*loadTrigger)
+		next.pending = maps.Clone(prior.pending)
+		if prior.bucket != bucket {
+			if next.pending == nil {
+				next.pending = map[client.ID]uint8{}
 			}
+			next.pending[prior.bucket] = prior.reasons
+			delete(next.pending, bucket)
 		}
-		plan, ok := r.pressurePlan(hint)
-		if !ok {
-			continue
+		if r.loads.CompareAndSwap(group, prior, next) {
+			break
 		}
-		r.mu.Lock()
-		for i, prior := range r.pressures {
-			if prior.bucket == hint.bucket && prior.object == hint.object {
-				r.pressures = append(r.pressures[:i], r.pressures[i+1:]...)
-				break
-			}
-		}
-		r.mu.Unlock()
-		return plan, true
 	}
-	return rangePlan{}, false
+	r.needRebuild.Store(true)
+	r.signalRebuild()
+}
+
+func (r *rangeManager) consumeLoad(group string, done *loadTrigger) {
+	for id, kind := range done.pending {
+		next := &loadTrigger{bucket: id, reasons: kind, pending: maps.Clone(done.pending)}
+		delete(next.pending, id)
+		if r.loads.CompareAndSwap(group, done, next) {
+			r.needRebuild.Store(true)
+			r.signalRebuild()
+		}
+		return
+	}
+	r.loads.CompareAndDelete(group, done)
 }

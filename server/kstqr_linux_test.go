@@ -129,7 +129,7 @@ func TestKSTQRVirtualMachine(t *testing.T) {
 	run("cc", "-static", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-o", filepath.Join(initrdRoot, "edit-retry"), filepath.Join(root, "tests/edit_retry.c"))
 	run("cc", "-static", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-o", filepath.Join(initrdRoot, "crash-reconnect"), filepath.Join(root, "tests/crash_reconnect.c"))
 	run("cc", "-static", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-o", filepath.Join(initrdRoot, "mmap-test"), filepath.Join(root, "tests/mmap.c"), "-lsqlite3", "-lm", "-ldl", "-lpthread")
-	s := testServer(t)
+	s := storageTestServer(t)
 	adaptive := os.Getenv("STQR_KERNEL_ADAPTIVE") == "1"
 	if adaptive {
 		run("cc", "-static", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-o", filepath.Join(initrdRoot, "adaptive"), filepath.Join(root, "tests/adaptive.c"))
@@ -512,7 +512,7 @@ func TestKSTQRVirtualMachine(t *testing.T) {
 					return
 				}
 			}
-			restarted, err := openTransportTestNode(Options{ConfigPath: s.configPath})
+			restarted, err := openTestNode(Options{ConfigPath: s.configPath})
 			if err != nil {
 				t.Logf("checkpoint handler %s failed: %v", r.URL.Path, err)
 				http.Error(w, err.Error(), 500)

@@ -217,7 +217,7 @@ func newImageSession(ctx context.Context, c config, lowerName, imageName string,
 			name = s.Username + "-" + s.Upper.String()
 		}
 		if clone {
-			err = client.CreatePrefixBucketWithID(ctx, creator.URI, creator.Username, creator.Password, name, client.BucketID(s.Upper))
+			err = client.CreatePrefixBucketCopyWithID(ctx, creator.URI, creator.Username, creator.Password, name, client.BucketID(s.Lower), client.BucketID(s.Upper))
 		} else {
 			s.Upper, err = createIDWithQuota(ctx, creator, name, s.Upper, quota)
 		}
@@ -225,7 +225,7 @@ func newImageSession(ctx context.Context, c config, lowerName, imageName string,
 			return
 		}
 		if clone {
-			err = cloneSessionRoot(ctx, creator, s.Lower, s.Upper)
+			err = rebaseSessionManifest(ctx, creator, s.Lower, s.Upper)
 		} else {
 			var conn *client.Client
 			conn, err = client.Dial(ctx, c.URI, c.Username, c.Password, s.Upper, "fs")
@@ -259,13 +259,7 @@ func newImageSession(ctx context.Context, c config, lowerName, imageName string,
 // The temporary ordinary account owns its username-prefixed destination.
 // It copies the published image through the server's generic bucket COW, then
 // makes the cloned image self-contained before the gateway publishes a claim.
-func cloneSessionRoot(ctx context.Context, c config, source, destination client.ID) error {
-	e := client.Encoder{}
-	e.ID(source)
-	e.ID(destination)
-	if _, err := control(ctx, c, client.BucketClone, e.B); err != nil {
-		return err
-	}
+func rebaseSessionManifest(ctx context.Context, c config, source, destination client.ID) error {
 	conn, err := client.Dial(ctx, c.URI, c.Username, c.Password, destination, "fs")
 	if err != nil {
 		return err

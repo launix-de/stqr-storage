@@ -39,9 +39,9 @@ func cowStatFSResult(t *testing.T, raw []byte) client.BucketSpace {
 	}
 	return out
 }
-func cowStatFSFixture(t *testing.T) (*Server, *Bucket, *Bucket, []*volume.Volume) {
+func cowStatFSFixture(t *testing.T, quota uint64) (*Server, *Bucket, *Bucket, []*volume.Volume) {
 	t.Helper()
-	s := testServer(t)
+	s := storageTestServer(t)
 	stores := []*volume.Volume{
 		addReplicaDataVolume(t, s, "cow-statfs-hdd", "hdd", 16<<20),
 		addReplicaDataVolume(t, s, "cow-statfs-ssd", "ssd", 16<<20),
@@ -55,6 +55,9 @@ func cowStatFSFixture(t *testing.T) (*Server, *Bucket, *Bucket, []*volume.Volume
 	s.mu.RUnlock()
 	source, _ := createProtocolBucket(t, s, "cow-statfs-source")
 	target, _ := createProtocolBucket(t, s, "cow-statfs-target")
+	if quota != 0 {
+		cowStatFSSetQuota(t, s, target, quota)
+	}
 	ctx := context.Background()
 	actor := userPrincipal(t, s)
 	for i := byte(1); i <= 64; i++ {
@@ -82,7 +85,7 @@ func assertCOWStatFSNoReads(t *testing.T, stores []*volume.Volume, before []volu
 	}
 }
 func TestCOWStatFSUnlimitedUsesPhysicalPoolWithoutScans(t *testing.T) {
-	s, _, target, stores := cowStatFSFixture(t)
+	s, _, target, stores := cowStatFSFixture(t, 0)
 	// Real RAM scalar reserves are protected; HDD can also consume SSD space.
 	if err := stores[0].SetGuaranteedReserve(1 << 20); err != nil {
 		t.Fatal(err)
@@ -116,8 +119,15 @@ func TestCOWStatFSUnlimitedUsesPhysicalPoolWithoutScans(t *testing.T) {
 	t.Logf("cold unlimited COW: metadata reads=0 usedPhysical=%d freePhysical=%d", got.Used, got.Free)
 }
 func TestCOWStatFSColdFiniteAndBusyUsageAreUnknownWithoutScans(t *testing.T) {
-	s, source, target, stores := cowStatFSFixture(t)
-	cowStatFSSetQuota(t, s, target, 4096)
+	s, source, target, stores := cowStatFSFixture(t, 4096)
+	// A private record invalidates the clone-time usage proof. The source
+	// still has exact primary counters even when the usage cache is cold.
+	if _, err := target.logicalUsage(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := target.Put(context.Background(), userPrincipal(t, s), volume.ObjectID{65}, []byte("private"), volume.Options{RequestID: volume.ID(client.NewRequestID())}); err != nil {
+		t.Fatal(err)
+	}
 	target.usage.mu.Lock()
 	target.usage.valid = false
 	target.usage.mu.Unlock()
@@ -128,7 +138,10 @@ func TestCOWStatFSColdFiniteAndBusyUsageAreUnknownWithoutScans(t *testing.T) {
 	if _, err := s.executeBucketStatFS(context.Background(), cowStatFSRequest(target), userPrincipal(t, s)); statusOf(err) != 503 {
 		t.Fatal("cold logical COW usage must be unknown", err)
 	}
-	if _, err := source.administrativeUsage(context.Background(), userPrincipal(t, s)); statusOf(err) != 503 {
+	if used, err := source.administrativeUsage(context.Background(), userPrincipal(t, s)); err != nil || used != 256 {
+		t.Fatal("primary usage", used, err)
+	}
+	if _, err := target.administrativeUsage(context.Background(), userPrincipal(t, s)); statusOf(err) != 503 {
 		t.Fatal("cold dashboard COW usage must be unknown", err)
 	}
 	source.usage.mu.Lock()
@@ -147,12 +160,10 @@ func TestCOWStatFSColdFiniteAndBusyUsageAreUnknownWithoutScans(t *testing.T) {
 	assertCOWStatFSNoReads(t, stores, before)
 }
 func TestCOWStatFSKnownFiniteTracksCloneCASAndDelete(t *testing.T) {
-	s, source, target, _ := cowStatFSFixture(t)
-	cowStatFSSetQuota(t, s, target, 4096)
+	s, source, target, _ := cowStatFSFixture(t, 4096)
 	ctx := context.Background()
 	actor := userPrincipal(t, s)
-	// An explicit bootstrap/admin census may establish the initial scalar. A
-	// subsequent observational probe must use it, never initiate another census.
+	// Prime the usage cache from the primary counters and clone boundary.
 	for _, b := range []*Bucket{source, target} {
 		if _, err := b.logicalUsage(); err != nil {
 			t.Fatal(err)
@@ -198,7 +209,9 @@ func TestCOWStatFSClusterUsesPeerStatsWithoutOwnerStorageRequest(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	actor := userPrincipal(t, first.node)
-	if _, err := source.Put(ctx, actor, volume.ObjectID{1}, []byte("cluster-source"), volume.Options{Accepted: true, RequestID: volume.ID(client.NewRequestID())}); err != nil {
+	cl := quotaTestDial(t, ctx, first, source)
+	defer cl.Close()
+	if _, err := cl.Put(ctx, client.ObjectID{1}, []byte("cluster-source"), client.PutOptions{Accepted: true, RequestID: client.NewRequestID()}); err != nil {
 		t.Fatal(err)
 	}
 	if err := referenceAdminClone(t, first.node, source, target); err != nil {
@@ -262,7 +275,7 @@ func TestCOWStatFSClusterUsesPeerStatsWithoutOwnerStorageRequest(t *testing.T) {
 }
 
 func TestCOWStatFSCancelledRecoveryPageDoesNotReadStorage(t *testing.T) {
-	s, source, target, stores := cowStatFSFixture(t)
+	s, source, target, stores := cowStatFSFixture(t, 0)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	g := buildCowTopology([]BucketDescription{source.Describe(), target.Describe()})

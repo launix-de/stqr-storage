@@ -177,41 +177,6 @@ func (stamp quotaOwnershipStamp) includesEntry(k volume.Key, imported bool, entr
 	return stamp.general
 }
 
-// Recovery admission measures the prospective owner map before publishing it,
-// including staged rescued disks. HOLD bytes cannot silently bypass a finite
-// physical quota merely because they were absent from the old live map.
-func (b *Bucket) plannedPhysicalUsage(view *systemView) (uint64, error) {
-	s := b.server
-	stores := s.quotaVolumes()
-	s.mu.RLock()
-	for _, v := range s.recoveryVolumes {
-		stores = append(stores, v.store)
-	}
-	s.mu.RUnlock()
-	node, _ := parseID(s.cfg.Node.ID)
-	var total uint64
-	for _, v := range stores {
-		vid := v.Identity().VolumeID
-		h, err := v.Open(false)
-		if err != nil {
-			return 0, err
-		}
-		n, err := h.StorageUsageWhere(func(k volume.Key) bool {
-			if k.Bucket != b.ID() {
-				return false
-			}
-			entry, known := view.placement.lookup(client.ID(k.Bucket), client.ObjectID(k.Object))
-			return known && entry.State != 4 && entry.State != 5 && len(entry.Locations) > 0 && entry.Locations[0].Node == client.ID(node) && s.volumeAllowedForEntry(client.ID(k.Bucket), entry, vid, view)
-		})
-		h.Close()
-		if err != nil {
-			return 0, err
-		}
-		total = addCapacity(total, n)
-	}
-	return total, nil
-}
-
 // OwnershipCheckpointKey describes only the normalized ownership predicate, not
 // map epochs, accounts, or envelope revisions. The sidecar is a derived cache;
 // the volume independently binds it to its exact durable checkpoint.

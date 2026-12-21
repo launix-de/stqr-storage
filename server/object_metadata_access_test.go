@@ -15,7 +15,7 @@ import (
 // Metadata visibility is a generic object capability. It does not depend on a
 // frontend format, and must never turn APPEND into a content-read/write grant.
 func TestObjectMetadataAppendAccess(t *testing.T) {
-	s := testServer(t)
+	s := storageTestServer(t)
 	addTestVolume(t, s, "logs", "hdd", 8<<20)
 	b, _ := createProtocolBucket(t, s, "logs")
 	user := bucketProtocolUser(t, s)

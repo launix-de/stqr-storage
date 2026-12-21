@@ -13,7 +13,7 @@ import (
 func TestAcceptedProtocolBarrier(t *testing.T) {
 	s, reader, writer, ctx := subscriptionClients(t)
 	id := client.ObjectID{0xa1}
-	info, err := writer.Put(ctx, id, []byte("accepted"), client.PutOptions{RequestID: client.NewRequestID(), Accepted: true})
+	info, err := writer.Put(ctx, id, []byte("accepted"), client.PutOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -193,8 +193,9 @@ func TestAcceptedCleanupDoesNotStartCheckpoint(t *testing.T) {
 
 func TestAcceptedCrossOwnerSubscriptionDependency(t *testing.T) {
 	source, target := startAutomaticDaemonPair(t, false)
-	addTestVolume(t, source.node, "data", "hdd", 32<<20)
-	addTestVolume(t, target.node, "data", "hdd", 32<<20)
+	origin := addReplicaDataVolume(t, source.node, "data", "hdd", 32<<20)
+	destination := addReplicaDataVolume(t, target.node, "data", "hdd", 32<<20)
+	awaitReplicaDestinations(t, source.node, 2)
 	b, _ := createProtocolBucket(t, source.node, "accepted-dependencies")
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -215,18 +216,15 @@ func TestAcceptedCrossOwnerSubscriptionDependency(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var destination *volume.Volume
-	target.node.mu.RLock()
-	for _, v := range target.node.volumes {
-		if !v.config.System {
-			destination = v.store
-		}
+	if before.Entries[0].Locations[0].Node == target.node.scopes.node {
+		source, target = target, source
+		origin, destination = destination, origin
 	}
-	target.node.mu.RUnlock()
 	plan, err := planRangeMove(before, moving, target.node.control.ledger.node, destination.Identity().VolumeID, uint8(volume.HDD), 1<<20)
 	if err != nil {
 		t.Fatal(err)
 	}
+	splitNext(t, plan, source, target)
 	if err = source.node.scopes.move(ctx, plan); err != nil {
 		t.Fatal(err)
 	}
@@ -253,14 +251,6 @@ func TestAcceptedCrossOwnerSubscriptionDependency(t *testing.T) {
 	if _, _, err = waitSubscription(t, ctx, sub, "accepted dependency"); err != nil {
 		t.Fatal(err)
 	}
-	var origin *volume.Volume
-	source.node.mu.RLock()
-	for _, v := range source.node.volumes {
-		if !v.config.System {
-			origin = v.store
-		}
-	}
-	source.node.mu.RUnlock()
 	generation := origin.Header().Generation
 	// Explicit dependency publication: a connection/owner change itself must
 	// no longer force a checkpoint on the format-agnostic transport.

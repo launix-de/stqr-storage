@@ -32,7 +32,7 @@ struct sq_async {
     stqr_object_id object;
     unsigned op, wire_op, redirects, temporary;
     stqr_u64 offset, length, sequence, cut;
-    stqr_u64 retry_at, fence_deadline;
+    stqr_u64 retry_at, retry_deadline;
     int mutation, fire, error, status, transport_failed, ranged;
     stqr_commit_mark mark, receipt_mark;
     struct buf body;
@@ -307,7 +307,9 @@ static void async_fail(stqr_client *c,struct sq_channel *channel,int error) {
     for (i=0;i<64;i++)
         for (struct sq_async *p=c->async[i];p;p=p->next)
             if (p->channel==channel && (p->mutation || p->fire)) {
-                if(unknown_record(c,p)) {
+                if(p->body.lookup && !p->fire)continue;
+                /* No-ACK callers still need the failed submission surfaced at sync. */
+                if(p->body.lookup || unknown_record(c,p)) {
                     if (channel) channel->lost=1;
                     if (channel==c->active) c->durability_lost=1;
                 }
@@ -319,7 +321,7 @@ static void async_fail(stqr_client *c,struct sq_channel *channel,int error) {
         while(p) {
             next=p->next;
             if (p->channel==channel) {
-                async_finish(c,p,p->mutation?-EINPROGRESS:error,0,NULL,0,NULL);
+                async_finish(c,p,p->mutation&&!p->body.lookup?-EINPROGRESS:error,0,NULL,0,NULL);
             }
             p=next;
         }
@@ -347,6 +349,16 @@ void stqr_set_readable_handler(stqr_client *c,void (*ready)(void *),void *arg) {
 static int async_send(stqr_client *c,struct sq_async *p) {
     struct buf wrapped={0};struct buf *body=&p->body;
     int err,submitted=0;
+    if(body->lookup) {
+        /* Only the bucket and wire object ID go to the seed. Keep the
+         * logical request queued until poll dispatches its MAP_GET reply. */
+        struct buf query={.p=body->p,.n=48};
+        err=ensure_channel(c);if(err)return err;
+        p->channel=c->active;p->wire_op=0x10b;
+        err=message_send_tracked(c,1,p->wire_op,p->id,&query,&submitted);
+        p->transport_failed=err&&submitted;
+        return err;
+    }
     if(p->mutation>1)c->accepted_visibility=1;
     if(p->mutation && any_lost(c) && !accepted_visibility_after_loss(c,p->op,p->mutation) &&
        !guarded_full_cas(c,p))return -ESTALE;
@@ -392,7 +404,8 @@ static int async_submit_scoped(stqr_client *c,unsigned op,struct buf *body,stqr_
     p->id=id;p->object=object;p->op=op;p->mutation=mutation;p->fire=fire;
     p->offset=off;p->length=len;p->complete=cb;p->arg=arg;p->scope=scope;
     p->sequence=++c->async_sequence;p->cut=p->sequence-1;
-    if(cb==async_sync_done)p->fence_deadline=((struct async_sync_group *)arg)->deadline;
+    if(cb==async_sync_done)p->retry_deadline=((struct async_sync_group *)arg)->deadline;
+    if(op==0x110 || op==0x123)p->retry_deadline=sq_now_ms()+c->timeout;
     if(op==0x122)p->mark=c->pending_mark;
     if(op==0x119){
         struct buf mark=*body;mark.pos=16;
@@ -418,15 +431,23 @@ static int async_submit(stqr_client *c,unsigned op,struct buf *body,stqr_id id,
 static int async_headers(stqr_client *c,struct sq_async *p,struct buf *m,int *status) {
     struct buf headers={0};const stqr_u8 *raw;size_t n;stqr_u64 count,tags[64];unsigned i,j;
     *status=(int)readvar(m);raw=readblob(m,&n);headers.p=(stqr_u8 *)raw;headers.n=n;
-    c->query=p->object;c->query_valid=p->body.n>=80;c->redirect[0]=0;
+    const stqr_u8 *next=NULL;
+    c->query_valid=p->body.n>=80;c->redirect[0]=0;
+    if(c->query_valid)memcpy(c->query.bytes,p->body.p+16,32);
     count=readvar(&headers);if(count>64)headers.err=-EPROTO;
     for(i=0;i<count&&!headers.err;i++) {
         tags[i]=readvar(&headers);for(j=0;j<i;j++)if(tags[j]==tags[i])headers.err=-EPROTO;
         raw=readblob(&headers,&n);
-        if(tags[i]==2 && (*status==301||*status==302) && !headers.err)headers.err=redirect_patch(c,raw,n,*status);
+        if(tags[i]==50 && p->body.lookup && !headers.err){
+            if(n!=50)return -EPROTO;
+            next=raw;
+        }
+        if(tags[i]==2 && (*status==301||*status==302) && !headers.err)headers.err=redirect_patch(c,raw,n,*status,p->op,NULL);
         if((tags[i]==48||tags[i]==49) && !headers.err){struct buf mark={.p=(stqr_u8 *)raw,.n=n};headers.err=tags[i]==48?observe_mark(c,&mark):confirm_mark(c,&mark);mark.pos=0;if(!headers.err)headers.err=decode_mark(&mark,&p->receipt_mark);}
     }
     if(m->err||done(&headers)||*status<100||*status>599)return -EPROTO;
+    if(p->body.lookup && *status<300)
+        return redirect_patch(c,m->p+m->pos,m->n-m->pos,200,p->op,next);
     return 0;
 }
 static int async_decode_get(stqr_client *c,struct sq_async *p,struct buf *r,void **data,size_t *actual,stqr_info *info) {
@@ -550,7 +571,7 @@ static int async_retry_progress(stqr_client *c) {
     for(unsigned i=0;i<64;i++)for(struct sq_async *p=c->async[i];p;p=p->next) {
         if(p->channel!=c->active||!p->retry_at||p->retry_at>now)continue;
         p->retry_at=0;
-        if(p->fence_deadline&&now>=p->fence_deadline) {
+        if(p->retry_deadline&&now>=p->retry_deadline) {
             async_finish(c,p,-ETIMEDOUT,503,NULL,0,NULL);
             async_arm_deadline(c);return 1;
         }
@@ -579,26 +600,39 @@ static int async_dispatch(stqr_client *c,unsigned kind,unsigned op,const stqr_u8
     if(op!=p->wire_op)return -EPROTO;
     err=async_headers(c,p,m,&status);if(err)return err;
     c->status=status;
+    int lookup=p->body.lookup;
+    /* Failure to locate an owner cannot establish object absence. */
+    if(lookup && status==404)c->status=status=503;
     if(status==301)p->temporary=0;
     if(status==302 && ++p->temporary>(p->mutation?1U:2U))err=-ELOOP;
-    else if((status==301||status==302)&&c->redirect[0]&&++p->redirects<=16) {
+    else if(c->redirect[0] && (lookup || ++p->redirects<=16)) {
         char endpoint[512];stqr_u64 revision=c->redirect_revision,epoch=c->redirect_epoch;stqr_id runtime=c->redirect_runtime;
         memcpy(endpoint,c->redirect,sizeof(endpoint));
         err=select_endpoint(c,endpoint);
+        if(err==-ENOTCONN && c->nonblocking_owners && !p->fire)p->channel=c->active;
         if(!err && p->body.n>=80) {
             unsigned k;for(k=0;k<8;k++){p->body.p[48+k]=(stqr_u8)(revision>>(8*k));p->body.p[56+k]=(stqr_u8)(epoch>>(8*k));}
             memcpy(p->body.p+64,runtime.bytes,16);drop(&p->stream.data);memset(&p->stream,0,sizeof(p->stream));
+            p->body.lookup=0;
             err=async_send(c,p);
         }
-        if(!err)return 1;
+        if(!err){
+            if(lookup && p->fire)async_sync_progress(c);
+            return 1;
+        }
+        if(lookup)c->status=status=0;
     } else err=status>=300?status_errno(status):0;
-    if(p->fire){p->error=err;p->status=status;return 1;}
-    if(status==503&&c->timeout&&(p->op==0x119||
+    if(p->fire){
+        p->error=err;p->status=status;
+        if(lookup){p->body.lookup=0;async_sync_progress(c);}
+        return 1;
+    }
+    if(status==503&&c->timeout&&(p->op==0x110 || p->op==0x123 || p->op==0x119||
        (p->op==0x122&&!async_fence_write_failed(c,p)))) {
         stqr_u64 now=sq_now_ms();
-        if(!p->fence_deadline||now<p->fence_deadline) {
+        if(!p->retry_deadline||now<p->retry_deadline) {
             stqr_u64 delay=50;
-            if(p->fence_deadline&&p->fence_deadline-now<delay)delay=p->fence_deadline-now;
+            if(p->retry_deadline&&p->retry_deadline-now<delay)delay=p->retry_deadline-now;
             p->retry_at=now+delay;async_arm_deadline(c);return 1;
         }
         err=-ETIMEDOUT;
@@ -793,7 +827,7 @@ int stqr_get_async(stqr_client *c,stqr_object_id id,stqr_completion cb,void *arg
     struct buf b={0};stqr_id rid={{0}};int err;if(!c)return -EINVAL;
     if(c->encrypted&&!c->crypto_internal){if(!cb)return -EINVAL;
         return encrypted_read_async(c,id,0,cb,arg);}
-    reference(c,&b,id);number(&b,0,1);err=async_submit(c,0x100,&b,rid,id,0,0,0,0,cb,arg);drop(&b);return err;
+    reference_mode(c,&b,id,1,1);number(&b,0,1);err=async_submit(c,0x100,&b,rid,id,0,0,0,0,cb,arg);drop(&b);return err;
 }
 struct sq_range_read {
     stqr_client *client;
@@ -861,7 +895,7 @@ int stqr_get_range_async(stqr_client *c, stqr_object_id id, stqr_u64 off,
         if (err) sq_free(job);
         return err;
     }
-    reference(c,&b,id);
+    reference_mode(c,&b,id,1,1);
     number(&b,off,8);
     number(&b,len,8);
     number(&b,0,1);
@@ -879,7 +913,7 @@ int stqr_bucket_space_async(stqr_client *c,stqr_space *space,stqr_completion cb,
     return err;
 }
 int stqr_stat_async(stqr_client *c,stqr_object_id id,stqr_completion cb,void *arg) {
-    struct buf b={0};stqr_id rid={{0}};int err;if(!c)return -EINVAL;reference(c,&b,id);
+    struct buf b={0};stqr_id rid={{0}};int err;if(!c)return -EINVAL;reference_mode(c,&b,id,1,1);
     if(c->encrypted&&!c->crypto_internal){drop(&b);if(!cb)return -EINVAL;
         return encrypted_read_async(c,id,1,cb,arg);}
     err=async_submit(c,0x107,&b,rid,id,0,0,0,0,cb,arg);drop(&b);return err;
@@ -1280,7 +1314,7 @@ static void async_sync_done(void *arg,int error,int status,void *data,size_t n,c
  * requests retain their existing synchronous fallback. */
 static int async_prior_results(stqr_client *c,stqr_u64 cut) {
     for(unsigned i=0;i<64;i++)for(struct sq_async *p=c->async[i];p;p=p->next)
-        if(!p->fire && p->op!=0x122 && p->op!=0x119 && p->sequence<=cut)return 1;
+        if((!p->fire || p->body.lookup) && p->op!=0x122 && p->op!=0x119 && p->sequence<=cut)return 1;
     return 0;
 }
 static void async_sync_start(struct async_sync_group *g) {

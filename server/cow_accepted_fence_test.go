@@ -5,7 +5,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"fmt"
+
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -16,9 +16,8 @@ import (
 	"github.com/launix-de/stqr-storage/volume"
 )
 
-// This fixture intentionally places the inherited bytes on the other node.
-// Copying them into the writing bucket must await visibility, never fdatasync.
-// Preservation into a DIFFERENT linked bucket retains its stronger old barrier.
+// Even through a remote entry node, both preimages must be local to the
+// owner. Accepted writes remain buffered until an explicit sync.
 func TestCOWAcceptedPreservationSingleNode(t *testing.T)   { testCOWAcceptedPreservation(t, false) }
 func TestCOWAcceptedPreservationRemoteSource(t *testing.T) { testCOWAcceptedPreservation(t, true) }
 
@@ -27,7 +26,6 @@ func testCOWAcceptedPreservation(t *testing.T, remote bool) {
 	var source, target *Bucket
 	var dataVolumes []*volume.Volume
 	var sourceURL, targetURL string
-	var peerVolume *volume.Volume
 	if remote {
 		first, second := startAutomaticDaemonPair(t, false)
 		coordinator, targetNode, sourceNode = first.node, first.node, second.node
@@ -35,12 +33,13 @@ func testCOWAcceptedPreservation(t *testing.T, remote bool) {
 		peer := addReplicaDataVolume(t, sourceNode, "cow-accepted", "hdd", 16<<20)
 		dataVolumes = []*volume.Volume{local, peer}
 		reviewWaitDest(t, coordinator, 2)
-		source, _ = createProtocolBucket(t, coordinator, "cow-accepted-source")
-		target, _ = createProtocolBucket(t, coordinator, "cow-accepted-target")
-		peerVolume = peer
+		group := volume.ID(client.NewRequestID())
+		restrictPlacement(t, coordinator, group, 0, sourceNode, peer)
+		source = centralBucket(t, coordinator, group, "cow-accepted-source", 1<<20)
+		target = centralBucket(t, coordinator, group, "cow-accepted-target", 1<<20)
 		sourceURL, targetURL = targetNode.cfg.Node.Advertise, targetNode.cfg.Node.Advertise
 	} else {
-		coordinator = testServer(t)
+		coordinator = startDaemonTestNode(t, t.TempDir()+"/accepted.yaml", nil, false).node
 		sourceNode, targetNode = coordinator, coordinator
 		dataVolumes = []*volume.Volume{addReplicaDataVolume(t, coordinator, "cow-accepted", "hdd", 16<<20)}
 		source, _ = createProtocolBucket(t, coordinator, "cow-accepted-source")
@@ -77,22 +76,6 @@ func testCOWAcceptedPreservation(t *testing.T, remote bool) {
 	if err := src.Sync(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if remote {
-		before, ok := coordinator.routingPatch(source.ID(), volume.ObjectID(object))
-		if !ok {
-			t.Fatal("source placement missing")
-		}
-		if before.Entries[0].Locations[0].Node != sourceNode.control.ledger.node {
-			plan, err := planRangeMove(before, before.Entries[0], sourceNode.control.ledger.node, peerVolume.Identity().VolumeID, uint8(volume.HDD), 1<<20)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err = coordinator.scopes.move(ctx, plan); err != nil {
-				t.Fatal(err)
-			}
-		}
-	}
-
 	e := client.Encoder{}
 	e.ID(client.ID(source.ID()))
 	e.ID(client.ID(target.ID()))
@@ -101,13 +84,10 @@ func testCOWAcceptedPreservation(t *testing.T, remote bool) {
 	}
 	dst := dial(targetURL, target)
 	if remote {
-		owner, err := targetNode.cowOwner(target.ID(), volume.ObjectID(object))
-		if err != nil || !targetNode.cowLocal(owner) {
-			t.Fatal("target owner must be local", err)
-		}
-		owner, err = targetNode.cowOwner(source.ID(), volume.ObjectID(object))
-		if err != nil || targetNode.cowLocal(owner) {
-			t.Fatal("source must be a remote read", err)
+		a, ok := targetNode.routingPatch(target.ID(), volume.ObjectID(object))
+		b, found := targetNode.routingPatch(source.ID(), volume.ObjectID(object))
+		if !ok || !found || a.Entries[0].Locations[0] != b.Entries[0].Locations[0] {
+			t.Fatal("clone owners differ", a, b)
 		}
 	}
 	before := make(map[*volume.Volume]uint64)
@@ -131,6 +111,7 @@ func testCOWAcceptedPreservation(t *testing.T, remote bool) {
 			t.Fatalf("accepted inherited CAS checkpointed before explicit Sync: old=%d new=%d", before[v], got)
 		}
 	}
+	targetNode = sourceNode
 	localTarget, err := targetNode.Bucket(target.ID())
 	if err != nil {
 		t.Fatal(err)
@@ -185,10 +166,7 @@ func testCOWAcceptedPreservation(t *testing.T, remote bool) {
 	if err != nil || !bytes.Equal(actual, changed) {
 		t.Fatal("explicit Sync did not survive volume reopen", err)
 	}
-	// An accepted mutation of the source must still preserve another linked
-	// namespace before overwriting its sole preimage. This is deliberately a
-	// positive barrier control: local connection touches cannot certify a
-	// preservation stored on another owner/connection.
+	// The same volume orders the child preimage before the source overwrite.
 	preservedBefore := uint64(0)
 	for _, v := range dataVolumes {
 		preservedBefore += v.IOStats().SyncOps
@@ -204,8 +182,8 @@ func testCOWAcceptedPreservation(t *testing.T, remote bool) {
 	for _, v := range dataVolumes {
 		preservedAfter += v.IOStats().SyncOps
 	}
-	if preservedAfter <= preservedBefore {
-		t.Fatal("cross-bucket preservation barrier was removed")
+	if preservedAfter != preservedBefore {
+		t.Fatal("preservation forced a checkpoint for an accepted write")
 	}
 	if remote {
 		// A failed child CAS may still have accepted its inherited preimage. A later
@@ -245,24 +223,18 @@ func testCOWAcceptedPreservation(t *testing.T, remote bool) {
 		}
 	}
 	if remote {
-		// An old required owner remains unavailable storage, never a missing object
-		// or unsupported filesystem operation. Actual peer gates still report 426.
-		previous := sourceNode.compatibility.Load()
-		old := sourceNode.protocolVersion()
+		// A local read must not depend on the entry node's old remote COW protocol.
+		previous := coordinator.compatibility.Load()
+		old := coordinator.protocolVersion()
 		old.Operations = currentOperationSemantics()
-		old.Operations[fmt.Sprintf("%04x", peerCowCapture)] = operationSemantics{Emit: 2, Min: 2, Max: 2}
-		sourceNode.compatibility.Store(&old)
-		defer sourceNode.compatibility.Store(previous)
-		unknown := volume.ObjectID{0xff}
-		snap, err := targetNode.cowLogicalSnapshot(ctx, target.ID(), unknown, true)
-		snap.close()
-		if statusOf(err) != 503 {
-			t.Fatalf("incompatible COW read owner returned %v", err)
-		}
-		_, _, err = targetNode.cowPrepareWrite(ctx, localTarget, unknown, userPrincipal(t, targetNode), true)
-		if statusOf(err) != 503 {
-			t.Fatalf("incompatible COW mutation owner returned %v", err)
+		delete(old.Operations, "1090")
+		coordinator.compatibility.Store(&old)
+		defer coordinator.compatibility.Store(previous)
+		snap, err := targetNode.cowLogicalSnapshot(ctx, target.ID(), volume.ObjectID{0xff}, true)
+		if err != nil || snap != nil {
+			snap.close()
+			t.Fatal("local COW depended on remote capture", err)
 		}
 	}
-	t.Logf("accepted inherited CAS: implicit syncs=0 remote-source=%v explicit fence persisted generation=%d; cross-bucket barrier retained", remote, generation)
+	t.Logf("accepted inherited CAS: implicit syncs=0 remote-source=%v explicit fence persisted generation=%d", remote, generation)
 }

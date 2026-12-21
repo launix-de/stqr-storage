@@ -3,6 +3,9 @@ package server
 
 import (
 	"errors"
+	"slices"
+
+	"github.com/launix-de/stqr-storage/client"
 
 	"github.com/launix-de/stqr-storage/internal/stripelock"
 	"github.com/launix-de/stqr-storage/volume"
@@ -68,9 +71,6 @@ func (s *Server) installSystemView(view *systemView) error {
 		}
 	}
 }
-func (s *Server) installSystemAuthorityAttempt(view *systemView) error {
-	return s.installSystemAuthorityAttemptMask(view, nil)
-}
 func (s *Server) installSystemAuthorityAttemptMask(view *systemView, writes []stripelock.Index) error {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
@@ -122,13 +122,28 @@ func (s *Server) installSystemAuthorityAttemptMask(view *systemView, writes []st
 	for _, index := range writes {
 		mask.Add(index, true)
 	}
-	if s.systemRecoveryNeedsInventory(view, node) {
+	recovering := s.systemRecoveryNeedsInventory(view, node)
+	if recovering {
 		mask.Add(s.inventoryStripe(), true)
 	}
 	// Catch-up can install a committed view after its original control slot
 	// was retired. Bridge the RAM policy cut to native guaranteed-reserve
 	// installation with a process-local fence, independently of that slot.
-	followup, err := s.control.prepareFollowupAdmission(controlClaim{GlobalBarrier: true})
+	// An ordinary catalog publication with no quota floors has no second
+	// data-plane transition. The changed identities already cover the cut.
+	barrier := recovering || prior == nil || prior.manifest.Membership.Epoch != view.manifest.Membership.Epoch ||
+		len(prior.manifest.Quotas)+len(view.manifest.Quotas)+len(prior.manifest.QuotaReserves)+len(view.manifest.QuotaReserves) > 0
+	// An immediate additive successor retains all installed floors,
+	// credit epochs and current owners. Catch-up and recovery still fence.
+	if !recovering && prior != nil && view.manifest.Sequence == prior.manifest.Sequence+1 &&
+		len(view.manifest.Membership.Members) > len(prior.manifest.Membership.Members) &&
+		slices.Equal(view.manifest.QuotaReserves, prior.manifest.QuotaReserves) {
+		barrier = false
+	}
+	if pending := s.control.followup.Load(); pending != nil {
+		barrier = barrier || pending.claim.GlobalBarrier
+	}
+	followup, err := s.control.prepareFollowupAdmission(controlClaim{GlobalBarrier: barrier})
 	if err != nil {
 		return err
 	}
@@ -162,6 +177,22 @@ func (s *Server) installSystemAuthorityAttemptMask(view *systemView, writes []st
 	}, nil); err != nil {
 		return err
 	}
+	newLinks := make(map[volume.ID]uint64)
+	if prior != nil && view.manifest.Sequence == prior.manifest.Sequence+1 {
+		for _, d := range view.descriptions {
+			if d.PrefixOwnerID != "" && d.Revision == 1 && d.State == BucketActive && len(d.ClonePeers) == 0 {
+				id := newVolumeID(d.ID)
+				if _, known := prior.placement.bounds[client.ID(id)]; !known {
+					newLinks[id] = 0
+				}
+			}
+			if src := s.linkUsageSource(d, view.placement); src != nil {
+				if n, e := src.observedLogicalUsage(); e == nil {
+					newLinks[newVolumeID(d.ID)] = n
+				}
+			}
+		}
+	}
 	var placement *systemPlacementGuard
 	if s.scopes != nil {
 		placement, err = s.scopes.trySystemPlacement(view)
@@ -184,6 +215,7 @@ func (s *Server) installSystemAuthorityAttemptMask(view *systemView, writes []st
 	s.bucketGroupCounts = nil
 	s.pendingBucketPolicies, s.pendingBucketDeletions = 0, 0
 	names := make(map[string]*Bucket)
+
 	for _, d := range view.descriptions {
 		s.changeBucketGroupCounts(d, true)
 		id, _ := bucketID(d.ID)
@@ -200,17 +232,27 @@ func (s *Server) installSystemAuthorityAttemptMask(view *systemView, writes []st
 		}
 		s.invalidateBucketConnections(b, d)
 	}
-	pendingPolicies := s.pendingBucketPolicies
+	deletions := s.pendingBucketDeletions
 	s.bucketsByName = names
 	s.bucketMu.Unlock()
 	s.invalidateAccountChanges(old, next)
 	s.invalidateFrontendIssuers(view.manifest.Membership)
 	s.currentSystem.Store(view)
-	// Control release wakes the planner once the new policy can be acted on.
-	if s.scopes != nil && (prior != nil && (prior.manifest.Membership.Epoch != view.manifest.Membership.Epoch ||
-		prior.manifest.Groups != view.manifest.Groups) || view.groupImage != nil && view.groupImage.pending > 0 ||
-		view.placement != nil && (view.placement.underreplicatedBuckets != 0 || view.placement.failedRanges != 0) || pendingPolicies != 0) {
-		s.scopes.needRebuild.Store(true)
+	if deletions != 0 {
+		select {
+		case s.cleanupWake <- struct{}{}:
+		default:
+		}
+	}
+	// A published plan is already solved. Resume its workers after
+	// release, including a queued topology event at the promotion boundary.
+	if s.scopes != nil {
+		if prior != nil && prior.manifest.Membership.Epoch != view.manifest.Membership.Epoch {
+			s.scopes.allGroups.Store(true)
+			s.scopes.needRebuild.Store(true)
+		} else if len(view.next.bounds) > 0 || prior != nil && prior.next != nil && len(prior.next.bounds) > 0 || deletions != 0 {
+			s.scopes.needRebuild.Store(true)
+		}
 	}
 	if placement != nil {
 		placement.Publish()
@@ -218,6 +260,11 @@ func (s *Server) installSystemAuthorityAttemptMask(view *systemView, writes []st
 	} else {
 		s.resyncMovedSubscriptions(view.placement)
 		s.placement.Store(view.placement)
+	}
+	for id, n := range newLinks {
+		if child, e := s.Bucket(id); e == nil {
+			child.inheritCloneUsage(n)
+		}
 	}
 	// Native authority/config follow-up may discover independent keys. The
 	// complete RAM authority cut is published; no pooled guard crosses I/O.
@@ -272,6 +319,9 @@ func (s *Server) exportSystemBundle(root volume.ObjectID) (*systemBundle, error)
 	ids := append([]volume.ObjectID{root, view.manifest.Accounts, view.manifest.Groups}, view.manifest.Buckets...)
 	for _, ref := range view.manifest.Maps {
 		ids = append(ids, ref.Object)
+		if ref.Next != nil {
+			ids = append(ids, *ref.Next)
+		}
 	}
 	bundle := &systemBundle{Root: root, Objects: make(map[volume.ObjectID][]byte)}
 	for _, id := range ids {

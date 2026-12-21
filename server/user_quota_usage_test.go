@@ -4,10 +4,12 @@ package server
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
 	"math"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -34,7 +36,7 @@ func usageTestIO(s *Server) volume.IOStats {
 	return out
 }
 func TestUserQuotaUsageCacheOnlyAndMetadataRestamp(t *testing.T) {
-	s := testServer(t)
+	s := startDaemonTestNode(t, filepath.Join(t.TempDir(), "node.yaml"), nil, false).node
 	addTestVolume(t, s, "account-usage", "hdd", 8<<20)
 	owner := volume.ID{15: 61}.String()
 	b, _ := createProtocolBucket(t, s, "owned-usage")
@@ -52,7 +54,7 @@ func TestUserQuotaUsageCacheOnlyAndMetadataRestamp(t *testing.T) {
 	if after := usageTestIO(s); after != before {
 		t.Fatal("cold runtime accounting scanned media", before, after)
 	}
-	if n, err := b.primeLogicalUsage(); err != nil || n != 9 {
+	if n, err := b.logicalUsage(); err != nil || n != 9 {
 		t.Fatal(n, err)
 	}
 	before = usageTestIO(s)
@@ -76,9 +78,9 @@ func TestUserQuotaUsageCacheOnlyAndMetadataRestamp(t *testing.T) {
 	if after := usageTestIO(s); after != before {
 		t.Fatal("metadata restamp performed census", before, after)
 	}
-	view := &systemView{placement: s.placement.Load(), descriptions: s.bucketSnapshots()}
+
 	before = usageTestIO(s)
-	if n, err := s.plannedUserQuotaUsage(view, owner); err != nil || n != 9 {
+	if n, err := s.userQuotaCommittedAndPending(owner); err != nil || n != 9 {
 		t.Fatal("unchanged administrative cut", n, err)
 	}
 	if after := usageTestIO(s); after != before {
@@ -100,7 +102,7 @@ func TestUserQuotaUsageCacheOnlyAndMetadataRestamp(t *testing.T) {
 	}
 }
 func TestUserQuotaUsageInheritedNamespace(t *testing.T) {
-	s := testServer(t)
+	s := startDaemonTestNode(t, filepath.Join(t.TempDir(), "node.yaml"), nil, false).node
 	addTestVolume(t, s, "inherited-account", "hdd", 8<<20)
 	parent, _ := createProtocolBucket(t, s, "usage-source")
 	child, _ := createProtocolBucket(t, s, "usage-child")
@@ -116,7 +118,7 @@ func TestUserQuotaUsageInheritedNamespace(t *testing.T) {
 	}
 	owner := userPrincipal(t, s).User.ID
 	setUsageTestOwner(t, s, child, owner)
-	if n, err := child.primeLogicalUsage(); err != nil || n != 9 {
+	if n, err := child.logicalUsage(); err != nil || n != 9 {
 		t.Fatal(n, err)
 	}
 	if records, _, err := s.cowPhysicalPage(context.Background(), child.ID(), nil, 1); err != nil || len(records) != 0 {
@@ -129,108 +131,41 @@ func TestUserQuotaUsageInheritedNamespace(t *testing.T) {
 	if after := usageTestIO(s); after != before {
 		t.Fatal("inherited runtime accounting scanned", before, after)
 	}
-	s.storageWarming.Store(true)
 	child.usage.mu.Lock()
-	child.usage.valid = false
+	child.usage.invalidate()
 	child.usage.mu.Unlock()
-	if err := s.primeUserQuotaUsage(); err != nil {
-		t.Fatal("explicit startup prime", err)
+	if _, err := s.userQuotaUsage(owner); statusOf(err) != 503 {
+		t.Fatal("unknown inheritance must not count as zero", err)
 	}
-	s.storageWarming.Store(false)
-	if n, err := s.userQuotaUsage(owner); err != nil || n != 9 {
-		t.Fatal("startup failed to populate inherited count", n, err)
-	}
-}
-func TestUserQuotaUsageStageRequiresRoundAndScope(t *testing.T) {
-	id := volume.ID{15: 71}
-	round := client.RoundID{Initiator: client.ID{15: 1}, Attempt: 1}
-	owner := volume.ID{15: 72}.String()
-	d := BucketDescription{Schema: 3, ID: id.String(), Name: "staged", State: BucketActive, Revision: 2, PrefixOwnerID: owner, Policy: BucketPolicy{StorageStrategy: "hdd"}}
-	s := &Server{bucketsByID: map[volume.ID]*Bucket{}, control: &controlRuntime{ledger: &controlLedger{slot: &controlSlot{Claim: controlClaim{Round: round, FrozenBuckets: []client.ID{client.ID(id)}}}}}}
-	b := &Bucket{server: s, description: d}
-	s.bucketsByID[id] = b
-	view := &systemView{descriptions: []BucketDescription{d}}
-	if err := s.stageUserQuotaUsage(round, view, d, 17); err != nil {
-		t.Fatal(err)
-	}
-	s.currentSystem.Store(view)
-	wrong := round
-	wrong.Attempt++
-	s.promoteUserQuotaUsage(wrong, view)
-	if b.usage.valid {
-		t.Fatal("different round promoted unconfirmed bytes")
-	}
-	s.promoteUserQuotaUsage(round, view)
-	if !b.usage.valid || b.usage.bytes != 17 {
-		t.Fatal("same round/cut did not promote", b.usage.valid, b.usage.bytes)
-	}
-	// Same scope after an aborted round is insufficient: the old map belongs to
-	// the discarded slot, not to the following round.
-	b.usage.valid = false
-	s.control.ledger.slot = &controlSlot{Claim: controlClaim{Round: round, FrozenBuckets: []client.ID{client.ID(id)}}}
-	if err := s.stageUserQuotaUsage(round, view, d, 2); err != nil {
-		t.Fatal(err)
-	}
-	s.control.ledger.slot = &controlSlot{Claim: controlClaim{Round: wrong, FrozenBuckets: []client.ID{client.ID(id)}}}
-	s.promoteUserQuotaUsage(wrong, view)
-	if b.usage.valid {
-		t.Fatal("aborted old stage survived into a later round")
-	}
-	s.control.ledger.slot = &controlSlot{Claim: controlClaim{Round: round, FrozenBuckets: []client.ID{client.ID(id)}}}
-	if err := s.stageUserQuotaUsage(round, view, d, 2); err != nil {
-		t.Fatal(err)
-	}
-	b.description.Policy.StorageStrategy = "ssd"
-	s.promoteUserQuotaUsage(round, view)
-	if b.usage.valid {
-		t.Fatal("changed logical scope promoted old count")
+	if usageTestIO(s) != before {
+		t.Fatal("unknown count triggered storage IO")
 	}
 }
 
-func TestUserQuotaUsageFreshCreationPromotionAndMissingProof(t *testing.T) {
-	id := volume.ID{15: 81}
-	owner := volume.ID{15: 82}.String()
-	round := client.RoundID{Initiator: client.ID{15: 1}, Attempt: 3}
-	d := BucketDescription{Schema: 3, ID: id.String(), Name: "fresh-stage", State: BucketActive, Revision: 1, PrefixOwnerID: owner, Policy: BucketPolicy{StorageStrategy: "hdd"}}
-	s := &Server{bucketsByID: map[volume.ID]*Bucket{}, control: &controlRuntime{ledger: &controlLedger{slot: &controlSlot{Claim: controlClaim{Round: round}}}}}
-	view := &systemView{descriptions: []BucketDescription{d}}
-	if _, err := s.plannedUserQuotaUsage(view, owner); statusOf(err) != 503 {
-		t.Fatal("unknown missing namespace counted as zero", err)
+func TestQuotaCutRequiresActiveRound(t *testing.T) {
+	actor := client.ID{1}
+	claim := controlClaim{Round: client.RoundID{Initiator: actor, Attempt: 1}}
+	s := &Server{control: &controlRuntime{ledger: &controlLedger{node: actor, slot: &controlSlot{Claim: claim}}}}
+	request := quotaCutRequest{Claim: claim}
+	request.Claim.Round.Attempt++
+	body, err := json.Marshal(request)
+	if err != nil {
+		t.Fatal(err)
 	}
-	d.Receipts = []BucketReceipt{{Opcode: client.BucketCreateInGroup, Status: 201, Actor: owner}}
-	view.descriptions = []BucketDescription{d}
-	if n, err := s.plannedUserQuotaUsage(view, owner); err != nil || n != 0 {
-		t.Fatal("proven fresh creation not staged", n, err)
+	if _, err = s.quotaCut(body, actor, nil); !errors.Is(err, errControlConflict) {
+		t.Fatal("wrong round", err)
 	}
-	if _, ok := s.control.ledger.slot.userQuotaUsage[id]; !ok {
-		t.Fatal("new bucket had no stage before instance existed")
+	request.Claim = claim
+	body, err = json.Marshal(request)
+	if err != nil {
+		t.Fatal(err)
 	}
-	b := &Bucket{server: s, description: d}
-	s.bucketsByID[id] = b
-	s.currentSystem.Store(view)
-	s.promoteUserQuotaUsage(round, view)
-	if !b.usage.valid || b.usage.bytes != 0 || !b.usage.scopeKnown {
-		t.Fatal("new namespace did not receive proven zero cut", b.usage.valid, b.usage.bytes, b.usage.scopeKnown)
+	if _, err = s.quotaCut(body, client.ID{2}, nil); !errors.Is(err, client.ErrProtocol) {
+		t.Fatal("wrong initiator", err)
 	}
-	// A matching ID whose old tombstone survives is not a fresh namespace.
-	b.description.DeletionComplete = true
-	if _, err := s.plannedUserQuotaUsage(view, owner); statusOf(err) != 503 {
-		t.Fatal("known deleted namespace guessed empty", err)
-	}
-}
-
-func TestUserQuotaUsageStageRejectsMissingWriteFence(t *testing.T) {
-	id := volume.ID{15: 91}
-	round := client.RoundID{Initiator: client.ID{15: 1}, Attempt: 4}
-	d := BucketDescription{Schema: 3, ID: id.String(), State: BucketActive, Policy: BucketPolicy{StorageStrategy: "hdd"}}
-	s := &Server{bucketsByID: map[volume.ID]*Bucket{}, control: &controlRuntime{ledger: &controlLedger{slot: &controlSlot{Claim: controlClaim{Round: round, GlobalBarrier: true}}}}}
-	s.bucketsByID[id] = &Bucket{server: s, description: d}
-	view := &systemView{descriptions: []BucketDescription{d}}
-	if err := s.stageUserQuotaUsage(round, view, d, 100); err == nil {
-		t.Fatal("placement barrier without data write freeze certified a count")
-	}
-	if len(s.control.ledger.slot.userQuotaUsage) != 0 {
-		t.Fatal("unfenced count was staged")
+	s.control.ledger.slot = nil
+	if _, err = s.quotaCut(body, actor, nil); !errors.Is(err, errControlConflict) {
+		t.Fatal("retired round", err)
 	}
 }
 
@@ -442,10 +377,6 @@ func TestUserQuotaPreservedCOWViewsRestampKnownScalarsOnly(t *testing.T) {
 	}
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
-	cuts := s.captureKnownUserQuotaViews()
-	if len(cuts) != 3 {
-		t.Fatal("known views not captured", len(cuts))
-	}
 	// P->A becomes P->B->A. The caller's administrative preservation proof
 	// guarantees the surviving A bytes stayed unchanged during this edge rewrite.
 	for _, id := range []volume.ID{p, a, b} {
@@ -467,26 +398,15 @@ func TestUserQuotaPreservedCOWViewsRestampKnownScalarsOnly(t *testing.T) {
 	if _, err := s.bucketsByID[a].observedCOWLogicalUsage(); statusOf(err) != 503 {
 		t.Fatal("changed ancestry must require explicit preservation proof", err)
 	}
-	s.restampPreservedUserQuotaViews(cuts)
-	for _, id := range []volume.ID{p, a, b} {
+	for _, id := range []volume.ID{p, b} {
 		if n, err := s.bucketsByID[id].observedCOWLogicalUsage(); err != nil || n != 17 {
-			t.Fatal("preserved scalar lost", id, n, err)
+			t.Fatal("unaffected scalar lost", id, n, err)
 		}
-	}
-	// Cold state and a concurrently changed scalar never acquire a fabricated cut.
-	obj := s.bucketsByID[a]
-	cuts = s.captureKnownUserQuotaViews()
-	obj.usage.mu.Lock()
-	obj.usage.valid = false
-	obj.usage.mu.Unlock()
-	s.restampPreservedUserQuotaViews(cuts)
-	if obj.usage.valid {
-		t.Fatal("unknown scalar rearmed")
 	}
 }
 
 func TestUserQuotaUsageUnlimitedStartupDoesNotCensus(t *testing.T) {
-	s := testServer(t)
+	s := startDaemonTestNode(t, filepath.Join(t.TempDir(), "node.yaml"), nil, false).node
 	addTestVolume(t, s, "unlimited-warm", "hdd", 8<<20)
 	actor := prefixTestUser(t, s, "unlimited-warm", -1)
 	b := prefixCreate(t, s, actor, "unlimited-warm-data")
@@ -498,8 +418,8 @@ func TestUserQuotaUsageUnlimitedStartupDoesNotCensus(t *testing.T) {
 	b.usage.mu.Unlock()
 	before := usageTestIO(s)
 	s.storageWarming.Store(true)
-	if err := s.primeUserQuotaUsage(); err != nil {
-		t.Fatal(err)
+	if _, err := b.logicalUsage(); statusOf(err) != 503 {
+		t.Fatal("warming usage", err)
 	}
 	s.storageWarming.Store(false)
 	if after := usageTestIO(s); after != before {
@@ -521,7 +441,7 @@ func TestUserQuotaUsageUnlimitedStartupDoesNotCensus(t *testing.T) {
 	if _, err := s.buckets.Save(d, d.Revision); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.primeUserQuotaUsage(); err != nil {
+	if _, err := b.logicalUsage(); err != nil {
 		t.Fatal(err)
 	}
 	if n, err := s.userQuotaUsage(actor.User.ID); err != nil || n != uint64(len("keep existing bytes")) {
@@ -531,13 +451,13 @@ func TestUserQuotaUsageUnlimitedStartupDoesNotCensus(t *testing.T) {
 
 func TestUserQuotaUsageNoPrefixStartupNeedsNoAccountStore(t *testing.T) {
 	s := &Server{bucketsByID: map[volume.ID]*Bucket{}}
-	if err := s.primeUserQuotaUsage(); err != nil {
+	if n, err := s.userQuotaUsage("unowned"); err != nil || n != 0 {
 		t.Fatal("empty prefix index must not require an account/volume census", err)
 	}
 }
 
 func TestUserQuotaDeletingNamespaceLeavesLogicalMembership(t *testing.T) {
-	s := testServer(t)
+	s := startDaemonTestNode(t, filepath.Join(t.TempDir(), "node.yaml"), nil, false).node
 	addTestVolume(t, s, "deleting-account-usage", "hdd", 8<<20)
 	owner := volume.ID{15: 62}.String()
 	live, _ := createProtocolBucket(t, s, "live-account-member")
@@ -547,11 +467,11 @@ func TestUserQuotaDeletingNamespaceLeavesLogicalMembership(t *testing.T) {
 			t.Fatal(err)
 		}
 		setUsageTestOwner(t, s, b, owner)
-		if n, err := b.primeLogicalUsage(); err != nil || n != 8 {
+		if n, err := b.logicalUsage(); err != nil || n != 8 {
 			t.Fatal(n, err)
 		}
 	}
-	cuts := s.captureKnownUserQuotaViews()
+
 	d := deleting.Describe()
 	d.State = BucketDeleting
 	if _, err := s.buckets.Save(d, d.Revision); err != nil {
@@ -567,7 +487,7 @@ func TestUserQuotaDeletingNamespaceLeavesLogicalMembership(t *testing.T) {
 	if members := userQuotaMembers([]BucketDescription{live.Describe(), deleting.Describe()}, owner); len(members) != 1 || members[0].ID != live.Describe().ID {
 		t.Fatal("prospective membership includes deleting namespace", members)
 	}
-	s.restampPreservedUserQuotaViews(cuts)
+
 	deleting.usage.mu.Lock()
 	rearmed := deleting.usage.valid
 	deleting.usage.mu.Unlock()
@@ -621,36 +541,17 @@ func TestUserQuotaUnlimitedCOWHandoffDoesNotCertifyPhysicalDelta(t *testing.T) {
 
 func TestUserQuotaOfflineAncestorDoesNotBlockPhysicalStartup(t *testing.T) {
 	first, second := startAutomaticDaemonPair(t, false)
-	av := addTestVolume(t, first.node, "bootstrap-local", "hdd", 16<<20)
-	bv := addTestVolume(t, second.node, "bootstrap-remote", "hdd", 16<<20)
+	addReplicaDataVolume(t, second.node, "bootstrap-remote", "hdd", 16<<20)
+	reviewWaitDest(t, first.node, 1)
 	owner := prefixTestUser(t, first.node, "bootstrap-cold", 10)
 	child := prefixCreate(t, first.node, owner, "bootstrap-cold-child")
 	parent, _ := createProtocolBucket(t, first.node, "bootstrap-ancestor")
-	healthy, _ := createProtocolBucket(t, first.node, "bootstrap-unrelated")
+	local := addReplicaDataVolume(t, first.node, "bootstrap-local", "hdd", 16<<20)
+	group := volume.ID(client.NewRequestID())
+	restrictPlacement(t, first.node, group, 0, first.node, local)
+	healthy := replicaTestBucket(t, first.node, group, "bootstrap-unrelated")
 	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
 	defer cancel()
-	nodes := map[client.ID]*daemonTestNode{first.node.control.ledger.node: first, second.node.control.ledger.node: second}
-	pin := func(bucket *Bucket, target *daemonTestNode, vid string) {
-		t.Helper()
-		patch, _ := first.node.routingPatch(bucket.ID(), volume.ObjectID{})
-		if patch.Entries[0].Locations[0].Node == target.node.control.ledger.node {
-			return
-		}
-		id, err := parseID(vid)
-		if err != nil {
-			t.Fatal(err)
-		}
-		plan, err := planRangeMove(patch, patch.Entries[0], target.node.control.ledger.node, id, uint8(volume.HDD), 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err = nodes[plan.Source].node.scopes.move(ctx, plan); err != nil {
-			t.Fatal(err)
-		}
-	}
-	pin(parent, second, bv.VolumeID)
-	pin(child, first, av.VolumeID)
-	pin(healthy, first, av.VolumeID)
 	c := quotaTestDial(t, ctx, first, parent)
 	if _, err := c.Put(ctx, client.ObjectID{1}, []byte("123456"), client.PutOptions{}); err != nil {
 		t.Fatal(err)
@@ -673,8 +574,8 @@ func TestUserQuotaOfflineAncestorDoesNotBlockPhysicalStartup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = first.node.userQuotaUsage(owner.User.ID); statusOf(err) != 503 {
-		t.Fatal("offline ancestor was guessed empty", err)
+	if _, err = localChild.clusterUsageMode(ctx, owner, "logical", true); err == nil {
+		t.Fatal("offline owner was guessed empty")
 	}
 	unrelated, err := first.node.Bucket(healthyID)
 	if err != nil {
@@ -683,13 +584,18 @@ func TestUserQuotaOfflineAncestorDoesNotBlockPhysicalStartup(t *testing.T) {
 	if _, err = unrelated.Put(ctx, userPrincipal(t, first.node), volume.ObjectID{2}, []byte("healthy"), volume.Options{Accepted: true, RequestID: volume.ID(client.NewRequestID())}); err != nil {
 		t.Fatal("unrelated namespace blocked by cold remote quota", err)
 	}
-	if _, err = localChild.Put(ctx, owner, volume.ObjectID{2}, []byte("x"), volume.Options{Accepted: true, RequestID: volume.ID(client.NewRequestID())}); statusOf(err) != 503 {
-		t.Fatal("unknown affected account growth must retry", err)
+	var redirect *objectRedirect
+	if _, err = localChild.Put(ctx, owner, volume.ObjectID{2}, []byte("x"), parallelOpts()); !errors.As(err, &redirect) || redirect.status() != 301 || redirect.patch.Entries[0].Locations[0].Node != second.node.scopes.node {
+		t.Fatal("unowned growth should redirect or retry", err)
 	}
 	second = restartDaemonTestNode(t, second)
+	localChild, err = second.node.Bucket(childID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	deadline := time.Now().Add(12 * time.Second)
 	for {
-		n, err := first.node.userQuotaUsage(owner.User.ID)
+		n, err := second.node.userQuotaUsage(owner.User.ID)
 		if err == nil && n == 6 {
 			break
 		}
@@ -707,8 +613,8 @@ func TestUserQuotaOfflineAncestorDoesNotBlockPhysicalStartup(t *testing.T) {
 	}
 }
 
-func TestUserQuotaBootstrapReleasesUsageLockAndRejectsChangedScope(t *testing.T) {
-	s := testServer(t)
+func TestUserQuotaColdInheritanceAvoidsBusyVolume(t *testing.T) {
+	s := startDaemonTestNode(t, filepath.Join(t.TempDir(), "node.yaml"), nil, false).node
 	addTestVolume(t, s, "bootstrap-scope", "hdd", 8<<20)
 	owner := prefixTestUser(t, s, "bootstrap-scope", 100)
 	parent, _ := createProtocolBucket(t, s, "bootstrap-scope-parent")
@@ -721,18 +627,6 @@ func TestUserQuotaBootstrapReleasesUsageLockAndRejectsChangedScope(t *testing.T)
 	e.ID(client.ID(child.ID()))
 	if _, err := s.executeBucketCopy(context.Background(), client.Message{Kind: client.Request, Opcode: client.BucketClone, ID: client.NewRequestID(), Body: e.B}, userPrincipal(t, s)); err != nil {
 		t.Fatal(err)
-	}
-	// Let the clone's initial bootstrap finish before deliberately making its
-	// scalar cold; otherwise that startup worker could consume this test's cut.
-	s.userQuotaBootstrap.mu.Lock()
-	initialBootstrap := s.userQuotaBootstrap.done
-	s.userQuotaBootstrap.mu.Unlock()
-	if initialBootstrap != nil {
-		select {
-		case <-initialBootstrap:
-		case <-time.After(3 * time.Second):
-			t.Fatal("initial account bootstrap did not finish")
-		}
 	}
 	child.usage.mu.Lock()
 	child.usage.valid = false
@@ -790,22 +684,14 @@ func TestUserQuotaBootstrapReleasesUsageLockAndRejectsChangedScope(t *testing.T)
 		t.Fatal("native metadata publication did not reach callback")
 	}
 	done := make(chan error, 1)
-	go func() { _, err := child.primeLogicalUsage(); done <- err }()
-	deadline := time.Now().Add(time.Second)
-	for {
-		if child.usage.mu.TryLock() {
-			active := child.usage.bootstrapActive
-			child.usage.mu.Unlock()
-			if active {
-				break
-			}
+	go func() { _, err := child.logicalUsage(); done <- err }()
+	select {
+	case err := <-done:
+		if statusOf(err) != 503 {
+			t.Fatal("cold inheritance", err)
 		}
-		if time.Now().After(deadline) {
-			unblock()
-			<-done
-			t.Fatal("cold metadata IO retained account usage mutex")
-		}
-		time.Sleep(time.Millisecond)
+	case <-time.After(time.Second):
+		t.Fatal("logical usage waited for a volume scan")
 	}
 	if _, err := s.userQuotaUsage(owner.User.ID); statusOf(err) != 503 {
 		t.Fatal("active cold cut exposed a guessed value", err)
@@ -822,19 +708,19 @@ func TestUserQuotaBootstrapReleasesUsageLockAndRejectsChangedScope(t *testing.T)
 	if err := <-nativeDone; err != nil {
 		t.Fatal("native barrier publication", err)
 	}
-	if err := <-done; statusOf(err) != 503 {
+	if _, err := child.logicalUsage(); statusOf(err) != 503 {
 		t.Fatal("stale cold cut was published", err)
 	}
 	child.usage.mu.Lock()
-	valid, active := child.usage.valid, child.usage.bootstrapActive
+	valid := child.usage.valid
 	child.usage.mu.Unlock()
-	if valid || active {
-		t.Fatal("stale proof remained ready or bootstrap leaked", valid, active)
+	if valid {
+		t.Fatal("stale proof remained ready")
 	}
 }
 
-func TestUserQuotaPendingBootstrapWakesOnlyAfterPublisherDrains(t *testing.T) {
-	s := testServer(t)
+func TestUserQuotaCountersWaitForPublisher(t *testing.T) {
+	s := startDaemonTestNode(t, filepath.Join(t.TempDir(), "node.yaml"), nil, false).node
 	addTestVolume(t, s, "bootstrap-drain", "hdd", 8<<20)
 	owner := prefixTestUser(t, s, "bootstrap-drain", 100)
 	b := prefixCreate(t, s, owner, "bootstrap-drain-data")
@@ -845,28 +731,15 @@ func TestUserQuotaPendingBootstrapWakesOnlyAfterPublisherDrains(t *testing.T) {
 	b.usage.valid = false
 	b.usage.activeAdmissions = 1
 	b.usage.mu.Unlock()
-	wait := func() {
-		t.Helper()
-		s.userQuotaBootstrap.mu.Lock()
-		done := s.userQuotaBootstrap.done
-		s.userQuotaBootstrap.mu.Unlock()
-		select {
-		case <-done:
-		case <-time.After(2 * time.Second):
-			t.Fatal("bootstrap did not settle")
-		}
+	if _, err := b.logicalUsage(); statusOf(err) != 503 {
+		t.Fatal("unsettled publisher", err)
 	}
-	s.requestUserQuotaBootstrap()
-	wait()
 	b.usage.mu.Lock()
-	pending := b.usage.bootstrapPending
 	b.usage.activeAdmissions = 0
 	b.usage.mu.Unlock()
-	if !pending {
-		t.Fatal("active publisher lost its bootstrap wake")
+	if _, err := b.logicalUsage(); err != nil {
+		t.Fatal(err)
 	}
-	b.wakePendingUserQuotaBootstrap()
-	wait()
 	if n, err := s.userQuotaUsage(owner.User.ID); err != nil || n != 6 {
 		t.Fatal("last publisher did not recover exact usage", n, err)
 	}
@@ -875,41 +748,12 @@ func TestUserQuotaPendingBootstrapWakesOnlyAfterPublisherDrains(t *testing.T) {
 func TestCloneUsageRequiresMatchingPrimaryPartitions(t *testing.T) {
 	a := client.RangeEntry{OwnerEpoch: 1, PolicyVersion: 1, Locations: []client.Location{{Node: client.ID{1}}}}
 	b := client.RangeEntry{OwnerEpoch: 1, PolicyVersion: 1, Locations: []client.Location{{Node: client.ID{1}, Volume: client.ID{2}}}}
-	if !sameClonePrimaries([]client.RangeEntry{a}, []client.RangeEntry{b}) {
-		t.Fatal("different disks on the same primary should share the cut")
+	if alignedPrimaries([]client.RangeEntry{a}, []client.RangeEntry{b}) || !alignedPrimaries([]client.RangeEntry{b}, []client.RangeEntry{b}) {
+		t.Fatal("clone requires matching primary volumes")
 	}
 	for _, bad := range []client.RangeEntry{{}, {OwnerEpoch: 1, PolicyVersion: 1, Locations: []client.Location{{Node: client.ID{2}}}}, {State: 4, Locations: b.Locations}, {PrefixBits: 1, Locations: b.Locations}} {
-		if sameClonePrimaries([]client.RangeEntry{a}, []client.RangeEntry{bad}) {
+		if alignedPrimaries([]client.RangeEntry{a}, []client.RangeEntry{bad}) {
 			t.Fatal("accepted inconsistent cut", bad)
 		}
-	}
-}
-
-func TestFreshCloneUsesWarmInheritedCountWithoutStorage(t *testing.T) {
-	local, src, dst, link := client.ID{1}, client.ID{2}, client.ID{3}, client.ID{4}
-	s := &Server{controller: &clusterController{}, control: &controlRuntime{ledger: &controlLedger{node: local, slot: &controlSlot{Claim: controlClaim{FrozenBuckets: []client.ID{src, dst}}}}}, bucketsByID: make(map[volume.ID]*Bucket)}
-	var patches []client.MapPatch
-	for _, id := range []client.ID{src, dst} {
-		s.bucketsByID[volume.ID(id)] = &Bucket{server: s, description: BucketDescription{ID: id.String(), State: BucketActive, Revision: 1}}
-		patches = append(patches, client.MapPatch{Membership: 1, Generation: 1, Revision: 1, Bucket: id, ToEnd: true, Entries: []client.RangeEntry{{PolicyVersion: 1, OwnerEpoch: 1, Locations: []client.Location{{Node: local}}}}, Addresses: []client.NodeAddress{{Node: local, Addresses: []string{"http://local:7419"}}}})
-	}
-	placement, err := buildPlacement(patches)
-	if err != nil {
-		t.Fatal(err)
-	}
-	s.placement.Store(placement)
-	parent, child := s.bucketsByID[volume.ID(src)], s.bucketsByID[volume.ID(dst)]
-	parent.description.ClonePeers = []BucketClonePeer{{Direction: "parent", Bucket: client.ID{5}.String(), Link: client.ID{6}.String()}}
-	parent.usage = bucketUsage{valid: true, placement: placement, generation: 1, bytes: 12345}
-	d := child.Describe()
-	d.ClonePeers = []BucketClonePeer{{Direction: "parent", Bucket: src.String(), Link: link.String()}}
-	d.Receipts = []BucketReceipt{{ID: link.String(), Opcode: client.BucketClone, Status: 200}}
-	view := &systemView{placement: placement, descriptions: []BucketDescription{d}}
-	if n, err := child.plannedLogicalUsage(view); err != nil || n != 12345 {
-		t.Fatal(n, err)
-	}
-	s.control.ledger.slot = nil
-	if child.cloneUsageSource(view, d) != nil {
-		t.Fatal("reused a clone receipt outside its round")
 	}
 }

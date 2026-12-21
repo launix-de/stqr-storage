@@ -12,7 +12,7 @@ import (
 )
 
 func TestObjectReadConditionPrecedesInheritedRange(t *testing.T) {
-	s := testServer(t)
+	s := storageTestServer(t)
 	addTestVolume(t, s, "read-condition", "hdd", 8<<20)
 	source := createQuotaBucket(t, s, "read-condition-source", "logical", 0, 0)
 	child := createQuotaBucket(t, s, "read-condition-child", "logical", 0, 0)

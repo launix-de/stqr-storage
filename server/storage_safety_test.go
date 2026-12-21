@@ -98,7 +98,7 @@ func TestStorageSafetyRAMWithoutPlacement(t *testing.T) {
 	}
 }
 func TestStorageSafetySparseNBDTail(t *testing.T) {
-	s := testServer(t)
+	s := storageTestServer(t)
 	addTestVolume(t, s, "sparse", "hdd", 32<<20)
 	b, _ := createProtocolBucket(t, s, "sparse")
 	host := httptest.NewServer(s.Handler())

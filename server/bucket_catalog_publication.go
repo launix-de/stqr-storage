@@ -12,44 +12,33 @@ import (
 // Description bytes are immutable and prepared before this local publication
 // cut. The catalog CAS and its RAM callback share a complete mask; revoking an
 // ACL cannot expose a new description while an old cached capability starts.
-func (c *BucketCatalog) publishCandidate(candidate BucketDescription, previous *BucketDescription, descriptions []BucketDescription, before, list []byte) error {
+func (c *BucketCatalog) publishCandidates(changes, descriptions, after []BucketDescription, before, list []byte) error {
 	key := BucketCatalogKey()
 	var mask stripelock.Set
 	mask.Add(stripelock.Object(key.Bucket, key.Object), true)
-	id, err := bucketID(candidate.ID)
-	if err != nil {
-		return err
-	}
-	mask.Add(stripelock.Identity(id[:]), true)
-	for _, grant := range candidate.Grants {
-		actor, err := bucketID(grant.UserID)
+	for _, candidate := range changes {
+		id, err := bucketID(candidate.ID)
 		if err != nil {
 			return err
 		}
-		mask.Add(stripelock.Identity(actor[:]), false)
-	}
-	if candidate.PrefixOwnerID != "" {
-		owner, err := bucketID(candidate.PrefixOwnerID)
-		if err != nil {
-			return err
-		}
-		mask.Add(stripelock.Identity(owner[:]), false)
-	}
-	if previous == nil || !sameCOWTopology(*previous, candidate) {
-		after := append([]BucketDescription(nil), descriptions...)
-		found := false
-		for i := range after {
-			if after[i].ID == candidate.ID {
-				after[i], found = candidate, true
-				break
+		mask.Add(stripelock.Identity(id[:]), true)
+		for _, grant := range candidate.Grants {
+			actor, err := bucketID(grant.UserID)
+			if err != nil {
+				return err
 			}
+			mask.Add(stripelock.Identity(actor[:]), false)
 		}
-		if !found {
-			after = append(after, candidate)
+		if candidate.PrefixOwnerID != "" {
+			owner, err := bucketID(candidate.PrefixOwnerID)
+			if err != nil {
+				return err
+			}
+			mask.Add(stripelock.Identity(owner[:]), false)
 		}
-		if err := addCOWPublicationIdentities(&mask, descriptions, after); err != nil {
-			return err
-		}
+	}
+	if err := addCOWPublicationIdentities(&mask, descriptions, after); err != nil {
+		return err
 	}
 	for {
 		guard := stripelock.Acquire(mask)
@@ -58,7 +47,7 @@ func (c *BucketCatalog) publishCandidate(candidate BucketDescription, previous *
 			_, err = h.CAS(key, 0, before, list, volume.Options{WholeObject: true})
 			h.Close()
 			if err == nil && c.onSave != nil {
-				c.onSave(cloneBucketDescription(candidate))
+				c.onSave(changes...)
 			}
 		}
 		guard.Close()

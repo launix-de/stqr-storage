@@ -46,9 +46,10 @@ func TestPlacementStrategiesShareMaintainedRangeAccounting(t *testing.T) {
 	}
 }
 
-func TestPlacementEmptyUnboundNodeDoesNotInventMissingPinnedData(t *testing.T) {
+func TestPlacementEmptyPinnedVolumeIsDistinctFromMissing(t *testing.T) {
 	s := startDaemonTestNode(t, filepath.Join(t.TempDir(), "node.yaml"), nil, false).node
-	b, _ := createProtocolBucket(t, s, "empty-unbound-placement")
+	addTestVolume(t, s, "empty-owner", "hdd", 8<<20)
+	b, _ := createProtocolBucket(t, s, "empty-pinned-placement")
 	p, ok := s.routingPatch(b.ID(), volume.ObjectID{})
 	if !ok {
 		t.Fatal("missing empty placement")

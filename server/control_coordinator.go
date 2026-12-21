@@ -46,20 +46,10 @@ func (c *controlCoordinator) requestSnapshot() *controlRequest {
 	return &request
 }
 
-// begin persists the requester before contacting even the first participant.
-// Claim.Required is canonical/sorted and remains fixed throughout the request.
-// Partial reservation failure leaves a recoverable cancellation, not an
-// implicit timeout-based release at any participant.
-func (c *controlCoordinator) begin(ctx context.Context, kind uint16, required []client.ID, frozen ...client.ID) (controlClaim, error) {
-	return c.beginScoped(ctx, kind, required, nil, nil, frozen...)
-}
-func (c *controlCoordinator) beginWithExclusion(ctx context.Context, kind uint16, required []client.ID, exclusion *controlExclusion) (controlClaim, error) {
-	return c.beginScoped(ctx, kind, required, exclusion, nil)
-}
-func (c *controlCoordinator) beginScoped(ctx context.Context, kind uint16, required []client.ID, exclusion *controlExclusion, placement []client.ID, frozen ...client.ID) (controlClaim, error) {
+func (c *controlCoordinator) beginScoped(ctx context.Context, kind uint16, required []client.ID, exclusion *controlExclusion, placement []client.ID) (controlClaim, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	claim, err := c.ledger.beginRequestWithExclusion(kind, required, exclusion, placement, frozen...)
+	claim, err := c.ledger.beginRequestWithExclusion(kind, required, exclusion, placement)
 	if err != nil {
 		return controlClaim{}, err
 	}

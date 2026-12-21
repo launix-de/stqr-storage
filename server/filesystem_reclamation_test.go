@@ -14,7 +14,7 @@ import (
 )
 
 func TestTicket32FilesystemPhysicalReclamation(t *testing.T) {
-	s := testServer(t)
+	s := storageTestServer(t)
 	addTestVolume(t, s, "filesystem-reclamation", "hdd", 32<<20)
 	b, _ := createProtocolBucket(t, s, "filesystem-reclamation")
 	// Exercise real upgrades, authorization and offline collection as a normal

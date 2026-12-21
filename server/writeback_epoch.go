@@ -183,6 +183,9 @@ func (s *Server) captureWritebackEpoch() *writebackEpochProof {
 	s.durability.mu.Lock()
 	defer s.durability.mu.Unlock()
 	for id, state := range s.durability.buckets {
+		if len(state.peers) != 0 {
+			return nil
+		}
 		row := writebackEpochBucket{ID: id, Sequence: state.sequence, Durable: state.durable}
 		if row.Sequence == 0 || row.Durable > row.Sequence {
 			return nil

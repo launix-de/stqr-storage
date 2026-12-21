@@ -24,10 +24,6 @@ type dashboardBucketUsage struct {
 	ownerVolumes   map[client.ID]map[client.ID]bool
 }
 
-func (s *Server) dashboardBucketUsage() dashboardBucketUsage {
-	view, _ := s.dashboardBucketUsageMetadata(nil)
-	return view
-}
 func (s *Server) dashboardBucketUsageMetadata(ctx context.Context) (dashboardBucketUsage, error) {
 	local, err := s.collectStatsMetadata(ctx, client.StatsFilter{})
 	if err != nil {

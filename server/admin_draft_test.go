@@ -82,7 +82,7 @@ func TestAdminDraftUserMutationDoesNotPublish(t *testing.T) {
 }
 
 func TestAdminDraftBucketDeletionCannotTouchData(t *testing.T) {
-	s := testServer(t)
+	s := startDaemonTestNode(t, t.TempDir()+"/draft.yaml", nil, false).node
 	addTestVolume(t, s, "data", "hdd", 2<<20)
 	b, _ := createProtocolBucket(t, s, "preview-delete")
 	actor := userPrincipal(t, s)
@@ -93,7 +93,7 @@ func TestAdminDraftBucketDeletionCannotTouchData(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := b.Describe()
-	data := b.localVolumes()[0]
+	data := b.volumesFor(b.storageDescription())[0]
 	generation := data.Stats().Generation
 	e := client.Encoder{}
 	e.ID(client.ID(b.ID()))
@@ -107,11 +107,8 @@ func TestAdminDraftBucketDeletionCannotTouchData(t *testing.T) {
 	if err != nil || private.Describe().State != BucketDeleting || draft.status != 202 {
 		t.Fatal("deletion intent missing", err)
 	}
-	if len(draft.server.bucketJobs) != 0 {
+	if len(draft.server.cleanupJobs) != 0 {
 		t.Fatal("draft started background cleanup")
-	}
-	if err := draft.server.bucketLifecycleOnce(b.ID()); statusOf(err) != 503 {
-		t.Fatal("private draft ran user-data cleanup", err)
 	}
 	if _, err := private.Put(context.Background(), actor, object, []byte("overwrite"), volume.Options{RequestID: volume.ID(client.NewRequestID())}); statusOf(err) != 503 {
 		t.Fatal("private draft mutated borrowed user volume", err)

@@ -29,6 +29,7 @@ func TestDashboardDeletionPendingAndOrphanUsersBrowser(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			n := startDaemonTestNode(t, filepath.Join(t.TempDir(), "node.yaml"), nil)
 			s := n.node
+			addTestVolume(t, s, "data", "hdd", 8<<20)
 			users := map[string]client.ID{}
 			for _, name := range []string{"first", "second", "orphan", "shared", "administrator", "kept-owner"} {
 				users[name] = createDeleteTestUser(t, s, name)

@@ -10,12 +10,6 @@ import (
 	"github.com/launix-de/stqr-storage/client"
 )
 
-// Both directions share the authenticated socket. A node behind a firewall
-// does not need a second connection just to answer a reverse control request.
-func decodePeerReply(m client.Message, opcode uint16) peerReply {
-	return decodePeerReplyMode(m, opcode, true)
-}
-
 func decodePeerReplyMode(m client.Message, opcode uint16, copyBody bool) peerReply {
 	if m.Opcode != opcode {
 		return peerReply{err: client.ErrProtocol}
@@ -34,6 +28,13 @@ func decodePeerReplyMode(m client.Message, opcode uint16, copyBody bool) peerRep
 	message := "peer request rejected"
 	for i, n := 0, h.Count(64); i < n; i++ {
 		tag, body := h.V(), h.Blob()
+		if tag == 2 && (status == 301 || status == 302) && (opcode == peerCowCapture || opcode == peerCowMaterialize) {
+			patch, err := client.DecodeMapPatch(body)
+			if err != nil {
+				return peerReply{err: client.ErrProtocol}
+			}
+			result.err = &objectRedirect{patch: patch, temporary: status == 302}
+		}
 		if tag == 3 {
 			detail := client.Decoder{B: body}
 			message = detail.Text()
@@ -45,7 +46,7 @@ func decodePeerReplyMode(m client.Message, opcode uint16, copyBody bool) peerRep
 	if h.Done() != nil {
 		return peerReply{err: client.ErrProtocol}
 	}
-	if status >= 300 {
+	if status >= 300 && result.err == nil {
 		result.err = fail(int(status), fmt.Sprintf("peer status %d: %s", status, message))
 	}
 	return result
@@ -119,10 +120,6 @@ func (ws *wsSession) requestDuplex(ctx context.Context, opcode uint16, body []by
 }
 
 func releasePeerFrame(release func()) { release() }
-
-func (ws *wsSession) receivePeerReply(m client.Message) bool {
-	return ws.receivePeerReplyMemory(m, nil)
-}
 
 // release must own credits only; it must not retain m.Body or its containing
 // parser buffer. Ownership transfers to the pending result, including errors.

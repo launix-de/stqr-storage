@@ -69,7 +69,7 @@ func TestQuotaAllowanceStripeCollisionRejectsInFlightLedgerCut(t *testing.T) {
 	policy.Limits.Unlimited = false
 	policy.Limits.Accounting = "physical"
 	policy.Limits.Absolute = 100
-	s.quotaPolicies.Store(&quotaPolicyImage{descriptions: []BucketDescription{{ID: volume.ID(bucket).String(), Policy: policy}}})
+	s.quotaPolicies.Store(&quotaPolicyImage{physical: map[volume.ID]BucketPolicy{volume.ID(bucket): policy}, descriptions: []BucketDescription{{ID: volume.ID(bucket).String(), Policy: policy}}})
 	if allowance, e := s.quotaAllowance(bucket); e != nil || allowance != 100 {
 		t.Fatal(allowance, e)
 	}
@@ -355,7 +355,7 @@ func TestQuotaColdDonorUsesOnlyMaintainedAggregates(t *testing.T) {
 			beforeA, beforeB := va.IOStats(), vb.IOStats()
 			used, err := s.quotaDonationUsage(client.ID(a.ID()), "logical")
 			a.usage.mu.Lock()
-			valid, scheduled, active := a.usage.valid, a.usage.backgroundScheduled, a.usage.bootstrapActive
+			valid := a.usage.valid
 			a.usage.mu.Unlock()
 			if mode == "unknown" {
 				if err == nil || valid {
@@ -369,9 +369,6 @@ func TestQuotaColdDonorUsesOnlyMaintainedAggregates(t *testing.T) {
 				if err != nil || !valid || used != expected {
 					t.Fatalf("cold aggregate got %d valid=%v err=%v want %d", used, valid, err, expected)
 				}
-			}
-			if scheduled || active {
-				t.Fatal("quota observation scheduled a census")
 			}
 			for _, pair := range [][2]volume.IOStats{{beforeA, va.IOStats()}, {beforeB, vb.IOStats()}} {
 				before, after := pair[0], pair[1]

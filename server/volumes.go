@@ -129,10 +129,10 @@ func (s *Server) beginOperation(id, kind string, input any) (Operation, bool, er
 	if !errors.Is(e, volume.ErrNotFound) {
 		return op, false, e
 	}
-	e = s.writeBlob("admin-op/"+id, op)
+	e = s.saveOperation(op)
 	return op, false, e
 }
-func (s *Server) saveOperation(op Operation) error { return s.writeBlob("admin-op/"+op.ID, op) }
+
 func (s *Server) operation(id string) (Operation, error) {
 	var op Operation
 	if _, e := parseID(id); e != nil {
@@ -382,7 +382,6 @@ func (s *Server) AddVolume(id string, r AddVolumeRequest) (op Operation, err err
 	keep = true
 	s.invalidateAttachedLogicalUsage(rows)
 	inventory.Close()
-	s.startVolumeMembership(v)
 	s.scopes.requestRebuild()
 	op.VolumeID = vid
 	op, err = s.finishOperation(op, nil)
@@ -457,14 +456,10 @@ func (s *Server) RemoveVolume(id, vid string) (Operation, error) {
 	s.notifyStats()
 	return op, nil
 }
-func (s *Server) candidates() ([]volume.BlockDevice, error) {
-	return volume.ListBlockdevices(s.volumesDir)
-}
 func (s *Server) candidatesMetadata(ctx context.Context) ([]volume.BlockDevice, func(), error) {
 	return volume.ListBlockdevicesContext(ctx, func(n uint64) (func(), error) { return s.metadataScratch(ctx, n) }, s.volumesDir)
 }
 
-func (s *Server) configView() map[string]any { view, _ := s.configViewMetadata(nil); return view }
 func (s *Server) configViewMetadata(ctx context.Context) (map[string]any, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()

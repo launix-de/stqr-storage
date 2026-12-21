@@ -36,12 +36,6 @@ func encodeAck(op Operation) []byte {
 	}
 	return e.B
 }
-func jsonText(v any) []byte {
-	b, _ := json.Marshal(v)
-	e := client.Encoder{}
-	e.Blob(b)
-	return e.B
-}
 
 // Normal bucket connections can negotiate and use only object/routing messages.
 // This gate is shared by HTTP and WebSocket, not claimed by a client enum.
@@ -156,12 +150,6 @@ func (s *Server) dispatchAs(m client.Message, ws *wsSession, p principal) ([]byt
 				return s.bufferedResponse(ctx, ws, 403, nil, "peer is excluded from committed membership")
 			}
 		}
-		if m.Kind == client.Request {
-			node, _ := parseID(p.User.ID)
-			if view := s.currentSystem.Load(); view != nil && hasControlNode(membershipIDs(view.manifest.Membership), client.ID(node)) {
-				s.userQuotaPeerOperational(p.connection)
-			}
-		}
 		if m.Opcode == peerBucketFormat {
 			result, err := s.receiveBucketFormat(s.ctx, m.Body)
 			if err != nil {
@@ -215,6 +203,10 @@ func (s *Server) dispatchAs(m client.Message, ws *wsSession, p principal) ([]byt
 			}
 			result, err := s.cowPeerMessage(s.ctx, m)
 			if err != nil {
+				var redirect *objectRedirect
+				if errors.As(err, &redirect) {
+					return redirect.response(), redirect.status()
+				}
 				status := statusOf(err)
 				return s.bufferedResponse(ctx, ws, status, nil, err.Error())
 			}
@@ -372,7 +364,7 @@ func (s *Server) dispatchAs(m client.Message, ws *wsSession, p principal) ([]byt
 			}
 			return s.bufferedResponse(ctx, ws, 200, result, "")
 		}
-		if m.Opcode == peerReplicaForget || m.Opcode >= peerReplicaPrepare && m.Opcode <= peerReplicaAbort || m.Opcode >= peerReplicaChunk && m.Opcode <= peerReplicaTopologyCleanup {
+		if m.Opcode == peerReadCopy || m.Opcode == peerReplicaSync || m.Opcode == peerReplicaForget || m.Opcode >= peerReplicaPrepare && m.Opcode <= peerReplicaAbort || m.Opcode >= peerReplicaChunk && m.Opcode <= peerReplicaTopologyCleanup {
 			actor, _ := parseID(p.User.ID)
 			result, err := s.replicaPeerMessage(m, client.ID(actor))
 			if err != nil {
@@ -510,12 +502,12 @@ func (s *Server) dispatchAs(m client.Message, ws *wsSession, p principal) ([]byt
 		return s.bufferedResponse(ctx, ws, status, result, "")
 	}
 	if m.Opcode == client.MapGetMessage {
-		result, err := s.getObjectMap(m, p)
+		result, next, err := s.getObjectMap(m, p)
 		if err != nil {
 			status := statusOf(err)
 			return s.bufferedResponse(ctx, ws, status, nil, err.Error())
 		}
-		if next := s.nextOwner(m.Body); next != nil {
+		if next != nil {
 			if err := s.retainBufferedReply(ctx, ws, 2*uint64(len(result))+512); err != nil {
 				return client.ResponseBody(503, nil, err.Error()), 503
 			}

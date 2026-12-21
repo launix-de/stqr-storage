@@ -39,10 +39,7 @@ func TestDeletedBucketRetiresUnacceptedPGOffer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if retired, err := r.retireDeletedBucketOffer(p); retired || err != nil {
-		t.Fatal("live bucket offer retired", retired, err)
-	}
-	if selected, ok := r.pendingPGPlan(group.String()); !ok || selected.id() != p.id() {
+	if selected, ok := r.interruptedSource(group); !ok || selected.id() != p.id() {
 		t.Fatal("durable offer not selected")
 	}
 	description := bucket.Describe()
@@ -55,20 +52,19 @@ func TestDeletedBucketRetiresUnacceptedPGOffer(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	if err := r.move(ctx, p); !errors.Is(err, ErrBucketNotFound) {
+	if err := r.move(ctx, p); !errors.Is(err, errControlConflict) {
 		t.Fatal("stale plan did not reproduce rebuild error", err)
 	}
-	if selected, ok := r.pendingPGPlan(group.String()); !ok || selected.id() != p.id() {
+	if selected, ok := r.interruptedSource(group); !ok || selected.id() != p.id() {
 		t.Fatal("stale offer was not retained across the rebuild error")
 	}
-	retired, err := r.retireDeletedBucketOffer(p)
-	if !retired || err != nil {
-		t.Fatal("stale offer was not durably retired", retired, err)
+	if err = r.retireOffer(group); err != nil {
+		t.Fatal(err)
 	}
-	if _, ok := r.pendingPGPlan(group.String()); ok {
-		t.Fatal("stale offer still blocks later work")
+	if _, ok := r.interruptedSource(group); ok {
+		t.Fatal("proposal survived retirement")
 	}
-	if retired, err := r.retireDeletedBucketOffer(p); retired || err != nil {
-		t.Fatal("retirement is not idempotent", retired, err)
+	if err = r.retireOffer(group); err != nil {
+		t.Fatal(err)
 	}
 }

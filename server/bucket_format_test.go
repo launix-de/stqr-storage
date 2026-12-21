@@ -117,6 +117,7 @@ func TestBucketFormatConcurrentFirstOpen(t *testing.T) {
 func TestBucketFormatCloneAndRestart(t *testing.T) {
 	node := startDaemonTestNode(t, filepath.Join(t.TempDir(), "node.yaml"), nil)
 	s := node.node
+	addTestVolume(t, s, "data", "hdd", 8<<20)
 	src, _ := createProtocolBucket(t, s, "format-source")
 	dst, _ := createProtocolBucket(t, s, "format-clone")
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -146,6 +147,7 @@ func TestBucketFormatCloneAndRestart(t *testing.T) {
 
 func TestBucketFormatClusterFirstOpen(t *testing.T) {
 	a, b := startAutomaticDaemonPair(t, false)
+	addTestVolume(t, a.node, "data", "hdd", 8<<20)
 	bucket, _ := createProtocolBucket(t, a.node, "cluster-format")
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()

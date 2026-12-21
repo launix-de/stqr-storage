@@ -51,7 +51,7 @@ func TestFSLogKernelVirtualMachine(t *testing.T) {
 		run("make", args...)
 		module = filepath.Join(root, "kstqr.ko")
 	}
-	s := testServer(t)
+	s := storageTestServer(t)
 	addTestVolume(t, s, "kernel-log", "hdd", 16<<20)
 	b, _ := createProtocolBucket(t, s, "kernel-log")
 	user := bucketProtocolUser(t, s)

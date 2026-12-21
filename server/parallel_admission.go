@@ -50,7 +50,7 @@ func (b *Bucket) beginParallelUsage(physicalOnly bool) error {
 	}
 	defer u.mu.Unlock()
 	placement, revision := b.usageStamp()
-	if u.bootstrapActive || !physicalOnly && (!u.valid || u.placement != placement || u.generation != revision) {
+	if !physicalOnly && (!u.valid || u.placement != placement || u.generation != revision) {
 		return &exclusiveMutationRetry{}
 	}
 	u.activeAdmissions++
@@ -61,7 +61,6 @@ func (b *Bucket) endParallelUsage() {
 	u.mu.Lock()
 	u.activeAdmissions--
 	u.mu.Unlock()
-	b.wakePendingUserQuotaBootstrap()
 }
 
 // Only bounded in-flight tickets are stored. No object metadata, object version
@@ -217,9 +216,6 @@ func (s *Server) reserveMutationQuota(b *Bucket, d BucketDescription, device vol
 		return nil, &usageAdmissionWait{bucket: b}
 	}
 	defer u.mu.Unlock()
-	if u.bootstrapActive {
-		return nil, &exclusiveMutationRetry{}
-	}
 	placement, revision := b.usageStamp()
 	if kind != mutationPhysicalOnlyQuota && (!u.valid || u.placement != placement || u.generation != revision) {
 		return nil, &exclusiveMutationRetry{}
@@ -250,7 +246,7 @@ func (s *Server) reserveMutationQuota(b *Bucket, d BucketDescription, device vol
 	if err != nil {
 		return nil, err
 	}
-	t := &mutationQuotaTicket{tag: tag, memory: memory, kind: kind, bucket: b, volume: device, growth: growth}
+	t := &mutationQuotaTicket{tag: tag, memory: memory, kind: kind, bucket: b, volume: device, growth: growth, key: key}
 	if q.slots == nil {
 		q.slots = make(map[uint64]*mutationQuotaTicket)
 	}
@@ -329,6 +325,9 @@ func (s *Server) finishMutationQuotaLocked(t *mutationQuotaTicket, old, next uin
 	u.activeTickets--
 	t.bucket.updateUsage(old, next, repeated, logicalErr)
 	if t.userGrowth != 0 {
+		if logicalErr == nil && s.quotas != nil {
+			s.quotas.fulfilled(volume.ID(t.userDomain), userQuotaDemandObject(t.key.Bucket, t.key.Object))
+		}
 		q.userReserved[t.userDomain] -= t.userGrowth
 		if q.userReserved[t.userDomain] == 0 {
 			delete(q.userReserved, t.userDomain)
@@ -789,7 +788,7 @@ func (s *Server) quotaDonationUsage(domain client.ID, accounting string) (uint64
 	// a cold scalar from maintained native aggregates before q.mu; false
 	// forbids scheduling a census when the aggregate cut is unavailable.
 	if accounting != "physical" && !user {
-		if _, err := members[0].observedLogicalUsageMode(false); err != nil {
+		if _, err := members[0].observedLogicalUsage(); err != nil {
 			return 0, err
 		}
 	}
@@ -818,7 +817,7 @@ func (s *Server) quotaDonationUsage(domain client.ID, accounting string) (uint64
 	// between the readiness check above and this final scalar cut.
 	placement, revision := members[0].usageStamp()
 	current, err := members[0].refreshLogicalUsageStampLocked(placement, revision)
-	if err == nil && (!current || u.bootstrapActive) {
+	if err == nil && !current {
 		err = &exclusiveMutationRetry{}
 	}
 	used = addCapacity(u.bytes, u.reservedGrowth)

@@ -5,13 +5,14 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"maps"
 	"math/bits"
 	"slices"
 	"sort"
 )
 
 // BucketStorage measures allocated bytes, including tombstones, retry receipts,
-// append arenas, checksums and an exact deterministic share of shared metadata.
+// append arenas and an exact deterministic share of shared metadata.
 // Logical counts live payload length once. No sparse estimate is
 // used in Physical. Fixed volume headers and empty-volume metadata are operating
 // overhead; shared metadata above that baseline is apportioned by record count.
@@ -26,11 +27,23 @@ type BucketStorage struct {
 // aborts the whole transaction. The owner must serialize cross-volume budgets.
 // Slices are sorted by Bucket and are valid only during the callback.
 type StorageChange struct {
+	Delta *StorageDelta
+	// Unchanged omits both snapshots when the registered consumer already
+	// holds the exact allocation image. AdmissionTag still needs settlement.
+	Unchanged                              bool
 	AdmissionTag                           uint64 `json:"-"`
 	Before, After, BeforeOwned, AfterOwned []BucketStorage
 	Temporary                              bool
 }
+
+// StorageDelta reports private bytes for one existing bucket. Its shared
+// metadata and fractional ownership are identical on both sides.
+type StorageDelta struct {
+	Before, After, BeforeOwned, AfterOwned BucketStorage
+}
 type StorageSnapshot struct {
+	Delta        *StorageDelta
+	Unchanged    bool
 	All, Owned   []BucketStorage
 	AdmissionTag uint64 `json:"-"`
 }
@@ -43,6 +56,16 @@ type bucketAllocation struct{ logical, payload, metadata, records, objects uint6
 // Later transactions update only keys they changed; reopen reconstructs counters
 // from the same canonical records rather than trusting a separately synced log.
 func (v *Volume) SetAdmission(f Admission, observers ...func(StorageSnapshot)) error {
+	return v.setAdmission(f, false, observers...)
+}
+
+// SetCompactAdmission sends the tag for unchanged allocations and a private
+// delta for changes that preserve every shared metadata charge.
+func (v *Volume) SetCompactAdmission(f Admission, observer func(StorageSnapshot)) error {
+	return v.setAdmission(f, true, observer)
+}
+
+func (v *Volume) setAdmission(f Admission, compact bool, observers ...func(StorageSnapshot)) error {
 	if !v.AccountingReady() {
 		return ErrAccountingNotReady
 	}
@@ -54,6 +77,7 @@ func (v *Volume) SetAdmission(f Admission, observers ...func(StorageSnapshot)) e
 	if err := v.initAccounting(); err != nil {
 		return err
 	}
+	v.compactAdmission = compact
 	v.admission = f
 	if len(observers) > 0 {
 		v.observer = observers[0]
@@ -175,6 +199,14 @@ func (v *Volume) accountRecordAt(x indexEntry) (accountingRecord, error) {
 	}
 	var r accountingRecord
 	k, ptr := x.Key, x.Value
+	if k[0] == 4 {
+		if ptr == 0 {
+			return r, nil
+		}
+		record, err := v.replicaAt(ptr)
+		r.key = record.Request.Key
+		return r, err
+	}
 	if k[0] == 3 {
 		r.key = k.object()
 		return r, nil
@@ -321,16 +353,16 @@ func (v *Volume) usage(accounts map[ID]bucketAllocation, sb Superblock) []Bucket
 	}
 	return out
 }
-func (t *transaction) projectAccounting() (map[ID]bucketAllocation, error) {
-	return t.projectAccounts(t.v.accounting, nil)
-}
 func (t *transaction) projectAccounts(base map[ID]bucketAllocation, include func(Key, bool) bool) (map[ID]bucketAllocation, error) {
 	if base == nil {
 		return nil, nil
 	}
-	next := make(map[ID]bucketAllocation, len(base))
-	for id, a := range base {
-		next[id] = a
+	delta := make(map[ID]bucketAllocation)
+	get := func(id ID) bucketAllocation {
+		if a, ok := delta[id]; ok {
+			return a
+		}
+		return base[id]
 	}
 	view := &Volume{dev: t.v.dev, sb: t.sb, limit: t.v.limit, overlay: t, cache: newCache(-1, 1), nodes: newNodeCache(-1, 1), metadataLease: t.v.metadataLease}
 	view.memoryBudget.Store(t.v.memoryBudget.Load())
@@ -348,7 +380,7 @@ func (t *transaction) projectAccounts(base map[ID]bucketAllocation, include func
 				old = bucketAllocation{}
 			}
 		}
-		a := next[id]
+		a := get(id)
 		if old.logical > a.logical || old.payload > a.payload || old.metadata > a.metadata || old.records > a.records || old.objects > a.objects {
 			return nil, ErrCorrupt
 		}
@@ -357,7 +389,7 @@ func (t *transaction) projectAccounts(base map[ID]bucketAllocation, include func
 		a.metadata -= old.metadata
 		a.records -= old.records
 		a.objects -= old.objects
-		next[id] = a
+		delta[id] = a
 		id, new, err := view.accountRecord(key)
 		if err != nil {
 			return nil, err
@@ -371,15 +403,69 @@ func (t *transaction) projectAccounts(base map[ID]bucketAllocation, include func
 				new = bucketAllocation{}
 			}
 		}
-		a = next[id]
+		a = get(id)
 		a.logical += new.logical
 		a.payload += new.payload
 		a.metadata += new.metadata
 		a.records += new.records
 		a.objects += new.objects
-		next[id] = a
+		delta[id] = a
 	}
-	return next, nil
+	for id, a := range delta {
+		if base[id] == a {
+			delete(delta, id)
+		}
+	}
+	return delta, nil
+}
+
+func projected(base, delta map[ID]bucketAllocation) map[ID]bucketAllocation {
+	if len(delta) == 0 {
+		return base
+	}
+	next := maps.Clone(base)
+	maps.Copy(next, delta)
+	return next
+}
+
+func (t *transaction) compactChange(all, owned map[ID]bucketAllocation) (*StorageDelta, bool) {
+	v := t.v
+	if !v.compactAdmission || t.replaceAccounting || v.accounting == nil || t.sb.MetadataBytes != v.sb.MetadataBytes || t.sb.LocalMetadataSize != v.sb.LocalMetadataSize || len(all) > 1 || len(owned) > 1 {
+		return nil, false
+	}
+	if len(all) == 0 && len(owned) == 0 {
+		return nil, true
+	}
+	var id ID
+	for k := range all {
+		id = k
+	}
+	for k := range owned {
+		if len(all) != 0 && k != id {
+			return nil, false
+		}
+		id = k
+	}
+	pair := func(base, delta map[ID]bucketAllocation) (BucketStorage, BucketStorage, bool) {
+		old := base[id]
+		next, ok := delta[id]
+		if !ok {
+			next = old
+		}
+		row := func(a bucketAllocation) BucketStorage {
+			return BucketStorage{Bucket: id, Logical: a.logical, Physical: a.payload + a.metadata, Objects: a.objects}
+		}
+		return row(old), row(next), old.records == next.records && old.metadata == next.metadata
+	}
+	a, b, stable := pair(v.accounting, all)
+	x, y, same := pair(v.owned, owned)
+	if !stable || !same {
+		return nil, false
+	}
+	if v.owned == nil {
+		x, y = a, b
+	}
+	return &StorageDelta{a, b, x, y}, true
 }
 
 // StorageUsageWhere measures a portable handoff footprint. It includes retained
@@ -621,7 +707,7 @@ func (v *Volume) recordKey(key indexKey) (Key, error) {
 	}
 	var id ID
 	copy(id[:], key[1:17])
-	if key[0] == 2 {
+	if key[0] == 2 || key[0] == 4 {
 		r, _, err := v.loadReplica(id)
 		return r.Request.Key, err
 	}
@@ -677,7 +763,7 @@ func (v *Volume) storageSnapshot(all, owned map[ID]bucketAllocation, sb Superblo
 }
 
 func (v *Volume) recordImported(key indexKey) (bool, error) {
-	if key[0] == 2 || key[0] == 3 {
+	if key[0] == 2 || key[0] == 3 || key[0] == 4 {
 		return false, nil
 	}
 	if key[0] == 0 {

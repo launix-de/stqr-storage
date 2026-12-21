@@ -156,7 +156,7 @@ func TestDaemonClusterShutdownWaitsForEveryReadyAfterCrash(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !source.node.bucketFrozen(bucket.ID()) {
+	if !source.node.controlBusy(client.ID(bucket.ID()), source.node.controlClaimWrites) {
 		t.Fatal("restart forgot PREPARE mutation fence")
 	}
 	if _, err := b.Put(ctx, userPrincipal(t, source.node), oid, []byte("must fail"), volume.Options{RequestID: volume.ID(client.NewRequestID())}); statusOf(err) != 503 {
@@ -210,11 +210,11 @@ func TestDaemonClusterShutdownMissedStopWaitsForReconnect(t *testing.T) {
 		t.Fatal("missing coordinator was treated as STOP")
 	default:
 	}
-	b, err := target.node.Bucket(bucket.ID())
+	_, err := target.node.Bucket(bucket.ID())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !target.node.bucketFrozen(b.ID()) {
+	if !target.node.clusterPaused() {
 		t.Fatal("paused member lost its mutation fence")
 	}
 	target = restartDaemonTestNode(t, target)

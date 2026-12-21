@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { Client, Writer, Reader, OP } from './index.mjs';
+import { Client, Writer, Reader, OP, StatusError } from './index.mjs';
 const ZERO = '0'.repeat(32),
   BUCKET = '1'.repeat(32),
   OID = '2'.repeat(64),
@@ -181,7 +181,7 @@ test('stream upload reads each chunk once', async () => {
     c.close();
   }
 });
-test('submitted APPEND transport error is uncertain and never silently replayed', async () => {
+test('lost APPEND reply replays the original request once and returns its offset', async () => {
   const c = new Client({
     endpoint: 'http://localhost',
     bucket: BUCKET,
@@ -189,19 +189,32 @@ test('submitted APPEND transport error is uncertain and never silently replayed'
     WebSocket: Socket
   });
   c.bucket = BUCKET;
-  let calls = 0;
+  const receipts = new Map(), data = [42], calls = [];
   c.establish = async () => ({
-    capabilities: 0n,
-    request: async () => {
-      calls++;
-      throw Error('link lost');
+    request: async (op, body, {requestId}) => {
+      assert.equal(op, OP.APPEND);
+      calls.push({requestId,body});
+      if (!receipts.has(requestId)) {
+        const offset = data.length;
+        data.push(body.at(-1));
+        receipts.set(requestId, {result:info(new Writer(),data.length).u64(offset).bytes()});
+      }
+      if (calls.length === 1) throw Error('reply lost');
+      return receipts.get(requestId);
     }
   });
   try {
-    await assert.rejects(c.append(OID, new Uint8Array([1])), {
-      name: 'UnknownOutcomeError'
-    });
-    assert.equal(calls, 1);
+    assert.equal((await c.append(OID, new Uint8Array([1]))).startOffset, 1n);
+    assert.deepEqual(data, [42,1]);
+    assert.equal(calls.length, 2);
+    assert.deepEqual(calls[0], calls[1]);
+    const controller = new AbortController();
+    c.establish = async () => ({request: async () => {
+      controller.abort();
+      throw Error('lost');
+    }});
+    await assert.rejects(c.append(OID, new Uint8Array([1]), {signal:controller.signal,requestId:ID}),
+      {name:'UnknownOutcomeError',requestId:ID});
   } finally {
     c.close();
   }
@@ -350,5 +363,36 @@ test('inline final replies cannot follow a streamed snapshot', async () => {
     await assert.rejects(c.get(OID));
   } finally {
     c.close();
+  }
+});
+
+test('streaming redirects follow NEW OLD NEW only before delivery', async () => {
+  for (const ranged of [false, true]) for (const partial of [false, true]) {
+    const c = new Client({endpoint:'http://localhost', bucket:BUCKET, format:'opaque', WebSocket:Socket});
+    c.bucket = BUCKET;
+    const owner = endpoint => ({endpoint, node:ID, revision:1n, epoch:1n, runtime:ZERO});
+    const calls = [], output = [];
+    c.route = () => ({...owner('old'), next:{...owner('new'), begin:OID}});
+    c.learn = (_, oid, temporary) => {
+      assert.equal(oid, OID);
+      assert.equal(temporary, true);
+      return owner(calls.length === 1 ? 'old' : 'new');
+    };
+    c.establish = async endpoint => ({request: async (op, body, {sink, requestId}) => {
+      calls.push(endpoint);
+      if (partial || calls.length === 3) await sink(Uint8Array.of(7));
+      if (calls.length < 3) throw new StatusError(302, 'moving', requestId, new Map());
+      const w = info(new Writer(), 1);
+      if (ranged) w.u64(0).u64(1).u64(1);
+      return {result:w.u8(2).u64(1).blob(new Uint8Array()).bytes(), stream:{ended:true,length:1n}};
+    }});
+    const sink = bytes => output.push(...bytes);
+    try {
+      const read = ranged ? c.getRangeTo(OID, 0n, 1n, sink) : c.getTo(OID, sink);
+      if (partial) await assert.rejects(read, {status:302});
+      else await read;
+      assert.deepEqual(calls, partial ? ['new'] : ['new','old','new']);
+      assert.deepEqual(output, [7]);
+    } finally { c.close(); }
   }
 });

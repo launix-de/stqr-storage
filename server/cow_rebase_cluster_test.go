@@ -22,7 +22,7 @@ func TestDaemonCOWRebaseFencesReplicasBeforeBackingCleanup(t *testing.T) {
 	testDaemonCOWMiddleDeletion(t, true)
 }
 func testDaemonCOWMiddleDeletion(t *testing.T, manualBoundary bool) {
-	first, second := startAutomaticDaemonPair(t)
+	first, second := startAutomaticDaemonPair(t, !manualBoundary)
 	nodes := []*daemonTestNode{first, second}
 	for _, n := range nodes {
 		addTestVolume(t, n.node, "cow-rebase-data", "hdd", 32<<20)
@@ -204,52 +204,31 @@ func testDaemonCOWMiddleDeletion(t *testing.T, manualBoundary bool) {
 	enc := client.Encoder{}
 	enc.ID(client.ID(buckets[1].ID()))
 	var request client.Message
+	request, status, reply := adminBucketMessage(t, first.node, client.BucketDelete, enc.B)
+	if status != 202 {
+		t.Fatal("delete", status, reply)
+	}
 	if manualBoundary {
-		first.node.controller.mu.Lock()
-		second.node.controller.mu.Lock()
-		held := true
-		defer func() {
-			if held {
-				second.node.controller.mu.Unlock()
-				first.node.controller.mu.Unlock()
-			}
-		}()
-		request = client.Message{Kind: client.Request, Opcode: client.BucketDelete, ID: client.NewRequestID(), Body: enc.B}
-		if err := first.node.requireCOWRebaseCompatibility(ctx); err != nil {
-			t.Fatal(err)
-		}
-		_, status, err := first.node.controller.change(ctx, nil, func() (*adminDraft, error) {
-			return first.node.prepareAdminDraft(request, userPrincipal(t, first.node))
-		})
-		if err != nil || status != 202 {
-			t.Fatal("manual ALL delete intent", status, err)
-		}
-		for {
-			done, err := first.node.cowDetachStep(ctx, buckets[1].ID())
+		d := buckets[1].Describe()
+		// Complete primary preservation before sampling the replicas' durable cuts.
+		for _, n := range nodes {
+			r := n.node.scopes
+			c, _, _, err := r.preparePGCatalog(time.Now())
 			if err != nil {
-				t.Fatal("manual rebase boundary", err)
+				t.Fatal(err)
 			}
-			if done {
-				break
-			}
-			if ctx.Err() != nil {
-				t.Fatal(ctx.Err())
+			r.replacePGCatalog(c)
+			for !c.cloneProgress(buckets[1].ID()).done {
+				if err = r.preserveChildren(ctx, c, n.node.currentSystem.Load(), d); err != nil {
+					t.Fatal(err)
+				}
 			}
 		}
-		// Controller workers cannot run native M deletion yet: the assertion here
-		// isolates the COW topology/lifetime barrier from incidental cleanup Syncs.
 		checkReplicaDisk()
-		second.node.controller.mu.Unlock()
-		first.node.controller.mu.Unlock()
-		held = false
-	} else {
-		publicRequest, status, reply := adminBucketMessage(t, first.node, client.BucketDelete, enc.B)
-		request = publicRequest
-		if status != 202 {
-			t.Fatal("middle delete admission", status, reply)
+		for _, n := range nodes {
+			n.node.scopes.start()
 		}
 	}
-
 	deadline := time.Now().Add(40 * time.Second)
 	for {
 		op, err := first.node.operation(request.ID.String())

@@ -4,7 +4,7 @@ package server
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
+
 	"errors"
 	"fmt"
 	"testing"
@@ -14,42 +14,16 @@ import (
 	"github.com/launix-de/stqr-storage/volume"
 )
 
-func TestCowDetachSelectionRotatesPastUnfinishedBucket(t *testing.T) {
-	peers := []BucketClonePeer{{Bucket: "parent", Direction: "parent"}}
-	descriptions := []BucketDescription{
-		{ID: "c", State: BucketDeleting, ClonePeers: peers},
-		{ID: "a", State: BucketDeleting, ClonePeers: peers},
-		{ID: "b", State: BucketActive, ClonePeers: peers},
-	}
-	for _, step := range []struct{ after, want string }{{"", "a"}, {"a", "c"}, {"c", "a"}} {
-		d := nextCowDetachDescription(descriptions, step.after)
-		if d == nil || d.ID != step.want {
-			t.Fatalf("after %q: got %v, want %q", step.after, d, step.want)
-		}
-	}
-}
-
 // Publish the same durable deletion boundary as administration, but drive its
 // pages explicitly so the interleaving does not depend on a worker/timer race.
 func beginSteppedBackupDeletion(f *backupDeletionFixture) client.ID {
 	f.t.Helper()
-	d := f.buckets["backup-2.12"].Describe()
-	operation := client.NewRequestID()
-	d.State = BucketDeleting
-	digest := sha256.Sum256([]byte("stepped COW deletion"))
-	d.Receipts = append(d.Receipts, BucketReceipt{ID: operation.String(), Actor: userPrincipal(f.t, f.s).User.ID, Digest: fmt.Sprintf("%x", digest), Opcode: client.BucketDelete, Status: 202, Running: true})
-	f.s.opMu.Lock()
-	_, err := f.s.buckets.Save(d, d.Revision)
-	f.s.opMu.Unlock()
-	if err != nil {
-		f.t.Fatal(err)
-	}
-	delete(f.images, "backup-2.12")
+	operation := f.startDeletion()
 	return operation
 }
 
 func TestCOWRebaseDeletingChainDetachesLeafFirst(t *testing.T) {
-	s := testServer(t)
+	s := startDaemonTestNode(t, t.TempDir()+"/clone.yaml", nil, false).node
 	addTestVolume(t, s, "deleting-chain", "hdd", 16<<20)
 	a, _ := createProtocolBucket(t, s, "deleting-chain-a")
 	b, _ := createProtocolBucket(t, s, "deleting-chain-b")
@@ -75,13 +49,12 @@ func TestCOWRebaseDeletingChainDetachesLeafFirst(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if plan, ok := s.cowDeletionRebasePlan(c.Describe()); !ok || plan.parent != b.ID() || len(plan.children) != 0 {
-		t.Fatal("deleting leaf must detach from deleting parent", plan, ok)
+	if !deletingCowLeaf(c.Describe()) {
+		t.Fatal("not a deleting leaf")
 	}
 	for _, bucket := range []*Bucket{c, b} {
-		done, err := s.cowDetachStep(ctx, bucket.ID())
-		if err != nil || !done {
-			t.Fatal("deleting chain did not detach", bucket.ID(), done, err)
+		if err := s.scopes.advanceDeletion(ctx, s.currentSystem.Load(), bucket.Describe()); err != nil {
+			t.Fatal(err)
 		}
 		if len(bucket.Describe().ClonePeers) != 0 {
 			t.Fatal("deleting bucket retained clone peers", bucket.ID())
@@ -93,28 +66,30 @@ func TestCOWRebaseDeletingChainDetachesLeafFirst(t *testing.T) {
 }
 
 func TestCOWRebaseConcurrentWritesAndBranching(t *testing.T) {
-	f := newBackupDeletionFixture(t)
+	f := newBackupDeletionFixture(t, true)
 	f.buckets["data3"], _ = createProtocolBucket(t, f.s, "data3")
 	f.images["data3"] = map[volume.ObjectID][]byte{}
 	f.clone("backup-2.12", "data3")
 	f.put("data3", "0", []byte("independent sibling"))
 	operation := beginSteppedBackupDeletion(f)
 	middle := f.buckets["backup-2.12"].ID()
-	done, err := f.s.cowDetachStep(f.ctx, middle)
-	if err != nil || done {
-		t.Fatal("first delta page must yield", done, err)
+	c := &pgRebuildCatalog{sequence: f.s.currentSystem.Load().manifest.Sequence}
+	step := func() (bool, error) {
+		d := f.buckets["backup-2.12"].Describe()
+		err := f.s.scopes.preserveChildren(f.ctx, c, f.s.currentSystem.Load(), d)
+		return c.cloneProgress(middle).done, err
 	}
-	f.s.cow.mu.Lock()
-	progress := f.s.cow.detaches[middle]
-	f.s.cow.mu.Unlock()
-	if progress.after == nil || !progress.rebase {
+	done, err := step()
+	progress := c.cloneProgress(middle)
+	if done || err != nil || progress.after == nil {
 		t.Fatal("missing real rebase cursor")
 	}
-	// Find a still-shared base object BELOW the completed cursor. Without the
-	// native deleting-source fence, this P write creates a late M preimage and
-	// the old cursor misses it; bypass would expose P's new bytes in both C's.
+	// A late ancestor overwrite must preserve the children behind the cursor.
 	found := false
 	for id, before := range f.images["data"] {
+		if id == backupObject("payload") || len(before) == 0 || !bytes.Equal(before, f.images["data2"][id]) || !bytes.Equal(before, f.images["data3"][id]) {
+			continue
+		}
 		if bytes.Compare(id[:], progress.after[:]) >= 0 {
 			continue
 		}
@@ -127,17 +102,15 @@ func TestCOWRebaseConcurrentWritesAndBranching(t *testing.T) {
 			continue
 		}
 		_, err = f.buckets["data"].Put(f.ctx, userPrincipal(t, f.s), id, []byte("late ancestor overwrite"), f.options())
-		if statusOf(err) != 503 {
-			t.Fatal("late source preservation must be retryable, not cross the cursor", err)
+		if err != nil {
+			t.Fatal(err)
 		}
-		got, _, err := f.buckets["data"].Get(f.ctx, userPrincipal(t, f.s), id)
-		if err != nil || !bytes.Equal(got, before) {
-			t.Fatal("rejected ancestor write changed visible bytes", err)
-		}
-		own, err = f.s.cowCaptureLocal(f.ctx, middle, id, true)
-		if err != nil || own != nil {
-			own.close()
-			t.Fatal("deleting source acquired a new boundary behind its cursor", err)
+		f.images["data"][id] = []byte("late ancestor overwrite")
+		for _, name := range []string{"data2", "data3"} {
+			got, _, err := f.buckets[name].Get(f.ctx, userPrincipal(t, f.s), id)
+			if err != nil || !bytes.Equal(got, before) {
+				t.Fatal("lost late preimage", name, err)
+			}
 		}
 		found = true
 		break
@@ -163,7 +136,7 @@ func TestCOWRebaseConcurrentWritesAndBranching(t *testing.T) {
 	}
 	f.check("during rebase")
 	for steps := 0; !done && steps < 10; steps++ {
-		done, err = f.s.cowDetachStep(f.ctx, middle)
+		done, err = step()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -171,12 +144,11 @@ func TestCOWRebaseConcurrentWritesAndBranching(t *testing.T) {
 	if !done {
 		t.Fatal("rebase did not finish")
 	}
-	f.s.opMu.Lock()
-	err = f.s.bucketLifecycleOnce(middle)
-	f.s.opMu.Unlock()
-	if err != nil {
+	f.s.scopes.replacePGCatalog(c)
+	if err = f.s.scopes.advanceDeletion(f.ctx, f.s.currentSystem.Load(), f.buckets["backup-2.12"].Describe()); err != nil {
 		t.Fatal(err)
 	}
+	f.s.scopes.start()
 	f.finishDeletion(operation)
 	physical, err := f.s.cowCaptureLocal(f.ctx, f.buckets["data3"].ID(), backupObject("payload"), true)
 	if err != nil || physical != nil {
@@ -190,7 +162,7 @@ func TestCOWRebaseConcurrentWritesAndBranching(t *testing.T) {
 }
 
 func TestCOWRebaseMissingCoverageAndCancellationKeepOldGraph(t *testing.T) {
-	f := newBackupDeletionFixture(t)
+	f := newBackupDeletionFixture(t, true)
 	beginSteppedBackupDeletion(f)
 	bucket := f.buckets["backup-2.12"].ID()
 	g, err := f.s.cowTopology()
@@ -201,21 +173,14 @@ func TestCOWRebaseMissingCoverageAndCancellationKeepOldGraph(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	plan, ok := f.s.cowDeletionRebasePlan(f.buckets["backup-2.12"].Describe())
-	if !ok {
-		t.Fatal("missing directed rebase plan")
-	}
-	ctx := context.WithValue(f.ctx, cowProofKey{}, proof)
-	f.s.opMu.Lock()
-	err = f.s.verifyCowRebase(ctx, bucket, plan)
-	f.s.opMu.Unlock()
+	err = f.s.scopes.advanceDeletion(f.ctx, f.s.currentSystem.Load(), f.buckets["backup-2.12"].Describe())
 	if statusOf(err) != 503 {
 		t.Fatal("unpreserved deltas must reject finalization", err)
 	}
 	cancelled, cancel := context.WithCancel(f.ctx)
 	cancel()
-	if done, err := f.s.cowDetachStep(cancelled, bucket); done || !errors.Is(err, context.Canceled) {
-		t.Fatal("cancelled copy proceeded", done, err)
+	if err := f.s.scopes.preserveChildren(cancelled, &pgRebuildCatalog{}, f.s.currentSystem.Load(), f.buckets["backup-2.12"].Describe()); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
 	}
 	current, err := f.s.cowTopology()
 	if err != nil {
@@ -231,7 +196,7 @@ func TestCOWRebaseMissingCoverageAndCancellationKeepOldGraph(t *testing.T) {
 func TestCOWRebaseRootAndLeafDeletion(t *testing.T) {
 	for _, root := range []bool{false, true} {
 		t.Run(fmt.Sprintf("delete-root-%v", root), func(t *testing.T) {
-			s := testServer(t)
+			s := startDaemonTestNode(t, t.TempDir()+"/clone.yaml", nil, true).node
 			addTestVolume(t, s, "root-leaf", "hdd", 8<<20)
 			parent, _ := createProtocolBucket(t, s, "parent")
 			child, _ := createProtocolBucket(t, s, "child")
@@ -305,7 +270,7 @@ func TestCOWRebaseRootAndLeafDeletion(t *testing.T) {
 }
 
 func TestDirectedLeafDetachDoesNotWalkDelta(t *testing.T) {
-	s := testServer(t)
+	s := startDaemonTestNode(t, t.TempDir()+"/clone.yaml", nil, false).node
 	addTestVolume(t, s, "leaf-delta", "hdd", 16<<20)
 	parent, _ := createProtocolBucket(t, s, "leaf-parent")
 	child, _ := createProtocolBucket(t, s, "leaf-child")
@@ -329,10 +294,12 @@ func TestDirectedLeafDetachDoesNotWalkDelta(t *testing.T) {
 	if _, err := s.buckets.Save(d, d.Revision); err != nil {
 		t.Fatal(err)
 	}
+	// Isolate the unlink from the independent reclamation it wakes.
+	s.cleanupMu.Lock()
+	defer s.cleanupMu.Unlock()
 	before := usageTestIO(s)
-	done, err := s.cowDetachStep(ctx, child.ID())
-	if err != nil || !done {
-		t.Fatal("directed leaf with no inheritors must detach in one step", done, err)
+	if err := s.scopes.advanceDeletion(ctx, s.currentSystem.Load(), child.Describe()); err != nil {
+		t.Fatal(err)
 	}
 	if after := usageTestIO(s); after != before {
 		t.Fatal("detaching a leaf touched object storage", before, after)

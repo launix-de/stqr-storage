@@ -90,29 +90,6 @@ func (g *capacityGoal) observe(v rangeDestination, poolCapacity, poolFree, forec
 	return g.target - v.free
 }
 
-func (r *rangeManager) capacityNeed(v rangeDestination, destinations []rangeDestination, policies ...BucketPolicy) uint64 {
-	var total, free uint64
-	for _, d := range destinations {
-		if d.volume.Class == v.volume.Class {
-			total = addCapacity(total, d.capacity)
-			free = addCapacity(free, min(d.free, d.capacity))
-		}
-	}
-	forecast := r.capacityForecast(v, time.Now())
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.capacityGoals == nil {
-		r.capacityGoals = make(map[capacityGoalKey]*capacityGoal)
-	}
-	key := capacityGoalKey{capacityGoalScope(policies), volume.ID(v.volume.ID)}
-	g := r.capacityGoals[key]
-	if g == nil {
-		g = &capacityGoal{}
-		r.capacityGoals[key] = g
-	}
-	return g.observe(v, total, free, forecast)
-}
-
 // Evaluate a whole candidate pool once, rather than summing the same pool for
 // every range/replica. The resulting thresholds are advisory placement input.
 func (r *rangeManager) capacityNeeds(destinations []rangeDestination, policies ...BucketPolicy) map[client.ID]uint64 {
@@ -156,101 +133,6 @@ func (r *rangeManager) capacityForecast(v rangeDestination, now time.Time) uint6
 		return v.capacity
 	}
 	return uint64(forecast)
-}
-
-type capacityMove struct {
-	plan   rangePlan
-	relief uint64 // progress toward the actual reserve, not merely copied bytes
-}
-
-func (a capacityMove) betterThan(b capacityMove) bool {
-	return a.relief > b.relief || a.relief == b.relief && a.plan.Physical < b.plan.Physical
-}
-
-func (r *rangeManager) planLazyCapacity(d BucketDescription, before client.MapPatch, entry client.RangeEntry, destinations []rangeDestination) (capacityMove, bool) {
-	// Every source volume must be individually healthy. An idle new node does not
-	// justify draining a healthy old one; a hot pinned disk is not hidden by the
-	// free space of other local disks.
-	var hot volume.ID
-	var need uint64
-	var targetFraction float64
-	for _, src := range r.sourceVolumes(rangePlan{Before: before, Moving: entry}) {
-		id := src.Identity().VolumeID
-		for _, candidate := range destinations {
-			if candidate.node != r.node || candidate.volume.ID != client.ID(id) {
-				continue
-			}
-			deficit := r.capacityNeed(candidate, destinations, d.Policy)
-			if deficit > need {
-				hot, need = id, deficit
-				targetFraction = float64(addCapacity(candidate.free, deficit)) / float64(candidate.capacity)
-			}
-		}
-	}
-	if need == 0 {
-		return capacityMove{}, false
-	}
-	costOf, closeCosts := r.rangeCosts(before)
-	defer closeCosts()
-	var best capacityMove
-	known := false
-	for _, destination := range destinations {
-		if destination.node == r.node && destination.volume.ID == client.ID(hot) {
-			continue
-		}
-		floor := uint64(float64(destination.capacity) * targetFraction)
-		if destination.free <= floor {
-			continue
-		}
-		budget := destination.free - floor
-		moving := entry
-		cost, _, err := costOf(moving, nil)
-		if err != nil {
-			continue
-		}
-		released, _, err := costOf(moving, &hot)
-		if err != nil || released == 0 {
-			continue
-		}
-		goal := min(need, released)
-		for moving.PrefixBits < 256 {
-			left, right, e := client.SplitRange(moving)
-			if e != nil {
-				break
-			}
-			type choice struct {
-				entry         client.RangeEntry
-				cost, release uint64
-			}
-			var next *choice
-			for _, child := range []client.RangeEntry{left, right} {
-				n, _, e := costOf(child, &hot)
-				if e != nil || n < goal {
-					continue
-				}
-				c, _, e := costOf(child, nil)
-				if e != nil {
-					continue
-				}
-				if next == nil || c < next.cost {
-					next = &choice{child, c, n}
-				}
-			}
-			if next == nil {
-				break
-			}
-			moving, cost, released = next.entry, next.cost, next.release
-		}
-		if cost > budget || released == 0 {
-			continue
-		}
-		plan, e := planRangeMove(before, moving, destination.node, volume.ID(destination.volume.ID), destination.volume.Class, cost)
-		candidate := capacityMove{plan: plan, relief: min(need, released)}
-		if e == nil && (!known || candidate.betterThan(best)) {
-			best, known = candidate, true
-		}
-	}
-	return best, known
 }
 
 // Caller holds r.mu. Retain current/desired policy pools only, independently of

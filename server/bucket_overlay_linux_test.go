@@ -34,10 +34,10 @@ func TestBucketNativeOverlayPHPCluster(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
-	lowerServer := testServer(t)
+	lowerServer := storageTestServer(t)
 	lowerVolume := addTestVolume(t, lowerServer, "shared-code", "hdd", 32<<20)
 	baseBucket, _ := createProtocolBucket(t, lowerServer, "shared-code")
-	upperServer := testServer(t)
+	upperServer := storageTestServer(t)
 	addTestVolume(t, upperServer, "local-uppers", "hdd", 32<<20)
 	upper1, _ := createProtocolBucket(t, upperServer, "php-node-1")
 	upper2, _ := createProtocolBucket(t, upperServer, "php-node-2")

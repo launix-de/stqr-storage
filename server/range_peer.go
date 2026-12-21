@@ -83,6 +83,9 @@ func (s *Server) rangePeerMessagePermitted(m client.Message, actor client.ID, so
 			}
 			return nil, r.receiveCut(id, actor, d.B)
 		}
+		if schema == 5 && d.Err == nil && len(sourceBoot) > 0 {
+			return r.commitRAMCut(id, actor, sourceBoot[0], d.B)
+		}
 		if schema == 4 && len(d.B) == 32 && d.Err == nil {
 			r.mu.Lock()
 			defer r.mu.Unlock()
@@ -173,7 +176,7 @@ func (s *Server) rangePeerMessagePermitted(m client.Message, actor client.ID, so
 		return nil, r.reserve(p, sourceBoot...)
 	}
 	if m.Opcode >= peerRangeSnapshot && m.Opcode <= peerRangeSnapshotEnd || m.Opcode == peerRangeProbe {
-		return r.receiveSnapshot(m, actor, force)
+		return r.receiveKeyHandoff(m, actor, force)
 	}
 	if m.Opcode == peerRangeArchive {
 		return r.archive(m.Body)
@@ -220,14 +223,27 @@ func (s *Server) rangePeerMessagePermitted(m client.Message, actor client.ID, so
 		}
 		r.mu.Lock()
 		t := r.txns[id]
-		valid := t != nil && t.plan.Source == actor
-		r.mu.Unlock()
-		if !valid {
+		if t == nil || t.plan.Source != actor || t.plan.Target != r.node || t.decision == nil {
+			r.mu.Unlock()
 			return nil, errControlConflict
+		}
+		p, pending := t.plan, t.targetDone.RecordSequence == 0
+		r.mu.Unlock()
+		if pending && p.Source != p.Target {
+			if err := r.cleanup(s.ctx, p); err != nil {
+				return nil, err
+			}
 		}
 		proof, err := r.done(id, nil)
 		if err != nil {
 			return nil, err
+		}
+		if p.ReplicaPromote {
+			// The coordinator and the previous owner already receive DONE.
+			// Only the new primary can execute the remaining steps.
+			if b, e := s.Bucket(volume.ID(p.Before.Bucket)); e == nil {
+				r.resumePG(b.storageDescription().Policy.PlacementGroup)
+			}
 		}
 		return proof.MarshalBinary()
 	}

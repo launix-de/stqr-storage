@@ -246,6 +246,7 @@ func TestClusterJoinRejectsExistingBucketsAndPrivilegeEscalation(t *testing.T) {
 	// Transport fixtures lack a controller; use a daemon for the eligibility rule.
 	n := startDaemonTestNode(t, filepath.Join(t.TempDir(), "node.yaml"), nil)
 	n.node.joinHosted = true
+	addTestVolume(t, n.node, "data", "hdd", 8<<20)
 	createProtocolBucket(t, n.node, "already-used")
 	n.node.opMu.Lock()
 	err := n.node.joinEligibility()

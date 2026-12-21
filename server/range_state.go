@@ -71,13 +71,17 @@ type rangeEvent struct {
 	TargetDone        client.Proof
 }
 type rangeTxn struct {
+	ramChanges                                                    handoffChanges
+	deleting                                                      sync.WaitGroup
+	copying                                                       *keyCut
+	priority                                                      map[volume.ObjectID]struct{}
+	changed                                                       chan struct{}
 	published                                                     atomic.Pointer[keyCut]
 	pending                                                       *keyCut
 	directDelete                                                  bool
 	cut                                                           *keyCut
 	checkCut                                                      bool
-	activated                                                     chan struct{} // lazy COMMIT notification for foreground requests
-	usageApplied                                                  bool          // RAM-only: this causal decision has reached the published usage cut.
+	usageApplied                                                  bool // RAM-only: this causal decision has reached the published usage cut.
 	sourceBoot, targetBoot                                        client.ID
 	logicalUsed, pendingUsed                                      uint64
 	quotaUsed, pendingQuota                                       uint64
@@ -87,25 +91,26 @@ type rangeTxn struct {
 	forceCancellation                                             *controlClaim
 	cancellationProof                                             client.Proof
 	abortObjectCursor                                             *volume.ObjectID
-	abortRequestCursor                                            *volume.ID
-	abortReplicaCursor                                            *volume.ID
+	abortRequestCursor                                            *volume.RequestRecord
+	abortReplicaCursor                                            *volume.RequestRecord
 	abortObjectsDone, abortRequestsDone                           bool
 	abortReplicasDone                                             bool
 	snapshot                                                      *rangeSnapshot
 	plan                                                          rangePlan
 	lease                                                         sync.RWMutex
 	fenced                                                        bool
-	fencing                                                       bool // transient authority-header invalidation; protected by r.mu
 	digest                                                        [32]byte
 	sourceReady, targetReady, commitProof, targetDone, sourceDone client.Proof
 	decision                                                      *rangeCommit
 	remaining                                                     uint64
 }
 type rangeManager struct {
-	learnedMu        sync.Mutex
-	learned          map[rangeAccountingHintKey]rangeAccountingHint
-	learnedScopes    atomic.Pointer[[]volume.AccountingRange]
+	readCopies       sync.Map
+	publishing       sync.Map // writes admitted before the range reservation
+	offers           sync.Map // scope -> *planningOffer
 	metrics          sync.Map
+	activeMetrics    sync.Map
+	metricFrame      atomic.Pointer[rangeFrame]
 	pgOffers         map[client.ID]rangePlan
 	pgCatalog        atomic.Pointer[pgRebuildCatalog]
 	pgRuntime        pgRebuildRuntime
@@ -114,10 +119,10 @@ type rangeManager struct {
 	pgOrder          [][32]byte
 	activity         atomic.Pointer[rangeActivity]
 	lastError        error
-	pressures        []rangePressure
+	pressures        map[volume.ID]map[pressureKey]*rangePressure
 	capacityGoals    map[capacityGoalKey]*capacityGoal
 	balanceGroups    map[string]*placementBalanceGate
-	balanceBusy      bool
+	balanceActive    int
 	balanceRestUntil time.Time
 	mu               sync.Mutex
 	server           *Server
@@ -127,8 +132,9 @@ type rangeManager struct {
 	activeTxns       map[volume.ID]map[[32]byte]*rangeTxn
 	order            [][32]byte
 	initialized      bool
-	memoCursor       *volume.ObjectID
 	needRebuild      atomic.Bool
+	allGroups        atomic.Bool
+	loads            sync.Map // scope -> *loadTrigger
 	rebuildWake      chan struct{}
 }
 
@@ -266,11 +272,14 @@ func (r *rangeManager) replay(record controlRecord) error {
 	}
 	switch record.Kind {
 	case rangeKeysReleased:
-		if !event.Cut.advances(t) || (r.node != t.plan.Source && r.node != t.plan.Target) {
+		members := r.cutMembers(t, event.Cut)
+		if len(members) == 0 || (r.node != t.plan.Source && r.node != t.plan.Target) {
 			return volume.ErrCorrupt
 		}
-		t.cut = event.Cut
-		t.published.Store(event.Cut)
+		for _, m := range members {
+			m.cut = event.Cut
+			m.published.Store(event.Cut)
+		}
 	case rangeForcePromoted:
 		if event.Exclusion == nil || !validExclusionClaim(*event.Exclusion) || !hasControlNode(event.Exclusion.Required, r.node) || !hasControlNode(event.Exclusion.Exclusion.Nodes, t.plan.Source) || t.plan.Target != r.node || t.targetReady.RecordSequence == 0 || t.decision != nil || t.aborted || t.forceRetired || t.plan.ram() && t.targetBoot != event.Boot {
 			return volume.ErrCorrupt
@@ -279,11 +288,14 @@ func (r *rangeManager) replay(record controlRecord) error {
 		t.forceRetired = true
 		t.remaining = 0
 	case rangeForceRetired:
-		if event.Exclusion == nil || !validExclusionClaim(*event.Exclusion) || !hasControlNode(event.Exclusion.Required, r.node) || t.decision == nil || t.forceRetired || !hasControlNode(event.Exclusion.Exclusion.Nodes, t.plan.Source) && !hasControlNode(event.Exclusion.Exclusion.Nodes, t.plan.Target) {
+		if event.Exclusion == nil || !validExclusionClaim(*event.Exclusion) || !hasControlNode(event.Exclusion.Required, r.node) || t.decision == nil && !t.releasedToExcludedTarget(r.node, event.Exclusion) || t.forceRetired || !hasControlNode(event.Exclusion.Exclusion.Nodes, t.plan.Source) && !hasControlNode(event.Exclusion.Exclusion.Nodes, t.plan.Target) {
 			return volume.ErrCorrupt
 		}
 		t.forceRetired = true
 		t.remaining = 0
+		if t.decision == nil {
+			t.forcePromotion = event.Exclusion
+		}
 	case rangeForceCancelled:
 		if t.cut != nil || event.Exclusion == nil || !validExclusionClaim(*event.Exclusion) || !hasControlNode(event.Exclusion.Required, r.node) || t.decision != nil || t.aborted {
 			return volume.ErrCorrupt
@@ -320,7 +332,7 @@ func (r *rangeManager) replay(record controlRecord) error {
 		}
 		t.fenced = true
 	case rangeSourceReady:
-		if !t.fenced || t.plan.Source != r.node || t.sourceReady.RecordSequence != 0 {
+		if !t.sourceClosed() || t.plan.Source != r.node || t.sourceReady.RecordSequence != 0 {
 			return volume.ErrCorrupt
 		}
 		t.digest = event.Digest
@@ -363,8 +375,6 @@ func (r *rangeManager) replay(record controlRecord) error {
 		}
 		copy := *event.Commit
 		t.decision = &copy
-		t.cut = nil
-		t.published.Store(nil)
 		t.commitProof = record.Proof
 	case rangeTargetDone:
 		if t.plan.Target != r.node || t.decision == nil || t.targetDone.RecordSequence != 0 {
@@ -379,6 +389,10 @@ func (r *rangeManager) replay(record controlRecord) error {
 		t.sourceDone = record.Proof
 	default:
 		return volume.ErrCorrupt
+	}
+	if !r.active(t) && t.cut != nil {
+		t.cut = nil
+		t.published.Store(nil)
 	}
 	r.updateActiveTxnLocked(event.ID)
 	return nil
@@ -422,7 +436,7 @@ func (r *rangeManager) busyLocked() bool {
 }
 
 func (r *rangeManager) reserve(p rangePlan, sourceBoot ...client.ID) error {
-	if err := r.ensurePGPrepared(r.server.ctx, p); err != nil {
+	if err := r.validatePublishedMove(p); err != nil {
 		return err
 	}
 	wire, err := p.marshal()
@@ -459,6 +473,28 @@ func (r *rangeManager) reserve(p rangePlan, sourceBoot ...client.ID) error {
 		}
 		return nil
 	}
+	if p.Source == r.node {
+		var writing bool
+		r.publishing.Range(func(k, _ any) bool {
+			key := k.(volume.Key)
+			writing = client.ID(key.Bucket) == p.Before.Bucket && p.contains(key.Object)
+			return !writing
+		})
+		if writing {
+			return volume.ErrBusy
+		}
+		q := &r.server.parallelQuota
+		if !q.mu.TryLock() {
+			return volume.ErrBusy
+		}
+		for _, ticket := range q.pending {
+			if client.ID(ticket.key.Bucket) == p.Before.Bucket && p.contains(ticket.key.Object) {
+				q.mu.Unlock()
+				return volume.ErrBusy
+			}
+		}
+		q.mu.Unlock()
+	}
 	l := r.server.control.ledger
 	l.mu.Lock()
 	busy := l.slot != nil
@@ -477,8 +513,8 @@ func (r *rangeManager) reserve(p rangePlan, sourceBoot ...client.ID) error {
 	if !known || !reflect.DeepEqual(current.Entries, p.Before.Entries) {
 		return errControlConflict
 	}
-	if p.ram() && p.movingRuntime() != p.Before.Entries[0].Runtime {
-		if p.movingRuntime() != boot {
+	if p.ram() && p.destinationEntry().Runtime != p.Before.Entries[0].Runtime {
+		if p.destinationEntry().Runtime != ramIdentity(boot, p.Before.Bucket) {
 			return errControlConflict
 		}
 		if p.Source == r.node && r.ramAvailableLocked(volume.ID(p.Before.Bucket), volume.ObjectID(p.Before.Begin), p.Before.Entries[0]) {
@@ -504,10 +540,30 @@ func (r *rangeManager) reserve(p rangePlan, sourceBoot ...client.ID) error {
 		}
 		if p.ram() {
 			pin := volume.ID(p.Before.Entries[0].Locations[0].Volume)
-			if p.Source != p.Target || pin != (volume.ID{}) && pin != p.Volume || p.movingRuntime() != p.Before.Entries[0].Runtime {
+			if p.Source != p.Target || pin != (volume.ID{}) && pin != p.Volume || p.destinationEntry().Runtime != p.Before.Entries[0].Runtime {
 				if err := r.clearRAMStagingLocked(store, p); err != nil {
 					return err
 				}
+			}
+		}
+		// Register a split before the first shadow record is imported. The
+		// active transaction then keeps this counter in the ownership partition.
+		if p.Moving.PrefixBits > p.Before.Entries[0].PrefixBits {
+			seed, err := observeRangeAccounting(store, p, false)
+			if err != nil {
+				return err
+			}
+			defer store.ReleaseAccountingRange(seed.token)
+		}
+		// An unrelated shadow must never become visible when the new owner
+		// is published. A retry of this transaction returned above.
+		if !p.ram() && !p.ReplicaRemove && !p.ReplicaPromote && !p.PolicyOnly {
+			counts, known, err := store.QueryAccountingRange(accountingPrefix(p))
+			if err != nil {
+				return err
+			}
+			if !known || counts.Imported.Objects != 0 || counts.Ordinary.Objects != 0 && !r.retainsLocal(p) {
+				return fail(503, "handoff destination is not empty")
 			}
 		}
 		stats := store.Stats()
@@ -539,9 +595,14 @@ func (r *rangeManager) reserve(p rangePlan, sourceBoot ...client.ID) error {
 			_ = store.SetInFlightReserve(importReserveBefore)
 			_ = store.SetGuaranteedReserve(stats.GuaranteedRemainingPhysical)
 		}
-		return err
+	} else {
+		_, err = r.persist(rangeReserved, rangeEvent{ID: id, Plan: wire, SourceBoot: boot})
 	}
-	_, err = r.persist(rangeReserved, rangeEvent{ID: id, Plan: wire, SourceBoot: boot})
+	// Only a fresh source can prove that unvisited keys have never been
+	// staged. Replayed transactions must first resolve uncertain imports.
+	if err == nil && p.Source == r.node && len(p.Moving.Locations) == 1 && !p.ram() && !p.ReplicaAdd && !p.PolicyOnly && p.Moving.Locations[0].Volume != (client.ID{}) {
+		r.txns[id].directDelete = true
+	}
 	return err
 }
 func mustRangeWire(p rangePlan) []byte { wire, _ := p.marshal(); return wire }
@@ -570,19 +631,15 @@ func (r *rangeManager) destination(p rangePlan) (*volume.Volume, error) {
 	}
 	d := b.Describe()
 	policy := d.Policy
-	if !p.ReplicaRemove && d.DesiredPolicy != nil && p.movingPolicyVersion() == d.DesiredPolicy.Version {
+	if !p.ReplicaRemove && d.DesiredPolicy != nil && p.destinationEntry().PolicyVersion == d.DesiredPolicy.Version {
 		policy = *d.DesiredPolicy
 	}
-	if !p.ReplicaRemove && p.movingPolicyVersion() != policy.Version {
+	if !p.ReplicaRemove && p.destinationEntry().PolicyVersion != policy.Version {
 		return nil, errControlConflict
 	}
-	for _, entry := range p.After.Entries {
-		if entry.Start == p.Moving.Start && entry.PrefixBits == p.Moving.PrefixBits {
-			for _, loc := range entry.Locations {
-				if loc.Node == p.Target && loc.Volume == client.ID(p.Volume) && loc.Class != uint8(managed.store.Identity().Class) {
-					return nil, errControlConflict
-				}
-			}
+	for _, loc := range p.destinationEntry().Locations {
+		if loc.Node == p.Target && loc.Volume == client.ID(p.Volume) && loc.Class != uint8(managed.store.Identity().Class) {
+			return nil, errControlConflict
 		}
 	}
 	placementPolicy := policy
@@ -594,121 +651,7 @@ func (r *rangeManager) destination(p rangePlan) (*volume.Volume, error) {
 	}
 	return managed.store, nil
 }
-func (r *rangeManager) fence(id [32]byte) error {
-	return r.fenceSnapshot(id, nil)
-}
 
-func (r *rangeManager) fenceSnapshot(id [32]byte, seeds map[*volume.Volume]*rangeAccountingSeed) error {
-	for {
-		err := r.fenceAuthorityAttempt(id, seeds)
-		var wait *authorityWait
-		if !errors.As(err, &wait) {
-			return err
-		}
-		if err = wait.wait(r.server.ctx); err != nil {
-			return err
-		}
-	}
-}
-func (r *rangeManager) fenceAuthorityAttempt(id [32]byte, seeds map[*volume.Volume]*rangeAccountingSeed) error {
-	r.server.opMu.Lock()
-	defer r.server.opMu.Unlock()
-	r.mu.Lock()
-	t := r.txns[id]
-	r.mu.Unlock()
-	if t == nil {
-		return errControlConflict
-	}
-	if err := r.server.checkPendingReplicas(func(k volume.Key) bool {
-		return client.ID(k.Bucket) == t.plan.Before.Bucket && t.plan.contains(k.Object)
-	}); err != nil {
-		return err
-	}
-	t.lease.Lock()
-	// Ordinary preparation no longer takes opMu. Drain its local range lease
-	// first, then repeat the pending proof: a PREPARE may have published after
-	// the optimistic check above and released its lease for peer ACK waits.
-	if err := r.server.checkPendingReplicas(func(k volume.Key) bool {
-		return client.ID(k.Bucket) == t.plan.Before.Bucket && t.plan.contains(k.Object)
-	}); err != nil {
-		t.lease.Unlock()
-		return err
-	}
-	// Writers release the shared lease after local publication. Validate the
-	// exact prefix under the exclusive lease, before changing authority. A
-	// racing write wins and leaves the current owner fully operational.
-	if seeds != nil {
-		stores := r.sourceVolumes(t.plan)
-		if t.plan.Source == t.plan.Target {
-			// Local inventory starts after import and covers any existing
-			// records on the destination disk as well.
-			dst, err := r.destination(t.plan)
-			if err != nil {
-				t.lease.Unlock()
-				return err
-			}
-			stores = append(stores, dst)
-		}
-		if len(stores) == 0 || len(stores) != len(seeds) {
-			t.lease.Unlock()
-			return volume.ErrBusy
-		}
-		for _, v := range stores {
-			if seed := seeds[v]; seed == nil || !v.AccountingRangeUnchanged(seed.token) {
-				t.lease.Unlock()
-				return volume.ErrBusy
-			}
-		}
-	}
-	r.mu.Lock()
-	if err := r.server.scopedTransition(nil); err != nil {
-		r.mu.Unlock()
-		t.lease.Unlock()
-		return err
-	}
-	if t.pending != nil || t.aborted || t.forceRetired {
-		r.mu.Unlock()
-		t.lease.Unlock()
-		return errControlConflict
-	}
-	if t.fenced {
-		r.mu.Unlock()
-		t.lease.Unlock()
-		return nil
-	}
-	if t.plan.Source != r.node {
-		r.mu.Unlock()
-		t.lease.Unlock()
-		return errControlConflict
-	}
-	if !t.fencing {
-		t.fencing = true
-		r.server.dirtyVolumeAuthority()
-	}
-	r.mu.Unlock()
-	t.lease.Unlock()
-	// New writers recheck this transient range fence under opMu. No broad
-	// mutex or range lease survives the returned physical-wait token.
-	if err := r.server.ensureVolumeAuthorityLocked(); err != nil {
-		return err
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if t.aborted || t.forceRetired {
-		return errControlConflict
-	}
-	_, err := r.persist(rangeFenced, rangeEvent{ID: id})
-	if err == nil {
-		t.fencing = false
-		r.server.objectSubscriptions.resyncWhere(func(key volume.Key) bool {
-			return client.ID(key.Bucket) == t.plan.Before.Bucket && t.plan.contains(key.Object)
-		})
-	}
-	return err
-}
-func (r *rangeManager) ready(id, digest [32]byte, source bool, logicalUsed ...uint64) (client.Proof, error) {
-	return r.readyWithForce(id, digest, source, nil, logicalUsed...)
-}
 func (r *rangeManager) readyWithForce(id, digest [32]byte, source bool, force *controlClaim, logicalUsed ...uint64) (client.Proof, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -719,7 +662,7 @@ func (r *rangeManager) readyWithForce(id, digest [32]byte, source bool, force *c
 	if t == nil {
 		return client.Proof{}, errControlConflict
 	}
-	if t.aborted || t.forceRetired || digest == ([32]byte{}) || source && (t.plan.Source != r.node || !t.fenced) || !source && t.plan.Target != r.node || t.digest != ([32]byte{}) && t.digest != digest {
+	if t.aborted || t.forceRetired || digest == ([32]byte{}) || source && (t.plan.Source != r.node || !t.sourceClosed()) || !source && t.plan.Target != r.node || t.digest != ([32]byte{}) && t.digest != digest {
 		return client.Proof{}, errControlConflict
 	}
 	used := t.pendingUsed
@@ -765,14 +708,6 @@ func (r *rangeManager) commitWithForce(c rangeCommit, force *controlClaim) (clie
 	for {
 		proof, err := r.commitAuthorityAttempt(c, force)
 		if err == nil {
-			// Journal replay precedes placement publication and its durable
-			// authority checkpoint. Only wake clients after both complete.
-			r.mu.Lock()
-			if t := r.txns[c.ID]; t != nil && t.activated != nil {
-				close(t.activated)
-				t.activated = nil
-			}
-			r.mu.Unlock()
 			return proof, nil
 		}
 		var wait *authorityWait
@@ -861,6 +796,9 @@ func (r *rangeManager) observe(p rangePlan, c rangeCommit) error {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	return r.observeLocked(p, c)
+}
+func (r *rangeManager) observeLocked(p rangePlan, c rangeCommit) error {
 	if t := r.txns[c.ID]; t != nil {
 		if t.decision != nil && *t.decision == c {
 			return nil
@@ -986,6 +924,9 @@ func (w *rangeSnapshotWait) wait(ctx context.Context) error {
 			return &objectRedirect{patch: p.Before, temporary: true}
 		}
 		if w.probe != nil {
+			if p.ram() {
+				return w.manager.activateRAMCut(ctx, p, body)
+			}
 			return w.manager.receiveCut(id, p.Source, body)
 		}
 		c, err := decodeRangeCommit(body)
@@ -995,26 +936,22 @@ func (w *rangeSnapshotWait) wait(ctx context.Context) error {
 		_, err = w.manager.commit(c)
 		return err
 	}
-	if w.activation != nil && w.execution == nil {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-w.activation:
-			return nil
-		case <-time.After(5 * time.Second):
-			return fail(503, "target still awaiting source decision")
+	if w.activation != nil || w.execution != nil {
+		var finished <-chan struct{}
+		if e := w.execution; e != nil {
+			e.urgent.Add(1)
+			defer e.urgent.Add(-1)
+			finished = e.done
 		}
-	}
-	if e := w.execution; e != nil {
-		e.urgent.Add(1)
-		defer e.urgent.Add(-1)
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-finished:
+			return nil
 		case <-w.activation:
 			return nil
-		case <-e.done:
-			return nil
+		case <-time.After(50 * time.Millisecond):
+			return fail(503, "key handoff still pending")
 		}
 	}
 	ticker := time.NewTicker(time.Millisecond)
@@ -1049,13 +986,17 @@ func (r *rangeManager) guardSnapshot(bucket volume.ID, object volume.ObjectID) (
 		return nil, &rangeSnapshotWait{manager: r}
 	}
 	defer r.mu.Unlock()
+	return r.guardSnapshotLocked(bucket, object)
+}
+
+func (r *rangeManager) guardSnapshotLocked(bucket volume.ID, object volume.ObjectID) (func(), error) {
 	var held []*rangeTxn
 	release := func() {
 		for _, t := range held {
 			t.lease.RUnlock()
 		}
 	}
-	for id, t := range r.activeBucketLocked(bucket) {
+	for _, t := range r.activeBucketLocked(bucket) {
 		if !r.active(t) || volume.ID(t.plan.Before.Bucket) != bucket || !t.plan.contains(object) {
 			continue
 		}
@@ -1068,25 +1009,20 @@ func (r *rangeManager) guardSnapshot(bucket volume.ID, object volume.ObjectID) (
 			release()
 			return nil, err
 		}
-		if t.plan.Source == r.node && t.decision == nil && t.cut.owns(object) {
+		if t.plan.Source == r.node && t.cut.owns(object) {
+			if t.plan.ReplicaRelocate || t.plan.ReplicaAdd || t.plan.ReplicaRemove || t.plan.Target == r.node {
+				continue
+			}
 			release()
 			patch, _ := r.server.objectPatch(bucket, object)
-			return nil, &objectRedirect{patch: patch, temporary: true}
+			return nil, &objectRedirect{patch: patch, temporary: !t.usageApplied}
 		}
-		if t.plan.Source == r.node && (t.fenced || t.fencing) && !(t.plan.Target == r.node && t.decision != nil) {
+		// A sealed but undecided OLD still owns all unreleased keys.
+		// Writers join guardMutationHandoff's priority queue. Once a decision
+		// exists the old copy is never a fallback for an unavailable owner.
+		if t.plan.Source == r.node && t.fenced && (r.server.storageWarming.Load() || t.decision != nil && !t.usageApplied) {
 			release()
-			// A live handoff has a completion signal. Drop the whole object
-			// admission before waiting and re-route before consuming input.
-			r.pgRuntime.executionsMu.Lock()
-			e := r.pgRuntime.executions[id]
-			r.pgRuntime.executionsMu.Unlock()
-			if e != nil && e.done != nil && !r.server.storageWarming.Load() {
-				if t.decision == nil && t.activated == nil {
-					t.activated = make(chan struct{})
-				}
-				return nil, &rangeSnapshotWait{execution: e, activation: t.activated}
-			}
-			return nil, fail(503, "range is fenced for durable handoff")
+			return nil, fail(503, "handoff authority pending")
 		}
 	}
 	return release, nil
@@ -1106,29 +1042,26 @@ func (r *rangeManager) tryIncoming(bucket volume.ID, object volume.ObjectID) (bo
 			return false, err
 		}
 	}
+	// A retiring follower can miss writes immediately after OLD publishes
+	// its cut, including when that notification is delayed.
+	if t != nil && t.plan.ReplicaRemove {
+		return true, nil
+	}
 	if t != nil && t.cut.owns(object) {
 		return false, nil
 	}
-	if t != nil && t.checkCut && t.targetReady.RecordSequence == 0 {
+	if t != nil && ((t.checkCut || t.plan.ReplicaPromote) && t.targetReady.RecordSequence == 0 || t.plan.ram() && t.targetReady.RecordSequence != 0) {
 		return false, &rangeSnapshotWait{manager: r, incoming: t, probe: &object}
 	}
 	if t != nil && t.targetReady.RecordSequence != 0 {
-		if !t.plan.ram() {
-			return false, &rangeSnapshotWait{manager: r, incoming: t}
-		}
-		// The source may already have redirected this very request here.
-		// Recheck after COMMIT instead of bouncing it to the old owner.
-		if t.activated == nil {
-			t.activated = make(chan struct{})
-		}
-		return false, &rangeSnapshotWait{activation: t.activated}
+		return false, &rangeSnapshotWait{manager: r, incoming: t}
 	}
 	return t != nil, nil
 }
 
 func (r *rangeManager) incomingLocked(bucket volume.ID, object volume.ObjectID) *rangeTxn {
 	for _, t := range r.activeBucketLocked(bucket) {
-		if !t.plan.ReplicaRemove && !t.plan.ReplicaPromote && !t.plan.ReplicaRelocate && r.active(t) && t.plan.Target == r.node && t.plan.Source != r.node && t.decision == nil && volume.ID(t.plan.Before.Bucket) == bucket && t.plan.contains(object) {
+		if !t.plan.ReplicaRelocate && r.active(t) && t.plan.Target == r.node && t.plan.Source != r.node && t.decision == nil && volume.ID(t.plan.Before.Bucket) == bucket && t.plan.contains(object) {
 			return t
 		}
 	}
@@ -1143,14 +1076,9 @@ type rangePlacementPublication struct {
 	applied       []*rangeTxn
 }
 
-func (r *rangeManager) rebuildLocked() error {
-	publication, err := r.preparePlacementLocked(r.server.currentSystem.Load())
-	if err != nil {
-		return err
-	}
-	r.publishPlacementLocked(publication)
-	return nil
-}
+func (r *rangeManager) rebuildLocked() error { return r.publishGenerationProgressLocked() }
+
+// Legacy journal replay only. Never derive a live generation from individual range commits.
 func (r *rangeManager) preparePlacementLocked(view *systemView) (*rangePlacementPublication, error) {
 	if view == nil {
 		return nil, nil
@@ -1158,7 +1086,7 @@ func (r *rangeManager) preparePlacementLocked(view *systemView) (*rangePlacement
 	beforePlacement := r.server.placement.Load()
 	var usageCuts []userQuotaHandoffCut
 	var usageApplied []*rangeTxn
-	patches := append([]client.MapPatch{}, view.patches...)
+	changes := map[client.ID][]client.RangeEntry{}
 	// Journal arrival order is not causal order after a partition. Index
 	// transitions by their complete BEFORE binding and replay descendants as
 	// their parents become available. Disjoint scopes commute naturally.
@@ -1173,7 +1101,7 @@ func (r *rangeManager) preparePlacementLocked(view *systemView) (*rangePlacement
 	waiting := make(map[binding]*rangeTxn)
 	for _, id := range r.order {
 		t := r.txns[id]
-		if t.decision == nil {
+		if t.decision == nil || t.forceRetired {
 			continue
 		}
 		k := key(t.plan.Before.Bucket, t.plan.Before.Entries[0])
@@ -1182,7 +1110,11 @@ func (r *rangeManager) preparePlacementLocked(view *systemView) (*rangePlacement
 		}
 		waiting[k] = t
 	}
-	for i, patch := range patches {
+	for _, patch := range view.patches {
+		if len(waiting) == 0 {
+			break
+		}
+		count := len(waiting)
 		queue := append([]client.RangeEntry(nil), patch.Entries...)
 		var entries []client.RangeEntry
 		for len(queue) > 0 {
@@ -1200,14 +1132,17 @@ func (r *rangeManager) preparePlacementLocked(view *systemView) (*rangePlacement
 				entries = append(entries, entry)
 			}
 		}
+		if len(waiting) == count {
+			continue
+		}
 		sort.Slice(entries, func(a, b int) bool { return bytes.Compare(entries[a].Start[:], entries[b].Start[:]) < 0 })
-		patches[i].Entries = entries
+		changes[patch.Bucket] = entries
 	}
-	image, err := buildPlacement(patches)
+	image, err := view.placement.withProgress(view, changes)
 	if err != nil {
 		return nil, err
 	}
-	image.prepareReplicationStatus(view)
+
 	return &rangePlacementPublication{before: beforePlacement, image: image, cuts: usageCuts, applied: usageApplied}, nil
 }
 func (r *rangeManager) publishPlacementLocked(p *rangePlacementPublication) {
@@ -1218,13 +1153,16 @@ func (r *rangeManager) publishPlacementLocked(p *rangePlacementPublication) {
 	r.server.placement.Store(p.image)
 	r.server.applyUserQuotaHandoffCuts(p.before, p.image, p.cuts)
 	for _, t := range p.applied {
+		if t.plan.ReplicaRemove && t.plan.Source == r.node && hasReadCopy(t.plan.Before.Entries[0].Locations) {
+			key := proofScope(t.plan.Before.Bucket, t.plan.Before.Entries[0])
+			if v, ok := r.readCopies.Load(key); ok && v.(*readCopyProof).epoch == t.plan.Before.Entries[0].OwnerEpoch {
+				r.readCopies.CompareAndDelete(key, v)
+			}
+		}
+		// Readers can still hold the previous activity snapshot. Retire its
+		// per-key override only after the replacement map is public.
+		t.published.Store(nil)
 		t.usageApplied = true
 	}
-	// Retire learned planning leases after publication without acquiring a
-	// volume mutex under this range/admission critical section.
-	if hints := r.learnedScopes.Load(); hints != nil && len(*hints) != 0 {
-		go r.pruneAccountingHints()
-	}
-
 	r.server.dirtyVolumeAuthority()
 }

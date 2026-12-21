@@ -34,6 +34,9 @@ func testBootstrapPublicKey() string {
 }
 func openTransportTestNode(opts Options) (*Server, error) {
 	opts.transportOnly = true
+	return openTestNode(opts)
+}
+func openTestNode(opts Options) (*Server, error) {
 	if opts.values == nil {
 		opts.values = make(map[string]string)
 	}
@@ -44,24 +47,33 @@ func openTransportTestNode(opts Options) (*Server, error) {
 	if err == nil {
 		// Tests retain this local input for existing client fixtures. Production
 		// configuration neither parses nor stores the password.
+		s.mu.Lock()
 		s.cfg.Auth.BootstrapAdmin.Password = "test-bootstrap-password"
+		s.mu.Unlock()
 	}
 	return s, err
 }
 
 func testServer(t *testing.T) *Server {
 	t.Helper()
-	_, public, e := client.DeriveCredential("test-bootstrap-password", [16]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16})
+	return newTestServer(t, true)
+}
+
+func storageTestServer(t *testing.T) *Server {
+	t.Helper()
+	return newTestServer(t, false)
+}
+
+func newTestServer(t *testing.T, transport bool) *Server {
+	t.Helper()
+	opts := Options{ConfigPath: filepath.Join(t.TempDir(), "node.yaml"), transportOnly: transport}
+	if transport {
+		opts.values = map[string]string{"system-volume-bytes": "262144"}
+	}
+	s, e := openTestNode(opts)
 	if e != nil {
 		t.Fatal(e)
 	}
-	s, e := openTransportTestNode(Options{ConfigPath: filepath.Join(t.TempDir(), "node.yaml"), values: map[string]string{"system-volume-bytes": "262144", "bootstrap-public-key": public}})
-	if e != nil {
-		t.Fatal(e)
-	}
-	s.mu.Lock()
-	s.cfg.Auth.BootstrapAdmin.Password = "test-bootstrap-password"
-	s.mu.Unlock()
 	t.Cleanup(func() { s.Close() })
 	return s
 }
@@ -164,23 +176,6 @@ func addTestVolume(t *testing.T, s *Server, name, class string, size int64) Oper
 	if e != nil {
 		t.Fatal(e)
 	}
-	// AddVolume starts optional native membership recovery. Ordinary test
-	// fixtures finish that job before taking IO baselines or installing gates;
-	// asynchronous lifecycle tests call AddVolume directly instead.
-	deadline := time.Now().Add(3 * time.Second)
-	for {
-		s.mu.RLock()
-		m := s.volumes[op.VolumeID]
-		running := m != nil && s.membershipJobs[m.store] != nil
-		s.mu.RUnlock()
-		if !running {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("volume fixture membership warm did not finish")
-		}
-		time.Sleep(time.Millisecond)
-	}
 	return op
 }
 func waitOperation(t *testing.T, s *Server, id, state string) Operation {
@@ -230,11 +225,12 @@ func TestVolumeAddIdempotencyAndRescan(t *testing.T) {
 	}
 }
 func TestDrainWaitsAndPreservesSparseTombstonesAndDedupe(t *testing.T) {
-	s := testServer(t)
+	s := storageTestServer(t)
 	source := addTestVolume(t, s, "source", "hdd", 2<<20)
 	src := s.volumes[source.VolumeID].store
-	k := volume.Key{Bucket: volume.ID{1}, Object: volume.ObjectID{1}}
-	deleted := volume.Key{Bucket: volume.ID{2}, Object: volume.ObjectID{2}}
+	b, _ := createProtocolBucket(t, s, "sparse-drain")
+	k := volume.Key{Bucket: b.ID(), Object: volume.ObjectID{1}}
+	deleted := volume.Key{Bucket: b.ID(), Object: volume.ObjectID{2}}
 	request, _ := volume.NewID()
 	h, e := src.Open(true)
 	if e != nil {
@@ -254,18 +250,16 @@ func TestDrainWaitsAndPreservesSparseTombstonesAndDedupe(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	until := time.Now().Add(3 * time.Second)
-	for time.Now().Before(until) {
-		op, _ := s.operation(remove.ID)
-		if strings.Contains(op.Detail, "kein passendes") {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
+	// A draining source remains writable until each key changes owners.
+	// The catalog records the drain, not the native volume state.
+	if err := s.scopes.finishEmptyDrains(); err != nil {
+		t.Fatal(err)
 	}
 	s.mu.RLock()
 	still := s.volumes[source.VolumeID]
+	draining := still != nil && still.config.State == "draining" && still.config.OperationID == remove.ID
 	s.mu.RUnlock()
-	if still == nil || still.store.State() != volume.Draining {
+	if !draining {
 		t.Fatal("drain detached without a safe target")
 	}
 	target := addTestVolume(t, s, "target", "ssd", 3<<20)
@@ -615,15 +609,16 @@ func TestBoundObjectSDKAndAdministrativeRoleBoundary(t *testing.T) {
 }
 
 func TestNodeIOCountersKeepDetachedVolumeHistory(t *testing.T) {
-	s := testServer(t)
+	s := storageTestServer(t)
 	a := addTestVolume(t, s, "retire-source", "hdd", 1<<20)
+	bucket, _ := createProtocolBucket(t, s, "retire-mapped")
 	b := addTestVolume(t, s, "retire-target", "ssd", 2<<20)
 	src, dst := s.volumes[a.VolumeID].store, s.volumes[b.VolumeID].store
 	h, e := src.Open(true)
 	if e != nil {
 		t.Fatal(e)
 	}
-	_, e = h.Put(volume.Key{Bucket: volume.ID{1}, Object: volume.ObjectID{1}}, bytes.Repeat([]byte("x"), 80<<10), volume.Options{})
+	_, e = h.Put(volume.Key{Bucket: bucket.ID(), Object: volume.ObjectID{1}}, bytes.Repeat([]byte("x"), 80<<10), volume.Options{})
 	h.Close()
 	if e != nil {
 		t.Fatal(e)
@@ -635,7 +630,7 @@ func TestNodeIOCountersKeepDetachedVolumeHistory(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	_, e = h.CopyTo(volume.Key{Bucket: volume.ID{1}, Object: volume.ObjectID{1}}, 0, 80<<10, io.Discard)
+	_, e = h.CopyTo(volume.Key{Bucket: bucket.ID(), Object: volume.ObjectID{1}}, 0, 80<<10, io.Discard)
 	h.Close()
 	if e != nil {
 		t.Fatal(e)
@@ -664,4 +659,16 @@ func TestNodeIOCountersKeepDetachedVolumeHistory(t *testing.T) {
 		}
 	}
 
+}
+func (s *Server) configView() map[string]any { view, _ := s.configViewMetadata(nil); return view }
+func addReplicaDataVolume(t *testing.T, s *Server, name, class string, size int64) *volume.Volume {
+	t.Helper()
+	op := addTestVolume(t, s, name, class, size)
+	s.mu.RLock()
+	managed := s.volumes[op.VolumeID]
+	s.mu.RUnlock()
+	if managed == nil {
+		t.Fatal("new volume missing")
+	}
+	return managed.store
 }

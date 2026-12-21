@@ -96,7 +96,7 @@ func TestPrefixBucketCreateAuthorization(t *testing.T) {
 	}
 }
 func TestUserQuotaAggregateStandaloneAndRelease(t *testing.T) {
-	s := testServer(t)
+	s := storageTestServer(t)
 	addTestVolume(t, s, "prefix-data", "hdd", 32<<20)
 	p := prefixTestUser(t, s, "quota", 10)
 	a := prefixCreate(t, s, p, "quota-a")

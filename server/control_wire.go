@@ -39,9 +39,6 @@ func marshalControlClaim(c controlClaim) ([]byte, error) {
 	}
 	e := client.Encoder{}
 	schema := controlWireSchema
-	if len(c.FrozenBuckets) > 0 {
-		schema = 2
-	}
 	if len(c.Placement) > 0 {
 		if c.Exclusion != nil {
 			return nil, client.ErrProtocol
@@ -76,10 +73,7 @@ func marshalControlClaim(c controlClaim) ([]byte, error) {
 		e.ID(id)
 	}
 	if schema >= 2 {
-		e.V(uint64(len(c.FrozenBuckets)))
-		for _, id := range c.FrozenBuckets {
-			e.ID(id)
-		}
+		e.V(0) // Reserved legacy fence vector.
 	}
 	if schema == 8 {
 		e.V(uint64(len(c.Placement)))
@@ -128,23 +122,21 @@ func decodeControlClaim(body []byte) (controlClaim, error) {
 			return controlClaim{}, client.ErrProtocol
 		}
 	}
-	for i, ids := range []*[]client.ID{&c.FrozenBuckets, &c.Placement} {
-		if schema < 2 || i == 1 && schema != 8 {
-			break
-		}
+	if schema == 2 || schema >= 3 && d.V() != 0 {
+		return controlClaim{}, client.ErrProtocol
+	}
+	if schema == 8 {
 		n := d.Count(client.MaxMessage / 16)
-		if (schema == 2 || i == 1) && n == 0 || n > len(d.B)/16 {
+		if n == 0 || n > len(d.B)/16 {
 			return controlClaim{}, client.ErrProtocol
 		}
-		if n > 0 {
-			*ids = make([]client.ID, n)
-		}
-		for i := range *ids {
-			(*ids)[i] = d.ID()
-			id := (*ids)[i]
-			if id == (client.ID{}) || id == client.ID(systemBucket) || i > 0 && bytes.Compare((*ids)[i-1][:], id[:]) >= 0 {
+		c.Placement = make([]client.ID, n)
+		for i := range c.Placement {
+			id := d.ID()
+			if id == (client.ID{}) || id == client.ID(systemBucket) || i > 0 && bytes.Compare(c.Placement[i-1][:], id[:]) >= 0 {
 				return controlClaim{}, client.ErrProtocol
 			}
+			c.Placement[i] = id
 		}
 	}
 	if schema >= 3 && schema <= 6 {

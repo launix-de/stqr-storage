@@ -12,7 +12,7 @@ import (
 )
 
 func TestDaemonRAMHandoffCrashRecovery(t *testing.T) {
-	for _, phase := range []string{"unsealed-source", "sealed-source", "sealed-target", "source-commit-target", "source-commit-both", "target-commit-target"} {
+	for _, phase := range []string{"live", "unsealed-source", "sealed-source", "sealed-target", "source-commit-target", "source-commit-both", "target-commit-target"} {
 		t.Run(phase, func(t *testing.T) {
 			source, target := startAutomaticDaemonPair(t, false)
 			for _, n := range []*daemonTestNode{source, target} {
@@ -20,12 +20,14 @@ func TestDaemonRAMHandoffCrashRecovery(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			draft := newTestBucket(t, "ram-crash")
-			draft.description.Policy.StorageStrategy = "ram"
-			_, status, _ := adminBucketMessage(t, source.node, client.BucketCreate, bucketPolicyBody(t, draft))
-			if status != 201 {
-				t.Fatal(status)
+			group := volume.ID(client.NewRequestID())
+			storage := storagePolicy(DefaultBucketPolicy())
+			storage.StorageStrategy = "ram"
+			set := func(rev uint64, n *daemonTestNode) {
+				centralPGRequest(t, source.node, group, rev, PlacementMask{Nodes: []PlacementNode{{NodeID: n.node.scopes.node.String(), Mode: VolumesAll}}, Storage: &storage})
 			}
+			set(0, source)
+			draft := replicaTestBucket(t, source.node, group, "ram-crash")
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
 			admin := source.node.cfg.Auth.BootstrapAdmin
@@ -44,15 +46,10 @@ func TestDaemonRAMHandoffCrashRecovery(t *testing.T) {
 			if !known || before.Entries[0].Locations[0].Node != source.node.control.ledger.node {
 				t.Fatal("unexpected initial owner")
 			}
-			var destination *volume.Volume
-			for _, v := range target.node.volumes {
-				if !v.config.System {
-					destination = v.store
-				}
-			}
-			p, err := planRangeMove(before, before.Entries[0], target.node.control.ledger.node, destination.Identity().VolumeID, uint8(volume.RAM), 2<<20)
-			if err != nil {
-				t.Fatal(err)
+			set(1, target)
+			p := publishedMove(t, source.node, draft)
+			if p.destinationEntry().Runtime != initial.RuntimeID || initial.RuntimeID == source.node.boot {
+				t.Fatal("RAM identity changed or bound directly to boot")
 			}
 			r := source.node.scopes
 			if err := r.reserve(p); err != nil {
@@ -61,24 +58,61 @@ func TestDaemonRAMHandoffCrashRecovery(t *testing.T) {
 			if _, err := r.call(ctx, p.Target, peerRangeReserve, mustRangeWire(p)); err != nil {
 				t.Fatal(err)
 			}
-			if _, _, err := r.sendSnapshot(ctx, p, false); err != nil {
-				t.Fatal(err)
-			}
-			var decision rangeCommit
-			if phase != "unsealed-source" {
-				if err := r.fence(p.id()); err != nil {
+			if phase == "live" {
+				if err = r.stageTestPage(ctx, p); err != nil {
 					t.Fatal(err)
 				}
-				digest, proof, err := r.sendSnapshot(ctx, p, true)
+				req := client.AppendOptions{RequestID: client.NewRequestID(), Accepted: true}
+				for range 2 {
+					if _, err = c.Append(ctx, oid, []byte("!"), req); err != nil {
+						t.Fatal(err)
+					}
+				}
+				// Verify the staged copy before move can retry the transfer.
+				r.mu.Lock()
+				tx := r.txns[p.id()]
+				r.mu.Unlock()
+				if err = r.flushRAMChanges(ctx, tx); err != nil {
+					t.Fatal(err)
+				}
+				tx.ramChanges.reopen()
+				dst, err := target.node.scopes.destination(p)
+				if err != nil {
+					t.Fatal(err)
+				}
+				h, err := dst.Open(false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				staged, _, err := h.Get(volume.Key{Bucket: draft.ID(), Object: volume.ObjectID(oid)})
+				receipt, evidence := h.RequestRecord(volume.ID(req.RequestID))
+				h.Close()
+				if err != nil || !bytes.Equal(staged, append(payload, '!')) || evidence != nil || receipt.Key.Object != volume.ObjectID(oid) {
+					t.Fatal("stale staged data or missing receipt", len(staged), err, evidence)
+				}
+				if err = r.move(ctx, p); err != nil {
+					t.Fatal(err)
+				}
+				if _, err = c.Append(ctx, oid, []byte("!"), req); err != nil {
+					t.Fatal(err)
+				}
+				got, _, e := c.Get(ctx, oid)
+				if e != nil || !bytes.Equal(got, append(payload, '!')) {
+					t.Fatal("RAM APPEND replay", len(got), e)
+				}
+				return
+			}
+			if phase == "unsealed-source" {
+				if err := r.stageTestPage(ctx, p); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				decision, err := r.preparePlacementDiff(ctx, p)
 				if err != nil {
 					t.Fatal(err)
 				}
 				if phase == "source-commit-target" || phase == "source-commit-both" || phase == "target-commit-target" {
-					sourceProof, err := r.ready(p.id(), digest, true)
-					if err != nil {
-						t.Fatal(err)
-					}
-					decision = rangeCommit{ID: p.id(), Digest: digest, LogicalUsed: r.txns[p.id()].logicalUsed, Source: sourceProof, Target: proof}
+
 					if _, err := r.commit(decision); err != nil {
 						t.Fatal(err)
 					}

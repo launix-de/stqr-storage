@@ -7,7 +7,7 @@ import (
 	"sort"
 )
 
-type indexKey [49]byte
+type indexKey [65]byte
 type indexEntry struct {
 	Key   indexKey
 	Value uint64
@@ -24,9 +24,12 @@ func keyOffset(x indexKey) uint64      { return binary.BigEndian.Uint64(x[:8]) }
 const treeObjects = 1
 const treeFree = 2
 const treeReceipts = 3
+const treeOutcomes = 4
 
 func treeKeyBytes(kind uint8) int {
 	switch kind {
+	case treeOutcomes:
+		return 65
 	case treeFree:
 		return 8
 	case treeReceipts:
@@ -86,7 +89,7 @@ func decodeNode(b []byte, id ID) (treeNode, error) {
 	n.kind = b[4]
 	n.level = b[5]
 	count := int(diskOrder.Uint16(b[6:]))
-	if n.kind < 1 || n.kind > treeReceipts || n.level > 32 || count > n.capacity() || n.level > 0 && count == 0 {
+	if n.kind < 1 || n.kind > treeOutcomes || n.level > 32 || count > n.capacity() || n.level > 0 && count == 0 {
 		return n, ErrCorrupt
 	}
 	// The validated page entry count bounds this allocation before decoding.

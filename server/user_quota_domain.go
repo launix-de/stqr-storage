@@ -4,9 +4,10 @@ package server
 import (
 	"crypto/sha256"
 	"encoding/json"
+	"math"
+
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
-	"math"
 )
 
 const userQuotaAccounting = "user-logical"
@@ -91,78 +92,6 @@ func checkedUserQuotaSum(total, n uint64) (uint64, error) {
 	return total + n, nil
 }
 
-func (s *Server) quotaClaimFreezesBucket(claim controlClaim, bucket client.ID) bool {
-	if claim.Exclusion != nil || hasControlNode(claim.FrozenBuckets, bucket) {
-		return true
-	}
-	image := s.quotaPolicies.Load()
-	if image == nil {
-		return false
-	}
-	domain, ok := image.prefixDomains[bucket]
-	return ok && hasControlNode(claim.FrozenBuckets, domain)
-}
-func isUserQuotaDescription(d BucketDescription) bool {
-	return d.PrefixOwnerID != "" && d.ID == userQuotaDomain(d.PrefixOwnerID).String()
-}
-func userQuotaDescriptions(accounts accountsImage, descriptions []BucketDescription) ([]BucketDescription, error) {
-	out := append([]BucketDescription(nil), descriptions...)
-	real := make(map[string]bool, len(descriptions))
-	for _, d := range descriptions {
-		real[d.ID] = true
-	}
-	for _, u := range accounts.Users {
-		if u.PrefixQuota < 0 || u.PrefixQuota == 0 && len(userQuotaMembers(descriptions, u.ID)) == 0 {
-			continue
-		}
-		domain := userQuotaDomain(u.ID)
-		if real[domain.String()] {
-			return nil, fail(409, "bucket ID collides with account quota domain")
-		}
-		p := DefaultBucketPolicy()
-		p.PlacementGroup = ""
-		p.Limits.Unlimited = false
-		p.Limits.Absolute = uint64(u.PrefixQuota)
-		p.Limits.Accounting = "logical"
-		out = append(out, BucketDescription{ID: domain.String(), PrefixOwnerID: u.ID, Policy: p})
-	}
-	return out, nil
-}
-func userDomainMembersEqual(before, after []BucketDescription, owner string) bool {
-	a, b := userQuotaMembers(before, owner), userQuotaMembers(after, owner)
-	if len(a) != len(b) {
-		return false
-	}
-	// Reuse the validated RAM topology proofs: a direct-edge comparison would
-	// miss an upstream parent/link change outside this account's owned set.
-	// Directed child-only edits do not change a member's logical read view;
-	// legacy graphs retain the existing conservative component proof.
-	beforeTopology, afterTopology := buildCowTopology(before), buildCowTopology(after)
-	if beforeTopology.err != nil || afterTopology.err != nil {
-		return false
-	}
-	prior := make(map[string]BucketDescription, len(a))
-	for _, d := range a {
-		prior[d.ID] = d
-	}
-	for _, d := range b {
-		old, ok := prior[d.ID]
-		if !ok || old.Policy.PlacementGroup != d.Policy.PlacementGroup || old.Policy.PlacementMaskVersion != d.Policy.PlacementMaskVersion {
-			return false
-		}
-		id, err := bucketID(d.ID)
-		if err != nil {
-			return false
-		}
-		beforeProof, beforeErr := beforeTopology.logicalReadProof(id)
-		afterProof, afterErr := afterTopology.logicalReadProof(id)
-		if beforeErr != nil || afterErr != nil || beforeProof != afterProof {
-			return false
-		}
-	}
-	return true
-}
-
 func userQuotaDemandObject(bucket volume.ID, object volume.ObjectID) volume.ObjectID {
 	sum := sha256.New()
 	sum.Write(bucket[:])
@@ -170,44 +99,6 @@ func userQuotaDemandObject(bucket volume.ID, object volume.ObjectID) volume.Obje
 	var out volume.ObjectID
 	copy(out[:], sum.Sum(nil))
 	return out
-}
-func (s *Server) admitUserQuota(d BucketDescription, object volume.ObjectID, old, next uint64) error {
-	if d.PrefixOwnerID == "" || next <= old {
-		return nil
-	}
-	owner, err := s.findAccountID(d.PrefixOwnerID)
-	if err != nil {
-		return fail(503, "user quota owner unavailable")
-	}
-	if owner.PrefixQuota < 0 {
-		return nil
-	}
-	if owner.PrefixQuota == 0 {
-		return &prepublicationQuotaFull{}
-	}
-	used, err := s.userQuotaCommittedAndPending(owner.ID)
-	if err != nil {
-		return err
-	}
-	limit := uint64(owner.PrefixQuota)
-	domain := userQuotaDomain(owner.ID)
-	if s.controller != nil {
-		limit, err = s.quotaAllowance(domain)
-		if err != nil {
-			return err
-		}
-	}
-	growth := next - old
-	if used > limit || growth > limit-used {
-		if used >= uint64(owner.PrefixQuota) || growth > uint64(owner.PrefixQuota)-used {
-			return &prepublicationQuotaFull{}
-		}
-		if s.quotas != nil && s.quotas.request(volume.ID(domain), userQuotaDemandObject(newVolumeID(d.ID), object), growth) {
-			return fail(503, "waiting for user quota growth credits")
-		}
-		return &prepublicationQuotaFull{}
-	}
-	return nil
 }
 func (s *Server) userQuotaCommittedAndPending(owner string) (uint64, error) {
 	used, err := s.userQuotaUsage(owner)
@@ -228,68 +119,6 @@ func (s *Server) userQuotaCommittedAndPending(owner string) (uint64, error) {
 		}
 	}
 	return used, nil
-}
-
-// A standalone administrative clone can inspect a prospective namespace while
-// holding exclusive admission. It must reject excess inherited bytes BEFORE
-// publishing links; normal mutations never use this census path.
-func (s *Server) validateUserQuotaClone(changes []BucketDescription) error {
-	if s.metadataPreview {
-		return nil
-	}
-	descriptions := s.bucketSnapshots()
-	owners := map[string]bool{}
-	byID := make(map[string]BucketDescription, len(changes))
-	for _, d := range changes {
-		byID[d.ID] = d
-		if d.PrefixOwnerID != "" {
-			owners[d.PrefixOwnerID] = true
-		}
-	}
-	for i, d := range descriptions {
-		if next, ok := byID[d.ID]; ok {
-			descriptions[i] = next
-		}
-	}
-	view := &systemView{descriptions: descriptions, placement: s.placement.Load()}
-	if current := s.currentSystem.Load(); current != nil {
-		view.manifest = current.manifest
-	}
-	for owner := range owners {
-		u, err := s.findAccountID(owner)
-		if err != nil {
-			return fail(503, "clone quota owner unavailable")
-		}
-		if u.PrefixQuota < 0 {
-			continue
-		}
-		used, err := s.plannedUserQuotaUsage(view, owner)
-		if err != nil {
-			return err
-		}
-		if used > uint64(u.PrefixQuota) {
-			return volume.ErrFull
-		}
-	}
-	return nil
-}
-
-// Only explicit administration invokes this helper, and only for namespaces
-// whose logical view actually changed. Preserved ancestors/siblings are restamped.
-func (s *Server) primeUserQuotaBuckets(ids ...volume.ID) error {
-	for _, id := range ids {
-		b, err := s.Bucket(id)
-		if err != nil {
-			return err
-		}
-		if b.storageDescription().PrefixOwnerID == "" {
-			continue
-		}
-		if _, err = b.primeLogicalUsage(); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 // Called once after a proven first replica publication under node admission.
@@ -360,7 +189,7 @@ func (s *Server) parallelUserQuotaUsedLocked(members []*Bucket) (uint64, error) 
 		// Unpublished replicated growth is already retained in q.userReserved.
 		// Requiring a zero-pending receipt census would reject every concurrent
 		// prefix write and force normal requests back into disk scans.
-		valid := !u.bootstrapActive && current
+		valid := current
 		value := u.bytes
 		u.mu.Unlock()
 		if !valid {
@@ -372,18 +201,4 @@ func (s *Server) parallelUserQuotaUsedLocked(members []*Bucket) (uint64, error) 
 		}
 	}
 	return used, nil
-}
-func (s *Server) parallelUserQuotaReady(owner string) bool {
-	members, u, err := s.parallelUserQuotaMembers(owner)
-	if err != nil {
-		return false
-	}
-	if u.PrefixQuota < 0 {
-		return true
-	}
-	q := &s.parallelQuota
-	q.mu.Lock()
-	_, err = s.parallelUserQuotaUsedLocked(members)
-	q.mu.Unlock()
-	return err == nil
 }

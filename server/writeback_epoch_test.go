@@ -139,7 +139,7 @@ func TestNodeWritebackEpochTwoRestartsAndExplicitSync(t *testing.T) {
 	if trustedWritebackOSBoot() == (client.ID{}) {
 		t.Skip("trusted host boot identity unavailable")
 	}
-	s := testServer(t)
+	s := storageTestServer(t)
 	path := s.configPath
 	addTestVolume(t, s, "epoch-data", "hdd", 16<<20)
 	b, _ := createProtocolBucket(t, s, "epoch-data")
@@ -166,11 +166,12 @@ func TestNodeWritebackEpochTwoRestartsAndExplicitSync(t *testing.T) {
 				t.Fatal("ordinary daemon close added Sync")
 			}
 		}
-		next, err := openTransportTestNode(Options{ConfigPath: path})
+		next, err := openTestNode(Options{ConfigPath: path})
 		if err != nil {
 			t.Fatal(err)
 		}
 		s = next
+		waitWarmupAuthority(t, s)
 		t.Cleanup(func() { next.Close() })
 		if s.boot == boot || s.writeMarkEpoch() != epoch {
 			t.Fatal("stats incarnation/mark epoch continuity", s.boot, boot, s.writeMarkEpoch(), epoch)
@@ -218,7 +219,7 @@ func TestNodeWritebackEpochCacheFailuresKeepNativeAvailability(t *testing.T) {
 	}
 	for _, mode := range []string{"missing", "torn", "wrong-os", "native-mismatch", "ram"} {
 		t.Run(mode, func(t *testing.T) {
-			s := testServer(t)
+			s := storageTestServer(t)
 			path := s.configPath
 			addTestVolume(t, s, "data", "hdd", 16<<20)
 			b, _ := createProtocolBucket(t, s, "epoch-failure")
@@ -269,7 +270,7 @@ func TestNodeWritebackEpochCacheFailuresKeepNativeAvailability(t *testing.T) {
 					t.Fatal("volatile tier published persistent node proof", err)
 				}
 			}
-			next, err := openTransportTestNode(Options{ConfigPath: path})
+			next, err := openTestNode(Options{ConfigPath: path})
 			if err != nil {
 				t.Fatal("optional proof blocked canonical availability", err)
 			}
@@ -290,8 +291,11 @@ func TestNodeWritebackEpochCacheFailuresKeepNativeAvailability(t *testing.T) {
 }
 func TestNodeWritebackEpochConsumedBeforeHigherACKsAndProcessExit(t *testing.T) {
 	if childPath := os.Getenv("STQR_EPOCH_CHILD_CONFIG"); childPath != "" {
-		s, err := openTransportTestNode(Options{ConfigPath: childPath})
+		s, err := openTestNode(Options{ConfigPath: childPath})
 		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.WaitStorageReady(context.Background()); err != nil {
 			t.Fatal(err)
 		}
 		bucket, err := parseID(os.Getenv("STQR_EPOCH_CHILD_BUCKET"))
@@ -323,7 +327,7 @@ func TestNodeWritebackEpochConsumedBeforeHigherACKsAndProcessExit(t *testing.T) 
 	if trustedWritebackOSBoot() == (client.ID{}) {
 		t.Skip("trusted OS boot unavailable")
 	}
-	s := testServer(t)
+	s := storageTestServer(t)
 	path := s.configPath
 	addTestVolume(t, s, "data", "hdd", 16<<20)
 	b, _ := createProtocolBucket(t, s, "epoch-consumption")
@@ -357,14 +361,14 @@ func TestNodeWritebackEpochConsumedBeforeHigherACKsAndProcessExit(t *testing.T) 
 	if higher.Boot != old.Boot || higher.Sequence <= old.Sequence {
 		t.Fatal("child did not reuse verified epoch then issue higher ACK", old, higher)
 	}
-	next, err := openTransportTestNode(Options{ConfigPath: path})
+	next, err := openTestNode(Options{ConfigPath: path})
 	// This real-exit fixture can briefly observe EAGAIN after child reaping.
 	// Wait only for that explicit OS lock-busy result, never for corruption,
 	// identity failures or an arbitrary startup/recovery error.
 	deadline := time.Now().Add(time.Second)
 	for errors.Is(err, syscall.EAGAIN) && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
-		next, err = openTransportTestNode(Options{ConfigPath: path})
+		next, err = openTestNode(Options{ConfigPath: path})
 	}
 	if err != nil {
 		t.Fatal("unclean process exit blocked canonical availability", err)
@@ -395,7 +399,7 @@ func TestNodeWritebackEpochSameLiveSDKAcrossRestarts(t *testing.T) {
 	if trustedWritebackOSBoot() == (client.ID{}) {
 		t.Skip("trusted OS boot unavailable")
 	}
-	s := testServer(t)
+	s := storageTestServer(t)
 	path := s.configPath
 	addTestVolume(t, s, "data", "hdd", 16<<20)
 	b, _ := createProtocolBucket(t, s, "same-live-sdk")
@@ -422,7 +426,7 @@ func TestNodeWritebackEpochSameLiveSDKAcrossRestarts(t *testing.T) {
 		if err = s.Close(); err != nil {
 			t.Fatal(err)
 		}
-		next, openErr := openTransportTestNode(Options{ConfigPath: path})
+		next, openErr := openTestNode(Options{ConfigPath: path})
 		if openErr != nil {
 			t.Fatal(openErr)
 		}

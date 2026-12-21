@@ -16,6 +16,7 @@ import (
 
 func TestReviewUserQuotaRejectsNewLegacyMember(t *testing.T) {
 	source := startDaemonTestNode(t, filepath.Join(t.TempDir(), "source.yaml"), nil, false)
+	addTestVolume(t, source.node, "data", "hdd", 8<<20)
 	owner := prefixTestUser(t, source.node, "join-budget", -1)
 	owned := prefixCreate(t, source.node, owner, "join-budget-owned")
 	// Hold only automatic coordinator scheduling while the real peer connection

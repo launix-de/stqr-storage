@@ -12,7 +12,7 @@ import (
 )
 
 func TestDashboardUnlimitedUsageUsesRAMAndIncludesOccupiedBytes(t *testing.T) {
-	s := testServer(t)
+	s := storageTestServer(t)
 	op := addTestVolume(t, s, "unlimited-data", "hdd", 8<<20)
 	dataVolume := s.volumes[op.VolumeID].store
 	b, _ := createProtocolBucket(t, s, "unlimited-usage")

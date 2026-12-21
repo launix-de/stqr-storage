@@ -44,7 +44,7 @@ func TestHealthyPlacementKeepsAuthorityBeforeOptionalDwell(t *testing.T) {
 		if i >= 4 && (len(m.targets) != 0 || m.improvement.Attempts != 0) {
 			t.Fatal("rest compiled an optional graph", i, m)
 		}
-		if p, ok := r.nextPlacementTarget(m); ok {
+		if p, ok := r.inspectSolverDiff(m); ok {
 			t.Fatal("healthy map emits movement", p)
 		}
 		if s.placement.Load() != image || len(r.txns) != 0 || len(r.pgStates) != 0 {
@@ -65,7 +65,7 @@ func TestPlacementRequiredRankingDoesNotSpendExtraCopies(t *testing.T) {
 	// moving it would improve the advisory score.
 	o := []placementOption{{Range: 0, Volume: 0, Move: mb, Allocate: mb}, {Range: 0, Volume: 1, Move: mb, Allocate: mb}, {Range: 0, Volume: 2, Move: 2 * mb, Allocate: mb}, {Range: 1, Volume: 0, Existing: true}, {Range: 1, Volume: 1, Move: mb, Allocate: mb}}
 	x := placementSolution{Assignments: [][]int{{0}, {3}}, Order: []int{0, 1}}
-	in := placementImproveInput{Work: []placementWorkload{{Physical: float64(mb), Read: float64(10 * mb)}, {Physical: float64(mb), Read: float64(10 * mb)}}, BackgroundRead: []float64{float64(60 * mb), float64(10 * mb), 0}, Held: make([]uint64, len(o)), Network: []uint64{mb, mb, 2 * mb, 0, mb}, Horizon: 30, Movable: []bool{true, false}, LimitMoves: true, CopyBudget: placementAmount{lo: mb}, NetworkBudget: placementAmount{lo: mb}}
+	in := placementImproveInput{Work: []placementWorkload{{Physical: float64(mb), Read: float64(10 * mb)}, {Physical: float64(mb), Read: float64(10 * mb)}}, BackgroundRead: []float64{float64(60 * mb), float64(10 * mb), 0}, Network: []uint64{mb, mb, 2 * mb, 0, mb}, Horizon: 30, Movable: []bool{true, false}, LimitMoves: true, CopyBudget: placementAmount{lo: mb}, NetworkBudget: placementAmount{lo: mb}}
 	result := improvePlacement(context.Background(), d, v, o, nil, &x, in, placementImproveBudget, 19)
 	if x.Assignments[0][0] != 1 || x.Assignments[1][0] != 3 || result.Accepted == 0 {
 		t.Fatal("weekly ranking missed bounded required improvement", x, result)
@@ -138,32 +138,41 @@ func TestPlacementMetadataSeedIsStable(t *testing.T) {
 }
 
 func TestUnboundPlacementRequiresRealPhysicalRepair(t *testing.T) {
-	r, v, _, p, d := placementInventoryFixture(t)
-	entry := p.Entries[0]
-	entry.Locations[0].Volume = client.ID{}
-	id := client.ID(v.Identity().VolumeID)
-	if r.placementRequired(d, entry, 1, map[client.ID]bool{id: true}, nil) {
+	s, b, first, second := membershipFixture(t)
+	r, d := s.scopes, b.Describe()
+	entry := s.placement.Load().bucketEntries(client.ID(b.ID()))[0]
+	if entry.Locations[0].Volume != (client.ID{}) {
+		t.Fatal("expected recovered read cohort")
+	}
+	id, pin := client.ID(first.Identity().VolumeID), client.ID(second.Identity().VolumeID)
+	eligible := map[client.ID]bool{id: true, pin: true}
+	if origin := s.currentSystem.Load().recoveryOrigin(client.ID(b.ID()), entry); origin == nil || origin.WriteVolume == nil || *origin.WriteVolume != pin {
+		t.Fatal("missing recovery write pin")
+	}
+	if r.placementRequired(d, entry, 1, eligible, nil) {
 		t.Fatal("healthy cohort requires repair")
 	}
-	for _, reason := range []string{"draining volume", "draining node", "class excluded", "mask excluded"} {
-		if !r.placementRequired(d, entry, 1, map[client.ID]bool{}, nil) {
-			t.Fatal("unbound physical exclusion declared healthy", reason)
+	for _, volumeID := range []client.ID{id, pin} {
+		if !r.placementRequired(d, entry, 1, map[client.ID]bool{id: volumeID != id, pin: volumeID != pin}, nil) {
+			t.Fatal("excluded cohort disk declared healthy", volumeID)
+		}
+		if !r.placementRequired(d, entry, 1, eligible, map[client.ID]uint64{volumeID: 1}) {
+			t.Fatal("pressure ignored", volumeID)
 		}
 	}
-	if !r.placementRequired(d, entry, 1, map[client.ID]bool{id: true}, map[client.ID]bool{id: true}) {
-		t.Fatal("unbound pressure ignored")
+	// Unrelated disks cannot trigger movement. Conversely, zero by itself
+	// proves nothing without the exact bucket and range recovery binding.
+	if r.placementRequired(d, entry, 1, eligible, map[client.ID]uint64{{77}: 1}) {
+		t.Fatal("unrelated pressure manufactured a repair")
 	}
-	// A registered scope can prove exact absence. Excluding an unrelated empty
-	// source must not authorize a healthy cohort migration.
-	empty := d
-	empty.ID = (volume.ID{77}).String()
-	if r.placementRequired(empty, entry, 1, map[client.ID]bool{}, nil) {
-		t.Fatal("known empty unrelated store manufactured a repair")
+	unknown := d
+	unknown.ID = (volume.ID{77}).String()
+	if !r.placementRequired(unknown, entry, 1, eligible, nil) {
+		t.Fatal("no recovery origin for bucket")
 	}
-	// A nonempty parent is not proof about an unobserved child range.
 	entry.PrefixBits = 255
-	if !r.placementRequired(d, entry, 1, map[client.ID]bool{}, nil) {
-		t.Fatal("unknown child accounting declared healthy")
+	if !r.placementRequired(d, entry, 1, eligible, nil) {
+		t.Fatal("parent binding used as proof for unknown child")
 	}
 }
 
@@ -175,5 +184,62 @@ func TestPlacementMissingTelemetryResetsOptionalDwell(t *testing.T) {
 	gate := r.balanceGroups[""]
 	if gate.active || !gate.since.IsZero() {
 		t.Fatal("unknown interval retained optional admission", gate)
+	}
+}
+
+func TestUnboundCURSurvivesProgressBeforePromotion(t *testing.T) {
+	s := storageTestServer(t)
+	addTestVolume(t, s, "data", "hdd", 8<<20)
+	b, _ := createProtocolBucket(t, s, "upgrade")
+	id := client.ID(b.ID())
+	cur := *s.currentSystem.Load()
+	// The range journal has pinned the imported row, but the coordinator
+	// has not promoted NEXT. A user creation must still carry the old CUR.
+	cur.next = cur.placement
+	cur.patches = append([]client.MapPatch(nil), cur.patches...)
+	for i, p := range cur.patches {
+		if p.Bucket == id {
+			rows := cur.placement.bucketEntries(id)
+			rows[0].Locations[0].Volume = client.ID{}
+			cur.patches[i].Entries = rows
+		}
+	}
+	var err error
+	cur.placement, err = buildPlacement(cur.patches)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.currentSystem.Store(&cur)
+	proposed := cur
+	proposed.manifest.Sequence++
+	proposed.manifest.ScopeGenerations = scopeGenerations(&cur, proposed.manifest, proposed.descriptions)
+	var proposal controlProposal
+	proposal.Claim.Base.Sequence = cur.manifest.Sequence
+	if err := s.validatePublishedPlacement(&proposed, proposal); err != nil {
+		t.Fatal(err)
+	}
+	// The decision is visible to routing but cleanup has not finished.
+	// Installation must preserve it and reject an unproven change.
+	node := cur.next.bucketEntries(id)[0].Locations[0].Node
+	plan := rangePlan{Source: node, Before: client.MapPatch{Bucket: id, Entries: cur.placement.bucketEntries(id)[:1]}, After: client.MapPatch{Bucket: id, Entries: cur.next.bucketEntries(id)[:1]}}
+	txn := &rangeTxn{plan: plan, decision: &rangeCommit{}, usageApplied: true}
+	r := rangeManager{server: s, node: node, order: [][32]byte{{1}}, txns: map[[32]byte]*rangeTxn{{1}: txn}}
+	pub, err := r.preparePublishedGenerationLocked(&proposed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := pub.image.bucketEntries(id)[0]; !sameRangeAuthority(got, plan.After.Entries[0]) {
+		t.Fatal("installation lost handoff progress")
+	}
+	txn.decision = nil
+	if _, err := r.preparePublishedGenerationLocked(&proposed); err != errControlConflict {
+		t.Fatal("accepted unproven routing change", err)
+	}
+	// The same proposal after promotion would roll back authority.
+	promoted := cur
+	promoted.placement = cur.next
+	s.currentSystem.Store(&promoted)
+	if err := s.validatePublishedPlacement(&proposed, proposal); err == nil {
+		t.Fatal("accepted a return to the unbound owner after promotion")
 	}
 }

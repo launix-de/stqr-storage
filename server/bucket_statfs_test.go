@@ -13,7 +13,7 @@ import (
 )
 
 func TestBucketSpaceIncludesFiniteUserQuotaAcrossBuckets(t *testing.T) {
-	s := testServer(t)
+	s := storageTestServer(t)
 	addTestVolume(t, s, "account-space-data", "hdd", 16<<20)
 	owner := prefixTestUser(t, s, "account-space", 12<<10)
 	home := prefixCreate(t, s, owner, "account-space-home")
@@ -47,7 +47,7 @@ func TestBucketSpaceIncludesFiniteUserQuotaAcrossBuckets(t *testing.T) {
 }
 
 func TestBucketSpaceUnlimitedQuotaAndGrant(t *testing.T) {
-	s := testServer(t)
+	s := storageTestServer(t)
 	addTestVolume(t, s, "space-data", "hdd", 16<<20)
 	b, _ := createProtocolBucket(t, s, "space")
 	user := bucketProtocolUser(t, s)

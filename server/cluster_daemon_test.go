@@ -15,70 +15,6 @@ import (
 	"github.com/launix-de/stqr-storage/volume"
 )
 
-type daemonTestNode struct {
-	node      *Server
-	http      *http.Server
-	listener  net.Listener
-	automatic bool
-	path      string
-}
-
-// Unlike transport fixtures, these use production Open and its default
-// controller, bootstrap, automatic peer managers and metadata publication.
-func startDaemonTestNode(t *testing.T, path string, config *Config, automatic ...bool) *daemonTestNode {
-	t.Helper()
-	_, bootstrapKey, keyErr := client.DeriveCredential("normal-admin-test-password", [16]byte{16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1})
-	if keyErr != nil {
-		t.Fatal(keyErr)
-	}
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if config != nil {
-		config.Node.Listen = ln.Addr().String()
-		config.Node.Advertise = "http://" + ln.Addr().String()
-		if err := saveConfig(path, *config); err != nil {
-			ln.Close()
-			t.Fatal(err)
-		}
-	} else {
-		opts := Options{ConfigPath: path, values: map[string]string{"listen": ln.Addr().String(), "advertise": "http://" + ln.Addr().String(), "bootstrap-public-key": bootstrapKey}}
-		cfg, err := loadConfig(path, opts)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := saveConfig(path, cfg); err != nil {
-			t.Fatal(err)
-		}
-	}
-	auto := len(automatic) > 0 && automatic[0]
-	s, err := Open(Options{ConfigPath: path, manualRanges: !auto})
-	if err != nil {
-		ln.Close()
-		t.Fatal(err)
-	}
-	s.mu.Lock()
-	s.cfg.Auth.BootstrapAdmin.Password = "normal-admin-test-password"
-	s.mu.Unlock()
-	// Most daemon fixtures require a write-ready node. Availability during
-	// cold recovery is tested independently through the real Run listener.
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	err = s.WaitStorageReady(ctx)
-	cancel()
-	if err != nil {
-		ln.Close()
-		s.Close()
-		t.Fatal(err)
-	}
-	h := &http.Server{Handler: s.Handler()}
-	go h.Serve(ln)
-	d := &daemonTestNode{node: s, http: h, listener: ln, path: path, automatic: auto}
-	t.Cleanup(func() { d.close() })
-	return d
-}
-func (d *daemonTestNode) close() { d.http.Close(); d.node.Close() }
-
 func restartDaemonTestNode(t *testing.T, d *daemonTestNode) *daemonTestNode {
 	t.Helper()
 	address := d.listener.Addr().String()
@@ -191,8 +127,8 @@ func TestDaemonControlBootstrapAndAutomaticJoin(t *testing.T) {
 		t.Fatal("user password leaked into node config")
 	}
 	addTestVolume(t, source.node, "objects", "hdd", 5<<20)
-	addTestVolume(t, target.node, "objects", "hdd", 5<<20)
 	bucket, _ := createProtocolBucket(t, source.node, "routed-objects")
+	addTestVolume(t, target.node, "objects", "hdd", 5<<20)
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 	admin := source.node.cfg.Auth.BootstrapAdmin
@@ -284,8 +220,15 @@ func TestDaemonControlBootstrapAndAutomaticJoin(t *testing.T) {
 			}
 			roots[node] = info.root
 		}
-		bundle, err := draft.server.captureSystemImage(base.Membership, base.Sequence+1, base.Generation, base.MapRevision, roots, c.patches(base.Membership, draft.server.bucketSnapshots()))
+		patches, err := c.plannedPatches(context.Background(), base.Membership, draft.server.bucketSnapshots(), draft.server.placementGroups.Load(), &generationIntent{})
 		if err != nil {
+			return err
+		}
+		bundle, err := draft.server.captureSystemImage(base.Membership, base.Sequence+1, base.Generation, base.MapRevision, roots, patches)
+		if err != nil {
+			return err
+		}
+		if err := c.attachScopeGenerations(bundle, draft.server.bucketSnapshots()); err != nil {
 			return err
 		}
 		if err := source.node.stageSystemBundle(bundle); err != nil {
@@ -316,4 +259,35 @@ func TestDaemonControlBootstrapAndAutomaticJoin(t *testing.T) {
 		time.Sleep(25 * time.Millisecond)
 	}
 	checkDaemonRangeHandoff(t, source, target, bucket.ID(), returning)
+}
+
+// Exercise normal catalog agreement with a deterministic target so the
+// handoff test can stop at an exact point in the transfer.
+func publishDaemonMove(t *testing.T, ctx context.Context, s *Server, p rangePlan) {
+	t.Helper()
+	b, err := s.Bucket(volume.ID(p.Before.Bucket))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Source != s.scopes.node {
+		t.Fatal("wrong source", p.Source, s.scopes.node)
+	}
+	move := placementTarget{description: b.Describe(), shape: placementShape{bucket: p.Before.Bucket, start: p.Moving.Start, bits: p.Moving.PrefixBits, copies: 1}}
+	for _, row := range p.After.Entries {
+		if row.Start == p.Moving.Start && row.PrefixBits == p.Moving.PrefixBits {
+			move.locations = row.Locations
+			move.runtime = row.Runtime
+		}
+	}
+	if len(move.locations) != 1 || move.locations[0].Node != p.Target {
+		t.Fatal("missing target", p.Target)
+	}
+	c := s.controller
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	plan := &placementTargetMap{coordinator: s.scopes.node, targets: []placementTarget{move}}
+	intent := &generationIntent{base: s.currentSystem.Load(), current: s.placement.Load(), plan: plan}
+	if _, _, err := c.change(context.WithValue(ctx, generationIntentKey{}, intent), nil, nil); err != nil {
+		t.Fatal("publish target", err)
+	}
 }

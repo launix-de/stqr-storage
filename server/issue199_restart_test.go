@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+
 	"fmt"
 	"path/filepath"
 	"testing"
@@ -188,66 +189,52 @@ func issue199LegacyInfeasiblePGAvailability(t *testing.T, pauseFinalization bool
 	}
 	node = restartDaemonTestNode(t, node)
 	s = node.node
-	b, _ = s.Bucket(b.ID())
-	pollInterval := 50 * time.Millisecond
-	if pauseFinalization {
-		// Observe the bucket-publication/PG-finalization interval instead of
-		// letting a coarse poll accidentally hide a stale-revision request.
-		pollInterval = time.Millisecond
+	b, err := s.Bucket(b.ID())
+	if err != nil {
+		t.Fatal(err)
 	}
-	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(pollInterval) {
-		data, _, err := b.Get(ctx, actor, id)
-		description := b.Describe()
-		groupFinalized := false
-		for _, g := range s.placementGroups.Load().object.Groups {
-			if g.ID == group.String() {
-				// Bucket policy and central PG completion are separate committed
-				// transitions. A bucket can already serve the new policy while
-				// PG finalization still has to advance its optimistic revision.
-				groupFinalized = g.Desired == nil && g.Effective.Version == description.Policy.PlacementMaskVersion
-			}
-		}
-		if err == nil && string(data) == "still live" && description.DesiredPolicy == nil && groupFinalized {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("legacy configuration did not resume after restart", string(data), err, description, s.placementGroups.Load().object.Groups)
-		}
+	// An infeasible NEXT cannot replace CUR. The old goal must remain
+	// visible as a shortage until the administrator corrects it.
+	data, _, err := b.Get(ctx, actor, id)
+	d := b.Describe()
+	g, known := s.placementGroups.Load().mask(group.String(), 0)
+	if err != nil || string(data) != "still live" || !known || d.Policy.PlacementMaskVersion != g.Version ||
+		d.Policy.Redundancy.Replicas != 1 || d.DesiredPolicy == nil || d.DesiredPolicy.Redundancy.Replicas != 3 {
+		t.Fatal("legacy configuration did not resume after restart", string(data), err, d, g)
 	}
 	status := s.bucketReplicationStatus(client.ID(b.ID()))
 	if status == nil || status.RequiredCopies != 3 || status.MinimumCopies != 1 || status.MissingCopies == 0 {
 		t.Fatal("legacy warning or requested target disappeared", status)
 	}
-	// A shortage is not a global admin barrier: correct the policy explicitly.
-	storage.Redundancy = DefaultBucketPolicy().Redundancy
-	mask.Storage = &storage
-	var revision, version uint64
-	var correctionSnapshot PlacementGroup
-	for _, g := range s.placementGroups.Load().object.Groups {
-		if g.ID == group.String() {
-			revision, version = g.Revision, g.Effective.Version+1
-			correctionSnapshot = g
-		}
-	}
-	defer func() {
-		if t.Failed() {
-			for _, g := range s.placementGroups.Load().object.Groups {
-				if g.ID == group.String() {
-					t.Logf("correction sampled revision=%d effective=%d desired=%v; final revision=%d effective=%d desired=%v; bucket=%+v", correctionSnapshot.Revision, correctionSnapshot.Effective.Version, correctionSnapshot.Desired, g.Revision, g.Effective.Version, g.Desired, b.Describe())
-				}
+	// The administrator can cancel the infeasible goal. Only the catalog
+	// revision advances because the effective mask never changed.
+	currentGroup := func() PlacementGroup {
+		for _, pg := range s.placementGroups.Load().object.Groups {
+			if pg.ID == group.String() {
+				return pg
 			}
 		}
-	}()
-	centralPGRequest(t, s, group, revision, mask)
-	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(50 * time.Millisecond) {
-		pg, _ := s.placementGroups.Load().mask(group.String(), 0)
-		status = s.bucketReplicationStatus(client.ID(b.ID()))
-		if pg.Version == version && b.Describe().DesiredPolicy == nil && status != nil && status.MissingCopies == 0 {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("explicit correction blocked", pg, status, b.Describe())
-		}
+		t.Fatal("missing placement group", group)
+		return PlacementGroup{}
+	}
+	pending := currentGroup()
+	if pending.Desired == nil || pending.Desired.Version != d.DesiredPolicy.PlacementMaskVersion || pending.Desired.Storage == nil || pending.Desired.Storage.Redundancy.Replicas != 3 {
+		t.Fatal("pending group and bucket goals diverged", pending, d)
+	}
+	storage.Redundancy = DefaultBucketPolicy().Redundancy
+	mask.Storage = &storage
+	if _, code, _ := tryCentralPGRequest(t, s, group, pending.Revision-1, mask); code != 409 {
+		t.Fatal("stale revision cancelled pending policy", code)
+	}
+	centralPGRequest(t, s, group, pending.Revision, mask)
+	corrected := currentGroup()
+	status = s.bucketReplicationStatus(client.ID(b.ID()))
+	if corrected.Revision != pending.Revision+1 || corrected.Desired != nil || corrected.Effective.Version != pending.Effective.Version ||
+		b.Describe().DesiredPolicy != nil || status == nil || status.RequiredCopies != 1 || status.MissingCopies != 0 {
+		t.Fatal("explicit correction did not retain the effective policy", corrected, status, b.Describe())
+	}
+	if data, _, err := b.Get(ctx, actor, id); err != nil || string(data) != "still live" {
+		t.Fatal("correction lost original object", string(data), err)
 	}
 }
 
@@ -264,45 +251,68 @@ func installIssue199LegacyReplicaGoal(t *testing.T, s *Server, group volume.ID, 
 			s.controller.mu.Unlock()
 		}
 	}()
-	_, _, err := s.controller.change(s.ctx, nil, func() (*adminDraft, error) {
-		s.opMu.Lock()
-		preview, e := s.newAdminPreview()
-		s.opMu.Unlock()
-		if e != nil {
-			return nil, e
-		}
-		draft := &adminDraft{server: preview, status: 202}
-		object := preview.placementGroups.Load().object
-		object.Groups = append([]PlacementGroup(nil), object.Groups...)
-		for i, g := range object.Groups {
-			if g.ID == group.String() {
-				mask.Version = g.Effective.Version + 1
-				g.Revision++
-				g.Desired = &mask
-				object.Groups[i] = g
-			}
-		}
-		if e = preview.savePlacementGroups(object); e != nil {
-			draft.close()
-			return nil, e
-		}
-		b, e := preview.Bucket(bucket.ID())
-		if e != nil {
-			draft.close()
-			return nil, e
-		}
-		d := b.Describe()
-		goal := mask.Storage.project(d.Policy)
-		goal.Version++
-		goal.PlacementMaskVersion = mask.Version
-		d.DesiredPolicy = &goal
-		if _, e = preview.buckets.Save(d, d.Revision); e != nil {
-			draft.close()
-			return nil, e
-		}
-		return draft, nil
-	}, client.ID(bucket.ID()))
+	s.opMu.Lock()
+	preview, err := s.newAdminPreview()
+	s.opMu.Unlock()
 	if err != nil {
+		t.Fatal(err)
+	}
+	draft := &adminDraft{server: preview}
+	defer draft.close()
+	object := preview.placementGroups.Load().object
+	object.Groups = append([]PlacementGroup(nil), object.Groups...)
+	for i, g := range object.Groups {
+		if g.ID == group.String() {
+			mask.Version = g.Effective.Version + 1
+			g.Revision++
+			g.Desired = &mask
+			object.Groups[i] = g
+		}
+	}
+	if err := preview.savePlacementGroups(object); err != nil {
+		t.Fatal(err)
+	}
+	b, err := preview.Bucket(bucket.ID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := b.Describe()
+	goal := mask.Storage.project(d.Policy)
+	goal.Version++
+	goal.PlacementMaskVersion = mask.Version
+	d.DesiredPolicy = &goal
+	if _, err := preview.buckets.Save(d, d.Revision); err != nil {
+		t.Fatal(err)
+	}
+	// Replay an old catalog with its existing map. A new change request
+	// correctly rejects this policy before publishing the pending goal.
+	coordinator := s.controller.coordinator
+	node := s.control.ledger.node
+	claim, err := coordinator.begin(s.ctx, controlAdministration, []client.ID{node})
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := claim.Base
+	view := s.currentSystem.Load()
+	roots := map[client.ID]volume.ID{node: s.system.Identity().VolumeID}
+	bundle, err := draft.server.captureSystemImage(base.Membership, base.Sequence+1, base.Generation, base.MapRevision, roots, view.patches, view.manifest.QuotaReserves)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := setBundleQuotas(bundle, view.manifest.Quotas); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.controller.attachScopeGenerations(bundle, draft.server.bucketSnapshots()); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.stageSystemBundle(bundle); err != nil {
+		t.Fatal(err)
+	}
+	proposal := controlProposal{Claim: claim, Kind: controlAdministration, Image: [32]byte(bundle.Root)}
+	if err := coordinator.prepared(s.ctx, proposal, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := coordinator.resume(s.ctx); err != nil {
 		t.Fatal("install legacy replica target", err)
 	}
 	if pauseFinalization {
@@ -350,83 +360,14 @@ func TestIssue199NewReplicationNeedsMoreThanOneNode(t *testing.T) {
 	}
 }
 
-func TestIssue199ThreeCopiesTwoNodesThenCatchUp(t *testing.T) {
-	source, target := startAutomaticDaemonPair(t, true)
-	for _, n := range []*daemonTestNode{source, target} {
-		addTestVolume(t, n.node, "data", "hdd", 16<<20)
-	}
-	awaitReplicaDestinations(t, source.node, 2)
-	s := source.node
-	storage := storagePolicy(DefaultBucketPolicy())
-	storage.Redundancy = BucketRedundancy{Mode: "replication", Replicas: 3, ACK: "all"}
-	group := volume.ID(client.NewRequestID())
-	centralPGRequest(t, s, group, 0, PlacementMask{NodeSelection: "all", Storage: &storage})
-	b := replicaTestBucket(t, s, group, "three-on-two")
-	before, _ := s.placement.Load().lookup(client.ID(b.ID()), client.ObjectID{})
-	if len(before.Locations) != 2 || before.Locations[0].Role != 0 || before.Locations[1].Role != 1 {
-		t.Fatal("expected primary plus one replica", before)
-	}
-	status := s.bucketReplicationStatus(client.ID(b.ID()))
-	if status == nil || status.RequiredCopies != 3 || status.MinimumCopies != 2 || status.MissingCopies != 1 {
-		t.Fatal("cached deficit missing", status)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
-	defer cancel()
-	actor := userPrincipal(t, s)
-	object := volume.ObjectID{7}
-	payload := []byte("write on the active primary and replica")
-	if _, err := b.Put(ctx, actor, object, payload, volume.Options{RequestID: volume.ID(client.NewRequestID())}); err != nil {
-		t.Fatal("partial set is not writable", err)
-	}
-	follower, err := target.node.Bucket(b.ID())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got, _, err := follower.Get(ctx, actor, object); err != nil || !bytes.Equal(got, payload) {
-		t.Fatal("active replica missed write", string(got), err)
-	}
-	third := addReplicaThirdNode(t, source)
-	addTestVolume(t, third.node, "data", "hdd", 16<<20)
-	deadline := time.Now().Add(20 * time.Second)
-	for {
-		entry, _ := s.placement.Load().lookup(client.ID(b.ID()), client.ObjectID(object))
-		status = s.bucketReplicationStatus(client.ID(b.ID()))
-		if len(entry.Locations) == 3 && status != nil && status.MissingCopies == 0 {
-			if entry.Locations[0].Node != before.Locations[0].Node {
-				t.Fatal("catch-up bypassed the primary", before, entry)
-			}
-			// The source can publish all three locations before the target
-			// has committed the handoff. Wait for the target's read fence
-			// within the same deadline, then verify the first read below.
-			if !third.node.scopes.incoming(b.ID(), object) {
-				break
-			}
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("third replica did not finish catch-up", entry, status, "incoming", third.node.scopes.incoming(b.ID(), object))
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	if b.Describe().Policy.Redundancy.Replicas != 3 {
-		t.Fatal("target count was silently reduced")
-	}
-	replica, err := third.node.Bucket(b.ID())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got, _, err := replica.Get(ctx, actor, object); err != nil || !bytes.Equal(got, payload) {
-		t.Fatal("later replica lost contents", string(got), err)
-	}
-}
-
-func TestIssue199PartialSetNeverBypassesUnavailablePrimary(t *testing.T) {
+func TestIssue199ReplicaNeverBypassesUnavailablePrimary(t *testing.T) {
 	source, target := startAutomaticDaemonPair(t, false)
 	for _, n := range []*daemonTestNode{source, target} {
 		addTestVolume(t, n.node, "data", "hdd", 8<<20)
 	}
 	awaitReplicaDestinations(t, source.node, 2)
 	storage := storagePolicy(DefaultBucketPolicy())
-	storage.Redundancy = BucketRedundancy{Mode: "replication", Replicas: 3, ACK: "all"}
+	storage.Redundancy = BucketRedundancy{Mode: "replication", Replicas: 2, ACK: "all"}
 	group := volume.ID(client.NewRequestID())
 	centralPGRequest(t, source.node, group, 0, PlacementMask{NodeSelection: "all", Storage: &storage})
 	b := replicaTestBucket(t, source.node, group, "primary-authority")

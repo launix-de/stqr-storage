@@ -13,7 +13,7 @@ func (v *Volume) receiptPointer(id ID) (uint64, error) {
 	return v.lookup(requestKey(id)) // Legacy volumes before their upgrade finishes.
 }
 
-func (t *transaction) linkReceipt(id ID, off uint64) error {
+func (t *transaction) linkReceipt(id ID, off uint64, key Key) error {
 	if t.sb.Format < 6 {
 		return t.set(&t.sb.ObjectRoot, requestKey(id), off)
 	}
@@ -29,5 +29,19 @@ func (t *transaction) linkReceipt(id ID, off uint64) error {
 		t.changed = make(map[indexKey]bool)
 	}
 	t.changed[requestKey(id)] = true
+	if err := t.linkOutcome(1, key, id, off); err != nil {
+		return err
+	}
 	return t.set(&t.sb.ReceiptRoot, receiptKey(id), off)
+}
+
+// RequestRecord returns the exact retry evidence for one operation.
+func (h *Handle) RequestRecord(id ID) (RequestRecord, error) {
+	return withReadResolver(h, func(v *Volume) (RequestRecord, error) {
+		d, ok, err := v.loadDedupe(id)
+		if err == nil && !ok {
+			err = ErrNotFound
+		}
+		return RequestRecord{ID: id, Key: d.Key, Fingerprint: d.Fingerprint, Result: d.Result}, err
+	})
 }

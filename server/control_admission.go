@@ -6,7 +6,6 @@ import (
 	"github.com/launix-de/stqr-storage/internal/memorybudget"
 	"github.com/launix-de/stqr-storage/internal/stripelock"
 	"github.com/launix-de/stqr-storage/volume"
-	"slices"
 	"unsafe"
 )
 
@@ -27,7 +26,7 @@ type controlAdmission struct {
 // encoded tag still retains two Go string headers. No count-based admission
 // ceiling is introduced; the shared node byte budget is the bound.
 func controlClaimMemory(c controlClaim) uint64 {
-	n := uint64(unsafe.Sizeof(controlAdmission{})) + uint64(len(c.Required)+len(c.Placement)+len(c.FrozenBuckets)+len(c.Base.Membership.Excluded))*16
+	n := uint64(unsafe.Sizeof(controlAdmission{})) + uint64(len(c.Required)+len(c.Placement)+len(c.Base.Membership.Excluded))*16
 	n += uint64(len(c.Base.Membership.Members)) * uint64(unsafe.Sizeof(client.Member{}))
 	for _, m := range c.Base.Membership.Members {
 		n += uint64(len(m.Addresses))*uint64(unsafe.Sizeof("")) + uint64(len(m.Tags))*uint64(unsafe.Sizeof(client.MemberTag{}))
@@ -68,24 +67,7 @@ func (r *controlRuntime) clearAdmission(f *controlAdmission) {
 }
 
 func (s *Server) controlClaimWrites(claim controlClaim, bucket client.ID) bool {
-	return claim.GlobalBarrier || s.quotaClaimFreezesBucket(claim, bucket)
-}
-
-// A bucket-specific quota cut also fences its shared owner's grant domain,
-// without stopping sibling bucket writes that already possess credit.
-func (s *Server) controlQuotaClaimWrites(claim controlClaim, bucket client.ID) bool {
-	if s.controlClaimWrites(claim, bucket) {
-		return true
-	}
-	image := s.quotaPolicies.Load()
-	if image != nil {
-		for _, id := range claim.FrozenBuckets {
-			if domain, ok := image.prefixDomains[id]; ok && domain == bucket {
-				return true
-			}
-		}
-	}
-	return false
+	return claim.GlobalBarrier || claim.Exclusion != nil
 }
 
 // Reserve publishes admission before journal I/O, and replay publishes
@@ -111,9 +93,9 @@ func (s *Server) controlBusy(bucket client.ID, blocks func(controlClaim, client.
 func (r *controlRuntime) prepareFollowupAdmission(claim controlClaim) (*controlAdmission, error) {
 	// This is a local data-scope fence, not a wire/journal claim. Catch-up may
 	// therefore use GlobalBarrier alone without inventing a round or membership.
-	scope := controlClaim{GlobalBarrier: claim.GlobalBarrier || claim.Exclusion != nil, FrozenBuckets: claim.FrozenBuckets}
+	scope := controlClaim{GlobalBarrier: claim.GlobalBarrier || claim.Exclusion != nil}
 	if old := r.followup.Load(); old != nil {
-		if old.claim.GlobalBarrier == scope.GlobalBarrier && slices.Equal(old.claim.FrozenBuckets, scope.FrozenBuckets) {
+		if old.claim.GlobalBarrier == scope.GlobalBarrier {
 			return old, nil
 		}
 		return nil, fail(503, "earlier system quota protection remains pending")
@@ -122,7 +104,6 @@ func (r *controlRuntime) prepareFollowupAdmission(claim controlClaim) (*controlA
 	if !ok {
 		return nil, fail(503, "system quota protection memory is busy")
 	}
-	scope.FrozenBuckets = append([]client.ID(nil), scope.FrozenBuckets...)
 	mask, writes, err := r.server.controlAdmissionStripes(scope)
 	if err != nil {
 		credit.Release()
@@ -178,27 +159,6 @@ func (s *Server) controlAdmissionStripes(claim controlClaim) (stripelock.Set, []
 	if claim.GlobalBarrier || claim.Exclusion != nil {
 		add(s.inventoryStripe())
 	}
-	for _, id := range claim.FrozenBuckets {
-		add(stripelock.Identity(id[:]))
-		// Synthetic quota domains are not the identities normal writes hold.
-		// Fence the actual owning account as well, including not-yet-created buckets.
-		if account, ok := s.quotaDomainAccount(id); ok {
-			owner, err := parseID(account.ID)
-			if err != nil {
-				return mask, writes, err
-			}
-			add(stripelock.Identity(owner[:]))
-		}
-		if b, err := s.Bucket(volume.ID(id)); err == nil {
-			if ownerID := b.Describe().PrefixOwnerID; ownerID != "" {
-				owner, err := parseID(ownerID)
-				if err != nil {
-					return mask, writes, err
-				}
-				add(stripelock.Identity(owner[:]))
-			}
-		}
-	}
 	return mask, writes, nil
 }
 
@@ -244,14 +204,14 @@ func (r *controlRuntime) reserveAdmission(claim controlClaim, wire []byte) error
 		}
 		return err
 	}
-	if claim.GlobalBarrier || claim.Exclusion != nil || len(claim.FrozenBuckets) > 0 {
+	if claim.GlobalBarrier || claim.Exclusion != nil {
 		if err := s.checkPendingReplicas(func(k volume.Key) bool { return s.controlClaimWrites(claim, client.ID(k.Bucket)) }); err != nil {
 			return reject(err)
 		}
 	}
 	if claim.Exclusion == nil {
 		for _, grant := range s.pendingQuotaGrants() {
-			if s.controlQuotaClaimWrites(claim, grant.Bucket) {
+			if s.controlClaimWrites(claim, grant.Bucket) {
 				return reject(fail(503, "quota grants must settle before control"))
 			}
 		}

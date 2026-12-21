@@ -8,7 +8,6 @@ import (
 	"github.com/launix-de/stqr-storage/internal/memorybudget"
 	"net/http"
 	"net/url"
-	"runtime"
 	"sync"
 	"time"
 
@@ -262,7 +261,6 @@ func (s *Server) dialPeer(ctx context.Context, address string, expected client.I
 	p.Capabilities = capabilities
 	close(p.ready)
 	success = true
-	s.requestUserQuotaBootstrap()
 	return p, nil
 }
 func (p *peerConnection) close() {
@@ -429,21 +427,6 @@ func (p *peerConnection) readLoop() {
 			return
 		}
 	}
-}
-
-// nextPush is the caller-owned compatibility adapter. Daemon consumers use
-// nextPushOwned and deterministically release the source after copying it.
-func (p *peerConnection) nextPush(ctx context.Context) (client.Message, error) {
-	m, release, err := p.nextPushOwned(ctx)
-	if err != nil {
-		return client.Message{}, err
-	}
-	if len(m.Body) == 0 {
-		release()
-	} else {
-		runtime.AddCleanup(&m.Body[0], releasePeerFrame, release)
-	}
-	return m, nil
 }
 
 func (p *peerConnection) nextPushOwned(ctx context.Context) (client.Message, func(), error) {

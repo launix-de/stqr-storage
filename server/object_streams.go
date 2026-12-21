@@ -18,31 +18,6 @@ const maxObjectStagingBytes = 1 << 30
 // Negotiated separately because older durability peers accept only inline data.
 const capabilityAcceptedStreams uint64 = 1 << 21
 
-func objectUploadHeader(m client.Message) bool {
-	accepted := m.Opcode == client.ObjectAccepted
-	if m.Opcode == client.ObjectAccepted {
-		if len(m.Body) < 82 {
-			return false
-		}
-		inner := client.Decoder{B: m.Body[80:82]}
-		m.Opcode = inner.U16()
-	}
-	if m.Opcode < 0x0102 || m.Opcode > 0x0104 {
-		return false
-	}
-	d := client.Decoder{B: m.Body}
-	d.Take(80) // bucket, object, map revision, owner epoch, runtime
-	if accepted {
-		d.Take(2)
-	}
-	if m.Opcode == 0x0103 {
-		d.U64()
-	}
-	decodeObjectOptions(&d, m.ID)
-	mode := d.U8()
-	return d.Err == nil && mode == client.StreamBody
-}
-
 type serverObjectUpload struct {
 	terminal  sync.Once
 	op        *objectMutation
@@ -215,7 +190,7 @@ func (ws *wsSession) finishUploadOnce(u *serverObjectUpload, result []byte, stat
 			return
 		}
 		opcode := u.op.message.Opcode
-		if u.op.accepted {
+		if u.op.wrapped {
 			opcode = client.ObjectAccepted
 		}
 		sendErr = ws.sendMessage(client.Message{Kind: client.Response, Opcode: opcode, ID: u.op.message.ID, Body: body})
@@ -245,7 +220,7 @@ func (ws *wsSession) objectTransfer(m client.Message, p principal, startCall fun
 	} // Late chunks after cancellation cannot recreate a request.
 	var err error
 	wireOp := u.op.message.Opcode
-	if u.op.accepted {
+	if u.op.wrapped {
 		wireOp = client.ObjectAccepted
 	}
 	length, offset := d.U64(), d.U64()

@@ -19,7 +19,7 @@ func TestDashboardCentralPGBrowser(t *testing.T) {
 	if os.Getenv("STQR_TEST_BROWSER_MODULE") == "" {
 		t.Skip("set STQR_TEST_BROWSER_MODULE to the local Playwright module")
 	}
-	s := testServer(t)
+	s := storageTestServer(t)
 	addTestVolume(t, s, "data", "hdd", 8<<20)
 	host := httptest.NewServer(s.Handler())
 	defer host.Close()
@@ -71,17 +71,40 @@ func TestDashboardPGReplicationBrowser(t *testing.T) {
 	if bucket == nil {
 		t.Fatal("browser did not create its bucket")
 	}
-	actor := userPrincipal(t, source.node)
 	object := volume.ObjectID{1}
-	if _, err := bucket.Put(ctx, actor, object, []byte("browser-configured ALL replication"), volume.Options{RequestID: volume.ID(client.NewRequestID())}); err != nil {
-		t.Fatal(err)
+	row, ok := source.node.placement.Load().lookup(client.ID(bucket.ID()), client.ObjectID(object))
+	if !ok || len(row.Locations) != 2 || row.Locations[0].Node == row.Locations[1].Node {
+		t.Fatal("missing initial replica set", row)
 	}
-	follower, err := target.node.Bucket(bucket.ID())
+	if row.Locations[0].Node == target.node.scopes.node {
+		source, target = target, source
+	}
+	bucket, err = source.node.Bucket(bucket.ID())
 	if err != nil {
 		t.Fatal(err)
 	}
-	data, _, err := follower.Get(ctx, actor, object)
-	if err != nil || string(data) != "browser-configured ALL replication" {
-		t.Fatalf("browser-configured replica unreadable: %q, %v", data, err)
+	// The solver can select the joining node. Resolve the dashboard user
+	// in its replicated account catalog, not its local bootstrap config.
+	user, err := source.node.findAccount(credentials.Username)
+	if err != nil {
+		t.Fatal(err)
+	}
+	actor := principal{User: user}
+	if _, err := bucket.Put(ctx, actor, object, []byte("browser-configured ALL replication"), volume.Options{Accepted: true, RequestID: volume.ID(client.NewRequestID())}); err != nil {
+		t.Fatal(err)
+	}
+	for i, n := range []*daemonTestNode{source, target} {
+		n.node.mu.RLock()
+		v := n.node.volumes[row.Locations[i].Volume.String()].store
+		n.node.mu.RUnlock()
+		h, err := v.Open(false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, _, err := h.Get(volume.Key{Bucket: bucket.ID(), Object: object})
+		h.Close()
+		if err != nil || string(data) != "browser-configured ALL replication" {
+			t.Fatal("missing acknowledged replica", i, err)
+		}
 	}
 }

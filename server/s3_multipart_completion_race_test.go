@@ -91,8 +91,8 @@ func (s *multipartCompletionReadRace) GetRangeToMatching(ctx context.Context, id
 func TestS3MultipartCompletionRecoversConditionalShrinkAfterMigration(t *testing.T) {
 	source, target := startAutomaticDaemonPair(t, false)
 	addTestVolume(t, source.node, "completion-source", "hdd", 16<<20)
-	remote := addTestVolume(t, target.node, "completion-target", "hdd", 16<<20)
 	bucket, _ := createProtocolBucket(t, source.node, "controlled-completion")
+	remote := addTestVolume(t, target.node, "completion-target", "hdd", 16<<20)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	p := userPrincipal(t, source.node)
@@ -136,6 +136,7 @@ func TestS3MultipartCompletionRecoversConditionalShrinkAfterMigration(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
+	publishDaemonMove(t, ctx, source.node, plan)
 	if err = source.node.scopes.move(ctx, plan); err != nil {
 		t.Fatal(err)
 	}

@@ -4,7 +4,7 @@ package server
 import (
 	"context"
 	"math"
-	"math/bits"
+
 	"time"
 
 	"github.com/launix-de/stqr-storage/client"
@@ -19,6 +19,7 @@ type placementScore struct{ Move, Future, Traffic float64 }
 func (s placementScore) total() float64 { return s.Move + s.Future + s.Traffic }
 
 type placementWorkload struct {
+	Members                       int
 	Physical, Read, Write, Growth float64 // physical bytes; bytes/second
 	Primary                       client.ID
 	Replicated                    bool // whether CURRENT already has a replica set
@@ -27,7 +28,6 @@ type placementImproveInput struct {
 	Work                                              []placementWorkload
 	BackgroundRead, BackgroundWrite, BackgroundGrowth []float64
 	Network                                           []uint64 // copied bytes crossing a node boundary, per option
-	Held                                              []uint64 // bytes already present, per option
 	Horizon                                           float64
 	PrimaryLoads                                      map[client.ID]float64
 	Weights                                           *placementScore
@@ -52,28 +52,6 @@ type placementImproveResult struct {
 type placementAllocation struct {
 	volume int
 	bucket client.ID
-}
-
-// Exact counters retain overflow while considering an invalid candidate. Soft
-// scores may use floats; hard byte limits must work above 2^53 and at MaxUint64.
-type placementAmount struct{ hi, lo uint64 }
-
-func (a placementAmount) add(b placementAmount) placementAmount {
-	lo, c := bits.Add64(a.lo, b.lo, 0)
-	hi, _ := bits.Add64(a.hi, b.hi, c)
-	return placementAmount{hi, lo}
-}
-func (a placementAmount) sub(b placementAmount) placementAmount {
-	lo, c := bits.Sub64(a.lo, b.lo, 0)
-	hi, _ := bits.Sub64(a.hi, b.hi, c)
-	return placementAmount{hi, lo}
-}
-func (a placementAmount) over(n uint64) bool { return a.hi != 0 || a.lo > n }
-func (a placementAmount) unreserved(n uint64) placementAmount {
-	if !a.over(n) {
-		return placementAmount{}
-	}
-	return a.sub(placementAmount{lo: n})
 }
 
 type placementEdit struct{ rangeID, slot, option int }
@@ -121,7 +99,7 @@ func improvePlacement(ctx context.Context, d []placementDemand, v []placementRes
 	if in.Horizon <= 0 {
 		in.Horizon = 30
 	}
-	if len(in.Held) != len(o) || len(in.Network) != len(o) {
+	if len(in.Network) != len(o) {
 		return finish()
 	}
 	// Bound auxiliary workspace independently of the input graph. There is no
@@ -195,12 +173,12 @@ func improvePlacement(ctx context.Context, d []placementDemand, v []placementRes
 		if i&63 == 0 && stop() {
 			return finish()
 		}
-		s.used[option.Volume] -= float64(in.Held[i])
-		if in.Held[i] > 0 {
+		s.used[option.Volume] -= float64(option.Held)
+		if option.Held > 0 {
 			w := in.Work[option.Range]
 			fraction := 1.0
 			if option.Range < len(in.Unbound) && in.Unbound[option.Range] {
-				fraction = float64(in.Held[i]) / math.Max(1, w.Physical)
+				fraction = float64(option.Held) / math.Max(1, w.Physical)
 			}
 			s.write[option.Volume] -= fraction * w.Write * in.Horizon
 			// Background growth already includes the retained range. Move its
@@ -228,7 +206,7 @@ func improvePlacement(ctx context.Context, d []placementDemand, v []placementRes
 		if r&63 == 0 && stop() {
 			return finish()
 		}
-		if r >= len(d) || len(ids) > d[r].Copies || len(ids) < max(1, d[r].MinimumCopies) || d[r].MinimumCopies == 0 && len(ids) != d[r].Copies {
+		if r >= len(d) || len(ids) != d[r].Copies {
 			return finish()
 		}
 		seen := make(map[client.ID]bool, len(ids))
@@ -283,6 +261,24 @@ func improvePlacement(ctx context.Context, d []placementDemand, v []placementRes
 		s.score.Traffic += s.roleScore(node)
 	}
 	result.Before, result.After = s.score, s.score
+	// Try role swaps in Greedy order before sampling payload changes.
+	// This keeps equal-cost primary choices deterministic. Every swap goes
+	// through the same admission checks, score and deadline as a copy.
+	if in.PrimaryLoads != nil {
+		for _, r := range movable {
+			ids := x.Assignments[r]
+			for j := 1; j < len(ids); j++ {
+				if stop() || result.Attempts >= 65536 {
+					return finish()
+				}
+				result.Attempts++
+				if s.trial([]placementEdit{{r, 0, ids[j]}, {r, j, ids[0]}}, stop) {
+					result.Accepted++
+					result.After = s.score
+				}
+			}
+		}
+	}
 	// Deterministic given seed, with a changing per-PG seed across cycles. Random
 	// trials avoid rescoring all R ranges after every accepted transformation.
 	if seed == 0 {
@@ -361,7 +357,7 @@ func (s *placementImproveState) adjust(r, slot, id int, sign float64) {
 		apply(o.Volume, w.Physical, 1)
 	}
 	if slot == 0 && s.d[r].Copies > 1 {
-		s.roles[s.v[o.Volume].Node] += sign * (1 << 20)
+		s.roles[s.v[o.Volume].Node] += sign * float64(max(1, w.Members)) * (1 << 20)
 	}
 	s.score.Move += sign * float64(o.Move)
 	s.score.Traffic += sign * float64(s.in.Network[id])

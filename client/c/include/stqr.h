@@ -74,8 +74,9 @@ int stqr_owner_reconnect_finish(stqr_client *,stqr_owner_reconnect *);
 void stqr_owner_reconnect_cancel(stqr_owner_reconnect *);
 
 int stqr_status(const stqr_client *client);
-/* A failed, possibly sent mutation returns -EINPROGRESS. Reconnect and retry
- * with identical arguments and the same caller-owned request_id. No blind retry.
+/* Synchronous native object mutations can reconnect and replay with
+ * the caller's request_id within the timeout. -EINPROGRESS means the outcome
+ * is still unknown. Never retry under a new ID or assume earlier writes synced.
  */
 int stqr_request_id(stqr_id *out);
 int stqr_parse_id(const char *hex, stqr_id *out);

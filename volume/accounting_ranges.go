@@ -393,11 +393,25 @@ func (v *Volume) SeedAccountingRange(t AccountingRangeToken, total AccountingRan
 }
 
 func (v *Volume) QueryAccountingRange(r AccountingRange) (AccountingRangeTotals, bool, error) {
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	return v.queryAccountingRangeLocked(r)
+}
+
+// TryQueryAccountingRange reads the same counters without waiting behind a
+// writer. A busy volume gives no evidence about the contents of the range.
+func (v *Volume) TryQueryAccountingRange(r AccountingRange) (AccountingRangeTotals, bool, error) {
+	if !v.mu.TryRLock() {
+		return AccountingRangeTotals{}, false, ErrBusy
+	}
+	defer v.mu.RUnlock()
+	return v.queryAccountingRangeLocked(r)
+}
+
+func (v *Volume) queryAccountingRangeLocked(r AccountingRange) (AccountingRangeTotals, bool, error) {
 	if !validAccountingRange(r) {
 		return AccountingRangeTotals{}, false, ErrRange
 	}
-	v.mu.RLock()
-	defer v.mu.RUnlock()
 	if err := v.check(false); err != nil {
 		return AccountingRangeTotals{}, false, err
 	}
@@ -624,12 +638,19 @@ func (t *transaction) projectRangeAccounting() (accountingRangeProjection, error
 				return nil, ErrRange
 			}
 			if row.watch != nil {
-				// Skip anything other than a single object publication. A receipt,
-				// multi-record batch requires a new authoritative observation.
-				if row.change == nil && key[0] == 0 {
-					row.change = &rangeChange{object: key.object().Object, previous: old.allocation.logical, valid: true}
-				} else {
+				// An APPEND publishes one object and one replay receipt, in
+				// arbitrary index order. Keep the two in the same observation.
+				if row.change == nil {
 					row.change = &rangeChange{}
+				}
+				c := row.change
+				switch {
+				case key[0] == 0 && !c.valid:
+					c.object, c.previous, c.valid = key.object().Object, old.allocation.logical, true
+				case key[0] == 1 && old.allocation.records == 0 && next.allocation.records != 0 && c.request == (ID{}):
+					c.request, c.key = ID(key[1:17]), next.key
+				default:
+					c.invalid = true
 				}
 			}
 			row.sequence++
@@ -648,11 +669,19 @@ func (v *Volume) publishRangeAccounting(p accountingRangeProjection) {
 		row.totals, row.sequence = projected.totals, projected.sequence
 		if w := row.watch; w != nil {
 			c := projected.change
-			if c == nil || !c.valid || len(w.keys) >= 256 {
+			if c == nil || !c.valid || c.invalid || c.request != (ID{}) && (c.key.Bucket != r.Bucket || c.key.Object != c.object) || len(w.keys)+w.receipts >= 256 {
 				w.overflow = true
-			} else if _, ok := w.keys[c.object]; !ok {
-				w.keys[c.object] = c.previous
+				continue
 			}
+			change, ok := w.keys[c.object]
+			if !ok {
+				change.Previous = c.previous
+			}
+			if c.request != (ID{}) {
+				change.Requests = append(change.Requests, c.request)
+				w.receipts++
+			}
+			w.keys[c.object] = change
 		}
 	}
 }
@@ -1055,10 +1084,20 @@ func (v *Volume) AccountingRangeUnchanged(t AccountingRangeToken) bool {
 // It never blocks a publisher. Missing evidence invalidates the observation.
 type rangeChanges struct {
 	scope    uint64
-	keys     map[ObjectID]uint64
+	keys     map[ObjectID]RangeChange
+	receipts int
 	overflow bool
 }
+
+// RangeChange carries the staged length and any new replay receipts.
+type RangeChange struct {
+	Previous uint64
+	Requests []ID
+}
 type rangeChange struct {
+	request  ID
+	key      Key
+	invalid  bool
 	object   ObjectID
 	previous uint64
 	valid    bool
@@ -1073,24 +1112,25 @@ func (v *Volume) WatchRangeChanges(t AccountingRangeToken) error {
 	if !ok || lease.r != t.Range || lease.sequence != t.sequence || lease.row == nil || lease.row.sequence != t.sequence || lease.row.watch != nil || v.rangeAccounting == nil || v.rangeAccounting.rows[t.Range] != lease.row {
 		return ErrBusy
 	}
-	lease.row.watch = &rangeChanges{scope: t.scope, keys: make(map[ObjectID]uint64)}
+	lease.row.watch = &rangeChanges{scope: t.scope, keys: make(map[ObjectID]RangeChange)}
 	return nil
 }
 
 // NextRangeChange selects one foreground publication ahead of normal copy
 // work. The caller must transfer it or abandon this observation.
-func (v *Volume) NextRangeChange(t AccountingRangeToken) (ObjectID, uint64, bool) {
+func (v *Volume) NextRangeChange(t AccountingRangeToken) (ObjectID, RangeChange, bool) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	if lease, ok := v.rangeAccountingLeases[t.scope]; ok {
 		if w := lease.row.watch; w != nil && w.scope == t.scope && !w.overflow {
 			for id, previous := range w.keys {
 				delete(w.keys, id)
+				w.receipts -= len(previous.Requests)
 				return id, previous, true
 			}
 		}
 	}
-	return ObjectID{}, 0, false
+	return ObjectID{}, RangeChange{}, false
 }
 
 // SentRangeObject records the actual staged length if the key changed
@@ -1100,8 +1140,9 @@ func (v *Volume) SentRangeObject(t *AccountingRangeToken, id ObjectID, length ui
 	defer v.mu.Unlock()
 	if lease, ok := v.rangeAccountingLeases[t.scope]; ok {
 		if w := lease.row.watch; w != nil && w.scope == t.scope {
-			if _, dirty := w.keys[id]; dirty {
-				w.keys[id] = length
+			if change, dirty := w.keys[id]; dirty {
+				change.Previous = length
+				w.keys[id] = change
 			} else if len(w.keys) == 0 && !w.overflow && lease.sequence == t.sequence {
 				// All publications observed so far are represented in this
 				// stream. The release step still validates the token.
@@ -1115,7 +1156,7 @@ func (v *Volume) SentRangeObject(t *AccountingRangeToken, id ObjectID, length ui
 
 // TakeRangeChanges returns the previous lengths to debit from the import.
 // The returned token must still be validated after resending these keys.
-func (v *Volume) TakeRangeChanges(t *AccountingRangeToken) (map[ObjectID]uint64, error) {
+func (v *Volume) TakeRangeChanges(t *AccountingRangeToken) (map[ObjectID]RangeChange, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	lease, ok := v.rangeAccountingLeases[t.scope]

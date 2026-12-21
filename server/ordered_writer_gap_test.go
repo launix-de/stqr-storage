@@ -57,7 +57,7 @@ func TestOrderedMutationWriterSchedulingGaps(t *testing.T) {
 	}
 	writer := span(string(transport), "func (ws *wsSession) writeLoop()", "\nfunc (ws *wsSession) requestLoop()")
 	writer = strings.Replace(writer, "\t\tvar batch [][]byte", "\t\tws.gap()\n\t\tvar batch [][]byte", 1)
-	q := span(string(mailbox), "// A saturated response queue", "// Caller owns objectSubscriptionRegistry.mu.")
+	q := strings.Replace(span(string(mailbox), "// A saturated response queue", "// Caller owns objectSubscriptionRegistry.mu."), "// The socket writer performs", writerResyncHarness+"// The socket writer performs", 1)
 	for _, scenario := range []string{"selected-fixed", "selected-old-negative", "take-fixed", "take-old-negative"} {
 		t.Run(scenario, func(t *testing.T) {
 			code, entry, loop := q, writerSelectedGapMain, writer
@@ -123,7 +123,12 @@ type terminalReply struct{wire []byte;done chan struct{}}
 type borrowedWrite struct{done chan error;run func()error}
 type telemetry struct{wake chan struct{}}
 func(telemetry)take()[][]byte{return nil}
-type wsSession struct{conn *fakeConn;done chan struct{};responses chan []byte;terminal chan terminalReply;borrowedWrites chan borrowedWrite;telemetry telemetry;subscriptionResync subscriptionResyncMailbox;gap func();takeGap func();once sync.Once}
+type borrowedWriteJob = borrowedWrite
+type writerServer struct{ioPriority writerPriority}
+type writerPriority struct{}
+const loadNetwork = 1
+func(writerPriority)recordDelay(client.ID, int, time.Duration){}
+type wsSession struct{server writerServer; authorization *struct{bucket *int; bucketID client.ID};conn *fakeConn;done chan struct{};responses chan []byte;terminal chan terminalReply;borrowedWrites chan borrowedWrite;telemetry telemetry;subscriptionResync subscriptionResyncMailbox;gap func();takeGap func();once sync.Once}
 func(ws *wsSession)close(){ws.once.Do(func(){close(ws.done)})}
 `
 
@@ -191,7 +196,7 @@ func TestOrderedMutationWriterContinuousProducerProgress(t *testing.T) {
 		return s[i : i+j]
 	}
 	writer := span(string(transport), "func (ws *wsSession) writeLoop()", "\nfunc (ws *wsSession) requestLoop()")
-	q := span(string(mailbox), "// A saturated response queue", "// Caller owns objectSubscriptionRegistry.mu.")
+	q := strings.Replace(span(string(mailbox), "// A saturated response queue", "// Caller owns objectSubscriptionRegistry.mu."), "// The socket writer performs", writerResyncHarness+"// The socket writer performs", 1)
 	types := strings.Replace(writerGapTypes, "type fakeConn struct { sent chan []byte }", "type fakeConn struct { sent chan []byte; onWrite func([]byte) }", 1)
 	types = strings.Replace(types, "c.sent<-b;return nil", "if c.onWrite!=nil {c.onWrite(b)};return nil", 1)
 	types = strings.Replace(types, "func(telemetry)take()[][]byte{return nil}", "func(telemetry)take()[][]byte{return [][]byte{client.EncodeMessage(client.Message{Kind:client.Response,Opcode:client.Ping,ID:client.ID{90}})}}", 1)
@@ -241,5 +246,20 @@ const writerProgressMain = `func main(){
  select{case<-terminalDone:default:panic("terminal output did not finish")}
  if borrowed!=1||telemetrySent!=1||acknowledgements>32{panic("independent output starved")}
  fmt.Printf("ORDERED_WRITER_PROGRESS_SAFE acks=%d borrowed=%d telemetry=%d terminal=1\n",acknowledgements,borrowed,telemetrySent)
+}
+`
+
+// Only the historical unbounded loop and the isolated take scenario drain
+// until empty. The production writer runs a single step per turn.
+const writerResyncHarness = `
+func (ws *wsSession) writeSubscriptionResync(write func([]byte) bool) bool {
+	return ws.writeSubscriptionResyncBefore(write, nil)
+}
+func (ws *wsSession) writeSubscriptionResyncBefore(write func([]byte) bool, pending [][]byte) bool {
+	for {
+		next, ok := ws.writeSubscriptionResyncStep(write, pending)
+		if !ok || len(next)==0 { return ok }
+		pending=next
+	}
 }
 `

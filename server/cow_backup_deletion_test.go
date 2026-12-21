@@ -30,9 +30,9 @@ func backupObject(name string) volume.ObjectID {
 	return volume.ObjectID(sha256.Sum256([]byte("backup-deletion/" + name)))
 }
 
-func newBackupDeletionFixture(t *testing.T) *backupDeletionFixture {
+func newBackupDeletionFixture(t *testing.T, manual ...bool) *backupDeletionFixture {
 	t.Helper()
-	f := &backupDeletionFixture{t: t, s: testServer(t), ctx: context.Background(), buckets: map[string]*Bucket{}, images: map[string]map[volume.ObjectID][]byte{}, known: map[volume.ObjectID]bool{}}
+	f := &backupDeletionFixture{t: t, s: startDaemonTestNode(t, t.TempDir()+"/backup.yaml", nil, len(manual) == 0).node, ctx: context.Background(), buckets: map[string]*Bucket{}, images: map[string]map[volume.ObjectID][]byte{}, known: map[volume.ObjectID]bool{}}
 	addTestVolume(t, f.s, "backup-data", "hdd", 32<<20)
 	for _, name := range []string{"data", "backup-1.12", "backup-2.12", "backup-3.12", "data2"} {
 		f.buckets[name], _ = createProtocolBucket(t, f.s, name)
@@ -51,7 +51,7 @@ func newBackupDeletionFixture(t *testing.T) *backupDeletionFixture {
 	f.clone("data", "backup-2.12")
 	// Preserve more than one page of physical middle-backup deltas. A
 	// sharing-preserving detach scans M's records rather than the whole graph.
-	for i := 20; i < 60; i++ {
+	for i := 10; i < 79; i++ {
 		f.put("data", fmt.Sprint(i), []byte(fmt.Sprintf("day-3/object-%d", i)))
 	}
 	f.put("data", "0", []byte("day-3"))
@@ -180,7 +180,7 @@ func (f *backupDeletionFixture) sync() {
 	// Restart assertions concern explicitly fenced bytes, not accidental survival
 	// of accepted writes. Ordinary mutations in this fixture do not request Sync.
 	for name := range f.images {
-		if err := f.s.cowSync(f.ctx, f.buckets[name].ID()); err != nil {
+		if err := f.s.checkpointCloneSource(f.buckets[name].ID()); err != nil {
 			f.t.Fatal(err)
 		}
 	}
@@ -200,11 +200,7 @@ func (f *backupDeletionFixture) restart(pendingDeletion ...volume.ID) {
 			f.t.Fatal("shutdown did not retain a pending COW deletion", d)
 		}
 	}
-	s, err := openTransportTestNode(Options{ConfigPath: path})
-	if err != nil {
-		f.t.Fatal(err)
-	}
-	f.t.Cleanup(func() { s.Close() })
+	s := startDaemonTestNode(f.t, path, nil, true).node
 	f.s = s
 	if err := s.WaitStorageReady(f.ctx); err != nil {
 		f.t.Fatal(err)
@@ -289,6 +285,11 @@ func (f *backupDeletionFixture) finishDeletion(operation client.ID) {
 		f.check("while deletion is pending")
 		time.Sleep(20 * time.Millisecond)
 	}
+	f.checkDeletedBackup()
+}
+
+func (f *backupDeletionFixture) checkDeletedBackup() {
+	f.t.Helper()
 	deleted := f.buckets["backup-2.12"].ID()
 	if _, err := f.s.Bucket(deleted); !errors.Is(err, ErrBucketNotFound) {
 		f.t.Fatal("deleted backing bucket remains accessible", err)
@@ -333,15 +334,7 @@ func TestCOWBackupDeletionResumesAfterRestart(t *testing.T) {
 	deadline := time.Now().Add(10 * time.Second)
 	id := f.buckets["backup-2.12"].ID()
 	for {
-		f.s.cow.mu.Lock()
-		progress, exists := f.s.cow.detaches[id]
-		partial := exists && progress.after != nil && !progress.complete
-		if partial {
-			// Cancel while holding the worker's progress lock: it cannot
-			// publish another object cursor before cancellation is visible.
-			f.s.cancel()
-		}
-		f.s.cow.mu.Unlock()
+		partial := f.interruptClonePage(id)
 		if partial {
 			break
 		}
@@ -357,4 +350,14 @@ func TestCOWBackupDeletionResumesAfterRestart(t *testing.T) {
 	f.restart()
 	f.check("second restart after completed deletion")
 	f.checkSharing("second restart after completed deletion")
+}
+
+func (f *backupDeletionFixture) interruptClonePage(id volume.ID) bool {
+	c, release := f.s.scopes.pinPGCatalog()
+	defer release()
+	if c != nil && c.cloneProgress(id).after != nil {
+		f.s.cancel()
+		return true
+	}
+	return false
 }

@@ -15,19 +15,6 @@ type bucketQuotaCapacity struct {
 	Nodes                                   uint32
 }
 
-func addCapacity(a, b uint64) uint64 {
-	if b > math.MaxUint64-a {
-		return math.MaxUint64
-	}
-	return a + b
-}
-func subtractCapacity(a, b uint64) uint64 {
-	if b >= a {
-		return 0
-	}
-	return a - b
-}
-
 // Logical guarantees need physical backing including their configured metadata
 // allowance. This is an estimate until the cluster allocator attributes exact
 // physical reservations per bucket; payload bytes are counted directly.
@@ -86,15 +73,6 @@ func quotaCapacity(nodes []quotaNodeCapacity, strategy uint8, used uint64, guara
 	}
 	out.Maximum = addCapacity(used, out.Available)
 	return out
-}
-
-// Called under opMu, like the bucket/object mutation paths. TODO(multinode):
-// add every admitted peer's validated capacity image and bucket-usage totals;
-// do not omit an unavailable peer or fabricate capacity on its behalf. Current
-// guaranteed quotas remain unsupported by admission; this preview also protects
-// reservations present in catalog metadata and volume-level reserve counters.
-func (s *Server) bucketQuotaCapacity(id volume.ID, strategy uint8, selection ...BucketPolicy) (bucketQuotaCapacity, error) {
-	return s.bucketQuotaCapacityMode(id, strategy, false, selection...)
 }
 
 // physicalPool is reserved for unlimited COW STATFS. It measures the eligible

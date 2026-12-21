@@ -19,13 +19,14 @@ import (
 func TestDaemonExplicitExclusionMarksLostAndPurgesStaleCopies(t *testing.T) {
 	source, target := startAutomaticDaemonPair(t, false)
 	local := addTestVolume(t, source.node, "data", "hdd", 4<<20)
-	remote := addTestVolume(t, target.node, "data", "hdd", 4<<20)
+
 	draft := newTestBucket(t, "force-loss")
 	draft.description.Policy.Limits.Unlimited = false
 	draft.description.Policy.Limits.Absolute = 2 << 20
 	if _, status, _ := adminBucketMessage(t, source.node, client.BucketCreate, bucketPolicyBody(t, draft)); status != 201 {
 		t.Fatal(status)
 	}
+	remote := addTestVolume(t, target.node, "data", "hdd", 4<<20)
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
 	admin := source.node.cfg.Auth.BootstrapAdmin
@@ -55,6 +56,7 @@ func TestDaemonExplicitExclusionMarksLostAndPurgesStaleCopies(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	splitNext(t, plan, source, target)
 	if err := source.node.scopes.move(ctx, plan); err != nil {
 		t.Fatal(err)
 	}
@@ -239,8 +241,6 @@ func checkExclusionWithSurvivingHandoff(t *testing.T, restartRAMSource bool) {
 		return op
 	}
 	add(original)
-	v := add(b)
-	thirdVolume := add(c)
 	draft := newTestBucket(t, "original-initiator-loss")
 	draft.description.Policy.Limits.Unlimited = false
 	draft.description.Policy.Limits.Absolute = 1 << 20
@@ -250,6 +250,8 @@ func checkExclusionWithSurvivingHandoff(t *testing.T, restartRAMSource bool) {
 	if _, status, _ := adminBucketMessage(t, original.node, client.BucketCreate, bucketPolicyBody(t, draft)); status != 201 {
 		t.Fatal(status)
 	}
+	v := add(b)
+	thirdVolume := add(c)
 	bucket, err := original.node.Bucket(draft.ID())
 	if err != nil {
 		t.Fatal(err)
@@ -277,6 +279,7 @@ func checkExclusionWithSurvivingHandoff(t *testing.T, restartRAMSource bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	splitNext(t, plan, original, b)
 	if err := original.node.scopes.move(ctx, plan); err != nil {
 		t.Fatal(err)
 	}
@@ -293,6 +296,7 @@ func checkExclusionWithSurvivingHandoff(t *testing.T, restartRAMSource bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	splitNext(t, survivingPlan, b, c)
 	r := b.node.scopes
 	if err := r.reserve(survivingPlan); err != nil {
 		t.Fatal(err)
@@ -301,26 +305,16 @@ func checkExclusionWithSurvivingHandoff(t *testing.T, restartRAMSource bool) {
 	// The third node need not have received the first handoff's asynchronous
 	// announcement yet. Reserving against that stale map must be rejected;
 	// this fixture must not rely on gossip winning a timing race.
-	if err := r.sendHistory(ctx, survivingPlan.Target, survivingPlan.id()); err != nil {
+	if err := r.sendPredecessors(ctx, survivingPlan); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := r.call(ctx, survivingPlan.Target, peerRangeReserve, mustRangeWire(survivingPlan)); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.fence(survivingPlan.id()); err != nil {
-		t.Fatal(err)
-	}
-	digest, targetProof, err := r.sendSnapshot(ctx, survivingPlan, true)
+	decision, err := r.preparePlacementDiff(ctx, survivingPlan)
 	if err != nil {
 		t.Fatal(err)
 	}
-	sourceProof, err := r.ready(survivingPlan.id(), digest, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	r.mu.Lock()
-	used := r.txns[survivingPlan.id()].logicalUsed
-	r.mu.Unlock()
 	if restartRAMSource {
 		// The durable source fence remains but its RAM payload is gone. Only the
 		// target's sealed live snapshot can finish this uncommitted offer.
@@ -339,7 +333,7 @@ func checkExclusionWithSurvivingHandoff(t *testing.T, restartRAMSource bool) {
 			}
 			time.Sleep(25 * time.Millisecond)
 		}
-	} else if _, err := r.commit(rangeCommit{ID: survivingPlan.id(), Digest: digest, LogicalUsed: used, Source: sourceProof, Target: targetProof}); err != nil {
+	} else if _, err := r.commit(decision); err != nil {
 		t.Fatal(err)
 	}
 	victim := original.node.control.ledger.node
@@ -423,8 +417,8 @@ func TestDaemonExclusionCancelsUncommittedHandoffs(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			source, target := startAutomaticDaemonPair(t, false)
 			addTestVolume(t, source.node, "data", "hdd", 4<<20)
-			dst := addTestVolume(t, target.node, "data", "hdd", 4<<20)
 			bucket, _ := createProtocolBucket(t, source.node, "interrupted-force")
+			dst := addTestVolume(t, target.node, "data", "hdd", 4<<20)
 			ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 			defer cancel()
 			admin := source.node.cfg.Auth.BootstrapAdmin
@@ -433,6 +427,10 @@ func TestDaemonExclusionCancelsUncommittedHandoffs(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer objects.Close()
+			sibling := client.ObjectID{1}
+			if _, err := objects.Put(ctx, sibling, []byte("untouched"), client.PutOptions{}); err != nil {
+				t.Fatal(err)
+			}
 			object := client.ObjectID{0x81}
 			data := bytes.Repeat([]byte("payload"), 1000)
 			original, err := objects.Put(ctx, object, data, client.PutOptions{})
@@ -449,6 +447,7 @@ func TestDaemonExclusionCancelsUncommittedHandoffs(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			publishDaemonMove(t, ctx, source.node, p)
 			r := source.node.scopes
 			if err := r.reserve(p); err != nil {
 				t.Fatal(err)
@@ -456,28 +455,23 @@ func TestDaemonExclusionCancelsUncommittedHandoffs(t *testing.T) {
 			if _, err := r.call(ctx, p.Target, peerRangeReserve, mustRangeWire(p)); err != nil {
 				t.Fatal(err)
 			}
-			if tc.sealed {
-				if err := r.fence(p.id()); err != nil {
+			if !tc.sealed {
+				if err := r.stageTestPage(ctx, p); err != nil {
 					t.Fatal(err)
 				}
-			}
-			digest, _, err := r.sendSnapshot(ctx, p, tc.sealed)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if tc.sealed {
-				sourceProof, err := r.ready(p.id(), digest, true)
+			} else {
+				decision, err := r.preparePlacementDiff(ctx, p)
 				if err != nil {
 					t.Fatal(err)
 				}
+				// Persistent key authority has already moved by READY. A
+				// surviving OLD must not expose its stale copy after exclusion.
+				data = append(data, []byte("updated on NEW")...)
+				original, err = objects.Put(ctx, object, data, client.PutOptions{})
+				if err != nil {
+					t.Fatal("write after key handoff", err)
+				}
 				if tc.committed {
-					r.mu.Lock()
-					used := r.txns[p.id()].logicalUsed
-					r.mu.Unlock()
-					target.node.scopes.mu.Lock()
-					targetProof := target.node.scopes.txns[p.id()].targetReady
-					target.node.scopes.mu.Unlock()
-					decision := rangeCommit{ID: p.id(), Digest: digest, LogicalUsed: used, Source: sourceProof, Target: targetProof}
 					if _, err := r.commit(decision); err != nil {
 						t.Fatal(err)
 					}
@@ -518,6 +512,8 @@ func TestDaemonExclusionCancelsUncommittedHandoffs(t *testing.T) {
 				// the same operation ID until its exclusion receipt is final.
 				select {
 				case <-ctx.Done():
+					op, _ := survivor.node.operation(m.ID.String())
+					t.Log("pending force", op.Detail)
 					t.Fatal("force operation did not complete", ctx.Err())
 				case <-time.After(25 * time.Millisecond):
 				}
@@ -541,25 +537,31 @@ func TestDaemonExclusionCancelsUncommittedHandoffs(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer reader.Close()
+			left, _, err := reader.Get(ctx, sibling)
+			if tc.sourceLost {
+				if !errors.Is(err, client.ErrGone) {
+					t.Fatal("unmoved child survived owner loss", err)
+				}
+			} else if err != nil || string(left) != "untouched" {
+				t.Fatal("exclusion damaged unmoved child", string(left), err)
+			}
 			got, info, err := reader.Get(ctx, object)
-			expectLost := tc.sourceLost && !tc.sealed || !tc.sourceLost && tc.committed
+			expectLost := tc.sourceLost != tc.sealed
 			if expectLost {
 				if !errors.Is(err, client.ErrGone) {
-					t.Fatal("unsealed shadow became authoritative", err)
+					t.Fatal("non-authoritative copy survived owner loss", err)
 				}
 				if _, err := reader.Put(ctx, object, data, client.PutOptions{}); err != nil {
 					t.Fatal(err)
 				}
 			} else if err != nil || !bytes.Equal(got, data) || info.Length != original.Length {
-				t.Fatal("surviving source lost acknowledged data", err)
+				t.Fatal("surviving owner lost acknowledged data", err)
 			}
 			if err := survivor.node.scopes.cleanup(ctx, p); !expectLost && !tc.sourceLost && err == nil {
 				t.Fatal("delayed cleanup accepted cancelled handoff")
 			}
-			if !expectLost {
-				if got, _, err := reader.Get(ctx, object); err != nil || !bytes.Equal(got, data) {
-					t.Fatal("delayed cleanup destroyed source", err)
-				}
+			if got, _, err := reader.Get(ctx, object); err != nil || !bytes.Equal(got, data) {
+				t.Fatal("delayed cleanup destroyed authoritative data", err)
 			}
 		})
 	}
@@ -587,8 +589,8 @@ func (p *blockedControlCommit) Commit(ctx context.Context, node client.ID, decis
 func TestDaemonForceReplacesUncommittedGlobalRound(t *testing.T) {
 	source, target := startAutomaticDaemonPair(t, false)
 	addTestVolume(t, source.node, "data", "hdd", 4<<20)
-	dst := addTestVolume(t, target.node, "data", "hdd", 4<<20)
 	bucket, _ := createProtocolBucket(t, source.node, "blocked-global")
+	dst := addTestVolume(t, target.node, "data", "hdd", 4<<20)
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
 	admin := source.node.cfg.Auth.BootstrapAdmin
@@ -611,6 +613,7 @@ func TestDaemonForceReplacesUncommittedGlobalRound(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	publishDaemonMove(t, ctx, source.node, plan)
 	if err := source.node.scopes.move(ctx, plan); err != nil {
 		t.Fatal(err)
 	}
@@ -863,8 +866,8 @@ func TestDaemonForceCompletesCommittedJoinAndDelegatesToNewMember(t *testing.T) 
 func TestDaemonForceCompletesCommittedDepartureWithoutLosingData(t *testing.T) {
 	source, target := startAutomaticDaemonPair(t, false)
 	addTestVolume(t, source.node, "data", "hdd", 4<<20)
-	dst := addTestVolume(t, target.node, "data", "hdd", 4<<20)
 	bucket, _ := createProtocolBucket(t, source.node, "departure-parent")
+	dst := addTestVolume(t, target.node, "data", "hdd", 4<<20)
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
 	admin := source.node.cfg.Auth.BootstrapAdmin
@@ -884,8 +887,17 @@ func TestDaemonForceCompletesCommittedDepartureWithoutLosingData(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	publishDaemonMove(t, ctx, source.node, plan)
 	if err := source.node.scopes.move(ctx, plan); err != nil {
 		t.Fatal(err)
+	}
+	// Finish the generation before constructing the departure proposal.
+	controller := source.node.controller
+	controller.mu.Lock()
+	_, _, err = controller.change(context.WithValue(ctx, completedGroupKey{}, bucket.Describe().Policy.PlacementGroup), nil, nil)
+	controller.mu.Unlock()
+	if err != nil {
+		t.Fatal("promote completed handoff", err)
 	}
 	victim := source.node.control.ledger.node
 	next := source.node.currentSystem.Load().manifest.Membership
@@ -897,7 +909,6 @@ func TestDaemonForceCompletesCommittedDepartureWithoutLosingData(t *testing.T) {
 			next.Members = append(next.Members, member)
 		}
 	}
-	controller := source.node.controller
 	controller.mu.Lock()
 	controller.coordinator.participants = &witnessedControlCommit{controlParticipants: controller.coordinator.participants, witness: target.node.control.ledger.node}
 	_, _, buildErr := controller.change(ctx, &next, nil)
@@ -961,7 +972,6 @@ func TestDaemonForcePreservesEarlierForceCommit(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			original, b := startAutomaticDaemonPair(t, false)
 			addTestVolume(t, original.node, "data", "hdd", 4<<20)
-			dst := addTestVolume(t, b.node, "data", "hdd", 4<<20)
 			original.node.mu.RLock()
 			cfg := copyConfig(original.node.cfg)
 			original.node.mu.RUnlock()
@@ -1000,6 +1010,7 @@ func TestDaemonForcePreservesEarlierForceCommit(t *testing.T) {
 				time.Sleep(25 * time.Millisecond)
 			}
 			bucket, _ := createProtocolBucket(t, original.node, "force-parent-data")
+			dst := addTestVolume(t, b.node, "data", "hdd", 4<<20)
 			admin := original.node.cfg.Auth.BootstrapAdmin
 			objects, err := client.Dial(ctx, b.node.cfg.Node.Advertise, admin.Username, admin.Password, client.BucketID(bucket.ID()), "fs")
 			if err != nil {
@@ -1021,6 +1032,7 @@ func TestDaemonForcePreservesEarlierForceCommit(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			publishDaemonMove(t, ctx, original.node, plan)
 			if err := original.node.scopes.move(ctx, plan); err != nil {
 				t.Fatal(err)
 			}

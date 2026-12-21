@@ -47,10 +47,9 @@ try{
   await page.locator('#bucket-encrypted').check();
   await page.locator('#bucket-create-submit').click();
   await unlock(cfg.firstUserID,cfg.firstPassword);
-  await page.waitForTimeout(500);
+  await page.waitForFunction(()=>!document.getElementById('bucket-create-dialog').open||document.getElementById('bucket-create-error').textContent);
   const creationError=await page.locator('#bucket-create-error').textContent();
   if(creationError)throw Error('encrypted creation: '+creationError);
-  await page.locator('#bucket-create-dialog').waitFor({state:'hidden'});
   let bucket=await lookup();
   assert.equal(bucket.encrypted,true);
   assert.equal(bucket.grants.length,1);

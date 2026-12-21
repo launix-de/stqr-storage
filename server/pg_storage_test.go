@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"sort"
 	"testing"
 	"time"
@@ -14,7 +15,7 @@ import (
 	"github.com/launix-de/stqr-storage/volume"
 )
 
-func centralPGRequest(t *testing.T, s *Server, id volume.ID, revision uint64, mask PlacementMask) client.Message {
+func tryCentralPGRequest(t *testing.T, s *Server, id volume.ID, revision uint64, mask PlacementMask) (client.Message, int, client.Message) {
 	t.Helper()
 	raw, err := json.Marshal(mask)
 	if err != nil {
@@ -26,7 +27,11 @@ func centralPGRequest(t *testing.T, s *Server, id volume.ID, revision uint64, ma
 	e.U64(revision)
 	e.Text("Hosting DB")
 	e.Blob(raw)
-	m, status, reply := adminBucketMessage(t, s, placementGroupSet, e.B)
+	return adminBucketMessage(t, s, placementGroupSet, e.B)
+}
+func centralPGRequest(t *testing.T, s *Server, id volume.ID, revision uint64, mask PlacementMask) client.Message {
+	t.Helper()
+	m, status, reply := tryCentralPGRequest(t, s, id, revision, mask)
 	if status != 200 && status != 201 && status != 202 {
 		t.Fatalf("PG request status %d: %v", status, reply)
 	}
@@ -35,6 +40,18 @@ func centralPGRequest(t *testing.T, s *Server, id volume.ID, revision uint64, ma
 func centralBucket(t *testing.T, s *Server, group volume.ID, name string, quota uint64) *Bucket {
 	t.Helper()
 	id := volume.ID(client.NewRequestID())
+	body := centralBucketBody(id, group, name, quota)
+	_, status, reply := adminBucketMessage(t, s, client.BucketCreateInGroup, body)
+	if status != 201 {
+		t.Fatalf("central bucket status %d: %v", status, reply)
+	}
+	b, err := s.Bucket(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+func centralBucketBody(id, group volume.ID, name string, quota uint64) []byte {
 	e := client.Encoder{}
 	e.U16(1)
 	e.ID(client.ID(id))
@@ -45,17 +62,23 @@ func centralBucket(t *testing.T, s *Server, group volume.ID, name string, quota 
 	e.Bool(false)
 	e.U64(quota)
 	e.U32(540)
-	_, status, reply := adminBucketMessage(t, s, client.BucketCreateInGroup, e.B)
-	if status != 201 {
-		t.Fatalf("central bucket status %d: %v", status, reply)
-	}
-	b, err := s.Bucket(id)
+	return e.B
+}
+
+// Fixtures without a range scheduler drive the same solver and generation
+// transitions as the worker, one pass at a time.
+func advanceFixtureGroup(t *testing.T, r *rangeManager, group string, solve bool) error {
+	t.Helper()
+	catalog, _, _, err := r.preparePGCatalog(time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
-	return b
+	r.replacePGCatalog(catalog)
+	defer r.replacePGCatalog(nil)
+	return r.advanceGroup(catalog, group, solve)
 }
-func awaitPGVersion(t *testing.T, s *Server, id volume.ID, version uint64) {
+
+func awaitPGVersion(t *testing.T, s *Server, id volume.ID, version uint64, peers ...*Server) {
 	t.Helper()
 	deadline := time.Now().Add(25 * time.Second)
 	for time.Now().Before(deadline) {
@@ -65,33 +88,29 @@ func awaitPGVersion(t *testing.T, s *Server, id volume.ID, version uint64) {
 		}
 		// These fixtures deliberately disable the range scheduler so they
 		// can select relocation plans and advance policy revisions.
-		if s.scopes != nil {
-			for _, d := range s.bucketSnapshots() {
-				if d.Policy.PlacementGroup != id.String() {
-					continue
-				}
-				if p, ok := s.scopes.planPGPolicyUpdate(d); ok {
-					ctx, cancel := context.WithTimeout(s.ctx, time.Second)
-					err := s.scopes.move(ctx, p)
-					cancel()
-					if err != nil && statusOf(err) != 503 {
-						t.Fatal("PG policy step", err)
-					}
-				}
+		for _, node := range append([]*Server{s}, peers...) {
+			r := node.scopes
+			if r == nil {
+				continue
+			}
+			err := advanceFixtureGroup(t, r, id.String(), true)
+			if err != nil && err != errControlConflict && statusOf(err) != 503 {
+				t.Fatal("PG policy step", err)
 			}
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
 	for _, d := range s.bucketSnapshots() {
 		if d.Policy.PlacementGroup == id.String() {
-			t.Logf("pending PG bucket=%s policy=%+v desired=%+v inplace=%v ranges=%+v", d.Name, d.Policy, d.DesiredPolicy, s.replicaPolicyInPlace(d), s.placement.Load().bucketEntries(client.ID(newVolumeID(d.ID))))
+			t.Logf("pending PG bucket=%s policy=%+v desired=%+v ranges=%+v", d.Name, d.Policy, d.DesiredPolicy, s.placement.Load().bucketEntries(client.ID(newVolumeID(d.ID))))
 		}
 	}
 	t.Fatalf("PG version %d not reached: %+v", version, s.placementGroups.Load().object.Groups)
 }
 
 func TestCentralPGUpdatesAllBucketsPreservesQuotaAndPayload(t *testing.T) {
-	s := testServer(t)
+	daemon := startDaemonTestNode(t, filepath.Join(t.TempDir(), "node.yaml"), nil, false)
+	s := daemon.node
 	addTestVolume(t, s, "data", "hdd", 8<<20)
 	addTestVolume(t, s, "fast", "ssd", 8<<20)
 	group := volume.ID(client.NewRequestID())
@@ -125,15 +144,7 @@ func TestCentralPGUpdatesAllBucketsPreservesQuotaAndPayload(t *testing.T) {
 			t.Fatal("policy conversion changed payload/version", err)
 		}
 	}
-	path := s.configPath
-	if err := s.Close(); err != nil {
-		t.Fatal(err)
-	}
-	reopened, err := openTransportTestNode(Options{ConfigPath: path})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer reopened.Close()
+	reopened := restartDaemonTestNode(t, daemon).node
 	if err := reopened.validatePGProjections(); err != nil {
 		t.Fatal(err)
 	}

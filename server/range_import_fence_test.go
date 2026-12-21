@@ -16,7 +16,7 @@ import (
 
 // A real two-node transport/control setup, with only the target data device
 // wrapped so a requested persistence barrier can be held or failed precisely.
-func rangeImportFixture(t *testing.T) (*daemonTestNode, *daemonTestNode, *volume.Volume, *cleanupProbeIO, *Bucket, rangePlan) {
+func rangeImportFixture(t *testing.T, counts ...byte) (*daemonTestNode, *daemonTestNode, *volume.Volume, *cleanupProbeIO, *Bucket, rangePlan) {
 	t.Helper()
 	source, target := startAutomaticDaemonPair(t, false)
 	addReplicaDataVolume(t, source.node, "bulk-source", "hdd", 16<<20)
@@ -70,21 +70,54 @@ func rangeImportFixture(t *testing.T) (*daemonTestNode, *daemonTestNode, *volume
 		}
 		time.Sleep(time.Millisecond)
 	}
-	b, _ := createProtocolBucket(t, source.node, "bulk-fence")
+	group := volume.ID(client.NewRequestID())
+	set := func(rev uint64, n *Server) {
+		storage := storagePolicy(DefaultBucketPolicy())
+		centralPGRequest(t, source.node, group, rev, PlacementMask{Nodes: []PlacementNode{{NodeID: n.scopes.node.String(), Mode: VolumesAll}}, Storage: &storage})
+	}
+	awaitReplicaDestinations(t, source.node, 2)
+	set(0, source.node)
+	id := client.NewRequestID()
+	var e client.Encoder
+	e.U16(1)
+	e.ID(id)
+	e.Text("bulk-fence")
+	e.ID(client.ID(group))
+	e.U8(0)
+	e.U64(0)
+	e.Bool(true)
+	e.U64(0)
+	e.U32(540)
+	if _, status, msg := adminBucketMessage(t, source.node, client.BucketCreateInGroup, e.B); status != 201 {
+		t.Fatal(status, msg)
+	}
+	b, err := source.node.Bucket(volume.ID(id))
+	if err != nil {
+		t.Fatal(err)
+	}
 	actor := userPrincipal(t, source.node)
-	for i := byte(1); i <= 8; i++ {
+	count := byte(8)
+	if len(counts) > 0 {
+		count = counts[0]
+	}
+	for i := byte(1); i <= count; i++ {
 		key := volume.ObjectID{i}
 		if _, err = b.Put(context.Background(), actor, key, bytes.Repeat([]byte{i}, 32<<10), volume.Options{Accepted: true, RequestID: volume.ID(client.NewRequestID())}); err != nil {
 			t.Fatal(err)
 		}
 	}
+	set(1, target.node)
 	before, ok := source.node.routingPatch(b.ID(), volume.ObjectID{1})
 	if !ok {
-		t.Fatal("missing source map")
+		t.Fatal("missing CUR")
 	}
-	plan, err := planRangeMove(before, before.Entries[0], target.node.control.ledger.node, dst.Identity().VolumeID, uint8(volume.HDD), 2<<20)
-	if err != nil {
-		t.Fatal(err)
+	goal, ok := source.node.currentSystem.Load().next.lookup(id, client.ObjectID{1})
+	if !ok {
+		t.Fatal("missing NEXT")
+	}
+	plan, ok := source.node.scopes.diffPlacementTarget(placementTarget{description: b.Describe(), shape: placementShape{bucket: id, copies: 1}, locations: goal.Locations}, before)
+	if !ok || plan.Volume != identity.VolumeID {
+		t.Fatal("missing published transfer")
 	}
 	r := source.node.scopes
 	if err = r.reserve(plan); err != nil {
@@ -123,13 +156,40 @@ func rangeImportCrashImage(t *testing.T, probe *cleanupProbeIO) *volume.Volume {
 	return reopened
 }
 
+// Stop exactly before the first page checkpoint for crash injection.
+func (r *rangeManager) stageTestPage(ctx context.Context, p rangePlan) error {
+	v := r.sourceVolumes(p)[0]
+	h, err := v.Open(false)
+	if err != nil {
+		return err
+	}
+	rows, err := p.scanObjects(h, nil, 32)
+	h.Close()
+	if err != nil {
+		return err
+	}
+	for _, row := range rows {
+		if err = r.sendRecord(ctx, p, v, row.Key, row.Info); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *rangeManager) releaseTestPage(ctx context.Context, p rangePlan) error {
+	r.mu.Lock()
+	tx := r.txns[p.id()]
+	r.mu.Unlock()
+	return r.transferPage(ctx, p, tx, r.sourceVolumes(p)[0], nil, &keyCut{Through: p.lastKey()})
+}
+
 func TestRangeImportBulkNoSyncAndFinalReadyOutsideAdmission(t *testing.T) {
 	source, target, dst, probe, b, plan := rangeImportFixture(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	before := dst.IOStats()
 	journalBefore := target.node.scopes.journal.store.IOStats()
-	if _, _, err := source.node.scopes.sendSnapshot(ctx, plan, false); err != nil {
+	if err := source.node.scopes.stageTestPage(ctx, plan); err != nil {
 		t.Fatal(err)
 	}
 	if diff := dst.IOStats().SyncOps - before.SyncOps; diff != 0 {
@@ -161,9 +221,7 @@ func TestRangeImportBulkNoSyncAndFinalReadyOutsideAdmission(t *testing.T) {
 	if err != nil || !bytes.Equal(got, bytes.Repeat([]byte{1}, 32<<10)) {
 		t.Fatal("accepted import unavailable", err)
 	}
-	if err = source.node.scopes.fence(plan.id()); err != nil {
-		t.Fatal(err)
-	}
+
 	entered, release := make(chan struct{}), make(chan struct{})
 	defer func() {
 		select {
@@ -177,7 +235,7 @@ func TestRangeImportBulkNoSyncAndFinalReadyOutsideAdmission(t *testing.T) {
 	probe.release = release
 	probe.mu.Unlock()
 	done := make(chan error, 1)
-	go func() { _, _, err := source.node.scopes.sendSnapshot(ctx, plan, true); done <- err }()
+	go func() { err := source.node.scopes.releaseTestPage(ctx, plan); done <- err }()
 	select {
 	case <-entered:
 	case <-ctx.Done():
@@ -241,16 +299,14 @@ func TestRangeImportBulkNoSyncAndFinalReadyOutsideAdmission(t *testing.T) {
 func TestRangeImportFailedFenceCannotPublishReady(t *testing.T) {
 	source, target, dst, probe, _, plan := rangeImportFixture(t)
 	ctx := context.Background()
-	if _, _, err := source.node.scopes.sendSnapshot(ctx, plan, false); err != nil {
+	if err := source.node.scopes.stageTestPage(ctx, plan); err != nil {
 		t.Fatal(err)
 	}
-	if err := source.node.scopes.fence(plan.id()); err != nil {
-		t.Fatal(err)
-	}
+
 	probe.mu.Lock()
 	probe.fail = errors.New("injected final data fence failure")
 	probe.mu.Unlock()
-	if _, _, err := source.node.scopes.sendSnapshot(ctx, plan, true); err == nil {
+	if err := source.node.scopes.releaseTestPage(ctx, plan); err == nil {
 		t.Fatal("failed data fence acknowledged READY")
 	}
 	target.node.scopes.mu.Lock()
@@ -265,12 +321,19 @@ func TestRangeImportFailedFenceCannotPublishReady(t *testing.T) {
 	source.node.scopes.mu.Lock()
 	txn := source.node.scopes.txns[plan.id()]
 	committed := txn.decision != nil
-	fenced := txn.fenced
+	fenced := txn.sourceClosed()
 	source.node.scopes.mu.Unlock()
-	if committed || !fenced {
+	if committed || fenced {
 		t.Fatal("failed target fence changed source authority")
 	}
 }
+
+var rangeMemoBucket = func() volume.ID {
+	sum := sha256.Sum256([]byte("STQR private range transfer memos v1"))
+	var id volume.ID
+	copy(id[:], sum[:16])
+	return id
+}()
 
 func rangeMemoKey(plan [32]byte, object volume.ObjectID) volume.Key {
 	e := client.Encoder{}
@@ -283,7 +346,7 @@ func rangeMemoKey(plan [32]byte, object volume.ObjectID) volume.Key {
 func TestRangeImportProbeRejectsStaleDurableMemo(t *testing.T) {
 	source, target, dst, _, b, plan := rangeImportFixture(t)
 	ctx := context.Background()
-	if _, _, err := source.node.scopes.sendSnapshot(ctx, plan, false); err != nil {
+	if err := source.node.scopes.stageTestPage(ctx, plan); err != nil {
 		t.Fatal(err)
 	}
 	key := volume.Key{Bucket: b.ID(), Object: volume.ObjectID{1}}
@@ -296,7 +359,7 @@ func TestRangeImportProbeRejectsStaleDurableMemo(t *testing.T) {
 		h.Close()
 		t.Fatal(err)
 	}
-	sum, err := rangeObjectDigest(ctx, h, key, info)
+	want, _, err := h.Get(key)
 	if err != nil {
 		h.Close()
 		t.Fatal(err)
@@ -311,6 +374,10 @@ func TestRangeImportProbeRejectsStaleDurableMemo(t *testing.T) {
 	id := plan.id()
 	memo := client.Encoder{B: append([]byte(nil), id[:]...)}
 	encodeRangeInfo(&memo, key, info)
+	chunk := client.Encoder{}
+	chunk.U64(0)
+	chunk.Blob(want)
+	sum := sha256.Sum256(append(memo.B[32:], chunk.B...))
 	memo.U8(0)
 	memo.B = append(memo.B, sum[:]...)
 	journal, err := target.node.scopes.journal.store.Open(true)
@@ -322,16 +389,17 @@ func TestRangeImportProbeRejectsStaleDurableMemo(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e := rangeMessage(peerRangeProbe, plan.id())
-	encodeRangeInfo(&e, key, info)
-	e.B = append(e.B, sum[:]...)
-	raw, err := source.node.scopes.call(ctx, plan.Target, peerRangeProbe, e.B)
+	if err = source.node.scopes.stageTestPage(ctx, plan); err != nil {
+		t.Fatal(err)
+	}
+	h, err = dst.Open(false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	d := client.Decoder{B: raw}
-	if d.Bool() {
-		t.Fatal("stale memo accepted different target bytes with identical shape")
+	defer h.Close()
+	got, _, err := h.Get(key)
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatal("stale memo accepted different target bytes with identical shape", err)
 	}
 }
 
@@ -363,7 +431,14 @@ func checkLiveCheckpoint(t *testing.T, interrupt bool) {
 	defer stop()
 	moved := make(chan error, 1)
 	go func() {
-		_, _, err := source.node.scopes.transferSnapshot(attempt, plan, true, true)
+		r := source.node.scopes
+		r.mu.Lock()
+		tx := r.txns[plan.id()]
+		cut := &keyCut{Through: volume.ObjectID{1}}
+		tx.copying = cut
+		r.mu.Unlock()
+		v := r.sourceVolumes(plan)[0]
+		err := r.transferPage(attempt, plan, tx, v, []volume.ObjectRecord{{Key: volume.Key{Bucket: b.ID(), Object: cut.Through}}}, cut)
 		moved <- err
 	}()
 	select {
@@ -379,15 +454,35 @@ func checkLiveCheckpoint(t *testing.T, interrupt bool) {
 	if err != nil || !bytes.Equal(data, bytes.Repeat([]byte{1}, 32<<10)) {
 		t.Fatal("source read during cutover", err)
 	}
-	// The target is deliberately unable to acknowledge its checkpoint. Both
-	// same-key replacement and a second key in the same range must finish now.
+	// OLD must keep reads available and delete an unvisited key directly.
+	// Both mutations wait for the corresponding redirects before retrying on NEW.
 	opts := volume.Options{Accepted: true, RequestID: volume.ID(client.NewRequestID())}
-	if _, err = b.Put(ctx, p, id, bytes.Repeat([]byte{9}, len(data)), opts); err != nil {
-		t.Fatal(err)
-	}
+	put := make(chan error, 1)
+	replacement := bytes.Repeat([]byte{9}, len(data))
+	// Exercise the retryable admission contract with the original operation
+	// IDs. A blocked checkpoint can exceed a single key handoff deadline.
+	go func() { put <- retryQuotaCall(func() error { _, e := b.Put(ctx, p, id, replacement, opts); return e }) }()
 	other := volume.ObjectID{2}
-	if err = b.Delete(ctx, p, other, volume.Options{Accepted: true, RequestID: volume.ID(client.NewRequestID())}); err != nil {
-		t.Fatal(err)
+	del := volume.Options{Accepted: true, RequestID: volume.ID(client.NewRequestID())}
+	deleted := make(chan error, 1)
+	go func() { deleted <- retryQuotaCall(func() error { return b.Delete(ctx, p, other, del) }) }()
+	r := source.node.scopes
+	for {
+		r.mu.Lock()
+		queued := len(r.txns[plan.id()].priority)
+		r.mu.Unlock()
+		if queued == 2 {
+			break
+		}
+		select {
+		case e := <-put:
+			t.Fatal("premature PUT", e)
+		case e := <-deleted:
+			t.Fatal("premature DELETE", e)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case <-time.After(time.Millisecond):
+		}
 	}
 	if _, _, err = b.Get(ctx, p, other); !errors.Is(err, volume.ErrNotFound) {
 		t.Fatal("deleted key visible at OLD", err)
@@ -412,14 +507,25 @@ func checkLiveCheckpoint(t *testing.T, interrupt bool) {
 	if !interrupt && err != nil {
 		t.Fatal(err)
 	}
-	// Lose the final reply after destination READY. The ordinary restart
-	// path must recover this proof without replaying the copy in key order.
+	// Resume the same published plan even if the previous reply was lost.
 	if err = source.node.scopes.move(ctx, plan); err != nil {
 		t.Fatal("resume READY after foreground changes", err)
 	}
 	dst, err := target.node.Bucket(b.ID())
 	if err != nil {
 		t.Fatal(err)
+	}
+	for _, result := range []chan error{put, deleted} {
+		var redirect *objectRedirect
+		if e := <-result; !errors.As(e, &redirect) || redirect.patch.Entries[0].Locations[0].Node != plan.Target {
+			t.Fatal("missing redirect", e)
+		}
+	}
+	if _, e := dst.Put(ctx, p, id, replacement, opts); e != nil {
+		t.Fatal(e)
+	}
+	if e := dst.Delete(ctx, p, other, del); e != nil {
+		t.Fatal(e)
 	}
 	if data, _, err = dst.Get(ctx, p, id); err != nil || !bytes.Equal(data, bytes.Repeat([]byte{9}, 32<<10)) {
 		t.Fatal("late transfer overwrote PUT", err)
@@ -434,5 +540,69 @@ func checkLiveCheckpoint(t *testing.T, interrupt bool) {
 	defer h.Close()
 	if _, err = h.RecordInfo(volume.Key{Bucket: b.ID(), Object: other}); !errors.Is(err, volume.ErrNotFound) {
 		t.Fatal("destination retained deleted shadow", err)
+	}
+}
+
+// Simulate recovery of a journal written before per-key release existed.
+func (r *rangeManager) persistLegacyFence(id [32]byte) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	_, err := r.persist(rangeFenced, rangeEvent{ID: id})
+	return err
+}
+
+func restrictPlacement(t *testing.T, s *Server, group volume.ID, rev uint64, owner *Server, v *volume.Volume) {
+	t.Helper()
+	storage := storagePolicy(DefaultBucketPolicy())
+	centralPGRequest(t, s, group, rev, PlacementMask{Nodes: []PlacementNode{{NodeID: owner.scopes.node.String(), Mode: VolumesWhitelist, Volumes: []string{v.Identity().VolumeID.String()}}}, Storage: &storage})
+}
+func publishGroup(t *testing.T, s *Server, group volume.ID) {
+	t.Helper()
+	c, _, _, err := s.scopes.preparePGCatalog(time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.scopes.replacePGCatalog(c)
+	if err = s.scopes.advanceGroup(c, group.String(), true); err != nil {
+		t.Fatal(err)
+	}
+}
+func publishedMove(t *testing.T, s *Server, b *Bucket) rangePlan {
+	t.Helper()
+	before, ok := s.routingPatch(b.ID(), volume.ObjectID{})
+	if !ok {
+		t.Fatal("missing CUR")
+	}
+	goal, ok := s.currentSystem.Load().next.lookup(client.ID(b.ID()), client.ObjectID{})
+	if !ok {
+		t.Fatal("missing NEXT")
+	}
+	p, ok := s.scopes.diffPlacementTarget(placementTarget{description: b.Describe(), shape: placementShape{bucket: client.ID(b.ID()), copies: len(goal.Locations)}, locations: goal.Locations}, before)
+	if !ok {
+		t.Fatal("missing diff")
+	}
+	return p
+}
+
+func TestRangeImportLegacyFenceStillTransfersUnsealedData(t *testing.T) {
+	source, target, _, _, b, p := rangeImportFixture(t)
+	r := source.node.scopes
+	if err := r.persistLegacyFence(p.id()); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	if err := r.move(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	incoming, err := target.node.Bucket(b.ID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := byte(1); i <= 8; i++ {
+		got, _, err := incoming.Get(ctx, userPrincipal(t, source.node), volume.ObjectID{i})
+		if err != nil || !bytes.Equal(got, bytes.Repeat([]byte{i}, 32<<10)) {
+			t.Fatal("unsealed legacy transfer lost data", i, len(got), err)
+		}
 	}
 }

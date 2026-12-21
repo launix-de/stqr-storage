@@ -219,7 +219,7 @@ func TestEncryptedBucketCOWSharesPackedKey(t *testing.T) {
 
 // Run with go test ./server -run '^TestEncryptedBucketCOWIsolation$' -count=1
 func TestEncryptedBucketCOWIsolation(t *testing.T) {
-	s := testServer(t)
+	s := startDaemonTestNode(t, t.TempDir()+"/encrypted.yaml", nil, true).node
 	addTestVolume(t, s, "encrypted-isolation", "hdd", 32<<20)
 	user := bucketProtocolUser(t, s)
 	uid, _ := parseID(user.ID)

@@ -34,17 +34,13 @@ type Server struct {
 	storageWarmDone         chan struct{}
 	storageWarmDoneOnce     sync.Once
 	storageWarmError        atomic.Pointer[storageWarmFailure]
-	userQuotaBootstrap      userQuotaBootstrap
 	accountingDir           string
 
 	joinHosted       bool
 	joinRequested    atomic.Bool
 	joinSignal       chan struct{}
-	cow              cowTransfers
 	cowTopologyCache cowTopologyCache
 	durability       durabilityState
-
-	membershipJobs map[*volume.Volume]*membershipJob
 
 	objectSubscriptions    objectSubscriptionRegistry
 	recoveryVolumes        map[volume.ID]*stagedRecoveryVolume
@@ -63,7 +59,6 @@ type Server struct {
 	bucketMu               sync.RWMutex
 	bucketsByID            map[volume.ID]*Bucket
 	bucketsByName          map[string]*Bucket
-	bucketJobs             map[volume.ID]bool
 	lock                   *os.File
 	ctx                    context.Context
 	cancel                 context.CancelFunc
@@ -100,6 +95,7 @@ type Server struct {
 	userIO                 sync.Map
 	ioPriority             ioPriorities
 	cleanupMu              sync.Mutex
+	cleanupWake            chan struct{}
 	cleanupJobs            map[volume.ID]*bucketCleanupJob
 	cleanupView            *systemView
 	cleanupOrder           []volume.ID
@@ -117,23 +113,23 @@ type Server struct {
 	placementGroups        atomic.Pointer[placementGroupImage]
 	accounts               atomic.Pointer[accountsIndex]
 	control                *controlRuntime                        // initialized before accepting control RPCs
-	admissionMembers       *client.Membership                     // immutable source membership for private metadata drafts
 	metadataPreview        bool                                   // isolated metadata draft; never owns data volumes
 	draftOwnership         map[*volume.Volume]quotaOwnershipStamp // immutable proofs for borrowed draft volumes
 	draftSource            *Server                                // live authority for draft owner availability
 	controller             *clusterController
 	currentSystem          atomic.Pointer[systemView]
-	placement              atomic.Pointer[placementImage]
-	quotaNode              client.ID
-	quotaUsage             atomic.Pointer[quotaUsageImage]
-	quotaPolicies          atomic.Pointer[quotaPolicyImage]
-	quotaRanges            atomic.Pointer[quotaRangeImage]
-	quotaImports           atomic.Pointer[quotaImportImage]
-	pendingQuotas          atomic.Pointer[systemView]
-	quotaHooked            atomic.Pointer[quotaHookImage]
-	quotas                 *quotaManager
-	scopes                 *rangeManager
-	replicas               *replicaManager
+	// Routing snapshot only. Published CUR and NEXT live in currentSystem.
+	placement     atomic.Pointer[placementImage]
+	quotaNode     client.ID
+	quotaUsage    quotaUsageStore
+	quotaPolicies atomic.Pointer[quotaPolicyImage]
+	quotaRanges   atomic.Pointer[quotaRangeImage]
+	quotaImports  atomic.Pointer[quotaImportImage]
+	pendingQuotas atomic.Pointer[systemView]
+	quotaHooked   atomic.Pointer[quotaHookImage]
+	quotas        *quotaManager
+	scopes        *rangeManager
+	replicas      *replicaManager
 }
 
 func Open(opts Options) (s *Server, err error) {
@@ -156,7 +152,7 @@ func Open(opts Options) (s *Server, err error) {
 		return nil, errors.New("this node configuration is already in use")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	s = &Server{configPath: path, lock: lock, ctx: ctx, cancel: cancel, volumes: map[string]*managedVolume{}, sessions: map[string]session{}, sockets: map[*wsSession]struct{}{}, started: time.Now(), statsWake: make(chan struct{}, 1), stopRequest: make(chan struct{})}
+	s = &Server{cleanupWake: make(chan struct{}, 1), configPath: path, lock: lock, ctx: ctx, cancel: cancel, volumes: map[string]*managedVolume{}, sessions: map[string]session{}, sockets: map[*wsSession]struct{}{}, started: time.Now(), statsWake: make(chan struct{}, 1), stopRequest: make(chan struct{})}
 	defer func() {
 		if err != nil {
 			s.Close()
@@ -366,14 +362,15 @@ func Open(opts Options) (s *Server, err error) {
 		if e = s.initQuota(dataDir); e != nil {
 			return s, fmt.Errorf("initQuota: %w", e)
 		}
+		if e = s.initRanges(dataDir); e != nil {
+			return s, fmt.Errorf("initRanges: %w", e)
+		}
 		if s.storageAllAccountingReady() {
 			if e = s.controller.initialCheckpoint(); e != nil {
 				return s, fmt.Errorf("initialCheckpoint: %w", e)
 			}
 		}
-		if e = s.initRanges(dataDir); e != nil {
-			return s, fmt.Errorf("initRanges: %w", e)
-		}
+
 	}
 	if e = s.restoreQuotaProtection(); e != nil {
 		return s, fmt.Errorf("restoreQuotaProtection: %w", e)

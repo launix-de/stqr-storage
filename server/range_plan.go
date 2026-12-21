@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"reflect"
+	"slices"
 	"sort"
 
 	"github.com/launix-de/stqr-storage/client"
@@ -154,7 +155,16 @@ func (p rangePlan) validate() error {
 		if p.ReplicaAdd || p.ReplicaRemove || p.ReplicaPromote || p.ReplicaRelocate {
 			return client.ErrProtocol
 		}
-		return p.validatePGPolicyUpdate()
+		// Schema 7 can still occur in a journal written before policy-only
+		// transitions were folded into generation publication.
+		if len(p.After.Entries) != 1 || len(old.Locations) < 2 || old.Locations[0].Node != p.Source || p.Target != p.Source || old.Locations[0].Volume != (client.ID{}) && client.ID(p.Volume) != old.Locations[0].Volume {
+			return client.ErrProtocol
+		}
+		next := p.After.Entries[0]
+		if next.OwnerEpoch == 0 || next.OwnerEpoch != old.OwnerEpoch+1 || next.PolicyVersion < old.PolicyVersion || next.Start != old.Start || next.PrefixBits != old.PrefixBits || next.State != old.State || next.Runtime != old.Runtime || !slices.Equal(next.Locations, old.Locations) {
+			return client.ErrProtocol
+		}
+		return nil
 	}
 	flags := 0
 	for _, flag := range []bool{p.ReplicaAdd, p.ReplicaRemove, p.ReplicaPromote, p.ReplicaRelocate} {
@@ -243,31 +253,18 @@ func (p rangePlan) validate() error {
 	return nil
 }
 
-func (p rangePlan) movingRuntime() client.ID {
+func (p rangePlan) destinationEntry() client.RangeEntry {
 	for _, entry := range p.After.Entries {
 		if entry.Start == p.Moving.Start && entry.PrefixBits == p.Moving.PrefixBits {
-			return entry.Runtime
+			return entry
 		}
 	}
-	return client.ID{}
+	return client.RangeEntry{}
 }
 
 func (p rangePlan) ram() bool {
-	for _, entry := range p.After.Entries {
-		if entry.Start == p.Moving.Start && entry.PrefixBits == p.Moving.PrefixBits {
-			return entry.Runtime != (client.ID{}) && entry.Locations[0].Class == uint8(volume.RAM)
-		}
-	}
-	return false
-}
-
-func (p rangePlan) movingPolicyVersion() uint64 {
-	for _, entry := range p.After.Entries {
-		if entry.Start == p.Moving.Start && entry.PrefixBits == p.Moving.PrefixBits {
-			return entry.PolicyVersion
-		}
-	}
-	return 0
+	entry := p.destinationEntry()
+	return entry.Runtime != (client.ID{}) && len(entry.Locations) > 0 && entry.Locations[0].Class == uint8(volume.RAM)
 }
 
 // Split only along the selected path, retaining at most 256 sibling ranges.

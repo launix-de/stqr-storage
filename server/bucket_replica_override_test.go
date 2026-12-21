@@ -4,6 +4,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -121,6 +122,11 @@ func TestBucketReplicaOverrideLifecycle(t *testing.T) {
 	if b.Describe().DesiredPolicy != nil {
 		t.Fatal("rejected copy count published a goal")
 	}
+	third := addReplicaThirdNode(t, source)
+	addTestVolume(t, third.node, "data", "hdd", 8<<20)
+	for _, n := range []*daemonTestNode{source, target, third} {
+		awaitReplicaDestinations(t, n.node, 3)
+	}
 	storage.Redundancy = BucketRedundancy{Mode: "replication", Replicas: 3, ACK: "all"}
 	centralPGRequest(t, source.node, group, replicaPGRevision(t, source.node, group), PlacementMask{NodeSelection: "all", Storage: &storage})
 	awaitBucketCopies(t, b, 3, 2)
@@ -133,12 +139,12 @@ func TestBucketReplicaOverrideLifecycle(t *testing.T) {
 	awaitBucketCopies(t, b, 2, 2)
 	awaitBucketCopies(t, inherited, 1, 0)
 	id := b.ID()
-	awaitReplicaControlIdle(t, source, target)
+	awaitReplicaControlIdle(t, source, target, third)
 	source = restartDaemonTestNode(t, source)
-	awaitReplicaDestinations(t, source.node, 2)
+	awaitReplicaDestinations(t, source.node, 3)
 	b, _ = source.node.Bucket(id)
 	awaitBucketCopies(t, b, 2, 2)
-	awaitReplicaControlIdle(t, source, target)
+	awaitReplicaControlIdle(t, source, target, third)
 	if status := requestBucketCopies(t, source.node, b, 0); status != 202 {
 		t.Fatal(status)
 	}
@@ -216,6 +222,23 @@ func TestBucketReplicaOverrideRejectsInsufficientSpace(t *testing.T) {
 	}
 	if status := requestBucketCopies(t, source.node, b, 2); status < 400 {
 		t.Fatal("accepted a replica that does not fit", status)
+	}
+	storage.Redundancy = BucketRedundancy{Mode: "replication", Replicas: 2, ACK: "all"}
+	raw, err := json.Marshal(PlacementMask{NodeSelection: "all", Storage: &storage})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := client.Encoder{}
+	e.U16(2)
+	e.ID(client.ID(group))
+	e.U64(1)
+	e.Text("capacity")
+	e.Blob(raw)
+	if _, status, _ := adminBucketMessage(t, source.node, placementGroupSet, e.B); status != 409 {
+		t.Fatal("infeasible PG", status)
+	}
+	if _, ok := source.node.placementGroups.Load().mask(group.String(), 2); ok {
+		t.Fatal("published insufficient capacity")
 	}
 	if b.Describe().DesiredPolicy != nil {
 		t.Fatal("capacity rejection published a goal")
@@ -501,8 +524,16 @@ func TestBucketReplicaOverrideCOWRetainsSharedData(t *testing.T) {
 		t.Fatal(status)
 	}
 	awaitBucketCopies(t, child, 2, 2)
-	if len(child.Describe().ClonePeers) != 0 {
-		t.Fatal("replica increase confirmed before inherited data materialized")
+	if len(child.Describe().ClonePeers) != 1 || materialized() {
+		t.Fatal("replica increase detached or copied inherited data")
+	}
+	for _, n := range []*daemonTestNode{source, target} {
+		p, _ := n.node.placement.Load().lookup(client.ID(parent.ID()), client.ObjectID{1})
+		c, _ := n.node.placement.Load().lookup(client.ID(child.ID()), client.ObjectID{1})
+		if len(c.Locations) != 2 || !sameStorageCopies(p.Locations, c.Locations) {
+			t.Fatal("split clone placement", p, c)
+		}
+
 	}
 	storage.Redundancy = BucketRedundancy{Mode: "replication", Replicas: 2, ACK: "all"}
 	centralPGRequest(t, source.node, group, replicaPGRevision(t, source.node, group), PlacementMask{NodeSelection: "all", Storage: &storage})

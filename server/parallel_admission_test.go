@@ -47,7 +47,10 @@ func parallelOpts() volume.Options {
 func parallelAdmissionFixture(t *testing.T, same bool, accounting string, limit uint64, smallB ...bool) (*Server, *Bucket, *Bucket, *volume.Volume, *volume.Volume) {
 	t.Helper()
 	n := startDaemonTestNode(t, filepath.Join(t.TempDir(), "node.yaml"), nil, false)
-	s := n.node
+	return parallelAdmissionOn(t, n.node, same, accounting, limit, smallB...)
+}
+func parallelAdmissionOn(t *testing.T, s *Server, same bool, accounting string, limit uint64, smallB ...bool) (*Server, *Bucket, *Bucket, *volume.Volume, *volume.Volume) {
+	t.Helper()
 	va := addReplicaDataVolume(t, s, "parallel-a", "hdd", 16<<20)
 	secondSize := int64(16 << 20)
 	if len(smallB) > 0 && smallB[0] {
@@ -846,8 +849,12 @@ func TestParallelAmbiguousPhysicalPlanRemainsConservativeUntilExactObserver(t *t
 }
 
 func TestParallelAdmissionUnpinnedCohortUsesScopedPublication(t *testing.T) {
-	s, b, _, _, _ := parallelAdmissionFixture(t, true, "logical", 16<<30)
+	s, b, _, va, vb := parallelAdmissionFixture(t, true, "logical", 16<<30)
 	p := quotaPrincipal(t, s)
+	used, err := b.logicalUsage()
+	if err != nil || used != 8 {
+		t.Fatal("fixture usage", used, err)
+	}
 	s.opMu.Lock()
 	patches := append([]client.MapPatch{}, s.currentSystem.Load().patches...)
 	for i := range patches {
@@ -862,6 +869,12 @@ func TestParallelAdmissionUnpinnedCohortUsesScopedPublication(t *testing.T) {
 	}
 	image, err := buildPlacement(patches)
 	if err == nil {
+		view := *s.currentSystem.Load()
+		view.placement, view.patches = image, patches
+		entry, _ := image.lookup(client.ID(b.ID()), client.ObjectID{})
+		write := client.ID(va.Identity().VolumeID)
+		view.manifest.VolumeRecoveries = []volumeRecoveryOrigin{{Complete: true, Target: s.scopes.node, Before: client.MapPatch{Bucket: client.ID(b.ID())}, After: entry, Volumes: []client.ID{write, client.ID(vb.Identity().VolumeID)}, WriteVolume: &write}}
+		s.currentSystem.Store(&view)
 		s.placement.Store(image)
 		s.dirtyVolumeAuthority()
 	}
@@ -884,6 +897,19 @@ func TestParallelAdmissionUnpinnedCohortUsesScopedPublication(t *testing.T) {
 	s.opMu.Lock()
 	err = s.refreshQuotaProtectionLocked()
 	s.opMu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Install the authoritative pre-transition count just as recovery does.
+	// Normal admission must never discover the cohort by a cold scan.
+	scope, err := b.currentLogicalUsageScope()
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.usage.mu.Lock()
+	placement, revision := b.usageStamp()
+	_, err = b.publishLogicalUsageObservationLocked(logicalUsageObservation{placement, revision, scope, b.usage.changeSerial, b.logicalCensusTopology()}, used)
+	b.usage.mu.Unlock()
 	if err != nil {
 		t.Fatal(err)
 	}

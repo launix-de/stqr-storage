@@ -12,57 +12,51 @@ import (
 	"github.com/launix-de/stqr-storage/volume"
 )
 
-func TestPlacementTargetMapRetainsLargestExistingCohortCopy(t *testing.T) {
-	node := startDaemonTestNode(t, filepath.Join(t.TempDir(), "node.yaml"), nil, false)
-	s := node.node
-	hdd := addReplicaDataVolume(t, s, "hdd", "hdd", 8<<20)
+func TestPlacementTargetMapRetainsEligibleVolume(t *testing.T) {
+	s := startDaemonTestNode(t, filepath.Join(t.TempDir(), "node.yaml"), nil, false).node
 	retained := addReplicaDataVolume(t, s, "retained", "ssd", 8<<20)
-	bucket, _ := createProtocolBucket(t, s, "cohort-minimum-copy")
-	small, large := volume.ObjectID{1}, volume.ObjectID{2}
-	for _, record := range []struct {
-		store  *volume.Volume
-		object volume.ObjectID
-		size   int
-	}{{hdd, small, 16 << 10}, {retained, large, 512 << 10}} {
-		h, err := record.store.Open(true)
-		if err != nil {
-			t.Fatal(err)
-		}
-		_, err = h.Put(volume.Key{Bucket: bucket.ID(), Object: record.object}, bytes.Repeat([]byte{'x'}, record.size), volume.Options{RequestID: volume.ID(client.NewRequestID())})
-		h.Close()
-		if err != nil {
-			t.Fatal(err)
-		}
+	b, _ := createProtocolBucket(t, s, "minimum-copy")
+	ctx := context.Background()
+	key := volume.ObjectID{2}
+	payload := bytes.Repeat([]byte{'x'}, 512<<10)
+	if _, err := b.Put(ctx, userPrincipal(t, s), key, payload, parallelOpts()); err != nil {
+		t.Fatal(err)
 	}
-	// A larger empty destination must not win over retaining the majority of
-	// an unpinned cohort's payload on an already suitable SSD.
 	addReplicaDataVolume(t, s, "empty", "ssd", 32<<20)
 	storage := storagePolicy(DefaultBucketPolicy())
 	storage.StorageStrategy = "ssd"
 	centralPGRequest(t, s, defaultPlacementGroup, 1, PlacementMask{NodeSelection: "all", Storage: &storage})
-	m := s.scopes.buildPlacementTargets(defaultPlacementGroup.String(), s.bucketSnapshots())
-	p, ok := s.scopes.nextPlacementTarget(m)
-	if !ok || p.Volume != retained.Identity().VolumeID {
-		t.Fatal("copied existing SSD data to the empty volume", p)
+	publishGroup(t, s, defaultPlacementGroup)
+	if p, ok := s.scopes.fixturePlacementStep(b.Describe()); ok {
+		t.Fatal("unnecessary copy", p)
 	}
-	if p.Physical >= 128<<10 {
-		t.Fatal("budget includes payload already retained at the destination", p.Physical)
+	row, ok := s.placement.Load().lookup(client.ID(b.ID()), client.ObjectID(key))
+	if !ok || row.Locations[0].Volume != client.ID(retained.Identity().VolumeID) {
+		t.Fatal("changed volume", row)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	if err := s.scopes.move(ctx, p); err != nil {
+	if got, _, err := b.Get(ctx, userPrincipal(t, s), key); err != nil || !bytes.Equal(got, payload) {
+		t.Fatal("payload", err)
+	}
+}
+
+func replicaPlacementNodes(t *testing.T, first, second *Server, b *Bucket) (*Server, *Server, *Bucket) {
+	t.Helper()
+	coord := first
+	if second.scopes.node.String() < first.scopes.node.String() {
+		coord = second
+	}
+	row, ok := first.placement.Load().lookup(client.ID(b.ID()), client.ObjectID{})
+	if !ok {
+		t.Fatal("missing placement")
+	}
+	if row.Locations[0].Node == second.scopes.node {
+		first = second
+	}
+	local, err := first.Bucket(b.ID())
+	if err != nil {
 		t.Fatal(err)
 	}
-	for _, object := range []volume.ObjectID{small, large} {
-		data, _, err := bucket.Get(ctx, userPrincipal(t, s), object)
-		want := 16 << 10
-		if object == large {
-			want = 512 << 10
-		}
-		if err != nil || len(data) != want {
-			t.Fatal("cohort data after consolidation", object, len(data), err)
-		}
-	}
+	return coord, first, local
 }
 
 func TestPlacementTargetMapRelievesReplicaVolumePressure(t *testing.T) {
@@ -78,6 +72,7 @@ func TestPlacementTargetMapRelievesReplicaVolumePressure(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	actor := userPrincipal(t, source.node)
+	coord, primary, bucket := replicaPlacementNodes(t, source.node, target.node, bucket)
 	object := volume.ObjectID{4}
 	opt := volume.Options{RequestID: volume.ID(client.NewRequestID())}
 	original := retryReplicaMutation(t, ctx, func() (volume.Result, error) { return bucket.Append(ctx, actor, object, []byte("once"), opt) })
@@ -103,12 +98,13 @@ func TestPlacementTargetMapRelievesReplicaVolumePressure(t *testing.T) {
 		}
 	}
 	fresh := addReplicaDataVolume(t, source.node, "fresh", "hdd", 32<<20)
-	m := source.node.scopes.buildPlacementTargets(group.String(), source.node.bucketSnapshots())
-	p, ok := source.node.scopes.nextPlacementTarget(m)
+	awaitReplicaDestinations(t, coord, 3)
+	publishGroup(t, coord, group)
+	p, ok := primary.scopes.fixturePlacementStep(bucket.Describe())
 	if !ok || !p.ReplicaRelocate || p.Target != source.node.scopes.node || p.Volume != fresh.Identity().VolumeID {
 		t.Fatal("pressure did not relocate only the constrained copy", p)
 	}
-	if err := source.node.scopes.move(ctx, p); err != nil {
+	if err := primary.scopes.move(ctx, p); err != nil {
 		t.Fatal(err)
 	}
 	entry, _ := source.node.placement.Load().lookup(client.ID(bucket.ID()), client.ObjectID(object))
@@ -121,7 +117,7 @@ func TestPlacementTargetMapRelievesReplicaVolumePressure(t *testing.T) {
 	if !found {
 		t.Fatal("moved valid follower unnecessarily", entry)
 	}
-	if _, ok := source.node.scopes.nextPlacementTarget(m); ok {
+	if _, ok := primary.scopes.fixturePlacementStep(bucket.Describe()); ok {
 		t.Fatal("extra move after solving pressure placement")
 	}
 	if result, err := bucket.Append(ctx, actor, object, []byte("once"), opt); err != nil || result != original {
@@ -141,6 +137,7 @@ func TestPlacementTargetMapExecutesStorageClassDiff(t *testing.T) {
 	centralPGRequest(t, source.node, group, 0, PlacementMask{NodeSelection: "list", Storage: &storage, Nodes: []PlacementNode{whitelistReplicaMask(source.node, a), whitelistReplicaMask(target.node, b)}})
 	bucket := replicaTestBucket(t, source.node, group, "solver-class-diff")
 	actor := userPrincipal(t, source.node)
+	coord, primary, bucket := replicaPlacementNodes(t, source.node, target.node, bucket)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	object := volume.ObjectID{4}
@@ -151,26 +148,19 @@ func TestPlacementTargetMapExecutesStorageClassDiff(t *testing.T) {
 	// The plan is solved once. Executing the second difference must not
 	// reconstruct or rescore the first range after its first copy has moved.
 	// A busy optional transfer and node rest must never delay class/replica repair.
-	source.node.scopes.balanceBusy = true
-	source.node.scopes.balanceRestUntil = time.Now().Add(time.Hour)
-	m := source.node.scopes.buildPlacementTargets(group.String(), source.node.bucketSnapshots())
-	if m == nil || m.pending != 0 || len(m.targets) != 1 {
-		t.Fatalf("target map %+v", m)
-	}
+	coord.scopes.balanceActive = 1
+	coord.scopes.balanceRestUntil = time.Now().Add(time.Hour)
 	moved := make(map[client.ID]bool)
 	for i := 0; i < 2; i++ {
-		p, ok := source.node.scopes.nextPlacementTarget(m)
+		p, ok := primary.scopes.fixturePlacementStep(bucket.Describe())
 		if !ok || !p.ReplicaRelocate {
 			t.Fatal("missing required class move", i, p)
-		}
-		if m.optional {
-			t.Fatal("required class repair entered optional admission")
 		}
 		if moved[client.ID(p.Volume)] {
 			t.Fatal("copied the same target twice")
 		}
 		moved[client.ID(p.Volume)] = true
-		if err := source.node.scopes.move(ctx, p); err != nil {
+		if err := primary.scopes.move(ctx, p); err != nil {
 			t.Fatal(err)
 		}
 		data, _, err := bucket.Get(ctx, actor, object)
@@ -181,7 +171,7 @@ func TestPlacementTargetMapExecutesStorageClassDiff(t *testing.T) {
 	if !moved[client.ID(x.Identity().VolumeID)] || !moved[client.ID(y.Identity().VolumeID)] {
 		t.Fatal("mask not enforced", moved)
 	}
-	if p, ok := source.node.scopes.nextPlacementTarget(m); ok {
+	if p, ok := primary.scopes.fixturePlacementStep(bucket.Describe()); ok {
 		t.Fatal("extra payload move after satisfying target", p)
 	}
 	// Placement is complete, but its quota/policy checkpoint may still reject
@@ -200,6 +190,22 @@ func TestPlacementTargetMapExecutesStorageClassDiff(t *testing.T) {
 		data, _, err := copy.Get(ctx, actor, object)
 		if err != nil || string(data) != "once" {
 			t.Fatal("replica content", string(data), err)
+		}
+	}
+}
+
+func TestPolicyVersionDoesNotMoveIdenticalOwners(t *testing.T) {
+	goal := DefaultBucketPolicy()
+	goal.Version++
+	for _, n := range []int{1, 2} {
+		locs := []client.Location{{Node: client.ID{1}, Volume: client.ID{2}}, {Node: client.ID{3}, Volume: client.ID{4}, Role: 1}}[:n]
+		entry := client.RangeEntry{Locations: locs, OwnerEpoch: 5, PolicyVersion: goal.Version - 1}
+		target := placementTarget{description: BucketDescription{DesiredPolicy: &goal}, locations: locs}
+		if !placementTargetSatisfied(target, entry) {
+			t.Fatalf("version generated a %d-owner move", n)
+		}
+		if _, ok := (&rangeManager{}).diffPlacementTarget(target, client.MapPatch{Entries: []client.RangeEntry{entry}}); ok {
+			t.Fatal("synthetic transfer")
 		}
 	}
 }

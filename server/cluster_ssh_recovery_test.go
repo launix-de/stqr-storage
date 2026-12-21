@@ -61,7 +61,7 @@ func runSSHRecoveryFence(t *testing.T, f sshRecoveryFixture) {
 	if _, err := r.call(ctx, plan.Target, peerRangeReserve, mustRangeWire(plan)); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := r.sendSnapshot(ctx, plan, false); err != nil {
+	if err := r.stageTestPage(ctx, plan); err != nil {
 		t.Fatal(err)
 	}
 	retryID := client.NewRequestID()
@@ -71,7 +71,7 @@ func runSSHRecoveryFence(t *testing.T, f sshRecoveryFixture) {
 	}
 	payload = append(payload, []byte("acknowledged after bulk")...)
 	c.Close()
-	if err := r.fence(plan.id()); err != nil {
+	if err := r.persistLegacyFence(plan.id()); err != nil {
 		t.Fatal(err)
 	}
 	epoch := s.currentSystem.Load().manifest.Membership.Epoch

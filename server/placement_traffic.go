@@ -6,15 +6,6 @@ import (
 	"time"
 )
 
-func (r *rangeManager) placementBackground(destinations []rangeDestination) ([]float64, []float64, []float64) {
-	read, write, growth, _ := r.placementBackgroundForecastKnown(destinations)
-	return read, write, growth
-}
-func (r *rangeManager) placementBackgroundKnown(destinations []rangeDestination) ([]float64, []float64, bool) {
-	read, write, _, known := r.placementBackgroundForecastKnown(destinations)
-	return read, write, known
-}
-
 // Unknown is not idle. Missing measurements never delay mandatory repair.
 func (r *rangeManager) placementBackgroundForecastKnown(destinations []rangeDestination) ([]float64, []float64, []float64, bool) {
 	read, write, growth := make([]float64, len(destinations)), make([]float64, len(destinations)), make([]float64, len(destinations))

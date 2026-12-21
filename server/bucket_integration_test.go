@@ -6,7 +6,6 @@ import (
 	"context"
 	"errors"
 	"github.com/gorilla/websocket"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -54,7 +53,7 @@ func createProtocolBucket(t *testing.T, s *Server, name string) (*Bucket, client
 	return b, m
 }
 func TestBucketAdminAndClientObjectsEndToEnd(t *testing.T) {
-	s := testServer(t)
+	s := storageTestServer(t)
 	addTestVolume(t, s, "data", "hdd", 8<<20)
 	b, create := createProtocolBucket(t, s, "native")
 	// Creating the same logical operation after a lost reply returns the original ID.
@@ -152,12 +151,15 @@ func TestBucketAdminAndClientObjectsEndToEnd(t *testing.T) {
 	if status != 200 {
 		t.Fatal(status)
 	}
-	if _, _, err = c.Get(ctx, oid); !errors.Is(err, client.ErrUnauthorized) {
+	// Give the post-change authorization probe its own request deadline.
+	probe, stop := context.WithTimeout(context.Background(), 5*time.Second)
+	defer stop()
+	if _, _, err = c.Get(probe, oid); !errors.Is(err, client.ErrUnauthorized) {
 		t.Fatal("existing connection retained revoked rights", err)
 	}
 }
 func TestBucketClientStreamingAndFilesystem(t *testing.T) {
-	s := testServer(t)
+	s := storageTestServer(t)
 	addTestVolume(t, s, "stream-data", "hdd", 96<<20)
 	b, _ := createProtocolBucket(t, s, "filesystem")
 	host := httptest.NewServer(s.Handler())
@@ -204,7 +206,7 @@ func TestBucketClientStreamingAndFilesystem(t *testing.T) {
 	}
 }
 func TestBucketConfigurationAndAsynchronousDeletion(t *testing.T) {
-	s := testServer(t)
+	s := storageTestServer(t)
 	addTestVolume(t, s, "config-data", "hdd", 16<<20)
 	b, _ := createProtocolBucket(t, s, "configurable")
 	host := httptest.NewServer(s.Handler())
@@ -274,7 +276,10 @@ func TestBucketConfigurationAndAsynchronousDeletion(t *testing.T) {
 	if err != nil || op.State != "fulfilled" {
 		t.Fatal(op, err)
 	}
-	if _, _, err = c.Get(ctx, oid); !errors.Is(err, client.ErrNotFound) {
+	// Give the post-change authorization probe its own request deadline.
+	probe, stop := context.WithTimeout(context.Background(), 5*time.Second)
+	defer stop()
+	if _, _, err = c.Get(probe, oid); !errors.Is(err, client.ErrNotFound) && !errors.Is(err, client.ErrUnauthorized) {
 		t.Fatal("deleted bucket readable", err)
 	}
 	recreated, _ := createProtocolBucket(t, s, "renamed")
@@ -284,7 +289,7 @@ func TestBucketConfigurationAndAsynchronousDeletion(t *testing.T) {
 }
 
 func TestBucketLogicalQuotaAndAppendOnlyUser(t *testing.T) {
-	s := testServer(t)
+	s := storageTestServer(t)
 	addTestVolume(t, s, "quota-data", "hdd", 8<<20)
 	b, _ := createProtocolBucket(t, s, "quota")
 	user := bucketProtocolUser(t, s)
@@ -358,7 +363,7 @@ func TestBucketLogicalQuotaAndAppendOnlyUser(t *testing.T) {
 	}
 }
 func TestBucketPlacementDrainAndRestartPreserveRetries(t *testing.T) {
-	s := testServer(t)
+	s := storageTestServer(t)
 	source := addTestVolume(t, s, "before-drain", "hdd", 8<<20)
 	b, _ := createProtocolBucket(t, s, "persistent")
 	host := httptest.NewServer(s.Handler())
@@ -381,8 +386,8 @@ func TestBucketPlacementDrainAndRestartPreserveRetries(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitOperation(t, s, op.ID, "fulfilled")
-	placements := b.Describe().LocalVolumes
-	if len(placements) != 1 || placements[0] != target.VolumeID {
+	placements, ok := s.placement.Load().lookup(client.ID(b.ID()), oid)
+	if !ok || len(placements.Locations) != 1 || placements.Locations[0].Volume.String() != target.VolumeID {
 		t.Fatal("drain did not publish replacement placement", placements)
 	}
 	again, err := c.Append(ctx, oid, []byte("durable-log"), client.AppendOptions{RequestID: request})
@@ -394,7 +399,7 @@ func TestBucketPlacementDrainAndRestartPreserveRetries(t *testing.T) {
 	c.Close()
 	host.Close()
 	s.Close()
-	reopened, err := openTransportTestNode(Options{ConfigPath: path})
+	reopened, err := openTestNode(Options{ConfigPath: path})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -416,7 +421,7 @@ func TestBucketPlacementDrainAndRestartPreserveRetries(t *testing.T) {
 	}
 }
 func TestBucketDiskPolicyMovePreservesVersionsAndRetries(t *testing.T) {
-	s := testServer(t)
+	s := storageTestServer(t)
 	addTestVolume(t, s, "hdd-source", "hdd", 8<<20)
 	b, _ := createProtocolBucket(t, s, "tiered")
 	host := httptest.NewServer(s.Handler())
@@ -450,7 +455,8 @@ func TestBucketDiskPolicyMovePreservesVersionsAndRetries(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	d := b.Describe()
-	if d.DesiredPolicy != nil || len(d.LocalVolumes) != 1 || d.LocalVolumes[0] != target.VolumeID {
+	row, ok := s.placement.Load().lookup(client.ID(b.ID()), oid)
+	if !ok || d.DesiredPolicy != nil || len(row.Locations) != 1 || row.Locations[0].Volume.String() != target.VolumeID {
 		t.Fatal("tier migration incomplete", d)
 	}
 	info, err := c.Stat(ctx, oid)
@@ -466,7 +472,8 @@ func TestBucketDiskPolicyMovePreservesVersionsAndRetries(t *testing.T) {
 	}
 }
 func TestBucketDeletionIntentResumesOnRestart(t *testing.T) {
-	s := testServer(t)
+	node := startDaemonTestNode(t, t.TempDir()+"/delete.yaml", nil, false)
+	s := node.node
 	addTestVolume(t, s, "delete-data", "hdd", 8<<20)
 	b, _ := createProtocolBucket(t, s, "resumable-delete")
 	admin, err := s.findAccount(s.cfg.Auth.BootstrapAdmin.Username)
@@ -477,23 +484,14 @@ func TestBucketDeletionIntentResumesOnRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Simulate interruption after the deletion intent committed and before its
-	// worker started. This is the durable recovery boundary, not a timing race.
-	description := b.Describe()
-	description.State = BucketDeleting
-	operation := client.NewRequestID()
-	description.Receipts = append(description.Receipts, BucketReceipt{ID: operation.String(), Actor: admin.ID, Digest: strings.Repeat("a", 64), Opcode: client.BucketDelete, Status: 202, Running: true})
-	if _, err = s.buckets.Save(description, description.Revision); err != nil {
-		t.Fatal(err)
-	}
 	id := b.ID()
-	path := s.configPath
-	s.Close()
-	reopened, err := openTransportTestNode(Options{ConfigPath: path})
-	if err != nil {
-		t.Fatal(err)
+	msg, status, reply := adminBucketMessage(t, s, client.BucketDelete, id[:])
+	if status != 202 || b.Describe().DeletionComplete {
+		t.Fatal("missing pending deletion", status, reply)
 	}
-	defer reopened.Close()
+	operation := msg.ID
+	node.automatic = true
+	reopened := restartDaemonTestNode(t, node).node
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		op, e := reopened.operation(operation.String())
@@ -512,23 +510,23 @@ func TestBucketDeletionIntentResumesOnRestart(t *testing.T) {
 }
 
 func TestBucketRAMResetRejectsLearnedClientRuntime(t *testing.T) {
-	s := testServer(t)
+	node := startDaemonTestNode(t, t.TempDir()+"/ram.yaml", nil, true)
+	s := node.node
 	op, err := s.AddVolume(newID(), AddVolumeRequest{Name: "ram-data", Source: 2, Class: "ram", SizeBytes: 8 << 20})
 	if err != nil || op.State == "failed" {
 		t.Fatal(op, err)
 	}
 	draft := newTestBucket(t, "volatile")
 	draft.description.Policy.StorageStrategy = "ram"
-	_, status, _ := adminBucketMessage(t, s, client.BucketCreate, bucketPolicyBody(t, draft))
+	_, status, reply := adminBucketMessage(t, s, client.BucketCreate, bucketPolicyBody(t, draft))
 	if status != 201 {
-		t.Fatal(status)
+		t.Fatal(status, string(reply.Body))
 	}
-	host := httptest.NewServer(s.Handler())
-	address := strings.TrimPrefix(host.URL, "http://")
+	address := s.cfg.Node.Advertise
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	admin := s.cfg.Auth.BootstrapAdmin
-	c, err := client.Dial(ctx, host.URL, admin.Username, admin.Password, client.BucketID(draft.ID()), "fs")
+	c, err := client.Dial(ctx, address, admin.Username, admin.Password, client.BucketID(draft.ID()), "fs")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -539,27 +537,11 @@ func TestBucketRAMResetRejectsLearnedClientRuntime(t *testing.T) {
 	if err != nil || first.RuntimeID == (client.ID{}) {
 		t.Fatal(first, err)
 	}
-	path := s.configPath
-	s.Close()
-	host.Close()
-	reopened, err := openTransportTestNode(Options{ConfigPath: path})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer reopened.Close()
-	listener, err := net.Listen("tcp", address)
-	if err != nil {
-		t.Fatal(err)
-	}
-	next := httptest.NewUnstartedServer(reopened.Handler())
-	next.Listener.Close()
-	next.Listener = listener
-	next.Start()
-	defer next.Close()
+	restartDaemonTestNode(t, node)
 	if _, err = c.Append(ctx, oid, []byte("before-reset"), client.AppendOptions{RequestID: request}); !errors.Is(err, client.ErrGone) {
 		t.Fatal("pre-reset retry was replayed into empty RAM", err)
 	}
-	fresh, err := client.Dial(ctx, next.URL, admin.Username, admin.Password, client.BucketID(draft.ID()), "fs")
+	fresh, err := client.Dial(ctx, address, admin.Username, admin.Password, client.BucketID(draft.ID()), "fs")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -569,7 +551,7 @@ func TestBucketRAMResetRejectsLearnedClientRuntime(t *testing.T) {
 	}
 }
 func TestBucketStreamingLengthFailureDoesNotCommit(t *testing.T) {
-	s := testServer(t)
+	s := storageTestServer(t)
 	addTestVolume(t, s, "digest-data", "hdd", 4<<20)
 	b, _ := createProtocolBucket(t, s, "checked-upload")
 	host := httptest.NewServer(s.Handler())

@@ -16,7 +16,7 @@ const (
 	PageSize        = 4096
 	BlockSize       = 1 << 20
 	MinVolumeSize   = 256 << 10
-	FormatVersion   = 7
+	FormatVersion   = 8
 	pageHeaderSize  = 64
 	pagePayload     = PageSize - pageHeaderSize
 	superblockBytes = 2 * PageSize
@@ -95,8 +95,9 @@ type OpenOptions struct {
 }
 
 type Info struct {
-	Length  uint64
-	Deleted bool
+	Generation uint64 `json:",omitempty"` // Namespace generation of the last logical mutation.
+	Length     uint64
+	Deleted    bool
 }
 type Result struct {
 	Info   Info
@@ -106,6 +107,7 @@ type Result struct {
 // Options controls preconditions and retry identity. A zero RequestID disables
 // deduplication for a local operation; servers must supply nonzero IDs for retries.
 type Options struct {
+	Generation uint64 `json:",omitempty"` // Assigned by the owner, preserved by replicas.
 	// AdmissionTag is transient caller identity for RAM quota tickets, never persisted.
 	AdmissionTag uint64 `json:"-"`
 	// PayloadAllowance is a trusted, RAM-only admission callback. It runs under

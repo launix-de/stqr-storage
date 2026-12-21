@@ -72,6 +72,7 @@ func (r *rangeManager) preparePGCatalog(now time.Time) (*pgRebuildCatalog, map[c
 		}
 	}()
 	// All owned maps/slices and borrow-release closures are paid before make.
+	view := s.currentSystem.Load()
 	descriptions, releaseDescriptions, err := s.metadataBucketSnapshots(ctx)
 	if err != nil {
 		return nil, nil, nil, err
@@ -84,6 +85,9 @@ func (r *rangeManager) preparePGCatalog(now time.Time) (*pgRebuildCatalog, map[c
 		return nil, nil, nil, err
 	}
 	catalog := &pgRebuildCatalog{groups: make(map[string][]BucketDescription), captured: now, seen: make(map[client.ID]time.Time, peers+1), snapshots: make([]client.StatsSnapshot, 0, peers+1)}
+	if view != nil {
+		catalog.sequence = view.manifest.Sequence
+	}
 	retained = make([]func(), 0, peers)
 	for _, p := range s.peerStats {
 		if p.online && p.snapshot != nil && p.snapshot.BootID == p.connection.Boot && p.connection.Capabilities&client.CapabilityRangeHandoff != 0 {
@@ -93,7 +97,7 @@ func (r *rangeManager) preparePGCatalog(now time.Time) (*pgRebuildCatalog, map[c
 		}
 	}
 	s.peerStatsMu.RUnlock()
-	local, err := s.collectStatsMetadata(ctx, client.StatsFilter{IncludeRanges: true})
+	local, err := s.collectStatsMetadata(ctx, client.StatsFilter{})
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -102,7 +106,7 @@ func (r *rangeManager) preparePGCatalog(now time.Time) (*pgRebuildCatalog, map[c
 	catalog.groups[""] = nil
 	policyPools := make(map[capacityPolicyPool]bool)
 	for _, d := range descriptions {
-		if d.ID == systemBucket.String() || d.DeletionComplete || d.State == BucketDeleting {
+		if d.ID == systemBucket.String() || d.DeletionComplete {
 			continue
 		}
 		group := d.Policy.PlacementGroup

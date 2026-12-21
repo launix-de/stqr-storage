@@ -31,9 +31,9 @@ func (p interruptedCancellationPrepare) Prepare(ctx context.Context, node client
 func checkRecoveryCancelledSourceFence(t *testing.T, interrupt bool) {
 	source, target := startAutomaticDaemonPair(t, false)
 	old := addTestVolume(t, source.node, "source", "hdd", 4<<20)
-	destination := addTestVolume(t, target.node, "target", "hdd", 4<<20)
 	path := source.node.volumes[old.VolumeID].config.Path
 	bucket, _ := createProtocolBucket(t, source.node, "cancelled-migration-recovery")
+	destination := addTestVolume(t, target.node, "target", "hdd", 4<<20)
 	admin := source.node.cfg.Auth.BootstrapAdmin
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 	defer cancel()
@@ -57,13 +57,11 @@ func checkRecoveryCancelledSourceFence(t *testing.T, interrupt bool) {
 		t.Fatal(err)
 	}
 	r := source.node.scopes
-	if err := r.reserve(plan); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := r.call(ctx, plan.Target, peerRangeReserve, mustRangeWire(plan)); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := r.sendSnapshot(ctx, plan, false); err != nil {
+	// Model an interrupted historical transfer with an older, unsealed shadow.
+	v := r.sourceVolumes(plan)[0]
+	key := volume.Key{Bucket: bucket.ID(), Object: volume.ObjectID(object)}
+	pin, err := v.PinRead(key, 0, ^uint64(0), nil)
+	if err != nil {
 		t.Fatal(err)
 	}
 	request := client.NewRequestID()
@@ -73,7 +71,20 @@ func checkRecoveryCancelledSourceFence(t *testing.T, interrupt bool) {
 	}
 	payload = append(payload, []byte("last acknowledged tail")...)
 	c.Close()
-	if err := r.fence(plan.id()); err != nil {
+
+	splitNext(t, plan, source, target)
+	if err := r.reserve(plan); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.call(ctx, plan.Target, peerRangeReserve, mustRangeWire(plan)); err != nil {
+		t.Fatal(err)
+	}
+	err = r.sendPinnedRecord(ctx, plan, v, key, pin.Info(), pin)
+	pin.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.persistLegacyFence(plan.id()); err != nil {
 		t.Fatal(err)
 	}
 	if interrupt {
@@ -172,7 +183,7 @@ func checkRecoveryCancelledSourceFence(t *testing.T, interrupt bool) {
 	}
 	h.Close()
 	for i := 0; i < 6; i++ {
-		if err := target.node.scopes.collectAbortedImports(); err != nil {
+		if err := target.node.scopes.collectAbortedImport(nil); err != nil {
 			t.Fatal("cancelled shadow cleanup", err)
 		}
 	}

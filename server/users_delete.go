@@ -36,9 +36,6 @@ func (s *Server) deleteExclusiveUserBuckets(user string) error {
 	if err := s.buckets.saveBatch(changes); err != nil {
 		return err
 	}
-	for _, d := range changes {
-		s.startBucketCleanup(newVolumeID(d.ID))
-	}
 	return nil
 }
 

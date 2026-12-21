@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"math"
 	"math/bits"
+	"slices"
 	"sort"
 
 	"github.com/launix-de/stqr-storage/client"
@@ -16,9 +17,7 @@ import (
 type placementDemand struct {
 	Bucket client.ID
 	Copies int
-	// MinimumCopies permits a partial generation; zero requires the full target.
-	MinimumCopies int
-	Bytes         uint64
+	Bytes  uint64
 }
 type placementResource struct {
 	Node           client.ID
@@ -26,11 +25,14 @@ type placementResource struct {
 	Reserved       map[client.ID]uint64 // protected, unused backing of each bucket
 }
 type placementOption struct {
-	Range, Volume  int
-	Allocate, Move uint64 // staying costs zero payload movement
-	Quota          uint64 // final additional bucket charge; replacement staging is not growth
-	Existing       bool   // prefer retaining a copy when payload movement ties
-	Current        bool   // preserve the exact existing map, including unpinned cohorts
+	PrimaryLoad     float64 // current primary count per byte of eligible node capacity
+	Range, Volume   int
+	Shortfall, Held uint64 // free-space goal and reclaimable bytes on this volume
+	Local           bool   // locality among equally feasible empty placements
+	Allocate, Move  uint64 // staying costs zero payload movement
+	Quota           uint64 // final additional bucket charge; replacement staging is not growth
+	Existing        bool   // prefer retaining a copy when payload movement ties
+	Current         bool   // preserve the exact existing map, including unpinned cohorts
 }
 type placementSolution struct {
 	Assignments                [][]int // option indices, one distinct node per required copy
@@ -62,6 +64,7 @@ func solvePlacement(demands []placementDemand, resources []placementResource, op
 	alive := make([]bool, len(options))
 	done := make([]bool, len(demands))
 	volumes := make([]placementVolumeState, len(resources))
+	relief := make([]uint64, len(resources))
 	groupIDs := make([]map[client.ID]int, len(resources))
 	quotaOptions := make(map[client.ID][]int)
 	quotaCursor := make(map[client.ID]int)
@@ -84,6 +87,7 @@ func solvePlacement(demands []placementDemand, resources []placementResource, op
 			continue
 		}
 		d := demands[o.Range]
+		relief[o.Volume] = max(relief[o.Volume], o.Shortfall)
 		v := resources[o.Volume]
 		if o.Allocate > addCapacity(v.Free, v.Reserved[d.Bucket]) || o.Quota > budgetOf(d.Bucket) {
 			continue
@@ -197,12 +201,8 @@ func solvePlacement(demands []placementDemand, resources []placementResource, op
 		id := ranges.pop()
 		done[id] = true
 		demand := demands[id]
-		minimumCopies := demand.MinimumCopies
-		if minimumCopies == 0 {
-			minimumCopies = demand.Copies
-		}
-		plannedCopies := min(demand.Copies, available[id])
-		if minimumCopies < 1 || minimumCopies > demand.Copies || plannedCopies < minimumCopies {
+		plannedCopies := demand.Copies
+		if plannedCopies < 1 || available[id] < plannedCopies {
 			result.Pending = append(result.Pending, id)
 			continue
 		}
@@ -248,26 +248,22 @@ func solvePlacement(demands []placementDemand, resources []placementResource, op
 			ranks[cost.node] = rank
 			f.change(rank, 1, cost.cost)
 		}
-		// Choose the largest feasible copy count without changing the requested
-		// target. Pending work survives to the next placement generation.
-		low, high := minimumCopies, plannedCopies
-		for low < high {
-			mid := low + (high-low+1)/2
-			cost, known := f.cheapest(mid)
-			if known && cost <= budgetOf(demand.Bucket) {
-				low = mid
-			} else {
-				high = mid - 1
-			}
-		}
-		plannedCopies = low
 		least, ok := f.cheapest(plannedCopies)
 		if !ok || least > budgetOf(demand.Bucket) {
 			result.Pending = append(result.Pending, id)
 			continue
 		}
+		reclaim := slices.ContainsFunc(choices, func(edge int) bool {
+			o := options[edge]
+			return o.Held > 0 && relief[o.Volume] > 0
+		})
 		sort.Slice(choices, func(i, j int) bool {
 			a, b := options[choices[i]], options[choices[j]]
+			// A pressure target is a preference, never an exclusion. The
+			// largest equally constrained ranges are considered first.
+			if reclaim && (relief[a.Volume] > 0) != (relief[b.Volume] > 0) {
+				return relief[a.Volume] == 0
+			}
 			if a.Move != b.Move {
 				return a.Move < b.Move
 			}
@@ -279,6 +275,15 @@ func solvePlacement(demands []placementDemand, resources []placementResource, op
 			}
 			if a.Allocate != b.Allocate {
 				return a.Allocate < b.Allocate
+			}
+			if relief[a.Volume] != relief[b.Volume] {
+				return relief[a.Volume] < relief[b.Volume]
+			}
+			if a.PrimaryLoad != b.PrimaryLoad {
+				return a.PrimaryLoad < b.PrimaryLoad
+			}
+			if a.Local != b.Local {
+				return a.Local
 			}
 			x, y := resources[a.Volume], resources[b.Volume]
 			// Among equally cheap choices prefer relative usable headroom.
@@ -319,8 +324,13 @@ func solvePlacement(demands []placementDemand, resources []placementResource, op
 			result.Pending = append(result.Pending, id)
 			continue
 		}
-		if plannedCopies < demand.Copies {
-			result.Pending = append(result.Pending, id)
+		// Do not lend future free space to staging. Reduce only the
+		// outstanding relief, so smaller incumbents can stay in place.
+		for _, edge := range byRange[id] {
+			o := options[edge]
+			if o.Held > 0 && relief[o.Volume] > 0 && !slices.Contains(selected, edge) {
+				relief[o.Volume] = subtractCapacity(relief[o.Volume], o.Held)
+			}
 		}
 		result.Assignments[id] = selected
 		result.Order = append(result.Order, id)
@@ -355,4 +365,126 @@ func placementCopyCapacity(nodeFree []uint64, copies int) uint64 {
 		sum = sum.sub(placementAmount{lo: free[len(free)-1-removed]})
 	}
 	return limit
+}
+
+// Exact counters retain overflow while considering an invalid candidate. Soft
+// scores may use floats; hard byte limits must work above 2^53 and at MaxUint64.
+type placementAmount struct{ hi, lo uint64 }
+
+func (a placementAmount) add(b placementAmount) placementAmount {
+	lo, c := bits.Add64(a.lo, b.lo, 0)
+	hi, _ := bits.Add64(a.hi, b.hi, c)
+	return placementAmount{hi, lo}
+}
+func (a placementAmount) sub(b placementAmount) placementAmount {
+	lo, c := bits.Sub64(a.lo, b.lo, 0)
+	hi, _ := bits.Sub64(a.hi, b.hi, c)
+	return placementAmount{hi, lo}
+}
+func (a placementAmount) over(n uint64) bool { return a.hi != 0 || a.lo > n }
+func (a placementAmount) unreserved(n uint64) placementAmount {
+	if !a.over(n) {
+		return placementAmount{}
+	}
+	return a.sub(placementAmount{lo: n})
+}
+
+func addCapacity(a, b uint64) uint64 {
+	if b > math.MaxUint64-a {
+		return math.MaxUint64
+	}
+	return a + b
+}
+func subtractCapacity(a, b uint64) uint64 {
+	if b >= a {
+		return 0
+	}
+	return a - b
+}
+
+// Allocate divisible guarantees across eligible volumes. Existing usage
+// already backs part of each guarantee and is immovable. Only unspent space
+// may be reassigned along an alternating path through overlapping masks.
+func allocateBacking(edges []quotaPhysicalReservation, needs, free map[client.ID]uint64) bool {
+	byBucket, byDisk := map[client.ID][]int{}, map[client.ID][]int{}
+	for i, e := range edges {
+		byBucket[e.Bucket] = append(byBucket[e.Bucket], i)
+		byDisk[e.Volume] = append(byDisk[e.Volume], i)
+	}
+	assigned := make([]uint64, len(edges))
+	seen := map[client.ID]bool{}
+	var place func(client.ID, uint64) uint64
+	place = func(b client.ID, want uint64) uint64 {
+		for _, i := range byBucket[b] {
+			disk := edges[i].Volume
+			if seen[disk] {
+				continue
+			}
+			seen[disk] = true
+			n := min(want, free[disk])
+			if n > 0 {
+				free[disk] -= n
+				assigned[i] += n
+				return n
+			}
+			for _, j := range byDisk[disk] {
+				if assigned[j] == 0 || edges[j].Bucket == b {
+					continue
+				}
+				if n = place(edges[j].Bucket, min(want, assigned[j])); n != 0 {
+					assigned[j] -= n
+					assigned[i] += n
+					return n
+				}
+			}
+		}
+		return 0
+	}
+	for _, e := range edges {
+		for needs[e.Bucket] > 0 {
+			clear(seen)
+			n := place(e.Bucket, needs[e.Bucket])
+			if n == 0 {
+				return false
+			}
+			needs[e.Bucket] -= n
+		}
+	}
+	for _, n := range needs {
+		if n != 0 {
+			return false
+		}
+	}
+	for i, n := range assigned {
+		edges[i].Backing += n
+	}
+	return true
+}
+
+// No allocation is allowed during recovery. Missing replicas are separate
+// demands in the next ordinary generation, never counted as surviving data.
+func solveRecoveryRow(bucket client.ID, row client.RangeEntry, state uint8, candidates []client.Location, copies int, load map[client.ID]uint64) (client.RangeEntry, error) {
+	if row.OwnerEpoch == ^uint64(0) || len(row.Locations) == 0 {
+		return row, errControlConflict
+	}
+	resources := make([]placementResource, len(candidates))
+	options := make([]placementOption, len(candidates))
+	for i, loc := range candidates {
+		resources[i] = placementResource{Node: loc.Node}
+		options[i] = placementOption{Volume: i, Current: loc == row.Locations[0], PrimaryLoad: float64(load[loc.Node])}
+	}
+	solution := solvePlacement([]placementDemand{{Bucket: bucket, Copies: copies}}, resources, options, nil)
+	if len(solution.Assignments[0]) != copies {
+		return row, fail(409, "no eligible recovery placement")
+	}
+	row.State = state
+	row.Runtime = client.ID{}
+	row.OwnerEpoch++
+	row.Locations = nil
+	for i, index := range solution.Assignments[0] {
+		loc := candidates[options[index].Volume]
+		loc.Role = uint8(min(i, 1))
+		row.Locations = append(row.Locations, loc)
+	}
+	return row, nil
 }

@@ -39,26 +39,11 @@ func testAbortedPGCancellation(t *testing.T, deleteBucket, preparedOnly bool) {
 	r := s.scopes
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if preparedOnly {
-		group, members, mask, e := s.pgForPlan(p)
-		if e != nil {
-			t.Fatal(e)
-		}
-		round := pgRebuildRound{Group: group, ID: p.id(), Generation: 1, Membership: p.Before.Membership, Mask: mask, Members: members, Plan: mustRangeWire(p)}
-		r.mu.Lock()
-		if state := r.pgStates[group]; state != nil {
-			round.Generation = state.Generation + 1
-			round.Parent = state.Head
-		}
-		r.mu.Unlock()
-		if _, err = r.pgCall(ctx, members[0], peerPGRebuildState, pgRebuildStateRequest{Action: 0, Round: round}); err != nil {
-			t.Fatal(err)
-		}
-	} else {
-		if err = r.beginPG(ctx, p); err != nil {
-			t.Fatal(err)
-		}
-		if err = r.reserve(p); err != nil {
+	if err = seedPGRound(r, p, !preparedOnly); err != nil {
+		t.Fatal(err)
+	}
+	if !preparedOnly {
+		if err = seedReservedRange(r, p); err != nil {
 			t.Fatal(err)
 		}
 		if err = r.abort(p); err != nil {
@@ -117,6 +102,9 @@ func testAbortedPGCancellation(t *testing.T, deleteBucket, preparedOnly bool) {
 			if _, err = s.Bucket(bucket.ID()); errors.Is(err, ErrBucketNotFound) {
 				break
 			}
+			if err = r.advanceDeletion(ctx, s.currentSystem.Load(), bucket.Describe()); err != nil && statusOf(err) != 503 {
+				t.Fatal(err)
+			}
 			select {
 			case <-ctx.Done():
 				t.Fatal("bucket was not purged", ctx.Err())
@@ -148,7 +136,7 @@ func testAbortedPGCancellation(t *testing.T, deleteBucket, preparedOnly bool) {
 			t.Fatal(err)
 		}
 	} else {
-		if err = r.executeMove(ctx, p, false); !errors.Is(err, errControlConflict) {
+		if err = r.move(ctx, p); !errors.Is(err, errControlConflict) {
 			t.Fatal("aborted range retry", err)
 		}
 	}
@@ -179,7 +167,7 @@ func testAbortedPGCancellation(t *testing.T, deleteBucket, preparedOnly bool) {
 			t.Fatal(err)
 		}
 	} else {
-		if err = r.executeMove(ctx, p, false); !errors.Is(err, errControlConflict) {
+		if err = r.move(ctx, p); !errors.Is(err, errControlConflict) {
 			t.Fatal(err)
 		}
 	}
@@ -189,4 +177,29 @@ func testAbortedPGCancellation(t *testing.T, deleteBucket, preparedOnly bool) {
 	if final != after {
 		t.Fatal("completed retry appended new state")
 	}
+}
+
+// Seed the journal at an interruption point from before map publication.
+func seedPGRound(r *rangeManager, p rangePlan, started bool) error {
+	group, members, mask, err := r.server.pgForPlan(p)
+	if err != nil {
+		return err
+	}
+	round := pgRebuildRound{Group: group, ID: p.id(), Generation: 1, Membership: p.Before.Membership, Mask: mask, Members: members, Plan: mustRangeWire(p)}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if state := r.pgStates[group]; state != nil {
+		round.Generation = state.Generation + 1
+		round.Parent = state.Head
+	}
+	if _, err = r.persist(rangePGPrepared, rangeEvent{PG: &round}); err == nil && started {
+		_, err = r.persist(rangePGStarted, rangeEvent{PG: &round})
+	}
+	return err
+}
+func seedReservedRange(r *rangeManager, p rangePlan) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	_, err := r.persist(rangeReserved, rangeEvent{ID: p.id(), Plan: mustRangeWire(p), SourceBoot: r.server.boot})
+	return err
 }

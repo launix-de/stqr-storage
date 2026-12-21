@@ -127,7 +127,7 @@ func TestQuotaCOWPinnedLogicalProofPreservesInheritanceAndOwnerChecks(t *testing
 			if b.usage.reservedGrowth != 200 {
 				t.Fatal("proof erased pending growth")
 			}
-			if b.usage.valid || b.usage.backgroundScheduled || b.usage.bootstrapActive {
+			if b.usage.valid {
 				t.Fatal("raw proof published scalar or scheduled census")
 			}
 		})

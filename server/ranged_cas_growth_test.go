@@ -131,7 +131,7 @@ func TestRangeCASNextMutationLength(t *testing.T) {
 }
 
 func TestRangeCASGrowthPreservesCOWSource(t *testing.T) {
-	s := testServer(t)
+	s := storageTestServer(t)
 	addTestVolume(t, s, "cas-cow-data", "hdd", 16<<20)
 	source, _ := createProtocolBucket(t, s, "cas-cow-source")
 	clone, _ := createProtocolBucket(t, s, "cas-cow-copy")

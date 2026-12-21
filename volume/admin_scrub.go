@@ -154,6 +154,15 @@ func (v *Volume) scrubMetadata() error {
 			}
 			_, err = scan.decodeObjectAt(record.object, nil)
 			return err
+		case 4:
+			r, err := scan.replicaAt(x.Value)
+			if err != nil {
+				return err
+			}
+			if r.State != ReplicaPublished || r.IsAppend() || cleanupKey(r.Request.ID) != x.Key {
+				return ErrCorrupt
+			}
+			return nil
 		case 3:
 			return nil
 		default:

@@ -194,7 +194,23 @@ func TestPGRebuildDisjointNetworkSplit(t *testing.T) {
 	buckets := []*Bucket{replicaTestBucket(t, nodes[0].node, groups[0], "media"), replicaTestBucket(t, nodes[1].node, groups[1], "php")}
 	id := volume.ObjectID{1}
 	payload := []byte("before split")
+	initialEpoch := make([]uint64, len(buckets))
 	for i, b := range buckets {
+		patch, ok := nodes[i].node.routingPatch(b.ID(), id)
+		if !ok {
+			t.Fatal("missing CUR")
+		}
+		initialEpoch[i] = patch.Entries[0].OwnerEpoch
+		if patch.Entries[0].Locations[0].Node != nodes[i].node.scopes.node {
+			nodes[i], nodes[i+2] = nodes[i+2], nodes[i]
+			vols[i], vols[i+2] = vols[i+2], vols[i]
+			var err error
+			b, err = nodes[i].node.Bucket(b.ID())
+			if err != nil {
+				t.Fatal(err)
+			}
+			buckets[i] = b
+		}
 		if _, err := b.Put(context.Background(), userPrincipal(t, nodes[i].node), id, payload, volume.Options{RequestID: volume.ID(client.NewRequestID())}); err != nil {
 			t.Fatal(err)
 		}
@@ -245,6 +261,7 @@ func TestPGRebuildDisjointNetworkSplit(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		splitNext(t, plan, nodes[i], nodes[i+2])
 		if err = nodes[i].node.scopes.move(ctx, plan); err != nil {
 			t.Fatal("isolated scoped move", err)
 		}
@@ -265,16 +282,20 @@ func TestPGRebuildDisjointNetworkSplit(t *testing.T) {
 		if e != nil {
 			t.Fatal(e)
 		}
+		splitNext(t, second, nodes[i], nodes[i+2])
 		if e = nodes[i+2].node.scopes.move(ctx, second); e != nil {
 			t.Fatal("second isolated move", e)
 		}
 		t.Logf("side %d second move completed; global generation=%d", i, nodes[i].node.currentSystem.Load().manifest.Generation)
 	}
-	for i, group := range groups {
+	// Verify both moves in CUR on both sides. A per-move counter from the
+	// retired PREPARE protocol cannot establish which ranges actually moved.
+	for i, b := range buckets {
 		for _, n := range []*daemonTestNode{nodes[i], nodes[i+2]} {
-			info := n.node.scopes.pgInfo(group.String())
-			if info == nil || info.Generation != "2" || info.State != "idle" {
-				t.Fatalf("PG generation not committed independently: %+v", info)
+			left, _ := n.node.routingPatch(b.ID(), id)
+			right, _ := n.node.routingPatch(b.ID(), volume.ObjectID{0x80})
+			if left.Entries[0].Locations[0].Node != nodes[i+2].node.scopes.node || right.Entries[0].Locations[0].Node != nodes[i].node.scopes.node || right.Entries[0].OwnerEpoch != initialEpoch[i]+2 || left.Entries[0].OwnerEpoch != initialEpoch[i]+2 || n.node.scopes.pgInfo(groups[i].String()).State != "idle" {
+				t.Fatal("isolated transitions", left, right)
 			}
 		}
 	}
@@ -328,11 +349,13 @@ func TestPGRebuildDisjointNetworkSplit(t *testing.T) {
 	if resumeErr != nil {
 		t.Fatal(resumeErr)
 	}
+	splitNext(t, resumed, nodes[1], nodes[3])
 	if resumeErr = nodes[3].node.scopes.move(ctx, resumed); resumeErr != nil {
 		t.Fatal("next PG round after isolated restart", resumeErr)
 	}
-	if info := nodes[3].node.scopes.pgInfo(groups[1].String()); info.Generation != "3" || info.State != "idle" {
-		t.Fatalf("PG counter did not continue after restart: %+v", info)
+	after, ok := nodes[3].node.routingPatch(buckets[1].ID(), id)
+	if !ok || after.Entries[0].OwnerEpoch != current.Entries[0].OwnerEpoch+1 || after.Entries[0].Locations[0].Volume != client.ID(nextID) || nodes[3].node.scopes.pgInfo(groups[1].String()).State != "idle" {
+		t.Fatal("owner epoch did not continue after restart", after)
 	}
 	g.cut.Store(false)
 	auditSplitWait(t, func() bool {
@@ -476,13 +499,27 @@ func TestPGWorkerDoesNotWaitForUnrelatedPG(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	liveBefore, _ := source.node.routingPatch(live.ID(), volume.ObjectID{1})
+	healthy, err := planRangeMove(liveBefore, liveBefore.Entries[0], nodes[2].node.scopes.node, dataVolume(nodes[2]), uint8(volume.HDD), 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	image, err := buildPlacement([]client.MapPatch{pending.After, healthy.After})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, node := range nodes {
+		v := *node.node.currentSystem.Load()
+		v.next = image
+		node.node.currentSystem.Store(&v)
+	}
 	if err = source.node.scopes.reserve(pending); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = source.node.scopes.call(ctx, pending.Target, peerRangeReserve, mustRangeWire(pending)); err != nil {
 		t.Fatal(err)
 	}
-	if err = source.node.scopes.fence(pending.id()); err != nil {
+	if _, err = source.node.scopes.preparePlacementDiff(ctx, pending); err != nil {
 		t.Fatal(err)
 	}
 	g.split(nodes)
@@ -508,7 +545,20 @@ func TestPGWorkerDoesNotWaitForUnrelatedPG(t *testing.T) {
 	source.node.scopes.start()
 	auditSplitWait(t, func() bool {
 		patch, _ := source.node.routingPatch(live.ID(), volume.ObjectID{1})
-		return patch.Entries[0].Locations[0].Node == nodes[2].node.control.ledger.node && source.node.scopes.pgInfo(good.String()).Generation == "1"
+		if patch.Entries[0].Locations[0].Node != healthy.Target {
+			return false
+		}
+		// A handoff is complete only with the durable source receipt. The
+		// catalog generation cannot advance across the global partition.
+		r := source.node.scopes
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		for _, txn := range r.txns {
+			if txn.plan.Before.Bucket == healthy.Before.Bucket && txn.plan.Target == healthy.Target && txn.sourceDone.RecordSequence != 0 && txn.decision != nil {
+				return true
+			}
+		}
+		return false
 	})
 	source.node.scopes.mu.Lock()
 	stillWaiting := source.node.scopes.active(source.node.scopes.txns[pending.id()])
@@ -517,4 +567,26 @@ func TestPGWorkerDoesNotWaitForUnrelatedPG(t *testing.T) {
 		t.Fatal("test did not retain an unavailable PG generation")
 	}
 	t.Log("healthy PG completed automatic rebalance while another PG was fenced and global metadata ALL waited on the same node/coordinator")
+}
+
+// Supply the immutable planner output on both isolated participants. This
+// fixture tests handoff and recovery independently of global publication.
+func splitNext(t *testing.T, plan rangePlan, pair ...*daemonTestNode) {
+	t.Helper()
+	patch := plan.After
+	if !patch.ToEnd {
+		right, _ := pair[0].node.routingPatch(volume.ID(patch.Bucket), volume.ObjectID(patch.End))
+		patch.Entries = append(patch.Entries, right.Entries...)
+		patch.ToEnd = true
+		patch.End = client.ObjectID{}
+	}
+	image, err := buildPlacement([]client.MapPatch{patch})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range pair {
+		v := *d.node.currentSystem.Load()
+		v.next = image
+		d.node.currentSystem.Store(&v)
+	}
 }

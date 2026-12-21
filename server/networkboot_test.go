@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"io"
 	"net"
-	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -22,7 +21,7 @@ import (
 )
 
 func TestBucketClearCloneOfflineAndReplay(t *testing.T) {
-	s := testServer(t)
+	s := startDaemonTestNode(t, filepath.Join(t.TempDir(), "node.yaml"), nil, false).node
 	addTestVolume(t, s, "copy", "hdd", 16<<20)
 	src, _ := createProtocolBucket(t, s, "copy-source")
 	dst, _ := createProtocolBucket(t, s, "copy-target")
@@ -81,10 +80,8 @@ func TestNetworkbootNBDWithQEMU(t *testing.T) {
 	if _, err := exec.LookPath("qemu-io"); err != nil {
 		t.Skip(err)
 	}
-	s := testServer(t)
+	s := startDaemonTestNode(t, filepath.Join(t.TempDir(), "node.yaml"), nil).node
 	addTestVolume(t, s, "nbd", "hdd", 64<<20)
-	host := httptest.NewServer(s.Handler())
-	defer host.Close()
 	dir := t.TempDir()
 	binary := filepath.Join(dir, "stqr-bootctl")
 	cmd := exec.Command("go", "build", "-buildvcs=false", "-race", "-o", binary, "./cmd/stqr-bootctl")
@@ -94,7 +91,7 @@ func TestNetworkbootNBDWithQEMU(t *testing.T) {
 	}
 	cfg := filepath.Join(dir, "credentials.json")
 	a := s.cfg.Auth.BootstrapAdmin
-	raw, _ := json.Marshal(map[string]string{"uri": host.URL, "username": a.Username, "password": a.Password})
+	raw, _ := json.Marshal(map[string]string{"uri": s.cfg.Node.Advertise, "username": a.Username, "password": a.Password})
 	if err := os.WriteFile(cfg, raw, 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -282,13 +279,21 @@ with tempfile.TemporaryDirectory(prefix='stqr-gateway-') as work:
     try:
         url=f'http://127.0.0.1:{hp}/session.ipxe?mac=001122334455'
         deadline=time.monotonic()+20
-        while True:
-            try:old=urllib.request.urlopen(url,timeout=15).read().decode();break
-            except OSError:
+        def boot(url, deadline):
+            # Like boot.ipxe, retry a pending allocation with the same MAC.
+            while time.monotonic()<deadline:
                 assert p.poll() is None,'gateway exited'
-                if time.monotonic()>deadline:raise
+                try:
+                    script=urllib.request.urlopen(url,timeout=15).read().decode()
+                except urllib.error.URLError as err:
+                    if not isinstance(err.reason, ConnectionRefusedError): raise
+                else:
+                    kernel=re.search(r'kernel (http://\S+)',script)
+                    if kernel: return script,kernel.group(1)
+                    assert script.endswith('\nexit 1\n'),script
                 time.sleep(.1)
-        oldurl=re.search(r'kernel (http://\S+)',old).group(1)
+            raise AssertionError('boot allocation timeout')
+        old,oldurl=boot(url,deadline)
         assert urllib.request.urlopen(oldurl).read()==b'kernel'
         (Path(sys.argv[3])/'vmlinuz').write_bytes(b'kernel2')
         ctl(sys.argv[2],'publish','nbd-image',sys.argv[3])
@@ -297,12 +302,11 @@ with tempfile.TemporaryDirectory(prefix='stqr-gateway-') as work:
         next_mac=0x1122334466
         while True:
             assert urllib.request.urlopen(url).read().decode()==old,'pending boot changed its release'
-            new=urllib.request.urlopen(url.replace('001122334455',f'{next_mac:012x}')).read().decode()
+            _,newurl=boot(url.replace('001122334455',f'{next_mac:012x}'),deadline)
             next_mac+=1
-            if re.search(r'kernel (http://\S+)',new).group(1)!=oldurl:break
+            if newurl!=oldurl:break
             assert time.monotonic()<deadline,'release reload timeout'
             time.sleep(.1)
-        newurl=re.search(r'kernel (http://\S+)',new).group(1)
         assert urllib.request.urlopen(newurl).read()==b'kernel2'
         assert urllib.request.urlopen(oldurl).read()==b'kernel','old boot artifacts changed'
     finally:
@@ -332,7 +336,7 @@ with tempfile.TemporaryDirectory(prefix='stqr-gateway-') as work:
 		t.Fatal("publishing changed installation disk format")
 	}
 	ctx := context.Background()
-	lower, err := client.Dial(ctx, host.URL, a.Username, a.Password, nativeManifest.RootBucket, "fs")
+	lower, err := client.Dial(ctx, s.cfg.Node.Advertise, a.Username, a.Password, nativeManifest.RootBucket, "fs")
 	if err != nil {
 		t.Fatal(err)
 	}

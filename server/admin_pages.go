@@ -65,9 +65,6 @@ type userPageEntry struct {
 	WriteBytes  uint64 `json:"write_bytes,string"`
 }
 
-func userListPage(body []byte, image accountsImage, source ...*Server) ([]byte, int, error) {
-	return userListPageContext(context.Background(), body, image, source...)
-}
 func userListPageContext(ctx context.Context, body []byte, image accountsImage, source ...*Server) ([]byte, int, error) {
 	var s *Server
 	if len(source) > 0 {

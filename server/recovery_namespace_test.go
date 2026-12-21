@@ -3,6 +3,7 @@ package server
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -51,5 +52,39 @@ func TestRecoverOperationsRequiresCanonicalSystemObjectIdentity(t *testing.T) {
 	}
 	if err = s.readBlob("ordinary-object", &got); err != nil || got != fake {
 		t.Fatal("ordinary object changed", got, err)
+	}
+}
+
+func TestRecoverOperationsIndexedRestart(t *testing.T) {
+	d := startDaemonTestNode(t, t.TempDir()+"/pending.yaml", nil, false)
+	for _, n := range []int{0, 512} {
+		for i := 0; i < n; i++ {
+			if err := d.node.writeBlob(fmt.Sprintf("history/%d", i), Operation{State: "finished", ID: fmt.Sprint(i)}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		d = restartDaemonTestNode(t, d)
+		s := d.node
+		before := testStorageReadOps(s.system.IOStats())
+		if err := s.recoverOperations(); err != nil {
+			t.Fatal(err)
+		}
+		reads := testStorageReadOps(s.system.IOStats()) - before
+		t.Logf("%d historical records, %d reads", n, reads)
+		if reads > 32 {
+			t.Fatal("unrelated inventory", reads)
+		}
+	}
+	op := Operation{ID: "ffeeddccbbaa99887766554433221100", Kind: "node-short", State: "requested", Digest: strings.Repeat("b", 64)}
+	if err := d.node.saveOperation(op); err != nil {
+		t.Fatal(err)
+	}
+	d = restartDaemonTestNode(t, d)
+	var got Operation
+	if err := d.node.readBlob("admin-op/"+op.ID, &got); err != nil || got.Status != 503 || got.State != "failed" {
+		t.Fatal(got, err)
+	}
+	if ids, err := d.node.pendingOperations(); err != nil || len(ids) != 0 {
+		t.Fatal(ids, err)
 	}
 }

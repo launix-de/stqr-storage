@@ -33,18 +33,14 @@ func cowCaptureWaitProbe(s *Server, ctx context.Context, bucket volume.ID, objec
 func TestCOWCaptureWaitsOutsideAdmissionForLocalRangeContention(t *testing.T) {
 	for _, cancelWait := range []bool{false, true} {
 		t.Run(map[bool]string{false: "resume", true: "cancel"}[cancelWait], func(t *testing.T) {
-			s := testServer(t)
+			s := storageTestServer(t)
 			addTestVolume(t, s, "capture-data", "hdd", 8<<20)
 			b, _ := createProtocolBucket(t, s, "capture-range-wait")
 			object := volume.ObjectID{17}
 			if _, err := b.Put(context.Background(), quotaPrincipal(t, s), object, []byte("visible"), volume.Options{RequestID: volume.ID{31}}); err != nil {
 				t.Fatal(err)
 			}
-			r := &rangeManager{server: s}
-			s.mu.Lock()
-			s.scopes = r
-			s.mu.Unlock()
-			defer func() { s.mu.Lock(); s.scopes = nil; s.mu.Unlock() }()
+			r := s.scopes
 			r.mu.Lock()
 			locked := true
 			defer func() {

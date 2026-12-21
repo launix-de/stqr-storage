@@ -5,40 +5,35 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"net/http/httptest"
+
 	"os"
 	"os/exec"
 	"testing"
 	"time"
-
-	"github.com/launix-de/stqr-storage/client"
 )
 
 func TestEncryptedBucketBrowser(t *testing.T) {
 	if os.Getenv("STQR_TEST_BROWSER_MODULE") == "" {
 		t.Skip("set STQR_TEST_BROWSER_MODULE for Playwright")
 	}
-	s := testServer(t)
+	s := startDaemonTestNode(t, t.TempDir()+"/encrypted.yaml", nil, false).node
 	addTestVolume(t, s, "encrypted-browser", "hdd", 96<<20)
-	first := bucketProtocolUser(t, s)
-	_, secondPublic, err := client.DeriveCredential("second-bucket-password", [16]byte{16, 14, 12, 10, 8, 6, 4, 2, 15, 13, 11, 9, 7, 5, 3, 1})
-	if err != nil {
-		t.Fatal(err)
+	create := func(name, password string) account {
+		m, id := createUserMessage(name, password)
+		if _, status := s.dispatchAs(m, nil, userPrincipal(t, s)); status != 201 {
+			t.Fatal("create user", status)
+		}
+		u, err := s.findAccountID(id.String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return u
 	}
-	second := account{ID: newID(), Name: "second-bucket-user", Role: "USER", PublicKey: secondPublic}
-	var image accountsImage
-	if err := s.readBlob("accounts", &image); err != nil {
-		t.Fatal(err)
-	}
-	image.Users = append(image.Users, second)
-	if err := s.writeBlob("accounts", image); err != nil {
-		t.Fatal(err)
-	}
-	host := httptest.NewServer(s.Handler())
-	defer host.Close()
+	first := create("bucket-user", "bucket-test-password")
+	second := create("second-bucket-user", "second-bucket-password")
 	admin := s.cfg.Auth.BootstrapAdmin
 	input, err := json.Marshal(map[string]string{
-		"url":            host.URL,
+		"url":            s.cfg.Node.Advertise,
 		"username":       admin.Username,
 		"password":       admin.Password,
 		"bucketName":     "encrypted-browser-bucket",

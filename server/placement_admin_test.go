@@ -179,7 +179,7 @@ func TestDaemonPlacementMaskTransitionsKeepOldAndNewReadable(t *testing.T) {
 		t.Run(class, func(t *testing.T) {
 			source, target := startAutomaticDaemonPair(t, false)
 			var volumes [2]volume.ID
-			for i, n := range []*daemonTestNode{source, target} {
+			addVolume := func(i int, n *daemonTestNode) {
 				if class == "ram" {
 					op, err := n.node.AddVolume(newID(), AddVolumeRequest{Name: "data", Source: 2, Class: "ram", SizeBytes: 8 << 20})
 					if err != nil {
@@ -193,6 +193,7 @@ func TestDaemonPlacementMaskTransitionsKeepOldAndNewReadable(t *testing.T) {
 					volumes[i] = id
 				}
 			}
+			addVolume(0, source)
 			draft := newTestBucket(t, "pg-transition-"+class)
 			draft.description.Policy.StorageStrategy = class
 			_, status, _ := adminBucketMessage(t, source.node, client.BucketCreate, bucketPolicyBody(t, draft))
@@ -200,6 +201,7 @@ func TestDaemonPlacementMaskTransitionsKeepOldAndNewReadable(t *testing.T) {
 				t.Fatal(status)
 			}
 			bucket, _ := source.node.Bucket(draft.ID())
+			addVolume(1, target)
 			ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
 			defer cancel()
 			admin := source.node.cfg.Auth.BootstrapAdmin
@@ -303,10 +305,9 @@ func TestDaemonPlacementMaskTransitionsKeepOldAndNewReadable(t *testing.T) {
 						if err != nil {
 							t.Fatal(err)
 						}
-						if p, ok := n.node.scopes.planPolicyPlacement(b.Describe(), false, nil); ok {
-							if err := n.node.scopes.move(ctx, p); err != nil && statusOf(err) != 409 && statusOf(err) != 503 {
-								t.Fatal("PG policy handoff", err)
-							}
+						err = advanceFixtureGroup(t, n.node.scopes, b.Describe().Policy.PlacementGroup, false)
+						if err != nil && err != errControlConflict && statusOf(err) != 503 {
+							t.Fatal("PG policy handoff", err)
 						}
 					}
 					if ctx.Err() != nil {

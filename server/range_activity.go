@@ -19,9 +19,6 @@ type rangeActivity struct {
 
 func (r *rangeManager) publishActivityLocked() {
 	status := &rangeActivity{}
-	if learned := r.learnedScopes.Load(); learned != nil {
-		status.Accounting = append(status.Accounting, (*learned)...)
-	}
 	for _, id := range r.order {
 		txn := r.txns[id]
 		// A sealed promotion is retired as a normal migration before its
@@ -34,7 +31,7 @@ func (r *rangeManager) publishActivityLocked() {
 			continue
 		}
 		status.Accounting = append(status.Accounting, volume.AccountingRange{Bucket: volume.ID(txn.plan.Before.Bucket), Start: volume.ObjectID(txn.plan.Moving.Start), PrefixBits: txn.plan.Moving.PrefixBits})
-		if txn.decision == nil && txn.plan.Source != txn.plan.Target {
+		if txn.decision == nil || txn.published.Load() != nil {
 			if status.keys == nil {
 				status.keys = make(map[volume.ID][]*rangeTxn)
 			}

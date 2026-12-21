@@ -17,14 +17,14 @@ func TestPGAcceptedRoundPrecedesUnacceptedOffer(t *testing.T) {
 	offered.Attempt = client.NewRequestID()
 	group := client.ID{7}
 	r := &rangeManager{node: accepted.Source, pgOffers: map[client.ID]rangePlan{group: offered}, pgStates: map[client.ID]*pgRebuildState{group: {Active: &pgRebuildWork{Round: pgRebuildRound{ID: accepted.id(), Plan: mustRangeWire(accepted)}}}}}
-	got, ok := r.pendingPGPlan(group.String())
+	got, ok := r.interruptedSource(group)
 	if !ok || got.id() != accepted.id() {
 		t.Fatal("accepted work was stranded behind a rejected proposal", ok)
 	}
 	r.node = client.ID{9}
 	offered.Source = r.node
 	r.pgOffers[group] = offered
-	if _, ok := r.pendingPGPlan(group.String()); ok {
+	if _, ok := r.interruptedSource(group); ok {
 		t.Fatal("local proposal bypassed an active foreign source")
 	}
 }
@@ -52,7 +52,7 @@ func TestPinnedLogicalUsageUsesMaintainedCounters(t *testing.T) {
 	if testStorageReadOps(v.IOStats()) != before {
 		t.Fatal("scalar accounting read object metadata")
 	}
-	reference, err := b.scanLogicalObjectUsage()
+	reference, err := referenceUsage(context.Background(), b)
 	if err != nil || reference != used || testStorageReadOps(v.IOStats()) == before {
 		t.Fatal("object-scan positive control", reference, err)
 	}
@@ -88,7 +88,6 @@ func TestPinnedLogicalUsageUsesMaintainedCounters(t *testing.T) {
 func TestRangeCleanupBatchesDurableWrites(t *testing.T) {
 	source, target := startAutomaticDaemonPair(t, false)
 	src := addReplicaDataVolume(t, source.node, "cleanup-source", "hdd", 16<<20)
-	dst := addReplicaDataVolume(t, target.node, "cleanup-target", "hdd", 16<<20)
 	b, _ := createProtocolBucket(t, source.node, "cleanup-batches")
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -102,17 +101,12 @@ func TestRangeCleanupBatchesDurableWrites(t *testing.T) {
 	if _, err := b.Put(ctx, actor, keep, []byte("untouched"), volume.Options{RequestID: volume.ID(client.NewRequestID())}); err != nil {
 		t.Fatal(err)
 	}
-	before, known := source.node.routingPatch(b.ID(), volume.ObjectID{0x80})
-	if !known {
-		t.Fatal("missing placement")
-	}
-	_, moving, err := client.SplitRange(before.Entries[0])
-	if err != nil {
-		t.Fatal(err)
-	}
-	plan, err := planRangeMove(before, moving, target.node.control.ledger.node, dst.Identity().VolumeID, uint8(volume.HDD), 1<<20)
-	if err != nil {
-		t.Fatal(err)
+	addReplicaDataVolume(t, target.node, "cleanup-target", "hdd", 16<<20)
+	awaitReplicaDestinations(t, source.node, 2)
+	awaitReplicaDestinations(t, target.node, 2)
+	plan, ok := publishedPressure(t, source, target, b, volume.ObjectID{0x80}, 1<<20)
+	if !ok || plan.contains(keep) {
+		t.Fatal("missing split under pressure")
 	}
 	flushes := src.IOStats().SyncOps
 	if err := source.node.scopes.move(ctx, plan); err != nil {
@@ -155,7 +149,7 @@ func TestRangeCleanupReleasesPriorityBetweenPages(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := &rangeManager{server: s, txns: map[[32]byte]*rangeTxn{p.id(): {plan: p, decision: &rangeCommit{}}}}
+	r := &rangeManager{node: p.Source, server: s, txns: map[[32]byte]*rangeTxn{p.id(): {plan: p, decision: &rangeCommit{}}}}
 	h, err := v.Open(true)
 	if err != nil {
 		t.Fatal(err)
@@ -214,20 +208,13 @@ func TestRangeCleanupReleasesPriorityBetweenPages(t *testing.T) {
 func TestNativeStatFSColdQuotaUsesPinnedCounters(t *testing.T) {
 	source, target := startAutomaticDaemonPair(t, false)
 	src := addReplicaDataVolume(t, source.node, "statfs-counters", "hdd", 16<<20)
-	addReplicaDataVolume(t, target.node, "statfs-peer", "hdd", 16<<20)
 	b, _ := createProtocolBucket(t, source.node, "statfs-counters")
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
+	addReplicaDataVolume(t, target.node, "statfs-peer", "hdd", 16<<20)
 	before, known := source.node.routingPatch(b.ID(), volume.ObjectID{})
-	if !known {
-		t.Fatal("missing placement")
-	}
-	p, err := planRangeMove(before, before.Entries[0], source.node.control.ledger.node, src.Identity().VolumeID, uint8(volume.HDD), 1<<20)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = source.node.scopes.move(ctx, p); err != nil {
-		t.Fatal(err)
+	if !known || before.Entries[0].Locations[0].Node != source.node.control.ledger.node || before.Entries[0].Locations[0].Volume != client.ID(src.Identity().VolumeID) {
+		t.Fatal("missing local placement", before)
 	}
 	const objects = 1024
 	h, err := src.Open(true)
@@ -299,7 +286,7 @@ func TestRangeCleanupAdvancesUnfinishedBucketPurgeBetweenPages(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := &rangeManager{server: s, txns: map[[32]byte]*rangeTxn{p.id(): {plan: p, decision: &rangeCommit{}}}}
+	r := &rangeManager{node: p.Source, server: s, txns: map[[32]byte]*rangeTxn{p.id(): {plan: p, decision: &rangeCommit{}}}}
 	oldView := s.currentSystem.Load()
 	description := doomed.Describe()
 	description.State = BucketDeleting

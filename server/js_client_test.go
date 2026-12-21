@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"net/http/httptest"
 	"os"
 	"os/exec"
 	"testing"
@@ -31,13 +30,11 @@ func runJSClient(t *testing.T, cfg map[string]any) {
 func TestJSClientNative(t *testing.T) {
 	for _, routing := range []string{"direct", "gateway"} {
 		t.Run(routing, func(t *testing.T) {
-			s := testServer(t)
+			s := startDaemonTestNode(t, t.TempDir()+"/js.yaml", nil, true).node
 			addTestVolume(t, s, "data", "hdd", 32<<20)
 			b, _ := createProtocolBucket(t, s, "js-client")
-			host := httptest.NewServer(s.Handler())
-			defer host.Close()
 			a := s.cfg.Auth.BootstrapAdmin
-			runJSClient(t, map[string]any{"invalidate": true, "endpoint": host.URL, "username": a.Username, "password": a.Password, "bucket": b.Describe().Name, "bucketID": b.ID().String(), "routing": routing})
+			runJSClient(t, map[string]any{"invalidate": true, "endpoint": s.cfg.Node.Advertise, "username": a.Username, "password": a.Password, "bucket": b.Describe().Name, "bucketID": b.ID().String(), "routing": routing})
 		})
 	}
 }

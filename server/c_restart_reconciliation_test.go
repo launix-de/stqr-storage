@@ -49,7 +49,7 @@ func TestCUncertaintyOwnedTickets(t *testing.T) {
 }
 func TestCOwnerReconnectDoesNotBlockHealthyOwner(t *testing.T) {
 	binary := buildReconciliationC(t, "owner_reconnect.c")
-	s := testServer(t)
+	s, b := cTestHost(t)
 	addTestVolume(t, s, "owners", "hdd", 16<<20)
 	bucket, _ := createProtocolBucket(t, s, "owners")
 	entered, release := make(chan struct{}), make(chan struct{})
@@ -70,7 +70,7 @@ func TestCOwnerReconnectDoesNotBlockHealthyOwner(t *testing.T) {
 		handler.ServeHTTP(w, r)
 	}))
 	defer a.Close()
-	b := httptest.NewServer(handler)
+	b.Start()
 	defer b.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -166,7 +166,7 @@ func TestCLiveUnknownRequestAcrossTwoDaemonRestarts(t *testing.T) {
 		t.Skip("trusted OS boot unavailable")
 	}
 	binary := buildReconciliationC(t, "restart_reconciliation_live.c")
-	s := testServer(t)
+	s, host := cTestHost(t)
 	path := s.configPath
 	addTestVolume(t, s, "live-reconcile", "hdd", 16<<20)
 	bucket, _ := createProtocolBucket(t, s, "live-reconcile")
@@ -175,7 +175,8 @@ func TestCLiveUnknownRequestAcrossTwoDaemonRestarts(t *testing.T) {
 	}
 	var active atomic.Pointer[Server]
 	active.Store(s)
-	host := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { active.Load().Handler().ServeHTTP(w, r) }))
+	host.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { active.Load().Handler().ServeHTTP(w, r) })
+	host.Start()
 	defer host.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -235,7 +236,7 @@ func TestCLiveUnknownRequestAcrossTwoDaemonRestarts(t *testing.T) {
 					t.Error("daemon Close forced Sync")
 				}
 			}
-			next, err := openTransportTestNode(Options{ConfigPath: path})
+			next, err := openTestNode(Options{ConfigPath: path})
 			if err != nil {
 				t.Error(err)
 				cancel()

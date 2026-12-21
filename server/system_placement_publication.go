@@ -3,7 +3,11 @@ package server
 
 import (
 	"context"
+	"reflect"
+	"slices"
 	"time"
+
+	"github.com/launix-de/stqr-storage/client"
 )
 
 // System installation prepares journal retirement outside identity stripes.
@@ -78,10 +82,89 @@ func (r *rangeManager) trySystemPlacement(view *systemView) (*systemPlacementGua
 			return nil, &systemPlacementWait{r: r, view: view, retire: true}
 		}
 	}
-	publication, err := r.preparePlacementLocked(view)
+	publication, err := r.preparePublishedGenerationLocked(view)
 	if err != nil {
 		r.mu.Unlock()
 		return nil, err
 	}
 	return &systemPlacementGuard{r: r, publication: publication}, nil
+}
+
+// Control publication carries both images. Disjoint decisions installed since
+// its reservation must never be replaced with a stale catalog pointer.
+func (r *rangeManager) preparePublishedGenerationLocked(view *systemView) (*rangePlacementPublication, error) {
+	if view == nil || view.placement == nil {
+		return nil, errControlConflict
+	}
+	// Compare routing on both sides of installation. A committed move may
+	// already be visible while its cleanup is still active and CUR unchanged.
+	publication, err := r.preparePlacementLocked(view)
+	if err != nil {
+		return nil, err
+	}
+	for _, txn := range r.txns {
+		if !r.active(txn) {
+			continue
+		}
+		p := txn.plan
+		for _, e := range p.Before.Entries {
+			old, ok := publication.before.lookup(p.Before.Bucket, e.Start)
+			next, known := publication.image.lookup(p.Before.Bucket, e.Start)
+			if ok && (!known || !reflect.DeepEqual(old, next)) {
+				return nil, errControlConflict
+			}
+		}
+	}
+	return publication, nil
+}
+
+// A decision may cover several keys. Publish an updated range table only
+// after a whole range is committed, never during an individual key cut.
+func (r *rangeManager) publishGenerationProgressLocked() error {
+	if r.server.currentSystem.Load() == nil && len(r.order) == 0 {
+		return nil
+	}
+	view := r.server.currentSystem.Load()
+	if view == nil {
+		return errControlConflict
+	}
+	before := r.server.placement.Load()
+	if before == nil || r.activity.Load() == nil {
+		restored, err := r.preparePlacementLocked(view)
+		if err != nil {
+			return err
+		}
+		r.publishPlacementLocked(restored)
+		return nil
+	}
+	batch := &rangePlacementPublication{before: before}
+	byBucket := map[client.ID][]client.RangeEntry{}
+	for _, id := range r.order {
+		t := r.txns[id]
+		if t.decision == nil || t.usageApplied || t.forceRetired {
+			continue
+		}
+		p := t.plan
+		rows := byBucket[p.Before.Bucket]
+		if rows == nil {
+			rows = before.bucketEntries(p.Before.Bucket)
+		}
+		i := slices.IndexFunc(rows, func(row client.RangeEntry) bool { return reflect.DeepEqual(row, p.Before.Entries[0]) })
+		if i < 0 {
+			continue
+		}
+		byBucket[p.Before.Bucket] = slices.Replace(rows, i, i+1, p.After.Entries...)
+		batch.applied = append(batch.applied, t)
+		batch.cuts = append(batch.cuts, userQuotaHandoffCut{Plan: p, LogicalUsed: t.decision.LogicalUsed, Sequence: t.commitProof.RecordSequence})
+	}
+	if len(batch.applied) == 0 {
+		return nil
+	}
+	var err error
+	batch.image, err = before.withProgress(view, byBucket)
+	if err != nil {
+		return err
+	}
+	r.publishPlacementLocked(batch)
+	return nil
 }

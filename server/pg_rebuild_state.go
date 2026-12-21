@@ -26,8 +26,7 @@ const (
 
 // A PG generation is a placement round, never an object content version. The
 // immutable binding includes the PG, prior round, membership and policy mask.
-// The lowest admitted PG member coordinates; transport loss never elects a new
-// owner. Other PGs have independent gates, journals and execution workers.
+// Journaled rounds retain their original coordinator across transport loss.
 type pgRebuildRound struct {
 	Cancelled                    bool `json:",omitempty"`
 	Group                        client.ID
@@ -156,22 +155,7 @@ func pgMembersFrom(d BucketDescription, view *systemView, groups *placementGroup
 	}
 	return members, mask.Version, nil
 }
-func (s *Server) pgForPlan(p rangePlan) (client.ID, []client.ID, uint64, error) {
-	b, err := s.Bucket(volume.ID(p.Before.Bucket))
-	if err != nil {
-		return client.ID{}, nil, 0, err
-	}
-	d := b.Describe()
-	if d.Policy.PlacementGroup == "" {
-		return client.ID{}, nil, 0, nil
-	}
-	group, err := bucketID(d.Policy.PlacementGroup)
-	if err != nil || group == systemPlacementGroup {
-		return client.ID{}, nil, 0, errControlConflict
-	}
-	members, mask, err := s.pgMembers(d)
-	return client.ID(group), members, mask, err
-}
+
 func samePGRound(a, b pgRebuildRound) bool {
 	return a.Group == b.Group && a.ID == b.ID && a.Parent == b.Parent && a.Generation == b.Generation && a.Membership == b.Membership && a.Mask == b.Mask && bytes.Equal(a.Plan, b.Plan) && equalIDs(a.Members, b.Members)
 }
@@ -301,8 +285,8 @@ func (s *Server) pgRebuildPeer(ctx context.Context, m client.Message, actor clie
 		return nil, client.ErrProtocol
 	}
 	r := s.scopes
-	if m.Opcode == peerPGPolicyUpdate {
-		return s.applyPGPolicyUpdate(ctx, m.Body, actor)
+	if m.Opcode == peerPGPlacement {
+		return r.placementPeer(actor, m.Body)
 	}
 	if m.Opcode == peerPGRebuildRanges {
 		var req pgArchiveRequest
@@ -314,295 +298,9 @@ func (s *Server) pgRebuildPeer(ctx context.Context, m client.Message, actor clie
 	if m.Opcode == peerPGRebuildArchive {
 		return r.pgArchive(m.Body)
 	}
-	if m.Opcode == peerPGRebuildState {
-		var req pgRebuildStateRequest
-		if json.Unmarshal(m.Body, &req) != nil || !validPGRound(req.Round) {
-			return nil, client.ErrProtocol
-		}
-		a := req.Round
-		if req.Action > 2 || req.Action == 2 && !validPGCompletion(a) {
-			return nil, client.ErrProtocol
-		}
-		if actor != a.Members[0] || !hasControlNode(a.Members, r.node) {
-			return nil, ErrBucketForbidden
-		}
-		if req.Action == 2 && a.Cancelled {
-			return nil, r.acceptPGCancellation(a)
-		}
-		// A newly admitted participant imports the committed PG chain before READY.
-		r.mu.Lock()
-		state := r.pgStates[a.Group]
-		generation := uint64(0)
-		if state != nil {
-			generation = state.Generation
-		}
-		r.mu.Unlock()
-		if generation+1 < a.Generation {
-			if err := r.syncPGArchive(ctx, actor, a.Group); err != nil {
-				return nil, err
-			}
-		}
-		s.opMu.Lock()
-		defer s.opMu.Unlock()
-		group, members, mask, err := s.pgForPlan(mustDecodePGPlan(a.Plan))
-		if err != nil {
-			return nil, err
-		}
-		if s.controlBlocksPG(mustDecodePGPlan(a.Plan).Before.Bucket) {
-			return nil, fail(503, "PG configuration change is pending")
-		}
-		if group != a.Group || !equalIDs(members, a.Members) || mask != a.Mask || s.currentSystem.Load().manifest.Membership.Epoch != a.Membership {
-			return nil, errControlConflict
-		}
-		r.mu.Lock()
-		old, completed := r.pgRounds[a.ID]
-		r.mu.Unlock()
-		if completed {
-			if !samePGRound(old, a) || req.Action == 2 && !samePGCompletion(old, a) {
-				return nil, errControlConflict
-			}
-			return nil, nil
-		}
-		if req.Action == 2 && a.Commit != nil && !a.Cancelled {
-			if a.Commit.ID != a.ID {
-				return nil, errControlConflict
-			}
-			if err := r.observe(mustDecodePGPlan(a.Plan), *a.Commit); err != nil {
-				return nil, err
-			}
-		}
-		r.mu.Lock()
-		var promoted bool
-		defer func() {
-			r.mu.Unlock()
-			if promoted {
-				r.resumePG(group.String())
-			}
-		}()
-		state = r.pgStates[a.Group]
-		if old, ok := r.pgRounds[a.ID]; ok {
-			if !samePGRound(old, a) || req.Action == 2 && !samePGCompletion(old, a) {
-				return nil, errControlConflict
-			}
-			return nil, nil
-		}
-		if req.Action == 0 {
-			if state != nil && state.Active != nil {
-				if samePGRound(state.Active.Round, a) {
-					return nil, nil
-				}
-				return nil, fail(503, "PG rebuild already reserved")
-			}
-			generation := uint64(0)
-			var head [32]byte
-			if state != nil {
-				generation = state.Generation
-				head = state.Head
-			}
-			if generation == math.MaxUint64 || a.Generation != generation+1 || a.Parent != head {
-				return nil, errControlConflict
-			}
-			_, err = r.persist(rangePGPrepared, rangeEvent{PG: &a})
-			return nil, err
-		}
-		if state == nil || state.Active == nil || !samePGRound(state.Active.Round, a) {
-			return nil, errControlConflict
-		}
-		kind := uint16(rangePGStarted)
-		if req.Action == 2 {
-			kind = rangePGCompleted
-		} else if req.Action != 1 {
-			return nil, client.ErrProtocol
-		}
-		if req.Action == 1 && state.Active.Started {
-			return nil, nil
-		}
-		if req.Action == 2 && !state.Active.Started {
-			return nil, errControlConflict
-		}
-		_, err = r.persist(kind, rangeEvent{PG: &a})
-		if err == nil && kind == rangePGCompleted {
-			p := mustDecodePGPlan(a.Plan)
-			promoted = p.ReplicaPromote && p.Target == r.node
-		}
-		return nil, err
-	}
-	var req pgRebuildRequest
-	if m.Opcode != peerPGRebuildRequest || json.Unmarshal(m.Body, &req) != nil || req.Action > 2 {
-		return nil, client.ErrProtocol
-	}
-	p, err := decodeRangePlan(req.Plan)
-	if err != nil || p.Source != actor {
-		return nil, ErrBucketForbidden
-	}
-	if req.Action == 2 {
-		if req.Commit != nil {
-			return nil, client.ErrProtocol
-		}
-		return r.requestPGCancellation(ctx, p, req.Done)
-	}
-	group, members, mask, err := s.pgForPlan(p)
-	if err != nil {
-		return nil, err
-	}
-	if group == (client.ID{}) || members[0] != r.node {
-		return nil, ErrBucketForbidden
-	}
-	gateValue, _ := r.pgRuntime.gates.LoadOrStore(group, make(chan struct{}, 1))
-	gate := gateValue.(chan struct{})
-	select {
-	case gate <- struct{}{}:
-		defer func() { <-gate }()
-	default:
-		return nil, fail(503, "PG coordinator is already processing this group")
-	}
-	// Import any committed history the current coordinator missed while offline.
-	for _, node := range members {
-		if node != r.node {
-			if err = r.syncPGArchive(ctx, node, group); err != nil {
-				return nil, err
-			}
-		}
-	}
-	r.mu.Lock()
-	state := r.pgStates[group]
-	if completed, ok := r.pgRounds[p.id()]; ok {
-		r.mu.Unlock()
-		// A reply or the final source acknowledgement may have been lost.
-		// Completion at the coordinator alone does not release all members.
-		if err := r.completePG(ctx, completed); err != nil {
-			return nil, err
-		}
-		return json.Marshal(completed)
-	}
-	var round pgRebuildRound
-	if state != nil && state.Active != nil {
-		round = state.Active.Round
-		if round.ID != p.id() {
-			r.mu.Unlock()
-			return nil, fail(503, "another rebuild is active in this PG")
-		}
-	} else {
-		round = pgRebuildRound{Group: group, ID: p.id(), Generation: 1, Membership: p.Before.Membership, Mask: mask, Members: members, Plan: req.Plan}
-		if state != nil {
-			if state.Generation == math.MaxUint64 {
-				r.mu.Unlock()
-				return nil, volume.ErrRange
-			}
-			round.Generation = state.Generation + 1
-			round.Parent = state.Head
-		}
-	}
-	r.mu.Unlock()
-	if !equalIDs(round.Members, members) || round.Mask != mask {
-		return nil, errControlConflict
-	}
-	// Reserve/activate on the fixed PG participants only. No global slot is held.
-	for _, action := range []uint8{0, 1} {
-		for _, node := range round.Members {
-			if _, err = r.pgCall(ctx, node, peerPGRebuildState, pgRebuildStateRequest{action, round}); err != nil {
-				return nil, err
-			}
-		}
-	}
-	if req.Action == 1 || req.Action == 2 {
-		round.Cancelled = req.Action == 2
-		if req.Done.Node != p.Source || req.Done.RecordSequence == 0 {
-			return nil, client.ErrProtocol
-		}
-		round.Done = req.Done
-		round.Commit = req.Commit
-		if err = r.completePG(ctx, round); err != nil {
-			return nil, err
-		}
-	}
-	return json.Marshal(round)
-}
-
-// Release the source last, including retries after the coordinator committed.
-func (r *rangeManager) completePG(ctx context.Context, round pgRebuildRound) error {
-	p := mustDecodePGPlan(round.Plan)
-	var order []client.ID
-	for _, node := range round.Members {
-		if node != p.Source && node != round.Members[0] {
-			order = append(order, node)
-		}
-	}
-	if round.Members[0] != p.Source {
-		order = append(order, round.Members[0])
-	}
-	order = append(order, p.Source)
-	for _, node := range order {
-		if _, err := r.pgCall(ctx, node, peerPGRebuildState, pgRebuildStateRequest{2, round}); err != nil {
-			return err
-		}
-	}
-	return nil
+	return r.handleGenerationProgress(ctx, m, actor)
 }
 func mustDecodePGPlan(wire []byte) rangePlan { p, _ := decodeRangePlan(wire); return p }
-func (r *rangeManager) beginPG(ctx context.Context, p rangePlan) error {
-	group, members, _, err := r.server.pgForPlan(p)
-	if err != nil || group == (client.ID{}) {
-		return err
-	}
-	if p.Source == r.node {
-		r.mu.Lock()
-		_, completed := r.pgRounds[p.id()]
-		state := r.pgStates[group]
-		if state != nil && state.Active != nil && state.Active.Round.ID != p.id() {
-			r.mu.Unlock()
-			return fail(503, "an accepted PG round must finish before proposing another")
-		}
-		active := state != nil && state.Active != nil && state.Active.Round.ID == p.id()
-		if !completed && !active {
-			if old, ok := r.pgOffers[group]; ok {
-				if old.id() != p.id() {
-					r.mu.Unlock()
-					return fail(503, "a persisted PG proposal must finish first")
-				}
-			} else {
-				_, err = r.persist(rangePGOffered, rangeEvent{PGGroup: group, Plan: mustRangeWire(p)})
-				if err != nil {
-					r.mu.Unlock()
-					return err
-				}
-			}
-		}
-		r.mu.Unlock()
-	}
-	body, err := r.pgCall(ctx, members[0], peerPGRebuildRequest, pgRebuildRequest{Plan: mustRangeWire(p)})
-	if err != nil {
-		return err
-	}
-	var round pgRebuildRound
-	if json.Unmarshal(body, &round) != nil {
-		return client.ErrProtocol
-	}
-	if round.Cancelled {
-		return errControlConflict
-	}
-	return nil
-}
-func (r *rangeManager) finishPG(ctx context.Context, p rangePlan) error {
-	group, members, _, err := r.server.pgForPlan(p)
-	if err != nil || group == (client.ID{}) {
-		return err
-	}
-	r.mu.Lock()
-	t := r.txns[p.id()]
-	var done client.Proof
-	if t != nil {
-		done = t.sourceDone
-	}
-	var commit *rangeCommit
-	if t != nil && t.decision != nil {
-		copy := *t.decision
-		commit = &copy
-	}
-	r.mu.Unlock()
-	_, err = r.pgCall(ctx, members[0], peerPGRebuildRequest, pgRebuildRequest{Action: 1, Plan: mustRangeWire(p), Done: done, Commit: commit})
-	return err
-}
 
 // Archives contain completed generations, including the complete prior binding.
 // Only a contiguous chain can be imported; conflicting equal counters are fatal.
@@ -744,7 +442,7 @@ func (s *Server) controlBlocksPG(bucket client.ID) bool {
 		return false
 	}
 	claim := l.slot.Claim
-	return claim.GlobalBarrier || claim.Exclusion != nil || s.blocksPlacement(claim, bucket) || l.slot.Proposal != nil && (l.slot.Proposal.Kind == controlMembership || l.slot.Proposal.Kind == controlShutdown)
+	return claim.GlobalBarrier || claim.addsMembers() || s.blocksPlacement(claim, bucket) || l.slot.Proposal != nil && (l.slot.Proposal.Kind == controlMembership || l.slot.Proposal.Kind == controlShutdown)
 }
 
 // Reconnection retries archive catch-up independently of telemetry and other
@@ -821,27 +519,6 @@ func (r *rangeManager) abortPG(ctx context.Context, p rangePlan) error {
 	return err
 }
 
-func (r *rangeManager) ensurePGPrepared(ctx context.Context, p rangePlan) error {
-	group, _, _, err := r.server.pgForPlan(p)
-	if err != nil || group == (client.ID{}) {
-		return err
-	}
-	r.mu.Lock()
-	state := r.pgStates[group]
-	ready := state != nil && state.Active != nil && state.Active.Started && state.Active.Round.ID == p.id()
-	if completed, ok := r.pgRounds[p.id()]; ok {
-		ready = !completed.Cancelled
-	}
-	r.mu.Unlock()
-	if ready {
-		return nil
-	}
-	if p.Source != r.node {
-		return fail(409, "PG generation must be activated before reserving its ranges")
-	}
-	return r.beginPG(ctx, p)
-}
-
 // Only a committed membership change can retire an old participant binding.
 // Range ownership is reconciled by the global membership/force protocol first;
 // this clears scheduling shells, never decides data authority on a timeout.
@@ -877,4 +554,153 @@ func (r *rangeManager) retirePGMembershipFor(view *systemView) error {
 		}
 	}
 	return nil
+}
+
+// A source reports a durable range completion to the coordinator. The round
+// binding and DONE proof travel together so retries cannot complete a different
+// range or acknowledge a handoff for a different incarnation.
+func (r *rangeManager) finishPG(ctx context.Context, p rangePlan) error {
+	r.mu.Lock()
+	t := r.txns[p.id()]
+	if t == nil || p.Source != r.node || t.decision == nil || t.sourceDone.RecordSequence == 0 {
+		r.mu.Unlock()
+		return errControlConflict
+	}
+	req := pgRebuildRequest{Action: 1, Plan: mustRangeWire(p), Commit: t.decision, Done: t.sourceDone}
+	round, retained := r.retainedPGRoundLocked(p.id())
+	r.mu.Unlock()
+	if retained {
+		if round.Members[0] != r.node {
+			_, err := r.pgCall(ctx, round.Members[0], peerPGRebuildRequest, req)
+			return err
+		}
+		return r.finishInterruptedRound(ctx, round, req)
+	}
+	b, err := r.server.Bucket(volume.ID(p.Before.Bucket))
+	if err != nil {
+		return err
+	}
+	d := b.storageDescription()
+	members, err := r.placementMembers(d)
+	if err != nil {
+		return err
+	}
+	coordinator := r.server.currentSystem.Load().manifest.Coordinators[d.Policy.PlacementGroup]
+	if coordinator == (client.ID{}) {
+		coordinator = members[0]
+	}
+	if coordinator != r.node {
+		if _, err = r.pgCall(ctx, coordinator, peerPGRebuildRequest, req); err != nil {
+			return err
+		}
+	}
+	r.resumePG(d.Policy.PlacementGroup)
+	return nil
+}
+
+func (r *rangeManager) handleGenerationProgress(ctx context.Context, m client.Message, actor client.ID) ([]byte, error) {
+	if m.Opcode == peerPGRebuildState {
+		var msg pgRebuildStateRequest
+		if json.Unmarshal(m.Body, &msg) != nil || !validPGCompletion(msg.Round) || msg.Round.Members[0] != actor || !hasControlNode(msg.Round.Members, r.node) {
+			return nil, client.ErrProtocol
+		}
+		return nil, r.recordPGCompletion(msg.Round)
+	}
+	if m.Opcode != peerPGRebuildRequest {
+		return nil, client.ErrProtocol
+	}
+	var req pgRebuildRequest
+	if json.Unmarshal(m.Body, &req) != nil {
+		return nil, client.ErrProtocol
+	}
+	p, err := decodeRangePlan(req.Plan)
+	if err != nil || p.Source != actor || req.Done.Node != actor || req.Done.RecordSequence == 0 {
+		return nil, ErrBucketForbidden
+	}
+	if _, err = req.Done.MarshalBinary(); err != nil {
+		return nil, err
+	}
+	if req.Action == 2 {
+		if req.Commit != nil {
+			return nil, client.ErrProtocol
+		}
+		return r.requestPGCancellation(ctx, p, req.Done)
+	}
+	if req.Action != 1 || req.Commit == nil || !r.validCommit(&rangeTxn{plan: p}, *req.Commit, true) {
+		return nil, client.ErrProtocol
+	}
+	r.mu.Lock()
+	round, retained := r.retainedPGRoundLocked(p.id())
+	r.mu.Unlock()
+	if retained {
+		return nil, r.finishInterruptedRound(ctx, round, req)
+	}
+	b, err := r.server.Bucket(volume.ID(p.Before.Bucket))
+	if err != nil {
+		return nil, err
+	}
+	d := b.storageDescription()
+	members, err := r.placementMembers(d)
+	coordinator := r.server.currentSystem.Load().manifest.Coordinators[d.Policy.PlacementGroup]
+	if err != nil || !hasControlNode(members, r.node) || coordinator != (client.ID{}) && coordinator != r.node || !hasControlNode(members, actor) {
+		return nil, ErrBucketForbidden
+	}
+	if err = r.validatePublishedMove(p); err != nil {
+		return nil, err
+	}
+	if err = r.observe(p, *req.Commit); err != nil {
+		return nil, err
+	}
+	r.resumePG(d.Policy.PlacementGroup)
+	return nil, nil
+}
+
+// Unfinished rounds already in the journal retain their original identities.
+func (r *rangeManager) recordPGCompletion(a pgRebuildRound) error {
+	if !validPGCompletion(a) {
+		return client.ErrProtocol
+	}
+	if a.Cancelled {
+		return r.acceptPGCancellation(a)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if prior, ok := r.pgRounds[a.ID]; ok {
+		if !samePGCompletion(prior, a) {
+			return errControlConflict
+		}
+		return nil
+	}
+	state := r.pgStates[a.Group]
+	if state == nil || state.Active == nil || !state.Active.Started || !samePGRound(state.Active.Round, a) {
+		return errControlConflict
+	}
+	if err := r.observeLocked(mustDecodePGPlan(a.Plan), *a.Commit); err != nil {
+		return err
+	}
+	_, err := r.persist(rangePGCompleted, rangeEvent{PG: &a})
+	return err
+}
+func (r *rangeManager) completePG(ctx context.Context, a pgRebuildRound) error {
+	if !validPGCompletion(a) || a.Members[0] != r.node {
+		return errControlConflict
+	}
+	for _, member := range a.Members[1:] {
+		if _, err := r.pgCall(ctx, member, peerPGRebuildState, pgRebuildStateRequest{Round: a}); err != nil {
+			return err
+		}
+	}
+	return r.recordPGCompletion(a)
+}
+
+func (r *rangeManager) finishInterruptedRound(ctx context.Context, round pgRebuildRound, req pgRebuildRequest) error {
+	if !bytes.Equal(round.Plan, req.Plan) || round.Cancelled {
+		return errControlConflict
+	}
+	if round.Commit != nil && (*round.Commit != *req.Commit || round.Done != req.Done) {
+		return errControlConflict
+	}
+	round.Commit = req.Commit
+	round.Done = req.Done
+	return r.completePG(ctx, round)
 }

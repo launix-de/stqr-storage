@@ -51,6 +51,7 @@ func (r ReplicaRecord) IsAppend() bool   { return r.operation == opAppend }
 const replicaBytes = 256
 
 func replicaKey(id ID) indexKey   { k := requestKey(id); k[0] = 2; return k }
+func cleanupKey(id ID) indexKey   { k := requestKey(id); k[0] = 4; return k }
 func pendingKey(key Key) indexKey { k := objectKey(key); k[0] = 3; return k }
 
 func (v *Volume) loadReplica(id ID) (ReplicaRecord, bool, error) {
@@ -90,7 +91,7 @@ func (v *Volume) replicaAt(ptr uint64) (ReplicaRecord, error) {
 	if b[128] != 0 {
 		return r, ErrCorrupt
 	}
-	r.Request.Result = Result{Info: Info{Length: diskOrder.Uint64(b[112:]), Deleted: b[129] == 1}, Offset: diskOrder.Uint64(b[120:])}
+	r.Request.Result = Result{Info: Info{Generation: diskOrder.Uint64(b[232:]), Length: diskOrder.Uint64(b[112:]), Deleted: b[129] == 1}, Offset: diskOrder.Uint64(b[120:])}
 	r.Binding.Epoch, r.Binding.Sequence = diskOrder.Uint64(b[144:]), diskOrder.Uint64(b[152:])
 	copy(r.Binding.SetHash[:], b[160:192])
 	r.object = diskOrder.Uint64(b[200:])
@@ -102,6 +103,7 @@ func (v *Volume) replicaAt(ptr uint64) (ReplicaRecord, error) {
 	return r, nil
 }
 func (t *transaction) saveReplica(r *ReplicaRecord) error {
+	t.sb.ReplicaSequence = max(t.sb.ReplicaSequence, r.Binding.Sequence)
 	if r.base == 0 {
 		ptr, err := t.alloc(replicaBytes, true)
 		if err != nil {
@@ -135,9 +137,15 @@ func (t *transaction) saveReplica(r *ReplicaRecord) error {
 	diskOrder.PutUint64(b[208:], r.receipt)
 	diskOrder.PutUint64(b[216:], r.PreviousLength)
 	diskOrder.PutUint16(b[224:], r.AbortStatus)
+	diskOrder.PutUint64(b[232:], r.Request.Result.Info.Generation)
 	diskOrder.PutUint32(b[252:], checksum(b[:252]))
 	if err := t.patch(r.base, b); err != nil {
 		return err
+	}
+	if r.State == ReplicaAborted {
+		if err := t.linkOutcome(2, r.Request.Key, r.Request.ID, r.base); err != nil {
+			return err
+		}
 	}
 	return t.set(&t.sb.ObjectRoot, replicaKey(r.Request.ID), r.base)
 }
@@ -160,9 +168,7 @@ func (h *Handle) PrepareMutation(op uint8, k Key, offset, length uint64, src io.
 		return Result{}, ErrRange
 	}
 	opts.prepare = &binding
-	opts.Accepted = false
-	// The same native receive path reserves private final bytes before any slow
-	// source read. Replica durability is enforced by metadata commit afterwards.
+
 	return h.mutate(op, k, offset, length, src, expected, opts)
 }
 
@@ -271,15 +277,24 @@ func (h *Handle) RestoreReplicaAbort(record ReplicaRecord, opts Options) error {
 // ScanPendingReplicas preserves key ordering without retaining a metadata lock
 // across callbacks. Concurrent settlement can remove a later record naturally.
 func (h *Handle) ScanPendingReplicas(fn func(ReplicaRecord) error) error {
+	return h.scanReplicaWork(4, fn)
+}
+
+// ScanReplicaWork includes the primary's pending cleanup receipts. Neither
+// index contains terminal APPEND receipts or settled aborts.
+func (h *Handle) ScanReplicaWork(fn func(ReplicaRecord) error) error {
+	return h.scanReplicaWork(5, fn)
+}
+func (h *Handle) scanReplicaWork(end byte, fn func(ReplicaRecord) error) error {
 	if fn == nil {
 		return ErrRange
 	}
-	var after *Key
+	var after *indexKey
 	for {
 		rows, err := withReadResolver(h, func(v *Volume) ([]ReplicaRecord, error) {
-			lower, upper := indexKey{3}, indexKey{4}
+			lower, upper := indexKey{3}, indexKey{end}
 			if after != nil {
-				lower = pendingKey(*after)
+				lower = *after
 			}
 			var out []ReplicaRecord
 			stop := errors.New("pending replica page complete")
@@ -293,7 +308,11 @@ func (h *Handle) ScanPendingReplicas(fn func(ReplicaRecord) error) error {
 				}
 				// An aborted primary retains its pending index as an outbox until
 				// every replica learns the abort. It is valid recovery evidence.
-				if r.State == ReplicaPublished || x.Key != pendingKey(r.Request.Key) {
+				if x.Key[0] == 4 {
+					if r.State != ReplicaPublished || r.IsAppend() || x.Key != cleanupKey(r.Request.ID) {
+						return ErrCorrupt
+					}
+				} else if r.State == ReplicaPublished || x.Key != pendingKey(r.Request.Key) {
 					return ErrCorrupt
 				}
 				out = append(out, r)
@@ -318,13 +337,20 @@ func (h *Handle) ScanPendingReplicas(fn func(ReplicaRecord) error) error {
 				return err
 			}
 		}
-		cursor := rows[len(rows)-1].Request.Key
+		last := rows[len(rows)-1]
+		cursor := pendingKey(last.Request.Key)
+		if last.State == ReplicaPublished {
+			cursor = cleanupKey(last.Request.ID)
+		}
 		after = &cursor
 	}
 }
 
 func (h *Handle) DecideReplica(id ID, binding ReplicaBinding) error {
-	_, err := withReplicaMutation(h, id, func(v *Volume) (struct{}, error) {
+	return h.DecideReplicaWithOptions(id, binding, Options{})
+}
+func (h *Handle) DecideReplicaWithOptions(id ID, binding ReplicaBinding, opts Options) error {
+	_, err := withReplicaMutation(h, id, opts.Accepted, func(v *Volume) (struct{}, error) {
 		return struct{}{}, func() error {
 			r, ok, err := v.loadReplica(id)
 			if err != nil {
@@ -359,9 +385,19 @@ func (h *Handle) PublishReplica(id ID, binding ReplicaBinding) (Result, error) {
 
 // PublishReplicaWithOptions supplies transient admission identity at actual commit.
 func (h *Handle) PublishReplicaWithOptions(id ID, binding ReplicaBinding, opts Options) (Result, error) {
-	return withReplicaMutation(h, id, func(v *Volume) (Result, error) {
-		if err := v.flushDeferred(); err != nil {
-			return Result{}, err
+	return h.publishReplica(id, binding, opts, false)
+}
+
+// PublishPrimaryReplica schedules receipt cleanup in the publication transaction.
+func (h *Handle) PublishPrimaryReplica(id ID, binding ReplicaBinding, opts Options) (Result, error) {
+	return h.publishReplica(id, binding, opts, true)
+}
+func (h *Handle) publishReplica(id ID, binding ReplicaBinding, opts Options, primary bool) (Result, error) {
+	return withReplicaMutation(h, id, opts.Accepted, func(v *Volume) (Result, error) {
+		if !opts.Accepted {
+			if err := v.flushDeferred(); err != nil {
+				return Result{}, err
+			}
 		}
 		r, ok, err := v.loadReplica(id)
 		if err != nil {
@@ -420,13 +456,18 @@ func (h *Handle) PublishReplicaWithOptions(id ID, binding ReplicaBinding, opts O
 			return Result{}, err
 		}
 		if r.receipt != 0 {
-			if err = t.linkReceipt(id, r.receipt); err != nil {
+			if err = t.linkReceipt(id, r.receipt, r.Request.Key); err != nil {
 				return Result{}, err
 			}
 		}
 		r.State, r.object, r.receipt = ReplicaPublished, 0, 0
 		if err = t.saveReplica(&r); err != nil {
 			return Result{}, err
+		}
+		if primary && !r.IsAppend() {
+			if err = t.set(&t.sb.ObjectRoot, cleanupKey(id), r.base); err != nil {
+				return Result{}, err
+			}
 		}
 		if err = t.remove(&t.sb.ObjectRoot, pendingKey(r.Request.Key)); err != nil {
 			return Result{}, err
@@ -454,7 +495,7 @@ func (h *Handle) AbortReplicaPending(id ID, binding ReplicaBinding, status uint1
 	return h.abortReplica(id, binding, true, status)
 }
 func (h *Handle) abortReplica(id ID, binding ReplicaBinding, hold bool, status uint16) error {
-	_, err := withReplicaMutation(h, id, func(v *Volume) (struct{}, error) {
+	_, err := withReplicaMutation(h, id, false, func(v *Volume) (struct{}, error) {
 		return struct{}{}, func() error {
 			r, ok, err := v.loadReplica(id)
 			if err != nil || !ok {
@@ -503,7 +544,7 @@ func (h *Handle) abortReplica(id ID, binding ReplicaBinding, hold bool, status u
 }
 
 func (h *Handle) FinishReplicaAbort(id ID, binding ReplicaBinding) error {
-	_, err := withReplicaMutation(h, id, func(v *Volume) (struct{}, error) {
+	_, err := withReplicaMutation(h, id, false, func(v *Volume) (struct{}, error) {
 		return struct{}{}, func() error {
 			r, ok, err := v.loadReplica(id)
 			if err != nil {

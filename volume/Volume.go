@@ -107,6 +107,7 @@ type Volume struct {
 	ownerStamp         any
 	ownerFilter        func(Key, bool) bool
 	admission          Admission
+	compactAdmission   bool
 	observer           func(StorageSnapshot)
 	lowSpace           func()
 	lowSpaceThreshold  uint64
@@ -309,7 +310,7 @@ func Open(dev VolumeIO, o OpenOptions) (*Volume, error) {
 		if err := readFullAt(dev, raw, uint64(slot*PageSize)); err != nil {
 			return nil, err
 		}
-		if s.Format == 7 && uint64(slot) != s.Generation%2 && diskOrder.Uint16(raw[8:]) == 6 {
+		if s.Format == FormatVersion && uint64(slot) != s.Generation%2 && (diskOrder.Uint16(raw[8:]) == 6 || diskOrder.Uint16(raw[8:]) == 7) {
 			// Reuse the redundant header read already needed for torn-write detection.
 			if old, err := DecodeSuperblock(raw); err == nil {
 				prior = old
@@ -336,6 +337,12 @@ func Open(dev VolumeIO, o OpenOptions) (*Volume, error) {
 	if s.ReceiptRoot != 0 {
 		n, err := v.node(s.ReceiptRoot)
 		if err != nil || n.kind != treeReceipts {
+			return nil, ErrCorrupt
+		}
+	}
+	if s.OutcomeRoot != 0 {
+		n, err := v.node(s.OutcomeRoot)
+		if err != nil || n.kind != treeOutcomes {
 			return nil, ErrCorrupt
 		}
 	}

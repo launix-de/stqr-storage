@@ -3,10 +3,12 @@ package volume
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"io"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"testing"
 )
 
@@ -20,7 +22,7 @@ func TestPhysicalAccountingReconstructionAndAtomicAdmission(t *testing.T) {
 	if err = v.SetAdmission(func(change StorageChange) (uint64, error) {
 		after := change.After
 		for _, u := range after {
-			if u.Physical > 200<<10 {
+			if u.Physical > (200<<10)+PageSize { // Includes the secondary outcome root.
 				return 0, ErrFull
 			}
 		}
@@ -266,5 +268,51 @@ func TestImportShadowMarkersSurviveSnapshotAndAccountingRebuild(t *testing.T) {
 	charged, err := h.StorageUsageWhere(func(k Key) bool { return k.Bucket == imported.Bucket }, true)
 	if err != nil || charged != 0 {
 		t.Fatal("shadow receipt charged as canonical", charged, err)
+	}
+}
+
+func BenchmarkCompactQuotaOverwrite(b *testing.B) {
+	for _, count := range []int{1, 64, 1024} {
+		b.Run(strconv.Itoa(count), func(b *testing.B) {
+			dev, err := NewMemory(32 << 20)
+			if err != nil {
+				b.Fatal(err)
+			}
+			v, err := Format(dev, FormatOptions{Class: RAM})
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer v.Close()
+			h, err := v.Open(true)
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer h.Close()
+			key := testKey(1)
+			for i := 1; i <= count; i++ {
+				binary.BigEndian.PutUint64(key.Bucket[:], uint64(i))
+				if _, err = h.Put(key, []byte("aaaa"), Options{}); err != nil {
+					b.Fatal(err)
+				}
+			}
+			var compact int
+			if err = v.SetCompactAdmission(func(c StorageChange) (uint64, error) {
+				if c.Unchanged {
+					compact++
+				}
+				return 0, nil
+			}, func(StorageSnapshot) {}); err != nil {
+				b.Fatal(err)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if _, err = h.Put(key, []byte{byte(i), 1, 2, 3}, Options{}); err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.StopTimer()
+			b.ReportMetric(float64(compact)/float64(b.N), "compact/op")
+		})
 	}
 }

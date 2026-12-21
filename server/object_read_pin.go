@@ -130,6 +130,7 @@ func (b *Bucket) pinLocalRead(ctx context.Context, p principal, id volume.Object
 		if err != nil {
 			return nil, BucketDescription{}, volume.Info{}, err
 		}
+		image := b.server.placement.Load()
 		pin, d, prior, err := func() (*volume.PinnedRead, BucketDescription, volume.Info, error) {
 			defer admission.Close()
 			description, e := b.authorize(p, BucketRead)
@@ -173,9 +174,15 @@ func (b *Bucket) pinLocalRead(ctx context.Context, p principal, id volume.Object
 		}
 		var wait *metadataAdmissionWait
 		if !errors.As(err, &wait) {
+			if check := b.verifyReadCopy(ctx, id, image); check != nil {
+				if pin != nil {
+					pin.Close()
+				}
+				return nil, d, volume.Info{}, check
+			}
 			return pin, d, prior, err
 		}
-		ready, e := b.server.waitUserMetadata(ctx, wait.volume)
+		ready, e := b.server.waitUserMetadata(ctx, wait.volume, b.ID())
 		if e != nil {
 			return nil, d, prior, e
 		}

@@ -30,7 +30,7 @@ type blockedCensusIO struct {
 
 func (b *blockedCensusIO) ReadAt(p []byte, off int64) (int, error) {
 	n, err := b.VolumeIO.ReadAt(p, off)
-	if n >= 8 && (bytes.Contains(p[:n], []byte("OBJ2")) || bytes.Contains(p[:n], []byte("OBJ3")) || bytes.Contains(p[:n], []byte("OBJ4"))) && b.blocked.CompareAndSwap(false, true) {
+	if n >= 8 && (bytes.Contains(p[:n], []byte("OBJ2")) || bytes.Contains(p[:n], []byte("OBJ3")) || bytes.Contains(p[:n], []byte("OBJ4")) || bytes.Contains(p[:n], []byte("OBJ5")) || bytes.Contains(p[:n], []byte("OBJ6"))) && b.blocked.CompareAndSwap(false, true) {
 		close(b.entered)
 		<-b.release
 	}
@@ -349,7 +349,7 @@ type countCensusIO struct {
 
 func (c *countCensusIO) ReadAt(p []byte, off int64) (int, error) {
 	n, err := c.VolumeIO.ReadAt(p, off)
-	if n >= 8 && (bytes.Contains(p[:n], []byte("OBJ2")) || bytes.Contains(p[:n], []byte("OBJ3")) || bytes.Contains(p[:n], []byte("OBJ4"))) {
+	if n >= 8 && (bytes.Contains(p[:n], []byte("OBJ2")) || bytes.Contains(p[:n], []byte("OBJ3")) || bytes.Contains(p[:n], []byte("OBJ4")) || bytes.Contains(p[:n], []byte("OBJ5")) || bytes.Contains(p[:n], []byte("OBJ6"))) {
 		c.records.Add(1)
 	}
 	return n, err
@@ -434,6 +434,16 @@ func TestStorageWarmupReplaysSourceFenceBeforeReads(t *testing.T) {
 		s.Close()
 		t.Fatal(err)
 	}
+	unaffected := volume.ObjectID{0x90}
+	original, err := s.Bucket(volume.ID(bucket))
+	if err != nil {
+		s.Close()
+		t.Fatal(err)
+	}
+	if _, err = original.Put(ctx, userPrincipal(t, s), unaffected, []byte("right"), parallelOpts()); err != nil {
+		s.Close()
+		t.Fatal(err)
+	}
 	before, ok := s.routingPatch(volume.ID(bucket), volume.ObjectID(id))
 	if !ok {
 		s.Close()
@@ -505,8 +515,8 @@ func TestStorageWarmupReplaysSourceFenceBeforeReads(t *testing.T) {
 	if data, _, err := b.Get(ctx, userPrincipal(t, s), volume.ObjectID(id)); statusOf(err) != 503 {
 		t.Fatal("served fenced old-source copy", string(data), err)
 	}
-	if err = s.checkObjectOwner(volume.ID(bucket), volume.ObjectID{0x90}, true); err != nil {
-		t.Fatal("unaffected range blocked", err)
+	if data, _, err := b.Get(ctx, userPrincipal(t, s), unaffected); err != nil || string(data) != "right" {
+		t.Fatal("unaffected range blocked", string(data), err)
 	}
 }
 
@@ -534,36 +544,14 @@ func TestStorageWarmupReadonlyCOWDoesNotWriteStorage(t *testing.T) {
 		beforeWrites += stats.WriteOps
 		beforeSyncs += stats.SyncOps
 	}
-	capture := client.Encoder{}
-	capture.ID(bucket)
-	capture.B = append(capture.B, id[:]...)
-	capture.Bool(false)
-	capture.Bool(false)
-	raw, err := s.cowPeerMessage(context.Background(), client.Message{Kind: client.Request, Opcode: peerCowCapture, Body: capture.B})
-	if err != nil {
-		t.Fatal(err)
+	snap, err := s.cowCaptureLocal(t.Context(), volume.ID(bucket), volume.ObjectID(id), false)
+	if err != nil || snap == nil {
+		t.Fatal("missing read capture", err)
 	}
-	d := client.Decoder{B: raw}
-	if !d.Bool() {
-		t.Fatal("missing read capture")
-	}
-	snapshot := d.ID()
-	read := client.Encoder{}
-	read.ID(snapshot)
-	read.U64(0)
-	read.U64(uint64(len("persistent warmup payload")))
-	raw, err = s.cowPeerMessage(context.Background(), client.Message{Kind: client.Request, Opcode: peerCowRead, Body: read.B})
-	if err != nil {
-		t.Fatal(err)
-	}
-	d = client.Decoder{B: raw}
-	if string(d.Blob()) != "persistent warmup payload" || d.Done() != nil {
-		t.Fatal("incorrect inherited read")
-	}
-	closeBody := client.Encoder{}
-	closeBody.ID(snapshot)
-	if _, err = s.cowPeerMessage(context.Background(), client.Message{Kind: client.Request, Opcode: peerCowClose, Body: closeBody.B}); err != nil {
-		t.Fatal(err)
+	defer snap.close()
+	data := make([]byte, snap.Info.Length)
+	if _, err = snap.Data.ReadAt(data, 0); err != nil || string(data) != "persistent warmup payload" {
+		t.Fatal("incorrect inherited read", err)
 	}
 	var writes, syncs uint64
 	for _, v := range s.quotaVolumes() {

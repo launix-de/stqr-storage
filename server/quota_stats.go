@@ -8,13 +8,6 @@ import (
 	"reflect"
 )
 
-// Existing heartbeat BucketStats carry maintained counters, not an additional
-// dashboard poll or a scan of every object's index. No node/config lock is
-// required: images are atomically published and immutable; traffic reads use
-// bucketMu plus atomic counters. Never acquire a Volume lock on this path.
-func (s *Server) collectQuotaStats(snap *client.StatsSnapshot, filter client.StatsFilter) {
-	_ = s.collectQuotaStatsMetadata(nil, snap, filter)
-}
 func (s *Server) collectQuotaStatsMetadata(ctx context.Context, snap *client.StatsSnapshot, filter client.StatsFilter) error {
 	// Cold usage is unknown, never an empty bucket or spendable allowance.
 	if s.storageWarming.Load() {

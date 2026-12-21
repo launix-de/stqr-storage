@@ -4,8 +4,6 @@ package server
 import (
 	"context"
 	"github.com/launix-de/stqr-storage/internal/memorybudget"
-	"sort"
-	"strings"
 	"sync"
 	"time"
 
@@ -115,6 +113,7 @@ func (s *Server) startPeerObservation(p *peerConnection) error {
 	}
 	s.peerStats[p.Node] = observation
 	s.peerStatsMu.Unlock()
+	s.controller.notify()
 	go func() {
 		defer s.workers.Done()
 		defer func() {
@@ -253,6 +252,7 @@ func (s *Server) observePeer(p *peerConnection, observation *peerObservation) {
 		drains := frame.ReasonBits & (1 << 3)
 		if !topology.ready || topology.state != frame.NodeState || topology.volumes != len(frame.Volumes) || topology.drains != drains {
 			topology.ready, topology.state, topology.volumes, topology.drains = true, frame.NodeState, len(frame.Volumes), drains
+			s.controller.notify()
 			s.scopes.requestRebuild()
 		}
 		s.broadcastStats(owned.Snapshot)
@@ -282,19 +282,3 @@ func (s *Server) withStatsSnapshots(f client.StatsFilter, consume func(client.St
 
 // Compatibility/test helper returning independent caller-owned values. Serving
 // subscriptions use withStatsSnapshots so no shallow slice escapes cache credit.
-
-func (s *Server) statsSnapshots(f client.StatsFilter) []client.StatsSnapshot {
-	var snapshots []client.StatsSnapshot
-	s.withStatsSnapshots(f, func(snapshot client.StatsSnapshot) {
-		copy := snapshot
-		copy.Volumes = append([]client.VolumeStats(nil), snapshot.Volumes...)
-		for i := range copy.Volumes {
-			copy.Volumes[i].Path = strings.Clone(copy.Volumes[i].Path)
-		}
-		copy.Buckets = append([]client.BucketStats(nil), snapshot.Buckets...)
-		copy.Ranges = append([]client.RangeStats(nil), snapshot.Ranges...)
-		snapshots = append(snapshots, copy)
-	})
-	sort.Slice(snapshots, func(i, j int) bool { return snapshots[i].Node.String() < snapshots[j].Node.String() })
-	return snapshots
-}

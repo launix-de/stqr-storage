@@ -251,7 +251,7 @@ func (v *Volume) dedupeAt(ptr uint64) (dedupe, error) {
 	if b[100] != 0 {
 		return d, ErrCorrupt
 	}
-	d.Result = Result{Info: Info{Length: diskOrder.Uint64(b[92:]), Deleted: b[101] != 0}, Offset: diskOrder.Uint64(b[104:])}
+	d.Result = Result{Info: Info{Generation: diskOrder.Uint64(b[112:]), Length: diskOrder.Uint64(b[92:]), Deleted: b[101] != 0}, Offset: diskOrder.Uint64(b[104:])}
 	return d, nil
 }
 func (t *transaction) saveReceipt(id ID, d dedupe) error {
@@ -265,7 +265,7 @@ func (t *transaction) saveReceipt(id ID, d dedupe) error {
 	if t.sb.UpgradePending && t.sb.ReceiptRoot == 0 {
 		return t.set(&t.sb.ObjectRoot, requestKey(id), off)
 	}
-	return t.linkReceipt(id, off)
+	return t.linkReceipt(id, off, d.Key)
 }
 func (t *transaction) writeReceipt(d dedupe) (uint64, error) {
 	b := make([]byte, receiptBytes)
@@ -282,6 +282,7 @@ func (t *transaction) writeReceipt(d dedupe) (uint64, error) {
 		b[101] = 1
 	}
 	diskOrder.PutUint64(b[104:], d.Result.Offset)
+	diskOrder.PutUint64(b[112:], d.Result.Info.Generation)
 	diskOrder.PutUint32(b[140:], checksum(b[:140]))
 	off, e := t.alloc(receiptBytes, true)
 	if e != nil {
@@ -341,12 +342,40 @@ func (v *Volume) forgetRequestsLocked(ids []ID) error {
 			continue
 		}
 		if hasReplica {
+			if r.State == ReplicaPublished && !r.IsAppend() {
+				ptr, err := v.lookup(cleanupKey(id))
+				if err != nil {
+					return err
+				}
+				if ptr != 0 {
+					if ptr != r.base {
+						return ErrCorrupt
+					}
+					if err = t.remove(&t.sb.ObjectRoot, cleanupKey(id)); err != nil {
+						return err
+					}
+				}
+			}
+			if r.State == ReplicaAborted {
+				if err := t.unlinkOutcome(2, r.Request.Key, id); err != nil {
+					return err
+				}
+			}
 			t.release(r.base, replicaBytes, true)
 			if e = t.remove(&t.sb.ObjectRoot, replicaKey(id)); e != nil {
 				return e
 			}
 		}
 		if off != 0 {
+			if t.sb.OutcomeRoot != 0 {
+				d, err := v.dedupeAt(off)
+				if err != nil {
+					return err
+				}
+				if err = t.unlinkOutcome(1, d.Key, id); err != nil {
+					return err
+				}
+			}
 			t.release(off, receiptBytes, true)
 			inReceiptTree := false
 			if t.sb.ReceiptRoot != 0 {
@@ -713,7 +742,7 @@ func (v *Volume) mutateCoreBody(op uint8, k Key, offset, length uint64, src io.R
 			spans = append(retained, spans...)
 			sort.Slice(spans, func(i, j int) bool { return spans[i].Offset < spans[j].Offset })
 		}
-		o = &object{Info: Info{Length: newLength, Deleted: op == opDelete}, Spans: spans, Segmented: op == opAppend || len(spans) > 1}
+		o = &object{Info: Info{Length: newLength, Deleted: op == opDelete, Generation: opts.Generation}, Spans: spans, Segmented: op == opAppend || len(spans) > 1}
 		if err = t.writeObject(o); err != nil {
 			return Result{}, err
 		}
@@ -857,7 +886,7 @@ func (v *Volume) mutateCoreBody(op uint8, k Key, offset, length uint64, src io.R
 		o.ListHead = 0
 		o.ListTail = 0
 	}
-	o.Info = Info{Length: newLength, Deleted: op == opDelete}
+	o.Info = Info{Length: newLength, Deleted: op == opDelete, Generation: opts.Generation}
 	if old != nil && !old.Info.Deleted {
 		t.sb.Objects--
 		t.sb.LogicalBytes -= old.Info.Length

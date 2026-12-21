@@ -50,6 +50,7 @@ func checkDaemonRangeHandoff(t *testing.T, source, target *daemonTestNode, bucke
 	if err != nil {
 		t.Fatal(err)
 	}
+	publishDaemonMove(t, ctx, source.node, p)
 	r := source.node.scopes
 	// A declined target must close the offer on both sides, including an old
 	// delayed RESERVE. A fresh attempt on the same unchanged parent is valid.
@@ -80,7 +81,7 @@ func checkDaemonRangeHandoff(t *testing.T, source, target *daemonTestNode, bucke
 	if _, err := r.call(ctx, p.Target, peerRangeReserve, mustRangeWire(p)); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := r.sendSnapshot(ctx, p, false); err != nil {
+	if err := r.stageTestPage(ctx, p); err != nil {
 		t.Fatal(err)
 	}
 	if err := r.cancelBeforeFence(ctx, p, errors.New("test interrupts bulk offer")); err == nil {
@@ -124,11 +125,13 @@ func checkDaemonRangeHandoff(t *testing.T, source, target *daemonTestNode, bucke
 	if _, err := r.call(ctx, p.Target, peerRangeReserve, mustRangeWire(p)); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := r.sendSnapshot(ctx, p, false); err != nil {
-		t.Fatal("bulk snapshot", err)
+	r.mu.Lock()
+	tx := r.txns[p.id()]
+	r.mu.Unlock()
+	if err := r.streamDiff(ctx, p, tx); err != nil {
+		t.Fatal("stream", err)
 	}
-	// A fresh client learns both endpoints after the import. The target's
-	// staged copy must remain invisible even after CURRENT accepts a write.
+	// Foreground writes on released keys must survive a restart before READY.
 	admin := source.node.cfg.Auth.BootstrapAdmin
 	reader, err := client.Dial(ctx, target.node.cfg.Node.Advertise, admin.Username, admin.Password, client.ID(bucket), "fs")
 	if err != nil {
@@ -238,39 +241,6 @@ func (p *gatedLeaveRelease) Release(ctx context.Context, node client.ID, decisio
 		return client.Proof{}, fail(503, "test gates ALL release")
 	}
 	return p.controlParticipants.Release(ctx, node, decision, certificate)
-}
-
-func startAutomaticDaemonPair(t *testing.T, automatic ...bool) (*daemonTestNode, *daemonTestNode) {
-	t.Helper()
-	auto := len(automatic) == 0 || automatic[0]
-	source := startDaemonTestNode(t, filepath.Join(t.TempDir(), "source.yaml"), nil, auto)
-	cfg := copyConfig(source.node.cfg)
-	cfg.Node.ID = newID()
-	cfg.Node.Name = "extension-peer"
-	cfg.Node.DataDir = "."
-	cfg.Volumes = nil
-	cfg.Peers = []PeerConfig{{NodeID: source.node.cfg.Node.ID, URL: source.node.cfg.Node.Advertise}}
-	cfg.ControlVersion = 0
-	cfg.RangeVersion = 0
-	cfg.QuotaVersion = 0
-	cfg.PeerDirectoryVersion = 0
-	cfg.BucketCatalogVersion = 0
-	cfg.PlacementGroupsVersion = 0
-	cfg.JoinPending = true
-	cfg.Auth.BootstrapAdmin = BootstrapAdmin{}
-	target := startDaemonTestNode(t, filepath.Join(t.TempDir(), "target.yaml"), &cfg, auto)
-	deadline := time.Now().Add(20 * time.Second)
-	for {
-		a, b := source.node.currentSystem.Load(), target.node.currentSystem.Load()
-		if a != nil && b != nil && a.root == b.root && len(a.manifest.Membership.Members) == 2 {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("automatic admission timed out")
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
-	return source, target
 }
 
 // Production automatic planning, not a test-selected handoff, must make more
@@ -478,7 +448,7 @@ func TestDaemonRAMRuntimeResetFencesOldRetries(t *testing.T) {
 	deadline := time.Now().Add(10 * time.Second)
 	for {
 		patch, known := node.node.routingPatch(draft.ID(), volume.ObjectID(oid))
-		if known && patch.Entries[0].Runtime == node.node.boot {
+		if known && patch.Entries[0].Runtime == ramIdentity(node.node.boot, client.ID(draft.ID())) {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -522,27 +492,16 @@ func TestDaemonRAMNodeDrainPreservesLiveRuntime(t *testing.T) {
 	if status != 201 {
 		t.Fatal("create RAM bucket", status)
 	}
-	var oid client.ObjectID
-	deadline := time.Now().Add(20 * time.Second)
-	for {
-		found := false
-		for i := 0; i < 256; i++ {
-			candidate := client.ObjectID{byte(i)}
-			patch, known := source.node.routingPatch(draft.ID(), volume.ObjectID(candidate))
-			if known && patch.Entries[0].Locations[0].Node == source.node.control.ledger.node {
-				oid, found = candidate, true
-				break
-			}
-		}
-		if found {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("no source-owned RAM range")
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
 	admin := source.node.cfg.Auth.BootstrapAdmin
+	var oid client.ObjectID
+	patch, known := source.node.routingPatch(draft.ID(), volume.ObjectID(oid))
+	if !known {
+		t.Fatal("missing RAM placement")
+	}
+	if patch.Entries[0].Locations[0].Node == target.node.control.ledger.node {
+		source, target = target, source
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	c, err := client.Dial(ctx, source.node.cfg.Node.Advertise, admin.Username, admin.Password, client.BucketID(draft.ID()), "fs")
@@ -557,7 +516,7 @@ func TestDaemonRAMNodeDrainPreservesLiveRuntime(t *testing.T) {
 	}
 	e := client.Encoder{}
 	e.ID(source.node.control.ledger.node)
-	_, status, _ = adminBucketMessage(t, source.node, client.NodeDrain, e.B)
+	status, _ = bucketHTTPReply(t, source.node, client.Message{Kind: client.Request, Opcode: client.NodeDrain, ID: client.NewRequestID(), Body: e.B}, admin.Username, admin.Password)
 	if status != 202 {
 		t.Fatal("RAM source drain", status)
 	}
@@ -684,7 +643,7 @@ func TestDaemonExtensionWithConcentratedObjectHashes(t *testing.T) {
 	}
 	for _, node := range []*Server{source.node, target.node} {
 		b, err := node.Bucket(bucket.ID())
-		if err != nil || !b.Describe().Policy.Limits.Unlimited || node.bucketFrozen(bucket.ID()) {
+		if err != nil || !b.Describe().Policy.Limits.Unlimited || node.controlBusy(client.ID(bucket.ID()), node.controlClaimWrites) {
 			t.Fatal("failed shrink leaked policy or mutation fence", err)
 		}
 	}

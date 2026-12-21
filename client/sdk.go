@@ -497,6 +497,9 @@ func (c *Client) do(ctx context.Context, opcode uint16, body []byte, id RequestI
 				if partial := partialStreamError(ctx, e); partial != nil {
 					return wireReply{}, partial
 				}
+				if websocket.IsCloseError(e, websocket.ClosePolicyViolation) {
+					return wireReply{}, ErrUnauthorized
+				}
 			}
 			var status *StatusError
 			if errors.As(e, &status) && (status.Status == 301 || status.Status == 302) {
@@ -555,7 +558,9 @@ func (c *Client) do(ctx context.Context, opcode uint16, body []byte, id RequestI
 		if !(status != nil && status.Status == 503) && !errors.As(e, &network) && !errors.As(e, &closed) && !errors.Is(e, io.EOF) && !errors.Is(e, ErrClosed) && !errors.Is(e, websocket.ErrCloseSent) {
 			return wireReply{}, e
 		}
-		if objectMessage(m) {
+		// A busy key is not a failed connection. In particular a transient
+		// 503 must not disable subscriptions to every object on this node.
+		if objectMessage(m) && status == nil {
 			c.mu.Lock()
 			if c.paused == nil {
 				c.paused = make(map[ID]bool)

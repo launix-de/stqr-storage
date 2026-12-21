@@ -9,7 +9,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -37,7 +36,7 @@ func dashboardPluginsBrowser(t *testing.T, cluster bool) {
 		source, target := startAutomaticDaemonPair(t)
 		s, storage = source.node, target.node
 	} else {
-		s = testServer(t)
+		s = startDaemonTestNode(t, t.TempDir()+"/node.yaml", nil, true).node
 		storage = s
 	}
 	pluginDir := t.TempDir()
@@ -61,15 +60,13 @@ export async function open({bucket,windows,ui,signal}) {
 		t.Fatal(err)
 	}
 	addTestVolume(t, storage, "plugins", "hdd", 96<<20)
-	host := httptest.NewServer(s.Handler())
-	defer host.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 	ids := map[string]string{}
 	dial := func(format string) *client.Client {
 		b, _ := createProtocolBucket(t, s, "plugin-"+format)
 		ids[format] = b.ID().String()
-		c, e := client.Dial(ctx, host.URL, a.Username, a.Password, client.ID(b.ID()), format)
+		c, e := client.Dial(ctx, s.cfg.Node.Advertise, a.Username, a.Password, client.ID(b.ID()), format)
 		if e != nil {
 			t.Fatal(e)
 		}
@@ -138,7 +135,7 @@ export async function open({bucket,windows,ui,signal}) {
 	badCSSClient.Close()
 	ids["admin"] = systemBucket.String()
 	sum := sha256.Sum256(largePayload)
-	input, _ := json.Marshal(map[string]any{"url": host.URL, "username": a.Username, "password": a.Password, "ids": ids, "largeSHA256": hex.EncodeToString(sum[:])})
+	input, _ := json.Marshal(map[string]any{"url": s.cfg.Node.Advertise, "username": a.Username, "password": a.Password, "ids": ids, "largeSHA256": hex.EncodeToString(sum[:])})
 	cmd := exec.CommandContext(ctx, "node", "dashboard_plugins_browser.mjs")
 	cmd.Stdin = bytes.NewReader(input)
 	out, e := cmd.CombinedOutput()
@@ -148,7 +145,7 @@ export async function open({bucket,windows,ui,signal}) {
 	t.Log(string(out))
 	// JS mutations must remain compatible with the actual Go clients.
 	bdID, _ := parseID(ids["bd"])
-	verify, e := client.Dial(ctx, host.URL, a.Username, a.Password, client.ID(bdID), "bd")
+	verify, e := client.Dial(ctx, s.cfg.Node.Advertise, a.Username, a.Password, client.ID(bdID), "bd")
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -165,7 +162,7 @@ export async function open({bucket,windows,ui,signal}) {
 		t.Fatalf("payload %q: %v", got, e)
 	}
 	s3ID, _ := parseID(ids["s3"])
-	check, e := client.Dial(ctx, host.URL, a.Username, a.Password, client.ID(s3ID), "s3")
+	check, e := client.Dial(ctx, s.cfg.Node.Advertise, a.Username, a.Password, client.ID(s3ID), "s3")
 	if e != nil {
 		t.Fatal(e)
 	}

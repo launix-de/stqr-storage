@@ -15,9 +15,9 @@ type bucketReplicationStatus struct {
 }
 
 type placementBucketCounters struct {
-	copies   map[int]uint64
-	states   [6]uint64
-	versions map[uint64]uint64
+	copies  map[int]uint64
+	states  [6]uint64
+	unbound bool
 }
 
 type groupReplicationStatus struct {
@@ -55,6 +55,10 @@ func (image *placementImage) prepareReplicationStatus(view *systemView) {
 				}
 			}
 			status.FailedRanges = addCapacity(counters.states[4], counters.states[5])
+		}
+		if status.Ranges == 0 && id != client.ID(systemBucket) {
+			status.MissingCopies = status.RequiredCopies
+			status.UnderreplicatedRanges = 1
 		}
 		image.replication[id] = status
 		if status.UnderreplicatedRanges > 0 {

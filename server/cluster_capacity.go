@@ -38,11 +38,6 @@ func (b *Bucket) clusterUsageAs(ctx context.Context, p principal, accounting str
 	return b.clusterUsageMode(ctx, p, accounting, false)
 }
 
-// Internal capacity aggregation reveals only the authorized bucket totals to clients.
-// Member nodes may query maintained counters for reservation accounting.
-func (b *Bucket) clusterUsage(ctx context.Context, p principal, internal bool) (uint64, error) {
-	return b.clusterUsageMode(ctx, p, b.storageDescription().Policy.Limits.Accounting, internal)
-}
 func (b *Bucket) clusterUsageMode(ctx context.Context, p principal, accounting string, internal bool) (uint64, error) {
 	s := b.server
 	entries := s.placement.Load().bucketEntries(client.ID(b.ID()))
@@ -190,7 +185,7 @@ func (s *Server) quotaCapacitySnapshotMode(ctx context.Context, id volume.ID, st
 		targetPolicy = selection[0]
 		group, maskVersion = selection[0].PlacementGroup, selection[0].PlacementMaskVersion
 	}
-	shares, err := s.quotaPreviewShares(ctx, view, id)
+	shares, err := s.plannedQuotaShares(ctx, view, id)
 	if err != nil {
 		return bucketQuotaCapacity{}, err
 	}

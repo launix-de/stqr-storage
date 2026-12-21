@@ -97,7 +97,7 @@ func TestUserDeleteExclusiveBuckets(t *testing.T) {
 }
 
 func TestUserDeleteBucketsDraftIsAtomicAndRejectsMaintenance(t *testing.T) {
-	s := testServer(t)
+	s := storageTestServer(t)
 	addTestVolume(t, s, "data", "hdd", 4<<20)
 	create, user := createUserMessage("draft-owner", "secret")
 	if _, status := s.dispatchAs(create, nil, userPrincipal(t, s)); status != 201 {
@@ -131,7 +131,7 @@ func TestUserDeleteBucketsDraftIsAtomicAndRejectsMaintenance(t *testing.T) {
 	if _, err := s.findAccount("draft-owner"); err != nil {
 		t.Fatal("uncommitted account deletion", err)
 	}
-	if len(draft.server.bucketJobs) != 0 {
+	if len(draft.server.cleanupJobs) != 0 {
 		t.Fatal("draft started physical cleanup")
 	}
 	if data, _, err := first.Get(context.Background(), userPrincipal(t, s), object); err != nil || string(data) != "keep until commit" {
@@ -142,6 +142,7 @@ func TestUserDeleteBucketsDraftIsAtomicAndRejectsMaintenance(t *testing.T) {
 func TestDaemonUserDeleteBucketsCommitsAcrossClusterAndRestart(t *testing.T) {
 	source, target := startAutomaticDaemonPair(t)
 	s := source.node
+	addTestVolume(t, s, "data", "hdd", 8<<20)
 	create, user := createUserMessage("cluster-owner", "secret")
 	if _, status := s.dispatchAs(create, nil, userPrincipal(t, s)); status != 201 {
 		t.Fatal(status)

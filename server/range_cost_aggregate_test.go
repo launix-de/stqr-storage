@@ -168,7 +168,7 @@ func TestRangePlannerDoesNotEnumerateStoredObjects(t *testing.T) {
 		t.Fatal("draining fixture must inspect a local virtual range")
 	}
 	before = v.IOStats()
-	if !s.scopes.rangeOnDraining(virtual, map[volume.ID]bool{v.Identity().VolumeID: true}) {
+	if !s.scopes.placementRequired(b.Describe(), patch.Entries[0], 1, map[client.ID]bool{}, nil) {
 		t.Fatal("live records on draining volume were treated as empty")
 	}
 	after = v.IOStats()

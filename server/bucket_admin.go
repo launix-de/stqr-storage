@@ -28,7 +28,7 @@ type bucketListEntry struct {
 }
 
 func bucketAdminOpcode(op uint16) bool {
-	return op == client.BucketListPage || op == client.BucketGroupCapacity || op == client.BucketCreateInGroup || op == client.BucketReleaseID || op >= 0x2003 && op <= 0x200a || op == client.BucketList || op == client.BucketQuotaCapacity
+	return op == client.BucketDetach || op == client.BucketListPage || op == client.BucketGroupCapacity || op == client.BucketCreateInGroup || op == client.BucketReleaseID || op >= 0x2003 && op <= 0x200a || op == client.BucketList || op == client.BucketQuotaCapacity
 }
 func encodeBucketAck(operation string, id volume.ID, running bool) []byte {
 	e := client.Encoder{}
@@ -43,6 +43,17 @@ func encodeBucketAck(operation string, id volume.ID, running bool) []byte {
 	e.ID(client.ID(id))
 	return e.B
 }
+func decodeBucketLimits(d *client.Decoder) (BucketLimits, uint64, error) {
+	accounting := d.U8()
+	limits := BucketLimits{Guaranteed: d.U64(), Unlimited: d.Bool(), Absolute: d.U64(), MetadataReservePPM: d.U32()}
+	expected := d.U64()
+	if accounting > 1 {
+		return limits, 0, ErrBucketInvalid
+	}
+	limits.Accounting = []string{"logical", "physical"}[accounting]
+	return limits, expected, d.Done()
+}
+
 func decodeBucketPolicy(d *client.Decoder) (volume.ID, string, BucketState, BucketPolicy) {
 	id := volume.ID(d.ID())
 	version := d.U64()
@@ -230,9 +241,6 @@ func (s *Server) executeBuckets(m client.Message, p principal) ([]byte, int, err
 		if receipt.Status >= 400 {
 			return nil, 0, fail(receipt.Status, "bucket operation was superseded")
 		}
-		if receipt.Running {
-			s.startBucketCleanup(replay.ID())
-		}
 		return encodeBucketAck(receipt.ID, replay.ID(), receipt.Running), receipt.Status, nil
 	}
 	d := client.Decoder{B: m.Body}
@@ -366,20 +374,23 @@ func (s *Server) executeBuckets(m client.Message, p principal) ([]byte, int, err
 					if err = bucketLocalPolicy(policy); err != nil {
 						return nil, 0, err
 					}
-					usage, e := b.logicalUsage()
-					if e != nil {
-						return nil, 0, e
+					// A metadata preview only publishes the desired placement.
+					// Only local conversion or an empty local shortcut needs usage.
+					data := policy
+					data.Version, data.Limits = description.Policy.Version, description.Policy.Limits
+					immediate := data == description.Policy
+					convert := (description.Policy.StorageStrategy == "ram") != (policy.StorageStrategy == "ram")
+					if !s.metadataPreview && !immediate && (convert || len(description.LocalVolumes) == 0) {
+						usage, e := b.logicalUsage()
+						if e != nil {
+							return nil, 0, e
+						}
+						if convert && usage != 0 {
+							return nil, 0, fail(501, "nonempty RAM/disk policy conversion is not implemented")
+						}
+						immediate = usage == 0 && len(description.LocalVolumes) == 0
 					}
-					if usage != 0 && (description.Policy.StorageStrategy == "ram") != (policy.StorageStrategy == "ram") {
-						return nil, 0, fail(501, "nonempty RAM/disk policy conversion is not implemented")
-					}
-					// A quota-only policy edit changes no object placement or
-					// encoding. Commit it with the administrative metadata instead
-					// of creating a rebuild job that has no data work to do.
-					unchangedDataPolicy := policy
-					unchangedDataPolicy.Version = description.Policy.Version
-					unchangedDataPolicy.Limits = description.Policy.Limits
-					if unchangedDataPolicy == description.Policy || usage == 0 && len(description.LocalVolumes) == 0 && !s.metadataPreview {
+					if immediate {
 						description.Policy = policy
 						description.DesiredPolicy = nil
 					} else {
@@ -395,6 +406,12 @@ func (s *Server) executeBuckets(m client.Message, p principal) ([]byte, int, err
 			if err == nil {
 				description = b.Describe()
 				switch m.Opcode {
+				case client.BucketDetach:
+					if len(description.ClonePeers) > 0 {
+						description.CloneDetach = true
+						receipt.Running = true
+						receipt.Status = 202
+					}
 				case client.BucketDelete:
 					if len(m.Body) > 16 {
 						deleteUsers = d.Bool()
@@ -453,14 +470,9 @@ func (s *Server) executeBuckets(m client.Message, p principal) ([]byte, int, err
 					}
 					description.Grants = out
 				case client.BucketSetQuota:
-					accounting := d.U8()
-					g := d.U64()
-					unlimited := d.Bool()
-					absolute := d.U64()
-					overhead := d.U32()
-					expected := d.U64()
-					if accounting > 1 {
-						return nil, 0, ErrBucketInvalid
+					limits, expected, err := decodeBucketLimits(&d)
+					if err != nil {
+						return nil, 0, err
 					}
 					if expected != description.Policy.Version {
 						return nil, 0, ErrBucketConflict
@@ -469,7 +481,7 @@ func (s *Server) executeBuckets(m client.Message, p principal) ([]byte, int, err
 						return nil, 0, ErrBucketInvalid
 					}
 					description.Policy.Version++
-					description.Policy.Limits = BucketLimits{Accounting: []string{"logical", "physical"}[accounting], Guaranteed: g, Unlimited: unlimited, Absolute: absolute, MetadataReservePPM: overhead}
+					description.Policy.Limits = limits
 				}
 			}
 		}
@@ -531,8 +543,8 @@ func (s *Server) executeBuckets(m client.Message, p principal) ([]byte, int, err
 	}
 	description.Receipts = append(description.Receipts, receipt)
 	if m.Opcode == client.BucketDelete && !s.metadataPreview {
-		if _, rebase := s.cowDeletionRebasePlan(description); rebase {
-			if err := s.requireCOWRebaseCompatibility(s.ctx); err != nil {
+		if len(description.ClonePeers) > 0 {
+			if err := s.requireDirectedCOWCompatibility(s.ctx); err != nil {
 				return nil, 0, err
 			}
 		}
@@ -558,9 +570,6 @@ func (s *Server) executeBuckets(m client.Message, p principal) ([]byte, int, err
 		}
 	}
 	s.updateAdminCapacity()
-	if m.Opcode == client.BucketDelete || description.DesiredPolicy != nil {
-		s.startBucketCleanup(saved.ID())
-	}
 	return encodeBucketAck(receipt.ID, target, receipt.Running), receipt.Status, nil
 }
 func (s *Server) updateAdminCapacity() {

@@ -3,6 +3,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"time"
 
 	"github.com/launix-de/stqr-storage/client"
@@ -42,21 +43,15 @@ func decodeQuotaGrant(body []byte) (quotaGrant, error) {
 }
 
 func (s *Server) quotaControlBusy(bucket client.ID) bool {
-	return s.controlBusy(bucket, s.controlQuotaClaimWrites)
+	return s.controlBusy(bucket, s.controlClaimWrites)
 }
 
 func (s *Server) quotaPeerMessage(m client.Message, actor client.ID) ([]byte, error) {
 	if m.Kind != client.Request || s.quotas == nil {
 		return nil, client.ErrProtocol
 	}
-	if m.Opcode == peerQuotaPreview {
-		return s.quotaPreview(m.Body, actor)
-	}
 	if m.Opcode == peerQuotaPhysical {
 		return s.quotaPhysicalSnapshot(m.Body, actor)
-	}
-	if m.Opcode == peerQuotaCheckpoint {
-		return s.quotaCheckpoint(m.Body, actor)
 	}
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
@@ -66,6 +61,29 @@ func (s *Server) quotaPeerMessage(m client.Message, actor client.ID) ([]byte, er
 	}
 	q := s.quotas
 	switch m.Opcode {
+	case peerQuotaCheckpoint:
+		return s.quotaCut(m.Body, actor, view)
+	case peerQuotaPreview:
+		if len(m.Body) != 16 {
+			return nil, client.ErrProtocol
+		}
+		id := volume.ID(m.Body)
+		usage := s.quotaUsage.Load()
+		if usage == nil {
+			return nil, volume.ErrAccountingNotReady
+		}
+		shares := map[string]uint64{}
+		for _, r := range view.manifest.QuotaReserves {
+			if r.Node != q.ledger.node || r.Bucket != client.ID(id) {
+				continue
+			}
+			rows, ok := usage.all[volume.ID(r.Volume)]
+			if !ok {
+				return nil, volume.ErrAccountingNotReady
+			}
+			shares[r.Volume.String()] = subtractCapacity(r.Backing, storagePhysical(rows, id))
+		}
+		return json.Marshal(shares)
 	case peerQuotaRequest:
 		d := client.Decoder{B: m.Body}
 		schema := d.U16()
@@ -161,13 +179,12 @@ func (s *Server) startQuotaWorker() {
 	s.workers.Add(1)
 	go func() {
 		defer s.workers.Done()
-		timer := time.NewTicker(time.Second)
-		defer timer.Stop()
+		retry := s.nextPendingQuotaRetry()
 		for {
 			select {
 			case <-s.ctx.Done():
 				return
-			case <-timer.C:
+			case <-retry:
 			case <-q.wake:
 			}
 			// Independent of request handlers: no peer's request queue waits
@@ -197,6 +214,7 @@ func (s *Server) startQuotaWorker() {
 					s.fulfillQuotaDemand(h)
 				}
 			}
+			retry = s.nextPendingQuotaRetry()
 		}
 	}()
 }
@@ -380,4 +398,19 @@ func (s *Server) donateQuota(id, bucket, epoch, actor client.ID, needed uint64, 
 	guard.Close()
 	g, err := l.debitLocked(quotaGrant{ID: id, Bucket: bucket, Epoch: epoch, Source: l.node, Target: actor, Bytes: amount}, free)
 	return g, amount, err
+}
+
+func (s *Server) nextPendingQuotaRetry() <-chan time.Time {
+	if len(s.pendingQuotaGrants()) != 0 {
+		return time.After(time.Second)
+	}
+	q := s.quotas
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for _, h := range q.demands {
+		if !h.exhausted && time.Now().Before(h.until) {
+			return time.After(time.Second)
+		}
+	}
+	return nil
 }

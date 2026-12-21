@@ -12,7 +12,7 @@ import (
 
 // The retired PIN/CLAIM operation must not create another bucket object.
 func TestRetiredReferenceOperationCannotWriteBucketObject(t *testing.T) {
-	s := testServer(t)
+	s := storageTestServer(t)
 	addTestVolume(t, s, "reference-metadata-boundary", "hdd", 8<<20)
 	b, _ := createProtocolBucket(t, s, "reference-metadata-boundary")
 	p := quotaPrincipal(t, s)

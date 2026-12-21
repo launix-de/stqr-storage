@@ -21,7 +21,7 @@ import (
 )
 
 func TestUserQuotaInheritedCloneIsLogicalAndPreimageDoesNotChargeAgain(t *testing.T) {
-	s := testServer(t)
+	s := storageTestServer(t)
 	addTestVolume(t, s, "quota-cow", "hdd", 32<<20)
 	p := prefixTestUser(t, s, "cow", 10)
 	src, _ := createProtocolBucket(t, s, "admin-base")
@@ -91,6 +91,7 @@ func TestUserQuotaDistributedCreditsAcrossOwnedBuckets(t *testing.T) {
 			t.Fatal(err)
 		}
 		source := nodes[plan.Source]
+		splitNext(t, plan, source, target)
 		if err = source.node.scopes.move(ctx, plan); err != nil {
 			t.Fatal("pin", err)
 		}
@@ -115,6 +116,11 @@ func TestUserQuotaDistributedCreditsAcrossOwnedBuckets(t *testing.T) {
 		t.Fatal("left", err)
 	}
 	if err = put(right, 2, 400<<10); err != nil {
+		for _, node := range []*Server{a.node, b.node} {
+			usage, x := node.userQuotaUsage(p.User.ID)
+			credits, y := node.quotaAllowance(userQuotaDomain(p.User.ID))
+			t.Log("usage,allow", usage, x, credits, y)
+		}
 		t.Fatal("right credit transfer", err)
 	}
 	if err = put(right, 3, 40<<10); !errors.Is(err, volume.ErrFull) {
@@ -176,17 +182,19 @@ func TestUserQuotaParallelIndependentVolumes(t *testing.T) {
 	limit := int64(20 + len(otherPayload) + 8) // A + B + existing seed bytes
 	var owner principal
 	build := func() (*Server, *Bucket, *Bucket, *volume.Volume, *volume.Volume, principal) {
-		s, a, b, va, vb := parallelAdmissionFixture(t, false, "logical", 1<<20, true)
+		s := startDaemonTestNode(t, filepath.Join(t.TempDir(), "node.yaml"), nil, false).node
 		owner = prefixTestUser(t, s, "parallel-budget", limit)
+		s, a, b, va, vb := parallelAdmissionOn(t, s, false, "logical", 1<<20, true)
 		s.opMu.Lock()
 		da, db := a.Describe(), b.Describe()
 		da.PrefixOwnerID, db.PrefixOwnerID = owner.User.ID, owner.User.ID
 		err := s.buckets.saveBatch([]BucketDescription{da, db})
+		s.publishQuotaPoliciesLocked()
 		if err == nil {
-			_, err = a.primeLogicalUsage()
+			_, err = a.logicalUsage()
 		}
 		if err == nil {
-			_, err = b.primeLogicalUsage()
+			_, err = b.logicalUsage()
 		}
 		p := quotaPrincipal(t, s)
 		if err == nil {
@@ -436,6 +444,7 @@ func TestUserQuotaColdUnlimitedWriteKeepsParallelAdmissionWithoutCensus(t *testi
 		da, db := a.Describe(), b.Describe()
 		da.PrefixOwnerID, db.PrefixOwnerID = owner.User.ID, owner.User.ID
 		err := s.buckets.saveBatch([]BucketDescription{da, db})
+		s.publishQuotaPoliciesLocked()
 		for _, bucket := range []*Bucket{a, b} {
 			bucket.usage.mu.Lock()
 			bucket.usage.valid = false
@@ -589,10 +598,10 @@ func TestUserQuotaBusyBootstrapDoesNotHoldGlobalReservations(t *testing.T) {
 	}
 }
 
-func TestUserQuotaBootstrapActiveRejectsPublisherBeforeBytes(t *testing.T) {
+func TestUserQuotaUnknownUsageRejectsPublisherBeforeBytes(t *testing.T) {
 	for _, limit := range []int64{10, -1} {
 		t.Run(fmt.Sprint(limit), func(t *testing.T) {
-			s := testServer(t)
+			s := startDaemonTestNode(t, t.TempDir()+"/quota.yaml", nil, false).node
 			addTestVolume(t, s, "bootstrap-publisher", "hdd", 16<<20)
 			actor := prefixTestUser(t, s, "bootstrap-publisher", limit)
 			b := prefixCreate(t, s, actor, "bootstrap-publisher-data")
@@ -600,27 +609,35 @@ func TestUserQuotaBootstrapActiveRejectsPublisherBeforeBytes(t *testing.T) {
 				t.Fatal(err)
 			}
 			b.usage.mu.Lock()
-			b.usage.bootstrapActive = true
+			b.usage.activeAdmissions++
 			b.usage.valid = false
 			b.usage.mu.Unlock()
 			opt := parallelOpts()
 			_, err := b.Put(context.Background(), actor, volume.ObjectID{2}, []byte("y"), opt)
-			if statusOf(err) != 503 {
-				t.Fatal("publisher passed active bootstrap", err)
-			}
-			if _, _, e := b.Get(context.Background(), actor, volume.ObjectID{2}); !errors.Is(e, volume.ErrNotFound) {
-				t.Fatal("rejected publisher wrote bytes", e)
+			if limit >= 0 {
+				if statusOf(err) != 503 {
+					t.Fatal("finite quota admitted unknown usage", err)
+				}
+				if _, _, e := b.Get(context.Background(), actor, volume.ObjectID{2}); !errors.Is(e, volume.ErrNotFound) {
+					t.Fatal("rejected publisher wrote bytes", e)
+				}
+			} else if err != nil {
+				t.Fatal("unlimited publisher stalled", err)
 			}
 			b.usage.mu.Lock()
+			b.usage.activeAdmissions--
 			active := b.usage.activeAdmissions
-			b.usage.bootstrapActive = false
-			b.usage.valid = true
 			b.usage.mu.Unlock()
 			if active != 0 {
-				t.Fatal("failed publisher leaked admission", active)
+				t.Fatal("leaked admission", active)
 			}
-			if _, err = b.Put(context.Background(), actor, volume.ObjectID{2}, []byte("y"), opt); err != nil {
-				t.Fatal("same request failed after bootstrap", err)
+			if _, err = b.logicalUsage(); err != nil {
+				t.Fatal(err)
+			}
+			if limit >= 0 {
+				if _, err = b.Put(context.Background(), actor, volume.ObjectID{2}, []byte("y"), opt); err != nil {
+					t.Fatal(err)
+				}
 			}
 			b.usage.mu.Lock()
 			active = b.usage.activeAdmissions
@@ -643,7 +660,7 @@ func TestUserQuotaOwnerRemovalResumesCOWDeletionAfterRestart(t *testing.T) {
 	if _, err := f.s.buckets.Save(d, d.Revision); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := middle.primeLogicalUsage(); err != nil {
+	if _, err := middle.logicalUsage(); err != nil {
 		t.Fatal(err)
 	}
 	f.sync()
@@ -658,13 +675,7 @@ func TestUserQuotaOwnerRemovalResumesCOWDeletionAfterRestart(t *testing.T) {
 	id := middle.ID()
 	deadline := time.Now().Add(10 * time.Second)
 	for {
-		f.s.cow.mu.Lock()
-		progress, exists := f.s.cow.detaches[id]
-		partial := exists && progress.after != nil && !progress.complete
-		if partial {
-			f.s.cancel()
-		}
-		f.s.cow.mu.Unlock()
+		partial := f.interruptClonePage(id)
 		if partial {
 			break
 		}
@@ -683,8 +694,20 @@ func TestUserQuotaOwnerRemovalResumesCOWDeletionAfterRestart(t *testing.T) {
 	f.check("owner removed during COW deletion restart")
 	f.put("data2", "after-owner-removal", []byte("survivor remains writable"))
 	f.check("COW survivor write without removed owner")
-	operation := f.startDeletion()
-	f.finishDeletion(operation)
+	// Account deletion already submitted this intent. Reissuing BucketDelete
+	// races the resumed purge and cannot prove that recovery finished it.
+	f.s.bucketMu.RLock()
+	resumed := f.s.bucketsByID[id]
+	f.s.bucketMu.RUnlock()
+	deadline = time.Now().Add(30 * time.Second)
+	for !resumed.Describe().DeletionComplete {
+		if time.Now().After(deadline) {
+			t.Fatal("owner deletion did not resume")
+		}
+		f.check("while owner deletion resumes")
+		time.Sleep(20 * time.Millisecond)
+	}
+	f.checkDeletedBackup()
 	f.sync()
 	f.restart()
 	f.check("owner removal COW deletion completed")
@@ -713,6 +736,10 @@ func TestUserQuotaUnrelatedMetadataPreservesColdAllocationWithoutCheckpoint(t *t
 		}
 	}
 	accountImage := s.accounts.Load().image
+	bundle, err := s.exportSystemBundle(view.root)
+	if err != nil {
+		t.Fatal(err)
+	}
 	owned.usage.mu.Lock()
 	owned.usage.valid = false
 	owned.usage.mu.Unlock()
@@ -720,11 +747,8 @@ func TestUserQuotaUnrelatedMetadataPreservesColdAllocationWithoutCheckpoint(t *t
 	if s.userQuotaImageNeedsCheckpoint(view, accountImage, descriptions) {
 		t.Fatal("cold RAM scalar expanded unrelated metadata into a checkpoint")
 	}
-	// A recovered older claim may include unrelated finite user domains.
-	// With no changed authority/allocation input, even that freeze must preserve
-	// the prior epoch and every node's grant/range watermark without a peer RPC.
-	claim := controlClaim{FrozenBuckets: []client.ID{domain}, Required: membershipIDs(view.manifest.Membership)}
-	got, err := s.controller.captureQuotaAllocations(context.Background(), claim, view.manifest.Membership, descriptions, s.placementGroups.Load(), accountImage)
+	claim := controlClaim{Required: membershipIDs(view.manifest.Membership)}
+	got, err := s.controller.plannedQuotaAllocations(context.Background(), claim, bundle)
 	if err != nil {
 		t.Fatal("unchanged cold allocation requested checkpoint RPC", err)
 	}
@@ -746,7 +770,7 @@ func TestUserQuotaUnrelatedMetadataPreservesColdAllocationWithoutCheckpoint(t *t
 		if s.userQuotaImageNeedsCheckpoint(view, accountImage, descriptions) {
 			t.Fatal("busy RAM scalar expanded unrelated metadata into a checkpoint")
 		}
-		same, err := s.controller.captureQuotaAllocations(context.Background(), claim, view.manifest.Membership, descriptions, s.placementGroups.Load(), accountImage)
+		same, err := s.controller.plannedQuotaAllocations(context.Background(), claim, bundle)
 		if err != nil || !reflect.DeepEqual(same, got) {
 			t.Fatal("busy scalar changed stable allocation", same, err)
 		}
@@ -832,7 +856,7 @@ func TestUnrelatedControlRoundAllowsQuotaWrites(t *testing.T) {
 	addReplicaDataVolume(t, s, "writer", "hdd", 16<<20)
 	actor := prefixTestUser(t, s, "writer", 100)
 	owned := prefixCreate(t, s, actor, "writer-data")
-	source, _ := createProtocolBucket(t, s, "unrelated-source")
+	createProtocolBucket(t, s, "unrelated-source")
 	ctx := context.Background()
 	stop := errors.New("end test round")
 	c := s.controller
@@ -843,7 +867,7 @@ func TestUnrelatedControlRoundAllowsQuotaWrites(t *testing.T) {
 			return nil, err
 		}
 		return nil, stop
-	}, client.ID(source.ID()))
+	})
 	if !errors.Is(err, stop) {
 		t.Fatalf("write during unrelated round: %v", err)
 	}

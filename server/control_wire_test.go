@@ -2,6 +2,8 @@
 package server
 
 import (
+	"bytes"
+	"encoding/json"
 	"testing"
 
 	"github.com/launix-de/stqr-storage/client"
@@ -113,36 +115,51 @@ func FuzzControlWireDecoders(f *testing.F) {
 	})
 }
 
-func TestControlWireBucketFenceIsCanonicalAndBindsDecision(t *testing.T) {
+func TestControlRejectsRetiredClaims(t *testing.T) {
 	p := controlJoinProposal()
-	before, err := p.decision()
+	base, err := marshalControlClaim(p.Claim)
 	if err != nil {
 		t.Fatal(err)
 	}
-	p.Claim.FrozenBuckets = []client.ID{{9}}
-	wire, err := marshalControlClaim(p.Claim)
-	if err != nil {
-		t.Fatal(err)
+	// Reproduce the retired v2 wire layout from the v1 prefix.
+	legacy := func(ids []client.ID) []byte {
+		e := client.Encoder{}
+		e.U16(2)
+		e.B = append(e.B, base[2:]...)
+		e.V(uint64(len(ids)))
+		for _, id := range ids {
+			e.ID(id)
+		}
+		return e.B
 	}
-	got, err := decodeControlClaim(wire)
-	if err != nil || !equalControlClaim(got, p.Claim) {
-		t.Fatal("fence lost in wire", err)
-	}
-	after, err := p.decision()
-	if err != nil || before == after {
-		t.Fatal("decision did not bind bucket fences", err)
-	}
-	for i := 0; i < len(wire); i++ {
-		if _, err := decodeControlClaim(wire[:i]); err == nil {
-			t.Fatal("accepted truncated fenced claim", i)
+	for _, ids := range [][]client.ID{nil, {{9}}, {{9}, {9}}, {{10}, {9}}} {
+		if _, err := decodeControlClaim(legacy(ids)); err == nil {
+			t.Fatal("accepted retired schema", ids)
 		}
 	}
-	p.Claim.FrozenBuckets = []client.ID{{9}, {9}}
-	if _, err := marshalControlClaim(p.Claim); err == nil {
-		t.Fatal("accepted duplicate fence")
+}
+
+func TestJournalDiscardsRetiredBucketLists(t *testing.T) {
+	want := controlJoinProposal().Claim
+	canonical, err := json.Marshal(want)
+	if err != nil || bytes.Contains(canonical, []byte("FrozenBuckets")) {
+		t.Fatal("obsolete field written", err)
 	}
-	p.Claim.FrozenBuckets = []client.ID{{10}, {9}}
-	if _, err := marshalControlClaim(p.Claim); err == nil {
-		t.Fatal("accepted noncanonical fence")
+	for _, value := range []string{"null", "[]", "[[9]]", `["00112233445566778899aabbccddeeff"]`} {
+		raw := append([]byte(`{"FrozenBuckets":`+value+","), canonical[1:]...)
+		var got controlClaim
+		if err := decodeControlRecord(raw, &got); err != nil || !equalControlClaim(got, want) {
+			t.Fatal(value, err)
+		}
+		out, err := json.Marshal(got)
+		if err != nil || !bytes.Equal(out, canonical) {
+			t.Fatal("retired field survived replay", value, err)
+		}
 	}
+	for _, raw := range []string{`{"Unknown":[]}`, `{"FrozenBuckets":true}`} {
+		if decodeControlRecord([]byte(raw), &controlClaim{}) == nil {
+			t.Fatal("invalid journal accepted", raw)
+		}
+	}
+
 }

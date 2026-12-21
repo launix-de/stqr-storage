@@ -11,7 +11,7 @@ import (
 )
 
 func TestRejectedCreateDoesNotRescanWholeBucketForQuota(t *testing.T) {
-	s := testServer(t)
+	s := storageTestServer(t)
 	v := addReplicaDataVolume(t, s, "quota-retry-index", "hdd", 16<<20)
 	draft := newTestBucket(t, "quota-retry-index")
 	draft.description.Policy.Limits.Unlimited = false
@@ -59,7 +59,7 @@ func TestRejectedCreateDoesNotRescanWholeBucketForQuota(t *testing.T) {
 }
 
 func TestPhysicalFullRetryDoesNotRescanWholeBucketForQuota(t *testing.T) {
-	s := testServer(t)
+	s := storageTestServer(t)
 	v := addReplicaDataVolume(t, s, "physical-retry-index", "hdd", 16<<20)
 	draft := newTestBucket(t, "physical-retry-index")
 	draft.description.Policy.Limits.Unlimited = false

@@ -141,9 +141,6 @@ func (s *Server) newAdminPreview() (_ *Server, err error) {
 			preview.draftOwnership[managed.store] = s.quotaOwnership(managed.store)
 		}
 	}
-	if view := s.currentSystem.Load(); view != nil {
-		preview.admissionMembers = &view.manifest.Membership
-	}
 	preview.placementGroups.Store(s.placementGroups.Load()) // immutable shared PG image
 	if err = preview.writeBlob("accounts", accounts); err != nil {
 		return nil, err

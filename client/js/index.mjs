@@ -363,7 +363,7 @@ class Transport {
     } else this.pending.delete(id);
     p.cleanup();
     try {
-      invariant(op === p.op, "Response opcode mismatch");
+      invariant(op === p.op, `Response opcode mismatch ${op} vs ${p.op}`);
       const q = new Reader(body),
         status = Number(q.v()),
         h = new Reader(q.blob()),
@@ -732,77 +732,92 @@ export class Client {
           op === OP.LIST ||
           op === OP.ACCEPTED),
       oid = routed ? hex(body.subarray(16, 48)) : null;
-    for (let attempt = 0, redirects = 0; ; attempt++) {
-      checkSignal(signal);
-      let submitted = false;
-      try {
-      let outgoing = body.slice();
-      if (routed) {
-        if (this.clusterRouting && !this.route(oid))
-          await this.ensureRoute(oid, signal);
-        const cached = this.route(oid);
-        const route = temporary ?? (read && cached?.next && oid >= cached.next.begin && (!cached.next.end || oid < cached.next.end) ? cached.next : cached);
-        temporary = undefined;
-        if (route) {
-          endpoint = route.endpoint;
-          node = route.node;
-          outgoing.set(
-            new Writer()
-              .u64(route.revision)
-              .u64(route.epoch)
-              .id(route.runtime)
-              .bytes(),
-            48,
-          );
+    let uncertain = false;
+    try {
+      for (let attempt = 0, redirects = 0; ; attempt++) {
+        checkSignal(signal);
+        let submitted = false, delivered = false;
+        try {
+        let outgoing = body.slice();
+        if (routed) {
+          if (this.clusterRouting && !this.route(oid))
+            await this.ensureRoute(oid, signal);
+          const cached = this.route(oid);
+          const route = temporary ?? (read && cached?.next && oid >= cached.next.begin && (!cached.next.end || oid < cached.next.end) ? cached.next : cached);
+          temporary = undefined;
+          if (route) {
+            endpoint = route.endpoint;
+            node = route.node;
+            outgoing.set(
+              new Writer()
+                .u64(route.revision)
+                .u64(route.epoch)
+                .id(route.runtime)
+                .bytes(),
+              48,
+            );
+          }
         }
-      }
-        const t = await this.establish(endpoint, { node, signal });
-        submitted = true;
-        const reply = await t.request(op, outgoing, {
-          requestId,
-          signal,
-          upload: o.upload,
-          sink: o.sink,
-          maxBuffered: o.maxBuffered,
-        });
-        return reply;
-      } catch (error) {
-        // A sink may already contain tentative bytes. Replaying into it would
-        // duplicate a prefix; surface the failure and recover on the next call.
-        if (submitted && o.sink) throw error;
+          const t = await this.establish(endpoint, { node, signal });
+          submitted = true;
+          const reply = await t.request(op, outgoing, {
+            requestId,
+            signal,
+            upload: o.upload,
+            sink: o.sink && ((data) => {
+              if (data.length) delivered = true;
+              return o.sink(data);
+            }),
+            maxBuffered: o.maxBuffered,
+          });
+          return reply;
+        } catch (error) {
+          // A sink may already contain tentative bytes. Replaying into it would
+          // duplicate a prefix; surface the failure and recover on the next call.
+          if (delivered) throw error;
+          if (submitted && o.mutation && !(error instanceof StatusError)) uncertain = true;
 
-        if (
-          error instanceof StatusError &&
-          (error.status === 301 || error.status === 302) &&
-          routed
-        ) {
-          hops = error.status === 302 ? hops + 1 : 0;
-          if (++redirects > 16 || hops > (read ? 2 : 1)) throw new StatusError(503, "Routing did not converge", requestId);
-          temporary = this.learn(error.headers.get(2), oid, error.status === 302);
-          continue;
+          if (
+            error instanceof StatusError &&
+            (error.status === 301 || error.status === 302) &&
+            routed
+          ) {
+            hops = error.status === 302 ? hops + 1 : 0;
+            if (++redirects > 16 || hops > (read ? 2 : 1)) throw new StatusError(503, "Routing did not converge", requestId);
+            temporary = this.learn(error.headers.get(2), oid, error.status === 302);
+            continue;
+          }
+          if (
+            error instanceof StatusError &&
+            error.status === 503 &&
+            !signal.aborted
+          ) {
+            await delay(Math.min(100 * 2 ** Math.min(attempt, 4), 1000), signal);
+            continue;
+          }
+          if (
+            !(error instanceof StatusError) &&
+            !(error instanceof ProtocolError) &&
+            !(error instanceof UnknownOutcomeError) &&
+            !signal.aborted
+          ) {
+            this.routes = this.routes.filter((route) => route.node !== node);
+            endpoint = this.endpoint;
+            node = undefined;
+            temporary = undefined;
+            await delay(Math.min(100 * 2 ** Math.min(attempt, 4), 1000), signal);
+            continue;
+          }
+          if (!(error instanceof StatusError) && o.mutation)
+            throw new UnknownOutcomeError(requestId, error);
+          throw error;
         }
-        if (
-          error instanceof StatusError &&
-          error.status === 503 &&
-          !signal.aborted
-        ) {
-          await delay(Math.min(100 * 2 ** Math.min(attempt, 4), 1000), signal);
-          continue;
-        }
-        if (
-          !(error instanceof StatusError) &&
-          !(error instanceof ProtocolError) &&
-          (!o.mutation || !submitted) &&
-          !signal.aborted
-        ) {
-          this.routes = this.routes.filter((route) => route.node !== node);
-          await delay(Math.min(100 * 2 ** Math.min(attempt, 4), 1000), signal);
-          continue;
-        }
-        if (!(error instanceof StatusError) && o.mutation)
-          throw new UnknownOutcomeError(requestId, error);
-        throw error;
       }
+    } catch (error) {
+      // A cancellation during reconnect cannot undo an earlier submission.
+      if (uncertain && !(error instanceof UnknownOutcomeError) && !(error instanceof StatusError))
+        throw new UnknownOutcomeError(requestId, error);
+      throw error;
     }
   }
   async ensureRoute(oid, signal) {
@@ -1046,7 +1061,7 @@ export class Client {
   }
   async write(op, oid, data, offset, o = {}) {
     const blob = typeof Blob !== "undefined" && data instanceof Blob;
-    if (!blob) data = bytes(data);
+    if (!blob) data = new Uint8Array(bytes(data));
     const length = blob ? data.size : data.length,
       streamed = length > CHUNK;
     const chunkAt = async at => blob ? new Uint8Array(await data.slice(at, at + CHUNK).arrayBuffer()) : data.subarray(at, at + CHUNK);

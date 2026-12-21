@@ -53,12 +53,14 @@ type controlBase struct {
 
 type controlClaim struct {
 	GlobalBarrier bool `json:",omitempty"`
-	FrozenBuckets []client.ID
-	Placement     []client.ID       `json:",omitempty"`
-	Exclusion     *controlExclusion `json:",omitempty"`
-	Round         client.RoundID
-	Base          controlBase
-	Required      []client.ID
+	// encoding/json discards surplus array elements. This zero-length
+	// field consumes old journal lists without retaining or emitting them.
+	Reserved  [0]client.ID      `json:"FrozenBuckets,omitempty"`
+	Placement []client.ID       `json:",omitempty"`
+	Exclusion *controlExclusion `json:",omitempty"`
+	Round     client.RoundID
+	Base      controlBase
+	Required  []client.ID
 }
 
 type controlProposal struct {
@@ -69,8 +71,7 @@ type controlProposal struct {
 }
 
 type controlSlot struct {
-	userQuotaUsage            map[volume.ID]userQuotaUsageStage `json:"-"`
-	Suspended                 *controlSlot                      `json:",omitempty"`
+	Suspended                 *controlSlot `json:",omitempty"`
 	ConstructionStarted       bool
 	Claim                     controlClaim
 	Proposal                  *controlProposal
@@ -190,7 +191,7 @@ func equalControlBase(a, b controlBase) bool {
 }
 
 func equalControlClaim(a, b controlClaim) bool {
-	return reflect.DeepEqual(a.Placement, b.Placement) && a.GlobalBarrier == b.GlobalBarrier && a.Round == b.Round && equalControlBase(a.Base, b.Base) && reflect.DeepEqual(a.Required, b.Required) && reflect.DeepEqual(a.FrozenBuckets, b.FrozenBuckets) && reflect.DeepEqual(a.Exclusion, b.Exclusion)
+	return reflect.DeepEqual(a.Placement, b.Placement) && a.GlobalBarrier == b.GlobalBarrier && a.Round == b.Round && equalControlBase(a.Base, b.Base) && reflect.DeepEqual(a.Required, b.Required) && reflect.DeepEqual(a.Exclusion, b.Exclusion)
 }
 
 func equalControlProposal(a, b controlProposal) bool {
@@ -232,13 +233,6 @@ func (p controlProposal) decision() (client.Decision, error) {
 		e.Text("placement changes v1")
 		e.V(uint64(len(claim.Placement)))
 		for _, id := range claim.Placement {
-			e.ID(id)
-		}
-	}
-	if len(claim.FrozenBuckets) > 0 {
-		e.Text("bucket mutation fences v1")
-		e.V(uint64(len(claim.FrozenBuckets)))
-		for _, id := range claim.FrozenBuckets {
 			e.ID(id)
 		}
 	}
@@ -288,6 +282,12 @@ func (l *controlLedger) validBase(base controlBase) bool {
 	return base.Generation > 0 && (base.Sequence == 0 && base.Head == ([32]byte{}) || base.Sequence != 0 && base.Head != ([32]byte{}) && base.SystemImage != ([32]byte{}))
 }
 
+// Required is the union of current and proposed members. A larger
+// union identifies a join as early as RESERVE, before the proposal arrives.
+func (c controlClaim) addsMembers() bool {
+	return len(c.Required) > len(c.Base.Membership.Members)
+}
+
 func (l *controlLedger) checkClaimShape(c controlClaim) bool {
 	if len(c.Required) > 10000 || !l.validBase(c.Base) || c.Base.Membership.Epoch == 0 || c.Round.Membership != c.Base.Membership.Epoch || c.Round.Generation != c.Base.Generation || c.Round.Attempt == 0 || !hasControlNode(membershipIDs(c.Base.Membership), c.Round.Initiator) || !hasControlNode(c.Required, l.node) {
 		return false
@@ -311,7 +311,8 @@ func (l *controlLedger) checkClaimShape(c controlClaim) bool {
 	if len(c.Placement) > 0 && (c.GlobalBarrier || c.Exclusion != nil) {
 		return false
 	}
-	for _, ids := range [][]client.ID{c.FrozenBuckets, c.Placement} {
+	{
+		ids := c.Placement
 		if len(ids) > client.MaxMessage/16 {
 			return false
 		}
@@ -509,16 +510,16 @@ func (l *controlLedger) releasedProof(decision client.Decision) (client.Proof, e
 	return prior.Proof, nil
 }
 
-func (l *controlLedger) beginRequest(kind uint16, required []client.ID, frozen ...client.ID) (controlClaim, error) {
-	return l.beginRequestWithExclusion(kind, required, nil, nil, frozen...)
-}
-func (l *controlLedger) beginRequestWithExclusion(kind uint16, required []client.ID, exclusion *controlExclusion, placement []client.ID, frozen ...client.ID) (controlClaim, error) {
+func (l *controlLedger) beginRequestWithExclusion(kind uint16, required []client.ID, exclusion *controlExclusion, placement []client.ID) (controlClaim, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.request != nil && (exclusion == nil || !l.canSuspendRequest()) || l.attempt == ^uint64(0) || l.current.Membership.Epoch == 0 || !hasControlNode(membershipIDs(l.current.Membership), l.node) {
 		return controlClaim{}, errControlConflict
 	}
-	claim := controlClaim{Placement: append([]client.ID(nil), placement...), GlobalBarrier: kind == controlMembership || kind == controlShutdown, Round: client.RoundID{Membership: l.current.Membership.Epoch, Generation: l.current.Generation, Initiator: l.node, Attempt: l.attempt + 1}, Base: cloneControlBase(l.current), Required: append([]client.ID{}, required...), Exclusion: exclusion, FrozenBuckets: append([]client.ID(nil), frozen...)}
+	claim := controlClaim{Placement: append([]client.ID(nil), placement...), Round: client.RoundID{Membership: l.current.Membership.Epoch, Generation: l.current.Generation, Initiator: l.node, Attempt: l.attempt + 1}, Base: cloneControlBase(l.current), Required: append([]client.ID{}, required...), Exclusion: exclusion}
+	// A pure join adds participants to the promise without revoking
+	// existing write authority. PREPARE checks that nobody was removed.
+	claim.GlobalBarrier = kind == controlShutdown || kind == controlMembership && !claim.addsMembers()
 	if !l.checkClaim(claim) || !validControlKind(kind, claim) {
 		return controlClaim{}, errControlConflict
 	}
@@ -559,22 +560,6 @@ func (l *controlLedger) finishRequest(decision client.Decision, released client.
 		return errControlConflict
 	}
 	_, err = l.persist(controlRequestFinished, controlRequestFinish{decision, released})
-	return err
-}
-
-func (l *controlLedger) abort(round client.RoundID) error {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.closed[round] {
-		if _, ok := l.aborted[round]; ok {
-			return nil
-		}
-		return errControlConflict
-	}
-	if l.slot == nil || l.slot.Claim.Round != round || l.slot.Committed.RecordSequence != 0 || l.slot.ConstructionStarted && (l.slot.Claim.Exclusion == nil || l.slot.Claim.Exclusion.Restore == nil || l.slot.Proposal != nil) {
-		return errControlConflict
-	}
-	_, err := l.persist(controlAbort, l.slot.Claim)
 	return err
 }
 

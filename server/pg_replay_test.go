@@ -4,6 +4,7 @@ import (
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
 	"testing"
+	"time"
 )
 
 func TestPGRebuildHistoryOutOfOrder(t *testing.T) {
@@ -22,7 +23,13 @@ func TestPGRebuildHistoryOutOfOrder(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			s := &Server{}
-			s.currentSystem.Store(&systemView{patches: []client.MapPatch{parent.Before}})
+			patches := []client.MapPatch{parent.Before}
+			image, err := buildPlacement(patches)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.currentSystem.Store(&systemView{patches: patches, placement: image})
+			s.placement.Store(image)
 			r := &rangeManager{server: s, node: client.ID{9}, txns: map[[32]byte]*rangeTxn{}}
 			for _, p := range []rangePlan{parent, child} {
 				c := &rangeCommit{ID: p.id(), Digest: [32]byte{1}, Source: client.Proof{Node: p.Source, RecordSequence: 1, Digest: [32]byte{2}}, Target: client.Proof{Node: p.Target, RecordSequence: 2, Digest: [32]byte{3}}}
@@ -49,7 +56,42 @@ func TestPGRebuildHistoryOutOfOrder(t *testing.T) {
 	}
 }
 
-// Legacy tests explicitly inspect all PG plans. Production dispatches by PG.
+// Manual worker fixtures inspect only committed NEXT rows.
 func (r *rangeManager) planNext() (rangePlan, bool) {
-	return r.planNextGroup("*", r.server.bucketSnapshots())
+	for _, d := range r.server.bucketSnapshots() {
+		if p, ok := r.fixturePlacementStep(d); ok {
+			return p, true
+		}
+	}
+	return rangePlan{}, false
+}
+func (r *rangeManager) fixturePlacementStep(d BucketDescription) (rangePlan, bool) {
+	id := client.ID(newVolumeID(d.ID))
+	for _, row := range r.server.currentSystem.Load().next.bucketEntries(id) {
+		before, ok := r.server.routingPatch(volume.ID(id), volume.ObjectID(row.Start))
+		if ok && before.Entries[0].Locations[0].Node == r.node {
+			return r.diffPlacementTarget(placementTarget{description: d, shape: placementShape{id, row.Start, row.PrefixBits, len(row.Locations)}, locations: row.Locations}, before)
+		}
+	}
+	return rangePlan{}, false
+}
+func (r *rangeManager) inspectSolverDiff(m *placementTargetMap) (rangePlan, bool) {
+	for _, t := range m.targets {
+		before, known := r.server.routingPatch(volume.ID(t.shape.bucket), volume.ObjectID(t.shape.start))
+		if known && before.Entries[0].Locations[0].Node == r.node {
+			if p, ok := r.diffPlacementTarget(t, before); ok {
+				return p, true
+			}
+		}
+	}
+	return rangePlan{}, false
+}
+
+// Local projection used for capacity admission and single-node fixtures.
+// Rebuild workers obtain their executable decisions from coordinatedTargets.
+func (r *rangeManager) buildPlacementTargets(group string, descriptions []BucketDescription) *placementTargetMap {
+	return r.buildPlacementTargetsAt(group, descriptions, time.Now())
+}
+func (r *rangeManager) buildPlacementTargetsAt(group string, descriptions []BucketDescription, now time.Time, fresh ...bool) *placementTargetMap {
+	return r.planTargets(r.server.placement.Load(), group, descriptions, now, nil, nil, r.server.placementGroups.Load(), fresh...)
 }

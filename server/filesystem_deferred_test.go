@@ -346,7 +346,7 @@ func auditedFilesystemEndpoint(t *testing.T, s *Server, audit *filesystemProtoco
 func TestFilesystemOrdinaryOperationsDoNotRequestDurability(t *testing.T) {
 	for _, subscriptions := range []bool{false, true} {
 		t.Run(map[bool]string{false: "native", true: "subscription"}[subscriptions], func(t *testing.T) {
-			s := testServer(t)
+			s := storageTestServer(t)
 			addTestVolume(t, s, "normal-fs", "hdd", 32<<20)
 			b, _ := createProtocolBucket(t, s, "normal-fs")
 			var audit filesystemProtocolAudit

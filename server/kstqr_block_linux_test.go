@@ -48,7 +48,7 @@ func TestKSTQRBlockVirtualMachine(t *testing.T) {
 		args = append(args, "KDIR="+h)
 	}
 	run("make", args...)
-	s := testServer(t)
+	s := storageTestServer(t)
 	addTestVolume(t, s, "kernel-bd", "hdd", 96<<20)
 	bucket, _ := createProtocolBucket(t, s, "kernel-blocks")
 	empty, _ := createProtocolBucket(t, s, "kernel-block-empty")

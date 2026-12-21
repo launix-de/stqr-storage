@@ -37,9 +37,9 @@ func TestLazyFreeWatermarks(t *testing.T) {
 func TestLazyHealthyPlacementDoesNotMoveOrReadPayload(t *testing.T) {
 	source, target := startAutomaticDaemonPair(t, false)
 	src := addReplicaDataVolume(t, source.node, "lazy-source", "hdd", 8<<20)
+	b, _ := createProtocolBucket(t, source.node, "lazy-healthy")
 	addReplicaDataVolume(t, target.node, "lazy-target", "hdd", 16<<20)
 	reviewWaitDest(t, source.node, 2)
-	b, _ := createProtocolBucket(t, source.node, "lazy-healthy")
 	if _, err := b.Put(context.Background(), userPrincipal(t, source.node), volume.ObjectID{3}, bytes.Repeat([]byte("p"), 1<<20), volume.Options{RequestID: volume.ID(client.NewRequestID())}); err != nil {
 		t.Fatal(err)
 	}
@@ -95,10 +95,10 @@ func TestCapacityGoalIgnoresRepeatedQueries(t *testing.T) {
 func TestCapacityPlannerChoosesUsefulReliefAcrossBuckets(t *testing.T) {
 	source, target := startAutomaticDaemonPair(t, false)
 	src := addReplicaDataVolume(t, source.node, "reserve-small", "hdd", 8<<20)
-	addReplicaDataVolume(t, target.node, "reserve-large", "hdd", 64<<20)
-	reviewWaitDest(t, source.node, 2)
 	tiny, _ := createProtocolBucket(t, source.node, "reserve-tiny")
 	bulk, _ := createProtocolBucket(t, source.node, "reserve-bulk")
+	addReplicaDataVolume(t, target.node, "reserve-large", "hdd", 64<<20)
+	reviewWaitDest(t, source.node, 2)
 	ctx := context.Background()
 	actor := userPrincipal(t, source.node)
 	if _, err := tiny.Put(ctx, actor, volume.ObjectID{1}, bytes.Repeat([]byte("t"), 4096), volume.Options{RequestID: volume.ID(client.NewRequestID())}); err != nil {
@@ -113,9 +113,25 @@ func TestCapacityPlannerChoosesUsefulReliefAcrossBuckets(t *testing.T) {
 	if stats.AdmissionFreePhysical > stats.CapacityPhysical/10 {
 		t.Fatal("source not near full", stats.AdmissionFreePhysical)
 	}
-	p, ok := source.node.scopes.planNext()
+	group := bulk.Describe().Policy.PlacementGroup
+	advance := func(n *daemonTestNode, solve bool) {
+		t.Helper()
+		if err := advanceFixtureGroup(t, n.node.scopes, group, solve); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, n := range []*daemonTestNode{source, target} {
+		advance(n, true)
+		if len(source.node.currentSystem.Load().next.bounds) > 0 {
+			break
+		}
+	}
+	if p, ok := source.node.scopes.fixturePlacementStep(tiny.Describe()); ok {
+		t.Fatal("solver moved the tiny bucket in addition to the sufficient bulk relief", p.Before.Bucket)
+	}
+	p, ok := source.node.scopes.fixturePlacementStep(bulk.Describe())
 	if !ok || p.Before.Bucket != client.ID(bulk.ID()) {
-		t.Fatal("planner picked ineffective tiny bucket", p.Before.Bucket)
+		t.Fatal("no bulk relief planned", p.Before.Bucket)
 	}
 	cost, _, err := source.node.scopes.rangeCost(p.Before, p.Moving)
 	if err != nil || cost < 3<<20 {
@@ -130,8 +146,17 @@ func TestCapacityPlannerChoosesUsefulReliefAcrossBuckets(t *testing.T) {
 	}
 	// Crossing the trigger again is required; continued small writes are not a
 	// reason to rebalance the remaining objects back toward equal fullness.
-	if p, ok := source.node.scopes.planNext(); ok {
-		t.Fatal("healthy reserve still migrates", p.Physical)
+	coordinator := source
+	if source.node.currentSystem.Load().manifest.Coordinators[group] == target.node.scopes.node {
+		coordinator = target
+	}
+	advance(coordinator, false)
+	if len(source.node.currentSystem.Load().next.bounds) != 0 {
+		t.Fatal("relief generation did not finish")
+	}
+	advance(coordinator, true)
+	if len(source.node.currentSystem.Load().next.bounds) != 0 {
+		t.Fatal("healthy reserve still migrates")
 	}
 }
 

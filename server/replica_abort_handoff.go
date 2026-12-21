@@ -30,13 +30,20 @@ func decodeReplicaAbort(d *client.Decoder) volume.ReplicaRecord {
 // Failures are authoritative at the old primary. A follower may have rejected
 // PREPARE before creating a record, or retained only the default abort status.
 // Copy terminal outcomes after fencing, before granting new primary authority.
-func (r *rangeManager) sendReplicaAbortHistory(ctx context.Context, p rangePlan) error {
+func (r *rangeManager) sendReplicaAbortHistory(ctx context.Context, p rangePlan, only ...volume.ObjectID) error {
 	view := r.server.currentSystem.Load()
 	if view == nil || view.manifest.ReplicationProtocol < 2 || (!p.ReplicaPromote && !p.ReplicaRelocate) {
 		return nil
 	}
+	prefix := accountingPrefix(p)
+	if len(only) > 0 {
+		prefix.Start, prefix.PrefixBits = only[0], 256
+	}
 	for _, store := range r.sourceVolumes(p) {
-		var after *volume.ID
+		if err := store.EnsureOutcomeIndex(ctx); err != nil {
+			return err
+		}
+		var after *volume.RequestRecord
 		for {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -45,7 +52,7 @@ func (r *rangeManager) sendReplicaAbortHistory(ctx context.Context, p rangePlan)
 			if err != nil {
 				return err
 			}
-			records, err := h.ScanReplicaRecords(after, 64)
+			records, err := h.ScanAbortRange(prefix, after, 64)
 			h.Close()
 			if err != nil {
 				return err
@@ -53,23 +60,15 @@ func (r *rangeManager) sendReplicaAbortHistory(ctx context.Context, p rangePlan)
 			if len(records) == 0 {
 				break
 			}
-			var failures []volume.ReplicaRecord
+			e := rangeMessage(peerReplicaAbortHistory, p.id())
+			e.V(uint64(len(records)))
 			for _, record := range records {
-				if record.State == volume.ReplicaAborted && client.ID(record.Request.Key.Bucket) == p.Before.Bucket && p.contains(record.Request.Key.Object) {
-					failures = append(failures, record)
-				}
+				encodeReplicaAbort(&e, record)
 			}
-			if len(failures) > 0 {
-				e := rangeMessage(peerReplicaAbortHistory, p.id())
-				e.V(uint64(len(failures)))
-				for _, record := range failures {
-					encodeReplicaAbort(&e, record)
-				}
-				if _, err := r.call(ctx, p.Target, peerReplicaAbortHistory, e.B); err != nil {
-					return err
-				}
+			if _, err := r.call(ctx, p.Target, peerReplicaAbortHistory, e.B); err != nil {
+				return err
 			}
-			last := records[len(records)-1].Request.ID
+			last := records[len(records)-1].Request
 			after = &last
 		}
 	}

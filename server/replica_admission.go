@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 
-	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
 )
 
@@ -27,7 +26,7 @@ func (r *replicaManager) withLocalAdmission(ctx context.Context, store *volume.V
 			if s.forceFrozen() {
 				return fail(503, "replica transition is frozen for explicit exclusion")
 			}
-			entry, known := s.placement.Load().lookup(client.ID(record.Request.Key.Bucket), client.ObjectID(record.Request.Key.Object))
+			entry, known := s.replicaEntry(record.Request.Key, &record.Binding)
 			if !known || entry.OwnerEpoch != record.Binding.Epoch || replicaSetHash(record.Request.Key.Bucket, entry) != record.Binding.SetHash {
 				return fail(503, "replica authority changed; retry")
 			}
@@ -50,7 +49,7 @@ func (r *replicaManager) withLocalAdmission(ctx context.Context, store *volume.V
 		}
 		var metadata *metadataAdmissionWait
 		if errors.As(err, &metadata) {
-			wait, e := s.waitUserMetadata(ctx, metadata.volume)
+			wait, e := s.waitUserMetadata(ctx, metadata.volume, record.Request.Key.Bucket)
 			if e != nil {
 				return e
 			}
@@ -90,7 +89,7 @@ func (r *replicaManager) finishDecidedLocally(ctx context.Context, store *volume
 		}
 		defer func() { s.finishPhysicalQuotaTicket(ticket, err) }()
 		s.noteBucketUsagePublication(record.Request.Key.Bucket)
-		result, err := h.PublishReplicaWithOptions(record.Request.ID, record.Binding, volume.Options{AdmissionTag: ticket.tag})
+		result, err := h.PublishPrimaryReplica(record.Request.ID, record.Binding, volume.Options{AdmissionTag: ticket.tag})
 		if err != nil {
 			return err
 		}

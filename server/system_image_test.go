@@ -14,6 +14,7 @@ import (
 
 func TestSystemImageCopyNeedsCompleteGraphAndAllCommit(t *testing.T) {
 	source := testServer(t)
+	data := addReplicaDataVolume(t, source, "image-data", "hdd", 8<<20)
 	target := peerTestNode(t, source.running)
 	sourceID, _ := parseID(source.running.Node.ID)
 	targetID, _ := parseID(target.running.Node.ID)
@@ -38,7 +39,13 @@ func TestSystemImageCopyNeedsCompleteGraphAndAllCommit(t *testing.T) {
 	if _, err := source.buckets.Save(draft, 0); err != nil {
 		t.Fatal(err)
 	}
-	patch := client.MapPatch{Membership: 2, Generation: 1, Revision: 1, Bucket: client.ID(newTestBucketID(t, draft.ID)), ToEnd: true, Addresses: []client.NodeAddress{{Node: client.ID(sourceID), Addresses: []string{"http://source:7419"}}}, Entries: []client.RangeEntry{{PolicyVersion: 1, OwnerEpoch: 1, Locations: []client.Location{{Node: client.ID(sourceID)}}}}}
+	owner := client.Location{Node: client.ID(sourceID), Volume: client.ID(data.Identity().VolumeID), Class: uint8(volume.HDD)}
+	patch := client.MapPatch{
+		Membership: next.Epoch, Generation: base.Generation, Revision: base.MapRevision,
+		Bucket: client.ID(newTestBucketID(t, draft.ID)), ToEnd: true,
+		Addresses: []client.NodeAddress{{Node: owner.Node, Addresses: old.Members[0].Addresses}},
+		Entries:   []client.RangeEntry{{PolicyVersion: draft.Policy.Version, OwnerEpoch: 1, Locations: []client.Location{owner}}},
+	}
 	roots := map[client.ID]volume.ID{client.ID(sourceID): source.system.Identity().VolumeID, client.ID(targetID): target.system.Identity().VolumeID}
 	bundle, err := source.captureSystemImage(next, 1, 1, 1, roots, []client.MapPatch{patch})
 	if err != nil {

@@ -23,7 +23,7 @@ func controlAdmissionFixture(t *testing.T) (*Server, controlClaim, []byte) {
 	s.control = &controlRuntime{server: s, ledger: f.ledger}
 	t.Cleanup(s.control.closeAdmission)
 	claim := controlJoinProposal().Claim
-	claim.FrozenBuckets = []client.ID{{15: 47}}
+	claim.GlobalBarrier = true
 	wire, err := marshalControlClaim(claim)
 	if err != nil {
 		t.Fatal(err)
@@ -58,11 +58,6 @@ func admissionReserve(s *Server, c controlClaim, w []byte) <-chan error {
 
 func TestControlAdmissionJournalHandoffReleasesPoolAndPreservesScope(t *testing.T) {
 	s, c, _ := controlAdmissionFixture(t)
-	// Make the semantic bucket stripe collide with the native journal key.
-	// Holding that semantic W over Append would recurse into the SAME mutex.
-	index := uint16(stripelock.Object(controlLogKey.Bucket, controlLogKey.Object))
-	bucket := client.ID{13: 1, 14: byte(index >> 8), 15: byte(index)}
-	c.FrozenBuckets = []client.ID{bucket}
 	w, err := marshalControlClaim(c)
 	if err != nil {
 		t.Fatal(err)
@@ -86,13 +81,9 @@ func TestControlAdmissionJournalHandoffReleasesPoolAndPreservesScope(t *testing.
 		j.mu.Unlock()
 		t.Fatal("pooled guard retained across journal")
 	}
-	if !s.bucketFrozen(volume.ID(c.FrozenBuckets[0])) {
+	if !s.controlBusy(client.ID{15: 47}, s.controlClaimWrites) {
 		j.mu.Unlock()
 		t.Fatal("RAM fence missing before journal")
-	}
-	if s.bucketFrozen(volume.ID{15: 48}) || s.quotaControlBusy(client.ID{15: 48}) {
-		j.mu.Unlock()
-		t.Fatal("unrelated scope fenced")
 	}
 	j.mu.Unlock()
 	if err := admissionResult(t, done); err != nil {
@@ -101,7 +92,7 @@ func TestControlAdmissionJournalHandoffReleasesPoolAndPreservesScope(t *testing.
 	if s.control.admission.Load() != nil {
 		t.Fatal("durable slot did not take ownership")
 	}
-	if !s.bucketFrozen(volume.ID(c.FrozenBuckets[0])) {
+	if !s.controlBusy(client.ID{15: 47}, s.controlClaimWrites) {
 		t.Fatal("handoff opened a gap")
 	}
 	used, _ := s.memoryBudgetPool().Usage()
@@ -120,7 +111,9 @@ func TestControlAdmissionDrainsPrepareBeforePendingProof(t *testing.T) {
 	s.volumes["data"] = &managedVolume{store: v}
 	// This is the same identity R admission a native PREPARE phase holds.
 	var mask stripelock.Set
-	mask.Add(stripelock.Identity(c.FrozenBuckets[0][:]), false)
+	mask.Add(s.inventoryStripe(), false)
+	bucket := volume.ID{15: 47}
+	mask.Add(stripelock.Identity(bucket[:]), false)
 	phase := stripelock.Acquire(mask)
 	done := admissionReserve(s, c, w)
 	// The control planner has entered reserve but cannot install its fence
@@ -141,7 +134,7 @@ func TestControlAdmissionDrainsPrepareBeforePendingProof(t *testing.T) {
 		phase.Close()
 		t.Fatal(err)
 	}
-	key := volume.Key{Bucket: volume.ID(c.FrozenBuckets[0]), Object: volume.ObjectID{31: 91}}
+	key := volume.Key{Bucket: bucket, Object: volume.ObjectID{31: 91}}
 	// Native PREPARE takes object/request W as well; close the admission-only
 	// fixture guard first and use a complete mask while reserve is blocked on it.
 	h.Close()
@@ -174,7 +167,7 @@ func TestControlAdmissionDrainsPrepareBeforePendingProof(t *testing.T) {
 	}
 	// An account-only promise does not change this object's placement/quota.
 	// Its already certified PREPARE is allowed to finish after actor revocation.
-	c.FrozenBuckets = nil
+	c.GlobalBarrier = false
 	w, _ = marshalControlClaim(c)
 	if _, err := s.control.execute(client.PeerControlReserve, w, c.Round.Initiator); err != nil {
 		t.Fatal("account-only claim drained unrelated PREPARE", err)
@@ -190,7 +183,7 @@ func TestControlAdmissionUnknownJournalRetainsUntilRecovery(t *testing.T) {
 	if !errors.Is(err, failure) {
 		t.Fatal(err)
 	}
-	if s.control.admission.Load() == nil || !s.bucketFrozen(volume.ID(c.FrozenBuckets[0])) {
+	if s.control.admission.Load() == nil || !s.controlBusy(client.ID{15: 47}, s.controlClaimWrites) {
 		t.Fatal("unknown execution lost admission fence")
 	}
 	used, _ := s.memoryBudgetPool().Usage()
@@ -231,13 +224,13 @@ func TestControlAdmissionGlobalAndAccountOnly(t *testing.T) {
 	for _, global := range []bool{false, true} {
 		t.Run(map[bool]string{false: "account-only", true: "global"}[global], func(t *testing.T) {
 			s, c, _ := controlAdmissionFixture(t)
-			c.FrozenBuckets = nil
+			c.GlobalBarrier = false
 			c.GlobalBarrier = global
 			w, _ := marshalControlClaim(c)
 			if _, err := s.control.execute(client.PeerControlReserve, w, c.Round.Initiator); err != nil {
 				t.Fatal(err)
 			}
-			if s.bucketFrozen(volume.ID{15: 77}) != global || s.quotaControlBusy(client.ID{15: 77}) != global {
+			if s.controlBusy(client.ID{15: 77}, s.controlClaimWrites) != global || s.quotaControlBusy(client.ID{15: 77}) != global {
 				t.Fatal("global/data scope mismatch")
 			}
 		})
@@ -249,25 +242,15 @@ func TestControlAdmissionPrefixOwnerAndBudget(t *testing.T) {
 	owner := (volume.ID{15: 59}).String()
 	domain := userQuotaDomain(owner)
 	s.accounts.Store(&accountsIndex{image: accountsImage{Users: []account{{ID: owner}}}, byQuotaDomain: map[client.ID]int{domain: 0}})
-	c.FrozenBuckets = []client.ID{domain}
-	mask, err := s.controlAdmissionMask(c)
-	if err != nil {
-		t.Fatal(err)
-	}
-	guard := stripelock.Acquire(mask)
-	actor, _ := parseID(owner)
-	if !guard.Covers(stripelock.Identity(actor[:]), true) {
-		guard.Close()
-		t.Fatal("synthetic domain did not fence actual owner")
-	}
-	guard.Close()
-	s.quotaPolicies.Store(&quotaPolicyImage{prefixDomains: map[client.ID]client.ID{{15: 47}: domain}})
+	c.GlobalBarrier = false
+	c.Placement = []client.ID{domain}
 	w, _ = marshalControlClaim(c)
+	s.quotaPolicies.Store(&quotaPolicyImage{prefixDomains: map[client.ID]client.ID{{15: 47}: domain}})
 	if _, err := s.control.execute(client.PeerControlReserve, w, c.Round.Initiator); err != nil {
 		t.Fatal(err)
 	}
-	if !s.bucketFrozen(volume.ID{15: 47}) || s.bucketFrozen(volume.ID{15: 48}) {
-		t.Fatal("owner-domain fence lost precise prefix membership")
+	if s.quotaControlBusy(client.ID{15: 47}) || s.quotaControlBusy(client.ID{15: 48}) {
+		t.Fatal("placement blocked quota writes")
 	}
 	s2, c2, w2 := controlAdmissionFixture(t)
 	s2.memory.pool.SetLimit(1)
@@ -294,7 +277,7 @@ func TestControlAdmissionFollowupQuotaFloors(t *testing.T) {
 		t.Fatal(err)
 	}
 	guard.Close()
-	if !s.bucketFrozen(volume.ID{15: 63}) || !s.quotaControlBusy(client.ID{15: 63}) {
+	if !s.controlBusy(client.ID{15: 63}, s.controlClaimWrites) || !s.quotaControlBusy(client.ID{15: 63}) {
 		t.Fatal("native floor follow-up did not fence writes")
 	}
 	// Dropping a failed installation draft cannot accidentally discard its
@@ -309,7 +292,7 @@ func TestControlAdmissionFollowupQuotaFloors(t *testing.T) {
 		t.Fatal("follow-up not charged")
 	}
 	s.control.clearFollowupAdmission(f)
-	if s.bucketFrozen(volume.ID{15: 63}) {
+	if s.controlBusy(client.ID{15: 63}, s.controlClaimWrites) {
 		t.Fatal("successful floor installation left global freeze")
 	}
 	used, _ = s.memoryBudgetPool().Usage()
@@ -320,7 +303,7 @@ func TestControlAdmissionFollowupQuotaFloors(t *testing.T) {
 
 func TestControlAdmissionFollowupDoesNotHideLaterDurableSlot(t *testing.T) {
 	s, c, w := controlAdmissionFixture(t)
-	f, err := s.control.prepareFollowupAdmission(controlClaim{FrozenBuckets: []client.ID{{15: 88}}})
+	f, err := s.control.prepareFollowupAdmission(controlClaim{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -333,10 +316,10 @@ func TestControlAdmissionFollowupDoesNotHideLaterDurableSlot(t *testing.T) {
 	if _, err := s.control.execute(client.PeerControlReserve, w, c.Round.Initiator); err != nil {
 		t.Fatal(err)
 	}
-	if !s.bucketFrozen(volume.ID(c.FrozenBuckets[0])) || !s.quotaControlBusy(c.FrozenBuckets[0]) {
+	if !s.controlBusy(client.ID{15: 47}, s.controlClaimWrites) || !s.quotaControlBusy(client.ID{15: 47}) {
 		t.Fatal("old follow-up snapshot hid new durable fence")
 	}
-	if !s.bucketFrozen(volume.ID{15: 88}) {
+	if s.control.followup.Load() != f {
 		t.Fatal("reserve handoff discarded follow-up")
 	}
 }

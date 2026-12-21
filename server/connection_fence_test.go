@@ -267,7 +267,7 @@ func connectionTestWirePut(b *Bucket, id client.ObjectID, payload []byte, absent
 	return m
 }
 func TestAsyncConnectionBurstAndDeferredCASFailure(t *testing.T) {
-	s := testServer(t)
+	s := storageTestServer(t)
 	addTestVolume(t, s, "data", "hdd", 32<<20)
 	b, _ := createProtocolBucket(t, s, "async-burst")
 	c := connectionTestRaw(t, s, b)

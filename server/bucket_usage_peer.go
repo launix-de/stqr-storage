@@ -56,6 +56,11 @@ func (s *Server) receiveBucketUsage(ctx context.Context, body []byte, actor clie
 	if inventoryStamp(entries, stampNode) != stamp {
 		return nil, fail(503, "usage owner map differs")
 	}
+	for _, entry := range entries {
+		if entry.State == 4 {
+			return nil, fail(503, "usage unknown during volume recovery")
+		}
+	}
 	if err := b.inventoryAvailable(entries); err != nil {
 		return nil, err
 	}

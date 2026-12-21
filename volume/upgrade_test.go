@@ -190,7 +190,7 @@ func TestPendingUpgradeReadsReceiptsFromBothTrees(t *testing.T) {
 	off, err := v.lookup(requestKey(first))
 	if err == nil {
 		tx := v.transaction()
-		err = tx.linkReceipt(first, off)
+		err = tx.linkReceipt(first, off, key)
 		if err == nil {
 			err = tx.remove(&tx.sb.ObjectRoot, requestKey(first))
 		}
@@ -306,7 +306,7 @@ func TestFormat6LegacyTableRetiredWithoutReadingPayload(t *testing.T) {
 	}
 	v.mu.Unlock()
 	v = reopen(t, v, d)
-	if v.Header().Format != 7 || v.Header().UpgradePending {
+	if v.Header().Format != FormatVersion || v.Header().UpgradePending {
 		t.Fatal("format transition did not finish")
 	}
 	got, err := v.loadObject(key)

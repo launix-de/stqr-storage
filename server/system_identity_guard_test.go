@@ -436,8 +436,8 @@ func TestSystemIdentityRemovedBucketCatchupRevokesRetainedInstance(t *testing.T)
 	if !b.Describe().DeletionComplete || b.Describe().State != BucketDeleting || !ws.authorization.invalid.Load() {
 		t.Fatal("skipped tombstone retained live namespace capability")
 	}
-	if s.bucketsByID[id] != b {
-		t.Fatal("retired bucket pointer lifetime was destroyed")
+	if s.bucketsByID[id] != nil || b.ID() != id || ws.authorization.bucket != b {
+		t.Fatal("retired handle must stay terminal and detached from the live catalog")
 	}
 }
 

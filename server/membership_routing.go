@@ -21,10 +21,6 @@ func withMembershipRead(ctx context.Context) context.Context {
 func withoutMembershipRead(ctx context.Context) context.Context {
 	return context.WithValue(ctx, membershipReadPermit{}, false)
 }
-func membershipReadEnabled(ctx context.Context) bool {
-	on, _ := ctx.Value(membershipReadPermit{}).(bool)
-	return on
-}
 
 // A proof is request-local, never an object-owner directory. The caller holds
 // object-key -> request-ID (when nonzero) -> node admission until selection and
@@ -71,6 +67,18 @@ func (p *cohortMembershipProof) protected(b *Bucket, key volume.Key, request vol
 
 func (b *Bucket) probeCohort(d BucketDescription, key volume.Key) (BucketDescription, volume.Class, []*volume.Volume) {
 	s := b.server
+	if p := s.keyOwner(key.Bucket, key.Object); p != nil && p.Target == s.scopes.node {
+		if d.DesiredPolicy != nil && p.destinationEntry().PolicyVersion == d.DesiredPolicy.Version {
+			d.Policy = *d.DesiredPolicy
+		}
+		s.mu.RLock()
+		target := s.volumes[p.Volume.String()]
+		s.mu.RUnlock()
+		if target != nil {
+			return d, target.store.Identity().Class, []*volume.Volume{target.store}
+		}
+		return d, bucketClass(d.Policy), nil
+	}
 	if s.controller != nil && d.DesiredPolicy != nil {
 		if entry, ok := s.placement.Load().lookup(client.ID(key.Bucket), client.ObjectID(key.Object)); ok && entry.PolicyVersion == d.DesiredPolicy.Version {
 			d.Policy = *d.DesiredPolicy
@@ -113,23 +121,6 @@ func (b *Bucket) membershipProof(d BucketDescription, key volume.Key, request vo
 	return proof
 }
 
-// This unlocked preflight chooses an optimization, never routing authority.
-// Full-probe reads need no additional admission: introducing it would queue a
-// pinned read behind an unrelated exclusive writer waiting on another Volume.
-// If absence hints look useful, acquire guards and rebuild the actual proof.
-func (b *Bucket) membershipReadCouldSkip(key volume.Key) bool {
-	_, _, cohort := b.probeCohort(b.storageDescription(), key)
-	if len(cohort) < 2 {
-		return false
-	}
-	for _, v := range cohort {
-		if !v.MayContainObject(key) && !v.MayContainPending(key) {
-			return true
-		}
-	}
-	return false
-}
-
 // A read takes routing guards only through selection + acquiring the physical
 // read handle. The returned handle pins bytes; no key/admission lock survives
 // into payload copy/network output. Missing-local/COW recursion happens only
@@ -142,6 +133,7 @@ func (b *Bucket) openSelectedRead(ctx context.Context, p principal, id volume.Ob
 // Every retry rechecks the same concrete permission after all guards unwind.
 func (b *Bucket) openSelectedReadPermission(ctx context.Context, p principal, id volume.ObjectID, permission BucketPermissions) (*volume.Volume, *volume.Handle, BucketDescription, volume.Info, error) {
 	for {
+		image := b.server.placement.Load()
 		v, h, d, prior, err := b.openSelectedReadAttempt(ctx, p, id, permission)
 		var rangeWait *rangeSnapshotWait
 		if errors.As(err, &rangeWait) {
@@ -152,11 +144,17 @@ func (b *Bucket) openSelectedReadPermission(ctx context.Context, p principal, id
 		}
 		var wait *metadataAdmissionWait
 		if !errors.As(err, &wait) {
+			if check := b.verifyReadCopy(ctx, id, image); check != nil {
+				if h != nil {
+					h.Close()
+				}
+				return nil, nil, d, volume.Info{}, check
+			}
 			return v, h, d, prior, err
 		}
 		// Attempt defers have released routing/key/admission guards. Wait only
 		// on this physical metadata lock, then rebuild every authority proof.
-		ready, waitErr := b.server.waitUserMetadata(ctx, wait.volume)
+		ready, waitErr := b.server.waitUserMetadata(ctx, wait.volume, b.ID())
 		if waitErr != nil {
 			return nil, nil, d, prior, waitErr
 		}
@@ -203,25 +201,4 @@ func (b *Bucket) openSelectedReadAttempt(ctx context.Context, p principal, id vo
 		return nil, nil, d, prior, err
 	}
 	return v, h, d, prior, nil
-}
-
-// Internal COW metadata selection has no membership hint guards. Keep private
-// native wait tokens inside this boundary and reselect after each cancellable
-// wait; callers still validate their existing graph/ownership proof afterward.
-func (b *Bucket) selectVolumeContext(ctx context.Context, key volume.Key, request volume.ID, create bool) (*volume.Volume, volume.Info, bool, error) {
-	for {
-		if err := ctx.Err(); err != nil {
-			return nil, volume.Info{}, false, err
-		}
-		v, prior, found, err := b.selectVolumeProofTry(b.storageDescription(), key, request, create, nil)
-		var wait *metadataAdmissionWait
-		if !errors.As(err, &wait) {
-			return v, prior, found, err
-		}
-		ready, err := openUsageReadContext(ctx, wait.volume)
-		if err != nil {
-			return nil, prior, false, err
-		}
-		ready.Close()
-	}
 }

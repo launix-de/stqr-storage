@@ -2,8 +2,8 @@
 package server
 
 import (
-	"bytes"
 	"context"
+	"errors"
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
 	"testing"
@@ -21,7 +21,7 @@ func quotaTestDial(t *testing.T, ctx context.Context, n *daemonTestNode, b *Buck
 }
 
 func TestUserQuotaCOWLogicalPrefixCut(t *testing.T) {
-	s := testServer(t)
+	s := startDaemonTestNode(t, t.TempDir()+"/quota.yaml", nil, false).node
 	addTestVolume(t, s, "logical-prefix", "hdd", 16<<20)
 	parent, _ := createProtocolBucket(t, s, "logical-prefix-parent")
 	child, _ := createProtocolBucket(t, s, "logical-prefix-child")
@@ -45,17 +45,18 @@ func TestUserQuotaCOWLogicalPrefixCut(t *testing.T) {
 	if err := child.Delete(ctx, actor, volume.ObjectID{0x82}, volume.Options{RequestID: volume.ID(client.NewRequestID())}); err != nil {
 		t.Fatal(err)
 	}
-	got, err := s.cowLogicalPrefixUsage(ctx, child.ID(), client.ObjectID{0x80}, 2)
-	if err != nil || got != uint64(len("inherited")+len("own")) {
-		t.Fatal(got, err)
+	got, err := child.observedLogicalUsage()
+	if err != nil || got != uint64(len("zerooutside-lowinheritedownoutside-high")) {
+		t.Fatal("inherited logical charge", got, err)
 	}
-	got, err = s.cowLogicalPrefixUsage(ctx, child.ID(), client.ObjectID{}, 256)
-	if err != nil || got != 4 {
-		t.Fatal("zero inclusive", got, err)
-	}
-	got, err = s.cowLogicalPrefixUsage(ctx, child.ID(), client.ObjectID{0xff}, 8)
-	if err != nil || got != 0 {
-		t.Fatal("empty end-prefix", got, err)
+	for _, test := range []struct {
+		id   byte
+		want string
+	}{{0, "zero"}, {0x80, "inherited"}, {0x81, "own"}, {0x82, ""}, {0xff, ""}} {
+		data, _, err := child.Get(ctx, actor, volume.ObjectID{test.id})
+		if test.want == "" && !errors.Is(err, volume.ErrNotFound) || test.want != "" && (err != nil || string(data) != test.want) {
+			t.Fatal(test.id, data, err)
+		}
 	}
 	// Reading a logical cut must not materialize inherited objects into the child.
 	for _, v := range child.allVolumes() {
@@ -92,7 +93,18 @@ func TestUserQuotaCOWReplicaPromotionLogicalCut(t *testing.T) {
 			}
 			centralPGRequest(t, first.node, group, 0, PlacementMask{NodeSelection: "all", Storage: &policy})
 			parent := replicaTestBucket(t, first.node, group, "logical-parent")
-			child := replicaTestBucket(t, first.node, group, "logical-child")
+			user := prefixTestUser(t, first.node, "logical", 1<<20)
+			var quota client.Encoder
+			quota.ID(client.ID(newVolumeID(user.User.ID)))
+			quota.U64(1 << 20)
+			quota.ID(client.ID(group))
+			if raw, status := first.node.dispatchAs(userMessage(client.UserQuotaSet, quota), nil, userPrincipal(t, first.node)); status != 200 {
+				t.Fatal("assign", status, string(raw))
+			}
+			child := prefixCreate(t, first.node, user, "logical-child")
+			if !first.node.requiresUserQuotaLogicalHandoff(child.Describe()) {
+				t.Fatal("missing quota domain")
+			}
 			ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 			defer cancel()
 			c := quotaTestDial(t, ctx, first, parent)
@@ -111,19 +123,6 @@ func TestUserQuotaCOWReplicaPromotionLogicalCut(t *testing.T) {
 				t.Fatal(err)
 			}
 			own.Close()
-			for _, n := range []*daemonTestNode{first, second} {
-				local, err := n.node.Bucket(child.ID())
-				if err != nil {
-					t.Fatal(err)
-				}
-				setUsageTestOwner(t, n.node, local, userPrincipal(t, first.node).User.ID)
-				// This leaf isolates READY accounting; finite quota activation itself
-				// is covered by the ALL/capability quota tests. Install its exact
-				// committed domain fact on both real handoff participants.
-				view := *n.node.currentSystem.Load()
-				view.manifest.Quotas = append(append([]quotaAllocation(nil), view.manifest.Quotas...), quotaAllocation{Bucket: userQuotaDomain(userPrincipal(t, first.node).User.ID), Accounting: userQuotaAccounting, Limit: 1 << 20})
-				n.node.currentSystem.Store(&view)
-			}
 			before, ok := first.node.routingPatch(child.ID(), volume.ObjectID{0x81})
 			if !ok {
 				t.Fatal("missing child map")
@@ -133,77 +132,20 @@ func TestUserQuotaCOWReplicaPromotionLogicalCut(t *testing.T) {
 			if entry.Locations[0].Node != first.node.control.ledger.node {
 				from, to = second, first
 			}
-			var p rangePlan
-			if promote {
-				next := entry
-				next.OwnerEpoch++
-				next.Locations = append([]client.Location(nil), entry.Locations...)
-				next.Locations[0], next.Locations[1] = next.Locations[1], next.Locations[0]
-				next.Locations[0].Role, next.Locations[1].Role = 0, 1
-				after := before
-				after.Entries = []client.RangeEntry{next}
-				p = rangePlan{Attempt: client.NewRequestID(), Before: before, After: after, Moving: entry, Source: entry.Locations[0].Node, Target: entry.Locations[1].Node, Volume: volume.ID(entry.Locations[1].Volume), ReplicaPromote: true}
-			} else {
-				_, right, err := client.SplitRange(entry)
-				if err != nil {
-					t.Fatal(err)
-				}
-				var dst volume.ID
-				for _, v := range to.node.quotaVolumes() {
-					if v.Identity().Class == volume.HDD {
-						dst = v.Identity().VolumeID
-						break
-					}
-				}
-				p, err = planRangeMove(before, right, to.node.control.ledger.node, dst, uint8(volume.HDD), 0)
-				if err != nil {
-					t.Fatal(err)
-				}
-			}
-			if !promote {
-				r := from.node.scopes
-				if err := r.reserve(p); err != nil {
-					t.Fatal(err)
-				}
-				if err := r.sendHistory(ctx, p.Target, p.id()); err != nil {
-					t.Fatal(err)
-				}
-				if _, err := r.call(ctx, p.Target, peerRangeReserve, mustRangeWire(p)); err != nil {
-					t.Fatal(err)
-				}
-				if err := r.fence(p.id()); err != nil {
-					t.Fatal(err)
-				}
-				metadata, err := from.node.cowCaptureLocal(ctx, child.ID(), volume.ObjectID{0x83}, true)
-				if err != nil || metadata == nil || metadata.Info.Length != 3 {
-					t.Fatal("fenced metadata", metadata, err)
-				}
-				metadata.close()
-				if snap, err := from.node.cowCaptureLocal(ctx, child.ID(), volume.ObjectID{0x83}, false); statusOf(err) != 503 {
-					snap.close()
-					t.Fatal("payload bypassed fence", err)
-				}
-				g, err := from.node.cowTopology()
-				if err != nil {
-					t.Fatal(err)
-				}
-				proof, err := g.proof(child.ID())
-				if err != nil {
-					t.Fatal(err)
-				}
-				local, _ := from.node.Bucket(child.ID())
-				restore := context.WithValue(ctx, cowRestoreKey{}, cowRestore{info: volume.Info{Length: 3}, source: parent.ID(), proof: proof})
-				_, err = local.mutate(restore, principal{cowInternal: true}, volume.ObjectID{0x84}, cowRestoreOpcode, 0, 3, bytes.NewReader([]byte("bad")), nil, volume.Options{RequestID: volume.ID(client.NewRequestID())})
-				if statusOf(err) != 503 {
-					t.Fatal("new materialization bypassed fence", err)
-				}
+			policy = storagePolicy(DefaultBucketPolicy())
+			centralPGRequest(t, first.node, group, 1, PlacementMask{Storage: &policy, Nodes: []PlacementNode{{NodeID: to.node.scopes.node.String(), Mode: VolumesAll}}})
+			p := publishedMove(t, from.node, child)
+			if p.ReplicaPromote != promote {
+				t.Fatal("unexpected placement transition")
 			}
 			if err := from.node.scopes.move(ctx, p); err != nil {
 				t.Fatal(err)
 			}
-			if snap, err := from.node.cowCaptureLocal(ctx, child.ID(), volume.ObjectID{0x83}, true); statusOf(err) != 503 {
+			snap, err := from.node.cowCaptureLocal(ctx, child.ID(), volume.ObjectID{0x83}, true)
+			redirect, ok := err.(*objectRedirect)
+			if snap != nil || !ok || redirect.status() != 301 || redirect.patch.Entries[0].Locations[0].Node != p.Target {
 				snap.close()
-				t.Fatal("old-owner metadata accepted after commit", err)
+				t.Fatal("OLD must redirect metadata to the committed owner", err)
 			}
 			for _, n := range []*daemonTestNode{first, second} {
 				n.node.scopes.mu.Lock()
@@ -212,6 +154,13 @@ func TestUserQuotaCOWReplicaPromotionLogicalCut(t *testing.T) {
 				n.node.scopes.mu.Unlock()
 				if used != uint64(len("inherited-quota")+3) {
 					t.Fatalf("promotion charged own-record lengths: %d", used)
+				}
+				want := uint64(0)
+				if n == to {
+					want = used
+				}
+				if charged, e := n.node.userQuotaUsage(user.User.ID); e != nil || charged != want {
+					t.Fatal("logical usage after transfer", charged, want, e)
 				}
 				local, _ := n.node.Bucket(child.ID())
 				for _, v := range local.allVolumes() {
@@ -246,6 +195,7 @@ func TestUserQuotaRangeCausalUsagePublication(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	s.currentSystem.Load().placement = initial
 	s.placement.Store(initial)
 	c, p := makeTxn(child, 20), makeTxn(parent, 21)
 	r := &rangeManager{server: s, node: parent.Source, txns: map[[32]byte]*rangeTxn{child.id(): c}, order: [][32]byte{child.id()}}
@@ -296,12 +246,10 @@ func TestUserQuotaLogicalHandoffFiniteDomainGate(t *testing.T) {
 	s := &Server{bucketsByID: map[volume.ID]*Bucket{}}
 	b := &Bucket{server: s, description: d}
 	s.bucketsByID[bucket] = b
-	p := rangePlan{Before: client.MapPatch{Bucket: client.ID(bucket)}, Source: client.ID{1}, Target: client.ID{2}}
 	checkPhysical := func(label string) {
 		t.Helper()
-		n, err := (&rangeManager{server: s}).handoffLogicalUsage(context.Background(), p, 41)
-		if err != nil || n != 41 {
-			t.Fatal(label, n, err)
+		if s.requiresUserQuotaLogicalHandoff(b.Describe()) {
+			t.Fatal(label)
 		}
 	}
 	s.currentSystem.Store(&systemView{})
@@ -313,9 +261,7 @@ func TestUserQuotaLogicalHandoffFiniteDomainGate(t *testing.T) {
 	if !s.requiresUserQuotaLogicalHandoff(d) {
 		t.Fatal("committed finite user domain ignored")
 	}
-	if _, err := (&rangeManager{server: s}).handoffLogicalUsage(context.Background(), p, 41); err == nil {
-		t.Fatal("finite domain failed to enter logical topology path")
-	}
+
 	b.description.State = BucketDeleting
 	checkPhysical("deleting namespace no longer contributes account logical usage")
 	b.description.State = BucketActive
@@ -323,7 +269,5 @@ func TestUserQuotaLogicalHandoffFiniteDomainGate(t *testing.T) {
 	if s.requiresUserQuotaLogicalHandoff(b.description) {
 		t.Fatal("deleted namespace requests logical topology")
 	}
-	if _, err := (&rangeManager{server: s}).handoffLogicalUsage(context.Background(), p, 41); err != ErrBucketNotFound {
-		t.Fatal("deleted namespace must remain unavailable", err)
-	}
+
 }

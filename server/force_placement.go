@@ -2,109 +2,11 @@
 package server
 
 import (
-	"context"
 	"reflect"
 
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
 )
-
-func (c *clusterController) markExcludedRangesLost(ctx context.Context, patches []client.MapPatch, descriptions []BucketDescription, claim controlClaim, membership client.Membership) error {
-	x := claim.Exclusion
-	s := c.server
-	for i := range patches {
-		p := &patches[i]
-		var description BucketDescription
-		for _, d := range descriptions {
-			if d.ID == p.Bucket.String() {
-				description = d
-				break
-			}
-		}
-		if description.ID == "" {
-			return volume.ErrCorrupt
-		}
-		for j := range p.Entries {
-			entry := &p.Entries[j]
-			if next, changed := replicaSurvivors(*entry, x); changed {
-				before := *p
-				before.Membership = claim.Base.Membership.Epoch
-				before.Addresses = nil
-				for _, member := range claim.Base.Membership.Members {
-					addresses := member.Addresses
-					if len(addresses) == 0 {
-						addresses = c.addresses(member.ID)
-					}
-					if len(addresses) > 0 {
-						before.Addresses = append(before.Addresses, client.NodeAddress{Node: member.ID, Addresses: addresses})
-					}
-				}
-				before.Begin = entry.Start
-				before.End, before.ToEnd, _ = client.RangeEnd(entry.Start, entry.PrefixBits)
-				before.Entries = []client.RangeEntry{*entry}
-				if err := c.checkReplicaSurvivors(ctx, claim, before, next); err != nil {
-					return err
-				}
-				*entry = next
-				continue
-			}
-			removed := false
-			for _, loc := range entry.Locations {
-				if loc.Role == 0 && hasControlNode(x.Nodes, loc.Node) {
-					removed = true
-				}
-			}
-			if !removed {
-				continue
-			}
-			if entry.OwnerEpoch == ^uint64(0) {
-				return volume.ErrRange
-			}
-			goal := description
-			if description.DesiredPolicy != nil && entry.PolicyVersion == description.DesiredPolicy.Version {
-				goal.Policy = *description.DesiredPolicy
-			}
-			owner, class, pin := membership.Members[0].ID, uint8(bucketClass(goal.Policy)), volume.ID{}
-			if s.scopes != nil {
-				destinations, _ := s.scopes.destinations(goal)
-				for _, destination := range destinations {
-					if hasControlNode(membershipIDs(membership), destination.node) {
-						owner, class, pin = destination.node, destination.volume.Class, volume.ID(destination.volume.ID)
-						break
-					}
-				}
-			}
-			entry.OwnerEpoch++
-			if x.RecoverOnly && (entry.State == 0 || entry.State == 5) && entry.Runtime == (client.ID{}) || entry.State == 4 {
-				entry.State = 4
-			} else {
-				entry.State = 5
-			}
-			entry.Locations = []client.Location{{Node: owner, Volume: client.ID(pin), Class: class}}
-			if goal.Policy.StorageStrategy == "ram" {
-				if owner == c.coordinator.ledger.node {
-					entry.Runtime = s.boot
-				} else {
-					s.peerStatsMu.RLock()
-					observation := s.peerStats[owner]
-					if observation != nil && observation.snapshot != nil {
-						entry.Runtime = observation.snapshot.BootID
-					} else {
-						entry.Runtime = client.ID{}
-					}
-					s.peerStatsMu.RUnlock()
-					if entry.Runtime == (client.ID{}) {
-						return fail(503, "RAM loss recovery needs the target process identity")
-					}
-				}
-			}
-		}
-		if err := p.Validate(); err != nil {
-			return err
-		}
-	}
-	return nil
-}
 
 // Force PREPARE may remove only unowned stale data. Every survivor first checks
 // that all of its current authoritative groups remain exactly present. Thus a
@@ -142,6 +44,9 @@ func (s *Server) prepareExclusionImage(view *systemView, proposal controlProposa
 				continue
 			}
 			next, known := view.placement.lookup(client.ID(bucket), entry.Start)
+			if known && !reflect.DeepEqual(next, entry) && s.releasedForExclusion(proposal.Claim, view, client.ID(bucket), entry) {
+				continue
+			}
 			if !known || !reflect.DeepEqual(next, entry) && !replicaExclusionReplacement(proposal.Claim.Exclusion, entry, next) && !recoveryReplacement(s, view, proposal.Claim.Exclusion, client.ID(bucket), entry, next) {
 				return fail(409, "exclusion would replace an authoritative survivor range")
 			}
@@ -153,7 +58,7 @@ func (s *Server) prepareExclusionImage(view *systemView, proposal controlProposa
 				old, known := current.lookup(patch.Bucket, entry.Start)
 				if !known || !reflect.DeepEqual(old, entry) {
 					for _, location := range entry.Locations {
-						if location.Role == 0 && location.Node == l.node && !s.hasSealedExclusionRange(proposal.Claim, patch.Bucket, entry) && !recoveryHold(view, proposal.Claim.Exclusion, patch.Bucket, entry) && !replicaExclusionReplacement(proposal.Claim.Exclusion, old, entry) && !isRestoredEntry(view, proposal.Claim.Exclusion, patch.Bucket, entry) {
+						if location.Role == 0 && location.Node == l.node && !s.hasSealedExclusionRange(proposal.Claim, patch.Bucket, entry) && !s.releasedForExclusion(proposal.Claim, view, patch.Bucket, old) && !recoveryHold(view, proposal.Claim.Exclusion, patch.Bucket, entry) && !replicaExclusionReplacement(proposal.Claim.Exclusion, old, entry) && !isRestoredEntry(view, proposal.Claim.Exclusion, patch.Bucket, entry) {
 							return fail(409, "new survivor ownership lacks a sealed recovery snapshot")
 						}
 					}
@@ -172,6 +77,35 @@ func (s *Server) prepareExclusionImage(view *systemView, proposal controlProposa
 		}
 	}
 	return s.syncVolumes()
+}
+
+// A split can leave one child on OLD. Validate every child against
+// the recorded plan before allowing a LOST replacement for the other.
+func (s *Server) releasedForExclusion(claim controlClaim, view *systemView, bucket client.ID, before client.RangeEntry) bool {
+	r := s.scopes
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, t := range r.txns {
+		p := t.plan
+		if t.forcePromotion == nil || !equalControlClaim(*t.forcePromotion, claim) || p.Before.Bucket != bucket || !reflect.DeepEqual(p.Before.Entries[0], before) || !t.releasedToExcludedTarget(r.node, &claim) {
+			continue
+		}
+		for _, child := range p.After.Entries {
+			row, ok := view.placement.lookup(bucket, child.Start)
+			if !ok || child.Start != row.Start || child.PrefixBits != row.PrefixBits {
+				return false
+			}
+			if child.Start == p.Moving.Start {
+				if row.State != 5 && !(claim.Exclusion.RecoverOnly && row.State == 4) {
+					return false
+				}
+			} else if !reflect.DeepEqual(row, child) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
 }
 
 func (s *Server) hasSealedExclusionRange(claim controlClaim, bucket client.ID, entry client.RangeEntry) bool {
@@ -289,12 +223,12 @@ func (c *clusterController) applyRecoveredRanges(patches []client.MapPatch, reco
 							next.State = 5
 							if p.ram() {
 								if p.Target == c.coordinator.ledger.node {
-									next.Runtime = c.server.boot
+									next.Runtime = ramIdentity(c.server.boot, p.Before.Bucket)
 								} else {
 									c.server.peerStatsMu.RLock()
 									observation := c.server.peerStats[p.Target]
 									if observation != nil && observation.snapshot != nil {
-										next.Runtime = observation.snapshot.BootID
+										next.Runtime = ramIdentity(observation.snapshot.BootID, p.Before.Bucket)
 									}
 									c.server.peerStatsMu.RUnlock()
 								}

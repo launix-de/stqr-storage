@@ -19,9 +19,6 @@ type forceDisconnectRequest struct {
 	Membership                               uint64
 }
 
-func decodeForceDisconnect(body []byte) (forceDisconnectRequest, error) {
-	return decodeForceDisconnectMode(body, false)
-}
 func decodeForceDisconnectMode(body []byte, recovery bool) (forceDisconnectRequest, error) {
 	d := client.Decoder{B: body}
 	count := d.Count(10000)
@@ -50,10 +47,10 @@ func (s *Server) forceFrozen() bool {
 	if s.control == nil {
 		return false
 	}
-	l := s.control.ledger
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.slot != nil && l.slot.Claim.Exclusion != nil
+	// Object stripes may already be held here. The ledger appends to a
+	// striped system object, so acquiring its mutex would invert the order.
+	a := s.control.ledger.activity.Load()
+	return a != nil && a.exclusion
 }
 
 func (s *Server) validateExclusionActor(claim controlClaim) error {

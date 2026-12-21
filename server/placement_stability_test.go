@@ -4,6 +4,7 @@ package server
 import (
 	"context"
 	"math"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -82,7 +83,7 @@ func TestRebalanceRestBudgetSharedAcrossGroups(t *testing.T) {
 		done.Add(1)
 		go func() {
 			defer done.Done()
-			if r.beginOptionalBalance(now) {
+			if r.beginBalanceStep(now, true) {
 				admitted.Add(1)
 			}
 		}()
@@ -95,10 +96,10 @@ func TestRebalanceRestBudgetSharedAcrossGroups(t *testing.T) {
 		t.Fatal("other PG ignored busy node")
 	}
 	r.finishBalanceStep(now.Add(10*time.Second), 10*time.Second, true)
-	if r.beginOptionalBalance(now.Add(49*time.Second)) || r.proposeOptionalBalance("b", now.Add(49*time.Second)) {
+	if r.beginBalanceStep(now.Add(49*time.Second), true) || r.proposeOptionalBalance("b", now.Add(49*time.Second)) {
 		t.Fatal("rest budget did not cover four times the transfer duration")
 	}
-	if !r.beginOptionalBalance(now.Add(50 * time.Second)) {
+	if !r.beginBalanceStep(now.Add(50*time.Second), true) {
 		t.Fatal("optional progress disabled permanently")
 	}
 }
@@ -110,7 +111,7 @@ func TestRebalanceWholeSolutionRestoration(t *testing.T) {
 	if saved[0][0] != 1 || saved[1][1] != 4 {
 		t.Fatal("soft trial overwrote required solver seed")
 	}
-	if samePlacementAssignments(seed[0], saved[0]) {
+	if slices.Equal(seed[0], saved[0]) {
 		t.Fatal("changed assignment treated as unchanged")
 	}
 }
@@ -124,7 +125,7 @@ func TestSharedForecastOptimizerDoesNotDoubleCountRangeGrowth(t *testing.T) {
 	input.Weights = &placementScore{Move: 1, Future: 1}
 	input.Horizon = 30
 	input.Work[0] = placementWorkload{Physical: 100, Growth: 10}
-	input.Held[0] = 100
+	options[0].Held = 100
 	input.BackgroundGrowth = []float64{10, 0}
 	result := improvePlacement(context.Background(), d, v, options, nil, &x, input, placementImproveBudget, 9)
 	if result.Before.Future != 2220 || result.After.Future != 680 {
@@ -142,7 +143,7 @@ func TestSharedForecastOptimizerConservesResidentWork(t *testing.T) {
 	input.Weights = nil
 	input.Horizon = 30
 	input.Work[0] = placementWorkload{Physical: 100, Read: 20, Write: 20, Primary: client.ID{1}}
-	input.Held[0] = 100
+	options[0].Held = 100
 	input.BackgroundRead = []float64{0, 0}
 	input.BackgroundWrite = []float64{0, 0}
 	result := improvePlacement(context.Background(), d, v, options, nil, &x, input, placementImproveBudget, 9)
@@ -155,18 +156,21 @@ func TestSharedForecastOptimizerConservesResidentWork(t *testing.T) {
 func TestRebalanceRequiredCompletionCannotReleaseOtherOptionalMove(t *testing.T) {
 	r := &rangeManager{server: &Server{}}
 	now := time.Now()
-	if !r.beginOptionalBalance(now) {
+	if !r.beginBalanceStep(now, true) {
 		t.Fatal("could not admit first optional move")
 	}
-	r.finishBalanceStep(now.Add(time.Second), 20*time.Second, false)
-	if r.beginOptionalBalance(now.Add(2 * time.Second)) {
+	if !r.beginBalanceStep(now, false) {
+		t.Fatal("mandatory transfer was blocked")
+	}
+	r.finishBalanceStep(now.Add(time.Second), 20*time.Second, true)
+	if r.beginBalanceStep(now.Add(2*time.Second), true) {
 		t.Fatal("required completion released a different worker's optional lease")
 	}
 	r.finishBalanceStep(now.Add(3*time.Second), time.Second, true)
-	if r.beginOptionalBalance(now.Add(50 * time.Second)) {
+	if r.beginBalanceStep(now.Add(50*time.Second), true) {
 		t.Fatal("shorter completion shortened existing rest")
 	}
-	if !r.beginOptionalBalance(now.Add(81 * time.Second)) {
+	if !r.beginBalanceStep(now.Add(81*time.Second), true) {
 		t.Fatal("node never left completed-move rest")
 	}
 }
@@ -212,7 +216,7 @@ func TestSharedForecastOptimizerConservesGrowthAfterRequiredSeedMove(t *testing.
 	input.Horizon = 30
 	input.Weights = &placementScore{Move: 1, Future: 1}
 	input.Work[0] = placementWorkload{Physical: 100, Growth: 10}
-	input.Held[0] = 100
+	options[0].Held = 100
 	input.BackgroundGrowth = []float64{10, 0}
 	result := improvePlacement(context.Background(), d, v, options, nil, &x, input, placementImproveBudget, 9)
 	if result.Before.Future != 680 {
@@ -229,7 +233,7 @@ func TestSharedForecastOptimizerConservesTrafficAfterRequiredSeedMove(t *testing
 	input := improvementInput(d, options)
 	input.Horizon = 30
 	input.Work[0] = placementWorkload{Physical: 100, Read: 20, Write: 20, Primary: client.ID{1}}
-	input.Held[0] = 100
+	options[0].Held = 100
 	// Existing unrelated reads on the destination must survive projection.
 	// Source I/O is smaller than logical range I/O.
 	input.BackgroundRead = []float64{0, 20}
@@ -244,7 +248,7 @@ func TestSharedForecastOptimizerConservesTrafficAfterRequiredSeedMove(t *testing
 }
 
 func TestRebuildLoadRequiresSustainedQueueDelay(t *testing.T) {
-	var book statisticsBook
+	var book loadWindow
 	start := time.Unix(100, 0)
 	frame := dashboardRateInterval
 	for i, delay := range []time.Duration{0, 10 * frame, 0, frame, frame, frame, 0} {
@@ -254,5 +258,21 @@ func TestRebuildLoadRequiresSustainedQueueDelay(t *testing.T) {
 	}
 	if book.observeQueueDelay(start.Add(20*frame), 30*frame) {
 		t.Fatal("a gap in measurements counted as sustained contention")
+	}
+}
+
+func TestRebalanceTracksOverlappingMandatoryMoves(t *testing.T) {
+	r := &rangeManager{server: &Server{}}
+	now := time.Now()
+	if !r.beginBalanceStep(now, false) || !r.beginBalanceStep(now, false) {
+		t.Fatal("mandatory moves serialized")
+	}
+	r.finishBalanceStep(now, time.Second, false)
+	if r.beginBalanceStep(now, true) || r.proposeOptionalBalance("other", now) {
+		t.Fatal("optional work overtook running mandatory move")
+	}
+	r.finishBalanceStep(now, time.Second, true)
+	if r.beginBalanceStep(now, true) || !r.beginBalanceStep(now.Add(time.Hour), true) {
+		t.Fatal("rest not atomic with last completion")
 	}
 }

@@ -120,13 +120,11 @@ func (s *Server) finishStorageWarmup(opts Options) error {
 	if err := s.ctx.Err(); err != nil {
 		return err
 	}
+	s.restoreCloneUsage()
 	s.storageWarming.Store(false)
 	s.storageWarmDoneOnce.Do(func() { close(s.storageWarmDone) })
 	s.publishStats()
 	s.startStorageWorkers(opts)
-	// Remote logical ancestry is an account-local proof, never a prerequisite
-	// for physical recovery or unrelated namespaces becoming writable.
-	s.requestUserQuotaBootstrap()
 	return nil
 }
 func (s *Server) installWarmReserves() error {
@@ -197,15 +195,8 @@ func (s *Server) WaitStorageReady(ctx context.Context) error {
 }
 
 func (s *Server) startStorageWorkers(opts Options) {
-	s.startVolumeMemberships()
 	s.startDurabilityCleanup()
 	s.startBucketReclaimer()
-	for _, d := range s.bucketSnapshots() {
-		if !d.DeletionComplete && (d.State == BucketDeleting || d.DesiredPolicy != nil || d.CloneDetach) {
-			id, _ := bucketID(d.ID)
-			s.startBucketCleanup(id)
-		}
-	}
 	for _, v := range s.running.Volumes {
 		if v.State == "draining" {
 			id := v.OperationID

@@ -15,11 +15,11 @@ import (
 func TestPressureSkipsFailedUnpinnedVolume(t *testing.T) {
 	source, target := startAutomaticDaemonPair(t, false)
 	src := addReplicaDataVolume(t, source.node, "pressure-local", "hdd", 16<<20)
+	b, _ := createProtocolBucket(t, source.node, "pressure-unpinned")
 	addReplicaDataVolume(t, target.node, "pressure-peer", "hdd", 8<<20)
 	reviewWaitDest(t, source.node, 2)
-	b, _ := createProtocolBucket(t, source.node, "pressure-unpinned")
 	id := volume.ObjectID{0x40}
-	plan, ok := source.node.scopes.pressurePlan(rangePressure{bucket: b.ID(), object: id, needed: 64 << 10, failed: src.Identity().VolumeID, requested: time.Now()})
+	plan, ok := publishedPressure(t, source, target, b, id, 64<<10)
 	if !ok {
 		t.Fatal("no alternative capacity target")
 	}
@@ -30,14 +30,14 @@ func TestPressureSkipsFailedUnpinnedVolume(t *testing.T) {
 func TestPressureNewObjectMovesParentWhenCapacityAllows(t *testing.T) {
 	source, target := startAutomaticDaemonPair(t, false)
 	addReplicaDataVolume(t, source.node, "pressure-parent", "hdd", 4<<20)
+	b, _ := createProtocolBucket(t, source.node, "pressure-parent")
 	addReplicaDataVolume(t, target.node, "pressure-large", "hdd", 16<<20)
 	reviewWaitDest(t, source.node, 2)
-	b, _ := createProtocolBucket(t, source.node, "pressure-parent")
 	if _, err := b.Put(context.Background(), userPrincipal(t, source.node), volume.ObjectID{0xf0}, bytes.Repeat([]byte("p"), 1<<20), volume.Options{RequestID: volume.ID(client.NewRequestID())}); err != nil {
 		t.Fatal(err)
 	}
 	id := volume.ObjectID{0x10}
-	plan, ok := source.node.scopes.pressurePlan(rangePressure{bucket: b.ID(), object: id, needed: 1 << 20, requested: time.Now()})
+	plan, ok := publishedPressure(t, source, target, b, id, 1<<20)
 	if !ok || plan.Target != target.node.control.ledger.node {
 		t.Fatal("no suitable peer target")
 	}
@@ -98,9 +98,9 @@ func TestCapacityOverflowManyNewObjectsDoesNotChurnEmptyRanges(t *testing.T) {
 func TestPressureNewObjectBoundsForegroundHandoff(t *testing.T) {
 	source, target := startAutomaticDaemonPair(t, false)
 	addReplicaDataVolume(t, source.node, "pressure-batch-source", "hdd", 32<<20)
+	b, _ := createProtocolBucket(t, source.node, "pressure-batch")
 	addReplicaDataVolume(t, target.node, "pressure-batch-target", "hdd", 128<<20)
 	reviewWaitDest(t, source.node, 2)
-	b, _ := createProtocolBucket(t, source.node, "pressure-batch")
 	payload := bytes.Repeat([]byte("p"), 256<<10)
 	for i := 0; i < 32; i++ {
 		id := volume.ObjectID{byte(i * 8)}
@@ -109,7 +109,7 @@ func TestPressureNewObjectBoundsForegroundHandoff(t *testing.T) {
 		}
 	}
 	id := volume.ObjectID{0x41, 1}
-	plan, ok := source.node.scopes.pressurePlan(rangePressure{bucket: b.ID(), object: id, needed: 64 << 10, requested: time.Now()})
+	plan, ok := publishedPressure(t, source, target, b, id, 64<<10)
 	if !ok || !plan.contains(id) {
 		t.Fatal("no bounded handoff covering the waiting writer")
 	}
@@ -122,6 +122,43 @@ func TestPressureNewObjectBoundsForegroundHandoff(t *testing.T) {
 	if plan.Moving.PrefixBits <= plan.Before.Entries[0].PrefixBits {
 		t.Fatal("foreground write would wait for the whole bucket")
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := source.node.scopes.move(ctx, plan); err != nil {
+		t.Fatal("execute pressure split", err)
+	}
+	coord := source.node
+	if coord.currentSystem.Load().manifest.Coordinators[b.Describe().Policy.PlacementGroup] == target.node.scopes.node {
+		coord = target.node
+	}
+	catalog, _, _, err := coord.scopes.preparePGCatalog(time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	coord.scopes.replacePGCatalog(catalog)
+	if err = coord.scopes.advanceGroup(catalog, b.Describe().Policy.PlacementGroup, true); err != nil {
+		t.Fatal("promote split", err)
+	}
+	for _, n := range []*Server{source.node, target.node} {
+		if len(n.currentSystem.Load().next.bucketEntries(client.ID(b.ID()))) != 0 {
+			t.Fatal("NEXT remained active")
+		}
+	}
+	remote, err := target.node.Bucket(b.ID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 32; i++ {
+		key := volume.ObjectID{byte(i * 8)}
+		owner := b
+		if plan.contains(key) {
+			owner = remote
+		}
+		if got, _, e := owner.Get(ctx, userPrincipal(t, source.node), key); e != nil || !bytes.Equal(got, payload) {
+			t.Fatal("split read", i, e)
+		}
+	}
+
 }
 
 func TestNewBucketAvoidsAlreadyPressuredCoordinator(t *testing.T) {

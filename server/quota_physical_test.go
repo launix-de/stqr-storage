@@ -175,8 +175,8 @@ func testPhysicalQuotaHandoff(t *testing.T, pendingAfterRestart bool) {
 	t.Helper()
 	source, target := startAutomaticDaemonPair(t, false)
 	addTestVolume(t, source.node, "source", "hdd", 4<<20)
-	targetVolume := addTestVolume(t, target.node, "target", "hdd", 4<<20)
 	b := createQuotaBucket(t, source.node, "physical-handoff", "physical", 0, 600<<10)
+	targetVolume := addTestVolume(t, target.node, "target", "hdd", 4<<20)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	admin := source.node.cfg.Auth.BootstrapAdmin
@@ -198,6 +198,7 @@ func testPhysicalQuotaHandoff(t *testing.T, pendingAfterRestart bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	splitNext(t, plan, source, target)
 	if err = source.node.scopes.move(ctx, plan); err != nil {
 		t.Fatal("handoff", err)
 	}
@@ -246,6 +247,11 @@ func testPhysicalQuotaHandoff(t *testing.T, pendingAfterRestart bool) {
 						_, err = n.node.quotas.ledger.debit(quotaGrant{ID: client.NewRequestID(), Bucket: client.ID(b.ID()), Epoch: allocation.Epoch, Source: n.node.quotas.ledger.node, Target: nodes[1-i].node.quotas.ledger.node, Bytes: 1}, a-u)
 						if err != nil {
 							t.Fatal(err)
+						}
+						// Publish the same wakeup as peerQuotaRequest after DEBIT.
+						select {
+						case n.node.quotas.wake <- struct{}{}:
+						default:
 						}
 						seeded = true
 						break
@@ -321,10 +327,10 @@ func testPhysicalQuotaHandoff(t *testing.T, pendingAfterRestart bool) {
 func TestDaemonGuaranteedImportCanUseOwnReserve(t *testing.T) {
 	source, target := startAutomaticDaemonPair(t, false)
 	addTestVolume(t, source.node, "source", "hdd", 4<<20)
-	targetVolume := addTestVolume(t, target.node, "target", "hdd", 4<<20)
 	// Restrict the promise to the future destination by making the source drain
 	// before the global quota edit. Data is still readable on its current owner.
 	b := createQuotaBucket(t, source.node, "guaranteed-import", "logical", 0, 0)
+	targetVolume := addTestVolume(t, target.node, "target", "hdd", 4<<20)
 	ctx := context.Background()
 	p := quotaPrincipal(t, source.node)
 	if _, err := b.Put(ctx, p, volume.ObjectID{1}, bytes.Repeat([]byte{3}, 1<<20), volume.Options{RequestID: volume.ID(client.NewRequestID())}); err != nil {
@@ -363,6 +369,7 @@ func TestDaemonGuaranteedImportCanUseOwnReserve(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	splitNext(t, plan, source, target)
 	if err = source.node.scopes.move(ctx, plan); err != nil {
 		t.Fatal("own guaranteed import blocked", err)
 	}
@@ -375,8 +382,8 @@ func TestDaemonGuaranteedImportCanUseOwnReserve(t *testing.T) {
 func TestDaemonPhysicalQuotaParallelOwners(t *testing.T) {
 	source, target := startAutomaticDaemonPair(t, false)
 	addTestVolume(t, source.node, "source", "hdd", 4<<20)
-	v := addTestVolume(t, target.node, "target", "hdd", 4<<20)
 	b := createQuotaBucket(t, source.node, "parallel-physical", "physical", 0, 1<<20)
+	v := addTestVolume(t, target.node, "target", "hdd", 4<<20)
 	before, _ := source.node.routingPatch(b.ID(), volume.ObjectID{})
 	_, right, err := client.SplitRange(before.Entries[0])
 	if err != nil {
@@ -389,6 +396,7 @@ func TestDaemonPhysicalQuotaParallelOwners(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
+	splitNext(t, plan, source, target)
 	if err = source.node.scopes.move(ctx, plan); err != nil {
 		t.Fatal(err)
 	}
@@ -448,31 +456,6 @@ func TestDaemonPhysicalQuotaParallelOwners(t *testing.T) {
 	}
 	if total > 1<<20 || total < 15*64<<10 {
 		t.Fatal("global physical cap", total)
-	}
-}
-
-func TestQuotaFlowOverlappingMasksAndFullUint64(t *testing.T) {
-	// Flexible bucket must release its first choice for a restricted bucket.
-	g := newQuotaFlow(6)
-	g.add(0, 1, 10)
-	g.add(0, 2, 10)
-	g.add(1, 3, ^uint64(0))
-	g.add(1, 4, ^uint64(0))
-	g.add(2, 3, ^uint64(0))
-	g.add(3, 5, 10)
-	g.add(4, 5, 10)
-	g.run(0, 5)
-	for _, e := range g.edges[0] {
-		if e.cap != 0 {
-			t.Fatal("feasible masked allocation rejected")
-		}
-	}
-	large := newQuotaFlow(3)
-	large.add(0, 1, ^uint64(0))
-	large.add(1, 2, ^uint64(0))
-	large.run(0, 2)
-	if large.edges[0][0].cap != 0 {
-		t.Fatal("uint64 capacity truncated")
 	}
 }
 
@@ -549,25 +532,28 @@ func TestDaemonQuotaStatsReportUnderestimatedGuaranteeWithoutPayloadIO(t *testin
 }
 
 func TestDaemonGuaranteeBackingLeavesDrainingLowestNode(t *testing.T) {
-	a, b := startAutomaticDaemonPair(t, false)
-	addTestVolume(t, a.node, "data", "hdd", 4<<20)
-	addTestVolume(t, b.node, "data", "hdd", 4<<20)
-	bucket := createQuotaBucket(t, a.node, "drain-guarantee", "physical", 3<<20, 0)
+	a, b := startAutomaticDaemonPair(t)
 	low, other := a, b
 	if low.node.cfg.Node.ID > other.node.cfg.Node.ID {
 		low, other = other, low
 	}
+	addTestVolume(t, low.node, "data", "hdd", 4<<20)
+	awaitReplicaDestinations(t, a.node, 1)
+	bucket := createQuotaBucket(t, a.node, "drain-guarantee", "physical", 3<<20, 0)
+	var initial uint64
 	for _, r := range a.node.currentSystem.Load().manifest.QuotaReserves {
-		if r.Bucket == client.ID(bucket.ID()) && r.Node != low.node.control.ledger.node {
-			t.Fatal("fixture promise not on lowest node")
+		if r.Bucket == client.ID(bucket.ID()) && r.Node == low.node.control.ledger.node {
+			initial += r.Backing
 		}
 	}
-	low.node.opMu.Lock()
-	low.node.mu.Lock()
-	low.node.cfg.Node.Draining = true
-	low.node.mu.Unlock()
-	low.node.opMu.Unlock()
-	low.node.publishStats()
+	if initial != 3<<20 {
+		t.Fatal("fixture promise not on lowest node", initial)
+	}
+	addTestVolume(t, other.node, "data", "hdd", 4<<20)
+	awaitReplicaDestinations(t, low.node, 2)
+	if err := low.node.beginNodeDrain(userPrincipal(t, a.node)); err != nil {
+		t.Fatal(err)
+	}
 	deadline := time.Now().Add(9 * time.Second)
 	for {
 		valid := true
@@ -673,10 +659,11 @@ func TestDaemonPhysicalQuotaLocalVolumeHandoffDoesNotChargeShadows(t *testing.T)
 		t.Fatal(err)
 	}
 	r := source.node.scopes
+	splitNext(t, plan, source)
 	if err = r.reserve(plan); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err = r.sendSnapshot(ctx, plan, false); err != nil {
+	if err = r.stageTestPage(ctx, plan); err != nil {
 		t.Fatal("local bulk copy", err)
 	}
 	used, err := b.physicalUsage()
@@ -691,8 +678,14 @@ func TestDaemonPhysicalQuotaLocalVolumeHandoffDoesNotChargeShadows(t *testing.T)
 	if err != nil || used > 600<<10 {
 		t.Fatal("shadow charged after restart", used, err)
 	}
-	// A new ranged write must stay on the original volume while its local target
-	// is uncommitted; otherwise quota and final-snapshot selection would diverge.
+	// The worker is stopped in this fixture. Resume the missing key
+	// checkpoint before issuing the write, leaving the decision pending.
+	r.mu.Lock()
+	tx := r.txns[plan.id()]
+	r.mu.Unlock()
+	if err = r.streamDiff(ctx, plan, tx); err != nil {
+		t.Fatal(err)
+	}
 	rangeRequest := volume.ID(client.NewRequestID())
 	if err = retryQuotaCall(func() error {
 		_, err := b.PutRange(ctx, p, volume.ObjectID{1}, 0, []byte{4}, volume.Options{RequestID: rangeRequest})
@@ -704,8 +697,8 @@ func TestDaemonPhysicalQuotaLocalVolumeHandoffDoesNotChargeShadows(t *testing.T)
 	h, _ := source.node.volumes[originalID.String()].store.Open(false)
 	got, _, err := h.Get(volume.Key{Bucket: b.ID(), Object: volume.ObjectID{1}})
 	h.Close()
-	if err != nil || got[0] != 4 {
-		t.Fatal("write incorrectly chose import shadow", err)
+	if err != nil || got[0] != 7 {
+		t.Fatal("write reached the retired source", err)
 	}
 	// Restart reopens the listener before peer handshakes finish. PG rounds
 	// now require the fixed PG participants even for a local volume handoff.
@@ -804,9 +797,9 @@ func TestDaemonRAMGuaranteeProtectsOnlyRAMPool(t *testing.T) {
 		draft.description.Policy.Limits.Guaranteed = g
 		draft.description.Policy.Limits.Unlimited = a == 0
 		draft.description.Policy.Limits.Absolute = a
-		_, status, _ := adminBucketMessage(t, source.node, client.BucketCreate, bucketPolicyBody(t, draft))
+		_, status, reply := adminBucketMessage(t, source.node, client.BucketCreate, bucketPolicyBody(t, draft))
 		if status != 201 {
-			t.Fatal("RAM quota", status)
+			t.Fatal("RAM quota", status, string(reply.Body))
 		}
 		b, err := source.node.Bucket(draft.ID())
 		if err != nil {
@@ -841,7 +834,7 @@ func TestDaemonRAMGuaranteeProtectsOnlyRAMPool(t *testing.T) {
 
 func TestControlPlacementLeavesUnrelatedQuotaLive(t *testing.T) {
 	n, peer := startAutomaticDaemonPair(t, false)
-	// Ungrouped buckets get their initial credits on the lowest-ID member.
+	// Use the lowest-ID member and check it has local credits before the write.
 	// Place the writer there so this tests isolation without first borrowing
 	// credits from the other node during the control round.
 	s := n.node
@@ -857,13 +850,13 @@ func TestControlPlacementLeavesUnrelatedQuotaLive(t *testing.T) {
 		t.Fatal(err)
 	}
 	allocation := findQuota(s.currentSystem.Load(), client.ID(b.ID()))
-	if allocation == nil || len(allocation.Nodes) == 0 || allocation.Nodes[0].Node != s.control.ledger.node || allocation.Nodes[0].Bytes != limit {
+	if allocation == nil || len(allocation.Nodes) == 0 || allocation.Nodes[0].Node != s.control.ledger.node || allocation.Nodes[0].Bytes == 0 || allocation.Limit != limit {
 		t.Fatalf("expected initial quota on writer %s, got %+v", s.cfg.Node.ID, allocation)
 	}
 	actor := quotaPrincipal(t, n.node)
 	ctx := context.Background()
 	_, _, err = s.controller.changeScoped(ctx, nil, func() (*adminDraft, error) {
-		if s.bucketFrozen(b.ID()) || s.quotaControlBusy(client.ID(b.ID())) {
+		if s.controlBusy(client.ID(b.ID()), s.controlClaimWrites) || s.quotaControlBusy(client.ID(b.ID())) {
 			return nil, errors.New("unrelated placement stopped physical quota writes")
 		}
 		_, err := b.Put(ctx, actor, volume.ObjectID{1}, []byte("live"), parallelOpts())

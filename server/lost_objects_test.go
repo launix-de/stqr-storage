@@ -16,6 +16,14 @@ func TestLostRangeDistinguishesRepairFromPartialCreate(t *testing.T) {
 	s := n.node
 	addTestVolume(t, s, "data", "hdd", 4<<20)
 	b, _ := createProtocolBucket(t, s, "lost-range-contract")
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	admin := s.cfg.Auth.BootstrapAdmin
+	c, err := client.Dial(ctx, s.cfg.Node.Advertise, admin.Username, admin.Password, client.BucketID(b.ID()), "fs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
 	// Model an already committed loss map. Membership-reset/recovery has its
 	// own tests; this fixture does not manufacture a force-disconnect ACK.
 	view := s.currentSystem.Load()
@@ -33,15 +41,10 @@ func TestLostRangeDistinguishesRepairFromPartialCreate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	committed := *view
+	committed.patches, committed.placement = patches, image
+	s.currentSystem.Store(&committed)
 	s.placement.Store(image)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	admin := s.cfg.Auth.BootstrapAdmin
-	c, err := client.Dial(ctx, s.cfg.Node.Advertise, admin.Username, admin.Password, client.BucketID(b.ID()), "fs")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer c.Close()
 	id := client.ObjectID{1}
 	if _, _, err := c.Get(ctx, id); !errors.Is(err, client.ErrGone) {
 		t.Fatal("lost GET became absence", err)

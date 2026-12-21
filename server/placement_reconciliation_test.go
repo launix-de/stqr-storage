@@ -3,27 +3,13 @@ package server
 
 import (
 	"context"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
 )
-
-func awaitReplicaDestinations(t *testing.T, s *Server, count int) {
-	t.Helper()
-	deadline := time.Now().Add(15 * time.Second)
-	for {
-		destinations, _ := s.scopes.destinations(BucketDescription{Policy: DefaultBucketPolicy()})
-		if len(destinations) >= count {
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("replica destination statistics missing")
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
-}
 
 func TestDaemonReplicaLossRebuildsRequiredCopies(t *testing.T) {
 	for _, lostRole := range []int{0, 1} {
@@ -48,6 +34,8 @@ func TestDaemonReplicaLossRebuildsRequiredCopies(t *testing.T) {
 			defer cancel()
 			object := volume.ObjectID{4}
 			options := volume.Options{RequestID: volume.ID(client.NewRequestID())}
+			row, _ := source.node.placement.Load().lookup(client.ID(bucket.ID()), client.ObjectID{})
+			bucket, _ = byID[row.Locations[0].Node].node.Bucket(bucket.ID())
 			original := retryReplicaMutation(t, ctx, func() (volume.Result, error) { return bucket.Append(ctx, actor, object, []byte("once"), options) })
 			entry, _ := source.node.placement.Load().lookup(client.ID(bucket.ID()), client.ObjectID(object))
 			if len(entry.Locations) != 3 {
@@ -97,8 +85,8 @@ func TestDaemonReplicaLossRebuildsRequiredCopies(t *testing.T) {
 				}
 			}
 			awaitReplicaDestinations(t, primary, 3)
-			targetMap := primary.scopes.buildPlacementTargets(group.String(), primary.bucketSnapshots())
-			p, ok := primary.scopes.nextPlacementTarget(targetMap)
+			publishGroup(t, coordinator, group)
+			p, ok := primary.scopes.fixturePlacementStep(live.Describe())
 			if !ok {
 				t.Fatal("missing replica was not scheduled")
 			}
@@ -142,71 +130,35 @@ func TestDaemonReplicaPrimariesRotateWithoutPayloadCopies(t *testing.T) {
 	for _, name := range []string{"one", "two", "three"} {
 		buckets = append(buckets, replicaTestBucket(t, source.node, group, name))
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	for step := 0; step < 9; step++ {
-		moved := false
-		for _, node := range nodes {
-			targetMap := node.node.scopes.buildPlacementTargets(group.String(), node.node.bucketSnapshots())
-			if targetMap.improvement.Attempts != 0 || len(targetMap.targets) > 1 {
-				t.Fatal("role-only balance entered payload optimizer or scheduled a burst", targetMap)
-			}
-			p, ok := node.node.scopes.nextPlacementTarget(targetMap)
-			if !ok {
-				continue
-			}
-			if !p.ReplicaPromote || p.ReplicaAdd || p.ReplicaRelocate || p.ReplicaRemove {
-				t.Fatal("role balancing requested payload copy")
-			}
-			// Every payload location remains present; the only difference is
-			// the fenced authority role. No copy budget is spent.
-			old, next := p.Before.Entries[0].Locations, p.After.Entries[0].Locations
-			if len(old) != len(next) {
-				t.Fatal("role balancing changed replica count")
-			}
-			for _, loc := range old {
-				found := false
-				for _, retained := range next {
-					found = found || loc.Node == retained.Node && loc.Volume == retained.Volume
-				}
-				if !found {
-					t.Fatal("role balancing relocated an existing copy", loc)
-				}
-			}
-			if err := node.node.scopes.move(ctx, p); err != nil {
-				t.Fatal(err)
-			}
-			moved = true
-		}
-		if !moved {
-			break
-		}
-	}
+	// Initial assignment must distribute authority before any handoff.
 	counts := map[client.ID]int{}
 	for _, b := range buckets {
-		for _, node := range nodes {
-			if err := node.node.scopes.syncArchives(ctx); err != nil {
-				t.Fatal(err)
+		row, ok := source.node.placement.Load().lookup(client.ID(b.ID()), client.ObjectID{})
+		if !ok || len(row.Locations) != 3 {
+			t.Fatal("missing copies", row)
+		}
+		counts[row.Locations[0].Node]++
+		for _, n := range nodes {
+			peer, ok := n.node.placement.Load().lookup(client.ID(b.ID()), client.ObjectID{})
+			if !ok || !slices.Equal(row.Locations, peer.Locations) || len(n.node.currentSystem.Load().next.bucketEntries(client.ID(b.ID()))) > 0 {
+				t.Fatal("inconsistent initial placement", peer)
 			}
 		}
-		entry, _ := source.node.placement.Load().lookup(client.ID(b.ID()), client.ObjectID{})
-		counts[entry.Locations[0].Node]++
 	}
-	for _, node := range nodes {
-		if counts[node.node.control.ledger.node] != 1 {
-			t.Fatalf("primaries did not rotate: %+v", counts)
+	coord := source.node
+	for _, n := range nodes {
+		if counts[n.node.scopes.node] != 1 {
+			t.Fatal("uneven primary distribution", counts)
 		}
-		image := node.node.placement.Load()
-		for tick := 0; tick < 12; tick++ {
-			targetMap := node.node.scopes.buildPlacementTargets(group.String(), node.node.bucketSnapshots())
-			if targetMap.improvement.Attempts != 0 {
-				t.Fatal("settled roles entered optimizer")
-			}
-			if _, ok := node.node.scopes.nextPlacementTarget(targetMap); ok {
-				t.Fatal("role assignment does not converge")
-			}
-			if node.node.placement.Load() != image {
-				t.Fatal("settled role query changed placement")
+		if n.node.scopes.node.String() < coord.scopes.node.String() {
+			coord = n.node
+		}
+	}
+	publishGroup(t, coord, group)
+	for _, n := range nodes {
+		for _, b := range buckets {
+			if len(n.node.currentSystem.Load().next.bucketEntries(client.ID(b.ID()))) > 0 {
+				t.Fatal("balanced primaries scheduled a move")
 			}
 		}
 	}

@@ -20,7 +20,8 @@ func (v *Volume) objectImportedAt(ptr uint64) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if string(head[4:8]) == "OBJ3" || string(head[4:8]) == "OBJ4" {
+	switch string(head[4:8]) {
+	case "OBJ3", "OBJ4", "OBJ5", "OBJ6":
 		_, err := v.decodeObjectAt(ptr, nil)
 		return false, err
 	}

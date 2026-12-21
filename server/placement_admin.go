@@ -2,7 +2,6 @@
 package server
 
 import (
-	"context"
 	"reflect"
 
 	"github.com/launix-de/stqr-storage/client"
@@ -246,7 +245,6 @@ func (s *Server) executePlacementAdmin(m client.Message, p principal) ([]byte, i
 		if _, err := s.buckets.Save(description, description.Revision); err != nil {
 			return nil, 0, err
 		}
-		s.startBucketCleanup(bucket)
 		return encodeBucketAck(receipt.ID, bucket, receipt.Running), receipt.Status, nil
 	}
 	id, expected := volume.ID(d.ID()), d.U64()
@@ -337,7 +335,7 @@ func (s *Server) executePlacementAdmin(m client.Message, p principal) ([]byte, i
 			}
 		} else {
 			g := object.Groups[index]
-			if g.Revision != expected || g.Desired != nil {
+			if g.Revision != expected {
 				return nil, 0, ErrBucketConflict
 			}
 			if g.Revision == ^uint64(0) || g.Effective.Version == ^uint64(0) {
@@ -353,9 +351,6 @@ func (s *Server) executePlacementAdmin(m client.Message, p principal) ([]byte, i
 		if err != nil {
 			return nil, 0, err
 		}
-		if err := s.admitPlacementReplication(mask); err != nil {
-			return nil, 0, err
-		}
 		if index < 0 {
 			object.Groups = append(object.Groups, PlacementGroup{ID: id.String(), Name: name, Revision: 1, Effective: mask})
 			receipt.Status = 201
@@ -363,7 +358,32 @@ func (s *Server) executePlacementAdmin(m client.Message, p principal) ([]byte, i
 			g := object.Groups[index]
 			g.Revision++
 			g.Name = name
-			if !reflect.DeepEqual(mask.Nodes, g.Effective.Nodes) || mask.NodeSelection != g.Effective.NodeSelection || !reflect.DeepEqual(mask.Storage, g.Effective.Storage) || !reflect.DeepEqual(mask.FailureDomains, g.Effective.FailureDomains) {
+			mask.Version = g.Effective.Version
+			changed := !reflect.DeepEqual(mask, g.Effective)
+			if g.Desired != nil {
+				// An infeasible goal has no NEXT. Cancel only that proposal,
+				// retaining the effective version and the entire current map.
+				if changed || s.draftSource == nil {
+					return nil, 0, ErrBucketConflict
+				}
+				view := s.draftSource.currentSystem.Load()
+				var changes []BucketDescription
+				for _, b := range s.bucketSnapshots() {
+					if b.DeletionComplete || b.Policy.PlacementGroup != g.ID {
+						continue
+					}
+					if b.DesiredPolicy == nil || b.DesiredPolicy.PlacementGroup != g.ID || b.DesiredPolicy.PlacementMaskVersion != g.Desired.Version || len(view.next.bucketEntries(client.ID(newVolumeID(b.ID)))) != 0 {
+						return nil, 0, ErrBucketConflict
+					}
+					b.DesiredPolicy = nil
+					changes = append(changes, b)
+				}
+				if err := s.buckets.saveBatch(changes); err != nil {
+					return nil, 0, err
+				}
+				g.Desired = nil
+			} else if changed {
+				mask.Version++
 				g.Desired = &mask
 				for _, description := range s.bucketSnapshots() {
 					if description.DeletionComplete || description.Policy.PlacementGroup != g.ID {
@@ -418,92 +438,6 @@ func (s *Server) executePlacementAdmin(m client.Message, p principal) ([]byte, i
 	if err := s.savePlacementGroups(object); err != nil {
 		return nil, 0, err
 	}
-	for _, description := range s.bucketSnapshots() {
-		if description.DesiredPolicy != nil {
-			s.startBucketCleanup(mustBucketID(description.ID))
-		}
-	}
+	s.scopes.requestRebuild()
 	return encodeBucketAck(receipt.ID, id, receipt.Running), receipt.Status, nil
-}
-
-func placementMaskReady(group PlacementGroup, descriptions []BucketDescription) bool {
-	if group.Desired == nil {
-		return false
-	}
-	for _, d := range descriptions {
-		if d.DeletionComplete {
-			continue
-		}
-		for _, policy := range []*BucketPolicy{&d.Policy, d.DesiredPolicy} {
-			if policy != nil && policy.PlacementGroup == group.ID && policy.PlacementMaskVersion != group.Desired.Version {
-				return false
-			}
-		}
-	}
-	return true
-}
-
-func (c *clusterController) finishPlacementGroups(ctx context.Context) {
-	l := c.coordinator.ledger
-	l.mu.Lock()
-	members := membershipIDs(l.current.Membership)
-	busy := l.slot != nil || l.request != nil
-	l.mu.Unlock()
-	if busy || len(members) == 0 || members[0] != l.node {
-		return
-	}
-	s := c.server
-	for _, group := range s.placementGroups.Load().object.Groups {
-		if !placementMaskReady(group, s.bucketSnapshots()) {
-			continue
-		}
-		_, _, _ = c.change(ctx, nil, func() (*adminDraft, error) {
-			s.opMu.Lock()
-			preview, err := s.newAdminPreview()
-			s.opMu.Unlock()
-			if err != nil {
-				return nil, err
-			}
-			draft := &adminDraft{server: preview, status: 200}
-			complete := false
-			defer func() {
-				if !complete {
-					draft.close()
-				}
-			}()
-			object := preview.placementGroups.Load().object
-			object.Groups = append([]PlacementGroup{}, object.Groups...)
-			object.Receipts = append([]placementGroupReceipt{}, object.Receipts...)
-			found := false
-			for i, g := range object.Groups {
-				if g.ID == group.ID && g.Revision == group.Revision && placementMaskReady(g, preview.bucketSnapshots()) {
-					if g.Revision == ^uint64(0) {
-						return nil, volume.ErrRange
-					}
-					g.Revision++
-					g.Effective = *g.Desired
-					g.Desired = nil
-					object.Groups[i] = g
-					found = true
-					break
-				}
-			}
-			if !found {
-				return nil, errControlConflict
-			}
-			for i := range object.Receipts {
-				r := &object.Receipts[i]
-				if r.Target == group.ID && r.Running {
-					r.Running = false
-					r.Status = 200
-				}
-			}
-			if err := preview.savePlacementGroups(object); err != nil {
-				return nil, err
-			}
-			complete = true
-			return draft, nil
-		})
-		return
-	}
 }

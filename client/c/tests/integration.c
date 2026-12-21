@@ -83,6 +83,26 @@ int main(void) {
         stqr_free(data);stqr_close(c);puts("named connection canonicalization and reconnect passed");return 0;
     }
     CHECK(!stqr_dial(&c, url, getenv("STQR_TEST_USER"), getenv("STQR_TEST_PASSWORD"), bucket,"fs", 3000));
+    if (mode && !strcmp(mode,"cas-lost")) {
+        stqr_commit_mark mark;
+        o=fresh();o.accepted=1;CHECK(!stqr_put(c,id,"head",4,&o,&info));
+        CHECK(!stqr_pending_mark(c,&mark) && mark.sequence);
+        o=fresh();CHECK(stqr_cas(c,id,1,0,"nope",4,"tail",4,&o,&info)==-EAGAIN);
+        CHECK(stqr_status(c)==412);
+        CHECK(!stqr_sync(c));
+        CHECK(!stqr_pending_mark(c,&mark) && !mark.sequence);
+        CHECK(!stqr_get(c,id,&data,&n,&info));
+        CHECK(n==4 && !memcmp(data,"head",4));stqr_free(data);
+        stqr_close(c);return 0;
+    }
+    if (mode && (!strcmp(mode,"append-lost") || !strcmp(mode,"append-lost-twice"))) {
+        o=fresh();CHECK(!stqr_put(c,id,"head",4,&o,&info));
+        o=fresh();CHECK(!stqr_append(c,id,"tail",4,&o,&info,&offset));
+        CHECK(offset==4 && info.length==8);
+        CHECK(!stqr_get(c,id,&data,&n,&info));
+        CHECK(n==8 && !memcmp(data,"headtail",8));stqr_free(data);
+        stqr_close(c);return 0;
+    }
     if (mode && !strcmp(mode,"encrypted-append-lost")) {
         stqr_u64 start=0;
         o=fresh();CHECK(!stqr_put(c,id,"head",4,&o,&info));
