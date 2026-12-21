@@ -108,25 +108,21 @@ func TestFormatCompatibilityFixture(t *testing.T) {
 		// public-key test administrator so format verification exercises the
 		// current client without an online legacy-password migration path.
 		username, password = "format-reader", "format-reader-password"
-		var accounts accountsImage
-		if err := s.readBlob("accounts", &accounts); err != nil {
-			t.Fatal(err)
-		}
-		found := false
-		for _, user := range accounts.Users {
-			if user.Name == username {
-				found = true
-				break
-			}
-		}
-		if !found {
+		if _, err := s.findAccount(username); err != nil {
 			public, err := client.NewPublicCredential(password)
 			if err != nil {
 				t.Fatal(err)
 			}
-			accounts.Users = append(accounts.Users, account{ID: newID(), Name: username, Role: "ADMIN", PublicKey: public})
-			if err := s.writeBlob("accounts", accounts); err != nil {
-				t.Fatal(err)
+			// Publish through the controller so a concurrent placement
+			// generation cannot restore the preceding account image.
+			var e client.Encoder
+			e.ID(client.NewRequestID())
+			e.Text(username)
+			e.U8(1)
+			e.Bool(false)
+			e.Text(public)
+			if body, status := s.dispatchAs(userMessage(client.UserCreate, e), nil, userPrincipal(t, s)); status != 201 {
+				t.Fatalf("create format reader: %d %x", status, body)
 			}
 		}
 	}

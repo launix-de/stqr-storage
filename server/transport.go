@@ -619,6 +619,12 @@ func (ws *wsSession) requestLoop() {
 		{
 			p, ok := ws.principalNow()
 			if !ok {
+				// Return a definitive denial on a revoked bucket connection.
+				// Closing here would turn the denial into a transport retry.
+				if !auxiliary && m.Kind == client.Request && m.Opcode != 7 && ws.authorization != nil && ws.authorization.bucket != nil {
+					ws.finishRequest(m, 403, client.ResponseBody(403, nil, "bucket access revoked"))
+					continue
+				}
 				return
 			}
 			if auxiliary {
@@ -717,6 +723,10 @@ func (ws *wsSession) executeRequest(m client.Message, p principal) {
 	if status == 0 {
 		return
 	}
+	ws.finishRequest(m, status, body)
+}
+
+func (ws *wsSession) finishRequest(m client.Message, status int, body []byte) {
 	// A negative private dispatch status means the sole writer already emitted
 	// the frame. Retire contexts/fence jobs normally without a duplicate reply.
 	alreadySent := status < 0

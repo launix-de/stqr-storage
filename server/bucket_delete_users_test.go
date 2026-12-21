@@ -170,6 +170,7 @@ func TestDaemonBucketDeleteUsersAcrossClusterAndRestart(t *testing.T) {
 	// completion round. Replay the durable receipt after that round releases
 	// on both members; keep the restart itself inside the pending-delete path.
 	for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(25 * time.Millisecond) {
+		expired := time.Now().After(deadline)
 		settled := true
 		var base controlBase
 		for i, n := range []*daemonTestNode{source, target} {
@@ -182,17 +183,21 @@ func TestDaemonBucketDeleteUsersAcrossClusterAndRestart(t *testing.T) {
 			l := n.node.control.ledger
 			l.mu.Lock()
 			current := cloneControlBase(l.current)
-			idle := l.slot == nil && l.request == nil
+			slot, request := l.slot != nil, l.request != nil
 			l.mu.Unlock()
+			complete := local.Describe().DeletionComplete
+			if expired {
+				t.Logf("node %d sequence=%d slot=%t request=%t complete=%t", i, current.Sequence, slot, request, complete)
+			}
 			if i == 0 {
 				base = current
 			}
-			settled = settled && local.Describe().DeletionComplete && idle && equalControlBase(base, current)
+			settled = settled && complete && !slot && !request && equalControlBase(base, current)
 		}
 		if settled {
 			break
 		}
-		if time.Now().After(deadline) {
+		if expired {
 			t.Fatal("bucket deletion control did not settle on both members")
 		}
 	}

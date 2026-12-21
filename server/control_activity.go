@@ -7,6 +7,7 @@ import "github.com/launix-de/stqr-storage/client"
 // replay publishes this tiny immutable value; it does not call into the server.
 type controlActivity struct {
 	Busy        bool
+	exclusion   bool
 	writes      controlClaim
 	Coordinator client.ID
 	Round       client.RoundID
@@ -17,6 +18,7 @@ func (l *controlLedger) publishControlActivity() {
 	var claim *controlClaim
 	if l.slot != nil {
 		claim = &l.slot.Claim
+		activity.exclusion = claim.Exclusion != nil
 		activity.writes = controlClaim{
 			GlobalBarrier: claim.GlobalBarrier || claim.Exclusion != nil || l.slot.Proposal != nil && l.slot.Proposal.Kind == controlShutdown,
 		}
