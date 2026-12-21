@@ -18,10 +18,18 @@ import (
 // map. Independent range commits and private grant journals overlay this base.
 // Their two watermarks prevent replay from applying a checkpointed delta twice.
 type quotaNodeAllocation struct {
+	Inherited             uint64 `json:",omitempty"` // only in the checkpoint response
 	Node                  client.ID
 	Bytes, Grants, Ranges uint64
 }
+type cloneUsageProof struct {
+	Bucket client.ID
+	Bytes  uint64
+}
 type quotaAllocation struct {
+	// Each account can own multiple clones. Only the matching link may
+	// initialize a pristine child's local counter on restart.
+	CloneSizes map[string]cloneUsageProof `json:",omitempty"`
 	// Recorded before allocating unused credit. Only an unchanged, empty
 	// clone delta can reuse this logical size after a cold start.
 	CloneBytes    *uint64 `json:",omitempty"`

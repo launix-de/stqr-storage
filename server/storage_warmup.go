@@ -120,6 +120,7 @@ func (s *Server) finishStorageWarmup(opts Options) error {
 	if err := s.ctx.Err(); err != nil {
 		return err
 	}
+	s.restoreCloneUsage()
 	s.storageWarming.Store(false)
 	s.storageWarmDoneOnce.Do(func() { close(s.storageWarmDone) })
 	s.publishStats()

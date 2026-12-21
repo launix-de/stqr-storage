@@ -109,42 +109,39 @@ func TestSelectVolumeCapacity(t *testing.T) {
 			t.Fatal(found, e)
 		}
 	})
-	t.Run("miss-and-capacity", func(t *testing.T) {
+	t.Run("missing-placement", func(t *testing.T) {
 		_, b, vs, key := capacitySelectionFixture(t, 3)
-		if e := vs[0].SetGuaranteedReserve(1 << 20); e != nil {
-			t.Fatal(e)
+		if err := vs[0].SetGuaranteedReserve(1 << 20); err != nil {
+			t.Fatal(err)
 		}
-		if e := vs[1].SetInFlightReserve(2 << 20); e != nil {
-			t.Fatal(e)
+		if err := vs[1].SetInFlightReserve(2 << 20); err != nil {
+			t.Fatal(err)
 		}
-		_, _, _, e := b.selectVolume(b.Describe(), key, volume.ID{}, false)
-		if !errors.Is(e, volume.ErrNotFound) {
-			t.Fatal(e)
+		if _, _, _, err := b.selectVolume(b.Describe(), key, volume.ID{}, false); !errors.Is(err, volume.ErrNotFound) {
+			t.Fatal(err)
 		}
-		got, _, found, e := b.selectVolume(b.Describe(), key, volume.ID{}, true)
-		if e != nil || found || got != vs[2] {
-			t.Fatal("wrong free target", found, e)
-		}
-		vs[2].SetState(volume.Draining)
-		got, _, _, e = b.selectVolume(b.Describe(), key, volume.ID{}, true)
-		if e != nil || got != vs[0] {
-			t.Fatal("draining target selected", e)
+		if v, _, _, err := b.selectVolume(b.Describe(), key, volume.ID{}, true); v != nil || !errors.Is(err, errControlConflict) {
+			t.Fatal("selected free volume without placement", v, err)
 		}
 	})
 	t.Run("managed-drain-and-local-filter", func(t *testing.T) {
-		s, b, vs, key := capacitySelectionFixture(t, 3)
-		s.controller = &clusterController{}
-		s.volumes[vs[0].Identity().VolumeID.String()].config.State = "draining"
-		vs[1].SetState(volume.Draining)
-		got, _, _, e := b.selectVolume(b.Describe(), key, volume.ID{}, true)
-		if e != nil || got != vs[2] {
-			t.Fatal("inactive volume selected", e)
-		}
+		s := startDaemonTestNode(t, t.TempDir()+"/quota.yaml", nil, false).node
+		other := addReplicaDataVolume(t, s, "free", "hdd", 8<<20)
+		pinned := addReplicaDataVolume(t, s, "pinned", "hdd", 8<<20)
+		group := volume.ID(client.NewRequestID())
+		restrictPlacement(t, s, group, 0, s, pinned)
+		b := centralBucket(t, s, group, "chosen", 1<<20)
+		key := volume.Key{Bucket: b.ID(), Object: volume.ObjectID{1}}
 		d := b.Describe()
-		d.LocalVolumes = []string{vs[0].Identity().VolumeID.String()}
-		_, _, _, e = b.selectVolume(d, key, volume.ID{}, true)
-		if !errors.Is(e, volume.ErrFull) {
-			t.Fatal("local filter bypassed", e)
+		d.LocalVolumes = []string{other.Identity().VolumeID.String()}
+		got, _, found, err := b.selectVolume(d, key, volume.ID{}, true)
+		if err != nil || found || got != pinned {
+			t.Fatal("local hint overrode solver", found, err)
+		}
+		pinned.SetState(volume.Draining)
+		got, _, _, err = b.selectVolume(d, key, volume.ID{}, true)
+		if got != nil || statusOf(err) != 503 {
+			t.Fatal("draining binding must wait for replan", err)
 		}
 	})
 }
@@ -154,16 +151,19 @@ func BenchmarkSelectVolumeCapacity(b *testing.B) {
 			_, bucket, vs, key := capacitySelectionFixture(b, count)
 			selectionPut(b, vs[0], key, volume.ID{})
 			description := bucket.Describe()
-			for _, op := range []string{"GET", "existing-CAS", "new-create"} {
+			for _, op := range []string{"GET", "existing-CAS", "unbound-create"} {
 				b.Run(op, func(b *testing.B) {
 					probe := key
-					if op == "new-create" {
+					if op == "unbound-create" {
 						probe.Object[0] = 2
 					}
 					create := op != "GET"
 					b.ReportAllocs()
 					for i := 0; i < b.N; i++ {
 						_, _, _, e := bucket.selectVolume(description, probe, volume.ID{}, create)
+						if op == "unbound-create" && errors.Is(e, errControlConflict) {
+							continue
+						}
 						if e != nil {
 							b.Fatal(e)
 						}

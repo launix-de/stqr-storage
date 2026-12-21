@@ -155,6 +155,7 @@ func (s *Server) quotaCut(body []byte, actor client.ID, view *systemView) ([]byt
 			if e != nil {
 				return nil, e
 			}
+			n.Inherited = inherited
 			n.Bytes, e = checkedUserQuotaSum(n.Bytes, inherited)
 			if e != nil {
 				return nil, e
@@ -182,16 +183,27 @@ func (c *clusterController) plannedQuotaAllocations(ctx context.Context, claim c
 		return nil, err
 	}
 	var out []quotaAllocation
+	links := map[client.ID]BucketDescription{}
+	active := map[string]client.ID{}
 	q := quotaCutRequest{Claim: claim, Inherited: make(map[string]client.ID)}
 	// An existing empty destination also acquires a logical namespace, even
 	// when the quota limit itself did not change.
 	for _, d := range view.descriptions {
+		if d.PrefixOwnerID != "" {
+			for _, e := range d.ClonePeers {
+				if e.Direction == "parent" {
+					active[e.Link] = userQuotaDomain(d.PrefixOwnerID)
+				}
+			}
+		}
 		if src := c.server.freshCloneSource(d); src != nil {
 			if quotaPolicy(d).Limits.Accounting != "physical" {
 				q.Inherited[d.ID] = client.ID(src.ID())
 			}
 			if d.PrefixOwnerID != "" {
-				q.Inherited[userQuotaDomain(d.PrefixOwnerID).String()] = client.ID(src.ID())
+				domain := userQuotaDomain(d.PrefixOwnerID)
+				links[domain] = d
+				q.Inherited[domain.String()] = client.ID(src.ID())
 			}
 		}
 	}
@@ -233,8 +245,21 @@ func (c *clusterController) plannedQuotaAllocations(ctx context.Context, claim c
 	add := func(id client.ID, limit uint64, kind string) {
 		_, clone := q.Inherited[id.String()]
 		_, restore := restored[id]
-		if old := findQuota(previous, id); !restore && !clone && old != nil && old.Limit == limit && old.Accounting == kind && equalControlMembership(previous.manifest.Membership, view.manifest.Membership) {
-			out = append(out, *old)
+		if old := findQuota(previous, id); !restore && !clone && old != nil && old.Limit <= limit && old.Accounting == kind && equalControlMembership(previous.manifest.Membership, view.manifest.Membership) {
+			next := *old
+			if limit > old.Limit {
+				// Existing durable transfers stay in their epoch. Distribute only
+				// the new headroom, without mutating the published generation.
+				next.Nodes = slices.Clone(old.Nodes)
+				extra := limit - old.Limit
+				for i := range next.Nodes {
+					share := extra / uint64(len(next.Nodes)-i)
+					next.Nodes[i].Bytes += share
+					extra -= share
+				}
+				next.Limit = limit
+			}
+			out = append(out, next)
 			return
 		}
 		q.Domains = append(q.Domains, quotaAllocation{Bucket: id, Epoch: client.NewRequestID(), Limit: limit, Accounting: kind})
@@ -280,10 +305,40 @@ func (c *clusterController) plannedQuotaAllocations(ctx context.Context, claim c
 					return nil, err
 				}
 			}
-			q.Domains[i].Nodes = append(q.Domains[i].Nodes, n)
+			a := &q.Domains[i]
+			if n.Inherited > n.Bytes {
+				return nil, client.ErrProtocol
+			}
+			if d, ok := links[a.Bucket]; ok {
+				link := d.ClonePeers[0].Link
+				if a.CloneSizes == nil {
+					a.CloneSizes = map[string]cloneUsageProof{}
+				}
+				proof := a.CloneSizes[link]
+				proof.Bucket = client.ID(newVolumeID(d.ID))
+				proof.Bytes, err = costAdd(proof.Bytes, n.Inherited)
+				if err != nil {
+					return nil, err
+				}
+				a.CloneSizes[link] = proof
+			}
+			n.Inherited = 0
+			a.Nodes = append(a.Nodes, n)
 		}
 	}
 	for _, a := range q.Domains {
+		if a.Accounting == userQuotaAccounting {
+			if old := findQuota(previous, a.Bucket); old != nil {
+				for link, proof := range old.CloneSizes {
+					if active[link] == a.Bucket {
+						if a.CloneSizes == nil {
+							a.CloneSizes = map[string]cloneUsageProof{}
+						}
+						a.CloneSizes[link] = proof
+					}
+				}
+			}
+		}
 		remaining := a.Limit
 		for _, n := range a.Nodes {
 			if n.Bytes > remaining {

@@ -21,7 +21,7 @@ import (
 )
 
 func TestUserQuotaInheritedCloneIsLogicalAndPreimageDoesNotChargeAgain(t *testing.T) {
-	s := testServer(t)
+	s := storageTestServer(t)
 	addTestVolume(t, s, "quota-cow", "hdd", 32<<20)
 	p := prefixTestUser(t, s, "cow", 10)
 	src, _ := createProtocolBucket(t, s, "admin-base")
@@ -91,6 +91,7 @@ func TestUserQuotaDistributedCreditsAcrossOwnedBuckets(t *testing.T) {
 			t.Fatal(err)
 		}
 		source := nodes[plan.Source]
+		splitNext(t, plan, source, target)
 		if err = source.node.scopes.move(ctx, plan); err != nil {
 			t.Fatal("pin", err)
 		}
@@ -115,6 +116,11 @@ func TestUserQuotaDistributedCreditsAcrossOwnedBuckets(t *testing.T) {
 		t.Fatal("left", err)
 	}
 	if err = put(right, 2, 400<<10); err != nil {
+		for _, node := range []*Server{a.node, b.node} {
+			usage, x := node.userQuotaUsage(p.User.ID)
+			credits, y := node.quotaAllowance(userQuotaDomain(p.User.ID))
+			t.Log("usage,allow", usage, x, credits, y)
+		}
 		t.Fatal("right credit transfer", err)
 	}
 	if err = put(right, 3, 40<<10); !errors.Is(err, volume.ErrFull) {
@@ -176,12 +182,14 @@ func TestUserQuotaParallelIndependentVolumes(t *testing.T) {
 	limit := int64(20 + len(otherPayload) + 8) // A + B + existing seed bytes
 	var owner principal
 	build := func() (*Server, *Bucket, *Bucket, *volume.Volume, *volume.Volume, principal) {
-		s, a, b, va, vb := parallelAdmissionFixture(t, false, "logical", 1<<20, true)
+		s := startDaemonTestNode(t, filepath.Join(t.TempDir(), "node.yaml"), nil, false).node
 		owner = prefixTestUser(t, s, "parallel-budget", limit)
+		s, a, b, va, vb := parallelAdmissionOn(t, s, false, "logical", 1<<20, true)
 		s.opMu.Lock()
 		da, db := a.Describe(), b.Describe()
 		da.PrefixOwnerID, db.PrefixOwnerID = owner.User.ID, owner.User.ID
 		err := s.buckets.saveBatch([]BucketDescription{da, db})
+		s.publishQuotaPoliciesLocked()
 		if err == nil {
 			_, err = a.logicalUsage()
 		}
@@ -436,6 +444,7 @@ func TestUserQuotaColdUnlimitedWriteKeepsParallelAdmissionWithoutCensus(t *testi
 		da, db := a.Describe(), b.Describe()
 		da.PrefixOwnerID, db.PrefixOwnerID = owner.User.ID, owner.User.ID
 		err := s.buckets.saveBatch([]BucketDescription{da, db})
+		s.publishQuotaPoliciesLocked()
 		for _, bucket := range []*Bucket{a, b} {
 			bucket.usage.mu.Lock()
 			bucket.usage.valid = false

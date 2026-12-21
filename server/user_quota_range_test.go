@@ -195,6 +195,7 @@ func TestUserQuotaRangeCausalUsagePublication(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	s.currentSystem.Load().placement = initial
 	s.placement.Store(initial)
 	c, p := makeTxn(child, 20), makeTxn(parent, 21)
 	r := &rangeManager{server: s, node: parent.Source, txns: map[[32]byte]*rangeTxn{child.id(): c}, order: [][32]byte{child.id()}}

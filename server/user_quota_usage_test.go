@@ -541,36 +541,17 @@ func TestUserQuotaUnlimitedCOWHandoffDoesNotCertifyPhysicalDelta(t *testing.T) {
 
 func TestUserQuotaOfflineAncestorDoesNotBlockPhysicalStartup(t *testing.T) {
 	first, second := startAutomaticDaemonPair(t, false)
-	av := addTestVolume(t, first.node, "bootstrap-local", "hdd", 16<<20)
-	bv := addTestVolume(t, second.node, "bootstrap-remote", "hdd", 16<<20)
+	addReplicaDataVolume(t, second.node, "bootstrap-remote", "hdd", 16<<20)
+	reviewWaitDest(t, first.node, 1)
 	owner := prefixTestUser(t, first.node, "bootstrap-cold", 10)
 	child := prefixCreate(t, first.node, owner, "bootstrap-cold-child")
 	parent, _ := createProtocolBucket(t, first.node, "bootstrap-ancestor")
-	healthy, _ := createProtocolBucket(t, first.node, "bootstrap-unrelated")
+	local := addReplicaDataVolume(t, first.node, "bootstrap-local", "hdd", 16<<20)
+	group := volume.ID(client.NewRequestID())
+	restrictPlacement(t, first.node, group, 0, first.node, local)
+	healthy := replicaTestBucket(t, first.node, group, "bootstrap-unrelated")
 	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
 	defer cancel()
-	nodes := map[client.ID]*daemonTestNode{first.node.control.ledger.node: first, second.node.control.ledger.node: second}
-	pin := func(bucket *Bucket, target *daemonTestNode, vid string) {
-		t.Helper()
-		patch, _ := first.node.routingPatch(bucket.ID(), volume.ObjectID{})
-		if patch.Entries[0].Locations[0].Node == target.node.control.ledger.node {
-			return
-		}
-		id, err := parseID(vid)
-		if err != nil {
-			t.Fatal(err)
-		}
-		plan, err := planRangeMove(patch, patch.Entries[0], target.node.control.ledger.node, id, uint8(volume.HDD), 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err = nodes[plan.Source].node.scopes.move(ctx, plan); err != nil {
-			t.Fatal(err)
-		}
-	}
-	pin(parent, second, bv.VolumeID)
-	pin(child, first, av.VolumeID)
-	pin(healthy, first, av.VolumeID)
 	c := quotaTestDial(t, ctx, first, parent)
 	if _, err := c.Put(ctx, client.ObjectID{1}, []byte("123456"), client.PutOptions{}); err != nil {
 		t.Fatal(err)
@@ -593,8 +574,8 @@ func TestUserQuotaOfflineAncestorDoesNotBlockPhysicalStartup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = first.node.userQuotaUsage(owner.User.ID); statusOf(err) != 503 {
-		t.Fatal("offline ancestor was guessed empty", err)
+	if _, err = localChild.clusterUsageMode(ctx, owner, "logical", true); err == nil {
+		t.Fatal("offline owner was guessed empty")
 	}
 	unrelated, err := first.node.Bucket(healthyID)
 	if err != nil {
@@ -603,13 +584,18 @@ func TestUserQuotaOfflineAncestorDoesNotBlockPhysicalStartup(t *testing.T) {
 	if _, err = unrelated.Put(ctx, userPrincipal(t, first.node), volume.ObjectID{2}, []byte("healthy"), volume.Options{Accepted: true, RequestID: volume.ID(client.NewRequestID())}); err != nil {
 		t.Fatal("unrelated namespace blocked by cold remote quota", err)
 	}
-	if _, err = localChild.Put(ctx, owner, volume.ObjectID{2}, []byte("x"), volume.Options{Accepted: true, RequestID: volume.ID(client.NewRequestID())}); statusOf(err) != 503 {
-		t.Fatal("unknown affected account growth must retry", err)
+	var redirect *objectRedirect
+	if _, err = localChild.Put(ctx, owner, volume.ObjectID{2}, []byte("x"), parallelOpts()); !errors.As(err, &redirect) || redirect.status() != 301 || redirect.patch.Entries[0].Locations[0].Node != second.node.scopes.node {
+		t.Fatal("unowned growth should redirect or retry", err)
 	}
 	second = restartDaemonTestNode(t, second)
+	localChild, err = second.node.Bucket(childID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	deadline := time.Now().Add(12 * time.Second)
 	for {
-		n, err := first.node.userQuotaUsage(owner.User.ID)
+		n, err := second.node.userQuotaUsage(owner.User.ID)
 		if err == nil && n == 6 {
 			break
 		}

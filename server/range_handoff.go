@@ -765,7 +765,14 @@ func (r *rangeManager) preparePlacementDiff(ctx context.Context, p rangePlan) (r
 	}
 	// READY transfers quota credit. Planner estimates cannot certify it.
 	var used uint64
-	if logical {
+	if logical && p.ReplicaPromote && p.Moving.PrefixBits == 0 {
+		// The complete namespace already exists on the replica. No copy page
+		// runs, so take the committed primary's inherited usage directly.
+		used, err = b.observedCOWLogicalUsage()
+		if err != nil {
+			return rangeCommit{}, err
+		}
+	} else if logical {
 		r.mu.Lock()
 		cut := t.cut
 		r.mu.Unlock()

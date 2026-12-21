@@ -96,7 +96,7 @@ func TestPrefixBucketCreateAuthorization(t *testing.T) {
 	}
 }
 func TestUserQuotaAggregateStandaloneAndRelease(t *testing.T) {
-	s := testServer(t)
+	s := storageTestServer(t)
 	addTestVolume(t, s, "prefix-data", "hdd", 32<<20)
 	p := prefixTestUser(t, s, "quota", 10)
 	a := prefixCreate(t, s, p, "quota-a")
@@ -121,7 +121,7 @@ func TestUserQuotaAggregateStandaloneAndRelease(t *testing.T) {
 	e := client.Encoder{}
 	e.ID(client.ID(newVolumeID(p.User.ID)))
 	e.U64(9)
-	if _, status := s.dispatchAs(userMessage(client.UserQuotaSet, e), nil, userPrincipal(t, s)); status != 409 {
+	if _, status := s.dispatchAs(userMessage(client.UserQuotaSet, e), nil, userPrincipal(t, s)); status != 507 {
 		t.Fatal("lowered below use", status)
 	}
 	before := s.bucketSnapshots()

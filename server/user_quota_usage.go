@@ -7,6 +7,7 @@ import (
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
 	"math/big"
+	"slices"
 )
 
 // Runtime user accounting reads existing per-bucket scalars only. A cold or
@@ -254,5 +255,49 @@ func (s *Server) applyUserQuotaHandoffCuts(before, after *placementImage, cuts [
 		}
 		u.bytes, u.scope, u.placement, u.generation = total.Uint64(), nextScope, after, d.Revision
 		b.usage.mu.Unlock()
+	}
+}
+
+// A cold account needs only the clone cut and maintained range counters.
+// A private record, a split or a missing owner invalidates the whole-bucket
+// proof. In those cases keep the counter unknown.
+func (s *Server) restoreCloneUsage() {
+	view := s.currentSystem.Load()
+	if view == nil || s.control == nil {
+		return
+	}
+	for _, domain := range view.manifest.Quotas {
+		for link, proof := range domain.CloneSizes {
+			id := volume.ID(proof.Bucket)
+			b, err := s.Bucket(id)
+			if err != nil {
+				continue
+			}
+			d := b.storageDescription()
+			if d.PrefixOwnerID == "" || userQuotaDomain(d.PrefixOwnerID) != domain.Bucket || !slices.ContainsFunc(d.ClonePeers, func(e BucketClonePeer) bool { return e.Link == link && e.Direction == "parent" }) {
+				continue
+			}
+			size := proof.Bytes
+			entries := s.placement.Load().bucketEntries(client.ID(id))
+			if len(entries) != 1 || !stablePrimaryCoverage(entries, client.ID{}) {
+				continue
+			}
+			loc := entries[0].Locations[0]
+			if loc.Node != s.control.ledger.node {
+				size = 0
+			} else {
+				s.mu.RLock()
+				v := s.volumes[loc.Volume.String()]
+				s.mu.RUnlock()
+				if v == nil {
+					continue
+				}
+				counts, known, err := v.store.TryQueryAccountingRange(volume.AccountingRange{Bucket: id})
+				if err != nil || !known || counts.Ordinary.Records != 0 || counts.Imported.Records != 0 {
+					continue
+				}
+			}
+			b.inheritCloneUsage(size)
+		}
 	}
 }
