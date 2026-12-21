@@ -135,7 +135,7 @@ func (r *rangeManager) continueDrain() <-chan time.Time {
 }
 
 // Only an unfenced, undecided source transaction may be cancelled after its
-// bucket is durably deleted. The target rejects late reserves before the source
+// bucket enters the committed deleting state. The target rejects late reserves before the source
 // records its abort; the PG coordinator then closes the accepted generation.
 func (r *rangeManager) cancelDeletedBucketRound(ctx context.Context, p rangePlan) (bool, error) {
 	if p.Source != r.node {
@@ -155,7 +155,7 @@ func (r *rangeManager) cancelDeletedBucketRound(ctx context.Context, p rangePlan
 	r.server.bucketMu.RLock()
 	bucket := r.server.bucketsByID[volume.ID(p.Before.Bucket)]
 	r.server.bucketMu.RUnlock()
-	if bucket == nil || !bucket.storageDescription().DeletionComplete {
+	if bucket == nil || bucket.storageDescription().State != BucketDeleting {
 		return false, nil
 	}
 	if needsRangeAbort {
@@ -172,33 +172,18 @@ func (r *rangeManager) cancelDeletedBucketRound(ctx context.Context, p rangePlan
 	return true, nil
 }
 
-// A committed tombstone proves that the bucket cannot start a new PG round.
-// Preserve any accepted round or range transaction for its normal recovery.
-// The retirement record removes only an unaccepted offer and replays after a
-// crash, so the stale offer cannot indefinitely block a global barrier.
-func (r *rangeManager) retireDeletedBucketOffer(p rangePlan) (bool, error) {
+// A proposal never granted authority. On recovery discard it only if there
+// is no accepted round or transaction that could already be using its ID.
+func (r *rangeManager) retireOffer(group client.ID) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	for group, offered := range r.pgOffers {
-		if offered.id() != p.id() || offered.Before.Bucket != p.Before.Bucket {
-			continue
-		}
-		if state := r.pgStates[group]; state != nil && state.Active != nil {
-			return false, nil
-		}
-		if r.txns[p.id()] != nil {
-			return false, nil
-		}
-		r.server.bucketMu.RLock()
-		bucket := r.server.bucketsByID[volume.ID(p.Before.Bucket)]
-		r.server.bucketMu.RUnlock()
-		if bucket == nil || !bucket.storageDescription().DeletionComplete {
-			return false, nil
-		}
-		_, err := r.persist(rangePGOfferRetired, rangeEvent{PGGroup: group, Plan: mustRangeWire(offered)})
-		return err == nil, err
+	p, ok := r.pgOffers[group]
+	state := r.pgStates[group]
+	if !ok || state != nil && state.Active != nil || r.txns[p.id()] != nil {
+		return nil
 	}
-	return false, nil
+	_, err := r.persist(rangePGOfferRetired, rangeEvent{PGGroup: group, Plan: mustRangeWire(p)})
+	return err
 }
 
 // A global slot only fences scopes it actually changes. PG payload work is not
@@ -237,4 +222,17 @@ func (r *rangeManager) blocksGlobalLocked(claim controlClaim) bool {
 		}
 	}
 	return false
+}
+
+// Only journal recovery consults pre-publication work. An unaccepted offer
+// can never initiate a new transfer.
+func (r *rangeManager) interruptedSource(group client.ID) (rangePlan, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if state := r.pgStates[group]; state != nil && state.Active != nil {
+		p := mustDecodePGPlan(state.Active.Round.Plan)
+		return p, p.Source == r.node
+	}
+	p, ok := r.pgOffers[group]
+	return p, ok
 }

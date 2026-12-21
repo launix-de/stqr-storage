@@ -473,9 +473,6 @@ func (r *rangeManager) executePlacementDiff(ctx context.Context, p rangePlan, t 
 		}
 		r.mu.Unlock()
 	}()
-	if handled, err := r.prepareRAMRecovery(ctx, p, t, false); handled || err != nil {
-		return err
-	}
 	if err := r.streamDiff(ctx, p, t); err != nil {
 		return err
 	}

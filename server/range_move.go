@@ -54,7 +54,11 @@ func (r *rangeManager) moveSerial(ctx context.Context, p rangePlan) (retErr erro
 	r.mu.Lock()
 	committed := t.decision != nil
 	r.mu.Unlock()
-	if !committed {
+	handled, err := r.prepareRAMRecovery(ctx, p, t, committed)
+	if err != nil {
+		return err
+	}
+	if !handled && !committed {
 		stage = "execute published placement diff"
 		if err := r.executePlacementDiff(ctx, p, t); err != nil {
 			return err

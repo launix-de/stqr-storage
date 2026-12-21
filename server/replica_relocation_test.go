@@ -49,18 +49,6 @@ func awaitReplicaPlan(t *testing.T, s *Server, bucket volume.ID) rangePlan {
 	}
 }
 
-func addReplicaDataVolume(t *testing.T, s *Server, name, class string, size int64) *volume.Volume {
-	t.Helper()
-	op := addTestVolume(t, s, name, class, size)
-	s.mu.RLock()
-	managed := s.volumes[op.VolumeID]
-	s.mu.RUnlock()
-	if managed == nil {
-		t.Fatal("new volume missing")
-	}
-	return managed.store
-}
-
 func whitelistReplicaMask(s *Server, v *volume.Volume) PlacementNode {
 	return PlacementNode{NodeID: s.control.ledger.node.String(), Mode: VolumesWhitelist, Volumes: []string{v.Identity().VolumeID.String()}}
 }

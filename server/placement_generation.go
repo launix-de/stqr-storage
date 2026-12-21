@@ -144,7 +144,10 @@ func (r *rangeManager) resumePublishedGeneration() {
 		return
 	}
 	r.mu.Lock()
-	pending := len(r.pgOffers) > 0 || len(view.next.bounds) > 0
+	pending := len(r.pgOffers) > 0 || view.next != nil && len(view.next.bounds) > 0
+	for _, state := range r.pgStates {
+		pending = pending || state.Active != nil
+	}
 	for _, t := range r.txns {
 		pending = pending || r.active(t)
 	}
@@ -184,6 +187,29 @@ func (r *rangeManager) advanceGroup(c *pgRebuildCatalog, group string) error {
 	view, cur := s.currentSystem.Load(), s.placement.Load()
 	if view == nil || cur == nil {
 		return errControlConflict
+	}
+	gid := client.ID(newVolumeID(group))
+	if err := r.retireOffer(gid); err != nil {
+		return err
+	}
+	if p, ok := r.interruptedSource(gid); ok {
+		closed, err := r.cancelDeletedBucketRound(ctx, p)
+		if err != nil {
+			return err
+		}
+		if !closed {
+			r.mu.Lock()
+			t := r.txns[p.id()]
+			cancel := t == nil || t.aborted
+			r.mu.Unlock()
+			if cancel {
+				if err := r.abortPG(ctx, p); err != nil {
+					return err
+				}
+			} else if err := r.move(ctx, p); err != nil {
+				return err
+			}
+		}
 	}
 	ds := c.groups[group]
 	var plans []rangePlan
@@ -239,7 +265,8 @@ func (r *rangeManager) advanceGroup(c *pgRebuildCatalog, group string) error {
 		if failure != nil {
 			return failure
 		}
-		return errControlConflict
+		r.resumePG(group)
+		return nil
 	}
 	if len(ds) == 0 {
 		return r.finishEmptyDrains()

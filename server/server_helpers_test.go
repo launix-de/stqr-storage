@@ -391,5 +391,3 @@ func writeVolumeAuthorityBudget(store *volume.Volume, record volumeAuthorityReco
 func writeVolumeAuthority(store *volume.Volume, record volumeAuthorityRecord) error {
 	return writeVolumeAuthorityBudget(store, record, 0)
 }
-
-func (s *Server) configView() map[string]any { view, _ := s.configViewMetadata(nil); return view }

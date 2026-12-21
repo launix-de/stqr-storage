@@ -665,3 +665,4 @@ func TestNodeIOCountersKeepDetachedVolumeHistory(t *testing.T) {
 	}
 
 }
+func (s *Server) configView() map[string]any { view, _ := s.configViewMetadata(nil); return view }

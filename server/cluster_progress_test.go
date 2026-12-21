@@ -17,14 +17,14 @@ func TestPGAcceptedRoundPrecedesUnacceptedOffer(t *testing.T) {
 	offered.Attempt = client.NewRequestID()
 	group := client.ID{7}
 	r := &rangeManager{node: accepted.Source, pgOffers: map[client.ID]rangePlan{group: offered}, pgStates: map[client.ID]*pgRebuildState{group: {Active: &pgRebuildWork{Round: pgRebuildRound{ID: accepted.id(), Plan: mustRangeWire(accepted)}}}}}
-	got, ok := r.pendingPGPlan(group.String())
+	got, ok := r.interruptedSource(group)
 	if !ok || got.id() != accepted.id() {
 		t.Fatal("accepted work was stranded behind a rejected proposal", ok)
 	}
 	r.node = client.ID{9}
 	offered.Source = r.node
 	r.pgOffers[group] = offered
-	if _, ok := r.pendingPGPlan(group.String()); ok {
+	if _, ok := r.interruptedSource(group); ok {
 		t.Fatal("local proposal bypassed an active foreign source")
 	}
 }
@@ -52,7 +52,7 @@ func TestPinnedLogicalUsageUsesMaintainedCounters(t *testing.T) {
 	if testStorageReadOps(v.IOStats()) != before {
 		t.Fatal("scalar accounting read object metadata")
 	}
-	reference, err := b.scanLogicalObjectUsage()
+	reference, err := referenceUsage(context.Background(), b)
 	if err != nil || reference != used || testStorageReadOps(v.IOStats()) == before {
 		t.Fatal("object-scan positive control", reference, err)
 	}

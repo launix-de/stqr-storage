@@ -583,7 +583,15 @@ func (r *rangeManager) finishPG(ctx context.Context, p rangePlan) error {
 		return errControlConflict
 	}
 	req := pgRebuildRequest{Action: 1, Plan: mustRangeWire(p), Commit: t.decision, Done: t.sourceDone}
+	round, retained := r.retainedPGRoundLocked(p.id())
 	r.mu.Unlock()
+	if retained {
+		if round.Members[0] != r.node {
+			_, err := r.pgCall(ctx, round.Members[0], peerPGRebuildRequest, req)
+			return err
+		}
+		return r.finishInterruptedRound(ctx, round, req)
+	}
 	b, err := r.server.Bucket(volume.ID(p.Before.Bucket))
 	if err != nil {
 		return err
@@ -625,10 +633,19 @@ func (r *rangeManager) handleGenerationProgress(ctx context.Context, m client.Me
 		return nil, err
 	}
 	if req.Action == 2 {
+		if req.Commit != nil {
+			return nil, client.ErrProtocol
+		}
 		return r.requestPGCancellation(ctx, p, req.Done)
 	}
 	if req.Action != 1 || req.Commit == nil || !r.validCommit(&rangeTxn{plan: p}, *req.Commit, true) {
 		return nil, client.ErrProtocol
+	}
+	r.mu.Lock()
+	round, retained := r.retainedPGRoundLocked(p.id())
+	r.mu.Unlock()
+	if retained {
+		return nil, r.finishInterruptedRound(ctx, round, req)
 	}
 	b, err := r.server.Bucket(volume.ID(p.Before.Bucket))
 	if err != nil {
@@ -685,4 +702,16 @@ func (r *rangeManager) completePG(ctx context.Context, a pgRebuildRound) error {
 		}
 	}
 	return r.recordPGCompletion(a)
+}
+
+func (r *rangeManager) finishInterruptedRound(ctx context.Context, round pgRebuildRound, req pgRebuildRequest) error {
+	if !bytes.Equal(round.Plan, req.Plan) || round.Cancelled {
+		return errControlConflict
+	}
+	if round.Commit != nil && (*round.Commit != *req.Commit || round.Done != req.Done) {
+		return errControlConflict
+	}
+	round.Commit = req.Commit
+	round.Done = req.Done
+	return r.completePG(ctx, round)
 }
