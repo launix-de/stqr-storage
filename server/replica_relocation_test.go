@@ -4,7 +4,7 @@ package server
 import (
 	"bytes"
 	"context"
-	"path/filepath"
+
 	"testing"
 	"time"
 
@@ -169,33 +169,6 @@ func TestDaemonReplicaVolumeRelocationPreservesDataAndReceipts(t *testing.T) {
 				}
 			}
 		})
-	}
-}
-
-func addReplicaThirdNode(t *testing.T, source *daemonTestNode) *daemonTestNode {
-	t.Helper()
-	expectedMembers := len(source.node.currentSystem.Load().manifest.Membership.Members) + 1
-	source.node.mu.RLock()
-	cfg := copyConfig(source.node.cfg)
-	source.node.mu.RUnlock()
-	seed := PeerConfig{NodeID: cfg.Node.ID, URL: cfg.Node.Advertise}
-	cfg.Node.ID, cfg.Node.Name, cfg.Node.DataDir = newID(), "third", "."
-	cfg.Volumes = nil
-	cfg.Peers = []PeerConfig{seed}
-	cfg.ControlVersion, cfg.RangeVersion, cfg.QuotaVersion, cfg.PeerDirectoryVersion, cfg.BucketCatalogVersion, cfg.PlacementGroupsVersion = 0, 0, 0, 0, 0, 0
-	cfg.JoinPending = true
-	cfg.Auth.BootstrapAdmin = BootstrapAdmin{}
-	third := startDaemonTestNode(t, filepath.Join(t.TempDir(), "third.yaml"), &cfg, source.automatic)
-	deadline := time.Now().Add(15 * time.Second)
-	for {
-		a, b := source.node.currentSystem.Load(), third.node.currentSystem.Load()
-		if a != nil && b != nil && a.root == b.root && len(a.manifest.Membership.Members) == expectedMembers && !third.node.joinPending() {
-			return third
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("third member did not join")
-		}
-		time.Sleep(25 * time.Millisecond)
 	}
 }
 

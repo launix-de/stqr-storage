@@ -346,3 +346,38 @@ func placementCopyCapacity(nodeFree []uint64, copies int) uint64 {
 	}
 	return limit
 }
+
+// Exact counters retain overflow while considering an invalid candidate. Soft
+// scores may use floats; hard byte limits must work above 2^53 and at MaxUint64.
+type placementAmount struct{ hi, lo uint64 }
+
+func (a placementAmount) add(b placementAmount) placementAmount {
+	lo, c := bits.Add64(a.lo, b.lo, 0)
+	hi, _ := bits.Add64(a.hi, b.hi, c)
+	return placementAmount{hi, lo}
+}
+func (a placementAmount) sub(b placementAmount) placementAmount {
+	lo, c := bits.Sub64(a.lo, b.lo, 0)
+	hi, _ := bits.Sub64(a.hi, b.hi, c)
+	return placementAmount{hi, lo}
+}
+func (a placementAmount) over(n uint64) bool { return a.hi != 0 || a.lo > n }
+func (a placementAmount) unreserved(n uint64) placementAmount {
+	if !a.over(n) {
+		return placementAmount{}
+	}
+	return a.sub(placementAmount{lo: n})
+}
+
+func addCapacity(a, b uint64) uint64 {
+	if b > math.MaxUint64-a {
+		return math.MaxUint64
+	}
+	return a + b
+}
+func subtractCapacity(a, b uint64) uint64 {
+	if b >= a {
+		return 0
+	}
+	return a - b
+}

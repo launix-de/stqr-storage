@@ -4,7 +4,7 @@ package server
 import (
 	"context"
 	"math"
-	"math/bits"
+
 	"time"
 
 	"github.com/launix-de/stqr-storage/client"
@@ -53,28 +53,6 @@ type placementImproveResult struct {
 type placementAllocation struct {
 	volume int
 	bucket client.ID
-}
-
-// Exact counters retain overflow while considering an invalid candidate. Soft
-// scores may use floats; hard byte limits must work above 2^53 and at MaxUint64.
-type placementAmount struct{ hi, lo uint64 }
-
-func (a placementAmount) add(b placementAmount) placementAmount {
-	lo, c := bits.Add64(a.lo, b.lo, 0)
-	hi, _ := bits.Add64(a.hi, b.hi, c)
-	return placementAmount{hi, lo}
-}
-func (a placementAmount) sub(b placementAmount) placementAmount {
-	lo, c := bits.Sub64(a.lo, b.lo, 0)
-	hi, _ := bits.Sub64(a.hi, b.hi, c)
-	return placementAmount{hi, lo}
-}
-func (a placementAmount) over(n uint64) bool { return a.hi != 0 || a.lo > n }
-func (a placementAmount) unreserved(n uint64) placementAmount {
-	if !a.over(n) {
-		return placementAmount{}
-	}
-	return a.sub(placementAmount{lo: n})
 }
 
 type placementEdit struct{ rangeID, slot, option int }

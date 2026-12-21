@@ -1,0 +1,609 @@
+// SPDX-License-Identifier: GPL-3.0-only
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/launix-de/stqr-storage/client"
+	"github.com/launix-de/stqr-storage/volume"
+)
+
+func TestCatalogPlacement(t *testing.T) {
+	_, public, err := client.DeriveCredential("test-placement-password", [16]byte{1, 2, 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := Options{ConfigPath: filepath.Join(t.TempDir(), "node.yaml"), values: map[string]string{"bootstrap-public-key": public, "listen": "127.0.0.1:7419", "advertise": "http://127.0.0.1:7419"}, manualRanges: true}
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+	open := func() *Server {
+		s, err := Open(opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = s.WaitStorageReady(ctx); err != nil {
+			s.Close()
+			t.Fatal(err)
+		}
+		return s
+	}
+	s := open()
+	defer func() { s.Close() }()
+	id := volume.ID(client.NewRequestID())
+	b, err := NewBucket(id, "test-placement")
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := b.Describe()
+	d.Revision = 0
+	d.Policy.StorageStrategy = "ssd"
+	admin, err := s.findAccount(s.cfg.Auth.BootstrapAdmin.Username)
+	if err != nil {
+		t.Fatal(err)
+	}
+	change := func(op uint16, body []byte) error {
+		c := s.controller
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		m := client.Message{Kind: client.Request, ID: client.NewRequestID(), Opcode: op, Body: body}
+		_, _, err := c.change(ctx, nil, func() (*adminDraft, error) { return s.prepareAdminDraft(m, principal{User: admin}) })
+		return err
+	}
+	group := client.NewRequestID()
+	storage := storagePolicy(d.Policy)
+	mask, err := json.Marshal(PlacementMask{NodeSelection: "all", Storage: &storage})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var e client.Encoder
+	e.U16(2)
+	e.ID(group)
+	e.U64(0)
+	e.Text("ssd-only")
+	e.Blob(mask)
+	if err = change(placementGroupSet, e.B); err != nil {
+		t.Fatal("group", err)
+	}
+	create := func() error {
+		var e client.Encoder
+		e.U16(1)
+		e.ID(client.ID(id))
+		e.Text(d.Name)
+		e.ID(group)
+		e.U8(0)
+		e.U64(0)
+		e.Bool(true)
+		e.U64(0)
+		e.U32(540)
+		return change(client.BucketCreateInGroup, e.B)
+	}
+	if err = create(); statusOf(err) != 409 {
+		t.Fatal("infeasible placement must be rejected", err)
+	}
+	if _, ok := s.placement.Load().lookup(client.ID(id), client.ObjectID{}); ok {
+		t.Fatal("empty pool assigned an owner")
+	}
+	if _, err = s.Bucket(id); err == nil {
+		t.Fatal("failed create published bucket")
+	}
+	s.Close()
+	s = open()
+	if _, ok := s.placement.Load().lookup(client.ID(id), client.ObjectID{}); ok {
+		t.Fatal("restart invented owner")
+	}
+	var pin, other string
+	for _, class := range []string{"hdd", "ssd"} {
+		op, err := s.AddVolume(newID(), AddVolumeRequest{Name: class, Class: class, SizeBytes: 16 << 20})
+		if err != nil {
+			t.Fatal(err)
+		}
+		other, pin = pin, op.VolumeID
+	}
+	if err = create(); err != nil {
+		t.Fatal(err)
+	}
+	live, err := s.Bucket(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d = live.Describe()
+	check := func() {
+		e, ok := s.placement.Load().lookup(client.ID(id), client.ObjectID{})
+		if !ok || len(e.Locations) != 1 || e.Locations[0].Volume.String() != pin {
+			t.Fatal("lost selected volume", e)
+		}
+		if err := s.requireCommittedCopies(d, e, ok); err != nil {
+			t.Fatal(err)
+		}
+		raised := d
+		raised.Policy.Redundancy = BucketRedundancy{Mode: "replication", Replicas: 3, ACK: "all"}
+		if err := s.requireCommittedCopies(raised, e, ok); err == nil {
+			t.Fatal("short replica set passed admission")
+		}
+	}
+	check()
+	live, err = s.Bucket(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := volume.ObjectID{17}
+	opt := volume.Options{RequestID: volume.ID(client.NewRequestID())}
+	if _, err = live.Put(ctx, principal{User: admin}, key, []byte("first"), opt); err != nil {
+		t.Fatal("write", err)
+	}
+	receipt := volume.Options{RequestID: volume.ID(client.NewRequestID())}
+	if _, err = live.Append(ctx, principal{User: admin}, key, []byte("!"), receipt); err != nil {
+		t.Fatal(err)
+	}
+	deleted := volume.ObjectID{31}
+	if _, err = live.Put(ctx, principal{User: admin}, deleted, []byte("discard"), volume.Options{RequestID: volume.ID(client.NewRequestID())}); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	s = open()
+	check()
+	h, err := s.volumes[pin].store.Open(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if info, err := h.RecordInfo(volume.Key{Bucket: id, Object: key}); err != nil || info.Length != 6 {
+		t.Fatal("physical record", info, err)
+	}
+	h.Close()
+	storage.StorageStrategy = "hdd"
+	mask, err = json.Marshal(PlacementMask{Nodes: []PlacementNode{{NodeID: s.scopes.node.String(), Mode: VolumesWhitelist, Volumes: []string{other}}}, Storage: &storage})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e = client.Encoder{}
+	e.U16(2)
+	e.ID(group)
+	e.U64(1)
+	e.Text("hdd-only")
+	e.Blob(mask)
+	if err = change(placementGroupSet, e.B); err != nil {
+		t.Fatal(err)
+	}
+	step := func() error {
+		c, _, _, err := s.scopes.preparePGCatalog(time.Now())
+		if err != nil {
+			return err
+		}
+		s.scopes.replacePGCatalog(c)
+		return s.scopes.advanceGroup(c, group.String())
+	}
+	if err = step(); err != nil {
+		t.Fatal("publish NEXT", err)
+	}
+	for i := 0; i < 2; i++ {
+		if i == 1 {
+			s.Close()
+			s = open()
+		}
+		check()
+		next := s.currentSystem.Load().next.bucketEntries(client.ID(id))
+		if len(next) != 1 || next[0].Locations[0].Volume.String() != other {
+			t.Fatal("missing persisted NEXT", next)
+		}
+	}
+	// Stop after reservation and exercise DELETE with no copier running.
+	live, err = s.Bucket(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := s.currentSystem.Load().next.bucketEntries(client.ID(id))[0]
+	old, ok := s.routingPatch(id, deleted)
+	if !ok {
+		t.Fatal("missing source")
+	}
+	plan, ok := s.scopes.diffPlacementTarget(placementTarget{description: live.Describe(), shape: placementShape{bucket: client.ID(id), copies: 1}, locations: next.Locations}, old)
+	if !ok {
+		t.Fatal("no published diff")
+	}
+	if err = s.scopes.reserve(plan); err != nil {
+		t.Fatal(err)
+	}
+	short, stop := context.WithTimeout(ctx, time.Second)
+	err = live.Delete(short, principal{User: admin}, deleted, volume.Options{RequestID: volume.ID(client.NewRequestID())})
+	stop()
+	if err != nil {
+		t.Fatal("delete waited for payload migration", err)
+	}
+	for _, disk := range []string{pin, other} {
+		h, err := s.volumes[disk].store.Open(false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = h.RecordInfo(volume.Key{Bucket: id, Object: deleted})
+		h.Close()
+		if !errors.Is(err, volume.ErrNotFound) {
+			t.Fatal("delete retained record", disk, err)
+		}
+	}
+	s.Close()
+	s = open()
+	for {
+		err = step()
+		if !errors.Is(err, volume.ErrBusy) {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal(err)
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	if err != nil && err != errControlConflict {
+		t.Fatal("resume", err)
+	}
+	if err = step(); err != nil {
+		t.Fatal("complete", err)
+	}
+	live, err = s.Bucket(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d = live.Describe()
+	if d.DesiredPolicy != nil || d.Policy.StorageStrategy != "hdd" {
+		t.Fatal("uncommitted policy")
+	}
+	pin = other
+	check()
+	if _, err = live.Append(ctx, principal{User: admin}, key, []byte("!"), receipt); err != nil {
+		t.Fatal("retry after transfer", err)
+	}
+	got, _, err := live.Get(ctx, principal{User: admin}, key)
+	if err != nil || string(got) != "first!" {
+		t.Fatal("resumed payload", string(got), err)
+	}
+	// Relaxing the mask preserves the current disk. Only policy metadata changes.
+	before, _ := s.placement.Load().lookup(client.ID(id), client.ObjectID{})
+	mask, err = json.Marshal(PlacementMask{NodeSelection: "all", Storage: &storage})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e = client.Encoder{}
+	e.U16(2)
+	e.ID(group)
+	e.U64(3)
+	e.Text("all disks")
+	e.Blob(mask)
+	if err = change(placementGroupSet, e.B); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		if err = step(); err != nil {
+			t.Fatal("policy-only change", err)
+		}
+	}
+	after, _ := s.placement.Load().lookup(client.ID(id), client.ObjectID{})
+	if after.OwnerEpoch != before.OwnerEpoch || after.PolicyVersion <= before.PolicyVersion || after.Locations[0] != before.Locations[0] {
+		t.Fatal("policy-only change moved data or stalled", before, after)
+	}
+	hidden := volume.ObjectID{101}
+	if _, err = live.Put(ctx, principal{User: admin}, hidden, []byte("parent only"), volume.Options{RequestID: volume.ID(client.NewRequestID())}); err != nil {
+		t.Fatal(err)
+	}
+	clone := client.NewRequestID()
+	e = client.Encoder{}
+	e.ID(client.ID(id))
+	e.ID(clone)
+	e.Text("leaf")
+	if _, err = s.cloneCow(ctx, client.Message{Kind: client.Request, Opcode: client.BucketClone, ID: client.NewRequestID(), Body: e.B}, principal{User: admin}); err != nil {
+		t.Fatal("clone", err)
+	}
+	child, err := s.Bucket(volume.ID(clone))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _, err = child.Get(ctx, principal{User: admin}, key)
+	if err != nil || string(got) != "first!" {
+		t.Fatal("inherited payload", string(got), err)
+	}
+	if _, err = live.Put(ctx, principal{User: admin}, key, []byte("second"), volume.Options{RequestID: volume.ID(client.NewRequestID())}); err != nil {
+		t.Fatal("source overwrite", err)
+	}
+	got, _, err = child.Get(ctx, principal{User: admin}, key)
+	if err != nil || string(got) != "first!" {
+		t.Fatal("lost preimage", string(got), err)
+	}
+	if err = child.Delete(ctx, principal{User: admin}, hidden, volume.Options{RequestID: volume.ID(client.NewRequestID())}); err != nil {
+		t.Fatal("hide inherited", err)
+	}
+	grandID := client.NewRequestID()
+	e = client.Encoder{}
+	e.ID(clone)
+	e.ID(grandID)
+	e.Text("grandchild")
+	if _, err = s.cloneCow(ctx, client.Message{Kind: client.Request, Opcode: client.BucketClone, ID: client.NewRequestID(), Body: e.B}, principal{User: admin}); err != nil {
+		t.Fatal("clone again", err)
+	}
+	grand, err := s.Bucket(volume.ID(grandID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	remove := func(target client.ID, victim *Bucket) {
+		t.Helper()
+		if err = change(client.BucketDelete, target[:]); err != nil {
+			t.Fatal("delete leaf", err)
+		}
+		for !victim.Describe().DeletionComplete {
+			if err = step(); err != nil && statusOf(err) != 503 {
+				t.Fatal("reclaim", err)
+			}
+			select {
+			case <-ctx.Done():
+				t.Fatal("leaf not reclaimed", err)
+			case <-time.After(15 * time.Millisecond):
+			}
+		}
+	}
+	remove(clone, child)
+	got, _, err = grand.Get(ctx, principal{User: admin}, key)
+	if err != nil || string(got) != "first!" {
+		t.Fatal("middle deletion lost preimage", string(got), err)
+	}
+	if _, _, err = grand.Get(ctx, principal{User: admin}, hidden); !errors.Is(err, volume.ErrNotFound) {
+		t.Fatal("resurrected inherited deletion", err)
+	}
+	if edges := grand.Describe().ClonePeers; len(edges) != 1 || edges[0].Bucket != id.String() {
+		t.Fatal("incorrect reparent", edges)
+	}
+	remove(grandID, grand)
+	if len(live.Describe().ClonePeers) != 0 {
+		t.Fatal("stale edge")
+	}
+	got, _, err = live.Get(ctx, principal{User: admin}, key)
+	if err != nil || string(got) != "second" {
+		t.Fatal("deleted live payload", string(got), err)
+	}
+
+}
+
+func TestCatalogPlacementThreeCopies(t *testing.T)  { checkCopies(t, false, false) }
+func TestCatalogPlacementRaise(t *testing.T)        { checkCopies(t, true, false) }
+func TestCatalogPlacementOutsideGroup(t *testing.T) { checkCopies(t, false, true) }
+func checkCopies(t *testing.T, raise, outside bool) {
+	a, b := startAutomaticDaemonPair(t, true)
+	nodes := []*daemonTestNode{a, b}
+	add := func(n *daemonTestNode) {
+		if _, err := n.node.AddVolume(newID(), AddVolumeRequest{Name: "data", Class: "hdd", SizeBytes: 16 << 20}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	add(a)
+	if !outside {
+		add(b)
+		awaitReplicaDestinations(t, a.node, 2)
+	}
+	s := a.node
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	admin, err := s.findAccount(s.cfg.Auth.BootstrapAdmin.Username)
+	if err != nil {
+		t.Fatal(err)
+	}
+	change := func(op uint16, body []byte, reject bool) {
+		t.Helper()
+		c := s.controller
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		m := client.Message{Kind: client.Request, ID: client.NewRequestID(), Opcode: op, Body: body}
+		if _, _, err := c.change(ctx, nil, func() (*adminDraft, error) { return s.prepareAdminDraft(m, principal{User: admin}) }); reject && statusOf(err) != 409 || !reject && err != nil {
+			t.Fatal("catalog mutation", op, reject, err)
+		}
+	}
+	group, id := client.NewRequestID(), client.NewRequestID()
+	storage := storagePolicy(DefaultBucketPolicy())
+	set := func(rev uint64, reject bool) {
+		if !raise || rev > 0 {
+			storage.Redundancy = BucketRedundancy{Mode: "replication", Replicas: 3, ACK: "all"}
+		}
+		mask := PlacementMask{NodeSelection: "all", Storage: &storage}
+		if outside {
+			storage = storagePolicy(DefaultBucketPolicy())
+			mask = PlacementMask{Nodes: []PlacementNode{{NodeID: b.node.scopes.node.String(), Mode: VolumesAll}}, Storage: &storage}
+		}
+		raw, err := json.Marshal(mask)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var e client.Encoder
+		e.U16(2)
+		e.ID(group)
+		e.U64(rev)
+		e.Text("three")
+		e.Blob(raw)
+		change(placementGroupSet, e.B, reject)
+	}
+	join := func() {
+		third := addReplicaThirdNode(t, a)
+		nodes = append(nodes, third)
+		add(third)
+		for _, n := range nodes {
+			awaitReplicaDestinations(t, n.node, 3)
+		}
+	}
+	if !raise && !outside {
+		set(0, true)
+		if _, ok := s.placementGroups.Load().mask(group.String(), 0); ok {
+			t.Fatal("rejected group published")
+		}
+		join()
+	}
+	set(0, false)
+	var e = client.Encoder{}
+	e.U16(1)
+	e.ID(id)
+	e.Text("copies")
+	e.ID(group)
+	e.U8(0)
+	e.U64(0)
+	e.Bool(true)
+	e.U64(0)
+	e.U32(540)
+	change(client.BucketCreateInGroup, e.B, outside)
+	write := func(s *Server) error {
+		bucket, err := s.Bucket(volume.ID(id))
+		if err != nil {
+			return err
+		}
+		opt := volume.Options{RequestID: volume.ID(client.NewRequestID())}
+		for {
+			_, err = bucket.Put(ctx, principal{User: admin}, volume.ObjectID{1}, []byte("data"), opt)
+			if err == nil || statusOf(err) != 503 {
+				return err
+			}
+			select {
+			case <-ctx.Done():
+				return err
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+	}
+	if raise {
+		set(1, true)
+		row, ok := s.placement.Load().lookup(id, client.ObjectID{})
+		if !ok || len(row.Locations) != 1 {
+			t.Fatal("lost prior placement", row)
+		}
+		for _, n := range nodes {
+			if n.node.scopes.node == row.Locations[0].Node {
+				bucket, err := n.node.Bucket(volume.ID(id))
+				if err != nil {
+					t.Fatal(err)
+				}
+				d := bucket.Describe()
+				if d.DesiredPolicy != nil || d.Policy.Redundancy.Replicas == 3 {
+					t.Fatal("premature policy")
+				}
+				if err := write(n.node); err != nil {
+					t.Fatal("pending policy interrupted writes", err)
+				}
+			}
+		}
+		join()
+		set(1, false)
+	}
+	if outside {
+		for _, n := range nodes {
+			if _, ok := n.node.placement.Load().lookup(id, client.ObjectID{}); ok {
+				t.Fatal("assigned proposer outside placement group")
+			}
+		}
+		add(b)
+		awaitReplicaDestinations(t, s, 2)
+		change(client.BucketCreateInGroup, e.B, false)
+		for {
+			if row, ok := b.node.placement.Load().lookup(id, client.ObjectID{}); ok {
+				if len(row.Locations) != 1 || row.Locations[0].Node != b.node.scopes.node {
+					t.Fatal(row)
+				}
+				if err := write(b.node); err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			select {
+			case <-ctx.Done():
+				t.Fatal("eligible peer was never assigned")
+			case <-time.After(25 * time.Millisecond):
+			}
+		}
+	}
+	for {
+		ready := true
+		var owner *Server
+		for _, n := range nodes {
+			row, ok := n.node.placement.Load().lookup(id, client.ObjectID{})
+			if !ok || len(row.Locations) != 3 {
+				ready = false
+				break
+			}
+			if raise {
+				b, e := n.node.Bucket(volume.ID(id))
+				if e != nil {
+					t.Fatal(e)
+				}
+				d := b.Describe()
+				if d.DesiredPolicy != nil || d.Policy.Redundancy.Replicas != 3 || len(n.node.currentSystem.Load().next.bucketEntries(id)) != 0 {
+					ready = false
+					break
+				}
+			}
+			if row.Locations[0].Node == n.node.scopes.node {
+				owner = n.node
+			}
+		}
+		if ready && owner != nil {
+			status := owner.bucketReplicationStatus(id)
+			if status == nil || status.RequiredCopies != 3 || status.MinimumCopies != 3 || status.MissingCopies != 0 {
+				t.Fatal("replica status", status)
+			}
+			if !raise {
+				if err = write(owner); err != nil {
+					t.Fatal("replicated write", err)
+				}
+			}
+			for _, n := range nodes {
+				bucket, err := n.node.Bucket(volume.ID(id))
+				if err != nil {
+					t.Fatal(err)
+				}
+				got, _, err := bucket.Get(ctx, principal{User: admin}, volume.ObjectID{1})
+				if err != nil || string(got) != "data" {
+					t.Fatal("replica", string(got), err)
+				}
+			}
+			return
+		}
+		select {
+		case <-ctx.Done():
+			for _, n := range nodes {
+				v := n.node.currentSystem.Load()
+				t.Log(n.node.scopes.node, v.manifest.Sequence, n.node.placement.Load().bucketEntries(id), v.next.bucketEntries(id))
+			}
+			t.Fatal("unplaced after third node joined")
+		case <-time.After(25 * time.Millisecond):
+		}
+	}
+}
+func TestPlacementAdmissionCountsDistinctSelectedNodes(t *testing.T) {
+	first, second := client.ID{1}, client.ID{2}
+	membership := client.Membership{Members: []client.Member{{ID: first}, {ID: second}}}
+	group := client.ID{9}.String()
+	storage := storagePolicy(DefaultBucketPolicy())
+	storage.Redundancy = BucketRedundancy{Mode: "replication", Replicas: 2, ACK: "all"}
+	for _, tc := range []struct {
+		name  string
+		nodes []PlacementNode
+		ok    bool
+	}{
+		{"one-node-many-volumes", []PlacementNode{{NodeID: first.String(), Mode: VolumesWhitelist, Volumes: []string{client.ID{3}.String(), client.ID{4}.String()}}}, false},
+		{"two-nodes", []PlacementNode{{NodeID: first.String(), Mode: VolumesAll}, {NodeID: second.String(), Mode: VolumesAll}}, true},
+		{"empty-whitelist", []PlacementNode{{NodeID: first.String(), Mode: VolumesAll}, {NodeID: second.String(), Mode: VolumesWhitelist}}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			image, err := compilePlacementGroups(placementGroupsObject{Schema: 2, Groups: []PlacementGroup{{ID: group, Name: "test", Revision: 1, Effective: PlacementMask{Version: 1, Storage: &storage, NodeSelection: "list", Nodes: tc.nodes}}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			p := storage.project(DefaultBucketPolicy())
+			p.PlacementGroup, p.PlacementMaskVersion = group, 1
+			row := client.RangeEntry{Locations: []client.Location{{Node: first, Volume: client.ID{3}, Class: uint8(volume.HDD)}, {Node: second, Volume: client.ID{4}, Class: uint8(volume.HDD), Role: 1}}}
+			if validCopies(p, membership, image, row) != tc.ok {
+				t.Fatal("mask not respected")
+			}
+			row.Locations[1].Node = first
+			if validCopies(p, membership, image, row) {
+				t.Fatal("two disks on one node counted as replicas")
+			}
+		})
+	}
+}

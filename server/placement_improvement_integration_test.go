@@ -159,7 +159,7 @@ func TestDaemonPlacementImprovement(t *testing.T) {
 	// Initially both disks are healthy. Merely discovering an empty volume must
 	// not move the old valid placement, and the desired policy is unchanged.
 	m := s.scopes.buildPlacementTargets(group.String(), s.bucketSnapshots())
-	if p, ok := s.scopes.nextPlacementTarget(m); ok {
+	if p, ok := s.scopes.inspectSolverDiff(m); ok {
 		t.Fatal("idle cluster moved data", p)
 	}
 	beforePolicy := b.Describe().Policy

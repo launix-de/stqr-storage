@@ -205,10 +205,10 @@ func TestPlacementSolverPartialReplicaGenerationKeepsTarget(t *testing.T) {
 	bucket := client.ID{1}
 	resources := []placementResource{{Node: client.ID{1}, Capacity: 100, Free: 100}, {Node: client.ID{2}, Capacity: 100, Free: 100}}
 	options := []placementOption{{Range: 0, Volume: 0, Current: true, Existing: true}, {Range: 0, Volume: 1, Allocate: 10, Move: 10, Quota: 10}}
-	demands := []placementDemand{{Bucket: bucket, Copies: 3, MinimumCopies: 1}}
+	demands := []placementDemand{{Bucket: bucket, Copies: 3}}
 	got := solvePlacement(demands, resources, options, nil)
-	if len(got.Assignments[0]) != 2 || len(got.Order) != 1 || len(got.Pending) != 1 || demands[0].Copies != 3 {
-		t.Fatal("partial replica generation lost target or runnable work", got)
+	if len(got.Assignments[0]) != 0 || len(got.Order) != 0 || len(got.Pending) != 1 || demands[0].Copies != 3 {
+		t.Fatal("infeasible minimum must stay pending without a published assignment", got)
 	}
 	resources = append(resources, placementResource{Node: client.ID{3}, Capacity: 100, Free: 100})
 	options = append(options, placementOption{Range: 0, Volume: 2, Allocate: 10, Move: 10, Quota: 10})
@@ -218,7 +218,7 @@ func TestPlacementSolverPartialReplicaGenerationKeepsTarget(t *testing.T) {
 	}
 	// Actual allocation/quota budgets remain hard even for partial generations.
 	got = solvePlacement(demands, resources, options, map[client.ID]uint64{bucket: 10})
-	if len(got.Assignments[0]) != 2 || len(got.Pending) != 1 {
+	if len(got.Assignments[0]) != 0 || len(got.Order) != 0 || len(got.Pending) != 1 {
 		t.Fatal("partial generation ignored physical quota", got)
 	}
 }
@@ -248,4 +248,24 @@ func TestInitialPlacementHintsCannotOverrideAdmissionOrMovement(t *testing.T) {
 	check(1)
 	resources[1].Free = 0
 	check(0)
+}
+
+func TestNewBucketNeedsDistinctEligibleOwners(t *testing.T) {
+	resources := []placementResource{{Node: client.ID{1}, Free: 1}, {Node: client.ID{1}, Free: 1}, {Node: client.ID{2}, Free: 1}, {Node: client.ID{3}, Free: 1}}
+	var options []placementOption
+	for i := 0; i <= len(resources); i++ {
+		got := solvePlacement([]placementDemand{{Copies: 3}}, resources, options, nil)
+		if i < 4 {
+			if len(got.Pending) != 1 || len(got.Assignments[0]) != 0 || len(got.Order) != 0 {
+				t.Fatal(i, got)
+			}
+			options = append(options, placementOption{Volume: i, Allocate: 1})
+		} else if len(got.Pending) != 0 || len(got.Assignments[0]) != 3 {
+			t.Fatal(got)
+		}
+	}
+	only := solvePlacement([]placementDemand{{Copies: 1}}, resources, []placementOption{{Volume: 1, Allocate: 1}}, nil)
+	if len(only.Assignments[0]) != 1 || only.Assignments[0][0] != 0 {
+		t.Fatal(only)
+	}
 }

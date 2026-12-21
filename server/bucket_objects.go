@@ -847,6 +847,13 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 	var replicatedEntry client.RangeEntry
 	if s.controller != nil {
 		entry, known := s.placement.Load().lookup(client.ID(b.ID()), client.ObjectID(id))
+		if s.keyOwner(b.ID(), id) != nil {
+			patch, ok := s.objectPatch(b.ID(), id)
+			known = ok
+			if ok {
+				entry = patch.Entries[0]
+			}
+		}
 		if known && d.DesiredPolicy != nil {
 			if entry.PolicyVersion == d.DesiredPolicy.Version {
 				d.Policy = *d.DesiredPolicy
@@ -1227,7 +1234,7 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 	case 0x0105:
 		result.Info, err = h.Trunc(key, length, opt)
 	case 0x0106:
-		if !p.cowInternal && len(d.ClonePeers) == 0 && !b.lostRange(id) && !s.movingKey(key) {
+		if !p.cowInternal && len(d.ClonePeers) == 0 && !b.lostRange(id) {
 			err = h.DeleteUnshared(key, opt)
 		} else {
 			err = h.Delete(key, opt)
@@ -1301,27 +1308,6 @@ func (b *Bucket) CAS(ctx context.Context, p principal, id volume.ObjectID, offse
 func (b *Bucket) Trunc(ctx context.Context, p principal, id volume.ObjectID, length uint64, opt volume.Options) (volume.Info, error) {
 	r, err := b.mutate(ctx, p, id, 0x0105, 0, length, nil, nil, opt)
 	return r.Info, err
-}
-
-// Object admission already excludes a competing snapshot until publication.
-func (s *Server) movingKey(key volume.Key) bool {
-	if s.keyOwner(key.Bucket, key.Object) != nil {
-		return false
-	}
-	r := s.scopes
-	if r == nil {
-		return false
-	}
-	if !r.mu.TryLock() {
-		return true
-	}
-	defer r.mu.Unlock()
-	for _, t := range r.activeBucketLocked(key.Bucket) {
-		if r.active(t) && t.plan.contains(key.Object) {
-			return !t.directDelete
-		}
-	}
-	return false
 }
 
 func (b *Bucket) Delete(ctx context.Context, p principal, id volume.ObjectID, opt volume.Options) error {

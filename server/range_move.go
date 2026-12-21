@@ -77,8 +77,10 @@ func (r *rangeManager) moveSerial(ctx context.Context, p rangePlan) (retErr erro
 		return client.ErrProtocol
 	}
 	stage = "source cleanup"
-	if err := r.cleanup(ctx, p); err != nil {
-		return err
+	if !p.ReplicaAdd && !p.ReplicaPromote && !p.ReplicaRemove && !p.PolicyOnly && !(p.ReplicaRelocate && p.Source != p.Target) {
+		if err := r.cleanup(ctx, p); err != nil {
+			return err
+		}
 	}
 	stage = "target DONE"
 	e := rangeMessage(peerRangeDone, id)

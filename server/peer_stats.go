@@ -113,6 +113,7 @@ func (s *Server) startPeerObservation(p *peerConnection) error {
 	}
 	s.peerStats[p.Node] = observation
 	s.peerStatsMu.Unlock()
+	s.controller.notify()
 	go func() {
 		defer s.workers.Done()
 		defer func() {
@@ -251,6 +252,7 @@ func (s *Server) observePeer(p *peerConnection, observation *peerObservation) {
 		drains := frame.ReasonBits & (1 << 3)
 		if !topology.ready || topology.state != frame.NodeState || topology.volumes != len(frame.Volumes) || topology.drains != drains {
 			topology.ready, topology.state, topology.volumes, topology.drains = true, frame.NodeState, len(frame.Volumes), drains
+			s.controller.notify()
 			s.scopes.requestRebuild()
 		}
 		s.broadcastStats(owned.Snapshot)

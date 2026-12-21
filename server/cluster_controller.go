@@ -93,6 +93,7 @@ func (c *clusterController) initialCheckpoint() error {
 }
 
 func (c *clusterController) start() {
+	c.notify()
 	s := c.server
 	s.workers.Add(1)
 	go func() {
@@ -350,6 +351,11 @@ func (c *clusterController) finishReservedChange(ctx context.Context, claim cont
 		}
 	}
 	descriptions := source.bucketSnapshots()
+	if source != c.server && c.server.scopes != nil {
+		if err := c.server.scopes.validateReplicaDemand(source.placementGroups.Load(), descriptions, membership); err != nil {
+			return nil, 0, err
+		}
+	}
 	if err := c.server.requireQuotaCapabilities(descriptions, required); err != nil {
 		return nil, 0, err
 	}
@@ -414,6 +420,9 @@ func (c *clusterController) finishReservedChange(ctx context.Context, claim cont
 		return nil, 0, err
 	}
 	if err := c.server.setRecoveryBundle(bundle, patches, origins, exclusion); err != nil {
+		return nil, 0, err
+	}
+	if err = c.attachNext(ctx, bundle, patches); err != nil {
 		return nil, 0, err
 	}
 	allocations, err := c.plannedQuotaAllocations(ctx, claim, bundle)
@@ -564,4 +573,13 @@ func (s *Server) executeGlobalAdmin(m client.Message, actor principal) ([]byte, 
 		}
 		return draft, nil
 	}, nil, nil, affected)
+}
+
+func (c *clusterController) notify() {
+	if c != nil {
+		select {
+		case c.wake <- struct{}{}:
+		default:
+		}
+	}
 }

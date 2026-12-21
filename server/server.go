@@ -98,6 +98,7 @@ type Server struct {
 	userIO                 sync.Map
 	ioPriority             ioPriorities
 	cleanupMu              sync.Mutex
+	cleanupWake            chan struct{}
 	cleanupJobs            map[volume.ID]*bucketCleanupJob
 	cleanupView            *systemView
 	cleanupOrder           []volume.ID
@@ -115,7 +116,6 @@ type Server struct {
 	placementGroups        atomic.Pointer[placementGroupImage]
 	accounts               atomic.Pointer[accountsIndex]
 	control                *controlRuntime                        // initialized before accepting control RPCs
-	admissionMembers       *client.Membership                     // immutable source membership for private metadata drafts
 	metadataPreview        bool                                   // isolated metadata draft; never owns data volumes
 	draftOwnership         map[*volume.Volume]quotaOwnershipStamp // immutable proofs for borrowed draft volumes
 	draftSource            *Server                                // live authority for draft owner availability
@@ -154,7 +154,7 @@ func Open(opts Options) (s *Server, err error) {
 		return nil, errors.New("this node configuration is already in use")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	s = &Server{configPath: path, lock: lock, ctx: ctx, cancel: cancel, volumes: map[string]*managedVolume{}, sessions: map[string]session{}, sockets: map[*wsSession]struct{}{}, started: time.Now(), statsWake: make(chan struct{}, 1), stopRequest: make(chan struct{})}
+	s = &Server{cleanupWake: make(chan struct{}, 1), configPath: path, lock: lock, ctx: ctx, cancel: cancel, volumes: map[string]*managedVolume{}, sessions: map[string]session{}, sockets: map[*wsSession]struct{}{}, started: time.Now(), statsWake: make(chan struct{}, 1), stopRequest: make(chan struct{})}
 	defer func() {
 		if err != nil {
 			s.Close()

@@ -101,6 +101,7 @@ func (s *Server) objectPatch(bucket volume.ID, k volume.ObjectID) (client.MapPat
 		for _, e := range p.After.Entries {
 			if e.Start == p.Moving.Start && e.PrefixBits == p.Moving.PrefixBits {
 				patch.Entries[0].Locations = e.Locations
+				patch.Entries[0].PolicyVersion = e.PolicyVersion
 				break
 			}
 		}

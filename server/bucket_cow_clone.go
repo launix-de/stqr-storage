@@ -232,7 +232,11 @@ func (s *Server) cloneCow(ctx context.Context, m client.Message, p principal) ([
 		} else if b.Encrypted {
 			return fail(409, "raw source cannot clone into an encrypted destination")
 		}
-		generation := target.clonePublicationGeneration()
+		generation := max(a.COWGeneration, b.COWGeneration)
+		if view := s.currentSystem.Load(); view != nil {
+			generation = max(generation, view.manifest.Sequence)
+		}
+		generation++
 		if generation == 0 {
 			return fail(507, "clone generation exhausted")
 		}
@@ -251,7 +255,7 @@ func (s *Server) cloneCow(ctx context.Context, m client.Message, p principal) ([
 		receipt.Objects = 0
 		a.Receipts = append(a.Receipts, receipt) // both endpoints retain external-reference sharing evidence
 		b.Receipts = append(b.Receipts, receipt)
-		return target.publishCloneIntent(a, b)
+		return target.buckets.saveBatch([]BucketDescription{a, b})
 	}
 	if s.controller == nil {
 		s.opMu.Lock()
@@ -317,4 +321,49 @@ func (s *Server) cloneCow(ctx context.Context, m client.Message, p principal) ([
 		return nil, err
 	}
 	return result.B, nil
+}
+
+func (s *Server) validateCloneTarget(id volume.ID, name string) error {
+	if name != "" {
+		if _, err := s.Bucket(id); !errors.Is(err, ErrBucketNotFound) {
+			if err != nil {
+				return err
+			}
+			return ErrBucketConflict
+		}
+		return nil
+	}
+	for _, v := range s.quotaVolumes() {
+		totals, known, err := v.QueryAccountingRange(volume.AccountingRange{Bucket: id})
+		if err != nil {
+			return err
+		}
+		if !known {
+			return volume.ErrAccountingNotReady
+		}
+		if totals.Ordinary.Records != 0 || totals.Imported.Records != 0 {
+			return fail(409, "clone destination contains records")
+		}
+	}
+	return nil
+}
+
+// Capture finite cuts before dropping the lock. A later write must never
+// extend the wait of a clone that has already captured its source.
+func (s *Server) checkpointCloneSource(id volume.ID) error {
+	d := &s.durability
+	d.mu.Lock()
+	refs := map[*volume.Volume]uint64{}
+	if b := d.buckets[id]; b != nil && b.sequence > b.durable {
+		for v, g := range b.volumes {
+			refs[v] = g
+		}
+	}
+	d.mu.Unlock()
+	for v, g := range refs {
+		if err := v.CheckpointThrough(g); err != nil {
+			return err
+		}
+	}
+	return nil
 }

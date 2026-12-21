@@ -45,9 +45,13 @@ func (r *rangeManager) familyMeasurement(members []placementShape, image *placem
 		m, ok := remote[key]
 		if !ok && image != nil {
 			entry, found := image.lookup(shape.bucket, shape.start)
-			if !found || len(entry.Locations) == 0 || entry.Locations[0].Node != r.node || entry.Start != shape.start || entry.PrefixBits != shape.bits {
+			if !found {
+				continue
+			}
+			if len(entry.Locations) == 0 || entry.Locations[0].Node != r.node || entry.PrefixBits > shape.bits {
 				return placementMeasurement{}, false
 			}
+			entry.Start, entry.PrefixBits = shape.start, shape.bits
 			m, ok = r.measuredPlacementWithGrowth(shape, entry)
 			m.read, m.write = r.rangeWorkload(key)
 		}
@@ -62,6 +66,9 @@ func (r *rangeManager) familyMeasurement(members []placementShape, image *placem
 				total.retained = maps.Clone(m.retained)
 			}
 			continue
+		}
+		if total.retained == nil {
+			total.retained = make(map[volume.ID]uint64)
 		}
 		total.cost = addCapacity(total.cost, m.cost)
 		total.growth += m.growth

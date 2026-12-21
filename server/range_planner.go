@@ -39,6 +39,9 @@ func (r *rangeManager) start() {
 }
 
 func (r *rangeManager) destinations(d BucketDescription, fresh ...bool) ([]rangeDestination, map[client.ID]uint64) {
+	return r.eligibleDestinations(d, r.server.placementGroups.Load(), fresh...)
+}
+func (r *rangeManager) eligibleDestinations(d BucketDescription, groups *placementGroupImage, fresh ...bool) ([]rangeDestination, map[client.ID]uint64) {
 	s := r.server
 	var snapshots []client.StatsSnapshot
 	seen := map[client.ID]time.Time{}
@@ -79,7 +82,7 @@ func (r *rangeManager) destinations(d BucketDescription, fresh ...bool) ([]range
 		return nil, nil
 	}
 	members := membershipIDs(view.manifest.Membership)
-	groups := s.placementGroups.Load()
+
 	var out []rangeDestination
 	capacity := make(map[client.ID]uint64)
 	for _, snapshot := range snapshots {

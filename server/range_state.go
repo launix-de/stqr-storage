@@ -71,6 +71,10 @@ type rangeEvent struct {
 	TargetDone        client.Proof
 }
 type rangeTxn struct {
+	deleting                                                      sync.WaitGroup
+	copying                                                       *keyCut
+	priority                                                      map[volume.ObjectID]struct{}
+	changed                                                       chan struct{}
 	published                                                     atomic.Pointer[keyCut]
 	pending                                                       *keyCut
 	directDelete                                                  bool
@@ -542,9 +546,14 @@ func (r *rangeManager) reserve(p rangePlan, sourceBoot ...client.ID) error {
 			_ = store.SetInFlightReserve(importReserveBefore)
 			_ = store.SetGuaranteedReserve(stats.GuaranteedRemainingPhysical)
 		}
-		return err
+	} else {
+		_, err = r.persist(rangeReserved, rangeEvent{ID: id, Plan: wire, SourceBoot: boot})
 	}
-	_, err = r.persist(rangeReserved, rangeEvent{ID: id, Plan: wire, SourceBoot: boot})
+	// Only a fresh source can prove that unvisited keys have never been
+	// staged. Replayed transactions must first resolve uncertain imports.
+	if err == nil && p.Source == r.node && len(p.Moving.Locations) == 1 && !p.ram() && !p.ReplicaAdd && !p.PolicyOnly && p.Moving.Locations[0].Volume != (client.ID{}) {
+		r.txns[id].directDelete = true
+	}
 	return err
 }
 func mustRangeWire(p rangePlan) []byte { wire, _ := p.marshal(); return wire }

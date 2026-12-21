@@ -410,3 +410,39 @@ func (p peerControlParticipants) proof(ctx context.Context, node client.ID, opco
 	}
 	return proof, nil
 }
+
+// A legacy participant may have promised to exclude writers before the
+// coordinator persisted its decision. Only a proven commit can be replayed
+// without asking that coordinator. Never discard an unresolved promise.
+func (r *controlRuntime) recoverLegacyClaims() error {
+	l := r.ledger
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for slot := l.slot; slot != nil; slot = slot.Suspended {
+		if len(slot.Claim.FrozenBuckets) == 0 {
+			continue
+		}
+		if !l.checkClaimShape(slot.Claim) || slot.Proposal == nil || !equalControlClaim(slot.Claim, slot.Proposal.Claim) {
+			return errControlConflict
+		}
+		decision, err := slot.Proposal.decision()
+		if err != nil || decision != slot.Decision || slot.Committed.RecordSequence == 0 {
+			return errControlConflict
+		}
+	}
+	for _, req := range []*controlRequest{l.request, l.suspendedRequest} {
+		if req != nil && len(req.Claim.FrozenBuckets) != 0 {
+			if req.Proposal == nil || !equalControlClaim(req.Claim, req.Proposal.Claim) {
+				return errControlConflict
+			}
+			decision, err := req.Proposal.decision()
+			if err != nil {
+				return err
+			}
+			if _, done := l.completed[decision]; !done && (l.slot == nil || l.slot.Decision != decision || l.slot.Committed.RecordSequence == 0) {
+				return errControlConflict
+			}
+		}
+	}
+	return nil
+}

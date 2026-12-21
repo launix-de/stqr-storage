@@ -1,0 +1,262 @@
+// SPDX-License-Identifier: GPL-3.0-only
+package server
+
+import (
+	"bytes"
+	"context"
+	"slices"
+
+	"github.com/launix-de/stqr-storage/client"
+	"github.com/launix-de/stqr-storage/volume"
+)
+
+func validCopies(p BucketPolicy, members client.Membership, groups *placementGroupImage, row client.RangeEntry) bool {
+	if row.State != 0 || len(row.Locations) < max(1, requiredReplicas(p, members, groups)) {
+		return false
+	}
+	for i, loc := range row.Locations {
+		if loc.Volume == (client.ID{}) || loc.Node == (client.ID{}) || loc.Role != uint8(min(i, 1)) || !bucketClass(p).Allows(volume.Class(loc.Class)) || !groups.allowsVersion(p.PlacementGroup, p.PlacementMaskVersion, loc.Node.String(), loc.Volume.String()) {
+			return false
+		}
+		for _, prev := range row.Locations[:i] {
+			if prev.Node == loc.Node {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (s *Server) requireCommittedCopies(d BucketDescription, row client.RangeEntry, known bool) error {
+	v := s.currentSystem.Load()
+	if !known || v == nil || !validCopies(d.Policy, v.manifest.Membership, v.groupImage, row) {
+		return fail(503, "waiting for committed storage and replica guarantees")
+	}
+	return nil
+}
+
+func (b *Bucket) plannedCreateVolume(d BucketDescription, key volume.Key, volumes []*volume.Volume, nonblocking bool) (*volume.Volume, volume.Info, bool, error) {
+	s := b.server
+	patch, ok := s.objectPatch(key.Bucket, key.Object)
+	if !ok {
+		return nil, volume.Info{}, false, errControlConflict
+	}
+	row := patch.Entries[0]
+	if d.DesiredPolicy != nil && row.PolicyVersion == d.DesiredPolicy.Version {
+		d.Policy = *d.DesiredPolicy
+	}
+	if err := s.requireCommittedCopies(d, row, ok); err != nil {
+		return nil, volume.Info{}, false, err
+	}
+	pin := row.Locations[0]
+	if pin.Node == s.scopes.node {
+		for _, v := range volumes {
+			if client.ID(v.Identity().VolumeID) != pin.Volume || uint8(v.Identity().Class) != pin.Class {
+				continue
+			}
+			var state volume.State
+			if nonblocking {
+				_, observed, err := v.TryCapacityStats()
+				if err == volume.ErrBusy {
+					return nil, volume.Info{}, false, &metadataAdmissionWait{v}
+				}
+				if err != nil {
+					return nil, volume.Info{}, false, err
+				}
+				state = observed
+			} else {
+				state = v.State()
+			}
+			if state == volume.Active {
+				return v, volume.Info{}, false, nil
+			}
+		}
+	}
+	return nil, volume.Info{}, false, fail(503, "committed primary volume unavailable")
+}
+
+// A catalog change can install an initial assignment immediately only for a
+// namespace without a previous owner. Existing authority survives until handoff.
+func (c *clusterController) plannedPatches(ctx context.Context, m client.Membership, ds []BucketDescription) ([]client.MapPatch, error) {
+	s := c.server
+	cur := s.placement.Load()
+	view := s.currentSystem.Load()
+	if view == nil && !slices.ContainsFunc(ds, func(d BucketDescription) bool { return d.ID != systemBucket.String() && !d.DeletionComplete }) {
+		return nil, nil
+	}
+	if view == nil || cur == nil {
+		return nil, errControlConflict
+	}
+	groups := map[string][]BucketDescription{}
+	rows := map[client.ID][]client.RangeEntry{}
+	var order []client.ID
+	for _, d := range ds {
+		if d.DeletionComplete || d.ID == systemBucket.String() {
+			continue
+		}
+		id := client.ID(newVolumeID(d.ID))
+		order = append(order, id)
+		rows[id] = cur.bucketEntries(id)
+		for i := range rows[id] {
+			if d.DesiredPolicy == nil {
+				rows[id][i].PolicyVersion = d.Policy.Version
+			}
+		}
+		group := quotaPolicy(d).PlacementGroup
+		groups[group] = append(groups[group], d)
+	}
+	for group, list := range groups {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if !slices.ContainsFunc(list, func(d BucketDescription) bool { return len(rows[client.ID(newVolumeID(d.ID))]) == 0 }) {
+			continue
+		}
+		plan, err := s.scopes.catalogTargets(ctx, group, list)
+		if err != nil {
+			return nil, err
+		}
+		for _, t := range plan.targets {
+			id := t.shape.bucket
+			if _, exists := cur.bounds[id]; exists || quotaPolicy(t.description).PlacementGroup != group {
+				continue
+			}
+			row := client.RangeEntry{Start: t.shape.start, PrefixBits: t.shape.bits, PolicyVersion: t.description.Policy.Version, OwnerEpoch: 1, Locations: t.locations, Runtime: t.runtime}
+			if !validCopies(t.description.Policy, m, view.groupImage, row) {
+				return nil, fail(503, "unsatisfied placement constraints")
+			}
+			for _, peer := range t.description.ClonePeers {
+				other := client.ID(newVolumeID(peer.Bucket))
+				if old, ok := cur.lookup(other, row.Start); ok && !slices.Equal(row.Locations, old.Locations) {
+					return nil, fail(503, "clone must wait for common placement")
+				}
+			}
+			rows[id] = append(rows[id], row)
+		}
+	}
+	if cur != s.placement.Load() || view != s.currentSystem.Load() {
+		return nil, errControlConflict
+	}
+	var addresses []client.NodeAddress
+	for _, member := range m.Members {
+		addresses = append(addresses, client.NodeAddress{Node: member.ID, Addresses: member.Addresses})
+	}
+	patches := make([]client.MapPatch, 0, len(order))
+	for _, id := range order {
+		entries := rows[id]
+		if len(entries) == 0 {
+			return nil, fail(409, "no feasible placement for new bucket")
+		}
+
+		slices.SortFunc(entries, func(a, b client.RangeEntry) int { return bytes.Compare(a.Start[:], b.Start[:]) })
+		p := client.MapPatch{Membership: m.Epoch, Generation: view.manifest.Generation, Revision: view.manifest.Revision, Bucket: id, ToEnd: true, Entries: entries, Addresses: addresses}
+		patches = append(patches, p)
+	}
+	return patches, nil
+}
+
+func (s *Server) validatePublishedPlacement(view *systemView, proposal controlProposal) error {
+	old := s.placement.Load()
+	for _, d := range view.descriptions {
+		if d.DeletionComplete || d.ID == systemBucket.String() {
+			continue
+		}
+		id := client.ID(newVolumeID(d.ID))
+		for _, row := range view.next.bucketEntries(id) {
+			if !validCopies(quotaPolicy(d), view.manifest.Membership, view.groupImage, row) {
+				return errControlConflict
+			}
+			for _, loc := range row.Locations {
+				if !hasControlNode(membershipIDs(view.manifest.Membership), loc.Node) {
+					return errControlConflict
+				}
+			}
+		}
+		if live, err := s.Bucket(volume.ID(id)); err == nil {
+			prior := live.storageDescription()
+			if d.COWGeneration > prior.COWGeneration {
+				for _, edge := range d.ClonePeers {
+					if edge.Generation != d.COWGeneration {
+						continue
+					}
+					if edge.Direction == "child" {
+						if err := s.checkpointCloneSource(volume.ID(id)); err != nil {
+							return err
+						}
+					} else if err := s.validateCloneTarget(volume.ID(id), ""); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		for _, row := range view.placement.bucketEntries(id) {
+			if row.State == 4 || row.State == 5 {
+				prior, exists := old.lookup(id, row.Start)
+				if proposal.Kind != controlForceDisconnect && (!exists || prior.State != row.State) {
+					return errControlConflict
+				}
+				continue
+			}
+			policy := d.Policy
+			if d.DesiredPolicy != nil && row.PolicyVersion == d.DesiredPolicy.Version {
+				policy = *d.DesiredPolicy
+			}
+			if prior, exists := old.lookup(id, row.Start); exists && proposal.Kind == controlForceDisconnect && replicaExclusionReplacement(proposal.Claim.Exclusion, prior, row) {
+				continue
+			}
+			if !validCopies(policy, view.manifest.Membership, view.groupImage, row) {
+				return fail(409, "placement violates committed policy")
+			}
+		}
+	}
+	return nil
+}
+
+// Validate only new constraints. Losing a disk must never prevent an unrelated
+// metadata change or reduce an already committed guarantee.
+func (r *rangeManager) validateReplicaDemand(groups *placementGroupImage, ds []BucketDescription, m client.Membership) error {
+	view := r.server.currentSystem.Load()
+	if view == nil || groups == nil {
+		return errControlConflict
+	}
+	check := func(p BucketPolicy) error {
+		need := requiredReplicas(p, m, groups)
+		if need <= 1 {
+			return nil
+		}
+		_, nodes := r.eligibleDestinations(BucketDescription{Policy: p}, groups, true)
+		if len(nodes) < need {
+			return fail(409, "insufficient distinct eligible nodes for replica count")
+		}
+		return nil
+	}
+	for _, g := range groups.object.Groups {
+		mask := g.Effective
+		if g.Desired != nil {
+			mask = *g.Desired
+		}
+		if _, ok := view.groupImage.mask(g.ID, mask.Version); ok || mask.Storage == nil {
+			continue
+		}
+		p := mask.Storage.project(DefaultBucketPolicy())
+		p.PlacementGroup, p.PlacementMaskVersion = g.ID, mask.Version
+		if err := check(p); err != nil {
+			return err
+		}
+	}
+	for _, d := range ds {
+		if d.DesiredPolicy == nil {
+			continue
+		}
+		b, err := r.server.Bucket(newVolumeID(d.ID))
+		if err != nil {
+			return err
+		}
+		if old := b.storageDescription(); old.DesiredPolicy == nil {
+			if err := check(*d.DesiredPolicy); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}

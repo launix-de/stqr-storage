@@ -138,7 +138,7 @@ func (s *Server) cowCaptureLocal(ctx context.Context, bucket volume.ID, object v
 				defer h.Close()
 				generation, e := h.Generation()
 				if e == nil {
-					snapshot = &cowSnapshot{Info: info, store: v, generation: generation}
+					snapshot = &cowSnapshot{bucket: bucket, Info: info, store: v, generation: generation}
 				}
 				return e
 			}
@@ -195,7 +195,7 @@ func (s *Server) cowCaptureLocal(ctx context.Context, bucket volume.ID, object v
 	// The snapshot owns physical/overlay lifetimes directly. Its logical
 	// ReaderAt synthesizes sparse zeros, so neither packing nor a payload spool
 	// is necessary, even for large inherited objects or remote preservation.
-	return &cowSnapshot{Info: pin.Info(), Data: pin, Extents: extents, Close: pin.Close, store: v, generation: pin.Generation()}, nil
+	return &cowSnapshot{bucket: bucket, Info: pin.Info(), Data: pin, Extents: extents, Close: pin.Close, store: v, generation: pin.Generation()}, nil
 }
 func writeCowInfo(e *client.Encoder, info volume.Info) {
 	e.U64(info.Length)

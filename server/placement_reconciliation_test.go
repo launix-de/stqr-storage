@@ -10,21 +10,6 @@ import (
 	"github.com/launix-de/stqr-storage/volume"
 )
 
-func awaitReplicaDestinations(t *testing.T, s *Server, count int) {
-	t.Helper()
-	deadline := time.Now().Add(15 * time.Second)
-	for {
-		destinations, _ := s.scopes.destinations(BucketDescription{Policy: DefaultBucketPolicy()})
-		if len(destinations) >= count {
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("replica destination statistics missing")
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
-}
-
 func TestDaemonReplicaLossRebuildsRequiredCopies(t *testing.T) {
 	for _, lostRole := range []int{0, 1} {
 		t.Run([]string{"primary", "follower"}[lostRole], func(t *testing.T) {
@@ -98,7 +83,7 @@ func TestDaemonReplicaLossRebuildsRequiredCopies(t *testing.T) {
 			}
 			awaitReplicaDestinations(t, primary, 3)
 			targetMap := primary.scopes.buildPlacementTargets(group.String(), primary.bucketSnapshots())
-			p, ok := primary.scopes.nextPlacementTarget(targetMap)
+			p, ok := primary.scopes.inspectSolverDiff(targetMap)
 			if !ok {
 				t.Fatal("missing replica was not scheduled")
 			}
@@ -151,7 +136,7 @@ func TestDaemonReplicaPrimariesRotateWithoutPayloadCopies(t *testing.T) {
 			if targetMap.improvement.Attempts != 0 || len(targetMap.targets) > 1 {
 				t.Fatal("role-only balance entered payload optimizer or scheduled a burst", targetMap)
 			}
-			p, ok := node.node.scopes.nextPlacementTarget(targetMap)
+			p, ok := node.node.scopes.inspectSolverDiff(targetMap)
 			if !ok {
 				continue
 			}
@@ -202,7 +187,7 @@ func TestDaemonReplicaPrimariesRotateWithoutPayloadCopies(t *testing.T) {
 			if targetMap.improvement.Attempts != 0 {
 				t.Fatal("settled roles entered optimizer")
 			}
-			if _, ok := node.node.scopes.nextPlacementTarget(targetMap); ok {
+			if _, ok := node.node.scopes.inspectSolverDiff(targetMap); ok {
 				t.Fatal("role assignment does not converge")
 			}
 			if node.node.placement.Load() != image {

@@ -15,19 +15,6 @@ type bucketQuotaCapacity struct {
 	Nodes                                   uint32
 }
 
-func addCapacity(a, b uint64) uint64 {
-	if b > math.MaxUint64-a {
-		return math.MaxUint64
-	}
-	return a + b
-}
-func subtractCapacity(a, b uint64) uint64 {
-	if b >= a {
-		return 0
-	}
-	return a - b
-}
-
 // Logical guarantees need physical backing including their configured metadata
 // allowance. This is an estimate until the cluster allocator attributes exact
 // physical reservations per bucket; payload bytes are counted directly.

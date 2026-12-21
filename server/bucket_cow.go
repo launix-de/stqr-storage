@@ -140,8 +140,8 @@ func (g cowGraph) prepareWrite(ctx context.Context, store cowObjects, bucket vol
 				missing = append(missing, peer)
 			} else {
 				existing.close()
-				if err := st.preserveExisting(ctx, peer, object); err != nil {
-					return err
+				if ownPresent && existing.store != own.store {
+					return errControlConflict
 				}
 			}
 		}

@@ -240,39 +240,6 @@ func (p *gatedLeaveRelease) Release(ctx context.Context, node client.ID, decisio
 	return p.controlParticipants.Release(ctx, node, decision, certificate)
 }
 
-func startAutomaticDaemonPair(t *testing.T, automatic ...bool) (*daemonTestNode, *daemonTestNode) {
-	t.Helper()
-	auto := len(automatic) == 0 || automatic[0]
-	source := startDaemonTestNode(t, filepath.Join(t.TempDir(), "source.yaml"), nil, auto)
-	cfg := copyConfig(source.node.cfg)
-	cfg.Node.ID = newID()
-	cfg.Node.Name = "extension-peer"
-	cfg.Node.DataDir = "."
-	cfg.Volumes = nil
-	cfg.Peers = []PeerConfig{{NodeID: source.node.cfg.Node.ID, URL: source.node.cfg.Node.Advertise}}
-	cfg.ControlVersion = 0
-	cfg.RangeVersion = 0
-	cfg.QuotaVersion = 0
-	cfg.PeerDirectoryVersion = 0
-	cfg.BucketCatalogVersion = 0
-	cfg.PlacementGroupsVersion = 0
-	cfg.JoinPending = true
-	cfg.Auth.BootstrapAdmin = BootstrapAdmin{}
-	target := startDaemonTestNode(t, filepath.Join(t.TempDir(), "target.yaml"), &cfg, auto)
-	deadline := time.Now().Add(20 * time.Second)
-	for {
-		a, b := source.node.currentSystem.Load(), target.node.currentSystem.Load()
-		if a != nil && b != nil && a.root == b.root && len(a.manifest.Membership.Members) == 2 {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("automatic admission timed out")
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
-	return source, target
-}
-
 // Production automatic planning, not a test-selected handoff, must make more
 // than one node's physical data capacity available through one bucket client.
 func TestDaemonAutomaticExtension(t *testing.T) {

@@ -45,7 +45,7 @@ func TestPlacementImproveUnboundDaemon(t *testing.T) {
 	}
 	now := time.Now()
 	m := s.scopes.buildPlacementTargetsAt(group.String(), s.bucketSnapshots(), now)
-	if p, ok := s.scopes.nextPlacementTarget(m); ok {
+	if p, ok := s.scopes.inspectSolverDiff(m); ok {
 		t.Fatal("healthy unpinned map was consolidated", p)
 	}
 	fixedBefore, _ := s.placement.Load().lookup(client.ID(fixed.ID()), client.ObjectID{})
@@ -66,11 +66,11 @@ func TestPlacementImproveUnboundDaemon(t *testing.T) {
 	s.observeStatistics(snap)
 	s.scopes.pgCatalog.Store(&pgRebuildCatalog{captured: time.Now(), snapshots: []client.StatsSnapshot{snap}})
 	m = s.scopes.buildPlacementTargetsAt(group.String(), s.bucketSnapshots(), now.Add(dashboardRateInterval))
-	if p, ok := s.scopes.nextPlacementTarget(m); ok {
+	if p, ok := s.scopes.inspectSolverDiff(m); ok {
 		t.Fatal("transient imbalance moved data", p)
 	}
 	m = s.scopes.buildPlacementTargetsAt(group.String(), s.bucketSnapshots(), now.Add(dashboardRateInterval+placementBalanceDwell))
-	p, ok := s.scopes.nextPlacementTarget(m)
+	p, ok := s.scopes.inspectSolverDiff(m)
 	if !ok || p.Volume != cold.Identity().VolumeID {
 		t.Fatal("did not retain the cold cohort", p, m.improvement)
 	}

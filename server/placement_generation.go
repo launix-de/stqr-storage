@@ -1,0 +1,446 @@
+// SPDX-License-Identifier: GPL-3.0-only
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"reflect"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/launix-de/stqr-storage/client"
+	"github.com/launix-de/stqr-storage/volume"
+)
+
+// The planner submits an immutable result to the catalog transaction. All
+// members install the same map references, including members with no moves.
+type generationIntent struct {
+	base    *systemView
+	current *placementImage
+	plan    *placementTargetMap
+}
+
+func (c *clusterController) attachNext(ctx context.Context, b *systemBundle, patches []client.MapPatch) error {
+	view := c.server.currentSystem.Load()
+	if view == nil {
+		return nil
+	}
+	intent, _ := ctx.Value(generationIntentKey{}).(*generationIntent)
+	next := map[client.ID][]client.RangeEntry{}
+	for _, p := range patches {
+		rows := view.next.bucketEntries(p.Bucket)
+		if len(rows) > 0 && !slices.EqualFunc(rows, p.Entries, func(a, b client.RangeEntry) bool {
+			return a.Start == b.Start && a.PrefixBits == b.PrefixBits && a.PolicyVersion == b.PolicyVersion && slices.Equal(a.Locations, b.Locations)
+		}) {
+			next[p.Bucket] = rows
+		}
+	}
+	if intent != nil {
+		if intent.base != view || intent.current != c.server.placement.Load() {
+			return errControlConflict
+		}
+		for _, t := range intent.plan.targets {
+			id := t.shape.bucket
+			if _, present := intent.current.bounds[id]; !present {
+				continue
+			}
+			if _, exists := view.next.bounds[id]; exists {
+				return errControlConflict
+			}
+			rows := next[id]
+			if rows == nil {
+				rows = intent.current.bucketEntries(id)
+			}
+			index := slices.IndexFunc(rows, func(row client.RangeEntry) bool { return row.Start == t.shape.start && row.PrefixBits == t.shape.bits })
+			if index < 0 {
+				return errControlConflict
+			}
+			row := &rows[index]
+			goal := quotaPolicy(t.description)
+			if placementTargetSatisfied(t, *row) && row.PolicyVersion == goal.Version {
+				continue
+			}
+			row.Locations = t.locations
+			row.OwnerEpoch++
+			row.PolicyVersion = goal.Version
+			row.Runtime = t.runtime
+			if row.OwnerEpoch == 0 || !validCopies(goal, view.manifest.Membership, view.groupImage, *row) {
+				return errControlConflict
+			}
+			next[id] = rows
+		}
+	}
+	if len(next) == 0 {
+		return nil
+	}
+	var manifest systemManifest
+	if err := decodeControlRecord(b.Objects[b.Root], &manifest); err != nil {
+		return err
+	}
+	refs := map[client.ID]volume.ObjectID{}
+	for _, p := range patches {
+		if rows := next[p.Bucket]; len(rows) > 0 {
+			p.Entries = rows
+			wire, err := p.MarshalBinary()
+			if err != nil {
+				return err
+			}
+			refs[p.Bucket] = b.add(wire)
+		}
+	}
+	for i, ref := range manifest.Maps {
+		if id, ok := refs[ref.Bucket]; ok {
+			manifest.Maps[i].Next = &id
+		}
+	}
+	raw, err := json.Marshal(manifest)
+	if err == nil {
+		b.Root = b.add(raw)
+	}
+	return err
+}
+
+type generationIntentKey struct{}
+
+func (r *rangeManager) validatePublishedMove(p rangePlan) error {
+	if err := p.validate(); err != nil {
+		return err
+	}
+	view := r.server.currentSystem.Load()
+	if view == nil || p.Before.Membership != view.manifest.Membership.Epoch || p.Before.Generation != view.manifest.Generation || p.Before.Revision != view.manifest.Revision {
+		return errControlConflict
+	}
+	r.mu.Lock()
+	t := r.txns[p.id()]
+	resumed := t != nil && !t.aborted && !t.forceRetired
+	r.mu.Unlock()
+	if resumed {
+		return nil
+	}
+	row, ok := view.next.lookup(p.Before.Bucket, p.Moving.Start)
+	if !ok || row.Start != p.Moving.Start || row.PrefixBits != p.Moving.PrefixBits {
+		return errControlConflict
+	}
+	current, ok := r.server.routingPatch(volume.ID(p.Before.Bucket), volume.ObjectID(p.Moving.Start))
+	if !ok || !reflect.DeepEqual(current.Entries, p.Before.Entries) {
+		return errControlConflict
+	}
+	b, err := r.server.Bucket(volume.ID(p.Before.Bucket))
+	if err != nil {
+		return err
+	}
+	target := placementTarget{description: b.storageDescription(), shape: placementShape{p.Before.Bucket, row.Start, row.PrefixBits, len(row.Locations)}, locations: row.Locations}
+	want, ok := publishedStep(target, current)
+	if !ok || !reflect.DeepEqual(want.After.Entries, p.After.Entries) || want.Target != p.Target || want.Volume != p.Volume {
+		return errControlConflict
+	}
+	return nil
+}
+
+func (r *rangeManager) resumePublishedGeneration() {
+	view := r.server.currentSystem.Load()
+	if view == nil {
+		return
+	}
+	r.mu.Lock()
+	pending := len(r.pgOffers) > 0 || len(view.next.bounds) > 0
+	for _, t := range r.txns {
+		pending = pending || r.active(t)
+	}
+	r.mu.Unlock()
+	if pending || r.server.drainPending() {
+		r.requestRebuild()
+	}
+}
+
+func (r *rangeManager) runPGWorker(group string, w pgRebuildWorker) {
+	defer r.server.workers.Done()
+	var retry <-chan time.Time
+	for {
+		select {
+		case <-r.server.ctx.Done():
+			return
+		case <-w.stop:
+			return
+		case <-w.wake:
+		case <-w.resume:
+		case <-retry:
+		}
+		retry = nil
+		catalog, release := r.pinPGCatalog()
+		if catalog != nil {
+			if err := r.advanceGroup(catalog, group); err != nil {
+				retry = time.After(time.Second)
+			}
+		}
+		release()
+	}
+}
+
+func (r *rangeManager) advanceGroup(c *pgRebuildCatalog, group string) error {
+	s := r.server
+	ctx := s.ctx
+	view, cur := s.currentSystem.Load(), s.placement.Load()
+	if view == nil || cur == nil {
+		return errControlConflict
+	}
+	ds := c.groups[group]
+	var plans []rangePlan
+	r.mu.Lock()
+	for _, t := range r.txns {
+		if t.plan.Source == r.node && r.active(t) && slices.ContainsFunc(ds, func(d BucketDescription) bool { return d.ID == t.plan.Before.Bucket.String() }) {
+			plans = append(plans, t.plan)
+		}
+	}
+	r.mu.Unlock()
+	pending := false
+	if len(plans) == 0 {
+		for _, d := range ds {
+			id := client.ID(newVolumeID(d.ID))
+			for _, row := range view.next.bucketEntries(id) {
+				pending = true
+				before, ok := s.routingPatch(volume.ID(id), volume.ObjectID(row.Start))
+				if !ok || len(before.Entries[0].Locations) == 0 {
+					return errControlConflict
+				}
+				if before.Entries[0].Locations[0].Node != r.node {
+					continue
+				}
+				target := placementTarget{shape: placementShape{id, row.Start, row.PrefixBits, len(row.Locations)}, description: d, locations: row.Locations}
+				if placementTargetSatisfied(target, before.Entries[0]) {
+					continue
+				}
+				p, ok := r.diffPlacementTarget(target, before)
+				if !ok {
+					return errControlConflict
+				}
+				plans = append(plans, p)
+			}
+		}
+	}
+	if len(plans) > 0 {
+		var wg sync.WaitGroup
+		var failed sync.Once
+		var failure error
+		slots := make(chan struct{}, 4)
+		for _, p := range plans {
+			slots <- struct{}{}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				defer func() { <-slots }()
+				if e := r.move(ctx, p); e != nil {
+					failed.Do(func() { failure = e })
+				}
+			}()
+		}
+		wg.Wait()
+		if failure != nil {
+			return failure
+		}
+		return errControlConflict
+	}
+	if len(ds) == 0 {
+		return r.finishEmptyDrains()
+	}
+	members, err := r.placementMembers(ds[0])
+	if err != nil {
+		return err
+	}
+	if !pending && view.manifest.Sequence == c.sequence {
+		for _, d := range ds {
+			if d.State != BucketDeleting {
+				continue
+			}
+			if !deletingCowLeaf(d) {
+				if err := r.preserveChildren(ctx, c, view, d); err != nil {
+					return err
+				}
+			}
+			if members[0] == r.node {
+				return r.advanceDeletion(ctx, view, d)
+			}
+			return nil
+		}
+	}
+	if members[0] != r.node {
+		return nil
+	}
+	if !pending {
+		if view.manifest.Sequence != c.sequence {
+			return nil
+		}
+		targets, err := r.coordinatedTargets(c, group)
+		if err != nil {
+			return err
+		}
+		if !slices.ContainsFunc(targets.targets, func(t placementTarget) bool {
+			row, ok := cur.lookup(t.shape.bucket, t.shape.start)
+			return !ok || !placementTargetSatisfied(t, row) || row.PolicyVersion != quotaPolicy(t.description).Version
+		}) {
+			return r.finishEmptyDrains()
+		}
+		ctx = context.WithValue(ctx, generationIntentKey{}, &generationIntent{view, cur, targets})
+	} else {
+		for _, d := range ds {
+			id := client.ID(newVolumeID(d.ID))
+			for _, row := range view.next.bucketEntries(id) {
+				old, ok := cur.lookup(id, row.Start)
+				if !ok || !slices.Equal(row.Locations, old.Locations) {
+					return errControlConflict
+				}
+			}
+		}
+	}
+	s.controller.mu.Lock()
+	defer s.controller.mu.Unlock()
+	if s.currentSystem.Load() != view {
+		return errControlConflict
+	}
+	var build func() (*adminDraft, error)
+	if pending && slices.ContainsFunc(ds, func(d BucketDescription) bool { return d.DesiredPolicy != nil }) {
+		if c.sequence != view.manifest.Sequence || cur != s.placement.Load() {
+			return errControlConflict
+		}
+		build = func() (*adminDraft, error) { return s.completePolicies(view, cur, group, ds) }
+	}
+	_, _, err = s.controller.change(ctx, nil, build)
+	return err
+}
+
+// Promote the group and its bucket policies in the same catalog commit that
+// retires NEXT. No subset of the affected ranges can authorize a policy raise.
+func (s *Server) completePolicies(view *systemView, cur *placementImage, group string, ds []BucketDescription) (*adminDraft, error) {
+	var changes []BucketDescription
+	for _, d := range ds {
+		if d.DesiredPolicy == nil {
+			continue
+		}
+		id := client.ID(newVolumeID(d.ID))
+		rows := cur.bucketEntries(id)
+		if len(rows) == 0 {
+			return nil, errControlConflict
+		}
+		for _, row := range rows {
+			target, ok := view.next.lookup(id, row.Start)
+			if !ok || target.PolicyVersion != d.DesiredPolicy.Version || target.PrefixBits != row.PrefixBits || !slices.Equal(row.Locations, target.Locations) || !validCopies(*d.DesiredPolicy, view.manifest.Membership, view.groupImage, row) {
+				return nil, errControlConflict
+			}
+		}
+		d = cloneBucketDescription(d)
+		d.Policy, d.DesiredPolicy = *d.DesiredPolicy, nil
+		for i, r := range d.Receipts {
+			if r.Running && r.Opcode == client.BucketSetPolicy {
+				d.Receipts[i].Running = false
+				d.Receipts[i].Status = 200
+			}
+		}
+		changes = append(changes, d)
+	}
+	draft, err := s.catalogDraft(changes)
+	if err != nil {
+		return nil, err
+	}
+	preview := draft.server
+	obj := preview.placementGroups.Load().object
+	obj.Groups = slices.Clone(obj.Groups)
+	obj.Receipts = slices.Clone(obj.Receipts)
+	for i, g := range obj.Groups {
+		if g.ID != group || g.Desired == nil {
+			continue
+		}
+		g.Effective, g.Desired = *g.Desired, nil
+		g.Revision++
+		obj.Groups[i] = g
+		for j, r := range obj.Receipts {
+			if r.Target == group && r.Running {
+				obj.Receipts[j].Running = false
+				obj.Receipts[j].Status = 200
+			}
+		}
+		if err = preview.savePlacementGroups(obj); err != nil {
+			draft.close()
+			return nil, err
+		}
+	}
+	return draft, nil
+}
+
+func (s *Server) catalogDraft(changes []BucketDescription) (*adminDraft, error) {
+	s.opMu.Lock()
+	preview, err := s.newAdminPreview()
+	s.opMu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	draft := &adminDraft{server: preview, status: 200}
+	if err = preview.buckets.saveBatch(changes); err != nil {
+		draft.close()
+		return nil, err
+	}
+	return draft, nil
+}
+
+// A leaf has no dependent data. Publish both ends of the unlink before
+// admitting reclamation. Completion requires the exact deletion revision
+// from every member, including nodes outside the current placement group.
+func (r *rangeManager) advanceDeletion(ctx context.Context, view *systemView, d BucketDescription) error {
+	s := r.server
+	id := newVolumeID(d.ID)
+	d = cloneBucketDescription(d)
+	var changes []BucketDescription
+	if len(d.ClonePeers) == 0 || !deletingCowLeaf(d) {
+		var e client.Encoder
+		e.Blob(nil)
+		e.ID(client.ID(id))
+		e.U64(d.Revision)
+		members := membershipIDs(view.manifest.Membership)
+		if len(d.ClonePeers) > 0 {
+			var err error
+			members, err = r.placementMembers(d)
+			if err != nil {
+				return err
+			}
+			e.U64(view.manifest.Sequence)
+		}
+		for _, m := range members {
+			var err error
+			if m == r.node {
+				_, err = s.purgeDeletedBucket(e.B, r.node)
+			} else {
+				_, err = (peerControlParticipants{runtime: s.control}).call(ctx, m, peerBucketPurge, e.B)
+			}
+			if err != nil {
+				return err
+			}
+		}
+	}
+	if len(d.ClonePeers) > 0 {
+		var err error
+		changes, err = s.unlinkClone(d)
+		if err != nil {
+			return err
+		}
+		d.ClonePeers = nil
+		d.CloneDetach = false
+	} else {
+		d.DeletionComplete = true
+		for i, receipt := range d.Receipts {
+			if receipt.Running {
+				d.Receipts[i].Running = false
+				d.Receipts[i].Status = 409
+				if receipt.Opcode == client.BucketDelete {
+					d.Receipts[i].Status = 200
+				}
+			}
+		}
+	}
+	s.controller.mu.Lock()
+	defer s.controller.mu.Unlock()
+	if view != s.currentSystem.Load() {
+		return errControlConflict
+	}
+	_, _, err := s.controller.change(ctx, nil, func() (*adminDraft, error) { return s.catalogDraft(append(changes, d)) })
+	return err
+}

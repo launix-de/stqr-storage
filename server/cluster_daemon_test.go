@@ -15,70 +15,6 @@ import (
 	"github.com/launix-de/stqr-storage/volume"
 )
 
-type daemonTestNode struct {
-	node      *Server
-	http      *http.Server
-	listener  net.Listener
-	automatic bool
-	path      string
-}
-
-// Unlike transport fixtures, these use production Open and its default
-// controller, bootstrap, automatic peer managers and metadata publication.
-func startDaemonTestNode(t *testing.T, path string, config *Config, automatic ...bool) *daemonTestNode {
-	t.Helper()
-	_, bootstrapKey, keyErr := client.DeriveCredential("normal-admin-test-password", [16]byte{16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1})
-	if keyErr != nil {
-		t.Fatal(keyErr)
-	}
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if config != nil {
-		config.Node.Listen = ln.Addr().String()
-		config.Node.Advertise = "http://" + ln.Addr().String()
-		if err := saveConfig(path, *config); err != nil {
-			ln.Close()
-			t.Fatal(err)
-		}
-	} else {
-		opts := Options{ConfigPath: path, values: map[string]string{"listen": ln.Addr().String(), "advertise": "http://" + ln.Addr().String(), "bootstrap-public-key": bootstrapKey}}
-		cfg, err := loadConfig(path, opts)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := saveConfig(path, cfg); err != nil {
-			t.Fatal(err)
-		}
-	}
-	auto := len(automatic) > 0 && automatic[0]
-	s, err := Open(Options{ConfigPath: path, manualRanges: !auto})
-	if err != nil {
-		ln.Close()
-		t.Fatal(err)
-	}
-	s.mu.Lock()
-	s.cfg.Auth.BootstrapAdmin.Password = "normal-admin-test-password"
-	s.mu.Unlock()
-	// Most daemon fixtures require a write-ready node. Availability during
-	// cold recovery is tested independently through the real Run listener.
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	err = s.WaitStorageReady(ctx)
-	cancel()
-	if err != nil {
-		ln.Close()
-		s.Close()
-		t.Fatal(err)
-	}
-	h := &http.Server{Handler: s.Handler()}
-	go h.Serve(ln)
-	d := &daemonTestNode{node: s, http: h, listener: ln, path: path, automatic: auto}
-	t.Cleanup(func() { d.close() })
-	return d
-}
-func (d *daemonTestNode) close() { d.http.Close(); d.node.Close() }
-
 func restartDaemonTestNode(t *testing.T, d *daemonTestNode) *daemonTestNode {
 	t.Helper()
 	address := d.listener.Addr().String()
@@ -284,7 +220,7 @@ func TestDaemonControlBootstrapAndAutomaticJoin(t *testing.T) {
 			}
 			roots[node] = info.root
 		}
-		patches, err := c.patches(base.Membership, draft.server.bucketSnapshots())
+		patches, err := c.plannedPatches(context.Background(), base.Membership, draft.server.bucketSnapshots())
 		if err != nil {
 			return err
 		}

@@ -50,14 +50,35 @@ func TestPGRebuildHistoryOutOfOrder(t *testing.T) {
 	}
 }
 
-// Legacy tests explicitly inspect all PG plans. Production dispatches by PG.
+// Manual worker fixtures inspect only committed NEXT rows.
 func (r *rangeManager) planNext() (rangePlan, bool) {
-	return r.planNextGroup("*", r.server.bucketSnapshots())
+	for _, d := range r.server.bucketSnapshots() {
+		if p, ok := r.fixturePlacementStep(d); ok {
+			return p, true
+		}
+	}
+	return rangePlan{}, false
 }
-
-// These tests disable PG workers and step one bucket at a time.
 func (r *rangeManager) fixturePlacementStep(d BucketDescription) (rangePlan, bool) {
-	return r.nextPlacementTarget(r.buildPlacementTargets(d.Policy.PlacementGroup, []BucketDescription{d}))
+	id := client.ID(newVolumeID(d.ID))
+	for _, row := range r.server.currentSystem.Load().next.bucketEntries(id) {
+		before, ok := r.server.routingPatch(volume.ID(id), volume.ObjectID(row.Start))
+		if ok && before.Entries[0].Locations[0].Node == r.node {
+			return r.diffPlacementTarget(placementTarget{description: d, shape: placementShape{id, row.Start, row.PrefixBits, len(row.Locations)}, locations: row.Locations}, before)
+		}
+	}
+	return rangePlan{}, false
+}
+func (r *rangeManager) inspectSolverDiff(m *placementTargetMap) (rangePlan, bool) {
+	for _, t := range m.targets {
+		before, known := r.server.routingPatch(volume.ID(t.shape.bucket), volume.ObjectID(t.shape.start))
+		if known && before.Entries[0].Locations[0].Node == r.node {
+			if p, ok := r.diffPlacementTarget(t, before); ok {
+				return p, true
+			}
+		}
+	}
+	return rangePlan{}, false
 }
 
 // Local projection used for capacity admission and single-node fixtures.

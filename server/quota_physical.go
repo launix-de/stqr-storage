@@ -2,9 +2,11 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 
 	"github.com/launix-de/stqr-storage/client"
@@ -148,14 +150,13 @@ func (s *Server) quotaPhysicalSnapshot(body []byte, actor client.ID) ([]byte, er
 	s.mu.RUnlock()
 	for _, m := range stores {
 		stats := m.store.Stats()
-		h, err := m.store.Open(false)
-		if err != nil {
-			return nil, err
+		snapshot := s.quotaUsage.Load()
+		if snapshot == nil {
+			return nil, volume.ErrAccountingNotReady
 		}
-		usage, err := h.StorageUsage()
-		h.Close()
-		if err != nil {
-			return nil, err
+		usage, ok := snapshot.all[stats.Identity.VolumeID]
+		if !ok {
+			return nil, volume.ErrAccountingNotReady
 		}
 		snap.Volumes = append(snap.Volumes, quotaPhysicalVolume{ID: client.ID(stats.Identity.VolumeID), Class: stats.Identity.Class, Active: !m.config.RecoveryOnly && !s.cfg.Node.Draining && !s.cfg.Node.Paused && m.config.State == "active" && m.store.State() == volume.Active, Free: addCapacity(stats.AdmissionFreePhysical, stats.GuaranteedRemainingPhysical), Usage: usage})
 	}
@@ -301,4 +302,92 @@ func foregroundUsageError(err error) error {
 		return fmt.Errorf("%w: %w", fail(503, "volume usage is not available"), err)
 	}
 	return err
+}
+
+// The preview discounts only the remaining, unconsumed part of this bucket's
+// guarantee. Keep the reservation assigned to the disk that backs it.
+func (s *Server) plannedQuotaShares(ctx context.Context, view *systemView, id volume.ID) (map[client.ID]map[string]uint64, error) {
+	out := map[client.ID]map[string]uint64{}
+	for _, res := range view.manifest.QuotaReserves {
+		if res.Bucket != client.ID(id) {
+			continue
+		}
+		if out[res.Node] == nil {
+			raw, err := (peerControlParticipants{runtime: s.control}).call(ctx, res.Node, peerQuotaPreview, id[:])
+			if err != nil {
+				return nil, err
+			}
+			var shares map[string]uint64
+			if err = json.Unmarshal(raw, &shares); err != nil {
+				return nil, err
+			}
+			out[res.Node] = shares
+		}
+		if out[res.Node][res.Volume.String()] > res.Backing {
+			return nil, errControlConflict
+		}
+	}
+	return out, nil
+}
+
+func (c *clusterController) plannedReservations(ctx context.Context, claim controlClaim, m client.Membership, descriptions []BucketDescription, source *Server) ([]quotaPhysicalReservation, error) {
+	var disks []quotaPhysicalSnapshot
+	var out []quotaPhysicalReservation
+	for _, d := range descriptions {
+		policy := quotaPolicy(d)
+		left := guaranteedPhysical(policy)
+		if left == 0 || d.DeletionComplete || d.ID == systemBucket.String() {
+			continue
+		}
+		if disks == nil {
+			body, err := json.Marshal(claim)
+			if err != nil {
+				return nil, err
+			}
+			for _, member := range m.Members {
+				raw, err := (peerControlParticipants{runtime: c.server.control}).call(ctx, member.ID, peerQuotaPhysical, body)
+				if err != nil {
+					return nil, err
+				}
+				var snap quotaPhysicalSnapshot
+				if json.Unmarshal(raw, &snap) != nil || snap.Node != member.ID {
+					return nil, client.ErrProtocol
+				}
+				disks = append(disks, snap)
+			}
+		}
+		id := newVolumeID(d.ID)
+		groups := source.placementGroups.Load()
+		start := len(out)
+		for _, snap := range disks {
+			for i := range snap.Volumes {
+				disk := &snap.Volumes[i]
+				if !disk.Active || !bucketClass(policy).Allows(disk.Class) || !groups.allowsVersion(policy.PlacementGroup, policy.PlacementMaskVersion, snap.Node.String(), disk.ID.String()) {
+					continue
+				}
+				n := min(left, storagePhysical(disk.Usage, id))
+				out = append(out, quotaPhysicalReservation{client.ID(id), snap.Node, disk.ID, n})
+				left -= n
+			}
+		}
+		byDisk := map[client.ID]*quotaPhysicalVolume{}
+		for _, snap := range disks {
+			for j := range snap.Volumes {
+				byDisk[snap.Volumes[j].ID] = &snap.Volumes[j]
+			}
+		}
+		for i := start; i < len(out) && left > 0; i++ {
+			disk := byDisk[out[i].Volume]
+			n := min(left, disk.Free)
+			disk.Free -= n
+			left -= n
+			out[i].Backing += n
+		}
+		if left > 0 {
+			return nil, volume.ErrFull
+		}
+		out = slices.DeleteFunc(out, func(r quotaPhysicalReservation) bool { return r.Backing == 0 })
+	}
+	sortPhysicalReservations(out)
+	return out, nil
 }

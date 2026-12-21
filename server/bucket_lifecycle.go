@@ -142,3 +142,11 @@ func (s *Server) bucketLifecycleOnce(id volume.ID) error {
 	}
 	return err
 }
+
+func (s *Server) enqueuePolicyRebuild(id volume.ID) error {
+	if s.scopes == nil {
+		return fail(503, "placement coordinator unavailable")
+	}
+	s.scopes.requestRebuild()
+	return nil
+}

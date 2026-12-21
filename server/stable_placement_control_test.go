@@ -44,7 +44,7 @@ func TestHealthyPlacementKeepsAuthorityBeforeOptionalDwell(t *testing.T) {
 		if i >= 4 && (len(m.targets) != 0 || m.improvement.Attempts != 0) {
 			t.Fatal("rest compiled an optional graph", i, m)
 		}
-		if p, ok := r.nextPlacementTarget(m); ok {
+		if p, ok := r.inspectSolverDiff(m); ok {
 			t.Fatal("healthy map emits movement", p)
 		}
 		if s.placement.Load() != image || len(r.txns) != 0 || len(r.pgStates) != 0 {

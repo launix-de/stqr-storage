@@ -97,26 +97,3 @@ func TestFailStateCountsFollowPublicationWithoutQueryScan(t *testing.T) {
 		}
 	}
 }
-
-func TestPlacementAdmissionCountsDistinctSelectedNodes(t *testing.T) {
-	first, second := client.ID{1}, client.ID{2}
-	s := &Server{admissionMembers: &client.Membership{Members: []client.Member{{ID: first}, {ID: second}}}}
-	storage := storagePolicy(DefaultBucketPolicy())
-	storage.Redundancy = BucketRedundancy{Mode: "replication", Replicas: 3, ACK: "all"}
-	for _, tc := range []struct {
-		name  string
-		nodes []PlacementNode
-		ok    bool
-	}{
-		{"one-node-many-volumes", []PlacementNode{{NodeID: first.String(), Mode: VolumesWhitelist, Volumes: []string{client.ID{3}.String(), client.ID{4}.String()}}}, false},
-		{"two-nodes", []PlacementNode{{NodeID: first.String(), Mode: VolumesAll}, {NodeID: second.String(), Mode: VolumesAll}}, true},
-		{"empty-whitelist", []PlacementNode{{NodeID: first.String(), Mode: VolumesAll}, {NodeID: second.String(), Mode: VolumesWhitelist}}, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			err := s.admitPlacementReplication(PlacementMask{Storage: &storage, NodeSelection: "list", Nodes: tc.nodes})
-			if (err == nil) != tc.ok {
-				t.Fatal(err)
-			}
-		})
-	}
-}

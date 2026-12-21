@@ -170,3 +170,19 @@ func TestControlAbortAndConflictingPrepare(t *testing.T) {
 		t.Fatal("fresh attempt blocked", err)
 	}
 }
+
+func (l *controlLedger) abort(round client.RoundID) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closed[round] {
+		if _, ok := l.aborted[round]; ok {
+			return nil
+		}
+		return errControlConflict
+	}
+	if l.slot == nil || l.slot.Claim.Round != round || l.slot.Committed.RecordSequence != 0 || l.slot.ConstructionStarted && (l.slot.Claim.Exclusion == nil || l.slot.Claim.Exclusion.Restore == nil || l.slot.Proposal != nil) {
+		return errControlConflict
+	}
+	_, err := l.persist(controlAbort, l.slot.Claim)
+	return err
+}

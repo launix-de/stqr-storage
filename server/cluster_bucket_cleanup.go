@@ -20,6 +20,10 @@ func (s *Server) purgeDeletedBucket(body []byte, actor client.ID) ([]byte, error
 	d := client.Decoder{B: body}
 	raw := d.Blob()
 	bucket, revision := volume.ID(d.ID()), d.U64()
+	var sequence uint64
+	if len(d.B) > 0 {
+		sequence = d.U64()
+	}
 	if d.Done() != nil || bucket == systemBucket || s.control == nil {
 		return nil, fail(403, "invalid bucket cleanup status")
 	}
@@ -38,7 +42,20 @@ func (s *Server) purgeDeletedBucket(body []byte, actor client.ID) ([]byte, error
 		return nil, err
 	}
 	desc := b.Describe()
-	if desc.State != BucketDeleting || desc.Revision != revision || len(desc.ClonePeers) > 0 {
+	if desc.State != BucketDeleting || desc.Revision != revision {
+		return nil, errControlConflict
+	}
+	if len(desc.ClonePeers) > 0 {
+		c, release := s.scopes.pinPGCatalog()
+		defer release()
+		if c != nil && c.sequence == sequence && sequence == view.manifest.Sequence {
+			if _, ok := c.preserved.Load(bucket); ok {
+				return nil, nil
+			}
+		}
+		return nil, fail(503, "clone preservation still in progress")
+	}
+	if sequence != 0 {
 		return nil, errControlConflict
 	}
 	// Status must never wait for a physical cleanup fence while the caller
@@ -85,23 +102,35 @@ func (s *Server) startBucketReclaimer() {
 	s.workers.Add(1)
 	go func() {
 		defer s.workers.Done()
-		delay := 5 * time.Millisecond
+		var retry <-chan time.Time
 		for {
 			select {
 			case <-s.ctx.Done():
 				return
-			case <-time.After(delay):
+			case <-s.cleanupWake:
+			case <-retry:
 			}
 			begin := time.Now()
 			worked := s.reclaimBucketStep()
 			runtime.Gosched()
-			delay = 5 * time.Millisecond
+			retry = nil
+			s.cleanupMu.Lock()
+			pending := s.cleanupView != s.currentSystem.Load()
+			for _, job := range s.cleanupJobs {
+				pending = pending || !job.done
+			}
+			s.cleanupMu.Unlock()
+			if !pending {
+				continue
+			}
+			delay := 5 * time.Millisecond
 			if !worked {
 				delay = 25 * time.Millisecond
 			}
 			if s.ioPriority.users.Load() > 0 {
 				delay = min(cleanupMaxWait, max(delay, 9*time.Since(begin)))
 			}
+			retry = time.After(delay)
 		}
 	}()
 }

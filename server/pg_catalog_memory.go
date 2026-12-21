@@ -106,7 +106,7 @@ func (r *rangeManager) preparePGCatalog(now time.Time) (*pgRebuildCatalog, map[c
 	catalog.groups[""] = nil
 	policyPools := make(map[capacityPolicyPool]bool)
 	for _, d := range descriptions {
-		if d.ID == systemBucket.String() || d.DeletionComplete || d.State == BucketDeleting {
+		if d.ID == systemBucket.String() || d.DeletionComplete {
 			continue
 		}
 		group := d.Policy.PlacementGroup

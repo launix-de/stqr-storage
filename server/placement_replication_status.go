@@ -55,6 +55,10 @@ func (image *placementImage) prepareReplicationStatus(view *systemView) {
 			}
 			status.FailedRanges = addCapacity(counters.states[4], counters.states[5])
 		}
+		if status.Ranges == 0 && id != client.ID(systemBucket) {
+			status.MissingCopies = status.RequiredCopies
+			status.UnderreplicatedRanges = 1
+		}
 		image.replication[id] = status
 		if status.UnderreplicatedRanges > 0 {
 			image.underreplicatedBuckets++

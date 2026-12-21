@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+
 	"fmt"
 	"path/filepath"
 	"testing"
@@ -301,7 +302,7 @@ func installIssue199LegacyReplicaGoal(t *testing.T, s *Server, group volume.ID, 
 			return nil, e
 		}
 		return draft, nil
-	}, client.ID(bucket.ID()))
+	})
 	if err != nil {
 		t.Fatal("install legacy replica target", err)
 	}
@@ -350,83 +351,14 @@ func TestIssue199NewReplicationNeedsMoreThanOneNode(t *testing.T) {
 	}
 }
 
-func TestIssue199ThreeCopiesTwoNodesThenCatchUp(t *testing.T) {
-	source, target := startAutomaticDaemonPair(t, true)
-	for _, n := range []*daemonTestNode{source, target} {
-		addTestVolume(t, n.node, "data", "hdd", 16<<20)
-	}
-	awaitReplicaDestinations(t, source.node, 2)
-	s := source.node
-	storage := storagePolicy(DefaultBucketPolicy())
-	storage.Redundancy = BucketRedundancy{Mode: "replication", Replicas: 3, ACK: "all"}
-	group := volume.ID(client.NewRequestID())
-	centralPGRequest(t, s, group, 0, PlacementMask{NodeSelection: "all", Storage: &storage})
-	b := replicaTestBucket(t, s, group, "three-on-two")
-	before, _ := s.placement.Load().lookup(client.ID(b.ID()), client.ObjectID{})
-	if len(before.Locations) != 2 || before.Locations[0].Role != 0 || before.Locations[1].Role != 1 {
-		t.Fatal("expected primary plus one replica", before)
-	}
-	status := s.bucketReplicationStatus(client.ID(b.ID()))
-	if status == nil || status.RequiredCopies != 3 || status.MinimumCopies != 2 || status.MissingCopies != 1 {
-		t.Fatal("cached deficit missing", status)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
-	defer cancel()
-	actor := userPrincipal(t, s)
-	object := volume.ObjectID{7}
-	payload := []byte("write on the active primary and replica")
-	if _, err := b.Put(ctx, actor, object, payload, volume.Options{RequestID: volume.ID(client.NewRequestID())}); err != nil {
-		t.Fatal("partial set is not writable", err)
-	}
-	follower, err := target.node.Bucket(b.ID())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got, _, err := follower.Get(ctx, actor, object); err != nil || !bytes.Equal(got, payload) {
-		t.Fatal("active replica missed write", string(got), err)
-	}
-	third := addReplicaThirdNode(t, source)
-	addTestVolume(t, third.node, "data", "hdd", 16<<20)
-	deadline := time.Now().Add(20 * time.Second)
-	for {
-		entry, _ := s.placement.Load().lookup(client.ID(b.ID()), client.ObjectID(object))
-		status = s.bucketReplicationStatus(client.ID(b.ID()))
-		if len(entry.Locations) == 3 && status != nil && status.MissingCopies == 0 {
-			if entry.Locations[0].Node != before.Locations[0].Node {
-				t.Fatal("catch-up bypassed the primary", before, entry)
-			}
-			// The source can publish all three locations before the target
-			// has committed the handoff. Wait for the target's read fence
-			// within the same deadline, then verify the first read below.
-			if !third.node.scopes.incoming(b.ID(), object) {
-				break
-			}
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("third replica did not finish catch-up", entry, status, "incoming", third.node.scopes.incoming(b.ID(), object))
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	if b.Describe().Policy.Redundancy.Replicas != 3 {
-		t.Fatal("target count was silently reduced")
-	}
-	replica, err := third.node.Bucket(b.ID())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got, _, err := replica.Get(ctx, actor, object); err != nil || !bytes.Equal(got, payload) {
-		t.Fatal("later replica lost contents", string(got), err)
-	}
-}
-
-func TestIssue199PartialSetNeverBypassesUnavailablePrimary(t *testing.T) {
+func TestIssue199ReplicaNeverBypassesUnavailablePrimary(t *testing.T) {
 	source, target := startAutomaticDaemonPair(t, false)
 	for _, n := range []*daemonTestNode{source, target} {
 		addTestVolume(t, n.node, "data", "hdd", 8<<20)
 	}
 	awaitReplicaDestinations(t, source.node, 2)
 	storage := storagePolicy(DefaultBucketPolicy())
-	storage.Redundancy = BucketRedundancy{Mode: "replication", Replicas: 3, ACK: "all"}
+	storage.Redundancy = BucketRedundancy{Mode: "replication", Replicas: 2, ACK: "all"}
 	group := volume.ID(client.NewRequestID())
 	centralPGRequest(t, source.node, group, 0, PlacementMask{NodeSelection: "all", Storage: &storage})
 	b := replicaTestBucket(t, source.node, group, "primary-authority")

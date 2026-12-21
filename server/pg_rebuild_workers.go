@@ -13,6 +13,7 @@ import (
 type pgRebuildWorker struct{ wake, resume, stop chan struct{} }
 
 type pgRebuildCatalog struct {
+	preserved sync.Map
 	sequence  uint64
 	plans     sync.Map
 	memory    *pgCatalogMemory

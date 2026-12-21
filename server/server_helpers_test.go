@@ -99,28 +99,12 @@ func (c *controlCoordinator) beginWithExclusion(ctx context.Context, kind uint16
 // Claim.Required is canonical/sorted and remains fixed throughout the request.
 // Partial reservation failure leaves a recoverable cancellation, not an
 // implicit timeout-based release at any participant.
-func (c *controlCoordinator) begin(ctx context.Context, kind uint16, required []client.ID, frozen ...client.ID) (controlClaim, error) {
-	return c.beginScoped(ctx, kind, required, nil, nil, frozen...)
+func (c *controlCoordinator) begin(ctx context.Context, kind uint16, required []client.ID) (controlClaim, error) {
+	return c.beginScoped(ctx, kind, required, nil, nil)
 }
 
-func (l *controlLedger) abort(round client.RoundID) error {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.closed[round] {
-		if _, ok := l.aborted[round]; ok {
-			return nil
-		}
-		return errControlConflict
-	}
-	if l.slot == nil || l.slot.Claim.Round != round || l.slot.Committed.RecordSequence != 0 || l.slot.ConstructionStarted && (l.slot.Claim.Exclusion == nil || l.slot.Claim.Exclusion.Restore == nil || l.slot.Proposal != nil) {
-		return errControlConflict
-	}
-	_, err := l.persist(controlAbort, l.slot.Claim)
-	return err
-}
-
-func (l *controlLedger) beginRequest(kind uint16, required []client.ID, frozen ...client.ID) (controlClaim, error) {
-	return l.beginRequestWithExclusion(kind, required, nil, nil, frozen...)
+func (l *controlLedger) beginRequest(kind uint16, required []client.ID) (controlClaim, error) {
+	return l.beginRequestWithExclusion(kind, required, nil, nil)
 }
 
 func (s *Server) dashboardBucketUsage() dashboardBucketUsage {
@@ -302,7 +286,7 @@ func (r *rangeManager) rangeCost(before client.MapPatch, moving client.RangeEntr
 	return costOf(moving, nil)
 }
 
-func (r *rangeManager) nextPressure() (rangePlan, bool) { return r.nextPressureGroup("*") }
+func (r *rangeManager) nextPressure() (rangePlan, bool) { return r.planNext() }
 
 func (r *rangeManager) collectRangeTelemetry(snap *client.StatsSnapshot) {
 	_ = r.collectRangeTelemetryMetadata(nil, snap)

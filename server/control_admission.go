@@ -70,10 +70,6 @@ func (s *Server) controlClaimWrites(claim controlClaim, bucket client.ID) bool {
 	return claim.GlobalBarrier || claim.Exclusion != nil
 }
 
-func (s *Server) controlQuotaClaimWrites(claim controlClaim, bucket client.ID) bool {
-	return s.controlClaimWrites(claim, bucket)
-}
-
 // Reserve publishes admission before journal I/O, and replay publishes
 // the durable scope before admission is dropped. Check in that order so
 // foreground operations never queue behind journal writes.
@@ -218,7 +214,7 @@ func (r *controlRuntime) reserveAdmission(claim controlClaim, wire []byte) error
 	}
 	if claim.Exclusion == nil {
 		for _, grant := range s.pendingQuotaGrants() {
-			if s.controlQuotaClaimWrites(claim, grant.Bucket) {
+			if s.controlClaimWrites(claim, grant.Bucket) {
 				return reject(fail(503, "quota grants must settle before control"))
 			}
 		}

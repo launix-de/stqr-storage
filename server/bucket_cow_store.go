@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"io"
 	"math"
+	"slices"
 	"sort"
 
 	"github.com/launix-de/stqr-storage/client"
@@ -312,4 +313,193 @@ func cowStorageError(err error) error {
 		return fail(503, "clone owner is temporarily unavailable due to incompatible semantics")
 	}
 	return err
+}
+
+// A linked pair shares a volume. Its checkpoint order already makes the
+// preservation record durable before any later overwrite of the source.
+func (store cowServerObjects) materialize(ctx context.Context, id volume.ID, object volume.ObjectID, src *cowSnapshot) error {
+	proof, ok := ctx.Value(cowProofKey{}).([32]byte)
+	if !ok {
+		return errControlConflict
+	}
+	s := store.server
+	b, err := s.Bucket(id)
+	if err != nil {
+		return err
+	}
+	restore := cowRestore{source: src.bucket, info: src.Info, proof: proof}
+	if err = s.cowValidateRestore(id, restore); err != nil {
+		return err
+	}
+	// A parent may preserve into a retiring middle bucket behind the
+	// rebuild cursor. Protect its children before the parent's write.
+	if b.storageDescription().State == BucketDeleting {
+		if err := store.preserveChildren(ctx, id, object, src); err != nil {
+			return err
+		}
+	}
+	req, err := b.cowMaterializationRequest(object, proof)
+	if err != nil {
+		return err
+	}
+	stream, err := newCowStream(src)
+	if err != nil {
+		return err
+	}
+	key := volume.Key{Bucket: id, Object: object}
+	ctx = context.WithValue(ctx, objectBindingKey{}, struct{}{})
+	ctx = context.WithValue(ctx, cowRestoreKey{}, restore)
+	reservation, opt, err := b.stageCOWImport(ctx, key, src, volume.Options{RequestID: req, Accepted: true})
+	if err != nil {
+		return err
+	}
+	defer reservation.Abort()
+	if src.store != nil && opt.PayloadVolume() != src.store {
+		return fail(503, "waiting for common clone volume")
+	}
+	stream.data = reservation
+	_, err = b.mutate(ctx, principal{cowInternal: true}, object, cowRestoreOpcode, 0, uint64(stream.length), stream, nil, opt)
+	return err
+}
+
+func (st cowServerObjects) preserveChildren(ctx context.Context, id volume.ID, key volume.ObjectID, src *cowSnapshot) error {
+	if st.topology == nil {
+		return errControlConflict
+	}
+	for _, child := range st.topology.writePeers[id] {
+		if !st.topology.inherits(child, src.Info) {
+			continue
+		}
+		existing, err := st.server.cowCaptureLocal(ctx, child, key, true)
+		if err != nil {
+			return err
+		}
+		if existing != nil {
+			existing.close()
+			continue
+		}
+		if err = st.materialize(ctx, child, key, src); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Visit only the departing namespace on its primary. An interrupted page
+// may be repeated because preservation never replaces an existing record.
+func (r *rangeManager) preserveChildren(ctx context.Context, c *pgRebuildCatalog, view *systemView, d BucketDescription) error {
+	id := newVolumeID(d.ID)
+	if _, ok := c.preserved.Load(id); ok {
+		return nil
+	}
+	s := r.server
+	g, err := s.cowTopology()
+	if err != nil {
+		return err
+	}
+	proof, err := g.proof(id)
+	if err != nil {
+		return err
+	}
+	ctx = context.WithValue(ctx, cowProofKey{}, proof)
+	store := cowServerObjects{server: s, topology: g}
+	for _, row := range s.placement.Load().bucketEntries(client.ID(id)) {
+		if row.State != 0 || len(row.Locations) == 0 {
+			return errControlConflict
+		}
+		if row.Locations[0].Node != r.node {
+			continue
+		}
+		s.mu.RLock()
+		v := s.volumes[row.Locations[0].Volume.String()]
+		s.mu.RUnlock()
+		if v == nil {
+			return errControlConflict
+		}
+		var after *volume.ObjectID
+		for {
+			if view != s.currentSystem.Load() {
+				return errControlConflict
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			h, err := v.store.Open(false)
+			if err != nil {
+				return err
+			}
+			page, err := (rangePlan{Before: client.MapPatch{Bucket: client.ID(id)}, Moving: row}).scanObjects(h, after, 64)
+			h.Close()
+			if err != nil {
+				return err
+			}
+			for _, record := range page {
+				key := record.Key.Object
+				src, err := store.capture(ctx, id, key)
+				if err != nil {
+					return err
+				}
+				if src == nil {
+					return errControlConflict
+				}
+				err = store.preserveChildren(ctx, id, key, src)
+				src.close()
+				if err != nil {
+					return err
+				}
+			}
+			if len(page) < 64 {
+				break
+			}
+			after = &page[len(page)-1].Key.Object
+		}
+	}
+	for _, child := range g.writePeers[id] {
+		if err := s.checkpointCloneSource(child); err != nil {
+			return err
+		}
+	}
+	c.preserved.Store(id, true)
+	return nil
+}
+
+// Reattach each surviving child to the same ancestor at the original
+// inheritance boundary. Only the deleted bucket's own delta was copied.
+func (s *Server) unlinkClone(d BucketDescription) ([]BucketDescription, error) {
+	var changes []BucketDescription
+	parent := -1
+	var boundary uint64
+	for _, edge := range d.ClonePeers {
+		if edge.Direction == "" {
+			return nil, errControlConflict
+		}
+		b, err := s.Bucket(newVolumeID(edge.Bucket))
+		if err != nil {
+			return nil, err
+		}
+		other := b.Describe()
+		n := len(other.ClonePeers)
+		other.ClonePeers = slices.DeleteFunc(other.ClonePeers, func(e BucketClonePeer) bool {
+			return e.Link == edge.Link && e.Bucket == d.ID && cowDirectionsMatch(e.Direction, edge.Direction)
+		})
+		if len(other.ClonePeers) != n-1 {
+			return nil, errControlConflict
+		}
+		if edge.Direction == "parent" {
+			parent = len(changes)
+			boundary = edge.Generation
+		}
+		changes = append(changes, other)
+	}
+	if parent >= 0 {
+		for i, edge := range d.ClonePeers {
+			if i == parent {
+				continue
+			}
+			p, k := &changes[parent], &changes[i]
+			p.ClonePeers = append(p.ClonePeers, BucketClonePeer{Direction: "child", Bucket: k.ID, Link: edge.Link, Generation: boundary})
+			k.ClonePeers = append(k.ClonePeers, BucketClonePeer{Direction: "parent", Bucket: p.ID, Link: edge.Link, Generation: boundary})
+		}
+	}
+	return changes, nil
 }

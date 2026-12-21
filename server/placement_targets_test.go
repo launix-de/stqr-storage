@@ -41,7 +41,7 @@ func TestPlacementTargetMapRetainsLargestExistingCohortCopy(t *testing.T) {
 	storage.StorageStrategy = "ssd"
 	centralPGRequest(t, s, defaultPlacementGroup, 1, PlacementMask{NodeSelection: "all", Storage: &storage})
 	m := s.scopes.buildPlacementTargets(defaultPlacementGroup.String(), s.bucketSnapshots())
-	p, ok := s.scopes.nextPlacementTarget(m)
+	p, ok := s.scopes.inspectSolverDiff(m)
 	if !ok || p.Volume != retained.Identity().VolumeID {
 		t.Fatal("copied existing SSD data to the empty volume", p)
 	}
@@ -104,7 +104,7 @@ func TestPlacementTargetMapRelievesReplicaVolumePressure(t *testing.T) {
 	}
 	fresh := addReplicaDataVolume(t, source.node, "fresh", "hdd", 32<<20)
 	m := source.node.scopes.buildPlacementTargets(group.String(), source.node.bucketSnapshots())
-	p, ok := source.node.scopes.nextPlacementTarget(m)
+	p, ok := source.node.scopes.inspectSolverDiff(m)
 	if !ok || !p.ReplicaRelocate || p.Target != source.node.scopes.node || p.Volume != fresh.Identity().VolumeID {
 		t.Fatal("pressure did not relocate only the constrained copy", p)
 	}
@@ -121,7 +121,7 @@ func TestPlacementTargetMapRelievesReplicaVolumePressure(t *testing.T) {
 	if !found {
 		t.Fatal("moved valid follower unnecessarily", entry)
 	}
-	if _, ok := source.node.scopes.nextPlacementTarget(m); ok {
+	if _, ok := source.node.scopes.inspectSolverDiff(m); ok {
 		t.Fatal("extra move after solving pressure placement")
 	}
 	if result, err := bucket.Append(ctx, actor, object, []byte("once"), opt); err != nil || result != original {
@@ -159,12 +159,9 @@ func TestPlacementTargetMapExecutesStorageClassDiff(t *testing.T) {
 	}
 	moved := make(map[client.ID]bool)
 	for i := 0; i < 2; i++ {
-		p, ok := source.node.scopes.nextPlacementTarget(m)
+		p, ok := source.node.scopes.inspectSolverDiff(m)
 		if !ok || !p.ReplicaRelocate {
 			t.Fatal("missing required class move", i, p)
-		}
-		if m.optional {
-			t.Fatal("required class repair entered optional admission")
 		}
 		if moved[client.ID(p.Volume)] {
 			t.Fatal("copied the same target twice")
@@ -181,7 +178,7 @@ func TestPlacementTargetMapExecutesStorageClassDiff(t *testing.T) {
 	if !moved[client.ID(x.Identity().VolumeID)] || !moved[client.ID(y.Identity().VolumeID)] {
 		t.Fatal("mask not enforced", moved)
 	}
-	if p, ok := source.node.scopes.nextPlacementTarget(m); ok {
+	if p, ok := source.node.scopes.inspectSolverDiff(m); ok {
 		t.Fatal("extra payload move after satisfying target", p)
 	}
 	// Placement is complete, but its quota/policy checkpoint may still reject

@@ -43,7 +43,7 @@ func TestPlacementUnboundPressureRepairsImmediately(t *testing.T) {
 		t.Fatal("fixture is not unpinned")
 	}
 	m := s.scopes.buildPlacementTargets(group.String(), s.bucketSnapshots())
-	if p, ok := s.scopes.nextPlacementTarget(m); ok {
+	if p, ok := s.scopes.inspectSolverDiff(m); ok {
 		t.Fatal("healthy unpinned map was consolidated", p)
 	}
 	fixedBefore, _ := s.placement.Load().lookup(client.ID(fixed.ID()), client.ObjectID{})
@@ -59,7 +59,7 @@ func TestPlacementUnboundPressureRepairsImmediately(t *testing.T) {
 		put(hot, fixed.ID(), i)
 	}
 	m = s.scopes.buildPlacementTargets(group.String(), s.bucketSnapshots())
-	p, ok := s.scopes.nextPlacementTarget(m)
+	p, ok := s.scopes.inspectSolverDiff(m)
 	if !ok || p.Volume != cold.Identity().VolumeID {
 		t.Fatal("did not retain the cold cohort", p, m.improvement)
 	}

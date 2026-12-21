@@ -205,16 +205,22 @@ func (s *Server) installSystemAuthorityAttemptMask(view *systemView, writes []st
 		}
 		s.invalidateBucketConnections(b, d)
 	}
-	pendingPolicies := s.pendingBucketPolicies
+	pendingPolicies, deletions := s.pendingBucketPolicies, s.pendingBucketDeletions
 	s.bucketsByName = names
 	s.bucketMu.Unlock()
 	s.invalidateAccountChanges(old, next)
 	s.invalidateFrontendIssuers(view.manifest.Membership)
 	s.currentSystem.Store(view)
+	if deletions != 0 {
+		select {
+		case s.cleanupWake <- struct{}{}:
+		default:
+		}
+	}
 	// Control release wakes the planner once the new policy can be acted on.
 	if s.scopes != nil && (prior != nil && (prior.manifest.Membership.Epoch != view.manifest.Membership.Epoch ||
 		prior.manifest.Groups != view.manifest.Groups) || view.groupImage != nil && view.groupImage.pending > 0 ||
-		view.placement != nil && (view.placement.underreplicatedBuckets != 0 || view.placement.failedRanges != 0) || pendingPolicies != 0) {
+		view.placement != nil && (view.placement.underreplicatedBuckets != 0 || view.placement.failedRanges != 0) || pendingPolicies != 0 || len(view.next.bounds) > 0 || deletions != 0) {
 		s.scopes.needRebuild.Store(true)
 	}
 	if placement != nil {
@@ -277,6 +283,9 @@ func (s *Server) exportSystemBundle(root volume.ObjectID) (*systemBundle, error)
 	ids := append([]volume.ObjectID{root, view.manifest.Accounts, view.manifest.Groups}, view.manifest.Buckets...)
 	for _, ref := range view.manifest.Maps {
 		ids = append(ids, ref.Object)
+		if ref.Next != nil {
+			ids = append(ids, *ref.Next)
+		}
 	}
 	bundle := &systemBundle{Root: root, Objects: make(map[volume.ObjectID][]byte)}
 	for _, id := range ids {

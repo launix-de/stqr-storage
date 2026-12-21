@@ -352,9 +352,6 @@ func (s *Server) executePlacementAdmin(m client.Message, p principal) ([]byte, i
 		if err != nil {
 			return nil, 0, err
 		}
-		if err := s.admitPlacementReplication(mask); err != nil {
-			return nil, 0, err
-		}
 		if index < 0 {
 			object.Groups = append(object.Groups, PlacementGroup{ID: id.String(), Name: name, Revision: 1, Effective: mask})
 			receipt.Status = 201

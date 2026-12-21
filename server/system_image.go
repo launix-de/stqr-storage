@@ -40,6 +40,7 @@ type systemManifest struct {
 }
 
 type systemMapRef struct {
+	Next   *volume.ObjectID `json:",omitempty"`
 	Bucket client.ID
 	Object volume.ObjectID
 }
@@ -62,7 +63,7 @@ type systemView struct {
 	descriptions     []BucketDescription
 	groupImage       *placementGroupImage
 	patches          []client.MapPatch
-	placement        *placementImage
+	placement, next  *placementImage
 }
 
 var systemHeadKey = systemKey("cluster-system-head-v1")
@@ -234,6 +235,9 @@ func (s *Server) captureSystemImage(membership client.Membership, sequence, gene
 		if patch.Membership != membership.Epoch || patch.Generation != generation || patch.Revision != revision {
 			return nil, ErrBucketInvalid
 		}
+		if len(patch.Entries) == 0 {
+			return nil, ErrBucketInvalid
+		}
 		raw, err := patch.MarshalBinary()
 		if err != nil {
 			return nil, err
@@ -397,6 +401,7 @@ func decodeSystemView(root volume.ObjectID, load func(volume.ObjectID) ([]byte, 
 	if !system {
 		return nil, volume.ErrCorrupt
 	}
+	var next []client.MapPatch
 	mapBuckets := map[string]bool{}
 	for i, ref := range m.Maps {
 		if i > 0 && bytes.Compare(m.Maps[i-1].Bucket[:], ref.Bucket[:]) >= 0 {
@@ -410,7 +415,7 @@ func decodeSystemView(root volume.ObjectID, load func(volume.ObjectID) ([]byte, 
 		if err != nil {
 			return nil, err
 		}
-		if patch.Bucket != ref.Bucket || patch.Membership != m.Membership.Epoch || patch.Generation != m.Generation || patch.Revision != m.Revision || !ids[ref.Bucket.String()] || ref.Bucket == client.ID(systemBucket) {
+		if mapBuckets[ref.Bucket.String()] || patch.Bucket != ref.Bucket || patch.Membership != m.Membership.Epoch || patch.Generation != m.Generation || patch.Revision != m.Revision || !ids[ref.Bucket.String()] || ref.Bucket == client.ID(systemBucket) {
 			return nil, volume.ErrCorrupt
 		}
 		for _, entry := range patch.Entries {
@@ -422,11 +427,26 @@ func decodeSystemView(root volume.ObjectID, load func(volume.ObjectID) ([]byte, 
 		}
 		mapBuckets[ref.Bucket.String()] = true
 		view.patches = append(view.patches, patch)
+		if ref.Next != nil {
+			data, e := read(*ref.Next)
+			if e != nil {
+				return nil, e
+			}
+			target, e := client.DecodeMapPatch(data)
+			if e != nil || target.Bucket != ref.Bucket || target.Membership != m.Membership.Epoch || target.Generation != m.Generation || target.Revision != m.Revision || !target.ToEnd || target.Begin != (client.ObjectID{}) {
+				return nil, volume.ErrCorrupt
+			}
+			next = append(next, target)
+		}
 	}
 	for _, d := range view.descriptions {
 		if d.ID != systemBucket.String() && !d.DeletionComplete && !mapBuckets[d.ID] {
 			return nil, volume.ErrCorrupt
 		}
+	}
+	view.next, err = buildPlacement(next)
+	if err != nil {
+		return nil, err
 	}
 	view.placement, err = buildPlacement(view.patches)
 	if err == nil {

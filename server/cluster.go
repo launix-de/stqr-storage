@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package server
 
+import (
+	"github.com/launix-de/stqr-storage/client"
+	"slices"
+)
+
 func (s *Server) startDrain(operation, vid string) {
 	s.scopes.requestRebuild()
 	s.notifyStats()
@@ -48,4 +53,60 @@ func (s *Server) completeDetach(id, vid string, src *managedVolume) error {
 	}
 	_, er = s.finishOperation(op, e)
 	return er
+}
+
+func (r *rangeManager) finishEmptyDrains() error {
+	s := r.server
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	image := s.placement.Load()
+	if image == nil {
+		return errControlConflict
+	}
+	s.mu.RLock()
+	var disks []*managedVolume
+	for _, m := range s.volumes {
+		if !m.config.System && m.config.State == "draining" {
+			disks = append(disks, m)
+		}
+	}
+	s.mu.RUnlock()
+	for _, disk := range disks {
+		id := disk.store.Identity().VolumeID
+		if s.volumeBacksGuarantee(id) {
+			continue
+		}
+		busy := false
+		for key, pins := range image.pins {
+			if key.node == r.node && slices.Contains(pins, client.ID(id)) {
+				busy = true
+				break
+			}
+		}
+		if busy {
+			continue
+		}
+		r.mu.Lock()
+		for _, t := range r.txns {
+			if r.active(t) && (t.plan.Volume == id || t.plan.Source == r.node) {
+				busy = true
+				break
+			}
+		}
+		r.mu.Unlock()
+		if busy {
+			continue
+		}
+		usage, err := disk.store.TryUsageSnapshot(s.quotaOwnership(disk.store))
+		if err != nil {
+			return err
+		}
+		if len(usage.All) != 0 {
+			continue
+		}
+		if err = s.completeDetach(disk.config.OperationID, disk.config.ID, disk); err != nil {
+			return err
+		}
+	}
+	return nil
 }

@@ -84,7 +84,7 @@ func awaitPGVersion(t *testing.T, s *Server, id volume.ID, version uint64) {
 	}
 	for _, d := range s.bucketSnapshots() {
 		if d.Policy.PlacementGroup == id.String() {
-			t.Logf("pending PG bucket=%s policy=%+v desired=%+v inplace=%v ranges=%+v", d.Name, d.Policy, d.DesiredPolicy, s.replicaPolicyInPlace(d), s.placement.Load().bucketEntries(client.ID(newVolumeID(d.ID))))
+			t.Logf("pending PG bucket=%s policy=%+v desired=%+v ranges=%+v", d.Name, d.Policy, d.DesiredPolicy, s.placement.Load().bucketEntries(client.ID(newVolumeID(d.ID))))
 		}
 	}
 	t.Fatalf("PG version %d not reached: %+v", version, s.placementGroups.Load().object.Groups)

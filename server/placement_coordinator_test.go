@@ -2,7 +2,6 @@
 package server
 
 import (
-	"context"
 	"testing"
 	"time"
 
@@ -17,9 +16,7 @@ func TestPlacementCOWCombinedDemand(t *testing.T) {
 	entry := client.RangeEntry{Locations: []client.Location{{Node: node}}}
 	rows := []client.RangeEntry{entry, entry, entry}
 	required := []bool{false, true, false}
-	bucket := BucketDescription{Policy: DefaultBucketPolicy(), ClonePeers: []BucketClonePeer{{}}}
-	topo := &cowTopologySnapshot{proofs: map[volume.ID][32]byte{{1}: {1}, {2}: {1}, {3}: {2}}}
-	families := groupPlacementRanges(shapes, rows, required, map[client.ID]BucketDescription{a: bucket, b: bucket, c: bucket}, topo)
+	families := planCOWComponents(shapes, rows, required, []int{2, 1})
 	if len(families) != 2 || len(families[0]) != 2 || !required[0] || shapes[1].bucket != c {
 		t.Fatal(families, required)
 	}
@@ -45,28 +42,16 @@ func TestPlacementCoordinatorRemoteOwner(t *testing.T) {
 	if s.scopes.node.String() > p.scopes.node.String() {
 		s, p = p, s
 	}
-	addReplicaDataVolume(t, s, "source", "hdd", 8<<20)
 	dst := addReplicaDataVolume(t, p, "target", "hdd", 8<<20)
 	ssd := addReplicaDataVolume(t, s, "ssd", "ssd", 16<<20)
-	awaitReplicaDestinations(t, s, 3)
+	awaitReplicaDestinations(t, s, 2)
 	group := volume.ID(client.NewRequestID())
 	storage := storagePolicy(DefaultBucketPolicy())
-	centralPGRequest(t, a.node, group, 0, PlacementMask{NodeSelection: "all", Storage: &storage})
-	bucket := replicaTestBucket(t, a.node, group, "coordinator-remote")
+	centralPGRequest(t, s, group, 0, PlacementMask{Nodes: []PlacementNode{whitelistReplicaMask(p, dst)}, Storage: &storage})
+	bucket := replicaTestBucket(t, s, group, "coordinator-remote")
 	before, ok := s.routingPatch(bucket.ID(), volume.ObjectID{})
-	if !ok {
-		t.Fatal("missing map")
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	if before.Entries[0].Locations[0].Node == s.scopes.node {
-		move, err := planRangeMove(before, before.Entries[0], p.scopes.node, dst.Identity().VolumeID, uint8(volume.HDD), 1<<20)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err = s.scopes.move(ctx, move); err != nil {
-			t.Fatal(err)
-		}
+	if !ok || before.Entries[0].Locations[0].Node != p.scopes.node {
+		t.Fatal("missing peer placement")
 	}
 	storage.StorageStrategy = "ssd"
 	centralPGRequest(t, a.node, group, 1, PlacementMask{NodeSelection: "all", Storage: &storage})
@@ -78,12 +63,12 @@ func TestPlacementCoordinatorRemoteOwner(t *testing.T) {
 		node.scopes.replacePGCatalog(catalog)
 		defer node.scopes.replacePGCatalog(nil)
 	}
-	m, err := p.scopes.coordinatedTargets(p.scopes.pgCatalog.Load(), group.String())
-	if err != nil {
+	if err := s.scopes.advanceGroup(s.scopes.pgCatalog.Load(), group.String()); err != nil {
 		t.Fatal(err)
 	}
-	if len(m.targets) != 1 || m.targets[0].locations[0].Volume != client.ID(ssd.Identity().VolumeID) {
-		t.Fatalf("unexpected targets %+v", m)
+	next, ok := p.currentSystem.Load().next.lookup(client.ID(bucket.ID()), client.ObjectID{})
+	if !ok || next.Locations[0].Volume != client.ID(ssd.Identity().VolumeID) {
+		t.Fatal(next)
 	}
 	if _, ok := p.scopes.pgCatalog.Load().plans.Load(group.String()); ok {
 		t.Fatal("owner ran solver")
@@ -91,12 +76,12 @@ func TestPlacementCoordinatorRemoteOwner(t *testing.T) {
 	if _, ok := s.scopes.pgCatalog.Load().plans.Load(group.String()); !ok {
 		t.Fatal("no coordinator decision")
 	}
-	plan, ok := p.scopes.nextPlacementTarget(m)
-	if !ok || plan.Target != s.scopes.node {
-		t.Fatal(plan)
-	}
-	if err := p.scopes.move(ctx, plan); err != nil {
+	if err := p.scopes.advanceGroup(p.scopes.pgCatalog.Load(), group.String()); err != nil && err != errControlConflict {
 		t.Fatal(err)
+	}
+	after, ok := p.routingPatch(bucket.ID(), volume.ObjectID{})
+	if !ok || after.Entries[0].Locations[0].Node != s.scopes.node {
+		t.Fatal("peer failed to execute NEXT", after)
 	}
 }
 
@@ -107,10 +92,8 @@ func TestPlacementCOWDifferentPrimariesShareOneDemand(t *testing.T) {
 		{Locations: []client.Location{{Node: b, Volume: client.ID{4}}, {Node: a, Volume: client.ID{3}, Role: 1}}},
 	}
 	shapes := []placementShape{{bucket: a, copies: 2}, {bucket: b, copies: 2}}
-	bucket := BucketDescription{Policy: DefaultBucketPolicy(), ClonePeers: []BucketClonePeer{{}}}
-	topo := &cowTopologySnapshot{proofs: map[volume.ID][32]byte{{1}: {1}, {2}: {1}}}
 	required := []bool{false, false}
-	families := groupPlacementRanges(shapes, rows, required, map[client.ID]BucketDescription{a: bucket, b: bucket}, topo)
+	families := planCOWComponents(shapes, rows, required, []int{2})
 	if len(families) != 1 || len(families[0]) != 2 || !required[0] {
 		t.Fatal("different primaries split identical storage", families, required)
 	}

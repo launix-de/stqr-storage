@@ -832,7 +832,7 @@ func TestUnrelatedControlRoundAllowsQuotaWrites(t *testing.T) {
 	addReplicaDataVolume(t, s, "writer", "hdd", 16<<20)
 	actor := prefixTestUser(t, s, "writer", 100)
 	owned := prefixCreate(t, s, actor, "writer-data")
-	source, _ := createProtocolBucket(t, s, "unrelated-source")
+	createProtocolBucket(t, s, "unrelated-source")
 	ctx := context.Background()
 	stop := errors.New("end test round")
 	c := s.controller
@@ -843,7 +843,7 @@ func TestUnrelatedControlRoundAllowsQuotaWrites(t *testing.T) {
 			return nil, err
 		}
 		return nil, stop
-	}, client.ID(source.ID()))
+	})
 	if !errors.Is(err, stop) {
 		t.Fatalf("write during unrelated round: %v", err)
 	}
