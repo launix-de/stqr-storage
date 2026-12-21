@@ -699,7 +699,7 @@ func TestCClient(t *testing.T) {
 	}
 	t.Run("cluster-routing", func(t *testing.T) {
 		source, target := startAutomaticDaemonPair(t, false)
-		addTestVolume(t, source.node, "c-routing", "hdd", 16<<20)
+		local := addTestVolume(t, source.node, "c-routing", "hdd", 16<<20)
 		remote := addTestVolume(t, target.node, "c-routing", "hdd", 16<<20)
 		bucket, _ := createProtocolBucket(t, source.node, "c-routing")
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -716,6 +716,10 @@ func TestCClient(t *testing.T) {
 		}
 		c.Close()
 		before, _ := source.node.routingPatch(bucket.ID(), volume.ObjectID{0x81})
+		if before.Entries[0].Locations[0].Node == target.node.control.ledger.node {
+			source, target = target, source
+			remote = local
+		}
 		_, moving, err := client.SplitRange(before.Entries[0])
 		if err != nil {
 			t.Fatal(err)
