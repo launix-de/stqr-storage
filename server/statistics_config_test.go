@@ -24,7 +24,7 @@ func TestStatisticsPlacementVolumeRetainsConfiguredHalfLife(t *testing.T) {
 				s.observeStatistics(client.StatsSnapshot{Node: node, BootID: boot, Sequence: seq, CapturedUnixNS: uint64(at.UnixNano()), Volumes: []client.VolumeStats{{ID: disk, IO: client.IOStats{PhysicalReadBytes: total, PhysicalWriteBytes: 2 * total}}}})
 			}
 			sample(1, start, 0)
-			metric.addTraffic(300, 600)
+			s.scopes.recordMetric(key, metric, start, 300, 600)
 			sample(2, start.Add(3*time.Second), 300)
 			halfLife := s.placementStatsHalfLife()
 			sample(3, start.Add(3*time.Second+halfLife), 300)

@@ -33,6 +33,7 @@ func TestRangeTelemetryAddsEventsBeforePublisherWithoutWireDelta(t *testing.T) {
 	// close an idle range interval and decay the local mean.
 	var ranges rangeManager
 	ranges.metrics.Store(rangeMetricKey{}, m)
+	ranges.activeMetrics.Store(rangeMetricKey{}, m)
 	ranges.sampleRangeStatistics(start.Add(10*time.Second+decay.DefaultLongHalfLife), decay.DefaultLongHalfLife)
 	if idle := m.traffic[0].Snapshot(); idle.Last != 0 || math.Abs(idle.Average-r/2) > 1e-10 {
 		t.Fatal("publisher filtered an inactive range", idle)
@@ -109,5 +110,33 @@ func TestRangeTelemetryDirectZeroFutureAndSaturation(t *testing.T) {
 	}
 	if r, _ := oversized.workload(); r != 0 {
 		t.Fatal("saturated rate reported as valid", r)
+	}
+}
+
+func (m *rangeMetric) workload() (float64, float64) { return m.workloadAt(nil) }
+
+func TestRangeIdleDoesNotVisitColdCounters(t *testing.T) {
+	var r rangeManager
+	key := rangeMetricKey{}
+	start := time.Unix(100, 0)
+	m := newRangeMetric(start)
+	r.metrics.Store(key, m)
+	r.recordMetric(key, m, start, 600, 300)
+	at := start.Add(time.Minute)
+	r.sampleRangeStatistics(at, time.Minute)
+	if _, ok := r.activeMetrics.Load(key); ok {
+		t.Fatal("cold range still scheduled")
+	}
+	r.sampleRangeStatistics(at.Add(time.Minute), time.Minute)
+	if m.traffic[0].Snapshot().Switched != at {
+		t.Fatal("idle publisher ticked cold counter")
+	}
+	if a, b := r.rangeWorkload(key); a != 2.5 || b != 1.25 {
+		t.Fatal("lazy decay", a, b)
+	}
+	r.recordMetric(key, m, at.Add(61*time.Second), 600, 300)
+	r.sampleRangeStatistics(at.Add(2*time.Minute), time.Minute)
+	if a, b := r.rangeWorkload(key); a != 6.25 || b != 3.125 {
+		t.Fatal("reactivation", a, b)
 	}
 }

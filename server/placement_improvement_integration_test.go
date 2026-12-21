@@ -29,6 +29,7 @@ func TestPlacementImproveTelemetryBound(t *testing.T) {
 		meter.read.Store(1)
 		meter.active.Store(time.Now().UnixNano())
 		r.metrics.Store(rangeMetricKey{bucket, entry.Start, 13}, meter)
+		r.activeMetrics.Store(rangeMetricKey{bucket, entry.Start, 13}, meter)
 	}
 	image, err := buildPlacement([]client.MapPatch{{Membership: 1, Generation: 1, Revision: 1, Bucket: bucket, ToEnd: true, Entries: entries, Addresses: []client.NodeAddress{{Node: r.node, Addresses: []string{"http://node:7419"}}}}})
 	if err != nil {

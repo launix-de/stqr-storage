@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"weak"
 
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/internal/decay"
@@ -20,6 +21,14 @@ type rangeMetricKey struct {
 	start  client.ObjectID
 	bits   uint16
 }
+type rangeFrame struct {
+	at       time.Time
+	halfLife time.Duration
+	image    weak.Pointer[placementImage]
+}
+
+const rangeIdle = 30 * time.Second
+
 type rangeMetric struct {
 	// Lifetime totals exist only for the cumulative peer wire schema. Local
 	// rates consume event amounts directly, never total-minus-previous deltas.
@@ -54,9 +63,20 @@ func (b *Bucket) recordRangeTraffic(p principal, id volume.ObjectID, read, write
 	if !exists {
 		value, _ = r.metrics.LoadOrStore(key, newRangeMetric(now))
 	}
-	m := value.(*rangeMetric)
+	r.recordMetric(key, value.(*rangeMetric), now, read, write)
+}
+
+func (r *rangeManager) recordMetric(key rangeMetricKey, m *rangeMetric, now time.Time, read, write uint64) {
+	// Close idle time at the last publisher boundary before adding new events.
+	if now.UnixNano()-m.active.Load() > int64(rangeIdle) {
+		if f := r.metricFrame.Load(); f != nil && f.at.After(m.born) {
+			m.sample(f.at, f.halfLife)
+		}
+	}
 	m.addTraffic(read, write)
-	m.active.Store(now.UnixNano())
+	if m.active.Swap(now.UnixNano()) == 0 {
+		r.activeMetrics.Store(key, m)
+	}
 }
 
 func newRangeMetric(now time.Time) *rangeMetric {
@@ -90,7 +110,36 @@ func (m *rangeMetric) addTraffic(read, write uint64) {
 
 // Range aggregates are sampled by the existing node publisher, never a planner.
 func (r *rangeManager) sampleRangeStatistics(now time.Time, halfLife time.Duration) {
-	r.metrics.Range(func(_, v any) bool { v.(*rangeMetric).sample(now, halfLife); return true })
+	var image *placementImage
+	if r.server != nil {
+		image = r.server.placement.Load()
+	}
+	frame := &rangeFrame{now, halfLife, weak.Make(image)}
+	prev := r.metricFrame.Swap(frame)
+	// Prune obsolete counters only on placement changes. Never pin an old map.
+	if image != nil && (prev == nil || prev.image != frame.image) {
+		r.metrics.Range(func(k, v any) bool {
+			if _, loc := r.metricLocation(image, k.(rangeMetricKey)); loc == nil {
+				r.metrics.CompareAndDelete(k, v)
+				r.activeMetrics.CompareAndDelete(k, v)
+			}
+			return true
+		})
+	}
+	r.activeMetrics.Range(func(k, v any) bool {
+		m := v.(*rangeMetric)
+		last := m.active.Load()
+		m.sample(now, halfLife)
+		if now.UnixNano()-last > int64(rangeIdle) {
+			// Remove before clearing the timestamp. A racing producer either
+			// re-enqueues itself (observed zero) or makes this CAS fail.
+			r.activeMetrics.CompareAndDelete(k, v)
+			if !m.active.CompareAndSwap(last, 0) && m.active.Load() != 0 {
+				r.activeMetrics.LoadOrStore(k, v)
+			}
+		}
+		return true
+	})
 }
 func (m *rangeMetric) sample(now time.Time, halfLife time.Duration) {
 	m.mu.Lock()
@@ -119,16 +168,21 @@ func (r *rangeManager) rangeWorkload(key rangeMetricKey) (float64, float64) {
 	if !ok {
 		return 0, 0
 	}
-	return value.(*rangeMetric).workload()
+	return value.(*rangeMetric).workloadAt(r.metricFrame.Load())
 }
-func (m *rangeMetric) workload() (read, write float64) {
+func (m *rangeMetric) workloadAt(f *rangeFrame) (read, write float64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if sample := m.traffic[0].Snapshot(); sample.Known && !sample.Saturated {
-		read = sample.Average
+	first := m.traffic[0].Snapshot()
+	if first.Known && !first.Saturated {
+		read = first.Average
 	}
 	if sample := m.traffic[1].Snapshot(); sample.Known && !sample.Saturated {
 		write = sample.Average
+	}
+	if f != nil && first.Known && f.at.After(first.Switched) && m.active.Load() == 0 {
+		factor := math.Exp2(-float64(f.at.Sub(first.Switched)) / float64(f.halfLife))
+		read, write = read*factor, write*factor
 	}
 	return
 }
@@ -145,37 +199,22 @@ func (r *rangeManager) collectRangeTelemetryMetadata(ctx context.Context, snap *
 			current.Release()
 		}
 	}()
-	r.metrics.Range(func(k, v any) bool {
+	r.activeMetrics.Range(func(k, v any) bool {
 		key, m := k.(rangeMetricKey), v.(*rangeMetric)
-		entry, ok := image.lookup(key.bucket, key.start)
-		if !ok || entry.Start != key.start || entry.PrefixBits != key.bits {
-			r.metrics.Delete(key)
-			return true
-		}
-		var local *client.Location
-		for i := range entry.Locations {
-			if entry.Locations[i].Node == r.node {
-				local = &entry.Locations[i]
-				break
-			}
-		}
-		if local == nil {
-			r.metrics.Delete(key)
-			return true
-		}
+		entry, local := r.metricLocation(image, key)
 		// The existing wire schema requires a concrete volume. Cohort traffic is
 		// still used locally by the optimizer; do not invent a volume assignment
 		// or disconnect older peers by publishing Volume=0.
-		if local.Volume == (client.ID{}) {
+		if local == nil || local.Volume == (client.ID{}) {
 			return true
 		}
 		// Keep cumulative counters, but do not push permanently idle rows every
 		// three seconds. Cold ranges have no invented traffic measurements.
-		if time.Now().UnixNano()-m.active.Load() > int64(30*time.Second) {
+		if time.Now().UnixNano()-m.active.Load() > int64(rangeIdle) {
 			return true
 		}
 		if len(snap.Ranges) >= maxRangeTelemetry {
-			return true
+			return false
 		}
 		if len(snap.Ranges) == cap(snap.Ranges) {
 			size := min(maxRangeTelemetry, max(1, cap(snap.Ranges)*2))
@@ -204,4 +243,16 @@ func (r *rangeManager) collectRangeTelemetryMetadata(ctx context.Context, snap *
 		current = nil
 	}
 	return memoryErr
+}
+
+func (r *rangeManager) metricLocation(image *placementImage, key rangeMetricKey) (client.RangeEntry, *client.Location) {
+	entry, ok := image.lookup(key.bucket, key.start)
+	if ok && entry.Start == key.start && entry.PrefixBits == key.bits {
+		for i := range entry.Locations {
+			if entry.Locations[i].Node == r.node {
+				return entry, &entry.Locations[i]
+			}
+		}
+	}
+	return entry, nil
 }

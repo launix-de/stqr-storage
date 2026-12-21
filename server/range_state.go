@@ -106,6 +106,8 @@ type rangeManager struct {
 	learned          map[rangeAccountingHintKey]rangeAccountingHint
 	learnedScopes    atomic.Pointer[[]volume.AccountingRange]
 	metrics          sync.Map
+	activeMetrics    sync.Map
+	metricFrame      atomic.Pointer[rangeFrame]
 	pgOffers         map[client.ID]rangePlan
 	pgCatalog        atomic.Pointer[pgRebuildCatalog]
 	pgRuntime        pgRebuildRuntime
