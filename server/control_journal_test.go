@@ -138,3 +138,30 @@ func TestControlJournalIdentityAndMissingStateNeverReformat(t *testing.T) {
 		t.Fatal("foreign node claimed journal", err)
 	}
 }
+
+func TestControlJournalTailReadCost(t *testing.T) {
+	j, err := openControlJournal(filepath.Join(t.TempDir(), "control"), volume.ID{1}, volume.ID{2}, true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.close()
+	for _, n := range []int{1, 256} {
+		for j.sequence < uint64(n) {
+			if _, err = j.append(1, []byte("payload")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		h, err := j.store.Open(false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		before := testStorageReadOps(j.store.IOStats())
+		err = j.verifyTail(h)
+		h.Close()
+		reads := testStorageReadOps(j.store.IOStats()) - before
+		t.Log(n, reads)
+		if err != nil || reads > 24 {
+			t.Fatal("tail witness", err, reads)
+		}
+	}
+}

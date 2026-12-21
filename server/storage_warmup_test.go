@@ -434,6 +434,16 @@ func TestStorageWarmupReplaysSourceFenceBeforeReads(t *testing.T) {
 		s.Close()
 		t.Fatal(err)
 	}
+	unaffected := volume.ObjectID{0x90}
+	original, err := s.Bucket(volume.ID(bucket))
+	if err != nil {
+		s.Close()
+		t.Fatal(err)
+	}
+	if _, err = original.Put(ctx, userPrincipal(t, s), unaffected, []byte("right"), parallelOpts()); err != nil {
+		s.Close()
+		t.Fatal(err)
+	}
 	before, ok := s.routingPatch(volume.ID(bucket), volume.ObjectID(id))
 	if !ok {
 		s.Close()
@@ -505,8 +515,8 @@ func TestStorageWarmupReplaysSourceFenceBeforeReads(t *testing.T) {
 	if data, _, err := b.Get(ctx, userPrincipal(t, s), volume.ObjectID(id)); statusOf(err) != 503 {
 		t.Fatal("served fenced old-source copy", string(data), err)
 	}
-	if err = s.checkObjectOwner(volume.ID(bucket), volume.ObjectID{0x90}, true); err != nil {
-		t.Fatal("unaffected range blocked", err)
+	if data, _, err := b.Get(ctx, userPrincipal(t, s), unaffected); err != nil || string(data) != "right" {
+		t.Fatal("unaffected range blocked", string(data), err)
 	}
 }
 

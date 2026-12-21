@@ -35,7 +35,31 @@ try {
   await client.putRange(id, 1n, data("A"));
   assert.equal(text((await client.getRange(id, 1n, 2n)).data), "Al");
   await client.cas(id, 1n, data("A"), data("e"));
+  // Drop the reply only after the real server has applied the APPEND.
+  const establish = client.establish;
+  let lost = false;
+  client.establish = async function (...args) {
+    const transport = await establish.apply(this, args);
+    if (!lost) {
+      const request = transport.request;
+      transport.request = async function (op, ...params) {
+        const reply = await request.call(this, op, ...params);
+        if (!lost && op === 0x104) {
+          lost = true;
+          this.request = request;
+          const error = new Error("lost APPEND reply");
+          this.fail(error);
+          throw error;
+        }
+        return reply;
+      };
+    }
+    return transport;
+  };
   const appended = await client.append(id, data("!"));
+  client.establish = establish;
+  assert.ok(lost);
+  assert.equal(text((await client.get(id)).data), "hello!");
   assert.equal(appended.startOffset, 5n);
   assert.equal(appended.info.length, 6n);
   await client.truncate(id, 5n);
