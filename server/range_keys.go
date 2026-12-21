@@ -58,7 +58,7 @@ func (t *rangeTxn) released() bool {
 func (t *rangeTxn) sourceClosed() bool { return t.fenced || t.released() }
 
 func (c *keyCut) advances(t *rangeTxn) bool {
-	if c == nil || !t.plan.contains(c.Through) || len(c.Ahead) > 256 || t.aborted || t.forceRetired || t.decision != nil || t.plan.ram() || t.plan.Source == t.plan.Target && !t.plan.localMove() && c.Through != t.plan.lastKey() || t.plan.ReplicaAdd || t.plan.ReplicaRelocate || t.plan.ReplicaRemove || t.plan.ReplicaPromote || t.plan.PolicyOnly {
+	if c == nil || !t.plan.contains(c.Through) || len(c.Ahead) > 256 || t.aborted || t.forceRetired || t.decision != nil || t.plan.ram() || t.plan.Source == t.plan.Target && !t.plan.localMove() && c.Through != t.plan.lastKey() || t.plan.ReplicaRelocate || t.plan.ReplicaRemove || t.plan.ReplicaPromote || t.plan.PolicyOnly {
 		return false
 	}
 	for _, a := range c.Ahead {
@@ -79,7 +79,7 @@ func (c *keyCut) advances(t *rangeTxn) bool {
 	return true
 }
 
-func (s *Server) keyOwner(bucket volume.ID, k volume.ObjectID) *rangePlan {
+func (s *Server) releasedPlan(bucket volume.ID, k volume.ObjectID) *rangePlan {
 	if s.scopes != nil {
 		if a := s.scopes.activity.Load(); a != nil {
 			for _, route := range a.keys[bucket] {
@@ -199,4 +199,39 @@ func (t *rangeTxn) pendingKey(id volume.ObjectID) error {
 		return fail(503, "handoff journal recovery required")
 	}
 	return &rangeSnapshotWait{activation: t.pending.done}
+}
+
+// Adding a follower changes write admission for released keys without
+// changing the primary or advertising the follower to readers.
+func (s *Server) keyOwner(bucket volume.ID, k volume.ObjectID) *rangePlan {
+	p := s.releasedPlan(bucket, k)
+	if p != nil && p.ReplicaAdd {
+		return nil
+	}
+	return p
+}
+
+func (s *Server) replicaEntry(key volume.Key, binding *volume.ReplicaBinding) (client.RangeEntry, bool) {
+	id, k := client.ID(key.Bucket), client.ObjectID(key.Object)
+	entry, ok := s.placement.Load().lookup(id, k)
+	if !ok {
+		return entry, false
+	}
+	if p := s.releasedPlan(key.Bucket, key.Object); p != nil && p.ReplicaAdd && p.Before.Entries[0].OwnerEpoch == entry.OwnerEpoch {
+		return p.destinationEntry(), true
+	}
+	// A retained follower has no import journal. Accept the primary's newer
+	// binding only for the exact addition prescribed by the published NEXT.
+	if binding != nil && binding.Epoch == entry.OwnerEpoch+1 && len(entry.Locations) > 1 && entry.Locations[0].Node != s.scopes.node {
+		for _, loc := range entry.Locations[1:] {
+			if loc.Node != s.scopes.node {
+				continue
+			}
+			if p, valid := s.publishedKeyStep(key); valid && p.ReplicaAdd && p.Before.Entries[0].OwnerEpoch == entry.OwnerEpoch && replicaSetHash(key.Bucket, p.destinationEntry()) == binding.SetHash {
+				return p.destinationEntry(), true
+			}
+			break
+		}
+	}
+	return entry, true
 }

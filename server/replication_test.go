@@ -172,7 +172,14 @@ func TestDaemonReplicaAddPreservesPrimaryDataAndOriginalReceipts(t *testing.T) {
 	storage := storagePolicy(DefaultBucketPolicy())
 	centralPGRequest(t, source.node, group, 0, PlacementMask{NodeSelection: "all", Storage: &storage})
 	b := replicaTestBucket(t, source.node, group, "add-replica")
-	actor := userPrincipal(t, source.node)
+	admin := source.node
+	actor := userPrincipal(t, admin)
+	coord, primary, b := replicaPlacementNodes(t, admin, target.node, b)
+	if primary != admin {
+		source, target = target, source
+	}
+	awaitReplicaDestinations(t, primary, 2)
+	awaitReplicaDestinations(t, target.node, 2)
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
 	id := volume.ObjectID{8}
@@ -182,35 +189,39 @@ func TestDaemonReplicaAddPreservesPrimaryDataAndOriginalReceipts(t *testing.T) {
 		t.Fatal(err)
 	}
 	storage.Redundancy = BucketRedundancy{Mode: "replication", Replicas: 2, ACK: "all"}
-	centralPGRequest(t, source.node, group, 1, PlacementMask{NodeSelection: "all", Storage: &storage})
-	deadline := time.Now().Add(10 * time.Second)
-	var plan rangePlan
-	for {
-		d := b.Describe()
-		p, ok := source.node.scopes.fixturePlacementStep(d)
-		if ok {
-			plan = p
-			break
+	centralPGRequest(t, admin, group, 1, PlacementMask{NodeSelection: "all", Storage: &storage})
+	publishGroup(t, coord, group)
+	plan, early := releaseReplicaPrefix(t, ctx, primary, b)
+	r := primary.scopes
+	opt := volume.Options{RequestID: volume.ID(client.NewRequestID())}
+	for _, n := range []*Server{primary, target.node} {
+		entry, ok := n.replicaEntry(volume.Key{Bucket: b.ID(), Object: early}, nil)
+		if !ok || len(entry.Locations) != 2 {
+			t.Fatalf("invalid cut primary=%v before=%d moving=%d entry=%+v", n == primary, plan.Before.Entries[0].OwnerEpoch, plan.Moving.OwnerEpoch, entry)
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("no replica plan: %+v", d)
-		}
-		time.Sleep(25 * time.Millisecond)
 	}
-	if err = source.node.scopes.move(ctx, plan); err != nil {
+	first, err := b.Append(ctx, actor, early, []byte("early"), opt)
+	if err != nil {
+		t.Fatal("write during replica addition", err)
+	}
+	row, _ := primary.placement.Load().lookup(client.ID(b.ID()), client.ObjectID(early))
+	if len(row.Locations) != 1 {
+		t.Fatal("advertised unfinished replica")
+	}
+	if err = r.move(ctx, plan); err != nil {
 		t.Fatal(err)
 	}
-	if !plan.ReplicaAdd {
-		plan, ok := source.node.scopes.fixturePlacementStep(b.Describe())
-		if !ok || !plan.ReplicaAdd {
-			t.Fatal("primary pinned but replica not scheduled")
-		}
-		if err := source.node.scopes.move(ctx, plan); err != nil {
-			t.Fatal(err)
-		}
+	publishGroup(t, coord, group)
+	again, err := b.Append(ctx, actor, early, []byte("early"), opt)
+	if err != nil || again != first {
+		t.Fatal("retry after addition", again, err)
 	}
 	follower, _ := target.node.Bucket(b.ID())
 	for _, copy := range []*Bucket{b, follower} {
+		got, _, e := copy.Get(ctx, actor, early)
+		if e != nil || string(got) != "early" {
+			t.Fatal("missing early write", copy == b, string(got), e)
+		}
 		data, info, err := copy.Get(ctx, actor, id)
 		if err != nil || string(data) != "existing" || info.Length != original.Info.Length {
 			t.Fatalf("learner %q %+v %v", data, info, err)
@@ -243,19 +254,9 @@ func TestDaemonReplicaAddPreservesPrimaryDataAndOriginalReceipts(t *testing.T) {
 			revision = g.Revision
 		}
 	}
-	centralPGRequest(t, source.node, group, revision, PlacementMask{NodeSelection: "all", Storage: &storage})
-	deadline = time.Now().Add(10 * time.Second)
-	for {
-		p, ok := source.node.scopes.fixturePlacementStep(b.Describe())
-		if ok {
-			plan = p
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("no replica removal plan: %+v", b.Describe())
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
+	centralPGRequest(t, admin, group, revision, PlacementMask{NodeSelection: "list", Nodes: []PlacementNode{{NodeID: primary.scopes.node.String(), Mode: VolumesAll}}, Storage: &storage})
+	publishGroup(t, coord, group)
+	plan = awaitReplicaPlan(t, primary, b.ID())
 	if !plan.ReplicaRemove {
 		t.Fatalf("expected follower removal, got %+v", plan)
 	}
@@ -571,5 +572,77 @@ func TestDaemonReplicaSetDoesNotWaitForUnrelatedOfflineThirdMember(t *testing.T)
 	data, _, err := follower.Get(ctx, actor, volume.ObjectID{1})
 	if err != nil || string(data) != "two required copies, three members" {
 		t.Fatal(string(data), err)
+	}
+}
+
+func releaseReplicaPrefix(t *testing.T, ctx context.Context, primary *Server, b *Bucket) (rangePlan, volume.ObjectID) {
+	t.Helper()
+	var err error
+	plan := publishedMove(t, primary, b)
+	if !plan.ReplicaAdd {
+		t.Fatal("missing addition", plan)
+	}
+	r := primary.scopes
+	if err = r.reserve(plan); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = r.call(ctx, plan.Target, peerRangeReserve, mustRangeWire(plan)); err != nil {
+		t.Fatal(err)
+	}
+	r.mu.Lock()
+	tx := r.txns[plan.id()]
+	r.mu.Unlock()
+	early := volume.ObjectID{1}
+	if err = r.transferPage(ctx, plan, tx, r.sourceVolumes(plan)[0], nil, &keyCut{Through: early}); err != nil {
+		t.Fatal(err)
+	}
+
+	return plan, early
+}
+
+func TestReplicaAddRetainedFollower(t *testing.T) {
+	a, b := startAutomaticDaemonPair(t, false)
+	group := volume.ID(client.NewRequestID())
+	for _, n := range []*daemonTestNode{a, b} {
+		addTestVolume(t, n.node, "data", "hdd", 16<<20)
+	}
+	storage := storagePolicy(DefaultBucketPolicy())
+	storage.Redundancy = BucketRedundancy{Mode: "replication", Replicas: 2, ACK: "all"}
+	centralPGRequest(t, a.node, group, 0, PlacementMask{NodeSelection: "all", Storage: &storage})
+	bucket := replicaTestBucket(t, a.node, group, "expand")
+	coord, primary, bucket := replicaPlacementNodes(t, a.node, b.node, bucket)
+	third := addReplicaThirdNode(t, a)
+	addTestVolume(t, third.node, "data", "hdd", 16<<20)
+	nodes := []*Server{a.node, b.node, third.node}
+	for _, n := range nodes {
+		awaitReplicaDestinations(t, n, 3)
+		if n.scopes.node.String() < coord.scopes.node.String() {
+			coord = n
+		}
+	}
+	storage.Redundancy.Replicas = 3
+	centralPGRequest(t, a.node, group, 1, PlacementMask{NodeSelection: "all", Storage: &storage})
+	publishGroup(t, coord, group)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	plan, key := releaseReplicaPrefix(t, ctx, primary, bucket)
+	actor := userPrincipal(t, a.node)
+	opt := volume.Options{RequestID: volume.ID(client.NewRequestID())}
+	if _, err := bucket.Append(ctx, actor, key, []byte("new"), opt); err != nil {
+		t.Fatal("write during 2→3", err)
+	}
+	if err := primary.scopes.move(ctx, plan); err != nil {
+		t.Fatal(err)
+	}
+	publishGroup(t, coord, group)
+	for _, n := range nodes {
+		local, err := n.Bucket(bucket.ID())
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, _, err := local.Get(ctx, actor, key)
+		if err != nil || string(got) != "new" {
+			t.Fatal("missing write", n.scopes.node, err)
+		}
 	}
 }

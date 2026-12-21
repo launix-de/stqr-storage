@@ -196,7 +196,7 @@ func (s *Server) initReplicas() error {
 			return err
 		}
 		err = h.ScanPendingReplicas(func(x volume.ReplicaRecord) error {
-			entry, ok := s.placement.Load().lookup(client.ID(x.Request.Key.Bucket), client.ObjectID(x.Request.Key.Object))
+			entry, ok := s.replicaEntry(x.Request.Key, &x.Binding)
 			if !ok || s.control == nil || len(entry.Locations) <= 1 || entry.Locations[0].Node != s.control.ledger.node || replicaSetHash(x.Request.Key.Bucket, entry) != x.Binding.SetHash {
 				return nil
 			}
@@ -340,7 +340,7 @@ func (r *replicaManager) validate(header replicaHeader, actor client.ID) (*volum
 	if s.forceFrozen() {
 		return nil, fail(503, "replica mutations are frozen for explicit exclusion")
 	}
-	entry, ok := s.placement.Load().lookup(client.ID(header.Request.Key.Bucket), client.ObjectID(header.Request.Key.Object))
+	entry, ok := s.replicaEntry(header.Request.Key, &header.Binding)
 	// A newer binding can arrive while the committed diff is still in
 	// flight. A permanent rejection here would abort an otherwise valid PUT.
 	if ok && header.Binding.Epoch > entry.OwnerEpoch {
@@ -853,7 +853,7 @@ func (r *replicaManager) resolveOne(key replicaResolution) bool {
 	if !known || record.State != volume.ReplicaDecided && record.State != volume.ReplicaAborted {
 		return true
 	}
-	entry, ok := s.placement.Load().lookup(client.ID(record.Request.Key.Bucket), client.ObjectID(record.Request.Key.Object))
+	entry, ok := s.replicaEntry(record.Request.Key, &record.Binding)
 	if !ok || len(entry.Locations) < 2 || entry.Locations[0].Node != s.control.ledger.node || replicaSetHash(record.Request.Key.Bucket, entry) != record.Binding.SetHash {
 		return false
 	}
@@ -951,7 +951,7 @@ func (b *Bucket) releaseCompletedResult(ctx context.Context, v *volume.Volume, e
 			return err
 		}
 		err = func() error {
-			current, known := s.placement.Load().lookup(client.ID(b.ID()), client.ObjectID(header.Request.Key.Object))
+			current, known := s.replicaEntry(header.Request.Key, &header.Binding)
 			if !known || current.OwnerEpoch != header.Binding.Epoch || replicaSetHash(b.ID(), current) != header.Binding.SetHash {
 				return nil
 			}

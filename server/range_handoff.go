@@ -428,7 +428,7 @@ func (r *rangeManager) streamDiff(ctx context.Context, p rangePlan, t *rangeTxn)
 	if err := r.sendReplicaAbortHistory(ctx, p); err != nil {
 		return err
 	}
-	incremental := !fenced && len(stores) == 1 && !p.ram() && !p.ReplicaAdd && !p.ReplicaRelocate && (p.Source != p.Target || p.localMove())
+	incremental := !fenced && len(stores) == 1 && !p.ram() && !p.ReplicaRelocate && (p.Source != p.Target || p.localMove())
 	for _, v := range stores {
 		var after *volume.ObjectID
 		if prior != nil && (seed == nil || !seed.needed) {

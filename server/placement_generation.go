@@ -131,21 +131,11 @@ func (r *rangeManager) validatePublishedMove(p rangePlan) error {
 	if resumed {
 		return nil
 	}
-	row, ok := view.next.lookup(p.Before.Bucket, p.Moving.Start)
-	if !ok || row.Start != p.Moving.Start || row.PrefixBits != p.Moving.PrefixBits {
+	want, ok := r.server.publishedKeyStep(volume.Key{Bucket: volume.ID(p.Before.Bucket), Object: volume.ObjectID(p.Moving.Start)})
+	if !ok || want.Moving.Start != p.Moving.Start || want.Moving.PrefixBits != p.Moving.PrefixBits || !reflect.DeepEqual(want.Before.Entries, p.Before.Entries) {
 		return errControlConflict
 	}
-	current, ok := r.server.routingPatch(volume.ID(p.Before.Bucket), volume.ObjectID(p.Moving.Start))
-	if !ok || !reflect.DeepEqual(current.Entries, p.Before.Entries) {
-		return errControlConflict
-	}
-	b, err := r.server.Bucket(volume.ID(p.Before.Bucket))
-	if err != nil {
-		return err
-	}
-	target := placementTarget{description: b.storageDescription(), shape: placementShape{p.Before.Bucket, row.Start, row.PrefixBits, len(row.Locations)}, locations: row.Locations}
-	want, ok := publishedStep(target, current)
-	if !ok || !reflect.DeepEqual(want.After.Entries, p.After.Entries) || want.Target != p.Target || want.Volume != p.Volume {
+	if !reflect.DeepEqual(want.After.Entries, p.After.Entries) || want.Target != p.Target || want.Volume != p.Volume {
 		return errControlConflict
 	}
 	return nil
@@ -499,4 +489,25 @@ func (r *rangeManager) advanceDeletion(ctx context.Context, view *systemView, d 
 	}
 	_, _, err := s.controller.change(ctx, nil, func() (*adminDraft, error) { return s.catalogDraft(append(changes, d)) })
 	return err
+}
+
+func (s *Server) publishedKeyStep(key volume.Key) (rangePlan, bool) {
+	view := s.currentSystem.Load()
+	if view == nil {
+		return rangePlan{}, false
+	}
+	row, ok := view.next.lookup(client.ID(key.Bucket), client.ObjectID(key.Object))
+	if !ok {
+		return rangePlan{}, false
+	}
+	current, ok := s.routingPatch(key.Bucket, key.Object)
+	if !ok || s.currentSystem.Load() != view {
+		return rangePlan{}, false
+	}
+	b, err := s.Bucket(key.Bucket)
+	if err != nil {
+		return rangePlan{}, false
+	}
+	target := placementTarget{description: b.storageDescription(), shape: placementShape{current.Bucket, row.Start, row.PrefixBits, len(row.Locations)}, locations: row.Locations}
+	return publishedStep(target, current)
 }

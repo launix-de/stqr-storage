@@ -587,7 +587,7 @@ func publishedMove(t *testing.T, s *Server, b *Bucket) rangePlan {
 	if !ok {
 		t.Fatal("missing NEXT")
 	}
-	p, ok := s.scopes.diffPlacementTarget(placementTarget{description: b.Describe(), shape: placementShape{bucket: client.ID(b.ID()), copies: 1}, locations: goal.Locations}, before)
+	p, ok := s.scopes.diffPlacementTarget(placementTarget{description: b.Describe(), shape: placementShape{bucket: client.ID(b.ID()), copies: len(goal.Locations)}, locations: goal.Locations}, before)
 	if !ok {
 		t.Fatal("missing diff")
 	}

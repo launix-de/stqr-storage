@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 
-	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
 )
 
@@ -27,7 +26,7 @@ func (r *replicaManager) withLocalAdmission(ctx context.Context, store *volume.V
 			if s.forceFrozen() {
 				return fail(503, "replica transition is frozen for explicit exclusion")
 			}
-			entry, known := s.placement.Load().lookup(client.ID(record.Request.Key.Bucket), client.ObjectID(record.Request.Key.Object))
+			entry, known := s.replicaEntry(record.Request.Key, &record.Binding)
 			if !known || entry.OwnerEpoch != record.Binding.Epoch || replicaSetHash(record.Request.Key.Bucket, entry) != record.Binding.SetHash {
 				return fail(503, "replica authority changed; retry")
 			}

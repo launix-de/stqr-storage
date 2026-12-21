@@ -642,7 +642,7 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 			return e
 		}
 		publicationGuard = admission.guard
-		entry, known := s.placement.Load().lookup(client.ID(b.ID()), client.ObjectID(id))
+		entry, known := s.replicaEntry(volume.Key{Bucket: b.ID(), Object: id}, nil)
 		if !known || len(entry.Locations) == 0 || entry.Locations[0].Node != s.control.ledger.node || preparedBinding != nil && (entry.OwnerEpoch != preparedBinding.Epoch || replicaSetHash(b.ID(), entry) != preparedBinding.SetHash) {
 			releaseReplicaWaitGuards()
 			return fail(503, "prepared operation ownership changed; retry")
@@ -846,7 +846,7 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 	}
 	var replicatedEntry client.RangeEntry
 	if s.controller != nil {
-		entry, known := s.placement.Load().lookup(client.ID(b.ID()), client.ObjectID(id))
+		entry, known := s.replicaEntry(volume.Key{Bucket: b.ID(), Object: id}, nil)
 		if s.keyOwner(b.ID(), id) != nil {
 			patch, ok := s.objectPatch(b.ID(), id)
 			known = ok
