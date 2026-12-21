@@ -96,8 +96,9 @@ type BucketPolicy struct {
 	PlacementMaskVersion  uint64                 `json:"placement_mask_version,omitempty"`
 }
 type BucketClonePeer struct {
-	Bucket string `json:"bucket"`
-	Link   string `json:"link"`
+	Generation uint64 `json:"generation,omitempty"`
+	Bucket     string `json:"bucket"`
+	Link       string `json:"link"`
 	// Empty retains legacy symmetric COW. Parent is read-through only; child
 	// receives preimages before this namespace changes. Schema 3 is required.
 	Direction string `json:"direction,omitempty"`
@@ -134,6 +135,7 @@ type BucketDescription struct {
 	ReferenceLineageComplete bool              `json:"reference_lineage_complete,omitempty"`
 	Receipts                 []BucketReceipt   `json:"receipts,omitempty"`
 	DeletionComplete         bool              `json:"deletion_complete,omitempty"`
+	COWGeneration            uint64            `json:"cow_generation,omitempty"`
 	ClonePeers               []BucketClonePeer `json:"clone_peers,omitempty"`
 	CloneDetach              bool              `json:"clone_detach,omitempty"`
 	// LocalVolumes is the committed single-node placement until range maps own it.
@@ -325,6 +327,9 @@ func normalizeBucketDescription(d BucketDescription) (BucketDescription, error) 
 	}
 	parents := 0
 	for i, peer := range d.ClonePeers {
+		if peer.Generation > d.COWGeneration || peer.Generation != 0 && peer.Direction == "" {
+			return d, ErrBucketInvalid
+		}
 		if peer.Direction == "parent" {
 			parents++
 			if parents > 1 {

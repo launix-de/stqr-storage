@@ -102,7 +102,7 @@ func (s *Server) cowLegacyLeafStep(ctx context.Context, bucket, parent volume.ID
 		s.opMu.Unlock()
 	} else {
 		_, _, err = s.controller.change(ctx, nil, func() (*adminDraft, error) {
-			if err := s.requireCOWRebaseCompatibility(ctx); err != nil {
+			if err := s.requireDirectedCOWCompatibility(ctx); err != nil {
 				return nil, err
 			}
 			// The warm cursor is advisory. Verify from the beginning with both

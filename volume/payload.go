@@ -126,16 +126,23 @@ func (v *Volume) decodeObjectAt(ptr uint64, dst *object) (Info, error) {
 		dst.Base = ptr
 		dst.Size = n
 	}
+	var generation, extra uint64
+	if string(head[4:8]) == "OBJ5" || string(head[4:8]) == "OBJ6" {
+		extra = 8
+	}
 	switch string(head[4:8]) {
-	case "OBJ3":
-		if n != 36 {
+	case "OBJ3", "OBJ5":
+		if n != 36+extra {
 			return Info{}, ErrCorrupt
 		}
-		b, err := v.descriptorBytes(ptr, 36)
+		b, err := v.descriptorBytes(ptr, int(n))
 		if err != nil {
 			return Info{}, err
 		}
-		if checksum(b[:32]) != diskOrder.Uint32(b[32:]) {
+		if extra != 0 {
+			generation = diskOrder.Uint64(b[32:])
+		}
+		if checksum(b[:n-4]) != diskOrder.Uint32(b[n-4:]) {
 			return Info{}, ErrCorrupt
 		}
 		length, at, capacity := diskOrder.Uint64(b[8:]), diskOrder.Uint64(b[16:]), uint64(diskOrder.Uint32(b[24:]))
@@ -145,9 +152,9 @@ func (v *Volume) decodeObjectAt(ptr uint64, dst *object) (Info, error) {
 		if dst != nil {
 			dst.Spans = []dataSpan{{Length: length, Stored: length, Capacity: capacity, Location: at}}
 		}
-		return Info{Length: length}, nil
-	case "OBJ4":
-		if n > 48 || uint64(diskOrder.Uint32(head[8:])) != n-16 {
+		return Info{Length: length, Generation: generation}, nil
+	case "OBJ4", "OBJ6":
+		if n < 16+extra || n > 48+extra || uint64(diskOrder.Uint32(head[8:])) != n-16-extra {
 			return Info{}, ErrCorrupt
 		}
 		b, err := v.descriptorBytes(ptr, int(n))
@@ -157,14 +164,17 @@ func (v *Volume) decodeObjectAt(ptr uint64, dst *object) (Info, error) {
 		if !validDescriptorCRC(b, 12) {
 			return Info{}, ErrCorrupt
 		}
-		length := n - 16
+		length := n - 16 - extra
+		if extra != 0 {
+			generation = diskOrder.Uint64(b[n-8:])
+		}
 		if dst != nil {
 			dst.Inline = true
 			if length != 0 {
 				dst.Spans = []dataSpan{{Length: length, Stored: length, Capacity: length, Location: ptr + 16}}
 			}
 		}
-		return Info{Length: length}, nil
+		return Info{Length: length, Generation: generation}, nil
 	case "OBJ2":
 		if n < objectHeader {
 			return Info{}, ErrCorrupt
@@ -208,6 +218,9 @@ func (v *Volume) decodeObjectAt(ptr uint64, dst *object) (Info, error) {
 		return Info{}, ErrCorrupt
 	}
 	info := Info{Length: diskOrder.Uint64(b[16:]), Deleted: b[25]&1 != 0}
+	if b[25]&8 != 0 {
+		info.Generation = diskOrder.Uint64(b[8:])
+	}
 	if dst != nil {
 		dst.importShadow = b[25]&4 != 0
 		dst.Segmented = segmented
@@ -370,22 +383,36 @@ func (t *transaction) writeObject(o *object) error {
 			}
 		}
 	}
+	if (o.Inline || compact) && o.Info.Generation != 0 {
+		n += 8
+	}
 	b := make([]byte, n)
 	diskOrder.PutUint32(b, uint32(n))
 	if o.Inline {
 		copy(b[4:], "OBJ4")
 		diskOrder.PutUint32(b[8:], uint32(len(o.InlineData)))
 		copy(b[16:], o.InlineData)
+		if o.Info.Generation != 0 {
+			copy(b[4:], "OBJ6")
+			diskOrder.PutUint64(b[n-8:], o.Info.Generation)
+		}
 		diskOrder.PutUint32(b[12:], checksum(b))
 	} else if compact {
 		copy(b[4:], "OBJ3")
 		diskOrder.PutUint64(b[8:], o.Info.Length)
 		diskOrder.PutUint64(b[16:], o.Spans[0].Location)
 		diskOrder.PutUint32(b[24:], uint32(o.Spans[0].Capacity))
-		clear(b[28:32])
-		diskOrder.PutUint32(b[32:], checksum(b[:32]))
+		if o.Info.Generation != 0 {
+			copy(b[4:], "OBJ5")
+			diskOrder.PutUint64(b[32:], o.Info.Generation)
+		}
+		diskOrder.PutUint32(b[n-4:], checksum(b[:n-4]))
 	} else {
 		copy(b[4:], "OBJ2")
+		if o.Info.Generation != 0 {
+			b[25] |= 8
+			diskOrder.PutUint64(b[8:], o.Info.Generation)
+		}
 		diskOrder.PutUint64(b[16:], o.Info.Length)
 		// Byte 24 is deprecated and remains zero.
 		if o.Info.Deleted {

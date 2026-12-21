@@ -82,13 +82,12 @@ func (r *rangeManager) snapshot(id [32]byte) (*rangeTxn, *rangeSnapshot, error) 
 func encodeRangeInfo(e *client.Encoder, k volume.Key, info volume.Info) {
 	e.ID(client.ID(k.Bucket))
 	e.B = append(e.B, k.Object[:]...)
-	e.U64(info.Length)
-	e.Bool(info.Deleted)
+	writeCowInfo(e, info)
 }
 func decodeRangeInfo(d *client.Decoder) (volume.Key, volume.Info) {
 	k := volume.Key{Bucket: volume.ID(d.ID())}
 	copy(k.Object[:], d.Take(32))
-	info := volume.Info{Length: d.U64(), Deleted: d.Bool()}
+	info := readCowInfo(d)
 	return k, info
 }
 func encodeRangeReceipt(x volume.RequestRecord) []byte {
@@ -107,7 +106,7 @@ func decodeRangeReceipt(d *client.Decoder) volume.RequestRecord {
 	return x
 }
 
-const rangeReceiptBytes = 113
+const rangeReceiptBytes = 121
 
 func (r *rangeManager) receiveSnapshot(m client.Message, actor client.ID, force *controlClaim) ([]byte, error) {
 	d := client.Decoder{B: m.Body}

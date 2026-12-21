@@ -126,15 +126,6 @@ func (store cowServerObjects) capture(ctx context.Context, bucket volume.ID, obj
 		return err
 	}}, nil
 }
-func (store cowServerObjects) present(ctx context.Context, bucket volume.ID, object volume.ObjectID) (bool, error) {
-	snapshot, err := (cowServerObjects{server: store.server, metadata: true}).capture(ctx, bucket, object)
-	if err != nil {
-		return false, err
-	}
-	present := snapshot != nil
-	snapshot.close()
-	return present, nil
-}
 
 // Confirm an already visible preservation record through the same owner RPC.
 // The tombstone is only a create-if-ABSENT fallback; an existing record is never

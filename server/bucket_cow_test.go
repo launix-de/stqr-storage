@@ -1117,3 +1117,46 @@ func TestBucketCOWRecursiveNativeMutations(t *testing.T) {
 		}
 	}
 }
+
+func TestCOWGenerationForksDoNotWriteAbsenceRecords(t *testing.T) {
+	s := testServer(t)
+	addTestVolume(t, s, "forks", "hdd", 32<<20)
+	root, _ := createProtocolBucket(t, s, "root")
+	first, _ := createProtocolBucket(t, s, "first")
+	second, _ := createProtocolBucket(t, s, "second")
+	ctx, actor, key := context.Background(), userPrincipal(t, s), volume.ObjectID{17}
+	clone := func(child *Bucket) {
+		t.Helper()
+		if err := referenceAdminClone(t, s, root, child); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put := func(value string) {
+		t.Helper()
+		if _, err := root.Put(ctx, actor, key, []byte(value), parallelOpts()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkAbsent := func() {
+		t.Helper()
+		if _, _, err := first.Get(ctx, actor, key); !errors.Is(err, volume.ErrNotFound) {
+			t.Fatal("late value exposed", err)
+		}
+		if snap, err := s.cowCaptureLocal(ctx, first.ID(), key, true); err != nil || snap != nil {
+			t.Fatal("absence was materialized", snap, err)
+		}
+	}
+	clone(first)
+	put("between")
+	checkAbsent()
+	clone(second)
+	put("after")
+	checkAbsent()
+	if err := root.Delete(ctx, actor, key, parallelOpts()); err != nil {
+		t.Fatal(err)
+	}
+	checkAbsent()
+	if got, _, err := second.Get(ctx, actor, key); err != nil || string(got) != "between" {
+		t.Fatal("lost preimage", string(got), err)
+	}
+}

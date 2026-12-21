@@ -43,6 +43,15 @@ type cowObjects interface {
 	materialize(context.Context, volume.ID, volume.ObjectID, *cowSnapshot) error
 }
 
+// A zero cutoff denotes an older edge with explicit absence records.
+func (g *cowTopologySnapshot) inherits(child volume.ID, info volume.Info) bool {
+	if g == nil {
+		return true
+	}
+	cut := g.inheritedBefore[child]
+	return cut == 0 || info.Generation < cut
+}
+
 // resolve searches only through unmaterialized namespaces. Recheck the local
 // record after consulting a peer: a concurrent writer may have installed our
 // preimage before changing the peer we read. Returning that local preimage is
@@ -80,6 +89,10 @@ func (g cowGraph) resolve(ctx context.Context, store cowObjects, bucket volume.I
 			return own, err
 		}
 		if candidate != nil {
+			if st, ok := store.(cowServerObjects); ok && !st.topology.inherits(bucket, candidate.Info) {
+				candidate.close()
+				continue
+			}
 			return candidate, nil
 		}
 	}
@@ -102,34 +115,39 @@ func (g cowGraph) prepareWrite(ctx context.Context, store cowObjects, bucket vol
 		return err
 	}
 	var missing []volume.ID
-	probe, fast := store.(interface {
-		present(context.Context, volume.ID, volume.ObjectID) (bool, error)
-	})
+	st, fast := store.(cowServerObjects)
 	ownPresent := false
 	if fast {
-		var err error
-		ownPresent, err = probe.present(ctx, bucket, object)
+		metadata := cowServerObjects{server: st.server, metadata: true}
+		own, err := metadata.capture(ctx, bucket, object)
 		if err != nil {
 			return err
 		}
+		ownPresent = own != nil
+		own.close()
 		for _, peer := range peers {
-			present, err := probe.present(ctx, peer, object)
+			if ownPresent && !st.topology.inherits(peer, own.Info) {
+				continue
+			}
+			// A key created in a root after the clone has no preimage.
+			// Neither endpoint needs an absence record.
+			if !ownPresent && st.topology != nil && len(st.topology.readPeers[bucket]) == 0 && st.topology.inheritedBefore[peer] != 0 {
+				continue
+			}
+			existing, err := metadata.capture(ctx, peer, object)
 			if err != nil {
 				return err
 			}
-			if !present {
+			if existing == nil {
 				missing = append(missing, peer)
-			} else if proof, ok := store.(interface {
-				preserveExisting(context.Context, volume.ID, volume.ObjectID) error
-			}); ok {
-				// Visibility alone is not a crash-isolation proof. A failed child CAS
-				// may have materialized its inherited preimage without client Sync.
-				if err := proof.preserveExisting(ctx, peer, object); err != nil {
+			} else {
+				existing.close()
+				if err := st.preserveExisting(ctx, peer, object); err != nil {
 					return err
 				}
 			}
 		}
-		if ownPresent && len(missing) == 0 {
+		if len(missing) == 0 && (ownPresent || st.topology != nil && len(st.topology.readPeers[bucket]) == 0) {
 			return nil
 		}
 	} else {
@@ -166,6 +184,9 @@ func (g cowGraph) prepareWrite(ctx context.Context, store cowObjects, bucket vol
 	}
 	defer own.close()
 	for _, peer := range missing {
+		if fast && !st.topology.inherits(peer, own.Info) {
+			continue
+		}
 		if err := store.materialize(ctx, peer, object, own); err != nil {
 			return err
 		}

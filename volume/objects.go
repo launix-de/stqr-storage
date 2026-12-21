@@ -251,7 +251,7 @@ func (v *Volume) dedupeAt(ptr uint64) (dedupe, error) {
 	if b[100] != 0 {
 		return d, ErrCorrupt
 	}
-	d.Result = Result{Info: Info{Length: diskOrder.Uint64(b[92:]), Deleted: b[101] != 0}, Offset: diskOrder.Uint64(b[104:])}
+	d.Result = Result{Info: Info{Generation: diskOrder.Uint64(b[112:]), Length: diskOrder.Uint64(b[92:]), Deleted: b[101] != 0}, Offset: diskOrder.Uint64(b[104:])}
 	return d, nil
 }
 func (t *transaction) saveReceipt(id ID, d dedupe) error {
@@ -282,6 +282,7 @@ func (t *transaction) writeReceipt(d dedupe) (uint64, error) {
 		b[101] = 1
 	}
 	diskOrder.PutUint64(b[104:], d.Result.Offset)
+	diskOrder.PutUint64(b[112:], d.Result.Info.Generation)
 	diskOrder.PutUint32(b[140:], checksum(b[:140]))
 	off, e := t.alloc(receiptBytes, true)
 	if e != nil {
@@ -713,7 +714,7 @@ func (v *Volume) mutateCoreBody(op uint8, k Key, offset, length uint64, src io.R
 			spans = append(retained, spans...)
 			sort.Slice(spans, func(i, j int) bool { return spans[i].Offset < spans[j].Offset })
 		}
-		o = &object{Info: Info{Length: newLength, Deleted: op == opDelete}, Spans: spans, Segmented: op == opAppend || len(spans) > 1}
+		o = &object{Info: Info{Length: newLength, Deleted: op == opDelete, Generation: opts.Generation}, Spans: spans, Segmented: op == opAppend || len(spans) > 1}
 		if err = t.writeObject(o); err != nil {
 			return Result{}, err
 		}
@@ -857,7 +858,7 @@ func (v *Volume) mutateCoreBody(op uint8, k Key, offset, length uint64, src io.R
 		o.ListHead = 0
 		o.ListTail = 0
 	}
-	o.Info = Info{Length: newLength, Deleted: op == opDelete}
+	o.Info = Info{Length: newLength, Deleted: op == opDelete, Generation: opts.Generation}
 	if old != nil && !old.Info.Deleted {
 		t.sb.Objects--
 		t.sb.LogicalBytes -= old.Info.Length

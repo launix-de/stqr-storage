@@ -667,7 +667,7 @@ func (s *Server) executeGlobalAdmin(m client.Message, actor principal) ([]byte, 
 			// actor is needed to classify this prospective directed rebase.
 			d.Receipts = append(d.Receipts, BucketReceipt{Actor: actor.User.ID, Opcode: client.BucketDelete})
 			if _, rebase := s.cowDeletionRebasePlan(d); rebase {
-				if err := s.requireCOWRebaseCompatibility(s.ctx); err != nil {
+				if err := s.requireDirectedCOWCompatibility(s.ctx); err != nil {
 					return nil, 0, err
 				}
 			}

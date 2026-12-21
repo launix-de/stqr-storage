@@ -823,6 +823,7 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 		}
 	}
 	if !p.cowInternal {
+		opt.Generation = d.COWGeneration
 		if cowLinked {
 			g, e := s.cowTopology()
 			if e != nil {

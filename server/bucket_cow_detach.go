@@ -43,13 +43,13 @@ func (s *Server) cowDetachStep(ctx context.Context, bucket volume.ID) (bool, err
 		return false, err
 	}
 	if plan, ok := s.cowDeletionRebasePlan(description); ok {
-		if err := s.requireCOWRebaseCompatibility(ctx); err != nil {
+		if err := s.requireDirectedCOWCompatibility(ctx); err != nil {
 			return false, err
 		}
 		return s.cowRebaseStep(ctx, bucket, g, proof, plan)
 	}
 	if parent, ok := s.cowLegacyDeletingLeaf(description); ok {
-		if err := s.requireCOWRebaseCompatibility(ctx); err != nil {
+		if err := s.requireDirectedCOWCompatibility(ctx); err != nil {
 			return false, err
 		}
 		return s.cowLegacyLeafStep(ctx, bucket, parent, g, proof)

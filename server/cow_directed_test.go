@@ -189,11 +189,13 @@ func TestDirectedCOWRecursiveLeafWritesWithoutAncestorSync(t *testing.T) {
 	for i := range a.ClonePeers {
 		if a.ClonePeers[i].Bucket == legacyB.ID {
 			a.ClonePeers[i].Direction = ""
+			a.ClonePeers[i].Generation = 0
 		}
 	}
 	for i := range legacyB.ClonePeers {
 		if legacyB.ClonePeers[i].Bucket == a.ID {
 			legacyB.ClonePeers[i].Direction = ""
+			legacyB.ClonePeers[i].Generation = 0
 		}
 	}
 	if err := s.buckets.saveBatch([]BucketDescription{a, legacyB}); err != nil {

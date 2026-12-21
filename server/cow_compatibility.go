@@ -10,10 +10,13 @@ import (
 func directedCOWRequiredSemantics() map[uint16]uint16 {
 	result := map[uint16]uint16{client.BucketClone: 4, peerControlInfo: 3, peerSystemChunk: 3}
 	for _, op := range []uint16{client.PeerControlReserve, client.PeerControlPrepare, client.PeerControlCommit, client.PeerControlApply, client.PeerControlRelease, client.PeerControlAbort} {
-		result[op] = 4
+		result[op] = 5
 	}
 	for op := peerCowCapture; op <= peerCowSync; op++ {
 		result[op] = 3
+	}
+	for _, op := range []uint16{peerCowCapture, peerCowMaterialize, peerRangeObject, peerRangeProbe, peerRangeReceipts, peerReplicaPrepare} {
+		result[op] = 5
 	}
 	return result
 }
@@ -56,38 +59,6 @@ func (s *Server) requireDirectedCOWCompatibility(ctx context.Context) error {
 	}
 	if s.currentSystem.Load() != view {
 		return fail(503, "directed COW membership changed during compatibility check")
-	}
-	return ctx.Err()
-}
-
-// Max4 of MATERIALIZE guarantees that new records in an eligible deleting
-// source are rejected under native mutation admission, even for revision-3
-// requests. Existing records remain confirmable. This is a preservation fence,
-// not a durability ACK or a new catalog format. Old peers remain usable for
-// ordinary revision-3 operations but do not pass rebase activation. Discovery
-// is not a permanent process lease: final ALL fencing and complete coverage
-// validation remain authoritative if a peer changes between observations.
-func (s *Server) requireCOWRebaseCompatibility(ctx context.Context) error {
-	if err := s.requireDirectedCOWCompatibility(ctx); err != nil {
-		return err
-	}
-	if s.protocolVersion().semantics(peerCowMaterialize).Max < 4 {
-		return fail(426, "COW rebase requires deletion-source fencing")
-	}
-	if s.controller == nil {
-		return nil
-	}
-	view := s.currentSystem.Load()
-	if view == nil {
-		return fail(503, "COW rebase membership unavailable")
-	}
-	for _, member := range view.manifest.Membership.Members {
-		if s.issuerProfile(member.ID).semantics(peerCowMaterialize).Max < 4 {
-			return fail(426, "COW rebase requires deletion-source fencing on every member")
-		}
-	}
-	if s.currentSystem.Load() != view {
-		return fail(503, "COW rebase membership changed")
 	}
 	return ctx.Err()
 }

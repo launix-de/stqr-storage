@@ -22,14 +22,15 @@ type cowTopologyCache struct {
 	build    sync.Mutex
 }
 type cowTopologySnapshot struct {
-	revision      uint64
-	graph         cowGraph
-	proofs        map[volume.ID][32]byte
-	logicalProofs map[volume.ID][32]byte
-	readPeers     map[volume.ID][]volume.ID
-	writePeers    map[volume.ID][]volume.ID
-	identityMasks map[volume.ID]*stripelock.Set
-	err           error
+	inheritedBefore map[volume.ID]uint64
+	revision        uint64
+	graph           cowGraph
+	proofs          map[volume.ID][32]byte
+	logicalProofs   map[volume.ID][32]byte
+	readPeers       map[volume.ID][]volume.ID
+	writePeers      map[volume.ID][]volume.ID
+	identityMasks   map[volume.ID]*stripelock.Set
+	err             error
 }
 
 func (g *cowTopologySnapshot) proof(bucket volume.ID) ([32]byte, error) {
@@ -90,6 +91,7 @@ func (s *Server) cowTopology() (*cowTopologySnapshot, error) {
 }
 func buildCowTopology(descriptions []BucketDescription) *cowTopologySnapshot {
 	image := &cowTopologySnapshot{logicalProofs: make(map[volume.ID][32]byte, len(descriptions)), proofs: make(map[volume.ID][32]byte, len(descriptions)), readPeers: make(map[volume.ID][]volume.ID), writePeers: make(map[volume.ID][]volume.ID)}
+	image.inheritedBefore = make(map[volume.ID]uint64)
 	image.identityMasks = make(map[volume.ID]*stripelock.Set, len(descriptions))
 	image.graph, image.err = cowGraphDescriptions(descriptions)
 	if image.err != nil {
@@ -113,6 +115,9 @@ func buildCowTopology(descriptions []BucketDescription) *cowTopologySnapshot {
 			if err != nil {
 				image.err = err
 				return image
+			}
+			if edge.Direction == "parent" {
+				image.inheritedBefore[id] = edge.Generation
 			}
 			if edge.Direction != "child" {
 				image.readPeers[id] = append(image.readPeers[id], peer)
@@ -164,6 +169,9 @@ func buildCowTopology(descriptions []BucketDescription) *cowTopologySnapshot {
 				e.ID(client.ID(peer))
 				e.ID(client.ID(link))
 				e.Text(edge.Direction)
+				if edge.Generation != 0 {
+					e.U64(edge.Generation)
+				}
 			}
 			e.ID(client.ID{})
 		}
@@ -224,6 +232,9 @@ func buildCowTopology(descriptions []BucketDescription) *cowTopologySnapshot {
 			if parent != (volume.ID{}) {
 				e.ID(client.ID(parent))
 				e.ID(client.ID(link))
+				if gen := image.inheritedBefore[id]; gen != 0 {
+					e.U64(gen)
+				}
 				proof := image.logicalProofs[parent]
 				e.B = append(e.B, proof[:]...)
 			}

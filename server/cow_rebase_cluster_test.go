@@ -215,7 +215,7 @@ func testDaemonCOWMiddleDeletion(t *testing.T, manualBoundary bool) {
 			}
 		}()
 		request = client.Message{Kind: client.Request, Opcode: client.BucketDelete, ID: client.NewRequestID(), Body: enc.B}
-		if err := first.node.requireCOWRebaseCompatibility(ctx); err != nil {
+		if err := first.node.requireDirectedCOWCompatibility(ctx); err != nil {
 			t.Fatal(err)
 		}
 		_, status, err := first.node.controller.change(ctx, nil, func() (*adminDraft, error) {

@@ -374,6 +374,10 @@ func TestLiveHandoffCOW(t *testing.T) {
 	if err := referenceAdminClone(t, source.node, b, child); err != nil {
 		t.Fatal(err)
 	}
+	late := volume.ObjectID{3}
+	if _, err := b.Put(ctx, actor, late, []byte("late"), parallelOpts()); err != nil {
+		t.Fatal(err)
+	}
 	before, ok := source.node.routingPatch(b.ID(), key)
 	if !ok {
 		t.Fatal("missing parent placement")
@@ -410,6 +414,9 @@ func TestLiveHandoffCOW(t *testing.T) {
 	}
 	check := func() {
 		t.Helper()
+		if _, _, err := child.Get(ctx, actor, late); !errors.Is(err, volume.ErrNotFound) {
+			t.Fatal("moved post-clone key leaked", err)
+		}
 		for _, id := range []volume.ObjectID{key, deleted} {
 			if got, _, err := child.Get(ctx, actor, id); err != nil || string(got) != "original" {
 				t.Fatal("clone", id, string(got), err)

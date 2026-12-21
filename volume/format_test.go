@@ -270,3 +270,35 @@ func TestRecognizableDamagedHeaderDoesNotAutoformat(t *testing.T) {
 		t.Fatal("damaged volume was reformatted")
 	}
 }
+
+func TestObjectGenerationSurvivesReopen(t *testing.T) {
+	v, d := memoryVolume(t, 8<<20)
+	const gen = 1<<40 + 17
+	for i, n := range []int{0, 7, 32, 33, 4096} {
+		if _, err := testPut(v, testKey(uint64(i)), bytes.Repeat([]byte{7}, n), Options{Generation: gen}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := testAppend(v, testKey(5), []byte("tail"), Options{Generation: gen, RequestID: testID(20)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	w := reopen(t, v, d)
+	defer w.Close()
+	if err := w.Scrub(); err != nil {
+		t.Fatal(err)
+	}
+	h, err := w.Open(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	for i := range uint64(6) {
+		info, err := h.Stat(testKey(i))
+		if err != nil || info.Generation != gen {
+			t.Fatal(i, info, err)
+		}
+	}
+}

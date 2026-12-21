@@ -209,7 +209,13 @@ func (s *Server) cloneCow(ctx context.Context, m client.Message, p principal) ([
 		} else if b.Encrypted {
 			return fail(409, "raw source cannot clone into an encrypted destination")
 		}
-		a.ClonePeers = append(a.ClonePeers, BucketClonePeer{Bucket: b.ID, Link: m.ID.String(), Direction: "child"})
+		// Both links and their generation are published in one catalog image.
+		generation := max(a.COWGeneration, b.COWGeneration) + 1
+		if generation == 0 {
+			return fail(507, "clone generation exhausted")
+		}
+		a.COWGeneration, b.COWGeneration = generation, generation
+		a.ClonePeers = append(a.ClonePeers, BucketClonePeer{Generation: generation, Bucket: b.ID, Link: m.ID.String(), Direction: "child"})
 		if b.Format != "" && b.Format != a.Format {
 			return fail(409, "clone destination format differs from source")
 		}
@@ -217,7 +223,7 @@ func (s *Server) cloneCow(ctx context.Context, m client.Message, p principal) ([
 		if b.Format != "" && !b.Encrypted {
 			b.Schema = 2
 		}
-		b.ClonePeers = append(b.ClonePeers, BucketClonePeer{Bucket: a.ID, Link: m.ID.String(), Direction: "parent"})
+		b.ClonePeers = append(b.ClonePeers, BucketClonePeer{Generation: generation, Bucket: a.ID, Link: m.ID.String(), Direction: "parent"})
 		b.CloneDetach = !cowSameStorage(a.Policy, b.Policy)
 		receipt.Running = false
 		receipt.Status = 200

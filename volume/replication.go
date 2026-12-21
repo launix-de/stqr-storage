@@ -90,7 +90,7 @@ func (v *Volume) replicaAt(ptr uint64) (ReplicaRecord, error) {
 	if b[128] != 0 {
 		return r, ErrCorrupt
 	}
-	r.Request.Result = Result{Info: Info{Length: diskOrder.Uint64(b[112:]), Deleted: b[129] == 1}, Offset: diskOrder.Uint64(b[120:])}
+	r.Request.Result = Result{Info: Info{Generation: diskOrder.Uint64(b[232:]), Length: diskOrder.Uint64(b[112:]), Deleted: b[129] == 1}, Offset: diskOrder.Uint64(b[120:])}
 	r.Binding.Epoch, r.Binding.Sequence = diskOrder.Uint64(b[144:]), diskOrder.Uint64(b[152:])
 	copy(r.Binding.SetHash[:], b[160:192])
 	r.object = diskOrder.Uint64(b[200:])
@@ -135,6 +135,7 @@ func (t *transaction) saveReplica(r *ReplicaRecord) error {
 	diskOrder.PutUint64(b[208:], r.receipt)
 	diskOrder.PutUint64(b[216:], r.PreviousLength)
 	diskOrder.PutUint16(b[224:], r.AbortStatus)
+	diskOrder.PutUint64(b[232:], r.Request.Result.Info.Generation)
 	diskOrder.PutUint32(b[252:], checksum(b[:252]))
 	if err := t.patch(r.base, b); err != nil {
 		return err

@@ -43,8 +43,8 @@ func TestCOWRebaseCompatibilityActivation(t *testing.T) {
 		change func(*protocolProfile)
 		status int
 	}{
-		{"all-max4", func(*protocolProfile) {}, 0},
-		{"materialize-max3-directed-compatible", func(p *protocolProfile) { p.Operations[key] = operationSemantics{Emit: 3, Min: 3, Max: 3} }, 426},
+		{"all-current", func(*protocolProfile) {}, 0},
+		{"materialize-without-generation", func(p *protocolProfile) { p.Operations[key] = operationSemantics{Emit: 3, Min: 3, Max: 3} }, 426},
 		{"missing-materialize-contract", func(p *protocolProfile) { delete(p.Operations, key) }, 426},
 		{"unknown-legacy-profile", func(p *protocolProfile) { *p = legacyProfile() }, 426},
 		{"future-build-same-contract", func(p *protocolProfile) { p.ProtocolVersion++ }, 0},
@@ -53,12 +53,7 @@ func TestCOWRebaseCompatibilityActivation(t *testing.T) {
 			p := copyProfile()
 			tc.change(&p)
 			probe.versions.peers = map[string]protocolProfile{remote.String(): p}
-			if tc.name == "materialize-max3-directed-compatible" {
-				if err := probe.requireDirectedCOWCompatibility(context.Background()); err != nil {
-					t.Fatal("old Max3 fixture must satisfy every ordinary directed contract", err)
-				}
-			}
-			err := probe.requireCOWRebaseCompatibility(context.Background())
+			err := probe.requireDirectedCOWCompatibility(context.Background())
 			if tc.status == 0 && err != nil || tc.status != 0 && statusOf(err) != tc.status {
 				t.Fatalf("activation: got %v, want status %d", err, tc.status)
 			}
@@ -70,17 +65,17 @@ func TestCOWRebaseCompatibilityActivation(t *testing.T) {
 	// An unavailable member without an authenticated profile is not omitted from
 	// committed membership. Do not fabricate a compatible profile from absence.
 	probe.versions.peers = nil
-	if err := probe.requireCOWRebaseCompatibility(context.Background()); statusOf(err) != 426 {
+	if err := probe.requireDirectedCOWCompatibility(context.Background()); statusOf(err) != 426 {
 		t.Fatal("unknown/offline member admitted", err)
 	}
 	probe.versions.peers = map[string]protocolProfile{remote.String(): copyProfile()}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if err := probe.requireCOWRebaseCompatibility(ctx); !errors.Is(err, context.Canceled) {
+	if err := probe.requireDirectedCOWCompatibility(ctx); !errors.Is(err, context.Canceled) {
 		t.Fatal("cancelled activation admitted", err)
 	}
 	probe.currentSystem.Store(nil)
-	if err := probe.requireCOWRebaseCompatibility(context.Background()); statusOf(err) != 503 {
+	if err := probe.requireDirectedCOWCompatibility(context.Background()); statusOf(err) != 503 {
 		t.Fatal("missing authoritative membership admitted", err)
 	}
 	// The local participant also needs the stronger admission guarantee.
@@ -88,12 +83,12 @@ func TestCOWRebaseCompatibilityActivation(t *testing.T) {
 	old.Operations[key] = operationSemantics{Emit: 3, Min: 3, Max: 3}
 	local := &Server{}
 	local.compatibility.Store(&old)
-	if err := local.requireCOWRebaseCompatibility(context.Background()); statusOf(err) != 426 {
+	if err := local.requireDirectedCOWCompatibility(context.Background()); statusOf(err) != 426 {
 		t.Fatal("old local materializer admitted", err)
 	}
 }
 
-func TestCOWRebasePreservesOrdinaryPeerOperations(t *testing.T) {
+func TestCOWGenerationRejectsLossyMaterialization(t *testing.T) {
 	current := (&Server{}).protocolVersion()
 	old := current
 	old.Operations = make(map[string]operationSemantics, len(current.Operations))
@@ -102,11 +97,17 @@ func TestCOWRebasePreservesOrdinaryPeerOperations(t *testing.T) {
 	}
 	key := fmt.Sprintf("%04x", peerCowMaterialize)
 	old.Operations[key] = operationSemantics{Emit: 3, Min: 3, Max: 3}
-	if got := current.semantics(peerCowMaterialize); got.Emit != 3 || got.Min != 3 || got.Max < 4 {
-		t.Fatal("new implementation must preserve revision3 wire semantics", got)
+	if got := current.semantics(peerCowMaterialize); got.Emit != 5 || got.Min != 5 || got.Max < 5 {
+		t.Fatal("materialization requires the object generation", got)
 	}
 	for op := peerCowCapture; op <= peerCowSync; op++ {
 		for _, pair := range [][2]protocolProfile{{current, old}, {old, current}} {
+			if op == peerCowMaterialize {
+				if statusOf(checkPeerOperation(pair[0], pair[1], op)) != 426 {
+					t.Fatal("generation-blind materialization accepted")
+				}
+				continue
+			}
 			if err := checkPeerOperation(pair[0], pair[1], op); err != nil {
 				t.Fatalf("ordinary directed opcode %#x rejected between old/new: %v", op, err)
 			}

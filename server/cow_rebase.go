@@ -129,6 +129,9 @@ func (s *Server) cowRebaseStep(ctx context.Context, bucket volume.ID, g *cowTopo
 					break // A physical shadow is not an authoritative delta.
 				}
 			}
+			if !g.inherits(child, source.Info) {
+				continue
+			}
 			if err := store.materialize(ctx, child, object, source); err != nil {
 				source.close()
 				return false, err
@@ -163,7 +166,7 @@ func (s *Server) cowRebaseStep(ctx context.Context, bucket volume.ID, g *cowTopo
 			frozen = append(frozen, client.ID(id))
 		}
 		_, _, err = s.controller.change(ctx, nil, func() (*adminDraft, error) {
-			if err := s.requireCOWRebaseCompatibility(ctx); err != nil {
+			if err := s.requireDirectedCOWCompatibility(ctx); err != nil {
 				return nil, err
 			}
 			// ALL Reserve has drained affected writes and placement changes.
@@ -199,6 +202,10 @@ func (s *Server) verifyCowRebase(ctx context.Context, bucket volume.ID, plan cow
 	if len(plan.children) == 0 {
 		return ctx.Err()
 	}
+	g, err := s.cowTopology()
+	if err != nil {
+		return err
+	}
 	metadata := cowServerObjects{server: s, metadata: true}
 	var after *volume.ObjectID
 	for {
@@ -219,6 +226,9 @@ func (s *Server) verifyCowRebase(ctx context.Context, bucket volume.ID, plan cow
 			}
 			source.close()
 			for _, child := range plan.children {
+				if !g.inherits(child, source.Info) {
+					continue
+				}
 				own, err := metadata.capture(ctx, child, object)
 				if err != nil {
 					return err
@@ -287,8 +297,8 @@ func (s *Server) publishCowRebase(bucket volume.ID, proof [32]byte, plan cowReba
 				return err
 			}
 			child := changes[id]
-			parent.ClonePeers = append(parent.ClonePeers, BucketClonePeer{Bucket: id.String(), Link: link.String(), Direction: "child"})
-			child.ClonePeers = append(child.ClonePeers, BucketClonePeer{Bucket: plan.parent.String(), Link: link.String(), Direction: "parent"})
+			parent.ClonePeers = append(parent.ClonePeers, BucketClonePeer{Generation: g.inheritedBefore[bucket], Bucket: id.String(), Link: link.String(), Direction: "child"})
+			child.ClonePeers = append(child.ClonePeers, BucketClonePeer{Generation: g.inheritedBefore[bucket], Bucket: plan.parent.String(), Link: link.String(), Direction: "parent"})
 			// New edges need paired lifetime-sharing evidence. Retain every old
 			// receipt as well, so removing M cannot erase historical dependants.
 			e := client.Encoder{}

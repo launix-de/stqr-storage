@@ -56,7 +56,7 @@ type cowTransfers struct {
 
 func cowGraphDescriptions(descriptions []BucketDescription) (cowGraph, error) {
 	g := cowGraph{}
-	links := map[volume.ID]map[volume.ID]string{}
+	links := map[volume.ID]map[volume.ID]BucketClonePeer{}
 	directions := map[volume.ID]map[volume.ID]string{}
 	for _, d := range descriptions {
 		if d.DeletionComplete {
@@ -73,20 +73,17 @@ func cowGraphDescriptions(descriptions []BucketDescription) (cowGraph, error) {
 			}
 			g[id] = append(g[id], peer)
 			if links[id] == nil {
-				links[id] = map[volume.ID]string{}
+				links[id] = map[volume.ID]BucketClonePeer{}
 				directions[id] = map[volume.ID]string{}
 			}
-			links[id][peer] = p.Link
+			links[id][peer] = p
 			directions[id][peer] = p.Direction
 		}
 	}
 	for id, peers := range g {
 		for _, peer := range peers {
-			found := false
-			for _, back := range g[peer] {
-				found = found || back == id && links[id][peer] == links[peer][id] && cowDirectionsMatch(directions[id][peer], directions[peer][id])
-			}
-			if !found {
+			forward, reverse := links[id][peer], links[peer][id]
+			if reverse.Bucket == "" || forward.Link != reverse.Link || forward.Generation != reverse.Generation || !cowDirectionsMatch(forward.Direction, reverse.Direction) {
 				return nil, fail(503, "clone graph publication is incomplete")
 			}
 		}
@@ -287,9 +284,10 @@ func (s *Server) cowCaptureLocal(ctx context.Context, bucket volume.ID, object v
 func writeCowInfo(e *client.Encoder, info volume.Info) {
 	e.U64(info.Length)
 	e.Bool(info.Deleted)
+	e.U64(info.Generation)
 }
 func readCowInfo(d *client.Decoder) volume.Info {
-	return volume.Info{Length: d.U64(), Deleted: d.Bool()}
+	return volume.Info{Length: d.U64(), Deleted: d.Bool(), Generation: d.U64()}
 }
 func (s *Server) cowRegister(snapshot *cowSnapshot) (client.ID, error) {
 	s.cowStartTransfers()
