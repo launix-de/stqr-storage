@@ -12,7 +12,15 @@ import (
 	"github.com/launix-de/stqr-storage/volume"
 )
 
-func (s *Server) remainingPhysical(view *systemView, node, device client.ID, usage []volume.BucketStorage, override *volume.BucketStorage) uint64 {
+type reserveSnapshot struct {
+	current, pending *systemView
+	imports          *quotaImportImage
+}
+
+func (s *Server) reserves() reserveSnapshot {
+	return reserveSnapshot{s.currentSystem.Load(), s.pendingQuotas.Load(), s.quotaImports.Load()}
+}
+func (v reserveSnapshot) remainingPhysical(view *systemView, node, device client.ID, usage []volume.BucketStorage, override *volume.BucketStorage) uint64 {
 	if view == nil {
 		return 0
 	}
@@ -24,7 +32,10 @@ func (s *Server) remainingPhysical(view *systemView, node, device client.ID, usa
 				used = override.Physical
 			}
 			remaining := subtractCapacity(r.Backing, used)
-			n = addCapacity(n, subtractCapacity(remaining, s.importReserved(r.Bucket, device)))
+			if v.imports != nil {
+				remaining = subtractCapacity(remaining, v.imports.reserved[quotaImportKey{r.Bucket, device}])
+			}
+			n = addCapacity(n, remaining)
 		}
 	}
 	return n
@@ -33,8 +44,10 @@ func (s *Server) quotaReserve(device client.ID, usage []volume.BucketStorage) ui
 	return s.reserveWithChange(device, usage, nil)
 }
 func (s *Server) reserveWithChange(device client.ID, usage []volume.BucketStorage, override *volume.BucketStorage) uint64 {
-	node := s.quotaNode
-	return max(s.remainingPhysical(s.currentSystem.Load(), client.ID(node), device, usage, override), s.remainingPhysical(s.pendingQuotas.Load(), client.ID(node), device, usage, override))
+	return s.reserves().total(client.ID(s.quotaNode), device, usage, override)
+}
+func (v reserveSnapshot) total(node, device client.ID, usage []volume.BucketStorage, override *volume.BucketStorage) uint64 {
+	return max(v.remainingPhysical(v.current, node, device, usage, override), v.remainingPhysical(v.pending, node, device, usage, override))
 }
 func (s *Server) quotaAdmission(store *volume.Volume, device client.ID) volume.Admission {
 	return func(change volume.StorageChange) (uint64, error) {
@@ -62,6 +75,23 @@ func (s *Server) quotaAdmission(store *volume.Volume, device client.ID) volume.A
 				return 0, volume.ErrAccountingNotReady
 			}
 			change.After = rows
+			if change.Unchanged {
+				// Publication invalidates the affected device under this same lock.
+				store, v := &s.quotaUsage, s.reserves()
+				if store.reserves != v || store.byDevice == nil {
+					store.reserves = v
+					store.byDevice = make(map[client.ID]uint64)
+				}
+				n, ok := store.byDevice[device]
+				if !ok {
+					n = v.total(client.ID(s.quotaNode), device, rows, nil)
+					store.byDevice[device] = n
+				}
+				if ticket != nil {
+					q.releasePhysicalLocked(ticket)
+				}
+				return n, nil
+			}
 			if d := change.Delta; d != nil {
 				i, row := changedStorage(rows, d.Before, d.After)
 				if i < 0 {

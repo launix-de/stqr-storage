@@ -105,3 +105,67 @@ func BenchmarkQuotaSingleBucketDeltas(b *testing.B) {
 		})
 	}
 }
+
+func BenchmarkQuotaReserveUnchanged(b *testing.B) {
+	for _, count := range []int{1, 64, 1024, 8192} {
+		b.Run(strconv.Itoa(count), func(b *testing.B) {
+			s := new(Server)
+			device := client.ID{1}
+			usage := make([]volume.BucketStorage, count)
+			view := new(systemView)
+			for i := range usage {
+				binary.BigEndian.PutUint64(usage[i].Bucket[8:], uint64(i+1))
+				usage[i].Physical = 1024
+				view.manifest.QuotaReserves = append(view.manifest.QuotaReserves, quotaPhysicalReservation{Bucket: client.ID(usage[i].Bucket), Volume: device, Backing: 2048})
+			}
+			s.currentSystem.Store(view)
+			pending := *view
+			pending.manifest.QuotaReserves = slices.Clone(view.manifest.QuotaReserves)
+			s.pendingQuotas.Store(&pending)
+			s.publishQuotaUsageSnapshot(volume.ID(device), volume.StorageSnapshot{All: usage})
+			admit := s.quotaAdmission(nil, device)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if n, err := admit(volume.StorageChange{Unchanged: true}); err != nil || n != uint64(count)*1024 {
+					b.Fatal(n, err)
+				}
+			}
+		})
+	}
+}
+
+func TestQuotaReserveUnchangedInvalidation(t *testing.T) {
+	s := new(Server)
+	device, bucket := client.ID{1}, client.ID{2}
+	view := func(backing uint64) *systemView {
+		v := new(systemView)
+		v.manifest.QuotaReserves = []quotaPhysicalReservation{{Bucket: bucket, Volume: device, Backing: backing}}
+		return v
+	}
+	admit := s.quotaAdmission(nil, device)
+	check := func(want uint64) {
+		t.Helper()
+		for range 2 {
+			if n, err := admit(volume.StorageChange{Unchanged: true}); err != nil || n != want {
+				t.Fatalf("reserve %d want %d err %v", n, want, err)
+			}
+		}
+	}
+	publish := func(n uint64) {
+		s.publishQuotaUsageSnapshot(volume.ID(device), volume.StorageSnapshot{All: []volume.BucketStorage{{Bucket: volume.ID(bucket), Physical: n}}})
+	}
+	publish(10)
+	s.currentSystem.Store(view(100))
+	check(90)
+	s.pendingQuotas.Store(view(130))
+	check(120)
+	s.quotaImports.Store(&quotaImportImage{reserved: map[quotaImportKey]uint64{{bucket, device}: 20}})
+	check(100)
+	publish(30)
+	check(80)
+	s.pendingQuotas.Store(nil)
+	check(50)
+	s.currentSystem.Store(view(60))
+	check(10)
+}

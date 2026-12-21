@@ -22,6 +22,9 @@ type quotaUsageImage struct {
 type quotaUsageStore struct {
 	mu                sync.Mutex
 	current, snapshot *quotaUsageImage
+	// Protected by parallelQuota.mu, like admission reads of current.
+	reserves reserveSnapshot
+	byDevice map[client.ID]uint64
 }
 
 func (image *quotaUsageImage) clone() *quotaUsageImage {
@@ -89,6 +92,7 @@ func (s *Server) publishQuotaUsageSnapshot(id volume.ID, snapshot volume.Storage
 	store.mu.Lock()
 	defer store.mu.Unlock()
 	store.snapshot = nil
+	delete(store.byDevice, client.ID(id))
 	if store.current == nil {
 		store.current = &quotaUsageImage{volumes: make(map[volume.ID][]volume.BucketStorage), all: make(map[volume.ID][]volume.BucketStorage)}
 	}
