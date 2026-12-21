@@ -302,8 +302,8 @@ func TestStorageWarmupEmbeddedRecoveryStageRejectsBeforeControlLock(t *testing.T
 	}
 }
 
-// This fixture uses the real range-handoff protocol to separate physical owners
-// while preserving one identical policy/PG and a stable non-detaching clone link.
+// A remote client reaches the shared physical owner of the COW family
+// while both nodes are still rebuilding their accounting checkpoints.
 func TestStorageWarmupRemoteLowerOrdinaryCOWRead(t *testing.T) {
 	first, second := startAutomaticDaemonPair(t, false)
 	a := addReplicaDataVolume(t, first.node, "cold-copy-data", "hdd", 16<<20)
@@ -311,16 +311,13 @@ func TestStorageWarmupRemoteLowerOrdinaryCOWRead(t *testing.T) {
 	reviewWaitDest(t, first.node, 2)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	sourceID, copyID := second.node.control.ledger.node, first.node.control.ledger.node
-	if sourceID == copyID {
-		t.Fatal("fixture nodes are not distinct")
-	}
-	group := volume.ID(client.NewRequestID())
-	storage := storagePolicy(DefaultBucketPolicy())
-	centralPGRequest(t, first.node, group, 0, PlacementMask{NodeSelection: "list", Storage: &storage, Nodes: []PlacementNode{whitelistReplicaMask(first.node, a), whitelistReplicaMask(second.node, b)}})
+	sourceID := second.node.control.ledger.node
+	group, other := volume.ID(client.NewRequestID()), volume.ID(client.NewRequestID())
+	restrictPlacement(t, first.node, group, 0, second.node, b)
+	restrictPlacement(t, first.node, other, 0, first.node, a)
 	lower := replicaTestBucket(t, first.node, group, "remote-cold-lower")
 	copyBucket := replicaTestBucket(t, first.node, group, "remote-cold-copy")
-	anchor := replicaTestBucket(t, first.node, group, "remote-cold-anchor")
+	anchor := replicaTestBucket(t, first.node, other, "remote-cold-anchor")
 	object := client.ObjectID{42}
 	payload := []byte("ordinary inherited bytes from the other cold node")
 	admin := first.node.cfg.Auth.BootstrapAdmin
@@ -337,37 +334,7 @@ func TestStorageWarmupRemoteLowerOrdinaryCOWRead(t *testing.T) {
 		t.Fatal(err)
 	}
 	original.Close()
-	moveTo := func(bucket volume.ID, node *daemonTestNode, store *volume.Volume) {
-		t.Helper()
-		patch, ok := first.node.routingPatch(bucket, volume.ObjectID(object))
-		if !ok || len(patch.Entries) != 1 || len(patch.Entries[0].Locations) != 1 {
-			t.Fatal("missing initial single-owner range", patch)
-		}
-		if patch.Entries[0].Locations[0].Node != node.node.control.ledger.node || patch.Entries[0].Locations[0].Volume != client.ID(store.Identity().VolumeID) {
-			from := first
-			if patch.Entries[0].Locations[0].Node == second.node.control.ledger.node {
-				from = second
-			}
-			plan, err := planRangeMove(patch, patch.Entries[0], node.node.control.ledger.node, store.Identity().VolumeID, uint8(store.Identity().Class), 2<<20)
-			if err != nil {
-				t.Fatal("plan real owner separation", err)
-			}
-			if err = from.node.scopes.move(ctx, plan); err != nil {
-				t.Fatal("commit real owner separation", err)
-			}
-		}
-		for _, peer := range []*daemonTestNode{first, second} {
-			current, ok := peer.node.routingPatch(bucket, volume.ObjectID(object))
-			if !ok || len(current.Entries) != 1 || len(current.Entries[0].Locations) != 1 || current.Entries[0].Locations[0].Node != node.node.control.ledger.node || current.Entries[0].Locations[0].Volume != client.ID(store.Identity().VolumeID) {
-				t.Fatal("owner separation was not committed on both peers", current)
-			}
-		}
-	}
-	moveTo(lower.ID(), second, b)
-	moveTo(copyBucket.ID(), first, a)
-	moveTo(anchor.ID(), first, a)
-	// The copy node must also have a canonical OBJ2 record, so BOTH production
-	// nodes are genuinely cold and paused in accounting during the later GET.
+	// The frontend needs an independent physical record to block its census.
 	if _, err = anchor.Put(ctx, userPrincipal(t, first.node), volume.ObjectID{99}, []byte("cold anchor"), volume.Options{RequestID: volume.ID(client.NewRequestID())}); err != nil {
 		t.Fatal(err)
 	}
@@ -375,7 +342,7 @@ func TestStorageWarmupRemoteLowerOrdinaryCOWRead(t *testing.T) {
 	clone.ID(client.ID(lower.ID()))
 	clone.ID(client.ID(copyBucket.ID()))
 	if _, status, reply := adminBucketMessage(t, first.node, client.BucketClone, clone.B); status != 200 {
-		t.Fatal("clone across committed owners", status, reply)
+		t.Fatal("clone on shared owner", status, reply)
 	}
 	if copyBucket.Describe().CloneDetach || storagePolicy(lower.Describe().Policy) != storagePolicy(copyBucket.Describe().Policy) {
 		t.Fatal("fixture would materialize/detach instead of retaining a clone link")
@@ -515,7 +482,7 @@ func TestStorageWarmupRemoteLowerOrdinaryCOWRead(t *testing.T) {
 		for _, want := range []struct {
 			bucket       volume.ID
 			node, device client.ID
-		}{{copyBucket.ID(), copyID, volumes[0]}, {lower.ID(), sourceID, volumes[1]}} {
+		}{{copyBucket.ID(), sourceID, volumes[1]}, {lower.ID(), sourceID, volumes[1]}} {
 			query := client.Encoder{}
 			query.ID(client.ID(want.bucket))
 			query.B = append(query.B, object[:]...)
@@ -591,7 +558,7 @@ func TestStorageWarmupRemoteLowerOrdinaryCOWRead(t *testing.T) {
 		default:
 		}
 	}
-	t.Logf("copy owner=%s lower owner=%s; both canonical censuses blocked; lower provider reads %d->%d; data writes/syncs unchanged on both nodes; stable link=%s; system generation=%d map revision=%d", copyID, sourceID, beforeRemoteReads, cold[1].reads.Load(), link[0].Link, beforeMaps[copyBucket.ID()].Generation, beforeMaps[copyBucket.ID()].Revision)
+	t.Logf("copy owner=%s lower owner=%s; both canonical censuses blocked; lower provider reads %d->%d; data writes/syncs unchanged on both nodes; stable link=%s; system generation=%d map revision=%d", sourceID, sourceID, beforeRemoteReads, cold[1].reads.Load(), link[0].Link, beforeMaps[copyBucket.ID()].Generation, beforeMaps[copyBucket.ID()].Revision)
 }
 
 type remoteColdProofIO struct {

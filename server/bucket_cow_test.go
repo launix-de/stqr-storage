@@ -1193,6 +1193,9 @@ func TestBucketCOWDetachMiddle(t *testing.T) {
 	put(a, 1, "inherited")
 	put(a, 2, "old")
 	put(a, 4, "untouched")
+	for i := byte(6); i < 85; i++ {
+		put(a, i, "inherited page")
+	}
 	clone(a, b)
 	put(b, 2, "private")
 	clone(b, c)
@@ -1223,6 +1226,9 @@ func TestBucketCOWDetachMiddle(t *testing.T) {
 		t.Fatal("middle not independent", d)
 	}
 	for _, bucket := range []*Bucket{b, c} {
+		if got, _, e := bucket.Get(ctx, actor, volume.ObjectID{84}); e != nil || string(got) != "inherited page" {
+			t.Fatal("lost late page", e)
+		}
 		if got, _, e := bucket.Get(ctx, actor, volume.ObjectID{4}); e != nil || string(got) != "untouched" {
 			t.Fatal("lost inherited key", e)
 		}

@@ -129,10 +129,10 @@ func (s *Server) beginOperation(id, kind string, input any) (Operation, bool, er
 	if !errors.Is(e, volume.ErrNotFound) {
 		return op, false, e
 	}
-	e = s.writeBlob("admin-op/"+id, op)
+	e = s.saveOperation(op)
 	return op, false, e
 }
-func (s *Server) saveOperation(op Operation) error { return s.writeBlob("admin-op/"+op.ID, op) }
+
 func (s *Server) operation(id string) (Operation, error) {
 	var op Operation
 	if _, e := parseID(id); e != nil {

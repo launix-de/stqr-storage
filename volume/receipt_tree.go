@@ -31,3 +31,14 @@ func (t *transaction) linkReceipt(id ID, off uint64) error {
 	t.changed[requestKey(id)] = true
 	return t.set(&t.sb.ReceiptRoot, receiptKey(id), off)
 }
+
+// RequestRecord returns the exact retry evidence for one operation.
+func (h *Handle) RequestRecord(id ID) (RequestRecord, error) {
+	return withReadResolver(h, func(v *Volume) (RequestRecord, error) {
+		d, ok, err := v.loadDedupe(id)
+		if err == nil && !ok {
+			err = ErrNotFound
+		}
+		return RequestRecord{ID: id, Key: d.Key, Fingerprint: d.Fingerprint, Result: d.Result}, err
+	})
+}

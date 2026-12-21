@@ -142,7 +142,7 @@ func (j *controlJournal) replay(consume func(controlRecord) error) error {
 	defer h.Close()
 	info, err := h.Stat(controlLogKey)
 	if errors.Is(err, volume.ErrNotFound) {
-		return nil
+		return j.verifyTail(h)
 	}
 	if err != nil {
 		return err
@@ -197,8 +197,37 @@ func (j *controlJournal) replay(consume func(controlRecord) error) error {
 	if err != nil {
 		return err
 	}
-	// Retained append receipts are independent evidence of the durable tail.
-	// Replacing the log by a valid shorter prefix cannot erase this evidence.
+	return j.verifyTail(h)
+}
+
+// The append and its sequence-addressed receipt commit in one transaction.
+// Even a rollback to an internally valid prefix leaves its successor visible.
+func controlReceipt(seq uint64) volume.ID {
+	id := volume.ID{'S', 'T', 'Q', 'R', 'L', 'O', 'G', 1}
+	binary.BigEndian.PutUint64(id[8:], seq)
+	return id
+}
+
+func (j *controlJournal) verifyTail(h *volume.Handle) error {
+	if _, err := h.RequestRecord(controlReceipt(j.sequence + 1)); err == nil {
+		return volume.ErrCorrupt
+	} else if !errors.Is(err, volume.ErrNotFound) {
+		return err
+	}
+	if j.sequence > 0 {
+		rec, err := h.RequestRecord(controlReceipt(j.sequence))
+		if err == nil {
+			if rec.Key != controlLogKey || rec.Result.Info.Length != j.length {
+				return volume.ErrCorrupt
+			}
+			return nil
+		}
+		if !errors.Is(err, volume.ErrNotFound) {
+			return err
+		}
+	}
+	// Pre-index journals used content-derived IDs. Retain the old rollback
+	// check until the first sequence-addressed append supplies a witness.
 	return h.ScanRequests(func(record volume.RequestRecord) error {
 		if record.Key == controlLogKey && record.Result.Info.Length > j.length {
 			return volume.ErrCorrupt
@@ -232,7 +261,7 @@ func (j *controlJournal) append(kind uint16, payload []byte) (client.Proof, erro
 			j.failed = err
 			return client.Proof{}, err
 		}
-		result, err := h.Append(controlLogKey, frame, volume.Options{ExpectedLength: &j.length, RequestID: volume.ID(digest[:16])})
+		result, err := h.Append(controlLogKey, frame, volume.Options{ExpectedLength: &j.length, RequestID: controlReceipt(j.sequence + 1)})
 		h.Close()
 		if errors.Is(err, volume.ErrFull) && !errors.Is(err, volume.ErrRecovery) {
 			current := j.store.Size()

@@ -534,36 +534,14 @@ func TestStorageWarmupReadonlyCOWDoesNotWriteStorage(t *testing.T) {
 		beforeWrites += stats.WriteOps
 		beforeSyncs += stats.SyncOps
 	}
-	capture := client.Encoder{}
-	capture.ID(bucket)
-	capture.B = append(capture.B, id[:]...)
-	capture.Bool(false)
-	capture.Bool(false)
-	raw, err := s.cowPeerMessage(context.Background(), client.Message{Kind: client.Request, Opcode: peerCowCapture, Body: capture.B})
-	if err != nil {
-		t.Fatal(err)
+	snap, err := s.cowCaptureLocal(t.Context(), volume.ID(bucket), volume.ObjectID(id), false)
+	if err != nil || snap == nil {
+		t.Fatal("missing read capture", err)
 	}
-	d := client.Decoder{B: raw}
-	if !d.Bool() {
-		t.Fatal("missing read capture")
-	}
-	snapshot := d.ID()
-	read := client.Encoder{}
-	read.ID(snapshot)
-	read.U64(0)
-	read.U64(uint64(len("persistent warmup payload")))
-	raw, err = s.cowPeerMessage(context.Background(), client.Message{Kind: client.Request, Opcode: peerCowRead, Body: read.B})
-	if err != nil {
-		t.Fatal(err)
-	}
-	d = client.Decoder{B: raw}
-	if string(d.Blob()) != "persistent warmup payload" || d.Done() != nil {
-		t.Fatal("incorrect inherited read")
-	}
-	closeBody := client.Encoder{}
-	closeBody.ID(snapshot)
-	if _, err = s.cowPeerMessage(context.Background(), client.Message{Kind: client.Request, Opcode: peerCowClose, Body: closeBody.B}); err != nil {
-		t.Fatal(err)
+	defer snap.close()
+	data := make([]byte, snap.Info.Length)
+	if _, err = snap.Data.ReadAt(data, 0); err != nil || string(data) != "persistent warmup payload" {
+		t.Fatal("incorrect inherited read", err)
 	}
 	var writes, syncs uint64
 	for _, v := range s.quotaVolumes() {

@@ -14,10 +14,12 @@ import (
 
 func TestStreamingPutFinishesWithMapRedirectAfterHandoff(t *testing.T) {
 	source, target := startAutomaticDaemonPair(t, false)
-	for _, n := range []*daemonTestNode{source, target} {
-		addTestVolume(t, n.node, "data", "hdd", 8<<20)
-	}
-	bucket, _ := createProtocolBucket(t, source.node, "stream-cutover")
+	old := addReplicaDataVolume(t, source.node, "old", "hdd", 16<<20)
+	dst := addReplicaDataVolume(t, target.node, "new", "hdd", 16<<20)
+	group := volume.ID(client.NewRequestID())
+	awaitReplicaDestinations(t, source.node, 2)
+	restrictPlacement(t, source.node, group, 0, source.node, old)
+	bucket := centralBucket(t, source.node, group, "stream-cutover", 4<<20)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	admin := source.node.cfg.Auth.BootstrapAdmin
@@ -76,20 +78,8 @@ func TestStreamingPutFinishesWithMapRedirectAfterHandoff(t *testing.T) {
 	if reply := read(); reply.ID != ping {
 		t.Fatal("upload did not stay staged", reply.Opcode)
 	}
-	_, moving, err := client.SplitRange(before.Entries[0])
-	if err != nil {
-		t.Fatal(err)
-	}
-	var destination volume.ID
-	for _, v := range target.node.volumes {
-		if !v.config.System {
-			destination = v.store.Identity().VolumeID
-		}
-	}
-	plan, err := planRangeMove(before, moving, target.node.control.ledger.node, destination, uint8(volume.HDD), 1<<20)
-	if err != nil {
-		t.Fatal(err)
-	}
+	restrictPlacement(t, source.node, group, 1, target.node, dst)
+	plan := publishedMove(t, source.node, bucket)
 	if err := source.node.scopes.move(ctx, plan); err != nil {
 		t.Fatal(err)
 	}
