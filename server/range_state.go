@@ -484,8 +484,8 @@ func (r *rangeManager) reserve(p rangePlan, sourceBoot ...client.ID) error {
 	if !known || !reflect.DeepEqual(current.Entries, p.Before.Entries) {
 		return errControlConflict
 	}
-	if p.ram() && p.movingRuntime() != p.Before.Entries[0].Runtime {
-		if p.movingRuntime() != boot {
+	if p.ram() && p.destinationEntry().Runtime != p.Before.Entries[0].Runtime {
+		if p.destinationEntry().Runtime != boot {
 			return errControlConflict
 		}
 		if p.Source == r.node && r.ramAvailableLocked(volume.ID(p.Before.Bucket), volume.ObjectID(p.Before.Begin), p.Before.Entries[0]) {
@@ -511,7 +511,7 @@ func (r *rangeManager) reserve(p rangePlan, sourceBoot ...client.ID) error {
 		}
 		if p.ram() {
 			pin := volume.ID(p.Before.Entries[0].Locations[0].Volume)
-			if p.Source != p.Target || pin != (volume.ID{}) && pin != p.Volume || p.movingRuntime() != p.Before.Entries[0].Runtime {
+			if p.Source != p.Target || pin != (volume.ID{}) && pin != p.Volume || p.destinationEntry().Runtime != p.Before.Entries[0].Runtime {
 				if err := r.clearRAMStagingLocked(store, p); err != nil {
 					return err
 				}
@@ -602,19 +602,15 @@ func (r *rangeManager) destination(p rangePlan) (*volume.Volume, error) {
 	}
 	d := b.Describe()
 	policy := d.Policy
-	if !p.ReplicaRemove && d.DesiredPolicy != nil && p.movingPolicyVersion() == d.DesiredPolicy.Version {
+	if !p.ReplicaRemove && d.DesiredPolicy != nil && p.destinationEntry().PolicyVersion == d.DesiredPolicy.Version {
 		policy = *d.DesiredPolicy
 	}
-	if !p.ReplicaRemove && p.movingPolicyVersion() != policy.Version {
+	if !p.ReplicaRemove && p.destinationEntry().PolicyVersion != policy.Version {
 		return nil, errControlConflict
 	}
-	for _, entry := range p.After.Entries {
-		if entry.Start == p.Moving.Start && entry.PrefixBits == p.Moving.PrefixBits {
-			for _, loc := range entry.Locations {
-				if loc.Node == p.Target && loc.Volume == client.ID(p.Volume) && loc.Class != uint8(managed.store.Identity().Class) {
-					return nil, errControlConflict
-				}
-			}
+	for _, loc := range p.destinationEntry().Locations {
+		if loc.Node == p.Target && loc.Volume == client.ID(p.Volume) && loc.Class != uint8(managed.store.Identity().Class) {
+			return nil, errControlConflict
 		}
 	}
 	placementPolicy := policy

@@ -294,6 +294,9 @@ func TestDirectedLeafDetachDoesNotWalkDelta(t *testing.T) {
 	if _, err := s.buckets.Save(d, d.Revision); err != nil {
 		t.Fatal(err)
 	}
+	// Isolate the unlink from the independent reclamation it wakes.
+	s.cleanupMu.Lock()
+	defer s.cleanupMu.Unlock()
 	before := usageTestIO(s)
 	if err := s.scopes.advanceDeletion(ctx, s.currentSystem.Load(), child.Describe()); err != nil {
 		t.Fatal(err)

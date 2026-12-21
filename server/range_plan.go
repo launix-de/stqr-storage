@@ -253,31 +253,18 @@ func (p rangePlan) validate() error {
 	return nil
 }
 
-func (p rangePlan) movingRuntime() client.ID {
+func (p rangePlan) destinationEntry() client.RangeEntry {
 	for _, entry := range p.After.Entries {
 		if entry.Start == p.Moving.Start && entry.PrefixBits == p.Moving.PrefixBits {
-			return entry.Runtime
+			return entry
 		}
 	}
-	return client.ID{}
+	return client.RangeEntry{}
 }
 
 func (p rangePlan) ram() bool {
-	for _, entry := range p.After.Entries {
-		if entry.Start == p.Moving.Start && entry.PrefixBits == p.Moving.PrefixBits {
-			return entry.Runtime != (client.ID{}) && entry.Locations[0].Class == uint8(volume.RAM)
-		}
-	}
-	return false
-}
-
-func (p rangePlan) movingPolicyVersion() uint64 {
-	for _, entry := range p.After.Entries {
-		if entry.Start == p.Moving.Start && entry.PrefixBits == p.Moving.PrefixBits {
-			return entry.PolicyVersion
-		}
-	}
-	return 0
+	entry := p.destinationEntry()
+	return entry.Runtime != (client.ID{}) && len(entry.Locations) > 0 && entry.Locations[0].Class == uint8(volume.RAM)
 }
 
 // Split only along the selected path, retaining at most 256 sibling ranges.

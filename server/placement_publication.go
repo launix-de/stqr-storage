@@ -12,12 +12,25 @@ import (
 )
 
 func validCopies(p BucketPolicy, members client.Membership, groups *placementGroupImage, row client.RangeEntry) bool {
+	return validTransition(p, members, groups, row, nil)
+}
+
+// During a replacement, committed rows can mix old and new storage classes
+// and masks. Only exact destinations from validated NEXT may cross the mask.
+func validTransition(p BucketPolicy, members client.Membership, groups *placementGroupImage, row client.RangeEntry, next []client.Location) bool {
 	if row.State != 0 || len(row.Locations) < max(1, requiredReplicas(p, members, groups)) {
 		return false
 	}
 	for i, loc := range row.Locations {
-		if loc.Volume == (client.ID{}) || loc.Node == (client.ID{}) || loc.Role != uint8(min(i, 1)) || !bucketClass(p).Allows(volume.Class(loc.Class)) || !groups.allowsVersion(p.PlacementGroup, p.PlacementMaskVersion, loc.Node.String(), loc.Volume.String()) {
+		if loc.Volume == (client.ID{}) || loc.Node == (client.ID{}) || loc.Role != uint8(min(i, 1)) {
 			return false
+		}
+		if !bucketClass(p).Allows(volume.Class(loc.Class)) || !groups.allowsVersion(p.PlacementGroup, p.PlacementMaskVersion, loc.Node.String(), loc.Volume.String()) {
+			if !slices.ContainsFunc(next, func(dst client.Location) bool {
+				return dst.Node == loc.Node && dst.Volume == loc.Volume && dst.Class == loc.Class
+			}) {
+				return false
+			}
 		}
 		for _, prev := range row.Locations[:i] {
 			if prev.Node == loc.Node {
@@ -28,9 +41,20 @@ func validCopies(p BucketPolicy, members client.Membership, groups *placementGro
 	return true
 }
 
+func (v *systemView) validCurrent(d BucketDescription, row client.RangeEntry) bool {
+	var next []client.Location
+	if d.DesiredPolicy != nil && v.next != nil {
+		goal, ok := v.next.lookup(client.ID(newVolumeID(d.ID)), row.Start)
+		if ok && goal.Start == row.Start && goal.PrefixBits == row.PrefixBits && goal.PolicyVersion == d.DesiredPolicy.Version {
+			next = goal.Locations
+		}
+	}
+	return validTransition(d.Policy, v.manifest.Membership, v.groupImage, row, next)
+}
+
 func (s *Server) requireCommittedCopies(d BucketDescription, row client.RangeEntry, known bool) error {
 	v := s.currentSystem.Load()
-	if !known || v == nil || !validCopies(d.Policy, v.manifest.Membership, v.groupImage, row) {
+	if !known || v == nil || !v.validCurrent(d, row) {
 		return fail(503, "waiting for committed storage and replica guarantees")
 	}
 	return nil
@@ -237,14 +261,14 @@ func (s *Server) validatePublishedPlacement(view *systemView, proposal controlPr
 				}
 				continue
 			}
-			policy := d.Policy
+			active := d
 			if d.DesiredPolicy != nil && row.PolicyVersion == d.DesiredPolicy.Version {
-				policy = *d.DesiredPolicy
+				active.Policy = *d.DesiredPolicy
 			}
 			if prior, exists := old.lookup(id, row.Start); exists && proposal.Kind == controlForceDisconnect && replicaExclusionReplacement(proposal.Claim.Exclusion, prior, row) {
 				continue
 			}
-			if !validCopies(policy, view.manifest.Membership, view.groupImage, row) {
+			if !view.validCurrent(active, row) {
 				return fail(409, "placement violates committed policy")
 			}
 		}

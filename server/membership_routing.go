@@ -68,7 +68,7 @@ func (p *cohortMembershipProof) protected(b *Bucket, key volume.Key, request vol
 func (b *Bucket) probeCohort(d BucketDescription, key volume.Key) (BucketDescription, volume.Class, []*volume.Volume) {
 	s := b.server
 	if p := s.keyOwner(key.Bucket, key.Object); p != nil && p.Target == s.scopes.node {
-		if d.DesiredPolicy != nil && p.movingPolicyVersion() == d.DesiredPolicy.Version {
+		if d.DesiredPolicy != nil && p.destinationEntry().PolicyVersion == d.DesiredPolicy.Version {
 			d.Policy = *d.DesiredPolicy
 		}
 		s.mu.RLock()

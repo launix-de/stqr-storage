@@ -88,7 +88,6 @@ func TestPinnedLogicalUsageUsesMaintainedCounters(t *testing.T) {
 func TestRangeCleanupBatchesDurableWrites(t *testing.T) {
 	source, target := startAutomaticDaemonPair(t, false)
 	src := addReplicaDataVolume(t, source.node, "cleanup-source", "hdd", 16<<20)
-	dst := addReplicaDataVolume(t, target.node, "cleanup-target", "hdd", 16<<20)
 	b, _ := createProtocolBucket(t, source.node, "cleanup-batches")
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -102,17 +101,10 @@ func TestRangeCleanupBatchesDurableWrites(t *testing.T) {
 	if _, err := b.Put(ctx, actor, keep, []byte("untouched"), volume.Options{RequestID: volume.ID(client.NewRequestID())}); err != nil {
 		t.Fatal(err)
 	}
-	before, known := source.node.routingPatch(b.ID(), volume.ObjectID{0x80})
-	if !known {
-		t.Fatal("missing placement")
-	}
-	_, moving, err := client.SplitRange(before.Entries[0])
-	if err != nil {
-		t.Fatal(err)
-	}
-	plan, err := planRangeMove(before, moving, target.node.control.ledger.node, dst.Identity().VolumeID, uint8(volume.HDD), 1<<20)
-	if err != nil {
-		t.Fatal(err)
+	addReplicaDataVolume(t, target.node, "cleanup-target", "hdd", 16<<20)
+	plan, ok := publishedPressure(t, source, target, b, volume.ObjectID{0x80}, 1<<20)
+	if !ok || plan.contains(keep) {
+		t.Fatal("missing split under pressure")
 	}
 	flushes := src.IOStats().SyncOps
 	if err := source.node.scopes.move(ctx, plan); err != nil {

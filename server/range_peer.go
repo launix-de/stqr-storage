@@ -220,10 +220,16 @@ func (s *Server) rangePeerMessagePermitted(m client.Message, actor client.ID, so
 		}
 		r.mu.Lock()
 		t := r.txns[id]
-		valid := t != nil && t.plan.Source == actor
-		r.mu.Unlock()
-		if !valid {
+		if t == nil || t.plan.Source != actor || t.plan.Target != r.node || t.decision == nil {
+			r.mu.Unlock()
 			return nil, errControlConflict
+		}
+		p, pending := t.plan, t.targetDone.RecordSequence == 0
+		r.mu.Unlock()
+		if pending && p.Source != p.Target {
+			if err := r.cleanup(s.ctx, p); err != nil {
+				return nil, err
+			}
 		}
 		proof, err := r.done(id, nil)
 		if err != nil {

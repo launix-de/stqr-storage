@@ -440,7 +440,9 @@ func checkCopies(t *testing.T, raise, outside bool) {
 	group, id := client.NewRequestID(), client.NewRequestID()
 	storage := storagePolicy(DefaultBucketPolicy())
 	set := func(rev uint64, reject bool) {
-		if !raise || rev > 0 {
+		if rev > 1 {
+			storage = storagePolicy(DefaultBucketPolicy())
+		} else if !raise || rev > 0 {
 			storage.Redundancy = BucketRedundancy{Mode: "replication", Replicas: 3, ACK: "all"}
 		}
 		mask := PlacementMask{NodeSelection: "all", Storage: &storage}
@@ -721,6 +723,56 @@ func checkCopies(t *testing.T, raise, outside bool) {
 				got, _, err := bucket.Get(ctx, principal{User: admin}, volume.ObjectID{1})
 				if err != nil || string(got) != "data" {
 					t.Fatal("replica", string(got), err)
+				}
+			}
+			if raise {
+				for _, pg := range s.placementGroups.Load().object.Groups {
+					if pg.ID == group.String() {
+						set(pg.Revision, false)
+					}
+				}
+				for {
+					retired := 0
+					for _, n := range nodes {
+						row, _ := n.node.placement.Load().lookup(id, client.ObjectID{})
+						if len(row.Locations) != 1 || len(n.node.currentSystem.Load().next.bucketEntries(id)) != 0 {
+							continue
+						}
+						b, err := n.node.Bucket(volume.ID(id))
+						if err != nil {
+							t.Fatal(err)
+						}
+						if b.Describe().DesiredPolicy != nil {
+							continue
+						}
+						if row.Locations[0].Node == n.node.scopes.node {
+							got, _, err := b.Get(ctx, principal{User: admin}, volume.ObjectID{1})
+							if err != nil || string(got) != "data" {
+								t.Fatal("lost survivor", err)
+							}
+						} else {
+							for _, v := range b.volumesFor(b.storageDescription()) {
+								h, e := v.Open(false)
+								if e != nil {
+									t.Fatal(e)
+								}
+								_, e = h.RecordInfo(volume.Key{Bucket: b.ID(), Object: volume.ObjectID{1}})
+								h.Close()
+								if !errors.Is(e, volume.ErrNotFound) {
+									t.Fatal("retained retired copy", e)
+								}
+							}
+						}
+						retired++
+					}
+					if retired == len(nodes) {
+						break
+					}
+					select {
+					case <-ctx.Done():
+						t.Fatal("replica reduction stalled")
+					case <-time.After(15 * time.Millisecond):
+					}
 				}
 			}
 			return

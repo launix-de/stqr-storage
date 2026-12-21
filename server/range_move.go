@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
@@ -76,11 +77,15 @@ func (r *rangeManager) moveSerial(ctx context.Context, p rangePlan) (retErr erro
 	if err != nil || proof.Node != p.Target {
 		return client.ErrProtocol
 	}
+	// Every surviving replica checks the epoch and set hash on writes.
+	// Publish the decision to those peers before retiring any prior copy.
+	stage = "replica publication"
+	if err := r.announce(ctx, p, wire); err != nil {
+		return err
+	}
 	stage = "source cleanup"
-	if !p.ReplicaAdd && !p.ReplicaPromote && !p.ReplicaRemove && !p.PolicyOnly && !(p.ReplicaRelocate && p.Source != p.Target) {
-		if err := r.cleanup(ctx, p); err != nil {
-			return err
-		}
+	if err := r.cleanup(ctx, p); err != nil {
+		return err
 	}
 	stage = "target DONE"
 	e := rangeMessage(peerRangeDone, id)
@@ -97,7 +102,6 @@ func (r *rangeManager) moveSerial(ctx context.Context, p rangePlan) (retErr erro
 	if _, err := r.done(id, &targetDone); err != nil {
 		return err
 	}
-	r.announce(p, decision)
 	return r.finishPG(ctx, p)
 }
 
@@ -136,31 +140,64 @@ func (r *rangeManager) sendHistory(ctx context.Context, node client.ID, skip [32
 	return nil
 }
 
-func (r *rangeManager) announce(p rangePlan, c rangeCommit) {
+func (r *rangeManager) announce(ctx context.Context, p rangePlan, wire []byte) error {
 	e := client.Encoder{}
 	e.Blob(mustRangeWire(p))
-	wire, err := c.marshal()
-	if err != nil {
-		return
-	}
 	e.Blob(wire)
+	for _, loc := range p.destinationEntry().Locations {
+		if loc.Node == p.Source || loc.Node == p.Target {
+			continue
+		}
+		if _, err := r.call(ctx, loc.Node, peerRangeObserve, e.B); err != nil {
+			return err
+		}
+	}
 	s := r.server
 	s.peerStatsMu.RLock()
 	defer s.peerStatsMu.RUnlock()
 	for node, observation := range s.peerStats {
-		if node == p.Target || node == p.Source || !observation.online {
+		if node == p.Target || node == p.Source || !observation.online || slices.ContainsFunc(p.destinationEntry().Locations, func(l client.Location) bool { return l.Node == node }) {
 			continue
 		}
 		peer := observation.connection
 		peer.tryQueueMessage(client.Message{Kind: client.FireAndForget, Opcode: peerRangeObserve, Body: e.B})
 	}
+	return nil
 }
 
 // Reclamation is background work. Scan bounded index pages and publish one
 // batch per lock hold; wait for its durability outside node and volume locks.
 func (r *rangeManager) cleanup(ctx context.Context, p rangePlan) error {
+	// Replication can retire a secondary on the receiving node. Select
+	// obsolete stores by physical identity, independently of role changes.
+	var stores []*volume.Volume
+	for _, old := range p.Before.Entries[0].Locations {
+		if old.Node != r.node {
+			continue
+		}
+		if old.Volume == (client.ID{}) {
+			stores = r.sourceVolumes(p)
+			break
+		}
+		row := p.destinationEntry()
+		if len(row.Locations) == 0 {
+			return errControlConflict
+		}
+		for _, next := range row.Locations {
+			if next.Node == old.Node && next.Volume == old.Volume {
+				return nil
+			}
+		}
+		r.server.mu.RLock()
+		disk := r.server.volumes[old.Volume.String()]
+		r.server.mu.RUnlock()
+		if disk == nil || disk.store == nil || disk.store.Identity().VolumeID != volume.ID(old.Volume) {
+			return errControlConflict
+		}
+		stores = append(stores, disk.store)
+	}
 	const pageSize = 32
-	for _, v := range r.sourceVolumes(p) {
+	for _, v := range stores {
 		var after *volume.ObjectID
 		for {
 			if err := r.server.waitForUserIO(ctx); err != nil {
@@ -294,7 +331,7 @@ func (r *rangeManager) cleanupAllowed(p rangePlan) error {
 		return err
 	}
 	t := r.txns[p.id()]
-	if t == nil || t.aborted || t.forceRetired || t.decision == nil {
+	if t == nil || !r.active(t) || t.decision == nil {
 		return errControlConflict
 	}
 	return nil

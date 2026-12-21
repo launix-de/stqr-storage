@@ -81,13 +81,27 @@ func TestDaemonReplicaVolumeRelocationPreservesDataAndReceipts(t *testing.T) {
 			if status != 201 {
 				t.Fatalf("physical replicated bucket: %d %v", status, reply)
 			}
+			adminNode := source.node
+			coord := source.node
+			if target.node.scopes.node.String() < coord.scopes.node.String() {
+				coord = target.node
+			}
+			row, ok := source.node.placement.Load().lookup(idBucket, client.ObjectID{})
+			if !ok {
+				t.Fatal("missing initial placement")
+			}
+			if row.Locations[0].Node != source.node.scopes.node {
+				source, target = target, source
+				oldSource, oldTarget = oldTarget, oldSource
+				newSource, newTarget = newTarget, newSource
+			}
 			b, err := source.node.Bucket(volume.ID(idBucket))
 			if err != nil {
 				t.Fatal(err)
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
-			actor := userPrincipal(t, source.node)
+			actor := userPrincipal(t, adminNode)
 			id := volume.ObjectID{4}
 			request := volume.Options{RequestID: volume.ID(client.NewRequestID())}
 			original := retryReplicaMutation(t, ctx, func() (volume.Result, error) { return b.Append(ctx, actor, id, []byte("before"), request) })
@@ -98,7 +112,8 @@ func TestDaemonReplicaVolumeRelocationPreservesDataAndReceipts(t *testing.T) {
 				t.Fatal(err)
 			}
 			storage.StorageStrategy = tc.after
-			centralPGRequest(t, source.node, group, 1, PlacementMask{NodeSelection: "list", Storage: &storage, Nodes: []PlacementNode{whitelistReplicaMask(source.node, newSource), whitelistReplicaMask(target.node, newTarget)}})
+			centralPGRequest(t, adminNode, group, 1, PlacementMask{NodeSelection: "list", Storage: &storage, Nodes: []PlacementNode{whitelistReplicaMask(source.node, newSource), whitelistReplicaMask(target.node, newTarget)}})
+			publishGroup(t, coord, group)
 			for i := 0; i < 2; i++ {
 				p := awaitReplicaPlan(t, source.node, b.ID())
 				if !p.ReplicaRelocate {
@@ -115,6 +130,7 @@ func TestDaemonReplicaVolumeRelocationPreservesDataAndReceipts(t *testing.T) {
 				nextRequest := volume.Options{RequestID: volume.ID(client.NewRequestID())}
 				retryReplicaMutation(t, ctx, func() (volume.Result, error) { return b.Append(ctx, actor, id, []byte("!"), nextRequest) })
 			}
+			publishGroup(t, coord, group)
 			awaitPGVersion(t, source.node, group, 2)
 			for _, node := range []*Server{source.node, target.node} {
 				copy, err := node.Bucket(b.ID())

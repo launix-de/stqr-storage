@@ -341,6 +341,11 @@ func (r *replicaManager) validate(header replicaHeader, actor client.ID) (*volum
 		return nil, fail(503, "replica mutations are frozen for explicit exclusion")
 	}
 	entry, ok := s.placement.Load().lookup(client.ID(header.Request.Key.Bucket), client.ObjectID(header.Request.Key.Object))
+	// A newer binding can arrive while the committed diff is still in
+	// flight. A permanent rejection here would abort an otherwise valid PUT.
+	if ok && header.Binding.Epoch > entry.OwnerEpoch {
+		return nil, fail(503, "replica placement update pending")
+	}
 	if !ok || len(entry.Locations) < 2 || entry.State == 4 || entry.State == 5 || entry.Locations[0].Node != actor || header.Binding.Epoch != entry.OwnerEpoch || header.Binding.SetHash != replicaSetHash(header.Request.Key.Bucket, entry) {
 		return nil, fail(409, "replica authority changed")
 	}
