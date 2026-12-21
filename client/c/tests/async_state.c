@@ -78,7 +78,7 @@ int policy_send(struct stqr_socket *socket,const void *data,size_t size) {
     varint(&message,response_status);
     if(redirected) {
         struct buf patch={0};stqr_u8 zeroes[32]={0},node[16]={2},volume[16]={3},runtime[16]={9};
-        number(&patch,1,8);number(&patch,1,8);number(&patch,1,8);put(&patch,input.p+input.pos,16);
+        number(&patch,1,8);number(&patch,1,8);number(&patch,41,8);put(&patch,input.p+input.pos,16);
         put(&patch,zeroes,32);number(&patch,1,1);put(&patch,zeroes,32);varint(&patch,1);
         put(&patch,zeroes,32);number(&patch,0,2);number(&patch,1,8);number(&patch,1,8);number(&patch,0,1);put(&patch,runtime,16);
         varint(&patch,1);put(&patch,node,16);put(&patch,volume,16);number(&patch,0,1);number(&patch,0,1);number(&patch,0,2);number(&patch,0,4);
@@ -1022,7 +1022,7 @@ static void learned_owner_pair(void) {
     left->socket=&old;right->socket=&next;left->capabilities=right->capabilities=STQR_CAP_DURABILITY;
     strcpy(left->authority,"owner-a:80");strcpy(right->authority,"owner-b:80");load_channel(c,left);
     struct buf patch={0};stqr_u8 zeros[32]={0},owner[16]={1},hint[50]={2},volume[16]={3};
-    number(&patch,1,8);number(&patch,1,8);number(&patch,1,8);put(&patch,c->bucket.bytes,16);
+    number(&patch,1,8);number(&patch,1,8);number(&patch,42,8);put(&patch,c->bucket.bytes,16);
     put(&patch,zeros,32);number(&patch,1,1);put(&patch,zeros,32);varint(&patch,1);
     put(&patch,zeros,32);number(&patch,0,2);number(&patch,1,8);number(&patch,1,8);number(&patch,0,1);put(&patch,zeros,16);
     varint(&patch,1);put(&patch,owner,16);put(&patch,volume,16);number(&patch,0,8);
@@ -1036,8 +1036,10 @@ static void learned_owner_pair(void) {
         assert(!stqr_stat(c,object,&info));
         assert(next.calls[0x100]==i && next.calls[0x107]==i && !old.calls[0x100] && !old.calls[0x107]);
         stqr_options options={.accepted=1};options.request_id.bytes[0]=i;
+        if(i==2)old.redirect=1; /* Late 301 to B after learning the newer primary A. */
         assert(!stqr_put(c,object,"new!",4,&options,&info));
-        assert(old.calls[0x118]==i && next.calls[0x118]==1);
+        assert(old.calls[0x118]==(i==2?3:1) && next.calls[0x118]==1);
+        assert(c->routes->revision==42);
     }
     stqr_close(c);
 }

@@ -32,7 +32,7 @@ struct sq_async {
     stqr_object_id object;
     unsigned op, wire_op, redirects, temporary;
     stqr_u64 offset, length, sequence, cut;
-    stqr_u64 retry_at, fence_deadline;
+    stqr_u64 retry_at, retry_deadline;
     int mutation, fire, error, status, transport_failed, ranged;
     stqr_commit_mark mark, receipt_mark;
     struct buf body;
@@ -392,7 +392,8 @@ static int async_submit_scoped(stqr_client *c,unsigned op,struct buf *body,stqr_
     p->id=id;p->object=object;p->op=op;p->mutation=mutation;p->fire=fire;
     p->offset=off;p->length=len;p->complete=cb;p->arg=arg;p->scope=scope;
     p->sequence=++c->async_sequence;p->cut=p->sequence-1;
-    if(cb==async_sync_done)p->fence_deadline=((struct async_sync_group *)arg)->deadline;
+    if(cb==async_sync_done)p->retry_deadline=((struct async_sync_group *)arg)->deadline;
+    if(op==0x110 || op==0x123)p->retry_deadline=sq_now_ms()+c->timeout;
     if(op==0x122)p->mark=c->pending_mark;
     if(op==0x119){
         struct buf mark=*body;mark.pos=16;
@@ -423,7 +424,7 @@ static int async_headers(stqr_client *c,struct sq_async *p,struct buf *m,int *st
     for(i=0;i<count&&!headers.err;i++) {
         tags[i]=readvar(&headers);for(j=0;j<i;j++)if(tags[j]==tags[i])headers.err=-EPROTO;
         raw=readblob(&headers,&n);
-        if(tags[i]==2 && (*status==301||*status==302) && !headers.err)headers.err=redirect_patch(c,raw,n,*status);
+        if(tags[i]==2 && (*status==301||*status==302) && !headers.err)headers.err=redirect_patch(c,raw,n,*status,p->op);
         if((tags[i]==48||tags[i]==49) && !headers.err){struct buf mark={.p=(stqr_u8 *)raw,.n=n};headers.err=tags[i]==48?observe_mark(c,&mark):confirm_mark(c,&mark);mark.pos=0;if(!headers.err)headers.err=decode_mark(&mark,&p->receipt_mark);}
     }
     if(m->err||done(&headers)||*status<100||*status>599)return -EPROTO;
@@ -550,7 +551,7 @@ static int async_retry_progress(stqr_client *c) {
     for(unsigned i=0;i<64;i++)for(struct sq_async *p=c->async[i];p;p=p->next) {
         if(p->channel!=c->active||!p->retry_at||p->retry_at>now)continue;
         p->retry_at=0;
-        if(p->fence_deadline&&now>=p->fence_deadline) {
+        if(p->retry_deadline&&now>=p->retry_deadline) {
             async_finish(c,p,-ETIMEDOUT,503,NULL,0,NULL);
             async_arm_deadline(c);return 1;
         }
@@ -593,12 +594,12 @@ static int async_dispatch(stqr_client *c,unsigned kind,unsigned op,const stqr_u8
         if(!err)return 1;
     } else err=status>=300?status_errno(status):0;
     if(p->fire){p->error=err;p->status=status;return 1;}
-    if(status==503&&c->timeout&&(p->op==0x119||
+    if(status==503&&c->timeout&&(p->op==0x110 || p->op==0x123 || p->op==0x119||
        (p->op==0x122&&!async_fence_write_failed(c,p)))) {
         stqr_u64 now=sq_now_ms();
-        if(!p->fence_deadline||now<p->fence_deadline) {
+        if(!p->retry_deadline||now<p->retry_deadline) {
             stqr_u64 delay=50;
-            if(p->fence_deadline&&p->fence_deadline-now<delay)delay=p->fence_deadline-now;
+            if(p->retry_deadline&&p->retry_deadline-now<delay)delay=p->retry_deadline-now;
             p->retry_at=now+delay;async_arm_deadline(c);return 1;
         }
         err=-ETIMEDOUT;

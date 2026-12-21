@@ -83,6 +83,14 @@ int main(void) {
         stqr_free(data);stqr_close(c);puts("named connection canonicalization and reconnect passed");return 0;
     }
     CHECK(!stqr_dial(&c, url, getenv("STQR_TEST_USER"), getenv("STQR_TEST_PASSWORD"), bucket,"fs", 3000));
+    if (mode && !strcmp(mode,"append-lost")) {
+        o=fresh();CHECK(!stqr_put(c,id,"head",4,&o,&info));
+        o=fresh();CHECK(!stqr_append(c,id,"tail",4,&o,&info,&offset));
+        CHECK(offset==4 && info.length==8);
+        CHECK(!stqr_get(c,id,&data,&n,&info));
+        CHECK(n==8 && !memcmp(data,"headtail",8));stqr_free(data);
+        stqr_close(c);return 0;
+    }
     if (mode && !strcmp(mode,"encrypted-append-lost")) {
         stqr_u64 start=0;
         o=fresh();CHECK(!stqr_put(c,id,"head",4,&o,&info));

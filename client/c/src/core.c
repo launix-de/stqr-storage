@@ -888,6 +888,15 @@ static int dispatch_update(stqr_client *c, unsigned opcode, struct buf *m) {
     }
     return err;
 }
+static struct sq_route *route_for(stqr_client *c, stqr_object_id id) {
+    struct sq_route *r=c->routes,*best=NULL;unsigned bit;
+    for(bit=0;r&&bit<=256;bit++) {
+        if(r->endpoint[0]&&(!best||r->revision>=best->revision))best=r;
+        if(bit==256)break;
+        r=r->child[(id.bytes[bit/8]>>(7-bit%8))&1];
+    }
+    return best;
+}
 /* The node supplies one authoritative range in a redirect. Validate the
  * bucket/range before selecting its primary address; never guess another node. */
 static int map_patch(stqr_client *c, const stqr_u8 *raw, size_t size, int status, const stqr_u8 *next) {
@@ -947,8 +956,7 @@ static int map_patch(stqr_client *c, const stqr_u8 *raw, size_t size, int status
     /* Direct routing patches do not contain policy descriptors. */
     if (readvar(&d)!=0 || done(&d) || !endpoint[0]) return -EPROTO;
     /* parse_url validates schemes/authority when the redirect is followed. */
-    memcpy(c->redirect,endpoint,sizeof(endpoint));
-    if (status == 302) return 0; /* one request, never the whole prefix */
+    if (status == 302) { memcpy(c->redirect,endpoint,sizeof(endpoint)); return 0; } /* one request, never the whole prefix */
     {
         struct sq_route **at=&c->routes;
         unsigned bit;
@@ -978,8 +986,18 @@ static void async_fail(stqr_client *, struct sq_channel *, int);
 /* An opaque process identity is not an accepted/durable mark. It is usable
  * for reconciliation only after HELLO also negotiated the capability and
  * bound NodeID/ClusterID. Missing metadata is cleared on every reconnect. */
-static int redirect_patch(stqr_client *c,const stqr_u8 *raw,size_t size,int status) {
-    return map_patch(c,raw,size,status,NULL);
+static int redirect_patch(stqr_client *c,const stqr_u8 *raw,size_t size,int status,unsigned op) {
+    int err=map_patch(c,raw,size,status,NULL);
+    if(err || status!=301)return err;
+    struct sq_route *best=route_for(c,c->query);
+    if(!best)return -EPROTO;
+    int read_op=op==0x100 || op==0x101 || op==0x107;
+    const char *endpoint=read_op && best->next_owner?best->next_owner:best->endpoint;
+    memcpy(c->redirect,endpoint,strlen(endpoint)+1);
+    c->redirect_revision=best->revision;
+    c->redirect_epoch=best->epoch;
+    c->redirect_runtime=best->runtime;
+    return 0;
 }
 static int observe_process_identity(stqr_client *c,const stqr_u8 *raw,size_t n) {
     struct buf b={.p=(stqr_u8 *)raw,.n=n};const stqr_u8 *process,*epoch;
@@ -1042,7 +1060,7 @@ static int reply_active(stqr_client *c, unsigned op, stqr_id id, struct buf *res
               for (j = 0; j < i; j++) if (tags[j] == tags[i]) headers.err = -EPROTO;
               { const stqr_u8 *value = readblob(&headers, &n);
                 if (tags[i] == 2 && (c->status == 301 || c->status == 302) && !headers.err) {
-                    int decoded = redirect_patch(c,value,n,c->status);
+                    int decoded = redirect_patch(c,value,n,c->status,op);
                     if (decoded) headers.err = decoded;
                 }
                 if (tags[i] == 51 && op == 1 && !headers.err) {
@@ -1112,7 +1130,7 @@ static int send_payload(stqr_client *c, unsigned op, stqr_id id, const void *dat
     }
     return err;
 }
-static int request_payload(stqr_client *c, unsigned op, struct buf *body, stqr_id id, int mutation, struct buf *result, struct download *s, const void *payload, size_t size) {
+static int request_attempt(stqr_client *c, unsigned op, struct buf *body, stqr_id id, int mutation, struct buf *result, struct download *s, const void *payload, size_t size, int replayable) {
     int err;
     stqr_u64 started = sq_now_ms();
     if(encrypted_object_wire_forbidden(c,op))return -EOPNOTSUPP;
@@ -1178,7 +1196,7 @@ static int request_payload(stqr_client *c, unsigned op, struct buf *body, stqr_i
             continue;
         }
         if (err && !c->status) {
-            if (mutation) c->durability_lost=1;
+            if (mutation && (!replayable || err==-EPROTO || err==-EBADMSG)) c->durability_lost=1;
             broken_error(c,err);
             /* Reads may be retried under the original ID. A submitted write
              * remains uncertain; reconnect must never erase its fence error. */
@@ -1197,6 +1215,31 @@ static int request_payload(stqr_client *c, unsigned op, struct buf *body, stqr_i
         return err;
     }
     return -ELOOP;
+}
+static int request_payload(stqr_client *c, unsigned op, struct buf *body, stqr_id id, int mutation, struct buf *result, struct download *s, const void *payload, size_t size) {
+    /* Only native object mutations map one caller ID to one server receipt.
+     * Preserve every prior sync fence, including losses detected on reconnect. */
+    int replayable=c && mutation && !c->encrypted && ((op>=0x102 && op<=0x106) || op==0x108);
+    unsigned budget=c?c->timeout:0;
+    stqr_u64 started=sq_now_ms();
+    int err=request_attempt(c,op,body,id,mutation,result,s,payload,size,replayable);
+    if(!replayable || err!=-EINPROGRESS || c->durability_lost)return err;
+    stqr_u64 elapsed=sq_now_ms()-started;
+    if(elapsed<budget){
+        c->timeout=budget-(unsigned)elapsed;
+        err=reconnect_active(c);
+        elapsed=sq_now_ms()-started;
+        if(!err && elapsed<budget){
+            c->timeout=budget-(unsigned)elapsed;
+            drop(result);
+            err=request_attempt(c,op,body,id,mutation,result,s,payload,size,0);
+            c->timeout=budget;
+            if(!err)return 0;
+        }
+        c->timeout=budget;
+    }
+    c->durability_lost=1;
+    return -EINPROGRESS;
 }
 static int request(stqr_client *c, unsigned op, struct buf *body, stqr_id id, int mutation, struct buf *result, struct download *s) {
     return request_payload(c,op,body,id,mutation,result,s,NULL,0);
@@ -1396,7 +1439,7 @@ static void sq_append_attempt_forget(stqr_client *c,stqr_id request_id){
     }
 }
 static void reference_mode(stqr_client *c, struct buf *b, stqr_object_id id,int connect,int read_op) {
-    struct sq_route *r=c->routes,*best=NULL;unsigned bit;int queried=0;
+    struct sq_route *best;int queried=0;
     if(c->encrypted){
         stqr_object_id wire;
         if(!c->encryption_ready){b->err=-EACCES;return;}
@@ -1405,11 +1448,7 @@ static void reference_mode(stqr_client *c, struct buf *b, stqr_object_id id,int 
         id=wire;
     }
 lookup:
-    for(bit=0;r&&bit<=256;bit++) {
-        if(r->endpoint[0]&&(!best||r->revision>=best->revision))best=r;
-        if(bit==256)break;
-        r=r->child[(id.bytes[bit/8]>>(7-bit%8))&1];
-    }
+    best=route_for(c,id);
     if(!best && connect && !c->nonblocking_owners && (c->capabilities&8)){
         if(queried){b->err=-EPROTO;return;}
         queried=1;
@@ -1418,8 +1457,6 @@ lookup:
         b->err=request(c,0x10b,&query,(stqr_id){{0}},0,&result,NULL);
         drop(&query);drop(&result);
         if(b->err)return;
-        r=c->routes;
-        if(!r){b->err=-EPROTO;return;}
         goto lookup;
     }
     if(best) {int err=select_endpoint_mode(c,read_op&&best->next_owner?best->next_owner:best->endpoint,connect&&!c->nonblocking_owners);if(err){b->err=err;return;}}

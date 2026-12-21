@@ -58,9 +58,12 @@ int save_settings(const char *url, const char *user, const char *password,
   shared global error state. Dial failures leave the output pointer NULL.
 - Every mutation requires caller-owned options with a nonzero request ID. Generate
   one per logical mutation. Reuse the ID and all arguments for a retry, including
-  after reconnect. A potentially sent mutation interrupted by transport loss
-  returns `-EINPROGRESS`; the library does not silently report failure or generate
-  another ID. `stqr_reconnect` reauthenticates; it never replays operations itself.
+  after reconnect. After a transport loss, synchronous native object writes
+  on unencrypted buckets can reconnect once within the remaining timeout and
+  replay the original request under its ID. A successful replay recovers the
+  original result, including the APPEND offset. It cannot confirm earlier Sync
+  operations. If the outcome remains unknown, the call returns `-EINPROGRESS`.
+  Encrypted compound mutations and asynchronous calls do not use this replay.
 - `has_length` distinguishes an omitted length precondition from zero. `absent`
   is create-only. Optional `has_compare`, `compare_offset`, `compare` and
   `compare_size` guard a mutation with actual bytes checked under the same volume
@@ -192,8 +195,7 @@ and unsubscribe uses the session which owns that subscription. A transport loss,
 explicit reconnect or bounded-pool eviction invalidates subscription coverage;
 ordinary routing does not. Eviction confirms outstanding writes before closing a
 session. There is no automatic alternate-address failover. A rejected chunked
-mutation replays its complete payload with the original logical request ID; a
-transport failure with an uncertain outcome is never replayed automatically.
+mutation replays its complete payload with the original logical request ID.
 
 `stqr_get`/`stqr_get_range` return one snapshot. `stqr_subscribe` returns a
 whole-object or ranged snapshot and streams replacement data after changes.
