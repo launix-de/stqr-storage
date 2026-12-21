@@ -22,6 +22,7 @@ type Superblock struct {
 	Identity                                                                                                               Identity
 	Generation, Sequence, ObjectRoot, FreeRoot, Objects, LogicalBytes, FreeBytes, MetadataBytes, PayloadBytes, ArenaUnused uint64
 	LocalMetadataRoot, LocalMetadataSize                                                                                   uint64
+	ReplicaSequence                                                                                                        uint64
 	ReceiptRoot                                                                                                            uint64
 	Format                                                                                                                 uint16
 	UpgradePending                                                                                                         bool
@@ -71,6 +72,7 @@ func (s Superblock) MarshalBinary() ([]byte, error) {
 			b[184] = 1
 		}
 	}
+	diskOrder.PutUint64(b[192:], s.ReplicaSequence)
 	if s.Moving {
 		b[256] = 1
 	}
@@ -123,6 +125,7 @@ func DecodeSuperblock(b []byte) (Superblock, error) {
 		}
 		s.UpgradePending = b[184] == 1
 	}
+	s.ReplicaSequence = diskOrder.Uint64(b[192:])
 	s.Moving = b[256] != 0
 	copy(s.MoveKey.Bucket[:], b[264:280])
 	copy(s.MoveKey.Object[:], b[280:312])

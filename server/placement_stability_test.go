@@ -4,6 +4,7 @@ package server
 import (
 	"context"
 	"math"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -110,7 +111,7 @@ func TestRebalanceWholeSolutionRestoration(t *testing.T) {
 	if saved[0][0] != 1 || saved[1][1] != 4 {
 		t.Fatal("soft trial overwrote required solver seed")
 	}
-	if samePlacementAssignments(seed[0], saved[0]) {
+	if slices.Equal(seed[0], saved[0]) {
 		t.Fatal("changed assignment treated as unchanged")
 	}
 }

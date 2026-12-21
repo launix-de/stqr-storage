@@ -2,9 +2,7 @@
 package server
 
 import (
-	"context"
 	"reflect"
-	"slices"
 
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
@@ -215,40 +213,6 @@ func (c *clusterController) applyRecoveredRanges(patches []client.MapPatch, reco
 		}
 		if !applied {
 			return fail(409, "sealed recovery conflicts with a newer range map")
-		}
-	}
-	return nil
-}
-
-func (c *clusterController) planExcludedRanges(ctx context.Context, patches []client.MapPatch, ds []BucketDescription, claim controlClaim, m client.Membership) error {
-	if !validExclusionClaim(claim) {
-		return errControlConflict
-	}
-	for i, p := range patches {
-		for j, row := range p.Entries {
-			if !slices.ContainsFunc(row.Locations, func(loc client.Location) bool { return hasControlNode(claim.Exclusion.Nodes, loc.Node) }) {
-				continue
-			}
-			before, ok := c.server.routingPatch(volume.ID(p.Bucket), volume.ObjectID(row.Start))
-			if !ok || !reflect.DeepEqual(before.Entries[0], row) {
-				return errControlConflict
-			}
-			next, survivors := replicaSurvivors(row, claim.Exclusion)
-			if survivors {
-				if err := c.checkReplicaSurvivors(ctx, claim, before, next); err != nil {
-					return err
-				}
-			} else {
-				if row.OwnerEpoch == ^uint64(0) {
-					return errControlConflict
-				}
-				next = row
-				next.OwnerEpoch++
-				next.State = 5
-				next.Runtime = client.ID{}
-				next.Locations = nil
-			}
-			patches[i].Entries[j] = next
 		}
 	}
 	return nil

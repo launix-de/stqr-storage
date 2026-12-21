@@ -123,7 +123,7 @@ func (b *Bucket) withPinnedVolumes(all []*volume.Volume) []*volume.Volume {
 	}
 	return all
 }
-func (b *Bucket) localVolumes() []*volume.Volume { return b.volumesFor(b.storageDescription()) }
+
 func (b *Bucket) volumesFor(d BucketDescription) []*volume.Volume {
 	all := b.server.placementVolumesAt(d.Policy.PlacementGroup, d.Policy.PlacementMaskVersion)
 	if len(d.LocalVolumes) == 0 {
@@ -1149,7 +1149,7 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 			return result, statusErr
 		}
 		s.noteBucketUsagePublication(key.Bucket)
-		result, e = h.PublishReplicaWithOptions(opt.RequestID, record.Binding, opt)
+		result, e = h.PublishPrimaryReplica(opt.RequestID, record.Binding, opt)
 		if e == nil {
 			published = true
 			if !p.cowInternal && current.State != volume.ReplicaPublished && s.objectSubscriptions.watched(key) {

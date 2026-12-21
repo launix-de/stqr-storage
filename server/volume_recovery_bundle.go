@@ -12,87 +12,10 @@ import (
 	"github.com/launix-de/stqr-storage/volume"
 )
 
-func (s *Server) setRecoveryBundle(bundle *systemBundle, patches []client.MapPatch, origins []volumeRecoveryOrigin, x *controlExclusion) error {
+func setRecoveryBundle(bundle *systemBundle, origins []volumeRecoveryOrigin) error {
 	var manifest systemManifest
 	if err := decodeControlRecord(bundle.Objects[bundle.Root], &manifest); err != nil {
 		return err
-	}
-	for i := range origins {
-		origin := &origins[i]
-		if origin.Complete {
-			continue
-		}
-		for _, patch := range patches {
-			if patch.Bucket != origin.Before.Bucket {
-				continue
-			}
-			for _, entry := range patch.Entries {
-				if entry.Start == origin.Before.Entries[0].Start && entry.PrefixBits == origin.Before.Entries[0].PrefixBits && entry.State == 4 {
-					origin.After = entry
-				}
-			}
-		}
-	}
-	if x != nil && x.Restore != nil {
-		takeover := x.Restore
-		if takeover.Target != s.control.ledger.node {
-			return errControlConflict
-		}
-		for _, id := range takeover.Origins {
-			index := -1
-			for i := range origins {
-				if origins[i].ID == id {
-					index = i
-					break
-				}
-			}
-			if index < 0 || origins[index].Complete {
-				return fail(409, "recovery origin is no longer pending")
-			}
-			origin := &origins[index]
-			cohort, err := s.validateRecoveryCohort(*origin, takeover.Volumes)
-			if err != nil {
-				return err
-			}
-			changed := false
-			for pi := range patches {
-				if patches[pi].Bucket != origin.Before.Bucket {
-					continue
-				}
-				for ei, entry := range patches[pi].Entries {
-					if !reflect.DeepEqual(entry, origin.After) {
-						continue
-					}
-					if entry.State != 4 || entry.OwnerEpoch == ^uint64(0) {
-						return errControlConflict
-					}
-					entry.OwnerEpoch++
-					entry.State = origin.Before.Entries[0].State
-					entry.Locations = append([]client.Location{}, entry.Locations...)
-					entry.Locations[0] = origin.Before.Entries[0].Locations[0]
-					entry.Locations[0].Node = takeover.Target
-					origin.After, origin.Target, origin.Volumes, origin.Complete = entry, takeover.Target, cohort, true
-					patches[pi].Entries[ei] = entry
-					changed = true
-				}
-			}
-			if !changed {
-				return fail(409, "recovery range changed before takeover")
-			}
-		}
-		// Replace only the affected immutable map children; no payload movement or
-		// generation-builder run is involved in this administrative cutover.
-		for _, patch := range patches {
-			raw, err := patch.MarshalBinary()
-			if err != nil {
-				return err
-			}
-			for i := range manifest.Maps {
-				if manifest.Maps[i].Bucket == patch.Bucket {
-					manifest.Maps[i].Object = bundle.add(raw)
-				}
-			}
-		}
 	}
 	sort.Slice(origins, func(i, j int) bool { return bytes.Compare(origins[i].ID[:], origins[j].ID[:]) < 0 })
 	manifest.VolumeRecoveries = origins

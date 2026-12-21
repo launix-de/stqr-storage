@@ -622,9 +622,7 @@ func (r *rangeManager) destination(p rangePlan) (*volume.Volume, error) {
 	}
 	return managed.store, nil
 }
-func (r *rangeManager) ready(id, digest [32]byte, source bool, logicalUsed ...uint64) (client.Proof, error) {
-	return r.readyWithForce(id, digest, source, nil, logicalUsed...)
-}
+
 func (r *rangeManager) readyWithForce(id, digest [32]byte, source bool, force *controlClaim, logicalUsed ...uint64) (client.Proof, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -1068,7 +1066,7 @@ func (r *rangeManager) preparePlacementLocked(view *systemView) (*rangePlacement
 	beforePlacement := r.server.placement.Load()
 	var usageCuts []userQuotaHandoffCut
 	var usageApplied []*rangeTxn
-	patches := append([]client.MapPatch{}, view.patches...)
+	changes := map[client.ID][]client.RangeEntry{}
 	// Journal arrival order is not causal order after a partition. Index
 	// transitions by their complete BEFORE binding and replay descendants as
 	// their parents become available. Disjoint scopes commute naturally.
@@ -1083,7 +1081,7 @@ func (r *rangeManager) preparePlacementLocked(view *systemView) (*rangePlacement
 	waiting := make(map[binding]*rangeTxn)
 	for _, id := range r.order {
 		t := r.txns[id]
-		if t.decision == nil {
+		if t.decision == nil || t.forceRetired {
 			continue
 		}
 		k := key(t.plan.Before.Bucket, t.plan.Before.Entries[0])
@@ -1092,7 +1090,11 @@ func (r *rangeManager) preparePlacementLocked(view *systemView) (*rangePlacement
 		}
 		waiting[k] = t
 	}
-	for i, patch := range patches {
+	for _, patch := range view.patches {
+		if len(waiting) == 0 {
+			break
+		}
+		count := len(waiting)
 		queue := append([]client.RangeEntry(nil), patch.Entries...)
 		var entries []client.RangeEntry
 		for len(queue) > 0 {
@@ -1110,14 +1112,17 @@ func (r *rangeManager) preparePlacementLocked(view *systemView) (*rangePlacement
 				entries = append(entries, entry)
 			}
 		}
+		if len(waiting) == count {
+			continue
+		}
 		sort.Slice(entries, func(a, b int) bool { return bytes.Compare(entries[a].Start[:], entries[b].Start[:]) < 0 })
-		patches[i].Entries = entries
+		changes[patch.Bucket] = entries
 	}
-	image, err := buildPlacement(patches)
+	image, err := view.placement.withProgress(view, changes)
 	if err != nil {
 		return nil, err
 	}
-	image.prepareReplicationStatus(view)
+
 	return &rangePlacementPublication{before: beforePlacement, image: image, cuts: usageCuts, applied: usageApplied}, nil
 }
 func (r *rangeManager) publishPlacementLocked(p *rangePlacementPublication) {

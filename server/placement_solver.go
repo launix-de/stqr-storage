@@ -440,3 +440,31 @@ func allocateBacking(edges []quotaPhysicalReservation, needs, free map[client.ID
 	}
 	return true
 }
+
+// No allocation is allowed during recovery. Missing replicas are separate
+// demands in the next ordinary generation, never counted as surviving data.
+func solveRecoveryRow(bucket client.ID, row client.RangeEntry, state uint8, candidates []client.Location, copies int, load map[client.ID]uint64) (client.RangeEntry, error) {
+	if row.OwnerEpoch == ^uint64(0) || len(row.Locations) == 0 {
+		return row, errControlConflict
+	}
+	resources := make([]placementResource, len(candidates))
+	options := make([]placementOption, len(candidates))
+	for i, loc := range candidates {
+		resources[i] = placementResource{Node: loc.Node}
+		options[i] = placementOption{Volume: i, Current: loc == row.Locations[0], PrimaryLoad: float64(load[loc.Node])}
+	}
+	solution := solvePlacement([]placementDemand{{Bucket: bucket, Copies: copies}}, resources, options, nil)
+	if len(solution.Assignments[0]) != copies {
+		return row, fail(409, "no eligible recovery placement")
+	}
+	row.State = state
+	row.Runtime = client.ID{}
+	row.OwnerEpoch++
+	row.Locations = nil
+	for i, index := range solution.Assignments[0] {
+		loc := candidates[options[index].Volume]
+		loc.Role = uint8(min(i, 1))
+		row.Locations = append(row.Locations, loc)
+	}
+	return row, nil
+}

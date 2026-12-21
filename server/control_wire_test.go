@@ -113,12 +113,8 @@ func FuzzControlWireDecoders(f *testing.F) {
 	})
 }
 
-func TestControlWireBucketFenceIsCanonicalAndBindsDecision(t *testing.T) {
+func TestControlRejectsRetiredClaims(t *testing.T) {
 	p := controlJoinProposal()
-	before, err := p.decision()
-	if err != nil {
-		t.Fatal(err)
-	}
 	base, err := marshalControlClaim(p.Claim)
 	if err != nil {
 		t.Fatal(err)
@@ -134,30 +130,17 @@ func TestControlWireBucketFenceIsCanonicalAndBindsDecision(t *testing.T) {
 		}
 		return e.B
 	}
-	p.Claim.FrozenBuckets = []client.ID{{9}}
-	if _, err = marshalControlClaim(p.Claim); err == nil {
-		t.Fatal("emitted a retired claim")
-	}
-	wire := legacy(p.Claim.FrozenBuckets)
-	got, err := decodeControlClaim(wire)
-	if err != nil || !equalControlClaim(got, p.Claim) {
-		t.Fatal("fence lost in wire", err)
-	}
-	after, err := p.decision()
-	if err != nil || before == after {
-		t.Fatal("decision did not bind bucket fences", err)
-	}
-	for i := 0; i < len(wire); i++ {
-		if _, err := decodeControlClaim(wire[:i]); err == nil {
-			t.Fatal("accepted truncated fenced claim", i)
+	for _, ids := range [][]client.ID{nil, {{9}}, {{9}, {9}}, {{10}, {9}}} {
+		if _, err := decodeControlClaim(legacy(ids)); err == nil {
+			t.Fatal("accepted retired schema", ids)
 		}
 	}
-	p.Claim.FrozenBuckets = []client.ID{{9}, {9}}
-	if _, err := decodeControlClaim(legacy(p.Claim.FrozenBuckets)); err == nil {
-		t.Fatal("accepted duplicate fence")
+	for _, raw := range []string{`{"FrozenBuckets":[]}`, `{"FrozenBuckets":[[9]]}`} {
+		if err := decodeControlRecord([]byte(raw), &controlClaim{}); err == nil {
+			t.Fatal("accepted retired journal record")
+		}
 	}
-	p.Claim.FrozenBuckets = []client.ID{{10}, {9}}
-	if _, err := decodeControlClaim(legacy(p.Claim.FrozenBuckets)); err == nil {
-		t.Fatal("accepted noncanonical fence")
+	if err := decodeControlRecord([]byte(`{"FrozenBuckets":null}`), &controlClaim{}); err != nil {
+		t.Fatal(err)
 	}
 }

@@ -118,17 +118,18 @@ type Server struct {
 	draftSource            *Server                                // live authority for draft owner availability
 	controller             *clusterController
 	currentSystem          atomic.Pointer[systemView]
-	placement              atomic.Pointer[placementImage]
-	quotaNode              client.ID
-	quotaUsage             atomic.Pointer[quotaUsageImage]
-	quotaPolicies          atomic.Pointer[quotaPolicyImage]
-	quotaRanges            atomic.Pointer[quotaRangeImage]
-	quotaImports           atomic.Pointer[quotaImportImage]
-	pendingQuotas          atomic.Pointer[systemView]
-	quotaHooked            atomic.Pointer[quotaHookImage]
-	quotas                 *quotaManager
-	scopes                 *rangeManager
-	replicas               *replicaManager
+	// Routing snapshot only. Published CUR and NEXT live in currentSystem.
+	placement     atomic.Pointer[placementImage]
+	quotaNode     client.ID
+	quotaUsage    atomic.Pointer[quotaUsageImage]
+	quotaPolicies atomic.Pointer[quotaPolicyImage]
+	quotaRanges   atomic.Pointer[quotaRangeImage]
+	quotaImports  atomic.Pointer[quotaImportImage]
+	pendingQuotas atomic.Pointer[systemView]
+	quotaHooked   atomic.Pointer[quotaHookImage]
+	quotas        *quotaManager
+	scopes        *rangeManager
+	replicas      *replicaManager
 }
 
 func Open(opts Options) (s *Server, err error) {

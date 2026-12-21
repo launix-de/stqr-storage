@@ -38,9 +38,6 @@ func (r *rangeManager) start() {
 	r.startPGWorkers()
 }
 
-func (r *rangeManager) destinations(d BucketDescription, fresh ...bool) ([]rangeDestination, map[client.ID]uint64) {
-	return r.eligibleDestinations(d, r.server.placementGroups.Load(), fresh...)
-}
 func (r *rangeManager) eligibleDestinations(d BucketDescription, groups *placementGroupImage, fresh ...bool) ([]rangeDestination, map[client.ID]uint64) {
 	s := r.server
 	var snapshots []client.StatsSnapshot

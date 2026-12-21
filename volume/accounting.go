@@ -175,6 +175,14 @@ func (v *Volume) accountRecordAt(x indexEntry) (accountingRecord, error) {
 	}
 	var r accountingRecord
 	k, ptr := x.Key, x.Value
+	if k[0] == 4 {
+		if ptr == 0 {
+			return r, nil
+		}
+		record, err := v.replicaAt(ptr)
+		r.key = record.Request.Key
+		return r, err
+	}
 	if k[0] == 3 {
 		r.key = k.object()
 		return r, nil
@@ -621,7 +629,7 @@ func (v *Volume) recordKey(key indexKey) (Key, error) {
 	}
 	var id ID
 	copy(id[:], key[1:17])
-	if key[0] == 2 {
+	if key[0] == 2 || key[0] == 4 {
 		r, _, err := v.loadReplica(id)
 		return r.Request.Key, err
 	}
@@ -677,7 +685,7 @@ func (v *Volume) storageSnapshot(all, owned map[ID]bucketAllocation, sb Superblo
 }
 
 func (v *Volume) recordImported(key indexKey) (bool, error) {
-	if key[0] == 2 || key[0] == 3 {
+	if key[0] == 2 || key[0] == 3 || key[0] == 4 {
 		return false, nil
 	}
 	if key[0] == 0 {

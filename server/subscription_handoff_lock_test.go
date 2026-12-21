@@ -40,13 +40,13 @@ func subscriptionLockFixture(t *testing.T, inherited bool) (*Server, *Bucket, pr
 	b.mu.Lock()
 	b.setDescription(description)
 	b.mu.Unlock()
-	for _, v := range b.localVolumes() {
+	for _, v := range b.volumesFor(b.storageDescription()) {
 		if err := v.WarmKeyMembership(context.Background()); err != nil {
 			t.Fatal(err)
 		}
 	}
 	if !b.membershipReadCouldSkip(volume.Key{Bucket: b.ID(), Object: object}) {
-		t.Fatalf("fixture must exercise guarded key selection: cohort=%d description=%+v", len(b.localVolumes()), b.storageDescription())
+		t.Fatalf("fixture must exercise guarded key selection: cohort=%d description=%+v", len(b.volumesFor(b.storageDescription())), b.storageDescription())
 	}
 	// This facade swaps private routing managers. Stop serving background
 	// workers first, so statistics never races the test-owned pointer swap.

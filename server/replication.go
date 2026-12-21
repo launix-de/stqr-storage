@@ -181,35 +181,21 @@ func (s *Server) initReplicas() error {
 		if err != nil {
 			return err
 		}
-		err = h.ScanReplicas(func(x volume.ReplicaRecord) error {
-			if s.control != nil && x.State == volume.ReplicaPublished && !x.IsAppend() {
-				if entry, ok := s.replicaEntry(x.Request.Key, &x.Binding); ok && len(entry.Locations) > 1 && entry.Locations[0].Node == s.control.ledger.node && replicaSetHash(x.Request.Key.Bucket, entry) == x.Binding.SetHash {
-					r.resolveLater(v, x.Request.ID)
-				}
-			}
-			if x.Binding.Sequence > r.sequence.Load() {
-				r.sequence.Store(x.Binding.Sequence)
-			}
-			return nil
-		})
-		h.Close()
-		if err != nil {
-			return err
+		// The high-water mark shares the replica transaction. Pre-index
+		// volumes used a small counter, so enter a fresh sequence domain once.
+		high := v.Header().ReplicaSequence
+		if high == 0 {
+			high = 1 << 63
 		}
-		// A restored PREPARED primary has no durable COMMIT decision and could
-		// never have acknowledged this request. Explicitly abort that orphan;
-		// do not strand the object/lease waiting for a client that may be gone.
-		// Followers wait for their primary's decision, and decided writes finish.
-		h, err = v.Open(false)
-		if err != nil {
-			return err
+		if high > r.sequence.Load() {
+			r.sequence.Store(high)
 		}
-		err = h.ScanPendingReplicas(func(x volume.ReplicaRecord) error {
+		err = h.ScanReplicaWork(func(x volume.ReplicaRecord) error {
 			entry, ok := s.replicaEntry(x.Request.Key, &x.Binding)
 			if !ok || s.control == nil || len(entry.Locations) <= 1 || entry.Locations[0].Node != s.control.ledger.node || replicaSetHash(x.Request.Key.Bucket, entry) != x.Binding.SetHash {
 				return nil
 			}
-			if x.State == volume.ReplicaDecided || x.State == volume.ReplicaAborted {
+			if x.State == volume.ReplicaPublished || x.State == volume.ReplicaDecided || x.State == volume.ReplicaAborted {
 				r.resolveLater(v, x.Request.ID)
 				return nil
 			}

@@ -376,6 +376,14 @@ func (c *clusterController) finishReservedChange(ctx context.Context, claim cont
 		return nil, 0, err
 	}
 	if exclusion != nil {
+		// Seal the proven handoff cuts before computing an exclusion. The
+		// interrupted generation cannot be resumed under a different membership.
+		routing := c.server.placement.Load()
+		for i, p := range patches {
+			if routing.progress[p.Bucket] != nil {
+				patches[i].Entries = routing.bucketEntries(p.Bucket)
+			}
+		}
 		if err := c.applyRecoveredRanges(patches, recovered); err != nil {
 			return nil, 0, err
 		}
@@ -388,7 +396,7 @@ func (c *clusterController) finishReservedChange(ctx context.Context, claim cont
 				return nil, 0, err
 			}
 		}
-		if err := c.planExcludedRanges(ctx, patches, descriptions, claim, membership); err != nil {
+		if err := c.solveRecoveryPlacement(ctx, patches, descriptions, claim, origins); err != nil {
 			return nil, 0, err
 		}
 	}
@@ -424,10 +432,13 @@ func (c *clusterController) finishReservedChange(ctx context.Context, claim cont
 	if err := c.server.preserveReplicaProtocol(bundle, descriptions); err != nil {
 		return nil, 0, err
 	}
-	if err := c.server.setRecoveryBundle(bundle, patches, origins, exclusion); err != nil {
+	if err := setRecoveryBundle(bundle, origins); err != nil {
 		return nil, 0, err
 	}
-	if err = c.attachNext(bundle, patches, policies, intent); err != nil {
+	if exclusion == nil {
+		err = c.attachNext(bundle, patches, policies, intent)
+	}
+	if err != nil {
 		return nil, 0, err
 	}
 	allocations, err := c.plannedQuotaAllocations(ctx, claim, bundle)

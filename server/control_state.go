@@ -53,13 +53,14 @@ type controlBase struct {
 
 type controlClaim struct {
 	GlobalBarrier bool `json:",omitempty"`
-	// Replay only. This field participates in the decision hash of older rounds.
-	FrozenBuckets []client.ID
-	Placement     []client.ID       `json:",omitempty"`
-	Exclusion     *controlExclusion `json:",omitempty"`
-	Round         client.RoundID
-	Base          controlBase
-	Required      []client.ID
+	// Strict journal decoding accepts the null field written in prior
+	// ordinary claims. An array (even empty) is an unsupported record.
+	Reserved  *struct{}         `json:"FrozenBuckets,omitempty"`
+	Placement []client.ID       `json:",omitempty"`
+	Exclusion *controlExclusion `json:",omitempty"`
+	Round     client.RoundID
+	Base      controlBase
+	Required  []client.ID
 }
 
 type controlProposal struct {
@@ -190,7 +191,7 @@ func equalControlBase(a, b controlBase) bool {
 }
 
 func equalControlClaim(a, b controlClaim) bool {
-	return reflect.DeepEqual(a.Placement, b.Placement) && a.GlobalBarrier == b.GlobalBarrier && a.Round == b.Round && equalControlBase(a.Base, b.Base) && reflect.DeepEqual(a.Required, b.Required) && reflect.DeepEqual(a.FrozenBuckets, b.FrozenBuckets) && reflect.DeepEqual(a.Exclusion, b.Exclusion)
+	return reflect.DeepEqual(a.Placement, b.Placement) && a.GlobalBarrier == b.GlobalBarrier && a.Round == b.Round && equalControlBase(a.Base, b.Base) && reflect.DeepEqual(a.Required, b.Required) && reflect.DeepEqual(a.Exclusion, b.Exclusion)
 }
 
 func equalControlProposal(a, b controlProposal) bool {
@@ -232,13 +233,6 @@ func (p controlProposal) decision() (client.Decision, error) {
 		e.Text("placement changes v1")
 		e.V(uint64(len(claim.Placement)))
 		for _, id := range claim.Placement {
-			e.ID(id)
-		}
-	}
-	if len(claim.FrozenBuckets) > 0 {
-		e.Text("bucket mutation fences v1")
-		e.V(uint64(len(claim.FrozenBuckets)))
-		for _, id := range claim.FrozenBuckets {
 			e.ID(id)
 		}
 	}
@@ -289,6 +283,9 @@ func (l *controlLedger) validBase(base controlBase) bool {
 }
 
 func (l *controlLedger) checkClaimShape(c controlClaim) bool {
+	if c.Reserved != nil {
+		return false
+	}
 	if len(c.Required) > 10000 || !l.validBase(c.Base) || c.Base.Membership.Epoch == 0 || c.Round.Membership != c.Base.Membership.Epoch || c.Round.Generation != c.Base.Generation || c.Round.Attempt == 0 || !hasControlNode(membershipIDs(c.Base.Membership), c.Round.Initiator) || !hasControlNode(c.Required, l.node) {
 		return false
 	}
@@ -311,7 +308,8 @@ func (l *controlLedger) checkClaimShape(c controlClaim) bool {
 	if len(c.Placement) > 0 && (c.GlobalBarrier || c.Exclusion != nil) {
 		return false
 	}
-	for _, ids := range [][]client.ID{c.FrozenBuckets, c.Placement} {
+	{
+		ids := c.Placement
 		if len(ids) > client.MaxMessage/16 {
 			return false
 		}

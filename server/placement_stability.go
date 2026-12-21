@@ -151,17 +151,7 @@ func copyPlacementAssignments(rows [][]int) [][]int {
 	}
 	return out
 }
-func samePlacementAssignments(a, b []int) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
-}
+
 func placementBalanceChange(before, after [][]int, options []placementOption, destinations []rangeDestination) placementBalanceDirection {
 	for i, row := range before {
 		for slot, id := range row {

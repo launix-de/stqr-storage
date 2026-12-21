@@ -3,10 +3,11 @@ package server
 
 import (
 	"errors"
-	"github.com/launix-de/stqr-storage/client"
-	"github.com/launix-de/stqr-storage/volume"
 	"math"
 	"sync"
+
+	"github.com/launix-de/stqr-storage/client"
+	"github.com/launix-de/stqr-storage/volume"
 )
 
 // The cache contains one scalar per bucket, not one entry per object. Growth
@@ -181,14 +182,6 @@ func (b *Bucket) updateUsage(old, next uint64, repeated bool, err error) {
 	u.bytes = u.bytes - old + next
 }
 
-// Count each pinned range on its primary, including imported values. Replica
-// copies belong to physical usage only. Inherited bytes need a separate proof.
-func (b *Bucket) pinnedLogicalUsage() (uint64, bool, error) {
-	if b.server.storageWarming.Load() {
-		return 0, true, b.server.storageUnavailable()
-	}
-	return b.pinnedLogicalUsageReady()
-}
 func (b *Bucket) pinnedLogicalUsageReady() (uint64, bool, error) {
 	s := b.server
 	inherited := false
@@ -239,7 +232,7 @@ func (b *Bucket) pinnedLogicalUsageReady() (uint64, bool, error) {
 	var primaryBytes uint64
 	bound := true
 	for _, entry := range entries {
-		if entry.State != 0 || len(entry.Locations) == 0 || entry.Locations[0].Role != 0 {
+		if (entry.State != 0 && entry.State != 5) || len(entry.Locations) == 0 || entry.Locations[0].Role != 0 {
 			return 0, false, nil
 		}
 		loc := entry.Locations[0]

@@ -3,6 +3,7 @@ package server
 
 import (
 	"context"
+
 	"github.com/launix-de/stqr-storage/client"
 )
 
@@ -60,28 +61,4 @@ func (s *Server) requireUserQuotaCompatibility(ctx context.Context, required ...
 		}
 	}
 	return nil
-}
-func (s *Server) userQuotaImageNeedsCheckpoint(before *systemView, accounts accountsImage, after []BucketDescription) bool {
-	if before == nil {
-		for _, u := range accounts.Users {
-			if u.PrefixQuota > 0 {
-				return true
-			}
-		}
-		return false
-	}
-	old, err := viewAccounts(before)
-	if err != nil {
-		return true
-	}
-	prior := make(map[string]int64, len(old.Users))
-	for _, u := range old.Users {
-		prior[u.ID] = u.PrefixQuota
-	}
-	for _, u := range accounts.Users {
-		if u.PrefixQuota >= 0 && (u.PrefixQuota > 0 || len(userQuotaMembers(after, u.ID)) > 0) && (prior[u.ID] != u.PrefixQuota || !userDomainMembersEqual(before.descriptions, after, u.ID)) {
-			return true
-		}
-	}
-	return false
 }

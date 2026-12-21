@@ -55,7 +55,7 @@ func centralBucket(t *testing.T, s *Server, group volume.ID, name string, quota 
 	}
 	return b
 }
-func awaitPGVersion(t *testing.T, s *Server, id volume.ID, version uint64) {
+func awaitPGVersion(t *testing.T, s *Server, id volume.ID, version uint64, peers ...*Server) {
 	t.Helper()
 	deadline := time.Now().Add(25 * time.Second)
 	for time.Now().Before(deadline) {
@@ -65,19 +65,20 @@ func awaitPGVersion(t *testing.T, s *Server, id volume.ID, version uint64) {
 		}
 		// These fixtures deliberately disable the range scheduler so they
 		// can select relocation plans and advance policy revisions.
-		if s.scopes != nil {
-			for _, d := range s.bucketSnapshots() {
-				if d.Policy.PlacementGroup != id.String() {
-					continue
-				}
-				if p, ok := s.scopes.fixturePlacementStep(d); ok {
-					ctx, cancel := context.WithTimeout(s.ctx, time.Second)
-					err := s.scopes.move(ctx, p)
-					cancel()
-					if err != nil && statusOf(err) != 503 {
-						t.Fatal("PG policy step", err)
-					}
-				}
+		for _, node := range append([]*Server{s}, peers...) {
+			r := node.scopes
+			if r == nil {
+				continue
+			}
+			catalog, _, _, err := r.preparePGCatalog(time.Now())
+			if err != nil {
+				t.Fatal(err)
+			}
+			r.replacePGCatalog(catalog)
+			err = r.advanceGroup(catalog, id.String())
+			r.replacePGCatalog(nil)
+			if err != nil && err != errControlConflict && statusOf(err) != 503 {
+				t.Fatal("PG policy step", err)
 			}
 		}
 		time.Sleep(10 * time.Millisecond)

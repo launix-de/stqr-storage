@@ -80,40 +80,6 @@ func (s *Server) replicaLocationsSatisfy(goal BucketPolicy, locations []client.L
 	return true
 }
 
-// Offline observations cannot justify a replacement. A handoff already bound
-// while online must resume its exact durable decision after disconnect/restart.
-func (r *rangeManager) replicaLocationState(loc client.Location) (online, draining bool) {
-	s := r.server
-	var snapshot *client.StatsSnapshot
-	if loc.Node == r.node {
-		s.mu.RLock()
-		managed := s.volumes[loc.Volume.String()]
-		if managed != nil {
-			online = !s.closed && (managed.config.State == "active" || managed.config.State == "draining")
-			draining = s.cfg.Node.Draining || managed.config.State == "draining"
-		}
-		s.mu.RUnlock()
-		return online, draining
-	} else {
-		s.peerStatsMu.RLock()
-		o := s.peerStats[loc.Node]
-		if o != nil && o.online && o.snapshot != nil && o.connection.Capabilities&client.CapabilityReplicaTopology != 0 {
-			copy := *o.snapshot
-			snapshot = &copy
-		}
-		s.peerStatsMu.RUnlock()
-	}
-	if snapshot == nil || snapshot.NodeState > 1 {
-		return false, false
-	}
-	for _, v := range snapshot.Volumes {
-		if v.ID == loc.Volume {
-			return v.State == 1 || v.State == 2, snapshot.NodeState == 1 || v.State == 2
-		}
-	}
-	return false, false
-}
-
 // EVERYWHERE shrinks only as part of an explicitly requested membership leave.
 // Each removal commits a smaller active set through the existing fenced
 // handoff. Writes still require the mapped primary and every active replica.

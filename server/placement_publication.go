@@ -64,6 +64,14 @@ func (v *systemView) validCurrent(d BucketDescription, row client.RangeEntry, pr
 
 func (s *Server) requireCommittedCopies(d BucketDescription, row client.RangeEntry, known bool) error {
 	v := s.currentSystem.Load()
+	// LOST has an assigned repair destination. Check its storage policy
+	// without treating the absence of an object as an empty value.
+	if row.State == 5 && known && v != nil {
+		old, ok := v.placement.lookup(client.ID(newVolumeID(d.ID)), row.Start)
+		if ok && sameRangeAuthority(old, row) {
+			row.State = 0
+		}
+	}
 	if !known || v == nil || !v.validCurrent(d, row, v.placement) {
 		return fail(503, "waiting for committed storage and replica guarantees")
 	}
@@ -148,7 +156,8 @@ func (c *clusterController) plannedPatches(ctx context.Context, m client.Members
 	if view == nil || cur == nil {
 		return nil, errControlConflict
 	}
-	incumbents := s.placementIncumbents(cur, ds)
+	completed, _ := ctx.Value(completedGroupKey{}).(string)
+	incumbents := s.placementIncumbents(view.placement, ds)
 	groups := map[string][]BucketDescription{}
 	rows := map[client.ID][]client.RangeEntry{}
 	var order []client.ID
@@ -159,6 +168,9 @@ func (c *clusterController) plannedPatches(ctx context.Context, m client.Members
 		id := client.ID(newVolumeID(d.ID))
 		order = append(order, id)
 		rows[id] = incumbents.bucketEntries(id)
+		if completed != "" && d.Policy.PlacementGroup == completed && len(view.next.bucketEntries(id)) != 0 {
+			rows[id] = cur.bucketEntries(id)
+		}
 		for i := range rows[id] {
 			if d.DesiredPolicy == nil {
 				rows[id][i].PolicyVersion = d.Policy.Version
@@ -310,7 +322,7 @@ func (s *Server) validatePublishedPlacement(view *systemView, proposal controlPr
 		for _, row := range view.placement.bucketEntries(id) {
 			if row.State == 4 || row.State == 5 {
 				prior, exists := old.lookup(id, row.Start)
-				if proposal.Kind != controlForceDisconnect && (!exists || prior.State != row.State) {
+				if proposal.Kind != controlForceDisconnect && (!exists || prior.State != row.State) && !(s.joinPending() && proposal.Kind == controlMembership) {
 					return errControlConflict
 				}
 				continue

@@ -124,7 +124,7 @@ func (s *Server) quotaCut(body []byte, actor client.ID, view *systemView) ([]byt
 		var err error
 		if old := findQuota(view, a.Bucket); old != nil {
 			for _, g := range grants.outgoing {
-				if g.grant.Bucket == a.Bucket && g.grant.Epoch == old.Epoch && !g.settled {
+				if g.grant.Bucket == a.Bucket && g.grant.Epoch == old.Epoch && !g.settled && (q.Claim.Exclusion == nil || !hasControlNode(q.Claim.Exclusion.Nodes, g.grant.Target)) {
 					return nil, fail(503, "quota grant awaiting acknowledgement")
 				}
 			}

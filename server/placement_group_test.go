@@ -120,7 +120,7 @@ func TestSystemMetadataUsesGeneralPlacementGroup(t *testing.T) {
 	if err != nil || system.Describe().Policy.PlacementGroup != systemPlacementGroup.String() {
 		t.Fatal("system policy has no PG reference", err)
 	}
-	stores := system.localVolumes()
+	stores := system.volumesFor(system.storageDescription())
 	if len(stores) != 1 || stores[0] != s.system {
 		t.Fatal("general bucket placement did not resolve the metadata PG")
 	}

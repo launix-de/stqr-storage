@@ -66,18 +66,6 @@ func (b *statisticsBook) allocationGrowth(bucket client.ID, disk volume.ID, now 
 	return meanCounter(c)
 }
 
-// Completed moves are events in the common measurement stream. A ratio of
-// equally weighted duration/count rates gives mean duration per move, including
-// idle decay, without a private moving average in the rebuild worker.
-func (b *statisticsBook) recordMove(elapsed time.Duration) {
-	if elapsed <= 0 {
-		return
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.moveNS.Add(int64(elapsed))
-	b.moveCount.Add(1)
-}
 func (b *statisticsBook) moveHorizon() time.Duration {
 	b.mu.Lock()
 	defer b.mu.Unlock()

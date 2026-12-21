@@ -172,7 +172,7 @@ func checkRecoveryCancelledSourceFence(t *testing.T, interrupt bool) {
 	}
 	h.Close()
 	for i := 0; i < 6; i++ {
-		if err := target.node.scopes.collectAbortedImports(); err != nil {
+		if err := target.node.scopes.collectAbortedImport(nil); err != nil {
 			t.Fatal("cancelled shadow cleanup", err)
 		}
 	}

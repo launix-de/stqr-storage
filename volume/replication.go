@@ -51,6 +51,7 @@ func (r ReplicaRecord) IsAppend() bool   { return r.operation == opAppend }
 const replicaBytes = 256
 
 func replicaKey(id ID) indexKey   { k := requestKey(id); k[0] = 2; return k }
+func cleanupKey(id ID) indexKey   { k := requestKey(id); k[0] = 4; return k }
 func pendingKey(key Key) indexKey { k := objectKey(key); k[0] = 3; return k }
 
 func (v *Volume) loadReplica(id ID) (ReplicaRecord, bool, error) {
@@ -102,6 +103,7 @@ func (v *Volume) replicaAt(ptr uint64) (ReplicaRecord, error) {
 	return r, nil
 }
 func (t *transaction) saveReplica(r *ReplicaRecord) error {
+	t.sb.ReplicaSequence = max(t.sb.ReplicaSequence, r.Binding.Sequence)
 	if r.base == 0 {
 		ptr, err := t.alloc(replicaBytes, true)
 		if err != nil {
@@ -272,15 +274,24 @@ func (h *Handle) RestoreReplicaAbort(record ReplicaRecord, opts Options) error {
 // ScanPendingReplicas preserves key ordering without retaining a metadata lock
 // across callbacks. Concurrent settlement can remove a later record naturally.
 func (h *Handle) ScanPendingReplicas(fn func(ReplicaRecord) error) error {
+	return h.scanReplicaWork(4, fn)
+}
+
+// ScanReplicaWork includes the primary's pending cleanup receipts. Neither
+// index contains terminal APPEND receipts or settled aborts.
+func (h *Handle) ScanReplicaWork(fn func(ReplicaRecord) error) error {
+	return h.scanReplicaWork(5, fn)
+}
+func (h *Handle) scanReplicaWork(end byte, fn func(ReplicaRecord) error) error {
 	if fn == nil {
 		return ErrRange
 	}
-	var after *Key
+	var after *indexKey
 	for {
 		rows, err := withReadResolver(h, func(v *Volume) ([]ReplicaRecord, error) {
-			lower, upper := indexKey{3}, indexKey{4}
+			lower, upper := indexKey{3}, indexKey{end}
 			if after != nil {
-				lower = pendingKey(*after)
+				lower = *after
 			}
 			var out []ReplicaRecord
 			stop := errors.New("pending replica page complete")
@@ -294,7 +305,11 @@ func (h *Handle) ScanPendingReplicas(fn func(ReplicaRecord) error) error {
 				}
 				// An aborted primary retains its pending index as an outbox until
 				// every replica learns the abort. It is valid recovery evidence.
-				if r.State == ReplicaPublished || x.Key != pendingKey(r.Request.Key) {
+				if x.Key[0] == 4 {
+					if r.State != ReplicaPublished || r.IsAppend() || x.Key != cleanupKey(r.Request.ID) {
+						return ErrCorrupt
+					}
+				} else if r.State == ReplicaPublished || x.Key != pendingKey(r.Request.Key) {
 					return ErrCorrupt
 				}
 				out = append(out, r)
@@ -319,7 +334,11 @@ func (h *Handle) ScanPendingReplicas(fn func(ReplicaRecord) error) error {
 				return err
 			}
 		}
-		cursor := rows[len(rows)-1].Request.Key
+		last := rows[len(rows)-1]
+		cursor := pendingKey(last.Request.Key)
+		if last.State == ReplicaPublished {
+			cursor = cleanupKey(last.Request.ID)
+		}
 		after = &cursor
 	}
 }
@@ -360,6 +379,14 @@ func (h *Handle) PublishReplica(id ID, binding ReplicaBinding) (Result, error) {
 
 // PublishReplicaWithOptions supplies transient admission identity at actual commit.
 func (h *Handle) PublishReplicaWithOptions(id ID, binding ReplicaBinding, opts Options) (Result, error) {
+	return h.publishReplica(id, binding, opts, false)
+}
+
+// PublishPrimaryReplica schedules receipt cleanup in the publication transaction.
+func (h *Handle) PublishPrimaryReplica(id ID, binding ReplicaBinding, opts Options) (Result, error) {
+	return h.publishReplica(id, binding, opts, true)
+}
+func (h *Handle) publishReplica(id ID, binding ReplicaBinding, opts Options, primary bool) (Result, error) {
 	return withReplicaMutation(h, id, func(v *Volume) (Result, error) {
 		if err := v.flushDeferred(); err != nil {
 			return Result{}, err
@@ -428,6 +455,11 @@ func (h *Handle) PublishReplicaWithOptions(id ID, binding ReplicaBinding, opts O
 		r.State, r.object, r.receipt = ReplicaPublished, 0, 0
 		if err = t.saveReplica(&r); err != nil {
 			return Result{}, err
+		}
+		if primary && !r.IsAppend() {
+			if err = t.set(&t.sb.ObjectRoot, cleanupKey(id), r.base); err != nil {
+				return Result{}, err
+			}
 		}
 		if err = t.remove(&t.sb.ObjectRoot, pendingKey(r.Request.Key)); err != nil {
 			return Result{}, err

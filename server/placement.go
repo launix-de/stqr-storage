@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"hash/maphash"
+	"maps"
 	"slices"
 	"sort"
 
@@ -17,6 +18,9 @@ const placementLocationBytes = 40
 // Headers and locations share one immutable allocation. Readers retain this
 // image through their operation; publication replaces the image atomically.
 type placementImage struct {
+	// Only routing snapshots carry journal-derived overrides. Catalog images
+	// and their shared COW tables are never modified by move completion.
+	progress                         map[client.ID]*placementImage
 	Membership, Generation, Revision uint64
 	data                             []byte
 	pins                             map[placementNodeKey][]client.ID
@@ -176,6 +180,9 @@ func (p *placementImage) position(bucket client.ID, hash client.ObjectID) int {
 	return i
 }
 func (p *placementImage) lookup(bucket client.ID, hash client.ObjectID) (client.RangeEntry, bool) {
+	if p != nil && p.progress[bucket] != nil {
+		p = p.progress[bucket]
+	}
 	i := p.position(bucket, hash)
 	if i < 0 {
 		return client.RangeEntry{}, false
@@ -184,6 +191,9 @@ func (p *placementImage) lookup(bucket client.ID, hash client.ObjectID) (client.
 	return entry, true
 }
 func (p *placementImage) metricKey(bucket client.ID, hash client.ObjectID) (rangeMetricKey, bool) {
+	if p != nil && p.progress[bucket] != nil {
+		p = p.progress[bucket]
+	}
 	i := p.position(bucket, hash)
 	if i < 0 {
 		return rangeMetricKey{}, false
@@ -197,6 +207,9 @@ func (p *placementImage) metricKey(bucket client.ID, hash client.ObjectID) (rang
 	return key, true
 }
 func (p *placementImage) bucketEntries(bucket client.ID) []client.RangeEntry {
+	if p != nil && p.progress[bucket] != nil {
+		p = p.progress[bucket]
+	}
 	if p == nil {
 		return nil
 	}
@@ -206,4 +219,46 @@ func (p *placementImage) bucketEntries(bucket client.ID) []client.RangeEntry {
 		out = append(out, p.entry(i))
 	}
 	return out
+}
+
+func (base *placementImage) withProgress(view *systemView, changes map[client.ID][]client.RangeEntry) (*placementImage, error) {
+	if len(changes) == 0 {
+		return base, nil
+	}
+	out := *base
+	out.progress = maps.Clone(base.progress)
+	if out.progress == nil {
+		out.progress = make(map[client.ID]*placementImage)
+	}
+	out.pins = maps.Clone(base.pins)
+	out.primaries = maps.Clone(base.primaries)
+	out.counters = maps.Clone(base.counters)
+	for _, patch := range view.patches {
+		id := patch.Bucket
+		rows, ok := changes[id]
+		if !ok {
+			continue
+		}
+		patch.Entries = rows
+		delta, err := buildPlacement([]client.MapPatch{patch})
+		if err != nil {
+			return nil, err
+		}
+		for _, old := range base.bucketEntries(id) {
+			if old.State == 0 && len(old.Locations) > 1 {
+				out.primaries[old.Locations[0].Node]--
+			}
+			for _, loc := range old.Locations {
+				delete(out.pins, placementNodeKey{id, loc.Node})
+			}
+		}
+		maps.Copy(out.pins, delta.pins)
+		for node, n := range delta.primaries {
+			out.primaries[node] += n
+		}
+		out.counters[id] = delta.counters[id]
+		out.progress[id] = delta
+	}
+	out.prepareReplicationStatus(view)
+	return &out, nil
 }

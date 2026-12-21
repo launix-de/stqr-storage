@@ -90,29 +90,6 @@ func (g *capacityGoal) observe(v rangeDestination, poolCapacity, poolFree, forec
 	return g.target - v.free
 }
 
-func (r *rangeManager) capacityNeed(v rangeDestination, destinations []rangeDestination, policies ...BucketPolicy) uint64 {
-	var total, free uint64
-	for _, d := range destinations {
-		if d.volume.Class == v.volume.Class {
-			total = addCapacity(total, d.capacity)
-			free = addCapacity(free, min(d.free, d.capacity))
-		}
-	}
-	forecast := r.capacityForecast(v, time.Now())
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.capacityGoals == nil {
-		r.capacityGoals = make(map[capacityGoalKey]*capacityGoal)
-	}
-	key := capacityGoalKey{capacityGoalScope(policies), volume.ID(v.volume.ID)}
-	g := r.capacityGoals[key]
-	if g == nil {
-		g = &capacityGoal{}
-		r.capacityGoals[key] = g
-	}
-	return g.observe(v, total, free, forecast)
-}
-
 // Evaluate a whole candidate pool once, rather than summing the same pool for
 // every range/replica. The resulting thresholds are advisory placement input.
 func (r *rangeManager) capacityNeeds(destinations []rangeDestination, policies ...BucketPolicy) map[client.ID]uint64 {

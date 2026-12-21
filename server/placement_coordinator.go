@@ -35,7 +35,7 @@ func (r *rangeManager) placementMembers(d BucketDescription) ([]client.ID, error
 // buckets without a CUR row, RAM incarnations and failed owners. Gather compact
 // counters from owners. Split pressured prefixes here from maintained range
 // statistics. Never delegate a choice of prefix, node or disk to the requester.
-// Missing telemetry or an unreachable owner is unknown. planExcludedRanges must
+// Missing telemetry or an unreachable owner is unknown. solveRecoveryPlacement must
 // establish survivor proofs, preserve explicit loss and respect exclusion fences
 // before using the same solver for replacements.
 //
@@ -47,7 +47,6 @@ func (r *rangeManager) placementMembers(d BucketDescription) ([]client.ID, error
 // Queue new reasons during the transition. Do not replace an in-flight owner pair.
 // Complete policy, group, drain and deletion receipts from committed progress.
 // Restart must recover the same pair and resume outstanding receipts and grants.
-// Implement recoverLegacyClaims for unfinished old rounds before admitting writes.
 // Keep legacy hashes and wire IDs stable. Never silently ignore an old fence.
 
 // TODO(placement): In preparePublishedGenerationLocked install the coordinator's

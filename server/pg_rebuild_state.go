@@ -155,22 +155,7 @@ func pgMembersFrom(d BucketDescription, view *systemView, groups *placementGroup
 	}
 	return members, mask.Version, nil
 }
-func (s *Server) pgForPlan(p rangePlan) (client.ID, []client.ID, uint64, error) {
-	b, err := s.Bucket(volume.ID(p.Before.Bucket))
-	if err != nil {
-		return client.ID{}, nil, 0, err
-	}
-	d := b.Describe()
-	if d.Policy.PlacementGroup == "" {
-		return client.ID{}, nil, 0, nil
-	}
-	group, err := bucketID(d.Policy.PlacementGroup)
-	if err != nil || group == systemPlacementGroup {
-		return client.ID{}, nil, 0, errControlConflict
-	}
-	members, mask, err := s.pgMembers(d)
-	return client.ID(group), members, mask, err
-}
+
 func samePGRound(a, b pgRebuildRound) bool {
 	return a.Group == b.Group && a.ID == b.ID && a.Parent == b.Parent && a.Generation == b.Generation && a.Membership == b.Membership && a.Mask == b.Mask && bytes.Equal(a.Plan, b.Plan) && equalIDs(a.Members, b.Members)
 }

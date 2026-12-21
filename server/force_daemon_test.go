@@ -19,13 +19,14 @@ import (
 func TestDaemonExplicitExclusionMarksLostAndPurgesStaleCopies(t *testing.T) {
 	source, target := startAutomaticDaemonPair(t, false)
 	local := addTestVolume(t, source.node, "data", "hdd", 4<<20)
-	remote := addTestVolume(t, target.node, "data", "hdd", 4<<20)
+
 	draft := newTestBucket(t, "force-loss")
 	draft.description.Policy.Limits.Unlimited = false
 	draft.description.Policy.Limits.Absolute = 2 << 20
 	if _, status, _ := adminBucketMessage(t, source.node, client.BucketCreate, bucketPolicyBody(t, draft)); status != 201 {
 		t.Fatal(status)
 	}
+	remote := addTestVolume(t, target.node, "data", "hdd", 4<<20)
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
 	admin := source.node.cfg.Auth.BootstrapAdmin
@@ -55,6 +56,7 @@ func TestDaemonExplicitExclusionMarksLostAndPurgesStaleCopies(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	splitNext(t, plan, source, target)
 	if err := source.node.scopes.move(ctx, plan); err != nil {
 		t.Fatal(err)
 	}

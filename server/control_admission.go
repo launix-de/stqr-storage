@@ -26,7 +26,7 @@ type controlAdmission struct {
 // encoded tag still retains two Go string headers. No count-based admission
 // ceiling is introduced; the shared node byte budget is the bound.
 func controlClaimMemory(c controlClaim) uint64 {
-	n := uint64(unsafe.Sizeof(controlAdmission{})) + uint64(len(c.Required)+len(c.Placement)+len(c.FrozenBuckets)+len(c.Base.Membership.Excluded))*16
+	n := uint64(unsafe.Sizeof(controlAdmission{})) + uint64(len(c.Required)+len(c.Placement)+len(c.Base.Membership.Excluded))*16
 	n += uint64(len(c.Base.Membership.Members)) * uint64(unsafe.Sizeof(client.Member{}))
 	for _, m := range c.Base.Membership.Members {
 		n += uint64(len(m.Addresses))*uint64(unsafe.Sizeof("")) + uint64(len(m.Tags))*uint64(unsafe.Sizeof(client.MemberTag{}))
@@ -164,9 +164,6 @@ func (s *Server) controlAdmissionStripes(claim controlClaim) (stripelock.Set, []
 
 // Caller serializes control planners with opMu, never normal data work.
 func (r *controlRuntime) reserveAdmission(claim controlClaim, wire []byte) error {
-	if len(claim.FrozenBuckets) != 0 {
-		return errControlConflict
-	}
 	s := r.server
 	f := r.admission.Load()
 	fresh := f == nil

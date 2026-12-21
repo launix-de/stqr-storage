@@ -93,7 +93,7 @@ func TestAdminDraftBucketDeletionCannotTouchData(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := b.Describe()
-	data := b.localVolumes()[0]
+	data := b.volumesFor(b.storageDescription())[0]
 	generation := data.Stats().Generation
 	e := client.Encoder{}
 	e.ID(client.ID(b.ID()))

@@ -89,7 +89,7 @@ func (r *replicaManager) finishDecidedLocally(ctx context.Context, store *volume
 		}
 		defer func() { s.finishPhysicalQuotaTicket(ticket, err) }()
 		s.noteBucketUsagePublication(record.Request.Key.Bucket)
-		result, err := h.PublishReplicaWithOptions(record.Request.ID, record.Binding, volume.Options{AdmissionTag: ticket.tag})
+		result, err := h.PublishPrimaryReplica(record.Request.ID, record.Binding, volume.Options{AdmissionTag: ticket.tag})
 		if err != nil {
 			return err
 		}

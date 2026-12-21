@@ -61,8 +61,15 @@ func TestDaemonReplicationAllOfflineRetryAndRestart(t *testing.T) {
 	if !ok || len(entry.Locations) != 2 {
 		t.Fatalf("replica placement: %+v", entry)
 	}
-	other, _ := createProtocolBucket(t, source.node, "independent")
-	actor := userPrincipal(t, source.node)
+	admin := source.node
+	if entry.Locations[0].Node != source.node.scopes.node {
+		source, target = target, source
+		b, _ = source.node.Bucket(b.ID())
+	}
+	local := auditSplitPG(t, admin, "local-independent", []*daemonTestNode{source})
+	other := replicaTestBucket(t, admin, local, "independent")
+	other, _ = source.node.Bucket(other.ID())
+	actor := userPrincipal(t, admin)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	id := volume.ObjectID{4}
@@ -108,8 +115,8 @@ func TestDaemonReplicationAllOfflineRetryAndRestart(t *testing.T) {
 		{NodeID: source.node.scopes.node.String(), Mode: VolumesAll},
 		{NodeID: target.node.scopes.node.String(), Mode: VolumesAll},
 	}}
-	centralPGRequest(t, source.node, group, 1, mask)
-	awaitPGVersion(t, source.node, group, 2)
+	centralPGRequest(t, admin, group, 1, mask)
+	awaitPGVersion(t, source.node, group, 2, target.node)
 	if _, info, err := follower.Get(ctx, actor, id); err != nil || info.Length != 3 {
 		t.Fatalf("replica policy update %+v %v", info, err)
 	}
@@ -242,7 +249,7 @@ func TestDaemonReplicaAddPreservesPrimaryDataAndOriginalReceipts(t *testing.T) {
 	if err != nil || string(data) != "existing!" {
 		t.Fatalf("active replica %q %v", data, err)
 	}
-	awaitPGVersion(t, source.node, group, 2)
+	awaitPGVersion(t, source.node, group, 2, target.node)
 	if _, info, e := follower.Get(ctx, actor, id); e != nil {
 		t.Fatalf("combined replica/policy transition %+v %v", info, e)
 	}

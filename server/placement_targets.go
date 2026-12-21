@@ -585,17 +585,6 @@ func publishedStep(target placementTarget, before client.MapPatch) (rangePlan, b
 	for _, loc := range target.locations {
 		wantedNodes[loc.Node] = true
 	}
-	if !wantedNodes[entry.Locations[0].Node] {
-		for i := 1; i < len(entry.Locations); i++ {
-			if !wantedNodes[entry.Locations[i].Node] {
-				continue
-			}
-			next := append([]client.Location(nil), entry.Locations...)
-			next[0], next[i] = next[i], next[0]
-			next[0].Role, next[i].Role = 0, 1
-			return makePlan(next[0], next, false, false, true, false)
-		}
-	}
 	for _, wanted := range target.locations {
 		found := -1
 		for i, loc := range entry.Locations {

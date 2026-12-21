@@ -726,10 +726,7 @@ func TestUserQuotaUnrelatedMetadataPreservesColdAllocationWithoutCheckpoint(t *t
 	if s.userQuotaImageNeedsCheckpoint(view, accountImage, descriptions) {
 		t.Fatal("cold RAM scalar expanded unrelated metadata into a checkpoint")
 	}
-	// A recovered older claim may include unrelated finite user domains.
-	// With no changed authority/allocation input, even that freeze must preserve
-	// the prior epoch and every node's grant/range watermark without a peer RPC.
-	claim := controlClaim{FrozenBuckets: []client.ID{domain}, Required: membershipIDs(view.manifest.Membership)}
+	claim := controlClaim{Required: membershipIDs(view.manifest.Membership)}
 	got, err := s.controller.plannedQuotaAllocations(context.Background(), claim, bundle)
 	if err != nil {
 		t.Fatal("unchanged cold allocation requested checkpoint RPC", err)

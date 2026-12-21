@@ -342,6 +342,20 @@ func (v *Volume) forgetRequestsLocked(ids []ID) error {
 			continue
 		}
 		if hasReplica {
+			if r.State == ReplicaPublished && !r.IsAppend() {
+				ptr, err := v.lookup(cleanupKey(id))
+				if err != nil {
+					return err
+				}
+				if ptr != 0 {
+					if ptr != r.base {
+						return ErrCorrupt
+					}
+					if err = t.remove(&t.sb.ObjectRoot, cleanupKey(id)); err != nil {
+						return err
+					}
+				}
+			}
 			t.release(r.base, replicaBytes, true)
 			if e = t.remove(&t.sb.ObjectRoot, replicaKey(id)); e != nil {
 				return e

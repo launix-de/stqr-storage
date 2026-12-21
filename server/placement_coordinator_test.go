@@ -36,7 +36,7 @@ func TestPlacementCOWCombinedDemand(t *testing.T) {
 	}
 }
 
-func TestPlacementCoordinatorRemoteOwner(t *testing.T) {
+func TestImmutablePlacementProgress(t *testing.T) {
 	a, b := startAutomaticDaemonPair(t, false)
 	s, p := a.node, b.node
 	if s.scopes.node.String() > p.scopes.node.String() {
@@ -73,6 +73,8 @@ func TestPlacementCoordinatorRemoteOwner(t *testing.T) {
 	if local, ok := s.currentSystem.Load().next.lookup(client.ID(bucket.ID()), client.ObjectID{}); !ok || !sameRangeAuthority(local, next) {
 		t.Fatal("different NEXT on participants", local, next)
 	}
+	cur := p.currentSystem.Load().placement
+	nextImage := p.currentSystem.Load().next
 	if err := p.scopes.advanceGroup(p.scopes.pgCatalog.Load(), group.String()); err != nil && err != errControlConflict {
 		t.Fatal(err)
 	}
@@ -85,12 +87,34 @@ func TestPlacementCoordinatorRemoteOwner(t *testing.T) {
 	if !ok || after.Entries[0].Locations[0].Node != s.scopes.node {
 		t.Fatal("peer failed to execute NEXT", after)
 	}
-	// Only p was eligible when the policy change was admitted. Even after
-	// CUR moves to s, restarting a participant must not re-elect s.
+	id := client.ID(bucket.ID())
+	if p.currentSystem.Load().placement != cur || p.currentSystem.Load().next != nextImage || p.placement.Load().progress[id] == nil {
+		t.Fatal("move must affect routing progress only")
+	}
+	if old, _ := cur.lookup(id, client.ObjectID{}); old.Locations[0].Node != p.scopes.node {
+		t.Fatal("CUR changed during handoff")
+	}
+	// A catalog checkpoint unrelated to this group cannot advance CUR.
+	p.controller.mu.Lock()
+	_, _, err := p.controller.change(p.ctx, nil, nil)
+	p.controller.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkpoint := p.currentSystem.Load()
+	current, ok := checkpoint.placement.lookup(id, client.ObjectID{})
+	target, planned := checkpoint.next.lookup(id, client.ObjectID{})
+	if !ok || !planned || current.Locations[0].Node != p.scopes.node || !sameRangeAuthority(target, next) {
+		t.Fatal("checkpoint promoted or discarded pending placement", current, target)
+	}
+	// A participant restart must preserve both the coordinator and the routing cut.
 	if got := s.currentSystem.Load().manifest.Coordinators[group.String()]; got != p.scopes.node {
 		t.Fatal("lost coordinator", got)
 	}
 	restarted := restartDaemonTestNode(t, b)
+	if row, ok := restarted.node.routingPatch(volume.ID(id), volume.ObjectID{}); !ok || row.Entries[0].Locations[0].Node != s.scopes.node {
+		t.Fatal("lost move on restart", row)
+	}
 	if got := restarted.node.currentSystem.Load().manifest.Coordinators[group.String()]; got != p.scopes.node {
 		t.Fatal("coordinator changed on restart", got)
 	}

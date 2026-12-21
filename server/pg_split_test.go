@@ -499,6 +499,20 @@ func TestPGWorkerDoesNotWaitForUnrelatedPG(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	liveBefore, _ := source.node.routingPatch(live.ID(), volume.ObjectID{1})
+	healthy, err := planRangeMove(liveBefore, liveBefore.Entries[0], nodes[2].node.scopes.node, dataVolume(nodes[2]), uint8(volume.HDD), 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	image, err := buildPlacement([]client.MapPatch{pending.After, healthy.After})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, node := range nodes {
+		v := *node.node.currentSystem.Load()
+		v.next = image
+		node.node.currentSystem.Store(&v)
+	}
 	if err = source.node.scopes.reserve(pending); err != nil {
 		t.Fatal(err)
 	}
@@ -531,7 +545,20 @@ func TestPGWorkerDoesNotWaitForUnrelatedPG(t *testing.T) {
 	source.node.scopes.start()
 	auditSplitWait(t, func() bool {
 		patch, _ := source.node.routingPatch(live.ID(), volume.ObjectID{1})
-		return patch.Entries[0].Locations[0].Node == nodes[2].node.control.ledger.node && source.node.scopes.pgInfo(good.String()).Generation == "1"
+		if patch.Entries[0].Locations[0].Node != healthy.Target {
+			return false
+		}
+		// A handoff is complete only with the durable source receipt. The
+		// catalog generation cannot advance across the global partition.
+		r := source.node.scopes
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		for _, txn := range r.txns {
+			if txn.plan.Before.Bucket == healthy.Before.Bucket && txn.plan.Target == healthy.Target && txn.sourceDone.RecordSequence != 0 && txn.decision != nil {
+				return true
+			}
+		}
+		return false
 	})
 	source.node.scopes.mu.Lock()
 	stillWaiting := source.node.scopes.active(source.node.scopes.txns[pending.id()])

@@ -129,6 +129,7 @@ func (c *clusterController) attachNext(b *systemBundle, patches []client.MapPatc
 }
 
 type generationIntentKey struct{}
+type completedGroupKey struct{}
 
 func (r *rangeManager) validatePublishedMove(p rangePlan) error {
 	if err := p.validate(); err != nil {
@@ -359,6 +360,7 @@ func (r *rangeManager) advanceGroup(c *pgRebuildCatalog, group string) error {
 		}
 		ctx = context.WithValue(ctx, generationIntentKey{}, &generationIntent{view, cur, targets})
 	} else {
+		ctx = context.WithValue(ctx, completedGroupKey{}, group)
 		for _, d := range ds {
 			id := client.ID(newVolumeID(d.ID))
 			for _, row := range view.next.bucketEntries(id) {

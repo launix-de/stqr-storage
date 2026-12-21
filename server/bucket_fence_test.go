@@ -7,36 +7,6 @@ import (
 	"testing"
 )
 
-func TestLegacyClaimRequiresRecoveryBeforeAdmission(t *testing.T) {
-	f := newControlLedgerFixture(t, 1, controlTestBase())
-	c := controlJoinProposal().Claim
-	c.FrozenBuckets = []client.ID{{9}}
-	wire, err := marshalControlClaim(c)
-	if err != errControlConflict {
-		t.Fatal("legacy claim encoded", err)
-	}
-	r := &controlRuntime{ledger: f.ledger}
-	if err = r.reserveAdmission(c, wire); err != errControlConflict {
-		t.Fatal("new freeze accepted", err)
-	}
-	if err = f.ledger.reserve(c); err != nil {
-		t.Fatal(err)
-	}
-	f.restart(t)
-	r.ledger = f.ledger
-	if err = r.recoverLegacyClaims(); err != errControlConflict {
-		t.Fatal("ignored unresolved reservation", err)
-	}
-	if _, err = f.ledger.abortClaim(c); err != nil {
-		t.Fatal(err)
-	}
-	f.restart(t)
-	r.ledger = f.ledger
-	if err = r.recoverLegacyClaims(); err != nil {
-		t.Fatal("aborted claim revived", err)
-	}
-}
-
 func TestControlPlacementClaimKeepsWritesLiveAfterReplay(t *testing.T) {
 	f := newControlLedgerFixture(t, 1, controlTestBase())
 	id := client.ID{9}

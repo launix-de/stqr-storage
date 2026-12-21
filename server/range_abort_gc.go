@@ -3,16 +3,10 @@ package server
 
 import (
 	"context"
+
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
 )
-
-// A cancelled offer may have staged data from an interrupted bulk copy. Reclaim
-// at most one bounded page per tick. New active handoffs and authoritative local
-// versions/receipts always take precedence over collecting abandoned copies.
-func (r *rangeManager) collectAbortedImports() error {
-	return r.collectAbortedImport(nil)
-}
 
 // A supplied transaction ID makes abort completion help only that exact plan.
 // Each call retains the existing bounded, resumable cleanup page.

@@ -19,33 +19,51 @@ type forceReplicaPage struct {
 	Records []volume.ReplicaRecord
 }
 
-// Exclusion changes membership, not the identity of surviving data. Keep the
-// committed copies and let the ordinary placement reconciler fill the deficit.
-func replicaSurvivors(before client.RangeEntry, x *controlExclusion) (client.RangeEntry, bool) {
+// Participants attest only their existing copies. They never elect a primary.
+func survivingCopies(before client.RangeEntry, x *controlExclusion) []client.Location {
 	if x == nil || before.State != 0 || before.Runtime != (client.ID{}) || len(before.Locations) < 2 || before.OwnerEpoch == ^uint64(0) {
-		return before, false
+		return nil
 	}
-	next := before
-	next.Locations = nil
+	var copies []client.Location
 	for _, loc := range before.Locations {
-		if !hasControlNode(x.Nodes, loc.Node) {
-			next.Locations = append(next.Locations, loc)
+		if loc.Role <= 1 && !hasControlNode(x.Nodes, loc.Node) {
+			copies = append(copies, loc)
 		}
 	}
-	if len(next.Locations) == 0 || len(next.Locations) == len(before.Locations) {
-		return before, false
+	if len(copies) == len(before.Locations) {
+		return nil
 	}
-	next.OwnerEpoch++
-	for i := range next.Locations {
-		next.Locations[i].Role = 1
-	}
-	next.Locations[0].Role = 0
-	return next, true
+	return copies
 }
 
 func replicaExclusionReplacement(x *controlExclusion, before, after client.RangeEntry) bool {
-	next, changed := replicaSurvivors(before, x)
-	return changed && reflect.DeepEqual(next, after)
+	copies := survivingCopies(before, x)
+	if len(copies) == 0 || len(copies) != len(after.Locations) {
+		return false
+	}
+	for i, loc := range after.Locations {
+		if loc.Role != uint8(min(i, 1)) {
+			return false
+		}
+		found := -1
+		for j, old := range copies {
+			if old.Role == 0 && i != 0 {
+				continue
+			}
+			old.Role = loc.Role
+			if old == loc {
+				found = j
+				break
+			}
+		}
+		if found < 0 {
+			return false
+		}
+		copies = append(copies[:found], copies[found+1:]...)
+	}
+	before.OwnerEpoch++
+	before.Locations = after.Locations
+	return reflect.DeepEqual(before, after)
 }
 
 // Called under the surviving ALL-members' durable exclusion reservation. Never
@@ -77,12 +95,12 @@ func (s *Server) forceReplicaState(body []byte, actor client.ID) ([]byte, error)
 	if !known || !reflect.DeepEqual(entry, before.Entries[0]) {
 		return nil, errControlConflict
 	}
-	next, changed := replicaSurvivors(entry, claim.Exclusion)
-	if !changed {
+	copies := survivingCopies(entry, claim.Exclusion)
+	if len(copies) == 0 {
 		return nil, errControlConflict
 	}
 	var store *volume.Volume
-	for _, loc := range next.Locations {
+	for _, loc := range copies {
 		if loc.Node == s.control.ledger.node {
 			s.mu.RLock()
 			managed := s.volumes[loc.Volume.String()]
@@ -195,7 +213,7 @@ func (s *Server) forceReplicaState(body []byte, actor client.ID) ([]byte, error)
 	return sum.Sum(nil), nil
 }
 
-func (c *clusterController) checkReplicaSurvivors(ctx context.Context, claim controlClaim, before client.MapPatch, next client.RangeEntry) error {
+func (c *clusterController) checkReplicaSurvivors(ctx context.Context, claim controlClaim, before client.MapPatch, copies []client.Location) error {
 	wire, err := marshalControlClaim(claim)
 	if err != nil {
 		return err
@@ -225,7 +243,7 @@ func (c *clusterController) checkReplicaSurvivors(ctx context.Context, claim con
 	// Use the retained prepare/decision/publication records, never a payload
 	// version or a timeout. A COMMIT on any survivor is irreversible. With all
 	// survivors frozen, a prepare without any decision can safely be aborted.
-	for _, loc := range next.Locations {
+	for _, loc := range copies {
 		var cursor volume.ID
 		for {
 			raw, err := query(loc, 1, cursor, false, 0)
@@ -241,7 +259,7 @@ func (c *clusterController) checkReplicaSurvivors(ctx context.Context, claim con
 					continue
 				}
 				commit, status := false, uint16(409)
-				for _, peer := range next.Locations {
+				for _, peer := range copies {
 					raw, err := query(peer, 2, candidate.Request.ID, false, 0)
 					if err != nil {
 						return err
@@ -260,7 +278,7 @@ func (c *clusterController) checkReplicaSurvivors(ctx context.Context, claim con
 						}
 					}
 				}
-				for _, peer := range next.Locations {
+				for _, peer := range copies {
 					if _, err := query(peer, 3, candidate.Request.ID, commit, status); err != nil {
 						return err
 					}
@@ -276,7 +294,7 @@ func (c *clusterController) checkReplicaSurvivors(ctx context.Context, claim con
 		}
 	}
 	var digest []byte
-	for _, loc := range next.Locations {
+	for _, loc := range copies {
 		got, err := query(loc, 0, volume.ID{}, false, 0)
 		if err != nil {
 			return err

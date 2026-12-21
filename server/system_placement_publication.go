@@ -3,10 +3,11 @@ package server
 
 import (
 	"context"
-	"github.com/launix-de/stqr-storage/client"
 	"reflect"
 	"slices"
 	"time"
+
+	"github.com/launix-de/stqr-storage/client"
 )
 
 // System installation prepares journal retirement outside identity stripes.
@@ -109,7 +110,7 @@ func (r *rangeManager) preparePublishedGenerationLocked(view *systemView) (*rang
 			}
 		}
 	}
-	return &rangePlacementPublication{before: before, image: view.placement}, nil
+	return r.preparePlacementLocked(view)
 }
 
 // A decision may cover several keys. Publish an updated range table only
@@ -154,20 +155,11 @@ func (r *rangeManager) publishGenerationProgressLocked() error {
 	if len(batch.applied) == 0 {
 		return nil
 	}
-	patches := slices.Clone(view.patches)
-	for i, p := range patches {
-		rows := byBucket[p.Bucket]
-		if rows == nil {
-			rows = before.bucketEntries(p.Bucket)
-		}
-		patches[i].Entries = rows
-	}
 	var err error
-	batch.image, err = buildPlacement(patches)
+	batch.image, err = before.withProgress(view, byBucket)
 	if err != nil {
 		return err
 	}
-	batch.image.prepareReplicationStatus(view)
 	r.publishPlacementLocked(batch)
 	return nil
 }

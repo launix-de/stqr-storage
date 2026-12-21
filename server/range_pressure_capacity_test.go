@@ -128,7 +128,7 @@ func TestPressureNewObjectBoundsForegroundHandoff(t *testing.T) {
 		t.Fatal("execute pressure split", err)
 	}
 	coord := source.node
-	if target.node.scopes.node.String() < coord.scopes.node.String() {
+	if coord.currentSystem.Load().manifest.Coordinators[b.Describe().Policy.PlacementGroup] == target.node.scopes.node {
 		coord = target.node
 	}
 	catalog, _, _, err := coord.scopes.preparePGCatalog(time.Now())
