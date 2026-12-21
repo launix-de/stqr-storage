@@ -451,31 +451,6 @@ func TestDaemonPhysicalQuotaParallelOwners(t *testing.T) {
 	}
 }
 
-func TestQuotaFlowOverlappingMasksAndFullUint64(t *testing.T) {
-	// Flexible bucket must release its first choice for a restricted bucket.
-	g := newQuotaFlow(6)
-	g.add(0, 1, 10)
-	g.add(0, 2, 10)
-	g.add(1, 3, ^uint64(0))
-	g.add(1, 4, ^uint64(0))
-	g.add(2, 3, ^uint64(0))
-	g.add(3, 5, 10)
-	g.add(4, 5, 10)
-	g.run(0, 5)
-	for _, e := range g.edges[0] {
-		if e.cap != 0 {
-			t.Fatal("feasible masked allocation rejected")
-		}
-	}
-	large := newQuotaFlow(3)
-	large.add(0, 1, ^uint64(0))
-	large.add(1, 2, ^uint64(0))
-	large.run(0, 2)
-	if large.edges[0][0].cap != 0 {
-		t.Fatal("uint64 capacity truncated")
-	}
-}
-
 func TestDaemonGuaranteesRespectStorageClasses(t *testing.T) {
 	for _, tc := range []struct {
 		name, physical, strategy string
@@ -676,7 +651,7 @@ func TestDaemonPhysicalQuotaLocalVolumeHandoffDoesNotChargeShadows(t *testing.T)
 	if err = r.reserve(plan); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err = r.sendSnapshot(ctx, plan, false); err != nil {
+	if err = r.stageTestPage(ctx, plan); err != nil {
 		t.Fatal("local bulk copy", err)
 	}
 	used, err := b.physicalUsage()
@@ -856,7 +831,7 @@ func TestControlPlacementLeavesUnrelatedQuotaLive(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, _, err := s.controller.changeScoped(ctx, nil, func() (*adminDraft, error) {
-		if s.bucketFrozen(b.ID()) || s.quotaControlBusy(client.ID(b.ID())) {
+		if s.controlBusy(client.ID(b.ID()), s.controlClaimWrites) || s.quotaControlBusy(client.ID(b.ID())) {
 			return nil, errors.New("unrelated placement stopped physical quota writes")
 		}
 		_, err := b.Put(ctx, actor, volume.ObjectID{1}, []byte("live"), parallelOpts())

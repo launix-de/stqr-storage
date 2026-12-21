@@ -269,3 +269,17 @@ func TestNewBucketNeedsDistinctEligibleOwners(t *testing.T) {
 		t.Fatal(only)
 	}
 }
+
+func TestPlacementSolverOverlappingGuarantees(t *testing.T) {
+	a, b, x, y := client.ID{1}, client.ID{2}, client.ID{3}, client.ID{4}
+	for _, n := range []uint64{10, ^uint64(0)} {
+		edges := []quotaPhysicalReservation{{Bucket: a, Volume: x}, {Bucket: a, Volume: y}, {Bucket: b, Volume: x}}
+		if !allocateBacking(edges, map[client.ID]uint64{a: n, b: n}, map[client.ID]uint64{x: n, y: n}) || edges[0].Backing != 0 || edges[1].Backing != n || edges[2].Backing != n {
+			t.Fatal("overlap", edges)
+		}
+		edges[0].Backing = 1
+		if allocateBacking(edges, map[client.ID]uint64{a: n - 1, b: n}, map[client.ID]uint64{x: n - 1, y: n}) {
+			t.Fatal("existing bytes lent to another bucket")
+		}
+	}
+}

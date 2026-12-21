@@ -206,7 +206,7 @@ func validatePhysicalReservations(view *systemView) error {
 			return volume.ErrCorrupt
 		}
 		prior := totals[r.Bucket]
-		totals[r.Bucket] = addCapacity(prior, r.Backing)
+		totals[r.Bucket] = prior + r.Backing
 		if totals[r.Bucket] < prior {
 			return volume.ErrCorrupt
 		}
@@ -333,6 +333,9 @@ func (s *Server) plannedQuotaShares(ctx context.Context, view *systemView, id vo
 func (c *clusterController) plannedReservations(ctx context.Context, claim controlClaim, m client.Membership, descriptions []BucketDescription, source *Server) ([]quotaPhysicalReservation, error) {
 	var disks []quotaPhysicalSnapshot
 	var out []quotaPhysicalReservation
+	free := map[client.ID]uint64{}
+	needs := map[client.ID]uint64{}
+
 	for _, d := range descriptions {
 		policy := quotaPolicy(d)
 		left := guaranteedPhysical(policy)
@@ -358,36 +361,24 @@ func (c *clusterController) plannedReservations(ctx context.Context, claim contr
 		}
 		id := newVolumeID(d.ID)
 		groups := source.placementGroups.Load()
-		start := len(out)
 		for _, snap := range disks {
 			for i := range snap.Volumes {
 				disk := &snap.Volumes[i]
 				if !disk.Active || !bucketClass(policy).Allows(disk.Class) || !groups.allowsVersion(policy.PlacementGroup, policy.PlacementMaskVersion, snap.Node.String(), disk.ID.String()) {
 					continue
 				}
+				free[disk.ID] = disk.Free
 				n := min(left, storagePhysical(disk.Usage, id))
 				out = append(out, quotaPhysicalReservation{client.ID(id), snap.Node, disk.ID, n})
 				left -= n
 			}
 		}
-		byDisk := map[client.ID]*quotaPhysicalVolume{}
-		for _, snap := range disks {
-			for j := range snap.Volumes {
-				byDisk[snap.Volumes[j].ID] = &snap.Volumes[j]
-			}
-		}
-		for i := start; i < len(out) && left > 0; i++ {
-			disk := byDisk[out[i].Volume]
-			n := min(left, disk.Free)
-			disk.Free -= n
-			left -= n
-			out[i].Backing += n
-		}
-		if left > 0 {
-			return nil, volume.ErrFull
-		}
-		out = slices.DeleteFunc(out, func(r quotaPhysicalReservation) bool { return r.Backing == 0 })
+		needs[client.ID(id)] = left
 	}
+	if !allocateBacking(out, needs, free) {
+		return nil, volume.ErrFull
+	}
+	out = slices.DeleteFunc(out, func(r quotaPhysicalReservation) bool { return r.Backing == 0 })
 	sortPhysicalReservations(out)
 	return out, nil
 }

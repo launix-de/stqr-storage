@@ -381,3 +381,62 @@ func subtractCapacity(a, b uint64) uint64 {
 	}
 	return a - b
 }
+
+// Allocate divisible guarantees across eligible volumes. Existing usage
+// already backs part of each guarantee and is immovable. Only unspent space
+// may be reassigned along an alternating path through overlapping masks.
+func allocateBacking(edges []quotaPhysicalReservation, needs, free map[client.ID]uint64) bool {
+	byBucket, byDisk := map[client.ID][]int{}, map[client.ID][]int{}
+	for i, e := range edges {
+		byBucket[e.Bucket] = append(byBucket[e.Bucket], i)
+		byDisk[e.Volume] = append(byDisk[e.Volume], i)
+	}
+	assigned := make([]uint64, len(edges))
+	seen := map[client.ID]bool{}
+	var place func(client.ID, uint64) uint64
+	place = func(b client.ID, want uint64) uint64 {
+		for _, i := range byBucket[b] {
+			disk := edges[i].Volume
+			if seen[disk] {
+				continue
+			}
+			seen[disk] = true
+			n := min(want, free[disk])
+			if n > 0 {
+				free[disk] -= n
+				assigned[i] += n
+				return n
+			}
+			for _, j := range byDisk[disk] {
+				if assigned[j] == 0 || edges[j].Bucket == b {
+					continue
+				}
+				if n = place(edges[j].Bucket, min(want, assigned[j])); n != 0 {
+					assigned[j] -= n
+					assigned[i] += n
+					return n
+				}
+			}
+		}
+		return 0
+	}
+	for _, e := range edges {
+		for needs[e.Bucket] > 0 {
+			clear(seen)
+			n := place(e.Bucket, needs[e.Bucket])
+			if n == 0 {
+				return false
+			}
+			needs[e.Bucket] -= n
+		}
+	}
+	for _, n := range needs {
+		if n != 0 {
+			return false
+		}
+	}
+	for i, n := range assigned {
+		edges[i].Backing += n
+	}
+	return true
+}
