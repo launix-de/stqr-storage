@@ -796,6 +796,9 @@ func (r *rangeManager) observe(p rangePlan, c rangeCommit) error {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	return r.observeLocked(p, c)
+}
+func (r *rangeManager) observeLocked(p rangePlan, c rangeCommit) error {
 	if t := r.txns[c.ID]; t != nil {
 		if t.decision != nil && *t.decision == c {
 			return nil

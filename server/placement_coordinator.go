@@ -24,43 +24,6 @@ func (r *rangeManager) placementMembers(d BucketDescription) ([]client.ID, error
 	return members, err
 }
 
-// TODO(placement): Make solveGroup the sole entry to the solver, including on a
-// standalone node. Feed it desired catalog state and immutable CUR. A policy or
-// constraint change, topology change (including drain or failure), actual space
-// pressure or measured bottleneck sets needRebuild. Coalesce concurrent reasons.
-// resumePublishedGeneration must resume unfinished work from the journal without
-// a fresh solve. Idle nodes wait for events. Retry only outstanding operations.
-//
-// TODO(placement): Build placementShapes from desired ranges, including empty
-// buckets without a CUR row, RAM incarnations and failed owners. Gather compact
-// counters from owners. Split pressured prefixes here from maintained range
-// statistics. Never delegate a choice of prefix, node or disk to the requester.
-// Missing telemetry or an unreachable owner is unknown. solveRecoveryPlacement must
-// establish survivor proofs, preserve explicit loss and respect exclusion fences
-// before using the same solver for replacements.
-//
-// TODO(placement): plannedPatches must publish one validated immutable NEXT for
-// the whole generation. Bind the plan to the catalog revision, membership and CUR
-// generation. Page owner assignments under this identity. A worker waking late
-// must see the same targets. Keep CUR until all required work is durably complete,
-// then atomically promote NEXT and retire CUR after its last user releases it.
-// Queue new reasons during the transition. Do not replace an in-flight owner pair.
-// Complete policy, group, drain and deletion receipts from committed progress.
-// Restart must recover the same pair and resume outstanding receipts and grants.
-// Keep legacy hashes and wire IDs stable. Never silently ignore an old fence.
-
-// TODO(placement): In preparePublishedGenerationLocked install the coordinator's
-// map pair. publishGenerationProgressLocked records completion without rebuilding
-// the whole map per key. runPGWorker dispatches independent ranges under the same
-// generation. handleGenerationProgress verifies the submitting owner's identity,
-// generation, range and completion proof. Route cancellation and finishPG through
-// that same path. Resume RAM handoff only with proof of the correct incarnation.
-// Use plannedReservations for committed floors and plannedQuotaShares for the
-// admin preview. Schedule nextPendingQuotaRetry only for unsettled ledger work.
-// publishCloneIntent must validate inherited usage and establish durability of
-// the source cut before acknowledging the clone. Implement local materialize and
-// preserveExisting using create-if-absent and finite checkpoint dependencies.
-
 // One result per requested catalog and PG. Workers own their cursors, never
 // the shared result. Failed collections may be retried without a new catalog.
 func (r *rangeManager) coordinatedTargets(c *pgRebuildCatalog, group string) (*placementTargetMap, error) {

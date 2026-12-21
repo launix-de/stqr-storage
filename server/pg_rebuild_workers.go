@@ -23,6 +23,23 @@ type pgRebuildCatalog struct {
 	seen      map[client.ID]time.Time
 }
 
+func (r *rangeManager) unfinished(c *pgRebuildCatalog, group string, view *systemView) bool {
+	for _, d := range c.groups[group] {
+		if d.State == BucketDeleting {
+			return true
+		}
+		if view != nil && view.next != nil {
+			if _, ok := view.next.bounds[client.ID(newVolumeID(d.ID))]; ok {
+				return true
+			}
+		}
+	}
+	// A restart can leave an offer to retire or an accepted round to
+	// finish even when the scope no longer has a NEXT map.
+	_, pending := r.interruptedSource(client.ID(newVolumeID(group)))
+	return pending
+}
+
 // Collect catalog/telemetry once per requested pass. PG workers never enumerate the
 // full bucket catalog. There is no global network wait in this dispatcher.
 func (r *rangeManager) startPGWorkers() {
@@ -67,7 +84,11 @@ func (r *rangeManager) startPGWorkers() {
 				case <-s.ctx.Done():
 					return
 				case <-time.After(time.Second):
-					r.requestRebuild()
+					if all {
+						r.allGroups.Store(true)
+					}
+					r.needRebuild.Store(true)
+					r.signalRebuild()
 				}
 				continue
 			}
@@ -103,10 +124,12 @@ func (r *rangeManager) startPGWorkers() {
 				}
 			}
 			for group := range catalog.groups {
-				if _, loaded := r.loads.Load(group); !all && !loaded {
+				worker, exists := r.pgRuntime.workers[group]
+				_, loaded := r.loads.Load(group)
+				solve := all || loaded
+				if !solve && !exists && !r.unfinished(catalog, group, s.currentSystem.Load()) {
 					continue
 				}
-				worker, exists := r.pgRuntime.workers[group]
 				if !exists {
 					worker = pgRebuildWorker{wake: make(chan struct{}, 1), resume: make(chan struct{}, 1), stop: make(chan struct{})}
 					r.pgRuntime.workers[group] = worker
@@ -117,8 +140,12 @@ func (r *rangeManager) startPGWorkers() {
 					}
 					s.mu.Unlock()
 				}
+				signal := worker.resume
+				if solve {
+					signal = worker.wake
+				}
 				select {
-				case worker.wake <- struct{}{}:
+				case signal <- struct{}{}:
 				default:
 				}
 			}

@@ -125,7 +125,7 @@ func TestSharedForecastOptimizerDoesNotDoubleCountRangeGrowth(t *testing.T) {
 	input.Weights = &placementScore{Move: 1, Future: 1}
 	input.Horizon = 30
 	input.Work[0] = placementWorkload{Physical: 100, Growth: 10}
-	input.Held[0] = 100
+	options[0].Held = 100
 	input.BackgroundGrowth = []float64{10, 0}
 	result := improvePlacement(context.Background(), d, v, options, nil, &x, input, placementImproveBudget, 9)
 	if result.Before.Future != 2220 || result.After.Future != 680 {
@@ -143,7 +143,7 @@ func TestSharedForecastOptimizerConservesResidentWork(t *testing.T) {
 	input.Weights = nil
 	input.Horizon = 30
 	input.Work[0] = placementWorkload{Physical: 100, Read: 20, Write: 20, Primary: client.ID{1}}
-	input.Held[0] = 100
+	options[0].Held = 100
 	input.BackgroundRead = []float64{0, 0}
 	input.BackgroundWrite = []float64{0, 0}
 	result := improvePlacement(context.Background(), d, v, options, nil, &x, input, placementImproveBudget, 9)
@@ -216,7 +216,7 @@ func TestSharedForecastOptimizerConservesGrowthAfterRequiredSeedMove(t *testing.
 	input.Horizon = 30
 	input.Weights = &placementScore{Move: 1, Future: 1}
 	input.Work[0] = placementWorkload{Physical: 100, Growth: 10}
-	input.Held[0] = 100
+	options[0].Held = 100
 	input.BackgroundGrowth = []float64{10, 0}
 	result := improvePlacement(context.Background(), d, v, options, nil, &x, input, placementImproveBudget, 9)
 	if result.Before.Future != 680 {
@@ -233,7 +233,7 @@ func TestSharedForecastOptimizerConservesTrafficAfterRequiredSeedMove(t *testing
 	input := improvementInput(d, options)
 	input.Horizon = 30
 	input.Work[0] = placementWorkload{Physical: 100, Read: 20, Write: 20, Primary: client.ID{1}}
-	input.Held[0] = 100
+	options[0].Held = 100
 	// Existing unrelated reads on the destination must survive projection.
 	// Source I/O is smaller than logical range I/O.
 	input.BackgroundRead = []float64{0, 20}

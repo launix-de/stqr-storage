@@ -151,7 +151,7 @@ func objectUploadHeader(m client.Message) bool {
 	}
 	decodeObjectOptions(&d, m.ID)
 	mode := d.U8()
-	return d.Err == nil && (mode == 1)
+	return d.Err == nil && mode == client.StreamBody
 }
 
 // nextPush is the caller-owned compatibility adapter. Daemon consumers use

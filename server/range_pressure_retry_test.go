@@ -73,7 +73,7 @@ func publishedPressure(t *testing.T, source, target *daemonTestNode, b *Bucket, 
 			t.Fatal(err)
 		}
 		scopes.replacePGCatalog(c)
-		if err = scopes.advanceGroup(c, group); err != nil {
+		if err = scopes.advanceGroup(c, group, true); err != nil {
 			t.Fatal(err)
 		}
 	}

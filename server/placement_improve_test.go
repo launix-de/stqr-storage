@@ -15,7 +15,7 @@ import (
 )
 
 func improvementInput(d []placementDemand, o []placementOption) placementImproveInput {
-	return placementImproveInput{Work: make([]placementWorkload, len(d)), Held: make([]uint64, len(o)), Network: make([]uint64, len(o)), Weights: &placementScore{Move: 1}}
+	return placementImproveInput{Work: make([]placementWorkload, len(d)), Network: make([]uint64, len(o)), Weights: &placementScore{Move: 1}}
 }
 func assertImprovementValid(t *testing.T, d []placementDemand, v []placementResource, o []placementOption, q map[client.ID]uint64, x placementSolution) {
 	t.Helper()
@@ -87,7 +87,7 @@ func TestPlacementImproveFutureCapacity(t *testing.T) {
 	in := improvementInput(d, o)
 	in.Weights = &placementScore{Move: 1, Future: 1}
 	in.Work[0].Physical = 100
-	in.Held[0] = 100
+	o[0].Held = 100
 	r := improvePlacement(context.Background(), d, v, o, nil, &x, in, placementImproveBudget, 9)
 	assertImprovementValid(t, d, v, o, nil, x)
 	if x.Assignments[0][0] != 1 || r.After.Future >= r.Before.Future || r.After.Move <= r.Before.Move {
@@ -123,7 +123,7 @@ func TestPlacementImproveUnboundCohort(t *testing.T) {
 		}
 		in := improvementInput(d, o)
 		in.Work[0].Physical = 200
-		in.Held = []uint64{100, 100, 0}
+		o[0].Held, o[1].Held = 100, 100
 		in.Unbound = []bool{true}
 		in.Cohorts = map[int][]placementCohort{2: {{0, 100}, {1, 100}}}
 		in.Weights = &placementScore{Move: 1, Future: 1}

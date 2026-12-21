@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"math"
 	"math/bits"
+	"slices"
 	"sort"
 
 	"github.com/launix-de/stqr-storage/client"
@@ -24,14 +25,14 @@ type placementResource struct {
 	Reserved       map[client.ID]uint64 // protected, unused backing of each bucket
 }
 type placementOption struct {
-	PrimaryLoad    float64 // current primary count per byte of eligible node capacity
-	Range, Volume  int
-	Shortfall      uint64 // projected deficit at initial placement
-	Local          bool   // locality among equally feasible empty placements
-	Allocate, Move uint64 // staying costs zero payload movement
-	Quota          uint64 // final additional bucket charge; replacement staging is not growth
-	Existing       bool   // prefer retaining a copy when payload movement ties
-	Current        bool   // preserve the exact existing map, including unpinned cohorts
+	PrimaryLoad     float64 // current primary count per byte of eligible node capacity
+	Range, Volume   int
+	Shortfall, Held uint64 // free-space goal and reclaimable bytes on this volume
+	Local           bool   // locality among equally feasible empty placements
+	Allocate, Move  uint64 // staying costs zero payload movement
+	Quota           uint64 // final additional bucket charge; replacement staging is not growth
+	Existing        bool   // prefer retaining a copy when payload movement ties
+	Current         bool   // preserve the exact existing map, including unpinned cohorts
 }
 type placementSolution struct {
 	Assignments                [][]int // option indices, one distinct node per required copy
@@ -63,6 +64,7 @@ func solvePlacement(demands []placementDemand, resources []placementResource, op
 	alive := make([]bool, len(options))
 	done := make([]bool, len(demands))
 	volumes := make([]placementVolumeState, len(resources))
+	relief := make([]uint64, len(resources))
 	groupIDs := make([]map[client.ID]int, len(resources))
 	quotaOptions := make(map[client.ID][]int)
 	quotaCursor := make(map[client.ID]int)
@@ -85,6 +87,7 @@ func solvePlacement(demands []placementDemand, resources []placementResource, op
 			continue
 		}
 		d := demands[o.Range]
+		relief[o.Volume] = max(relief[o.Volume], o.Shortfall)
 		v := resources[o.Volume]
 		if o.Allocate > addCapacity(v.Free, v.Reserved[d.Bucket]) || o.Quota > budgetOf(d.Bucket) {
 			continue
@@ -250,8 +253,17 @@ func solvePlacement(demands []placementDemand, resources []placementResource, op
 			result.Pending = append(result.Pending, id)
 			continue
 		}
+		reclaim := slices.ContainsFunc(choices, func(edge int) bool {
+			o := options[edge]
+			return o.Held > 0 && relief[o.Volume] > 0
+		})
 		sort.Slice(choices, func(i, j int) bool {
 			a, b := options[choices[i]], options[choices[j]]
+			// A pressure target is a preference, never an exclusion. The
+			// largest equally constrained ranges are considered first.
+			if reclaim && (relief[a.Volume] > 0) != (relief[b.Volume] > 0) {
+				return relief[a.Volume] == 0
+			}
 			if a.Move != b.Move {
 				return a.Move < b.Move
 			}
@@ -264,8 +276,8 @@ func solvePlacement(demands []placementDemand, resources []placementResource, op
 			if a.Allocate != b.Allocate {
 				return a.Allocate < b.Allocate
 			}
-			if a.Shortfall != b.Shortfall {
-				return a.Shortfall < b.Shortfall
+			if relief[a.Volume] != relief[b.Volume] {
+				return relief[a.Volume] < relief[b.Volume]
 			}
 			if a.PrimaryLoad != b.PrimaryLoad {
 				return a.PrimaryLoad < b.PrimaryLoad
@@ -311,6 +323,14 @@ func solvePlacement(demands []placementDemand, resources []placementResource, op
 		if len(selected) != plannedCopies {
 			result.Pending = append(result.Pending, id)
 			continue
+		}
+		// Do not lend future free space to staging. Reduce only the
+		// outstanding relief, so smaller incumbents can stay in place.
+		for _, edge := range byRange[id] {
+			o := options[edge]
+			if o.Held > 0 && relief[o.Volume] > 0 && !slices.Contains(selected, edge) {
+				relief[o.Volume] = subtractCapacity(relief[o.Volume], o.Held)
+			}
 		}
 		result.Assignments[id] = selected
 		result.Order = append(result.Order, id)

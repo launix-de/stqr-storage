@@ -65,6 +65,13 @@ func placementTargetSeed(group string, membership uint64, shapes []placementShap
 func (r *rangeManager) placementRequired(d BucketDescription, entry client.RangeEntry, copies int, eligible map[client.ID]bool, pressured map[client.ID]uint64) bool {
 	goal := quotaPolicy(d)
 	valid := entry.PolicyVersion == goal.Version && len(entry.Locations) == copies && r.server.replicaSetSatisfies(goal, entry.Locations)
+	if copies == 1 && len(entry.Locations) == 1 && entry.Locations[0].Volume == (client.ID{}) {
+		origin := r.server.currentSystem.Load().recoveryOrigin(client.ID(newVolumeID(d.ID)), entry)
+		if origin == nil || origin.WriteVolume == nil || !eligible[*origin.WriteVolume] || entry.PolicyVersion != goal.Version {
+			return true
+		}
+		return slices.ContainsFunc(origin.Volumes, func(id client.ID) bool { return !eligible[id] || pressured[id] > 0 })
+	}
 	for _, loc := range entry.Locations {
 		if !eligible[loc.Volume] || pressured[loc.Volume] > 0 {
 			return true
@@ -72,25 +79,6 @@ func (r *rangeManager) placementRequired(d BucketDescription, entry client.Range
 	}
 	return !valid
 }
-
-// TODO(placement): planCOWComponents must normalize range boundaries across the
-// entire connected component before scoring. Sum workload across members, charge
-// each physical allocation once and retain each logical quota domain. Enforce
-// the intersection of storage rules even when old owners or guarantees differ.
-// Share both maps by reference. Incompatible policies require a planned detach.
-//
-// TODO(placement): Use the same capacity budget for plannedQuotaAllocations,
-// physical guarantees, staging space and moves. Count outstanding grants until
-// settled. Maintain logical, physical and per-range totals with KV transactions
-// and checkpoints. Never derive usage by walking keys or freezing a bucket.
-// An infeasible target stays pending. Keep the last valid guarantee, and reject
-// first writes until a concrete placement satisfies every hard minimum.
-// plannedCreateVolume must use that pin, including for standalone buckets.
-//
-// TODO(placement): After hard constraints, minimize movement, relieve pressure
-// and use decayed load, client latency and network measurements to rank owners.
-// Only add optional read copies on sustained contention. Use hysteresis for
-// creation and retirement. Never publish a partial solution as a valid NEXT.
 
 func (r *rangeManager) planTargets(image *placementImage, group string, descriptions []BucketDescription, now time.Time, remote map[rangeMetricKey]placementMeasurement, hints []rangePressure, policies *placementGroupImage, fresh ...bool) *placementTargetMap {
 	s := r.server
@@ -409,7 +397,7 @@ func (r *rangeManager) planTargets(image *placementImage, group string, descript
 					break
 				}
 			}
-			if blocked[destination.volume.ID] || stays && pressured[destination.volume.ID] > 0 {
+			if blocked[destination.volume.ID] {
 				continue
 			}
 			if valid && !measured && !stays {
@@ -450,7 +438,7 @@ func (r *rangeManager) planTargets(image *placementImage, group string, descript
 					}
 				}
 			}
-			input.Held = append(input.Held, held)
+			options[len(options)-1].Held = held
 			network := uint64(0)
 			if destination.node != source {
 				network = move

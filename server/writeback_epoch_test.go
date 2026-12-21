@@ -171,6 +171,7 @@ func TestNodeWritebackEpochTwoRestartsAndExplicitSync(t *testing.T) {
 			t.Fatal(err)
 		}
 		s = next
+		waitWarmupAuthority(t, s)
 		t.Cleanup(func() { next.Close() })
 		if s.boot == boot || s.writeMarkEpoch() != epoch {
 			t.Fatal("stats incarnation/mark epoch continuity", s.boot, boot, s.writeMarkEpoch(), epoch)

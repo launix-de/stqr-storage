@@ -342,6 +342,11 @@ func (c *clusterController) plannedQuotaAllocations(ctx context.Context, claim c
 		remaining := a.Limit
 		for _, n := range a.Nodes {
 			if n.Bytes > remaining {
+				if a.Accounting == userQuotaAccounting {
+					if old := findQuota(previous, a.Bucket); old != nil && a.Limit < old.Limit {
+						return nil, fail(409, "user quota is below existing logical usage")
+					}
+				}
 				return nil, volume.ErrFull
 			}
 			remaining -= n.Bytes

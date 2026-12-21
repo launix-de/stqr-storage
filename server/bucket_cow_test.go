@@ -1163,7 +1163,7 @@ func startCloneDetach(t *testing.T, s *Server, b *Bucket) func() (bool, error) {
 	}
 	s.scopes.replacePGCatalog(c)
 	return func() (bool, error) {
-		err := s.scopes.advanceGroup(c, d.Policy.PlacementGroup)
+		err := s.scopes.advanceGroup(c, d.Policy.PlacementGroup, true)
 		return !b.Describe().CloneDetach, err
 	}
 }

@@ -220,7 +220,7 @@ func (ws *wsSession) objectTransfer(m client.Message, p principal, startCall fun
 	} // Late chunks after cancellation cannot recreate a request.
 	var err error
 	wireOp := u.op.message.Opcode
-	if u.op.accepted {
+	if u.op.wrapped {
 		wireOp = client.ObjectAccepted
 	}
 	length, offset := d.U64(), d.U64()

@@ -532,25 +532,28 @@ func TestDaemonQuotaStatsReportUnderestimatedGuaranteeWithoutPayloadIO(t *testin
 }
 
 func TestDaemonGuaranteeBackingLeavesDrainingLowestNode(t *testing.T) {
-	a, b := startAutomaticDaemonPair(t, false)
-	addTestVolume(t, a.node, "data", "hdd", 4<<20)
-	addTestVolume(t, b.node, "data", "hdd", 4<<20)
-	bucket := createQuotaBucket(t, a.node, "drain-guarantee", "physical", 3<<20, 0)
+	a, b := startAutomaticDaemonPair(t)
 	low, other := a, b
 	if low.node.cfg.Node.ID > other.node.cfg.Node.ID {
 		low, other = other, low
 	}
+	addTestVolume(t, low.node, "data", "hdd", 4<<20)
+	awaitReplicaDestinations(t, a.node, 1)
+	bucket := createQuotaBucket(t, a.node, "drain-guarantee", "physical", 3<<20, 0)
+	var initial uint64
 	for _, r := range a.node.currentSystem.Load().manifest.QuotaReserves {
-		if r.Bucket == client.ID(bucket.ID()) && r.Node != low.node.control.ledger.node {
-			t.Fatal("fixture promise not on lowest node")
+		if r.Bucket == client.ID(bucket.ID()) && r.Node == low.node.control.ledger.node {
+			initial += r.Backing
 		}
 	}
-	low.node.opMu.Lock()
-	low.node.mu.Lock()
-	low.node.cfg.Node.Draining = true
-	low.node.mu.Unlock()
-	low.node.opMu.Unlock()
-	low.node.publishStats()
+	if initial != 3<<20 {
+		t.Fatal("fixture promise not on lowest node", initial)
+	}
+	addTestVolume(t, other.node, "data", "hdd", 4<<20)
+	awaitReplicaDestinations(t, low.node, 2)
+	if err := low.node.beginNodeDrain(userPrincipal(t, a.node)); err != nil {
+		t.Fatal(err)
+	}
 	deadline := time.Now().Add(9 * time.Second)
 	for {
 		valid := true

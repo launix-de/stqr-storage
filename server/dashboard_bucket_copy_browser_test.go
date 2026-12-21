@@ -27,7 +27,7 @@ func dashboardBucketCopyBrowser(t *testing.T, cluster bool) {
 		first, _ := startAutomaticDaemonPair(t, false)
 		s = first.node
 	} else {
-		s = testServer(t)
+		s = storageTestServer(t)
 	}
 	addTestVolume(t, s, "backup-data", "hdd", 32<<20)
 	b, _ := createProtocolBucket(t, s, "backup-source")

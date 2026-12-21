@@ -142,6 +142,7 @@ func TestUserDeleteBucketsDraftIsAtomicAndRejectsMaintenance(t *testing.T) {
 func TestDaemonUserDeleteBucketsCommitsAcrossClusterAndRestart(t *testing.T) {
 	source, target := startAutomaticDaemonPair(t)
 	s := source.node
+	addTestVolume(t, s, "data", "hdd", 8<<20)
 	create, user := createUserMessage("cluster-owner", "secret")
 	if _, status := s.dispatchAs(create, nil, userPrincipal(t, s)); status != 201 {
 		t.Fatal(status)

@@ -77,7 +77,7 @@ func TestImmutablePlacementProgress(t *testing.T) {
 	}
 	cur := p.currentSystem.Load().placement
 	nextImage := p.currentSystem.Load().next
-	if err := p.scopes.advanceGroup(p.scopes.pgCatalog.Load(), group.String()); err != nil && err != errControlConflict {
+	if err := p.scopes.advanceGroup(p.scopes.pgCatalog.Load(), group.String(), true); err != nil && err != errControlConflict {
 		t.Fatal(err)
 	}
 	for _, node := range []*Server{s, p} {
@@ -165,7 +165,7 @@ func TestScopedOffersAndLoadForwarding(t *testing.T) {
 			t.Fatal(err)
 		}
 		s.scopes.replacePGCatalog(c)
-		if err = s.scopes.advanceGroup(c, group.String()); err != nil {
+		if err = s.scopes.advanceGroup(c, group.String(), true); err != nil {
 			t.Fatal(err)
 		}
 		if _, ok := c.plans.Load(group.String()); !ok {
@@ -226,7 +226,7 @@ func TestScopedOffersAndLoadForwarding(t *testing.T) {
 			t.Fatal(err)
 		}
 		first.scopes.replacePGCatalog(c)
-		if err = first.scopes.advanceGroup(c, group.String()); err != nil {
+		if err = first.scopes.advanceGroup(c, group.String(), true); err != nil {
 			t.Fatal(err)
 		}
 		load, ok := second.scopes.loads.LoadAndDelete(group.String())

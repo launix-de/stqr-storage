@@ -176,7 +176,7 @@ func TestCatalogPlacement(t *testing.T) {
 			return err
 		}
 		s.scopes.replacePGCatalog(c)
-		return s.scopes.advanceGroup(c, group.String())
+		return s.scopes.advanceGroup(c, group.String(), true)
 	}
 
 	for i := 0; i < 2; i++ {
@@ -568,7 +568,7 @@ func checkCopies(t *testing.T, raise, outside bool) {
 				return err
 			}
 			n.scopes.replacePGCatalog(c)
-			return n.scopes.advanceGroup(c, group.String())
+			return n.scopes.advanceGroup(c, group.String(), true)
 		}
 
 		for _, n := range nodes {

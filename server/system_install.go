@@ -223,7 +223,7 @@ func (s *Server) installSystemAuthorityAttemptMask(view *systemView, writes []st
 		}
 		s.invalidateBucketConnections(b, d)
 	}
-	pendingPolicies, deletions := s.pendingBucketPolicies, s.pendingBucketDeletions
+	deletions := s.pendingBucketDeletions
 	s.bucketsByName = names
 	s.bucketMu.Unlock()
 	s.invalidateAccountChanges(old, next)
@@ -235,12 +235,15 @@ func (s *Server) installSystemAuthorityAttemptMask(view *systemView, writes []st
 		default:
 		}
 	}
-	// Control release wakes the planner once the new policy can be acted on.
-	if s.scopes != nil && (prior != nil && (prior.manifest.Membership.Epoch != view.manifest.Membership.Epoch ||
-		prior.manifest.Groups != view.manifest.Groups) || view.groupImage != nil && view.groupImage.pending > 0 ||
-		view.placement != nil && (view.placement.underreplicatedBuckets != 0 || view.placement.failedRanges != 0) || pendingPolicies != 0 || len(view.next.bounds) > 0 || deletions != 0) {
-		s.scopes.allGroups.Store(true)
-		s.scopes.needRebuild.Store(true)
+	// A published plan is already solved. Resume its workers after
+	// release, including a queued topology event at the promotion boundary.
+	if s.scopes != nil {
+		if prior != nil && prior.manifest.Membership.Epoch != view.manifest.Membership.Epoch {
+			s.scopes.allGroups.Store(true)
+			s.scopes.needRebuild.Store(true)
+		} else if len(view.next.bounds) > 0 || prior != nil && prior.next != nil && len(prior.next.bounds) > 0 || deletions != 0 {
+			s.scopes.needRebuild.Store(true)
+		}
 	}
 	if placement != nil {
 		placement.Publish()

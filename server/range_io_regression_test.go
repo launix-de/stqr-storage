@@ -72,6 +72,9 @@ func testReplicaReductionPlacement(t *testing.T, keepExisting bool) {
 		b, _ = source.node.Bucket(b.ID())
 	}
 	spare := addReplicaDataVolume(t, source.node, "spare", "hdd", 8<<20)
+	if err := source.node.ensureVolumeAuthority(); err != nil {
+		t.Fatal(err)
+	}
 	if _, e := b.Put(context.Background(), userPrincipal(t, admin), volume.ObjectID{3}, bytes.Repeat([]byte{1}, 1<<20), volume.Options{RequestID: volume.ID(client.NewRequestID())}); e != nil {
 		t.Fatal(e)
 	}

@@ -136,7 +136,7 @@ func TestPressureNewObjectBoundsForegroundHandoff(t *testing.T) {
 		t.Fatal(err)
 	}
 	coord.scopes.replacePGCatalog(catalog)
-	if err = coord.scopes.advanceGroup(catalog, b.Describe().Policy.PlacementGroup); err != nil {
+	if err = coord.scopes.advanceGroup(catalog, b.Describe().Policy.PlacementGroup, true); err != nil {
 		t.Fatal("promote split", err)
 	}
 	for _, n := range []*Server{source.node, target.node} {

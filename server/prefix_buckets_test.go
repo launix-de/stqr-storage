@@ -121,7 +121,7 @@ func TestUserQuotaAggregateStandaloneAndRelease(t *testing.T) {
 	e := client.Encoder{}
 	e.ID(client.ID(newVolumeID(p.User.ID)))
 	e.U64(9)
-	if _, status := s.dispatchAs(userMessage(client.UserQuotaSet, e), nil, userPrincipal(t, s)); status != 507 {
+	if _, status := s.dispatchAs(userMessage(client.UserQuotaSet, e), nil, userPrincipal(t, s)); status != 409 {
 		t.Fatal("lowered below use", status)
 	}
 	before := s.bucketSnapshots()

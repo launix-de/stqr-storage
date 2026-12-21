@@ -258,6 +258,11 @@ func (c *clusterController) plannedPatches(ctx context.Context, m client.Members
 			return nil, err
 		}
 		if plan.pending != 0 {
+			if slices.ContainsFunc(list, func(d BucketDescription) bool {
+				return quotaPolicy(d).Limits.Guaranteed > 0 && len(rows[client.ID(newVolumeID(d.ID))]) == 0
+			}) {
+				return nil, volume.ErrFull
+			}
 			return nil, fail(409, "insufficient capacity for placement")
 		}
 		if change {

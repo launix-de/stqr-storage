@@ -663,9 +663,6 @@ func (r *rangeManager) recordPGCompletion(a pgRebuildRound) error {
 	if a.Cancelled {
 		return r.acceptPGCancellation(a)
 	}
-	if err := r.observe(mustDecodePGPlan(a.Plan), *a.Commit); err != nil {
-		return err
-	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if prior, ok := r.pgRounds[a.ID]; ok {
@@ -677,6 +674,9 @@ func (r *rangeManager) recordPGCompletion(a pgRebuildRound) error {
 	state := r.pgStates[a.Group]
 	if state == nil || state.Active == nil || !state.Active.Started || !samePGRound(state.Active.Round, a) {
 		return errControlConflict
+	}
+	if err := r.observeLocked(mustDecodePGPlan(a.Plan), *a.Commit); err != nil {
+		return err
 	}
 	_, err := r.persist(rangePGCompleted, rangeEvent{PG: &a})
 	return err

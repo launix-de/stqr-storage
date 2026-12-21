@@ -183,19 +183,27 @@ func (r *rangeManager) resumePublishedGeneration() {
 	}
 	r.mu.Unlock()
 	for _, d := range view.descriptions {
-		if !d.DeletionComplete && (d.State == BucketDeleting || d.DesiredPolicy != nil || d.CloneDetach || d.Policy.StorageStrategy == "ram") {
-			pending = true
-			break
+		if d.DeletionComplete {
+			continue
+		}
+		pending = pending || d.State == BucketDeleting
+		if d.Policy.StorageStrategy == "ram" || (d.DesiredPolicy != nil || d.CloneDetach) && len(view.next.bucketEntries(client.ID(newVolumeID(d.ID)))) == 0 {
+			r.requestRebuild()
+			return
 		}
 	}
-	if pending || r.server.drainPending() {
+	if r.server.drainPending() {
 		r.requestRebuild()
+	} else if pending {
+		r.needRebuild.Store(true)
+		r.signalRebuild()
 	}
 }
 
 func (r *rangeManager) runPGWorker(group string, w pgRebuildWorker) {
 	defer r.server.workers.Done()
 	var retry <-chan time.Time
+	solve := false
 	for {
 		select {
 		case <-r.server.ctx.Done():
@@ -203,21 +211,31 @@ func (r *rangeManager) runPGWorker(group string, w pgRebuildWorker) {
 		case <-w.stop:
 			return
 		case <-w.wake:
+			solve = true
 		case <-w.resume:
 		case <-retry:
 		}
 		retry = nil
 		catalog, release := r.pinPGCatalog()
 		if catalog != nil {
-			if err := r.advanceGroup(catalog, group); err != nil {
-				retry = time.After(time.Second)
+			view := r.server.currentSystem.Load()
+			// A reason received during movement belongs to the next pass.
+			// Progress notifications alone never request a new plan.
+			pending := r.unfinished(catalog, group, view)
+			if solve || pending {
+				canSolve := solve && !pending
+				if err := r.advanceGroup(catalog, group, canSolve); err != nil {
+					retry = time.After(time.Second)
+				} else if canSolve {
+					solve = false
+				}
 			}
 		}
 		release()
 	}
 }
 
-func (r *rangeManager) advanceGroup(c *pgRebuildCatalog, group string) error {
+func (r *rangeManager) advanceGroup(c *pgRebuildCatalog, group string, solve bool) error {
 	s := r.server
 	ctx := s.ctx
 	view, cur := s.currentSystem.Load(), s.placement.Load()
@@ -365,6 +383,9 @@ func (r *rangeManager) advanceGroup(c *pgRebuildCatalog, group string) error {
 		return r.forwardPressure(ctx, coordinator, ds)
 	}
 	if !pending {
+		if !solve {
+			return nil
+		}
 		if view.manifest.Sequence != c.sequence {
 			return nil
 		}

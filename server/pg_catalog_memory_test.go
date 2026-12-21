@@ -134,3 +134,29 @@ func TestRebuildWakeIdleAndRequested(t *testing.T) {
 	addTestVolume(t, source.node, "another-volume", "hdd", 8<<20)
 	waitForPass(initial)
 }
+
+func TestResumeWithoutNextDoesNotPlan(t *testing.T) {
+	node := startDaemonTestNode(t, filepath.Join(t.TempDir(), "node.yaml"), nil, false)
+	s := node.node
+	addTestVolume(t, s, "resume", "hdd", 8<<20)
+	b, _ := createProtocolBucket(t, s, "resume")
+	group := b.Describe().Policy.PlacementGroup
+	c, _, _, err := s.scopes.preparePGCatalog(time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.scopes.replacePGCatalog(c)
+	view := s.currentSystem.Load()
+	if err = s.scopes.advanceGroup(c, group, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := c.plans.Load(group); ok || s.currentSystem.Load() != view {
+		t.Fatal("late completion started another solve")
+	}
+	if err = s.scopes.advanceGroup(c, group, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := c.plans.Load(group); !ok {
+		t.Fatal("explicit request did not reach coordinator")
+	}
+}

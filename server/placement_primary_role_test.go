@@ -53,7 +53,7 @@ func TestPlacementPrimaryRoleCountGapRetainsCopiesAndSettles(t *testing.T) {
 // Exercise the same bounded optimizer as a rebuild with no copy budget.
 func improvedRole(image *placementImage, entry client.RangeEntry) (placementTarget, bool) {
 	n := len(entry.Locations)
-	inputs := placementImproveInput{Work: []placementWorkload{{Replicated: n > 1, Primary: entry.Locations[0].Node}}, PrimaryLoads: map[client.ID]float64{}, Network: make([]uint64, n), Held: make([]uint64, n)}
+	inputs := placementImproveInput{Work: []placementWorkload{{Replicated: n > 1, Primary: entry.Locations[0].Node}}, PrimaryLoads: map[client.ID]float64{}, Network: make([]uint64, n)}
 	for node, count := range image.primaries {
 		inputs.PrimaryLoads[node] = float64(count) * (1 << 20)
 	}

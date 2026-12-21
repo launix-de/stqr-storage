@@ -123,7 +123,12 @@ type terminalReply struct{wire []byte;done chan struct{}}
 type borrowedWrite struct{done chan error;run func()error}
 type telemetry struct{wake chan struct{}}
 func(telemetry)take()[][]byte{return nil}
-type wsSession struct{conn *fakeConn;done chan struct{};responses chan []byte;terminal chan terminalReply;borrowedWrites chan borrowedWrite;telemetry telemetry;subscriptionResync subscriptionResyncMailbox;gap func();takeGap func();once sync.Once}
+type borrowedWriteJob = borrowedWrite
+type writerServer struct{ioPriority writerPriority}
+type writerPriority struct{}
+const loadNetwork = 1
+func(writerPriority)recordDelay(client.ID, int, time.Duration){}
+type wsSession struct{server writerServer; authorization *struct{bucket *int; bucketID client.ID};conn *fakeConn;done chan struct{};responses chan []byte;terminal chan terminalReply;borrowedWrites chan borrowedWrite;telemetry telemetry;subscriptionResync subscriptionResyncMailbox;gap func();takeGap func();once sync.Once}
 func(ws *wsSession)close(){ws.once.Do(func(){close(ws.done)})}
 `
 

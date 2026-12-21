@@ -561,7 +561,7 @@ func publishGroup(t *testing.T, s *Server, group volume.ID) {
 		t.Fatal(err)
 	}
 	s.scopes.replacePGCatalog(c)
-	if err = s.scopes.advanceGroup(c, group.String()); err != nil {
+	if err = s.scopes.advanceGroup(c, group.String(), true); err != nil {
 		t.Fatal(err)
 	}
 }

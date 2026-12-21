@@ -36,6 +36,9 @@ func subscriptionLockFixture(t *testing.T, inherited bool) (*Server, *Bucket, pr
 	}
 	// Model an existing unpinned cohort, as used by deployed multi-volume buckets.
 	unpinTestBucket(t, s, b)
+	if err := s.ensureVolumeAuthority(); err != nil {
+		t.Fatal(err)
+	}
 	description := b.storageDescription()
 	description.LocalVolumes = nil
 	b.mu.Lock()
@@ -120,7 +123,7 @@ func TestSubscriptionKeyWaitDoesNotHoldHandoffLease(t *testing.T) {
 	for _, fence := range []bool{false, true} {
 		name := "unchanged"
 		if fence {
-			name = "handoff-fenced"
+			name = "key-released"
 		}
 		t.Run(name, func(t *testing.T) {
 			s, b, p, ws, m, txn := subscriptionLockFixture(t, false)
@@ -142,7 +145,7 @@ func TestSubscriptionKeyWaitDoesNotHoldHandoffLease(t *testing.T) {
 			if canFence {
 				if fence {
 					s.scopes.mu.Lock()
-					txn.fenced = true
+					txn.cut = &keyCut{Through: volume.ObjectID{17}}
 					s.scopes.mu.Unlock()
 				}
 				txn.lease.Unlock()
@@ -154,12 +157,12 @@ func TestSubscriptionKeyWaitDoesNotHoldHandoffLease(t *testing.T) {
 			if !canFence {
 				t.Fatal("SUBSCRIBE kept a range lease while waiting for the object key; a fence and queued writer would deadlock")
 			}
-			assertSubscriptionFenceOutcome(t, s, fence, err)
+			assertSubscriptionHandoffOutcome(t, s, fence, err)
 		})
 	}
 }
 
-func assertSubscriptionFenceOutcome(t *testing.T, s *Server, fence bool, err error) {
+func assertSubscriptionHandoffOutcome(t *testing.T, s *Server, fence bool, err error) {
 	t.Helper()
 	if !fence {
 		if err != nil {
@@ -167,14 +170,14 @@ func assertSubscriptionFenceOutcome(t *testing.T, s *Server, fence bool, err err
 		}
 		return
 	}
-	if statusOf(err) != 503 {
-		t.Fatalf("fenced snapshot must require retry, got %v", err)
+	if redirect, ok := err.(*objectRedirect); !ok || !redirect.temporary {
+		t.Fatalf("released snapshot must return a temporary redirect, got %v", err)
 	}
 	s.objectSubscriptions.mu.Lock()
 	count := s.objectSubscriptions.count
 	s.objectSubscriptions.mu.Unlock()
 	if count != 0 {
-		t.Fatal("subscription registered after its range was fenced")
+		t.Fatal("subscription registered after its key was released")
 	}
 }
 
@@ -182,7 +185,7 @@ func TestInheritedSubscriptionNodeWaitDoesNotHoldHandoffLease(t *testing.T) {
 	for _, fence := range []bool{false, true} {
 		name := "unchanged"
 		if fence {
-			name = "handoff-fenced"
+			name = "key-released"
 		}
 		t.Run(name, func(t *testing.T) {
 			s, b, p, ws, m, txn := subscriptionLockFixture(t, true)
@@ -201,7 +204,7 @@ func TestInheritedSubscriptionNodeWaitDoesNotHoldHandoffLease(t *testing.T) {
 			if canFence {
 				if fence {
 					s.scopes.mu.Lock()
-					txn.fenced = true
+					txn.cut = &keyCut{Through: volume.ObjectID{17}}
 					s.scopes.mu.Unlock()
 				}
 				txn.lease.Unlock()
@@ -212,7 +215,7 @@ func TestInheritedSubscriptionNodeWaitDoesNotHoldHandoffLease(t *testing.T) {
 			if !canFence {
 				t.Fatal("inherited SUBSCRIBE kept a range lease while waiting for node admission; the handoff fence would deadlock")
 			}
-			assertSubscriptionFenceOutcome(t, s, fence, err)
+			assertSubscriptionHandoffOutcome(t, s, fence, err)
 		})
 	}
 }

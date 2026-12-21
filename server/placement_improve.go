@@ -28,7 +28,6 @@ type placementImproveInput struct {
 	Work                                              []placementWorkload
 	BackgroundRead, BackgroundWrite, BackgroundGrowth []float64
 	Network                                           []uint64 // copied bytes crossing a node boundary, per option
-	Held                                              []uint64 // bytes already present, per option
 	Horizon                                           float64
 	PrimaryLoads                                      map[client.ID]float64
 	Weights                                           *placementScore
@@ -100,7 +99,7 @@ func improvePlacement(ctx context.Context, d []placementDemand, v []placementRes
 	if in.Horizon <= 0 {
 		in.Horizon = 30
 	}
-	if len(in.Held) != len(o) || len(in.Network) != len(o) {
+	if len(in.Network) != len(o) {
 		return finish()
 	}
 	// Bound auxiliary workspace independently of the input graph. There is no
@@ -174,12 +173,12 @@ func improvePlacement(ctx context.Context, d []placementDemand, v []placementRes
 		if i&63 == 0 && stop() {
 			return finish()
 		}
-		s.used[option.Volume] -= float64(in.Held[i])
-		if in.Held[i] > 0 {
+		s.used[option.Volume] -= float64(option.Held)
+		if option.Held > 0 {
 			w := in.Work[option.Range]
 			fraction := 1.0
 			if option.Range < len(in.Unbound) && in.Unbound[option.Range] {
-				fraction = float64(in.Held[i]) / math.Max(1, w.Physical)
+				fraction = float64(option.Held) / math.Max(1, w.Physical)
 			}
 			s.write[option.Volume] -= fraction * w.Write * in.Horizon
 			// Background growth already includes the retained range. Move its

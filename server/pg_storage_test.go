@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"sort"
 	"testing"
 	"time"
@@ -39,6 +40,18 @@ func centralPGRequest(t *testing.T, s *Server, id volume.ID, revision uint64, ma
 func centralBucket(t *testing.T, s *Server, group volume.ID, name string, quota uint64) *Bucket {
 	t.Helper()
 	id := volume.ID(client.NewRequestID())
+	body := centralBucketBody(id, group, name, quota)
+	_, status, reply := adminBucketMessage(t, s, client.BucketCreateInGroup, body)
+	if status != 201 {
+		t.Fatalf("central bucket status %d: %v", status, reply)
+	}
+	b, err := s.Bucket(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+func centralBucketBody(id, group volume.ID, name string, quota uint64) []byte {
 	e := client.Encoder{}
 	e.U16(1)
 	e.ID(client.ID(id))
@@ -49,16 +62,22 @@ func centralBucket(t *testing.T, s *Server, group volume.ID, name string, quota 
 	e.Bool(false)
 	e.U64(quota)
 	e.U32(540)
-	_, status, reply := adminBucketMessage(t, s, client.BucketCreateInGroup, e.B)
-	if status != 201 {
-		t.Fatalf("central bucket status %d: %v", status, reply)
-	}
-	b, err := s.Bucket(id)
+	return e.B
+}
+
+// Fixtures without a range scheduler drive the same solver and generation
+// transitions as the worker, one pass at a time.
+func advanceFixtureGroup(t *testing.T, r *rangeManager, group string, solve bool) error {
+	t.Helper()
+	catalog, _, _, err := r.preparePGCatalog(time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
-	return b
+	r.replacePGCatalog(catalog)
+	defer r.replacePGCatalog(nil)
+	return r.advanceGroup(catalog, group, solve)
 }
+
 func awaitPGVersion(t *testing.T, s *Server, id volume.ID, version uint64, peers ...*Server) {
 	t.Helper()
 	deadline := time.Now().Add(25 * time.Second)
@@ -74,13 +93,7 @@ func awaitPGVersion(t *testing.T, s *Server, id volume.ID, version uint64, peers
 			if r == nil {
 				continue
 			}
-			catalog, _, _, err := r.preparePGCatalog(time.Now())
-			if err != nil {
-				t.Fatal(err)
-			}
-			r.replacePGCatalog(catalog)
-			err = r.advanceGroup(catalog, id.String())
-			r.replacePGCatalog(nil)
+			err := advanceFixtureGroup(t, r, id.String(), true)
 			if err != nil && err != errControlConflict && statusOf(err) != 503 {
 				t.Fatal("PG policy step", err)
 			}
@@ -96,7 +109,8 @@ func awaitPGVersion(t *testing.T, s *Server, id volume.ID, version uint64, peers
 }
 
 func TestCentralPGUpdatesAllBucketsPreservesQuotaAndPayload(t *testing.T) {
-	s := testServer(t)
+	daemon := startDaemonTestNode(t, filepath.Join(t.TempDir(), "node.yaml"), nil, false)
+	s := daemon.node
 	addTestVolume(t, s, "data", "hdd", 8<<20)
 	addTestVolume(t, s, "fast", "ssd", 8<<20)
 	group := volume.ID(client.NewRequestID())
@@ -130,15 +144,7 @@ func TestCentralPGUpdatesAllBucketsPreservesQuotaAndPayload(t *testing.T) {
 			t.Fatal("policy conversion changed payload/version", err)
 		}
 	}
-	path := s.configPath
-	if err := s.Close(); err != nil {
-		t.Fatal(err)
-	}
-	reopened, err := openTransportTestNode(Options{ConfigPath: path})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer reopened.Close()
+	reopened := restartDaemonTestNode(t, daemon).node
 	if err := reopened.validatePGProjections(); err != nil {
 		t.Fatal(err)
 	}

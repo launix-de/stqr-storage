@@ -49,6 +49,23 @@ func TestTicket32ReplicatedOverwriteResultReclamation(t *testing.T) {
 			t.Fatalf("CAS %d: %v", i, err)
 		}
 	}
+	// The ACK requires publication on the mandatory copies. Reclamation
+	// runs from the per-write worklist after the reply.
+	for _, node := range []*Server{source.node, target.node} {
+		for {
+			node.replicas.mu.Lock()
+			pending := len(node.replicas.resolving)
+			node.replicas.mu.Unlock()
+			if pending == 0 {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				t.Fatal("replica reclamation stalled", pending)
+			case <-time.After(20 * time.Millisecond):
+			}
+		}
+	}
 	for _, s := range []*Server{source.node, target.node} {
 		for _, v := range s.quotaVolumes() {
 			h, err := v.Open(false)

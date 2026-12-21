@@ -225,11 +225,12 @@ func TestVolumeAddIdempotencyAndRescan(t *testing.T) {
 	}
 }
 func TestDrainWaitsAndPreservesSparseTombstonesAndDedupe(t *testing.T) {
-	s := testServer(t)
+	s := storageTestServer(t)
 	source := addTestVolume(t, s, "source", "hdd", 2<<20)
 	src := s.volumes[source.VolumeID].store
-	k := volume.Key{Bucket: volume.ID{1}, Object: volume.ObjectID{1}}
-	deleted := volume.Key{Bucket: volume.ID{2}, Object: volume.ObjectID{2}}
+	b, _ := createProtocolBucket(t, s, "sparse-drain")
+	k := volume.Key{Bucket: b.ID(), Object: volume.ObjectID{1}}
+	deleted := volume.Key{Bucket: b.ID(), Object: volume.ObjectID{2}}
 	request, _ := volume.NewID()
 	h, e := src.Open(true)
 	if e != nil {
@@ -249,18 +250,16 @@ func TestDrainWaitsAndPreservesSparseTombstonesAndDedupe(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	until := time.Now().Add(3 * time.Second)
-	for time.Now().Before(until) {
-		op, _ := s.operation(remove.ID)
-		if strings.Contains(op.Detail, "kein passendes") {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
+	// A draining source remains writable until each key changes owners.
+	// The catalog records the drain, not the native volume state.
+	if err := s.scopes.finishEmptyDrains(); err != nil {
+		t.Fatal(err)
 	}
 	s.mu.RLock()
 	still := s.volumes[source.VolumeID]
+	draining := still != nil && still.config.State == "draining" && still.config.OperationID == remove.ID
 	s.mu.RUnlock()
-	if still == nil || still.store.State() != volume.Draining {
+	if !draining {
 		t.Fatal("drain detached without a safe target")
 	}
 	target := addTestVolume(t, s, "target", "ssd", 3<<20)
@@ -610,15 +609,16 @@ func TestBoundObjectSDKAndAdministrativeRoleBoundary(t *testing.T) {
 }
 
 func TestNodeIOCountersKeepDetachedVolumeHistory(t *testing.T) {
-	s := testServer(t)
+	s := storageTestServer(t)
 	a := addTestVolume(t, s, "retire-source", "hdd", 1<<20)
+	bucket, _ := createProtocolBucket(t, s, "retire-mapped")
 	b := addTestVolume(t, s, "retire-target", "ssd", 2<<20)
 	src, dst := s.volumes[a.VolumeID].store, s.volumes[b.VolumeID].store
 	h, e := src.Open(true)
 	if e != nil {
 		t.Fatal(e)
 	}
-	_, e = h.Put(volume.Key{Bucket: volume.ID{1}, Object: volume.ObjectID{1}}, bytes.Repeat([]byte("x"), 80<<10), volume.Options{})
+	_, e = h.Put(volume.Key{Bucket: bucket.ID(), Object: volume.ObjectID{1}}, bytes.Repeat([]byte("x"), 80<<10), volume.Options{})
 	h.Close()
 	if e != nil {
 		t.Fatal(e)
@@ -630,7 +630,7 @@ func TestNodeIOCountersKeepDetachedVolumeHistory(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	_, e = h.CopyTo(volume.Key{Bucket: volume.ID{1}, Object: volume.ObjectID{1}}, 0, 80<<10, io.Discard)
+	_, e = h.CopyTo(volume.Key{Bucket: bucket.ID(), Object: volume.ObjectID{1}}, 0, 80<<10, io.Discard)
 	h.Close()
 	if e != nil {
 		t.Fatal(e)

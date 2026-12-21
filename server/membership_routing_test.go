@@ -4,7 +4,6 @@ package server
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 	"errors"
 	"io"
 	"path/filepath"
@@ -49,10 +48,16 @@ func membershipFixture(t *testing.T, smallB ...bool) (*Server, *Bucket, *volume.
 	if err != nil {
 		t.Fatal(err)
 	}
+	admin := s.cfg.Auth.BootstrapAdmin
+	c, err := client.Dial(context.Background(), s.cfg.Node.Advertise, admin.Username, admin.Password, client.ID(bid), "fs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Close()
 	s.opMu.Lock()
 	// Model the already-deployed unpinned cohort; new bucket allocation may
 	// choose an explicit pin. The cohort still contains both actual PG stores.
-	unpinTestBucket(t, s, bucket)
+	unpinTestBucket(t, s, bucket, client.ID(b.Identity().VolumeID))
 	for i, v := range []*volume.Volume{a, b} {
 		h, e := v.Open(true)
 		if e != nil {
@@ -359,7 +364,7 @@ func TestMembershipRealFalsepositiveCannotSelectCreateOwner(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.opMu.Unlock()
-	// Choose a missing query with precomputed projections: fixed bucket12/object2.
+	// Use bucket 12, object 2 as the missing query.
 	// The counterpart is proven absent by an empty freshly formatted eligible
 	// volume, swapped using the existing isolated fixture helper.
 	other = replaceTestVolumeIO(t, s, "membership-b", func(dev volume.VolumeIO) volume.VolumeIO { return dev })
@@ -377,27 +382,26 @@ func TestMembershipRealFalsepositiveCannotSelectCreateOwner(t *testing.T) {
 		t.Fatal("negative control already has a falsepositive")
 	}
 	s.opMu.Lock()
-	for _, nonce := range []uint64{20375786, 2156205, 2438937, 12945727} {
-		collision := volume.Key{Bucket: b.ID(), Object: volume.ObjectID{0x44}}
-		binary.LittleEndian.PutUint64(collision.Object[24:], nonce)
-		h, err = a.Open(true)
-		if err != nil {
-			s.opMu.Unlock()
-			t.Fatal(err)
+	// Deletion leaves monotonic filter bits behind. Manufacture a
+	// genuine false positive without depending on the index key encoding.
+	h, err = a.Open(true)
+	if err == nil {
+		_, err = h.Put(key, []byte("transient"), volume.Options{Accepted: true})
+		if err == nil {
+			_, err = h.PurgeAccepted(key)
 		}
-		_, err = h.Put(collision, []byte("x"), volume.Options{Accepted: true})
 		h.Close()
-		if err != nil {
-			s.opMu.Unlock()
-			t.Fatal(err)
-		}
+	}
+	if err != nil {
+		s.opMu.Unlock()
+		t.Fatal(err)
 	}
 	b.usage.mu.Lock()
 	b.usage.valid = false
 	b.usage.mu.Unlock()
 	err = s.refreshQuotaProtectionLocked()
 	if err == nil {
-		err = seedMembershipUsage(b, 8)
+		err = seedMembershipUsage(b, 4)
 	}
 	if err == nil {
 		err = s.prepareParallelMutation(b, p, key.Object)
@@ -407,7 +411,7 @@ func TestMembershipRealFalsepositiveCannotSelectCreateOwner(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !a.MayContainObject(key) || other.MayContainObject(key) {
-		t.Fatal("fixture did not produce exactly one real bitmap falsepositive")
+		t.Fatal("fixture did not produce exactly one real bitmap falsepositive", a.MayContainObject(key), other.MayContainObject(key))
 	}
 	options := parallelOpts()
 	s.opMu.RLock()
@@ -417,7 +421,7 @@ func TestMembershipRealFalsepositiveCannotSelectCreateOwner(t *testing.T) {
 	if !ready || len(proof.possible) != 1 || proof.possible[0] != a {
 		t.Fatal("falsepositive did not enable exactly one possible guarded target")
 	}
-	src := bytes.NewReader([]byte("created-on-free-B"))
+	src := bytes.NewReader([]byte("created-on-pin-B"))
 	_, firstErr := b.mutateAttempt(context.Background(), p, key.Object, 0x0102, 0, uint64(src.Len()), src, nil, options)
 	if firstErr != nil {
 		var expanded *volume.StripeRequirementsError
@@ -430,7 +434,7 @@ func TestMembershipRealFalsepositiveCannotSelectCreateOwner(t *testing.T) {
 	}
 	// The public operation reacquires the expanded mask and revalidates the
 	// exact negative candidate before publishing under the original request ID.
-	if _, err = b.Put(context.Background(), p, key.Object, []byte("created-on-free-B"), options); err != nil {
+	if _, err = b.Put(context.Background(), p, key.Object, []byte("created-on-pin-B"), options); err != nil {
 		t.Fatal(err)
 	}
 	h, err = a.Open(false)
@@ -448,8 +452,8 @@ func TestMembershipRealFalsepositiveCannotSelectCreateOwner(t *testing.T) {
 	}
 	got, _, err := h.Get(key)
 	h.Close()
-	if err != nil || string(got) != "created-on-free-B" {
-		t.Fatal("negative candidate was removed from capacity ranking", string(got), err)
+	if err != nil || string(got) != "created-on-pin-B" {
+		t.Fatal("solver pin was ignored", string(got), err)
 	}
 	assertParallelReservationsEmpty(t, s, b)
 }
@@ -550,7 +554,7 @@ func TestMembershipHintedReadFallsBackInsteadOfWaitingForAdmission(t *testing.T)
 	locked = false
 }
 
-func unpinTestBucket(t *testing.T, s *Server, bucket *Bucket) {
+func unpinTestBucket(t *testing.T, s *Server, bucket *Bucket, pin ...client.ID) {
 	t.Helper()
 	patches := append([]client.MapPatch{}, s.currentSystem.Load().patches...)
 	for i := range patches {
@@ -567,6 +571,19 @@ func unpinTestBucket(t *testing.T, s *Server, bucket *Bucket) {
 
 		t.Fatal(err)
 	}
+	view := *s.currentSystem.Load()
+	view.placement, view.patches = image, patches
+	var ids []client.ID
+	for _, v := range bucket.volumesFor(bucket.storageDescription()) {
+		ids = append(ids, client.ID(v.Identity().VolumeID))
+	}
+	if len(pin) == 0 {
+		pin = ids
+	}
+	for _, row := range image.bucketEntries(client.ID(bucket.ID())) {
+		view.manifest.VolumeRecoveries = append(view.manifest.VolumeRecoveries, volumeRecoveryOrigin{Before: client.MapPatch{Bucket: client.ID(bucket.ID())}, After: row, Target: row.Locations[0].Node, Complete: true, Volumes: ids, WriteVolume: &pin[0]})
+	}
+	s.currentSystem.Store(&view)
 	s.placement.Store(image)
 	s.dirtyVolumeAuthority()
 }

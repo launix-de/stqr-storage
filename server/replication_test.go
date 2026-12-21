@@ -379,12 +379,41 @@ func TestDaemonReplicationQuotaCountsLogicalOnceAndPhysicalPerCopy(t *testing.T)
 	}
 }
 
-func TestDaemonReplicaCapacityRejectionAbortsAndReleasesPrimary(t *testing.T) {
+func twoCopyOwners(t *testing.T, name string, size int64, id volume.ObjectID) (*daemonTestNode, *daemonTestNode, *Bucket, principal, client.RangeEntry) {
+	t.Helper()
 	source, target := startAutomaticDaemonPair(t, false)
-	addTestVolume(t, source.node, "data", "hdd", 1<<20)
-	peerVolume := addTestVolume(t, target.node, "data", "hdd", 1<<20)
+	addTestVolume(t, source.node, "data", "hdd", size)
+	addTestVolume(t, target.node, "data", "hdd", size)
+	awaitReplicaDestinations(t, source.node, 2)
+	group := volume.ID(client.NewRequestID())
+	storage := storagePolicy(DefaultBucketPolicy())
+	storage.Redundancy = BucketRedundancy{Mode: "replication", Replicas: 2, ACK: "all"}
+	centralPGRequest(t, source.node, group, 0, PlacementMask{NodeSelection: "all", Storage: &storage})
+	b := replicaTestBucket(t, source.node, group, name)
+	actor := userPrincipal(t, source.node)
+	row, ok := source.node.placement.Load().lookup(client.ID(b.ID()), client.ObjectID(id))
+	if !ok || len(row.Locations) != 2 {
+		t.Fatal("missing initial replica set", row)
+	}
+	if row.Locations[0].Node == target.node.scopes.node {
+		source, target = target, source
+	}
+	b, err := source.node.Bucket(b.ID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if row.Locations[0].Node != source.node.scopes.node || row.Locations[1].Node != target.node.scopes.node {
+		t.Fatal("unexpected owners", row)
+	}
+	return source, target, b, actor, row
+}
+
+func TestDaemonReplicaCapacityRejectionAbortsAndReleasesPrimary(t *testing.T) {
+	id := volume.ObjectID{5}
+	_, target, b, actor, row := twoCopyOwners(t, "capacity-abort", 1<<20, id)
+	// Fill only the follower after the solver has selected both owners.
 	target.node.mu.RLock()
-	peerStore := target.node.volumes[peerVolume.VolumeID].store
+	peerStore := target.node.volumes[row.Locations[1].Volume.String()].store
 	target.node.mu.RUnlock()
 	h, err := peerStore.Open(true)
 	if err != nil {
@@ -395,26 +424,8 @@ func TestDaemonReplicaCapacityRejectionAbortsAndReleasesPrimary(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	deadline := time.Now().Add(10 * time.Second)
-	for {
-		dest, _ := source.node.scopes.destinations(BucketDescription{Policy: DefaultBucketPolicy()})
-		if len(dest) >= 2 {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("missing peer volume")
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
-	group := volume.ID(client.NewRequestID())
-	storage := storagePolicy(DefaultBucketPolicy())
-	storage.Redundancy = BucketRedundancy{Mode: "replication", Replicas: 2, ACK: "all"}
-	centralPGRequest(t, source.node, group, 0, PlacementMask{NodeSelection: "all", Storage: &storage})
-	b := replicaTestBucket(t, source.node, group, "capacity-abort")
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	actor := userPrincipal(t, source.node)
-	id := volume.ObjectID{5}
 	request := volume.Options{RequestID: volume.ID(client.NewRequestID())}
 	payload := bytes.Repeat([]byte{7}, 256<<10)
 	if _, err = b.Put(ctx, actor, id, payload, request); statusOf(err) != 507 {
@@ -432,40 +443,18 @@ func TestDaemonReplicaCapacityRejectionAbortsAndReleasesPrimary(t *testing.T) {
 }
 
 func TestDaemonPrimaryRestartAbortsOrphanedPrepareWithoutLosingAcknowledgedData(t *testing.T) {
-	source, target := startAutomaticDaemonPair(t, false)
-	left := addTestVolume(t, source.node, "data", "hdd", 8<<20)
-	right := addTestVolume(t, target.node, "data", "hdd", 8<<20)
-	deadline := time.Now().Add(10 * time.Second)
-	for {
-		dest, _ := source.node.scopes.destinations(BucketDescription{Policy: DefaultBucketPolicy()})
-		if len(dest) >= 2 {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("missing replica volume")
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
-	group := volume.ID(client.NewRequestID())
-	storage := storagePolicy(DefaultBucketPolicy())
-	storage.Redundancy = BucketRedundancy{Mode: "replication", Replicas: 2, ACK: "all"}
-	centralPGRequest(t, source.node, group, 0, PlacementMask{NodeSelection: "all", Storage: &storage})
-	b := replicaTestBucket(t, source.node, group, "orphan-recovery")
-	actor := userPrincipal(t, source.node)
+	id := volume.ObjectID{3}
+	source, target, b, actor, entry := twoCopyOwners(t, "orphan-recovery", 8<<20, id)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	id := volume.ObjectID{3}
 	if _, err := b.Put(ctx, actor, id, []byte("base"), volume.Options{RequestID: volume.ID(client.NewRequestID())}); err != nil {
 		t.Fatal(err)
 	}
-	entry, _ := source.node.placement.Load().lookup(client.ID(b.ID()), client.ObjectID(id))
+
 	binding := volume.ReplicaBinding{Epoch: entry.OwnerEpoch, Sequence: 100, SetHash: replicaSetHash(b.ID(), entry)}
 	request := volume.Options{RequestID: volume.ID(client.NewRequestID())}
 	for i, node := range []*Server{source.node, target.node} {
-		vid := left.VolumeID
-		if i == 1 {
-			vid = right.VolumeID
-		}
+		vid := entry.Locations[i].Volume.String()
 		node.mu.RLock()
 		store := node.volumes[vid].store
 		node.mu.RUnlock()
@@ -479,15 +468,11 @@ func TestDaemonPrimaryRestartAbortsOrphanedPrepareWithoutLosingAcknowledgedData(
 			t.Fatal(err)
 		}
 	}
-	primary, followerNode := source, target
-	if entry.Locations[0].Node == target.node.control.ledger.node {
-		primary, followerNode = target, source
-	} else if entry.Locations[0].Node != source.node.control.ledger.node {
-		t.Fatal("replica primary is neither test node", entry.Locations[0].Node)
+	source = restartDaemonTestNode(t, source)
+	b, err := source.node.Bucket(b.ID())
+	if err != nil {
+		t.Fatal(err)
 	}
-	primary = restartDaemonTestNode(t, primary)
-	b, _ = primary.node.Bucket(b.ID())
-	actor = userPrincipal(t, primary.node)
 	if _, err := b.Append(ctx, actor, id, []byte("?"), request); statusOf(err) != 409 {
 		t.Fatal("orphan did not retain its abort outcome", err)
 	}
@@ -496,7 +481,7 @@ func TestDaemonPrimaryRestartAbortsOrphanedPrepareWithoutLosingAcknowledgedData(
 		t.Fatal("unacknowledged prepare overwrote confirmed data", string(data), err)
 	}
 	next := volume.Options{RequestID: volume.ID(client.NewRequestID())}
-	deadline = time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(10 * time.Second)
 	for {
 		_, err = b.Append(ctx, actor, id, []byte("!"), next)
 		if err == nil {
@@ -507,7 +492,7 @@ func TestDaemonPrimaryRestartAbortsOrphanedPrepareWithoutLosingAcknowledgedData(
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
-	follower, _ := followerNode.node.Bucket(b.ID())
+	follower, _ := target.node.Bucket(b.ID())
 	data, _, err = follower.Get(ctx, actor, id)
 	if err != nil || string(data) != "base!" {
 		t.Fatal("follower did not reconcile abort/new write", string(data), err)

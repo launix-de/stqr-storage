@@ -7,7 +7,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"io"
-	"net/http/httptest"
 	"os"
 	"os/exec"
 	"testing"
@@ -21,7 +20,7 @@ func TestDashboardBucketMigrationBrowser(t *testing.T) {
 	if os.Getenv("STQR_TEST_BROWSER_MODULE") == "" {
 		t.Skip("set STQR_TEST_BROWSER_MODULE for Playwright")
 	}
-	s := testServer(t)
+	s := startDaemonTestNode(t, t.TempDir()+"/node.yaml", nil, true).node
 	addTestVolume(t, s, "migration-data", "hdd", 64<<20)
 	user := bucketProtocolUser(t, s)
 	b, _ := createProtocolBucket(t, s, "migration-source")
@@ -38,10 +37,8 @@ func TestDashboardBucketMigrationBrowser(t *testing.T) {
 	if _, status, reply := adminBucketMessage(t, s, client.BucketGrant, grant.B); status != 200 {
 		t.Fatal("grant", status, reply)
 	}
-	host := httptest.NewServer(s.Handler())
-	defer host.Close()
 	admin := s.cfg.Auth.BootstrapAdmin
-	input, _ := json.Marshal(map[string]string{"url": host.URL, "username": admin.Username, "password": admin.Password,
+	input, _ := json.Marshal(map[string]string{"url": s.cfg.Node.Advertise, "username": admin.Username, "password": admin.Password,
 		"bucketID": b.ID().String(), "userID": user.ID, "userPassword": "bucket-test-password", "objectID": hex.EncodeToString(object[:]), "secret": string(secret)})
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 	defer cancel()

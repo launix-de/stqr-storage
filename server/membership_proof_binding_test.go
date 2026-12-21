@@ -16,6 +16,9 @@ func TestMembershipProofRequiresLiveExactAdmissionAndRejectsUnguardedAbsence(t *
 	addTestVolume(t, s, "proof-binding", "hdd", 8<<20)
 	b, _ := createProtocolBucket(t, s, "proof-binding")
 	unpinTestBucket(t, s, b)
+	if err := s.ensureVolumeAuthority(); err != nil {
+		t.Fatal(err)
+	}
 	for _, v := range b.volumesFor(b.storageDescription()) {
 		if err := v.WarmKeyMembership(context.Background()); err != nil {
 			t.Fatal(err)

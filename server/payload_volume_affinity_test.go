@@ -14,10 +14,10 @@ import (
 )
 
 func TestPayloadReservationVolumeKeepsFundedEligibleAllocation(t *testing.T) {
-	s := testServer(t)
+	s := storageTestServer(t)
 	owner := addReplicaDataVolume(t, s, "reserved-owner", "hdd", 8<<20)
-	other := addReplicaDataVolume(t, s, "other-owner", "hdd", 8<<20)
 	b, _ := createProtocolBucket(t, s, "reserved-affinity")
+	other := addReplicaDataVolume(t, s, "other-owner", "hdd", 8<<20)
 	key := volume.Key{Bucket: b.ID(), Object: volume.ObjectID{0xda}}
 	data := bytes.Repeat([]byte{0x73}, 1<<20)
 	opts := volume.Options{Accepted: true, RequestID: volume.ID(client.NewRequestID()), DeferPayloadPreconditions: true}
@@ -34,9 +34,12 @@ func TestPayloadReservationVolumeKeepsFundedEligibleAllocation(t *testing.T) {
 	}
 	// This is the real capacity inversion: the allocation itself makes the
 	// other volume rank higher. Re-ranking must not discard a funded owner.
+	if other.Stats().AdmissionFreePhysical <= owner.Stats().AdmissionFreePhysical {
+		t.Fatal("reservation did not invert free capacity")
+	}
 	ranked, _, _, err := b.selectVolume(b.storageDescription(), key, opts.RequestID, true)
-	if err != nil || ranked != other {
-		t.Fatal("fixture did not invert create capacity", ranked, err)
+	if err != nil || ranked != owner {
+		t.Fatal("creation ignored solver pin after capacity inversion", ranked, err)
 	}
 	beforeOwner, beforeOther := owner.IOStats(), other.IOStats()
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)

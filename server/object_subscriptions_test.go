@@ -304,7 +304,6 @@ func TestDaemonSubscriptionResyncsBeforeRangeHandoff(t *testing.T) {
 		t.Fatal(err)
 	}
 	splitNext(t, plan, source, target)
-	publishDaemonMove(t, ctx, source.node, plan)
 	if err = source.node.scopes.move(ctx, plan); err != nil {
 		t.Fatal(err)
 	}
@@ -538,8 +537,8 @@ func TestSubscriptionStoreCoalescesParallelColdReaders(t *testing.T) {
 func TestSubscriptionStorePausedOwnerDoesNotBlockIndependentRange(t *testing.T) {
 	source, target := startAutomaticDaemonPair(t, false)
 	addTestVolume(t, source.node, "data", "hdd", 8<<20)
-	addTestVolume(t, target.node, "data", "hdd", 8<<20)
 	b, _ := createProtocolBucket(t, source.node, "subscription-independent")
+	addTestVolume(t, target.node, "data", "hdd", 8<<20)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	admin := source.node.cfg.Auth.BootstrapAdmin
@@ -571,6 +570,7 @@ func TestSubscriptionStorePausedOwnerDoesNotBlockIndependentRange(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
+	publishDaemonMove(t, ctx, source.node, plan)
 	if err = source.node.scopes.move(ctx, plan); err != nil {
 		t.Fatal(err)
 	}
