@@ -117,14 +117,14 @@ func (r *rangeManager) replicaLocationState(loc client.Location) (online, draini
 // EVERYWHERE shrinks only as part of an explicitly requested membership leave.
 // Each removal commits a smaller active set through the existing fenced
 // handoff. Writes still require the mapped primary and every active replica.
-func (r *rangeManager) replicaRemovalCount(goal BucketPolicy) int {
+func (r *rangeManager) replicaRemovalCount(goal BucketPolicy, policies *placementGroupImage) int {
 	s := r.server
 	view := s.currentSystem.Load()
-	need := s.requiredReplicas(goal, view.manifest.Membership)
+	need := requiredReplicas(goal, view.manifest.Membership, policies)
 	if goal.PlacementMode != "everywhere" || goal.Redundancy.Mode != "replication" || view.manifest.ReplicationProtocol < 2 {
 		return need
 	}
-	mask, ok := s.placementGroups.Load().mask(goal.PlacementGroup, goal.PlacementMaskVersion)
+	mask, ok := policies.mask(goal.PlacementGroup, goal.PlacementMaskVersion)
 	if !ok {
 		return need
 	}

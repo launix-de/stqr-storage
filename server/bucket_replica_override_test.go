@@ -4,6 +4,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -221,6 +222,23 @@ func TestBucketReplicaOverrideRejectsInsufficientSpace(t *testing.T) {
 	}
 	if status := requestBucketCopies(t, source.node, b, 2); status < 400 {
 		t.Fatal("accepted a replica that does not fit", status)
+	}
+	storage.Redundancy = BucketRedundancy{Mode: "replication", Replicas: 2, ACK: "all"}
+	raw, err := json.Marshal(PlacementMask{NodeSelection: "all", Storage: &storage})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := client.Encoder{}
+	e.U16(2)
+	e.ID(client.ID(group))
+	e.U64(1)
+	e.Text("capacity")
+	e.Blob(raw)
+	if _, status, _ := adminBucketMessage(t, source.node, placementGroupSet, e.B); status != 409 {
+		t.Fatal("infeasible PG", status)
+	}
+	if _, ok := source.node.placementGroups.Load().mask(group.String(), 2); ok {
+		t.Fatal("published insufficient capacity")
 	}
 	if b.Describe().DesiredPolicy != nil {
 		t.Fatal("capacity rejection published a goal")

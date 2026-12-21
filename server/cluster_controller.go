@@ -362,7 +362,7 @@ func (c *clusterController) finishReservedChange(ctx context.Context, claim cont
 	if err := c.server.requireReplicaCapabilities(descriptions, required); err != nil {
 		return nil, 0, err
 	}
-	patches, err := c.plannedPatches(ctx, membership, descriptions)
+	patches, err := c.plannedPatches(ctx, membership, descriptions, source.placementGroups.Load())
 	if err != nil {
 		return nil, 0, err
 	}

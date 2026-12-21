@@ -10,7 +10,7 @@ import (
 
 // Each leaf of the common refinement is a single demand. A missing CUR
 // contributes no allocation and no owner. An unavailable owner still has a row.
-func (r *rangeManager) placementShapes(group string, ds []BucketDescription, image *placementImage, hints []rangePressure) ([]placementShape, []client.RangeEntry, map[client.ID]BucketDescription, []int) {
+func (r *rangeManager) placementShapes(group string, ds []BucketDescription, image *placementImage, hints []rangePressure, policies *placementGroupImage) ([]placementShape, []client.RangeEntry, map[client.ID]BucketDescription, []int) {
 	byID := make(map[client.ID]BucketDescription, len(ds))
 	graph, err := cowGraphDescriptions(ds)
 	if err != nil {
@@ -22,7 +22,7 @@ func (r *rangeManager) placementShapes(group string, ds []BucketDescription, ima
 			continue
 		}
 		id := client.ID(newVolumeID(d.ID))
-		if id == (client.ID{}) || (d.Policy.PlacementGroup != group && quotaPolicy(d).PlacementGroup != group) || byID[id].ID != "" {
+		if id == (client.ID{}) || d.Policy.PlacementGroup != group || byID[id].ID != "" {
 			return nil, nil, nil, nil
 		}
 		byID[id] = d
@@ -46,7 +46,7 @@ func (r *rangeManager) placementShapes(group string, ds []BucketDescription, ima
 				return nil, nil, nil, nil
 			}
 			seen[k] = true
-			copies = max(copies, r.replicaRemovalCount(quotaPolicy(byID[k])))
+			copies = max(copies, r.replicaRemovalCount(quotaPolicy(byID[k]), policies))
 			for _, row := range image.bucketEntries(k) {
 				leaves[row.Start] = max(leaves[row.Start], row.PrefixBits)
 			}

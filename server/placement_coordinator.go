@@ -69,7 +69,7 @@ func (r *rangeManager) coordinatedTargets(c *pgRebuildCatalog, group string) (*p
 		return &placementTargetMap{}, nil
 	}
 	run, _ := c.plans.LoadOrStore(group, sync.OnceValues(func() (*placementTargetMap, error) {
-		return r.solveGroup(group, ds)
+		return r.solveGroup(group, ds, r.server.placementGroups.Load())
 	}))
 	result, err := run.(func() (*placementTargetMap, error))()
 	if err != nil {
@@ -114,10 +114,29 @@ func (r *rangeManager) placementPeer(actor client.ID, body []byte) ([]byte, erro
 	var e client.Encoder
 	if action == 3 && hasControlNode(membershipIDs(view.manifest.Membership), actor) {
 		group := d.Text()
+		policies := view.groupImage
+		if data := d.Blob(); len(data) > 0 {
+			var proposed PlacementMask
+			if json.Unmarshal(data, &proposed) != nil {
+				return nil, client.ErrProtocol
+			}
+			object := policies.object
+			object.Groups = slices.Clone(object.Groups)
+			i := slices.IndexFunc(object.Groups, func(g PlacementGroup) bool { return g.ID == group })
+			if i < 0 || object.Groups[i].Desired != nil || proposed.Version != object.Groups[i].Effective.Version+1 {
+				return nil, errControlConflict
+			}
+			object.Groups[i].Desired = &proposed
+			var err error
+			policies, err = compilePlacementGroups(object)
+			if err != nil {
+				return nil, err
+			}
+		}
 		updates := map[string]BucketDescription{}
 		for len(d.B) > 0 && d.Err == nil {
 			var b BucketDescription
-			if json.Unmarshal(d.Blob(), &b) != nil || b.ID == "" || updates[b.ID].ID != "" || quotaPolicy(b).PlacementGroup != group {
+			if json.Unmarshal(d.Blob(), &b) != nil || b.ID == "" || updates[b.ID].ID != "" || b.Policy.PlacementGroup != group {
 				return nil, client.ErrProtocol
 			}
 			updates[b.ID] = b
@@ -127,14 +146,14 @@ func (r *rangeManager) placementPeer(actor client.ID, body []byte) ([]byte, erro
 		}
 		var ds []BucketDescription
 		for _, b := range view.descriptions {
-			if _, changed := updates[b.ID]; !changed && !b.DeletionComplete && b.ID != systemBucket.String() && quotaPolicy(b).PlacementGroup == group {
+			if _, changed := updates[b.ID]; !changed && !b.DeletionComplete && b.ID != systemBucket.String() && b.Policy.PlacementGroup == group {
 				ds = append(ds, b)
 			}
 		}
 		for _, b := range updates {
 			ds = append(ds, b)
 		}
-		plan, err := r.solveGroup(group, ds, true)
+		plan, err := r.solveGroup(group, ds, policies, true)
 		if err != nil {
 			return nil, err
 		}
@@ -211,15 +230,24 @@ func (r *rangeManager) placementPeer(actor client.ID, body []byte) ([]byte, erro
 	return e.B, d.Done()
 }
 
+// Before the change commits, only the current coordinator can obtain
+// authoritative measurements from the owners of the existing group.
+func (r *rangeManager) catalogMembers(d BucketDescription) ([]client.ID, error) {
+	if b, err := r.server.Bucket(newVolumeID(d.ID)); err == nil {
+		d = b.storageDescription()
+	}
+	return r.placementMembers(d)
+}
+
 // A proposer sends only changed placement inputs. Unchanged buckets and
 // their usage are read from the same committed catalog on the coordinator.
-func (r *rangeManager) catalogTargets(ctx context.Context, group string, ds []BucketDescription) (*placementTargetMap, error) {
-	members, err := r.placementMembers(ds[0])
+func (r *rangeManager) catalogTargets(ctx context.Context, group string, ds []BucketDescription, policies *placementGroupImage) (*placementTargetMap, error) {
+	members, err := r.catalogMembers(ds[0])
 	if err != nil {
 		return nil, err
 	}
 	if members[0] == r.node {
-		return r.solveGroup(group, ds, true)
+		return r.solveGroup(group, ds, policies, true)
 	}
 	view := r.server.currentSystem.Load()
 	revisions := map[string]uint64{}
@@ -229,6 +257,19 @@ func (r *rangeManager) catalogTargets(ctx context.Context, group string, ds []Bu
 	byID := map[client.ID]BucketDescription{}
 	e := r.placementRequest(3)
 	e.Text(group)
+	var proposal []byte
+	for _, g := range policies.object.Groups {
+		if g.ID == group && g.Desired != nil {
+			if _, known := view.groupImage.mask(group, g.Desired.Version); !known {
+				proposal, err = json.Marshal(g.Desired)
+				if err != nil {
+					return nil, err
+				}
+			}
+			break
+		}
+	}
+	e.Blob(proposal)
 	for _, b := range ds {
 		byID[client.ID(newVolumeID(b.ID))] = b
 		if rev, ok := revisions[b.ID]; ok && rev == b.Revision {
@@ -262,11 +303,15 @@ func (r *rangeManager) catalogTargets(ctx context.Context, group string, ds []Bu
 	return m, d.Done()
 }
 
-func (r *rangeManager) solveGroup(group string, ds []BucketDescription, fresh ...bool) (*placementTargetMap, error) {
+func (r *rangeManager) solveGroup(group string, ds []BucketDescription, policies *placementGroupImage, fresh ...bool) (*placementTargetMap, error) {
 	if len(ds) == 0 {
 		return nil, errControlConflict
 	}
-	members, err := r.placementMembers(ds[0])
+	membersFor := r.placementMembers
+	if len(fresh) > 0 {
+		membersFor = r.catalogMembers
+	}
+	members, err := membersFor(ds[0])
 	if err != nil || members[0] != r.node {
 		return nil, errControlConflict
 	}
@@ -291,7 +336,7 @@ func (r *rangeManager) solveGroup(group string, ds []BucketDescription, fresh ..
 			r.describePressure(&hints[i])
 		}
 	}
-	shapes, current, dsByID, _ := r.placementShapes(group, ds, incumbents, hints)
+	shapes, current, dsByID, _ := r.placementShapes(group, ds, incumbents, hints, policies)
 	if dsByID == nil {
 		return nil, errControlConflict
 	}
@@ -342,7 +387,7 @@ func (r *rangeManager) solveGroup(group string, ds []BucketDescription, fresh ..
 	if image != r.server.placement.Load() {
 		return nil, errControlConflict
 	}
-	result := r.planTargets(incumbents, group, ds, time.Now(), remote, hints, fresh...)
+	result := r.planTargets(incumbents, group, ds, time.Now(), remote, hints, policies, fresh...)
 	if result == nil {
 		return nil, errControlConflict
 	}

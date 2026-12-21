@@ -138,7 +138,7 @@ func (s *Server) placementIncumbents(cur *placementImage, ds []BucketDescription
 
 // A catalog change can install an initial assignment immediately only for a
 // namespace without a previous owner. Existing authority survives until handoff.
-func (c *clusterController) plannedPatches(ctx context.Context, m client.Membership, ds []BucketDescription) ([]client.MapPatch, error) {
+func (c *clusterController) plannedPatches(ctx context.Context, m client.Membership, ds []BucketDescription, policies *placementGroupImage) ([]client.MapPatch, error) {
 	s := c.server
 	cur := s.placement.Load()
 	view := s.currentSystem.Load()
@@ -164,7 +164,7 @@ func (c *clusterController) plannedPatches(ctx context.Context, m client.Members
 				rows[id][i].PolicyVersion = d.Policy.Version
 			}
 		}
-		group := quotaPolicy(d).PlacementGroup
+		group := d.Policy.PlacementGroup
 		groups[group] = append(groups[group], d)
 	}
 	for group, list := range groups {
@@ -176,7 +176,7 @@ func (c *clusterController) plannedPatches(ctx context.Context, m client.Members
 			if len(rows[client.ID(id)]) == 0 {
 				return true
 			}
-			if d.DesiredPolicy == nil || d.DesiredPolicy.ReplicaOverride <= d.Policy.ReplicaOverride {
+			if d.DesiredPolicy == nil {
 				return false
 			}
 			live, e := s.Bucket(id)
@@ -184,7 +184,7 @@ func (c *clusterController) plannedPatches(ctx context.Context, m client.Members
 		}) {
 			continue
 		}
-		plan, err := s.scopes.catalogTargets(ctx, group, list)
+		plan, err := s.scopes.catalogTargets(ctx, group, list, policies)
 		if err != nil {
 			return nil, err
 		}
@@ -193,7 +193,7 @@ func (c *clusterController) plannedPatches(ctx context.Context, m client.Members
 		}
 		for _, t := range plan.targets {
 			id := t.shape.bucket
-			if _, exists := incumbents.bounds[id]; exists || quotaPolicy(t.description).PlacementGroup != group {
+			if _, exists := incumbents.bounds[id]; exists || t.description.Policy.PlacementGroup != group {
 				continue
 			}
 			row := client.RangeEntry{Start: t.shape.start, PrefixBits: t.shape.bits, PolicyVersion: t.description.Policy.Version, OwnerEpoch: 1, Locations: t.locations, Runtime: t.runtime}

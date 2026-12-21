@@ -87,5 +87,5 @@ func (r *rangeManager) buildPlacementTargets(group string, descriptions []Bucket
 	return r.buildPlacementTargetsAt(group, descriptions, time.Now())
 }
 func (r *rangeManager) buildPlacementTargetsAt(group string, descriptions []BucketDescription, now time.Time, fresh ...bool) *placementTargetMap {
-	return r.planTargets(r.server.placement.Load(), group, descriptions, now, nil, nil, fresh...)
+	return r.planTargets(r.server.placement.Load(), group, descriptions, now, nil, nil, r.server.placementGroups.Load(), fresh...)
 }

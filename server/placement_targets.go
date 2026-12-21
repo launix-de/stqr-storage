@@ -91,13 +91,13 @@ func (r *rangeManager) placementRequired(d BucketDescription, entry client.Range
 // Only add optional read copies on sustained contention. Use hysteresis for
 // creation and retirement. Never publish a partial solution as a valid NEXT.
 
-func (r *rangeManager) planTargets(image *placementImage, group string, descriptions []BucketDescription, now time.Time, remote map[rangeMetricKey]placementMeasurement, hints []rangePressure, fresh ...bool) *placementTargetMap {
+func (r *rangeManager) planTargets(image *placementImage, group string, descriptions []BucketDescription, now time.Time, remote map[rangeMetricKey]placementMeasurement, hints []rangePressure, policies *placementGroupImage, fresh ...bool) *placementTargetMap {
 	s := r.server
 	view := s.currentSystem.Load()
 	if image == nil || view == nil {
 		return nil
 	}
-	shapes, current, byBucket, widths := r.placementShapes(group, descriptions, image, hints)
+	shapes, current, byBucket, widths := r.placementShapes(group, descriptions, image, hints, policies)
 	if byBucket == nil {
 		return nil
 	}
@@ -132,7 +132,7 @@ func (r *rangeManager) planTargets(image *placementImage, group string, descript
 			continue
 		}
 		d.Policy = goal
-		available, _ := r.destinations(d, fresh...)
+		available, _ := r.eligibleDestinations(d, policies, fresh...)
 		for id, needed := range r.capacityNeeds(available, goal) {
 			if needed > 0 {
 				pressured[id] = max(pressured[id], needed)
