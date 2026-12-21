@@ -549,6 +549,14 @@ func checkCopies(t *testing.T, raise, outside bool) {
 		if err := write(b.node); err != nil {
 			t.Fatal(err)
 		}
+		discard := volume.ObjectID{22}
+		victim, err := b.node.Bucket(volume.ID(id))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = victim.Put(ctx, principal{User: admin}, discard, []byte("discard"), volume.Options{RequestID: volume.ID(client.NewRequestID())}); err != nil {
+			t.Fatal(err)
+		}
 		set(1, false)
 		coord := s
 		if b.node.scopes.node.String() < s.scopes.node.String() {
@@ -579,8 +587,84 @@ func checkCopies(t *testing.T, raise, outside bool) {
 		if err := s.checkObjectOwner(volume.ID(id), volume.ObjectID{1}); !errors.As(err, &redirect) || redirect.status() != 302 {
 			t.Fatal("NEW did not redirect to OLD", err)
 		}
+		// Lose the page release notification after OLD has durably advanced.
+		// NEW must resolve ownership from OLD even without restarting either node.
+		r := b.node.scopes
+		src, err := b.node.Bucket(volume.ID(id))
+		if err != nil {
+			t.Fatal(err)
+		}
+		before, _ := b.node.routingPatch(volume.ID(id), volume.ObjectID{1})
+		goal, _ := b.node.currentSystem.Load().next.lookup(id, client.ObjectID{1})
+		plan, ok := r.diffPlacementTarget(placementTarget{description: src.Describe(), shape: placementShape{bucket: id, copies: 1}, locations: goal.Locations}, before)
+		if !ok {
+			t.Fatal("missing move")
+		}
+		if err = r.reserve(plan); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = r.call(ctx, plan.Target, peerRangeReserve, mustRangeWire(plan)); err != nil {
+			t.Fatal(err)
+		}
+		k := volume.Key{Bucket: volume.ID(id), Object: volume.ObjectID{1}}
+		if err = r.sendRecord(ctx, plan, r.sourceVolumes(plan)[0], k, volume.Info{}); err != nil {
+			t.Fatal(err)
+		}
+		msg := rangeMessage(peerRangeSnapshot, plan.id())
+		if _, err = r.call(ctx, plan.Target, peerRangeSnapshot, msg.B); err != nil {
+			t.Fatal(err)
+		}
+		r.mu.Lock()
+		err = r.recordCut(r.txns[plan.id()], plan.id(), &keyCut{Through: k.Object})
+		r.mu.Unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+		dest, err := s.Bucket(volume.ID(id))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, _, e := dest.Get(ctx, principal{User: admin}, k.Object); e != nil || string(got) != "data" {
+			t.Fatal("lost release", string(got), e)
+		}
+		if _, e := dest.Append(ctx, principal{User: admin}, k.Object, []byte("!"), volume.Options{RequestID: volume.ID(client.NewRequestID())}); e != nil {
+			t.Fatal("new write", e)
+		}
+		deleteDone := make(chan error, 1)
+		deletion := volume.Options{RequestID: volume.ID(client.NewRequestID())}
+		go func() { deleteDone <- src.Delete(ctx, principal{User: admin}, discard, deletion) }()
+		for {
+			r.mu.Lock()
+			_, queued := r.txns[plan.id()].priority[discard]
+			r.mu.Unlock()
+			if queued {
+				break
+			}
+			select {
+			case err := <-deleteDone:
+				t.Fatal("premature delete result", err)
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			case <-time.After(time.Millisecond):
+			}
+		}
+		h, err := r.sourceVolumes(plan)[0].Open(false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = h.RecordInfo(volume.Key{Bucket: volume.ID(id), Object: discard})
+		h.Close()
+		if !errors.Is(err, volume.ErrNotFound) {
+			t.Fatal("OLD retained payload", err)
+		}
 		if err := advance(b.node); err != nil && err != errControlConflict {
 			t.Fatal("execute remote", err)
+		}
+		if err = <-deleteDone; !errors.As(err, &redirect) || redirect.patch.Entries[0].Locations[0].Node != s.scopes.node {
+			t.Fatal("DELETE redirect", err)
+		}
+		if err = dest.Delete(ctx, principal{User: admin}, discard, deletion); err != nil {
+			t.Fatal("complete DELETE", err)
 		}
 		if err := advance(coord); err != nil {
 			t.Fatal("complete remote", err)
@@ -590,7 +674,7 @@ func checkCopies(t *testing.T, raise, outside bool) {
 			t.Fatal(err)
 		}
 		got, _, err := bucket.Get(ctx, principal{User: admin}, volume.ObjectID{1})
-		if err != nil || string(got) != "data" {
+		if err != nil || string(got) != "data!" {
 			t.Fatal("remote move", string(got), err)
 		}
 		return

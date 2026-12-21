@@ -167,7 +167,17 @@ func (r *rangeManager) receiveKeyHandoff(m client.Message, actor client.ID, forc
 		if d.Done() != nil {
 			return nil, client.ErrProtocol
 		}
-		return nil, checkpoint()
+		if err := checkpoint(); err != nil {
+			return nil, err
+		}
+		// Once acknowledged, OLD can durably release a page even if the
+		// notification is lost. Probe OLD on ambiguous keys until it arrives.
+		if p.Source != p.Target && !p.ram() && !p.ReplicaAdd && !p.ReplicaRelocate {
+			r.mu.Lock()
+			t.checkCut = true
+			r.mu.Unlock()
+		}
+		return nil, nil
 	}
 	before := store.ImportReservedPhysical()
 	defer r.consumed(t, store, before)
@@ -276,19 +286,47 @@ func (r *rangeManager) guardMutationHandoff(bucket volume.ID, id volume.ObjectID
 			t.deleting.Add(1)
 			return func() { t.deleting.Done(); release() }, nil
 		}
-		if t.priority == nil {
-			t.priority = make(map[volume.ObjectID]struct{})
-		}
-		if len(t.priority) < 256 {
-			t.priority[id] = struct{}{}
-		}
-		if t.changed == nil {
-			t.changed = make(chan struct{})
-		}
+		wait := t.prioritize(id)
 		release()
-		return nil, &rangeSnapshotWait{activation: t.changed}
+		return nil, wait
 	}
 	return release, nil
+}
+
+// Caller holds r.mu. Only unvisited keys need priority slots.
+func (t *rangeTxn) prioritize(id volume.ObjectID) *rangeSnapshotWait {
+	if t.priority == nil {
+		t.priority = make(map[volume.ObjectID]struct{})
+	}
+	if len(t.priority) < 256 {
+		t.priority[id] = struct{}{}
+	}
+	if t.changed == nil {
+		t.changed = make(chan struct{})
+	}
+	return &rangeSnapshotWait{activation: t.changed}
+}
+
+// The local deletion has already released its write guards. OLD can now
+// hand off the hole, then give the client a temporary redirect to NEW.
+func (r *rangeManager) finishDelete(ctx context.Context, bucket volume.ID, id volume.ObjectID) error {
+	for {
+		r.mu.Lock()
+		var wait *rangeSnapshotWait
+		for _, t := range r.activeBucketLocked(bucket) {
+			if t.plan.Source == r.node && t.plan.Target != r.node && t.plan.contains(id) && t.decision == nil && !t.cut.owns(id) && !t.aborted && !t.forceRetired {
+				wait = t.prioritize(id)
+				break
+			}
+		}
+		r.mu.Unlock()
+		if wait == nil {
+			return r.server.checkObjectOwner(bucket, id)
+		}
+		if err := wait.wait(ctx); err != nil {
+			return err
+		}
+	}
 }
 
 func (r *rangeManager) transferPage(ctx context.Context, p rangePlan, t *rangeTxn, v *volume.Volume, rows []volume.ObjectRecord, cut *keyCut) error {
