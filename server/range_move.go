@@ -52,9 +52,6 @@ func (r *rangeManager) moveSerial(ctx context.Context, p rangePlan) (retErr erro
 	if finished {
 		return r.finishPG(ctx, p)
 	}
-	if p.PolicyOnly {
-		return r.movePGPolicyUpdate(ctx, p)
-	}
 	stage = "history transfer"
 	if err := r.sendHistory(ctx, p.Target, id); err != nil {
 		return r.cancelBeforeFence(ctx, p, err)
@@ -67,7 +64,7 @@ func (r *rangeManager) moveSerial(ctx context.Context, p rangePlan) (retErr erro
 	committed := t.decision != nil
 	fenced := t.fenced
 	r.mu.Unlock()
-	if !committed && (p.ReplicaRemove || p.ReplicaPromote) {
+	if !committed && (p.ReplicaRemove || p.ReplicaPromote || p.PolicyOnly) {
 		stage = "replica topology agreement"
 		if err := r.fence(id); err != nil {
 			return err
@@ -89,25 +86,35 @@ func (r *rangeManager) moveSerial(ctx context.Context, p rangePlan) (retErr erro
 				return err
 			}
 		}
-		if err := r.sendReplicaAbortHistory(ctx, p); err != nil {
-			return err
-		}
 		digest := replicaTopologyDigest(p, used)
-		e := rangeMessage(peerReplicaTopologyReady, id)
-		body, err := r.call(ctx, p.Target, peerReplicaTopologyReady, e.B)
-		if err != nil {
-			return err
-		}
-		if p.ReplicaPromote {
-			d := client.Decoder{B: body}
-			body = d.Take(56)
-			if d.U64() != used || d.Done() != nil {
-				return errControlConflict
+		var target client.Proof
+		var err error
+		if p.PolicyOnly {
+			target, err = r.ready(id, digest, false)
+			if err != nil {
+				return err
 			}
-		}
-		target, err := client.DecodeProof(body)
-		if err != nil {
-			return err
+		} else {
+			if err := r.sendReplicaAbortHistory(ctx, p); err != nil {
+				return err
+			}
+
+			e := rangeMessage(peerReplicaTopologyReady, id)
+			body, err := r.call(ctx, p.Target, peerReplicaTopologyReady, e.B)
+			if err != nil {
+				return err
+			}
+			if p.ReplicaPromote {
+				d := client.Decoder{B: body}
+				body = d.Take(56)
+				if d.U64() != used || d.Done() != nil {
+					return errControlConflict
+				}
+			}
+			target, err = client.DecodeProof(body)
+			if err != nil {
+				return err
+			}
 		}
 		source, err := r.ready(id, digest, true, used, 0)
 		if err != nil {

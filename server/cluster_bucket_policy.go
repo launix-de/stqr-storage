@@ -4,14 +4,8 @@ package server
 import (
 	"context"
 	"github.com/launix-de/stqr-storage/client"
-	"github.com/launix-de/stqr-storage/volume"
 )
 
-func samePlacementPolicy(before, after BucketPolicy) bool {
-	after.Version = before.Version
-	after.Limits = before.Limits
-	return before == after
-}
 func (c *clusterController) finishBucketPolicies(ctx context.Context) {
 	s := c.server
 	l := c.coordinator.ledger
@@ -31,26 +25,10 @@ func (c *clusterController) finishBucketPolicies(ctx context.Context) {
 		if status == nil || status.Ranges == 0 || status.MinimumCopies == 0 {
 			continue
 		}
-		if description.Policy.PlacementGroup != "" {
-			if !s.policyRangesReady(id, description.DesiredPolicy.Version) {
-				continue
-			}
-		} else if !samePlacementPolicy(description.Policy, *description.DesiredPolicy) && !s.replicaPolicyInPlace(description) {
-			if err := s.scopes.syncGlobalArchives(ctx); err != nil {
-				return
-			}
-			id, err := bucketID(description.ID)
-			if err != nil {
-				return
-			}
-			if !s.policyRangesReady(id, description.DesiredPolicy.Version) {
-				continue
-			}
+		if !s.replicaPolicyInPlace(description) {
+			continue
 		}
-		bucket, err := bucketID(description.ID)
-		if err != nil {
-			return
-		}
+		bucket := id
 		_, _, _ = c.changeScoped(ctx, nil, func() (*adminDraft, error) {
 			b, err := s.Bucket(bucket)
 			if err != nil {
@@ -64,7 +42,7 @@ func (c *clusterController) finishBucketPolicies(ctx context.Context) {
 			if request == nil {
 				return nil, errControlConflict
 			}
-			if expected.Policy.PlacementGroup != "" && !s.policyRangesReady(bucket, expected.DesiredPolicy.Version) {
+			if !s.replicaPolicyInPlace(expected) {
 				return nil, errControlConflict
 			}
 
@@ -105,13 +83,4 @@ func (c *clusterController) finishBucketPolicies(ctx context.Context) {
 		}, nil, nil, []client.ID{client.ID(bucket)})
 		return
 	}
-}
-
-func (s *Server) policyRangesReady(bucket volume.ID, version uint64) bool {
-	image := s.placement.Load()
-	if image == nil {
-		return false
-	}
-	counters, ok := image.counters[client.ID(bucket)]
-	return ok && len(counters.versions) == 1 && counters.versions[version] > 0
 }

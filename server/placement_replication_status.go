@@ -15,9 +15,8 @@ type bucketReplicationStatus struct {
 }
 
 type placementBucketCounters struct {
-	copies   map[int]uint64
-	states   [6]uint64
-	versions map[uint64]uint64
+	copies map[int]uint64
+	states [6]uint64
 }
 
 type groupReplicationStatus struct {

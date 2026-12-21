@@ -223,11 +223,21 @@ func TestDaemonQuotaMovesLiveBytesAndChangesLimits(t *testing.T) {
 			t.Fatal("quota change", limit, status, "want", want)
 		}
 	}
-	// Shrinking checks both owners under the durable bucket fence. Raising
-	// and subsequently restoring a limit creates a new, non-ABA quota epoch.
+	// A raise retains grants. A shrink must establish a new non-ABA epoch.
 	original := findQuota(source.node.currentSystem.Load(), client.ID(draft.ID())).Epoch
 	setLimit(900<<10, 507)
+	beforeRaise := findQuota(source.node.currentSystem.Load(), client.ID(draft.ID()))
 	setLimit(3<<20, 200)
+	raised := findQuota(source.node.currentSystem.Load(), client.ID(draft.ID()))
+	if raised.Epoch != original || raised.Limit != 3<<20 || beforeRaise.Limit != 2<<20 {
+		t.Fatal("growth replaced the credit epoch or mutated the prior generation")
+	}
+	for i, n := range raised.Nodes {
+		old := beforeRaise.Nodes[i]
+		if n.Grants != old.Grants || n.Ranges != old.Ranges || n.Bytes < old.Bytes {
+			t.Fatal("growth disturbed prior transfers", old, n)
+		}
+	}
 	setLimit(2<<20, 200)
 	current := findQuota(source.node.currentSystem.Load(), client.ID(draft.ID()))
 	if current.Epoch == original {

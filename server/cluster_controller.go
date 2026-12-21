@@ -793,7 +793,7 @@ func (s *Server) executeGlobalAdmin(m client.Message, actor principal) ([]byte, 
 	}
 	var placement []client.ID
 	affected := frozen
-	if m.Opcode == client.BucketSetPolicy || m.Opcode == bucketSetPlacementGroup || m.Opcode == placementGroupSet {
+	if m.Opcode == client.BucketSetQuota || m.Opcode == client.BucketSetPolicy || m.Opcode == bucketSetPlacementGroup || m.Opcode == placementGroupSet {
 		frozen = nil
 		for _, id := range affected {
 			b, err := s.Bucket(volume.ID(id))
@@ -802,7 +802,16 @@ func (s *Server) executeGlobalAdmin(m client.Message, actor principal) ([]byte, 
 			}
 			d := b.storageDescription()
 			metadata := quotaPolicy(d).Limits.Guaranteed == 0
-			if m.Opcode == client.BucketSetPolicy {
+			if m.Opcode == client.BucketSetQuota {
+				dec := client.Decoder{B: m.Body[16:]}
+				next, _, err := decodeBucketLimits(&dec)
+				if err != nil {
+					return nil, 0, err
+				}
+				current := d.Policy.Limits
+				metadata = metadata && !current.Unlimited && !next.Unlimited && next.Absolute >= current.Absolute
+				metadata = metadata && next.Guaranteed == 0 && current.Accounting == next.Accounting
+			} else if m.Opcode == client.BucketSetPolicy {
 				_, _, state, next := decodeBucketPolicy(&client.Decoder{B: m.Body})
 				metadata = metadata && next.Limits == d.Policy.Limits && state == d.State
 			}

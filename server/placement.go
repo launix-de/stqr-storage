@@ -65,7 +65,6 @@ func buildPlacement(patches []client.MapPatch) (*placementImage, error) {
 			counters := image.counters[p.Bucket]
 			if counters.copies == nil {
 				counters.copies = make(map[int]uint64)
-				counters.versions = make(map[uint64]uint64)
 			}
 			copies := 0
 			if r.State != 4 && r.State != 5 {
@@ -79,7 +78,6 @@ func buildPlacement(patches []client.MapPatch) (*placementImage, error) {
 			if int(r.State) < len(counters.states) {
 				counters.states[r.State]++
 			}
-			counters.versions[r.PolicyVersion]++
 			image.counters[p.Bucket] = counters
 			if r.State == 0 && len(r.Locations) > 1 {
 				image.primaries[r.Locations[0].Node]++

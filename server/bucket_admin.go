@@ -43,6 +43,17 @@ func encodeBucketAck(operation string, id volume.ID, running bool) []byte {
 	e.ID(client.ID(id))
 	return e.B
 }
+func decodeBucketLimits(d *client.Decoder) (BucketLimits, uint64, error) {
+	accounting := d.U8()
+	limits := BucketLimits{Guaranteed: d.U64(), Unlimited: d.Bool(), Absolute: d.U64(), MetadataReservePPM: d.U32()}
+	expected := d.U64()
+	if accounting > 1 {
+		return limits, 0, ErrBucketInvalid
+	}
+	limits.Accounting = []string{"logical", "physical"}[accounting]
+	return limits, expected, d.Done()
+}
+
 func decodeBucketPolicy(d *client.Decoder) (volume.ID, string, BucketState, BucketPolicy) {
 	id := volume.ID(d.ID())
 	version := d.U64()
@@ -453,14 +464,9 @@ func (s *Server) executeBuckets(m client.Message, p principal) ([]byte, int, err
 					}
 					description.Grants = out
 				case client.BucketSetQuota:
-					accounting := d.U8()
-					g := d.U64()
-					unlimited := d.Bool()
-					absolute := d.U64()
-					overhead := d.U32()
-					expected := d.U64()
-					if accounting > 1 {
-						return nil, 0, ErrBucketInvalid
+					limits, expected, err := decodeBucketLimits(&d)
+					if err != nil {
+						return nil, 0, err
 					}
 					if expected != description.Policy.Version {
 						return nil, 0, ErrBucketConflict
@@ -469,7 +475,7 @@ func (s *Server) executeBuckets(m client.Message, p principal) ([]byte, int, err
 						return nil, 0, ErrBucketInvalid
 					}
 					description.Policy.Version++
-					description.Policy.Limits = BucketLimits{Accounting: []string{"logical", "physical"}[accounting], Guaranteed: g, Unlimited: unlimited, Absolute: absolute, MetadataReservePPM: overhead}
+					description.Policy.Limits = limits
 				}
 			}
 		}

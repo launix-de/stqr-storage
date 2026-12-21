@@ -203,3 +203,19 @@ func TestPlacementTargetMapExecutesStorageClassDiff(t *testing.T) {
 		}
 	}
 }
+
+func TestPolicyVersionDoesNotMoveIdenticalOwners(t *testing.T) {
+	goal := DefaultBucketPolicy()
+	goal.Version++
+	for _, n := range []int{1, 2} {
+		locs := []client.Location{{Node: client.ID{1}, Volume: client.ID{2}}, {Node: client.ID{3}, Volume: client.ID{4}, Role: 1}}[:n]
+		entry := client.RangeEntry{Locations: locs, OwnerEpoch: 5, PolicyVersion: goal.Version - 1}
+		target := placementTarget{description: BucketDescription{DesiredPolicy: &goal}, locations: locs}
+		if !placementTargetSatisfied(target, entry) {
+			t.Fatalf("version generated a %d-owner move", n)
+		}
+		if _, ok := (&rangeManager{}).diffPlacementTarget(target, client.MapPatch{Entries: []client.RangeEntry{entry}}); ok {
+			t.Fatal("synthetic transfer")
+		}
+	}
+}

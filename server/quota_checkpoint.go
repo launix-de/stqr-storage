@@ -178,7 +178,24 @@ func (c *clusterController) captureQuotaAllocations(ctx context.Context, claim c
 	}
 	var allocations []quotaAllocation
 	var preserved []quotaAllocation
+	var measured []BucketDescription
 	var measure []bool
+	distribute := func(a *quotaAllocation, d BucketDescription, amount uint64) error {
+		i := 0
+		d.Policy = quotaPolicy(d)
+		if d.Policy.PlacementGroup != "" {
+			members, _, err := pgMembersFrom(d, view, groups)
+			if err != nil {
+				return err
+			}
+			i = slices.IndexFunc(a.Nodes, func(n quotaNodeAllocation) bool { return hasControlNode(members, n.Node) })
+		}
+		if i < 0 || len(a.Nodes) == 0 {
+			return volume.ErrFull
+		}
+		a.Nodes[i].Bytes += amount
+		return nil
+	}
 	for _, description := range descriptions {
 		p := quotaPolicy(description)
 		if description.DeletionComplete || description.ID == systemBucket.String() || p.Limits.Unlimited {
@@ -193,6 +210,18 @@ func (c *clusterController) captureQuotaAllocations(ctx context.Context, claim c
 		userDomain := isUserQuotaDescription(description)
 		if userDomain {
 			a.Accounting = userQuotaAccounting
+		}
+		// A limit increase only issues additional credit. Keep every grant and
+		// range watermark intact, including transfers still being journaled.
+		if old != nil && !userDomain && hasControlNode(claim.Placement, a.Bucket) && !hasControlNode(claim.FrozenBuckets, a.Bucket) && !claim.GlobalBarrier && claim.Exclusion == nil && a.Limit > old.Limit && quotaAccounting(old.Accounting) == p.Limits.Accounting && equalControlMembership(membership, view.manifest.Membership) {
+			next := *old
+			next.Nodes = slices.Clone(old.Nodes)
+			if err := distribute(&next, description, a.Limit-old.Limit); err != nil {
+				return nil, err
+			}
+			next.Limit = a.Limit
+			preserved = append(preserved, next)
+			continue
 		}
 		changed := claim.Exclusion != nil || old == nil || old.Limit != a.Limit || !userDomain && quotaAccounting(old.Accounting) != p.Limits.Accounting
 		if userDomain && view != nil && !userDomainMembersEqual(view.descriptions, descriptions, description.PrefixOwnerID) {
@@ -230,6 +259,7 @@ func (c *clusterController) captureQuotaAllocations(ctx context.Context, claim c
 		}
 		allocations = append(allocations, a)
 		measure = append(measure, changed)
+		measured = append(measured, description)
 	}
 	if len(allocations) == 0 {
 		return preserved, nil
@@ -316,35 +346,9 @@ func (c *clusterController) captureQuotaAllocations(ctx context.Context, claim c
 		if len(a.Nodes) == 0 {
 			return nil, errControlConflict
 		}
-		// Retired-node unused credits and newly granted headroom go to an
-		// admitted node. Lending subsequently moves them to actual writers.
-		destination := 0
-		if description := func() BucketDescription {
-			for _, d := range descriptions {
-				if d.ID == a.Bucket.String() {
-					d.Policy = quotaPolicy(d)
-					d.DesiredPolicy = nil
-					return d
-				}
-			}
-			return BucketDescription{}
-		}(); description.Policy.PlacementGroup != "" {
-			members, _, err := pgMembersFrom(description, view, groups)
-			if err != nil {
-				return nil, err
-			}
-			destination = -1
-			for i, node := range a.Nodes {
-				if hasControlNode(members, node.Node) {
-					destination = i
-					break
-				}
-			}
-			if destination < 0 {
-				return nil, volume.ErrFull
-			}
+		if err := distribute(a, measured[i], a.Limit-retained); err != nil {
+			return nil, err
 		}
-		a.Nodes[destination].Bytes += a.Limit - retained
 		sortQuotaNodes(a.Nodes)
 	}
 	allocations = append(allocations, preserved...)

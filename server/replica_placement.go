@@ -29,37 +29,38 @@ func requiredReplicas(p BucketPolicy, membership client.Membership, groups *plac
 	return n
 }
 
-// A new PG version can keep an already valid set. Placement then runs
-// on every required copy under the bucket's control fence; no data handoff is
-// needed merely because the central mask/version number changed.
+// A policy version alone never transfers ownership. A concrete location
+// must satisfy the new mask, class and replica count before publication.
 func (s *Server) replicaPolicyInPlace(d BucketDescription) bool {
-	if d.DesiredPolicy == nil || d.Policy.ReadAcceleration != d.DesiredPolicy.ReadAcceleration {
+	if d.DesiredPolicy == nil {
 		return false
 	}
+	id, err := bucketID(d.ID)
+	image := s.placement.Load()
+	if err != nil || image == nil {
+		return false
+	}
+	goal := *d.DesiredPolicy
 	view := s.currentSystem.Load()
 	if view == nil {
 		return false
 	}
-	goal := *d.DesiredPolicy
+	// A partial generation publishes the full demand. The missing copies
+	// remain visible until eligible nodes join and the next rebuild fills them.
 	need := s.requiredReplicas(goal, view.manifest.Membership)
-	if need < 2 {
-		return false
+	if goal.PlacementGroup != "" {
+		d.Policy = goal
+		members, _, err := pgMembersFrom(d, view, s.placementGroups.Load())
+		if err != nil {
+			return false
+		}
+		need = min(need, len(members))
 	}
-	id, err := bucketID(d.ID)
-	if err != nil {
-		return false
-	}
-	entries := s.placement.Load().bucketEntries(client.ID(id))
-	if len(entries) == 0 {
-		return false
-	}
+	entries := image.bucketEntries(client.ID(id))
 	for _, entry := range entries {
-		if entry.State != 0 || len(entry.Locations) < 2 || len(entry.Locations) > need {
-			return false
-		}
-		if !s.replicaLocationsSatisfy(goal, entry.Locations) {
+		if entry.State != 0 || len(entry.Locations) != need || !s.replicaLocationsSatisfy(goal, entry.Locations) {
 			return false
 		}
 	}
-	return true
+	return len(entries) > 0
 }

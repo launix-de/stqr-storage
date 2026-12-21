@@ -167,7 +167,7 @@ func (r *rangeManager) placementRequired(d BucketDescription, entry client.Range
 			}
 		}
 	}
-	return !valid || d.DesiredPolicy != nil && entry.PolicyVersion != goal.Version
+	return !valid
 }
 
 func (r *rangeManager) planTargets(group string, descriptions []BucketDescription, now time.Time, remote map[rangeMetricKey]placementMeasurement, fresh ...bool) *placementTargetMap {
@@ -626,7 +626,7 @@ func placementTargetSatisfied(target placementTarget, entry client.RangeEntry) b
 			return false
 		}
 	}
-	return target.description.DesiredPolicy == nil || entry.PolicyVersion == target.description.DesiredPolicy.Version
+	return true
 }
 
 // Compile one CURRENT -> target-map difference using the existing durable
@@ -748,20 +748,7 @@ func (r *rangeManager) diffPlacementTarget(target placementTarget, before client
 			return makePlan(next[0], next, false, false, true, false)
 		}
 	}
-	if d.DesiredPolicy != nil && entry.PolicyVersion != goal.Version {
-		if len(entry.Locations) == 1 {
-			return makePlan(entry.Locations[0], nil, false, false, false, false)
-		}
-		if d.Policy.PlacementGroup == "" {
-			return rangePlan{}, false
-		}
-		after := entry
-		after.OwnerEpoch++
-		after.PolicyVersion = goal.Version
-		p := rangePlan{Attempt: client.NewRequestID(), Before: before, After: before, Moving: entry, Source: r.node, Target: r.node, Volume: volume.ID(entry.Locations[0].Volume), PolicyOnly: true}
-		p.After.Entries = []client.RangeEntry{after}
-		return p, p.validate() == nil
-	}
+
 	return rangePlan{}, false
 }
 
