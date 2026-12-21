@@ -66,11 +66,10 @@ condition differs from an expected length of zero.
 - **CAS scope** `0` compares and overwrites equal-sized ranges in place.
   Scope `1` compares the whole object at offset zero and permits a length
   change. Each byte string is limited to 1 MiB. See §10.6 for missing objects.
-- **Data** uses `Transfer(mode, total_length, inline)`. Mode `0` carries the
-  bytes inline. For mode `1`, leave inline empty, send
-  `TRANSFER_CHUNK(operation, part_index, offset, data)` and finish with
-  `TRANSFER_END(operation, total_length)`. Use `CANCEL(operation)` to request
-  cancellation. A lost response leaves the outcome uncertain (§10.3).
+- **Data** belongs to the original object operation. The transport can
+  stream a large payload without extra client operations. Use
+  `CANCEL(operation)` to request cancellation. A lost response leaves the
+  outcome uncertain (§10.3).
 
 ### Observe changes and sync writes
 
@@ -80,8 +79,6 @@ condition differs from an expected length of zero.
 | `INVALIDATE(ref, subscription, ranged, offset, length, resume?)` | Return the same initial snapshot, then send one payload-free invalidation and retire the subscription. |
 | `SUBSCRIPTION_ACK(subscription, through_cursor)` | Acknowledge updates through the cursor without a response. |
 | `UNSUBSCRIBE(subscription)` | Stop updates. |
-| `OBJECT_SHARE(ref, subscription, ranged, offset, length, resume?, exclusive)` | Acquire a whole-object snapshot with a shared read or exclusive write grant. Use false, zero, zero and no resume for the window and cursor fields. |
-| `SHARE_RELEASE(subscription, grant, dirty, data_if_dirty)` | Release the initial cursor as the grant, supplying replacement bytes only for a modified write grant. |
 | `OBJECT_ACCEPTED(ref, opcode, remaining_mutation_body)` | Return the mutation result and a commit mark in header 48. Encode the reference only once. |
 | `BUCKET_SYNC(bucket, mark)` | Confirm a bucket prefix identified by the issuing node's boot ID and sequence. Return the confirmed mark. |
 | `CONNECTION_SYNC()` | Confirm preceding operations on this connection. Return boot ID and receive cut. |
@@ -1287,7 +1284,20 @@ CAS has the same visibility, retry and sync rules as PUT. Clients can use CAS fo
 
 ### 10.7 SUBSCRIBE, INVALIDATE and UNSUBSCRIBE (Optional Capability)
 
-Invalidating subscriptions clears client caches. A write operation does not require a preceding GET. CAS (Conditional Atomic Swap) is only necessary when a true comparison condition is met.
+A cached value may be stale while an invalidation is in flight. The writer
+does not wait for cache eviction. On notification discard both the snapshot
+and derived views, then refresh on demand. Protect edits that depend on
+what was read with CAS. A failed comparison changes nothing.
+
+Use one GET for a coherent snapshot of an entire object, including when
+its response is streamed. Each GET_RANGE is individually consistent.
+Separate GET_RANGE calls may observe different states. A filesystem may
+enumerate fixed-size directory entries with aligned range reads. Each
+complete entry is readable independently. Concurrent changes may cause
+entries to be skipped or repeated. Variable-length formats must establish
+record boundaries before decoding.
+
+An unconditional write requires no preceding GET. Use compare-and-swap (CAS) only when the operation depends on a comparison.
 
 - `SUBSCRIBE` is a request with a bucket/object ID, optional byte range, and resume cursor. Initially, it provides a consistent snapshot along with the subscription ID and associated cursor, similar to GET/GET_RANGE. Subsequent `OBJECT_UPDATE` pushes provide complete or ranged changes, APPEND ranges, TRUNC lengths, and DELETE events, until UNSUBSCRIBE is performed. Permission checking corresponds to GET; changes to permissions terminate the affected subscriptions.
 - `INVALIDATE` uses the same whole-object/range parameters and initially provides the same snapshot as SUBSCRIBE. After the first change, an `OBJECT_UPDATE` with `change=6 INVALIDATED` and without data indicates the invalidity of the snapshot; the subscription ends at this point. If a connection is lost or RESYNC_REQUIRED is triggered, the snapshot is also discarded. A client cannot use the old data after receiving the signal.
@@ -1438,7 +1448,8 @@ A Go `net/http` server running as a daemon serves the dashboard, administration 
 
 ```text
 Message := version:u8=1 kind:u8 opcode:u16 id:ID body:bytes-to-message-end
-kind := 0 FIRE_AND_FORGET | 1 REQUEST | 2 RESPONSE | 3 PUSH
+kind := 0 FIRE_AND_FORGET | 1 REQUEST | 2 RESPONSE | 3 PUSH | 4 CONTINUATION
+ContinuationBody := parent:ID total_length:u64 offset:u64 data:Blob
 ResponseBody := status:V follow_header:Blob result:opcode-specific
 follow_header := Vec(TLV)
 TLV := tag:V value:Blob
@@ -1470,8 +1481,9 @@ Precondition = expected_length:Opt(u64),absent:Bool,compare:Opt(ByteCompare)
 ReadCondition = expected_length:Opt(u64),offset:u64,bytes:Blob
 RangeResult = offset:u64,length:u64,total_length:u64
 Transfer = mode:u8,total_length:u64,inline:Blob
-  # Mode 0 INLINE carries all bytes. Mode 1 STREAM leaves inline empty.
-  # CHUNK/TRANSFER_END use the original message ID as operation_id.
+  # Mode 0 INLINE carries all bytes. Mode 2 STREAM leaves inline empty.
+  # A continuation carries the original opcode and has its own envelope ID.
+  # Its parent identifies the request. Complete the body at total_length.
 NodeAddress = node:ID,addresses:Vec(Text)
 Location = node:ID,volume:ID,role:u8,actual_class:u8,fragment_index:u16,flags:u32
 RangeEntry = start:OID,prefix_bits:u16,policy_version:u64,owner_epoch:u64,
@@ -1563,15 +1575,12 @@ All `=>` layouts describe the `result` of a successful RESPONSE. Without `=>` an
 | 0x0002 | PING / All / Q/F | `nonce:u64` => `nonce:u64` |
 | 0x0003 | GOAWAY / Server / P | `reason:u8,operation:ID,addresses:Vec(NodeAddress),membership:u64,map_revision:u64` |
 | 0x0004 | EVENT / Server / P | `cause:ID,status:V,message:Text` |
-| 0x0005 | TRANSFER_CHUNK / Transfer Owner / F/P | `operation:ID,part_index:u64,offset:u64,data:Blob` |
-| 0x0006 | TRANSFER_END / Transfer Owner / F/P | `operation:ID,total_length:u64` |
 | 0x0007 | CANCEL / All / F | `operation:ID` |
 | 0x0008 | STATS_GET / Admin, Node / Q | `filter:StatsFilter` => `snapshot:StatsSnapshot` or streamed as StatsPart pushes, resulting in `subscription:ID,snapshot_count:u32` |
 | 0x0009 | STATS_SUBSCRIBE / Admin, Node / Q/F | `subscription:ID,filter:StatsFilter,interval_ms:u32` => `subscription:ID` |
 | 0x000a | STATS_UNSUBSCRIBE / Admin, Node / Q/F | `subscription:ID` |
 | 0x000b | STATS_SNAPSHOT / Server / P | `subscription:ID,part:StatsPart` |
 | 0x000c | MAP_PATCH / Server / P | `patch:MapPatch` |
-| 0x000d | TRANSFER_BEGIN / Server / P | `operation:ID,total_length:u64,info:Opt(ObjectInfo),range:Opt(RangeResult)` |
 
 `REBUILD_CONFLICT/REBUILD_ABORT` are reserved preliminary messages. Their necessity, along with Reason codes and precise race semantics, will only be determined after §4.2 stress tests; do not derive a fixed GRANT/ABORT implementation from this catalog. Once a mandatory coordinator binding is established, a rejected plan will be corrected by the same coordinator; COPY/Progress identifiers always refer to the same Range/Round state.
 
@@ -1612,8 +1621,6 @@ Normal clients receive only object access and the necessary routing/bucket infor
 | 0x011c | BUCKET_OBJECT_LEASE / Q | `ObjectRef,readonly:Bool` => `mode:u8=1,token:ID`; general exclusive object lease for all members. READ as well as RW WRITE for acquisition; each object operation retains its regular grant, DELETE always requires DELETE. RO prohibits all mutations. The old name BUCKET_BLOCK_MAINTENANCE remains as an SDK alias. The server does not interpret FS/disk/stripe formats. The original session remains bound, routed helper sockets carry out the grant in the header X-STQR-Maintenance. General object leases allow internal range migrations; clones follow §5.9. Space pressure goes to the solver. In case of a 503 due to failure, §14.1 applies. 507 only applies when there is no suitable cluster space. |
 | 0x011d | BUCKET_MAINTENANCE_END / Q | `ObjectRef` => empty; only the original Owner session; ALL share before ACK |
 | 0x0123 | INVALIDATE / Q | `object:ObjectRef,subscription:ID,ranged:Bool,offset:u64,length:u64,resume:Opt(u64)` => once `subscription:ID,cursor:u64,info:ObjectInfo,data:Transfer`; thereafter, exactly one payload-free `OBJECT_UPDATE(change=6 INVALIDATED)` upon the next object change and subscription termination |
-| 0x0124 | OBJECT_SHARE / Q, Capability 268435456 | `object:ObjectRef,subscription:ID,ranged:Bool,offset:u64,length:u64,resume:Opt(u64),exclusive:Bool` => `subscription:ID,cursor:u64,info:ObjectInfo,data:Transfer` |
-| 0x0125 | SHARE_RELEASE / Q, Capability 268435456 | `subscription:ID,grant:u64,dirty:Bool` followed by `data:Blob` only when dirty => empty |
 
 **Compatibility with master at b824a3c.** The catalog includes proposed
 operations. The bucket socket does not implement OP_STATUS, SYNC_BARRIER,
@@ -1624,7 +1631,20 @@ select the format during upgrade.
 
 CAS Scope `0 RANGE,1 OBJECT`; OP_STATUS State `0 UNKNOWN,1 PENDING,2 COMMITTED,3 FAILED,4 EXPIRED`. UNKNOWN/EXPIRED does not guarantee "never executed". ObjectUpdate Change `0 REPLACE,1 RANGE_WRITE,2 APPEND,3 TRUNC,4 DELETE,5 RESYNC_REQUIRED,6 INVALIDATED`. SUBSCRIBE/INVALIDATE/UNSUBSCRIBE/ACK require HELLO capability `512`; without support, Q => 501 and F is not sent. The initial SUBSCRIBE or INVALIDATE response does not occupy an update journal space and therefore does not require an additional ACK. During snapshot creation, SUBSCRIBE updates and subsequent SUBSCRIBE pushes that are already buffered are confirmed via their cursors; the final INVALIDATED does not require an ACK. The first SUBSCRIBE implementation publishes complete replacement snapshots, DELETE, or explicit RESYNC_REQUIRED; incomplete or unknown partial update sets invalidate the client snapshot.
 
-**Streaming Rule:** PUT/PUT_RANGE/APPEND with mode=STREAM opens a limited staging transfer under your ID. CHUNKS carry explicit offsets; END validates the total length. Only then can a mutation become visible and Q obtain its final success. Upon interruption, uncommitted extents are released. For GET/SUBSCRIBE snapshots, the server can send CHUNK/END pushes under the request ID and reference the final result transfer (mode=STREAM); client buffering is limited/spooled. Unprepared CHUNKS are rejected; the server announces the termination of downstream streams with TRANSFER_BEGIN before the first chunk. This is not a second RESPONSE and not a commit ACK. For subsequent OBJECT_UPDATE streams, the operation is the ID of the associated push; its cursor/partial metadata is sent before the chunks. Smaller requests with other IDs can be interspersed. Flow control is achieved via queue/staging budgets and WebSocket/TCP backpressure.
+**Large payloads.** Stream mode 2 uses continuation frames. Each carries
+between one byte and 1 MiB of data, beginning at offset zero and continuing at the next
+unwritten offset. The parent request ID, opcode and total length must match.
+An upload starts with its request header. A download ends with the original
+request’s response. These frames cannot initiate operations. An endpoint
+that lacks support for this encoding must reject it without applying a
+partial mutation. Mode 1 is retired.
+
+The transport may deliver the bytes of a single GET,
+GET_RANGE, PUT, PUT_RANGE, APPEND or subscription snapshot incrementally.
+All bytes belong to the original request. The transport must reject gaps,
+overlaps and inconsistent lengths. Buffering is bounded. An interrupted
+upload must never publish a partial mutation. Discard incomplete reads.
+There is one mutation and one result regardless of payload size.
 
 ### 13.6 Node/Selection/Plan/Replication Messages
 
@@ -1928,7 +1948,7 @@ ControlWire = membership:u64,generation:u64,round:RoundID,coordinator:ID,
 
 RAM_RESTORE uses COPY_RECORD/APPLY_LOG with the same transfer ID for data/tombstones/deduplication and ends with COPY_END; upon completion, the restored copy is fully validated, but new ownership can only be activated according to general rules. A runtime reset requires the loss/empty records of all previously required RAM replicas, or the explicitly granted exclusion decision; the new map revision and runtime ID are jointly published upon resumption.
 
-ControlTransfer transports a large, pre-defined body via TRANSFER_CHUNK with a reserved ID; END validates length/digest and dispatches the original opcode exactly once. This is only allowed for NODE pushes. COPY_RECORD/APPLY_LOG transport **logical** records according to the following canonical schema, regardless of physical disk offsets or RAM pointers:
+ControlTransfer is restricted to node pushes. Validate the complete body before dispatching its operation exactly once. COPY_RECORD/APPLY_LOG transport **logical** records according to the following canonical schema, regardless of physical disk offsets or RAM pointers:
 
 ```text
 CopyRecord = schema:u16=1,kind:u8,range_sequence:u64,object:OID,
@@ -2071,7 +2091,7 @@ The delivery class and **Q/F/P** are independent axes: Reliable F still waits fo
 | `UNRELIABLE_LATEST` (2) | Best-effort without resending old states; only the highest valid sequence is counted per state stream | Dashboard metrics, periodic state snapshots, and later heartbeat telemetry |
 
 - APPEND streams are differentiated by session, bucket, and object; multiple clients continue to receive the complete object order from the owner. The ENet system does not create an ordering between separate client streams. PUT/PUT_RANGE/CAS can only be sent independently if there is no desired dependency from the client on previous operations; otherwise, the same ordered stream or explicit precondition must be used.
-- Migration chunks can arrive in a reordered manner. COPY_END/TRANSFER_END is a **completeness barrier**: if it is encountered first, the recipient waits for all referenced parts and checks length/digest, rather than prematurely committing. The same applies to independent PUT streams; chunk transfer and atomic object publication remain separate.
+- A peer may receive migration data out of order. Require complete data before publication. The same atomicity applies to streamed PUT operations.
 - Only replaceable telemetry can use UNRELIABLE_LATEST. **STATS_FRAGMENT for coordinator formation**, REBUILD_NEEDED, membership/plan/cutover records, object mutations, and subscription deltas remain reliable. A similar stats payload does not make a binding planning record a lost metric.
 - A transport timeout does not change membership or ownership. If a topology failure is detected, §4.3 applies. Requests follow §10.5.
 
@@ -2155,7 +2175,7 @@ err = conn.Sync(ctx)
 
 Native 256-bit object IDs are transmitted unchanged. The mapping of names/keys is the responsibility of the frontend, not an additional server namespace or SDK bucket resolution. Routing/partial maps, connection reuse, correlated requests, finite send/receive budgets, streaming, and request ID retry remain internal protocol tasks. A peer failure does not trigger a membership change; §10.5 limits each attempt, and §14.1.1 governs retries. After an unknown mutation result, the same request ID is reused. A redirect cannot pass access credentials to arbitrary HTTP destinations without verification.
 
-The Go client and daemon implement HELLO, object dispatching, bucket management, chunk/digest-checked transfers, reconnect/retry, partial multi-node map patching, and ownership/runtime learning. Reads can be routed to a valid existing replica if the primary is unavailable; this does not grant write authority. C/kernel clients do not yet follow multi-node redirects.
+The Go client and daemon implement HELLO, object dispatching, bucket management, streamed object operations, reconnect/retry, partial multi-node map patching, and ownership/runtime learning. Reads can be routed to a valid existing replica if the primary is unavailable; this does not grant write authority. C/kernel clients do not yet follow multi-node redirects.
 
 ### 14.3 C/Rust Binding and Blockdevice Library
 
@@ -2442,7 +2462,7 @@ With artificially small volumes (e.g., **4, 8, 16, 32 and 64 MiB**) and determin
 - Sparse: PUT_RANGE creates missing objects/null gaps, TRUNC increases without physical null filling; large ZERO extents at small volumes, partial overwriting, crash replay and migration.
 - EVERYWHERE/System: Join/Leave/SHORT, complete system object copy per member, automatic config credentials/system volume, hash storage of other accounts and authentication from reachable system replicas. Inappropriate physical space on join => 507.
 - S3/FUSE: LIST/Prefix/Pagination and Range-GET in the first S3 scope; Multipart with recovery/cleanup; testing phase may have stale caches, introduction of SUBSCRIBE is required afterwards for consistent cache/update processing.
-- Later ENet: Packet loss/duplication/reordering, isolated ordered streams, independent request IDs, delayed END messages, Latest snapshot discarding without mixing, channel exhaustion, reconnect with the same operation IDs and no automatic membership exclusion due to transport timeout.
+- Later ENet: Packet loss/duplication/reordering, isolated ordered streams, independent request IDs, delayed final bytes, Latest snapshot discarding without mixing, channel exhaustion, reconnect with the same operation IDs and no automatic membership exclusion due to transport timeout.
 - Later: Snapshot+SUBSCRIBE without registration gap, cursor-based replay, Range-updates/TRUNC/DELETE and takeover of active subscriptions during cutover/drain.
 
 ### 18.6 Long-Term and Verification Tests
