@@ -142,6 +142,11 @@ func (t *transaction) saveReplica(r *ReplicaRecord) error {
 	if err := t.patch(r.base, b); err != nil {
 		return err
 	}
+	if r.State == ReplicaAborted {
+		if err := t.linkOutcome(2, r.Request.Key, r.Request.ID, r.base); err != nil {
+			return err
+		}
+	}
 	return t.set(&t.sb.ObjectRoot, replicaKey(r.Request.ID), r.base)
 }
 
@@ -451,7 +456,7 @@ func (h *Handle) publishReplica(id ID, binding ReplicaBinding, opts Options, pri
 			return Result{}, err
 		}
 		if r.receipt != 0 {
-			if err = t.linkReceipt(id, r.receipt); err != nil {
+			if err = t.linkReceipt(id, r.receipt, r.Request.Key); err != nil {
 				return Result{}, err
 			}
 		}

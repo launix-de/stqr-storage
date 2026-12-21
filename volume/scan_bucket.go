@@ -206,7 +206,7 @@ func (v *Volume) scanObjectPage(ctx context.Context, lower, upper indexKey, excl
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if exclusive && bytes.Equal(key, lower[:]) {
+		if exclusive && bytes.Equal(key, lower[:len(key)]) {
 			return nil
 		}
 		info, err := scan.decodeObjectAt(ptr, nil)

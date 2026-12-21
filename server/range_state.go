@@ -91,8 +91,8 @@ type rangeTxn struct {
 	forceCancellation                                             *controlClaim
 	cancellationProof                                             client.Proof
 	abortObjectCursor                                             *volume.ObjectID
-	abortRequestCursor                                            *volume.ID
-	abortReplicaCursor                                            *volume.ID
+	abortRequestCursor                                            *volume.RequestRecord
+	abortReplicaCursor                                            *volume.RequestRecord
 	abortObjectsDone, abortRequestsDone                           bool
 	abortReplicasDone                                             bool
 	snapshot                                                      *rangeSnapshot

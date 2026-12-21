@@ -3,6 +3,7 @@ package server
 
 import (
 	"context"
+	"errors"
 
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
@@ -73,12 +74,15 @@ func (r *rangeManager) collectAbortedImport(only *[32]byte) error {
 	}
 	// No handle remains open while selecting another volume: the selection
 	// itself may examine this destination and must not recursively acquire it.
+	if err := store.EnsureOutcomeIndex(s.ctx); err != nil {
+		return err
+	}
 	h, err := store.Open(false)
 	if err != nil {
 		return err
 	}
 	if !txn.abortObjectsDone {
-		records, err := h.ScanBucketObjects(volume.ID(txn.plan.Before.Bucket), txn.abortObjectCursor, 64)
+		records, err := txn.plan.scanObjects(h, txn.abortObjectCursor, 64)
 		h.Close()
 		if err != nil {
 			return err
@@ -119,7 +123,7 @@ func (r *rangeManager) collectAbortedImport(only *[32]byte) error {
 		return nil
 	}
 	if txn.abortRequestsDone {
-		records, err := h.ScanReplicaRecords(txn.abortReplicaCursor, 64)
+		records, err := h.ScanAbortRange(accountingPrefix(txn.plan), txn.abortReplicaCursor, 64)
 		h.Close()
 		if err != nil {
 			return err
@@ -146,12 +150,12 @@ func (r *rangeManager) collectAbortedImport(only *[32]byte) error {
 		if len(records) == 0 {
 			txn.abortReplicasDone = true
 		} else {
-			last := records[len(records)-1].Request.ID
+			last := records[len(records)-1].Request
 			txn.abortReplicaCursor = &last
 		}
 		return nil
 	}
-	records, err := h.ScanRequestRecords(txn.abortRequestCursor, 64)
+	records, err := h.ScanRequestRange(accountingPrefix(txn.plan), txn.abortRequestCursor, 64)
 	h.Close()
 	if err != nil {
 		return err
@@ -171,23 +175,12 @@ func (r *rangeManager) collectAbortedImport(only *[32]byte) error {
 					if err != nil {
 						return err
 					}
-					previous := record.ID
-					for i := len(previous) - 1; i >= 0; i-- {
-						if previous[i] != 0 {
-							previous[i]--
-							break
-						}
-						previous[i] = 255
-					}
-					page, err := other.ScanRequestRecords(&previous, 1)
+					original, err := other.RequestRecord(record.ID)
 					other.Close()
-					if err != nil {
+					if err != nil && !errors.Is(err, volume.ErrNotFound) {
 						return err
 					}
-					if len(page) == 1 {
-						original := page[0]
-						safe = original.ID == record.ID && original.Key == record.Key && original.Fingerprint == record.Fingerprint && original.Result == record.Result
-					}
+					safe = err == nil && original == record
 				}
 			}
 		}
@@ -208,7 +201,7 @@ func (r *rangeManager) collectAbortedImport(only *[32]byte) error {
 	if len(records) == 0 {
 		txn.abortRequestsDone = true
 	} else {
-		next := records[len(records)-1].ID
+		next := records[len(records)-1]
 		txn.abortRequestCursor = &next
 	}
 	return nil

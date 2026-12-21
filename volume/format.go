@@ -19,6 +19,9 @@ const dataStart = treeStart + 2*PageSize
 // Superblock contains only roots, configuration and physical counters. Tree
 // pages are updated in place through the redo WAL; no index directory snapshots.
 type Superblock struct {
+	OutcomeRoot                                                                                                            uint64
+	OutcomeBackfill                                                                                                        uint8
+	OutcomeCursor                                                                                                          ID
 	Identity                                                                                                               Identity
 	Generation, Sequence, ObjectRoot, FreeRoot, Objects, LogicalBytes, FreeBytes, MetadataBytes, PayloadBytes, ArenaUnused uint64
 	LocalMetadataRoot, LocalMetadataSize                                                                                   uint64
@@ -35,6 +38,9 @@ func (s Superblock) MarshalBinary() ([]byte, error) {
 	version := s.Format
 	if version == 0 {
 		version = FormatVersion
+	}
+	if s.OutcomeBackfill > 2 || version < 8 && (s.OutcomeRoot != 0 || s.OutcomeBackfill != 0) || s.OutcomeRoot != 0 && (s.OutcomeRoot < treeStart || s.OutcomeRoot%PageSize != 0 || s.OutcomeRoot > s.Identity.Size-PageSize || s.OutcomeRoot == s.ObjectRoot || s.OutcomeRoot == s.FreeRoot || s.OutcomeRoot == s.ReceiptRoot) {
+		return nil, ErrCorrupt
 	}
 	if version < 2 || version > FormatVersion || version < 6 && s.ReceiptRoot != 0 || s.ReceiptRoot != 0 && (s.ReceiptRoot < treeStart || s.ReceiptRoot%PageSize != 0 || s.ReceiptRoot > s.Identity.Size-PageSize || s.ReceiptRoot == s.ObjectRoot || s.ReceiptRoot == s.FreeRoot) {
 		return nil, ErrCorrupt
@@ -73,6 +79,9 @@ func (s Superblock) MarshalBinary() ([]byte, error) {
 		}
 	}
 	diskOrder.PutUint64(b[192:], s.ReplicaSequence)
+	diskOrder.PutUint64(b[200:], s.OutcomeRoot)
+	b[208] = s.OutcomeBackfill
+	copy(b[209:225], s.OutcomeCursor[:])
 	if s.Moving {
 		b[256] = 1
 	}
@@ -126,6 +135,11 @@ func DecodeSuperblock(b []byte) (Superblock, error) {
 		s.UpgradePending = b[184] == 1
 	}
 	s.ReplicaSequence = diskOrder.Uint64(b[192:])
+	if version >= 8 {
+		s.OutcomeRoot = diskOrder.Uint64(b[200:])
+		s.OutcomeBackfill = b[208]
+		copy(s.OutcomeCursor[:], b[209:225])
+	}
 	s.Moving = b[256] != 0
 	copy(s.MoveKey.Bucket[:], b[264:280])
 	copy(s.MoveKey.Object[:], b[280:312])

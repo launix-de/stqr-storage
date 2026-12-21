@@ -265,7 +265,7 @@ func (t *transaction) saveReceipt(id ID, d dedupe) error {
 	if t.sb.UpgradePending && t.sb.ReceiptRoot == 0 {
 		return t.set(&t.sb.ObjectRoot, requestKey(id), off)
 	}
-	return t.linkReceipt(id, off)
+	return t.linkReceipt(id, off, d.Key)
 }
 func (t *transaction) writeReceipt(d dedupe) (uint64, error) {
 	b := make([]byte, receiptBytes)
@@ -356,12 +356,26 @@ func (v *Volume) forgetRequestsLocked(ids []ID) error {
 					}
 				}
 			}
+			if r.State == ReplicaAborted {
+				if err := t.unlinkOutcome(2, r.Request.Key, id); err != nil {
+					return err
+				}
+			}
 			t.release(r.base, replicaBytes, true)
 			if e = t.remove(&t.sb.ObjectRoot, replicaKey(id)); e != nil {
 				return e
 			}
 		}
 		if off != 0 {
+			if t.sb.OutcomeRoot != 0 {
+				d, err := v.dedupeAt(off)
+				if err != nil {
+					return err
+				}
+				if err = t.unlinkOutcome(1, d.Key, id); err != nil {
+					return err
+				}
+			}
 			t.release(off, receiptBytes, true)
 			inReceiptTree := false
 			if t.sb.ReceiptRoot != 0 {

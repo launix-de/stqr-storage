@@ -98,29 +98,23 @@ func (r *rangeManager) clearRAMStagingLocked(store *volume.Volume, p rangePlan) 
 	defer h.Close()
 	var after *volume.ObjectID
 	for {
-		records, err := h.ScanBucketObjects(volume.ID(p.Before.Bucket), after, 128)
+		records, err := p.scanObjects(h, after, 128)
 		if err != nil {
 			return err
 		}
 		if len(records) == 0 {
 			break
 		}
-		var obsolete []volume.ObjectRecord
-		for _, record := range records {
-			if p.contains(record.Key.Object) {
-				obsolete = append(obsolete, record)
-			}
-		}
-		r.server.noteRecordUsagePublication(obsolete)
-		if err := h.PurgeBatch(obsolete); err != nil {
+		r.server.noteRecordUsagePublication(records)
+		if err = h.PurgeBatch(records); err != nil {
 			return err
 		}
 		next := records[len(records)-1].Key.Object
 		after = &next
 	}
-	var cursor *volume.ID
+	var cursor *volume.RequestRecord
 	for {
-		records, err := h.ScanRequestRecords(cursor, 128)
+		records, err := h.ScanRequestRange(accountingPrefix(p), cursor, 128)
 		if err != nil {
 			return err
 		}
@@ -134,7 +128,7 @@ func (r *rangeManager) clearRAMStagingLocked(store *volume.Volume, p rangePlan) 
 				}
 			}
 		}
-		next := records[len(records)-1].ID
+		next := records[len(records)-1]
 		cursor = &next
 	}
 	return nil

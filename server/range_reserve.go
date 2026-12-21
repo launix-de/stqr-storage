@@ -92,17 +92,12 @@ func (r *rangeManager) restoreReservations() error {
 			next := records[len(records)-1].Key.Object
 			after = &next
 		}
-		err = h.ScanRequests(func(record volume.RequestRecord) error {
-			if err := r.server.ctx.Err(); err != nil {
-				return err
-			}
-			if record.Key.Bucket == volume.ID(t.plan.Before.Bucket) && t.plan.contains(record.Key.Object) {
-				used = addCapacity(used, 512)
-				found = true
-			}
+		h.Close()
+		err = r.walkReceipts(r.server.ctx, t.plan, store, func(rows []volume.RequestRecord) error {
+			used = addCapacity(used, uint64(len(rows))*512)
+			found = true
 			return nil
 		})
-		h.Close()
 		if err != nil {
 			return err
 		}

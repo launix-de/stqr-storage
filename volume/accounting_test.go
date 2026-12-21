@@ -20,7 +20,7 @@ func TestPhysicalAccountingReconstructionAndAtomicAdmission(t *testing.T) {
 	if err = v.SetAdmission(func(change StorageChange) (uint64, error) {
 		after := change.After
 		for _, u := range after {
-			if u.Physical > 200<<10 {
+			if u.Physical > (200<<10)+PageSize { // Includes the secondary outcome root.
 				return 0, ErrFull
 			}
 		}

@@ -25,7 +25,10 @@ func (r *rangeManager) walkReceipts(ctx context.Context, p rangePlan, v *volume.
 	if known && counts.Ordinary.Records == counts.Ordinary.Objects && counts.Imported.Records == counts.Imported.Objects {
 		return nil
 	}
-	var after *volume.ID
+	if err := v.EnsureOutcomeIndex(ctx); err != nil {
+		return err
+	}
+	var after *volume.RequestRecord
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -34,23 +37,15 @@ func (r *rangeManager) walkReceipts(ctx context.Context, p rangePlan, v *volume.
 		if err != nil {
 			return err
 		}
-		page, err := h.ScanRequestRecords(after, 128)
+		page, err := h.ScanRequestRange(accountingPrefix(p), after, 128)
 		h.Close()
 		if err != nil || len(page) == 0 {
 			return err
 		}
-		last := page[len(page)-1].ID
+		last := page[len(page)-1]
 		after = &last
-		selected := page[:0]
-		for _, receipt := range page {
-			if receipt.Key.Bucket == volume.ID(p.Before.Bucket) && p.contains(receipt.Key.Object) {
-				selected = append(selected, receipt)
-			}
-		}
-		if len(selected) > 0 {
-			if err = visit(selected); err != nil {
-				return err
-			}
+		if err = visit(page); err != nil {
+			return err
 		}
 	}
 }
