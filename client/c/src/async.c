@@ -793,7 +793,7 @@ int stqr_get_async(stqr_client *c,stqr_object_id id,stqr_completion cb,void *arg
     struct buf b={0};stqr_id rid={{0}};int err;if(!c)return -EINVAL;
     if(c->encrypted&&!c->crypto_internal){if(!cb)return -EINVAL;
         return encrypted_read_async(c,id,0,cb,arg);}
-    reference(c,&b,id);number(&b,0,1);err=async_submit(c,0x100,&b,rid,id,0,0,0,0,cb,arg);drop(&b);return err;
+    reference_mode(c,&b,id,1,1);number(&b,0,1);err=async_submit(c,0x100,&b,rid,id,0,0,0,0,cb,arg);drop(&b);return err;
 }
 struct sq_range_read {
     stqr_client *client;
@@ -861,7 +861,7 @@ int stqr_get_range_async(stqr_client *c, stqr_object_id id, stqr_u64 off,
         if (err) sq_free(job);
         return err;
     }
-    reference(c,&b,id);
+    reference_mode(c,&b,id,1,1);
     number(&b,off,8);
     number(&b,len,8);
     number(&b,0,1);
@@ -879,7 +879,7 @@ int stqr_bucket_space_async(stqr_client *c,stqr_space *space,stqr_completion cb,
     return err;
 }
 int stqr_stat_async(stqr_client *c,stqr_object_id id,stqr_completion cb,void *arg) {
-    struct buf b={0};stqr_id rid={{0}};int err;if(!c)return -EINVAL;reference(c,&b,id);
+    struct buf b={0};stqr_id rid={{0}};int err;if(!c)return -EINVAL;reference_mode(c,&b,id,1,1);
     if(c->encrypted&&!c->crypto_internal){drop(&b);if(!cb)return -EINVAL;
         return encrypted_read_async(c,id,1,cb,arg);}
     err=async_submit(c,0x107,&b,rid,id,0,0,0,0,cb,arg);drop(&b);return err;

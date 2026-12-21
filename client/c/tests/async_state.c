@@ -88,13 +88,15 @@ int policy_send(struct stqr_socket *socket,const void *data,size_t size) {
         if(op==0x121)assert(input.p[input.n-1]==1); /* accepted reference trailer */
         stqr_u8 boot[16]={1};boot[0]=(stqr_u8)(socket->boot?socket->boot:1);put(&mark,boot,16);number(&mark,++socket->sequence,8);
     varint(&headers,1);varint(&headers,op==0x100?socket->read_mark_tag:48);blob(&headers,mark.p,mark.n);
-    }else { assert(op==0x122 || op==0x119 || op==0x11b || op==0x100 || op==0x110);varint(&headers,0); }
+    }else { assert(op==0x122 || op==0x119 || op==0x11b || op==0x100 || op==0x107 || op==0x110);varint(&headers,0); }
     blob(&message,headers.p,headers.n);
     if(redirected) { /* A rejected original owner publishes no object result. */ }
     else if(op==0x121)number(&message,1,1);
     else if(op==0x118) {
         stqr_u8 runtime[16]={0};number(&message,socket->reply_length?socket->reply_length:4,8);number(&message,0,4);
         put(&message,runtime,16);number(&message,0,2);
+    }else if(op==0x107){
+        stqr_u8 runtime[16]={0};number(&message,4,8);number(&message,0,4);put(&message,runtime,16);number(&message,0,2);
     }else if(op==0x100 || op==0x110) {
         if(op==0x110){put(&message,input.p+input.pos+80,16);number(&message,1,8);}
         const char *payload=socket->read_mark_tag?NULL:"new!";size_t length=socket->read_mark_tag?0:4;
@@ -1012,7 +1014,35 @@ static void request_body_ownership(void) {
     }
 }
 
+static void learned_owner_pair(void) {
+    struct stqr_socket old={.redirect=2},next={.boot=2};
+    struct sq_channel *left=sq_alloc(sizeof(*left)),*right=sq_alloc(sizeof(*right));
+    stqr_client *c=sq_alloc(sizeof(*c));stqr_object_id object={{7}};
+    assert(c&&left&&right);c->bucket.bytes[0]=1;c->channels=left;left->next=right;c->channel_count=2;
+    left->socket=&old;right->socket=&next;left->capabilities=right->capabilities=STQR_CAP_DURABILITY;
+    strcpy(left->authority,"owner-a:80");strcpy(right->authority,"owner-b:80");load_channel(c,left);
+    struct buf patch={0};stqr_u8 zeros[32]={0},owner[16]={1},hint[50]={2},volume[16]={3};
+    number(&patch,1,8);number(&patch,1,8);number(&patch,1,8);put(&patch,c->bucket.bytes,16);
+    put(&patch,zeros,32);number(&patch,1,1);put(&patch,zeros,32);varint(&patch,1);
+    put(&patch,zeros,32);number(&patch,0,2);number(&patch,1,8);number(&patch,1,8);number(&patch,0,1);put(&patch,zeros,16);
+    varint(&patch,1);put(&patch,owner,16);put(&patch,volume,16);number(&patch,0,8);
+    varint(&patch,2);put(&patch,owner,16);varint(&patch,1);blob(&patch,"http://owner-a:80",17);
+    put(&patch,hint,16);varint(&patch,1);blob(&patch,"http://owner-b:80",17);varint(&patch,0);
+    c->query_valid=1;c->query=object;
+    assert(!map_patch(c,patch.p,patch.n,200,hint));drop(&patch);
+    stqr_info info;void *data=NULL;size_t n=0;
+    for(unsigned i=1;i<=2;i++){
+        assert(!stqr_get(c,object,&data,&n,&info));stqr_free(data);
+        assert(!stqr_stat(c,object,&info));
+        assert(next.calls[0x100]==i && next.calls[0x107]==i && !old.calls[0x100] && !old.calls[0x107]);
+        stqr_options options={.accepted=1};options.request_id.bytes[0]=i;
+        assert(!stqr_put(c,object,"new!",4,&options,&info));
+        assert(old.calls[0x118]==i && next.calls[0x118]==1);
+    }
+    stqr_close(c);
+}
 int main(void) {
+    learned_owner_pair();
     request_body_ownership();
     encrypted_observation_scope();
     encrypted_observed_cas();
