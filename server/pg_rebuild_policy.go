@@ -9,47 +9,6 @@ import (
 	"github.com/launix-de/stqr-storage/volume"
 )
 
-// A policy revision can retain an already valid replica set.
-func (r *rangeManager) planPGPolicyUpdate(d BucketDescription) (rangePlan, bool) {
-	if d.DesiredPolicy == nil || !r.server.replicaPolicyInPlace(d) {
-		return rangePlan{}, false
-	}
-	id, _ := bucketID(d.ID)
-	for _, entry := range r.server.placement.Load().bucketEntries(client.ID(id)) {
-		if entry.PolicyVersion == d.DesiredPolicy.Version || len(entry.Locations) < 2 || entry.Locations[0].Node != r.node {
-			continue
-		}
-		before, ok := r.server.routingPatch(id, volume.ObjectID(entry.Start))
-		if !ok {
-			continue
-		}
-		next := entry
-		next.OwnerEpoch++
-		next.PolicyVersion = d.DesiredPolicy.Version
-		pin := volume.ID(entry.Locations[0].Volume)
-		if pin == (volume.ID{}) {
-			b, err := r.server.Bucket(id)
-			if err != nil {
-				continue
-			}
-			for _, v := range b.volumesFor(d) {
-				if r.server.volumeAllowedForEntry(client.ID(id), entry, v.Identity().VolumeID, r.server.currentSystem.Load()) {
-					pin = v.Identity().VolumeID
-					break
-				}
-			}
-			if pin == (volume.ID{}) {
-				continue
-			}
-		}
-		p := rangePlan{Attempt: client.NewRequestID(), Before: before, After: before, Source: r.node, Target: r.node, Volume: pin, Moving: entry, PolicyOnly: true}
-		p.After.Entries = []client.RangeEntry{next}
-		if p.validate() == nil {
-			return p, true
-		}
-	}
-	return rangePlan{}, false
-}
 func (p rangePlan) validatePGPolicyUpdate() error {
 	old := p.Before.Entries[0]
 	if len(old.Locations) < 2 || old.Locations[0].Node != p.Source || p.Target != p.Source || old.Locations[0].Volume != (client.ID{}) && p.Volume != volume.ID(old.Locations[0].Volume) || len(p.After.Entries) != 1 || old.OwnerEpoch == ^uint64(0) {

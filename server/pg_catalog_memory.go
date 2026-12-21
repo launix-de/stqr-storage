@@ -93,7 +93,7 @@ func (r *rangeManager) preparePGCatalog(now time.Time) (*pgRebuildCatalog, map[c
 		}
 	}
 	s.peerStatsMu.RUnlock()
-	local, err := s.collectStatsMetadata(ctx, client.StatsFilter{IncludeRanges: true})
+	local, err := s.collectStatsMetadata(ctx, client.StatsFilter{})
 	if err != nil {
 		return nil, nil, nil, err
 	}

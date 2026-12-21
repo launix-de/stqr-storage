@@ -219,7 +219,7 @@ func sortedStoragePhysical(rows []volume.BucketStorage, bucket volume.ID) uint64
 // is permission to census object, request or replica indexes. Exact inventory
 // belongs to execution of a selected map difference, not optimization scoring.
 func (r *rangeManager) measuredPlacement(shape placementShape, entry client.RangeEntry) (placementMeasurement, bool) {
-	return r.measuredPlacementWithGrowth(shape, entry, nil)
+	return r.measuredPlacementWithGrowth(shape, entry)
 }
 
 func (r *rangeManager) placementBackgroundKnown(destinations []rangeDestination) ([]float64, []float64, bool) {

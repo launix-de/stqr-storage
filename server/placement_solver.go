@@ -17,7 +17,6 @@ type placementDemand struct {
 	Bucket client.ID
 	Copies int
 	// MinimumCopies permits a partial generation; zero requires the full target.
-	COWRange      int // shared solver group for matching clone ranges, zero if independent
 	MinimumCopies int
 	Bytes         uint64
 }
@@ -57,7 +56,6 @@ type placementVolumeState struct {
 // scheduling is O((R+E) log(R+E)); there is no R-by-R rescoring loop.
 func solvePlacement(demands []placementDemand, resources []placementResource, options []placementOption, budgets map[client.ID]uint64) placementSolution {
 	result := placementSolution{Assignments: make([][]int, len(demands))}
-	anchors := make(map[int]client.ID)
 	byRange := make([][]int, len(demands))
 	nodes := make([]map[client.ID]int, len(demands))
 	available := make([]int, len(demands))
@@ -268,7 +266,6 @@ func solvePlacement(demands []placementDemand, resources []placementResource, op
 			result.Pending = append(result.Pending, id)
 			continue
 		}
-		anchor, linked := anchors[demand.COWRange]
 		sort.Slice(choices, func(i, j int) bool {
 			a, b := options[choices[i]], options[choices[j]]
 			if a.Move != b.Move {
@@ -284,9 +281,6 @@ func solvePlacement(demands []placementDemand, resources []placementResource, op
 				return a.Allocate < b.Allocate
 			}
 			x, y := resources[a.Volume], resources[b.Volume]
-			if linked && (x.Node == anchor) != (y.Node == anchor) {
-				return x.Node == anchor
-			}
 			// Among equally cheap choices prefer relative usable headroom.
 			xFree, yFree := volumes[a.Volume].free, volumes[b.Volume].free
 			xScore, yScore := float64(xFree)/float64(max(uint64(1), x.Capacity)), float64(yFree)/float64(max(uint64(1), y.Capacity))
@@ -327,9 +321,6 @@ func solvePlacement(demands []placementDemand, resources []placementResource, op
 		}
 		if plannedCopies < demand.Copies {
 			result.Pending = append(result.Pending, id)
-		}
-		if demand.COWRange != 0 && !linked {
-			anchors[demand.COWRange] = resources[options[selected[0]].Volume].Node
 		}
 		result.Assignments[id] = selected
 		result.Order = append(result.Order, id)

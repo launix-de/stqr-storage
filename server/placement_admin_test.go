@@ -303,7 +303,7 @@ func TestDaemonPlacementMaskTransitionsKeepOldAndNewReadable(t *testing.T) {
 						if err != nil {
 							t.Fatal(err)
 						}
-						if p, ok := n.node.scopes.planPolicyPlacement(b.Describe(), false, nil); ok {
+						if p, ok := n.node.scopes.fixturePlacementStep(b.Describe()); ok {
 							if err := n.node.scopes.move(ctx, p); err != nil && statusOf(err) != 409 && statusOf(err) != 503 {
 								t.Fatal("PG policy handoff", err)
 							}

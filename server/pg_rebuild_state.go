@@ -301,6 +301,9 @@ func (s *Server) pgRebuildPeer(ctx context.Context, m client.Message, actor clie
 		return nil, client.ErrProtocol
 	}
 	r := s.scopes
+	if m.Opcode == peerPGPlacement {
+		return r.placementPeer(actor, m.Body)
+	}
 	if m.Opcode == peerPGRebuildRanges {
 		var req pgArchiveRequest
 		if json.Unmarshal(m.Body, &req) != nil {

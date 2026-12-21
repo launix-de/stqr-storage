@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"hash/fnv"
+	"slices"
 	"sort"
 	"time"
 
@@ -36,10 +37,10 @@ type placementTargetMap struct {
 	deferred    bool
 }
 
-func (r *rangeManager) placementShapes(group string, descriptions []BucketDescription, image *placementImage) ([]placementShape, []client.RangeEntry, map[client.ID]BucketDescription) {
+func (r *rangeManager) placementShapes(group string, descriptions []BucketDescription, image *placementImage, all bool) ([]placementShape, []client.RangeEntry, map[client.ID]BucketDescription) {
 	byBucket := make(map[client.ID]BucketDescription, len(descriptions))
 	for _, d := range descriptions {
-		if (group == "*" || group == d.Policy.PlacementGroup) && d.ID != systemBucket.String() && d.State != BucketDeleting && !d.DeletionComplete && d.Policy.StorageStrategy != "ram" {
+		if (group == "*" || group == d.Policy.PlacementGroup) && d.ID != systemBucket.String() && d.State != BucketDeleting && !d.DeletionComplete && (d.Policy.StorageStrategy != "ram" || d.DesiredPolicy != nil) {
 			byBucket[client.ID(newVolumeID(d.ID))] = d
 		}
 	}
@@ -56,14 +57,11 @@ func (r *rangeManager) placementShapes(group string, descriptions []BucketDescri
 		for i := span[0]; i < span[1]; i++ {
 			entry := image.entry(i)
 			d := byBucket[bucket]
-			if entry.State != 0 || entry.Runtime != (client.ID{}) || len(entry.Locations) == 0 || entry.Locations[0].Node != r.node {
+			if entry.State != 0 || len(entry.Locations) == 0 || !all && entry.Locations[0].Node != r.node {
 				continue
 			}
-			goal := d.Policy
-			if d.DesiredPolicy != nil {
-				goal = *d.DesiredPolicy
-			}
-			if goal.StorageStrategy == "ram" || goal.Redundancy.Mode == "erasure" {
+			goal := quotaPolicy(d)
+			if (goal.StorageStrategy == "ram") != (d.Policy.StorageStrategy == "ram") || goal.Redundancy.Mode == "erasure" || entry.Runtime != (client.ID{}) && entry.Locations[0].Node == r.node && !r.ramAvailable(volume.ID(bucket), volume.ObjectID(entry.Start), entry) {
 				continue
 			}
 			copies := r.replicaRemovalCount(goal)
@@ -115,7 +113,7 @@ func placementPrimaryRoleTarget(image *placementImage, shapes []placementShape, 
 	bestRange, bestSlot := -1, -1
 	var bestGap uint64
 	for i, entry := range current {
-		if len(entry.Locations) < 2 {
+		if len(entry.Locations) < 2 || len(descriptions[shapes[i].bucket].ClonePeers) > 0 {
 			continue
 		}
 		source := image.primaries[entry.Locations[0].Node]
@@ -142,10 +140,7 @@ func placementPrimaryRoleTarget(image *placementImage, shapes []placementShape, 
 }
 
 func (r *rangeManager) placementRequired(d BucketDescription, entry client.RangeEntry, copies int, eligible, pressured map[client.ID]bool) bool {
-	goal := d.Policy
-	if d.DesiredPolicy != nil {
-		goal = *d.DesiredPolicy
-	}
+	goal := quotaPolicy(d)
 	valid := len(entry.Locations) == copies && r.server.replicaSetSatisfies(goal, entry.Locations)
 	if len(entry.Locations) == 1 && entry.Locations[0].Volume == (client.ID{}) && d.DesiredPolicy == nil && copies == 1 {
 		valid = true
@@ -155,7 +150,7 @@ func (r *rangeManager) placementRequired(d BucketDescription, entry client.Range
 			valid = false
 		}
 	}
-	if valid && len(entry.Locations) == 1 && entry.Locations[0].Volume == (client.ID{}) {
+	if valid && len(entry.Locations) == 1 && entry.Locations[0].Volume == (client.ID{}) && entry.Locations[0].Node == r.node {
 		// Unbound authority has no physical Volume field. Check exact RAM
 		// aggregates for old/ineligible/draining stores as well as pressure;
 		// filtering through the new policy could hide the data needing a move.
@@ -175,19 +170,13 @@ func (r *rangeManager) placementRequired(d BucketDescription, entry client.Range
 	return !valid || d.DesiredPolicy != nil && entry.PolicyVersion != goal.Version
 }
 
-// Compile this source's PG work into one shared capacity problem. Other source
-// owners retain their durable handoff authority; destination reservation still
-// rechecks live capacity and quota before accepting any of these decisions.
-func (r *rangeManager) buildPlacementTargets(group string, descriptions []BucketDescription) *placementTargetMap {
-	return r.buildPlacementTargetsAt(group, descriptions, time.Now())
-}
-func (r *rangeManager) buildPlacementTargetsAt(group string, descriptions []BucketDescription, now time.Time, fresh ...bool) *placementTargetMap {
+func (r *rangeManager) planTargets(group string, descriptions []BucketDescription, now time.Time, remote map[rangeMetricKey]placementMeasurement, fresh ...bool) *placementTargetMap {
 	s := r.server
 	image, view := s.placement.Load(), s.currentSystem.Load()
 	if image == nil || view == nil {
 		return nil
 	}
-	shapes, current, byBucket := r.placementShapes(group, descriptions, image)
+	shapes, current, byBucket := r.placementShapes(group, descriptions, image, remote != nil)
 	result := &placementTargetMap{membership: view.manifest.Membership.Epoch}
 	if len(shapes) == 0 {
 		return result
@@ -211,10 +200,7 @@ func (r *rangeManager) buildPlacementTargetsAt(group string, descriptions []Buck
 	sort.Slice(buckets, func(a, b int) bool { return bytes.Compare(buckets[a][:], buckets[b][:]) < 0 })
 	for _, bucket := range buckets {
 		d := byBucket[bucket]
-		goal := d.Policy
-		if d.DesiredPolicy != nil {
-			goal = *d.DesiredPolicy
-		}
+		goal := quotaPolicy(d)
 		key := poolKey{goal.PlacementGroup, goal.StorageStrategy, goal.PlacementMaskVersion}
 		if ids, ok := pools[key]; ok {
 			eligible[bucket] = ids
@@ -252,6 +238,12 @@ func (r *rangeManager) buildPlacementTargetsAt(group string, descriptions []Buck
 	anyRequired := false
 	for i, shape := range shapes {
 		required[i] = r.placementRequired(byBucket[shape.bucket], current[i], shape.copies, eligibleVolumes[shape.bucket], pressured)
+		if current[i].Locations[0].Node != r.node && current[i].Locations[0].Volume == (client.ID{}) {
+			for disk, n := range remote[rangeMetricKey{shape.bucket, shape.start, shape.bits}].retained {
+				id := client.ID(disk)
+				required[i] = required[i] || n > 0 && (!eligibleVolumes[shape.bucket][id] || pressured[id])
+			}
+		}
 		anyRequired = anyRequired || required[i]
 	}
 	optionalReady := false
@@ -323,15 +315,25 @@ func (r *rangeManager) buildPlacementTargetsAt(group string, descriptions []Buck
 		totalUsage[key.bucket] = addCapacity(totalUsage[key.bucket], n)
 	}
 	for bucket, d := range byBucket {
-		goal := d.Policy
-		if d.DesiredPolicy != nil {
-			goal = *d.DesiredPolicy
-		}
+		goal := quotaPolicy(d)
 		if goal.Limits.Accounting != "physical" || goal.Limits.Unlimited {
 			continue
 		}
 		budgets[bucket] = subtractCapacity(goal.Limits.Absolute, totalUsage[bucket])
 	}
+	mixed := placementTargetSeed(group, result.membership, shapes, current, byBucket)
+	var topology *cowTopologySnapshot
+	for _, d := range byBucket {
+		if len(d.ClonePeers) > 0 {
+			var err error
+			if topology, err = s.cowTopology(); err != nil {
+				return nil
+			}
+			break
+		}
+	}
+	families := groupPlacementRanges(shapes, current, required, byBucket, topology)
+	shapes, current, required = shapes[:len(families)], current[:len(families)], required[:len(families)]
 	demands := make([]placementDemand, len(shapes))
 	var options []placementOption
 	input := placementImproveInput{Work: make([]placementWorkload, len(shapes)), Horizon: 30, Cohorts: make(map[int][]placementCohort), Unbound: make([]bool, len(shapes))}
@@ -339,40 +341,11 @@ func (r *rangeManager) buildPlacementTargetsAt(group string, descriptions []Buck
 	for node, count := range image.primaries {
 		input.PrimaryLoads[node] = float64(count) * (1 << 20)
 	}
-	mixed := placementTargetSeed(group, result.membership, shapes, current, byBucket)
-	for i, shape := range shapes {
-		input.Work[i].Read, input.Work[i].Write = r.rangeWorkload(rangeMetricKey{shape.bucket, shape.start, shape.bits})
-	}
-	weights := r.placementWeights(image, byBucket)
-	type cowRange struct {
-		component [32]byte
-		start     client.ObjectID
-		bits      uint16
-	}
-	groups := make(map[cowRange]int)
-	var topology *cowTopologySnapshot
 	for i, shape := range shapes {
 		d, entry := byBucket[shape.bucket], current[i]
-		goal := d.Policy
-		if d.DesiredPolicy != nil {
-			goal = *d.DesiredPolicy
-		}
+		source := entry.Locations[0].Node
+		goal := quotaPolicy(d)
 		demands[i] = placementDemand{Bucket: shape.bucket, Copies: shape.copies, MinimumCopies: min(shape.copies, max(1, len(entry.Locations)))}
-		if len(d.ClonePeers) > 0 {
-			if topology == nil {
-				var err error
-				if topology, err = s.cowTopology(); err != nil {
-					return nil
-				}
-			}
-			if proof, ok := topology.proofs[volume.ID(shape.bucket)]; ok {
-				key := cowRange{proof, shape.start, shape.bits}
-				if groups[key] == 0 {
-					groups[key] = i + 1
-				}
-				demands[i].COWRange = groups[key]
-			}
-		}
 		valid := len(entry.Locations) == shape.copies && s.replicaSetSatisfies(goal, entry.Locations)
 		unbound := len(entry.Locations) == 1 && entry.Locations[0].Volume == (client.ID{})
 		input.Unbound[i] = unbound
@@ -394,7 +367,7 @@ func (r *rangeManager) buildPlacementTargetsAt(group string, descriptions []Buck
 		var cost uint64
 		var soleSource volume.ID
 		var retained map[volume.ID]uint64
-		measurement, measured := r.measuredPlacementWithGrowth(shape, entry, weights)
+		measurement, measured := r.familyMeasurement(families[i], entry, &input.Work[i], remote)
 		if measured {
 			cost, retained = measurement.cost, measurement.retained
 		} else if !valid {
@@ -403,7 +376,7 @@ func (r *rangeManager) buildPlacementTargetsAt(group string, descriptions []Buck
 		if unbound && valid && measured {
 			for id, n := range retained {
 				if n > 0 {
-					if _, ok := resourceIDs[volumeKey{r.node, client.ID(id)}]; !ok {
+					if _, ok := resourceIDs[volumeKey{source, client.ID(id)}]; !ok {
 						measured = false
 						cost = 0
 						retained = nil
@@ -412,16 +385,9 @@ func (r *rangeManager) buildPlacementTargetsAt(group string, descriptions []Buck
 				}
 			}
 		}
-		if !valid && entry.Locations[0].Volume == (client.ID{}) {
-			before, ok := s.routingPatch(volume.ID(shape.bucket), volume.ObjectID(shape.start))
-			if !ok {
-				continue
-			}
-			if entry.Locations[0].Volume == (client.ID{}) {
-				stores := r.sourceVolumes(rangePlan{Before: before, Moving: entry})
-				if len(stores) == 1 {
-					soleSource = stores[0].Identity().VolumeID
-				}
+		if !valid && unbound && len(retained) == 1 {
+			for id := range retained {
+				soleSource = id
 			}
 		}
 		demands[i].Bytes = cost
@@ -432,13 +398,13 @@ func (r *rangeManager) buildPlacementTargetsAt(group string, descriptions []Buck
 		read, write := input.Work[i].Read, input.Work[i].Write
 		input.Work[i] = placementWorkload{Physical: float64(movement), Read: read, Write: write, Growth: measurement.growth, Primary: entry.Locations[0].Node, Replicated: len(entry.Locations) > 1}
 		if unbound && valid {
-			key := volumeKey{r.node, client.ID{}}
+			key := volumeKey{source, client.ID{}}
 			virtual, exists := resourceIDs[key]
 			if !exists {
 				virtual = len(resources)
 				resourceIDs[key] = virtual
-				resources = append(resources, placementResource{Node: r.node})
-				destinations = append(destinations, rangeDestination{node: r.node, volume: client.VolumeStats{Class: entry.Locations[0].Class}})
+				resources = append(resources, placementResource{Node: source})
+				destinations = append(destinations, rangeDestination{node: source, volume: client.VolumeStats{Class: entry.Locations[0].Class}})
 			}
 			option := len(options)
 			options = append(options, placementOption{Range: i, Volume: virtual, Existing: true, Current: true})
@@ -447,7 +413,7 @@ func (r *rangeManager) buildPlacementTargetsAt(group string, descriptions []Buck
 			input.Cohorts[option] = nil
 			for id, n := range retained {
 				if n > 0 {
-					resource := resourceIDs[volumeKey{r.node, client.ID(id)}]
+					resource := resourceIDs[volumeKey{source, client.ID(id)}]
 					input.Cohorts[option] = append(input.Cohorts[option], placementCohort{resource, n})
 				}
 			}
@@ -456,7 +422,7 @@ func (r *rangeManager) buildPlacementTargetsAt(group string, descriptions []Buck
 		for _, id := range eligible[shape.bucket] {
 			destination := destinations[id]
 			stays := false
-			if soleSource != (volume.ID{}) && destination.node == r.node && destination.volume.ID == client.ID(soleSource) {
+			if soleSource != (volume.ID{}) && destination.node == source && destination.volume.ID == client.ID(soleSource) {
 				stays = true
 			}
 			for _, loc := range entry.Locations {
@@ -474,7 +440,7 @@ func (r *rangeManager) buildPlacementTargetsAt(group string, descriptions []Buck
 			// The shared index reserve is admission headroom, not copied bytes.
 			allocate, move := cost, movement
 			existing := stays
-			if entry.Locations[0].Volume == (client.ID{}) && destination.node == r.node {
+			if entry.Locations[0].Volume == (client.ID{}) && destination.node == source {
 				if saved, present := retained[volume.ID(destination.volume.ID)]; present {
 					existing = true
 					move = subtractCapacity(movement, saved)
@@ -494,11 +460,11 @@ func (r *rangeManager) buildPlacementTargetsAt(group string, descriptions []Buck
 					charge = 0
 				}
 			}
-			options = append(options, placementOption{Range: i, Volume: id, Allocate: allocate, Move: move, Quota: charge, Existing: existing, Current: stays})
+			options = append(options, placementOption{Range: i, Volume: id, Allocate: allocate, Move: move, Quota: charge, Existing: existing, Current: stays && (shape.copies >= len(entry.Locations) || source == destination.node)})
 			held := uint64(0)
 			if existing {
 				held = movement
-				if destination.node == r.node {
+				if destination.node == source {
 					if n, ok := retained[volume.ID(destination.volume.ID)]; ok {
 						held = n
 					}
@@ -506,7 +472,7 @@ func (r *rangeManager) buildPlacementTargetsAt(group string, descriptions []Buck
 			}
 			input.Held = append(input.Held, held)
 			network := uint64(0)
-			if destination.node != r.node {
+			if destination.node != source {
 				network = move
 			}
 			input.Network = append(input.Network, network)
@@ -582,7 +548,10 @@ func (r *rangeManager) buildPlacementTargetsAt(group string, descriptions []Buck
 			if len(target.locations) != 0 {
 				target.locations[0].Role = 0
 			}
-			result.targets = append(result.targets, target)
+			for _, member := range families[i] {
+				target.shape, target.description = member, byBucket[member.bucket]
+				result.targets = append(result.targets, target)
+			}
 		}
 	}
 	return result
@@ -667,10 +636,7 @@ func (r *rangeManager) diffPlacementTarget(target placementTarget, before client
 	if len(target.locations) == 0 {
 		return rangePlan{}, false
 	}
-	goal := d.Policy
-	if d.DesiredPolicy != nil {
-		goal = *d.DesiredPolicy
-	}
+	goal := quotaPolicy(d)
 	makePlan := func(loc client.Location, next []client.Location, add, remove, promote, relocate bool) (rangePlan, bool) {
 		var cost uint64
 		var err error
@@ -721,6 +687,21 @@ func (r *rangeManager) diffPlacementTarget(target placementTarget, before client
 	if entry.Locations[0].Volume == (client.ID{}) {
 		return makePlan(target.locations[0], nil, false, false, false, false)
 	}
+	wantedNodes := make(map[client.ID]bool, len(target.locations))
+	for _, loc := range target.locations {
+		wantedNodes[loc.Node] = true
+	}
+	if !wantedNodes[entry.Locations[0].Node] {
+		for i := 1; i < len(entry.Locations); i++ {
+			if !wantedNodes[entry.Locations[i].Node] {
+				continue
+			}
+			next := append([]client.Location(nil), entry.Locations...)
+			next[0], next[i] = next[i], next[0]
+			next[0].Role, next[i].Role = 0, 1
+			return makePlan(next[0], next, false, false, true, false)
+		}
+	}
 	for _, wanted := range target.locations {
 		found := -1
 		for i, loc := range entry.Locations {
@@ -744,21 +725,6 @@ func (r *rangeManager) diffPlacementTarget(target placementTarget, before client
 			next = append(next, wanted)
 		}
 		return makePlan(wanted, next, found < 0, false, false, found >= 0)
-	}
-	wantedNodes := make(map[client.ID]bool, len(target.locations))
-	for _, loc := range target.locations {
-		wantedNodes[loc.Node] = true
-	}
-	if !wantedNodes[entry.Locations[0].Node] {
-		for i := 1; i < len(entry.Locations); i++ {
-			if !wantedNodes[entry.Locations[i].Node] {
-				continue
-			}
-			next := append([]client.Location(nil), entry.Locations...)
-			next[0], next[i] = next[i], next[0]
-			next[0].Role, next[i].Role = 0, 1
-			return makePlan(next[0], next, false, false, true, false)
-		}
 	}
 	for i := 1; i < len(entry.Locations); i++ {
 		if wantedNodes[entry.Locations[i].Node] {
@@ -794,4 +760,36 @@ func (r *rangeManager) diffPlacementTarget(target placementTarget, before client
 		return p, p.validate() == nil
 	}
 	return rangePlan{}, false
+}
+
+// Compact matching COW ranges before allocating solver options. Keep distinct
+// reservation domains separate when growing a quota-backed replica set.
+func groupPlacementRanges(shapes []placementShape, current []client.RangeEntry, required []bool, buckets map[client.ID]BucketDescription, topology *cowTopologySnapshot) [][]placementShape {
+	type key struct {
+		component [32]byte
+		start     client.ObjectID
+		bits      uint16
+		copies    int
+	}
+	index := make(map[key]int)
+	out := make([][]placementShape, 0, len(shapes))
+	for i, x := range shapes {
+		d := buckets[x.bucket]
+		goal := quotaPolicy(d)
+		if topology != nil && len(d.ClonePeers) > 0 && goal.Limits.Guaranteed == 0 && (goal.Limits.Unlimited || len(current[i].Locations) >= x.copies) {
+			if proof, ok := topology.proofs[volume.ID(x.bucket)]; ok {
+				k := key{proof, x.start, x.bits, x.copies}
+				if j, ok := index[k]; ok && slices.Equal(current[j].Locations, current[i].Locations) && cowSameStorage(goal, quotaPolicy(buckets[shapes[j].bucket])) {
+					out[j] = append(out[j], x)
+					required[j] = required[j] || required[i]
+					continue
+				}
+				index[k] = len(out)
+			}
+		}
+		j := len(out)
+		shapes[j], current[j], required[j] = x, current[i], required[i]
+		out = append(out, shapes[j:j+1:j+1])
+	}
+	return out
 }

@@ -187,7 +187,7 @@ func TestDaemonReplicaAddPreservesPrimaryDataAndOriginalReceipts(t *testing.T) {
 	var plan rangePlan
 	for {
 		d := b.Describe()
-		p, ok := source.node.scopes.planReplicaAdd(d)
+		p, ok := source.node.scopes.fixturePlacementStep(d)
 		if ok {
 			plan = p
 			break
@@ -201,7 +201,7 @@ func TestDaemonReplicaAddPreservesPrimaryDataAndOriginalReceipts(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !plan.ReplicaAdd {
-		plan, ok := source.node.scopes.planReplicaAdd(b.Describe())
+		plan, ok := source.node.scopes.fixturePlacementStep(b.Describe())
 		if !ok || !plan.ReplicaAdd {
 			t.Fatal("primary pinned but replica not scheduled")
 		}
@@ -246,7 +246,7 @@ func TestDaemonReplicaAddPreservesPrimaryDataAndOriginalReceipts(t *testing.T) {
 	centralPGRequest(t, source.node, group, revision, PlacementMask{NodeSelection: "all", Storage: &storage})
 	deadline = time.Now().Add(10 * time.Second)
 	for {
-		p, ok := source.node.scopes.planReplicaRemove(b.Describe())
+		p, ok := source.node.scopes.fixturePlacementStep(b.Describe())
 		if ok {
 			plan = p
 			break
@@ -255,6 +255,9 @@ func TestDaemonReplicaAddPreservesPrimaryDataAndOriginalReceipts(t *testing.T) {
 			t.Fatalf("no replica removal plan: %+v", b.Describe())
 		}
 		time.Sleep(25 * time.Millisecond)
+	}
+	if !plan.ReplicaRemove {
+		t.Fatalf("expected follower removal, got %+v", plan)
 	}
 	wire, encodeErr := plan.marshal()
 	if encodeErr != nil {

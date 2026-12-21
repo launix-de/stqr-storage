@@ -70,7 +70,7 @@ func awaitPGVersion(t *testing.T, s *Server, id volume.ID, version uint64) {
 				if d.Policy.PlacementGroup != id.String() {
 					continue
 				}
-				if p, ok := s.scopes.planPGPolicyUpdate(d); ok {
+				if p, ok := s.scopes.fixturePlacementStep(d); ok {
 					ctx, cancel := context.WithTimeout(s.ctx, time.Second)
 					err := s.scopes.move(ctx, p)
 					cancel()

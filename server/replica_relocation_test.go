@@ -39,10 +39,7 @@ func awaitReplicaPlan(t *testing.T, s *Server, bucket volume.ID) rangePlan {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if p, ok := s.scopes.planReplicaRelocation(b.Describe()); ok {
-			return p
-		}
-		if p, ok := s.scopes.planReplicaRemove(b.Describe()); ok {
+		if p, ok := s.scopes.fixturePlacementStep(b.Describe()); ok {
 			return p
 		}
 		if time.Now().After(deadline) {
@@ -275,7 +272,7 @@ func testReplicaNodeReplacementQuota(t *testing.T, retireCredits bool) {
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
-	if _, ok := target.node.scopes.planReplicaRemove(primary.Describe()); ok {
+	if _, ok := target.node.scopes.fixturePlacementStep(primary.Describe()); ok {
 		t.Fatal("offline old copy was removed")
 	}
 	source = restartDaemonTestNode(t, source)

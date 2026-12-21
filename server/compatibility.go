@@ -397,7 +397,7 @@ func currentOperationSemantics() map[string]operationSemantics {
 		result[fmt.Sprintf("%04x", op)] = operationSemantics{Emit: 2, Min: 2, Max: 2}
 	}
 	result[fmt.Sprintf("%04x", peerRangeProbe)] = operationSemantics{Emit: 3, Min: 3, Max: 3}
-	for _, op := range []uint16{peerPGRebuildRequest, peerPGRebuildState, peerPGRebuildArchive, peerPGRebuildRanges, peerBucketPurge, peerBucketInventory, peerReplicaTopologyReady, peerReplicaTopologyCleanup, peerReplicaAbortHistory, peerForceAdmin, peerForceScopeEnvelope, peerForceScopes, peerForceControlState, peerForceConstruction, peerForceAdoptCommit, peerRecoveryReady} {
+	for _, op := range []uint16{peerPGPlacement, peerPGRebuildRequest, peerPGRebuildState, peerPGRebuildArchive, peerPGRebuildRanges, peerBucketPurge, peerBucketInventory, peerReplicaTopologyReady, peerReplicaTopologyCleanup, peerReplicaAbortHistory, peerForceAdmin, peerForceScopeEnvelope, peerForceScopes, peerForceControlState, peerForceConstruction, peerForceAdoptCommit, peerRecoveryReady} {
 		result[fmt.Sprintf("%04x", op)] = operationSemantics{Emit: 2, Min: 2, Max: 2}
 	}
 	for op := peerCowCapture; op <= peerCowSync; op++ {

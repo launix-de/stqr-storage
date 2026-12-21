@@ -2,7 +2,6 @@
 package server
 
 import (
-	"math"
 	"time"
 
 	"github.com/launix-de/stqr-storage/client"
@@ -16,35 +15,10 @@ type placementMeasurement struct {
 	retained     map[volume.ID]uint64
 	growth       float64
 	estimateOnly bool
+	read, write  float64
 }
 
-// placementWeight is bounded by map entries and volumes, never object count.
-// A split has no exact child byte count until work on those children supplies
-// one. Apportion maintained bucket totals by owned hash width, rather than
-// reconstructing child totals by reading object/receipt metadata. These are
-// optimization estimates only: PREPARE still reserves the actual move.
-type placementWeightKey struct {
-	bucket client.ID
-	volume volume.ID
-}
-
-func (r *rangeManager) placementWeights(image *placementImage, buckets map[client.ID]BucketDescription) map[placementWeightKey]float64 {
-	weights := make(map[placementWeightKey]float64)
-	for bucket := range buckets {
-		for _, entry := range image.bucketEntries(bucket) {
-			if len(entry.Locations) == 0 || entry.Locations[0].Node != r.node {
-				continue
-			}
-			before := client.MapPatch{Bucket: bucket, Entries: []client.RangeEntry{entry}}
-			for _, store := range r.sourceVolumes(rangePlan{Before: before, Moving: entry, Source: r.node}) {
-				weights[placementWeightKey{bucket, store.Identity().VolumeID}] += math.Ldexp(1, -int(entry.PrefixBits))
-			}
-		}
-	}
-	return weights
-}
-
-func (r *rangeManager) measuredPlacementWithGrowth(shape placementShape, entry client.RangeEntry, weights map[placementWeightKey]float64) (placementMeasurement, bool) {
+func (r *rangeManager) measuredPlacementWithGrowth(shape placementShape, entry client.RangeEntry) (placementMeasurement, bool) {
 	before, ok := r.server.routingPatch(volume.ID(shape.bucket), volume.ObjectID(shape.start))
 	if !ok {
 		return placementMeasurement{}, false
@@ -55,11 +29,37 @@ func (r *rangeManager) measuredPlacementWithGrowth(shape placementShape, entry c
 		return placementMeasurement{}, false
 	}
 	measurement.cost = cost
-	for disk := range measurement.retained {
-		weight := weights[placementWeightKey{shape.bucket, disk}]
-		if weight > 0 {
-			measurement.growth += r.server.statistics.allocationGrowth(shape.bucket, disk, time.Now()) * math.Min(1, math.Ldexp(1, -int(shape.bits))/weight)
-		}
+	for disk, held := range measurement.retained {
+		measurement.growth += r.server.statistics.allocationGrowth(shape.bucket, disk, time.Now(), held)
 	}
 	return measurement, true
+}
+
+// Physical allocations belong to exactly one namespace. Inherited logical
+// bytes never enter the capacity or move budget a second time.
+func (r *rangeManager) familyMeasurement(members []placementShape, entry client.RangeEntry, work *placementWorkload, remote map[rangeMetricKey]placementMeasurement) (placementMeasurement, bool) {
+	var total placementMeasurement
+	for i, shape := range members {
+		key := rangeMetricKey{shape.bucket, shape.start, shape.bits}
+		m, ok := remote[key]
+		if entry.Locations[0].Node == r.node {
+			m, ok = r.measuredPlacementWithGrowth(shape, entry)
+			m.read, m.write = r.rangeWorkload(key)
+		}
+		if !ok {
+			return placementMeasurement{}, false
+		}
+		work.Read += m.read
+		work.Write += m.write
+		if i == 0 {
+			total = m
+			continue
+		}
+		total.cost = addCapacity(total.cost, m.cost)
+		total.growth += m.growth
+		for disk, n := range m.retained {
+			total.retained[disk] = addCapacity(total.retained[disk], n)
+		}
+	}
+	return total, true
 }

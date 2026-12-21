@@ -4,6 +4,7 @@ import (
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
 	"testing"
+	"time"
 )
 
 func TestPGRebuildHistoryOutOfOrder(t *testing.T) {
@@ -52,4 +53,18 @@ func TestPGRebuildHistoryOutOfOrder(t *testing.T) {
 // Legacy tests explicitly inspect all PG plans. Production dispatches by PG.
 func (r *rangeManager) planNext() (rangePlan, bool) {
 	return r.planNextGroup("*", r.server.bucketSnapshots())
+}
+
+// These tests disable PG workers and step one bucket at a time.
+func (r *rangeManager) fixturePlacementStep(d BucketDescription) (rangePlan, bool) {
+	return r.nextPlacementTarget(r.buildPlacementTargets(d.Policy.PlacementGroup, []BucketDescription{d}))
+}
+
+// Local projection used for capacity admission and single-node fixtures.
+// Rebuild workers obtain their executable decisions from coordinatedTargets.
+func (r *rangeManager) buildPlacementTargets(group string, descriptions []BucketDescription) *placementTargetMap {
+	return r.buildPlacementTargetsAt(group, descriptions, time.Now())
+}
+func (r *rangeManager) buildPlacementTargetsAt(group string, descriptions []BucketDescription, now time.Time, fresh ...bool) *placementTargetMap {
+	return r.planTargets(group, descriptions, now, nil, fresh...)
 }

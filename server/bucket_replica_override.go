@@ -3,7 +3,6 @@ package server
 
 import (
 	"github.com/launix-de/stqr-storage/client"
-	"time"
 )
 
 func (s *Server) validateBucketReplicaRequest(p BucketPolicy, copies uint16) error {
@@ -29,17 +28,11 @@ func (s *Server) validateBucketReplicaRequest(p BucketPolicy, copies uint16) err
 	return nil
 }
 
-// READY is already an ALL-member, bucket-fenced part of metadata publication.
-// Each primary validates its own maintained range aggregates with the native
-// solver. This neither chooses a second placement map nor starts transfers.
-// Actual handoffs still reserve and validate space when they run; measurements
-// at administrative admission cannot promise future capacity.
+// Only the coordinator checks a prospective increase against all owners.
+// PREPARE is admission, not a reservation for a future transfer.
 func (s *Server) requireBucketReplicaIncreases(candidate *systemView) error {
 	for _, d := range candidate.descriptions {
-		goal := d.Policy
-		if d.DesiredPolicy != nil {
-			goal = *d.DesiredPolicy
-		}
+		goal := quotaPolicy(d)
 		if d.DeletionComplete || goal.ReplicaOverride == 0 {
 			continue
 		}
@@ -48,11 +41,7 @@ func (s *Server) requireBucketReplicaIncreases(candidate *systemView) error {
 			return err
 		}
 		if old != nil {
-			previous := old.Describe()
-			prior := previous.Policy
-			if desired := previous.DesiredPolicy; desired != nil {
-				prior = *desired
-			}
+			prior := quotaPolicy(old.Describe())
 			if prior.ReplicaOverride == goal.ReplicaOverride || prior.Redundancy.Replicas >= goal.Redundancy.Replicas {
 				continue
 			}
@@ -63,28 +52,31 @@ func (s *Server) requireBucketReplicaIncreases(candidate *systemView) error {
 		probe := d
 		probe.Policy, probe.DesiredPolicy = goal, nil
 		destinations, _ := s.scopes.destinations(probe, true)
-		resources := make([]placementResource, len(destinations))
-		options := make([]placementOption, len(destinations))
-		for i, v := range destinations {
-			resources[i] = placementResource{Node: v.node, Capacity: v.capacity, Free: v.free}
-			allocation := uint64(0)
-			if old == nil {
-				allocation = 1
+		eligible := make(map[client.ID]bool)
+		for _, v := range destinations {
+			if old != nil || v.free > 0 {
+				eligible[v.node] = true
 			}
-			options[i] = placementOption{Range: 0, Volume: i, Allocate: allocation}
 		}
-		// An empty new namespace still needs eligible space on distinct nodes.
-		copies := s.requiredReplicas(goal, candidate.manifest.Membership)
-		solution := solvePlacement([]placementDemand{{Bucket: client.ID(newVolumeID(d.ID)), Copies: copies, Bytes: 1}}, resources, options, nil)
-		if len(solution.Pending) != 0 {
+		if len(eligible) < s.requiredReplicas(goal, candidate.manifest.Membership) {
 			return fail(409, "bucket copy count exceeds the eligible nodes with available space")
 		}
 		if old == nil {
 			continue
 		}
 		probe = old.Describe()
+		members, err := s.scopes.placementMembers(probe)
+		if err != nil {
+			return err
+		}
+		if members[0] != s.scopes.node {
+			continue
+		}
 		probe.DesiredPolicy = &goal
-		targets := s.scopes.buildPlacementTargetsAt("*", []BucketDescription{probe}, time.Now(), true)
+		targets, err := s.scopes.solveGroup("*", []BucketDescription{probe}, true)
+		if err != nil {
+			return err
+		}
 		if targets == nil || targets.pending != 0 {
 			return fail(507, "insufficient placement capacity for the requested bucket copies")
 		}

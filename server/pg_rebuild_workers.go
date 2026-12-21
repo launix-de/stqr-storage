@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log"
 	"runtime"
+	"sync"
 	"time"
 
 	"github.com/launix-de/stqr-storage/client"
@@ -15,6 +16,7 @@ import (
 type pgRebuildWorker struct{ wake, resume, stop chan struct{} }
 
 type pgRebuildCatalog struct {
+	plans     sync.Map
 	memory    *pgCatalogMemory
 	groups    map[string][]BucketDescription
 	captured  time.Time
@@ -125,7 +127,7 @@ func (r *rangeManager) runPGWorker(group string, worker pgRebuildWorker) {
 	var targets *placementTargetMap
 	var planned time.Time
 	var retry <-chan time.Time
-	var inherited, drainOnly bool
+	var drainOnly bool
 	for {
 		select {
 		case <-s.ctx.Done():
@@ -136,7 +138,7 @@ func (r *rangeManager) runPGWorker(group string, worker pgRebuildWorker) {
 			drainOnly = false
 		case <-worker.resume:
 			drainOnly = false
-			inherited = true
+			planned = time.Time{}
 		case <-retry:
 		}
 		retry = nil
@@ -168,8 +170,14 @@ func (r *rangeManager) runPGWorker(group string, worker pgRebuildWorker) {
 		}
 		if !ok {
 			if planned != catalog.captured {
+				var err error
+				targets, err = r.coordinatedTargets(catalog, group)
+				if err != nil {
+					releaseCatalog()
+					retry = time.After(time.Second)
+					continue
+				}
 				planned = catalog.captured
-				targets = r.buildPlacementTargets(group, descriptions)
 			}
 			plan, ok = r.nextPlacementTarget(targets)
 			optional = ok && targets.optional
@@ -177,11 +185,7 @@ func (r *rangeManager) runPGWorker(group string, worker pgRebuildWorker) {
 		if !ok {
 			// RAM recovery and bounded capacity splits retain their existing
 			// specialized paths. Infeasible whole ranges can require a split.
-			maintenanceOnly := !inherited && targets != nil && targets.pending == 0
-			plan, ok = r.planNextGroup(group, descriptions, maintenanceOnly)
-			if !ok {
-				inherited = false
-			}
+			plan, ok = r.planNextGroup(group, descriptions)
 		}
 		releaseCatalog()
 		var err error

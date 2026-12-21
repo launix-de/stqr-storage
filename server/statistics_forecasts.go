@@ -51,13 +51,19 @@ func (b *statisticsBook) volumeGrowthForecast(node, boot, id client.ID, now time
 	b.readSource(node, boot, now, func(source *statisticsBook) { growth = meanCounter(source.volumeGrowth[id.String()]) })
 	return
 }
-func (b *statisticsBook) allocationGrowth(bucket client.ID, disk volume.ID, now time.Time) float64 {
+func (b *statisticsBook) allocationGrowth(bucket client.ID, disk volume.ID, now time.Time, held ...uint64) float64 {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.observed.IsZero() || now.Before(b.received) || now.Sub(b.received) >= 10*time.Second {
 		return 0
 	}
-	return meanCounter(b.allocations[statisticsAllocationKey{bucket, disk}])
+	c := b.allocations[statisticsAllocationKey{bucket, disk}]
+	// Attribute growth by measured physical bytes on this disk. An inherited
+	// COW value with no allocation contributes no additional disk pressure.
+	if len(held) != 0 && c != nil {
+		return meanCounter(c) * float64(min(held[0], c.previous)) / float64(max(1, c.previous))
+	}
+	return meanCounter(c)
 }
 
 // Completed moves are events in the common measurement stream. A ratio of

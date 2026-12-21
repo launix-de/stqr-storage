@@ -141,7 +141,7 @@ func (r *rangeManager) destinations(d BucketDescription, fresh ...bool) ([]range
 	return out, capacity
 }
 
-func (r *rangeManager) planNextGroup(group string, descriptions []BucketDescription, maintenanceOnly ...bool) (rangePlan, bool) {
+func (r *rangeManager) planNextGroup(group string, descriptions []BucketDescription) (rangePlan, bool) {
 	s := r.server
 	image := s.placement.Load()
 	view := s.currentSystem.Load()
@@ -176,41 +176,10 @@ func (r *rangeManager) planNextGroup(group string, descriptions []BucketDescript
 		if d.ID == systemBucket.String() || d.DeletionComplete || d.State == BucketDeleting {
 			continue
 		}
-		if len(maintenanceOnly) == 0 || !maintenanceOnly[0] {
-			if plan, ok := r.planReplicaRelocation(d); ok {
-				return plan, true
-			}
-			if plan, ok := r.planReplicaAdd(d); ok {
-				return plan, true
-			}
-			if plan, ok := r.planReplicaRemove(d); ok {
-				return plan, true
-			}
-		}
 		if d.Policy.StorageStrategy == "ram" {
 			if plan, ok := r.planRuntimeReset(d); ok {
 				return plan, true
 			}
-		}
-		if d.DesiredPolicy != nil {
-			if len(maintenanceOnly) > 0 && maintenanceOnly[0] {
-				continue
-			}
-			if group != "" && group != "*" {
-				if plan, ok := r.planPGPolicyUpdate(d); ok {
-					return plan, true
-				}
-			}
-			if !samePlacementPolicy(d.Policy, *d.DesiredPolicy) || group != "" && group != "*" {
-				if plan, ok := r.planPolicyPlacement(d, drainingNode, draining); ok {
-					return plan, true
-				}
-			}
-			continue
-		}
-		if d.Policy.StorageStrategy == "ram" {
-			// Live RAM uses the same scoped handoff, with process-bound READY
-			// and explicit runtime-loss recovery rather than durable-byte claims.
 		}
 		b, err := s.Bucket(newVolumeID(d.ID))
 		if err != nil {
