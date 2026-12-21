@@ -543,9 +543,9 @@ Applications that need stronger coordination can provide it above the object
 interface; acknowledged writes retain
 their intended durability contract.
 
-The [architecture specification](STQR_Architekturspezifikation.md), written in
-German, describes these mechanisms, their trade-offs and the remaining open
-questions. The [filesystem baseline](benchmarks/fs-baseline/README.md) compares
+The [architecture specification](STQR_Architecture.md) defines the client
+contract, placement and recovery rules, and acceptance scenarios.
+The [filesystem baseline](benchmarks/fs-baseline/README.md) compares
 ext4, NFS, STQR FUSE and KSTQR in one isolated VM.
 
 ## Development and testing
@@ -593,7 +593,7 @@ Further reading: [server and administration](docs/server.md),
 [networkboot](networkboot/README.md), [replication](docs/replication.md),
 [durability](docs/durability.md), [volume format](docs/volume-format.md),
 [CI](docs/ci.md),
-and the [architecture specification](STQR_Architekturspezifikation.md).
+and the [architecture specification](STQR_Architecture.md).
 
 ## License
 
