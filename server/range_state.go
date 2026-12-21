@@ -106,9 +106,6 @@ type rangeTxn struct {
 	remaining                                                     uint64
 }
 type rangeManager struct {
-	learnedMu        sync.Mutex
-	learned          map[rangeAccountingHintKey]rangeAccountingHint
-	learnedScopes    atomic.Pointer[[]volume.AccountingRange]
 	metrics          sync.Map
 	activeMetrics    sync.Map
 	metricFrame      atomic.Pointer[rangeFrame]
@@ -1133,11 +1130,5 @@ func (r *rangeManager) publishPlacementLocked(p *rangePlacementPublication) {
 		t.published.Store(nil)
 		t.usageApplied = true
 	}
-	// Retire learned planning leases after publication without acquiring a
-	// volume mutex under this range/admission critical section.
-	if hints := r.learnedScopes.Load(); hints != nil && len(*hints) != 0 {
-		go r.pruneAccountingHints()
-	}
-
 	r.server.dirtyVolumeAuthority()
 }

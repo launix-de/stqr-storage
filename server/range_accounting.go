@@ -2,7 +2,6 @@
 package server
 
 import (
-	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
 )
 
@@ -11,14 +10,13 @@ func accountingPrefix(p rangePlan) volume.AccountingRange {
 }
 
 type rangeAccountingSeed struct {
-	token    volume.AccountingRangeToken
-	totals   volume.AccountingRangeTotals
-	needed   bool
-	retained bool
+	token  volume.AccountingRangeToken
+	totals volume.AccountingRangeTotals
+	needed bool
 }
 
 // The active transfer is already in the immutable accounting partition. The
-// observation protects the baseline while the existing fenced transfer pass
+// observation protects the baseline while the selected transfer
 // collects it; releasing it does not remove the still-active scope.
 func observeRangeAccounting(v *volume.Volume, p rangePlan, source bool) (*rangeAccountingSeed, error) {
 	token, err := v.ObserveAccountingRange(accountingPrefix(p))
@@ -80,76 +78,6 @@ func (s *rangeAccountingSeed) add(record volume.AccountingRecord) {
 	t.Records += record.Totals.Records
 	t.Objects += record.Totals.Objects
 	t.ReplicaRecords += record.Totals.ReplicaRecords
-}
-
-// One learned capacity-failure child per currently authoritative parent/volume.
-// The live volume token keeps it exact across retries; replacing it transfers
-// the new token first and retires the old token outside all node/range locks.
-type rangeAccountingHintKey struct {
-	Parent volume.AccountingRange
-	Volume volume.ID
-}
-type rangeAccountingHint struct {
-	store  *volume.Volume
-	token  volume.AccountingRangeToken
-	before client.RangeEntry
-}
-
-func (r *rangeManager) publishAccountingHintsLocked() {
-	scopes := make([]volume.AccountingRange, 0, len(r.learned))
-	for _, hint := range r.learned {
-		scopes = append(scopes, hint.token.Range)
-	}
-	r.learnedScopes.Store(&scopes)
-}
-func (r *rangeManager) retainAccountingHint(p rangePlan, v *volume.Volume, seed *rangeAccountingSeed) {
-	r.pruneAccountingHints()
-	parent := p.Before.Entries[0]
-	key := rangeAccountingHintKey{Parent: volume.AccountingRange{Bucket: volume.ID(p.Before.Bucket), Start: volume.ObjectID(parent.Start), PrefixBits: parent.PrefixBits}, Volume: v.Identity().VolumeID}
-	r.learnedMu.Lock()
-	if r.learned == nil {
-		r.learned = map[rangeAccountingHintKey]rangeAccountingHint{}
-	}
-	old, replaced := r.learned[key]
-	r.learned[key] = rangeAccountingHint{store: v, token: seed.token, before: parent}
-	r.publishAccountingHintsLocked()
-	r.learnedMu.Unlock()
-	seed.retained = true
-	r.mu.Lock()
-	r.publishActivityLocked()
-	r.mu.Unlock()
-	if replaced {
-		_ = old.store.ReleaseAccountingRange(old.token)
-	}
-}
-func (r *rangeManager) pruneAccountingHints() {
-	var retired []rangeAccountingHint
-	r.learnedMu.Lock()
-	image := r.server.placement.Load()
-	for key, hint := range r.learned {
-		keep := false
-		if image != nil {
-			if entry, ok := image.lookup(client.ID(key.Parent.Bucket), client.ObjectID(key.Parent.Start)); ok {
-				keep = sameRangeAuthority(entry, hint.before)
-			}
-		}
-		if !keep {
-			delete(r.learned, key)
-			retired = append(retired, hint)
-		}
-	}
-	if len(retired) > 0 {
-		r.publishAccountingHintsLocked()
-	}
-	r.learnedMu.Unlock()
-	if len(retired) > 0 {
-		r.mu.Lock()
-		r.publishActivityLocked()
-		r.mu.Unlock()
-	}
-	for _, hint := range retired {
-		_ = hint.store.ReleaseAccountingRange(hint.token)
-	}
 }
 
 // Ownership must never be published first and only then discover that its

@@ -8,7 +8,6 @@ import (
 	"github.com/launix-de/stqr-storage/volume"
 	"io"
 	"path/filepath"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -96,47 +95,6 @@ func TestRangeAccountingUnknownTargetFailsClosedWithoutScan(t *testing.T) {
 	}
 }
 
-func TestRangeAccountingLearnedHintSurvivesAbortAndReleasesOnParentChange(t *testing.T) {
-	r, v, _, patch, _ := placementInventoryFixture(t)
-	r.server.cfg.Node.ID = r.node.String()
-	r.server.controller = &clusterController{}
-	if err := r.server.refreshQuotaOwnership(v); err != nil {
-		t.Fatal(err)
-	}
-	left, _, err := client.SplitRange(patch.Entries[0])
-	if err != nil {
-		t.Fatal(err)
-	}
-	p := rangePlan{Before: patch, Moving: left}
-	seed, err := observeRangeAccounting(v, p, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	r.retainAccountingHint(p, v, seed)
-	if !seed.retained || len(r.learned) != 1 {
-		t.Fatal("lost capacity hint")
-	}
-	r.pruneAccountingHints()
-	if len(r.learned) != 1 || len(r.activity.Load().Accounting) != 1 {
-		t.Fatal("abort/stable parent lost hint")
-	}
-	moved := patch
-	moved.Entries = append([]client.RangeEntry(nil), patch.Entries...)
-	moved.Entries[0].OwnerEpoch++
-	image, err := buildPlacement([]client.MapPatch{moved})
-	if err != nil {
-		t.Fatal(err)
-	}
-	r.server.placement.Store(image)
-	r.pruneAccountingHints()
-	if len(r.learned) != 0 || len(r.activity.Load().Accounting) != 0 {
-		t.Fatal("retired parent retained planning history")
-	}
-	if err = v.ReleaseAccountingRange(seed.token); err != volume.ErrPrecondition {
-		t.Fatal("hint token not released exactly once", err)
-	}
-}
-
 func TestRangeAccountingUnknownChildNeverDropsTerminalReplicaMetadata(t *testing.T) {
 	r, v, _, patch, _ := placementInventoryFixture(t)
 	r.server.cfg.Node.ID = r.node.String()
@@ -167,7 +125,7 @@ func TestRangeAccountingUnknownChildNeverDropsTerminalReplicaMetadata(t *testing
 	}
 }
 
-func TestRangeAccountingCapacityRefusalLearnsSkewedChild(t *testing.T) {
+func TestRangeAccountingCapacityRefusalKeepsIncompleteChildUnknown(t *testing.T) {
 	testRangeAccountingCapacityRefusal(t, false)
 }
 func TestRangeAccountingCancelledTransferDoesNotSeedPartialCounters(t *testing.T) {
@@ -176,25 +134,18 @@ func TestRangeAccountingCancelledTransferDoesNotSeedPartialCounters(t *testing.T
 func testRangeAccountingCapacityRefusal(t *testing.T, cancelDuringImport bool) {
 	source, target := startAutomaticDaemonPair(t, false)
 	src := addReplicaDataVolume(t, source.node, "accounting-source", "hdd", 16<<20)
-	dst := addReplicaDataVolume(t, target.node, "accounting-target", "hdd", 16<<20)
 	b, _ := createProtocolBucket(t, source.node, "accounting-skew")
 	for i := byte(1); i <= 140; i++ {
 		if _, err := b.Put(context.Background(), userPrincipal(t, source.node), volume.ObjectID{0x10, i}, bytes.Repeat([]byte{i}, 1<<10), volume.Options{Accepted: true, RequestID: volume.ID(client.NewRequestID())}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	before, ok := source.node.routingPatch(b.ID(), volume.ObjectID{0x10, 1})
-	if !ok {
-		t.Fatal("no source map")
+	dst := addReplicaDataVolume(t, target.node, "accounting-target", "hdd", 16<<20)
+	plan, ok := publishedPressure(t, source, target, b, volume.ObjectID{0x10, 1}, 1<<20)
+	if !ok || plan.Moving.PrefixBits == 0 {
+		t.Fatal("missing pressure split")
 	}
-	left, _, err := client.SplitRange(before.Entries[0])
-	if err != nil {
-		t.Fatal(err)
-	}
-	plan, err := planRangeMove(before, left, target.node.control.ledger.node, dst.Identity().VolumeID, uint8(volume.HDD), 1<<20)
-	if err != nil {
-		t.Fatal(err)
-	}
+	var err error
 	r := source.node.scopes
 	if err = r.reserve(plan); err != nil {
 		t.Fatal(err)
@@ -220,36 +171,27 @@ func testRangeAccountingCapacityRefusal(t *testing.T, cancelDuringImport bool) {
 		t.Fatal(err)
 	}
 	_, err = r.preparePlacementDiff(ctx, plan)
+	if err == nil || !cancelDuringImport && statusOf(err) != 507 {
+		t.Fatal("failed transfer acknowledged or wrong status", err)
+	}
+	if imports.Load() != 2 {
+		t.Fatal("continued importing after refusal", imports.Load())
+	}
+	if _, known, e := src.QueryAccountingRange(accountingPrefix(plan)); e != nil || known {
+		t.Fatal("partial page became an exact baseline", known, e)
+	}
 	if cancelDuringImport {
-		if err == nil {
-			t.Fatal("cancelled transfer succeeded")
-		}
-		if _, known, e := src.QueryAccountingRange(accountingPrefix(plan)); e != nil || known {
-			t.Fatal("cancelled pass seeded partial counters", known, e)
-		}
-		if len(r.learned) != 0 {
-			t.Fatal("cancelled pass retained a learned hint")
-		}
 		return
 	}
-	if statusOf(err) != 507 {
-		t.Fatal("expected actual target capacity refusal", err)
+	if err = dst.SetAdmission(nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = r.preparePlacementDiff(ctx, plan); err != nil {
+		t.Fatal("resume", err)
 	}
 	totals, known, err := src.QueryAccountingRange(accountingPrefix(plan))
 	if err != nil || !known || totals.Ordinary.Objects != 140 || totals.Ordinary.Logical != 140<<10 {
-		t.Fatal("failed transfer did not learn exact skewed child", totals, known, err)
-	}
-	if imports.Load() != 2 {
-		t.Fatal("continued importing after capacity refusal", imports.Load())
-	}
-	if err = r.cancelBeforeFence(ctx, plan, volume.ErrFull); statusOf(err) != 507 {
-		t.Fatal(err)
-	}
-	if err = source.node.refreshQuotaOwnership(src); err != nil {
-		t.Fatal(err)
-	}
-	if _, known, err = src.QueryAccountingRange(accountingPrefix(plan)); err != nil || !known {
-		t.Fatal("abort pruned learned child before planner reuse", known, err)
+		t.Fatal("completed transfer missing skewed child", totals, known, err)
 	}
 }
 
@@ -315,35 +257,9 @@ func TestRangeAccountingUnknownParentUsesOnlyRootTerminalZeroProof(t *testing.T)
 	}
 }
 
-// rangeAccountingBulkContext pauses at the source's cooperative I/O boundary,
-// where waitForUserIO reads rangeExecutionKey before taking native locks or
-// object stripes. Unlike a target admission callback, this boundary can safely
-// wait for an independent source mutation to finish.
-type rangeAccountingBulkContext struct {
-	context.Context
-	imported atomic.Bool
-	once     sync.Once
-	paused   chan struct{}
-	resume   chan struct{}
-}
-
-func (c *rangeAccountingBulkContext) Value(key any) any {
-	if _, ok := key.(rangeExecutionKey); ok && c.imported.Load() {
-		c.once.Do(func() {
-			close(c.paused)
-			select {
-			case <-c.resume:
-			case <-c.Done():
-			}
-		})
-	}
-	return c.Context.Value(key)
-}
-
-func TestRangeAccountingConcurrentBulkWriteInvalidatesOnlyOptionalSeed(t *testing.T) {
+func TestRangeAccountingResumedSplitCountsNewOwnerWriteOnce(t *testing.T) {
 	source, target := startAutomaticDaemonPair(t, false)
 	src := addReplicaDataVolume(t, source.node, "changing-source", "hdd", 16<<20)
-	dst := addReplicaDataVolume(t, target.node, "changing-target", "hdd", 16<<20)
 	b, _ := createProtocolBucket(t, source.node, "changing-range")
 	actor := userPrincipal(t, source.node)
 	for i := byte(1); i <= 8; i++ {
@@ -351,18 +267,12 @@ func TestRangeAccountingConcurrentBulkWriteInvalidatesOnlyOptionalSeed(t *testin
 			t.Fatal(err)
 		}
 	}
-	before, ok := source.node.routingPatch(b.ID(), volume.ObjectID{0: 1, 31: 1})
-	if !ok {
-		t.Fatal("no source map")
+	dst := addReplicaDataVolume(t, target.node, "changing-target", "hdd", 16<<20)
+	plan, ok := publishedPressure(t, source, target, b, volume.ObjectID{1, 31: 1}, 1<<20)
+	if !ok || plan.Moving.PrefixBits == 0 {
+		t.Fatal("missing pressure split")
 	}
-	left, _, err := client.SplitRange(before.Entries[0])
-	if err != nil {
-		t.Fatal(err)
-	}
-	plan, err := planRangeMove(before, left, target.node.control.ledger.node, dst.Identity().VolumeID, uint8(volume.HDD), 1<<20)
-	if err != nil {
-		t.Fatal(err)
-	}
+	var err error
 	r := source.node.scopes
 	if err = r.reserve(plan); err != nil {
 		t.Fatal(err)
@@ -372,75 +282,40 @@ func TestRangeAccountingConcurrentBulkWriteInvalidatesOnlyOptionalSeed(t *testin
 	if _, err = r.call(ctx, plan.Target, peerRangeReserve, mustRangeWire(plan)); err != nil {
 		t.Fatal(err)
 	}
-	bulk := &rangeAccountingBulkContext{Context: ctx, paused: make(chan struct{}), resume: make(chan struct{})}
-	var resumeOnce sync.Once
-	resume := func() { resumeOnce.Do(func() { close(bulk.resume) }) }
-	defer resume()
-	// Admission only signals. Reentering the source synchronously here would
-	// recursively acquire the process-global stripe held for this target key.
-	err = dst.SetAdmission(func(change volume.StorageChange) (uint64, error) {
-		bulk.imported.Store(true)
-		return 0, nil
-	})
+	// Release one key before interrupting the transfer. Accounting must
+	// finish the split without reimporting that key over the new write.
+	r.mu.Lock()
+	tx := r.txns[plan.id()]
+	r.mu.Unlock()
+	first := volume.ObjectID{1, 31: 1}
+	h, err := src.Open(false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	copied := make(chan error, 1)
-	finished := make(chan struct{})
-	go func() {
-		defer close(finished)
-		e := r.stageTestPage(bulk, plan)
-		copied <- e
-	}()
-	defer func() {
-		cancel()
-		resume()
-		<-finished
-	}()
-	select {
-	case <-bulk.paused:
-	case e := <-copied:
-		t.Fatal("bulk completed before concurrent mutation barrier", e)
-	case <-ctx.Done():
-		t.Fatal("bulk did not reach concurrent mutation barrier", ctx.Err())
-	}
-	// The first object has been copied, but later objects and the optional
-	// accounting seed are still pending. No import lock survives this barrier.
-	h, err := dst.Open(false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	initial, _, err := h.Get(volume.Key{Bucket: b.ID(), Object: volume.ObjectID{0: 1, 31: 1}})
+	rows, err := plan.scanObjects(h, nil, 1)
 	h.Close()
-	if err != nil || !bytes.Equal(initial, bytes.Repeat([]byte{1}, 1<<10)) {
-		t.Fatal("first object not copied before concurrent mutation", err)
+	if err != nil || len(rows) != 1 || rows[0].Key.Object != first {
+		t.Fatal(rows, err)
 	}
-	changed := []byte("changed during copy")
-	if _, err = b.Put(ctx, actor, volume.ObjectID{0: 1, 31: 1}, changed, volume.Options{Accepted: true, RequestID: volume.ID(client.NewRequestID())}); err != nil {
+	if err = r.transferPage(ctx, plan, tx, src, rows, &keyCut{Through: first}); err != nil {
 		t.Fatal(err)
-	}
-	select {
-	case e := <-copied:
-		t.Fatal("bulk escaped the concurrent mutation barrier", e)
-	default:
-	}
-	resume()
-	select {
-	case err = <-copied:
-		if err != nil {
-			t.Fatal("concurrent write aborted bulk progress", err)
-		}
-	case <-ctx.Done():
-		t.Fatal(ctx.Err())
 	}
 	if _, known, err := src.QueryAccountingRange(accountingPrefix(plan)); err != nil || known {
-		t.Fatal("invalidated bulk observation became an exact baseline", known, err)
+		t.Fatal("incomplete page seeded counters", known, err)
 	}
-	if _, err = r.preparePlacementDiff(ctx, plan); err != nil {
-		t.Fatal("frozen pass could not establish exact accounting", err)
+	incoming, err := target.node.Bucket(b.ID())
+	if err != nil {
+		t.Fatal(err)
 	}
-	totals, known, err := src.QueryAccountingRange(accountingPrefix(plan))
-	if err != nil || !known || totals.Ordinary.Logical != 7*1024+uint64(len(changed)) || totals.Ordinary.Objects != 8 {
+	changed := []byte("changed during copy")
+	if _, err = incoming.Put(ctx, actor, first, changed, volume.Options{Accepted: true, RequestID: volume.ID(client.NewRequestID())}); err != nil {
+		t.Fatal(err)
+	}
+	if err = r.move(ctx, plan); err != nil {
+		t.Fatal("resume", err)
+	}
+	totals, known, err := dst.QueryAccountingRange(accountingPrefix(plan))
+	if err != nil || !known || totals.Ordinary.Logical+totals.Imported.Logical != 7*1024+uint64(len(changed)) || totals.Ordinary.Objects+totals.Imported.Objects != 8 {
 		t.Fatal(totals, known, err)
 	}
 	for i := byte(1); i <= 8; i++ {
@@ -455,7 +330,7 @@ func TestRangeAccountingConcurrentBulkWriteInvalidatesOnlyOptionalSeed(t *testin
 		got, _, e := h.Get(volume.Key{Bucket: b.ID(), Object: volume.ObjectID{0: i, 31: i}})
 		h.Close()
 		if e != nil || !bytes.Equal(got, want) {
-			t.Fatalf("frozen target object %d: got %q, want %q: %v", i, got, want, e)
+			t.Fatalf("resumed target object %d: got %q, want %q: %v", i, got, want, e)
 		}
 	}
 }

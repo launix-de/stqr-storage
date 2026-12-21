@@ -12,7 +12,6 @@ import (
 )
 
 func (r *rangeManager) moveSerial(ctx context.Context, p rangePlan) (retErr error) {
-	defer r.pruneAccountingHints()
 	if err := r.validatePublishedMove(p); err != nil {
 		return err
 	}
@@ -341,14 +340,6 @@ func (r *rangeManager) cleanupAllowed(p rangePlan) error {
 // workers have stopped. It does not change durable transaction outcomes.
 // Volumes must remain open until these owners have released their pins.
 func (r *rangeManager) closeTransient() {
-	r.learnedMu.Lock()
-	hints := r.learned
-	r.learned = nil
-	r.publishAccountingHintsLocked()
-	r.learnedMu.Unlock()
-	for _, hint := range hints {
-		_ = hint.store.ReleaseAccountingRange(hint.token)
-	}
 	r.mu.Lock()
 	var snapshots []*rangeSnapshot
 	for _, t := range r.txns {
