@@ -36,12 +36,12 @@ and [§13.5](#135-client-object-messages). For atomicity and retry rules, see §
 | `BUCKET_INFO(name)` | Policy including bucket ID, permissions and encryption information (§13.5) |
 | `MAP_GET(bucket, object_id)` | Map patch covering the supplied ID, with NEXT when available |
 | `BUCKET_STATFS(bucket)` | Used, total, free, available and quota bytes, plus a quota-limited flag |
-| `BUCKET_OBJECT_LIST(ref, after?, limit)` | Up to `limit` entries (1–1000) in ID order, each with ID and length, plus an optional next cursor. Use a zero object ID in the reference. |
+| `BUCKET_OBJECT_LIST(ref, after?, limit)` | Up to `limit` entries (1–1000) in wire ID order, each with ID and length, plus an optional next cursor. Use a zero object ID in the reference. |
 
 ### Read and change objects
 
 `ref` carries the bucket ID, object ID, map revision, owner epoch and runtime
-ID. Use the object ID directly. Offsets and lengths are unsigned 64-bit byte
+ID. Use the wire object ID directly. For encrypted buckets the client encrypts it first (§16.1). Offsets and lengths are unsigned 64-bit byte
 counts starting at zero. `?` marks an optional value. An omitted length
 condition differs from an expected length of zero.
 
@@ -93,7 +93,7 @@ server pushes, capabilities and operations outside the ordinary bucket API.
 ## Architectural principles
 
 STQR exposes the same bucket-based key-value API on a single node and across a
-cluster. Every feature must preserve these five invariants.
+cluster. Every feature must preserve these six invariants.
 
 1. **Availability.** A reachable server handles requests during rebuilds, recovery
    and peer outages. Each attempt returns a correct result, routing information
@@ -123,6 +123,7 @@ cluster. Every feature must preserve these five invariants.
 5. **Separation of responsibilities.** The server manages keys, volumes and nodes.
    Client libraries provide bucket access and encryption. Formats implement
    application semantics on top of those libraries (§2).
+6. **Client-side encryption.** Formats see plaintext keys and values through the ordinary client API. For encrypted buckets the server handles only ciphertext keys and values. It must never receive or reconstruct a user’s password, private key or unwrapped bucket key. See §16.1.
 
 Sections 11 and 12 are reserved to keep existing section numbers stable.
 Sections 4.3 and 10.5 define replication and ownership transfer. Historical
@@ -409,7 +410,7 @@ The handover appears atomic. The absence of a local entry alone does not prove a
 
 - A bucket has an immutable **128-bit bucket ID**, a name that can be managed by the administrator, and a policy reference.
 - The native object address is `(bucket_id, object_id[32])`; **256 bits are considered unique object IDs according to the STQR definition**. SDKs can derive IDs from binary keys; identical keys in different buckets are independent.
-- The stable object ID is the range key. Formats distribute IDs across the entire hash space. Neither the bucket name nor the bucket ID is used in deriving the ID. This ensures that keys retain their position even when cloning or renaming.
+- The stable object ID on the wire is the range key. For encrypted buckets this is the encrypted ID. Formats distribute IDs across the entire hash space. Neither the bucket name nor the bucket ID is used in deriving the ID. This ensures that keys retain their position even when cloning or renaming.
 - Frontends store names and relevant metadata in regular objects as needed; the native disk/wire format does not require a complete key.
 - By default, each bucket has its own **logical 256-bit hash space** (initially a range starting from 0), allowing policies and load balancing to operate independently. Empty buckets can share default maps internally; externally, the semantics remain bucket-specific.
 - Buckets associated with COW retain their own namespaces and share their placement maps (§5.9).
@@ -596,14 +597,14 @@ Temporary physical copy requirements and additional final bucket accounting are 
 
 **Catalog and Bootstrap (initially specification, not bucket management in the current volume order):**
 
-- In the replicated system bucket, each bucket contains its own object with its complete configuration, including the storage schema and administrative revision. Account/user lists are stored in other normal system objects; password data within these objects are hashed verifiers.
+- In the replicated system bucket, each bucket contains its own object with its complete configuration, including the storage schema and administrative revision. Account records contain public credentials. Passwords and private keys remain on the client.
 - A separate bucket list object contains only the **sorted 256-bit object hashes** of the bucket configuration objects, without any embedded configurations. The sorting is lexicographical based on the 32 hash bytes; duplicates are invalid.
 - The system bucket and the entry point of the bucket list object require fixed, catalog-format-bound IDs, so that the catalog can be found without having to load it first. When creating a new cluster, first write the configuration object of the system bucket, then publish the initial list with its hash. New bucket configurations are persisted before being added to the list; the catalog switch must be atomic and resumable. The precise multi-object recovery is specified before implementing bucket management.
 - When resuming, continue the catalog from checkpoints and journal. Missing records do not allow the creation of an existing cluster or the release of resources under suspicion.
 - The automatically created **admin volume is a dynamically growing file volume**, not a fixed system partition. It starts at **1M** by default and, among other things, stores accounts and later the bucket catalog. The configured size is only an initial size; necessary growth occurs automatically, limited by the actual available physical space. Automatic file growth is not allowed for block devices.
 
 - The reserved system bucket has the format **`admin`** (Bucket configuration schema 2). The value is only valid for its fixed system bucket ID; normal clients cannot bind to it or use it to convert a normal bucket into a system bucket. Existing empty format specifications are displayed as `admin` after validation of the original configuration bytes/hashes during restart; old, confirmed manifest hashes remain valid, and the next regular system metadata publication stores the explicit format. The dashboard displays the system bucket as `admin` without modification or file system sub-menu. Internal system object access remains normal raw object operations.
-- The persistent system bucket contains public account keys, roles, ACLs, encrypted keys per share and catalog data. The bootstrap follows §16.1. Required control information comes from the last valid checkpoint and the journal.
+- The persistent system bucket contains public account keys, roles, ACLs, wrapped bucket keys per access grant and catalog data. The bootstrap follows §16.1. Required control information comes from the last valid checkpoint and the journal.
 - Changes continue to persist normal system objects and then publish a complete, immutable RAM image. Private admin drafts and inactive cluster proposals do not change the valid RAM state. A failed persistent write operation cannot reveal new accounts or permissions; successful changes revoke old sessions and permissions as before. Control decisions can reference content digests and the identifiers of their control transactions; they do not replace the system bucket as the authoritative storage. A valid local system replica allows authentication even when the primary is missing.
 - The cluster token from the local configuration enables node authentication before taking over the system bucket copy; further user authentication is only unlocked after synchronized takeover. Each joining node must obtain the system bucket. The bootstrap copy is an explicit exception to "new nodes only in the next regular storage placement"; all other EVERYWHERE buckets must be synchronized to the new member before activation.
 - The daemon automatically creates its own **dynamically growing admin file volume** in `VOLUMES_DIR/admin` and makes it visible in Config/Stats. `system_volume_bytes` is exclusively a configurable initial size, not a limit. No additional init/format step. Restart uses its existing header and does not blindly overwrite damaged account data; a block device does not automatically replace this growing file volume.
@@ -1189,7 +1190,7 @@ type ObjectStore interface {
 }
 ```
 
-The connection is already bound to exactly one bucket ID in the constructor; individual operations do not receive a bucket ID and do not provide bucket/node/admin management functionality. Object IDs are used directly without re-hashing. `GET_RANGE`, `PUT_RANGE` and `TRUNC` belong to the native base API. The byte slice methods shown are convenience functions for transfers that fit in memory; full and ranged reads/writes also require streaming variants with `io.Reader`/`io.Writer`. The size of the object and the transfer size must not force a complete buffering of the object. Finite integer/address spaces and explicit frame/resource limits remain technical constraints, but there is **no internal fixed object size limit**.
+The connection is already bound to exactly one bucket ID in the constructor; individual operations do not receive a bucket ID and do not provide bucket/node/admin management functionality. The server uses the object ID received from the client directly without re-hashing (§16.1). `GET_RANGE`, `PUT_RANGE` and `TRUNC` belong to the native base API. The byte slice methods shown are convenience functions for transfers that fit in memory; full and ranged reads/writes also require streaming variants with `io.Reader`/`io.Writer`. The size of the object and the transfer size must not force a complete buffering of the object. Finite integer/address spaces and explicit frame/resource limits remain technical constraints, but there is **no internal fixed object size limit**.
 
 **Object Model:** A native object is the current byte sequence under `(bucket_id, object_id)`, including length and existence/deletion status. It has **no content version number** or general object change counter. Neither responses nor mutation conditions affect such a counter. Storage/layout and protocol format versions describe the encoding and remain intact. Membership/ownership epochs, placement/policy states, request/transaction identifiers, durability commit marks, and subscription cursors fulfill their respective tasks; they are not converted into object content versions or replacement conditions for PUT/CAS.
 
@@ -2173,7 +2174,7 @@ err = conn.Sync(ctx)
 
 **The URL, Username, Password, and Bucket Selector (Name or ID) are mandatory parameters of the constructor.** When authenticating, the selector is bound to the fixed Bucket ID once. The created connection can only read/write objects within this single bucket: `Get`, `GetRange`, `Put`, `PutRange`, `Append`, `Trunc`, `Delete`, `Stat`, `CAS` and their necessary `io.Reader`-/`io.Writer` variants. `Close` terminates it. `CheckFilesystem(ctx)` is the additional offline maintenance entry for a dedicated file system bucket and requires READ+DELETE; the separate connection used for this remains exclusive until `Close`. There is no global multi-bucket connection, no `Bucket(name)`-/`BucketByID` switching, no second `GetObject(bucket, ...)` API, and no admin/statistics functions on the public connection object. A different Bucket ID requires a different connection. The FUSE-/S3-/Blockdevice layer receives a pre-bound object interface and stores its own metadata in this bucket. User access credentials do not allow administration.
 
-Native 256-bit object IDs are transmitted unchanged. The mapping of names/keys is the responsibility of the frontend, not an additional server namespace or SDK bucket resolution. Routing/partial maps, connection reuse, correlated requests, finite send/receive budgets, streaming, and request ID retry remain internal protocol tasks. A peer failure does not trigger a membership change; §10.5 limits each attempt, and §14.1.1 governs retries. After an unknown mutation result, the same request ID is reused. A redirect cannot pass access credentials to arbitrary HTTP destinations without verification.
+For unencrypted buckets the client transmits native 256-bit IDs unchanged. For encrypted buckets it transmits encrypted IDs (§16.1). The mapping of names/keys is the responsibility of the frontend, not an additional server namespace or SDK bucket resolution. Routing/partial maps, connection reuse, correlated requests, finite send/receive budgets, streaming, and request ID retry remain internal protocol tasks. A peer failure does not trigger a membership change; §10.5 limits each attempt, and §14.1.1 governs retries. After an unknown mutation result, the same request ID is reused. A redirect cannot pass access credentials to arbitrary HTTP destinations without verification.
 
 The Go client and daemon implement HELLO, object dispatching, bucket management, streamed object operations, reconnect/retry, partial multi-node map patching, and ownership/runtime learning. Reads can be routed to a valid existing replica if the primary is unavailable; this does not grant write authority. C/kernel clients do not yet follow multi-node redirects.
 
@@ -2276,12 +2277,27 @@ Create a Dashboard-JS wrapper to generate binary messages according to §13.7. U
 - `CLUSTER_TOKEN`: Grants access to the **Node role** and Node-to-Node functions, but not to normal user sessions via an alternative, unauthenticated path.
 - Users and administrators must prove ownership of their private keys. Password derivation and key generation are performed exclusively on the client, within the dashboard in the browser. This applies to initial setup, bootstrapping, and password changes.
 - The server must never obtain or reconstruct user passwords, private keys, or decrypted bucket keys. An old password hash is not sufficient for authentication. The administrator stores a public identity.
-- When buckets are encrypted, the server stores only the encryption flag and, for each grant, the AES key wrapped with the recipient’s public key. Only a client that has already been authorized can create a new key package.
 - The server checks the role and bucket ACL. Revoking or modifying an account, session, or ACL invalidates any cached permissions on all affected connections.
 - Token rotation: new/old cluster token versions in a controlled transition phase; a compromised token is an incident that can enable Node impersonation.
 - Admin actions are audited with the actor, timestamp, old/new policy, generation, and outcome.
 
 The internal S3 frontend access uses the same native object connection and its streaming/routing functions across multiple nodes. The reserved Basic-Auth profile `node-frontend-` encodes the Base64url of `schema:u16=1,issuer:ID,cluster:ID,bucket:ID,user:ID,original_permission:u32,account_revision:Digest,operation:ID`; this authenticates only the node service. The account revision is SHA-256 of the complete canonical account JSON structure. Before a WebSocket upgrade, the target verifies the current membership, the exact bucket header, account/ACL, and the active task at the issuer via `VERIFY_FRONTEND_OPERATION`. A cluster token, along with known account IDs, alone does not create a user session. This profile applies only to `GET /api/ws`, never to dashboards, cookies, or administrative HTTP calls. The connection remains object and bucket-bound; internal metadata reads/CAS retain the originally authenticated HTTP permission. Tasks and connections end with the HTTP context; at most 256 such active tasks are registered per node. Account/ACL revocation and membership exclusion invalidate existing connections. Before voluntary membership exit, the issuer only terminates its running frontend tasks.
+
+#### Encrypted buckets
+
+**Encryption is transparent to formats.** For an encrypted bucket the client library is the only layer that converts between plaintext and ciphertext.
+
+| Layer | What it sees and does |
+|---|---|
+| Format | Uses the same GET, PUT, range, CAS and subscription operations as for an unencrypted bucket. It sees plaintext object IDs and values, including its own metadata. Offsets, lengths and comparisons refer to plaintext. |
+| Client library | Encrypts the object ID and value before sending them. Uses the encrypted ID for routing. Translates ranges and conditions, decrypts results and notifications, and returns the original IDs and plaintext bytes. If it cannot obtain the key, it fails the operation. It must never fall back to plaintext storage. |
+| Server | Receives encrypted IDs and encrypted values as ordinary key-value pairs. It applies the same access checks, atomic operations, placement, replication, clone and recovery rules to those bytes. It never interprets or decrypts them. |
+
+**Key distribution.** An access grant assigns permissions to a user on a bucket. The client generates the bucket’s AES key. To give another user access, an authorized client encrypts that AES key with the recipient’s public key. This encrypted copy is the *wrapped key*. Only clients may generate, wrap, unwrap, replace or exchange bucket keys.
+
+The server enforces grants, stores the encryption flag and holds a wrapped key for each authorized recipient. It delivers that package to the recipient’s client, which unwraps it locally with the recipient’s private key. Changing a credential requires the client to rewrap the affected keys. The server cannot create a usable key package from an administrative permission alone.
+
+The dashboard performs these operations in the browser. The integrated S3 endpoint must refuse access to encrypted buckets because it runs inside the server process.
 
 ### 16.2 Isolation
 
@@ -2385,7 +2401,7 @@ The FUSE/S3/block device files are functional libraries within the `client` pack
 | Instrument idle, start, bucket opening, and warm-up | No periodic inventories, no full scans on start, no unnecessary owner roundtrips or precautionary GETs. |
 | Saturate HDD or network separately | A proven bottleneck triggers the rebuild process. Pure time-based operations do not start the solver. |
 | Clone large and small buckets, then separate A → B → C | No key iteration during cloning. Shared maps, local COW access, and correct views even after restart. |
-| Use a foreign format and encrypted bucket | Unchanged KV path. No format interpretation, private keys, or decrypted data in the storage server. |
+| Write, read and conditionally edit an encrypted object through an unchanged format | The format sees plaintext. The server handles encrypted IDs and values through its ordinary operations. A grant carries only a wrapped AES key. |
 
 ### 18.2 Unit Tests
 
