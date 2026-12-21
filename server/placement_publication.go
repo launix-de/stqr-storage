@@ -4,6 +4,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"maps"
 	"slices"
 
 	"github.com/launix-de/stqr-storage/client"
@@ -75,6 +76,32 @@ func (b *Bucket) plannedCreateVolume(d BucketDescription, key volume.Key, volume
 	return nil, volume.Info{}, false, fail(503, "committed primary volume unavailable")
 }
 
+// A fresh clone's empty destination contributes no incumbent to the
+// component. The generation cut and emptiness are verified on every peer.
+func (s *Server) placementIncumbents(cur *placementImage, ds []BucketDescription) *placementImage {
+	image := cur
+	for _, d := range ds {
+		if len(d.ClonePeers) != 1 || d.ClonePeers[0].Direction != "parent" || d.ClonePeers[0].Generation != d.COWGeneration {
+			continue
+		}
+		id := newVolumeID(d.ID)
+		if _, ok := cur.bounds[client.ID(id)]; !ok {
+			continue
+		}
+		b, err := s.Bucket(id)
+		if err != nil || b.storageDescription().COWGeneration >= d.COWGeneration {
+			continue
+		}
+		if image == cur {
+			projection := *cur
+			projection.bounds = maps.Clone(cur.bounds)
+			image = &projection
+		}
+		delete(image.bounds, client.ID(id))
+	}
+	return image
+}
+
 // A catalog change can install an initial assignment immediately only for a
 // namespace without a previous owner. Existing authority survives until handoff.
 func (c *clusterController) plannedPatches(ctx context.Context, m client.Membership, ds []BucketDescription) ([]client.MapPatch, error) {
@@ -87,6 +114,7 @@ func (c *clusterController) plannedPatches(ctx context.Context, m client.Members
 	if view == nil || cur == nil {
 		return nil, errControlConflict
 	}
+	incumbents := s.placementIncumbents(cur, ds)
 	groups := map[string][]BucketDescription{}
 	rows := map[client.ID][]client.RangeEntry{}
 	var order []client.ID
@@ -96,7 +124,7 @@ func (c *clusterController) plannedPatches(ctx context.Context, m client.Members
 		}
 		id := client.ID(newVolumeID(d.ID))
 		order = append(order, id)
-		rows[id] = cur.bucketEntries(id)
+		rows[id] = incumbents.bucketEntries(id)
 		for i := range rows[id] {
 			if d.DesiredPolicy == nil {
 				rows[id][i].PolicyVersion = d.Policy.Version
@@ -118,18 +146,26 @@ func (c *clusterController) plannedPatches(ctx context.Context, m client.Members
 		}
 		for _, t := range plan.targets {
 			id := t.shape.bucket
-			if _, exists := cur.bounds[id]; exists || quotaPolicy(t.description).PlacementGroup != group {
+			if _, exists := incumbents.bounds[id]; exists || quotaPolicy(t.description).PlacementGroup != group {
 				continue
 			}
 			row := client.RangeEntry{Start: t.shape.start, PrefixBits: t.shape.bits, PolicyVersion: t.description.Policy.Version, OwnerEpoch: 1, Locations: t.locations, Runtime: t.runtime}
+			if prior, ok := cur.lookup(id, row.Start); ok {
+				row.OwnerEpoch = prior.OwnerEpoch + 1
+				if row.OwnerEpoch == 0 {
+					return nil, errControlConflict
+				}
+			}
 			if !validCopies(t.description.Policy, m, view.groupImage, row) {
 				return nil, fail(503, "unsatisfied placement constraints")
 			}
 			for _, peer := range t.description.ClonePeers {
 				other := client.ID(newVolumeID(peer.Bucket))
-				if old, ok := cur.lookup(other, row.Start); ok && !slices.Equal(row.Locations, old.Locations) {
+				old, ok := cur.lookup(other, row.Start)
+				if !ok || !slices.Equal(row.Locations, old.Locations) || old.Start != row.Start || old.PrefixBits != row.PrefixBits {
 					return nil, fail(503, "clone must wait for common placement")
 				}
+				row.OwnerEpoch = max(row.OwnerEpoch, old.OwnerEpoch)
 			}
 			rows[id] = append(rows[id], row)
 		}

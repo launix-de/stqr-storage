@@ -91,9 +91,9 @@ func (r *rangeManager) placementRequired(d BucketDescription, entry client.Range
 // Only add optional read copies on sustained contention. Use hysteresis for
 // creation and retirement. Never publish a partial solution as a valid NEXT.
 
-func (r *rangeManager) planTargets(group string, descriptions []BucketDescription, now time.Time, remote map[rangeMetricKey]placementMeasurement, fresh ...bool) *placementTargetMap {
+func (r *rangeManager) planTargets(image *placementImage, group string, descriptions []BucketDescription, now time.Time, remote map[rangeMetricKey]placementMeasurement, fresh ...bool) *placementTargetMap {
 	s := r.server
-	image, view := s.placement.Load(), s.currentSystem.Load()
+	view := s.currentSystem.Load()
 	if image == nil || view == nil {
 		return nil
 	}

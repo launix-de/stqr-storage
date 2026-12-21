@@ -137,9 +137,10 @@ func (r *rangeManager) placementPeer(actor client.ID, body []byte) ([]byte, erro
 		if err != nil {
 			return nil, err
 		}
+		incumbents := r.server.placementIncumbents(image, ds)
 		e.V(uint64(plan.pending))
 		for _, t := range plan.targets {
-			if _, exists := image.bounds[t.shape.bucket]; exists {
+			if _, exists := incumbents.bounds[t.shape.bucket]; exists {
 				continue
 			}
 			putShape(&e, t.shape)
@@ -269,7 +270,11 @@ func (r *rangeManager) solveGroup(group string, ds []BucketDescription, fresh ..
 	if image == nil {
 		return nil, errControlConflict
 	}
-	shapes, current, dsByID, _ := r.placementShapes(group, ds, image)
+	incumbents := image
+	if len(fresh) > 0 {
+		incumbents = r.server.placementIncumbents(image, ds)
+	}
+	shapes, current, dsByID, _ := r.placementShapes(group, ds, incumbents)
 	if dsByID == nil {
 		return nil, errControlConflict
 	}
@@ -320,7 +325,7 @@ func (r *rangeManager) solveGroup(group string, ds []BucketDescription, fresh ..
 	if image != r.server.placement.Load() {
 		return nil, errControlConflict
 	}
-	result := r.planTargets(group, ds, time.Now(), remote, fresh...)
+	result := r.planTargets(incumbents, group, ds, time.Now(), remote, fresh...)
 	if result == nil {
 		return nil, errControlConflict
 	}

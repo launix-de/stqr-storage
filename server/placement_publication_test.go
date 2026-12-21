@@ -292,9 +292,21 @@ func TestCatalogPlacement(t *testing.T) {
 	}
 	clone := client.NewRequestID()
 	e = client.Encoder{}
-	e.ID(client.ID(id))
+	e.U16(1)
 	e.ID(clone)
 	e.Text("leaf")
+	e.ID(group)
+	e.U8(0)
+	e.U64(0)
+	e.Bool(true)
+	e.U64(0)
+	e.U32(540)
+	if err = change(client.BucketCreateInGroup, e.B); err != nil {
+		t.Fatal(err)
+	}
+	e = client.Encoder{}
+	e.ID(client.ID(id))
+	e.ID(clone)
 	if _, err = s.cloneCow(ctx, client.Message{Kind: client.Request, Opcode: client.BucketClone, ID: client.NewRequestID(), Body: e.B}, principal{User: admin}); err != nil {
 		t.Fatal("clone", err)
 	}
