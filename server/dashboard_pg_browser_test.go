@@ -83,8 +83,14 @@ func TestDashboardPGReplicationBrowser(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	actor := userPrincipal(t, source.node)
-	if _, err := bucket.Put(ctx, actor, object, []byte("browser-configured ALL replication"), volume.Options{RequestID: volume.ID(client.NewRequestID())}); err != nil {
+	// The solver can select the joining node. Resolve the dashboard user
+	// in its replicated account catalog, not its local bootstrap config.
+	user, err := source.node.findAccount(credentials.Username)
+	if err != nil {
+		t.Fatal(err)
+	}
+	actor := principal{User: user}
+	if _, err := bucket.Put(ctx, actor, object, []byte("browser-configured ALL replication"), volume.Options{Accepted: true, RequestID: volume.ID(client.NewRequestID())}); err != nil {
 		t.Fatal(err)
 	}
 	for i, n := range []*daemonTestNode{source, target} {
