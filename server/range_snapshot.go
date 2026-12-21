@@ -1126,7 +1126,9 @@ func (r *rangeManager) sendObject(ctx context.Context, p rangePlan, v *volume.Vo
 	encodeRangeInfo(&header, key, info)
 	var deltaBase [32]byte
 	var deltaHashes [][32]byte
-	if !empty || replaced != nil {
+	// RAM loses the delta base on restart. READY must bind the same
+	// transfer transcript even when the target reopens empty.
+	if !p.ram() && (!empty || replaced != nil) {
 		probe := rangeMessage(peerRangeProbe, p.id())
 		probe.B = append(probe.B, header.B...)
 		if replaced != nil {
