@@ -128,7 +128,17 @@ func (s *Server) checkpointCut(ctx context.Context, bucket volume.ID, local map[
 	for err := range failures {
 		return err
 	}
-	return ctx.Err()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// A connection fence may have supplied the last outstanding proof
+	// without a separate BUCKET_SYNC. Keep the restart ledger consistent.
+	s.durability.mu.Lock()
+	if b := s.durability.buckets[bucket]; b != nil && len(b.volumes) == 0 && len(b.peers) == 0 {
+		b.durable = b.sequence
+	}
+	s.durability.mu.Unlock()
+	return nil
 }
 func (s *Server) checkpointReplica(body []byte, actor client.ID) error {
 	d := client.Decoder{B: body}

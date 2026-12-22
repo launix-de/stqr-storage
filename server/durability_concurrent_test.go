@@ -462,8 +462,18 @@ func TestConnectionFenceExcludesLaterPeer(t *testing.T) {
 	if !ws.admitConnectionMessage(next) {
 		t.Fatal("second admission")
 	}
+	if _, pending := s.acceptedMark(b); !pending {
+		t.Fatal("later peer was retired by the first fence")
+	}
 	if _, status = ws.executeConnectionSync(ws.ctx, next); status != 503 {
 		t.Fatalf("missing proof returned %d", status)
+	}
+	s.replicas.call = func(context.Context, client.ID, uint16, []byte) ([]byte, error) { return nil, nil }
+	if _, status = ws.executeConnectionSync(ws.ctx, next); status != 200 {
+		t.Fatal("retry failed", status)
+	}
+	if _, pending := s.acceptedMark(b); pending {
+		t.Fatal("confirmed prefix still pending")
 	}
 }
 
