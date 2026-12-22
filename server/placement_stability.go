@@ -164,3 +164,13 @@ func placementBalanceChange(before, after [][]int, options []placementOption, de
 	}
 	return placementBalanceDirection{}
 }
+
+// Admission is deliberately outside planTargets. Replaying a snapshot must
+// produce the same proposal, even while a prior move is resting.
+func (r *rangeManager) admitPlacement(group string, now time.Time, plan *placementTargetMap) bool {
+	if !plan.optional {
+		r.resetOptionalObservation(group)
+		return true
+	}
+	return r.proposeOptionalBalance(group, now, plan.membership) && r.acceptOptionalBalance(group, now, plan.direction, plan.improvement, nil)
+}

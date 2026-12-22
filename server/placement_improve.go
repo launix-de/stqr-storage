@@ -2,15 +2,16 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"math"
-
+	"slices"
 	"time"
 
 	"github.com/launix-de/stqr-storage/client"
 )
 
-const placementImproveBudget = 100 * time.Millisecond
+const placementImproveBudget = 65536
 
 // Costs are byte-equivalents over one horizon. They are preferences only: no
 // coefficient can buy permission to violate eligibility, copies or admission.
@@ -19,6 +20,8 @@ type placementScore struct{ Move, Future, Traffic float64 }
 func (s placementScore) total() float64 { return s.Move + s.Future + s.Traffic }
 
 type placementWorkload struct {
+	Near                          client.ID
+	LocalRate                     float64
 	Members                       int
 	Physical, Read, Write, Growth float64 // physical bytes; bytes/second
 	Primary                       client.ID
@@ -27,13 +30,13 @@ type placementWorkload struct {
 type placementImproveInput struct {
 	// Media maps logical volumes to representative indices for traffic only.
 	Media                                             []int
+	Bandwidth                                         []float64
 	Work                                              []placementWorkload
 	BackgroundRead, BackgroundWrite, BackgroundGrowth []float64
 	Network                                           []uint64 // copied bytes crossing a node boundary, per option
 	Horizon                                           float64
 	PrimaryLoads                                      map[client.ID]float64
 	Weights                                           *placementScore
-	now                                               func() time.Time // deadline tests; production uses time.Now
 	Cohorts                                           map[int][]placementCohort
 	Unbound                                           []bool
 	// Mandatory ranking can freeze healthy ranges and retain exact copy budgets.
@@ -46,6 +49,7 @@ type placementCohort struct {
 	bytes  uint64
 }
 type placementImproveResult struct {
+	gains              []float64
 	Before, After      placementScore
 	Attempts, Accepted uint64
 	Elapsed            time.Duration
@@ -61,6 +65,7 @@ type placementImproveState struct {
 	d                         []placementDemand
 	v                         []placementResource
 	o                         []placementOption
+	gains                     []float64
 	x                         *placementSolution
 	in                        placementImproveInput
 	allocated                 map[placementAllocation]placementAmount
@@ -81,18 +86,16 @@ type placementImproveState struct {
 // changes at most two locations/roles and touches only their resource counters.
 // Hypothetical moves cause no I/O. Admission does not credit retired copies:
 // copy-before-retire must fit even if the final assignment would free space.
-func improvePlacement(ctx context.Context, d []placementDemand, v []placementResource, o []placementOption, budgets map[client.ID]uint64, x *placementSolution, in placementImproveInput, budget time.Duration, seed uint64) placementImproveResult {
-	now := in.now
-	if now == nil {
-		now = time.Now
-	}
-	started := now()
-	deadline := started.Add(min(max(time.Duration(0), budget), placementImproveBudget))
+func improvePlacement(ctx context.Context, d []placementDemand, v []placementResource, o []placementOption, budgets map[client.ID]uint64, x *placementSolution, in placementImproveInput, budget int, seed uint64) placementImproveResult {
+	started := time.Now()
+	// Bound work in trials, never in wall time. Load on the coordinator
+	// cannot change which prefix of the deterministic search gets published.
+	limit := uint64(max(0, min(budget, placementImproveBudget, len(o)*32+256)))
 	result := placementImproveResult{}
-	stop := func() bool { return ctx.Err() != nil || !now().Before(deadline) }
+	stop := func() bool { return ctx.Err() != nil || limit == 0 }
 	finish := func() placementImproveResult {
-		result.Elapsed = now().Sub(started)
-		result.Stopped = stop()
+		result.Elapsed = time.Since(started)
+		result.Stopped = stop() || result.Attempts >= limit
 		return result
 	}
 	if stop() || len(d) == 0 || len(in.Work) != len(d) || len(x.Pending) != 0 || len(x.Assignments) != len(d) {
@@ -109,7 +112,8 @@ func improvePlacement(ctx context.Context, d []placementDemand, v []placementRes
 	if uint64(len(d))*128+uint64(len(o))*96+uint64(len(v))*256+uint64(len(in.PrimaryLoads))*64 > 64<<20 {
 		return finish()
 	}
-	s := placementImproveState{d: d, v: v, o: o, x: x, in: in, budgets: budgets, allocated: make(map[placementAllocation]placementAmount), quota: make(map[client.ID]placementAmount), shared: make([]placementAmount, len(v)), used: make([]float64, len(v)), read: make([]float64, len(v)), write: make([]float64, len(v)), growth: make([]float64, len(v))}
+	result.gains = make([]float64, len(d))
+	s := placementImproveState{gains: result.gains, d: d, v: v, o: o, x: x, in: in, budgets: budgets, allocated: make(map[placementAllocation]placementAmount), quota: make(map[client.ID]placementAmount), shared: make([]placementAmount, len(v)), used: make([]float64, len(v)), read: make([]float64, len(v)), write: make([]float64, len(v)), growth: make([]float64, len(v))}
 	s.roles, s.nodeCapacity = make(map[client.ID]float64), make(map[client.ID]float64)
 	s.stamps = make([]uint32, len(v))
 	for option, cohort := range in.Cohorts {
@@ -270,7 +274,12 @@ func improvePlacement(ctx context.Context, d []placementDemand, v []placementRes
 		s.score.Traffic += s.trafficScore(i)
 	}
 	index = 0
+	nodes := make([]client.ID, 0, len(s.roles))
 	for node := range s.roles {
+		nodes = append(nodes, node)
+	}
+	slices.SortFunc(nodes, func(a, b client.ID) int { return bytes.Compare(a[:], b[:]) })
+	for _, node := range nodes {
 		if index&63 == 0 && stop() {
 			return finish()
 		}
@@ -280,12 +289,12 @@ func improvePlacement(ctx context.Context, d []placementDemand, v []placementRes
 	result.Before, result.After = s.score, s.score
 	// Try role swaps in Greedy order before sampling payload changes.
 	// This keeps equal-cost primary choices deterministic. Every swap goes
-	// through the same admission checks, score and deadline as a copy.
+	// through the same admission checks, score and trial budget as a copy.
 	if in.PrimaryLoads != nil {
 		for _, r := range movable {
 			ids := x.Assignments[r]
 			for j := 1; j < len(ids); j++ {
-				if stop() || result.Attempts >= 65536 {
+				if stop() || result.Attempts >= limit {
 					return finish()
 				}
 				result.Attempts++
@@ -296,7 +305,7 @@ func improvePlacement(ctx context.Context, d []placementDemand, v []placementRes
 			}
 		}
 	}
-	// Deterministic given seed, with a changing per-PG seed across cycles. Random
+	// The seed depends only on the placement inputs. Pseudorandom
 	// trials avoid rescoring all R ranges after every accepted transformation.
 	if seed == 0 {
 		seed = 1
@@ -307,10 +316,11 @@ func improvePlacement(ctx context.Context, d []placementDemand, v []placementRes
 		seed ^= seed << 17
 		return int(seed % uint64(n))
 	}
-	for result.Attempts < min(uint64(65536), uint64(len(o))*32+256) && !stop() {
+	for result.Attempts < limit && !stop() {
 		r := movable[next(len(movable))]
 		ids := x.Assignments[r]
 		if len(ids) == 0 || len(byRange[r]) == 0 {
+			result.Attempts++
 			continue
 		}
 		slot := next(len(ids))
@@ -376,6 +386,9 @@ func (s *placementImproveState) adjust(r, slot, id int, sign float64) {
 	if slot == 0 && s.d[r].Copies > 1 {
 		s.roles[s.v[o.Volume].Node] += sign * float64(max(1, w.Members)) * (1 << 20)
 	}
+	if slot == 0 && w.Near != (client.ID{}) && w.Near != s.v[o.Volume].Node {
+		s.score.Traffic += sign * w.LocalRate * s.in.Horizon
+	}
 	s.score.Move += sign * float64(o.Move)
 	s.score.Traffic += sign * float64(s.in.Network[id])
 }
@@ -397,7 +410,11 @@ func (s *placementImproveState) medium(id int) int {
 }
 func (s *placementImproveState) trafficScore(id int) float64 {
 	read, write := math.Max(0, s.read[id]), math.Max(0, s.write[id])
-	return (read*read + write*write) / math.Max(1, s.loadScale)
+	weight := 1.0
+	if len(s.in.Bandwidth) > id && s.in.Bandwidth[id] > 0 {
+		weight = s.in.Bandwidth[id]
+	}
+	return (read*read + write*write) / (math.Max(1, s.loadScale) * weight)
 }
 func (s *placementImproveState) roleScore(node client.ID) float64 {
 	if s.nodeCapacity[node] == 0 {
@@ -498,6 +515,10 @@ func (s *placementImproveState) trial(edits []placementEdit, stop func() bool) b
 		s.score.Traffic += s.roleScore(node)
 	}
 	if valid && !stop() && s.cost(s.score) < s.cost(before)-math.Max(1e-6, math.Abs(s.cost(before))*1e-12) {
+		// Attribute a joint trial once, dividing its net improvement over its edits.
+		for _, edit := range edits {
+			s.gains[edit.rangeID] += (s.cost(before) - s.cost(s.score)) / float64(len(edits))
+		}
 		return true
 	}
 	for i := len(edits) - 1; i >= 0; i-- {

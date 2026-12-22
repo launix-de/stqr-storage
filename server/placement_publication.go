@@ -227,6 +227,9 @@ func (c *clusterController) plannedPatches(ctx context.Context, m client.Members
 			}
 			if b.storageDescription().Policy.PlacementGroup == completed {
 				rows[id] = cur.bucketEntries(id)
+				if ctx.Value(refinementKey{}) == true {
+					rows[id] = view.next.bucketEntries(id)
+				}
 			}
 		}
 		for i := range rows[id] {
@@ -365,6 +368,15 @@ func (s *Server) validatePublishedPlacement(view *systemView, proposal controlPr
 		id := client.ID(newVolumeID(d.ID))
 		for _, row := range view.next.bucketEntries(id) {
 			if !s.validGoal(quotaPolicy(d), view.manifest.Membership, view.groupImage, row) {
+				// A multi-generation policy change may retain an incumbent or bisect
+				// it without changing authority. Never admit a new invalid location.
+				prior, ok := view.placement.lookup(id, row.Start)
+				if ok && d.DesiredPolicy != nil && row.PolicyVersion == prior.PolicyVersion && (row.PrefixBits == prior.PrefixBits || row.PrefixBits == prior.PrefixBits+1) {
+					prior.Start, prior.PrefixBits = row.Start, row.PrefixBits
+					if sameRangeAuthority(prior, row) {
+						continue
+					}
+				}
 				return errControlConflict
 			}
 			for _, loc := range row.Locations {

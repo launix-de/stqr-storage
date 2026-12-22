@@ -28,9 +28,8 @@ func (h *Handle) ScanBucketRange(bucket ID, start, end ObjectID, toEnd bool, aft
 }
 
 // ScanBucketRangeContext reads only the requested bounded metadata page. The
-// original handle pins all borrowed mmap and overlay bytes. A separate metadata
-// view avoids payload read-ahead and checks cancellation before backend reads;
-// it neither starts a census nor changes the foreground mapping's advice.
+// original handle pins all borrowed mmap and overlay bytes. The scan checks
+// cancellation before backend reads and never starts a census.
 func (h *Handle) ScanBucketRangeContext(ctx context.Context, bucket ID, start, end ObjectID, toEnd bool, after *ObjectID, limit int) ([]ObjectRecord, error) {
 	if ctx == nil {
 		return nil, ErrRange

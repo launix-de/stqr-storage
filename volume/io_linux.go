@@ -126,6 +126,12 @@ func mapVolumeFile(file *os.File, size int64) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("map volume: %w", err)
 	}
+	// Adjacent pages can belong to unrelated objects, even for a
+	// sequential client. Apply this to every mapping, including remaps.
+	if err = syscall.Madvise(data, syscall.MADV_RANDOM); err != nil {
+		_ = syscall.Munmap(data)
+		return nil, fmt.Errorf("advise random volume access: %w", err)
+	}
 	return data, nil
 }
 func unmapVolumeFile(data []byte) error {
@@ -135,16 +141,12 @@ func unmapVolumeFile(data []byte) error {
 	return syscall.Munmap(data)
 }
 
-func mapMetadataVolumeFile(file *os.File, size int64) ([]byte, error) {
-	data, err := mapVolumeFile(file, size)
-	if err != nil || data == nil {
-		return data, err
+// Batch faults only for the pages covering this requested physical run.
+// Advice is best effort. A failed hint leaves ordinary demand paging intact.
+func prefetchVolumeRange(mapping []byte, off, n int) {
+	if n <= os.Getpagesize() {
+		return
 	}
-	// Advice belongs to this VMA, not the normal payload VMA or file-wide
-	// descriptor state. Sparse object headers must not prefetch their payloads.
-	if err = syscall.Madvise(data, syscall.MADV_RANDOM); err != nil {
-		_ = unmapVolumeFile(data)
-		return nil, err
-	}
-	return data, nil
+	start := off - off%os.Getpagesize()
+	_ = syscall.Madvise(mapping[start:off+n], syscall.MADV_WILLNEED)
 }

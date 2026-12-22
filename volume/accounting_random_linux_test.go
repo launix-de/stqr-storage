@@ -34,7 +34,7 @@ func mappingFlags(t *testing.T, data []byte) string {
 	return ""
 }
 
-func TestColdAccountingUsesIndependentRandomMapping(t *testing.T) {
+func TestColdAccountingUsesRandomMapping(t *testing.T) {
 	v, file := mappedTestVolume(t, 4<<20)
 	for i := uint64(1); i <= 20; i++ {
 		if _, err := testPut(v, testKey(i), bytes.Repeat([]byte{byte(i)}, 4096), Options{Accepted: true}); err != nil {
@@ -44,7 +44,7 @@ func TestColdAccountingUsesIndependentRandomMapping(t *testing.T) {
 	if err := v.Sync(); err != nil {
 		t.Fatal(err)
 	}
-	if len(file.metadataMapping) != len(file.mapping) || !strings.Contains(mappingFlags(t, file.metadataMapping), " rr ") {
+	if len(file.mapping) == 0 || !strings.Contains(mappingFlags(t, file.mapping), " rr ") {
 		t.Fatal("foreground tree access did not use random metadata advice")
 	}
 	if ready, err := v.ConfigureAccounting(AccountingOptions{}); err != nil || ready {
@@ -55,15 +55,6 @@ func TestColdAccountingUsesIndependentRandomMapping(t *testing.T) {
 		t.Fatal(err)
 	}
 	after := v.IOStats()
-	if len(file.metadataMapping) != len(file.mapping) || &file.metadataMapping[0] == &file.mapping[0] {
-		t.Fatal("census did not get an independent full-extent VMA")
-	}
-	if !strings.Contains(mappingFlags(t, file.metadataMapping), " rr ") {
-		t.Fatal("cold metadata mapping lacks actual kernel MADV_RANDOM advice")
-	}
-	if strings.Contains(mappingFlags(t, file.mapping), " rr ") {
-		t.Fatal("census changed foreground payload readahead")
-	}
 	if after.SyncOps != before.SyncOps || after.WriteOps != before.WriteOps || after.ReadOps != before.ReadOps || after.ViewReadBytes <= before.ViewReadBytes {
 		t.Fatal("census must borrow metadata without writes/syncs/positioned reads", before, after)
 	}
@@ -81,7 +72,7 @@ func TestMetadataMappingBorrowLifetimeAndResize(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer h.Close()
-	borrowed, _, err := file.borrowMetadataAt(0, PageSize)
+	borrowed, _, err := file.borrowAt(0, PageSize)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -100,9 +91,6 @@ func TestMetadataMappingBorrowLifetimeAndResize(t *testing.T) {
 	if err = <-grew; err != nil {
 		t.Fatal(err)
 	}
-	if file.metadataMapping != nil {
-		t.Fatal("Grow retained an old metadata extent")
-	}
 	checkExtent := func(size int) {
 		t.Helper()
 		h, err := v.Open(false)
@@ -110,8 +98,8 @@ func TestMetadataMappingBorrowLifetimeAndResize(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer h.Close()
-		if _, _, err = file.borrowMetadataAt(uint64(size-PageSize), PageSize); err != nil || len(file.metadataMapping) != size {
-			t.Fatal("metadata extent mismatch", len(file.metadataMapping), size, err)
+		if _, _, err = file.borrowAt(uint64(size-PageSize), PageSize); err != nil || len(file.mapping) != size || !strings.Contains(mappingFlags(t, file.mapping), " rr ") {
+			t.Fatal("metadata extent mismatch", len(file.mapping), size, err)
 		}
 	}
 	checkExtent(4 << 20)
@@ -130,24 +118,23 @@ func TestMetadataMappingBorrowLifetimeAndResize(t *testing.T) {
 	if err = v.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if file.metadataMapping != nil || file.mapping != nil {
-		t.Fatal("Close leaked one of the mappings")
+	if file.mapping != nil {
+		t.Fatal("Close leaked the mapping")
 	}
 }
 
-func TestAccountingRandomMappingUnavailableFallsBack(t *testing.T) {
+func TestAccountingWithoutMappingFallsBack(t *testing.T) {
 	v, file := mappedTestVolume(t, 2<<20)
 	key := testKey(1)
 	if _, err := testPut(v, key, []byte("fallback"), Options{}); err != nil {
 		t.Fatal(err)
 	}
 	file.mapMu.Lock()
-	if err := unmapVolumeFile(file.metadataMapping); err != nil {
+	if err := unmapVolumeFile(file.mapping); err != nil {
 		file.mapMu.Unlock()
 		t.Fatal(err)
 	}
-	file.metadataMapping = nil
-	file.metadataMapUnavailable = true
+	file.mapping = nil
 	file.mapMu.Unlock()
 	if ready, err := v.ConfigureAccounting(AccountingOptions{}); err != nil || ready {
 		t.Fatal(ready, err)
@@ -156,8 +143,8 @@ func TestAccountingRandomMappingUnavailableFallsBack(t *testing.T) {
 	if err := v.WarmAccounting(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if !v.AccountingReady() || file.metadataMapping != nil || v.IOStats().SyncOps != before.SyncOps {
-		t.Fatal("optional metadata advice prevented accounting or introduced sync")
+	if !v.AccountingReady() || file.mapping != nil || v.IOStats().SyncOps != before.SyncOps {
+		t.Fatal("positioned reads prevented accounting or introduced sync")
 	}
 	mustGet(t, v, key, []byte("fallback"))
 }

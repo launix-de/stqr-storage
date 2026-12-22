@@ -238,6 +238,7 @@ func (b *Bucket) pinnedLogicalUsageReady() (uint64, bool, error) {
 	}
 	var primaryBytes uint64
 	bound := true
+	exact := true
 	for _, entry := range entries {
 		// HOLD has no active local quota owner. Its bytes are charged by
 		// takeover validation before the restored range becomes writable.
@@ -269,7 +270,8 @@ func (b *Bucket) pinnedLogicalUsageReady() (uint64, bool, error) {
 			return 0, false, foregroundUsageError(err)
 		}
 		if !known {
-			return 0, false, nil
+			exact = false
+			continue
 		}
 		if inherited {
 			// A whole-bucket clone cut applies to the sole primary only.
@@ -290,11 +292,24 @@ func (b *Bucket) pinnedLogicalUsageReady() (uint64, bool, error) {
 			primaryBytes += n
 		}
 	}
-	if bound {
+	if bound && exact {
 		return primaryBytes, true, nil
 	}
 	if inherited {
 		return 0, false, nil
+	}
+	// A boundary-only split preserves ownership but may leave a child
+	// without an individual counter. Bound single-copy partitions can sum
+	// authoritative per-volume counters, excluding staged and obsolete data.
+	if !exact {
+		if !bound || !stablePrimaryCoverage(entries, client.ID{}) {
+			return 0, false, nil
+		}
+		for _, row := range entries {
+			if len(row.Locations) != 1 || row.Locations[0].Volume == (client.ID{}) {
+				return 0, false, nil
+			}
+		}
 	}
 	// Unbound placement may contain interrupted copies on multiple volumes.
 	// Exact zero counters exclude candidates without reading object descriptors.
@@ -304,27 +319,21 @@ func (b *Bucket) pinnedLogicalUsageReady() (uint64, bool, error) {
 	stamp := inventoryStamp(entries, client.ID{})
 	var total uint64
 	for _, v := range stores {
-		snapshot, err := v.TryUsageSnapshot(s.quotaOwnership(v))
+		u, err := v.TryOwnedBucket(s.quotaOwnership(v), b.ID())
 		if err != nil {
 			return 0, true, foregroundUsageError(err)
 		}
-		for _, u := range snapshot.Owned {
-			if u.Bucket != b.ID() {
-				continue
-			}
-			// Objects excludes tombstones; physical metadata includes them and
-			// zero-length objects, so neither can falsely certify an empty disk.
-			if u.Physical != 0 || u.Logical != 0 || u.Objects != 0 {
-				nonempty++
-			}
-			if nonempty > 1 {
-				return 0, false, nil
-			}
-			if u.Logical > math.MaxUint64-total {
-				return 0, true, volume.ErrRange
-			}
-			total += u.Logical
+		// Records includes tombstones and empty objects.
+		if u.Records != 0 || u.Logical != 0 || u.Objects != 0 || u.Metadata != 0 || u.Payload != 0 {
+			nonempty++
 		}
+		if !bound && nonempty > 1 {
+			return 0, false, nil
+		}
+		if u.Logical > math.MaxUint64-total {
+			return 0, true, volume.ErrRange
+		}
+		total += u.Logical
 	}
 	if inventoryStamp(s.placement.Load().bucketEntries(client.ID(b.ID())), client.ID{}) != stamp {
 		return 0, true, fail(503, "bucket ownership changed during usage measurement")

@@ -586,7 +586,7 @@ func (r *rangeManager) streamPages(ctx context.Context, ms []handoffMember, g *c
 	}
 	for i := range ms {
 		m := &ms[i]
-		if m.plan.Moving.PrefixBits > m.plan.Before.Entries[0].PrefixBits {
+		if m.plan.Moving.PrefixBits > 0 {
 			seed, err := observeRangeAccounting(m.store, m.plan, true)
 			if err != nil {
 				return err
