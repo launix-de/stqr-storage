@@ -792,6 +792,8 @@ func (h *Handle) SyncThrough(k Key) error {
 type ObjectRecord struct {
 	Key  Key
 	Info Info
+	// Locality hint captured by a scan, never an address to read from.
+	readOffset uint64
 }
 
 // ScanObjects returns at most limit records strictly after the optional cursor,
