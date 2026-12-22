@@ -193,7 +193,7 @@ func (s *Server) parallelUserQuotaUsedLocked(members []*Bucket) (uint64, error) 
 		value := u.bytes
 		u.mu.Unlock()
 		if !valid {
-			return 0, &exclusiveMutationRetry{}
+			return 0, &exclusiveMutationRetry{cold: b}
 		}
 		used, err = checkedUserQuotaSum(used, value)
 		if err != nil {

@@ -540,6 +540,15 @@ func (b *Bucket) mutateUnmetered(ctx context.Context, p principal, id volume.Obj
 		}
 		var exclusive *exclusiveMutationRetry
 		if errors.As(err, &exclusive) {
+			// A prefix bucket's scalar can be cold after restart. Admission has
+			// unwound without consuming input. Sample maintained counters
+			// outside the reservation lock, then recheck the full budget.
+			if exclusive.cold != nil {
+				if _, e := exclusive.cold.observedLogicalUsage(); e != nil {
+					return result, e
+				}
+				continue
+			}
 			return result, fail(503, "quota usage is not ready; retry")
 		}
 		var authority *authorityWait
@@ -668,17 +677,11 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 		return nil
 	}
 	trackLogical := !p.cowInternal
-	physicalOnly := parallelUsageUnbounded(b, p)
 	// Account/bucket publication takes its matching identity W stripes.
+	physicalOnly := parallelUsageUnbounded(b, p)
 	if trackLogical {
-		physicalOnly = parallelUsageUnbounded(b, p)
-		if !physicalOnly {
-			var e error
-			if b.storageDescription().PrefixOwnerID != "" {
-				_, e = b.observedCOWLogicalUsage()
-			} else {
-				_, e = b.observedLogicalUsage()
-			}
+		if !physicalOnly && b.storageDescription().PrefixOwnerID == "" {
+			_, e := b.observedLogicalUsage()
 			if e != nil {
 				return volume.Result{}, e
 			}
