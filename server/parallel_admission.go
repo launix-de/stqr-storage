@@ -217,6 +217,9 @@ func (s *Server) reserveMutationQuota(b *Bucket, d BucketDescription, device vol
 	}
 	defer u.mu.Unlock()
 	placement, revision := b.usageStamp()
+	if kind == mutationPhysicalOnlyQuota && u.valid && (u.placement != placement || u.generation != revision) {
+		_, _ = b.refreshLogicalUsageStampLocked(placement, revision)
+	}
 	if kind != mutationPhysicalOnlyQuota && (!u.valid || u.placement != placement || u.generation != revision) {
 		return nil, &exclusiveMutationRetry{}
 	}
@@ -323,7 +326,7 @@ func (s *Server) finishMutationQuotaLocked(t *mutationQuotaTicket, old, next uin
 	defer u.mu.Unlock()
 	u.reservedGrowth -= t.growth
 	u.activeTickets--
-	t.bucket.updateUsage(old, next, repeated, logicalErr)
+	t.bucket.updateUsage(t.key.Object, old, next, repeated, logicalErr)
 	if t.userGrowth != 0 {
 		if logicalErr == nil && s.quotas != nil {
 			s.quotas.fulfilled(volume.ID(t.userDomain), userQuotaDemandObject(t.key.Bucket, t.key.Object))

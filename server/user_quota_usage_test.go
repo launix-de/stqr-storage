@@ -121,7 +121,7 @@ func TestUserQuotaUsageInheritedNamespace(t *testing.T) {
 	if n, err := child.logicalUsage(); err != nil || n != 9 {
 		t.Fatal(n, err)
 	}
-	if records, _, err := s.cowPhysicalPage(context.Background(), child.ID(), nil, 1); err != nil || len(records) != 0 {
+	if records, _, err := s.cowPhysicalSlice(context.Background(), child.ID(), nil, 1, client.RangeEntry{}); err != nil || len(records) != 0 {
 		t.Fatal("test must count inherited, not physical duplicate", records, err)
 	}
 	before := usageTestIO(s)

@@ -20,10 +20,12 @@ func TestDaemonReplicaLossRebuildsRequiredCopies(t *testing.T) {
 			nodes := []*daemonTestNode{source, target, third, fourth}
 			byID := map[client.ID]*daemonTestNode{}
 			for _, node := range nodes {
-				addTestVolume(t, node.node, "data", "hdd", 8<<20)
+				if node != fourth {
+					addTestVolume(t, node.node, "data", "hdd", 8<<20)
+				}
 				byID[node.node.control.ledger.node] = node
 			}
-			awaitReplicaDestinations(t, source.node, 4)
+			awaitReplicaDestinations(t, source.node, 3)
 			group := volume.ID(client.NewRequestID())
 			storage := storagePolicy(DefaultBucketPolicy())
 			storage.Redundancy = BucketRedundancy{Mode: "replication", Replicas: 3, ACK: "all"}
@@ -84,13 +86,15 @@ func TestDaemonReplicaLossRebuildsRequiredCopies(t *testing.T) {
 					t.Fatal("active replica missed acknowledged write", string(data), err)
 				}
 			}
+			replacement := addReplicaDataVolume(t, fourth.node, "blank", "hdd", 8<<20)
 			awaitReplicaDestinations(t, primary, 3)
+			awaitReplicaDestinations(t, coordinator, 3)
 			publishGroup(t, coordinator, group)
 			p, ok := primary.scopes.fixturePlacementStep(live.Describe())
 			if !ok {
 				t.Fatal("missing replica was not scheduled")
 			}
-			if !p.ReplicaAdd {
+			if !p.ReplicaAdd || p.Volume != replacement.Identity().VolumeID || p.Target != fourth.node.scopes.node {
 				t.Fatal("replacement did not use replica addition", p)
 			}
 			if err := primary.scopes.move(ctx, p); err != nil {
@@ -110,6 +114,27 @@ func TestDaemonReplicaLossRebuildsRequiredCopies(t *testing.T) {
 					t.Fatal("replacement data", string(data), err)
 				}
 			}
+			if err := replacement.Sync(); err != nil {
+				t.Fatal("replacement sync", err)
+			}
+			reopened := restartDaemonTestNode(t, fourth)
+			disk, err := reopened.node.scopes.destination(p)
+			if err != nil {
+				t.Fatal("missing replacement", err)
+			}
+			if disk.Identity().Class != volume.HDD || disk.Stats().InFlightReservedPhysical != 0 {
+				t.Fatal("wrong replacement class or leaked capacity")
+			}
+			h, err := disk.Open(false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer h.Close()
+			got, _, err := h.Get(volume.Key{Bucket: bucket.ID(), Object: object})
+			if err != nil || string(got) != "once-active" {
+				t.Fatalf("local replacement after restart %q: %v", got, err)
+			}
+
 		})
 	}
 }

@@ -70,6 +70,10 @@ func (r *rangeManager) trySystemPlacement(view *systemView) (*systemPlacementGua
 		return nil, &systemPlacementWait{r: r, view: view}
 	}
 	epoch := view.manifest.Membership.Epoch
+	if r.staleScope(epoch) != nil {
+		r.mu.Unlock()
+		return nil, &systemPlacementWait{r: r, view: view, retire: true}
+	}
 	for _, state := range r.pgStates {
 		if state.Active != nil && state.Active.Round.Membership < epoch {
 			r.mu.Unlock()

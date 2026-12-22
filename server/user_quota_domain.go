@@ -149,7 +149,7 @@ func (s *Server) applyUserQuotaReplicaPublication(b *Bucket, prior volume.Replic
 	if info.Deleted {
 		next = 0
 	}
-	b.updateUsage(prior.PreviousLength, next, false, nil)
+	b.updateUsage(prior.Request.Key.Object, prior.PreviousLength, next, false, nil)
 	return true
 }
 

@@ -155,8 +155,21 @@ func (r *rangeManager) announce(ctx context.Context, p rangePlan, wire []byte) e
 	e := client.Encoder{}
 	e.Blob(mustRangeWire(p))
 	e.Blob(wire)
+	// Scoped promotion requires every bound participant to observe CUR,
+	// even one that owns no bytes of this particular range.
+	var members []client.ID
+	if v, ok := r.scopeBuckets.Load(p.Before.Bucket); ok {
+		members = v.(*scopeDecision).Members
+		for _, node := range members {
+			if node != p.Source && node != p.Target {
+				if _, err := r.call(ctx, node, peerRangeObserve, e.B); err != nil {
+					return err
+				}
+			}
+		}
+	}
 	for _, loc := range p.destinationEntry().Locations {
-		if loc.Node == p.Source || loc.Node == p.Target {
+		if loc.Node == p.Source || loc.Node == p.Target || hasControlNode(members, loc.Node) {
 			continue
 		}
 		if _, err := r.call(ctx, loc.Node, peerRangeObserve, e.B); err != nil {
@@ -167,7 +180,7 @@ func (r *rangeManager) announce(ctx context.Context, p rangePlan, wire []byte) e
 	s.peerStatsMu.RLock()
 	defer s.peerStatsMu.RUnlock()
 	for node, observation := range s.peerStats {
-		if node == p.Target || node == p.Source || !observation.online || slices.ContainsFunc(p.destinationEntry().Locations, func(l client.Location) bool { return l.Node == node }) {
+		if node == p.Target || node == p.Source || hasControlNode(members, node) || !observation.online || slices.ContainsFunc(p.destinationEntry().Locations, func(l client.Location) bool { return l.Node == node }) {
 			continue
 		}
 		peer := observation.connection

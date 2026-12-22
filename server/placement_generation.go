@@ -48,52 +48,8 @@ func (c *clusterController) attachNext(b *systemBundle, patches []client.MapPatc
 		if intent.base != view || intent.current != c.server.placement.Load() {
 			return errControlConflict
 		}
-		for _, t := range intent.plan.targets {
-			id := t.shape.bucket
-			if _, present := intent.current.bounds[id]; !present {
-				continue
-			}
-			if _, exists := view.next.bounds[id]; exists {
-				return errControlConflict
-			}
-			rows := next[id]
-			if rows == nil {
-				rows = intent.current.bucketEntries(id)
-			}
-			index := slices.IndexFunc(rows, func(row client.RangeEntry) bool {
-				return (rangePlan{Moving: row}).contains(volume.ObjectID(t.shape.start))
-			})
-			for index >= 0 && rows[index].PrefixBits < t.shape.bits {
-				left, right, err := client.SplitRange(rows[index])
-				if err != nil {
-					return err
-				}
-				rows[index] = left
-				rows = slices.Insert(rows, index+1, right)
-				if !(rangePlan{Moving: left}).contains(volume.ObjectID(t.shape.start)) {
-					index++
-				}
-			}
-			if index < 0 || rows[index].Start != t.shape.start || rows[index].PrefixBits != t.shape.bits {
-				return errControlConflict
-			}
-			row := &rows[index]
-			goal := quotaPolicy(t.description)
-			if placementTargetSatisfied(t, *row) && row.PolicyVersion == goal.Version {
-				// Detach is dependency work even if storage stays on the same volume.
-				if t.description.CloneDetach {
-					next[id] = rows
-				}
-				continue
-			}
-			row.Locations = t.locations
-			row.OwnerEpoch++
-			row.PolicyVersion = goal.Version
-			row.Runtime = t.runtime
-			if row.OwnerEpoch == 0 || !c.server.validGoal(goal, view.manifest.Membership, policies, *row) {
-				return errControlConflict
-			}
-			next[id] = rows
+		if err := c.applyTargets(view, policies, intent, next); err != nil {
+			return err
 		}
 	}
 	if len(next) == 0 {
@@ -174,7 +130,7 @@ func (r *rangeManager) resumePublishedGeneration() {
 		return
 	}
 	r.mu.Lock()
-	pending := len(r.pgOffers) > 0 || view.next != nil && len(view.next.bounds) > 0
+	pending := r.hasScoped(nil) || len(r.pgOffers) > 0 || view.next != nil && len(view.next.bounds) > 0
 	for _, state := range r.pgStates {
 		pending = pending || state.Active != nil
 	}
@@ -275,6 +231,17 @@ func (r *rangeManager) advanceGroup(c *pgRebuildCatalog, group string, solve boo
 		}
 	}
 	ds := c.groups[group]
+	next := view.next
+	scoped := r.scoped(group)
+	if scoped != nil {
+		if scoped.Stage != scopeLive {
+			if scoped.Coordinator != r.node {
+				return nil
+			}
+			return r.publishScope(ctx, scoped)
+		}
+		next = scoped.image
+	}
 	var plans []rangePlan
 	r.mu.Lock()
 	for _, d := range ds {
@@ -289,7 +256,7 @@ func (r *rangeManager) advanceGroup(c *pgRebuildCatalog, group string, solve boo
 	if len(plans) == 0 {
 		for _, d := range ds {
 			id := client.ID(newVolumeID(d.ID))
-			for _, row := range view.next.bucketEntries(id) {
+			for _, row := range next.bucketEntries(id) {
 				pending = true
 				before, ok := s.routingPatch(volume.ID(id), volume.ObjectID(row.Start))
 				if !ok || len(before.Entries[0].Locations) == 0 {
@@ -355,7 +322,7 @@ func (r *rangeManager) advanceGroup(c *pgRebuildCatalog, group string, solve boo
 	if !hasControlNode(members, r.node) {
 		return nil
 	}
-	coordinator := view.manifest.Coordinators[group]
+	coordinator := r.groupCoordinator(view, group)
 	if coordinator == (client.ID{}) {
 		var release func()
 		coordinator, release, err = r.offerPlanning(ctx, view, ds[0], members)
@@ -367,7 +334,7 @@ func (r *rangeManager) advanceGroup(c *pgRebuildCatalog, group string, solve boo
 	if view.manifest.Sequence == c.sequence {
 		for _, d := range ds {
 			if d.CloneDetach {
-				if len(view.next.bucketEntries(client.ID(newVolumeID(d.ID)))) == 0 {
+				if len(next.bucketEntries(client.ID(newVolumeID(d.ID)))) == 0 {
 					continue
 				}
 			} else if pending || d.State != BucketDeleting {
@@ -421,18 +388,27 @@ func (r *rangeManager) advanceGroup(c *pgRebuildCatalog, group string, solve boo
 		}) {
 			return nil
 		}
-		ctx = context.WithValue(ctx, generationIntentKey{}, &generationIntent{view, cur, targets})
+		intent := &generationIntent{view, cur, targets}
+		if group != "" && len(members) < len(view.manifest.Membership.Members) && !slices.ContainsFunc(ds, func(d BucketDescription) bool {
+			return d.DesiredPolicy != nil || d.CloneDetach || d.State == BucketDeleting
+		}) {
+			return r.startScope(ctx, group, members, intent)
+		}
+		ctx = context.WithValue(ctx, generationIntentKey{}, intent)
 	} else {
 		ctx = context.WithValue(ctx, completedGroupKey{}, group)
 		for _, d := range ds {
 			id := client.ID(newVolumeID(d.ID))
-			for _, row := range view.next.bucketEntries(id) {
+			for _, row := range next.bucketEntries(id) {
 				old, ok := cur.lookup(id, row.Start)
 				if !ok || row.Start != old.Start || row.PrefixBits != old.PrefixBits || !slices.Equal(row.Locations, old.Locations) {
 					return errControlConflict
 				}
 			}
 		}
+	}
+	if scoped != nil {
+		return r.publishScope(ctx, scoped)
 	}
 	s.controller.mu.Lock()
 	defer s.controller.mu.Unlock()
@@ -604,6 +580,11 @@ func (s *Server) publishedKeyStep(key volume.Key) (rangePlan, bool) {
 		return rangePlan{}, false
 	}
 	row, ok := view.next.lookup(client.ID(key.Bucket), client.ObjectID(key.Object))
+	if !ok && s.scopes != nil {
+		if active, found := s.scopes.scopeBuckets.Load(client.ID(key.Bucket)); found {
+			row, ok = active.(*scopeDecision).image.lookup(client.ID(key.Bucket), client.ObjectID(key.Object))
+		}
+	}
 	if !ok {
 		return rangePlan{}, false
 	}
@@ -617,4 +598,55 @@ func (s *Server) publishedKeyStep(key volume.Key) (rangePlan, bool) {
 	}
 	target := placementTarget{description: b.storageDescription(), shape: placementShape{current.Bucket, row.Start, row.PrefixBits, len(row.Locations)}, locations: row.Locations}
 	return publishedStep(target, current)
+}
+
+func (c *clusterController) applyTargets(view *systemView, policies *placementGroupImage, intent *generationIntent, next map[client.ID][]client.RangeEntry) error {
+	for _, t := range intent.plan.targets {
+		id := t.shape.bucket
+		if _, present := intent.current.bounds[id]; !present {
+			continue
+		}
+		if _, exists := view.next.bounds[id]; exists {
+			return errControlConflict
+		}
+		rows := next[id]
+		if rows == nil {
+			rows = intent.current.bucketEntries(id)
+		}
+		index := slices.IndexFunc(rows, func(row client.RangeEntry) bool {
+			return (rangePlan{Moving: row}).contains(volume.ObjectID(t.shape.start))
+		})
+		for index >= 0 && rows[index].PrefixBits < t.shape.bits {
+			left, right, err := client.SplitRange(rows[index])
+			if err != nil {
+				return err
+			}
+			rows[index] = left
+			rows = slices.Insert(rows, index+1, right)
+			if !(rangePlan{Moving: left}).contains(volume.ObjectID(t.shape.start)) {
+				index++
+			}
+		}
+		if index < 0 || rows[index].Start != t.shape.start || rows[index].PrefixBits != t.shape.bits {
+			return errControlConflict
+		}
+		row := &rows[index]
+		goal := quotaPolicy(t.description)
+		if placementTargetSatisfied(t, *row) && row.PolicyVersion == goal.Version {
+			// Detach is dependency work even if storage stays on the same volume.
+			if t.description.CloneDetach {
+				next[id] = rows
+			}
+			continue
+		}
+		row.Locations = t.locations
+		row.OwnerEpoch++
+		row.PolicyVersion = goal.Version
+		row.Runtime = t.runtime
+		if row.OwnerEpoch == 0 || !c.server.validGoal(goal, view.manifest.Membership, policies, *row) {
+			return errControlConflict
+		}
+		next[id] = rows
+	}
+	return nil
 }

@@ -236,6 +236,11 @@ func TestDashboardUnboundDuplicateTotalsRemainUnknownUntilLogicalProof(t *testin
 
 func assertAmbiguousUsage(t *testing.T, s *Server, b *Bucket) {
 	t.Helper()
+	// Attach publishes volume authority asynchronously. Finish its metadata
+	// reads before measuring the usage request with volume-wide counters.
+	if err := s.ensureVolumeAuthority(); err != nil {
+		t.Fatal(err)
+	}
 	before := usageTestIO(s)
 	if _, err := s.receiveBucketUsage(context.Background(), livenessUsageBody(s, b), s.control.ledger.node); statusOf(err) != 503 {
 		t.Fatal("ambiguous ownership returned a charge", err)

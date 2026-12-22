@@ -153,6 +153,7 @@ func (s *Server) applyUserQuotaHandoffCuts(before, after *placementImage, cuts [
 		return
 	}
 	type change struct {
+		cuts    []userQuotaHandoffCut
 		delta   big.Int
 		invalid bool
 	}
@@ -192,6 +193,7 @@ func (s *Server) applyUserQuotaHandoffCuts(before, after *placementImage, cuts [
 			value.invalid = true
 			continue
 		}
+		value.cuts = append(value.cuts, cut)
 		n := new(big.Int).SetUint64(cut.LogicalUsed)
 		if p.Source == node {
 			value.delta.Sub(&value.delta, n)
@@ -253,6 +255,9 @@ func (s *Server) applyUserQuotaHandoffCuts(before, after *placementImage, cuts [
 			b.usage.mu.Unlock()
 			continue
 		}
+		for _, cut := range value.cuts {
+			u.applySliceCut(cut, node)
+		}
 		u.bytes, u.scope, u.placement, u.generation = total.Uint64(), nextScope, after, d.Revision
 		b.usage.mu.Unlock()
 	}
@@ -297,7 +302,7 @@ func (s *Server) restoreCloneUsage() {
 					continue
 				}
 			}
-			b.inheritCloneUsage(size)
+			b.inheritCloneUsage(size, nil)
 		}
 	}
 }

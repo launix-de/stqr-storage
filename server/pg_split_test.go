@@ -135,12 +135,12 @@ func auditSplitPG(t *testing.T, s *Server, name string, nodes []*daemonTestNode)
 	}
 	return id
 }
-func TestPGRebuildDisjointNetworkSplit(t *testing.T) {
+func splitDaemons(t *testing.T, countNodes int) (*auditSplitNet, []*daemonTestNode) {
 	g := &auditSplitNet{side: map[string]int{}}
 	var nodes []*daemonTestNode
 	source := auditSplitStart(t, g, filepath.Join(t.TempDir(), "a.yaml"), nil, 0, "")
 	nodes = append(nodes, source)
-	for i := 1; i < 4; i++ {
+	for i := 1; i < countNodes; i++ {
 		source.node.mu.RLock()
 		cfg := copyConfig(source.node.cfg)
 		source.node.mu.RUnlock()
@@ -180,6 +180,11 @@ func TestPGRebuildDisjointNetworkSplit(t *testing.T) {
 		n.node.cfg.Auth.BootstrapAdmin = source.node.cfg.Auth.BootstrapAdmin
 		n.node.mu.Unlock()
 	}
+	return g, nodes
+}
+func TestPGRebuildDisjointNetworkSplit(t *testing.T) {
+	g, nodes := splitDaemons(t, 4)
+	source := nodes[0]
 	vols := make([]*volume.Volume, 4)
 	for i, n := range nodes {
 		v := addTestVolume(t, n.node, "data", "hdd", 16<<20)
@@ -411,50 +416,8 @@ func TestPGRebuildDisjointNetworkSplit(t *testing.T) {
 }
 
 func TestPGWorkerDoesNotWaitForUnrelatedPG(t *testing.T) {
-	g := &auditSplitNet{side: map[string]int{}}
-	var nodes []*daemonTestNode
-	source := auditSplitStart(t, g, filepath.Join(t.TempDir(), "a.yaml"), nil, 0, "")
-	nodes = append(nodes, source)
-	for i := 1; i < 4; i++ {
-		source.node.mu.RLock()
-		cfg := copyConfig(source.node.cfg)
-		source.node.mu.RUnlock()
-		cfg.Node.ID = newID()
-		cfg.Node.Name = "island-node"
-		cfg.Node.DataDir = "."
-		cfg.Volumes = nil
-		cfg.Peers = []PeerConfig{{NodeID: source.node.cfg.Node.ID, URL: source.node.cfg.Node.Advertise}}
-		cfg.ControlVersion = 0
-		cfg.RangeVersion = 0
-		cfg.QuotaVersion = 0
-		cfg.PeerDirectoryVersion = 0
-		cfg.BucketCatalogVersion = 0
-		cfg.PlacementGroupsVersion = 0
-		cfg.JoinPending = true
-		cfg.Auth.BootstrapAdmin = BootstrapAdmin{}
-		nodes = append(nodes, auditSplitStart(t, g, filepath.Join(t.TempDir(), "n.yaml"), &cfg, i%2, ""))
-		count := len(nodes)
-		auditSplitWait(t, func() bool {
-			v := source.node.currentSystem.Load()
-			if v == nil || len(v.manifest.Membership.Members) != count {
-				return false
-			}
-			for _, n := range nodes {
-				w := n.node.currentSystem.Load()
-				if w == nil || w.root != v.root {
-					return false
-				}
-			}
-			return true
-		})
-	}
-	// Existing HTTP fixture helpers take credentials from the local config;
-	// joined nodes authenticate the replicated administrator with source credentials.
-	for _, n := range nodes[1:] {
-		n.node.mu.Lock()
-		n.node.cfg.Auth.BootstrapAdmin = source.node.cfg.Auth.BootstrapAdmin
-		n.node.mu.Unlock()
-	}
+	g, nodes := splitDaemons(t, 4)
+	source := nodes[0]
 	vols := make([]*volume.Volume, 4)
 	for i, n := range nodes {
 		v := addTestVolume(t, n.node, "data", "hdd", 16<<20)

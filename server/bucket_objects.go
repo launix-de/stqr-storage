@@ -1315,7 +1315,8 @@ func (b *Bucket) Trunc(ctx context.Context, p principal, id volume.ObjectID, len
 func (b *Bucket) Delete(ctx context.Context, p principal, id volume.ObjectID, opt volume.Options) error {
 	_, err := b.mutate(ctx, p, id, 0x0106, 0, 0, nil, nil, opt)
 	if err == nil && b.server.scopes != nil && !p.cowInternal {
-		if view := b.server.currentSystem.Load(); view != nil && view.next != nil && view.next.bounds[client.ID(b.ID())][1] > 0 {
+		_, scoped := b.server.scopes.scopeBuckets.Load(client.ID(b.ID()))
+		if view := b.server.currentSystem.Load(); scoped || view != nil && view.next != nil && view.next.bounds[client.ID(b.ID())][1] > 0 {
 			return b.server.scopes.finishDelete(ctx, b.ID(), id)
 		}
 	}

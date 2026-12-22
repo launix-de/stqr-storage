@@ -283,7 +283,7 @@ func TestCOWStatFSCancelledRecoveryPageDoesNotReadStorage(t *testing.T) {
 	for i, v := range stores {
 		before[i] = v.IOStats()
 	}
-	if _, _, _, err := s.cowTopologyPage(ctx, target.ID(), nil, 128, false, g, s.placement.Load(), volume.ObjectID{}); err != context.Canceled {
+	if _, _, _, err := s.cowTopologyPage(ctx, target.ID(), nil, 128, false, g, s.placement.Load()); err != context.Canceled {
 		t.Fatal("cancelled census continued", err)
 	}
 	assertCOWStatFSNoReads(t, stores, before)

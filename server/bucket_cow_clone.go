@@ -22,71 +22,6 @@ func (s *Server) cowMembers() []client.ID {
 	return membershipIDs(view.manifest.Membership)
 }
 
-// Each peer observes the same catalog round. Wait for every reply before
-// leaving that round, even if another member has already failed.
-func (s *Server) cowBroadcast(ctx context.Context, op uint16, body []byte) ([][]byte, error) {
-	nodes := s.cowMembers()
-	if len(nodes) == 0 {
-		return nil, fail(503, "clone membership unavailable")
-	}
-	replies := make([][]byte, len(nodes))
-	done := make(chan error, len(nodes))
-	for i, node := range nodes {
-		go func() {
-			var err error
-			replies[i], err = s.cowCall(ctx, node, op, body)
-			done <- err
-		}()
-	}
-	var first error
-	for range nodes {
-		if err := <-done; first == nil {
-			first = err
-		}
-	}
-	return replies, first
-}
-
-func (s *Server) cowPhysicalPage(ctx context.Context, bucket volume.ID, after *volume.ObjectID, limit int) ([]volume.ObjectID, bool, error) {
-	seen := map[volume.ObjectID]bool{}
-	more := false
-
-	e := client.Encoder{}
-	e.ID(client.ID(bucket))
-	var id volume.ObjectID
-	if after != nil {
-		id = *after
-	}
-	e.B = append(e.B, id[:]...)
-	e.Bool(after != nil)
-	e.U32(uint32(limit))
-	replies, err := s.cowBroadcast(ctx, peerCowInventory, e.B)
-	if err != nil {
-		return nil, false, err
-	}
-	for _, body := range replies {
-		d := client.Decoder{B: body}
-		more = d.Bool() || more
-		for n := d.Count(1000); n > 0; n-- {
-			var id volume.ObjectID
-			copy(id[:], d.Take(32))
-			seen[id] = true
-		}
-		if d.Done() != nil {
-			return nil, false, client.ErrProtocol
-		}
-	}
-	ids := make([]volume.ObjectID, 0, len(seen))
-	for id := range seen {
-		ids = append(ids, id)
-	}
-	sortCowIDs(ids)
-	if len(ids) > limit {
-		ids = ids[:limit]
-		more = true
-	}
-	return ids, more, nil
-}
 func sortCowIDs(ids []volume.ObjectID) {
 	sort.Slice(ids, func(i, j int) bool { return string(ids[i][:]) < string(ids[j][:]) })
 }
@@ -297,7 +232,7 @@ func (s *Server) cloneCow(ctx context.Context, m client.Message, p principal) ([
 			return nil, err
 		}
 		if child, e := s.Bucket(destination); e == nil && usageErr == nil {
-			child.inheritCloneUsage(n)
+			child.inheritCloneUsage(n, parent.cloneSlices(n))
 		}
 		return result.B, nil
 	}
@@ -394,7 +329,7 @@ func (s *Server) checkpointCloneSource(id volume.ID) error {
 // Both endpoints are still under local publication admission. Only a new
 // link shares the parent's current logical size. Replay of a later catalog
 // cannot derive that historical value from the live parent.
-func (child *Bucket) inheritCloneUsage(n uint64) {
+func (child *Bucket) inheritCloneUsage(n uint64, parts logicalSlices) {
 	scope, err := child.currentLogicalUsageScope()
 	if err != nil {
 		return
@@ -406,6 +341,7 @@ func (child *Bucket) inheritCloneUsage(n uint64) {
 		return
 	}
 	u.placement, u.generation = child.usageStamp()
+	u.slices = parts
 	u.bytes, u.scope, u.scopeKnown, u.valid = n, scope, true, true
 	u.changeSerial++
 }

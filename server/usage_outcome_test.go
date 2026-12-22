@@ -26,7 +26,7 @@ func TestUsageDistinguishesBusyFromPublishedFailure(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			b := &Bucket{usage: bucketUsage{valid: true, bytes: 123}}
-			b.updateUsage(3, 5, false, tc.err)
+			b.updateUsage(volume.ObjectID{}, 3, 5, false, tc.err)
 			if b.usage.valid != tc.valid || b.usage.bytes != 123 {
 				t.Fatalf("valid=%v bytes=%d", b.usage.valid, b.usage.bytes)
 			}
