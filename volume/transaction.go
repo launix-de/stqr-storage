@@ -210,7 +210,12 @@ func (t *transaction) findSpace(n, a uint64, tail bool, lower ...uint64) (uint64
 		if depth > 32 || node.kind() != treeFree {
 			return ErrCorrupt
 		}
-		for i := 0; i < node.count(); i++ {
+		// Include the predecessor: its extent can contain the cursor.
+		first := 0
+		if minimum > dataStart {
+			first = max(0, node.lower(spaceKey(minimum), true)-1)
+		}
+		for i := first; i < node.count(); i++ {
 			x := node.entry(i)
 			if node.level() > 0 {
 				maxlen := x.maximum
@@ -275,8 +280,67 @@ func (t *transaction) findSpace(n, a uint64, tail bool, lower ...uint64) (uint64
 	}
 	return 0, 0, 0, ErrFull
 }
+
+const hddWindow = 64 << 20
+
+// Keep small objects and metadata out of the unwritten suffix of a stream.
+// The exclusion only applies to this search. Never strand free capacity.
+func (t *transaction) smallSpace(n, a uint64, packed bool, minimum uint64) (uint64, error) {
+	v := t.v
+	if v.payloadNext < v.payloadEnd {
+		t.busy = append(t.busy, allocation{v.payloadNext, v.payloadEnd - v.payloadNext, false})
+		_, _, off, err := t.findSpace(n, a, packed, minimum)
+		t.busy = t.busy[:len(t.busy)-1]
+		if err != ErrFull {
+			return off, err
+		}
+	}
+	_, _, off, err := t.findSpace(n, a, packed, minimum)
+	return off, err
+}
+
+// Seek forward on rotating media. Prefer a long extent when starting a
+// run, leaving a small metadata prefix on a fresh volume. The window is a
+// hint, not a reservation: the caller claims and charges only n bytes.
+func (t *transaction) objectSpace(n, a uint64, packed bool, minimum uint64, meta bool) (uint64, error) {
+	v := t.v
+	if t.sb.Identity.Class != HDD || meta || n < 64<<10 {
+		off, err := t.smallSpace(n, a, packed, minimum)
+		if err == ErrFull && packed {
+			return t.smallSpace(n, a, false, minimum)
+		}
+		return off, err
+	}
+	cursor := max(minimum, v.payloadNext)
+	if v.payloadNext == 0 && t.sb.Identity.Size >= hddWindow+dataStart+BlockSize {
+		cursor = max(cursor, uint64(dataStart+BlockSize))
+	}
+	if cursor+n > v.payloadEnd && n < hddWindow && t.sb.Identity.Size >= hddWindow {
+		_, _, off, err := t.findSpace(hddWindow, a, false, cursor)
+		if err == nil {
+			v.payloadEnd = off + hddWindow
+			v.payloadNext = off + n
+			return off, nil
+		}
+		if err != ErrFull {
+			return 0, err
+		}
+	}
+	start, length, off, err := t.findSpace(n, a, false, cursor)
+	if err == ErrFull && cursor > minimum {
+		start, length, off, err = t.findSpace(n, a, false, minimum)
+	}
+	if err == nil {
+		if off != v.payloadNext || off+n > v.payloadEnd {
+			v.payloadEnd = min(start+length, off+max(uint64(hddWindow), n))
+		}
+		v.payloadNext = off + n
+	}
+	return off, err
+}
+
 func (t *transaction) metaPage() (uint64, error) {
-	_, _, off, e := t.findSpace(PageSize, PageSize, false)
+	off, e := t.smallSpace(PageSize, PageSize, false, 0)
 	if e != nil {
 		return 0, e
 	}
@@ -333,12 +397,7 @@ func (t *transaction) alloc(n uint64, meta bool) (uint64, error) {
 	if !meta {
 		minimum = dataStart
 	}
-	s, l, off, e := t.findSpace(n, a, n < PageSize, minimum)
-	_ = s
-	_ = l
-	if e == ErrFull && n < PageSize {
-		_, _, off, e = t.findSpace(n, a, false, minimum)
-	}
+	off, e := t.objectSpace(n, a, n < PageSize, minimum, meta)
 	if e != nil {
 		return 0, e
 	}

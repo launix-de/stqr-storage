@@ -25,15 +25,19 @@ func (s *Server) waitForUserIO(ctx context.Context) error {
 	// the grace period so a continuous workload cannot starve handoff forever.
 	// Urgent range dependencies bypass grace; no lock is held while waiting.
 	runtime.Gosched()
+	return waitWhileBusy(ctx, func() bool { return s.ioPriority.users.Load() > 0 })
+}
+
+func waitWhileBusy(ctx context.Context, busy func() bool) error {
 	e, _ := ctx.Value(rangeExecutionKey{}).(*rangeExecution)
-	if s.ioPriority.users.Load() == 0 || e != nil && e.urgent.Load() != 0 {
+	if !busy() || e != nil && e.urgent.Load() != 0 {
 		return ctx.Err()
 	}
 	deadline := time.NewTimer(25 * time.Millisecond)
 	defer deadline.Stop()
 	tick := time.NewTicker(time.Millisecond)
 	defer tick.Stop()
-	for s.ioPriority.users.Load() > 0 && (e == nil || e.urgent.Load() == 0) {
+	for busy() && (e == nil || e.urgent.Load() == 0) {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()

@@ -47,6 +47,14 @@ func (q *transferQueue) wakeHead() {
 // Admit in FIFO order. Only an explicit foreground dependency can bypass
 // the queue. Never revoke a running operation when demand changes.
 func (s *Server) beginTransferIO(ctx context.Context, v *volume.Volume) (func(), error) {
+	// Yield at each bounded source read, including the first lane. A
+	// reservation on a different disk must never delay this one.
+	hdd := v.Identity().Class == volume.HDD
+	if hdd && v.HasPendingPayload() {
+		if err := waitWhileBusy(ctx, v.HasPendingPayload); err != nil {
+			return nil, err
+		}
+	}
 	limits := &s.ioPriority.transfers
 	execution, _ := ctx.Value(rangeExecutionKey{}).(*rangeExecution)
 	var waiter *list.Element
@@ -57,7 +65,9 @@ func (s *Server) beginTransferIO(ctx context.Context, v *volume.Volume) (func(),
 	lanes := 1
 	sampled := false
 	for {
-		if sampled {
+		if hdd && v.HasPendingPayload() {
+			lanes = 1
+		} else if sampled {
 			stats, _, err := v.TryCapacityStats()
 			lanes = transferLanes(s.ioPriority.users.Load(), stats, err)
 		}
