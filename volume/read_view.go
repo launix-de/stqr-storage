@@ -102,6 +102,12 @@ func (h *Handle) WithReadView(k Key, offset, length uint64, fn func(ReadView) er
 // a concurrent physical checkpoint is allowed to overwrite only those shadowed
 // pages (plus reserved free WAL pages, which are never live object payload).
 func (v *Volume) visibleRegion(off uint64, n int) ([]byte, int, bool, error) {
+	return v.visibleRegionFor(off, n, false)
+}
+
+// Sparse metadata accesses must not start sequential payload readahead.
+// Resolve overlays and pinned layers identically for both mapping choices.
+func (v *Volume) visibleRegionFor(off uint64, n int, metadata bool) ([]byte, int, bool, error) {
 	if n < 0 || off > v.limit || uint64(n) > v.limit-off {
 		return nil, 0, false, ErrCorrupt
 	}
@@ -114,14 +120,14 @@ func (v *Volume) visibleRegion(off uint64, n int) ([]byte, int, bool, error) {
 		for _, root := range v.pinnedLayers {
 			if node := pageLookupNode(root, page); node != nil {
 				if node.flag == dirtyDirect {
-					return v.borrowPinnedPhysical(off, n)
+					return v.borrowPinnedPhysical(off, n, metadata)
 				}
 				if node.page != nil {
 					return node.page[at : at+n : at+n], n, true, nil
 				}
 			}
 		}
-		return v.borrowPinnedPhysical(off, n)
+		return v.borrowPinnedPhysical(off, n, metadata)
 	}
 	if v.overlay != nil {
 		data, err := v.overlay.readOnlyPage(page)
@@ -143,7 +149,7 @@ func (v *Volume) visibleRegion(off uint64, n int) ([]byte, int, bool, error) {
 			if flag, err := v.stageStore.flag(page); err != nil {
 				return nil, 0, false, err
 			} else if flag == dirtyDirect {
-				return v.borrowPinnedPhysical(off, n)
+				return v.borrowPinnedPhysical(off, n, metadata)
 			}
 		} else {
 			data = v.staging[page]
@@ -157,7 +163,7 @@ func (v *Volume) visibleRegion(off uint64, n int) ([]byte, int, bool, error) {
 			if flag, err := v.deferred.store.flag(page); err != nil {
 				return nil, 0, false, err
 			} else if flag == dirtyDirect {
-				return v.borrowPinnedPhysical(off, n)
+				return v.borrowPinnedPhysical(off, n, metadata)
 			}
 		}
 		if data == nil && v.fence != nil {
@@ -171,11 +177,18 @@ func (v *Volume) visibleRegion(off uint64, n int) ([]byte, int, bool, error) {
 			return data[at : at+n : at+n], n, true, nil
 		}
 	}
-	return v.borrowPinnedPhysical(off, n)
+	return v.borrowPinnedPhysical(off, n, metadata)
 }
-func (v *Volume) borrowPinnedPhysical(off uint64, n int) ([]byte, int, bool, error) {
+func (v *Volume) borrowPinnedPhysical(off uint64, n int, metadata bool) ([]byte, int, bool, error) {
 	page, at := off/PageSize*PageSize, int(off%PageSize)
-	data, read, err := v.dev.(*meteredIO).borrowAt(off, n)
+	dev := v.dev.(*meteredIO)
+	if metadata {
+		data, read, err := dev.borrowMetadataAt(off, n)
+		if err != ErrUnsupported {
+			return data, read, true, err
+		}
+	}
+	data, read, err := dev.borrowAt(off, n)
 	if err == nil {
 		return data, read, true, nil
 	}
@@ -195,7 +208,7 @@ func (v *Volume) readOnlyPage(off uint64) ([]byte, error) {
 	if off%PageSize != 0 || off >= v.limit || PageSize > v.limit-off {
 		return nil, ErrCorrupt
 	}
-	data, n, _, err := v.visibleRegion(off, PageSize)
+	data, n, _, err := v.visibleRegionFor(off, PageSize, true)
 	if err != nil {
 		return nil, err
 	}

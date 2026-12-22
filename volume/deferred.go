@@ -170,7 +170,11 @@ func (v *Volume) stageWrite(b []byte, off uint64) error {
 		if err != nil {
 			return err
 		}
-		if !ok {
+		if !ok && n == PageSize && page < v.limit && PageSize <= v.limit-page {
+			// A protected full page needs private storage for redo, but no
+			// neighbour bytes from the durable image.
+			p = make([]byte, PageSize)
+		} else if !ok {
 			p, err = v.readPage(page)
 			if err != nil {
 				return err
@@ -185,7 +189,6 @@ func (v *Volume) stageWrite(b []byte, off uint64) error {
 	}
 	return nil
 }
-func (v *Volume) readLayer(dst []byte, off uint64) error { return v.readVisibleBytes(dst, off) }
 
 // acceptedBuild gives trusted metadata/import builders the same no-sync staging
 // contract as PUT/CAS. No fallback may silently strengthen acceptance to Sync.
@@ -371,7 +374,7 @@ func (v *Volume) flushDeferredIO() error {
 		return err
 	}
 	offsets := make([]uint64, 0, g.protectedPages)
-	err = g.store.eachSorted(func(off uint64, flag byte, page []byte) error {
+	err = g.store.eachRetained(func(off uint64, flag byte, page []byte) error {
 		switch flag {
 		case dirtyDirect:
 			return nil
@@ -443,7 +446,7 @@ func (v *Volume) flushDeferredIO() error {
 	if err = v.rawSync(); err != nil {
 		return err
 	}
-	if err = g.store.eachSorted(func(off uint64, flag byte, page []byte) error {
+	if err = g.store.eachRetained(func(off uint64, flag byte, page []byte) error {
 		if flag != 2 {
 			return nil
 		}

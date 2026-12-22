@@ -4,7 +4,7 @@ struct ks_edit {
 	struct ks_edit *next;
 	stqr_object_id id;
 	u64 offset;
-	bool absent, full, remove;
+	bool absent, full;
 	struct buf data, before;
 };
 static void edits_free(struct ks_edit *w)
@@ -66,23 +66,26 @@ static int stable_id(stqr_object_id owner, unsigned kind, unsigned level, u64 sl
 	drop(&b);
 	return err;
 }
-static int stage_block(struct ks_fs *f, struct ks_node *node, stqr_object_id id, u64 off,
-		       const void *data, size_t n, bool full, bool remove)
+static int index_page(struct ks_fs *f, stqr_object_id id, void **p, size_t *n, stqr_info *info)
 {
+	int err = ks_cache_get(f, id, p, n, info);
+	if (err == -ENODATA || err == -ENOMEM)
+		err = get_object(f, id, p, n, info);
+	return err;
+}
+static int stage_metadata(struct ks_fs *f, struct ks_node *node, stqr_object_id id,
+			  const void *data, size_t n)
+{
+	u64 off = 0;
+	bool full = true;
 	stqr_info info = {0};
 	struct ks_edit *w;
 	struct buf prior = {0};
-	int err = get_object(f, id, (void **)&prior.p, &prior.n, &info);
+	int err = index_page(f, id, (void **)&prior.p, &prior.n, &info);
 	bool absent = err == -ENOENT;
 	if (err && !absent)
 		return err;
-	if (remove) {
-		/* Old readers can still observe the previous inode image. Offline
-		 * fsck reclaims a detached page after every mount has closed. */
-		drop(&prior);
-		return 0;
-	}
-	if (full && !absent) {
+	if (!absent) {
 		if (prior.n == n && !memcmp(prior.p, data, n)) {
 			drop(&prior);
 			return 0;
@@ -108,7 +111,6 @@ static int stage_block(struct ks_fs *f, struct ks_node *node, stqr_object_id id,
 	w->offset = off;
 	w->absent = absent;
 	w->full = full;
-	w->remove = remove;
 	put(&w->data, data, n);
 	put(&w->before, prior.p, prior.n);
 	drop(&prior);
@@ -139,7 +141,7 @@ static void encode_edits(struct buf *b, const struct ks_node *node)
 		put(b, w->id.bytes, 32);
 		number(b, w->absent, 1);
 		number(b, w->full, 1);
-		number(b, w->remove, 1);
+		number(b, 0, 1); /* Legacy removal bit. */
 		number(b, w->offset, 8);
 		blob(b, w->data.p, w->data.n);
 		blob(b, w->before.p, w->before.n);
@@ -206,14 +208,14 @@ static int redo_request(stqr_object_id tx, u64 index, stqr_id *rid)
 	return err;
 }
 struct ks_edit_completion {
- struct ks_async_result result;
- struct ks_rpc *rpc;
- stqr_options options;
- stqr_object_id id;
- const void *data;
- size_t size;
- u64 offset, epoch;
- bool full, submitted, uncertain;
+	struct ks_async_result result;
+	struct ks_rpc *rpc;
+	stqr_options options;
+	stqr_object_id id;
+	const void *data;
+	size_t size;
+	u64 offset, epoch;
+	bool full, submitted, uncertain, payload;
 };
 /* Independent REDO edits keep their request identity and exact bytes while a
  * node is temporarily unavailable. Re-entering the whole filesystem append
@@ -222,69 +224,84 @@ struct ks_edit_completion {
  */
 static int edit_submit(struct ks_fs *f, struct ks_edit_completion *job)
 {
- struct ks_rpc *rpc = ks_rpc_lock(f, job->id);
- int err;
- memset(&job->result, 0, sizeof(job->result));
- init_completion(&job->result.done);
- job->result.client=rpc->client;
- job->rpc = rpc;
- job->submitted = false;
- for (;;) {
-  job->epoch = rpc->reconnect_epoch;
-  if(job->uncertain){
-   /* Old execution is quiescent only after a verified process restart. Never
-    * replay an unconditional PUT over an intervening newer writer. */
-   err=job->full?stqr_reconcile_cas_async(rpc->client,job->options.request_id,
-                                        ks_async_completed,&job->result):-ESTALE;
-   if(err==-ENOENT)err=-ESTALE;
-  }else if (job->options.absent && job->full)
-   err = stqr_cas_async(rpc->client, job->id, 1, 0, NULL, 0,
-                        job->data, job->size, &job->options,
-                        ks_async_completed, &job->result);
-  else if (job->full)
-   err = stqr_put_result_async(rpc->client, job->id, job->data, job->size,
-                               &job->options, ks_async_completed, &job->result);
-  else
-   err = stqr_put_range_result_async(rpc->client, job->id, job->offset,
-                                     job->data, job->size, &job->options,
-                                     ks_async_completed, &job->result);
-  if (!err) { job->submitted = true; break; }
-  if(err==-EINPROGRESS)job->uncertain=true;
-  if (!ks_transport_retryable(NULL, err)) break;
-  err = ks_rpc_retry(f, rpc, job->epoch, err==-ENOBUFS?-ENOBUFS:0);
-  if (err) break;
- }
- mutex_unlock(&rpc->lock);
- return err;
+	struct ks_rpc *rpc = ks_rpc_lock(f, job->id);
+	int err;
+	memset(&job->result, 0, sizeof(job->result));
+	init_completion(&job->result.done);
+	job->result.client = rpc->client;
+	job->rpc = rpc;
+	job->submitted = false;
+	for (;;) {
+		job->epoch = rpc->reconnect_epoch;
+		if (job->uncertain) {
+			/* Old execution is quiescent only after a verified process restart. Never
+			 * replay an unconditional PUT over an intervening newer writer. */
+			err = job->full && !job->payload
+				  ? stqr_reconcile_cas_async(rpc->client, job->options.request_id,
+							     ks_async_completed, &job->result)
+				  : -ESTALE;
+			if (err == -ENOENT)
+				err = -ESTALE;
+		} else if (!job->payload && job->options.absent && job->full)
+			err = stqr_cas_async(rpc->client, job->id, 1, 0, NULL, 0, job->data,
+					     job->size, &job->options, ks_async_completed,
+					     &job->result);
+		else if (job->full)
+			err =
+			    stqr_put_result_async(rpc->client, job->id, job->data, job->size,
+						  &job->options, ks_async_completed, &job->result);
+		else
+			err = stqr_put_range_result_async(rpc->client, job->id, job->offset,
+							  job->data, job->size, &job->options,
+							  ks_async_completed, &job->result);
+		if (!err) {
+			job->submitted = true;
+			break;
+		}
+		if (err == -EINPROGRESS)
+			job->uncertain = true;
+		if (!ks_transport_retryable(NULL, err))
+			break;
+		err = ks_rpc_retry(f, rpc, job->epoch, err == -ENOBUFS ? -ENOBUFS : 0);
+		if (err)
+			break;
+	}
+	mutex_unlock(&rpc->lock);
+	return err;
 }
 static int edit_wait(struct ks_fs *f, struct ks_edit_completion *job)
 {
- int err;
- for (;;) {
-  wait_for_completion(&job->result.done);
-  err = job->result.error;
-  if (!(err == -EAGAIN ? job->result.status == 0 || job->result.status == 503 :
-          ks_transport_retryable(NULL, err))) return err;
-  if(err==-EINPROGRESS)job->uncertain=true;
-  mutex_lock(&job->rpc->lock);
-  if(job->result.owner.owner)job->rpc->client->failed_owner=job->result.owner;
-  err = ks_rpc_retry(f, job->rpc, job->epoch, job->result.status);
-  mutex_unlock(&job->rpc->lock);
-  if (err) return err;
-  sq_free(job->result.data);
-  job->result.data = NULL;
-  err = edit_submit(f, job);
-  if (err) return err;
- }
+	int err;
+	for (;;) {
+		wait_for_completion(&job->result.done);
+		err = job->result.error;
+		if (!(err == -EAGAIN ? job->result.status == 0 || job->result.status == 503
+				     : ks_transport_retryable(NULL, err)))
+			return err;
+		if (err == -EINPROGRESS)
+			job->uncertain = true;
+		mutex_lock(&job->rpc->lock);
+		if (job->result.owner.owner)
+			job->rpc->client->failed_owner = job->result.owner;
+		err = ks_rpc_retry(f, job->rpc, job->epoch, job->result.status);
+		mutex_unlock(&job->rpc->lock);
+		if (err)
+			return err;
+		sq_free(job->result.data);
+		job->result.data = NULL;
+		err = edit_submit(f, job);
+		if (err)
+			return err;
+	}
 }
 /* Joining is separate from submission: callers send their independent window
  * before waiting for a single reply. Drain every admitted request before the
  * payload memory or its publication marker can be released. */
 static int edit_complete(struct ks_fs *f, struct ks_edit_completion *job)
 {
- int result = edit_wait(f, job);
- sq_free(job->result.data);
- return result;
+	int result = edit_wait(f, job);
+	sq_free(job->result.data);
+	return result;
 }
 
 /* A delayed REDO may reach the owner after another helper or writer has
@@ -397,19 +414,20 @@ static int apply_edits(struct ks_fs *f, stqr_object_id tx, const struct buf *enc
 {
 	struct buf d = *encoded;
 	unsigned count = readnum(&d, 4), i;
-	bool independent = false;
 	int err = 0;
-    struct ks_edit_completion *results = independent ? kcalloc(count,sizeof(*results),GFP_NOFS) : NULL;
 	for (i = 0; i < count; i++) {
 		stqr_object_id id;
-		stqr_options opt = {.accepted=1};
+		stqr_options opt = {.accepted = 1};
 		stqr_info info;
 		struct ks_rpc *rpc;
 		const u8 *p = take(&d, 32), *data, *before = NULL;
 		size_t n, before_n = 0;
 		bool full, remove;
 		u64 off;
-		if (!p) {err=-EUCLEAN;goto complete;}
+		if (!p) {
+			err = -EUCLEAN;
+			return err;
+		}
 		memcpy(id.bytes, p, 32);
 		if (legacy)
 			readnum(&d, 8); /* obsolete counter: decode only */
@@ -420,49 +438,59 @@ static int apply_edits(struct ks_fs *f, stqr_object_id tx, const struct buf *enc
 		data = readblob(&d, &n);
 		if (!legacy)
 			before = readblob(&d, &before_n);
-		if (d.err) {err=-EUCLEAN;goto complete;}
+		if (d.err) {
+			err = -EUCLEAN;
+			return err;
+		}
 		err = redo_request(tx, (*index)++, &opt.request_id);
-		if (err)goto complete;
+		if (err)
+			return err;
 		rpc = ks_rpc_lock(f, id);
 		ks_cache_forget(f, id);
 		if (!remove && (opt.absent || before_n)) {
 			err = edit_cas(f, rpc, id, &opt, before, before_n, data, n, off, full);
 			mutex_unlock(&rpc->lock);
 			if (err)
-				goto complete;
+				return err;
 			continue;
 		}
-        /* Accepted replies establish visibility and expose operation errors;
-         * physical durability is requested only by the caller's sync. */
-        if(!remove && rpc->receive_started &&
-           (stqr_capabilities(rpc->client)&STQR_CAP_CONNECTION_SYNC)) {
-            struct ks_edit_completion local={0};
-            struct ks_edit_completion *job=results?&results[i]:&local;
-            job->id=id;job->data=data;job->size=n;
-            job->offset=off;job->full=full;job->options=opt;
-            mutex_unlock(&rpc->lock);
-            err=edit_submit(f,job);
-            if(!err&&!results){err=edit_wait(f,job);sq_free(job->result.data);}
-            if(err)goto complete;
-            continue;
-        }
+		/* Accepted replies establish visibility and expose operation errors;
+		 * physical durability is requested only by the caller's sync. */
+		if (!remove && rpc->receive_started &&
+		    (stqr_capabilities(rpc->client) & STQR_CAP_CONNECTION_SYNC)) {
+			struct ks_edit_completion local = {0};
+			struct ks_edit_completion *job = &local;
+			job->id = id;
+			job->data = data;
+			job->size = n;
+			job->offset = off;
+			job->full = full;
+			job->options = opt;
+			mutex_unlock(&rpc->lock);
+			err = edit_submit(f, job);
+			if (!err)
+				err = edit_complete(f, job);
+			if (err)
+				return err;
+			continue;
+		}
 		bool auth_retry = false;
 		for (;;) {
-            u64 epoch = rpc->reconnect_epoch;
-            int status = 0;
+			u64 epoch = rpc->reconnect_epoch;
+			int status = 0;
 			if (remove)
 				err = ks_delete_locked(rpc, id, &opt, &status);
 			else if (full) {
 				err = stqr_put(rpc->client, id, data, n, &opt, &info);
-                status = stqr_status(rpc->client);
-            } else {
+				status = stqr_status(rpc->client);
+			} else {
 				err = stqr_put_range(rpc->client, id, off, data, n, &opt, &info);
-                status = stqr_status(rpc->client);
-            }
+				status = stqr_status(rpc->client);
+			}
 			if (err == -EACCES && !auth_retry)
 				auth_retry = true;
-			else if (!(err == -EAGAIN ? (status == 0 || status == 503) :
-                       ks_transport_retryable(NULL, err)))
+			else if (!(err == -EAGAIN ? (status == 0 || status == 503)
+						  : ks_transport_retryable(NULL, err)))
 				break;
 			err = ks_rpc_retry(f, rpc, epoch, status);
 			if (err)
@@ -472,15 +500,10 @@ static int apply_edits(struct ks_fs *f, stqr_object_id tx, const struct buf *enc
 		ks_cache_forget(f, id);
 		if (remove && err == -ENOENT)
 			err = 0;
-		if (err)goto complete;
+		if (err)
+			return err;
 	}
-    err=done(&d);
-complete:
-    if(results)for(unsigned j=0;j<count;j++)if(results[j].submitted) {
-        int result=edit_complete(f,&results[j]);if(!err)err=result;
-    }
-    kfree(results);
-    return err;
+	return done(&d);
 }
 static int intent_get(struct ks_fs *f, stqr_object_id id, struct buf *raw, struct buf *head,
 		      stqr_info *info)

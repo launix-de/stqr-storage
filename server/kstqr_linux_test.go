@@ -1860,8 +1860,8 @@ poweroff -f
 			if !fixture.busyChecked.Load() {
 				t.Error("transient 503 did not preserve the live owner connection")
 			}
-			if !fixture.busyStatChecked.Load() || !fixture.busyDeleteChecked.Load() {
-				t.Error("STAT/DELETE transient replies did not preserve the live owner connection")
+			if !fixture.busySyncChecked.Load() || !fixture.busyDeleteChecked.Load() {
+				t.Error("SYNC/DELETE transient replies did not preserve the live owner connection")
 			}
 			if fixture.pauses.Load() != 2 || fixture.drops.Load() != 1 {
 				t.Errorf("outage fixture did not exercise both failures: pauses=%d dropped_replies=%d", fixture.pauses.Load(), fixture.drops.Load())

@@ -137,3 +137,54 @@ func TestNativeExplicitSyncUsesBoundedRedoScratch(t *testing.T) {
 	}
 	mustGet(t, v, key, data)
 }
+
+// A sequential stream may exceed the address budget of a page-per-node tree
+// before its first explicit sync. Cover several bitmap boundaries and make
+// sure a retained patch supersedes the corresponding physical page.
+func TestDirectStreamFitsSmallBudgetUntilSync(t *testing.T) {
+	v, err := New(t.TempDir()+"/volume", 128<<20, SSD)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	pool := memorybudget.New(5 << 20)
+	if err = v.SetMemoryBudget(pool); err != nil {
+		t.Fatal(err)
+	}
+	data := bytes.Repeat([]byte{0x42}, 1<<20)
+	for i := 1; i <= 88; i++ {
+		data[0] = byte(i)
+		if _, err = testPut(v, testKey(uint64(i)), data, Options{Accepted: true}); err != nil {
+			t.Fatalf("write %d: %v", i, err)
+		}
+	}
+	store := v.deferred.store
+	if len(store.direct) < 5 || store.count < 20000 {
+		t.Fatalf("too few direct pages: %d blocks, %d pages", len(store.direct), store.count)
+	}
+	var last, count uint64
+	if err = store.eachSorted(func(off uint64, flag byte, page []byte) error {
+		if count > 0 && off <= last {
+			t.Fatalf("unordered page %d after %d", off, last)
+		}
+		last = off
+		count++
+		return nil
+	}); err != nil || count != store.count {
+		t.Fatalf("enumerated %d/%d: %v", count, store.count, err)
+	}
+	if _, err = testPutRange(v, testKey(44), 8192, []byte{9}, Options{Accepted: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err = v.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 88; i++ {
+		data[0] = byte(i)
+		data[8192] = 0x42
+		if i == 44 {
+			data[8192] = 9
+		}
+		mustGet(t, v, testKey(uint64(i)), data)
+	}
+}

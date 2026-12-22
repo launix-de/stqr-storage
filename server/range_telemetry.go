@@ -38,6 +38,11 @@ type rangeMetric struct {
 	born        time.Time
 	started     bool
 	traffic     [2]decay.Accumulator
+	// Only a whole bucket can propose an initial write split. Two independent
+	// counters prevent a single hot key from masquerading as striped work.
+	halves     [2]struct{ read, write atomic.Uint64 }
+	splitRead  [2]float64
+	splitWrite [2]float64
 }
 
 // Range telemetry is advisory. Keep snapshots comfortably below the existing
@@ -63,7 +68,17 @@ func (b *Bucket) recordRangeTraffic(p principal, id volume.ObjectID, read, write
 	if !exists {
 		value, _ = r.metrics.LoadOrStore(key, newRangeMetric(now))
 	}
-	r.recordMetric(key, value.(*rangeMetric), now, read, write)
+	m := value.(*rangeMetric)
+	r.recordMetric(key, m, now, read, write)
+	if key.bits == 0 {
+		half := &m.halves[id[0]>>7]
+		if read != 0 {
+			half.read.Add(read)
+		}
+		if write != 0 {
+			half.write.Add(write)
+		}
+	}
 }
 
 func (r *rangeManager) recordMetric(key rangeMetricKey, m *rangeMetric, now time.Time, read, write uint64) {
@@ -161,6 +176,13 @@ func (m *rangeMetric) sample(now time.Time, halfLife time.Duration) {
 	}
 	for i := range m.traffic {
 		m.traffic[i].Tick(now, halfLife)
+	}
+	frame := m.traffic[1].Snapshot()
+	if frame.Known && frame.Interval > 0 {
+		for i := range m.halves {
+			m.splitRead[i] = float64(m.halves[i].read.Swap(0)) / frame.Interval.Seconds()
+			m.splitWrite[i] = float64(m.halves[i].write.Swap(0)) / frame.Interval.Seconds()
+		}
 	}
 }
 func (r *rangeManager) rangeWorkload(key rangeMetricKey) (float64, float64) {

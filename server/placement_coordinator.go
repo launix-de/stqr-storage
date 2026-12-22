@@ -197,7 +197,7 @@ func (r *rangeManager) placementPeer(actor client.ID, body []byte) ([]byte, erro
 		if !ok {
 			return nil, volume.ErrAccountingNotReady
 		}
-		read, write := r.rangeWorkload(rangeMetricKey{x.bucket, x.start, x.bits})
+		read, write := r.measuredWorkload(x, image)
 		e.U64(math.Float64bits(read))
 		e.U64(math.Float64bits(write))
 		e.U64(math.Float64bits(m.growth))
@@ -328,6 +328,20 @@ func (r *rangeManager) solveGroup(group string, ds []BucketDescription, policies
 	shapes, current, dsByID, _ := r.placementShapes(group, ds, incumbents, hints, policies)
 	if dsByID == nil {
 		return nil, errControlConflict
+	}
+	// Ask the owner for both candidate halves with the existing prefix RPC.
+	// Keep the parent too, so mandatory work still uses its original shape.
+	if load, ok := r.loads.Load(group); ok && len(fresh) == 0 && len(hints) == 0 {
+		trigger := load.(*loadTrigger)
+		for i, x := range shapes {
+			if left, right, ok := writeCandidates(trigger, x, current[i]); ok {
+				for _, row := range []client.RangeEntry{left, right} {
+					shapes = append(shapes, placementShape{x.bucket, row.Start, row.PrefixBits, 1})
+					current = append(current, row)
+				}
+				break
+			}
+		}
 	}
 	remote := make(map[rangeMetricKey]placementMeasurement)
 	requests := make(map[client.ID][]int)

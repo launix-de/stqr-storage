@@ -77,8 +77,14 @@ func TestRangeExecutionSharesWorkerWithForegroundHelper(t *testing.T) {
 	if err := <-worker; err != nil {
 		t.Fatal(err)
 	}
+	// The foreground wait is bounded even when the shared worker is
+	// blocked. After it completes, retry the same append exactly once.
+	err := <-first
+	if statusOf(err) == 503 && err.Error() == "key handoff still pending" {
+		err = <-appendAtOld(ctx)
+	}
 	var redirect *objectRedirect
-	if err := <-first; !errors.As(err, &redirect) {
+	if !errors.As(err, &redirect) {
 		t.Fatal("missing redirect", err)
 	}
 	incoming, err := target.node.Bucket(b.ID())

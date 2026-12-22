@@ -500,7 +500,7 @@ func (v *Volume) readPage(off uint64) ([]byte, error) {
 		}
 		e = readFullAt(v.dev, b[:min(uint64(PageSize), v.limit-off)], off)
 	} else if v.deferred != nil || v.staging != nil || v.fence != nil {
-		e = v.readLayer(b[:min(uint64(PageSize), v.limit-off)], off)
+		e = v.readRegions(b[:min(uint64(PageSize), v.limit-off)], off, true)
 	} else {
 		e = readFullAt(v.dev, b[:min(uint64(PageSize), v.limit-off)], off)
 	}
@@ -531,8 +531,11 @@ func (v *Volume) readBytes(dst []byte, off uint64) error {
 }
 
 func (v *Volume) readVisibleBytes(dst []byte, off uint64) error {
+	return v.readRegions(dst, off, false)
+}
+func (v *Volume) readRegions(dst []byte, off uint64, metadata bool) error {
 	for len(dst) > 0 {
-		data, n, _, err := v.visibleRegion(off, len(dst))
+		data, n, _, err := v.visibleRegionFor(off, len(dst), metadata)
 		if err != nil {
 			return err
 		}
@@ -593,7 +596,16 @@ func (t *transaction) patch(off uint64, b []byte) error {
 		p := t.pages[page]
 		if p == nil {
 			var e error
-			p, e = t.page(page)
+			// Full replacement needs a private image but no bytes from the
+			// previous page. Partial writes still preserve packed neighbours.
+			if off == page && len(b) >= PageSize && page < t.v.limit && PageSize <= t.v.limit-page {
+				e = t.reservePage(page)
+				if e == nil {
+					p = make([]byte, PageSize)
+				}
+			} else {
+				p, e = t.page(page)
+			}
 			if e != nil {
 				return e
 			}

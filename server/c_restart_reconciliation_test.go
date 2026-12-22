@@ -135,7 +135,10 @@ func TestKernelRedoReconciliationHost(t *testing.T) {
 		t.Run(map[bool]string{false: "actual", true: "blind-put-negative"}[negative], func(t *testing.T) {
 			body := source
 			if negative {
-				body = strings.Replace(body, "if(job->uncertain){", "if(false&&job->uncertain){", 1)
+				body = strings.Replace(body, "if (job->uncertain) {", "if (false && job->uncertain) {", 1)
+				if body == source {
+					t.Fatal("missing uncertain completion branch")
+				}
 			}
 			dir := t.TempDir()
 			if e := os.WriteFile(filepath.Join(dir, "redo_actual.h"), []byte(body), 0600); e != nil {

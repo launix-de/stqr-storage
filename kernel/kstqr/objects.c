@@ -1120,7 +1120,7 @@ static int segment_add(struct segments *s, struct segment segment)
 	return 0;
 }
 static int index_segments_range(struct ks_fs *f, const struct ks_node *view, stqr_object_id id,
-			        u64 length, unsigned depth, u64 start, u64 wanted,
+			        u64 length, unsigned depth, u64 start, u64 wanted, bool shallow,
 			        struct segments *out)
 {
 	struct buf b = {0};
@@ -1130,8 +1130,8 @@ static int index_segments_range(struct ks_fs *f, const struct ks_node *view, stq
 	int err;
 	if (start > length || wanted > length - start)
 		return -EUCLEAN;
-	err = view ? get_view_object(f, view, id, (void **)&b.p, &b.n, &info)
-		   : get_object(f, id, (void **)&b.p, &b.n, &info);
+	err = view && view->view ? get_view_object(f, view, id, (void **)&b.p, &b.n, &info)
+                              : index_page(f, id, (void **)&b.p, &b.n, &info);
 	if (err)
 		return err;
 	if (b.n < 10 || b.n > SQ_CHUNK || memcmp(b.p, "STIX", 4)) {
@@ -1177,9 +1177,9 @@ static int index_segments_range(struct ks_fs *f, const struct ks_node *view, stq
 		if (start < total && start + wanted > total - s.length) {
 			u64 skip = start > total - s.length ? start - (total - s.length) : 0;
 			u64 take = min(total, start + wanted) - (total - s.length) - skip;
-			if (depth > 1 && !nullid(s.id)) {
+			if (!shallow && depth > 1 && !nullid(s.id)) {
 				err = index_segments_range(f, view, s.id, s.length, depth - 1,
-						   skip, take, out);
+						   skip, take, false, out);
 			} else {
 				if (!nullid(s.id))
 					s.offset += skip;
@@ -1200,7 +1200,7 @@ out:
 static int index_segments(struct ks_fs *f, stqr_object_id id, u64 length, unsigned depth,
 			  struct segments *out)
 {
-	return index_segments_range(f, NULL, id, length, depth, 0, length, out);
+	return index_segments_range(f, NULL, id, length, depth, 0, length, false, out);
 }
 /* A page-cache window is at most one MiB. Limit metadata callers too: many
  * tiny extents must not allocate an unbounded set of callbacks/buffers. Each
@@ -1379,7 +1379,7 @@ static int index_read(struct ks_fs *f, const struct ks_node *view, stqr_object_i
 	struct ks_range_read *jobs = NULL;
 	unsigned pending = 0;
 	size_t pending_bytes = 0;
-	int err = index_segments_range(f, view, id, length, depth, offset, count, &s);
+	int err = index_segments_range(f, view, id, length, depth, offset, count, false, &s);
 	offset = 0;
 	if (err)
 		goto out;
@@ -1518,8 +1518,10 @@ static int ks_read_observed(struct ks_fs *f, const struct ks_node *node, void *d
 			void *raw = NULL;
 			size_t len = 0;
 			u8 digest[32];
-			err = get_object(f, nullid(n->guard) ? n->identity : n->guard, &raw, &len,
-					 &observed);
+			stqr_object_id guard = nullid(n->guard) ? n->identity : n->guard;
+			err = readerr ? -ENODATA : ks_cache_peek(f, guard, &raw, &len, &observed);
+			if (err == -ENODATA || err == -ENOMEM)
+				err = get_object(f, guard, &raw, &len, &observed);
 			if (!err)
 				err = sq_hash(256, raw, len, digest);
 			sq_free(raw);
@@ -1555,6 +1557,40 @@ int ks_read(struct ks_fs *f, const struct ks_node *node, void *dst, size_t count
 {
 	return ks_read_observed(f, node, dst, count, offset, NULL);
 }
+static int build_level(struct ks_fs *f, struct ks_node *node, const struct segments *s,
+		       unsigned level, u64 slot, struct segments *next)
+{
+	int err;
+	for (size_t i = 0; i < s->n; i += 1024) {
+		struct buf b = {0};
+		struct segment part = {0};
+		size_t j, count = min_t(size_t, 1024, s->n - i);
+		bool modern = false;
+		for (size_t k = i; k < i + count; k++)
+			modern |= s->p[k].lower;
+		put(&b, "STIX", 4);
+		number(&b, modern ? 3 : 1, 2);
+		number(&b, count, 4);
+		for (j = i; j < i + count; j++) {
+			number(&b, s->p[j].length, 8);
+			put(&b, s->p[j].id.bytes, 32);
+			number(&b, s->p[j].offset, modern ? 8 : 4);
+			if (modern)
+				number(&b, s->p[j].lower, 1);
+			part.length += s->p[j].length;
+		}
+		err =
+		    b.err ? b.err : stable_id(node->identity, 1, level, slot + i / 1024, &part.id);
+		if (!err)
+			err = stage_metadata(f, node, part.id, b.p, b.n);
+		drop(&b);
+		if (!err)
+			err = segment_add(next, part);
+		if (err)
+			return err;
+	}
+	return 0;
+}
 static int build_segments(struct ks_fs *f, struct ks_node *node, struct segments *s)
 {
 	node->lower = false;
@@ -1582,36 +1618,11 @@ static int build_segments(struct ks_fs *f, struct ks_node *node, struct segments
 	}
 	do {
 		struct segments next = {0};
-		for (i = 0; i < s->n; i += 1024) {
-			struct buf b = {0};
-			struct segment part = {0};
-			size_t j, count = min_t(size_t, 1024, s->n - i);
-			bool modern = false;
-			for (size_t k = i; k < i + count; k++)
-				modern |= s->p[k].lower;
-			put(&b, "STIX", 4);
-			number(&b, modern ? 3 : 1, 2);
-			number(&b, count, 4);
-			for (j = i; j < i + count; j++) {
-				number(&b, s->p[j].length, 8);
-				put(&b, s->p[j].id.bytes, 32);
-				number(&b, s->p[j].offset, modern ? 8 : 4);
-				if (modern)
-					number(&b, s->p[j].lower, 1);
-				part.length += s->p[j].length;
-			}
-			err = b.err ? b.err
-				    : stable_id(node->identity, 1, depth + 1, i / 1024, &part.id);
-			if (!err)
-				err = stage_block(f, node, part.id, 0, b.p, b.n, true, false);
-			drop(&b);
-			if (!err)
-				err = segment_add(&next, part);
-			if (err) {
-				sq_free(next.p);
-				return err;
-			}
-		}
+        err = build_level(f, node, s, depth + 1, 0, &next);
+        if (err) {
+            sq_free(next.p);
+            return err;
+        }
 		sq_free(s->p);
 		*s = next;
 		depth++;
@@ -1642,8 +1653,7 @@ static int blob_bytes(struct ks_fs *f, struct ks_node *node, const void *data, s
 		struct segment part = {.length = min_t(size_t, n - pos, unit)};
 		err = stable_id(node->identity, 0, 0, pos / unit, &part.id);
 		if (!err)
-			err = stage_block(f, node, part.id, 0, (const u8 *)data + pos, part.length,
-					  true, false);
+			err = stage_metadata(f, node, part.id, (const u8 *)data + pos, part.length);
 		if (!err)
 			err = segment_add(&s, part);
 		if (err)
@@ -1714,9 +1724,10 @@ static int unlinked_child(struct ks_fs *f, const struct ks_snapshot *parent)
 	return err ? err : -EUCLEAN;
 }
 
-int ks_write(struct ks_fs *f, stqr_object_id id, u64 *position, const void *data, size_t count,
+int ks_write(struct ks_fs *f, stqr_object_id id, u64 *position, const void *const *buffers, size_t count,
 	     bool append)
 {
+	const void *data = buffers[0];
 	unsigned delay = 0;
 	int err;
 	if (f->readonly)
@@ -1730,7 +1741,6 @@ int ks_write(struct ks_fs *f, stqr_object_id id, u64 *position, const void *data
 	for (;;) {
 		struct ks_snapshot old;
 		struct ks_node next;
-		struct segments before = {0}, after = {0};
 		u64 off, end, phase = ktime_get_ns();
 		u8 *small = NULL;
 		err = ks_plain_snapshot(f, id, &old);
@@ -1764,7 +1774,7 @@ int ks_write(struct ks_fs *f, stqr_object_id id, u64 *position, const void *data
 				err = blob_bytes(f, &next, small, max(end, next.size));
 			}
 		} else {
-			err = prepare_mutable_write(f, &old, &next, off, data, count);
+			err = prepare_mutable_write(f, &old, &next, off, buffers, count, delay != 0, append);
 		}
 
 		next.mtime = next.ctime = ktime_get_real_ns();
@@ -1782,8 +1792,6 @@ int ks_write(struct ks_fs *f, stqr_object_id id, u64 *position, const void *data
 		edits_free(next.edits);
 		next.edits = NULL;
 		sq_free(small);
-		sq_free(before.p);
-		sq_free(after.p);
 		if (err != -EAGAIN) {
 			if (!err)
 				*position = end;
@@ -1828,10 +1836,7 @@ static int ks_plain_setattr(struct ks_fs *f, stqr_object_id id, struct iattr *at
 				err = ks_read(f, &old.node, small, min(size, next.size), 0);
 				if (!err)
 					err = blob_bytes(f, &next, small, size);
-				if (!err) {
-					struct segments none = {0};
-					err = retire_pages(f, &old.node, &next, &none);
-				}
+
 			} else {
 				err = prepare_mutable_resize(f, &old, &next, size);
 			}
@@ -2103,27 +2108,7 @@ static int directory_image(struct ks_fs *f, struct ks_node *node, struct ks_entr
 	if (content->err)
 		return content->err;
 	node->mtime = node->ctime = ktime_get_real_ns();
-	{
-		struct ks_node before = *node;
-		struct segments keep = {0};
-		int e = blob_bytes(f, node, content->p, content->n);
-		size_t at;
-		if (!e && node->depth) {
-			for (at = 0; at < content->n; at += 4096) {
-				struct segment ref = {.length =
-							  min_t(size_t, 4096, content->n - at)};
-				e = stable_id(node->identity, 0, 0, at / 4096, &ref.id);
-				if (!e)
-					e = segment_add(&keep, ref);
-				if (e)
-					break;
-			}
-		}
-		if (!e)
-			e = retire_pages(f, &before, node, &keep);
-		sq_free(keep.p);
-		return e;
-	}
+	return blob_bytes(f, node, content->p, content->n);
 }
 int ks_initialize(struct ks_fs *f, u32 uid, u32 gid)
 {

@@ -103,7 +103,14 @@ func TestControlAdmissionJournalHandoffReleasesPoolAndPreservesScope(t *testing.
 
 func TestControlAdmissionDrainsPrepareBeforePendingProof(t *testing.T) {
 	s, c, w := controlAdmissionFixture(t)
-	v, err := volume.NewRAM(8 << 20)
+	// Physical write stripes include the volume ID. Keep this fixture's
+	// page writes disjoint from the two read stripes held across admission.
+	// A random collision would require dropping the very guard being tested.
+	dev, err := volume.NewMemory(8 << 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, err := volume.Format(dev, volume.FormatOptions{Class: volume.RAM, VolumeID: volume.ID{15: 93}})
 	if err != nil {
 		t.Fatal(err)
 	}

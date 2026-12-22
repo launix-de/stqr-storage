@@ -49,6 +49,7 @@ func (v *Volume) SetMemoryBudget(pool *memorybudget.Pool) error {
 					pageRelease(old.s.root)
 					old.s.root = old.root
 					old.s.pool = nil
+					old.s.releaseBlocks()
 				} else {
 					pageRelease(old.root)
 				}
@@ -131,6 +132,13 @@ func (s *dirtyStore) setMemoryBudget(pool *memorybudget.Pool) error {
 		}
 		pageRelease(root)
 		root = next
+	}
+	for base := range s.direct {
+		if err := s.reserveBlock(base, pool); err != nil {
+			pageRelease(root)
+			s.releaseBlocks()
+			return err
+		}
 	}
 	old := s.root
 	s.root = root

@@ -208,9 +208,14 @@ func (g *deferredGroup) publishStaging(t *transaction, accountingBytes, protecte
 	}
 	updates := make([]update, 0, staging.count)
 	nextRoot := pageRetain(g.store.root)
+	var added []uint64
 	committed := false
 	defer func() {
 		if !committed {
+			for _, base := range added {
+				g.store.direct[base].credit.Release()
+				delete(g.store.direct, base)
+			}
 			pageRelease(nextRoot)
 		}
 	}()
@@ -237,8 +242,15 @@ func (g *deferredGroup) publishStaging(t *transaction, accountingBytes, protecte
 			}
 		}
 		if flag == dirtyDirect {
-			if err := setDirectPage(&nextRoot, off, g.store.pool); err != nil {
-				return err
+			if g.store.pages[off] != nil {
+				return ErrCorrupt
+			}
+			base := off / directSpan
+			if g.store.direct[base] == nil {
+				if err := g.store.reserveBlock(base, g.store.pool); err != nil {
+					return err
+				}
+				added = append(added, base)
 			}
 		} else {
 			var owner *retainedPage
@@ -262,7 +274,13 @@ func (g *deferredGroup) publishStaging(t *transaction, accountingBytes, protecte
 	for _, retired := range t.retired {
 		for off := (retired.off + PageSize - 1) / PageSize * PageSize; off+PageSize <= retired.off+retired.n; off += PageSize {
 			_, flag := pageLookup(nextRoot, off)
-			if flag == 0 || flag == dirtyProtected {
+			if flag == 0 {
+				if prior, _ := g.store.flag(off); prior == dirtyDirect || staging.flags[off] == dirtyDirect {
+					forgotten = append(forgotten, off)
+				}
+				continue
+			}
+			if flag == dirtyProtected {
 				continue
 			}
 			root, err := pageDeleteBudget(nextRoot, off, g.store.pool)
@@ -276,9 +294,16 @@ func (g *deferredGroup) publishStaging(t *transaction, accountingBytes, protecte
 	}
 	// All allocation/admission failures precede mutation of the accepted maps.
 	for _, u := range updates {
-		prior := g.store.flags[u.off]
+		prior, _ := g.store.flag(u.off)
 		if prior == 0 {
 			g.store.count++
+		}
+		if w, m := g.store.directWord(u.off); w != nil {
+			if u.flag == dirtyDirect {
+				*w |= m
+				continue
+			}
+			*w &^= m
 		}
 		if g.store.pages[u.off] == nil && u.page != nil {
 			g.store.held++
@@ -292,7 +317,10 @@ func (g *deferredGroup) publishStaging(t *transaction, accountingBytes, protecte
 		if g.store.pages[off] != nil {
 			g.store.held--
 		}
-		if g.store.flags[off] != 0 {
+		if prior, _ := g.store.flag(off); prior != 0 {
+			if w, m := g.store.directWord(off); w != nil {
+				*w &^= m
+			}
 			g.store.count--
 		}
 		delete(g.store.pages, off)

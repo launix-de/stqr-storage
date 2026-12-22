@@ -46,8 +46,8 @@ func TestScanBucketContextUsesMetadataMappingAndCancelsPartialPage(t *testing.T)
 		t.Fatal(err)
 	}
 	v.cache.clear()
-	if file.metadataMapping != nil {
-		t.Fatal("foreground mutation created metadata mapping")
+	if len(file.metadataMapping) != len(file.mapping) || !strings.Contains(mappingFlags(t, file.metadataMapping), " rr ") {
+		t.Fatal("foreground tree access did not use random metadata advice")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

@@ -2,6 +2,7 @@
 package server
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -212,6 +213,55 @@ func TestDaemonBucketDeleteUsersAcrossClusterAndRestart(t *testing.T) {
 	for _, node := range []*Server{source.node, target.node} {
 		if _, err := node.findAccount("shared"); err == nil {
 			t.Fatal("last valid bucket left an orphan account")
+		}
+	}
+}
+
+// Simulate the restart window after both participants have released the
+// decision but before the requester has recorded all acknowledgements.
+type lostLocalRelease struct {
+	controlParticipants
+	local client.ID
+}
+
+func (p lostLocalRelease) Release(ctx context.Context, node client.ID, d client.Decision, cert client.Certificate) (client.Proof, error) {
+	proof, err := p.controlParticipants.Release(ctx, node, d, cert)
+	if err == nil && node == p.local {
+		return client.Proof{}, context.DeadlineExceeded
+	}
+	return proof, err
+}
+
+func TestControlRequestResumesAfterLostLocalRelease(t *testing.T) {
+	source, target := startAutomaticDaemonPair(t, false)
+	peer, _ := parseID(target.node.cfg.Node.ID)
+	awaitPeerObservation(t, source.node, client.ID(peer), func(o *peerObservation) bool {
+		return o.online && o.snapshot != nil && o.snapshot.MembershipEpoch == source.node.currentSystem.Load().manifest.Membership.Epoch
+	})
+	c := source.node.controller
+	c.mu.Lock()
+	l := c.coordinator.ledger
+	original := c.coordinator.participants
+	c.coordinator.participants = lostLocalRelease{original, l.node}
+	_, _, err := c.change(source.node.ctx, nil, nil)
+	c.coordinator.participants = original
+	l.mu.Lock()
+	pending := l.request != nil && l.slot == nil
+	seq := l.current.Sequence
+	l.mu.Unlock()
+	c.mu.Unlock()
+	if err != context.DeadlineExceeded || !pending {
+		t.Fatalf("release injection: pending=%v, error=%v", pending, err)
+	}
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		l.mu.Lock()
+		done := l.request == nil && l.slot == nil && l.current.Sequence == seq
+		l.mu.Unlock()
+		if done {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("released control decision stranded on a live peer connection")
 		}
 	}
 }

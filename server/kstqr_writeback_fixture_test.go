@@ -133,14 +133,15 @@ func (g *kernelRangeGate) verifyIndexes() (int, error) {
 }
 func (g *kernelRangeGate) request(raw []byte) {
 	m, err := client.DecodeMessage(raw)
-	if err != nil || (m.Opcode != 0x0101 && m.Opcode != 0x0100) || len(m.Body) < 48 {
+	if err != nil || (m.Opcode != 0x0101 && m.Opcode != 0x0100 && m.Opcode != 0x0123) || len(m.Body) < 48 {
 		return
 	}
 	var leaf client.ObjectID
 	copy(leaf[:], m.Body[16:48])
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if m.Opcode == 0x0100 {
+	// GET and subscribe-with-initial-value both fetch an index page.
+	if m.Opcode != 0x0101 {
 		if g.indexes[leaf] {
 			g.visited[leaf] = true
 		}

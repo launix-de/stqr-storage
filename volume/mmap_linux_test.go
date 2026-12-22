@@ -191,7 +191,7 @@ func TestMmapRawTreeSearchBorrowsPagesAndRejectsCorruption(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if &root.data[0] != &file.mapping[v.sb.ObjectRoot] {
+	if &root.data[0] != &file.metadataMapping[v.sb.ObjectRoot] {
 		t.Fatal("B-tree page was copied")
 	}
 	lower, upper := objectKey(testKey(590)), objectKey(testKey(600))

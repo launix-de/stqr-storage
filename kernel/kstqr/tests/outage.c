@@ -40,13 +40,13 @@ static void mixed_busy(const char *base) {
   int fd = open("/mnt/busy-mutable", O_RDWR);
   CHECK(fd >= 0);
   CHECK(!fsync(fd));
-  control(base, "busy-stat");
+  control(base, "busy-sync");
   CHECK(pwrite(fd, "S", 1, 32768) == 1);
   CHECK(!fsync(fd));
   char byte;
   CHECK(pread(fd, &byte, 1, 32768) == 1 && byte == 'S');
   CHECK(!close(fd));
-  control(base, "check-busy-stat");
+  control(base, "check-busy-sync");
   control(base, "busy-delete");
   CHECK(!unlink("/mnt/busy-mutable"));
   control(base, "check-busy-delete");

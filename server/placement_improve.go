@@ -25,6 +25,8 @@ type placementWorkload struct {
 	Replicated                    bool // whether CURRENT already has a replica set
 }
 type placementImproveInput struct {
+	// Media maps logical volumes to representative indices for traffic only.
+	Media                                             []int
 	Work                                              []placementWorkload
 	BackgroundRead, BackgroundWrite, BackgroundGrowth []float64
 	Network                                           []uint64 // copied bytes crossing a node boundary, per option
@@ -200,6 +202,21 @@ func improvePlacement(ctx context.Context, d []placementDemand, v []placementRes
 		s.write[i] = math.Max(0, s.write[i])
 		s.growth[i] = math.Max(0, s.growth[i])
 	}
+	if in.Media != nil {
+		if len(in.Media) != len(v) {
+			return finish()
+		}
+		for i, m := range in.Media {
+			if m < 0 || m > i || in.Media[m] != m || v[i].Node != v[m].Node {
+				return finish()
+			}
+			if i != m {
+				s.read[m] += s.read[i]
+				s.write[m] += s.write[i]
+				s.read[i], s.write[i] = 0, 0
+			}
+		}
+	}
 	// This initialization is advisory and bounded too. No assignment is changed
 	// until every initial hard constraint has been checked.
 	for r, ids := range x.Assignments {
@@ -343,10 +360,10 @@ func (s *placementImproveState) adjust(r, slot, id int, sign float64) {
 	w := s.in.Work[r]
 	apply := func(v int, size, fraction float64) {
 		s.used[v] += sign * size
-		s.write[v] += sign * w.Write * s.in.Horizon * fraction
+		s.write[s.medium(v)] += sign * w.Write * s.in.Horizon * fraction
 		s.growth[v] += sign * w.Growth * s.in.Horizon * fraction
 		if slot == 0 {
-			s.read[v] += sign * w.Read * s.in.Horizon * fraction
+			s.read[s.medium(v)] += sign * w.Read * s.in.Horizon * fraction
 		}
 	}
 	if cohort, ok := s.in.Cohorts[id]; ok {
@@ -371,6 +388,12 @@ func (s *placementImproveState) volumeScore(id int) placementScore {
 	// Squared utilization rewards balanced headroom; forecast deficit estimates
 	// bytes that would otherwise have to move again during the horizon.
 	return placementScore{Future: used*used/capacity + 4*math.Max(0, used+math.Max(0, s.growth[id])-.85*capacity)}
+}
+func (s *placementImproveState) medium(id int) int {
+	if s.in.Media == nil {
+		return id
+	}
+	return s.in.Media[id]
 }
 func (s *placementImproveState) trafficScore(id int) float64 {
 	read, write := math.Max(0, s.read[id]), math.Max(0, s.write[id])
@@ -397,6 +420,10 @@ func (s *placementImproveState) trial(edits []placementEdit, stop func() bool) b
 		}
 		s.stamps[id] = s.stamp
 		s.touched = append(s.touched, id)
+		if m := s.medium(id); s.stamps[m] != s.stamp {
+			s.stamps[m] = s.stamp
+			s.touched = append(s.touched, m)
+		}
 	}
 	addNode := func(id client.ID) {
 		for i := 0; i < nodeCount; i++ {

@@ -130,9 +130,9 @@ func (f *Filesystem) Stat(ctx context.Context, id ObjectID) (FSInfo, error) {
 	return info, err
 }
 func (f *Filesystem) mutate(ctx context.Context, id ObjectID, fn func(*fsNode) error) (FSInfo, error) {
-	return f.mutateWithIntent(ctx, id, fn, false, false)
+	return f.mutateWithIntent(ctx, id, fn, false)
 }
-func (f *Filesystem) mutateWithIntent(ctx context.Context, id ObjectID, fn func(*fsNode) error, forceIntent, directPayload bool) (FSInfo, error) {
+func (f *Filesystem) mutateWithIntent(ctx context.Context, id ObjectID, fn func(*fsNode) error, forceIntent bool) (FSInfo, error) {
 	if f.readOnly {
 		return FSInfo{}, syscall.EROFS
 	}
@@ -170,7 +170,7 @@ func (f *Filesystem) mutateWithIntent(ctx context.Context, id ObjectID, fn func(
 			}
 			return FSInfo{}, err
 		}
-		if directPayload && len(n.edits) != 0 {
+		if len(n.edits) != 0 {
 			metadata := n.edits[:0]
 			var payload []fsBlockWrite
 			for _, write := range n.edits {
@@ -433,7 +433,7 @@ func (f *Filesystem) WriteAt(ctx context.Context, id ObjectID, data []byte, offs
 	if offset < 0 {
 		return 0, syscall.EINVAL
 	}
-	_, err := f.mutateWithIntent(ctx, id, func(n *fsNode) error { return f.writeNode(ctx, n, data, uint64(offset)) }, false, true)
+	_, err := f.mutate(ctx, id, func(n *fsNode) error { return f.writeNode(ctx, n, data, uint64(offset)) })
 	if err != nil {
 		return 0, err
 	}
@@ -445,7 +445,7 @@ func (f *Filesystem) WriteAt(ctx context.Context, id ObjectID, data []byte, offs
 func (f *Filesystem) Append(ctx context.Context, id ObjectID, data []byte) (int, error) {
 	// APPEND is non-idempotent. A client-owned intent records its outcome so a
 	// lost CAS acknowledgement cannot make this call choose EOF a second time.
-	_, err := f.mutateWithIntent(ctx, id, func(n *fsNode) error { return f.writeNode(ctx, n, data, n.blob.length) }, true, false)
+	_, err := f.mutateWithIntent(ctx, id, func(n *fsNode) error { return f.writeNode(ctx, n, data, n.blob.length) }, true)
 	if err != nil {
 		return 0, err
 	}
