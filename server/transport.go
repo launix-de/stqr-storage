@@ -304,6 +304,9 @@ func (s *Server) serveWebSocket(w http.ResponseWriter, r *http.Request, p princi
 			return
 		}
 		m, memory, e := ws.readMemoryMessage(reader)
+		if e == nil {
+			s.netIn.Add(uint64(20 + len(m.Body)))
+		}
 		if errors.Is(e, errTransportMemory) {
 			if (m.Kind == client.Continuation || m.Opcode == 7) && memory != nil && memory.parentKnown {
 				ws.rejectUploadMemoryOrdered(memory.parent)
@@ -473,7 +476,11 @@ func (ws *wsSession) writeLoop() {
 		start := time.Now()
 		defer observe(start)
 		ws.conn.SetWriteDeadline(start.Add(10 * time.Second))
-		return ws.conn.WriteMessage(websocket.BinaryMessage, wire) == nil
+		ok := ws.conn.WriteMessage(websocket.BinaryMessage, wire) == nil
+		if ok {
+			ws.server.netOut.Add(uint64(len(wire)))
+		}
+		return ok
 	}
 	resyncReady := ws.subscriptionResync.ready()
 	var carried [][]byte

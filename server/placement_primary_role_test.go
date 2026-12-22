@@ -6,7 +6,6 @@ import (
 	"github.com/launix-de/stqr-storage/client"
 	"reflect"
 	"testing"
-	"time"
 )
 
 func TestPlacementPrimaryRoleCountGapRetainsCopiesAndSettles(t *testing.T) {
@@ -65,7 +64,7 @@ func improvedRole(image *placementImage, entry client.RangeEntry) (placementTarg
 		options = append(options, placementOption{Volume: i, Existing: true, Current: i == 0})
 	}
 	x := solvePlacement(demands, resources, options, nil)
-	improvePlacement(context.Background(), demands, resources, options, nil, &x, inputs, 100*time.Millisecond, 1)
+	improvePlacement(context.Background(), demands, resources, options, nil, &x, inputs, placementImproveBudget, 1)
 	var target placementTarget
 	for _, i := range x.Assignments[0] {
 		target.locations = append(target.locations, entry.Locations[i])

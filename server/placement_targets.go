@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"hash/fnv"
+	"math"
 	"slices"
 	"sort"
 	"time"
@@ -33,8 +34,12 @@ type placementTargetMap struct {
 	membership  uint64
 	targets     []placementTarget
 	pending     int
+	seconds     float64
+	partial     bool
+	refine      bool // metadata-only generation, identical authority on both children
 	improvement placementImproveResult
-	deferred    bool
+	optional    bool
+	direction   placementBalanceDirection
 }
 
 // Metadata identity, never a planner query clock, determines trial order.
@@ -159,53 +164,14 @@ func (r *rangeManager) planTargets(image *placementImage, group string, descript
 			}
 		}
 	}
-	var trigger *loadTrigger
-	if load, ok := r.loads.Load(group); ok && len(fresh) == 0 {
-		trigger = load.(*loadTrigger)
-	}
-	// One read-heavy range per sustained queue event. Optional copies never
-	// displace mandatory work, and must pass the same budget and node checks.
-	hottest := -1
-	var excess float64
-	if len(hints) == 0 && len(pressured) == 0 {
-		for start, width, index := 0, 0, 0; start < len(shapes); start, index = start+width, index+1 {
-			width = widths[index]
-			var reads, writes float64
-			hot, cool, extra, valid := false, false, true, true
-			for i := start; i < start+width; i++ {
-				x, row := shapes[i], current[i]
-				d := byBucket[x.bucket]
-				goal := quotaPolicy(d)
-				if row.PolicyVersion != goal.Version || d.DesiredPolicy != nil || row.Runtime != (client.ID{}) || goal.PlacementMode == "everywhere" || len(row.Locations) < x.copies || len(row.Locations) > x.copies+1 {
-					valid = false
-					break
-				}
-				extra = extra && hasReadCopy(row.Locations) && len(row.Locations) == x.copies+1
-				if trigger == nil {
-					continue
-				}
-				if trigger.bucket == x.bucket {
-					cool = trigger.reasons == loadQuiet
-					hot = !cool
-				}
-				key := rangeMetricKey{x.bucket, x.start, x.bits}
-				read, write := r.rangeWorkload(key)
-				if m, ok := remote[key]; ok {
-					read, write = m.read, m.write
-				}
-				reads += read
-				writes += write
-			}
-			if !valid {
-				continue
-			}
-			if extra && !cool {
-				for i := start; i < start+width; i++ {
-					shapes[i].copies++
-				}
-			} else if !extra && hot && reads-writes > excess {
-				hottest, excess = start, reads-writes
-			}
+	load := func(x placementShape) uint8 { return remote[rangeMetricKey{x.bucket, x.start, x.bits}].load }
+	// Only a quiet observation retires a healthy disposable snapshot.
+	// Retaining one does not turn it into a mandatory authority.
+	for i, x := range shapes {
+		if hasReadCopy(current[i].Locations) && len(current[i].Locations) == x.copies+1 &&
+			load(x) != loadQuiet &&
+			len(needs) == 0 && len(pressured) == 0 && byBucket[x.bucket].DesiredPolicy == nil {
+			shapes[i].copies++
 		}
 	}
 	resets := map[rangeMetricKey]client.ID{}
@@ -222,49 +188,41 @@ func (r *rangeManager) planTargets(image *placementImage, group string, descript
 		}
 		required[i] = byBucket[shape.bucket].CloneDetach || reset != (client.ID{}) || blocked || r.placementRequired(byBucket[shape.bucket], current[i], shape.copies, eligibleVolumes[shape.bucket], pressured)
 	}
-	if hottest >= 0 && !slices.Contains(required, true) {
-		offset := 0
-		for _, width := range widths {
-			if offset == hottest {
-				for j := offset; j < offset+width; j++ {
-					shapes[j].copies++
-					required[j] = true
-				}
-				break
-			}
-			offset += width
-		}
-	}
 	mixed := placementTargetSeed(group, result.membership, shapes, current, byBucket)
 	families := planCOWComponents(shapes, current, required, widths)
 	shapes, current, required = shapes[:len(families)], current[:len(families)], required[:len(families)]
 	anyRequired := slices.Contains(required, true)
 	optionalReady := false
-	if !anyRequired {
-		// Rest, missing telemetry and the proposal cadence gate before building
-		// the measurement/solver graph, not merely before its final optimizer.
+	// A wakeup is not an input. Inspect every measured hotspot, including
+	// those on peers that did not request this generation.
+	totals := map[client.ID]float64{}
+	readHot := make([]bool, len(shapes))
+	for _, x := range shapes {
+		totals[x.bucket] += remote[rangeMetricKey{x.bucket, x.start, x.bits}].read
+	}
+	for i, x := range shapes {
+		m := remote[rangeMetricKey{x.bucket, x.start, x.bits}]
+		_, _, ok := loadCandidates(m.load, x, current[i])
+		readHot[i] = ok && len(fresh) == 0 && !required[i] && len(families[i]) == 1 && byBucket[x.bucket].DesiredPolicy == nil && m.read > m.write && (x.bits == 0 || m.read-m.write > math.Ldexp(totals[x.bucket], -int(x.bits)))
+	}
+	if !anyRequired && !slices.Contains(readHot, true) {
 		_, _, _, known := r.placementBackgroundForecastKnown(destinations)
 		if !known {
-			r.resetOptionalObservation(group)
 			return result
 		}
-		optionalReady = r.proposeOptionalBalance(group, now, view.manifest.Membership.Epoch)
-		if !optionalReady {
-			return result
-		}
-		if trigger != nil && len(hints) == 0 && len(pressured) == 0 {
+		optionalReady = len(fresh) == 0
+		if len(fresh) == 0 {
 			for i, x := range shapes {
 				if len(families[i]) != 1 || len(eligible[x.bucket]) < 2 || byBucket[x.bucket].DesiredPolicy != nil {
 					continue
 				}
-				left, right, ok := writeCandidates(trigger, x, current[i])
-				if !ok {
+				left, right, ok := loadCandidates(load(x), x, current[i])
+				if !ok || load(x)&loadStorage == 0 || x.bits != 0 {
 					continue
 				}
-				a := placementShape{x.bucket, left.Start, left.PrefixBits, 1}
-				b := placementShape{x.bucket, right.Start, right.PrefixBits, 1}
+				a, b := placementShape{x.bucket, left.Start, left.PrefixBits, 1}, placementShape{x.bucket, right.Start, right.PrefixBits, 1}
 				if !r.canStripeWrites(a, b, image, remote) {
-					break
+					continue
 				}
 				shapes[i], current[i], families[i] = a, left, []placementShape{a}
 				shapes = append(shapes, b)
@@ -336,6 +294,13 @@ func (r *rangeManager) planTargets(image *placementImage, group string, descript
 	// A fresh COW link publishes the existing family map. Changing even
 	// the primary role would require a separate handoff before publication.
 	attaching := make([]bool, len(families))
+	rates := r.transferRates(now)
+	input.Bandwidth = make([]float64, len(destinations))
+	for i, d := range destinations {
+		speed := rates[d.volume.ID]
+		j := input.Media[i]
+		input.Bandwidth[j] = max(input.Bandwidth[j], (serviceRate(speed.read)+serviceRate(speed.write))/(2*initialRate))
+	}
 	input.PrimaryLoads = make(map[client.ID]float64)
 	for node, count := range image.primaries {
 		input.PrimaryLoads[node] = float64(count) * (1 << 20)
@@ -398,7 +363,7 @@ func (r *rangeManager) planTargets(image *placementImage, group string, descript
 				input.PrimaryLoads[row.Locations[0].Node] -= 1 << 20
 			}
 		}
-		input.Work[i] = placementWorkload{Members: len(families[i]), Physical: float64(movement), Read: read, Write: write, Growth: measurement.growth, Primary: source, Replicated: len(entry.Locations) > 1}
+		input.Work[i] = placementWorkload{Near: measurement.near, LocalRate: measurement.localRate, Members: len(families[i]), Physical: float64(movement), Read: read, Write: write, Growth: measurement.growth, Primary: source, Replicated: len(entry.Locations) > 1}
 		var headroom uint64
 		blocked := map[client.ID]bool{}
 		for _, member := range families[i] {
@@ -421,7 +386,12 @@ func (r *rangeManager) planTargets(image *placementImage, group string, descript
 			if soleSource != (volume.ID{}) && destination.node == source && destination.volume.ID == client.ID(soleSource) {
 				stays = true
 			}
-			for _, loc := range entry.Locations {
+			// A snapshot can stay a snapshot, but it is never a free primary.
+			locations := entry.Locations
+			if hasReadCopy(locations) && shape.copies <= len(locations)-1 {
+				locations = requiredLocations(locations)
+			}
+			for _, loc := range locations {
 				if loc.Node == destination.node && loc.Volume == destination.volume.ID {
 					stays = true
 					break
@@ -430,7 +400,7 @@ func (r *rangeManager) planTargets(image *placementImage, group string, descript
 			if blocked[destination.volume.ID] {
 				continue
 			}
-			if (attaching[i] || valid && !measured) && !stays {
+			if !stays && (attaching[i] || valid && (!measured || hasReadCopy(entry.Locations))) {
 				continue
 			}
 			// The shared index reserve is admission headroom, not copied bytes.
@@ -458,7 +428,7 @@ func (r *rangeManager) planTargets(image *placementImage, group string, descript
 				}
 			}
 			capacity[destination.node] = addCapacity(capacity[destination.node], destination.capacity)
-			options = append(options, placementOption{Range: i, Volume: id, Shortfall: pressured[destination.volume.ID], Allocate: allocate, Move: move, Quota: charge, Existing: existing, Current: stays && (shape.copies >= len(entry.Locations) || source == destination.node)})
+			options = append(options, placementOption{Local: measurement.near == destination.node, Range: i, Volume: id, Shortfall: pressured[destination.volume.ID], Allocate: allocate, Move: move, Quota: charge, Existing: existing, Current: stays && (shape.copies >= len(entry.Locations) || source == destination.node)})
 			held := uint64(0)
 			if existing {
 				held = movement
@@ -507,9 +477,7 @@ func (r *rangeManager) planTargets(image *placementImage, group string, descript
 	}
 	var known bool
 	input.BackgroundRead, input.BackgroundWrite, input.BackgroundGrowth, known = r.placementBackgroundForecastKnown(destinations)
-	if !known || anyRequired {
-		r.resetOptionalObservation(group)
-	}
+
 	// Required work may be ranked only within the solver's exact copy budget.
 	// Optional optimization waits until mandatory repair has completed.
 	if anyRequired {
@@ -526,84 +494,209 @@ func (r *rangeManager) planTargets(image *placementImage, group string, descript
 			input.Movable[i] = !attaching[i] && (required[i] || !placementTargetSatisfied(target, current[i]))
 		}
 		if known {
-			budget := placementImproveBudget
-			if s.ioPriority.users.Load() > 0 {
-				budget = 5 * time.Millisecond
-			}
-			result.improvement = improvePlacement(s.ctx, demands, resources, options, budgets, &solution, input, budget, mixed)
+			result.improvement = improvePlacement(s.ctx, demands, resources, options, budgets, &solution, input, placementImproveBudget, mixed)
 		}
 	}
 	// Keep a complete valid solver seed. Rejecting a soft candidate must restore
 	// the WHOLE assignment, not mix rows from two different reservation solutions.
 	var seedAssignments [][]int
 	if optionalReady && known {
-		seedAssignments = copyPlacementAssignments(solution.Assignments)
-		budget := placementImproveBudget
-		if s.ioPriority.users.Load() > 0 {
-			budget = 5 * time.Millisecond
+		input.Movable = make([]bool, len(shapes))
+		for i, row := range current {
+			input.Movable[i] = !hasReadCopy(row.Locations)
 		}
-		result.improvement = improvePlacement(s.ctx, demands, resources, options, budgets, &solution, input, budget, mixed)
-		direction := placementBalanceChange(seedAssignments, solution.Assignments, options, destinations)
-		if !r.acceptOptionalBalance(group, now, direction, result.improvement, input.Weights) {
-			solution.Assignments = seedAssignments
-			result.deferred = result.improvement.Accepted > 0
+		seedAssignments = copyPlacementAssignments(solution.Assignments)
+		result.improvement = improvePlacement(s.ctx, demands, resources, options, budgets, &solution, input, placementImproveBudget, mixed)
+		result.optional = true
+		result.direction = placementBalanceChange(seedAssignments, solution.Assignments, options, destinations)
+	}
+	if s.ctx.Err() != nil {
+		return nil
+	}
+	// Charge all hard assignments first. Optional copies can spend only
+	// remaining shared headroom and the bucket's remaining physical quota.
+	readJobs := map[int]placementJob{}
+	if slices.Contains(readHot, true) {
+		for _, ids := range solution.Assignments {
+			for _, id := range ids {
+				o := options[id]
+				bucket := shapes[o.Range].bucket
+				resources[o.Volume].Free = subtractCapacity(resources[o.Volume].Free, o.Allocate)
+				if n, ok := budgets[bucket]; ok {
+					budgets[bucket] = subtractCapacity(n, o.Quota)
+				}
+			}
+		}
+		choices := map[int]int{}
+		for id, o := range options {
+			i := o.Range
+			if !readHot[i] || len(solution.Assignments[i]) != 1 || !options[solution.Assignments[i][0]].Current {
+				continue
+			}
+			x, row := shapes[i], current[i]
+			from := row.Locations[0]
+			to := destinations[o.Volume]
+			if from.Node == to.node || pressured[to.volume.ID] > 0 {
+				continue
+			}
+			res := resources[o.Volume]
+			if n, ok := budgets[x.bucket]; ok {
+				res.Free = min(res.Free, n)
+			}
+			seconds := rates[from.Volume].seconds(o.Move, rates[to.volume.ID], true)
+			gain, split := readBenefit(x, row, remote, res, o.Move, seconds)
+			j := placementJob{index: i, seconds: seconds, benefit: gain, split: split}
+			if best, ok := readJobs[i]; gain > 0 && (!ok || j.density() > best.density()) {
+				readJobs[i] = j
+				choices[i] = id
+			}
+		}
+		for i := range shapes {
+			if id, ok := choices[i]; ok {
+				solution.Assignments[i] = append(solution.Assignments[i], id)
+			}
 		}
 	}
 	result.pending = len(solution.Pending)
-	for _, mandatory := range []bool{true, false} {
-		for _, i := range solution.Order {
-			if required[i] != mandatory {
+	jobs := make([]placementJob, 0, len(solution.Order))
+	for _, i := range solution.Order {
+		shape, row := shapes[i], current[i]
+		ids := solution.Assignments[i]
+		if len(ids) == 0 {
+			continue
+		}
+		if old, ok := image.lookup(shape.bucket, shape.start); ok && old.PrefixBits < shape.bits {
+			if len(ids) == 1 && !options[ids[0]].Current {
+				return result.split(shape, old, byBucket[shape.bucket])
+			}
+			continue
+		}
+		if j, ok := readJobs[i]; ok {
+			jobs = append(jobs, j)
+			continue
+		}
+		job := placementJob{index: i}
+		if len(row.Locations) > 0 {
+			from := row.Locations[0]
+			blocked := false
+			var stalled uint64
+			for _, member := range families[i] {
+				k := rangeMetricKey{member.bucket, member.start, member.bits}
+				old, _ := image.lookup(member.bucket, member.start)
+				d := byBucket[member.bucket]
+				job.mandatory = job.mandatory || d.CloneDetach || resets[k] != (client.ID{}) || r.placementRequired(d, old, shape.copies, eligibleVolumes[member.bucket], nil)
+				for _, h := range needs[k] {
+					blocked = blocked || h.records > 1 && h.needed > 0
+					stalled = addCapacity(stalled, h.needed)
+				}
+			}
+			job.benefit += float64(stalled)
+			var moved uint64
+			for _, id := range ids {
+				opt := options[id]
+				to := destinations[opt.Volume]
+				moved = addCapacity(moved, opt.Move)
+				job.seconds += rates[from.Volume].seconds(opt.Move, rates[to.volume.ID], from.Node != to.node)
+			}
+			if job.mandatory {
+				job.benefit += float64(moved)
+			}
+			if i < len(result.improvement.gains) {
+				job.benefit += result.improvement.gains[i]
+			}
+			goal := pressured[from.Volume]
+			job.benefit += float64(min(goal, moved))
+			isolate := blocked && (shape.bits == 0 || demands[i].Bytes > minimumSplitBytes)
+			bulk := goal > 0 && demands[i].Bytes/2 >= goal && demands[i].Bytes > minimumSplitBytes
+			job.split = !job.mandatory && (isolate || bulk) && len(fresh) == 0 && len(eligible[shape.bucket]) > 1 && eligibleVolumes[shape.bucket][from.Volume] && moved > 0
+			if !job.mandatory && !required[i] && len(fresh) == 0 && len(ids) == len(row.Locations) && resources[options[ids[0]].Volume].Node == from.Node && !slices.ContainsFunc(ids, func(id int) bool { return !options[id].Current }) {
 				continue
 			}
-			shape := shapes[i]
-			target := placementTarget{shape: shape, description: byBucket[shape.bucket]}
-			for _, option := range solution.Assignments[i] {
-				destination := destinations[options[option].Volume]
-				target.locations = append(target.locations, client.Location{Node: destination.node, Volume: destination.volume.ID, Class: destination.volume.Class, Role: 1})
+		}
+		jobs = append(jobs, job)
+	}
+	for _, job := range result.pack(jobs) {
+		i := job.index
+		shape := shapes[i]
+		if job.split {
+			if shape.bits >= 256 || current[i].Locations[0].Volume == (client.ID{}) {
+				result.pending++
+				return result
 			}
-			if len(target.locations) != 0 {
-				target.locations[0].Role = 0
-				minimum := 0
-				for _, member := range families[i] {
-					minimum = max(minimum, requiredReplicas(quotaPolicy(byBucket[member.bucket]), view.manifest.Membership, policies))
+			result.refine = true
+			for _, member := range families[i] {
+				old, ok := image.lookup(member.bucket, member.start)
+				if !ok || old.PrefixBits != member.bits {
+					return nil
 				}
-				if len(target.locations) > minimum {
-					// Keep every mandatory copy in place on an optional addition.
-					for slot, old := range requiredLocations(current[i].Locations) {
-						if slot >= minimum {
+				member.bits++
+				member.copies = len(old.Locations)
+				result.targets = append(result.targets, placementTarget{shape: member, locations: old.Locations, description: byBucket[member.bucket], runtime: old.Runtime})
+			}
+			continue
+		}
+		if _, ok := readJobs[i]; ok {
+			o := options[solution.Assignments[i][1]]
+			res := &resources[o.Volume]
+			if res.Free < o.Allocate {
+				continue
+			}
+			if n, limited := budgets[shape.bucket]; limited {
+				if n < o.Allocate {
+					continue
+				}
+				budgets[shape.bucket] = n - o.Allocate
+			}
+			res.Free -= o.Allocate
+			families[i][0].copies++
+		}
+		target := placementTarget{shape: shape, description: byBucket[shape.bucket]}
+		for _, option := range solution.Assignments[i] {
+			destination := destinations[options[option].Volume]
+			target.locations = append(target.locations, client.Location{Node: destination.node, Volume: destination.volume.ID, Class: destination.volume.Class, Role: 1})
+		}
+		if len(target.locations) != 0 {
+			target.locations[0].Role = 0
+			minimum := 0
+			for _, member := range families[i] {
+				minimum = max(minimum, requiredReplicas(quotaPolicy(byBucket[member.bucket]), view.manifest.Membership, policies))
+			}
+			if len(target.locations) > minimum {
+				// Keep every mandatory copy in place on an optional addition.
+				for slot, old := range requiredLocations(current[i].Locations) {
+					if slot >= minimum {
+						break
+					}
+					for j, loc := range target.locations {
+						if loc.Node == old.Node && loc.Volume == old.Volume {
+							target.locations[slot], target.locations[j] = target.locations[j], target.locations[slot]
 							break
 						}
-						for j, loc := range target.locations {
-							if loc.Node == old.Node && loc.Volume == old.Volume {
-								target.locations[slot], target.locations[j] = target.locations[j], target.locations[slot]
-								break
-							}
-						}
-					}
-					for j := range target.locations {
-						target.locations[j].Role = uint8(min(j, 1))
-					}
-					target.locations[len(target.locations)-1].Flags |= readCopy
-				}
-			}
-			for _, member := range families[i] {
-				target.shape, target.description = member, byBucket[member.bucket]
-				if len(target.locations) > 0 && target.locations[0].Class == uint8(volume.RAM) {
-					old, known := image.lookup(member.bucket, member.start)
-					if known {
-						target.runtime = old.Runtime
-						if era := resets[rangeMetricKey{member.bucket, member.start, member.bits}]; era != (client.ID{}) {
-							if !placementTargetSatisfied(target, old) {
-								return nil
-							}
-							target.runtime = era
-						}
-					} else {
-						target.runtime = ramIdentity(destinations[options[solution.Assignments[i][0]].Volume].boot, member.bucket)
 					}
 				}
-				result.targets = append(result.targets, target)
+				for j := range target.locations {
+					target.locations[j].Role = uint8(min(j, 1))
+				}
+				target.locations[len(target.locations)-1].Flags |= readCopy
 			}
+		}
+		for _, member := range families[i] {
+			target.shape, target.description = member, byBucket[member.bucket]
+			if len(target.locations) > 0 && target.locations[0].Class == uint8(volume.RAM) {
+				old, known := image.lookup(member.bucket, member.start)
+				if known {
+					target.runtime = old.Runtime
+					if era := resets[rangeMetricKey{member.bucket, member.start, member.bits}]; era != (client.ID{}) {
+						if !placementTargetSatisfied(target, old) {
+							return nil
+						}
+						target.runtime = era
+					}
+				} else {
+					target.runtime = ramIdentity(destinations[options[solution.Assignments[i][0]].Volume].boot, member.bucket)
+				}
+			}
+			result.targets = append(result.targets, target)
 		}
 	}
 	return result

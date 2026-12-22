@@ -76,6 +76,7 @@ type statisticsIOCounters struct {
 	logicalOnly bool
 	// Only volume rows need configured placement forecasts. Dashboard traffic
 	// always keeps its independent, explicitly labelled seven-day mean.
+	peak      [2]float64
 	placement *[2]statisticsCounter
 }
 
@@ -101,6 +102,9 @@ func (c *statisticsIOCounters) observePlacement(now time.Time, io client.IOStats
 	}
 	for i, total := range [2]uint64{io.PhysicalReadBytes, io.PhysicalWriteBytes} {
 		c.placement[i].observe(now, total, true, halfLife)
+		if sample := c.placement[i].rate(); sample != nil {
+			c.peak[i] = max(c.peak[i], sample.Last)
+		}
 	}
 }
 func (c *statisticsIOCounters) rates() dashboardIORates {
@@ -123,7 +127,7 @@ type statisticsBook struct {
 	received   time.Time
 
 	peers                   map[client.ID]*statisticsBook
-	io, userIO              statisticsIOCounters
+	io, userIO, link        statisticsIOCounters
 	volumes, buckets, users map[string]*statisticsIOCounters
 	volumeGrowth            map[string]*statisticsCounter
 	allocations             map[statisticsAllocationKey]*statisticsCounter
@@ -182,6 +186,7 @@ func (b *statisticsBook) observeSnapshot(snap client.StatsSnapshot, readUsers fu
 		// Reset in place under the book lock, never copy its mutex.
 		b.node, b.boot, b.observed = snap.Node, snap.BootID, time.Time{}
 		b.sequence = 0
+		b.link = statisticsIOCounters{}
 		b.io, b.userIO = statisticsIOCounters{}, statisticsIOCounters{}
 		b.volumes, b.buckets, b.users = nil, nil, nil
 		b.volumeGrowth, b.allocations = nil, nil
@@ -193,6 +198,7 @@ func (b *statisticsBook) observeSnapshot(snap client.StatsSnapshot, readUsers fu
 	b.sequence = snap.Sequence
 	users := readUsers()
 	b.io.observe(now, snap.IO)
+	b.link.observePlacement(now, client.IOStats{PhysicalReadBytes: snap.NetReadBytes, PhysicalWriteBytes: snap.NetWriteBytes}, halfLife)
 	volumes := make(map[string]client.IOStats, len(snap.Volumes))
 	growth := make(map[string]uint64, len(snap.Volumes))
 	for _, v := range snap.Volumes {

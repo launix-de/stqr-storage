@@ -49,7 +49,21 @@ func (s *Server) logicalUsageScope(d BucketDescription, p *placementImage, graph
 		for _, e := range p.bucketEntries(client.ID(mustBucketID(d.ID))) {
 			for _, l := range e.Locations {
 				if l.Role == 0 && l.Node == node {
-					owned = append(owned, primary{e.Start, e.PrefixBits, e.State, e.Runtime, l.Volume})
+					// A boundary-only generation does not change logical usage.
+					// Canonicalize complete sibling pairs, never bridge a foreign gap.
+					part := primary{e.Start, e.PrefixBits, e.State, e.Runtime, l.Volume}
+					for len(owned) > 0 && part.Prefix > 0 {
+						bit := part.Prefix - 1
+						left := part
+						left.Start[bit/8] &^= 1 << (7 - bit%8)
+						if left.Start == part.Start || left != owned[len(owned)-1] {
+							break
+						}
+						owned = owned[:len(owned)-1]
+						part = left
+						part.Prefix--
+					}
+					owned = append(owned, part)
 					break
 				}
 			}
