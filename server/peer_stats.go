@@ -254,11 +254,14 @@ func (s *Server) observePeer(p *peerConnection, observation *peerObservation) {
 			topology.ready, topology.state, topology.volumes, topology.drains = true, frame.NodeState, len(frame.Volumes), drains
 			s.controller.notify()
 			s.scopes.requestRebuild()
-		} else if a := s.control.ledger.activity.Load(); a != nil && a.Busy && a.Coordinator == s.control.ledger.node {
+		} else if s.control != nil {
 			// A local requester may still need the release proofs after a
-			// restart or lost reply. A live peer can retry the same decision
-			// without waiting for another topology change or starting a rebuild.
-			s.controller.notify()
+			// restart or lost reply. Resume on a live peer update without
+			// waiting for another topology change or starting a rebuild.
+			l := s.control.ledger
+			if a := l.activity.Load(); a != nil && a.Busy && a.Coordinator == l.node {
+				s.controller.notify()
+			}
 		}
 		s.broadcastStats(owned.Snapshot)
 		pin()
