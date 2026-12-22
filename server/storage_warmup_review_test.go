@@ -158,27 +158,32 @@ func TestStorageWarmupProductionOrdinaryCOWClientAndRoleBoundaries(t *testing.T)
 	if _, status := warmHTTP(t, hc, url, "cold-reader", password, client.NodeHelloMessage, nil); status != 403 {
 		t.Fatal("ordinary user acquired cluster-peer role", status)
 	}
-	dialctx, dialcancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer dialcancel()
-	if c, err := client.Dial(dialctx, url, "cold-denied", password, client.BucketID(bucket), "fs"); !errors.Is(err, client.ErrUnauthorized) {
+	dial := func(user string, id client.BucketID) (*client.Client, error) {
+		attempt, stop := context.WithTimeout(ctx, 3*time.Second)
+		defer stop()
+		return client.Dial(attempt, url, user, password, id, "fs")
+	}
+	if c, err := dial("cold-denied", client.BucketID(bucket)); !errors.Is(err, client.ErrUnauthorized) {
 		if c != nil {
 			c.Close()
 		}
 		t.Fatal("bucket without grant admitted", err)
 	}
-	if c, err := client.Dial(dialctx, url, "cold-reader", password, client.BucketID(lower), "fs"); !errors.Is(err, client.ErrUnauthorized) {
+	if c, err := dial("cold-reader", client.BucketID(lower)); !errors.Is(err, client.ErrUnauthorized) {
 		if c != nil {
 			c.Close()
 		}
 		t.Fatal("copy-only user acquired lower bucket grant", err)
 	}
 	beforeWrites, beforeSyncs := dataWrites.Load(), dataSyncs.Load()
-	reader, err := client.Dial(dialctx, url, "cold-reader", password, client.BucketID(bucket), "fs")
+	reader, err := dial("cold-reader", client.BucketID(bucket))
 	if err != nil {
 		t.Fatal("ordinary granted reader could not connect", err)
 	}
 	defer reader.Close()
-	permissions, err := reader.BucketAccess(dialctx)
+	accessCtx, stopAccess := context.WithTimeout(ctx, 3*time.Second)
+	permissions, err := reader.BucketAccess(accessCtx)
+	stopAccess()
 	if err != nil || permissions != client.BucketPermissionRead {
 		t.Fatal("cold effective permission discovery", permissions, err)
 	}

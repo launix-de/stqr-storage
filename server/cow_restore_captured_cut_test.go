@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"sync"
 	"testing"
 	"time"
@@ -31,6 +32,25 @@ func restoreCutContext(t *testing.T, s *Server, b *Bucket, info volume.Info) con
 	return context.WithValue(ctx, cowRestoreKey{}, cowRestore{info: info, source: source, proof: proof})
 }
 
+// Observe the checkpoint returned by the native attempt before the normal
+// mutation loop consumes it. Preserve its pre-publication stripe retries.
+func restoreCutAttempt(ctx context.Context, b *Bucket, id volume.ObjectID, length uint64, src io.ReadSeeker) error {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	var required objectAdmissionRetry
+	ctx = context.WithValue(ctx, objectAdmissionRetryKey{}, &required)
+	opt := volume.Options{RequestID: volume.ID(client.NewRequestID())}
+	for {
+		_, err := b.mutateAttempt(ctx, principal{cowInternal: true}, id, cowRestoreOpcode, 0, length, src, nil, opt)
+		if !required.include(err) || ctx.Err() != nil {
+			return err
+		}
+		if _, err := src.Seek(0, io.SeekStart); err != nil {
+			return err
+		}
+	}
+}
+
 // A real accepted write is deliberately placed after every preflush. The old
 // restore path can never reach publication in this valid interleaving, even
 // though each individual physical fence finishes immediately.
@@ -49,7 +69,7 @@ func TestSmallCowRestoreDoesNotChaseNewAcceptedTail(t *testing.T) {
 	source := bytes.NewReader(nil)
 	var published *publishedCheckpoint
 	for turn := 0; turn < 4; turn++ {
-		_, err := b.mutateAttempt(ctx, principal{cowInternal: true}, id, cowRestoreOpcode, 0, 0, source, nil, volume.Options{RequestID: volume.ID(client.NewRequestID())})
+		err := restoreCutAttempt(ctx, b, id, 0, source)
 		if errors.As(err, &published) {
 			break
 		}
@@ -183,7 +203,7 @@ func TestCowRestoreBufferedCutUsesEncodedLengthAndPreservesSparseBytes(t *testin
 	}
 	ctx := restoreCutContext(t, s, b, info)
 	id := volume.ObjectID{91}
-	_, err = b.mutateAttempt(ctx, principal{cowInternal: true}, id, cowRestoreOpcode, 0, uint64(stream.length), stream, nil, volume.Options{RequestID: volume.ID(client.NewRequestID())})
+	err = restoreCutAttempt(ctx, b, id, uint64(stream.length), stream)
 	var published *publishedCheckpoint
 	if !errors.As(err, &published) {
 		t.Fatalf("small encoded sparse stream did not use captured cut: %T %v", err, err)
@@ -223,7 +243,7 @@ func TestCowRestoreBufferedCutUsesEncodedLengthAndPreservesSparseBytes(t *testin
 	largeInfo := volume.Info{Length: 1<<20 + 1}
 	large := bytes.NewReader(make([]byte, 1<<20+17))
 	ctx = restoreCutContext(t, s, b, largeInfo)
-	_, err = b.mutateAttempt(ctx, principal{cowInternal: true}, volume.ObjectID{93}, cowRestoreOpcode, 0, uint64(large.Len()), large, nil, volume.Options{RequestID: volume.ID(client.NewRequestID())})
+	err = restoreCutAttempt(ctx, b, volume.ObjectID{93}, uint64(large.Len()), large)
 	var preflush *acceptedCheckpoint
 	if !errors.As(err, &preflush) || large.Len() != 1<<20+17 {
 		t.Fatalf("large encoded restore eligibility expanded or source consumed: %T %v", err, err)
