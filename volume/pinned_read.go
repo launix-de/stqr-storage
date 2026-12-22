@@ -14,6 +14,7 @@ import (
 // acquisition cut. Borrowed bytes remain valid until Close. Close joins active
 // calls and releases ownership exactly once; it never requests durability.
 type PinnedRead struct {
+	foreground     bool
 	metadataCredit *memorybudget.Credit
 
 	key Key
@@ -31,8 +32,9 @@ type PinnedRead struct {
 	closed         bool
 }
 type readPins struct {
-	objects map[Key]map[uint64]*atomic.Bool
-	keys    map[uint64]Key
+	foreground atomic.Int64
+	objects    map[Key]map[uint64]*atomic.Bool
+	keys       map[uint64]Key
 
 	mu      sync.Mutex
 	next    uint64
@@ -329,6 +331,32 @@ func (v *Volume) pinPayloadResolver(object *object, offset, length uint64) (*Vol
 
 func (p *PinnedRead) Info() Info     { p.mu.Lock(); defer p.mu.Unlock(); return p.info }
 func (p *PinnedRead) Length() uint64 { p.mu.Lock(); defer p.mu.Unlock(); return p.length }
+
+// ForegroundDemand counts local client reads and metadata waiters. Recovery
+// pins and retained reservations do not compete with themselves.
+func (v *Volume) ForegroundDemand() int64 {
+	if v.readPins == nil {
+		return 0
+	}
+	return v.readPins.foreground.Load()
+}
+
+// BeginForegroundWait returns the release for one local metadata wait.
+func (v *Volume) BeginForegroundWait() func() {
+	v.readPins.foreground.Add(1)
+	return func() { v.readPins.foreground.Add(-1) }
+}
+
+// MarkForeground ties demand to this pin until Close, even on a failed read.
+func (p *PinnedRead) MarkForeground() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.closed && !p.foreground {
+		p.registry.foreground.Add(1)
+		p.foreground = true
+	}
+}
+
 func (p *PinnedRead) Close() error {
 	if p == nil {
 		return nil
@@ -337,6 +365,9 @@ func (p *PinnedRead) Close() error {
 	defer p.mu.Unlock()
 	if !p.closed {
 		p.closed = true
+		if p.foreground {
+			p.registry.foreground.Add(-1)
+		}
 		p.valid.Store(false)
 		p.registry.release(p.token)
 		p.view = ReadView{}

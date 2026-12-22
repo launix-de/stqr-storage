@@ -114,6 +114,7 @@ func (b *Bucket) pinRead(ctx context.Context, p principal, id volume.ObjectID, o
 	}
 	read := &bucketReadPin{info: info, length: length, reader: io.NewSectionReader(snapshot.Data, int64(offset), int64(length)), release: snapshot.close}
 	if mapped, ok := snapshot.Data.(*volume.PinnedRead); ok {
+		mapped.MarkForeground()
 		read.mapped = mapped
 		read.mappedOffset = offset
 	}
@@ -162,6 +163,7 @@ func (b *Bucket) pinLocalRead(ctx context.Context, p principal, id volume.Object
 			if e != nil {
 				return nil, description, prior, e
 			}
+			pin.MarkForeground()
 			touchConnectionVolume(ctx, v, pin.Generation())
 			return pin, description, pin.Info(), nil
 		}()

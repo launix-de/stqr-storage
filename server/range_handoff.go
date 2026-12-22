@@ -76,22 +76,39 @@ func (r *rangeManager) sendRecord(ctx context.Context, p rangePlan, v *volume.Vo
 
 func (r *rangeManager) sendPinnedRecord(ctx context.Context, p rangePlan, v *volume.Volume, key volume.Key, info volume.Info, pin *volume.PinnedRead) error {
 	transfer := client.NewRequestID()
-	call := func(op uint16, fill func(*client.Encoder)) error {
+	// One ordered sender. Blob copies the data before the next disk read.
+	// Always join the last RPC, including on read failure and cancellation.
+	done := make(chan error, 1)
+	send := func(op uint16, fill func(*client.Encoder)) {
 		e := rangeMessage(op, p.id())
 		e.ID(transfer)
 		fill(&e)
-		_, err := r.call(ctx, p.Target, op, e.B)
+		go func() { _, err := r.call(ctx, p.Target, op, e.B); done <- err }()
+	}
+	send(peerRangeObject, func(e *client.Encoder) { encodeRangeInfo(e, key, info) })
+	readErr := r.server.walkRangePin(ctx, v, pin, func(at uint64, data []byte) error {
+		if err := <-done; err != nil {
+			done <- err // keep the terminal result for the join below
+			return err
+		}
+		send(peerRangeChunk, func(e *client.Encoder) { e.U64(at); e.Blob(data) })
+		return nil
+	})
+	if err := <-done; err != nil {
 		return err
 	}
-	if err := call(peerRangeObject, func(e *client.Encoder) { encodeRangeInfo(e, key, info) }); err != nil {
+	if readErr != nil {
+		return readErr
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := r.server.walkRangePin(ctx, v, pin, func(at uint64, data []byte) error {
-		return call(peerRangeChunk, func(e *client.Encoder) { e.U64(at); e.Blob(data) })
-	}); err != nil {
-		return err
-	}
-	return call(peerRangeObjectEnd, func(e *client.Encoder) { e.ID(client.ID(key.Bucket)); e.B = append(e.B, key.Object[:]...) })
+	e := rangeMessage(peerRangeObjectEnd, p.id())
+	e.ID(transfer)
+	e.ID(client.ID(key.Bucket))
+	e.B = append(e.B, key.Object[:]...)
+	_, err := r.call(ctx, p.Target, peerRangeObjectEnd, e.B)
+	return err
 }
 
 func (r *rangeManager) receiveKeyHandoff(m client.Message, actor client.ID, force *controlClaim) ([]byte, error) {
@@ -307,10 +324,14 @@ func (r *rangeManager) guardMutationHandoff(bucket volume.ID, id volume.ObjectID
 // Caller holds r.mu. Only unvisited keys need priority slots.
 func (r *rangeManager) prioritize(t *rangeTxn, id volume.ObjectID) *rangeSnapshotWait {
 	if t.priority == nil {
-		t.priority = make(map[volume.ObjectID]struct{})
+		t.priority = make(map[volume.ObjectID]uint64)
 	}
-	if len(t.priority) < 256 {
-		t.priority[id] = struct{}{}
+	// Keep a bounded backlog beyond the 256 entries allowed on the wire.
+	// Overflow callers still wait for progress and retry through the usual path.
+	if _, ok := t.priority[id]; !ok && len(t.priority) < 1024 {
+		r.nextTicket++
+		t.priority[id] = r.nextTicket
+		t.pendingKeys = append(t.pendingKeys, id)
 	}
 	if t.changed == nil {
 		t.changed = make(chan struct{})
@@ -578,6 +599,39 @@ func (g *cowTopologySnapshot) creditPage(ms []handoffMember, cut, prior *keyCut)
 	return nil
 }
 
+// FIFO across COW siblings. Leave room for ordered progress on every page.
+// Called under r.mu. Keys already covered by a sibling consume no extra slot.
+func takePriority(ms []handoffMember, cut *keyCut) []volume.ObjectID {
+	var keys []volume.ObjectID
+	for len(keys) < 4 && len(cut.Ahead) < 256 {
+		var first *rangeTxn
+		var ticket uint64
+		for _, m := range ms {
+			t := m.rangeTxn
+			for len(t.pendingKeys) > 0 {
+				k := t.pendingKeys[0]
+				if !cut.owns(k) {
+					if first == nil || t.priority[k] < ticket {
+						first, ticket = t, t.priority[k]
+					}
+					break
+				}
+				delete(t.priority, k)
+				t.pendingKeys = t.pendingKeys[1:]
+			}
+		}
+		if first == nil {
+			break
+		}
+		k := first.pendingKeys[0]
+		first.pendingKeys = first.pendingKeys[1:]
+		delete(first.priority, k)
+		keys = append(keys, k)
+		cut.Ahead = append(cut.Ahead, k)
+	}
+	return keys
+}
+
 func (r *rangeManager) streamPages(ctx context.Context, ms []handoffMember, g *cowTopologySnapshot, prior *keyCut, incremental bool) error {
 	p := ms[0].plan
 	var after *volume.ObjectID
@@ -608,18 +662,29 @@ func (r *rangeManager) streamPages(ctx context.Context, ms []handoffMember, g *c
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		pageSize := 32
+		if incremental && (prior == nil || len(prior.Ahead) < 256) {
+			r.mu.Lock()
+			for _, m := range ms {
+				if len(m.pendingKeys) > 0 {
+					pageSize = 2
+					break
+				}
+			}
+			r.mu.Unlock()
+		}
 		last := p.lastKey()
 		allowDelete := false
 		for i := range ms {
 			m := &ms[i]
 			allowDelete = r.closeDeleteWindow(m.rangeTxn)
-			rows, err := m.plan.inventoryPage(m.store, after)
+			rows, err := m.plan.inventoryPage(m.store, after, pageSize)
 			if err != nil {
 				return err
 			}
 			m.rows = rows
-			if len(rows) == 32 && bytes.Compare(rows[31].Key.Object[:], last[:]) < 0 {
-				last = rows[31].Key.Object
+			if len(rows) == pageSize && bytes.Compare(rows[pageSize-1].Key.Object[:], last[:]) < 0 {
+				last = rows[pageSize-1].Key.Object
 			}
 		}
 		for i := range ms {
@@ -663,19 +728,8 @@ func (r *rangeManager) streamPages(ctx context.Context, ms []handoffMember, g *c
 					}
 				}
 			}
-			var priority []volume.ObjectID
 			r.mu.Lock()
-			for _, m := range ms {
-				for k := range m.priority {
-					if !cut.owns(k) && len(cut.Ahead) < 256 {
-						priority = append(priority, k)
-						cut.Ahead = append(cut.Ahead, k)
-					}
-					if cut.owns(k) {
-						delete(m.priority, k)
-					}
-				}
-			}
+			priority := takePriority(ms, cut)
 			r.mu.Unlock()
 			for i := range ms {
 				m := &ms[i]

@@ -134,11 +134,11 @@ func appendAccountingChange(out []volume.AccountingOwnershipChange, c volume.Acc
 	return out
 }
 
-func (p rangePlan) inventoryPage(store *volume.Volume, after *volume.ObjectID) ([]volume.ObjectRecord, error) {
+func (p rangePlan) inventoryPage(store *volume.Volume, after *volume.ObjectID, limit int) ([]volume.ObjectRecord, error) {
 	h, err := store.Open(false)
 	if err != nil {
 		return nil, err
 	}
 	defer h.Close()
-	return p.scanObjects(h, after, 32)
+	return p.scanObjects(h, after, limit)
 }
