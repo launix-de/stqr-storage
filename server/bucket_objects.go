@@ -1051,12 +1051,14 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 		preparedStore = v
 		header := replicaHeader{Volume: v.Identity().VolumeID, Request: record.Request, Binding: record.Binding, Opcode: replicaOpcode(opcode), Offset: offset, Length: length, Expected: expected, Options: opt, Snapshot: snapshotInfo}
 
+		var transferPin *volume.PinnedRead
 		if (opcode == 0x0104 || opcode == 0x0108) && record.State == volume.ReplicaPrepared {
 			pin, pinErr := v.PinReplicaRead(key, opt.RequestID, publicationGuard)
 			if pinErr != nil {
 				return result, pinErr
 			}
 			defer pin.Close()
+			transferPin = pin
 			metadata, ok := s.reserveOperationMemory(ctx, pin.ExtentCount()*128+1024)
 			if !ok {
 				return result, client.ErrWouldBlock
@@ -1107,7 +1109,11 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 		// overtaking this one. Its private payload is pinned by the source owner.
 		// Waiting for peer ACKs needs neither object/request guards nor opMu.
 		if record.State == volume.ReplicaPrepared {
-			if e = s.replicas.preparePeers(ctx, replicatedEntry, header, src.(io.ReadSeeker)); e != nil {
+			e = s.replicas.preparePeers(ctx, replicatedEntry, header, src.(io.ReadSeeker))
+			// The stream is exhausted. A retained slice of the old allocation
+			// could otherwise make our own in-place publication wait on this pin.
+			transferPin.Close()
+			if e != nil {
 				if status := statusOf(e); status == 507 || status == 412 || status == 409 {
 					return result, s.replicas.abortPrepared(ctx, v, replicatedEntry, record, uint16(status))
 				}
