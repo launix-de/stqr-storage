@@ -403,7 +403,7 @@ type planningOffer struct {
 }
 
 func (r *rangeManager) considerOffer(group string, view *systemView, actor client.ID) client.ID {
-	if id, ok := view.manifest.Coordinators[group]; ok {
+	if id := r.groupCoordinator(view, group); id != (client.ID{}) {
 		return id
 	}
 	v, ok := r.offers.Load(group)

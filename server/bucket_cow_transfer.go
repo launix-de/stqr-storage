@@ -213,7 +213,7 @@ func (s *Server) cowPeerMessage(ctx context.Context, m client.Message) ([]byte, 
 	bucket := volume.ID(d.ID())
 	var object volume.ObjectID
 	copy(object[:], d.Take(32))
-	return s.cowPeerMutation(ctx, m, bucket, object, &d)
+	return s.cowPeerInventory(ctx, m, bucket, object, &d)
 }
 
 // Extent streams contain only allocated bytes, independent of logical length.

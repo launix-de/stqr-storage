@@ -3,7 +3,6 @@ package server
 
 import (
 	"context"
-	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
 )
 
@@ -161,49 +160,30 @@ func (r *rangeManager) checkPhysicalSourceLocked(t *rangeTxn, transferred uint64
 	return nil
 }
 
-// A promotion retains the replica bytes, so it has no import pages. Resolve
-// just the selected interval through the same metadata view as COW listing.
-// Include the first key (the listing cursor is exclusive) and stop at end.
+// Promotion has no payload pages. Capture the logical debit under the
+// same stamp as growth admission. A missing proof is never zero usage.
 func (r *rangeManager) inheritedPrefixUsage(ctx context.Context, p rangePlan, b *Bucket) (uint64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	if p.Moving.PrefixBits == 0 {
 		return b.observedCOWLogicalUsage()
 	}
-	g, err := r.server.cowTopology()
+	u := &b.usage
+	if !u.mu.TryLock() {
+		return 0, &usageAdmissionWait{bucket: b}
+	}
+	defer u.mu.Unlock()
+	current, err := b.refreshLogicalUsageStampLocked(b.usageStamp())
 	if err != nil {
 		return 0, err
 	}
-	start := volume.ObjectID(p.Moving.Start)
-	var after *volume.ObjectID
-	if start != (volume.ObjectID{}) {
-		for i := len(start) - 1; i >= 0; i-- {
-			start[i]--
-			if start[i] != 255 {
-				break
-			}
-		}
-		after = &start
+	total, _ := u.slices.sum(logicalSlice{})
+	n, known := u.slices.sum(logicalSlice{p.Moving.Start, p.Moving.PrefixBits})
+	if !current || total != u.bytes || !known {
+		return 0, fail(503, "inherited range usage unavailable")
 	}
-	end, _, err := client.RangeEnd(p.Moving.Start, p.Moving.PrefixBits)
-	if err != nil {
-		return 0, err
-	}
-	var used uint64
-	for {
-		rows, next, more, err := r.server.cowTopologyPage(ctx, b.ID(), after, 128, false, g, r.server.placement.Load(), volume.ObjectID(end))
-		if err != nil {
-			return 0, err
-		}
-		for _, row := range rows {
-			used, err = costAdd(used, row.Info.Length)
-			if err != nil {
-				return 0, err
-			}
-		}
-		if !more {
-			return used, nil
-		}
-		after = &next
-	}
+	return n, nil
 }
 
 func (r *rangeManager) sourcePrefixUsage(p rangePlan) (uint64, error) {

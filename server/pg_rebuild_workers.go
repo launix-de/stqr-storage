@@ -24,6 +24,9 @@ type pgRebuildCatalog struct {
 }
 
 func (r *rangeManager) unfinished(c *pgRebuildCatalog, group string, view *systemView) bool {
+	if r.scoped(group) != nil {
+		return true
+	}
 	for _, d := range c.groups[group] {
 		if d.State == BucketDeleting {
 			return true
@@ -243,6 +246,9 @@ func (r *rangeManager) retireOffer(group client.ID) error {
 // A global slot only fences scopes it actually changes. PG payload work is not
 // a completion condition for an unrelated global administrative generation.
 func (r *rangeManager) blocksGlobalLocked(claim controlClaim) bool {
+	if r.hasScoped(&claim) {
+		return true
+	}
 	if claim.GlobalBarrier || claim.addsMembers() {
 		if r.busyLocked() || len(r.pgOffers) > 0 {
 			return true

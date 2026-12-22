@@ -177,10 +177,11 @@ func (s *Server) installSystemAuthorityAttemptMask(view *systemView, writes []st
 	}, nil); err != nil {
 		return err
 	}
+	parts := map[volume.ID]logicalSlices{}
 	newLinks := make(map[volume.ID]uint64)
 	if prior != nil && view.manifest.Sequence == prior.manifest.Sequence+1 {
 		for _, d := range view.descriptions {
-			if d.PrefixOwnerID != "" && d.Revision == 1 && d.State == BucketActive && len(d.ClonePeers) == 0 {
+			if d.Revision == 1 && d.State == BucketActive && len(d.ClonePeers) == 0 {
 				id := newVolumeID(d.ID)
 				if _, known := prior.placement.bounds[client.ID(id)]; !known {
 					newLinks[id] = 0
@@ -189,6 +190,7 @@ func (s *Server) installSystemAuthorityAttemptMask(view *systemView, writes []st
 			if src := s.linkUsageSource(d, view.placement); src != nil {
 				if n, e := src.observedLogicalUsage(); e == nil {
 					newLinks[newVolumeID(d.ID)] = n
+					parts[newVolumeID(d.ID)] = src.cloneSlices(n)
 				}
 			}
 		}
@@ -263,7 +265,7 @@ func (s *Server) installSystemAuthorityAttemptMask(view *systemView, writes []st
 	}
 	for id, n := range newLinks {
 		if child, e := s.Bucket(id); e == nil {
-			child.inheritCloneUsage(n)
+			child.inheritCloneUsage(n, parts[id])
 		}
 	}
 	// Native authority/config follow-up may discover independent keys. The

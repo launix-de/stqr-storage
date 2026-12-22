@@ -10,12 +10,13 @@ import (
 	"github.com/launix-de/stqr-storage/volume"
 )
 
-// The cache contains one scalar per bucket, not one entry per object. Growth
+// The cache contains a scalar and bounded range totals per bucket. Growth
 // admission must not walk a million-object index for every ten-byte APPEND.
 // A committed placement image invalidates the count after handoff/checkpoint;
 // exclusive legacy writes hold this mutex through commit; parallel publishers
 // reserve growth and settle committed deltas in short critical sections.
 type bucketUsage struct {
+	slices                logicalSlices
 	mu                    sync.Mutex
 	valid                 bool
 	bytes                 uint64
@@ -35,7 +36,7 @@ type bucketUsage struct {
 
 // Caller holds usage.mu. Invalidation must also reject a concurrent census,
 // including one that started with an already invalid scalar.
-func (u *bucketUsage) invalidate() { u.valid = false; u.changeSerial++ }
+func (u *bucketUsage) invalidate() { u.valid = false; u.slices = nil; u.changeSerial++ }
 
 // Observation must never reconstruct a COW namespace while holding node
 // admission or block behind a publisher settling its usage counters. Unknown
@@ -142,6 +143,7 @@ func (b *Bucket) publishLogicalUsageObservationLocked(proof logicalUsageObservat
 	if placement != proof.placement || revision != proof.revision || scope != proof.scope || u.changeSerial != proof.serial || !sameCensusTopology(proof.topology, b.logicalCensusTopology()) {
 		return 0, fail(503, "bucket usage changed during observation")
 	}
+	u.slices = nil
 	u.valid, u.bytes, u.placement, u.generation = true, n, proof.placement, proof.revision
 	u.scope, u.scopeKnown = proof.scope, true
 	return n, nil
@@ -151,7 +153,7 @@ func (b *Bucket) publishLogicalUsageObservationLocked(proof logicalUsageObservat
 // parallel callers settle before Close while activeAdmissions prevents a cold
 // reader from scanning volumes under this mutex. Cache hits never take a Volume
 // lock, preventing an inversion or a refresh between publication and adjustment.
-func (b *Bucket) updateUsage(old, next uint64, repeated bool, err error) {
+func (b *Bucket) updateUsage(key volume.ObjectID, old, next uint64, repeated bool, err error) {
 	u := &b.usage
 	u.changeSerial++
 	if err != nil {
@@ -179,6 +181,11 @@ func (b *Bucket) updateUsage(old, next uint64, repeated bool, err error) {
 		u.invalidate()
 		return
 	}
+	var row client.RangeEntry
+	if placement != nil {
+		row, _ = placement.lookup(client.ID(b.ID()), client.ObjectID(key))
+	}
+	u.adjustSlice(key, old, next, row)
 	u.bytes = u.bytes - old + next
 }
 

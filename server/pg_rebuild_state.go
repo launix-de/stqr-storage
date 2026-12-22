@@ -58,6 +58,7 @@ type pgRebuildRequest struct {
 	Done   client.Proof
 }
 type pgRebuildStateRequest struct {
+	Scope  *scopeDecision `json:",omitempty"`
 	Action uint8
 	Round  pgRebuildRound
 }
@@ -99,6 +100,15 @@ func (r *rangeManager) pgInfo(group string) *pgRebuildInfo {
 			out.Coordinator = a.Members[0].String()
 			out.Participants = append([]client.ID(nil), a.Members...)
 		}
+	}
+	if active := r.scoped(group); active != nil {
+		out.State = "preparing"
+		if active.Stage == scopeLive {
+			out.State = "rebuilding"
+		}
+		out.Round = active.ID.String()
+		out.Coordinator = active.Coordinator.String()
+		out.Participants = append([]client.ID(nil), active.Members...)
 	}
 	return out
 }
@@ -536,6 +546,11 @@ func (r *rangeManager) retirePGMembershipFor(view *systemView) error {
 	epoch := view.manifest.Membership.Epoch
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	for d := r.staleScope(epoch); d != nil; d = r.staleScope(epoch) {
+		if _, err := r.persist(rangeScopedDecision, rangeEvent{Scope: &scopeDecision{Group: d.Group, ID: d.ID}, RetiredMembership: epoch}); err != nil {
+			return err
+		}
+	}
 	for _, state := range r.pgStates {
 		if state.Active == nil || state.Active.Round.Membership >= epoch {
 			continue
@@ -585,7 +600,7 @@ func (r *rangeManager) finishPG(ctx context.Context, p rangePlan) error {
 	if err != nil {
 		return err
 	}
-	coordinator := r.server.currentSystem.Load().manifest.Coordinators[d.Policy.PlacementGroup]
+	coordinator := r.groupCoordinator(r.server.currentSystem.Load(), d.Policy.PlacementGroup)
 	if coordinator == (client.ID{}) {
 		coordinator = members[0]
 	}
@@ -601,7 +616,13 @@ func (r *rangeManager) finishPG(ctx context.Context, p rangePlan) error {
 func (r *rangeManager) handleGenerationProgress(ctx context.Context, m client.Message, actor client.ID) ([]byte, error) {
 	if m.Opcode == peerPGRebuildState {
 		var msg pgRebuildStateRequest
-		if json.Unmarshal(m.Body, &msg) != nil || !validPGCompletion(msg.Round) || msg.Round.Members[0] != actor || !hasControlNode(msg.Round.Members, r.node) {
+		if json.Unmarshal(m.Body, &msg) != nil {
+			return nil, client.ErrProtocol
+		}
+		if msg.Scope != nil {
+			return nil, r.acceptScope(actor, msg.Scope)
+		}
+		if !validPGCompletion(msg.Round) || msg.Round.Members[0] != actor || !hasControlNode(msg.Round.Members, r.node) {
 			return nil, client.ErrProtocol
 		}
 		return nil, r.recordPGCompletion(msg.Round)
@@ -641,7 +662,7 @@ func (r *rangeManager) handleGenerationProgress(ctx context.Context, m client.Me
 	}
 	d := b.storageDescription()
 	members, err := r.placementMembers(d)
-	coordinator := r.server.currentSystem.Load().manifest.Coordinators[d.Policy.PlacementGroup]
+	coordinator := r.groupCoordinator(r.server.currentSystem.Load(), d.Policy.PlacementGroup)
 	if err != nil || !hasControlNode(members, r.node) || coordinator != (client.ID{}) && coordinator != r.node || !hasControlNode(members, actor) {
 		return nil, ErrBucketForbidden
 	}

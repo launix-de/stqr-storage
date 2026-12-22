@@ -46,6 +46,7 @@ const (
 	rangePGOfferRetired
 	rangePGRetired
 	rangeKeysReleased
+	rangeScopedDecision
 )
 
 type rangeCommit struct {
@@ -55,6 +56,7 @@ type rangeCommit struct {
 	Source, Target client.Proof
 }
 type rangeEvent struct {
+	Scope             *scopeDecision  `json:",omitempty"`
 	Cut               *keyCut         `json:",omitempty"`
 	RetiredMembership uint64          `json:",omitempty"`
 	PGGroup           client.ID       `json:",omitempty"`
@@ -107,6 +109,8 @@ type rangeTxn struct {
 type rangeManager struct {
 	readCopies       sync.Map
 	publishing       sync.Map // writes admitted before the range reservation
+	scopeHeads       sync.Map // group -> immutable *scopeDecision
+	scopeBuckets     sync.Map // bucket -> live NEXT
 	offers           sync.Map // scope -> *planningOffer
 	metrics          sync.Map
 	activeMetrics    sync.Map
@@ -213,6 +217,9 @@ func (r *rangeManager) replay(record controlRecord) error {
 	}
 	if record.Kind != rangeGenesis && !r.initialized {
 		return volume.ErrCorrupt
+	}
+	if record.Kind == rangeScopedDecision {
+		return r.restoreScope(event.Scope, event.RetiredMembership)
 	}
 	if record.Kind == rangePGRetired {
 		a := event.PG

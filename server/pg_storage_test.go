@@ -261,12 +261,14 @@ func TestCentralPGClusterChangeUsesCommittedSharedPolicy(t *testing.T) {
 	}
 	storage.StorageStrategy = "ssd"
 	centralPGRequest(t, s, group, 1, mask)
-	awaitPGVersion(t, s, group, 2)
-	deadline := time.Now().Add(10 * time.Second)
+	// Both daemons run the production scheduler. A manual policy step here
+	// can compete with the scheduler for the same source reservation.
+	deadline := time.Now().Add(25 * time.Second)
 	for {
 		ready := true
 		for _, node := range []*Server{source.node, target.node} {
-			if node.validatePGProjections() != nil {
+			g, ok := node.placementGroups.Load().mask(group.String(), 0)
+			if !ok || g.Version != 2 || node.validatePGProjections() != nil {
 				ready = false
 				break
 			}

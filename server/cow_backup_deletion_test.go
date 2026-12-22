@@ -137,7 +137,7 @@ func (f *backupDeletionFixture) clone(source, destination string) {
 	if status != 200 {
 		f.t.Fatal("clone", source, destination, status, reply)
 	}
-	if records, _, err := f.s.cowPhysicalPage(f.ctx, f.buckets[destination].ID(), nil, 1); err != nil || len(records) != 0 {
+	if records, _, err := f.s.cowPhysicalSlice(f.ctx, f.buckets[destination].ID(), nil, 1, client.RangeEntry{}); err != nil || len(records) != 0 {
 		f.t.Fatal("COW clone eagerly copied object records", destination, records, err)
 	}
 	// Mutations always replace slices; map-copy therefore preserves the model's
