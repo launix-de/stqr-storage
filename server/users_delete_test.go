@@ -175,6 +175,9 @@ func TestDaemonUserDeleteBucketsCommitsAcrossClusterAndRestart(t *testing.T) {
 	source = restartDaemonTestNode(t, source)
 	targetID, _ := parseID(target.node.cfg.Node.ID)
 	awaitPeerObservation(t, source.node, client.ID(targetID), func(o *peerObservation) bool { return o.online && o.snapshot != nil })
+	// A peer snapshot confirms connectivity before recovery necessarily
+	// releases the previous control promises. Replay on a ready cluster.
+	awaitReplicaControlIdle(t, source, target)
 	if body, status := source.node.dispatchAs(request, nil, userPrincipal(t, source.node)); status != 200 {
 		t.Fatalf("retry after restart: %d %x", status, body)
 	}
