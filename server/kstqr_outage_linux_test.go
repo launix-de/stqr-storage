@@ -37,7 +37,7 @@ type kernelOutageFixture struct {
 	busyReplies                        atomic.Int32
 	busyBaseline                       atomic.Int32
 	busyChecked                        atomic.Bool
-	busyStatChecked                    atomic.Bool
+	busySyncChecked                    atomic.Bool
 	busyDeleteChecked                  atomic.Bool
 	recoveryBaseline                   atomic.Int32
 	challenges, upgrades               atomic.Int32
@@ -219,10 +219,10 @@ func startKernelOutageFixture(t *testing.T, s *Server) (string, string, *kernelO
 	}
 	control := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/busy-read", "/busy-stat", "/busy-delete":
+		case "/busy-read", "/busy-sync", "/busy-delete":
 			opcode := uint32(0x100)
-			if r.URL.Path == "/busy-stat" {
-				opcode = 0x107
+			if r.URL.Path == "/busy-sync" {
+				opcode = uint32(client.ConnectionSync)
 			} else if r.URL.Path == "/busy-delete" {
 				opcode = 0x106
 			}
@@ -231,11 +231,11 @@ func startKernelOutageFixture(t *testing.T, s *Server) (string, string, *kernelO
 			f.busyBaseline.Store(f.accepted.Load())
 			f.busyExpected.Store(opcode)
 			f.busyOpcode.Store(opcode)
-		case "/check-busy", "/check-busy-stat", "/check-busy-delete":
+		case "/check-busy", "/check-busy-sync", "/check-busy-delete":
 			opcode := uint32(0x100)
 			checked := &f.busyChecked
-			if r.URL.Path == "/check-busy-stat" {
-				opcode, checked = 0x107, &f.busyStatChecked
+			if r.URL.Path == "/check-busy-sync" {
+				opcode, checked = uint32(client.ConnectionSync), &f.busySyncChecked
 			} else if r.URL.Path == "/check-busy-delete" {
 				opcode, checked = 0x106, &f.busyDeleteChecked
 			}
