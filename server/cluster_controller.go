@@ -252,12 +252,14 @@ func (c *clusterController) changeScoped(ctx context.Context, next *client.Membe
 	sort.Slice(placement, func(i, j int) bool { return bytes.Compare(placement[i][:], placement[j][:]) < 0 })
 	claim, err := c.coordinator.beginScoped(ctx, kind, required, exclusion, placement)
 	if err != nil {
-		if exclusion != nil && claim.Exclusion != nil {
-			// No scope reconciliation has started yet. Close partial force
-			// promises on ALL survivors so an existing global round is not
-			// trapped behind a second, unprepared force requester. If a peer
-			// is unavailable, retain the journal request for exact recovery.
-			_ = c.coordinator.cancelBuilding(ctx)
+		if claim.Round.Attempt != 0 {
+			// beginScoped persisted this request before sending RESERVE.
+			// A conflicting round can finish without another peer event,
+			// and even a lost first reply may hide a durable reservation.
+			// Abort on all participants, retaining the request until proven.
+			if c.coordinator.cancelBuilding(ctx) != nil {
+				c.notify()
+			}
 		}
 		return nil, 0, err
 	}

@@ -4,6 +4,7 @@ package server
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"sync"
 	"testing"
 
@@ -275,5 +276,29 @@ func TestControlRecoveryDoesNotCancelLiveBuilder(t *testing.T) {
 	}
 	if c.ledger.request != nil || !c.ledger.closed[claim.Round] {
 		t.Fatal("explicit build failure not cancelled")
+	}
+}
+
+func TestControlChangeAbortsLostReservationWithoutPeerEvent(t *testing.T) {
+	s := startDaemonTestNode(t, filepath.Join(t.TempDir(), "node.yaml"), nil, false).node
+	c := s.controller
+	// Hold the controller lock so discovery cannot accidentally recover the
+	// request. Even a failed first RESERVE can have acquired a durable slot.
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	l := c.coordinator.ledger
+	original := c.coordinator.participants
+	defer func() { c.coordinator.participants = original }()
+	c.coordinator.participants = &controlTestParticipants{
+		fixtures:  map[client.ID]*controlLedgerFixture{l.node: {ledger: l}},
+		failPhase: "reserve", failNode: l.node,
+	}
+	if _, _, err := c.change(s.ctx, nil, nil); !errors.Is(err, errControlLostReply) {
+		t.Fatalf("reserve error = %v", err)
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.request != nil || l.slot != nil {
+		t.Fatalf("failed reservation left request=%t slot=%t", l.request != nil, l.slot != nil)
 	}
 }
