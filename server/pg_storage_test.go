@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"sort"
@@ -94,7 +95,7 @@ func awaitPGVersion(t *testing.T, s *Server, id volume.ID, version uint64, peers
 				continue
 			}
 			err := advanceFixtureGroup(t, r, id.String(), true)
-			if err != nil && err != errControlConflict && statusOf(err) != 503 {
+			if err != nil && !errors.Is(err, errControlConflict) && statusOf(err) != 503 {
 				t.Fatal("PG policy step", err)
 			}
 		}
