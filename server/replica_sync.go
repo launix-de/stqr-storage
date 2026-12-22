@@ -78,6 +78,11 @@ func (s *Server) checkpointCut(ctx context.Context, bucket volume.ID, local map[
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	// An empty cut supplies no proof. In particular a rejected upload can
+	// leave a connection with only a failure to report and no disk touches.
+	if len(local) == 0 && len(peers) == 0 {
+		return nil
+	}
 	var wg sync.WaitGroup
 	failures := make(chan error, len(local)+len(peers))
 	for v, g := range local {

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -63,8 +64,19 @@ func testDaemonCOWMiddleDeletion(t *testing.T, manualBoundary bool) {
 	}
 	clone := func(from, to int) {
 		t.Helper()
+		before := first.node.placement.Load().bucketEntries(client.ID(buckets[from].ID()))
 		if err := referenceAdminClone(t, first.node, buckets[from], buckets[to]); err != nil {
 			t.Fatal("cluster clone", from, to, err)
+		}
+		for _, n := range nodes {
+			for _, b := range []*Bucket{buckets[from], buckets[to]} {
+				rows := n.node.placement.Load().bucketEntries(client.ID(b.ID()))
+				if !slices.EqualFunc(before, rows, func(a, b client.RangeEntry) bool {
+					return a.Start == b.Start && a.PrefixBits == b.PrefixBits && slices.Equal(a.Locations, b.Locations)
+				}) {
+					t.Fatalf("clone %d -> %d changed family placement on %s: before=%v after=%v", from, to, n.node.scopes.node, before, rows)
+				}
+			}
 		}
 	}
 	clone(0, 1)
