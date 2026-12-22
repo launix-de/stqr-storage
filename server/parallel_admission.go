@@ -21,7 +21,21 @@ func (*prepublicationQuotaFull) Unwrap() error { return volume.ErrFull }
 
 // Contended or unknown RAM accounting requires a retry after the full
 // object admission cut has unwound; it never upgrades to a global lock.
-type exclusiveMutationRetry struct{ cold *Bucket }
+type exclusiveMutationRetry struct{ cold []*Bucket }
+
+// Warm all missing prefix counters in one pass after releasing admission.
+// Only the next reservation attempt can use the refreshed values.
+func (r *exclusiveMutationRetry) warm(ctx context.Context) error {
+	for _, b := range r.cold {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if _, err := b.observedLogicalUsage(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
 func (*exclusiveMutationRetry) Error() string { return "mutation accounting is not ready" }
 
@@ -56,7 +70,7 @@ func (b *Bucket) beginParallelUsage(physicalOnly bool) error {
 			return err
 		}
 		if !current {
-			return &exclusiveMutationRetry{cold: b}
+			return &exclusiveMutationRetry{cold: []*Bucket{b}}
 		}
 	}
 	u.activeAdmissions++

@@ -544,7 +544,7 @@ func (b *Bucket) mutateUnmetered(ctx context.Context, p principal, id volume.Obj
 			// unwound without consuming input. Sample maintained counters
 			// outside the reservation lock, then recheck the full budget.
 			if exclusive.cold != nil {
-				if _, e := exclusive.cold.observedLogicalUsage(); e != nil {
+				if e := exclusive.warm(ctx); e != nil {
 					return result, e
 				}
 				continue
