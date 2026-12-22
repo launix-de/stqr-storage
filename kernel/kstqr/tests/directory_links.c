@@ -78,29 +78,6 @@ static int blob_bytes(struct ks_fs *f, struct ks_node *n, void *p, size_t z) {
   blobs++;
   return 0;
 }
-static int stable_id(stqr_object_id id, unsigned a, unsigned b, size_t c,
-                     stqr_object_id *out) {
-  (void)id;
-  (void)a;
-  (void)b;
-  (void)c;
-  (void)out;
-  return 0;
-}
-static int segment_add(struct segments *s, struct segment r) {
-  (void)s;
-  (void)r;
-  return 0;
-}
-static int retire_pages(struct ks_fs *f, struct ks_node *a, struct ks_node *b,
-                        struct segments *s) {
-  (void)f;
-  (void)a;
-  (void)b;
-  (void)s;
-  return 0;
-}
-#define sq_free free
 #include "directory_links_actual.h"
 int main(void) {
   struct ks_fs f = {0};

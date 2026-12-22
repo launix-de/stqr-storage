@@ -76,19 +76,21 @@ func (f *Filesystem) objectBytes(ctx context.Context, id ObjectID) ([]byte, Obje
 	return data, info, nil
 }
 func (f *Filesystem) stageBlock(ctx context.Context, n *fsNode, id ObjectID, offset uint64, data []byte, full bool) error {
-	var before []byte
-	var err error
-	before, _, err = f.store.Get(ctx, id)
+	before, _, err := f.store.Get(ctx, id)
 	absent := errors.Is(err, ErrNotFound)
 	if err != nil && !absent {
 		return err
 	}
+	f.stageKnownBlock(n, id, offset, data, full, before, absent)
+	return nil
+}
+func (f *Filesystem) stageKnownBlock(n *fsNode, id ObjectID, offset uint64, data []byte, full bool, before []byte, absent bool) {
 	// Index pages and directory pages are compared before staging. A stable page
 	// which did not change must cause neither a mutation nor another native version.
 	if full && !absent {
 		old := before
 		if bytes.Equal(old, data) {
-			return nil
+			return
 		}
 		if len(old) == len(data) {
 			first, last := 0, len(data)
@@ -103,17 +105,8 @@ func (f *Filesystem) stageBlock(ctx context.Context, n *fsNode, id ObjectID, off
 			full = false
 		}
 	}
-	if _, ranged := f.store.(interface {
-		PutRange(context.Context, ObjectID, uint64, []byte, PutOptions) (ObjectInfo, error)
-	}); !ranged && !full {
-		raw, _, e := f.store.Get(ctx, id)
-		if absent && errors.Is(e, ErrNotFound) {
-			e = nil
-			raw = nil
-		}
-		if e != nil {
-			return e
-		}
+	if _, ranged := f.store.(fsRangeWriter); !ranged && !full {
+		raw := bytes.Clone(before)
 		end := offset + uint64(len(data))
 		if end > uint64(len(raw)) {
 			raw = append(raw, make([]byte, end-uint64(len(raw)))...)
@@ -124,7 +117,6 @@ func (f *Filesystem) stageBlock(ctx context.Context, n *fsNode, id ObjectID, off
 		full = true
 	}
 	n.edits = append(n.edits, fsBlockWrite{id: id, before: bytes.Clone(before), absent: absent, full: full, offset: offset, data: bytes.Clone(data)})
-	return nil
 }
 func (f *Filesystem) stagePayload(ctx context.Context, n *fsNode, id ObjectID, offset uint64, data []byte, full bool) error {
 	previous := len(n.edits)
@@ -136,33 +128,23 @@ func (f *Filesystem) stagePayload(ctx context.Context, n *fsNode, id ObjectID, o
 	}
 	return nil
 }
-func (f *Filesystem) stageRemoval(ctx context.Context, n *fsNode, id ObjectID) error {
-	// An existing reader may still be using the old inode image. Reclaim the
-	// detached block only during offline fsck after all mounts have closed.
-	return nil
-}
-func (f *Filesystem) indexIDs(ctx context.Context, b fsBlob) ([]ObjectID, error) {
-	var out []ObjectID
-	var walk func(ObjectID, uint64, uint8) error
-	walk = func(id ObjectID, length uint64, depth uint8) error {
-		if b.lower || b.source != (ObjectID{}) || depth == 0 || id == (ObjectID{}) {
-			return nil
-		}
-		out = append(out, id)
-		parts, e := f.index(ctx, fsSegment{id: id, length: length}, depth)
-		if e != nil {
-			return e
-		}
-		for _, part := range parts {
-			if e = walk(part.id, part.length, depth-1); e != nil {
-				return e
-			}
-		}
-		return nil
+
+// A detached block may still be under construction by another writer.
+func (f *Filesystem) stageExtent(ctx context.Context, n *fsNode, id ObjectID, canonical uint64, data []byte) (ObjectID, error) {
+	before, _, err := f.store.Get(ctx, id)
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		return id, err
 	}
-	err := walk(b.root, b.length, b.depth)
-	return out, err
+	if err != nil {
+		before = nil
+	} else if canonical == 0 || uint64(len(before)) != canonical {
+		id = newFSID()
+		before = nil
+	}
+	n.edits = append(n.edits, fsBlockWrite{id: id, payload: true, full: true, absent: before == nil, before: before, data: data})
+	return id, nil
 }
+
 func (f *Filesystem) finishStableBlob(ctx context.Context, n *fsNode, old fsBlob, segments []fsSegment, length uint64) error {
 	b := fsBlob{length: length, mutable: true}
 	var logical uint64
@@ -188,12 +170,6 @@ func (f *Filesystem) finishStableBlob(ctx context.Context, n *fsNode, old fsBlob
 			break
 		}
 	}
-	keep := map[ObjectID]bool{}
-	for _, s := range segments {
-		if s.id != (ObjectID{}) && !s.lower && s.legacyVersion == 0 {
-			keep[s.id] = true
-		}
-	}
 	if length <= fsInlineSize {
 		b.inline = make([]byte, int(length))
 		pos := 0
@@ -204,8 +180,6 @@ func (f *Filesystem) finishStableBlob(ctx context.Context, n *fsNode, old fsBlob
 			}
 			pos += int(s.length)
 		}
-		// Inline data no longer references any data block.
-		keep = map[ObjectID]bool{}
 	} else {
 		level := uint8(0)
 		for {
@@ -221,7 +195,6 @@ func (f *Filesystem) finishStableBlob(ctx context.Context, n *fsNode, old fsBlob
 					size += s.length
 				}
 				id := fsStableID(n.identity, 1, level, uint64(start/fsFanout))
-				keep[id] = true
 				if e := f.stageBlock(ctx, n, id, 0, encodeFSIndex(part), true); e != nil {
 					return e
 				}
@@ -232,23 +205,6 @@ func (f *Filesystem) finishStableBlob(ctx context.Context, n *fsNode, old fsBlob
 				break
 			}
 			segments = next
-		}
-	}
-	// Only truly retired pages/blocks are reclaimed. Untouched blocks keep their
-	// ID and version even when another part of the inode changes.
-	owned, e := f.ownedBlockIDs(ctx, n.identity, old)
-	if e != nil {
-		return e
-	}
-	retired := map[ObjectID]bool{}
-	for _, id := range owned {
-		if !keep[id] {
-			retired[id] = true
-		}
-	}
-	for id := range retired {
-		if e = f.stageRemoval(ctx, n, id); e != nil {
-			return e
 		}
 	}
 	n.blob = b
@@ -337,6 +293,11 @@ func (f *Filesystem) stableWriteNode(ctx context.Context, n *fsNode, data []byte
 		n.mtime = n.ctime
 		return nil
 	}
+	if r, ok := f.store.(fsRangeWriter); ok && start <= old.length && !old.lower && old.lowerOwner == (ObjectID{}) {
+		if handled, err := f.writeDense(ctx, r, n, data, start, length); handled || err != nil {
+			return err
+		}
+	}
 	parts, e := f.segmentsReadOnly(ctx, old)
 	if e != nil {
 		return e
@@ -365,11 +326,11 @@ func (f *Filesystem) stableWriteNode(ctx context.Context, n *fsNode, data []byte
 		}
 		// A lower/legacy block is copied up once, then subsequent writes use its
 		// stable local address. Missing logical holes need no materialized prefix.
-		canonical := false
+		var canonical uint64
 		var pos uint64
 		for _, s := range parts {
 			if pos == at && s.id == id && s.offset == 0 && !s.lower && s.legacyVersion == 0 {
-				canonical = true
+				canonical = s.length
 				break
 			}
 			pos += s.length
@@ -380,20 +341,20 @@ func (f *Filesystem) stableWriteNode(ctx context.Context, n *fsNode, data []byte
 			}
 			written = append(written, fsSegment{id: id, length: z - a, offset: a - at})
 			continue
-		} else if canonical {
+		} else if canonical == size {
 			if e = f.stagePayload(ctx, n, id, a-at, data[a-start:z-start], false); e != nil {
 				return e
 			}
 		} else {
 			body := make([]byte, int(size))
 			count := min(size, old.length-min(at, old.length))
-			if count > 0 {
+			if count > 0 && (a > at || z-at < count) {
 				if _, e = f.readBlob(ctx, old, body[:count], at); e != nil && e != io.EOF {
 					return e
 				}
 			}
 			copy(body[a-at:], data[a-start:z-start])
-			if e = f.stagePayload(ctx, n, id, 0, body, true); e != nil {
+			if id, e = f.stageExtent(ctx, n, id, canonical, body); e != nil {
 				return e
 			}
 		}
@@ -410,7 +371,7 @@ func (f *Filesystem) stableWriteNode(ctx context.Context, n *fsNode, data []byte
 	// the first page it needs one stable page of its own, not a new random ID.
 	if old.root == (ObjectID{}) && old.source == (ObjectID{}) && old.length > 0 && first > 0 {
 		id := fsStableID(n.identity, 0, 0, 0)
-		if e = f.stagePayload(ctx, n, id, 0, old.inline, true); e != nil {
+		if id, e = f.stageExtent(ctx, n, id, 0, old.inline); e != nil {
 			return e
 		}
 		next = []fsSegment{{id: id, length: old.length}}
@@ -444,29 +405,6 @@ func (f *Filesystem) stableResize(ctx context.Context, n *fsNode, length uint64)
 				return e
 			}
 		}
-		// Plan retirement before publishing the new inline head.
-		parts, e := f.segmentsReadOnly(ctx, old)
-		if e != nil {
-			return e
-		}
-		ids, e := f.indexIDs(ctx, old)
-		if e != nil {
-			return e
-		}
-		for _, s := range parts {
-			if !s.lower && s.legacyVersion == 0 && s.id != (ObjectID{}) {
-				ids = append(ids, s.id)
-			}
-		}
-		seen := map[ObjectID]bool{}
-		for _, id := range ids {
-			if !seen[id] {
-				seen[id] = true
-				if e = f.stageRemoval(ctx, n, id); e != nil {
-					return e
-				}
-			}
-		}
 		n.blob = fsBlob{length: length, inline: body, mutable: true}
 		return nil
 	}
@@ -476,40 +414,14 @@ func (f *Filesystem) stableResize(ctx context.Context, n *fsNode, length uint64)
 	}
 	if old.root == (ObjectID{}) && old.source == (ObjectID{}) && old.length > 0 {
 		id := fsStableID(n.identity, 0, 0, 0)
-		if e = f.stagePayload(ctx, n, id, 0, old.inline, true); e != nil {
+		if id, e = f.stageExtent(ctx, n, id, 0, old.inline); e != nil {
 			return e
 		}
 		parts = []fsSegment{{id: id, length: old.length}}
 	}
+	// Shorten only the logical extent. A reader may still hold the old
+	// head. Detached bytes remain invisible until reclaimed by offline fsck.
 	parts = sliceFSSegments(parts, 0, min(length, old.length))
-	if length < old.length && len(parts) > 0 {
-		last := &parts[len(parts)-1]
-		var at uint64
-		for _, part := range parts[:len(parts)-1] {
-			at += part.length
-		}
-		smallPage := last.id == fsStableID(n.identity, 2, 0, at/4096)
-		if !last.lower && last.legacyVersion == 0 && smallPage {
-			raw, _, e := f.objectBytes(ctx, last.id)
-			if e != nil {
-				return e
-			}
-			retained := last.offset + last.length
-			if retained < uint64(len(raw)) {
-				if e = f.stagePayload(ctx, n, last.id, 0, raw[:retained], true); e != nil {
-					return e
-				}
-			}
-		} else if !last.lower && last.legacyVersion == 0 && last.offset == 0 && last.id == fsStableID(n.identity, 0, 0, at/FSObjectSize) {
-			body := make([]byte, int(last.length))
-			if _, e = f.readBlob(ctx, old, body, at); e != nil {
-				return e
-			}
-			if e = f.stagePayload(ctx, n, last.id, 0, body, true); e != nil {
-				return e
-			}
-		}
-	}
 
 	if length > old.length {
 		parts = append(parts, fsSegment{length: length - old.length})
@@ -519,14 +431,6 @@ func (f *Filesystem) stableResize(ctx context.Context, n *fsNode, length uint64)
 func (f *Filesystem) stableBody(ctx context.Context, n *fsNode, data []byte) error {
 	old := n.blob
 	if len(data) <= fsInlineSize {
-		// Directory shrinking follows the same safe retirement rule as files.
-		kind := n.kind
-		n.kind = fsFile
-		err := f.stableResize(ctx, n, uint64(len(data)))
-		n.kind = kind
-		if err != nil {
-			return err
-		}
 		n.blob = fsBlob{length: uint64(len(data)), inline: bytes.Clone(data), mutable: true}
 		return nil
 	}

@@ -1,14 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 /* Mutable data/index pages: same addresses and redo format as the Go library.
  */
-static bool segments_have(const struct segments *parts, stqr_object_id id)
-{
-	size_t i;
-	for (i = 0; i < parts->n; i++)
-		if (eqid(parts->p[i].id, id))
-			return true;
-	return false;
-}
 static bool owns_data_block(const struct ks_node *node, const struct segment *part,
 			    u64 position)
 {
@@ -101,124 +93,238 @@ static int collect_index_ids(struct ks_fs *f, stqr_object_id id, unsigned depth,
 	drop(&b);
 	return err;
 }
-static int retire_pages(struct ks_fs *f, const struct ks_node *old, struct ks_node *next,
-			struct segments *parts)
+/* Only the right spine changes when extending a file. Carry a split to
+ * the parent in the same STIX layout used by build_segments. */
+static int extend_index(struct ks_fs *f, struct ks_node *node, stqr_object_id id, u64 size,
+			unsigned level, u64 slot, u64 trim, const struct segments *tail,
+			struct segments *out)
 {
-	struct segments prior = {0}, indexes = {0};
-	size_t i;
-	u64 position = 0;
-	int err = 0;
-	if (old->lower)
-		return 0;
-	if (old->depth)
-		err = index_segments(f, old->root, old->size, old->depth, &prior);
-	if (!err)
-		err = collect_index_ids(f, old->root, old->depth, &indexes);
-	for (i = 0; !err && i < prior.n; i++) {
-		if (owns_data_block(old, &prior.p[i], position) &&
-		    !segments_have(parts, prior.p[i].id)) {
-			size_t j;
-			bool seen = false;
-			for (j = 0; j < i; j++)
-				if (eqid(prior.p[j].id, prior.p[i].id))
-					seen = true;
-			if (!seen)
-				err = stage_block(f, next, prior.p[i].id, 0, NULL, 0, false, true);
+	struct segments page = {0}, children = {0};
+	stqr_object_id want;
+	int err = stable_id(node->identity, 1, level, slot, &want);
+	if (err)
+		return err;
+	if (!eqid(id, want))
+		return -EOPNOTSUPP;
+	err = index_segments_range(f, NULL, id, size, level, 0, size, true, &page);
+	if (err)
+		goto done;
+	if (level > 1) {
+		struct segment last = page.p[--page.n];
+		if (nullid(last.id) || trim > last.length || slot > (U64_MAX - 1023) / 1024) {
+			err = -EOPNOTSUPP;
+			goto done;
 		}
-		position += prior.p[i].length;
+		err = extend_index(f, node, last.id, last.length, level - 1, slot * 1024 + page.n,
+				   trim, tail, &children);
+		tail = &children;
+	} else {
+		while (trim && page.n) {
+			struct segment *last = &page.p[page.n - 1];
+			u64 n = min(trim, last->length);
+			trim -= n;
+			last->length -= n;
+			if (!last->length)
+				page.n--;
+		}
+		if (trim)
+			err = -EOPNOTSUPP;
 	}
-	for (i = 0; !err && i < indexes.n; i++)
-		if (index_kept(old, prior.n, indexes.p[i].id) &&
-		    !index_kept(next, parts->n, indexes.p[i].id))
-			err = stage_block(f, next, indexes.p[i].id, 0, NULL, 0, false, true);
-	sq_free(prior.p);
-	sq_free(indexes.p);
+	for (size_t i = 0; !err && i < tail->n; i++)
+		err = segment_add(&page, tail->p[i]);
+	if (!err)
+		err = build_level(f, node, &page, level, slot, out);
+done:
+	sq_free(page.p);
+	sq_free(children.p);
 	return err;
 }
-static int prepare_mutable_write(struct ks_fs *f, struct ks_snapshot *old, struct ks_node *next,
-				 u64 off, const void *data, size_t count)
+
+/* Data is never part of a newly generated STFT intent. A successful
+ * completion is a visibility barrier. Only sync requires persistence. */
+static int put_data(struct ks_fs *f, struct ks_edit_completion *job, stqr_object_id id,
+		    const void *data, size_t n, u64 offset, u64 expected, bool create)
 {
-	struct segments before = {0}, after = {0};
-	u64 end = off + count, length = max(old->node.size, end), first = off / SQ_CHUNK * SQ_CHUNK,
-	    stop = (end - 1) / SQ_CHUNK * SQ_CHUNK, at;
+	job->id = id;
+	job->payload = true;
+	job->data = data;
+	job->size = n;
+	job->offset = offset;
+	job->full = create || (!offset && n == SQ_CHUNK);
+	job->options.accepted = 1;
+	job->options.absent = create;
+	job->options.has_length = expected != 0;
+	job->options.length = expected;
+	int err = stqr_request_id(&job->options.request_id);
+	return err ? err : edit_submit(f, job);
+}
+
+/* Never write through an inherited or shared extent. On a contested
+ * allocation use an independent ID until the inode CAS picks a winner. */
+static int prepare_mutable_write(struct ks_fs *f, struct ks_snapshot *old, struct ks_node *next,
+				 u64 off, const void *const *buffers, size_t count, bool retry,
+				 bool append)
+{
+	struct segments before = {0}, after = {0}, root = {0};
+	u64 end = off + count, size = old->node.size, length = max(size, end);
+	u64 first = round_down(off, (u64)SQ_CHUNK), stop = round_down(end - 1, (u64)SQ_CHUNK);
+	bool grow = old->node.depth && !old->node.lower && end > size && first <= size &&
+		    size - first < SQ_CHUNK;
+	bool inplace = old->node.depth && !old->node.lower && end <= size;
+	size_t capacity = (stop - first) / SQ_CHUNK + 2, nr = 0;
+	struct ks_edit_completion *jobs = kcalloc(capacity, sizeof(*jobs), GFP_NOFS);
+	u8 *edges[2] = {0};
 	int err = 0;
-	if (old->node.depth) {
-		err = index_segments(old->node.lower ? f->lower : f, old->node.root, old->node.size,
+	if (!jobs)
+		return -ENOMEM;
+	if (old->node.depth && (grow || inplace)) {
+		u64 n = min(size, stop + SQ_CHUNK) - first;
+		if (n)
+			err = index_segments_range(f, NULL, old->node.root, size, old->node.depth,
+						   first, n, false, &before);
+		u64 at = first;
+		for (size_t i = 0; !err && i < before.n; i++) {
+			struct segment part = before.p[i];
+			stqr_object_id want;
+			err = stable_id(next->identity, 0, 0, at / SQ_CHUNK, &want);
+			if (err)
+				break;
+			if (part.lower || part.offset ||
+			    part.length != min_t(u64, SQ_CHUNK, size - at) ||
+			    !eqid(part.id, want)) {
+				grow = inplace = false;
+				sq_free(before.p);
+				before = (struct segments){0};
+				break;
+			}
+			at += part.length;
+		}
+	}
+	if (!err && !grow && !inplace && old->node.depth) {
+		err = index_segments(old->node.lower ? f->lower : f, old->node.root, size,
 				     old->node.depth, &before);
 		if (!err && old->node.lower)
-			for (size_t j = 0; j < before.n; j++)
-				if (!nullid(before.p[j].id))
-					before.p[j].lower = true;
-	}
-	if (!err)
-		err = slice_segments(&after, &before, 0, min(first, old->node.size));
-	if (!err && !old->node.depth && old->node.size && first) {
-		struct segment prefix = {.length = old->node.size};
-		err = stable_id(next->identity, 0, 0, 0, &prefix.id);
+			for (size_t i = 0; i < before.n; i++)
+				before.p[i].lower = !nullid(before.p[i].id);
 		if (!err)
-			err = stage_block(f, next, prefix.id, 0, old->node.inline_data,
-					  old->node.size, true, false);
+			err = slice_segments(&after, &before, 0, min(first, size));
+	}
+	if (!err && !old->node.depth && size && first) {
+		struct segment prefix = {.length = size};
+		err = retry ? sq_random(prefix.id.bytes, 32)
+			    : stable_id(next->identity, 0, 0, 0, &prefix.id);
+		if (!err)
+			err = put_data(f, &jobs[nr++], prefix.id, old->node.inline_data, size, 0, 0,
+				       true);
 		if (!err)
 			err = segment_add(&after, prefix);
 	}
-	if (!err && first > old->node.size) {
-		struct segment gap = {.length = first - old->node.size};
-		err = segment_add(&after, gap);
-	}
-	for (at = first; !err && at <= stop; at += SQ_CHUNK) {
+	if (!err && first > size)
+		err = segment_add(&after, (struct segment){.length = first - size});
+	for (u64 at = first; !err && at <= stop; at += SQ_CHUNK) {
 		struct segment part = {.length = min_t(u64, SQ_CHUNK, length - at)};
-		u64 a = max(off, at), z = min(end, at + part.length), pos = 0;
-		bool canonical = false;
-		size_t i;
+		u64 a = max(at, off), z = min(end, at + part.length);
+		size_t prior = at < size ? min_t(u64, size - at, SQ_CHUNK) : 0;
+		const u8 *src = (const u8 *)buffers[(a - off) / KS_WRITEBACK_BYTES] +
+				(a - off) % KS_WRITEBACK_BYTES;
+		bool extend = part.length > prior;
 		err = stable_id(next->identity, 0, 0, at / SQ_CHUNK, &part.id);
 		if (err)
 			break;
-		for (i = 0; i < before.n; i++) {
-			if (!before.p[i].lower && pos == at && !before.p[i].offset &&
-			    eqid(before.p[i].id, part.id)) {
-				canonical = true;
-				break;
-			}
-			pos += before.p[i].length;
-		}
-		if (canonical)
-			err = stage_block(f, next, part.id, a - at, (const u8 *)data + (a - off),
-					  z - a, false, false);
-		else {
-			u8 *body = sq_alloc(part.length);
-			size_t n =
-			    min_t(u64, part.length, old->node.size - min(at, old->node.size));
-			if (!body) {
-				err = -ENOMEM;
-				break;
-			}
-			if (n)
-				err = ks_read(f, &old->node, body, n, at);
+		if (append && grow && prior && !retry) {
+			/* A POSIX append may not choose EOF twice after a lost reply. Use the
+			 * existing whole-image retry proof only for its shared partial tail. */
+			stqr_options opt = {.accepted = 1};
+			stqr_info info;
+			void *raw = NULL;
+			size_t n = 0;
+			err = get_object(f, part.id, &raw, &n, &info);
+			if (!err && n != prior)
+				err = -EAGAIN;
+			if (!err)
+				err = stqr_request_id(&opt.request_id);
 			if (!err) {
-				memcpy(body + (a - at), (const u8 *)data + (a - off), z - a);
-				err = stage_block(f, next, part.id, 0, body, part.length, true,
-						  false);
+				struct ks_rpc *rpc = ks_rpc_lock(f, part.id);
+				err = edit_cas(f, rpc, part.id, &opt, raw, n, src, z - a, a - at,
+					       false);
+				mutex_unlock(&rpc->lock);
 			}
-			sq_free(body);
+			sq_free(raw);
+		} else if (inplace || (grow && prior && !retry)) {
+			err = put_data(f, &jobs[nr++], part.id, src, z - a, a - at,
+				       extend ? prior : 0, false);
+		} else {
+			if (retry)
+				err = sq_random(part.id.bytes, 32);
+			if (err)
+				break;
+			if (z - a != part.length) {
+				u8 *buf = edges[at != first] = sq_alloc(part.length);
+				if (!buf) {
+					err = -ENOMEM;
+					break;
+				}
+				memset(buf, 0, part.length);
+				if (prior)
+					err = ks_read(f, &old->node, buf, prior, at);
+				if (err)
+					break;
+				memcpy(buf + (a - at), src, z - a);
+				src = buf;
+			}
+			err = put_data(f, &jobs[nr++], part.id, src, part.length, 0, 0, true);
 		}
-		if (!err)
+		if (!err && !inplace)
 			err = segment_add(&after, part);
 	}
-	if (!err && stop + SQ_CHUNK < old->node.size)
-		err = slice_segments(&after, &before, stop + SQ_CHUNK, old->node.size);
-	// build_segments consumes its input, so retain a small reference-only copy
-	// for retirement decisions before publication.
-	if (!err) {
-		struct segments keep = {0};
-		size_t i;
-		for (i = 0; i < after.n && !err; i++)
-			err = segment_add(&keep, after.p[i]);
+	for (size_t i = 0; i < nr; i++)
+		if (jobs[i].submitted) {
+			int rc = edit_complete(f, &jobs[i]);
+			if (!err || err == -EAGAIN)
+				if (rc)
+					err = rc;
+		}
+	kfree(jobs);
+	sq_free(edges[0]);
+	sq_free(edges[1]);
+	if (!err && grow) {
+		err = extend_index(f, next, old->node.root, size, next->depth, 0, size - first,
+				   &after, &root);
+		if (err == -EOPNOTSUPP) {
+			/* Older trees may use arbitrary page IDs or end in a hole. Repack
+			 * their index once, keeping the already submitted payload. */
+			struct segments all = {0}, merged = {0};
+			err = index_segments(f, old->node.root, size, old->node.depth, &all);
+			if (!err)
+				err = slice_segments(&merged, &all, 0, first);
+			for (size_t i = 0; !err && i < after.n; i++)
+				err = segment_add(&merged, after.p[i]);
+			if (!err)
+				err = build_segments(f, next, &merged);
+			sq_free(all.p);
+			sq_free(merged.p);
+			goto done;
+		}
+		if (!err && root.n > 1) {
+			struct segments top = {0};
+			err = next->depth >= 16
+				  ? -EFBIG
+				  : build_level(f, next, &root, ++next->depth, 0, &top);
+			sq_free(root.p);
+			root = top;
+		}
+		if (!err) {
+			next->root = root.p[0].id;
+			next->size = end;
+		}
+	} else if (!err && !inplace) {
+		if (stop + SQ_CHUNK < size)
+			err = slice_segments(&after, &before, stop + SQ_CHUNK, size);
 		if (!err)
 			err = build_segments(f, next, &after);
-		if (!err)
-			err = retire_pages(f, &old->node, next, &keep);
-		sq_free(keep.p);
 	}
+done:
+	sq_free(root.p);
 	sq_free(before.p);
 	sq_free(after.p);
 	return err;
@@ -226,9 +332,8 @@ static int prepare_mutable_write(struct ks_fs *f, struct ks_snapshot *old, struc
 static int prepare_mutable_resize(struct ks_fs *f, struct ks_snapshot *old, struct ks_node *next,
 				  u64 size)
 {
-	struct segments before = {0}, after = {0}, keep = {0};
+	struct segments before = {0}, after = {0};
 	int err = 0;
-	size_t i;
 	if (old->node.depth) {
 		err = index_segments(old->node.lower ? f->lower : f, old->node.root, old->node.size,
 				     old->node.depth, &before);
@@ -238,47 +343,23 @@ static int prepare_mutable_resize(struct ks_fs *f, struct ks_snapshot *old, stru
 					before.p[j].lower = true;
 	} else if (old->node.size) {
 		struct segment part = {.length = old->node.size};
-		err = stable_id(next->identity, 0, 0, 0, &part.id);
-		if (!err)
-			err = stage_block(f, next, part.id, 0, old->node.inline_data,
-					  old->node.size, true, false);
+        struct ks_edit_completion job = {0};
+        err=sq_random(part.id.bytes,32);
+        if (!err) err=put_data(f,&job,part.id,old->node.inline_data,part.length,0,0,true);
+        if (!err) err=edit_complete(f,&job);
 		if (!err)
 			err = segment_add(&before, part);
 	}
 	if (!err)
 		err = slice_segments(&after, &before, 0, min(size, old->node.size));
-	if (!err && size < old->node.size && after.n) {
-		struct segment *last = &after.p[after.n - 1];
-		u64 at = 0;
-		stqr_object_id want;
-		for (i = 0; i + 1 < after.n; i++)
-			at += after.p[i].length;
-		err = stable_id(next->identity, 0, 0, at / SQ_CHUNK, &want);
-		if (!err && !last->lower && !last->offset && eqid(last->id, want)) {
-			u8 *body = sq_alloc(last->length);
-			if (!body)
-				err = -ENOMEM;
-			else {
-				err = ks_read(f, &old->node, body, last->length, at);
-				if (!err)
-					err = stage_block(f, next, last->id, 0, body, last->length,
-							  true, false);
-				sq_free(body);
-			}
-		}
-	}
+    /* The visible extent bounds reads. Detach the suffix without rewriting
+     * it under readers of an older inode. Re-extension adds a zero hole. */
 	if (!err && size > old->node.size) {
 		struct segment gap = {.length = size - old->node.size};
 		err = segment_add(&after, gap);
 	}
-	for (i = 0; !err && i < after.n; i++)
-		err = segment_add(&keep, after.p[i]);
-	if (!err)
-		err = build_segments(f, next, &after);
-	if (!err)
-		err = retire_pages(f, &old->node, next, &keep);
-	sq_free(before.p);
-	sq_free(after.p);
-	sq_free(keep.p);
-	return err;
+ if (!err)err=build_segments(f,next,&after);
+ sq_free(before.p);
+ sq_free(after.p);
+ return err;
 }

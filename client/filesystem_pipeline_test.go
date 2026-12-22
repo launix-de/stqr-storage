@@ -17,7 +17,7 @@ type pipelineFilesystemStore struct {
 }
 
 func (*pipelineFilesystemStore) ConcurrentObjectRequests() bool { return true }
-func (s *pipelineFilesystemStore) CAS(ctx context.Context, id ObjectID, off uint64, before, after []byte, opt CASOptions) (ObjectInfo, error) {
+func (s *pipelineFilesystemStore) PutRange(ctx context.Context, id ObjectID, off uint64, after []byte, opt PutOptions) (ObjectInfo, error) {
 	if s.blocks[id] {
 		s.submitted <- id
 		select {
@@ -26,7 +26,7 @@ func (s *pipelineFilesystemStore) CAS(ctx context.Context, id ObjectID, off uint
 			return ObjectInfo{}, ctx.Err()
 		}
 	}
-	return s.MemoryFilesystemStore.CAS(ctx, id, off, before, after, opt)
+	return s.MemoryFilesystemStore.PutRange(ctx, id, off, after, opt)
 }
 func TestFilesystemBufferedBlocksSubmitBeforeFirstACK(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

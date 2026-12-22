@@ -77,6 +77,8 @@ func TestDelayedRedoCASCannotOverwriteLaterWriter(t *testing.T) {
 	if _, err = f.WriteAt(ctx, info.ID, initial, 0); err != nil {
 		t.Fatal(err)
 	}
+	// Force the CAS-only fallback. Native payload writes bypass REDO.
+	f.store = struct{ FilesystemStore }{s}
 	s.target = fsStableID(info.ID, 0, 0, 0)
 	s.armed = true
 	cancelled, cancel := context.WithCancel(ctx)

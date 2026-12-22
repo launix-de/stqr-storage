@@ -882,7 +882,8 @@ static ssize_t ks_write_iter_append(struct kiocb *iocb, struct iov_iter *from)
 		err = filemap_write_and_wait(mapping);
 		if (!err) {
 			saved = enter_fs(f);
-			err = ks_write(f, KS_I(i)->id, &position, buffer, n,
+			const void *source = buffer;
+			err = ks_write(f, KS_I(i)->id, &position, &source, n,
 				       !!(iocb->ki_flags & IOCB_APPEND));
 			if (!err) {
 				iocb->ki_pos = position;
@@ -1267,7 +1268,6 @@ static int ks_write_end(const struct kiocb *iocb, struct address_space *mapping,
 }
 #endif
 
-#define KS_WRITEBACK_BYTES (8U << 20)
 #define KS_WRITEBACK_FOLIOS (KS_WRITEBACK_BYTES / PAGE_SIZE)
 struct ks_write_batch {
     struct list_head pending;
@@ -1286,37 +1286,62 @@ struct ks_write_batch {
  */
 static void ks_write_batch_worker(struct work_struct *work)
 {
- struct ks_write_batch *batch = container_of(work, struct ks_write_batch, work);
- struct inode *i = batch->inode;
- struct address_space *mapping = i->i_mapping;
- struct ks_fs *f = i->i_sb->s_fs_info;
- u64 position = batch->start, started = ktime_get_ns();
- unsigned saved;
- int err;
- struct ks_inode *ki = KS_I(i);
- struct ks_write_batch *next;
- saved = enter_fs(f);
- err = ks_write(f, KS_I(i)->id, &position, batch->data, batch->length, false);
- leave_fs(f, saved);
- atomic64_add(ktime_get_ns() - started, &f->writeback_ns);
- if (err) { atomic64_inc(&f->writeback_errors); mapping_set_error(mapping, err); }
- for (unsigned n = 0; n < batch->count; n++) {
-  struct folio *folio = batch->folios[n];
-  if (err) folio_mark_dirty(folio);
-  folio_end_writeback(folio);
-  folio_put(folio);
- }
- /* Only the FIFO head is runnable. Each queued batch pins this inode
-  * until its own folios have completed, including during queue drain. */
- spin_lock(&ki->writeback_lock);
- list_del(&batch->pending);
- next = list_first_entry_or_null(&ki->writeback_pending, struct ks_write_batch, pending);
- if (next)
-  queue_work(f->writeback_queue, &next->work);
- spin_unlock(&ki->writeback_lock);
- iput(i);
- sq_free(batch->data);
- kfree(batch);
+	struct ks_write_batch *batch = container_of(work, struct ks_write_batch, work);
+	struct inode *i = batch->inode;
+	struct address_space *mapping = i->i_mapping;
+	struct ks_fs *f = i->i_sb->s_fs_info;
+	u64 position = batch->start, started = ktime_get_ns();
+	unsigned saved;
+	int err;
+	struct ks_inode *ki = KS_I(i);
+	struct ks_write_batch *jobs[2] = {batch}, *next;
+	const void *buffers[2] = {batch->data};
+	size_t length = batch->length;
+	unsigned count = 1;
+	/* Borrow an adjacent batch from this inode's FIFO without copying data
+	 * or waiting for more writes. Only the head has a scheduled worker.
+	 * An aligned boundary keeps each chunk in exactly one source buffer. */
+	spin_lock(&ki->writeback_lock);
+	if (!(position % (1U << 20)) && length == KS_WRITEBACK_BYTES &&
+	    !list_is_last(&batch->pending, &ki->writeback_pending)) {
+		next = list_next_entry(batch, pending);
+		if (next->start == position + length) {
+			jobs[count] = next;
+			buffers[count++] = next->data;
+			length += next->length;
+		}
+	}
+	spin_unlock(&ki->writeback_lock);
+	saved = enter_fs(f);
+	err = ks_write(f, ki->id, &position, buffers, length, false);
+	leave_fs(f, saved);
+	atomic64_add(ktime_get_ns() - started, &f->writeback_ns);
+	if (err) {
+		atomic64_add(count, &f->writeback_errors);
+		mapping_set_error(mapping, err);
+	}
+	for (unsigned j = 0; j < count; j++) {
+		batch = jobs[j];
+		for (unsigned n = 0; n < batch->count; n++) {
+			struct folio *folio = batch->folios[n];
+			if (err)
+				folio_mark_dirty(folio);
+			folio_end_writeback(folio);
+			folio_put(folio);
+		}
+	}
+	spin_lock(&ki->writeback_lock);
+	for (unsigned j = 0; j < count; j++)
+		list_del(&jobs[j]->pending);
+	next = list_first_entry_or_null(&ki->writeback_pending, struct ks_write_batch, pending);
+	if (next)
+		queue_work(f->writeback_queue, &next->work);
+	spin_unlock(&ki->writeback_lock);
+	for (unsigned j = 0; j < count; j++) {
+		iput(i);
+		sq_free(jobs[j]->data);
+		kfree(jobs[j]);
+	}
 }
 static void ks_cancel_write_batch(struct writeback_control *wbc,
 				  struct ks_write_batch *batch)
