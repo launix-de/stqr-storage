@@ -4,6 +4,7 @@ package server
 import (
 	"context"
 	"fmt"
+	"maps"
 	"strings"
 	"sync"
 
@@ -16,11 +17,12 @@ import (
 // Admission is performed by the socket receiver before starting any worker.
 // A fence retains the preceding in-flight jobs and their final touched-volume
 // generations. Later messages cannot overtake that cut or extend its lifetime.
-// The server interprets no client format and contacts no other node for a fence.
+// The server interprets no client format and waits only for participating disks.
 const maxConnectionFailures = 256
 const maxConnectionFailureDetail = 1024
 
 type connectionWork struct {
+	peers       map[replicaDisk]uint64
 	replyMemory bufferedReplyMemory
 	session     *wsSession
 	inputKey    transportMessageKey
@@ -58,6 +60,7 @@ func (m *connectionFailureMemory) release() {
 }
 
 type connectionFence struct {
+	peers    map[replicaDisk]uint64
 	memory   *memorybudget.Credit
 	cut      uint64
 	prior    []*connectionWork
@@ -96,11 +99,11 @@ func (ws *wsSession) admitConnectionMessage(m client.Message) bool {
 		if len(ws.connectionFences) >= maxPendingConnectionFences {
 			return false
 		}
-		credit, ok := ws.reserveControlMemory(uint64(len(ws.connectionJobs))*1024 + uint64(len(ws.connectionTouches))*160 + uint64(len(ws.connectionFailures))*128 + 256)
+		credit, ok := ws.reserveControlMemory(uint64(len(ws.connectionJobs))*1024 + uint64(len(ws.connectionTouches)+len(ws.connectionPeers))*160 + uint64(len(ws.connectionFailures))*128 + 256)
 		if !ok {
 			return false
 		}
-		f := &connectionFence{memory: credit, cut: ws.connectionSequence, touches: map[*volume.Volume]uint64{}}
+		f := &connectionFence{peers: maps.Clone(ws.connectionPeers), memory: credit, cut: ws.connectionSequence, touches: map[*volume.Volume]uint64{}}
 		for v, g := range ws.connectionTouches {
 			f.touches[v] = g
 		}
@@ -277,6 +280,8 @@ func (ws *wsSession) executeConnectionSync(ctx context.Context, m client.Message
 	if f == nil {
 		return client.ResponseBody(412, nil, "connection fence was not admitted"), 412
 	}
+	peers := make(map[replicaDisk]uint64)
+	maps.Copy(peers, f.peers)
 	failures := append([]connectionFailure(nil), f.failures...)
 	touches := make(map[*volume.Volume]uint64, len(f.touches))
 	for v, g := range f.touches {
@@ -288,6 +293,9 @@ func (ws *wsSession) executeConnectionSync(ctx context.Context, m client.Message
 		case <-ctx.Done():
 			return client.ResponseBody(499, nil, ctx.Err().Error()), 499
 		}
+		for ref, g := range job.peers {
+			peers[ref] = max(peers[ref], g)
+		}
 		for v, g := range job.touches {
 			touches[v] = max(touches[v], g)
 		}
@@ -295,34 +303,26 @@ func (ws *wsSession) executeConnectionSync(ctx context.Context, m client.Message
 			failures = append(failures, *job.failure)
 		}
 	}
-	if len(touches) > 0 && ws.authorization != nil {
-		if err := ws.server.syncReplicas(ctx, ws.authorization.bucketID); err != nil {
-			status := objectStatus(err)
-			return client.ResponseBody(status, nil, err.Error()), status
-		}
+	var bucket volume.ID
+	if ws.authorization != nil {
+		bucket = ws.authorization.bucketID
 	}
-	// Every volume may already have been checkpointed by another socket or an
-	// explicitly durable operation. CheckpointThrough then returns without I/O.
-	var wait sync.WaitGroup
-	errors := make(chan error, len(touches))
-	for v, g := range touches {
-		wait.Add(1)
-		go func(v *volume.Volume, g uint64) {
-			defer wait.Done()
-			if err := v.CheckpointThrough(g); err != nil {
-				errors <- err
-			}
-		}(v, g)
-	}
-	wait.Wait()
-	close(errors)
-	for err := range errors {
+	if err := ws.server.checkpointCut(ctx, bucket, touches, peers); err != nil {
 		status := objectStatus(err)
 		return client.ResponseBody(status, nil, err.Error()), status
 	}
 	// Remove only generations actually covered. Writes after the captured cut
 	// remain for the next fence; they never delay this ACK indefinitely.
 	ws.fenceMu.Lock()
+	for ref, g := range peers {
+		if ws.connectionPeers[ref] <= g {
+			delete(ws.connectionPeers, ref)
+			if c := ws.connectionPeerCredits[ref]; c != nil {
+				c.Release()
+			}
+			delete(ws.connectionPeerCredits, ref)
+		}
+	}
 	for v, g := range touches {
 		if current := ws.connectionTouches[v]; current <= g {
 			delete(ws.connectionTouches, v)
@@ -429,6 +429,12 @@ func (ws *wsSession) releaseConnectionTrackingMemory() {
 		credit.Release()
 	}
 	ws.connectionTouchCredits = nil
+	for _, credit := range ws.connectionPeerCredits {
+		if credit != nil {
+			credit.Release()
+		}
+	}
+	ws.connectionPeerCredits = nil
 }
 
 func (ws *wsSession) touchConnectionVolumeLocked(v *volume.Volume, g uint64) bool {

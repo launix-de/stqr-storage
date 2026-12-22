@@ -818,7 +818,7 @@ func (r *replicaManager) decisionPeers(ctx context.Context, entry client.RangeEn
 		h.Volume = volume.ID(loc.Volume)
 		raw, err := r.call(ctx, loc.Node, opcode, replicaWire(h).B)
 		if err == nil && opcode == peerReplicaCommit && h.Options.Accepted {
-			return r.server.noteReplica(h.Request.Key.Bucket, loc, raw)
+			return r.server.noteReplica(ctx, h.Request.Key.Bucket, loc, raw)
 		}
 		return err
 	})

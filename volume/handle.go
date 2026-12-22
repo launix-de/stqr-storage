@@ -422,17 +422,21 @@ func (h *Handle) mutate(op uint8, k Key, offset, length uint64, src io.Reader, e
 		}
 	}
 
-	if opts.reservation != nil && !knownReplay && (opts.reservation.inputMemory != nil || op != opPut && !(op == opCAS && opts.WholeObject)) && length > 0 && length <= BlockSize {
-		credit, e := v.reserveControl(length)
-		if e != nil {
-			return Result{}, e
-		}
-		if credit != nil {
-			defer credit.Release()
-		}
-		received = make([]byte, length)
-		if _, e = opts.reservation.ReadAt(received, 0); e != nil {
-			return Result{}, e
+	if r := opts.reservation; r != nil && !knownReplay && length > 0 {
+		if r.inputMemory != nil {
+			received = r.inputMemory
+		} else if op == opAppend && length <= BlockSize {
+			credit, e := v.reserveControl(length)
+			if e != nil {
+				return Result{}, e
+			}
+			if credit != nil {
+				defer credit.Release()
+			}
+			received = make([]byte, length)
+			if _, e = r.ReadAt(received, 0); e != nil {
+				return Result{}, e
+			}
 		}
 	}
 	defer func() {
@@ -463,8 +467,12 @@ func (h *Handle) mutate(op uint8, k Key, offset, length uint64, src io.Reader, e
 				defer opts.patch.close()
 			}
 		}
-		if attemptErr == nil && received != nil && !knownReplay {
-			patch, e := v.prepareRawPatch(k, op, offset, received, expected, opts, guard)
+		if attemptErr == nil && !knownReplay && (received != nil || opts.reservation != nil && (op == opPutRange || op == opCAS && !opts.WholeObject)) {
+			var input io.Reader = bytes.NewReader(received)
+			if received == nil {
+				input = io.NewSectionReader(opts.reservation, 0, int64(length))
+			}
+			patch, e := v.prepareRawPatch(k, op, offset, length, input, expected, opts, guard)
 			attemptErr = e
 			opts.patch = patch
 			if patch != nil {

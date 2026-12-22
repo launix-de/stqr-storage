@@ -2,10 +2,10 @@
 package volume
 
 import (
-	"bytes"
 	"github.com/launix-de/stqr-storage/internal/memorybudget"
 	"github.com/launix-de/stqr-storage/internal/stripelock"
 	"hash"
+	"io"
 	"sync/atomic"
 )
 
@@ -38,6 +38,26 @@ func (p *preparedPatch) close() {
 		p.credit.Release()
 	}
 }
+
+// Both local publication and decided replicas transfer ownership of the
+// page guards and the same prepaid redo images to their transaction.
+func (t *transaction) adoptPatch(p *preparedPatch) error {
+	t.pageGuard, p.pageGuard = p.pageGuard, nil
+	for off, page := range p.pages {
+		if t.prepaidPages == nil {
+			t.prepaidPages = make(map[uint64]bool, len(p.pages))
+		}
+		t.prepaidPages[off] = true
+		t.pages[off] = page
+	}
+	for _, part := range p.parts {
+		if _, err := t.adoptPayload(part, 0); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func physicalStripe(id ID, page uint64) stripelock.Index {
 	return stripelock.Page(id, page/PageSize)
 }
@@ -67,8 +87,8 @@ func (t *transaction) guardPage(off uint64) error {
 	}
 	return nil
 }
-func (v *Volume) prepareRawPatch(k Key, op uint8, offset uint64, data, expected []byte, opts Options, guard *stripelock.Guard) (*preparedPatch, error) {
-	if len(data) == 0 || op != opPutRange && op != opCAS && op != opAppend {
+func (v *Volume) prepareRawPatch(k Key, op uint8, offset, length uint64, source io.Reader, expected []byte, opts Options, guard *stripelock.Guard) (*preparedPatch, error) {
+	if length == 0 || op != opPutRange && op != opCAS && op != opAppend {
 		return nil, nil
 	}
 	if opts.WholeObject || opts.prepare != nil && op != opAppend {
@@ -96,7 +116,7 @@ func (v *Volume) prepareRawPatch(k Key, op uint8, offset uint64, data, expected 
 	defer pin.Close()
 	old := pin.object
 	if old.Inline {
-		if op == opAppend || offset > old.Info.Length || uint64(len(data)) > old.Info.Length-offset {
+		if op == opAppend || offset > old.Info.Length || length > old.Info.Length-offset {
 			return nil, nil
 		}
 		if err := pin.shadow.precondition(old, opts); err != nil {
@@ -115,7 +135,9 @@ func (v *Volume) prepareRawPatch(k Key, op uint8, offset uint64, data, expected 
 		if err := pin.shadow.readObject(old, payload, 0); err != nil {
 			return nil, err
 		}
-		copy(payload[offset:], data)
+		if _, err := io.ReadFull(source, payload[offset:offset+length]); err != nil {
+			return nil, err
+		}
 		token := v.readPins.add(nil)
 		valid := v.readPins.bind(token, k)
 		if !pin.Valid() || !valid.Load() {
@@ -138,15 +160,19 @@ func (v *Volume) prepareRawPatch(k Key, op uint8, offset uint64, data, expected 
 		}
 	}
 	if op == opAppend {
+		data := make([]byte, length)
+		if _, err := io.ReadFull(source, data); err != nil {
+			return nil, err
+		}
 		return v.prepareArenaAppend(pin, k, data, opts, guard, old)
 	}
 
-	if offset > old.Info.Length || uint64(len(data)) > old.Info.Length-offset {
+	if offset > old.Info.Length || length > old.Info.Length-offset {
 		return nil, nil
 	}
 	var touched []dataSpan
 	cursor := offset
-	end := offset + uint64(len(data))
+	end := offset + length
 	var set stripelock.Set
 	var required []stripelock.Index
 	for _, span := range old.Spans {
@@ -203,7 +229,7 @@ func (v *Volume) prepareRawPatch(k Key, op uint8, offset uint64, data, expected 
 			return nil, ErrPrecondition
 		}
 	}
-	cost := uint64((len(data)+2*PageSize-1)/PageSize+len(touched)*2)*PageSize + 65536 + uint64(len(old.Spans))*160
+	cost := uint64((int(length)+2*PageSize-1)/PageSize+len(touched)*2)*PageSize + 65536 + uint64(len(old.Spans))*160
 	if pool := v.memoryBudget.Load(); pool != nil {
 		var ok bool
 		patch.credit, ok = pool.TryReserve(nil, cost)
@@ -217,7 +243,7 @@ func (v *Volume) prepareRawPatch(k Key, op uint8, offset uint64, data, expected 
 	pin.shadow.operationGuard = pageGuard
 	pin.shadow.operationParentGuard = guard
 	next := cloneObject(old)
-	source := bytes.NewReader(data)
+
 	for i := range next.Spans {
 		span := &next.Spans[i]
 		start, stop := max(offset, span.Offset), min(end, span.Offset+span.Length)

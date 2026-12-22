@@ -83,6 +83,28 @@ type PayloadReservation struct {
 // HasPendingPayload reports local write pressure without acquiring the tree lock.
 func (v *Volume) HasPendingPayload() bool { return v.payloads.any() }
 
+// A sparse object's logical size can be much larger than the device.
+// Only reserve an in-memory overwrite for an actually backed interval.
+func hasPayloadHome(o *object, offset, length uint64) bool {
+	if o == nil || o.Info.Deleted || offset > o.Info.Length || length > o.Info.Length-offset || objectAliases(o) {
+		return false
+	}
+	if o.Inline {
+		return true
+	}
+	end := offset + length
+	for _, span := range o.Spans {
+		if span.Offset > offset {
+			return false
+		}
+		offset = max(offset, span.Offset+span.Length)
+		if offset >= end {
+			return true
+		}
+	}
+	return false
+}
+
 func (v *Volume) BeginPayload(k Key, op PayloadOperation, offset, length uint64, opts Options, expected []byte, guard *stripelock.Guard) (*PayloadReservation, error) {
 	if op != PayloadPut && op != PayloadPutRange && op != PayloadAppend && op != PayloadCAS {
 		return nil, ErrRange
@@ -210,7 +232,11 @@ func (v *Volume) BeginPayload(k Key, op PayloadOperation, offset, length uint64,
 		tail := old.Spans[len(old.Spans)-1]
 		arenaAvailable = !tail.Direct && tail.Skip == 0 && tail.Stored == tail.Length && tail.Offset+tail.Length == old.Info.Length && length <= tail.Capacity-tail.Stored && tail.Stored+length <= BlockSize
 	}
-	if !opts.forcePayloadAllocation && length <= BlockSize && (knownReplay || arenaAvailable) {
+	// A covered edit needs redo pages but no second payload allocation.
+	// Revalidate the layout after receiving the body under the key guard.
+	ranged := op == PayloadPutRange || op == PayloadCAS && !opts.WholeObject
+	covered := ranged && opts.prepare == nil && !opts.forcePayloadAllocation && hasPayloadHome(old, offset, length)
+	if !opts.forcePayloadAllocation && (length <= BlockSize && (knownReplay || arenaAvailable) || covered) {
 		{
 			if pool != nil {
 				c, ok := reserveRetained(pool, length)

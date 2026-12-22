@@ -1,10 +1,9 @@
 # Accepted writes and explicit durability barriers
 
-Native mutations keep their existing durable acknowledgement by default. With
-HELLO capability `8192`, a client may explicitly request an **accepted** ACK:
-the complete atomic mutation is visible to reads/CAS and subscriptions, but its
-latest bytes and retry record may still be volatile. This is a weaker promise,
-not a change to authentication, placement authority or object atomicity.
+Ordinary native mutation success promises visibility. Call `Sync` before
+relying on persistence. The Go client selects accepted writes automatically
+when the peer negotiated the required capabilities. Setting `Accepted`
+explicitly also rules out fallback to the legacy synchronous operation.
 
 ```go
 info, err := conn.Put(ctx, objectID, payload, client.PutOptions{
@@ -42,17 +41,16 @@ wrapper around their mode-2 header and carry the body as described in [client op
 capability. Response header TLV `48` carries an unconfirmed CommitMark on relevant
 successful reads, snapshots and mutations; old decoders can skip this optional TLV.
 
-SYNC captures a finite prefix and confirms it only after its affected local
-volume generations are checkpointed. It may cover additional completed writes.
-It does not wait for an endless stream of later writes or lock unrelated ranges
-for the entire barrier. It confirms the bucket's tier: HDD/SSD require durable
-storage; RAM still has its explicitly volatile lifetime/replica contract.
+`BUCKET_SYNC` confirms the requested mark. The server selects the local and
+replica generations through that mark and starts independent checkpoints
+concurrently. A physical flush may persist more bytes. A later write cannot
+add a new prerequisite to the pending reply. RAM retains its volatile lifetime.
 
-The initial implementation rejects marks from a different server boot with
-`410` / Go `ErrGone` / C `-ESTALE`. It does not persist receipt histories across
-incarnations or silently infer that an unconfirmed write survived. A mount with
-such unconfirmed writes can therefore need remount/recovery even if a background
-checkpoint happened to persist them. Confirmed marks are cleared on the clients.
+The issuing node checks the mark domain. A verified same-OS writeback proof
+can restore it after a process restart. Missing or obsolete proof returns
+`410` for the old mark. Each replica proof also identifies its disk and boot.
+An unreachable replica cannot confirm persistence. A failed storage barrier
+that requires recovery returns a terminal error to every affected waiter.
 
 ## Recovering a lost guarded write on a live mount
 
@@ -90,16 +88,16 @@ covering fence reply. A fence checkpoints successful preceding work even when
 another preceding write failed, then reports that failure. A failed checkpoint
 never produces a success ACK. Disconnect before an ACK leaves an unknown outcome.
 
-Each connection keeps a RAM-only map from actual local volumes to their touched
-generations, including observed read/subscription dependencies. Volumes are
-checkpointed concurrently; an already durable generation requires no further
-flush. Bucket/volume switches never flush merely because the destination changed. Closing a
+At admission the connection captures completed local and replica dependencies
+and remembers the preceding jobs still in flight. Those jobs contribute their
+final dependencies when they complete. The cut includes observed local read
+and subscription dependencies. A durable local generation needs no further flush. Bucket/volume switches never flush merely because the destination changed. Closing a
 client/socket does not request Sync: its tracking is discarded. Applications may
 omit Sync entirely. Necessary bounded-buffer checkpoints or clean volume
 shutdown can still persist data without promising a client acknowledgement.
 
 The client connects directly to placement owners and fences used owner sockets
-concurrently; the server does not broadcast/proxy a connection fence. Existing
+concurrently. Each owner requests proof only from participating replicas. Existing
 bucket-bound authentication remains unchanged. For old peers the SDK retains
 legacy marks and conservative ordering.
 
@@ -240,3 +238,34 @@ fence, including caller-supplied publication options. Filesystem adapters scope
 acceptance to their own calls; they do not change the same raw Client's legacy
 native API. Ordinary filesystem references require negotiated accepted-reference
 support; unsupported peers are rejected rather than silently forcing persistence.
+
+## Reproducing durability and restart failures
+
+Run from the repository root with loopback networking and permission to launch
+the server test binary as a child process.
+
+```sh
+go test -count=1 -v -timeout 4m ./volume ./server -run 'Test(CheckpointPowerCuts|RangeHome|DefaultPutWaitsOnlyAtSync|ConnectionFenceExcludesLaterPeer|BucketSyncUsesRequestedDependencies|BucketCheckpointIndependentVolumesStartTogether|StorageProcess|DaemonControlBootstrapAndAutomaticJoin|ReplicaVisibilityBeforeSync|NodeWritebackEpochTwoRestartsAndExplicitSync)'
+```
+
+- The power-cut matrix interrupts each physical write and flush in turn. It
+  checks both write-through and volatile devices, short counts and explicit
+  errors. A second handle sees whole values. Recovery must select a complete
+  generation, keep the confirmed neighbour readable and allow a healthy update.
+- The range tests compare physical addresses and contents after reopening.
+  They cover the 1 MiB boundary, replica abort and commit, and a local streamed
+  overwrite after reserving redo and protecting all spare allocation space.
+- The fence tests hold back physical I/O, issue GET and PUT on the same socket,
+  fail a shared barrier and verify an independent recovery image. They also
+  exercise older marks, delayed work and unavailable replicas.
+- The process fixture seeds two disposable node directories, cold-starts both
+  servers in separate processes, checks placement and performs a synced KV
+  round trip. It kills and reaps each child before reopening its files. The
+  invalid-config case checks cleanup. The daemon handoff case discards an
+  APPEND reply and reuses the request ID across reconnect and relocation.
+
+For a failure, retain the subtest name and sanitized test output, including
+the operation or cut, expected result and observed generation, offset or
+status. Use `-run` to isolate the failing case. The tests own their memory
+images, temporary files, listeners and subprocesses. No production config
+or external node is required.
