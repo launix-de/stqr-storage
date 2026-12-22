@@ -13,15 +13,13 @@ import (
 // FileIO owns an exclusively locked regular file or raw block device. Existing
 // files are never resized by OpenFile. Creation is exclusive and explicit.
 type FileIO struct {
-	file                   *os.File
-	path                   string // absolute original name; never follow a replacement inode
-	mapMu                  sync.RWMutex
-	mapping                []byte // demand-paged, read-only; mapping changes require Volume exclusivity
-	metadataMapping        []byte // independent random-access view for sparse metadata
-	metadataMapUnavailable bool   // advice/mapping is optional; retry only after remap
-	size                   int64
-	once                   sync.Once
-	closeErr               error
+	file     *os.File
+	path     string // absolute original name; never follow a replacement inode
+	mapMu    sync.RWMutex
+	mapping  []byte // demand-paged, read-only; mapping changes require Volume exclusivity
+	size     int64
+	once     sync.Once
+	closeErr error
 }
 
 func OpenFile(path string) (*FileIO, error) {
@@ -90,12 +88,8 @@ func (f *FileIO) ReadAt(p []byte, off int64) (int, error) {
 	if off >= int64(len(f.mapping)) {
 		return 0, io.EOF
 	}
-	// Single-page positioned reads include packed write neighbours.
-	mapping := f.mapping
-	if len(p) <= PageSize && f.metadataMapping != nil {
-		mapping = f.metadataMapping
-	}
-	n := copy(p, mapping[off:])
+	prefetchVolumeRange(f.mapping, int(off), min(len(p), len(f.mapping)-int(off)))
+	n := copy(p, f.mapping[off:])
 	if n < len(p) {
 		return n, io.EOF
 	}
@@ -116,9 +110,7 @@ func (f *FileIO) Close() error {
 	f.once.Do(func() {
 		f.mapMu.Lock()
 		defer f.mapMu.Unlock()
-		f.closeErr = errors.Join(unmapVolumeFile(f.metadataMapping), unmapVolumeFile(f.mapping), f.file.Close())
-		f.metadataMapping = nil
-		f.metadataMapUnavailable = true
+		f.closeErr = errors.Join(unmapVolumeFile(f.mapping), f.file.Close())
 		f.mapping = nil
 	})
 	return f.closeErr
@@ -292,15 +284,6 @@ func (f *FileIO) remap(size int64) error {
 	if err != nil {
 		return err
 	}
-	// Accounting borrowers use the same owning Volume lock as normal borrowers.
-	// Discard the private advice view before a resize, then create it lazily at
-	// the new extent. No advice is ever applied to foreground payload mappings.
-	if err = unmapVolumeFile(f.metadataMapping); err != nil {
-		unmapVolumeFile(mapping)
-		return err
-	}
-	f.metadataMapping = nil
-	f.metadataMapUnavailable = false
 	if err = unmapVolumeFile(f.mapping); err != nil {
 		unmapVolumeFile(mapping)
 		return err
@@ -322,46 +305,6 @@ func (f *FileIO) borrowAt(off uint64, n int) ([]byte, int, error) {
 		return nil, 0, ErrRange
 	}
 	return f.mapping[off : off+uint64(n) : off+uint64(n)], n, nil
-}
-
-// borrowMetadataAt has exactly borrowAt's lifetime contract: the owning Volume
-// must remain locked until every returned byte has been consumed. The separate
-// VMA disables speculative payload readahead for sparse metadata reads,
-// without changing the advice used by concurrent sequential payload readers.
-// A platform/resource limitation is an optional-capability miss, not corruption.
-func (f *FileIO) borrowMetadataAt(off uint64, n int) ([]byte, int, error) {
-	f.mapMu.RLock()
-	if f.mapping == nil || f.metadataMapUnavailable {
-		f.mapMu.RUnlock()
-		return nil, 0, ErrUnsupported
-	}
-	if f.metadataMapping != nil {
-		data, read, err := borrowMapping(f.metadataMapping, off, n)
-		f.mapMu.RUnlock()
-		return data, read, err
-	}
-	f.mapMu.RUnlock()
-	f.mapMu.Lock()
-	defer f.mapMu.Unlock()
-	if f.mapping == nil || f.metadataMapUnavailable {
-		return nil, 0, ErrUnsupported
-	}
-	if f.metadataMapping == nil {
-		mapping, err := mapMetadataVolumeFile(f.file, f.size)
-		if err != nil || mapping == nil {
-			f.metadataMapUnavailable = true
-			return nil, 0, ErrUnsupported
-		}
-		f.metadataMapping = mapping
-	}
-	return borrowMapping(f.metadataMapping, off, n)
-}
-
-func borrowMapping(mapping []byte, off uint64, n int) ([]byte, int, error) {
-	if n < 0 || off > uint64(len(mapping)) || uint64(n) > uint64(len(mapping))-off {
-		return nil, 0, ErrRange
-	}
-	return mapping[off : off+uint64(n) : off+uint64(n)], n, nil
 }
 
 // A RAM volume borrows its existing sparse page, without a disk mapping or a

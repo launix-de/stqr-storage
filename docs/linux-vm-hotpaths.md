@@ -128,16 +128,14 @@ old owned map or invents missing split counts. Unknown coverage stays cold;
 corrupt or header-mismatched witnesses remain cache misses.
 
 An absent accounting witness still requires one bounded, resumable metadata
-census before quota admission. On Linux, that census borrows from a separate
-read-only mapping with `MADV_RANDOM`. Sparse object headers therefore do not
-trigger speculative reads of nearby payload pages. Ordinary payload reads keep
-their existing mapping and sequential readahead policy.
+census before quota admission. Linux volumes use one read-only shared mapping with
+`MADV_RANDOM` for metadata and payloads. Logical neighbours in the filesystem
+can occupy unrelated physical ranges. For larger reads, `MADV_WILLNEED` hints
+only the pages covering each contiguous mapped run. Shadow pages split runs.
+A failed prefetch hint leaves demand paging available.
 
-The second mapping is lazy virtual address space, not a second resident copy or
-an object index. Each scan page retains the owning Volume's shared lifetime lock;
-resize and close invalidate both mappings under the exclusive lifetime contract.
-Unsupported mappings/advice retain the existing read path. No volume format,
-additional census, foreground metadata cache or persistence barrier is added.
+A borrowed view retains the volume lifetime guard. Resize installs the same
+advice on the replacement mapping before releasing the old one.
 
 Tests inspect the actual Linux VMA flags and exercise grow/rescan/shrink, borrow
 lifetimes, cancellation, fallback and accounting equality. Cold-device wall time

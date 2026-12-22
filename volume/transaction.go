@@ -500,7 +500,7 @@ func (v *Volume) readPage(off uint64) ([]byte, error) {
 		}
 		e = readFullAt(v.dev, b[:min(uint64(PageSize), v.limit-off)], off)
 	} else if v.deferred != nil || v.staging != nil || v.fence != nil {
-		e = v.readRegions(b[:min(uint64(PageSize), v.limit-off)], off, true)
+		e = v.readVisibleBytes(b[:min(uint64(PageSize), v.limit-off)], off)
 	} else {
 		e = readFullAt(v.dev, b[:min(uint64(PageSize), v.limit-off)], off)
 	}
@@ -531,11 +531,8 @@ func (v *Volume) readBytes(dst []byte, off uint64) error {
 }
 
 func (v *Volume) readVisibleBytes(dst []byte, off uint64) error {
-	return v.readRegions(dst, off, false)
-}
-func (v *Volume) readRegions(dst []byte, off uint64, metadata bool) error {
 	for len(dst) > 0 {
-		data, n, _, err := v.visibleRegionFor(off, len(dst), metadata)
+		data, n, _, err := v.visibleRegion(off, len(dst))
 		if err != nil {
 			return err
 		}

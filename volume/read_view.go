@@ -102,12 +102,6 @@ func (h *Handle) WithReadView(k Key, offset, length uint64, fn func(ReadView) er
 // a concurrent physical checkpoint is allowed to overwrite only those shadowed
 // pages (plus reserved free WAL pages, which are never live object payload).
 func (v *Volume) visibleRegion(off uint64, n int) ([]byte, int, bool, error) {
-	return v.visibleRegionFor(off, n, false)
-}
-
-// Sparse metadata accesses must not start sequential payload readahead.
-// Resolve overlays and pinned layers identically for both mapping choices.
-func (v *Volume) visibleRegionFor(off uint64, n int, metadata bool) ([]byte, int, bool, error) {
 	if n < 0 || off > v.limit || uint64(n) > v.limit-off {
 		return nil, 0, false, ErrCorrupt
 	}
@@ -120,14 +114,14 @@ func (v *Volume) visibleRegionFor(off uint64, n int, metadata bool) ([]byte, int
 		for _, root := range v.pinnedLayers {
 			if node := pageLookupNode(root, page); node != nil {
 				if node.flag == dirtyDirect {
-					return v.borrowPinnedPhysical(off, n, metadata)
+					return v.borrowPinnedPhysical(off, n)
 				}
 				if node.page != nil {
 					return node.page[at : at+n : at+n], n, true, nil
 				}
 			}
 		}
-		return v.borrowPinnedPhysical(off, n, metadata)
+		return v.borrowPinnedPhysical(off, n)
 	}
 	if v.overlay != nil {
 		data, err := v.overlay.readOnlyPage(page)
@@ -149,7 +143,7 @@ func (v *Volume) visibleRegionFor(off uint64, n int, metadata bool) ([]byte, int
 			if flag, err := v.stageStore.flag(page); err != nil {
 				return nil, 0, false, err
 			} else if flag == dirtyDirect {
-				return v.borrowPinnedPhysical(off, n, metadata)
+				return v.borrowPinnedPhysical(off, n)
 			}
 		} else {
 			data = v.staging[page]
@@ -163,7 +157,7 @@ func (v *Volume) visibleRegionFor(off uint64, n int, metadata bool) ([]byte, int
 			if flag, err := v.deferred.store.flag(page); err != nil {
 				return nil, 0, false, err
 			} else if flag == dirtyDirect {
-				return v.borrowPinnedPhysical(off, n, metadata)
+				return v.borrowPinnedPhysical(off, n)
 			}
 		}
 		if data == nil && v.fence != nil {
@@ -177,17 +171,11 @@ func (v *Volume) visibleRegionFor(off uint64, n int, metadata bool) ([]byte, int
 			return data[at : at+n : at+n], n, true, nil
 		}
 	}
-	return v.borrowPinnedPhysical(off, n, metadata)
+	return v.borrowPinnedPhysical(off, n)
 }
-func (v *Volume) borrowPinnedPhysical(off uint64, n int, metadata bool) ([]byte, int, bool, error) {
+func (v *Volume) borrowPinnedPhysical(off uint64, n int) ([]byte, int, bool, error) {
 	page, at := off/PageSize*PageSize, int(off%PageSize)
 	dev := v.dev.(*meteredIO)
-	if metadata {
-		data, read, err := dev.borrowMetadataAt(off, n)
-		if err != ErrUnsupported {
-			return data, read, true, err
-		}
-	}
 	data, read, err := dev.borrowAt(off, n)
 	if err == nil {
 		return data, read, true, nil
@@ -208,7 +196,7 @@ func (v *Volume) readOnlyPage(off uint64) ([]byte, error) {
 	if off%PageSize != 0 || off >= v.limit || PageSize > v.limit-off {
 		return nil, ErrCorrupt
 	}
-	data, n, _, err := v.visibleRegionFor(off, PageSize, true)
+	data, n, _, err := v.visibleRegion(off, PageSize)
 	if err != nil {
 		return nil, err
 	}
@@ -257,10 +245,9 @@ func (v *Volume) physicalReadView(off, length uint64) ([]ReadSegment, error) {
 // Shadow lookup splits a read into pages even when all of its payload still
 // resides in one mapped extent. Rejoin only slices proven to alias that exact
 // mapping. An intervening accepted/fence page remains a separate segment.
-// The extra borrow just obtains an alias: the original reads already account
-// for these bytes, and no payload is read, copied, or counted again here.
+// Hint contiguous mapped runs only after checking for shadow pages.
 func (v *Volume) coalesceMappedSegments(off uint64, parts []ReadSegment) []ReadSegment {
-	if len(parts) < 2 {
+	if len(parts) == 0 || len(parts) == 1 && parts[0].Length <= PageSize {
 		return parts
 	}
 	file, ok := v.dev.(*meteredIO).VolumeIO.(*FileIO)
@@ -274,10 +261,12 @@ func (v *Volume) coalesceMappedSegments(off uint64, parts []ReadSegment) []ReadS
 		}
 		length += part.Length
 	}
-	data, n, err := file.borrowAt(off, int(length))
-	if err != nil || uint64(n) != length {
+	file.mapMu.RLock()
+	defer file.mapMu.RUnlock()
+	if off > uint64(len(file.mapping)) || length > uint64(len(file.mapping))-off {
 		return parts
 	}
+	data := file.mapping[off : off+length]
 	out := parts[:0]
 	at := uint64(0)
 	lastMapped := false
@@ -292,6 +281,15 @@ func (v *Volume) coalesceMappedSegments(off uint64, parts []ReadSegment) []ReadS
 		}
 		at += part.Length
 		lastMapped = mapped
+	}
+	// Prefetch after resolving all shadows. Never read an old disk page
+	// underneath a newer, in-memory version.
+	at = 0
+	for _, part := range out {
+		if part.Length > PageSize && part.Borrowed && &part.Data[0] == &data[at] {
+			prefetchVolumeRange(file.mapping, int(off+at), int(part.Length))
+		}
+		at += part.Length
 	}
 	return out
 }
