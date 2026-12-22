@@ -1277,8 +1277,39 @@ struct ks_write_batch {
 	loff_t start;
 	size_t length, limit;
 	unsigned count;
+	bool sync;
 	struct folio *folios[];
 };
+/* Reserve a slot before allocating or copying. A sparse inode cannot
+ * monopolize the mount. Reclaim never sleeps waiting for a network ACK. */
+static int ks_wb_slot(struct ks_fs *f, struct ks_inode *ki, bool sync)
+{
+	if (sync ? down_killable(&ki->wb_slots) : down_trylock(&ki->wb_slots))
+		return sync ? -EINTR : -EAGAIN;
+	if (sync ? down_killable(&f->wb_slots) : down_trylock(&f->wb_slots)) {
+		up(&ki->wb_slots);
+		return sync ? -EINTR : -EAGAIN;
+	}
+	atomic64_inc(&f->wb_pending);
+	return 0;
+}
+
+static void ks_wb_release(struct ks_fs *f, struct ks_inode *ki)
+{
+	atomic64_dec(&f->wb_pending);
+	up(&f->wb_slots);
+	up(&ki->wb_slots);
+}
+
+static int ks_wb_blocked(struct ks_inode *ki)
+{
+	int err;
+	spin_lock(&ki->writeback_lock);
+	err = ks_writeback_blocked(&ki->wb_retry, ktime_to_ms(ktime_get()));
+	spin_unlock(&ki->writeback_lock);
+	return err;
+}
+
 /* Folios are unlocked before the RPC. Their writeback bits and our references
  * remain held until ACK/error completion. In particular, completion must never
  * take their locks: truncate and page_mkwrite may hold those locks waiting for
@@ -1312,13 +1343,31 @@ static void ks_write_batch_worker(struct work_struct *work)
 		}
 	}
 	spin_unlock(&ki->writeback_lock);
-	saved = enter_fs(f);
-	err = ks_write(f, ki->id, &position, buffers, length, false);
-	leave_fs(f, saved);
+	/* A synchronous caller can retry immediately after a repair. */
+	err = batch->sync || (count == 2 && next->sync) ? 0 : ks_wb_blocked(ki);
+	if (!err) {
+		saved = enter_fs(f);
+		err = ks_write(f, ki->id, &position, buffers, length, false);
+		leave_fs(f, saved);
+		spin_lock(&ki->writeback_lock);
+		ks_writeback_result(&ki->wb_retry, ktime_to_ms(ktime_get()), err);
+		spin_unlock(&ki->writeback_lock);
+		if (err) {
+			spin_lock(&f->wb_diag_lock);
+			f->wb_last_ino = i->i_ino;
+			f->wb_last_offset = batch->start;
+			f->wb_last_error = err;
+			spin_unlock(&f->wb_diag_lock);
+			pr_warn_ratelimited("kstqr: writeback ino=%lu offset=%lld length=%zu error=%d\n",
+					    i->i_ino, batch->start, length, err);
+		}
+	}
 	atomic64_add(ktime_get_ns() - started, &f->writeback_ns);
 	if (err) {
 		atomic64_add(count, &f->writeback_errors);
 		mapping_set_error(mapping, err);
+	} else {
+		atomic64_add(length, &f->wb_acked);
 	}
 	for (unsigned j = 0; j < count; j++) {
 		batch = jobs[j];
@@ -1338,8 +1387,9 @@ static void ks_write_batch_worker(struct work_struct *work)
 		queue_work(f->writeback_queue, &next->work);
 	spin_unlock(&ki->writeback_lock);
 	for (unsigned j = 0; j < count; j++) {
-		iput(i);
 		sq_free(jobs[j]->data);
+		ks_wb_release(f, ki);
+		iput(i);
 		kfree(jobs[j]);
 	}
 }
@@ -1361,22 +1411,10 @@ static int ks_flush_write_batch(struct address_space *mapping, struct writeback_
 {
  struct ks_fs *f = mapping->host->i_sb->s_fs_info;
  struct ks_write_batch *job;
- void *next;
- bool compact;
  int error;
  if (!batch->count) return 0;
  job = kmemdup(batch, struct_size(batch, folios, batch->count), GFP_NOFS);
  if (!job) {
-  next = NULL;
-  error = -ENOMEM;
-  goto fail;
- }
- /* Sparse writeback can submit thousands of tiny jobs from a large file.
-  * Keep their queued payloads proportional to actual bytes, while full
-  * batches retain the zero-copy handoff to the RPC worker. */
- compact = batch->length < batch->limit / 2;
- next = compact ? kvmalloc(batch->length, GFP_NOFS) : NULL;
- if (compact && !next) {
   error = -ENOMEM;
   goto fail;
  }
@@ -1386,13 +1424,9 @@ static int ks_flush_write_batch(struct address_space *mapping, struct writeback_
   error = -EIO;
   goto fail;
  }
- if (compact) {
-  memcpy(next, batch->data, batch->length);
-  job->data = next;
-  job->limit = batch->length;
- } else {
-  batch->data = next;
- }
+ /* The slot bounds this buffer until completion, including sparse writes. */
+ job->sync = wbc->sync_mode == WB_SYNC_ALL;
+ batch->data = NULL;
  atomic64_inc(&f->writeback_batches);
  atomic64_add(batch->count,&f->writeback_folios);
  atomic64_add(batch->length,&f->writeback_bytes);
@@ -1409,9 +1443,9 @@ static int ks_flush_write_batch(struct address_space *mapping, struct writeback_
  return 0;
 fail:
  kfree(job);
- sq_free(next);
  mapping_set_error(mapping, error);
  ks_cancel_write_batch(wbc, batch);
+ ks_wb_release(f, KS_I(mapping->host));
  return error;
 }
 /* Both writeback_iter and write_cache_pages hand us a locked, clean folio.
@@ -1427,16 +1461,24 @@ static int ks_writeback_folio(struct address_space *mapping, struct writeback_co
 		    (!n || offset != batch->start + batch->length ||
 		     n > batch->limit - batch->length || batch->count == batch->limit / PAGE_SIZE))
 			error = ks_flush_write_batch(mapping, wbc, batch);
-		/* Allocate only when another range actually follows a handoff. */
-		if (!error && n && !batch->data) {
-			batch->data = kvmalloc(batch->limit, GFP_NOFS);
-			if (!batch->data)
-				error = -ENOMEM;
+		if (!error && n > batch->limit)
+			error = -E2BIG;
+		if (!error && n && !batch->count) {
+			struct ks_fs *f = mapping->host->i_sb->s_fs_info;
+			struct ks_inode *ki = KS_I(mapping->host);
+			error = ks_wb_slot(f, ki, wbc->sync_mode == WB_SYNC_ALL);
+			if (!error) {
+				error = wbc->sync_mode == WB_SYNC_ALL ? 0 : ks_wb_blocked(ki);
+				if (!error && !batch->data) {
+					batch->data = kvmalloc(batch->limit, GFP_NOFS);
+					if (!batch->data)
+						error = -ENOMEM;
+				}
+				if (error)
+					ks_wb_release(f, ki);
+			}
 		}
-		if (error || n > batch->limit) {
-			if (!error)
-				error = -E2BIG;
-			mapping_set_error(mapping, error);
+		if (error) {
 			folio_redirty_for_writepage(wbc, folio);
 			folio_unlock(folio);
 			return error;
@@ -1479,6 +1521,13 @@ static int ks_writepage_compat(struct folio *folio, struct writeback_control *wb
 #endif
 static int ks_writepages(struct address_space *mapping, struct writeback_control *wbc)
 {
+	struct ks_fs *f = mapping->host->i_sb->s_fs_info;
+	int blocked = ks_wb_blocked(KS_I(mapping->host));
+	if (blocked && wbc->sync_mode != WB_SYNC_ALL) {
+		wbc->pages_skipped++;
+		atomic64_inc(&f->wb_deferred);
+		return 0;
+	}
 	unsigned capacity = clamp_t(unsigned long, READ_ONCE(mapping->nrpages), 1,
 				     KS_WRITEBACK_FOLIOS);
 	struct ks_write_batch *batch = kzalloc(struct_size(batch, folios, capacity), GFP_NOFS);
@@ -1510,6 +1559,10 @@ static int ks_writepages(struct address_space *mapping, struct writeback_control
 		first_error = error;
 	sq_free(batch->data);
 	kfree(batch);
+	if (first_error == -EAGAIN && wbc->sync_mode != WB_SYNC_ALL) {
+		atomic64_inc(&f->wb_deferred);
+		return 0;
+	}
 	return first_error;
 }
 static vm_fault_t ks_page_mkwrite(struct vm_fault *vmf)
@@ -2173,6 +2226,7 @@ static struct inode *ks_alloc_inode(struct super_block *sb)
 	mutex_init(&i->metadata_lock);
 	mutex_init(&i->reference_lock);
 	spin_lock_init(&i->writeback_lock);
+	sema_init(&i->wb_slots, 4);
 	INIT_LIST_HEAD(&i->writeback_pending);
 	INIT_LIST_HEAD(&i->mount_list);
 	inode_init_once(&i->inode);
@@ -2288,6 +2342,11 @@ static int ks_show_stats(struct seq_file *m, struct dentry *root)
 		   atomic64_read(&f->writeback_ns), atomic64_read(&f->write_snapshot_ns),
 		   atomic64_read(&f->write_prepare_ns), atomic64_read(&f->write_publish_ns),
 		   atomic64_read(&f->write_retries));
+	spin_lock(&f->wb_diag_lock);
+	seq_printf(m, "\tstqr_writeback: queued=%lld deferred=%lld acked_bytes=%lld last_errno=%d last_ino=%lu last_offset=%llu\n",
+		   atomic64_read(&f->wb_pending), atomic64_read(&f->wb_deferred),
+		   atomic64_read(&f->wb_acked), f->wb_last_error, f->wb_last_ino, f->wb_last_offset);
+	spin_unlock(&f->wb_diag_lock);
 	seq_printf(m, "\tstqr_cache: budget=%zu charged=%zu subscribes=%lld\n",
 		   READ_ONCE(f->cache_budget), ks_cache_bytes(f), atomic64_read(&f->cache_subscribes));
 	if (f->lower)
@@ -2443,6 +2502,8 @@ static int ks_fill_super(struct super_block *sb, struct fs_context *fc)
  f->read_queue = alloc_workqueue("kstqr-read", WQ_UNBOUND | WQ_MEM_RECLAIM, 8);
  if (!f->read_queue) { ks_put_super(sb); return -ENOMEM; }
  /* Keep executable page faults independent of sparse writeback bursts. */
+ sema_init(&f->wb_slots, 8);
+ spin_lock_init(&f->wb_diag_lock);
  f->writeback_queue = alloc_workqueue("kstqr-writeback", WQ_UNBOUND | WQ_MEM_RECLAIM, 0);
  if (!f->writeback_queue) { ks_put_super(sb); return -ENOMEM; }
  /* Never queue AIO submitters on the pool which must complete the
