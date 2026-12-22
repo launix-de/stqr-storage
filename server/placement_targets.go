@@ -289,6 +289,7 @@ func (r *rangeManager) planTargets(image *placementImage, group string, descript
 	}
 	demands := make([]placementDemand, len(shapes))
 	var options []placementOption
+	var splitRelief map[int]uint64
 	input := placementImproveInput{Work: make([]placementWorkload, len(shapes)), Horizon: 30, Cohorts: make(map[int][]placementCohort), Unbound: make([]bool, len(shapes))}
 	input.Media = placementMedia(r.node, destinations)
 	// A fresh COW link publishes the existing family map. Changing even
@@ -365,11 +366,13 @@ func (r *rangeManager) planTargets(image *placementImage, group string, descript
 		}
 		input.Work[i] = placementWorkload{Near: measurement.near, LocalRate: measurement.localRate, Members: len(families[i]), Physical: float64(movement), Read: read, Write: write, Growth: measurement.growth, Primary: source, Replicated: len(entry.Locations) > 1}
 		var headroom uint64
+		canIsolate := false
 		blocked := map[client.ID]bool{}
 		for _, member := range families[i] {
 			for _, h := range needs[rangeMetricKey{member.bucket, member.start, member.bits}] {
 				blocked[client.ID(h.failed)] = true
 				headroom = max(headroom, h.needed)
+				canIsolate = canIsolate || h.records > 1
 			}
 		}
 		capacity := map[client.ID]uint64{}
@@ -420,6 +423,18 @@ func (r *rangeManager) planTargets(image *placementImage, group string, descript
 				allocate, move = 0, 0
 			}
 			allocate = addCapacity(allocate, headroom)
+			// A child could fit even when the data plus write headroom
+			// make this entire parent infeasible. Keep this option for
+			// pending ranges only, without rescanning the candidate list.
+			if canIsolate && headroom > 0 && move > 0 && shape.bits < 256 && !unbound && len(fresh) == 0 {
+				free := resources[id].Free
+				if headroom <= free && free < allocate {
+					if splitRelief == nil {
+						splitRelief = make(map[int]uint64)
+					}
+					splitRelief[i] = headroom
+				}
+			}
 			charge := uint64(0)
 			if shape.copies > len(entry.Locations) {
 				charge = allocate
@@ -559,6 +574,11 @@ func (r *rangeManager) planTargets(image *placementImage, group string, descript
 	}
 	result.pending = len(solution.Pending)
 	jobs := make([]placementJob, 0, len(solution.Order))
+	for _, i := range solution.Pending {
+		if relief := splitRelief[i]; relief > 0 {
+			jobs = append(jobs, placementJob{index: i, benefit: float64(relief), split: true})
+		}
+	}
 	for _, i := range solution.Order {
 		shape, row := shapes[i], current[i]
 		ids := solution.Assignments[i]
@@ -624,6 +644,7 @@ func (r *rangeManager) planTargets(image *placementImage, group string, descript
 				return result
 			}
 			result.refine = true
+			result.pending = 0
 			for _, member := range families[i] {
 				old, ok := image.lookup(member.bucket, member.start)
 				if !ok || old.PrefixBits != member.bits {

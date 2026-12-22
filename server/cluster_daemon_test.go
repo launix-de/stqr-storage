@@ -263,7 +263,7 @@ func TestDaemonControlBootstrapAndAutomaticJoin(t *testing.T) {
 
 // Exercise normal catalog agreement with a deterministic target so the
 // handoff test can stop at an exact point in the transfer.
-func publishDaemonMove(t *testing.T, ctx context.Context, s *Server, p rangePlan) {
+func publishDaemonMove(t *testing.T, ctx context.Context, s *Server, p rangePlan) rangePlan {
 	t.Helper()
 	b, err := s.Bucket(volume.ID(p.Before.Bucket))
 	if err != nil {
@@ -285,9 +285,31 @@ func publishDaemonMove(t *testing.T, ctx context.Context, s *Server, p rangePlan
 	c := s.controller
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	plan := &placementTargetMap{coordinator: s.scopes.node, targets: []placementTarget{move}}
-	intent := &generationIntent{base: s.currentSystem.Load(), current: s.placement.Load(), plan: plan}
-	if _, _, err := c.change(context.WithValue(ctx, generationIntentKey{}, intent), nil, nil); err != nil {
-		t.Fatal("publish target", err)
+	// A fixture requesting a subrange must publish and promote each
+	// owner-preserving refinement before scheduling the actual handoff.
+	publish := func(plan *placementTargetMap) {
+		intent := &generationIntent{base: s.currentSystem.Load(), current: s.placement.Load(), plan: plan}
+		if _, _, err := c.change(context.WithValue(ctx, generationIntentKey{}, intent), nil, nil); err != nil {
+			t.Fatal("publish target", err)
+		}
 	}
+	for p.Before.Entries[0].PrefixBits < p.Moving.PrefixBits {
+		old := p.Before.Entries[0]
+		plan := &placementTargetMap{coordinator: s.scopes.node}
+		publish(plan.split(move.shape, old, move.description))
+		promote := context.WithValue(ctx, completedGroupKey{}, move.description.Policy.PlacementGroup)
+		if _, _, err := c.change(context.WithValue(promote, refinementKey{}, true), nil, nil); err != nil {
+			t.Fatal("promote split", err)
+		}
+		before, ok := s.routingPatch(volume.ID(p.Before.Bucket), volume.ObjectID(p.Moving.Start))
+		if !ok || before.Entries[0].PrefixBits != old.PrefixBits+1 || before.Entries[0].OwnerEpoch != old.OwnerEpoch {
+			t.Fatal("invalid split", before)
+		}
+		p, err = planRangeMove(before, p.Moving, p.Target, p.Volume, move.locations[0].Class, p.Physical)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	publish(&placementTargetMap{coordinator: s.scopes.node, targets: []placementTarget{move}})
+	return p
 }
