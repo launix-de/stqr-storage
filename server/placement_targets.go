@@ -252,6 +252,28 @@ func (r *rangeManager) planTargets(image *placementImage, group string, descript
 		if !optionalReady {
 			return result
 		}
+		if trigger != nil && len(hints) == 0 && len(pressured) == 0 {
+			for i, x := range shapes {
+				if len(families[i]) != 1 || len(eligible[x.bucket]) < 2 || byBucket[x.bucket].DesiredPolicy != nil {
+					continue
+				}
+				left, right, ok := writeCandidates(trigger, x, current[i])
+				if !ok {
+					continue
+				}
+				a := placementShape{x.bucket, left.Start, left.PrefixBits, 1}
+				b := placementShape{x.bucket, right.Start, right.PrefixBits, 1}
+				if !r.canStripeWrites(a, b, image, remote) {
+					break
+				}
+				shapes[i], current[i], families[i] = a, left, []placementShape{a}
+				shapes = append(shapes, b)
+				current = append(current, right)
+				families = append(families, []placementShape{b})
+				required = append(required, false)
+				break
+			}
+		}
 	}
 	// A node's total bucket usage is an upper bound on usage on any one of
 	// its volumes. Subtracting that bound is conservative for remote backing;
@@ -310,6 +332,7 @@ func (r *rangeManager) planTargets(image *placementImage, group string, descript
 	demands := make([]placementDemand, len(shapes))
 	var options []placementOption
 	input := placementImproveInput{Work: make([]placementWorkload, len(shapes)), Horizon: 30, Cohorts: make(map[int][]placementCohort), Unbound: make([]bool, len(shapes))}
+	input.Media = placementMedia(r.node, destinations)
 	input.PrimaryLoads = make(map[client.ID]float64)
 	for node, count := range image.primaries {
 		input.PrimaryLoads[node] = float64(count) * (1 << 20)

@@ -54,7 +54,7 @@ func (r *rangeManager) familyMeasurement(members []placementShape, image *placem
 			}
 			entry.Start, entry.PrefixBits = shape.start, shape.bits
 			m, ok = r.measuredPlacementWithGrowth(shape, entry)
-			m.read, m.write = r.rangeWorkload(key)
+			m.read, m.write = r.measuredWorkload(shape, image)
 		}
 		if !ok {
 			return placementMeasurement{}, false
@@ -78,4 +78,49 @@ func (r *rangeManager) familyMeasurement(members []placementShape, image *placem
 		}
 	}
 	return total, true
+}
+
+// Propose at most one bisection. Capacity repairs, replicas, recovery
+// cohorts and COW families keep their existing planning paths.
+func writeCandidates(trigger *loadTrigger, x placementShape, row client.RangeEntry) (client.RangeEntry, client.RangeEntry, bool) {
+	if trigger.reasons&loadStorage == 0 || trigger.bucket != x.bucket || x.bits != 0 || x.copies != 1 || len(row.Locations) != 1 || row.Locations[0].Volume == (client.ID{}) || row.Runtime != (client.ID{}) {
+		return client.RangeEntry{}, client.RangeEntry{}, false
+	}
+	left, right, err := client.SplitRange(row)
+	return left, right, err == nil
+}
+
+// For speculative halves report the last completed publisher interval.
+// A long-term average starting at zero can hide a saturated new writer for
+// days. No observation here advances the statistics clock.
+func (r *rangeManager) measuredWorkload(x placementShape, image *placementImage) (float64, float64) {
+	if x.bits == 1 {
+		if row, ok := image.lookup(x.bucket, x.start); ok && row.PrefixBits == 0 {
+			if value, ok := r.metrics.Load(rangeMetricKey{bucket: x.bucket}); ok {
+				m := value.(*rangeMetric)
+				m.mu.Lock()
+				defer m.mu.Unlock()
+				frame := m.traffic[0].Snapshot()
+				if frame.Known && frame.Interval > 0 && time.Since(frame.Switched) < rangeIdle && m.active.Load() != 0 {
+					return m.splitRead[x.start[0]>>7], m.splitWrite[x.start[0]>>7]
+				}
+			}
+			return 0, 0
+		}
+	}
+	return r.rangeWorkload(rangeMetricKey{x.bucket, x.start, x.bits})
+}
+
+func (r *rangeManager) canStripeWrites(a, b placementShape, image *placementImage, remote map[rangeMetricKey]placementMeasurement) bool {
+	var read, write float64
+	for _, x := range []placementShape{a, b} {
+		var w placementWorkload
+		m, ok := r.familyMeasurement([]placementShape{x}, image, &w, remote)
+		if !ok || m.cost == 0 || w.Write <= 0 {
+			return false
+		}
+		read += w.Read
+		write += w.Write
+	}
+	return write > read
 }

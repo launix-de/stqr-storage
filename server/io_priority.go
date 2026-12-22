@@ -123,7 +123,7 @@ func (w *loadWindow) replicaLoad(now time.Time, delay time.Duration, kind uint8)
 func (s *Server) sampleLoad(now time.Time) {
 	p := &s.ioPriority
 	p.loadMu.Lock()
-	var events []loadSource
+	var events, sustained []loadSource
 	for k, w := range p.queues {
 		if w.delay == 0 && !w.overloaded {
 			delete(p.queues, k)
@@ -138,9 +138,24 @@ func (s *Server) sampleLoad(now time.Time) {
 		}
 		if kind := w.replicaLoad(now, delay, k.kind); kind != 0 {
 			events = append(events, loadSource{k.bucket, kind})
+		} else if k.kind == loadStorage && w.overloaded && !w.queueSince.IsZero() && now.Sub(w.queueSince) >= placementBalanceDwell {
+			// Optional placement requires repeated observations of a beneficial
+			// move. Recheck only while queue contention and both write streams last.
+			sustained = append(sustained, k)
 		}
 	}
 	p.loadMu.Unlock()
+	for _, k := range sustained {
+		if value, ok := s.scopes.metrics.Load(rangeMetricKey{bucket: client.ID(k.bucket)}); ok {
+			m := value.(*rangeMetric)
+			m.mu.Lock()
+			hot := m.splitWrite[0] > 0 && m.splitWrite[1] > 0 && m.splitWrite[0]+m.splitWrite[1] > m.splitRead[0]+m.splitRead[1]
+			m.mu.Unlock()
+			if hot {
+				events = append(events, k)
+			}
+		}
+	}
 	for _, k := range events {
 		if b, err := s.Bucket(k.bucket); err == nil {
 			s.scopes.requestLoad(b.storageDescription().Policy.PlacementGroup, k.kind, client.ID(k.bucket))

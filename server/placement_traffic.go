@@ -2,8 +2,10 @@
 package server
 
 import (
-	"github.com/launix-de/stqr-storage/client"
 	"time"
+
+	"github.com/launix-de/stqr-storage/client"
+	"github.com/launix-de/stqr-storage/volume"
 )
 
 // Unknown is not idle. Missing measurements never delay mandatory repair.
@@ -37,4 +39,36 @@ func (r *rangeManager) placementBackgroundForecastKnown(destinations []rangeDest
 		growth[i] = r.server.statistics.volumeGrowthForecast(d.node, boot, d.volume.ID, now)
 	}
 	return read, write, growth, known
+}
+
+// A peer's Path is never a local filesystem capability. Peers do not
+// advertise block topology, so conservatively share one HDD traffic budget
+// per peer. Admission, growth, quotas and copy costs remain per volume.
+func placementMedia(local client.ID, destinations []rangeDestination) []int {
+	type key struct {
+		node client.ID
+		disk string
+	}
+	first := map[key]int{}
+	media := make([]int, len(destinations))
+	for i, d := range destinations {
+		media[i] = i
+		if d.volume.Class == uint8(volume.RAM) || d.volume.Class == uint8(volume.RAMCache) {
+			continue
+		}
+		disk := ""
+		if d.node == local && d.volume.Path != "" {
+			disk = localMedium(d.volume.Path)
+		}
+		if disk == "" && d.volume.Class != uint8(volume.HDD) {
+			continue
+		}
+		k := key{d.node, disk}
+		if id, ok := first[k]; ok {
+			media[i] = id
+		} else {
+			first[k] = i
+		}
+	}
+	return media
 }
