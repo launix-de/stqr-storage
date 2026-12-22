@@ -29,6 +29,7 @@ type writebackEpochVolume struct {
 	Generation uint64
 }
 type writebackEpochBucket struct {
+	Cuts              map[string]progress `json:",omitempty"`
 	ID                volume.ID
 	Sequence, Durable uint64
 	Volumes           []writebackEpochVolume
@@ -186,7 +187,7 @@ func (s *Server) captureWritebackEpoch() *writebackEpochProof {
 		if len(state.peers) != 0 {
 			return nil
 		}
-		row := writebackEpochBucket{ID: id, Sequence: state.sequence, Durable: state.durable}
+		row := writebackEpochBucket{Cuts: make(map[string]progress), ID: id, Sequence: state.sequence, Durable: state.durable}
 		if row.Sequence == 0 || row.Durable > row.Sequence {
 			return nil
 		}
@@ -195,6 +196,7 @@ func (s *Server) captureWritebackEpoch() *writebackEpochProof {
 			if !ok || g > maximum {
 				return nil
 			}
+			row.Cuts[v.Identity().VolumeID.String()] = append(progress(nil), state.localCuts[v]...)
 			row.Volumes = append(row.Volumes, writebackEpochVolume{v.Identity().VolumeID, g})
 		}
 		sort.Slice(row.Volumes, func(i, j int) bool { return row.Volumes[i].ID.String() < row.Volumes[j].ID.String() })
@@ -257,7 +259,7 @@ func (s *Server) restoreWritebackEpoch(proof *writebackEpochProof) {
 		if _, duplicate := states[row.ID]; duplicate {
 			return
 		}
-		state := &bucketDurability{sequence: row.Sequence, durable: row.Durable, volumes: make(map[*volume.Volume]uint64, len(row.Volumes))}
+		state := &bucketDurability{localCuts: make(map[*volume.Volume]progress), peerCuts: make(map[replicaDisk]progress), sequence: row.Sequence, durable: row.Durable, volumes: make(map[*volume.Volume]uint64, len(row.Volumes))}
 		for _, dependency := range row.Volumes {
 			v, ok := stores[dependency.ID]
 			if !ok || dependency.Generation == 0 || dependency.Generation > facts[dependency.ID].AcceptedGeneration {
@@ -266,6 +268,18 @@ func (s *Server) restoreWritebackEpoch(proof *writebackEpochProof) {
 			if _, duplicate := state.volumes[v]; duplicate {
 				return
 			}
+			runs := row.Cuts[dependency.ID.String()]
+			if len(runs) == 0 || runs.through(row.Sequence) != dependency.Generation {
+				return
+			}
+			var seq, g uint64
+			for _, r := range runs {
+				if r.First <= seq || r.Last < r.First || r.Last > row.Sequence || r.Generation <= g || r.Generation-g <= r.Last-r.First {
+					return
+				}
+				seq, g = r.Last, r.Generation
+			}
+			state.localCuts[v] = runs
 			state.volumes[v] = dependency.Generation
 		}
 		// An unconfirmed prefix must have actual native through-dependencies.

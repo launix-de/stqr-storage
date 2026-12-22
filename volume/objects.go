@@ -702,19 +702,8 @@ func (v *Volume) mutateCoreBody(op uint8, k Key, offset, length uint64, src io.R
 		var err error
 		appendArena := op == opAppend
 		if opts.patch != nil {
-			t.pageGuard = opts.patch.pageGuard
-			opts.patch.pageGuard = nil
-			for off, page := range opts.patch.pages {
-				if t.prepaidPages == nil {
-					t.prepaidPages = make(map[uint64]bool)
-				}
-				t.prepaidPages[off] = true
-				t.pages[off] = page
-			}
-			for _, part := range opts.patch.parts {
-				if _, err = t.adoptPayload(part, 0); err != nil {
-					return Result{}, err
-				}
+			if err := t.adoptPatch(opts.patch); err != nil {
+				return Result{}, err
 			}
 			spans = opts.patch.object.Spans
 		} else if opts.reservation != nil {
@@ -782,19 +771,8 @@ func (v *Volume) mutateCoreBody(op uint8, k Key, offset, length uint64, src io.R
 		}
 		o.Inline, o.InlineData, o.Spans = true, data, nil
 	} else if opts.patch != nil {
-		t.pageGuard = opts.patch.pageGuard
-		opts.patch.pageGuard = nil
-		for off, page := range opts.patch.pages {
-			if t.prepaidPages == nil {
-				t.prepaidPages = make(map[uint64]bool)
-			}
-			t.prepaidPages[off] = true
-			t.pages[off] = page
-		}
-		for _, part := range opts.patch.parts {
-			if _, err := t.adoptPayload(part, 0); err != nil {
-				return Result{}, err
-			}
+		if err := t.adoptPatch(opts.patch); err != nil {
+			return Result{}, err
 		}
 		o.Spans = opts.patch.object.Spans
 		o.Segmented = opts.patch.object.Segmented

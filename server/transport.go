@@ -55,6 +55,8 @@ type wsSession struct {
 	fenceMu                sync.Mutex
 	connectionSequence     uint64
 	connectionJobs         map[client.ID]*connectionWork
+	connectionPeerCredits  map[replicaDisk]*memorybudget.Credit
+	connectionPeers        map[replicaDisk]uint64
 	connectionTouches      map[*volume.Volume]uint64
 	connectionTouchCredits map[*volume.Volume]*memorybudget.Credit
 	connectionFences       map[client.ID]*connectionFence

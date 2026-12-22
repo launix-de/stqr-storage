@@ -14,7 +14,53 @@ type durabilityVolume struct {
 	v          *volume.Volume
 	generation uint64
 }
+
+// Keep only outstanding progress. Consecutive generations on the same
+// disk form one run, so a busy writer need not allocate per request.
+type generationRun struct{ First, Last, Generation uint64 }
+type progress []generationRun
+
+func (p progress) add(seq, g uint64) progress {
+	if len(p) > 0 {
+		last := &p[len(p)-1]
+		if g <= last.Generation {
+			return p
+		}
+		if last.Last+1 == seq && last.Generation+1 == g {
+			last.Last, last.Generation = seq, g
+			return p
+		}
+	}
+	return append(p, generationRun{seq, seq, g})
+}
+func (p progress) through(seq uint64) uint64 {
+	for i := len(p) - 1; i >= 0; i-- {
+		r := p[i]
+		if seq >= r.Last {
+			return r.Generation
+		}
+		if seq >= r.First {
+			return r.Generation - (r.Last - seq)
+		}
+	}
+	return 0
+}
+func (p progress) remaining(g uint64) progress {
+	for len(p) > 0 && p[0].Generation <= g {
+		p = p[1:]
+	}
+	if len(p) == 0 {
+		return nil
+	}
+	if n := p[0].Generation - g; n <= p[0].Last-p[0].First {
+		p[0].First = p[0].Last - n + 1
+	}
+	return p
+}
+
 type bucketDurability struct {
+	localCuts         map[*volume.Volume]progress
+	peerCuts          map[replicaDisk]progress
 	peers             map[replicaDisk]uint64
 	sequence, durable uint64
 	volumes           map[*volume.Volume]uint64
@@ -59,6 +105,7 @@ func (s *Server) recordAccepted(bucket volume.ID, v *volume.Volume, generation u
 	defer d.mu.Unlock()
 	b := d.bucket(bucket)
 	b.sequence++
+	b.localCuts[v] = b.localCuts[v].add(b.sequence, generation)
 	b.volumes[v] = max(b.volumes[v], generation)
 }
 func (d *durabilityState) bucket(bucket volume.ID) *bucketDurability {
@@ -67,7 +114,7 @@ func (d *durabilityState) bucket(bucket volume.ID) *bucketDurability {
 	}
 	b := d.buckets[bucket]
 	if b == nil {
-		b = &bucketDurability{volumes: map[*volume.Volume]uint64{}}
+		b = &bucketDurability{localCuts: make(map[*volume.Volume]progress), peerCuts: make(map[replicaDisk]progress), volumes: map[*volume.Volume]uint64{}}
 		d.buckets[bucket] = b
 	}
 	return b
@@ -171,51 +218,24 @@ func (s *Server) executeSync(ctx context.Context, m client.Message, ws *wsSessio
 		s.durability.mu.Unlock()
 		return nil, 0, fail(412, "unknown durability mark")
 	}
-	cut := state.sequence
-	volumes := make([]durabilityVolume, 0, len(state.volumes))
-	for v, g := range state.volumes {
-		volumes = append(volumes, durabilityVolume{v, g})
+	cut := seq
+	local := make(map[*volume.Volume]uint64)
+	peers := make(map[replicaDisk]uint64)
+	for v, p := range state.localCuts {
+		if g := p.through(seq); g != 0 {
+			local[v] = g
+		}
+	}
+	for ref, p := range state.peerCuts {
+		if g := p.through(seq); g != 0 {
+			peers[ref] = g
+		}
 	}
 	s.durability.mu.Unlock()
-	if err := ctx.Err(); err != nil {
-		return nil, 0, err
-	}
-	if err := s.syncReplicas(ctx, bucket); err != nil {
-		return nil, 0, err
-	}
-	// Independent local volumes share a logical cut, not an IO dependency.
-	// Start their explicit checkpoints together, as ConnectionSync already
-	// does. Each volume still coalesces its own captured generation and retains
-	// the unchanged WAL publication ordering. No peer broadcast is involved.
-	var wait sync.WaitGroup
-	failures := make(chan error, len(volumes))
-	for _, ref := range volumes {
-		wait.Add(1)
-		go func(ref durabilityVolume) {
-			defer wait.Done()
-			if err := ctx.Err(); err != nil {
-				failures <- err
-				return
-			}
-			if err := ref.v.CheckpointThrough(ref.generation); err != nil {
-				failures <- err
-			}
-		}(ref)
-	}
-	wait.Wait()
-	close(failures)
-	for err := range failures {
-		return nil, 0, err
-	}
-	if err := ctx.Err(); err != nil {
+	if err := s.checkpointCut(ctx, bucket, local, peers); err != nil {
 		return nil, 0, err
 	}
 	s.durability.mu.Lock()
-	for _, ref := range volumes {
-		if state.volumes[ref.v] == ref.generation {
-			delete(state.volumes, ref.v)
-		}
-	}
 	if state.durable < cut {
 		state.durable = cut
 	}
@@ -265,6 +285,7 @@ func (s *Server) pruneDurability() {
 		for _, ref := range confirmed {
 			if item.state.volumes[ref.v] == ref.generation {
 				delete(item.state.volumes, ref.v)
+				delete(item.state.localCuts, ref.v)
 			}
 		}
 		// Removing individual confirmed references does not certify a bucket
