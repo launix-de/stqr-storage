@@ -44,8 +44,8 @@ func TestKeyMembershipUsesIndependentRandomMetadataMapping(t *testing.T) {
 	if err := v.Sync(); err != nil {
 		t.Fatal(err)
 	}
-	if file.metadataMapping != nil {
-		t.Fatal("foreground writes eagerly created metadata mapping")
+	if len(file.metadataMapping) != len(file.mapping) || !strings.Contains(mappingFlags(t, file.metadataMapping), " rr ") {
+		t.Fatal("foreground tree access did not use random metadata advice")
 	}
 	meter := v.dev.(*meteredIO)
 	probe := &membershipMetadataProbe{VolumeIO: file}

@@ -17,7 +17,7 @@ type FileIO struct {
 	path                   string // absolute original name; never follow a replacement inode
 	mapMu                  sync.RWMutex
 	mapping                []byte // demand-paged, read-only; mapping changes require Volume exclusivity
-	metadataMapping        []byte // independent random-access view used only by cold accounting
+	metadataMapping        []byte // independent random-access view for sparse metadata
 	metadataMapUnavailable bool   // advice/mapping is optional; retry only after remap
 	size                   int64
 	once                   sync.Once
@@ -90,7 +90,12 @@ func (f *FileIO) ReadAt(p []byte, off int64) (int, error) {
 	if off >= int64(len(f.mapping)) {
 		return 0, io.EOF
 	}
-	n := copy(p, f.mapping[off:])
+	// Single-page positioned reads include packed write neighbours.
+	mapping := f.mapping
+	if len(p) <= PageSize && f.metadataMapping != nil {
+		mapping = f.metadataMapping
+	}
+	n := copy(p, mapping[off:])
 	if n < len(p) {
 		return n, io.EOF
 	}
@@ -321,7 +326,7 @@ func (f *FileIO) borrowAt(off uint64, n int) ([]byte, int, error) {
 
 // borrowMetadataAt has exactly borrowAt's lifetime contract: the owning Volume
 // must remain locked until every returned byte has been consumed. The separate
-// VMA disables speculative payload readahead for the sparse metadata census,
+// VMA disables speculative payload readahead for sparse metadata reads,
 // without changing the advice used by concurrent sequential payload readers.
 // A platform/resource limitation is an optional-capability miss, not corruption.
 func (f *FileIO) borrowMetadataAt(off uint64, n int) ([]byte, int, error) {

@@ -44,8 +44,8 @@ func TestColdAccountingUsesIndependentRandomMapping(t *testing.T) {
 	if err := v.Sync(); err != nil {
 		t.Fatal(err)
 	}
-	if file.metadataMapping != nil {
-		t.Fatal("ordinary writes eagerly created the census mapping")
+	if len(file.metadataMapping) != len(file.mapping) || !strings.Contains(mappingFlags(t, file.metadataMapping), " rr ") {
+		t.Fatal("foreground tree access did not use random metadata advice")
 	}
 	if ready, err := v.ConfigureAccounting(AccountingOptions{}); err != nil || ready {
 		t.Fatal(ready, err)
@@ -142,6 +142,11 @@ func TestAccountingRandomMappingUnavailableFallsBack(t *testing.T) {
 		t.Fatal(err)
 	}
 	file.mapMu.Lock()
+	if err := unmapVolumeFile(file.metadataMapping); err != nil {
+		file.mapMu.Unlock()
+		t.Fatal(err)
+	}
+	file.metadataMapping = nil
 	file.metadataMapUnavailable = true
 	file.mapMu.Unlock()
 	if ready, err := v.ConfigureAccounting(AccountingOptions{}); err != nil || ready {
