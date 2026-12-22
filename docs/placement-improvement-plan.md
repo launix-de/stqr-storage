@@ -22,30 +22,46 @@ The full project/specification review of the earlier, larger PR is preserved at
 [the reviewed commit](https://github.com/launix-de/stqr-storage/blob/e93e6bdf38f5b8b552b08910ca6a31396a79f0ec/docs/project-review-2026-11-25.md).
 Its A* implementation findings concern that archived version, not this base.
 
-## Implemented improvement loop
+## Current placement decisions
 
-PG workers revisit placement on their existing 750-ms maintenance ticks, even
-without a policy edit. Pending durable work and capacity requests come first.
-Greedy builds the initial target assignment; the improvement phase runs before
-that same target map is returned to the executor. Required policy/replica work
-precedes optional target differences. Existing per-PG handoff/ALL barriers and
-live destination reservations remain authoritative.
-Each source owner optimizes its currently authoritative PG ranges; this does
-not replace the existing per-handoff rounds with a complete durable PG-wide map.
+An observed policy, topology, capacity or sustained load change wakes the
+placement group. A pending transfer can resume independently. The coordinator
+uses current measurements, constraints and the incumbent map. Wake reasons
+do not select an algorithm. Storage owners return retained bytes, recent load
+and one extra bit of read and write counts for congested prefixes.
 
-The optimizer keeps one valid incumbent. A trial replaces one location, swaps
-primary roles, or changes two placements together. Randomized trials vary their
-seed between cycles. Only strictly better weighted scores are accepted. Exact
-128-bit counters validate node uniqueness, shared free space, private guarantee
-backing and bucket quota, including sums that overflow uint64. There is no
-exhaustive search frontier and no global-optimality claim.
+Greedy placement enforces eligibility, distinct nodes, reservations and quota.
+The optimizer uses a stable seed from the map and at most
+`min(65536, 256 + 32 * number_of_options)` trials. Foreground IO and wall
+time do not choose how many trials run. The controller applies dwell and
+rest rules to the resulting optional proposal.
 
-The deadline is clamped to 100 ms, including optimizer initialization. Foreground
-activity reduces it to 5 ms. Cancellation/deadline preserves the incumbent and
-rolls back a trial that cannot be accepted in time. Small graphs may finish
-earlier under the trial bound. Workspace admission uses a conservative 64-MiB
-estimate; individual transformations touch at most 64 volumes. These are
-cooperative computation bounds, not an OS/Go-GC hard-real-time guarantee.
+For each proposed copy, estimate seconds as bytes divided by the slowest
+applicable source read, destination write, source send and destination receive
+rate. Local moves omit the network. Peak observed rates are per boot. Until a
+direction has seen at least 64 KiB/s the estimate uses 16 MiB/s. These are
+estimates from aggregate counters. A shared link, foreground contention or
+skewed key sizes can make actual completion slower.
+
+The coordinator packs whole assignments into ten estimated seconds per group
+generation, summing durations conservatively. Mandatory repairs come first.
+Within each class it prefers higher benefit per second, then canonical range
+order. Benefit includes bytes brought into compliance, useful pressure relief
+and estimated savings over a 30-second horizon. A job that only exceeds the
+remaining budget waits. A job exceeding ten seconds alone needs a split.
+A split generation publishes only new boundaries with the same authority on
+both sides of each cut, including all COW partners. The ordinary local authority
+checkpoint persists the metadata. No handoff runs. A later pass evaluates the
+new measurements again.
+
+A read copy pays for both disks, network transfer and additional occupancy.
+A known co-located client contributes avoided traffic plus a 4 KiB equivalent
+per avoided request. This is a latency proxy. Unknown client addresses receive
+no proximity credit. A concentrated hotspot can justify a split even when a
+full copy would lose money. The estimate projects at most eight bisections,
+discounts further concentration by 20 percent per step and charges 64 KiB per
+cut. Each publication advances only one bit. Uniform bucket reads do not
+justify a whole-bucket read copy.
 
 The default equal-weight byte-equivalent criteria are:
 
@@ -101,7 +117,7 @@ formats; the optimizer sees opaque objects and ranges.
    exactly the old assignment. Changed class/replica requirements cause only
    necessary initial changes. Unfulfilled requirements must stay visibly pending;
    retaining an under-replicated old map does not fulfill the desired policy.
-3. Improve complete valid assignments within a time budget, for example 100 ms,
+3. Improve complete valid assignments within a deterministic trial budget
    and a separate memory budget. Search edges are transformations: role changes,
    replica moves or multi-placement exchanges. Keep the best valid incumbent.
 4. Score transfer costs minus expected lifetime benefit, with modular soft

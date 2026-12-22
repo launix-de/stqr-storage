@@ -362,6 +362,9 @@ func (p *peerConnection) writeLoop() {
 		case wire := <-p.memory.responses:
 			p.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 			err := p.conn.WriteMessage(websocket.BinaryMessage, wire)
+			if err == nil {
+				p.server.netOut.Add(uint64(len(wire)))
+			}
 			p.memory.releaseOutputMemory(wire)
 			if err != nil {
 				return
@@ -377,6 +380,9 @@ func (p *peerConnection) readLoop() {
 			return
 		}
 		m, buffer, err := p.memory.readMemoryMessage(reader)
+		if err == nil {
+			p.server.netIn.Add(uint64(20 + len(m.Body)))
+		}
 		if errors.Is(err, errTransportMemory) {
 			if m.Kind == client.Request {
 				if !p.tryQueueMessage(client.Message{Kind: client.Response, Opcode: m.Opcode, ID: m.ID, Body: client.ResponseBody(503, nil, "peer memory budget busy; retry")}) {

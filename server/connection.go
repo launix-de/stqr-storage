@@ -3,7 +3,9 @@ package server
 
 import (
 	"fmt"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -18,7 +20,8 @@ import (
 // Roles, bucket pointer and permissions are immutable; administrative changes
 // revoke the capability instead of making data requests reread account/ACL data.
 type connectionAuthorization struct {
-	openedFormats        sync.Map // bucket ID -> immutable format, for administrative object clients
+	clientNode           client.ID // routing hint only
+	openedFormats        sync.Map  // bucket ID -> immutable format, for administrative object clients
 	admin, clusterPeer   bool
 	accountID            string
 	accountRevision      [32]byte
@@ -119,7 +122,7 @@ func (s *Server) authorizeConnectionGuarded(r *http.Request, p principal, allowU
 			return nil, p, err
 		}
 	}
-	auth := &connectionAuthorization{}
+	auth := &connectionAuthorization{clientNode: s.clientLocation(r.RemoteAddr)}
 	if p.ClusterPeer {
 		if !p.isPeer() {
 			return nil, p, ErrBucketForbidden
@@ -292,4 +295,30 @@ func (s *Server) connectionBucketID(selector string) (volume.ID, error) {
 		return volume.ID{}, err
 	}
 	return b.ID(), nil
+}
+
+// Only literal, unambiguous endpoints give evidence of co-location.
+// Never use forwarded headers, DNS lookups or this hint for authentication.
+func (s *Server) clientLocation(addr string) client.ID {
+	host, _, _ := net.SplitHostPort(addr)
+	ip := net.ParseIP(host)
+	v := s.currentSystem.Load()
+	if ip == nil || v == nil || s.scopes == nil {
+		return client.ID{}
+	}
+	if ip.IsLoopback() {
+		return s.scopes.node
+	}
+	var match client.ID
+	for _, m := range v.manifest.Membership.Members {
+		for _, a := range m.Addresses {
+			if u, err := url.Parse(a); err == nil && ip.Equal(net.ParseIP(u.Hostname())) {
+				if match != (client.ID{}) && match != m.ID {
+					return client.ID{}
+				}
+				match = m.ID
+			}
+		}
+	}
+	return match
 }

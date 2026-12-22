@@ -5,6 +5,7 @@ import (
 	"context"
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
+	"slices"
 	"testing"
 	"time"
 )
@@ -63,9 +64,6 @@ func publishedPressure(t *testing.T, source, target *daemonTestNode, b *Bucket, 
 	}
 	group := b.Describe().Policy.PlacementGroup
 	coord := source
-	if target.node.scopes.node.String() < r.node.String() {
-		coord = target
-	}
 	advance := func(n *daemonTestNode) {
 		scopes := n.node.scopes
 		c, _, _, err := scopes.preparePGCatalog(time.Now())
@@ -77,17 +75,29 @@ func publishedPressure(t *testing.T, source, target *daemonTestNode, b *Bucket, 
 			t.Fatal(err)
 		}
 	}
-	if coord != source {
-		advance(source)
+	for n := 0; n < 32; n++ {
+		if r.groupCoordinator(source.node.currentSystem.Load(), group) == target.node.scopes.node {
+			coord = target
+		} else {
+			coord = source
+		}
+		advance(coord)
+		before, ok := source.node.routingPatch(b.ID(), id)
+		if !ok {
+			t.Fatal("no current placement")
+		}
+		row, ok := source.node.currentSystem.Load().next.lookup(client.ID(b.ID()), client.ObjectID(id))
+		if !ok {
+			return rangePlan{}, false
+		}
+		if row.PrefixBits == before.Entries[0].PrefixBits {
+			return r.diffPlacementTarget(placementTarget{description: b.Describe(), shape: placementShape{client.ID(b.ID()), row.Start, row.PrefixBits, len(row.Locations)}, locations: row.Locations}, before)
+		}
+		if row.PrefixBits != before.Entries[0].PrefixBits+1 || !slices.Equal(row.Locations, before.Entries[0].Locations) {
+			t.Fatal("split moved data", row)
+		}
+		advance(coord)
 	}
-	advance(coord)
-	before, ok := source.node.routingPatch(b.ID(), id)
-	if !ok {
-		t.Fatal("no current placement")
-	}
-	row, ok := source.node.currentSystem.Load().next.lookup(client.ID(b.ID()), client.ObjectID(id))
-	if !ok {
-		return rangePlan{}, false
-	}
-	return r.diffPlacementTarget(placementTarget{description: b.Describe(), shape: placementShape{client.ID(b.ID()), row.Start, row.PrefixBits, len(row.Locations)}, locations: row.Locations}, before)
+	t.Fatal("no bounded pressure plan")
+	return rangePlan{}, false
 }

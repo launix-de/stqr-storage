@@ -447,7 +447,7 @@ func TestDaemonExclusionCancelsUncommittedHandoffs(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			publishDaemonMove(t, ctx, source.node, p)
+			p = publishDaemonMove(t, ctx, source.node, p)
 			r := source.node.scopes
 			if err := r.reserve(p); err != nil {
 				t.Fatal(err)
@@ -613,7 +613,7 @@ func TestDaemonForceReplacesUncommittedGlobalRound(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	publishDaemonMove(t, ctx, source.node, plan)
+	plan = publishDaemonMove(t, ctx, source.node, plan)
 	if err := source.node.scopes.move(ctx, plan); err != nil {
 		t.Fatal(err)
 	}
@@ -887,7 +887,7 @@ func TestDaemonForceCompletesCommittedDepartureWithoutLosingData(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	publishDaemonMove(t, ctx, source.node, plan)
+	plan = publishDaemonMove(t, ctx, source.node, plan)
 	if err := source.node.scopes.move(ctx, plan); err != nil {
 		t.Fatal(err)
 	}
@@ -1032,7 +1032,7 @@ func TestDaemonForcePreservesEarlierForceCommit(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			publishDaemonMove(t, ctx, original.node, plan)
+			plan = publishDaemonMove(t, ctx, original.node, plan)
 			if err := original.node.scopes.move(ctx, plan); err != nil {
 				t.Fatal(err)
 			}
