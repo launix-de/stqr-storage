@@ -110,6 +110,13 @@ func (v *Volume) loadObjectAt(ptr uint64) (*object, error) {
 // A nil destination validates the same descriptor and span chain for scans,
 // without building an object or retaining any mapped data.
 func (v *Volume) decodeObjectAt(ptr uint64, dst *object) (Info, error) {
+	return v.decodeLocatedObject(ptr, dst, nil)
+}
+
+func (v *Volume) decodeLocatedObject(ptr uint64, dst *object, first *uint64) (Info, error) {
+	if first != nil {
+		*first = ptr
+	}
 	size := v.sb.Identity.Size
 	if ptr < treeStart || ptr > size || size-ptr < 16 {
 		return Info{}, ErrCorrupt
@@ -148,6 +155,9 @@ func (v *Volume) decodeObjectAt(ptr uint64, dst *object) (Info, error) {
 		length, at, capacity := diskOrder.Uint64(b[8:]), diskOrder.Uint64(b[16:]), uint64(diskOrder.Uint32(b[24:]))
 		if length == 0 || length > capacity || at < dataStart || at > size || capacity > size-at {
 			return Info{}, ErrCorrupt
+		}
+		if first != nil {
+			*first = at
 		}
 		if dst != nil {
 			dst.Spans = []dataSpan{{Length: length, Stored: length, Capacity: capacity, Location: at}}
@@ -230,6 +240,9 @@ func (v *Volume) decodeObjectAt(ptr uint64, dst *object) (Info, error) {
 		x := decodeSpan(raw)
 		if x.Length == 0 || x.Offset < last || x.Offset > info.Length || x.Length > info.Length-x.Offset || x.Location < dataStart || x.Capacity < x.Stored || x.Location > size || x.Capacity > size-x.Location {
 			return ErrCorrupt
+		}
+		if seen == 0 && first != nil {
+			*first = x.Location + x.Skip
 		}
 		last = x.Offset + x.Length
 		seen++

@@ -116,3 +116,45 @@ func TestTransferAdmissionProgress(t *testing.T) {
 		t.Fatal("leaked transfer admission")
 	}
 }
+
+func TestHDDTransferYieldsToLocalPayload(t *testing.T) {
+	s := testServer(t)
+	a := addReplicaDataVolume(t, s, "source", "hdd", 8<<20)
+	b := addReplicaDataVolume(t, s, "other", "hdd", 8<<20)
+	r, err := a.BeginPayload(volume.Key{Bucket: volume.ID{1}}, volume.PayloadPut, 0, 1<<20, volume.Options{Accepted: true}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Abort()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	short, stop := context.WithTimeout(ctx, 5*time.Millisecond)
+	defer stop()
+	if end, err := s.beginTransferIO(short, a); err != context.DeadlineExceeded {
+		if end != nil {
+			end()
+		}
+		t.Fatalf("background read did not yield: %v", err)
+	}
+	execution := &rangeExecution{}
+	execution.urgent.Store(1)
+	for _, tc := range []struct {
+		ctx context.Context
+		v   *volume.Volume
+	}{{context.WithValue(ctx, rangeExecutionKey{}, execution), a}, {ctx, b}} {
+		bypass, done := context.WithTimeout(tc.ctx, 10*time.Millisecond)
+		end, err := s.beginTransferIO(bypass, tc.v)
+		done()
+		if err != nil {
+			t.Fatal(err)
+		}
+		end()
+	}
+
+	// Sustained write pressure must still allow background progress.
+	end, err := s.beginTransferIO(ctx, a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	end()
+}

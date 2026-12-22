@@ -209,7 +209,7 @@ func (v *Volume) scanObjectPage(ctx context.Context, lower, upper indexKey, excl
 		if exclusive && bytes.Equal(key, lower[:len(key)]) {
 			return nil
 		}
-		info, err := scan.decodeObjectAt(ptr, nil)
+		info, err := scan.decodeLocatedObject(ptr, nil, &rows[n].readOffset)
 		if err != nil {
 			return err
 		}
@@ -230,4 +230,11 @@ func (v *Volume) scanObjectPage(ctx context.Context, lower, upper indexKey, excl
 		return nil, err
 	}
 	return rows[:n], nil
+}
+
+// OrderForRead reorders a bounded page after its logical cursor has been
+// captured. Explicit priority records (no scan hint) come first. The caller
+// must still pin by key because a concurrent mutation can move the payload.
+func OrderForRead(rows []ObjectRecord) {
+	sort.SliceStable(rows, func(i, j int) bool { return rows[i].readOffset < rows[j].readOffset })
 }

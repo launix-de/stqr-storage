@@ -344,6 +344,9 @@ func (r *rangeManager) finishDelete(ctx context.Context, bucket volume.ID, id vo
 }
 
 func (r *rangeManager) transferPage(ctx context.Context, p rangePlan, t *rangeTxn, v *volume.Volume, rows []volume.ObjectRecord, cut *keyCut) error {
+	if v.Identity().Class == volume.HDD {
+		volume.OrderForRead(rows)
+	}
 	for _, row := range rows {
 		if err := r.sendRecord(ctx, p, v, row.Key, row.Info); err != nil {
 			return err

@@ -46,6 +46,9 @@ import (
 // Cluster placement, authentication, quotas across volumes, and UI are outside
 // this package. They may reserve physical capacity and manage the lifecycle.
 type Volume struct {
+	// HDD allocation hints under mu. They confer no ownership and are
+	// deliberately discarded on reopen. Every allocation checks the free tree.
+	payloadNext, payloadEnd     uint64
 	publishedRead               atomic.Pointer[publishedRead]
 	receiptTreePresent          atomic.Bool
 	readFailure                 atomic.Pointer[readFailure]

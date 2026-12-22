@@ -80,6 +80,9 @@ type PayloadReservation struct {
 	prefix                    []byte
 }
 
+// HasPendingPayload reports local write pressure without acquiring the tree lock.
+func (v *Volume) HasPendingPayload() bool { return v.payloads.any() }
+
 func (v *Volume) BeginPayload(k Key, op PayloadOperation, offset, length uint64, opts Options, expected []byte, guard *stripelock.Guard) (*PayloadReservation, error) {
 	if op != PayloadPut && op != PayloadPutRange && op != PayloadAppend && op != PayloadCAS {
 		return nil, ErrRange
@@ -249,9 +252,12 @@ func (v *Volume) BeginPayload(k Key, op PayloadOperation, offset, length uint64,
 		packed = true
 	}
 	t.avoidPendingPhysical = !packed
+	preferStream := true
 	for {
-		_, _, off, err := t.findSpace(capacity, alignment, packed, minimum)
-		if err == ErrFull && packed {
+		var off uint64
+		if preferStream {
+			off, err = t.objectSpace(capacity, alignment, packed, minimum, false)
+		} else {
 			_, _, off, err = t.findSpace(capacity, alignment, false, minimum)
 		}
 		if err != nil {
@@ -263,6 +269,12 @@ func (v *Volume) BeginPayload(k Key, op PayloadOperation, offset, length uint64,
 				return nil, err
 			}
 			if !free {
+				// A hinted start may skip earlier baseline-free extents.
+				// Restart once in address order before advancing the lower bound.
+				if preferStream && t.sb.Identity.Class == HDD {
+					preferStream = false
+					continue
+				}
 				// Skip the whole retired baseline extent. Retrying each page
 				// would walk the free tree again for every candidate.
 				span, found, err := treeNeighbor(func(p uint64) (treeNode, error) {
