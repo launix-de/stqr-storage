@@ -63,11 +63,34 @@ type controlClaim struct {
 	Required  []client.ID
 }
 
+// Old decisions included the retired bucket list in the signed-off payload.
+// Recover those bytes only for historical decision verification during replay.
+func (p *controlProposal) UnmarshalJSON(data []byte) error {
+	type plain controlProposal
+	var decoded plain
+	if err := decodeControlRecord(data, &decoded); err != nil {
+		return err
+	}
+	*p = controlProposal(decoded)
+	if !bytes.Contains(data, []byte(`"FrozenBuckets"`)) {
+		return nil
+	}
+	var old struct {
+		Claim struct{ FrozenBuckets []client.ID }
+	}
+	if err := json.Unmarshal(data, &old); err != nil {
+		return err
+	}
+	p.legacyDecisionIDs = old.Claim.FrozenBuckets
+	return nil
+}
+
 type controlProposal struct {
-	Claim          controlClaim
-	Kind           uint16
-	Image          [32]byte
-	NextMembership *client.Membership
+	legacyDecisionIDs []client.ID
+	Claim             controlClaim
+	Kind              uint16
+	Image             [32]byte
+	NextMembership    *client.Membership
 }
 
 type controlSlot struct {
@@ -228,6 +251,13 @@ func (p controlProposal) decision() (client.Decision, error) {
 			return client.Decision{}, err
 		}
 		e.Blob(wire)
+	}
+	if len(p.legacyDecisionIDs) > 0 {
+		e.Text("bucket mutation fences v1")
+		e.V(uint64(len(p.legacyDecisionIDs)))
+		for _, id := range p.legacyDecisionIDs {
+			e.ID(id)
+		}
 	}
 	if len(claim.Placement) > 0 {
 		e.Text("placement changes v1")

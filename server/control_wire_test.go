@@ -3,6 +3,7 @@ package server
 
 import (
 	"bytes"
+	"encoding/hex"
 	"encoding/json"
 	"testing"
 
@@ -162,4 +163,23 @@ func TestJournalDiscardsRetiredBucketLists(t *testing.T) {
 		}
 	}
 
+}
+
+func TestJournalRetiredListPreservesDecision(t *testing.T) {
+	canonical, err := json.Marshal(controlJoinProposal())
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := bytes.Replace(canonical, []byte(`"Claim":{`), []byte(`"Claim":{"FrozenBuckets":[[9,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]],`), 1)
+	var p controlProposal
+	if err := decodeControlRecord(old, &p); err != nil {
+		t.Fatal(err)
+	}
+	d, err := p.decision()
+	if err != nil || hex.EncodeToString(d.Digest[:]) != "ddb61f9e78a05b44881cf030e200164c707e3949d658ed8a1481c9cfc17ce480" {
+		t.Fatal("historical decision changed", err)
+	}
+	if out, err := json.Marshal(p); err != nil || !bytes.Equal(out, canonical) {
+		t.Fatal("retired field re-emitted", err)
+	}
 }
