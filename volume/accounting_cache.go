@@ -210,19 +210,10 @@ func (d *accountingContextIO) ReadAt(p []byte, off int64) (int, error) {
 
 // Each bounded census page holds the source volume's shared lock. Forward its
 // read-only metadata view without extending that lifetime or bypassing
-// cancellation. The optional private mapping avoids payload readahead for the
-// scattered census; other backends retain their ordinary borrowed/read fallback.
+// cancellation.
 func (d *accountingContextIO) borrowAt(off uint64, n int) ([]byte, int, error) {
 	if err := d.ctx.Err(); err != nil {
 		return nil, 0, err
-	}
-	if reader, ok := d.VolumeIO.(interface {
-		borrowMetadataAt(uint64, int) ([]byte, int, error)
-	}); ok {
-		data, read, err := reader.borrowMetadataAt(off, n)
-		if err != ErrUnsupported {
-			return data, read, err
-		}
 	}
 	if reader, ok := d.VolumeIO.(interface {
 		borrowAt(uint64, int) ([]byte, int, error)

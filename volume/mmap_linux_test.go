@@ -93,6 +93,32 @@ func TestMmapPayloadViewAndCopyToBorrowMappedBytes(t *testing.T) {
 	}
 }
 
+func TestMmapBoundedUnalignedRead(t *testing.T) {
+	v, file := mappedTestVolume(t, 16<<20)
+	key := testKey(1)
+	want := bytes.Repeat([]byte("abcd"), BlockSize/4)
+	if _, err := testPut(v, key, want, Options{Accepted: true}); err != nil {
+		t.Fatal(err)
+	}
+	pin, err := v.PinRead(key, 0, BlockSize, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pin.Close()
+	dst := make([]byte, 128<<10)
+	if n, err := pin.ReadAt(dst, 39); err != nil || n != len(dst) || !bytes.Equal(dst, want[39:39+len(dst)]) {
+		t.Fatal("unaligned payload", n, err)
+	}
+	// The range hint must stop at the end of the VMA even for a short read.
+	start := len(file.mapping) - len(dst) + 39
+	if n, err := file.ReadAt(dst, int64(start)); err != io.EOF || n != len(dst)-39 || !bytes.Equal(dst[:n], file.mapping[start:]) {
+		t.Fatal("short read", n, err)
+	}
+	if !strings.Contains(mappingFlags(t, file.mapping), " rr ") {
+		t.Fatal("payload reads lost MADV_RANDOM")
+	}
+}
+
 func TestMmapDemandPagingDoesNotPopulateWholeVolume(t *testing.T) {
 	_, file := mappedTestVolume(t, 128<<20)
 	resident := make([]byte, (len(file.mapping)+os.Getpagesize()-1)/os.Getpagesize())
@@ -191,7 +217,7 @@ func TestMmapRawTreeSearchBorrowsPagesAndRejectsCorruption(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if &root.data[0] != &file.metadataMapping[v.sb.ObjectRoot] {
+	if &root.data[0] != &file.mapping[v.sb.ObjectRoot] {
 		t.Fatal("B-tree page was copied")
 	}
 	lower, upper := objectKey(testKey(590)), objectKey(testKey(600))

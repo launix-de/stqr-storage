@@ -76,7 +76,7 @@ func (v *Volume) loadObject(k Key) (*object, error) {
 // of the protected read. Only split records and active relocations need assembly.
 func (v *Volume) descriptorBytes(ptr uint64, size int) ([]byte, error) {
 	if !v.sb.Moving {
-		b, n, _, err := v.visibleRegionFor(ptr, size, true)
+		b, n, _, err := v.visibleRegion(ptr, size)
 		if err != nil {
 			return nil, err
 		}
