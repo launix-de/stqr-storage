@@ -735,9 +735,15 @@ func TestBucketCOWDeletingIntermediateBucketPreservesDifferentNeighborViews(t *t
 	id := volume.ObjectID{1}
 	put := func(bucket *Bucket, value string) {
 		t.Helper()
-		if _, err := bucket.Put(ctx, actor, id, []byte(value), volume.Options{RequestID: volume.ID(client.NewRequestID())}); err != nil {
-			t.Fatal(err)
-		}
+		// DeletionComplete can precede publication of the authority view.
+		// Keep the request ID across any retryable 503 during that window.
+		writeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		opt := volume.Options{RequestID: volume.ID(client.NewRequestID())}
+		retryReplicaMutation(t, writeCtx, func() (volume.Result, error) {
+			info, err := bucket.Put(writeCtx, actor, id, []byte(value), opt)
+			return volume.Result{Info: info}, err
+		})
 	}
 	clone := func(source, target *Bucket) {
 		t.Helper()
