@@ -121,6 +121,18 @@ func TestCowSyncOnlyFencesSourceBucketAcceptedWrites(t *testing.T) {
 func TestBucketCheckpointIndependentVolumesStartTogether(t *testing.T) {
 	s, b, p, stores, devices := checkpointServerFixture(t)
 	publishCheckpointServerCut(t, s, b, stores)
+	// Block the replica and both local disks on the same release. A
+	// sequential implementation cannot reach all three entry points.
+	remote := make(chan struct{})
+	gate := make(chan struct{})
+	s.replicas = &replicaManager{call: func(ctx context.Context, node client.ID, op uint16, body []byte) ([]byte, error) {
+		close(remote)
+		<-gate
+		return nil, nil
+	}}
+	if err := s.noteReplica(context.Background(), b.ID(), client.Location{Node: client.ID{2}, Volume: client.ID{3}}, (client.CommitMark{Boot: client.ID{4}, Sequence: 7}).MarshalBinary()); err != nil {
+		t.Fatal(err)
+	}
 	before := make([]uint64, len(stores))
 	for i, v := range stores {
 		before[i] = v.IOStats().SyncOps
@@ -128,6 +140,7 @@ func TestBucketCheckpointIndependentVolumesStartTogether(t *testing.T) {
 	var release sync.Once
 	unblock := func() {
 		release.Do(func() {
+			close(gate)
 			for _, d := range devices {
 				close(d.gate)
 			}
@@ -137,7 +150,7 @@ func TestBucketCheckpointIndependentVolumesStartTogether(t *testing.T) {
 		d.entered = make(chan struct{})
 		d.gate = make(chan struct{})
 	}
-	entered := []<-chan struct{}{devices[0].entered, devices[1].entered}
+	entered := []<-chan struct{}{devices[0].entered, devices[1].entered, remote}
 	finished := make(chan struct{})
 	type result struct {
 		status int

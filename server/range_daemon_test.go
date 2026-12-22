@@ -26,6 +26,59 @@ func checkDaemonRangeHandoff(t *testing.T, source, target *daemonTestNode, bucke
 	if _, err := objects.Put(ctx, object, payload, client.PutOptions{}); err != nil {
 		t.Fatal(err)
 	}
+	// Exercise an unknown outcome independently of the subsequent live
+	// migration write. Observe execution through another socket and discard
+	// the APPEND reply without decoding it.
+	b, err := source.node.Bucket(bucket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bad := uint64(len(payload) + 1)
+	if _, err = objects.Append(ctx, object, []byte("refused"), client.AppendOptions{RequestID: client.NewRequestID(), ExpectedLength: &bad}); !errors.Is(err, client.ErrPrecondition) {
+		t.Fatal("expected definite refusal", err)
+	}
+	raw := connectionTestRaw(t, source.node, b)
+	lost := connectionTestMessage(0x0104, client.Request)
+	marker := []byte("lost-reply-marker")
+	original := uint64(len(payload))
+	enc := connectionTestRef(b, object)
+	enc.Bool(false)
+	enc.Bool(false)
+	enc.Bool(false)
+	enc.U8(0)
+	enc.U64(uint64(len(marker)))
+	enc.Blob(marker)
+	lost.Body = enc.B
+	connectionTestSend(t, raw, lost)
+	payload = append(payload, marker...)
+	for {
+		observed, _, readErr := objects.Get(ctx, object)
+		if readErr != nil {
+			t.Fatal("observe APPEND", readErr)
+		}
+		if bytes.Equal(observed, payload) {
+			break
+		}
+		if uint64(len(observed)) != original || ctx.Err() != nil {
+			t.Fatalf("expected one marker at %d, length %d", original, len(observed))
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	raw.Close()
+	auth := source.node.cfg.Auth.BootstrapAdmin
+	reconnected, err := client.Dial(ctx, source.node.cfg.Node.Advertise, auth.Username, auth.Password, client.ID(bucket), "fs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	replay := func(c *client.Client) {
+		t.Helper()
+		result, e := c.Append(ctx, object, marker, client.AppendOptions{RequestID: lost.ID})
+		if e != nil || result.StartOffset != original || result.Length != uint64(len(payload)) {
+			t.Fatalf("APPEND replay offset %d length %d: %v", result.StartOffset, result.Length, e)
+		}
+	}
+	replay(reconnected)
+	reconnected.Close()
 	before, ok := source.node.routingPatch(bucket, volume.ObjectID(object))
 	if !ok {
 		t.Fatal("missing source map")
@@ -141,8 +194,8 @@ func checkDaemonRangeHandoff(t *testing.T, source, target *daemonTestNode, bucke
 	length := uint64(len(payload))
 	delta := []byte("final delta")
 	first, err := objects.Append(ctx, object, delta, client.AppendOptions{RequestID: appendID, ExpectedLength: &length})
-	if err != nil {
-		t.Fatal("write during bulk copy", err)
+	if err != nil || first.StartOffset != length {
+		t.Fatal("write during bulk copy", first.StartOffset, err)
 	}
 	got, _, err := reader.Get(ctx, object)
 	reader.Close()
@@ -176,6 +229,7 @@ func checkDaemonRangeHandoff(t *testing.T, source, target *daemonTestNode, bucke
 	if err != nil || !bytes.Equal(got, append(append([]byte{}, payload...), delta...)) || info.Length != first.Length {
 		t.Fatal("handoff lost committed tail", err)
 	}
+	replay(objects)
 	retry, err := objects.Append(ctx, object, delta, client.AppendOptions{RequestID: appendID, ExpectedLength: &length})
 	if err != nil || retry.Length != first.Length || retry.StartOffset != first.StartOffset {
 		t.Fatal("handoff lost retry identity", err)
@@ -219,7 +273,7 @@ func checkDaemonRangeHandoff(t *testing.T, source, target *daemonTestNode, bucke
 	}
 	defer reader.Close()
 	got, _, err = reader.Get(ctx, object)
-	if err != nil || len(got) != len(payload)+len(delta) {
+	if err != nil || !bytes.Equal(got, append(payload, delta...)) || bytes.Count(got, marker) != 1 {
 		t.Fatal("independent migrated range waited for old initiator", err)
 	}
 	source = restartDaemonTestNode(t, source)

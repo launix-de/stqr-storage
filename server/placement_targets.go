@@ -333,12 +333,19 @@ func (r *rangeManager) planTargets(image *placementImage, group string, descript
 	var options []placementOption
 	input := placementImproveInput{Work: make([]placementWorkload, len(shapes)), Horizon: 30, Cohorts: make(map[int][]placementCohort), Unbound: make([]bool, len(shapes))}
 	input.Media = placementMedia(r.node, destinations)
+	// A fresh COW link publishes the existing family map. Changing even
+	// the primary role would require a separate handoff before publication.
+	attaching := make([]bool, len(families))
 	input.PrimaryLoads = make(map[client.ID]float64)
 	for node, count := range image.primaries {
 		input.PrimaryLoads[node] = float64(count) * (1 << 20)
 	}
 	for i, shape := range shapes {
 		d, entry := byBucket[shape.bucket], current[i]
+		attaching[i] = len(fresh) > 0 && len(families[i]) > 1 && len(entry.Locations) > 0 && slices.ContainsFunc(families[i], func(member placementShape) bool {
+			_, exists := image.bounds[member.bucket]
+			return !exists
+		})
 		var source client.ID
 		if len(entry.Locations) > 0 {
 			source = entry.Locations[0].Node
@@ -423,7 +430,7 @@ func (r *rangeManager) planTargets(image *placementImage, group string, descript
 			if blocked[destination.volume.ID] {
 				continue
 			}
-			if valid && !measured && !stays {
+			if (attaching[i] || valid && !measured) && !stays {
 				continue
 			}
 			// The shared index reserve is admission headroom, not copied bytes.
@@ -477,6 +484,20 @@ func (r *rangeManager) planTargets(image *placementImage, group string, descript
 	// Slot zero is the primary in the transformation graph. Preserve current
 	// authority in the seed whenever that copy still satisfies the new policy.
 	for i, ids := range solution.Assignments {
+		if attaching[i] {
+			// Retain follower order too. The solver already checked eligibility,
+			// capacity and replica constraints for these exact volumes.
+			for slot, old := range current[i].Locations {
+				for j, id := range ids {
+					dest := destinations[options[id].Volume]
+					if dest.node == old.Node && dest.volume.ID == old.Volume && slot < len(ids) {
+						ids[slot], ids[j] = ids[j], ids[slot]
+						break
+					}
+				}
+			}
+			continue
+		}
 		for slot, id := range ids {
 			if len(current[i].Locations) > 0 && resources[options[id].Volume].Node == current[i].Locations[0].Node {
 				ids[0], ids[slot] = ids[slot], ids[0]
@@ -502,7 +523,7 @@ func (r *rangeManager) planTargets(image *placementImage, group string, descript
 				input.CopyBudget = input.CopyBudget.add(placementAmount{lo: options[option].Move})
 				input.NetworkBudget = input.NetworkBudget.add(placementAmount{lo: input.Network[option]})
 			}
-			input.Movable[i] = required[i] || !placementTargetSatisfied(target, current[i])
+			input.Movable[i] = !attaching[i] && (required[i] || !placementTargetSatisfied(target, current[i]))
 		}
 		if known {
 			budget := placementImproveBudget

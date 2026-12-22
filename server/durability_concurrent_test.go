@@ -170,7 +170,7 @@ func TestDefaultPutWaitsOnlyAtSync(t *testing.T) {
 	b, _ := createProtocolBucket(t, s, "default-write")
 	host := httptest.NewServer(s.Handler())
 	defer host.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	a := s.cfg.Auth.BootstrapAdmin
 	c, err := client.Dial(ctx, host.URL, a.Username, a.Password, client.ID(b.ID()), "fs")
@@ -178,6 +178,25 @@ func TestDefaultPutWaitsOnlyAtSync(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.Close()
+	baseline := client.ObjectID{16}
+	if _, err = c.Put(ctx, baseline, []byte("confirmed"), client.PutOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err = c.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	peers := []*client.Client{}
+	for n := byte(1); n <= 2; n++ {
+		peer, e := client.Dial(ctx, host.URL, a.Username, a.Password, client.ID(b.ID()), "fs")
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer peer.Close()
+		if _, e = peer.Put(ctx, client.ObjectID{n}, []byte("pending"), client.PutOptions{}); e != nil {
+			t.Fatal(e)
+		}
+		peers = append(peers, peer)
+	}
 	entered, release := make(chan struct{}), make(chan struct{})
 	unblock := sync.OnceFunc(func() { close(release) })
 	defer unblock()
@@ -209,11 +228,82 @@ func TestDefaultPutWaitsOnlyAtSync(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
+	for _, peer := range peers {
+		go func() { done <- peer.Sync(ctx) }()
+	}
+	later, stop := context.WithTimeout(ctx, 2*time.Second)
+	defer stop()
+	if data, _, err = c.Get(later, id); err != nil || string(data) != "visible" {
+		t.Fatal("GET blocked by Sync", err)
+	}
+	if _, err = c.Put(later, client.ObjectID{18}, []byte("later"), client.PutOptions{}); err != nil {
+		t.Fatal("PUT blocked by Sync", err)
+	}
+	select {
+	case err := <-done:
+		t.Fatal("premature barrier", err)
+	default:
+	}
 	disk.fail.Store(true)
 	unblock()
-	if err := <-done; err == nil {
-		t.Fatal("failed barrier", err)
+	for range len(peers) + 1 {
+		select {
+		case err := <-done:
+			if err == nil || ctx.Err() != nil {
+				t.Fatal("failed barrier", err)
+			}
+		case <-ctx.Done():
+			t.Fatal("stuck barrier")
+		}
 	}
+	disk.fail.Store(false)
+	// A failed checkpoint fences the old volume. Reopen an independent
+	// image before performing the next healthy write and explicit barrier.
+	reopen := func(dev volume.VolumeIO) (*volume.Volume, volume.VolumeIO) {
+		t.Helper()
+		n, e := dev.Size()
+		if e != nil {
+			t.Fatal(e)
+		}
+		buf := make([]byte, n)
+		if _, e = dev.ReadAt(buf, 0); e != nil {
+			t.Fatal(e)
+		}
+		mem, e := volume.NewMemory(n)
+		if e != nil {
+			t.Fatal(e)
+		}
+		if _, e = mem.WriteAt(buf, 0); e != nil {
+			t.Fatal(e)
+		}
+		recovered, e := volume.Open(mem, volume.OpenOptions{})
+		if e != nil {
+			t.Fatal(e)
+		}
+		t.Cleanup(func() { recovered.Close() })
+		return recovered, mem
+	}
+	verify := func(v *volume.Volume, oid client.ObjectID, want string) {
+		t.Helper()
+		h, e := v.Open(false)
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer h.Close()
+		got, _, e := h.Get(volume.Key{Bucket: b.ID(), Object: volume.ObjectID(oid)})
+		if e != nil || string(got) != want {
+			t.Fatalf("after recovery got %q want %q: %v", got, want, e)
+		}
+	}
+	recovered, image := reopen(disk)
+	verify(recovered, baseline, "confirmed")
+	g := connectionTestPut(t, recovered, volume.Key{Bucket: b.ID(), Object: volume.ObjectID(id)}, "recovered")
+	if err = recovered.CheckpointThrough(g); err != nil {
+		t.Fatal(err)
+	}
+	again, _ := reopen(image)
+	verify(again, baseline, "confirmed")
+	verify(again, id, "recovered")
 }
 
 func TestReplicaVisibilityBeforeSync(t *testing.T) {
@@ -276,7 +366,7 @@ func TestReplicaVisibilityBeforeSync(t *testing.T) {
 		}
 		return call(ctx, node, op, body)
 	}
-	err = primary.syncReplicas(ctx, bucket.ID())
+	_, _, err = primary.executeSync(ctx, checkpointServerMessage(t, primary, bucket), nil, userPrincipal(t, a.node))
 	primary.replicas.call = call
 	if err == nil {
 		t.Fatal("Sync acknowledged without required peer")
@@ -322,5 +412,125 @@ func TestReplicaVisibilityBeforeSync(t *testing.T) {
 			t.Fatalf("copy %d lost synced data: %q, %v", i, data, err)
 		}
 
+	}
+}
+func TestConnectionFenceExcludesLaterPeer(t *testing.T) {
+	s := testServer(t)
+	ws := connectionTestSession(s)
+	b := volume.ID{1}
+	ws.authorization = &connectionAuthorization{bucketID: b}
+	v, err := volume.NewRAM(16 << 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	var calls []byte
+	s.replicas = &replicaManager{call: func(ctx context.Context, node client.ID, op uint16, body []byte) ([]byte, error) {
+		calls = append(calls, node[0])
+		if node[0] == 3 {
+			return nil, fail(503, "only later peer offline")
+		}
+		return nil, nil
+	}}
+	write := func(n byte) func() {
+		m := connectionTestMessage(client.ObjectAccepted, client.FireAndForget)
+		if !ws.admitConnectionMessage(m) {
+			t.Fatal("admission")
+		}
+		return func() {
+			g := connectionTestPut(t, v, volume.Key{Bucket: b, Object: volume.ObjectID{n}}, "v")
+			touchConnectionVolume(ws.connectionContext(ws.ctx, m.ID), v, g)
+			if err := s.noteReplica(ws.connectionContext(ws.ctx, m.ID), b, client.Location{Node: client.ID{n}, Volume: client.ID{n}}, (client.CommitMark{Boot: client.ID{n}, Sequence: g}).MarshalBinary()); err != nil {
+				t.Fatal(err)
+			}
+			ws.completeConnectionMessage(m, 201, nil)
+		}
+	}
+	finish := write(2)
+	fence := connectionTestMessage(client.ConnectionSync, client.Request)
+	if !ws.admitConnectionMessage(fence) {
+		t.Fatal("fence admission")
+	}
+	write(3)()
+	finish()
+	_, status := ws.executeConnectionSync(ws.ctx, fence)
+	t.Logf("peer calls %v, original fence returned %d (expected 200)", calls, status)
+	if status != 200 || !bytes.Equal(calls, []byte{2}) {
+		t.FailNow()
+	}
+	next := connectionTestMessage(client.ConnectionSync, client.Request)
+	if !ws.admitConnectionMessage(next) {
+		t.Fatal("second admission")
+	}
+	if _, pending := s.acceptedMark(b); !pending {
+		t.Fatal("later peer was retired by the first fence")
+	}
+	if _, status = ws.executeConnectionSync(ws.ctx, next); status != 503 {
+		t.Fatalf("missing proof returned %d", status)
+	}
+	s.replicas.call = func(context.Context, client.ID, uint16, []byte) ([]byte, error) { return nil, nil }
+	if _, status = ws.executeConnectionSync(ws.ctx, next); status != 200 {
+		t.Fatal("retry failed", status)
+	}
+	if _, pending := s.acceptedMark(b); pending {
+		t.Fatal("confirmed prefix still pending")
+	}
+}
+
+func TestBucketSyncUsesRequestedDependencies(t *testing.T) {
+	s := storageTestServer(t)
+	a := addReplicaDataVolume(t, s, "prefix", "hdd", 16<<20)
+	later := addReplicaDataVolume(t, s, "later", "hdd", 16<<20)
+	b := placedTestBucket(t, s, "prefix", a)
+	p := quotaPrincipal(t, s)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	peer := func(n byte, g uint64) {
+		if err := s.noteReplica(ctx, b.ID(), client.Location{Node: client.ID{n}, Volume: client.ID{n}}, (client.CommitMark{Boot: client.ID{1}, Sequence: g}).MarshalBinary()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	record := func(v *volume.Volume, n byte) uint64 {
+		g := connectionTestPut(t, v, volume.Key{Bucket: b.ID(), Object: volume.ObjectID{n}}, "value")
+		s.recordAccepted(b.ID(), v, g)
+		return g
+	}
+	first := record(a, 1)
+	peer(2, 7)
+	mark, _ := s.acceptedMark(b.ID())
+	late := record(later, 2)
+	peer(2, 8)
+	peer(3, 9)
+	last, _ := s.acceptedMark(b.ID())
+	syncMark := func(m client.CommitMark) error {
+		e := client.Encoder{}
+		e.ID(client.ID(b.ID()))
+		e.ID(m.Boot)
+		e.U64(m.Sequence)
+		_, _, err := s.executeSync(ctx, client.Message{Opcode: client.BucketSync, Body: e.B}, nil, p)
+		return err
+	}
+	allow := false
+	s.replicas = &replicaManager{call: func(ctx context.Context, node client.ID, op uint16, body []byte) ([]byte, error) {
+		d := client.Decoder{B: body}
+		d.ID()
+		d.ID()
+		if node[0] != 2 || d.U64() != 7 || !allow {
+			return nil, fail(503, "unproven replica")
+		}
+		return nil, nil
+	}}
+	if syncMark(mark) == nil {
+		t.Fatal("old prefix succeeded without peer")
+	}
+	if !a.IsDurableThrough(first) || later.IsDurableThrough(late) {
+		t.Fatal("incorrect local prefix")
+	}
+	allow = true
+	if err := syncMark(mark); err != nil {
+		t.Fatal("earlier proof", err)
+	}
+	if syncMark(last) == nil {
+		t.Fatal("new prefix missing proof")
 	}
 }

@@ -3,9 +3,11 @@ package server
 
 import (
 	"context"
-	"maps"
+	"errors"
+	"sync"
 
 	"github.com/launix-de/stqr-storage/client"
+	"github.com/launix-de/stqr-storage/internal/memorybudget"
 	"github.com/launix-de/stqr-storage/volume"
 )
 
@@ -27,9 +29,8 @@ func (s *Server) replicaMark(bucket volume.ID, v *volume.Volume, h *volume.Handl
 	return (client.CommitMark{Boot: s.boot, Sequence: g}).MarshalBinary(), nil
 }
 
-// Keep one dirty generation per participating volume, independent of the
-// number of writes. A later owner or restarted peer cannot attest this cut.
-func (s *Server) noteReplica(bucket volume.ID, loc client.Location, raw []byte) error {
+// Bind proof to the original disk and incarnation. A later owner or restarted peer cannot attest this cut.
+func (s *Server) noteReplica(ctx context.Context, bucket volume.ID, loc client.Location, raw []byte) error {
 	mark, err := client.DecodeCommitMark(raw)
 	if err != nil {
 		return err
@@ -37,37 +38,111 @@ func (s *Server) noteReplica(bucket volume.ID, loc client.Location, raw []byte) 
 	ref := replicaDisk{loc.Node, mark.Boot, loc.Volume}
 	g := mark.Sequence
 	s.durability.mu.Lock()
-	defer s.durability.mu.Unlock()
 	b := s.durability.bucket(bucket)
 	if b.peers == nil {
 		b.peers = map[replicaDisk]uint64{}
 	}
+	b.sequence++
 	b.peers[ref] = max(g, b.peers[ref])
+	b.peerCuts[ref] = b.peerCuts[ref].add(b.sequence, g)
+	s.durability.mu.Unlock()
+	if job := connectionWorkFrom(ctx); job != nil && job.session.connectionFenceCap.Load() {
+		ws := job.session
+		ws.fenceMu.Lock()
+		if ws.connectionPeers == nil {
+			ws.connectionPeers = map[replicaDisk]uint64{}
+			ws.connectionPeerCredits = make(map[replicaDisk]*memorybudget.Credit)
+		}
+		if _, exists := ws.connectionPeers[ref]; !exists {
+			credit, ok := ws.reserveControlMemory(512)
+			if !ok {
+				ws.fenceMu.Unlock()
+				ws.close()
+				return client.ErrWouldBlock
+			}
+			ws.connectionPeerCredits[ref] = credit
+		}
+		if job.peers == nil {
+			job.peers = map[replicaDisk]uint64{}
+		}
+		ws.connectionPeers[ref] = max(g, ws.connectionPeers[ref])
+		job.peers[ref] = max(g, job.peers[ref])
+		ws.fenceMu.Unlock()
+	}
 	return nil
 }
-func (s *Server) syncReplicas(ctx context.Context, bucket volume.ID) error {
-	s.durability.mu.Lock()
-	b := s.durability.buckets[bucket]
-	if b == nil || len(b.peers) == 0 {
-		s.durability.mu.Unlock()
+
+// Start all independent proofs before waiting for any. Successful proofs
+// retire only the covered generations, even when another participant fails.
+func (s *Server) checkpointCut(ctx context.Context, bucket volume.ID, local map[*volume.Volume]uint64, peers map[replicaDisk]uint64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// An empty cut supplies no proof. In particular a rejected upload can
+	// leave a connection with only a failure to report and no disk touches.
+	if len(local) == 0 && len(peers) == 0 {
 		return nil
 	}
-	pending := maps.Clone(b.peers)
-	s.durability.mu.Unlock()
-	for ref, g := range pending {
-		e := client.Encoder{}
-		e.ID(ref.boot)
-		e.ID(ref.disk)
-		e.U64(g)
-		if _, err := s.replicas.call(ctx, ref.node, peerReplicaSync, e.B); err != nil {
-			return err
-		}
-		s.durability.mu.Lock()
-		if b.peers[ref] == g {
-			delete(b.peers, ref)
-		}
-		s.durability.mu.Unlock()
+	var wg sync.WaitGroup
+	failures := make(chan error, len(local)+len(peers))
+	for v, g := range local {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := checkpointDisk(v, g); err != nil {
+				failures <- err
+				return
+			}
+			s.durability.mu.Lock()
+			if b := s.durability.buckets[bucket]; b != nil {
+				if b.volumes[v] <= g {
+					delete(b.volumes, v)
+					delete(b.localCuts, v)
+				} else {
+					b.localCuts[v] = b.localCuts[v].remaining(g)
+				}
+			}
+			s.durability.mu.Unlock()
+		}()
 	}
+	for ref, g := range peers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			e := client.Encoder{}
+			e.ID(ref.boot)
+			e.ID(ref.disk)
+			e.U64(g)
+			if _, err := s.replicas.call(ctx, ref.node, peerReplicaSync, e.B); err != nil {
+				failures <- err
+				return
+			}
+			s.durability.mu.Lock()
+			b := s.durability.bucket(bucket)
+			if b.peers[ref] <= g {
+				delete(b.peers, ref)
+				delete(b.peerCuts, ref)
+			} else {
+				b.peerCuts[ref] = b.peerCuts[ref].remaining(g)
+			}
+			s.durability.mu.Unlock()
+		}()
+	}
+	wg.Wait()
+	close(failures)
+	for err := range failures {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// A connection fence may have supplied the last outstanding proof
+	// without a separate BUCKET_SYNC. Keep the restart ledger consistent.
+	s.durability.mu.Lock()
+	if b := s.durability.buckets[bucket]; b != nil && len(b.volumes) == 0 && len(b.peers) == 0 {
+		b.durable = b.sequence
+	}
+	s.durability.mu.Unlock()
 	return nil
 }
 func (s *Server) checkpointReplica(body []byte, actor client.ID) error {
@@ -89,5 +164,15 @@ func (s *Server) checkpointReplica(body []byte, actor client.ID) error {
 	if v == nil || g > v.store.Header().Generation {
 		return fail(503, "replica checkpoint unavailable")
 	}
-	return v.store.CheckpointThrough(g)
+	return checkpointDisk(v.store, g)
+}
+
+// A failed persistence barrier poisons this volume instance. Retrying
+// against the same incarnation cannot turn that failure into proof.
+func checkpointDisk(v *volume.Volume, g uint64) error {
+	err := v.CheckpointThrough(g)
+	if errors.Is(err, volume.ErrRecovery) {
+		return fail(500, "checkpoint failed, volume requires recovery")
+	}
+	return err
 }

@@ -3,6 +3,7 @@ package volume
 
 import (
 	"errors"
+	"github.com/launix-de/stqr-storage/internal/stripelock"
 	"io"
 )
 
@@ -393,7 +394,33 @@ func (h *Handle) PublishPrimaryReplica(id ID, binding ReplicaBinding, opts Optio
 	return h.publishReplica(id, binding, opts, true)
 }
 func (h *Handle) publishReplica(id ID, binding ReplicaBinding, opts Options, primary bool) (Result, error) {
-	return withReplicaMutation(h, id, opts.Accepted, func(v *Volume) (Result, error) {
+	// Keep PREPARE isolated. Only after DECIDE may we turn its immutable
+	// bytes into redo images at the visible object's existing addresses.
+	var patch *preparedPatch
+	before := func(r ReplicaRecord, g *stripelock.Guard) error {
+		if r.State != ReplicaDecided || r.Binding != binding || r.whole || (r.operation != opPutRange && r.operation != opCAS) {
+			return nil
+		}
+		v, err := h.operationVolume(true)
+		if err != nil {
+			return err
+		}
+		pin, err := v.PinReplicaRead(r.Request.Key, id, g)
+		if errors.Is(err, ErrNotFound) {
+			return nil // concurrent publication
+		}
+		if err != nil {
+			return err
+		}
+		defer pin.Close()
+		n := r.length
+		if n == 0 && r.operation == opCAS {
+			n = pin.Length() // imported complete primary result
+		}
+		patch, err = v.prepareRawPatch(r.Request.Key, opPutRange, r.offset, n, io.NewSectionReader(pin, int64(r.offset), int64(n)), nil, Options{}, g)
+		return err
+	}
+	return withReplicaPreparation(h, id, opts.Accepted, before, func() { patch.close(); patch = nil }, func(v *Volume) (Result, error) {
 		if !opts.Accepted {
 			if err := v.flushDeferred(); err != nil {
 				return Result{}, err
@@ -432,13 +459,27 @@ func (h *Handle) publishReplica(id ID, binding ReplicaBinding, opts Options, pri
 		t := v.transaction()
 		t.admissionTag = opts.AdmissionTag
 		defer t.close()
-		// PREPARE already owns the final durable payload. Publish only its
-		// descriptor; copying the same bytes back into the old allocations
-		// would add payload I/O/CRC under the metadata mutex and defeat both
-		// private whole-PUT reservations and shared unchanged range extents.
-		releaseUnsharedData(t, old, o)
+		if patch != nil && old != nil && old.Info.Length == o.Info.Length {
+			if !patch.valid.Load() {
+				return Result{}, ErrBusy
+			}
+			if err = t.adoptPatch(patch); err != nil {
+				return Result{}, err
+			}
+			releaseUnsharedData(t, o, old)
+			t.release(o.Base, o.Size, true)
+			patch.object.Info = o.Info
+			o = patch.object
+			if err = t.writeObject(o); err != nil {
+				return Result{}, err
+			}
+		} else {
+			releaseUnsharedData(t, old, o)
+			if old != nil {
+				t.release(old.Base, old.Size, true)
+			}
+		}
 		if old != nil {
-			t.release(old.Base, old.Size, true)
 			if !old.Info.Deleted {
 				t.sb.Objects--
 				t.sb.LogicalBytes -= old.Info.Length

@@ -343,18 +343,14 @@ use STFS v7 and require upgrading every client accessing a bucket; see the
 
 ## Explicit durability
 
-Native mutations retain durable ACKs by default. Set `MutationOptions.Accepted`
-to opt into visible, potentially volatile writes, then call `Client.Sync(ctx)` at
-an explicit durability boundary. Receipts include the issuing server incarnation;
-unconfirmed receipts cannot silently survive a reboot. The FUSE CLI negotiates
-this mode and uses actual barriers for filesystem sync operations; ordinary close
-is no longer a forced fsync. See [the durability contract](durability.md) for
-causal references, bounds and recovery semantics. Accepted streamed writes require
-`CapabilityAcceptedStreams`; unsupported peers fail explicitly rather than
-falling back to a durable native operation. There is no automatic cross-owner
-Sync. A closed dirty owner connection remains an uncertain dependency until
-explicit Sync reports its error or the caller closes the Client. The S3 adapter
-requests its own explicit Sync before a successful publication acknowledgement.
+Ordinary native mutations acknowledge visibility. Call `Client.Sync(ctx)`
+before relying on persistence. The Go client uses accepted writes when the
+peer supports them. Set `MutationOptions.Accepted` to require this mode,
+including `CapabilityAcceptedStreams` for uploads. An incompatible peer then
+returns an error. The client tracks earlier owner connections across routing
+changes. A missing proof leaves the outcome uncertain. FUSE issues barriers
+for filesystem sync operations and S3 requests persistence before acknowledging
+a durable publication. See [the durability contract](durability.md).
 
 ### Bucket format
 
