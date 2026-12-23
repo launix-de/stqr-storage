@@ -168,8 +168,8 @@ static int prepare_mutable_write(struct ks_fs *f, struct ks_snapshot *old, struc
 	struct segments before = {0}, after = {0}, root = {0};
 	u64 end = off + count, size = old->node.size, length = max(size, end);
 	u64 first = round_down(off, (u64)SQ_CHUNK), stop = round_down(end - 1, (u64)SQ_CHUNK);
-	bool grow = old->node.depth && !old->node.lower && end > size && first <= size &&
-		    size - first < SQ_CHUNK;
+	bool grow = old->node.depth && !old->node.lower && end > size &&
+		    (first >= size || size - first < SQ_CHUNK);
 	bool inplace = old->node.depth && !old->node.lower && end <= size;
 	size_t capacity = (stop - first) / SQ_CHUNK + 2, nr = 0;
 	struct ks_edit_completion *jobs = kcalloc(capacity, sizeof(*jobs), GFP_NOFS);
@@ -177,7 +177,9 @@ static int prepare_mutable_write(struct ks_fs *f, struct ks_snapshot *old, struc
 	int err = 0;
 	if (!jobs)
 		return -ENOMEM;
-	if (old->node.depth && (grow || inplace)) {
+	/* A sparse extension has no overlapping chunks. Append its hole and
+	 * payload to the right spine without walking the old file index. */
+	if (old->node.depth && first < size && (grow || inplace)) {
 		u64 n = min(size, stop + SQ_CHUNK) - first;
 		if (n)
 			err = index_segments_range(f, NULL, old->node.root, size, old->node.depth,
@@ -288,7 +290,7 @@ static int prepare_mutable_write(struct ks_fs *f, struct ks_snapshot *old, struc
 	sq_free(edges[0]);
 	sq_free(edges[1]);
 	if (!err && grow) {
-		err = extend_index(f, next, old->node.root, size, next->depth, 0, size - first,
+		err = extend_index(f, next, old->node.root, size, next->depth, 0, size - min(first, size),
 				   &after, &root);
 		if (err == -EOPNOTSUPP) {
 			/* Older trees may use arbitrary page IDs or end in a hole. Repack
@@ -296,7 +298,7 @@ static int prepare_mutable_write(struct ks_fs *f, struct ks_snapshot *old, struc
 			struct segments all = {0}, merged = {0};
 			err = index_segments(f, old->node.root, size, old->node.depth, &all);
 			if (!err)
-				err = slice_segments(&merged, &all, 0, first);
+				err = slice_segments(&merged, &all, 0, min(first, size));
 			for (size_t i = 0; !err && i < after.n; i++)
 				err = segment_add(&merged, after.p[i]);
 			if (!err)
