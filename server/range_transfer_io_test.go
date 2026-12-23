@@ -2,6 +2,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"testing"
 	"time"
@@ -33,6 +34,10 @@ func TestTransferAdmissionProgress(t *testing.T) {
 	b := addReplicaDataVolume(t, s, "transfer-b", "hdd", 8<<20)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	var waits [4]func()
+	for i := range waits {
+		waits[i] = a.BeginForegroundWait()
+	}
 	s.ioPriority.users.Store(4)
 	defer s.ioPriority.users.Store(0)
 	acquire := func(v *volume.Volume) func() {
@@ -75,7 +80,9 @@ func TestTransferAdmissionProgress(t *testing.T) {
 	e := &rangeExecution{}
 	helper := queue(context.WithValue(ctx, rangeExecutionKey{}, e), 3)
 	// Other volumes and newly urgent work can proceed while a is saturated.
+	other := acquire(b)
 	acquire(b)()
+	other()
 	e.urgent.Store(1)
 	urgent := <-helper
 	if urgent.err != nil {
@@ -98,7 +105,9 @@ func TestTransferAdmissionProgress(t *testing.T) {
 		t.Fatal("ignored foreground pressure")
 	default:
 	}
-	s.ioPriority.users.Store(0)
+	for _, done := range waits {
+		done()
+	}
 	extra := <-third
 	if extra.err != nil {
 		t.Fatal(extra.err)
@@ -157,4 +166,52 @@ func TestHDDTransferYieldsToLocalPayload(t *testing.T) {
 		t.Fatal(err)
 	}
 	end()
+}
+
+func TestTransferBatchesPinnedReads(t *testing.T) {
+	s := testServer(t)
+	v := addReplicaDataVolume(t, s, "source", "hdd", 16<<20)
+	key := volume.Key{Bucket: volume.ID{1}, Object: volume.ObjectID{2}}
+	data := make([]byte, 2<<20+53)
+	for i := range data {
+		data[i] = byte(i % 251)
+	}
+	h, err := v.Open(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = h.Put(key, data, volume.Options{})
+	h.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pin, err := v.PinRead(key, 0, ^uint64(0), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pin.Close()
+	n := 0
+	err = s.walkRangePin(context.Background(), v, pin, func(at uint64, b []byte) error {
+		if s.ioPriority.rebuilds.Load() != 0 || int(at) != n || len(b) != min(1<<20, len(data)-n) || !bytes.Equal(b, data[n:n+len(b)]) {
+			t.Fatalf("offset %d length %d expected at %d", at, len(b), n)
+		}
+		n += len(b)
+		return nil
+	})
+	if err != nil || n != len(data) {
+		t.Fatal(n, err)
+	}
+	if v.ForegroundDemand() != 0 {
+		t.Fatal("transfer counted as a client")
+	}
+	pin.MarkForeground()
+	pin.MarkForeground()
+	if v.ForegroundDemand() != 1 {
+		t.Fatal("expected one foreground reader")
+	}
+	pin.Close()
+	pin.Close()
+	if v.ForegroundDemand() != 0 {
+		t.Fatal("reader leaked after close")
+	}
 }

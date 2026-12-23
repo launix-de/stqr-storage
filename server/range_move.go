@@ -16,7 +16,7 @@ func (r *rangeManager) moveSerial(ctx context.Context, p rangePlan) (retErr erro
 	if err := r.validatePublishedMove(p); err != nil {
 		return err
 	}
-	if err := r.server.waitForUserIO(ctx); err != nil {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	stage := "source reservation"
@@ -224,7 +224,7 @@ func (r *rangeManager) cleanup(ctx context.Context, p rangePlan) error {
 	for _, v := range stores {
 		var after *volume.ObjectID
 		for {
-			if err := r.server.waitForUserIO(ctx); err != nil {
+			if err := r.server.waitForUserIO(ctx, v); err != nil {
 				return err
 			}
 			h, err := v.Open(false)
@@ -268,13 +268,10 @@ func (r *rangeManager) cleanupBatch(ctx context.Context, p rangePlan, v *volume.
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	end, err := r.server.beginRebuildIO(ctx)
-	if err != nil {
-		return err
-	}
-	defer end()
+	r.server.ioPriority.rebuilds.Add(1)
+	defer r.server.ioPriority.rebuilds.Add(-1)
 	for {
-		if err := r.server.waitForUserIO(ctx); err != nil {
+		if err := r.server.waitForUserIO(ctx, v); err != nil {
 			return err
 		}
 		r.server.opMu.Lock()

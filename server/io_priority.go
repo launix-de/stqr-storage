@@ -21,12 +21,12 @@ type ioPriorities struct {
 	transfers       transferLimits
 }
 
-func (s *Server) waitForUserIO(ctx context.Context) error {
+func (s *Server) waitForUserIO(ctx context.Context, v *volume.Volume) error {
 	// Wait for a quiet foreground interval at each bounded action, but cap
 	// the grace period so a continuous workload cannot starve handoff forever.
 	// Urgent range dependencies bypass grace; no lock is held while waiting.
 	runtime.Gosched()
-	return waitWhileBusy(ctx, func() bool { return s.ioPriority.users.Load() > 0 })
+	return waitWhileBusy(ctx, func() bool { return v.HasPendingPayload() || v.ForegroundDemand() > 0 })
 }
 
 func waitWhileBusy(ctx context.Context, busy func() bool) error {
@@ -49,25 +49,14 @@ func waitWhileBusy(ctx context.Context, busy func() bool) error {
 	}
 	return ctx.Err()
 }
-func (s *Server) cleanupIdle() bool {
-	return s.ioPriority.users.Load() == 0 && s.ioPriority.rebuilds.Load() == 0
-}
-
-// Count an actual local storage phase. A caller must release this before
-// waiting for a peer, so an unavailable PG cannot suppress unrelated cleanup.
-func (s *Server) beginRebuildIO(ctx context.Context) (func(), error) {
-	if err := s.waitForUserIO(ctx); err != nil {
-		return nil, err
-	}
-	s.ioPriority.rebuilds.Add(1)
-	return func() { s.ioPriority.rebuilds.Add(-1) }, nil
-}
 
 // Queued foreground metadata work retains priority without holding node
 // admission or routing guards while the native lock is unavailable.
 func (s *Server) waitUserMetadata(ctx context.Context, v *volume.Volume, bucket volume.ID) (*volume.Handle, error) {
 	s.ioPriority.users.Add(1)
 	defer s.ioPriority.users.Add(-1)
+	release := v.BeginForegroundWait()
+	defer release()
 	start := time.Now()
 	h, err := openUsageReadContext(ctx, v)
 	s.ioPriority.recordDelay(bucket, loadStorage, time.Since(start))
