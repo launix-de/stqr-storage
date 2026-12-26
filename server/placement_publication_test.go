@@ -817,3 +817,22 @@ func TestPlacementAdmissionCountsDistinctSelectedNodes(t *testing.T) {
 		})
 	}
 }
+
+func TestFinishDeleteRechecksPendingOwner(t *testing.T) {
+	// DELETE has already run. The final owner check can encounter a
+	// pending cut and must honor cancellation without replaying DELETE.
+	s := &Server{controller: &clusterController{}}
+	bucket, key := volume.ID{1}, volume.ObjectID{2}
+	r := &rangeManager{server: s, node: client.ID{3}}
+	s.scopes = r
+	txn := &rangeTxn{
+		plan:    rangePlan{Before: client.MapPatch{Bucket: client.ID(bucket)}, Source: client.ID{4}, Target: r.node},
+		pending: &keyCut{Through: key, done: make(chan struct{})},
+	}
+	r.txns = map[[32]byte]*rangeTxn{{}: txn}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := r.finishDelete(ctx, bucket, key); !errors.Is(err, context.Canceled) {
+		t.Fatalf("final owner check returned %v, want cancellation", err)
+	}
+}

@@ -175,6 +175,7 @@ func (s *Server) parallelUserQuotaMembers(owner string) ([]*Bucket, account, err
 // prepare invalidates every zero-pending proof before it can admit growth.
 func (s *Server) parallelUserQuotaUsedLocked(members []*Bucket) (uint64, error) {
 	var used uint64
+	var cold []*Bucket
 	for _, b := range members {
 		u := &b.usage
 		if !u.mu.TryLock() {
@@ -189,16 +190,19 @@ func (s *Server) parallelUserQuotaUsedLocked(members []*Bucket) (uint64, error) 
 		// Unpublished replicated growth is already retained in q.userReserved.
 		// Requiring a zero-pending receipt census would reject every concurrent
 		// prefix write and force normal requests back into disk scans.
-		valid := current
 		value := u.bytes
 		u.mu.Unlock()
-		if !valid {
-			return 0, &exclusiveMutationRetry{}
+		if !current {
+			cold = append(cold, b)
+			continue
 		}
 		used, err = checkedUserQuotaSum(used, value)
 		if err != nil {
 			return 0, err
 		}
+	}
+	if len(cold) != 0 {
+		return 0, &exclusiveMutationRetry{cold: cold}
 	}
 	return used, nil
 }
