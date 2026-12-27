@@ -21,6 +21,7 @@ import (
 // It validates the exact bucket/reference/precondition/transfer field ordering.
 type wireObjectPeer struct {
 	helloCaps        atomic.Uint64
+	redirectAppend   []byte
 	acceptedHeaders  atomic.Int64
 	nativeHeaders    atomic.Int64
 	fences           atomic.Int64
@@ -58,7 +59,10 @@ type fixtureUpload struct {
 }
 
 func newWirePeer(t *testing.T) (*wireObjectPeer, *httptest.Server) {
-	p := &wireObjectPeer{handshakeStarted: make(chan struct{}), handshakeGate: make(chan struct{}), readGate: make(chan struct{}), t: t, bucket: ID{7}, data: map[ObjectID][]byte{}, versions: map[ObjectID]uint64{}, results: map[ID]wireFixtureResult{}, seen: map[ID]int{}}
+	return newWirePeerWithRedirect(t, nil)
+}
+func newWirePeerWithRedirect(t *testing.T, redirect []byte) (*wireObjectPeer, *httptest.Server) {
+	p := &wireObjectPeer{redirectAppend: redirect, handshakeStarted: make(chan struct{}), handshakeGate: make(chan struct{}), readGate: make(chan struct{}), t: t, bucket: ID{7}, data: map[ObjectID][]byte{}, versions: map[ObjectID]uint64{}, results: map[ID]wireFixtureResult{}, seen: map[ID]int{}}
 	server := newSignedTestServer(http.HandlerFunc(p.serve))
 	t.Cleanup(server.Close)
 	return p, server
@@ -118,6 +122,9 @@ func (p *wireObjectPeer) serve(w http.ResponseWriter, r *http.Request) {
 		return c.WriteMessage(websocket.BinaryMessage, EncodeMessage(Message{Kind: Response, Opcode: m.Opcode, ID: m.ID, Body: body}))
 	}
 	commit := func(m Message, id ObjectID, off uint64, data []byte) error {
+		if m.Opcode == objectAppend && p.redirectAppend != nil {
+			return c.WriteMessage(websocket.BinaryMessage, EncodeMessage(Message{Kind: Response, Opcode: m.Opcode, ID: m.ID, Body: p.redirectAppend}))
+		}
 		p.mu.Lock()
 		p.seen[m.ID]++
 		if old, ok := p.results[m.ID]; ok {
@@ -212,7 +219,11 @@ func (p *wireObjectPeer) serve(w http.ResponseWriter, r *http.Request) {
 			result := Encoder{}
 			result.U16(WireVersion)
 			result.U64(p.helloCaps.Load())
-			result.ID(ID{1})
+			if p.redirectAppend != nil {
+				result.ID(ID{3})
+			} else {
+				result.ID(ID{1})
+			}
 			result.ID(ID{2})
 			result.U64(1)
 			result.U64(1)
@@ -459,6 +470,47 @@ func TestBucketConnectionReconnectPreservesMutationID(t *testing.T) {
 		t.Fatalf("retry changed identity or duplicated mutation: %d %d", seen, peer.commits.Load())
 	}
 }
+
+// OLD redirects the same key again after NEW commits but loses the reply.
+// A transport retry starts a fresh owner lookup with the original mutation ID.
+func TestAppendRedirectAfterLostReply(t *testing.T) {
+	target, next := newWirePeer(t)
+	patch := testMapPatch()
+	patch.Bucket, patch.Policies[0].Bucket = target.bucket, target.bucket
+	patch.Entries[0].Locations[0].Node = ID{1}
+	patch.Addresses = []NodeAddress{{Node: ID{1}, Addresses: []string{next.URL}}}
+	data, err := patch.MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var headers, response Encoder
+	headers.V(1)
+	headers.V(2)
+	headers.Blob(data)
+	response.V(302)
+	response.Blob(headers.B)
+	old, seed := newWirePeerWithRedirect(t, response.B)
+	target.dropNext.Store(true)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	c, err := Dial(ctx, seed.URL, "user", "credential", old.bucket, "fs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	id := NewRequestID()
+	result, err := c.Append(ctx, ObjectID{7}, []byte("once"), AppendOptions{RequestID: id})
+	if err != nil {
+		t.Fatal(err)
+	}
+	target.mu.Lock()
+	defer target.mu.Unlock()
+	if result.Length != 4 || target.seen[id] != 2 || target.commits.Load() != 1 {
+		t.Fatalf("length %d, attempts %d, commits %d", result.Length, target.seen[id], target.commits.Load())
+	}
+}
+
 func TestBucketConnectionCancellationUnknownOutcome(t *testing.T) {
 	peer, server := newWirePeer(t)
 	c, e := Dial(context.Background(), server.URL, "user", "credential", peer.bucket, "fs")
