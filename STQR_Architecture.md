@@ -98,7 +98,7 @@ The server registers the listener and captures the initial snapshot without a ga
 
 The client discards a cached value and any derived data on invalidation, a gap in updates or loss of the subscription. For example, invalidating a directory object also invalidates the listing decoded from it. A notification can still be in flight when a write completes.
 
-**Large objects.** Use the same GET, PUT, PUT_RANGE and APPEND operations for small and large payloads. The transport may stream bytes with bounded buffering. The client issues one request with one ID and receives one outcome. A partial upload must never become visible. Discard incomplete reads. The client library, protocol and storage layer must not impose fixed size limits on objects, reads or writes, shorten requests or divide a single request into independent KV operations.
+**Large objects.** The client must preserve the API command, key, range and conditions chosen by the caller, subject only to the encryption mapping in §8.2. Use the same GET, PUT, PUT_RANGE and APPEND operations for small and large payloads. The transport may stream bytes with bounded buffering. The client issues one request with one ID and receives one outcome. A partial upload must never become visible. Discard incomplete reads. The client library, protocol and storage layer must not impose fixed size limits on objects, reads or writes, shorten requests or divide a single request into independent KV operations.
 
 `CANCEL(operation)` requests cancellation by request ID. Cancellation alone gives no proof of non-execution.
 
@@ -155,7 +155,11 @@ Consider the second server added to `videos`. Changing the policy to two copies 
 
 The server compares format identifiers without interpreting the objects they describe. First use binds the bucket to a format. A conflicting open fails. Renaming a bucket or creating a copy of it (a *clone*) preserves its format. If the format uses a root object as its entry point, a client must never treat an unreadable or corrupt root as permission to initialize the bucket. The integrated S3 object storage interface acts as a client inside the server and retains required S3 checksums. The native protocol adds no payload checksums.
 
-Formats should distribute stable IDs over the full key space, avoid bucket-name dependencies and minimize serial lookups. Typical individual values are 2–250 KiB. Formats choose block sizes for efficient readahead and striping across distinct stable keys. For payloads larger than 3 MiB, formats should use 1 MiB chunks, each stored under a different key. Payloads smaller than 4 MiB may also stay in one object. These are performance recommendations for formats only. Prefer range operations over rewriting large objects. Use CAS when the application requires a comparison.
+Formats should distribute stable IDs over the full key space, avoid bucket-name dependencies and minimize serial lookups. Typical individual values are 2–250 KiB.
+
+**Performance recommendation for formats only.** Formats choose block sizes for efficient readahead and striping across distinct stable keys. For payloads larger than 3 MiB, we recommend 1 MiB chunks, each stored under a different key. Payloads smaller than 4 MiB may also stay in one object.
+
+Prefer range operations over rewriting large objects. Use CAS when the application requires a comparison.
 
 A filesystem may enumerate a directory using separate GET_RANGE calls. With fixed-size entries, read whole entries at aligned offsets and ignore any incomplete trailing entry. The listing can include changes made during enumeration, skip an entry or repeat one. If an edit depends on the state read, protect that dependency with CAS. A format with variable-length entries must establish valid record boundaries before decoding a range.
 
