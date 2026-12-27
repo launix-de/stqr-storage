@@ -82,7 +82,10 @@ the resolved server address and the bucket selector given at mount time.
 `mount.kstqr --help` lists the direct helper options. `--timeout-ms` / the
 `timeout_ms=` mount option defaults to 30000. Standard helper options include
 `ro`, `rw`, `nosuid`, `nodev`, `noexec`, `noatime`, `_netdev` and `defaults`.
-The socket timeout is not a total syscall deadline.
+The socket timeout also covers waiting for the first reply byte. If an owner
+stops responding, the driver reconnects to that owner. It keeps uncertain
+write outcomes for reconciliation. The timeout does not limit total syscall
+duration, as a mount may continue retrying during an outage.
 
 ## Credentials and access
 

@@ -56,7 +56,7 @@ int sq_recv(struct stqr_socket *, void *, size_t);
 /* Nonblocking receive: positive actual bytes, -EAGAIN idle, EOF/error negative.
  * Never wait for the requested length; n must be nonzero. */
 int sq_recv_some(struct stqr_socket *, void *, size_t);
-/* Partial-frame inactivity wakeup, refreshed only after positive bytes. Zero
+/* Earliest pending reply, partial-frame inactivity or retry wakeup. Zero
  * cancels. Event-loop ports may check time on poll; kernel wakes existing ready
  * work. Cancellation must finish before socket memory is freed. */
 void sq_receive_deadline(struct stqr_socket *, unsigned ms);
