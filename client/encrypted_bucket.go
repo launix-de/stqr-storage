@@ -527,25 +527,15 @@ func (c *Client) encryptedPutRangeFrom(ctx context.Context, key [32]byte, id Obj
 	if length > ^uint64(0)-off || src == nil && length != 0 {
 		return ObjectInfo{}, ErrRange
 	}
-	if length == 0 {
-		return c.encryptedPutRange(ctx, key, id, off, nil, opt)
-	}
-	var info ObjectInfo
-	for at := uint64(0); at < length; {
-		n := min(uint64(1<<20), length-at)
-		data, err := readExact(src, n)
+	seeker, ok := src.(io.ReadSeeker)
+	if !ok {
+		data, err := readExact(src, length)
 		if err != nil {
 			return ObjectInfo{}, err
 		}
-		info, err = c.encryptedPutRange(ctx, key, id, off+at, data, opt)
-		if err != nil {
-			return ObjectInfo{}, err
-		}
-		at += n
-		opt.ExpectedLength, opt.Compare, opt.Absent = nil, nil, false
-		opt.RequestID = NewRequestID()
+		return c.encryptedPutRange(ctx, key, id, off, data, opt)
 	}
-	return info, nil
+	return c.encryptedRange(ctx, key, id, off, nil, seeker, length, opt)
 }
 
 func (c *Client) encryptedAppendFrom(ctx context.Context, key [32]byte, id ObjectID, src io.Reader, length uint64, opt AppendOptions) (AppendResult, error) {
@@ -598,31 +588,7 @@ func (c *Client) commitEncryptedReplacement(ctx context.Context, key [32]byte, i
 }
 
 func (c *Client) encryptedPutRange(ctx context.Context, key [32]byte, id ObjectID, off uint64, data []byte, opt PutOptions) (ObjectInfo, error) {
-	if uint64(len(data)) > ^uint64(0)-off || off+uint64(len(data)) > uint64(^uint(0)>>1) {
-		return ObjectInfo{}, ErrRange
-	}
-	if len(data) == 0 {
-		return c.encryptedStat(ctx, key, id)
-	}
-	var info ObjectInfo
-	for at := 0; at < len(data); {
-		n := min(1<<20, len(data)-at)
-		for {
-			var err error
-			info, err = c.encryptedCASRange(ctx, key, id, off+uint64(at), nil, data[at:at+n], CASOptions{MutationOptions: opt, Scope: CASRange}, false)
-			if !errors.Is(err, ErrPrecondition) || opt.ExpectedLength != nil || opt.Compare != nil || opt.Absent {
-				if err != nil {
-					return ObjectInfo{}, err
-				}
-				break
-			}
-			opt.RequestID = NewRequestID()
-		}
-		at += n
-		opt.ExpectedLength, opt.Compare, opt.Absent = nil, nil, false
-		opt.RequestID = NewRequestID()
-	}
-	return info, nil
+	return c.encryptedRange(ctx, key, id, off, nil, bytes.NewReader(data), uint64(len(data)), opt)
 }
 
 type encryptedAppendAttempt struct {
@@ -1248,7 +1214,7 @@ func (c *Client) encryptedCAS(ctx context.Context, key [32]byte, id ObjectID, of
 		return ObjectInfo{}, ErrRange
 	}
 	if opt.Scope == CASRange {
-		return c.encryptedCASRange(ctx, key, id, off, expected, replacement, opt, true)
+		return c.encryptedRange(ctx, key, id, off, expected, bytes.NewReader(replacement), uint64(len(replacement)), opt.MutationOptions)
 	}
 	old, oldCipher, exists, err := c.readEncryptedMaybeAbsent(ctx, key, id)
 	if err != nil {
@@ -1263,187 +1229,151 @@ func (c *Client) encryptedCAS(ctx context.Context, key [32]byte, id ObjectID, of
 	return c.commitEncryptedReplacement(ctx, key, id, oldCipher, exists, replacement, opt.MutationOptions)
 }
 
-func (c *Client) encryptedCASRange(ctx context.Context, key [32]byte, id ObjectID, off uint64, expected, replacement []byte, opt CASOptions, strict bool) (ObjectInfo, error) {
-	if opt.Compare == nil && len(replacement) > 0 && uint64(len(replacement)) <= ^uint64(0)-off {
-		for {
-			stat, err := c.rawStat(ctx, id)
-			if err != nil && !errors.Is(err, ErrNotFound) {
+// A range operation publishes one ciphertext span. Frame boundaries determine
+// what to authenticate, never where to split a public request.
+func (c *Client) encryptedRange(ctx context.Context, key [32]byte, id ObjectID, off uint64, expected []byte, src io.ReadSeeker, n uint64, opt MutationOptions) (ObjectInfo, error) {
+	if n > math.MaxUint64-off {
+		return ObjectInfo{}, ErrRange
+	}
+	pos, err := src.Seek(0, io.SeekCurrent)
+	if err != nil {
+		return ObjectInfo{}, err
+	}
+	strict := len(expected) > 0
+	end := off + n
+	if _, err := encryptedCipherLength(end); err != nil {
+		return ObjectInfo{}, err
+	}
+	for {
+		stat, err := c.rawStat(ctx, id)
+		if errors.Is(err, ErrNotFound) {
+			if !preconditionMatches(nil, false, opt) || strict && bytes.Count(expected, []byte{0}) != len(expected) {
+				return ObjectInfo{}, ErrPrecondition
+			}
+			if off == 0 {
+				opt.Absent = true
+				return c.encryptedPutFrom(ctx, key, id, src, n, opt)
+			}
+			if end > maxBufferedObject {
+				return ObjectInfo{}, ErrTooLarge
+			}
+			data := make([]byte, end)
+			if _, err := io.ReadFull(src, data[off:]); err != nil {
 				return ObjectInfo{}, err
 			}
-			if err == nil {
-				plainLength, err := encryptedPlainLength(stat.Length)
+			opt.Absent, opt.Compare, opt.ExpectedLength = true, nil, nil
+			return c.encryptedPut(ctx, key, id, data, opt)
+		}
+		if err != nil {
+			return ObjectInfo{}, err
+		}
+		length, err := encryptedPlainLength(stat.Length)
+		if err != nil {
+			return ObjectInfo{}, err
+		}
+		if opt.Absent || opt.ExpectedLength != nil && *opt.ExpectedLength != length || opt.Compare != nil && (opt.CompareOffset > length || uint64(len(opt.Compare)) > length-opt.CompareOffset) {
+			return ObjectInfo{}, ErrPrecondition
+		}
+		first := min(off, length) / encryptedBlockSize
+		limit := end
+		if len(opt.Compare) > 0 {
+			first = min(first, opt.CompareOffset/encryptedBlockSize)
+			limit = max(limit, opt.CompareOffset+uint64(len(opt.Compare)))
+		}
+		if n == 0 && len(opt.Compare) == 0 {
+			stat.Length = length
+			return stat, nil
+		}
+		options := opt
+		options.Compare, options.CompareOffset = nil, 0
+		options.ExpectedLength = &stat.Length
+		start := first * encryptedFullFrameSize
+		// No old bytes are needed when every touched frame is replaced.
+		if !strict && len(opt.Compare) == 0 && off <= length && off%encryptedBlockSize == 0 && (end%encryptedBlockSize == 0 || end >= length) && n > 0 {
+			reader, e := newEncryptedReadSeeker(src, n, key, id)
+			if e != nil {
+				return ObjectInfo{}, e
+			}
+			reader.frameBase = first
+			var response AppendResult
+			response, err = c.writePayload(ctx, objectPutRange, id, start, reader, reader.cipherLength, options)
+			stat = response.ObjectInfo
+		} else {
+			last := (limit - 1) / encryptedBlockSize
+			stop := min(stat.Length, (last+1)*encryptedFullFrameSize)
+			base := first * encryptedBlockSize
+			if limit-base > maxBufferedObject || stop-start > maxBufferedObject {
+				return ObjectInfo{}, ErrTooLarge
+			}
+			var before, plain []byte
+			if stop > start {
+				var observed ObjectInfo
+				before, observed, err = c.getBuffered(ctx, id, start, stop-start, true)
 				if err != nil {
 					return ObjectInfo{}, err
 				}
-				end := off + uint64(len(replacement))
-				if opt.Absent || opt.ExpectedLength != nil && *opt.ExpectedLength != plainLength {
-					return ObjectInfo{}, ErrPrecondition
+				if observed.Length != stat.Length || uint64(len(before)) != stop-start {
+					continue
 				}
-				// Whole aligned frames have no unchanged bytes to merge. The raw
-				// length guard prevents a concurrent truncate from creating gaps;
-				// writes to these frames retain ordinary PutRange semantics.
-				if !strict && off%encryptedBlockSize == 0 && len(replacement)%encryptedBlockSize == 0 && end <= plainLength {
-					ciphertext, err := encryptBlocksFrom(key, id, off/encryptedBlockSize, replacement)
-					if err != nil {
-						return ObjectInfo{}, err
+				for index, at := first, 0; at < len(before); index++ {
+					n := min(encryptedFullFrameSize, len(before)-at)
+					block, e := decryptObjectBlock(key, id, index, before[at:at+n])
+					if e != nil {
+						return ObjectInfo{}, e
 					}
-					options := opt.MutationOptions
-					options.ExpectedLength = &stat.Length
-					result, err := c.writePayload(ctx, objectPutRange, id, off/encryptedBlockSize*encryptedFullFrameSize, bytes.NewReader(ciphertext), uint64(len(ciphertext)), options)
-					if err != nil {
-						if errors.Is(err, ErrPrecondition) {
-							opt.RequestID = NewRequestID()
-							continue
-						}
-						return ObjectInfo{}, err
-					}
-					result.Length = plainLength
-					return result.ObjectInfo, nil
-				}
-				if off <= plainLength {
-					first, last := off/encryptedBlockSize, (end-1)/encryptedBlockSize
-					startCipher := first * encryptedFullFrameSize
-					endCipher := min(stat.Length, (last+1)*encryptedFullFrameSize)
-					var oldSpan []byte
-					if endCipher > startCipher {
-						var current ObjectInfo
-						oldSpan, current, err = c.getBuffered(ctx, id, startCipher, endCipher-startCipher, true)
-						if err != nil {
-							return ObjectInfo{}, err
-						}
-						if current.Length != stat.Length {
-							opt.RequestID = NewRequestID()
-							continue
-						}
-					}
-					clearSpan := make([]byte, 0, (last-first+1)*encryptedBlockSize)
-					for index, at := first, uint64(0); at < uint64(len(oldSpan)); index++ {
-						frameLength := min(encryptedFullFrameSize, uint64(len(oldSpan))-at)
-						block, err := decryptObjectBlock(key, id, index, oldSpan[at:at+frameLength])
-						if err != nil {
-							return ObjectInfo{}, err
-						}
-						clearSpan = append(clearSpan, block...)
-						at += frameLength
-					}
-					relative := off - first*encryptedBlockSize
-					if required := end - first*encryptedBlockSize; required > uint64(len(clearSpan)) {
-						clearSpan = append(clearSpan, make([]byte, int(required)-len(clearSpan))...)
-					}
-					if strict && !bytes.Equal(clearSpan[relative:relative+uint64(len(expected))], expected) {
-						return ObjectInfo{}, ErrPrecondition
-					}
-					copy(clearSpan[relative:], replacement)
-					newSpan, err := encryptBlocksFrom(key, id, first, clearSpan)
-					if err != nil {
-						if errors.Is(err, ErrPrecondition) {
-							opt.RequestID = NewRequestID()
-							continue
-						}
-						return ObjectInfo{}, err
-					}
-					options, err := encryptedPrecondition(opt.MutationOptions)
-					if err != nil {
-						return ObjectInfo{}, err
-					}
-					var info ObjectInfo
-					if len(oldSpan) == len(newSpan) {
-						info, err = c.rawCAS(ctx, id, startCipher, oldSpan, newSpan, CASOptions{Scope: CASRange, MutationOptions: options})
-					} else {
-						options.ExpectedLength = &stat.Length
-						options.CompareOffset, options.Compare = startCipher, oldSpan
-						var result AppendResult
-						result, err = c.writePayload(ctx, objectPutRange, id, startCipher, bytes.NewReader(newSpan), uint64(len(newSpan)), options)
-						info = result.ObjectInfo
-					}
-					if err != nil {
-						return ObjectInfo{}, err
-					}
-					info.Length = max(plainLength, end)
-					return info, nil
+					plain = append(plain, block...)
+					at += n
 				}
 			}
-			break
+			if len(opt.Compare) > 0 && !bytes.Equal(plain[opt.CompareOffset-base:opt.CompareOffset-base+uint64(len(opt.Compare))], opt.Compare) {
+				return ObjectInfo{}, ErrPrecondition
+			}
+			if n == 0 {
+				stat.Length = length
+				return stat, nil
+			}
+			if n := int(end-base) - len(plain); n > 0 {
+				plain = append(plain, make([]byte, n)...)
+			}
+			if strict && !bytes.Equal(plain[off-base:end-base], expected) {
+				return ObjectInfo{}, ErrPrecondition
+			}
+			if _, err := io.ReadFull(src, plain[off-base:end-base]); err != nil {
+				return ObjectInfo{}, err
+			}
+			after, e := encryptBlocksFrom(key, id, first, plain)
+			if e != nil {
+				return ObjectInfo{}, e
+			}
+			if len(before) != len(after) && len(before) <= 1<<20 {
+				// PUT_RANGE can stream growth with a bounded comparison.
+				options.Compare, options.CompareOffset = before, start
+				var response AppendResult
+				response, err = c.writePayload(ctx, objectPutRange, id, start, bytes.NewReader(after), uint64(len(after)), options)
+				stat = response.ObjectInfo
+			} else {
+				// Range CAS compares the missing tail as zero. The length
+				// guard prevents a concurrent extension from matching it.
+				if len(after) > MaxMessage/2 {
+					return ObjectInfo{}, ErrTooLarge
+				}
+				before = append(before, make([]byte, len(after)-len(before))...)
+				stat, err = c.rawCAS(ctx, id, start, before, after, CASOptions{Scope: CASRange, MutationOptions: options})
+			}
 		}
-	}
-	old, oldCipher, exists, err := c.readEncryptedMaybeAbsent(ctx, key, id)
-	if err != nil {
-		return ObjectInfo{}, err
-	}
-	if !preconditionMatches(old, exists, opt.MutationOptions) {
-		return ObjectInfo{}, ErrPrecondition
-	}
-	end := off + uint64(len(replacement))
-	if end > uint64(^uint(0)>>1) {
-		return ObjectInfo{}, ErrRange
-	}
-	if opt.Compare != nil {
-		nextCipherLength, lengthErr := encryptedCipherLength(max(uint64(len(old)), end))
-		if lengthErr != nil || uint64(len(oldCipher)) > MaxMessage-256 || nextCipherLength > MaxMessage-256-uint64(len(oldCipher)) {
-			return ObjectInfo{}, ErrTooLarge
+		if errors.Is(err, ErrPrecondition) && !strict && opt.Compare == nil && opt.ExpectedLength == nil {
+			// A definitive rejection made no change. Only a fresh try
+			// may choose new nonces. Transport retries replay the same bytes.
+			opt.RequestID = NewRequestID()
+			if _, err := src.Seek(pos, io.SeekStart); err != nil {
+				return ObjectInfo{}, err
+			}
+			continue
 		}
-	}
-	next := make([]byte, max(uint64(len(old)), end))
-	copy(next, old)
-	if strict && !bytes.Equal(next[off:end], expected) {
-		return ObjectInfo{}, ErrPrecondition
-	}
-	copy(next[off:end], replacement)
-	if opt.Compare != nil {
-		return c.commitEncryptedReplacement(ctx, key, id, oldCipher, exists, next, opt.MutationOptions)
-	}
-	if !exists {
-		return c.commitEncryptedReplacement(ctx, key, id, nil, false, next, opt.MutationOptions)
-	}
-	if len(replacement) == 0 {
-		info, err := c.encryptedStat(ctx, key, id)
-		return info, err
-	}
-	first := off / encryptedBlockSize
-	last := (end - 1) / encryptedBlockSize
-	// An append or sparse range write must extend the old terminal frame first.
-	if first > uint64(len(old))/encryptedBlockSize {
-		first = uint64(len(old)) / encryptedBlockSize
-	}
-	startCipher := first * encryptedFullFrameSize
-	endCipher := min(uint64(len(oldCipher)), (last+1)*encryptedFullFrameSize)
-	oldSpan := oldCipher[startCipher:endCipher]
-	var newSpan []byte
-	for index := first; index <= last; index++ {
-		start := index * encryptedBlockSize
-		blockEnd := min(uint64(len(next)), start+encryptedBlockSize)
-		frame, err := encryptObjectBlock(key, id, index, next[start:blockEnd])
 		if err != nil {
 			return ObjectInfo{}, err
 		}
-		newSpan = append(newSpan, frame...)
+		stat.Length = max(length, end)
+		return stat, nil
 	}
-	options := opt.MutationOptions
-	if options.ExpectedLength != nil {
-		converted, err := encryptedCipherLength(*options.ExpectedLength)
-		if err != nil {
-			return ObjectInfo{}, err
-		}
-		options.ExpectedLength = &converted
-	}
-	options.Compare, options.CompareOffset = nil, 0
-	if len(oldSpan) == len(newSpan) {
-		info, err := c.rawCAS(ctx, id, startCipher, oldSpan, newSpan, CASOptions{Scope: CASRange, MutationOptions: options})
-		if err != nil {
-			return ObjectInfo{}, err
-		}
-		info.Length, err = encryptedPlainLength(info.Length)
-		return info, err
-	}
-	// PutRange can atomically replace a short final frame and grow the object.
-	// The exact old frame plus old total length guard the same state as CAS.
-	oldLength := uint64(len(oldCipher))
-	options.ExpectedLength = &oldLength
-	options.CompareOffset, options.Compare = startCipher, oldSpan
-	result, err := c.writePayload(ctx, objectPutRange, id, startCipher, bytes.NewReader(newSpan), uint64(len(newSpan)), options)
-	if err != nil {
-		return ObjectInfo{}, err
-	}
-	result.Length, err = encryptedPlainLength(result.Length)
-	return result.ObjectInfo, err
 }
