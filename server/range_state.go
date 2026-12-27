@@ -137,6 +137,7 @@ type rangeManager struct {
 	order            [][32]byte
 	initialized      bool
 	needRebuild      atomic.Bool
+	continueSolve    sync.Map // scope with unsatisfied constraints after a bounded generation
 	allGroups        atomic.Bool
 	loads            sync.Map // scope -> *loadTrigger
 	rebuildWake      chan struct{}
@@ -555,7 +556,7 @@ func (r *rangeManager) reserve(p rangePlan, sourceBoot ...client.ID) error {
 		}
 		// Register a split before the first shadow record is imported. The
 		// active transaction then keeps this counter in the ownership partition.
-		if p.Moving.PrefixBits > p.Before.Entries[0].PrefixBits {
+		if p.Moving.PrefixBits > 0 {
 			seed, err := observeRangeAccounting(store, p, false)
 			if err != nil {
 				return err

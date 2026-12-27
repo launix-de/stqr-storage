@@ -54,7 +54,7 @@ func TestObjectMetadataAppendAccessAcrossOwners(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	publishDaemonMove(t, ctx, source.node, plan)
+	plan = publishDaemonMove(t, ctx, source.node, plan)
 	if err = source.node.scopes.move(ctx, plan); err != nil {
 		t.Fatal(err)
 	}

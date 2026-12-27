@@ -16,6 +16,7 @@ import (
 type ioPriorities struct {
 	users, rebuilds atomic.Int64
 	loadMu          sync.Mutex
+	settled         map[volume.ID]uint8
 	queues          map[loadSource]*loadWindow
 	transfers       transferLimits
 }
@@ -120,10 +121,18 @@ func (w *loadWindow) replicaLoad(now time.Time, delay time.Duration, kind uint8)
 	}
 	return 0
 }
+
+// Queue hysteresis is a measurement. Delivery or consumption of a wakeup
+// must never change a placement decision.
+func (p *ioPriorities) measuredLoad(bucket client.ID) uint8 {
+	p.loadMu.Lock()
+	defer p.loadMu.Unlock()
+	return p.settled[volume.ID(bucket)]
+}
 func (s *Server) sampleLoad(now time.Time) {
 	p := &s.ioPriority
 	p.loadMu.Lock()
-	var events, sustained []loadSource
+	var events []loadSource
 	for k, w := range p.queues {
 		if w.delay == 0 && !w.overloaded {
 			delete(p.queues, k)
@@ -137,25 +146,23 @@ func (s *Server) sampleLoad(now time.Time) {
 			delay += delay / 9
 		}
 		if kind := w.replicaLoad(now, delay, k.kind); kind != 0 {
+			if p.settled == nil {
+				p.settled = make(map[volume.ID]uint8)
+			}
+			state := p.settled[k.bucket] &^ (k.kind | loadQuiet)
+			if kind != loadQuiet || state == 0 {
+				state |= kind
+			}
+			p.settled[k.bucket] = state
 			events = append(events, loadSource{k.bucket, kind})
-		} else if k.kind == loadStorage && w.overloaded && !w.queueSince.IsZero() && now.Sub(w.queueSince) >= placementBalanceDwell {
-			// Optional placement requires repeated observations of a beneficial
-			// move. Recheck only while queue contention and both write streams last.
-			sustained = append(sustained, k)
+		} else if w.overloaded && !w.queueSince.IsZero() && now.Sub(w.queueSince) >= 2*placementBalanceDwell {
+			// Only another full dwell of measured contention can request another
+			// assessment, including for newly published children at arbitrary depth.
+			events = append(events, k)
+			w.queueSince = now
 		}
 	}
 	p.loadMu.Unlock()
-	for _, k := range sustained {
-		if value, ok := s.scopes.metrics.Load(rangeMetricKey{bucket: client.ID(k.bucket)}); ok {
-			m := value.(*rangeMetric)
-			m.mu.Lock()
-			hot := m.splitWrite[0] > 0 && m.splitWrite[1] > 0 && m.splitWrite[0]+m.splitWrite[1] > m.splitRead[0]+m.splitRead[1]
-			m.mu.Unlock()
-			if hot {
-				events = append(events, k)
-			}
-		}
-	}
 	for _, k := range events {
 		if b, err := s.Bucket(k.bucket); err == nil {
 			s.scopes.requestLoad(b.storageDescription().Policy.PlacementGroup, k.kind, client.ID(k.bucket))

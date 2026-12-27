@@ -119,7 +119,7 @@ func TestPressureNewObjectBoundsForegroundHandoff(t *testing.T) {
 	if err != nil || cost > 4<<20 || count == 0 {
 		t.Fatal("foreground handoff must reclaim a nonempty bounded batch", cost, count, err)
 	}
-	if plan.Moving.PrefixBits <= plan.Before.Entries[0].PrefixBits {
+	if plan.Moving.PrefixBits == 0 || plan.Moving.PrefixBits != plan.Before.Entries[0].PrefixBits {
 		t.Fatal("foreground write would wait for the whole bucket")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

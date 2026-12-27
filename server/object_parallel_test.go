@@ -91,7 +91,7 @@ func testIndependentVolumeQueries(t *testing.T, payload []byte) {
 	if !p.contains(volume.ObjectID(right)) || p.contains(volume.ObjectID(left)) {
 		t.Fatal("fixture plan does not separate requested objects")
 	}
-	publishDaemonMove(t, ctx, s, p)
+	p = publishDaemonMove(t, ctx, s, p)
 	if err := s.scopes.move(ctx, p); err != nil {
 		t.Fatal(err)
 	}

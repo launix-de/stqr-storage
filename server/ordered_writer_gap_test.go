@@ -124,7 +124,7 @@ type borrowedWrite struct{done chan error;run func()error}
 type telemetry struct{wake chan struct{}}
 func(telemetry)take()[][]byte{return nil}
 type borrowedWriteJob = borrowedWrite
-type writerServer struct{ioPriority writerPriority}
+type writerServer struct{ioPriority writerPriority;netOut atomic.Uint64}
 type writerPriority struct{}
 const loadNetwork = 1
 func(writerPriority)recordDelay(client.ID, int, time.Duration){}

@@ -130,7 +130,8 @@ func (r *rangeManager) startPGWorkers() {
 			for group := range catalog.groups {
 				worker, exists := r.pgRuntime.workers[group]
 				_, loaded := r.loads.Load(group)
-				solve := all || loaded || r.hasPressure(catalog.groups[group])
+				_, continued := r.continueSolve.LoadAndDelete(group)
+				solve := all || continued || loaded || r.hasPressure(catalog.groups[group])
 				if !solve && !exists && !r.unfinished(catalog, group, s.currentSystem.Load()) {
 					continue
 				}

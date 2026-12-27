@@ -163,3 +163,56 @@ func TestFilesystemTransactionAbortPreservesConcurrentChanges(t *testing.T) {
 		t.Fatal(first, second, err)
 	}
 }
+
+// Pause one helper after fetching the pending descriptor. Another helper
+// can finish the transaction and reclaim the inode before the first GET.
+type staleIntentReader struct {
+	FilesystemStore
+	intent    ObjectID
+	afterRead func()
+}
+
+func (s *staleIntentReader) Get(ctx context.Context, id ObjectID) ([]byte, ObjectInfo, error) {
+	data, info, err := s.FilesystemStore.Get(ctx, id)
+	if id == s.intent && s.afterRead != nil {
+		run := s.afterRead
+		s.afterRead = nil
+		run()
+	}
+	return data, info, err
+}
+
+func TestFilesystemTransactionReclaimedMember(t *testing.T) {
+	for _, commit := range []bool{false, true} {
+		ctx := context.Background()
+		f, store := newTestFS(t)
+		child, err := f.Create(ctx, FilesystemRootID(), "child", 0755, 0, 0, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		snap, err := f.snapshot(ctx, child.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		removed := snap.node
+		removed.removed = true
+		id, err := f.storeIntent(ctx, encodeFSTransaction(fsTransaction{members: []fsTxMember{fsMember(snap, removed)}}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		helper := &Filesystem{store: &staleIntentReader{FilesystemStore: store, intent: id, afterRead: func() {
+			if commit {
+				if ok, err := f.helpTransaction(ctx, id, 0); err != nil || !ok {
+					t.Fatalf("commit: %v %v", ok, err)
+				}
+			}
+			if err := store.Delete(ctx, child.ID, DeleteOptions{}); err != nil {
+				t.Fatal(err)
+			}
+		}}}
+		ok, err := helper.helpTransaction(ctx, id, 0)
+		if ok != commit || (commit && err != nil) || (!commit && !errors.Is(err, ErrNotFound)) {
+			t.Fatalf("commit=%v: helper returned %v, %v", commit, ok, err)
+		}
+	}
+}

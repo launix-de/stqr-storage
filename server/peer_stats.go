@@ -197,12 +197,6 @@ func (s *Server) observePeer(p *peerConnection, observation *peerObservation) {
 		return
 	}
 	defer closeAssembly()
-	var topology struct {
-		ready   bool
-		state   uint8
-		volumes int
-		drains  uint64
-	}
 	assembler := client.NewOwnedStatsAssembler(1,
 		func(n uint64) (func(), error) { return reserveHTTPMetadata(assemblyContext, n) },
 		func(n uint64) (func(), error) {
@@ -241,6 +235,9 @@ func (s *Server) observePeer(p *peerConnection, observation *peerObservation) {
 		if owned == nil {
 			continue
 		}
+		s.peerStatsMu.RLock()
+		changed := placementTopologyChanged(observation.snapshot, &owned.Snapshot)
+		s.peerStatsMu.RUnlock()
 		pin, current := s.replacePeerSnapshot(p.Node, observation, &owned.Snapshot, owned.Close)
 		if !current {
 			return
@@ -248,10 +245,7 @@ func (s *Server) observePeer(p *peerConnection, observation *peerObservation) {
 		s.statistics.observePeer(owned.Snapshot, s.placementStatsHalfLife())
 		// React to topology events on the existing peer push stream. Never
 		// forward local scheduler activity or changes in traffic counters.
-		frame := &owned.Snapshot
-		drains := frame.ReasonBits & (1 << 3)
-		if !topology.ready || topology.state != frame.NodeState || topology.volumes != len(frame.Volumes) || topology.drains != drains {
-			topology.ready, topology.state, topology.volumes, topology.drains = true, frame.NodeState, len(frame.Volumes), drains
+		if changed {
 			s.controller.notify()
 			s.scopes.requestRebuild()
 		} else if s.control != nil {
@@ -290,3 +284,25 @@ func (s *Server) withStatsSnapshots(f client.StatsFilter, consume func(client.St
 
 // Compatibility/test helper returning independent caller-owned values. Serving
 // subscriptions use withStatsSnapshots so no shallow slice escapes cache credit.
+
+func placementTopologyChanged(old, next *client.StatsSnapshot) bool {
+	if old == nil || old.BootID != next.BootID || old.NodeState != next.NodeState || len(old.Volumes) != len(next.Volumes) || (old.ReasonBits^next.ReasonBits)&(1<<3) != 0 {
+		return true
+	}
+	for i, v := range next.Volumes {
+		prior := old.Volumes[i]
+		if prior.ID != v.ID {
+			// Snapshot order is not topology.
+			for _, p := range old.Volumes {
+				if p.ID == v.ID {
+					prior = p
+					break
+				}
+			}
+		}
+		if prior.ID != v.ID || prior.Class != v.Class || prior.State != v.State || prior.CapacityPhysical != v.CapacityPhysical {
+			return true
+		}
+	}
+	return false
+}

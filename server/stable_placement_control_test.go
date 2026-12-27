@@ -180,7 +180,8 @@ func TestPlacementMissingTelemetryResetsOptionalDwell(t *testing.T) {
 	r, _, _, _, d := placementInventoryFixture(t)
 	r.server.scopes = r
 	r.balanceGroups = map[string]*placementBalanceGate{"": {since: time.Now().Add(-placementBalanceDwell), active: true}}
-	r.buildPlacementTargets("", []BucketDescription{d})
+	plan := r.buildPlacementTargets("", []BucketDescription{d})
+	r.admitPlacement("", time.Now(), plan)
 	gate := r.balanceGroups[""]
 	if gate.active || !gate.since.IsZero() {
 		t.Fatal("unknown interval retained optional admission", gate)

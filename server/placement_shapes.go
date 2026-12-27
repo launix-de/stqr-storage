@@ -51,35 +51,6 @@ func (r *rangeManager) placementShapes(group string, ds []BucketDescription, ima
 				leaves[row.Start] = max(leaves[row.Start], row.PrefixBits)
 			}
 		}
-		// Split only along a blocked key. A single record is indivisible.
-		// Counts and bytes come from the owner's incremental range accounting.
-		if copies == 1 {
-			for _, h := range hints {
-				if !slices.Contains(family, h.bucket) || h.records < 2 {
-					continue
-				}
-				row, ok := image.lookup(client.ID(h.bucket), client.ObjectID(h.object))
-				if !ok || len(row.Locations) != 1 || row.OwnerEpoch != h.epoch {
-					continue
-				}
-				for n := h.bytes; row.PrefixBits < 256; n = (n + 1) / 2 {
-					left, right, e := client.SplitRange(row)
-					if e != nil {
-						break
-					}
-					leaves[left.Start] = max(leaves[left.Start], left.PrefixBits)
-					leaves[right.Start] = max(leaves[right.Start], right.PrefixBits)
-					if n <= 8<<20 {
-						break
-					}
-					row = left
-					if bytes.Compare(h.object[:], right.Start[:]) >= 0 {
-						row = right
-					}
-				}
-				break
-			}
-		}
 		starts := make([]client.ObjectID, 0, len(leaves))
 		for start := range leaves {
 			starts = append(starts, start)
