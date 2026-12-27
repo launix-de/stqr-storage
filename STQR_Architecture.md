@@ -75,9 +75,9 @@ The following fields recur across operations.
 | Replace a value unconditionally | `PUT` directly. No preliminary GET is required. |
 | Publish an edit only if the bytes it depends on still match | `CAS` with the expected bytes. On mismatch, reconsider the edit against the current state. |
 
-**Range CAS** (scope 0) compares and replaces equal-sized byte sequences up to 1 MiB. Compare bytes beyond EOF as zero, treating a missing value as empty. On success extend only as needed. Concurrent changes outside the compared range do not invalidate the comparison unless an additional condition fails.
+**Range CAS** (scope 0) compares and replaces equal-sized byte sequences. Compare bytes beyond EOF as zero, treating a missing value as empty. On success extend only as needed. Concurrent changes outside the compared range do not invalidate the comparison unless an additional condition fails.
 
-**Whole-object CAS** (scope 1) uses offset zero and compares the complete old value, including length. Replacement length may differ. Each sequence is limited to 1 MiB. To create only when missing, require absence and supply empty expected bytes.
+**Whole-object CAS** (scope 1) uses offset zero and compares the complete old value, including length. Replacement length may differ. To create only when missing, require absence and supply empty expected bytes.
 
 A condition and its operation share one atomic decision. Reads observe a complete state. Concurrent appends occupy disjoint intervals, and writes to disjoint ranges retain both changes. STQR provides no implicit transaction across keys.
 
@@ -98,7 +98,7 @@ The server registers the listener and captures the initial snapshot without a ga
 
 The client discards a cached value and any derived data on invalidation, a gap in updates or loss of the subscription. For example, invalidating a directory object also invalidates the listing decoded from it. A notification can still be in flight when a write completes.
 
-**Large objects.** Use the same GET, PUT, PUT_RANGE and APPEND operations for small and large payloads. The transport may stream bytes with bounded buffering. The client issues one request with one ID and receives one outcome. A partial upload must never become visible. Discard incomplete reads. Message and CAS limits impose no fixed maximum size on ordinary objects.
+**Large objects.** Use the same GET, PUT, PUT_RANGE and APPEND operations for small and large payloads. The transport may stream bytes with bounded buffering. The client issues one request with one ID and receives one outcome. A partial upload must never become visible. Discard incomplete reads. The client library, protocol and storage layer must not impose fixed size limits on objects, reads or writes, shorten requests or divide a single request into independent KV operations.
 
 `CANCEL(operation)` requests cancellation by request ID. Cancellation alone gives no proof of non-execution.
 
@@ -155,7 +155,7 @@ Consider the second server added to `videos`. Changing the policy to two copies 
 
 The server compares format identifiers without interpreting the objects they describe. First use binds the bucket to a format. A conflicting open fails. Renaming a bucket or creating a copy of it (a *clone*) preserves its format. If the format uses a root object as its entry point, a client must never treat an unreadable or corrupt root as permission to initialize the bucket. The integrated S3 object storage interface acts as a client inside the server and retains required S3 checksums. The native protocol adds no payload checksums.
 
-Formats should distribute stable IDs over the full key space, avoid bucket-name dependencies and minimize serial lookups. Typical individual values are 2–250 KiB. Formats should split large payloads into **1 MiB objects**, with a shorter final object when needed. Values up to and including **3 MiB** may remain intact. Prefer range operations over rewriting large objects. Use CAS when the application requires a comparison.
+Formats should distribute stable IDs over the full key space, avoid bucket-name dependencies and minimize serial lookups. Typical individual values are 2–250 KiB. Formats choose block sizes for efficient readahead and striping across distinct stable keys. For payloads larger than 3 MiB, formats should use 1 MiB chunks, each stored under a different key. Payloads smaller than 4 MiB may also stay in one object. These are performance recommendations for formats only. Prefer range operations over rewriting large objects. Use CAS when the application requires a comparison.
 
 A filesystem may enumerate a directory using separate GET_RANGE calls. With fixed-size entries, read whole entries at aligned offsets and ignore any incomplete trailing entry. The listing can include changes made during enumeration, skip an entry or repeat one. If an edit depends on the state read, protect that dependency with CAS. A format with variable-length entries must establish valid record boundaries before decoding a range.
 
@@ -322,6 +322,8 @@ A request that wraps a mutation, such as `OBJECT_ACCEPTED`, requires the same pe
 | Format | Uses the same GET, PUT, range, CAS and subscription operations as for an unencrypted bucket. It sees plaintext object IDs and values, including its own metadata. Offsets, lengths and comparisons refer to plaintext. |
 | Client library | Encrypts the object ID and value before sending them. Uses the encrypted ID for routing. Translates ranges and conditions, decrypts results and notifications, and returns the original IDs and plaintext bytes. If it cannot obtain the key, it fails the operation. It must never fall back to plaintext storage. |
 | Server | Receives encrypted IDs and encrypted values as ordinary key-value pairs. It applies the same access checks, atomic operations, placement, replication, clone and recovery rules to those bytes. It never interprets or decrypts them. |
+
+Only encryption may widen a requested range to block boundaries. Return only the requested plaintext. When a write affects a partial block at either end, preserve the surrounding bytes with one CAS covering the entire aligned range.
 
 **Key distribution.** The client generates the bucket’s AES key. To give another user access, an authorized client encrypts that AES key with the recipient’s public key. This encrypted copy is the *wrapped key*. Only clients may generate, wrap, unwrap, replace or exchange bucket keys.
 
