@@ -75,13 +75,11 @@ The following fields recur across operations.
 | Replace a value unconditionally | `PUT` directly. No preliminary GET is required. |
 | Publish an edit only if the bytes it depends on still match | `CAS` with the expected bytes. On mismatch, reconsider the edit against the current state. |
 
-**Range CAS** (scope 0) compares and replaces equal-sized byte sequences. Compare bytes beyond EOF as zero, treating a missing value as empty. On success extend only as needed. Concurrent changes outside the compared range do not invalidate the comparison unless an additional condition fails.
+**Range CAS** (scope 0) compares and replaces equal-sized byte sequences up to 1 MiB. Compare bytes beyond EOF as zero, treating a missing value as empty. On success extend only as needed. Concurrent changes outside the compared range do not invalidate the comparison unless an additional condition fails.
 
-**Whole-object CAS** (scope 1) uses offset zero and compares the complete old value, including length. Replacement length may differ. To create only when missing, require absence and supply empty expected bytes.
+**Whole-object CAS** (scope 1) uses offset zero and compares the complete old value, including length. Replacement length may differ. Each sequence is limited to 1 MiB. To create only when missing, require absence and supply empty expected bytes.
 
-Each client API call on one key has one logical outcome. A read observes a single snapshot. A condition and its mutation share one atomic decision. Encryption, buffering and transport framing must preserve this boundary. For example, a 2 MiB range write to one key publishes the entire range at once, including any affected encryption frames. If a request cannot be represented atomically within the protocol limits, reject it before publication.
-
-Concurrent appends occupy disjoint intervals, and writes to disjoint ranges retain both changes. STQR provides no implicit transaction across keys.
+A condition and its operation share one atomic decision. Reads observe a complete state. Concurrent appends occupy disjoint intervals, and writes to disjoint ranges retain both changes. STQR provides no implicit transaction across keys.
 
 ### 1.3 Subscriptions, transfers and persistence
 
@@ -157,7 +155,7 @@ Consider the second server added to `videos`. Changing the policy to two copies 
 
 The server compares format identifiers without interpreting the objects they describe. First use binds the bucket to a format. A conflicting open fails. Renaming a bucket or creating a copy of it (a *clone*) preserves its format. If the format uses a root object as its entry point, a client must never treat an unreadable or corrupt root as permission to initialize the bucket. The integrated S3 object storage interface acts as a client inside the server and retains required S3 checksums. The native protocol adds no payload checksums.
 
-Formats should distribute stable IDs over the full key space, avoid bucket-name dependencies and minimize serial lookups. Typical individual values are 2–250 KiB. For efficient striping, formats should divide large payloads into objects of about **1 MiB**, each with a **different stable key**. Values up to and including **3 MiB** may remain intact. These sizes are performance recommendations for formats. Splitting a write to the same key cannot improve striping. Prefer range operations over rewriting large objects. Use CAS when the application requires a comparison.
+Formats should distribute stable IDs over the full key space, avoid bucket-name dependencies and minimize serial lookups. Typical individual values are 2–250 KiB. Formats should split large payloads into **1 MiB objects**, with a shorter final object when needed. Values up to and including **3 MiB** may remain intact. Prefer range operations over rewriting large objects. Use CAS when the application requires a comparison.
 
 A filesystem may enumerate a directory using separate GET_RANGE calls. With fixed-size entries, read whole entries at aligned offsets and ignore any incomplete trailing entry. The listing can include changes made during enumeration, skip an entry or repeat one. If an edit depends on the state read, protect that dependency with CAS. A format with variable-length entries must establish valid record boundaries before decoding a range.
 

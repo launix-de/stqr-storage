@@ -151,8 +151,8 @@ deduplication. Inputs and options must remain unchanged until their call returns
 reader-based writes support larger objects without whole-object payload buffers.
 `GetRange` clips at EOF, `ReadAt` follows the usual partial-read/EOF convention.
 `Trunc` can create/extend sparse objects. Gaps use logical lengths and no payload
-allocation. CAS compares the complete expected byte sequence under the volume write lock.
-Whole-object CAS also checks the exact length. Ranged CAS patches in place.
+allocation. CAS compares up to 1 MiB of actual previous bytes under the volume write lock.
+Whole-object CAS also checks the exact length; ranged CAS patches in place.
 Optional length and byte predicates share that lock with PUT and DELETE. There
 are no object-content counters.
 
