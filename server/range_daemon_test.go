@@ -103,7 +103,8 @@ func checkDaemonRangeHandoff(t *testing.T, source, target *daemonTestNode, bucke
 	if err != nil {
 		t.Fatal(err)
 	}
-	publishDaemonMove(t, ctx, source.node, p)
+	p = publishDaemonMove(t, ctx, source.node, p)
+	before, moving = p.Before, p.Moving
 	r := source.node.scopes
 	// A declined target must close the offer on both sides, including an old
 	// delayed RESERVE. A fresh attempt on the same unchanged parent is valid.

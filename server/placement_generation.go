@@ -98,6 +98,7 @@ func (c *clusterController) attachNext(b *systemBundle, patches []client.MapPatc
 
 type generationIntentKey struct{}
 type completedGroupKey struct{}
+type refinementKey struct{}
 
 func (r *rangeManager) validatePublishedMove(p rangePlan) error {
 	if err := p.validate(); err != nil {
@@ -371,25 +372,32 @@ func (r *rangeManager) advanceGroup(c *pgRebuildCatalog, group string, solve boo
 			return err
 		}
 		defer func() {
-			if result == nil {
+			if result == nil && !targets.refine && !targets.partial {
 				r.consumePressure(targets.pressure)
+				if load != nil {
+					r.consumeLoad(group, load.(*loadTrigger))
+				}
 			}
 		}()
-		if load != nil {
-			r.consumeLoad(group, load.(*loadTrigger))
-		}
 		if targets.pending != 0 {
 			// A new topology, policy or pressure event retries an infeasible plan.
 			return nil
 		}
 		if !slices.ContainsFunc(targets.targets, func(t placementTarget) bool {
 			row, ok := cur.lookup(t.shape.bucket, t.shape.start)
-			return !ok || row.Runtime != t.runtime || !placementTargetSatisfied(t, row) || row.PolicyVersion != quotaPolicy(t.description).Version
+			return !ok || row.PrefixBits != t.shape.bits || row.Runtime != t.runtime || !placementTargetSatisfied(t, row) || row.PolicyVersion != quotaPolicy(t.description).Version
 		}) {
 			return nil
 		}
+		if targets.partial {
+			defer func() {
+				if result == nil {
+					r.continueSolve.Store(group, true)
+				}
+			}()
+		}
 		intent := &generationIntent{view, cur, targets}
-		if group != "" && len(members) < len(view.manifest.Membership.Members) && !slices.ContainsFunc(ds, func(d BucketDescription) bool {
+		if !targets.refine && !targets.partial && group != "" && len(members) < len(view.manifest.Membership.Members) && !slices.ContainsFunc(ds, func(d BucketDescription) bool {
 			return d.DesiredPolicy != nil || d.CloneDetach || d.State == BucketDeleting
 		}) {
 			return r.startScope(ctx, group, members, intent)
@@ -397,14 +405,30 @@ func (r *rangeManager) advanceGroup(c *pgRebuildCatalog, group string, solve boo
 		ctx = context.WithValue(ctx, generationIntentKey{}, intent)
 	} else {
 		ctx = context.WithValue(ctx, completedGroupKey{}, group)
+		refined := false
 		for _, d := range ds {
 			id := client.ID(newVolumeID(d.ID))
 			for _, row := range next.bucketEntries(id) {
 				old, ok := cur.lookup(id, row.Start)
-				if !ok || row.Start != old.Start || row.PrefixBits != old.PrefixBits || !slices.Equal(row.Locations, old.Locations) {
+				if !ok || !slices.Equal(row.Locations, old.Locations) {
 					return errControlConflict
 				}
+				if row.Start != old.Start || row.PrefixBits != old.PrefixBits {
+					// Only the solver's one-bit refinement can complete without
+					// a handoff. No change of owner, epoch, policy or runtime.
+					if scoped != nil || row.PrefixBits != old.PrefixBits+1 || old.PrefixBits >= 256 || row.PolicyVersion != old.PolicyVersion {
+						return errControlConflict
+					}
+					old.Start, old.PrefixBits = row.Start, row.PrefixBits
+					if !sameRangeAuthority(old, row) {
+						return errControlConflict
+					}
+					refined = true
+				}
 			}
+		}
+		if refined {
+			ctx = context.WithValue(ctx, refinementKey{}, true)
 		}
 	}
 	if scoped != nil {
@@ -416,14 +440,34 @@ func (r *rangeManager) advanceGroup(c *pgRebuildCatalog, group string, solve boo
 		return errControlConflict
 	}
 	var build func() (*adminDraft, error)
-	if pending && slices.ContainsFunc(ds, func(d BucketDescription) bool { return d.DesiredPolicy != nil }) {
+	more := ctx.Value(refinementKey{}) == true
+	if pending && !more && slices.ContainsFunc(ds, func(d BucketDescription) bool { return d.DesiredPolicy != nil }) {
+		for _, d := range ds {
+			if d.DesiredPolicy == nil {
+				continue
+			}
+			id := client.ID(newVolumeID(d.ID))
+			for _, row := range cur.bucketEntries(id) {
+				goal, ok := view.next.lookup(id, row.Start)
+				if !ok || goal.PolicyVersion != d.DesiredPolicy.Version {
+					more = true
+					break
+				}
+			}
+		}
+	}
+	if pending && !more && slices.ContainsFunc(ds, func(d BucketDescription) bool { return d.DesiredPolicy != nil }) {
 		if c.sequence != view.manifest.Sequence || cur != s.placement.Load() {
 			return errControlConflict
 		}
 		build = func() (*adminDraft, error) { return s.completePolicies(view, cur, group, ds) }
 	}
 	_, _, err = s.controller.change(ctx, nil, build)
-	if _, loaded := r.loads.Load(group); err == nil && loaded {
+	if err == nil && (more || pending && s.drainPending()) {
+		r.continueSolve.Store(group, true)
+	}
+	_, continued := r.continueSolve.Load(group)
+	if _, loaded := r.loads.Load(group); err == nil && (continued || loaded || pending && r.hasPressure(ds)) {
 		r.needRebuild.Store(true)
 		r.signalRebuild()
 	}
@@ -616,16 +660,17 @@ func (c *clusterController) applyTargets(view *systemView, policies *placementGr
 		index := slices.IndexFunc(rows, func(row client.RangeEntry) bool {
 			return (rangePlan{Moving: row}).contains(volume.ObjectID(t.shape.start))
 		})
-		for index >= 0 && rows[index].PrefixBits < t.shape.bits {
+		if intent.plan.refine {
+			if index < 0 || rows[index].PrefixBits+1 != t.shape.bits || !slices.Equal(rows[index].Locations, t.locations) {
+				return errControlConflict
+			}
 			left, right, err := client.SplitRange(rows[index])
 			if err != nil {
 				return err
 			}
 			rows[index] = left
-			rows = slices.Insert(rows, index+1, right)
-			if !(rangePlan{Moving: left}).contains(volume.ObjectID(t.shape.start)) {
-				index++
-			}
+			next[id] = slices.Insert(rows, index+1, right)
+			continue
 		}
 		if index < 0 || rows[index].Start != t.shape.start || rows[index].PrefixBits != t.shape.bits {
 			return errControlConflict

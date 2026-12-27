@@ -112,6 +112,24 @@ func TestUserQuotaDistributedCreditsAcrossOwnedBuckets(t *testing.T) {
 			return err
 		})
 	}
+	// Force the first write to borrow from a node with a cold prefix.
+	// No local write or capacity probe on that node can warm it for us.
+	allow, err := a.node.quotaAllowance(userQuotaDomain(p.User.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if allow > 512<<10 {
+		left, right = right, left
+	}
+	donorBuckets, _, err := right.server.parallelUserQuotaMembers(p.User.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, b := range donorBuckets {
+		b.usage.mu.Lock()
+		b.usage.invalidate()
+		b.usage.mu.Unlock()
+	}
 	if err = put(left, 1, 600<<10); err != nil {
 		t.Fatal("left", err)
 	}

@@ -3,6 +3,7 @@ package server
 
 import (
 	"context"
+	"slices"
 	"testing"
 	"time"
 
@@ -18,12 +19,12 @@ func TestPlacementMeasuredWriteSplit(t *testing.T) {
 		t.Fatal(err)
 	}
 	x := placementShape{bucket: id, copies: 1}
-	trigger := &loadTrigger{bucket: id, reasons: loadNetwork}
-	if _, _, ok := writeCandidates(trigger, x, row); ok {
+	trigger := uint8(0)
+	if _, _, ok := loadCandidates(trigger, x, row); ok {
 		t.Fatal("network delay triggered disk split")
 	}
-	trigger.reasons = loadStorage
-	left, right, ok := writeCandidates(trigger, x, row)
+	trigger = loadStorage
+	left, right, ok := loadCandidates(trigger, x, row)
 	if !ok {
 		t.Fatal("missing candidate")
 	}
@@ -111,26 +112,81 @@ func TestPlacementWriteSplitAfterDwell(t *testing.T) {
 	}
 	measurements := map[rangeMetricKey]placementMeasurement{}
 	for _, x := range []rangeMetricKey{{bucket: id}, {bucket: id, bits: 1}, {bucket: id, start: client.ObjectID{128}, bits: 1}} {
-		measurements[x] = placementMeasurement{cost: 1 << 20, write: 30 << 20, retained: map[volume.ID]uint64{volume.ID(row.Locations[0].Volume): 1 << 20}}
+		measurements[x] = placementMeasurement{load: loadStorage, cost: 1 << 20, write: 30 << 20, retained: map[volume.ID]uint64{volume.ID(row.Locations[0].Volume): 1 << 20}}
 	}
-	s.scopes.loads.Store(group.String(), &loadTrigger{bucket: id, reasons: loadStorage})
-	defer s.scopes.loads.Delete(group.String())
 	for _, elapsed := range []time.Duration{0, placementBalanceDwell} {
 		plan := s.scopes.planTargets(image, group.String(), []BucketDescription{bucket.Describe()}, now.Add(elapsed), measurements, nil, s.placementGroups.Load())
-		if plan == nil || plan.pending != 0 || len(plan.targets) != 2 {
-			t.Fatalf("missing candidate %+v", plan)
+		if plan == nil || plan.pending != 0 {
+			t.Fatal(plan)
 		}
-		moved := 0
-		for _, target := range plan.targets {
-			if target.shape.bits != 1 || len(target.locations) != 1 {
-				t.Fatal(target)
+		if !plan.refine {
+			t.Fatal("proposal changed with admission time", plan)
+		}
+		admitted := s.scopes.admitPlacement(group.String(), now.Add(elapsed), plan)
+		if elapsed == 0 {
+			if admitted {
+				t.Fatal("unconfirmed split", plan)
 			}
-			if target.locations[0].Node != row.Locations[0].Node {
-				moved++
+		} else if !admitted || len(plan.targets) != 1 || plan.targets[0].shape.bits != 1 || !slices.Equal(plan.targets[0].locations, row.Locations) {
+			t.Fatal("split changed owners", plan)
+		}
+	}
+}
+
+// A pending replication policy must survive a generation with unchanged
+// authority. No load event is necessary to make the same budget decision.
+func TestPlacementOversizePolicyCopy(t *testing.T) {
+	a, b := startAutomaticDaemonPair(t, false)
+	s := a.node
+	addReplicaDataVolume(t, s, "source", "hdd", 32<<20)
+	addReplicaDataVolume(t, b.node, "peer", "hdd", 32<<20)
+	awaitReplicaDestinations(t, s, 2)
+	group := volume.ID(client.NewRequestID())
+	policy := storagePolicy(DefaultBucketPolicy())
+	centralPGRequest(t, s, group, 0, PlacementMask{NodeSelection: "all", Storage: &policy})
+	bucket := replicaTestBucket(t, s, group, "bounded-policy")
+	d := bucket.Describe()
+	desired := d.Policy
+	desired.Version++
+	desired.Redundancy = BucketRedundancy{Mode: "replication", Replicas: 2, ACK: "all"}
+	d.DesiredPolicy = &desired
+	image := s.placement.Load()
+	id := client.ID(bucket.ID())
+	row, _ := image.lookup(id, client.ObjectID{})
+	now := time.Now()
+	catalog, _, _, err := s.scopes.preparePGCatalog(now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.scopes.replacePGCatalog(catalog)
+	defer s.scopes.replacePGCatalog(nil)
+	for _, snap := range catalog.snapshots {
+		for i := 1; i <= 2; i++ {
+			snap.Sequence += 100
+			snap.CapturedUnixNS = uint64(now.Add(time.Duration(i) * dashboardRateInterval).UnixNano())
+			snap.NetReadBytes += 3 << 20
+			snap.NetWriteBytes += 3 << 20
+			if snap.Node == s.scopes.node {
+				s.statistics.observe(snap, nil)
+			} else {
+				s.statistics.observePeer(snap)
 			}
 		}
-		if elapsed == 0 && moved != 0 || elapsed > 0 && moved != 1 {
-			t.Fatal("moved", moved, elapsed, plan.improvement)
+	}
+	now = time.Now()
+	for _, n := range []uint64{12 << 20, 8 << 20, 12 << 20} {
+		metrics := map[rangeMetricKey]placementMeasurement{{bucket: id}: {cost: n, retained: map[volume.ID]uint64{volume.ID(row.Locations[0].Volume): n}}}
+		plan := s.scopes.planTargets(image, group.String(), []BucketDescription{d}, now, metrics, nil, s.placementGroups.Load())
+		if plan == nil || len(plan.targets) != 1 || plan.pending != 0 {
+			t.Fatal("missing policy work", plan)
 		}
+		if n > 10<<20 {
+			if !plan.refine || plan.seconds != 0 || !slices.Equal(plan.targets[0].locations, row.Locations) {
+				t.Fatal("oversized copy admitted", plan)
+			}
+		} else if plan.refine || len(plan.targets[0].locations) != 2 || plan.seconds > 10 {
+			t.Fatal("small copy rejected", plan)
+		}
+		s.scopes.loads.Store(group.String(), &loadTrigger{bucket: id, reasons: loadQuiet})
 	}
 }

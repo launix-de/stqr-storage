@@ -2,6 +2,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"math"
 	"reflect"
@@ -30,6 +31,9 @@ type rangeFrame struct {
 const rangeIdle = 30 * time.Second
 
 type rangeMetric struct {
+	clients   map[client.ID]uint64
+	near      client.ID
+	localRate float64
 	// Lifetime totals exist only for the cumulative peer wire schema. Local
 	// rates consume event amounts directly, never total-minus-previous deltas.
 	read, write atomic.Uint64
@@ -38,8 +42,7 @@ type rangeMetric struct {
 	born        time.Time
 	started     bool
 	traffic     [2]decay.Accumulator
-	// Only a whole bucket can propose an initial write split. Two independent
-	// counters prevent a single hot key from masquerading as striped work.
+	// One lookahead bit per leaf. A split starts fresh measurements on both children.
 	halves     [2]struct{ read, write atomic.Uint64 }
 	splitRead  [2]float64
 	splitWrite [2]float64
@@ -70,8 +73,18 @@ func (b *Bucket) recordRangeTraffic(p principal, id volume.ObjectID, read, write
 	}
 	m := value.(*rangeMetric)
 	r.recordMetric(key, m, now, read, write)
-	if key.bits == 0 {
-		half := &m.halves[id[0]>>7]
+	if p.connection != nil && p.connection.clientNode != (client.ID{}) {
+		id := p.connection.clientNode
+		m.mu.Lock()
+		if m.clients == nil {
+			m.clients = map[client.ID]uint64{}
+		}
+		// Price one avoided network round trip as 4 KiB of traffic.
+		m.clients[id] = addCapacity(m.clients[id], addCapacity(4096, addCapacity(read, write)))
+		m.mu.Unlock()
+	}
+	if key.bits < 256 {
+		half := &m.halves[branch(client.ObjectID(id), key.bits)]
 		if read != 0 {
 			half.read.Add(read)
 		}
@@ -179,6 +192,14 @@ func (m *rangeMetric) sample(now time.Time, halfLife time.Duration) {
 	}
 	frame := m.traffic[1].Snapshot()
 	if frame.Known && frame.Interval > 0 {
+		m.near, m.localRate = client.ID{}, 0
+		for id, n := range m.clients {
+			rate := float64(n) / frame.Interval.Seconds()
+			if rate > m.localRate || rate == m.localRate && bytes.Compare(id[:], m.near[:]) < 0 {
+				m.near, m.localRate = id, rate
+			}
+		}
+		clear(m.clients)
 		for i := range m.halves {
 			m.splitRead[i] = float64(m.halves[i].read.Swap(0)) / frame.Interval.Seconds()
 			m.splitWrite[i] = float64(m.halves[i].write.Swap(0)) / frame.Interval.Seconds()

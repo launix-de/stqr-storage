@@ -8,7 +8,6 @@ import (
 	"math/rand"
 	"reflect"
 	"testing"
-	"time"
 
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
@@ -194,18 +193,15 @@ func TestPlacementImproveStableAndHardConstraints(t *testing.T) {
 		})
 	}
 }
-func TestPlacementImproveDeadline(t *testing.T) {
+func TestPlacementImproveWorkLimit(t *testing.T) {
 	d := []placementDemand{{Copies: 1}}
 	v := []placementResource{{Node: client.ID{1}, Capacity: 1000, Free: 100}}
 	o := []placementOption{{Range: 0, Volume: 0, Existing: true}, {Range: 0, Volume: 0, Move: 1}}
-	for _, budget := range []time.Duration{0, time.Nanosecond, time.Second} {
+	for _, budget := range []int{0, 1, 100} {
 		x := placementSolution{Assignments: [][]int{{0}}, Order: []int{0}}
-		in := improvementInput(d, o)
-		clock := time.Unix(0, 0)
-		in.now = func() time.Time { clock = clock.Add(time.Millisecond); return clock }
-		r := improvePlacement(context.Background(), d, v, o, nil, &x, in, budget, 1)
-		if !r.Stopped || r.Elapsed > min(budget, placementImproveBudget)+3*time.Millisecond {
-			t.Fatal("deadline not enforced", budget, r)
+		r := improvePlacement(context.Background(), d, v, o, nil, &x, improvementInput(d, o), budget, 1)
+		if !r.Stopped || r.Attempts != uint64(budget) {
+			t.Fatal("trial budget not enforced", budget, r)
 		}
 		assertImprovementValid(t, d, v, o, nil, x)
 	}
@@ -247,7 +243,7 @@ func TestPlacementImproveRandomHardConstraints(t *testing.T) {
 			}
 		}
 		assertImprovementValid(t, d, v, o, q, x)
-		improvePlacement(context.Background(), d, v, o, q, &x, improvementInput(d, o), time.Millisecond, uint64(graph+1))
+		improvePlacement(context.Background(), d, v, o, q, &x, improvementInput(d, o), placementImproveBudget, uint64(graph+1))
 		assertImprovementValid(t, d, v, o, q, x)
 		after := uint64(0)
 		for _, ids := range x.Assignments {
@@ -309,7 +305,7 @@ func BenchmarkPlacementImprove(b *testing.B) {
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
 				x := solvePlacement(d, v, o, nil)
-				r := improvePlacement(context.Background(), d, v, o, nil, &x, in, 10*time.Millisecond, uint64(i+1))
+				r := improvePlacement(context.Background(), d, v, o, nil, &x, in, placementImproveBudget, uint64(i+1))
 				b.ReportMetric(float64(r.Attempts), "trials/op")
 				b.ReportMetric(float64(r.Elapsed.Microseconds()), "improve-us/op")
 			}

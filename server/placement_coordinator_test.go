@@ -2,8 +2,10 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -245,8 +247,8 @@ func TestScopedOffersAndLoadForwarding(t *testing.T) {
 func TestReadReplicaHysteresis(t *testing.T) {
 	a, b := startAutomaticDaemonPair(t, false)
 	s := a.node
-	addReplicaDataVolume(t, s, "source", "hdd", 32<<20)
-	addReplicaDataVolume(t, b.node, "peer", "hdd", 32<<20)
+	diskA := addReplicaDataVolume(t, s, "source", "hdd", 32<<20)
+	diskB := addReplicaDataVolume(t, b.node, "peer", "hdd", 32<<20)
 	awaitReplicaDestinations(t, s, 2)
 	group := volume.ID(client.NewRequestID())
 	policy := storagePolicy(DefaultBucketPolicy())
@@ -258,7 +260,28 @@ func TestReadReplicaHysteresis(t *testing.T) {
 	row, _ := cur.lookup(id, client.ObjectID{})
 	now := time.Unix(100, 0)
 	plan := func(image *placementImage, read, write float64) *placementTargetMap {
-		remote := map[rangeMetricKey]placementMeasurement{key: {read: read, write: write, cost: 4096, retained: map[volume.ID]uint64{volume.ID(row.Locations[0].Volume): 4096}}}
+		remote := map[rangeMetricKey]placementMeasurement{}
+		for _, leaf := range image.bucketEntries(id) {
+			add := func(part client.RangeEntry, read float64) {
+				n := uint64(4<<20) >> part.PrefixBits
+				remote[rangeMetricKey{id, part.Start, part.PrefixBits}] = placementMeasurement{load: s.ioPriority.measuredLoad(id), read: read, write: write, cost: n, retained: map[volume.ID]uint64{volume.ID(row.Locations[0].Volume): n}}
+			}
+			left, right, _ := client.SplitRange(leaf)
+			if leaf.Start[0] != 0 {
+				add(leaf, 0)
+				add(left, 0)
+				add(right, 0)
+				continue
+			}
+			add(leaf, read)
+			if leaf.PrefixBits == 0 {
+				add(left, read)
+				add(right, 0)
+			} else {
+				add(left, read/2)
+				add(right, read/2)
+			}
+		}
 		return s.scopes.planTargets(image, group.String(), []BucketDescription{bucket.Describe()}, now, remote, nil, s.placementGroups.Load())
 	}
 	sample := func(delay time.Duration) {
@@ -278,11 +301,13 @@ func TestReadReplicaHysteresis(t *testing.T) {
 	if p := plan(cur, 10, 100); len(p.targets) != 0 {
 		t.Fatal("write pressure added a read copy", p)
 	}
-	p := plan(cur, 100, 1)
-	if len(p.targets) != 1 || len(p.targets[0].locations) != 2 || p.targets[0].locations[0] != row.Locations[0] {
-		t.Fatal("missing or displaced read replica", p)
+	if p := plan(cur, 100, 1); len(p.targets) != 0 {
+		t.Fatal("expensive replica", p)
 	}
-	s.scopes.loads.Delete(group.String())
+	p := plan(cur, 50<<20, 1)
+	if !p.refine || len(p.targets) != 1 || len(p.targets[0].locations) != 1 {
+		t.Fatal("expected metadata split", p)
+	}
 	primary, other := s, b.node
 	if row.Locations[0].Node != s.scopes.node {
 		primary, other = other, primary
@@ -305,13 +330,36 @@ func TestReadReplicaHysteresis(t *testing.T) {
 	}
 	live, _ := primary.Bucket(bucket.ID())
 	actor := userPrincipal(t, s)
-	if _, err := live.Put(s.ctx, actor, volume.ObjectID{}, []byte("visible"), volume.Options{RequestID: volume.ID(client.NewRequestID())}); err != nil {
+	payload := bytes.Repeat([]byte{123}, 1<<20)
+	if _, err := live.Put(s.ctx, actor, volume.ObjectID{}, payload, volume.Options{RequestID: volume.ID(client.NewRequestID())}); err != nil {
 		t.Fatal(err)
 	}
+	beforeA, beforeB := diskA.IOStats(), diskB.IOStats()
+	install(p)
+	afterA, afterB := diskA.IOStats(), diskB.IOStats()
+	// A new authority record has a small local metadata checkpoint. Neither
+	// reading nor rewriting a 1 MiB value fits within that allowance.
+	if primary != s {
+		beforeA, beforeB = beforeB, beforeA
+		afterA, afterB = afterB, afterA
+	}
+	if testStorageReadBytes(afterA)-testStorageReadBytes(beforeA) > 64<<10 || afterA.WriteBytes-beforeA.WriteBytes > 64<<10 || testStorageReadOps(beforeB) != testStorageReadOps(afterB) || beforeB.WriteOps != afterB.WriteOps {
+		t.Fatal("split exceeded metadata IO", beforeA, afterA, beforeB, afterB)
+	}
+	cur = s.currentSystem.Load().placement
+	if rows := cur.bucketEntries(id); len(rows) != 2 || !slices.Equal(rows[0].Locations, row.Locations) || !slices.Equal(rows[1].Locations, row.Locations) {
+		t.Fatal("invalid split", rows)
+	}
+	key.bits = 1
+	p = plan(cur, 50<<20, 1)
+	if len(p.targets) == 0 || p.refine {
+		t.Fatal("no replica", p)
+	}
+	s.scopes.loads.Delete(group.String())
 	install(p)
 	active := s.currentSystem.Load().placement
 	follower, _ := other.Bucket(bucket.ID())
-	if data, _, err := follower.Get(s.ctx, actor, volume.ObjectID{}); err != nil || string(data) != "visible" {
+	if data, _, err := follower.Get(s.ctx, actor, volume.ObjectID{}); err != nil || !bytes.Equal(data, payload) {
 		t.Fatal("additional copy not readable", err)
 	}
 	call := primary.replicas.call
@@ -338,11 +386,11 @@ func TestReadReplicaHysteresis(t *testing.T) {
 	}
 	sample(0)
 	p = plan(active, 10, 1)
-	if len(p.targets) != 1 || len(p.targets[0].locations) != 1 {
+	if len(p.targets) < 1 || len(p.targets[0].locations) != 1 || p.targets[0].locations[0] != row.Locations[0] {
 		t.Fatal("read replica not retired", p)
 	}
 	install(p)
-	if got := s.currentSystem.Load().placement.bucketEntries(id); len(got) != 1 || len(got[0].Locations) != 1 {
+	if got := s.currentSystem.Load().placement.bucketEntries(id); len(got) != 2 || len(got[0].Locations) != 1 || len(got[1].Locations) != 1 {
 		t.Fatal("read copy retained", got)
 	}
 	if _, ok := primary.scopes.readCopies.Load(key); ok {

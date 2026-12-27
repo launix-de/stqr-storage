@@ -40,6 +40,9 @@ func (r *rangeManager) coordinatedTargets(c *pgRebuildCatalog, group string) (*p
 		return nil, err
 	}
 	local := *result
+	if !r.admitPlacement(group, c.captured, &local) {
+		return &placementTargetMap{membership: local.membership}, nil
+	}
 	return &local, nil
 }
 
@@ -89,7 +92,7 @@ func (r *rangeManager) placementPeer(actor client.ID, body []byte) ([]byte, erro
 		e.ID(r.considerOffer(desc.Policy.PlacementGroup, view, actor))
 		return e.B, nil
 	}
-	if action == 3 && hasControlNode(membershipIDs(view.manifest.Membership), actor) {
+	if action == 5 && hasControlNode(membershipIDs(view.manifest.Membership), actor) {
 		group := d.Text()
 		includeExisting := d.Bool()
 		policies := view.groupImage
@@ -144,6 +147,11 @@ func (r *rangeManager) placementPeer(actor client.ID, body []byte) ([]byte, erro
 		}
 		incumbents := r.server.placementIncumbents(image, ds)
 		e.V(uint64(plan.pending))
+		if plan.refine {
+			e.U8(1)
+		} else {
+			e.U8(0)
+		}
 		for _, t := range plan.targets {
 			if _, exists := incumbents.bounds[t.shape.bucket]; exists && !includeExisting {
 				continue
@@ -155,6 +163,7 @@ func (r *rangeManager) placementPeer(actor client.ID, body []byte) ([]byte, erro
 				e.ID(loc.Node)
 				e.ID(loc.Volume)
 				e.U8(loc.Class)
+				e.U32(loc.Flags)
 			}
 			if len(e.B) > client.MaxMessage-256 {
 				return nil, client.ErrProtocol
@@ -168,7 +177,7 @@ func (r *rangeManager) placementPeer(actor client.ID, body []byte) ([]byte, erro
 	if action == 1 {
 		return nil, r.receivePressure(actor, image, &d)
 	}
-	if action != 0 {
+	if action != 0 && action != 4 {
 		return nil, client.ErrProtocol
 	}
 	// The caller supplies only prefixes. The reply uses the same order and
@@ -192,22 +201,34 @@ func (r *rangeManager) placementPeer(actor client.ID, body []byte) ([]byte, erro
 			return nil, errControlConflict
 		}
 		e.ID(r.lostRAM(x, entry))
-		entry.Start, entry.PrefixBits = x.start, x.bits
-		m, ok := r.measuredPlacementWithGrowth(x, entry)
-		if !ok {
-			return nil, volume.ErrAccountingNotReady
+		parts := []placementShape{x}
+		if action == 4 {
+			load := r.server.ioPriority.measuredLoad(x.bucket)
+			parts = sampleParts(x, entry, load)
+			e.U8(load)
+			e.U8(byte(len(parts)))
+			near, local := r.placementLocality(x)
+			e.ID(near)
+			e.U64(math.Float64bits(local))
 		}
-		read, write := r.measuredWorkload(x, image)
-		e.U64(math.Float64bits(read))
-		e.U64(math.Float64bits(write))
-		e.U64(math.Float64bits(m.growth))
-		e.V(uint64(len(m.retained)))
-		for disk, n := range m.retained {
-			e.ID(client.ID(disk))
-			e.V(n)
-		}
-		if len(e.B) > client.MaxMessage-256 {
-			return nil, client.ErrProtocol
+		for _, x := range parts {
+			entry = eForShape(entry, x)
+			m, ok := r.measuredPlacementWithGrowth(x, entry)
+			if !ok {
+				return nil, volume.ErrAccountingNotReady
+			}
+			read, write := r.measuredWorkload(x, image)
+			e.U64(math.Float64bits(read))
+			e.U64(math.Float64bits(write))
+			e.U64(math.Float64bits(m.growth))
+			e.V(uint64(len(m.retained)))
+			for disk, n := range m.retained {
+				e.ID(client.ID(disk))
+				e.V(n)
+			}
+			if len(e.B) > client.MaxMessage-256 {
+				return nil, client.ErrProtocol
+			}
 		}
 	}
 	return e.B, d.Done()
@@ -241,7 +262,7 @@ func (r *rangeManager) catalogTargets(ctx context.Context, group string, ds []Bu
 		revisions[b.ID] = b.Revision
 	}
 	byID := map[client.ID]BucketDescription{}
-	e := r.placementRequest(3)
+	e := r.placementRequest(5)
 	e.Text(group)
 	e.Bool(includeExisting)
 	var proposal []byte
@@ -279,7 +300,7 @@ func (r *rangeManager) catalogTargets(ctx context.Context, group string, ds []Bu
 		return nil, err
 	}
 	d := client.Decoder{B: raw}
-	m := &placementTargetMap{coordinator: coordinator, membership: view.manifest.Membership.Epoch, pending: int(d.V())}
+	m := &placementTargetMap{coordinator: coordinator, membership: view.manifest.Membership.Epoch, pending: int(d.V()), refine: d.U8() == 1}
 	for len(d.B) > 0 && d.Err == nil {
 		x := getShape(&d)
 		b, ok := byID[x.bucket]
@@ -288,7 +309,7 @@ func (r *rangeManager) catalogTargets(ctx context.Context, group string, ds []Bu
 		}
 		t := placementTarget{shape: x, description: b, runtime: d.ID()}
 		for n := d.Count(256); n > 0; n-- {
-			t.locations = append(t.locations, client.Location{Node: d.ID(), Volume: d.ID(), Class: d.U8(), Role: uint8(min(1, len(t.locations)))})
+			t.locations = append(t.locations, client.Location{Node: d.ID(), Volume: d.ID(), Class: d.U8(), Flags: d.U32(), Role: uint8(min(1, len(t.locations)))})
 		}
 		m.targets = append(m.targets, t)
 	}
@@ -329,20 +350,6 @@ func (r *rangeManager) solveGroup(group string, ds []BucketDescription, policies
 	if dsByID == nil {
 		return nil, errControlConflict
 	}
-	// Ask the owner for both candidate halves with the existing prefix RPC.
-	// Keep the parent too, so mandatory work still uses its original shape.
-	if load, ok := r.loads.Load(group); ok && len(fresh) == 0 && len(hints) == 0 {
-		trigger := load.(*loadTrigger)
-		for i, x := range shapes {
-			if left, right, ok := writeCandidates(trigger, x, current[i]); ok {
-				for _, row := range []client.RangeEntry{left, right} {
-					shapes = append(shapes, placementShape{x.bucket, row.Start, row.PrefixBits, 1})
-					current = append(current, row)
-				}
-				break
-			}
-		}
-	}
 	remote := make(map[rangeMetricKey]placementMeasurement)
 	requests := make(map[client.ID][]int)
 	for i, e := range current {
@@ -351,6 +358,20 @@ func (r *rangeManager) solveGroup(group string, ds []BucketDescription, policies
 		}
 		if n := e.Locations[0].Node; n != r.node {
 			requests[n] = append(requests[n], i)
+		} else if len(fresh) == 0 {
+			x := shapes[i]
+			load := r.server.ioPriority.measuredLoad(x.bucket)
+			near, local := r.placementLocality(x)
+			for _, part := range sampleParts(x, e, load) {
+				m, ok := r.measuredPlacementWithGrowth(part, eForShape(e, part))
+				if !ok {
+					return nil, volume.ErrAccountingNotReady
+				}
+				m.read, m.write = r.measuredWorkload(part, image)
+				m.load = load
+				m.near, m.localRate = near, local
+				remote[rangeMetricKey{x.bucket, part.start, part.bits}] = m
+			}
 		}
 	}
 	ctx, cancel := context.WithTimeout(r.server.ctx, 12*time.Second)
@@ -359,7 +380,11 @@ func (r *rangeManager) solveGroup(group string, ds []BucketDescription, policies
 		for len(indices) > 0 {
 			page := indices[:min(len(indices), 1024)]
 			indices = indices[len(page):]
-			e := r.placementRequest(0)
+			action := byte(4)
+			if len(fresh) > 0 {
+				action = 0
+			}
+			e := r.placementRequest(action)
 			for _, i := range page {
 				putShape(&e, shapes[i])
 				e.V(current[i].OwnerEpoch)
@@ -371,16 +396,43 @@ func (r *rangeManager) solveGroup(group string, ds []BucketDescription, policies
 			d := client.Decoder{B: raw}
 			for _, i := range page {
 				x := shapes[i]
-				m := placementMeasurement{reset: d.ID(), read: math.Float64frombits(d.U64()), write: math.Float64frombits(d.U64()), growth: math.Float64frombits(d.U64()), retained: make(map[volume.ID]uint64)}
-				for n := d.Count(65536); n > 0; n-- {
-					disk := volume.ID(d.ID())
-					m.retained[disk] = d.V()
-					m.cost = addCapacity(m.cost, m.retained[disk])
+				reset := d.ID()
+				parts := []placementShape{x}
+				var load uint8
+				if action == 4 {
+					load = d.U8()
+					switch d.U8() {
+					case 1:
+					case 3:
+						parts = sampleParts(x, current[i], load)
+						if len(parts) != 3 {
+							return nil, client.ErrProtocol
+						}
+					default:
+						return nil, client.ErrProtocol
+					}
 				}
-				if d.Err != nil || math.IsNaN(m.read+m.write+m.growth) || math.IsInf(m.read+m.write+m.growth, 0) {
-					return nil, client.ErrProtocol
+				var near client.ID
+				var local float64
+				if action == 4 {
+					near = d.ID()
+					local = math.Float64frombits(d.U64())
+					if local < 0 || math.IsNaN(local) || math.IsInf(local, 0) {
+						return nil, client.ErrProtocol
+					}
 				}
-				remote[rangeMetricKey{x.bucket, x.start, x.bits}] = m
+				for _, part := range parts {
+					m := placementMeasurement{near: near, localRate: local, load: load, reset: reset, read: math.Float64frombits(d.U64()), write: math.Float64frombits(d.U64()), growth: math.Float64frombits(d.U64()), retained: make(map[volume.ID]uint64)}
+					for n := d.Count(65536); n > 0; n-- {
+						disk := volume.ID(d.ID())
+						m.retained[disk] = d.V()
+						m.cost = addCapacity(m.cost, m.retained[disk])
+					}
+					if d.Err != nil || math.IsNaN(m.read+m.write+m.growth) || math.IsInf(m.read+m.write+m.growth, 0) {
+						return nil, client.ErrProtocol
+					}
+					remote[rangeMetricKey{part.bucket, part.start, part.bits}] = m
+				}
 			}
 			if d.Done() != nil {
 				return nil, client.ErrProtocol
@@ -389,6 +441,20 @@ func (r *rangeManager) solveGroup(group string, ds []BucketDescription, policies
 	}
 	if image != r.server.placement.Load() {
 		return nil, errControlConflict
+	}
+	// Parent and child demand must refer to the same observation horizon.
+	// Never scale a recent burst by a long-term average that is still near zero.
+	for i, x := range shapes {
+		key := rangeMetricKey{x.bucket, x.start, x.bits}
+		m := remote[key]
+		left, right, ok := loadCandidates(m.load, x, current[i])
+		if !ok {
+			continue
+		}
+		a := remote[rangeMetricKey{x.bucket, left.Start, left.PrefixBits}]
+		b := remote[rangeMetricKey{x.bucket, right.Start, right.PrefixBits}]
+		m.read, m.write = a.read+b.read, a.write+b.write
+		remote[key] = m
 	}
 	result := r.planTargets(incumbents, group, ds, time.Now(), remote, hints, policies, fresh...)
 	if result == nil {

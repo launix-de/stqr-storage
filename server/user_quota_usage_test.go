@@ -757,3 +757,29 @@ func TestCloneUsageRequiresMatchingPrimaryPartitions(t *testing.T) {
 		}
 	}
 }
+
+func TestUserQuotaColdSiblingGrowth(t *testing.T) {
+	s := startDaemonTestNode(t, filepath.Join(t.TempDir(), "node.yaml"), nil, false).node
+	addTestVolume(t, s, "prefix", "hdd", 16<<20)
+	owner := prefixTestUser(t, s, "prefix", 10)
+	home := prefixCreate(t, s, owner, "prefix-home")
+	data := prefixCreate(t, s, owner, "prefix-data")
+	put := func(b *Bucket, value string) error {
+		_, err := b.Put(context.Background(), owner, volume.ObjectID{1}, []byte(value), parallelOpts())
+		return err
+	}
+	if err := put(home, "123456789"); err != nil {
+		t.Fatal(err)
+	}
+	for _, b := range []*Bucket{home, data} {
+		b.usage.mu.Lock()
+		b.usage.invalidate()
+		b.usage.mu.Unlock()
+	}
+	if err := put(data, "x"); err != nil {
+		t.Fatal(err)
+	}
+	if err := put(data, "xy"); !errors.Is(err, volume.ErrFull) {
+		t.Fatalf("sibling bytes missing from budget: %v", err)
+	}
+}

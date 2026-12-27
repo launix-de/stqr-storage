@@ -8,21 +8,36 @@ import "fmt"
 // the same comparable ownership stamp used by SetOwnershipFilter. Unknown or
 // contended accounting is retryable, never an empty volume.
 func (v *Volume) TryUsageSnapshot(stamp any) (StorageSnapshot, error) {
+	var snapshot StorageSnapshot
+	err := v.tryUsage(stamp, func() { snapshot = v.storageSnapshot(v.accounting, v.owned, v.sb) })
+	return snapshot, err
+}
+
+// TryOwnedBucket reads one maintained counter without building a snapshot
+// for every bucket on the volume. The same ownership proof is required.
+func (v *Volume) TryOwnedBucket(stamp any, id ID) (AccountingTotals, error) {
+	var total AccountingTotals
+	err := v.tryUsage(stamp, func() { total = publicAccounting(v.owned[id]) })
+	return total, err
+}
+
+func (v *Volume) tryUsage(stamp any, read func()) error {
 	if !v.mu.TryRLock() {
-		return StorageSnapshot{}, ErrBusy
+		return ErrBusy
 	}
 	defer v.mu.RUnlock()
 	if !v.accountMu.TryLock() {
-		return StorageSnapshot{}, ErrBusy
+		return ErrBusy
 	}
 	defer v.accountMu.Unlock()
 	if err := v.check(false); err != nil {
-		return StorageSnapshot{}, err
+		return err
 	}
 	if !v.AccountingReady() || v.accounting == nil || v.owned == nil || !v.usageOwnershipMatches(stamp) {
-		return StorageSnapshot{}, v.accountingReadinessError(stamp)
+		return v.accountingReadinessError(stamp)
 	}
-	return v.storageSnapshot(v.accounting, v.owned, v.sb), nil
+	read()
+	return nil
 }
 
 // TryRefreshGuaranteedReserve updates the volatile reserve from an exact

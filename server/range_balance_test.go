@@ -6,6 +6,7 @@ import (
 	"context"
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
+	"slices"
 	"testing"
 )
 
@@ -125,6 +126,20 @@ func TestCapacityPlannerChoosesUsefulReliefAcrossBuckets(t *testing.T) {
 		if len(source.node.currentSystem.Load().next.bounds) > 0 {
 			break
 		}
+	}
+	// A cost-effective bisection is its own generation. Let the elected
+	// coordinator promote it before inspecting the executable batch.
+	if row, ok := source.node.currentSystem.Load().next.lookup(client.ID(bulk.ID()), client.ObjectID{}); ok && row.PrefixBits > 0 {
+		prior, _ := source.node.placement.Load().lookup(client.ID(bulk.ID()), client.ObjectID{})
+		if !slices.Equal(row.Locations, prior.Locations) {
+			t.Fatal("split moved the bulk range")
+		}
+		coord := source
+		if source.node.currentSystem.Load().manifest.Coordinators[group] == target.node.scopes.node {
+			coord = target
+		}
+		advance(coord, false)
+		advance(coord, true)
 	}
 	if p, ok := source.node.scopes.fixturePlacementStep(tiny.Describe()); ok {
 		t.Fatal("solver moved the tiny bucket in addition to the sufficient bulk relief", p.Before.Bucket)

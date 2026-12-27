@@ -356,7 +356,12 @@ func (r *rangeManager) finishDelete(ctx context.Context, bucket volume.ID, id vo
 		}
 		r.mu.Unlock()
 		if wait == nil {
-			return r.server.checkObjectOwner(bucket, id)
+			// The range lock can be taken again between unlock and the
+			// ownership probe. Retry routing only, never the local DELETE.
+			err := r.server.checkObjectOwner(bucket, id)
+			if !errors.As(err, &wait) {
+				return err
+			}
 		}
 		if err := wait.wait(ctx); err != nil {
 			return err
@@ -640,7 +645,7 @@ func (r *rangeManager) streamPages(ctx context.Context, ms []handoffMember, g *c
 	}
 	for i := range ms {
 		m := &ms[i]
-		if m.plan.Moving.PrefixBits > m.plan.Before.Entries[0].PrefixBits {
+		if m.plan.Moving.PrefixBits > 0 {
 			seed, err := observeRangeAccounting(m.store, m.plan, true)
 			if err != nil {
 				return err

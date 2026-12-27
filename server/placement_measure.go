@@ -2,7 +2,10 @@
 package server
 
 import (
+	"bytes"
 	"maps"
+	"math"
+	"slices"
 	"time"
 
 	"github.com/launix-de/stqr-storage/client"
@@ -12,6 +15,9 @@ import (
 // Live RAM accounting estimates are inputs for optimization, never authority
 // for PREPARE. The existing executor always measures/reserves the actual move.
 type placementMeasurement struct {
+	near         client.ID
+	localRate    float64
+	load         uint8
 	cost         uint64
 	retained     map[volume.ID]uint64
 	growth       float64
@@ -31,8 +37,9 @@ func (r *rangeManager) measuredPlacementWithGrowth(shape placementShape, entry c
 		return placementMeasurement{}, false
 	}
 	measurement.cost = cost
-	for disk, held := range measurement.retained {
-		measurement.growth += r.server.statistics.allocationGrowth(shape.bucket, disk, time.Now(), held)
+	now := time.Now()
+	for _, disk := range slices.SortedFunc(maps.Keys(measurement.retained), func(a, b volume.ID) int { return bytes.Compare(a[:], b[:]) }) {
+		measurement.growth += r.server.statistics.allocationGrowth(shape.bucket, disk, now, measurement.retained[disk])
 	}
 	return measurement, true
 }
@@ -80,10 +87,14 @@ func (r *rangeManager) familyMeasurement(members []placementShape, image *placem
 	return total, true
 }
 
-// Propose at most one bisection. Capacity repairs, replicas, recovery
+func branch(id client.ObjectID, bits uint16) byte {
+	return (id[bits/8] >> (7 - bits%8)) & 1
+}
+
+// Propose at most one bisection per generation. Capacity repairs, replicas, recovery
 // cohorts and COW families keep their existing planning paths.
-func writeCandidates(trigger *loadTrigger, x placementShape, row client.RangeEntry) (client.RangeEntry, client.RangeEntry, bool) {
-	if trigger.reasons&loadStorage == 0 || trigger.bucket != x.bucket || x.bits != 0 || x.copies != 1 || len(row.Locations) != 1 || row.Locations[0].Volume == (client.ID{}) || row.Runtime != (client.ID{}) {
+func loadCandidates(load uint8, x placementShape, row client.RangeEntry) (client.RangeEntry, client.RangeEntry, bool) {
+	if load&(loadStorage|loadNetwork) == 0 || x.bits >= 256 || x.copies != 1 || len(row.Locations) != 1 || row.Locations[0].Volume == (client.ID{}) || row.Runtime != (client.ID{}) {
 		return client.RangeEntry{}, client.RangeEntry{}, false
 	}
 	left, right, err := client.SplitRange(row)
@@ -94,15 +105,16 @@ func writeCandidates(trigger *loadTrigger, x placementShape, row client.RangeEnt
 // A long-term average starting at zero can hide a saturated new writer for
 // days. No observation here advances the statistics clock.
 func (r *rangeManager) measuredWorkload(x placementShape, image *placementImage) (float64, float64) {
-	if x.bits == 1 {
-		if row, ok := image.lookup(x.bucket, x.start); ok && row.PrefixBits == 0 {
-			if value, ok := r.metrics.Load(rangeMetricKey{bucket: x.bucket}); ok {
+	if x.bits > 0 {
+		if row, ok := image.lookup(x.bucket, x.start); ok && row.PrefixBits+1 == x.bits {
+			if value, ok := r.metrics.Load(rangeMetricKey{x.bucket, row.Start, row.PrefixBits}); ok {
 				m := value.(*rangeMetric)
 				m.mu.Lock()
 				defer m.mu.Unlock()
 				frame := m.traffic[0].Snapshot()
 				if frame.Known && frame.Interval > 0 && time.Since(frame.Switched) < rangeIdle && m.active.Load() != 0 {
-					return m.splitRead[x.start[0]>>7], m.splitWrite[x.start[0]>>7]
+					i := branch(x.start, row.PrefixBits)
+					return m.splitRead[i], m.splitWrite[i]
 				}
 			}
 			return 0, 0
@@ -123,4 +135,107 @@ func (r *rangeManager) canStripeWrites(a, b placementShape, image *placementImag
 		write += w.Write
 	}
 	return write > read
+}
+
+// A split is a solver decision, never an abbreviated transfer. The ordinary
+// publication path derives both children from the very same incumbent.
+func (m *placementTargetMap) split(x placementShape, row client.RangeEntry, d BucketDescription) *placementTargetMap {
+	x.start, x.bits, x.copies = row.Start, row.PrefixBits+1, len(row.Locations)
+	m.refine = true
+	m.pending = 0
+	m.targets = []placementTarget{{shape: x, locations: row.Locations, description: d, runtime: row.Runtime}}
+	return m
+}
+
+const minimumSplitBytes = 1 << 20
+
+// Compare the unchanged map, a direct copy and the discounted value of a
+// smaller copy. Only the first bit is observed. Deeper cuts are projections,
+// never permission to copy without new measurements in a later generation.
+func readBenefit(x placementShape, row client.RangeEntry, remote map[rangeMetricKey]placementMeasurement, to placementResource, move uint64, seconds float64) (float64, bool) {
+	if move == 0 || x.bits >= 256 {
+		return 0, false
+	}
+	m := remote[rangeMetricKey{x.bucket, x.start, x.bits}]
+	left, right, err := client.SplitRange(row)
+	if err != nil {
+		return 0, false
+	}
+	var saved [2]float64
+	var size [2]uint64
+	for i, part := range []client.RangeEntry{left, right} {
+		w, ok := remote[rangeMetricKey{x.bucket, part.Start, part.PrefixBits}]
+		if !ok {
+			return 0, false
+		}
+		// Unknown locality gives no network savings. A client on the current
+		// primary should not be sent over the network to relieve local IO.
+		if m.load&loadStorage != 0 {
+			saved[i] = w.read / 2
+		}
+		if m.near == to.Node {
+			saved[i] += m.localRate * w.read / math.Max(1, m.read+m.write)
+		} else if m.near == row.Locations[0].Node {
+			saved[i] -= m.localRate * w.read / math.Max(1, m.read+m.write) / 2
+		}
+		saved[i] = max(0, saved[i]-w.write) * 30
+		size[i] = w.cost
+	}
+	hot := 0
+	if saved[1] > saved[0] {
+		hot = 1
+	}
+	// Charge source, destination and wire plus marginal squared occupancy.
+	cost := func(n uint64) float64 {
+		used := float64(subtractCapacity(to.Capacity, to.Free))
+		return float64(n) * (3 + (2*used+float64(n))/math.Max(1, float64(to.Capacity))) * (1 + placementBalanceHigh)
+	}
+	direct := 0.0
+	if x.bits > 0 && move <= to.Free && seconds <= generationSeconds {
+		direct = max(0, saved[0]+saved[1]-cost(move))
+	}
+	if move > minimumSplitBytes && saved[hot] > 3*saved[1-hot] && size[hot] > 0 && size[hot] < move {
+		value := saved[hot]
+		for depth, n := 1, size[hot]; depth <= 8 && int(x.bits)+depth <= 256; depth, n = depth+1, n/2 {
+			if n <= to.Free && seconds*float64(n)/float64(move) <= generationSeconds {
+				gain := value - cost(n) - float64(depth*(64<<10))
+				if gain > direct {
+					return gain, true
+				}
+			}
+			if n <= minimumSplitBytes {
+				break
+			}
+			value *= .8 * saved[hot] / (saved[0] + saved[1])
+		}
+	}
+	if x.bits > 0 && seconds > generationSeconds && saved[0]+saved[1] > cost(move) {
+		return saved[0] + saved[1] - cost(move), true
+	}
+	return direct, false
+}
+func (r *rangeManager) placementLocality(x placementShape) (client.ID, float64) {
+	if raw, ok := r.metrics.Load(rangeMetricKey{x.bucket, x.start, x.bits}); ok {
+		m := raw.(*rangeMetric)
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if m.active.Load() != 0 {
+			return m.near, m.localRate
+		}
+	}
+	return client.ID{}, 0
+}
+func eForShape(e client.RangeEntry, x placementShape) client.RangeEntry {
+	e.Start, e.PrefixBits = x.start, x.bits
+	return e
+}
+func sampleParts(x placementShape, e client.RangeEntry, load uint8) []placementShape {
+	x.copies = 1
+	parts := []placementShape{x}
+	if left, right, ok := loadCandidates(load, x, eForShape(e, x)); ok {
+		for _, half := range []client.RangeEntry{left, right} {
+			parts = append(parts, placementShape{x.bucket, half.Start, half.PrefixBits, 1})
+		}
+	}
+	return parts
 }

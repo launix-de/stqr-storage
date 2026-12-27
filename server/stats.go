@@ -58,7 +58,7 @@ func (s *Server) statsSnapshot(ctx context.Context, filter client.StatsFilter, w
 	}
 	s.mu.RUnlock()
 	node, _ := parseID(cfgNode.ID)
-	snap := client.StatsSnapshot{Schema: 1, Node: client.ID(node), BootID: s.boot, Sequence: s.sequence.Add(1), CapturedUnixNS: uint64(time.Now().UnixNano()), WindowNS: uint64(3 * time.Second), MembershipEpoch: 1, Generation: generation, MapRevision: generation, Volumes: make([]client.VolumeStats, 0, len(volumes)), Buckets: []client.BucketStats{}, Ranges: []client.RangeStats{}}
+	snap := client.StatsSnapshot{NetReadBytes: s.netIn.Load(), NetWriteBytes: s.netOut.Load(), Schema: 1, Node: client.ID(node), BootID: s.boot, Sequence: s.sequence.Add(1), CapturedUnixNS: uint64(time.Now().UnixNano()), WindowNS: uint64(3 * time.Second), MembershipEpoch: 1, Generation: generation, MapRevision: generation, Volumes: make([]client.VolumeStats, 0, len(volumes)), Buckets: []client.BucketStats{}, Ranges: []client.RangeStats{}}
 	snap.IO = retired
 	if scopes != nil {
 		snap.NeedRebuild = scopes.needRebuild.Load()
