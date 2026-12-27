@@ -581,12 +581,11 @@ to the running kernel.
   buffers and no additional stripe-content cache. Linux and the mounted filesystem
   retain their usual caching.
 
-The mount acquires the same exclusive opaque-object lease as the NBD exporter,
-including for readonly exports. A second exporter/client is rejected while it is
-held. A routing redirect carries its authorization to the other owner; the
-original lease-owning session is retained. A lost lease/uncertain transport error
-fails I/O rather than silently reacquiring ownership. Unmount the filesystem,
-close device users and remount the export after restoring connectivity.
+Assign a disk to one consumer at a time. In particular, do not export the
+same disk through NBD while it is in use by the kernel block driver. Both
+clients use the same stripe addresses. After an uncertain I/O failure, unmount
+the filesystem, close device users and remount the export after restoring
+connectivity.
 
 Unmount the contents before the export:
 

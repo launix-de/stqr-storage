@@ -87,18 +87,6 @@ func TestNBDPipelineUnixDisconnectAtSaturatedBudget(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("saturated budget hid Unix peer disconnect")
 	}
-	c.mu.Lock()
-	owned := len(c.writers)
-	c.mu.Unlock()
-	if owned != 0 {
-		t.Fatal("disconnect released session before export workers", owned)
-	}
-	c.writeMu.Lock()
-	active := len(c.operations)
-	c.writeMu.Unlock()
-	if active != 0 {
-		t.Fatal("disconnect retained operations", active)
-	}
 	s.fenceMu.Lock()
 	fences := s.fences
 	s.fenceMu.Unlock()

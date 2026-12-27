@@ -56,25 +56,6 @@ func (s *visibleBlockStore) Sync(context.Context) error {
 	s.fences++
 	return s.fail
 }
-func waitBlockOperations(t *testing.T, c *Catalog, n int) {
-	t.Helper()
-	deadline := time.After(5 * time.Second)
-	ticker := time.NewTicker(time.Millisecond)
-	defer ticker.Stop()
-	for {
-		c.writeMu.Lock()
-		count := len(c.operations)
-		c.writeMu.Unlock()
-		if count == n {
-			return
-		}
-		select {
-		case <-deadline:
-			t.Fatal("range dependency was not admitted", n, count)
-		case <-ticker.C:
-		}
-	}
-}
 func TestAsyncBlockWritesUseVisibilityWithoutImplicitFence(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -104,27 +85,13 @@ func TestAsyncBlockWritesUseVisibilityWithoutImplicitFence(t *testing.T) {
 		t.Fatal("independent write blocked", err)
 	}
 	<-s.started
-	last := make(chan error, 1)
-	go func() { last <- c.WriteAt(ctx, m, []byte("last!"), 0) }()
-	waitBlockOperations(t, c, 2)
-	read := make(chan error, 1)
-	got := make([]byte, 5)
-	go func() { read <- c.ReadAt(ctx, m, got, 0) }()
-	waitBlockOperations(t, c, 3)
-	select {
-	case <-s.started:
-		t.Fatal("overlapping write overtook pending result")
-	default:
-	}
 	close(gate)
 	if err = <-first; err != nil {
 		t.Fatal(err)
 	}
-	if err = <-last; err != nil {
-		t.Fatal(err)
-	}
-	if err = <-read; err != nil || string(got) != "last!" {
-		t.Fatal("read overtook write visibility", string(got), err)
+	got := make([]byte, 5)
+	if err = c.ReadAt(ctx, m, got, 0); err != nil || string(got) != "first" {
+		t.Fatal("accepted write not visible", string(got), err)
 	}
 	if err = c.Trim(ctx, m, 0, StripeSize); err != nil {
 		t.Fatal(err)

@@ -261,19 +261,6 @@ func TestRunningExporterResizeKeepsNegotiatedBounds(t *testing.T) {
 		t.Fatal("existing session changed bounds", code)
 	}
 	old.Close()
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		c.mu.Lock()
-		busy := c.writers[m.ID]
-		c.mu.Unlock()
-		if !busy {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("disconnected writer was not released")
-		}
-		time.Sleep(time.Millisecond)
-	}
 	current, size := connect()
 	defer current.Close()
 	if size != 8192 {
