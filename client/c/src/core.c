@@ -1746,6 +1746,28 @@ static int sq_cipher_compare_guard(const stqr_options *public_options,
     raw->compare_size=end-begin;
     return 0;
 }
+/* A same-size range CAS already compares every covered frame. For growth
+ * only the first frame can contain bytes retained from the old value.
+ * Guard that prefix and the old length in the same range PUT. */
+static int sq_range_conditions(const stqr_options *o, const void *wire, size_t wire_n,
+                               size_t at, size_t n, stqr_options *raw, int *cas) {
+    *cas=wire && at<=wire_n && n<=wire_n-at;
+    raw->absent=!wire;
+    raw->has_length=wire && (!*cas || o->has_length);
+    raw->length=wire_n;
+    raw->has_compare=0;raw->compare=NULL;raw->compare_size=0;
+    if(!wire)return 0;
+    if(*cas){
+        size_t first=at/SQ_CIPHER_BLOCK*SQ_PLAIN_BLOCK;
+        size_t span=(n+SQ_CIPHER_BLOCK-1)/SQ_CIPHER_BLOCK*SQ_PLAIN_BLOCK;
+        if(!o->has_compare || (o->compare_offset>=first &&
+           o->compare_offset+o->compare_size<=first+span))return 0;
+        return sq_cipher_compare_guard(o,wire,wire_n,0,0,raw);
+    }
+    size_t kept=wire_n>at?wire_n-at:0;
+    if(kept>SQ_CIPHER_BLOCK)kept=SQ_CIPHER_BLOCK;
+    return sq_cipher_compare_guard(o,wire,wire_n,kept?at:0,kept,raw);
+}
 static int sq_aligned_range_fast(const stqr_options *o,stqr_u64 off,size_t n){
     return o&&n&&o->has_length&&!o->absent&&!o->has_compare&&
            !(off%SQ_PLAIN_BLOCK)&&!(n%SQ_PLAIN_BLOCK)&&
@@ -1913,23 +1935,15 @@ static int encrypted_mutate_sync(stqr_client *c,stqr_object_id id,unsigned kind,
             if(err)goto done;
             at+=block_n+SQ_FRAME_OVERHEAD;
         }
-        size_t old_patch_n=wire&&wire_off<wire_n?wire_n-wire_off:0;
-        if(old_patch_n>patch_n)old_patch_n=patch_n;
+        int cas;
+        err=sq_range_conditions(o,wire,wire_n,wire_off,patch_n,&opt,&cas);
+        if(err)goto done;
         if(kind==0&&!c->crypto_retry_depth){err=sq_append_attempt_record(c,public_request);if(err)goto done;}
         c->crypto_internal=1;
-        if(wire && old_patch_n==patch_n){
-            opt.has_length=o->has_length;opt.length=wire_n;
-            err=sq_cipher_compare_guard(o,wire,wire_n,0,0,&opt);
-            if(err){c->crypto_internal=0;goto done;}
+        if(cas){
             err=stqr_cas(c,id,0,wire_off,(stqr_u8 *)wire+wire_off,
                          patch_n,patch,patch_n,&opt,info);
         }else{
-            opt.has_length=!!wire;opt.length=wire_n;
-            if(wire){
-                size_t guard_at=(wire_n-1)/SQ_CIPHER_BLOCK*SQ_CIPHER_BLOCK;
-                err=sq_cipher_compare_guard(o,wire,wire_n,guard_at,wire_n-guard_at,&opt);
-                if(err){c->crypto_internal=0;goto done;}
-            }
             err=write_payload(c,0x103,id,wire_off,patch,patch_n,&opt,info,NULL);
         }
         c->crypto_internal=0;
@@ -2005,6 +2019,9 @@ int stqr_delete(stqr_client *c, stqr_object_id id, const stqr_options *o) {
 int stqr_cas(stqr_client *c, stqr_object_id id, unsigned scope, stqr_u64 off, const void *expected, size_t en, const void *replacement, size_t rn, const stqr_options *o, stqr_info *info) {
     struct buf b = {0}, r = {0}; int err;
     if (!c || !info || !o || scope > 1 || (en && !expected) || (rn && !replacement) || (scope == 0 && en != rn) || (scope == 1 && off) || rn > ~(stqr_u64)0-off) return -EINVAL;
+    /* CAS carries both spans in one message. The encoder also checks
+     * the final size including options, framing and encryption overhead. */
+    if (en > SQ_WIRE || rn > SQ_WIRE-en) return -E2BIG;
     if(c->encrypted&&!c->crypto_internal){
         void *wire=NULL;size_t wire_n=0,plain_n=0,next_n=0;
         stqr_u8 *plain=NULL,*next=NULL,*next_wire=NULL;size_t next_wire_n=0;
@@ -2061,7 +2078,6 @@ int stqr_cas(stqr_client *c, stqr_object_id id, unsigned scope, stqr_u64 off, co
         }
         err=sq_encrypt_value(&c->crypto,id.bytes,next,next_n,&next_wire,&next_wire_n);
         if(err)goto encrypted_cas_done;
-        if(wire_n>2U*SQ_CHUNK || next_wire_n>2U*SQ_CHUNK){err=-E2BIG;goto encrypted_cas_done;}
         c->crypto_internal=1;
         err=stqr_cas(c,id,1,0,wire,wire_n,next_wire,next_wire_n,o,info);
         c->crypto_internal=0;
@@ -2081,7 +2097,6 @@ encrypted_cas_done:
         if(wire)sq_free(wire);
         return err;
     }
-    if (en > (c->encrypted&&c->crypto_internal?2U*SQ_CHUNK:SQ_CHUNK) || rn > (c->encrypted&&c->crypto_internal?2U*SQ_CHUNK:SQ_CHUNK)) return -EINVAL;
     reference(c, &b, id); number(&b, scope, 1); number(&b, off, 8); err = options(&b, o);
     if (!err) {
         blob(&b, expected, en); blob(&b, replacement, rn);
