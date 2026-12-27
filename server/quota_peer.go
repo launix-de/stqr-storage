@@ -53,6 +53,20 @@ func (s *Server) quotaPeerMessage(m client.Message, actor client.ID) ([]byte, er
 	if m.Opcode == peerQuotaPhysical {
 		return s.quotaPhysicalSnapshot(m.Body, actor)
 	}
+	reply, err := s.quotaPeerAttempt(m, actor)
+	if retry, ok := err.(*exclusiveMutationRetry); ok && m.Opcode == peerQuotaRequest && len(retry.cold) != 0 {
+		// The donor owns its counters. Drop the controller, identity and
+		// ledger locks before sampling, then recheck the epoch, prior grant
+		// and reservations together. Never debit on a stale observation.
+		if err := retry.warm(s.ctx); err != nil {
+			return nil, err
+		}
+		return s.quotaPeerAttempt(m, actor)
+	}
+	return reply, err
+}
+
+func (s *Server) quotaPeerAttempt(m client.Message, actor client.ID) ([]byte, error) {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
 	view := s.currentSystem.Load()

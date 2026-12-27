@@ -335,7 +335,12 @@ func (r *rangeManager) finishDelete(ctx context.Context, bucket volume.ID, id vo
 		}
 		r.mu.Unlock()
 		if wait == nil {
-			return r.server.checkObjectOwner(bucket, id)
+			// The range lock can be taken again between unlock and the
+			// ownership probe. Retry routing only, never the local DELETE.
+			err := r.server.checkObjectOwner(bucket, id)
+			if !errors.As(err, &wait) {
+				return err
+			}
 		}
 		if err := wait.wait(ctx); err != nil {
 			return err

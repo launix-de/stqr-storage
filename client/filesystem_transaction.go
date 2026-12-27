@@ -304,6 +304,7 @@ func (f *Filesystem) helpTransaction(ctx context.Context, id ObjectID, depth int
 		return false, syscall.EAGAIN
 	}
 	marker := fsLock(id)
+	var missing error
 	for round := 0; round < 256; round++ {
 		if err := ctx.Err(); err != nil {
 			return false, err
@@ -311,6 +312,9 @@ func (f *Filesystem) helpTransaction(ctx context.Context, id ObjectID, depth int
 		tx, _, raw, err := f.loadIntent(ctx, id)
 		if err != nil {
 			return false, err
+		}
+		if missing != nil && tx.state != fsTxCommitted {
+			return false, missing
 		}
 		if len(raw) >= 7 && string(raw[:4]) == "STFD" {
 			return raw[6] == fsTxCommitted, nil
@@ -383,6 +387,14 @@ func (f *Filesystem) helpTransaction(ctx context.Context, id ObjectID, depth int
 		decision := uint8(fsTxCommitted)
 		for _, m := range tx.members {
 			current, _, e := f.store.Get(ctx, m.id)
+			if errors.Is(e, ErrNotFound) && fsMemberRetired(m) {
+				// Another helper may have committed and reclaimed this inode
+				// since loadIntent. Only a fresh commit decision proves that
+				// absence is expected. Finish any remaining markers as usual.
+				missing = e
+				decision = fsTxPending
+				break
+			}
 			if e != nil {
 				return false, e
 			}
