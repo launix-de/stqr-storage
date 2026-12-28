@@ -715,20 +715,7 @@ func (ws *wsSession) executeRequest(m client.Message, p principal) {
 			}
 		}()
 	}
-	var body []byte
-	var status int
-	if m.Opcode >= 0x100 && m.Opcode <= 0x108 && ws.socketOutput() != nil {
-		ctx, cancel := context.WithTimeout(ws.ctx, 10*time.Second)
-		_, err := ws.socketOutput().wait(ctx, inlineObjectDownload+objectDownloadHeader, false)
-		cancel()
-		if err != nil {
-			status = 503
-			body = client.ResponseBody(status, nil, "output busy; retry")
-		}
-	}
-	if status == 0 {
-		body, status = ws.server.dispatchAs(m, ws, p)
-	}
+	body, status := ws.server.dispatchAs(m, ws, p)
 	if status == 0 {
 		return
 	}

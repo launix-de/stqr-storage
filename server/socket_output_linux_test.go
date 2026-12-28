@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-func TestSocketOutputKernelBudget(t *testing.T) {
+func TestSocketOutputNonblockingTCP(t *testing.T) {
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -35,11 +35,7 @@ func TestSocketOutputKernelBudget(t *testing.T) {
 	}
 	p := newSocketOutputPort(local)
 	if p == nil {
-		t.Fatal("TCP kernel instrumentation unavailable")
-	}
-	budget, err := p.budget()
-	if err != nil || budget.capacity <= 0 {
-		t.Fatal(budget, err)
+		t.Fatal("TCP nonblocking send unavailable")
 	}
 	// Force a capped send buffer and fill it without allowing the receiver to
 	// drain. Nonblocking sends must stop without borrowing a storage lock.
@@ -63,15 +59,17 @@ func TestSocketOutputKernelBudget(t *testing.T) {
 			t.Fatal("socket did not apply backpressure")
 		}
 	}
-	budget, err = p.budget()
-	if err != nil || budget.queued == 0 {
-		t.Fatal("kernel occupancy not measured", budget, err)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
 	c := &socketOutputConn{Conn: local, port: p}
-	if ok, err := c.wait(ctx, inlineObjectDownload, false); ok || err == nil {
-		t.Fatal("cancelled admission passed", ok, err)
+	if ok, err := c.beginBorrow(ctx); !ok || err != nil {
+		t.Fatal("full socket prevented direct attempt", err)
 	}
-	t.Logf("actual kernel send capacity %d, queued %d", budget.capacity, budget.queued)
+	if n, err := c.Write(data); n != len(data) || err != nil || len(c.pending) == 0 {
+		t.Fatal("missing buffered suffix", n, err, len(c.pending))
+	}
+	cancel()
+	if err := c.finishBorrow(ctx); err != context.Canceled || c.pending != nil || c.borrowed {
+		t.Fatal("cancelled flush retained data", err)
+	}
 }

@@ -148,7 +148,7 @@ func TestMappedDownloadWireAndCancellation(t *testing.T) {
 	p := userPrincipal(t, s)
 	for _, ranged := range []bool{false, true} {
 		ws, c, blocked := mappedSocket(t, s)
-		ws.socketOutput().port = &testSocketOutputPort{conn: blocked.Conn, capacity: 8 << 20, partial: true}
+		ws.socketOutput().port = &testSocketOutputPort{conn: blocked.Conn}
 		op := &objectMutation{bucket: b, object: volume.ObjectID(id)}
 		m := client.Message{Kind: client.Request, Opcode: 0x100, ID: client.NewRequestID()}
 		length := uint64(math.MaxUint64)

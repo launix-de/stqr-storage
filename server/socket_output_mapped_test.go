@@ -2,11 +2,11 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"math"
 	"net"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -14,28 +14,13 @@ import (
 	"github.com/launix-de/stqr-storage/volume"
 )
 
-type testSocketOutputPort struct {
-	conn     net.Conn
-	capacity int64
-	queued   atomic.Int64
-	partial  bool
-	observed chan struct{}
-}
+type testSocketOutputPort struct{ conn net.Conn }
 
-func (p *testSocketOutputPort) budget() (socketOutputBudget, error) {
-	if p.observed != nil {
-		select {
-		case p.observed <- struct{}{}:
-		default:
-		}
-	}
-	return socketOutputBudget{p.capacity, p.queued.Load()}, nil
-}
 func (p *testSocketOutputPort) tryWrite(b []byte) (int, error) {
-	if p.partial {
-		b = b[:min(7, len(b))]
+	if p.conn == nil {
+		return 0, nil
 	}
-	return p.conn.Write(b)
+	return p.conn.Write(b[:min(7, len(b))])
 }
 
 func TestMappedDownloadBackpressureReleasesVolume(t *testing.T) {
@@ -53,7 +38,7 @@ func TestMappedDownloadBackpressureReleasesVolume(t *testing.T) {
 			ws, _, blocked := mappedSocket(t, s)
 			if borrowed {
 				output := ws.conn.UnderlyingConn().(*socketOutputConn)
-				output.port = &testSocketOutputPort{conn: blocked.Conn, capacity: 8 << 20, partial: true}
+				output.port = &testSocketOutputPort{conn: blocked.Conn}
 			}
 			blocked.armed.Store(true)
 			downloadCtx, cancel := context.WithCancel(ctx)
@@ -106,50 +91,61 @@ func TestMappedDownloadBackpressureReleasesVolume(t *testing.T) {
 	}
 }
 
-func TestMappedDownloadAdmissionPrecedesVolumeRead(t *testing.T) {
+// A full socket accepts zero bytes. The writer must capture the reply,
+// release the read pin, and let another writer replace the same key before
+// the socket drains. The receiver must still get the original snapshot.
+func TestMappedDownloadFullSocketPreservesSnapshot(t *testing.T) {
 	s, reader, writer, ctx := subscriptionClients(t)
 	id := client.ObjectID{212}
-	if _, err := writer.Put(ctx, id, []byte("before"), client.PutOptions{Accepted: true}); err != nil {
+	data := bytes.Repeat([]byte("before"), 4096)
+	if _, err := writer.Put(ctx, id, data, client.PutOptions{Accepted: true}); err != nil {
 		t.Fatal(err)
 	}
 	b, err := s.Bucket(volume.ID(reader.BucketID()))
 	if err != nil {
 		t.Fatal(err)
 	}
-	ws, _, blocked := mappedSocket(t, s)
-	p := &testSocketOutputPort{conn: blocked.Conn, capacity: 8 << 20, observed: make(chan struct{}, 1)}
-	p.queued.Store(p.capacity)
-	ws.socketOutput().port = p
+	ws, peer, blocked := mappedSocket(t, s)
+	ws.socketOutput().port = &testSocketOutputPort{}
+	blocked.armed.Store(true)
 	downloadCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	done := make(chan error, 1)
 	principal := userPrincipal(t, s)
+	msg := client.Message{Kind: client.Request, Opcode: 0x100, ID: client.NewRequestID()}
 	go func() {
-		_, _, err := ws.writeMappedObject(downloadCtx, client.Message{}, principal, &objectMutation{bucket: b, object: volume.ObjectID(id)}, 100, nil, client.ID{})
+		_, _, err := ws.writeMappedObject(downloadCtx, msg, principal, &objectMutation{bucket: b, object: volume.ObjectID(id)}, math.MaxUint64, nil, client.ID{})
 		done <- err
 	}()
 	select {
-	case <-p.observed:
-	case <-time.After(time.Second):
-		t.Fatal("admission not reached")
+	case <-blocked.entered:
+	case err := <-done:
+		t.Fatal("download ended before flush", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("writer waited for capacity before attempting output")
 	}
-	mutationCtx, stop := context.WithTimeout(ctx, time.Second)
+	if used, _ := ws.memory.scope.Usage(); used < uint64(len(data)) {
+		t.Fatal("blocked suffix lost its memory reservation", used)
+	}
+	mutationCtx, stop := context.WithTimeout(ctx, 2*time.Second)
 	defer stop()
 	if _, err := writer.Put(mutationCtx, id, []byte("after"), client.PutOptions{Accepted: true}); err != nil {
-		t.Fatal("capacity wait acquired storage", err)
+		t.Fatal("blocked output retained the key", err)
 	}
-	select {
-	case err := <-done:
-		t.Fatal("full kernel queue admitted read", err)
-	default:
+	close(blocked.release)
+	peer.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, raw, err := peer.ReadMessage()
+	if err != nil {
+		t.Fatal(err)
 	}
-	cancel()
-	select {
-	case err := <-done:
-		if err != context.Canceled {
-			t.Fatal(err)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("admission ignored cancellation")
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if used, _ := ws.memory.scope.Usage(); used != 0 {
+		t.Fatal("flushed reply retained memory", used)
+	}
+	reply, err := client.DecodeMessage(raw)
+	if err != nil || reply.ID != msg.ID || !bytes.HasSuffix(reply.Body, data) {
+		t.Fatal("queued snapshot changed", err)
 	}
 }

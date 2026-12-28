@@ -10,6 +10,7 @@ import (
 
 	"github.com/gorilla/websocket"
 	"github.com/launix-de/stqr-storage/client"
+	"github.com/launix-de/stqr-storage/internal/memorybudget"
 	"github.com/launix-de/stqr-storage/internal/stripelock"
 
 	"github.com/launix-de/stqr-storage/volume"
@@ -75,15 +76,19 @@ func (ws *wsSession) writeMappedObject(ctx context.Context, m client.Message, p 
 	if err := ctx.Err(); err != nil {
 		return false, 0, err
 	}
+	// Keep any captured suffix charged through finishBorrow, even if the
+	// peer stops reading after the first bytes of the frame.
+	var credit *memorybudget.Credit
+	defer func() { credit.Release() }()
 	borrow := false
 	if output := ws.socketOutput(); output != nil {
 		var err error
-		borrow, err = output.beginBorrow(ctx, int64(min(length, uint64(inlineObjectDownload)))+objectDownloadHeader)
+		borrow, err = output.beginBorrow(ctx)
 		if err != nil {
 			return false, 0, err
 		}
 		if borrow {
-			// Registered before h.Close so storage guards unwind first.
+			// Registered before pin.Close so storage guards unwind first.
 			defer func() {
 				if err := output.finishBorrow(ctx); err != nil {
 					ws.close()
@@ -118,7 +123,6 @@ func (ws *wsSession) writeMappedObject(ctx context.Context, m client.Message, p 
 	if !ok {
 		return false, 0, nil
 	}
-	defer credit.Release()
 
 	ws.server.ioPriority.users.Add(1)
 	defer ws.server.ioPriority.users.Add(-1)

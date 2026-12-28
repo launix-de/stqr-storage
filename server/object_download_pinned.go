@@ -72,7 +72,7 @@ func (ws *wsSession) sendPinnedChunk(ctx context.Context, read *bucketReadPin, o
 		borrow := false
 		if output != nil && read.mapped != nil {
 			var err error
-			borrow, err = output.beginBorrow(ctx, int64(count)+objectDownloadHeader)
+			borrow, err = output.beginBorrow(ctx)
 			if err != nil {
 				return borrowedWriteResult{err: err}
 			}
