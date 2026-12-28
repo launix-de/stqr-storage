@@ -1725,7 +1725,7 @@ static int unlinked_child(struct ks_fs *f, const struct ks_snapshot *parent)
 }
 
 int ks_write(struct ks_fs *f, stqr_object_id id, u64 *position, const void *const *buffers, size_t count,
-	     bool append)
+	     struct ks_append_result *append)
 {
 	const void *data = buffers[0];
 	unsigned delay = 0;
@@ -1774,7 +1774,7 @@ int ks_write(struct ks_fs *f, stqr_object_id id, u64 *position, const void *cons
 				err = blob_bytes(f, &next, small, max(end, next.size));
 			}
 		} else {
-			err = prepare_mutable_write(f, &old, &next, off, buffers, count, delay != 0, append);
+			err = prepare_mutable_write(f, &old, &next, off, buffers, count, delay != 0, append != NULL);
 		}
 
 		next.mtime = next.ctime = ktime_get_real_ns();
@@ -1782,6 +1782,16 @@ int ks_write(struct ks_fs *f, stqr_object_id id, u64 *position, const void *cons
 		phase = ktime_get_ns();
 		if (!err)
 			err = node_cas(f, &old, &next);
+		if (!err && append && !f->lower && off >= PAGE_SIZE && old.info.proof.cursor &&
+		    nullid(old.node.guard)) {
+			struct buf image = {0};
+			encode_node(&image, &next);
+			if (!image.err && !sq_hash(256, image.p, image.n, append->after)) {
+				append->before.subscription = old.info.proof.subscription;
+				append->before.cursor = old.info.proof.cursor;
+			}
+			drop(&image);
+		}
 		atomic64_add(ktime_get_ns() - phase, &f->write_publish_ns);
 		/* A concurrent writer may replace an index while retiring the old
 		 * snapshot. Retry EUCLEAN only when the inode head really changed. */
