@@ -76,7 +76,8 @@ type rangeTxn struct {
 	ramChanges                                                    handoffChanges
 	deleting                                                      sync.WaitGroup
 	copying                                                       *keyCut
-	priority                                                      map[volume.ObjectID]struct{}
+	priority                                                      map[volume.ObjectID]uint64
+	pendingKeys                                                   []volume.ObjectID
 	changed                                                       chan struct{}
 	published                                                     atomic.Pointer[keyCut]
 	pending                                                       *keyCut
@@ -107,6 +108,7 @@ type rangeTxn struct {
 	remaining                                                     uint64
 }
 type rangeManager struct {
+	nextTicket       uint64 // under mu
 	readCopies       sync.Map
 	publishing       sync.Map // writes admitted before the range reservation
 	scopeHeads       sync.Map // group -> immutable *scopeDecision

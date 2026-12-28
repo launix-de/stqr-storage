@@ -128,7 +128,7 @@ struct stqr_socket {
 	void (*previous_state_change)(struct sock *);
 	void (*previous_error_report)(struct sock *);
 };
-/* A partial frame has no further TCP edge when the peer stalls. Wake only the
+/* An unanswered request or partial frame may have no further TCP edge. Wake only the
  * existing receive work, never read/socket-fail in timer context. The parser
  * checks its inactivity clock and classifies the actual owner normally. */
 static void sq_receive_timer(struct timer_list *timer)

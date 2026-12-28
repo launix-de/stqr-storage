@@ -181,10 +181,10 @@ func (r *rangeManager) continueDrain() <-chan time.Time {
 	if !s.drainPending() {
 		return nil
 	}
-	if s.cleanupIdle() {
-		if err := r.finishEmptyDrains(); err == nil {
-			_ = r.finishNodeDrain(s.ctx)
-		}
+	// The drain checks its own placement and active transfers. An unrelated
+	// stream of requests must not keep an empty disk draining forever.
+	if err := r.finishEmptyDrains(); err == nil {
+		_ = r.finishNodeDrain(s.ctx)
 	}
 	if s.drainPending() {
 		return time.After(time.Second)
