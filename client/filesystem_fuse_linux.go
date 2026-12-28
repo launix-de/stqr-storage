@@ -386,13 +386,46 @@ func (n *FSNode) ioState() *fsInodeNumbers {
 	n.ioOnce.Do(func() { n.localIO = &fsInodeNumbers{buffer: NewFileWriteBuffer(n.filesystem.WriteAt)} })
 	return n.localIO
 }
-func (n *FSNode) pendingInfo(info FSInfo) FSInfo {
-	if end, stamp, ok := n.ioState().buffer.Pending(info.ID); ok {
+
+// The inode read lock excludes new buffered writes. Readers and pressure on
+// other files can still publish existing bytes, so sample them before Stat.
+func (n *FSNode) statWithPending(ctx context.Context, id ObjectID) (FSInfo, error) {
+	end, stamp, pending := n.ioState().buffer.Pending(id)
+	info, err := n.filesystem.Stat(ctx, id)
+	if pending && err == nil {
 		info.Size = max(info.Size, end)
 		info.MtimeNS, info.CtimeNS = stamp, stamp
 	}
-	return info
+	return info, err
 }
+
+func (n *FSNode) lookupInfo(ctx context.Context, name string) (FSInfo, error) {
+	buffer := n.ioState().buffer
+	before := buffer.published.Load()
+	info, err := n.filesystem.Lookup(ctx, n.id, name)
+	if err != nil || info.Directory {
+		return info, err
+	}
+	end, stamp, pending := buffer.Pending(info.ID)
+	if before != buffer.published.Load() {
+		// The lookup may predate a flush that removed our buffered metadata.
+		// The child is known now, so one ordered snapshot is sufficient.
+		child := n.numbers.acquire(info.ID)
+		child.ioMu.RLock()
+		defer child.ioMu.RUnlock()
+		info, err = n.statWithPending(ctx, info.ID)
+		if err == nil && info.Removed {
+			err = syscall.ENOENT
+		}
+		return info, err
+	}
+	if pending {
+		info.Size = max(info.Size, end)
+		info.MtimeNS, info.CtimeNS = stamp, stamp
+	}
+	return info, nil
+}
+
 func (n *FSNode) publish(ctx context.Context) error {
 	n.ioLock().Lock()
 	defer n.ioLock().Unlock()
@@ -424,21 +457,21 @@ func (n *FSNode) Getattr(ctx context.Context, fh fusefs.FileHandle, out *fuse.At
 	defer release()
 	n.ioLock().RLock()
 	defer n.ioLock().RUnlock()
-	info, err := n.filesystem.Stat(ctx, n.id)
+	info, err := n.statWithPending(ctx, n.id)
 	if err != nil {
 		return fsErrno(err)
 	}
-	fillFSAttr(&out.Attr, n.pendingInfo(info))
+	fillFSAttr(&out.Attr, info)
 	return 0
 }
 func (n *FSNode) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (*fusefs.Inode, syscall.Errno) {
 	n.ioLock().RLock()
 	defer n.ioLock().RUnlock()
-	info, err := n.filesystem.Lookup(ctx, n.id, name)
+	info, err := n.lookupInfo(ctx, name)
 	if err != nil {
 		return nil, fsErrno(err)
 	}
-	return n.child(ctx, n.pendingInfo(info), out), 0
+	return n.child(ctx, info, out), 0
 }
 func (n *FSNode) Readdir(ctx context.Context) (fusefs.DirStream, syscall.Errno) {
 	entries, err := n.filesystem.ReadDir(ctx, n.id)
@@ -502,7 +535,7 @@ func (n *FSNode) Create(ctx context.Context, name string, flags, mode uint32, ou
 	}
 	info, err := n.filesystem.Create(ctx, n.id, name, mode, uid, gid, false)
 	if errors.Is(err, syscall.EEXIST) && flags&syscall.O_EXCL == 0 {
-		info, err = n.filesystem.Lookup(ctx, n.id, name)
+		info, err = n.lookupInfo(ctx, name)
 		if err == nil && info.Directory {
 			return nil, nil, 0, syscall.EISDIR
 		}
@@ -519,7 +552,7 @@ func (n *FSNode) Create(ctx context.Context, name string, flags, mode uint32, ou
 	if err != nil {
 		return nil, nil, 0, fsErrno(err)
 	}
-	child := n.child(ctx, n.pendingInfo(info), out)
+	child := n.child(ctx, info, out)
 	h := &fsOpenFile{sync: flags&(syscall.O_SYNC|syscall.O_DSYNC) != 0, writable: true, append: flags&syscall.O_APPEND != 0, identity: child.Operations().(*FSNode).identity}
 	if err := fsRetainOpen(ctx, n.filesystem, info.ID, h); err != nil {
 		return nil, nil, 0, fsErrno(err)

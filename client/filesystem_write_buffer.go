@@ -6,6 +6,7 @@ import (
 	"io"
 	"math"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -28,12 +29,14 @@ type fileBufferedRange struct {
 // All methods are concurrency safe; adapters serialize Flush plus a dependent
 // operation to prevent a concurrent Write from slipping between them.
 type FileWriteBuffer struct {
-	mu       sync.Mutex
-	write    func(context.Context, ObjectID, []byte, int64) (int, error)
-	pending  map[ObjectID]*fileBufferedRange
-	releases map[ObjectID]map[RequestID]func(context.Context) error
-	busy     map[ObjectID]chan struct{}
-	bytes    int
+	// Detect publication across a path lookup, whose inode is initially unknown.
+	published atomic.Uint64
+	mu        sync.Mutex
+	write     func(context.Context, ObjectID, []byte, int64) (int, error)
+	pending   map[ObjectID]*fileBufferedRange
+	releases  map[ObjectID]map[RequestID]func(context.Context) error
+	busy      map[ObjectID]chan struct{}
+	bytes     int
 }
 
 func NewFileWriteBuffer(write func(context.Context, ObjectID, []byte, int64) (int, error)) *FileWriteBuffer {
@@ -81,6 +84,7 @@ func (b *FileWriteBuffer) flush(ctx context.Context, id ObjectID) error {
 		}
 		b.bytes -= len(r.data)
 		delete(b.pending, id)
+		b.published.Add(1)
 	}
 	for len(b.releases[id]) != 0 {
 		for token, release := range b.releases[id] {
