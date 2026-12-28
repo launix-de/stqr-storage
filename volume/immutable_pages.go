@@ -95,83 +95,47 @@ func pageNode(off uint64, page []byte, flag byte, owner *retainedPage, left, rig
 	owner.retain()
 	return p, nil
 }
-func pageRotate(p *immutablePages, left bool, pool *memorybudget.Pool) (*immutablePages, error) {
-	var child, side, top *immutablePages
-	var err error
-	if left {
-		child = p.left
-		side, err = pageNode(p.off, p.page, p.flag, p.owner, child.right, p.right, pool)
-		if err == nil {
-			top, err = pageNode(child.off, child.page, child.flag, child.owner, child.left, side, pool)
-		}
-	} else {
-		child = p.right
-		side, err = pageNode(p.off, p.page, p.flag, p.owner, p.left, child.left, pool)
-		if err == nil {
-			top, err = pageNode(child.off, child.page, child.flag, child.owner, side, child.right, pool)
-		}
-	}
-	pageRelease(side)
-	pageRelease(p)
-	return top, err
-}
-func pageSetOwned(root *immutablePages, off uint64, page []byte, flag byte, owner *retainedPage, pool *memorybudget.Pool) (*immutablePages, error) {
-	if root == nil {
-		return pageNode(off, page, flag, owner, nil, nil, pool)
-	}
-	if off == root.off {
-		return pageNode(off, page, flag, owner, root.left, root.right, pool)
-	}
-	var child, next *immutablePages
-	var err error
-	if off < root.off {
-		child, err = pageSetOwned(root.left, off, page, flag, owner, pool)
-		if err != nil {
-			return nil, err
-		}
-		next, err = pageNode(root.off, root.page, root.flag, root.owner, child, root.right, pool)
-	} else {
-		child, err = pageSetOwned(root.right, off, page, flag, owner, pool)
-		if err != nil {
-			return nil, err
-		}
-		next, err = pageNode(root.off, root.page, root.flag, root.owner, root.left, child, pool)
-	}
-	pageRelease(child)
-	if err != nil {
-		return nil, err
-	}
-	if off < root.off && next.left.priority < next.priority {
-		return pageRotate(next, true, pool)
-	}
-	if off > root.off && next.right.priority < next.priority {
-		return pageRotate(next, false, pool)
-	}
-	return next, nil
-}
 
-// setDirectPage updates an exclusively held working root. A published
+// updatePage updates an exclusively held working root. A published
 // subtree has a separate retained reference: copy its path before changing
 // any links. On success the new root is private, so rotations can transfer
 // ownership of links without changing reference counts. On failure no link
-// has changed. Only used for direct markers, which own no payload or credit
-// beyond the tree node itself.
-func setDirectPage(link **immutablePages, off uint64, pool *memorybudget.Pool) error {
+// has changed.
+func updatePage(link **immutablePages, off uint64, page []byte, flag byte, owner *retainedPage, pool *memorybudget.Pool) error {
 	p := *link
-	if p == nil || p.refs.Load() != 1 || p.off == off {
-		next, err := pageSetOwned(p, off, nil, dirtyDirect, nil, pool)
+	if p == nil {
+		node, err := pageNode(off, page, flag, owner, nil, nil, pool)
+		if err == nil {
+			*link = node
+		}
+		return err
+	}
+	if p.refs.Load() != 1 {
+		// Retaining the children makes this a private root, with shared
+		// descendants. Commit its link only after the whole edit succeeds.
+		next, err := pageNode(p.off, p.page, p.flag, p.owner, p.left, p.right, pool)
 		if err != nil {
+			return err
+		}
+		if err = updatePage(&next, off, page, flag, owner, pool); err != nil {
+			pageRelease(next)
 			return err
 		}
 		*link = next
 		pageRelease(p)
 		return nil
 	}
+	if p.off == off {
+		owner.retain()
+		p.owner.release()
+		p.page, p.flag, p.owner = page, flag, owner
+		return nil
+	}
 	side := &p.left
 	if off > p.off {
 		side = &p.right
 	}
-	if err := setDirectPage(side, off, pool); err != nil {
+	if err := updatePage(side, off, page, flag, owner, pool); err != nil {
 		return err
 	}
 	child := *side
@@ -186,11 +150,11 @@ func setDirectPage(link **immutablePages, off uint64, pool *memorybudget.Pool) e
 	return nil
 }
 
-func pageSetBudget(root *immutablePages, off uint64, page []byte, flag byte, shared *retainedPage, pool *memorybudget.Pool) (*immutablePages, error) {
+func updateWorkingPage(root **immutablePages, off uint64, page []byte, flag byte, shared *retainedPage, pool *memorybudget.Pool) error {
 	owner := shared
 	created := false
 	if page != nil && owner == nil {
-		prior := pageLookupNode(root, off)
+		prior := pageLookupNode(*root, off)
 		if prior != nil && len(prior.page) == len(page) && len(page) > 0 && &prior.page[0] == &page[0] {
 			owner = prior.owner
 		} else {
@@ -199,21 +163,17 @@ func pageSetBudget(root *immutablePages, off uint64, page []byte, flag byte, sha
 			if pool != nil {
 				credit, ok := reserveRetained(pool, uint64(len(page)))
 				if !ok {
-					return nil, ErrWritebackPressure
+					return ErrWritebackPressure
 				}
 				owner.credit = credit
 			}
 		}
 	}
-	next, err := pageSetOwned(root, off, page, flag, owner, pool)
+	err := updatePage(root, off, page, flag, owner, pool)
 	if created && owner.refs.Load() == 0 && owner.credit != nil {
 		owner.credit.Release()
 	}
-	return next, err
-}
-func pageSet(root *immutablePages, off uint64, page []byte, flag byte) *immutablePages {
-	next, _ := pageSetBudget(root, off, page, flag, nil, nil)
-	return next
+	return err
 }
 func pageMerge(a, b *immutablePages, pool *memorybudget.Pool) (*immutablePages, error) {
 	if a == nil {

@@ -439,13 +439,20 @@ func (b *Bucket) Stat(ctx context.Context, p principal, id volume.ObjectID) (vol
 func mutationComparesContent(opcode uint16, opt volume.Options) bool {
 	return opcode == 0x0108 || opt.Compare != nil
 }
+
+// Retain the immutable inline slice across rewinds for the duration of a call.
+type inlineMutationReader struct {
+	*bytes.Reader
+	data []byte
+}
+
 func (b *Bucket) mutateUnmetered(ctx context.Context, p principal, id volume.ObjectID, opcode uint16, offset, length uint64, src io.Reader, expected []byte, opt volume.Options) (volume.Result, error) {
 	// This is a cooperative local-work budget, never a timer-driven unlock in
 	// the middle of an atomic storage transaction. Caller IO was staged first.
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	if buffer, ok := src.(*bytes.Buffer); ok {
-		src = bytes.NewReader(buffer.Bytes())
+		src = inlineMutationReader{bytes.NewReader(buffer.Bytes()), buffer.Bytes()}
 	}
 	var rewind func() error
 	if seeker, ok := src.(io.ReadSeeker); ok {
@@ -1216,7 +1223,13 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 
 	closeMutationHandle := func() { h.Close() }
 	defer closeMutationHandle()
-	if src != nil {
+	if inline, ok := src.(inlineMutationReader); ok && (opcode == 0x103 || opcode == 0x108 && !opt.WholeObject) && length <= volume.BlockSize && uint64(len(inline.data)) == length && inline.Len() == len(inline.data) {
+		if e := ctx.Err(); e != nil {
+			return volume.Result{}, e
+		}
+		// Give each attempt its own cursor. The frame stays pinned until return.
+		src = bytes.NewBuffer(inline.data)
+	} else if src != nil {
 		if seeker, ok := src.(io.ReadSeeker); ok {
 			src = bucketContextReadSeeker{bucketContextReader{ctx: ctx, r: src}, seeker}
 		} else {
@@ -1303,7 +1316,7 @@ func (b *Bucket) PutReader(ctx context.Context, p principal, id volume.ObjectID,
 	return r.Info, err
 }
 func (b *Bucket) PutRange(ctx context.Context, p principal, id volume.ObjectID, offset uint64, data []byte, opt volume.Options) (volume.Info, error) {
-	r, err := b.mutate(ctx, p, id, 0x0103, offset, uint64(len(data)), bytes.NewReader(data), nil, opt)
+	r, err := b.mutate(ctx, p, id, 0x0103, offset, uint64(len(data)), bytes.NewBuffer(data), nil, opt)
 	return r.Info, err
 }
 func (b *Bucket) Append(ctx context.Context, p principal, id volume.ObjectID, data []byte, opt volume.Options) (volume.Result, error) {
@@ -1313,7 +1326,7 @@ func (b *Bucket) AppendReader(ctx context.Context, p principal, id volume.Object
 	return b.mutate(ctx, p, id, 0x0104, 0, length, src, nil, opt)
 }
 func (b *Bucket) CAS(ctx context.Context, p principal, id volume.ObjectID, offset uint64, expected, replacement []byte, opt volume.Options) (volume.Info, error) {
-	r, err := b.mutate(ctx, p, id, 0x0108, offset, uint64(len(replacement)), bytes.NewReader(replacement), expected, opt)
+	r, err := b.mutate(ctx, p, id, 0x0108, offset, uint64(len(replacement)), bytes.NewBuffer(replacement), expected, opt)
 	return r.Info, err
 }
 func (b *Bucket) Trunc(ctx context.Context, p principal, id volume.ObjectID, length uint64, opt volume.Options) (volume.Info, error) {

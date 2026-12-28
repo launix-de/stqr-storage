@@ -125,13 +125,11 @@ func (s *dirtyStore) setMemoryBudget(pool *memorybudget.Pool) error {
 	}
 	var root *immutablePages
 	for off, flag := range s.flags {
-		next, err := pageSetBudget(root, off, s.pages[off], flag, nil, pool)
+		err := updateWorkingPage(&root, off, s.pages[off], flag, nil, pool)
 		if err != nil {
 			pageRelease(root)
 			return err
 		}
-		pageRelease(root)
-		root = next
 	}
 	for base := range s.direct {
 		if err := s.reserveBlock(base, pool); err != nil {

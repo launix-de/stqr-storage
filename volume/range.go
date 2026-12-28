@@ -61,13 +61,10 @@ func (t *transaction) patchRaw(s *dataSpan, offset, length uint64, src io.Reader
 	if !s.validPayload(t.v.limit) || offset > s.Length || length > s.Length-offset {
 		return ErrCorrupt
 	}
-	buf := make([]byte, min(length, uint64(BlockSize)))
+
 	for length > 0 {
-		n := min(length, uint64(len(buf)))
-		if _, err := io.ReadFull(src, buf[:n]); err != nil {
-			return err
-		}
-		if err := t.patch(s.Location+s.Skip+offset, buf[:n]); err != nil {
+		n := min(length, uint64(BlockSize))
+		if err := t.patchFrom(s.Location+s.Skip+offset, n, src); err != nil {
 			return err
 		}
 		offset += n
