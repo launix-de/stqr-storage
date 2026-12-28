@@ -7,6 +7,7 @@ import (
 	"errors"
 	"github.com/launix-de/stqr-storage/internal/memorybudget"
 	"github.com/launix-de/stqr-storage/internal/stripelock"
+	"io"
 	"maps"
 	"slices"
 	"sort"
@@ -583,19 +584,22 @@ func (t *transaction) writeBytes(off uint64, b []byte) error {
 	return t.spillPages()
 }
 func (t *transaction) patch(off uint64, b []byte) error {
-	for page := off / PageSize * PageSize; page < off+uint64(len(b)); page += PageSize {
+	return t.patchFrom(off, uint64(len(b)), bytes.NewReader(b))
+}
+func (t *transaction) patchFrom(off, length uint64, src io.Reader) error {
+	for page := off / PageSize * PageSize; page < off+length; page += PageSize {
 		if err := t.guardPage(page); err != nil {
 			return err
 		}
 	}
-	for len(b) > 0 {
+	for length > 0 {
 		page := off / PageSize * PageSize
 		p := t.pages[page]
 		if p == nil {
 			var e error
 			// Full replacement needs a private image but no bytes from the
 			// previous page. Partial writes still preserve packed neighbours.
-			if off == page && len(b) >= PageSize && page < t.v.limit && PageSize <= t.v.limit-page {
+			if off == page && length >= PageSize && page < t.v.limit && PageSize <= t.v.limit-page {
 				e = t.reservePage(page)
 				if e == nil {
 					p = make([]byte, PageSize)
@@ -609,10 +613,12 @@ func (t *transaction) patch(off uint64, b []byte) error {
 			t.pages[page] = p
 		}
 		at := int(off - page)
-		n := min(len(b), PageSize-at)
-		copy(p[at:], b[:n])
-		off += uint64(n)
-		b = b[n:]
+		n := min(length, uint64(PageSize-at))
+		if _, err := io.ReadFull(src, p[at:at+int(n)]); err != nil {
+			return err
+		}
+		off += n
+		length -= n
 	}
 	return t.spillPages()
 }

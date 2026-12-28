@@ -195,16 +195,7 @@ func (s *dirtyStore) putShared(off uint64, p []byte, flag byte, owner *retainedP
 	if p != nil && !had && s.held >= s.limit {
 		return ErrBusy
 	}
-	if flag == dirtyDirect && prior == 0 {
-		if err := setDirectPage(&s.root, off, s.pool); err != nil {
-			return err
-		}
-		s.count++
-		s.pages[off], s.flags[off] = nil, flag
-		return nil
-	}
-	next, err := pageSetBudget(s.root, off, p, flag, owner, s.pool)
-	if err != nil {
+	if err := updateWorkingPage(&s.root, off, p, flag, owner, s.pool); err != nil {
 		return err
 	}
 	if prior == 0 {
@@ -215,9 +206,6 @@ func (s *dirtyStore) putShared(off uint64, p []byte, flag byte, owner *retainedP
 	} else if p == nil && had {
 		s.held--
 	}
-	old := s.root
-	s.root = next
-	pageRelease(old)
 	s.pages[off], s.flags[off] = p, flag
 	return nil
 }
