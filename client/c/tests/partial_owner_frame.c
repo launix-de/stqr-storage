@@ -306,6 +306,47 @@ static void multiple_failed_owners(void) {
     stqr_close(c);close(a[1]);close(b[1]);close(z[1]);close(anew[1]);close(znew[1]);drop(&fa);drop(&fb);drop(&fz);
     puts("PARTIAL_MULTI_OWNER_PASS two_failures healthy_peer first_ticket_retained replacement_wakes_next bulk_reset");
 }
+/* A silent socket has no partial frame and no second readable edge.
+ * An event-driven mount must still wake, preserving a submitted CAS as
+ * uncertain. More submissions cannot move the first reply's deadline. */
+static void silent_owner(void) {
+    int a[2], b[2]; unsigned wakes=0;
+    struct result read={0},write={0},peer={0};
+    stqr_client *c=one_owner(a);
+    struct sq_channel *ca=c->active,*cb=sq_alloc(sizeof(*cb));assert(cb);
+    assert(!socketpair(AF_UNIX,SOCK_STREAM,0,b));
+    cb->socket=sq_alloc(sizeof(*cb->socket));assert(cb->socket);cb->socket->fd=b[0];
+    ca->next=cb;c->channel_count=2;
+    c->bucket.bytes[0]=7;ca->node.bytes[0]=1;cb->node.bytes[0]=2;
+    ca->capabilities=STQR_CAP_RESTART_RECONCILIATION;
+    ca->cluster.bytes[0]=7;ca->process_boot.bytes[0]=8;ca->write_epoch.bytes[0]=9;
+    load_channel(c,ca);
+    c->timeout=20;manual_clock=1000;
+    stqr_set_readable_handler(c,notified,&wakes);
+    assert(!stqr_get_async(c,(stqr_object_id){{1}},completed,&read));
+    request_id(a[1],0x100);
+    assert(deadline==1020);
+    manual_clock=1010;
+    stqr_options opt={0};assert(!stqr_request_id(&opt.request_id));
+    assert(!stqr_cas_async(c,(stqr_object_id){{2}},1,0,"old",3,"new",3,&opt,completed,&write));
+    request_id(a[1],0x108);
+    assert(deadline==1020);
+    stqr_request_owner owner;assert(!stqr_current_owner(c,&owner));
+    save_channel(c);load_channel(c,cb);
+    assert(!stqr_get_async(c,(stqr_object_id){{3}},completed,&peer));
+    struct buf reply=response(request_id(b[1],0x100),"ready",0x100);
+    save_channel(c);load_channel(c,ca);
+    assert(!stqr_poll(c,0));
+    manual_clock=1020;
+    send_all(b[1],reply.p,reply.n);
+    assert(stqr_poll(c,0)==-ETIMEDOUT);
+    assert(c->failed_owner.owner==owner.owner);
+    assert(read.called && read.error==-ETIMEDOUT);
+    assert(write.called && write.error==-EINPROGRESS && c->unknown_count==1);
+    assert(peer.called && !peer.error && peer.length==5 && !memcmp(peer.payload,"ready",5));
+    assert(!stqr_async_pending(c) && !deadline);
+    drop(&reply);stqr_close(c);close(a[1]);close(b[1]);manual_clock=0;
+}
 static void inactivity_and_reuse(void) {
     int fds[2];stqr_client *c=one_owner(fds);struct buf out={0};c->timeout=20;manual_clock=1000;
     stqr_u8 first=0x82;send_all(fds[1],&first,1);assert(frame_recv(c,&out,1)==1&&deadline==1020);
@@ -329,6 +370,6 @@ int main(int argc,char **argv)
     int require_fair=argc==2&&!strcmp(argv[1],"--require-fair"); assert(argc==1||require_fair);
     int fair=one_case(0);
     if(require_fair&&!fair){fputs("FAIL: ready owner B was blocked behind owner A partial frame\n",stderr);return 1;}
-    (void)one_case(1);assert(one_case(2));assert(one_case(3));partial_boundaries();fragments_and_controls();rejected_frames();failed_owner_ready_peer();failed_owner_buffered_backlog();multiple_failed_owners();inactivity_and_reuse();
+    (void)one_case(1);assert(one_case(2));assert(one_case(3));partial_boundaries();fragments_and_controls();rejected_frames();failed_owner_ready_peer();failed_owner_buffered_backlog();multiple_failed_owners();inactivity_and_reuse();silent_owner();
     puts("PARTIAL_OWNER_FRAME_PASS: owner progress, payloads and EOF callbacks exactly once"); return 0;
 }

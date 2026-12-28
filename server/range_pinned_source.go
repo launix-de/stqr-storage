@@ -13,10 +13,18 @@ func (s *Server) walkRangePin(ctx context.Context, v *volume.Volume, pin *volume
 	if pin == nil {
 		return nil
 	}
-	buffer := make([]byte, min(pin.Info().Length, 128<<10))
-	for _, extent := range pin.Extents() {
+	buffer := make([]byte, min(pin.Info().Length, 1<<20))
+	extents := pin.Extents()
+	for len(extents) > 0 {
+		extent := extents[0]
+		extents = extents[1:]
 		if extent.Zero {
 			continue
+		}
+		// A physical allocation boundary is not a logical hole.
+		for len(extents) > 0 && !extents[0].Zero && extent.Offset+extent.Length == extents[0].Offset {
+			extent.Length += extents[0].Length
+			extents = extents[1:]
 		}
 		for offset, left := extent.Offset, extent.Length; left > 0; {
 			if err := ctx.Err(); err != nil {
@@ -24,17 +32,22 @@ func (s *Server) walkRangePin(ctx context.Context, v *volume.Volume, pin *volume
 			}
 			length := min(left, uint64(len(buffer)))
 			data := buffer[:length]
-			end, err := s.beginTransferIO(ctx, v)
-			if err != nil {
-				return err
-			}
-			n, err := pin.ReadAt(data, int64(offset))
-			end()
-			if err != nil && err != io.EOF {
-				return err
-			}
-			if uint64(n) != length {
-				return io.ErrUnexpectedEOF
+			// Batch the network message but yield local admission every 128 KiB.
+			for pos := uint64(0); pos < length; {
+				end, err := s.beginTransferIO(ctx, v)
+				if err != nil {
+					return err
+				}
+				part := data[pos:min(pos+128<<10, length)]
+				n, err := pin.ReadAt(part, int64(offset+pos))
+				end()
+				if err != nil && err != io.EOF {
+					return err
+				}
+				if n != len(part) {
+					return io.ErrUnexpectedEOF
+				}
+				pos += uint64(n)
 			}
 			if err := yield(offset, data); err != nil {
 				return err

@@ -114,6 +114,7 @@ func TestLiveHandoffSplitsOwnershipInsideOneRange(t *testing.T) {
 		}
 	}
 	check(source.node, early)
+	check(target.node, volume.ObjectID{3}) // urgent release did not copy the full page
 	check(source.node, volume.ObjectID{132})
 	check(target.node, late)
 	for _, r := range []*rangeManager{source.node.scopes, target.node.scopes} {
@@ -496,4 +497,36 @@ func TestLiveHandoffSplitCOWCredits(t *testing.T) {
 		}
 	}
 	t.Fatal("missing common release")
+}
+
+func TestHandoffPriorityFIFO(t *testing.T) {
+	r := &rangeManager{}
+	a, b := &rangeTxn{}, &rangeTxn{}
+	ms := []handoffMember{{rangeTxn: a}, {rangeTxn: b}}
+	key := func(n int) volume.ObjectID { return volume.ObjectID{1, byte(n >> 8), byte(n)} }
+	for i := 0; i < 300; i++ {
+		tx := ms[(i+1)%2].rangeTxn
+		r.prioritize(tx, key(i))
+		r.prioritize(tx, key(i))
+	}
+	r.prioritize(a, key(0))
+	cut := &keyCut{}
+	for i := 0; i < 256; i += 4 {
+		got := takePriority(ms, cut)
+		if len(got) != 4 {
+			t.Fatal(i, got)
+		}
+		for j, k := range got {
+			if k != key(i+j) {
+				t.Fatal("out of order", i, j, k)
+			}
+		}
+	}
+	if len(takePriority(ms, cut)) != 0 || len(cut.Ahead) != 256 {
+		t.Fatal("exceeded wire limit")
+	}
+	cut = &keyCut{Through: key(255)}
+	if got := takePriority(ms, cut); len(got) != 4 || got[0] != key(256) {
+		t.Fatal("lost waiting key", got)
+	}
 }
