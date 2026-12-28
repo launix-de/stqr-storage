@@ -181,7 +181,7 @@ func TestNetworkbootNBDWithQEMU(t *testing.T) {
 			if err != nil {
 				t.Fatalf("parallel named QEMU export: %v %s", err, out)
 			}
-			// DISC closes the connection only after flushing and releasing the writer.
+			// DISC closes the connection without requesting another Sync.
 			for _, v := range []any{uint32(0x25609513), uint16(0), uint16(2), uint64(0), uint64(0), uint32(0)} {
 				if err = wire.Write(hold, wire.BigEndian, v); err != nil {
 					t.Fatal(err)
@@ -234,7 +234,7 @@ func TestNetworkbootNBDWithQEMU(t *testing.T) {
 	accepted := state != nil && state.sequence > 0
 	s.durability.mu.Unlock()
 	if !accepted {
-		t.Fatal("exclusive NBD path did not use accepted writes")
+		t.Fatal("NBD path did not use accepted writes")
 	}
 
 	artifacts := filepath.Join(dir, "artifacts")

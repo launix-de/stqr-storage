@@ -15,7 +15,7 @@ implemented filesystem operations, current limits and isolated QEMU tests.
 
 `-o bd` exports an existing named block-device bucket as real Linux block nodes;
 `-o bd,device=NAME` selects one device and exposes it as `bd`. It shares the NBD
-stripe format and exclusive object lease, without running an NBD process. See the
+stripe format and runs without an NBD process. See the
 [block-device and fstab instructions](../../docs/kstqr.md#native-block-device-buckets--o-bd).
 
 Filesystem payload and index pages use the same stable addresses and recoverable
