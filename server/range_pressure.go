@@ -19,12 +19,14 @@ type rangePressure struct {
 }
 
 func (r *rangeManager) requestSpace(bucket volume.ID, object volume.ObjectID, needed uint64, failed ...volume.ID) bool {
-	image := r.server.placement.Load()
-	if image == nil {
+	// A released key can fill NEW before the generation is promoted.
+	// Follow the same per-key owner as the write, including temporary redirects.
+	patch, ok := r.server.objectPatch(bucket, object)
+	if !ok {
 		return false
 	}
-	row, ok := image.lookup(client.ID(bucket), client.ObjectID(object))
-	if !ok || len(row.Locations) == 0 || row.Runtime != (client.ID{}) || row.Locations[0].Node != r.node {
+	row := patch.Entries[0]
+	if len(row.Locations) == 0 || row.Runtime != (client.ID{}) || row.Locations[0].Node != r.node {
 		return false
 	}
 	disk := volume.ID(row.Locations[0].Volume)
