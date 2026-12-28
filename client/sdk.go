@@ -586,6 +586,10 @@ func (c *Client) do(ctx context.Context, opcode uint16, body []byte, id RequestI
 			return wireReply{}, ErrClosed
 		case <-timer.C:
 		}
+		// A retry after transport loss or a busy owner starts at the cached
+		// route again. Only consecutive redirects form a routing chain.
+		// Keep the original request ID even if NEW lost its reply.
+		redirects, temporary = 0, 0
 		backoff = min(3*time.Second, backoff*2)
 	}
 }

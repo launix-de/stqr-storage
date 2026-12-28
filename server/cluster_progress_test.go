@@ -164,8 +164,9 @@ func TestRangeCleanupReleasesPriorityBetweenPages(t *testing.T) {
 		t.Fatal(err)
 	}
 	flushes := v.IOStats().SyncOps
-	s.ioPriority.users.Store(1)
-	defer s.ioPriority.users.Store(0)
+	// Keep actual contention on this disk through the final cleanup page.
+	release := v.BeginForegroundWait()
+	defer release()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	done := make(chan error, 1)
@@ -199,7 +200,6 @@ func TestRangeCleanupReleasesPriorityBetweenPages(t *testing.T) {
 		}
 		time.Sleep(100 * time.Microsecond)
 	}
-	s.ioPriority.users.Store(0)
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}

@@ -109,15 +109,17 @@ func TestRangeExecutionSharesWorkerWithForegroundHelper(t *testing.T) {
 }
 
 func TestRebuildYieldsWithoutStarvingUnderForegroundLoad(t *testing.T) {
-	s := &Server{}
-	s.ioPriority.users.Store(1)
+	s := testServer(t)
+	v := addReplicaDataVolume(t, s, "pressure", "hdd", 8<<20)
+	release := v.BeginForegroundWait()
+	defer release()
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	if err := s.waitForUserIO(ctx); err != nil {
+	if err := s.waitForUserIO(ctx, v); err != nil {
 		t.Fatal("foreground load starved maintenance", err)
 	}
 	cancel()
-	if err := s.waitForUserIO(ctx); err != context.Canceled {
+	if err := s.waitForUserIO(ctx, v); err != context.Canceled {
 		t.Fatal("cancelled maintenance ignored context", err)
 	}
 }
