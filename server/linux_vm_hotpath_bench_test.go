@@ -5,7 +5,10 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"slices"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
@@ -136,5 +139,73 @@ func BenchmarkNativeRangePayloadSize(b *testing.B) {
 				b.Fatal("range readback", err)
 			}
 		})
+	}
+}
+
+// Exercise the same sixteen keys at every depth through one SDK client.
+// A lane submits the next request only after receiving its previous result.
+func BenchmarkNativeQueueDepth(b *testing.B) {
+	for _, size := range []int{4096, 1 << 20} {
+		for _, op := range []string{"GET", "PUT_RANGE"} {
+			for _, depth := range []int{1, 4, 16} {
+				b.Run(fmt.Sprintf("%s/%d/QD%d", op, size, depth), func(b *testing.B) {
+					ctx := context.Background()
+					c, _ := nativeReadBenchmarkState(b, "range-bench")
+					id := func(i int) client.ObjectID { return client.ObjectID{byte((i%16)*16 + 2)} }
+					opt := client.PutOptions{Accepted: true}
+					data := bytes.Repeat([]byte{92}, size)
+					initial := make([]byte, size)
+					if op == "GET" {
+						initial = data
+					}
+					for i := 0; i < 16; i++ {
+						if _, err := c.Put(ctx, id(i), initial, opt); err != nil {
+							b.Fatal(err)
+						}
+					}
+					if err := c.Sync(ctx); err != nil {
+						b.Fatal(err)
+					}
+					samples := make([]time.Duration, b.N)
+					var wg sync.WaitGroup
+					b.SetBytes(int64(size))
+					b.ReportAllocs()
+					b.ResetTimer()
+					for lane := 0; lane < depth; lane++ {
+						wg.Add(1)
+						go func() {
+							defer wg.Done()
+							for i := lane; i < b.N; i += depth {
+								start := time.Now()
+								if op == "GET" {
+									got, _, err := c.Get(ctx, id(i))
+									if err != nil || len(got) != size {
+										b.Errorf("GET returned %d bytes, err %v", len(got), err)
+										return
+									}
+								} else if _, err := c.PutRange(ctx, id(i), 0, data, opt); err != nil {
+									b.Error(err)
+									return
+								}
+								samples[i] = time.Since(start)
+							}
+						}()
+					}
+					wg.Wait()
+					b.StopTimer()
+					slices.Sort(samples)
+					b.ReportMetric(float64(samples[b.N/2].Nanoseconds()), "p50-ns")
+					b.ReportMetric(float64(samples[b.N*99/100].Nanoseconds()), "p99-ns")
+					if err := c.Sync(ctx); err != nil {
+						b.Fatal(err)
+					}
+					for i := 0; i < min(b.N, 16); i++ {
+						if got, _, err := c.Get(ctx, id(i)); err != nil || !bytes.Equal(got, data) {
+							b.Fatalf("readback %d: %v", i, err)
+						}
+					}
+				})
+			}
+		}
 	}
 }

@@ -163,7 +163,7 @@ func preparePayload(ctx context.Context, src io.Reader, length uint64) (*prepare
 		return nil, ErrRange
 	}
 	if length <= transferChunk {
-		credit, err := reserveSDKMemory(ctx, compatibilityMemory, 2*length+128, true)
+		credit, err := reserveSDKMemory(ctx, compatibilityMemory, length+128, true)
 		if err != nil {
 			return nil, err
 		}
@@ -190,7 +190,7 @@ func (p *preparedPayload) encode(e *Encoder) {
 		e.U8(0)
 	}
 	e.U64(p.length)
-	e.Blob(p.inline)
+	e.V(uint64(len(p.inline)))
 }
 func (p *preparedPayload) uploader() uploadFunc {
 	if p.source == nil {
@@ -205,17 +205,18 @@ func (p *preparedPayload) uploader() uploadFunc {
 			return err
 		}
 		defer scratch.Release()
-		buffer := make([]byte, transferChunk)
+
 		var off uint64
 		for off < p.length {
 			if pending.completed.Load() {
 				return errEarlyReply
 			}
-			n := min(uint64(len(buffer)), p.length-off)
+			n := min(uint64(transferChunk), p.length-off)
+			buffer := make([]byte, n)
 			if _, e := io.ReadFull(contextReader{ctx, p.source}, buffer[:n]); e != nil {
 				return e
 			}
-			frameCredit, err := reserveSDKMemory(ctx, wireMemory, 2*(n+128), true)
+			frameCredit, err := reserveSDKMemory(ctx, wireMemory, n+128, true)
 			if err != nil {
 				return err
 			}
@@ -223,8 +224,8 @@ func (p *preparedPayload) uploader() uploadFunc {
 			e.ID(id)
 			e.U64(p.length)
 			e.U64(off)
-			e.Blob(buffer[:n])
-			if err := t.enqueue(ctx, outboundObject{credit: frameCredit, message: Message{Kind: Continuation, Opcode: pending.opcode, ID: NewRequestID(), Body: e.B}, parent: id, final: off+n == p.length}, true); err != nil {
+			e.V(n)
+			if err := t.enqueue(ctx, outboundObject{credit: frameCredit, payload: buffer, message: Message{Kind: Continuation, Opcode: pending.opcode, ID: NewRequestID(), Body: e.B}, parent: id, final: off+n == p.length}, true); err != nil {
 				select {
 				case <-t.done:
 					return errEarlyReply
@@ -259,10 +260,10 @@ func (c *Client) writePayload(ctx context.Context, opcode uint16, id ObjectID, o
 	}
 	defer p.close()
 	p.encode(&e)
-	if len(e.B) > MaxMessage-20 {
+	if len(e.B)+len(p.inline) > MaxMessage-20 {
 		return AppendResult{}, ErrTooLarge
 	}
-	r, err := c.do(withAccepted(ctx, opt.Accepted), opcode, e.B, opt.RequestID, true, p.uploader())
+	r, err := c.doPayload(withAccepted(ctx, opt.Accepted), opcode, e.B, p.inline, opt.RequestID, true, p.uploader())
 	if err != nil {
 		return AppendResult{}, err
 	}

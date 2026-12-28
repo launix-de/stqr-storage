@@ -2,6 +2,7 @@
 package client
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -97,8 +98,12 @@ func (t *objectTransport) noteConnectionDependency(mark CommitMark) {
 // connection fence and a concurrent submission cannot pass one another between
 // recording outstanding work and enqueueing its frame.
 func (t *objectTransport) enqueueOperation(ctx context.Context, m Message, mutation bool) error {
+	return t.enqueueParts(ctx, m, nil, mutation)
+}
+func (t *objectTransport) enqueueParts(ctx context.Context, m Message, payload []byte, mutation bool) error {
+	out := outboundObject{message: m, payload: payload}
 	if t.capabilities&CapabilityConnectionSync == 0 {
-		return t.enqueue(ctx, outboundObject{message: m}, false)
+		return t.enqueue(ctx, out, m.Kind == Request)
 	}
 	t.submitMu.Lock()
 	defer t.submitMu.Unlock()
@@ -137,7 +142,7 @@ func (t *objectTransport) enqueueOperation(ctx context.Context, m Message, mutat
 	if mutation && t.subscriptionClient != nil {
 		t.subscriptionClient.rememberConnection(t)
 	}
-	if err := t.enqueue(ctx, outboundObject{message: m}, true); err != nil {
+	if err := t.enqueue(ctx, out, true); err != nil {
 		if tracked != nil {
 			t.mu.Lock()
 			if t.connectionWrites[m.ID] == tracked {
@@ -510,7 +515,7 @@ func (c *Client) putAsync(ctx context.Context, op uint16, id ObjectID, off uint6
 	}
 	e.U8(0)
 	e.U64(uint64(len(data)))
-	e.Blob(data)
+	e.V(uint64(len(data)))
 	request := opt.RequestID
 	if request == (ID{}) {
 		request = NewRequestID()
@@ -543,5 +548,5 @@ func (c *Client) putAsync(ctx context.Context, op uint16, id ObjectID, off uint6
 		return err
 	}
 	m.Kind = FireAndForget
-	return t.enqueueOperation(ctx, m, true)
+	return t.enqueueParts(ctx, m, bytes.Clone(data), true)
 }

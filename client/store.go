@@ -200,6 +200,15 @@ func (c *Client) getToChecked(ctx context.Context, id ObjectID, off, length uint
 		if len(data) == 0 {
 			return info, nil
 		}
+		// A buffered GET can transfer ownership of the decoded frame. Its
+		// backing array is never pooled. Limit capacity to the payload.
+		if b, ok := dst.(*objectBuffer); ok && b.Len() == 0 {
+			if len(data) > maxBufferedObject {
+				return info, ErrTooLarge
+			}
+			b.Buffer = *bytes.NewBuffer(data[:len(data):len(data)])
+			return info, nil
+		}
 		n, err := dst.Write(data)
 		if err == nil && n != len(data) {
 			err = io.ErrShortWrite
