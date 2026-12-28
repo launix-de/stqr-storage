@@ -2,6 +2,7 @@
 package client
 
 import (
+	"bytes"
 	"context"
 	"github.com/launix-de/stqr-storage/internal/memorybudget"
 	"io"
@@ -13,8 +14,10 @@ import (
 )
 
 const objectSendQueue = 32
-const maxPendingObjectRequests = 12
-const maxFilesystemPendingRequests = 8
+
+// Cover the per-request reply worker, descriptors and channels separately
+// from payload, wire and receive credits. Control work can always make progress.
+var pendingMemory = memorybudget.New(16 << 20)
 
 type filesystemWaitKey struct{}
 
@@ -64,6 +67,7 @@ type pendingObject struct {
 type outboundObject struct {
 	credit  *sdkCredit
 	message Message
+	payload []byte // immutable through socket write or discard
 	parent  ID
 	final   bool
 }
@@ -86,7 +90,6 @@ type objectTransport struct {
 	capabilities uint64
 	endpoint     string
 
-	capacityChanged    chan struct{}
 	subscriptionClient *Client
 	conn               *websocket.Conn
 	mu                 sync.Mutex
@@ -133,7 +136,7 @@ func (t *objectTransport) fail(e error) {
 			if p.terminalQueued.Load() {
 				continue
 			}
-			t.dropPendingLocked(id)
+			delete(t.pending, id)
 			p.reply <- wireReply{err: e}
 		}
 		t.mu.Unlock()
@@ -149,7 +152,7 @@ func (t *objectTransport) fail(e error) {
 func (t *objectTransport) enqueue(ctx context.Context, out outboundObject, wait bool) (result error) {
 	ctx = t.memoryContext(ctx)
 	if out.credit == nil {
-		credit, err := reserveSDKMemory(ctx, wireMemory, uint64(2*(len(out.message.Body)+64)), wait)
+		credit, err := reserveSDKMemory(ctx, wireMemory, uint64(2*(len(out.message.Body)+64)+len(out.payload)), wait)
 		if err != nil {
 			return err
 		}
@@ -203,9 +206,20 @@ func (t *objectTransport) failure() error {
 	return t.cause
 }
 func (t *objectTransport) roundTrip(ctx context.Context, m Message, mutation bool, upload uploadFunc) (wireReply, error) {
+	return t.roundTripParts(ctx, m, nil, mutation, upload)
+}
+func (t *objectTransport) roundTripParts(ctx context.Context, m Message, payload []byte, mutation bool, upload uploadFunc) (wireReply, error) {
 	ctx = t.memoryContext(ctx)
 	if e := ctx.Err(); e != nil {
 		return wireReply{}, e
+	}
+	if (m.Opcode >= objectGet && m.Opcode <= objectCAS) || m.Opcode == ObjectAccepted {
+		wait, _ := ctx.Value(filesystemWaitKey{}).(bool)
+		credit, err := reserveSDKMemory(ctx, pendingMemory, 4096, wait)
+		if err != nil {
+			return wireReply{}, err
+		}
+		defer credit.Release()
 	}
 	p := &pendingObject{context: ctx, opcode: m.Opcode, reply: make(chan wireReply, 1), upload: upload != nil, messageReady: make(chan struct{}, 1)}
 	deliveryContext, stopDelivery := context.WithCancel(ctx)
@@ -213,30 +227,6 @@ func (t *objectTransport) roundTrip(ctx context.Context, m Message, mutation boo
 	defer stopDelivery()
 	p.sink, _ = ctx.Value(incomingSinkKey{}).(io.Writer)
 	t.mu.Lock()
-	wait, _ := ctx.Value(filesystemWaitKey{}).(bool)
-	limit := maxPendingObjectRequests
-	if wait {
-		limit = maxFilesystemPendingRequests
-	}
-	for len(t.pending) >= limit {
-		if !wait {
-			t.mu.Unlock()
-			return wireReply{}, ErrWouldBlock
-		}
-		if t.capacityChanged == nil {
-			t.capacityChanged = make(chan struct{})
-		}
-		changed := t.capacityChanged
-		t.mu.Unlock()
-		select {
-		case <-changed:
-		case <-ctx.Done():
-			return wireReply{}, ctx.Err()
-		case <-t.done:
-			return wireReply{}, t.failure()
-		}
-		t.mu.Lock()
-	}
 	if err := ctx.Err(); err != nil {
 		t.mu.Unlock()
 		return wireReply{}, err
@@ -263,7 +253,7 @@ func (t *objectTransport) roundTrip(ctx context.Context, m Message, mutation boo
 		}
 		t.mu.Lock()
 		if t.pending[m.ID] == p {
-			t.dropPendingLocked(m.ID)
+			delete(t.pending, m.ID)
 		}
 		t.mu.Unlock()
 		p.streamMu.Lock()
@@ -280,7 +270,7 @@ func (t *objectTransport) roundTrip(ctx context.Context, m Message, mutation boo
 		p.streamMu.Unlock()
 	}
 	defer cleanup()
-	if e := t.enqueueOperation(ctx, m, mutation); e != nil {
+	if e := t.enqueueParts(ctx, m, payload, mutation); e != nil {
 		return wireReply{}, e
 	}
 	if upload != nil {
@@ -305,7 +295,7 @@ func (t *objectTransport) roundTrip(ctx context.Context, m Message, mutation boo
 	case <-ctx.Done():
 		t.mu.Lock()
 		sent := p.sent
-		t.dropPendingLocked(m.ID)
+		delete(t.pending, m.ID)
 		t.mu.Unlock()
 		cancel := Encoder{}
 		cancel.ID(m.ID)
@@ -358,7 +348,7 @@ func (t *objectTransport) writeLoop() {
 				continue
 			}
 			t.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-			err := t.conn.WriteMessage(websocket.BinaryMessage, EncodeMessage(out.message))
+			err := out.writeTo(t.conn)
 			out.credit.Release()
 			if e := err; e != nil {
 				t.fail(e)
@@ -367,10 +357,72 @@ func (t *objectTransport) writeLoop() {
 		}
 	}
 }
+
+// Use only validated lengths as allocation hints. The actual message
+// boundary and the usual response decoder remain authoritative.
+func replyCapacity(prefix []byte) int {
+	m, err := DecodeMessage(prefix)
+	if err != nil {
+		return 0
+	}
+	d := Decoder{B: m.Body}
+	var n uint64
+	switch {
+	case m.Kind == Continuation:
+		d.ID()
+		total, offset := d.U64(), d.U64()
+		n = d.V()
+		if offset > total || n > total-offset {
+			return 0
+		}
+	case m.Kind == Response && (m.Opcode == objectGet || m.Opcode == objectGetRange):
+		status := d.V()
+		if status != 200 && status != 206 {
+			return 0
+		}
+		d.Blob() // response headers
+		info := readObjectInfo(&d)
+		n = info.Length
+		if m.Opcode == objectGetRange {
+			d.U64()
+			n = d.U64()
+			if d.U64() != info.Length {
+				return 0
+			}
+		}
+		if d.U8() != 0 || d.U64() != n || d.V() != n {
+			return 0
+		}
+	default:
+		return 0
+	}
+	if d.Err != nil || n > transferChunk || int(n) <= len(d.B) {
+		return 0
+	}
+	return int(n) - len(d.B)
+}
+
+func readReplyMessage(r io.Reader) (Message, error) {
+	prefix := make([]byte, 128)
+	n, err := io.ReadFull(r, prefix)
+	if err == io.EOF || err == io.ErrUnexpectedEOF {
+		return DecodeMessage(prefix[:n])
+	}
+	if err != nil {
+		return Message{}, err
+	}
+	buf := bytes.NewBuffer(prefix)
+	// Reserve ReadFrom's EOF probe along with the remaining payload.
+	buf.Grow(replyCapacity(prefix) + bytes.MinRead)
+	if _, err := buf.ReadFrom(r); err != nil {
+		return Message{}, err
+	}
+	return DecodeMessage(buf.Bytes())
+}
 func (t *objectTransport) readLoop() {
 	defer t.fail(ErrClosed)
 	for {
-		kind, b, e := t.conn.ReadMessage()
+		kind, reader, e := t.conn.NextReader()
 		if e != nil {
 			t.fail(e)
 			return
@@ -379,7 +431,7 @@ func (t *objectTransport) readLoop() {
 			t.fail(ErrProtocol)
 			return
 		}
-		m, e := DecodeMessage(b)
+		m, e := readReplyMessage(reader)
 		if e != nil {
 			t.fail(e)
 			return
@@ -456,7 +508,7 @@ func (t *objectTransport) queueReply(id ID, m Message) {
 	if budgetContext == nil {
 		budgetContext = context.Background()
 	}
-	credit, budgetErr := reserveSDKMemory(budgetContext, receiveMemory, uint64(len(m.Body)+256), false)
+	credit, budgetErr := reserveSDKMemory(budgetContext, receiveMemory, uint64(cap(m.Body)+256), false)
 	if budgetErr == nil {
 		t.mu.Lock()
 		if t.pending[id] != p {
@@ -488,7 +540,7 @@ func (t *objectTransport) queueReply(id ID, m Message) {
 		p.stopDelivery()
 		t.mu.Lock()
 		if t.pending[id] == p {
-			t.dropPendingLocked(id)
+			delete(t.pending, id)
 			p.reply <- wireReply{err: &incomingTransferError{Cause: ErrWouldBlock}}
 		}
 		t.mu.Unlock()
@@ -560,7 +612,7 @@ func (t *objectTransport) requestReplies(ctx context.Context, id ID, p *pendingO
 				// left this pending request to its delivery worker.
 				t.mu.Lock()
 				if t.pending[id] == p {
-					t.dropPendingLocked(id)
+					delete(t.pending, id)
 					p.reply <- wireReply{err: err}
 				}
 				t.mu.Unlock()
@@ -580,7 +632,7 @@ func (t *objectTransport) completeReply(m Message, credit *sdkCredit) bool {
 	t.mu.Lock()
 	p := t.pending[m.ID]
 	if p != nil {
-		t.dropPendingLocked(m.ID)
+		delete(t.pending, m.ID)
 	}
 	t.mu.Unlock()
 	if p == nil {
@@ -663,14 +715,22 @@ type uploadError struct{ Cause error }
 func (e *uploadError) Error() string { return e.Cause.Error() }
 func (e *uploadError) Unwrap() error { return e.Cause }
 
-// Called with mu held. Allocate a broadcast channel only when a filesystem
-// caller actually waits, avoiding an allocation on every ordinary RPC.
-func (t *objectTransport) dropPendingLocked(id ID) {
-	if _, ok := t.pending[id]; ok {
-		delete(t.pending, id)
-		if t.capacityChanged != nil {
-			close(t.capacityChanged)
-			t.capacityChanged = nil
+// NextWriter masks into Gorilla's own buffer. A single WebSocket message
+// carries the envelope, operation header and immutable payload even if the
+// library emits several frames. Never close a partial message after failure.
+func (out *outboundObject) writeTo(conn *websocket.Conn) error {
+	w, err := conn.NextWriter(websocket.BinaryMessage)
+	if err != nil {
+		return err
+	}
+	m := out.message
+	m.Body = nil
+	for _, part := range [][]byte{EncodeMessage(m), out.message.Body, out.payload} {
+		if len(part) > 0 {
+			if _, err = w.Write(part); err != nil {
+				return err
+			}
 		}
 	}
+	return w.Close()
 }

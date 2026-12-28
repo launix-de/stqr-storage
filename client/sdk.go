@@ -139,6 +139,11 @@ func dialBucketWithAuthorization(ctx context.Context, rawURL, username, password
 func (c *Client) connect(ctx context.Context) (*objectTransport, error) {
 	return c.connectEndpoint(ctx, c.endpoint)
 }
+
+// Amortize masking and socket writes for large requests without retaining
+// a large write buffer on every idle owner connection.
+var objectWriteBuffers sync.Pool
+
 func (c *Client) connectEndpoint(ctx context.Context, endpoint string) (*objectTransport, error) {
 	for backoff := 50 * time.Millisecond; ; backoff = min(backoff*2, time.Second) {
 		t, err := c.connectEndpointOnce(ctx, endpoint)
@@ -184,7 +189,11 @@ func (c *Client) connectEndpointOnce(ctx context.Context, endpoint string) (*obj
 	for key, values := range authHeaders {
 		headers[key] = values
 	}
-	dialer := websocket.Dialer{Subprotocols: []string{"stqr.v3"}, EnableCompression: false, HandshakeTimeout: 0}
+	dialer := websocket.Dialer{
+		Subprotocols:    []string{"stqr.v3"},
+		WriteBufferSize: 64 << 10,
+		WriteBufferPool: &objectWriteBuffers,
+	}
 	var stopSocket func() bool
 	defer func() {
 		if stopSocket != nil {
@@ -429,6 +438,14 @@ func (c *Client) ready(ctx context.Context) error {
 	return nil
 }
 func (c *Client) do(ctx context.Context, opcode uint16, body []byte, id RequestID, mutation bool, upload uploadFunc) (wireReply, error) {
+	// Keep the immutable suffix (including CAS operands) out of every
+	// per-attempt routing patch and accepted-write envelope.
+	if mutation && len(body) > 80 && (opcode >= objectPut && opcode <= objectDelete || opcode == objectCAS) {
+		return c.doPayload(ctx, opcode, body[:80:80], body[80:], id, mutation, upload)
+	}
+	return c.doPayload(ctx, opcode, body, nil, id, mutation, upload)
+}
+func (c *Client) doPayload(ctx context.Context, opcode uint16, body, payload []byte, id RequestID, mutation bool, upload uploadFunc) (wireReply, error) {
 	if e := c.ready(ctx); e != nil {
 		return wireReply{}, e
 	}
@@ -475,7 +492,7 @@ func (c *Client) do(ctx context.Context, opcode uint16, body []byte, id RequestI
 			if err != nil {
 				return wireReply{}, err
 			}
-			r, er := t.roundTrip(ctx, outgoing, mutation || referenceAccepted, upload)
+			r, er := t.roundTripParts(ctx, outgoing, payload, mutation || referenceAccepted, upload)
 			if er == nil {
 				if b := r.headers[DurabilityHeader]; len(b) > 0 {
 					if err := c.observeDurability(t, b); err != nil {

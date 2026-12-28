@@ -506,3 +506,38 @@ type transportDiagnosticBody struct {
 }
 
 func (b *transportDiagnosticBody) Close() error { b.closed = true; return nil }
+
+func TestTransportMemoryInlineRangeCapacityAndBoundary(t *testing.T) {
+	ws := transportMemorySession(t, 1<<30, 50)
+	e := client.Encoder{B: make([]byte, 80)}
+	e.U16(0x103)
+	e.U64(123)
+	e.Bool(true)
+	e.U64(2 << 20)
+	e.Bool(false)
+	e.Bool(true)
+	e.U64(43)
+	e.Blob([]byte("compare"))
+	e.U8(0)
+	e.U64(1 << 20)
+	e.Blob(bytes.Repeat([]byte{0xab}, 1<<20))
+	frame := client.EncodeMessage(client.Message{Kind: client.Request, Opcode: client.ObjectAccepted, ID: client.NewRequestID(), Body: e.B})
+	for _, wire := range [][]byte{frame, frame[:len(frame)-1], append(bytes.Clone(frame), 7)} {
+		for _, split := range []int{24, 250} {
+			msg, buf, err := ws.readMemoryMessage(io.MultiReader(bytes.NewReader(wire[:split]), bytes.NewReader(wire[split:])))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(client.EncodeMessage(msg), wire) {
+				t.Fatal("lost frame boundary")
+			}
+			if len(wire) == len(frame) && cap(msg.Body) != len(e.B) {
+				t.Fatal("overallocated inline body", cap(msg.Body))
+			}
+			buf.release()
+			if used := transportMemoryUsed(ws); used != 0 {
+				t.Fatal("retained input", used)
+			}
+		}
+	}
+}

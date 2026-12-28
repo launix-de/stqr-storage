@@ -134,6 +134,56 @@ func transportControl(m client.Message) bool {
 	return m.Kind == client.Response || m.Opcode == client.ConnectionSync || m.Opcode == client.Hello || m.Opcode == client.Ping || m.Opcode == 7 || isObjectSubscriptionControl(m.Opcode)
 }
 
+// A complete inline header gives an allocation hint only. The WebSocket
+// reader still determines the message boundary and executeObjects validates it.
+// Fragmented headers and unknown operations fall back to bounded growth.
+func mutationCapacity(m client.Message, prefix []byte) int {
+	d := client.Decoder{B: prefix}
+	var n uint64
+	if m.Kind == client.Continuation {
+		d.Take(16)
+		total, offset := d.U64(), d.U64()
+		n = d.V()
+		if offset > total || n > total-offset {
+			return 0
+		}
+	} else {
+		op := m.Opcode
+		d.Take(80)
+		if op == client.ObjectAccepted {
+			op = d.U16()
+		}
+		switch op {
+		case 0x103:
+			d.U64()
+		case 0x102, 0x104:
+		case 0x108:
+			d.U8()
+			d.U64()
+		default:
+			return 0
+		}
+		decodeObjectOptions(&d, m.ID)
+		if op == 0x108 {
+			d.Blob()
+			n = d.V()
+		} else {
+			if d.U8() != 0 {
+				return 0
+			}
+			n = d.U64()
+			if d.V() != n {
+				return 0
+			}
+		}
+	}
+	header := len(prefix) - len(d.B)
+	if d.Err != nil || n > uint64(client.MaxMessage-20-header) {
+		return 0
+	}
+	return header + int(n)
+}
+
 // readMemoryMessage never asks gorilla to allocate a complete uncharged frame.
 // The fixed envelope is read into the stack, then each replacement backing array
 // is reserved while its predecessor is still charged. Allocation and copy follow
@@ -181,7 +231,15 @@ func (ws *wsSession) readMemoryMessage(r io.Reader) (m client.Message, buffer *t
 	var block [transportReadBlock]byte
 	for {
 		var n int
-		n, err = r.Read(block[:])
+		// Fill reserved capacity directly after collecting the parent ID.
+		// At capacity, probe through scratch so EOF needs no growth.
+		if len(buffer.data) >= 16 && len(buffer.data) < cap(buffer.data) {
+			n, err = r.Read(buffer.data[len(buffer.data):cap(buffer.data)])
+			buffer.data = buffer.data[:len(buffer.data)+n]
+			n = 0
+		} else {
+			n, err = r.Read(block[:])
+		}
 		if n > 0 {
 			if (m.Kind == client.Continuation || m.Opcode == 7) && !buffer.parentKnown && len(buffer.data)+n >= 16 {
 				prefix := len(buffer.data)
@@ -196,6 +254,15 @@ func (ws *wsSession) readMemoryMessage(r io.Reader) (m client.Message, buffer *t
 			}
 			if need > cap(buffer.data) {
 				capacity := min(client.MaxMessage-20, max(transportReadBlock, max(need, 2*cap(buffer.data))))
+				if !control {
+					prefix := buffer.data
+					if len(prefix) == 0 {
+						prefix = block[:n]
+					}
+					if hint := mutationCapacity(m, prefix); hint >= need && hint > transportReadBlock {
+						capacity = hint
+					}
+				}
 				credit, ok := ws.reserveMemoryClass(uint64(capacity)+4096, control && need <= 64<<10)
 				if !ok {
 					err = errTransportMemory

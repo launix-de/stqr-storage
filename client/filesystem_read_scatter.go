@@ -4,19 +4,22 @@ package client
 import (
 	"context"
 	"sync"
+
+	"github.com/launix-de/stqr-storage/internal/memorybudget"
 )
 
-const maxParallelObjectReads = 16
+// Budget speculative parallel work by the selected range plus worker
+// overhead. The caller can always make progress inline, even under pressure.
+var scatterMemory = memorybudget.New(64 << 20)
 
-type fsReadSlotsKey struct{}
+const scatterWorkerBytes = 4096
 
-// Slots belong to one logical read, including recursive lower reads. A task
-// never waits for a slot while holding one: a full batch executes its next
-// child inline, so deep trees cannot deadlock or multiply the worker bound.
+type fsReadBudgetKey struct{}
+
 type fsReadScatter struct {
 	ctx     context.Context
 	cancel  context.CancelFunc
-	slots   chan struct{}
+	budget  *memorybudget.Pool
 	work    sync.WaitGroup
 	failure sync.Once
 	err     error
@@ -27,31 +30,34 @@ func newFSReadScatter(ctx context.Context) *fsReadScatter {
 	// per-owner transport backpressure instead of failing a valid file read
 	// when its workers exceed the raw SDK's nonblocking submission window.
 	ctx = context.WithValue(ctx, filesystemWaitKey{}, true)
-	slots, _ := ctx.Value(fsReadSlotsKey{}).(chan struct{})
-	if slots == nil {
-		slots = make(chan struct{}, maxParallelObjectReads-1)
-		ctx = context.WithValue(ctx, fsReadSlotsKey{}, slots)
+	budget, _ := ctx.Value(fsReadBudgetKey{}).(*memorybudget.Pool)
+	if budget == nil {
+		budget = scatterMemory
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	return &fsReadScatter{ctx: ctx, cancel: cancel, slots: slots}
+	return &fsReadScatter{ctx: ctx, cancel: cancel, budget: budget}
 }
 func (g *fsReadScatter) fail(err error) {
 	if err != nil {
 		g.failure.Do(func() { g.err = err; g.cancel() })
 	}
 }
-func (g *fsReadScatter) run(fn func() error) {
+func (g *fsReadScatter) run(size uint64, fn func() error) {
 	if err := g.ctx.Err(); err != nil {
 		g.fail(err)
 		return
 	}
-	select {
-	case g.slots <- struct{}{}:
-		g.work.Add(1)
-		go func() { defer g.work.Done(); defer func() { <-g.slots }(); g.fail(fn()) }()
-	default:
+	credit, ok := g.budget.TryReserve(nil, scatterWorkerBytes+size)
+	if !ok {
 		g.fail(fn())
+		return
 	}
+	g.work.Add(1)
+	go func() {
+		defer g.work.Done()
+		defer credit.Release()
+		g.fail(fn())
+	}()
 }
 func (f *Filesystem) concurrentObjectReads() bool {
 	for current := f; current != nil; current = current.lower {

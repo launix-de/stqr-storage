@@ -11,6 +11,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/launix-de/stqr-storage/internal/memorybudget"
 )
 
 type parallelReadStore struct {
@@ -122,6 +124,14 @@ func TestFilesystemParallelReadOverlapAndSelection(t *testing.T) {
 		t.Fatal("unfinished read or implicit sync")
 	}
 }
+
+// Let 23 small reads overlap, including the caller. A full-size range
+// consumes the same budget by itself and falls back to inline execution.
+const testReadWorkers = 23
+
+func limitedReadContext(ctx context.Context) context.Context {
+	return context.WithValue(ctx, fsReadBudgetKey{}, memorybudget.New((testReadWorkers-1)*(scatterWorkerBytes+32)))
+}
 func TestFilesystemReadScatterBoundAndCancellation(t *testing.T) {
 	f, s, root, _ := scatterFixture(t, 40)
 	started := make(chan struct{}, 40)
@@ -136,15 +146,15 @@ func TestFilesystemReadScatterBoundAndCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan error, 1)
-	go func() { done <- f.readSegment(ctx, root, 1, make([]byte, 1280), 0) }()
-	for i := 0; i < maxParallelObjectReads; i++ {
+	go func() { done <- f.readSegment(limitedReadContext(ctx), root, 1, make([]byte, 1280), 0) }()
+	for i := 0; i < testReadWorkers; i++ {
 		select {
 		case <-started:
 		case <-time.After(time.Second):
 			t.Fatal("workers not launched")
 		}
 	}
-	if s.peak.Load() > maxParallelObjectReads {
+	if s.peak.Load() > testReadWorkers {
 		t.Fatal("unbounded", s.peak.Load())
 	}
 	cancel()
@@ -492,7 +502,9 @@ func TestFilesystemNestedLowerReadSharesObjectBudget(t *testing.T) {
 	}
 	dst := make([]byte, 2*len(want))
 	done := make(chan error, 1)
-	go func() { done <- upper.readSegment(ctx, fsSegment{id: upperRoot, length: uint64(len(dst))}, 1, dst, 0) }()
+	go func() {
+		done <- upper.readSegment(limitedReadContext(ctx), fsSegment{id: upperRoot, length: uint64(len(dst))}, 1, dst, 0)
+	}()
 	// At least two actual object calls must overlap; recursive jobs may reserve
 	// execution slots while their own children finish, but may not add budgets.
 	for i := 0; i < 2; i++ {
@@ -503,7 +515,7 @@ func TestFilesystemNestedLowerReadSharesObjectBudget(t *testing.T) {
 		}
 	}
 	time.Sleep(25 * time.Millisecond)
-	if s.peak.Load() > maxParallelObjectReads {
+	if s.peak.Load() > testReadWorkers {
 		t.Fatal("lower recursion multiplied active object calls", s.peak.Load())
 	}
 	unblock()

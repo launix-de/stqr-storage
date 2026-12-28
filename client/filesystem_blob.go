@@ -154,7 +154,7 @@ func (f *Filesystem) readSegmentNode(ctx context.Context, s fsSegment, depth uin
 		} else if c.id == (ObjectID{}) {
 			clear(part)
 		} else {
-			batch.run(func() error { return f.readSegmentNode(batch.ctx, c, depth-1, part, at, batch) })
+			batch.run(min(n, transferChunk), func() error { return f.readSegmentNode(batch.ctx, c, depth-1, part, at, batch) })
 			if err := batch.ctx.Err(); err != nil {
 				return err
 			}
