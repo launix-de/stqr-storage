@@ -368,7 +368,12 @@ func (h *Handle) mutate(op uint8, k Key, offset, length uint64, src io.Reader, e
 		// Bounded in-place updates retain the arena layout. Receive before
 		// metadata admission; a slow source must never exclude another object's I/O.
 		packed := op == opPut || (op == opCAS && opts.WholeObject)
-		if length <= BlockSize && !packed {
+		if buffer, ok := src.(*bytes.Buffer); ok && length <= BlockSize && !packed && uint64(buffer.Len()) >= length {
+			// Next borrows until the next buffer operation. Only private page
+			// images escape mutate, and retries read from a separate cursor.
+			received = buffer.Next(int(length))
+			src = bytes.NewReader(received)
+		} else if length <= BlockSize && !packed {
 			var credit *memorybudget.Credit
 			if pool := v.memoryBudget.Load(); pool != nil {
 				var ok bool
@@ -558,7 +563,7 @@ func (h *Handle) PutReader(k Key, src io.Reader, length uint64, opts Options) (I
 }
 
 func (h *Handle) PutRange(k Key, offset uint64, data []byte, opts Options) (Info, error) {
-	return h.PutRangeReader(k, offset, bytes.NewReader(data), uint64(len(data)), opts)
+	return h.PutRangeReader(k, offset, bytes.NewBuffer(data), uint64(len(data)), opts)
 }
 
 func (h *Handle) PutRangeReader(k Key, offset uint64, src io.Reader, length uint64, opts Options) (Info, error) {
@@ -602,7 +607,7 @@ func (h *Handle) Check(k Key, opts Options) error {
 // WholeObject also compares
 // the complete old length before replacing the object; CreateOnly requires absence.
 func (h *Handle) CAS(k Key, offset uint64, expected, replacement []byte, opts Options) (Info, error) {
-	return h.CASReader(k, offset, expected, bytes.NewReader(replacement), uint64(len(replacement)), opts)
+	return h.CASReader(k, offset, expected, bytes.NewBuffer(replacement), uint64(len(replacement)), opts)
 }
 
 // CASReader consumes exactly length replacement bytes under this handle's write

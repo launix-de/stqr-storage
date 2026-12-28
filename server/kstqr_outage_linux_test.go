@@ -64,6 +64,7 @@ func (l kernelOutageListener) Accept() (net.Conn, error) {
 }
 
 type kernelOutageConnection struct {
+	discardContinuation bool
 	net.Conn
 	fixture *kernelOutageFixture
 }
@@ -75,9 +76,15 @@ func (c *kernelOutageConnection) Close() error {
 	return c.Conn.Close()
 }
 func (c *kernelOutageConnection) Write(p []byte) (int, error) {
-	// Gorilla writes these small binary responses as one unmasked FIN frame.
+	// A cold GET can span multiple WebSocket frames. The first frame
+	// contains the STQR envelope. If replaced, consume only its continuation
+	// frames up to FIN, leaving interleaved control frames alone.
+	if c.discardContinuation && len(p) >= 2 && p[0]&0x0f == 0 {
+		c.discardContinuation = p[0]&0x80 == 0
+		return len(p), nil
+	}
 	// Drop a successful CAS response only after the real server committed it.
-	if len(p) >= 2 && p[0] == 0x82 && p[1]&0x80 == 0 {
+	if len(p) >= 2 && p[0]&0x7f == 0x02 && p[1]&0x80 == 0 {
 		offset, length := 2, int(p[1]&127)
 		if length == 126 && len(p) >= 4 {
 			length = int(binary.BigEndian.Uint16(p[2:4]))
@@ -110,6 +117,7 @@ func (c *kernelOutageConnection) Write(p []byte) (int, error) {
 				if _, e := c.Conn.Write(frame); e != nil {
 					return 0, e
 				}
+				c.discardContinuation = p[0]&0x80 == 0
 				c.fixture.busyReplies.Add(1)
 				return len(p), nil
 			}

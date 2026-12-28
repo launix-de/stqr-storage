@@ -18,6 +18,11 @@ func TestPayloadReservationVolumeKeepsFundedEligibleAllocation(t *testing.T) {
 	owner := addReplicaDataVolume(t, s, "reserved-owner", "hdd", 8<<20)
 	b, _ := createProtocolBucket(t, s, "reserved-affinity")
 	other := addReplicaDataVolume(t, s, "other-owner", "hdd", 8<<20)
+	// Adding the second volume can leave an authority checkpoint in flight.
+	// Finish setup before measuring Sync calls caused by the accepted PUT.
+	if err := s.ensureVolumeAuthority(); err != nil {
+		t.Fatal(err)
+	}
 	key := volume.Key{Bucket: b.ID(), Object: volume.ObjectID{0xda}}
 	data := bytes.Repeat([]byte{0x73}, 1<<20)
 	opts := volume.Options{Accepted: true, RequestID: volume.ID(client.NewRequestID()), DeferPayloadPreconditions: true}
