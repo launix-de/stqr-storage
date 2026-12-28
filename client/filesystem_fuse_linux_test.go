@@ -810,3 +810,133 @@ func TestFUSEOverlayXattrs(t *testing.T) {
 		t.Fatal(e)
 	}
 }
+
+type stalledInodeView struct {
+	*Filesystem
+	id              ObjectID
+	op              string
+	entered, resume chan struct{}
+}
+
+func (v *stalledInodeView) pause(id ObjectID, op string) {
+	if id == v.id && v.op == op {
+		close(v.entered)
+		<-v.resume
+	}
+}
+func (v *stalledInodeView) ReadAt(ctx context.Context, id ObjectID, p []byte, off int64) (int, error) {
+	v.pause(id, "read")
+	return v.Filesystem.ReadAt(ctx, id, p, off)
+}
+func (v *stalledInodeView) WriteAt(ctx context.Context, id ObjectID, p []byte, off int64) (int, error) {
+	v.pause(id, "publish")
+	return v.Filesystem.WriteAt(ctx, id, p, off)
+}
+func (v *stalledInodeView) Sync(ctx context.Context, id ObjectID) error {
+	v.pause(id, "sync")
+	return v.Filesystem.Sync(ctx, id)
+}
+func TestFUSEIndependentInodeIO(t *testing.T) {
+	for _, op := range []string{"read", "publish", "sync", "O_SYNC"} {
+		t.Run(op, func(t *testing.T) {
+			ctx := context.Background()
+			f, _ := newTestFS(t)
+			v := &stalledInodeView{Filesystem: f, op: op, entered: make(chan struct{}), resume: make(chan struct{})}
+			root := NewFUSERoot(v)
+			fusefs.NewNodeFS(root, &fusefs.Options{NullPermissions: true})
+			create := func(name string, flags uint32) (*FSNode, fusefs.FileHandle) {
+				inode, h, _, err := root.Create(ctx, name, flags, 0600, &fuse.EntryOut{})
+				if err != 0 {
+					t.Fatal(err)
+				}
+				return inode.Operations().(*FSNode), h
+			}
+			flags := uint32(syscall.O_RDWR)
+			if op == "O_SYNC" {
+				flags |= syscall.O_SYNC
+				v.op = "sync"
+			}
+			a, ha := create("a", flags)
+			b, hb := create("b", syscall.O_RDWR)
+			v.id = a.id
+			if op != "O_SYNC" {
+				if _, err := a.Write(ctx, ha, []byte("a"), 0); err != 0 {
+					t.Fatal(err)
+				}
+			}
+			blocked := make(chan syscall.Errno, 1)
+			go func() {
+				switch op {
+				case "read":
+					_, err := a.Read(ctx, ha, make([]byte, 1), 0)
+					blocked <- err
+				case "O_SYNC":
+					_, err := a.Write(ctx, ha, []byte("a"), 0)
+					blocked <- err
+				default:
+					blocked <- a.Fsync(ctx, ha, 0)
+				}
+			}()
+			select {
+			case <-v.entered:
+			case <-time.After(5 * time.Second):
+				close(v.resume)
+				t.Fatal("did not reach gate")
+			}
+			completed := make(chan syscall.Errno, 1)
+			go func() {
+				if _, err := b.Write(ctx, hb, []byte("b"), 0); err != 0 {
+					completed <- err
+					return
+				}
+				buf := make([]byte, 1)
+				_, err := b.Read(ctx, hb, buf, 0)
+				if err == 0 && buf[0] != 'b' {
+					err = syscall.EIO
+				}
+				if err == 0 && v.op == "sync" {
+					_, err = a.Read(ctx, ha, make([]byte, 1), 0)
+				}
+				completed <- err
+			}()
+			select {
+			case err := <-completed:
+				if err != 0 {
+					t.Error(err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Error("unrelated I/O waited for stalled operation")
+			}
+			close(v.resume)
+			if err := <-blocked; err != 0 {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestFUSEOpenAndSyncMetadataReads(t *testing.T) {
+	ctx := context.Background()
+	f, m := newTestFS(t)
+	file := createTestFile(t, f, "reopen")
+	reads := 0
+	store := &parallelReadStore{MemoryFilesystemStore: m, before: func(_ context.Context, id ObjectID) error {
+		if id == file.ID {
+			reads++
+		}
+		return nil
+	}}
+	f.store = store
+	n := &FSNode{filesystem: f, id: file.ID}
+	fh, _, err := n.Open(ctx, syscall.O_RDONLY)
+	if err != 0 {
+		t.Fatal(err)
+	}
+	defer fh.(*fsOpenFile).Release(ctx)
+	if reads != 1 {
+		t.Fatalf("open fetched inode %d times", reads)
+	}
+	if err = n.Fsync(ctx, fh, 0); err != 0 || reads != 1 || store.syncs.Load() != 1 {
+		t.Fatalf("sync returned %v, total inode reads %d, fences %d", err, reads, store.syncs.Load())
+	}
+}

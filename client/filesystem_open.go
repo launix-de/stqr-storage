@@ -59,6 +59,11 @@ func (f *Filesystem) ownedBlockIDs(ctx context.Context, owner ObjectID, b fsBlob
 // Retain records a process-local open handle. Namespace removal serializes with
 // this registration; mounts do not coordinate open handles with one another.
 func (f *Filesystem) Retain(ctx context.Context, id ObjectID) (RequestID, error) {
+	token, _, err := f.retainInfo(ctx, id)
+	return token, err
+}
+
+func (f *Filesystem) retainInfo(ctx context.Context, id ObjectID) (RequestID, FSInfo, error) {
 	f.openMu.Lock()
 	defer f.openMu.Unlock()
 	info, err := f.Stat(ctx, id)
@@ -66,7 +71,7 @@ func (f *Filesystem) Retain(ctx context.Context, id ObjectID) (RequestID, error)
 		err = syscall.ENOENT
 	}
 	if err != nil {
-		return RequestID{}, err
+		return RequestID{}, FSInfo{}, err
 	}
 	// Unlink leaves the inode and payload until this client's final close.
 	token := NewRequestID()
@@ -78,7 +83,7 @@ func (f *Filesystem) Retain(ctx context.Context, id ObjectID) (RequestID, error)
 	}
 	f.openHandles[token] = id
 	f.openCounts[id]++
-	return token, nil
+	return token, info, nil
 }
 
 // Release is called only after the last in-flight operation on this handle.
