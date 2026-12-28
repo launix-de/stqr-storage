@@ -257,12 +257,9 @@ func (g *deferredGroup) publishStaging(t *transaction, accountingBytes, protecte
 			if node := pageLookupNode(staging.root, off); node != nil {
 				owner = node.owner
 			}
-			root, err := pageSetBudget(nextRoot, off, page, flag, owner, g.store.pool)
-			if err != nil {
+			if err := updateWorkingPage(&nextRoot, off, page, flag, owner, g.store.pool); err != nil {
 				return err
 			}
-			pageRelease(nextRoot)
-			nextRoot = root
 		}
 		updates = append(updates, update{off, flag, page})
 		return nil

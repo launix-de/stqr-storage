@@ -2,6 +2,7 @@
 package volume
 
 import (
+	"bytes"
 	"github.com/launix-de/stqr-storage/internal/memorybudget"
 	"github.com/launix-de/stqr-storage/internal/stripelock"
 	"hash"
@@ -106,7 +107,8 @@ func (v *Volume) prepareRawPatch(k Key, op uint8, offset, length uint64, source 
 		} // ordinary mutator validates the full replay fingerprint
 	}
 
-	pin, err := v.PinRead(k, 0, 0, guard)
+	_, local := source.(*bytes.Reader)
+	pin, err := v.pinRead(k, 0, 0, Options{}, guard, local && length <= BlockSize && op != opAppend)
 	if err == ErrNotFound {
 		return nil, nil
 	}

@@ -167,6 +167,10 @@ func (v *Volume) PinRead(k Key, offset, length uint64, guard *stripelock.Guard) 
 }
 
 func (v *Volume) PinReadChecked(k Key, offset, length uint64, opts Options, guard *stripelock.Guard) (*PinnedRead, error) {
+	return v.pinRead(k, offset, length, opts, guard, false)
+}
+
+func (v *Volume) pinRead(k Key, offset, length uint64, opts Options, guard *stripelock.Guard, localPatch bool) (*PinnedRead, error) {
 	index := stripelock.Object(k.Bucket, k.Object)
 	if guard != nil && !guard.Covers(index, false) {
 		return nil, ErrPrecondition
@@ -223,7 +227,18 @@ func (v *Volume) PinReadChecked(k Key, offset, length uint64, opts Options, guar
 		v.readPins.release(token)
 		return nil, ErrNotFound
 	}
-	layers, err := view.pinObjectLayers(object)
+	var layers []*immutablePages
+	if localPatch {
+		// A bounded in-memory patch releases these roots before returning
+		// to the caller. No suspended writer or external reader can retain
+		// unrelated pages. Detached reads still project just their object.
+		layers = make([]*immutablePages, len(view.pinnedLayers))
+		for i, root := range view.pinnedLayers {
+			layers[i] = pageRetain(root)
+		}
+	} else {
+		layers, err = view.pinObjectLayers(object)
+	}
 	if err != nil {
 		v.readPins.release(token)
 		return nil, err
@@ -296,13 +311,7 @@ func (v *Volume) pinObjectLayers(o *object) ([]*immutablePages, error) {
 				if node.flag == dirtyDirect {
 					flag = dirtyDirect
 				}
-				next, e := pageSetBudget(layers[i], off, data, flag, node.owner, v.memoryBudget.Load())
-				if e != nil {
-					failure = e
-					return
-				}
-				pageRelease(layers[i])
-				layers[i] = next
+				failure = updateWorkingPage(&layers[i], off, data, flag, node.owner, v.memoryBudget.Load())
 			})
 		}
 		if failure != nil {
