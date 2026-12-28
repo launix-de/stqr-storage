@@ -354,7 +354,7 @@ func (s *Server) executeObjects(m client.Message, ws *wsSession, p principal) ([
 		if uint64(len(op.inline)) != op.length {
 			return nil, 0, fail(400, "transfer length mismatch")
 		}
-		return op.commit(ctx, p, bytes.NewReader(op.inline), runtime)
+		return op.commit(ctx, p, bytes.NewBuffer(op.inline), runtime)
 	case 0x0105:
 		op.length = d.U64()
 		op.options = decodeObjectOptions(d, m.ID)

@@ -1276,7 +1276,12 @@ rmmod kstqr
 	if os.Getenv("STQR_KERNEL_CACHE_REOPEN") == "1" {
 		begin := strings.Index(init, "for attempt in 1 2 3 4; do")
 		end := strings.Index(init, "if dmesg |")
-		script := `/mount.kstqr --uri ` + endpoint + ` --bucket ` + client.ID(b.ID()).String() + ` --credentials /readonly-credentials --readonly /readonly
+		// The fixture seeds an interrupted root transaction. Complete it on
+		// the writable mount before measuring uninterrupted cache coverage.
+		script := `/mount.kstqr --uri ` + endpoint + ` --bucket ` + client.ID(b.ID()).String() + ` --credentials /credentials /mnt
+/cache-reopen writes
+umount /mnt
+/mount.kstqr --uri ` + endpoint + ` --bucket ` + client.ID(b.ID()).String() + ` --credentials /readonly-credentials --readonly /readonly
 /cache-reopen
 cat /proc/self/mountstats
 umount /readonly
@@ -2171,11 +2176,11 @@ poweroff -f
 	}
 
 	if os.Getenv("STQR_KERNEL_CACHE_REOPEN") == "1" {
-		if !strings.Contains(string(output), "KSTQR_CACHE_REOPEN_PASS") {
+		if !strings.Contains(string(output), "KSTQR_CACHE_REOPEN_PASS") || !strings.Contains(string(output), "KSTQR_LOCAL_IO_PASS") {
 			t.Fatal("cache reopen probe did not complete")
 		}
 		for _, line := range strings.Split(string(output), "\n") {
-			if strings.Contains(line, "KSTQR_CACHE_REOPEN") {
+			if strings.Contains(line, "KSTQR_CACHE_REOPEN") || strings.Contains(line, "KSTQR_LOCAL_IO_PASS") {
 				t.Log(strings.TrimSpace(line))
 			}
 		}

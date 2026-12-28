@@ -397,3 +397,41 @@ func TestHandleRecordInfoRetainsTombstone(t *testing.T) {
 		t.Fatal("recreation did not replace tombstone", recreated, err)
 	}
 }
+
+func TestBorrowedRangeInputIsPrivateAfterPublication(t *testing.T) {
+	v, _ := memoryVolume(t, 16<<20)
+	key := testKey(17)
+	h := mustOpenHandle(t, v, true)
+	original := bytes.Repeat([]byte{1}, PageSize*8)
+	opt := Options{Accepted: true}
+	if _, err := h.Put(key, original, opt); err != nil {
+		t.Fatal(err)
+	}
+	want := bytes.Clone(original)
+	const off = 37
+	for _, cas := range []bool{false, true} {
+		input := bytes.Repeat([]byte{2}, PageSize*5)
+		if cas {
+			input[PageSize] = 3
+		}
+		end := off + len(input)
+		buf := bytes.NewBuffer(append(input, 0xfe))
+		var err error
+		if cas {
+			_, err = h.CASReader(key, off, want[off:end], buf, uint64(len(input)), opt)
+		} else {
+			_, err = h.PutRangeReader(key, off, buf, uint64(len(input)), opt)
+		}
+		if err != nil || !bytes.Equal(buf.Bytes(), []byte{0xfe}) {
+			t.Fatal(cas, err, buf.Len())
+		}
+		copy(want[off:end], input)
+		buf.Reset()
+		buf.Write(bytes.Repeat([]byte{0xff}, len(input)))
+		mustGet(t, v, key, want)
+	}
+	if _, err := h.PutRangeReader(key, off, bytes.NewBuffer(original[:PageSize]), PageSize+1, opt); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatal(err)
+	}
+	mustGet(t, v, key, want)
+}

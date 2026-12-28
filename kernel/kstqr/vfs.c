@@ -827,6 +827,34 @@ static ssize_t ks_read_iter(struct kiocb *iocb, struct iov_iter *to)
 		WRITE_ONCE(ra->ra_pages, limit);
 	return generic_file_read_iter(iocb, to);
 }
+/* Transfer coverage of complete pages only across our own append. An
+ * intervening change, an overlay or a lost subscription requires a refault. */
+static loff_t ks_refresh_append(struct inode *i, const struct ks_append_result *append, u64 old_size)
+{
+	struct ks_fs *f = i->i_sb->s_fs_info;
+	struct ks_inode *ki = KS_I(i);
+	struct ks_snapshot s;
+	loff_t keep = 0;
+
+	if (ks_snapshot(f, ki->id, &s))
+		return 0;
+	update_inode(i, &s.node, &s.info);
+	if (append->before.cursor && !memcmp(append->after, s.node.head_digest, 32)) {
+		struct ks_cache_stamp live;
+		mutex_lock(&ki->metadata_lock);
+		if (!memcmp(&ki->page_stamp, &append->before, sizeof(append->before)) &&
+		    ks_cache_stamp(f, ki->id, &s.info, &live) &&
+		    !memcmp(&ki->data_stamp, &live, sizeof(live))) {
+			ki->page_stamp = live;
+			WRITE_ONCE(ki->invalidate, false);
+			keep = round_down(old_size, (u64)PAGE_SIZE);
+		}
+		mutex_unlock(&ki->metadata_lock);
+	}
+	ks_snapshot_free(&s);
+	return keep;
+}
+
 /* Append must choose its offset against the shared remote inode, not only
  * this mount's cached EOF. Preserve the atomic accepted append transaction. */
 static ssize_t ks_write_iter_append(struct kiocb *iocb, struct iov_iter *from)
@@ -881,21 +909,18 @@ static ssize_t ks_write_iter_append(struct kiocb *iocb, struct iov_iter *from)
 		filemap_invalidate_lock(mapping);
 		err = filemap_write_and_wait(mapping);
 		if (!err) {
-			saved = enter_fs(f);
 			const void *source = buffer;
-			err = ks_write(f, KS_I(i)->id, &position, &source, n,
-				       !!(iocb->ki_flags & IOCB_APPEND));
+			struct ks_append_result append = {0};
+			loff_t keep = 0;
+
+			saved = enter_fs(f);
+			err = ks_write(f, KS_I(i)->id, &position, &source, n, &append);
 			if (!err) {
 				iocb->ki_pos = position;
 				total += n;
-				refresh_inode(i);
+				keep = ks_refresh_append(i, &append, position - n);
+				truncate_inode_pages(mapping, keep);
 			}
-			leave_fs(f, saved);
-		}
-		if (!err) {
-			truncate_inode_pages(mapping, 0);
-			saved = enter_fs(f);
-			WRITE_ONCE(KS_I(i)->invalidate, false);
 			leave_fs(f, saved);
 		}
 		filemap_invalidate_unlock(mapping);
@@ -1183,7 +1208,8 @@ static int ks_write_begin_folio(
 		/* No remote bytes to preserve, including on a short user copy. */
 		folio_zero_range(folio, 0, folio_size(folio));
 		folio_mark_uptodate(folio);
-	} else if (!folio_test_uptodate(folio)) {
+	} else if (!folio_test_uptodate(folio) &&
+		   (pos != folio_pos(folio) || len != folio_size(folio))) {
 		data = sq_alloc(folio_size(folio));
 		if (!data) {
 			err = -ENOMEM;
@@ -1233,8 +1259,15 @@ static int ks_write_end_folio(struct address_space *mapping, loff_t pos, unsigne
 	struct inode *inode = mapping->host;
 	struct ks_fs *f = inode->i_sb->s_fs_info;
 
-	(void)len;
 	(void)fsdata;
+	/* A cold full overwrite skipped the read. A short copy must be
+	 * retried before any byte of that folio becomes visible. */
+	if (!folio_test_uptodate(folio)) {
+		if (pos == folio_pos(folio) && copied == len && len == folio_size(folio))
+			folio_mark_uptodate(folio);
+		else
+			copied = 0;
+	}
 	if (copied) {
 		/* A metadata refresh cannot replace the locally extended EOF in the
 		 * interval between publishing its size and setting the dirty tag. */
@@ -1347,7 +1380,7 @@ static void ks_write_batch_worker(struct work_struct *work)
 	err = batch->sync || (count == 2 && next->sync) ? 0 : ks_wb_blocked(ki);
 	if (!err) {
 		saved = enter_fs(f);
-		err = ks_write(f, ki->id, &position, buffers, length, false);
+		err = ks_write(f, ki->id, &position, buffers, length, NULL);
 		leave_fs(f, saved);
 		spin_lock(&ki->writeback_lock);
 		ks_writeback_result(&ki->wb_retry, ktime_to_ms(ktime_get()), err);
@@ -1838,13 +1871,13 @@ static int ks_open_file(struct inode *inode, struct file *file)
 		ki->reference = ref;
 	}
 	mutex_unlock(&ki->reference_lock);
-	/* Register the local open before checking the namespace, so a concurrent
-	 * unlink on this mount defers payload deletion until this handle closes. */
+	/* Register before checking the namespace so unlink defers reclamation.
+	 * A live subscription covering this linked inode validates a reopen. */
+	if (ks_plain_attrs_current(inode))
+		goto opened;
 	err = ks_validate_open_cache(f, id);
 	if (!err && f->lower)
 		err = ks_validate_open_cache(f->lower, id);
-	/* Keep the owner check above. Only skip re-decoding a still-live
-	 * positive inode after the check has accepted its cached bytes. */
 	if (!err && !ks_plain_attrs_current(inode)) {
 		err = ks_snapshot(f, id, &snapshot);
 		/* Rename can replace the selected inode between path lookup and
@@ -1855,6 +1888,7 @@ static int ks_open_file(struct inode *inode, struct file *file)
 			err = -ESTALE;
 	}
 	ks_snapshot_free(&snapshot);
+opened:
 	if (err)
 		ks_put_reference(inode, ref, false);
 	else

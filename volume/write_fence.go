@@ -266,13 +266,7 @@ func (v *Volume) prepareFenceRoot(f *writeFence) error {
 				owner = node.owner
 			}
 		}
-		next, err := pageSetBudget(f.root, off, page, dirtyProtected, owner, v.memoryBudget.Load())
-		if err != nil {
-			return err
-		}
-		pageRelease(f.root)
-		f.root = next
-		return nil
+		return updateWorkingPage(&f.root, off, page, dirtyProtected, owner, v.memoryBudget.Load())
 	}
 	for off, page := range f.image.pages {
 		if err := install(off, page); err != nil {
