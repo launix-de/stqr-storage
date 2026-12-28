@@ -223,7 +223,11 @@ int ks_remove(struct ks_fs *, stqr_object_id, const char *, bool);
 int ks_rename(struct ks_fs *, stqr_object_id, const char *, stqr_object_id, const char *, unsigned,
 	      const stqr_object_id *, size_t, const stqr_object_id *, size_t);
 #define KS_WRITEBACK_BYTES (8U << 20)
-int ks_write(struct ks_fs *, stqr_object_id, u64 *, const void *const *, size_t, bool);
+struct ks_append_result {
+	struct ks_cache_stamp before;
+	u8 after[32];
+};
+int ks_write(struct ks_fs *, stqr_object_id, u64 *, const void *const *, size_t, struct ks_append_result *);
 int ks_bucket_space(struct ks_fs *, stqr_space *);
 int ks_collect_orphans(struct ks_fs *, bool *);
 void ks_schedule_orphans(struct ks_fs *);
