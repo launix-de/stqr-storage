@@ -67,7 +67,17 @@ func TestFilesystemPOSIXKernelMount(t *testing.T) {
 		t.Fatal(value, err)
 	}
 	value := bytes.Repeat([]byte{0, 0xff, 0x42}, 20000)
-	if err = unix.Setxattr(path("file"), "user.binary", value, unix.XATTR_CREATE); err != nil {
+	// An interrupted create may have reached FUSE. Keep XATTR_CREATE on
+	// retry and verify the exact bytes through the other hard link below.
+	createAttr := func() error { return unix.Setxattr(path("file"), "user.binary", value, unix.XATTR_CREATE) }
+	err = createAttr()
+	for limit := time.Now().Add(5 * time.Second); errors.Is(err, syscall.EINTR) && time.Now().Before(limit); {
+		err = createAttr()
+		if errors.Is(err, syscall.EEXIST) {
+			err = nil
+		}
+	}
+	if err != nil {
 		t.Fatal(err)
 	}
 	buffer := make([]byte, len(value))
