@@ -505,8 +505,10 @@ func (f *Filesystem) Rename(ctx context.Context, parent ObjectID, name string, n
 
 // Sync checkpoints all observed writes, including dependent immutable objects.
 // Stores without deferred durability already give durable mutation ACKs.
-func (f *Filesystem) Sync(ctx context.Context, id ObjectID) error {
-	if _, err := f.Stat(ctx, id); err != nil {
+// The store fences the connection's accepted writes. Re-reading one inode
+// cannot establish durability and could prevent the fence after an unlink.
+func (f *Filesystem) Sync(ctx context.Context, _ ObjectID) error {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if s, ok := f.store.(interface{ Sync(context.Context) error }); ok {
