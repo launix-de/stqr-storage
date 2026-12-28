@@ -274,3 +274,71 @@ func TestEncryptedRangeBudget(t *testing.T) {
 		t.Fatal("accepted corrupt frame", e)
 	}
 }
+
+func TestEncryptedRangeOneDecision(t *testing.T) {
+	peer, server := newWirePeer(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	c, err := Dial(ctx, server.URL, "user", "credential", peer.bucket, "fs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	// The wire fixture has no credential catalog. Install the key locally,
+	// allowing one reconnect after the injected missing acknowledgement.
+	c.mu.Lock()
+	c.encrypted, c.encryptionKey, c.securityKnown = true, [32]byte{27}, false
+	c.mu.Unlock()
+	id := ObjectID{8}
+	old := bytes.Repeat([]byte{'A'}, 2<<20)
+	next := bytes.Repeat([]byte{'B'}, len(old))
+	if _, err := c.Put(ctx, id, old, PutOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.PutRangeFrom(ctx, id, 0, bytes.NewReader(next[:1<<20]), 1<<20+1, PutOptions{}); err == nil {
+		t.Fatal("short input accepted")
+	}
+	if _, err := c.PutRange(ctx, id, 0, next, PutOptions{CompareOffset: 1 << 20, Compare: []byte{'X'}}); !errors.Is(err, ErrPrecondition) {
+		t.Fatal("comparison", err)
+	}
+	if got, _, err := c.Get(ctx, id); err != nil || !bytes.Equal(got, old) {
+		t.Fatal("failed write changed data", err)
+	}
+	if peer.commits.Load() != 1 {
+		t.Fatal("partial publication")
+	}
+	for _, stream := range []bool{false, true} {
+		before := peer.commits.Load()
+		opt := PutOptions{RequestID: NewRequestID()}
+		if stream {
+			peer.dropNext.Store(true)
+		}
+		done := make(chan error, 1)
+		go func() {
+			var err error
+			if stream {
+				_, err = c.PutRangeFrom(ctx, id, 0, bytes.NewReader(next), uint64(len(next)), opt)
+			} else {
+				_, err = c.PutRange(ctx, id, 0, next, opt)
+			}
+			done <- err
+		}()
+		got, _, readErr := c.Get(ctx, id)
+		if err := <-done; err != nil {
+			t.Fatal("range update", err)
+		}
+		if readErr != nil || !bytes.Equal(got, old) && !bytes.Equal(got, next) {
+			t.Fatal("mixed read", readErr)
+		}
+		if got, _, err = c.Get(ctx, id); err != nil || !bytes.Equal(got, next) {
+			t.Fatal("wrong result", err)
+		}
+		peer.mu.Lock()
+		seen := peer.seen[opt.RequestID]
+		peer.mu.Unlock()
+		if peer.commits.Load() != before+1 || seen != map[bool]int{false: 1, true: 2}[stream] {
+			t.Fatalf("stream=%v: commits %d, attempts %d", stream, peer.commits.Load()-before, seen)
+		}
+		old, next = next, old
+	}
+}
