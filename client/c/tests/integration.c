@@ -365,7 +365,9 @@ int main(void) {
         CHECK(n == 6 && !memcmp(data,payload + 65530,n));stqr_free(data);data=NULL;
         {
             stqr_object_id large_id = id;
-            size_t large_n = (2U << 20) + 100, range_n = 1U << 20;
+            /* An unaligned replacement including frame overhead exceeds two
+             * transfer chunks. Its compare and replacement form one CAS. */
+            size_t range_n = (2U << 20) + 1, large_n = range_n + 65536;
             unsigned char *large = malloc(large_n), *old = malloc(range_n), *next = malloc(range_n);
             CHECK(large && old && next);
             large_id.bytes[0] ^= 0x5a;
@@ -375,6 +377,18 @@ int main(void) {
             CHECK(info.length == large_n);
             CHECK(!stqr_get_range(c,large_id,65530,range_n,&data,&n,&info));
             CHECK(n == range_n && !memcmp(data,next,n));stqr_free(data);data=NULL;
+            {
+                struct async_result cas={0}, put={0};
+                o=fresh();CHECK(!stqr_cas_async(c,large_id,0,65530,next,range_n,old,range_n,&o,async_completed,&cas));
+                async_wait(c,&cas,1);CHECK(!cas.error);
+                o=fresh();o.has_compare=1;o.compare_offset=65530;o.compare=old;o.compare_size=range_n;
+                CHECK(!stqr_put_range_result_async(c,large_id,65530,next,range_n,&o,async_completed,&put));
+                async_wait(c,&put,1);CHECK(!put.error);
+                CHECK(!stqr_get(c,large_id,&data,&n,&info));
+                memcpy(large+65530,next,range_n);
+                CHECK(n==large_n && !memcmp(data,large,n));
+                stqr_free(data);data=NULL;
+            }
             {
                 struct async_result result={0};
                 o=fresh();CHECK(!stqr_trunc_async(c,large_id,3U<<20,&o,async_completed,&result));

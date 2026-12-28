@@ -43,24 +43,30 @@ export class EncryptedClient {
       const expected=await dataBytes(o.compare),at=BigInt(o.compareOffset??0n);
       if(!rawInfo||at<0n||at+BigInt(expected.length)>this.codec.plainLength(rawInfo.length))throw failedCondition();
       if(expected.length){
-        const first=at/BigInt(PLAIN_BLOCK),last=(at+BigInt(expected.length)-1n)/BigInt(PLAIN_BLOCK);
-        const frames=[];let cursor=0;
-        for(let index=first;index<=last;index++){
-          const {cipher,plain}=await this._block(oid,index,rawInfo,o);
-          const start=index*BigInt(PLAIN_BLOCK),begin=at>start?Number(at-start):0;
-          const end=at+BigInt(expected.length)-start<BigInt(plain.length)?Number(at+BigInt(expected.length)-start):plain.length;
-          const seen=plain.subarray(begin,end);
-          if(seen.length!==end-begin||seen.some((value,i)=>value!==expected[cursor+i]))throw failedCondition();
-          cursor+=seen.length;frames.push(cipher);
-        }
-        const size=frames.reduce((sum,frame)=>sum+frame.length,0);
-        if(size>1<<20)throw RangeError('Encrypted comparison exceeds the protocol limit');
-        wire.compare=new Uint8Array(size);let offset=0;
-        for(const frame of frames){wire.compare.set(frame,offset);offset+=frame.length}
-        wire.compareOffset=this.codec.cipherOffset(first);
+        const {offset,bytes}=await this._comparison(oid,at,expected,rawInfo,o,failedCondition);
+        wire.compareOffset=offset;wire.compare=bytes;
       }
     }
     return wire;
+  }
+  async _comparison(oid,at,expected,rawInfo,o,fail){
+    const block=BigInt(PLAIN_BLOCK),first=at/block;
+    const offset=this.codec.cipherOffset(first);
+    const limit=this.codec.cipherOffset((at+BigInt(expected.length)+block-1n)/block);
+    const size=(limit<rawInfo.length?limit:rawInfo.length)-offset;
+    if(size>(1n<<20n))throw RangeError('Encrypted comparison exceeds the protocol limit');
+    const {data:bytes}=await this.raw.getRange(await this._id(oid),offset,size,o);
+    if(BigInt(bytes.length)!==size)throw fail();
+    let cursor=0;
+    for(let pos=0,index=first;pos<bytes.length;pos+=CIPHER_BLOCK,index++){
+      const plain=await this.codec.decryptBlock(oid,index,bytes.subarray(pos,pos+CIPHER_BLOCK));
+      const begin=index===first?Number(at%block):0;
+      const seen=plain.subarray(begin,begin+expected.length-cursor);
+      if(seen.some((value,i)=>value!==expected[cursor+i]))throw fail();
+      cursor+=seen.length;
+    }
+    if(cursor!==expected.length)throw fail();
+    return {offset,bytes};
   }
   async _mergeCompare(encryptedID,wire,compareOffset,compare,o){
     if(!wire.compare?.length)return {compareOffset,compare};
@@ -82,41 +88,26 @@ export class EncryptedClient {
     const {data}=await this.raw.getRange(await this._id(oid),offset,length,o);
     return {cipher:data,plain:await this.codec.decryptBlock(oid,index,data)};
   }
-  async _read(oid,offset,length,o={},sink=null) {
-    offset=BigInt(offset);
-    if(length!==null)length=BigInt(length);
-    if(offset<0n||(length!==null&&(length<0n||offset+length>0xffffffffffffffffn)))throw RangeError('Invalid encrypted range');
-    const rawInfo=await this._stat(oid,o), info=this._info(rawInfo);
-    const count=clipped(offset,length??info.length,info.length);
-    if(!sink&&count>BigInt(MAX_OBJECT))throw RangeError('Use getRangeTo for payloads above 16 MiB');
-    const out=sink?null:new Uint8Array(Number(count));
-    // Iterate in object coordinates so adjacent slices never fetch the same frame.
-    for(let at=offset;at<offset+count;){
-      const index=at/BigInt(PLAIN_BLOCK);
-      const {plain}=await this._block(oid,index,rawInfo,o);
-      const begin=Number(at%BigInt(PLAIN_BLOCK));
-      const take=Math.min(PLAIN_BLOCK-begin,Number(offset+count-at));
-      if(plain.length<begin+take)throw Error('Short encrypted frame');
-      const part=plain.subarray(begin,begin+take);
-      if(sink)await sink(part);
-      else out.set(part,Number(at-offset));
-      at+=BigInt(take);
-    }
-    return {data:out,info};
+  async get(oid,o={}) {return this.getRange(oid,0n,0xffffffffffffffffn,o)}
+  async getRange(oid,offset,length,o={}) {
+    // All frames of one GET must come from the same raw snapshot.
+    const chunks=[];let size=0;
+    const info=await this.getRangeTo(oid,offset,length,part=>{
+      size+=part.length;
+      if(size>MAX_OBJECT)throw RangeError('Use getRangeTo for payloads above 16 MiB');
+      chunks.push(part);
+    },o);
+    const data=new Uint8Array(size);let at=0;
+    for(const part of chunks){data.set(part,at);at+=part.length}
+    return {data,info};
   }
-  get(oid,o={}) {return this._read(oid,0n,null,o)}
-  async getRange(oid,offset,length,o={}) {return this._read(oid,offset,BigInt(length),o)}
-  async getTo(oid,sink,o={}) {
-    if(typeof sink!=='function')throw TypeError('Invalid sink');
-    return (await this._read(oid,0n,null,o,sink)).info;
-  }
+  async getTo(oid,sink,o={}) {return this.getRangeTo(oid,0n,0xffffffffffffffffn,sink,o)}
   async getRangeTo(oid,offset,length,sink,o={}) {
-    if(typeof sink!=='function')throw TypeError('Invalid sink');
-    return (await this._read(oid,offset,BigInt(length),o,sink)).info;
+    return this.getRangeToMatching(oid,offset,length,null,sink,o);
   }
   async getRangeToMatching(oid,offset,length,condition,sink,o={}) {
     offset=BigInt(offset);length=BigInt(length);
-    if(offset<0n||length<0n||typeof sink!=='function')throw RangeError('Invalid encrypted read');
+    if(offset<0n||length<0n||offset+length>0xffffffffffffffffn||typeof sink!=='function')throw RangeError('Invalid encrypted read');
     const encryptedID=await this._id(oid),rawInfo=await this.raw.stat(encryptedID,o);
     const info=this._info(rawInfo),count=clipped(offset,length,info.length);
     if(condition?.length!=null&&BigInt(condition.length)!==info.length)throw Error('Read condition failed');
@@ -125,41 +116,28 @@ export class EncryptedClient {
       const expected=await dataBytes(condition.bytes),at=BigInt(condition.offset??0n);
       if(at<0n||at+BigInt(expected.length)>info.length)throw Error('Read condition failed');
       if(expected.length){
-        const first=at/BigInt(PLAIN_BLOCK),last=(at+BigInt(expected.length)-1n)/BigInt(PLAIN_BLOCK);
-        const frames=[];let cursor=0;
-        for(let index=first;index<=last;index++){
-          const {cipher,plain}=await this._block(oid,index,rawInfo,o);
-          frames.push(cipher);
-          const start=index*BigInt(PLAIN_BLOCK),begin=at>start?Number(at-start):0;
-          const end=at+BigInt(expected.length)-start<BigInt(plain.length)?Number(at+BigInt(expected.length)-start):plain.length;
-          const seen=plain.subarray(begin,end);
-          if(seen.length!==end-begin||seen.some((value,i)=>value!==expected[cursor+i]))throw Error('Read condition failed');
-          cursor+=seen.length;
-        }
-        const size=frames.reduce((sum,frame)=>sum+frame.length,0);
-        if(size>1<<20)throw RangeError('Encrypted read comparison exceeds the protocol limit');
-        compare=new Uint8Array(size);let writeAt=0;for(const frame of frames){compare.set(frame,writeAt);writeAt+=frame.length}
-        compareOffset=this.codec.cipherOffset(first);
+        const guard=await this._comparison(oid,at,expected,rawInfo,o,()=>Error('Read condition failed'));
+        compare=guard.bytes;compareOffset=guard.offset;
       }
     }
     const wireCondition={length:rawInfo.length,offset:compareOffset,bytes:compare};
-    if(count===0n){await this.raw.getRangeToMatching(encryptedID,0n,0n,wireCondition,async()=>{},o);return info}
-    const first=offset/BigInt(PLAIN_BLOCK),last=(offset+count-1n)/BigInt(PLAIN_BLOCK);
-    const start=this.codec.cipherOffset(first);
-    const end=last===info.length/BigInt(PLAIN_BLOCK)&&info.length%BigInt(PLAIN_BLOCK)!==0n
-      ?rawInfo.length:this.codec.cipherOffset(last+1n);
+    if(count===0n&&info.length!==0n){await this.raw.getRangeToMatching(encryptedID,0n,0n,wireCondition,async()=>{},o);return info}
+    // An empty encrypted value still contains one authenticated frame.
+    const first=count?offset/BigInt(PLAIN_BLOCK):0n,last=count?(offset+count-1n)/BigInt(PLAIN_BLOCK):0n;
+    const start=this.codec.cipherOffset(first),limit=this.codec.cipherOffset(last+1n);
+    const end=limit<rawInfo.length?limit:rawInfo.length;
     let frameIndex=first,pending=new Uint8Array(),delivered=0n;
     const consume=async part=>{
       const merged=new Uint8Array(pending.length+part.length);merged.set(pending);merged.set(part,pending.length);pending=merged;
       while(frameIndex<=last){
-        const frameSize=frameIndex===info.length/BigInt(PLAIN_BLOCK)&&info.length%BigInt(PLAIN_BLOCK)!==0n
-          ?Number(rawInfo.length-this.codec.cipherOffset(frameIndex)):CIPHER_BLOCK;
+        const left=end-this.codec.cipherOffset(frameIndex);
+        const frameSize=left<BigInt(CIPHER_BLOCK)?Number(left):CIPHER_BLOCK;
         if(pending.length<frameSize)break;
         const frame=pending.subarray(0,frameSize),plain=await this.codec.decryptBlock(oid,frameIndex,frame);
         const blockStart=frameIndex*BigInt(PLAIN_BLOCK),begin=offset>blockStart?Number(offset-blockStart):0;
         const stop=offset+count-blockStart<BigInt(plain.length)?Number(offset+count-blockStart):plain.length;
         if(stop>begin){const output=plain.subarray(begin,stop);await sink(output);delivered+=BigInt(output.length)}
-        pending=pending.slice(frameSize);frameIndex++;
+        pending=pending.subarray(frameSize);frameIndex++;
       }
     };
     await this.raw.getRangeToMatching(encryptedID,start,end-start,wireCondition,consume,o);
@@ -182,77 +160,77 @@ export class EncryptedClient {
     const cipher=await this.codec.encryptObject(oid,plain);
     return this._info(await this.raw.put(encryptedID,cipher,wire));
   }
-  async _putRange(oid,offset,value,o={}) {
-    offset=BigInt(offset);const data=await dataBytes(value);
-    if(offset<0n||offset+BigInt(data.length)>0xffffffffffffffffn)throw RangeError('Invalid encrypted range');
-    const encryptedID=await this._id(oid);
-    let rawInfo;
-    try {rawInfo=await this.raw.stat(encryptedID,o)} catch(error){
-      if(!isMissing(error))throw error;
-      if(offset+BigInt(data.length)>BigInt(MAX_OBJECT))throw RangeError('Sparse encrypted write too large');
-      const plain=new Uint8Array(Number(offset)+data.length);plain.set(data,Number(offset));
-      return this.put(oid,plain,{...o,absent:true});
-    }
-    if(o.absent)throw Error('Encrypted write requires an absent object');
-    const oldLength=this.codec.plainLength(rawInfo.length);
-    if(data.length===0){await this._wireOptions(oid,o,rawInfo);return this._info(rawInfo)}
-    if(offset%BigInt(PLAIN_BLOCK)===0n&&data.length%PLAIN_BLOCK===0){
-      for(let attempt=0;attempt<64;attempt++){
-        rawInfo=await this.raw.stat(encryptedID,o);
-        if(offset+BigInt(data.length)>this.codec.plainLength(rawInfo.length))break;
-        const wire=await this._wireOptions(oid,o,rawInfo),frames=[];
-        const first=offset/BigInt(PLAIN_BLOCK);
-        for(let at=0;at<data.length;at+=PLAIN_BLOCK)
-          frames.push(await this.codec.encryptBlock(oid,first+BigInt(at/PLAIN_BLOCK),data.subarray(at,at+PLAIN_BLOCK)));
-        const cipher=new Uint8Array(frames.length*CIPHER_BLOCK);
-        for(let index=0;index<frames.length;index++)cipher.set(frames[index],index*CIPHER_BLOCK);
-        try{return this._info(await this.raw.putRange(encryptedID,this.codec.cipherOffset(first),cipher,{...wire,expectedLength:rawInfo.length}))}
-        catch(error){if(!isConflict(error))throw error}
+  async _writeRange(oid,offset,data,o,expected=null) {
+    offset=BigInt(offset);
+    const end=offset+BigInt(data.length);
+    if(offset<0n||end>0xffffffffffffffffn)throw RangeError('Invalid encrypted range');
+    const encryptedID=await this._id(oid),block=BigInt(PLAIN_BLOCK);
+    const comparison=o.compare==null?null:await dataBytes(o.compare),at=BigInt(o.compareOffset??0);
+    for(let attempt=0;attempt<64;attempt++){
+      let rawInfo;
+      try{rawInfo=await this.raw.stat(encryptedID,o)}catch(error){
+        if(!isMissing(error))throw error;
+        if(expected?.some(byte=>byte!==0))throw failedCondition();
+        if(offset===0n)return this.put(oid,data,{...o,absent:true});
+        if(end>BigInt(MAX_OBJECT))throw RangeError('Sparse encrypted write too large');
+        const plain=new Uint8Array(Number(end));plain.set(data,Number(offset));
+        return this.put(oid,plain,{...o,absent:true});
       }
-    }
-    let cursor=0n;
-    let publicOptions=o;
-    // Fill sparse gaps one block at a time; each block publication is atomic.
-    const first=oldLength<offset?oldLength:offset;
-    for(let block=first/BigInt(PLAIN_BLOCK);block*BigInt(PLAIN_BLOCK)<offset+BigInt(data.length);block++){
-      const blockStart=block*BigInt(PLAIN_BLOCK), pieceStart=offset>blockStart?offset:blockStart;
-      const pieceEnd=offset+BigInt(data.length)<blockStart+BigInt(PLAIN_BLOCK)?offset+BigInt(data.length):blockStart+BigInt(PLAIN_BLOCK);
-      const hasData=pieceEnd>pieceStart;
-      for(let attempt=0;;attempt++){
-        if(attempt>=64)throw Error('Encrypted write contention');
-        rawInfo=await this.raw.stat(encryptedID,o);
-        const wire=await this._wireOptions(oid,publicOptions,rawInfo);
-        const logical=this.codec.plainLength(rawInfo.length);
-        if(blockStart>logical)throw Error('Encrypted sparse gap');
-        const old=await this._block(oid,block,rawInfo,o);
-        const required=hasData?Number(pieceEnd-blockStart):0;
-        const size=Math.max(old.plain.length,required,blockStart<offset?Number((offset-blockStart)<BigInt(PLAIN_BLOCK)?offset-blockStart:BigInt(PLAIN_BLOCK)):0);
-        if(size>PLAIN_BLOCK)throw Error('Encrypted block overflow');
-        const next=new Uint8Array(size);next.set(old.plain);
-        if(hasData){
-          const begin=Number(pieceStart-offset),end=Number(pieceEnd-offset);
-          next.set(data.subarray(begin,end),Number(pieceStart-blockStart));
+      if(o.absent)throw Error('Encrypted write requires an absent object');
+      const length=this.codec.plainLength(rawInfo.length);
+      if(o.expectedLength!=null&&BigInt(o.expectedLength)!==length)throw failedCondition();
+      if(comparison&&(at<0n||at+BigInt(comparison.length)>length))throw failedCondition();
+      if(!data.length){await this._wireOptions(oid,o,rawInfo);return this._info(rawInfo)}
+      let first=(length<offset?length:offset)/block,limit=end;
+      if(comparison?.length){
+        if(at/block<first)first=at/block;
+        if(at+BigInt(comparison.length)>limit)limit=at+BigInt(comparison.length);
+      }
+      const start=this.codec.cipherOffset(first),base=first*block;
+      const wire={...o,expectedLength:rawInfo.length};
+      delete wire.compare;delete wire.compareOffset;
+      if(attempt)wire.requestId=newID();
+      // Whole frames need no old payload. For partial frames or a predicate
+      // take one snapshot, then compare the entire affected ciphertext span.
+      const direct=!expected&&!comparison?.length&&offset<=length&&offset===base&&(end%block===0n||end>=length);
+      let before=new Uint8Array(),plain=data;
+      if(!direct){
+        const stop=this.codec.cipherOffset((limit+block-1n)/block);
+        const size=(stop<rawInfo.length?stop:rawInfo.length)-start;
+        if(size>BigInt(MAX_OBJECT)||limit-base>BigInt(MAX_OBJECT))throw RangeError('Encrypted comparison too large');
+        if(size){
+          const got=await this.raw.getRange(encryptedID,start,size,o);
+          if(got.info.length!==rawInfo.length||BigInt(got.data.length)!==size)continue;
+          before=got.data;
         }
-        if(next.length===old.plain.length&&next.every((v,i)=>v===old.plain[i]))break;
-        const frame=await this.codec.encryptBlock(oid,block,next);
-        try {
-          if(frame.length===old.cipher.length){
-            await this.raw.cas(encryptedID,this.codec.cipherOffset(block),old.cipher,frame,{...wire,scope:'range'});
-          }else{
-            const condition=await this._mergeCompare(encryptedID,wire,this.codec.cipherOffset(block),old.cipher,o);
-            await this.raw.putRange(encryptedID,this.codec.cipherOffset(block),frame,{
-              ...wire,expectedLength:rawInfo.length,...condition,
-            });
-          }
-          publicOptions={};
-          break;
-        } catch(error){if(!isConflict(error))throw error}
+        const oldSize=size?Number(this.codec.plainLength(size)):0;
+        plain=new Uint8Array(Math.max(oldSize,Number(end-base)));
+        for(let pos=0,i=0;pos<before.length;pos+=CIPHER_BLOCK,i++){
+          plain.set(await this.codec.decryptBlock(oid,first+BigInt(i),before.subarray(pos,pos+CIPHER_BLOCK)),i*PLAIN_BLOCK);
+        }
+        if(comparison?.some((v,i)=>plain[Number(at-base)+i]!==v))throw failedCondition();
+        if(expected?.some((v,i)=>plain[Number(offset-base)+i]!==v))throw failedCondition();
+        plain.set(data,Number(offset-base));
       }
-      if(hasData)cursor+=pieceEnd-pieceStart;
+      const cipher=new Uint8Array(Number(this.codec.cipherLength(plain.length)));
+      for(let pos=0,i=0;pos<plain.length;pos+=PLAIN_BLOCK,i++){
+        cipher.set(await this.codec.encryptBlock(oid,first+BigInt(i),plain.subarray(pos,pos+PLAIN_BLOCK)),i*CIPHER_BLOCK);
+      }
+      try{
+        if(direct||before.length!==cipher.length&&before.length<=(1<<20)){
+          if(before.length){wire.compareOffset=start;wire.compare=before}
+          return this._info(await this.raw.putRange(encryptedID,start,cipher,wire));
+        }
+        // CAS compares bytes beyond EOF as zero. Bind the old length too.
+        if(before.length!==cipher.length){
+          const padded=new Uint8Array(cipher.length);padded.set(before);before=padded;
+        }
+        return this._info(await this.raw.cas(encryptedID,start,before,cipher,{...wire,scope:'range'}));
+      }catch(error){if(!isConflict(error))throw error}
     }
-    return this.stat(oid,o);
+    throw Error('Encrypted write contention');
   }
-  putRange(oid,offset,data,o={}) {return this._putRange(oid,offset,data,o)}
+  async putRange(oid,offset,data,o={}) {return this._writeRange(oid,offset,await dataBytes(data),o)}
   async append(oid,value,o={}) {
     const data=await dataBytes(value),encryptedID=await this._id(oid),publicID=o.requestId??newID();
     const prior=this.appendAttempts.get(publicID);
@@ -369,8 +347,11 @@ export class EncryptedClient {
   }
   async cas(oid,offset,expected,replacement,o={}) {
     offset=BigInt(offset);expected=await dataBytes(expected);replacement=await dataBytes(replacement);
+    if(o.scope!=='object'&&o.scope!==1){
+      if(expected.length!==replacement.length)throw RangeError('Invalid CAS range');
+      return this._writeRange(oid,offset,replacement,o,expected);
+    }
     for(let attempt=0;attempt<64;attempt++){
-    if(o.scope==='object'||o.scope===1){
       if(offset!==0n)throw RangeError('Invalid CASObject');
       const encryptedID=await this._id(oid);
       let oldCipher,oldPlain,rawInfo;
@@ -381,29 +362,6 @@ export class EncryptedClient {
       const wireOptions=await this._wireOptions(oid,o,rawInfo);
       try{return this._info(await this.raw.cas(encryptedID,0n,oldCipher,nextCipher,{...wireOptions,scope:'object'}))}
       catch(error){if(isConflict(error))continue;throw error}
-    }
-    if(expected.length!==replacement.length)throw RangeError('Invalid CAS range');
-    if(expected.length===0)return this.stat(oid,o);
-    const encryptedID=await this._id(oid),rawInfo=await this.raw.stat(encryptedID,o);
-    const plainLength=this.codec.plainLength(rawInfo.length);
-    if(offset<0n||offset+BigInt(expected.length)>plainLength)throw Error('CAS compare failed');
-    const first=offset/BigInt(PLAIN_BLOCK),last=(offset+BigInt(expected.length)-1n)/BigInt(PLAIN_BLOCK);
-    const oldFrames=[],nextFrames=[];
-    for(let index=first;index<=last;index++){
-      const {cipher,plain}=await this._block(oid,index,rawInfo,o);
-      const blockStart=index*BigInt(PLAIN_BLOCK);
-      const from=offset>blockStart?offset:blockStart;
-      const to=offset+BigInt(expected.length)<blockStart+BigInt(plain.length)?offset+BigInt(expected.length):blockStart+BigInt(plain.length);
-      const begin=Number(from-offset),end=Number(to-offset),blockOffset=Number(from-blockStart);
-      const seen=plain.subarray(blockOffset,blockOffset+end-begin);
-      if(seen.length!==end-begin||seen.some((v,i)=>v!==expected[begin+i]))throw Error('CAS compare failed');
-      const next=plain.slice();next.set(replacement.subarray(begin,end),blockOffset);
-      oldFrames.push(cipher);nextFrames.push(await this.codec.encryptBlock(oid,index,next));
-    }
-    const join=chunks=>{const out=new Uint8Array(chunks.reduce((n,c)=>n+c.length,0));let at=0;for(const c of chunks){out.set(c,at);at+=c.length}return out};
-    const wireOptions=await this._wireOptions(oid,o,rawInfo);
-    try{return this._info(await this.raw.cas(encryptedID,this.codec.cipherOffset(first),join(oldFrames),join(nextFrames),{...wireOptions,scope:'range'}))}
-    catch(error){if(isConflict(error))continue;throw error}
     }
     throw Error('Encrypted CAS contention');
   }
