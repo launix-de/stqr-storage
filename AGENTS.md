@@ -1,5 +1,12 @@
 NEVER EDIT THIS FILE "AGENTS.md" IF YOU ARE NOT A HUMAN!!!!
 
+Specification authority
+=======================
+
+No one may extend STQR_Architecture.md. Only minimal corrections explicitly
+authorized by the project owner are permitted. Report discrepancies to the
+owner. Never rewrite the specification to match an implementation.
+
 Coding Rules
 ============
 
@@ -47,12 +54,20 @@ Formats must follow the following rules:
  - backwards compatibility with older versions of the format but with the goal to migrate to newer format either by a central client-side migration routine on client connect or per objekt during writes - depending on the situation)
  - keep object ids as stable as possible to avoid big data movements on simple write operations (prefer range-put and cas over multiple version copies)
  - distribute object ids over the full numeric range (no id+1, rather use hashes) to support striping of the data
- - prefer splitting large objects into multiple ones <= 1MB (there is no server-side limit and exceptions like big metadata records or no-split up to 4MB are allowed)
+ - **Performance recommendation for formats only.** Choose block sizes for efficient readahead and striping across distinct stable keys. For payloads larger than 3 MiB, we recommend 1 MiB chunks, each stored under a different key. Payloads smaller than 4 MiB may also stay in one object.
  - formats must be self-contained and usable even after bucket rename/cow-copies (no hashing of the bucket name into object IDs e.g.)
  - keep the number of hops (number of successive reads over linked objects) as minimal as possible to avoid delays (e.g. instead of metadata -> chunkmap -> chunk, use a flexible-length part of the metadata at the end to store the chunkmap)
  - provide a dashboard plugin for each format so the user can examine and manipulate
  - when the format is established, benchmark it on the server and improve the server's handling of your format by working on the generic bucket objects handling (e.g. introducing more parallelity, microtune the implementation of the operators) - no format-specific messages
  - do not sync every write unless its API contract guarantees persistence (like in S3 PUT); bundle writes when the contract allows it. Unsynced writes may become durable through a later checkpoint, but must not be assumed to persist without one.
+
+The client must preserve the API command, key, range and conditions chosen
+by the caller. The client library, protocol and storage layer must preserve object sizes and
+each requested read or write as one logical operation. Never impose a fixed
+size limit, truncate a request or split it into independent KV operations.
+Only encryption may widen a range to block boundaries. Return only the
+requested plaintext. For writes, protect any partial boundary blocks with
+one CAS covering the entire aligned range.
 
 Further invariants for coding at the server's mechanisms:
 
