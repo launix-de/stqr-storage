@@ -135,7 +135,7 @@ start dnsmasq, or mount any host filesystem.
 ./networkboot/prepare-system ubuntu /path/to/ubuntu.iso
 ```
 
-The tool creates the temporary `ubuntu-bd` disk, starts an exclusive NBD export and opens the installer
+The tool creates the temporary `ubuntu-bd` disk, starts an NBD export and opens the installer
 in QEMU. Defaults are a sparse **32-GiB disk**, **4 GiB RAM**, **two vCPUs** and
 legacy BIOS. The installer sees an ordinary writable virtual disk (usually
 `/dev/vda`). Partition and format that virtual disk normally, for example with
@@ -663,9 +663,8 @@ with small I/O dispatched directly through native ranged operations. There is no
 stripe list or client payload cache. All named devices in one bucket are separate
 NBD exports; the boot helper selects `disk.raw` by default (`--device` overrides).
 The standalone `stqr-nbd` CLI supports creating/listing named devices and serving
-them on one socket. The exporter uses explicit bucket durability barriers. It holds exclusive bucket maintenance;
-other clients cannot open the disk behind the writer. No second writer is
-permitted. A failed or lost exclusion session cannot reconnect and resume writes.
+them on one socket. Assign one QEMU client per disk at launch. The exporter
+does not check ownership. FLUSH and FUA use the native STQR Sync operation.
 
 ### Clear and clone
 

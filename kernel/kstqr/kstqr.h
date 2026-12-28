@@ -6,6 +6,8 @@
 #include <linux/hashtable.h>
 #include <linux/list.h>
 #include <linux/mutex.h>
+#include <linux/semaphore.h>
+#include "writeback_retry.h"
 #include <linux/spinlock.h>
 #include <linux/workqueue.h>
 #include "invalidation_queue.h"
@@ -91,6 +93,12 @@ struct ks_entry {
 	u8 kind;
 };
 struct ks_fs {
+	struct semaphore wb_slots;
+	atomic64_t wb_pending, wb_deferred, wb_acked;
+	spinlock_t wb_diag_lock;
+	unsigned long wb_last_ino;
+	u64 wb_last_offset;
+	int wb_last_error;
 	struct ks_fs *lower, *parent;
 	struct mutex overlay_lock, overlay_cache_lock;
 	struct ks_overlay_state *overlay_state;
@@ -133,6 +141,8 @@ struct ks_inode {
 	struct mutex reference_lock;
 	struct ks_file_reference *reference;
 	spinlock_t writeback_lock;
+	struct semaphore wb_slots;
+	struct ks_writeback_retry wb_retry;
 	struct list_head writeback_pending;
 	struct list_head mount_list;
 	u64 invalidated_generation;

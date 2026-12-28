@@ -135,7 +135,7 @@ static void async_sync_progress(stqr_client *);
 static void async_sync_cancel_all(stqr_client *,int);
 static void async_sync_reconnect_failure(stqr_client *,struct sq_channel *,int);
 static void async_arm_deadline(stqr_client *);
-static unsigned async_retry_wait(stqr_client *,unsigned);
+static stqr_u64 async_next_wake(stqr_client *);
 static int async_retry_progress(stqr_client *);
 static void route_free(struct sq_route *r) {
     if (!r) return;
@@ -2099,17 +2099,24 @@ static int poll_active(stqr_client *c, unsigned ms) {
     struct buf m = {0}; unsigned opcode, kind; int err;
     if (!c || !c->socket) return -ENOTCONN;
     int retry=async_retry_progress(c);if(retry)return retry;
-    ms=async_retry_wait(c,ms);
     struct sq_receive *r=receive_state(c);
-    if(r->started&&c->timeout){stqr_u64 elapsed=sq_now_ms()-r->progressed;unsigned left=elapsed>=c->timeout?0:c->timeout-(unsigned)elapsed;if(ms>left)ms=left;}
+    stqr_u64 due=async_next_wake(c),now=sq_now_ms();
+    if(due && due<now+ms)ms=due>now?(unsigned)(due-now):0;
     err = sq_wait(c->socket, ms);
     /* A signal can interrupt the wait before any byte is consumed. The socket
      * and its in-flight mutations still belong to this session; closing it
      * here would turn a local cancellation into an unknown write outcome. */
     if(err==-EINTR)return err;
     if(err<0){broken_error(c,err);return err;}
-    if(!err){retry=async_retry_progress(c);if(retry)return retry;}
-    if(!err&&(!r->started||!c->timeout||sq_now_ms()-r->progressed<c->timeout))return 0;
+    if(!err) {
+        now=sq_now_ms();
+        retry=async_retry_progress(c);if(retry)return retry;
+        if(!due || now<due)return 0;
+        /* Never release the completion buffer while a late reply could
+         * still access it. Fail only this owner through normal teardown,
+         * preserving uncertain mutations for reconciliation. */
+        if(!r->started){broken_error(c,-ETIMEDOUT);return -ETIMEDOUT;}
+    }
     /* At expiry try available bytes before declaring timeout: arrival may race
      * readiness. Otherwise an idle owner needs no extra transport worker. */
     err = frame_recv(c, &m, 1);

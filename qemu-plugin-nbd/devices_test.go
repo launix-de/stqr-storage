@@ -249,19 +249,6 @@ func TestStripedDevices(t *testing.T) {
 	if e = c.ReadAt(ctx, a, got, a.Size); e != client.ErrRange {
 		t.Fatal("bounds", e)
 	}
-	release, e := c.claim(a.ID, false)
-	if e != nil {
-		t.Fatal(e)
-	}
-	if _, e = c.claim(a.ID, false); e != ErrBusy {
-		t.Fatal("duplicate writer", e)
-	}
-	release()
-	release, e = c.claim(a.ID, false)
-	if e != nil {
-		t.Fatal(e)
-	}
-	release()
 }
 func TestCollectWithoutSegmentLists(t *testing.T) {
 	ctx := context.Background()

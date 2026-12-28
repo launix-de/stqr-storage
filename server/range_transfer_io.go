@@ -69,7 +69,7 @@ func (s *Server) beginTransferIO(ctx context.Context, v *volume.Volume) (func(),
 			lanes = 1
 		} else if sampled {
 			stats, _, err := v.TryCapacityStats()
-			lanes = transferLanes(s.ioPriority.users.Load(), stats, err)
+			lanes = transferLanes(v.ForegroundDemand(), stats, err)
 		}
 		limits.mu.Lock()
 		q := limits.volumes[v]

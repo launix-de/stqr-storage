@@ -32,7 +32,7 @@ struct sq_async {
     stqr_object_id object;
     unsigned op, wire_op, redirects, temporary;
     stqr_u64 offset, length, sequence, cut;
-    stqr_u64 retry_at, retry_deadline;
+    stqr_u64 retry_at, retry_deadline, reply_deadline;
     int mutation, fire, error, status, transport_failed, ranged;
     stqr_commit_mark mark, receipt_mark;
     struct buf body;
@@ -346,6 +346,15 @@ void stqr_set_readable_handler(stqr_client *c,void (*ready)(void *),void *arg) {
     save_channel(c);
     for(s=c->channels;s;s=s->next)if(s->socket)sq_set_readable(s->socket,ready,arg);
 }
+/* A request can stall before the first byte or between stream messages.
+ * Keep its wakeup on the existing owner socket, even when other requests
+ * are submitted on that socket. A fire-and-forget write expects no reply
+ * after its optional routing lookup. */
+static void async_expect_reply(stqr_client *c,struct sq_async *p) {
+    if(!c->readable || !c->timeout || (p->fire && !p->body.lookup))return;
+    p->reply_deadline=sq_now_ms()+c->timeout;
+    async_arm_deadline(c);
+}
 static int async_send(stqr_client *c,struct sq_async *p) {
     struct buf wrapped={0};struct buf *body=&p->body;
     int err,submitted=0;
@@ -357,6 +366,7 @@ static int async_send(stqr_client *c,struct sq_async *p) {
         p->channel=c->active;p->wire_op=0x10b;
         err=message_send_tracked(c,1,p->wire_op,p->id,&query,&submitted);
         p->transport_failed=err&&submitted;
+        if(!err)async_expect_reply(c,p);
         return err;
     }
     if(p->mutation>1)c->accepted_visibility=1;
@@ -386,6 +396,7 @@ static int async_send(stqr_client *c,struct sq_async *p) {
         if(p->mutation&&unknown_record(c,p))c->durability_lost=1;
         return p->mutation?-EINPROGRESS:err;
     }
+    async_expect_reply(c,p);
     return 0;
 }
 static int async_submit_scoped(stqr_client *c,unsigned op,struct buf *body,stqr_id id,
@@ -540,31 +551,23 @@ static int async_fence_write_failed(stqr_client *c,const struct sq_async *fence)
         if(p->fire&&p->channel==fence->channel&&p->sequence<=fence->cut&&p->error)return 1;
     return 0;
 }
-static unsigned async_retry_wait(stqr_client *c,unsigned wait) {
-    stqr_u64 now=sq_now_ms();
-    for(unsigned i=0;i<64;i++)for(struct sq_async *p=c->async[i];p;p=p->next)
-        if(p->channel==c->active&&p->retry_at) {
-            unsigned left=p->retry_at>now?(unsigned)(p->retry_at-now):0;
-            if(left<wait)wait=left;
-        }
-    return wait;
-}
-/* Share the existing readiness wakeup with partial-frame inactivity. Any
- * parser progress/cancellation re-arms the earliest remaining retry, so no
- * background thread, blocking callback or new transport API is required. */
-static void async_arm_deadline(stqr_client *c) {
-    if(!c||!c->socket)return;
-    struct sq_receive *r=receive_state(c);stqr_u64 now=sq_now_ms();unsigned wait=0;
-    if(r->started&&c->timeout) {
-        stqr_u64 elapsed=now-r->progressed;
-        wait=elapsed>=c->timeout?1:c->timeout-(unsigned)elapsed;
+/* A partial frame has its own byte-progress deadline. Until the frame
+ * completes we cannot attribute it to a particular in-flight request. */
+static stqr_u64 async_next_wake(stqr_client *c) {
+    struct sq_receive *r=receive_state(c);
+    stqr_u64 due=r->started && c->timeout ? r->progressed+c->timeout : 0;
+    for(unsigned i=0;i<64;i++)for(struct sq_async *p=c->async[i];p;p=p->next) {
+        if(p->channel!=c->active)continue;
+        if(p->retry_at && (!due || p->retry_at<due))due=p->retry_at;
+        if(!r->started && p->reply_deadline && (!due || p->reply_deadline<due))
+            due=p->reply_deadline;
     }
-    for(unsigned i=0;i<64;i++)for(struct sq_async *p=c->async[i];p;p=p->next)
-        if(p->channel==c->active&&p->retry_at) {
-            unsigned left=p->retry_at>now?(unsigned)(p->retry_at-now):1;
-            if(!wait||left<wait)wait=left;
-        }
-    sq_receive_deadline(c->socket,wait);
+    return due;
+}
+static void async_arm_deadline(stqr_client *c) {
+    if(!c || !c->socket)return;
+    stqr_u64 due=async_next_wake(c),now=sq_now_ms();
+    sq_receive_deadline(c->socket,!due?0:due>now?(unsigned)(due-now):1);
 }
 static int async_retry_progress(stqr_client *c) {
     stqr_u64 now=sq_now_ms();
@@ -594,10 +597,16 @@ static int async_dispatch(stqr_client *c,unsigned kind,unsigned op,const stqr_u8
         p=async_find(c,parent);
         if(!p)return 0;
         if(op!=p->wire_op)return -EPROTO;
-        err=receive_body(&p->stream,m);return err?err:1;
+        err=receive_body(&p->stream,m);
+        if(!err)async_expect_reply(c,p);
+        return err?err:1;
     }
     if(kind!=2 || !(p=async_find(c,id)))return 0;
     if(op!=p->wire_op)return -EPROTO;
+    if(p->reply_deadline) {
+        p->reply_deadline=0;
+        async_arm_deadline(c);
+    }
     err=async_headers(c,p,m,&status);if(err)return err;
     c->status=status;
     int lookup=p->body.lookup;

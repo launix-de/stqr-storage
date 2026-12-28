@@ -33,7 +33,7 @@ shown above can be used for a dedicated non-administrator.
 Startup waits at most 25 seconds to connect. `--connect-timeout DURATION`
 adjusts that limit. The limit applies only before the export starts; a
 running NBD service is not stopped by it. The exporter holds no server-side
-bucket lease. Run only one writable exporter for a device at a time.
+bucket lease. Assign a single QEMU client to each named disk.
 
 Create the bucket and grant the user READ+WRITE first. Names resolve through
 the authenticated WebSocket upgrade; `--bucket-id` accepts a hexadecimal bucket ID instead. Flags precede
@@ -95,8 +95,8 @@ named device descriptors, their current stripes and the supplied opaque object
 roots, and removes orphan generations. It does not inspect a guest filesystem
 or discover application snapshots. A caller must preserve those references
 explicitly; collection must not run concurrently with open exports or writers.
-The catalog tracks writable and readonly local exports and rejects collection
-until the last one closes. It excludes new local export claims during the sweep.
+A live local NBD session prevents an offline sweep. A sweep that has already
+started finishes before new sessions can negotiate an export.
 Other processes must cooperate with that offline rule; the server does not
 hold a lease for the collector.
 
@@ -123,52 +123,32 @@ boundaries. Partial writes do not fetch/rewrite the whole stripe. A new sparse
 device writes only its descriptor. There is no client payload cache; repeated
 reads go to STQR. Guest operating systems can use their normal caches.
 
-## Durability and exclusion
+## Request ordering and durability
 
-Writes and catalog create/resize/cleanup use native accepted operations. An
-ordinary write acknowledgement confirms visibility, not physical persistence.
-NBD FLUSH and FUA request explicit bucket Sync barriers. Ordinary writes, resize,
-NBD DISC, connection close and exporter shutdown do not flush. A later FLUSH/FUA
-is required for durable completion; disconnecting is not a substitute for it.
+Assign one consumer per named disk when launching QEMU. The exporter neither
+checks for other writers nor advertises NBD multi-connection access to one
+device. Multiple named devices can share a bucket and one listening socket.
 
 Each connection pipelines up to 16 requests with at most 32 MiB of owned request
 and reply buffers by default. `Options.MaxInFlightRequests` and
-`Options.MaxInFlightBytes` configure those limits (the byte minimum is one 32-MiB
-maximum request). The reader applies backpressure before allocating a payload.
-Independent ranges proceed while another request waits for storage. Overlapping
-mutations/reads retain wire admission order; complete reply frames can arrive out
-of order and are identified by their NBD handles. Slow reply readers retain their
-buffer budget but do not retain completed storage dependencies.
+`Options.MaxInFlightBytes` configure those limits. The byte limit must allow one
+32 MiB request. The reader applies backpressure before allocating a payload.
+Overlapping reads and writes on that connection retain wire order whenever
+one request changes data. Independent requests may complete out of order.
+NBD handles identify the replies.
 
-FLUSH captures preceding admitted work across every export sharing the catalog;
-subsequent operations wait for the barrier. FUA holds one global reservation over
-its mutation and its single explicit fence. All stripe writes use accepted ACKs,
-including FUA, preserving the SDK's per-request busy/redirect retries and stable
-request identities. Errors remain NBD errors, including ENOSPC; the exporter
-never replays an uncertain mutation or an entire partly completed FUA request.
+Stripe writes and trims use STQR accepted acknowledgements. FLUSH waits for
+preceding writes and trims on the connection to finish. FUA also includes its
+own mutation. Both call the native STQR client's `Sync` once and report any
+failure to QEMU. Other requests can use the visible data while Sync waits for
+persistence. The SDK may cover accepted writes from other exports sharing the
+same bucket connection. No export waits for another export's NBD workers.
 
-The existing `PutAsync`/`PutRangeAsync` success-free API was evaluated and is not
-used here. It requires physical Sync before dependent reads/overlapping writes,
-which would add unwanted ordinary I/O barriers. It also exposes only the first
-aggregated deferred failure, without the complete failed subset needed to retry
-a multi-stripe FUA safely after busy/placement responses. Replaying all stripes
-could repeat successful or uncertain writes; ignoring failures could acknowledge
-lost data. Accepted ACKs retain visibility and individual retry results without
-a physical fence per ordinary write. There is no payload cache hiding these
-dependencies. Cancellation joins all admitted workers before
-releasing export ownership and never adds a close-time Sync. On Linux, native
-sockets also watch hang-up/error events without consuming input, so peer closure
-cancels work even while admission is waiting for its buffer budget. Other
-platforms and custom transports detect closure through normal I/O; server context
-cancellation still wakes blocked admission and joins workers.
-
-The exporter uses ordinary bucket object operations and per-operation grants.
-It admits one writer per named device on its local connection; different
-devices can proceed concurrently. The NBD multi-connection flag for concurrent
-writers to the same device is not advertised. Multiple exporters must
-coordinate device ownership as clients; STQR does not hold a bucket-wide lease.
-Reads, writes and Sync route to the owning cluster nodes as usual. A failed
-connection is handled by the SDK's request-result and explicit Sync rules.
+The exporter never replays an uncertain mutation or an entire partly completed
+FUA request. Ordinary writes, create, resize, cleanup, disconnect and shutdown
+do not force persistence. Issue FLUSH before disconnecting to confirm durability.
+Cancellation joins all admitted workers. On Linux, socket hang-up detection
+also cancels work while the reader is waiting for its buffer budget.
 
 Writable exports advertise NBD TRIM. Enable `discard=unmap` on QEMU's NBD block
 node (the networkboot builder does this automatically), then run `fstrim` inside

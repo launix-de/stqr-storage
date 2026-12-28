@@ -38,7 +38,7 @@ func optionReply(c net.Conn, opt, kind uint32, body []byte) error {
 	_, err := c.Write(body)
 	return err
 }
-func nbdNegotiate(ctx context.Context, c net.Conn, catalog *Catalog, opt Options) (Metadata, func(), error) {
+func nbdNegotiate(ctx context.Context, c net.Conn, catalog *Catalog, opt Options) (Metadata, error) {
 	flags := uint16(1 | 4 | 8)
 	if opt.ReadOnly {
 		flags |= 2
@@ -46,14 +46,14 @@ func nbdNegotiate(ctx context.Context, c net.Conn, catalog *Catalog, opt Options
 		flags |= 32 // NBD_FLAG_SEND_TRIM
 	}
 	if err := send(c, uint64(0x4e42444d41474943), nbdOptionMagic, uint16(3)); err != nil {
-		return Metadata{}, nil, err
+		return Metadata{}, err
 	}
 	var cf uint32
 	if err := binary.Read(c, binary.BigEndian, &cf); err != nil {
-		return Metadata{}, nil, err
+		return Metadata{}, err
 	}
 	if cf&1 == 0 || cf&^uint32(3) != 0 {
-		return Metadata{}, nil, errors.New("unsupported client flags")
+		return Metadata{}, errors.New("unsupported client flags")
 	}
 	lookup := func(name string) (Metadata, error) {
 		if name == "" {
@@ -68,97 +68,82 @@ func nbdNegotiate(ctx context.Context, c net.Conn, catalog *Catalog, opt Options
 		var magic uint64
 		var opcode, n uint32
 		if err := binary.Read(c, binary.BigEndian, &magic); err != nil {
-			return Metadata{}, nil, err
+			return Metadata{}, err
 		}
 		if err := binary.Read(c, binary.BigEndian, &opcode); err != nil {
-			return Metadata{}, nil, err
+			return Metadata{}, err
 		}
 		if err := binary.Read(c, binary.BigEndian, &n); err != nil {
-			return Metadata{}, nil, err
+			return Metadata{}, err
 		}
 		if magic != nbdOptionMagic || n > 65536 {
-			return Metadata{}, nil, errors.New("invalid NBD option")
+			return Metadata{}, errors.New("invalid NBD option")
 		}
 		body := make([]byte, n)
 		if _, err := io.ReadFull(c, body); err != nil {
-			return Metadata{}, nil, err
+			return Metadata{}, err
 		}
 		switch opcode {
 		case 1:
 			m, err := lookup(string(body))
 			if err != nil {
-				return m, nil, err
-			}
-			release, err := catalog.claim(m.ID, opt.ReadOnly)
-			if err != nil {
-				return m, nil, err
+				return m, err
 			}
 			err = send(c, m.Size, flags)
 			if err == nil && cf&2 == 0 {
 				_, err = c.Write(make([]byte, 124))
 			}
-			return m, release, err
+			return m, err
 		case 2:
 			optionReply(c, opcode, 1, nil)
-			return Metadata{}, nil, io.EOF
+			return Metadata{}, io.EOF
 		case 3:
 			if len(body) != 0 {
-				return Metadata{}, nil, client.ErrProtocol
+				return Metadata{}, client.ErrProtocol
 			}
 			devices, err := catalog.List(ctx)
 			if err != nil {
-				return Metadata{}, nil, err
+				return Metadata{}, err
 			}
 			for _, m := range devices {
 				entry := binary.BigEndian.AppendUint32(nil, uint32(len(m.Name)))
 				entry = append(entry, []byte(m.Name)...)
 				entry = append(entry, []byte(" "+m.Manufacturer+" "+m.Model)...)
 				if err = optionReply(c, opcode, 2, entry); err != nil {
-					return Metadata{}, nil, err
+					return Metadata{}, err
 				}
 			}
 			if err = optionReply(c, opcode, 1, nil); err != nil {
-				return Metadata{}, nil, err
+				return Metadata{}, err
 			}
 		case 6, 7:
 			if len(body) < 6 {
-				return Metadata{}, nil, client.ErrProtocol
+				return Metadata{}, client.ErrProtocol
 			}
 			nameLen := binary.BigEndian.Uint32(body)
 			if nameLen > uint32(len(body)-6) {
-				return Metadata{}, nil, client.ErrProtocol
+				return Metadata{}, client.ErrProtocol
 			}
 			at := 4 + int(nameLen)
 			count := int(binary.BigEndian.Uint16(body[at:]))
 			if len(body) != at+2+2*count {
-				return Metadata{}, nil, client.ErrProtocol
+				return Metadata{}, client.ErrProtocol
 			}
 			m, err := lookup(string(body[4:at]))
 			if err != nil {
 				if !errors.Is(err, client.ErrNotFound) {
-					return m, nil, err
+					return m, err
 				}
 				if err = optionReply(c, opcode, 0x80000006, nil); err != nil {
-					return m, nil, err
+					return m, err
 				}
 				continue
 			}
-			var release func()
-			if opcode == 7 {
-				release, err = catalog.claim(m.ID, opt.ReadOnly)
-				if err != nil {
-					if err = optionReply(c, opcode, 0x80000002, nil); err != nil {
-						return m, nil, err
-					}
-					continue
-				}
-			}
-			fail := func(e error) (Metadata, func(), error) { return m, release, e }
 			export := binary.BigEndian.AppendUint16(nil, 0)
 			export = binary.BigEndian.AppendUint64(export, m.Size)
 			export = binary.BigEndian.AppendUint16(export, flags)
 			if err = optionReply(c, opcode, 3, export); err != nil {
-				return fail(err)
+				return m, err
 			}
 			for _, item := range []struct {
 				kind uint16
@@ -167,7 +152,7 @@ func nbdNegotiate(ctx context.Context, c net.Conn, catalog *Catalog, opt Options
 				data := binary.BigEndian.AppendUint16(nil, item.kind)
 				data = append(data, []byte(item.text)...)
 				if err = optionReply(c, opcode, 3, data); err != nil {
-					return fail(err)
+					return m, err
 				}
 			}
 			blocks := binary.BigEndian.AppendUint16(nil, 3)
@@ -175,17 +160,17 @@ func nbdNegotiate(ctx context.Context, c net.Conn, catalog *Catalog, opt Options
 				blocks = binary.BigEndian.AppendUint32(blocks, v)
 			}
 			if err = optionReply(c, opcode, 3, blocks); err != nil {
-				return fail(err)
+				return m, err
 			}
 			if err = optionReply(c, opcode, 1, nil); err != nil {
-				return fail(err)
+				return m, err
 			}
 			if opcode == 7 {
-				return m, release, nil
+				return m, nil
 			}
 		default:
 			if err := optionReply(c, opcode, 0x80000001, nil); err != nil {
-				return Metadata{}, nil, err
+				return Metadata{}, err
 			}
 		}
 	}
@@ -205,20 +190,27 @@ func nbdSession(ctx context.Context, c net.Conn, catalog *Catalog, opt Options) 
 		}
 	}()
 
-	disk, release, err := nbdNegotiate(ctx, c, catalog, opt)
-	if release != nil {
-		defer release()
-	}
+	catalog.maintenance.RLock()
+	defer catalog.maintenance.RUnlock()
+	disk, err := nbdNegotiate(ctx, c, catalog, opt)
 	if err != nil {
 		return err
 	}
 	var workers sync.WaitGroup
 	// Close transport before joining: workers may be writing replies to a client
-	// which disconnected or stopped reading. Export ownership outlives every worker.
+	// which disconnected or stopped reading.
 	defer func() { cancel(); c.Close(); workers.Wait() }()
 	var replies sync.Mutex
 	budget := newRequestBudget(opt)
 	readonly := opt.ReadOnly
+	// Only the socket reader owns this bounded list. A request leaves it
+	// once its data is visible, before Sync and before sending the reply.
+	type request struct {
+		begin, end uint64
+		write      bool
+		done       chan struct{}
+	}
+	var pending []request
 	c.SetDeadline(time.Time{})
 	for {
 		var req [28]byte
@@ -256,15 +248,33 @@ func nbdSession(ctx context.Context, c net.Conn, catalog *Catalog, opt Options) 
 				return err
 			}
 		}
-		// Register in wire order, before starting the worker. FUA owns one
-		// global reservation spanning both mutation and explicit native fence.
-		all := cmd == 3 || (cmd == 1 || cmd == 4) && flags&1 != 0
-		wait, complete := catalog.reserveOperation(disk.ID, off, off+uint64(length), cmd != 0, all)
+		write := cmd == 1 || cmd == 4
+		fence := cmd == 3 || write && flags&1 != 0
+		end := off + uint64(length)
+		var before []chan struct{}
+		active := pending[:0]
+		for _, prev := range pending {
+			select {
+			case <-prev.done:
+				continue
+			default:
+			}
+			active = append(active, prev)
+			overlap := off < prev.end && prev.begin < end
+			if fence && prev.write || overlap && (write || prev.write) {
+				before = append(before, prev.done)
+			}
+		}
+		pending = active
+		var done chan struct{}
+		if write || cmd == 0 {
+			done = make(chan struct{})
+			pending = append(pending, request{off, end, write, done})
+		}
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
 			defer budget.release(charge)
-			defer complete()
 			code := uint32(0)
 			var err error
 			if flags&^uint16(1) != 0 {
@@ -278,40 +288,40 @@ func nbdSession(ctx context.Context, c net.Conn, catalog *Catalog, opt Options) 
 					code = 22
 				}
 			}
-			if err = wait(ctx); err != nil {
-				return
+			for _, prior := range before {
+				select {
+				case <-prior:
+				case <-ctx.Done():
+					return
+				}
 			}
 			if code == 0 {
-				switch cmd {
-				case 0:
-					err = catalog.readAt(ctx, disk, payload, off)
-				case 1:
-					if readonly {
-						code = 30
-					} else {
-						err = catalog.writeBlocks(ctx, disk, payload, off)
-						if flags&1 != 0 && ctx.Err() == nil {
-							err = errors.Join(err, catalog.store.Sync(ctx))
-						}
-					}
-				case 3:
+				switch {
+				case write && readonly:
+					code = 30
+				case cmd == 0:
+					err = catalog.ReadAt(ctx, disk, payload, off)
+				case cmd == 1:
+					err = catalog.WriteAt(ctx, disk, payload, off)
+				case cmd == 3:
 					if off != 0 || length != 0 {
 						code = 22
-					} else {
-						err = catalog.store.Sync(ctx)
 					}
-				case 4: // NBD_CMD_TRIM has no payload.
-					if readonly {
-						code = 30
-					} else {
-						err = catalog.trim(ctx, disk, off, uint64(length))
-						if flags&1 != 0 && ctx.Err() == nil {
-							err = errors.Join(err, catalog.store.Sync(ctx))
-						}
-					}
+				case cmd == 4:
+					err = catalog.Trim(ctx, disk, off, uint64(length))
 				default:
 					code = 22
 				}
+			}
+			if done != nil {
+				close(done)
+			}
+			if ctx.Err() != nil {
+				return
+			}
+			// Even a failed multi-stripe FUA may have accepted a prefix.
+			if code == 0 && fence {
+				err = errors.Join(err, catalog.Sync(ctx))
 			}
 			if err != nil {
 				code = 5
@@ -319,8 +329,6 @@ func nbdSession(ctx context.Context, c net.Conn, catalog *Catalog, opt Options) 
 					code = 28
 				}
 			}
-			// Causal completion depends on backend results, never on a slow reply reader.
-			complete()
 			replies.Lock()
 			defer replies.Unlock()
 			if err := send(c, uint32(0x67446698), code, handle); err != nil {

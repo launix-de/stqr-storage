@@ -147,7 +147,7 @@ func TestDaemonReplicaVolumeRelocationPreservesDataAndReceipts(t *testing.T) {
 				if err = r.sendReceipts(ctx, p, store, nil); err != nil {
 					t.Fatal(err)
 				}
-				rows, err := p.inventoryPage(store, nil)
+				rows, err := p.inventoryPage(store, nil, 32)
 				if err != nil || len(rows) != 32 {
 					t.Fatal("missing second page", err, len(rows))
 				}
@@ -632,6 +632,9 @@ func TestDaemonReplicaAutomaticVolumeDrain(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			// A continuously busy node must still detach a proven-empty disk.
+			retiring.node.ioPriority.users.Add(1)
+			defer retiring.node.ioPriority.users.Add(-1)
 			vid := loc.Volume.String()
 			if _, err := retiring.node.RemoveVolume(newID(), vid); err != nil {
 				t.Fatal(err)

@@ -150,9 +150,8 @@ func TestNBDReadScatterErrorCancelsSiblings(t *testing.T) {
 	}
 }
 
-// An admitted overlapping write cannot outlive a canceled read's callbacks.
-// Hold a callback after cancellation to prove the operation guard drains too.
-func TestNBDReadErrorDrainsBeforeReleasingGuard(t *testing.T) {
+// ReadAt owns its destination until every remaining callback has exited.
+func TestNBDReadErrorDrainsBeforeReturning(t *testing.T) {
 	s := &parallelStripeStore{testStore: newTestStore()}
 	c := NewCatalog(s)
 	m := Metadata{ID: client.ID{1}, Size: 2 * StripeSize}
@@ -190,16 +189,6 @@ func TestNBDReadErrorDrainsBeforeReleasingGuard(t *testing.T) {
 		t.Fatal("read returned before callback release", err)
 	default:
 	}
-	writeDone := make(chan error, 1)
-	go func() { writeDone <- c.WriteAt(ctx, m, []byte("next"), 0) }()
-	waitBlockOperations(t, c, 2)
-	select {
-	case err := <-done:
-		t.Fatal("read returned before callback release", err)
-	case err := <-writeDone:
-		t.Fatal("write passed undrained read guard", err)
-	case <-time.After(25 * time.Millisecond):
-	}
 	release <- struct{}{}
 	select {
 	case err := <-done:
@@ -208,14 +197,6 @@ func TestNBDReadErrorDrainsBeforeReleasingGuard(t *testing.T) {
 		}
 	case <-ctx.Done():
 		t.Fatal("read did not join")
-	}
-	select {
-	case err := <-writeDone:
-		if err != nil {
-			t.Fatal(err)
-		}
-	case <-ctx.Done():
-		t.Fatal("operation guard not released")
 	}
 	if s.active.Load() != 0 || s.syncs != 0 {
 		t.Fatal("callback leak or implicit sync")
