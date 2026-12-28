@@ -494,7 +494,13 @@ func TestAppendRedirectAfterLostReply(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	c, err := Dial(ctx, seed.URL, "user", "credential", old.bucket, "fs")
+	// This fixture verifies routing across three handshakes. Use its
+	// test credentials so password derivation does not consume the retry deadline.
+	c, err := DialWithAuthorization(ctx, seed.URL, old.bucket, "fs", func(context.Context, string) (http.Header, error) {
+		req := &http.Request{Header: make(http.Header)}
+		req.SetBasicAuth("user", "credential")
+		return req.Header, nil
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
