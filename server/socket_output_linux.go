@@ -6,7 +6,6 @@ package server
 import (
 	"net"
 	"syscall"
-	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
@@ -20,39 +19,11 @@ func newSocketOutputPort(conn net.Conn) socketOutputPort {
 	if !ok {
 		return nil
 	}
-	// Preserve TCP autotuning and any administrator-selected buffer size.
-	// Admission uses the actual kernel capacity, never an assumed allocation.
 	raw, err := tcp.SyscallConn()
 	if err != nil {
 		return nil
 	}
-	port := &linuxSocketOutput{raw: raw}
-	if _, err := port.budget(); err != nil {
-		return nil
-	}
-	return port
-}
-
-func (p *linuxSocketOutput) budget() (socketOutputBudget, error) {
-	var info [unix.SK_MEMINFO_VARS]uint32
-	size := uint32(unsafe.Sizeof(info))
-	var queryErr error
-	err := p.raw.Control(func(fd uintptr) {
-		_, _, errno := unix.Syscall6(unix.SYS_GETSOCKOPT, fd, unix.SOL_SOCKET, unix.SO_MEMINFO, uintptr(unsafe.Pointer(&info[0])), uintptr(unsafe.Pointer(&size)), 0)
-		if errno != 0 {
-			queryErr = errno
-		}
-	})
-	if err != nil {
-		return socketOutputBudget{}, err
-	}
-	if queryErr != nil {
-		return socketOutputBudget{}, queryErr
-	}
-	if size < uint32((unix.SK_MEMINFO_WMEM_QUEUED+1)*4) {
-		return socketOutputBudget{}, unix.EOPNOTSUPP
-	}
-	return socketOutputBudget{capacity: int64(info[unix.SK_MEMINFO_SNDBUF]), queued: int64(info[unix.SK_MEMINFO_WMEM_QUEUED])}, nil
+	return &linuxSocketOutput{raw: raw}
 }
 
 func (p *linuxSocketOutput) tryWrite(data []byte) (int, error) {

@@ -9,20 +9,14 @@ import (
 	"net"
 	"net/http"
 	"sync"
-	"time"
 )
 
-type socketOutputBudget struct{ capacity, queued int64 }
-
 type socketOutputPort interface {
-	budget() (socketOutputBudget, error)
 	tryWrite([]byte) (int, error)
 }
 
-// The sole WebSocket writer waits for kernel capacity before acquiring storage.
-// Capacity is advisory: even after admission a nonblocking send can be partial.
-// Only that exceptional unsent suffix becomes owned, bounded by one reply; it is
-// flushed after the read handle is released. No borrowed pointer enters a queue.
+// Try the send once while the view is valid. Own any unsent suffix until
+// the sole WebSocket writer can flush it after releasing the storage guards.
 type socketOutputConn struct {
 	net.Conn
 	mu       sync.Mutex
@@ -33,54 +27,13 @@ type socketOutputConn struct {
 
 const socketOutputPendingLimit = 2*inlineObjectDownload + (64 << 10)
 
-func socketOutputCharge(payload int64) int64 { return 2*payload + (64 << 10) }
-
-func (c *socketOutputConn) wait(ctx context.Context, payload int64, exact bool) (bool, error) {
+func (c *socketOutputConn) beginBorrow(ctx context.Context) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	if c.port == nil {
 		return false, nil
 	}
-	charge := socketOutputCharge(payload)
-	delay := 2 * time.Millisecond
-	for {
-		if err := ctx.Err(); err != nil {
-			return false, err
-		}
-		budget, err := c.port.budget()
-		if err != nil || budget.capacity <= 0 {
-			// Unsupported instrumentation selects owned capture, never a blind
-			// borrowed write. Storage correctness does not depend on a socket API.
-			return false, nil
-		}
-		need := charge
-		// A small send buffer can still take a prefix without blocking.
-		// The owned suffix is already covered by the reply reservation.
-		if exact && need > budget.capacity {
-			need = max(1, budget.capacity/2)
-		}
-		if !exact {
-			need = min(need, budget.capacity/2)
-		}
-		if budget.capacity-budget.queued >= need {
-			return true, nil
-		}
-		timer := time.NewTimer(delay)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return false, ctx.Err()
-		case <-timer.C:
-		}
-		delay = min(2*delay, 20*time.Millisecond)
-	}
-}
-
-func (c *socketOutputConn) beginBorrow(ctx context.Context, payload int64) (bool, error) {
-	ok, err := c.wait(ctx, payload, true)
-	if !ok || err != nil {
-		return false, err
-	}
-	// A concurrent WebSocket control frame may be finishing. This wait is
-	// deliberately before storage acquisition, like the capacity wait above.
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.borrowed || len(c.pending) != 0 {
