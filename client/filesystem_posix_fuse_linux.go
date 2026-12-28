@@ -144,8 +144,8 @@ func (n *FSNode) Setxattr(ctx context.Context, name string, data []byte, flags u
 	if !ok {
 		return syscall.EOPNOTSUPP
 	}
-	n.ioState().ioMu.Lock()
-	defer n.ioState().ioMu.Unlock()
+	n.ioLock().Lock()
+	defer n.ioLock().Unlock()
 	if err := n.ioState().buffer.Flush(ctx, n.id); err != nil {
 		return fsErrno(err)
 	}
@@ -161,8 +161,8 @@ func (n *FSNode) Removexattr(ctx context.Context, name string) syscall.Errno {
 	if !ok {
 		return syscall.EOPNOTSUPP
 	}
-	n.ioState().ioMu.Lock()
-	defer n.ioState().ioMu.Unlock()
+	n.ioLock().Lock()
+	defer n.ioLock().Unlock()
 	if err := n.ioState().buffer.Flush(ctx, n.id); err != nil {
 		return fsErrno(err)
 	}

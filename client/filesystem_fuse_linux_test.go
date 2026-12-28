@@ -810,3 +810,214 @@ func TestFUSEOverlayXattrs(t *testing.T) {
 		t.Fatal(e)
 	}
 }
+
+type stalledInodeView struct {
+	*Filesystem
+	id              ObjectID
+	op              string
+	entered, resume chan struct{}
+}
+
+func (v *stalledInodeView) pause(id ObjectID, op string) {
+	if id == v.id && v.op == op {
+		close(v.entered)
+		<-v.resume
+	}
+}
+func (v *stalledInodeView) ReadAt(ctx context.Context, id ObjectID, p []byte, off int64) (int, error) {
+	v.pause(id, "read")
+	return v.Filesystem.ReadAt(ctx, id, p, off)
+}
+func (v *stalledInodeView) WriteAt(ctx context.Context, id ObjectID, p []byte, off int64) (int, error) {
+	v.pause(id, "publish")
+	return v.Filesystem.WriteAt(ctx, id, p, off)
+}
+func (v *stalledInodeView) Sync(ctx context.Context, id ObjectID) error {
+	v.pause(id, "sync")
+	return v.Filesystem.Sync(ctx, id)
+}
+func (v *stalledInodeView) Stat(ctx context.Context, id ObjectID) (FSInfo, error) {
+	info, err := v.Filesystem.Stat(ctx, id)
+	v.pause(id, "stat")
+	return info, err
+}
+func (v *stalledInodeView) Lookup(ctx context.Context, parent ObjectID, name string) (FSInfo, error) {
+	info, err := v.Filesystem.Lookup(ctx, parent, name)
+	v.pause(info.ID, "lookup")
+	return info, err
+}
+
+// Freeze the metadata result before the pending bytes leave the buffer.
+// A completed write must remain visible even if a reader or another file
+// publishes it before the attribute reply is assembled.
+func TestFUSEBufferedAttributesDuringPublication(t *testing.T) {
+	for _, op := range []string{"stat", "lookup"} {
+		for _, cause := range []string{"read", "pressure"} {
+			t.Run(op+"/"+cause, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				defer cancel()
+				f, _ := newTestFS(t)
+				v := &stalledInodeView{Filesystem: f, op: op, entered: make(chan struct{}), resume: make(chan struct{})}
+				root := NewFUSERoot(v)
+				fusefs.NewNodeFS(root, &fusefs.Options{NullPermissions: true})
+				create := func(name string) (*FSNode, fusefs.FileHandle) {
+					node, h, _, err := root.Create(ctx, name, syscall.O_RDWR, 0600, &fuse.EntryOut{})
+					if err != 0 {
+						t.Fatal(err)
+					}
+					return node.Operations().(*FSNode), h
+				}
+				a, ha := create("a")
+				b, hb := create("b")
+				size := 1
+				if cause == "pressure" {
+					size = fileWriteBufferLimit
+				}
+				if n, err := a.Write(ctx, ha, make([]byte, size), 0); err != 0 || int(n) != size {
+					t.Fatal(n, err)
+				}
+				v.id = a.id
+				result := make(chan uint64, 1)
+				go func() {
+					if op == "stat" {
+						var out fuse.AttrOut
+						if err := a.Getattr(ctx, ha, &out); err != 0 {
+							t.Error(err)
+						}
+						result <- out.Size
+					} else {
+						var out fuse.EntryOut
+						if _, err := root.Lookup(ctx, "a", &out); err != 0 {
+							t.Error(err)
+						}
+						result <- out.Size
+					}
+				}()
+				select {
+				case <-v.entered:
+				case <-ctx.Done():
+					close(v.resume)
+					t.Fatal(ctx.Err())
+				}
+				if cause == "pressure" {
+					if _, err := b.Write(ctx, hb, []byte("b"), 0); err != 0 {
+						t.Error(err)
+					}
+				} else {
+					if _, err := a.Read(ctx, ha, make([]byte, 1), 0); err != 0 {
+						t.Error(err)
+					}
+				}
+				close(v.resume)
+				if got := <-result; got != uint64(size) {
+					t.Fatalf("size after buffered write = %d, want %d", got, size)
+				}
+			})
+		}
+	}
+}
+
+func TestFUSEIndependentInodeIO(t *testing.T) {
+	for _, op := range []string{"read", "publish", "sync", "O_SYNC"} {
+		t.Run(op, func(t *testing.T) {
+			ctx := context.Background()
+			f, _ := newTestFS(t)
+			v := &stalledInodeView{Filesystem: f, op: op, entered: make(chan struct{}), resume: make(chan struct{})}
+			root := NewFUSERoot(v)
+			fusefs.NewNodeFS(root, &fusefs.Options{NullPermissions: true})
+			create := func(name string, flags uint32) (*FSNode, fusefs.FileHandle) {
+				inode, h, _, err := root.Create(ctx, name, flags, 0600, &fuse.EntryOut{})
+				if err != 0 {
+					t.Fatal(err)
+				}
+				return inode.Operations().(*FSNode), h
+			}
+			flags := uint32(syscall.O_RDWR)
+			if op == "O_SYNC" {
+				flags |= syscall.O_SYNC
+				v.op = "sync"
+			}
+			a, ha := create("a", flags)
+			b, hb := create("b", syscall.O_RDWR)
+			v.id = a.id
+			if op != "O_SYNC" {
+				if _, err := a.Write(ctx, ha, []byte("a"), 0); err != 0 {
+					t.Fatal(err)
+				}
+			}
+			blocked := make(chan syscall.Errno, 1)
+			go func() {
+				switch op {
+				case "read":
+					_, err := a.Read(ctx, ha, make([]byte, 1), 0)
+					blocked <- err
+				case "O_SYNC":
+					_, err := a.Write(ctx, ha, []byte("a"), 0)
+					blocked <- err
+				default:
+					blocked <- a.Fsync(ctx, ha, 0)
+				}
+			}()
+			select {
+			case <-v.entered:
+			case <-time.After(5 * time.Second):
+				close(v.resume)
+				t.Fatal("did not reach gate")
+			}
+			completed := make(chan syscall.Errno, 1)
+			go func() {
+				if _, err := b.Write(ctx, hb, []byte("b"), 0); err != 0 {
+					completed <- err
+					return
+				}
+				buf := make([]byte, 1)
+				_, err := b.Read(ctx, hb, buf, 0)
+				if err == 0 && buf[0] != 'b' {
+					err = syscall.EIO
+				}
+				if err == 0 && v.op == "sync" {
+					_, err = a.Read(ctx, ha, make([]byte, 1), 0)
+				}
+				completed <- err
+			}()
+			select {
+			case err := <-completed:
+				if err != 0 {
+					t.Error(err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Error("unrelated I/O waited for stalled operation")
+			}
+			close(v.resume)
+			if err := <-blocked; err != 0 {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestFUSEOpenAndSyncMetadataReads(t *testing.T) {
+	ctx := context.Background()
+	f, m := newTestFS(t)
+	file := createTestFile(t, f, "reopen")
+	reads := 0
+	store := &parallelReadStore{MemoryFilesystemStore: m, before: func(_ context.Context, id ObjectID) error {
+		if id == file.ID {
+			reads++
+		}
+		return nil
+	}}
+	f.store = store
+	n := &FSNode{filesystem: f, id: file.ID}
+	fh, _, err := n.Open(ctx, syscall.O_RDONLY)
+	if err != 0 {
+		t.Fatal(err)
+	}
+	defer fh.(*fsOpenFile).Release(ctx)
+	if reads != 1 {
+		t.Fatalf("open fetched inode %d times", reads)
+	}
+	if err = n.Fsync(ctx, fh, 0); err != 0 || reads != 1 || store.syncs.Load() != 1 {
+		t.Fatalf("sync returned %v, total inode reads %d, fences %d", err, reads, store.syncs.Load())
+	}
+}

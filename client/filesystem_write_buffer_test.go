@@ -10,6 +10,7 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"time"
 )
 
 func TestFileWriteBufferCoalescesOnlyWrittenRanges(t *testing.T) {
@@ -131,13 +132,14 @@ func TestFileWriteBufferBoundAndRetry(t *testing.T) {
 
 func TestFileWriteBufferConcurrentPublish(t *testing.T) {
 	ctx := context.Background()
-	remote := make(map[ObjectID][]byte)
+	// Separate backing slots permit concurrent callbacks for distinct inodes.
+	var remote [17][]byte
 	b := NewFileWriteBuffer(func(_ context.Context, id ObjectID, p []byte, off int64) (int, error) {
 		end := int(off) + len(p)
-		if len(remote[id]) < end {
-			remote[id] = append(remote[id], make([]byte, end-len(remote[id]))...)
+		if len(remote[id[0]]) < end {
+			remote[id[0]] = append(remote[id[0]], make([]byte, end-len(remote[id[0]]))...)
 		}
-		copy(remote[id][off:], p)
+		copy(remote[id[0]][off:], p)
 		return len(p), nil
 	})
 	var workers sync.WaitGroup
@@ -167,7 +169,7 @@ func TestFileWriteBufferConcurrentPublish(t *testing.T) {
 	}
 	for i := 1; i <= 16; i++ {
 		want := bytes.Repeat([]byte{byte(i)}, 128*1024)
-		if !bytes.Equal(remote[ObjectID{byte(i)}], want) {
+		if !bytes.Equal(remote[i], want) {
 			t.Fatalf("concurrent publication lost bytes for inode %d", i)
 		}
 	}
@@ -202,5 +204,38 @@ func TestFileWriteBufferRetainsFinalReferenceUntilPublicationAndRelease(t *testi
 	}
 	if err := b.FlushAll(ctx); err != nil || released != 2 {
 		t.Fatal("retired pin released again", released, err)
+	}
+}
+
+func TestFileWriteBufferPressureSkipsBusyInode(t *testing.T) {
+	ctx := context.Background()
+	a, b, c := ObjectID{1}, ObjectID{2}, ObjectID{3}
+	entered, resume := make(chan struct{}), make(chan struct{})
+	buf := NewFileWriteBuffer(func(_ context.Context, id ObjectID, p []byte, _ int64) (int, error) {
+		if id == a {
+			close(entered)
+			<-resume
+		}
+		return len(p), nil
+	})
+	for _, id := range []ObjectID{a, b} {
+		if _, err := buf.Write(ctx, id, make([]byte, fileWriteBufferLimit/2), 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	done := make(chan error, 1)
+	go func() { done <- buf.Flush(ctx, a) }()
+	<-entered
+	wait, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	n, err := buf.Write(wait, c, []byte("x"), 0)
+	_, _, stillPending := buf.Pending(a)
+	_, _, otherPending := buf.Pending(b)
+	close(resume)
+	if e := <-done; e != nil {
+		t.Fatal(e)
+	}
+	if n != 1 || err != nil || !stillPending || otherPending || buf.bytes != 1 {
+		t.Fatalf("write %d %v pending %t %t bytes %d", n, err, stillPending, otherPending, buf.bytes)
 	}
 }

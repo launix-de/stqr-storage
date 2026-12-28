@@ -93,7 +93,7 @@ const (
 	CASObject
 )
 
-// CASRange compares equal-sized byte ranges (at most 1 MiB). CASObject replaces
+// CASRange compares equal-sized byte ranges. CASObject replaces
 // the whole object, permits length changes, and compares the complete old bytes.
 // Use Absent for creation.
 type CASOptions struct {
