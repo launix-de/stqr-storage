@@ -117,6 +117,14 @@ func TestLiveHandoffSplitsOwnershipInsideOneRange(t *testing.T) {
 	check(target.node, volume.ObjectID{3}) // urgent release did not copy the full page
 	check(source.node, volume.ObjectID{132})
 	check(target.node, late)
+	// CUR still points to OLD. Only NEW may report a failed allocation
+	// for a released key, while later keys still belong to OLD.
+	if target.node.scopes.requestSpace(b.ID(), late, 64<<10) || source.node.scopes.requestSpace(b.ID(), early, 64<<10) {
+		t.Fatal("capacity pressure accepted on a non-owner")
+	}
+	if !target.node.scopes.requestSpace(b.ID(), early, 64<<10) {
+		t.Fatal("released key lost capacity retry before promotion")
+	}
 	for _, r := range []*rangeManager{source.node.scopes, target.node.scopes} {
 		j := r.journal
 		cold := &controlJournal{store: j.store, node: j.node, cluster: j.cluster}
