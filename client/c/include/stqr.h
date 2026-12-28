@@ -196,7 +196,8 @@ int stqr_trunc(stqr_client *, stqr_object_id, stqr_u64,
                const stqr_options *, stqr_info *);
 int stqr_delete(stqr_client *, stqr_object_id, const stqr_options *);
 /* scope: 0 compares equal-sized byte ranges; 1 replaces the whole object.
- * Object replacement compares all old bytes, or uses absent=1. CAS <= 1 MiB.
+ * Object replacement compares all old bytes, or uses absent=1. Both spans,
+ * including encrypted frames and headers, must fit in one wire message.
  */
 int stqr_cas(stqr_client *, stqr_object_id, unsigned scope, stqr_u64 offset,
              const void *expected, size_t expected_len,

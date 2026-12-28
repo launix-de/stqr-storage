@@ -217,8 +217,8 @@ func TestEncryptedBucketCOWSharesPackedKey(t *testing.T) {
 	}
 }
 
-// Run with go test ./server -run '^TestEncryptedBucketCOWIsolation$' -count=1
-func TestEncryptedBucketCOWIsolation(t *testing.T) {
+func encryptedBucketFixture(t *testing.T) (*Server, client.ID, func(client.ID, uint32), func(client.ID) *client.Client) {
+	t.Helper()
 	s := startDaemonTestNode(t, t.TempDir()+"/encrypted.yaml", nil, true).node
 	addTestVolume(t, s, "encrypted-isolation", "hdd", 32<<20)
 	user := bucketProtocolUser(t, s)
@@ -230,8 +230,6 @@ func TestEncryptedBucketCOWIsolation(t *testing.T) {
 		t.Fatal("create", status)
 	}
 	src := client.ID(draft.ID())
-	target, _ := createProtocolBucket(t, s, "encrypted-child")
-	dst := client.ID(target.ID())
 	packed, err := client.SealForCredential(user.PublicKey, bytes.Repeat([]byte{17}, 32))
 	if err != nil {
 		t.Fatal(err)
@@ -249,7 +247,7 @@ func TestEncryptedBucketCOWIsolation(t *testing.T) {
 	}
 	grant(src, uint32(BucketAllPermissions))
 	host := httptest.NewServer(s.Handler())
-	defer host.Close()
+	t.Cleanup(host.Close)
 	ctx := t.Context()
 	dial := func(id client.ID) *client.Client {
 		t.Helper()
@@ -259,6 +257,53 @@ func TestEncryptedBucketCOWIsolation(t *testing.T) {
 		}
 		return c
 	}
+	return s, src, grant, dial
+}
+
+func TestEncryptedRangeAcrossFrames(t *testing.T) {
+	_, src, _, dial := encryptedBucketFixture(t)
+	c := dial(src)
+	defer c.Close()
+	ctx, id := t.Context(), client.ObjectID{17}
+	old := bytes.Repeat([]byte{9}, 2<<20)
+	if _, err := c.Put(ctx, id, old, client.PutOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	want := bytes.Clone(old)
+	for _, n := range []int{1 << 20, 1<<20 + 11, 2 << 20} {
+		start := 4095
+		end := start + n
+		data := bytes.Repeat([]byte{byte(n % 251)}, n)
+		length := uint64(len(want))
+		if _, err := c.PutRangeFrom(ctx, id, uint64(start), bytes.NewReader(data), uint64(n), client.PutOptions{ExpectedLength: &length, CompareOffset: 0, Compare: []byte{9}}); err != nil {
+			t.Fatal(n, err)
+		}
+		if end > len(want) {
+			want = append(want, make([]byte, end-len(want))...)
+		}
+		copy(want[start:end], data)
+		if got, _, err := c.Get(ctx, id); err != nil || !bytes.Equal(got, want) {
+			t.Fatal(n, "range upload", err)
+		}
+		data[n-1]++
+		if _, err := c.CAS(ctx, id, uint64(start), data, old[:n], client.CASOptions{}); !errors.Is(err, client.ErrPrecondition) {
+			t.Fatal(n, "CAS mismatch", err)
+		}
+		if _, err := c.CAS(ctx, id, uint64(start), want[start:end], old[:n], client.CASOptions{}); err != nil {
+			t.Fatal(n, "CAS", err)
+		}
+		copy(want[start:end], old[:n])
+		if got, _, err := c.Get(ctx, id); err != nil || !bytes.Equal(got, want) {
+			t.Fatal(n, "CAS data", err)
+		}
+	}
+}
+
+func TestEncryptedBucketCOWIsolation(t *testing.T) {
+	s, src, grant, dial := encryptedBucketFixture(t)
+	target, _ := createProtocolBucket(t, s, "encrypted-child")
+	dst := client.ID(target.ID())
+	ctx := t.Context()
 	put := func(c *client.Client, id byte, data []byte) {
 		t.Helper()
 		if _, err := c.Put(ctx, client.ObjectID{id}, data, client.PutOptions{}); err != nil {

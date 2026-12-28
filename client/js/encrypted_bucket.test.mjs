@@ -276,26 +276,27 @@ test('encrypted range byte budget and authentication',async()=>{
   const codec=new EncryptedBucketCodec(key);
   const wire=await codec.encryptObject(id,Uint8Array.from({length:1<<20},(_,i)=>i*37));
   const reference=await codec.decryptObject(id,wire);
-  let bytes=0;
+  let bytes=0,reads=0;
   const raw={
     async stat(){return {length:BigInt(wire.length)}},
-    async getRange(_,at,n){
+    async getRangeToMatching(_,at,n,condition,sink){
+      reads++;
       const data=wire.slice(Number(at),Number(at+n));
       bytes+=data.length;
-      return {data};
+      await sink(data);
     }
   };
   const client=new EncryptedClient(raw,codec);
   for(const stream of [false,true]){
     for(const [at,n,frames] of [[255*4096,4096,1],[9,4087,1],[4095,8194,4],[12,0,0],[1048575,20,1],[1048576,1,0],[1048577,1,0]]){
       const expected=reference.slice(at,at+n);
-      bytes=0;
+      bytes=reads=0;
       const parts=[];
       const info=stream ? await client.getRangeTo(id,at,n,p=>parts.push(p)) :
         await client.getRange(id,at,n).then(r=>{parts.push(r.data);return r.info});
       assert.equal(info.length,BigInt(reference.length));
       assert.deepEqual(Buffer.concat(parts),Buffer.from(expected));
-      console.log({stream,at,n,bytes});
+      assert.equal(reads,1);
       assert.equal(bytes,frames*CIPHER_BLOCK);
     }
   }
@@ -303,4 +304,80 @@ test('encrypted range byte budget and authentication',async()=>{
   await assert.rejects(client.getRange(id,4096,1));
   await assert.rejects(client.getRangeTo(id,4096,1,()=>assert.fail('unauthenticated frame')),e=>e.code!=='ERR_ASSERTION');
   await assert.rejects(client.getRangeTo(id,-1,0,()=>{}),RangeError);
+});
+
+test('range PUT prepares every frame before one CAS and preserves conditions on a retry',async()=>{
+  const raw=new RawBucket(),codec=new EncryptedBucketCodec(key),client=new EncryptedClient(raw,codec);
+  const old=new Uint8Array(2*PLAIN_BLOCK),at=BigInt(PLAIN_BLOCK-1),change=Uint8Array.of(7,8);
+  await client.put(id,old);
+  const encrypt=codec.encryptBlock.bind(codec),cas=raw.cas.bind(raw);
+  let commits=0;
+  raw.cas=async(...args)=>{commits++;return cas(...args)};
+  codec.encryptBlock=async(oid,index,data)=>{
+    if(index===1n)throw Error('second frame failed');
+    return encrypt(oid,index,data);
+  };
+  await assert.rejects(client.putRange(id,at,change),/second frame/);
+  assert.equal(commits,0);
+  assert.deepEqual((await client.get(id)).data,old);
+  codec.encryptBlock=encrypt;
+  raw.cas=async(...args)=>{
+    assert.equal(args[2].length,2*CIPHER_BLOCK);
+    assert.equal(args[3].length,2*CIPHER_BLOCK);
+    assert.equal(args[4].requestId,'01'.repeat(16));
+    const prior=(await client.get(id)).data;
+    assert.deepEqual(prior,old);
+    prior[0]=1;
+    await client.put(id,prior);
+    commits++;
+    return cas(...args);
+  };
+  await assert.rejects(client.putRange(id,at,change,{requestId:'01'.repeat(16),compare:Uint8Array.of(0)}),e=>e.status===412);
+  assert.equal(commits,1);
+  old[0]=1;
+  assert.deepEqual((await client.get(id)).data,old);
+});
+
+test('one encrypted range decision spans 1 MiB plus frame overhead and sparse growth',async()=>{
+  const raw=new RawBucket(),client=new EncryptedClient(raw,new EncryptedBucketCodec(key));
+  const size=1<<20,old=new Uint8Array(size+2),next=new Uint8Array(size).fill(5);
+  await client.put(id,old);
+  await assert.rejects(client.putRangeFrom(id,1n,[next],size+1),/shorter/);
+  let calls=0;
+  const cas=raw.cas.bind(raw);
+  raw.cas=async(...args)=>{
+    calls++;
+    assert.ok(args[2].length>size);
+    assert.deepEqual((await client.get(id)).data,old);
+    return cas(...args);
+  };
+  await client.putRangeFrom(id,1n,[next],size);
+  assert.equal(calls,1);
+  old.set(next,1);
+  assert.deepEqual((await client.get(id)).data,old);
+  await client.cas(id,1n,next,new Uint8Array(size));
+  assert.equal(calls,2);
+  const put=raw.putRange.bind(raw);
+  raw.putRange=async(...args)=>{calls++;return put(...args)};
+  const at=BigInt(size+2*PLAIN_BLOCK+1);
+  await client.putRange(id,at,Uint8Array.of(42));
+  assert.equal(calls,3);
+  assert.deepEqual((await client.getRange(id,at-2n,3n)).data,Uint8Array.of(0,0,42));
+});
+
+test('whole encrypted GET keeps one snapshot across a concurrent range PUT',async()=>{
+  const raw=new RawBucket(),codec=new EncryptedBucketCodec(key),client=new EncryptedClient(raw,codec);
+  const old=new Uint8Array(2*PLAIN_BLOCK),next=new Uint8Array(old.length).fill(9);
+  await client.put(id,old);
+  const decrypt=codec.decryptBlock.bind(codec);
+  let changed=false;
+  codec.decryptBlock=async(...args)=>{
+    if(!changed){
+      changed=true;
+      await client.putRange(id,0n,next);
+    }
+    return decrypt(...args);
+  };
+  assert.deepEqual((await client.get(id)).data,old);
+  assert.deepEqual((await client.get(id)).data,next);
 });
