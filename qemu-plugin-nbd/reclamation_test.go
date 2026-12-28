@@ -98,31 +98,15 @@ func TestCollectionKeepsOpenExportGenerations(t *testing.T) {
 			if err := catalog.WriteAt(ctx, device, []byte("open generation"), 0); err != nil {
 				t.Fatal(err)
 			}
-			release, err := catalog.claim(device.ID, readonly)
-			if err != nil {
-				t.Fatal(err)
-			}
-			var second func()
-			if readonly {
-				second, err = catalog.claim(device.ID, true)
-				if err != nil {
-					t.Fatal(err)
-				}
-			}
+			peer := startNBDPeer(t, catalog, Options{DefaultExport: device.Name, ReadOnly: readonly})
 			if err := store.Delete(ctx, MetadataID(device.Name), client.DeleteOptions{}); err != nil {
 				t.Fatal(err)
 			}
 			if deleted, err := catalog.Collect(ctx, nil); err != ErrBusy || deleted != 0 {
 				t.Fatalf("collection ignored open export: %d %v", deleted, err)
 			}
-			release()
-			release() // Releasing one claim twice must not release another reader.
-			if second != nil {
-				if deleted, err := catalog.Collect(ctx, nil); err != ErrBusy || deleted != 0 {
-					t.Fatalf("collection ignored second reader: %d %v", deleted, err)
-				}
-				second()
-			}
+			peer.conn.Close()
+			<-peer.done
 			if deleted, err := catalog.Collect(ctx, nil); err != nil || deleted != 1 {
 				t.Fatalf("collection after last export: %d %v", deleted, err)
 			}

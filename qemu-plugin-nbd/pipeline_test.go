@@ -26,7 +26,7 @@ func startNBDPeer(t *testing.T, c *Catalog, opt Options) *nbdPeer {
 	a, b := net.Pipe()
 	b.SetDeadline(time.Now().Add(5 * time.Second))
 	done := make(chan error, 1)
-	go func() { done <- nbdSession(context.Background(), a, c, opt) }()
+	go func() { defer close(done); done <- nbdSession(context.Background(), a, c, opt) }()
 	p := &nbdPeer{t, b, done}
 	t.Cleanup(func() {
 		b.Close()
@@ -109,7 +109,6 @@ func TestNBDPipelineIndependentReadAndOverlapOrder(t *testing.T) {
 	}
 	p.request(1, 0, 3, 0, 512, bytes.Repeat([]byte{3}, 512))
 	p.request(0, 0, 4, 0, 512, nil)
-	waitBlockOperations(t, c, 3)
 	select {
 	case <-s.started:
 		t.Fatal("overlapping write overtook first write")
@@ -158,45 +157,75 @@ func (s *pipelineFenceStore) Sync(ctx context.Context) error {
 	}
 	return s.visibleBlockStore.Sync(ctx)
 }
-func TestNBDPipelineFlushCapturesWritesAndBlocksLaterRequests(t *testing.T) {
-	writeGate, releaseWrite := testGate()
-	defer releaseWrite()
-	fenceGate, releaseFence := testGate()
-	defer releaseFence()
-	s := &pipelineFenceStore{visibleBlockStore: &visibleBlockStore{testStore: newTestStore(), started: make(chan string, 8), gate: func([]byte) <-chan struct{} { return writeGate }}, fenceStarted: make(chan struct{}, 1), fenceGate: fenceGate}
-	c := pipelineCatalog(t, s)
-	p := startNBDPeer(t, c, Options{DefaultExport: "disk"})
-	p.request(1, 0, 1, 0, 512, make([]byte, 512))
-	<-s.started
-	p.request(3, 0, 2, 0, 0, nil)
-	p.request(1, 0, 3, StripeSize, 512, make([]byte, 512))
-	waitBlockOperations(t, c, 3)
-	select {
-	case <-s.fenceStarted:
-		t.Fatal("flush missed admitted write")
-	default:
+func TestNBDPipelineSyncDoesNotBlockIO(t *testing.T) {
+	for _, cmd := range []uint16{3, 1, 4} {
+		t.Run(map[uint16]string{3: "flush", 1: "write-FUA", 4: "trim-FUA"}[cmd], func(t *testing.T) {
+			writeGate, releaseWrite := testGate()
+			defer releaseWrite()
+			fenceGate, releaseFence := testGate()
+			defer releaseFence()
+			s := &pipelineFenceStore{
+				visibleBlockStore: &visibleBlockStore{testStore: newTestStore(), started: make(chan string, 8), gate: func([]byte) <-chan struct{} { return writeGate }, fail: client.ErrFull},
+				fenceStarted:      make(chan struct{}, 1), fenceGate: fenceGate,
+			}
+			c := pipelineCatalog(t, s)
+			if _, err := c.Create(context.Background(), Metadata{Name: "other", Size: StripeSize}); err != nil {
+				t.Fatal(err)
+			}
+			p := startNBDPeer(t, c, Options{DefaultExport: "disk"})
+			other := startNBDPeer(t, c, Options{DefaultExport: "other"})
+			p.request(1, 0, 1, 0, 512, bytes.Repeat([]byte{1}, 512))
+			<-s.started
+			if cmd == 3 {
+				p.request(3, 0, 2, 0, 0, nil)
+			} else {
+				p.request(cmd, 1, 2, 0, 512, bytes.Repeat([]byte{2}, 512))
+			}
+			// A later disjoint reply proves the reader admitted both requests.
+			p.request(0, 0, 3, StripeSize, 512, nil)
+			if h, code, _ := p.reply(512); h != 3 || code != 0 {
+				t.Fatal("read behind preceding write", h, code)
+			}
+			select {
+			case <-s.fenceStarted:
+				t.Fatal("sync missed preceding write")
+			default:
+			}
+			releaseWrite()
+			if h, code, _ := p.reply(0); h != 1 || code != 0 {
+				t.Fatal(h, code)
+			}
+			select {
+			case <-s.fenceStarted:
+			case <-time.After(5 * time.Second):
+				t.Fatal("missing native Sync")
+			}
+			// The native fence is still paused. Both connections can read,
+			// and a later write can replace the already visible range.
+			for _, peer := range []*nbdPeer{p, other} {
+				peer.request(0, 0, 4, StripeSize-512, 512, nil)
+				if h, code, _ := peer.reply(512); h != 4 || code != 0 {
+					t.Fatal("read delayed by sync", h, code)
+				}
+			}
+			want := map[uint16]byte{3: 1, 1: 2, 4: 0}[cmd]
+			p.request(0, 0, 5, 0, 512, nil)
+			if h, code, got := p.reply(512); h != 5 || code != 0 || !bytes.Equal(got, bytes.Repeat([]byte{want}, 512)) {
+				t.Fatal("incorrect accepted bytes", h, code)
+			}
+			p.request(1, 0, 6, 0, 512, bytes.Repeat([]byte{6}, 512))
+			if h, code, _ := p.reply(0); h != 6 || code != 0 {
+				t.Fatal("overlapping write delayed by sync", h, code)
+			}
+			releaseFence()
+			if h, code, _ := p.reply(0); h != 2 || code != 28 {
+				t.Fatal("lost sync failure", h, code)
+			}
+			if s.fences != 1 {
+				t.Fatal("unexpected Sync count", s.fences)
+			}
+		})
 	}
-	releaseWrite()
-	select {
-	case <-s.fenceStarted:
-	case <-time.After(5 * time.Second):
-		t.Fatal("flush did not reach native fence")
-	}
-	select {
-	case <-s.started:
-		t.Fatal("post-flush write overtook native fence")
-	default:
-	}
-	releaseFence()
-	seen := map[uint64]bool{}
-	for i := 0; i < 3; i++ {
-		h, code, _ := p.reply(0)
-		if code != 0 || seen[h] || h < 1 || h > 3 {
-			t.Fatal(h, code)
-		}
-		seen[h] = true
-	}
-
 }
 
 // Accepted writes are visible immediately, while only the explicit FUA fence
@@ -267,26 +296,10 @@ func TestNBDPipelineDisconnectCancelsWorkersWithoutSync(t *testing.T) {
 	p.request(1, 0, 1, 0, 512, make([]byte, 512))
 	<-s.started
 	p.conn.Close()
-	// Waiting for export release proves all context-aware backend users exited.
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		c.mu.Lock()
-		owned := c.writers
-		busy := len(owned) != 0
-		c.mu.Unlock()
-		if !busy {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("disconnect retained export")
-		}
-		time.Sleep(time.Millisecond)
-	}
-	c.writeMu.Lock()
-	n := len(c.operations)
-	c.writeMu.Unlock()
-	if n != 0 {
-		t.Fatal("orphaned operations", n)
+	select {
+	case <-p.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("disconnect did not join workers")
 	}
 	if s.fences != 0 {
 		t.Fatal("disconnect requested Sync")
@@ -328,51 +341,6 @@ func TestRequestBudgetBoundsBytesAndRequests(t *testing.T) {
 	b.release(512)
 }
 
-func TestNBDPipelineGlobalFlushAcrossConnections(t *testing.T) {
-	writeGate, releaseWrite := testGate()
-	defer releaseWrite()
-	fenceGate, releaseFence := testGate()
-	defer releaseFence()
-	s := &pipelineFenceStore{visibleBlockStore: &visibleBlockStore{testStore: newTestStore(), started: make(chan string, 8), gate: func([]byte) <-chan struct{} { return writeGate }}, fenceStarted: make(chan struct{}, 1), fenceGate: fenceGate}
-	c := pipelineCatalog(t, s)
-	if _, err := c.Create(context.Background(), Metadata{Name: "other", Size: StripeSize}); err != nil {
-		t.Fatal(err)
-	}
-	first := startNBDPeer(t, c, Options{DefaultExport: "disk"})
-	second := startNBDPeer(t, c, Options{DefaultExport: "other"})
-	first.request(1, 0, 1, 0, 512, make([]byte, 512))
-	<-s.started
-	second.request(3, 0, 2, 0, 0, nil)
-	// Writes on different connections have no wire-order guarantee. Wait until
-	// the flush is admitted before submitting the write it must block.
-	waitBlockOperations(t, c, 2)
-	first.request(1, 0, 3, StripeSize, 512, make([]byte, 512))
-	waitBlockOperations(t, c, 3)
-	releaseWrite()
-	// The first client deliberately has not read its write reply. A slow reply
-	// reader must not retain catalog admission or block another export's fence.
-	select {
-	case <-s.fenceStarted:
-	case <-time.After(5 * time.Second):
-		t.Fatal("global flush missed prior connection or waited for its reply reader")
-	}
-	select {
-	case <-s.started:
-		t.Fatal("post-barrier write crossed connections")
-	default:
-	}
-	releaseFence()
-	if h, code, _ := second.reply(0); h != 2 || code != 0 {
-		t.Fatal(h, code)
-	}
-	for i := 0; i < 2; i++ {
-		_, code, _ := first.reply(0)
-		if code != 0 {
-			t.Fatal(code)
-		}
-	}
-}
-
 func TestNBDPipelineBackpressureBeforePayloadAllocation(t *testing.T) {
 	gate, releaseGate := testGate()
 	defer releaseGate()
@@ -382,7 +350,6 @@ func TestNBDPipelineBackpressureBeforePayloadAllocation(t *testing.T) {
 	p.request(1, 0, 1, 0, 512, make([]byte, 512))
 	<-s.started
 	p.request(0, 0, 2, 0, 512, nil)
-	waitBlockOperations(t, c, 2)
 	if err := send(p.conn, uint32(0x25609513), uint16(0), uint16(1), uint64(3), uint64(StripeSize), uint32(512)); err != nil {
 		t.Fatal(err)
 	}
