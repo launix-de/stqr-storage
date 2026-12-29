@@ -89,7 +89,20 @@ func (f *Filesystem) readSegmentNode(ctx context.Context, s fsSegment, depth uin
 		if ranged, ok := f.store.(interface {
 			GetRange(context.Context, ObjectID, uint64, uint64) ([]byte, ObjectInfo, error)
 		}); ok {
-			data, _, err := ranged.GetRange(ctx, s.id, uint64(s.offset)+off, uint64(len(dst)))
+			var n int
+			var err error
+			if direct, ok := ranged.(interface {
+				GetRangeInto(context.Context, ObjectID, uint64, []byte) (int, ObjectInfo, error)
+			}); ok {
+				n, _, err = direct.GetRangeInto(ctx, s.id, s.offset+off, dst)
+			} else {
+				var data []byte
+				data, _, err = ranged.GetRange(ctx, s.id, s.offset+off, uint64(len(dst)))
+				n = len(data)
+				if err == nil {
+					copy(dst, data)
+				}
+			}
 			sparse, _ := ctx.Value(fsSparsePageKey{}).(bool)
 			if sparse && errors.Is(err, ErrRange) {
 				all, _, e := f.objectBytes(ctx, s.id)
@@ -106,13 +119,12 @@ func (f *Filesystem) readSegmentNode(ctx context.Context, s fsSegment, depth uin
 			if err != nil {
 				return err
 			}
-			if len(data) != len(dst) {
-				if !sparse || len(data) > len(dst) {
+			if n != len(dst) {
+				if !sparse || n < 0 || n > len(dst) {
 					return ErrFSFormat
 				}
-				clear(dst)
+				clear(dst[n:])
 			}
-			copy(dst, data)
 			return nil
 		}
 		data, _, err := f.store.Get(ctx, s.id)

@@ -397,6 +397,14 @@ func (c *SubscriptionStore) GetRange(ctx context.Context, id ObjectID, off, n ui
 	defer release()
 	return c.client.GetRange(ctx, id, off, n)
 }
+func (c *SubscriptionStore) GetRangeInto(ctx context.Context, id ObjectID, off uint64, dst []byte) (int, ObjectInfo, error) {
+	ctx, release, err := c.backend(ctx)
+	if err != nil {
+		return 0, ObjectInfo{}, err
+	}
+	defer release()
+	return c.client.GetRangeInto(ctx, id, off, dst)
+}
 func (c *SubscriptionStore) GetRangeToMatching(ctx context.Context, id ObjectID, off, n uint64, condition ReadCondition, dst io.Writer) (ObjectInfo, error) {
 	ctx, release, err := c.backend(ctx)
 	if err != nil {

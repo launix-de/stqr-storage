@@ -168,7 +168,7 @@ func transportControl(m client.Message) bool {
 
 // A complete inline header gives an allocation hint only. The WebSocket
 // reader still determines the message boundary and executeObjects validates it.
-// Fragmented headers and unknown operations fall back to bounded growth.
+// Retry incomplete headers on each growth. Unknown operations use bounded growth.
 func mutationCapacity(m client.Message, prefix []byte) int {
 	d := client.Decoder{B: prefix}
 	var n uint64
@@ -185,28 +185,27 @@ func mutationCapacity(m client.Message, prefix []byte) int {
 		if op == client.ObjectAccepted {
 			op = d.U16()
 		}
+		var scope client.CASScope
 		switch op {
 		case 0x103:
 			d.U64()
 		case 0x102, 0x104:
 		case 0x108:
-			d.U8()
+			scope = client.CASScope(d.U8())
 			d.U64()
 		default:
 			return 0
 		}
 		decodeObjectOptions(&d, m.ID)
 		if op == 0x108 {
-			d.Blob()
-			n = d.V()
-		} else {
-			if d.U8() != 0 {
-				return 0
-			}
-			n = d.U64()
-			if d.V() != n {
-				return 0
-			}
+			return casCapacity(&d, scope, len(prefix))
+		}
+		if d.U8() != 0 {
+			return 0
+		}
+		n = d.U64()
+		if d.V() != n {
+			return 0
 		}
 	}
 	header := len(prefix) - len(d.B)
@@ -214,6 +213,37 @@ func mutationCapacity(m client.Message, prefix []byte) int {
 		return 0
 	}
 	return header + int(n)
+}
+
+// A range CAS has equal operands with equal canonical length prefixes.
+// Whole-object CAS may resize. Reserve through the second length field,
+// then use its actual value on the next growth.
+func casCapacity(d *client.Decoder, scope client.CASScope, prefix int) int {
+	const limit = client.MaxMessage - 20
+	before := len(d.B)
+	expected := d.V()
+	header := prefix - len(d.B)
+	if d.Err != nil || scope > client.CASObject || header >= limit || expected >= uint64(limit-header) {
+		return 0
+	}
+	if scope == client.CASRange {
+		total := header + 2*int(expected) + (before - len(d.B))
+		if total > limit {
+			return 0
+		}
+		return total
+	}
+	// A valid length within MaxMessage fits in four Uvarint bytes.
+	if len(d.B) < int(expected)+4 {
+		return min(limit, header+int(expected)+4)
+	}
+	d.Take(int(expected))
+	replacement := d.V()
+	end := prefix - len(d.B)
+	if d.Err != nil || end > limit || replacement > uint64(limit-end) {
+		return 0
+	}
+	return end + int(replacement)
 }
 
 // The envelope and growth probe are never handed to request workers.

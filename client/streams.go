@@ -63,18 +63,11 @@ func partialStreamError(ctx context.Context, err error) error {
 	return nil
 }
 
-func (t *objectTransport) streamMessage(m Message) error {
+// A queued continuation belongs to this exact attempt, even if a retry
+// has since reused the wire ID.
+func (p *pendingObject) streamMessage(m Message) error {
 	d := Decoder{B: m.Body}
-	id := d.ID()
-	if d.Err != nil {
-		return ErrProtocol
-	}
-	t.mu.Lock()
-	p := t.pending[id]
-	t.mu.Unlock()
-	if p == nil {
-		return nil
-	}
+	d.ID() // already validated by the reader when selecting the request
 	p.streamMu.Lock()
 	defer p.streamMu.Unlock()
 	if p.canceled {
@@ -287,7 +280,7 @@ func (c *Client) writeObject(ctx context.Context, opcode uint16, id ObjectID, of
 	if length <= transferChunk && len(e.B)+len(p.data) > MaxMessage-20 {
 		return AppendResult{}, ErrTooLarge
 	}
-	r, err := c.doPayload(withAccepted(ctx, opt.Accepted), opcode, e.B, p.data, opt.RequestID, true, p.uploader())
+	r, err := c.doPayload(withAccepted(ctx, opt.Accepted), opcode, e.B, p.data, nil, opt.RequestID, true, p.uploader())
 	if err != nil {
 		return AppendResult{}, err
 	}

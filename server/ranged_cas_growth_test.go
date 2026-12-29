@@ -162,3 +162,37 @@ func TestRangeCASGrowthPreservesCOWSource(t *testing.T) {
 		t.Fatal(got, err)
 	}
 }
+
+func TestObjectProtocolBorrowedCASAndRangeInto(t *testing.T) {
+	_, reader, writer, ctx := subscriptionClients(t)
+	id := client.ObjectID{25}
+	original := bytes.Repeat([]byte{7}, (1<<20)+17)
+	if _, err := writer.Put(ctx, id, original, client.PutOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	part := bytes.Repeat([]byte{9}, 1<<20)
+	if _, err := writer.CAS(ctx, id, 17, original[17:], part, client.CASOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writer.CAS(ctx, id, 17, original[17:], part, client.CASOptions{}); !errors.Is(err, client.ErrPrecondition) {
+		t.Fatal("stale comparison", err)
+	}
+	copy(original[17:], part)
+	clear(part)
+	dst := make([]byte, len(original))
+	if n, _, err := reader.GetRangeInto(ctx, id, 0, dst); err != nil || n != len(original) || !bytes.Equal(dst, original) {
+		t.Fatal("range read after CAS", n, err)
+	}
+	short := bytes.Clone(dst[:65539])
+	if _, err := writer.CAS(ctx, id, 0, dst, short, client.CASOptions{Scope: client.CASObject}); err != nil {
+		t.Fatal(err)
+	}
+	clear(short)
+	clear(dst)
+	if err := writer.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got, _, err := reader.Get(ctx, id); err != nil || !bytes.Equal(got, original[:len(short)]) {
+		t.Fatal("resized object", len(got), err)
+	}
+}
