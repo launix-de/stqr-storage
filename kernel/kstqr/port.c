@@ -676,26 +676,21 @@ struct sq_transfer_work {
 	struct stqr_socket *socket;
 	void *data;
 	size_t length;
-	bool send, nonblocking;
+	bool send;
 	int result;
 };
 static void sq_transfer_worker(struct work_struct *work)
 {
 	struct sq_transfer_work *job = container_of(work, struct sq_transfer_work, work);
 	unsigned nofs = memalloc_nofs_save();
-	if(job->nonblocking) {
-        struct msghdr msg={.msg_flags=MSG_DONTWAIT};
-        struct kvec vec={.iov_base=job->data,.iov_len=job->length};
-        int n=kernel_recvmsg(job->socket->sock,&msg,&vec,1,job->length,MSG_DONTWAIT);
-        job->result=n?n:-ECONNRESET;
-    }else job->result = job->send ? sq_send_direct(job->socket, job->data, job->length)
-                               : sq_recv_direct(job->socket, job->data, job->length);
+	job->result = job->send ? sq_send_direct(job->socket, job->data, job->length)
+				: sq_recv_direct(job->socket, job->data, job->length);
 	memalloc_nofs_restore(nofs);
 	complete(&job->done);
 }
-static int sq_transfer(struct stqr_socket *s, void *p, size_t n, bool send, bool nonblocking)
+static int sq_transfer(struct stqr_socket *s, void *p, size_t n, bool send)
 {
-	struct sq_transfer_work job = {.socket = s, .data = p, .length = n, .send = send, .nonblocking=nonblocking};
+	struct sq_transfer_work job = {.socket = s, .data = p, .length = n, .send = send};
 	if (fatal_signal_pending(current))
 		return send ? SQ_SEND_NOT_SUBMITTED : -EINTR;
 	INIT_WORK(&job.work, sq_transfer_worker);
@@ -707,16 +702,29 @@ static int sq_transfer(struct stqr_socket *s, void *p, size_t n, bool send, bool
 }
 int sq_send(struct stqr_socket *s, const void *p, size_t n)
 {
-	return sq_transfer(s, (void *)p, n, true, false);
+	return sq_transfer(s, (void *)p, n, true);
 }
 int sq_recv(struct stqr_socket *s, void *p, size_t n)
 {
-	return sq_transfer(s, p, n, false, false);
+	return sq_transfer(s, p, n, false);
 }
-int sq_recv_some(struct stqr_socket *s,void *p,size_t n)
+int sq_recv_some(struct stqr_socket *s, void *p, size_t n)
 {
-    if(!n || n>INT_MAX)return -EINVAL;
-    return sq_transfer(s,p,n,false,true);
+	struct msghdr msg = {.msg_flags = MSG_DONTWAIT};
+	struct kvec vec = {.iov_base = p, .iov_len = n};
+	unsigned nofs;
+	int received;
+
+	if (!n || n > INT_MAX)
+		return -EINVAL;
+	if (fatal_signal_pending(current))
+		return -EINTR;
+	/* The frame parser keeps partial progress. Polling never needs a
+	 * blocking transfer worker for each header, length and payload. */
+	nofs = memalloc_nofs_save();
+	received = kernel_recvmsg(s->sock, &msg, &vec, 1, n, MSG_DONTWAIT);
+	memalloc_nofs_restore(nofs);
+	return received ? received : -ECONNRESET;
 }
 void sq_disconnect(struct stqr_socket *s)
 {
