@@ -3,10 +3,8 @@ package volume
 
 import "sort"
 
-// transactionTreeView exists only during a read-only allocator search under the
-// enclosing volume lock. Committed decoded entries are immutable; dirty encoded
-// bytes are borrowed (or an owned spool page), never decoded or retained/cached.
-// Mutations must continue to use transaction.node's private entries.
+// A transaction borrows cached entries or encoded bytes until its next
+// edit. Only materialize entries when an edit actually changes the page.
 type transactionTreeView struct {
 	decoded treeNode
 	raw     rawTreePage
@@ -17,12 +15,26 @@ func (t *transaction) readTreeView(off uint64) (transactionTreeView, error) {
 	if err != nil {
 		return transactionTreeView{}, err
 	}
-	if overlay {
-		p, err := parseRawTreePage(b, t.sb.Identity.VolumeID)
-		return transactionTreeView{raw: p}, err
+	if !overlay {
+		if n, ok := t.v.nodes.getTagged(off, t.v.metadataIdentity(off)); ok {
+			return transactionTreeView{decoded: n}, nil
+		}
+		b, err = t.v.readOnlyPage(off)
+		if err != nil {
+			return transactionTreeView{}, err
+		}
 	}
-	n, err := t.v.node(off)
-	return transactionTreeView{decoded: n}, err
+	p, err := parseRawTreePage(b, t.sb.Identity.VolumeID)
+	return transactionTreeView{raw: p}, err
+}
+
+func (p transactionTreeView) editable(dst []treeEntry) treeNode {
+	if p.raw.data != nil {
+		return p.raw.decode(dst)
+	}
+	n := p.decoded
+	n.entries = append(dst, n.entries...)
+	return n
 }
 func (p transactionTreeView) count() int {
 	if p.raw.data != nil {
@@ -50,7 +62,7 @@ func (p transactionTreeView) entry(i int) treeEntry {
 }
 func (p transactionTreeView) lower(key indexKey, strict bool) int {
 	if p.raw.data != nil {
-		// Free-tree encoded keys contain only eight bytes; decoded keys have a zero
+		// Encoded keys may be shorter than indexKey. Decoded keys have a zero
 		// suffix. Preserve full indexKey comparisons even for noncanonical probes.
 		for _, b := range key[p.raw.keyBytes:] {
 			if b != 0 {
@@ -72,25 +84,6 @@ func (t *transaction) neighbor(root uint64, key indexKey, ceil bool) (treeEntry,
 	p, err := t.readTreeView(root)
 	if err != nil {
 		return treeEntry{}, false, err
-	}
-	// Keep the common committed leaf on the existing decoded-node search path;
-	// raw view dispatch is needed only for dirty pages or internal traversal.
-	if p.raw.data == nil && p.decoded.level == 0 {
-		n := p.decoded
-		i := sort.Search(len(n.entries), func(i int) bool { return !lessKey(n.entries[i].key, key) })
-		if ceil {
-			if i < len(n.entries) {
-				return n.entries[i], true, nil
-			}
-		} else {
-			if i < len(n.entries) && n.entries[i].key == key {
-				return n.entries[i], true, nil
-			}
-			if i > 0 {
-				return n.entries[i-1], true, nil
-			}
-		}
-		return treeEntry{}, false, nil
 	}
 	return transactionViewNeighbor(t.readTreeView, p, key, ceil, 0)
 }

@@ -5,7 +5,7 @@ package volume
 // The root is allocated only for a write that actually needs a retry outcome.
 func (v *Volume) receiptPointer(id ID) (uint64, error) {
 	if v.sb.ReceiptRoot != 0 {
-		off, err := treeLookup(v.node, v.sb.ReceiptRoot, receiptKey(id))
+		off, err := v.lookupReceipt(id)
 		if err != nil || off != 0 || !v.sb.UpgradePending {
 			return off, err
 		}
@@ -44,4 +44,17 @@ func (h *Handle) RequestRecord(id ID) (RequestRecord, error) {
 		}
 		return RequestRecord{ID: id, Key: d.Key, Fingerprint: d.Fingerprint, Result: d.Result}, err
 	})
+}
+
+// Keep shared branches and small single-page trees in the node cache.
+// A random request ID only needs one pointer from the selected leaf.
+func (v *Volume) lookupReceipt(id ID) (uint64, error) {
+	root, err := v.node(v.sb.ReceiptRoot)
+	if err != nil {
+		return 0, err
+	}
+	if root.kind != treeReceipts {
+		return 0, ErrCorrupt
+	}
+	return lookupFromNode(v.node, root, receiptKey(id), v.rawTreePage)
 }

@@ -39,6 +39,8 @@ func treeKeyBytes(kind uint8) int {
 	}
 }
 
+const maxTreeEntries = (PageSize - 36) / 16
+
 type treeEntry struct {
 	key                     indexKey
 	value, maximum, aligned uint64
@@ -48,14 +50,14 @@ type treeNode struct {
 	entries     []treeEntry
 }
 
-func (n treeNode) capacity() int {
-	size := treeKeyBytes(n.kind) + 8
-	if n.kind == treeFree {
-		if n.level > 0 {
-			size = 32
-		}
+func treeStride(kind, level uint8) int {
+	if kind == treeFree && level > 0 {
+		return 32
 	}
-	return (PageSize - 36) / size
+	return treeKeyBytes(kind) + 8
+}
+func (n treeNode) capacity() int {
+	return (PageSize - 36) / treeStride(n.kind, n.level)
 }
 func encodeNode(n treeNode, id ID, generation uint64) []byte {
 	b := make([]byte, PageSize)
@@ -82,39 +84,22 @@ func encodeNode(n treeNode, id ID, generation uint64) []byte {
 	return b
 }
 func decodeNode(b []byte, id ID) (treeNode, error) {
-	var n treeNode
-	if len(b) != PageSize || string(b[:4]) != "BPT2" || !bytes.Equal(b[16:32], id[:]) || checksum(b[:PageSize-4]) != diskOrder.Uint32(b[PageSize-4:]) {
-		return n, ErrCorrupt
+	page, err := parseRawTreePage(b, id)
+	if err != nil {
+		return treeNode{}, err
 	}
-	n.kind = b[4]
-	n.level = b[5]
-	count := int(diskOrder.Uint16(b[6:]))
-	if n.kind < 1 || n.kind > treeOutcomes || n.level > 32 || count > n.capacity() || n.level > 0 && count == 0 {
-		return n, ErrCorrupt
+	return page.decode(nil), nil
+}
+
+func (p rawTreePage) decode(entries []treeEntry) treeNode {
+	if cap(entries) < p.count {
+		entries = make([]treeEntry, p.count)
 	}
-	// The validated page entry count bounds this allocation before decoding.
-	if count > 0 {
-		n.entries = make([]treeEntry, 0, count)
+	entries = entries[:p.count]
+	for i := range entries {
+		entries[i] = p.entry(i)
 	}
-	at := 32
-	for i := 0; i < count; i++ {
-		var e treeEntry
-		keylen := treeKeyBytes(n.kind)
-		copy(e.key[:], b[at:at+keylen])
-		at += keylen
-		e.value = diskOrder.Uint64(b[at:])
-		at += 8
-		if n.kind == treeFree && n.level > 0 {
-			e.maximum = diskOrder.Uint64(b[at:])
-			e.aligned = diskOrder.Uint64(b[at+8:])
-			at += 16
-		}
-		if i > 0 && !lessKey(n.entries[i-1].key, e.key) {
-			return n, ErrCorrupt
-		}
-		n.entries = append(n.entries, e)
-	}
-	return n, nil
+	return treeNode{kind: p.kind, level: p.level, entries: entries}
 }
 
 // Each descent must lower the level exactly once and retain the tree kind.
@@ -155,13 +140,24 @@ func (v *Volume) node(off uint64) (treeNode, error) {
 // never be edited or retained past the enclosing volume operation. Transaction
 // page/spill overlays keep their existing precedence and full page validation.
 func (t *transaction) readNode(off uint64) (treeNode, error) {
-	return t.loadNode(off, false)
+	b, local, err := t.nodePage(off)
+	if err != nil {
+		return treeNode{}, err
+	}
+	if local {
+		return decodeNode(b, t.sb.Identity.VolumeID)
+	}
+	return t.v.node(off)
 }
 
 // node gives mutation paths private entries; committed cache slices never leak
-// into an edit. Decoded dirty pages already have private entry slices.
+// into an edit.
 func (t *transaction) node(off uint64) (treeNode, error) {
-	return t.loadNode(off, true)
+	p, err := t.readTreeView(off)
+	if err != nil {
+		return treeNode{}, err
+	}
+	return p.editable(nil), nil
 }
 
 // nodePage selects only transaction-local overlays; committed pages retain the
@@ -180,33 +176,6 @@ func (t *transaction) nodePage(off uint64) ([]byte, bool, error) {
 		return b, true, err
 	}
 	return nil, false, nil
-}
-
-// inspectNode reports ownership AT LOAD. Recursive edits may later dirty this
-// address, but cannot turn an earlier borrowed cached slice into owned memory.
-func (t *transaction) inspectNode(off uint64) (treeNode, bool, error) {
-	b, overlay, err := t.nodePage(off)
-	if err != nil {
-		return treeNode{}, false, err
-	}
-	if overlay {
-		n, err := decodeNode(b, t.sb.Identity.VolumeID)
-		return n, false, err
-	}
-	n, err := t.v.node(off)
-	return n, true, err
-}
-func ownNodeEntries(n *treeNode, borrowed bool) {
-	if borrowed {
-		n.entries = append([]treeEntry(nil), n.entries...)
-	}
-}
-func (t *transaction) loadNode(off uint64, mutable bool) (treeNode, error) {
-	n, borrowed, err := t.inspectNode(off)
-	if err == nil && mutable {
-		ownNodeEntries(&n, borrowed)
-	}
-	return n, err
 }
 
 func (t *transaction) putNode(off uint64, n treeNode) {
@@ -246,43 +215,54 @@ func (t *transaction) summary(off uint64, n treeNode) treeEntry {
 	return e
 }
 func (t *transaction) insertAt(off uint64, key indexKey, value uint64) (treeEntry, *treeEntry, error) {
-	n, borrowed, e := t.inspectNode(off)
-	if e != nil {
-		return treeEntry{}, nil, e
+	return t.insertChild(off, key, value, transactionTreeView{})
+}
+
+func (t *transaction) insertChild(off uint64, key indexKey, value uint64, parent transactionTreeView) (treeEntry, *treeEntry, error) {
+	p, err := t.readTreeView(off)
+	if err != nil {
+		return treeEntry{}, nil, err
 	}
-	if n.level == 0 {
-		i := sort.Search(len(n.entries), func(i int) bool { return !lessKey(n.entries[i].key, key) })
-		if i < len(n.entries) && n.entries[i].key == key {
-			if n.entries[i].value == value {
-				return t.summary(off, n), nil, nil
-			}
-			ownNodeEntries(&n, borrowed)
-			n.entries[i].value = value
-		} else {
-			ownNodeEntries(&n, borrowed)
-			n.entries = append(n.entries, treeEntry{})
-			copy(n.entries[i+1:], n.entries[i:])
-			n.entries[i] = treeEntry{key: key, value: value}
-		}
+	if parent.level() > 0 && !treeViewChildValid(parent, p) {
+		return treeEntry{}, nil, ErrCorrupt
+	}
+	var i int
+	entry := treeEntry{key: key, value: value}
+	var split *treeEntry
+	if p.level() == 0 {
+		i = p.lower(key, false)
 	} else {
-		i := childIndex(n, key)
-		if e := checkTreeChild(t.readNode, n, n.entries[i].value); e != nil {
-			return treeEntry{}, nil, e
+		i = max(0, p.lower(key, true)-1)
+		entry, split, err = t.insertChild(p.entry(i).value, key, value, p)
+		if err != nil {
+			return treeEntry{}, nil, err
 		}
-		a, b, e := t.insertAt(n.entries[i].value, key, value)
-		if e != nil {
-			return treeEntry{}, nil, e
-		}
-		if b == nil && n.entries[i] == a {
+	}
+	if p.kind() != treeFree && split == nil && i < p.count() && p.entry(i) == entry {
+		return treeEntry{key: p.entry(0).key, value: off}, nil, nil
+	}
+	return t.editNode(off, p, i, entry, split)
+}
+
+// Decode into one bounded stack frame after descent. The smallest entry is
+// a free extent (16 bytes). One extra slot holds the entry before a split.
+// putNode encodes both halves before this scratch space goes out of scope.
+func (t *transaction) editNode(off uint64, p transactionTreeView, i int, entry treeEntry, split *treeEntry) (treeEntry, *treeEntry, error) {
+	var scratch [maxTreeEntries + 1]treeEntry
+	n := p.editable(scratch[:0])
+	if n.level == 0 && (i == len(n.entries) || n.entries[i].key != entry.key) {
+		split = &entry
+	} else {
+		if split == nil && n.entries[i] == entry {
 			return t.summary(off, n), nil, nil
 		}
-		ownNodeEntries(&n, borrowed)
-		n.entries[i] = a
-		if b != nil {
-			n.entries = append(n.entries, treeEntry{})
-			copy(n.entries[i+2:], n.entries[i+1:])
-			n.entries[i+1] = *b
-		}
+		n.entries[i] = entry
+		i++
+	}
+	if split != nil {
+		n.entries = append(n.entries, treeEntry{})
+		copy(n.entries[i+1:], n.entries[i:])
+		n.entries[i] = *split
 	}
 	if len(n.entries) <= n.capacity() {
 		t.putNode(off, n)
@@ -293,7 +273,7 @@ func (t *transaction) insertAt(off uint64, key indexKey, value uint64) (treeEntr
 		return treeEntry{}, nil, e
 	}
 	mid := len(n.entries) / 2
-	right := treeNode{kind: n.kind, level: n.level, entries: append([]treeEntry(nil), n.entries[mid:]...)}
+	right := treeNode{kind: n.kind, level: n.level, entries: n.entries[mid:]}
 	n.entries = n.entries[:mid]
 	t.putNode(off, n)
 	t.putNode(rightOff, right)
@@ -377,72 +357,76 @@ func (t *transaction) replaceKeyAt(off uint64, key, next indexKey, value uint64)
 	t.putNode(off, n)
 	return t.summary(off, n), nil
 }
+func (t *transaction) deleteLeaf(off uint64, p transactionTreeView, key indexKey) (treeEntry, error) {
+	var scratch [maxTreeEntries]treeEntry
+	n := p.editable(scratch[:0])
+	i := p.lower(key, false)
+	if i < p.count() && n.entries[i].key == key {
+		n.entries = append(n.entries[:i], n.entries[i+1:]...)
+		t.putNode(off, n)
+	}
+	return t.summary(off, n), nil
+}
+
 func (t *transaction) deleteAt(off uint64, key indexKey) (treeEntry, error) {
-	n, e := t.node(off)
+	page, e := t.readTreeView(off)
 	if e != nil {
 		return treeEntry{}, e
 	}
-	if n.level == 0 {
-		i := sort.Search(len(n.entries), func(i int) bool { return !lessKey(n.entries[i].key, key) })
-		if i == len(n.entries) || n.entries[i].key != key {
-			return t.summary(off, n), nil
-		}
+	if page.level() == 0 {
+		return t.deleteLeaf(off, page, key)
+	}
+	n := page.editable(nil)
+	i := childIndex(n, key)
+	if e := checkTreeChild(t.readNode, n, n.entries[i].value); e != nil {
+		return treeEntry{}, e
+	}
+	entry, e := t.deleteAt(n.entries[i].value, key)
+	if e != nil {
+		return treeEntry{}, e
+	}
+	child, e := t.readTreeView(entry.value)
+	if e != nil {
+		return treeEntry{}, e
+	}
+	if child.count() == 0 {
+		t.release(entry.value, PageSize, true)
 		n.entries = append(n.entries[:i], n.entries[i+1:]...)
 	} else {
-		if len(n.entries) == 0 {
-			return treeEntry{}, ErrCorrupt
-		}
-		i := childIndex(n, key)
-		if e := checkTreeChild(t.readNode, n, n.entries[i].value); e != nil {
-			return treeEntry{}, e
-		}
-		entry, e := t.deleteAt(n.entries[i].value, key)
-		if e != nil {
-			return treeEntry{}, e
-		}
-		child, e := t.readNode(entry.value)
-		if e != nil {
-			return treeEntry{}, e
-		}
-		if len(child.entries) == 0 {
-			t.release(entry.value, PageSize, true)
-			n.entries = append(n.entries[:i], n.entries[i+1:]...)
-		} else {
-			n.entries[i] = entry
-			// A claim can replace one free extent with two remainders. Merging
-			// here and immediately splitting again creates new pending metadata
-			// claims faster than finalize can consume them.
-			if len(n.entries) > 1 && !(n.kind == treeFree && t.inClaim) {
-				j := i + 1
-				if j >= len(n.entries) {
-					j = i - 1
-				}
-				a, b := i, j
-				if a > b {
-					a, b = b, a
-				}
-				if e := checkTreeChild(t.readNode, n, n.entries[j].value); e != nil {
-					return treeEntry{}, e
-				}
-				ln, e := t.readNode(n.entries[a].value)
-				if e != nil {
-					return treeEntry{}, e
-				}
-				rn, e := t.readNode(n.entries[b].value)
-				if e != nil {
-					return treeEntry{}, e
-				}
-				if len(ln.entries)+len(rn.entries) <= ln.capacity() {
-					// Sibling inspection borrows cached entries; only an actual
-					// merge owns a combined slice before changing the left page.
-					entries := make([]treeEntry, 0, len(ln.entries)+len(rn.entries))
-					entries = append(entries, ln.entries...)
-					ln.entries = append(entries, rn.entries...)
-					t.putNode(n.entries[a].value, ln)
-					t.release(n.entries[b].value, PageSize, true)
-					n.entries[a] = t.summary(n.entries[a].value, ln)
-					n.entries = append(n.entries[:b], n.entries[b+1:]...)
-				}
+		n.entries[i] = entry
+		// A claim can replace one free extent with two remainders. Merging
+		// here and immediately splitting again creates new pending metadata
+		// claims faster than finalize can consume them.
+		if len(n.entries) > 1 && !(n.kind == treeFree && t.inClaim) {
+			j := i + 1
+			if j >= len(n.entries) {
+				j = i - 1
+			}
+			a, b := i, j
+			if a > b {
+				a, b = b, a
+			}
+			if e := checkTreeChild(t.readNode, n, n.entries[j].value); e != nil {
+				return treeEntry{}, e
+			}
+			ln, e := t.readNode(n.entries[a].value)
+			if e != nil {
+				return treeEntry{}, e
+			}
+			rn, e := t.readNode(n.entries[b].value)
+			if e != nil {
+				return treeEntry{}, e
+			}
+			if len(ln.entries)+len(rn.entries) <= ln.capacity() {
+				// Sibling inspection borrows cached entries; only an actual
+				// merge owns a combined slice before changing the left page.
+				entries := make([]treeEntry, 0, len(ln.entries)+len(rn.entries))
+				entries = append(entries, ln.entries...)
+				ln.entries = append(entries, rn.entries...)
+				t.putNode(n.entries[a].value, ln)
+				t.release(n.entries[b].value, PageSize, true)
+				n.entries[a] = t.summary(n.entries[a].value, ln)
+				n.entries = append(n.entries[:b], n.entries[b+1:]...)
 			}
 		}
 	}
@@ -471,13 +455,13 @@ func (t *transaction) remove(root *uint64, key indexKey) (err error) {
 	if e != nil {
 		return e
 	}
-	n, e := t.readNode(*root)
+	n, e := t.readTreeView(*root)
 	if e != nil {
 		return e
 	}
-	if n.level > 0 && len(n.entries) == 1 && !(n.kind == treeFree && t.inClaim) {
+	if n.level() > 0 && n.count() == 1 && !(n.kind() == treeFree && t.inClaim) {
 		old := *root
-		*root = n.entries[0].value
+		*root = n.entry(0).value
 		t.release(old, PageSize, true)
 	}
 	return nil
@@ -490,7 +474,7 @@ func treeLookup(read func(uint64) (treeNode, error), root uint64, key indexKey) 
 	return lookupFromNode(read, n, key, nil)
 }
 
-func lookupFromNode(read func(uint64) (treeNode, error), n treeNode, key indexKey, rawLeaf func(uint64, indexKey) (uint64, error)) (uint64, error) {
+func lookupFromNode(read func(uint64) (treeNode, error), n treeNode, key indexKey, rawLeaf func(uint64) (rawTreePage, error)) (uint64, error) {
 	for depth := 0; depth < 33; depth++ {
 		if len(n.entries) == 0 {
 			return 0, nil
@@ -504,7 +488,14 @@ func lookupFromNode(read func(uint64) (treeNode, error), n treeNode, key indexKe
 		}
 		off := n.entries[childIndex(n, key)].value
 		if n.level == 1 && rawLeaf != nil {
-			return rawLeaf(off, key)
+			page, err := rawLeaf(off)
+			if err != nil {
+				return 0, err
+			}
+			if page.level != 0 || page.kind != n.kind {
+				return 0, ErrCorrupt
+			}
+			return page.find(key), nil
 		}
 		child, err := read(off)
 		if err != nil {
@@ -544,7 +535,7 @@ func (v *Volume) lookup(key indexKey) (uint64, error) {
 		}
 		var id ID
 		copy(id[:], key[1:17])
-		return treeLookup(v.node, v.sb.ReceiptRoot, receiptKey(id))
+		return v.lookupReceipt(id)
 	}
 	// Published views identify each canonical or overlay page by its
 	// immutable metadata tag. Uncached readers keep the raw page walk.
@@ -563,7 +554,7 @@ func (v *Volume) lookup(key indexKey) (uint64, error) {
 		// If even full leaves cannot fit, keep the branch pages hot
 		// and search the mapped leaf directly without allocating its entries.
 		if v.sb.Objects > uint64(pages)*uint64(root.capacity()) {
-			return lookupFromNode(v.node, root, key, v.lookupObjectLeaf)
+			return lookupFromNode(v.node, root, key, v.rawTreePage)
 		}
 		return lookupFromNode(v.node, root, key, nil)
 	}

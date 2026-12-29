@@ -22,7 +22,7 @@ func decodePageFixture(kind, level uint8) (treeNode, []byte) {
 }
 
 func TestDecodeTreePageShapes(t *testing.T) {
-	for _, kind := range []uint8{treeObjects, treeFree} {
+	for _, kind := range []uint8{treeObjects, treeFree, treeReceipts, treeOutcomes} {
 		for _, level := range []uint8{0, 1, 32} {
 			t.Run(fmt.Sprintf("kind%d/level%d", kind, level), func(t *testing.T) {
 				want, page := decodePageFixture(kind, level)
@@ -42,7 +42,7 @@ func TestDecodeTreePageShapes(t *testing.T) {
 					t.Fatalf("bad CRC: %v", err)
 				}
 				invalid = append([]byte(nil), page...)
-				stride := 57
+				stride := treeKeyBytes(kind) + 8
 				if kind == treeFree {
 					stride = 16
 					if level > 0 {
@@ -62,7 +62,7 @@ func TestDecodeTreePageShapes(t *testing.T) {
 var decodedPageSink treeNode
 
 func TestDecodeTreePageAllocations(t *testing.T) {
-	for _, kind := range []uint8{treeObjects, treeFree} {
+	for _, kind := range []uint8{treeObjects, treeFree, treeReceipts, treeOutcomes} {
 		for _, level := range []uint8{0, 1} {
 			_, page := decodePageFixture(kind, level)
 			allocs := testing.AllocsPerRun(100, func() {
@@ -80,7 +80,7 @@ func TestDecodeTreePageAllocations(t *testing.T) {
 }
 
 func BenchmarkDecodeTreePage(b *testing.B) {
-	for _, kind := range []uint8{treeObjects, treeFree} {
+	for _, kind := range []uint8{treeObjects, treeFree, treeReceipts, treeOutcomes} {
 		for _, level := range []uint8{0, 1} {
 			b.Run(fmt.Sprintf("kind%d/level%d", kind, level), func(b *testing.B) {
 				_, page := decodePageFixture(kind, level)
@@ -96,5 +96,37 @@ func BenchmarkDecodeTreePage(b *testing.B) {
 				}
 			})
 		}
+	}
+}
+
+// A multi-page receipt index must use the current leaf even when its
+// root is already cached. Reading it must not populate the decoded LRU.
+func TestReceiptLookupBorrowsValidatedLeaf(t *testing.T) {
+	v, tx, _ := readNodeFixture(t, 1)
+	root, leaf := uint64(2<<20), uint64(2<<20+PageSize)
+	v.sb.ReceiptRoot = root
+	key := testID(13)
+	write := func(off uint64, n treeNode) {
+		t.Helper()
+		if _, err := v.dev.WriteAt(encodeNode(n, tx.sb.Identity.VolumeID, 1), int64(off)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(root, treeNode{kind: treeReceipts, level: 1, entries: []treeEntry{{value: leaf}}})
+	n := treeNode{kind: treeReceipts, entries: []treeEntry{{key: receiptKey(key), value: 123}}}
+	write(leaf, n)
+	if ptr, err := v.receiptPointer(key); err != nil || ptr != 123 {
+		t.Fatal(ptr, err)
+	}
+	if _, ok := v.nodes.get(leaf); ok {
+		t.Fatal("receipt leaf entered decoded cache")
+	}
+	if ptr, err := v.receiptPointer(testID(14)); err != nil || ptr != 0 {
+		t.Fatal(ptr, err)
+	}
+	n.kind = treeObjects
+	write(leaf, n)
+	if _, err := v.receiptPointer(key); err != ErrCorrupt {
+		t.Fatalf("wrong leaf kind: %v", err)
 	}
 }
