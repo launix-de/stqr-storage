@@ -54,10 +54,11 @@ func (p *cohortMembershipProof) bind(a *objectAdmission) {
 // A successful mutation can depend on an already-absent root. Preserve that
 // native cut even when the guarded membership hint avoids a B-tree probe.
 // Ordinary absent GETs impose no obligation to flush unrelated accepted data.
-func (p *cohortMembershipProof) trackNegativeReads(ctx context.Context) {
+func negativeReadTracker(ctx context.Context) func(*volume.Volume, uint64) {
 	if work := connectionWorkFrom(ctx); work != nil && (work.opcode == client.ObjectAccepted || work.opcode >= 0x0102 && work.opcode <= 0x0108) {
-		p.negativeRead = func(store *volume.Volume, generation uint64) { touchConnectionVolume(ctx, store, generation) }
+		return func(store *volume.Volume, generation uint64) { touchConnectionVolume(ctx, store, generation) }
 	}
+	return nil
 }
 
 func (p *cohortMembershipProof) protected(b *Bucket, key volume.Key, request volume.ID) bool {
@@ -184,7 +185,7 @@ func (b *Bucket) openSelectedReadAttempt(ctx context.Context, p principal, id vo
 	}
 	proof := b.membershipProof(d, key, volume.ID{})
 	proof.bind(admission)
-	proof.trackNegativeReads(ctx)
+	proof.negativeRead = negativeReadTracker(ctx)
 	v, prior, _, err := b.selectVolumeProofTry(d, key, volume.ID{}, false, proof)
 	if err != nil {
 		if bindingErr := s.checkObjectBinding(ctx, b.ID(), id, true); bindingErr != nil {

@@ -24,6 +24,7 @@ var errObjectResponseSent = errors.New("object response already sent")
 const maxMappedDownloadSegments = 16
 
 type borrowedWriteResult struct {
+	read   *bucketReadPin
 	sent   bool
 	status int
 	err    error
@@ -34,47 +35,48 @@ type borrowedWriteJob struct {
 }
 
 // Queue only an operation, never a borrowed slice or an acquired read handle.
-// The sole socket writer acquires and releases the volume handle inside run.
+// The writer returns the immutable pin to dispatch when a stream or buffered
+// reply is needed. A clone miss is resolved outside the socket writer.
 // In-place writes cannot change borrowed bytes until the socket accepts them
 // or the unsent suffix has been captured.
 // Kernel output capacity is admitted before storage acquisition. Nonblocking
 // writes capture any unsent suffix and flush it only after releasing storage.
 // Unsupported transports and fragmented views use bounded owned capture.
-func (ws *wsSession) directObjectDownload(ctx context.Context, m client.Message, p principal, op *objectMutation, length uint64, condition *volume.Options, runtime client.ID) (bool, int, error) {
+func (ws *wsSession) directObjectDownload(ctx context.Context, m client.Message, p principal, op *objectMutation, length uint64, condition *volume.Options, runtime client.ID) (bool, int, *bucketReadPin, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	// Skip already cancelled downloads.
 	select {
 	case <-ctx.Done():
-		return false, 0, ctx.Err()
+		return false, 0, nil, ctx.Err()
 	case <-ws.done:
-		return false, 0, context.Canceled
+		return false, 0, nil, context.Canceled
 	default:
 	}
 	if _, err := op.bucket.authorize(p, BucketRead); err != nil {
-		return false, 0, err
+		return false, 0, nil, err
 	}
 	job := borrowedWriteJob{done: make(chan borrowedWriteResult, 1)}
 	job.run = func() borrowedWriteResult {
-		sent, status, err := ws.writeMappedObject(ctx, m, p, op, length, condition, runtime)
-		return borrowedWriteResult{sent, status, err}
+		sent, status, pin, err := ws.writeMappedObject(ctx, m, p, op, length, condition, runtime)
+		return borrowedWriteResult{sent: sent, status: status, read: pin, err: err}
 	}
 	select {
 	case <-ctx.Done():
-		return false, 0, ctx.Err()
+		return false, 0, nil, ctx.Err()
 	case <-ws.done:
-		return false, 0, context.Canceled
+		return false, 0, nil, context.Canceled
 	case ws.borrowedWrites <- job:
 	}
-	// Once admitted, wait for the writer to release its handle even if cancellation
+	// Once admitted, wait for the writer to release or return its pin even if cancellation
 	// races completion. Closing the connection interrupts its bounded socket write.
 	result := <-job.done
-	return result.sent, result.status, result.err
+	return result.sent, result.status, result.read, result.err
 }
 
-func (ws *wsSession) writeMappedObject(ctx context.Context, m client.Message, p principal, op *objectMutation, length uint64, condition *volume.Options, runtime client.ID) (sent bool, responseStatus int, resultErr error) {
+func (ws *wsSession) writeMappedObject(ctx context.Context, m client.Message, p principal, op *objectMutation, length uint64, condition *volume.Options, runtime client.ID) (sent bool, responseStatus int, fallback *bucketReadPin, resultErr error) {
 	if err := ctx.Err(); err != nil {
-		return false, 0, err
+		return false, 0, nil, err
 	}
 	// Keep any captured suffix charged through finishBorrow, even if the
 	// peer stops reading after the first bytes of the frame.
@@ -85,12 +87,16 @@ func (ws *wsSession) writeMappedObject(ctx context.Context, m client.Message, p 
 		var err error
 		borrow, err = output.beginBorrow(ctx)
 		if err != nil {
-			return false, 0, err
+			return false, 0, nil, err
 		}
 		if borrow {
 			// Registered before pin.Close so storage guards unwind first.
 			defer func() {
 				if err := output.finishBorrow(ctx); err != nil {
+					if fallback != nil {
+						fallback.Close()
+						fallback = nil
+					}
 					ws.close()
 					if resultErr == nil {
 						resultErr, responseStatus = err, objectStatus(err)
@@ -103,27 +109,27 @@ func (ws *wsSession) writeMappedObject(ctx context.Context, m client.Message, p 
 	// Match checked copies: local physical records remain authoritative even
 	// when the bucket has clone dependents. Only missing inherited objects
 	// defer to COW resolution after all local guards have unwound.
-	pin, description, prior, err := b.pinLocalRead(withMembershipRead(ctx), p, op.object, op.offset, min(length, uint64(inlineObjectDownload+1)), condition)
+	pin, description, prior, err := b.pinLocalRead(withMembershipRead(ctx), p, op.object, op.offset, length, condition)
 	if err != nil {
 		if errors.Is(err, volume.ErrNotFound) && !prior.Deleted && len(description.ClonePeers) != 0 {
-			return false, 0, nil
+			return false, 0, nil, nil
 		}
-		return false, 0, b.absenceError(op.object, prior, err)
+		return false, 0, nil, b.absenceError(op.object, prior, err)
 	}
-	defer pin.Close()
 	info := pin.Info()
-	n := min(length, info.Length-op.offset)
+	n := pin.Length()
 	if n > inlineObjectDownload {
-		return false, 0, nil
+		return false, 0, localBucketRead(pin), nil
 	}
 	// Include the bounded partial-send suffix before any
 	// capture/allocation. Under pressure dispatch may select the bounded owned
 	// path instead; the zero-copy optimization is never a reason to fail a GET.
 	credit, ok := ws.reserveMemory(3*n + objectDownloadHeader + (64 << 10))
 	if !ok {
-		return false, 0, nil
+		return false, 0, localBucketRead(pin), nil
 	}
 
+	defer pin.Close()
 	ws.server.ioPriority.users.Add(1)
 	defer ws.server.ioPriority.users.Add(-1)
 	status := 200
@@ -156,7 +162,7 @@ func (ws *wsSession) writeMappedObject(ctx context.Context, m client.Message, p 
 	guard := stripelock.RLock(stripelock.Object(pin.Key().Bucket, pin.Key().Object))
 	if !pin.Valid() {
 		guard.Close()
-		return false, 0, fail(503, "object changed before download; retry")
+		return false, 0, nil, fail(503, "object changed before download; retry")
 	}
 	err = pin.WithReadView(func(view volume.ReadView) error {
 		if err := ctx.Err(); err != nil {
@@ -201,9 +207,9 @@ func (ws *wsSession) writeMappedObject(ctx context.Context, m client.Message, p 
 	if started && err != nil {
 		// No second error frame may follow a partially emitted success frame.
 		ws.close()
-		return true, objectStatus(err), err
+		return true, objectStatus(err), nil, err
 	}
-	return started, status, err
+	return started, status, nil, err
 }
 
 // The payload is passed straight to Write, without joining it to the header.
