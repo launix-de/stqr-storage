@@ -575,7 +575,7 @@ func (v *Volume) readSpan(s dataSpan, dst []byte, offset uint64) error {
 	}
 	for len(dst) > 0 {
 		n := min(len(dst), BlockSize-int((s.Skip+offset)%BlockSize))
-		parts, err := v.spanReadView(s, offset, uint64(n))
+		parts, err := v.spanReadView(nil, s, offset, uint64(n))
 		if err != nil {
 			return err
 		}
@@ -603,7 +603,10 @@ func (v *Volume) readObject(o *object, dst []byte, offset uint64) error {
 	}
 	clear(dst)
 	end := offset + uint64(len(dst))
-	for _, s := range o.Spans {
+	for _, s := range o.spansFrom(offset) {
+		if s.Offset >= end {
+			break
+		}
 		start := max(offset, s.Offset)
 		stop := min(end, s.Offset+s.Length)
 		if stop <= start {

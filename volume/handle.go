@@ -410,6 +410,7 @@ func (h *Handle) mutate(op uint8, k Key, offset, length uint64, src io.Reader, e
 			}
 			src = bytes.NewReader(data)
 			received = data
+			opts.immutableFrame = data // private input remains immutable through retries
 		} else {
 			r, e := v.BeginPayload(k, PayloadOperation(op), offset, length, opts, expected, guard)
 			if e != nil {

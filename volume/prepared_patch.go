@@ -18,8 +18,13 @@ func (o Options) WithImmutableFrame(frame []byte) Options {
 	return o
 }
 
-// Only the complete interior pages of one contiguous replacement can share
-// a frame. Packed neighbours on either edge still use private page images.
+// Keep packed neighbours on either edge in private page images. Only
+// the aligned interior can be installed as one immutable extent.
+func patchInterior(off, length uint64) (head, full uint64) {
+	head = min(length, -off&(PageSize-1))
+	return head, (length - head) / PageSize * PageSize
+}
+
 type frameRange struct {
 	off    uint64
 	data   []byte
@@ -27,11 +32,13 @@ type frameRange struct {
 }
 
 func (b frameRange) stage(v *Volume) error {
-	owner := &retainedPage{uid: retainedPageSequence.Add(1)}
-	var ok bool
-	owner.credit, ok = reserveRetained(v.stageStore.pool, uint64(b.charge))
-	if !ok {
-		return ErrWritebackPressure
+	owner := &retainedPage{uid: retainedPageSequence.Add(1), backing: b.charge}
+	if pool := v.stageStore.pool; pool != nil {
+		var ok bool
+		owner.credit, ok = reserveRetained(pool, uint64(b.charge))
+		if !ok {
+			return ErrWritebackPressure
+		}
 	}
 	// One charge spans the entire allocation until the last page, checkpoint
 	// or read pin releases it, even after a partial overwrite.
@@ -73,16 +80,17 @@ func (b frameRange) stage(v *Volume) error {
 // keeps stable physical addresses for bounded ranged edits; no object revision,
 // alternate ID, or permanent per-object lock table is created.
 type preparedPatch struct {
-	body      frameRange
-	parts     []*PayloadReservation
-	pages     map[uint64][]byte
-	object    *object
-	hash      hash.Hash
-	valid     *atomic.Bool
-	pins      *readPins
-	token     uint64
-	credit    *memorybudget.Credit
-	pageGuard *stripelock.Guard
+	firstRange [1]frameRange
+	ranges     []frameRange
+	parts      []*PayloadReservation
+	pages      map[uint64][]byte
+	object     *object
+	hash       hash.Hash
+	valid      *atomic.Bool
+	pins       *readPins
+	token      uint64
+	credit     *memorybudget.Credit
+	pageGuard  *stripelock.Guard
 }
 
 func (p *preparedPatch) close() {
@@ -104,7 +112,7 @@ func (p *preparedPatch) close() {
 // page guards and the same prepaid redo images to their transaction.
 func (t *transaction) adoptPatch(p *preparedPatch) error {
 	t.pageGuard, p.pageGuard = p.pageGuard, nil
-	t.body = p.body
+	t.ranges = p.ranges
 	if len(t.pages) == 0 && len(p.pages) > 1 {
 		t.pages = make(map[uint64][]byte, len(p.pages))
 	}
@@ -245,8 +253,7 @@ func (v *Volume) prepareRawPatch(k Key, op uint8, offset, length uint64, source 
 			return nil, nil
 		}
 	}
-	var touched, pageCount int
-	var physical uint64
+	var touched, pageCount, fullPages int
 	cursor := offset
 	end := offset + length
 	var set stripelock.Set
@@ -266,7 +273,10 @@ func (v *Volume) prepareRawPatch(k Key, op uint8, offset, length uint64, source 
 		cursor = stop
 		from := span.Location + span.Skip + start - span.Offset
 		until := span.Location + span.Skip + stop - span.Offset
-		physical = from
+		if opts.Accepted && (local || length <= BlockSize) {
+			_, full := patchInterior(from, until-from)
+			fullPages += int(full / PageSize)
+		}
 		pageCount += int((until-1)/PageSize - from/PageSize + 1)
 		for page := from / PageSize * PageSize; page < until; page += PageSize {
 			if index := physicalStripe(pin.shadow.sb.Identity.VolumeID, page); !guard.Covers(index, true) {
@@ -301,19 +311,16 @@ func (v *Volume) prepareRawPatch(k Key, op uint8, offset, length uint64, source 
 	// The decoder exposes the replacement as the final field. Check actual
 	// identity again after retries and any routing or COW transformations.
 	frame := opts.immutableFrame
-	// Late budget attachment charges individual pages, so only share frames
-	// after the volume has its permanent pool.
-	if opts.Accepted && local && touched == 1 && length >= PageSize &&
+	share := local && touched == 1 && fullPages > 0 &&
 		uint64(buffer.Len()) == length && len(frame) >= buffer.Len() &&
-		&frame[len(frame)-buffer.Len()] == &buffer.Bytes()[0] && v.memoryBudget.Load() != nil {
-		head := (-physical) & (PageSize - 1)
-		full := (length - head) / PageSize * PageSize
-		if full > 0 {
-			patch.body = frameRange{physical + head, buffer.Bytes()[head : head+full : head+full], cap(frame)}
-			pageCount -= int(full / PageSize)
-		}
+		&frame[len(frame)-buffer.Len()] == &buffer.Bytes()[0]
+	// A borrowed frame is already paid for by the reader. A private extent
+	// needs the same preparation credit as the pages it replaces.
+	images := pageCount
+	if share {
+		images -= fullPages
 	}
-	cost := uint64(pageCount+touched*2)*PageSize + 65536 + uint64(len(old.Spans))*160
+	cost := uint64(images+touched*2)*PageSize + 65536 + uint64(len(old.Spans))*160
 	if pool := v.memoryBudget.Load(); pool != nil {
 		var ok bool
 		patch.credit, ok = pool.TryReserve(nil, cost)
@@ -324,8 +331,11 @@ func (v *Volume) prepareRawPatch(k Key, op uint8, offset, length uint64, source 
 	t := pin.shadow.transaction()
 	t.prepaid = true
 	defer t.close()
-	if pageCount > 1 {
-		t.pages = make(map[uint64][]byte, pageCount)
+	if edges := pageCount - fullPages; edges > 1 {
+		t.pages = make(map[uint64][]byte, edges)
+	}
+	if fullPages > 0 {
+		patch.ranges = patch.firstRange[:0]
 	}
 	next := old // already cloned before normalizing direct spans
 
@@ -336,13 +346,28 @@ func (v *Volume) prepareRawPatch(k Key, op uint8, offset, length uint64, source 
 			continue
 		}
 		at := span.Location + span.Skip + (start - span.Offset)
-		if body := patch.body; body.data != nil {
-			if err := t.patchGuarded(at, body.off-at, buffer); err != nil {
+		// Keep only packed edges in the page map. Copy caller-owned
+		// interior bytes once into an immutable extent, or borrow the
+		// WebSocket frame when its identity and lifetime are proven.
+		head, full := patchInterior(at, stop-start)
+		if fullPages > 0 && full > 0 {
+			if err := t.patchGuarded(at, head, source); err != nil {
 				return nil, err
 			}
-			buffer.Next(len(body.data))
-			at = body.off + uint64(len(body.data))
-			start = stop - uint64(buffer.Len())
+			body := frameRange{off: at + head}
+			if share {
+				body.data = buffer.Next(int(full))[:full:full]
+				body.charge = cap(frame)
+			} else {
+				body.data = make([]byte, full)
+				body.charge = len(body.data)
+				if _, err := io.ReadFull(source, body.data); err != nil {
+					return nil, err
+				}
+			}
+			patch.ranges = append(patch.ranges, body)
+			at += head + full
+			start += head + full
 		}
 		if err := t.patchGuarded(at, stop-start, source); err != nil {
 			return nil, err

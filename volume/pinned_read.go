@@ -25,7 +25,7 @@ type PinnedRead struct {
 	registry       *readPins
 	token          uint64
 	info           Info
-	view           ReadView
+	segment        [1]ReadSegment // scratch while holding mu
 	shadow         *Volume
 	object         *object
 	offset, length uint64
@@ -409,7 +409,6 @@ func (p *PinnedRead) Close() error {
 		}
 		p.valid.Store(false)
 		p.registry.release(p.token)
-		p.view = ReadView{}
 		for _, root := range p.shadow.pinnedLayers {
 			pageRelease(root)
 		}
@@ -424,28 +423,10 @@ func (p *PinnedRead) Close() error {
 	return nil
 }
 
-// WithReadView lends one bounded range; large selections use ReadAt or WriteTo.
+// WithReadView lends one bounded range during fn. Large selections use
+// ReadAt or WriteTo. Segment descriptors may be reused after fn returns.
 func (p *PinnedRead) WithReadView(fn func(ReadView) error) error {
-	if p == nil || fn == nil {
-		return ErrRange
-	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.closed {
-		return ErrClosed
-	}
-	credit, err := p.shadow.reserveReadView(p.object, p.offset, p.length)
-	if err != nil {
-		return err
-	}
-	if credit != nil {
-		defer credit.Release()
-	}
-	view, err := p.shadow.objectReadView(p.object, p.offset, p.length)
-	if err != nil {
-		return err
-	}
-	return fn(view)
+	return p.WithRangeView(0, ^uint64(0), fn)
 }
 
 // WithRangeView borrows a bounded chunk relative to this selected range. The
@@ -473,7 +454,8 @@ func (p *PinnedRead) WithRangeView(offset, length uint64, fn func(ReadView) erro
 	if credit != nil {
 		defer credit.Release()
 	}
-	view, err := p.shadow.objectReadView(p.object, p.offset+offset, length)
+	defer clear(p.segment[:])
+	view, err := p.shadow.buildReadView(p.object, p.offset+offset, length, p.segment[:0])
 	if err != nil {
 		return err
 	}
@@ -488,6 +470,7 @@ func (p *PinnedRead) WriteTo(dst io.Writer) (int64, error) {
 	if p.closed {
 		return 0, ErrClosed
 	}
+	defer clear(p.segment[:])
 	var total int64
 	for off := uint64(0); off < p.length; {
 		n := min(p.length-off, uint64(BlockSize))
@@ -495,7 +478,7 @@ func (p *PinnedRead) WriteTo(dst io.Writer) (int64, error) {
 		if err != nil {
 			return total, err
 		}
-		view, err := p.shadow.objectReadView(p.object, p.offset+off, n)
+		view, err := p.shadow.buildReadView(p.object, p.offset+off, n, p.segment[:0])
 		if err != nil {
 			if credit != nil {
 				credit.Release()
@@ -532,6 +515,7 @@ func (p *PinnedRead) ReadAt(dst []byte, off int64) (int, error) {
 	if uint64(off) >= p.length {
 		return 0, io.EOF
 	}
+	defer clear(p.segment[:])
 	n := min(uint64(len(dst)), p.length-uint64(off))
 	done := uint64(0)
 	for done < n {
@@ -540,7 +524,7 @@ func (p *PinnedRead) ReadAt(dst []byte, off int64) (int, error) {
 		if err != nil {
 			return int(done), err
 		}
-		view, err := p.shadow.objectReadView(p.object, p.offset+uint64(off)+done, count)
+		view, err := p.shadow.buildReadView(p.object, p.offset+uint64(off)+done, count, p.segment[:0])
 		if err != nil {
 			if credit != nil {
 				credit.Release()

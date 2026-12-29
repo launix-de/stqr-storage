@@ -4,6 +4,7 @@ package volume
 import (
 	"errors"
 	"io"
+	"sort"
 )
 
 // ReadSegment is one contiguous piece of a logical object range. A nil Data
@@ -11,8 +12,8 @@ import (
 // slices backed by the volume's mmap or immutable RAM overlay/page; raw
 // data and providers without borrowing use bounded owned buffers instead.
 // Data is READ-ONLY, including when its Go type is []byte. It must never be
-// modified or retained after WithReadView's callback. Linux mappings enforce
-// read-only access; writing into one is a programming error, not a storage API.
+// modified or retained after WithReadView's callback. Writable Linux mappings do not enforce
+// this rule. Mutations must go through the guarded write path.
 type ReadSegment struct {
 	Data     []byte
 	Length   uint64
@@ -217,9 +218,8 @@ func (v *Volume) readOnlyPage(off uint64) ([]byte, error) {
 
 // physicalReadView follows the same in-progress defragmentation redirection as
 // readBytes, while preserving separate regions at overlay and mapping borders.
-func (v *Volume) physicalReadView(off, length uint64) ([]ReadSegment, error) {
-	start := off
-	var out []ReadSegment
+func (v *Volume) physicalReadView(out []ReadSegment, off, length uint64) ([]ReadSegment, error) {
+	start, base := off, len(out)
 	for length > 0 {
 		actual, size := off, min(length, uint64(BlockSize))
 		if v.sb.Moving {
@@ -242,8 +242,9 @@ func (v *Volume) physicalReadView(off, length uint64) ([]ReadSegment, error) {
 		off += uint64(n)
 		length -= uint64(n)
 	}
-	if !v.sb.Moving {
-		out = v.coalesceMappedSegments(start, out)
+	if !v.sb.Moving && len(out)-base > 1 {
+		parts := v.coalesceMappedSegments(start, out[base:])
+		out = out[:base+len(parts)]
 	}
 	return out, nil
 }
@@ -253,9 +254,6 @@ func (v *Volume) physicalReadView(off, length uint64) ([]ReadSegment, error) {
 // mapping. An intervening accepted/fence page remains a separate segment.
 // Hint contiguous mapped runs only after checking for shadow pages.
 func (v *Volume) coalesceMappedSegments(off uint64, parts []ReadSegment) []ReadSegment {
-	if len(parts) == 0 || len(parts) == 1 && parts[0].Length <= PageSize {
-		return parts
-	}
 	file, ok := v.dev.(*meteredIO).VolumeIO.(*FileIO)
 	if !ok {
 		return parts
@@ -293,15 +291,32 @@ func (v *Volume) coalesceMappedSegments(off uint64, parts []ReadSegment) []ReadS
 	at = 0
 	for _, part := range out {
 		if part.Length > PageSize && part.Borrowed && &part.Data[0] == &data[at] {
-			prefetchVolumeRange(file.mapping, int(off+at), int(part.Length))
+			file.prefetchVolumeRange(int(off+at), int(part.Length))
 		}
 		at += part.Length
 	}
 	return out
 }
 
+// Object decoding verifies that spans are sorted and disjoint. Seek only
+// when the first span ends before this range, then stop at the right edge.
+func (o *object) spansFrom(offset uint64) []dataSpan {
+	spans := o.Spans
+	if len(spans) > 1 && spans[0].Offset+spans[0].Length <= offset {
+		start := sort.Search(len(spans), func(i int) bool {
+			return spans[i].Offset+spans[i].Length > offset
+		})
+		return spans[start:]
+	}
+	return spans
+}
+
 func (v *Volume) objectReadView(object *object, offset, length uint64) (ReadView, error) {
-	view := ReadView{Offset: offset}
+	return v.buildReadView(object, offset, length, nil)
+}
+
+func (v *Volume) buildReadView(object *object, offset, length uint64, scratch []ReadSegment) (ReadView, error) {
+	view := ReadView{Offset: offset, Segments: scratch}
 	if offset >= object.Info.Length || length == 0 {
 		return view, nil
 	}
@@ -311,7 +326,10 @@ func (v *Volume) objectReadView(object *object, offset, length uint64) (ReadView
 	}
 	view.Length = length
 	end, at := offset+length, offset
-	for _, span := range object.Spans {
+	for _, span := range object.spansFrom(offset) {
+		if span.Offset >= end {
+			break
+		}
 		start, stop := max(offset, span.Offset), min(end, span.Offset+span.Length)
 		if stop <= start {
 			continue
@@ -319,11 +337,11 @@ func (v *Volume) objectReadView(object *object, offset, length uint64) (ReadView
 		if at < start {
 			view.Segments = append(view.Segments, ReadSegment{Length: start - at})
 		}
-		segments, err := v.spanReadView(span, start-span.Offset, stop-start)
+		var err error
+		view.Segments, err = v.spanReadView(view.Segments, span, start-span.Offset, stop-start)
 		if err != nil {
 			return ReadView{}, err
 		}
-		view.Segments = append(view.Segments, segments...)
 		at = stop
 	}
 	if at < end {
@@ -332,14 +350,14 @@ func (v *Volume) objectReadView(object *object, offset, length uint64) (ReadView
 	return view, nil
 }
 
-func (v *Volume) spanReadView(span dataSpan, offset, length uint64) ([]ReadSegment, error) {
+func (v *Volume) spanReadView(out []ReadSegment, span dataSpan, offset, length uint64) ([]ReadSegment, error) {
 	if offset > span.Length || length > span.Length-offset {
 		return nil, ErrRange
 	}
 	if !span.validPayload(v.limit) {
 		return nil, ErrCorrupt
 	}
-	return v.physicalReadView(span.Location+span.Skip+offset, length)
+	return v.physicalReadView(out, span.Location+span.Skip+offset, length)
 }
 
 func (s dataSpan) validPayload(limit uint64) bool {
