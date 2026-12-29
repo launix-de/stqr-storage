@@ -108,7 +108,7 @@ func (v *Volume) prepareRawPatch(k Key, op uint8, offset, length uint64, source 
 	}
 
 	_, local := source.(*bytes.Reader)
-	pin, err := v.pinRead(k, 0, 0, Options{}, guard, local && length <= BlockSize && op != opAppend)
+	pin, err := v.pinRead(k, 0, 0, Options{}, guard, local && length <= BlockSize && op != opAppend, nil)
 	if err == ErrNotFound {
 		return nil, nil
 	}

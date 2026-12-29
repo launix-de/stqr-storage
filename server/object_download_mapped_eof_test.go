@@ -21,7 +21,7 @@ func TestMappedDownloadRejectsOffsetPastEOF(t *testing.T) {
 	// Nil socket ensures an invalid range cannot begin a success frame.
 	ws := &wsSession{server: s}
 	op := &objectMutation{bucket: b, object: volume.ObjectID(id), offset: 4}
-	if sent, _, err := ws.writeMappedObject(ctx, client.Message{}, userPrincipal(t, s), op, 1, nil, client.ID{}); sent || !errors.Is(err, volume.ErrRange) {
+	if sent, _, _, err := ws.writeMappedObject(ctx, client.Message{}, userPrincipal(t, s), op, 1, nil, client.ID{}); sent || !errors.Is(err, volume.ErrRange) {
 		t.Fatal("out-of-range object read became empty success", sent, err)
 	}
 	_, _, rangeErr := reader.GetRange(ctx, id, 4, 1)

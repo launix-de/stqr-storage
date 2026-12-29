@@ -45,7 +45,7 @@ func TestMappedDownloadBackpressureReleasesVolume(t *testing.T) {
 			defer cancel()
 			done := make(chan error, 1)
 			go func() {
-				sent, _, e := ws.writeMappedObject(downloadCtx, client.Message{}, userPrincipal(t, s), &objectMutation{bucket: b, object: volume.ObjectID(id)}, math.MaxUint64, nil, client.ID{})
+				sent, _, _, e := ws.writeMappedObject(downloadCtx, client.Message{}, userPrincipal(t, s), &objectMutation{bucket: b, object: volume.ObjectID(id)}, math.MaxUint64, nil, client.ID{})
 				if !sent {
 					e = errors.New("partial response lost sent status")
 				}
@@ -114,7 +114,7 @@ func TestMappedDownloadFullSocketPreservesSnapshot(t *testing.T) {
 	principal := userPrincipal(t, s)
 	msg := client.Message{Kind: client.Request, Opcode: 0x100, ID: client.NewRequestID()}
 	go func() {
-		_, _, err := ws.writeMappedObject(downloadCtx, msg, principal, &objectMutation{bucket: b, object: volume.ObjectID(id)}, math.MaxUint64, nil, client.ID{})
+		_, _, _, err := ws.writeMappedObject(downloadCtx, msg, principal, &objectMutation{bucket: b, object: volume.ObjectID(id)}, math.MaxUint64, nil, client.ID{})
 		done <- err
 	}()
 	select {

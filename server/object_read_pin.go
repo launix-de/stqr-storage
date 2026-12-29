@@ -44,6 +44,10 @@ func (p *bucketReadPin) WriteTo(dst io.Writer) (int64, error) {
 	return io.Copy(dst, io.NewSectionReader(p.reader, 0, int64(p.length)))
 }
 
+func localBucketRead(pin *volume.PinnedRead) *bucketReadPin {
+	return &bucketReadPin{info: pin.Info(), length: pin.Length(), reader: io.NewSectionReader(pin, 0, int64(pin.Length())), mapped: pin, release: func() { _ = pin.Close() }}
+}
+
 // A read-through COW snapshot owns the same generic object bytes as a local
 // read. No client format is interpreted and no intermediate payload is staged.
 func (b *Bucket) pinRead(ctx context.Context, p principal, id volume.ObjectID, offset, length uint64, condition *volume.Options) (*bucketReadPin, error) {
@@ -52,11 +56,15 @@ func (b *Bucket) pinRead(ctx context.Context, p principal, id volume.ObjectID, o
 	}
 	pin, description, prior, err := b.pinLocalRead(ctx, p, id, offset, length, condition)
 	if err == nil {
-		return &bucketReadPin{info: pin.Info(), length: pin.Length(), reader: io.NewSectionReader(pin, 0, int64(pin.Length())), mapped: pin, release: func() { _ = pin.Close() }}, nil
+		return localBucketRead(pin), nil
 	}
 	if !errors.Is(err, volume.ErrNotFound) || prior.Deleted || len(description.ClonePeers) == 0 {
 		return nil, b.absenceError(id, prior, err)
 	}
+	return b.pinInheritedRead(ctx, id, offset, length, condition)
+}
+
+func (b *Bucket) pinInheritedRead(ctx context.Context, id volume.ObjectID, offset, length uint64, condition *volume.Options) (*bucketReadPin, error) {
 	snapshot, err := b.server.cowLogicalSnapshot(withoutMembershipRead(ctx), b.ID(), id, false)
 	if err != nil {
 		return nil, err
@@ -122,6 +130,38 @@ func (b *Bucket) pinRead(ctx context.Context, p principal, id volume.ObjectID, o
 	return read, nil
 }
 
+// A concrete placement already identifies the store. Only legacy cohorts
+// and mutations tracking negative reads need a separate selection proof.
+func (b *Bucket) pinAdmittedRead(ctx context.Context, admission *objectAdmission, description BucketDescription, offset, length uint64, condition *volume.Options) (*volume.Volume, *volume.PinnedRead, volume.Info, error) {
+	key := admission.key
+	v, err := b.server.objectOwnerVolume(key.Bucket, key.Object, true)
+	if err != nil {
+		return nil, nil, volume.Info{}, err
+	}
+	if err = b.server.checkObjectBinding(ctx, key.Bucket, key.Object, true); err != nil {
+		return nil, nil, volume.Info{}, err
+	}
+	if track := negativeReadTracker(ctx); v == nil || track != nil {
+		cohort := b.membershipProof(description, key, volume.ID{})
+		cohort.bind(admission)
+		cohort.negativeRead = track
+		var info volume.Info
+		v, info, _, err = b.selectVolumeProofTry(description, key, volume.ID{}, false, cohort)
+		if err != nil {
+			return nil, nil, info, err
+		}
+		if info.Deleted {
+			return v, nil, info, volume.ErrNotFound
+		}
+	}
+	var opts volume.Options
+	if condition != nil {
+		opts = *condition
+	}
+	pin, info, err := v.PinReadRecord(key, offset, length, opts, admission.guard)
+	return v, pin, info, err
+}
+
 // Authorization, exact cohort selection and immutable native capture share one
 // complete read mask. Only the resulting byte pin survives its release; native
 // metadata contention unwinds the mask before the caller waits and reselects.
@@ -138,28 +178,7 @@ func (b *Bucket) pinLocalRead(ctx context.Context, p principal, id volume.Object
 			if e != nil {
 				return nil, description, volume.Info{}, e
 			}
-			if e = b.server.checkObjectOwner(b.ID(), id, true); e != nil {
-				return nil, description, volume.Info{}, e
-			}
-			key := volume.Key{Bucket: b.ID(), Object: id}
-			proof := b.membershipProof(description, key, volume.ID{})
-			proof.bind(admission)
-			proof.trackNegativeReads(ctx)
-			v, prior, _, e := b.selectVolumeProofTry(description, key, volume.ID{}, false, proof)
-			if e != nil {
-				return nil, description, prior, e
-			}
-			if prior.Deleted {
-				return nil, description, prior, volume.ErrNotFound
-			}
-			if e = b.server.checkObjectBinding(ctx, b.ID(), id, true); e != nil {
-				return nil, description, prior, e
-			}
-			var opts volume.Options
-			if condition != nil {
-				opts = *condition
-			}
-			pin, e := v.PinReadChecked(key, offset, length, opts, admission.guard)
+			v, pin, prior, e := b.pinAdmittedRead(ctx, admission, description, offset, length, condition)
 			if e != nil {
 				return nil, description, prior, e
 			}
