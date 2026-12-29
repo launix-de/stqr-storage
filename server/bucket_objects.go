@@ -228,22 +228,30 @@ func (b *Bucket) selectVolumeProofMode(d BucketDescription, key volume.Key, requ
 		if err != nil {
 			return nil, latest, false, err
 		}
-		if request != (volume.ID{}) {
+		if request != (volume.ID{}) && (proof == nil || v.MayContainRequest(request)) {
 			result, ok, e := h.OperationStatus(request)
 			if e != nil {
 				h.Close()
 				return nil, latest, false, e
 			}
 			if ok {
+				if proof != nil {
+					proof.receiptFound = true
+				}
 				h.Close()
 				return v, result.Info, true, nil
 			}
+		}
+		if request != (volume.ID{}) && (proof == nil || v.MayContainReplica(request)) {
 			prepared, known, e := h.ReplicaStatus(request)
 			if e != nil {
 				h.Close()
 				return nil, latest, false, e
 			}
 			if known {
+				if proof != nil {
+					proof.replicaFound = true
+				}
 				if prepared.Request.Key != key {
 					h.Close()
 					return nil, latest, false, volume.ErrRequestID
@@ -407,17 +415,12 @@ func (b *Bucket) Stat(ctx context.Context, p principal, id volume.ObjectID) (vol
 	if err != nil {
 		return volume.Info{}, err
 	}
-	v, h, d, info, err := b.openSelectedReadPermission(ctx, p, id, permission)
-	if err == nil && v != nil {
-		info, err = h.Stat(volume.Key{Bucket: b.ID(), Object: id})
-		if err == nil {
-			generation, _ := h.Generation()
-			touchConnectionVolume(ctx, v, generation)
-		}
-		h.Close()
+	pin, d, info, err := b.pinLocalReadPermission(ctx, p, id, 0, 0, nil, permission)
+	if pin != nil {
+		pin.Close()
 	}
-	if errors.Is(err, volume.ErrNotFound) && len(d.ClonePeers) > 0 {
-		snapshot, e := b.server.cowLogicalSnapshot(withoutMembershipRead(ctx), b.ID(), id, true)
+	if errors.Is(err, volume.ErrNotFound) && !info.Deleted && len(d.ClonePeers) > 0 {
+		snapshot, e := b.server.cowLogicalSnapshot(ctx, b.ID(), id, true)
 		if e != nil {
 			return volume.Info{}, e
 		}
@@ -808,7 +811,16 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 	}
 	key := volume.Key{Bucket: b.ID(), Object: id}
 	// A local key can switch volumes until guardSnapshot admits the write.
-	membership := b.membershipProof(b.storageDescription(), key, opt.RequestID)
+	owner, err := s.objectOwnerVolume(key.Bucket, key.Object)
+	if err != nil {
+		return volume.Result{}, err
+	}
+	var membership *cohortMembershipProof
+	if owner == nil {
+		membership = b.membershipProof(b.storageDescription(), key, opt.RequestID)
+	} else {
+		membership = newMembershipProof(b.storageDescription(), key, opt.RequestID, owner.Identity().Class, []*volume.Volume{owner})
+	}
 	membership.bind(admission)
 	v, old, exists, err := b.selectMutationVolumeProofTry(d, key, opt.RequestID, membership, opt.PayloadVolume())
 	if err != nil {
@@ -900,28 +912,10 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 	// Other mutations keep their normal durability and atomicity guarantees
 	// without a persistent per-request result record.
 	retainResult := opcode == 0x0104
-	// Inspect retry presence before applying current admission. The volume still
-	// validates the complete original fingerprint; status alone is not a success.
-	h, err := tryObjectHandle(v, false, false, publicationGuard)
-	if err != nil {
-		return volume.Result{}, err
-	}
-	repeated := false
-	if retainResult || len(replicatedEntry.Locations) > 1 {
-		_, repeated, err = h.OperationStatus(opt.RequestID)
-	}
-	if err == nil && len(replicatedEntry.Locations) > 1 && !repeated {
-		_, exists, e := h.ReplicaStatus(opt.RequestID)
-		if e != nil {
-			err = e
-		} else if exists {
-			repeated = true
-		}
-	}
-	h.Close()
-	if err != nil {
-		return volume.Result{}, err
-	}
+	// Selection already checked this request under the same admission.
+	// The volume still validates the full fingerprint before replay.
+	replicated := len(replicatedEntry.Locations) > 1
+	repeated := (retainResult || replicated) && membership.receiptFound || replicated && membership.replicaFound
 	var snapshotInfo *volume.Info
 	if opcode == cowRestoreOpcode {
 		restore := ctx.Value(cowRestoreKey{}).(cowRestore)
@@ -1208,6 +1202,7 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 	// one object cut. Handle no longer retains the volume mutex between calls.
 	// APPEND carries its retry identity through this publication cut.
 	var publishedGeneration uint64
+	var h *volume.Handle
 	var acquired bool
 	if opt.Accepted {
 		h, acquired, err = v.TryOpenBufferedGuarded(publicationGuard)

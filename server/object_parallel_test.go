@@ -139,7 +139,7 @@ func waitForBlockedMetadataRequest(t *testing.T, done <-chan error) {
 		}
 		n := runtime.Stack(buffer, true)
 		for _, stack := range strings.Split(string(buffer[:n]), "\n\n") {
-			if strings.Contains(stack, ".(*Server).waitUserMetadata(") || strings.Contains(stack, ".(*Server).waitQuotaProtection(") || strings.Contains(stack, ".(*Bucket).beginMutationPayload(") && strings.Contains(stack, "volume.(*Volume).Open(") {
+			if strings.Contains(stack, ".(*Server).waitUserMetadata(") || strings.Contains(stack, ".(*Server).waitQuotaProtection(") || strings.Contains(stack, ".(*Bucket).beginMutationPayload(") && strings.Contains(stack, "volume.(*Volume).BeginPayload(") {
 				return
 			}
 		}
