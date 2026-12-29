@@ -68,12 +68,8 @@ func (b *connectionBudget) release(n int) {
 	b.mu.Unlock()
 }
 
-func (ws *wsSession) tryAdmitClientMessage(m client.Message) bool {
-	return ws.admitClientMessageMode(m, false)
-}
-func (ws *wsSession) admitClientMessageMode(m client.Message, wait bool) bool {
+func (ws *wsSession) admitSizedClientMessage(m client.Message, wait bool, n int) bool {
 	budgeted := !ws.principal.isPeer() && m.Opcode != client.ConnectionSync
-	n := len(m.Body)
 	if budgeted {
 		var admitted bool
 		if wait {

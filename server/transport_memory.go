@@ -68,27 +68,36 @@ func (s *receiveSlot) take(n int) *[]byte {
 }
 
 type transportMemoryState struct {
-	get, chunk receiveSlot
-	mu         sync.Mutex
-	pool       *memorybudget.Pool
-	scope      *memorybudget.Scope
-	closed     bool
-	input      map[transportMessageKey]*transportMemoryBuffer
-	output     map[*byte]transportReleaseCredit
-	wake       chan struct{}
+	get, chunk, compare receiveSlot
+	mu                  sync.Mutex
+	pool                *memorybudget.Pool
+	scope               *memorybudget.Scope
+	closed              bool
+	input               map[transportMessageKey]*transportMemoryBuffer
+	output              map[*byte]transportReleaseCredit
+	wake                chan struct{}
 }
 type transportMemoryBuffer struct {
-	slot        *receiveSlot
-	owned       *[]byte
-	data        []byte
-	credit      *memorybudget.Credit
-	parent      client.ID
-	parentKnown bool
+	slot  *receiveSlot
+	owned *[]byte
+	data  []byte
+	// A bucket CAS may store the final encoded blob independently. Only
+	// this immutable allocation may remain pinned after request completion.
+	casReplacement []byte
+	compareCredit  *memorybudget.Credit
+	credit         *memorybudget.Credit
+	parent         client.ID
+	parentKnown    bool
 }
 
 func (b *transportMemoryBuffer) release() {
 	if b != nil {
 		b.data = nil
+		b.casReplacement = nil
+		if b.compareCredit != nil {
+			b.compareCredit.Release()
+			b.compareCredit = nil
+		}
 		if b.owned != nil {
 			b.slot.mu.Lock()
 			b.slot.idle = weak.Make(b.owned)
@@ -102,10 +111,10 @@ func (b *transportMemoryBuffer) release() {
 	}
 }
 
-// Peer replies can attach cleanup to their immutable allocation. Only local
-// GETs return pooled storage after the reply writer has consumed the request.
+// Peer replies attach cleanup to immutable allocations. Local GET headers
+// and CAS comparisons return to their slots only after dispatch completes.
 func (b *transportMemoryBuffer) detachRelease() func() {
-	if b.owned != nil {
+	if b.owned != nil || b.compareCredit != nil {
 		return b.release
 	}
 	credit := b.credit
@@ -169,7 +178,7 @@ func transportControl(m client.Message) bool {
 // A complete inline header gives an allocation hint only. The WebSocket
 // reader still determines the message boundary and executeObjects validates it.
 // Retry incomplete headers on each growth. Unknown operations use bounded growth.
-func mutationCapacity(m client.Message, prefix []byte) int {
+func mutationCapacity(m client.Message, prefix []byte, split *bool) int {
 	d := client.Decoder{B: prefix}
 	var n uint64
 	if m.Kind == client.Continuation {
@@ -198,7 +207,7 @@ func mutationCapacity(m client.Message, prefix []byte) int {
 		}
 		decodeObjectOptions(&d, m.ID)
 		if op == 0x108 {
-			return casCapacity(&d, scope, len(prefix))
+			return casCapacity(&d, scope, len(prefix), split)
 		}
 		if d.U8() != 0 {
 			return 0
@@ -218,7 +227,7 @@ func mutationCapacity(m client.Message, prefix []byte) int {
 // A range CAS has equal operands with equal canonical length prefixes.
 // Whole-object CAS may resize. Reserve through the second length field,
 // then use its actual value on the next growth.
-func casCapacity(d *client.Decoder, scope client.CASScope, prefix int) int {
+func casCapacity(d *client.Decoder, scope client.CASScope, prefix int, split *bool) int {
 	const limit = client.MaxMessage - 20
 	before := len(d.B)
 	expected := d.V()
@@ -226,11 +235,17 @@ func casCapacity(d *client.Decoder, scope client.CASScope, prefix int) int {
 	if d.Err != nil || scope > client.CASObject || header >= limit || expected >= uint64(limit-header) {
 		return 0
 	}
+	total := header + 2*int(expected) + (before - len(d.B))
+	if scope == client.CASRange && total > limit {
+		return 0
+	}
+	// A complete large comparison can be pooled separately from the
+	// immutable replacement. Full-frame callers still use the original layout.
+	if split != nil && expected >= transportReadBlock {
+		*split = true
+		return header + int(expected)
+	}
 	if scope == client.CASRange {
-		total := header + 2*int(expected) + (before - len(d.B))
-		if total > limit {
-			return 0
-		}
 		return total
 	}
 	// A valid length within MaxMessage fits in four Uvarint bytes.
@@ -302,47 +317,81 @@ func (ws *wsSession) readMemoryMessage(r io.Reader) (m client.Message, buffer *t
 			buffer.release()
 		}
 	}()
+	var data []byte
 	if get {
 		buffer.slot = &ws.memory.get
 		buffer.owned = buffer.slot.take(128)
-		buffer.data = (*buffer.owned)[:0]
+		data = (*buffer.owned)[:0]
+	}
+	// Peer, HTTP and synthetic messages remain contiguous. On a bucket
+	// socket only executeObjects consumes the CAS fields.
+	limit := client.MaxMessage - 20
+	var split bool
+	var allowSplit *bool
+	if ws.authorization != nil && ws.authorization.bucket != nil && (m.Opcode == 0x108 || m.Opcode == client.ObjectAccepted) {
+		allowSplit = &split
 	}
 	for {
 		var n int
 		// Fill reserved capacity directly after collecting the parent ID.
 		// At capacity, probe through scratch so EOF needs no growth.
-		if (get || len(buffer.data) >= 16) && len(buffer.data) < cap(buffer.data) {
-			n, err = r.Read(buffer.data[len(buffer.data):cap(buffer.data)])
-			buffer.data = buffer.data[:len(buffer.data)+n]
+		if (get || buffer.data != nil || len(data) >= 16) && len(data) < cap(data) {
+			n, err = r.Read(data[len(data):cap(data)])
+			data = data[:len(data)+n]
 			n = 0
+		} else if split {
+			// Probe only the encoded length. The remaining bytes go
+			// directly into the allocation the volume may retain.
+			n, err = r.Read(block[:4])
 		} else {
 			n, err = r.Read(block[:])
 		}
 		if n > 0 {
-			if (m.Kind == client.Continuation || m.Opcode == 7) && !buffer.parentKnown && len(buffer.data)+n >= 16 {
-				prefix := len(buffer.data)
-				copy(buffer.parent[:], buffer.data)
+			if split {
+				// The comparison filled its exact allocation. Decode the
+				// replacement length independently, retaining the wire prefix.
+				limit -= len(data)
+				buffer.data, data = data, nil
+				buffer.compareCredit, buffer.credit = buffer.credit, nil
+				split = false
+				allowSplit = nil
+			}
+			if (m.Kind == client.Continuation || m.Opcode == 7) && !buffer.parentKnown && len(data)+n >= 16 {
+				prefix := len(data)
+				copy(buffer.parent[:], data)
 				copy(buffer.parent[prefix:], block[:min(n, 16-prefix)])
 				buffer.parentKnown = true
 			}
-			need := len(buffer.data) + n
-			if need > client.MaxMessage-20 {
+			need := len(data) + n
+			if need > limit {
 				err = client.ErrProtocol
 				return
 			}
-			if need > cap(buffer.data) {
+			if need > cap(data) {
 				// Small commands (especially GET) need only their actual body.
-				capacity := min(client.MaxMessage-20, max(need, 2*cap(buffer.data)))
+				capacity := min(limit, max(need, 2*cap(data)))
 				if !control {
-					prefix := buffer.data
+					prefix := data
 					if len(prefix) == 0 {
 						prefix = block[:n]
 					}
-					if hint := mutationCapacity(m, prefix); hint >= need {
+					if buffer.data != nil {
+						if size, width := binary.Uvarint(prefix); width > 0 && width <= limit && size <= uint64(limit-width) {
+							if hint := width + int(size); hint >= need {
+								capacity = hint
+							}
+						}
+					} else if hint := mutationCapacity(m, prefix, allowSplit); hint >= need {
 						capacity = hint
+					} else {
+						split = false
 					}
 				}
-				credit, ok := ws.reserveMemoryClass(uint64(capacity)+4096, control && need <= 64<<10)
+				charge := uint64(capacity)
+				if buffer.data == nil {
+					charge += 4096 // Per-message overhead is already paid by a split comparison.
+				}
+				credit, ok := ws.reserveMemoryClass(charge, control && need <= 64<<10)
 				if !ok {
 					err = errTransportMemory
 					return
@@ -351,25 +400,35 @@ func (ws *wsSession) readMemoryMessage(r io.Reader) (m client.Message, buffer *t
 				// objectTransfer synchronously consumes continuation bytes
 				// via WriteAt. Inline writes may instead outlive the dispatch
 				// as immutable volume data and must never enter a slot.
-				buffer.owned = nil
-				if m.Kind == client.Continuation && capacity >= 64<<10 {
+				if split || m.Kind == client.Continuation && capacity >= 64<<10 {
 					buffer.slot = &ws.memory.chunk
+					if split {
+						buffer.slot = &ws.memory.compare
+					}
 					buffer.owned = buffer.slot.take(capacity)
-					next = (*buffer.owned)[:len(buffer.data)]
+					next = (*buffer.owned)[:len(data)]
 				} else {
-					next = make([]byte, len(buffer.data), capacity)
+					if buffer.data == nil {
+						buffer.owned = nil
+					}
+					next = make([]byte, len(data), capacity)
 				}
-				copy(next, buffer.data)
+				copy(next, data)
 				if buffer.credit != nil {
 					buffer.credit.Release()
 				}
 				buffer.credit = credit
-				buffer.data = next
+				data = next
 			}
-			buffer.data = append(buffer.data, block[:n]...)
+			data = append(data, block[:n]...)
 		}
 		if err == io.EOF {
 			err = nil
+			if buffer.data == nil {
+				buffer.data = data
+			} else {
+				buffer.casReplacement = data
+			}
 			m.Body = buffer.data
 			return
 		}

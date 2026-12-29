@@ -73,7 +73,7 @@ func (s *Server) versionsView() map[string]nodeVersionStatus {
 // Peer sockets are duplex: their workers may wait for replies read by this same
 // receiver, so authenticated cluster nodes are not budgeted as clients.
 func (ws *wsSession) admitClientMessage(m client.Message) bool {
-	return ws.admitClientMessageMode(m, true)
+	return ws.admitSizedClientMessage(m, true, len(m.Body))
 }
 
 func (b *connectionBudget) usage() (count, bytes int) {
@@ -367,4 +367,8 @@ func writeVolumeAuthorityBudget(store *volume.Volume, record volumeAuthorityReco
 
 func writeVolumeAuthority(store *volume.Volume, record volumeAuthorityRecord) error {
 	return writeVolumeAuthorityBudget(store, record, 0)
+}
+
+func (ws *wsSession) tryAdmitClientMessage(m client.Message) bool {
+	return ws.admitSizedClientMessage(m, false, len(m.Body))
 }
