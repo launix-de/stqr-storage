@@ -35,6 +35,12 @@ int main(void)
 	assert(ks_fault_pages(123 + pages, 123, pages, true) == 16);
 	assert(ks_fault_pages(900, 123, pages, false) == 1);
 	assert(ks_fault_pages(1, 123, pages, false) == 1);
-	assert(ks_fault_pages(0, 0, 0, false) == 256);
+	/* A cold mapping may only need the ELF header. A sequential reader
+	 * still gets the full window when it reaches the next page range. */
+	unsigned first = ks_fault_pages(0, 0, 0, false);
+	assert(first == 8);
+	assert(ks_fault_pages(0, 0, 0, true) == first);
+	assert(ks_fault_pages(first, 0, first, false) == 256);
+	assert(ks_fault_pages(first, 0, first, true) == 16);
 	return 0;
 }

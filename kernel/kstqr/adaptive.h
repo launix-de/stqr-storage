@@ -25,8 +25,10 @@ static inline unsigned ks_fault_pages(unsigned long index, unsigned long start,
 	unsigned cap = (pressure ? 64U << 10 : 1U << 20) / PAGE_SIZE;
 	unsigned initial = max_t(unsigned, 1, (32U << 10) / PAGE_SIZE);
 
+	/* A first fault at offset zero is common for header-only probes.
+	 * Wait for evidence of sequential access before growing the window. */
 	if (!size)
-		return index ? initial : cap;
+		return initial;
 	if (index >= start && index - start <= size)
 		return cap;
 	return 1;
