@@ -133,6 +133,25 @@ stqr_prepare_login "$@"
         self.assertEqual(before, (heavy.stat().st_ino, heavy.stat().st_mtime_ns, identity.stat().st_ino))
         self.assertEqual(json.loads((self.root/'etc/security/stqr-home.json').read_text())['uri'], 'http://192.0.2.8:7419')
 
+    def test_legacy_accounts_migrate_even_with_matching_assets(self):
+        plan = self.root/'etc/security/stqr-login.json'
+        passwd = self.root/'etc/passwd'
+        original = passwd.read_text()
+        uid = 0x40000001
+        passwd.write_text(original + f'user:x:{uid}:{uid}::/home/user:/bin/bash\n')
+        plan.write_text(json.dumps({'schema': 1, 'accounts': [
+            {'name': 'user', 'uid': uid, 'id': '00000001' + '0'*24}]}))
+        self.checked_prepare()
+        self.assertFalse(plan.exists())
+        self.assertEqual(passwd.read_text(), original)
+        self.checked_prepare()
+        self.assertEqual((self.work/'installs').read_text(), 'install\n')
+
+    def test_helper_update_must_not_skip_failed_legacy_migration(self):
+        (self.payload/'usr/libexec/stqr-home').write_bytes(b'changed')
+        (self.root/'etc/security/stqr-login.json').write_text('{"schema": 99}')
+        self.assertNotEqual(self.prepare().returncode, 0)
+
     def test_module_only_mismatch_uses_ram_bind_without_advancing_marker(self):
         marker_before = (self.root/MARKER).read_bytes()
         (self.payload/ASSETS[0]).write_bytes(b'updated module')
