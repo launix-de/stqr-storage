@@ -68,6 +68,9 @@ class EditorIsolation(unittest.TestCase):
                     self.assertEqual(addresses[0][0], '127.0.0.1')
                     port = addresses[0][1]
                     self.assertEqual(json.loads(ready.read_text())['url'], f'http://10.0.2.2:{port}/boot.ipxe')
+                    with urllib.request.urlopen(f'http://127.0.0.1:{port}/boot.ipxe', timeout=2) as response:
+                        script_body = response.read().decode()
+                    self.assertIn(f'chain --autofree http://10.0.2.2:{port}/session.ipxe?mac=${{net0/mac:hexraw}} || goto wait', script_body)
                     with urllib.request.urlopen(f'http://127.0.0.1:{port}/session.ipxe?mac=001122334455', timeout=2) as response:
                         waiting = response.read().decode()
                     self.assertTrue(waiting.startswith('#!ipxe'))

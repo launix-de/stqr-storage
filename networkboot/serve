@@ -323,7 +323,8 @@ Dependencies:
             def do_GET(self):
                 url=urllib.parse.urlsplit(self.path)
                 if url.path=='/boot.ipxe':
-                    self.reply((f'#!ipxe\n:retry\nchain http://{args.server}:{args.http_port}/session.ipxe?mac=${{net0/mac:hexraw}} || goto wait\nexit\n:wait\nsleep 2\ngoto retry\n').encode())
+                    # Otherwise iPXE passes failed polling scripts to Linux before the initramfs.
+                    self.reply((f'#!ipxe\n:retry\nchain --autofree http://{args.server}:{args.http_port}/session.ipxe?mac=${{net0/mac:hexraw}} || goto wait\nexit\n:wait\nsleep 2\ngoto retry\n').encode())
                 elif url.path=='/session.ipxe':
                     mac=urllib.parse.parse_qs(url.query).get('mac',[''])[0].lower()
                     if len(mac)!=12 or any(c not in '0123456789abcdef' for c in mac) or ipaddress.ip_address(self.client_address[0]) not in ipaddress.ip_network(args.clients,strict=False):
