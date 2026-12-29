@@ -18,6 +18,7 @@ import (
 
 	"github.com/gorilla/websocket"
 	"github.com/launix-de/stqr-storage/client"
+	"github.com/launix-de/stqr-storage/internal/stripelock"
 	"github.com/launix-de/stqr-storage/volume"
 )
 
@@ -134,6 +135,17 @@ func mappedSocket(t *testing.T, s *Server) (*wsSession, *websocket.Conn, *mapped
 	}
 	t.Cleanup(func() { c.Close() })
 	ws := <-ready
+	ws.borrowedWrites = make(chan borrowedWriteJob)
+	go func() {
+		for {
+			select {
+			case <-ws.done:
+				return
+			case job := <-ws.borrowedWrites:
+				job.done <- job.run()
+			}
+		}
+	}()
 	t.Cleanup(ws.close)
 	return ws, c, <-accepted
 }
@@ -177,7 +189,7 @@ func TestMappedDownloadWireAndCancellation(t *testing.T) {
 		want := client.EncodeMessage(client.Message{Kind: client.Response, Opcode: m.Opcode, ID: m.ID, Body: s.durabilityResponse(status, body, b.ID())})
 		done := make(chan error, 1)
 		go func() {
-			sent, code, _, err := ws.writeMappedObject(ctx, m, p, op, length, nil, client.ID{})
+			sent, code, _, err := ws.directObjectDownload(ctx, m, p, op, length, nil, client.ID{})
 			if !sent || code != status {
 				err = errors.New("response not sent")
 			}
@@ -195,7 +207,7 @@ func TestMappedDownloadWireAndCancellation(t *testing.T) {
 	ws, _, blocked := mappedSocket(t, s)
 	op := &objectMutation{bucket: b, object: volume.ObjectID(id)}
 	m := client.Message{Kind: client.Request, Opcode: 0x100, ID: client.NewRequestID()}
-	if sent, _, _, err := ws.writeMappedObject(ctx, m, p, op, 100, &volume.Options{Compare: []byte("wrong")}, client.ID{}); sent || !errors.Is(err, volume.ErrPrecondition) {
+	if sent, _, _, err := ws.directObjectDownload(ctx, m, p, op, 100, &volume.Options{Compare: []byte("wrong")}, client.ID{}); sent || !errors.Is(err, volume.ErrPrecondition) {
 		t.Fatal("condition emitted frame", sent, err)
 	}
 	// Deterministic network backpressure after NextWriter: cancellation must close
@@ -205,7 +217,7 @@ func TestMappedDownloadWireAndCancellation(t *testing.T) {
 	defer cancel()
 	done := make(chan bool, 1)
 	go func() {
-		sent, _, _, err := ws.writeMappedObject(cancelCtx, m, p, op, math.MaxUint64, nil, client.ID{})
+		sent, _, _, err := ws.directObjectDownload(cancelCtx, m, p, op, math.MaxUint64, nil, client.ID{})
 		done <- sent && err != nil
 	}()
 	select {
@@ -273,7 +285,7 @@ func TestMappedDownloadRejectsBindingBeforeFrame(t *testing.T) {
 	ctx = context.WithValue(ctx, objectBindingKey{}, objectBinding{bucket: volume.ID{0xde}, object: id})
 	ws := &wsSession{server: s}
 	op := &objectMutation{bucket: b, object: id}
-	if sent, _, _, err := ws.writeMappedObject(ctx, client.Message{}, p, op, 5, nil, client.ID{}); sent || statusOf(err) != 400 {
+	if sent, _, _, err := ws.directObjectDownload(ctx, client.Message{}, p, op, 5, nil, client.ID{}); sent || statusOf(err) != 400 {
 		t.Fatal("wrong binding emitted response", sent, err)
 	}
 }
@@ -295,7 +307,7 @@ func TestMappedDownloadFragmentCaptureReleasesLockBeforeNetwork(t *testing.T) {
 	done := make(chan error, 1)
 	principal := userPrincipal(t, s)
 	go func() {
-		sent, _, _, err := ws.writeMappedObject(ctx, client.Message{}, principal, op, 1<<20, nil, client.ID{})
+		sent, _, _, err := ws.directObjectDownload(ctx, client.Message{}, principal, op, 1<<20, nil, client.ID{})
 		if !sent && err == nil {
 			err = errors.New("fragmented snapshot reread through dispatch")
 		}
@@ -343,7 +355,7 @@ func TestMappedDownloadCloneLocalAndInherited(t *testing.T) {
 	ws, c, _ := mappedSocket(t, s)
 	done := make(chan error, 1)
 	go func() {
-		sent, _, _, err := ws.writeMappedObject(ctx, client.Message{}, p, &objectMutation{bucket: source, object: volume.ObjectID(id)}, 1024, nil, client.ID{})
+		sent, _, _, err := ws.directObjectDownload(ctx, client.Message{}, p, &objectMutation{bucket: source, object: volume.ObjectID(id)}, 1024, nil, client.ID{})
 		if !sent && err == nil {
 			err = errors.New("local clone source skipped mapped path")
 		}
@@ -359,7 +371,7 @@ func TestMappedDownloadCloneLocalAndInherited(t *testing.T) {
 	// An inherited missing object must return to dispatch before beginning a frame
 	// or doing peer/COW I/O in the sole socket writer.
 	inherited := &wsSession{server: s}
-	if sent, _, _, err := inherited.writeMappedObject(ctx, client.Message{}, p, &objectMutation{bucket: target, object: volume.ObjectID(id)}, 1024, nil, client.ID{}); sent || err != nil {
+	if sent, _, _, err := inherited.directObjectDownload(ctx, client.Message{}, p, &objectMutation{bucket: target, object: volume.ObjectID(id)}, 1024, nil, client.ID{}); sent || err != nil {
 		t.Fatal("inherited read did not defer to COW path", sent, err)
 	}
 	if got, _, err := target.Get(ctx, p, volume.ObjectID(id)); err != nil || !bytes.Equal(got, payload) {
@@ -380,7 +392,7 @@ func TestMappedDownloadReusesFullPinForStreaming(t *testing.T) {
 	}
 	ws := &wsSession{server: s}
 	op := &objectMutation{bucket: b, object: volume.ObjectID(id), offset: 7}
-	sent, _, read, err := ws.writeMappedObject(ctx, client.Message{}, userPrincipal(t, s), op, math.MaxUint64, nil, client.ID{})
+	sent, _, read, err := ws.directObjectDownload(ctx, client.Message{}, userPrincipal(t, s), op, math.MaxUint64, nil, client.ID{})
 	if sent || err != nil || read == nil {
 		t.Fatal("missing stream pin", sent, err)
 	}
@@ -417,5 +429,69 @@ func TestMappedDownloadPageReachesSocket(t *testing.T) {
 	_, p, err := peer.ReadMessage()
 	if err != nil || len(p) != 1+len(data) || p[0] != 7 || !bytes.Equal(p[1:], data) {
 		t.Fatalf("invalid frame: length=%d, err=%v", len(p), err)
+	}
+}
+
+// Observe entry to the read path without depending on scheduler timing.
+type observedReadContext struct {
+	context.Context
+	once    sync.Once
+	entered chan struct{}
+}
+
+func (c *observedReadContext) Err() error {
+	c.once.Do(func() { close(c.entered) })
+	return c.Context.Err()
+}
+
+func TestMappedDownloadReadyKeyOvertakesBlockedKey(t *testing.T) {
+	s, reader, writer, ctx := subscriptionClients(t)
+	b, err := s.Bucket(volume.ID(reader.BucketID()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := userPrincipal(t, s)
+	fast, slow := volume.ObjectID{17}, volume.ObjectID{18}
+	// Avoid a stripe shared with the bucket, user, inventory or second GET.
+	probe, err := acquireObjectAdmission(ctx, b, p, fast, volume.ID{}, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for probe.guard.Covers(stripelock.Object(b.ID(), slow), false) {
+		slow[31]++
+	}
+	probe.Close()
+	for _, id := range []volume.ObjectID{fast, slow} {
+		if _, err := writer.Put(ctx, client.ObjectID(id), id[:], client.PutOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ws, peer, _ := mappedSocket(t, s)
+	guard := stripelock.Lock(stripelock.Object(b.ID(), slow))
+	defer guard.Close()
+	results := make(chan error, 2)
+	get := func(c context.Context, id volume.ObjectID) {
+		msg := client.Message{Kind: client.Request, Opcode: 0x100, ID: client.ID{id[0]}}
+		_, _, _, err := ws.directObjectDownload(c, msg, p, &objectMutation{bucket: b, object: id}, 32, nil, client.ID{})
+		results <- err
+	}
+	first := &observedReadContext{Context: ctx, entered: make(chan struct{})}
+	go get(first, slow)
+	<-first.entered
+	go get(ctx, fast)
+	peer.SetReadDeadline(time.Now().Add(5 * time.Second))
+	for _, id := range []volume.ObjectID{fast, slow} {
+		_, raw, err := peer.ReadMessage()
+		if err != nil {
+			t.Fatal(err)
+		}
+		m, err := client.DecodeMessage(raw)
+		if err != nil || m.ID != (client.ID{id[0]}) || !bytes.HasSuffix(m.Body, id[:]) {
+			t.Fatal("unexpected response", m.ID, err)
+		}
+		guard.Close()
+		if err := <-results; err != nil {
+			t.Fatal(err)
+		}
 	}
 }

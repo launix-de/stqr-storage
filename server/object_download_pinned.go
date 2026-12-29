@@ -5,29 +5,10 @@ import (
 	"bytes"
 	"context"
 	"io"
-	"time"
 
-	"github.com/gorilla/websocket"
 	"github.com/launix-de/stqr-storage/client"
-
 	"github.com/launix-de/stqr-storage/volume"
 )
-
-// Every frame is a separate writer job. Waiting for socket space holds no
-// stripe or volume mutex, and unrelated replies can run between stream chunks.
-// A job never queues a borrowed slice: the pin owns its lifetime throughout.
-func (ws *wsSession) pinnedWriteJob(ctx context.Context, run func() borrowedWriteResult) error {
-	job := borrowedWriteJob{run: run, done: make(chan borrowedWriteResult, 1)}
-	select {
-	case ws.borrowedWrites <- job:
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-ws.done:
-		return context.Canceled
-	}
-	result := <-job.done
-	return result.err
-}
 
 func (ws *wsSession) sendPinnedObjectStream(ctx context.Context, opcode uint16, id client.ID, read *bucketReadPin) error {
 	for offset := uint64(0); offset < read.length; {
@@ -62,58 +43,24 @@ func (ws *wsSession) sendPinnedChunk(ctx context.Context, read *bucketReadPin, o
 			return err
 		}
 	}
-	return ws.pinnedWriteJob(ctx, func() (result borrowedWriteResult) {
-		if err := ctx.Err(); err != nil {
-			return borrowedWriteResult{err: err}
+	if read.mapped != nil {
+		if !read.mapped.Valid() {
+			return fail(503, "object changed during download; retry")
 		}
-		var captured []byte
-		write := func(view volume.ReadView) error {
-			stop := context.AfterFunc(ctx, ws.close)
-			defer stop()
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			_ = ws.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-			writer, err := ws.conn.NextWriter(websocket.BinaryMessage)
-			if err != nil {
-				return err
-			}
-			result.sent = true
-			_, err = writeMappedFrame(writer, header, view)
-			return err
-		}
-		if read.mapped != nil {
-			if !read.mapped.Valid() {
-				return borrowedWriteResult{err: fail(503, "object changed during download; retry")}
-			}
-			err := read.mapped.WithRangeView(read.mappedOffset+offset, count, func(view volume.ReadView) error {
-				if len(view.Segments) > maxMappedDownloadSegments {
-					buffer := bytes.NewBuffer(make([]byte, 0, int(count)))
-					_, err := view.WriteTo(buffer)
-					captured = buffer.Bytes()
+		err := read.mapped.WithRangeView(read.mappedOffset+offset, count, func(view volume.ReadView) error {
+			if len(view.Segments) > maxMappedDownloadSegments {
+				buffer := bytes.NewBuffer(make([]byte, 0, int(count)))
+				if _, err := view.WriteTo(bucketContextWriter{ctx: ctx, w: buffer}); err != nil {
 					return err
 				}
-				return write(view)
-			})
-
-			if err != nil {
-				if result.sent {
-					ws.close()
-				}
-				result.err = err
-				return result
+				remote = buffer.Bytes()
+				return nil
 			}
-		} else {
-			captured = remote
+			return ws.writeReadyView(ctx, header, view).err
+		})
+		if err != nil || remote == nil {
+			return err
 		}
-		if captured != nil {
-			// Waiting network writes are permitted only after releasing the
-			// stripe. This buffer belongs to the reserved frame, not the volume.
-			result.err = write(volume.ReadView{Length: count, Segments: []volume.ReadSegment{{Data: captured, Length: count}}})
-			if result.err != nil {
-				ws.close()
-			}
-		}
-		return result
-	})
+	}
+	return ws.writeReadyView(ctx, header, volume.ReadView{Length: count, Segments: []volume.ReadSegment{{Data: remote, Length: count}}}).err
 }
