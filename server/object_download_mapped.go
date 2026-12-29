@@ -109,7 +109,7 @@ func (ws *wsSession) writeMappedObject(ctx context.Context, m client.Message, p 
 	// Match checked copies: local physical records remain authoritative even
 	// when the bucket has clone dependents. Only missing inherited objects
 	// defer to COW resolution after all local guards have unwound.
-	pin, description, prior, err := b.pinLocalRead(withMembershipRead(ctx), p, op.object, op.offset, length, condition)
+	pin, description, prior, err := b.pinLocalRead(ctx, p, op.object, op.offset, length, condition)
 	if err != nil {
 		if errors.Is(err, volume.ErrNotFound) && !prior.Deleted && len(description.ClonePeers) != 0 {
 			return false, 0, nil, nil

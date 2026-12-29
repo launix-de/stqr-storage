@@ -633,11 +633,11 @@ func TestStorageLivenessSelectedReadCancelsOutsideHintGuards(t *testing.T) {
 	var err error
 	h := holdNativeMetadata(t, s, va)
 	defer h.Close()
-	ctx, cancel := context.WithCancel(withMembershipRead(context.Background()))
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		_, handle, _, _, err := a.openSelectedRead(ctx, quotaPrincipal(t, s), key.Object)
+		handle, _, _, err := a.pinLocalRead(ctx, quotaPrincipal(t, s), key.Object, 0, 1, nil)
 		if handle != nil {
 			handle.Close()
 		}
@@ -651,7 +651,7 @@ func TestStorageLivenessSelectedReadCancelsOutsideHintGuards(t *testing.T) {
 		n := runtime.Stack(stack, true)
 		waiting := false
 		for _, trace := range strings.Split(string(stack[:n]), "\n\n") {
-			if strings.Contains(trace, "openSelectedRead") && strings.Contains(trace, "openUsageReadContext") {
+			if strings.Contains(trace, "pinLocalRead") && strings.Contains(trace, "openUsageReadContext") {
 				waiting = true
 				break
 			}

@@ -174,7 +174,7 @@ func TestMembershipExistingUnpinnedVolumeProgress(t *testing.T) {
 	awaitParallel(t, update)
 	read := make(chan error, 1)
 	go func() {
-		got, _, err := b.Get(withMembershipRead(context.Background()), p, secondID)
+		got, _, err := b.Get(context.Background(), p, secondID)
 		if err == nil && !bytes.Equal(got, secondPayload) {
 			err = errors.New("wrong read data")
 		}
@@ -265,7 +265,7 @@ func TestMembershipReadGuardsEndBefore32PayloadCopies(t *testing.T) {
 	done := make(chan error, 32)
 	for i := 0; i < 32; i++ {
 		go func() {
-			_, _, err := b.copyToChecked(withMembershipRead(context.Background()), p, volume.ObjectID{2}, 0, 4, membershipCopyGate{entered, release}, nil)
+			_, _, err := b.copyToChecked(context.Background(), p, volume.ObjectID{2}, 0, 4, membershipCopyGate{entered, release}, nil)
 			done <- err
 		}()
 	}
@@ -474,7 +474,7 @@ func TestMembershipDuplicateAndShadowCopiesKeepOriginalRules(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err = b.Get(withMembershipRead(context.Background()), p, key.Object); statusOf(err) != 503 {
+	if _, _, err = b.Get(context.Background(), p, key.Object); statusOf(err) != 503 {
 		t.Fatal("duplicate originals were silently resolved", err)
 	}
 	s.opMu.Lock()
@@ -500,7 +500,7 @@ func TestMembershipDuplicateAndShadowCopiesKeepOriginalRules(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, _, err := b.Get(withMembershipRead(context.Background()), p, key.Object)
+	got, _, err := b.Get(context.Background(), p, key.Object)
 	if err != nil || string(got) != "seed" {
 		t.Fatal("uncommitted shadow replaced original", string(got), err)
 	}
@@ -538,7 +538,7 @@ func TestMembershipHintedReadFallsBackInsteadOfWaitingForAdmission(t *testing.T)
 	}()
 	done := make(chan error, 1)
 	go func() {
-		ctx, cancel := context.WithTimeout(withMembershipRead(context.Background()), time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
 		got, _, err := b.Get(ctx, p, key.Object)
 		if err == nil && string(got) != "seed" {

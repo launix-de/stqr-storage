@@ -65,7 +65,7 @@ func (b *Bucket) pinRead(ctx context.Context, p principal, id volume.ObjectID, o
 }
 
 func (b *Bucket) pinInheritedRead(ctx context.Context, id volume.ObjectID, offset, length uint64, condition *volume.Options) (*bucketReadPin, error) {
-	snapshot, err := b.server.cowLogicalSnapshot(withoutMembershipRead(ctx), b.ID(), id, false)
+	snapshot, err := b.server.cowLogicalSnapshot(ctx, b.ID(), id, false)
 	if err != nil {
 		return nil, err
 	}
@@ -166,6 +166,14 @@ func (b *Bucket) pinAdmittedRead(ctx context.Context, admission *objectAdmission
 // complete read mask. Only the resulting byte pin survives its release; native
 // metadata contention unwinds the mask before the caller waits and reselects.
 func (b *Bucket) pinLocalRead(ctx context.Context, p principal, id volume.ObjectID, offset, length uint64, condition *volume.Options) (*volume.PinnedRead, BucketDescription, volume.Info, error) {
+	return b.pinLocalReadPermission(ctx, p, id, offset, length, condition, BucketRead)
+}
+
+// APPEND-only callers may inspect metadata but never bytes or predicates.
+func (b *Bucket) pinLocalReadPermission(ctx context.Context, p principal, id volume.ObjectID, offset, length uint64, condition *volume.Options, permission BucketPermissions) (*volume.PinnedRead, BucketDescription, volume.Info, error) {
+	if permission != BucketRead && (length != 0 || condition != nil) {
+		return nil, BucketDescription{}, volume.Info{}, ErrBucketForbidden
+	}
 	for {
 		admission, err := acquireObjectAdmission(ctx, b, p, id, volume.ID{}, false, nil)
 		if err != nil {
@@ -174,7 +182,7 @@ func (b *Bucket) pinLocalRead(ctx context.Context, p principal, id volume.Object
 		image := b.server.placement.Load()
 		pin, d, prior, err := func() (*volume.PinnedRead, BucketDescription, volume.Info, error) {
 			defer admission.Close()
-			description, e := b.authorize(p, BucketRead)
+			description, e := b.authorize(p, permission)
 			if e != nil {
 				return nil, description, volume.Info{}, e
 			}

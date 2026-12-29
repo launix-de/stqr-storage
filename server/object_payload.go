@@ -12,7 +12,11 @@ import (
 // an untrusted source. Claims are private, bounded by real storage and RAM, and
 // are adopted by the ordinary authorized/quota-checked mutation at publication.
 func (b *Bucket) beginMutationPayload(ctx context.Context, d BucketDescription, key volume.Key, operation volume.PayloadOperation, offset, length uint64, opts volume.Options, expected []byte) (*volume.PayloadReservation, volume.Options, error) {
-	store, _, _, err := b.selectVolume(d, key, opts.RequestID, true)
+	// BeginPayload checks native state. Publication revalidates the exact store.
+	store, err := b.server.objectOwnerVolume(key.Bucket, key.Object)
+	if err == nil && store == nil {
+		store, _, _, err = b.selectVolume(d, key, opts.RequestID, true)
+	}
 	if err != nil {
 		return nil, opts, b.payloadCapacityError(ctx, key, length, store, err)
 	}

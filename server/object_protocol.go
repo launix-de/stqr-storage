@@ -274,7 +274,7 @@ func (s *Server) executeObjects(m client.Message, ws *wsSession, p principal) ([
 				read, err = op.bucket.pinInheritedRead(ctx, op.object, op.offset, length, condition)
 			}
 		} else {
-			read, err = op.bucket.pinRead(withMembershipRead(ctx), p, op.object, op.offset, length, condition)
+			read, err = op.bucket.pinRead(ctx, p, op.object, op.offset, length, condition)
 		}
 		if err != nil {
 			return nil, 0, err
@@ -328,7 +328,7 @@ func (s *Server) executeObjects(m client.Message, ws *wsSession, p principal) ([
 		if d.Done() != nil {
 			return nil, 0, fail(400, "invalid STAT body")
 		}
-		info, err := op.bucket.Stat(withMembershipRead(ctx), p, op.object)
+		info, err := op.bucket.Stat(ctx, p, op.object)
 		if err != nil {
 			return nil, 0, err
 		}
