@@ -197,18 +197,30 @@ func (s *heldNativeReadClient) Get(ctx context.Context, id client.ObjectID) ([]b
 	}
 	return s.Client.Get(ctx, id)
 }
-func (s *heldNativeReadClient) GetRange(ctx context.Context, id client.ObjectID, off, n uint64) ([]byte, client.ObjectInfo, error) {
+func (s *heldNativeReadClient) holdRange(ctx context.Context) error {
 	if s.first.CompareAndSwap(false, true) {
 		close(s.started)
 		select {
 		case <-s.release:
 		case <-ctx.Done():
-			return nil, client.ObjectInfo{}, ctx.Err()
+			return ctx.Err()
 		}
 	} else {
 		s.second.Do(func() { close(s.independent) })
 	}
+	return nil
+}
+func (s *heldNativeReadClient) GetRange(ctx context.Context, id client.ObjectID, off, n uint64) ([]byte, client.ObjectInfo, error) {
+	if err := s.holdRange(ctx); err != nil {
+		return nil, client.ObjectInfo{}, err
+	}
 	return s.Client.GetRange(ctx, id, off, n)
+}
+func (s *heldNativeReadClient) GetRangeInto(ctx context.Context, id client.ObjectID, off uint64, dst []byte) (int, client.ObjectInfo, error) {
+	if err := s.holdRange(ctx); err != nil {
+		return 0, client.ObjectInfo{}, err
+	}
+	return s.Client.GetRangeInto(ctx, id, off, dst)
 }
 func (s *heldNativeReadClient) Sync(ctx context.Context) error {
 	s.syncs.Add(1)
