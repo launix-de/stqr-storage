@@ -198,8 +198,8 @@ func TestNoOpIndexSetBorrowedOwnershipSurvivesDescendant(t *testing.T) {
 		}
 	}
 	v.nodes.clear()
-	held, borrowed, e := tx.inspectNode(root)
-	if e != nil || !borrowed {
+	held, e := tx.readNode(root)
+	if e != nil {
 		t.Fatal("expected committed borrowed ancestor", e)
 	}
 	original := encodeNode(held, v.sb.Identity.VolumeID, 1)
@@ -211,8 +211,14 @@ func TestNoOpIndexSetBorrowedOwnershipSurvivesDescendant(t *testing.T) {
 	if tx.pages[root] == nil {
 		t.Fatal("fixture did not dirty ancestor")
 	}
-	ownNodeEntries(&held, borrowed)
-	held.entries[0].maximum++
+	edit, e := tx.node(root)
+	if e != nil {
+		t.Fatal(e)
+	}
+	edit.entries[0].maximum++
+	if !bytes.Equal(original, encodeNode(held, v.sb.Identity.VolumeID, 1)) {
+		t.Fatal("borrowed ancestor changed")
+	}
 	cached, e := v.node(root)
 	if e != nil {
 		t.Fatal(e)

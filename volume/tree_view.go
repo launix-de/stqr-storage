@@ -26,12 +26,7 @@ func parseRawTreePage(data []byte, id ID) (rawTreePage, error) {
 		return p, ErrCorrupt
 	}
 	p = rawTreePage{data: data, kind: data[4], level: data[5], count: int(diskOrder.Uint16(data[6:]))}
-	p.keyBytes, p.stride = treeKeyBytes(p.kind), treeKeyBytes(p.kind)+8
-	if p.kind == treeFree {
-		if p.level > 0 {
-			p.stride = 32
-		}
-	}
+	p.keyBytes, p.stride = treeKeyBytes(p.kind), treeStride(p.kind, p.level)
 	if p.kind < treeObjects || p.kind > treeOutcomes || p.level > 32 || p.count > (PageSize-36)/p.stride || p.level > 0 && p.count == 0 {
 		return rawTreePage{}, ErrCorrupt
 	}
@@ -79,17 +74,6 @@ func (page rawTreePage) find(key indexKey) uint64 {
 		return page.value(i)
 	}
 	return 0
-}
-
-func (v *Volume) lookupObjectLeaf(off uint64, key indexKey) (uint64, error) {
-	page, err := v.rawTreePage(off)
-	if err != nil {
-		return 0, err
-	}
-	if page.level != 0 || page.kind != treeObjects {
-		return 0, ErrCorrupt
-	}
-	return page.find(key), nil
 }
 
 func (v *Volume) lookupView(key indexKey) (uint64, error) {
