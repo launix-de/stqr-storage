@@ -98,10 +98,10 @@ func (t *objectTransport) noteConnectionDependency(mark CommitMark) {
 // connection fence and a concurrent submission cannot pass one another between
 // recording outstanding work and enqueueing its frame.
 func (t *objectTransport) enqueueOperation(ctx context.Context, m Message, mutation bool) error {
-	return t.enqueueParts(ctx, m, nil, mutation)
+	return t.enqueueParts(ctx, outboundObject{message: m}, mutation)
 }
-func (t *objectTransport) enqueueParts(ctx context.Context, m Message, payload []byte, mutation bool) error {
-	out := outboundObject{message: m, payload: payload}
+func (t *objectTransport) enqueueParts(ctx context.Context, out outboundObject, mutation bool) error {
+	m := out.message
 	if t.capabilities&CapabilityConnectionSync == 0 {
 		return t.enqueue(ctx, out, m.Kind == Request)
 	}
@@ -548,5 +548,5 @@ func (c *Client) putAsync(ctx context.Context, op uint16, id ObjectID, off uint6
 		return err
 	}
 	m.Kind = FireAndForget
-	return t.enqueueParts(ctx, m, bytes.Clone(data), true)
+	return t.enqueueParts(ctx, outboundObject{message: m, payload: bytes.Clone(data)}, true)
 }

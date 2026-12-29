@@ -115,14 +115,18 @@ type Message struct {
 	Body   []byte
 }
 
+func (m Message) header() (h [20]byte) {
+	h[0], h[1] = 1, m.Kind
+	binary.LittleEndian.PutUint16(h[2:], m.Opcode)
+	copy(h[4:], m.ID[:])
+	return
+}
 func EncodeMessage(m Message) []byte {
-	e := Encoder{}
-	e.U8(1)
-	e.U8(m.Kind)
-	e.U16(m.Opcode)
-	e.ID(m.ID)
-	e.B = append(e.B, m.Body...)
-	return e.B
+	h := m.header()
+	b := make([]byte, len(h)+len(m.Body))
+	copy(b, h[:])
+	copy(b[len(h):], m.Body)
+	return b
 }
 func DecodeMessage(b []byte) (Message, error) {
 	var m Message

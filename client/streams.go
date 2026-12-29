@@ -144,7 +144,7 @@ func (r contextReader) Read(b []byte) (int, error) {
 type preparedPayload struct {
 	credit *sdkCredit
 	length uint64
-	inline []byte
+	data   []byte // reader-owned or borrowed through the synchronous call
 	source *replaySource
 }
 
@@ -152,7 +152,7 @@ func (p *preparedPayload) close() {
 	if p.credit != nil {
 		p.credit.Release()
 		p.credit = nil
-		p.inline = nil
+		p.data = nil
 	}
 	if p.source != nil {
 		_ = p.source.Close()
@@ -167,9 +167,9 @@ func preparePayload(ctx context.Context, src io.Reader, length uint64) (*prepare
 		if err != nil {
 			return nil, err
 		}
-		p := &preparedPayload{length: length, credit: credit, inline: make([]byte, int(length))}
+		p := &preparedPayload{length: length, credit: credit, data: make([]byte, int(length))}
 		if length > 0 {
-			if _, err = io.ReadFull(contextReader{ctx, src}, p.inline); err != nil {
+			if _, err = io.ReadFull(contextReader{ctx, src}, p.data); err != nil {
 				p.close()
 				return nil, err
 			}
@@ -184,48 +184,59 @@ func preparePayload(ctx context.Context, src io.Reader, length uint64) (*prepare
 	return p, nil
 }
 func (p *preparedPayload) encode(e *Encoder) {
-	if p.source != nil {
+	if p.length > transferChunk {
 		e.U8(StreamBody)
-	} else {
-		e.U8(0)
+		e.U64(p.length)
+		e.V(0)
+		return
 	}
+	e.U8(0)
 	e.U64(p.length)
-	e.V(uint64(len(p.inline)))
+	e.V(uint64(len(p.data)))
 }
 func (p *preparedPayload) uploader() uploadFunc {
-	if p.source == nil {
+	if p.length <= transferChunk {
 		return nil
 	}
+	length, source := p.length, p.source
 	return func(ctx context.Context, t *objectTransport, pending *pendingObject, id ID) error {
-		if _, e := p.source.Seek(0, io.SeekStart); e != nil {
-			return e
+		if source != nil {
+			if _, e := source.Seek(0, io.SeekStart); e != nil {
+				return e
+			}
+			scratch, err := reserveSDKMemory(ctx, uploadScratchMemory, transferChunk, true)
+			if err != nil {
+				return err
+			}
+			defer scratch.Release()
 		}
-		scratch, err := reserveSDKMemory(ctx, uploadScratchMemory, transferChunk, true)
-		if err != nil {
-			return err
-		}
-		defer scratch.Release()
-
 		var off uint64
-		for off < p.length {
+		for off < length {
 			if pending.completed.Load() {
 				return errEarlyReply
 			}
-			n := min(uint64(transferChunk), p.length-off)
-			buffer := make([]byte, n)
-			if _, e := io.ReadFull(contextReader{ctx, p.source}, buffer[:n]); e != nil {
-				return e
+			n := min(uint64(transferChunk), length-off)
+			out := outboundObject{request: pending, parent: id, final: off+n == length}
+			if source == nil {
+				out.start, out.size = int(off), int(n)
+			} else {
+				out.payload = make([]byte, n)
+				if _, e := io.ReadFull(contextReader{ctx, source}, out.payload); e != nil {
+					return e
+				}
 			}
 			frameCredit, err := reserveSDKMemory(ctx, wireMemory, n+128, true)
 			if err != nil {
 				return err
 			}
-			e := Encoder{}
+			e := Encoder{B: make([]byte, 0, 40)}
 			e.ID(id)
-			e.U64(p.length)
+			e.U64(length)
 			e.U64(off)
 			e.V(n)
-			if err := t.enqueue(ctx, outboundObject{credit: frameCredit, payload: buffer, message: Message{Kind: Continuation, Opcode: pending.opcode, ID: NewRequestID(), Body: e.B}, parent: id, final: off+n == p.length}, true); err != nil {
+			out.credit = frameCredit
+			out.message = Message{Kind: Continuation, Opcode: pending.opcode, ID: NewRequestID(), Body: e.B}
+			if err := t.enqueue(ctx, out, true); err != nil {
 				select {
 				case <-t.done:
 					return errEarlyReply
@@ -238,7 +249,16 @@ func (p *preparedPayload) uploader() uploadFunc {
 		return nil
 	}
 }
+func (c *Client) writeBytes(ctx context.Context, opcode uint16, id ObjectID, off uint64, data []byte, opt MutationOptions) (AppendResult, error) {
+	return c.writeObject(ctx, opcode, id, off, nil, uint64(len(data)), data, opt)
+}
 func (c *Client) writePayload(ctx context.Context, opcode uint16, id ObjectID, off uint64, src io.Reader, length uint64, opt MutationOptions) (AppendResult, error) {
+	if src == nil && length != 0 {
+		return AppendResult{}, ErrRange
+	}
+	return c.writeObject(ctx, opcode, id, off, src, length, nil, opt)
+}
+func (c *Client) writeObject(ctx context.Context, opcode uint16, id ObjectID, off uint64, src io.Reader, length uint64, data []byte, opt MutationOptions) (AppendResult, error) {
 	ctx = c.memoryContext(ctx)
 	if e := c.ready(ctx); e != nil {
 		return AppendResult{}, e
@@ -246,7 +266,7 @@ func (c *Client) writePayload(ctx context.Context, opcode uint16, id ObjectID, o
 	if opcode == objectPutRange && length > ^uint64(0)-off {
 		return AppendResult{}, ErrRange
 	}
-	e := Encoder{}
+	e := Encoder{B: make([]byte, 0, 128)}
 	c.objectRef(&e, id)
 	if opcode == objectPutRange {
 		e.U64(off)
@@ -254,16 +274,20 @@ func (c *Client) writePayload(ctx context.Context, opcode uint16, id ObjectID, o
 	if err := encodePrecondition(&e, opt); err != nil {
 		return AppendResult{}, err
 	}
-	p, err := preparePayload(ctx, src, length)
-	if err != nil {
-		return AppendResult{}, err
+	p := &preparedPayload{length: length, data: data}
+	if src != nil {
+		var err error
+		p, err = preparePayload(ctx, src, length)
+		if err != nil {
+			return AppendResult{}, err
+		}
+		defer p.close()
 	}
-	defer p.close()
 	p.encode(&e)
-	if len(e.B)+len(p.inline) > MaxMessage-20 {
+	if length <= transferChunk && len(e.B)+len(p.data) > MaxMessage-20 {
 		return AppendResult{}, ErrTooLarge
 	}
-	r, err := c.doPayload(withAccepted(ctx, opt.Accepted), opcode, e.B, p.inline, opt.RequestID, true, p.uploader())
+	r, err := c.doPayload(withAccepted(ctx, opt.Accepted), opcode, e.B, p.data, opt.RequestID, true, p.uploader())
 	if err != nil {
 		return AppendResult{}, err
 	}

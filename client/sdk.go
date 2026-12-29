@@ -20,6 +20,7 @@ import (
 
 	"github.com/gorilla/websocket"
 	"github.com/launix-de/stqr-storage/internal/tcpbuffer"
+	"github.com/launix-de/stqr-storage/internal/wsframe"
 )
 
 // Client is an authenticated connection to exactly one bucket. Object methods
@@ -206,6 +207,9 @@ func (c *Client) connectEndpointOnce(ctx context.Context, endpoint string) (*obj
 	dialer.NetDialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
 		conn, e := tcpbuffer.DialContext(ctx, network, address)
 		if e == nil {
+			if strings.HasPrefix(endpoint, "ws://") {
+				conn = &wsframe.Conn{Conn: conn}
+			}
 			stopSocket = context.AfterFunc(ctx, func() { conn.Close() })
 		}
 		return conn, e

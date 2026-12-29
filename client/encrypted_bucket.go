@@ -750,7 +750,7 @@ func (c *Client) encryptedAppend(ctx context.Context, key [32]byte, id ObjectID,
 			options.ExpectedLength = nil
 		}
 		attempt := encryptedAppendAttempt{object: id, digest: digest, opcode: opcode, offset: offset, payload: newSpan, options: options, start: start, length: start + uint64(len(data))}
-		result, err := c.writePayload(ctx, opcode, id, offset, bytes.NewReader(newSpan), uint64(len(newSpan)), options)
+		result, err := c.writeBytes(ctx, opcode, id, offset, newSpan, options)
 		var unknown *UnknownOutcomeError
 		if errors.As(err, &unknown) {
 			c.rememberAppendAttempt(opt.RequestID, attempt)
@@ -1178,7 +1178,7 @@ func (c *Client) encryptedTrunc(ctx context.Context, key [32]byte, id ObjectID, 
 				return ObjectInfo{}, err
 			}
 			var result AppendResult
-			result, err = c.writePayload(ctx, objectPutRange, id, boundary, bytes.NewReader(short), uint64(len(short)), MutationOptions{RequestID: NewRequestID(), ExpectedLength: &boundary})
+			result, err = c.writeBytes(ctx, objectPutRange, id, boundary, short, MutationOptions{RequestID: NewRequestID(), ExpectedLength: &boundary})
 			info = result.ObjectInfo
 		}
 		if err != nil {
@@ -1349,7 +1349,7 @@ func (c *Client) encryptedRange(ctx context.Context, key [32]byte, id ObjectID, 
 				// PUT_RANGE can stream growth with a bounded comparison.
 				options.Compare, options.CompareOffset = before, start
 				var response AppendResult
-				response, err = c.writePayload(ctx, objectPutRange, id, start, bytes.NewReader(after), uint64(len(after)), options)
+				response, err = c.writeBytes(ctx, objectPutRange, id, start, after, options)
 				stat = response.ObjectInfo
 			} else {
 				// Range CAS compares the missing tail as zero. The length

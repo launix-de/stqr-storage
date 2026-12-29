@@ -27,6 +27,12 @@ import (
 // reply. Closing a socket discards its RAM-only tracking without a checkpoint.
 // Telemetry keeps the latest complete snapshot. Delivery classes are future work.
 const sendQueueCapacity = 32
+
+// Gorilla sends a slice larger than twice its framing scratch via net.Buffers
+// on server connections. Leave a 4 KiB range outside that scratch. TCP send
+// and receive queues are configured independently by tcpbuffer.
+const wsHeaderBuffer = 1024
+
 const maxPendingUploadFrames = 64
 const maxPendingUploadFrameBytes = 16 << 20
 
@@ -193,7 +199,7 @@ func (s *Server) serveWebSocket(w http.ResponseWriter, r *http.Request, p princi
 	s.opMu.Unlock()
 	// The HTTP101 may block on the peer. Neither administration nor identity
 	// stripes can span that network write. Revalidate again before registration.
-	up := websocket.Upgrader{Subprotocols: []string{"stqr.v3"}, CheckOrigin: s.browserOriginAllowed, ReadBufferSize: 4096, WriteBufferSize: 4096}
+	up := websocket.Upgrader{Subprotocols: []string{"stqr.v3"}, CheckOrigin: s.browserOriginAllowed, ReadBufferSize: 4096, WriteBufferSize: wsHeaderBuffer}
 	responseHeaders := http.Header{}
 	if authorization.bucket != nil {
 		responseHeaders.Set(client.BucketHeader, authorization.bucketID.String())
