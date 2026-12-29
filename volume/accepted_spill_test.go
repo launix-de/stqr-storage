@@ -310,7 +310,8 @@ func TestAcceptedSpillCrashAtEveryExplicitCheckpointStep(t *testing.T) {
 	}
 	key := testKey(1)
 	old := bytes.Repeat([]byte("o"), 64<<10)
-	next := bytes.Repeat([]byte("n"), len(old))
+	// Exercise a new direct allocation alongside the protected CAS pages.
+	next := bytes.Repeat([]byte("n"), len(old)+PageSize)
 	if _, err = testPut(v, key, old, Options{}); err != nil {
 		t.Fatal(err)
 	}

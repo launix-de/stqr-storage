@@ -100,10 +100,13 @@ func (v *Volume) openHandleLocked(write bool) (*Handle, error) {
 	if err := v.checkHandle(write); err != nil {
 		return nil, err
 	}
+	return v.newHandle(write), nil
+}
+func (v *Volume) newHandle(write bool) *Handle {
 	lease := &handleLease{v: v, write: write}
 	h := &Handle{lease: lease}
 	h.cleanup = runtime.AddCleanup(h, (*handleLease).release, lease)
-	return h, nil
+	return h
 }
 
 // OpenGuarded propagates an already acquired shared-pool guard. Keyed methods
@@ -252,8 +255,10 @@ func withHandleGuardMode[T any](h *Handle, write, buffered bool, guard *stripelo
 
 // Stat returns the current metadata. PinRead supplies cross-operation consistency.
 func (h *Handle) Stat(k Key) (Info, error) {
-	var info Info
-	err := withPinnedHandle(h, k, 0, 0, Options{}, func(pin *PinnedRead) error { info = pin.Info(); return nil })
+	info, err := h.RecordInfo(k)
+	if err == nil && info.Deleted {
+		return Info{}, ErrNotFound
+	}
 	return info, err
 }
 
@@ -308,12 +313,13 @@ func (h *Handle) mutate(op uint8, k Key, offset, length uint64, src io.Reader, e
 	var received []byte
 	knownReplay := false
 	if opts.RequestID != (ID{}) {
-		v.mu.RLock()
-		_, knownReplay, err = v.loadDedupe(opts.RequestID)
-		if err == nil && !knownReplay {
-			_, knownReplay, err = v.loadReplica(opts.RequestID)
-		}
-		v.mu.RUnlock()
+		knownReplay, err = withReadResolver(h, func(view *Volume) (bool, error) {
+			_, found, e := view.loadDedupe(opts.RequestID)
+			if e == nil && !found {
+				_, found, e = view.loadReplica(opts.RequestID)
+			}
+			return found, e
+		})
 		if err != nil {
 			return Result{}, err
 		}
@@ -341,7 +347,11 @@ func (h *Handle) mutate(op uint8, k Key, offset, length uint64, src io.Reader, e
 		}
 		opts.inputHash = digest
 	}
-	if op == opCAS && opts.WholeObject && !opts.CreateOnly && !knownReplay && opts.reservation == nil {
+	buffer, buffered := src.(*bytes.Buffer)
+	inline := buffered && length <= BlockSize && length > 0 && uint64(buffer.Len()) >= length
+	// A stream can block or fail. Reject a stale whole CAS before requesting
+	// its body. Complete inline values only need the guarded patch comparison.
+	if !inline && op == opCAS && opts.WholeObject && !opts.CreateOnly && !knownReplay && opts.reservation == nil {
 		pin, e := v.PinReadChecked(k, 0, 0, opts, guard)
 		if errors.Is(e, ErrNotFound) {
 			return Result{}, ErrPrecondition
@@ -368,7 +378,7 @@ func (h *Handle) mutate(op uint8, k Key, offset, length uint64, src io.Reader, e
 		// Bounded in-place updates retain the arena layout. Receive before
 		// metadata admission; a slow source must never exclude another object's I/O.
 		packed := op == opPut || (op == opCAS && opts.WholeObject)
-		if buffer, ok := src.(*bytes.Buffer); ok && length <= BlockSize && !packed && uint64(buffer.Len()) >= length {
+		if inline {
 			// Next borrows until the next buffer operation. Only private page
 			// images escape mutate, and retries read from a separate cursor.
 			received = buffer.Next(int(length))
@@ -460,20 +470,14 @@ func (h *Handle) mutate(op uint8, k Key, offset, length uint64, src io.Reader, e
 		var result Result
 		var attemptErr error
 		var conditionPin *PinnedRead
-		if !knownReplay {
-			conditionPin, opts.conditionProof, attemptErr = v.proveConditions(k, op, offset, expected, opts, guard)
-			if conditionPin != nil {
-				defer conditionPin.Close()
-			}
-		}
-		if attemptErr == nil && op == opTrunc && !knownReplay {
+		if op == opTrunc && !knownReplay {
 			opts.patch, attemptErr = v.prepareTrunc(k, length, opts, guard)
 			if opts.patch != nil {
 				defer opts.patch.close()
 			}
 		}
 		if attemptErr == nil && !knownReplay && (received != nil || opts.reservation != nil && (op == opPutRange || op == opCAS && !opts.WholeObject)) {
-			var input io.Reader = bytes.NewReader(received)
+			var input io.Reader = bytes.NewBuffer(received)
 			if received == nil {
 				input = io.NewSectionReader(opts.reservation, 0, int64(length))
 			}
@@ -484,24 +488,31 @@ func (h *Handle) mutate(op uint8, k Key, offset, length uint64, src io.Reader, e
 				defer patch.close()
 			}
 		}
-		if attemptErr == nil && received != nil && opts.patch == nil && (op == opPutRange || op == opCAS || op == opAppend || opts.reservation != nil && opts.reservation.inputMemory != nil) {
-			var private *PayloadReservation
-			if opts.reservation == nil || opts.reservation.inputMemory != nil {
-				stageOpts := opts
-				stageOpts.forcePayloadAllocation = true
-				private, attemptErr = v.BeginPayload(k, PayloadOperation(op), offset, length, stageOpts, expected, guard)
-				if attemptErr == nil {
-					attemptErr = private.WriteFrom(bytes.NewReader(received))
-					if attemptErr == nil {
-						attemptErr = private.Seal()
-					}
-				}
+		// A prepared range patch already checked the expected bytes and
+		// predicates under the key stripe. Its invalidation token is checked
+		// again at publication. Only the fallback needs a separate proof.
+		if attemptErr == nil && !knownReplay && (opts.patch == nil || op == opTrunc) {
+			conditionPin, opts.conditionProof, attemptErr = v.proveConditions(k, op, offset, expected, opts, guard)
+			if conditionPin != nil {
+				defer conditionPin.Close()
 			}
-			if private != nil {
+		}
+		if attemptErr == nil && received != nil && opts.patch == nil && (opts.reservation == nil || opts.reservation.inputMemory != nil) {
+			// The caller already owns the complete bytes. Write straight into
+			// the unpublished destination without a second streaming buffer.
+			stageOpts := opts
+			stageOpts.forcePayloadAllocation = true
+			private, e := v.BeginPayload(k, PayloadOperation(op), offset, length, stageOpts, expected, guard)
+			if e != nil {
+				attemptErr = e
+			} else {
 				defer private.Abort()
-			}
-			if attemptErr == nil && private != nil {
-				opts = opts.WithPayloadReservation(private)
+				if _, attemptErr = private.WriteAt(received, 0); attemptErr == nil {
+					attemptErr = private.Seal()
+				}
+				if attemptErr == nil {
+					opts = opts.WithPayloadReservation(private)
+				}
 			}
 		}
 		if attemptErr == nil && opts.reservation != nil && opts.patch == nil {
@@ -554,7 +565,7 @@ func (h *Handle) mutate(op uint8, k Key, offset, length uint64, src io.Reader, e
 }
 
 func (h *Handle) Put(k Key, data []byte, opts Options) (Info, error) {
-	return h.PutReader(k, bytes.NewReader(data), uint64(len(data)), opts)
+	return h.PutReader(k, bytes.NewBuffer(data), uint64(len(data)), opts)
 }
 
 func (h *Handle) PutReader(k Key, src io.Reader, length uint64, opts Options) (Info, error) {
@@ -572,7 +583,7 @@ func (h *Handle) PutRangeReader(k Key, offset uint64, src io.Reader, length uint
 }
 
 func (h *Handle) Append(k Key, data []byte, opts Options) (Result, error) {
-	return h.AppendReader(k, bytes.NewReader(data), uint64(len(data)), opts)
+	return h.AppendReader(k, bytes.NewBuffer(data), uint64(len(data)), opts)
 }
 
 func (h *Handle) AppendReader(k Key, src io.Reader, length uint64, opts Options) (Result, error) {
@@ -602,7 +613,7 @@ func (h *Handle) Check(k Key, opts Options) error {
 	return withPinnedHandle(h, k, 0, 0, opts, func(*PinnedRead) error { return nil })
 }
 
-// CAS compares bytes under the volume write lock. Range comparisons treat bytes
+// CAS compares visible bytes under the object stripe. Range comparisons treat bytes
 // beyond EOF (including a missing object) as zero; success grows like PutRange.
 // WholeObject also compares
 // the complete old length before replacing the object; CreateOnly requires absence.
@@ -610,8 +621,8 @@ func (h *Handle) CAS(k Key, offset uint64, expected, replacement []byte, opts Op
 	return h.CASReader(k, offset, expected, bytes.NewBuffer(replacement), uint64(len(replacement)), opts)
 }
 
-// CASReader consumes exactly length replacement bytes under this handle's write
-// lock. The reader is borrowed only for this call. Comparison, source validation
+// CASReader consumes exactly length replacement bytes. The reader is borrowed
+// only for this call. Comparison, source validation
 // and publication remain atomic: a short/failing source publishes no partial
 // replacement. Additional source bytes belong to the caller and are not read.
 func (h *Handle) CASReader(k Key, offset uint64, expected []byte, replacement io.Reader, length uint64, opts Options) (Info, error) {

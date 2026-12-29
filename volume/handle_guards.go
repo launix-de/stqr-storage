@@ -137,32 +137,13 @@ func withPublishedObjectHandle[T any](h *Handle, k Key, fn func(*Volume, *object
 	if owned {
 		defer guard.Close()
 	}
-	lease := h.lease
-	lease.mu.Lock()
-	defer lease.mu.Unlock()
-	if lease.closed {
-		return zero, ErrClosed
-	}
-	state, err := lease.v.acquirePublishedRead()
-	if err != nil {
-		return zero, err
-	}
-	defer state.release()
-	scope := lease.v.newMetadataLease()
-	defer scope.close()
-	view := metadataResolver(&state.view, scope)
-	view.keyMembership.Store(lease.v.keyMembership.Load())
-	if err = view.check(false); err != nil {
-		return zero, err
-	}
-	if view.mappingMaintenance != 0 || view.sb.Moving {
-		return zero, ErrBusy
-	}
-	value, err := view.loadObject(k)
-	if err != nil {
-		return zero, err
-	}
-	return fn(view, value)
+	return withReadResolver(h, func(view *Volume) (T, error) {
+		value, err := view.loadObject(k)
+		if err != nil {
+			return zero, err
+		}
+		return fn(view, value)
+	})
 }
 
 // borrowedGuard is valid only during the caller-owned native invocation. It is

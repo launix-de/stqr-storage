@@ -506,3 +506,82 @@ func TestMmapCounterPositiveControlUsesRealReadAtFallback(t *testing.T) {
 		t.Fatal("real positioned read was not distinguished from mapped access", before, after)
 	}
 }
+
+func TestMappedMutationHomes(t *testing.T) {
+	v, f := mappedTestVolume(t, 16<<20)
+	flags := mappingFlags(t, f.mapping)
+	for _, want := range []string{" rd ", " wr ", " sh "} {
+		if !strings.Contains(flags, want) {
+			t.Fatal(flags)
+		}
+	}
+	key := testKey(17)
+	initial := bytes.Repeat([]byte{1}, 64<<10)
+	if _, err := testPut(v, key, initial, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	at := assertPackedRaw(t, v, key, uint64(len(initial)))
+	next := bytes.Repeat([]byte{2}, len(initial))
+	if _, err := testPut(v, key, next, Options{Accepted: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := testCAS(v, key, PageSize-1, []byte{2, 3}, []byte{4, 5}, Options{Accepted: true}); !errors.Is(err, ErrPrecondition) {
+		t.Fatal(err)
+	}
+	mustGet(t, v, key, next)
+	if _, err := testCAS(v, key, PageSize-1, []byte{2, 2}, []byte{4, 5}, Options{Accepted: true}); err != nil {
+		t.Fatal(err)
+	}
+	copy(next[PageSize-1:], []byte{4, 5})
+	mustGet(t, v, key, next)
+	if err := v.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if assertPackedRaw(t, v, key, uint64(len(next))) != at || !bytes.Equal(f.mapping[at:at+uint64(len(next))], next) {
+		t.Fatal("PUT/CAS did not update the original mapped extent")
+	}
+	appendKey := testKey(18)
+	first := bytes.Repeat([]byte{6}, 512)
+	if _, err := testAppend(v, appendKey, first, Options{RequestID: testID(301)}); err != nil {
+		t.Fatal(err)
+	}
+	old, err := v.loadObject(appendKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tail := old.Spans[len(old.Spans)-1]
+	if tail.Capacity-tail.Stored < 3 {
+		t.Fatal("missing spare append capacity")
+	}
+	for range 2 {
+		r, err := testAppend(v, appendKey, []byte("end"), Options{Accepted: true, RequestID: testID(302)})
+		if err != nil || r.Offset != uint64(len(first)) {
+			t.Fatal(r, err)
+		}
+	}
+	if err := v.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	mustGet(t, v, appendKey, append(first, []byte("end")...))
+	start := tail.Location + tail.Stored
+	if string(f.mapping[start:start+3]) != "end" {
+		t.Fatal("APPEND relocated the tail")
+	}
+}
+
+func TestMappedWriteBoundsAndFault(t *testing.T) {
+	f, err := CreateFile(filepath.Join(t.TempDir(), "fault"), 4<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if n, e := f.WriteAt([]byte("xx"), f.size-1); n != 0 || !errors.Is(e, ErrFull) {
+		t.Fatal(n, e)
+	}
+	if err = f.file.Truncate(0); err != nil {
+		t.Fatal(err)
+	}
+	if n, e := f.WriteAt([]byte("x"), 0); n != 0 || !errors.Is(e, syscall.EIO) {
+		t.Fatal(n, e)
+	}
+}

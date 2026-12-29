@@ -12,6 +12,17 @@ import (
 	"unsafe"
 )
 
+// Keep the path replacement check, but avoid constructing an os.FileInfo
+// for every metadata access. The locked descriptor pins the original inode.
+func sameBackingFile(opened os.FileInfo, path string) (bool, error) {
+	var named syscall.Stat_t
+	if err := syscall.Stat(path, &named); err != nil {
+		return false, err
+	}
+	original := opened.Sys().(*syscall.Stat_t)
+	return named.Dev == original.Dev && named.Ino == original.Ino, nil
+}
+
 func parentDir(p string) string { return filepath.Dir(p) }
 func lockFile(f *os.File) error { return syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) }
 func fileSize(f *os.File) (int64, error) {
@@ -112,8 +123,7 @@ func syncVolumeFile(f *os.File) error {
 	return syncErr
 }
 
-// Read-only MAP_SHARED observes the existing positioned-write path through the
-// same page cache. No MAP_POPULATE, mlock or eager touching: disk-sized volumes
+// Reads and writes share the kernel page cache. No eager touching: disk-sized volumes
 // consume virtual address space and fault only the pages actually accessed.
 func mapVolumeFile(file *os.File, size int64) ([]byte, error) {
 	if size == 0 {
@@ -122,7 +132,7 @@ func mapVolumeFile(file *os.File, size int64) ([]byte, error) {
 	if size < 0 || uint64(size) > uint64(^uint(0)>>1) {
 		return nil, ErrRange
 	}
-	data, err := syscall.Mmap(int(file.Fd()), 0, int(size), syscall.PROT_READ, syscall.MAP_SHARED)
+	data, err := syscall.Mmap(int(file.Fd()), 0, int(size), syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_SHARED)
 	if err != nil {
 		return nil, fmt.Errorf("map volume: %w", err)
 	}

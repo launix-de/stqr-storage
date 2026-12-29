@@ -586,9 +586,11 @@ func (v *Volume) mutateCoreBody(op uint8, k Key, offset, length uint64, src io.R
 			}
 		}
 	}
-	o := cloneObject(old)
+	var o *object
 	if opts.patch != nil {
 		o = opts.patch.object
+	} else {
+		o = cloneObject(old)
 	}
 	alive := old != nil && !old.Info.Deleted
 	if !alive {
@@ -605,7 +607,7 @@ func (v *Volume) mutateCoreBody(op uint8, k Key, offset, length uint64, src io.R
 	if e != nil && payload {
 		return Result{}, e
 	}
-	if op == opCAS && opts.WholeObject && !opts.CreateOnly && (opts.conditionProof == nil || !opts.conditionProof.cas) {
+	if op == opCAS && opts.WholeObject && !opts.CreateOnly && opts.patch == nil && (opts.conditionProof == nil || !opts.conditionProof.cas) {
 		// Whole-object byte CAS includes the old length. The read and update
 		// share this volume write handle; no client-side revision is needed.
 		if !alive || uint64(len(expected)) != o.Info.Length {
@@ -777,7 +779,7 @@ func (v *Volume) mutateCoreBody(op uint8, k Key, offset, length uint64, src io.R
 		o.Spans = opts.patch.object.Spans
 		o.Segmented = opts.patch.object.Segmented
 		o.dirtyFrom = -1
-		if op == opTrunc {
+		if op == opTrunc || replace && newLength < old.Info.Length {
 			releaseUnsharedData(t, old, o)
 		}
 	} else if opts.reservation != nil {
@@ -962,7 +964,7 @@ func (t *transaction) appendPayload(o *object, offset uint64, src io.Reader, len
 	if len(o.Spans) > 0 {
 		last := &o.Spans[len(o.Spans)-1]
 		if !last.Direct && last.Checksums == 0 && last.Skip == 0 && last.Length == last.Stored && last.Offset+last.Length == offset && length <= last.Capacity-last.Stored {
-			if err := t.writeAppendBytes(last.Location+last.Stored, src, length); err != nil {
+			if err := t.patchFrom(last.Location+last.Stored, length, src); err != nil {
 				return err
 			}
 			last.Length += length

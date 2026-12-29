@@ -200,21 +200,26 @@ func (v *Volume) TryOpenBuffered() (h *Handle, acquired bool, err error) {
 	if !v.AccountingReady() {
 		return nil, false, ErrAccountingNotReady
 	}
-	if !v.mu.TryLock() {
+	// Opening a capability neither changes the allocator nor reserves a
+	// publication slot. The actual mutation revalidates under the write lock.
+	if !v.mu.TryRLock() {
 		return nil, false, nil
 	}
-	if err = v.checkBuffered(); err != nil {
-		v.mu.Unlock()
+	if v.checkpointing && v.fence == nil {
+		v.mu.RUnlock()
+		return nil, false, nil
+	}
+	err = v.checkBuffered()
+	v.mu.RUnlock()
+	if err != nil {
 		if err == ErrBusy {
 			err = &AdmissionBusyError{volume: v}
 		}
 		return nil, false, err
 	}
-	h, err = v.openHandleLocked(true)
-	if h != nil {
-		h.lease.try = true
-	}
-	return h, true, err
+	h = v.newHandle(true)
+	h.lease.try = true
+	return h, true, nil
 }
 
 func (v *Volume) checkpointLockedThrough(generation uint64) error {

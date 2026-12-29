@@ -592,6 +592,11 @@ func (t *transaction) patchFrom(off, length uint64, src io.Reader) error {
 			return err
 		}
 	}
+	return t.patchGuarded(off, length, src)
+}
+
+// The caller has validated the span and acquired all physical page stripes.
+func (t *transaction) patchGuarded(off, length uint64, src io.Reader) error {
 	for length > 0 {
 		page := off / PageSize * PageSize
 		p := t.pages[page]
