@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package volume
 
-import "github.com/launix-de/stqr-storage/internal/memorybudget"
+import (
+	"github.com/launix-de/stqr-storage/internal/memorybudget"
+	"runtime"
+	"sync"
+)
 
 // A decode lease owns uncached descriptor arrays until their consumer finishes.
 // Decoder preflight alone is insufficient: a returned descriptor may still be
@@ -39,7 +43,10 @@ func (s *metadataLease) close() {
 // Literal resolver views intentionally copy no Volume mutex or mutable builder.
 // The caller owns the published-root reference (or enclosing metadata phase).
 func metadataResolver(base *Volume, scope *metadataLease) *Volume {
-	view := &Volume{dev: base.dev, sb: base.sb, limit: base.limit, cache: base.cache, nodes: base.nodes, state: base.state, closed: base.closed, closing: base.closing, failed: base.failed, mappingMaintenance: base.mappingMaintenance, pinnedLayers: base.pinnedLayers, immutableMetadata: base.immutableMetadata, canonicalMetadataGeneration: base.canonicalMetadataGeneration, metadataLease: scope, overlay: base.overlay, deferred: base.deferred, staging: base.staging, stageStore: base.stageStore, fence: base.fence, checkpointing: base.checkpointing}
+	return initResolver(new(Volume), base, scope)
+}
+func initResolver(view, base *Volume, scope *metadataLease) *Volume {
+	*view = Volume{dev: base.dev, sb: base.sb, limit: base.limit, cache: base.cache, nodes: base.nodes, state: base.state, closed: base.closed, closing: base.closing, failed: base.failed, mappingMaintenance: base.mappingMaintenance, pinnedLayers: base.pinnedLayers, immutableMetadata: base.immutableMetadata, canonicalMetadataGeneration: base.canonicalMetadataGeneration, metadataLease: scope, overlay: base.overlay, deferred: base.deferred, staging: base.staging, stageStore: base.stageStore, fence: base.fence, checkpointing: base.checkpointing}
 	view.memoryBudget.Store(base.memoryBudget.Load())
 	view.keyMembership.Store(base.keyMembership.Load())
 	return view
@@ -56,20 +63,48 @@ func (v *Volume) scopedMetadata() func() {
 	return func() { v.metadataLease = nil; scope.close() }
 }
 
+// Each view has exactly one owner: a synchronous callback or a read pin.
+// Erase all references before reuse, including previous roots and guards.
+var readResolvers = sync.Pool{New: func() any { return new(Volume) }}
+
+func releaseResolver(view *Volume) {
+	*view = Volume{}
+	readResolvers.Put(view)
+}
+
 func withReadResolver[T any](h *Handle, run func(*Volume) (T, error)) (T, error) {
-	return withHandle(h, false, func(v *Volume) (T, error) {
-		var zero T
-		state, err := v.acquirePublishedRead()
-		if err != nil {
-			return zero, err
-		}
-		defer state.release()
-		scope := v.newMetadataLease()
-		defer scope.close()
-		view := metadataResolver(&state.view, scope)
-		// The enclosing read lock proves this membership hint and state cut
-		// describe the same current index, including hints warmed after pub.
-		view.keyMembership.Store(v.keyMembership.Load())
-		return run(view)
-	})
+	var zero T
+	defer runtime.KeepAlive(h)
+	if h == nil || h.lease == nil {
+		return zero, ErrClosed
+	}
+	lease := h.lease
+	lease.mu.Lock()
+	defer lease.mu.Unlock()
+	if lease.closed {
+		return zero, ErrClosed
+	}
+	v := lease.v
+	state, err := v.acquirePublishedRead()
+	if err != nil {
+		return zero, err
+	}
+	defer state.release()
+	scope := v.newMetadataLease()
+	defer scope.close()
+	view := initResolver(readResolvers.Get().(*Volume), &state.view, scope)
+	defer releaseResolver(view)
+	// A newer membership filter may omit keys that still exist in this
+	// root. Only use a warmed hint if the root is still current.
+	hint := v.keyMembership.Load()
+	if v.publishedRead.Load() == state {
+		view.keyMembership.Store(hint)
+	}
+	if err = view.check(false); err != nil {
+		return zero, err
+	}
+	if view.mappingMaintenance != 0 || view.sb.Moving {
+		return zero, ErrBusy
+	}
+	return run(view)
 }

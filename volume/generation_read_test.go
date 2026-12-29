@@ -142,3 +142,34 @@ func TestGenerationRejectsFailedCheckpoint(t *testing.T) {
 		t.Fatal("receipt ignored recovery fence", err)
 	}
 }
+
+func TestPublishedReceiptReadsDoNotWaitForVolumeWriter(t *testing.T) {
+	v, _ := memoryVolume(t, 4<<20)
+	key, id := testKey(42), testID(44)
+	want, err := testAppend(v, key, []byte("payload"), Options{RequestID: id, Accepted: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := mustOpenHandle(t, v, false)
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	done := make(chan error, 1)
+	go func() {
+		got, ok, e := h.OperationStatus(id)
+		if e == nil && (!ok || got != want) {
+			e = errors.New("missing published receipt")
+		}
+		if e == nil {
+			_, _, e = h.ReplicaStatus(id)
+		}
+		done <- e
+	}()
+	select {
+	case e := <-done:
+		if e != nil {
+			t.Fatal(e)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("metadata read blocked behind unrelated volume writer")
+	}
+}

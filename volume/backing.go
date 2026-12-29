@@ -3,7 +3,6 @@ package volume
 
 import (
 	"fmt"
-	"os"
 )
 
 // Checking the configured directory entry also detects rename/replacement and
@@ -16,11 +15,11 @@ func (f *FileIO) backingError() error {
 	if !opened.Mode().IsRegular() {
 		return nil // raw devices have their own availability contract
 	}
-	named, err := os.Stat(f.path)
+	same, err := sameBackingFile(opened, f.path)
 	if err != nil {
 		return fmt.Errorf("%w: volume backing %q unavailable (data at risk on restart): %v", ErrRecovery, f.path, err)
 	}
-	if !os.SameFile(opened, named) {
+	if !same {
 		return fmt.Errorf("%w: volume backing %q replaced (data at risk on restart)", ErrRecovery, f.path)
 	}
 	return nil

@@ -8,6 +8,11 @@ import (
 	"path/filepath"
 )
 
+func sameBackingFile(opened os.FileInfo, path string) (bool, error) {
+	named, err := os.Stat(path)
+	return err == nil && os.SameFile(opened, named), err
+}
+
 func parentDir(p string) string { return filepath.Dir(p) }
 func lockFile(f *os.File) error { return ErrUnsupported }
 func fileSize(f *os.File) (int64, error) {

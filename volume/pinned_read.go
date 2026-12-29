@@ -209,8 +209,16 @@ func (v *Volume) pinRead(k Key, offset, length uint64, opts Options, guard *stri
 	defer published.release()
 	scope := v.newMetadataLease()
 	defer scope.close()
-	view := metadataResolver(&published.view, scope)
-	view.keyMembership.Store(v.keyMembership.Load())
+	view := initResolver(readResolvers.Get().(*Volume), &published.view, scope)
+	defer func() {
+		if view != nil {
+			releaseResolver(view)
+		}
+	}()
+	hint := v.keyMembership.Load()
+	if v.publishedRead.Load() == published {
+		view.keyMembership.Store(hint)
+	}
 	if err = view.check(false); err != nil {
 		v.readPins.release(token)
 		return nil, err
@@ -308,6 +316,7 @@ func (v *Volume) pinRead(k Key, offset, length uint64, opts Options, guard *stri
 		return nil, err
 	}
 	length = min(length, object.Info.Length-offset)
+	view = nil // ownership moves to the pin until Close
 	return &PinnedRead{metadataCredit: metadataCredit, key: k, valid: valid, registry: v.readPins, token: token, info: object.Info, shadow: shadow, object: object, offset: offset, length: length}, nil
 }
 
@@ -413,6 +422,7 @@ func (p *PinnedRead) Close() error {
 			p.metadataCredit.Release()
 			p.metadataCredit = nil
 		}
+		releaseResolver(p.shadow)
 		p.shadow = nil
 		p.object = nil
 	}

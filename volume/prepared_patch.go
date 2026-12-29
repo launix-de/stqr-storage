@@ -44,6 +44,9 @@ func (p *preparedPatch) close() {
 // page guards and the same prepaid redo images to their transaction.
 func (t *transaction) adoptPatch(p *preparedPatch) error {
 	t.pageGuard, p.pageGuard = p.pageGuard, nil
+	if len(t.pages) == 0 && len(p.pages) > 1 {
+		t.pages = make(map[uint64][]byte, len(p.pages))
+	}
 	for off, page := range p.pages {
 		if t.prepaidPages == nil {
 			t.prepaidPages = make(map[uint64]bool, len(p.pages))
@@ -88,26 +91,17 @@ func (t *transaction) guardPage(off uint64) error {
 	}
 	return nil
 }
-func (v *Volume) prepareRawPatch(k Key, op uint8, offset, length uint64, source io.Reader, expected []byte, opts Options, guard *stripelock.Guard) (*preparedPatch, error) {
-	if length == 0 || op != opPutRange && op != opCAS && op != opAppend {
-		return nil, nil
-	}
-	if opts.WholeObject || opts.prepare != nil && op != opAppend {
-		return nil, nil
-	}
-	if opts.RequestID != (ID{}) {
-		v.mu.RLock()
-		_, found, err := v.loadDedupe(opts.RequestID)
-		v.mu.RUnlock()
-		if err != nil {
-			return nil, err
-		}
-		if found {
-			return nil, nil
-		} // ordinary mutator validates the full replay fingerprint
-	}
 
-	_, local := source.(*bytes.Reader)
+func (v *Volume) prepareRawPatch(k Key, op uint8, offset, length uint64, source io.Reader, expected []byte, opts Options, guard *stripelock.Guard) (*preparedPatch, error) {
+	if length == 0 || op != opPut && op != opPutRange && op != opCAS && op != opAppend {
+		return nil, nil
+	}
+	if opts.prepare != nil && op != opAppend {
+		return nil, nil
+	}
+	// The caller checked the request ID under the request stripe before
+	// selecting a patch. Replica publication passes no request ID here.
+	buffer, local := source.(*bytes.Buffer)
 	pin, err := v.pinRead(k, 0, 0, Options{}, guard, local && length <= BlockSize && op != opAppend, nil)
 	if err == ErrNotFound {
 		return nil, nil
@@ -117,21 +111,31 @@ func (v *Volume) prepareRawPatch(k Key, op uint8, offset, length uint64, source 
 	}
 	defer pin.Close()
 	old := pin.object
-	if old.Inline {
-		if op == opAppend || offset > old.Info.Length || length > old.Info.Length-offset {
-			return nil, nil
+	whole := op == opPut || op == opCAS && opts.WholeObject
+	if whole && (offset != 0 || length > old.Info.Length) {
+		return nil, nil
+	}
+	if op != opAppend && (offset > old.Info.Length || length > old.Info.Length-offset) {
+		return nil, nil
+	}
+	if err := pin.shadow.precondition(old, opts); err != nil {
+		return nil, err
+	}
+	if op == opCAS {
+		if whole && uint64(len(expected)) != old.Info.Length {
+			return nil, ErrPrecondition
 		}
-		if err := pin.shadow.precondition(old, opts); err != nil {
+		equal, err := pin.shadow.compareObject(old, offset, expected)
+		if err != nil {
 			return nil, err
 		}
-		if op == opCAS {
-			equal, err := pin.shadow.compareObjectZeroExtended(old, offset, expected)
-			if err != nil {
-				return nil, err
-			}
-			if !equal {
-				return nil, ErrPrecondition
-			}
+		if !equal {
+			return nil, ErrPrecondition
+		}
+	}
+	if old.Inline {
+		if op == opAppend {
+			return nil, nil
 		}
 		payload := make([]byte, old.Info.Length)
 		if err := pin.shadow.readObject(old, payload, 0); err != nil {
@@ -147,6 +151,9 @@ func (v *Volume) prepareRawPatch(k Key, op uint8, offset, length uint64, source 
 			return nil, ErrBusy
 		}
 		patch := &preparedPatch{pins: v.readPins, token: token, valid: valid, object: cloneObject(old)}
+		if whole {
+			payload = payload[:length]
+		}
 		patch.object.InlineData, patch.object.Spans = payload, nil
 		return patch, nil
 	}
@@ -162,17 +169,22 @@ func (v *Volume) prepareRawPatch(k Key, op uint8, offset, length uint64, source 
 		}
 	}
 	if op == opAppend {
-		data := make([]byte, length)
-		if _, err := io.ReadFull(source, data); err != nil {
-			return nil, err
+		if !local || uint64(buffer.Len()) != length {
+			return nil, nil
 		}
-		return v.prepareArenaAppend(pin, k, data, opts, guard, old)
+		return v.prepareArenaAppend(pin, k, buffer.Bytes(), opts, guard, old)
 	}
-
-	if offset > old.Info.Length || length > old.Info.Length-offset {
-		return nil, nil
+	if whole {
+		if old.Segmented || !reusableReplacement(old, length) {
+			return nil, nil
+		}
+		// Do not turn a whole replacement into a wait on an older borrowed
+		// payload. Its owner may be waiting for this writer before closing.
+		if len(v.readPins.overlaps(old.Spans[0].Location, length, pin.token-1)) != 0 {
+			return nil, nil
+		}
 	}
-	var touched []dataSpan
+	var touched, pageCount int
 	cursor := offset
 	end := offset + length
 	var set stripelock.Set
@@ -185,10 +197,14 @@ func (v *Volume) prepareRawPatch(k Key, op uint8, offset, length uint64, source 
 		if span.Direct || start > cursor {
 			return nil, nil
 		}
-		touched = append(touched, span)
+		if !span.validPayload(pin.shadow.limit) {
+			return nil, ErrCorrupt
+		}
+		touched++
 		cursor = stop
 		from := span.Location + span.Skip + start - span.Offset
 		until := span.Location + span.Skip + stop - span.Offset
+		pageCount += int((until-1)/PageSize - from/PageSize + 1)
 		for page := from / PageSize * PageSize; page < until; page += PageSize {
 			if index := physicalStripe(pin.shadow.sb.Identity.VolumeID, page); !guard.Covers(index, true) {
 				set.Add(index, true)
@@ -219,19 +235,7 @@ func (v *Volume) prepareRawPatch(k Key, op uint8, offset, length uint64, source 
 	if !pin.Valid() {
 		return nil, ErrBusy
 	}
-	if err := pin.shadow.precondition(old, opts); err != nil {
-		return nil, err
-	}
-	if op == opCAS {
-		equal, err := pin.shadow.compareObjectZeroExtended(old, offset, expected)
-		if err != nil {
-			return nil, err
-		}
-		if !equal {
-			return nil, ErrPrecondition
-		}
-	}
-	cost := uint64((int(length)+2*PageSize-1)/PageSize+len(touched)*2)*PageSize + 65536 + uint64(len(old.Spans))*160
+	cost := uint64((int(length)+2*PageSize-1)/PageSize+touched*2)*PageSize + 65536 + uint64(len(old.Spans))*160
 	if pool := v.memoryBudget.Load(); pool != nil {
 		var ok bool
 		patch.credit, ok = pool.TryReserve(nil, cost)
@@ -242,9 +246,10 @@ func (v *Volume) prepareRawPatch(k Key, op uint8, offset, length uint64, source 
 	t := pin.shadow.transaction()
 	t.prepaid = true
 	defer t.close()
-	pin.shadow.operationGuard = pageGuard
-	pin.shadow.operationParentGuard = guard
-	next := cloneObject(old)
+	if pageCount > 1 {
+		t.pages = make(map[uint64][]byte, pageCount)
+	}
+	next := old // already cloned before normalizing direct spans
 
 	for i := range next.Spans {
 		span := &next.Spans[i]
@@ -252,7 +257,14 @@ func (v *Volume) prepareRawPatch(k Key, op uint8, offset, length uint64, source 
 		if start >= stop {
 			continue
 		}
-		if err := t.patchRaw(span, start-span.Offset, stop-start, source); err != nil {
+		if err := t.patchGuarded(span.Location+span.Skip+(start-span.Offset), stop-start, source); err != nil {
+			return nil, err
+		}
+	}
+	if whole && length < old.Info.Length {
+		span := &next.Spans[0]
+		span.Length = length
+		if err := t.trimRawAllocation(span); err != nil {
 			return nil, err
 		}
 	}
@@ -297,9 +309,6 @@ func (v *Volume) prepareArenaAppend(pin *PinnedRead, k Key, data []byte, opts Op
 	if !pin.Valid() {
 		return nil, ErrBusy
 	}
-	if err := pin.shadow.precondition(old, opts); err != nil {
-		return nil, err
-	}
 	if pool := v.memoryBudget.Load(); pool != nil {
 		var ok bool
 		patch.credit, ok = pool.TryReserve(nil, uint64((len(data)+2*PageSize-1)/PageSize)*PageSize+1024+uint64(len(old.Spans))*160)
@@ -315,7 +324,7 @@ func (v *Volume) prepareArenaAppend(pin *PinnedRead, k Key, data []byte, opts Op
 	if err := t.patch(start, data); err != nil {
 		return nil, err
 	}
-	next := cloneObject(old)
+	next := old
 	tail := &next.Spans[len(next.Spans)-1]
 	tail.Stored += uint64(len(data))
 	tail.Length += uint64(len(data))

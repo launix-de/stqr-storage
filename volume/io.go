@@ -7,7 +7,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"sync"
+	"syscall"
 )
 
 // FileIO owns an exclusively locked regular file or raw block device. Existing
@@ -17,7 +19,7 @@ type FileIO struct {
 	opened   os.FileInfo // stable identity of the exclusively held descriptor
 	path     string      // absolute original name; never follow a replacement inode
 	mapMu    sync.RWMutex
-	mapping  []byte // demand-paged, read-only; mapping changes require Volume exclusivity
+	mapping  []byte // demand-paged, shared; mapping changes require Volume exclusivity
 	size     int64
 	once     sync.Once
 	closeErr error
@@ -96,7 +98,40 @@ func (f *FileIO) ReadAt(p []byte, off int64) (int, error) {
 	}
 	return n, nil
 }
-func (f *FileIO) WriteAt(p []byte, off int64) (int, error) { return f.file.WriteAt(p, off) }
+
+// The volume owns page stripes, pinned readers and redo ordering. mapMu only
+// keeps the address valid across remap/close. Never grow a file through a write.
+func (f *FileIO) WriteAt(p []byte, off int64) (int, error) {
+	f.mapMu.RLock()
+	defer f.mapMu.RUnlock()
+	if off < 0 {
+		return 0, ErrRange
+	}
+	if off > f.size || int64(len(p)) > f.size-off {
+		return 0, ErrFull
+	}
+	if f.mapping == nil {
+		return f.file.WriteAt(p, off)
+	}
+	return storeMapped(f.mapping[off:off+int64(len(p))], p)
+}
+
+// A write fault (for example a sparse filesystem running out of space) can
+// arrive as SIGBUS. A partial store must fence the volume just like failed I/O.
+// Restore the caller's fault policy before running any other volume code.
+func storeMapped(dst, src []byte) (n int, err error) {
+	defer debug.SetPanicOnFault(debug.SetPanicOnFault(true))
+	defer func() {
+		if fault := recover(); fault != nil {
+			if _, ok := fault.(interface{ Addr() uintptr }); !ok {
+				panic(fault)
+			}
+			n, err = 0, syscall.EIO
+		}
+	}()
+	return copy(dst, src), nil
+}
+
 func (f *FileIO) Sync() error {
 	if err := f.backingError(); err != nil {
 		return err

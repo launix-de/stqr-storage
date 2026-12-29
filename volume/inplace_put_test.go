@@ -26,7 +26,7 @@ func TestWholeObjectCASComparesBytesAndLength(t *testing.T) {
 	mustGet(t, v, k, []byte("new"))
 }
 
-func TestFullPUTUsesPrivateRawAllocationForShorterPayload(t *testing.T) {
+func TestFullPUTReusesRawAllocationForShorterPayload(t *testing.T) {
 	v, d := memoryVolume(t, 2<<20)
 	k := testKey(1)
 	before := bytes.Repeat([]byte("a"), 1500<<10)
@@ -49,8 +49,8 @@ func TestFullPUTUsesPrivateRawAllocationForShorterPayload(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	if len(state.Spans) != 1 || state.Spans[0].Location == location {
-		t.Fatal("full PUT overwrote its published payload")
+	if len(state.Spans) != 1 || state.Spans[0].Location != location {
+		t.Fatal("shorter PUT moved the payload")
 	}
 	mustGet(t, reopen(t, v, d), k, next)
 	assertFreeTree(t, v)
@@ -60,6 +60,7 @@ func TestFullPUTReuseAcrossLengths(t *testing.T) {
 	v, _ := memoryVolume(t, 4<<20)
 	k := testKey(1)
 	var location uint64
+	var prior int
 
 	for _, length := range []int{128 << 10, 64 << 10, 192 << 10, 0, 24 << 10} {
 		data := bytes.Repeat([]byte{byte(length / 1024)}, length)
@@ -77,10 +78,11 @@ func TestFullPUTReuseAcrossLengths(t *testing.T) {
 			}
 			// A fitting replacement stays in place. Growth may relocate the
 			// payload to retain the whole-object contiguous-storage contract.
-			if location != 0 && state.Spans[0].Location == location {
-				t.Fatal("replacement reused its published physical bytes", length)
+			if location != 0 && length <= prior && state.Spans[0].Location != location {
+				t.Fatal("fitting replacement moved the payload", length)
 			}
 			location = state.Spans[0].Location
+			prior = length
 		} else {
 			location = 0
 		}

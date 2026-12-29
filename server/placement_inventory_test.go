@@ -93,7 +93,7 @@ func placementInventoryFixture(t *testing.T) (*rangeManager, *volume.Volume, *pl
 	return &rangeManager{server: s, node: node}, v, probe, p, d
 }
 
-func TestPlacementInventoryYieldsVolumeToQueuedWriter(t *testing.T) {
+func TestPlacementInventoryAdmitsWriterDuringReceiptLookup(t *testing.T) {
 	r, v, probe, _, _ := placementInventoryFixture(t)
 	var resume sync.Once
 	defer resume.Do(func() { close(probe.resume) })
@@ -120,31 +120,17 @@ func TestPlacementInventoryYieldsVolumeToQueuedWriter(t *testing.T) {
 		h.Close()
 		writer <- reads
 	}()
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		h, acquired, err := v.TryOpen(false)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !acquired {
-			break // RWMutex has queued the writer behind the paused reader.
-		}
-		h.Close()
-		if time.Now().After(deadline) {
-			resume.Do(func() { close(probe.resume) })
-			t.Fatal("writer was not queued")
-		}
-		time.Sleep(time.Millisecond)
-	}
-	resume.Do(func() { close(probe.resume) })
+	// A published root pins the inventory page. Opening a writer must
+	// finish even while the first receipt read is deliberately stalled.
 	select {
 	case reads := <-writer:
-		if reads == 0 || reads > 512 {
-			t.Errorf("receipt census blocked writer through %d reads", reads)
+		if reads != 1 {
+			t.Errorf("writer admission at receipt %d", reads)
 		}
 	case <-time.After(5 * time.Second):
-		t.Error("writer did not acquire between inventory pages")
+		t.Fatal("writer blocked behind inventory I/O")
 	}
+	resume.Do(func() { close(probe.resume) })
 	select {
 	case err := <-done:
 		if err != nil {

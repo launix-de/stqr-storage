@@ -137,7 +137,7 @@ func TestAcceptedSpillReadViewStableUntilFencePublication(t *testing.T) {
 	defer v.Close()
 	key := testKey(1)
 	want := bytes.Repeat([]byte{'n'}, 64<<10)
-	if _, err = testPut(v, key, bytes.Repeat([]byte{'o'}, len(want)), Options{}); err != nil {
+	if _, err = testPut(v, key, bytes.Repeat([]byte{'o'}, len(want)/2), Options{}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = testPut(v, key, want, Options{Accepted: true}); err != nil {

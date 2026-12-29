@@ -72,12 +72,11 @@ func TestWholeRawGrowthStaysPacked(t *testing.T) {
 	}
 }
 
-// A durable whole replacement reuses a fitting allocation. An accepted one is
-// written into a fresh reservation (never into bytes the durable image still
-// references) and releases the old span in the same publication.
+// A same-size replacement keeps its address. Readers of the previous
+// generation remain protected by the same redo rules as range writes.
 func TestWholeRawSameSizeAndShrinkReuseExistingSpan(t *testing.T) {
 	for _, accepted := range []bool{false, true} {
-		t.Run(map[bool]string{false: "durable-reuse", true: "accepted-fresh"}[accepted], func(t *testing.T) {
+		t.Run(map[bool]string{false: "durable-reuse", true: "accepted-reuse"}[accepted], func(t *testing.T) {
 			v, _ := memoryVolume(t, 4<<20)
 			defer v.Close()
 			k := testKey(1)
@@ -93,11 +92,8 @@ func TestWholeRawSameSizeAndShrinkReuseExistingSpan(t *testing.T) {
 					t.Fatal(err)
 				}
 				got := assertPackedRaw(t, v, k, uint64(size))
-				if size == len(old) && got == at {
-					t.Fatal("whole replacement overwrote the published allocation")
-				}
-				if accepted && size == len(old) && got == at {
-					t.Fatal("accepted replacement overwrote durably referenced payload")
+				if size == len(old) && got != at {
+					t.Fatal("same-size PUT relocated its payload", at, got)
 				}
 				mustGet(t, v, k, next)
 			}

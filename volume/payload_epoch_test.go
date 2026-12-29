@@ -12,7 +12,8 @@ func TestPayloadReservationWaitsForPriorDescriptorBeforeReusingBytes(t *testing.
 	v, _ := mappedTestVolume(t, 32<<20)
 	key, next := testKey(2380), testKey(2381)
 	oldData := bytes.Repeat([]byte("old reference row\n"), 1200)
-	newData := bytes.Repeat([]byte("new reference row\n"), 1200)
+	// Grow to retire the old extent. Equal-sized PUT now keeps its home.
+	newData := bytes.Repeat([]byte("new reference row\n"), 1300)
 	if _, err := testPut(v, key, oldData, Options{Accepted: true}); err != nil {
 		t.Fatal(err)
 	}

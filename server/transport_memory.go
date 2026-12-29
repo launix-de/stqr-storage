@@ -184,6 +184,10 @@ func mutationCapacity(m client.Message, prefix []byte) int {
 	return header + int(n)
 }
 
+// Only the scratch block is shared between calls. Message bodies keep
+// their own charged storage until the last consumer releases them.
+var transportScratch = sync.Pool{New: func() any { return new([transportReadBlock]byte) }}
+
 // readMemoryMessage never asks gorilla to allocate a complete uncharged frame.
 // The fixed envelope is read into the stack, then each replacement backing array
 // is reserved while its predecessor is still charged. Allocation and copy follow
@@ -228,7 +232,8 @@ func (ws *wsSession) readMemoryMessage(r io.Reader) (m client.Message, buffer *t
 		}
 	}()
 	control := transportControl(m)
-	var block [transportReadBlock]byte
+	block := transportScratch.Get().(*[transportReadBlock]byte)
+	defer transportScratch.Put(block)
 	for {
 		var n int
 		// Fill reserved capacity directly after collecting the parent ID.
@@ -253,13 +258,14 @@ func (ws *wsSession) readMemoryMessage(r io.Reader) (m client.Message, buffer *t
 				return
 			}
 			if need > cap(buffer.data) {
-				capacity := min(client.MaxMessage-20, max(transportReadBlock, max(need, 2*cap(buffer.data))))
+				// Small commands (especially GET) need only their actual body.
+				capacity := min(client.MaxMessage-20, max(need, 2*cap(buffer.data)))
 				if !control {
 					prefix := buffer.data
 					if len(prefix) == 0 {
 						prefix = block[:n]
 					}
-					if hint := mutationCapacity(m, prefix); hint >= need && hint > transportReadBlock {
+					if hint := mutationCapacity(m, prefix); hint >= need {
 						capacity = hint
 					}
 				}
