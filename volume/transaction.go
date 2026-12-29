@@ -838,7 +838,6 @@ func (t *transaction) commitReserved(useGuaranteed bool, allowance, guaranteedAl
 		offsets = append(offsets, off)
 	}
 	sort.Slice(offsets, func(i, j int) bool { return offsets[i] < offsets[j] })
-	payload := newRedoImage(header, offsets, t.page)
 	credit, e := t.v.reserveControl(uint64(4*PageSize + len(all)*32))
 	if e != nil {
 		return e
@@ -846,9 +845,8 @@ func (t *transaction) commitReserved(useGuaranteed bool, allowance, guaranteedAl
 	if credit != nil {
 		defer credit.Release()
 	}
-	digest := sha256.New()
-	count := (payload.size + PageSize - 17) / (PageSize - 16)
-	extra := uint64(max(int64(0), count-scratchPages)) * PageSize
+	count := redoFrames(uint64(len(offsets)))
+	extra := (max(count, scratchPages) - scratchPages) * PageSize
 	if extra > t.sb.FreeBytes-protected {
 		return ErrFull
 	}
@@ -941,60 +939,16 @@ func (t *transaction) commitReserved(useGuaranteed bool, allowance, guaranteedAl
 				return err
 			}
 		}
-		for i, off := range logPages {
-			p := make([]byte, PageSize)
-			if i+1 < len(logPages) {
-				diskOrder.PutUint64(p, logPages[i+1])
-			}
-			from := int64(i) * (PageSize - 16)
-			size := min(int64(PageSize-16), payload.size-from)
-			diskOrder.PutUint32(p[8:], uint32(size))
-			if _, e = payload.ReadAt(p[16:16+size], from); e != nil {
-				return e
-			}
-			digest.Write(p[16 : 16+size])
-			diskOrder.PutUint32(p[12:], checksum(p[16:]))
-			if e = t.v.write(p, off); e != nil {
-				return e
-			}
-		}
-		if e = t.v.rawSync(); e != nil {
-			return e
-		}
-		anchor := make([]byte, PageSize)
-		copy(anchor, "STQRCMT2")
-		diskOrder.PutUint64(anchor[8:], t.sb.Generation)
-		diskOrder.PutUint64(anchor[16:], logPages[0])
-		diskOrder.PutUint64(anchor[24:], uint64(payload.size))
-		copy(anchor[32:64], digest.Sum(nil))
-		copy(anchor[64:80], t.sb.Identity.VolumeID[:])
-		diskOrder.PutUint32(anchor[PageSize-4:], checksum(anchor[:PageSize-4]))
-		if e = t.v.write(anchor, uint64(2+int(t.sb.Generation%2))*PageSize); e != nil {
-			return e
-		}
-		if e = t.v.rawSync(); e != nil {
-			return e
-		}
-		for _, off := range offsets {
-			page, err := t.page(off)
-			if err != nil {
-				return err
-			}
-			if e = t.v.write(page[:min(uint64(PageSize), t.sb.Identity.Size-off)], off); e != nil {
-				return e
-			}
-		}
-		if e = t.v.rawSync(); e != nil {
-			return e
-		}
-		if e = t.v.write(header, t.sb.Generation%2*PageSize); e != nil {
-			return e
-		}
-		if e = t.v.rawSync(); e != nil {
-			return e
-		}
-		ioView.durableGeneration = t.sb.Generation
-		return nil
+		return ioView.writeCheckpoint(&t.sb, header, checkpointImage{
+			pages:   uint64(len(offsets)),
+			address: func(i uint64) uint64 { return logPages[i] },
+			spans:   len(offsets),
+			span: func(i int) (uint64, []byte, error) {
+				off := offsets[i]
+				page, err := t.page(off)
+				return off, page, err
+			},
+		})
 	})
 }
 func recoverWAL(dev VolumeIO, s Superblock) (Superblock, error) {
