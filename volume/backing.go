@@ -10,10 +10,9 @@ import (
 // deletion of a parent directory. No object or volume contents are scanned.
 // Keep the descriptor open: an administrator may still rescue its live inode.
 func (f *FileIO) backingError() error {
-	opened, err := f.file.Stat()
-	if err != nil {
-		return fmt.Errorf("%w: stat volume backing %q: %v", ErrRecovery, f.path, err)
-	}
+	// The descriptor cannot change inode. The configured name can, so
+	// recheck that name on every access to a regular file.
+	opened := f.opened
 	if !opened.Mode().IsRegular() {
 		return nil // raw devices have their own availability contract
 	}

@@ -41,7 +41,7 @@ func TestDirectPageMasksOlderOverlayInLiveAndPinnedReads(t *testing.T) {
 
 	source := &Volume{dev: v.dev, limit: v.limit, pinnedLayers: []*immutablePages{newer.root, older.root}}
 	o := &object{Spans: []dataSpan{{Location: off, Stored: PageSize, Length: PageSize}}}
-	layers, err := source.pinObjectLayers(o)
+	layers, err := source.pinObjectLayers(payloadReadAllocations(o))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -47,7 +47,6 @@ func (p *readPins) add(ranges []allocation) uint64 {
 	defer p.mu.Unlock()
 	if p.active == nil {
 		p.active = make(map[uint64][]allocation)
-		p.changed = make(chan struct{})
 	}
 	p.next++
 	p.active[p.next] = ranges
@@ -65,9 +64,19 @@ func (p *readPins) release(token uint64) {
 			}
 			delete(p.keys, token)
 		}
-		close(p.changed)
+		if p.changed != nil {
+			close(p.changed)
+			p.changed = nil
+		}
+	}
+}
+
+// Most pins close without a waiting checkpoint or unmount.
+func (p *readPins) waitChannelLocked() <-chan struct{} {
+	if p.changed == nil {
 		p.changed = make(chan struct{})
 	}
+	return p.changed
 }
 func (p *readPins) ranges() []allocation {
 	if p == nil {
@@ -108,11 +117,12 @@ func (p *readPins) wait(through uint64) {
 				break
 			}
 		}
-		changed := p.changed
-		p.mu.Unlock()
 		if !pending {
+			p.mu.Unlock()
 			return
 		}
+		changed := p.waitChannelLocked()
+		p.mu.Unlock()
 		<-changed
 	}
 }
@@ -142,11 +152,12 @@ func (p *readPins) waitOverlaps(through uint64, writes []allocation) {
 				break
 			}
 		}
-		changed := p.changed
-		p.mu.Unlock()
 		if !pending {
+			p.mu.Unlock()
 			return
 		}
+		changed := p.waitChannelLocked()
+		p.mu.Unlock()
 		<-changed
 	}
 }
@@ -227,6 +238,7 @@ func (v *Volume) pinRead(k Key, offset, length uint64, opts Options, guard *stri
 		v.readPins.release(token)
 		return nil, ErrNotFound
 	}
+	ranges := payloadReadAllocations(object)
 	var layers []*immutablePages
 	if localPatch {
 		// A bounded in-memory patch releases these roots before returning
@@ -237,14 +249,18 @@ func (v *Volume) pinRead(k Key, offset, length uint64, opts Options, guard *stri
 			layers[i] = pageRetain(root)
 		}
 	} else {
-		layers, err = view.pinObjectLayers(object)
+		layers, err = view.pinObjectLayers(ranges)
 	}
 	if err != nil {
 		v.readPins.release(token)
 		return nil, err
 	}
-	shadow := &Volume{dev: view.dev, sb: view.sb, limit: view.limit, pinnedLayers: layers, cache: view.cache, nodes: view.nodes, immutableMetadata: true, canonicalMetadataGeneration: view.canonicalMetadataGeneration}
-	shadow.memoryBudget.Store(view.memoryBudget.Load())
+	// This resolver belongs exclusively to this pin. Detach the short-lived
+	// metadata state and retain only the projected payload layers.
+	shadow := view
+	shadow.pinnedLayers = layers
+	shadow.metadataLease = nil
+	shadow.keyMembership.Store(nil)
 	var metadataCredit *memorybudget.Credit
 	if pool := view.memoryBudget.Load(); pool != nil {
 		var ok bool
@@ -256,7 +272,7 @@ func (v *Volume) pinRead(k Key, offset, length uint64, opts Options, guard *stri
 		}
 	}
 	if err == nil {
-		v.readPins.setRanges(token, shadow.physicalPinRanges(payloadReadAllocations(object)))
+		v.readPins.setRanges(token, shadow.physicalPinRanges(ranges))
 		if !valid.Load() {
 			err = ErrBusy
 		}
@@ -288,8 +304,7 @@ func (v *Volume) pinRead(k Key, offset, length uint64, opts Options, guard *stri
 // they shared its descriptor's publication cut. Project only this object's
 // physical payload ranges, sharing immutable page owners without copying
 // their bytes. Range walks visit those intervals, never the whole volume.
-func (v *Volume) pinObjectLayers(o *object) ([]*immutablePages, error) {
-	ranges := payloadReadAllocations(o)
+func (v *Volume) pinObjectLayers(ranges []allocation) ([]*immutablePages, error) {
 	layers := make([]*immutablePages, len(v.pinnedLayers))
 	for i, source := range v.pinnedLayers {
 		var failure error
@@ -612,6 +627,9 @@ func (v *Volume) invalidatePublishedPins(changed map[indexKey]bool) {
 // Physical pins exclude pages already owned by immutable overlay roots. Those
 // bytes need RAM-page ownership, not a physical overwrite/reuse barrier.
 func (v *Volume) physicalPinRanges(allocations []allocation) []allocation {
+	if len(v.pinnedLayers) == 0 {
+		return allocations
+	}
 	var out []allocation
 	for _, region := range allocations {
 		var covered []allocation
@@ -685,12 +703,15 @@ func payloadReadAllocations(o *object) []allocation {
 	if o == nil {
 		return nil
 	}
-	out := make([]allocation, 0, len(o.Spans)*2)
+	out := make([]allocation, 0, len(o.Spans))
 	for _, span := range o.Spans {
 		if span.Stored != 0 {
 			out = append(out, allocation{span.Location, span.Stored, false})
 		}
 
+	}
+	if len(out) < 2 {
+		return out
 	}
 	return mergeAllocations(out)
 }
