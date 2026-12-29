@@ -224,6 +224,9 @@ int sq_connect(struct stqr_socket **out, const char *host, unsigned port, unsign
         socklen_t slen = sizeof(soerr);
         fd = socket(a->ai_family, SOCK_STREAM | SOCK_CLOEXEC, 0);
         if (fd < 0) { err = -errno; continue; }
+        const int queue_bytes = 4 << 20;
+        (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &queue_bytes, sizeof(queue_bytes));
+        (void)setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &queue_bytes, sizeof(queue_bytes));
         if (fcntl(fd, F_SETFL, O_NONBLOCK) < 0) { err = -errno; close(fd); fd = -1; continue; }
         if (connect(fd, a->ai_addr, a->ai_addrlen) < 0 && errno != EINPROGRESS) { err = -errno; close(fd); fd = -1; continue; }
         pollfd.fd = fd; pollfd.events = POLLOUT; pollfd.revents = 0;

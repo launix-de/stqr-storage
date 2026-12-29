@@ -128,6 +128,7 @@ type Options struct {
 	importReservation      *ImportReservation
 	reservation            *PayloadReservation
 	patch                  *preparedPatch
+	immutableFrame         []byte
 	inputHash              hash.Hash
 
 	Accepted bool // visible without Sync; pressure returns retryable backpressure; only explicit Sync confirms durability

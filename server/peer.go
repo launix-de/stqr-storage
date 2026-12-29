@@ -13,6 +13,7 @@ import (
 
 	"github.com/gorilla/websocket"
 	"github.com/launix-de/stqr-storage/client"
+	"github.com/launix-de/stqr-storage/internal/tcpbuffer"
 )
 
 // nodeHello binds a token-authenticated socket to its claimed identities. The
@@ -133,7 +134,7 @@ func (s *Server) dialPeer(ctx context.Context, address string, expected client.I
 	s.mu.RUnlock()
 	headers := http.Header{"Authorization": []string{"Basic " + base64.StdEncoding.EncodeToString([]byte("node-"+node.String()+":"+token))}}
 	headers.Set(compatibilityHeader, profileHeader(s.protocolVersion()))
-	dialer := websocket.Dialer{Subprotocols: []string{"stqr.v3"}, HandshakeTimeout: 10 * time.Second}
+	dialer := websocket.Dialer{NetDialContext: tcpbuffer.DialContext, Subprotocols: []string{"stqr.v3"}, HandshakeTimeout: 10 * time.Second}
 	lifetime, cancel := context.WithCancel(s.ctx)
 	memory := &wsSession{server: s, ctx: lifetime, done: make(chan struct{}), responses: make(chan []byte, sendQueueCapacity)}
 	baseline, available := memory.reserveControlMemory(16 << 10)

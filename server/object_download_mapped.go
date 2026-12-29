@@ -10,16 +10,13 @@ import (
 
 	"github.com/gorilla/websocket"
 	"github.com/launix-de/stqr-storage/client"
-	"github.com/launix-de/stqr-storage/internal/memorybudget"
-	"github.com/launix-de/stqr-storage/internal/stripelock"
-
 	"github.com/launix-de/stqr-storage/volume"
 )
 
 var errObjectResponseSent = errors.New("object response already sent")
 
-// Native clients cap fragmented WebSocket messages at64 frames. A segment can
-// flush up to two frames plus a buffer boundary;16 segments leave room for
+// Native clients cap fragmented WebSocket messages at 64 frames. A segment can
+// flush up to two frames plus a buffer boundary. 16 segments leave room for
 // headers and final framing. More fragmented views capture that checked snapshot.
 const maxMappedDownloadSegments = 16
 
@@ -37,11 +34,9 @@ type borrowedWriteJob struct {
 // Queue only an operation, never a borrowed slice or an acquired read handle.
 // The writer returns the immutable pin to dispatch when a stream or buffered
 // reply is needed. A clone miss is resolved outside the socket writer.
-// In-place writes cannot change borrowed bytes until the socket accepts them
-// or the unsent suffix has been captured.
-// Kernel output capacity is admitted before storage acquisition. Nonblocking
-// writes capture any unsent suffix and flush it only after releasing storage.
-// Unsupported transports and fragmented views use bounded owned capture.
+// Keep the immutable read pin through the last Write. TCPConn parks the
+// writer on EAGAIN and resumes at the first unsent byte through Go netpoll.
+// There is no storage stripe or volume mutex across this wait.
 func (ws *wsSession) directObjectDownload(ctx context.Context, m client.Message, p principal, op *objectMutation, length uint64, condition *volume.Options, runtime client.ID) (bool, int, *bucketReadPin, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -78,33 +73,6 @@ func (ws *wsSession) writeMappedObject(ctx context.Context, m client.Message, p 
 	if err := ctx.Err(); err != nil {
 		return false, 0, nil, err
 	}
-	// Keep any captured suffix charged through finishBorrow, even if the
-	// peer stops reading after the first bytes of the frame.
-	var credit *memorybudget.Credit
-	defer func() { credit.Release() }()
-	borrow := false
-	if output := ws.socketOutput(); output != nil {
-		var err error
-		borrow, err = output.beginBorrow(ctx)
-		if err != nil {
-			return false, 0, nil, err
-		}
-		if borrow {
-			// Registered before pin.Close so storage guards unwind first.
-			defer func() {
-				if err := output.finishBorrow(ctx); err != nil {
-					if fallback != nil {
-						fallback.Close()
-						fallback = nil
-					}
-					ws.close()
-					if resultErr == nil {
-						resultErr, responseStatus = err, objectStatus(err)
-					}
-				}
-			}()
-		}
-	}
 	b := op.bucket
 	// Match checked copies: local physical records remain authoritative even
 	// when the bucket has clone dependents. Only missing inherited objects
@@ -121,14 +89,12 @@ func (ws *wsSession) writeMappedObject(ctx context.Context, m client.Message, p 
 	if n > inlineObjectDownload {
 		return false, 0, localBucketRead(pin), nil
 	}
-	// Include the bounded partial-send suffix before any
-	// capture/allocation. Under pressure dispatch may select the bounded owned
-	// path instead; the zero-copy optimization is never a reason to fail a GET.
-	credit, ok := ws.reserveMemory(3*n + objectDownloadHeader + (64 << 10))
+	// Budget the pin and possible coalescing for fragmented frames.
+	credit, ok := ws.reserveMemory(n + objectDownloadHeader + (64 << 10))
 	if !ok {
 		return false, 0, localBucketRead(pin), nil
 	}
-
+	defer credit.Release()
 	defer pin.Close()
 	ws.server.ioPriority.users.Add(1)
 	defer ws.server.ioPriority.users.Add(-1)
@@ -159,16 +125,14 @@ func (ws *wsSession) writeMappedObject(ctx context.Context, m client.Message, p 
 		transferred, err = writeMappedFrame(writer, header, view)
 		return err
 	}
-	guard := stripelock.RLock(stripelock.Object(pin.Key().Bucket, pin.Key().Object))
 	if !pin.Valid() {
-		guard.Close()
 		return false, 0, nil, fail(503, "object changed before download; retry")
 	}
 	err = pin.WithReadView(func(view volume.ReadView) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if !borrow || len(view.Segments) > maxMappedDownloadSegments {
+		if len(view.Segments) > maxMappedDownloadSegments {
 			// Keep the captured snapshot. Do not release the handle and
 			// ask dispatch to read it a second time. One owned segment also
 			// stays within the native WebSocket fragmentation bound.
@@ -195,8 +159,8 @@ func (ws *wsSession) writeMappedObject(ctx context.Context, m client.Message, p 
 		}
 		return send(view)
 	})
-	guard.Close() // Waiting output below must not retain an object stripe.
-	pin.Close()   // Release the pin only after its consumer callback returns.
+
+	pin.Close() // Release the pin only after its consumer callback returns.
 	if err == nil && captured != nil {
 		// The captured view is now owned. Network backpressure no longer holds
 		// the volume lock, and concurrent writes cannot alter this response.

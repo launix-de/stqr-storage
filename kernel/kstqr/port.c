@@ -547,6 +547,7 @@ static int sq_connect_direct(struct stqr_socket **out, const char *host, unsigne
 	struct sockaddr_in6 *v6 = (struct sockaddr_in6 *)&address;
 	struct stqr_socket *s;
 	int family, len, err;
+	int queue_bytes = 4 << 20;
 	*out = NULL;
 	if (in4_pton(host, -1, (u8 *)&v4->sin_addr, -1, NULL)) {
 		family = AF_INET;
@@ -574,6 +575,10 @@ static int sq_connect_direct(struct stqr_socket **out, const char *host, unsigne
 	}
 	s->sock->sk->sk_rcvtimeo = msecs_to_jiffies(ms);
 	s->sock->sk->sk_sndtimeo = msecs_to_jiffies(ms);
+	sock_setsockopt(s->sock, SOL_SOCKET, SO_RCVBUF,
+	                KERNEL_SOCKPTR(&queue_bytes), sizeof(queue_bytes));
+	sock_setsockopt(s->sock, SOL_SOCKET, SO_SNDBUF,
+	                KERNEL_SOCKPTR(&queue_bytes), sizeof(queue_bytes));
 	sk_set_memalloc(s->sock->sk);
 	/* Push ACKs and the next small request independently of delayed ACKs. */
 	tcp_sock_set_nodelay(s->sock->sk);

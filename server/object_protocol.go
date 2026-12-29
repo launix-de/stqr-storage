@@ -184,6 +184,7 @@ func (s *Server) parseObjectEnvelope(m client.Message, ws *wsSession, p principa
 	return &objectMutation{message: m, bucket: b, object: oid}, d, nil
 }
 func (s *Server) executeObjects(m client.Message, ws *wsSession, p principal) ([]byte, int, error) {
+	inputKey := messageMemoryKey(m)
 	accepted := m.Opcode == client.ObjectAccepted
 	if accepted {
 		if len(m.Body) < 82 {
@@ -228,6 +229,17 @@ func (s *Server) executeObjects(m client.Message, ws *wsSession, p principal) ([
 			}
 			runtime = patch.Entries[0].Runtime
 		}
+	}
+	// Only buffers allocated and retained by our WebSocket reader can outlive
+	// dispatch. HTTP, synthetic requests and caller-owned slices stay borrowed.
+	var immutableFrame []byte
+	if ws != nil && len(m.Body) >= volume.PageSize && (m.Opcode == 0x102 || m.Opcode == 0x103 || m.Opcode == 0x108) {
+		ws.memory.mu.Lock()
+		frame := ws.memory.input[inputKey]
+		if frame != nil && len(frame.data) == len(m.Body) {
+			immutableFrame = frame.data
+		}
+		ws.memory.mu.Unlock()
 	}
 	switch m.Opcode {
 	case client.BucketObjectList:
@@ -363,6 +375,7 @@ func (s *Server) executeObjects(m client.Message, ws *wsSession, p principal) ([
 		if uint64(len(op.inline)) != op.length {
 			return nil, 0, fail(400, "transfer length mismatch")
 		}
+		op.options = op.options.WithImmutableFrame(immutableFrame)
 		return op.commit(ctx, p, bytes.NewBuffer(op.inline), runtime)
 	case 0x0105:
 		op.length = d.U64()
@@ -374,6 +387,7 @@ func (s *Server) executeObjects(m client.Message, ws *wsSession, p principal) ([
 		op.offset = d.U64()
 		op.options = decodeObjectOptions(d, m.ID)
 		op.options.WholeObject = scope == 1
+		op.options = op.options.WithImmutableFrame(immutableFrame)
 		op.expected = d.Blob()
 		op.inline = d.Blob()
 		op.length = uint64(len(op.inline))

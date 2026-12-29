@@ -114,7 +114,7 @@ func (v *Volume) directPage(off uint64) (bool, error) {
 
 // stagePage records one full page image: written in place when directPage
 // allows it, otherwise retained (bounded) until the checkpoint.
-func (v *Volume) stagePage(p []byte, off uint64) error {
+func (v *Volume) stagePage(p []byte, off uint64, owner *retainedPage) error {
 	direct, err := v.directPage(off)
 	if err != nil {
 		return err
@@ -125,7 +125,7 @@ func (v *Volume) stagePage(p []byte, off uint64) error {
 		}
 		return v.stageStore.put(off, nil, dirtyDirect)
 	}
-	if err = v.stageStore.put(off, p, dirtyFree); err != nil {
+	if err = v.stageStore.putShared(off, p, dirtyFree, owner); err != nil {
 		if errors.Is(err, ErrBusy) {
 			return ErrWritebackPressure
 		}
@@ -143,7 +143,7 @@ func (v *Volume) stageOwnedPage(p []byte, off uint64) error {
 	if off%PageSize != 0 || len(p) != PageSize || off >= v.limit {
 		return ErrCorrupt
 	}
-	return v.stagePage(p, off)
+	return v.stagePage(p, off, nil)
 }
 
 func (v *Volume) stageWrite(b []byte, off uint64) error {
@@ -181,7 +181,7 @@ func (v *Volume) stageWrite(b []byte, off uint64) error {
 			}
 		}
 		copy(p[at:], b[:n])
-		if err = v.stagePage(p, page); err != nil {
+		if err = v.stagePage(p, page, nil); err != nil {
 			return err
 		}
 		off += uint64(n)

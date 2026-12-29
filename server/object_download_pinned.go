@@ -9,7 +9,6 @@ import (
 
 	"github.com/gorilla/websocket"
 	"github.com/launix-de/stqr-storage/client"
-	"github.com/launix-de/stqr-storage/internal/stripelock"
 
 	"github.com/launix-de/stqr-storage/volume"
 )
@@ -48,9 +47,8 @@ func (ws *wsSession) sendPinnedObjectStream(ctx context.Context, opcode uint16, 
 }
 
 func (ws *wsSession) sendPinnedChunk(ctx context.Context, read *bucketReadPin, offset, count uint64, header []byte) error {
-	// This finite reservation bounds exceptional partial-send capture and the
-	// fallback frame. Most raw mmap sends allocate no payload buffer.
-	credit, ok := ws.reserveMemory(3*count + uint64(len(header)) + (64 << 10))
+	// Reserve for a remote payload or fragmented view, independent of socket capacity.
+	credit, ok := ws.reserveMemory(count + uint64(len(header)) + (64 << 10))
 	if !ok {
 		return fail(503, "download memory budget is busy; retry")
 	}
@@ -68,25 +66,13 @@ func (ws *wsSession) sendPinnedChunk(ctx context.Context, read *bucketReadPin, o
 		if err := ctx.Err(); err != nil {
 			return borrowedWriteResult{err: err}
 		}
-		output := ws.socketOutput()
-		borrow := false
-		if output != nil && read.mapped != nil {
-			var err error
-			borrow, err = output.beginBorrow(ctx)
-			if err != nil {
-				return borrowedWriteResult{err: err}
-			}
-			if borrow {
-				defer func() {
-					if err := output.finishBorrow(ctx); err != nil {
-						ws.close()
-						result.err = err
-					}
-				}()
-			}
-		}
 		var captured []byte
 		write := func(view volume.ReadView) error {
+			stop := context.AfterFunc(ctx, ws.close)
+			defer stop()
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			_ = ws.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 			writer, err := ws.conn.NextWriter(websocket.BinaryMessage)
 			if err != nil {
@@ -97,14 +83,11 @@ func (ws *wsSession) sendPinnedChunk(ctx context.Context, read *bucketReadPin, o
 			return err
 		}
 		if read.mapped != nil {
-			key := read.mapped.Key()
-			guard := stripelock.RLock(stripelock.Object(key.Bucket, key.Object))
 			if !read.mapped.Valid() {
-				guard.Close()
 				return borrowedWriteResult{err: fail(503, "object changed during download; retry")}
 			}
 			err := read.mapped.WithRangeView(read.mappedOffset+offset, count, func(view volume.ReadView) error {
-				if !borrow || len(view.Segments) > maxMappedDownloadSegments {
+				if len(view.Segments) > maxMappedDownloadSegments {
 					buffer := bytes.NewBuffer(make([]byte, 0, int(count)))
 					_, err := view.WriteTo(buffer)
 					captured = buffer.Bytes()
@@ -112,7 +95,7 @@ func (ws *wsSession) sendPinnedChunk(ctx context.Context, read *bucketReadPin, o
 				}
 				return write(view)
 			})
-			guard.Close()
+
 			if err != nil {
 				if result.sent {
 					ws.close()

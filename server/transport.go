@@ -15,6 +15,7 @@ import (
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/internal/memorybudget"
 	"github.com/launix-de/stqr-storage/internal/stripelock"
+	"github.com/launix-de/stqr-storage/internal/tcpbuffer"
 	"github.com/launix-de/stqr-storage/volume"
 )
 
@@ -215,10 +216,11 @@ func (s *Server) serveWebSocket(w http.ResponseWriter, r *http.Request, p princi
 		return
 	}
 	defer baseline.Release()
-	conn, e := up.Upgrade(socketOutputResponseWriter{w}, r, responseHeaders)
+	conn, e := up.Upgrade(w, r, responseHeaders)
 	if e != nil {
 		return
 	}
+	tcpbuffer.Configure(conn.UnderlyingConn())
 	s.opMu.Lock()
 	identityMask, authErr := s.connectionIdentityReadMask(r, p)
 	if authErr != nil {

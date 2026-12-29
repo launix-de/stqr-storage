@@ -18,6 +18,7 @@ type allocation struct {
 	meta   bool
 }
 type transaction struct {
+	body         frameRange
 	prepaid      bool
 	prepaidPages map[uint64]bool
 	pageCredits  map[uint64]*memorybudget.Credit
@@ -751,11 +752,15 @@ func (t *transaction) commitReserved(useGuaranteed bool, allowance, guaranteedAl
 	}
 	t.sb.Generation++
 	t.sb.Sequence++
-	header, e := t.sb.MarshalBinary()
-	if e != nil {
-		return e
-	}
 	if t.v.staging != nil {
+		if err := t.sb.validateForWrite(); err != nil {
+			return err
+		}
+		if t.body.data != nil {
+			if err := t.body.stage(t.v); err != nil {
+				return err
+			}
+		}
 		if t.acceptedPages != nil {
 			if err := t.acceptedPages.each(func(off uint64, _ byte, p []byte) error { return t.v.stageOwnedPage(p, off) }); err != nil {
 				return err
@@ -800,6 +805,10 @@ func (t *transaction) commitReserved(useGuaranteed bool, allowance, guaranteedAl
 		t.v.nodes.clear()
 
 		return nil
+	}
+	header, e := t.sb.MarshalBinary()
+	if e != nil {
+		return e
 	}
 	all := make(map[uint64]bool, len(t.pages)+len(t.spilled))
 	for off := range t.pages {

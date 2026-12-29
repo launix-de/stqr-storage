@@ -5,71 +5,66 @@ package server
 
 import (
 	"context"
-	"crypto/tls"
 	"net"
+	"os"
+	"strconv"
+	"strings"
+	"syscall"
 	"testing"
-	"time"
+
+	"github.com/launix-de/stqr-storage/internal/tcpbuffer"
 )
 
-func TestSocketOutputNonblockingTCP(t *testing.T) {
-	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+func TestSocketOutputTCPBuffers(t *testing.T) {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer listener.Close()
-	remote, err := net.Dial("tcp4", listener.Addr().String())
+	defer ln.Close()
+	client, err := tcpbuffer.DialContext(context.Background(), "tcp4", ln.Addr().String())
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer remote.Close()
-	local, err := listener.Accept()
+	defer client.Close()
+	server, err := ln.Accept()
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer local.Close()
-	if newSocketOutputPort(tls.Server(local, &tls.Config{})) != nil {
-		t.Fatal("TLS bypassed")
-	}
-	if newSocketOutputPort(struct{ net.Conn }{local}) != nil {
-		t.Fatal("opaque wrapper bypassed")
-	}
-	p := newSocketOutputPort(local)
-	if p == nil {
-		t.Fatal("TCP nonblocking send unavailable")
-	}
-	// Force a capped send buffer and fill it without allowing the receiver to
-	// drain. Nonblocking sends must stop without borrowing a storage lock.
-	if err := local.(*net.TCPConn).SetWriteBuffer(4096); err != nil {
-		t.Fatal(err)
-	}
-	if err := remote.(*net.TCPConn).SetReadBuffer(4096); err != nil {
-		t.Fatal(err)
-	}
-	data := make([]byte, 1<<20)
-	deadline := time.Now().Add(time.Second)
-	for {
-		n, err := p.tryWrite(data)
+	defer server.Close()
+	tcpbuffer.Configure(server)
+	for _, conn := range []net.Conn{client, server} {
+		raw, err := conn.(*net.TCPConn).SyscallConn()
 		if err != nil {
 			t.Fatal(err)
 		}
-		if n == 0 {
-			break
+		for _, opt := range []int{syscall.SO_RCVBUF, syscall.SO_SNDBUF} {
+			var n int
+			var getErr error
+			if err := raw.Control(func(fd uintptr) { n, getErr = syscall.GetsockoptInt(int(fd), syscall.SOL_SOCKET, opt) }); err != nil {
+				t.Fatal(err)
+			}
+			if getErr != nil {
+				t.Fatal(getErr)
+			}
+			t.Logf("%s option %d = %d bytes", conn.LocalAddr(), opt, n)
+			if n < 2*tcpbuffer.Size {
+				name := "rmem_max"
+				if opt == syscall.SO_SNDBUF {
+					name = "wmem_max"
+				}
+				value, err := os.ReadFile("/proc/sys/net/core/" + name)
+				if err != nil {
+					t.Fatal(err)
+				}
+				limit, err := strconv.Atoi(strings.TrimSpace(string(value)))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if n < 2*min(limit, tcpbuffer.Size) {
+					t.Fatalf("option %d got %d bytes with kernel limit %d", opt, n, limit)
+				}
+				t.Logf("kernel limits %s to %d", name, limit)
+			}
 		}
-		if time.Now().After(deadline) {
-			t.Fatal("socket did not apply backpressure")
-		}
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	c := &socketOutputConn{Conn: local, port: p}
-	if ok, err := c.beginBorrow(ctx); !ok || err != nil {
-		t.Fatal("full socket prevented direct attempt", err)
-	}
-	if n, err := c.Write(data); n != len(data) || err != nil || len(c.pending) == 0 {
-		t.Fatal("missing buffered suffix", n, err, len(c.pending))
-	}
-	cancel()
-	if err := c.finishBorrow(ctx); err != context.Canceled || c.pending != nil || c.borrowed {
-		t.Fatal("cancelled flush retained data", err)
 	}
 }

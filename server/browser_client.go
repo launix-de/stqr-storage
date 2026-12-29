@@ -21,6 +21,7 @@ import (
 
 	"github.com/gorilla/websocket"
 	"github.com/launix-de/stqr-storage/client"
+	"github.com/launix-de/stqr-storage/internal/tcpbuffer"
 )
 
 // BrowserOrigins is deliberately independent of AllowSubnets: the latter
@@ -275,7 +276,7 @@ func (s *Server) serveBucketTunnel(w http.ResponseWriter, r *http.Request, p pri
 	headers.Set(client.BucketHeader, auth.bucketID.String())
 	headers.Set(client.FormatHeader, r.Header.Get(client.FormatHeader))
 	headers.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(name+":"+password)))
-	dialer := websocket.Dialer{Subprotocols: []string{"stqr.v3"}, HandshakeTimeout: 15 * time.Second}
+	dialer := websocket.Dialer{NetDialContext: tcpbuffer.DialContext, Subprotocols: []string{"stqr.v3"}, HandshakeTimeout: 15 * time.Second}
 	upstream, response, err := dialer.DialContext(ctx, u.String(), headers)
 	if err != nil {
 		httpError(w, 503, bucketTunnelDialError(response))
