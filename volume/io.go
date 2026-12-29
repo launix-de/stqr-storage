@@ -14,7 +14,8 @@ import (
 // files are never resized by OpenFile. Creation is exclusive and explicit.
 type FileIO struct {
 	file     *os.File
-	path     string // absolute original name; never follow a replacement inode
+	opened   os.FileInfo // stable identity of the exclusively held descriptor
+	path     string      // absolute original name; never follow a replacement inode
 	mapMu    sync.RWMutex
 	mapping  []byte // demand-paged, read-only; mapping changes require Volume exclusivity
 	size     int64
@@ -262,7 +263,12 @@ func newFileIO(file *os.File, size int64) (*FileIO, error) {
 		file.Close()
 		return nil, err
 	}
-	f := &FileIO{file: file, path: path, size: size}
+	opened, err := file.Stat()
+	if err != nil {
+		file.Close()
+		return nil, err
+	}
+	f := &FileIO{file: file, path: path, size: size, opened: opened}
 	if err := f.remap(size); err != nil {
 		file.Close()
 		return nil, err

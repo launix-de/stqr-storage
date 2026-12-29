@@ -483,11 +483,15 @@ func (t *transaction) remove(root *uint64, key indexKey) (err error) {
 	return nil
 }
 func treeLookup(read func(uint64) (treeNode, error), root uint64, key indexKey) (uint64, error) {
+	n, err := read(root)
+	if err != nil {
+		return 0, err
+	}
+	return lookupFromNode(read, n, key, nil)
+}
+
+func lookupFromNode(read func(uint64) (treeNode, error), n treeNode, key indexKey, rawLeaf func(uint64, indexKey) (uint64, error)) (uint64, error) {
 	for depth := 0; depth < 33; depth++ {
-		n, e := read(root)
-		if e != nil {
-			return 0, e
-		}
 		if len(n.entries) == 0 {
 			return 0, nil
 		}
@@ -498,11 +502,18 @@ func treeLookup(read func(uint64) (treeNode, error), root uint64, key indexKey) 
 			}
 			return 0, nil
 		}
-		child := n.entries[childIndex(n, key)].value
-		if e := checkTreeChild(read, n, child); e != nil {
-			return 0, e
+		off := n.entries[childIndex(n, key)].value
+		if n.level == 1 && rawLeaf != nil {
+			return rawLeaf(off, key)
 		}
-		root = child
+		child, err := read(off)
+		if err != nil {
+			return 0, err
+		}
+		if err = validateTreeChild(n, child); err != nil {
+			return 0, err
+		}
+		n = child
 	}
 	return 0, ErrCorrupt
 }
@@ -534,6 +545,27 @@ func (v *Volume) lookup(key indexKey) (uint64, error) {
 		var id ID
 		copy(id[:], key[1:17])
 		return treeLookup(v.node, v.sb.ReceiptRoot, receiptKey(id))
+	}
+	// Published views identify each canonical or overlay page by its
+	// immutable metadata tag. Uncached readers keep the raw page walk.
+	if key[0] == 0 && v.immutableMetadata {
+		pages := v.nodes.capacity()
+		if pages <= 0 {
+			return v.lookupView(key)
+		}
+		root, err := v.node(v.sb.ObjectRoot)
+		if err != nil {
+			return 0, err
+		}
+		if root.kind != treeObjects {
+			return 0, ErrCorrupt
+		}
+		// If even full leaves cannot fit, keep the branch pages hot
+		// and search the mapped leaf directly without allocating its entries.
+		if v.sb.Objects > uint64(pages)*uint64(root.capacity()) {
+			return lookupFromNode(v.node, root, key, v.lookupObjectLeaf)
+		}
+		return lookupFromNode(v.node, root, key, nil)
 	}
 	return v.lookupView(key)
 }

@@ -109,6 +109,14 @@ func newNodeCache(entries int, budget uint64) *nodeCache {
 	entries = min(entries, int(budget/8192))
 	return &nodeCache{items: map[uint64]*list.Element{}, limit: entries}
 }
+func (c *nodeCache) capacity() int {
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.limit
+}
 func (c *nodeCache) get(off uint64) (treeNode, bool) { return c.getTagged(off, metadataTag{}) }
 func (c *nodeCache) getTagged(off uint64, tag metadataTag) (treeNode, bool) {
 	c.mu.Lock()

@@ -73,6 +73,25 @@ func rawChildValid(parent, child rawTreePage) bool {
 	return parent.level > 0 && child.level == parent.level-1 && child.kind == parent.kind
 }
 
+func (page rawTreePage) find(key indexKey) uint64 {
+	i := page.lower(key, false)
+	if i < page.count && bytes.Equal(page.key(i), key[:page.keyBytes]) {
+		return page.value(i)
+	}
+	return 0
+}
+
+func (v *Volume) lookupObjectLeaf(off uint64, key indexKey) (uint64, error) {
+	page, err := v.rawTreePage(off)
+	if err != nil {
+		return 0, err
+	}
+	if page.level != 0 || page.kind != treeObjects {
+		return 0, ErrCorrupt
+	}
+	return page.find(key), nil
+}
+
 func (v *Volume) lookupView(key indexKey) (uint64, error) {
 	page, err := v.rawTreePage(v.sb.ObjectRoot)
 	if err != nil {
@@ -86,11 +105,7 @@ func (v *Volume) lookupView(key indexKey) (uint64, error) {
 			return 0, nil
 		}
 		if page.level == 0 {
-			i := page.lower(key, false)
-			if i < page.count && bytes.Equal(page.key(i), key[:page.keyBytes]) {
-				return page.value(i), nil
-			}
-			return 0, nil
+			return page.find(key), nil
 		}
 		i := max(0, page.lower(key, true)-1)
 		child, err := v.rawTreePage(page.value(i))
