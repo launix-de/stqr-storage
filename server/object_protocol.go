@@ -257,16 +257,25 @@ func (s *Server) executeObjects(m client.Message, ws *wsSession, p principal) ([
 		if d.Done() != nil {
 			return nil, 0, fail(400, "invalid GET body")
 		}
+		var read *bucketReadPin
 		if ws != nil && ws.borrowedWrites != nil && (m.Kind == client.Request || ws.connectionFenceCap.Load()) {
-			sent, status, err := ws.directObjectDownload(ctx, m, p, op, length, condition, runtime)
+			var sent bool
+			var status int
+			sent, status, read, err = ws.directObjectDownload(ctx, m, p, op, length, condition, runtime)
 			if sent {
 				return nil, status, errObjectResponseSent
 			}
 			if err != nil {
 				return nil, 0, err
 			}
+			if read == nil {
+				// A local miss was already established under admission. Resolve
+				// the clone graph outside the sole socket writer.
+				read, err = op.bucket.pinInheritedRead(ctx, op.object, op.offset, length, condition)
+			}
+		} else {
+			read, err = op.bucket.pinRead(withMembershipRead(ctx), p, op.object, op.offset, length, condition)
 		}
-		read, err := op.bucket.pinRead(withMembershipRead(ctx), p, op.object, op.offset, length, condition)
 		if err != nil {
 			return nil, 0, err
 		}

@@ -110,22 +110,27 @@ func (s *Server) cowCaptureLocal(ctx context.Context, bucket volume.ID, object v
 				defer release()
 			}
 			description := b.storageDescription()
-			proof := b.membershipProof(description, key, volume.ID{})
-			proof.bind(admission)
-			proof.trackNegativeReads(ctx)
 			var info volume.Info
-			var found bool
-			var e error
-			v, info, found, e = b.selectVolumeProofTry(description, key, volume.ID{}, false, proof)
-			// A negative lookup is authoritative only at the current owner.
-			if err := s.checkObjectBinding(ctx, bucket, object, replicaRead...); err != nil {
-				return err
-			}
-			if errors.Is(e, volume.ErrNotFound) || !found && e == nil {
-				return volume.ErrNotFound
-			}
-			if e != nil {
-				return e
+			if !metadata && len(replicaRead) > 0 && replicaRead[0] {
+				v, pin, info, e = b.pinAdmittedRead(ctx, admission, description, 0, math.MaxUint64, nil)
+				if !info.Deleted || !errors.Is(e, volume.ErrNotFound) {
+					return e
+				}
+			} else {
+				proof := b.membershipProof(description, key, volume.ID{})
+				proof.bind(admission)
+				proof.negativeRead = negativeReadTracker(ctx)
+				var found bool
+				v, info, found, e = b.selectVolumeProofTry(description, key, volume.ID{}, false, proof)
+				if err := s.checkObjectBinding(ctx, bucket, object, replicaRead...); err != nil {
+					return err
+				}
+				if e != nil {
+					return e
+				}
+				if !found {
+					return volume.ErrNotFound
+				}
 			}
 			if info.Deleted || metadata {
 				h, acquired, e := v.TryOpenGuarded(false, admission.guard)

@@ -392,6 +392,14 @@ func TestHandleRecordInfoRetainsTombstone(t *testing.T) {
 	if err != nil || !tombstone.Deleted || tombstone.Length != 0 {
 		t.Fatal(tombstone, err)
 	}
+	pin, prior, err := v.PinReadRecord(key, 0, 1, Options{}, nil)
+	if pin != nil || !errors.Is(err, ErrNotFound) || prior != tombstone {
+		t.Fatal("pin lost retained deletion", prior, err)
+	}
+	pin, prior, err = v.PinReadRecord(testKey(38), 0, 1, Options{}, nil)
+	if pin != nil || !errors.Is(err, ErrNotFound) || prior.Deleted {
+		t.Fatal("absent key mistaken for a deletion", prior, err)
+	}
 	recreated, err := h.Put(key, []byte("new"), Options{CreateOnly: true})
 	if err != nil || recreated.Deleted || recreated.Length != 3 {
 		t.Fatal("recreation did not replace tombstone", recreated, err)

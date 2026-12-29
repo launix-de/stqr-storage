@@ -167,10 +167,18 @@ func (v *Volume) PinRead(k Key, offset, length uint64, guard *stripelock.Guard) 
 }
 
 func (v *Volume) PinReadChecked(k Key, offset, length uint64, opts Options, guard *stripelock.Guard) (*PinnedRead, error) {
-	return v.pinRead(k, offset, length, opts, guard, false)
+	return v.pinRead(k, offset, length, opts, guard, false, nil)
 }
 
-func (v *Volume) pinRead(k Key, offset, length uint64, opts Options, guard *stripelock.Guard, localPatch bool) (*PinnedRead, error) {
+// PinReadRecord also reports a retained deletion on ErrNotFound. A clone
+// must distinguish that from an absent key without a second index lookup.
+func (v *Volume) PinReadRecord(k Key, offset, length uint64, opts Options, guard *stripelock.Guard) (*PinnedRead, Info, error) {
+	var info Info
+	pin, err := v.pinRead(k, offset, length, opts, guard, false, &info)
+	return pin, info, err
+}
+
+func (v *Volume) pinRead(k Key, offset, length uint64, opts Options, guard *stripelock.Guard, localPatch bool, record *Info) (*PinnedRead, error) {
 	index := stripelock.Object(k.Bucket, k.Object)
 	if guard != nil && !guard.Covers(index, false) {
 		return nil, ErrPrecondition
@@ -222,6 +230,9 @@ func (v *Volume) pinRead(k Key, offset, length uint64, opts Options, guard *stri
 	if err != nil {
 		v.readPins.release(token)
 		return nil, err
+	}
+	if record != nil {
+		*record = object.Info
 	}
 	if object.Info.Deleted {
 		v.readPins.release(token)

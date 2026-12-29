@@ -40,15 +40,22 @@ func (s *Server) routingPatch(bucket volume.ID, id volume.ObjectID) (client.MapP
 }
 
 func (s *Server) checkObjectOwner(bucket volume.ID, id volume.ObjectID, replicaRead ...bool) error {
+	_, err := s.objectOwnerVolume(bucket, id, replicaRead...)
+	return err
+}
+
+// Return the store from the same effective placement that passed owner checks.
+// An unbound or recovery-only location still requires cohort validation.
+func (s *Server) objectOwnerVolume(bucket volume.ID, id volume.ObjectID, replicaRead ...bool) (*volume.Volume, error) {
 	if s.controller == nil {
-		return nil
+		return nil, nil
 	}
 	if s.storageWarming.Load() && s.scopes != nil {
 		// The system head may precede a durable source fence. A warmup read
 		// cannot treat the old head's location as independent authority.
 		release, err := s.scopes.guardSnapshot(bucket, id)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		release()
 	}
@@ -57,12 +64,12 @@ func (s *Server) checkObjectOwner(bucket volume.ID, id volume.ObjectID, replicaR
 		var err error
 		incoming, err = s.scopes.tryIncoming(bucket, id)
 		if err != nil {
-			return err
+			return nil, err
 		}
 	}
 	patch, ok := s.objectPatch(bucket, id)
 	if !ok {
-		return fail(503, "committed placement is not available")
+		return nil, fail(503, "committed placement is not available")
 	}
 	node := s.control.ledger.node
 	if incoming {
@@ -70,25 +77,29 @@ func (s *Server) checkObjectOwner(bucket volume.ID, id volume.ObjectID, replicaR
 		// Never read the staging copy, even on a replica-capable request.
 		for _, loc := range patch.Entries[0].Locations {
 			if loc.Role == 0 && loc.Node != node && loc.Node != (client.ID{}) && patch.Entries[0].State != 4 {
-				return &objectRedirect{patch: patch, temporary: true}
+				return nil, &objectRedirect{patch: patch, temporary: true}
 			}
 		}
-		return fail(503, "incoming range has no committed remote primary")
+		return nil, fail(503, "incoming range has no committed remote primary")
 	}
 	for _, loc := range patch.Entries[0].Locations {
 		if (loc.Role == 0 || len(replicaRead) > 0 && replicaRead[0] && loc.Role == 1) && loc.Node == node {
 			if s.authorityPending(bucket, id) {
-				return fail(503, "range authority checkpoint is pending")
+				return nil, fail(503, "range authority checkpoint is pending")
 			}
 			if patch.Entries[0].State == 4 {
-				return fail(503, "range is waiting for recovered volumes")
+				return nil, fail(503, "range is waiting for recovered volumes")
 			}
+			var store *volume.Volume
 			if loc.Volume != (client.ID{}) {
 				s.mu.RLock()
-				available := s.volumes[loc.Volume.String()] != nil
+				managed := s.volumes[loc.Volume.String()]
+				if managed != nil && !managed.config.System && !managed.config.RecoveryOnly {
+					store = managed.store
+				}
 				s.mu.RUnlock()
-				if !available {
-					return fail(503, "authoritative volume is unavailable")
+				if managed == nil {
+					return nil, fail(503, "authoritative volume is unavailable")
 				}
 			}
 			if loc.Volume == (client.ID{}) {
@@ -100,7 +111,7 @@ func (s *Server) checkObjectOwner(bucket volume.ID, id volume.ObjectID, replicaR
 							available := s.volumes[id.String()] != nil
 							s.mu.RUnlock()
 							if !available {
-								return fail(503, "recovered volume cohort is incomplete")
+								return nil, fail(503, "recovered volume cohort is incomplete")
 							}
 						}
 					}
@@ -109,17 +120,20 @@ func (s *Server) checkObjectOwner(bucket volume.ID, id volume.ObjectID, replicaR
 			if patch.Entries[0].Runtime != (client.ID{}) {
 				available, err := s.scopes.tryRAMAvailable(bucket, id, patch.Entries[0])
 				if err != nil {
-					return err
+					return nil, err
 				}
 				if !available {
-					return fail(503, "RAM runtime recovery is not yet committed")
+					return nil, fail(503, "RAM runtime recovery is not yet committed")
 				}
 			}
-			return nil
+			if store != nil && !volume.Class(loc.Class).Allows(store.Identity().Class) {
+				return nil, fail(503, "authoritative volume does not satisfy placement class")
+			}
+			return store, nil
 		}
 	}
 	_, moving := s.nextPrimary(patch, client.ObjectID(id))
-	return &objectRedirect{patch: patch, temporary: moving || s.keyOwner(bucket, id) != nil}
+	return nil, &objectRedirect{patch: patch, temporary: moving || s.keyOwner(bucket, id) != nil}
 }
 
 func (r *objectRedirect) response() []byte {
