@@ -270,6 +270,9 @@ func TestOwnedStageImmutableFrame(t *testing.T) {
 	start := o.Spans[0].Location + o.Spans[0].Skip + 37
 	frame := bytes.Repeat([]byte{'b'}, 97+5*PageSize)
 	data := frame[97:]
+	for i := range data {
+		data[i] = byte(i % 251)
+	}
 	oversized := make([]byte, len(frame), 17<<20)
 	if _, err = testPutRange(v, key, 37, oversized[97:], Options{Accepted: true}.WithImmutableFrame(oversized)); !errors.Is(err, ErrWritebackPressure) {
 		t.Fatalf("unbudgeted frame accepted: %v", err)
@@ -288,8 +291,39 @@ func TestOwnedStageImmutableFrame(t *testing.T) {
 	off := (start + PageSize - 1) / PageSize * PageSize
 	first := pageLookupNode(v.deferred.store.root, off)
 	second := pageLookupNode(v.deferred.store.root, off+PageSize)
-	if first == nil || second == nil || len(first.page) != PageSize || &first.page[0] != &data[off-start] || first.owner == nil || first.owner != second.owner {
+	if first == nil || second == nil || first != second || len(first.page) < 2*PageSize || &first.page[0] != &data[off-start] || first.owner == nil || first.owner != second.owner {
 		t.Fatal("interior pages did not share the immutable frame")
+	}
+	// A byte edit in the middle must preserve both surviving extents and
+	// the old pin without retaining any new copy of the complete payload.
+	pin, err := v.PinRead(key, 0, uint64(len(want)), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pin.Close()
+	if err = pin.WithRangeView(off-start+37, 3*PageSize, func(view ReadView) error {
+		if len(view.Segments) != 1 || !bytes.Equal(view.Segments[0].Data, data[off-start:off-start+3*PageSize]) {
+			t.Fatal("contiguous pin was fragmented")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	at := off - start + 37 + PageSize + 17
+	if _, err = testPutRange(v, key, at, []byte("split"), Options{Accepted: true}); err != nil {
+		t.Fatal(err)
+	}
+	got := make([]byte, len(want))
+	if _, err = pin.ReadAt(got, 0); err != nil || !bytes.Equal(got, want) {
+		t.Fatal("old pin changed", err)
+	}
+	pin.Close()
+	copy(want[at:], "split")
+	mustGet(t, v, key, want)
+	left := pageLookupNode(v.deferred.store.root, off)
+	right := pageLookupNode(v.deferred.store.root, off+2*PageSize)
+	if left == nil || right == nil || left == right || left.owner != first.owner || right.owner != first.owner {
+		t.Fatal("split lost the retained neighbours")
 	}
 	if err = v.Sync(); err != nil {
 		t.Fatal(err)
@@ -302,4 +336,67 @@ func TestOwnedStageImmutableFrame(t *testing.T) {
 	copy(want[37:], other)
 	clear(other)
 	mustGet(t, v, key, want)
+}
+
+func BenchmarkImmutableRange(b *testing.B) {
+	dev, err := NewMemory(32 << 20)
+	if err != nil {
+		b.Fatal(err)
+	}
+	v, err := Format(dev, FormatOptions{Class: SSD})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer v.Close()
+	if err = v.SetMemoryBudget(memorybudget.New(64 << 20)); err != nil {
+		b.Fatal(err)
+	}
+	key := testKey(71)
+	frame := bytes.Repeat([]byte{'a'}, (1<<20)+97)
+	data := frame[97:]
+	if _, err = testPut(v, key, data, Options{}); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.SetBytes(int64(len(data)))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err = testPutRange(v, key, 0, data, Options{Accepted: true}.WithImmutableFrame(frame)); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// A newer range may straddle both ends of several older ranges while an
+// outstanding reader holds the original root. Compare against flat bytes.
+func TestImmutableOverlappingRanges(t *testing.T) {
+	const pages = 17
+	var root *immutablePages
+	defer func() { pageRelease(root) }()
+	want := make([]byte, pages*PageSize)
+	check := func(root *immutablePages, expected []byte) {
+		t.Helper()
+		for i := 0; i < len(expected); i += PageSize {
+			page, flag := pageLookup(root, uint64(i))
+			if expected[i] == 0 && flag == 0 {
+				continue
+			}
+			if flag != dirtyProtected || !bytes.Equal(page, expected[i:i+PageSize]) {
+				t.Fatalf("page %d mismatch", i/PageSize)
+			}
+		}
+	}
+	for k := 1; k <= 64; k++ {
+		start := k * 7 % pages
+		n := 1 + k*11%(pages-start)
+		old := pageRetain(root)
+		payload := bytes.Repeat([]byte{byte(k)}, n*PageSize)
+		if err := editExtent(&root, uint64(start*PageSize), payload, dirtyProtected, &retainedPage{}, nil); err != nil {
+			t.Fatal(err)
+		}
+		check(old, want)
+		pageRelease(old)
+		copy(want[start*PageSize:], payload)
+		check(root, want)
+	}
 }

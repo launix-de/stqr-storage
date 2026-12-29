@@ -84,7 +84,6 @@ type Volume struct {
 	keyMembershipBuild         sync.Mutex
 	deferred                   *deferredGroup
 	fence                      *writeFence
-	staging                    map[uint64][]byte
 	stageStore                 *dirtyStore
 	durableGeneration          uint64
 	restoredWriteback          WritebackFact
@@ -420,7 +419,7 @@ func (v *Volume) check(write bool) error {
 	return v.backingError()
 }
 func (v *Volume) write(b []byte, off uint64) error {
-	if v.staging != nil {
+	if v.stageStore != nil {
 		return v.stageWrite(b, off)
 	}
 	// Allocation must never implicitly drop the metadata lock to flush a
@@ -538,7 +537,7 @@ func (v *Volume) CloseWithWritebackToken(token ID) (WritebackFact, error) {
 	}
 	v.state = Detached
 	e := v.dev.Close()
-	v.deferred, v.staging = nil, nil
+	v.deferred, v.stageStore = nil, nil
 	if v.onClose != nil {
 		v.onClose()
 	}

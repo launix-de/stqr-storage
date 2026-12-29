@@ -115,11 +115,12 @@ func (v *Volume) runFence(f *writeFence, ioView *Volume, run func() error) (err 
 	pinCut := v.readPins.cut()
 	var physicalWrites []allocation
 	if f.group != nil {
-		for off, flag := range f.group.store.flags {
-			if flag != dirtyDirect {
-				physicalWrites = append(physicalWrites, allocation{off, PageSize, false})
+		walkExtents(f.group.store.root, 0, ^uint64(0), func(ext *immutablePages) error {
+			if ext.page != nil {
+				physicalWrites = append(physicalWrites, allocation{ext.off, uint64(len(ext.page)), false})
 			}
-		}
+			return nil
+		})
 	} else if f.image != nil {
 		for off := range f.image.pages {
 			physicalWrites = append(physicalWrites, allocation{off, PageSize, false})
@@ -267,7 +268,7 @@ func (v *Volume) prepareFenceRoot(f *writeFence) error {
 	install := func(off uint64, page []byte) error {
 		var owner *retainedPage
 		if f.image.acceptedPages != nil {
-			if node := pageLookupNode(f.image.acceptedPages.root, off); node != nil && len(node.page) > 0 && &node.page[0] == &page[0] {
+			if node := pageLookupNode(f.image.acceptedPages.root, off); node != nil && len(node.page) > 0 && &node.slice(off)[0] == &page[0] {
 				owner = node.owner
 			}
 		}

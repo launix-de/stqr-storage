@@ -20,7 +20,6 @@ const deferredJournalBytes = 8 * PageSize // start small; grow for protected red
 
 type deferredGroup struct {
 	journal        allocation
-	pages          map[uint64][]byte
 	pageLimit      int
 	store          *dirtyStore
 	protectedPages uint64
@@ -71,15 +70,13 @@ func (v *Volume) beginDeferred() error {
 	}
 	limit := v.retainedPagesLocked()
 	store := v.newDirtyStore(limit, v.sb.Identity.Class == RAM || v.sb.Identity.Class == RAMCache)
-	v.deferred = &deferredGroup{journal: allocation{off, size, false}, pageLimit: limit, pages: store.pages, store: store, baseFreeRoot: v.sb.FreeRoot, baseNodes: newNodeCache(128, 1<<20)}
+	v.deferred = &deferredGroup{journal: allocation{off, size, false}, pageLimit: limit, store: store, baseFreeRoot: v.sb.FreeRoot, baseNodes: newNodeCache(128, 1<<20)}
 	return nil
 }
 func (v *Volume) beginStaging() {
 	v.stageStore = v.newDirtyStore(v.retainedPagesLocked(), v.sb.Identity.Class == RAM || v.sb.Identity.Class == RAMCache)
-	v.staging = v.stageStore.pages
 }
 func (v *Volume) endStaging() {
-	v.staging = nil
 	if v.stageStore != nil {
 		v.stageStore.close()
 		v.stageStore = nil
@@ -303,7 +300,7 @@ func (v *Volume) flushDeferred() (err error) {
 	if v.deferred == nil {
 		return nil
 	}
-	if v.preparing || v.staging != nil || v.overlay != nil {
+	if v.preparing || v.stageStore != nil || v.overlay != nil {
 		return ErrBusy
 	}
 	if v.prepareCond == nil {
@@ -362,7 +359,7 @@ func (v *Volume) flushDeferredIO() error {
 	if g == nil {
 		return nil
 	}
-	if v.staging != nil {
+	if v.stageStore != nil {
 		return ErrBusy
 	}
 	if v.sb.Generation == v.durableGeneration {

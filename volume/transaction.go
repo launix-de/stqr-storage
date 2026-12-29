@@ -501,7 +501,7 @@ func (v *Volume) readPage(off uint64) ([]byte, error) {
 			}
 		}
 		e = readFullAt(v.dev, b[:min(uint64(PageSize), v.limit-off)], off)
-	} else if v.deferred != nil || v.staging != nil || v.fence != nil {
+	} else if v.deferred != nil || v.stageStore != nil || v.fence != nil {
 		e = v.readVisibleBytes(b[:min(uint64(PageSize), v.limit-off)], off)
 	} else {
 		e = readFullAt(v.dev, b[:min(uint64(PageSize), v.limit-off)], off)
@@ -656,7 +656,7 @@ func (t *transaction) commitReserved(useGuaranteed bool, allowance, guaranteedAl
 	if stateErr != nil {
 		return stateErr
 	}
-	if t.v.staging == nil && (t.v.deferred != nil || t.v.checkpointing) {
+	if t.v.stageStore == nil && (t.v.deferred != nil || t.v.checkpointing) {
 		return ErrBusy
 	}
 	if e := t.finalize(); e != nil {
@@ -752,7 +752,7 @@ func (t *transaction) commitReserved(useGuaranteed bool, allowance, guaranteedAl
 	}
 	t.sb.Generation++
 	t.sb.Sequence++
-	if t.v.staging != nil {
+	if t.v.stageStore != nil {
 		if err := t.sb.validateForWrite(); err != nil {
 			return err
 		}

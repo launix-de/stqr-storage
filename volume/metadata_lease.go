@@ -46,7 +46,7 @@ func metadataResolver(base *Volume, scope *metadataLease) *Volume {
 	return initResolver(new(Volume), base, scope)
 }
 func initResolver(view, base *Volume, scope *metadataLease) *Volume {
-	*view = Volume{dev: base.dev, sb: base.sb, limit: base.limit, cache: base.cache, nodes: base.nodes, state: base.state, closed: base.closed, closing: base.closing, failed: base.failed, mappingMaintenance: base.mappingMaintenance, pinnedLayers: base.pinnedLayers, immutableMetadata: base.immutableMetadata, canonicalMetadataGeneration: base.canonicalMetadataGeneration, metadataLease: scope, overlay: base.overlay, deferred: base.deferred, staging: base.staging, stageStore: base.stageStore, fence: base.fence, checkpointing: base.checkpointing}
+	*view = Volume{dev: base.dev, sb: base.sb, limit: base.limit, cache: base.cache, nodes: base.nodes, state: base.state, closed: base.closed, closing: base.closing, failed: base.failed, mappingMaintenance: base.mappingMaintenance, pinnedLayers: base.pinnedLayers, immutableMetadata: base.immutableMetadata, canonicalMetadataGeneration: base.canonicalMetadataGeneration, metadataLease: scope, overlay: base.overlay, deferred: base.deferred, stageStore: base.stageStore, fence: base.fence, checkpointing: base.checkpointing}
 	view.memoryBudget.Store(base.memoryBudget.Load())
 	view.keyMembership.Store(base.keyMembership.Load())
 	return view

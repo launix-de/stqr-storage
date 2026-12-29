@@ -334,19 +334,14 @@ func (v *Volume) pinObjectLayers(ranges []allocation) ([]*immutablePages, error)
 			}
 			start := region.off / PageSize * PageSize
 			end := (region.off + region.n + PageSize - 1) / PageSize * PageSize
-			pageWalkRange(source, start, end, func(off uint64, data []byte) {
-				if failure != nil || pageLookupNode(layers[i], off) != nil {
-					return
+			failure = walkExtents(source, start, end, func(node *immutablePages) error {
+				off := max(start, node.off)
+				var data []byte
+				if node.page != nil {
+					limit := min(end, node.end()) - node.off
+					data = node.page[off-node.off : limit : limit]
 				}
-				node := pageLookupNode(source, off)
-				if data == nil && node.flag != dirtyDirect {
-					return
-				}
-				flag := dirtyProtected
-				if node.flag == dirtyDirect {
-					flag = dirtyDirect
-				}
-				failure = updateWorkingPage(&layers[i], off, data, flag, node.owner, v.memoryBudget.Load())
+				return editExtent(&layers[i], off, data, node.flag, node.owner, v.memoryBudget.Load())
 			})
 		}
 		if failure != nil {
@@ -656,14 +651,15 @@ func (v *Volume) physicalPinRanges(allocations []allocation) []allocation {
 		var covered []allocation
 		end := region.off + region.n
 		for _, root := range v.pinnedLayers {
-			pageWalkRange(root, region.off/PageSize*PageSize, end, func(off uint64, data []byte) {
-				if data != nil {
-					start := max(region.off, off)
-					stop := min(end, off+PageSize)
+			walkExtents(root, region.off, end, func(p *immutablePages) error {
+				if p.page != nil {
+					start := max(region.off, p.off)
+					stop := min(end, p.end())
 					if start < stop {
 						covered = append(covered, allocation{start, stop - start, false})
 					}
 				}
+				return nil
 			})
 		}
 		covered = mergeAllocations(covered)

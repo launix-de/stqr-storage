@@ -37,6 +37,28 @@ func (b frameRange) stage(v *Volume) error {
 	// or read pin releases it, even after a partial overwrite.
 	owner.retain()
 	defer owner.release()
+	// One predecessor proves whether the complete range is protected by
+	// the old checkpoint. Only mixed or baseline-free ranges need individual
+	// direct-write eligibility checks.
+	g := v.deferred
+	last := b.off + uint64(len(b.data)) - 1
+	free, found, err := treeNeighbor(func(off uint64) (treeNode, error) { return g.baselineNode(v, off) }, g.baseFreeRoot, spaceKey(last), false)
+	if err != nil {
+		return err
+	}
+	if !found || keyOffset(free.key)+free.value <= b.off {
+		s := v.stageStore
+		n := len(b.data) / PageSize
+		if n > s.limit-s.held {
+			return ErrWritebackPressure
+		}
+		if err := editExtent(&s.root, b.off, b.data, dirtyProtected, owner, s.pool); err != nil {
+			return err
+		}
+		s.held += n
+		s.count += uint64(n)
+		return nil
+	}
 	for len(b.data) > 0 {
 		if err := v.stagePage(b.data[:PageSize:PageSize], b.off, owner); err != nil {
 			return err
