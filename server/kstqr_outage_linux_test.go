@@ -65,6 +65,8 @@ func (l kernelOutageListener) Accept() (net.Conn, error) {
 
 type kernelOutageConnection struct {
 	discardContinuation bool
+	frameTail           uint64
+	discardTail         bool
 	net.Conn
 	fixture *kernelOutageFixture
 }
@@ -76,21 +78,43 @@ func (c *kernelOutageConnection) Close() error {
 	return c.Conn.Close()
 }
 func (c *kernelOutageConnection) Write(p []byte) (int, error) {
-	// A cold GET can span multiple WebSocket frames. The first frame
-	// contains the STQR envelope. If replaced, consume only its continuation
-	// frames up to FIN, leaving interleaved control frames alone.
-	if c.discardContinuation && len(p) >= 2 && p[0]&0x0f == 0 {
-		c.discardContinuation = p[0]&0x80 == 0
-		return len(p), nil
-	}
-	// Drop a successful CAS response only after the real server committed it.
-	if len(p) >= 2 && p[0]&0x7f == 0x02 && p[1]&0x80 == 0 {
-		offset, length := 2, int(p[1]&127)
-		if length == 126 && len(p) >= 4 {
-			length = int(binary.BigEndian.Uint16(p[2:4]))
-			offset = 4
+	// Gorilla can write a single frame as envelope and mapped payload in
+	// separate calls. Raw payload bytes are never WebSocket headers.
+	if c.frameTail != 0 {
+		if uint64(len(p)) > c.frameTail {
+			return 0, errors.New("outage fixture: unexpected frame overlap")
 		}
-		if length < 126 && len(p) == offset+length || offset == 4 && len(p) == offset+length {
+		c.frameTail -= uint64(len(p))
+		if c.discardTail {
+			return len(p), nil
+		}
+		return c.Conn.Write(p)
+	}
+	if len(p) >= 2 && (p[0]&0x7f == 2 || p[0]&0x7f == 0) && p[1]&0x80 == 0 {
+		offset, length := 2, uint64(p[1])
+		switch length {
+		case 126:
+			if len(p) < 4 {
+				return 0, io.ErrUnexpectedEOF
+			}
+			offset, length = 4, uint64(binary.BigEndian.Uint16(p[2:4]))
+		case 127:
+			if len(p) < 10 {
+				return 0, io.ErrUnexpectedEOF
+			}
+			offset, length = 10, binary.BigEndian.Uint64(p[2:10])
+		}
+		if uint64(len(p)-offset) > length {
+			return 0, errors.New("outage fixture: unexpected combined frames")
+		}
+		c.frameTail = length - uint64(len(p)-offset)
+		c.discardTail = c.discardContinuation
+		if p[0]&0x7f == 0 {
+			if c.discardContinuation {
+				c.discardContinuation = p[0]&0x80 == 0
+				return len(p), nil
+			}
+		} else {
 			m, e := client.DecodeMessage(p[offset:])
 			// Preserve one live connection across a completed transient
 			// rejection. DELETE may have completed before its reply is hidden;
@@ -118,6 +142,7 @@ func (c *kernelOutageConnection) Write(p []byte) (int, error) {
 					return 0, e
 				}
 				c.discardContinuation = p[0]&0x80 == 0
+				c.discardTail = true
 				c.fixture.busyReplies.Add(1)
 				return len(p), nil
 			}
