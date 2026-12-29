@@ -806,7 +806,7 @@ func (v *Volume) mutateCoreBody(op uint8, k Key, offset, length uint64, src io.R
 		o.ListTail = 0
 		o.dirtyFrom = -1
 		releaseUnsharedData(t, old, o)
-	} else if replace && reusableReplacement(old, length) && v.staging == nil {
+	} else if replace && reusableReplacement(old, length) && v.stageStore == nil {
 		if e = t.writeRange(o, 0, length, reader); e != nil {
 			return Result{}, e
 		}

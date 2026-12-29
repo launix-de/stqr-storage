@@ -35,7 +35,7 @@ func TestDirectPageMasksOlderOverlayInLiveAndPinnedReads(t *testing.T) {
 		}
 	}
 	check("staging over deferred", &Volume{dev: v.dev, limit: v.limit,
-		staging: newer.pages, stageStore: newer, deferred: &deferredGroup{store: older}})
+		stageStore: newer, deferred: &deferredGroup{store: older}})
 	check("deferred over fence", &Volume{dev: v.dev, limit: v.limit,
 		deferred: &deferredGroup{store: newer}, fence: &writeFence{group: &deferredGroup{store: older}}})
 

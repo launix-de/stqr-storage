@@ -121,7 +121,7 @@ func TestTransactionReadBytesLayerPrecedence(t *testing.T) {
 			defer tx.close()
 			var stores []*dirtyStore
 			defer func() {
-				v.staging = nil
+				v.stageStore = nil
 				v.deferred = nil
 				v.fence = nil
 				for _, s := range stores {
@@ -156,7 +156,7 @@ func TestTransactionReadBytesLayerPrecedence(t *testing.T) {
 			case "accepted-absent":
 				tx.acceptedPages = newDirtyStore(2, true)
 			case "staging":
-				v.staging = map[uint64][]byte{page: data}
+				v.stageStore = store()
 			case "deferred":
 				v.deferred = &deferredGroup{store: store()}
 			case "fence":

@@ -34,31 +34,42 @@ type Superblock struct {
 	MoveFrom, MoveTo, MoveLength, MoveDone, MoveSpan                                                                       uint64
 }
 
-func (s Superblock) MarshalBinary() ([]byte, error) {
+func (s Superblock) validateForWrite() error {
 	version := s.Format
 	if version == 0 {
 		version = FormatVersion
 	}
 	if s.OutcomeBackfill > 2 || version < 8 && (s.OutcomeRoot != 0 || s.OutcomeBackfill != 0) || s.OutcomeRoot != 0 && (s.OutcomeRoot < treeStart || s.OutcomeRoot%PageSize != 0 || s.OutcomeRoot > s.Identity.Size-PageSize || s.OutcomeRoot == s.ObjectRoot || s.OutcomeRoot == s.FreeRoot || s.OutcomeRoot == s.ReceiptRoot) {
-		return nil, ErrCorrupt
+		return ErrCorrupt
 	}
 	if version < 2 || version > FormatVersion || version < 6 && s.ReceiptRoot != 0 || s.ReceiptRoot != 0 && (s.ReceiptRoot < treeStart || s.ReceiptRoot%PageSize != 0 || s.ReceiptRoot > s.Identity.Size-PageSize || s.ReceiptRoot == s.ObjectRoot || s.ReceiptRoot == s.FreeRoot) {
-		return nil, ErrCorrupt
+		return ErrCorrupt
 	}
 	if s.Identity.Size < dataStart || s.ObjectRoot < treeStart || s.FreeRoot < treeStart || s.ObjectRoot%PageSize != 0 || s.FreeRoot%PageSize != 0 || s.ObjectRoot+PageSize > s.Identity.Size || s.FreeRoot+PageSize > s.Identity.Size || !s.Identity.Class.valid() || s.FreeBytes > s.Identity.Size {
-		return nil, ErrCorrupt
+		return ErrCorrupt
 	}
 	if s.Generation == 0 || s.ObjectRoot == s.FreeRoot || s.MetadataBytes > s.Identity.Size-scratchPages*PageSize {
-		return nil, ErrCorrupt
+		return ErrCorrupt
 	}
 	remaining := s.Identity.Size - scratchPages*PageSize - s.MetadataBytes
 	if s.PayloadBytes > remaining || s.FreeBytes != remaining-s.PayloadBytes {
-		return nil, ErrCorrupt
+		return ErrCorrupt
+	}
+
+	if (s.LocalMetadataRoot == 0) != (s.LocalMetadataSize == 0) || s.LocalMetadataRoot != 0 && (s.LocalMetadataRoot < treeStart || s.LocalMetadataRoot%PageSize != 0 || s.LocalMetadataRoot > s.Identity.Size-PageSize || s.LocalMetadataSize > s.Identity.Size) {
+		return ErrCorrupt
+	}
+	return nil
+}
+func (s Superblock) MarshalBinary() ([]byte, error) {
+	version := s.Format
+	if version == 0 {
+		version = FormatVersion
+	}
+	if err := s.validateForWrite(); err != nil {
+		return nil, err
 	}
 	b := make([]byte, PageSize)
-	if (s.LocalMetadataRoot == 0) != (s.LocalMetadataSize == 0) || s.LocalMetadataRoot != 0 && (s.LocalMetadataRoot < treeStart || s.LocalMetadataRoot%PageSize != 0 || s.LocalMetadataRoot > s.Identity.Size-PageSize || s.LocalMetadataSize > s.Identity.Size) {
-		return nil, ErrCorrupt
-	}
 	// Keep the family magic: v2 readers see the newer version and refuse the
 	// entire volume, including when the other redundant superblock is still v2.
 	copy(b, "STQRVOL2")

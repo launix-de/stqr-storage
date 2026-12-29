@@ -110,16 +110,24 @@ func (v *Volume) visibleRegion(off uint64, n int) ([]byte, int, bool, error) {
 	}
 	page, at := off/PageSize*PageSize, int(off%PageSize)
 	if v.pinnedLayers != nil {
-		n = min(n, PageSize-at)
+		// A newer layer may start halfway through an older extent. Cap the
+		// lower-layer read at that exact boundary, even when the first byte
+		// still belongs to the lower layer or to the physical mapping.
 		for _, root := range v.pinnedLayers {
-			if node := pageLookupNode(root, page); node != nil {
-				if node.flag == dirtyDirect {
-					return v.borrowPinnedPhysical(off, n)
-				}
-				if node.page != nil {
-					return node.page[at : at+n : at+n], n, true, nil
-				}
+			node := firstExtent(root, off, off+uint64(n))
+			if node == nil {
+				continue
 			}
+			if node.off > off {
+				n = int(node.off - off)
+				continue
+			}
+			n = min(n, int(node.end()-off))
+			if node.flag == dirtyDirect {
+				break
+			}
+			at := int(off - node.off)
+			return node.page[at : at+n : at+n], n, true, nil
 		}
 		return v.borrowPinnedPhysical(off, n)
 	}
@@ -131,7 +139,7 @@ func (v *Volume) visibleRegion(off uint64, n int) ([]byte, int, bool, error) {
 		size := min(n, PageSize-at)
 		return data[at : at+size : at+size], size, false, nil
 	}
-	if v.staging != nil || v.deferred != nil || v.fence != nil {
+	if v.stageStore != nil || v.deferred != nil || v.fence != nil {
 		n = min(n, PageSize-at)
 		var data []byte
 		if v.stageStore != nil {
@@ -145,8 +153,6 @@ func (v *Volume) visibleRegion(off uint64, n int) ([]byte, int, bool, error) {
 			} else if flag == dirtyDirect {
 				return v.borrowPinnedPhysical(off, n)
 			}
-		} else {
-			data = v.staging[page]
 		}
 		if data == nil && v.deferred != nil {
 			var err error

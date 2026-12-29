@@ -31,8 +31,8 @@ func (p *readPins) overlaps(off, n, through uint64) []allocation {
 func (v *Volume) changedPinnedWrites(cut uint64, root *immutablePages, writes []allocation) ([]allocation, error) {
 	var changed []allocation
 	for _, write := range writes {
-		desired, _ := pageLookup(root, write.off)
-		if desired == nil {
+		ext := pageLookupNode(root, write.off)
+		if ext == nil || ext.page == nil {
 			continue
 		}
 		for _, pinned := range v.readPins.overlaps(write.off, write.n, cut) {
@@ -40,8 +40,8 @@ func (v *Volume) changedPinnedWrites(cut uint64, root *immutablePages, writes []
 			if err := readFullAt(v.dev, old, pinned.off); err != nil {
 				return nil, err
 			}
-			at := pinned.off - write.off
-			if !bytes.Equal(old, desired[at:at+pinned.n]) {
+			at := pinned.off - ext.off
+			if !bytes.Equal(old, ext.page[at:at+pinned.n]) {
 				changed = append(changed, pinned)
 			}
 		}

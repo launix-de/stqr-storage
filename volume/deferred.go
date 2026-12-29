@@ -20,7 +20,6 @@ const deferredJournalBytes = 8 * PageSize // start small; grow for protected red
 
 type deferredGroup struct {
 	journal        allocation
-	pages          map[uint64][]byte
 	pageLimit      int
 	store          *dirtyStore
 	protectedPages uint64
@@ -71,15 +70,13 @@ func (v *Volume) beginDeferred() error {
 	}
 	limit := v.retainedPagesLocked()
 	store := v.newDirtyStore(limit, v.sb.Identity.Class == RAM || v.sb.Identity.Class == RAMCache)
-	v.deferred = &deferredGroup{journal: allocation{off, size, false}, pageLimit: limit, pages: store.pages, store: store, baseFreeRoot: v.sb.FreeRoot, baseNodes: newNodeCache(128, 1<<20)}
+	v.deferred = &deferredGroup{journal: allocation{off, size, false}, pageLimit: limit, store: store, baseFreeRoot: v.sb.FreeRoot, baseNodes: newNodeCache(128, 1<<20)}
 	return nil
 }
 func (v *Volume) beginStaging() {
 	v.stageStore = v.newDirtyStore(v.retainedPagesLocked(), v.sb.Identity.Class == RAM || v.sb.Identity.Class == RAMCache)
-	v.staging = v.stageStore.pages
 }
 func (v *Volume) endStaging() {
-	v.staging = nil
 	if v.stageStore != nil {
 		v.stageStore.close()
 		v.stageStore = nil
@@ -114,7 +111,7 @@ func (v *Volume) directPage(off uint64) (bool, error) {
 
 // stagePage records one full page image: written in place when directPage
 // allows it, otherwise retained (bounded) until the checkpoint.
-func (v *Volume) stagePage(p []byte, off uint64) error {
+func (v *Volume) stagePage(p []byte, off uint64, owner *retainedPage) error {
 	direct, err := v.directPage(off)
 	if err != nil {
 		return err
@@ -125,7 +122,7 @@ func (v *Volume) stagePage(p []byte, off uint64) error {
 		}
 		return v.stageStore.put(off, nil, dirtyDirect)
 	}
-	if err = v.stageStore.put(off, p, dirtyFree); err != nil {
+	if err = v.stageStore.putShared(off, p, dirtyFree, owner); err != nil {
 		if errors.Is(err, ErrBusy) {
 			return ErrWritebackPressure
 		}
@@ -143,7 +140,7 @@ func (v *Volume) stageOwnedPage(p []byte, off uint64) error {
 	if off%PageSize != 0 || len(p) != PageSize || off >= v.limit {
 		return ErrCorrupt
 	}
-	return v.stagePage(p, off)
+	return v.stagePage(p, off, nil)
 }
 
 func (v *Volume) stageWrite(b []byte, off uint64) error {
@@ -181,7 +178,7 @@ func (v *Volume) stageWrite(b []byte, off uint64) error {
 			}
 		}
 		copy(p[at:], b[:n])
-		if err = v.stagePage(p, page); err != nil {
+		if err = v.stagePage(p, page, nil); err != nil {
 			return err
 		}
 		off += uint64(n)
@@ -303,7 +300,7 @@ func (v *Volume) flushDeferred() (err error) {
 	if v.deferred == nil {
 		return nil
 	}
-	if v.preparing || v.staging != nil || v.overlay != nil {
+	if v.preparing || v.stageStore != nil || v.overlay != nil {
 		return ErrBusy
 	}
 	if v.prepareCond == nil {
@@ -362,7 +359,7 @@ func (v *Volume) flushDeferredIO() error {
 	if g == nil {
 		return nil
 	}
-	if v.staging != nil {
+	if v.stageStore != nil {
 		return ErrBusy
 	}
 	if v.sb.Generation == v.durableGeneration {

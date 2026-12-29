@@ -170,7 +170,7 @@ func (v *Volume) warmKeyMembership(ctx context.Context, afterBatch func()) error
 			// Forward through v.dev so its existing I/O/view counters remain live.
 			scan := &Volume{sb: v.sb, limit: v.limit,
 				dev:     &meteredIO{VolumeIO: &accountingContextIO{VolumeIO: v.dev, ctx: ctx}},
-				overlay: v.overlay, deferred: v.deferred, staging: v.staging,
+				overlay: v.overlay, deferred: v.deferred,
 				stageStore: v.stageStore, fence: v.fence, checkpointing: v.checkpointing}
 			return scan.walkIndexView(lower, nil, func(entry indexEntry) error {
 				if err := ctx.Err(); err != nil {

@@ -290,7 +290,6 @@ func (v *Volume) restoreOptionalCandidate(anchor []byte) (err error) {
 		return ErrCorrupt
 	}
 	g := &deferredGroup{journal: allocation{start, arena, false}, pageLimit: deferredPageLimit, store: v.newDirtyStore(v.retainedPagesLocked(), false), protectedPages: protected, baseFreeRoot: v.sb.FreeRoot, baseNodes: newNodeCache(128, 1<<20)}
-	g.pages = g.store.pages
 	complete := false
 	defer func() {
 		if !complete {

@@ -141,7 +141,7 @@ func (v *Volume) ConfigureAccounting(o AccountingOptions) (ready bool, err error
 // deferred-group container must not hide an exact canonical accounting sidecar.
 // Nonempty overlays and changed headers still require their own aggregate cut.
 func (v *Volume) accountingCanonicalCacheEligible() bool {
-	if v.sb.Generation != v.durableGeneration || v.checkpointing || v.fence != nil || v.staging != nil {
+	if v.sb.Generation != v.durableGeneration || v.checkpointing || v.fence != nil || v.stageStore != nil {
 		return false
 	}
 	if v.deferred == nil {

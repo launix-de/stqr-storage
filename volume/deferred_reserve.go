@@ -156,59 +156,14 @@ func (g *deferredGroup) publishStaging(t *transaction, accountingBytes, protecte
 	protected := g.protectedPages
 	count := g.store.count
 	held := g.store.held
-	err := staging.each(func(off uint64, flag byte, page []byte) error {
-		_, retained, err := g.store.get(off)
-		if err != nil {
-			return err
-		}
-		if page != nil && !retained {
-			held++
-		} else if page == nil && retained {
-			held--
-		}
-		prior, err := g.store.flag(off)
-		if err != nil {
-			return err
-		}
-		if prior != 0 {
-			return nil
-		}
-		count++
-		if flag == dirtyDirect {
-			return nil // directPage proved it free in the durable image
-		}
-		free, err := g.baselineFree(t.v, off, PageSize)
-		if err != nil {
-			return err
-		}
-		if !free {
-			protected++
-		}
-		return nil
-	})
-	if err != nil {
+	if err := staging.usable(); err != nil {
 		return err
 	}
-	// Retained pages never spill: reject before modifying the accepted image.
-	if held > g.store.limit {
-		return ErrWritebackPressure
-	}
-	if g.store.ram {
-		if err = g.reserveRedo(t, protected); err != nil {
-			return err
-		}
-	} else if err = g.reserveAcceptedWitness(t, count, protected, accountingBytes, protectedReserve); err != nil {
+	if err := g.store.usable(); err != nil {
 		return err
 	}
-
-	type update struct {
-		off  uint64
-		flag byte
-		page []byte
-	}
-	updates := make([]update, 0, staging.count)
 	nextRoot := pageRetain(g.store.root)
-	var added []uint64
+	var added, direct, clearDirect []uint64
 	committed := false
 	defer func() {
 		if !committed {
@@ -219,30 +174,35 @@ func (g *deferredGroup) publishStaging(t *transaction, accountingBytes, protecte
 			pageRelease(nextRoot)
 		}
 	}()
-	err = staging.each(func(off uint64, staged byte, page []byte) error {
-		flag, err := g.store.flag(off)
+	// Prepare one candidate tree. Until admission succeeds, neither readers
+	// nor checkpoints can observe the candidate or altered direct markers.
+	err := walkExtents(staging.root, 0, ^uint64(0), func(ext *immutablePages) error {
+		off := ext.off
+		if ext.flag == dirtyProtected {
+			// The whole span is baseline-allocated. No direct markers can overlap it.
+			fresh := ext.end() - off
+			walkExtents(g.store.root, off, ext.end(), func(old *immutablePages) error {
+				fresh -= min(old.end(), ext.end()) - max(off, old.off)
+				return nil
+			})
+			n := fresh / PageSize
+			count += n
+			protected += n
+			held += int(n)
+			return editExtent(&nextRoot, off, ext.page, ext.flag, ext.owner, g.store.pool)
+		}
+		prior, err := g.store.flag(off)
 		if err != nil {
 			return err
 		}
-		if staged == dirtyDirect {
-			flag = dirtyDirect
-		} else {
-			if flag == dirtyDirect {
-				flag = dirtyFree
-			}
-			if flag == 0 {
-				free, err := g.baselineFree(t.v, off, PageSize)
-				if err != nil {
-					return err
-				}
-				flag = dirtyProtected
-				if free {
-					flag = dirtyFree
-				}
-			}
+		if prior == 0 {
+			count++
 		}
-		if flag == dirtyDirect {
-			if g.store.pages[off] != nil {
+		if ext.flag == dirtyDirect {
+			if prior == dirtyDirect {
+				return nil
+			}
+			if prior != 0 {
 				return ErrCorrupt
 			}
 			base := off / directSpan
@@ -252,19 +212,40 @@ func (g *deferredGroup) publishStaging(t *transaction, accountingBytes, protecte
 				}
 				added = append(added, base)
 			}
-		} else {
-			var owner *retainedPage
-			if node := pageLookupNode(staging.root, off); node != nil {
-				owner = node.owner
-			}
-			if err := updateWorkingPage(&nextRoot, off, page, flag, owner, g.store.pool); err != nil {
+			direct = append(direct, off)
+			return nil
+		}
+		flag := prior
+		switch prior {
+		case dirtyDirect:
+			clearDirect = append(clearDirect, off)
+			flag = dirtyFree
+			held++
+		case 0:
+			free, err := g.baselineFree(t.v, off, PageSize)
+			if err != nil {
 				return err
 			}
+			flag = dirtyFree
+			if !free {
+				flag = dirtyProtected
+				protected++
+			}
+			held++
 		}
-		updates = append(updates, update{off, flag, page})
-		return nil
+		return editExtent(&nextRoot, off, ext.page, flag, ext.owner, g.store.pool)
 	})
 	if err != nil {
+		return err
+	}
+	if held > g.store.limit {
+		return ErrWritebackPressure
+	}
+	if g.store.ram {
+		if err = g.reserveRedo(t, protected); err != nil {
+			return err
+		}
+	} else if err = g.reserveAcceptedWitness(t, count, protected, accountingBytes, protectedReserve); err != nil {
 		return err
 	}
 	var forgotten []uint64
@@ -272,7 +253,9 @@ func (g *deferredGroup) publishStaging(t *transaction, accountingBytes, protecte
 		for off := (retired.off + PageSize - 1) / PageSize * PageSize; off+PageSize <= retired.off+retired.n; off += PageSize {
 			_, flag := pageLookup(nextRoot, off)
 			if flag == 0 {
-				if prior, _ := g.store.flag(off); prior == dirtyDirect || staging.flags[off] == dirtyDirect {
+				if staged, _ := staging.flag(off); staged == dirtyDirect {
+					forgotten = append(forgotten, off)
+				} else if prior, _ := g.store.flag(off); prior == dirtyDirect {
 					forgotten = append(forgotten, off)
 				}
 				continue
@@ -286,43 +269,26 @@ func (g *deferredGroup) publishStaging(t *transaction, accountingBytes, protecte
 			}
 			pageRelease(nextRoot)
 			nextRoot = root
+			held--
 			forgotten = append(forgotten, off)
 		}
 	}
-	// All allocation/admission failures precede mutation of the accepted maps.
-	for _, u := range updates {
-		prior, _ := g.store.flag(u.off)
-		if prior == 0 {
-			g.store.count++
-		}
-		if w, m := g.store.directWord(u.off); w != nil {
-			if u.flag == dirtyDirect {
-				*w |= m
-				continue
-			}
+	for _, off := range direct {
+		w, m := g.store.directWord(off)
+		*w |= m
+	}
+	for _, off := range clearDirect {
+		if w, m := g.store.directWord(off); w != nil {
 			*w &^= m
 		}
-		if g.store.pages[u.off] == nil && u.page != nil {
-			g.store.held++
-		} else if g.store.pages[u.off] != nil && u.page == nil {
-			g.store.held--
-		}
-		g.store.pages[u.off] = u.page
-		g.store.flags[u.off] = u.flag
 	}
 	for _, off := range forgotten {
-		if g.store.pages[off] != nil {
-			g.store.held--
+		if w, m := g.store.directWord(off); w != nil {
+			*w &^= m
 		}
-		if prior, _ := g.store.flag(off); prior != 0 {
-			if w, m := g.store.directWord(off); w != nil {
-				*w &^= m
-			}
-			g.store.count--
-		}
-		delete(g.store.pages, off)
-		delete(g.store.flags, off)
+		count--
 	}
+	g.store.count, g.store.held = count, held
 	oldRoot := g.store.root
 	g.store.root = nextRoot
 	pageRelease(oldRoot)
