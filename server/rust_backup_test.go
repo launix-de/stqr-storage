@@ -132,6 +132,13 @@ snapshots:
 				t.Fatal(e)
 			}
 		}
+		if name == "plain" {
+			for i := range 1001 {
+				if _, e := c.Put(t.Context(), client.ObjectID{10, byte(i >> 8), byte(i)}, []byte("paged"), client.PutOptions{}); e != nil {
+					t.Fatal(e)
+				}
+			}
+		}
 		c.Close()
 	}
 	run()
@@ -169,6 +176,16 @@ snapshots:
 		}
 		run(append(args, "--create-users")...)
 		c := dial("restored-" + name)
+		if name == "plain" {
+			first, next, err := c.ScanObjectsWithGeneration(t.Context(), nil, 1000)
+			if err != nil || len(first) != 1000 || next == nil || first[0].Generation == 0 {
+				t.Fatal("missing generation page", len(first), err)
+			}
+			last, next, err := c.ScanObjects(t.Context(), next, 1000)
+			if err != nil || len(last) != 5 || next != nil || last[4].Generation != 0 || last[4].ID[0] != 255 {
+				t.Fatal("incomplete second page", len(last), err)
+			}
+		}
 		want := "other"
 		if name == "old" {
 			want = "first"

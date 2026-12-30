@@ -1,0 +1,121 @@
+# STQR pull backups
+
+Run this Rust tool at the backup site. It uses two independent STQR accounts.
+The production cluster never needs a credential for the archive. Build from
+the repository root with Rust 1.89 or later, pkg-config and OpenSSL headers.
+
+```sh
+cargo build --release --locked --manifest-path tools/stqr-backup/Cargo.toml
+install -Dm755 tools/stqr-backup/target/release/stqr-backup ~/.local/bin/stqr-backup
+```
+
+## Source setup
+
+Use an ordinary account with a nonzero prefix quota, in the same placement
+group as the source buckets. Give it READ on the buckets to protect. For
+encrypted buckets select **Nur Chiffretext (Backup)** when adding the grant.
+This sends an explicit empty packed key. Keep at least one usable recovery
+credential separately. A raw grant cannot unlock the data.
+
+Configure the source node in its STQR YAML. Apply priorities to all owners.
+The optional priority classes affect admission of native object operations.
+Lower classes yield for up to 25 ms when a higher class is active.
+Unlisted users get default priority. This is cooperative scheduling.
+
+```yaml
+backup_readers: [reader]
+client_priorities:
+  interactive: realtime
+  applications: default
+  reader: background
+```
+
+The backup reader list permits exporting recipient names, public credentials,
+permissions and wrapped keys for readable buckets. It grants no bucket access.
+Use dedicated accounts per placement group. Temporary private COW clones
+are charged to the source account. Reserve the reader-@pull- prefix for them.
+
+Expose one source node through an externally managed SSH forward. For example
+with a local daemon listening on port 8080 on the SSH host, run
+
+```sh
+ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:18080:127.0.0.1:8080 storage-gateway
+```
+
+The SDK contacts only the configured endpoint. It opens owner WebSockets via
+/api/bucket-tunnel on that endpoint. Cluster-internal traffic still uses the
+cluster network. Use a protected network or authenticated tunnel for each
+plain HTTP endpoint.
+
+## Destination and schedule
+
+Create a dedicated ordinary account with sufficient prefix quota on the
+archive. Keep its credentials and the metadata bucket private. Use a single
+writer and configuration per destination account. The process locks the
+configuration file during each run and restore. This lock is local.
+
+Copy [example.yaml](example.yaml), edit the endpoints and put passwords in
+separate mode 0600 files relative to the YAML. Authentication proofs are
+computed locally. The daemon needs only source and destination credentials.
+
+```sh
+stqr-backup --config backup.yaml
+stqr-backup --config backup.yaml --install
+stqr-backup --list
+```
+
+A plain invocation runs once. Installation writes a user service per canonical
+config path, reloads systemd, enables the unit and restarts it with --daemon.
+Keep the binary and YAML at stable paths. Listing shows the installed backup
+unit files in the current user's systemd directory and their config paths.
+
+Each run inventories readable grants. Regular expressions match the original
+source name. An empty include list matches everything and exclusions win.
+Each matching snapshot group keeps its own history. In the example rootfs
+buckets have a current mirror only. User buckets get a six-hour history
+except for caches. Changing or removing a group leaves any unmanaged copies
+in place. A vanished source bucket never causes deletion of its mirror.
+
+The destination username prefixes the mirrors, for example archive-prod.
+Reserve archive-@metadata and the generated @GROUP-UNIXTIME suffixes.
+STQR's 255-byte name limit applies to generated names too. Source renames
+produce a new mirror. Reusing an old name with a different source ID fails.
+
+## Data flow and recovery
+
+A private source COW clone fixes one bucket boundary. The merge walks
+ordered storage IDs on both sides in pages of 1000 entries. Each worker
+copies a whole native object or deletes a missing key. Memory usage depends
+on parallelism and the sizes of in-flight objects. Matching IDs and lengths
+skip transfer only for generations strictly below the last successful cut.
+The destination sync precedes publication of the checkpoint. Each retained
+COW snapshot records its own grant manifest. A failed transfer leaves the
+working mirror unavailable for restore until a successful full reconciliation.
+Retained snapshots remain usable. This is per-bucket consistency. Coordinate
+applications that require a common cut across multiple buckets.
+
+Use a separate recovery server with an administrative credential. Supply
+the optional recovery section when restoring. Use the original source name
+and optionally the full destination snapshot name. For example
+
+```sh
+stqr-backup --config backup.yaml --restore prod --as recovered
+stqr-backup --config backup.yaml --restore prod --snapshot archive-prod@hourly-1798675200 --as earlier --create-users
+```
+
+Restore creates a new bucket, copies the raw objects, syncs them and applies
+the original grants. Existing account names must have matching public
+credentials. The optional --create-users creates missing recipients as
+disabled ordinary users from saved public credentials. Review and enable
+them explicitly. Keep credentials from the selected backup epoch available.
+An interrupted restore can leave a partially populated new bucket or partial
+grant set. Inspect it before retrying with a fresh name. The mirror, its
+snapshots and the metadata bucket must remain together. These snapshots
+are deletable by the archive operator. They provide no WORM guarantee.
+
+## Tests
+
+```sh
+cargo test --locked --manifest-path tools/stqr-backup/Cargo.toml
+go test -tags rustintegration ./server -run '^TestRust(Protocol|PullBackup)$' -count=1
+```
