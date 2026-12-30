@@ -1,8 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Public object API for an encrypted bucket. The inner Client sees ciphertext.
 import {CIPHER_BLOCK,PLAIN_BLOCK} from './encrypted.mjs';
-import {newID} from './codec.mjs';
+import {newID,hex,range,sha256,UnknownOutcomeError,unhex} from './codec.mjs';
 
+const APPEND_RECEIPTS = 4096;
+function unknownAppend(id,cause){
+  const error=new UnknownOutcomeError(id,cause);
+  error.message=`Encrypted append ${id} requires reconciliation before retry`;
+  return error;
+}
 const MAX_OBJECT = 16 << 20;
 const dataBytes = async value => value instanceof Uint8Array ? value :
   typeof Blob !== 'undefined' && value instanceof Blob ? new Uint8Array(await value.arrayBuffer()) : new Uint8Array(value);
@@ -232,54 +238,77 @@ export class EncryptedClient {
   }
   async putRange(oid,offset,data,o={}) {return this._writeRange(oid,offset,await dataBytes(data),o)}
   async append(oid,value,o={}) {
-    const data=await dataBytes(value),encryptedID=await this._id(oid),publicID=o.requestId??newID();
-    const prior=this.appendAttempts.get(publicID);
-    if(prior){
-      if(prior.oid!==oid||prior.data.length!==data.length||prior.data.some((v,i)=>v!==data[i]))throw Error('Append request ID reused for different data');
-      if(prior.result)return prior.result;
-      try {
-        const info=await this.raw[prior.method](encryptedID,...prior.args,{...prior.options,requestId:prior.rawID});
-        const result={info:this._info(info),startOffset:prior.start};
-        prior.result=result;return result;
-      } catch(error){
-        if(!isConflict(error)){error.requestId=publicID;throw error}
-        this.appendAttempts.delete(publicID);
+    const data=await dataBytes(value), explicit=o.requestId!=null;
+    const id=explicit?hex(unhex(o.requestId,16)):newID();
+    // Ciphertext PUTs have no permanent APPEND receipt. Never evict an ID
+    // and then mistake a retry for an unrelated fresh append.
+    let fingerprint;
+    if(explicit){
+      fingerprint=JSON.stringify([oid,hex(sha256(data)),!!o.absent,!!o.accepted,
+        o.expectedLength==null?null:String(range(o.expectedLength)),
+        o.compare==null?null:[String(range(o.compareOffset??0n)),hex(sha256(await dataBytes(o.compare)))]]);
+      const prior=this.appendAttempts.get(id);
+      if(prior){
+        if(prior.fingerprint && prior.fingerprint!==fingerprint)throw Error('Append request ID reused for different arguments');
+        if(!prior.result)throw unknownAppend(id);
+        const result=await prior.result;
+        return {info:{...result.info},startOffset:result.startOffset};
       }
+      if(this.appendHistoryLost||this.appendAttempts.size>=APPEND_RECEIPTS)
+        throw unknownAppend(id,Error('Encrypted append history exhausted'));
     }
-    if(data.length===0){const rawInfo=await this.raw.stat(encryptedID,o);await this._wireOptions(oid,o,rawInfo);const info=this._info(rawInfo);return {info,startOffset:info.length}}
+    const result=this._append(oid,data,o,id);
+    if(explicit)this.appendAttempts.set(id,{fingerprint,result});
+    try{
+      const answer=await result;
+      if(explicit)this.appendAttempts.set(id,{fingerprint,result:{info:{...answer.info},startOffset:answer.startOffset}});
+      return answer;
+    } catch(error){
+      if(explicit)this.appendAttempts.delete(id);
+      if(error instanceof UnknownOutcomeError){
+        if(this.appendAttempts.size<APPEND_RECEIPTS)this.appendAttempts.set(id,{fingerprint});
+        else this.appendHistoryLost=true; // Other pending reservations might later be released.
+        throw unknownAppend(id,error);
+      }
+      throw error;
+    }
+  }
+  async _append(oid,data,o,id){
+    const encryptedID=await this._id(oid);
     for(let attempt=0;attempt<64;attempt++){
       let rawInfo;
-      try {rawInfo=await this.raw.stat(encryptedID,o)} catch(error){
-        if(!isMissing(error))throw error;
-        const wire=await this._wireOptions(oid,o,undefined);
-        const cipher=await this.codec.encryptObject(oid,data);
-        const state={oid,data:data.slice(),method:'put',args:[cipher],options:{...wire,absent:true},rawID:attempt?newID():publicID,start:0n};
-        this.appendAttempts.set(publicID,state);
-        try {const info=await this.raw.put(encryptedID,cipher,{...state.options,requestId:state.rawID});const result={info:this._info(info),startOffset:0n};state.result=result;return result}
-        catch(writeError){if(isConflict(writeError)){this.appendAttempts.delete(publicID);continue}writeError.requestId=publicID;throw writeError}
-      }
-      if(o.absent)throw Error('Encrypted append requires an absent object');
+      try {rawInfo=await this.raw.stat(encryptedID,o)} catch(error){if(!isMissing(error))throw error}
+      if(rawInfo&&o.absent)throw failedCondition();
       const wire=await this._wireOptions(oid,o,rawInfo);
-      const start=this.codec.plainLength(rawInfo.length);
-      const blockIndex=start/BigInt(PLAIN_BLOCK),old=await this._block(oid,blockIndex,rawInfo,o);
-      const combined=new Uint8Array(old.plain.length+data.length);
-      combined.set(old.plain);combined.set(data,old.plain.length);
-      const frames=[];
-      for(let at=0,part=0;at<combined.length;at+=PLAIN_BLOCK,part++)
-        frames.push(await this.codec.encryptBlock(oid,blockIndex+BigInt(part),combined.subarray(at,at+PLAIN_BLOCK)));
-      const cipher=new Uint8Array(frames.reduce((sum,frame)=>sum+frame.length,0));
-      let at=0;for(const frame of frames){cipher.set(frame,at);at+=frame.length}
-      const condition=await this._mergeCompare(encryptedID,wire,this.codec.cipherOffset(blockIndex),old.cipher,o);
-      const state={oid,data:data.slice(),method:'putRange',args:[this.codec.cipherOffset(blockIndex),cipher],options:{
-        ...wire,expectedLength:rawInfo.length,...condition,
-      },rawID:attempt?newID():publicID,start};
-      this.appendAttempts.set(publicID,state);
-      try {
-        const info=await this.raw.putRange(encryptedID,...state.args,{...state.options,requestId:state.rawID});
-        const result={info:this._info(info),startOffset:start};state.result=result;return result;
-      } catch(error){
-        if(!isConflict(error)){error.requestId=publicID;throw error}
-        this.appendAttempts.delete(publicID);
+      wire.requestId=attempt?newID():id;
+      const start=rawInfo?this.codec.plainLength(rawInfo.length):0n;
+      if(rawInfo&&!data.length)return {info:this._info(rawInfo),startOffset:start};
+      let submitted=false;
+      try{
+        let info;
+        if(!rawInfo){
+          const cipher=await this.codec.encryptObject(oid,data);
+          submitted=true;
+          info=await this.raw.put(encryptedID,cipher,{...wire,absent:true});
+        }else{
+          const index=start/BigInt(PLAIN_BLOCK),offset=this.codec.cipherOffset(index);
+          const old=await this._block(oid,index,rawInfo,o);
+          const combined=new Uint8Array(old.plain.length+data.length);
+          combined.set(old.plain);combined.set(data,old.plain.length);
+          const frames=[];
+          for(let at=0,part=0;at<combined.length;at+=PLAIN_BLOCK,part++)
+            frames.push(await this.codec.encryptBlock(oid,index+BigInt(part),combined.subarray(at,at+PLAIN_BLOCK)));
+          const cipher=new Uint8Array(frames.reduce((sum,frame)=>sum+frame.length,0));
+          let at=0;for(const frame of frames){cipher.set(frame,at);at+=frame.length}
+          const condition=await this._mergeCompare(encryptedID,wire,offset,old.cipher,o);
+          submitted=true;
+          info=await this.raw.putRange(encryptedID,offset,cipher,{...wire,expectedLength:rawInfo.length,...condition});
+        }
+        return {info:this._info(info),startOffset:start};
+      }catch(error){
+        if(isConflict(error))continue;
+        if(submitted&&error.status==null)throw unknownAppend(id,error);
+        throw error;
       }
     }
     throw Error('Encrypted append contention');
@@ -372,21 +401,29 @@ export class EncryptedClient {
   async subscribe(oid,o={}) {return this._subscribe(oid,o,false)}
   async invalidate(oid,o={}) {return this._subscribe(oid,o,true)}
   async _subscribe(oid,o,invalidate){
-    const raw=await this.raw[invalidate?'invalidate':'subscribe'](await this._id(oid),{...o,ranged:false});
-    const wrapped=new EncryptedSubscription(this,raw,oid,o);
-    await wrapped.initialize();return wrapped;
+    const offset=o.ranged?range(o.offset??0n):0n;
+    const length=o.ranged?range(o.length??0n):null;
+    if(length!==null)range(offset+length);
+    const raw=await this.raw[invalidate?'invalidate':'subscribe'](await this._id(oid),{...o,ranged:false,offset:0n,length:0n});
+    const wrapped=new EncryptedSubscription(this,raw,oid,offset,length);
+    try {await wrapped.initialize();return wrapped}
+    catch(error){await wrapped.close();throw error}
   }
 }
 
 class EncryptedSubscription {
-  constructor(client,raw,oid,options){
-    this.client=client;this.raw=raw;this.oid=oid;this.options=options;
+  constructor(client,raw,oid,offset,length){
+    this.client=client;this.raw=raw;this.oid=oid;this.offset=offset;this.length=length;
     this.id=raw.id;this.cursor=raw.cursor;this.closed=false;
+  }
+  async replace(cipher,info){
+    const plain=await this.client.codec.decryptObject(this.oid,cipher);
+    this.info={...info,length:BigInt(plain.length)};
+    this.data=this.length===null?plain:plain.slice(Number(this.offset),Number(this.offset+this.length));
   }
   async initialize(){
     const snapshot=this.raw.snapshot();
-    this.data=await this.client.codec.decryptObject(this.oid,snapshot.data);
-    this.info=this.client._info(snapshot.info);
+    await this.replace(snapshot.data,snapshot.info);
     this.cursor=snapshot.cursor;
   }
   snapshot(){
@@ -397,18 +434,22 @@ class EncryptedSubscription {
   }
   [Symbol.asyncIterator](){return this}
   async next(){
+    if(this.closed)return {done:true};
     const result=await this.raw.next();
     if(result.done)return result;
     const update=result.value;
-    this.cursor=update.cursor;
-    if(update.change===4||update.change===6){this.data=null;if(update.change===6)this.closed=true;return {value:{...update,data:new Uint8Array(),newLength:0n},done:false}}
+    if(update.change===4||update.change===6){
+      this.cursor=update.cursor;this.data=null;if(update.change===6)this.closed=true;
+      return {value:{...update,data:new Uint8Array(),newLength:0n},done:false};
+    }
     if(update.change!==0||update.parts!==1){
       await this.close();
-      return {value:{...update,data:new Uint8Array(),change:5},done:false};
+      return {value:{...update,data:new Uint8Array(),offset:0n,newLength:0n,change:5},done:false};
     }
-    const data=await this.client.codec.decryptObject(this.oid,update.data);
-    this.data=data;this.info={...this.info,length:BigInt(data.length)};
-    return {value:{...update,data,newLength:BigInt(data.length),offset:0n,change:0},done:false};
+    try {await this.replace(update.data,this.info)}
+    catch(error){await this.close();throw error}
+    this.cursor=update.cursor;
+    return {value:{...update,data:this.data.slice(),newLength:this.info.length,offset:this.offset},done:false};
   }
   async close(){this.closed=true;return this.raw.close()}
 }

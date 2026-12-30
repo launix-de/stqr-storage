@@ -349,3 +349,42 @@ func TestEncryptedBucketCOWIsolation(t *testing.T) {
 	check(src, original, untouched, []byte("parent edit"))
 	check(dst, []byte("child edit"), untouched, original)
 }
+
+func TestEncryptedBucketRenamePreservesAccessAndRangedSnapshots(t *testing.T) {
+	s, src, _, dial := encryptedBucketFixture(t)
+	ctx, id := t.Context(), client.ObjectID{17}
+	c := dial(src)
+	defer c.Close()
+	if _, err := c.Put(ctx, id, []byte("ABCDE"), client.PutOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	b, err := s.buckets.Lookup(volume.ID(src))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := b.Describe()
+	d.Name = "encrypted-renamed"
+	if _, err := s.buckets.Save(d, d.Revision); err != nil {
+		t.Fatal(err)
+	}
+	fresh := dial(src)
+	defer fresh.Close()
+	for _, read := range []*client.Client{c, fresh} {
+		if data, _, err := read.Get(ctx, id); err != nil || string(data) != "ABCDE" {
+			t.Fatal("read after rename", err)
+		}
+	}
+	for _, subscribe := range []func(context.Context, client.ObjectID, client.SubscribeOptions) (*client.Subscription, error){fresh.Subscribe, fresh.Invalidate} {
+		sub, err := subscribe(ctx, id, client.SubscribeOptions{Ranged: true, Offset: 1, Length: 2})
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, info, _, err := sub.Snapshot()
+		if err != nil || string(data) != "BC" || info.Length != 5 {
+			t.Fatal("ranged snapshot", string(data), info.Length, err)
+		}
+		if err := sub.Close(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

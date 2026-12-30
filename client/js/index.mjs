@@ -4,6 +4,8 @@ import {EncryptedBucketCodec} from './encrypted.mjs';
 import {EncryptedClient} from './encrypted_client.mjs';
 import {
   Writer,
+  UnknownOutcomeError,
+  range,
   Reader,
   newID,
   hex,
@@ -52,13 +54,7 @@ export class StatusError extends Error {
     Object.assign(this, { status, requestId, headers });
   }
 }
-export class UnknownOutcomeError extends Error {
-  constructor(requestId, cause) {
-    super(`Outcome unknown; retry with requestId ${requestId}`, { cause });
-    this.name = "UnknownOutcomeError";
-    this.requestId = requestId;
-  }
-}
+export {UnknownOutcomeError} from './codec.mjs';
 export class ProtocolError extends Error {
   constructor(message = "Invalid STQR message") {
     super(message);
@@ -92,13 +88,6 @@ function waitForConnection(promise, signal) {
     signal.addEventListener("abort", abort, { once: true });
     promise.then((value) => finish(resolve, value), (error) => finish(reject, error));
   });
-}
-function range(v) {
-  if (typeof v === "number" && !Number.isSafeInteger(v))
-    throw RangeError("Unsafe integer");
-  v = BigInt(v);
-  if (v < 0n || v > 0xffffffffffffffffn) throw RangeError("u64 overflow");
-  return v;
 }
 function precondition(w, o) {
   w.bool(o.expectedLength != null);
@@ -814,8 +803,9 @@ export class Client {
         }
       }
     } catch (error) {
-      // A cancellation during reconnect cannot undo an earlier submission.
-      if (uncertain && !(error instanceof UnknownOutcomeError) && !(error instanceof StatusError))
+      // Even a later precondition failure cannot disprove the first
+      // submission. The encrypted client must not issue a fresh append.
+      if (uncertain && !(error instanceof UnknownOutcomeError))
         throw new UnknownOutcomeError(requestId, error);
       throw error;
     }

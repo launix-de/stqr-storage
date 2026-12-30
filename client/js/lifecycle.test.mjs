@@ -347,3 +347,19 @@ test("an unadmitted connection fence preserves its uncertain no-ACK cut", async 
     assert(t.noAck.has(id));
   } finally { await c.close(); }
 });
+
+test("precondition failure after lost mutation reply leaves the first outcome unknown", async () => {
+  const client = new Client({ endpoint: "http://localhost:7419", bucket: BUCKET, format: "test" });
+  let calls = 0;
+  client.establish = async () => ({
+    async request() {
+      if (++calls === 1) throw Error("lost reply");
+      throw new StatusError(412);
+    },
+  });
+  const requestId = "ab".repeat(16);
+  await assert.rejects(client.call(0x102, new Uint8Array(), { mutation: true, requestId }),
+    { name: "UnknownOutcomeError", requestId });
+  assert.equal(calls, 2);
+  client.close();
+});
