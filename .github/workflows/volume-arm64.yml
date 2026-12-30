@@ -19,6 +19,11 @@ jobs:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 10
     steps:
+      - name: Use runner-owned temporary directory
+        shell: bash
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: printf 'TMPDIR=%s\n' "$TMPDIR" >> "$GITHUB_ENV"
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
@@ -27,15 +32,11 @@ jobs:
           go-version-file: go.mod
           cache-dependency-path: go.sum
       - name: Test native lookup and scalar fallback
-        env:
-          TMPDIR: ${{ runner.temp }}
         run: |
           go vet ./volume
           go test ./volume -run Compact -count=1 -v
           go test -tags purego ./volume -run Compact -count=1
       - name: Compare format 9 lookup on the same host
-        env:
-          TMPDIR: ${{ runner.temp }}
         run: |
           lscpu
           go test ./volume -run '^$' -bench '^BenchmarkCompactNative$/^format9$/^lookup$' -count=3
