@@ -61,7 +61,12 @@ int sq_udp_start(struct stqr_socket *s,unsigned port,const stqr_u8 key[32]) {
     EVP_PKEY_free(pkey);
     if (!u->mac || !initialized || u->fd<0 || connect(u->fd,(struct sockaddr *)&addr,len)) goto fail;
     setsockopt(u->fd,SOL_SOCKET,SO_RCVBUF,&size,sizeof(size));
-    if (udp_hello(u)) goto fail;
+    unsigned mtu=0;
+#ifdef IP_MTU
+    len=sizeof(mtu);
+    if (getsockopt(u->fd,IPPROTO_IP,IP_MTU,&mtu,&len)) mtu=0;
+#endif
+    if (udp_hello(u,mtu)) goto fail;
     s->udp=u;
     return 0;
 fail:

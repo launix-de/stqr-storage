@@ -105,34 +105,48 @@ func (r *Receiver) Accept(f Fragment, data []byte) error {
 	if r.Has(f.Seq) {
 		return nil
 	}
-	if f.Seq-r.next >= Slots || f.Seq == ^uint64(0) || f.Offset >= f.Total || f.Offset%Payload != 0 || len(data) != int(min(Payload, f.Total-f.Offset)) || uint64(f.Total) > uint64(^uint(0)>>1) {
-		return ErrWindow
+	m, err := r.prepare(f, len(data), Payload)
+	if err != nil {
+		return err
+	}
+	copy(m.data[f.Offset:], data)
+	return r.commit(f, m, Payload)
+}
+
+// prepare only lends a previously uncommitted range to recvmsg. Authentication
+// must succeed before commit makes it visible or marks the packet received.
+func (r *Receiver) prepare(f Fragment, n int, unit uint32) (*partial, error) {
+	if f.Seq-r.next >= Slots || f.Seq == ^uint64(0) || f.Offset >= f.Total || f.Offset%unit != 0 || n != int(min(unit, f.Total-f.Offset)) || uint64(f.Total) > uint64(^uint(0)>>1) {
+		return nil, ErrWindow
 	}
 	m := r.pending[f.ID]
 	if m == nil {
 		if len(r.pending) >= Slots {
-			return ErrWindow
+			return nil, ErrWindow
 		}
 		buf, release, err := r.Reserve(f.ID, int(f.Total))
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if len(buf) != int(f.Total) {
 			release()
-			return ErrWindow
+			return nil, ErrWindow
 		}
-		count := 1 + (len(buf)-1)/Payload
+		count := 1 + (len(buf)-1)/int(unit)
 		m = &partial{data: buf, left: count, seen: make([]uint64, (count+63)/64), release: release}
 		if r.pending == nil {
 			r.pending = make(map[[16]byte]*partial)
 		}
 		r.pending[f.ID] = m
 	}
-	i := f.Offset / Payload
+	i := f.Offset / unit
 	if len(m.data) != int(f.Total) || m.seen[i/64]&(1<<(i%64)) != 0 {
-		return ErrWindow
+		return nil, ErrWindow
 	}
-	copy(m.data[f.Offset:], data)
+	return m, nil
+}
+func (r *Receiver) commit(f Fragment, m *partial, unit uint32) error {
+	i := f.Offset / unit
 	m.seen[i/64] |= 1 << (i % 64)
 	m.left--
 	if err := r.Mark(f.Seq); err != nil {
@@ -140,8 +154,8 @@ func (r *Receiver) Accept(f Fragment, data []byte) error {
 	}
 	if m.left == 0 {
 		delete(r.pending, f.ID)
-		m.release()
 		r.Deliver(f.ID, m.data)
+		m.release()
 	}
 	return nil
 }

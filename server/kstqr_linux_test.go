@@ -887,7 +887,7 @@ func TestKSTQRVirtualMachine(t *testing.T) {
 	readBenchmark := os.Getenv("STQR_KERNEL_BENCHMARK") == "1" || adaptive
 	writeBenchmark := os.Getenv("STQR_KERNEL_WRITE_BENCHMARK") == "1"
 	benchmark := readBenchmark || writeBenchmark
-	if readBenchmark {
+	if readBenchmark || selectedMode == "UDP_GET" {
 		for i := 0; i < 32; i++ {
 			f, err := fs.Create(ctx, client.FilesystemRootID(), fmt.Sprintf("bench-%03d.php", i), 0644, 0, 0, false)
 			if err != nil {
@@ -1352,13 +1352,16 @@ rmmod kstqr
 		begin := strings.Index(init, "for attempt in 1 2 3 4; do")
 		end := strings.Index(init, "if dmesg |")
 		sum := sha256.Sum256(bytes.Repeat([]byte("R"), 1<<20))
-		script := fmt.Sprintf(`echo UDP_MOUNT
-/mount.kstqr --uri http://10.0.2.2:%s --bucket %s --credentials /readonly-credentials --readonly /readonly
-echo UDP_READ
-sha256sum /readonly/cache-reopen | grep '^%x '
-echo UDP_UNMOUNT
-umount /readonly
-rmmod kstqr
+		script := fmt.Sprintf(`rmmod kstqr
+for mode in 0 1 1 0; do
+ echo KSTQR_UDP_MODE "$mode"
+ insmod /kstqr.ko udp_get=$mode
+ /mount.kstqr --uri http://10.0.2.2:%s --bucket %s --credentials /readonly-credentials --readonly /readonly
+ sha256sum /readonly/cache-reopen | grep '^%x '
+ /throughput
+ umount /readonly
+ rmmod kstqr
+done
 `, direct.Port(), b.ID().String(), sum)
 		init = init[:begin] + script + init[end:]
 	}
@@ -1988,9 +1991,6 @@ poweroff -f
 	init = strings.ReplaceAll(init, "if dmesg | grep -E", "if dmesg | "+bootFilter+" | grep -E")
 	if preload.Len() > 0 {
 		init = strings.Replace(init, "insmod /kstqr.ko\n", preload.String()+"insmod /kstqr.ko\n", 1)
-	}
-	if selectedMode == "UDP_GET" {
-		init = strings.ReplaceAll(init, "insmod /kstqr.ko\n", "insmod /kstqr.ko udp_get=1\n")
 	}
 	if err = os.WriteFile(filepath.Join(initrdRoot, "init"), []byte(init), 0755); err != nil {
 		t.Fatal(err)

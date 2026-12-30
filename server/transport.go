@@ -55,6 +55,7 @@ type queuedRequest struct {
 
 type wsSession struct {
 	udp                    *udpwire.Sender
+	peerUDP                *peerUDP
 	socketID               client.ID
 	memory                 transportMemoryState
 	loops                  sync.WaitGroup
@@ -218,6 +219,9 @@ func (s *Server) serveWebSocket(w http.ResponseWriter, r *http.Request, p princi
 			return
 		}
 		authorization.peerProfile = profile
+		if r.TLS == nil && r.Header.Get(peerUDPHeader) == "1" && os.Getenv("STQR_PEER_UDP") != "0" {
+			responseHeaders.Set(peerUDPHeader, "1")
+		}
 		responseHeaders.Set(compatibilityHeader, profileHeader(s.protocolVersion()))
 	}
 	sessionCtx, sessionCancel := context.WithCancel(s.ctx)
@@ -296,6 +300,9 @@ func (s *Server) serveWebSocket(w http.ResponseWriter, r *http.Request, p princi
 		ws.close()
 		return
 	}
+	if responseHeaders.Get(peerUDPHeader) == "1" {
+		ws.startPeerUDP(conn, &ws.loops, nil, ws.close, ws.receivePeerDatagram)
+	}
 	s.workers.Add(2)
 	s.wsMu.Lock()
 	s.sockets[ws] = struct{}{}
@@ -334,6 +341,8 @@ func (s *Server) serveWebSocket(w http.ResponseWriter, r *http.Request, p princi
 		m, memory, e := ws.readMemoryMessage(reader)
 		if ws.udp != nil {
 			ws.udp.Pulse()
+		} else if u := ws.peerUDP; u != nil {
+			u.tx.Pulse()
 		}
 		var inputSize int
 		if e == nil {
@@ -505,6 +514,9 @@ func (ws *wsSession) writeLoop() {
 		job.done <- result
 	}
 	write := func(wire []byte) bool {
+		if ws.sendPeerUDP(wire) {
+			return true
+		}
 		defer ws.releaseOutputMemory(wire)
 		start := time.Now()
 		defer observe(start)

@@ -14,7 +14,7 @@ type message struct {
 	id                 [16]byte
 	parts              [][]byte
 	total, offset      uint32
-	done               chan error
+	finish             func(error)
 	outstanding, users int
 }
 
@@ -25,6 +25,7 @@ type event struct {
 	copied      bool
 }
 type Sender struct {
+	out                          sendState
 	conn                         *net.UDPConn
 	raw                          syscall.RawConn
 	ip                           net.IP
@@ -58,7 +59,23 @@ func (s *Sender) Close() {
 // Send borrows parts until BOTH the receiver has acknowledged every fragment
 // and the kernel has released every submission, including retransmissions.
 func (s *Sender) Send(ctx context.Context, id [16]byte, parts [][]byte) error {
-	m := &message{id: id, parts: parts, done: make(chan error, 1)}
+	done := make(chan error, 1)
+	if err := s.Submit(ctx, id, parts, func(err error) { done <- err }); err != nil {
+		return err
+	}
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		s.Close()
+		return <-done
+	}
+}
+
+// Submit transfers immutable slices until finish runs. The callback runs on
+// the sender event loop and must never wait for another network operation.
+func (s *Sender) Submit(ctx context.Context, id [16]byte, parts [][]byte, finish func(error)) error {
+	m := &message{id: id, parts: parts, finish: finish}
 	for _, part := range parts {
 		if len(part) > MaxReply-int(m.total) {
 			return ErrWindow
@@ -74,31 +91,27 @@ func (s *Sender) Send(ctx context.Context, id [16]byte, parts [][]byte) error {
 	case <-s.done:
 		return ErrClosed
 	case s.jobs <- m:
-	}
-	select {
-	case err := <-m.done:
-		return err
-	case <-ctx.Done():
-		s.Close()
-		return <-m.done
+		return nil
 	}
 }
 
 type packet struct {
 	owner  *message
 	header [prefix]byte
+	inline [2][]byte
 	parts  [][]byte
 }
 
-func (m *message) fragment(k *key, seq uint64) *packet {
+func (m *message) fragment(k *key, seq uint64, payload uint32) *packet {
 	p := &packet{owner: m}
+	p.parts = p.inline[:0]
 	h := p.header[:]
 	order.PutUint64(h[tag:], seq)
 	copy(h[24:], m.id[:])
 	order.PutUint32(h[40:], m.offset)
 	order.PutUint32(h[44:], m.total)
 	skip := int(m.offset)
-	n := int(min(Payload, m.total-m.offset))
+	n := int(min(payload, m.total-m.offset))
 	m.offset += uint32(n)
 	m.outstanding++
 	for _, b := range m.parts {
@@ -127,14 +140,17 @@ func (s *Sender) run() {
 	go s.receive(events)
 	var peer *net.UDPAddr
 	var candidate int
+	payload := uint32(Payload)
 	var challenge [tag + 17]byte
 	challenge[tag] = 1
 	rand.Read(challenge[tag+1:])
 	s.k.sign(challenge[:])
 	var ring [Slots]*packet
 	active := make(map[*message]bool)
-	var queue []*message
-	var base, next, report, round, lastRepair uint64
+	var jobsBuffer [32]*message
+	queue := jobsBuffer[:0]
+	var base, next, report, round, lastRepair, announced uint64
+	var mark [tag + 16]byte
 	var serial uint32
 	pending := make(map[uint32]*submission)
 	window, flight := 32, 0
@@ -142,7 +158,7 @@ func (s *Sender) run() {
 	finish := func(m *message) {
 		if m.outstanding == 0 && m.users == 0 && m.offset == m.total && active[m] {
 			delete(active, m)
-			m.done <- nil
+			m.finish(nil)
 		}
 	}
 	transmit := func(batch []*packet) error {
@@ -183,7 +199,7 @@ func (s *Sender) run() {
 		if flight == 0 {
 			return
 		}
-		var mark [tag + 16]byte
+		announced = next
 		round++
 		order.PutUint64(mark[24:], round)
 		order.PutUint64(mark[tag:], next)
@@ -222,7 +238,14 @@ func (s *Sender) run() {
 				continue
 			}
 			if peer == nil {
-				if len(p) == tag+1 && p[tag] == 0 && candidate == 0 {
+				if (len(p) == tag+1 || len(p) == tag+3) && p[tag] == 0 && candidate == 0 {
+					if len(p) == tag+3 {
+						payload = uint32(order.Uint16(p[tag+1:]))
+						if payload < Payload || payload > maxPayload {
+							payload = Payload
+							continue
+						}
+					}
 					candidate = e.from.Port
 					_, _ = s.conn.WriteToUDP(challenge[:], e.from)
 				}
@@ -279,20 +302,28 @@ func (s *Sender) run() {
 		}
 		for failed == nil && len(queue) > 0 && flight < window && next-base < Slots {
 			m := queue[0]
-			queue = queue[1:]
-			var batch []*packet
+			copy(queue, queue[1:])
+			queue[len(queue)-1] = nil
+			queue = queue[:len(queue)-1]
+			var temp [5]*packet
+			batch := temp[:0]
 			for len(batch) < 5 && flight < window && next-base < Slots && m.offset < m.total {
-				pkt := m.fragment(&s.k, next)
+				pkt := m.fragment(&s.k, next, payload)
 				ring[next%Slots] = pkt
 				next++
 				flight++
 				batch = append(batch, pkt)
+				if payload > 2048 {
+					break
+				}
 			}
 			if m.offset < m.total {
 				queue = append(queue, m)
 			}
 			failed = transmit(batch)
-			if failed == nil && (len(queue) == 0 || flight >= window || next-base == Slots) {
+			// Full windows also produce regular bitmap reports. Avoid echoing
+			// every report with an extra watermark while packets keep flowing.
+			if failed == nil && (len(queue) == 0 || next-base == Slots || (flight >= window && next-announced >= uint64(window/2))) {
 				progress()
 			}
 		}
@@ -306,6 +337,6 @@ func (s *Sender) run() {
 		}
 	}
 	for m := range active {
-		m.done <- failed
+		m.finish(failed)
 	}
 }

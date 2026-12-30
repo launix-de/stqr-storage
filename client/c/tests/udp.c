@@ -40,6 +40,7 @@ int main(void)
     struct sq_udp *u=sq_alloc(sizeof(*u));
     assert(u && !socketpair(AF_UNIX,SOCK_DGRAM,0,fd));
     u->fd=fd[0];
+    u->payload=1200;
     u->next=u->high=100;
     u->mac=EVP_MD_CTX_new();
     u->initial=EVP_MD_CTX_new();

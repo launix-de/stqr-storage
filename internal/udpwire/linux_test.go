@@ -139,3 +139,50 @@ func TestSelectiveRepair(t *testing.T) {
 		}
 	}
 }
+
+func BenchmarkDatagrams(b *testing.B) {
+	for _, tc := range []struct {
+		name string
+		size int
+		join func(net.IP, string) (*Client, error)
+	}{
+		{"peer-4K", 4096, JoinPeer}, {"peer-1M", 1 << 20, JoinPeer}, {"native-1M", 1 << 20, Join},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			ip := net.IPv4(127, 0, 0, 1)
+			s, offer, err := Open(ip, ip)
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer s.Close()
+			c, err := tc.join(ip, offer)
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer c.Close()
+			data := bytes.Repeat([]byte{22}, tc.size)
+			go c.Run(&Receiver{Reserve: func(_ [16]byte, n int) ([]byte, func(), error) { return make([]byte, n), func() {}, nil }, Deliver: func(_ [16]byte, got []byte) {
+				if !bytes.Equal(got, data) {
+					b.Error("corrupt payload")
+				}
+			}})
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			for !s.Ready() {
+				if ctx.Err() != nil {
+					b.Fatal(ctx.Err())
+				}
+				runtime.Gosched()
+			}
+			parts := [][]byte{data}
+			b.ReportAllocs()
+			b.SetBytes(int64(tc.size))
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if err := s.Send(ctx, [16]byte{7}, parts); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}

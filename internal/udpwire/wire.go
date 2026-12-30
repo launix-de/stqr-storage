@@ -10,6 +10,7 @@ import (
 	"errors"
 	"hash"
 	"net"
+	"runtime"
 	"strconv"
 	"strings"
 )
@@ -20,11 +21,13 @@ const (
 	tag        = 16
 	prefix     = tag + 32
 	reportSize = tag + 32 + Slots/8
-	MaxReply   = (1 << 20) + 4096
+	maxPayload = 48 << 10
+	MaxReply   = 16 << 20
 )
 
 var ErrClosed = errors.New("udp: session closed")
 var order = binary.BigEndian
+var dataDomain = []byte{1}
 
 // Both sides serialize MAC operations on their session event loop.
 type key struct {
@@ -43,7 +46,7 @@ func (k *key) sign(p []byte, parts ...[]byte) {
 	mac := k.mac
 	mac.Reset()
 	if len(parts) > 0 {
-		mac.Write([]byte{1})
+		mac.Write(dataDomain)
 	}
 	mac.Write(p[tag:])
 	for _, part := range parts {
@@ -77,10 +80,18 @@ func socket(ip net.IP) (*net.UDPConn, error) {
 // answering a fresh challenge from the offered UDP endpoint.
 type Client struct {
 	*net.UDPConn
-	k key
+	k       key
+	payload int
 }
 
 func Join(peer net.IP, offer string) (*Client, error) {
+	return join(peer, offer, false)
+}
+func JoinPeer(peer net.IP, offer string) (*Client, error) { return join(peer, offer, true) }
+func join(peer net.IP, offer string, mtu bool) (*Client, error) {
+	if runtime.GOOS != "linux" {
+		return nil, ErrClosed
+	}
 	a := strings.Split(offer, ":")
 	if len(a) != 3 || a[0] != Version || peer.To4() == nil {
 		return nil, ErrWindow
@@ -100,30 +111,49 @@ func Join(peer net.IP, offer string) (*Client, error) {
 	}
 	c.SetReadBuffer(4 << 20)
 	hello := make([]byte, tag+1)
+	payload := Payload
+	if mtu {
+		payload = routePayload(c)
+		hello = order.AppendUint16(hello, uint16(payload))
+	}
 	k.sign(hello)
 	if _, err = c.Write(hello); err != nil {
 		c.Close()
 		return nil, err
 	}
-	return &Client{c, k}, nil
+	return &Client{c, k, payload}, nil
+}
+
+type packetReader struct {
+	client         *Client
+	receiver       *Receiver
+	header, actual [prefix]byte
+	n              int
+	f              Fragment
+	m              *partial
+	err            error
 }
 
 func (c *Client) Run(r *Receiver) error {
 	defer r.Close()
-	var buf [prefix + Payload + 1]byte
+	raw, err := c.SyscallConn()
+	if err != nil {
+		return err
+	}
+	in := packetReader{client: c, receiver: r}
+	read := in.read
 	var counter, round uint64
 	var since int
 	for {
-		n, err := c.Read(buf[:])
-		if err != nil {
+		if err = raw.Read(read); err != nil {
 			return err
 		}
-		p := buf[:n]
-		if n > prefix {
-			if !c.k.valid(p[:prefix], p[prefix:]) {
-				continue
-			}
-		} else if !c.k.valid(p) {
+		if in.err != nil {
+			return in.err
+		}
+		n, f, m := in.n, in.f, in.m
+		p := in.header[:min(n, prefix)]
+		if n == 0 || (m == nil && !c.k.valid(p)) {
 			continue
 		}
 		switch {
@@ -143,15 +173,8 @@ func (c *Client) Run(r *Receiver) error {
 			if err = r.Announce(order.Uint64(p[tag:])); err != nil {
 				return err
 			}
-		case n > prefix && n <= prefix+Payload:
-			f := Fragment{Seq: order.Uint64(p[tag:]), ID: [16]byte(p[24:40]), Offset: order.Uint32(p[40:]), Total: order.Uint32(p[44:])}
-			if f.Total > MaxReply {
-				return ErrWindow
-			}
-			if r.Has(f.Seq) {
-				continue
-			}
-			if err = r.Accept(f, p[prefix:]); err != nil {
+		case m != nil:
+			if err = r.commit(f, m, uint32(c.payload)); err != nil {
 				return err
 			}
 			since++

@@ -9,7 +9,7 @@ struct sq_udp_message {
 };
 struct sq_udp {
     stqr_u64 next, high, report, round, seen[16];
-    unsigned since;
+    unsigned since, payload;
     struct sq_udp_message partial[32];
 
 #ifdef __KERNEL__
@@ -30,14 +30,27 @@ static int udp_read(struct sq_udp *,void *,size_t,void *,size_t,int);
 static int udp_mac(struct sq_udp *,const void *,size_t,const void *,size_t,stqr_u8 *);
 static stqr_u64 udp_number(const stqr_u8 *p, unsigned n)
 {
-    stqr_u64 v=0;
-    while (n--) v=(v<<8)|*p++;
+    if (n==4) {
+        stqr_u32 v;
+        memcpy(&v,p,sizeof(v));
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+        v=__builtin_bswap32(v);
+#endif
+        return v;
+    }
+    stqr_u64 v;
+    memcpy(&v,p,sizeof(v));
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    v=__builtin_bswap64(v);
+#endif
     return v;
 }
 static void udp_encode(stqr_u8 *p, stqr_u64 v)
 {
-    int i;
-    for (i=7;i>=0;i--) {p[i]=(stqr_u8)v; v>>=8;}
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    v=__builtin_bswap64(v);
+#endif
+    memcpy(p,&v,sizeof(v));
 }
 static int udp_send(struct sq_udp *u, stqr_u8 *p, size_t n)
 {
@@ -59,9 +72,14 @@ static int udp_report(struct sq_udp *u)
     return udp_send(u,report,sizeof(report));
 }
 
-static int udp_hello(struct sq_udp *u)
+static int udp_hello(struct sq_udp *u,unsigned mtu)
 {
-    stqr_u8 hello[17]={0};
+    stqr_u8 hello[19]={0};
+    /* IPv4 + UDP + authenticated fragment header. */
+    u->payload=mtu>1276 ? mtu-76 : 1200;
+    if (u->payload>49152) u->payload=49152;
+    hello[17]=(stqr_u8)(u->payload>>8);
+    hello[18]=(stqr_u8)u->payload;
     return udp_send(u,hello,sizeof(hello));
 }
 static void udp_free(struct sq_udp *u)
@@ -82,7 +100,7 @@ static int udp_packet(struct sq_udp *u, stqr_u8 **out, size_t *size)
     int n=udp_read(u,h,sizeof(h),NULL,0,1);
     if (n==-EAGAIN || n==-EWOULDBLOCK) return 0;
     if (n<0) return n;
-    if (n>48 && n<=1248) {
+    if (n>48 && (unsigned)n<=48+u->payload) {
         seq=udp_number(h+16,8);
         off=(unsigned)udp_number(h+40,4);
         total=(unsigned)udp_number(h+44,4);
@@ -91,7 +109,7 @@ static int udp_packet(struct sq_udp *u, stqr_u8 **out, size_t *size)
             goto discard;
         }
         if (seq-u->next>=1024 || total<20 || total>(1U<<20)+4096 ||
-            off>=total || off%1200 || (unsigned)(n-48)!=(total-off<1200?total-off:1200))
+            off>=total || off%u->payload || (unsigned)(n-48)!=(total-off<u->payload?total-off:u->payload))
             goto discard;
         for (i=0;i<32;i++) {
             struct sq_udp_message *slot=&u->partial[i];
@@ -104,10 +122,10 @@ static int udp_packet(struct sq_udp *u, stqr_u8 **out, size_t *size)
             m->data=sq_alloc(total);
             if (!m->data) return -ENOMEM;
             m->total=total;
-            m->left=(total+1199)/1200;
+            m->left=1+(total-1)/u->payload;
             memcpy(m->id.bytes,h+24,16);
         }
-        index=off/1200;
+        index=off/u->payload;
         if (m->total!=total || (m->received[index/64]&(1ULL<<(index%64)))) goto discard;
         dst=m->data+off;
     } else if (n!=32 && n!=33) {

@@ -2,6 +2,7 @@
 /* Included by port.c. The same worker and receive state serve TCP and UDP. */
 #include <linux/moduleparam.h>
 #include <linux/udp.h>
+#include <net/dst.h>
 #include "../../client/c/src/udp.h"
 
 static bool udp_get;
@@ -88,6 +89,8 @@ int sq_udp_start(struct stqr_socket *s, unsigned port, const stqr_u8 key[32])
 	struct crypto_shash *mac;
 	struct sq_udp *u;
 	struct sock *sk;
+	struct dst_entry *dst;
+	unsigned mtu = 0;
 	int bytes = 4 << 20;
 	int err;
 
@@ -132,7 +135,12 @@ int sq_udp_start(struct stqr_socket *s, unsigned port, const stqr_u8 key[32])
 	sk->sk_user_data = u;
 	sk->sk_data_ready = udp_ready;
 	write_unlock_bh(&sk->sk_callback_lock);
-	err = udp_hello(u);
+	dst = sk_dst_get(sk);
+	if (dst) {
+		mtu = dst_mtu(dst);
+		dst_release(dst);
+	}
+	err = udp_hello(u, mtu);
 	if (err)
 		goto fail;
 	s->udp = u;

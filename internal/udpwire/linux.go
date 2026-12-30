@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net"
 	"runtime"
+	"syscall"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
@@ -34,6 +35,7 @@ func Open(local, remote net.IP) (*Sender, string, error) {
 		return nil, "", err
 	}
 	s := &Sender{conn: c, raw: raw, ip: remote, jobs: make(chan *message), pulse: make(chan struct{}, 1), stop: make(chan struct{}), done: make(chan struct{})}
+	s.out.write = s.out.send
 	offer := s.k.offer(c.LocalAddr().(*net.UDPAddr).Port)
 	go s.run()
 	return s, offer, nil
@@ -47,45 +49,81 @@ type submission struct {
 
 func (b *submission) release() { b.pins.Unpin() }
 
-// UDP_SEGMENT repeats a full packet header in each datagram. The iovecs
-// point at the original read view, including across physical extent edges.
+// The sender loop owns this reusable syscall descriptor. Only the data
+// referenced by its vectors needs to survive until error-queue completion.
+type sendState struct {
+	addr    unix.RawSockaddrInet4
+	control [4]uint64
+	vectors []unix.Iovec
+	msg     unix.Msghdr
+	write   func(uintptr) bool
+	n       uintptr
+	errno   syscall.Errno
+}
+
+func (o *sendState) send(fd uintptr) bool {
+	for {
+		o.n, _, o.errno = syscall.Syscall(unix.SYS_SENDMSG, fd, uintptr(unsafe.Pointer(&o.msg)), unix.MSG_ZEROCOPY|unix.MSG_DONTWAIT)
+		if o.errno != unix.EINTR {
+			return o.errno != unix.EAGAIN
+		}
+	}
+}
+
 func (s *Sender) submit(peer *net.UDPAddr, batch []*packet) (*submission, error) {
 	job := &submission{owner: batch[0].owner}
-	parts := make([][]byte, 0, len(batch)*2+1)
+	o := &s.out
+	count := len(batch)
 	for _, p := range batch {
-		parts = append(parts, p.header[:])
-		parts = append(parts, p.parts...)
+		count += len(p.parts)
 	}
-	total := 0
-	for _, part := range parts {
+	if cap(o.vectors) < count {
+		o.vectors = make([]unix.Iovec, max(16, count))
+	}
+	vec := o.vectors[:count]
+	total, i := 0, 0
+	add := func(part []byte) {
 		job.pins.Pin(&part[0])
+		vec[i].Base = &part[0]
+		vec[i].SetLen(len(part))
 		total += len(part)
+		i++
 	}
-	var control []byte
+	for _, p := range batch {
+		add(p.header[:])
+		for _, part := range p.parts {
+			add(part)
+		}
+	}
+	o.addr.Family = unix.AF_INET
+	o.addr.Addr = [4]byte(peer.IP.To4())
+	order.PutUint16((*[2]byte)(unsafe.Pointer(&o.addr.Port))[:], uint16(peer.Port))
+	o.msg = unix.Msghdr{Name: (*byte)(unsafe.Pointer(&o.addr)), Namelen: unix.SizeofSockaddrInet4, Iov: &vec[0]}
+	o.msg.SetIovlen(count)
 	if len(batch) > 1 {
-		control = make([]byte, unix.CmsgSpace(2))
-		h := (*unix.Cmsghdr)(unsafe.Pointer(&control[0]))
+		control := (*[32]byte)(unsafe.Pointer(&o.control))
+		h := (*unix.Cmsghdr)(unsafe.Pointer(control))
 		h.Level = unix.SOL_UDP
 		h.Type = unix.UDP_SEGMENT
 		h.SetLen(unix.CmsgLen(2))
-		*(*uint16)(unsafe.Pointer(&control[unix.CmsgLen(0)])) = prefix + Payload
+		segment := uint16(prefix)
+		for _, part := range batch[0].parts {
+			segment += uint16(len(part))
+		}
+		binary.NativeEndian.PutUint16(control[unix.CmsgLen(0):], segment)
+		o.msg.Control = &control[0]
+		o.msg.SetControllen(unix.CmsgSpace(2))
 	}
-	dst := &unix.SockaddrInet4{Port: peer.Port, Addr: [4]byte(peer.IP.To4())}
-	var n int
-	var sendErr error
-	err := s.raw.Write(func(fd uintptr) bool {
-		n, sendErr = unix.SendmsgBuffers(int(fd), parts, control, dst, unix.MSG_ZEROCOPY|unix.MSG_DONTWAIT)
-		return !errors.Is(sendErr, unix.EAGAIN)
-	})
-	if err == nil {
-		err = sendErr
+	err := s.raw.Write(o.write)
+	clear(vec)
+	if err == nil && o.errno != 0 {
+		err = o.errno
 	}
 	if err != nil {
 		job.release()
 		return nil, err
 	}
-	// Even an unexpected short submission must retain pins until completion.
-	job.short = n != total
+	job.short = o.n != uintptr(total)
 	return job, nil
 }
 
@@ -139,4 +177,78 @@ func (s *Sender) receive(out chan<- event) {
 			return
 		}
 	}
+}
+
+// Leave room for IPv4, UDP and the message fragment header. Keep one
+// submission below the scatter/gather limit even on high-MTU interfaces.
+func routePayload(c *net.UDPConn) int {
+	raw, err := c.SyscallConn()
+	if err != nil {
+		return Payload
+	}
+	mtu := 0
+	raw.Control(func(fd uintptr) { mtu, _ = unix.GetsockoptInt(int(fd), unix.IPPROTO_IP, unix.IP_MTU) })
+	return max(Payload, min(maxPayload, mtu-20-8-prefix))
+}
+
+// The sole reader peeks at the routing prefix and scatters directly into
+// the reassembly buffer. Control packets fit completely in the prefix.
+// A connected socket needs no source address. Keep the two iovecs on
+// the stack. The kernel consumes them synchronously before recvmsg returns.
+func receiveInto(fd uintptr, header, dst []byte, flags uintptr) (int, error) {
+	var vec [2]unix.Iovec
+	vec[0].Base = &header[0]
+	vec[0].SetLen(len(header))
+	msg := unix.Msghdr{Iov: &vec[0]}
+	msg.SetIovlen(1)
+	if len(dst) > 0 {
+		vec[1].Base = &dst[0]
+		vec[1].SetLen(len(dst))
+		msg.SetIovlen(2)
+	}
+	n, _, errno := syscall.Syscall(unix.SYS_RECVMSG, fd, uintptr(unsafe.Pointer(&msg)), flags|unix.MSG_DONTWAIT|unix.MSG_TRUNC)
+	if errno != 0 {
+		return 0, errno
+	}
+	return int(n), nil
+}
+
+func (in *packetReader) read(fd uintptr) bool {
+	h, c, r := in.header[:], in.client, in.receiver
+	n, err := receiveInto(fd, h, nil, unix.MSG_PEEK)
+	in.n, in.m, in.err = n, nil, err
+	if err != nil {
+		return err != unix.EAGAIN
+	}
+	if n > prefix && n <= prefix+c.payload {
+		f := Fragment{Seq: order.Uint64(h[tag:]), ID: [16]byte(h[24:40]), Offset: order.Uint32(h[40:]), Total: order.Uint32(h[44:])}
+		if f.Total <= MaxReply && !r.Has(f.Seq) {
+			fresh := r.pending[f.ID] == nil
+			m, err := r.prepare(f, n-prefix, uint32(c.payload))
+			if err == nil {
+				dst := m.data[int(f.Offset) : int(f.Offset)+n-prefix]
+				got, op := receiveInto(fd, in.actual[:], dst, 0)
+				in.err = op
+				if got == n && in.actual == in.header && c.k.valid(in.actual[:], dst) {
+					in.f, in.m = f, m
+				} else {
+					if fresh {
+						delete(r.pending, f.ID)
+						m.release()
+					}
+					in.n = 0
+				}
+				return true
+			}
+			if !errors.Is(err, ErrWindow) {
+				in.err = err
+				return true
+			}
+		}
+	}
+	in.n, in.err = receiveInto(fd, h, nil, 0)
+	if in.n > prefix {
+		in.n = 0
+	}
+	return true
 }
