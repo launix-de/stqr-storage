@@ -260,21 +260,6 @@ func (s *dirtyStore) eachPage(start, end uint64, fn func(uint64, byte, []byte) e
 	})
 }
 
-// A normal sync only writes retained pages. Do not expand direct-page
-// bitmaps or allocate an offset list proportional to the payload.
-func (s *dirtyStore) eachRetained(fn func(uint64, byte, []byte) error) error {
-	if err := s.usable(); err != nil {
-		return err
-	}
-	s.walks++
-	return s.eachPage(0, ^uint64(0), func(off uint64, flag byte, p []byte) error {
-		if p == nil {
-			return nil
-		}
-		return fn(off, flag, p)
-	})
-}
-
 // eachSorted also enumerates direct pages for the optional writeback witness.
 func (s *dirtyStore) eachSorted(fn func(uint64, byte, []byte) error) error {
 	if s == nil {

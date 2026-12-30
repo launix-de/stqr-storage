@@ -318,12 +318,14 @@ func TestAcceptedSpillCrashAtEveryExplicitCheckpointStep(t *testing.T) {
 	// Ranged edits of a durable object remain protected redo pages, so the
 	// checkpoint still crosses its journal, anchor and in-place fault points.
 	ranged := testKey(2)
-	durable := bytes.Repeat([]byte("d"), 64<<10)
+	// Keep independent application fault points even when WAL frames coalesce.
+	const editedPages = 32
+	durable := bytes.Repeat([]byte("d"), editedPages*PageSize)
 	if _, err = testPut(v, ranged, durable, Options{}); err != nil {
 		t.Fatal(err)
 	}
 	edited := bytes.Clone(durable)
-	for page := 0; page < 16; page++ {
+	for page := 0; page < editedPages; page++ {
 		copy(edited[page*PageSize+7:], "EE")
 	}
 	for _, through := range []bool{false, true} {
@@ -342,7 +344,7 @@ func TestAcceptedSpillCrashAtEveryExplicitCheckpointStep(t *testing.T) {
 				if directPages(t, w.deferred.store) == 0 {
 					t.Fatal("fault test did not write payload in place")
 				}
-				for page := 0; page < 16; page++ {
+				for page := 0; page < editedPages; page++ {
 					if _, err = testCAS(w, ranged, uint64(page*PageSize+7), []byte("dd"), []byte("EE"), Options{Accepted: true}); err != nil {
 						t.Fatal(err)
 					}

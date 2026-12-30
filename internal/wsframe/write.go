@@ -40,14 +40,16 @@ var buffers = sync.Pool{New: func() any { return new([14 + block]byte) }}
 
 // Binary emits one uncompressed message. The caller retains the input until
 // return. Never retry part of a failed frame on the same connection.
-func (c *Conn) Binary(header, body, payload []byte) error {
-	remaining := len(header) + len(body) + len(payload)
-	parts := [...][]byte{header, body, payload}
+func (c *Conn) Binary(parts ...[]byte) error {
+	remaining := 0
+	for _, p := range parts {
+		remaining += len(p)
+	}
 	buf := buffers.Get().(*[14 + block]byte)
 	defer buffers.Put(buf)
 	deadline := time.Now().Add(10 * time.Second)
 	opcode := byte(2)
-	part := 0
+	part, at := 0, 0
 	for remaining > 0 {
 		n := min(remaining, block)
 		remaining -= n
@@ -72,13 +74,14 @@ func (c *Conn) Binary(header, body, payload []byte) error {
 		rand.Read(buf[10:14])
 		key := binary.LittleEndian.Uint32(buf[10:14])
 		for dst := buf[14 : 14+n]; len(dst) > 0; {
-			src := parts[part]
+			src := parts[part][at:]
 			m := min(len(dst), len(src))
 			key = maskCopy(dst, src[:m], key)
 			dst = dst[m:]
-			parts[part] = src[m:]
+			at += m
 			if m == len(src) {
 				part++
+				at = 0
 			}
 		}
 		if err := c.writeFrame(buf[pos:14+n], deadline); err != nil {

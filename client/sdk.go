@@ -443,14 +443,14 @@ func (c *Client) ready(ctx context.Context) error {
 	return nil
 }
 func (c *Client) do(ctx context.Context, opcode uint16, body []byte, id RequestID, mutation bool, upload uploadFunc) (wireReply, error) {
-	// Keep the immutable suffix (including CAS operands) out of every
+	// Keep the immutable suffix out of every
 	// per-attempt routing patch and accepted-write envelope.
 	if mutation && len(body) > 80 && (opcode >= objectPut && opcode <= objectDelete || opcode == objectCAS) {
-		return c.doPayload(ctx, opcode, body[:80:80], body[80:], id, mutation, upload)
+		return c.doPayload(ctx, opcode, body[:80:80], body[80:], nil, id, mutation, upload)
 	}
-	return c.doPayload(ctx, opcode, body, nil, id, mutation, upload)
+	return c.doPayload(ctx, opcode, body, nil, nil, id, mutation, upload)
 }
-func (c *Client) doPayload(ctx context.Context, opcode uint16, body, payload []byte, id RequestID, mutation bool, upload uploadFunc) (wireReply, error) {
+func (c *Client) doPayload(ctx context.Context, opcode uint16, body, payload []byte, tail *casSuffix, id RequestID, mutation bool, upload uploadFunc) (wireReply, error) {
 	if e := c.ready(ctx); e != nil {
 		return wireReply{}, e
 	}
@@ -497,7 +497,7 @@ func (c *Client) doPayload(ctx context.Context, opcode uint16, body, payload []b
 			if err != nil {
 				return wireReply{}, err
 			}
-			r, er := t.roundTripParts(ctx, outgoing, payload, mutation || referenceAccepted, upload)
+			r, er := t.roundTripParts(ctx, outgoing, payload, tail, mutation || referenceAccepted, upload)
 			if er == nil {
 				if b := r.headers[DurabilityHeader]; len(b) > 0 {
 					if err := c.observeDurability(t, b); err != nil {

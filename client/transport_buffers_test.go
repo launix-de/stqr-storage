@@ -92,3 +92,8 @@ func TestBufferedGetUsesInlineFrameCapacity(t *testing.T) {
 		}
 	}
 }
+
+func replyCapacity(prefix []byte) int { _, n := replyLayout(prefix); return n }
+func readReplyMessage(r io.Reader) (Message, error) {
+	return (*objectTransport)(nil).readReply(r, make([]byte, 128))
+}
