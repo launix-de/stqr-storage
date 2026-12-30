@@ -1,0 +1,43 @@
+name: ARM64 volume
+on:
+  pull_request:
+    paths:
+      - 'volume/**'
+      - '.github/workflows/volume-arm64.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  compact:
+    name: ARM64 / compact index
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - name: Use runner-owned temporary directory
+        shell: bash
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: printf 'TMPDIR=%s\n' "$TMPDIR" >> "$GITHUB_ENV"
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: Test native lookup and scalar fallback
+        run: |
+          go vet ./volume
+          go test ./volume -run Compact -count=1 -v
+          go test -tags purego ./volume -run Compact -count=1
+      - name: Compare format 9 lookup on the same host
+        run: |
+          lscpu
+          go test ./volume -run '^$' -bench '^BenchmarkCompactNative$/^format9$/^lookup$' -count=3
+          go test -tags purego ./volume -run '^$' -bench '^BenchmarkCompactNative$/^format9$/^lookup$' -count=3

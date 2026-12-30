@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//go:build !amd64 || purego
+//go:build (!amd64 && !arm64) || purego
 
 package volume
 
