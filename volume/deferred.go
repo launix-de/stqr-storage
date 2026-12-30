@@ -2,7 +2,6 @@
 package volume
 
 import (
-	"crypto/sha256"
 	"errors"
 	"io"
 	"sync"
@@ -370,21 +369,39 @@ func (v *Volume) flushDeferredIO() error {
 	if err != nil {
 		return err
 	}
-	offsets := make([]uint64, 0, g.protectedPages)
-	err = g.store.eachRetained(func(off uint64, flag byte, page []byte) error {
-		switch flag {
+	if err = g.store.usable(); err != nil {
+		return err
+	}
+	if redoFrames(g.protectedPages) > g.journal.n/PageSize {
+		return ErrCorrupt
+	}
+	credit, err := v.reserveControl(3*PageSize + g.protectedPages*8)
+	if err != nil {
+		return err
+	}
+	if credit != nil {
+		defer credit.Release()
+	}
+	// Visit each retained extent once. Direct allocations already reside at
+	// their final address and need neither a redo copy nor a write here.
+	protected := make([]*immutablePages, 0, g.protectedPages)
+	var pages uint64
+	g.store.walks++
+	err = walkExtents(g.store.root, 0, ^uint64(0), func(ext *immutablePages) error {
+		switch ext.flag {
 		case dirtyDirect:
 			return nil
 		case dirtyFree:
-			if overlap(allocation{off, PageSize, false}, g.journal) {
+			if overlap(allocation{ext.off, uint64(len(ext.page)), false}, g.journal) {
 				return nil
 			}
-			return v.rawWrite(page[:min(uint64(PageSize), v.limit-off)], off)
+			return v.rawWrite(ext.page[:min(uint64(len(ext.page)), v.limit-ext.off)], ext.off)
 		case dirtyProtected:
-			if off < treeStart {
+			if ext.off < treeStart {
 				return ErrCorrupt
 			}
-			offsets = append(offsets, off)
+			protected = append(protected, ext)
+			pages += uint64(len(ext.page) / PageSize)
 			return nil
 		default:
 			return ErrCorrupt
@@ -393,74 +410,18 @@ func (v *Volume) flushDeferredIO() error {
 	if err != nil {
 		return err
 	}
-	if uint64(len(offsets)) != g.protectedPages {
+	if pages != g.protectedPages {
 		return ErrCorrupt
 	}
-	payload := newRedoImage(header, offsets, func(off uint64) ([]byte, error) { page, _, err := g.store.get(off); return page, err })
-	credit, err := v.reserveControl(uint64(3*PageSize + len(offsets)*16))
+	err = v.writeCheckpoint(&v.sb, header, checkpointImage{
+		pages:   pages,
+		address: func(i uint64) uint64 { return g.journal.off + i*PageSize },
+		spans:   len(protected),
+		span:    func(i int) (uint64, []byte, error) { p := protected[i]; return p.off, p.page, nil },
+	})
 	if err != nil {
 		return err
 	}
-	if credit != nil {
-		defer credit.Release()
-	}
-	digest := sha256.New()
-	count := (payload.size + PageSize - 17) / (PageSize - 16)
-	if uint64(count)*PageSize > g.journal.n {
-		return ErrCorrupt
-	}
-	for i := int64(0); i < count; i++ {
-		page := make([]byte, PageSize)
-		if i+1 < count {
-			diskOrder.PutUint64(page, g.journal.off+uint64(i+1)*PageSize)
-		}
-		from := i * (PageSize - 16)
-		size := min(int64(PageSize-16), payload.size-from)
-		if _, err = payload.ReadAt(page[16:16+size], from); err != nil {
-			return err
-		}
-		digest.Write(page[16 : 16+size])
-		diskOrder.PutUint32(page[8:], uint32(size))
-		diskOrder.PutUint32(page[12:], checksum(page[16:]))
-		if err = v.rawWrite(page, g.journal.off+uint64(i)*PageSize); err != nil {
-			return err
-		}
-	}
-	if err = v.rawSync(); err != nil {
-		return err
-	}
-	anchor := make([]byte, PageSize)
-	copy(anchor, "STQRCMT2")
-	diskOrder.PutUint64(anchor[8:], v.sb.Generation)
-	diskOrder.PutUint64(anchor[16:], g.journal.off)
-	diskOrder.PutUint64(anchor[24:], uint64(payload.size))
-	copy(anchor[32:64], digest.Sum(nil))
-	copy(anchor[64:80], v.sb.Identity.VolumeID[:])
-	diskOrder.PutUint32(anchor[PageSize-4:], checksum(anchor[:PageSize-4]))
-	if err = v.rawWrite(anchor, uint64(2+int(v.sb.Generation%2))*PageSize); err != nil {
-		return err
-	}
-	if err = v.rawSync(); err != nil {
-		return err
-	}
-	if err = g.store.eachRetained(func(off uint64, flag byte, page []byte) error {
-		if flag != 2 {
-			return nil
-		}
-		return v.rawWrite(page[:min(uint64(PageSize), v.limit-off)], off)
-	}); err != nil {
-		return err
-	}
-	if err = v.rawSync(); err != nil {
-		return err
-	}
-	if err = v.rawWrite(header, v.sb.Generation%2*PageSize); err != nil {
-		return err
-	}
-	if err = v.rawSync(); err != nil {
-		return err
-	}
-	v.durableGeneration = v.sb.Generation
 	v.deferred = nil
 	return nil
 }
