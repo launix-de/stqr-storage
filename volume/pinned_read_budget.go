@@ -15,7 +15,10 @@ func (v *Volume) reserveReadView(o *object, offset, length uint64) (*memorybudge
 	}
 	end := offset + length
 	cost := uint64(512)
-	for _, span := range o.Spans {
+	for _, span := range o.spansFrom(offset) {
+		if span.Offset >= end {
+			break
+		}
 		from, to := max(offset, span.Offset), min(end, span.Offset+span.Length)
 		if from >= to {
 			continue

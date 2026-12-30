@@ -218,6 +218,7 @@ func testPhysicalQuotaHandoff(t *testing.T, pendingAfterRestart bool) {
 		for {
 			var credits, used uint64
 			var snapshots []snapshot
+			var wait *quotaLedgerWait
 			func() {
 				// Observe both allowances at one instant. No peer calls or
 				// recovery waits run while either node's admission is held.
@@ -237,6 +238,9 @@ func testPhysicalQuotaHandoff(t *testing.T, pendingAfterRestart bool) {
 							t.Fatal(err)
 						}
 						a, err := n.node.quotaAllowance(client.ID(b.ID()))
+						if errors.As(err, &wait) {
+							return
+						}
 						if err != nil {
 							t.Fatal(err)
 						}
@@ -267,10 +271,22 @@ func testPhysicalQuotaHandoff(t *testing.T, pendingAfterRestart bool) {
 						t.Fatal(err)
 					}
 					u, e := bucket.physicalUsage()
+					if e != nil {
+						t.Fatal(e)
+					}
 					a, ae := n.node.quotaAllowance(client.ID(b.ID()))
+					if errors.As(ae, &wait) {
+						return
+					}
+					if ae != nil || u > a {
+						t.Fatal("physical allowance invariant", n.node.cfg.Node.ID, "source", source.node.cfg.Node.ID, "used/credits", u, a, "allocation", findQuota(n.node.currentSystem.Load(), client.ID(b.ID())), "range image", n.node.quotaRanges.Load(), ae)
+					}
 					state := snapshot{node: n.node.cfg.Node.ID, allowance: a, used: u, allocation: findQuota(n.node.currentSystem.Load(), client.ID(b.ID())), ranges: n.node.quotaRanges.Load()}
 					ledger := n.node.quotas.ledger
-					ledger.mu.Lock()
+					if !ledger.mu.TryLock() {
+						wait = &quotaLedgerWait{ledger: ledger}
+						return
+					}
 					state.sequence = ledger.sequence
 					for _, transfer := range ledger.outgoing {
 						state.outgoing = append(state.outgoing, *transfer)
@@ -280,13 +296,18 @@ func testPhysicalQuotaHandoff(t *testing.T, pendingAfterRestart bool) {
 					}
 					ledger.mu.Unlock()
 					snapshots = append(snapshots, state)
-					if e != nil || ae != nil || u > a {
-						t.Fatal("physical allowance invariant", n.node.cfg.Node.ID, "source", source.node.cfg.Node.ID, "used/credits", u, a, "allocation", findQuota(n.node.currentSystem.Load(), client.ID(b.ID())), "range image", n.node.quotaRanges.Load(), e, ae)
-					}
 					credits += a
 					used += u
 				}
 			}()
+			// Contention yields no allowance. Drop both node locks before
+			// waiting and retry the entire observation, never a completed debit.
+			if wait != nil {
+				if err := wait.wait(ctx); err != nil {
+					t.Fatal("quota observation", err)
+				}
+				continue
+			}
 			dump := func() {
 				for _, state := range snapshots {
 					t.Logf("quota observation: node=%s allowance=%d used=%d sequence=%d allocation=%+v ranges=%+v outgoing=%+v incoming=%+v", state.node, state.allowance, state.used, state.sequence, state.allocation, state.ranges, state.outgoing, state.incoming)

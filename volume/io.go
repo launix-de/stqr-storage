@@ -19,6 +19,7 @@ type FileIO struct {
 	opened   os.FileInfo // stable identity of the exclusively held descriptor
 	path     string      // absolute original name; never follow a replacement inode
 	mapMu    sync.RWMutex
+	advice   volumeAdvice
 	mapping  []byte // demand-paged, shared; mapping changes require Volume exclusivity
 	size     int64
 	once     sync.Once
@@ -91,7 +92,7 @@ func (f *FileIO) ReadAt(p []byte, off int64) (int, error) {
 	if off >= int64(len(f.mapping)) {
 		return 0, io.EOF
 	}
-	prefetchVolumeRange(f.mapping, int(off), min(len(p), len(f.mapping)-int(off)))
+	f.prefetchVolumeRange(int(off), min(len(p), len(f.mapping)-int(off)))
 	n := copy(p, f.mapping[off:])
 	if n < len(p) {
 		return n, io.EOF
@@ -345,6 +346,7 @@ func (f *FileIO) borrowAt(off uint64, n int) ([]byte, int, error) {
 	if n < 0 || off > uint64(len(f.mapping)) || uint64(n) > uint64(len(f.mapping))-off {
 		return nil, 0, ErrRange
 	}
+	f.prefetchVolumeRange(int(off), n)
 	return f.mapping[off : off+uint64(n) : off+uint64(n)], n, nil
 }
 

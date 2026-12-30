@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"sync"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -21,25 +22,63 @@ var errObjectResponseSent = errors.New("object response already sent")
 const maxMappedDownloadSegments = 16
 
 type borrowedWriteResult struct {
-	read   *bucketReadPin
-	sent   bool
-	status int
-	err    error
-}
-type borrowedWriteJob struct {
-	run  func() borrowedWriteResult
-	done chan borrowedWriteResult
+	transferred uint64
+	sent        bool
+	err         error
 }
 
-// Queue only an operation, never a borrowed slice or an acquired read handle.
-// The writer returns the immutable pin to dispatch when a stream or buffered
-// reply is needed. A clone miss is resolved outside the socket writer.
-// Keep the immutable read pin through the last Write. TCPConn parks the
-// writer on EAGAIN and resumes at the first unsent byte through Go netpoll.
-// There is no storage stripe or volume mutex across this wait.
+// Only the frame write is serialized. The request worker keeps the read
+// view alive through completion, including cancellation during a write.
+type borrowedWriteJob struct {
+	ws     *wsSession
+	ctx    context.Context
+	header []byte
+	view   volume.ReadView
+	done   chan borrowedWriteResult
+}
+
+var frameCompletions = sync.Pool{New: func() any { return make(chan borrowedWriteResult, 1) }}
+
+func (job borrowedWriteJob) run() borrowedWriteResult {
+	ws, ctx := job.ws, job.ctx
+	if err := ctx.Err(); err != nil {
+		return borrowedWriteResult{err: err}
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	if end, ok := ctx.Deadline(); ok && end.Before(deadline) {
+		deadline = end
+	}
+	ws.conn.SetWriteDeadline(deadline)
+	stop := context.AfterFunc(ctx, ws.close)
+	defer stop()
+
+	writer, err := ws.conn.NextWriter(websocket.BinaryMessage)
+	var n uint64
+	if err == nil {
+		n, err = writeMappedFrame(writer, job.header, job.view)
+	}
+	if err != nil {
+		// Never append an error frame after partial success.
+		ws.close()
+	}
+	return borrowedWriteResult{sent: true, transferred: n, err: err}
+}
+
+func (ws *wsSession) writeReadyView(ctx context.Context, header []byte, view volume.ReadView) borrowedWriteResult {
+	done := frameCompletions.Get().(chan borrowedWriteResult)
+	defer frameCompletions.Put(done)
+	select {
+	case <-ctx.Done():
+		return borrowedWriteResult{err: ctx.Err()}
+	case <-ws.done:
+		return borrowedWriteResult{err: context.Canceled}
+	case ws.borrowedWrites <- borrowedWriteJob{ws, ctx, header, view, done}:
+		// Exactly one writer owns this job after admission. Always join it.
+		return <-done
+	}
+}
+
 func (ws *wsSession) directObjectDownload(ctx context.Context, m client.Message, p principal, op *objectMutation, length uint64, condition *volume.Options, runtime client.ID) (bool, int, *bucketReadPin, error) {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
 	// Skip already cancelled downloads.
 	select {
 	case <-ctx.Done():
@@ -47,31 +86,6 @@ func (ws *wsSession) directObjectDownload(ctx context.Context, m client.Message,
 	case <-ws.done:
 		return false, 0, nil, context.Canceled
 	default:
-	}
-	if _, err := op.bucket.authorize(p, BucketRead); err != nil {
-		return false, 0, nil, err
-	}
-	job := borrowedWriteJob{done: make(chan borrowedWriteResult, 1)}
-	job.run = func() borrowedWriteResult {
-		sent, status, pin, err := ws.writeMappedObject(ctx, m, p, op, length, condition, runtime)
-		return borrowedWriteResult{sent: sent, status: status, read: pin, err: err}
-	}
-	select {
-	case <-ctx.Done():
-		return false, 0, nil, ctx.Err()
-	case <-ws.done:
-		return false, 0, nil, context.Canceled
-	case ws.borrowedWrites <- job:
-	}
-	// Once admitted, wait for the writer to release or return its pin even if cancellation
-	// races completion. Closing the connection interrupts its bounded socket write.
-	result := <-job.done
-	return result.sent, result.status, result.read, result.err
-}
-
-func (ws *wsSession) writeMappedObject(ctx context.Context, m client.Message, p principal, op *objectMutation, length uint64, condition *volume.Options, runtime client.ID) (sent bool, responseStatus int, fallback *bucketReadPin, resultErr error) {
-	if err := ctx.Err(); err != nil {
-		return false, 0, nil, err
 	}
 	b := op.bucket
 	// Match checked copies: local physical records remain authoritative even
@@ -95,37 +109,16 @@ func (ws *wsSession) writeMappedObject(ctx context.Context, m client.Message, p 
 		return false, 0, localBucketRead(pin), nil
 	}
 	defer credit.Release()
-	defer pin.Close()
 	ws.server.ioPriority.users.Add(1)
 	defer ws.server.ioPriority.users.Add(-1)
 	status := 200
 	if m.Opcode == 0x0101 {
 		status = 206
 	}
-	started := false
-	var transferred uint64
-	var captured []byte
-	var header []byte
-	send := func(view volume.ReadView) error {
-		deadline := time.Now().Add(10 * time.Second)
-		if end, ok := ctx.Deadline(); ok && end.Before(deadline) {
-			deadline = end
-		}
-		ws.conn.SetWriteDeadline(deadline)
-		stop := context.AfterFunc(ctx, ws.close)
-		defer stop()
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		started = true
-		writer, err := ws.conn.NextWriter(websocket.BinaryMessage)
-		if err != nil {
-			return err
-		}
-		transferred, err = writeMappedFrame(writer, header, view)
-		return err
-	}
+	var result borrowedWriteResult
+	var captured, header []byte
 	if !pin.Valid() {
+		pin.Close()
 		return false, 0, nil, fail(503, "object changed before download; retry")
 	}
 	err = pin.WithReadView(func(view volume.ReadView) error {
@@ -157,23 +150,22 @@ func (ws *wsSession) writeMappedObject(ctx context.Context, m client.Message, p 
 		if captured != nil {
 			return nil
 		}
-		return send(view)
+		result = ws.writeReadyView(ctx, header, view)
+		return result.err
 	})
 
 	pin.Close() // Release the pin only after its consumer callback returns.
 	if err == nil && captured != nil {
 		// The captured view is now owned. Network backpressure no longer holds
 		// the volume lock, and concurrent writes cannot alter this response.
-		err = send(volume.ReadView{Length: uint64(len(captured)), Segments: []volume.ReadSegment{{Data: captured, Length: uint64(len(captured))}}})
+		result = ws.writeReadyView(ctx, header, volume.ReadView{Length: uint64(len(captured)), Segments: []volume.ReadSegment{{Data: captured, Length: uint64(len(captured))}}})
 	}
-	b.recordTraffic(p, transferred, 0)
-	b.recordRangeTraffic(p, op.object, transferred, 0)
-	if started && err != nil {
-		// No second error frame may follow a partially emitted success frame.
-		ws.close()
-		return true, objectStatus(err), nil, err
+	b.recordTraffic(p, result.transferred, 0)
+	b.recordRangeTraffic(p, op.object, result.transferred, 0)
+	if result.err != nil {
+		return result.sent, objectStatus(result.err), nil, result.err
 	}
-	return started, status, nil, err
+	return result.sent, status, nil, err
 }
 
 // The payload is passed straight to Write, without joining it to the header.

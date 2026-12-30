@@ -131,3 +131,40 @@ func benchmarkMappedCopy(b *testing.B, positioned bool) {
 }
 func BenchmarkMmapCopyTo(b *testing.B)   { benchmarkMappedCopy(b, false) }
 func BenchmarkReadAtCopyTo(b *testing.B) { benchmarkMappedCopy(b, true) }
+
+// Repeatedly resolve a warm pinned range. This times view construction,
+// including mmap hints, separately from sending or copying payload bytes.
+func BenchmarkWarmMappedView(b *testing.B) {
+	v, err := New(filepath.Join(b.TempDir(), "payload"), 32<<20, SSD)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer v.Close()
+	key := testKey(91)
+	if _, err := testPut(v, key, make([]byte, BlockSize), Options{}); err != nil {
+		b.Fatal(err)
+	}
+	pin, err := v.PinRead(key, 0, BlockSize, nil)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer pin.Close()
+	for _, tc := range []struct {
+		name string
+		n    uint64
+	}{{"page", PageSize}, {"MiB", BlockSize}} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				if err := pin.WithRangeView(0, tc.n, func(view ReadView) error {
+					if len(view.Segments) != 1 || uint64(len(view.Segments[0].Data)) != tc.n || !view.Segments[0].Borrowed {
+						return ErrCorrupt
+					}
+					return nil
+				}); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}

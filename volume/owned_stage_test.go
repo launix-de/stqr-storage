@@ -400,3 +400,49 @@ func TestImmutableOverlappingRanges(t *testing.T) {
 		check(root, want)
 	}
 }
+
+func TestOwnedStageExtentLateBudget(t *testing.T) {
+	v, err := Format(newCrash(16<<20), FormatOptions{Class: SSD})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	key := testKey(74)
+	want := bytes.Repeat([]byte{'a'}, 16*PageSize)
+	if _, err = testPut(v, key, want, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	src := bytes.Repeat([]byte{'b'}, len(want)-60)
+	if _, err = testPutRange(v, key, 37, src, Options{Accepted: true}); err != nil {
+		t.Fatal(err)
+	}
+	copy(want[37:], src)
+	clear(src)
+	o, err := v.loadObject(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	off := (o.Spans[0].Location + o.Spans[0].Skip + 37 + PageSize - 1) / PageSize * PageSize
+	first := pageLookupNode(v.deferred.store.root, off)
+	if first == nil || len(first.page) < 13*PageSize || first.owner == nil {
+		t.Fatal("missing contiguous private extent")
+	}
+	// Split the private allocation. An attached budget must not retain
+	// the entire pre-split allocation under a short surviving slice.
+	if _, err = testPutRange(v, key, 6*PageSize, []byte{'x'}, Options{Accepted: true}); err != nil {
+		t.Fatal(err)
+	}
+	want[6*PageSize] = 'x'
+	if err = v.SetMemoryBudget(memorybudget.New(16 << 20)); err != nil {
+		t.Fatal(err)
+	}
+	survivor := pageLookupNode(v.deferred.store.root, off)
+	if survivor == nil || len(survivor.page) >= len(first.page) || &survivor.page[0] == &first.page[0] {
+		t.Fatal("retained uncharged backing bytes")
+	}
+	mustGet(t, v, key, want)
+	if err = v.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	mustGet(t, v, key, want)
+}

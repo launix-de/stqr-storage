@@ -232,12 +232,16 @@ func (s *Server) executeObjects(m client.Message, ws *wsSession, p principal) ([
 	}
 	// Only buffers allocated and retained by our WebSocket reader can outlive
 	// dispatch. HTTP, synthetic requests and caller-owned slices stay borrowed.
-	var immutableFrame []byte
+	var immutableFrame, casReplacement []byte
 	if ws != nil && len(m.Body) >= volume.PageSize && (m.Opcode == 0x102 || m.Opcode == 0x103 || m.Opcode == 0x108) {
 		ws.memory.mu.Lock()
 		frame := ws.memory.input[inputKey]
 		if frame != nil && len(frame.data) == len(m.Body) {
 			immutableFrame = frame.data
+			if frame.casReplacement != nil {
+				casReplacement = frame.casReplacement
+				immutableFrame = casReplacement
+			}
 		}
 		ws.memory.mu.Unlock()
 	}
@@ -389,6 +393,12 @@ func (s *Server) executeObjects(m client.Message, ws *wsSession, p principal) ([
 		op.options.WholeObject = scope == 1
 		op.options = op.options.WithImmutableFrame(immutableFrame)
 		op.expected = d.Blob()
+		if casReplacement != nil {
+			if d.Done() != nil {
+				return nil, 0, fail(400, "invalid CAS comparison")
+			}
+			d.B = casReplacement
+		}
 		op.inline = d.Blob()
 		op.length = uint64(len(op.inline))
 		if scope > 1 {

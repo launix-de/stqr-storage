@@ -6,9 +6,12 @@ package volume
 import (
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -151,12 +154,23 @@ func unmapVolumeFile(data []byte) error {
 	return syscall.Munmap(data)
 }
 
-// Batch faults only for the pages covering this requested physical run.
-// Advice is best effort. A failed hint leaves ordinary demand paging intact.
-func prefetchVolumeRange(mapping []byte, off, n int) {
+// A hint can cost more than resolving a warm range. Suppress repeats
+// within the same second. This bounded filter has no bearing on the
+// bytes read: collisions and failed advice only affect readahead.
+type volumeAdvice [64]atomic.Uint64
+
+var adviceSeed = maphash.MakeSeed()
+
+func (f *FileIO) prefetchVolumeRange(off, n int) {
 	if n <= os.Getpagesize() {
 		return
 	}
 	start := off - off%os.Getpagesize()
-	_ = syscall.Madvise(mapping[start:off+n], syscall.MADV_WILLNEED)
+	key := maphash.Comparable(adviceSeed, [3]int64{int64(start), int64(off + n), time.Now().Unix()})
+	slot := &f.advice[key%uint64(len(f.advice))]
+	if slot.Load() == key {
+		return
+	}
+	slot.Store(key)
+	_ = syscall.Madvise(f.mapping[start:off+n], syscall.MADV_WILLNEED)
 }

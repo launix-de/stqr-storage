@@ -54,6 +54,11 @@ type casSuffix struct {
 	n           int
 	replacement []byte
 }
+
+// Reuse only the mailbox, never the request identity referenced by queued
+// writes and retries. Only a completed terminal delivery can return its mailbox.
+var responseMailboxes = sync.Pool{New: func() any { return make(chan wireReply, 1) }}
+
 type pendingObject struct {
 	tail *casSuffix
 	// The send queue references this attempt and byte offsets. Only the
@@ -242,7 +247,7 @@ func (t *objectTransport) roundTripParts(ctx context.Context, m Message, payload
 		}
 		defer credit.Release()
 	}
-	p := &pendingObject{tail: tail, data: payload, context: ctx, opcode: m.Opcode, reply: make(chan wireReply, 1), upload: upload != nil}
+	p := &pendingObject{tail: tail, data: payload, context: ctx, opcode: m.Opcode, reply: responseMailboxes.Get().(chan wireReply), upload: upload != nil}
 	p.sink, _ = ctx.Value(incomingSinkKey{}).(io.Writer)
 	t.mu.Lock()
 	if err := ctx.Err(); err != nil {
@@ -295,6 +300,9 @@ func (t *objectTransport) roundTripParts(ctx context.Context, m Message, payload
 			p.transfer = nil
 		}
 		p.streamMu.Unlock()
+		if p.completed.Load() {
+			responseMailboxes.Put(p.reply)
+		}
 	}
 	defer cleanup()
 	out := outboundObject{message: m, request: p}

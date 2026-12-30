@@ -312,8 +312,10 @@ func (s *Server) serveWebSocket(w http.ResponseWriter, r *http.Request, p princi
 			return
 		}
 		m, memory, e := ws.readMemoryMessage(reader)
+		var inputSize int
 		if e == nil {
-			s.netIn.Add(uint64(20 + len(m.Body)))
+			inputSize = len(m.Body) + len(memory.casReplacement)
+			s.netIn.Add(uint64(20 + inputSize))
 		}
 		if errors.Is(e, errTransportMemory) {
 			if (m.Kind == client.Continuation || m.Opcode == 7) && memory != nil && memory.parentKnown {
@@ -364,7 +366,7 @@ func (s *Server) serveWebSocket(w http.ResponseWriter, r *http.Request, p princi
 			continue
 		}
 		if m.Kind != client.Continuation && m.Opcode != 7 {
-			if !ws.tryAdmitClientMessage(m) {
+			if !ws.admitSizedClientMessage(m, false, inputSize) {
 				ws.releaseInputMemory(m)
 				if !ws.rejectMemoryMessage(m) {
 					return
