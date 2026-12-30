@@ -36,6 +36,7 @@ type ReplicaRecord struct {
 	Request               RequestRecord
 	Binding               ReplicaBinding
 	State                 ReplicaState
+	NeedsDelivery         bool // published primary still indexed by pendingKey
 	AbortStatus           uint16
 	PreviousLength        uint64
 	operation             uint8
@@ -47,6 +48,7 @@ type ReplicaRecord struct {
 // IsSnapshot identifies physical snapshot installation, whose publication does
 // not represent an application-level content mutation.
 func (r ReplicaRecord) IsSnapshot() bool { return r.operation == opSnapshot }
+func (r ReplicaRecord) Operation() uint8 { return r.operation }
 func (r ReplicaRecord) IsAppend() bool   { return r.operation == opAppend }
 
 const replicaBytes = 256
@@ -313,9 +315,10 @@ func (h *Handle) scanReplicaWork(end byte, fn func(ReplicaRecord) error) error {
 					if r.State != ReplicaPublished || r.IsAppend() || x.Key != cleanupKey(r.Request.ID) {
 						return ErrCorrupt
 					}
-				} else if r.State == ReplicaPublished || x.Key != pendingKey(r.Request.Key) {
+				} else if x.Key != pendingKey(r.Request.Key) {
 					return ErrCorrupt
 				}
+				r.NeedsDelivery = x.Key[0] == 3 && r.State == ReplicaPublished
 				out = append(out, r)
 				if len(out) == 128 {
 					return stop
@@ -340,7 +343,7 @@ func (h *Handle) scanReplicaWork(end byte, fn func(ReplicaRecord) error) error {
 		}
 		last := rows[len(rows)-1]
 		cursor := pendingKey(last.Request.Key)
-		if last.State == ReplicaPublished {
+		if last.State == ReplicaPublished && !last.NeedsDelivery {
 			cursor = cleanupKey(last.Request.ID)
 		}
 		after = &cursor
@@ -383,6 +386,35 @@ func (h *Handle) PublishReplicaWithOptions(id ID, binding ReplicaBinding, opts O
 // PublishPrimaryReplica schedules receipt cleanup in the publication transaction.
 func (h *Handle) PublishPrimaryReplica(id ID, binding ReplicaBinding, opts Options) (Result, error) {
 	return h.publishReplica(id, binding, opts, true, ReplicaDecided)
+}
+
+// PublishForDelivery keeps the existing pending key until required copies
+// catch up. This pins write ordering across restart and placement changes.
+func (h *Handle) PublishForDelivery(id ID, binding ReplicaBinding, opts Options) (Result, error) {
+	return h.publishReplica(id, binding, opts, true, ReplicaPrepared)
+}
+
+func (h *Handle) FinishDelivery(id ID, binding ReplicaBinding) error {
+	return withReplicaMutation(h, id, true, func(v *Volume, r ReplicaRecord) error {
+		if r.State != ReplicaPublished || r.Binding != binding {
+			return ErrPrecondition
+		}
+		ptr, err := v.lookup(pendingKey(r.Request.Key))
+		if err != nil || ptr != r.base {
+			return err
+		}
+		t := v.transaction()
+		defer t.close()
+		if err = t.remove(&t.sb.ObjectRoot, pendingKey(r.Request.Key)); err != nil {
+			return err
+		}
+		if !r.IsAppend() {
+			if err = t.set(&t.sb.ObjectRoot, cleanupKey(id), r.base); err != nil {
+				return err
+			}
+		}
+		return t.commit(true)
+	})
 }
 
 // ApplyReplicaCommit consumes an authenticated decision from the owner.
@@ -492,13 +524,15 @@ func (h *Handle) publishReplica(id ID, binding ReplicaBinding, opts Options, pri
 		if err = t.saveReplica(&r); err != nil {
 			return Result{}, err
 		}
-		if primary && !r.IsAppend() {
-			if err = t.set(&t.sb.ObjectRoot, cleanupKey(id), r.base); err != nil {
+		if !(primary && minimum == ReplicaPrepared) {
+			if primary && !r.IsAppend() {
+				if err = t.set(&t.sb.ObjectRoot, cleanupKey(id), r.base); err != nil {
+					return Result{}, err
+				}
+			}
+			if err = t.remove(&t.sb.ObjectRoot, pendingKey(r.Request.Key)); err != nil {
 				return Result{}, err
 			}
-		}
-		if err = t.remove(&t.sb.ObjectRoot, pendingKey(r.Request.Key)); err != nil {
-			return Result{}, err
 		}
 		if err = t.commit(true); err != nil {
 			return Result{}, err

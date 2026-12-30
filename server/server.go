@@ -76,6 +76,7 @@ type Server struct {
 	writeEpochProofPath    string
 	writeEpochReady        bool
 	writeEpochRestored     bool
+	recheckReplicas        bool
 	started                time.Time
 	netIn, netOut          atomic.Uint64
 	sequence               atomic.Uint64
@@ -290,6 +291,9 @@ func Open(opts Options) (s *Server, err error) {
 		}
 	}
 	s.restoreWritebackEpoch(epochProof)
+	if !s.writeEpochRestored && len(s.volumes) > 0 {
+		s.recheckReplicas = true
+	}
 	newSystem := s.system == nil
 	if newSystem {
 		v, e := volume.New(filepath.Join(s.volumesDir, "admin"), c.SystemVolumeBytes, volume.HDD)

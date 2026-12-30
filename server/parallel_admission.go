@@ -558,7 +558,7 @@ func (s *Server) restorePendingMutationQuotas(ctx context.Context, stores ...*vo
 			if e := ctx.Err(); e != nil {
 				return e
 			}
-			if record.State == volume.ReplicaAborted {
+			if record.State == volume.ReplicaAborted || record.NeedsDelivery {
 				return nil
 			}
 			key := record.Request.Key

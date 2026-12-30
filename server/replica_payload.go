@@ -31,7 +31,7 @@ func (s *Server) newReplicaPayload(store *volume.Volume, header replicaHeader) (
 	opts.PayloadAllowance = func(current []volume.BucketStorage) uint64 {
 		return subtractCapacity(s.bucketVolumeGuarantee(client.ID(key.Bucket), device, current), s.importReserved(client.ID(key.Bucket), device))
 	}
-	if header.Opcode == 7 || header.OwnerOperation != 0 && header.Base == nil {
+	if header.Opcode == 7 || header.OwnerOperation != 0 && header.Base == nil && !header.Deferred {
 		if header.Snapshot == nil {
 			spool.Close()
 			return nil, client.ErrProtocol

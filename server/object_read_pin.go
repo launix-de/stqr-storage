@@ -174,6 +174,9 @@ func (b *Bucket) pinLocalReadPermission(ctx context.Context, p principal, id vol
 	if permission != BucketRead && (length != 0 || condition != nil) {
 		return nil, BucketDescription{}, volume.Info{}, ErrBucketForbidden
 	}
+	if err := b.admitRestartedCopy(ctx, p, permission, volume.Key{Bucket: b.ID(), Object: id}); err != nil {
+		return nil, BucketDescription{}, volume.Info{}, err
+	}
 	for {
 		admission, err := acquireObjectAdmission(ctx, b, p, id, volume.ID{}, false, nil)
 		if err != nil {

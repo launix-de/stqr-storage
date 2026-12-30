@@ -21,13 +21,22 @@ func (v *Volume) PinReplicaRead(key Key, request ID, guard *stripelock.Guard) (*
 	return v.PinReadChecked(key, 0, ^uint64(0), Options{replicaRead: &request}, guard)
 }
 
+func (v *Volume) PinReadForDelivery(key Key, id ID) (*PinnedRead, error) {
+	var mask stripelock.Set
+	mask.Add(stripelock.Object(key.Bucket, key.Object), false)
+	mask.Add(stripelock.Identity(id[:]), false)
+	g := stripelock.Acquire(mask)
+	defer g.Close()
+	return v.PinReplicaRead(key, id, g)
+}
+
 // PrepareReplicaPut installs the authenticated primary's complete result as a
 // replacement, without evaluating CAS or APPEND against this copy. The receipt
 // retains the original operation fingerprint and result (including APPEND's
 // offset); the ordinary durable pending-key/decision protocol orders publication.
 // This is a trusted replication API, not an application mutation entry point.
 func (h *Handle) PrepareReplicaPut(record RequestRecord, operation uint8, source ExtentSource, opts Options, binding ReplicaBinding) (Result, error) {
-	if record.ID == (ID{}) || (operation != opAppend && operation != opCAS) || record.Result.Info.Deleted || binding.Epoch == 0 || binding.Sequence == 0 || binding.SetHash == ([32]byte{}) {
+	if record.ID == (ID{}) || (operation != opAppend && operation != opCAS && operation != opPutRange) || record.Result.Info.Deleted || binding.Epoch == 0 || binding.Sequence == 0 || binding.SetHash == ([32]byte{}) {
 		return Result{}, ErrRange
 	}
 	opts.RequestID = record.ID
@@ -42,12 +51,12 @@ func (h *Handle) PrepareReplicaPut(record RequestRecord, operation uint8, source
 // PrepareReplicaReplacement accepts one complete PUT from the authenticated
 // owner. Reuse its request fingerprint as for a resolved range. The follower
 // still checks preconditions, admission, binding and the resulting metadata.
-func (h *Handle) PrepareReplicaReplacement(record RequestRecord, src io.Reader, opts Options, binding ReplicaBinding) (Result, error) {
-	if record.ID == (ID{}) || record.Result.Info.Deleted || record.Result.Offset != 0 {
+func (h *Handle) PrepareReplicaReplacement(record RequestRecord, operation uint8, src io.Reader, opts Options, binding ReplicaBinding) (Result, error) {
+	if record.ID == (ID{}) || record.Result.Info.Deleted || record.Result.Offset != 0 || operation != opPut && operation != opCAS && operation != opAppend {
 		return Result{}, ErrRange
 	}
 	opts.RequestID = record.ID
-	opts.replicaPut = &replicaPut{record, opPut}
+	opts.replicaPut = &replicaPut{record, operation}
 	return h.PrepareMutation(opPut, record.Key, 0, record.Result.Info.Length, src, nil, opts, binding)
 }
 
@@ -55,7 +64,7 @@ func (h *Handle) PrepareReplicaReplacement(record RequestRecord, src io.Reader, 
 // Keep the original operation and receipt for replay and recovery, without
 // executing an append or comparing the client's predicate on the follower.
 func (h *Handle) PrepareReplicaRange(record RequestRecord, operation uint8, length uint64, src io.Reader, opts Options, binding ReplicaBinding) (Result, error) {
-	if record.ID == (ID{}) || (operation != opAppend && operation != opCAS) || record.Result.Info.Deleted || record.Result.Offset > record.Result.Info.Length || length > record.Result.Info.Length-record.Result.Offset {
+	if record.ID == (ID{}) || (operation != opAppend && operation != opCAS && operation != opPutRange) || record.Result.Info.Deleted || record.Result.Offset > record.Result.Info.Length || length > record.Result.Info.Length-record.Result.Offset {
 		return Result{}, ErrRange
 	}
 	opts.RequestID = record.ID

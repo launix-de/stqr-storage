@@ -325,7 +325,7 @@ func (v *Volume) forgetRequestsLocked(ids []ID) error {
 		if hasReplica && r.State != ReplicaPublished && r.State != ReplicaAborted {
 			return ErrBusy
 		}
-		if hasReplica && r.State == ReplicaAborted {
+		if hasReplica {
 			pending, err := v.lookup(pendingKey(r.Request.Key))
 			if err != nil {
 				return err

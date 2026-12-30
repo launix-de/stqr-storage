@@ -1055,8 +1055,13 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 		preparedStore = v
 		header := replicaHeader{Volume: v.Identity().VolumeID, Request: record.Request, Binding: record.Binding, Opcode: replicaOpcode(opcode), Offset: offset, Length: length, Expected: expected, Options: opt, Snapshot: snapshotInfo}
 
+		// Small inline writes cost less than reserving a separate stream.
+		whole := opcode == 0x0102 || opcode == 0x0108 && opt.WholeObject || opcode == 0x0104 && record.Request.Result.Offset == 0
+		delta := (opcode == 0x0103 || opcode == 0x0104 || opcode == 0x0108) && exists && !old.Deleted && old.Generation != 0
+		deferCopy := record.State == volume.ReplicaPrepared && opt.Accepted && length >= 64<<10 &&
+			len(d.ClonePeers) == 0 && (whole || delta) && s.replicas.supports(replicatedEntry, client.CapabilityReplicaDelivery)
 		var transferPin *volume.PinnedRead
-		if (opcode == 0x0104 || opcode == 0x0108) && record.State == volume.ReplicaPrepared {
+		if !deferCopy && (opcode == 0x0104 || opcode == 0x0108) && record.State == volume.ReplicaPrepared {
 			pin, pinErr := v.PinReplicaRead(key, opt.RequestID, publicationGuard)
 			if pinErr != nil {
 				return result, pinErr
@@ -1106,8 +1111,29 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 		// The native PREPARED/pending-key record prevents a different operation
 		// overtaking this one. Its private payload is pinned by the source owner.
 		// Waiting for peer ACKs needs neither object/request guards nor opMu.
+
 		if record.State == volume.ReplicaPrepared {
-			if transferPin == nil || header.Base != nil {
+			if deferCopy {
+				s.replicas.reserving.Add(1)
+				defer s.replicas.reserving.Add(-1)
+				header = deliveryHeader(record)
+				if !whole {
+					header.Base = &old
+					header.Opcode, header.Offset, header.Length = 2, record.Request.Result.Offset, length
+				}
+				e = s.replicas.preparePeers(ctx, replicatedEntry, header, nil)
+				if errors.Is(e, errReplicaBase) {
+					// The follower cannot use the range. Repair from the exact prepared image.
+					deferCopy = false
+					header.Deferred = false
+					pin, err := v.PinReadForDelivery(key, opt.RequestID)
+					if err != nil {
+						return result, err
+					}
+					e = s.replicas.prepareImage(ctx, replicatedEntry, &header, pin)
+					pin.Close()
+				}
+			} else if transferPin == nil || header.Base != nil {
 				e = s.replicas.preparePeers(ctx, replicatedEntry, header, src.(io.ReadSeeker))
 			}
 			if transferPin != nil && (header.Base == nil || errors.Is(e, errReplicaBase)) {
@@ -1130,6 +1156,35 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 				return result, fail(503, "replica decision is frozen for explicit exclusion")
 			}
 			h, e = tryObjectHandle(v, true, opt.Accepted, publicationGuard)
+			if e == nil && deferCopy {
+				if prior, ok, err := h.ReplicaStatus(opt.RequestID); err != nil || !ok || prior.Binding != record.Binding || prior.Request != record.Request {
+					h.Close()
+					if err != nil {
+						return result, err
+					}
+					return result, volume.ErrPrecondition
+				} else if prior.State == volume.ReplicaPublished {
+					h.Close()
+					touchConnectionVolume(ctx, v, v.Header().Generation)
+					return prior.Request.Result, nil
+				}
+				result, e = h.PublishForDelivery(opt.RequestID, record.Binding, opt)
+				if e == nil {
+					generation := v.Header().Generation
+					s.replicas.startDelivery(v, record, replicatedEntry, generation, header)
+					s.recordAccepted(b.ID(), v, generation)
+					touchConnectionVolume(ctx, v, generation)
+					s.noteBucketUsagePublication(key.Bucket)
+					if s.objectSubscriptions.watched(key) {
+						s.objectSubscriptions.publish(key, result.Info, h, v)
+					}
+				}
+				h.Close()
+				if e == nil {
+					s.finishPendingMutationQuota(opt.RequestID, key, result.Info, nil)
+				}
+				return result, e
+			}
 			if e == nil {
 				e = h.DecideReplicaWithOptions(opt.RequestID, record.Binding, opt)
 				h.Close()

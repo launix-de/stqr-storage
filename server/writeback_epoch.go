@@ -35,6 +35,7 @@ type writebackEpochBucket struct {
 	Volumes           []writebackEpochVolume
 }
 type writebackEpochCut struct {
+	RecheckReplicas                     bool `json:",omitempty"`
 	Node, Cluster, OSBoot, Epoch, Nonce client.ID
 	Volumes                             []writebackEpochVolume
 	Buckets                             []writebackEpochBucket
@@ -162,6 +163,13 @@ func publishWritebackEpoch(path string, proof *writebackEpochProof) {
 }
 
 func (s *Server) captureWritebackEpoch() *writebackEpochProof {
+	if s.replicas != nil {
+		blocked := false
+		s.replicas.blocked.Range(func(_, _ any) bool { blocked = true; return false })
+		if blocked {
+			return nil
+		}
+	}
 	if !s.writeEpochReady || s.writeEpochOSBoot == (client.ID{}) {
 		return nil
 	}
@@ -170,6 +178,7 @@ func (s *Server) captureWritebackEpoch() *writebackEpochProof {
 		return nil
 	}
 	proof := &writebackEpochProof{Cut: writebackEpochCut{Node: client.ID(newVolumeID(s.cfg.Node.ID)), Cluster: client.ID(newVolumeID(s.cfg.ClusterID)), OSBoot: s.writeEpochOSBoot, Epoch: s.writeMarkEpoch(), Nonce: client.ID(nonce)}}
+	proof.Cut.RecheckReplicas = s.recheckReplicas
 	managed := make(map[*volume.Volume]uint64, len(s.volumes))
 	for _, m := range s.volumes {
 		identity := m.store.Identity()
@@ -184,7 +193,7 @@ func (s *Server) captureWritebackEpoch() *writebackEpochProof {
 	s.durability.mu.Lock()
 	defer s.durability.mu.Unlock()
 	for id, state := range s.durability.buckets {
-		if len(state.peers) != 0 {
+		if len(state.peers) != 0 || len(state.deliveries) != 0 {
 			return nil
 		}
 		row := writebackEpochBucket{Cuts: make(map[string]progress), ID: id, Sequence: state.sequence, Durable: state.durable}
@@ -290,5 +299,6 @@ func (s *Server) restoreWritebackEpoch(proof *writebackEpochProof) {
 	}
 	s.durability.buckets = states
 	s.writeEpoch = proof.Cut.Epoch
+	s.recheckReplicas = proof.Cut.RecheckReplicas
 	s.writeEpochRestored = true
 }

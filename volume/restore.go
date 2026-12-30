@@ -75,7 +75,7 @@ func (v *Volume) restoreCoreLocked(k Key, info Info, source ExtentSource, opts O
 	result := Result{Info: info}
 	operation := uint8(opSnapshot)
 	if put := opts.replicaPut; put != nil {
-		if opts.prepare == nil || put.record.ID != opts.RequestID || put.record.Key != k || put.record.Result.Info != info || (put.operation != opAppend && put.operation != opCAS) {
+		if opts.prepare == nil || put.record.ID != opts.RequestID || put.record.Key != k || put.record.Result.Info != info || (put.operation != opAppend && put.operation != opCAS && put.operation != opPutRange) {
 			return ErrRange
 		}
 		fp, result, operation = put.record.Fingerprint, put.record.Result, put.operation

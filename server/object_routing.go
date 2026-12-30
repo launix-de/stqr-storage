@@ -84,6 +84,11 @@ func (s *Server) objectOwnerVolume(bucket volume.ID, id volume.ObjectID, replica
 	}
 	for _, loc := range patch.Entries[0].Locations {
 		if (loc.Role == 0 || len(replicaRead) > 0 && replicaRead[0] && loc.Role == 1) && loc.Node == node {
+			if loc.Role == 1 && s.replicas != nil {
+				if _, blocked := s.replicas.blocked.Load(volume.Key{Bucket: bucket, Object: id}); blocked {
+					return nil, &objectRedirect{patch: patch, temporary: true}
+				}
+			}
 			if s.authorityPending(bucket, id) {
 				return nil, fail(503, "range authority checkpoint is pending")
 			}
