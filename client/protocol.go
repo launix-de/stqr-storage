@@ -45,6 +45,7 @@ const (
 	StatsRatesGet           uint16 = 0x2040 // optional admin completed-interval and weekly rates
 	BucketInfoGet           uint16 = 0x010c
 	BucketObjectList        uint16 = 0x0117
+	BucketInventory         uint16 = 0x0124
 	BucketFormatOpen        uint16 = 0x0120
 	UserQuotaGet            uint16 = 0x2041
 	UserQuotaSet            uint16 = 0x2042

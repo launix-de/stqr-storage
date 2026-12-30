@@ -296,9 +296,11 @@ return `<tr data-bucket="${b.id}"><td><div class="user-cell"><span class="bucket
   $('bucket-grants').innerHTML=grantRows.length?grantRows.map((row,i)=>{
    const u=users.find(u=>u.id===row.user),name=u?.name??'Gelöschter User';
    const user=row.draft?`<select data-grant-user="${i}" aria-label="Benutzer auswählen">${availableUsers(row).map(u=>`<option value="${u.id}" ${u.id===row.user?'selected':''}>${escape(u.name)}${u.disabled?' (deaktiviert)':''}</option>`).join('')}</select>`:`<strong>${escape(name)}</strong>`;
-   return `<tr data-grant-row="${i}"><td>${user}</td><td><select data-grant-level aria-label="${escape('Zugriff für '+name)}">${accessOptions(row.mask,escape)}</select></td><td><button type="button" class="icon-button danger-action" data-grant-remove="${i}" aria-label="${escape('Zugriff für '+name+' entfernen')}" title="Benutzer entfernen">×</button></td></tr>`;
+   const raw=!access.encrypted?'':row.draft?`<label><input type="checkbox" data-raw-grant="${i}" ${row.raw?'checked':''}> Nur Chiffretext (Backup)</label>`:(access.grants??[]).find(g=>g.user_id===row.user)?.packed_key?'':' · Nur Chiffretext';
+   return `<tr data-grant-row="${i}"><td>${user}${raw}</td><td><select data-grant-level aria-label="${escape('Zugriff für '+name)}">${accessOptions(row.mask,escape)}</select></td><td><button type="button" class="icon-button danger-action" data-grant-remove="${i}" aria-label="${escape('Zugriff für '+name+' entfernen')}" title="Benutzer entfernen">×</button></td></tr>`;
   }).join(''):'<tr><td colspan="3" class="field-note">Noch keine Benutzer freigegeben.</td></tr>';
   $('bucket-grant-add').disabled=!availableUsers(null).length;
+  for(const box of document.querySelectorAll('[data-raw-grant]'))box.onchange=()=>{grantRows[Number(box.dataset.rawGrant)].raw=box.checked};
   for(const select of document.querySelectorAll('[data-grant-user]'))select.onchange=()=>{grantRows[Number(select.dataset.grantUser)].user=select.value;renderAccess()};
   for(const control of document.querySelectorAll('[data-grant-level]'))control.onchange=()=>{
    const i=Number(control.closest('[data-grant-row]').dataset.grantRow),mask=Number(control.value);saveGrant(i,mask,!mask);
@@ -310,15 +312,16 @@ return `<tr data-bucket="${b.id}"><td><div class="user-cell"><span class="bucket
  async function saveGrant(index,mask,remove){
   const owner=access,row=grantRows[index];if(!owner||!row)return;
   if(remove&&owner.encrypted&&grantRows.length===1){$('bucket-create-dialog').close();openAction(owner.id,'delete');return}
-  const signature=`${row.user}:${mask}`;if(!grantRetry.has(signature))grantRetry.set(signature,newID());const operation=grantRetry.get(signature);
+  const signature=`${row.user}:${mask}:${!!row.raw}`;if(!grantRetry.has(signature))grantRetry.set(signature,newID());const operation=grantRetry.get(signature);
   for(const control of $('bucket-grants').querySelectorAll('input,select,button'))control.disabled=true;$('bucket-grant-add').disabled=true;$('bucket-access-error').textContent='';
   try{
-   let packedKey='';
-   if(mask&&owner.encrypted&&row.draft){
+   let packedKey=row.draft&&row.raw?'':undefined;
+   if(mask&&owner.encrypted&&row.draft&&!row.raw){
     const target=users.find(user=>user.id===row.user);if(!target?.public_key)throw Error('Für diesen Benutzer fehlt ein öffentlicher Schlüssel.');
     let key;
     if((owner.grants??[]).some(grant=>grant.packed_key))key=await acquireKey(owner);
     else{
+     if(owner.grants?.length)throw Error('Kein entschlüsselbarer Bucket-Schlüssel vorhanden. Bitte die ursprüngliche Freigabe wiederherstellen.');
      let {password}=await askCredential([target],'Erste verschlüsselte Freigabe');
      try{await verifyCredential(target,password);key=crypto.getRandomValues(new Uint8Array(32));bucketKeys.set(owner.id,key)}finally{password=''}
     }

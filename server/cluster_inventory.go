@@ -95,6 +95,9 @@ func inventoryCallError(ctx context.Context, err error) error {
 }
 
 func (b *Bucket) scanCluster(ctx context.Context, description BucketDescription, p principal, after *volume.ObjectID, limit int) ([]volume.ObjectRecord, volume.ObjectID, bool, error) {
+	return b.scanClusterPage(ctx, description, p, after, limit, false)
+}
+func (b *Bucket) scanClusterPage(ctx context.Context, description BucketDescription, p principal, after *volume.ObjectID, limit int, generations bool) ([]volume.ObjectRecord, volume.ObjectID, bool, error) {
 	if b.server.bucketAwaitingRecovery(client.ID(b.ID())) {
 		return nil, volume.ObjectID{}, false, fail(503, "bucket inventory awaits recovered volumes")
 	}
@@ -125,7 +128,11 @@ func (b *Bucket) scanCluster(ctx context.Context, description BucketDescription,
 			}
 		} else {
 			e := client.Encoder{}
-			e.U16(1)
+			if generations {
+				e.U16(2)
+			} else {
+				e.U16(1)
+			}
 			e.ID(client.ID(b.ID()))
 			actor, actorErr := parseID(p.User.ID)
 			if actorErr != nil {
@@ -167,6 +174,9 @@ func (b *Bucket) scanCluster(ctx context.Context, description BucketDescription,
 				r.Key.Bucket = b.ID()
 				copy(r.Key.Object[:], d.Take(32))
 				r.Info.Length = d.U64()
+				if generations {
+					r.Info.Generation = d.U64()
+				}
 				if previous != nil && bytes.Compare(r.Key.Object[:], previous[:]) <= 0 {
 					d.Err = client.ErrProtocol
 				}
@@ -262,7 +272,7 @@ func (s *Server) receiveBucketInventory(ctx context.Context, body []byte, actor 
 		after = &id
 	}
 	limit := d.U32()
-	if schema != 1 || d.Done() != nil || bucket == systemBucket || limit < 1 || limit > 1000 || required != BucketRead && required != BucketWrite && required != BucketAppend && required != BucketDelete {
+	if schema != 1 && schema != 2 || d.Done() != nil || bucket == systemBucket || limit < 1 || limit > 1000 || required != BucketRead && required != BucketWrite && required != BucketAppend && required != BucketDelete {
 		return nil, client.ErrProtocol
 	}
 	view := s.currentSystem.Load()
@@ -301,6 +311,9 @@ func (s *Server) receiveBucketInventory(ctx context.Context, body []byte, actor 
 	for _, record := range records {
 		e.B = append(e.B, record.Key.Object[:]...)
 		e.U64(record.Info.Length)
+		if schema == 2 {
+			e.U64(record.Info.Generation)
+		}
 	}
 	e.Bool(more)
 	if more {

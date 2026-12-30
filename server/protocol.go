@@ -418,7 +418,15 @@ func (s *Server) dispatchAs(m client.Message, ws *wsSession, p principal) ([]byt
 		return s.bufferedResponse(ctx, ws, 403, nil, "cluster peer operation required")
 	}
 
-	if !p.isAdmin() && m.Opcode != client.BucketCreate && m.Opcode != client.BucketCreateInGroup && m.Opcode != client.BucketClone && m.Opcode != client.Hello && m.Opcode != client.Ping && !(m.Opcode >= 0x0100 && m.Opcode <= client.BucketObjectList || m.Opcode == client.ObjectInvalidate || m.Opcode == client.ObjectAccepted || m.Opcode == client.BucketStatFS || m.Opcode == client.BucketSync || m.Opcode == client.ConnectionSync) {
+	if m.Opcode == client.BucketInventory {
+		result, err := s.visibleInventory(ctx, m, p)
+		if err != nil {
+			status := statusOf(err)
+			return s.bufferedResponse(ctx, ws, status, nil, err.Error())
+		}
+		return s.bufferedResponse(ctx, ws, 200, result, "")
+	}
+	if !p.isAdmin() && m.Opcode != client.BucketDelete && m.Opcode != client.BucketCreate && m.Opcode != client.BucketCreateInGroup && m.Opcode != client.BucketClone && m.Opcode != client.Hello && m.Opcode != client.Ping && !(m.Opcode >= 0x0100 && m.Opcode <= client.BucketObjectList || m.Opcode == client.ObjectInvalidate || m.Opcode == client.ObjectAccepted || m.Opcode == client.BucketStatFS || m.Opcode == client.BucketSync || m.Opcode == client.ConnectionSync) {
 		return s.bufferedResponse(ctx, ws, 403, nil, "administrator required")
 	}
 

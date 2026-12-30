@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Native, synchronous STQR v3 client. See README for the supported contract.
 #![forbid(unsafe_code)]
+pub mod account;
 mod crypto;
 mod routing;
 mod store;
@@ -11,7 +12,7 @@ use crypto::{random, Credential, Key};
 use routing::{redirect, Route};
 use std::{
     collections::HashMap,
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 pub use subscription::{Change, Subscription};
@@ -82,9 +83,13 @@ pub struct Page {
     pub after: Option<ObjectId>,
 }
 
+pub struct GenerationPage {
+    pub objects: Vec<(ObjectId, u64, u64)>,
+    pub after: Option<ObjectId>,
+}
 #[derive(Default)]
 struct Pool {
-    idle: HashMap<Url, Session>,
+    idle: HashMap<Url, Vec<Session>>,
     routes: Vec<Route>,
     pending: HashMap<Id16, (Url, Id16, u64)>,
 }
@@ -95,11 +100,25 @@ pub struct Client {
     cluster: Id16,
     seed: Url,
     user: String,
-    credential: Credential,
+    credential: Arc<Credential>,
+    raw: Option<bool>,
     format: String,
     key: Option<Key>,
     timeout: Duration,
     pool: Mutex<Pool>,
+}
+fn open_key(
+    credential: &Credential,
+    grant: Option<(String, String)>,
+    raw: Option<bool>,
+) -> Result<Option<Key>> {
+    if let Some(expected) = raw {
+        if grant.is_some() != expected {
+            return Err(Error::Protocol);
+        }
+        return Ok(None);
+    }
+    grant.map(|(b, p)| credential.open(&b, &p)).transpose()
 }
 impl Client {
     pub fn connect(
@@ -118,20 +137,30 @@ impl Client {
         {
             return Err(Error::Protocol);
         }
-        let seed = endpoint(address)?;
-        let challenge = wire::challenge(&seed, user, timeout)?;
-        let credential = Credential::derive(password, &challenge.salt)?;
-        let proof = credential.sign(user, &challenge.salt, &challenge.nonce)?;
+        account::Account::login(address, user, password, timeout)?.open(selector, format, None)
+    }
+    fn open(
+        account: &account::Account,
+        selector: &str,
+        format: &str,
+        raw: Option<bool>,
+    ) -> Result<Self> {
+        let seed = account.seed.clone();
+        let credential = account.credential.clone();
+        let timeout = account.timeout;
+        let user = &account.user;
+        let proof = account.proof()?;
         let (s, grant) = Session::open(&seed, &proof, selector, format, timeout)?;
-        let key = grant.map(|(b, p)| credential.open(&b, &p)).transpose()?;
+        let key = open_key(&credential, grant, raw)?;
         let (bucket, cluster) = (s.bucket, s.cluster);
         let mut pool = Pool::default();
-        pool.idle.insert(seed.clone(), s);
+        pool.idle.insert(seed.clone(), vec![s]);
         Ok(Self {
             bucket,
             cluster,
             seed,
-            user: user.into(),
+            raw,
+            user: user.clone(),
             credential,
             format: format.into(),
             key,
@@ -155,11 +184,21 @@ impl Client {
         if self.seed.scheme() == "wss" && url.scheme() != "wss" {
             return Err(Error::Protocol);
         }
-        let cached = self.pool.lock().unwrap().idle.remove(url);
+        let cached = self
+            .pool
+            .lock()
+            .unwrap()
+            .idle
+            .get_mut(url)
+            .and_then(Vec::pop);
         let s = if let Some(s) = cached {
             s
         } else {
-            let ch = wire::challenge(url, &self.user, self.timeout)?;
+            let ch = wire::challenge(
+                if self.raw.is_some() { &self.seed } else { url },
+                &self.user,
+                self.timeout,
+            )?;
             let proof = self.credential.sign(&self.user, &ch.salt, &ch.nonce)?;
             let (s, grant) = Session::open(
                 url,
@@ -170,10 +209,7 @@ impl Client {
             )?;
             if self.cluster != s.cluster
                 || self.bucket != s.bucket
-                || grant
-                    .map(|(b, p)| self.credential.open(&b, &p))
-                    .transpose()?
-                    != self.key
+                || open_key(&self.credential, grant, self.raw)? != self.key
             {
                 return Err(Error::Protocol);
             }
@@ -198,7 +234,8 @@ impl Client {
             .unwrap()
             .idle
             .entry(url.clone())
-            .or_insert(s);
+            .or_default()
+            .push(s);
     }
     fn control(&self, op: u16, body: &[u8]) -> Result<Reply> {
         let mut s = self.acquire(&self.seed, None)?;
@@ -228,6 +265,25 @@ impl Client {
         Ok(out)
     }
     pub fn scan(&self, after: Option<ObjectId>, limit: u32) -> Result<Page> {
+        let page = self.scan_page(after, limit, false)?;
+        Ok(Page {
+            objects: page.objects.into_iter().map(|(id, n, _)| (id, n)).collect(),
+            after: page.after,
+        })
+    }
+    pub fn scan_with_generation(
+        &self,
+        after: Option<ObjectId>,
+        limit: u32,
+    ) -> Result<GenerationPage> {
+        self.scan_page(after, limit, true)
+    }
+    fn scan_page(
+        &self,
+        after: Option<ObjectId>,
+        limit: u32,
+        generations: bool,
+    ) -> Result<GenerationPage> {
         if !(1..=1000).contains(&limit) {
             return Err(Error::Range);
         }
@@ -238,6 +294,9 @@ impl Client {
             body.extend(self.address(key)?)
         }
         body.extend(limit.to_le_bytes());
+        if generations {
+            body.push(1)
+        }
         let r = self.control(0x117, &body)?;
         let mut d = r.ok()?;
         let count = d.u32()?;
@@ -245,17 +304,26 @@ impl Client {
             return Err(Error::Protocol);
         }
         let mut objects = vec![];
+        let mut previous = after.map(|k| self.address(k)).transpose()?;
         for _ in 0..count {
             let mut id = d.array()?;
+            if previous.is_some_and(|p| id <= p) {
+                return Err(Error::Protocol);
+            }
+            previous = Some(id);
             let mut size = d.u64()?;
+            let generation = if generations { d.u64()? } else { 0 };
             if let Some(k) = &self.key {
                 id = crypto::permute(k, id, true)?;
                 size = crypto::plain_len(size)?
             }
-            objects.push((id, size))
+            objects.push((id, size, generation))
         }
         let after = if d.boolean()? {
             let id = d.array()?;
+            if previous.is_some_and(|p| id < p) || (objects.is_empty() && previous == Some(id)) {
+                return Err(Error::Protocol);
+            }
             Some(match &self.key {
                 Some(k) => crypto::permute(k, id, true)?,
                 None => id,
@@ -264,7 +332,7 @@ impl Client {
             None
         };
         d.done()?;
-        Ok(Page { objects, after })
+        Ok(GenerationPage { objects, after })
     }
     pub fn sync(&self) -> Result<()> {
         let targets = self.pool.lock().unwrap().pending.clone();
@@ -347,9 +415,19 @@ impl Client {
                     Error::Timeout
                 });
             }
-            let url = route
-                .as_ref()
-                .map_or_else(|| self.seed.clone(), |r| r.endpoint.clone());
+            let url = route.as_ref().map_or_else(
+                || self.seed.clone(),
+                |r| {
+                    if self.raw.is_none() {
+                        return r.endpoint.clone();
+                    }
+                    let mut url = self.seed.clone();
+                    url.set_path("/api/bucket-tunnel");
+                    url.query_pairs_mut()
+                        .append_pair("node", &hex::encode(r.owner));
+                    url
+                },
+            );
             let mut body = self.bucket.to_vec();
             body.extend(key);
             if let Some(r) = &route {

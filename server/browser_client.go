@@ -292,7 +292,9 @@ func (s *Server) serveBucketTunnel(w http.ResponseWriter, r *http.Request, p pri
 	}
 	upstream.SetReadLimit(client.MaxMessage)
 	up := websocket.Upgrader{Subprotocols: []string{"stqr.v3"}, CheckOrigin: s.browserOriginAllowed}
-	downstream, err := up.Upgrade(w, r, nil)
+	reply := http.Header{}
+	reply.Set(client.BucketHeader, auth.bucketID.String())
+	downstream, err := up.Upgrade(w, r, reply)
 	if err != nil {
 		return
 	}

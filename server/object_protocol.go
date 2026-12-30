@@ -203,6 +203,33 @@ func (s *Server) executeObjects(m client.Message, ws *wsSession, p principal) ([
 	if ws != nil {
 		ctx = ws.objectContext(m.ID)
 	}
+	// Yield before admission, never while holding a range or volume lock.
+	if !p.ClusterPeer && !p.cowInternal {
+		s.mu.RLock()
+		enabled := len(s.cfg.ClientPriorities) > 0
+		priority := s.cfg.ClientPriorities[p.User.Name]
+		s.mu.RUnlock()
+		q := &s.ioPriority
+		if enabled {
+			switch priority {
+			case "realtime":
+				q.realtime.Add(1)
+				defer q.realtime.Add(-1)
+			case "background":
+				if err := waitWhileBusy(ctx, func() bool { return q.realtime.Load() > 0 || q.normal.Load() > 0 }); err != nil {
+					return nil, 0, err
+				}
+			default:
+				q.normal.Add(1)
+				defer q.normal.Add(-1)
+				if q.realtime.Load() > 0 {
+					if err := waitWhileBusy(ctx, func() bool { return q.realtime.Load() > 0 }); err != nil {
+						return nil, 0, err
+					}
+				}
+			}
+		}
+	}
 	op, d, err := s.parseObjectEnvelope(m, ws, p, accepted)
 	for err != nil {
 		var wait *rangeSnapshotWait

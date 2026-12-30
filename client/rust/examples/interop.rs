@@ -27,6 +27,21 @@ fn main() -> Result<()> {
         c.sync()?;
         return Ok(());
     }
+    if mode == "gateway" {
+        let account = stqr::account::Account::login(
+            &param("URL"),
+            &param("USER_NAME"),
+            &param("PASSWORD"),
+            Duration::from_secs(8),
+        )?;
+        let raw = account.raw(c.bucket_id(), "fs", false)?;
+        let mut other = id;
+        other[0] = 144;
+        assert_eq!(raw.get(id)?.data, b"owner A");
+        assert_eq!(raw.get(other)?.data, b"owner B");
+        assert_eq!(raw.scan_with_generation(None, 10)?.objects.len(), 2);
+        return Ok(());
+    }
     if mode == "retry" {
         let (_, at) = c.append(id, b"once", pre)?;
         assert_eq!(at, 0);

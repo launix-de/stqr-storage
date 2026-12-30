@@ -27,6 +27,7 @@ type connectionAuthorization struct {
 	accountRevision      [32]byte
 	bucket               *Bucket
 	bucketID             volume.ID
+	packedKey            string
 	permissions          BucketPermissions
 	frontendPermission   BucketPermissions // private node frontend retains the original HTTP grant
 	frontendIssuer       client.ID
@@ -191,6 +192,7 @@ func (s *Server) authorizeConnectionGuarded(r *http.Request, p principal, allowU
 		auth.bucket = b
 		auth.bucketID = id
 		auth.permissions = info.Permissions
+		auth.packedKey = callerEnvelope(info.description, p.User.ID)
 		if p.frontendPermission != 0 {
 			if info.Permissions&p.frontendPermission == 0 {
 				return nil, p, ErrBucketForbidden
@@ -249,6 +251,17 @@ func (s *Server) invalidateDisallowedConnections() {
 	}
 }
 
+func callerEnvelope(d BucketDescription, user string) string {
+	if d.Encrypted {
+		for _, grant := range d.Grants {
+			if grant.UserID == user {
+				return grant.PackedKey
+			}
+		}
+	}
+	return ""
+}
+
 // Publication invalidates only connections whose effective capability changed.
 // Placement, rename and retry-receipt updates keep the bucket pointer live.
 func (s *Server) invalidateBucketConnections(b *Bucket, d BucketDescription) {
@@ -273,7 +286,7 @@ func (s *Server) invalidateBucketConnections(b *Bucket, d BucketDescription) {
 		if d.State != BucketActive {
 			permissions &= BucketRead
 		}
-		if d.DeletionComplete || d.State == BucketDeleting || permissions != auth.permissions {
+		if d.DeletionComplete || d.State == BucketDeleting || permissions != auth.permissions || auth.packedKey != callerEnvelope(d, auth.accountID) {
 			auth.invalid.Store(true)
 			s.endRevokedSubscriptions(ws)
 		}

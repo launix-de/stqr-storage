@@ -7,8 +7,9 @@ import (
 )
 
 type ObjectEntry struct {
-	ID     ObjectID
-	Length uint64
+	ID         ObjectID
+	Length     uint64
+	Generation uint64 // populated only by ScanObjectsWithGeneration
 }
 
 // ScanObjects inventories live native addresses in storage OID order, with READ or APPEND access.
@@ -22,10 +23,22 @@ func (c *Client) ScanObjects(ctx context.Context, after *ObjectID, limit uint32)
 	if err := c.ready(ctx); err != nil {
 		return nil, nil, err
 	}
-	return c.scanObjectEntries(ctx, after, limit, BucketObjectList)
+	return c.scanObjectEntries(ctx, after, limit, false)
 }
 
-func (c *Client) scanObjectEntries(ctx context.Context, after *ObjectID, limit uint32, opcode uint16) ([]ObjectEntry, *ObjectID, error) {
+// ScanObjectsWithGeneration adds the logical mutation generation. Multiple
+// writes can share a generation. Compare inclusively against a COW boundary.
+func (c *Client) ScanObjectsWithGeneration(ctx context.Context, after *ObjectID, limit uint32) ([]ObjectEntry, *ObjectID, error) {
+	if limit == 0 || limit > 1000 {
+		return nil, nil, ErrRange
+	}
+	if err := c.ready(ctx); err != nil {
+		return nil, nil, err
+	}
+	return c.scanObjectEntries(ctx, after, limit, true)
+}
+
+func (c *Client) scanObjectEntries(ctx context.Context, after *ObjectID, limit uint32, generations bool) ([]ObjectEntry, *ObjectID, error) {
 	key, encrypted := c.encryptedKey()
 	var wireAfter *ObjectID
 	if after != nil {
@@ -42,7 +55,10 @@ func (c *Client) scanObjectEntries(ctx context.Context, after *ObjectID, limit u
 		e.B = append(e.B, wireAfter[:]...)
 	}
 	e.U32(limit)
-	r, err := c.do(ctx, opcode, e.B, NewRequestID(), false, nil)
+	if generations {
+		e.Bool(true)
+	}
+	r, err := c.do(ctx, BucketObjectList, e.B, NewRequestID(), false, nil)
 	defer r.close()
 	if err != nil {
 		return nil, nil, err
@@ -68,6 +84,9 @@ func (c *Client) scanObjectEntries(ctx context.Context, after *ObjectID, limit u
 			objects = append(objects, ObjectEntry{ID: decryptObjectID(key, id), Length: length})
 		} else {
 			objects = append(objects, ObjectEntry{ID: id, Length: length})
+		}
+		if generations {
+			objects[i].Generation = d.U64()
 		}
 		copyID := id
 		previous = &copyID
