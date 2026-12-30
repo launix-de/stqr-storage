@@ -88,9 +88,15 @@ ordered storage IDs on both sides in pages of 1000 entries. Each worker
 copies a whole native object or deletes a missing key. Memory usage depends
 on parallelism and the sizes of in-flight objects. Matching IDs and lengths
 skip transfer only for generations strictly below the last successful cut.
-The destination sync precedes publication of the checkpoint. Each retained
-COW snapshot records its own grant manifest. A failed transfer leaves the
-working mirror unavailable for restore until a successful full reconciliation.
+After all workers finish, the tool calls sync once on the destination bucket
+before marking the transfer complete. A read-only pass has no pending writes
+to flush. Metadata writes rely on regular server checkpoints. A destination
+crash before the next checkpoint can lose recent catalog changes, including
+grant manifests and snapshot references.
+
+The catalog stores a grant manifest for each retained COW snapshot. If it
+marks a transfer incomplete, the working mirror remains unavailable for
+restore until a successful full reconciliation.
 Retained snapshots remain usable. This is per-bucket consistency. Coordinate
 applications that require a common cut across multiple buckets.
 

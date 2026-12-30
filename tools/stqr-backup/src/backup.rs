@@ -121,7 +121,6 @@ impl Archive {
             &serde_json::to_vec(state)?,
             Default::default(),
         )?;
-        self.meta.sync()?;
         Ok(())
     }
     fn mirror(&self, c: &Config, src: &Account, b: &Bucket, cut: &Bucket) -> Result<()> {
@@ -148,8 +147,8 @@ impl Archive {
             "source identity changed for {name}"
         );
         let target = id(&state.target)?;
-        // Persist operation IDs before sending metadata mutations. A lost
-        // reply can then be replayed before changing the mirror again.
+        // Record operation IDs so a retry can reuse them while the catalog
+        // entry is available. Catalog writes use normal server checkpoints.
         if state.creating {
             self.account
                 .create_bucket_with_id(target, &name, b.encrypted, true)?;
