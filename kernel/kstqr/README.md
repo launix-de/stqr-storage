@@ -58,6 +58,24 @@ receipts for an authorized later collector.
 The VFS exposes ordinary file operations, not a separate user-visible CAS or
 snapshot-creation API; its internal inode publication uses native object CAS.
 
+### Watching changes from another mount
+
+On plain filesystem mounts with metadata caching and INVALIDATE support,
+inotify watches can receive remote changes to cached files and directory
+entries. Watch the containing directory for editors that replace a file by
+renaming a temporary file. An inode watch stays on the original inode.
+Remote writes have no observable close operation. Use `IN_MODIFY` for direct
+writes and `IN_MOVED_TO` or `IN_CREATE` for replacement.
+
+Remote events are hints. They cover live subscriptions, and several edits
+may collapse into one observed change. Large directories need a cached
+listing to identify changed names. Eviction, memory pressure, interrupted
+transactions or a disconnect can leave gaps. Re-read state after reconnect.
+Overlay mounts only provide the normal local VFS events.
+
+Run `tools/ci/kstqr-vm.sh INOTIFY` with the guest kernel, matching headers
+and a private `TMPDIR` to test two independent mounts of a disposable bucket.
+
 Named block devices keep deterministic stripe object IDs. Overwrites update the
 same stripe objects; full-stripe discard deletes them and partial discard zeros
 the addressed range. This adapter does not implement a filesystem collector for

@@ -7,6 +7,8 @@
 #include <linux/kthread.h>
 #include <linux/slab.h>
 #include <linux/mm.h>
+#include <linux/version.h>
+#include <linux/fsnotify.h>
 #include "adaptive.h"
 /* Retained inode descriptors, raw snapshots and decoded directories share
  * metadata_cache_bytes. Hash bucket count is unrelated to entry admission.
@@ -38,6 +40,9 @@ struct ks_cache {
 	size_t bytes;
 	unsigned count;
 	bool available, shared;
+	struct workqueue_struct *notices;
+	struct list_head writers;
+	size_t pending;
 };
 static struct mutex *cache_wire(struct ks_cache *c)
 {
@@ -90,6 +95,125 @@ static void discard_data(struct ks_cache *c, struct cached_inode *e)
 	e->size = 0;
 	e->valid = false;
 }
+#ifdef CONFIG_FSNOTIFY
+/* Only a live one-shot INVALIDATE can start a comparison. Neither eviction,
+ * reconnect nor the VFS invalidation queue carries evidence of a write. */
+struct ks_notice {
+	struct work_struct work;
+	struct ks_cache *cache;
+	stqr_object_id id;
+	void *raw;
+	size_t size, count, charge;
+	struct ks_entry *directory;
+	unsigned writers;
+	bool local;
+};
+static bool watched(struct ks_cache *c)
+{
+	if (!c->notices || c->fs->lower || c->fs->parent || READ_ONCE(c->fs->stopping))
+		return false;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 0, 0)
+	return fsnotify_sb_has_watchers(c->fs->sb);
+#elif LINUX_VERSION_CODE < KERNEL_VERSION(6, 9, 0)
+	return atomic_long_read(&c->fs->sb->s_fsnotify_connectors);
+#else
+	return true;
+#endif
+}
+static void release_notice(struct ks_notice *n)
+{
+	n->cache->pending -= n->charge;
+	sq_free(n->raw);
+	sq_free(n->directory);
+	kfree(n);
+}
+static void compare_notice(struct work_struct *work)
+{
+	struct ks_notice *n = container_of(work, struct ks_notice, work);
+	struct ks_cache *c = n->cache;
+
+	ks_notify_change(c->fs, n->id, n->raw, n->size, n->directory, n->count, n->local);
+	mutex_lock(&c->lock);
+	release_notice(n);
+	mutex_unlock(&c->lock);
+}
+/* Transfer the retiring image, never copy it under the wire lock. Bound the
+ * backlog independently of how often the LRU refills during a write burst. */
+static void notice_change(struct ks_cache *c, struct cached_inode *e)
+{
+	struct ks_notify_writer *w;
+	struct ks_notice *n;
+	size_t charge = sizeof(*n) + e->size;
+	if (!e->valid || !watched(c) || e->size < 4 || !memcmp(e->raw, "STFL", 4))
+		return;
+	if (e->directory)
+		charge += (e->directory_count + 1) * sizeof(*e->directory);
+	if (c->pending + charge > c->fs->cache_budget)
+		return;
+	n = kzalloc(sizeof(*n), GFP_NOFS);
+	if (!n)
+		return;
+	INIT_WORK(&n->work, compare_notice);
+	n->cache = c;
+	n->id = e->id;
+	n->raw = e->raw;
+	n->size = e->size;
+	n->directory = e->directory;
+	n->count = e->directory_count;
+	n->charge = charge;
+	c->pending += charge;
+	c->bytes -= charge - sizeof(*n);
+	e->raw = NULL;
+	e->size = 0;
+	e->directory = NULL;
+	e->directory_count = 0;
+	/* On an ordered connection our own push precedes the CAS reply.
+	 * Wait for its outcome without ever blocking the socket reader. */
+	list_for_each_entry(w, &c->writers, link) {
+		if (!w->notice && !memcmp(w->id.bytes, e->id.bytes, 32)) {
+			w->notice = n;
+			n->writers++;
+		}
+	}
+	if (!n->writers)
+		queue_work(c->notices, &n->work);
+}
+void ks_notify_complete(struct ks_fs *f, struct ks_notify_writer *w, bool success)
+{
+	struct ks_cache *c = f->cache;
+	struct ks_notice *n;
+	mutex_lock(&c->lock);
+	list_del(&w->link);
+	n = w->notice;
+	if (n) {
+		n->local |= success;
+		if (!--n->writers) {
+			if (c->notices)
+				queue_work(c->notices, &n->work);
+			else
+				release_notice(n);
+		}
+	}
+	mutex_unlock(&c->lock);
+}
+void ks_notify_stop(struct ks_fs *f)
+{
+	struct ks_cache *c = f->cache;
+	struct workqueue_struct *q;
+	if (!c)
+		return;
+	mutex_lock(&c->lock);
+	q = c->notices;
+	c->notices = NULL;
+	mutex_unlock(&c->lock);
+	if (q)
+		destroy_workqueue(q);
+}
+#else
+void ks_notify_complete(struct ks_fs *f, struct ks_notify_writer *w, bool success) {}
+void ks_notify_stop(struct ks_fs *f) {}
+static void notice_change(struct ks_cache *c, struct cached_inode *e) {}
+#endif
 /* Runs under wire serialization, and takes only the data lock. Never waits for
  * a folio or calls the native RPC pool while processing a notification. */
 static void update(void *arg, const stqr_update *u)
@@ -118,6 +242,8 @@ static void update(void *arg, const stqr_update *u)
 			goto out;
 		}
 		/* INVALIDATE is one-shot. Never install data from a push. */
+		if (u->change == STQR_UPDATE_INVALIDATED)
+			notice_change(c, e);
 		discard_data(c, e);
 		ks_queue_invalidation(c->fs, &e->id);
 		break;
@@ -258,7 +384,7 @@ bool ks_cache_stamp_current(struct ks_fs *f, stqr_object_id id, const struct ks_
 }
 /* Caller owns the shared SDK framing lock. A separate cache connection cannot
  * establish mutation/push FIFO ordering, even if both endpoints name one node. */
-bool ks_cache_cas_ordered(struct ks_fs *f, stqr_object_id id)
+bool ks_cache_cas_ordered(struct ks_fs *f, stqr_object_id id, struct ks_notify_writer *writer)
 {
 	struct ks_cache *c = f->cache;
 	struct cached_inode *e;
@@ -269,6 +395,14 @@ bool ks_cache_cas_ordered(struct ks_fs *f, stqr_object_id id)
 	e = find(c, id);
 	if (c->available && e && e->valid && e->ready && !e->early && !e->loading)
 		ordered = stqr_subscription_ordered(c->client, e->subscription);
+#ifdef CONFIG_FSNOTIFY
+	if (ordered && watched(c)) {
+		writer->id = id;
+		list_add(&writer->link, &c->writers);
+	}
+#else
+	(void)writer;
+#endif
 	mutex_unlock(&c->lock);
 	return ordered;
 }
@@ -683,6 +817,9 @@ int ks_cache_start(struct ks_fs *f, const char *user, const char *password, unsi
 		kfree(c);
 		return err;
 	}
+	INIT_LIST_HEAD(&c->writers);
+	if (IS_ENABLED(CONFIG_FSNOTIFY) && !f->parent)
+		c->notices = alloc_ordered_workqueue("kstqr-notify", 0);
 	c->available = true;
 	mutex_lock(cache_wire(c));
     stqr_set_update_handler(c->client, update, c);
@@ -707,6 +844,7 @@ void ks_cache_stop(struct ks_fs *f)
 	struct cached_inode *e, *next;
 	if (!c)
 		return;
+	ks_notify_stop(f);
 	cancel_delayed_work_sync(&c->resize);
 	if (c->reader)
 		kthread_stop(c->reader);

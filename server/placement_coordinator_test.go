@@ -258,13 +258,17 @@ func TestReadReplicaHysteresis(t *testing.T) {
 	key := rangeMetricKey{bucket: id}
 	cur := s.currentSystem.Load().placement
 	row, _ := cur.lookup(id, client.ObjectID{})
+	// The live daemon also samples queues on a wall clock. Give the
+	// synthetic frames their own queues so a real tick cannot consume
+	// a delay or reset the dwell interval between two samples.
+	sampler := &Server{scopes: s.scopes, bucketsByID: map[volume.ID]*Bucket{bucket.ID(): bucket}}
 	now := time.Unix(100, 0)
 	plan := func(image *placementImage, read, write float64) *placementTargetMap {
 		remote := map[rangeMetricKey]placementMeasurement{}
 		for _, leaf := range image.bucketEntries(id) {
 			add := func(part client.RangeEntry, read float64) {
 				n := uint64(4<<20) >> part.PrefixBits
-				remote[rangeMetricKey{id, part.Start, part.PrefixBits}] = placementMeasurement{load: s.ioPriority.measuredLoad(id), read: read, write: write, cost: n, retained: map[volume.ID]uint64{volume.ID(row.Locations[0].Volume): n}}
+				remote[rangeMetricKey{id, part.Start, part.PrefixBits}] = placementMeasurement{load: sampler.ioPriority.measuredLoad(id), read: read, write: write, cost: n, retained: map[volume.ID]uint64{volume.ID(row.Locations[0].Volume): n}}
 			}
 			left, right, _ := client.SplitRange(leaf)
 			if leaf.Start[0] != 0 {
@@ -287,9 +291,9 @@ func TestReadReplicaHysteresis(t *testing.T) {
 	sample := func(delay time.Duration) {
 		now = now.Add(dashboardRateInterval)
 		if delay > 0 {
-			s.ioPriority.recordDelay(bucket.ID(), loadStorage, delay)
+			sampler.ioPriority.recordDelay(bucket.ID(), loadStorage, delay)
 		}
-		s.sampleLoad(now)
+		sampler.sampleLoad(now)
 	}
 	for i := 0; i < 3; i++ {
 		sample(dashboardRateInterval)

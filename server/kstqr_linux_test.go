@@ -38,7 +38,7 @@ func TestKSTQRVirtualMachine(t *testing.T) {
 	// Focused scripts replace the same init section; combining them cannot
 	// represent a valid test and must fail before starting a guest.
 	selectedMode := ""
-	for _, mode := range []string{"ADAPTIVE", "DAMAGED", "ENCRYPTED", "EDIT_RETRY", "PLAIN_BIND", "CACHE_NEGATIVE", "POSTRESTART_PIN", "ASYNC_UNPIN", "SHARED_PINS", "CACHE_REOPEN", "DIRECTORY_CACHE", "BENCHMARK", "WRITE_BENCHMARK", "READ_WINDOW", "LOOP", "RESTART_ONLY", "OVERLAY", "OVERLAY_PROOF", "OUTAGE", "CACHE_RETENTION", "REFERENCE_LIMIT"} {
+	for _, mode := range []string{"ADAPTIVE", "DAMAGED", "ENCRYPTED", "EDIT_RETRY", "PLAIN_BIND", "CACHE_NEGATIVE", "POSTRESTART_PIN", "ASYNC_UNPIN", "SHARED_PINS", "CACHE_REOPEN", "DIRECTORY_CACHE", "INOTIFY", "BENCHMARK", "WRITE_BENCHMARK", "READ_WINDOW", "LOOP", "RESTART_ONLY", "OVERLAY", "OVERLAY_PROOF", "OUTAGE", "CACHE_RETENTION", "REFERENCE_LIMIT"} {
 		if os.Getenv("STQR_KERNEL_"+mode) == "1" {
 			if selectedMode != "" {
 				t.Fatalf("incompatible kernel fixture modes %s and %s; run them separately", selectedMode, mode)
@@ -120,6 +120,9 @@ func TestKSTQRVirtualMachine(t *testing.T) {
 	run("cc", "-static", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-o", filepath.Join(initrdRoot, "throughput"), filepath.Join(root, "tests/throughput.c"))
 	run("cc", "-static", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-o", filepath.Join(initrdRoot, "cache-reopen"), filepath.Join(root, "tests/cache_reopen.c"))
 	run("cc", "-static", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-o", filepath.Join(initrdRoot, "directory-cache"), filepath.Join(root, "tests/directory_cache.c"))
+	if selectedMode == "INOTIFY" {
+		run("cc", "-static", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-o", filepath.Join(initrdRoot, "inotify"), filepath.Join(root, "tests/inotify.c"))
+	}
 	run("cc", "-static", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-o", filepath.Join(initrdRoot, "read-window"), filepath.Join(root, "tests/read_window.c"))
 	run("cc", "-static", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-o", filepath.Join(initrdRoot, "async-unpin"), filepath.Join(root, "tests/async_unpin.c"))
 	run("cc", "-static", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-o", filepath.Join(initrdRoot, "shared-pins"), filepath.Join(root, "tests/shared_pins.c"))
@@ -1300,6 +1303,19 @@ rmmod kstqr
 		}
 		init = init[:begin] + "/mount.kstqr --uri " + endpoint + " --bucket " + client.ID(b.ID()).String() + " --credentials /credentials /mnt\n/damaged\numount /mnt\nrmmod kstqr\n" + init[end:]
 	}
+	if selectedMode == "INOTIFY" {
+		begin := strings.Index(init, "for attempt in 1 2 3 4; do")
+		end := strings.Index(init, "if dmesg |")
+		script := `/mount.kstqr --uri ` + endpoint + ` --bucket ` + client.ID(b.ID()).String() + ` --credentials /credentials /mnt
+printf x >/mnt/document
+/mount.kstqr --uri ` + endpoint + ` --bucket ` + client.ID(b.ID()).String() + ` --credentials /credentials /other
+/inotify
+umount /other
+umount /mnt
+rmmod kstqr
+`
+		init = init[:begin] + script + init[end:]
+	}
 	if os.Getenv("STQR_KERNEL_DIRECTORY_CACHE") == "1" {
 		begin := strings.Index(init, "for attempt in 1 2 3 4; do")
 		end := strings.Index(init, "if dmesg |")
@@ -2163,6 +2179,13 @@ poweroff -f
 		return
 	}
 
+	if selectedMode == "INOTIFY" {
+		if !bytes.Contains(output, []byte("KSTQR_INOTIFY_CROSS_MOUNT_PASS")) {
+			t.Fatal("missing cross-mount inotify result")
+		}
+		t.Log("KSTQR_INOTIFY_CROSS_MOUNT_PASS")
+		return
+	}
 	if os.Getenv("STQR_KERNEL_DIRECTORY_CACHE") == "1" {
 		if !strings.Contains(string(output), "KSTQR_DIRECTORY_CACHE_PASS") {
 			t.Fatalf("guarded directory cache regression failed: %s", output)

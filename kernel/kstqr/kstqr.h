@@ -193,7 +193,17 @@ int ks_snapshot_cached(struct ks_fs *, stqr_object_id, struct ks_snapshot *);
 int ks_cache_get(struct ks_fs *, stqr_object_id, void **, size_t *, stqr_info *);
 bool ks_cache_proof(struct ks_fs *, stqr_object_id, stqr_proof *);
 void ks_cache_forget(struct ks_fs *, stqr_object_id);
-bool ks_cache_cas_ordered(struct ks_fs *, stqr_object_id);
+struct ks_notify_writer {
+	struct list_head link;
+	stqr_object_id id;
+	struct ks_notice *notice;
+};
+bool ks_cache_cas_ordered(struct ks_fs *, stqr_object_id, struct ks_notify_writer *);
+void ks_notify_complete(struct ks_fs *, struct ks_notify_writer *, bool);
+void ks_notify_stop(struct ks_fs *);
+void ks_notify_change(struct ks_fs *, stqr_object_id, const void *, size_t,
+		      struct ks_entry *, size_t, bool);
+int ks_decode_cached(stqr_object_id, const void *, size_t, struct ks_node *);
 bool ks_cache_cas_matches(struct ks_fs *, stqr_object_id, const void *, size_t,
                           const stqr_info *, const stqr_transport_scope *);
 int ks_cache_directory_lookup(struct ks_fs *, const struct ks_node *, const char *, size_t, stqr_object_id *, bool *);
