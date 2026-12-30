@@ -145,7 +145,14 @@ class WorkflowAndPackagingTests(unittest.TestCase):
             failed = subprocess.run(['sh', str(root / 'tools/build-deb.sh'), '0.0.0-test', str(output)], env=env, capture_output=True, text=True)
             self.assertEqual(42, failed.returncode, failed.stderr)
             self.assertEqual([], list(output.glob('.stqr-deb.*')))
-            # Build a tiny real Debian archive with only the Go invocation replaced.
+            # Keep this staging test independent of Rust downloads. The package
+            # job builds and runs the actual backup binary.
+            cargo = work / 'cargo'
+            cargo.write_text("""#!/bin/sh
+echo '{"reason":"compiler-artifact","package_id":"path+fixture","target":{"name":"stqr-backup"},"executable":"/usr/bin/true"}'
+""")
+            cargo.chmod(0o755)
+            env['CARGO'] = str(cargo)
             fake.write_text("""#!/bin/sh
 case "$1" in
   env) printf '%s\\n' "$FAKE_GOROOT" ;;
@@ -165,6 +172,7 @@ esac
             self.assertEqual(1, len(archives))
             contents = subprocess.check_output(['dpkg-deb', '--contents', str(archives[0])], text=True)
             self.assertIn('./usr/bin/stqr', contents)
+            self.assertIn('./usr/bin/stqr-backup', contents)
 
     def test_packaging_stages_inside_owned_output_directory(self):
         root = Path(__file__).resolve().parents[2]

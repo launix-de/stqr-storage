@@ -37,6 +37,11 @@ class DebianPackage(unittest.TestCase):
         self.assertIn("stqr 0.1.0~test1 (", version)
         self.assertIn(subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(), version)
         fields = subprocess.check_output(["dpkg-deb", "--field", str(self.package)], text=True)
+        backup = self.payload / "usr/bin/stqr-backup"
+        self.assertIn("--restore", subprocess.check_output([backup, "--help"], text=True))
+        self.assertIn("libssl", fields)
+        self.assertTrue((self.payload / "usr/share/doc/stqr/backup.example.yaml").is_file())
+        self.assertTrue((self.payload / "usr/share/man/man1/stqr-backup.1.gz").is_file())
         self.assertIn("Package: stqr", fields)
         self.assertIn("init-system-helpers", fields)
         self.assertFalse((self.payload / "etc/stqr/stqr.yaml").exists(), "never ship secrets")

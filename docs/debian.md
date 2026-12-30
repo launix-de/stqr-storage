@@ -1,13 +1,23 @@
 # Debian-Pakete
 
-Mit Go >= 1.24, git und dpkg-dev:
+Zum Bauen werden Go ab 1.24, Rust und Cargo ab 1.89, ein C-Compiler,
+pkg-config, libssl-dev, Python 3, git und dpkg-dev benötigt.
 
 ```sh
 ./tools/build-deb.sh 0.1.0
 sudo apt install ./dist/stqr_0.1.0_amd64.deb
 ```
 
-`DEB_ARCH=arm64` baut für ARM64, `GO` wählt den Go-Compiler. Das zweite
+Das Paket enthält auch `/usr/bin/stqr-backup`. Die Anleitung und eine
+Beispielkonfiguration liegen unter `/usr/share/doc/stqr/backup.md` und
+`/usr/share/doc/stqr/backup.example.yaml`. Die Paketinstallation startet
+keinen Backup-Job. Mit einer angepassten Konfiguration richtet
+`stqr-backup --config backup.yaml --install` den Benutzerdienst ein.
+
+Für Cross-Builds mit `DEB_ARCH=arm64` werden zusätzlich das Rust-Ziel
+`aarch64-unknown-linux-gnu`, ein passender Linker und OpenSSL inklusive
+Entwicklungsdateien für die Zielarchitektur benötigt.
+`GO` wählt den Go-Compiler. Das zweite
 Argument wählt das Ausgabeverzeichnis. Die Protokollnummer wird ausschließlich
 über `server.ProtocolVersion` im Quellcode vergeben. Paketversion, Git-Hash und
 Commit-Zeitstempel verändern sie nicht. `--version` zeigt weiterhin die
