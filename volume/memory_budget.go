@@ -125,7 +125,15 @@ func (s *dirtyStore) setMemoryBudget(pool *memorybudget.Pool) error {
 	}
 	var root *immutablePages
 	if err := walkExtents(s.root, 0, ^uint64(0), func(p *immutablePages) error {
-		return updateWorkingPage(&root, p.off, p.page, p.flag, nil, pool)
+		// A split extent or borrowed frame can keep a larger allocation
+		// alive than the remaining bytes. Detach it at late attachment
+		// so the new per-extent charge covers all retained storage.
+		page := p.page
+		if p.owner != nil && p.owner.backing > len(page) {
+			page = make([]byte, len(page))
+			copy(page, p.page)
+		}
+		return updateWorkingPage(&root, p.off, page, p.flag, nil, pool)
 	}); err != nil {
 		pageRelease(root)
 		return err

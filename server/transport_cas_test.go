@@ -41,7 +41,7 @@ func BenchmarkTransportCAS(b *testing.B) {
 		size  int
 	}{{"Range", client.CASRange, 1 << 20}, {"Resize", client.CASObject, 2 << 20}} {
 		b.Run(tc.name, func(b *testing.B) {
-			ws := new(wsSession)
+			ws := &wsSession{authorization: &connectionAuthorization{bucket: new(Bucket)}}
 			wire := casWire(tc.scope, true, 1<<20, tc.size)
 			r := new(bytes.Reader)
 			b.ReportAllocs()
@@ -102,13 +102,13 @@ func TestTransportCASInvalidLength(t *testing.T) {
 		for _, n := range []uint64{client.MaxMessage, ^uint64(0)} {
 			e := client.Encoder{B: m.Body}
 			e.V(n)
-			if hint := mutationCapacity(m, e.B); hint != 0 {
+			if hint := mutationCapacity(m, e.B, nil); hint != 0 {
 				t.Fatal("oversized expected value", hint)
 			}
 			e.B = m.Body
 			e.V(0)
 			e.V(n)
-			if hint := mutationCapacity(m, e.B); scope != client.CASRange && hint != 0 {
+			if hint := mutationCapacity(m, e.B, nil); scope != client.CASRange && hint != 0 {
 				t.Fatal("oversized replacement", hint)
 			}
 		}
@@ -127,6 +127,7 @@ func TestTransportCASInvalidLength(t *testing.T) {
 
 func TestTransportCASPressure(t *testing.T) {
 	ws := transportMemorySession(t, 64<<20, 50)
+	ws.authorization = &connectionAuthorization{bucket: new(Bucket)}
 	busy, ok := ws.reserveMemory(5 << 20)
 	if !ok {
 		t.Fatal("failed to fill the connection budget")
@@ -136,5 +137,76 @@ func TestTransportCASPressure(t *testing.T) {
 	_, _, err := ws.readMemoryMessage(bytes.NewReader(casWire(client.CASRange, true, 1<<20, 1<<20)))
 	if !errors.Is(err, errTransportMemory) || transportMemoryUsed(ws) != before {
 		t.Fatalf("budget pressure: %v, used %d instead of %d", err, transportMemoryUsed(ws), before)
+	}
+}
+
+func TestTransportCASSeparateInputs(t *testing.T) {
+	ws := transportMemorySession(t, 1<<30, 50)
+	ws.authorization = &connectionAuthorization{bucket: new(Bucket)}
+	for _, accepted := range []bool{false, true} {
+		for _, tc := range []struct {
+			scope client.CASScope
+			size  int
+		}{
+			{client.CASRange, 1 << 16}, {client.CASObject, 0}, {client.CASObject, 1 << 17},
+		} {
+			frame := casWire(tc.scope, accepted, 1<<16, tc.size)
+			for _, split := range []int{24, 119, len(frame) - tc.size - 1} {
+				m, b, err := ws.readMemoryMessage(io.MultiReader(bytes.NewReader(frame[:split]), bytes.NewReader(frame[split:])))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if b.owned == nil || b.slot != &ws.memory.compare || len(b.casReplacement) == 0 || !bytes.Equal(m.Body, frame[20:20+len(m.Body)]) || !bytes.Equal(b.casReplacement, frame[20+len(m.Body):]) {
+					t.Fatalf("changed or unsplit operands, offset %d", split)
+				}
+				if got := transportMemoryUsed(ws); got != uint64(cap(m.Body)+cap(b.casReplacement)+4096) {
+					t.Fatalf("incorrect charge %d", got)
+				}
+				if !ws.retainInputMemory(m, b) || !ws.admitSizedClientMessage(m, false, len(m.Body)+len(b.casReplacement)) || ws.requestBudget.bytes != len(frame)-20 {
+					t.Fatal("incomplete admission")
+				}
+				// Duplicate IDs must not expose another pending request's payload.
+				other, second, err := ws.readMemoryMessage(bytes.NewReader(frame))
+				if err != nil || !ws.retainInputMemory(other, second) || b.owned == second.owned {
+					t.Fatal("overlapping inputs", err)
+				}
+				ws.releaseInputMemory(other)
+				d := client.Decoder{B: b.casReplacement}
+				replacement := d.Blob()
+				if d.Done() != nil || len(replacement) != tc.size {
+					t.Fatal("invalid separate replacement")
+				}
+				ws.completeConnectionMessage(m, 200, nil)
+				if ws.requestBudget.bytes != 0 {
+					t.Fatal("leaked request budget")
+				}
+				clear(m.Body)
+				if !bytes.Equal(replacement, frame[len(frame)-tc.size:]) || transportMemoryUsed(ws) != 0 {
+					t.Fatal("alias or leaked input")
+				}
+			}
+		}
+	}
+}
+
+func TestTransportCASRejectsInvalidSplit(t *testing.T) {
+	s := storageTestServer(t)
+	addTestVolume(t, s, "data", "hdd", 32<<20)
+	b, _ := createProtocolBucket(t, s, "splitcas")
+	ws := connectionTestSession(s)
+	ws.authorization = &connectionAuthorization{bucket: b, bucketID: b.ID()}
+	frame := casWire(client.CASRange, true, 16384, 16384)
+	id := b.ID()
+	copy(frame[20:], id[:])
+	for _, wire := range [][]byte{frame[:len(frame)-1], append(bytes.Clone(frame), 7)} {
+		m, buf, err := ws.readMemoryMessage(bytes.NewReader(wire))
+		if err != nil || len(buf.casReplacement) == 0 || !ws.retainInputMemory(m, buf) {
+			t.Fatal("expected a split input", err)
+		}
+		_, _, err = s.executeObjects(m, ws, quotaPrincipal(t, s))
+		ws.releaseInputMemory(m)
+		if err == nil || statusOf(err) != 400 {
+			t.Fatal("expected invalid body", err)
+		}
 	}
 }

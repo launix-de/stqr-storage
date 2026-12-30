@@ -20,7 +20,7 @@ type allocation struct {
 type transaction struct {
 	searchEnd        uint64
 	freeAt, freePrev uint64
-	body             frameRange
+	ranges           []frameRange
 	prepaid          bool
 	prepaidPages     map[uint64]bool
 	pageCredits      map[uint64]*memorybudget.Credit
@@ -808,8 +808,8 @@ func (t *transaction) commitReserved(useGuaranteed bool, allowance, guaranteedAl
 		if err := t.sb.validateForWrite(); err != nil {
 			return err
 		}
-		if t.body.data != nil {
-			if err := t.body.stage(t.v); err != nil {
+		for _, body := range t.ranges {
+			if err := body.stage(t.v); err != nil {
 				return err
 			}
 		}

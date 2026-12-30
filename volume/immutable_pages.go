@@ -11,9 +11,10 @@ import (
 var retainedPageSequence atomic.Uint64
 
 type retainedPage struct {
-	uid    uint64
-	refs   atomic.Int64
-	credit *memorybudget.Credit
+	backing int // original shared allocation, including any frame header
+	uid     uint64
+	refs    atomic.Int64
+	credit  *memorybudget.Credit
 }
 
 func (p *retainedPage) retain() {
