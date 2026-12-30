@@ -159,7 +159,7 @@ jobs:
         run: go test -race ./server -run 'Browser$' -count=1 -v -timeout=10m
 
   linux-integration:
-    name: Linux / C, Rust, FUSE and NBD
+    name: Linux / C, FUSE and NBD
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
