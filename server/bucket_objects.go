@@ -923,6 +923,7 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 		snapshotInfo = &restore.info
 	}
 
+	var primary io.Reader
 	if len(replicatedEntry.Locations) > 1 {
 		// Network input already owns a final native reservation. Local input
 		// must remain immutable for this call. Rewind that exact source for
@@ -950,6 +951,12 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 		}
 		if replayLength > math.MaxInt64 {
 			return volume.Result{}, volume.ErrRange
+		}
+		// With one follower the owner can consume the inline frame directly.
+		// Keep the replay cursor independent for retries and synchronous delivery.
+		// With more followers the parallel digest competed with fanout in benchmarks.
+		if inline, ok := src.(inlineMutationReader); ok && len(replicatedEntry.Locations) == 2 && opcode == 0x102 && start == 0 && length >= 128<<10 && uint64(len(inline.data)) == length {
+			primary = bytes.NewBuffer(inline.data)
 		}
 		if reader, ok := src.(io.ReaderAt); ok {
 			src = io.NewSectionReader(reader, start, int64(replayLength))
@@ -1006,7 +1013,10 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 	}()
 	if len(replicatedEntry.Locations) > 1 {
 		var e error
-		result, e = b.prepareReplicated(ctx, v, key, replicatedEntry, opcode, offset, length, src, expected, opt, publicationGuard)
+		if primary == nil {
+			primary = src
+		}
+		result, e = b.prepareReplicated(ctx, v, key, replicatedEntry, opcode, offset, length, primary, expected, opt, publicationGuard)
 		if e != nil {
 			quotaOutcome = e
 			if mutationQuotaAmbiguous(e) {

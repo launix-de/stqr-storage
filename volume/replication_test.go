@@ -4,6 +4,7 @@ package volume
 import (
 	"bytes"
 	"errors"
+	"io"
 	"sync"
 	"testing"
 	"time"
@@ -612,5 +613,34 @@ func TestReplicaStartupSkipsSettledHistory(t *testing.T) {
 	ids = nil
 	if err = h.ScanReplicaWork(func(r ReplicaRecord) error { ids = append(ids, r.Request.ID); return nil }); err != nil || len(ids) != 1 || ids[0] != testID(140) {
 		t.Fatal(ids, err)
+	}
+}
+
+func TestReplicaBorrowedPutReceipt(t *testing.T) {
+	v, _ := memoryVolume(t, 16<<20)
+	h, err := v.Open(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	data := make([]byte, BlockSize)
+	for i := range data {
+		data[i] = byte(i >> 5)
+	}
+	k, id := testKey(9), testID(81)
+	binding := ReplicaBinding{Epoch: 1, Sequence: 1, SetHash: [32]byte{4}}
+	prepare := func(r io.Reader) (Result, error) {
+		return h.PrepareMutation(opPut, k, 0, uint64(len(data)), r, nil, Options{RequestID: id, Accepted: true}, binding)
+	}
+	first, err := prepare(bytes.NewBuffer(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := prepare(bytes.NewReader(data)); err != nil || got != first {
+		t.Fatalf("stream replay: %v %v", got, err)
+	}
+	data[len(data)-1] ^= 1
+	if _, err := prepare(bytes.NewBuffer(data)); !errors.Is(err, ErrRequestID) {
+		t.Fatalf("different retry: %v", err)
 	}
 }
