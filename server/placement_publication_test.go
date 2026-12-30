@@ -176,6 +176,11 @@ func TestCatalogPlacement(t *testing.T) {
 			return err
 		}
 		s.scopes.replacePGCatalog(c)
+		// manualRanges disables both workers. Also drive the cluster-wide
+		// reclamation phase when this generation has unlinked buckets.
+		if c.reclaim {
+			s.continueReclamation(c.sequence)
+		}
 		return s.scopes.advanceGroup(c, group.String(), true)
 	}
 
