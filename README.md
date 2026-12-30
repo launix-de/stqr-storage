@@ -157,6 +157,7 @@ those owners and migrates ranges as capacity and placement requirements change.
 | Dashboard | Users, grants, S3 keys, bucket and user-prefix quotas, PG editing, node/volume management and live statistics; optional format plugins for inspecting bucket data |
 | Go client | Authenticated, bucket-bound connections, direct routing to range owners, reconnects and request IDs for retry deduplication |
 | C client | Native static/shared library, object operations, subscriptions and Sync; range-owner redirects including streamed mutations |
+| Rust client | [Native Rust SDK](client/rust/README.md) with direct owner routing, encrypted object operations, subscriptions and Sync |
 | JavaScript client | Native browser/Node SDK, direct routing or same-origin dashboard tunnel, object operations, subscriptions and Sync; see [JavaScript SDK](client/js/README.md) |
 | Encrypted buckets | Client-side object-ID and value encryption with per-bucket keys sealed to granted users; the server stores ciphertext and public-key grants; see [encrypted buckets](docs/encrypted-buckets.md) |
 | S3 | GET/HEAD/PUT/DELETE, ranges/conditions, listing, multipart, copy, bulk delete, checksums, SigV4, presigned URLs and private/public-read object ACLs |
