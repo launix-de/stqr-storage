@@ -159,7 +159,7 @@ jobs:
         run: go test -race ./server -run 'Browser$' -count=1 -v -timeout=10m
 
   linux-integration:
-    name: Linux / C, FUSE and NBD
+    name: Linux / C, Rust, FUSE and NBD
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
@@ -189,6 +189,12 @@ jobs:
           sudo modprobe fuse
           sudo chmod a+rw /dev/fuse
           test -r /dev/fuse -a -w /dev/fuse
+      - name: Native Rust SDK against isolated STQR owners
+        env:
+          STQR_RUST_TARGET: ${{ runner.temp }}/rust-target
+        run: |
+          cargo test --locked --manifest-path client/rust/Cargo.toml --target-dir "$STQR_RUST_TARGET"
+          go test -tags rustintegration ./server -run '^TestRustProtocol$' -count=1 -v -timeout=5m
       - run: make c-client c-integration && make -C client/c check
       - run: make nbd
       - run: make networkboot
