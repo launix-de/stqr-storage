@@ -266,6 +266,7 @@ func (s *Server) observeStatistics(snap client.StatsSnapshot) {
 	if sampled && s.scopes != nil {
 		now := time.Unix(0, int64(snap.CapturedUnixNS))
 		s.scopes.sampleRangeStatistics(now, halfLife)
+		s.sampleDisks(now, snap.Volumes)
 		s.sampleLoad(now)
 	}
 }

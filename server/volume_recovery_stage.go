@@ -105,6 +105,11 @@ func (s *Server) stageRecoveryVolumeLocked(name, path string, actor *principal, 
 	if err != nil {
 		return volume.ID{}, err
 	}
+	return s.stageOpenedVolumeLocked(name, absolute, operation, cfg, dev)
+}
+
+// Takes ownership of the locked descriptor on both success and failure.
+func (s *Server) stageOpenedVolumeLocked(name, absolute, operation string, cfg Config, dev *volume.FileIO) (volume.ID, error) {
 	header, err := volume.ReadHeader(dev)
 	if err != nil {
 		dev.Close()
@@ -114,6 +119,10 @@ func (s *Server) stageRecoveryVolumeLocked(name, path string, actor *principal, 
 	if view == nil || !hasControlNode(view.manifest.Membership.Excluded, client.ID(header.Identity.NodeID)) {
 		dev.Close()
 		return volume.ID{}, fail(409, "begin fenced node recovery before staging its volumes")
+	}
+	if header.Identity.ClusterID.String() != cfg.ClusterID || header.Identity.NodeID.String() == cfg.Node.ID || header.Identity.NodeID == (volume.ID{}) || s.volumes[header.Identity.VolumeID.String()] != nil || s.recoveryVolumes[header.Identity.VolumeID] != nil {
+		dev.Close()
+		return volume.ID{}, fail(409, "invalid or duplicate recovery identity")
 	}
 	store, err := volume.Open(dev, volume.OpenOptions{})
 	if err != nil {

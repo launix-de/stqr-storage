@@ -79,6 +79,7 @@ type cleanupVolumeProgress struct {
 	objectsDone, requestsDone bool
 	scrubDone                 bool
 	objectAfter               *volume.ObjectID
+	receiptAfter              *volume.RequestRecord
 	checkpoint                uint64
 }
 type bucketCleanupJob struct {
@@ -482,6 +483,40 @@ func (s *Server) cleanupReceiptPage(overdue bool, deadline time.Time) bool {
 				}
 				return true
 			}
+		}
+		// The outcome tree is keyed by bucket, object and request. Keep the
+		// shared request-ID sweep only for volumes still awaiting backfill.
+		if sb := v.Header(); sb.Format >= 8 && sb.OutcomeBackfill == 0 {
+			for id, p := range sweep.buckets {
+				if !s.cleanupBucketValid(id) {
+					continue
+				}
+				return reclaimPages(s, h, v, deadline, &p.receiptAfter, []*cleanupVolumeProgress{p},
+					func(h *volume.Handle, after *volume.RequestRecord) (*volume.RequestRecord, uint64, error) {
+						if !s.cleanupBucketValid(id) {
+							return nil, 0, errControlConflict
+						}
+						rows, err := h.ScanRequestRange(volume.AccountingRange{Bucket: id}, after, 128)
+						if err != nil || len(rows) == 0 {
+							return nil, 0, err
+						}
+						ids := make([]volume.ID, len(rows))
+						for i := range rows {
+							ids[i] = rows[i].ID
+						}
+						g, err := h.ForgetRequestsAccepted(ids)
+						next := rows[len(rows)-1]
+						return &next, g, err
+					}, func() {
+						p.requestsDone = true
+						delete(sweep.buckets, id)
+						if len(sweep.buckets) == 0 {
+							delete(s.cleanupReceipts, vid)
+						}
+					})
+			}
+			h.Close()
+			continue
 		}
 		var participants []*cleanupVolumeProgress
 		for _, p := range sweep.buckets {

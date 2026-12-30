@@ -376,7 +376,8 @@ func (r *rangeManager) solveGroup(group string, ds []BucketDescription, policies
 	}
 	ctx, cancel := context.WithTimeout(r.server.ctx, 12*time.Second)
 	defer cancel()
-	for node, indices := range requests {
+	var merge sync.Mutex
+	collect := func(node client.ID, indices []int) error {
 		for len(indices) > 0 {
 			page := indices[:min(len(indices), 1024)]
 			indices = indices[len(page):]
@@ -391,7 +392,7 @@ func (r *rangeManager) solveGroup(group string, ds []BucketDescription, policies
 			}
 			raw, err := (peerControlParticipants{runtime: r.server.control}).call(ctx, node, peerPGPlacement, e.B)
 			if err != nil {
-				return nil, err
+				return err
 			}
 			d := client.Decoder{B: raw}
 			for _, i := range page {
@@ -406,10 +407,10 @@ func (r *rangeManager) solveGroup(group string, ds []BucketDescription, policies
 					case 3:
 						parts = sampleParts(x, current[i], load)
 						if len(parts) != 3 {
-							return nil, client.ErrProtocol
+							return client.ErrProtocol
 						}
 					default:
-						return nil, client.ErrProtocol
+						return client.ErrProtocol
 					}
 				}
 				var near client.ID
@@ -418,7 +419,7 @@ func (r *rangeManager) solveGroup(group string, ds []BucketDescription, policies
 					near = d.ID()
 					local = math.Float64frombits(d.U64())
 					if local < 0 || math.IsNaN(local) || math.IsInf(local, 0) {
-						return nil, client.ErrProtocol
+						return client.ErrProtocol
 					}
 				}
 				for _, part := range parts {
@@ -429,14 +430,52 @@ func (r *rangeManager) solveGroup(group string, ds []BucketDescription, policies
 						m.cost = addCapacity(m.cost, m.retained[disk])
 					}
 					if d.Err != nil || math.IsNaN(m.read+m.write+m.growth) || math.IsInf(m.read+m.write+m.growth, 0) {
-						return nil, client.ErrProtocol
+						return client.ErrProtocol
 					}
+					merge.Lock()
 					remote[rangeMetricKey{part.bucket, part.start, part.bits}] = m
+					merge.Unlock()
 				}
 			}
 			if d.Done() != nil {
-				return nil, client.ErrProtocol
+				return client.ErrProtocol
 			}
+		}
+		return nil
+	}
+	// Collect independent owners concurrently, retaining one page per worker.
+	// An error invalidates the whole sample, including completed pages.
+	if len(requests) == 1 {
+		for node, indices := range requests {
+			if err := collect(node, indices); err != nil {
+				return nil, err
+			}
+		}
+	} else if len(requests) > 1 {
+		var wg sync.WaitGroup
+		var once sync.Once
+		var failure error
+		slots := make(chan struct{}, 4)
+		for node, indices := range requests {
+			if ctx.Err() != nil {
+				break
+			}
+			slots <- struct{}{}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				defer func() { <-slots }()
+				if err := collect(node, indices); err != nil {
+					once.Do(func() { failure = err; cancel() })
+				}
+			}()
+		}
+		wg.Wait()
+		if failure != nil {
+			return nil, failure
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
 	}
 	if image != r.server.placement.Load() {
@@ -453,6 +492,9 @@ func (r *rangeManager) solveGroup(group string, ds []BucketDescription, policies
 		}
 		a := remote[rangeMetricKey{x.bucket, left.Start, left.PrefixBits}]
 		b := remote[rangeMetricKey{x.bucket, right.Start, right.PrefixBits}]
+		if _, ok := remote[rangeMetricKey{x.bucket, left.Start, left.PrefixBits}]; !ok {
+			continue
+		}
 		m.read, m.write = a.read+b.read, a.write+b.write
 		remote[key] = m
 	}

@@ -187,7 +187,7 @@ export class NodeConnection{
  growVolume(volume,size,id){return this.request(OP.VOLUME_GROW,new Writer().id(volume).u64(size).bytes(),id)}
  volumeCapacity(){return this.request(OP.VOLUME_CAPACITY)}
  listVolumeCandidates(){return this.request(OP.VOLUME_CANDIDATES)}
- addVolume(v,id){const groups=v.placementGroups??[],w=new Writer().text(v.name).u8(v.source).text(v.path||'').u8({hdd:0,ssd:1,ram:2}[v.class]).u64(v.size);if(groups.length){w.u16(1).v(groups.length);for(const g of groups)w.id(g)}return this.request(groups.length?OP.VOLUME_ADD_GROUPS:OP.VOLUME_ADD,w.bytes(),id)}
+ addVolume(v,id){const groups=v.placementGroups??[],w=new Writer().text(v.name).u8(v.source).text(v.path||'').u8({hdd:0,ssd:1,ram:2}[v.class]).u64(v.size);if(groups.length){w.u16(1).v(groups.length);for(const g of groups)w.id(g)}if(v.formatIf)w.text(v.formatIf);return this.request(groups.length?OP.VOLUME_ADD_GROUPS:OP.VOLUME_ADD,w.bytes(),id)}
  releaseVolumePlacement(volume,id){return this.request(OP.VOLUME_PLACEMENT_RELEASE,new Writer().id(volume).bytes(),id)}
  removeVolume(volume,id){return this.request(OP.VOLUME_REMOVE,new Writer().id(volume).bytes(),id)}
  rescanVolume(volume,id=newID()){return this.request(OP.VOLUME_RESCAN,new Writer().id(volume).bytes(),id)}

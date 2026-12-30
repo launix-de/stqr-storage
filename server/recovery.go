@@ -107,8 +107,9 @@ func (s *Server) recoverOperations() error {
 			}
 		case "add":
 			found := false
-			for _, v := range cfg.Volumes {
+			for _, v := range append(append([]VolumeConfig(nil), cfg.Volumes...), cfg.RecoveryVolumes...) {
 				if v.OperationID == op.ID {
+					op.Recovery = v.RecoveryOnly
 					op.VolumeID = v.ID
 					op.State = "fulfilled"
 					op.Status = 201

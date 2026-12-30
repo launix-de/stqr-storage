@@ -310,3 +310,43 @@ func BenchmarkCompactNative(b *testing.B) {
 		})
 	}
 }
+
+// Exercise the assembly primitives independently of page parsing and the
+// equal-head suffix search. Signed comparisons must preserve unsigned order.
+func TestCompactSIMD(t *testing.T) {
+	if !useCompactSIMD {
+		t.Skip("scalar build or CPU")
+	}
+	heads := emptyHeads
+	for i := 0; i < headCount; i++ {
+		// Leave room above the last head to exercise a rank of 112.
+		diskOrder.PutUint16(heads[2*i:], uint16(i*65536/headCount)^0x8000)
+	}
+	for q, want := 0, 0; q <= 0xffff; q++ {
+		for want < headCount && want*65536/headCount < q {
+			want++
+		}
+		if got := compactRank(&heads, uint64(q)); got != want {
+			t.Fatalf("rank(%#x) = %d, want %d", q, got, want)
+		}
+	}
+
+	// Generate every exception mask. Alternate equal and descending pairs
+	// at the signed zero boundary, including the last pair of the block.
+	for mask := 0; mask <= 0xffff; mask++ {
+		var block [34]byte
+		var want uint32
+		for i, word := 0, -4; i <= 16; i++ {
+			diskOrder.PutUint16(block[2*i:], uint16(word))
+			if mask&(1<<i) != 0 {
+				want |= 1 << (2 * i)
+				word -= i & 1
+			} else {
+				word++
+			}
+		}
+		if got := adjacentExceptions(&block); got != want {
+			t.Fatalf("exceptions(%x) = %#x, want %#x", block, got, want)
+		}
+	}
+}

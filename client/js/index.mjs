@@ -732,7 +732,11 @@ export class Client {
           if (this.clusterRouting && !this.route(oid))
             await this.ensureRoute(oid, signal);
           const cached = this.route(oid);
-          const route = temporary ?? (read && cached?.next && oid >= cached.next.begin && (!cached.next.end || oid < cached.next.end) ? cached.next : cached);
+          let route = temporary ?? (read && cached?.next && oid >= cached.next.begin && (!cached.next.end || oid < cached.next.end) ? cached.next : cached);
+          if (read && !temporary && !attempt && cached?.readCopy && !cached.next) {
+            cached.readTurn = !cached.readTurn;
+            if (cached.readTurn) route = { ...cached, ...cached.readCopy };
+          }
           temporary = undefined;
           if (route) {
             endpoint = route.endpoint;
@@ -938,6 +942,9 @@ export class Client {
       "Missing owner address",
     );
     if (temporary) return { ...matching, node: primary.node, endpoint: addresses.get(primary.node)[0] };
+    const copy = matching.locations.find((l) => l.role === 1 && (l.flags & 0x80000000));
+    if (!hint && copy && addresses.get(copy.node)?.length)
+      matching.readCopy = { node: copy.node, endpoint: addresses.get(copy.node)[0] };
     if (hint) {
       const d = new Reader(hint), node = d.id(), start = hex(d.take(32)), bits = d.u16();
       d.done();

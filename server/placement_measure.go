@@ -91,10 +91,10 @@ func branch(id client.ObjectID, bits uint16) byte {
 	return (id[bits/8] >> (7 - bits%8)) & 1
 }
 
-// Propose at most one bisection per generation. Capacity repairs, replicas, recovery
-// cohorts and COW families keep their existing planning paths.
+// Propose at most one bisection per generation. Never refine an unbound
+// recovery cohort or a disposable read copy.
 func loadCandidates(load uint8, x placementShape, row client.RangeEntry) (client.RangeEntry, client.RangeEntry, bool) {
-	if load&(loadStorage|loadNetwork) == 0 || x.bits >= 256 || x.copies != 1 || len(row.Locations) != 1 || row.Locations[0].Volume == (client.ID{}) || row.Runtime != (client.ID{}) {
+	if load&(loadStorage|loadNetwork) == 0 || x.bits >= 256 || x.copies < 1 || len(row.Locations) != x.copies || hasReadCopy(row.Locations) || row.Locations[0].Volume == (client.ID{}) || row.Runtime != (client.ID{}) {
 		return client.RangeEntry{}, client.RangeEntry{}, false
 	}
 	left, right, err := client.SplitRange(row)
@@ -123,28 +123,36 @@ func (r *rangeManager) measuredWorkload(x placementShape, image *placementImage)
 	return r.rangeWorkload(rangeMetricKey{x.bucket, x.start, x.bits})
 }
 
-func (r *rangeManager) canStripeWrites(a, b placementShape, image *placementImage, remote map[rangeMetricKey]placementMeasurement) bool {
+// A COW family contributes one aggregate workload per half. Missing
+// evidence for any member leaves the incumbent intact.
+func (r *rangeManager) writeHalves(family []placementShape, row client.RangeEntry, image *placementImage, remote map[rangeMetricKey]placementMeasurement) ([]placementShape, []placementShape) {
+	var load uint8
+	for _, x := range family {
+		load |= remote[rangeMetricKey{x.bucket, x.start, x.bits}].load
+	}
+	left, right, ok := loadCandidates(load, family[0], row)
+	if !ok || load&loadStorage == 0 || family[0].bits != 0 {
+		return nil, nil
+	}
+	var halves [2][]placementShape
 	var read, write float64
-	for _, x := range []placementShape{a, b} {
+	for i, part := range [2]client.RangeEntry{left, right} {
+		for _, x := range family {
+			x.bits, x.start = part.PrefixBits, part.Start
+			halves[i] = append(halves[i], x)
+		}
 		var w placementWorkload
-		m, ok := r.familyMeasurement([]placementShape{x}, image, &w, remote)
+		m, ok := r.familyMeasurement(halves[i], image, &w, remote)
 		if !ok || m.cost == 0 || w.Write <= 0 {
-			return false
+			return nil, nil
 		}
 		read += w.Read
 		write += w.Write
 	}
-	return write > read
-}
-
-// A split is a solver decision, never an abbreviated transfer. The ordinary
-// publication path derives both children from the very same incumbent.
-func (m *placementTargetMap) split(x placementShape, row client.RangeEntry, d BucketDescription) *placementTargetMap {
-	x.start, x.bits, x.copies = row.Start, row.PrefixBits+1, len(row.Locations)
-	m.refine = true
-	m.pending = 0
-	m.targets = []placementTarget{{shape: x, locations: row.Locations, description: d, runtime: row.Runtime}}
-	return m
+	if write <= read {
+		return nil, nil
+	}
+	return halves[0], halves[1]
 }
 
 const minimumSplitBytes = 1 << 20
@@ -230,11 +238,13 @@ func eForShape(e client.RangeEntry, x placementShape) client.RangeEntry {
 	return e
 }
 func sampleParts(x placementShape, e client.RangeEntry, load uint8) []placementShape {
-	x.copies = 1
+	if x.copies == 0 {
+		x.copies = 1
+	}
 	parts := []placementShape{x}
 	if left, right, ok := loadCandidates(load, x, eForShape(e, x)); ok {
 		for _, half := range []client.RangeEntry{left, right} {
-			parts = append(parts, placementShape{x.bucket, half.Start, half.PrefixBits, 1})
+			parts = append(parts, placementShape{x.bucket, half.Start, half.PrefixBits, x.copies})
 		}
 	}
 	return parts

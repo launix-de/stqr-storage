@@ -357,3 +357,29 @@ func TestCombinedImportAndGuaranteeAllowanceChargesOnce(t *testing.T) {
 		t.Fatal("combined allowance counted bytes twice", growth, importDebit, guaranteeDebit)
 	}
 }
+
+func TestFileVolumeNameAcrossAdmission(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "data")
+	dev, err := CreateFile(path, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(v *Volume, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := v.Name(); got != path {
+			t.Errorf("volume name = %q, want %q", got, path)
+		}
+		if err := v.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(Format(dev, FormatOptions{Class: HDD}))
+	dev, err = OpenFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(Open(dev, OpenOptions{}))
+}
