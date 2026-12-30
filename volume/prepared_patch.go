@@ -351,7 +351,7 @@ func (v *Volume) prepareRawPatch(k Key, op uint8, offset, length uint64, source 
 		// WebSocket frame when its identity and lifetime are proven.
 		head, full := patchInterior(at, stop-start)
 		if fullPages > 0 && full > 0 {
-			if err := t.patchGuarded(at, head, source); err != nil {
+			if err := t.patchGuarded(at, head, source, v); err != nil {
 				return nil, err
 			}
 			body := frameRange{off: at + head}
@@ -369,7 +369,7 @@ func (v *Volume) prepareRawPatch(k Key, op uint8, offset, length uint64, source 
 			at += head + full
 			start += head + full
 		}
-		if err := t.patchGuarded(at, stop-start, source); err != nil {
+		if err := t.patchGuarded(at, stop-start, source, v); err != nil {
 			return nil, err
 		}
 	}
@@ -431,9 +431,7 @@ func (v *Volume) prepareArenaAppend(pin *PinnedRead, k Key, data []byte, opts Op
 	t := pin.shadow.transaction()
 	t.prepaid = true
 	defer t.close()
-	pin.shadow.operationGuard = pageGuard
-	pin.shadow.operationParentGuard = guard
-	if err := t.patch(start, data); err != nil {
+	if err := t.patchGuarded(start, uint64(len(data)), bytes.NewReader(data), v); err != nil {
 		return nil, err
 	}
 	next := old

@@ -646,11 +646,11 @@ func (t *transaction) patchFrom(off, length uint64, src io.Reader) error {
 			return err
 		}
 	}
-	return t.patchGuarded(off, length, src)
+	return t.patchGuarded(off, length, src, nil)
 }
 
 // The caller has validated the span and acquired all physical page stripes.
-func (t *transaction) patchGuarded(off, length uint64, src io.Reader) error {
+func (t *transaction) patchGuarded(off, length uint64, src io.Reader, live *Volume) error {
 	for length > 0 {
 		page := off / PageSize * PageSize
 		p := t.pages[page]
@@ -663,6 +663,16 @@ func (t *transaction) patchGuarded(off, length uint64, src io.Reader) error {
 				if e == nil {
 					p = make([]byte, PageSize)
 				}
+			} else if live != nil {
+				// A prepared edit pinned its key before taking page stripes.
+				// Neighbours can have changed in between. Read their bytes
+				// under the stripe and release the view before reading src.
+				current, err := live.acquirePublishedRead()
+				if err != nil {
+					return err
+				}
+				p, e = current.view.readPage(page)
+				current.release()
 			} else {
 				p, e = t.page(page)
 			}
