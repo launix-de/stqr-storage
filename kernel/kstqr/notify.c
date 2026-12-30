@@ -10,9 +10,25 @@ static void ks_name_event(struct inode *dir, struct ks_entry *e, u32 mask, u32 c
 	struct inode *child = ilookup5(dir->i_sb, ks_inode_hash(e->id), inode_match, e->id.bytes);
 	if (e->kind == 2)
 		mask |= FS_ISDIR;
-	fsnotify_name(mask, child, child ? FSNOTIFY_EVENT_INODE : FSNOTIFY_EVENT_NONE,
-		      dir, &name, cookie);
-	if (child && (mask & FS_MOVED_TO))
+	if (!child) {
+		/* Linux 6.8 derives the superblock from the event data. As in
+		 * fsnotify_create(), a negative dentry can describe a name
+		 * before lookup. Keep it unhashed and local to this event. */
+		struct dentry *parent = d_find_alias(dir);
+		struct dentry *entry;
+
+		if (!parent)
+			return;
+		entry = d_alloc(parent, &name);
+		if (entry) {
+			fsnotify_name(mask, entry, FSNOTIFY_EVENT_DENTRY, dir, &entry->d_name, cookie);
+			dput(entry);
+		}
+		dput(parent);
+		return;
+	}
+	fsnotify_name(mask, child, FSNOTIFY_EVENT_INODE, dir, &name, cookie);
+	if (mask & FS_MOVED_TO)
 		fsnotify_inode(child, FS_MOVE_SELF);
 	iput(child);
 }
