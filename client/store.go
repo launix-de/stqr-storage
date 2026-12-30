@@ -4,6 +4,7 @@ package client
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"io"
 )
 
@@ -179,6 +180,12 @@ func (c *Client) getToChecked(ctx context.Context, id ObjectID, off, length uint
 		if total != info.Length {
 			d.Err = ErrProtocol
 		}
+	}
+	if target, ok := dst.(*rangeTarget); ok && target.direct {
+		if d.U8() != 0 || d.U64() != rangeLength || d.V() != rangeLength || d.Done() != nil || rangeLength != uint64(target.n) || r.transfer != nil {
+			return info, ErrProtocol
+		}
+		return info, c.acceptObjectInfo(info)
 	}
 	mode, total, data := decodeTransfer(&d)
 	if d.Done() != nil {
@@ -376,19 +383,20 @@ func (c *Client) rawCAS(ctx context.Context, id ObjectID, off uint64, expected, 
 	if uint64(len(expected))+uint64(len(replacement)) > MaxMessage-20 {
 		return ObjectInfo{}, ErrTooLarge
 	}
-	e := Encoder{}
+	e := Encoder{B: make([]byte, 0, 128)}
 	c.objectRef(&e, id)
 	e.U8(uint8(opt.Scope))
 	e.U64(off)
 	if err := encodePrecondition(&e, opt.MutationOptions); err != nil {
 		return ObjectInfo{}, err
 	}
-	e.Blob(expected)
-	e.Blob(replacement)
-	if len(e.B) > MaxMessage-20 {
+	e.V(uint64(len(expected)))
+	tail := &casSuffix{replacement: replacement}
+	tail.n = binary.PutUvarint(tail.size[:], uint64(len(replacement)))
+	if len(e.B)+len(expected)+tail.n+len(replacement) > MaxMessage-20 {
 		return ObjectInfo{}, ErrTooLarge
 	}
-	r, err := c.do(withAccepted(ctx, opt.Accepted), objectCAS, e.B, opt.RequestID, true, nil)
+	r, err := c.doPayload(withAccepted(ctx, opt.Accepted), objectCAS, e.B, expected, tail, opt.RequestID, true, nil)
 	if err != nil {
 		return ObjectInfo{}, err
 	}

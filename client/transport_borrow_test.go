@@ -119,7 +119,7 @@ func BenchmarkBorrowedPayload(b *testing.B) {
 					}
 					out.endWrite()
 					out.credit.Release()
-					tr.completeReply(Message{Kind: Response, Opcode: objectPut, ID: out.message.ID, Body: response}, nil)
+					tr.completeReply(out.request, Message{Kind: Response, Opcode: objectPut, ID: out.message.ID, Body: response}, nil)
 				}
 			}()
 			defer close(tr.send)

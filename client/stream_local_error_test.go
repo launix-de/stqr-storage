@@ -147,7 +147,7 @@ func TestIncomingTransferSinkIOErrorsKeepLocalOrigin(t *testing.T) {
 			body.U64(0)
 			body.Blob([]byte("x"))
 			transport := &objectTransport{pending: map[ID]*pendingObject{id: {opcode: objectGetRange, transfer: transfer}}}
-			err := transport.streamMessage(Message{Kind: Continuation, Opcode: objectGetRange, Body: body.B})
+			err := transport.pending[id].streamMessage(Message{Kind: Continuation, Opcode: objectGetRange, Body: body.B})
 			var local *incomingTransferError
 			if !errors.As(err, &local) || !errors.Is(err, cause) {
 				t.Fatalf("local sink failure lost provenance: %v", err)
