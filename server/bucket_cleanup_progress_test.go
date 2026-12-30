@@ -534,3 +534,51 @@ func TestCleanupTimeWindowSharesCheckpoint(t *testing.T) {
 func (s *Server) reclaimBucketStep() bool {
 	return s.reclaimWindow(s.currentSystem.Load(), time.Now().Add(cleanupWindow))
 }
+
+func TestRangeCleanupRejectsFailedFinalFence(t *testing.T) {
+	s, v, probe := cleanupFixture(t, 1)
+	before := rangeWireFixture(t).Before
+	before.Bucket = client.ID{11}
+	before.Entries[0].Locations[0].Volume = client.ID(v.Identity().VolumeID)
+	p, err := planRangeMove(before, before.Entries[0], client.ID{2}, volume.ID{5}, uint8(volume.HDD), 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := v.Open(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = h.Put(volume.Key{Bucket: volume.ID{11}, Object: volume.ObjectID{0x80}}, []byte("obsolete"), volume.Options{Accepted: true})
+	h.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = v.FlushAccepted(); err != nil {
+		t.Fatal(err)
+	}
+	r := &rangeManager{node: p.Source, server: s, txns: map[[32]byte]*rangeTxn{p.id(): {plan: p, decision: &rangeCommit{}}}}
+	probe.fail = errors.New("final fence failed")
+	if err = r.cleanup(context.Background(), p); !errors.Is(err, volume.ErrRecovery) {
+		t.Fatalf("missing fence failure: %v", err)
+	}
+
+	probe.fail = nil
+	reopened, err := volume.Open(probe, volume.OpenOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	s.volumes[v.Identity().VolumeID.String()].store = reopened
+	if err = r.cleanup(context.Background(), p); err != nil {
+		t.Fatal("resume", err)
+	}
+	h, err = reopened.Open(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	page, err := p.scanObjects(h, nil, 1)
+	if err != nil || len(page) != 0 {
+		t.Fatal("purged page survived", page, err)
+	}
+}

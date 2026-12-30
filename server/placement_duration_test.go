@@ -93,3 +93,15 @@ func TestPlacementPeerTopology(t *testing.T) {
 		t.Fatal("volume replacement missed")
 	}
 }
+
+func TestPlacementParallelDeviceBudget(t *testing.T) {
+	var p placementTargetMap
+	jobs := p.pack([]placementJob{
+		{index: 1, seconds: 8, resources: []client.ID{{1}, {2}}},
+		{index: 2, seconds: 8, resources: []client.ID{{3}, {4}}},
+		{index: 3, seconds: 8, resources: []client.ID{{2}, {5}}},
+	})
+	if len(jobs) != 2 || jobs[1].index != 2 || p.seconds != 8 || !p.partial {
+		t.Fatalf("jobs=%v plan=%+v", jobs, p)
+	}
+}

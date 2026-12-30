@@ -46,11 +46,12 @@ func TestPlacementMeasuredWriteSplit(t *testing.T) {
 		}
 		measurements[rangeMetricKey{id, child.start, 1}] = placementMeasurement{cost: 1000, read: read, write: write}
 	}
-	if !r.canStripeWrites(a, b, image, measurements) {
+	measurements[rangeMetricKey{bucket: id}] = placementMeasurement{load: loadStorage}
+	if first, _ := r.writeHalves([]placementShape{x}, row, image, measurements); first == nil {
 		t.Fatal("measured writes ignored")
 	}
 	measurements[rangeMetricKey{id, b.start, 1}] = placementMeasurement{cost: 1000}
-	if r.canStripeWrites(a, b, image, measurements) {
+	if first, _ := r.writeHalves([]placementShape{x}, row, image, measurements); first != nil {
 		t.Fatal("single hot key triggered split")
 	}
 }
@@ -188,5 +189,102 @@ func TestPlacementOversizePolicyCopy(t *testing.T) {
 			t.Fatal("small copy rejected", plan)
 		}
 		s.scopes.loads.Store(group.String(), &loadTrigger{bucket: id, reasons: loadQuiet})
+	}
+}
+
+func TestPlacementDevicePressure(t *testing.T) {
+	delta := dashboardRateInterval
+	prev := diskFrame{at: time.Unix(100, 0)}
+	for _, d := range []diskFrame{
+		{at: prev.at.Add(delta), ops: 10, sectors: 10, latency: 300},
+		{at: prev.at.Add(delta), ops: 500, sectors: 1024, busy: uint64(delta.Milliseconds())},
+	} {
+		if d.pressure(prev) != delta {
+			t.Fatal("missed disk saturation", d)
+		}
+		var w loadWindow
+		for i := 0; i <= 6; i++ {
+			now := prev.at.Add(time.Duration(i) * delta)
+			event := w.replicaLoad(now, d.pressure(prev), loadDisk)
+			if (event != 0) != (i == 3) {
+				t.Fatal(i, event)
+			}
+		}
+	}
+	for _, d := range []diskFrame{{}, {at: prev.at.Add(delta), ops: 1, latency: 9000, sectors: 8}, {at: prev.at.Add(3 * delta), ops: 200, latency: 9000, sectors: 8}, {at: prev.at.Add(delta), ops: 200, sectors: 8}} {
+		if d.pressure(prev) != 0 {
+			t.Fatal("invalid spike", d)
+		}
+	}
+}
+
+func TestPlacementIndependentLoadSources(t *testing.T) {
+	s, _, _ := cleanupFixture(t, 1)
+	s.scopes = &rangeManager{}
+	bucket := volume.ID{11}
+	now := time.Unix(100, 0)
+	sample := func(kinds ...uint8) {
+		now = now.Add(dashboardRateInterval)
+		for _, kind := range kinds {
+			s.ioPriority.recordDelay(bucket, kind, dashboardRateInterval)
+		}
+		s.sampleLoad(now)
+	}
+	for range 4 {
+		sample(loadStorage, loadDisk, loadNetwork)
+	}
+	if s.ioPriority.measuredLoad(client.ID(bucket)) != loadStorage|loadNetwork {
+		t.Fatal("incomplete saturation")
+	}
+	s.scopes.loads.Clear()
+	for range 6 {
+		sample(loadDisk)
+	}
+	if s.ioPriority.measuredLoad(client.ID(bucket)) != loadStorage {
+		t.Fatal("disk saturation cleared")
+	}
+	event, ok := s.scopes.loads.Load("")
+	if !ok || event.(*loadTrigger).reasons != loadStorage {
+		t.Fatal("missing sustained disk trigger", event)
+	}
+	s.scopes.loads.Clear()
+	for range 6 {
+		sample(loadDisk)
+	}
+	if event, ok = s.scopes.loads.Load(""); !ok || event.(*loadTrigger).reasons != loadStorage {
+		t.Fatal("dwell never retriggered", event)
+	}
+	for range 6 {
+		sample()
+	}
+	if s.ioPriority.measuredLoad(client.ID(bucket)) != loadQuiet {
+		t.Fatal("quiet signal missing")
+	}
+}
+
+func TestPlacementReplicatedCOWWriteSplit(t *testing.T) {
+	row := client.RangeEntry{Locations: []client.Location{{Node: client.ID{1}, Volume: client.ID{2}}, {Role: 1, Node: client.ID{3}, Volume: client.ID{4}}}}
+	family := []placementShape{{bucket: client.ID{5}, copies: 2}, {bucket: client.ID{6}, copies: 2}}
+	remote := map[rangeMetricKey]placementMeasurement{}
+	for i, x := range family {
+		for _, part := range sampleParts(x, row, loadStorage) {
+			load := placementMeasurement{cost: 100}
+			if part.bits == 0 && i == 1 {
+				load.load = loadStorage
+			}
+			if int(part.start[0]) == 128*i {
+				load.write = 200
+			}
+			remote[rangeMetricKey{x.bucket, part.start, part.bits}] = load
+		}
+	}
+	r := &rangeManager{}
+	left, right := r.writeHalves(family, row, nil, remote)
+	if len(left) != 2 || len(right) != 2 || left[0].copies != 2 || right[1].start[0] != 128 {
+		t.Fatal(left, right)
+	}
+	delete(remote, rangeMetricKey{bucket: family[0].bucket, bits: 1})
+	if left, _ = r.writeHalves(family, row, nil, remote); left != nil {
+		t.Fatal("split without complete evidence")
 	}
 }

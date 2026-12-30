@@ -38,6 +38,7 @@ struct sq_binding { struct sq_binding *next, *retire_next, **retire_prev; stqr_i
 struct sq_route {
     struct sq_route *child[2];
     char *next_owner;
+    int optional, read_turn;
     char endpoint[512];
     stqr_u64 revision, epoch;
     stqr_id runtime;
@@ -902,7 +903,7 @@ static struct sq_route *route_for(stqr_client *c, stqr_object_id id) {
 static int map_patch(stqr_client *c, const stqr_u8 *raw, size_t size, int status, const stqr_u8 *next) {
     const stqr_u8 *address=NULL; size_t address_len=0;
     struct buf d = {.p = (stqr_u8 *)raw, .n = size};
-    const stqr_u8 *p, *start; stqr_id owner = {{0}};
+    const stqr_u8 *p, *start; stqr_id owner = {{0}}, copy = {{0}};
     stqr_u64 n, j; unsigned bits; char endpoint[512] = {0};
     if (!c->query_valid) return -EPROTO;
     if (!readnum(&d,8) || !readnum(&d,8)) return -EPROTO;
@@ -921,7 +922,9 @@ static int map_patch(stqr_client *c, const stqr_u8 *raw, size_t size, int status
     for (j=0;j<n && !d.err;j++) {
         const stqr_u8 *node = take(&d,16); take(&d,16);
         unsigned role = (unsigned)readnum(&d,1);
-        readnum(&d,1); readnum(&d,2); readnum(&d,4);
+        readnum(&d,1); readnum(&d,2);
+        unsigned flags=(unsigned)readnum(&d,4);
+        if (role==1 && node && (flags&0x80000000u)) memcpy(copy.bytes,node,16);
         if (role==0 && node) {
             if (!zero(owner.bytes,16)) return -EPROTO;
             memcpy(owner.bytes,node,16);
@@ -935,6 +938,7 @@ static int map_patch(stqr_client *c, const stqr_u8 *raw, size_t size, int status
         for(unsigned bit=0;bit<bits;bit++)
             if((start[bit/8]^c->query.bytes[bit/8])&(128>>(bit%8)))return -EPROTO;
     }
+    const stqr_u8 *alternate=next?next:(zero(copy.bytes,16)?NULL:copy.bytes);
     n=readvar(&d); if (n>10000) return -EPROTO;
     for (j=0;j<n && !d.err;j++) {
         const stqr_u8 *node=take(&d,16); stqr_u64 addresses=readvar(&d);
@@ -943,7 +947,7 @@ static int map_patch(stqr_client *c, const stqr_u8 *raw, size_t size, int status
         for (stqr_u64 a=0;a<addresses && !d.err;a++) {
             size_t length; p=readblob(&d,&length);
             if (!p || !length || length>4096) return -EPROTO;
-            if (next && node && !address && !memcmp(node,next,16)) {
+            if (alternate && node && !address && !memcmp(node,alternate,16)) {
                 if(length>=sizeof(endpoint)||memchr(p,0,length))return -EPROTO;
                 address=p; address_len=length;
             }
@@ -977,7 +981,7 @@ static int map_patch(stqr_client *c, const stqr_u8 *raw, size_t size, int status
         }
         if ((*at)->revision>c->redirect_revision) return 0;
         char *destination=NULL;
-        if(next){
+        if(next || address){
             if(!address)return -EPROTO;
             destination=sq_alloc(address_len+1);
             if(!destination)return -ENOMEM;
@@ -985,6 +989,7 @@ static int map_patch(stqr_client *c, const stqr_u8 *raw, size_t size, int status
         }
         sq_free((*at)->next_owner);
         (*at)->next_owner=destination;
+        (*at)->optional=!next && destination;
         memcpy((*at)->endpoint,endpoint,sizeof(endpoint));
         (*at)->revision=c->redirect_revision;(*at)->epoch=c->redirect_epoch;
         (*at)->runtime=c->redirect_runtime;
@@ -996,13 +1001,18 @@ static void async_fail(stqr_client *, struct sq_channel *, int);
 /* An opaque process identity is not an accepted/durable mark. It is usable
  * for reconciliation only after HELLO also negotiated the capability and
  * bound NodeID/ClusterID. Missing metadata is cleared on every reconnect. */
+static const char *route_endpoint(struct sq_route *r,int read_op) {
+    if (!read_op || !r->next_owner) return r->endpoint;
+    if (r->optional && !(r->read_turn=!r->read_turn)) return r->endpoint;
+    return r->next_owner;
+}
 static int redirect_patch(stqr_client *c,const stqr_u8 *raw,size_t size,int status,unsigned op,const stqr_u8 *next) {
     int err=map_patch(c,raw,size,status,next);
     if(err || status==302)return err;
     struct sq_route *best=route_for(c,c->query);
     if(!best)return -EPROTO;
     int read_op=op==0x100 || op==0x101 || op==0x107;
-    const char *endpoint=read_op && best->next_owner?best->next_owner:best->endpoint;
+    const char *endpoint=route_endpoint(best,read_op);
     memcpy(c->redirect,endpoint,strlen(endpoint)+1);
     c->redirect_revision=best->revision;
     c->redirect_epoch=best->epoch;
@@ -1483,7 +1493,13 @@ static void reference_mode(stqr_client *c, struct buf *b, stqr_object_id id,int 
             if(!best){b->err=-EPROTO;return;}
         }
     }
-    if(best) {int err=select_endpoint_mode(c,read_op&&best->next_owner?best->next_owner:best->endpoint,connect&&!c->nonblocking_owners);if(err){b->err=err;return;}}
+    if(best) {
+        const char *endpoint=route_endpoint(best,read_op);
+        int err=select_endpoint_mode(c,endpoint,connect&&!c->nonblocking_owners);
+        if (err && best->optional && endpoint==best->next_owner)
+            err=select_endpoint_mode(c,best->endpoint,connect&&!c->nonblocking_owners);
+        if(err){b->err=err;return;}
+    }
     if(connect&&c->nonblocking_owners&&!c->socket){stqr_current_owner(c,&c->failed_owner);b->err=-ENOTCONN;return;}
     put(b,c->bucket.bytes,16);put(b,id.bytes,32);
     number(b,best?best->revision:0,8);number(b,best?best->epoch:0,8);
