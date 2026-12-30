@@ -52,6 +52,16 @@ func (c *clusterController) attachNext(b *systemBundle, patches []client.MapPatc
 			return err
 		}
 	}
+	// An unlinked deletion supersedes any unstarted placement change. Keep CUR
+	// until the former owners confirm disposal. Existing transfers have their
+	// own recovery records and must cancel or finish before reclamation.
+	if len(next) != 0 {
+		for _, d := range ds {
+			if d.State == BucketDeleting && len(d.ClonePeers) == 0 {
+				delete(next, client.ID(newVolumeID(d.ID)))
+			}
+		}
+	}
 	if len(next) == 0 {
 		return nil
 	}
@@ -168,9 +178,10 @@ func (r *rangeManager) resumePublishedGeneration() {
 
 func (r *rangeManager) runPGWorker(group string, w pgRebuildWorker) {
 	defer r.server.workers.Done()
-	var retry <-chan time.Time
+	var retry, maintenance <-chan time.Time
 	solve := false
 	for {
+		maintenanceOnly := false
 		select {
 		case <-r.server.ctx.Done():
 			return
@@ -180,21 +191,31 @@ func (r *rangeManager) runPGWorker(group string, w pgRebuildWorker) {
 			solve = true
 		case <-w.resume:
 		case <-retry:
+		case <-maintenance:
+			maintenanceOnly = true
 		}
-		retry = nil
+		maintenance = nil
+		if !maintenanceOnly {
+			retry = nil
+		}
 		catalog, release := r.pinPGCatalog()
 		if catalog != nil {
 			view := r.server.currentSystem.Load()
 			// A reason received during movement belongs to the next pass.
 			// Progress notifications alone never request a new plan.
 			pending := r.unfinished(catalog, group, view)
-			if solve || pending {
+			if !maintenanceOnly && (solve || pending) {
 				canSolve := solve && !pending
 				if err := r.advanceGroup(catalog, group, canSolve); err != nil {
 					retry = time.After(time.Second)
 				} else if canSolve {
 					solve = false
 				}
+			}
+			// The cluster-wide worker covers former owners outside a bucket's
+			// current group. Continue unfinished work without another solve.
+			if group == "" && catalog.reclaim {
+				maintenance = r.server.continueReclamation(catalog.sequence)
 			}
 		}
 		release()
@@ -257,6 +278,10 @@ func (r *rangeManager) advanceGroup(c *pgRebuildCatalog, group string, solve boo
 	if len(plans) == 0 {
 		for _, d := range ds {
 			id := client.ID(newVolumeID(d.ID))
+			// A recovered catalog from an older node can still contain this NEXT.
+			if d.State == BucketDeleting && len(d.ClonePeers) == 0 {
+				continue
+			}
 			for _, row := range next.bucketEntries(id) {
 				pending = true
 				before, ok := s.routingPatch(volume.ID(id), volume.ObjectID(row.Start))
@@ -640,7 +665,11 @@ func (s *Server) publishedKeyStep(key volume.Key) (rangePlan, bool) {
 	if err != nil {
 		return rangePlan{}, false
 	}
-	target := placementTarget{description: b.storageDescription(), shape: placementShape{current.Bucket, row.Start, row.PrefixBits, len(row.Locations)}, locations: row.Locations}
+	desc := b.storageDescription()
+	if desc.State == BucketDeleting && len(desc.ClonePeers) == 0 {
+		return rangePlan{}, false
+	}
+	target := placementTarget{description: desc, shape: placementShape{current.Bucket, row.Start, row.PrefixBits, len(row.Locations)}, locations: row.Locations}
 	return publishedStep(target, current)
 }
 

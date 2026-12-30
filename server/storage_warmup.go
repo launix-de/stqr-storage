@@ -196,7 +196,6 @@ func (s *Server) WaitStorageReady(ctx context.Context) error {
 
 func (s *Server) startStorageWorkers(opts Options) {
 	s.startDurabilityCleanup()
-	s.startBucketReclaimer()
 	for _, v := range s.running.Volumes {
 		if v.State == "draining" {
 			id := v.OperationID
