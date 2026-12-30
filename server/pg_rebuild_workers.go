@@ -13,6 +13,7 @@ import (
 type pgRebuildWorker struct{ wake, resume, stop chan struct{} }
 
 type pgRebuildCatalog struct {
+	reclaim   bool
 	preserved sync.Map
 	sequence  uint64
 	plans     sync.Map
@@ -132,7 +133,7 @@ func (r *rangeManager) startPGWorkers() {
 				_, loaded := r.loads.Load(group)
 				_, continued := r.continueSolve.LoadAndDelete(group)
 				solve := all || continued || loaded || r.hasPressure(catalog.groups[group])
-				if !solve && !exists && !r.unfinished(catalog, group, s.currentSystem.Load()) {
+				if !solve && !exists && !(group == "" && catalog.reclaim) && !r.unfinished(catalog, group, s.currentSystem.Load()) {
 					continue
 				}
 				if !exists {
