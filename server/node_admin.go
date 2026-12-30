@@ -20,7 +20,7 @@ func isControlPeerRequest(m client.Message) bool {
 	}
 	if m.Opcode == client.PeerAdminRequest {
 		request, err := client.DecodePeerAdmin(m.Body)
-		return err == nil && request.Opcode == client.VolumeRecoveryCommit
+		return err == nil && (request.Opcode == client.VolumeRecoveryCommit || request.Opcode == client.VolumeAdd || request.Opcode == client.VolumeAddWithGroups)
 	}
 	return false
 }
