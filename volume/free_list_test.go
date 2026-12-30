@@ -329,9 +329,15 @@ func TestNativeUpgradeEight(t *testing.T) {
 // Measure selecting, claiming and returning a hole within private redo images.
 // No storage barrier or publication is included in this measurement.
 func BenchmarkNativeFreeChurn(b *testing.B) {
+	benchmarkFreeChurn(b, 512, 0)
+}
+func BenchmarkNativeLateChurn(b *testing.B) {
+	benchmarkFreeChurn(b, 4096, dataStart+8000*PageSize)
+}
+func benchmarkFreeChurn(b *testing.B, holes int, minimum uint64) {
 	for _, version := range []uint16{8, 9} {
 		b.Run(string(rune('0'+version)), func(b *testing.B) {
-			d, err := NewMemory(16 << 20)
+			d, err := NewMemory(64 << 20)
 			if err != nil {
 				b.Fatal(err)
 			}
@@ -343,7 +349,7 @@ func BenchmarkNativeFreeChurn(b *testing.B) {
 			v.sb.Format = version
 			tx := v.transaction()
 			defer tx.close()
-			for i := 0; i < 512; i++ {
+			for i := 0; i < holes; i++ {
 				if err := tx.claim(dataStart+uint64(2*i+1)*PageSize, PageSize); err != nil {
 					b.Fatal(err)
 				}
@@ -354,7 +360,7 @@ func BenchmarkNativeFreeChurn(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				_, _, off, err := tx.findSpace(PageSize, PageSize, false)
+				_, _, off, err := tx.findSpace(PageSize, PageSize, false, minimum)
 				if err != nil {
 					b.Fatal(err)
 				}

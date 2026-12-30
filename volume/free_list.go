@@ -80,6 +80,21 @@ func (c freeCursor) advance(t *transaction) (freeCursor, error) {
 // locate returns the last span starting at or before off, or index -1
 // before the first span. The usual one-page case needs no decoded entries.
 func (t *transaction) locate(root transactionTreeView, off uint64) (freeCursor, error) {
+	// A search and its claim commonly touch the same link. Keep only the
+	// addresses in this edit, re-read the current image, and require the
+	// probe to be bracketed by entries on that page.
+	if t.freeAt != 0 && root.link() != 0 {
+		p, err := t.readTreeView(t.freeAt)
+		if err != nil {
+			return freeCursor{}, err
+		}
+		if p.kind() != treeFree || p.level() != 0 || p.count() == 0 {
+			return freeCursor{}, ErrCorrupt
+		}
+		if off >= keyOffset(p.entry(0).key) && (p.link() == 0 || off <= keyOffset(p.entry(p.count()-1).key)) {
+			return freeCursor{off: t.freeAt, prev: t.freePrev, p: p, i: p.lower(spaceKey(off), true) - 1}, nil
+		}
+	}
 	c := freeCursor{off: t.sb.FreeRoot, p: root}
 	for {
 		c.i = c.p.lower(spaceKey(off), true) - 1
@@ -106,6 +121,8 @@ func putSpan(b []byte, i int, x allocation) {
 // splice changes up to two adjacent entries in a private redo image. It
 // never overwrites a borrowed mapping or a published checkpoint layer.
 func (t *transaction) splice(c freeCursor, remove int, add ...allocation) error {
+	// Splits, unlinks and folds invalidate both cached addresses.
+	t.freeAt = 0
 	p := c.p
 	n := p.count()
 	next := p.link()
@@ -137,6 +154,7 @@ func (t *transaction) splice(c freeCursor, remove int, add ...allocation) error 
 		// Select the link storage with normal pin, quota and journal exclusions.
 		// metaPage queues its own claim, so publish both halves before finalize.
 		right, e := t.metaPage()
+		t.freeAt = 0 // metaPage performed its own search before the split.
 		if e != nil {
 			return e
 		}
@@ -185,6 +203,9 @@ func (t *transaction) splice(c freeCursor, remove int, add ...allocation) error 
 	// Only inspect the touched link and its immediate neighbour.
 	if remove > len(add) && next != 0 && after <= freeSlots/3 {
 		return t.foldNext(b, after, next)
+	}
+	if c.prev != 0 && next == p.link() {
+		t.freeAt, t.freePrev = c.off, c.prev
 	}
 	return nil
 }

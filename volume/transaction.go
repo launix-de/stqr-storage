@@ -18,16 +18,17 @@ type allocation struct {
 	meta   bool
 }
 type transaction struct {
-	searchEnd    uint64
-	body         frameRange
-	prepaid      bool
-	prepaidPages map[uint64]bool
-	pageCredits  map[uint64]*memorybudget.Credit
-	resourceErr  error
-	pageGuards   []*stripelock.Guard
-	admissionTag uint64
-	nextRead     *publishedRead
-	pageGuard    *stripelock.Guard
+	searchEnd        uint64
+	freeAt, freePrev uint64
+	body             frameRange
+	prepaid          bool
+	prepaidPages     map[uint64]bool
+	pageCredits      map[uint64]*memorybudget.Credit
+	resourceErr      error
+	pageGuards       []*stripelock.Guard
+	admissionTag     uint64
+	nextRead         *publishedRead
+	pageGuard        *stripelock.Guard
 
 	v                                *Volume
 	changed                          map[indexKey]bool
@@ -266,11 +267,18 @@ func (t *transaction) findSpace(n, a uint64, tail bool, lower ...uint64) (uint64
 	root, e := t.readTreeView(t.sb.FreeRoot)
 	if e == nil {
 		e = visit(root, 0)
+		prev := t.sb.FreeRoot
 		for e == nil && root.link() != 0 {
+			at := root.link()
 			root, e = nextListPage(t.readTreeView, root)
 			if e == nil {
+				oldBest := best
 				e = visit(root, 0)
+				if best < oldBest {
+					t.freeAt, t.freePrev = at, prev
+				}
 			}
+			prev = at
 		}
 	}
 	if e == nil {
