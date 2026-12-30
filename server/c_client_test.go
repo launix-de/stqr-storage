@@ -158,84 +158,7 @@ func TestCClient(t *testing.T) {
 			if _, status, _ := adminBucketMessage(t, s, client.BucketGrant, grant.B); status != 200 {
 				t.Fatal("encrypted grant", status)
 			}
-			backend := httptest.NewServer(s.Handler())
-			defer backend.Close()
-			var attempts, dropped atomic.Int32
-			var original atomic.Pointer[client.ID]
-			proxy.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if !websocket.IsWebSocketUpgrade(r) {
-					s.Handler().ServeHTTP(w, r)
-					return
-				}
-				header := r.Header.Clone()
-				for _, name := range []string{"Connection", "Upgrade", "Sec-WebSocket-Version", "Sec-WebSocket-Key", "Sec-WebSocket-Protocol", "Sec-WebSocket-Extensions"} {
-					header.Del(name)
-				}
-				upstream, response, err := (&websocket.Dialer{Subprotocols: []string{"stqr.v3"}}).Dial("ws"+strings.TrimPrefix(backend.URL, "http")+r.URL.RequestURI(), header)
-				if err != nil {
-					if response != nil {
-						response.Body.Close()
-					}
-					http.Error(w, err.Error(), http.StatusBadGateway)
-					return
-				}
-				defer upstream.Close()
-				canonical := http.Header{}
-				if id := response.Header.Get(client.BucketHeader); id != "" {
-					canonical.Set(client.BucketHeader, id)
-				}
-				downstream, err := (&websocket.Upgrader{Subprotocols: []string{"stqr.v3"}}).Upgrade(w, r, canonical)
-				if err != nil {
-					return
-				}
-				defer downstream.Close()
-				done := make(chan struct{})
-				go func() {
-					defer close(done)
-					defer downstream.Close()
-					for {
-						kind, raw, readErr := upstream.ReadMessage()
-						if readErr != nil {
-							return
-						}
-						if kind == websocket.BinaryMessage {
-							m, decodeErr := client.DecodeMessage(raw)
-							if decodeErr == nil && m.Kind == client.Response && m.Opcode == opcode && (&client.Decoder{B: m.Body}).V() == status && dropped.Load() < losses {
-								dropped.Add(1)
-								if !encrypted {
-									return
-								}
-								continue // Let the encrypted request time out.
-							}
-						}
-						if downstream.WriteMessage(kind, raw) != nil {
-							return
-						}
-					}
-				}()
-				for {
-					kind, raw, readErr := downstream.ReadMessage()
-					if readErr != nil {
-						upstream.Close()
-						<-done
-						return
-					}
-					if kind == websocket.BinaryMessage {
-						m, decodeErr := client.DecodeMessage(raw)
-						if decodeErr == nil && m.Kind == client.Request && m.Opcode == opcode {
-							if !original.CompareAndSwap(nil, &m.ID) && *original.Load() != m.ID {
-								t.Error("mutation ID changed on replay")
-							}
-							attempts.Add(1)
-						}
-					}
-					if upstream.WriteMessage(kind, raw) != nil {
-						<-done
-						return
-					}
-				}
-			})
-			proxy.Start()
+			attempts, dropped := lostMutationProxy(t, s, proxy, opcode, status, losses, encrypted)
 			run(t, proxy.URL, user.Name, "bucket-test-password", draft.ID().String(), mode)
 			want := losses + 1
 			if encrypted {
@@ -853,4 +776,87 @@ func TestCClient(t *testing.T) {
 			run(t, host.URL, "test", "test", "0123456789abcdef0123456789abcdef", clientMode)
 		})
 	}
+}
+
+// Drop a committed reply to check replay identity against a real server.
+func lostMutationProxy(t *testing.T, s *Server, proxy *httptest.Server, opcode uint16, status uint64, losses int32, keepOpen bool) (*atomic.Int32, *atomic.Int32) {
+	backend := httptest.NewServer(s.Handler())
+	t.Cleanup(backend.Close)
+	attempts, dropped := new(atomic.Int32), new(atomic.Int32)
+	var original atomic.Pointer[client.ID]
+	proxy.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !websocket.IsWebSocketUpgrade(r) {
+			s.Handler().ServeHTTP(w, r)
+			return
+		}
+		header := r.Header.Clone()
+		for _, name := range []string{"Connection", "Upgrade", "Sec-WebSocket-Version", "Sec-WebSocket-Key", "Sec-WebSocket-Protocol", "Sec-WebSocket-Extensions"} {
+			header.Del(name)
+		}
+		upstream, response, err := (&websocket.Dialer{Subprotocols: []string{"stqr.v3"}}).Dial("ws"+strings.TrimPrefix(backend.URL, "http")+r.URL.RequestURI(), header)
+		if err != nil {
+			if response != nil {
+				response.Body.Close()
+			}
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		defer upstream.Close()
+		canonical := http.Header{}
+		if id := response.Header.Get(client.BucketHeader); id != "" {
+			canonical.Set(client.BucketHeader, id)
+		}
+		downstream, err := (&websocket.Upgrader{Subprotocols: []string{"stqr.v3"}}).Upgrade(w, r, canonical)
+		if err != nil {
+			return
+		}
+		defer downstream.Close()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			defer downstream.Close()
+			for {
+				kind, raw, readErr := upstream.ReadMessage()
+				if readErr != nil {
+					return
+				}
+				if kind == websocket.BinaryMessage {
+					m, decodeErr := client.DecodeMessage(raw)
+					if decodeErr == nil && m.Kind == client.Response && m.Opcode == opcode && (&client.Decoder{B: m.Body}).V() == status && dropped.Load() < losses {
+						dropped.Add(1)
+						if !keepOpen {
+							return
+						}
+						continue // Let the encrypted request time out.
+					}
+				}
+				if downstream.WriteMessage(kind, raw) != nil {
+					return
+				}
+			}
+		}()
+		for {
+			kind, raw, readErr := downstream.ReadMessage()
+			if readErr != nil {
+				upstream.Close()
+				<-done
+				return
+			}
+			if kind == websocket.BinaryMessage {
+				m, decodeErr := client.DecodeMessage(raw)
+				if decodeErr == nil && m.Kind == client.Request && m.Opcode == opcode {
+					if !original.CompareAndSwap(nil, &m.ID) && *original.Load() != m.ID {
+						t.Error("mutation ID changed on replay")
+					}
+					attempts.Add(1)
+				}
+			}
+			if upstream.WriteMessage(kind, raw) != nil {
+				<-done
+				return
+			}
+		}
+	})
+	proxy.Start()
+	return attempts, dropped
 }
