@@ -643,6 +643,14 @@ func TestNodeIOCountersKeepDetachedVolumeHistory(t *testing.T) {
 		t.Fatal(e)
 	}
 	waitOperation(t, s, op.ID, "fulfilled")
+	// Active volumes can accumulate unrelated writes between observations,
+	// masking a missing close certificate. Check the retired cohort directly.
+	s.mu.RLock()
+	retired := s.retiredIO
+	s.mu.RUnlock()
+	if final := volumeAccessIO(src.IOStats()); retired != final {
+		t.Fatalf("retired I/O differs from closed source: got %+v, want %+v", retired, final)
+	}
 	expected := src.IOStats().WriteBytes + dst.IOStats().WriteBytes + s.system.IOStats().WriteBytes
 	got := s.CollectStats(client.StatsFilter{}).IO.PhysicalWriteBytes
 	if got < expected {
