@@ -28,6 +28,7 @@ import (
 // cluster statistics. IDs are native 256-bit object addresses, never rehashed.
 // It is safe to call methods concurrently; Close is idempotent.
 type Client struct {
+	readTurn        bool // protected by mu
 	appendAttempts  map[RequestID]encryptedAppendAttempt
 	encryptionKey   [32]byte
 	encrypted       bool

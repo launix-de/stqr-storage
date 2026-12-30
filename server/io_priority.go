@@ -16,6 +16,8 @@ import (
 type ioPriorities struct {
 	users, rebuilds atomic.Int64
 	loadMu          sync.Mutex
+	diskMu          sync.Mutex
+	disks           map[string]diskFrame
 	settled         map[volume.ID]uint8
 	queues          map[loadSource]*loadWindow
 	transfers       transferLimits
@@ -67,6 +69,7 @@ const (
 	loadStorage uint8 = 1 << iota
 	loadNetwork
 	loadQuiet
+	loadDisk
 )
 
 type loadSource struct {
@@ -116,12 +119,21 @@ func (w *loadWindow) replicaLoad(now time.Time, delay time.Duration, kind uint8)
 func (p *ioPriorities) measuredLoad(bucket client.ID) uint8 {
 	p.loadMu.Lock()
 	defer p.loadMu.Unlock()
-	return p.settled[volume.ID(bucket)]
+	return loadMask(p.settled[volume.ID(bucket)])
 }
+
+// Keep each source independent until exporting the existing protocol bits.
+func loadMask(bits uint8) uint8 {
+	if bits&loadDisk != 0 {
+		return bits&^loadDisk | loadStorage
+	}
+	return bits
+}
+
 func (s *Server) sampleLoad(now time.Time) {
 	p := &s.ioPriority
 	p.loadMu.Lock()
-	var events []loadSource
+	events := map[volume.ID]uint8{}
 	for k, w := range p.queues {
 		if w.delay == 0 && !w.overloaded {
 			delete(p.queues, k)
@@ -143,18 +155,18 @@ func (s *Server) sampleLoad(now time.Time) {
 				state |= kind
 			}
 			p.settled[k.bucket] = state
-			events = append(events, loadSource{k.bucket, kind})
+			events[k.bucket] = loadMask(state)
 		} else if w.overloaded && !w.queueSince.IsZero() && now.Sub(w.queueSince) >= 2*placementBalanceDwell {
 			// Only another full dwell of measured contention can request another
 			// assessment, including for newly published children at arbitrary depth.
-			events = append(events, k)
+			events[k.bucket] = loadMask(p.settled[k.bucket])
 			w.queueSince = now
 		}
 	}
 	p.loadMu.Unlock()
-	for _, k := range events {
-		if b, err := s.Bucket(k.bucket); err == nil {
-			s.scopes.requestLoad(b.storageDescription().Policy.PlacementGroup, k.kind, client.ID(k.bucket))
+	for bucket, kind := range events {
+		if b, err := s.Bucket(bucket); err == nil {
+			s.scopes.requestLoad(b.storageDescription().Policy.PlacementGroup, kind, client.ID(bucket))
 		}
 	}
 }

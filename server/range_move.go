@@ -222,6 +222,9 @@ func (r *rangeManager) cleanup(ctx context.Context, p rangePlan) error {
 	}
 	const pageSize = 32
 	for _, v := range stores {
+		// The first fence also covers a previous attempt that published its
+		// last purge but failed before confirming the empty range.
+		window := purgeWindow{through: v.Header().Generation, until: time.Now().Add(cleanupWindow)}
 		var after *volume.ObjectID
 		for {
 			if err := r.server.waitForUserIO(ctx, v); err != nil {
@@ -246,23 +249,31 @@ func (r *rangeManager) cleanup(ctx context.Context, p rangePlan) error {
 				}
 			}
 			if len(obsolete) > 0 {
-				if err := r.cleanupBatch(ctx, p, v, obsolete, nil); err != nil {
+				if err := r.cleanupBatch(ctx, p, v, obsolete, nil, &window); err != nil {
 					return err
 				}
 			}
 			last := records[len(records)-1].Key.Object
 			after = &last
 		}
-		if err := r.retireMovedReceipts(ctx, p, v); err != nil {
+		if err := r.retireMovedReceipts(ctx, p, v, &window); err != nil {
+			return err
+		}
+		if err := v.CheckpointThrough(window.through); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
+type purgeWindow struct {
+	through uint64
+	until   time.Time
+}
+
 // Scope rebuild priority to one bounded page and revalidate authority under
 // opMu before every deletion, but checkpoint only after releasing both locks.
-func (r *rangeManager) cleanupBatch(ctx context.Context, p rangePlan, v *volume.Volume, objects []volume.ObjectRecord, ids []volume.ID) error {
+func (r *rangeManager) cleanupBatch(ctx context.Context, p rangePlan, v *volume.Volume, objects []volume.ObjectRecord, ids []volume.ID, window *purgeWindow) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -337,7 +348,15 @@ func (r *rangeManager) cleanupBatch(ctx context.Context, p rangePlan, v *volume.
 		if err != nil {
 			return err
 		}
-		return v.CheckpointThrough(generation)
+		window.through = max(window.through, generation)
+		if time.Now().Before(window.until) && v.ForegroundDemand() == 0 {
+			return nil
+		}
+		if err := v.CheckpointThrough(window.through); err != nil {
+			return err
+		}
+		window.until = time.Now().Add(cleanupWindow)
+		return nil
 	}
 }
 

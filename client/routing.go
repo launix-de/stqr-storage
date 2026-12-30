@@ -64,10 +64,22 @@ func (c *Client) routeVia(m *Message, routes *PartialMap) (string, ID, error) {
 		c.mu.Unlock()
 		return "", ID{}, ErrSubscriptionResync
 	}
-	if read && c.paused[owner] {
+	// Only the extra read snapshot (high bit) can divert a healthy read.
+	// NEXT has one location. A 302 must always use its explicit owner.
+	failed := c.paused[owner]
+	if read && (failed || routes == &c.routes && len(entry.Locations) > 1) {
 		for _, loc := range entry.Locations {
 			if loc.Role != 1 || c.paused[loc.Node] {
 				continue
+			}
+			if !failed {
+				if loc.Flags&(1<<31) == 0 {
+					continue
+				}
+				c.readTurn = !c.readTurn
+				if !c.readTurn {
+					break
+				}
 			}
 			found := false
 			for _, address := range addresses {

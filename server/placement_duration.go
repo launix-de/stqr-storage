@@ -10,7 +10,7 @@ import (
 	"github.com/launix-de/stqr-storage/client"
 )
 
-// Estimate serial execution, even when separate media can overlap. An idle
+// Transfers sharing a device or network link are charged serially. An idle
 // frame or a few control messages do not measure a device's service rate.
 const generationSeconds = 10
 const initialRate = 16 << 20
@@ -55,6 +55,7 @@ func (r *rangeManager) transferRates(now time.Time) map[client.ID]transferRates 
 // Capacity relief and measured savings compete only after policy repair.
 type placementJob struct {
 	index            int
+	resources        []client.ID
 	mandatory        bool
 	benefit, seconds float64
 	split            bool
@@ -94,16 +95,30 @@ func (m *placementTargetMap) pack(jobs []placementJob) []placementJob {
 	if len(chosen) > 0 {
 		return chosen
 	}
+	busy := map[client.ID]float64{}
 	for _, j := range jobs {
 		if j.split {
 			m.partial = true
 			continue
 		}
-		if m.seconds+j.seconds > generationSeconds {
+		// Include each participating medium and both remote links.
+		// Unknown jobs share a conservative serial budget.
+		if len(j.resources) == 0 {
+			j.resources = []client.ID{{}}
+		}
+		var start float64
+		for _, id := range j.resources {
+			start = max(start, busy[id])
+		}
+		end := start + j.seconds
+		if end > generationSeconds {
 			m.partial = true
 			continue
 		}
-		m.seconds += j.seconds
+		for _, id := range j.resources {
+			busy[id] = end
+		}
+		m.seconds = max(m.seconds, end)
 		chosen = append(chosen, j)
 	}
 	return chosen

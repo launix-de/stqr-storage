@@ -203,7 +203,7 @@ func (r *rangeManager) planTargets(image *placementImage, group string, descript
 	for i, x := range shapes {
 		m := remote[rangeMetricKey{x.bucket, x.start, x.bits}]
 		_, _, ok := loadCandidates(m.load, x, current[i])
-		readHot[i] = ok && len(fresh) == 0 && !required[i] && len(families[i]) == 1 && byBucket[x.bucket].DesiredPolicy == nil && m.read > m.write && (x.bits == 0 || m.read-m.write > math.Ldexp(totals[x.bucket], -int(x.bits)))
+		readHot[i] = ok && x.copies == 1 && len(fresh) == 0 && !required[i] && len(families[i]) == 1 && byBucket[x.bucket].DesiredPolicy == nil && m.read > m.write && (x.bits == 0 || m.read-m.write > math.Ldexp(totals[x.bucket], -int(x.bits)))
 	}
 	if !anyRequired && !slices.Contains(readHot, true) {
 		_, _, _, known := r.placementBackgroundForecastKnown(destinations)
@@ -213,21 +213,18 @@ func (r *rangeManager) planTargets(image *placementImage, group string, descript
 		optionalReady = len(fresh) == 0
 		if len(fresh) == 0 {
 			for i, x := range shapes {
-				if len(families[i]) != 1 || len(eligible[x.bucket]) < 2 || byBucket[x.bucket].DesiredPolicy != nil {
+				if len(eligible[x.bucket]) < 2 || slices.ContainsFunc(families[i], func(member placementShape) bool { return byBucket[member.bucket].DesiredPolicy != nil }) {
 					continue
 				}
-				left, right, ok := loadCandidates(load(x), x, current[i])
-				if !ok || load(x)&loadStorage == 0 || x.bits != 0 {
+				a, b := r.writeHalves(families[i], current[i], image, remote)
+				if a == nil {
 					continue
 				}
-				a, b := placementShape{x.bucket, left.Start, left.PrefixBits, 1}, placementShape{x.bucket, right.Start, right.PrefixBits, 1}
-				if !r.canStripeWrites(a, b, image, remote) {
-					continue
-				}
-				shapes[i], current[i], families[i] = a, left, []placementShape{a}
-				shapes = append(shapes, b)
+				left, right, _ := client.SplitRange(current[i])
+				shapes[i], current[i], families[i] = a[0], left, a
+				shapes = append(shapes, b[0])
 				current = append(current, right)
-				families = append(families, []placementShape{b})
+				families = append(families, b)
 				required = append(required, false)
 				break
 			}
@@ -292,6 +289,16 @@ func (r *rangeManager) planTargets(image *placementImage, group string, descript
 	var splitRelief map[int]uint64
 	input := placementImproveInput{Work: make([]placementWorkload, len(shapes)), Horizon: 30, Cohorts: make(map[int][]placementCohort), Unbound: make([]bool, len(shapes))}
 	input.Media = placementMedia(r.node, destinations)
+	medium := make(map[client.ID]client.ID, len(destinations))
+	for i, d := range destinations {
+		medium[d.volume.ID] = destinations[input.Media[i]].volume.ID
+	}
+	charge := func(j *placementJob, from client.Location, to rangeDestination) {
+		j.resources = append(j.resources, medium[from.Volume], medium[to.volume.ID])
+		if from.Node != to.node {
+			j.resources = append(j.resources, from.Node, to.node)
+		}
+	}
 	// A fresh COW link publishes the existing family map. Changing even
 	// the primary role would require a separate handoff before publication.
 	attaching := make([]bool, len(families))
@@ -561,6 +568,7 @@ func (r *rangeManager) planTargets(image *placementImage, group string, descript
 			seconds := rates[from.Volume].seconds(o.Move, rates[to.volume.ID], true)
 			gain, split := readBenefit(x, row, remote, res, o.Move, seconds)
 			j := placementJob{index: i, seconds: seconds, benefit: gain, split: split}
+			charge(&j, from, to)
 			if best, ok := readJobs[i]; gain > 0 && (!ok || j.density() > best.density()) {
 				readJobs[i] = j
 				choices[i] = id
@@ -586,10 +594,16 @@ func (r *rangeManager) planTargets(image *placementImage, group string, descript
 			continue
 		}
 		if old, ok := image.lookup(shape.bucket, shape.start); ok && old.PrefixBits < shape.bits {
-			if len(ids) == 1 && !options[ids[0]].Current {
-				return result.split(shape, old, byBucket[shape.bucket])
+			if len(ids) != len(old.Locations) || !slices.ContainsFunc(ids, func(id int) bool { return !options[id].Current }) {
+				continue
 			}
-			continue
+			// Publish only new bounds. All roles and physical locations
+			// stay unchanged until a later generation moves the children.
+			for j := range families[i] {
+				families[i][j].bits--
+				families[i][j].start = old.Start
+			}
+			return result.refineFamily(families[i], image, byBucket)
 		}
 		if j, ok := readJobs[i]; ok {
 			jobs = append(jobs, j)
@@ -615,6 +629,9 @@ func (r *rangeManager) planTargets(image *placementImage, group string, descript
 			for _, id := range ids {
 				opt := options[id]
 				to := destinations[opt.Volume]
+				if opt.Move != 0 {
+					charge(&job, from, to)
+				}
 				moved = addCapacity(moved, opt.Move)
 				job.seconds += rates[from.Volume].seconds(opt.Move, rates[to.volume.ID], from.Node != to.node)
 			}
@@ -643,16 +660,8 @@ func (r *rangeManager) planTargets(image *placementImage, group string, descript
 				result.pending++
 				return result
 			}
-			result.refine = true
-			result.pending = 0
-			for _, member := range families[i] {
-				old, ok := image.lookup(member.bucket, member.start)
-				if !ok || old.PrefixBits != member.bits {
-					return nil
-				}
-				member.bits++
-				member.copies = len(old.Locations)
-				result.targets = append(result.targets, placementTarget{shape: member, locations: old.Locations, description: byBucket[member.bucket], runtime: old.Runtime})
+			if result.refineFamily(families[i], image, byBucket) == nil {
+				return nil
 			}
 			continue
 		}
@@ -885,4 +894,23 @@ func sameStorageCopies(a, b []client.Location) bool {
 		delete(copies, loc.Node)
 	}
 	return true
+}
+
+func (result *placementTargetMap) refineFamily(family []placementShape, image *placementImage, byBucket map[client.ID]BucketDescription) *placementTargetMap {
+	for _, member := range family {
+		old, ok := image.lookup(member.bucket, member.start)
+		if !ok || old.PrefixBits != member.bits {
+			return nil
+		}
+		result.split(member, old, byBucket[member.bucket])
+	}
+	return result
+}
+
+func (m *placementTargetMap) split(x placementShape, row client.RangeEntry, d BucketDescription) *placementTargetMap {
+	x.start, x.bits, x.copies = row.Start, row.PrefixBits+1, len(row.Locations)
+	m.refine = true
+	m.pending = 0
+	m.targets = append(m.targets, placementTarget{shape: x, locations: row.Locations, description: d, runtime: row.Runtime})
+	return m
 }
