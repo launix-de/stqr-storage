@@ -300,5 +300,13 @@ func (s *Server) restoreWritebackEpoch(proof *writebackEpochProof) {
 	s.durability.buckets = states
 	s.writeEpoch = proof.Cut.Epoch
 	s.recheckReplicas = proof.Cut.RecheckReplicas
+	// Restored buffered writes attest only to our local bytes. A remote
+	// owner may have rolled back while this node was offline.
+	if len(states) != 0 {
+		s.recheckFollowers = make(map[volume.ID]bool, len(states))
+		for id := range states {
+			s.recheckFollowers[id] = true
+		}
+	}
 	s.writeEpochRestored = true
 }

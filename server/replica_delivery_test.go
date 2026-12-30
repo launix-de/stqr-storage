@@ -328,6 +328,10 @@ func checkColdBase(t *testing.T, op string) {
 // A running follower can also have the newer unsynced bytes. Once the
 // owner reconnects, reads and subsequent deltas must use its surviving version.
 func TestReplicaDeliveryOwnerRollback(t *testing.T) {
+	t.Run("live", func(t *testing.T) { checkOwnerRollback(t, false) })
+	t.Run("restored", func(t *testing.T) { checkOwnerRollback(t, true) })
+}
+func checkOwnerRollback(t *testing.T, restart bool) {
 	id := volume.ObjectID{17}
 	owner, peer, b, actor, row := twoCopyOwners(t, "owner-rollback", 32<<20, id)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -361,6 +365,9 @@ func TestReplicaDeliveryOwnerRollback(t *testing.T) {
 		}
 		time.Sleep(time.Millisecond)
 	}
+	if restart {
+		peer.close()
+	}
 	owner.close()
 	if err = os.Rename(owner.node.writeEpochProofPath, owner.node.writeEpochProofPath+".old"); err != nil && !os.IsNotExist(err) {
 		t.Fatal(err)
@@ -369,6 +376,16 @@ func TestReplicaDeliveryOwnerRollback(t *testing.T) {
 		t.Fatal(err)
 	}
 	owner = restartDaemonTestNode(t, owner)
+	if restart {
+		peer = restartDaemonTestNode(t, peer)
+		if !peer.node.writeEpochRestored {
+			t.Fatal("missing clean follower proof")
+		}
+		f, err = peer.node.Bucket(b.ID())
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
 	awaitPeerObservation(t, peer.node, row.Locations[0].Node, func(p *peerObservation) bool { return p.online && p.connection.Boot == owner.node.boot })
 	awaitPeerObservation(t, owner.node, row.Locations[1].Node, func(p *peerObservation) bool { return p.online })
 	var redirect *objectRedirect

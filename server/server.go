@@ -76,6 +76,7 @@ type Server struct {
 	writeEpochProofPath    string
 	writeEpochReady        bool
 	writeEpochRestored     bool
+	recheckFollowers       map[volume.ID]bool
 	recheckReplicas        bool
 	started                time.Time
 	netIn, netOut          atomic.Uint64

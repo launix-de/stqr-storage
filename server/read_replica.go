@@ -155,9 +155,9 @@ func (s *Server) notePeerBoot(node, boot client.ID) {
 	}
 }
 
-func (r *replicaManager) changedOwner(node client.ID) client.ID {
-	if r.changedBoot.Load() {
-		if v, ok := r.boots.Load(node); ok && v.(replicaBoot).changed {
+func (r *replicaManager) changedOwner(node client.ID, restored bool) client.ID {
+	if r.changedBoot.Load() || restored {
+		if v, ok := r.boots.Load(node); ok && (v.(replicaBoot).changed || restored) {
 			return v.(replicaBoot).id
 		}
 	}
@@ -170,7 +170,8 @@ func (r *replicaManager) changedOwner(node client.ID) client.ID {
 func (b *Bucket) admitRestartedCopy(ctx context.Context, p principal, permission BucketPermissions, key volume.Key) error {
 	s := b.server
 	r := s.replicas
-	if r == nil || s.scopes == nil || !s.recheckReplicas && !r.changedBoot.Load() {
+	restored := s.recheckFollowers[key.Bucket]
+	if r == nil || s.scopes == nil || !s.recheckReplicas && !restored && !r.changedBoot.Load() {
 		return nil
 	}
 	image := s.placement.Load()
@@ -185,8 +186,10 @@ func (b *Bucket) admitRestartedCopy(ctx context.Context, p principal, permission
 		if loc.Node != s.scopes.node || loc.Role != 1 {
 			continue
 		}
-		boot := r.changedOwner(row.Locations[0].Node)
-		if r.validBase(key, row.OwnerEpoch, boot) {
+		boot := r.changedOwner(row.Locations[0].Node, restored)
+		// A restored local epoch cannot attest to the remote owner.
+		// Before its first handshake no boot-bound evidence exists.
+		if (!restored || boot != (client.ID{})) && r.validBase(key, row.OwnerEpoch, boot) {
 			return nil
 		}
 		if _, err := b.authorize(p, permission); err != nil {
@@ -198,7 +201,7 @@ func (b *Bucket) admitRestartedCopy(ctx context.Context, p principal, permission
 		e.U64(row.OwnerEpoch)
 		e.ID(s.boot)
 		body, err := r.call(ctx, row.Locations[0].Node, peerReadCopy, e.B)
-		if err == nil && len(body) == 1 && body[0] == 1 && image == s.placement.Load() && boot == r.changedOwner(row.Locations[0].Node) {
+		if err == nil && len(body) == 1 && body[0] == 1 && image == s.placement.Load() && boot == r.changedOwner(row.Locations[0].Node, restored) {
 			r.rememberBase(key, row.OwnerEpoch, boot)
 			return nil
 		}

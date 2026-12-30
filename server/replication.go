@@ -407,10 +407,6 @@ func (s *Server) replicaAuthorityAttempt(m client.Message, actor, boot client.ID
 		return nil, fail(503, "replication unavailable")
 	}
 	r := s.replicas
-	changed := r.changedOwner(actor)
-	if changed != (client.ID{}) && changed != boot {
-		return nil, errControlConflict
-	}
 	d := client.Decoder{B: m.Body}
 	wireHeader := d.Blob()
 	if d.Err != nil {
@@ -429,6 +425,10 @@ func (s *Server) replicaAuthorityAttempt(m client.Message, actor, boot client.ID
 	var header replicaHeader
 	if err := decodeReplicaHeader(wireHeader, &header); err != nil {
 		return nil, client.ErrProtocol
+	}
+	changed := r.changedOwner(actor, s.recheckFollowers[header.Request.Key.Bucket])
+	if changed != (client.ID{}) && changed != boot {
+		return nil, errControlConflict
 	}
 	if header.Schema != 1 || header.Inline && m.Opcode != peerReplicaPrepare {
 		return nil, client.ErrProtocol
