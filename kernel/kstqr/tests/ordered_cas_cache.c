@@ -23,6 +23,8 @@ static void mutex_lock(struct mutex*m){assert(!m->held);m->held=true;}static voi
 static struct cached_inode*find(struct ks_cache*c,stqr_object_id id){return memcmp(c->entry.id.bytes,id.bytes,32)?NULL:&c->entry;}
 static int stqr_subscription_ordered(stqr_client*c,stqr_id sid){(void)sid;return c->capable&&c->live;}
 static int stqr_subscription_scope_matches(stqr_client*c,stqr_id sid,const stqr_transport_scope*s){return stqr_subscription_ordered(c,sid)&&s->session&&s->session==c->binding&&!memcmp(s->client.bytes,c->nonce.bytes,16);}
+struct ks_notify_writer { struct { void *next; } link; };
+#define ks_notify_complete(f, writer, success) assert(0)
 #include "ordered_cache_actual.h"
 static struct ks_fs*active;static unsigned mode;static char current='B';
 static struct ks_rpc*ks_rpc_lock(struct ks_fs*f,stqr_object_id id){(void)id;mutex_lock(&f->rpc.lock);return &f->rpc;}
