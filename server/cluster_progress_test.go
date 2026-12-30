@@ -258,7 +258,7 @@ func TestNativeStatFSColdQuotaUsesPinnedCounters(t *testing.T) {
 	t.Logf("native STATFS with cold quota and %d objects: %d data-volume reads in %s", objects, delta, elapsed)
 }
 
-func TestRangeCleanupAdvancesUnfinishedBucketPurgeBetweenPages(t *testing.T) {
+func TestRangeCleanupLeavesBucketPurgeToGeneration(t *testing.T) {
 	s := testServer(t)
 	addTestVolume(t, s, "interleaved-cleanup", "hdd", 16<<20)
 	moving, _ := createProtocolBucket(t, s, "interleaved-moving")
@@ -319,13 +319,59 @@ func TestRangeCleanupAdvancesUnfinishedBucketPurgeBetweenPages(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, b := range []*Bucket{moving, doomed} {
+		for b, want := range map[*Bucket]int{moving: 64 - page*32, doomed: 64} {
 			records, err := h.ScanBucketObjects(b.ID(), nil, 128)
-			if err != nil || len(records) != 64-page*32 {
+			if err != nil || len(records) != want {
 				h.Close()
-				t.Fatalf("bucket %s did not advance between range pages: count=%d, error=%v", b.Describe().Name, len(records), err)
+				t.Fatalf("bucket %s after range cleanup: count=%d, want=%d, error=%v", b.Describe().Name, len(records), want, err)
 			}
 		}
 		h.Close()
+	}
+	if s.continueReclamation(1) != nil {
+		t.Fatal("unrelated generation ran cleanup")
+	}
+	for i := 0; i < 10; i++ {
+		if s.continueReclamation(0) == nil {
+			break
+		}
+	}
+	h, err = v.Open(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	remaining, err := h.ScanBucketObjects(doomed.ID(), nil, 128)
+	if err != nil || len(remaining) != 0 {
+		t.Fatal("generation did not retire bucket", len(remaining), err)
+	}
+}
+
+func TestDeletingBucketSupersedesUnstartedMove(t *testing.T) {
+	s, _, _ := cleanupFixture(t, 1)
+	d := s.currentSystem.Load().descriptions[0]
+	goal := rangeWireFixture(t).Before
+	goal.Bucket = client.ID(newVolumeID(d.ID))
+	next, err := buildPlacement([]client.MapPatch{goal})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.currentSystem.Load().next = next
+	cur := goal
+	cur.Entries = nil
+	c := clusterController{server: s}
+	if err = c.attachNext(&systemBundle{}, []client.MapPatch{cur}, nil, &generationIntent{}, []BucketDescription{d}); err != nil {
+		t.Fatal("deletion should discard the outstanding NEXT", err)
+	}
+	p := rangePlan{Before: goal, Source: client.ID{1}}
+	r := &rangeManager{node: p.Source, txns: map[[32]byte]*rangeTxn{{1}: {plan: p}}}
+	s.scopes = r
+	if s.reclaimBucketStep() {
+		t.Fatal("cleanup raced a reserved move")
+	}
+	r.txns[[32]byte{1}].aborted = true
+	r.updateActiveTxnLocked([32]byte{1})
+	if !s.reclaimBucketStep() {
+		t.Fatal("cleanup did not resume after cancellation")
 	}
 }

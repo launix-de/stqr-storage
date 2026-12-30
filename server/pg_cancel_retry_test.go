@@ -102,6 +102,8 @@ func testAbortedPGCancellation(t *testing.T, deleteBucket, preparedOnly bool) {
 			if _, err = s.Bucket(bucket.ID()); errors.Is(err, ErrBucketNotFound) {
 				break
 			}
+			// This fixture disables the automatic generation worker. Drive both phases.
+			s.continueReclamation(s.currentSystem.Load().manifest.Sequence)
 			if err = r.advanceDeletion(ctx, s.currentSystem.Load(), bucket.Describe()); err != nil && statusOf(err) != 503 {
 				t.Fatal(err)
 			}

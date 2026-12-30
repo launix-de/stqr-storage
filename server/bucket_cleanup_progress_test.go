@@ -414,7 +414,7 @@ func TestCleanupNewParticipantStartsBeforePassedReceipts(t *testing.T) {
 	s.currentSystem.Store(&firstView)
 	s.cleanupMu.Lock()
 	s.refreshCleanupJobs(&firstView)
-	if !s.cleanupReceiptPage(false) {
+	if !s.cleanupReceiptPage(false, time.Time{}) {
 		t.Fatal("first shared page did not run")
 	}
 	s.cleanupMu.Unlock()
@@ -452,7 +452,7 @@ func TestCleanupRemovesObsoleteSweepParticipants(t *testing.T) {
 	s, v, _ := cleanupFixture(t, 2)
 	seedCleanup(t, s, v, 256)
 	s.refreshCleanupJobs(s.currentSystem.Load())
-	if !s.cleanupReceiptPage(false) || len(s.cleanupReceipts) != 1 {
+	if !s.cleanupReceiptPage(false, time.Time{}) || len(s.cleanupReceipts) != 1 {
 		t.Fatal("sweep did not start")
 	}
 	// A completed/removed catalog entry must not retain old per-volume jobs.
@@ -492,4 +492,45 @@ func TestCleanupStatusDoesNotWaitForPhysicalFence(t *testing.T) {
 	}
 	s.cleanupMu.Unlock()
 	released = true
+}
+
+func TestCleanupTimeWindowSharesCheckpoint(t *testing.T) {
+	run := func(budget time.Duration) uint64 {
+		s, v, _ := cleanupFixture(t, 1)
+		id := volume.ID{11}
+		h, err := v.Open(true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < 192; i++ {
+			if _, err = h.Put(volume.Key{Bucket: id, Object: volume.ObjectID{1, byte(i)}}, []byte("drop"), volume.Options{Accepted: true}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		h.Close()
+		if err = v.FlushAccepted(); err != nil {
+			t.Fatal(err)
+		}
+		s.refreshCleanupJobs(s.currentSystem.Load())
+		start := v.IOStats().SyncOps
+		progress := &s.cleanupJobs[id].volumes[0]
+		for i := 0; !progress.objectsDone; i++ {
+			if i > 7 || !s.cleanupObjectPage(false, time.Now().Add(budget)) {
+				t.Fatal("object cleanup stalled", i)
+			}
+		}
+		if !v.IsDurableThrough(v.Stats().Generation) {
+			t.Fatal("cursor outran checkpoint")
+		}
+		return v.IOStats().SyncOps - start
+	}
+	page, window := run(0), run(time.Minute)
+	t.Logf("192 objects, sync calls: expired window %d, shared window %d", page, window)
+	if window == 0 || page != 6*window {
+		t.Fatalf("expected six pages to share one checkpoint, got %d vs %d", page, window)
+	}
+}
+
+func (s *Server) reclaimBucketStep() bool {
+	return s.reclaimWindow(s.currentSystem.Load(), time.Now().Add(cleanupWindow))
 }

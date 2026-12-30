@@ -109,6 +109,10 @@ func (r *rangeManager) preparePGCatalog(now time.Time) (*pgRebuildCatalog, map[c
 		if d.ID == systemBucket.String() || d.DeletionComplete {
 			continue
 		}
+		// Every member must retire old copies, even outside the current PG.
+		if d.State == BucketDeleting && len(d.ClonePeers) == 0 {
+			catalog.reclaim = true
+		}
 		group := d.Policy.PlacementGroup
 		if group != "" {
 			members, _, err := s.pgMembers(d)

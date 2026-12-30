@@ -5,7 +5,7 @@ import (
 	"errors"
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/volume"
-	"runtime"
+
 	"sort"
 	"time"
 )
@@ -95,44 +95,33 @@ type cleanupReceiptSweep struct {
 
 const cleanupMaxWait = 250 * time.Millisecond
 
-func (s *Server) startBucketReclaimer() {
-	if s.metadataPreview || s.controller == nil {
-		return
+// A window limits time spent admitting pages, never the number of keys.
+// A fence already in flight must finish even when the catalog changes.
+const cleanupWindow = 50 * time.Millisecond
+
+func (s *Server) continueReclamation(sequence uint64) <-chan time.Time {
+	view := s.currentSystem.Load()
+	if view == nil || view.manifest.Sequence != sequence || s.ctx.Err() != nil {
+		return nil
 	}
-	s.workers.Add(1)
-	go func() {
-		defer s.workers.Done()
-		var retry <-chan time.Time
-		for {
-			select {
-			case <-s.ctx.Done():
-				return
-			case <-s.cleanupWake:
-			case <-retry:
+	worked := s.reclaimWindow(view, time.Now().Add(cleanupWindow))
+	s.cleanupMu.Lock()
+	defer s.cleanupMu.Unlock()
+	if view != s.currentSystem.Load() {
+		return nil
+	}
+	for _, job := range s.cleanupJobs {
+		if !job.done {
+			if !worked || s.ioPriority.users.Load() > 0 {
+				return time.After(25 * time.Millisecond)
 			}
-			begin := time.Now()
-			worked := s.reclaimBucketStep()
-			runtime.Gosched()
-			retry = nil
-			s.cleanupMu.Lock()
-			pending := s.cleanupView != s.currentSystem.Load()
-			for _, job := range s.cleanupJobs {
-				pending = pending || !job.done
-			}
-			s.cleanupMu.Unlock()
-			if !pending {
-				continue
-			}
-			delay := 5 * time.Millisecond
-			if !worked {
-				delay = 25 * time.Millisecond
-			}
-			if s.ioPriority.users.Load() > 0 {
-				delay = min(cleanupMaxWait, max(delay, 9*time.Since(begin)))
-			}
-			retry = time.After(delay)
+			return time.After(0)
 		}
-	}()
+	}
+	if s.cleanupView != view {
+		return time.After(25 * time.Millisecond)
+	}
+	return nil
 }
 
 func (s *Server) refreshCleanupJobs(view *systemView) {
@@ -218,19 +207,29 @@ func (s *Server) cleanupBucketValid(id volume.ID) bool {
 		return false
 	}
 	d := b.Describe()
-	return d.State == BucketDeleting && !d.DeletionComplete && len(d.ClonePeers) == 0
-}
-
-func (s *Server) reclaimBucketStep(preferObjects ...bool) bool {
-	if s.ioPriority.rebuilds.Load() > 0 {
+	if d.State != BucketDeleting || d.DeletionComplete || len(d.ClonePeers) != 0 {
 		return false
 	}
-	view := s.currentSystem.Load()
-	if view == nil {
+	if r := s.scopes; r != nil {
+		r.mu.Lock()
+		active := len(r.activeBucketLocked(id)) != 0
+		r.mu.Unlock()
+		if active {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Server) reclaimWindow(view *systemView, deadline time.Time) bool {
+	if s.ioPriority.rebuilds.Load() > 0 {
 		return false
 	}
 	s.cleanupMu.Lock()
 	defer s.cleanupMu.Unlock()
+	if view == nil || view != s.currentSystem.Load() {
+		return false
+	}
 	if s.cleanupLast.IsZero() {
 		s.cleanupLast = time.Now()
 	}
@@ -240,15 +239,15 @@ func (s *Server) reclaimBucketStep(preferObjects ...bool) bool {
 	}
 	s.refreshCleanupJobs(view)
 	defer func() { s.cleanupReceiptTurn = !s.cleanupReceiptTurn }()
-	receiptFirst := s.cleanupReceiptTurn && !(len(preferObjects) > 0 && preferObjects[0])
+	receiptFirst := s.cleanupReceiptTurn
 	try := func(wait bool) bool {
-		if receiptFirst && s.cleanupReceiptPage(wait) {
+		if receiptFirst && s.cleanupReceiptPage(wait, deadline) {
 			return true
 		}
-		if s.cleanupObjectPage(wait) {
+		if s.cleanupObjectPage(wait, deadline) {
 			return true
 		}
-		return !receiptFirst && s.cleanupReceiptPage(wait)
+		return !receiptFirst && s.cleanupReceiptPage(wait, deadline)
 	}
 	// Try every runnable candidate before allowing an overdue writer to queue.
 	// Queueing once eventually excludes a continuous stream of readers as well.
@@ -306,7 +305,7 @@ func checkpointCleanupView(h *volume.Handle, v *volume.Volume, progress ...*clea
 	return nil
 }
 
-func (s *Server) cleanupObjectPage(overdue bool) bool {
+func (s *Server) cleanupObjectPage(overdue bool, deadline time.Time) bool {
 	for i := 0; i < len(s.cleanupOrder); i++ {
 		s.cleanupCursor = (s.cleanupCursor + 1) % len(s.cleanupOrder)
 		id := s.cleanupOrder[s.cleanupCursor]
@@ -378,51 +377,26 @@ func (s *Server) cleanupObjectPage(overdue bool) bool {
 				p.requestsDone = true
 				return true
 			}
-			records, err := h.ScanBucketObjects(id, p.objectAfter, 32)
-			if err != nil {
-				h.Close()
-				continue
-			}
-			if len(records) == 0 {
-				if err := checkpointCleanupView(h, v, p); err != nil {
-					return false
-				}
-				p.objectsDone = true
-				return true
-			}
-			s.noteRecordUsagePublication(records)
-			generation, err := h.PurgeBatchAccepted(records)
-			if errors.Is(err, volume.ErrBusy) || errors.Is(err, volume.ErrFull) {
-				// The current accepted group may fill the metadata budget. Capture
-				// its generation while locked, then flush without a handle before
-				// retrying this page. A failed fence retains the obligation.
-				generation, _ = h.Generation()
-				p.checkpoint = generation
-				h.Close()
-				if err := v.CheckpointThrough(generation); err != nil {
-					return false
-				}
-				p.checkpoint = 0
-				return false
-			}
-			h.Close()
-			if err != nil {
-				continue
-			}
-			p.checkpoint = generation
-			if err = v.CheckpointThrough(generation); err != nil {
-				return false
-			}
-			p.checkpoint = 0
-			next := records[len(records)-1].Key.Object
-			p.objectAfter = &next
-			return true
+			return reclaimPages(s, h, v, deadline, &p.objectAfter, []*cleanupVolumeProgress{p},
+				func(h *volume.Handle, after *volume.ObjectID) (*volume.ObjectID, uint64, error) {
+					if !s.cleanupBucketValid(id) {
+						return nil, 0, errControlConflict
+					}
+					records, err := h.ScanBucketObjects(id, after, 32)
+					if err != nil || len(records) == 0 {
+						return nil, 0, err
+					}
+					s.noteRecordUsagePublication(records)
+					g, err := h.PurgeBatchAccepted(records)
+					next := records[len(records)-1].Key.Object
+					return &next, g, err
+				}, func() { p.objectsDone = true })
 		}
 	}
 	return false
 }
 
-func (s *Server) cleanupReceiptPage(overdue bool) bool {
+func (s *Server) cleanupReceiptPage(overdue bool, deadline time.Time) bool {
 	// One traversal serves all deleting buckets on the same volume, even while
 	// their object pages are still being removed. Deleted namespaces cannot add
 	// fresh client receipts. The participant set is fixed until end-of-index.
@@ -456,6 +430,10 @@ func (s *Server) cleanupReceiptPage(overdue bool) bool {
 				}
 			}
 			s.cleanupReceipts[vid] = sweep
+		}
+		if len(sweep.buckets) == 0 {
+			delete(s.cleanupReceipts, vid)
+			continue
 		}
 		h, v := s.openCleanupVolume(vid, overdue)
 		if v == nil {
@@ -505,67 +483,84 @@ func (s *Server) cleanupReceiptPage(overdue bool) bool {
 				return true
 			}
 		}
-		records, err := h.ScanRequestRecords(sweep.after, 128)
-		if err != nil {
-			h.Close()
-			continue
+		var participants []*cleanupVolumeProgress
+		for _, p := range sweep.buckets {
+			participants = append(participants, p)
 		}
-		if len(records) == 0 {
-			var participants []*cleanupVolumeProgress
-			for _, p := range sweep.buckets {
-				participants = append(participants, p)
-			}
-			if err := checkpointCleanupView(h, v, participants...); err != nil {
-				return false
-			}
-			for _, p := range participants {
-				p.requestsDone = true
-			}
-			delete(s.cleanupReceipts, vid)
-			return true
-		}
-		var remove []volume.ID
-		for _, record := range records {
-			if _, ok := sweep.buckets[record.Key.Bucket]; ok && s.cleanupBucketValid(record.Key.Bucket) {
-				remove = append(remove, record.ID)
-			}
-		}
-		var generation uint64
-		if len(remove) > 0 {
-			generation, err = h.ForgetRequestsAccepted(remove)
-		}
-		if errors.Is(err, volume.ErrBusy) || errors.Is(err, volume.ErrFull) {
-			generation, _ = h.Generation()
-			for _, p := range sweep.buckets {
-				p.checkpoint = generation
-			}
-			h.Close()
-			if err := v.CheckpointThrough(generation); err != nil {
-				return false
-			}
-			for _, p := range sweep.buckets {
-				p.checkpoint = 0
-			}
-			return false
-		}
-		h.Close()
-		if err != nil {
-			continue
-		}
-		if generation != 0 {
-			for _, p := range sweep.buckets {
-				p.checkpoint = generation
-			}
-			if err = v.CheckpointThrough(generation); err != nil {
-				return false
-			}
-			for _, p := range sweep.buckets {
-				p.checkpoint = 0
-			}
-		}
-		next := records[len(records)-1].ID
-		sweep.after = &next
-		return true
+		return reclaimPages(s, h, v, deadline, &sweep.after, participants,
+			func(h *volume.Handle, after *volume.ID) (*volume.ID, uint64, error) {
+				records, err := h.ScanRequestRecords(after, 128)
+				if err != nil || len(records) == 0 {
+					return nil, 0, err
+				}
+				var remove []volume.ID
+				for _, record := range records {
+					if _, ok := sweep.buckets[record.Key.Bucket]; ok && s.cleanupBucketValid(record.Key.Bucket) {
+						remove = append(remove, record.ID)
+					}
+				}
+				var g uint64
+				if len(remove) > 0 {
+					g, err = h.ForgetRequestsAccepted(remove)
+				}
+				next := records[len(records)-1].ID
+				return &next, g, err
+			}, func() {
+				for _, p := range participants {
+					p.requestsDone = true
+				}
+				delete(s.cleanupReceipts, vid)
+			})
 	}
 	return false
+}
+
+// A page bounds one volume lock hold. Only advance the shared cursor after
+// the whole window is durable. Restart can always rescan the deleting namespace.
+func reclaimPages[K any](s *Server, h *volume.Handle, v *volume.Volume, deadline time.Time,
+	cursor **K, progress []*cleanupVolumeProgress, page func(*volume.Handle, *K) (*K, uint64, error), complete func()) bool {
+	after := *cursor
+	var generation uint64
+	for {
+		next, g, err := page(h, after)
+		if errors.Is(err, volume.ErrBusy) || errors.Is(err, volume.ErrFull) {
+			// Drain a full accepted group outside the handle, then retry.
+			if checkpointCleanupView(h, v, progress...) != nil {
+				return false
+			}
+			*cursor = after
+			return false
+		}
+		if err == nil && next == nil {
+			if checkpointCleanupView(h, v, progress...) != nil {
+				return false
+			}
+			complete()
+			return true
+		}
+		if err != nil {
+			break
+		}
+		generation = max(generation, g)
+		after = next
+		if !time.Now().Before(deadline) || s.currentSystem.Load() != s.cleanupView ||
+			s.ioPriority.users.Load() != 0 || s.ioPriority.rebuilds.Load() != 0 || s.ctx.Err() != nil {
+			break
+		}
+	}
+	h.Close()
+	if generation != 0 {
+		for _, p := range progress {
+			p.checkpoint = generation
+		}
+		if err := v.CheckpointThrough(generation); err != nil {
+			return false
+		}
+		for _, p := range progress {
+			p.checkpoint = 0
+		}
+	}
+	worked := after != *cursor
+	*cursor = after
+	return worked
 }

@@ -240,12 +240,6 @@ func (s *Server) installSystemAuthorityAttemptMask(view *systemView, writes []st
 	s.invalidateAccountChanges(old, next)
 	s.invalidateFrontendIssuers(view.manifest.Membership)
 	s.currentSystem.Store(view)
-	if deletions != 0 {
-		select {
-		case s.cleanupWake <- struct{}{}:
-		default:
-		}
-	}
 	// A published plan is already solved. Resume its workers after
 	// release, including a queued topology event at the promotion boundary.
 	if s.scopes != nil {
