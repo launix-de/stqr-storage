@@ -18,6 +18,7 @@ type allocation struct {
 	meta   bool
 }
 type transaction struct {
+	searchEnd    uint64
 	body         frameRange
 	prepaid      bool
 	prepaidPages map[uint64]bool
@@ -207,6 +208,9 @@ func (t *transaction) findSpace(n, a uint64, tail bool, lower ...uint64) (uint64
 		minimum = lower[0]
 	}
 	var start, length, chosen uint64
+	// Keep the first usable fallback during the same walk. Prefer small
+	// fragments for small writes and leave long extents available for streams.
+	best := 3
 	var visit func(transactionTreeView, int) error
 	visit = func(node transactionTreeView, depth int) error {
 		if depth > 32 || node.kind() != treeFree {
@@ -240,12 +244,21 @@ func (t *transaction) findSpace(n, a uint64, tail bool, lower ...uint64) (uint64
 				continue
 			}
 			s := keyOffset(x.key)
+			rank := 0
 			if tail && s%PageSize == 0 && x.value >= PageSize {
+				rank++
+			}
+			if n < 4<<20 && x.value >= 4<<20 && (tail || n < PageSize) {
+				rank++
+			}
+			if rank >= best {
 				continue
 			}
 			if c, ok := t.candidate(s, x.value, n, a, minimum); ok {
-				start, length, chosen = s, x.value, c
-				return stopTree
+				start, length, chosen, best = s, x.value, c, rank
+				if rank == 0 {
+					return stopTree
+				}
 			}
 		}
 		return nil
@@ -253,6 +266,12 @@ func (t *transaction) findSpace(n, a uint64, tail bool, lower ...uint64) (uint64
 	root, e := t.readTreeView(t.sb.FreeRoot)
 	if e == nil {
 		e = visit(root, 0)
+		for e == nil && root.link() != 0 {
+			root, e = nextListPage(t.readTreeView, root)
+			if e == nil {
+				e = visit(root, 0)
+			}
+		}
 	}
 	if e == nil {
 		for _, off := range t.freeSiblings {
@@ -280,6 +299,9 @@ func (t *transaction) findSpace(n, a uint64, tail bool, lower ...uint64) (uint64
 			return x.off, x.n, off, nil
 		}
 	}
+	if best < 3 {
+		return start, length, chosen, nil
+	}
 	return 0, 0, 0, ErrFull
 }
 
@@ -291,13 +313,15 @@ func (t *transaction) smallSpace(n, a uint64, packed bool, minimum uint64) (uint
 	v := t.v
 	if v.payloadNext < v.payloadEnd {
 		t.busy = append(t.busy, allocation{v.payloadNext, v.payloadEnd - v.payloadNext, false})
-		_, _, off, err := t.findSpace(n, a, packed, minimum)
+		lo, size, off, err := t.findSpace(n, a, packed, minimum)
+		t.searchEnd = lo + size
 		t.busy = t.busy[:len(t.busy)-1]
 		if err != ErrFull {
 			return off, err
 		}
 	}
-	_, _, off, err := t.findSpace(n, a, packed, minimum)
+	lo, size, off, err := t.findSpace(n, a, packed, minimum)
+	t.searchEnd = lo + size
 	return off, err
 }
 
@@ -307,11 +331,7 @@ func (t *transaction) smallSpace(n, a uint64, packed bool, minimum uint64) (uint
 func (t *transaction) objectSpace(n, a uint64, packed bool, minimum uint64, meta bool) (uint64, error) {
 	v := t.v
 	if t.sb.Identity.Class != HDD || meta || n < 64<<10 {
-		off, err := t.smallSpace(n, a, packed, minimum)
-		if err == ErrFull && packed {
-			return t.smallSpace(n, a, false, minimum)
-		}
-		return off, err
+		return t.smallSpace(n, a, packed, minimum)
 	}
 	cursor := max(minimum, v.payloadNext)
 	if v.payloadNext == 0 && t.sb.Identity.Size >= hddWindow+dataStart+BlockSize {
@@ -354,6 +374,18 @@ func (t *transaction) metaPage() (uint64, error) {
 	return off, nil
 }
 func (t *transaction) claim(off, n uint64) error {
+	if t.sb.Format >= 9 {
+		root, err := t.readTreeView(t.sb.FreeRoot)
+		if err != nil {
+			return err
+		}
+		if root.kind() != treeFree {
+			return ErrCorrupt
+		}
+		if root.level() == 0 {
+			return t.claimList(root, off, n)
+		}
+	}
 	t.inClaim = true
 	defer func() { t.inClaim = false }()
 	x, found, e := t.neighbor(t.sb.FreeRoot, spaceKey(off), false)
@@ -428,6 +460,18 @@ func (t *transaction) release(off, n uint64, meta bool) {
 	}
 }
 func (t *transaction) freeSpan(off, n uint64) error {
+	if t.sb.Format >= 9 {
+		root, err := t.readTreeView(t.sb.FreeRoot)
+		if err != nil {
+			return err
+		}
+		if root.kind() != treeFree {
+			return ErrCorrupt
+		}
+		if root.level() == 0 {
+			return t.releaseList(root, off, n)
+		}
+	}
 	previous, hasPrevious, e := t.neighbor(t.sb.FreeRoot, spaceKey(off), false)
 	if e != nil {
 		return e
@@ -908,20 +952,9 @@ func (t *transaction) commitReserved(useGuaranteed bool, allowance, guaranteedAl
 	if t.v.admission != nil {
 		t.v.guaranteed = dynamicReserve
 	}
-	for off := range all {
-		b, err := t.page(off)
-		if err != nil {
-			live.invalidateKeyMembership()
-			live.failed = err
-			return err
-		}
-		if string(b[:4]) == "BPT2" {
-			n, err := decodeNode(b, t.sb.Identity.VolumeID)
-			if err == nil {
-				t.v.nodes.put(off, n)
-			}
-		}
-	}
+	// The same address can switch page type during a split or upgrade.
+	// Never keep a decoded preimage across that publication boundary.
+	t.v.nodes.invalidatePages(all)
 	// Invalidate object descriptors before unlocking: the new roots/pages are
 	// visible now, even though this request's durability ACK is still pending.
 	for key := range t.changed {

@@ -1,0 +1,49 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//go:build amd64 && !purego
+
+#include "textflag.h"
+
+// One set bit per adjacent pair which needs a full comparison.
+TEXT ·adjacentExceptions(SB),NOSPLIT,$0-12
+ MOVQ p+0(FP), AX
+ VMOVDQU 2(AX),Y0
+ VPCMPGTW (AX),Y0,Y1
+ VPMOVMSKB Y1,DX
+ NOTL DX
+ ANDL $0x55555555,DX
+ MOVL DX,ret+8(FP)
+ VZEROUPPER
+ RET
+
+// Count words strictly smaller than q. Mask lane order is irrelevant to POPCNT.
+TEXT ·compactRank(SB),NOSPLIT,$0-24
+ MOVQ p+0(FP), AX
+ MOVQ q+8(FP), CX
+ XORL $32768,CX
+ MOVD CX,X0
+ VPBROADCASTW X0,Y0
+ VPCMPGTW 0(AX),Y0,Y1
+ VPCMPGTW 32(AX),Y0,Y2
+ VPCMPGTW 64(AX),Y0,Y3
+ VPCMPGTW 96(AX),Y0,Y4
+ VPCMPGTW 128(AX),Y0,Y5
+ VPCMPGTW 160(AX),Y0,Y6
+ VPCMPGTW 192(AX),Y0,Y7
+ VPACKSSWB Y2,Y1,Y1
+ VPACKSSWB Y4,Y3,Y3
+ VPACKSSWB Y6,Y5,Y5
+ VPMOVMSKB Y1,CX
+ POPCNTL CX,CX
+ VPMOVMSKB Y3,DX
+ POPCNTL DX,DX
+ VPMOVMSKB Y5,SI
+ POPCNTL SI,SI
+ VPMOVMSKB Y7,DI
+ POPCNTL DI,DI
+ SHRL $1,DI
+ ADDL DX,CX
+ ADDL DI,SI
+ ADDL SI,CX
+ VZEROUPPER
+ MOVQ CX,ret+16(FP)
+ RET

@@ -46,6 +46,7 @@ import (
 // Cluster placement, authentication, quotas across volumes, and UI are outside
 // this package. They may reserve physical capacity and manage the lifecycle.
 type Volume struct {
+	addresses atomic.Pointer[reservationWindow]
 	// HDD allocation hints under mu. They confer no ownership and are
 	// deliberately discarded on reopen. Every allocation checks the free tree.
 	payloadNext, payloadEnd     uint64
@@ -312,7 +313,7 @@ func Open(dev VolumeIO, o OpenOptions) (*Volume, error) {
 		if err := readFullAt(dev, raw, uint64(slot*PageSize)); err != nil {
 			return nil, err
 		}
-		if s.Format == FormatVersion && uint64(slot) != s.Generation%2 && (diskOrder.Uint16(raw[8:]) == 6 || diskOrder.Uint16(raw[8:]) == 7) {
+		if s.Format == FormatVersion && uint64(slot) != s.Generation%2 && (diskOrder.Uint16(raw[8:]) == 6 || diskOrder.Uint16(raw[8:]) == 7 || diskOrder.Uint16(raw[8:]) == 8) {
 			// Reuse the redundant header read already needed for torn-write detection.
 			if old, err := DecodeSuperblock(raw); err == nil {
 				prior = old

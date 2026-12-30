@@ -252,13 +252,8 @@ func (v *Volume) Shrink(sizeBytes int64) error {
 		return ErrFull
 	}
 	t := v.transaction()
-	if e = t.remove(&t.sb.FreeRoot, tail.key); e != nil {
+	if e = t.claim(size, t.sb.Identity.Size-size); e != nil {
 		return e
-	}
-	if start < size {
-		if e = t.set(&t.sb.FreeRoot, spaceKey(start), size-start); e != nil {
-			return e
-		}
 	}
 	t.sb.FreeBytes -= t.sb.Identity.Size - size
 	t.sb.Identity.Size = size
