@@ -20,20 +20,6 @@ import (
 	"unsafe"
 )
 
-func mappedTestVolume(t *testing.T, size int64) (*Volume, *FileIO) {
-	t.Helper()
-	v, err := New(filepath.Join(t.TempDir(), "mapped-volume"), size, SSD)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { v.Close() })
-	file, ok := v.dev.(*meteredIO).VolumeIO.(*FileIO)
-	if !ok || !file.hasMapping() || len(file.mapping) != int(size) {
-		t.Fatal("file backend was not mapped")
-	}
-	return v, file
-}
-
 type mappedPointerWriter struct {
 	pointer *byte
 	length  int

@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package volume
 
-import "sort"
+import (
+	"bytes"
+	"sort"
+)
 
 // A transaction borrows cached entries or encoded bytes until its next
 // edit. Only materialize entries when an edit actually changes the page.
@@ -11,13 +14,18 @@ type transactionTreeView struct {
 }
 
 func (t *transaction) readTreeView(off uint64) (transactionTreeView, error) {
+	return t.readChildView(off, transactionTreeView{})
+}
+func (t *transaction) readChildView(off uint64, parent transactionTreeView) (transactionTreeView, error) {
 	b, overlay, err := t.nodePage(off)
 	if err != nil {
 		return transactionTreeView{}, err
 	}
 	if !overlay {
-		if n, ok := t.v.nodes.getTagged(off, t.v.metadataIdentity(off)); ok {
-			return transactionTreeView{decoded: n}, nil
+		if t.sb.Format < compactFormat || (off != t.sb.ObjectRoot && parent.kind() != treeObjects) {
+			if n, ok := t.v.nodes.getTagged(off, t.v.metadataIdentity(off)); ok {
+				return transactionTreeView{decoded: n}, nil
+			}
 		}
 		b, err = t.v.readOnlyPage(off)
 		if err != nil {
@@ -88,6 +96,9 @@ func (t *transaction) neighbor(root uint64, key indexKey, ceil bool) (treeEntry,
 	return transactionViewNeighbor(t.readTreeView, p, key, ceil, 0)
 }
 func transactionViewNeighbor(read func(uint64) (transactionTreeView, error), p transactionTreeView, key indexKey, ceil bool, depth int) (treeEntry, bool, error) {
+	if p.link() != 0 {
+		return listNeighborView(read, p, key, ceil)
+	}
 	if depth > 32 {
 		return treeEntry{}, false, ErrCorrupt
 	}
@@ -134,4 +145,23 @@ func (t *transaction) freeContains(root, off, n uint64) (bool, error) {
 	}
 	start := keyOffset(span.key)
 	return ok && start <= off && off-start <= span.value && n <= span.value-(off-start), nil
+}
+
+// Clone borrowed and prepaid images before editing a shared redo page.
+func (t *transaction) editableTreePage(at uint64, p transactionTreeView) ([]byte, error) {
+	if b := t.pages[at]; b != nil && !t.prepaidPages[at] && !t.prepaid && t.acceptedPages == nil {
+		return b, nil
+	}
+	delete(t.prepaidPages, at)
+	if err := t.reservePage(at); err != nil {
+		return nil, err
+	}
+	var b []byte
+	if p.raw.data != nil {
+		b = bytes.Clone(p.raw.data)
+	} else {
+		b = encodeNode(p.decoded, t.sb.Identity.VolumeID, t.sb.Generation+1)
+	}
+	t.pages[at] = b
+	return b, nil
 }

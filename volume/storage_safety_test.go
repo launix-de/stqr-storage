@@ -120,7 +120,7 @@ func TestStorageSafetyTreeSplitMergeReuse(t *testing.T) {
 	// More than a leaf and a full first-level directory; randomized insertion
 	// and removal exercise root promotion, sibling merges and metadata reuse.
 	rng := rand.New(rand.NewSource(8172))
-	const count = 5200
+	const count = 13000
 	for round := 0; round < 2; round++ {
 		order := rng.Perm(count)
 		for start := 0; start < count; start += 100 {

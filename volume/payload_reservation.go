@@ -29,6 +29,7 @@ const (
 // rebases descriptors/index/receipts on the latest root. Abort never Syncs.
 // No operation guard or volume lock is retained while this owner is idle.
 type PayloadReservation struct {
+	address                                          addressClaim
 	head                                             []byte
 	headBase                                         uint64
 	preparedHead                                     []byte
@@ -125,6 +126,11 @@ func (v *Volume) BeginPayload(k Key, op PayloadOperation, offset, length uint64,
 		own = stripelock.Lock(index)
 		defer own.Close()
 	}
+	var claim addressClaim
+	if op == PayloadPut {
+		claim = v.proposeAddress(length)
+		defer claim.giveBack()
+	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	if opts.nativeImport {
@@ -142,11 +148,17 @@ func (v *Volume) BeginPayload(k Key, op PayloadOperation, offset, length uint64,
 	}
 	doneMetadata := v.scopedMetadata()
 	defer doneMetadata()
-	old, err := v.loadObject(k)
-	if errors.Is(err, ErrNotFound) {
-		old = nil
-	} else if err != nil {
-		return nil, err
+	// Import extents are unconditional private PUTs. Their shared parent
+	// validates the existing key once when publishing the completed import.
+	var old *object
+	var err error
+	if op != PayloadPut || !opts.DeferPayloadPreconditions {
+		old, err = v.loadObject(k)
+		if errors.Is(err, ErrNotFound) {
+			old = nil
+		} else if err != nil {
+			return nil, err
+		}
 	}
 	knownReplay := false
 	if opts.RequestID != (ID{}) {
@@ -279,9 +291,16 @@ func (v *Volume) BeginPayload(k Key, op PayloadOperation, offset, length uint64,
 	}
 	t.avoidPendingPhysical = !packed
 	preferStream := true
+	proposed := t.usableAddress(claim, capacity)
+	if !proposed {
+		claim = addressClaim{}
+	}
 	for {
 		var off uint64
-		if preferStream {
+		if proposed {
+			off = claim.off
+			proposed = false
+		} else if preferStream {
 			off, err = t.objectSpace(capacity, alignment, packed, minimum, false)
 		} else {
 			_, _, off, err = t.findSpace(capacity, alignment, false, minimum)
@@ -295,6 +314,11 @@ func (v *Volume) BeginPayload(k Key, op PayloadOperation, offset, length uint64,
 				return nil, err
 			}
 			if !free {
+				if claim.window != nil {
+					claim = addressClaim{}
+					preferStream = false
+					continue
+				}
 				// A hinted start may skip earlier baseline-free extents.
 				// Restart once in address order before advancing the lower bound.
 				if preferStream && t.sb.Identity.Class == HDD {
@@ -324,6 +348,12 @@ func (v *Volume) BeginPayload(k Key, op PayloadOperation, offset, length uint64,
 			return nil, err
 		}
 		r.nativeLease = lease
+		if claim.window != nil {
+			r.address = claim
+			claim = addressClaim{}
+		} else if preferStream {
+			t.publishWindow(off, capacity)
+		}
 		r.region = allocation{off, capacity, false}
 		end := off + capacity
 		if end%PageSize != 0 {
@@ -641,6 +671,7 @@ func (r *PayloadReservation) finish(published bool) {
 		r.readToken = r.v.readPins.add(physical)
 		r.published = true
 		r.v.payloads.release(r.token)
+		r.address = addressClaim{}
 		r.nativeLease.release()
 	}
 	if r.closed && r.uses == 0 {
@@ -651,6 +682,7 @@ func (r *PayloadReservation) releaseLocked() {
 	r.clearPreparedTail()
 	r.nativeLease.release()
 	r.v.payloads.release(r.token)
+	r.address.giveBack()
 	if r.readToken != 0 {
 		r.v.readPins.release(r.readToken)
 		r.readToken = 0

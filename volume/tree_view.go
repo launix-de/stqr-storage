@@ -4,12 +4,14 @@ package volume
 import "bytes"
 
 // rawTreePage borrows the encoded page rather than building a []treeEntry for
-// every read. Writers still decode an owned node before editing it. Validation
+// every read. Compact leaf edits update a private redo image. Validation
 // checks bytes, key ordering and bounded topology exactly as the decoded path.
 type rawTreePage struct {
 	data                    []byte
 	kind, level             uint8
 	count, keyBytes, stride int
+	prefix, width           int // width is nonzero only for BPT3
+	nextFree                uint64
 }
 
 func (v *Volume) rawTreePage(off uint64) (rawTreePage, error) {
@@ -22,12 +24,30 @@ func (v *Volume) rawTreePage(off uint64) (rawTreePage, error) {
 
 func parseRawTreePage(data []byte, id ID) (rawTreePage, error) {
 	var p rawTreePage
-	if len(data) != PageSize || string(data[:4]) != "BPT2" || !bytes.Equal(data[16:32], id[:]) || checksum(data[:PageSize-4]) != diskOrder.Uint32(data[PageSize-4:]) {
+	if len(data) == PageSize && string(data[:4]) == "FSL9" {
+		return parseFreeList(data, id)
+	}
+	if len(data) != PageSize || !bytes.Equal(data[16:32], id[:]) {
 		return p, ErrCorrupt
 	}
 	p = rawTreePage{data: data, kind: data[4], level: data[5], count: int(diskOrder.Uint16(data[6:]))}
 	p.keyBytes, p.stride = treeKeyBytes(p.kind), treeStride(p.kind, p.level)
-	if p.kind < treeObjects || p.kind > treeOutcomes || p.level > 32 || p.count > (PageSize-36)/p.stride || p.level > 0 && p.count == 0 {
+	if p.kind < treeObjects || p.kind > treeOutcomes || p.level > 32 || p.level > 0 && p.count == 0 {
+		return rawTreePage{}, ErrCorrupt
+	}
+	switch string(data[:4]) {
+	case "BPT3":
+		p.prefix, p.width = int(data[32]), int(data[33])
+		p.stride = p.width - p.prefix - 2
+		if !p.validCompact() {
+			return rawTreePage{}, ErrCorrupt
+		}
+		return p, nil
+	case "BPT2":
+		if p.count > (PageSize-36)/p.stride || checksum(data[:PageSize-4]) != diskOrder.Uint32(data[PageSize-4:]) {
+			return rawTreePage{}, ErrCorrupt
+		}
+	default:
 		return rawTreePage{}, ErrCorrupt
 	}
 	for i := 1; i < p.count; i++ {
@@ -38,9 +58,20 @@ func parseRawTreePage(data []byte, id ID) (rawTreePage, error) {
 	return p, nil
 }
 
-func (p rawTreePage) key(i int) []byte   { at := 32 + i*p.stride; return p.data[at : at+p.keyBytes] }
-func (p rawTreePage) value(i int) uint64 { return diskOrder.Uint64(p.data[32+i*p.stride+p.keyBytes:]) }
+func (p rawTreePage) key(i int) []byte { at := 32 + i*p.stride; return p.data[at : at+p.keyBytes] }
+func (p rawTreePage) value(i int) uint64 {
+	if p.width != 0 {
+		if p.level > 0 {
+			return diskOrder.Uint64(p.data[suffixStart+8*i:])
+		}
+		return diskOrder.Uint64(p.data[ptrAt(i):])
+	}
+	return diskOrder.Uint64(p.data[32+i*p.stride+p.keyBytes:])
+}
 func (p rawTreePage) entry(i int) treeEntry {
+	if p.width != 0 {
+		return treeEntry{key: p.compactKey(i), value: p.value(i)}
+	}
 	var e treeEntry
 	copy(e.key[:], p.key(i))
 	e.value = p.value(i)
@@ -52,6 +83,9 @@ func (p rawTreePage) entry(i int) treeEntry {
 	return e
 }
 func (p rawTreePage) lower(key indexKey, strict bool) int {
+	if p.width != 0 {
+		return p.compactLower(&key, strict, useCompactSIMD)
+	}
 	lo, hi := 0, p.count
 	for lo < hi {
 		mid := int(uint(lo+hi) >> 1)
@@ -70,6 +104,12 @@ func rawChildValid(parent, child rawTreePage) bool {
 
 func (page rawTreePage) find(key indexKey) uint64 {
 	i := page.lower(key, false)
+	if page.width != 0 {
+		if i < page.count && page.compactKey(i) == key {
+			return page.value(i)
+		}
+		return 0
+	}
 	if i < page.count && bytes.Equal(page.key(i), key[:page.keyBytes]) {
 		return page.value(i)
 	}
@@ -77,6 +117,41 @@ func (page rawTreePage) find(key indexKey) uint64 {
 }
 
 func (v *Volume) lookupView(key indexKey) (uint64, error) {
+	if v.immutableMetadata && v.checkedIndex != nil && v.checkedIndex.Load() && v.sb.Format >= compactFormat {
+		return v.lookupClean(key)
+	}
+	return v.lookupChecked(key)
+}
+
+// Clean mapped lookups skip whole-page validation. Keep bounds on all
+// slice and address calculations, even for malformed bytes on disk.
+func (v *Volume) lookupClean(key indexKey) (uint64, error) {
+	off := v.sb.ObjectRoot
+	for level := -1; ; {
+		data, err := v.readOnlyPage(off)
+		if err != nil {
+			return 0, err
+		}
+		if string(data[:4]) != "BPT3" {
+			return v.lookupChecked(key)
+		}
+		p := rawTreePage{data: data, kind: data[4], level: data[5], count: int(diskOrder.Uint16(data[6:])), prefix: int(data[32]), width: int(data[33])}
+		p.stride = p.width - p.prefix - 2
+		if !p.compactBounds() || int(p.level) > 32 || level >= 0 && int(p.level) != level {
+			return 0, ErrCorrupt
+		}
+		if p.level == 0 {
+			return p.find(key), nil
+		}
+		if p.count == 0 {
+			return 0, ErrCorrupt
+		}
+		off = p.value(max(0, p.lower(key, true)-1))
+		level = int(p.level) - 1
+	}
+}
+
+func (v *Volume) lookupChecked(key indexKey) (uint64, error) {
 	page, err := v.rawTreePage(v.sb.ObjectRoot)
 	if err != nil {
 		return 0, err
@@ -113,7 +188,7 @@ func (v *Volume) walkIndexView(lower, upper *indexKey, fn func(indexEntry) error
 	})
 }
 
-// key aliases a protected leaf and is valid only for the callback.
+// key borrows a protected leaf or the scan scratch and is valid only during the callback.
 func (v *Volume) walkRawIndex(lower, upper *indexKey, fn func([]byte, uint64) error) error {
 	page, err := v.rawTreePage(v.sb.ObjectRoot)
 	if err != nil {
@@ -122,6 +197,7 @@ func (v *Volume) walkRawIndex(lower, upper *indexKey, fn func([]byte, uint64) er
 	if page.kind != treeObjects {
 		return ErrCorrupt
 	}
+	var scratch indexKey
 	var walk func(rawTreePage, int) error
 	walk = func(p rawTreePage, depth int) error {
 		if depth > 32 {
@@ -135,11 +211,18 @@ func (v *Volume) walkRawIndex(lower, upper *indexKey, fn func([]byte, uint64) er
 			}
 		}
 		for i := start; i < p.count; i++ {
-			if upper != nil && bytes.Compare(p.key(i), upper[:p.keyBytes]) >= 0 {
+			var current []byte
+			if p.width != 0 {
+				scratch = p.compactKey(i)
+				current = scratch[:p.keyBytes]
+			} else {
+				current = p.key(i)
+			}
+			if upper != nil && bytes.Compare(current, upper[:p.keyBytes]) >= 0 {
 				break
 			}
 			if p.level == 0 {
-				if err := fn(p.key(i), p.value(i)); err != nil {
+				if err := fn(current, p.value(i)); err != nil {
 					return err
 				}
 			} else {

@@ -48,6 +48,7 @@ type treeEntry struct {
 type treeNode struct {
 	kind, level uint8
 	entries     []treeEntry
+	nextFree    uint64
 }
 
 func treeStride(kind, level uint8) int {
@@ -60,6 +61,12 @@ func (n treeNode) capacity() int {
 	return (PageSize - 36) / treeStride(n.kind, n.level)
 }
 func encodeNode(n treeNode, id ID, generation uint64) []byte {
+	if n.kind == treeObjects && len(n.entries) > n.capacity() {
+		return encodeCompact(n, id, generation)
+	}
+	return encodeLegacyNode(n, id, generation)
+}
+func encodeLegacyNode(n treeNode, id ID, generation uint64) []byte {
 	b := make([]byte, PageSize)
 	copy(b, "BPT2")
 	b[4] = n.kind
@@ -99,7 +106,7 @@ func (p rawTreePage) decode(entries []treeEntry) treeNode {
 	for i := range entries {
 		entries[i] = p.entry(i)
 	}
-	return treeNode{kind: p.kind, level: p.level, entries: entries}
+	return treeNode{kind: p.kind, level: p.level, entries: entries, nextFree: p.nextFree}
 }
 
 // Each descent must lower the level exactly once and retain the tree kind.
@@ -130,7 +137,7 @@ func (v *Volume) node(off uint64) (treeNode, error) {
 		return treeNode{}, e
 	}
 	n, e := decodeNode(b, v.sb.Identity.VolumeID)
-	if e == nil {
+	if e == nil && string(b[:4]) != "BPT3" {
 		v.nodes.putTagged(off, n, tag)
 	}
 	return n, e
@@ -183,6 +190,22 @@ func (t *transaction) putNode(off uint64, n treeNode) {
 	if t.reservePage(off) != nil {
 		return
 	}
+	if t.nativeObjects(n.kind) {
+		t.pages[off] = encodeCompact(n, t.sb.Identity.VolumeID, t.sb.Generation+1)
+		return
+	}
+	// An existing directory is already a sparse index of byte ranges.
+	// Upgrade just its edited leaves. Each child is a self-contained list
+	// until the last branch collapses and the root can grow by links.
+	if t.sb.Format >= 9 && n.kind == treeFree && n.level == 0 {
+		b := make([]byte, PageSize)
+		for i, x := range n.entries {
+			putSpan(b, i, allocation{off: keyOffset(x.key), n: x.value})
+		}
+		t.finishList(b, len(n.entries), n.nextFree)
+		t.pages[off] = b
+		return
+	}
 	t.pages[off] = encodeNode(n, t.sb.Identity.VolumeID, t.sb.Generation+1)
 }
 func childIndex(n treeNode, key indexKey) int {
@@ -219,7 +242,7 @@ func (t *transaction) insertAt(off uint64, key indexKey, value uint64) (treeEntr
 }
 
 func (t *transaction) insertChild(off uint64, key indexKey, value uint64, parent transactionTreeView) (treeEntry, *treeEntry, error) {
-	p, err := t.readTreeView(off)
+	p, err := t.readChildView(off, parent)
 	if err != nil {
 		return treeEntry{}, nil, err
 	}
@@ -238,8 +261,17 @@ func (t *transaction) insertChild(off uint64, key indexKey, value uint64, parent
 			return treeEntry{}, nil, err
 		}
 	}
+	// Retain the lower fence across changes to the first live child key.
+	if t.nativeObjects(p.kind()) && p.level() > 0 && lessKey(p.entry(i).key, entry.key) {
+		entry.key = p.entry(i).key
+	}
 	if p.kind() != treeFree && split == nil && i < p.count() && p.entry(i) == entry {
 		return treeEntry{key: p.entry(0).key, value: off}, nil, nil
+	}
+	if p.raw.width != 0 && p.level() == 0 && t.nativeObjects(p.kind()) {
+		if out, done, err := t.editCompactLeaf(off, p.raw, i, entry, false); done {
+			return out, nil, err
+		}
 	}
 	return t.editNode(off, p, i, entry, split)
 }
@@ -264,7 +296,7 @@ func (t *transaction) editNode(off uint64, p transactionTreeView, i int, entry t
 		copy(n.entries[i+1:], n.entries[i:])
 		n.entries[i] = *split
 	}
-	if len(n.entries) <= n.capacity() {
+	if t.fitsNode(n) {
 		t.putNode(off, n)
 		return t.summary(off, n), nil, nil
 	}
@@ -281,6 +313,9 @@ func (t *transaction) editNode(off uint64, p transactionTreeView, i int, entry t
 		t.freeSiblings = append(t.freeSiblings, rightOff)
 	}
 	r := t.summary(rightOff, right)
+	if t.nativeObjects(n.kind) && n.level == 0 {
+		r.key = splitFence(n.entries[mid-1].key, r.key)
+	}
 	return t.summary(off, n), &r, nil
 }
 func (t *transaction) set(root *uint64, key indexKey, value uint64) (err error) {
@@ -313,6 +348,11 @@ func (t *transaction) set(root *uint64, key indexKey, value uint64) (err error) 
 		off, e := t.metaPage()
 		if e != nil {
 			return e
+		}
+		if t.nativeObjects(old.kind) {
+			// The first child covers everything before the second fence, so its
+			// lower bound may drop the same trailing bytes as the second.
+			left.key = splitFence(right.key, left.key)
 		}
 		t.putNode(off, treeNode{kind: old.kind, level: old.level + 1, entries: []treeEntry{left, *right}})
 		*root = off
@@ -369,19 +409,26 @@ func (t *transaction) deleteLeaf(off uint64, p transactionTreeView, key indexKey
 }
 
 func (t *transaction) deleteAt(off uint64, key indexKey) (treeEntry, error) {
-	page, e := t.readTreeView(off)
+	return t.deleteChild(off, key, transactionTreeView{})
+}
+func (t *transaction) deleteChild(off uint64, key indexKey, parent transactionTreeView) (treeEntry, error) {
+	page, e := t.readChildView(off, parent)
 	if e != nil {
 		return treeEntry{}, e
 	}
+	if parent.level() > 0 && !treeViewChildValid(parent, page) {
+		return treeEntry{}, ErrCorrupt
+	}
 	if page.level() == 0 {
+		if page.raw.width != 0 && t.nativeObjects(page.kind()) {
+			if out, done, err := t.editCompactLeaf(off, page.raw, page.lower(key, false), treeEntry{key: key}, true); done {
+				return out, err
+			}
+		}
 		return t.deleteLeaf(off, page, key)
 	}
-	n := page.editable(nil)
-	i := childIndex(n, key)
-	if e := checkTreeChild(t.readNode, n, n.entries[i].value); e != nil {
-		return treeEntry{}, e
-	}
-	entry, e := t.deleteAt(n.entries[i].value, key)
+	i := max(0, page.lower(key, true)-1)
+	entry, e := t.deleteChild(page.entry(i).value, key, page)
 	if e != nil {
 		return treeEntry{}, e
 	}
@@ -389,6 +436,12 @@ func (t *transaction) deleteAt(off uint64, key indexKey) (treeEntry, error) {
 	if e != nil {
 		return treeEntry{}, e
 	}
+	if child.count() > 0 && t.nativeObjects(page.kind()) {
+		// Deletion never lowers an existing fence. Leave nonempty nodes
+		// in place, avoiding churn and parent separator growth on delete.
+		return treeEntry{key: page.entry(0).key, value: off}, nil
+	}
+	n := page.editable(nil)
 	if child.count() == 0 {
 		t.release(entry.value, PageSize, true)
 		n.entries = append(n.entries[:i], n.entries[i+1:]...)
@@ -513,6 +566,9 @@ func treeWalk(read func(uint64) (treeNode, error), root uint64, fn func(treeEntr
 	if e != nil {
 		return e
 	}
+	if n.nextFree != 0 {
+		return walkList(read, n, fn)
+	}
 	for _, x := range n.entries {
 		if n.level == 0 {
 			e = fn(x)
@@ -539,7 +595,7 @@ func (v *Volume) lookup(key indexKey) (uint64, error) {
 	}
 	// Published views identify each canonical or overlay page by its
 	// immutable metadata tag. Uncached readers keep the raw page walk.
-	if key[0] == 0 && v.immutableMetadata {
+	if key[0] == 0 && v.immutableMetadata && v.sb.Format < compactFormat {
 		pages := v.nodes.capacity()
 		if pages <= 0 {
 			return v.lookupView(key)
@@ -570,6 +626,9 @@ func treeNeighbor(read func(uint64) (treeNode, error), root uint64, key indexKey
 	n, e := read(root)
 	if e != nil {
 		return treeEntry{}, false, e
+	}
+	if n.nextFree != 0 {
+		return listNeighbor(read, n, key, ceil)
 	}
 	if n.level == 0 {
 		i := sort.Search(len(n.entries), func(i int) bool { return !lessKey(n.entries[i].key, key) })

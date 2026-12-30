@@ -192,3 +192,15 @@ func (c *nodeCache) resize(entries int, budget uint64) {
 		c.lru.Remove(e)
 	}
 }
+
+// A journaled page can change kind. Keep unaffected cached nodes hot.
+func (c *nodeCache) invalidatePages(changed map[uint64]bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for off := range changed {
+		if e := c.items[off]; e != nil {
+			c.lru.Remove(e)
+			delete(c.items, off)
+		}
+	}
+}

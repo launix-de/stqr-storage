@@ -10,6 +10,14 @@ func (s *Server) startDrain(operation, vid string) {
 	s.scopes.requestRebuild()
 	s.notifyStats()
 }
+func (s *Server) addRetiredIOLocked(before, after client.IOStats) {
+	s.retiredIO.PhysicalReadBytes += after.PhysicalReadBytes - before.PhysicalReadBytes
+	s.retiredIO.PhysicalWriteBytes += after.PhysicalWriteBytes - before.PhysicalWriteBytes
+	s.retiredIO.Errors += after.Errors - before.Errors
+	s.retiredIO.Flushes += after.Flushes - before.Flushes
+	s.retiredIO.FlushNS += after.FlushNS - before.FlushNS
+}
+
 func (s *Server) completeDetach(id, vid string, src *managedVolume) error {
 	if e := src.store.Sync(); e != nil {
 		return e
@@ -34,11 +42,7 @@ func (s *Server) completeDetach(id, vid string, src *managedVolume) error {
 	counters := volumeAccessIO(src.store.IOStats())
 	inventory := s.lockInventoryPublication()
 	s.mu.Lock()
-	s.retiredIO.PhysicalReadBytes += counters.PhysicalReadBytes
-	s.retiredIO.PhysicalWriteBytes += counters.PhysicalWriteBytes
-	s.retiredIO.Errors += counters.Errors
-	s.retiredIO.Flushes += counters.Flushes
-	s.retiredIO.FlushNS += counters.FlushNS
+	s.addRetiredIOLocked(client.IOStats{}, counters)
 	s.cfg = c
 	delete(s.volumes, vid)
 	s.mu.Unlock()
@@ -46,6 +50,12 @@ func (s *Server) completeDetach(id, vid string, src *managedVolume) error {
 	// Existing pins may still complete output. They must be able to acquire
 	// their object stripes while Close waits for their storage lifetime.
 	e := src.store.Close()
+	// Close drains outstanding pins and can write the mount certificate.
+	// Add only the tail, even on failure. Never wait for storage under s.mu.
+	final := volumeAccessIO(src.store.IOStats())
+	s.mu.Lock()
+	s.addRetiredIOLocked(counters, final)
+	s.mu.Unlock()
 	op, er := s.operation(id)
 	if er != nil {
 		return er

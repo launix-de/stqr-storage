@@ -233,7 +233,7 @@ func (d *membershipInspectIO) ReadAt(p []byte, off int64) (int, error) {
 	n, err := d.VolumeIO.ReadAt(p, off)
 	if d.armed.Load() {
 		d.reads.Add(1)
-		if n != PageSize || string(p[:4]) != "BPT2" {
+		if n != PageSize || (string(p[:4]) != "BPT2" && string(p[:4]) != "BPT3") {
 			return n, errors.New("membership read non-index page")
 		}
 	}

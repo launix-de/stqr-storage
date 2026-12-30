@@ -16,7 +16,9 @@ func (v *Volume) upgradeFormat() error {
 		prior := v.sb
 		t := v.transaction()
 		t.sb.Format = FormatVersion
-		t.sb.OutcomeBackfill = 1
+		if prior.Format < 8 {
+			t.sb.OutcomeBackfill = 1
+		}
 		// Format 7 retires payload CRCs without rewriting existing objects.
 		t.sb.UpgradePending = t.sb.UpgradePending || v.sb.Format < 6
 		if err := t.commit(false); err != nil {
@@ -165,12 +167,14 @@ objectBatches:
 // same proof: an actual prior header and its exact header-only successor.
 // Never synthesize a predecessor from the current allocation counters.
 func (v *Volume) rememberAccountingUpgrade(prior Superblock) {
-	if (prior.Format != 6 && prior.Format != 7) || prior.UpgradePending || prior.Moving || v.sb.Format != FormatVersion {
+	if (prior.Format != 6 && prior.Format != 7 && prior.Format != 8) || prior.UpgradePending || prior.Moving || v.sb.Format != FormatVersion {
 		return
 	}
 	expected := prior
 	expected.Format = FormatVersion
-	expected.OutcomeBackfill = 1
+	if prior.Format < 8 {
+		expected.OutcomeBackfill = 1
+	}
 	expected.Generation++
 	expected.Sequence++
 	if v.sb != expected {
