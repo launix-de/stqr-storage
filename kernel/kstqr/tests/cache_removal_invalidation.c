@@ -87,6 +87,11 @@ typedef struct {
 #ifndef UPDATE_SOURCE
 #error actual update source must be supplied by the test driver
 #endif
+static unsigned notices;
+static void notice_change(struct ks_cache *c, struct cached_inode *e) {
+  CHECK(c->lock.held && e->ready && e->valid && e->raw);
+  notices++;
+}
 #include UPDATE_SOURCE
 #define hash_del(p) ((void)(p))
 #define list_del(p) ((void)(p))
@@ -127,10 +132,15 @@ int main(void) {
    stqr_update late={.cursor=99,.parts=1,.change=STQR_UPDATE_REPLACE,.data="bad",.size=3,.length=3};late.subscription.bytes[2]=1;
    CHECK(subscription_hash(late.subscription)==subscription_hash(replacement.subscription));
    update(&c,&late);
+   CHECK(!notices);
    CHECK(replacement.cursor==7 && replacement.valid && !memcmp(replacement.raw,"new",3) && f.invalidations==0);
    stqr_update invalidated={.subscription=replacement.subscription,.cursor=8,.parts=1,.change=STQR_UPDATE_INVALIDATED};
    update(&c,&invalidated);
    CHECK(!replacement.valid && !replacement.raw && f.invalidations==1);
+   CHECK(notices == 1);
+   update(&c, NULL);
+   CHECK(notices == 1);
+   CHECK(!replacement.valid && !replacement.raw && f.invalidations==2);
    free(replacement.raw);
   }
   puts("CACHE_REMOVAL_INVALIDATION_PASS absent_never_ready_quiet existing_rejected_invalidates ready_invalidates "

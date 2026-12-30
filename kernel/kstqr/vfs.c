@@ -5,6 +5,7 @@
 #include "port.h"
 #include <linux/backing-dev.h>
 #include <linux/file.h>
+#include <linux/fsnotify.h>
 #include <linux/fs_context.h>
 #include <linux/fs_parser.h>
 #include <linux/hex.h>
@@ -2853,12 +2854,16 @@ static int ks_init_context(struct fs_context *fc)
 	fc->ops = &ks_context_ops;
 	return 0;
 }
+#include "notify.c"
 static void ks_kill_sb(struct super_block *sb)
 {
 	if (sb->s_magic == 0x53544244)
 		ks_bd_kill_sb(sb);
-	else
+	else {
+		if (sb->s_op == &ks_super_ops && sb->s_fs_info)
+			ks_notify_stop(sb->s_fs_info);
 		kill_anon_super(sb);
+	}
 }
 static struct file_system_type ks_type = {
     .owner = THIS_MODULE,

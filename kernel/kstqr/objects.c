@@ -377,6 +377,7 @@ static int cas_object(struct ks_fs *f, stqr_object_id id, const void *p, size_t 
 	stqr_options o = {0};
 	stqr_info info = {0};
 	stqr_transport_scope completed_scope = {0};
+	struct ks_notify_writer writer = {0};
 	bool ordered;
 	int err;
 	if (f->readonly)
@@ -387,7 +388,7 @@ static int cas_object(struct ks_fs *f, stqr_object_id id, const void *p, size_t 
 	if (err)
 		return err;
 	rpc = ks_rpc_lock(f, id);
-	ordered = rpc->receive_started && ks_cache_cas_ordered(f, id);
+	ordered = rpc->receive_started && ks_cache_cas_ordered(f, id, &writer);
 	if (!ordered)
 		ks_cache_forget(f, id);
 	atomic64_inc(&f->rpc_cas);
@@ -436,6 +437,8 @@ static int cas_object(struct ks_fs *f, stqr_object_id id, const void *p, size_t 
 	}
 	if (!ordered || err || !ks_cache_cas_matches(f, id, p, n, &info, &completed_scope))
 		ks_cache_forget(f, id);
+	if (writer.link.next)
+		ks_notify_complete(f, &writer, !err);
 	mutex_unlock(&rpc->lock);
 	return err;
 }
@@ -699,7 +702,7 @@ static bool marker(const void *raw, size_t n, stqr_object_id *id)
 	return !nullid(*id);
 }
 
-static int validate_tx_image(stqr_object_id id, const void *raw, size_t len, struct ks_node *node)
+int ks_decode_cached(stqr_object_id id, const void *raw, size_t len, struct ks_node *node)
 {
 	struct buf d = {.p = (u8 *)raw, .n = len};
 	const u8 *image;
@@ -744,7 +747,7 @@ static int tx_decode(struct buf *raw, stqr_object_id txid, struct member **out, 
 		p = readblob(&d, &n);
 		m[i].before.p = (u8 *)p;
 		m[i].before.n = n;
-		if (d.err || validate_tx_image(m[i].id, p, n, &check))
+		if (d.err || ks_decode_cached(m[i].id, p, n, &check))
 			goto bad;
 		p = readblob(&d, &n);
 		m[i].after.p = (u8 *)p;
@@ -752,7 +755,7 @@ static int tx_decode(struct buf *raw, stqr_object_id txid, struct member **out, 
 		m[i].writes_legacy = raw->p[4] < 3;
 		if (raw->p[4] >= 2 && skip_edits(&d, &m[i].writes, raw->p[4] < 3))
 			goto bad;
-		if (d.err || validate_tx_image(m[i].id, p, n, &check) || nullid(m[i].id) ||
+		if (d.err || ks_decode_cached(m[i].id, p, n, &check) || nullid(m[i].id) ||
 		    eqid(txid, m[i].id) || (i && memcmp(m[i - 1].id.bytes, m[i].id.bytes, 32) >= 0))
 			goto bad;
 	}
@@ -1006,7 +1009,7 @@ static int ks_snapshot_mode(struct ks_fs *f, stqr_object_id id, struct ks_snapsh
 		if (err)
 			return err;
 		if (!marker(s->raw, s->raw_len, &txid)) {
-			err = validate_tx_image(id, s->raw, s->raw_len, &s->node);
+			err = ks_decode_cached(id, s->raw, s->raw_len, &s->node);
 			if (err)
 				ks_snapshot_free(s);
 			else {
@@ -1054,7 +1057,7 @@ static int ks_snapshot_mode(struct ks_fs *f, stqr_object_id id, struct ks_snapsh
 			s->raw = selected.p;
 			s->raw_len = selected.n;
 			if (!err)
-				err = validate_tx_image(id, s->raw, s->raw_len, &s->node);
+				err = ks_decode_cached(id, s->raw, s->raw_len, &s->node);
 			if (!err) {
 				s->view = view.p;
 				s->node.view = view.p;

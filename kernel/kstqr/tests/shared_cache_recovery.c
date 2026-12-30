@@ -61,6 +61,7 @@ struct pending{complete_fn fn;void*arg;u64*cursor;};static struct pending pendin
 static int stqr_invalidate_async(stqr_client*c,stqr_object_id id,stqr_id sid,int ranged,u64 off,u64 len,const u64*resume,u64*cursor,complete_fn fn,void*arg){assert(!ranged&&!off&&!len&&!resume);(void)c;(void)id;(void)sid;assert(active_fs->cache->wire.held);assert(pending_count<8);pending[pending_count++]=(struct pending){fn,arg,cursor};submits++;return 0;}
 static int stqr_invalidate(stqr_client*c,stqr_object_id id,stqr_id sid,int a,int b,int d,void*r,void**raw,size_t*size,stqr_info*info,u64*cursor){(void)c;(void)id;(void)sid;(void)a;(void)b;(void)d;(void)r;(void)raw;(void)size;(void)info;(void)cursor;return -ENOTCONN;}
 static void wait_for_completion(struct completion*done);
+#define notice_change(c, e) ((void)0)
 #include "shared_cache_recovery_actual.h"
 static void lose(void){struct ks_cache*c=active_fs->cache;mutex_lock(&c->wire);update(c,NULL);mutex_unlock(&c->wire);assert(!c->available);}
 static void finish(struct pending p){if(stop_on_reply){active_fs->stopping=true;stop_on_reply=false;}void*data=NULL;stqr_info info={.length=reply_size};if(!reply_error){data=malloc(reply_size?reply_size:1);assert(data);memset(data,'n',reply_size);}*p.cursor=1;mutex_lock(&active_fs->cache->wire);p.fn(p.arg,reply_error,200,data,reply_size,&info);mutex_unlock(&active_fs->cache->wire);}
