@@ -530,8 +530,7 @@ func (h *Handle) mutate(op uint8, k Key, offset, length uint64, src io.Reader, e
 			}
 		}
 		if attemptErr == nil {
-			buffered := opts.prepare == nil && opts.Accepted
-			result, attemptErr = withHandleGuardMode(h, true, buffered, guard, func(v *Volume) (Result, error) {
+			result, attemptErr = withHandleGuardMode(h, true, opts.Accepted, guard, func(v *Volume) (Result, error) {
 				return v.mutateWithRetryLocked(op, k, offset, length, src, expected, opts)
 			})
 		}

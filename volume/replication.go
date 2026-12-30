@@ -351,32 +351,23 @@ func (h *Handle) DecideReplica(id ID, binding ReplicaBinding) error {
 	return h.DecideReplicaWithOptions(id, binding, Options{})
 }
 func (h *Handle) DecideReplicaWithOptions(id ID, binding ReplicaBinding, opts Options) error {
-	_, err := withReplicaMutation(h, id, opts.Accepted, func(v *Volume) (struct{}, error) {
-		return struct{}{}, func() error {
-			r, ok, err := v.loadReplica(id)
-			if err != nil {
-				return err
-			}
-			if !ok {
-				return ErrNotFound
-			}
-			if r.Binding != binding {
-				return ErrPrecondition
-			}
-			if r.State == ReplicaAborted {
-				return ErrPrecondition
-			}
-			if r.State >= ReplicaDecided {
-				return nil
-			}
-			r.State = ReplicaDecided
-			t := v.transaction()
-			defer t.close()
-			if err = t.saveReplica(&r); err != nil {
-				return err
-			}
-			return t.commit(true)
-		}()
+	err := withReplicaMutation(h, id, opts.Accepted, func(v *Volume, r ReplicaRecord) error {
+		if r.Binding != binding {
+			return ErrPrecondition
+		}
+		if r.State == ReplicaAborted {
+			return ErrPrecondition
+		}
+		if r.State >= ReplicaDecided {
+			return nil
+		}
+		r.State = ReplicaDecided
+		t := v.transaction()
+		defer t.close()
+		if err := t.saveReplica(&r); err != nil {
+			return err
+		}
+		return t.commit(true)
 	})
 	return err
 }
@@ -420,19 +411,7 @@ func (h *Handle) publishReplica(id ID, binding ReplicaBinding, opts Options, pri
 		patch, err = v.prepareRawPatch(r.Request.Key, opPutRange, r.offset, n, io.NewSectionReader(pin, int64(r.offset), int64(n)), nil, Options{}, g)
 		return err
 	}
-	return withReplicaPreparation(h, id, opts.Accepted, before, func() { patch.close(); patch = nil }, func(v *Volume) (Result, error) {
-		if !opts.Accepted {
-			if err := v.flushDeferred(); err != nil {
-				return Result{}, err
-			}
-		}
-		r, ok, err := v.loadReplica(id)
-		if err != nil {
-			return Result{}, err
-		}
-		if !ok {
-			return Result{}, ErrNotFound
-		}
+	return withReplicaPreparation(h, id, opts.Accepted, before, func() { patch.close(); patch = nil }, func(v *Volume, r ReplicaRecord) (Result, error) {
 		if r.Binding != binding || r.State < ReplicaDecided || r.State == ReplicaAborted {
 			return Result{}, ErrPrecondition
 		}
@@ -536,47 +515,41 @@ func (h *Handle) AbortReplicaPending(id ID, binding ReplicaBinding, status uint1
 	return h.abortReplica(id, binding, true, status)
 }
 func (h *Handle) abortReplica(id ID, binding ReplicaBinding, hold bool, status uint16) error {
-	_, err := withReplicaMutation(h, id, false, func(v *Volume) (struct{}, error) {
-		return struct{}{}, func() error {
-			r, ok, err := v.loadReplica(id)
-			if err != nil || !ok {
+	err := withReplicaMutation(h, id, false, func(v *Volume, r ReplicaRecord) error {
+		if r.Binding == binding && r.State == ReplicaAborted {
+			return nil
+		}
+		if r.Binding != binding || r.State != ReplicaPrepared {
+			return ErrPrecondition
+		}
+		o, err := v.loadObjectAt(r.object)
+		if err != nil {
+			return err
+		}
+		t := v.transaction()
+		defer t.close()
+		old, err := v.loadObject(r.Request.Key)
+		if errors.Is(err, ErrNotFound) {
+			old = nil
+		} else if err != nil {
+			return err
+		}
+		releaseUnsharedData(t, o, old)
+		t.release(o.Base, o.Size, true)
+		if r.receipt != 0 {
+			t.release(r.receipt, receiptBytes, true)
+		}
+		r.State, r.object, r.receipt = ReplicaAborted, 0, 0
+		r.AbortStatus = status
+		if err := t.saveReplica(&r); err != nil {
+			return err
+		}
+		if !hold {
+			if err = t.remove(&t.sb.ObjectRoot, pendingKey(r.Request.Key)); err != nil {
 				return err
 			}
-			if r.Binding == binding && r.State == ReplicaAborted {
-				return nil
-			}
-			if r.Binding != binding || r.State != ReplicaPrepared {
-				return ErrPrecondition
-			}
-			o, err := v.loadObjectAt(r.object)
-			if err != nil {
-				return err
-			}
-			t := v.transaction()
-			defer t.close()
-			old, err := v.loadObject(r.Request.Key)
-			if errors.Is(err, ErrNotFound) {
-				old = nil
-			} else if err != nil {
-				return err
-			}
-			releaseUnsharedData(t, o, old)
-			t.release(o.Base, o.Size, true)
-			if r.receipt != 0 {
-				t.release(r.receipt, receiptBytes, true)
-			}
-			r.State, r.object, r.receipt = ReplicaAborted, 0, 0
-			r.AbortStatus = status
-			if err = t.saveReplica(&r); err != nil {
-				return err
-			}
-			if !hold {
-				if err = t.remove(&t.sb.ObjectRoot, pendingKey(r.Request.Key)); err != nil {
-					return err
-				}
-			}
-			return t.commit(true)
-		}()
+		}
+		return t.commit(true)
 	})
 	if errors.Is(err, ErrNotFound) {
 		return nil
@@ -585,29 +558,23 @@ func (h *Handle) abortReplica(id ID, binding ReplicaBinding, hold bool, status u
 }
 
 func (h *Handle) FinishReplicaAbort(id ID, binding ReplicaBinding) error {
-	_, err := withReplicaMutation(h, id, false, func(v *Volume) (struct{}, error) {
-		return struct{}{}, func() error {
-			r, ok, err := v.loadReplica(id)
-			if err != nil {
-				return err
-			}
-			if !ok || r.Binding != binding || r.State != ReplicaAborted {
-				return ErrPrecondition
-			}
-			ptr, err := v.lookup(pendingKey(r.Request.Key))
-			if err != nil || ptr == 0 {
-				return err
-			}
-			if ptr != r.base {
-				return ErrPrecondition
-			}
-			t := v.transaction()
-			defer t.close()
-			if err = t.remove(&t.sb.ObjectRoot, pendingKey(r.Request.Key)); err != nil {
-				return err
-			}
-			return t.commit(true)
-		}()
+	err := withReplicaMutation(h, id, false, func(v *Volume, r ReplicaRecord) error {
+		if r.Binding != binding || r.State != ReplicaAborted {
+			return ErrPrecondition
+		}
+		ptr, err := v.lookup(pendingKey(r.Request.Key))
+		if err != nil || ptr == 0 {
+			return err
+		}
+		if ptr != r.base {
+			return ErrPrecondition
+		}
+		t := v.transaction()
+		defer t.close()
+		if err = t.remove(&t.sb.ObjectRoot, pendingKey(r.Request.Key)); err != nil {
+			return err
+		}
+		return t.commit(true)
 	})
 	if errors.Is(err, ErrNotFound) {
 		return ErrPrecondition

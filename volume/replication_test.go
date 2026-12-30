@@ -82,7 +82,7 @@ func TestReplicaPrepareRecoveryVisibilityAndExactlyOnce(t *testing.T) {
 }
 
 func TestAcceptedReplicaReadyRequiresExplicitSync(t *testing.T) {
-	disk := newCrash(16 << 20)
+	disk := &writebackTestIO{crashIO: newCrash(16 << 20)}
 	v, err := Format(disk, FormatOptions{Class: SSD})
 	if err != nil {
 		t.Fatal(err)
@@ -91,11 +91,19 @@ func TestAcceptedReplicaReadyRequiresExplicitSync(t *testing.T) {
 	if _, err = testPut(v, k, []byte("old"), Options{}); err != nil {
 		t.Fatal(err)
 	}
+	// A second key must not turn a buffered prepare into a volume fence.
+	if _, err := testPut(v, testKey(2), []byte("pending"), Options{Accepted: true}); err != nil {
+		t.Fatal(err)
+	}
+	syncs := disk.syncs
 	h, _ := v.Open(true)
 	_, err = h.PrepareMutation(opAppend, k, 0, 1, bytes.NewBufferString("!"), nil, Options{RequestID: id, Accepted: true}, ReplicaBinding{Epoch: 1, Sequence: 1, SetHash: [32]byte{1}})
 	h.Close()
 	if err != nil {
 		t.Fatal(err)
+	}
+	if disk.syncs != syncs {
+		t.Fatalf("prepare forced %d unrelated syncs", disk.syncs-syncs)
 	}
 	volatile, err := Open(disk.crash(), OpenOptions{})
 	if err != nil {
@@ -116,6 +124,7 @@ func TestAcceptedReplicaReadyRequiresExplicitSync(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	mustGet(t, recovered, testKey(2), []byte("pending"))
 	mustGet(t, recovered, k, []byte("old"))
 	h, _ = recovered.Open(false)
 	record, found, err := h.ReplicaStatus(id)
