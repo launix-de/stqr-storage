@@ -22,6 +22,7 @@ const CapabilityReplication uint64 = 4096
 // CapabilityReplicaDelta accepts owner-resolved ranges and inline peer prepares.
 const CapabilityReplicaDelta uint64 = 1 << 28
 const CapabilityReplicaDelivery uint64 = 1 << 30
+const CapabilityReplicaBinary uint64 = 1 << 31
 
 // Replica role/volume handoffs and replication protocol marker 2.
 const CapabilityReplicaTopology uint64 = 16384

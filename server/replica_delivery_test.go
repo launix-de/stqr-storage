@@ -5,6 +5,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -198,4 +200,126 @@ func TestReplicaDeliveryRanges(t *testing.T) {
 		t.Fatal(err)
 	}
 	check("new" + string(data))
+}
+
+func TestReplicaDeliveryColdBase(t *testing.T) {
+	for _, op := range []string{"CAS", "PutRange", "Append", "Trunc"} {
+		t.Run(op, func(t *testing.T) { checkColdBase(t, op) })
+	}
+}
+
+// Reproduce loss of an unsynced overwrite on one side with the same length
+// and namespace generation. A later write must repair untouched bytes too.
+func checkColdBase(t *testing.T, op string) {
+	id := volume.ObjectID{5}
+	owner, peer, b, actor, row := twoCopyOwners(t, "review-cold", 32<<20, id)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	req := func(acc bool) volume.Options {
+		return volume.Options{RequestID: volume.ID(client.NewRequestID()), Accepted: acc}
+	}
+	old := bytes.Repeat([]byte{7}, 128<<10)
+	want := bytes.Repeat([]byte{8}, 128<<10)
+	prior, err := b.Put(ctx, actor, id, old, req(false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(peer.node.volumesDir, "data")
+	image, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := b.Put(ctx, actor, id, want, req(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if prior != info {
+		t.Fatal("expected indistinguishable metadata")
+	}
+	s := owner.node
+	for {
+		s.durability.mu.Lock()
+		n := len(s.durability.buckets[b.ID()].deliveries)
+		s.durability.mu.Unlock()
+		if n == 0 {
+			break
+		}
+		if ctx.Err() != nil {
+			t.Fatal(ctx.Err())
+		}
+		time.Sleep(time.Millisecond)
+	}
+	s.mu.RLock()
+	store := s.volumes[row.Locations[0].Volume.String()].store
+	s.mu.RUnlock()
+	if err := store.CheckpointThrough(store.Header().Generation); err != nil {
+		t.Fatal(err)
+	}
+	peer.close()
+	owner.close()
+	for _, d := range []*daemonTestNode{peer, owner} {
+		path := d.node.writeEpochProofPath
+		if e := os.Rename(path, path+".simulated-shutdown"); e != nil && !os.IsNotExist(e) {
+			t.Fatal(e)
+		}
+	}
+	if err := os.WriteFile(path, image, 0600); err != nil {
+		t.Fatal(err)
+	}
+	peer = restartDaemonTestNode(t, peer)
+	owner = restartDaemonTestNode(t, owner)
+	b, err = owner.node.Bucket(b.ID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := peer.node.Bucket(b.ID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !peer.node.recheckReplicas || peer.node.writeEpochRestored || owner.node.writeEpochRestored {
+		t.Fatal("not a cold restart")
+	}
+
+	awaitPeerObservation(t, owner.node, row.Locations[1].Node, func(p *peerObservation) bool { return p.online })
+	awaitPeerObservation(t, peer.node, row.Locations[0].Node, func(p *peerObservation) bool { return p.online })
+	primary, _, err := b.Get(ctx, actor, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(primary, want) {
+		t.Fatal("owner lost the checkpointed value")
+	}
+	copyData, _, e := f.Get(ctx, actor, id)
+	var redirect *objectRedirect
+	if !errors.As(e, &redirect) || !redirect.temporary {
+		t.Fatalf("unproven replica read after boot: %v (%d bytes)", e, len(copyData))
+	}
+	switch op {
+	case "CAS":
+		_, err = b.CAS(ctx, actor, id, 0, []byte{8}, []byte{9}, req(false))
+		want[0] = 9
+	case "PutRange":
+		_, err = b.PutRange(ctx, actor, id, 0, []byte{9}, req(false))
+		want[0] = 9
+	case "Append":
+		_, err = b.Append(ctx, actor, id, []byte{9}, req(false))
+		want = append(want, 9)
+	case "Trunc":
+		want = want[:len(want)-1]
+		_, err = b.Trunc(ctx, actor, id, uint64(len(want)), req(false))
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	primary, _, err = b.Get(ctx, actor, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	copyData, _, e = f.Get(ctx, actor, id)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if !bytes.Equal(primary, want) || !bytes.Equal(copyData, want) {
+		t.Fatal("durable mutation failed to restore identical complete values")
+	}
 }

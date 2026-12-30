@@ -181,7 +181,16 @@ func transportControl(m client.Message) bool {
 func mutationCapacity(m client.Message, prefix []byte, split *bool) int {
 	d := client.Decoder{B: prefix}
 	var n uint64
-	if m.Kind == client.Continuation {
+	if m.Kind == client.Request && (m.Opcode == peerReplicaChunk || m.Opcode == peerReplicaPrepare) {
+		d.Blob()
+		if m.Opcode == peerReplicaChunk {
+			d.U64()
+		}
+		n = d.V()
+		if n > replicaInlineLimit {
+			return 0
+		}
+	} else if m.Kind == client.Continuation {
 		d.Take(16)
 		total, offset := d.U64(), d.U64()
 		n = d.V()
@@ -381,6 +390,8 @@ func (ws *wsSession) readMemoryMessage(r io.Reader) (m client.Message, buffer *t
 								capacity = hint
 							}
 						}
+					} else if (m.Opcode == peerReplicaChunk || m.Opcode == peerReplicaPrepare) && ws.conn != nil && !ws.principal.isPeer() {
+						// Unverified clients cannot request a speculative peer allocation.
 					} else if hint := mutationCapacity(m, prefix, allowSplit); hint >= need {
 						capacity = hint
 					} else {
@@ -392,6 +403,10 @@ func (ws *wsSession) readMemoryMessage(r io.Reader) (m client.Message, buffer *t
 					charge += 4096 // Per-message overhead is already paid by a split comparison.
 				}
 				credit, ok := ws.reserveMemoryClass(charge, control && need <= 64<<10)
+				if !ok && capacity > need && (m.Opcode == peerReplicaChunk || m.Opcode == peerReplicaPrepare) {
+					capacity = min(limit, max(need, 2*cap(data)))
+					credit, ok = ws.reserveMemoryClass(uint64(capacity)+4096, false)
+				}
 				if !ok {
 					err = errTransportMemory
 					return
@@ -478,12 +493,15 @@ func transportOutputControl(m client.Message) bool {
 }
 func encodeChargedMessage(m client.Message) []byte {
 	wire := make([]byte, 20+len(m.Body))
+	fillMessageHeader(wire, m)
+	copy(wire[20:], m.Body)
+	return wire
+}
+func fillMessageHeader(wire []byte, m client.Message) {
 	wire[0] = 1
 	wire[1] = m.Kind
 	binary.LittleEndian.PutUint16(wire[2:4], m.Opcode)
 	copy(wire[4:20], m.ID[:])
-	copy(wire[20:], m.Body)
-	return wire
 }
 func (ws *wsSession) queueMessage(ctx context.Context, m client.Message) error {
 	if len(m.Body) > client.MaxMessage-20 {
@@ -493,7 +511,14 @@ func (ws *wsSession) queueMessage(ctx context.Context, m client.Message) error {
 	if !ok {
 		return errTransportMemory
 	}
-	wire := encodeChargedMessage(m)
+	var wire []byte
+	if f, ok := ctx.(*replicaFrame); ok && (m.Opcode == peerReplicaChunk || m.Opcode == peerReplicaPrepare) && len(f.wire) == 20+len(m.Body) && len(m.Body) > 0 && &f.wire[20] == &m.Body[0] {
+		wire = f.wire
+		fillMessageHeader(wire, m)
+		f.wire = nil // single transfer of ownership, including on cancellation
+	} else {
+		wire = encodeChargedMessage(m)
+	}
 	for {
 		ws.memory.mu.Lock()
 		if ws.memory.closed {

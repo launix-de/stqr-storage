@@ -1058,23 +1058,19 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 		// Small inline writes cost less than reserving a separate stream.
 		whole := opcode == 0x0102 || opcode == 0x0108 && opt.WholeObject || opcode == 0x0104 && record.Request.Result.Offset == 0
 		delta := (opcode == 0x0103 || opcode == 0x0104 || opcode == 0x0108) && exists && !old.Deleted && old.Generation != 0
+		baseKnown := s.replicas.validBase(key, record.Binding.Epoch)
 		deferCopy := record.State == volume.ReplicaPrepared && opt.Accepted && length >= 64<<10 &&
-			len(d.ClonePeers) == 0 && (whole || delta) && s.replicas.supports(replicatedEntry, client.CapabilityReplicaDelivery)
+			len(d.ClonePeers) == 0 && (whole || delta && baseKnown) && s.replicas.supports(replicatedEntry, client.CapabilityReplicaDelivery)
 		var transferPin *volume.PinnedRead
-		if !deferCopy && (opcode == 0x0104 || opcode == 0x0108) && record.State == volume.ReplicaPrepared {
+		if !deferCopy && (opcode == 0x0104 || opcode == 0x0108 || !baseKnown && (opcode == 0x0103 || opcode == 0x0105)) && record.State == volume.ReplicaPrepared {
 			pin, pinErr := v.PinReplicaRead(key, opt.RequestID, publicationGuard)
 			if pinErr != nil {
 				return result, pinErr
 			}
 			defer pin.Close()
 			transferPin = pin
-			header.OwnerOperation = replicaOpcode(opcode)
-			// A retry can straddle a placement change. Replicate the prepared generation.
-			header.Options.Generation = record.Request.Result.Info.Generation
-			header.Expected = nil
-			header.Options.ExpectedLength, header.Options.Compare = nil, nil
-			header.Options.CompareOffset, header.Options.CreateOnly, header.Options.WholeObject = 0, false, false
-			if exists && !old.Deleted && old.Generation != 0 && !opt.WholeObject && length > 0 && s.replicas.supportsDeltas(replicatedEntry) {
+			header.resolveResult(opcode)
+			if baseKnown && exists && !old.Deleted && old.Generation != 0 && !opt.WholeObject && length > 0 && s.replicas.supportsDeltas(replicatedEntry) {
 				header.Base = &old
 				header.Opcode, header.Offset = 2, record.Request.Result.Offset
 				src = io.NewSectionReader(pin, int64(header.Offset), int64(length))
@@ -1135,6 +1131,12 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 				}
 			} else if transferPin == nil || header.Base != nil {
 				e = s.replicas.preparePeers(ctx, replicatedEntry, header, src.(io.ReadSeeker))
+			}
+			if transferPin == nil && errors.Is(e, errReplicaBase) && (opcode == 0x0103 || opcode == 0x0105) {
+				transferPin, e = v.PinReadForDelivery(key, opt.RequestID)
+				if e == nil {
+					header.resolveResult(opcode)
+				}
 			}
 			if transferPin != nil && (header.Base == nil || errors.Is(e, errReplicaBase)) {
 				e = s.replicas.prepareImage(ctx, replicatedEntry, &header, transferPin)
@@ -1224,6 +1226,7 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 		result, e = h.PublishPrimaryReplica(opt.RequestID, record.Binding, opt)
 		if e == nil {
 			published = true
+			s.replicas.rememberBase(key, record.Binding.Epoch)
 			if opt.Accepted {
 				generation, err := h.Generation()
 				if err != nil {

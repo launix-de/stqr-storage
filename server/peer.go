@@ -86,6 +86,9 @@ type peerReply struct {
 	err     error
 	release func() // owns incoming frame credits until decode/use completes
 }
+
+var peerReplies = sync.Pool{New: func() any { return make(chan peerReply, 1) }}
+
 type peerPending struct {
 	opcode uint16
 	result chan peerReply
@@ -313,7 +316,10 @@ func (p *peerConnection) request(ctx context.Context, opcode uint16, body []byte
 	}
 	defer credit.Release()
 	id := client.NewRequestID()
-	pending := peerPending{opcode: opcode, result: make(chan peerReply, 1)}
+	pending := peerPending{opcode: opcode, result: peerReplies.Get().(chan peerReply)}
+	// Retirement below removes this ID and drains any racing reply under
+	// the same lock as the receiver before the channel can be borrowed.
+	defer peerReplies.Put(pending.result)
 	p.mu.Lock()
 	if p.ctx.Err() != nil {
 		p.mu.Unlock()

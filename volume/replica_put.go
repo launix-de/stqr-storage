@@ -36,7 +36,7 @@ func (v *Volume) PinReadForDelivery(key Key, id ID) (*PinnedRead, error) {
 // offset); the ordinary durable pending-key/decision protocol orders publication.
 // This is a trusted replication API, not an application mutation entry point.
 func (h *Handle) PrepareReplicaPut(record RequestRecord, operation uint8, source ExtentSource, opts Options, binding ReplicaBinding) (Result, error) {
-	if record.ID == (ID{}) || (operation != opAppend && operation != opCAS && operation != opPutRange) || record.Result.Info.Deleted || binding.Epoch == 0 || binding.Sequence == 0 || binding.SetHash == ([32]byte{}) {
+	if record.ID == (ID{}) || (operation != opAppend && operation != opCAS && operation != opPutRange && operation != opTrunc) || record.Result.Info.Deleted || binding.Epoch == 0 || binding.Sequence == 0 || binding.SetHash == ([32]byte{}) {
 		return Result{}, ErrRange
 	}
 	opts.RequestID = record.ID

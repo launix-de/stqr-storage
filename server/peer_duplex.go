@@ -85,7 +85,10 @@ func (ws *wsSession) requestDuplex(ctx context.Context, opcode uint16, body []by
 	}
 	defer credit.Release()
 	id := client.NewRequestID()
-	pending := peerPending{opcode: opcode, result: make(chan peerReply, 1)}
+	pending := peerPending{opcode: opcode, result: peerReplies.Get().(chan peerReply)}
+	// Retirement below removes this ID and drains any racing reply under
+	// the same lock as the receiver before the channel can be borrowed.
+	defer peerReplies.Put(pending.result)
 	ws.peerMu.Lock()
 	if ws.peerPending == nil {
 		ws.peerPending = make(map[client.ID]peerPending)

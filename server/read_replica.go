@@ -3,6 +3,7 @@ package server
 
 import (
 	"context"
+	"hash/maphash"
 	"sync/atomic"
 
 	"github.com/launix-de/stqr-storage/client"
@@ -65,7 +66,7 @@ func (s *Server) validateReadCopy(raw []byte, actor client.ID) ([]byte, error) {
 			}
 			s.durability.mu.Lock()
 			defer s.durability.mu.Unlock()
-			if s.replicas.reserving.Load() != 0 {
+			if s.recheckReplicas || s.replicas.reserving.Load() != 0 {
 				return nil, errControlConflict
 			}
 			if b := s.durability.buckets[volume.ID(id)]; b != nil {
@@ -135,14 +136,9 @@ func (b *Bucket) verifyReadCopy(ctx context.Context, id volume.ObjectID, image *
 	return &objectRedirect{patch: patch, temporary: true}
 }
 
-// A reboot loses volatile invalidations. Ask once per owner, volume and
+// A reboot loses volatile invalidations. Ask once per key and
 // placement epoch before serving a previously mounted required copy. New
 // invalidations on this boot take effect before the owner can acknowledge.
-type replicaReadScope struct {
-	bucket, owner, disk client.ID
-	epoch               uint64
-}
-
 func (b *Bucket) admitRestartedCopy(ctx context.Context, p principal, permission BucketPermissions, key volume.Key) error {
 	s := b.server
 	r := s.replicas
@@ -161,21 +157,20 @@ func (b *Bucket) admitRestartedCopy(ctx context.Context, p principal, permission
 		if loc.Node != s.scopes.node || loc.Role != 1 {
 			continue
 		}
-		scope := replicaReadScope{client.ID(key.Bucket), row.Locations[0].Node, loc.Volume, row.OwnerEpoch}
-		if _, ok := r.cold.Load(scope); ok {
+		if r.validBase(key, row.OwnerEpoch) {
 			return nil
 		}
 		if _, err := b.authorize(p, permission); err != nil {
 			return err
 		}
 		e := client.Encoder{}
-		e.ID(scope.bucket)
+		e.ID(client.ID(key.Bucket))
 		e.B = append(e.B, key.Object[:]...)
-		e.U64(scope.epoch)
+		e.U64(row.OwnerEpoch)
 		e.ID(s.boot)
-		body, err := r.call(ctx, scope.owner, peerReadCopy, e.B)
+		body, err := r.call(ctx, row.Locations[0].Node, peerReadCopy, e.B)
 		if err == nil && len(body) == 1 && body[0] == 1 && image == s.placement.Load() {
-			r.cold.Store(scope, true)
+			r.rememberBase(key, row.OwnerEpoch)
 			return nil
 		}
 		patch, ok := s.routingPatch(key.Bucket, key.Object)
@@ -185,4 +180,24 @@ func (b *Bucket) admitRestartedCopy(ctx context.Context, p principal, permission
 		return &objectRedirect{patch: patch, temporary: true}
 	}
 	return nil
+}
+
+// Namespace generations can repeat across writes. After a cold start only
+// cache positive evidence for the exact key. Eviction just forces a new proof.
+type replicaBase struct {
+	key   volume.Key
+	epoch uint64
+}
+
+func (r *replicaManager) validBase(key volume.Key, epoch uint64) bool {
+	if !r.server.recheckReplicas {
+		return true
+	}
+	p := r.cold[maphash.Comparable(r.seed, key)%uint64(len(r.cold))].Load()
+	return p != nil && p.key == key && p.epoch == epoch
+}
+func (r *replicaManager) rememberBase(key volume.Key, epoch uint64) {
+	if r.server.recheckReplicas {
+		r.cold[maphash.Comparable(r.seed, key)%uint64(len(r.cold))].Store(&replicaBase{key, epoch})
+	}
 }
