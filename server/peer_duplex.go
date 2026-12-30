@@ -52,6 +52,19 @@ func decodePeerReplyMode(m client.Message, opcode uint16, copyBody bool) peerRep
 	return result
 }
 
+func (s *Server) acceptedPeer(node client.ID) *wsSession {
+	v, ok := s.inboundPeers.Load(node)
+	if !ok {
+		return nil
+	}
+	ws := v.(*wsSession)
+	a := ws.authorization
+	if a == nil || !a.peerVerified.Load() || a.invalid.Load() || ws.ctx.Err() != nil {
+		return nil
+	}
+	return ws
+}
+
 func (ws *wsSession) requestPeer(ctx context.Context, opcode uint16, body []byte) ([]byte, error) {
 	if ws.authorization == nil || !ws.authorization.peerVerified.Load() || len(body) > client.MaxMessage-20 {
 		return nil, client.ErrProtocol
@@ -109,7 +122,21 @@ func (ws *wsSession) requestDuplex(ctx context.Context, opcode uint16, body []by
 		}
 		ws.peerMu.Unlock()
 	}()
-	if err := ws.queueMessage(ctx, client.Message{Kind: client.Request, Opcode: opcode, ID: id, Body: body}); err != nil {
+	m := client.Message{Kind: client.Request, Opcode: opcode, ID: id, Body: body}
+	if frame, ok := ctx.(*mappedChunk); ok {
+		if opcode != peerReplicaChunk || frame.view.Length > uint64(client.MaxMessage-20-len(body)) {
+			return nil, client.ErrProtocol
+		}
+		credit, ok := ws.reserveMemory(frame.view.Length + uint64(20+len(body)))
+		if !ok {
+			return nil, client.ErrWouldBlock
+		}
+		result := ws.writeReadyView(ctx, encodeChargedMessage(m), frame.view)
+		credit.Release()
+		if result.err != nil {
+			return nil, result.err
+		}
+	} else if err := ws.queueMessage(ctx, m); err != nil {
 		return nil, err
 	}
 	select {

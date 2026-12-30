@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -321,5 +322,125 @@ func checkColdBase(t *testing.T, op string) {
 	}
 	if !bytes.Equal(primary, want) || !bytes.Equal(copyData, want) {
 		t.Fatal("durable mutation failed to restore identical complete values")
+	}
+}
+
+// A running follower can also have the newer unsynced bytes. Once the
+// owner reconnects, reads and subsequent deltas must use its surviving version.
+func TestReplicaDeliveryOwnerRollback(t *testing.T) {
+	id := volume.ObjectID{17}
+	owner, peer, b, actor, row := twoCopyOwners(t, "owner-rollback", 32<<20, id)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	opts := func(buffered bool) volume.Options {
+		return volume.Options{RequestID: volume.ID(client.NewRequestID()), Accepted: buffered}
+	}
+	old := bytes.Repeat([]byte{7}, 128<<10)
+	if _, err := b.Put(ctx, actor, id, old, opts(false)); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(owner.node.volumesDir, "data")
+	image, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := peer.node.Bucket(b.ID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = b.Put(ctx, actor, id, bytes.Repeat([]byte{8}, len(old)), opts(true)); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		data, _, e := f.Get(ctx, actor, id)
+		if e == nil && len(data) == len(old) && data[0] == 8 {
+			break
+		}
+		if ctx.Err() != nil {
+			t.Fatal(ctx.Err(), e)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	owner.close()
+	if err = os.Rename(owner.node.writeEpochProofPath, owner.node.writeEpochProofPath+".old"); err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(path, image, 0600); err != nil {
+		t.Fatal(err)
+	}
+	owner = restartDaemonTestNode(t, owner)
+	awaitPeerObservation(t, peer.node, row.Locations[0].Node, func(p *peerObservation) bool { return p.online && p.connection.Boot == owner.node.boot })
+	awaitPeerObservation(t, owner.node, row.Locations[1].Node, func(p *peerObservation) bool { return p.online })
+	var redirect *objectRedirect
+	if _, _, err = f.Get(ctx, actor, id); !errors.As(err, &redirect) || !redirect.temporary {
+		t.Errorf("unverified follower read after owner rollback: %v", err)
+	}
+	b, err = owner.node.Bucket(b.ID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = b.CAS(ctx, actor, id, 0, []byte{7}, []byte{9}, opts(false)); err != nil {
+		t.Fatal(err)
+	}
+	old[0] = 9
+	data, _, err := f.Get(ctx, actor, id)
+	if err != nil || !bytes.Equal(data, old) {
+		t.Fatal("owner repair", err)
+	}
+}
+
+func TestReplicaDeliveryMappedDuplex(t *testing.T) {
+	id := volume.ObjectID{17}
+	owner, peer, b, actor, row := twoCopyOwners(t, "mapped", 32<<20, id)
+	s, node := owner.node, row.Locations[1].Node
+	follower, err := peer.node.Bucket(b.ID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	awaitPeerObservation(t, s, node, func(o *peerObservation) bool {
+		return o.online && s.acceptedPeer(node) != nil
+	})
+	var mapped, copied atomic.Bool
+	call := s.replicas.call
+	s.replicas.call = func(ctx context.Context, node client.ID, op uint16, data []byte) ([]byte, error) {
+		if op == peerReplicaChunk {
+			if _, ok := ctx.(*mappedChunk); ok {
+				mapped.Store(true)
+			} else {
+				copied.Store(true)
+			}
+		}
+		return call(ctx, node, op, data)
+	}
+	s.mu.RLock()
+	store := s.volumes[row.Locations[0].Volume.String()].store
+	s.mu.RUnlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	for _, direct := range []bool{true, false} {
+		if !direct {
+			s.inboundPeers.Delete(node)
+		}
+		mapped.Store(false)
+		copied.Store(false)
+		want := make([]byte, 1<<20)
+		for i := range want {
+			want[i] = byte(i ^ (i >> 11))
+			if direct {
+				want[i] ^= 0xff
+			}
+		}
+		if _, err := b.Put(ctx, actor, id, want, volume.Options{RequestID: volume.ID(client.NewRequestID()), Accepted: true}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.checkpointCut(ctx, b.ID(), map[*volume.Volume]uint64{store: store.Header().Generation}, nil); err != nil {
+			t.Fatal(err)
+		}
+		if got, _, err := follower.Get(ctx, actor, id); err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("direct=%v read %d bytes: %v", direct, len(got), err)
+		}
+		if mapped.Load() != direct || copied.Load() == direct {
+			t.Fatalf("direct=%v mapped=%v copied=%v", direct, mapped.Load(), copied.Load())
+		}
 	}
 }

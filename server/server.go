@@ -87,6 +87,7 @@ type Server struct {
 	challenges             map[string]authChallenge
 	frontendGrants         map[client.ID]frontendGrant
 	wsMu                   sync.Mutex
+	inboundPeers           sync.Map // client.ID -> accepted duplex peer session
 	sockets                map[*wsSession]struct{}
 	socketIDs              map[client.ID]struct{} // protected by wsMu until all request workers exit
 	latest                 atomic.Pointer[client.StatsSnapshot]

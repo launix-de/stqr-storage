@@ -105,6 +105,12 @@ type replicaFrame struct {
 	wire []byte
 }
 
+// The duplex writer finishes consuming this view before the pin is released.
+type mappedChunk struct {
+	context.Context
+	view volume.ReadView
+}
+
 func (r *replicaManager) sendDeferred(ctx context.Context, entry client.RangeEntry, h replicaHeader, src io.ReadSeeker, reserved bool) error {
 	compact := r.supports(entry, client.CapabilityReplicaBinary)
 	var data io.ReaderAt
@@ -155,6 +161,37 @@ func (r *replicaManager) sendDeferred(ctx context.Context, entry client.RangeEnt
 		}
 		if data == nil {
 			return nil
+		}
+		// With one reserved follower we can borrow the pinned bytes directly.
+		// Keep independent chunk pipelines for fanout across multiple sockets.
+		if section, ok := data.(*io.SectionReader); ok && reserved && len(entry.Locations) == 2 && h.Length <= chunk && r.server.acceptedPeer(loc.Node) != nil {
+			reader, off, _ := section.Outer()
+			if pin, ok := reader.(*volume.PinnedRead); ok {
+				sent := false
+				var reply []byte
+				err := pin.WithRangeView(uint64(off), h.Length, func(view volume.ReadView) error {
+					if view.Length != h.Length {
+						return io.ErrUnexpectedEOF
+					}
+					if len(view.Segments) > maxMappedDownloadSegments {
+						return nil
+					}
+					var e client.Encoder
+					e.Blob(raw)
+					e.U64(0)
+					e.V(view.Length)
+					sent = true
+					var err error
+					reply, err = r.call(&mappedChunk{ctx, view}, loc.Node, peerReplicaChunk, e.B)
+					return err
+				})
+				if err != nil {
+					return err
+				}
+				if sent {
+					return r.server.noteReplica(ctx, h.Request.Key.Bucket, loc, reply)
+				}
+			}
 		}
 		// A slow peer cannot hold up the next chunk on a different socket.
 		for offset := uint64(0); offset < h.Length; {

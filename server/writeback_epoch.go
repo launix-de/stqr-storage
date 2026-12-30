@@ -178,7 +178,7 @@ func (s *Server) captureWritebackEpoch() *writebackEpochProof {
 		return nil
 	}
 	proof := &writebackEpochProof{Cut: writebackEpochCut{Node: client.ID(newVolumeID(s.cfg.Node.ID)), Cluster: client.ID(newVolumeID(s.cfg.ClusterID)), OSBoot: s.writeEpochOSBoot, Epoch: s.writeMarkEpoch(), Nonce: client.ID(nonce)}}
-	proof.Cut.RecheckReplicas = s.recheckReplicas
+	proof.Cut.RecheckReplicas = s.recheckReplicas || s.replicas != nil && s.replicas.changedBoot.Load()
 	managed := make(map[*volume.Volume]uint64, len(s.volumes))
 	for _, m := range s.volumes {
 		identity := m.store.Identity()

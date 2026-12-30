@@ -1058,7 +1058,7 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 		// Small inline writes cost less than reserving a separate stream.
 		whole := opcode == 0x0102 || opcode == 0x0108 && opt.WholeObject || opcode == 0x0104 && record.Request.Result.Offset == 0
 		delta := (opcode == 0x0103 || opcode == 0x0104 || opcode == 0x0108) && exists && !old.Deleted && old.Generation != 0
-		baseKnown := s.replicas.validBase(key, record.Binding.Epoch)
+		baseKnown := s.replicas.validBase(key, record.Binding.Epoch, client.ID{})
 		deferCopy := record.State == volume.ReplicaPrepared && opt.Accepted && length >= 64<<10 &&
 			len(d.ClonePeers) == 0 && (whole || delta && baseKnown) && s.replicas.supports(replicatedEntry, client.CapabilityReplicaDelivery)
 		var transferPin *volume.PinnedRead
@@ -1226,7 +1226,7 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 		result, e = h.PublishPrimaryReplica(opt.RequestID, record.Binding, opt)
 		if e == nil {
 			published = true
-			s.replicas.rememberBase(key, record.Binding.Epoch)
+			s.replicas.rememberBase(key, record.Binding.Epoch, client.ID{})
 			if opt.Accepted {
 				generation, err := h.Generation()
 				if err != nil {

@@ -71,7 +71,7 @@ func (r *replicaManager) startDelivery(v *volume.Volume, record volume.ReplicaRe
 			if err != nil {
 				continue
 			}
-			r.rememberBase(request.Key, record.Binding.Epoch)
+			r.rememberBase(request.Key, record.Binding.Epoch, client.ID{})
 			d.mu.Lock()
 			delete(b.deliveries, request.ID)
 			close(job.done)

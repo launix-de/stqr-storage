@@ -32,17 +32,19 @@ const (
 )
 
 type replicaManager struct {
-	server    *Server
-	call      func(context.Context, client.ID, uint16, []byte) ([]byte, error)
-	mu        sync.Mutex
-	uploads   map[volume.ID]*replicaUpload
-	resolving map[replicaResolution]struct{}
-	wake      chan struct{}
-	sequence  atomic.Uint64
-	reserving atomic.Int64
-	seed      maphash.Seed
-	cold      [4096]atomic.Pointer[replicaBase]
-	blocked   sync.Map // follower key -> request ID, never cleared by a timeout
+	server      *Server
+	call        func(context.Context, client.ID, uint16, []byte) ([]byte, error)
+	mu          sync.Mutex
+	uploads     map[volume.ID]*replicaUpload
+	resolving   map[replicaResolution]struct{}
+	wake        chan struct{}
+	sequence    atomic.Uint64
+	reserving   atomic.Int64
+	seed        maphash.Seed
+	boots       sync.Map // authenticated owner ID -> replicaBoot
+	changedBoot atomic.Bool
+	cold        [4096]atomic.Pointer[replicaBase]
+	blocked     sync.Map // follower key -> request ID, never cleared by a timeout
 }
 type replicaResolution struct {
 	store *volume.Volume
@@ -376,9 +378,9 @@ func (r *replicaManager) validate(header replicaHeader, actor client.ID) (*volum
 	return m.store, nil
 }
 
-func (s *Server) replicaPeerMessage(m client.Message, actor client.ID) ([]byte, error) {
+func (s *Server) replicaPeerMessage(m client.Message, actor, boot client.ID) ([]byte, error) {
 	for {
-		body, err := s.replicaAuthorityAttempt(m, actor)
+		body, err := s.replicaAuthorityAttempt(m, actor, boot)
 		var wait *authorityWait
 		if !errors.As(err, &wait) {
 			return body, err
@@ -388,7 +390,7 @@ func (s *Server) replicaPeerMessage(m client.Message, actor client.ID) ([]byte, 
 		}
 	}
 }
-func (s *Server) replicaAuthorityAttempt(m client.Message, actor client.ID) (reply []byte, err error) {
+func (s *Server) replicaAuthorityAttempt(m client.Message, actor, boot client.ID) (reply []byte, err error) {
 	if m.Kind != client.Request {
 		return nil, fail(400, "replica transition requires a request")
 	}
@@ -405,6 +407,10 @@ func (s *Server) replicaAuthorityAttempt(m client.Message, actor client.ID) (rep
 		return nil, fail(503, "replication unavailable")
 	}
 	r := s.replicas
+	changed := r.changedOwner(actor)
+	if changed != (client.ID{}) && changed != boot {
+		return nil, errControlConflict
+	}
 	d := client.Decoder{B: m.Body}
 	wireHeader := d.Blob()
 	if d.Err != nil {
@@ -463,7 +469,7 @@ func (s *Server) replicaAuthorityAttempt(m client.Message, actor client.ID) (rep
 			return nil, client.ErrProtocol
 		}
 	}
-	if m.Opcode == peerReplicaPrepare && (header.Base != nil || header.Opcode == 2 || header.Opcode == 4) && !r.validBase(header.Request.Key, header.Binding.Epoch) {
+	if m.Opcode == peerReplicaPrepare && (header.Base != nil || header.Opcode == 2 || header.Opcode == 4) && !r.validBase(header.Request.Key, header.Binding.Epoch, changed) {
 		return []byte{2}, nil
 	}
 	var inline []byte
@@ -547,7 +553,7 @@ func (s *Server) replicaAuthorityAttempt(m client.Message, actor client.ID) (rep
 	}
 	var retry objectAdmissionRetry
 	for {
-		body, err := s.publishReplicaLocal(m, header, actor, v, readyUpload, inline, localOptions, &retry)
+		body, err := s.publishReplicaLocal(m, header, actor, changed, v, readyUpload, inline, localOptions, &retry)
 		if retry.include(err) {
 			continue
 		}
@@ -590,7 +596,7 @@ func (s *Server) replicaAuthorityAttempt(m client.Message, actor client.ID) (rep
 // A follower's local phase uses the same complete mask as ordinary writes.
 // Upload sealing precedes this phase; all waits unwind native handles and the
 // complete admission mask while retaining only immutable private input.
-func (s *Server) publishReplicaLocal(m client.Message, header replicaHeader, actor client.ID, v *volume.Volume, readyUpload *replicaUpload, inline []byte, localOptions volume.Options, retry *objectAdmissionRetry) (reply []byte, err error) {
+func (s *Server) publishReplicaLocal(m client.Message, header replicaHeader, actor, changed client.ID, v *volume.Volume, readyUpload *replicaUpload, inline []byte, localOptions volume.Options, retry *objectAdmissionRetry) (reply []byte, err error) {
 	r := s.replicas
 
 	b, e := s.Bucket(header.Request.Key.Bucket)
@@ -734,7 +740,7 @@ func (s *Server) publishReplicaLocal(m client.Message, header replicaHeader, act
 		if err != nil {
 			return nil, err
 		}
-		r.rememberBase(header.Request.Key, header.Binding.Epoch)
+		r.rememberBase(header.Request.Key, header.Binding.Epoch, changed)
 		return s.replicaMark(header.Request.Key.Bucket, v, h, localOptions.Accepted)
 	case peerReplicaCommitted:
 		record, ok, err := h.ReplicaStatus(header.Request.ID)

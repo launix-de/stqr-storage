@@ -412,10 +412,10 @@ func (ws *wsSession) readMemoryMessage(r io.Reader) (m client.Message, buffer *t
 					return
 				}
 				var next []byte
-				// objectTransfer synchronously consumes continuation bytes
+				// Transfers synchronously consume continuation and replica chunks
 				// via WriteAt. Inline writes may instead outlive the dispatch
 				// as immutable volume data and must never enter a slot.
-				if split || m.Kind == client.Continuation && capacity >= 64<<10 {
+				if split || (m.Kind == client.Continuation || m.Kind == client.Request && m.Opcode == peerReplicaChunk) && capacity >= 64<<10 {
 					buffer.slot = &ws.memory.chunk
 					if split {
 						buffer.slot = &ws.memory.compare

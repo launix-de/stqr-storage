@@ -105,6 +105,9 @@ func TestReplicaDeliveryFrameOwnership(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer buffer.release()
+	if buffer.slot != &ws.memory.chunk || buffer.owned == nil {
+		t.Fatal("replica chunk did not use the reusable receive slot")
+	}
 	if !bytes.Equal(received.Body, m.Body) || cap(received.Body) != len(m.Body) {
 		t.Fatal("unexpected receive capacity or payload")
 	}

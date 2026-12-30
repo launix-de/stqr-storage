@@ -70,6 +70,7 @@ func (s *Server) nodeHello(m client.Message, ws *wsSession, p principal) ([]byte
 	} else {
 		p.connection.peerBoot = hello.Boot
 	}
+	s.notePeerBoot(hello.Node, hello.Boot)
 	p.connection.peerVerified.Store(true)
 	s.rememberVersion(hello.Node, p.connection.peerProfile)
 	if len(hello.Addresses) > 0 && !s.joinPending() {
@@ -261,6 +262,7 @@ func (s *Server) dialPeer(ctx context.Context, address string, expected client.I
 	p.Profile = profile
 	p.Node = remoteNode
 	p.Boot = ack.Boot
+	s.notePeerBoot(remoteNode, ack.Boot)
 	p.Membership = ack.Membership
 	p.Capabilities = capabilities
 	close(p.ready)
