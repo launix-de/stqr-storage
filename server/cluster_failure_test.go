@@ -288,8 +288,14 @@ func TestPartitionCannotConfirmConflictingWrites(t *testing.T) {
 		c.Close()
 	}
 	writer.Close()
-	for i, n := range nodes {
-		nodes[i] = restartDaemonTestNode(t, n)
+	// Restart the follower first. The owner must retain its local sync proof
+	// even when it observes the follower's new boot before its own restart.
+	for _, i := range []int{1 - first, first} {
+		nodes[i] = restartDaemonTestNode(t, nodes[i])
+		restarted := nodes[i].node
+		awaitPeerObservation(t, nodes[1-i].node, restarted.scopes.node, func(p *peerObservation) bool {
+			return p.online && p.connection != nil && p.connection.Boot == restarted.boot
+		})
 	}
 	var history string
 	for _, n := range nodes {

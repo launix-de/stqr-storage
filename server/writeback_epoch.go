@@ -178,7 +178,10 @@ func (s *Server) captureWritebackEpoch() *writebackEpochProof {
 		return nil
 	}
 	proof := &writebackEpochProof{Cut: writebackEpochCut{Node: client.ID(newVolumeID(s.cfg.Node.ID)), Cluster: client.ID(newVolumeID(s.cfg.ClusterID)), OSBoot: s.writeEpochOSBoot, Epoch: s.writeMarkEpoch(), Nonce: client.ID(nonce)}}
-	proof.Cut.RecheckReplicas = s.recheckReplicas || s.replicas != nil && s.replicas.changedBoot.Load()
+	// A peer restart invalidates proofs about that peer only. It cannot
+	// invalidate our own clean epoch. Restored follower buckets separately
+	// revalidate their owner in admitRestartedCopy.
+	proof.Cut.RecheckReplicas = s.recheckReplicas
 	managed := make(map[*volume.Volume]uint64, len(s.volumes))
 	for _, m := range s.volumes {
 		identity := m.store.Identity()
