@@ -650,6 +650,8 @@ func (s *Server) publishReplicaLocal(m client.Message, header replicaHeader, act
 				return nil, fail(503, "replica base changed")
 			}
 			_, err = h.PrepareReplicaRange(header.Request, header.OwnerOperation, header.Length, payload, localOptions, header.Binding)
+		} else if header.Inline && header.Opcode == 1 && header.Offset == 0 && header.Request.Result.Offset == 0 && header.Length == header.Request.Result.Info.Length {
+			_, err = h.PrepareReplicaReplacement(header.Request, payload, localOptions, header.Binding)
 		} else if header.OwnerOperation != 0 {
 			_, err = h.PrepareReplicaPut(header.Request, header.OwnerOperation, u.spool.snapshot.reservation.Source(), localOptions, header.Binding)
 		} else if header.Opcode == 7 {
@@ -690,11 +692,8 @@ func (s *Server) publishReplicaLocal(m client.Message, header replicaHeader, act
 			}
 			return s.replicaMark(header.Request.Key.Bucket, v, h, localOptions.Accepted)
 		}
-		if err = h.DecideReplicaWithOptions(header.Request.ID, header.Binding, localOptions); err != nil {
-			return nil, err
-		}
 		s.noteBucketUsagePublication(header.Request.Key.Bucket)
-		result, err := h.PublishReplicaWithOptions(header.Request.ID, header.Binding, localOptions)
+		result, err := h.ApplyReplicaCommit(header.Request.ID, header.Binding, localOptions)
 		if err == nil && s.objectSubscriptions.watched(header.Request.Key) {
 			if !record.IsSnapshot() {
 				s.objectSubscriptions.publish(header.Request.Key, result.Info, h, v)

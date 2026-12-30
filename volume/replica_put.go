@@ -39,6 +39,18 @@ func (h *Handle) PrepareReplicaPut(record RequestRecord, operation uint8, source
 	return record.Result, err
 }
 
+// PrepareReplicaReplacement accepts one complete PUT from the authenticated
+// owner. Reuse its request fingerprint as for a resolved range. The follower
+// still checks preconditions, admission, binding and the resulting metadata.
+func (h *Handle) PrepareReplicaReplacement(record RequestRecord, src io.Reader, opts Options, binding ReplicaBinding) (Result, error) {
+	if record.ID == (ID{}) || record.Result.Info.Deleted || record.Result.Offset != 0 {
+		return Result{}, ErrRange
+	}
+	opts.RequestID = record.ID
+	opts.replicaPut = &replicaPut{record, opPut}
+	return h.PrepareMutation(opPut, record.Key, 0, record.Result.Info.Length, src, nil, opts, binding)
+}
+
 // PrepareReplicaRange applies the owner's bytes at the owner's offset.
 // Keep the original operation and receipt for replay and recovery, without
 // executing an append or comparing the client's predicate on the follower.

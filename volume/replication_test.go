@@ -391,7 +391,7 @@ func checkReplicaCopyOnWrite(t *testing.T) {
 }
 
 func TestReplicaPowerCutAtEveryPrepareDecisionAndPublicationStep(t *testing.T) {
-	for phase := 0; phase < 3; phase++ {
+	for phase := 0; phase < 4; phase++ {
 		for _, through := range []bool{false, true} {
 			base := newCrash(1 << 20)
 			v, err := Format(base, FormatOptions{Class: SSD})
@@ -411,7 +411,7 @@ func TestReplicaPowerCutAtEveryPrepareDecisionAndPublicationStep(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if phase > 1 {
+			if phase == 2 {
 				h, _ := v.Open(true)
 				err = h.DecideReplica(id, binding)
 				h.Close()
@@ -437,6 +437,8 @@ func TestReplicaPowerCutAtEveryPrepareDecisionAndPublicationStep(t *testing.T) {
 					err = h.DecideReplica(id, binding)
 				case 2:
 					_, err = h.PublishReplica(id, binding)
+				case 3: // follower receives the owner's decision while still prepared
+					_, err = h.ApplyReplicaCommit(id, binding, Options{})
 				}
 				h.Close()
 				if err != nil && !errors.Is(err, ErrRecovery) {

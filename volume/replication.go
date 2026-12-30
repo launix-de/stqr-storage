@@ -377,19 +377,27 @@ func (h *Handle) PublishReplica(id ID, binding ReplicaBinding) (Result, error) {
 
 // PublishReplicaWithOptions supplies transient admission identity at actual commit.
 func (h *Handle) PublishReplicaWithOptions(id ID, binding ReplicaBinding, opts Options) (Result, error) {
-	return h.publishReplica(id, binding, opts, false)
+	return h.publishReplica(id, binding, opts, false, ReplicaDecided)
 }
 
 // PublishPrimaryReplica schedules receipt cleanup in the publication transaction.
 func (h *Handle) PublishPrimaryReplica(id ID, binding ReplicaBinding, opts Options) (Result, error) {
-	return h.publishReplica(id, binding, opts, true)
+	return h.publishReplica(id, binding, opts, true, ReplicaDecided)
 }
-func (h *Handle) publishReplica(id ID, binding ReplicaBinding, opts Options, primary bool) (Result, error) {
+
+// ApplyReplicaCommit consumes an authenticated decision from the owner.
+// A follower never issues decisions. Publish both the data and the receipt in
+// one step. If publication fails the old prepare can receive the same decision.
+func (h *Handle) ApplyReplicaCommit(id ID, binding ReplicaBinding, opts Options) (Result, error) {
+	return h.publishReplica(id, binding, opts, false, ReplicaPrepared)
+}
+
+func (h *Handle) publishReplica(id ID, binding ReplicaBinding, opts Options, primary bool, minimum ReplicaState) (Result, error) {
 	// Keep PREPARE isolated. Only after DECIDE may we turn its immutable
 	// bytes into redo images at the visible object's existing addresses.
 	var patch *preparedPatch
 	before := func(r ReplicaRecord, g *stripelock.Guard) error {
-		if r.State != ReplicaDecided || r.Binding != binding || r.whole || (r.operation != opPutRange && r.operation != opCAS) {
+		if r.State < minimum || r.State > ReplicaDecided || r.Binding != binding || r.whole || (r.operation != opPutRange && r.operation != opCAS) {
 			return nil
 		}
 		v, err := h.operationVolume(true)
@@ -412,7 +420,7 @@ func (h *Handle) publishReplica(id ID, binding ReplicaBinding, opts Options, pri
 		return err
 	}
 	return withReplicaPreparation(h, id, opts.Accepted, before, func() { patch.close(); patch = nil }, func(v *Volume, r ReplicaRecord) (Result, error) {
-		if r.Binding != binding || r.State < ReplicaDecided || r.State == ReplicaAborted {
+		if r.Binding != binding || r.State < minimum || r.State == ReplicaAborted {
 			return Result{}, ErrPrecondition
 		}
 		if r.State == ReplicaPublished {
