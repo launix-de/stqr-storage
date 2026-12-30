@@ -62,6 +62,14 @@ fn main() -> Result<()> {
     c.cas(id, Scope::Range(2), &[0], b"y", pre)?;
     assert_eq!(c.get(id)?.data, b"\0\0y");
     c.delete(id, pre)?;
+    if !c.encrypted() {
+        for size in [(1 << 20) - 1, 1 << 20, (1 << 20) + 1] {
+            let payload = vec![size as u8; size];
+            c.put(id, &payload, pre)?;
+            assert_eq!(c.get(id)?.data, payload);
+        }
+        c.delete(id, pre)?;
+    }
     c.put(id, b"", absent)?;
     assert_eq!(c.get(id)?.data, b"");
     assert!(matches!(c.put(id, b"bad", absent), Err(Error::Status(412))));

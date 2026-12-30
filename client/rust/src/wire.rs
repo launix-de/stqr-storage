@@ -1,27 +1,37 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::*;
 use std::net::TcpStream;
+use tungstenite::Bytes;
 use tungstenite::{client::IntoClientRequest, stream::MaybeTlsStream, Message, WebSocket};
 use url::Url;
 
-pub(crate) const CHUNK: usize = 1 << 20;
+const CHUNK: usize = 1 << 20;
+
+// A full chunk can go straight through the server's streaming write path.
+pub(crate) fn stream_upload(len: usize) -> bool {
+    len >= CHUNK
+}
+
 const CAPS: u64 = (1 << 13) | (1 << 21) | (1 << 27);
 pub trait Encode {
     fn u64(&mut self, n: u64);
+    fn length(&mut self, n: usize);
     fn blob(&mut self, b: &[u8]);
 }
 impl Encode for Vec<u8> {
     fn u64(&mut self, n: u64) {
         self.extend(n.to_le_bytes());
     }
-    fn blob(&mut self, b: &[u8]) {
-        let mut n = b.len();
+    fn length(&mut self, mut n: usize) {
         while n >= 128 {
             self.push(n as u8 | 128);
             n >>= 7
         }
         self.push(n as u8);
-        self.extend(b);
+    }
+    fn blob(&mut self, b: &[u8]) {
+        self.length(b.len());
+        self.extend_from_slice(b);
     }
 }
 
@@ -114,7 +124,7 @@ impl<'a> Read<'a> {
 pub struct Reply {
     pub status: u64,
     pub patch: Vec<u8>,
-    pub body: Vec<u8>,
+    pub body: Bytes,
     pub stream: Vec<u8>,
 }
 impl Reply {
@@ -164,7 +174,7 @@ pub fn challenge(u: &Url, user: &str, timeout: Duration) -> Result<Challenge> {
         .into();
     Ok(agent.get(q.as_str()).call()?.body_mut().read_json()?)
 }
-type Frame = (u8, u16, Id16, Vec<u8>);
+type Frame = (u8, u16, Id16, Bytes);
 pub struct Session {
     socket: WebSocket<MaybeTlsStream<TcpStream>>,
     pub node: Id16,
@@ -209,14 +219,17 @@ impl Session {
             }
             _ => Error::Offline,
         })?;
-        let bucket = hex::decode(
-            resp.headers()
-                .get("x-stqr-bucket")
-                .ok_or(Error::Protocol)?
-                .as_bytes(),
-        )?
-        .try_into()
-        .map_err(|_| Error::Protocol)?;
+        // A gateway relays frames without returning the upstream upgrade
+        // headers. Only a pinned ID can be used there. BUCKET_INFO below
+        // verifies that exact ID on the authenticated owner connection.
+        let bucket_hex = match resp.headers().get("x-stqr-bucket") {
+            Some(header) => header.as_bytes(),
+            None if url.path() == "/api/bucket-tunnel" => selector.as_bytes(),
+            None => return Err(Error::Protocol),
+        };
+        let bucket = hex::decode(bucket_hex)?
+            .try_into()
+            .map_err(|_| Error::Protocol)?;
         let mut s = Self {
             socket,
             node: [0; 16],
@@ -255,14 +268,27 @@ impl Session {
         Ok((s, encrypted.then(|| (packed.into(), public.into()))))
     }
     pub fn send(&mut self, kind: u8, op: u16, id: Id16, b: &[u8]) -> Result<()> {
-        if b.len() > (16 << 20) - 20 {
+        self.send_parts(kind, op, id, b, &[])
+    }
+    // Keep borrowed payloads separate until framing. Retries reuse caller bytes.
+    fn send_parts(
+        &mut self,
+        kind: u8,
+        op: u16,
+        id: Id16,
+        header: &[u8],
+        payload: &[u8],
+    ) -> Result<()> {
+        let n = header.len().saturating_add(payload.len());
+        if n > (16 << 20) - 20 {
             return Err(Error::WireLimit);
         }
-        let mut msg = Vec::with_capacity(20 + b.len());
+        let mut msg = Vec::with_capacity(20 + n);
         msg.extend([1, kind]);
         msg.extend(op.to_le_bytes());
         msg.extend(id);
-        msg.extend(b);
+        msg.extend_from_slice(header);
+        msg.extend_from_slice(payload);
         self.socket.send(Message::Binary(msg.into()))?;
         Ok(())
     }
@@ -303,16 +329,21 @@ impl Session {
             }
             return Ok(None);
         }
-        Ok(Some((kind, op, id, d.0.to_vec())))
+        Ok(Some((kind, op, id, b.slice(20..))))
     }
     pub fn call(&mut self, op: u16, id: Id16, body: &[u8], upload: &[u8]) -> Result<Reply> {
-        self.send(1, op, id, body)?;
-        for (i, p) in upload.chunks(CHUNK).enumerate() {
+        let (inline, streamed) = if !stream_upload(upload.len()) {
+            (upload, &[][..])
+        } else {
+            (&[][..], upload)
+        };
+        self.send_parts(1, op, id, body, inline)?;
+        for (i, p) in streamed.chunks(CHUNK).enumerate() {
             let mut b = id.to_vec();
             b.u64(upload.len() as u64);
             b.u64((i * CHUNK) as u64);
-            b.blob(p);
-            self.send(4, op, random()?, &b)?;
+            b.length(p.len());
+            self.send_parts(4, op, random()?, &b, p)?;
         }
         let mut stream = vec![];
         let mut total = None;
@@ -375,7 +406,7 @@ impl Session {
             return Ok(Reply {
                 status,
                 patch,
-                body: d.0.to_vec(),
+                body: raw.slice(raw.len() - d.0.len()..),
                 stream,
             });
         }

@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::*;
 use crypto::{decrypt, encrypt, plain_len, wire_len, BLOCK, FRAME};
-use wire::CHUNK;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Precondition<'a> {
@@ -175,11 +174,11 @@ impl Client {
             args.u64(offset)
         }
         pre.encode(&mut args);
-        let stream = data.len() > CHUNK;
+        let stream = wire::stream_upload(data.len());
         args.push(if stream { 2 } else { 0 });
         args.u64(data.len() as u64);
-        args.blob(if stream { &[] } else { data });
-        let r = self.request(id, op, &args, if stream { data } else { &[] })?;
+        args.length(if stream { 0 } else { data.len() });
+        let r = self.request(id, op, &args, data)?;
         let mut d = Read(&r.body);
         let info = d.info()?;
         if op == 0x103 && (d.u64()?, d.u64()?, d.u64()?) != (offset, data.len() as u64, info.length)

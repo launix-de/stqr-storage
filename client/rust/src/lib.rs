@@ -245,7 +245,7 @@ impl Client {
         Ok(r)
     }
     pub fn ping(&self, nonce: u64) -> Result<()> {
-        if self.control(2, &nonce.to_le_bytes())?.body != nonce.to_le_bytes() {
+        if self.control(2, &nonce.to_le_bytes())?.body.as_ref() != nonce.to_le_bytes() {
             return Err(Error::Protocol);
         }
         Ok(())
@@ -297,7 +297,19 @@ impl Client {
         if generations {
             body.push(1)
         }
-        let r = self.control(0x117, &body)?;
+        // Concurrent COW cleanup can invalidate a page during collection.
+        // Retry only this read, with the original cursor and generation flag.
+        let started = Instant::now();
+        let mut delay = Duration::from_millis(10);
+        let r = loop {
+            match self.control(0x117, &body) {
+                Err(Error::Status(503)) if started.elapsed() + delay < self.timeout => {
+                    std::thread::sleep(delay);
+                    delay = (delay * 2).min(Duration::from_secs(1));
+                }
+                result => break result?,
+            }
+        };
         let mut d = r.ok()?;
         let count = d.u32()?;
         if count > limit {
