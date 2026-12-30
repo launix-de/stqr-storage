@@ -257,3 +257,18 @@ export class SHA256 {
 export function sha256(value) {
   return new SHA256().update(value).digest();
 }
+
+export class UnknownOutcomeError extends Error {
+  constructor(requestId, cause) {
+    super(`Outcome unknown; retry with requestId ${requestId}`, { cause });
+    this.name = "UnknownOutcomeError";
+    this.requestId = requestId;
+  }
+}
+export function range(v) {
+  if (typeof v === "number" && !Number.isSafeInteger(v))
+    throw RangeError("Unsafe integer");
+  v = BigInt(v);
+  if (v < 0n || v > 0xffffffffffffffffn) throw RangeError("u64 overflow");
+  return v;
+}

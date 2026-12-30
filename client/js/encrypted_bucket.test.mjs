@@ -47,6 +47,8 @@ test('JavaScript opens the Go AES-GCM frame vector', async () => {
   const frame='000102030405060708090a0b105262e11aa3c587a633f29b07c52b289a81c2';
   const wire=Uint8Array.from(frame.match(/../g),part=>parseInt(part,16));
   assert.equal(new TextDecoder().decode(await codec.decryptBlock(id,0n,wire)),'abc');
+  await assert.rejects(codec.decryptBlock(id,1n,wire));
+  await assert.rejects(codec.decryptBlock('ff'.repeat(32),0n,wire));
 });
 
 test('encrypted credentials and object frames work without crypto.subtle', async () => {
@@ -380,4 +382,75 @@ test('whole encrypted GET keeps one snapshot across a concurrent range PUT',asyn
   };
   assert.deepEqual((await client.get(id)).data,old);
   assert.deepEqual((await client.get(id)).data,next);
+});
+
+test('encrypted subscriptions window plaintext snapshots and replacements, then invalidate once',async()=>{
+ const raw=new RawBucket(),codec=new EncryptedBucketCodec(key),client=new EncryptedClient(raw,codec);
+ const encode=s=>new TextEncoder().encode(s);
+ const frame=s=>codec.encryptObject(id,encode(s));
+ const initial=await frame('ABCDE');
+ for(const method of ['subscribe','invalidate']){
+  raw[method]=async(wire,options)=>{
+   assert.equal(wire,await codec.objectID(id));
+   assert.deepEqual([options.ranged,options.offset,options.length],[false,0n,0n]);
+   return {
+    id:'a'.repeat(32),cursor:1n,
+    snapshot(){return {cursor:this.cursor,data:initial,info:raw.info(initial)}},
+    async next(){return {done:false,value:{cursor:++this.cursor,change:method==='invalidate'?6:0,
+     parts:1,data:await frame(this.cursor===2n?'WXYZ':'A')}}},
+    async close(){}
+   };
+  };
+  for(const [offset,length,expected] of [[1n,2n,'BC'],[1n,0n,''],[8n,2n,'']]){
+   const sub=await client[method](id,{ranged:true,offset,length});
+   assert.deepEqual(sub.snapshot().data,encode(expected));
+   assert.equal(sub.snapshot().info.length,5n);
+   const {value}=await sub.next();
+   if(method==='invalidate'){
+    assert.equal(value.data.length,0);assert.equal(value.change,6);assert.ok((await sub.next()).done);
+    continue;
+   }
+   assert.deepEqual(value.data,encode(expected?'XY':''));
+   assert.equal(value.newLength,4n);assert.equal(value.offset,offset);
+   value.data.fill(0);
+   assert.deepEqual(sub.snapshot().data,encode(expected?'XY':''));
+   const truncated=(await sub.next()).value;
+   assert.equal(truncated.newLength,1n);assert.equal(truncated.data.length,0);
+   await sub.close();
+  }
+  await assert.rejects(client[method](id,{ranged:true,offset:1n,length:2n**64n-1n}),RangeError);
+ }
+});
+
+test('encrypted append handles empty values and keeps bounded, payload-free receipts',async()=>{
+ const raw=new RawBucket(),client=new EncryptedClient(raw,new EncryptedBucketCodec(key));
+ const empty=new Uint8Array(),data=Uint8Array.of(1,2),o={requestId:'ab'.repeat(16)};
+ assert.equal((await client.append(id,empty)).startOffset,0n);
+ assert.equal((await client.get(id)).data.length,0);
+ const [first,again]=await Promise.all([client.append(id,data,o),client.append(id,data,o)]);
+ assert.deepEqual(first,again);assert.equal(first.startOffset,0n);
+ assert.equal((await client.append(id,empty)).startOffset,2n);
+ await client.append(id,data);
+ assert.deepEqual(await client.append(id,data,o),first);
+ assert.equal(client.appendAttempts.size,1);
+ assert.deepEqual(Object.keys(client.appendAttempts.get(o.requestId)).sort(),['fingerprint','result']);
+ await assert.rejects(client.append(id,empty,o),/different arguments/);
+ await assert.rejects(client.append(id,data,{...o,expectedLength:1n}),/different arguments/);
+ for(let i=1;i<4096;i++)client.appendAttempts.set(String(i),{});
+ await assert.rejects(client.append(id,data,{requestId:'cd'.repeat(16)}),{name:'UnknownOutcomeError'});
+ await client.append(id,data);
+ assert.deepEqual((await client.get(id)).data,Uint8Array.of(1,2,1,2,1,2));
+ assert.deepEqual(await client.append(id,data,o),first);
+});
+
+test('lost encrypted append confirmation never replays against a fresh tail',async()=>{
+ const raw=new RawBucket(),client=new EncryptedClient(raw,new EncryptedBucketCodec(key));
+ const data=Uint8Array.of(7),o={requestId:'bc'.repeat(16)};
+ await client.put(id,data);
+ const put=raw.putRange.bind(raw);
+ let calls=0;
+ raw.putRange=async(...args)=>{calls++;await put(...args);throw Error('connection lost')};
+ for(let i=0;i<2;i++)await assert.rejects(client.append(id,data,o),{name:'UnknownOutcomeError',requestId:o.requestId});
+ assert.equal(calls,1);
+ assert.deepEqual((await client.get(id)).data,Uint8Array.of(7,7));
 });

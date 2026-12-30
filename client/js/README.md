@@ -122,8 +122,21 @@ release. Graph interpretation remains caller code.
 Requests default to a 30-second deadline (`requestTimeout`). Automatic transport
 and 503 retries preserve logical request identities. `StatusError` retains native
 status, headers and request ID. `UnknownOutcomeError` carries the request ID when
-cancellation/network loss cannot prove a mutation absent; retry identical input
-with that ID rather than inventing a new append. Negotiated object leases (capability
+cancellation or network loss leaves a mutation uncertain. For native APPEND,
+retry identical input with the same ID.
+
+Encrypted APPEND uses a conditional ciphertext write. It requires read and
+write access because extending a partial frame replaces its authenticated tail.
+The server has no native APPEND receipt for that write. **Reconcile an unknown
+outcome with application state before issuing another append**, including after
+restarting the client. A fresh client cannot recognize IDs from a previous one.
+Within one encrypted client, recognized retries with explicit IDs return their
+original offset. It tracks up to 4096 caller IDs and unresolved outcomes without
+retaining payloads. At capacity, unrecognized explicit IDs fail closed with
+`UnknownOutcomeError`. Appends without a caller ID continue and discard
+successful results.
+
+Negotiated object leases (capability
 bit 24) resume their existing authenticated token after socket/server loss; they
 never acquire a new grant on reconnect. Acquire/release use a dedicated coordinator
 and drain the client's own auxiliary connections; unrelated clients still block
