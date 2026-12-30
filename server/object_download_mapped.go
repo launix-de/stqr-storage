@@ -150,6 +150,28 @@ func (ws *wsSession) directObjectDownload(ctx context.Context, m client.Message,
 		if captured != nil {
 			return nil
 		}
+		if ws.udp.Ready() && view.Length >= 64<<10 {
+			parts := [][]byte{header}
+			for _, segment := range view.Segments {
+				if !segment.Borrowed || len(segment.Data) == 0 {
+					parts = nil
+					break
+				}
+				parts = append(parts, segment.Data)
+			}
+			if parts != nil {
+				err := ws.udp.Send(ctx, m.ID, parts)
+				if err != nil {
+					ws.close()
+					result = borrowedWriteResult{sent: true, err: err}
+					return err
+				}
+				result = borrowedWriteResult{sent: true, transferred: view.Length}
+				ws.server.netOut.Add(uint64(len(header)) + view.Length)
+				ws.server.udpGetBytes.Add(view.Length)
+				return nil
+			}
+		}
 		result = ws.writeReadyView(ctx, header, view)
 		return result.err
 	})

@@ -13,7 +13,7 @@ struct sq_receive {
     stqr_u8 header[10], control[125];
     size_t have, need, remaining, control_have;
     unsigned opcode, fin, fragmented, controls;
-    int body, started;
+    int body, started, datagrams;
     stqr_u64 progressed;
 };
 struct sq_prefix { struct sq_prefix *next; stqr_commit_mark mark; };
@@ -591,6 +591,8 @@ static int handshake(stqr_client *c) {
     char *request = NULL, *headers = NULL, *line, *next;
     stqr_u8 random[16], digest[20];
     size_t n = 0, capacity;
+    const char *udp = NULL;
+    int want_udp = sq_udp_enabled();
     int err, accept = 0, protocol = 0, upgrade = 0, connection = 0, bucket_header=0;
     if ((err = challenge_proof(c, proof, sizeof(proof)))) return err;
     if ((err = sq_random(random, 16))) return err;
@@ -603,8 +605,8 @@ static int handshake(stqr_client *c) {
     request = sq_alloc(capacity); headers = sq_alloc(16385);
     if (!request || !headers) { err = -ENOMEM; goto out; }
     n = (size_t)snprintf(request, capacity,
-        "GET /api/ws HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Protocol: stqr.v3\r\nAuthorization: STQR %s\r\nX-STQR-Bucket: %s\r\nX-STQR-Format: %s\r\n\r\n",
-        c->authority, key, proof, bucket, c->format);
+        "GET /api/ws HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Protocol: stqr.v3\r\nAuthorization: STQR %s\r\nX-STQR-Bucket: %s\r\nX-STQR-Format: %s\r\n%s\r\n",
+        c->authority, key, proof, bucket, c->format, want_udp ? "Stqr-Udp-Get: zc1\r\n" : "");
     memset(proof, 0, sizeof(proof));
     if (n >= capacity) { err = -E2BIG; goto out; }
     if ((err = sq_send(c->socket, request, n))) {
@@ -633,6 +635,7 @@ static int handshake(stqr_client *c) {
             if(bucket_header++ || unhex(value,&resolved,16) || zero(resolved.bytes,16) || (!zero(c->bucket.bytes,16) && memcmp(c->bucket.bytes,resolved.bytes,16))) {err=-EPROTO;goto out;}
             c->bucket=resolved;
         }
+        if (want_udp && samecase(line,"Stqr-Udp-Get")) udp=value;
         if (samecase(line, "Sec-WebSocket-Accept")) { if (accept || strcmp(value, expected)) { err = -EPROTO; goto out; } accept = 1; }
         if (samecase(line, "Sec-WebSocket-Protocol")) { if (protocol || strcmp(value, "stqr.v3")) { err = -EPROTO; goto out; } protocol = 1; }
         if (samecase(line, "Upgrade")) upgrade = samecase(value, "websocket");
@@ -642,6 +645,17 @@ static int handshake(stqr_client *c) {
     }
     err = accept && protocol && upgrade && connection && !zero(c->bucket.bytes,16) ? 0 : -EPROTO;
     if (!err) {
+        receive_state(c)->datagrams=0;
+        if (udp && !strncmp(udp,"zc1:",4)) {
+            unsigned port=0;
+            stqr_u8 secret[32];
+            udp+=4;
+            while (*udp>='0' && *udp<='9' && port<65536)
+                port=port*10+(*udp++-'0');
+            if (port && port<65536 && *udp==':' && !unhex(udp+1,secret,sizeof(secret)))
+                receive_state(c)->datagrams=!sq_udp_start(c->socket,port,secret);
+            memset(secret,0,sizeof(secret));
+        }
         /* Every handshake has a fresh lifetime, including endpoint-slot reuse.
          * Nonce + monotonic per-client counter avoids socket-address ABA. A
          * saturated counter disables optimistic scope, never aliases a past one. */
@@ -713,6 +727,12 @@ static int frame_recv(stqr_client *c, struct buf *m, int polling) {
     struct sq_receive *r=receive_state(c); int progress=0,err;
     for (;;) {
         void *target;size_t wanted;
+        if (r->datagrams) {
+            err=sq_udp_next(c->socket,&m->p,&m->n);
+            if (err<0) return err;
+            if (err==1) {m->cap=m->n;return 0;}
+            if (err==2) progress=1;
+        }
         if(!r->need)r->need=2;
         if(!r->body) {target=r->header+r->have;wanted=r->need-r->have;}
         else if(r->opcode>=8) {target=r->control+r->control_have;wanted=r->remaining;}
@@ -775,7 +795,8 @@ static int frame_recv(stqr_client *c, struct buf *m, int polling) {
             if(!r->fragmented){r->started=0;async_arm_deadline(c);if(polling){r->controls=0;return 1;}}
         }else if(fin) {
             *m=r->message;memset(&r->message,0,sizeof(r->message));
-            receive_drop(r,c->socket);async_arm_deadline(c);return 0;
+            int udp=r->datagrams;
+            receive_drop(r,c->socket);r->datagrams=udp;async_arm_deadline(c);return 0;
         }else {
             r->fragmented=1;if(++r->controls>64)return -EPROTO;
         }

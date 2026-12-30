@@ -23,7 +23,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-struct stqr_socket { int fd; }; /* Same private POSIX port layout. */
+struct stqr_socket { int fd; struct sq_udp *udp; }; /* Same private POSIX port layout. */
 extern int sq_recv(struct stqr_socket *, void *, size_t);
 extern int sq_recv_some(struct stqr_socket *,void *,size_t);
 extern stqr_u64 sq_now_ms(void);

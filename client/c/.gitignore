@@ -4,3 +4,4 @@
 /tests/integration
 /tests/encrypted_crypto
 /tests/append_replay
+/tests/udp

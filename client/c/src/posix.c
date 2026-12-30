@@ -15,7 +15,60 @@
 #include <openssl/hmac.h>
 #include <openssl/rand.h>
 #include <openssl/crypto.h>
-struct stqr_socket { int fd; };
+struct stqr_socket { int fd; struct sq_udp *udp; };
+#include "udp.h"
+
+int sq_udp_enabled(void) {
+    const char *e=getenv("STQR_UDP_GET");
+    return e && !strcmp(e,"1");
+}
+static int udp_mac(struct sq_udp *u,const void *a,size_t n,const void *b,size_t len,stqr_u8 *digest) {
+    size_t size=32;
+    return EVP_MD_CTX_copy_ex(u->mac,u->initial)==1 &&
+        (!len || EVP_DigestSignUpdate(u->mac,"\1",1)==1) && EVP_DigestSignUpdate(u->mac,a,n)==1 && (!len || EVP_DigestSignUpdate(u->mac,b,len)==1) &&
+        EVP_DigestSignFinal(u->mac,digest,&size)==1 && size==32 ? 0 : -EIO;
+}
+static int udp_read(struct sq_udp *u,void *h,size_t n,void *p,size_t len,int peek) {
+    struct iovec vec[]={{h,n},{p,len}};
+    struct msghdr m={.msg_iov=vec,.msg_iovlen=len?2:1};
+    ssize_t got=recvmsg(u->fd,&m,MSG_DONTWAIT|MSG_TRUNC|(peek?MSG_PEEK:0));
+    return got<0?-errno:(int)got;
+}
+static int udp_write(struct sq_udp *u,void *p,size_t n) {
+    return send(u->fd,p,n,MSG_DONTWAIT)==(ssize_t)n ? 0 : -EIO;
+}
+static void udp_close(struct sq_udp *u) {
+    if (!u) return;
+    if (u->fd>=0) close(u->fd);
+    EVP_MD_CTX_free(u->mac);
+    EVP_MD_CTX_free(u->initial);
+    udp_free(u);
+}
+int sq_udp_start(struct stqr_socket *s,unsigned port,const stqr_u8 key[32]) {
+    struct sockaddr_in addr;
+    socklen_t len=sizeof(addr);
+    struct sq_udp *u;
+    int size=4<<20;
+    if (s->udp || getpeername(s->fd,(struct sockaddr *)&addr,&len) || addr.sin_family!=AF_INET) return -EINVAL;
+    u=sq_alloc(sizeof(*u));
+    if (!u) return -ENOMEM;
+    addr.sin_port=htons(port);
+    u->fd=socket(AF_INET,SOCK_DGRAM|SOCK_CLOEXEC,0);
+    u->mac=EVP_MD_CTX_new();
+    u->initial=EVP_MD_CTX_new();
+    EVP_PKEY *pkey=EVP_PKEY_new_raw_private_key(EVP_PKEY_HMAC,NULL,key,32);
+    int initialized=u->initial && pkey && EVP_DigestSignInit(u->initial,NULL,EVP_sha256(),NULL,pkey)==1;
+    EVP_PKEY_free(pkey);
+    if (!u->mac || !initialized || u->fd<0 || connect(u->fd,(struct sockaddr *)&addr,len)) goto fail;
+    setsockopt(u->fd,SOL_SOCKET,SO_RCVBUF,&size,sizeof(size));
+    if (udp_hello(u)) goto fail;
+    s->udp=u;
+    return 0;
+fail:
+    udp_close(u);
+    return -EIO;
+}
+
 void *sq_alloc(size_t n) { return calloc(1, n ? n : 1); }
 void sq_free(void *p) { free(p); }
 void sq_secret_free(void *p, size_t n) { if (p) { OPENSSL_cleanse(p, n); free(p); } }
@@ -281,13 +334,13 @@ int sq_recv_some(struct stqr_socket *s, void *p, size_t n) {
 /* Userspace's caller-owned event loop checks inactivity when it polls. */
 void sq_receive_deadline(struct stqr_socket *s,unsigned ms){(void)s;(void)ms;}
 
-void sq_disconnect(struct stqr_socket *s) { if (s) { close(s->fd); free(s); } }
+void sq_disconnect(struct stqr_socket *s) { if (s) { udp_close(s->udp);close(s->fd); free(s); } }
 
 int sq_wait(struct stqr_socket *s, unsigned ms) {
-    struct pollfd p = {.fd = s->fd, .events = POLLIN};
+    struct pollfd p[] = {{.fd = s->fd, .events = POLLIN},{.fd=s->udp?s->udp->fd:-1,.events=POLLIN}};
     int n;
     if (ms > 3600000) return -EINVAL;
-    do { n = poll(&p, 1, (int)ms); } while (n < 0 && errno == EINTR);
+    do { n = poll(p, s->udp?2:1, (int)ms); } while (n < 0 && errno == EINTR);
     return n < 0 ? -errno : n ? 1 : 0;
 }
 

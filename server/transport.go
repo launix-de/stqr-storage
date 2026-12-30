@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"net"
 	"net/http"
+	"os"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -16,6 +18,7 @@ import (
 	"github.com/launix-de/stqr-storage/internal/memorybudget"
 	"github.com/launix-de/stqr-storage/internal/stripelock"
 	"github.com/launix-de/stqr-storage/internal/tcpbuffer"
+	"github.com/launix-de/stqr-storage/internal/udpwire"
 	"github.com/launix-de/stqr-storage/volume"
 )
 
@@ -51,6 +54,7 @@ type queuedRequest struct {
 }
 
 type wsSession struct {
+	udp                    *udpwire.Sender
 	socketID               client.ID
 	memory                 transportMemoryState
 	loops                  sync.WaitGroup
@@ -115,6 +119,9 @@ func (ws *wsSession) close() {
 			ws.authorization.invalid.Store(true)
 		}
 		close(ws.done)
+		if ws.udp != nil {
+			ws.udp.Close()
+		}
 		ws.subscriptionResync.clear()
 		if ws.cancel != nil {
 			ws.cancel()
@@ -222,6 +229,19 @@ func (s *Server) serveWebSocket(w http.ResponseWriter, r *http.Request, p princi
 		return
 	}
 	defer baseline.Release()
+	// A native client may opt in to an authenticated UDP return path.
+	// Never redirect TLS, browser, peer or administrative traffic.
+	if authorization.bucket != nil && !p.Cookie && !p.isPeer() && r.TLS == nil && r.Header.Get("Origin") == "" && r.Header.Get(udpwire.Header) == udpwire.Version && os.Getenv("STQR_UDP_GET") == "1" {
+		local, _ := r.Context().Value(http.LocalAddrContextKey).(*net.TCPAddr)
+		remote, _, _ := net.SplitHostPort(r.RemoteAddr)
+		if local != nil {
+			if sender, offer, err := udpwire.Open(local.IP, net.ParseIP(remote)); err == nil {
+				ws.udp = sender
+				defer sender.Close()
+				responseHeaders.Set(udpwire.Header, offer)
+			}
+		}
+	}
 	conn, e := up.Upgrade(w, r, responseHeaders)
 	if e != nil {
 		return
@@ -312,6 +332,9 @@ func (s *Server) serveWebSocket(w http.ResponseWriter, r *http.Request, p princi
 			return
 		}
 		m, memory, e := ws.readMemoryMessage(reader)
+		if ws.udp != nil {
+			ws.udp.Pulse()
+		}
 		var inputSize int
 		if e == nil {
 			inputSize = len(m.Body) + len(memory.casReplacement)

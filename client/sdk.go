@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -20,6 +21,7 @@ import (
 
 	"github.com/gorilla/websocket"
 	"github.com/launix-de/stqr-storage/internal/tcpbuffer"
+	"github.com/launix-de/stqr-storage/internal/udpwire"
 	"github.com/launix-de/stqr-storage/internal/wsframe"
 )
 
@@ -179,6 +181,9 @@ func (c *Client) connectEndpointOnce(ctx context.Context, endpoint string) (*obj
 		headers.Set(BucketHeader, c.bucket.String())
 	}
 	headers.Set(FormatHeader, c.format)
+	if os.Getenv("STQR_UDP_GET") == "1" && strings.HasPrefix(endpoint, "ws://") {
+		headers.Set(udpwire.Header, udpwire.Version)
+	}
 	var authHeaders http.Header
 	var err error
 	if c.authorization != nil {
@@ -261,6 +266,13 @@ func (c *Client) connectEndpointOnce(ctx context.Context, endpoint string) (*obj
 		return nil, ErrProtocol
 	}
 	t := newObjectTransport(conn, c, func(m Message) error { return c.learnGoAway(endpoint, m) })
+	if offer := response.Header.Get(udpwire.Header); offer != "" && headers.Get(udpwire.Header) == udpwire.Version {
+		if tcp, ok := conn.RemoteAddr().(*net.TCPAddr); ok {
+			if rx, err := udpwire.Join(tcp.IP, offer); err == nil {
+				t.startUDP(rx)
+			}
+		}
+	}
 	hello := Encoder{}
 	hello.U16(WireVersion)
 	hello.U16(WireVersion)
