@@ -20,6 +20,11 @@ does not erase copies of data that the user previously downloaded. The last
 grant cannot be removed while the bucket exists.
 
 An explicit empty packed key grants a ciphertext-only view for raw clients.
+In the dashboard, select **Nur Chiffretext (Backup)** before assigning permissions.
+To upgrade an existing raw grant, choose **Entschlüsselung freigeben**. The
+browser uses an existing decrypting grant to wrap the same bucket key for the
+recipient, preserving their permissions. If no such grant remains, restore an
+original key envelope first.
 Omitting the field when editing permissions preserves the existing envelope.
 Password rotation skips empty envelopes. Keep recovery grants independently
 of the backup account. See [pull backups](../tools/stqr-backup/README.md).
