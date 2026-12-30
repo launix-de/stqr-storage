@@ -398,3 +398,77 @@ func TestNativeAbortedClaimReturnsToWindow(t *testing.T) {
 		}
 	}
 }
+
+// An old directory need not shrink before its leaves support native spans.
+// Recovery at each intermediate boundary must find a single owner per byte.
+func TestNativeUpgradeFragmentedDirectory(t *testing.T) {
+	d := newCrash(12 << 20)
+	v, err := Format(d, FormatOptions{Class: SSD})
+	if err != nil {
+		t.Fatal(err)
+	}
+	initial := v.sb.FreeBytes
+	tx := v.transaction()
+	tx.sb.Format = 8
+	var live []allocation
+	for i := 0; i < 1200; i++ {
+		off, e := tx.alloc(PageSize, false)
+		if e != nil {
+			t.Fatal(e)
+		}
+		live = append(live, allocation{off, PageSize, false})
+	}
+	if err = commitListTest(tx); err != nil {
+		t.Fatal(err)
+	}
+	tx = v.transaction()
+	for i, x := range live {
+		if i%2 == 0 {
+			tx.release(x.off, x.n, false)
+		}
+	}
+	if err = commitListTest(tx); err != nil {
+		t.Fatal(err)
+	}
+	d = d.crash()
+	v = reopen(t, v, d)
+	root, err := v.node(v.sb.FreeRoot)
+	if err != nil || root.level != 1 || len(root.entries) < 3 {
+		t.Fatal("expected legacy directory", err)
+	}
+	check := func(off uint64, magic string) {
+		b, e := v.readPage(off)
+		if e != nil || string(b[:4]) != magic {
+			t.Fatalf("expected %s at %d, err=%v", magic, off, e)
+		}
+	}
+	first, last := root.entries[0].value, root.entries[len(root.entries)-1].value
+	check(first, "BPT2")
+	check(last, "BPT2")
+	tx = v.transaction()
+	off, err := tx.alloc(123, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = commitListTest(tx); err != nil {
+		t.Fatal(err)
+	}
+	d = d.crash()
+	v = reopen(t, v, d)
+	check(first, "FSL9")
+	check(last, "BPT2")
+	tx = v.transaction()
+	tx.release(off, 123, false)
+	for i, x := range live {
+		if i%2 == 1 {
+			tx.release(x.off, x.n, false)
+		}
+	}
+	if err = commitListTest(tx); err != nil {
+		t.Fatal(err)
+	}
+	v = reopen(t, v, d.crash())
+	if verifyList(t, v, nil) != 1 || v.sb.FreeBytes != initial {
+		t.Fatal("directory pages leaked")
+	}
+}

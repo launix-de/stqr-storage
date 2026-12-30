@@ -499,13 +499,14 @@ func (t *transaction) freeSpan(off, n uint64) error {
 		if mergeNext {
 			length += next.value
 		}
-		if e = t.set(&t.sb.FreeRoot, previous.key, length); e != nil {
-			return e
-		}
+		// Native leaves reject overlap even in a private redo image.
+		// Remove the right span before extending the left across it.
 		if mergeNext {
-			return t.remove(&t.sb.FreeRoot, next.key)
+			if e = t.remove(&t.sb.FreeRoot, next.key); e != nil {
+				return e
+			}
 		}
-		return nil
+		return t.set(&t.sb.FreeRoot, previous.key, length)
 	}
 	if mergeNext {
 		_, e = t.replaceKeyAt(t.sb.FreeRoot, next.key, spaceKey(off), n+next.value)

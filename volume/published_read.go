@@ -85,6 +85,7 @@ func (v *Volume) publishRead(p *publishedRead) {
 	p.view.cache = v.cache
 	p.view.nodes = v.nodes
 	p.view.immutableMetadata = true
+	p.view.checkedIndex = v.checkedIndex
 	p.view.canonicalMetadataGeneration = v.durableGeneration
 	p.view.memoryBudget.Store(v.memoryBudget.Load())
 	p.view.keyMembership.Store(v.keyMembership.Load())

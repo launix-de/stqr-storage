@@ -150,8 +150,14 @@ func (p rawTreePage) compactKey(i int) (k indexKey) {
 	return
 }
 
-func (p rawTreePage) validCompact() bool {
+func (p rawTreePage) compactBounds() bool {
 	if p.kind != treeObjects || p.prefix > objectWidth-2 || p.width > objectWidth || p.stride < 0 || p.level == 0 && p.width != objectWidth || p.count > compactFit(p.prefix, p.width) {
+		return false
+	}
+	return true
+}
+func (p rawTreePage) validCompact() bool {
+	if !p.compactBounds() {
 		return false
 	}
 	end := PageSize - 4
@@ -210,7 +216,10 @@ func (p rawTreePage) compactLower(k *indexKey, strict, simd bool) int {
 			}
 		}
 	}
-	if lo == p.count || p.head(lo) != q {
+	if lo >= p.count {
+		return p.count
+	}
+	if p.head(lo) != q {
 		return lo
 	}
 	// A compact separator is zero-extended, never a prefix wildcard.

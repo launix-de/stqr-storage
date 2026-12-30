@@ -194,6 +194,18 @@ func (t *transaction) putNode(off uint64, n treeNode) {
 		t.pages[off] = encodeCompact(n, t.sb.Identity.VolumeID, t.sb.Generation+1)
 		return
 	}
+	// An existing directory is already a sparse index of byte ranges.
+	// Upgrade just its edited leaves. Each child is a self-contained list
+	// until the last branch collapses and the root can grow by links.
+	if t.sb.Format >= 9 && n.kind == treeFree && n.level == 0 {
+		b := make([]byte, PageSize)
+		for i, x := range n.entries {
+			putSpan(b, i, allocation{off: keyOffset(x.key), n: x.value})
+		}
+		t.finishList(b, len(n.entries), n.nextFree)
+		t.pages[off] = b
+		return
+	}
 	t.pages[off] = encodeNode(n, t.sb.Identity.VolumeID, t.sb.Generation+1)
 }
 func childIndex(n treeNode, key indexKey) int {

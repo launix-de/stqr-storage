@@ -117,6 +117,41 @@ func (page rawTreePage) find(key indexKey) uint64 {
 }
 
 func (v *Volume) lookupView(key indexKey) (uint64, error) {
+	if v.immutableMetadata && v.checkedIndex != nil && v.checkedIndex.Load() && v.sb.Format >= compactFormat {
+		return v.lookupClean(key)
+	}
+	return v.lookupChecked(key)
+}
+
+// Clean mapped lookups skip whole-page validation. Keep bounds on all
+// slice and address calculations, even for malformed bytes on disk.
+func (v *Volume) lookupClean(key indexKey) (uint64, error) {
+	off := v.sb.ObjectRoot
+	for level := -1; ; {
+		data, err := v.readOnlyPage(off)
+		if err != nil {
+			return 0, err
+		}
+		if string(data[:4]) != "BPT3" {
+			return v.lookupChecked(key)
+		}
+		p := rawTreePage{data: data, kind: data[4], level: data[5], count: int(diskOrder.Uint16(data[6:])), prefix: int(data[32]), width: int(data[33])}
+		p.stride = p.width - p.prefix - 2
+		if !p.compactBounds() || int(p.level) > 32 || level >= 0 && int(p.level) != level {
+			return 0, ErrCorrupt
+		}
+		if p.level == 0 {
+			return p.find(key), nil
+		}
+		if p.count == 0 {
+			return 0, ErrCorrupt
+		}
+		off = p.value(max(0, p.lower(key, true)-1))
+		level = int(p.level) - 1
+	}
+}
+
+func (v *Volume) lookupChecked(key indexKey) (uint64, error) {
 	page, err := v.rawTreePage(v.sb.ObjectRoot)
 	if err != nil {
 		return 0, err

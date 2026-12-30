@@ -46,7 +46,8 @@ import (
 // Cluster placement, authentication, quotas across volumes, and UI are outside
 // this package. They may reserve physical capacity and manage the lifecycle.
 type Volume struct {
-	addresses atomic.Pointer[reservationWindow]
+	addresses    atomic.Pointer[reservationWindow]
+	checkedIndex *atomic.Bool
 	// HDD allocation hints under mu. They confer no ownership and are
 	// deliberately discarded on reopen. Every allocation checks the free tree.
 	payloadNext, payloadEnd     uint64
@@ -270,13 +271,15 @@ func Format(dev VolumeIO, o FormatOptions) (*Volume, error) {
 	if e = dev.Sync(); e != nil {
 		return nil, e
 	}
-	return newVolume(dev, s, OpenOptions{}), nil
+	v := newVolume(dev, s, OpenOptions{})
+	v.checkedIndex.Store(true)
+	return v, nil
 }
 func newVolume(dev VolumeIO, s Superblock, o OpenOptions) *Volume {
 	if _, ok := dev.(*meteredIO); !ok {
 		dev = &meteredIO{VolumeIO: dev}
 	}
-	v := &Volume{readPins: &readPins{}, payloads: &readPins{}, dev: dev, sb: s, durableGeneration: s.Generation, limit: s.Identity.Size, cache: newCache(o.CacheEntries, o.CacheBytes), nodes: newNodeCache(o.CacheEntries, o.CacheBytes), state: Active}
+	v := &Volume{checkedIndex: new(atomic.Bool), readPins: &readPins{}, payloads: &readPins{}, dev: dev, sb: s, durableGeneration: s.Generation, limit: s.Identity.Size, cache: newCache(o.CacheEntries, o.CacheBytes), nodes: newNodeCache(o.CacheEntries, o.CacheBytes), state: Active}
 	v.receiptTreePresent.Store(s.ReceiptRoot != 0)
 	v.publishIdentity()
 	p, _ := v.newPublishedRead()
@@ -380,6 +383,9 @@ func Open(dev VolumeIO, o OpenOptions) (*Volume, error) {
 			}
 			return nil, err
 		}
+	}
+	if e = v.checkMount(); e != nil {
+		return nil, e
 	}
 	return v, nil
 }
@@ -520,6 +526,9 @@ func (v *Volume) CloseWithWritebackToken(token ID) (WritebackFact, error) {
 	// Ordinary writeback never confirms durability or overwrites canonical
 	// protected pages. Failure leaves the strict checkpoint available.
 	fact, writebackErr := v.writeOptionalWriteback(token)
+	if writebackErr == nil {
+		writebackErr = v.markClosed(fact)
+	}
 	if v.deferred != nil {
 		v.deferred.store.close()
 	}
