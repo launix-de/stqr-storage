@@ -4,6 +4,8 @@ import {EncryptedBucketCodec} from './encrypted.mjs';
 import {EncryptedClient} from './encrypted_client.mjs';
 import {
   Writer,
+  UnknownOutcomeError,
+  range,
   Reader,
   newID,
   hex,
@@ -52,13 +54,7 @@ export class StatusError extends Error {
     Object.assign(this, { status, requestId, headers });
   }
 }
-export class UnknownOutcomeError extends Error {
-  constructor(requestId, cause) {
-    super(`Outcome unknown; retry with requestId ${requestId}`, { cause });
-    this.name = "UnknownOutcomeError";
-    this.requestId = requestId;
-  }
-}
+export {UnknownOutcomeError} from './codec.mjs';
 export class ProtocolError extends Error {
   constructor(message = "Invalid STQR message") {
     super(message);
@@ -92,13 +88,6 @@ function waitForConnection(promise, signal) {
     signal.addEventListener("abort", abort, { once: true });
     promise.then((value) => finish(resolve, value), (error) => finish(reject, error));
   });
-}
-function range(v) {
-  if (typeof v === "number" && !Number.isSafeInteger(v))
-    throw RangeError("Unsafe integer");
-  v = BigInt(v);
-  if (v < 0n || v > 0xffffffffffffffffn) throw RangeError("u64 overflow");
-  return v;
 }
 function precondition(w, o) {
   w.bool(o.expectedLength != null);
@@ -743,7 +732,11 @@ export class Client {
           if (this.clusterRouting && !this.route(oid))
             await this.ensureRoute(oid, signal);
           const cached = this.route(oid);
-          const route = temporary ?? (read && cached?.next && oid >= cached.next.begin && (!cached.next.end || oid < cached.next.end) ? cached.next : cached);
+          let route = temporary ?? (read && cached?.next && oid >= cached.next.begin && (!cached.next.end || oid < cached.next.end) ? cached.next : cached);
+          if (read && !temporary && !attempt && cached?.readCopy && !cached.next) {
+            cached.readTurn = !cached.readTurn;
+            if (cached.readTurn) route = { ...cached, ...cached.readCopy };
+          }
           temporary = undefined;
           if (route) {
             endpoint = route.endpoint;
@@ -814,8 +807,9 @@ export class Client {
         }
       }
     } catch (error) {
-      // A cancellation during reconnect cannot undo an earlier submission.
-      if (uncertain && !(error instanceof UnknownOutcomeError) && !(error instanceof StatusError))
+      // Even a later precondition failure cannot disprove the first
+      // submission. The encrypted client must not issue a fresh append.
+      if (uncertain && !(error instanceof UnknownOutcomeError))
         throw new UnknownOutcomeError(requestId, error);
       throw error;
     }
@@ -948,6 +942,9 @@ export class Client {
       "Missing owner address",
     );
     if (temporary) return { ...matching, node: primary.node, endpoint: addresses.get(primary.node)[0] };
+    const copy = matching.locations.find((l) => l.role === 1 && (l.flags & 0x80000000));
+    if (!hint && copy && addresses.get(copy.node)?.length)
+      matching.readCopy = { node: copy.node, endpoint: addresses.get(copy.node)[0] };
     if (hint) {
       const d = new Reader(hint), node = d.id(), start = hex(d.take(32)), bits = d.u16();
       d.done();

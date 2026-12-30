@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+import {admitVolume} from './volume-admission.js';
 import {setupMaxRAM} from './maxram.js';
 import {installDialogDismissal} from './dialogs.js';
 import {bindSearch} from './endless.js';
@@ -238,6 +239,15 @@ $('volume-slider').addEventListener('input',()=>{
  selectedSizes[source]=value;$('volume-size').value=formatSize(value);$('volume-size').setCustomValidity('');$('slider-value').textContent=formatSize(value);$('volume-slider').setAttribute('aria-valuetext',formatSize(value));
 });
 $('add-dialog').addEventListener('cancel',e=>{if(addPending)e.preventDefault()});
+function confirmVolumeFormat(q){
+ const dialog=$('volume-decision');
+ $('volume-decision-path').textContent=q.path||q.name;
+ dialog.returnValue='';
+ return new Promise(resolve=>{
+  dialog.addEventListener('close',()=>resolve(dialog.returnValue==='format'),{once:true});
+  dialog.showModal();
+ });
+}
 $('add-form').addEventListener('submit',async e=>{
  e.preventDefault();$('add-error').textContent='';e.submitter.disabled=true;addPending=true;const target=volumeNode,requestConnection=volumeConnection();for(const b of document.querySelectorAll('[data-close="add-dialog"],[data-source]'))b.disabled=true;
  try{
@@ -245,7 +255,12 @@ $('add-form').addEventListener('submit',async e=>{
   if(source===1&&!q.path)throw Error('Bitte ein verfügbares Device auswählen.');
   const signature=JSON.stringify(q,(_,v)=>typeof v==='bigint'?String(v):v);if(!addRetry?.created&&addRetry?.signature!==signature)addRetry={signature,id:newID(),request:q};
   const request=addRetry.request??q;
-  if(!addRetry.created){const result=await requestConnection.addVolume(request,addRetry.id);addRetry.created=result.volume_id}
+  if(!addRetry.created){
+   const result=await admitVolume(requestConnection,addRetry,newID,confirmVolumeFormat);
+   if(!result){addRetry=null;$('add-dialog').close();toast('Datenträger unverändert freigegeben.');return}
+   if(result.state==='running'){$('add-dialog').close();toast('Volume für die Wiederherstellung vorgemerkt. Weitere zugehörige Datenträger hinzufügen.');await refreshConfig(target);return}
+   addRetry.created=result.volume_id;
+  }
   if(request.placementGroups.length)await pgViews.finishVolume(target,addRetry.created,request.placementGroups);
   $('add-dialog').close();toast(`Volume „${request.name}“ wurde hinzugefügt.`);await refreshConfig(target);
  }catch(err){$('add-error').textContent=addRetry?.created?'Volume ist angelegt und wartet auf die PG-Listen. Erneut speichern setzt den Vorgang fort: '+err.message:err.message;await refreshConfig(target)}

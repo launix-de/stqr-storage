@@ -345,7 +345,7 @@ func (s *Server) Handler() http.Handler {
 				httpError(w, 400, e)
 				return
 			}
-			op, e := s.AddVolume(r.Header.Get("Idempotency-Key"), q)
+			op, e := s.addVolume(r.Header.Get("Idempotency-Key"), q, &p)
 			if e != nil {
 				httpError(w, statusOf(e), e)
 				return

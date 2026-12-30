@@ -134,6 +134,10 @@ func (s *Server) commitRecoveredVolumes(m client.Message, p principal) ([]byte, 
 	if err != nil {
 		return nil, 0, err
 	}
+	return s.commitVolumeRecovery(m.ID, request, p)
+}
+
+func (s *Server) commitVolumeRecovery(operation client.ID, request volumeRecoveryRequest, p principal) ([]byte, int, error) {
 	if s.controller == nil {
 		return nil, 0, fail(501, "volume recovery needs cluster control")
 	}
@@ -146,10 +150,10 @@ func (s *Server) commitRecoveredVolumes(m client.Message, p principal) ([]byte, 
 		return nil, 0, err
 	}
 	var old Operation
-	receipt := s.readBlob("admin-op/"+m.ID.String(), &old)
+	receipt := s.readBlob("admin-op/"+operation.String(), &old)
 	if receipt == nil {
-		op, _, err := s.beginOperation(m.ID.String(), "volume-recovery", request)
-		if err == nil && s.completedExclusion(m.ID) != nil {
+		op, _, err := s.beginOperation(operation.String(), "volume-recovery", request)
+		if err == nil && s.completedExclusion(operation) != nil {
 			op, err = s.finishOperation(op, nil)
 		}
 		if err != nil {
@@ -167,7 +171,7 @@ func (s *Server) commitRecoveredVolumes(m client.Message, p principal) ([]byte, 
 		s.opMu.Unlock()
 		return nil, 0, receipt
 	}
-	if pending := c.coordinator.requestSnapshot(); pending != nil && pending.Claim.Exclusion != nil && pending.Claim.Exclusion.Operation == m.ID {
+	if pending := c.coordinator.requestSnapshot(); pending != nil && pending.Claim.Exclusion != nil && pending.Claim.Exclusion.Operation == operation {
 		x := pending.Claim.Exclusion
 		if x.Restore == nil || !reflect.DeepEqual(x.Restore.Volumes, request.Volumes) || exclusionObservedEpoch(pending.Claim) != request.Membership {
 			s.opMu.Unlock()
@@ -175,7 +179,7 @@ func (s *Server) commitRecoveredVolumes(m client.Message, p principal) ([]byte, 
 		}
 		s.opMu.Unlock()
 		_, resumeErr := c.resume(s.ctx)
-		return s.finishRecoveryAdminOperation(m.ID, resumeErr)
+		return s.finishRecoveryAdminOperation(operation, resumeErr)
 	}
 	view := s.currentSystem.Load()
 	if view == nil || view.manifest.Membership.Epoch != request.Membership {
@@ -220,8 +224,8 @@ func (s *Server) commitRecoveredVolumes(m client.Message, p principal) ([]byte, 
 		s.opMu.Unlock()
 		return nil, 0, err
 	}
-	x := &controlExclusion{Operation: m.ID, ExpectedMembership: request.Membership, Administrator: client.ID(actor), Username: p.User.Name, ExternalFencingConfirmed: true, Restore: &volumeTakeover{Target: s.control.ledger.node, Origins: origins, Volumes: request.Volumes}}
-	if _, _, err := s.beginOperation(m.ID.String(), "volume-recovery", request); err != nil {
+	x := &controlExclusion{Operation: operation, ExpectedMembership: request.Membership, Administrator: client.ID(actor), Username: p.User.Name, ExternalFencingConfirmed: true, Restore: &volumeTakeover{Target: s.control.ledger.node, Origins: origins, Volumes: request.Volumes}}
+	if _, _, err := s.beginOperation(operation.String(), "volume-recovery", request); err != nil {
 		s.opMu.Unlock()
 		return nil, 0, err
 	}
@@ -240,7 +244,7 @@ func (s *Server) commitRecoveredVolumes(m client.Message, p principal) ([]byte, 
 			err = v.store.WarmAccounting(s.ctx)
 		}
 		if err != nil {
-			return s.finishRecoveryAdminOperation(m.ID, err)
+			return s.finishRecoveryAdminOperation(operation, err)
 		}
 		v.counters = true
 	}
@@ -253,11 +257,11 @@ func (s *Server) commitRecoveredVolumes(m client.Message, p principal) ([]byte, 
 		capable := observation != nil && observation.online && observation.connection.Capabilities&client.CapabilityRecoveryFenceClearance != 0
 		s.peerStatsMu.RUnlock()
 		if !capable {
-			return s.finishRecoveryAdminOperation(m.ID, fail(503, "required takeover participant is unavailable or needs an upgrade"))
+			return s.finishRecoveryAdminOperation(operation, fail(503, "required takeover participant is unavailable or needs an upgrade"))
 		}
 	}
 	_, _, err = c.changeWithExclusion(s.ctx, &next, nil, nil, x)
-	return s.finishRecoveryAdminOperation(m.ID, err)
+	return s.finishRecoveryAdminOperation(operation, err)
 }
 func (s *Server) finishRecoveryAdminOperation(id client.ID, cause error) ([]byte, int, error) {
 	s.opMu.Lock()

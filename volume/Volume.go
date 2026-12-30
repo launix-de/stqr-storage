@@ -222,7 +222,6 @@ func New(filename string, sizeBytes int64, class Class) (*Volume, error) {
 		d.Close()
 		return nil, e
 	}
-	v.name = filename
 	return v, nil
 }
 
@@ -280,6 +279,9 @@ func newVolume(dev VolumeIO, s Superblock, o OpenOptions) *Volume {
 		dev = &meteredIO{VolumeIO: dev}
 	}
 	v := &Volume{checkedIndex: new(atomic.Bool), readPins: &readPins{}, payloads: &readPins{}, dev: dev, sb: s, durableGeneration: s.Generation, limit: s.Identity.Size, cache: newCache(o.CacheEntries, o.CacheBytes), nodes: newNodeCache(o.CacheEntries, o.CacheBytes), state: Active}
+	if file, ok := dev.(*meteredIO).VolumeIO.(*FileIO); ok {
+		v.name = file.file.Name()
+	}
 	v.receiptTreePresent.Store(s.ReceiptRoot != 0)
 	v.publishIdentity()
 	p, _ := v.newPublishedRead()

@@ -50,13 +50,13 @@ func (r *rangeManager) walkReceipts(ctx context.Context, p rangePlan, v *volume.
 		}
 	}
 }
-func (r *rangeManager) retireMovedReceipts(ctx context.Context, p rangePlan, v *volume.Volume) error {
+func (r *rangeManager) retireMovedReceipts(ctx context.Context, p rangePlan, v *volume.Volume, window *purgeWindow) error {
 	return r.walkReceipts(ctx, p, v, func(records []volume.RequestRecord) error {
 		ids := make([]volume.ID, len(records))
 		for i, rec := range records {
 			ids[i] = rec.ID
 		}
-		return r.cleanupBatch(ctx, p, v, nil, ids)
+		return r.cleanupBatch(ctx, p, v, nil, ids, window)
 	})
 }
 

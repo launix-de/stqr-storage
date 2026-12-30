@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -214,7 +215,10 @@ func TestScopedOffersAndLoadForwarding(t *testing.T) {
 		t.Fatal(owner, err)
 	}
 	defer end()
+	var expected uint8
 	for i, reason := range []uint8{loadStorage, loadNetwork} {
+		// A gap is not sustained relief. The second offer must preserve both sources.
+		expected |= reason
 		now := time.Unix(100+int64(i)*100, 0)
 		for n := 0; n <= 3; n++ {
 			first.ioPriority.recordDelay(bucket.ID(), reason, dashboardRateInterval)
@@ -232,7 +236,7 @@ func TestScopedOffersAndLoadForwarding(t *testing.T) {
 			t.Fatal(err)
 		}
 		load, ok := second.scopes.loads.LoadAndDelete(group.String())
-		if !ok || load.(*loadTrigger).reasons != reason {
+		if !ok || load.(*loadTrigger).reasons != expected {
 			t.Fatal("lost load reason", reason)
 		}
 		if _, ok := c.plans.Load(group.String()); ok {
@@ -366,6 +370,34 @@ func TestReadReplicaHysteresis(t *testing.T) {
 	if data, _, err := follower.Get(s.ctx, actor, volume.ObjectID{}); err != nil || !bytes.Equal(data, payload) {
 		t.Fatal("additional copy not readable", err)
 	}
+	ctx, cancel := context.WithTimeout(s.ctx, 10*time.Second)
+	defer cancel()
+	cfg := s.cfg
+	conn, e := client.Dial(ctx, cfg.Node.Advertise, cfg.Auth.BootstrapAdmin.Username, cfg.Auth.BootstrapAdmin.Password, id, "fs")
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer conn.Close()
+	var proofs atomic.Uint64
+	rpc := other.replicas.call
+	other.replicas.call = func(ctx context.Context, node client.ID, op uint16, b []byte) ([]byte, error) {
+		if op == peerReadCopy {
+			proofs.Add(1)
+		}
+		return rpc(ctx, node, op, b)
+	}
+	started := time.Now()
+	beforePrimary, beforeFollower := live.io.read.Load(), follower.io.read.Load()
+	for i := 0; i < 16; i++ {
+		data, _, e := conn.Get(ctx, client.ObjectID{})
+		if e != nil || !bytes.Equal(data, payload) {
+			t.Fatal("SDK read", e)
+		}
+	}
+	t.Logf("16 SDK reads, primary=%d follower=%d validation RPCs=%d time=%s", live.io.read.Load()-beforePrimary, follower.io.read.Load()-beforeFollower, proofs.Load(), time.Since(started))
+	if follower.io.read.Load()-beforeFollower != 8<<20 || proofs.Load() != 8 {
+		t.Fatal("SDK did not validate and use the read copy")
+	}
 	call := primary.replicas.call
 	primary.replicas.call = func(context.Context, client.ID, uint16, []byte) ([]byte, error) {
 		return nil, errors.New("optional peer offline")
@@ -378,6 +410,11 @@ func TestReadReplicaHysteresis(t *testing.T) {
 	var redirect *objectRedirect
 	if data, _, err := follower.Get(s.ctx, actor, volume.ObjectID{}); !errors.As(err, &redirect) {
 		t.Fatalf("stale optional read: %q, %v", data, err)
+	}
+	for i := 0; i < 2; i++ {
+		if data, _, err := conn.Get(ctx, client.ObjectID{}); err != nil || string(data) != "updated" {
+			t.Fatal("SDK returned stale copy", err)
+		}
 	}
 	for i := 0; i < 9; i++ {
 		sample(dashboardRateInterval * 3 / 4)

@@ -312,7 +312,7 @@ func TestRangeCleanupLeavesBucketPurgeToGeneration(t *testing.T) {
 		after = &next
 		// Exercise the production page path: scan under a read handle, then
 		// authority-checked buffered deletion and an unlocked physical fence.
-		if err = r.cleanupBatch(context.Background(), p, v, records, nil); err != nil {
+		if err = r.cleanupBatch(context.Background(), p, v, records, nil, &purgeWindow{}); err != nil {
 			t.Fatal(err)
 		}
 		h, err = v.Open(false)

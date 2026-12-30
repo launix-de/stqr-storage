@@ -14,7 +14,9 @@ import (
 	"github.com/launix-de/stqr-storage/volume"
 )
 
-func TestRecoveryOnNewNodeThroughDashboardPeer(t *testing.T) {
+func TestRecoveryOnNewNodeThroughDashboardPeer(t *testing.T) { checkReplacement(t, false) }
+func TestSafeAddReplacement(t *testing.T)                    { checkReplacement(t, true) }
+func checkReplacement(t *testing.T, auto bool) {
 	source, survivor := startAutomaticDaemonPair(t, false)
 	rescued := addTestVolume(t, source.node, "rescued", "hdd", 4<<20)
 	path := source.node.volumes[rescued.VolumeID].config.Path
@@ -62,32 +64,41 @@ func TestRecoveryOnNewNodeThroughDashboardPeer(t *testing.T) {
 		return status
 	}
 	path = rescueVolumeFile(t, target.node, path)
-	e := client.Encoder{}
-	e.Text("saved")
-	e.Text(path)
-	stageID := client.NewRequestID()
-	if status := proxy(client.VolumeRecoveryStage, e.B, stageID); status != 201 {
-		t.Fatal("proxy stage", status)
-	}
-	if status := proxy(client.VolumeRecoveryStage, e.B, stageID); status != 201 {
-		t.Fatal("proxy stage retry", status)
-	}
-	changed := client.Encoder{}
-	changed.Text("different")
-	changed.Text(path)
-	if status := proxy(client.VolumeRecoveryStage, changed.B, stageID); status != 400 {
-		t.Fatal("stage ID reuse", status)
-	}
-	e = client.Encoder{}
-	e.U64(target.node.currentSystem.Load().manifest.Membership.Epoch)
-	e.V(1)
-	volumeID, err := parseID(rescued.VolumeID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	e.ID(client.ID(volumeID))
-	if status := proxy(client.VolumeRecoveryCommit, e.B, client.NewRequestID()); status != 200 {
-		t.Fatal("proxy takeover", status)
+	if auto {
+		id := client.NewRequestID()
+		for i := 0; i < 2; i++ {
+			if status := proxy(client.VolumeAdd, existingVolumeBody(path), id); status != 201 {
+				t.Fatal("proxy add", status)
+			}
+		}
+	} else {
+		e := client.Encoder{}
+		e.Text("saved")
+		e.Text(path)
+		stageID := client.NewRequestID()
+		if status := proxy(client.VolumeRecoveryStage, e.B, stageID); status != 201 {
+			t.Fatal("proxy stage", status)
+		}
+		if status := proxy(client.VolumeRecoveryStage, e.B, stageID); status != 201 {
+			t.Fatal("proxy stage retry", status)
+		}
+		changed := client.Encoder{}
+		changed.Text("different")
+		changed.Text(path)
+		if status := proxy(client.VolumeRecoveryStage, changed.B, stageID); status != 400 {
+			t.Fatal("stage ID reuse", status)
+		}
+		e = client.Encoder{}
+		e.U64(target.node.currentSystem.Load().manifest.Membership.Epoch)
+		e.V(1)
+		volumeID, err := parseID(rescued.VolumeID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.ID(client.ID(volumeID))
+		if status := proxy(client.VolumeRecoveryCommit, e.B, client.NewRequestID()); status != 200 {
+			t.Fatal("proxy takeover", status)
+		}
 	}
 	c, err = client.Dial(ctx, survivor.node.cfg.Node.Advertise, admin.Username, admin.Password, client.BucketID(bucket.ID()), "fs")
 	if err != nil {
@@ -354,7 +365,9 @@ func installHistoricalCohort(t *testing.T, bucket *Bucket, nodes ...*Server) {
 	}
 }
 
-func TestRecoveryRequiresCompleteCohort(t *testing.T) {
+func TestRecoveryRequiresCompleteCohort(t *testing.T) { checkCohort(t, false) }
+func TestSafeAddCohort(t *testing.T)                  { checkCohort(t, true) }
+func checkCohort(t *testing.T, auto bool) {
 	source, target := startAutomaticDaemonPair(t, false)
 	first := addTestVolume(t, source.node, "one", "hdd", 4<<20)
 	second := addTestVolume(t, source.node, "two", "hdd", 4<<20)
@@ -381,23 +394,38 @@ func TestRecoveryRequiresCompleteCohort(t *testing.T) {
 	}
 	paths := []string{source.node.volumes[first.VolumeID].config.Path, source.node.volumes[second.VolumeID].config.Path}
 	beginTestNodeRecovery(t, source, target)
-	one, err := target.node.StageRecoveryVolume("one", rescueVolumeFile(t, target.node, paths[0]))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if status, _ := commitTestRecoveredVolumes(t, target, admin, one); status != 409 {
-		t.Fatal("partial cohort became authoritative", status)
-	}
-	if target.node.forceFrozen() {
-		t.Fatal("failed validation stranded control")
-	}
-	target = restartDaemonTestNode(t, target)
-	two, err := target.node.StageRecoveryVolume("two", rescueVolumeFile(t, target.node, paths[1]))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if status, _ := commitTestRecoveredVolumes(t, target, admin, one, two); status != 200 {
-		t.Fatal("complete cohort", status)
+	one, _ := parseID(first.VolumeID)
+	two, _ := parseID(second.VolumeID)
+	if auto {
+		add := func(path string, want int) {
+			t.Helper()
+			status, reply := bucketHTTPReply(t, target.node, client.Message{Kind: client.Request, Opcode: client.VolumeAdd, ID: client.NewRequestID(), Body: existingVolumeBody(rescueVolumeFile(t, target.node, path))}, admin.Username, admin.Password)
+			if status != want {
+				t.Fatalf("add got %d want %d: %v", status, want, reply)
+			}
+		}
+		add(paths[0], 202)
+		target = restartDaemonTestNode(t, target)
+		add(paths[1], 201)
+	} else {
+		one, err := target.node.StageRecoveryVolume("one", rescueVolumeFile(t, target.node, paths[0]))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if status, _ := commitTestRecoveredVolumes(t, target, admin, one); status != 409 {
+			t.Fatal("partial cohort became authoritative", status)
+		}
+		if target.node.forceFrozen() {
+			t.Fatal("failed validation stranded control")
+		}
+		target = restartDaemonTestNode(t, target)
+		two, err := target.node.StageRecoveryVolume("two", rescueVolumeFile(t, target.node, paths[1]))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if status, _ := commitTestRecoveredVolumes(t, target, admin, one, two); status != 200 {
+			t.Fatal("complete cohort", status)
+		}
 	}
 	recovered, err := target.node.Bucket(bucket.ID())
 	if err != nil {
@@ -429,7 +457,9 @@ func TestRecoveryRequiresCompleteCohort(t *testing.T) {
 	}
 }
 
-func TestRecoveredStaleCopiesCannotOverrideOtherRanges(t *testing.T) {
+func TestRecoveredStaleCopiesCannotOverrideOtherRanges(t *testing.T) { checkStaleCopies(t, false) }
+func TestSafeAddStaleCopies(t *testing.T)                            { checkStaleCopies(t, true) }
+func checkStaleCopies(t *testing.T, auto bool) {
 	source, target := startAutomaticDaemonPair(t, false)
 	old := addTestVolume(t, source.node, "rescued", "hdd", 8<<20)
 	rescued, _ := createProtocolBucket(t, source.node, "rescued-bucket")
@@ -472,12 +502,21 @@ func TestRecoveredStaleCopiesCannotOverrideOtherRanges(t *testing.T) {
 	}
 	h.Close()
 	beginTestNodeRecovery(t, source, target)
-	id, err := target.node.StageRecoveryVolume("rescued", rescueVolumeFile(t, target.node, path))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if status, _ := commitTestRecoveredVolumes(t, target, admin, id); status != 200 {
-		t.Fatal(status)
+	id, _ := parseID(old.VolumeID)
+	if auto {
+		body := existingVolumeBody(rescueVolumeFile(t, target.node, path))
+		status, _ := bucketHTTPReply(t, target.node, client.Message{Kind: client.Request, Opcode: client.VolumeAdd, ID: client.NewRequestID(), Body: body}, admin.Username, admin.Password)
+		if status != 201 {
+			t.Fatal(status)
+		}
+	} else {
+		id, err := target.node.StageRecoveryVolume("rescued", rescueVolumeFile(t, target.node, path))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if status, _ := commitTestRecoveredVolumes(t, target, admin, id); status != 200 {
+			t.Fatal(status)
+		}
 	}
 	c, err = client.Dial(ctx, target.node.cfg.Node.Advertise, admin.Username, admin.Password, client.BucketID(other.ID()), "fs")
 	if err != nil {
@@ -594,4 +633,14 @@ func rescueVolumeFile(t *testing.T, node *Server, path string) string {
 		}
 	}
 	return attached
+}
+
+func existingVolumeBody(path string) []byte {
+	e := client.Encoder{}
+	e.Text(filepath.Base(path))
+	e.U8(0)
+	e.Text(path)
+	e.U8(0)
+	e.U64(0)
+	return e.B
 }
