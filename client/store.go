@@ -263,21 +263,21 @@ func (c *Client) Put(ctx context.Context, id ObjectID, data []byte, opt PutOptio
 	if key, encrypted := c.encryptedKey(); encrypted {
 		return c.encryptedPut(ctx, key, id, data, opt)
 	}
-	r, e := c.writePayload(ctx, objectPut, id, 0, bytes.NewReader(data), uint64(len(data)), opt)
+	r, e := c.writeBytes(ctx, objectPut, id, 0, data, opt)
 	return r.ObjectInfo, e
 }
 func (c *Client) PutRange(ctx context.Context, id ObjectID, off uint64, data []byte, opt PutOptions) (ObjectInfo, error) {
 	if key, encrypted := c.encryptedKey(); encrypted {
 		return c.encryptedPutRange(ctx, key, id, off, data, opt)
 	}
-	r, e := c.writePayload(ctx, objectPutRange, id, off, bytes.NewReader(data), uint64(len(data)), opt)
+	r, e := c.writeBytes(ctx, objectPutRange, id, off, data, opt)
 	return r.ObjectInfo, e
 }
 func (c *Client) Append(ctx context.Context, id ObjectID, data []byte, opt AppendOptions) (AppendResult, error) {
 	if key, encrypted := c.encryptedKey(); encrypted {
 		return c.encryptedAppend(ctx, key, id, data, opt)
 	}
-	return c.writePayload(ctx, objectAppend, id, 0, bytes.NewReader(data), uint64(len(data)), opt)
+	return c.writeBytes(ctx, objectAppend, id, 0, data, opt)
 }
 
 // PutFrom consumes exactly length bytes. Sources above16MiB must implement

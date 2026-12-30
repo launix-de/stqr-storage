@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"weak"
 
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/internal/memorybudget"
@@ -47,16 +48,38 @@ func (b *transportBatchCredit) Release() {
 	}
 }
 
+// One weak slot per size class and connection. An idle client cannot keep
+// uncharged input alive. A buffer in use must never be in a slot.
+type receiveSlot struct {
+	mu   sync.Mutex
+	idle weak.Pointer[[]byte]
+}
+
+func (s *receiveSlot) take(n int) *[]byte {
+	s.mu.Lock()
+	p := s.idle.Value()
+	s.idle = weak.Pointer[[]byte]{}
+	s.mu.Unlock()
+	if p == nil || len(*p) != n {
+		data := make([]byte, n)
+		return &data
+	}
+	return p
+}
+
 type transportMemoryState struct {
-	mu     sync.Mutex
-	pool   *memorybudget.Pool
-	scope  *memorybudget.Scope
-	closed bool
-	input  map[transportMessageKey]*transportMemoryBuffer
-	output map[*byte]transportReleaseCredit
-	wake   chan struct{}
+	get, chunk receiveSlot
+	mu         sync.Mutex
+	pool       *memorybudget.Pool
+	scope      *memorybudget.Scope
+	closed     bool
+	input      map[transportMessageKey]*transportMemoryBuffer
+	output     map[*byte]transportReleaseCredit
+	wake       chan struct{}
 }
 type transportMemoryBuffer struct {
+	slot        *receiveSlot
+	owned       *[]byte
 	data        []byte
 	credit      *memorybudget.Credit
 	parent      client.ID
@@ -66,6 +89,12 @@ type transportMemoryBuffer struct {
 func (b *transportMemoryBuffer) release() {
 	if b != nil {
 		b.data = nil
+		if b.owned != nil {
+			b.slot.mu.Lock()
+			b.slot.idle = weak.Make(b.owned)
+			b.slot.mu.Unlock()
+			b.owned = nil
+		}
 		if b.credit != nil {
 			b.credit.Release()
 			b.credit = nil
@@ -73,9 +102,12 @@ func (b *transportMemoryBuffer) release() {
 	}
 }
 
-// Returned cleanup captures only a credit, never its accounted backing array.
-// This permits peer callers to attach it to the returned immutable allocation.
+// Peer replies can attach cleanup to their immutable allocation. Only local
+// GETs return pooled storage after the reply writer has consumed the request.
 func (b *transportMemoryBuffer) detachRelease() func() {
+	if b.owned != nil {
+		return b.release
+	}
 	credit := b.credit
 	b.credit = nil
 	return func() {
@@ -184,21 +216,23 @@ func mutationCapacity(m client.Message, prefix []byte) int {
 	return header + int(n)
 }
 
-// Only the scratch block is shared between calls. Message bodies keep
-// their own charged storage until the last consumer releases them.
+// The envelope and growth probe are never handed to request workers.
 var transportScratch = sync.Pool{New: func() any { return new([transportReadBlock]byte) }}
 
 // readMemoryMessage never asks gorilla to allocate a complete uncharged frame.
-// The fixed envelope is read into the stack, then each replacement backing array
+// The fixed envelope is read into scratch, then each replacement backing array
 // is reserved while its predecessor is still charged. Allocation and copy follow
 // admission; on refusal the next NextReader discards the frame remainder, so a
 // later explicit Sync remains readable without an uncharged discard buffer.
 func (ws *wsSession) readMemoryMessage(r io.Reader) (m client.Message, buffer *transportMemoryBuffer, err error) {
-	var header [20]byte
+	block := transportScratch.Get().(*[transportReadBlock]byte)
+	defer transportScratch.Put(block)
+	header := block[:20:20]
 	if _, err = io.ReadFull(r, header[:]); err != nil {
 		return
 	}
-	m, err = client.DecodeMessage(header[:])
+	m, err = client.DecodeMessage(header)
+	m.Body = nil
 	if err != nil {
 		return
 	}
@@ -213,32 +247,41 @@ func (ws *wsSession) readMemoryMessage(r io.Reader) (m client.Message, buffer *t
 		err = client.ErrProtocol
 		return
 	}
-	buffer = &transportMemoryBuffer{}
-	scratch, ok := ws.reserveMemoryClass(transportReadBlock, transportControl(m))
+	control := transportControl(m)
+	// Keep GET headers separate from mutable upload data. Their bindings and
+	// IDs are copied by decoding and completion waits for the borrowed writer.
+	get := m.Kind == client.Request && (m.Opcode == 0x100 || m.Opcode == 0x101)
+	initial := uint64(4096)
+	if get {
+		initial += 128
+	}
+	scratch, ok := ws.reserveMemoryClass(transportReadBlock, control)
 	if !ok {
 		err = errTransportMemory
 		return
 	}
 	defer scratch.Release()
-	credit, ok := ws.reserveMemoryClass(4096, transportControl(m))
+	credit, ok := ws.reserveMemoryClass(initial, control)
 	if !ok {
 		err = errTransportMemory
 		return
 	}
-	buffer.credit = credit
+	buffer = &transportMemoryBuffer{credit: credit}
 	defer func() {
 		if err != nil {
 			buffer.release()
 		}
 	}()
-	control := transportControl(m)
-	block := transportScratch.Get().(*[transportReadBlock]byte)
-	defer transportScratch.Put(block)
+	if get {
+		buffer.slot = &ws.memory.get
+		buffer.owned = buffer.slot.take(128)
+		buffer.data = (*buffer.owned)[:0]
+	}
 	for {
 		var n int
 		// Fill reserved capacity directly after collecting the parent ID.
 		// At capacity, probe through scratch so EOF needs no growth.
-		if len(buffer.data) >= 16 && len(buffer.data) < cap(buffer.data) {
+		if (get || len(buffer.data) >= 16) && len(buffer.data) < cap(buffer.data) {
 			n, err = r.Read(buffer.data[len(buffer.data):cap(buffer.data)])
 			buffer.data = buffer.data[:len(buffer.data)+n]
 			n = 0
@@ -274,7 +317,18 @@ func (ws *wsSession) readMemoryMessage(r io.Reader) (m client.Message, buffer *t
 					err = errTransportMemory
 					return
 				}
-				next := make([]byte, len(buffer.data), capacity)
+				var next []byte
+				// objectTransfer synchronously consumes continuation bytes
+				// via WriteAt. Inline writes may instead outlive the dispatch
+				// as immutable volume data and must never enter a slot.
+				buffer.owned = nil
+				if m.Kind == client.Continuation && capacity >= 64<<10 {
+					buffer.slot = &ws.memory.chunk
+					buffer.owned = buffer.slot.take(capacity)
+					next = (*buffer.owned)[:len(buffer.data)]
+				} else {
+					next = make([]byte, len(buffer.data), capacity)
+				}
 				copy(next, buffer.data)
 				if buffer.credit != nil {
 					buffer.credit.Release()

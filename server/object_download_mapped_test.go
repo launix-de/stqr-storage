@@ -72,6 +72,7 @@ func TestMappedDownloadWritesBorrowedPayload(t *testing.T) {
 
 type mappedBlockedConn struct {
 	net.Conn
+	observe           func([]byte)
 	armed             atomic.Bool
 	entered           chan struct{}
 	closed            chan struct{}
@@ -80,6 +81,9 @@ type mappedBlockedConn struct {
 }
 
 func (c *mappedBlockedConn) Write(p []byte) (int, error) {
+	if c.observe != nil {
+		c.observe(p)
+	}
 	if c.armed.Load() {
 		c.enteredOnce.Do(func() { close(c.entered) })
 		select {
@@ -115,7 +119,7 @@ func mappedSocket(t *testing.T, s *Server) (*wsSession, *websocket.Conn, *mapped
 	ready := make(chan *wsSession, 1)
 	accepted := make(chan *mappedBlockedConn, 1)
 	host := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+		conn, err := (&websocket.Upgrader{WriteBufferSize: wsHeaderBuffer}).Upgrade(w, r, nil)
 		if err != nil {
 			return
 		}
@@ -384,5 +388,34 @@ func TestMappedDownloadReusesFullPinForStreaming(t *testing.T) {
 	var buf bytes.Buffer
 	if _, err = read.WriteTo(&buf); err != nil || !bytes.Equal(buf.Bytes(), data[7:]) {
 		t.Fatal("incomplete range", buf.Len(), err)
+	}
+}
+
+// Inspect the slice delivered to the network after Gorilla framing. A real
+// TCPConn consumes the same buffers using writev instead of separate writes.
+func TestMappedDownloadPageReachesSocket(t *testing.T) {
+	ws, peer, wire := mappedSocket(t, nil)
+	data := bytes.Repeat([]byte{0xab}, 4096)
+	borrowed := false
+	wire.observe = func(p []byte) {
+		if len(p) == len(data) && &p[0] == &data[0] {
+			borrowed = true
+		}
+	}
+	writer, err := ws.conn.NextWriter(websocket.BinaryMessage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	view := volume.ReadView{Length: uint64(len(data)), Segments: []volume.ReadSegment{{Data: data, Length: uint64(len(data)), Borrowed: true}}}
+	if _, err = writeMappedFrame(writer, []byte{7}, view); err != nil {
+		t.Fatal(err)
+	}
+	if !borrowed {
+		t.Fatal("WebSocket copied the entire page")
+	}
+	peer.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_, p, err := peer.ReadMessage()
+	if err != nil || len(p) != 1+len(data) || p[0] != 7 || !bytes.Equal(p[1:], data) {
+		t.Fatalf("invalid frame: length=%d, err=%v", len(p), err)
 	}
 }
