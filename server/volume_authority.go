@@ -49,6 +49,10 @@ func readVolumeAuthority(store *volume.Volume) (volumeAuthorityRecord, error) {
 	if err != nil {
 		return volumeAuthorityRecord{}, err
 	}
+	return parseVolumeAuthority(raw, identity)
+}
+
+func parseVolumeAuthority(raw []byte, identity volume.Identity) (volumeAuthorityRecord, error) {
 	if len(raw) == 0 {
 		return volumeAuthorityRecord{}, volume.ErrNotFound
 	}

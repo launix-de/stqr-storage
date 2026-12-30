@@ -174,3 +174,25 @@ func (f *FileIO) prefetchVolumeRange(off, n int) {
 	slot.Store(key)
 	_ = syscall.Madvise(f.mapping[start:off+n], syscall.MADV_WILLNEED)
 }
+
+// AdmissionIdentity binds a destructive confirmation to the locked file or
+// block device. A disk sequence changes on replacement, even for a reused path.
+// SEEK_DATA can prove a sparse file empty without reading the whole device.
+func (f *FileIO) AdmissionIdentity() (identity string, blank bool, err error) {
+	var st syscall.Stat_t
+	fd := int(f.file.Fd())
+	if err = syscall.Fstat(fd, &st); err != nil {
+		return "", false, err
+	}
+	var seq uint64
+	if f.opened.Mode().IsRegular() {
+		_, e := syscall.Seek(fd, 0, 3) // SEEK_DATA
+		blank = errors.Is(e, syscall.ENXIO)
+	} else {
+		_, _, e := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd), 0x80081280, uintptr(unsafe.Pointer(&seq))) // BLKGETDISKSEQ
+		if e != 0 {
+			return "", false, fmt.Errorf("cannot verify disk identity: %w", e)
+		}
+	}
+	return fmt.Sprintf("%d:%d:%d:%d:%v:%d", st.Dev, st.Ino, st.Rdev, f.size, st.Ctim, seq), blank, f.backingError()
+}

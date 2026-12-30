@@ -189,3 +189,12 @@ func (v *Volume) ReassignIdentityWithMetadataOptions(expected Identity, node ID,
 		return v.setLocalMetadataLocked(data, options, &node)
 	})
 }
+
+// InspectLocalMetadata reads only the confirmed header's management chain.
+// It performs no mount, journal replay, format upgrade or writes. A successful
+// preview is never a substitute for revalidating authority after Open.
+func InspectLocalMetadata(dev VolumeIO, header Superblock) ([]byte, error) {
+	v := Volume{dev: dev, sb: header, limit: header.Identity.Size}
+	b, _, err := v.localMetadataLocked()
+	return b, err
+}

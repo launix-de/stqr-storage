@@ -438,6 +438,13 @@ func (s *Server) dispatchAs(m client.Message, ws *wsSession, p principal) ([]byt
 			return s.bufferedResponse(ctx, ws, status, result, "")
 		}
 	}
+	if m.Opcode == client.VolumeAdd || m.Opcode == client.VolumeAddWithGroups {
+		result, status, err := s.executeVolumeAdd(m, p)
+		if err != nil {
+			return s.bufferedResponse(ctx, ws, statusOf(err), nil, err.Error())
+		}
+		return s.bufferedResponse(ctx, ws, status, result, "")
+	}
 	if m.Opcode == client.VolumeRecoveryStage || m.Opcode == client.VolumeRecoveryCommit || m.Opcode == client.VolumeRecoveryRelease {
 		result, status, err := s.executeVolumeRecovery(m, p)
 		if err != nil {
@@ -836,35 +843,6 @@ func (s *Server) execute(m client.Message, ws *wsSession, contexts ...context.Co
 			ws.unsubscribe(sub)
 		}
 		return nil, 200, nil
-	case client.VolumeAdd, client.VolumeAddWithGroups:
-		name := d.Text()
-		source := d.U8()
-		path := d.Text()
-		class := d.U8()
-		size := d.U64()
-		var groups []string
-		if m.Opcode == client.VolumeAddWithGroups {
-			if d.U16() != 1 {
-				return nil, 0, client.ErrProtocol
-			}
-			for i, n := 0, d.Count(10000); i < n; i++ {
-				groups = append(groups, d.ID().String())
-			}
-		}
-		if e := guard(); e != nil {
-			return nil, 0, e
-		}
-		if size > math.MaxInt64 || class > 2 {
-			return nil, 0, fail(400, "invalid volume size/class")
-		}
-		op, e := s.AddVolume(m.ID.String(), AddVolumeRequest{PlacementGroups: groups, Name: name, Source: source, Path: path, Class: []string{"hdd", "ssd", "ram"}[class], SizeBytes: int64(size)})
-		if e != nil {
-			return nil, 0, e
-		}
-		if op.State == "failed" {
-			return nil, 0, fail(op.Status, op.Detail)
-		}
-		return encodeAck(op), op.Status, nil
 	case client.VolumePlacementRelease:
 		id := d.ID()
 		if err := guard(); err != nil {
@@ -1000,4 +978,43 @@ func (s *Server) execute(m client.Message, ws *wsSession, contexts ...context.Co
 		// dispatchers. Unsupported messages never receive a fabricated success ACK.
 		return nil, 0, fail(501, "message is not implemented in the single-node administration stage")
 	}
+}
+
+func (s *Server) executeVolumeAdd(m client.Message, p principal) ([]byte, int, error) {
+	d := client.Decoder{B: m.Body}
+	name := d.Text()
+	source := d.U8()
+	path := d.Text()
+	class := d.U8()
+	size := d.U64()
+	var groups []string
+	if m.Opcode == client.VolumeAddWithGroups {
+		if d.U16() != 1 {
+			return nil, 0, client.ErrProtocol
+		}
+		for i, n := 0, d.Count(10000); i < n; i++ {
+			groups = append(groups, d.ID().String())
+		}
+	}
+	var formatIf string
+	if len(d.B) > 0 {
+		formatIf = d.Text()
+		if len(formatIf) != 64 {
+			return nil, 0, client.ErrProtocol
+		}
+	}
+	if e := d.Done(); e != nil {
+		return nil, 0, fail(400, e.Error())
+	}
+	if size > math.MaxInt64 || class > 2 {
+		return nil, 0, fail(400, "invalid volume size/class")
+	}
+	op, e := s.addVolume(m.ID.String(), AddVolumeRequest{FormatIf: formatIf, PlacementGroups: groups, Name: name, Source: source, Path: path, Class: []string{"hdd", "ssd", "ram"}[class], SizeBytes: int64(size)}, &p)
+	if e != nil {
+		return nil, 0, e
+	}
+	if op.State == "failed" {
+		return nil, 0, fail(op.Status, op.Detail)
+	}
+	return encodeAck(op), op.Status, nil
 }

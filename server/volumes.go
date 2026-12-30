@@ -75,6 +75,7 @@ func statusOf(e error) int {
 }
 
 type AddVolumeRequest struct {
+	FormatIf        string   `json:"format_if,omitempty"`
 	PlacementGroups []string `json:"placement_groups,omitempty"`
 	Name            string   `json:"name"`
 	Source          uint8    `json:"source"`
@@ -83,6 +84,7 @@ type AddVolumeRequest struct {
 	SizeBytes       int64    `json:"size_bytes"`
 }
 type Operation struct {
+	Recovery  bool   `json:"recovery,omitempty"`
 	ID        string `json:"operation_id"`
 	State     string `json:"state"`
 	VolumeID  string `json:"volume_id,omitempty"`
@@ -162,6 +164,16 @@ func (s *Server) operation(id string) (Operation, error) {
 			}
 		}
 	}
+	if e == nil && op.Recovery && op.State == "fulfilled" {
+		s.mu.RLock()
+		for _, v := range s.cfg.RecoveryVolumes {
+			if v.ID == op.VolumeID && v.OperationID == op.ID {
+				op.State, op.Status, op.Detail = "running", 202, "volume staged for recovery"
+				break
+			}
+		}
+		s.mu.RUnlock()
+	}
 	return op, e
 }
 func (s *Server) finishOperation(op Operation, e error) (Operation, error) {
@@ -188,7 +200,24 @@ func (s *Server) finishOperation(op Operation, e error) (Operation, error) {
 
 var validName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 
-func (s *Server) AddVolume(id string, r AddVolumeRequest) (op Operation, err error) {
+func (s *Server) AddVolume(id string, r AddVolumeRequest) (Operation, error) {
+	return s.addVolume(id, r, nil)
+}
+
+func (s *Server) addVolume(id string, r AddVolumeRequest, actor *principal) (Operation, error) {
+	op, err := s.admitVolume(id, r, actor)
+	if err != nil || !op.Recovery || op.State != "fulfilled" {
+		return op, err
+	}
+	// Cluster control takes controller.mu before opMu. Never run it inside
+	// local add admission, including delegated dashboard operations.
+	if actor == nil {
+		return op, ErrBucketForbidden
+	}
+	return s.restoreAddedVolume(op, *actor)
+}
+
+func (s *Server) admitVolume(id string, r AddVolumeRequest, actor *principal) (op Operation, err error) {
 	if s.storageWarming.Load() {
 		return op, s.storageUnavailable()
 	}
@@ -206,6 +235,11 @@ func (s *Server) AddVolume(id string, r AddVolumeRequest) (op Operation, err err
 	}
 	if err := s.validateVolumeGroupSelection(r.PlacementGroups); err != nil {
 		return op, err
+	}
+	if actor != nil {
+		if err := s.requireAdmin(*actor); err != nil {
+			return op, err
+		}
 	}
 	op, exists, e := s.beginOperation(id, "add", r)
 	if e != nil || exists {
@@ -296,9 +330,13 @@ func (s *Server) AddVolume(id string, r AddVolumeRequest) (op Operation, err err
 			return op, fail(400, "volume must be at least 256 KiB")
 		}
 	}
-	v, e := volume.New(path, r.SizeBytes, class)
+	v, staged, e := s.openAddedVolume(path, class, r, c, id, actor)
 	if e != nil {
 		return op, e
+	}
+	if staged != (volume.ID{}) {
+		op.VolumeID, op.Recovery = staged.String(), true
+		return s.finishOperation(op, nil)
 	}
 	keep := false
 	defer func() {

@@ -42,3 +42,5 @@ func unmapVolumeFile(data []byte) error                       { return nil }
 type volumeAdvice struct{}
 
 func (*FileIO) prefetchVolumeRange(int, int) {}
+
+func (f *FileIO) AdmissionIdentity() (string, bool, error) { return "", false, ErrUnsupported }
