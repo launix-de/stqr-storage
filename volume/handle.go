@@ -517,7 +517,7 @@ func (h *Handle) mutate(op uint8, k Key, offset, length uint64, src io.Reader, e
 			}
 		}
 		if attemptErr == nil && opts.reservation != nil && opts.patch == nil {
-			if opts.inputHash == nil && (knownReplay || opts.prepare != nil || op == opAppend) {
+			if opts.inputHash == nil && (knownReplay || opts.prepare != nil && opts.replicaPut == nil || op == opAppend) {
 				build := fingerprintCurrent
 				if knownReplay {
 					build = fingerprint

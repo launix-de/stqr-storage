@@ -1063,23 +1063,17 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 			}
 			defer pin.Close()
 			transferPin = pin
-			metadata, ok := s.reserveOperationMemory(ctx, pin.ExtentCount()*128+1024)
-			if !ok {
-				return result, client.ErrWouldBlock
-			}
-			defer metadata.Release()
-			stream, streamErr := newCowStream(&cowSnapshot{Info: pin.Info(), Extents: pin.Extents(), Data: pin})
-			if streamErr != nil {
-				return result, streamErr
-			}
-			header.Opcode, header.OwnerOperation = 1, replicaOpcode(opcode)
-			header.Offset, header.Length = 0, uint64(stream.length)
-			info := record.Request.Result.Info
-			header.Snapshot = &info
+			header.OwnerOperation = replicaOpcode(opcode)
+			// A retry can straddle a placement change. Replicate the prepared generation.
+			header.Options.Generation = record.Request.Result.Info.Generation
 			header.Expected = nil
 			header.Options.ExpectedLength, header.Options.Compare = nil, nil
 			header.Options.CompareOffset, header.Options.CreateOnly, header.Options.WholeObject = 0, false, false
-			src = stream
+			if exists && !old.Deleted && old.Generation != 0 && !opt.WholeObject && length > 0 && s.replicas.supportsDeltas(replicatedEntry) {
+				header.Base = &old
+				header.Opcode, header.Offset = 2, record.Request.Result.Offset
+				src = io.NewSectionReader(pin, int64(header.Offset), int64(length))
+			}
 		}
 		releaseResult := !retainResult
 		if record.State == volume.ReplicaPublished {
@@ -1113,7 +1107,12 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 		// overtaking this one. Its private payload is pinned by the source owner.
 		// Waiting for peer ACKs needs neither object/request guards nor opMu.
 		if record.State == volume.ReplicaPrepared {
-			e = s.replicas.preparePeers(ctx, replicatedEntry, header, src.(io.ReadSeeker))
+			if transferPin == nil || header.Base != nil {
+				e = s.replicas.preparePeers(ctx, replicatedEntry, header, src.(io.ReadSeeker))
+			}
+			if transferPin != nil && (header.Base == nil || errors.Is(e, errReplicaBase)) {
+				e = s.replicas.prepareImage(ctx, replicatedEntry, &header, transferPin)
+			}
 			// The stream is exhausted. A retained slice of the old allocation
 			// could otherwise make our own in-place publication wait on this pin.
 			transferPin.Close()

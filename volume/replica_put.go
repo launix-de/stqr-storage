@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package volume
 
-import "github.com/launix-de/stqr-storage/internal/stripelock"
+import (
+	"io"
+
+	"github.com/launix-de/stqr-storage/internal/stripelock"
+)
 
 type replicaPut struct {
 	record    RequestRecord
@@ -33,6 +37,18 @@ func (h *Handle) PrepareReplicaPut(record RequestRecord, operation uint8, source
 	opts.replicaPut = &replicaPut{record, operation}
 	err := h.restoreWithImport(record.Key, record.Result.Info, source, opts)
 	return record.Result, err
+}
+
+// PrepareReplicaRange applies the owner's bytes at the owner's offset.
+// Keep the original operation and receipt for replay and recovery, without
+// executing an append or comparing the client's predicate on the follower.
+func (h *Handle) PrepareReplicaRange(record RequestRecord, operation uint8, length uint64, src io.Reader, opts Options, binding ReplicaBinding) (Result, error) {
+	if record.ID == (ID{}) || (operation != opAppend && operation != opCAS) || record.Result.Info.Deleted || record.Result.Offset > record.Result.Info.Length || length > record.Result.Info.Length-record.Result.Offset {
+		return Result{}, ErrRange
+	}
+	opts.RequestID = record.ID
+	opts.replicaPut = &replicaPut{record, operation}
+	return h.PrepareMutation(opPutRange, record.Key, record.Result.Offset, length, src, nil, opts, binding)
 }
 
 // ExtentCount bounds the detached sparse map's allocation before Extents is

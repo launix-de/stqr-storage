@@ -765,7 +765,7 @@ func (s *Server) execute(m client.Message, ws *wsSession, contexts ...context.Co
 			s.control.ledger.mu.Unlock()
 		}
 		if s.scopes != nil {
-			caps |= client.CapabilityRangeHandoff | client.CapabilityExclusion | client.CapabilityControlRecovery | client.CapabilityVolumeRecovery | client.CapabilityRecoveryFenceClearance | client.CapabilityPhysicalQuotas | client.CapabilityReplication | client.CapabilityReplicaTopology | client.CapabilityCompactAuthority
+			caps |= client.CapabilityRangeHandoff | client.CapabilityExclusion | client.CapabilityControlRecovery | client.CapabilityVolumeRecovery | client.CapabilityRecoveryFenceClearance | client.CapabilityPhysicalQuotas | client.CapabilityReplication | client.CapabilityReplicaTopology | client.CapabilityCompactAuthority | client.CapabilityReplicaDelta
 		}
 		if s.retiring() {
 			caps |= client.CapabilityRetiringNode
