@@ -6,7 +6,6 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"io"
@@ -164,7 +163,7 @@ func Start(c net.Conn, tx *Sender, offer string, reserve Reserve) (*Session, err
 	go func() {
 		defer s.Close()
 		// A partial owns its charge until it is discarded or handed to the reader.
-		r := Receiver{Reserve: reserve, Deliver: func(_ [16]byte, b []byte, credit *memorybudget.Credit) {
+		r := Receiver{Reserve: reserve, Deliver: func(_ uint64, b []byte, credit *memorybudget.Credit) {
 			select {
 			case s.frames <- &Frame{bytes.NewBuffer(b), credit}:
 			case <-s.done:
@@ -192,15 +191,6 @@ func (s *Session) WriteMessage(_ int, b []byte) error { return s.WriteParts(b) }
 func (s *Session) WriteParts(parts ...[]byte) error {
 	ctx, cancel := context.WithDeadline(context.Background(), s.deadline)
 	defer cancel()
-	select {
-	case <-s.tx.ready:
-	case <-s.tx.done:
-		return ErrClosed
-	case <-s.done:
-		return ErrClosed
-	case <-ctx.Done():
-		return ctx.Err()
-	}
 	return s.tx.Send(ctx, s.nextID(), parts)
 }
 
@@ -216,10 +206,8 @@ func (s *Session) SubmitRead(header, body []byte, release func()) error {
 		}
 	})
 }
-func (s *Session) nextID() [16]byte {
+func (s *Session) nextID() uint64 {
 	// Wire request IDs recur on continuations. Each frame needs its own identity.
-	var id [16]byte
 	s.serial++
-	binary.BigEndian.PutUint64(id[:], s.serial)
-	return id
+	return s.serial
 }

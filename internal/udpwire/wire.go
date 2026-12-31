@@ -15,10 +15,10 @@ import (
 	"strings"
 )
 
-const Version = "stqr3"
+const Version = "stqr3.2"
 const (
 	tag        = 16
-	prefix     = tag + 40
+	prefix     = tag + 32
 	reportSize = tag + 32 + Slots/8
 	maxPayload = 48 << 10
 )
@@ -131,6 +131,7 @@ func (c *Client) Run(r *Receiver) error {
 	}
 	in := packetReader{client: c, receiver: r}
 	read := in.read
+	var reply [reportSize]byte
 	var counter, round uint64
 	var since int
 	for {
@@ -163,11 +164,11 @@ func (c *Client) Run(r *Receiver) error {
 				return err
 			}
 		case m != nil:
-			if err = r.commit(f, m, uint64(c.payload)); err != nil {
+			if err = r.commit(f, m); err != nil {
 				return err
 			}
 			since++
-			if since < 8 && f.Offset+uint64(n-prefix) < f.Total {
+			if since < 8 && m.left != 0 {
 				continue
 			}
 		default:
@@ -175,7 +176,6 @@ func (c *Client) Run(r *Receiver) error {
 		}
 		counter++
 		since = 0
-		var reply [reportSize]byte
 		order.PutUint64(reply[tag:], counter)
 		order.PutUint64(reply[24:], r.next)
 		order.PutUint64(reply[32:], r.high)

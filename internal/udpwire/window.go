@@ -76,16 +76,18 @@ func (w *Window) Missing(emit func(uint64)) {
 // Fragment identifies a position within the message independently of Seq.
 // Retransmissions preserve both coordinates.
 type Fragment struct {
-	Seq           uint64
-	ID            [16]byte
-	Offset, Total uint64
+	Seq          uint64
+	ID           uint64
+	Index, Total uint64
 }
 
 type partial struct {
-	data   []byte
-	seen   []uint64
-	left   int
-	credit *memorybudget.Credit
+	data      []byte
+	seen      []uint64
+	left      int
+	credit    *memorybudget.Credit
+	first     [1]uint64
+	committed bool
 }
 
 // Receiver writes directly into the eventual message allocation. Reserve
@@ -93,8 +95,8 @@ type partial struct {
 type Receiver struct {
 	Window
 	Reserve Reserve
-	Deliver func([16]byte, []byte, *memorybudget.Credit)
-	pending map[[16]byte]*partial
+	Deliver func(uint64, []byte, *memorybudget.Credit)
+	pending map[uint64]*partial
 }
 
 func (r *Receiver) Close() {
@@ -108,46 +110,52 @@ func (r *Receiver) Accept(f Fragment, data []byte) error {
 	if r.Has(f.Seq) {
 		return nil
 	}
-	m, err := r.prepare(f, len(data), Payload)
+	m, dst, err := r.prepare(f, len(data), Payload)
 	if err != nil {
 		return err
 	}
-	copy(m.data[f.Offset:], data)
-	return r.commit(f, m, Payload)
+	copy(dst, data)
+	return r.commit(f, m)
 }
 
 // prepare only lends a previously uncommitted range to recvmsg. Authentication
 // must succeed before commit makes it visible or marks the packet received.
-func (r *Receiver) prepare(f Fragment, n int, unit uint64) (*partial, error) {
-	if f.Seq-r.next >= Slots || f.Seq == ^uint64(0) || f.Offset >= f.Total || f.Offset%unit != 0 || n != int(min(unit, f.Total-f.Offset)) || uint64(f.Total) > uint64(^uint(0)>>1) {
-		return nil, ErrWindow
+func (r *Receiver) prepare(f Fragment, n int, unit uint64) (*partial, []byte, error) {
+	hi, off := bits.Mul64(f.Index, unit)
+	if f.Seq-r.next >= Slots || f.Seq == ^uint64(0) || hi != 0 || off >= f.Total || n != int(min(unit, f.Total-off)) || f.Total > uint64(^uint(0)>>1) {
+		return nil, nil, ErrWindow
 	}
 	m := r.pending[f.ID]
 	if m == nil {
 		if len(r.pending) >= Slots {
-			return nil, ErrWindow
+			return nil, nil, ErrWindow
 		}
 		count := 1 + (int(f.Total)-1)/int(unit)
 		words := 1 + (count-1)/64
 		credit, ok := r.Reserve(f.Total + uint64(words)*8 + 4096)
 		if !ok {
-			return nil, ErrCapacity
+			return nil, nil, ErrCapacity
 		}
-		m = &partial{data: make([]byte, int(f.Total)), left: count, seen: make([]uint64, words), credit: credit}
+		m = &partial{data: make([]byte, int(f.Total)), left: count, credit: credit}
+		m.seen = m.first[:]
+		if words > 1 {
+			m.seen = make([]uint64, words)
+		}
 		if r.pending == nil {
-			r.pending = make(map[[16]byte]*partial)
+			r.pending = make(map[uint64]*partial)
 		}
 		r.pending[f.ID] = m
 	}
-	i := f.Offset / unit
+	i := f.Index
 	if len(m.data) != int(f.Total) || m.seen[i/64]&(1<<(i%64)) != 0 {
-		return nil, ErrWindow
+		return nil, nil, ErrWindow
 	}
-	return m, nil
+	return m, m.data[off : off+uint64(n)], nil
 }
-func (r *Receiver) commit(f Fragment, m *partial, unit uint64) error {
-	i := f.Offset / unit
+func (r *Receiver) commit(f Fragment, m *partial) error {
+	i := f.Index
 	m.seen[i/64] |= 1 << (i % 64)
+	m.committed = true
 	m.left--
 	if err := r.Mark(f.Seq); err != nil {
 		return err

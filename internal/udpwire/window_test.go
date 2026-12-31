@@ -13,17 +13,17 @@ func TestSparseWindow(t *testing.T) {
 	for _, start := range []uint64{100, Slots - 2} {
 		var got []byte
 		pool := memorybudget.New(1 << 20)
-		r := Receiver{Window: NewWindow(start), Reserve: func(n uint64) (*memorybudget.Credit, bool) { return pool.TryReserve(nil, n) }, Deliver: func(id [16]byte, p []byte, credit *memorybudget.Credit) {
+		r := Receiver{Window: NewWindow(start), Reserve: func(n uint64) (*memorybudget.Credit, bool) { return pool.TryReserve(nil, n) }, Deliver: func(id uint64, p []byte, credit *memorybudget.Credit) {
 			defer credit.Release()
-			if !bytes.Equal(p[:Payload], bytes.Repeat([]byte{id[0]}, Payload)) || p[Payload] != id[0]+1 {
+			if !bytes.Equal(p[:Payload], bytes.Repeat([]byte{byte(id)}, Payload)) || p[Payload] != byte(id)+1 {
 				t.Fatal("corrupt message")
 			}
-			got = append(got, id[0])
+			got = append(got, byte(id))
 		}}
 		send := func(n uint64) {
 			a := byte('A' + n/2)
-			f := Fragment{start + n, [16]byte{a}, (n % 2) * Payload, Payload + 1}
-			if err := r.Accept(f, bytes.Repeat([]byte{a + byte(n%2)}, int(min(Payload, f.Total-f.Offset)))); err != nil {
+			f := Fragment{start + n, uint64(a), n % 2, Payload + 1}
+			if err := r.Accept(f, bytes.Repeat([]byte{a + byte(n%2)}, int(min(Payload, f.Total-f.Index*Payload)))); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -71,11 +71,12 @@ func TestFragmentBeyond32Bits(t *testing.T) {
 	for i := range parts {
 		parts[i] = span
 	}
-	offset := uint64(1)<<32 + 17
+	offset := (uint64(1)<<32)/Payload*Payload + Payload
 	total := uint64(len(parts)) << 20
-	m := message{parts: parts, offset: offset, total: total}
+	m := message{parts: parts, part: int(offset >> 20), within: int(offset % (1 << 20)), index: offset / Payload, offset: offset, total: total}
+	defer m.pins.Unpin()
 	pkt := m.fragment(&key{}, 1, Payload)
-	if order.Uint64(pkt.header[40:]) != offset || order.Uint64(pkt.header[48:]) != total || len(pkt.parts) != 1 || &pkt.parts[0][0] != &span[17] {
+	if order.Uint64(pkt.header[32:])*Payload != offset || order.Uint64(pkt.header[40:]) != total || len(pkt.parts) != 1 || &pkt.parts[0][0] != &span[offset%(1<<20)] {
 		t.Fatal("truncated fragment address")
 	}
 }
@@ -85,15 +86,16 @@ func TestAuthenticatedFragment(t *testing.T) {
 	tx.secret[0] = 42
 	rx.secret = tx.secret
 	m := message{total: 5, parts: [][]byte{[]byte("hello")}}
+	defer m.pins.Unpin()
 	pkt := m.fragment(&tx, 100, Payload)
 	h := pkt.header
 	if !rx.valid(h[:], pkt.parts...) {
 		t.Fatal("valid fragment rejected")
 	}
 	h = pkt.header
-	h[40] ^= 1
+	h[32] ^= 1
 	if rx.valid(h[:], pkt.parts...) {
-		t.Fatal("changed offset accepted")
+		t.Fatal("changed fragment index accepted")
 	}
 	h = pkt.header
 	if rx.valid(h[:], []byte("other")) {
@@ -103,5 +105,43 @@ func TestAuthenticatedFragment(t *testing.T) {
 	var other key
 	if other.valid(h[:], pkt.parts...) {
 		t.Fatal("wrong session accepted")
+	}
+}
+
+func TestFragmentIndexOverflow(t *testing.T) {
+	var r Receiver
+	// A wrapped offset of zero must be rejected before reserving storage.
+	if _, _, err := r.prepare(Fragment{ID: 1, Index: 1 << 63, Total: 1}, 1, 1200); err != ErrWindow {
+		t.Fatal(err)
+	}
+}
+
+func TestFragmentSpansStayImmutable(t *testing.T) {
+	var m message
+	var expected []byte
+	for i := 0; i < 300; i++ {
+		b := bytes.Repeat([]byte{byte(i)}, i%17*119)
+		m.parts = append(m.parts, b)
+		expected = append(expected, b...)
+	}
+	m.total = uint64(len(expected))
+	defer m.pins.Unpin()
+	var packets []*packet
+	var k key
+	for m.offset < m.total {
+		packets = append(packets, m.fragment(&k, uint64(len(packets)), Payload))
+	}
+	var got []byte
+	for i, p := range packets {
+		header := p.header
+		if !k.valid(header[:], p.parts...) || order.Uint64(header[32:]) != uint64(i) {
+			t.Fatalf("fragment %d changed", i)
+		}
+		for _, b := range p.parts {
+			got = append(got, b...)
+		}
+	}
+	if !bytes.Equal(got, expected) {
+		t.Fatal("payload spans changed")
 	}
 }

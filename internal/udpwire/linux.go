@@ -7,7 +7,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"net"
-	"runtime"
 	"syscall"
 	"unsafe"
 
@@ -34,20 +33,12 @@ func Open(local, remote net.IP) (*Sender, string, error) {
 		c.Close()
 		return nil, "", err
 	}
-	s := &Sender{conn: c, raw: raw, ip: remote, jobs: make(chan *message), ready: make(chan struct{}), stop: make(chan struct{}), done: make(chan struct{})}
+	s := &Sender{conn: c, raw: raw, ip: remote, jobs: make(chan *message), stop: make(chan struct{}), done: make(chan struct{})}
 	s.out.write = s.out.send
 	offer := s.k.offer(c.LocalAddr().(*net.UDPAddr).Port)
 	go s.run()
 	return s, offer, nil
 }
-
-type submission struct {
-	owner *message
-	pins  runtime.Pinner
-	short bool
-}
-
-func (b *submission) release() { b.pins.Unpin() }
 
 // The sender loop owns this reusable syscall descriptor. Only the data
 // referenced by its vectors needs to survive until error-queue completion.
@@ -70,8 +61,7 @@ func (o *sendState) send(fd uintptr) bool {
 	}
 }
 
-func (s *Sender) submit(peer *net.UDPAddr, batch []*packet) (*submission, error) {
-	job := &submission{owner: batch[0].owner}
+func (s *Sender) submit(peer *net.UDPAddr, batch []*packet) (bool, error) {
 	o := &s.out
 	count := len(batch)
 	for _, p := range batch {
@@ -83,7 +73,6 @@ func (s *Sender) submit(peer *net.UDPAddr, batch []*packet) (*submission, error)
 	vec := o.vectors[:count]
 	total, i := 0, 0
 	add := func(part []byte) {
-		job.pins.Pin(&part[0])
 		vec[i].Base = &part[0]
 		vec[i].SetLen(len(part))
 		total += len(part)
@@ -119,55 +108,58 @@ func (s *Sender) submit(peer *net.UDPAddr, batch []*packet) (*submission, error)
 	if err == nil && o.errno != 0 {
 		err = o.errno
 	}
-	if err != nil {
-		job.release()
-		return nil, err
-	}
-	job.short = o.n != uintptr(total)
-	return job, nil
+	return o.n != uintptr(total), err
 }
 
 func (s *Sender) receive(out chan<- event) {
 	defer close(out)
 	var ancillary [256]byte
-	var input [reportSize + 1]byte
-	for {
-		var e event
-		err := s.raw.Read(func(fd uintptr) bool {
-			for {
-				_, n, _, _, err := unix.Recvmsg(int(fd), nil, ancillary[:], unix.MSG_ERRQUEUE|unix.MSG_DONTWAIT)
-				if err == nil {
-					msgs, _ := unix.ParseSocketControlMessage(ancillary[:n])
-					for _, m := range msgs {
-						if m.Header.Level != unix.IPPROTO_IP || m.Header.Type != unix.IP_RECVERR || len(m.Data) < 16 || m.Data[4] != unix.SO_EE_ORIGIN_ZEROCOPY {
-							continue
-						}
-						e.first = binary.NativeEndian.Uint32(m.Data[8:])
-						e.last = binary.NativeEndian.Uint32(m.Data[12:])
+	var e event
+	var src unix.RawSockaddrInet4
+	v := unix.Iovec{Base: &e.data[0]}
+	v.SetLen(len(e.data))
+	msg := unix.Msghdr{Name: (*byte)(unsafe.Pointer(&src)), Iov: &v}
+	msg.SetIovlen(1)
+	read := func(fd uintptr) bool {
+		for {
+			_, n, _, _, err := unix.Recvmsg(int(fd), nil, ancillary[:], unix.MSG_ERRQUEUE|unix.MSG_DONTWAIT)
+			if err == nil {
+				for control := ancillary[:n]; len(control) > 0; {
+					h, data, rest, parseErr := unix.ParseOneSocketControlMessage(control)
+					if parseErr != nil {
+						break
+					}
+					control = rest
+					if h.Level == unix.IPPROTO_IP && h.Type == unix.IP_RECVERR && len(data) >= 16 && data[4] == unix.SO_EE_ORIGIN_ZEROCOPY {
+						e.first = binary.NativeEndian.Uint32(data[8:])
+						e.last = binary.NativeEndian.Uint32(data[12:])
 						return true
 					}
-					continue
 				}
-				if err == unix.EINTR {
-					continue
-				}
-				n, from, err := unix.Recvfrom(int(fd), input[:], unix.MSG_DONTWAIT)
-				if err == unix.EAGAIN {
-					return false
-				}
-				if err != nil {
-					continue
-				}
-				src, ok := from.(*unix.SockaddrInet4)
-				if !ok || n > reportSize {
-					continue
-				}
-				e.from = &net.UDPAddr{IP: src.Addr[:], Port: src.Port}
-				e.data = append([]byte(nil), input[:n]...)
-				return true
+				continue
 			}
-		})
-		if err != nil {
+			if err == unix.EINTR {
+				continue
+			}
+			msg.Namelen = unix.SizeofSockaddrInet4
+			size, _, errno := syscall.Syscall(unix.SYS_RECVMSG, fd, uintptr(unsafe.Pointer(&msg)), unix.MSG_DONTWAIT)
+			if errno == unix.EAGAIN {
+				return false
+			}
+			if errno != 0 || size > reportSize || msg.Namelen != unix.SizeofSockaddrInet4 || !s.ip.Equal(net.IP(src.Addr[:])) {
+				continue
+			}
+			e.port = int(order.Uint16((*[2]byte)(unsafe.Pointer(&src.Port))[:]))
+			if e.port == 0 {
+				continue
+			}
+			e.n = int(size)
+			return true
+		}
+	}
+	for {
+		e.port = 0
+		if s.raw.Read(read) != nil {
 			return
 		}
 		select {
@@ -220,18 +212,16 @@ func (in *packetReader) read(fd uintptr) bool {
 		return err != unix.EAGAIN
 	}
 	if n > prefix && n <= prefix+c.payload {
-		f := Fragment{Seq: order.Uint64(h[tag:]), ID: [16]byte(h[24:40]), Offset: order.Uint64(h[40:]), Total: order.Uint64(h[48:])}
+		f := Fragment{Seq: order.Uint64(h[tag:]), ID: order.Uint64(h[24:]), Index: order.Uint64(h[32:]), Total: order.Uint64(h[40:])}
 		if !r.Has(f.Seq) {
-			fresh := r.pending[f.ID] == nil
-			m, err := r.prepare(f, n-prefix, uint64(c.payload))
+			m, dst, err := r.prepare(f, n-prefix, uint64(c.payload))
 			if err == nil {
-				dst := m.data[int(f.Offset) : int(f.Offset)+n-prefix]
 				got, op := receiveInto(fd, in.actual[:], dst, 0)
 				in.err = op
 				if got == n && in.actual == in.header && c.k.valid(in.actual[:], dst) {
 					in.f, in.m = f, m
 				} else {
-					if fresh {
+					if !m.committed {
 						delete(r.pending, f.ID)
 						m.credit.Release()
 					}

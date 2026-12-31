@@ -10,14 +10,9 @@ import (
 func Open(local, remote net.IP) (*Sender, string, error) { return nil, "", ErrClosed }
 
 type sendState struct{}
-type submission struct {
-	owner *message
-	short bool
-}
 
-func (b *submission) release()                                        {}
-func (s *Sender) submit(*net.UDPAddr, []*packet) (*submission, error) { return nil, ErrClosed }
-func (s *Sender) receive(out chan<- event)                            { close(out) }
+func (s *Sender) submit(*net.UDPAddr, []*packet) (bool, error) { return false, ErrClosed }
+func (s *Sender) receive(out chan<- event)                     { close(out) }
 
 func routePayload(*net.UDPConn) int { return Payload }
 

@@ -5,21 +5,27 @@ import (
 	"context"
 	"crypto/rand"
 	"net"
+	"runtime"
 	"sync"
 	"syscall"
 )
 
 type message struct {
-	id                 [16]byte
-	parts              [][]byte
-	total, offset      uint64
-	finish             func(error)
-	outstanding, users int
+	id                   uint64
+	parts                [][]byte
+	descriptors          []packet
+	vectors              [][]byte
+	part                 int
+	within               int
+	pins                 runtime.Pinner
+	total, offset, index uint64
+	finish               func(error)
+	outstanding, users   int
 }
 
 type event struct {
-	from        *net.UDPAddr
-	data        []byte
+	port, n     int
+	data        [reportSize + 1]byte
 	first, last uint32
 }
 type Sender struct {
@@ -28,7 +34,6 @@ type Sender struct {
 	raw        syscall.RawConn
 	ip         net.IP
 	k          key
-	ready      chan struct{}
 	jobs       chan *message
 	stop, done chan struct{}
 	once       sync.Once
@@ -40,7 +45,7 @@ func (s *Sender) Close() {
 
 // Send borrows parts until BOTH the receiver has acknowledged every fragment
 // and the kernel has released every submission, including retransmissions.
-func (s *Sender) Send(ctx context.Context, id [16]byte, parts [][]byte) error {
+func (s *Sender) Send(ctx context.Context, id uint64, parts [][]byte) error {
 	done := make(chan error, 1)
 	if err := s.Submit(ctx, id, parts, func(err error) { done <- err }); err != nil {
 		return err
@@ -56,7 +61,7 @@ func (s *Sender) Send(ctx context.Context, id [16]byte, parts [][]byte) error {
 
 // Submit transfers immutable slices until finish runs. The callback runs on
 // the sender event loop and must never wait for another network operation.
-func (s *Sender) Submit(ctx context.Context, id [16]byte, parts [][]byte, finish func(error)) error {
+func (s *Sender) Submit(ctx context.Context, id uint64, parts [][]byte, finish func(error)) error {
 	m := &message{id: id, parts: parts, finish: finish}
 	for _, part := range parts {
 		if uint64(len(part)) > ^uint64(0)-m.total {
@@ -85,29 +90,49 @@ type packet struct {
 }
 
 func (m *message) fragment(k *key, seq uint64, payload uint32) *packet {
-	p := &packet{owner: m}
+	// Allocate descriptors in window-sized runs. Their headers stay immutable
+	// through both ACK and socket completion, including retransmissions.
+	if len(m.descriptors) == 0 {
+		count := 1 + (m.total-m.offset-1)/uint64(payload)
+		m.descriptors = make([]packet, min(count, 128))
+		if m.offset == 0 && len(m.parts) > 8 {
+			// Each span adds at most one vector beyond the fragment boundaries.
+			m.vectors = make([][]byte, 0, len(m.parts)+int(min(count, uint64(len(m.parts)))))
+		}
+		m.pins.Pin(&m.descriptors[0])
+	}
+	p := &m.descriptors[0]
+	m.descriptors = m.descriptors[1:]
+	p.owner = m
 	p.parts = p.inline[:0]
 	h := p.header[:]
 	order.PutUint64(h[tag:], seq)
-	copy(h[24:], m.id[:])
-	order.PutUint64(h[40:], m.offset)
-	order.PutUint64(h[48:], m.total)
-	skip := m.offset
+	order.PutUint64(h[24:], m.id)
+	order.PutUint64(h[32:], m.index)
+	m.index++
+	order.PutUint64(h[40:], m.total)
 	n := int(min(uint64(payload), m.total-m.offset))
 	m.offset += uint64(n)
 	m.outstanding++
-	for _, b := range m.parts {
-		if skip >= uint64(len(b)) {
-			skip -= uint64(len(b))
-			continue
+	if len(m.vectors) < cap(m.vectors) {
+		p.parts = m.vectors[:0]
+	}
+	for n > 0 {
+		b := m.parts[m.part][m.within:]
+		take := min(n, len(b))
+		if take > 0 {
+			p.parts = append(p.parts, b[:take])
+			n -= take
 		}
-		chunk := b[int(skip) : int(skip)+min(n, len(b)-int(skip))]
-		p.parts = append(p.parts, chunk)
-		n -= len(chunk)
-		if n == 0 {
-			break
+		if take == len(b) {
+			m.part++
+			m.within = 0
+		} else {
+			m.within += take
 		}
-		skip = 0
+	}
+	if cap(m.vectors) > 0 {
+		m.vectors = p.parts[len(p.parts):]
 	}
 	k.sign(h, p.parts...)
 	return p
@@ -134,12 +159,14 @@ func (s *Sender) run() {
 	var base, next, report, round, lastRepair, announced uint64
 	var mark [tag + 16]byte
 	var serial uint32
-	pending := make(map[uint32]*submission)
+	pending := make(map[uint32]*message)
 	window, flight := 32, 0
+	batchLimit := 5
 	var failed error
 	finish := func(m *message) {
 		if m.outstanding == 0 && m.users == 0 && m.offset == m.total && active[m] {
 			delete(active, m)
+			m.pins.Unpin()
 			m.finish(nil)
 		}
 	}
@@ -147,14 +174,14 @@ func (s *Sender) run() {
 		if len(pending) >= Slots {
 			return ErrWindow
 		}
-		job, err := s.submit(peer, batch)
+		short, err := s.submit(peer, batch)
 		if err != nil {
 			return err
 		}
-		pending[serial] = job
+		pending[serial] = batch[0].owner
 		serial++
-		job.owner.users++
-		if job.short {
+		batch[0].owner.users++
+		if short {
 			return ErrClosed
 		}
 		return nil
@@ -162,10 +189,9 @@ func (s *Sender) run() {
 	release := func(e event) {
 		for id := e.first; ; id++ {
 			if job := pending[id]; job != nil {
-				job.release()
 				delete(pending, id)
-				job.owner.users--
-				finish(job.owner)
+				job.users--
+				finish(job)
 			}
 			if id == e.last {
 				break
@@ -183,9 +209,11 @@ func (s *Sender) run() {
 		s.k.sign(mark[:])
 		_, failed = s.conn.WriteToUDP(mark[:], peer)
 	}
+	var e event
+	var ok bool
 	for failed == nil {
 		var jobs chan *message
-		if len(active) < 32 {
+		if peer != nil && len(active) < 32 {
 			jobs = s.jobs
 		}
 		select {
@@ -193,22 +221,28 @@ func (s *Sender) run() {
 			failed = ErrClosed
 			continue
 		case m := <-jobs:
+			// Every retransmission references the same immutable parts.
+			for _, part := range m.parts {
+				if len(part) > 0 {
+					m.pins.Pin(&part[0])
+				}
+			}
 			active[m] = true
 			queue = append(queue, m)
 			if flight >= window || next-base == Slots {
 				progress()
 			}
-		case e, ok := <-events:
+		case e, ok = <-events:
 			if !ok {
 				failed = ErrClosed
 				continue
 			}
-			if e.from == nil {
+			if e.port == 0 {
 				release(e)
 				continue
 			}
-			p := e.data
-			if !s.ip.Equal(e.from.IP) || !s.k.valid(p) {
+			p := e.data[:e.n]
+			if !s.k.valid(p) {
 				continue
 			}
 			if peer == nil {
@@ -220,16 +254,15 @@ func (s *Sender) run() {
 							continue
 						}
 					}
-					candidate = e.from.Port
-					_, _ = s.conn.WriteToUDP(challenge[:], e.from)
+					candidate = e.port
+					_, _ = s.conn.WriteToUDP(challenge[:], &net.UDPAddr{IP: s.ip, Port: e.port})
 				}
-				if e.from.Port == candidate && len(p) == len(challenge) && p[tag] == 2 && string(p[tag+1:]) == string(challenge[tag+1:]) {
-					peer = e.from
-					close(s.ready)
+				if e.port == candidate && len(p) == len(challenge) && p[tag] == 2 && string(p[tag+1:]) == string(challenge[tag+1:]) {
+					peer = &net.UDPAddr{IP: s.ip, Port: e.port}
 				}
 				continue
 			}
-			if e.from.Port != peer.Port || len(p) != reportSize {
+			if e.port != peer.Port || len(p) != reportSize {
 				continue
 			}
 			tick, lo, hi := order.Uint64(p[tag:]), order.Uint64(p[24:]), order.Uint64(p[32:])
@@ -239,14 +272,18 @@ func (s *Sender) run() {
 			report = tick
 			// Each report contains the global cursor plus the sparse receipt ring.
 			// Retire complete messages even when the cursor is held by an older gap.
-			var gaps []*packet
+			var gaps [8]*packet
+			ngaps := 0
 			for seq := base; seq < hi; seq++ {
 				pkt := ring[seq%Slots]
 				if pkt == nil {
 					continue
 				}
 				if seq >= lo && order.Uint64(p[40+8*(seq%Slots/64):])&(1<<(seq%64)) == 0 {
-					gaps = append(gaps, pkt)
+					if ngaps < len(gaps) {
+						gaps[ngaps] = pkt
+						ngaps++
+					}
 					continue
 				}
 				ring[seq%Slots] = nil
@@ -259,10 +296,10 @@ func (s *Sender) run() {
 			}
 			// Repair only once per echoed watermark, even with repeated sparse reports.
 			marker := order.Uint64(p[reportSize-8:])
-			if len(gaps) > 0 && marker > lastRepair && marker <= round {
+			if ngaps > 0 && marker > lastRepair && marker <= round {
 				window = max(8, window/2)
 				lastRepair = round
-				for _, pkt := range gaps[:min(len(gaps), 8)] {
+				for _, pkt := range gaps[:ngaps] {
 					if failed = transmit([]*packet{pkt}); failed != nil {
 						break
 					}
@@ -270,7 +307,7 @@ func (s *Sender) run() {
 				if failed == nil {
 					progress()
 				}
-			} else if len(gaps) == 0 {
+			} else if ngaps == 0 {
 				window = min(128, window+1)
 			}
 		}
@@ -281,7 +318,7 @@ func (s *Sender) run() {
 			queue = queue[:len(queue)-1]
 			var temp [5]*packet
 			batch := temp[:0]
-			for len(batch) < 5 && flight < window && next-base < Slots && m.offset < m.total {
+			for len(batch) < batchLimit && flight < window && next-base < Slots && m.offset < m.total {
 				pkt := m.fragment(&s.k, next, payload)
 				ring[next%Slots] = pkt
 				next++
@@ -295,6 +332,17 @@ func (s *Sender) run() {
 				queue = append(queue, m)
 			}
 			failed = transmit(batch)
+			// Linux can reject an entire GSO send when the source spans
+			// exceed the skb fragment budget. The rejected call consumes
+			// no completion ID. Resubmit only these exact datagrams.
+			if failed == syscall.EMSGSIZE && len(batch) > 1 {
+				batchLimit = 1
+				for i := range batch {
+					if failed = transmit(batch[i : i+1]); failed != nil {
+						break
+					}
+				}
+			}
 			// Full windows also produce regular bitmap reports. Avoid echoing
 			// every report with an extra watermark while packets keep flowing.
 			if failed == nil && (len(queue) == 0 || next-base == Slots || (flight >= window && next-announced >= uint64(window/2))) {
@@ -305,11 +353,12 @@ func (s *Sender) run() {
 	// Cancellation retires application ownership, never kernel ownership.
 	for len(pending) > 0 {
 		e := <-events
-		if e.from == nil {
+		if e.port == 0 {
 			release(e)
 		}
 	}
 	for m := range active {
+		m.pins.Unpin()
 		m.finish(failed)
 	}
 }

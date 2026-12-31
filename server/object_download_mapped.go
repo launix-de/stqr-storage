@@ -8,6 +8,7 @@ import (
 	"io"
 	"sync"
 	"time"
+	"unsafe"
 
 	"github.com/gorilla/websocket"
 	"github.com/launix-de/stqr-storage/client"
@@ -21,6 +22,31 @@ var errObjectResponseSent = errors.New("object response already sent")
 // flush up to two frames plus a buffer boundary. 16 segments leave room for
 // headers and final framing. More fragmented views capture that checked snapshot.
 const maxMappedDownloadSegments = 16
+
+// A 48 KiB fragment needs at most 13 pages plus packet and reply
+// headers if each interior boundary starts on a page or continues
+// the previous range. The first and last pages may be partial.
+func mappedDownloadFits(view volume.ReadView, udp bool) bool {
+	if !udp {
+		return len(view.Segments) <= maxMappedDownloadSegments
+	}
+	if len(view.Segments) <= 2 {
+		return true
+	}
+	var end uintptr
+	for i, part := range view.Segments {
+		// Even virtually contiguous spans consume separate iovecs.
+		if i > 0 && i+1 < len(view.Segments) && part.Length < volume.PageSize {
+			return false
+		}
+		start := uintptr(unsafe.Pointer(unsafe.SliceData(part.Data)))
+		if i != 0 && start != end && (start|end)%volume.PageSize != 0 {
+			return false
+		}
+		end = start + uintptr(part.Length)
+	}
+	return true
+}
 
 type borrowedWriteResult struct {
 	transferred uint64
@@ -55,7 +81,8 @@ func (job borrowedWriteJob) run() borrowedWriteResult {
 	defer stop()
 
 	if udp, ok := ws.conn.(*udpwire.Session); ok {
-		parts := [][]byte{job.header}
+		parts := make([][]byte, 1, 1+len(job.view.Segments))
+		parts[0] = job.header
 		for _, segment := range job.view.Segments {
 			if segment.Data == nil {
 				for n := segment.Length; n > 0; {
@@ -147,7 +174,7 @@ func (ws *wsSession) directObjectDownload(ctx context.Context, m client.Message,
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if len(view.Segments) > maxMappedDownloadSegments {
+		if _, udp := ws.conn.(*udpwire.Session); !mappedDownloadFits(view, udp) {
 			// Keep the captured snapshot. Do not release the handle and
 			// ask dispatch to read it a second time. One owned segment also
 			// stays within the native WebSocket fragmentation bound.

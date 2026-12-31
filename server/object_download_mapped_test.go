@@ -495,3 +495,20 @@ func TestMappedDownloadReadyKeyOvertakesBlockedKey(t *testing.T) {
 		}
 	}
 }
+
+func TestMappedDownloadSegmentBudget(t *testing.T) {
+	buf := make([]byte, 1<<20)
+	var view volume.ReadView
+	for i := 0; i < len(buf); i += volume.PageSize {
+		view.Segments = append(view.Segments, volume.ReadSegment{Data: buf[i : i+volume.PageSize], Length: volume.PageSize})
+	}
+	if !mappedDownloadFits(view, true) || mappedDownloadFits(view, false) {
+		t.Fatal("contiguous pages have different UDP and WebSocket budgets")
+	}
+	for i := range view.Segments {
+		view.Segments[i] = volume.ReadSegment{Data: buf[2*i : 2*i+1], Length: 1}
+	}
+	if mappedDownloadFits(view, true) {
+		t.Fatal("unbounded scatter list")
+	}
+}

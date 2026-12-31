@@ -14,8 +14,10 @@ import (
 	"net"
 	"net/http/httptest"
 	"os"
+	"runtime"
 	"slices"
 	"strconv"
+	"syscall"
 	"testing"
 	"time"
 
@@ -165,22 +167,55 @@ func TestUDPTransportComparison(t *testing.T) {
 			if _, err = c.Put(ctx, id, data, client.PutOptions{}); err != nil {
 				t.Fatal(err)
 			}
-			var times []time.Duration
-			var elapsed time.Duration
-			for j := 0; j < 105; j++ {
-				start := time.Now()
-				got, _, e := c.Get(ctx, id)
-				d := time.Since(start)
-				if e != nil || !bytes.Equal(got, data) {
-					t.Fatal(n, e)
-				}
-				if j >= 5 {
-					times = append(times, d)
-					elapsed += d
-				}
+			next := bytes.Repeat([]byte{28}, n)
+			count := 100
+			if n == 4096 {
+				count = 400
 			}
-			slices.Sort(times)
-			t.Logf("%s %d bytes %.0f MiB/s p50 %v p99 %v", endpoint, n, 100*float64(n)/1048576/elapsed.Seconds(), times[49], times[98])
+			for _, op := range []string{"GET", "CAS"} {
+				times := make([]time.Duration, 0, count)
+				var elapsed time.Duration
+				var before, after runtime.MemStats
+				var startCPU, endCPU syscall.Rusage
+				for j := -8; j < count; j++ {
+					if j == 0 {
+						runtime.ReadMemStats(&before)
+						if err := syscall.Getrusage(syscall.RUSAGE_SELF, &startCPU); err != nil {
+							t.Fatal(err)
+						}
+					}
+					var got []byte
+					start := time.Now()
+					if op == "GET" {
+						got, _, err = c.Get(ctx, id)
+					} else {
+						_, err = c.CAS(ctx, id, 0, data, next, client.CASOptions{})
+						data, next = next, data
+					}
+					d := time.Since(start)
+					if err != nil {
+						t.Fatal(op, n, err)
+					}
+					if op == "GET" && !bytes.Equal(got, data) {
+						t.Fatal("incorrect GET payload", n)
+					}
+					if j >= 0 {
+						times = append(times, d)
+						elapsed += d
+					}
+				}
+				if err := syscall.Getrusage(syscall.RUSAGE_SELF, &endCPU); err != nil {
+					t.Fatal(err)
+				}
+				runtime.ReadMemStats(&after)
+				got, _, err := c.Get(ctx, id)
+				if err != nil || !bytes.Equal(got, data) {
+					t.Fatal("readback", op, n, err)
+				}
+				slices.Sort(times)
+				cpu := endCPU.Utime.Nano() + endCPU.Stime.Nano() - startCPU.Utime.Nano() - startCPU.Stime.Nano()
+				t.Logf("%s %s %d bytes %.1f MiB/s p50 %v p99 %v %d allocs/op %d B/op %d CPU us/op", endpoint, op, n, float64(count*n)/1048576/elapsed.Seconds(), times[count/2], times[count*99/100-1], (after.Mallocs-before.Mallocs)/uint64(count), (after.TotalAlloc-before.TotalAlloc)/uint64(count), cpu/int64(count)/1000)
+			}
 		}
 		c.Close()
 	}
