@@ -208,7 +208,7 @@ impl Client {
         Ok(r)
     }
     pub fn ping(&self, nonce: u64) -> Result<()> {
-        if self.control(2, &nonce.to_le_bytes())?.body != nonce.to_le_bytes() {
+        if self.control(2, &nonce.to_le_bytes())?.body.as_ref() != nonce.to_le_bytes() {
             return Err(Error::Protocol);
         }
         Ok(())

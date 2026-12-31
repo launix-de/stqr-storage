@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::*;
 use std::net::TcpStream;
-use tungstenite::{client::IntoClientRequest, stream::MaybeTlsStream, Message, WebSocket};
+use tungstenite::{client::IntoClientRequest, stream::MaybeTlsStream, Bytes, Message, WebSocket};
 use url::Url;
 
 pub(crate) const CHUNK: usize = 1 << 20;
@@ -114,7 +114,7 @@ impl<'a> Read<'a> {
 pub struct Reply {
     pub status: u64,
     pub patch: Vec<u8>,
-    pub body: Vec<u8>,
+    pub body: Bytes,
     pub stream: Vec<u8>,
 }
 impl Reply {
@@ -164,14 +164,14 @@ pub fn challenge(u: &Url, user: &str, timeout: Duration) -> Result<Challenge> {
         .into();
     Ok(agent.get(q.as_str()).call()?.body_mut().read_json()?)
 }
-type Frame = (u8, u16, Id16, Vec<u8>);
+type Frame = (u8, u16, Id16, Bytes);
 pub struct Session {
     socket: WebSocket<MaybeTlsStream<TcpStream>>,
     pub node: Id16,
     pub cluster: Id16,
     pub bucket: Id16,
     pub marks: HashMap<Id16, u64>,
-    pub events: std::collections::VecDeque<(u16, Vec<u8>)>,
+    pub events: std::collections::VecDeque<(u16, Bytes)>,
 }
 impl Session {
     pub fn open(
@@ -258,13 +258,17 @@ impl Session {
         if b.len() > (16 << 20) - 20 {
             return Err(Error::WireLimit);
         }
-        let mut msg = Vec::with_capacity(20 + b.len());
-        msg.extend([1, kind]);
-        msg.extend(op.to_le_bytes());
-        msg.extend(id);
+        let mut msg = Self::frame(kind, op, id, b.len());
         msg.extend(b);
         self.socket.send(Message::Binary(msg.into()))?;
         Ok(())
+    }
+    fn frame(kind: u8, op: u16, id: Id16, size: usize) -> Vec<u8> {
+        let mut msg = Vec::with_capacity(20 + size);
+        msg.extend([1, kind]);
+        msg.extend(op.to_le_bytes());
+        msg.extend(id);
+        msg
     }
     fn mark(&mut self, raw: &[u8]) -> Result<()> {
         let mut d = Read(raw);
@@ -296,23 +300,25 @@ impl Session {
             match op {
                 0x11a => self.mark(d.0)?,
                 0x112 | 0x113 if self.events.len() < 32 => {
-                    self.events.push_back((op, d.0.to_vec()))
+                    self.events.push_back((op, b.slice_ref(d.0)))
                 }
                 0x112 | 0x113 => return Err(Error::Resync),
                 _ => return Err(Error::Offline),
             }
             return Ok(None);
         }
-        Ok(Some((kind, op, id, d.0.to_vec())))
+        Ok(Some((kind, op, id, b.slice_ref(d.0))))
     }
     pub fn call(&mut self, op: u16, id: Id16, body: &[u8], upload: &[u8]) -> Result<Reply> {
         self.send(1, op, id, body)?;
         for (i, p) in upload.chunks(CHUNK).enumerate() {
-            let mut b = id.to_vec();
+            // Transfer id, total, offset and up to three bytes of length.
+            let mut b = Self::frame(4, op, random()?, 35 + p.len());
+            b.extend(id);
             b.u64(upload.len() as u64);
             b.u64((i * CHUNK) as u64);
             b.blob(p);
-            self.send(4, op, random()?, &b)?;
+            self.socket.send(Message::Binary(b.into()))?;
         }
         let mut stream = vec![];
         let mut total = None;
@@ -375,7 +381,7 @@ impl Session {
             return Ok(Reply {
                 status,
                 patch,
-                body: d.0.to_vec(),
+                body: raw.slice_ref(d.0),
                 stream,
             });
         }
