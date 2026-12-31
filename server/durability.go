@@ -59,6 +59,8 @@ func (p progress) remaining(g uint64) progress {
 }
 
 type bucketDurability struct {
+	deliveries        map[volume.ID]*replicaDelivery
+	delivered         map[replicaDisk][]deliveryMark
 	localCuts         map[*volume.Volume]progress
 	peerCuts          map[replicaDisk]progress
 	peers             map[replicaDisk]uint64
@@ -150,7 +152,7 @@ func (s *Server) durabilityResponse(status int, result []byte, bucket volume.ID)
 	for v, g := range b.volumes {
 		refs = append(refs, durabilityVolume{v, g})
 	}
-	confirmed := len(b.peers) == 0
+	confirmed := len(b.peers) == 0 && len(b.deliveries) == 0
 	d.mu.Unlock()
 	for _, ref := range refs {
 		if !ref.v.TryIsDurableThrough(ref.generation) {
@@ -256,7 +258,7 @@ func (s *Server) pruneDurability() {
 	d.mu.Lock()
 	work := make([]cleanup, 0, len(d.buckets))
 	for _, state := range d.buckets {
-		if len(state.peers) != 0 || len(state.volumes) == 0 {
+		if len(state.deliveries) != 0 || len(state.peers) != 0 || len(state.volumes) == 0 {
 			continue
 		}
 		item := cleanup{state: state, cut: state.sequence}

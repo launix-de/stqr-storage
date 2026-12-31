@@ -76,6 +76,8 @@ type Server struct {
 	writeEpochProofPath    string
 	writeEpochReady        bool
 	writeEpochRestored     bool
+	recheckFollowers       map[volume.ID]bool
+	recheckReplicas        bool
 	started                time.Time
 	netIn, netOut          atomic.Uint64
 	sequence               atomic.Uint64
@@ -86,6 +88,7 @@ type Server struct {
 	challenges             map[string]authChallenge
 	frontendGrants         map[client.ID]frontendGrant
 	wsMu                   sync.Mutex
+	inboundPeers           sync.Map // client.ID -> accepted duplex peer session
 	sockets                map[*wsSession]struct{}
 	socketIDs              map[client.ID]struct{} // protected by wsMu until all request workers exit
 	latest                 atomic.Pointer[client.StatsSnapshot]
@@ -290,6 +293,9 @@ func Open(opts Options) (s *Server, err error) {
 		}
 	}
 	s.restoreWritebackEpoch(epochProof)
+	if !s.writeEpochRestored && len(s.volumes) > 0 {
+		s.recheckReplicas = true
+	}
 	newSystem := s.system == nil
 	if newSystem {
 		v, e := volume.New(filepath.Join(s.volumesDir, "admin"), c.SystemVolumeBytes, volume.HDD)

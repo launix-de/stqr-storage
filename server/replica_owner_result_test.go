@@ -6,7 +6,6 @@ import (
 	"context"
 
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"sync/atomic"
@@ -52,7 +51,7 @@ func TestOwnerResultPutRepairsReplicaAndPreservesRetry(t *testing.T) {
 		if err == nil && op == peerReplicaForget && drop.Load() {
 			d := client.Decoder{B: body}
 			var header replicaHeader
-			if json.Unmarshal(d.Blob(), &header) != nil || header.Request.ID != casOpts.RequestID {
+			if decodeReplicaHeader(d.Blob(), &header) != nil || header.Request.ID != casOpts.RequestID {
 				return reply, err
 			}
 			select {
@@ -216,7 +215,7 @@ func TestOwnerResultPutSplitFrames(t *testing.T) {
 	var wire [19]byte
 	binary.LittleEndian.PutUint64(wire[8:16], 3)
 	copy(wire[16:], "end")
-	spool, err := s.newReplicaPayload(store, header)
+	spool, err := s.newReplicaPayload(store, header, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

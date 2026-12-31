@@ -325,6 +325,17 @@ func (p peerControlParticipants) call(ctx context.Context, node client.ID, opcod
 		peer = observation.connection
 	}
 	s.peerStatsMu.RUnlock()
+	// An accepted WebSocket sends unmasked frames. Never replay a
+	// submitted request on the other channel after an ambiguous error.
+	_, mapped := ctx.(*mappedChunk)
+	if mapped || (opcode == peerReplicaChunk || opcode == peerReplicaPrepare) && len(body) >= 64<<10 {
+		if ws := s.acceptedPeer(node); ws != nil && (peer == nil || peer.Boot == ws.authorization.peerBoot) {
+			return ws.requestPeer(ctx, opcode, body)
+		}
+		if mapped {
+			return nil, client.ErrWouldBlock
+		}
+	}
 	if peer == nil || peer.ctx.Err() != nil {
 		// A reconnect may already have authenticated its incoming duplex
 		// channel before our independently dialled observation is online.

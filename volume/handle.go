@@ -501,6 +501,15 @@ func (h *Handle) mutate(op uint8, k Key, offset, length uint64, src io.Reader, e
 		if attemptErr == nil && received != nil && opts.patch == nil && (opts.reservation == nil || opts.reservation.inputMemory != nil) {
 			// The caller already owns the complete bytes. Write straight into
 			// the unpublished destination without a second streaming buffer.
+			// Start the owner receipt while allocating the destination. Both
+			// readers borrow the immutable PUT until the join below.
+			var hashing chan struct{}
+			if op == opPut && opts.prepare != nil && opts.replicaPut == nil && opts.inputHash == nil && len(received) >= 128<<10 {
+				digest := fingerprintCurrent(op, k, offset, length, opts, expected)
+				opts.inputHash = digest
+				hashing = make(chan struct{})
+				go func() { digest.Write(received); close(hashing) }()
+			}
 			stageOpts := opts
 			stageOpts.forcePayloadAllocation = true
 			private, e := v.BeginPayload(k, PayloadOperation(op), offset, length, stageOpts, expected, guard)
@@ -508,16 +517,20 @@ func (h *Handle) mutate(op uint8, k Key, offset, length uint64, src io.Reader, e
 				attemptErr = e
 			} else {
 				defer private.Abort()
-				if _, attemptErr = private.WriteAt(received, 0); attemptErr == nil {
+				_, attemptErr = private.WriteAt(received, 0)
+				if attemptErr == nil {
 					attemptErr = private.Seal()
 				}
 				if attemptErr == nil {
 					opts = opts.WithPayloadReservation(private)
 				}
 			}
+			if hashing != nil {
+				<-hashing
+			}
 		}
 		if attemptErr == nil && opts.reservation != nil && opts.patch == nil {
-			if opts.inputHash == nil && (knownReplay || opts.prepare != nil || op == opAppend) {
+			if opts.inputHash == nil && (knownReplay || opts.prepare != nil && opts.replicaPut == nil || op == opAppend) {
 				build := fingerprintCurrent
 				if knownReplay {
 					build = fingerprint
@@ -530,8 +543,7 @@ func (h *Handle) mutate(op uint8, k Key, offset, length uint64, src io.Reader, e
 			}
 		}
 		if attemptErr == nil {
-			buffered := opts.prepare == nil && opts.Accepted
-			result, attemptErr = withHandleGuardMode(h, true, buffered, guard, func(v *Volume) (Result, error) {
+			result, attemptErr = withHandleGuardMode(h, true, opts.Accepted, guard, func(v *Volume) (Result, error) {
 				return v.mutateWithRetryLocked(op, k, offset, length, src, expected, opts)
 			})
 		}

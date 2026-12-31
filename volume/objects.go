@@ -325,7 +325,7 @@ func (v *Volume) forgetRequestsLocked(ids []ID) error {
 		if hasReplica && r.State != ReplicaPublished && r.State != ReplicaAborted {
 			return ErrBusy
 		}
-		if hasReplica && r.State == ReplicaAborted {
+		if hasReplica {
 			pending, err := v.lookup(pendingKey(r.Request.Key))
 			if err != nil {
 				return err
@@ -493,7 +493,7 @@ func (v *Volume) mutateCoreBody(op uint8, k Key, offset, length uint64, src io.R
 	if opts.patch != nil {
 		h = opts.patch.hash
 	}
-	if h == nil && (op == opAppend || opts.prepare != nil) {
+	if h == nil && (op == opAppend || opts.prepare != nil && opts.replicaPut == nil) {
 		if opts.reservation != nil {
 			return Result{}, ErrBusy
 		}
@@ -739,7 +739,14 @@ func (v *Volume) mutateCoreBody(op uint8, k Key, offset, length uint64, src io.R
 		}
 		result := Result{Info: o.Info, Offset: offset}
 		var fp [32]byte
-		copy(fp[:], h.Sum(nil))
+		if put := opts.replicaPut; put != nil {
+			if result != put.record.Result {
+				return Result{}, ErrPrecondition
+			}
+			fp, op = put.record.Fingerprint, put.operation
+		} else {
+			copy(fp[:], h.Sum(nil))
+		}
 		r := ReplicaRecord{Request: RequestRecord{ID: opts.RequestID, Key: k, Fingerprint: fp, Result: result}, Binding: *opts.prepare, State: ReplicaPrepared, object: o.Base, operation: op, whole: opts.WholeObject, offset: offset, length: length}
 		if op == opAppend {
 			r.receipt, err = t.writeReceipt(dedupe{Key: k, Fingerprint: fp, Result: result})
