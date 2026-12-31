@@ -257,7 +257,15 @@ func (v *Volume) pinRead(k Key, offset, length uint64, opts Options, guard *stri
 		v.readPins.release(token)
 		return nil, ErrNotFound
 	}
-	ranges := payloadReadAllocations(object)
+	// A detached range needs only the physical bytes it can expose.
+	// Patch preparation can inspect bytes outside its nominal range, as
+	// can a comparison predicate. Keep their original coverage.
+	var ranges []allocation
+	if record != nil && opts.Compare == nil && (offset != 0 || length < object.Info.Length) {
+		ranges = payloadRangeAllocations(object, offset, length)
+	} else {
+		ranges = payloadReadAllocations(object)
+	}
 	var layers []*immutablePages
 	if localPatch {
 		// A bounded in-memory patch releases these roots before returning
@@ -710,6 +718,29 @@ func payloadReadAllocations(o *object) []allocation {
 			out = append(out, allocation{span.Location, span.Stored, false})
 		}
 
+	}
+	if len(out) < 2 {
+		return out
+	}
+	return mergeAllocations(out)
+}
+
+// Translate a logical subrange through sparse spans and sliced extents.
+// Clamp before adding so a read through EOF cannot wrap.
+func payloadRangeAllocations(o *object, off, n uint64) []allocation {
+	if n == 0 || off >= o.Info.Length {
+		return nil
+	}
+	end := off + min(n, o.Info.Length-off)
+	var out []allocation
+	for _, s := range o.spansFrom(off) {
+		if s.Offset >= end {
+			break
+		}
+		start, stop := max(s.Offset, off), min(s.Offset+s.Length, end)
+		if start < stop {
+			out = append(out, allocation{off: s.Location + s.Skip + (start - s.Offset), n: stop - start})
+		}
 	}
 	if len(out) < 2 {
 		return out
