@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+import {gettext} from './i18n.js';
 // Format-neutral cursor list. The provider owns query semantics and item order.
 export class EndlessList {
   constructor({
@@ -104,7 +105,7 @@ export class EndlessList {
       if (epoch !== this.epoch || this.destroyed) return;
       const next = page.next ?? "";
       if (next && (next === after || this.cursors.has(next)))
-        throw Error("Ungültiger Folgecursor.");
+        throw Error(gettext("Ungültiger Folgecursor."));
       const incoming = this.entries(page),
         items = [...this.items],
         indices = new Map(items.map((entry, i) => [this.key(entry), i]));
@@ -112,7 +113,7 @@ export class EndlessList {
       const added = [];
       for (const entry of incoming) {
         const key = this.key(entry);
-        if (key == null) throw Error("Eintrag ohne Listenschlüssel.");
+        if (key == null) throw Error(gettext("Eintrag ohne Listenschlüssel."));
         const i = indices.get(key);
         if (i !== undefined) {
           items[i] = entry;
@@ -161,19 +162,21 @@ export class EndlessList {
     if (this.destroyed) return;
     if (this.error) {
       this.sentinel.textContent =
-        "Weitere Einträge konnten nicht geladen werden. ";
+        (gettext("Weitere Einträge konnten nicht geladen werden.") + " ");
       const button = document.createElement("button");
       button.type = "button";
       button.className = "text-button";
-      button.textContent = "Erneut versuchen";
+      button.textContent = gettext("Erneut versuchen");
       button.onclick = () => this.loadMore(true);
       this.sentinel.append(button);
       return;
     }
     this.sentinel.textContent = this.busy
-      ? "Einträge werden geladen …"
+      ? gettext("Einträge werden geladen …")
       : this.items.length
-        ? `${this.items.length}${this.meta.total == null ? "" : " von " + this.meta.total} geladen`
+        ? this.meta.total == null
+          ? gettext("{0} geladen", this.items.length)
+          : gettext("{0} von {1} geladen", this.items.length, this.meta.total)
         : "";
   }
   patch(entries, { remove = [], notify = true } = {}) {

@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-only
+import {gettext} from './i18n.js';
 import {formatBytes} from './numbers.js';
 // Slider positions are indices into stable, discrete size steps, never bytes.
 export const MIN_VOLUME_SIZE=256n*1024n;
 const UNITS=['K','M','G','T','P'];
 export function parseSize(raw,minimum=MIN_VOLUME_SIZE){
  const match=/^\s*(\d+(?:[.,]\d+)?)\s*([kmgtp]?)(?:i?b)?\s*$/i.exec(raw);
- if(!match)throw Error('Bitte eine Größe wie 50M, 2G oder 52428800 eingeben.');
+ if(!match)throw Error(gettext("Bitte eine Größe wie 50M, 2G oder 52428800 eingeben."));
  const [whole,fraction='']=match[1].replace(',','.').split('.');
  const scale=(match[2]?1024n**BigInt('kmgtp'.indexOf(match[2].toLowerCase())+1):1n),denominator=10n**BigInt(fraction.length);
  const size=(BigInt(whole)*denominator+BigInt(fraction||0))*scale/denominator;
- if(size<minimum||size>0x7fffffffffffffffn)throw Error(`Die Größe muss mindestens ${minimum===MIN_VOLUME_SIZE?'256K':minimum+' Bytes'} betragen und in int64 passen.`);
+ if(size<minimum||size>0x7fffffffffffffffn)throw Error((gettext("Die Größe muss mindestens {0} betragen und in int64 passen.", minimum===MIN_VOLUME_SIZE?'256K':minimum+(" " + gettext("Bytes")))));
  return size;
 }
 export function sizeLimit(bytes){return bytes/4096n*4096n}
@@ -36,6 +37,6 @@ export function formatSize(n){
   const whole=scaled/denominator,fraction=precision?String(scaled%denominator).padStart(precision,'0').replace(/0+$/,''):'';
   return `${whole}${fraction?'.'+fraction:''}${UNITS[index]}`;
  }
- throw Error('Größe kann nicht exakt dargestellt werden.');
+ throw Error(gettext("Größe kann nicht exakt dargestellt werden."));
 }
 export const sizeLabel=formatBytes;

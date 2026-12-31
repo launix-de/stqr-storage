@@ -13,7 +13,7 @@ const cfg = JSON.parse(input),
     args: ["--no-sandbox"],
   });
 try {
-  const page = await browser.newPage(),
+  const page = await browser.newPage({locale:'de-DE'}),
     errors = [];
   page.setDefaultTimeout(15000);
   page.on("pageerror", (e) => errors.push(e.message));

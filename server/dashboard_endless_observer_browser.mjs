@@ -2,7 +2,8 @@
 import {createRequire} from 'node:module';
 import {readFile} from 'node:fs/promises';
 const require=createRequire(import.meta.url),{chromium}=require(process.env.STQR_TEST_BROWSER_MODULE);
-const source=await readFile(new URL('./dashboard/endless.js',import.meta.url));
+const i18n=await readFile(new URL('./dashboard/i18n.js',import.meta.url));
+const source=Buffer.from((await readFile(new URL('./dashboard/endless.js',import.meta.url),'utf8')).replace('./i18n.js','data:text/javascript;base64,'+i18n.toString('base64')));
 const moduleURL='data:text/javascript;base64,'+source.toString('base64');
 const browser=await chromium.launch({executablePath:process.env.STQR_TEST_BROWSER_EXECUTABLE,headless:true,args:['--no-sandbox']});
 try{

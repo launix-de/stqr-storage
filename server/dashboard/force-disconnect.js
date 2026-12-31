@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+import {gettext} from './i18n.js';
 export function setupForceDisconnect({connection,config,states,toast,refresh,newID}){
  const $=id=>document.getElementById(id);
  let action,timer;
@@ -13,7 +14,7 @@ export function setupForceDisconnect({connection,config,states,toast,refresh,new
    if(action!==current)return;
    if(result.state==='fulfilled'){await complete(current);return}
    if(result.state==='failed'){
-    $('force-error').textContent=result.detail||`Ausschluss fehlgeschlagen (${result.status}).`;
+    $('force-error').textContent=result.detail||gettext("Ausschluss fehlgeschlagen ({0}).", result.status);
     current.busy=false;enable();return;
    }
   }catch(error){if(action===current)$('force-error').textContent=error.message}
@@ -21,7 +22,7 @@ export function setupForceDisconnect({connection,config,states,toast,refresh,new
  }
  async function complete(current){
   if(action!==current)return;
-  stop();$('force-dialog').close();toast('Node wurde aus dem Cluster ausgeschlossen.');
+  stop();$('force-dialog').close();toast(gettext("Node wurde aus dem Cluster ausgeschlossen."));
   await refresh();
  }
  $('force-dialog').addEventListener('close',stop);
@@ -37,7 +38,7 @@ export function setupForceDisconnect({connection,config,states,toast,refresh,new
    if(action!==current)return;
    if(result.state==='fulfilled')await complete(current);
    else{
-    $('force-error').textContent='Ausschluss läuft. Der Abschluss wird geprüft.';
+    $('force-error').textContent=gettext("Ausschluss läuft. Der Abschluss wird geprüft.");
     timer=setTimeout(()=>observe(current),3000);
    }
   }catch(error){if(action===current)$('force-error').textContent=error.message}
@@ -45,10 +46,10 @@ export function setupForceDisconnect({connection,config,states,toast,refresh,new
  });
  return {open(target){
   const view=config();
-  if(!view?.member_nodes?.includes(target)||view.member_nodes.length<2){toast('Mindestens eine Node muss im Cluster verbleiben.',true);return}
+  if(!view?.member_nodes?.includes(target)||view.member_nodes.length<2){toast(gettext("Mindestens eine Node muss im Cluster verbleiben."),true);return}
   stop();action={target,epoch:BigInt(view.membership_epoch),id:newID(),busy:false};
   const name=states.get(target)?.config?.config.node.name??target;
-  $('force-description').textContent=`„${name}“ wird dauerhaft entfernt. Alle verbleibenden Nodes müssen die Änderung bestätigen.`;
+  $('force-description').textContent=gettext("„{0}“ wird dauerhaft entfernt. Alle verbleibenden Nodes müssen die Änderung bestätigen.", name);
   $('force-error').textContent='';$('force-fenced').checked=false;$('force-loss').checked=false;
   enable();$('force-dialog').showModal();
  }};

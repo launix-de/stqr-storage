@@ -1,17 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import assert from 'node:assert/strict';
-import {readFile} from 'node:fs/promises';
-const moduleURL=source=>'data:text/javascript;base64,'+Buffer.from(source).toString('base64');
-const codec=moduleURL(await readFile(new URL('./dashboard/bucket-codec.js',import.meta.url)));
-const protocol=(await readFile(new URL('./dashboard/protocol.js',import.meta.url),'utf8')).replace("'./bucket-codec.js'",JSON.stringify(codec));
-const {NodeConnection,Reader,OP}=await import(moduleURL(protocol));
+import {NodeConnection,Reader,OP} from './dashboard/protocol.js';
 const a='1'.repeat(32),b='2'.repeat(32),operation='3'.repeat(32),epoch=9007199254740993n;
 let wire;
 await NodeConnection.prototype.forceDisconnect.call({request(op,body,id){wire={op,body,id}}},[b,a,b],epoch,true,true,operation);
 assert.equal(wire.op,0x2013);assert.equal(OP.FORCE_DISCONNECT,0x2013);assert.equal(wire.id,operation);
 const r=new Reader(wire.body);assert.equal(r.v(),2n);assert.equal(r.id(),a);assert.equal(r.id(),b);
 assert.equal(r.bool(),true);assert.equal(r.bool(),true);assert.equal(r.u64(),epoch);r.done();
-const {setupForceDisconnect}=await import(moduleURL(await readFile(new URL('./dashboard/force-disconnect.js',import.meta.url))));
+import {setupForceDisconnect} from './dashboard/force-disconnect.js';
 class Element{
  listeners=new Map;checked=false;disabled=false;open=false;textContent='';
  addEventListener(name,fn){this.listeners.set(name,fn)}

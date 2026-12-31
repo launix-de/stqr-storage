@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+const {gettext} = await import(import.meta.url.startsWith('file:') ? '../dashboard/i18n.js' : '/assets/i18n.js');
 // STS3 codec and S3 semantics deliberately live entirely in this plugin.
 export const apiVersion = 1;
 export const css =
@@ -17,7 +18,7 @@ const compareText = (a, b) => {
   return x.length - y.length;
 };
 const fail = () => {
-  throw Error("Ungültige S3-Metadaten.");
+  throw Error(gettext("Ungültige S3-Metadaten."));
 };
 class Reader {
   constructor(b) {
@@ -184,7 +185,7 @@ async function chunks(client, object, { signal, max = object.size } = {}) {
     hex(current.data) !== hex(object.header) ||
     current.info.length !== BigInt(object.offset) + object.size
   )
-    throw Error("Objekt wurde inzwischen geändert. Bitte erneut öffnen.");
+    throw Error(gettext("Objekt wurde inzwischen geändert. Bitte erneut öffnen."));
   return parts;
 }
 export async function setPublicRead(client, object, value, { signal } = {}) {
@@ -209,7 +210,7 @@ export async function open({ bucket, connect, windows, ui, signal }) {
   const note = document.createElement("p");
   note.className = "plugin-note";
   note.textContent =
-    "Suche nach Objektschlüsseln; die Metadaten werden seitenweise im Client gelesen.";
+    gettext("Suche nach Objektschlüsseln; die Metadaten werden seitenweise im Client gelesen.");
   window.root.append(note);
   const details = async (object) => {
     let saving = false;
@@ -225,10 +226,10 @@ export async function open({ bucket, connect, windows, ui, signal }) {
       toolbar = root.querySelector(".plugin-toolbar"),
       preview = root.querySelector(".s3-preview");
     for (const [key, value] of [
-      ["Schlüssel", object.key],
-      ["Größe", object.size + " Bytes"],
-      ["ETag", object.etag],
-      ["Geändert", new Date(Number(object.modified / 1000000n)).toISOString()],
+      [gettext("Schlüssel"), object.key],
+      [gettext("Größe"), object.size + (" " + gettext("Bytes"))],
+      [gettext("ETag"), object.etag],
+      [gettext("Geändert"), new Date(Number(object.modified / 1000000n)).toISOString()],
       ...Object.entries(object.headers),
       ...Object.entries(object.metadata).map(([k, v]) => [
         "x-amz-meta-" + k,
@@ -244,15 +245,15 @@ export async function open({ bucket, connect, windows, ui, signal }) {
     const acl = document.createElement("label"),
       select = document.createElement("select");
     acl.textContent = "ACL ";
-    select.setAttribute("aria-label", "Objekt-ACL");
+    select.setAttribute("aria-label", gettext("Objekt-ACL"));
     select.innerHTML =
-      '<option value="private">Privat</option><option value="public">Öffentlich lesbar</option>';
+      `<option value="private">${gettext("Privat")}</option><option value="public">${gettext("Öffentlich lesbar")}</option>`;
     select.value = object.publicRead ? "public" : "private";
     acl.append(select);
     toolbar.append(acl);
     toolbar.append(
       ui.button(
-        "ACL speichern",
+        gettext("ACL speichern"),
         async () => {
           saving = true;
           try {
@@ -270,7 +271,7 @@ export async function open({ bucket, connect, windows, ui, signal }) {
     );
     toolbar.append(
       ui.button(
-        "Payload herunterladen",
+        gettext("Payload herunterladen"),
         async () => {
           const parts = await chunks(client, object, { signal: detail.signal });
           ui.download(
@@ -310,7 +311,7 @@ export async function open({ bucket, connect, windows, ui, signal }) {
         const max = text ? 262144n : 8388608n;
         if (image && object.size > max) {
           preview.textContent =
-            "Bildvorschau bis 8 MiB. Die vollständige Payload steht als Download bereit.";
+            gettext("Bildvorschau bis 8 MiB. Die vollständige Payload steht als Download bereit.");
           return;
         }
         const parts = await chunks(client, object, {
@@ -323,7 +324,7 @@ export async function open({ bucket, connect, windows, ui, signal }) {
           pre.textContent = await new Blob(parts).text();
           preview.replaceChildren(pre);
           if (object.size > max)
-            preview.append("Vorschau auf 256 KiB begrenzt.");
+            preview.append(gettext("Vorschau auf 256 KiB begrenzt."));
         } else {
           const url = URL.createObjectURL(new Blob(parts, { type: mime })),
             img = document.createElement("img");
@@ -345,16 +346,16 @@ export async function open({ bucket, connect, windows, ui, signal }) {
   const list = ui.createList({
     container: window.root,
     root: window.scrollRoot,
-    columns: ["Objektschlüssel", "Größe", "ACL", "Aktionen"],
+    columns: [gettext("Objektschlüssel"), gettext("Größe"), "ACL", gettext("Aktionen")],
     key: (o) => o.id,
     signal: window.signal,
-    placeholder: "Objektschlüssel suchen …",
+    placeholder: gettext("Objektschlüssel suchen …"),
     fetchPage: (a, n, q, opts) => listPage(client, a, n, q, opts),
     renderRow: (o) => {
       const row = document.createElement("tr");
-      row.innerHTML = `<td class="s3-key">${ui.escape(o.key)}</td><td>${o.size} Bytes</td><td>${o.publicRead ? "Öffentlich lesbar" : "Privat"}</td><td></td>`;
+      row.innerHTML = `<td class="s3-key">${ui.escape(o.key)}</td><td>${gettext("{0} Bytes", o.size)}</td><td>${o.publicRead ? gettext("Öffentlich lesbar") : gettext("Privat")}</td><td></td>`;
       row.lastElementChild.append(
-        ui.button("Details", () => details(o), { signal: window.signal }),
+        ui.button(gettext("Details"), () => details(o), { signal: window.signal }),
       );
       return row;
     },

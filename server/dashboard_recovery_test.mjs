@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import assert from 'node:assert/strict';
-import {readFile} from 'node:fs/promises';
-const moduleURL=source=>'data:text/javascript;base64,'+Buffer.from(source).toString('base64');
-const codec=moduleURL(await readFile(new URL('./dashboard/bucket-codec.js',import.meta.url)));
-const source=(await readFile(new URL('./dashboard/protocol.js',import.meta.url),'utf8')).replace("'./bucket-codec.js'",JSON.stringify(codec));
-const {NodeConnection,Reader,Writer,OP,envelope}=await import(moduleURL(source));
+import {NodeConnection,Reader,Writer,OP,envelope} from './dashboard/protocol.js';
 const a='1'.repeat(32),b='2'.repeat(32),id='3'.repeat(32),epoch=9007199254740993n;
 let wire;
 const sink={request(op,body,id,resultOpcode){wire={op,body,id,resultOpcode}}};

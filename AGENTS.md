@@ -88,3 +88,23 @@ Node Outages are not counted as valid data. An unreachable owner is not an empty
 Timeout does not mean "not executed". Certain writes may succeed even if the confirmation does not reach the connection peer. Non-idempotent commands like appends or increments must have a safeguard against repeated application, e.g. a request id or a CAS guard. Holding a lease alone does not prevent duplicate application.
 
 There is no compression on the server side. Compression is client side business and part of a format (e.g. fs)
+
+Dashboard UI text
+-----------------
+
+Write visible labels, hints, validation messages, tooltips and accessible names
+in all supported languages. The dashboard resolves the browser's preferred
+languages in order, with German as the fallback. A saved manual choice wins.
+Use German source text as the gettext msgid. The initial dashboard HTML is
+translated before rendering user data. In JavaScript and built-in format
+plugins use gettext("Volume „{0}“ wurde hinzugefügt.", name). Keep the first
+argument a double-quoted literal. Translate complete messages and preserve
+numbered placeholders so translators can reorder values. Use textContent or
+escape values when rendering HTML. Do not translate object data, names,
+protocol constants, form values or identifiers. Never branch on translated text.
+
+Run python3 tools/dashboard-po.py to extract the template. Update de.po,
+en.po and zh-CN.po (Simplified Chinese) in server/dashboard/po together.
+Use plain UTF-8 msgid/msgstr pairs without markup. Verify with
+node --test server/dashboard_i18n_test.mjs and run the dashboard browser tests.
+Set an explicit browser locale when a test asserts language-specific wording.
