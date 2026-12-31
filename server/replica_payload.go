@@ -10,8 +10,8 @@ import (
 // final private allocation. READY adopts these same spans; no payload file or
 // second full-body copy is needed. Sparse snapshot framing has its own import
 // path and cannot be mistaken for an ordinary contiguous PUT.
-func (s *Server) newReplicaPayload(store *volume.Volume, header replicaHeader) (*replicaSpool, error) {
-	cost := uint64(2048 + len(header.Expected) + len(header.Options.Compare))
+func (s *Server) newReplicaPayload(store *volume.Volume, header replicaHeader, wireBytes int) (*replicaSpool, error) {
+	cost := uint64(2048 + wireBytes + len(header.Expected) + len(header.Options.Compare))
 	pool := s.memoryBudgetPool()
 	_, limit := pool.Usage()
 	credit, ok := pool.TryReserveFloor(nil, cost, min(limit/8, 1<<20))
@@ -31,7 +31,7 @@ func (s *Server) newReplicaPayload(store *volume.Volume, header replicaHeader) (
 	opts.PayloadAllowance = func(current []volume.BucketStorage) uint64 {
 		return subtractCapacity(s.bucketVolumeGuarantee(client.ID(key.Bucket), device, current), s.importReserved(client.ID(key.Bucket), device))
 	}
-	if header.Opcode == 7 || header.OwnerOperation != 0 {
+	if header.Opcode == 7 || header.OwnerOperation != 0 && header.Base == nil && !header.Deferred {
 		if header.Snapshot == nil {
 			spool.Close()
 			return nil, client.ErrProtocol

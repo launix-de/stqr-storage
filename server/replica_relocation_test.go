@@ -205,8 +205,18 @@ func TestDaemonReplicaVolumeRelocationPreservesDataAndReceipts(t *testing.T) {
 					t.Fatal("retired volume still owns old object")
 				}
 			}
+			// The relocation workload includes buffered APPENDs. Establish the
+			// durability boundary before asserting both copies survive restart.
+			if err := wire.Sync(ctx); err != nil {
+				t.Fatal(err)
+			}
 			source = restartDaemonTestNode(t, source)
 			target = restartDaemonTestNode(t, target)
+			// A surviving follower may have observed the owner change boots
+			// before its own restart. Let it authenticate the owner for revalidation.
+			awaitPeerObservation(t, target.node, source.node.scopes.node, func(p *peerObservation) bool {
+				return p.online && p.connection != nil && p.connection.Boot == source.node.boot
+			})
 			for _, node := range []*Server{source.node, target.node} {
 				copy, err := node.Bucket(b.ID())
 				if err != nil {

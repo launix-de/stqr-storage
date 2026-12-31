@@ -4,6 +4,7 @@ package server
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
 
 	"github.com/launix-de/stqr-storage/client"
@@ -41,6 +42,12 @@ func (s *Server) noteReplica(ctx context.Context, bucket volume.ID, loc client.L
 	b := s.durability.bucket(bucket)
 	if b.peers == nil {
 		b.peers = map[replicaDisk]uint64{}
+	}
+	if job, _ := ctx.Value(deliveryContextKey{}).(*replicaDelivery); job != nil {
+		if b.delivered == nil {
+			b.delivered = make(map[replicaDisk][]deliveryMark)
+		}
+		b.delivered[ref] = append(b.delivered[ref], deliveryMark{job.store, job.generation, g})
 	}
 	b.sequence++
 	b.peers[ref] = max(g, b.peers[ref])
@@ -83,6 +90,12 @@ func (s *Server) checkpointCut(ctx context.Context, bucket volume.ID, local map[
 	if len(local) == 0 && len(peers) == 0 {
 		return nil
 	}
+	if peers == nil {
+		peers = make(map[replicaDisk]uint64)
+	}
+	if err := s.awaitDeliveries(ctx, bucket, local, peers); err != nil {
+		return err
+	}
 	var wg sync.WaitGroup
 	failures := make(chan error, len(local)+len(peers))
 	for v, g := range local {
@@ -91,18 +104,7 @@ func (s *Server) checkpointCut(ctx context.Context, bucket volume.ID, local map[
 			defer wg.Done()
 			if err := checkpointDisk(v, g); err != nil {
 				failures <- err
-				return
 			}
-			s.durability.mu.Lock()
-			if b := s.durability.buckets[bucket]; b != nil {
-				if b.volumes[v] <= g {
-					delete(b.volumes, v)
-					delete(b.localCuts, v)
-				} else {
-					b.localCuts[v] = b.localCuts[v].remaining(g)
-				}
-			}
-			s.durability.mu.Unlock()
 		}()
 	}
 	for ref, g := range peers {
@@ -119,6 +121,14 @@ func (s *Server) checkpointCut(ctx context.Context, bucket volume.ID, local map[
 			}
 			s.durability.mu.Lock()
 			b := s.durability.bucket(bucket)
+			if marks := b.delivered[ref]; len(marks) > 0 {
+				marks = slices.DeleteFunc(marks, func(m deliveryMark) bool { return m.remote <= g })
+				if len(marks) == 0 {
+					delete(b.delivered, ref)
+				} else {
+					b.delivered[ref] = marks
+				}
+			}
 			if b.peers[ref] <= g {
 				delete(b.peers, ref)
 				delete(b.peerCuts, ref)
@@ -136,10 +146,21 @@ func (s *Server) checkpointCut(ctx context.Context, bucket volume.ID, local map[
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	// Keep the local cut on failure so a retry can still find late peer proofs.
+	s.durability.mu.Lock()
+	for v, g := range local {
+		if b := s.durability.buckets[bucket]; b != nil {
+			if b.volumes[v] <= g {
+				delete(b.volumes, v)
+				delete(b.localCuts, v)
+			} else {
+				b.localCuts[v] = b.localCuts[v].remaining(g)
+			}
+		}
+	}
 	// A connection fence may have supplied the last outstanding proof
 	// without a separate BUCKET_SYNC. Keep the restart ledger consistent.
-	s.durability.mu.Lock()
-	if b := s.durability.buckets[bucket]; b != nil && len(b.volumes) == 0 && len(b.peers) == 0 {
+	if b := s.durability.buckets[bucket]; b != nil && len(b.volumes) == 0 && len(b.peers) == 0 && len(b.deliveries) == 0 {
 		b.durable = b.sequence
 	}
 	s.durability.mu.Unlock()

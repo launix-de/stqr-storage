@@ -835,6 +835,10 @@ func (r *PayloadReservation) WriteFrom(src io.Reader) error {
 	if src == nil && r.length > 0 {
 		return ErrRange
 	}
+	if b, ok := src.(*bytes.Buffer); ok && r.length > 0 && uint64(b.Len()) >= r.length {
+		_, err := r.WriteAt(b.Next(int(r.length)), 0)
+		return err
+	}
 	size := min(r.length, uint64(64<<10))
 	var credit *memorybudget.Credit
 	if r.budget != nil {

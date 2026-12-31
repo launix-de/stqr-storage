@@ -366,7 +366,7 @@ func (s *Server) dispatchAs(m client.Message, ws *wsSession, p principal) ([]byt
 		}
 		if m.Opcode == peerReadCopy || m.Opcode == peerReplicaSync || m.Opcode == peerReplicaForget || m.Opcode >= peerReplicaPrepare && m.Opcode <= peerReplicaAbort || m.Opcode >= peerReplicaChunk && m.Opcode <= peerReplicaTopologyCleanup {
 			actor, _ := parseID(p.User.ID)
-			result, err := s.replicaPeerMessage(m, client.ID(actor))
+			result, err := s.replicaPeerMessage(m, client.ID(actor), p.connection.peerBoot)
 			if err != nil {
 				status := statusOf(err)
 				return s.bufferedResponse(ctx, ws, status, nil, err.Error())
@@ -772,7 +772,7 @@ func (s *Server) execute(m client.Message, ws *wsSession, contexts ...context.Co
 			s.control.ledger.mu.Unlock()
 		}
 		if s.scopes != nil {
-			caps |= client.CapabilityRangeHandoff | client.CapabilityExclusion | client.CapabilityControlRecovery | client.CapabilityVolumeRecovery | client.CapabilityRecoveryFenceClearance | client.CapabilityPhysicalQuotas | client.CapabilityReplication | client.CapabilityReplicaTopology | client.CapabilityCompactAuthority
+			caps |= client.CapabilityRangeHandoff | client.CapabilityExclusion | client.CapabilityControlRecovery | client.CapabilityVolumeRecovery | client.CapabilityRecoveryFenceClearance | client.CapabilityPhysicalQuotas | client.CapabilityReplication | client.CapabilityReplicaTopology | client.CapabilityCompactAuthority | client.CapabilityReplicaDelta | client.CapabilityReplicaDelivery | client.CapabilityReplicaBinary
 		}
 		if s.retiring() {
 			caps |= client.CapabilityRetiringNode

@@ -923,6 +923,7 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 		snapshotInfo = &restore.info
 	}
 
+	var primary io.Reader
 	if len(replicatedEntry.Locations) > 1 {
 		// Network input already owns a final native reservation. Local input
 		// must remain immutable for this call. Rewind that exact source for
@@ -950,6 +951,12 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 		}
 		if replayLength > math.MaxInt64 {
 			return volume.Result{}, volume.ErrRange
+		}
+		// With one follower the owner can consume the inline frame directly.
+		// Keep the replay cursor independent for retries and synchronous delivery.
+		// With more followers the parallel digest competed with fanout in benchmarks.
+		if inline, ok := src.(inlineMutationReader); ok && len(replicatedEntry.Locations) == 2 && opcode == 0x102 && start == 0 && length >= 128<<10 && uint64(len(inline.data)) == length {
+			primary = bytes.NewBuffer(inline.data)
 		}
 		if reader, ok := src.(io.ReaderAt); ok {
 			src = io.NewSectionReader(reader, start, int64(replayLength))
@@ -1006,7 +1013,10 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 	}()
 	if len(replicatedEntry.Locations) > 1 {
 		var e error
-		result, e = b.prepareReplicated(ctx, v, key, replicatedEntry, opcode, offset, length, src, expected, opt, publicationGuard)
+		if primary == nil {
+			primary = src
+		}
+		result, e = b.prepareReplicated(ctx, v, key, replicatedEntry, opcode, offset, length, primary, expected, opt, publicationGuard)
 		if e != nil {
 			quotaOutcome = e
 			if mutationQuotaAmbiguous(e) {
@@ -1055,31 +1065,26 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 		preparedStore = v
 		header := replicaHeader{Volume: v.Identity().VolumeID, Request: record.Request, Binding: record.Binding, Opcode: replicaOpcode(opcode), Offset: offset, Length: length, Expected: expected, Options: opt, Snapshot: snapshotInfo}
 
+		// Small inline writes cost less than reserving a separate stream.
+		whole := opcode == 0x0102 || opcode == 0x0108 && opt.WholeObject || opcode == 0x0104 && record.Request.Result.Offset == 0
+		delta := (opcode == 0x0103 || opcode == 0x0104 || opcode == 0x0108) && exists && !old.Deleted && old.Generation != 0
+		baseKnown := s.replicas.validBase(key, record.Binding.Epoch, client.ID{})
+		deferCopy := record.State == volume.ReplicaPrepared && opt.Accepted && length >= 64<<10 &&
+			len(d.ClonePeers) == 0 && (whole || delta && baseKnown) && s.replicas.supports(replicatedEntry, client.CapabilityReplicaDelivery)
 		var transferPin *volume.PinnedRead
-		if (opcode == 0x0104 || opcode == 0x0108) && record.State == volume.ReplicaPrepared {
+		if !deferCopy && (opcode == 0x0104 || opcode == 0x0108 || !baseKnown && (opcode == 0x0103 || opcode == 0x0105)) && record.State == volume.ReplicaPrepared {
 			pin, pinErr := v.PinReplicaRead(key, opt.RequestID, publicationGuard)
 			if pinErr != nil {
 				return result, pinErr
 			}
 			defer pin.Close()
 			transferPin = pin
-			metadata, ok := s.reserveOperationMemory(ctx, pin.ExtentCount()*128+1024)
-			if !ok {
-				return result, client.ErrWouldBlock
+			header.resolveResult(opcode)
+			if baseKnown && exists && !old.Deleted && old.Generation != 0 && !opt.WholeObject && length > 0 && s.replicas.supportsDeltas(replicatedEntry) {
+				header.Base = &old
+				header.Opcode, header.Offset = 2, record.Request.Result.Offset
+				src = io.NewSectionReader(pin, int64(header.Offset), int64(length))
 			}
-			defer metadata.Release()
-			stream, streamErr := newCowStream(&cowSnapshot{Info: pin.Info(), Extents: pin.Extents(), Data: pin})
-			if streamErr != nil {
-				return result, streamErr
-			}
-			header.Opcode, header.OwnerOperation = 1, replicaOpcode(opcode)
-			header.Offset, header.Length = 0, uint64(stream.length)
-			info := record.Request.Result.Info
-			header.Snapshot = &info
-			header.Expected = nil
-			header.Options.ExpectedLength, header.Options.Compare = nil, nil
-			header.Options.CompareOffset, header.Options.CreateOnly, header.Options.WholeObject = 0, false, false
-			src = stream
 		}
 		releaseResult := !retainResult
 		if record.State == volume.ReplicaPublished {
@@ -1112,8 +1117,40 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 		// The native PREPARED/pending-key record prevents a different operation
 		// overtaking this one. Its private payload is pinned by the source owner.
 		// Waiting for peer ACKs needs neither object/request guards nor opMu.
+
 		if record.State == volume.ReplicaPrepared {
-			e = s.replicas.preparePeers(ctx, replicatedEntry, header, src.(io.ReadSeeker))
+			if deferCopy {
+				s.replicas.reserving.Add(1)
+				defer s.replicas.reserving.Add(-1)
+				header = deliveryHeader(record)
+				if !whole {
+					header.Base = &old
+					header.Opcode, header.Offset, header.Length = 2, record.Request.Result.Offset, length
+				}
+				e = s.replicas.preparePeers(ctx, replicatedEntry, header, nil)
+				if errors.Is(e, errReplicaBase) {
+					// The follower cannot use the range. Repair from the exact prepared image.
+					deferCopy = false
+					header.Deferred = false
+					pin, err := v.PinReadForDelivery(key, opt.RequestID)
+					if err != nil {
+						return result, err
+					}
+					e = s.replicas.prepareImage(ctx, replicatedEntry, &header, pin)
+					pin.Close()
+				}
+			} else if transferPin == nil || header.Base != nil {
+				e = s.replicas.preparePeers(ctx, replicatedEntry, header, src.(io.ReadSeeker))
+			}
+			if transferPin == nil && errors.Is(e, errReplicaBase) && (opcode == 0x0103 || opcode == 0x0105) {
+				transferPin, e = v.PinReadForDelivery(key, opt.RequestID)
+				if e == nil {
+					header.resolveResult(opcode)
+				}
+			}
+			if transferPin != nil && (header.Base == nil || errors.Is(e, errReplicaBase)) {
+				e = s.replicas.prepareImage(ctx, replicatedEntry, &header, transferPin)
+			}
 			// The stream is exhausted. A retained slice of the old allocation
 			// could otherwise make our own in-place publication wait on this pin.
 			transferPin.Close()
@@ -1131,6 +1168,35 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 				return result, fail(503, "replica decision is frozen for explicit exclusion")
 			}
 			h, e = tryObjectHandle(v, true, opt.Accepted, publicationGuard)
+			if e == nil && deferCopy {
+				if prior, ok, err := h.ReplicaStatus(opt.RequestID); err != nil || !ok || prior.Binding != record.Binding || prior.Request != record.Request {
+					h.Close()
+					if err != nil {
+						return result, err
+					}
+					return result, volume.ErrPrecondition
+				} else if prior.State == volume.ReplicaPublished {
+					h.Close()
+					touchConnectionVolume(ctx, v, v.Header().Generation)
+					return prior.Request.Result, nil
+				}
+				result, e = h.PublishForDelivery(opt.RequestID, record.Binding, opt)
+				if e == nil {
+					generation := v.Header().Generation
+					s.replicas.startDelivery(v, record, replicatedEntry, generation, header)
+					s.recordAccepted(b.ID(), v, generation)
+					touchConnectionVolume(ctx, v, generation)
+					s.noteBucketUsagePublication(key.Bucket)
+					if s.objectSubscriptions.watched(key) {
+						s.objectSubscriptions.publish(key, result.Info, h, v)
+					}
+				}
+				h.Close()
+				if e == nil {
+					s.finishPendingMutationQuota(opt.RequestID, key, result.Info, nil)
+				}
+				return result, e
+			}
 			if e == nil {
 				e = h.DecideReplicaWithOptions(opt.RequestID, record.Binding, opt)
 				h.Close()
@@ -1170,6 +1236,7 @@ func (b *Bucket) mutateAttempt(ctx context.Context, p principal, id volume.Objec
 		result, e = h.PublishPrimaryReplica(opt.RequestID, record.Binding, opt)
 		if e == nil {
 			published = true
+			s.replicas.rememberBase(key, record.Binding.Epoch, client.ID{})
 			if opt.Accepted {
 				generation, err := h.Generation()
 				if err != nil {
