@@ -5,7 +5,7 @@ const require=createRequire(import.meta.url),{chromium}=require(process.env.STQR
 let raw='';for await(const chunk of process.stdin)raw+=chunk;const cfg=JSON.parse(raw);
 const browser=await chromium.launch({executablePath:process.env.STQR_TEST_BROWSER_EXECUTABLE??'/usr/bin/google-chrome',headless:true,args:['--no-sandbox']});
 try{
- const page=await browser.newPage();page.setDefaultTimeout(12000);const errors=[];page.on('pageerror',e=>errors.push(e.message));
+ const page=await browser.newPage({locale:'de-DE'});page.setDefaultTimeout(12000);const errors=[];page.on('pageerror',e=>errors.push(e.message));
  await page.goto(cfg.url);await page.locator('#username').fill(cfg.username);await page.locator('#password').fill(cfg.password);await page.locator('#login-form button[type=submit]').click();await page.locator('[data-view=users]').click();
  const quotaCell=page.locator(`[data-user-quota-value="${cfg.user}"]`);await quotaCell.waitFor();assert.equal(await quotaCell.textContent(),'0 B');
  const open=async()=>{await page.locator('[data-user-quota="'+cfg.user+'"]').click();const d=page.locator('dialog').filter({has:page.locator('[data-bytes]')});await d.locator('[data-save]:enabled').waitFor();return d};

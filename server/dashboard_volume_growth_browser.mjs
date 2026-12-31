@@ -4,7 +4,7 @@ const require=createRequire(import.meta.url),{chromium}=require(process.env.STQR
 let input='';for await(const chunk of process.stdin)input+=chunk;
 const cfg=JSON.parse(input),browser=await chromium.launch({executablePath:process.env.STQR_TEST_BROWSER_EXECUTABLE,headless:true,args:['--no-sandbox']});
 try{
- const page=await browser.newPage({viewport:{width:1440,height:1050}}),errors=[];page.on('pageerror',e=>errors.push(e.message));
+ const page=await browser.newPage({locale:'de-DE',viewport:{width:1440,height:1050}}),errors=[];page.on('pageerror',e=>errors.push(e.message));
  await page.goto(cfg.url);await page.locator('#username').fill(cfg.username);await page.locator('#password').fill(cfg.password);await page.locator('#login-form button[type=submit]').click();
  const dialog=page.locator('#grow-dialog'),size=page.locator('#grow-size'),submit=page.locator('#grow-submit');
  const waitEnabled=async()=>{for(let i=0;i<200;i++){if(await size.isEnabled())return;await page.waitForTimeout(50)}throw Error('Growth size field remained disabled')};

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+import {gettext} from './i18n.js';
 import {ratePairHTML} from './numbers.js';
 
 const staleAfter=10000;
@@ -30,7 +31,7 @@ export function sumRatePairs(values){
  return validPair(result)?result:null;
 }
 export function throughputHTML(read,write,logical=false){
- return `<div class="io-rates" title="${logical?'Logische Nutzdaten · alle meldenden Nodes':'Speicherzugriffe · einschließlich RAM/mmap, Metadaten und Migration · kein Datenträger-I/O'} · letztes abgeschlossenes Messintervall, darunter ø mit einer Woche Halbwertszeit"><div class="io-rate-row"><span>Lesen</span><span class="rate-pair">${ratePairHTML(read)}</span></div><div class="io-rate-row"><span>Schreiben</span><span class="rate-pair">${ratePairHTML(write)}</span></div></div>`;
+ return `<div class="io-rates" title="${gettext("{0} · letztes abgeschlossenes Messintervall, darunter ø mit einer Woche Halbwertszeit", logical?gettext("Logische Nutzdaten · alle meldenden Nodes"):gettext("Speicherzugriffe · einschließlich RAM/mmap, Metadaten und Migration · kein Datenträger-I/O"))}"><div class="io-rate-row"><span>${gettext("Lesen")}</span><span class="rate-pair">${ratePairHTML(read)}</span></div><div class="io-rate-row"><span>${gettext("Schreiben")}</span><span class="rate-pair">${ratePairHTML(write)}</span></div></div>`;
 }
 export function bucketRates(entries,id,now=Date.now()){
  return ['logicalRead','logicalWrite'].map(key=>sumRatePairs(entries.map(entry=>entityRate(entry,'buckets',id,key,now))));

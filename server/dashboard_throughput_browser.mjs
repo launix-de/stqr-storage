@@ -37,7 +37,7 @@ async function checkUnlimitedOccupancyControls(page){
  }finally{await page.locator('#occupancy-contract-controls').evaluate(root=>root.remove())}
 }
 try{
- const page=await browser.newPage({bypassCSP:true,viewport:{width:1700,height:1050}}),errors=[];page.on('pageerror',e=>errors.push(e.message));
+ const page=await browser.newPage({locale:'de-DE',bypassCSP:true,viewport:{width:1700,height:1050}}),errors=[];page.on('pageerror',e=>errors.push(e.message));
  await page.goto(config.url);await page.locator('#username').fill(config.username);await page.locator('#password').fill(config.password);await page.locator('#login-form button[type=submit]').click();
  // Both volume storage-access rates must be nonzero; mmap reads are included
  // once alongside positioned reads, without claiming physical-device traffic.

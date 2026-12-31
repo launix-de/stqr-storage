@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+import {gettext} from './i18n.js';
 // Same canonical LE/LEB128 codec as client/protocol.go and spec §13. No JSON
 // control channel: administrative JSON field patches are explicitly Text bodies
 // of NODE_CONFIG_GET/SET; all messages use the original STQR binary envelope.
@@ -11,38 +12,38 @@ const writeLimits=(w,l)=>w.u8(l.quota_accounting==='logical'?0:1).u64(l.guarante
 // Grant presets of the access model. The wire keeps four permission bits
 // (1 read, 2 write, 4 append, 8 delete); the server treats WRITE as READ+WRITE.
 export const ACCESS={NONE:0,READ:1,APPEND_ONLY:4,READ_APPEND:5,READ_WRITE:15};
-export const ACCESS_LEVELS=[[ACCESS.NONE,'Kein Zugriff'],[ACCESS.READ,'Lesen'],[ACCESS.READ_APPEND,'Lesen & Anhängen'],[ACCESS.APPEND_ONLY,'Nur Anhängen'],[ACCESS.READ_WRITE,'Lesen & Schreiben']];
+export const ACCESS_LEVELS=[[ACCESS.NONE,gettext("Kein Zugriff")],[ACCESS.READ,gettext("Lesen")],[ACCESS.READ_APPEND,gettext("Lesen & Anhängen")],[ACCESS.APPEND_ONLY,gettext("Nur Anhängen")],[ACCESS.READ_WRITE,gettext("Lesen & Schreiben")]];
 export const effectiveAccess=mask=>mask&2?mask|1:mask;
 export const newID=()=>Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,'0')).join('');
 export class Writer{
  constructor(){this.a=[]}u8(v){this.a.push(Number(v));return this}bool(v){return this.u8(v?1:0)}
  u16(v){return this.u8(v&255).u8((v>>>8)&255)}u32(v){for(let i=0;i<4;i++)this.u8((v>>>(8*i))&255);return this}
  u64(v){v=BigInt(v);if(v<0n||v>0xffffffffffffffffn)throw Error('u64 overflow');for(let i=0;i<8;i++){this.u8(Number(v&255n));v>>=8n}return this}
- v(v){v=BigInt(v);if(v<0n||v>0xffffffffffffffffn)throw Error('varint overflow');do{let b=Number(v&127n);v>>=7n;this.u8(b|(v?128:0))}while(v);return this}
- id(s){if(!/^[0-9a-f]{32}$/i.test(s))throw Error('Ungültige ID');for(let i=0;i<32;i+=2)this.u8(parseInt(s.slice(i,i+2),16));return this}
+ v(v){v=BigInt(v);if(v<0n||v>0xffffffffffffffffn)throw Error(gettext("varint overflow"));do{let b=Number(v&127n);v>>=7n;this.u8(b|(v?128:0))}while(v);return this}
+ id(s){if(!/^[0-9a-f]{32}$/i.test(s))throw Error(gettext("Ungültige ID"));for(let i=0;i<32;i+=2)this.u8(parseInt(s.slice(i,i+2),16));return this}
  raw(b){for(const v of b)this.a.push(v);return this}blob(b){return this.v(b.length).raw(b)}text(s){return this.blob(utf8.encode(s))}bytes(){return new Uint8Array(this.a)}
 }
 export class Reader{
- constructor(b){this.b=b instanceof Uint8Array?b:new Uint8Array(b);this.at=0}take(n){if(!Number.isSafeInteger(n)||n<0||n>this.b.length-this.at)throw Error('Unvollständige STQR-Nachricht');const b=this.b.subarray(this.at,this.at+n);this.at+=n;return b}
- u8(){return this.take(1)[0]}bool(){const b=this.u8();if(b>1)throw Error('Ungültiges Bool');return b===1}
+ constructor(b){this.b=b instanceof Uint8Array?b:new Uint8Array(b);this.at=0}take(n){if(!Number.isSafeInteger(n)||n<0||n>this.b.length-this.at)throw Error(gettext("Unvollständige STQR-Nachricht"));const b=this.b.subarray(this.at,this.at+n);this.at+=n;return b}
+ u8(){return this.take(1)[0]}bool(){const b=this.u8();if(b>1)throw Error(gettext("Ungültiges Bool"));return b===1}
  u16(){const b=this.take(2);return b[0]|b[1]<<8}u32(){const b=this.take(4);return new DataView(b.buffer,b.byteOffset,4).getUint32(0,true)}
  u64(){const b=this.take(8);return new DataView(b.buffer,b.byteOffset,8).getBigUint64(0,true)}
- v(){let n=0n;for(let i=0;i<10;i++){const b=this.u8();if(i===9&&b>1)throw Error('Varint overflow');n|=BigInt(b&127)<<BigInt(7*i);if(!(b&128)){if(i>0&&b===0)throw Error('Nichtkanonisches Varint');return n}}throw Error('Varint overflow')}
- count(max=1<<24){const n=this.v();if(n>BigInt(max)||n>BigInt(this.b.length-this.at))throw Error('Zu große STQR-Länge');return Number(n)}
+ v(){let n=0n;for(let i=0;i<10;i++){const b=this.u8();if(i===9&&b>1)throw Error(gettext("Varint overflow"));n|=BigInt(b&127)<<BigInt(7*i);if(!(b&128)){if(i>0&&b===0)throw Error(gettext("Nichtkanonisches Varint"));return n}}throw Error(gettext("Varint overflow"))}
+ count(max=1<<24){const n=this.v();if(n>BigInt(max)||n>BigInt(this.b.length-this.at))throw Error(gettext("Zu große STQR-Länge"));return Number(n)}
  blob(){return this.take(this.count())}text(){return text.decode(this.blob())}id(){return Array.from(this.take(16),b=>b.toString(16).padStart(2,'0')).join('')}
- done(){if(this.at!==this.b.length)throw Error('Unerwartete Daten am Nachrichtenende')}
+ done(){if(this.at!==this.b.length)throw Error(gettext("Unerwartete Daten am Nachrichtenende"))}
 }
 const filter=w=>w.u8(1).v(0).v(0).v(0).bool(false);
 export function envelope(op,body,id=newID(),kind=1){return {id,bytes:new Writer().u8(1).u8(kind).u16(op).id(id).raw(body).bytes()}}
 function io(r){return {ops:Array.from({length:6},()=>r.u64()),logicalRead:r.u64(),logicalWrite:r.u64(),read:r.u64(),write:r.u64(),errors:r.u64(),inFlight:r.u64(),queued:r.u64(),flushes:r.u64(),flushNS:r.u64(),latency:Array.from({length:18},()=>r.u64()),samples:Array.from({length:6},()=>r.u64())}}
 function readMany(r,n){return Array.from({length:n},()=>r.u64())}
-export function decodeStats(data){const r=new Reader(data),s={schema:r.u16(),node:r.id(),boot:r.id(),sequence:r.u64(),captured:r.u64(),window:r.u64(),membership:r.u64(),generation:r.u64(),revision:r.u64(),state:r.u8(),needRebuild:r.bool(),reason:r.u64(),coordinator:r.id()};if(s.schema!==1)throw Error('Unbekanntes Statistik-Schema');readMany(r,2);r.id();r.u64();[s.cpu,s.resident,s.netRead,s.netWrite]=readMany(r,4);s.io=io(r);s.volumes=[];s.buckets=[];
+export function decodeStats(data){const r=new Reader(data),s={schema:r.u16(),node:r.id(),boot:r.id(),sequence:r.u64(),captured:r.u64(),window:r.u64(),membership:r.u64(),generation:r.u64(),revision:r.u64(),state:r.u8(),needRebuild:r.bool(),reason:r.u64(),coordinator:r.id()};if(s.schema!==1)throw Error(gettext("Unbekanntes Statistik-Schema"));readMany(r,2);r.id();r.u64();[s.cpu,s.resident,s.netRead,s.netWrite]=readMany(r,4);s.io=io(r);s.volumes=[];s.buckets=[];
  for(let i=0,n=r.count(65536);i<n;i++){const v={id:r.id(),path:r.text(),class:r.u8(),state:r.u8()};[v.capacity,v.allocated,v.reclaimable,v.payload,v.metadata,v.arena,v.guaranteed,v.inFlightReserved,v.operating,v.admission]=readMany(r,10);v.health=r.u8();v.io=io(r);s.volumes.push(v)}
  for(let i=0,n=r.count(65536);i<n;i++){const b={id:r.id(),accounting:r.u8(),strategy:r.u8()};[b.logical,b.physical,b.objects,b.guaranteed,b.absolute]=readMany(r,5);b.unlimited=r.bool();[b.reserved,b.cache]=readMany(r,2);b.io=io(r);s.buckets.push(b)}
  for(let i=0,n=r.count(65536);i<n;i++){r.id();r.take(32);r.u16();r.id();r.take(3);r.id();readMany(r,13);io(r)}r.done();return s}
 function ack(r){return {operation_id:r.id(),state:['requested','running','fulfilled','failed'][r.u8()],volume_id:r.bool()?r.id():null}}
 
-function decodeResponse(op,body){const r=new Reader(body),status=Number(r.v()),headers=new Reader(r.blob());let detail='',patch;for(let i=0,n=headers.count(100);i<n;i++){const tag=Number(headers.v()),raw=headers.blob(),value=new Reader(raw);if(tag===3){detail=value.text();value.done()}else if(tag===2)patch=raw}headers.done();if(status>=300){const e=Error(detail||`STQR-Fehler ${status}`);e.status=status;e.patch=patch;throw e}
+function decodeResponse(op,body){const r=new Reader(body),status=Number(r.v()),headers=new Reader(r.blob());let detail='',patch;for(let i=0,n=headers.count(100);i<n;i++){const tag=Number(headers.v()),raw=headers.blob(),value=new Reader(raw);if(tag===3){detail=value.text();value.done()}else if(tag===2)patch=raw}headers.done();if(status>=300){const e=Error(detail||gettext("STQR-Fehler {0}", status));e.status=status;e.patch=patch;throw e}
  let result;
  if(op===OP.USER_QUOTA_GET){result=BigInt.asIntN(64,r.u64())}else if(op===OP.USER_S3_LIST){result=[];for(let i=0,n=r.count(32);i<n;i++)result.push(r.text())}else if((op===OP.BUCKET_QUOTA_CAPACITY||op===OP.BUCKET_GROUP_CAPACITY)){result={used:r.u64(),available:r.u64(),reservedOther:r.u64(),maximum:r.u64(),nodes:r.u32(),overhead:r.u32(),profiles:[]};for(let i=0,n=r.count(32);i<n;i++)result.profiles.push({key:r.u8(),label:r.text(),size:r.u64(),overhead:r.u32()})}else if(op===OP.BUCKET_LIST||op===OP.PG_LIST||op===OP.USER_LIST_PAGE||op===OP.BUCKET_LIST_PAGE)result=parseBucketPage(r.text());else if(op===OP.USER_LIST){result=[];for(let i=0,n=r.count(100000);i<n;i++)result.push({id:r.id(),name:r.text(),role:r.u8(),disabled:r.bool()})}else if(op===OP.VOLUME_GROW_INFO)result={kind:r.u8(),current:r.u64(),available:r.u64(),maximum:r.u64()};else if(op===OP.VOLUME_CAPACITY)result={fileAvailable:r.u64(),ramAvailable:r.u64(),ramLimit:r.u64()};else if([OP.STATS_RATES,OP.NODE_VERSIONS,OP.VOLUME_RECOVERY_STAGE,OP.VOLUME_RECOVERY_RELEASE,OP.CONFIG_GET,OP.CONFIG_SET,OP.VOLUME_CANDIDATES,OP.PG_LIST].includes(op))result=JSON.parse(r.text());else if([OP.USER_QUOTA_SET,OP.NODE_RECOVERY_BEGIN,OP.VOLUME_RECOVERY_COMMIT,OP.FORCE_DISCONNECT,OP.CLUSTER_SHUTDOWN,OP.PG_SET,OP.PG_DELETE,OP.BUCKET_SET_PG,OP.NODE_DRAIN,OP.NODE_SHUTDOWN,OP.USER_S3_SET,OP.USER_S3_DELETE,OP.VOLUME_ADD_GROUPS,OP.VOLUME_PLACEMENT_RELEASE,OP.VOLUME_ADD,OP.VOLUME_REMOVE,OP.VOLUME_RESCAN,OP.VOLUME_GROW,OP.USER_CREATE,OP.USER_UPDATE,OP.USER_SET_PASSWORD,OP.USER_DELETE,OP.BUCKET_CREATE_PG,OP.BUCKET_CREATE,OP.BUCKET_SET_POLICY,OP.BUCKET_SET_QUOTA,OP.BUCKET_RENAME,OP.BUCKET_LOCK,OP.BUCKET_DELETE,OP.BUCKET_RELEASE_ID,OP.BUCKET_GRANT,OP.BUCKET_REVOKE].includes(op))result=ack(r);else if(op===OP.OPERATION_STATUS){result=ack(r);result.status=Number(r.v());result.detail=r.text()}else if(op===OP.STATS_GET){result=decodeStats(r.take(r.b.length-r.at))}else if(op===OP.STATS_SUBSCRIBE){result=r.id()}else if(op===OP.PING){result=r.u64()}else result=r.take(r.b.length-r.at);r.done();return result}
 
@@ -52,20 +53,20 @@ export class NodeConnection{
  // overhead. Retain it until the reply: sending is not completion or permission to replay.
  constructor(csrf,onState,onStats,options={}){
   const limit=options?.maxPendingBytes??(1<<20);
-  if(!options||typeof options!=='object'||Array.isArray(options)||('maxPendingBytes'in options&&(!Number.isSafeInteger(options.maxPendingBytes)||options.maxPendingBytes<0)))throw Error('Invalid maxPendingBytes');
+  if(!options||typeof options!=='object'||Array.isArray(options)||('maxPendingBytes'in options&&(!Number.isSafeInteger(options.maxPendingBytes)||options.maxPendingBytes<0)))throw Error(gettext("Invalid maxPendingBytes"));
   this.maxPendingBytes=limit;this.pendingBytes=0;this.csrf=csrf;this.onState=onState;this.onStats=onStats;this.pending=new Map;this.outbox=[];this.parts=new Map;this.stopped=false;this.retry=500;this.sub=newID();this.deletions=Promise.resolve();this.connect();
  }
  releaseCredit(credit){if(credit?.bytes){this.pendingBytes-=credit.bytes;credit.bytes=0}}
  reserveCredit(body,request){
-  if(!(body instanceof Uint8Array))throw Error('Message body must be bytes');
+  if(!(body instanceof Uint8Array))throw Error(gettext("Message body must be bytes"));
   const bytes=(request?512:0)+2*(body.byteLength+64),buffered=this.ws?.bufferedAmount??0;
-  if(!Number.isSafeInteger(bytes)||bytes>this.maxPendingBytes-this.pendingBytes-buffered)throw Error('Sendequeue voll (WOULD_BLOCK)');
+  if(!Number.isSafeInteger(bytes)||bytes>this.maxPendingBytes-this.pendingBytes-buffered)throw Error(gettext("Sendequeue voll (WOULD_BLOCK)"));
   this.pendingBytes+=bytes;return {bytes};
  }
  encodeFrame(op,body,id,kind){const frame=new Uint8Array(20+body.byteLength);frame.set(new Writer().u8(1).u8(kind).u16(op).id(id).bytes());frame.set(body,20);return frame}
  drain(){
   clearTimeout(this.flushTimer);
-  for(const [id,p]of this.pending){this.releaseCredit(p.credit);const e=Error(`Verbindung unterbrochen. Ausgang unklar; Operations-ID: ${id}`);e.operationID=id;p.reject(e)}
+  for(const [id,p]of this.pending){this.releaseCredit(p.credit);const e=Error(gettext("Verbindung unterbrochen. Ausgang unklar; Operations-ID: {0}", id));e.operationID=id;p.reject(e)}
   this.pending.clear();for(const entry of this.outbox)this.releaseCredit(entry.credit);this.outbox=[];this.releaseCredit(this.sending?.credit);this.parts.clear();
  }
  disconnected(ws){
@@ -82,13 +83,13 @@ export class NodeConnection{
   ws.onerror=()=>{};ws.onclose=()=>this.disconnected(ws);
  }
  request(op,body=new Uint8Array,id=newID(),resultOpcode=op){
-  if(this.stopped||this.ws?.readyState!==WebSocket.OPEN)return Promise.reject(Error('Keine Verbindung zur Node'));
+  if(this.stopped||this.ws?.readyState!==WebSocket.OPEN)return Promise.reject(Error(gettext("Keine Verbindung zur Node")));
   let credit,bytes;
-  try{if(typeof id!=='string'||!/^[0-9a-f]{32}$/i.test(id))throw Error('Ungültige ID');id=id.toLowerCase();if(this.pending.has(id))throw Error('Operations-ID bereits aktiv');credit=this.reserveCredit(body,true);bytes=this.encodeFrame(op,body,id,1)}catch(e){this.releaseCredit(credit);return Promise.reject(e)}
+  try{if(typeof id!=='string'||!/^[0-9a-f]{32}$/i.test(id))throw Error(gettext("Ungültige ID"));id=id.toLowerCase();if(this.pending.has(id))throw Error(gettext("Operations-ID bereits aktiv"));credit=this.reserveCredit(body,true);bytes=this.encodeFrame(op,body,id,1)}catch(e){this.releaseCredit(credit);return Promise.reject(e)}
   return new Promise((resolve,reject)=>{const pending={resolve,reject,op,resultOpcode,credit,sent:false};this.pending.set(id,pending);this.outbox.push({bytes,credit,pending});this.flush()});
  }
  fireAndForget(op,body=new Uint8Array){
-  if(this.stopped||this.ws?.readyState!==WebSocket.OPEN)throw Error('Sendequeue nicht verfügbar (WOULD_BLOCK)');
+  if(this.stopped||this.ws?.readyState!==WebSocket.OPEN)throw Error(gettext("Sendequeue nicht verfügbar (WOULD_BLOCK)"));
   const credit=this.reserveCredit(body,false);try{const bytes=this.encodeFrame(op,body,newID(),0);this.outbox.push({bytes,credit});this.flush()}catch(e){this.releaseCredit(credit);throw e}
  }
  flush(){
@@ -99,33 +100,33 @@ export class NodeConnection{
   }
   if(this.outbox.length)this.flushTimer=setTimeout(()=>this.flush(),25);
  }
- receive(buffer){const r=new Reader(buffer);if(r.u8()!==1)throw Error('Unbekannte STQR-Version');const kind=r.u8(),op=r.u16(),id=r.id(),body=r.take(r.b.length-r.at);if(kind===2){const p=this.pending.get(id);if(!p)return;if(p.sent===false)throw Error('Antwort auf ungesendete Operation');this.pending.delete(id);if(p.credit)this.releaseCredit(p.credit);try{if(op!==p.op)throw Error('Antwort-Opcode stimmt nicht');p.resolve(decodeResponse(p.resultOpcode??op,body))}catch(e){e.operationID=id;p.reject(e)}return}if(kind!==3)throw Error('Unerwarteter Nachrichtentyp');if(op===OP.NODE_VERSIONS){const v=new Reader(body);const statuses=JSON.parse(v.text());v.done();this.onVersions?.(statuses)}else if(op===OP.STATS_SNAPSHOT)this.statsPart(body);else if(op===OP.EVENT){const e=new Reader(body);const cause=e.id(),status=Number(e.v()),message=e.text();e.done();this.onEvent?.({cause,status,message})}}
+ receive(buffer){const r=new Reader(buffer);if(r.u8()!==1)throw Error(gettext("Unbekannte STQR-Version"));const kind=r.u8(),op=r.u16(),id=r.id(),body=r.take(r.b.length-r.at);if(kind===2){const p=this.pending.get(id);if(!p)return;if(p.sent===false)throw Error(gettext("Antwort auf ungesendete Operation"));this.pending.delete(id);if(p.credit)this.releaseCredit(p.credit);try{if(op!==p.op)throw Error(gettext("Antwort-Opcode stimmt nicht"));p.resolve(decodeResponse(p.resultOpcode??op,body))}catch(e){e.operationID=id;p.reject(e)}return}if(kind!==3)throw Error(gettext("Unerwarteter Nachrichtentyp"));if(op===OP.NODE_VERSIONS){const v=new Reader(body);const statuses=JSON.parse(v.text());v.done();this.onVersions?.(statuses)}else if(op===OP.STATS_SNAPSHOT)this.statsPart(body);else if(op===OP.EVENT){const e=new Reader(body);const cause=e.id(),status=Number(e.v()),message=e.text();e.done();this.onEvent?.({cause,status,message})}}
  statsPart(body){
   const r=new Reader(body),subscription=r.id(),source=r.id(),boot=r.id(),seq=r.u64(),index=r.u32(),count=r.u32(),data=r.blob();r.done();
   if(subscription!==this.sub)return;
   const zero='0'.repeat(32);
-  if(source===zero||boot===zero||seq===0n||count<1||count>64||index>=count||data.length===0||data.length>1<<20)throw Error('Ungültiges Statistikfragment');
+  if(source===zero||boot===zero||seq===0n||count<1||count>64||index>=count||data.length===0||data.length>1<<20)throw Error(gettext("Ungültiges Statistikfragment"));
   let entry=this.parts.get(source);
   if(entry&&entry.boot===boot&&seq<entry.seq)return;
   if(!entry||entry.boot!==boot||seq>entry.seq){
-   if(!entry&&this.parts.size>=10000)throw Error('Zu viele Statistikquellen');
+   if(!entry&&this.parts.size>=10000)throw Error(gettext("Zu viele Statistikquellen"));
    entry={boot,seq,count,parts:new Array(count),received:0,bytes:0,complete:false};this.parts.set(source,entry);
   }
-  if(entry.count!==count)throw Error('Widersprüchliche Statistikfragmente');
+  if(entry.count!==count)throw Error(gettext("Widersprüchliche Statistikfragmente"));
   if(entry.complete)return;
   const prior=entry.parts[index];
-  if(prior){if(prior.length!==data.length||prior.some((v,i)=>v!==data[i]))throw Error('Widersprüchliches Statistikfragment');return}
+  if(prior){if(prior.length!==data.length||prior.some((v,i)=>v!==data[i]))throw Error(gettext("Widersprüchliches Statistikfragment"));return}
   let pendingBytes=data.length;for(const value of this.parts.values())pendingBytes+=value.bytes;
-  if(pendingBytes>64<<20)throw Error('Statistikpuffer voll');
+  if(pendingBytes>64<<20)throw Error(gettext("Statistikpuffer voll"));
   entry.parts[index]=data.slice();entry.received++;entry.bytes+=data.length;
   if(entry.received!==count)return;
   const joined=new Uint8Array(entry.bytes);let at=0;for(const p of entry.parts){joined.set(p,at);at+=p.length}
   const snapshot=decodeStats(joined);
-  if(snapshot.node!==source||snapshot.boot!==boot||snapshot.sequence!==seq)throw Error('Statistikquelle stimmt nicht');
+  if(snapshot.node!==source||snapshot.boot!==boot||snapshot.sequence!==seq)throw Error(gettext("Statistikquelle stimmt nicht"));
   entry.parts=[];entry.bytes=0;entry.complete=true;this.onStats(snapshot);
  }
 
- getRates(ids=[]){if(ids.length>1000)return Promise.reject(Error('Zu viele Benutzer für die Statistik'));const w=new Writer().u16(1).v(ids.length);for(const id of ids)w.id(id);return this.request(OP.STATS_RATES,w.bytes())}
+ getRates(ids=[]){if(ids.length>1000)return Promise.reject(Error(gettext("Zu viele Benutzer für die Statistik")));const w=new Writer().u16(1).v(ids.length);for(const id of ids)w.id(id);return this.request(OP.STATS_RATES,w.bytes())}
  subscribeVersions(enabled=true){return this.request(OP.NODE_VERSIONS,new Writer().bool(enabled).bytes()).then(v=>{this.onVersions?.(v);return v})}
  stop(){if(this.stopped)return;if(this.ws?.readyState===WebSocket.OPEN){try{this.fireAndForget(OP.STATS_UNSUBSCRIBE,new Writer().id(this.sub).bytes())}catch{}}this.stopped=true;clearTimeout(this.reconnect);const ws=this.ws;if(ws)this.disconnected(ws);else this.drain()}
 

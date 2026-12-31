@@ -14,7 +14,7 @@ const browser = await chromium.launch({
   args: ["--no-sandbox"],
 });
 try {
-  const page = await browser.newPage(),
+  const page = await browser.newPage({locale:'de-DE'}),
     errors = [],
     violations = [];
   const waitUntil = async (predicate) => {

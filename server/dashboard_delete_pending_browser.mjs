@@ -4,7 +4,7 @@ const require=createRequire(import.meta.url),{chromium}=require(process.env.STQR
 let input='';for await(const chunk of process.stdin)input+=chunk;
 const cfg=JSON.parse(input),browser=await chromium.launch({executablePath:process.env.STQR_TEST_BROWSER_EXECUTABLE??'/usr/bin/google-chrome',headless:true,args:['--no-sandbox']});
 try{
- const page=await browser.newPage(),errors=[],deletes=[];page.setDefaultTimeout(15000);page.on('pageerror',e=>errors.push(e.message));
+ const page=await browser.newPage({locale:'de-DE'}),errors=[],deletes=[];page.setDefaultTimeout(15000);page.on('pageerror',e=>errors.push(e.message));
  page.on('websocket',ws=>ws.on('framesent',({payload})=>{const b=Buffer.from(payload);if(b.length>=37&&[0x200e,0x2008].includes(b.readUInt16LE(2)))deletes.push({op:b.readUInt16LE(2),id:b.subarray(4,20).toString('hex'),target:b.subarray(20,36).toString('hex'),option:b[36]})}));
  await page.goto(cfg.url);await page.evaluate(()=>{window.deletionToasts=[];new MutationObserver(records=>{for(const r of records)for(const n of r.addedNodes)if(n.nodeType===1)window.deletionToasts.push({text:n.textContent,error:n.classList.contains('error-toast')})}).observe(document.querySelector('#toasts'),{childList:true})});await page.locator('#username').fill(cfg.username);await page.locator('#password').fill(cfg.password);await page.locator('#login-form button[type=submit]').click();await page.locator('[data-view="users"]').click();
  for(const name of ['first','second']){

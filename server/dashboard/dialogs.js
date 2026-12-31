@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+import {gettext} from './i18n.js';
 // All user dismissals pass through the same asynchronous guard and cancel event.
 // dialog.close() remains the explicit completion/forced-lifecycle operation.
 const policies = new WeakMap(),
@@ -203,10 +204,10 @@ export function installDialogDismissal(root = document) {
   return dispose;
 }
 export function confirmDialog({
-  title = "Bestätigen",
+  title = gettext("Bestätigen"),
   message,
-  confirmLabel = "Bestätigen",
-  cancelLabel = "Abbrechen",
+  confirmLabel = gettext("Bestätigen"),
+  cancelLabel = gettext("Abbrechen"),
   signal,
 } = {}) {
   if (signal?.aborted) return Promise.resolve(false);

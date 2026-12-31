@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+const {gettext} = await import(import.meta.url.startsWith('file:') ? '../dashboard/i18n.js' : '/assets/i18n.js');
 // STNBD001 metadata and systematic stripe addresses belong to this plugin.
 export const apiVersion = 1;
 export const css =
@@ -7,11 +8,11 @@ const utf8 = new TextEncoder(),
   text = new TextDecoder("utf-8", { fatal: true }),
   hex = (b) => Array.from(b, (v) => v.toString(16).padStart(2, "0")).join(""),
   unhex = (s) => {
-    if (!/^(?:[0-9a-f]{2})+$/.test(s)) throw Error("Ungültige ID.");
+    if (!/^(?:[0-9a-f]{2})+$/.test(s)) throw Error(gettext("Ungültige ID."));
     return Uint8Array.from(s.match(/../g), (b) => parseInt(b, 16));
   };
 const fail = () => {
-  throw Error("Ungültige Blockdevice-Metadaten.");
+  throw Error(gettext("Ungültige Blockdevice-Metadaten."));
 };
 class Reader {
   constructor(b) {
@@ -211,7 +212,7 @@ export async function create(client, { name, size, id }, { signal } = {}) {
 export async function resize(client, device, size, { signal } = {}) {
   size = BigInt(size);
   if (size < device.size)
-    throw Error("Verkleinern wird vom Blockdevice-Format nicht unterstützt.");
+    throw Error(gettext("Verkleinern wird vom Blockdevice-Format nicht unterstützt."));
   const m = validate({ ...device, size });
   await client.cas(
     await metadataID(device.name),
@@ -237,7 +238,7 @@ export async function rename(client, device, name, { signal } = {}) {
   } catch (e) {
     if (e.status !== 409 && e.status !== 412) throw e;
     const { data } = await client.get(newID, { signal });
-    if (hex(data) !== hex(raw)) throw Error("Der Zielname ist bereits belegt.");
+    if (hex(data) !== hex(raw)) throw Error(gettext("Der Zielname ist bereits belegt."));
   }
   // Durable destination first: interruption can leave two names, never lose a disk.
   // Repeating the same rename recognizes its destination and finishes removal.
@@ -257,7 +258,7 @@ export async function remove(client, device, { signal } = {}) {
     for (const m of page.items)
       if (m.id === device.id && m.name !== device.name)
         throw Error(
-          "Das Gerät hat mehrere Namen. Bitte zuerst die unterbrochene Umbenennung abschließen.",
+          gettext("Das Gerät hat mehrere Namen. Bitte zuerst die unterbrochene Umbenennung abschließen."),
         );
     after = page.next;
   } while (after);
@@ -283,17 +284,17 @@ export async function remove(client, device, { signal } = {}) {
 }
 function parseSize(value) {
   const m = /^\s*(\d+)\s*([KMGT]?)\s*$/i.exec(value);
-  if (!m) throw Error("Größe als Bytes oder mit K/M/G/T eingeben.");
+  if (!m) throw Error(gettext("Größe als Bytes oder mit K/M/G/T eingeben."));
   const n =
     BigInt(m[1]) *
     1024n ** BigInt(m[2] ? "KMGT".indexOf(m[2].toUpperCase()) + 1 : 0);
   if (n <= 0n || n % 512n || n > 0x7fffffffffffffffn)
-    throw Error("Größe muss ein positives Vielfaches von 512 Bytes sein.");
+    throw Error(gettext("Größe muss ein positives Vielfaches von 512 Bytes sein."));
   return n;
 }
 export async function open({ bucket, connect, windows, ui, signal }) {
   const window = windows.open({
-      title: `Blockdevices · ${bucket.name}`,
+      title: gettext("Blockdevices · {0}", bucket.name),
       signal,
     }),
     client = await connect();
@@ -303,23 +304,23 @@ export async function open({ bucket, connect, windows, ui, signal }) {
   toolbar.className = "plugin-toolbar";
   note.className = "plugin-note";
   note.textContent =
-    "Änderungen benötigen exklusiven Bucket-Zugriff. Angeschlossene NBD-/Blockdevice-Clients vorher trennen. Größen können nur vergrößert werden.";
+    gettext("Änderungen benötigen exklusiven Bucket-Zugriff. Angeschlossene NBD-/Blockdevice-Clients vorher trennen. Größen können nur vergrößert werden.");
   window.root.append(toolbar, note);
   const form = (kind, device) => {
     let busy = false;
     const dialog = windows.open({
         title: {
-          create: "Volume erstellen",
-          resize: "Größe ändern",
-          rename: "Volume umbenennen",
-          delete: "Volume löschen",
+          create: gettext("Volume erstellen"),
+          resize: gettext("Größe ändern"),
+          rename: gettext("Volume umbenennen"),
+          delete: gettext("Volume löschen"),
         }[kind],
         signal: window.signal,
         canClose: async () => !busy,
       }),
       root = dialog.root;
     root.innerHTML =
-      '<form class="plugin-form bd-form"><label>Name<input name="name" required maxlength="255"></label><label>Größe (Bytes, K/M/G/T)<input name="size" required></label><p class="plugin-note"></p><p class="error" role="alert"></p><div class="plugin-toolbar"><button class="primary" type="submit">Speichern</button></div></form>';
+      `<form class="plugin-form bd-form"><label>${gettext("Name")}<input name="name" required maxlength="255"></label><label>${gettext("Größe (Bytes, K/M/G/T)")}<input name="size" required></label><p class="plugin-note"></p><p class="error" role="alert"></p><div class="plugin-toolbar"><button class="primary" type="submit">${gettext("Speichern")}</button></div></form>`;
     const f = root.querySelector("form"),
       name = f.elements.name,
       size = f.elements.size,
@@ -332,10 +333,10 @@ export async function open({ bucket, connect, windows, ui, signal }) {
     size.closest("label").hidden = kind === "rename" || kind === "delete";
     size.required = kind === "create" || kind === "resize";
     if (kind === "delete") {
-      submit.textContent = "Volume endgültig löschen";
+      submit.textContent = gettext("Volume endgültig löschen");
       submit.classList.add("danger-button");
       f.querySelector(".plugin-note").textContent =
-        `„${device.name}“ und seine Payload werden gelöscht.`;
+        gettext("„{0}“ und seine Payload werden gelöscht.", device.name);
     }
     const id = hex(crypto.getRandomValues(new Uint8Array(16)));
     f.onsubmit = async (event) => {
@@ -378,7 +379,7 @@ export async function open({ bucket, connect, windows, ui, signal }) {
     };
   };
   toolbar.append(
-    ui.button("Volume erstellen", () => form("create"), {
+    ui.button(gettext("Volume erstellen"), () => form("create"), {
       signal: window.signal,
     }),
   );
@@ -386,17 +387,17 @@ export async function open({ bucket, connect, windows, ui, signal }) {
     container: window.root,
     root: window.scrollRoot,
     signal: window.signal,
-    columns: ["Name", "Größe", "Geräte-ID", "Aktionen"],
+    columns: [gettext("Name"), gettext("Größe"), gettext("Geräte-ID"), gettext("Aktionen")],
     key: (m) => m.name,
-    placeholder: "Volumes suchen …",
+    placeholder: gettext("Volumes suchen …"),
     fetchPage: (a, n, q, opts) => listPage(client, a, n, q, opts),
     renderRow: (m) => {
       const row = document.createElement("tr");
-      row.innerHTML = `<td>${ui.escape(m.name)}</td><td>${m.size} Bytes</td><td class="bd-identity">${m.id}</td><td><div class="plugin-toolbar"></div></td>`;
+      row.innerHTML = `<td>${ui.escape(m.name)}</td><td>${gettext("{0} Bytes", m.size)}</td><td class="bd-identity">${m.id}</td><td><div class="plugin-toolbar"></div></td>`;
       for (const [kind, label] of [
-        ["resize", "Größe ändern"],
-        ["rename", "Umbenennen"],
-        ["delete", "Löschen"],
+        ["resize", gettext("Größe ändern")],
+        ["rename", gettext("Umbenennen")],
+        ["delete", gettext("Löschen")],
       ])
         row
           .querySelector(".plugin-toolbar")

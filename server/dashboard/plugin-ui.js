@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+import {gettext} from './i18n.js';
 import {
   configureDialog,
   requestDialogClose,
@@ -61,13 +62,13 @@ export function createList({
   key,
   renderRow,
   signal,
-  placeholder = "Suchen …",
-  empty = "Keine passenden Einträge.",
+  placeholder = gettext("Suchen …"),
+  empty = gettext("Keine passenden Einträge."),
   size = 50,
 }) {
   const panel = document.createElement("section");
   panel.className = "storage-panel plugin-list";
-  panel.innerHTML = `<div class="panel-heading"><label class="search"><span aria-hidden="true">⌕</span><input type="search" placeholder="${escape(placeholder)}" aria-label="${escape(placeholder)}"></label><button type="button" class="secondary">Aktualisieren</button></div><p class="error" role="alert"></p><div class="table-scroll"><table class="volume-table"><thead><tr>${columns.map((c) => `<th>${escape(c)}</th>`).join("")}</tr></thead><tbody></tbody></table></div>`;
+  panel.innerHTML = `<div class="panel-heading"><label class="search"><span aria-hidden="true">⌕</span><input type="search" placeholder="${escape(placeholder)}" aria-label="${escape(placeholder)}"></label><button type="button" class="secondary">${gettext("Aktualisieren")}</button></div><p class="error" role="alert"></p><div class="table-scroll"><table class="volume-table"><thead><tr>${columns.map((c) => `<th>${escape(c)}</th>`).join("")}</tr></thead><tbody></tbody></table></div>`;
   container.append(panel);
   const rows = panel.querySelector("tbody"),
     error = panel.querySelector(".error"),
@@ -136,7 +137,7 @@ export function createWindows() {
         dialog = document.createElement("dialog");
       dialog.className = "plugin-window";
       dialog.innerHTML =
-        '<div class="dialog-heading"><h2></h2><button type="button" class="icon-button" aria-label="Schließen">×</button></div><div class="plugin-window-scroll"></div>';
+        `<div class="dialog-heading"><h2></h2><button type="button" class="icon-button" aria-label="${gettext("Schließen")}">×</button></div><div class="plugin-window-scroll"></div>`;
       dialog.querySelector("h2").textContent = title ?? "";
       document.body.append(dialog);
       const root = dialog.querySelector(".plugin-window-scroll");
