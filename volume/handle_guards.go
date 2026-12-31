@@ -248,10 +248,11 @@ func withIdentitySetHandle[T any](h *Handle, keys []Key, requests []ID, buffered
 
 // Discover the immutable request/key binding, then acquire both identities in
 // one mask. Revalidate after acquisition; discovery itself is never authority.
-func withReplicaMutation[T any](h *Handle, id ID, buffered bool, run func(*Volume) (T, error)) (T, error) {
-	return withReplicaPreparation(h, id, buffered, func(ReplicaRecord, *stripelock.Guard) error { return nil }, func() {}, run)
+func withReplicaMutation(h *Handle, id ID, buffered bool, run func(*Volume, ReplicaRecord) error) error {
+	_, err := withReplicaPreparation(h, id, buffered, func(ReplicaRecord, *stripelock.Guard) error { return nil }, func() {}, func(v *Volume, r ReplicaRecord) (struct{}, error) { return struct{}{}, run(v, r) })
+	return err
 }
-func withReplicaPreparation[T any](h *Handle, id ID, buffered bool, before func(ReplicaRecord, *stripelock.Guard) error, after func(), run func(*Volume) (T, error)) (T, error) {
+func withReplicaPreparation[T any](h *Handle, id ID, buffered bool, before func(ReplicaRecord, *stripelock.Guard) error, after func(), run func(*Volume, ReplicaRecord) (T, error)) (T, error) {
 	var zero T
 	record, found, err := h.ReplicaStatus(id)
 	if err != nil {
@@ -276,12 +277,12 @@ func withReplicaPreparation[T any](h *Handle, id ID, buffered bool, before func(
 			var result T
 			err := v.acceptedBuild(func() error {
 				var e error
-				result, e = run(v)
+				result, e = run(v, current)
 				return e
 			})
 			return result, err
 		}
-		return run(v)
+		return run(v, current)
 	})
 }
 

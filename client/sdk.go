@@ -459,7 +459,7 @@ func (c *Client) doPayload(ctx context.Context, opcode uint16, body, payload []b
 		id = NewRequestID()
 	}
 	m := Message{Kind: Request, Opcode: opcode, ID: id, Body: body}
-	backoff := 100 * time.Millisecond
+	backoff := time.Millisecond
 	routes := &c.routes
 	redirects, temporary := 0, 0
 	var lastServerResponse string
@@ -580,6 +580,11 @@ func (c *Client) doPayload(ctx context.Context, opcode uint16, body, payload []b
 		var closed *websocket.CloseError
 		if !(status != nil && status.Status == 503) && !errors.As(e, &network) && !errors.As(e, &closed) && !errors.Is(e, io.EOF) && !errors.Is(e, ErrClosed) && !errors.Is(e, websocket.ErrCloseSent) {
 			return wireReply{}, e
+		}
+		// A live owner can be busy for just one metadata publication.
+		// Keep the longer reconnect delay for an actual transport loss.
+		if status == nil {
+			backoff = max(backoff, 100*time.Millisecond)
 		}
 		// A busy key is not a failed connection. In particular a transient
 		// 503 must not disable subscriptions to every object on this node.

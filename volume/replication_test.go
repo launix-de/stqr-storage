@@ -4,6 +4,7 @@ package volume
 import (
 	"bytes"
 	"errors"
+	"io"
 	"sync"
 	"testing"
 	"time"
@@ -82,7 +83,7 @@ func TestReplicaPrepareRecoveryVisibilityAndExactlyOnce(t *testing.T) {
 }
 
 func TestAcceptedReplicaReadyRequiresExplicitSync(t *testing.T) {
-	disk := newCrash(16 << 20)
+	disk := &writebackTestIO{crashIO: newCrash(16 << 20)}
 	v, err := Format(disk, FormatOptions{Class: SSD})
 	if err != nil {
 		t.Fatal(err)
@@ -91,11 +92,19 @@ func TestAcceptedReplicaReadyRequiresExplicitSync(t *testing.T) {
 	if _, err = testPut(v, k, []byte("old"), Options{}); err != nil {
 		t.Fatal(err)
 	}
+	// A second key must not turn a buffered prepare into a volume fence.
+	if _, err := testPut(v, testKey(2), []byte("pending"), Options{Accepted: true}); err != nil {
+		t.Fatal(err)
+	}
+	syncs := disk.syncs
 	h, _ := v.Open(true)
 	_, err = h.PrepareMutation(opAppend, k, 0, 1, bytes.NewBufferString("!"), nil, Options{RequestID: id, Accepted: true}, ReplicaBinding{Epoch: 1, Sequence: 1, SetHash: [32]byte{1}})
 	h.Close()
 	if err != nil {
 		t.Fatal(err)
+	}
+	if disk.syncs != syncs {
+		t.Fatalf("prepare forced %d unrelated syncs", disk.syncs-syncs)
 	}
 	volatile, err := Open(disk.crash(), OpenOptions{})
 	if err != nil {
@@ -116,6 +125,7 @@ func TestAcceptedReplicaReadyRequiresExplicitSync(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	mustGet(t, recovered, testKey(2), []byte("pending"))
 	mustGet(t, recovered, k, []byte("old"))
 	h, _ = recovered.Open(false)
 	record, found, err := h.ReplicaStatus(id)
@@ -382,7 +392,7 @@ func checkReplicaCopyOnWrite(t *testing.T) {
 }
 
 func TestReplicaPowerCutAtEveryPrepareDecisionAndPublicationStep(t *testing.T) {
-	for phase := 0; phase < 3; phase++ {
+	for phase := 0; phase < 4; phase++ {
 		for _, through := range []bool{false, true} {
 			base := newCrash(1 << 20)
 			v, err := Format(base, FormatOptions{Class: SSD})
@@ -402,7 +412,7 @@ func TestReplicaPowerCutAtEveryPrepareDecisionAndPublicationStep(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if phase > 1 {
+			if phase == 2 {
 				h, _ := v.Open(true)
 				err = h.DecideReplica(id, binding)
 				h.Close()
@@ -428,6 +438,8 @@ func TestReplicaPowerCutAtEveryPrepareDecisionAndPublicationStep(t *testing.T) {
 					err = h.DecideReplica(id, binding)
 				case 2:
 					_, err = h.PublishReplica(id, binding)
+				case 3: // follower receives the owner's decision while still prepared
+					_, err = h.ApplyReplicaCommit(id, binding, Options{})
 				}
 				h.Close()
 				if err != nil && !errors.Is(err, ErrRecovery) {
@@ -601,5 +613,34 @@ func TestReplicaStartupSkipsSettledHistory(t *testing.T) {
 	ids = nil
 	if err = h.ScanReplicaWork(func(r ReplicaRecord) error { ids = append(ids, r.Request.ID); return nil }); err != nil || len(ids) != 1 || ids[0] != testID(140) {
 		t.Fatal(ids, err)
+	}
+}
+
+func TestReplicaBorrowedPutReceipt(t *testing.T) {
+	v, _ := memoryVolume(t, 16<<20)
+	h, err := v.Open(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	data := make([]byte, BlockSize)
+	for i := range data {
+		data[i] = byte(i >> 5)
+	}
+	k, id := testKey(9), testID(81)
+	binding := ReplicaBinding{Epoch: 1, Sequence: 1, SetHash: [32]byte{4}}
+	prepare := func(r io.Reader) (Result, error) {
+		return h.PrepareMutation(opPut, k, 0, uint64(len(data)), r, nil, Options{RequestID: id, Accepted: true}, binding)
+	}
+	first, err := prepare(bytes.NewBuffer(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := prepare(bytes.NewReader(data)); err != nil || got != first {
+		t.Fatalf("stream replay: %v %v", got, err)
+	}
+	data[len(data)-1] ^= 1
+	if _, err := prepare(bytes.NewBuffer(data)); !errors.Is(err, ErrRequestID) {
+		t.Fatalf("different retry: %v", err)
 	}
 }

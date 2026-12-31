@@ -279,6 +279,12 @@ func (s *Server) serveWebSocket(w http.ResponseWriter, r *http.Request, p princi
 	s.workers.Add(2)
 	s.wsMu.Lock()
 	s.sockets[ws] = struct{}{}
+	if p.isPeer() {
+		if id, err := parseID(p.User.ID); err == nil {
+			s.inboundPeers.Store(client.ID(id), ws)
+			defer s.inboundPeers.CompareAndDelete(client.ID(id), ws)
+		}
+	}
 	if authorization.bucket != nil {
 		if s.socketIDs == nil {
 			s.socketIDs = make(map[client.ID]struct{})

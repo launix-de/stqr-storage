@@ -70,6 +70,7 @@ func (s *Server) nodeHello(m client.Message, ws *wsSession, p principal) ([]byte
 	} else {
 		p.connection.peerBoot = hello.Boot
 	}
+	s.notePeerBoot(hello.Node, hello.Boot)
 	p.connection.peerVerified.Store(true)
 	s.rememberVersion(hello.Node, p.connection.peerProfile)
 	if len(hello.Addresses) > 0 && !s.joinPending() {
@@ -86,6 +87,9 @@ type peerReply struct {
 	err     error
 	release func() // owns incoming frame credits until decode/use completes
 }
+
+var peerReplies = sync.Pool{New: func() any { return make(chan peerReply, 1) }}
+
 type peerPending struct {
 	opcode uint16
 	result chan peerReply
@@ -258,6 +262,7 @@ func (s *Server) dialPeer(ctx context.Context, address string, expected client.I
 	p.Profile = profile
 	p.Node = remoteNode
 	p.Boot = ack.Boot
+	s.notePeerBoot(remoteNode, ack.Boot)
 	p.Membership = ack.Membership
 	p.Capabilities = capabilities
 	close(p.ready)
@@ -313,7 +318,10 @@ func (p *peerConnection) request(ctx context.Context, opcode uint16, body []byte
 	}
 	defer credit.Release()
 	id := client.NewRequestID()
-	pending := peerPending{opcode: opcode, result: make(chan peerReply, 1)}
+	pending := peerPending{opcode: opcode, result: peerReplies.Get().(chan peerReply)}
+	// Retirement below removes this ID and drains any racing reply under
+	// the same lock as the receiver before the channel can be borrowed.
+	defer peerReplies.Put(pending.result)
 	p.mu.Lock()
 	if p.ctx.Err() != nil {
 		p.mu.Unlock()
