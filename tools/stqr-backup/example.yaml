@@ -1,0 +1,32 @@
+# File paths are relative to this YAML. Use separate, protected files.
+source:
+  endpoint: http://127.0.0.1:18080
+  username: reader
+  password_file: reader.password
+destination:
+  endpoint: http://127.0.0.1:8080
+  username: archive
+  password_file: archive.password
+# Only opened by --restore. This section can be omitted from daemon configs.
+recovery:
+  endpoint: http://127.0.0.1:28080
+  username: admin
+  password_file: recovery.password
+
+interval: 15m
+parallel: 16
+buckets:
+  include: ['.*']
+  exclude: ['@', '^tmp-']
+snapshots:
+  - name: hourly
+    interval: 1h
+    keep: 24
+    buckets:
+      exclude: ['^rootfs-', '^user-']
+  - name: users
+    interval: 6h
+    keep: 28
+    buckets:
+      include: ['^user-']
+      exclude: ['-cache$']

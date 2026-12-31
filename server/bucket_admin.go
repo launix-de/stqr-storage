@@ -287,12 +287,13 @@ func (s *Server) executeBuckets(m client.Message, p principal) ([]byte, int, err
 			createEncrypted = d.Bool()
 		}
 		var ownerKey string
+		explicitOwner := len(d.B) > 0
 		if len(d.B) > 0 {
 			if !createEncrypted || m.Opcode != client.BucketCreateInGroup || p.isAdmin() {
 				return nil, 0, ErrBucketInvalid
 			}
 			ownerKey = d.Text()
-			if !validPackedBucketKey(ownerKey) {
+			if ownerKey != "" && !validPackedBucketKey(ownerKey) {
 				return nil, 0, ErrBucketInvalid
 			}
 		}
@@ -328,7 +329,7 @@ func (s *Server) executeBuckets(m client.Message, p principal) ([]byte, int, err
 					return nil, 0, e
 				}
 			}
-			if createEncrypted && ownerKey == "" {
+			if createEncrypted && !explicitOwner {
 				return nil, 0, fail(400, "encrypted bucket creation requires a first client-side key grant")
 			}
 			description.PrefixOwnerID = creator.ID
@@ -435,6 +436,7 @@ func (s *Server) executeBuckets(m client.Message, p principal) ([]byte, int, err
 					grantedUser = user.String()
 					permissions := BucketPermissions(d.U32()).effective()
 					packedKey := ""
+					explicitKey := len(d.B) > 0
 					if len(d.B) > 0 {
 						packedKey = d.Text()
 					}
@@ -448,14 +450,14 @@ func (s *Server) executeBuckets(m client.Message, p principal) ([]byte, int, err
 					for i := range description.Grants {
 						if description.Grants[i].UserID == user.String() {
 							description.Grants[i].Permissions = permissions
-							if packedKey != "" {
+							if explicitKey {
 								description.Grants[i].PackedKey = packedKey
 							}
 							found = true
 						}
 					}
 					if !found {
-						if description.Encrypted && packedKey == "" {
+						if description.Encrypted && !explicitKey {
 							return nil, 0, fail(400, "encrypted grant requires a packed bucket key")
 						}
 						description.Grants = append(description.Grants, BucketGrant{UserID: user.String(), Permissions: permissions, PackedKey: packedKey})

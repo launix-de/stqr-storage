@@ -558,8 +558,11 @@ func (s *Server) executeGlobalAdmin(m client.Message, actor principal) ([]byte, 
 	}
 	var affected []client.ID
 	if (m.Opcode == client.BucketDelete || m.Opcode == client.BucketDetach) && len(m.Body) >= 16 {
-		if err := s.requireAdmin(actor); err != nil {
-			return nil, 0, err
+		s.opMu.Lock()
+		_, authErr := s.requireBucketAdminOperation(m, actor)
+		s.opMu.Unlock()
+		if authErr != nil {
+			return nil, 0, authErr
 		}
 		if err := s.requireDirectedCOWCompatibility(s.ctx); err != nil {
 			return nil, 0, err

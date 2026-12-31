@@ -98,8 +98,17 @@ try{
   await page.locator(`[data-bucket-edit="${bucket.id}"]`).click();
   await page.locator('#bucket-grant-add').click();
   await page.locator('[data-grant-row]:last-child [data-grant-user]').selectOption(cfg.secondUserID);
+  await page.locator('[data-grant-row]:last-child [data-raw-grant]').check();
   await page.locator('[data-grant-row]:last-child [data-grant-level]').selectOption('15');
+  const upgrade=page.locator('[data-grant-unlock]');
+  await upgrade.waitFor({state:'visible'});
+  bucket=await lookup();
+  const rawGrant=bucket.grants.find(g=>g.user_id===cfg.secondUserID);
+  assert.equal(rawGrant.permissions,15);
+  assert.ok(!rawGrant.packed_key);
+  await upgrade.click();
   await unlock(cfg.firstUserID,cfg.firstPassword);
+  await upgrade.waitFor({state:'detached'});
   await page.waitForFunction(id=>{
     const rows=[...document.querySelectorAll('#bucket-grants [data-grant-row]')];
     return rows.length===2&&!rows.some(row=>row.querySelector('[data-grant-user]'));
@@ -108,6 +117,7 @@ try{
   bucket=await lookup();
   assert.equal(bucket.grants.length,2);
   assert.ok(bucket.grants.every(grant=>grant.packed_key));
+  assert.equal(bucket.grants.find(g=>g.user_id===cfg.secondUserID).permissions,rawGrant.permissions);
   const oldPacked=bucket.grants.find(grant=>grant.user_id===cfg.firstUserID).packed_key;
 
   await page.locator('[data-view="users"]').click();

@@ -16,7 +16,7 @@ async function encryptedGrantsFor(admin,userID){
   for(const bucket of page.buckets??[]){
    if(!bucket.encrypted)continue;
    const grant=(bucket.grants??[]).find(item=>item.user_id===userID);
-   if(grant)found.push({bucket,grant});
+   if(grant?.packed_key)found.push({bucket,grant});
   }
   if(!page.next)return found;
   if(seen.has(page.next))throw Error('Ungültige Bucket-Folgeseite.');

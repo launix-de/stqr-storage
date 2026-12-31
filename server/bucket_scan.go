@@ -133,6 +133,7 @@ func (s *Server) executeObjectList(ctx context.Context, op *objectMutation, d *c
 		after = &id
 	}
 	limit := d.U32()
+	generations := len(d.B) > 0 && d.Bool()
 	if d.Done() != nil || limit == 0 || limit > 1000 {
 		return nil, 0, fail(400, "invalid object scan")
 	}
@@ -142,7 +143,7 @@ func (s *Server) executeObjectList(ctx context.Context, op *objectMutation, d *c
 	if len(description.ClonePeers) > 0 {
 		records, next, more, err = s.cowLogicalPage(ctx, op.bucket.ID(), after, int(limit), false)
 	} else {
-		records, next, more, err = op.bucket.scanCluster(ctx, description, p, after, int(limit))
+		records, next, more, err = op.bucket.scanClusterPage(ctx, description, p, after, int(limit), generations)
 	}
 	if err != nil {
 		return nil, 0, err
@@ -152,6 +153,9 @@ func (s *Server) executeObjectList(ctx context.Context, op *objectMutation, d *c
 	for _, r := range records {
 		e.B = append(e.B, r.Key.Object[:]...)
 		e.U64(r.Info.Length)
+		if generations {
+			e.U64(r.Info.Generation)
+		}
 	}
 	e.Bool(more)
 	if more {

@@ -369,7 +369,7 @@ func normalizeBucketDescription(d BucketDescription) (BucketDescription, error) 
 	}
 	sort.Slice(d.Grants, func(i, j int) bool { return d.Grants[i].UserID < d.Grants[j].UserID })
 	for i, g := range d.Grants {
-		if _, err = bucketID(g.UserID); err != nil || g.Permissions == 0 || g.Permissions & ^BucketAllPermissions != 0 || (i > 0 && d.Grants[i-1].UserID == g.UserID) || d.Encrypted && (!validPackedBucketKey(g.PackedKey) || g.Permissions&BucketAppend != 0 && g.Permissions&BucketRead == 0) || !d.Encrypted && g.PackedKey != "" {
+		if _, err = bucketID(g.UserID); err != nil || g.Permissions == 0 || g.Permissions & ^BucketAllPermissions != 0 || (i > 0 && d.Grants[i-1].UserID == g.UserID) || d.Encrypted && (g.PackedKey != "" && !validPackedBucketKey(g.PackedKey) || g.Permissions&BucketAppend != 0 && g.Permissions&BucketRead == 0) || !d.Encrypted && g.PackedKey != "" {
 			return d, ErrBucketInvalid
 		}
 	}

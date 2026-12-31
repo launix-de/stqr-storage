@@ -167,7 +167,7 @@ export class NodeConnection{
  queueDeletion(op,body,id){const job=(this.deletions??Promise.resolve()).then(()=>this.request(op,body,id));this.deletions=job.catch(()=>{});return job}
  deleteBucket(bucket,id,deleteUsers=false,confidential=false){return this.queueDeletion(OP.BUCKET_DELETE,new Writer().id(bucket).bool(deleteUsers).bool(confidential).bytes(),id)}
  releaseBucketID(bucket,revision,id){return this.request(OP.BUCKET_RELEASE_ID,new Writer().id(bucket).u64(revision).bytes(),id)}
- grantBucket(bucket,user,permissions,id,packedKey=''){const w=new Writer().id(bucket).id(user).u32(permissions);if(packedKey)w.text(packedKey);return this.request(OP.BUCKET_GRANT,w.bytes(),id)}
+ grantBucket(bucket,user,permissions,id,packedKey){const w=new Writer().id(bucket).id(user).u32(permissions);if(packedKey!==undefined)w.text(packedKey);return this.request(OP.BUCKET_GRANT,w.bytes(),id)}
  revokeBucket(bucket,user,id){return this.request(OP.BUCKET_REVOKE,new Writer().id(bucket).id(user).bytes(),id)}
 
  getUserQuota(user){return this.request(OP.USER_QUOTA_GET,new Writer().id(user).bytes())}

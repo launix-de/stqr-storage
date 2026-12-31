@@ -25,10 +25,14 @@ revision=$(git -C "$root" rev-parse HEAD)
 mkdir -p "$stage/DEBIAN" "$stage/usr/bin" "$stage/usr/lib/systemd/system" "$stage/usr/share/doc/stqr"
 cd "$root"
 CGO_ENABLED=0 GOOS=linux GOARCH="$goarch" "${GO:-go}" build -buildvcs=false -trimpath -ldflags "-s -w -X github.com/launix-de/stqr-storage/server.SoftwareVersion=$version -X github.com/launix-de/stqr-storage/server.SoftwareRevision=$revision" -o "$stage/usr/bin/stqr" .
+backup_deps=$(python3 tools/deb-backup.py "$stage" "$arch")
+install -m 0644 tools/stqr-backup/example.yaml "$stage/usr/share/doc/stqr/backup.example.yaml"
+install -m 0644 tools/stqr-backup/README.md "$stage/usr/share/doc/stqr/backup.md"
 cp packaging/debian/stqr.service "$stage/usr/lib/systemd/system/"
 cp packaging/debian/copyright "$stage/usr/share/doc/stqr/copyright"
 mkdir -p "$stage/usr/share/man/man1" "$stage/usr/share/lintian/overrides"
 gzip -n -9 -c packaging/debian/stqr.1 > "$stage/usr/share/man/man1/stqr.1.gz"
+gzip -n -9 -c packaging/debian/stqr-backup.1 > "$stage/usr/share/man/man1/stqr-backup.1.gz"
 cp packaging/debian/lintian-overrides "$stage/usr/share/lintian/overrides/stqr"
 # Retain the actual linked dependencies' notices, including the Go runtime.
 mkdir -p "$stage/usr/share/doc/stqr/third-party/go"
@@ -58,12 +62,13 @@ Section: admin
 Priority: optional
 Architecture: $arch
 Maintainer: Launix <info@launix.de>
-Depends: adduser, init-system-helpers (>= 1.54~)
+Depends: adduser, init-system-helpers (>= 1.54~), $backup_deps
 Recommends: systemd
 Installed-Size: $(du -sk "$stage/usr" | awk '{print $1}')
 Homepage: https://github.com/launix-de/stqr-storage
 Description: Distributed object storage node and administrative dashboard
  Native HTTP/WebSocket storage daemon, managed by stqr.service.
+ Includes stqr-backup for pull backups and recovery.
 CONTROL
 # Archive timestamps are reproducible metadata, independent of protocol identity.
 build_epoch=$(git -C "$root" show -s --format=%ct HEAD)

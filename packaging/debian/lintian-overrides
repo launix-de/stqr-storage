@@ -1,3 +1,5 @@
-# Go intentionally builds with CGO_ENABLED=0 for portable amd64/arm64 packages.
-# There are no external libc dependencies; upstream notices ship under doc/stqr.
-stqr: statically-linked-binary
+# Only the Go daemon is static. The Rust client uses shared libraries.
+stqr: statically-linked-binary [usr/bin/stqr]
+# serde_yaml uses unsafe-libyaml, a Rust translation with Rust-specific types.
+# It cannot link to the system libyaml C ABI. Upgrade via the Cargo lockfile.
+stqr: embedded-library libyaml [usr/bin/stqr-backup]

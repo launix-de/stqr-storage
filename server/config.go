@@ -108,6 +108,9 @@ type VolumeConfig struct {
 	OperationID            string   `yaml:"operation_id,omitempty" json:"operation_id,omitempty"`
 }
 type Config struct {
+	ClientPriorities map[string]string `yaml:"client_priorities,omitempty" json:"-"`
+	BackupReaders    []string          `yaml:"backup_readers,omitempty" json:"-"`
+
 	MaxRAMPercent          uint64         `yaml:"maxram,omitempty" json:"maxram"`
 	PlacementStatsHalfLife time.Duration  `yaml:"placement_stats_half_life,omitempty" json:"placement_stats_half_life,omitempty"`
 	FormatPluginsDir       string         `yaml:"format_plugins_dir,omitempty" json:"format_plugins_dir,omitempty"`
@@ -396,6 +399,11 @@ func loadConfig(path string, o Options) (Config, error) {
 	return c, nil
 }
 func validateConfig(c Config) error {
+	for name, priority := range c.ClientPriorities {
+		if name == "" || priority != "background" && priority != "default" && priority != "realtime" {
+			return errors.New("invalid client priority")
+		}
+	}
 	if c.MaxRAMPercent > 50 {
 		return errors.New("maxram must be at most 50 percent")
 	}

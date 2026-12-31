@@ -36,6 +36,13 @@ object ID permutation and value encryption run locally. The SDK pins the
 cluster and canonical bucket on reconnect. It learns committed owner ranges
 and follows temporary redirects for the current operation only.
 
+For opaque replication, use `account::Account::login` and `Account::raw`
+with the expected encryption flag. This mode preserves stored IDs and bytes,
+including ciphertext, and routes through the seed gateway. The normal
+`Client::connect` continues to require a usable key on encrypted buckets.
+`scan_with_generation` adds a logical mutation generation per row. It can
+repeat across writes. Plain `scan` keeps the compact wire representation.
+
 ## Operations
 
 - Use `get`, `get_range`, conditional `read` and `stat` for reads. Offsets and
@@ -68,8 +75,8 @@ return `Error::WireLimit` without splitting the mutation. Encrypted partial
 writes protect the entire aligned edit with one comparison. Encrypted
 truncate uses whole-object CAS. Encrypted append needs read and write
 permissions. Encrypted range subscriptions filter full snapshots locally.
-The client uses the first advertised primary address. It implements the
-bucket interface only.
+Direct routing uses the first advertised primary address. The account API
+also provides the control operations used by the backup tool.
 
 ## Interoperability
 

@@ -2,22 +2,24 @@
 package server
 
 import (
-	"github.com/launix-de/stqr-storage/client"
 	"strings"
+
+	"github.com/launix-de/stqr-storage/client"
+	"github.com/launix-de/stqr-storage/volume"
 )
 
 func prefixBucketCreateOpcode(op uint16) bool {
 	return op == client.BucketCreate || op == client.BucketCreateInGroup
 }
 
-// CREATE and readable-source COW clones get narrow ordinary-account exceptions.
+// Ordinary accounts may create prefix buckets, clone readable data and retire private clones.
 // Never elevate the principal or allow it to edit grants, users or policy.
 // Caller holds node admission, so revocation and quota edits cannot race it.
 func (s *Server) requireBucketAdminOperation(m client.Message, p principal) (account, error) {
 	if err := s.requireAdmin(p); err == nil {
 		return s.findAccountID(p.User.ID)
 	}
-	if (!prefixBucketCreateOpcode(m.Opcode) && m.Opcode != client.BucketClone) || p.ClusterPeer {
+	if (!prefixBucketCreateOpcode(m.Opcode) && m.Opcode != client.BucketClone && m.Opcode != client.BucketDelete) || p.ClusterPeer {
 		return account{}, ErrBucketForbidden
 	}
 	current, err := s.findAccountID(p.User.ID)
@@ -29,6 +31,27 @@ func (s *Server) requireBucketAdminOperation(m client.Message, p principal) (acc
 			return account{}, ErrBucketForbidden
 		}
 	} else if !sameAccountCredential(current, p.User) {
+		return account{}, ErrBucketForbidden
+	}
+	// Only private prefix clones may be retired by their creator.
+	// No delete-users or confidential-delete options are permitted.
+	if m.Opcode == client.BucketDelete {
+		if len(m.Body) != 16 {
+			return account{}, ErrBucketForbidden
+		}
+		d := client.Decoder{B: m.Body}
+		b, e := s.Bucket(volume.ID(d.ID()))
+		if e != nil {
+			return account{}, ErrBucketForbidden
+		}
+		desc := b.Describe()
+		if desc.PrefixOwnerID == current.ID && strings.HasPrefix(desc.Name, current.Name+"-") && len(desc.Grants) == 1 && desc.Grants[0].UserID == current.ID && desc.Grants[0].Permissions == BucketAllPermissions {
+			for _, r := range desc.Receipts {
+				if r.Opcode == client.BucketClone && r.Actor == current.ID && r.Status == 200 && r.ID == desc.ID {
+					return current, nil
+				}
+			}
+		}
 		return account{}, ErrBucketForbidden
 	}
 	if m.Opcode == client.BucketClone {

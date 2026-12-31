@@ -1,0 +1,42 @@
+.\" SPDX-License-Identifier: GPL-3.0-only
+.TH STQR-BACKUP 1 "December 2026" "STQR" "User Commands"
+.SH NAME
+stqr-backup \- pull and restore STQR buckets
+.SH SYNOPSIS
+.B stqr-backup
+.BI \-\-config " file"
+.RI [ options ]
+.br
+.B stqr-backup \-\-list
+.SH DESCRIPTION
+Pull readable buckets into a private destination account.
+The default invocation runs one backup. Configure protected endpoints,
+credential files and optional snapshot intervals in YAML.
+.SH OPTIONS
+.TP
+.B \-\-daemon
+Repeat backups at the configured interval.
+.TP
+.B \-\-install
+Enable and start a systemd user unit for this configuration.
+.TP
+.B \-\-list
+List installed backup units and their configuration paths.
+.TP
+.BI \-\-restore " bucket"
+Restore into a new bucket on the configured recovery server.
+.TP
+.BI \-\-snapshot " name"
+Restore the named historical snapshot.
+.TP
+.BI \-\-as " name"
+Choose a new destination name for restore.
+.TP
+.B \-\-create\-users
+Create missing recipients as disabled users during restore.
+.SH FILES
+.I /usr/share/doc/stqr/backup.example.yaml
+.br
+.I /usr/share/doc/stqr/backup.md
+.SH SEE ALSO
+.BR stqr (1)

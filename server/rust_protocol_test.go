@@ -7,9 +7,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -115,6 +118,19 @@ func TestRustProtocol(t *testing.T) {
 			t.Fatal(err)
 		}
 		run(t, source.node.cfg.Node.Advertise, admin.Username, admin.Password, b.ID().String(), "split")
+		var tunnels atomic.Int64
+		handler := source.node.Handler()
+		gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/bucket-tunnel" {
+				tunnels.Add(1)
+			}
+			handler.ServeHTTP(w, r)
+		}))
+		defer gateway.Close()
+		run(t, gateway.URL, admin.Username, admin.Password, b.ID().String(), "gateway")
+		if tunnels.Load() == 0 {
+			t.Fatal("remote owner bypassed gateway")
+		}
 		for i, v := range []*volume.Volume{origin, destination} {
 			if !v.IsDurableThrough(v.Header().Generation) {
 				t.Fatal("unconfirmed owner", i)

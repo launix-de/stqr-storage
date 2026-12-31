@@ -157,6 +157,7 @@ those owners and migrates ranges as capacity and placement requirements change.
 | Dashboard | Users, grants, S3 keys, bucket and user-prefix quotas, PG editing, node/volume management and live statistics; optional format plugins for inspecting bucket data |
 | Go client | Authenticated, bucket-bound connections, direct routing to range owners, reconnects and request IDs for retry deduplication |
 | C client | Native static/shared library, object operations, subscriptions and Sync; range-owner redirects including streamed mutations |
+| Pull backup | [Rust backup and recovery tool](tools/stqr-backup/README.md) with one-node gateway routing and COW history |
 | Rust client | [Native Rust SDK](client/rust/README.md) with direct owner routing, encrypted object operations, subscriptions and Sync |
 | JavaScript client | Native browser/Node SDK, direct routing or same-origin dashboard tunnel, object operations, subscriptions and Sync; see [JavaScript SDK](client/js/README.md) |
 | Encrypted buckets | Client-side object-ID and value encryption with per-bucket keys sealed to granted users; the server stores ciphertext and public-key grants; see [encrypted buckets](docs/encrypted-buckets.md) |
@@ -358,8 +359,9 @@ notify Explorer about remote changes. Frontend-specific limits are in those guid
 
 An encrypted bucket stores ciphertext on the server. Client libraries encrypt
 object IDs and values with a per-bucket key; the dashboard seals that key to the
-public credential of each granted user in browser JavaScript. Adding a grant
-requires an existing granted user's key. Passwords, private keys and the bucket
+public credential of each granted user in browser JavaScript. Adding a decrypting grant
+requires an existing granted user's key. A ciphertext-only backup grant
+leaves the packed key empty. Passwords, private keys and the bucket
 key stay on clients. Encrypted buckets work with native clients and filesystem
 mounts; the integrated S3 endpoint refuses them. See [encrypted buckets](docs/encrypted-buckets.md)
 for the key, grant and format contract.

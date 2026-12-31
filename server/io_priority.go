@@ -14,6 +14,8 @@ import (
 // Cooperative priorities at safe I/O boundaries. A running volume transaction
 // finishes atomically; lower-priority work must not wait while holding its locks.
 type ioPriorities struct {
+	realtime, normal atomic.Int64
+
 	users, rebuilds atomic.Int64
 	loadMu          sync.Mutex
 	diskMu          sync.Mutex
