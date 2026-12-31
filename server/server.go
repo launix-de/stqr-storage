@@ -28,6 +28,7 @@ type managedVolume struct {
 // its shared side pins their lifetime for independently admitted object writes.
 // It is not a distributed lock or a substitute for placement/Volume authority.
 type Server struct {
+	udpPeers                bool
 	memory                  memoryBudgetState
 	storageWarming          atomic.Bool
 	storageAccountingWarmed atomic.Bool
@@ -155,7 +156,7 @@ func Open(opts Options) (s *Server, err error) {
 		return nil, errors.New("this node configuration is already in use")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	s = &Server{configPath: path, lock: lock, ctx: ctx, cancel: cancel, volumes: map[string]*managedVolume{}, sessions: map[string]session{}, sockets: map[*wsSession]struct{}{}, started: time.Now(), statsWake: make(chan struct{}, 1), stopRequest: make(chan struct{})}
+	s = &Server{udpPeers: os.Getenv("STQR_UDP_CERT") != "" && os.Getenv("STQR_PEER_UDP") != "0", configPath: path, lock: lock, ctx: ctx, cancel: cancel, volumes: map[string]*managedVolume{}, sessions: map[string]session{}, sockets: map[*wsSession]struct{}{}, started: time.Now(), statsWake: make(chan struct{}, 1), stopRequest: make(chan struct{})}
 	defer func() {
 		if err != nil {
 			s.Close()
@@ -536,6 +537,14 @@ func runNode(ctx context.Context, opts Options, output io.Writer) (restart bool,
 	ln, e := net.Listen("tcp", s.running.Node.Listen)
 	if e != nil {
 		return false, e
+	}
+	if cert, key := os.Getenv("STQR_UDP_CERT"), os.Getenv("STQR_UDP_KEY"); cert != "" || key != "" {
+		listener, err := s.listenUDP(ln.Addr().String(), cert, key)
+		if err != nil {
+			ln.Close()
+			return false, err
+		}
+		defer listener.Close()
 	}
 	fmt.Fprintf(output, "STQR listening on http://%s · config %s\n", ln.Addr(), s.configPath)
 	fmt.Fprintln(output, "Bootstrap public key is in auth.bootstrap_admin; keep client credentials in a separate private file.")

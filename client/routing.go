@@ -8,6 +8,15 @@ import (
 	"sort"
 )
 
+// Advertised addresses identify nodes. Keep the chosen transport on redirects.
+func (c *Client) routeEndpoint(u *url.URL) {
+	if c.udp {
+		u.Scheme, u.Path = "udp", ""
+	} else {
+		u.Scheme, u.Path = "ws", "/api/ws"
+	}
+}
+
 func objectMessage(m Message) bool {
 	if m.Opcode == BucketInfoGet {
 		return false
@@ -87,8 +96,7 @@ func (c *Client) routeVia(m *Message, routes *PartialMap) (string, ID, error) {
 				if e != nil {
 					continue
 				}
-				u.Scheme = "ws"
-				u.Path = "/api/ws"
+				c.routeEndpoint(u)
 				if c.routers[u.String()] == loc.Node {
 					owner = loc.Node
 					addresses = []string{address}
@@ -106,8 +114,7 @@ func (c *Client) routeVia(m *Message, routes *PartialMap) (string, ID, error) {
 	if err != nil {
 		return c.endpoint, ID{}, nil
 	}
-	u.Scheme = "ws"
-	u.Path = "/api/ws"
+	c.routeEndpoint(u)
 	c.mu.Lock()
 	seed, alias := c.routers[c.endpoint], c.seedRoute
 	c.mu.Unlock()
@@ -157,8 +164,7 @@ func (c *Client) rememberRouters(patch MapPatch) {
 			if err != nil {
 				continue
 			}
-			u.Scheme = "ws"
-			u.Path = "/api/ws"
+			c.routeEndpoint(u)
 			if node.Node == c.routers[c.endpoint] && c.seedRoute == "" {
 				c.seedRoute = u.String()
 			}
@@ -215,7 +221,7 @@ func (c *Client) learnGoAway(endpoint string, m Message) error {
 	for _, alternative := range alternatives {
 		for _, address := range alternative.Addresses {
 			u, _ := url.Parse(address) // readAddresses validated the address.
-			u.Scheme, u.Path = "ws", "/api/ws"
+			c.routeEndpoint(u)
 			c.routers[u.String()] = alternative.Node
 		}
 	}

@@ -96,12 +96,6 @@ func (c *Client) GetRange(ctx context.Context, id ObjectID, offset, length uint6
 
 type objectBuffer struct{ bytes.Buffer }
 
-func (b *objectBuffer) Write(p []byte) (int, error) {
-	if len(p) > maxBufferedObject-b.Len() {
-		return 0, ErrTooLarge
-	}
-	return b.Buffer.Write(p)
-}
 func (c *Client) getBuffered(ctx context.Context, id ObjectID, off, length uint64, ranged bool) ([]byte, ObjectInfo, error) {
 	var b objectBuffer
 	info, e := c.getTo(ctx, id, off, length, ranged, &b)
@@ -210,9 +204,6 @@ func (c *Client) getToChecked(ctx context.Context, id ObjectID, off, length uint
 		// A buffered GET can transfer ownership of the decoded frame. Its
 		// backing array is never pooled. Limit capacity to the payload.
 		if b, ok := dst.(*objectBuffer); ok && b.Len() == 0 {
-			if len(data) > maxBufferedObject {
-				return info, ErrTooLarge
-			}
 			b.Buffer = *bytes.NewBuffer(data[:len(data):len(data)])
 			return info, nil
 		}
@@ -380,9 +371,6 @@ func (c *Client) rawCAS(ctx context.Context, id ObjectID, off uint64, expected, 
 	if opt.Scope > CASObject || opt.Scope == CASRange && len(expected) != len(replacement) || opt.Scope == CASObject && off != 0 || uint64(len(replacement)) > ^uint64(0)-off {
 		return ObjectInfo{}, ErrRange
 	}
-	if uint64(len(expected))+uint64(len(replacement)) > MaxMessage-20 {
-		return ObjectInfo{}, ErrTooLarge
-	}
 	e := Encoder{B: make([]byte, 0, 128)}
 	c.objectRef(&e, id)
 	e.U8(uint8(opt.Scope))
@@ -393,7 +381,7 @@ func (c *Client) rawCAS(ctx context.Context, id ObjectID, off uint64, expected, 
 	e.V(uint64(len(expected)))
 	tail := &casSuffix{replacement: replacement}
 	tail.n = binary.PutUvarint(tail.size[:], uint64(len(replacement)))
-	if len(e.B)+len(expected)+tail.n+len(replacement) > MaxMessage-20 {
+	if !c.udp && uint64(len(e.B)+tail.n)+uint64(len(expected))+uint64(len(replacement)) > MaxMessage-20 {
 		return ObjectInfo{}, ErrTooLarge
 	}
 	r, err := c.doPayload(withAccepted(ctx, opt.Accepted), objectCAS, e.B, expected, tail, opt.RequestID, true, nil)

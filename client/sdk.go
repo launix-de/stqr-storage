@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/launix-de/stqr-storage/internal/memorybudget"
 	"io"
 	"net"
 	"net/http"
@@ -19,7 +18,10 @@ import (
 	"weak"
 
 	"github.com/gorilla/websocket"
+	"github.com/launix-de/stqr-storage/internal/frames"
+	"github.com/launix-de/stqr-storage/internal/memorybudget"
 	"github.com/launix-de/stqr-storage/internal/tcpbuffer"
+	"github.com/launix-de/stqr-storage/internal/udpwire"
 	"github.com/launix-de/stqr-storage/internal/wsframe"
 )
 
@@ -28,6 +30,7 @@ import (
 // cluster statistics. IDs are native 256-bit object addresses, never rehashed.
 // It is safe to call methods concurrently; Close is idempotent.
 type Client struct {
+	udp             bool
 	readTurn        bool // protected by mu
 	appendAttempts  map[RequestID]encryptedAppendAttempt
 	encryptionKey   [32]byte
@@ -117,20 +120,27 @@ func dialBucketWithAuthorization(ctx context.Context, rawURL, username, password
 		return nil, e
 	}
 	u, e := url.Parse(rawURL)
-	if e != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Scheme != "http" && u.Scheme != "ws" || u.Path != "" && u.Path != "/" && u.Path != "/api/ws" {
-		return nil, errors.New("client: URL must be http://host:port or ws://host:port/api/ws without embedded credentials")
+	if e != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Scheme != "http" && u.Scheme != "ws" && u.Scheme != "udp" || u.Path != "" && u.Path != "/" && u.Path != "/api/ws" {
+		return nil, errors.New("client: URL must be udp://host:port, http://host:port or ws://host:port/api/ws without embedded credentials")
 	}
 	if authorize == nil && (username == "" || strings.Contains(username, ":") || password == "") {
 		return nil, errors.New("client: URL, username, password and a nonzero bucket ID are required")
 	}
-	u.Scheme = "ws"
-	u.Path = "/api/ws"
+	if u.Scheme == "udp" {
+		if u.Path == "/api/ws" || authorize != nil {
+			return nil, ErrProtocol
+		}
+		u.Path = ""
+	} else {
+		u.Scheme = "ws"
+		u.Path = "/api/ws"
+	}
 	life, cancel := context.WithCancel(context.Background())
 	if format == "" || len(format) > 255 || strings.ContainsFunc(format, func(r rune) bool { return r < 32 || r == 127 }) || !utf8.ValidString(format) || strings.TrimSpace(format) != format {
 		cancel()
 		return nil, errors.New("client: a nonempty bucket format is required")
 	}
-	c := &Client{memory: contextMemory(ctx), endpoint: u.String(), username: username, password: password, authorization: authorize, bucket: bucket, bucketSelector: selector, format: format, done: make(chan struct{}), dialGate: make(chan struct{}, 1), life: life, cancel: cancel}
+	c := &Client{udp: u.Scheme == "udp", memory: contextMemory(ctx), endpoint: u.String(), username: username, password: password, authorization: authorize, bucket: bucket, bucketSelector: selector, format: format, done: make(chan struct{}), dialGate: make(chan struct{}, 1), life: life, cancel: cancel}
 	t, e := c.connect(ctx)
 	if e != nil {
 		cancel()
@@ -179,68 +189,97 @@ func (c *Client) connectEndpointOnce(ctx context.Context, endpoint string) (*obj
 		headers.Set(BucketHeader, c.bucket.String())
 	}
 	headers.Set(FormatHeader, c.format)
-	var authHeaders http.Header
-	var err error
-	if c.authorization != nil {
-		authHeaders, err = c.authorization(ctx, endpoint)
-	} else {
-		authHeaders, err = AuthenticationHeaders(ctx, endpoint, c.username, c.password)
-	}
-	if err != nil {
-		return nil, err
-	}
-	for key, values := range authHeaders {
-		headers[key] = values
-	}
-	dialer := websocket.Dialer{
-		Subprotocols:    []string{"stqr.v3"},
-		WriteBufferSize: 64 << 10,
-		WriteBufferPool: &objectWriteBuffers,
-	}
-	var stopSocket func() bool
-	defer func() {
-		if stopSocket != nil {
-			stopSocket()
+	var conn frames.Conn
+	var canonical []string
+	if c.udp {
+		u, err := url.Parse(endpoint)
+		if err != nil {
+			return nil, err
 		}
-	}()
-	// Cancel an HTTP upgrade waiting for response headers as well as TCP dial.
-	// Stop this hook before ownership passes to the long-lived transport.
-	dialer.NetDialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
-		conn, e := tcpbuffer.DialContext(ctx, network, address)
-		if e == nil {
-			if strings.HasPrefix(endpoint, "ws://") {
-				conn = &wsframe.Conn{Conn: conn}
-			}
-			stopSocket = context.AfterFunc(ctx, func() { conn.Close() })
-		}
-		return conn, e
-	}
-	conn, response, e := dialer.DialContext(ctx, endpoint, headers)
-	if e != nil {
-		// Cancellation closes a pending upgrade socket. Its read may report the
-		// resulting network close before DialContext returns the context cause.
-		if err := ctx.Err(); err != nil {
-			if response != nil && response.Body != nil {
-				response.Body.Close()
+		login := udpwire.Login{User: c.username, Bucket: headers.Get(BucketHeader), Format: c.format}
+		reserve := func(n uint64) (*memorybudget.Credit, bool) { return receiveMemory.TryReserve(nil, n) }
+		ch, w, err := udpwire.Dial(ctx, u.Host, login, reserve, func(challenge udpwire.Challenge) (string, error) {
+			h, e := signChallenge(c.username, c.password, nil, challenge)
+			return h.Get("Authorization"), e
+		})
+		if err != nil {
+			if w.Status >= 400 {
+				return nil, &StatusError{Status: w.Status, Message: w.Error}
 			}
 			return nil, err
 		}
-		if response != nil {
-			detail, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
-			response.Body.Close()
-			message := "connection rejected"
-			var rejection struct {
-				Error string `json:"error"`
-			}
-			if json.Unmarshal(detail, &rejection) == nil && rejection.Error != "" {
-				message = rejection.Error
-			}
-			return nil, &StatusError{Status: response.StatusCode, Message: message}
+		conn = ch
+		canonical = []string{w.Bucket}
+	} else {
+		var authHeaders http.Header
+		var err error
+		if c.authorization != nil {
+			authHeaders, err = c.authorization(ctx, endpoint)
+		} else {
+			authHeaders, err = AuthenticationHeaders(ctx, endpoint, c.username, c.password)
 		}
-		return nil, e
+		if err != nil {
+			return nil, err
+		}
+		for key, values := range authHeaders {
+			headers[key] = values
+		}
+		dialer := websocket.Dialer{
+			Subprotocols:    []string{"stqr.v3"},
+			WriteBufferSize: 64 << 10,
+			WriteBufferPool: &objectWriteBuffers,
+		}
+		var stopSocket func() bool
+		defer func() {
+			if stopSocket != nil {
+				stopSocket()
+			}
+		}()
+		// Cancel an HTTP upgrade waiting for response headers as well as TCP dial.
+		// Stop this hook before ownership passes to the long-lived transport.
+		dialer.NetDialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+			conn, e := tcpbuffer.DialContext(ctx, network, address)
+			if e == nil {
+				if strings.HasPrefix(endpoint, "ws://") {
+					conn = &wsframe.Conn{Conn: conn}
+				}
+				stopSocket = context.AfterFunc(ctx, func() { conn.Close() })
+			}
+			return conn, e
+		}
+		wsConn, response, e := dialer.DialContext(ctx, endpoint, headers)
+		if e != nil {
+			// Cancellation closes a pending upgrade socket. Its read may report the
+			// resulting network close before DialContext returns the context cause.
+			if err := ctx.Err(); err != nil {
+				if response != nil && response.Body != nil {
+					response.Body.Close()
+				}
+				return nil, err
+			}
+			if response != nil {
+				detail, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
+				response.Body.Close()
+				message := "connection rejected"
+				var rejection struct {
+					Error string `json:"error"`
+				}
+				if json.Unmarshal(detail, &rejection) == nil && rejection.Error != "" {
+					message = rejection.Error
+				}
+				return nil, &StatusError{Status: response.StatusCode, Message: message}
+			}
+			return nil, e
+		}
+		if wsConn.Subprotocol() != "stqr.v3" {
+			wsConn.Close()
+			return nil, ErrProtocol
+		}
+		canonical = response.Header.Values(BucketHeader)
+		conn = wsConn
 	}
 	// A named connection must learn its canonical ID before any wire request.
-	if values := response.Header.Values(BucketHeader); len(values) > 0 {
+	if values := canonical; len(values) > 0 {
 		raw, err := hex.DecodeString(values[0])
 		var id BucketID
 		copy(id[:], raw)
@@ -253,10 +292,6 @@ func (c *Client) connectEndpointOnce(ctx context.Context, endpoint string) (*obj
 		}
 	}
 	if c.bucket == (BucketID{}) {
-		conn.Close()
-		return nil, ErrProtocol
-	}
-	if conn.Subprotocol() != "stqr.v3" {
 		conn.Close()
 		return nil, ErrProtocol
 	}

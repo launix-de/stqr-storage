@@ -414,7 +414,7 @@ func TestMappedDownloadPageReachesSocket(t *testing.T) {
 			borrowed = true
 		}
 	}
-	writer, err := ws.conn.NextWriter(websocket.BinaryMessage)
+	writer, err := ws.conn.(*websocket.Conn).NextWriter(websocket.BinaryMessage)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -282,31 +282,35 @@ func (s *Server) serveAuthChallenge(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	name := r.URL.Query().Get("username")
-	if !validUsername(name) {
-		httpError(w, 400, errors.New("invalid username"))
+	salt, id, status, err := s.newChallenge(name)
+	if err != nil {
+		httpError(w, status, err)
 		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, 200, map[string]string{"salt": salt, "nonce": id})
+}
+func (s *Server) newChallenge(name string) (string, string, int, error) {
+	if !validUsername(name) {
+		return "", "", 400, errors.New("invalid username")
 	}
 	u, stamp, err := s.findAccountWithReferenceStamp(name)
 	if err == nil && u.PublicKey == "" {
-		httpError(w, 409, errors.New("account requires an administrator password reset"))
-		return
+		return "", "", 409, errors.New("account requires an administrator password reset")
 	}
 	var salt [16]byte
 	if err == nil {
 		c, parseErr := client.ParsePublicCredential(u.PublicKey)
 		if parseErr != nil {
-			httpError(w, 503, parseErr)
-			return
+			return "", "", 503, parseErr
 		}
 		salt = c.Salt
 	} else if _, err = rand.Read(salt[:]); err != nil {
-		httpError(w, 503, err)
-		return
+		return "", "", 503, err
 	}
 	var nonce [32]byte
 	if _, err = rand.Read(nonce[:]); err != nil {
-		httpError(w, 503, err)
-		return
+		return "", "", 503, err
 	}
 	id := hex.EncodeToString(nonce[:])
 	s.authMu.Lock()
@@ -320,13 +324,11 @@ func (s *Server) serveAuthChallenge(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(s.challenges) >= 1024 {
 		s.authMu.Unlock()
-		httpError(w, 503, errors.New("challenge capacity exhausted"))
-		return
+		return "", "", 503, errors.New("challenge capacity exhausted")
 	}
 	s.challenges[id] = authChallenge{username: name, stamp: stamp, expires: time.Now().Add(time.Minute)}
 	s.authMu.Unlock()
-	w.Header().Set("Cache-Control", "no-store")
-	writeJSON(w, 200, map[string]string{"salt": hex.EncodeToString(salt[:]), "nonce": id})
+	return hex.EncodeToString(salt[:]), id, 200, nil
 }
 
 func (s *Server) authenticatePublic(raw string) (principal, error) {

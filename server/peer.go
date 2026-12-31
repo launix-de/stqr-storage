@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
-	"github.com/launix-de/stqr-storage/internal/memorybudget"
 	"net/http"
 	"net/url"
 	"sync"
@@ -13,7 +12,10 @@ import (
 
 	"github.com/gorilla/websocket"
 	"github.com/launix-de/stqr-storage/client"
+	"github.com/launix-de/stqr-storage/internal/frames"
+	"github.com/launix-de/stqr-storage/internal/memorybudget"
 	"github.com/launix-de/stqr-storage/internal/tcpbuffer"
+	"github.com/launix-de/stqr-storage/internal/udpwire"
 )
 
 // nodeHello binds a token-authenticated socket to its claimed identities. The
@@ -102,7 +104,7 @@ type peerConnection struct {
 	memory       *wsSession
 	baseline     *memorybudget.Credit
 	loops        sync.WaitGroup
-	conn         *websocket.Conn
+	conn         frames.Conn
 	ctx          context.Context
 	cancel       context.CancelFunc
 	once         sync.Once
@@ -125,10 +127,6 @@ func (s *Server) dialPeer(ctx context.Context, address string, expected client.I
 	if err != nil {
 		return nil, err
 	}
-	u.Scheme = "ws"
-	u.Path = "/api/ws"
-	u.RawQuery = ""
-	u.Fragment = ""
 	s.mu.RLock()
 	node, _ := parseID(s.cfg.Node.ID)
 	cluster, _ := parseID(s.cfg.ClusterID)
@@ -138,7 +136,6 @@ func (s *Server) dialPeer(ctx context.Context, address string, expected client.I
 	s.mu.RUnlock()
 	headers := http.Header{"Authorization": []string{"Basic " + base64.StdEncoding.EncodeToString([]byte("node-"+node.String()+":"+token))}}
 	headers.Set(compatibilityHeader, profileHeader(s.protocolVersion()))
-	dialer := websocket.Dialer{NetDialContext: tcpbuffer.DialContext, Subprotocols: []string{"stqr.v3"}, HandshakeTimeout: 10 * time.Second}
 	lifetime, cancel := context.WithCancel(s.ctx)
 	memory := &wsSession{server: s, ctx: lifetime, done: make(chan struct{}), responses: make(chan []byte, sendQueueCapacity)}
 	baseline, available := memory.reserveControlMemory(16 << 10)
@@ -153,24 +150,44 @@ func (s *Server) dialPeer(ctx context.Context, address string, expected client.I
 			baseline.Release()
 		}
 	}()
-	conn, response, err := dialer.DialContext(ctx, u.String(), headers)
-	if err != nil {
-		if response != nil {
-			response.Body.Close()
-			return nil, fail(response.StatusCode, "peer WebSocket upgrade rejected")
+	var conn frames.Conn
+	var negotiated http.Header
+	if s.udpPeers {
+		socket, w, e := udpwire.Dial(ctx, u.Host, udpwire.Login{Proof: headers.Get("Authorization"), Profile: headers.Get(compatibilityHeader)}, memory.reserveMemory, nil)
+		if e != nil {
+			return nil, e
 		}
-		return nil, err
+		conn = socket
+		negotiated = http.Header{}
+		negotiated.Set(compatibilityHeader, w.Profile)
+	} else {
+		u.Scheme = "ws"
+		u.Path = "/api/ws"
+		u.RawQuery = ""
+		u.Fragment = ""
+		dialer := websocket.Dialer{NetDialContext: tcpbuffer.DialContext, Subprotocols: []string{"stqr.v3"}, HandshakeTimeout: 10 * time.Second}
+		socket, response, err := dialer.DialContext(ctx, u.String(), headers)
+		if err != nil {
+			if response != nil {
+				response.Body.Close()
+				return nil, fail(response.StatusCode, "peer WebSocket upgrade rejected")
+			}
+			return nil, err
+		}
+		if socket.Subprotocol() != "stqr.v3" {
+			socket.Close()
+			return nil, fail(426, "stqr.v3 subprotocol required")
+		}
+		socket.SetReadLimit(client.MaxMessage)
+		conn = socket
+		negotiated = response.Header
 	}
-	if conn.Subprotocol() != "stqr.v3" {
-		conn.Close()
-		return nil, fail(426, "stqr.v3 subprotocol required")
-	}
-	profile, err := decodeProfile(response.Header)
+	profile, err := decodeProfile(negotiated)
 	if err != nil {
 		conn.Close()
 		return nil, err
 	}
-	conn.SetReadLimit(client.MaxMessage)
+
 	p := &peerConnection{server: s, memory: memory, baseline: baseline, conn: conn, ctx: lifetime, cancel: cancel, pending: map[client.ID]peerPending{}, pushes: make(chan client.Message, 64), ready: make(chan struct{})}
 	s.mu.Lock()
 	if s.closed {

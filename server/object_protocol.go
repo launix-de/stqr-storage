@@ -392,14 +392,14 @@ func (s *Server) executeObjects(m client.Message, ws *wsSession, p principal) ([
 		op.options = decodeObjectOptions(d, m.ID)
 		op.options.WholeObject = scope == 1
 		op.options = op.options.WithImmutableFrame(immutableFrame)
-		op.expected = d.Blob()
+		op.expected = d.Take(d.Count(uint64(len(d.B))))
 		if casReplacement != nil {
 			if d.Done() != nil {
 				return nil, 0, fail(400, "invalid CAS comparison")
 			}
 			d.B = casReplacement
 		}
-		op.inline = d.Blob()
+		op.inline = d.Take(d.Count(uint64(len(d.B))))
 		op.length = uint64(len(op.inline))
 		if scope > 1 {
 			d.Err = volume.ErrRange

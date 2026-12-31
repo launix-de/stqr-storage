@@ -4,15 +4,16 @@ package client
 import (
 	"bytes"
 	"context"
-	"github.com/launix-de/stqr-storage/internal/memorybudget"
-	"github.com/launix-de/stqr-storage/internal/wsframe"
-
 	"io"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/launix-de/stqr-storage/internal/frames"
+	"github.com/launix-de/stqr-storage/internal/memorybudget"
+	"github.com/launix-de/stqr-storage/internal/udpwire"
+	"github.com/launix-de/stqr-storage/internal/wsframe"
 )
 
 const objectSendQueue = 32
@@ -113,7 +114,7 @@ type objectTransport struct {
 	endpoint     string
 
 	subscriptionClient *Client
-	conn               *websocket.Conn
+	conn               frames.Conn
 	mu                 sync.Mutex
 	pending            map[ID]*pendingObject
 	send               chan outboundObject
@@ -125,7 +126,7 @@ type objectTransport struct {
 	goAway             func(Message) error
 }
 
-func newObjectTransport(conn *websocket.Conn, owner *Client, goAway ...func(Message) error) *objectTransport {
+func newObjectTransport(conn frames.Conn, owner *Client, goAway ...func(Message) error) *objectTransport {
 	t := &objectTransport{subscriptionClient: owner, conn: conn, pending: map[ID]*pendingObject{}, send: make(chan outboundObject, objectSendQueue), done: make(chan struct{})}
 	if owner != nil {
 		t.memory = owner.memory
@@ -133,7 +134,9 @@ func newObjectTransport(conn *websocket.Conn, owner *Client, goAway ...func(Mess
 	if len(goAway) != 0 {
 		t.goAway = goAway[0]
 	}
-	conn.SetReadLimit(MaxMessage)
+	if ws, ok := conn.(*websocket.Conn); ok {
+		ws.SetReadLimit(MaxMessage)
+	}
 	t.workers.Add(2)
 	go func() { defer t.workers.Done(); t.readLoop() }()
 	go func() { defer t.workers.Done(); t.writeLoop() }()
@@ -409,6 +412,15 @@ func (t *objectTransport) writeLoop() {
 				continue
 			}
 			t.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+			if udp, ok := t.conn.(*udpwire.Session); ok && out.message.Kind == Request && (out.message.Opcode == objectGet || out.message.Opcode == objectGetRange) && out.size == 0 && out.tail == nil && len(out.payload) == 0 {
+				header := out.message.header()
+				if err := udp.SubmitRead(header[:], out.message.Body, out.credit.Release); err != nil {
+					out.credit.Release()
+					t.fail(err)
+					return
+				}
+				continue
+			}
 			err := out.writeTo(t.conn)
 			out.endWrite()
 			out.credit.Release()
@@ -466,6 +478,11 @@ func replyLayout(prefix []byte) (int, int) {
 
 // Only owned bytes may escape the reader's reusable prefix.
 func (t *objectTransport) readReply(r io.Reader, prefix []byte) (Message, error) {
+	// Datagram reassembly already owns a complete immutable frame.
+	if buf, ok := r.(*udpwire.Frame); ok {
+		defer buf.Credit.Release()
+		return DecodeMessage(buf.Bytes())
+	}
 	n, err := io.ReadFull(r, prefix)
 	if err == io.EOF || err == io.ErrUnexpectedEOF {
 		return DecodeMessage(bytes.Clone(prefix[:n]))
@@ -810,17 +827,22 @@ func (e *uploadError) Unwrap() error { return e.Cause }
 
 // One envelope, operation header and immutable payload form one message.
 // TLS and custom connections retain Gorilla's writer and control handling.
-func (out *outboundObject) writeTo(conn *websocket.Conn) error {
+func (out *outboundObject) writeTo(conn frames.Conn) error {
 	var size, replacement []byte
 	if out.tail != nil {
 		size = out.tail.size[:out.tail.n]
 		replacement = out.tail.replacement
 	}
-	if socket, ok := conn.UnderlyingConn().(*wsframe.Conn); ok {
+	if udp, ok := conn.(*udpwire.Session); ok {
+		header := out.message.header()
+		return udp.WriteParts(header[:], out.message.Body, out.payload, size, replacement)
+	}
+	ws := conn.(*websocket.Conn)
+	if socket, ok := ws.UnderlyingConn().(*wsframe.Conn); ok {
 		header := out.message.header()
 		return socket.Binary(header[:], out.message.Body, out.payload, size, replacement)
 	}
-	w, err := conn.NextWriter(websocket.BinaryMessage)
+	w, err := ws.NextWriter(websocket.BinaryMessage)
 	if err != nil {
 		return err
 	}

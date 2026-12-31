@@ -12,7 +12,7 @@ func TestWebSocketCloseReplyRetiresConnectionAuthorization(t *testing.T) {
 	ws := &wsSession{authorization: &connectionAuthorization{}, conn: &websocket.Conn{}}
 	want := errors.New("close reply failed")
 	replied := false
-	ws.conn.SetCloseHandler(func(code int, text string) error {
+	ws.conn.(*websocket.Conn).SetCloseHandler(func(code int, text string) error {
 		replied = true
 		if !ws.authorization.invalid.Load() {
 			t.Fatal("close acknowledged while connection still blocks exclusive leases")
@@ -23,7 +23,7 @@ func TestWebSocketCloseReplyRetiresConnectionAuthorization(t *testing.T) {
 		return want
 	})
 	ws.invalidateBeforeCloseReply()
-	if err := ws.conn.CloseHandler()(websocket.CloseNormalClosure, "done"); err != want || !replied {
+	if err := ws.conn.(*websocket.Conn).CloseHandler()(websocket.CloseNormalClosure, "done"); err != want || !replied {
 		t.Fatalf("close reply result lost: %v, replied=%t", err, replied)
 	}
 }

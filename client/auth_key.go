@@ -8,17 +8,18 @@ import (
 	"crypto/ecdh"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
 
-	"crypto/sha256"
+	"github.com/launix-de/stqr-storage/internal/udpwire"
 	"golang.org/x/crypto/hkdf"
 	"golang.org/x/crypto/pbkdf2"
-	"io"
 )
 
 // PublicCredential is the versioned account credential. The signing key proves
@@ -211,13 +212,13 @@ func authenticationHeaders(ctx context.Context, endpoint, username, password str
 		}
 		return nil, &StatusError{Status: response.StatusCode, Message: message}
 	}
-	var challenge struct {
-		Salt  string `json:"salt"`
-		Nonce string `json:"nonce"`
-	}
+	var challenge udpwire.Challenge
 	if err := json.NewDecoder(response.Body).Decode(&challenge); err != nil {
 		return nil, err
 	}
+	return signChallenge(username, password, public, challenge)
+}
+func signChallenge(username, password string, public *string, challenge udpwire.Challenge) (http.Header, error) {
 	headers := http.Header{}
 	salt, err := hex.DecodeString(challenge.Salt)
 	if err != nil || len(salt) != 16 || len(challenge.Nonce) != 64 {

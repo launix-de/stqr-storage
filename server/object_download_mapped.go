@@ -11,6 +11,7 @@ import (
 
 	"github.com/gorilla/websocket"
 	"github.com/launix-de/stqr-storage/client"
+	"github.com/launix-de/stqr-storage/internal/udpwire"
 	"github.com/launix-de/stqr-storage/volume"
 )
 
@@ -37,6 +38,7 @@ type borrowedWriteJob struct {
 	done   chan borrowedWriteResult
 }
 
+var udpZeros [64 << 10]byte
 var frameCompletions = sync.Pool{New: func() any { return make(chan borrowedWriteResult, 1) }}
 
 func (job borrowedWriteJob) run() borrowedWriteResult {
@@ -52,7 +54,27 @@ func (job borrowedWriteJob) run() borrowedWriteResult {
 	stop := context.AfterFunc(ctx, ws.close)
 	defer stop()
 
-	writer, err := ws.conn.NextWriter(websocket.BinaryMessage)
+	if udp, ok := ws.conn.(*udpwire.Session); ok {
+		parts := [][]byte{job.header}
+		for _, segment := range job.view.Segments {
+			if segment.Data == nil {
+				for n := segment.Length; n > 0; {
+					count := min(n, uint64(len(udpZeros)))
+					parts = append(parts, udpZeros[:count])
+					n -= count
+				}
+			} else {
+				parts = append(parts, segment.Data)
+			}
+		}
+		err := udp.WriteParts(parts...)
+		if err != nil {
+			ws.close()
+			return borrowedWriteResult{sent: true, err: err}
+		}
+		return borrowedWriteResult{sent: true, transferred: job.view.Length}
+	}
+	writer, err := ws.conn.(*websocket.Conn).NextWriter(websocket.BinaryMessage)
 	var n uint64
 	if err == nil {
 		n, err = writeMappedFrame(writer, job.header, job.view)

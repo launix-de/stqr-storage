@@ -11,6 +11,7 @@ import (
 
 	"github.com/launix-de/stqr-storage/client"
 	"github.com/launix-de/stqr-storage/internal/memorybudget"
+	"github.com/launix-de/stqr-storage/internal/udpwire"
 )
 
 var errTransportMemory = fmt.Errorf("connection memory budget busy; retry: %w", client.ErrWouldBlock)
@@ -279,6 +280,14 @@ var transportScratch = sync.Pool{New: func() any { return new([transportReadBloc
 // admission; on refusal the next NextReader discards the frame remainder, so a
 // later explicit Sync remains readable without an uncharged discard buffer.
 func (ws *wsSession) readMemoryMessage(r io.Reader) (m client.Message, buffer *transportMemoryBuffer, err error) {
+	frame, _ := r.(*udpwire.Frame)
+	if frame != nil {
+		defer func() {
+			if err != nil {
+				frame.Credit.Release()
+			}
+		}()
+	}
 	block := transportScratch.Get().(*[transportReadBlock]byte)
 	defer transportScratch.Put(block)
 	header := block[:20:20]
@@ -302,6 +311,12 @@ func (ws *wsSession) readMemoryMessage(r io.Reader) (m client.Message, buffer *t
 		return
 	}
 	control := transportControl(m)
+	// Adopt the complete datagram body after the same envelope and role checks.
+	if frame != nil {
+		m.Body = frame.Bytes()
+		buffer = &transportMemoryBuffer{credit: frame.Credit, data: m.Body}
+		return
+	}
 	// Keep GET headers separate from mutable upload data. Their bindings and
 	// IDs are copied by decoding and completion waits for the borrowed writer.
 	get := m.Kind == client.Request && (m.Opcode == 0x100 || m.Opcode == 0x101)

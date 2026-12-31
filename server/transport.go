@@ -13,6 +13,7 @@ import (
 
 	"github.com/gorilla/websocket"
 	"github.com/launix-de/stqr-storage/client"
+	"github.com/launix-de/stqr-storage/internal/frames"
 	"github.com/launix-de/stqr-storage/internal/memorybudget"
 	"github.com/launix-de/stqr-storage/internal/stripelock"
 	"github.com/launix-de/stqr-storage/internal/tcpbuffer"
@@ -86,7 +87,7 @@ type wsSession struct {
 	stagedBytes        uint64
 	objectMu           sync.Mutex
 	objectContexts     map[client.ID]objectRequestContext
-	conn               *websocket.Conn
+	conn               frames.Conn
 	request            *http.Request
 	principal          principal
 	authorization      *connectionAuthorization
@@ -126,8 +127,12 @@ func (ws *wsSession) close() {
 }
 
 func (ws *wsSession) invalidateBeforeCloseReply() {
-	reply := ws.conn.CloseHandler()
-	ws.conn.SetCloseHandler(func(code int, text string) error {
+	socket, ok := ws.conn.(*websocket.Conn)
+	if !ok {
+		return
+	}
+	reply := socket.CloseHandler()
+	socket.SetCloseHandler(func(code int, text string) error {
 		// A client may acquire an exclusive bucket lease as soon as it sees
 		// this reply. Stop counting this connection before acknowledging its
 		// close; the read-loop defer runs only after the reply is sent.
@@ -164,6 +169,18 @@ func (s *Server) serveWebSocket(w http.ResponseWriter, r *http.Request, p princi
 		httpError(w, 400, errors.New("valid WebSocket upgrade required"))
 		return
 	}
+	s.serveSession(r, p, func(status int, err error) { httpError(w, status, err) }, func(_ *wsSession, headers http.Header) (frames.Conn, error) {
+		up := websocket.Upgrader{Subprotocols: []string{"stqr.v3"}, CheckOrigin: s.browserOriginAllowed, ReadBufferSize: 4096, WriteBufferSize: wsHeaderBuffer}
+		socket, err := up.Upgrade(w, r, headers)
+		if err == nil {
+			tcpbuffer.Configure(socket.UnderlyingConn())
+			socket.SetReadLimit(client.MaxMessage)
+		}
+		return socket, err
+	})
+}
+
+func (s *Server) serveSession(r *http.Request, p principal, reject func(int, error), accept func(*wsSession, http.Header) (frames.Conn, error)) {
 	// Opening may persist an unset format. Check every connection prerequisite
 	// first, including session, lease and shutdown restrictions. The unset-format
 	// exception is only for this side-effect-free preflight, never registration.
@@ -176,12 +193,12 @@ func (s *Server) serveWebSocket(w http.ResponseWriter, r *http.Request, p princi
 	}
 	s.opMu.Unlock()
 	if authErr != nil {
-		httpError(w, statusOf(authErr), authErr)
+		reject(statusOf(authErr), authErr)
 		return
 	}
 	if raw := r.Header.Get(client.BucketHeader); raw != "" {
 		if err := s.openBucketFormat(r.Context(), raw, r.Header.Get(client.FormatHeader), p); err != nil {
-			httpError(w, statusOf(err), err)
+			reject(statusOf(err), err)
 			return
 		}
 	}
@@ -193,13 +210,10 @@ func (s *Server) serveWebSocket(w http.ResponseWriter, r *http.Request, p princi
 	authorization, p, authErr := s.authorizeConnection(r, p, false)
 	if authErr != nil {
 		s.opMu.Unlock()
-		httpError(w, statusOf(authErr), authErr)
+		reject(statusOf(authErr), authErr)
 		return
 	}
 	s.opMu.Unlock()
-	// The HTTP101 may block on the peer. Neither administration nor identity
-	// stripes can span that network write. Revalidate again before registration.
-	up := websocket.Upgrader{Subprotocols: []string{"stqr.v3"}, CheckOrigin: s.browserOriginAllowed, ReadBufferSize: 4096, WriteBufferSize: wsHeaderBuffer}
 	responseHeaders := http.Header{}
 	if authorization.bucket != nil {
 		responseHeaders.Set(client.BucketHeader, authorization.bucketID.String())
@@ -207,7 +221,7 @@ func (s *Server) serveWebSocket(w http.ResponseWriter, r *http.Request, p princi
 	if p.isPeer() {
 		profile, err := decodeProfile(r.Header)
 		if err != nil {
-			httpError(w, 400, err)
+			reject(400, err)
 			return
 		}
 		authorization.peerProfile = profile
@@ -218,15 +232,14 @@ func (s *Server) serveWebSocket(w http.ResponseWriter, r *http.Request, p princi
 	ws := &wsSession{server: s, done: make(chan struct{})}
 	baseline, ok := ws.reserveControlMemory(16 << 10)
 	if !ok {
-		httpError(w, 503, errTransportMemory)
+		reject(503, errTransportMemory)
 		return
 	}
 	defer baseline.Release()
-	conn, e := up.Upgrade(w, r, responseHeaders)
+	conn, e := accept(ws, responseHeaders)
 	if e != nil {
 		return
 	}
-	tcpbuffer.Configure(conn.UnderlyingConn())
 	s.opMu.Lock()
 	identityMask, authErr := s.connectionIdentityReadMask(r, p)
 	if authErr != nil {
@@ -256,7 +269,7 @@ func (s *Server) serveWebSocket(w http.ResponseWriter, r *http.Request, p princi
 	// Credentials have served their purpose; the live socket keeps capabilities.
 	r.Header.Del("Authorization")
 	p.User.PasswordHash = ""
-	conn.SetReadLimit(client.MaxMessage)
+
 	ws.authorization = authorization
 	ws.ctx = sessionCtx
 	ws.cancel = sessionCancel
@@ -648,7 +661,9 @@ func (ws *wsSession) requestLoop() {
 				// as if the transport had failed.
 				if ws.conn != nil && ws.authorization != nil && ws.authorization.bucket != nil {
 					frame := websocket.FormatCloseMessage(websocket.ClosePolicyViolation, "bucket access revoked")
-					_ = ws.conn.WriteControl(websocket.CloseMessage, frame, time.Now().Add(time.Second))
+					if socket, ok := ws.conn.(*websocket.Conn); ok {
+						_ = socket.WriteControl(websocket.CloseMessage, frame, time.Now().Add(time.Second))
+					}
 				}
 				return
 			}
